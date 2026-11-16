@@ -113834,6 +113834,8 @@ static void promise_reaction_data_free(JSRuntime *rt,
 #define promise_trace(...)
 #endif
 
+static void js_promise_settle(JSContext *ctx, JSValueConst promise, JSValueConst resolution, bool is_reject);
+
 static JSValue promise_reaction_job(JSContext *ctx, int argc,
                                     JSValueConst *argv)
 {
@@ -113863,6 +113865,15 @@ static JSValue promise_reaction_job(JSContext *ctx, int argc,
         if (unlikely(JS_IsUncatchableError(ctx->rt->current_exception)))
             return JS_EXCEPTION;
         res = JS_GetException(ctx);
+    }
+    if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_OBJ(argv[0])->class_id == JS_CLASS_PROMISE) {
+        /* the derived promise of a then() on an intrinsic promise: settled here, with no resolving functions */
+        JSPromiseData *ds = JS_VALUE_GET_OBJ(argv[0])->u.promise_data;
+        if (ds != NULL && ds->promise_state == JS_PROMISE_PENDING)
+            js_promise_settle(ctx, argv[0], res, is_reject);
+        JS_FreeValue(ctx, res);
+        return JS_UNDEFINED;
     }
     func = argv[is_reject];
     /* as an extension, we support undefined as value to avoid
@@ -114042,6 +114053,7 @@ static void js_promise_resolve_function_mark(JSRuntime *rt, JSValueConst val,
     }
 }
 
+static void js_promise_settle(JSContext *ctx, JSValueConst promise, JSValueConst resolution, bool is_reject);
 static JSValue js_promise_resolve_function_call(JSContext *ctx,
                                                 JSValueConst func_obj,
                                                 JSValueConst this_val,
@@ -114050,9 +114062,7 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
 {
     JSObject *p = JS_VALUE_GET_OBJ(func_obj);
     JSPromiseFunctionData *s;
-    JSValueConst args[3];
     JSValueConst resolution;
-    JSValue then;
     bool is_reject;
 
     s = p->u.promise_function_data;
@@ -114064,6 +114074,15 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
         resolution = argv[0];
     else
         resolution = JS_UNDEFINED;
+    js_promise_settle(ctx, s->promise, resolution, is_reject);
+    return JS_UNDEFINED;
+}
+
+/* What a resolve or reject function does once it has been called for the first time: reject, fulfil, or follow a thenable. */
+static void js_promise_settle(JSContext *ctx, JSValueConst promise, JSValueConst resolution, bool is_reject)
+{
+    JSValueConst args[3];
+    JSValue then;
 #ifdef ENABLE_DUMPS // JS_DUMP_PROMISE
     if (check_dump_flag(ctx->rt, JS_DUMP_PROMISE)) {
         printf("js_promise_resolving_function_call: is_reject=%d resolution=", is_reject);
@@ -114073,7 +114092,7 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
 #endif
     if (is_reject || !JS_IsObject(resolution)) {
         goto done;
-    } else if (js_same_value(ctx, resolution, s->promise)) {
+    } else if (js_same_value(ctx, resolution, promise)) {
         JS_ThrowTypeError(ctx, "promise self resolution");
         goto fail_reject;
     }
@@ -114082,20 +114101,19 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
         JSValue error;
     fail_reject:
         error = JS_GetException(ctx);
-        fulfill_or_reject_promise(ctx, s->promise, error, true);
+        fulfill_or_reject_promise(ctx, promise, error, true);
         JS_FreeValue(ctx, error);
     } else if (!JS_IsFunction(ctx, then)) {
         JS_FreeValue(ctx, then);
     done:
-        fulfill_or_reject_promise(ctx, s->promise, resolution, is_reject);
+        fulfill_or_reject_promise(ctx, promise, resolution, is_reject);
     } else {
-        args[0] = s->promise;
+        args[0] = promise;
         args[1] = resolution;
         args[2] = then;
         JS_EnqueueJob(ctx, js_promise_resolve_thenable_job, 3, args);
         JS_FreeValue(ctx, then);
     }
-    return JS_UNDEFINED;
 }
 
 static void js_promise_finalizer(JSRuntime *rt, JSValueConst val)
@@ -114140,8 +114158,8 @@ static void js_promise_mark(JSRuntime *rt, JSValueConst val,
 
 /* Create a new promise object with resolving functions. Returns the promise
    and sets resolving_funcs[0] (resolve) and resolving_funcs[1] (reject). */
-static JSValue js_promise_new(JSContext *ctx, JSValueConst new_target,
-                               JSValue *resolving_funcs)
+static JSValue js_promise_new1(JSContext *ctx, JSValueConst new_target,
+                               JSValue *resolving_funcs, bool make_funcs)
 {
     JSValue obj;
     JSPromiseData *s;
@@ -114161,7 +114179,7 @@ static JSValue js_promise_new(JSContext *ctx, JSValueConst new_target,
     init_list_head(&s->promise_reactions[1]);
     s->promise_result = JS_UNDEFINED;
     JS_SetOpaqueInternal(obj, s);
-    if (js_create_resolving_functions(ctx, resolving_funcs, obj)) {
+    if (make_funcs && js_create_resolving_functions(ctx, resolving_funcs, obj)) {
         JS_FreeValue(ctx, obj);
         return JS_EXCEPTION;
     }
@@ -114174,6 +114192,12 @@ static JSValue js_promise_new(JSContext *ctx, JSValueConst new_target,
                          rt->promise_hook_opaque);
     }
     return obj;
+}
+
+static JSValue js_promise_new(JSContext *ctx, JSValueConst new_target,
+                              JSValue *resolving_funcs)
+{
+    return js_promise_new1(ctx, new_target, resolving_funcs, true);
 }
 
 static JSValue js_promise_constructor(JSContext *ctx, JSValueConst new_target,
@@ -114777,6 +114801,25 @@ static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
     if (have_promise_hook) {
         link = (JSValueLink){rt->parent_promise, this_val};
         rt->parent_promise = &link;
+    }
+    if (JS_IsUndefined(ctor) || js_same_value(ctx, ctor, ctx->promise_ctor)) {
+        JS_FreeValue(ctx, ctor);
+        /* The derived promise is the intrinsic one and nothing else will ever hold its resolving functions, so the reaction records the promise
+           itself (resolving_funcs[0] a Promise, which no function is) and the job settles it directly. */
+        result_promise = js_promise_new1(ctx, JS_UNDEFINED, resolving_funcs, false);
+        if (have_promise_hook)
+            rt->parent_promise = link.next;
+        if (JS_IsException(result_promise))
+            return result_promise;
+        resolving_funcs[0] = js_dup(result_promise);
+        resolving_funcs[1] = JS_UNDEFINED;
+        ret = perform_promise_then(ctx, this_val, argv, vc(resolving_funcs));
+        JS_FreeValue(ctx, resolving_funcs[0]);
+        if (ret) {
+            JS_FreeValue(ctx, result_promise);
+            return JS_EXCEPTION;
+        }
+        return result_promise;
     }
     result_promise = js_new_promise_capability(ctx, resolving_funcs, ctor);
     if (have_promise_hook)
