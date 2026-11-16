@@ -4907,7 +4907,9 @@ static unsigned long js_dbg_tpl_calls, js_dbg_note[8];
 void qjs_aot_dbg_note(int k) { js_dbg_note[k & 7]++; }
 __attribute__((destructor)) static void js_dbg_tpl_dump(void) { if (getenv("QJS_DEBUG_TPL")) fprintf(stderr, "engine template allocations: %lu; inline declines bsi=%lu empty=%lu limit=%lu shape/cap/proto=%lu hit=%lu; engine new_fused calls=%lu ok=%lu\n", js_dbg_tpl_calls, js_dbg_note[0], js_dbg_note[1], js_dbg_note[2], js_dbg_note[3], js_dbg_note[4], js_dbg_note[5], js_dbg_note[6]); }
 static inline JSShapeProperty *get_shape_prop(JSShape *sh);
-static uint32_t js_drc_minlim = 256;
+/* The fewest parked values that make the next safepoint reconcile. Each reconcile also runs a nursery collection, which promotes whatever is still reachable; a render that
+   builds and drops a tree wants the collection to come after the tree died, not in the middle of building it. */
+static uint32_t js_drc_minlim = 4096;
 /* ---- Stage 0 nursery (scratch): chunked bump allocator for ctor-built Pairs ---- */
 uint64_t qjs_y_oldcap[16]; int y_norec_g;
 typedef struct YChunk { uint8_t *bump; uint32_t live; uint8_t ymode; uint8_t rec; uint8_t pad[2]; uint8_t *scan; uint32_t stride, bsi; } YChunk; /* rec: 0 none, 1 on the recycle list, 2 reused as a nursery chunk */ /* ymode: 0 old or pooled, 1 young, 2 young with promoted-in-place cells */
