@@ -35160,7 +35160,52 @@ static uint8_t *REGVM_CC regvm_t_for_in_start(REGVM_ARGS)
 static uint8_t *REGVM_CC regvm_t_for_in_next(REGVM_ARGS)
 {
     int w = T_REG(1);
+    JSValue ev = FR(w);
 
+    /* An iterator pinned to the shape its object still has walks that shape's property table: the next enumerable string name is a register store with
+       no counted reference taken (the shape's atom keeps the string alive and the register only borrows it), and the walk's end is the done flag. Any
+       other iterator, a shape that changed, or a name that is not a plain string atom takes the engine's path. */
+    if (likely(JS_VALUE_GET_TAG(ev) == JS_TAG_OBJECT)) {
+        JSObject *ip_ = JS_VALUE_GET_OBJ(ev);
+
+        if (likely(ip_->class_id == JS_CLASS_FOR_IN_ITERATOR)) {
+            JSForInIterator *it = ip_->u.for_in_iterator;
+            JSShape *pin = it->pin_shape;
+
+            if (likely(pin != NULL) && JS_VALUE_GET_OBJ(it->obj)->shape == pin) {
+                JSRuntime *rt = ctx->rt;
+                uint32_t idx = it->idx, n = (uint32_t)pin->prop_count;
+                JSShapeProperty *prs = get_shape_prop(pin);
+
+                while (idx < n && (prs[idx].atom == JS_ATOM_NULL || !(prs[idx].flags & JS_PROP_ENUMERABLE)))
+                    idx++;
+                if (idx >= n) {
+                    it->idx = idx < it->idx ? it->idx : idx;
+                    FRP(w)[1] = JS_UNDEFINED;
+                    FRP(w)[2] = JS_TRUE;
+                    T_NEXT(T_SZ_R);
+                }
+                {
+                    JSAtom prop = prs[idx].atom;
+
+                    if (likely(!__JS_AtomIsTaggedInt(prop) &&
+                               rt->atom_array[prop]->atom_type == JS_ATOM_TYPE_STRING)) {
+                        it->idx = idx + 1;
+                        if (rt->forin_shape != pin) {
+                            if (rt->forin_shape)
+                                js_free_shape(rt, rt->forin_shape);
+                            rt->forin_shape = js_dup_shape(pin);
+                        }
+                        rt->forin_atom = prop;
+                        rt->forin_idx = idx;
+                        FRP(w)[1] = JS_MKPTR(JS_TAG_STRING, rt->atom_array[prop]);
+                        FRP(w)[2] = JS_FALSE;
+                        T_NEXT(T_SZ_R);
+                    }
+                }
+            }
+        }
+    }
     REGVM_CAPTURE_IP();
     if (regvm_for_in_next(ctx, FRP(w) + 1))
         T_FAIL();
