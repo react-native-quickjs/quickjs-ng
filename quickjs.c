@@ -32865,6 +32865,23 @@ static uint8_t *REGVM_CC regvm_t_put_element_xfer(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_arg_field(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_arg_xfer(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_local_s1(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_put_local(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_put_local_s2(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_put_local_s3(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_put_local_xfer(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_put_var_ref(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_local_check(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_local_check_init(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_var_ref_check(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_var_ref_check_init(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_get_local_field_1(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_get_local_field_2(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_get_local_field_3(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_new_object(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_for_in_start(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_for_in_next(REGVM_ARGS);
+static JSContext *regvm_caller_realm(JSRegRun *f, JSContext *ctx);
+static inline void regvm_t_xfer_local(JSContext *ctx, JSValue *dst, JSValue *src);
 static uint8_t *REGVM_CC regvm_t_branch_cmp_loc_reg(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_branch_cmp_loc_reg_slow(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_special_object(REGVM_ARGS);
@@ -33184,17 +33201,17 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(finally_enter, regvm_t_cold) \
     X(finally_leave, regvm_t_cold) \
     X(for_await_of_start, regvm_t_cold) \
-    X(for_in_next, regvm_t_cold) \
-    X(for_in_start, regvm_t_cold) \
+    X(for_in_next, regvm_t_for_in_next) \
+    X(for_in_start, regvm_t_for_in_start) \
     X(get_arg_el, regvm_t_get_arg_el) \
     /* dedicated handler */ \
     X(get_arg_field, REGVM_FAST_HANDLER(get_arg_field)) \
     X(get_length, regvm_t_get_length) \
     X(get_local_field, regvm_t_cold) \
     X(get_local_field_0, regvm_t_get_local_field_0) \
-    X(get_local_field_1, regvm_t_cold) \
-    X(get_local_field_2, regvm_t_cold) \
-    X(get_local_field_3, regvm_t_cold) \
+    X(get_local_field_1, regvm_t_get_local_field_1) \
+    X(get_local_field_2, regvm_t_get_local_field_2) \
+    X(get_local_field_3, regvm_t_get_local_field_3) \
     X(get_private, regvm_t_cold) \
     X(get_ref_value, regvm_t_cold) \
     X(get_super, regvm_t_cold) \
@@ -33206,8 +33223,8 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(iterator_next, regvm_t_cold) \
     X(load_bigint_i32, regvm_t_cold) \
     X(load_i32, regvm_t_load_i32) \
-    X(local_check, regvm_t_cold) \
-    X(local_check_init, regvm_t_cold) \
+    X(local_check, regvm_t_local_check) \
+    X(local_check_init, regvm_t_local_check_init) \
     X(local_rmw_branch, regvm_t_local_rmw_branch) \
     X(local_rmw_imm, regvm_t_cold) \
     X(local_uninit, regvm_t_local_uninit) \
@@ -33215,7 +33232,7 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(make_closure, REGVM_FAST_HANDLER(make_closure)) \
     X(make_local_ref, regvm_t_cold) \
     X(make_var_ref, regvm_t_cold) \
-    X(new_object, regvm_t_cold) \
+    X(new_object, regvm_t_new_object) \
     X(nip_catch, regvm_t_cold) \
     X(object_fill, regvm_t_object_fill) \
     X(object_template, regvm_t_object_template) \
@@ -33227,13 +33244,13 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(put_element_xfer, regvm_t_put_element_xfer) \
     X(put_field_xfer, regvm_t_cold) \
     X(put_global, regvm_t_put_global) \
-    X(put_local, regvm_t_cold) \
+    X(put_local, regvm_t_put_local) \
     X(put_local_s0, regvm_t_put_local_s0) \
     /* dedicated handler */ \
     X(put_local_s1, REGVM_FAST_HANDLER(put_local_s1)) \
-    X(put_local_s2, regvm_t_cold) \
-    X(put_local_s3, regvm_t_cold) \
-    X(put_local_xfer, regvm_t_cold) \
+    X(put_local_s2, regvm_t_put_local_s2) \
+    X(put_local_s3, regvm_t_put_local_s3) \
+    X(put_local_xfer, regvm_t_put_local_xfer) \
     X(put_local_xfer_s0, regvm_t_put_local_xfer_s0) \
     X(put_local_xfer_s1, regvm_t_put_local_xfer_s1) \
     X(put_local_xfer_s2, regvm_t_put_local_xfer_s2) \
@@ -33241,7 +33258,7 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(put_private, regvm_t_cold) \
     X(put_ref_value, regvm_t_cold) \
     X(put_super_value, regvm_t_cold) \
-    X(put_var_ref, regvm_t_cold) \
+    X(put_var_ref, regvm_t_put_var_ref) \
     X(regexp, regvm_t_cold) \
     X(rest, regvm_t_cold) \
     /* dedicated handler */ \
@@ -33266,8 +33283,8 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(using_end, regvm_t_cold) \
     X(using_init, regvm_t_cold) \
     X(using_merge, regvm_t_cold) \
-    X(var_ref_check, regvm_t_cold) \
-    X(var_ref_check_init, regvm_t_cold) \
+    X(var_ref_check, regvm_t_var_ref_check) \
+    X(var_ref_check_init, regvm_t_var_ref_check_init) \
     X(with_delete, regvm_t_cold) \
     X(with_get, regvm_t_cold) \
     X(with_get_ref, regvm_t_cold) \
@@ -34839,6 +34856,153 @@ static uint8_t *REGVM_CC regvm_t_put_local_s1(REGVM_ARGS)
 {
     int s = T_REG(1);
     set_value(ctx, &f->var_buf[1], js_dup(FR(s)));
+    T_NEXT(T_SZ_R);
+}
+
+static uint8_t *REGVM_CC regvm_t_put_local_s2(REGVM_ARGS)
+{
+    int s = T_REG(1);
+    set_value(ctx, &f->var_buf[2], js_dup(FR(s)));
+    T_NEXT(T_SZ_R);
+}
+
+static uint8_t *REGVM_CC regvm_t_put_local_s3(REGVM_ARGS)
+{
+    int s = T_REG(1);
+    set_value(ctx, &f->var_buf[3], js_dup(FR(s)));
+    T_NEXT(T_SZ_R);
+}
+
+/* "ur": local slot, register. */
+static uint8_t *REGVM_CC regvm_t_put_local(REGVM_ARGS)
+{
+    int slot = T_U16(1);
+    int s = T_REG(3);
+    set_value(ctx, &f->var_buf[slot], js_dup(FR(s)));
+    T_NEXT(T_SZ_UR);
+}
+
+static uint8_t *REGVM_CC regvm_t_put_local_xfer(REGVM_ARGS)
+{
+    int slot = T_U16(1);
+    int s = T_REG(3);
+    regvm_t_xfer_local(ctx, &f->var_buf[slot], &FR(s));
+    T_NEXT(T_SZ_UR);
+}
+
+/* "ur": closure cell, register. */
+static uint8_t *REGVM_CC regvm_t_put_var_ref(REGVM_ARGS)
+{
+    int slot = T_U16(1);
+    int s = T_REG(3);
+    set_value(ctx, f->var_refs[slot]->pvalue, js_dup(FR(s)));
+    T_NEXT(T_SZ_UR);
+}
+
+/* The temporal-dead-zone and initialize-once checks: a compare on the fast path, the throw in a cold half. */
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_local_check_fail(REGVM_ARGS)
+{
+    REGVM_CAPTURE_IP();
+    JS_ThrowReferenceErrorUninitialized2(regvm_caller_realm(f, ctx), f->b, T_U16(1), false);
+    T_FAIL();
+}
+
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_local_check_init_fail(REGVM_ARGS)
+{
+    REGVM_CAPTURE_IP();
+    JS_ThrowReferenceError(regvm_caller_realm(f, ctx), "'this' can be initialized only once");
+    T_FAIL();
+}
+
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_var_ref_check_fail(REGVM_ARGS)
+{
+    REGVM_CAPTURE_IP();
+    JS_ThrowReferenceErrorUninitialized2(ctx, f->b, T_U16(1), true);
+    T_FAIL();
+}
+
+static uint8_t *REGVM_CC regvm_t_local_check(REGVM_ARGS)
+{
+    if (likely(!JS_IsUninitialized(f->var_buf[T_U16(1)])))
+        T_NEXT(T_SZ_U);
+    __attribute__((musttail)) return regvm_t_local_check_fail(REGVM_PASS);
+}
+
+static uint8_t *REGVM_CC regvm_t_local_check_init(REGVM_ARGS)
+{
+    if (likely(JS_IsUninitialized(f->var_buf[T_U16(1)])))
+        T_NEXT(T_SZ_U);
+    __attribute__((musttail)) return regvm_t_local_check_init_fail(REGVM_PASS);
+}
+
+static uint8_t *REGVM_CC regvm_t_var_ref_check(REGVM_ARGS)
+{
+    if (likely(!JS_IsUninitialized(*f->var_refs[T_U16(1)]->pvalue)))
+        T_NEXT(T_SZ_U);
+    __attribute__((musttail)) return regvm_t_var_ref_check_fail(REGVM_PASS);
+}
+
+static uint8_t *REGVM_CC regvm_t_var_ref_check_init(REGVM_ARGS)
+{
+    if (likely(JS_IsUninitialized(*f->var_refs[T_U16(1)]->pvalue)))
+        T_NEXT(T_SZ_U);
+    __attribute__((musttail)) return regvm_t_var_ref_check_fail(REGVM_PASS);
+}
+
+#define T_DEF_GET_LOCAL_FIELD_N(n) \
+    static uint8_t *REGVM_CC regvm_t_get_local_field_##n(REGVM_ARGS) \
+    { \
+        int d = T_REG(1); \
+        JSAtom atom = T_U32(3); \
+        int site = T_U16(7); \
+        JSValue recv = f->var_buf[n]; \
+        JSValue val; \
+        if (regvm_own_read_hit(f->b, f->pic, f->b->regvm_pic_holder, recv, site, &val)) \
+            T_SET_NEXT_B(d, val, 9); \
+        REGVM_CAPTURE_IP(); \
+        if (site == REG_IC_NONE) \
+            val = JS_GetProperty(ctx, recv, atom); \
+        else \
+            val = regvm_get_field_ic(ctx, f->b, &f->pic, recv, atom, site); \
+        if (JS_IsException(val)) \
+            T_FAIL(); \
+        T_SET_NEXT_P(d, val, 9); \
+    }
+T_DEF_GET_LOCAL_FIELD_N(1)
+T_DEF_GET_LOCAL_FIELD_N(2)
+T_DEF_GET_LOCAL_FIELD_N(3)
+#undef T_DEF_GET_LOCAL_FIELD_N
+
+static uint8_t *REGVM_CC regvm_t_new_object(REGVM_ARGS)
+{
+    int d = T_REG(1);
+    JSValue val;
+
+    REGVM_CAPTURE_IP();
+    val = JS_NewObject(ctx);
+    if (JS_IsException(val))
+        T_FAIL();
+    T_SET_NEXT_P(d, val, T_SZ_R);
+}
+
+/* "r": the window base; the iterator is the register after it. */
+static uint8_t *REGVM_CC regvm_t_for_in_start(REGVM_ARGS)
+{
+    int w = T_REG(1);
+
+    REGVM_CAPTURE_IP();
+    if (regvm_for_in_start(ctx, FRP(w) + 1))
+        T_FAIL();
+    T_NEXT(T_SZ_R);
+}
+
+static uint8_t *REGVM_CC regvm_t_for_in_next(REGVM_ARGS)
+{
+    int w = T_REG(1);
+
+    REGVM_CAPTURE_IP();
+    if (regvm_for_in_next(ctx, FRP(w) + 1))
+        T_FAIL();
     T_NEXT(T_SZ_R);
 }
 
