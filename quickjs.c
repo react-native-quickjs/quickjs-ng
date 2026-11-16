@@ -32887,6 +32887,8 @@ static uint8_t *REGVM_CC regvm_t_var_ref_check(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_var_ref_check_init(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_local_field_1(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_field_cn(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_get_var_ref_check(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_put_var_ref_check(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_local_field_2(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_local_field_3(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_new_object(REGVM_ARGS);
@@ -33256,6 +33258,8 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(put_element_xfer, regvm_t_put_element_xfer) \
     X(put_field_xfer, regvm_t_cold) \
     X(put_field_cn, regvm_t_put_field_cn) \
+    X(get_var_ref_check, regvm_t_get_var_ref_check) \
+    X(put_var_ref_check, regvm_t_put_var_ref_check) \
     X(put_global, regvm_t_put_global) \
     X(put_local, regvm_t_put_local) \
     X(put_local_s0, regvm_t_put_local_s0) \
@@ -33517,6 +33521,36 @@ static uint8_t *REGVM_CC regvm_t_put_field_cn(REGVM_ARGS)
         }
     }
     __attribute__((musttail)) return regvm_t_put_field_cn_slow(REGVM_PASS);
+}
+
+/* A closure cell's TDZ check and its read or write in one instruction. */
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_cell_check_fail(REGVM_ARGS)
+{
+    REGVM_CAPTURE_IP();
+    JS_ThrowReferenceErrorUninitialized2(ctx, f->b, ip[0] == ROP_get_var_ref_check ? T_U16(3) : T_U16(1), true);
+    T_FAIL();
+}
+
+static uint8_t *REGVM_CC regvm_t_get_var_ref_check(REGVM_ARGS)
+{
+    int d = T_REG(1);
+    int slot = T_REG(3);
+    JSValue v = *f->var_refs[slot]->pvalue;
+
+    if (unlikely(JS_IsUninitialized(v)))
+        __attribute__((musttail)) return regvm_t_cell_check_fail(REGVM_PASS);
+    T_SET_NEXT_B(d, v, T_SZ_RU);
+}
+
+static uint8_t *REGVM_CC regvm_t_put_var_ref_check(REGVM_ARGS)
+{
+    int slot = T_U16(1);
+    int s = T_REG(3);
+
+    if (unlikely(JS_IsUninitialized(*f->var_refs[slot]->pvalue)))
+        __attribute__((musttail)) return regvm_t_cell_check_fail(REGVM_PASS);
+    set_value(ctx, f->var_refs[slot]->pvalue, js_dup(FR(s)));
+    T_NEXT(T_SZ_UR);
 }
 
 static uint8_t *REGVM_CC regvm_t_dispatch(REGVM_ARGS)
@@ -39145,6 +39179,8 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
             [ROP_put_field] = REGVM_MONO_ENTRY(L_ROP_put_field),
             [ROP_put_field_xfer] = REGVM_MONO_ENTRY(L_ROP_put_field_xfer),
             [ROP_put_field_cn] = REGVM_MONO_ENTRY(L_ROP_put_field_cn),
+            [ROP_get_var_ref_check] = REGVM_MONO_ENTRY(L_ROP_get_var_ref_check),
+            [ROP_put_var_ref_check] = REGVM_MONO_ENTRY(L_ROP_put_var_ref_check),
             [ROP_define_field] = REGVM_MONO_ENTRY(L_ROP_define_field),
             [ROP_object_fill] = REGVM_MONO_ENTRY(L_ROP_object_fill),
             [ROP_get_private] = REGVM_MONO_ENTRY(L_ROP_get_private),
@@ -39801,6 +39837,22 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                     goto exception;
                 }
                 REGVM_NEXT();
+            }
+            L_ROP_get_var_ref_check: {
+                int d = RD_REG(); int slot = RD_U16();
+                if (JS_IsUninitialized(*var_refs[slot]->pvalue)) {
+                    JS_ThrowReferenceErrorUninitialized2(caller_ctx, b, slot, true);
+                    goto exception;
+                }
+                SET_REG_B(d,*var_refs[slot]->pvalue); REGVM_NEXT();
+            }
+            L_ROP_put_var_ref_check: {
+                int slot = RD_U16(); int s = RD_REG();
+                if (JS_IsUninitialized(*var_refs[slot]->pvalue)) {
+                    JS_ThrowReferenceErrorUninitialized2(caller_ctx, b, slot, true);
+                    goto exception;
+                }
+                set_value(ctx, var_refs[slot]->pvalue, js_dup(regs[s])); REGVM_NEXT();
             }
             L_ROP_var_ref_check: {
                 int slot = RD_U16();
@@ -42764,6 +42816,22 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                       set_value(ctx, &f->arg_buf[slot], js_dup(regs[s]));
 #endif
                       REGVM_NEXT(); }
+
+        case ROP_get_var_ref_check:
+                    { int d = RD_REG(); int slot = RD_U16();
+                      if (JS_IsUninitialized(*f->var_refs[slot]->pvalue)) {
+                          JS_ThrowReferenceErrorUninitialized2(ctx, b, slot, true);
+                          goto exception;
+                      }
+                      SET_REG_B(d,*f->var_refs[slot]->pvalue); REGVM_NEXT(); }
+
+        case ROP_put_var_ref_check:
+                    { int slot = RD_U16(); int s = RD_REG();
+                      if (JS_IsUninitialized(*f->var_refs[slot]->pvalue)) {
+                          JS_ThrowReferenceErrorUninitialized2(ctx, b, slot, true);
+                          goto exception;
+                      }
+                      set_value(ctx, f->var_refs[slot]->pvalue, js_dup(regs[s])); REGVM_NEXT(); }
 
         case ROP_put_var_ref:
 
@@ -68229,6 +68297,8 @@ static const char *const regvm_rop_fmt[ROP_COUNT] = {
     [ROP_put_element_xfer] = "rrr",
     [ROP_put_field_xfer] = "rasr",
     [ROP_put_field_cn] = "rasb",
+    [ROP_get_var_ref_check] = "ru",
+    [ROP_put_var_ref_check] = "ur",
     [ROP_define_element] = "rrr",
     [ROP_get_length] = "rrs",
     [ROP_super_get] = "rrrr",
@@ -80081,6 +80151,92 @@ static void regvm_fuse_const_operand(JSContext *ctx, JSRegIR *ir,
  * start. Runs after allocation and the ownership analysis, which never see the
  * fused opcode.
  */
+static void regvm_fuse_cell_check(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
+                                   int n_pcs, const int *bstart, int n_blocks)
+{
+    int n = ir->n_insns, i, k, out = 0;
+    unsigned char *drop = NULL, *is_target = NULL;
+    int *remap = NULL, *first = NULL;
+
+    if (n < 2)
+        return;
+    drop = js_mallocz(ctx, (size_t)n);
+    is_target = js_mallocz(ctx, (size_t)n);
+    remap = js_malloc(ctx, (size_t)n * sizeof(int));
+    first = js_malloc(ctx, (size_t)(n + 1) * sizeof(int));
+    if (!drop || !is_target || !remap || !first)
+        goto done;
+
+    for (i = 0; i < n; i++) {
+        const char *fmt = regvm_rop_fmt[ir->insns[i].rop];
+        for (k = 0; fmt && fmt[k]; k++) {
+            int32_t pc;
+            int ti;
+            if (fmt[k] != 't')
+                continue;
+            pc = ir->insns[i].ops[k];
+            ti = (pc >= 0 && pc < n_pcs) ? pc_to_insn[pc] : -1;
+            if (ti >= 0 && ti < n)
+                is_target[ti] = 1;
+        }
+    }
+
+    for (i = 0; i + 1 < n; i++) {
+        JSRegInsn *a = &ir->insns[i], *b = &ir->insns[i + 1];
+        int hit = 0;
+
+        if (drop[i] || drop[i + 1] || a->rop != ROP_var_ref_check || a->n_ops != 1 || is_target[i + 1])
+            continue;
+        if (b->rop == ROP_get_var_ref && b->n_ops == 2 && b->ops[1] == a->ops[0])
+            hit = 1;
+        else if (b->rop == ROP_put_var_ref && b->n_ops == 2 && b->ops[0] == a->ops[0])
+            hit = 2;
+        if (!hit)
+            continue;
+        {
+            int bstart_hit = 0;
+            for (k = 0; k < n_blocks; k++)
+                if (bstart[k] == b->src_pc) {
+                    bstart_hit = 1;
+                    break;
+                }
+            if (bstart_hit)
+                continue;
+        }
+        /* the check and the access name the same closure cell: one instruction tests it and uses it */
+        b->rop = hit == 1 ? ROP_get_var_ref_check : ROP_put_var_ref_check;
+        drop[i] = 1;
+        i++;
+    }
+
+    for (i = 0; i < n; i++) {
+        if (!drop[i]) {
+            if (out != i)
+                ir->insns[out] = ir->insns[i];
+            remap[i] = out;
+            out++;
+        }
+    }
+    if (out == n)
+        goto done;                          /* nothing fused */
+    ir->n_insns = out;
+    ir->uses_valid = 0;
+    first[n] = out;
+    for (i = n - 1; i >= 0; i--)
+        first[i] = drop[i] ? first[i + 1] : remap[i];
+    for (i = 0; i < n_pcs; i++) {
+        int old = pc_to_insn[i];
+        if (old < 0 || old > n)
+            old = 0;
+        pc_to_insn[i] = first[old];
+    }
+ done:
+    js_free(ctx, drop);
+    js_free(ctx, is_target);
+    js_free(ctx, remap);
+    js_free(ctx, first);
+}
+
 static void regvm_fuse_field_chain(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
                                    int n_pcs, const int *bstart, int n_blocks)
 {
@@ -81350,7 +81506,7 @@ static int regvm_own_has_dest(uint16_t rop)
     case ROP_move: case ROP_move_s: case ROP_move_xfer:
     case ROP_get_local: case ROP_get_local_s0: case ROP_get_local_s1:
     case ROP_get_local_s2: case ROP_get_local_s3:
-    case ROP_get_arg: case ROP_get_var_ref: case ROP_get_global:
+    case ROP_get_arg: case ROP_get_var_ref: case ROP_get_var_ref_check: case ROP_get_global:
     case ROP_slot_get: case ROP_slot_put:
     case ROP_make_closure: case ROP_rest:
     case ROP_unary: case ROP_binary: case ROP_mul: case ROP_add:
@@ -83008,6 +83164,10 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     if (!fd->regvm_baseline)
         regvm_fuse_field_chain(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                                bstart, n_blocks);
+    /* A closure-cell TDZ check next to the access it guards becomes one instruction. */
+    if (!fd->regvm_baseline)
+        regvm_fuse_cell_check(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
+                              bstart, n_blocks);
     /* Fuse `mul` into the `add`/`sub` that consumes its product, beside the
        chain fusion and skipped by the baseline tier for the same reason. */
     if (!fd->regvm_baseline)
@@ -91500,9 +91660,9 @@ static bool regvm_slot_operands_ok(const JSFunctionBytecode *b, int op,
         /* `u` names the `arguments` object's var_buf slot, not an
            argument index (see regvm_t_get_arg_el_slow). */
         slot = ops[1]; bound = b->var_count; break;
-    case ROP_get_var_ref:
+    case ROP_get_var_ref: case ROP_get_var_ref_check:
         slot = ops[1]; bound = vr_bound; break;
-    case ROP_put_var_ref:
+    case ROP_put_var_ref: case ROP_put_var_ref_check:
     case ROP_var_ref_check:
     case ROP_var_ref_check_init:
         slot = ops[0]; bound = vr_bound; break;

@@ -607,6 +607,9 @@ typedef enum JSRegOpcode {
     /* ROP_put_field whose value is undefined (kind 0) or null (kind 1), so the store needs no register for it. */
     ROP_put_field_cn,
 
+    /* ROP_get_var_ref and ROP_put_var_ref with the closure cell's initialisation check folded in. */
+    ROP_get_var_ref_check, ROP_put_var_ref_check,
+
     ROP_COUNT
 } JSRegOpcode;
 
