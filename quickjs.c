@@ -12536,6 +12536,24 @@ static __attribute__((noinline)) int js_drc_zpark_grow(JSRuntime *rt)
     return 1;
 }
 
+/* The classes of object, other than plain ones, that are parked in the array: functions and the objects of the promise machinery and
+   arrays, none of which holds a large buffer or is the target of a weak reference (a weakly held object freed by the cascade of a
+   symbol or a registry while it is named in the array would be freed twice). */
+static inline bool js_drc_park_array_class(JSObject *p)
+{
+    switch (p->class_id) {
+    case JS_CLASS_BYTECODE_FUNCTION:
+    case JS_CLASS_ARRAY:
+    case JS_CLASS_PROMISE:
+    case JS_CLASS_PROMISE_RESOLVE_FUNCTION:
+    case JS_CLASS_PROMISE_REJECT_FUNCTION:
+    case JS_CLASS_ASYNC_FUNCTION_RESOLVE:
+        return !p->has_weak_ref;
+    default:
+        return false;
+    }
+}
+
 /* Park 'v' after its ref_count has reached zero. */
 static void js_drc_zero_slow(JSRuntime *rt, JSValue v)
 {
@@ -12591,7 +12609,7 @@ static void js_drc_zero_slow(JSRuntime *rt, JSValue v)
         }
         /* Any other object that does not hold a large buffer is parked the same way: it stays on its list, and the reconcile frees it
            from the array in order instead of walking a list of cold neighbours. */
-        if (js_drc_zarray && !js_drc_value_is_large(v) &&
+        if (js_drc_zarray && js_drc_park_array_class((JSObject *)p) &&
             (rt->zpark_len < rt->zpark_cap || js_drc_zpark_grow(rt))) {
             rt->zpark[rt->zpark_len++] = p;
             JS_GC_IN_ZCT(p) = 1;
@@ -13026,6 +13044,20 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
     if (y_nurs_n && __atomic_load_n(&y_rt, __ATOMIC_ACQUIRE) == rt) {
         qjs_y_force = 0;
         y_collect(rt);
+    }
+
+    /* A parked object that something took a reference on again must leave the array before anything is freed: freeing a symbol or a
+       registry below can drop that reference to zero and free the object on the spot, which would leave the array naming freed memory. */
+    {
+        uint32_t zi, zw = 0;
+        for (zi = 0; zi < rt->zpark_len; zi++) {
+            JSGCObjectHeader *zp = rt->zpark[zi];
+            if (JS_REF_COUNT(zp) > 0)
+                JS_GC_IN_ZCT(zp) = 0;
+            else
+                rt->zpark[zw++] = zp;
+        }
+        rt->zpark_len = zw;
     }
 
     /* Non-GC counted values (strings, ropes, BigInt, symbols). Clear the in_zct
