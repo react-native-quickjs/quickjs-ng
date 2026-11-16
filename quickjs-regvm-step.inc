@@ -4789,6 +4789,54 @@ static uint8_t *REGVM_CC regvm_s_ROP_put_var_ref_check(uint8_t *ip, JSValue *fr,
     return NULL;
 }
 
+static uint8_t *REGVM_CC regvm_s_ROP_get_local_check(uint8_t *ip, JSValue *fr, JSRegRun *rf, JSContext *ctx)
+{
+    JSFunctionBytecode *b = rf->b;
+    JSRegPIC *pic = rf->pic;
+    uint8_t *rpc = ip;
+    int op = *rpc++;
+    JSValue ret_val = JS_UNDEFINED;
+    JSValue *regs = fr;
+    JSValue *arg_buf = rf->arg_buf;
+    int argc = rf->argc;
+    (void)b; (void)pic; (void)rpc; (void)op; (void)ret_val; (void)regs; (void)arg_buf; (void)argc;
+ {
+                int d = RD_REG(); int slot = RD_U16();
+                if (JS_IsUninitialized(rf->var_buf[slot])) {
+                    JS_ThrowReferenceErrorUninitialized2(regvm_caller_realm(rf, ctx), b, slot, false);
+                    goto exception;
+                }
+                SET_REG_B(d,rf->var_buf[slot]); REGVM_NEXT();
+            }
+ exception:
+    rf->ret = JS_EXCEPTION;
+    return NULL;
+}
+
+static uint8_t *REGVM_CC regvm_s_ROP_put_local_check(uint8_t *ip, JSValue *fr, JSRegRun *rf, JSContext *ctx)
+{
+    JSFunctionBytecode *b = rf->b;
+    JSRegPIC *pic = rf->pic;
+    uint8_t *rpc = ip;
+    int op = *rpc++;
+    JSValue ret_val = JS_UNDEFINED;
+    JSValue *regs = fr;
+    JSValue *arg_buf = rf->arg_buf;
+    int argc = rf->argc;
+    (void)b; (void)pic; (void)rpc; (void)op; (void)ret_val; (void)regs; (void)arg_buf; (void)argc;
+ {
+                int slot = RD_U16(); int s = RD_REG();
+                if (JS_IsUninitialized(rf->var_buf[slot])) {
+                    JS_ThrowReferenceErrorUninitialized2(regvm_caller_realm(rf, ctx), b, slot, false);
+                    goto exception;
+                }
+                set_value(ctx, &rf->var_buf[slot], js_dup(regs[s])); REGVM_NEXT();
+            }
+ exception:
+    rf->ret = JS_EXCEPTION;
+    return NULL;
+}
+
 static uint8_t *REGVM_CC regvm_s_ROP_put_field_xfer(uint8_t *ip, JSValue *fr, JSRegRun *rf, JSContext *ctx)
 {
     JSFunctionBytecode *b = rf->b;
@@ -6678,6 +6726,8 @@ static const regvm_handler regvm_step_table[ROP_COUNT] = {
     [ROP_put_field_cn] = regvm_s_ROP_put_field_cn,
     [ROP_get_var_ref_check] = regvm_s_ROP_get_var_ref_check,
     [ROP_put_var_ref_check] = regvm_s_ROP_put_var_ref_check,
+    [ROP_get_local_check] = regvm_s_ROP_get_local_check,
+    [ROP_put_local_check] = regvm_s_ROP_put_local_check,
     [ROP_binary_cpool] = regvm_s_ROP_binary_cpool,
     [ROP_branch_cmp_reg_reg_s] = regvm_s_ROP_branch_cmp_reg_reg_s,
     [ROP_binary_imm_s] = regvm_s_ROP_binary_imm_s,
@@ -6927,6 +6977,8 @@ static const uint8_t regvm_step_covered[ROP_COUNT] = {
     [ROP_put_field_cn] = 1,
     [ROP_get_var_ref_check] = 1,
     [ROP_put_var_ref_check] = 1,
+    [ROP_get_local_check] = 1,
+    [ROP_put_local_check] = 1,
     [ROP_binary_cpool] = 1,
     [ROP_branch_cmp_reg_reg_s] = 1,
     [ROP_binary_imm_s] = 1,

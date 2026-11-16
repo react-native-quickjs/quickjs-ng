@@ -32889,6 +32889,8 @@ static uint8_t *REGVM_CC regvm_t_get_local_field_1(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_field_cn(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_var_ref_check(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_var_ref_check(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_get_local_check(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_put_local_check(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_local_field_2(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_local_field_3(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_new_object(REGVM_ARGS);
@@ -33260,6 +33262,8 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(put_field_cn, regvm_t_put_field_cn) \
     X(get_var_ref_check, regvm_t_get_var_ref_check) \
     X(put_var_ref_check, regvm_t_put_var_ref_check) \
+    X(get_local_check, regvm_t_get_local_check) \
+    X(put_local_check, regvm_t_put_local_check) \
     X(put_global, regvm_t_put_global) \
     X(put_local, regvm_t_put_local) \
     X(put_local_s0, regvm_t_put_local_s0) \
@@ -33550,6 +33554,35 @@ static uint8_t *REGVM_CC regvm_t_put_var_ref_check(REGVM_ARGS)
     if (unlikely(JS_IsUninitialized(*f->var_refs[slot]->pvalue)))
         __attribute__((musttail)) return regvm_t_cell_check_fail(REGVM_PASS);
     set_value(ctx, f->var_refs[slot]->pvalue, js_dup(FR(s)));
+    T_NEXT(T_SZ_UR);
+}
+
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_local_check2_fail(REGVM_ARGS)
+{
+    REGVM_CAPTURE_IP();
+    JS_ThrowReferenceErrorUninitialized2(regvm_caller_realm(f, ctx), f->b, ip[0] == ROP_get_local_check ? T_U16(3) : T_U16(1), false);
+    T_FAIL();
+}
+
+static uint8_t *REGVM_CC regvm_t_get_local_check(REGVM_ARGS)
+{
+    int d = T_REG(1);
+    int slot = T_REG(3);
+    JSValue v = f->var_buf[slot];
+
+    if (unlikely(JS_IsUninitialized(v)))
+        __attribute__((musttail)) return regvm_t_local_check2_fail(REGVM_PASS);
+    T_SET_NEXT_B(d, v, T_SZ_RU);
+}
+
+static uint8_t *REGVM_CC regvm_t_put_local_check(REGVM_ARGS)
+{
+    int slot = T_U16(1);
+    int s = T_REG(3);
+
+    if (unlikely(JS_IsUninitialized(f->var_buf[slot])))
+        __attribute__((musttail)) return regvm_t_local_check2_fail(REGVM_PASS);
+    set_value(ctx, &f->var_buf[slot], js_dup(FR(s)));
     T_NEXT(T_SZ_UR);
 }
 
@@ -39181,6 +39214,8 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
             [ROP_put_field_cn] = REGVM_MONO_ENTRY(L_ROP_put_field_cn),
             [ROP_get_var_ref_check] = REGVM_MONO_ENTRY(L_ROP_get_var_ref_check),
             [ROP_put_var_ref_check] = REGVM_MONO_ENTRY(L_ROP_put_var_ref_check),
+            [ROP_get_local_check] = REGVM_MONO_ENTRY(L_ROP_get_local_check),
+            [ROP_put_local_check] = REGVM_MONO_ENTRY(L_ROP_put_local_check),
             [ROP_define_field] = REGVM_MONO_ENTRY(L_ROP_define_field),
             [ROP_object_fill] = REGVM_MONO_ENTRY(L_ROP_object_fill),
             [ROP_get_private] = REGVM_MONO_ENTRY(L_ROP_get_private),
@@ -39821,6 +39856,22 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
             L_ROP_local_uninit:
                 { int slot = RD_U16();
                   set_value(ctx, &var_buf[slot], JS_UNINITIALIZED); REGVM_NEXT(); }
+            L_ROP_get_local_check: {
+                int d = RD_REG(); int slot = RD_U16();
+                if (JS_IsUninitialized(var_buf[slot])) {
+                    JS_ThrowReferenceErrorUninitialized2(caller_ctx, b, slot, false);
+                    goto exception;
+                }
+                SET_REG_B(d,var_buf[slot]); REGVM_NEXT();
+            }
+            L_ROP_put_local_check: {
+                int slot = RD_U16(); int s = RD_REG();
+                if (JS_IsUninitialized(var_buf[slot])) {
+                    JS_ThrowReferenceErrorUninitialized2(caller_ctx, b, slot, false);
+                    goto exception;
+                }
+                set_value(ctx, &var_buf[slot], js_dup(regs[s])); REGVM_NEXT();
+            }
             L_ROP_local_check: {
                 int slot = RD_U16();
                 if (JS_IsUninitialized(var_buf[slot])) {
@@ -42837,6 +42888,22 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
 
                     { int slot = RD_U16(); int s = RD_REG();
                       set_value(ctx, f->var_refs[slot]->pvalue, js_dup(regs[s])); REGVM_NEXT(); }
+
+        case ROP_get_local_check:
+                    { int d = RD_REG(); int slot = RD_U16();
+                      if (JS_IsUninitialized(f->var_buf[slot])) {
+                          JS_ThrowReferenceErrorUninitialized2(regvm_caller_realm(f, ctx), b, slot, false);
+                          goto exception;
+                      }
+                      SET_REG_B(d,f->var_buf[slot]); REGVM_NEXT(); }
+
+        case ROP_put_local_check:
+                    { int slot = RD_U16(); int s = RD_REG();
+                      if (JS_IsUninitialized(f->var_buf[slot])) {
+                          JS_ThrowReferenceErrorUninitialized2(regvm_caller_realm(f, ctx), b, slot, false);
+                          goto exception;
+                      }
+                      set_value(ctx, &f->var_buf[slot], js_dup(regs[s])); REGVM_NEXT(); }
 
         case ROP_local_check:
      {
@@ -68299,6 +68366,8 @@ static const char *const regvm_rop_fmt[ROP_COUNT] = {
     [ROP_put_field_cn] = "rasb",
     [ROP_get_var_ref_check] = "ru",
     [ROP_put_var_ref_check] = "ur",
+    [ROP_get_local_check] = "ru",
+    [ROP_put_local_check] = "ur",
     [ROP_define_element] = "rrr",
     [ROP_get_length] = "rrs",
     [ROP_super_get] = "rrrr",
@@ -80185,12 +80254,19 @@ static void regvm_fuse_cell_check(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
         JSRegInsn *a = &ir->insns[i], *b = &ir->insns[i + 1];
         int hit = 0;
 
-        if (drop[i] || drop[i + 1] || a->rop != ROP_var_ref_check || a->n_ops != 1 || is_target[i + 1])
+        if (drop[i] || drop[i + 1] || a->n_ops != 1 || is_target[i + 1])
             continue;
-        if (b->rop == ROP_get_var_ref && b->n_ops == 2 && b->ops[1] == a->ops[0])
-            hit = 1;
-        else if (b->rop == ROP_put_var_ref && b->n_ops == 2 && b->ops[0] == a->ops[0])
-            hit = 2;
+        if (a->rop == ROP_var_ref_check) {
+            if (b->rop == ROP_get_var_ref && b->n_ops == 2 && b->ops[1] == a->ops[0])
+                hit = 1;
+            else if (b->rop == ROP_put_var_ref && b->n_ops == 2 && b->ops[0] == a->ops[0])
+                hit = 2;
+        } else if (a->rop == ROP_local_check) {
+            if (b->rop == ROP_get_local && b->n_ops == 2 && b->ops[1] == a->ops[0])
+                hit = 3;
+            else if (b->rop == ROP_put_local && b->n_ops == 2 && b->ops[0] == a->ops[0])
+                hit = 4;
+        }
         if (!hit)
             continue;
         {
@@ -80204,7 +80280,8 @@ static void regvm_fuse_cell_check(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
                 continue;
         }
         /* the check and the access name the same closure cell: one instruction tests it and uses it */
-        b->rop = hit == 1 ? ROP_get_var_ref_check : ROP_put_var_ref_check;
+        b->rop = hit == 1 ? ROP_get_var_ref_check : hit == 2 ? ROP_put_var_ref_check
+                 : hit == 3 ? ROP_get_local_check : ROP_put_local_check;
         drop[i] = 1;
         i++;
     }
@@ -81506,7 +81583,7 @@ static int regvm_own_has_dest(uint16_t rop)
     case ROP_move: case ROP_move_s: case ROP_move_xfer:
     case ROP_get_local: case ROP_get_local_s0: case ROP_get_local_s1:
     case ROP_get_local_s2: case ROP_get_local_s3:
-    case ROP_get_arg: case ROP_get_var_ref: case ROP_get_var_ref_check: case ROP_get_global:
+    case ROP_get_arg: case ROP_get_var_ref: case ROP_get_var_ref_check: case ROP_get_local_check: case ROP_get_global:
     case ROP_slot_get: case ROP_slot_put:
     case ROP_make_closure: case ROP_rest:
     case ROP_unary: case ROP_binary: case ROP_mul: case ROP_add:
@@ -91631,9 +91708,9 @@ static bool regvm_slot_operands_ok(const JSFunctionBytecode *b, int op,
     int slot = -1;
     uint32_t bound = 0;
     switch (op) {
-    case ROP_get_local:
+    case ROP_get_local: case ROP_get_local_check:
         slot = ops[1]; bound = b->var_count; break;
-    case ROP_put_local:
+    case ROP_put_local: case ROP_put_local_check:
     case ROP_local_check:
     case ROP_local_check_init:
     case ROP_local_uninit:
@@ -91722,10 +91799,10 @@ static int regvm_var_slot_hi(int op, const int32_t *ops)
 {
     int hi = -1, t;
     switch (op) {
-    case ROP_get_local: case ROP_get_arg_el: case ROP_get_local_field:
+    case ROP_get_local: case ROP_get_local_check: case ROP_get_arg_el: case ROP_get_local_field:
     case ROP_local_rmw_imm: case ROP_local_rmw_branch:
         hi = ops[1]; break;
-    case ROP_put_local: case ROP_local_check: case ROP_local_check_init:
+    case ROP_put_local: case ROP_put_local_check: case ROP_local_check: case ROP_local_check_init:
     case ROP_local_uninit: case ROP_close_local: case ROP_put_local_xfer:
         hi = ops[0]; break;
     case ROP_get_local_s0: case ROP_get_local_s1: case ROP_get_local_s2: case ROP_get_local_s3:

@@ -610,6 +610,9 @@ typedef enum JSRegOpcode {
     /* ROP_get_var_ref and ROP_put_var_ref with the closure cell's initialisation check folded in. */
     ROP_get_var_ref_check, ROP_put_var_ref_check,
 
+    /* The same for a frame binding's temporal-dead-zone check. */
+    ROP_get_local_check, ROP_put_local_check,
+
     ROP_COUNT
 } JSRegOpcode;
 
