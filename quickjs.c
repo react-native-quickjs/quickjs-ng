@@ -4776,6 +4776,20 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
     /* get the first pending job and execute it */
     e = list_entry(rt->job_list.next, JSJobEntry, link);
     list_del(&e->link);
+    /* Jobs run in queue order, and the queued entries and the promises they settle were allocated long before: the next job's object and the
+       entry after it are fetched while this job runs. */
+    if (rt->job_list.next != &rt->job_list) {
+        JSJobEntry *e1 = list_entry(rt->job_list.next, JSJobEntry, link);
+        __builtin_prefetch(e1->link.next);
+        if (e1->argc > 0 && JS_VALUE_GET_TAG(e1->argv[0]) == JS_TAG_OBJECT)
+            __builtin_prefetch(JS_VALUE_GET_PTR(e1->argv[0]));
+    }
+    if (e->argc > 0 && JS_VALUE_GET_TAG(e->argv[0]) == JS_TAG_OBJECT) {
+        /* this job's own promise state: its object was fetched while the previous job ran */
+        JSObject *po = JS_VALUE_GET_OBJ(e->argv[0]);
+        if (po->class_id == JS_CLASS_PROMISE)
+            __builtin_prefetch(po->u.promise_data);
+    }
     ctx = e->ctx;
     res = e->job_func(e->ctx, e->argc, vc(e->argv));
     for(i = 0; i < e->argc; i++)
