@@ -17264,6 +17264,11 @@ static JSValue JS_GetPropertyValueConst(JSContext *ctx, JSValueConst this_obj,
         JS_FreeAtom(ctx, atom);
         return JS_EXCEPTION;
     }
+    if (JS_VALUE_GET_TAG(prop) == JS_TAG_STRING &&
+        JS_VALUE_GET_STRING(prop)->atom_type == JS_ATOM_TYPE_STRING) {
+        /* the key is an atom's own string: the atom is alive as long as `prop` is, no copy needed */
+        return JS_GetProperty(ctx, this_obj, js_get_atom_index(ctx->rt, JS_VALUE_GET_STRING(prop)));
+    }
     atom = JS_ValueToAtom(ctx, prop);
     if (unlikely(atom == JS_ATOM_NULL))
         return JS_EXCEPTION;
@@ -35687,6 +35692,24 @@ static uint8_t *REGVM_CC regvm_t_get_element(REGVM_ARGS)
                 AOT_PROF_ELEM(f->b, tv, 2 + (int)(p->class_id - JS_CLASS_UINT8C_ARRAY));
                 T_SET_NEXT_B(d, tv, T_SZ_RRR);
             }
+        }
+    }
+    if (likely(JS_VALUE_GET_TAG(recv) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(k) == JS_TAG_STRING)) {
+        /* A key that is an atom's own string (what for-in and property-name tables yield) names its
+           property without hashing the text: the shape lookup is the same one a named read does. */
+        JSObject *p = JS_VALUE_GET_OBJ(recv);
+        JSString *ks = JS_VALUE_GET_STRING(k);
+        JSValue pv;
+
+        if (js_forinreg_lookup(ctx->rt, p, k, &pv)) {
+            T_SET_NEXT_P(d, pv, T_SZ_RRR);
+        }
+        if (likely(ks->atom_type == JS_ATOM_TYPE_STRING)) {
+            JSProperty *pr;
+            JSShapeProperty *prs = find_own_property(&pr, p, js_get_atom_index(ctx->rt, ks));
+
+            if (prs != NULL && !(prs->flags & JS_PROP_TMASK))
+                T_SET_NEXT_B(d, pr->u.value, T_SZ_RRR);
         }
     }
     /* Not a dense array element and not a typed array's: the profile records the miss. */
