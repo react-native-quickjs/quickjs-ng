@@ -3249,6 +3249,7 @@ static JSValue js_promise_resolve(JSContext *ctx, JSValueConst this_val,
                                   int argc, JSValueConst *argv, int magic);
 static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
                                int argc, JSValueConst *argv);
+static JSValue js_promise_then_ctor(JSContext *ctx, JSValueConst this_val, JSValue ctor, JSValueConst *argv);
 static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
                                                int argc, JSValueConst *argv);
 static bool js_string_eq(JSString *p1, JSString *p2);
@@ -113974,14 +113975,47 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
     promise = argv[0];
     thenable = argv[1];
     then = argv[2];
+    rt = ctx->rt;
+    if (!rt->promise_hook && JS_IsCFunction(ctx, then, js_promise_then, 0) &&
+        JS_VALUE_GET_OBJ(then)->u.cfunc.realm == ctx &&
+        JS_GetOpaque(thenable, JS_CLASS_PROMISE) != NULL) {
+        /* following an intrinsic promise through the intrinsic then(): the derived promise and the resolving functions would only be
+           handed to that then() and dropped, so the reaction settles `promise` itself, with the resolution procedure for a fulfilment
+           and a rejection for a reason */
+        JSValue ctor = JS_SpeciesConstructor(ctx, thenable, JS_UNDEFINED);
+        if (JS_IsException(ctor)) {
+            JSValue error = JS_GetException(ctx);
+            js_promise_settle(ctx, promise, error, true);
+            JS_FreeValue(ctx, error);
+            return JS_UNDEFINED;
+        }
+        if (JS_IsUndefined(ctor) || js_same_value(ctx, ctor, ctx->promise_ctor)) {
+            JSValueConst handlers[2] = { JS_UNDEFINED, JS_UNDEFINED };
+            JSValueConst targets[2] = { promise, JS_UNDEFINED };
+            JS_FreeValue(ctx, ctor);
+            if (perform_promise_then(ctx, thenable, handlers, targets)) {
+                JSValue error = JS_GetException(ctx);
+                js_promise_settle(ctx, promise, error, true);
+                JS_FreeValue(ctx, error);
+            }
+            return JS_UNDEFINED;
+        }
+        /* another species constructor: the general then() with the constructor already read */
+        if (js_create_resolving_functions(ctx, args, promise) < 0) {
+            JS_FreeValue(ctx, ctor);
+            return JS_EXCEPTION;
+        }
+        res = js_promise_then_ctor(ctx, thenable, ctor, vc(args));
+        goto then_done;
+    }
     if (js_create_resolving_functions(ctx, args, promise) < 0)
         return JS_EXCEPTION;
-    rt = ctx->rt;
     if (rt->promise_hook) {
         rt->promise_hook(ctx, JS_PROMISE_HOOK_BEFORE, promise, JS_UNDEFINED,
                          rt->promise_hook_opaque);
     }
     res = JS_Call(ctx, then, thenable, 2, vc(args));
+then_done:
     if (rt->promise_hook) {
         rt->promise_hook(ctx, JS_PROMISE_HOOK_AFTER, promise, JS_UNDEFINED,
                          rt->promise_hook_opaque);
@@ -114364,6 +114398,14 @@ static JSValue js_promise_resolve(JSContext *ctx, JSValueConst this_val,
         JS_FreeValue(ctx, ctor);
         if (is_same)
             return js_dup(argv[0]);
+    }
+    if (js_same_value(ctx, this_val, ctx->promise_ctor)) {
+        /* %Promise%.resolve/reject: the capability's functions are never seen by anyone, so the new promise is settled directly */
+        result_promise = js_promise_new1(ctx, JS_UNDEFINED, resolving_funcs, false);
+        if (JS_IsException(result_promise))
+            return result_promise;
+        js_promise_settle(ctx, result_promise, argv[0], is_reject);
+        return result_promise;
     }
     result_promise = js_new_promise_capability(ctx, resolving_funcs, this_val);
     if (JS_IsException(result_promise))
@@ -114795,12 +114837,8 @@ static __exception int perform_promise_then(JSContext *ctx,
 static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
                                int argc, JSValueConst *argv)
 {
-    JSValue ctor, result_promise, resolving_funcs[2];
-    bool have_promise_hook;
-    JSValueLink link;
+    JSValue ctor;
     JSPromiseData *s;
-    JSRuntime *rt;
-    int i, ret;
 
     s = JS_GetOpaque2(ctx, this_val, JS_CLASS_PROMISE);
     if (!s)
@@ -114809,6 +114847,18 @@ static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
     ctor = JS_SpeciesConstructor(ctx, this_val, JS_UNDEFINED);
     if (JS_IsException(ctor))
         return ctor;
+    return js_promise_then_ctor(ctx, this_val, ctor, argv);
+}
+
+/* then() once the species constructor `ctor` (owned) is known */
+static JSValue js_promise_then_ctor(JSContext *ctx, JSValueConst this_val, JSValue ctor, JSValueConst *argv)
+{
+    JSValue result_promise, resolving_funcs[2];
+    bool have_promise_hook;
+    JSValueLink link;
+    JSRuntime *rt;
+    int i, ret;
+
     rt = ctx->rt;
     // always restore, even if js_new_promise_capability callee removes hook
     have_promise_hook = (rt->promise_hook != NULL);
