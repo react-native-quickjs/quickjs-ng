@@ -12465,8 +12465,22 @@ static bool js_drc_value_is_large(JSValue v)
         }
     case JS_TAG_STRING_ROPE:
         {
+            /* A rope is a node and two references: it retains a large buffer only through a flat child it owns alone. A rope that merely
+               spans many characters (an accumulator that is appended to, parked and taken back by its owner each iteration) retains
+               nothing the owner is not keeping, and forcing a reconcile for it made every iteration pay for one. */
             JSStringRope *r = JS_VALUE_GET_STRING_ROPE(v);
-            return r->len >= JS_DRC_LARGE_VALUE_MIN;
+            int i;
+            if (r->len < JS_DRC_LARGE_VALUE_MIN)
+                return false;
+            for (i = 0; i < 2; i++) {
+                JSValue c = i ? r->right : r->left;
+                if (JS_VALUE_GET_TAG(c) == JS_TAG_STRING && JS_REF_COUNT(JS_VALUE_GET_PTR(c)) == 1) {
+                    JSString *p = JS_VALUE_GET_STRING(c);
+                    if ((uint32_t)(p->len << p->is_wide_char) >= JS_DRC_LARGE_VALUE_MIN)
+                        return true;
+                }
+            }
+            return false;
         }
     case JS_TAG_BIG_INT:
         {
