@@ -11426,6 +11426,20 @@ JSValue JS_NewObject(JSContext *ctx)
 static void js_function_set_properties(JSContext *ctx, JSValue func_obj,
                                        JSAtom name, int len)
 {
+    JSObject *p = JS_VALUE_GET_OBJ(func_obj);
+    if (p->shape->prop_count == 0 && p->extensible && !p->is_exotic && !p->is_prototype) {
+        /* a function object that has no property yet: length and name are added in place, with no descriptor checks */
+        JSProperty *pr = add_property(ctx, p, JS_ATOM_length, JS_PROP_CONFIGURABLE);
+        if (pr) {
+            pr->u.value = js_int32(len);
+            pr = add_property(ctx, p, JS_ATOM_name, JS_PROP_CONFIGURABLE);
+            if (pr) {
+                pr->u.value = JS_AtomToString(ctx, name);
+                return;
+            }
+        }
+        return;     /* allocation failure: the exception is pending */
+    }
     /* ES6 feature non compatible with ES5.1: length is configurable */
     JS_DefinePropertyValue(ctx, func_obj, JS_ATOM_length, js_int32(len),
                            JS_PROP_CONFIGURABLE);
