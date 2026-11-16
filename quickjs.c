@@ -30569,8 +30569,7 @@ static inline __attribute__((always_inline)) int regvm_own_read_hit(
     JSRegPIC *e;
     JSValue v;
 
-    /* A REG_IC_NONE site (the baseline tier names one for every property read)
-       has no cache entry. */
+    /* A REG_IC_NONE site (a baseline function's reads past 65,535 sites) has no cache entry. */
     if (unlikely(site == (int)REG_IC_NONE))
         return 0;
     if (unlikely(JS_VALUE_GET_TAG(recv) != JS_TAG_OBJECT))
@@ -79210,8 +79209,8 @@ static int regvm_encode_and_verify(JSContext *ctx, JSRegIR *ir, int wide,
                     }
                     break;
                 case 's':
-                    /* A PIC site index, or REG_IC_NONE (the baseline tier names
-                       no sites). */
+                    /* A PIC site index, or REG_IC_NONE (a baseline function past
+                       65,535 sites). */
                     if (v != REG_IC_NONE &&
                         (v < 0 || (uint32_t)v >= (uint32_t)pic_count)) {
                         JS_ThrowInternalError(ctx, "regvm: PIC site %u out of range", (uint32_t)v);
@@ -83402,12 +83401,12 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
         if (!fmt)
             continue;
         /* Every `s` operand gets its own dense site (the fused chain read has
-           two). The baseline tier names none: its operands keep REG_IC_NONE,
-           and its functions have a NULL table, so a function with more than
-           65,535 property reads has no site index to overflow there. */
+           two). The baseline tier names them too, so its hot code is cached
+           like any other; a baseline function with more than 65,535 property
+           reads keeps REG_IC_NONE for the rest instead of being refused. */
         for (sp = fmt; (sp = strchr(sp, 's')) != NULL; sp++) {
             sitepos = (int)(sp - fmt);
-            if (fd->regvm_baseline) {
+            if (fd->regvm_baseline && fd->regvm_pic_count >= UINT16_MAX) {
                 in->ops[sitepos] = REG_IC_NONE;
                 continue;
             }
@@ -92156,10 +92155,8 @@ regvm_wire_decode(BCReaderState *s, JSFunctionBytecode *b,
                         goto fail_ins;
                     }
                 } else if (fmt[m] == 's') {
-                    /* The baseline tier names REG_IC_NONE for every property
-                       site and has no site table (pic_count 0); it is the only
-                       writer of that value. */
-                    if (!(sv == (int32_t)REG_IC_NONE && b->regvm_pic_count == 0) &&
+                    /* REG_IC_NONE names no cache entry: a baseline function's sites past 65,535 carry it. */
+                    if (sv != (int32_t)REG_IC_NONE &&
                         (sv < 0 || (uint32_t)sv >= b->regvm_pic_count)) {
                         JS_ThrowSyntaxError(ctx, "register PIC site out of range");
                         goto fail_ins;
@@ -92716,7 +92713,7 @@ static int regvm_validate_code(JSContext *ctx, const JSFunctionBytecode *b)
                     goto done;
                 }
             } else if (fmt[m] == 's') {
-                if (!(v == (int32_t)REG_IC_NONE && b->regvm_pic_count == 0) &&
+                if (v != (int32_t)REG_IC_NONE &&
                     (v < 0 || (uint32_t)v >= b->regvm_pic_count)) {
                     JS_ThrowSyntaxError(ctx, "register PIC site out of range");
                     goto done;
