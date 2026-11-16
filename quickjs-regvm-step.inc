@@ -4710,6 +4710,37 @@ static uint8_t *REGVM_CC regvm_s_ROP_put_field(uint8_t *ip, JSValue *fr, JSRegRu
     return NULL;
 }
 
+static uint8_t *REGVM_CC regvm_s_ROP_put_field_cn(uint8_t *ip, JSValue *fr, JSRegRun *rf, JSContext *ctx)
+{
+    JSFunctionBytecode *b = rf->b;
+    JSRegPIC *pic = rf->pic;
+    uint8_t *rpc = ip;
+    int op = *rpc++;
+    JSValue ret_val = JS_UNDEFINED;
+    JSValue *regs = fr;
+    JSValue *arg_buf = rf->arg_buf;
+    int argc = rf->argc;
+    (void)b; (void)pic; (void)rpc; (void)op; (void)ret_val; (void)regs; (void)arg_buf; (void)argc;
+ {
+                int r = RD_REG();
+                JSAtom atom = RD_U32();
+                int site = RD_U16();
+                JSValue cv = RD_U8() ? JS_NULL : JS_UNDEFINED;
+                REGVM_CAPTURE_IP_MONO(rpc - 1);
+                if (site != REG_IC_NONE) {
+                    if (regvm_put_field_ic(ctx, b, &pic, regs[r], atom, cv, site) < 0)
+                        goto exception;
+                } else if (JS_SetPropertyInternal2(ctx, regs[r], atom, cv,
+                                                   regs[r], JS_PROP_THROW_STRICT) < 0) {
+                    goto exception;
+                }
+                REGVM_NEXT();
+            }
+ exception:
+    rf->ret = JS_EXCEPTION;
+    return NULL;
+}
+
 static uint8_t *REGVM_CC regvm_s_ROP_put_field_xfer(uint8_t *ip, JSValue *fr, JSRegRun *rf, JSContext *ctx)
 {
     JSFunctionBytecode *b = rf->b;
@@ -6596,6 +6627,7 @@ static const regvm_handler regvm_step_table[ROP_COUNT] = {
     [ROP_local_rmw_branch] = regvm_s_ROP_local_rmw_branch,
     [ROP_put_element_xfer] = regvm_s_ROP_put_element_xfer,
     [ROP_put_field_xfer] = regvm_s_ROP_put_field_xfer,
+    [ROP_put_field_cn] = regvm_s_ROP_put_field_cn,
     [ROP_binary_cpool] = regvm_s_ROP_binary_cpool,
     [ROP_branch_cmp_reg_reg_s] = regvm_s_ROP_branch_cmp_reg_reg_s,
     [ROP_binary_imm_s] = regvm_s_ROP_binary_imm_s,
@@ -6842,6 +6874,7 @@ static const uint8_t regvm_step_covered[ROP_COUNT] = {
     [ROP_local_rmw_branch] = 1,
     [ROP_put_element_xfer] = 1,
     [ROP_put_field_xfer] = 1,
+    [ROP_put_field_cn] = 1,
     [ROP_binary_cpool] = 1,
     [ROP_branch_cmp_reg_reg_s] = 1,
     [ROP_binary_imm_s] = 1,

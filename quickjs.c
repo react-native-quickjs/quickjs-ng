@@ -32435,6 +32435,7 @@ typedef uint8_t *(*regvm_handler)(uint8_t *ip, JSValue *fr, JSRegRun *f,
 #define T_SZ_RABS  10
 #define T_SZ_RRAS  11    /* "rras"  */
 #define T_SZ_RASR  11    /* "rasr"  */
+#define T_SZ_RASB  10    /* "rasb"  */
 /* fused chain read: d1,r1,atom1,site1,d2,r2,atom2,site2 */
 #define T_SZ_CHAIN 21    /* "rrasrras" */
 #define T_SZ_T      5    /* "t"     */
@@ -32883,6 +32884,7 @@ static uint8_t *REGVM_CC regvm_t_local_check_init(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_var_ref_check(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_var_ref_check_init(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_local_field_1(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_put_field_cn(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_local_field_2(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_local_field_3(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_new_object(REGVM_ARGS);
@@ -33251,6 +33253,7 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(put_element, regvm_t_put_element) \
     X(put_element_xfer, regvm_t_put_element_xfer) \
     X(put_field_xfer, regvm_t_cold) \
+    X(put_field_cn, regvm_t_put_field_cn) \
     X(put_global, regvm_t_put_global) \
     X(put_local, regvm_t_put_local) \
     X(put_local_s0, regvm_t_put_local_s0) \
@@ -33444,6 +33447,74 @@ static uint8_t *REGVM_CC regvm_t_to_loop(REGVM_ARGS)
     js_regvm_count[*ip]--;
 #endif
     return ip;
+}
+
+/* A store of undefined or null: put_field without a register for the value. The value is never counted, so an own-slot store only releases the old
+   value. */
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_field_cn_slow(REGVM_ARGS)
+{
+    int r = T_REG(1);
+    JSAtom atom = (JSAtom)T_U32(3);
+    int site = T_REG(7);
+    JSValue cv = ip[9] ? JS_NULL : JS_UNDEFINED;
+
+    REGVM_CAPTURE_IP();
+    if (site != REG_IC_NONE) {
+        if (regvm_put_field_ic(ctx, f->b, &f->pic, FR(r), atom, cv, site) < 0)
+            T_FAIL();
+        T_NEXT(T_SZ_RASB);
+    }
+    if (JS_SetPropertyInternal2(ctx, FR(r), atom, cv, FR(r), JS_PROP_THROW_STRICT) < 0)
+        T_FAIL();
+    T_NEXT(T_SZ_RASB);
+}
+
+static uint8_t *REGVM_CC regvm_t_put_field_cn(REGVM_ARGS)
+{
+    int r = T_REG(1);
+    int site = T_REG(7);
+    JSValue cv = ip[9] ? JS_NULL : JS_UNDEFINED;
+
+    if (f->pic != NULL) {
+        JSValue recv = FR(r);
+
+        if (JS_VALUE_GET_TAG(recv) == JS_TAG_OBJECT) {
+            JSObject *p = JS_VALUE_GET_OBJ(recv);
+            JSRegPIC *e = &f->pic[site];
+
+            if (likely(e->shape == p->shape) && e->kind == REG_PIC_OWN_W) {
+                JSValue *slot = (JSValue *)((char *)p->prop + e->slot_off);
+                JSValue old = *slot;
+
+                AOT_PROF_STORE(f->b, site, p->shape, p->shape, (int)(e->slot_off / sizeof(JSProperty)), AOT_STORE_OWN);
+#if JS_ENABLE_IC
+                if (unlikely(p->is_prototype))
+                    ic_watchpoint_bump(ctx->rt);
+#endif
+                if (Y_YOUNG(p)) {
+                    *slot = cv;
+                    T_NEXT(T_SZ_RASB);
+                }
+                js_aot_content_store(ctx->rt, p, e->slot_off / sizeof(JSProperty), cv);
+                *slot = cv;
+                if (unlikely(JS_VALUE_HAS_REF_COUNT(old)) &&
+                    unlikely(--JS_REF_COUNT(JS_VALUE_GET_PTR(old)) <= 0)) {
+                    f->set_v = old;
+                    __attribute__((musttail))
+                        return regvm_t_free_slow(ip + T_SZ_RASB, fr, f, ctx);
+                }
+                T_NEXT(T_SZ_RASB);
+            }
+            {
+                int ah = regvm_put_field_add_hit(ctx, f->b, f->pic, p, cv, site, 1);
+                if (ah > 0)
+                    T_NEXT(T_SZ_RASB);
+                if (ah < 0)
+                    T_FAIL();
+            }
+        }
+    }
+    __attribute__((musttail)) return regvm_t_put_field_cn_slow(REGVM_PASS);
 }
 
 static uint8_t *REGVM_CC regvm_t_dispatch(REGVM_ARGS)
@@ -39071,6 +39142,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
             [ROP_debug] = REGVM_MONO_ENTRY(L_ROP_debug),
             [ROP_put_field] = REGVM_MONO_ENTRY(L_ROP_put_field),
             [ROP_put_field_xfer] = REGVM_MONO_ENTRY(L_ROP_put_field_xfer),
+            [ROP_put_field_cn] = REGVM_MONO_ENTRY(L_ROP_put_field_cn),
             [ROP_define_field] = REGVM_MONO_ENTRY(L_ROP_define_field),
             [ROP_object_fill] = REGVM_MONO_ENTRY(L_ROP_object_fill),
             [ROP_get_private] = REGVM_MONO_ENTRY(L_ROP_get_private),
@@ -40226,6 +40298,21 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 if (JS_SetPropertyInternal2(ctx, regs[r], atom, js_dup(regs[v]),
                                             regs[r], JS_PROP_THROW_STRICT) < 0)
                     goto exception;
+                REGVM_NEXT();
+            }
+            L_ROP_put_field_cn: {
+                int r = RD_REG();
+                JSAtom atom = RD_U32();
+                int site = RD_U16();
+                JSValue cv = RD_U8() ? JS_NULL : JS_UNDEFINED;
+                REGVM_CAPTURE_IP_MONO(rpc - 1);
+                if (site != REG_IC_NONE) {
+                    if (regvm_put_field_ic(ctx, b, &pic, regs[r], atom, cv, site) < 0)
+                        goto exception;
+                } else if (JS_SetPropertyInternal2(ctx, regs[r], atom, cv,
+                                                   regs[r], JS_PROP_THROW_STRICT) < 0) {
+                    goto exception;
+                }
                 REGVM_NEXT();
             }
             /* The transfer form: the value is dead here, so its reference moves
@@ -42905,6 +42992,23 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                     if (JS_IsException(val))
                         goto exception;
                     SET_REG_P(d, val);
+                    REGVM_NEXT();
+                }
+
+        case ROP_put_field_cn:
+     {
+                    int r = RD_REG();
+                    JSAtom atom = RD_U32();
+                    int site = RD_U16();
+                    JSValue cv = RD_U8() ? JS_NULL : JS_UNDEFINED;
+                    f->cap_ip = rpc - 1;
+                    if (site != REG_IC_NONE) {
+                        if (regvm_put_field_ic(ctx, b, &f->pic, regs[r], atom, cv, site) < 0)
+                            goto exception;
+                    } else if (JS_SetPropertyInternal2(ctx, regs[r], atom, cv,
+                                                       regs[r], JS_PROP_THROW_STRICT) < 0) {
+                        goto exception;
+                    }
                     REGVM_NEXT();
                 }
 
@@ -68122,6 +68226,7 @@ static const char *const regvm_rop_fmt[ROP_COUNT] = {
     [ROP_put_element] = "rrr",
     [ROP_put_element_xfer] = "rrr",
     [ROP_put_field_xfer] = "rasr",
+    [ROP_put_field_cn] = "rasb",
     [ROP_define_element] = "rrr",
     [ROP_get_length] = "rrs",
     [ROP_super_get] = "rrrr",
@@ -68540,6 +68645,7 @@ static void js_aot_scan_bytecode(JSFunctionBytecode *b, JSAotScan *s, int depth)
         switch (op) {
         case ROP_put_field:
         case ROP_put_field_xfer:
+        case ROP_put_field_cn:
         case ROP_define_field:
         case ROP_define_method:
         case ROP_define_class:
@@ -79859,7 +79965,8 @@ static void regvm_fuse_const_operand(JSContext *ctx, JSRegIR *ir,
     unsigned char *drop = NULL;
     int *remap = NULL, *first = NULL;
 
-    if (n < 2 || n_values <= 0 || !regvm_ir_has_rop(ir, ROP_binary, -1, -1))
+    if (n < 2 || n_values <= 0 ||
+        (!regvm_ir_has_rop(ir, ROP_binary, -1, -1) && !regvm_ir_has_rop(ir, ROP_put_field, -1, -1)))
         return;
     nref = js_malloc(ctx, (size_t)n_values);
     drop = js_mallocz(ctx, (size_t)n);
@@ -79874,6 +79981,19 @@ static void regvm_fuse_const_operand(JSContext *ctx, JSRegIR *ir,
         JSRegInsn *ld = &ir->insns[i], *bn = &ir->insns[i + 1];
         int dc, K, sub;
 
+        if ((ld->rop == ROP_load_undefined || ld->rop == ROP_load_null) && ld->n_ops == 1) {
+            /* A store of undefined or null whose value has no other reader needs no register for it. */
+            int dcu = ld->ops[0];
+            if (dcu < 0 || dcu >= n_values || nref[dcu] != 2)
+                continue;
+            if (bn->rop == ROP_put_field && bn->n_ops == 4 && bn->ops[3] == dcu &&
+                bn->ops[0] != dcu) {
+                bn->rop = ROP_put_field_cn;
+                bn->ops[3] = ld->rop == ROP_load_null;
+                drop[i] = 1;
+            }
+            continue;
+        }
         if (ld->rop == ROP_load_const) {
             /* A constant-pool or atom operand needs no register: the pool value
                is owned by the bytecode and an atom value is made for the

@@ -604,6 +604,9 @@ typedef enum JSRegOpcode {
 
     ROP_get_arg2,
 
+    /* ROP_put_field whose value is undefined (kind 0) or null (kind 1), so the store needs no register for it. */
+    ROP_put_field_cn,
+
     ROP_COUNT
 } JSRegOpcode;
 
