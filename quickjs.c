@@ -51473,6 +51473,22 @@ static __exception int next_token(JSParseState *s)
             JSValue ret;
             const uint8_t *p1;
             int flags;
+            if (p[0] >= '0' && p[0] <= '9') {
+                /* a decimal integer of up to nine digits, with no leading zero, followed by punctuation or space: the value is read
+                   directly. Anything else (a dot, an exponent, a separator, a suffix, a letter, a non-ASCII byte) takes the general reader. */
+                const uint8_t *q = p;
+                int32_t iv = 0;
+                while (q - p < 9 && *q >= '0' && *q <= '9')
+                    iv = iv * 10 + (*q++ - '0');
+                if ((q - p == 1 || p[0] != '0') && q > p &&
+                    !((*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') ||
+                      *q == '.' || *q == '_' || *q == '$' || *q == '\\' || *q >= 0x80)) {
+                    p = q;
+                    s->token.val = TOK_NUMBER;
+                    s->token.u.num.val = js_int32(iv);
+                    break;
+                }
+            }
             flags = ATOD_ACCEPT_BIN_OCT | ATOD_ACCEPT_LEGACY_OCTAL |
                 ATOD_ACCEPT_UNDERSCORES | ATOD_ACCEPT_SUFFIX;
             ret = js_atof(s->ctx, (const char *)p, (const char **)&p, 0,
