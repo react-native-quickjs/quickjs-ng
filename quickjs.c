@@ -1015,6 +1015,8 @@ struct JSRuntime {
     /* Young collections (js_gc_young): the number run since the last full one, the heap size after the last full one, and a request for a full one. */
     uint8_t gc_young_streak;
     bool gc_need_full;
+    /* Set while full collections free most of the heap they walk: a young collection then only finds part of what the next full one would. */
+    bool gc_young_off;
     size_t gc_full_after;
     /* What the collector has cost and found, for js_gc_admit: cycles spent in collections, the runtime's start, the heap size the last collection left,
        and whether the last collection found at least a sixteenth of the allocation it swept to be garbage (gc_yield_ok; true until one has run). */
@@ -14077,6 +14079,12 @@ static void js_gc_passes(JSRuntime *rt, bool young, uint64_t t0, size_t sz0)
         size_t swept = young ? (s_in > rt->gc_after_last ? s_in - rt->gc_after_last : 0) : s_in;
 
         rt->gc_yield_ok = freed >= (swept >> 4);
+        if (!young) {
+            if (freed >= (s_in >> 1))
+                rt->gc_young_off = true;
+            else if (freed < (s_in >> 2))
+                rt->gc_young_off = false;
+        }
         rt->gc_after_last = s_out;
         rt->gc_spent += js_cycles() - c_in;
     }
@@ -14148,7 +14156,7 @@ static bool js_gc_pick_young(JSRuntime *rt)
 {
     if (js_gc_young_on < 0)
         js_gc_young_on = getenv("QJS_NOYOUNGGC") == NULL;
-    return js_gc_young_on && !rt->gc_need_full && rt->gc_young_streak < 7 && rt->gc_full_after != 0;
+    return js_gc_young_on && !rt->gc_young_off && !rt->gc_need_full && rt->gc_young_streak < 7 && rt->gc_full_after != 0;
 }
 
 /* The collection at a safepoint, with the registers pinned and the parked values drained by the caller (js_drc_reconcile). */
