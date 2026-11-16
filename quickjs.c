@@ -113779,10 +113779,19 @@ typedef struct JSPromiseFunctionData {
     JSPromiseFunctionDataResolved *presolved;
 } JSPromiseFunctionData;
 
+/* One reaction of a promise to its settling, for both outcomes. It is laid out as a JSJobEntry whose five arguments are the
+   ones promise_reaction_job takes (the capability's two functions, the handler for the outcome, the outcome, the value), so
+   when the promise settles the same block moves from the promise's reaction list to the job queue. */
 typedef struct JSPromiseReactionData {
-    struct list_head link; /* not used in promise_reaction_job */
+    struct list_head link;
+    JSContext *ctx;
+    JSJobFunc *job_func;
+    int argc;
     JSValue resolving_funcs[2];
-    JSValue handler;
+    JSValue handler;            /* the fulfilment handler, then the handler of the outcome once settled */
+    JSValue is_reject;
+    JSValue value;
+    JSValue reject_handler;     /* not an argument of the job: moved to `handler` when the promise is rejected */
 } JSPromiseReactionData;
 
 JSPromiseStateEnum JS_PromiseState(JSContext *ctx, JSValueConst promise)
@@ -113850,6 +113859,7 @@ static void promise_reaction_data_free(JSRuntime *rt,
     JS_FreeValueRT(rt, rd->resolving_funcs[0]);
     JS_FreeValueRT(rt, rd->resolving_funcs[1]);
     JS_FreeValueRT(rt, rd->handler);
+    JS_FreeValueRT(rt, rd->reject_handler);
     js_free_rt(rt, rd);
 }
 
@@ -113932,13 +113942,32 @@ void JS_SetHostPromiseRejectionTracker(JSRuntime *rt,
     rt->host_promise_rejection_tracker_opaque = opaque;
 }
 
+_Static_assert(offsetof(JSPromiseReactionData, resolving_funcs) == offsetof(JSJobEntry, argv),
+               "a reaction is laid out as a job entry");
+
+/* Queues the reaction `rd` (unlinked) as a job for the outcome `is_reject` with `value` */
+static void promise_reaction_enqueue(JSContext *ctx, JSPromiseReactionData *rd, bool is_reject, JSValueConst value)
+{
+    JSRuntime *rt = ctx->rt;
+    assert(!rt->in_free);
+    if (is_reject) {
+        JS_FreeValueRT(rt, rd->handler);
+        rd->handler = rd->reject_handler;
+    } else {
+        JS_FreeValueRT(rt, rd->reject_handler);
+    }
+    rd->reject_handler = JS_UNDEFINED;
+    rd->is_reject = js_bool(is_reject);
+    rd->value = js_dup(value);
+    list_add_tail(&rd->link, &rt->job_list);
+}
+
 static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
                                       JSValueConst value, bool is_reject)
 {
     JSPromiseData *s = JS_GetOpaque(promise, JS_CLASS_PROMISE);
     struct list_head *el, *el1;
     JSPromiseReactionData *rd;
-    JSValueConst args[5];
 
     if (!s || s->promise_state != JS_PROMISE_PENDING)
         return; /* should never happen */
@@ -113957,22 +113986,10 @@ static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
 
     call_promise_rejection_tracker(ctx, promise, false);
 
-    list_for_each_safe(el, el1, &s->promise_reactions[is_reject]) {
-        rd = list_entry(el, JSPromiseReactionData, link);
-        args[0] = rd->resolving_funcs[0];
-        args[1] = rd->resolving_funcs[1];
-        args[2] = rd->handler;
-        args[3] = js_bool(is_reject);
-        args[4] = value;
-        JS_EnqueueJob(ctx, promise_reaction_job, 5, args);
-        list_del(&rd->link);
-        promise_reaction_data_free(ctx->rt, rd);
-    }
-
-    list_for_each_safe(el, el1, &s->promise_reactions[1 - is_reject]) {
+    list_for_each_safe(el, el1, &s->promise_reactions[0]) {
         rd = list_entry(el, JSPromiseReactionData, link);
         list_del(&rd->link);
-        promise_reaction_data_free(ctx->rt, rd);
+        promise_reaction_enqueue(ctx, rd, is_reject, value);
     }
 }
 
@@ -114213,6 +114230,7 @@ static void js_promise_mark(JSRuntime *rt, JSValueConst val,
             JS_MarkValue(rt, rd->resolving_funcs[0], mark_func);
             JS_MarkValue(rt, rd->resolving_funcs[1], mark_func);
             JS_MarkValue(rt, rd->handler, mark_func);
+            JS_MarkValue(rt, rd->reject_handler, mark_func);
         }
     }
     JS_MarkValue(rt, s->promise_result, mark_func);
@@ -114805,44 +114823,30 @@ static __exception int perform_promise_then(JSContext *ctx,
                                             JSValueConst *cap_resolving_funcs)
 {
     JSPromiseData *s = JS_GetOpaque(promise, JS_CLASS_PROMISE);
-    JSPromiseReactionData *rd_array[2], *rd;
-    int i, j;
+    JSPromiseReactionData *rd;
+    JSValueConst handler[2];
+    int i;
 
-    rd_array[0] = NULL;
-    rd_array[1] = NULL;
-    for(i = 0; i < 2; i++) {
-        JSValueConst handler;
-        rd = js_mallocz(ctx, sizeof(*rd));
-        if (!rd) {
-            if (i == 1)
-                promise_reaction_data_free(ctx->rt, rd_array[0]);
-            return -1;
-        }
-        for(j = 0; j < 2; j++)
-            rd->resolving_funcs[j] = js_dup(cap_resolving_funcs[j]);
-        handler = resolve_reject[i];
-        if (!JS_IsFunction(ctx, handler))
-            handler = JS_UNDEFINED;
-        rd->handler = js_dup(handler);
-        rd_array[i] = rd;
-    }
+    rd = js_malloc(ctx, sizeof(*rd));
+    if (!rd)
+        return -1;
+    rd->ctx = ctx;
+    rd->job_func = promise_reaction_job;
+    rd->argc = 5;
+    rd->resolving_funcs[0] = js_dup(cap_resolving_funcs[0]);
+    rd->resolving_funcs[1] = js_dup(cap_resolving_funcs[1]);
+    for(i = 0; i < 2; i++)
+        handler[i] = JS_IsFunction(ctx, resolve_reject[i]) ? resolve_reject[i] : JS_UNDEFINED;
+    rd->handler = js_dup(handler[0]);
+    rd->reject_handler = js_dup(handler[1]);
+    rd->is_reject = JS_FALSE;
+    rd->value = JS_UNDEFINED;
 
     if (s->promise_state == JS_PROMISE_PENDING) {
-        for(i = 0; i < 2; i++)
-            list_add_tail(&rd_array[i]->link, &s->promise_reactions[i]);
+        list_add_tail(&rd->link, &s->promise_reactions[0]);
     } else {
-        JSValueConst args[5];
         call_promise_rejection_tracker(ctx, promise, true);
-        i = s->promise_state - JS_PROMISE_FULFILLED;
-        rd = rd_array[i];
-        args[0] = rd->resolving_funcs[0];
-        args[1] = rd->resolving_funcs[1];
-        args[2] = rd->handler;
-        args[3] = js_bool(i);
-        args[4] = s->promise_result;
-        JS_EnqueueJob(ctx, promise_reaction_job, 5, args);
-        for(i = 0; i < 2; i++)
-            promise_reaction_data_free(ctx->rt, rd_array[i]);
+        promise_reaction_enqueue(ctx, rd, s->promise_state == JS_PROMISE_REJECTED, s->promise_result);
     }
     s->is_handled = true;
     return 0;
