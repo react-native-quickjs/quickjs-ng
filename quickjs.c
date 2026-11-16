@@ -17207,7 +17207,7 @@ static bool js_get_fast_array_element(JSContext *ctx, JSObject *p,
  * returns that atom's own JSString. Re-deriving the atom from the shape turns a
  * bookkeeping bug into a miss, and the TMASK test is required: two objects with
  * an accessor at the same slot share a shape. */
-static bool js_forinreg_lookup(JSRuntime *rt, JSObject *p, JSValueConst prop,
+static inline __attribute__((always_inline)) bool js_forinreg_lookup(JSRuntime *rt, JSObject *p, JSValueConst prop,
                                JSValue *pval)
 {
     JSShapeProperty *prs;
@@ -34713,6 +34713,19 @@ static uint8_t *REGVM_CC regvm_t_unary(REGVM_ARGS)
     if (likely(regvm_unary_num_fast(sub, FR(s), &out))) {
         T_SET_NEXT_B(d, out, T_SZ_RBR);
     }
+    if ((sub == REG_UN_TYPEOF_IS_FUNCTION || sub == REG_UN_TYPEOF_IS_UNDEFINED) &&
+        JS_VALUE_GET_TAG(FR(s)) == JS_TAG_OBJECT) {
+        /* an object is "undefined" only when it is the host's document.all stand-in and a "function" when
+           it is callable; a proxy decides by its target, left to the slow half */
+        JSObject *po = JS_VALUE_GET_OBJ(FR(s));
+
+        if (likely(!po->is_HTMLDDA && po->class_id != JS_CLASS_PROXY)) {
+            bool callable = po->class_id == JS_CLASS_BYTECODE_FUNCTION ||
+                            ctx->rt->class_array[po->class_id].call != NULL;
+            out = js_bool(sub == REG_UN_TYPEOF_IS_FUNCTION ? callable : false);
+            T_SET_NEXT_B(d, out, T_SZ_RBR);
+        }
+    }
     __attribute__((musttail)) return regvm_t_unary_slow(REGVM_PASS);
 }
 
@@ -35596,6 +35609,13 @@ static uint8_t *REGVM_CC regvm_t_load_const(REGVM_ARGS)
 
     if (likely(kind == REG_CONST_CPOOL))
         T_SET_NEXT_B(d,f->b->cpool[T_U32(4)], T_SZ_RBC);
+    if (kind == REG_CONST_ATOM && !__JS_AtomIsTaggedInt(T_U32(4))) {
+        /* a string atom's value is the atom's own string */
+        JSAtomStruct *ap = ctx->rt->atom_array[T_U32(4)];
+
+        if (likely(ap->atom_type == JS_ATOM_TYPE_STRING))
+            T_SET_NEXT_B(d, JS_MKPTR(JS_TAG_STRING, ap), T_SZ_RBC);
+    }
     __attribute__((musttail)) return regvm_t_load_const_slow(REGVM_PASS);
 }
 
