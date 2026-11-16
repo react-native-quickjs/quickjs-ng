@@ -12589,6 +12589,16 @@ static void js_drc_zero_slow(JSRuntime *rt, JSValue v)
             DRC_ST(drc_st_park_obj);
             return;
         }
+        /* Any other object that does not hold a large buffer is parked the same way: it stays on its list, and the reconcile frees it
+           from the array in order instead of walking a list of cold neighbours. */
+        if (js_drc_zarray && !js_drc_value_is_large(v) &&
+            (rt->zpark_len < rt->zpark_cap || js_drc_zpark_grow(rt))) {
+            rt->zpark[rt->zpark_len++] = p;
+            JS_GC_IN_ZCT(p) = 1;
+            rt->zct_nobj++;
+            DRC_ST(drc_st_park_obj);
+            return;
+        }
     }
     if (js_drc_value_is_large(v)) {
         /* One large value can dominate the parked memory before allocation
@@ -13066,8 +13076,10 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
             p = rt->zpark[i];
             assert(JS_REF_COUNT(p) == 0 && JS_GC_IN_ZCT(p));
             DRC_ST(drc_st_freed);
-            if (likely(!((JSObject *)p)->has_weak_ref))
+            if (likely(((JSObject *)p)->class_id == JS_CLASS_OBJECT && !((JSObject *)p)->has_weak_ref))
                 free_plain_object(rt, (JSObject *)p, &facc);
+            else if (((JSObject *)p)->class_id == JS_CLASS_ARRAY && !((JSObject *)p)->has_weak_ref)
+                free_array_object(rt, (JSObject *)p);
             else
                 free_gc_object(rt, p);
         }
