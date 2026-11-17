@@ -49659,9 +49659,14 @@ static void js_async_generator_resolve_or_reject(JSContext *ctx,
 
     next = list_entry(s->queue.next, JSAsyncGeneratorRequest, link);
     list_del(&next->link);
-    ret = JS_Call(ctx, next->resolving_funcs[is_reject], JS_UNDEFINED, 1,
-                  &result);
-    JS_FreeValue(ctx, ret);
+    if (JS_IsUndefined(next->resolving_funcs[0])) {
+        /* the request's promise is an intrinsic promise with no resolving functions: settle it directly */
+        js_promise_settle(ctx, next->promise, result, is_reject);
+    } else {
+        ret = JS_Call(ctx, next->resolving_funcs[is_reject], JS_UNDEFINED, 1,
+                      &result);
+        JS_FreeValue(ctx, ret);
+    }
     JS_FreeValue(ctx, next->result);
     JS_FreeValue(ctx, next->promise);
     JS_FreeValue(ctx, next->resolving_funcs[0]);
@@ -49881,9 +49886,17 @@ static JSValue js_async_generator_next(JSContext *ctx, JSValueConst this_val,
     JSValue promise, resolving_funcs[2];
     JSAsyncGeneratorRequest *req;
 
-    promise = JS_NewPromiseCapability(ctx, resolving_funcs);
-    if (JS_IsException(promise))
-        return JS_EXCEPTION;
+    if (s) {
+        resolving_funcs[0] = resolving_funcs[1] = JS_UNDEFINED;
+        promise = js_promise_new1(ctx, JS_UNDEFINED, resolving_funcs, false);
+        if (JS_IsException(promise))
+            return JS_EXCEPTION;
+        resolving_funcs[0] = resolving_funcs[1] = JS_UNDEFINED;
+    } else {
+        promise = JS_NewPromiseCapability(ctx, resolving_funcs);
+        if (JS_IsException(promise))
+            return JS_EXCEPTION;
+    }
     if (!s) {
         JSValue err, res2;
         JS_ThrowTypeError(ctx, "not an AsyncGenerator object");
