@@ -70302,6 +70302,7 @@ static bool regvm_op_light_unsafe(int op)
     case ROP_make_closure:
     case ROP_set_name:
     case ROP_put_arg_xfer:
+    case ROP_rest:             /* reads the record's argc/argv */
         return true;
     default:
         return !regvm_is_threaded[op] || regvm_threaded[op] == regvm_t_cold;
