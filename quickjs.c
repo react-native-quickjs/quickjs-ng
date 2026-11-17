@@ -1715,6 +1715,7 @@ typedef struct JSVarScope {
     int first;   /* index into fd->vars of the last variable in this scope */
     uint8_t has_using : 1; /* scope has using declarations */
     uint8_t is_await_using : 1; /* scope has await using declarations */
+    uint8_t tail_state; /* 0 unknown, 1 the chain ends at ARG_SCOPE_END, 2 it ends at -1: set while resolving names */
     int using_label_catch; /* label for catch handler (-1 if none) */
     int using_label_end;   /* label for end of disposal block (-1 if none) */
 } JSVarScope;
@@ -50221,6 +50222,7 @@ typedef struct JSFunctionDef {
 
     JSVarDef *vars;
     uint32_t *vars_htab; // indexes into vars[]
+    bool has_with_var; /* some variable is a `with` object holder */
     int var_size; /* allocated size for vars[] */
     int var_count;
     JSVarDef *args;
@@ -53014,6 +53016,7 @@ static int push_scope(JSParseState *s) {
         fd->scopes[scope].parent = fd->scope_level;
         fd->scopes[scope].first = fd->scope_first;
         fd->scopes[scope].has_using = 0;
+        fd->scopes[scope].tail_state = 0;
         fd->scopes[scope].is_await_using = 0;
         fd->scopes[scope].using_label_catch = -1;
         fd->scopes[scope].using_label_end = -1;
@@ -53075,6 +53078,8 @@ static int add_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
     memset(vd, 0, sizeof(*vd));
     vd->var_name = JS_DupAtom(ctx, name);
     vd->func_pool_idx = -1;
+    if (name == JS_ATOM__with_)
+        fd->has_with_var = true;
     if (update_var_htab(ctx, fd))
         return -1;
     return fd->var_count - 1;
@@ -62580,6 +62585,7 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
     fd->scopes[0].first = -1;
     fd->scopes[0].parent = -1;
     fd->scopes[0].has_using = 0;
+    fd->scopes[0].tail_state = 0;
     fd->scopes[0].is_await_using = 0;
     fd->scopes[0].using_label_catch = -1;
     fd->scopes[0].using_label_end = -1;
@@ -63471,6 +63477,27 @@ static inline void capture_var(JSFunctionDef *s, JSVarDef *vd)
 }
 
 /* return the position of the next opcode */
+/* The end of a scope's variable chain (-1, or ARG_SCOPE_END when the chain runs through the argument scope), remembered per scope. */
+static int scope_chain_end(JSFunctionDef *fd, int scope_level)
+{
+    JSVarScope *sc = &fd->scopes[scope_level];
+    int idx;
+
+    if (sc->tail_state == 0) {
+        for (idx = sc->first; idx >= 0; idx = fd->vars[idx].scope_next)
+            ;
+        sc->tail_state = idx == ARG_SCOPE_END ? 1 : 2;
+    }
+    return sc->tail_state == 1 ? ARG_SCOPE_END : -1;
+}
+
+/* A function with a variable table and no `with` holder names every variable it has in the table, so a name the table lacks cannot be
+   found by walking a scope chain; the walk is skipped and only the chain's end is needed. */
+static inline bool scope_walk_skippable(JSFunctionDef *fd, JSAtom var_name)
+{
+    return fd->vars_htab != NULL && !fd->has_with_var && find_var_htab(fd, var_name) < 0;
+}
+
 static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                              JSAtom var_name, int scope_level, int op,
                              DynBuf *bc, uint8_t *bc_buf,
@@ -63493,7 +63520,10 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
 
     /* resolve local scoped variables */
     var_idx = -1;
-    for (idx = s->scopes[scope_level].first; idx >= 0;) {
+    idx = s->scopes[scope_level].first;
+    if (idx >= 0 && scope_walk_skippable(s, var_name))
+        idx = scope_chain_end(s, scope_level);
+    for (; idx >= 0;) {
         vd = &s->vars[idx];
         if (vd->var_name == var_name) {
             if (op == OP_scope_put_var || op == OP_scope_make_ref) {
@@ -63658,7 +63688,10 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
     for (fd = s; fd->parent;) {
         scope_level = fd->parent_scope_level;
         fd = fd->parent;
-        for (idx = fd->scopes[scope_level].first; idx >= 0;) {
+        idx = fd->scopes[scope_level].first;
+        if (idx >= 0 && scope_walk_skippable(fd, var_name))
+            idx = scope_chain_end(fd, scope_level);
+        for (; idx >= 0;) {
             vd = &fd->vars[idx];
             if (vd->var_name == var_name) {
                 if (op == OP_scope_put_var || op == OP_scope_make_ref) {
@@ -87857,6 +87890,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     /* recompute scope linkage */
     for (scope = 0; scope < fd->scope_count; scope++) {
         fd->scopes[scope].first = -1;
+        fd->scopes[scope].tail_state = 0;
     }
     if (fd->has_parameter_expressions) {
         /* special end of variable list marker for the argument scope */
