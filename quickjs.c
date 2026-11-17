@@ -2226,6 +2226,9 @@ typedef struct JSFunctionBytecode {
        recomputes it from the table it finds. */
     uint8_t aot_call_ready, aot_light;
     uint8_t aot_state;
+    /* A class constructor (it begins with check_ctor or init_ctor): a compiled entry takes no plain call for it, whose construct check needs the
+       record frame, and a construct from compiled code does not pass through that entry. */
+    uint8_t aot_ctor;
     /* The function is the constructor of a contracted layout (the unit says so at
        bind): creating its function object builds that layout's chain. */
     uint8_t aot_layout_ctor;
@@ -36462,6 +36465,29 @@ static void js_field_tpl_mark(JSRuntime *rt, JSFieldTpl *tp, JS_MarkFunc *mark_f
     }
 }
 
+/* Whether the register program starts as a class constructor's does: within its first few instructions comes check_ctor or init_ctor. */
+static int js_aot_is_class_ctor(JSRuntime *rt, JSFunctionBytecode *cb)
+{
+    const uint8_t *p = cb->regvm_code, *end;
+    int n;
+
+    if (p == NULL)
+        return 0;
+    end = p + cb->regvm_len;
+    for (n = 0; n < 6 && p < end; n++) {
+        int op = *p, sz;
+        if (op == ROP_check_ctor || op == ROP_init_ctor)
+            return 1;
+        if (op >= ROP_COUNT)
+            return 0;
+        sz = regvm_rop_wsize(rt->regvm_rop_info, op);
+        if (sz < 0)
+            return 0;
+        p += 1 + sz;
+    }
+    return 0;
+}
+
 static bool regvm_field_code_constant(JSRuntime *rt, JSFunctionBytecode *cb)
 {
     const uint8_t *p = cb->regvm_code, *end;
@@ -38665,6 +38691,10 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_check_ctor_throw(REGV
 static uint8_t *REGVM_CC regvm_t_check_ctor(REGVM_ARGS)
 {
     if (likely(f->flags & (JS_CALL_FLAG_CONSTRUCTOR | REGVM_FLAG_LIGHT_CTOR)))
+        T_NEXT(1);
+    /* A compiled entry of a class constructor is only taken by a construct (a plain call goes to the record path), so the
+       interpreter finishing it after a deopt is running a construct. */
+    if ((f->flags & REGVM_FLAG_C_ENTRY) && f->b->aot_ctor)
         T_NEXT(1);
     /* a light frame is only ever a construct (flagged) or a plain call, which must throw; a record frame reads its new target */
     if (f->sf != NULL)
@@ -45992,7 +46022,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
        entry builds the light frame on the C stack, so the call needs neither a stack frame
        nor the interpreter's activation. The arguments are used in place, which the
        callee only does when it never writes them. */
-    if (b->aot_nfn != NULL && (flags & ~JS_CALL_FLAG_COPY_ARGV) == 0 && b->argv_safe &&
+    if (b->aot_nfn != NULL && !b->aot_ctor && (flags & ~JS_CALL_FLAG_COPY_ARGV) == 0 && b->argv_safe &&
         !b->args_captured && argc >= b->arg_count && b->func_kind == JS_FUNC_NORMAL &&
         !b->is_lazy && JS_IsUndefined(new_target)) {
         JSAotRun *ar = rt->aot_run;
@@ -46017,7 +46047,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
        tail (it reads `arguments`, the new target, the home object): the interpreter's
        own record frame, here on the C stack, runs the compiled body without the
        activation JS_CallInternal and js_regvm_execute would build. */
-    if (b->aot_fn != NULL && b->aot_nfn == NULL && b->regvm_compiled && b->regvm_code != NULL &&
+    if (b->aot_fn != NULL && b->aot_nfn == NULL && !b->aot_ctor && b->regvm_compiled && b->regvm_code != NULL &&
         (flags & ~(JS_CALL_FLAG_COPY_ARGV | JS_CALL_FLAG_CONSTRUCTOR)) == 0 &&
         b->func_kind == JS_FUNC_NORMAL && !b->is_lazy && b->regvm_ctl_count == 0 &&
         ((flags & JS_CALL_FLAG_CONSTRUCTOR) != 0) != JS_IsUndefined(new_target)) {
@@ -49612,7 +49642,7 @@ JSValue JS_Call(JSContext *ctx, JSValueConst func_obj, JSValueConst this_obj,
         JSObject *p = JS_VALUE_GET_OBJ(func_obj);
         JSFunctionBytecode *b = p->u.func.function_bytecode;
 
-        if (b->aot_nfn != NULL && b->argv_safe && !b->args_captured && argc >= b->arg_count &&
+        if (b->aot_nfn != NULL && !b->aot_ctor && b->argv_safe && !b->args_captured && argc >= b->arg_count &&
             b->func_kind == JS_FUNC_NORMAL && !b->is_lazy) {
             JSRuntime *rt = ctx->rt;
             JSAotRun *ar = rt->aot_run;
@@ -73553,6 +73583,7 @@ static void js_aot_bind(JSFunctionBytecode *b)
             b->realm->rt->aot_bound[mid]++;
             b->aot_fn = (void *)qjs_aot_table[mid].fn;
             b->aot_nfn = (void *)qjs_aot_table[mid].nfn;
+            b->aot_ctor = js_aot_is_class_ctor(b->realm->rt, b);
             b->aot_index = mid;
             if (aot_bc_tab == NULL) aot_bc_tab = calloc(qjs_aot_count ? qjs_aot_count : 1, sizeof(*aot_bc_tab));
             if (aot_bc_tab && aot_bc_tab[mid] == NULL) aot_bc_tab[mid] = b;
@@ -77398,7 +77429,7 @@ aot_call_light_impl(JSContext *ctx, JSRegRun *caller_f, int na,
        it implies are kept either way. */
     if (cb->aot_fn == NULL || !(cb->aot_light || cb->aot_nfn != NULL))
         return 0;
-    if (cb->func_kind != JS_FUNC_NORMAL)
+    if (cb->func_kind != JS_FUNC_NORMAL || cb->aot_ctor)
         return 0;
     /* A call with fewer arguments than the callee declares: the compiled body reads the declared ones, so the window is
        extended with undefined in a copy (the callee's `arguments` and `.length` still see `na`). Without this the call took
