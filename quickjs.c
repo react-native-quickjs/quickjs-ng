@@ -1843,6 +1843,9 @@ struct JSMegaEntry {
    entry already depends on. */
 #ifndef JS_PUTADD_BITS
 #define JS_PUTADD_BITS 10
+/* A shape with more properties than this is not cached as a transition source: the entry holds a reference, so the object's next add would copy
+   the whole shape instead of extending it in place, which turns a large literal or a dictionary-like object into quadratic work and memory. */
+#define JS_PUTADD_MAX_PROPS 64
 #endif
 /* A private field's slot on a receiver shape. A hashed shape never changes, so
    the entry stays valid for as long as it holds the shape. */
@@ -10089,6 +10092,8 @@ static inline JSPutAddEntry *js_putadd_probe(JSRuntime *rt, JSShape *shape, JSAt
 
 static void js_putadd_fill(JSRuntime *rt, JSShape *shape, JSAtom atom, JSShape *to_shape, uint32_t off)
 {
+    if (shape->prop_count > JS_PUTADD_MAX_PROPS)
+        return;
     JSPutAddEntry *e;
     if (rt->ic_put_epoch >= JS_IC_EPOCH_MAX)
         return;
@@ -10136,6 +10141,8 @@ static inline JSPutAddEntry *js_putadd_probe_def(JSRuntime *rt, JSShape *shape, 
 
 static void js_putadd_fill_def(JSRuntime *rt, JSShape *shape, JSAtom atom, JSShape *to_shape, uint32_t off)
 {
+    if (shape->prop_count > JS_PUTADD_MAX_PROPS)
+        return;
     JSPutAddEntry *e;
     JSShape *old_a, *old_b;
     if (!rt->put_add_cache) {
@@ -30765,7 +30772,7 @@ static int regvm_put_field_ic(JSContext *ctx, JSFunctionBytecode *b,
         /* Snapshot for the shared table always, and for the site's own entry only when it has no transition yet or holds this
            exact pre-add shape (a polymorphic site's entry is left alone). */
         site_ok = e2 == NULL || e2->kind == REG_PIC_EMPTY || e2->shape == po->shape;
-        if (po->extensible && !po->is_exotic && po->shape->is_hashed) {
+        if (po->extensible && !po->is_exotic && po->shape->is_hashed && po->shape->prop_count <= JS_PUTADD_MAX_PROPS) {
             JSProperty *pr0;
             if (!find_own_property(&pr0, po, atom)) {
                 pre_sh = js_dup_shape(po->shape);
@@ -36367,7 +36374,7 @@ static int regvm_define_value(JSContext *ctx, JSFunctionBytecode *b, JSValue ov,
                     set_value(ctx, &pr->u.value, dv);
                     return 0;
                 }
-            } else if (po->extensible && !po->is_prototype && po->shape->is_hashed) {
+            } else if (po->extensible && !po->is_prototype && po->shape->is_hashed && po->shape->prop_count <= JS_PUTADD_MAX_PROPS) {
                 pre_sh = js_dup_shape(po->shape);
                 pre_count = po->shape->prop_count;
             }
@@ -38693,7 +38700,7 @@ static uint8_t *REGVM_CC regvm_t_define_private(REGVM_ARGS)
                         T_SET_NEXT_P(d, js_dup(ov), T_SZ_RRRR);
                     if (ah < 0)
                         T_FAIL();
-                } else {
+                } else if (po->shape->prop_count <= JS_PUTADD_MAX_PROPS) {
                     pre_sh = js_dup_shape(po->shape);
                     pre_count = po->shape->prop_count;
                 }
@@ -48126,7 +48133,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     pre_count = 0;
                     if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT) {
                         JSObject *po = JS_VALUE_GET_OBJ(obj);
-                        if (po->extensible && !po->is_exotic && po->shape->is_hashed) {
+                        if (po->extensible && !po->is_exotic && po->shape->is_hashed && po->shape->prop_count <= JS_PUTADD_MAX_PROPS) {
                             JSProperty *pr0;
                             if (!find_own_property(&pr0, po, atom)) {
                                 pre_sh = js_dup_shape(po->shape);
