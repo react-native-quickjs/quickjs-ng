@@ -2060,6 +2060,9 @@ typedef struct JSFunctionBytecode {
     /* The constant fields a class field initializer defines (see regvm_field_tpl_build): NULL until built. */
     struct JSFieldTpl *field_tpl;
     uint8_t field_tpl_state; /* 0 unknown, 1 none, 2 built */
+    /* A getter whose whole body is `return this.NAME`: 0 unknown, 1 no, 2 yes (acc_atom). */
+    uint8_t acc_state; /* 3: `return this.#NAME`, the private symbol in closure variable acc_atom */
+    JSAtom acc_atom;
     JSShape *ctor_fn_shape;
     JSShape *ctor_inst_shape[4];
     /* The finished instance of a constructor that only stores arguments into fields (qjs_aot_new_fused). */
@@ -34552,7 +34555,62 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_method_record(RE
    arguments, instead of leaving the dispatch loop through the generic property read. The chain is walked as JS_GetPropertyInternal walks
    it; anything exotic, a data property, a native getter or one that is not yet materialised takes the generic read. Returns the callee's
    record, NULL for the generic read, or (JSRegRun *)-1 when an exception is pending. `ret_ip` is the next instruction. */
-static JSRegRun *regvm_getter_enter(JSContext *ctx, JSRegRun *f, JSValue recv, JSAtom atom, int d, uint8_t *ret_ip)
+static bool regvm_trivial_getter(JSRuntime *rt, JSFunctionBytecode *cb)
+{
+    const uint8_t *c = cb->regvm_code;
+
+    if (cb->acc_state)
+        return cb->acc_state >= 2;
+    cb->acc_state = 1;
+    if (c != NULL && cb->regvm_len == 21 && cb->arg_count == 0 && cb->closure_var_count == 1 &&
+        c[0] == ROP_load_this && c[3] == ROP_put_local_s0 && c[6] == ROP_get_var_ref &&
+        c[11] == ROP_get_private && c[18] == ROP_return &&
+        c[1] == c[4] && c[2] == c[5] && c[7] == c[16] && c[8] == c[17] &&
+        c[12] == c[19] && c[13] == c[20] && c[14] == c[1] && c[15] == c[2]) {
+        /* load_this r; put_local_s0 r; get_var_ref k, slot; get_private d, r, k; return d */
+        uint16_t slot;
+        memcpy(&slot, c + 9, 2);
+        cb->acc_atom = slot;
+        cb->acc_state = 3;
+        return true;
+    }
+    if (c == NULL || cb->regvm_len != 18 || cb->arg_count != 0 || cb->closure_var_count != 0)
+        return false;
+    /* load_this r; put_local_s0 r; get_local_field_0 d, atom, site; return d */
+    if (c[0] != ROP_load_this || c[3] != ROP_put_local_s0 || c[6] != ROP_get_local_field_0 || c[15] != ROP_return)
+        return false;
+    if (c[1] != c[4] || c[2] != c[5] || c[7] != c[16] || c[8] != c[17])
+        return false;
+    memcpy(&cb->acc_atom, c + 9, 4);
+    cb->acc_state = 2;
+    return true;
+}
+
+/* `return this.NAME` for an own plain data property of the receiver, answered without entering the getter. */
+static inline int regvm_trivial_getter_read(JSContext *ctx, JSObject *ro, JSObject *g, JSFunctionBytecode *cb, JSValue *pv)
+{
+    JSProperty *pr;
+    JSAtom atom = cb->acc_atom;
+    if (unlikely(ro->is_exotic))
+        return 0;
+    if (cb->acc_state == 3) {
+        JSValue sym = *g->u.func.var_refs[atom]->pvalue;
+        if (unlikely(JS_VALUE_GET_TAG(sym) != JS_TAG_SYMBOL))
+            return 0;
+        atom = js_symbol_to_atom(ctx, sym);
+    }
+    pr = js_priv_probe(ctx->rt, ro, atom);
+    if (pr == NULL) {
+        JSShapeProperty *prs = find_own_property(&pr, ro, atom);
+        if (prs == NULL || (prs->flags & (JS_PROP_TMASK | JS_PROP_LENGTH)) != 0)
+            return 0;
+        js_priv_fill(ctx->rt, ro, atom, pr);
+    }
+    *pv = js_dup(pr->u.value);
+    return 1;
+}
+
+static JSRegRun *regvm_getter_enter(JSContext *ctx, JSRegRun *f, JSValue recv, JSAtom atom, int d, uint8_t *ret_ip, JSValue *pv)
 {
     JSObject *o = JS_VALUE_GET_OBJ(recv), *g = NULL;
     JSFunctionBytecode *cb;
@@ -34579,6 +34637,8 @@ static JSRegRun *regvm_getter_enter(JSContext *ctx, JSRegRun *f, JSValue recv, J
     cb = g->u.func.function_bytecode;
     if (cb->is_lazy || !regvm_record_eligible(cb))
         return NULL;
+    if (regvm_trivial_getter(ctx->rt, cb) && regvm_trivial_getter_read(ctx, JS_VALUE_GET_OBJ(recv), g, cb, pv))
+        return (JSRegRun *)-2;
     if (unlikely(js_poll_interrupts(ctx)))
         return (JSRegRun *)-1;
     if (unlikely(cb->regvm_pic == NULL && cb->regvm_pic_count != 0)
@@ -36884,9 +36944,11 @@ static uint8_t *REGVM_CC regvm_t_get_element(REGVM_ARGS)
             T_SET_NEXT_P(d, val, T_SZ_RRAS); \
         } \
         if (JS_VALUE_GET_TAG(FR(r)) == JS_TAG_OBJECT) { \
-            JSRegRun *gr_ = regvm_getter_enter(ctx, f, FR(r), atom, d, ip + T_SZ_RRAS); \
+            JSRegRun *gr_ = regvm_getter_enter(ctx, f, FR(r), atom, d, ip + T_SZ_RRAS, &val); \
             if (gr_ == (JSRegRun *)-1) \
                 T_FAIL(); \
+            if (gr_ == (JSRegRun *)-2) \
+                T_SET_NEXT_P(d, val, T_SZ_RRAS); \
             if (gr_) \
                 __attribute__((musttail)) return regvm_t_dispatch(gr_->b->regvm_code, gr_->fr, gr_, gr_->b->realm); \
         } \
