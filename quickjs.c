@@ -54631,6 +54631,33 @@ static void paren_memo_add(JSParseState *s, const uint8_t *ptr, int tok, int bit
     s->paren_memo_count++;
 }
 
+/* False when the text after the '(' just consumed cannot begin an arrow function's parameters (they start with an identifier, '[', '{',
+   '...' or ')'): a keyword that starts an expression, a literal or a unary operator. The scan to the matching ')' is then not needed. */
+static bool js_paren_may_start_arrow(JSParseState *s)
+{
+    const uint8_t *p = s->buf_ptr;
+    static const char *const kw[] = { "function", "new", "typeof", "void", "this", "null", "true", "false", "delete", "class" };
+    size_t i, n;
+
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+        p++;
+    switch (*p) {
+    case '0': case '1': case '2': case '3': case '4': case '5': case '6': case '7': case '8': case '9':
+    case '\'': case '"': case '`': case '!': case '~': case '(': case '+': case '-':
+        return false;
+    default:
+        break;
+    }
+    if (*p >= 'a' && *p <= 'z') {
+        for (i = 0; i < countof(kw); i++) {
+            n = strlen(kw[i]);
+            if (!memcmp(p, kw[i], n) && !lre_js_is_ident_next(p[n]))
+                return false;
+        }
+    }
+    return true;
+}
+
 static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_terminator)
 {
     char state[256];
@@ -58070,7 +58097,7 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
             emit_label(s, label_next);
         }
         return 0;
-    } else if (s->token.val == '(' &&
+    } else if (s->token.val == '(' && js_paren_may_start_arrow(s) &&
                js_parse_skip_parens_token(s, NULL, true) == TOK_ARROW) {
         return js_parse_function_decl(s, JS_PARSE_FUNC_ARROW,
                                       JS_FUNC_NORMAL, JS_ATOM_NULL,
@@ -58092,7 +58119,7 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
         js_parse_get_pos(s, &pos);
         if (next_token(s))
             return -1;
-        if ((s->token.val == '(' &&
+        if ((s->token.val == '(' && js_paren_may_start_arrow(s) &&
              js_parse_skip_parens_token(s, NULL, true) == TOK_ARROW) ||
             (s->token.val == TOK_IDENT && !s->token.u.ident.is_reserved &&
              peek_token(s, true) == TOK_ARROW)) {
