@@ -4480,6 +4480,12 @@ static inline bool js_check_stack_overflow(JSRuntime *rt, size_t alloca_size)
     return unlikely(sp < rt->stack_limit);
 }
 
+#if QJS_AOT
+/* What a compiled function's own entry keeps free for the throw it may have to perform. */
+#define REGVM_AOT_ENTRY_MARGIN (64 * 1024)
+QJS_AOT_STUB JSValue qjs_aot_throw_stack_overflow(JSContext *ctx);
+#endif
+
 #if QJS_NAN_BOXING64
 /* The value encoding keeps 45 bits of a pointer, so every heap or stack address
    a value can name has to fit the 48-bit address space it covers. A tagged
@@ -45995,6 +46001,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                    !((ar->disabled[b->aot_index >> 3] >> (b->aot_index & 7)) & 1)))
         {
             JSValue aot_ret;
+            /* the entry checks the stack only when its function has a call site, and a property read can recurse through accessors alone */
+            if (js_check_stack_overflow(rt, REGVM_AOT_ENTRY_MARGIN))
+                return qjs_aot_throw_stack_overflow(caller_ctx);
             js_aot_enter_count++;
             Y_FORMLESS_ARGS(this_obj, argv, argc);
             if (rt->regvm_cur != NULL)
@@ -49612,6 +49621,8 @@ JSValue JS_Call(JSContext *ctx, JSValueConst func_obj, JSValueConst this_obj,
                        !((ar->disabled[b->aot_index >> 3] >> (b->aot_index & 7)) & 1))) {
                 if (js_poll_interrupts(ctx))
                     return JS_EXCEPTION;
+                if (js_check_stack_overflow(rt, REGVM_AOT_ENTRY_MARGIN))
+                    return qjs_aot_throw_stack_overflow(ctx);
                 Y_FORMLESS_ARGS(this_obj, argv, argc);
                 if (rt->regvm_cur != NULL)
                     regvm_light_seal_out(rt, rt->regvm_cur);
