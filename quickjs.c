@@ -35809,7 +35809,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_special_object_slow(R
     int kind = T_U8(3);
     JSValue val;
     /* The frame's function object, needed only by the home-object case. */
-    JSObject *p = JS_VALUE_GET_OBJ(f->sf->cur_func);
+    JSObject *p = f->sf ? JS_VALUE_GET_OBJ(f->sf->cur_func) : f->func;
     switch (kind) {
     case OP_SPECIAL_OBJECT_ARGUMENTS:
         val = js_build_arguments(ctx, f->argc, f->argv);
@@ -35819,7 +35819,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_special_object_slow(R
                                         min_int(f->argc, f->b->arg_count));
         break;
     case OP_SPECIAL_OBJECT_THIS_FUNC:
-        val = js_dup(f->sf->cur_func);
+        val = js_dup(JS_MKPTR(JS_TAG_OBJECT, p));
         break;
     case OP_SPECIAL_OBJECT_NEW_TARGET:
         val = js_dup(f->new_target);
@@ -70315,9 +70315,15 @@ static int regvm_code_light_safe(const JSRegRopInfo *ri, const uint8_t *code, in
 
     while (p < end) {
         int op = *p, sz;
-        if (op >= ROP_COUNT || regvm_rop_fmt[op] == NULL ||
-            regvm_op_light_unsafe(op))
+        if (op >= ROP_COUNT || regvm_rop_fmt[op] == NULL)
             return 0;
+        /* the function object and its home object are in the light prefix and the function; the other kinds read the call state */
+        if (op == ROP_special_object && p + 4 <= end &&
+            (p[3] == OP_SPECIAL_OBJECT_THIS_FUNC || p[3] == OP_SPECIAL_OBJECT_HOME_OBJECT)) {
+            /* safe */
+        } else if (regvm_op_light_unsafe(op)) {
+            return 0;
+        }
         sz = regvm_rop_wsize(ri, op);
         if (sz < 0)
             return 0;
