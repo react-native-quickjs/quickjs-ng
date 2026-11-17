@@ -33301,6 +33301,7 @@ static uint8_t *REGVM_CC regvm_t_object_template(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_array_from(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_global(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_length(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_check_ctor(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_private(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_private(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_define_private(REGVM_ARGS);
@@ -33504,7 +33505,7 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(branch_cmp_loc_reg, REGVM_FAST_HANDLER(branch_cmp_loc_reg)) \
     X(branch_cmp_reg_loc, regvm_t_branch_cmp_reg_loc) \
     X(catch_enter, regvm_t_cold) \
-    X(check_ctor, regvm_t_cold) \
+    X(check_ctor, regvm_t_check_ctor) \
     X(check_define, regvm_t_cold) \
     X(check_object, regvm_t_cold) \
     X(close_local, regvm_t_cold) \
@@ -38447,6 +38448,25 @@ static uint8_t *REGVM_CC regvm_t_get_length(REGVM_ARGS)
     if (JS_IsException(val))
         T_FAIL();
     T_SET_NEXT_P(d, val, T_SZ_RRS);
+}
+
+/* A class constructor entered by `new` from threaded code (a record or a light construct frame) carries the
+   constructor flag; any other entry takes the generic check, which throws or reads the new target. */
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_check_ctor_throw(REGVM_ARGS)
+{
+    REGVM_CAPTURE_IP();
+    JS_ThrowTypeError(ctx, "class constructors must be invoked with 'new'");
+    T_FAIL();
+}
+
+static uint8_t *REGVM_CC regvm_t_check_ctor(REGVM_ARGS)
+{
+    if (likely(f->flags & (JS_CALL_FLAG_CONSTRUCTOR | REGVM_FLAG_LIGHT_CTOR)))
+        T_NEXT(1);
+    /* a light frame is only ever a construct (flagged) or a plain call, which must throw; a record frame reads its new target */
+    if (f->sf != NULL)
+        __attribute__((musttail)) return regvm_t_cold(REGVM_PASS);
+    __attribute__((musttail)) return regvm_t_check_ctor_throw(REGVM_PASS);
 }
 
 /* `obj.#name` and `obj.#name = value`: the private field is an own property keyed by the class's private symbol. */
