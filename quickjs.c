@@ -31074,6 +31074,7 @@ static inline int regvm_strict_eq(int sub, JSValue a, JSValue b)
         case JS_TAG_UNDEFINED:
             eq = 1; break;
         case JS_TAG_OBJECT:
+        case JS_TAG_SYMBOL: /* identity, as for an object */
             eq = JS_VALUE_GET_PTR(a) == JS_VALUE_GET_PTR(b); break;
         case JS_TAG_STRING:
             eq = js_string_eq(JS_VALUE_GET_STRING(a), JS_VALUE_GET_STRING(b));
