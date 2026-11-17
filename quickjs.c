@@ -35053,6 +35053,82 @@ regvm_cfunc_fp_fast(JSContext *ctx, JSValueConst cf, int na,
     return 0;
 }
 
+static JSValue js_map_get(JSContext *ctx, JSValueConst this_val, int argc,
+                          JSValueConst *argv, int magic);
+static JSValue js_map_has(JSContext *ctx, JSValueConst this_val, int argc,
+                          JSValueConst *argv, int magic);
+
+/* A plain call of a generic or generic_magic builtin from the register interpreter: Map
+   get/has on a Map receiver run no JS and cannot throw, so they are called with no native
+   frame; any other such builtin gets the native frame without js_call_c_function's
+   per-prototype switch and constructor handling. Returns 0 for anything else. */
+static int regvm_call_native(JSContext *ctx, JSValueConst cf, JSValueConst this_obj, int na,
+                             JSValueConst *argv, JSValue *pret)
+{
+    JSObject *p;
+    JSRuntime *rt = ctx->rt;
+    JSStackFrame sf_s, *sf = &sf_s;
+    JSValueConst padded[8];
+    JSValueConst *av = argv;
+    int len, ac = na;
+
+    if (unlikely(JS_VALUE_GET_TAG(cf) != JS_TAG_OBJECT))
+        return 0;
+    p = JS_VALUE_GET_OBJ(cf);
+    if (p->class_id != JS_CLASS_C_FUNCTION || p->u.cfunc.realm != ctx)
+        return 0;
+    if (p->u.cfunc.cproto != JS_CFUNC_generic && p->u.cfunc.cproto != JS_CFUNC_generic_magic)
+        return 0;
+    len = p->u.cfunc.length;
+    if (unlikely(na < len && len > 8))
+        return 0;
+    if (unlikely(js_poll_interrupts(ctx))) {
+        *pret = JS_EXCEPTION;
+        return 1;
+    }
+    if (p->u.cfunc.cproto == JS_CFUNC_generic_magic && (p->u.cfunc.magic & ~1) == 0 && na >= len &&
+        JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_OBJ(this_obj)->class_id == JS_CLASS_MAP + (p->u.cfunc.magic & 1) &&
+        (p->u.cfunc.c_function.generic_magic == js_map_get ||
+         p->u.cfunc.c_function.generic_magic == js_map_has)) {
+        *pret = p->u.cfunc.c_function.generic_magic(ctx, this_obj, na, argv, p->u.cfunc.magic);
+        return 1;
+    }
+    if (unlikely(na < len)) {
+        int k;
+
+        for (k = 0; k < na; k++)
+            padded[k] = argv[k];
+        for (; k < len; k++)
+            padded[k] = JS_UNDEFINED;
+        av = padded;
+        ac = len;
+    }
+    if (js_check_stack_overflow(rt, sizeof(JSValue) * len)) {
+        *pret = JS_ThrowStackOverflow(ctx);
+        return 1;
+    }
+    sf->prev_frame = rt->current_stack_frame;
+    regvm_light_seal(rt, rt->regvm_cur);
+    sf->rv_light = rt->regvm_cur;
+    sf->rv_rec = NULL;
+    rt->regvm_cur = NULL;
+    REGVM_SET_ROOT(sf, NULL, 0);
+    rt->current_stack_frame = sf;
+    sf->is_strict_mode = false;
+    sf->is_constructor = false;
+    sf->cur_func = unsafe_unconst(cf);
+    sf->arg_count = ac;
+    sf->arg_buf = (JSValue *)av;
+    if (p->u.cfunc.cproto == JS_CFUNC_generic)
+        *pret = p->u.cfunc.c_function.generic(p->u.cfunc.realm, this_obj, na, av);
+    else
+        *pret = p->u.cfunc.c_function.generic_magic(p->u.cfunc.realm, this_obj, na, av, p->u.cfunc.magic);
+    rt->regvm_cur = sf->rv_light;
+    rt->current_stack_frame = sf->prev_frame;
+    return 1;
+}
+
 /* the unthreaded halves: exactly what the monolith's L_ROP_call did */
 static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_slow(REGVM_ARGS)
 {
@@ -35061,6 +35137,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_slow(REGVM_ARGS)
     JSValue rv;
 
     if (!regvm_cfunc_fp_fast(ctx, FR(c), na, vc(oargv), &rv) &&
+        !regvm_call_native(ctx, FR(c), JS_UNDEFINED, na, vc(oargv), &rv) &&
         !js_call_c_function_fast(ctx, FR(c), JS_UNDEFINED, na, vc(oargv), 0, &rv))
         rv = JS_CallInternal(ctx, FR(c), JS_UNDEFINED, JS_UNDEFINED, na,
                              vc(oargv), 0);
@@ -35095,6 +35172,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_method_slow(REGV
         }
     }
     if (!regvm_cfunc_fp_fast(ctx, FR(c), na, vc(oargv), &rv) &&
+        !regvm_call_native(ctx, FR(c), FR(r), na, vc(oargv), &rv) &&
         !js_call_c_function_fast(ctx, FR(c), FR(r), na, vc(oargv), 0, &rv))
         rv = JS_CallInternal(ctx, FR(c), FR(r), JS_UNDEFINED, na, vc(oargv), 0);
     if (JS_IsException(rv))
