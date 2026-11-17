@@ -2046,6 +2046,9 @@ typedef struct JSFunctionBytecode {
     uint8_t inst_cap_seen;
     uint8_t inst_cap_samples;
     uint8_t *byte_code_buf; /* (self pointer) */
+    /* The constant fields a class field initializer defines (see regvm_field_tpl_build): NULL until built. */
+    struct JSFieldTpl *field_tpl;
+    uint8_t field_tpl_state; /* 0 unknown, 1 none, 2 built */
     JSShape *ctor_fn_shape;
     JSShape *ctor_inst_shape[4];
     /* The finished instance of a constructor that only stores arguments into fields (qjs_aot_new_fused). */
@@ -33356,6 +33359,7 @@ static uint8_t *REGVM_CC regvm_t_construct_light(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_apply_arguments_record(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_apply(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_define_field(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_init_fields(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_rest(REGVM_ARGS);
 static JSFunctionBytecode *js_new_target_bytecode(JSValueConst new_target);
 static void js_learn_instance_cap(JSFunctionBytecode *nb, JSValueConst inst);
@@ -33424,6 +33428,7 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(apply_arguments, regvm_t_apply_arguments) \
     X(apply, regvm_t_apply) \
     X(define_field, regvm_t_define_field) \
+    X(init_fields, regvm_t_init_fields) \
     X(rest, regvm_t_rest) \
     X(array_from, regvm_t_array_from) \
     X(array_const, regvm_t_array_const) \
@@ -35924,21 +35929,17 @@ static uint8_t *REGVM_CC regvm_t_rest(REGVM_ARGS)
     T_SET_NEXT_P(d, val, 5);
 }
 
-/* A class field or object-literal property definition: CreateDataProperty with
-   the default attributes. A receiver whose shape and the atom are in the shared
-   add-transition table takes the new shape and the slot directly; an existing
-   own data property is overwritten in place; the rest is the generic definition,
-   whose add transition is then recorded. */
-static uint8_t *REGVM_CC regvm_t_define_field(REGVM_ARGS)
+/* CreateDataProperty with the default attributes for `val` (borrowed). A
+   receiver whose shape and the atom are in the shared add-transition table takes
+   the new shape and the slot directly; an existing own data property is
+   overwritten in place; the rest is the generic definition, whose add
+   transition is then recorded. Returns 0, or -1 with an exception pending. */
+static int regvm_define_value(JSContext *ctx, JSFunctionBytecode *b, JSValue ov, JSAtom atom, JSValue val)
 {
-    int o = T_REG(1), v = T_REG(7);
-    JSAtom atom = T_U32(3);
-    JSValue ov = FR(o);
     JSShape *pre_sh = NULL;
     uint32_t pre_count = 0;
     int ret;
 
-    REGVM_CAPTURE_IP();
     if (likely(JS_VALUE_GET_TAG(ov) == JS_TAG_OBJECT)) {
         JSObject *po = JS_VALUE_GET_OBJ(ov);
         if (likely(!po->is_exotic)) {
@@ -35947,20 +35948,20 @@ static uint8_t *REGVM_CC regvm_t_define_field(REGVM_ARGS)
             if (likely(po->extensible && !po->is_prototype && po->shape->is_hashed)) {
                 JSPutAddEntry *pe = js_putadd_probe_def(ctx->rt, po->shape, atom);
                 if (pe != NULL) {
-                    int ah = regvm_put_add_apply_i(ctx, f->b, po, FR(v), -1, 1, pe->to_shape, pe->off);
+                    int ah = regvm_put_add_apply_i(ctx, b, po, val, -1, 1, pe->to_shape, pe->off);
                     if (likely(ah > 0))
-                        T_NEXT(9);
+                        return 0;
                     if (ah < 0)
-                        T_FAIL();
+                        return -1;
                 }
             }
             prs = find_own_property(&pr, po, atom);
             if (prs != NULL) {
                 if (likely((prs->flags & (JS_PROP_TMASK | JS_PROP_C_W_E | JS_PROP_LENGTH)) == JS_PROP_C_W_E)) {
-                    JSValue val = js_dup(FR(v));
-                    js_aot_content_store(ctx->rt, po, (uint32_t)(pr - po->prop), val);
-                    set_value(ctx, &pr->u.value, val);
-                    T_NEXT(9);
+                    JSValue dv = js_dup(val);
+                    js_aot_content_store(ctx->rt, po, (uint32_t)(pr - po->prop), dv);
+                    set_value(ctx, &pr->u.value, dv);
+                    return 0;
                 }
             } else if (po->extensible && !po->is_prototype && po->shape->is_hashed) {
                 pre_sh = js_dup_shape(po->shape);
@@ -35968,7 +35969,7 @@ static uint8_t *REGVM_CC regvm_t_define_field(REGVM_ARGS)
             }
         }
     }
-    ret = JS_DefinePropertyValue(ctx, ov, atom, js_dup(FR(v)), JS_PROP_C_W_E | JS_PROP_THROW);
+    ret = JS_DefinePropertyValue(ctx, ov, atom, js_dup(val), JS_PROP_C_W_E | JS_PROP_THROW);
     if (pre_sh != NULL) {
         if (ret >= 0) {
             JSObject *po = JS_VALUE_GET_OBJ(ov);
@@ -35982,9 +35983,246 @@ static uint8_t *REGVM_CC regvm_t_define_field(REGVM_ARGS)
         }
         js_free_shape(ctx->rt, pre_sh);
     }
-    if (unlikely(ret < 0))
+    return ret < 0 ? -1 : 0;
+}
+
+/* A class field or object-literal property definition. */
+static uint8_t *REGVM_CC regvm_t_define_field(REGVM_ARGS)
+{
+    int o = T_REG(1), v = T_REG(7);
+    JSAtom atom = T_U32(3);
+
+    REGVM_CAPTURE_IP();
+    if (unlikely(regvm_define_value(ctx, f->b, FR(o), atom, FR(v)) < 0))
         T_FAIL();
     T_NEXT(9);
+}
+
+/* The constant fields of a class field initializer: the (name, value) pairs it
+   defines on `this`, in order, when everything it executes is a constant load or
+   a definition. A construction with a template defines them without entering the
+   initializer. */
+typedef struct JSFieldTpl {
+    int n;
+    JSAtom *atoms;
+    JSValue *vals;
+    /* Receiver shapes the definitions were seen to take (from[k]) to the shape
+       they ended in (to[k]); both are counted. */
+    int nc;
+    JSShape *from[2], *to[2];
+} JSFieldTpl;
+
+static void js_field_tpl_free(JSRuntime *rt, JSFieldTpl *tp)
+{
+    int i;
+    if (tp == NULL)
+        return;
+    for (i = 0; i < tp->n; i++)
+        JS_FreeAtomRT(rt, tp->atoms[i]);
+    for (i = 0; i < tp->nc; i++) {
+        js_free_shape(rt, tp->from[i]);
+        js_free_shape(rt, tp->to[i]);
+    }
+    js_free_rt(rt, tp->atoms);
+    js_free_rt(rt, tp->vals);
+    js_free_rt(rt, tp);
+}
+
+static bool regvm_field_code_constant(JSRuntime *rt, JSFunctionBytecode *cb)
+{
+    const uint8_t *p = cb->regvm_code, *end;
+
+    if (p == NULL || cb->arg_count != 0 || cb->closure_var_count != 0)
+        return false;
+    end = p + cb->regvm_len;
+    while (p < end) {
+        int op = *p, sz;
+        switch (op) {
+        case ROP_special_object: case ROP_put_local_s0: case ROP_put_local_s1:
+        case ROP_load_this: case ROP_branch_s: case ROP_get_local_s0: case ROP_get_local_s1:
+        case ROP_load_i8_s: case ROP_load_i8: case ROP_load_i32: case ROP_load_undefined:
+        case ROP_load_null: case ROP_load_true: case ROP_load_false:
+        case ROP_move: case ROP_move_s: case ROP_define_field: case ROP_return_undefined:
+            break;
+        default:
+            return false;
+        }
+        if (op >= ROP_COUNT)
+            return false;
+        sz = regvm_rop_wsize(rt->regvm_rop_info, op);
+        if (sz < 0)
+            return false;
+        p += 1 + sz;
+    }
+    return true;
+}
+
+/* Build the template by running the initializer once on a scratch object. The
+   scan above guarantees it only loads constants and defines them on `this`, so
+   the run has no effect beyond the scratch object's properties. */
+static JSFieldTpl *regvm_field_tpl_build(JSContext *ctx, JSObject *co, JSFunctionBytecode *cb)
+{
+    JSFieldTpl *tp = NULL;
+    JSValue tmp, r;
+    JSObject *to;
+    JSShape *sh;
+    JSShapeProperty *sp;
+    int i, n;
+
+    if (cb->is_lazy)
+        return NULL;
+    cb->field_tpl_state = 1;
+    if (!regvm_field_code_constant(ctx->rt, cb))
+        return NULL;
+    tmp = JS_NewObject(ctx);
+    if (JS_IsException(tmp))
+        return NULL;
+    r = JS_Call(ctx, JS_MKPTR(JS_TAG_OBJECT, co), tmp, 0, NULL);
+    if (JS_IsException(r)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, tmp);
+        return NULL;
+    }
+    JS_FreeValue(ctx, r);
+    to = JS_VALUE_GET_OBJ(tmp);
+    sh = to->shape;
+    n = (int)sh->prop_count;
+    if (n == 0 || n > 64 || sh->deleted_prop_count != 0 || to->is_exotic)
+        goto out;
+    sp = get_shape_prop(sh);
+    for (i = 0; i < n; i++) {
+        if ((sp[i].flags & (JS_PROP_TMASK | JS_PROP_C_W_E | JS_PROP_LENGTH)) != JS_PROP_C_W_E ||
+            JS_VALUE_HAS_REF_COUNT(to->prop[i].u.value))
+            goto out;
+    }
+    tp = js_mallocz_rt(ctx->rt, sizeof(*tp));
+    if (tp == NULL)
+        goto out;
+    tp->atoms = js_malloc_rt(ctx->rt, sizeof(JSAtom) * n);
+    tp->vals = js_malloc_rt(ctx->rt, sizeof(JSValue) * n);
+    if (tp->atoms == NULL || tp->vals == NULL) {
+        js_free_rt(ctx->rt, tp->atoms);
+        js_free_rt(ctx->rt, tp->vals);
+        js_free_rt(ctx->rt, tp);
+        tp = NULL;
+        goto out;
+    }
+    for (i = 0; i < n; i++) {
+        tp->atoms[i] = JS_DupAtomRT(ctx->rt, sp[i].atom);
+        tp->vals[i] = to->prop[i].u.value;
+    }
+    tp->n = n;
+    cb->field_tpl = tp;
+    cb->field_tpl_state = 2;
+ out:
+    JS_FreeValue(ctx, tmp);
+    return tp;
+}
+
+/* Apply a template whose receiver shape was seen before: the property array
+   grows once, the new shape is installed and the constants are written into the
+   slots the definitions would have filled. Returns 1 when applied, 0 when the
+   object needs the definitions, -1 after an allocation threw. */
+static int regvm_field_tpl_apply_shape(JSContext *ctx, JSObject *po, JSFieldTpl *tp, JSShape *nsh)
+{
+    JSShape *osh = po->shape;
+    uint32_t base = osh->prop_count;
+    int i;
+
+    if (unlikely(po->gv_watched))
+        return 0;
+    if (Y_YOUNG(po)) {
+        if ((uint32_t)nsh->prop_size <= po->prop_inline_cap) {
+            js_aot_layout_leave(ctx->rt, osh);
+            po->shape = nsh;
+            js_aot_content_enter(ctx->rt, po);
+            for (i = 0; i < tp->n; i++)
+                po->prop[base + i].u.value = tp->vals[i];
+            js_aot_content_last(ctx->rt, po);
+            return 1;
+        }
+        y_promote_now(po);
+    } else if (Y_IS(po)) {
+        y_promote_now(po);
+    }
+    if (nsh->prop_size != osh->prop_size && (uint32_t)nsh->prop_size > po->prop_inline_cap) {
+        JSProperty *np = js_prop_grow(ctx, po, sizeof(po->prop[0]) * nsh->prop_size);
+        if (unlikely(!np))
+            return -1;
+        po->prop = np;
+    }
+    js_aot_layout_leave(ctx->rt, po->shape);
+    po->shape = js_dup_shape(nsh);
+    js_free_shape(ctx->rt, osh);
+    js_aot_content_enter(ctx->rt, po);
+    for (i = 0; i < tp->n; i++)
+        po->prop[base + i].u.value = tp->vals[i];
+    js_aot_content_last(ctx->rt, po);
+    return 1;
+}
+
+/* `this.fields_init()` of a class constructor. A constant initializer is
+   applied as its definitions on a plain receiver; any other call, and any
+   receiver the definitions could observe, is the ordinary method call. */
+static uint8_t *REGVM_CC regvm_t_init_fields(REGVM_ARGS)
+{
+    JSValue cf = FR(T_REG(3)), tv = FR(T_REG(5));
+
+    if (likely(JS_VALUE_GET_TAG(cf) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(tv) == JS_TAG_OBJECT)) {
+        JSObject *co = JS_VALUE_GET_OBJ(cf), *po = JS_VALUE_GET_OBJ(tv);
+        if (likely(co->class_id == JS_CLASS_BYTECODE_FUNCTION) &&
+            !po->is_exotic && po->extensible && !po->is_prototype) {
+            JSFunctionBytecode *cb = co->u.func.function_bytecode;
+            JSFieldTpl *tp = cb->field_tpl;
+            if (tp == NULL && cb->field_tpl_state == 0) {
+                REGVM_CAPTURE_IP();
+                tp = regvm_field_tpl_build(ctx, co, cb);
+            }
+            if (tp != NULL) {
+                int i, d = T_REG(1);
+                JSShape *pre = NULL;
+                REGVM_CAPTURE_IP();
+                if (likely(po->shape->is_hashed)) {
+                    for (i = 0; i < tp->nc; i++) {
+                        if (po->shape == tp->from[i]) {
+                            int r = regvm_field_tpl_apply_shape(ctx, po, tp, tp->to[i]);
+                            if (likely(r > 0))
+                                T_SET_NEXT_P(d, JS_UNDEFINED, 10);
+                            if (r < 0)
+                                T_FAIL();
+                            break;
+                        }
+                    }
+                    if (tp->nc < 2)
+                        pre = js_dup_shape(po->shape);
+                }
+                for (i = 0; i < tp->n; i++)
+                    if (unlikely(regvm_define_value(ctx, f->b, tv, tp->atoms[i], tp->vals[i]) < 0)) {
+                        if (pre)
+                            js_free_shape(ctx->rt, pre);
+                        T_FAIL();
+                    }
+                if (pre != NULL) {
+                    JSShape *nsh = po->shape;
+                    int ok = nsh->is_hashed && nsh != pre && nsh->prop_count == pre->prop_count + (uint32_t)tp->n;
+                    for (i = 0; ok && i < tp->n; i++) {
+                        JSShapeProperty *np = &get_shape_prop(nsh)[pre->prop_count + i];
+                        if (np->atom != tp->atoms[i] || (np->flags & (JS_PROP_TMASK | JS_PROP_C_W_E | JS_PROP_LENGTH)) != JS_PROP_C_W_E)
+                            ok = 0;
+                    }
+                    if (ok) {
+                        tp->from[tp->nc] = pre;
+                        tp->to[tp->nc] = js_dup_shape(nsh);
+                        tp->nc++;
+                    } else {
+                        js_free_shape(ctx->rt, pre);
+                    }
+                }
+                T_SET_NEXT_P(d, JS_UNDEFINED, 10);
+            }
+        }
+    }
+    __attribute__((musttail)) return regvm_t_call_method(REGVM_PASS);
 }
 
 static uint8_t *REGVM_CC regvm_t_apply_arguments(REGVM_ARGS)
@@ -39811,6 +40049,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
             [ROP_yield_star] = &&L_ROP_yield_star,
             [ROP_call] = &&L_ROP_call,
             [ROP_call_method] = &&L_ROP_call_method,
+            [ROP_init_fields] = &&L_ROP_init_fields,
             [ROP_construct] = REGVM_MONO_ENTRY(L_ROP_construct),
             [ROP_tail_call] = &&L_ROP_tail_call,
             [ROP_tail_call_method] = &&L_ROP_tail_call_method,
@@ -42777,6 +43016,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 SET_REG_P(d, ret_val);
                 REGVM_NEXT();
             }
+            L_ROP_init_fields:
             L_ROP_call_method: {
                 int d = RD_REG();
                 int c = RD_REG();
@@ -45853,6 +46093,19 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 *sp++ = ret_val;
             }
             BREAK;
+        CASE(OP_init_fields):
+            {
+                sf->cur_pc = pc;
+                ret_val = JS_CallInternal(ctx, sp[-1], sp[-2], JS_UNDEFINED, 0,
+                                          NULL, 0);
+                if (unlikely(JS_IsException(ret_val)))
+                    goto exception;
+                JS_FreeValue(ctx, sp[-1]);
+                JS_FreeValue(ctx, sp[-2]);
+                sp -= 2;
+                *sp++ = ret_val;
+            }
+            BREAK;
         CASE(OP_call_method):
         CASE(OP_tail_call_method):
             {
@@ -46430,7 +46683,6 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_get_arg3): *sp++ = js_dup(arg_buf[3]); BREAK;
         CASE(OP_put_arg0): set_value(ctx, &arg_buf[0], *--sp); BREAK;
         CASE(OP_set_arg0): set_value(ctx, &arg_buf[0], js_dup(sp[-1])); BREAK;
-        CASE(OP_reserved1):
         CASE(OP_reserved2):
         CASE(OP_get_var_ref0): *sp++ = js_dup(*var_refs[0]->pvalue); BREAK;
         CASE(OP_get_var_ref1): *sp++ = js_dup(*var_refs[1]->pvalue); BREAK;
@@ -55466,8 +55718,7 @@ static void emit_class_field_init(JSParseState *s)
 
     emit_op(s, OP_swap);
 
-    emit_op(s, OP_call_method);
-    emit_u16(s, 0);
+    emit_op(s, OP_init_fields_call);
 
     emit_label(s, label_next);
     emit_op(s, OP_drop);
@@ -66910,6 +67161,11 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
             }
             break;
 
+        case OP_init_fields_call:
+            add_pc2line_info(s, bc_out.size, line_num, col_num);
+            dbuf_putc(&bc_out, OP_init_fields);
+            break;
+
         case OP_call:
         case OP_call_method:
             {
@@ -69218,6 +69474,7 @@ static const char *const regvm_rop_fmt[ROP_COUNT] = {
        `this` is undefined by definition, so it names none. */
     [ROP_call] = "rrrb",
     [ROP_call_method] = "rrrrb",
+    [ROP_init_fields] = "rrrrb",
     [ROP_construct] = "rrrrb",
     [ROP_tail_call] = "rrb",
     [ROP_tail_call_method] = "rrrb",
@@ -78615,6 +78872,13 @@ static int regvm_lower_insn(JSContext *ctx, JSRegIR *ir, const uint8_t *bc,
         ADD(ROP_call, dst, pop[0], REGVM_WIN(0), argc);
         return 0;
     }
+    case OP_init_fields: {
+        /* The class field initializer call: the call_method form with no
+           arguments, so the handler can run a constant initializer without a
+           frame and otherwise makes the ordinary call. */
+        ADD(ROP_init_fields, dst, pop[1], pop[0], REGVM_WIN(0), 0);
+        return 0;
+    }
     case OP_call_method: {
         int argc = get_u16(bc + pos + 1), defs[256], a;
         if (argc > 255) {
@@ -82429,7 +82693,7 @@ static int regvm_own_has_dest(uint16_t rop)
     case ROP_get_this_field: case ROP_get_this_field2:
     case ROP_get_element: case ROP_get_length: case ROP_super_get:
     case ROP_get_super: case ROP_get_ref_value: case ROP_get_arg_el:
-    case ROP_call: case ROP_call_method: case ROP_construct:
+    case ROP_call: case ROP_call_method: case ROP_init_fields: case ROP_construct:
     case ROP_tail_call: case ROP_tail_call_method: case ROP_array_from:
     case ROP_array_const:
     case ROP_apply: case ROP_eval: case ROP_apply_eval: case ROP_apply_arguments:
@@ -83105,7 +83369,7 @@ static int regvm_win_size(const JSRegIR *ir)
 
     for (i = 0; i < ir->n_insns; i++) {
         int rop = ir->insns[i].rop;
-        if (rop == ROP_call || rop == ROP_call_method ||
+        if (rop == ROP_call || rop == ROP_call_method || rop == ROP_init_fields ||
             rop == ROP_construct || rop == ROP_tail_call ||
             rop == ROP_tail_call_method || rop == ROP_array_from) {
             int argc = ir->insns[i].ops[ir->insns[i].n_ops - 1];
@@ -88951,6 +89215,10 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     }
 #endif
 
+    if (b->field_tpl != NULL) {
+        js_field_tpl_free(rt, b->field_tpl);
+        b->field_tpl = NULL;
+    }
     /* release IC-held shape refs and free the table */
     js_free_ic_table(rt, b);
     if (b->ctor_fn_shape) {

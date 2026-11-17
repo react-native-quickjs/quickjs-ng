@@ -132,6 +132,7 @@ typedef enum JSRegFamily {
 #define REG_LOWERING_call               REG_LOWER_CALL
 #define REG_LOWERING_tail_call          REG_LOWER_CALL
 #define REG_LOWERING_call_method        REG_LOWER_CALL
+#define REG_LOWERING_init_fields         REG_LOWER_CALL
 #define REG_LOWERING_tail_call_method   REG_LOWER_CALL
 #define REG_LOWERING_array_from         REG_LOWER_CALL
 #define REG_LOWERING_apply              REG_LOWER_CALL
@@ -606,6 +607,7 @@ typedef enum JSRegOpcode {
 
     /* ROP_put_field whose value is undefined (kind 0) or null (kind 1), so the store needs no register for it. */
     ROP_put_field_cn,
+    ROP_init_fields,
 
     /* ROP_get_var_ref and ROP_put_var_ref with the closure cell's initialisation check folded in. */
     ROP_get_var_ref_check, ROP_put_var_ref_check,

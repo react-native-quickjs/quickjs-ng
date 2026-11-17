@@ -287,6 +287,7 @@ DEF(            nop, 1, 0, 0, none)
 
 /* temporary opcodes: never emitted in the final bytecode */
 
+def(init_fields_call, 1, 2, 1, none) /* emitted in phase 1, becomes init_fields in phase 3 */
 def(    enter_scope, 3, 0, 0, u16)  /* emitted in phase 1, removed in phase 2 */
 def(    leave_scope, 3, 0, 0, u16)  /* emitted in phase 1, removed in phase 2 */
 
@@ -360,7 +361,7 @@ DEF(reserved12, 2, 1, 1, loc8)
 DEF(reserved7, 3, 0, 1, loc8_loc8)
 DEF(reserved6, 5, 1, 3, label)
 DEF(       set_arg0, 1, 1, 1, none_arg)
-DEF(      reserved1, 1, 0, 0, none)
+DEF(    init_fields, 1, 2, 1, none) /* this fields_init -> result: run the class field initializer (parser emits init_fields_call) */
 DEF(      reserved2, 1, 0, 0, none)
 DEF(    put_el_recv, 2, 2, 0, loc8)
 DEF(   get_var_ref0, 1, 0, 1, none_var_ref)

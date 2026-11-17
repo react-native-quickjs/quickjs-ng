@@ -1343,6 +1343,11 @@ static uint8_t *REGVM_CC regvm_s_ROP_call_method(uint8_t *ip, JSValue *fr, JSReg
     return NULL;
 }
 
+static uint8_t *REGVM_CC regvm_s_ROP_init_fields(uint8_t *ip, JSValue *fr, JSRegRun *rf, JSContext *ctx)
+{
+    return regvm_s_ROP_call_method(ip, fr, rf, ctx);
+}
+
 static uint8_t *REGVM_CC regvm_s_ROP_catch_enter(uint8_t *ip, JSValue *fr, JSRegRun *rf, JSContext *ctx)
 {
     JSFunctionBytecode *b = rf->b;
@@ -6628,6 +6633,7 @@ static const regvm_handler regvm_step_table[ROP_COUNT] = {
     [ROP_yield_star] = regvm_s_yield,
     [ROP_call] = regvm_s_ROP_call,
     [ROP_call_method] = regvm_s_ROP_call_method,
+    [ROP_init_fields] = regvm_s_ROP_init_fields,
     [ROP_construct] = regvm_s_ROP_construct,
     [ROP_tail_call] = regvm_s_ROP_tail_call,
     [ROP_tail_call_method] = regvm_s_ROP_tail_call_method,
@@ -6879,6 +6885,7 @@ static const uint8_t regvm_step_covered[ROP_COUNT] = {
     [ROP_yield_star] = 1,
     [ROP_call] = 1,
     [ROP_call_method] = 1,
+    [ROP_init_fields] = 1,
     [ROP_construct] = 1,
     [ROP_tail_call] = 1,
     [ROP_tail_call_method] = 1,
