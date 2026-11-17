@@ -32510,6 +32510,7 @@ typedef uint8_t *(*regvm_handler)(uint8_t *ip, JSValue *fr, JSRegRun *f,
  */
 #define T_SZ_RR     5    /* "rr"    */
 #define T_SZ_RRR    7    /* "rrr"   */
+#define T_SZ_RRRR   9    /* "rrrr"  */
 #define T_SZ_RRRRR  11   /* "rrrrr" */
 #define T_SZ_RBR    6    /* "rbr"   */
 #define T_SZ_RBRR   8    /* "rbrr"  */
@@ -33100,6 +33101,9 @@ static uint8_t *REGVM_CC regvm_t_object_template(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_array_from(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_global(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_length(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_get_private(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_put_private(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_define_private(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_element(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_object_fill(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_arg_el(REGVM_ARGS);
@@ -33300,7 +33304,7 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(define_field, regvm_t_cold) \
     X(define_global, regvm_t_cold) \
     X(define_global_func, regvm_t_cold) \
-    X(define_private, regvm_t_cold) \
+    X(define_private, regvm_t_define_private) \
     X(delete, regvm_t_cold) \
     X(delete_var, regvm_t_cold) \
     X(dynamic_import, regvm_t_cold) \
@@ -33319,7 +33323,7 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(get_local_field_1, regvm_t_get_local_field_1) \
     X(get_local_field_2, regvm_t_get_local_field_2) \
     X(get_local_field_3, regvm_t_get_local_field_3) \
-    X(get_private, regvm_t_cold) \
+    X(get_private, regvm_t_get_private) \
     X(get_ref_value, regvm_t_cold) \
     X(get_super, regvm_t_cold) \
     X(init_ctor, regvm_t_cold) \
@@ -33367,7 +33371,7 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(put_local_xfer_s1, regvm_t_put_local_xfer_s1) \
     X(put_local_xfer_s2, regvm_t_put_local_xfer_s2) \
     X(put_local_xfer_s3, regvm_t_put_local_xfer_s3) \
-    X(put_private, regvm_t_cold) \
+    X(put_private, regvm_t_put_private) \
     X(put_ref_value, regvm_t_cold) \
     X(put_super_value, regvm_t_cold) \
     X(put_var_ref, regvm_t_put_var_ref) \
@@ -37608,6 +37612,49 @@ static uint8_t *REGVM_CC regvm_t_get_length(REGVM_ARGS)
     if (JS_IsException(val))
         T_FAIL();
     T_SET_NEXT_P(d, val, T_SZ_RRS);
+}
+
+/* `obj.#name` and `obj.#name = value`: the private field is an own property keyed by the class's private symbol. */
+static uint8_t *REGVM_CC regvm_t_get_private(REGVM_ARGS)
+{
+    int d = T_REG(1);
+    int o = T_REG(3);
+    int k = T_REG(5);
+    JSValue val;
+
+    REGVM_CAPTURE_IP();
+    val = JS_GetPrivateField(ctx, FR(o), FR(k));
+    if (JS_IsException(val))
+        T_FAIL();
+    T_SET_NEXT_P(d, val, T_SZ_RRR);
+}
+
+static uint8_t *REGVM_CC regvm_t_put_private(REGVM_ARGS)
+{
+    int o = T_REG(1);
+    int v = T_REG(3);
+    int k = T_REG(5);
+
+    REGVM_CAPTURE_IP();
+    if (unlikely(JS_SetPrivateField(ctx, FR(o), FR(k), js_dup(FR(v))) < 0))
+        T_FAIL();
+    T_NEXT(T_SZ_RRR);
+}
+
+static uint8_t *REGVM_CC regvm_t_define_private(REGVM_ARGS)
+{
+    int d = T_REG(1);
+    int o = T_REG(3);
+    int k = T_REG(5);
+    int v = T_REG(7);
+    int ret;
+
+    REGVM_CAPTURE_IP();
+    ret = JS_DefinePrivateField(ctx, FR(o), FR(k), js_dup(FR(v)));
+    if (unlikely(ret < 0))
+        T_FAIL();
+    /* the helper reads the object and key and consumes only the value copy; the result register takes its own reference */
+    T_SET_NEXT_P(d, js_dup(FR(o)), T_SZ_RRRR);
 }
 
 static uint8_t *REGVM_CC regvm_t_put_element(REGVM_ARGS)
