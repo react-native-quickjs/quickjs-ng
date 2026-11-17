@@ -655,6 +655,10 @@ static inline bool JS_VALUE_IS_NAN(JSValue v)
    The stack VM ignores both. */
 #define JS_EVAL_FLAG_OPTIMIZE (1 << 8)
 #define JS_EVAL_FLAG_FAST_COMPILE (1 << 9)
+/* Lower without the register instructions that combine the effects of several stack opcodes and that the AOT generator does not model: the
+   field-template apply, runs of stores to one receiver, undefined/null stores and the cell and binding checks folded into an access. What
+   qjsc writes for an AOT unit to bind to; the generator compiles its own sources this way. */
+#define JS_EVAL_FLAG_AOT_INPUT (1 << 10)
 
 typedef JSValue JSCFunction(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 typedef JSValue JSCFunctionMagic(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);

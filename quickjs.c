@@ -51507,6 +51507,9 @@ typedef struct JSFunctionDef {
     /* Lower with the baseline tier from the start (JS_EVAL_FLAG_FAST_COMPILE
        or the runtime's fast compile mode); inner functions inherit it. */
     uint8_t regvm_fast;
+    /* Lower without the instructions that fuse several stack opcodes' effects into one register op the AOT generator's analyses do not model
+       (field-template apply, store runs, undefined/null stores, cell and binding checks): the code the generator reads. */
+    uint8_t regvm_unfused;
     /* The baseline tier's peak operand-stack depth. V is derived from it once
        the call window is known. */
     int regvm_baseline_depth;
@@ -63873,6 +63876,7 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
         fd->is_strict_mode = parent->is_strict_mode;
 #if QJS_REGVM
         fd->regvm_fast = parent->regvm_fast;
+        fd->regvm_unfused = parent->regvm_unfused;
 #endif
         fd->parent_scope_level = parent->scope_level;
     }
@@ -79403,7 +79407,7 @@ static int regvm_lower_insn(JSContext *ctx, JSRegIR *ir, const uint8_t *bc,
         /* The class field initializer call: the call_method form with no
            arguments, so the handler can run a constant initializer without a
            frame and otherwise makes the ordinary call. */
-        ADD(ROP_init_fields, dst, pop[1], pop[0], REGVM_WIN(0), 0);
+        ADD(fd->regvm_unfused ? ROP_call_method : ROP_init_fields, dst, pop[1], pop[0], REGVM_WIN(0), 0);
         return 0;
     }
     case OP_call_method: {
@@ -81710,7 +81714,7 @@ static void regvm_fuse_branches(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
  */
 static void regvm_fuse_const_operand(JSContext *ctx, JSRegIR *ir,
                                      int *pc_to_insn, int n_pcs, int n_values,
-                                     const uint8_t *phi_uses)
+                                     const uint8_t *phi_uses, bool unfused)
 {
     int n = ir->n_insns, i, out = 0;
     uint8_t *nref = NULL;
@@ -81738,7 +81742,7 @@ static void regvm_fuse_const_operand(JSContext *ctx, JSRegIR *ir,
             int dcu = ld->ops[0];
             if (dcu < 0 || dcu >= n_values || nref[dcu] != 2)
                 continue;
-            if (bn->rop == ROP_put_field && bn->n_ops == 4 && bn->ops[3] == dcu &&
+            if (!unfused && bn->rop == ROP_put_field && bn->n_ops == 4 && bn->ops[3] == dcu &&
                 bn->ops[0] != dcu) {
                 bn->rop = ROP_put_field_cn;
                 bn->ops[3] = ld->rop == ROP_load_null;
@@ -84737,7 +84741,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     regvm_fuse_branches(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                         n_values, phi_in);
     regvm_fuse_const_operand(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
-                             n_values, phi_in);
+                             n_values, phi_in, fd->regvm_unfused != 0);
     regvm_fuse_self_branch(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                            n_values, ireg);
     if (!fd->regvm_conservative)
@@ -84948,11 +84952,11 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     if (!fd->regvm_baseline)
         regvm_fuse_field_chain(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                                bstart, n_blocks);
-    if (!fd->regvm_baseline)
+    if (!fd->regvm_baseline && !fd->regvm_unfused)
         regvm_fuse_put_run(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                            bstart, n_blocks);
     /* A closure-cell TDZ check next to the access it guards becomes one instruction. */
-    if (!fd->regvm_baseline)
+    if (!fd->regvm_baseline && !fd->regvm_unfused)
         regvm_fuse_cell_check(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                               bstart, n_blocks);
     /* Fuse `mul` into the `add`/`sub` that consumes its product, beside the
@@ -91058,6 +91062,11 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fd->is_strict_mode = is_strict_mode;
 #if QJS_REGVM
     fd->regvm_fast = js_compile_fast(ctx->rt, flags);
+#if QJS_AOT_GEN
+    fd->regvm_unfused = 1;
+#else
+    fd->regvm_unfused = (flags & JS_EVAL_FLAG_AOT_INPUT) != 0;
+#endif
 #endif
     fd->func_name = JS_DupAtom(ctx, JS_ATOM__eval_);
     if (b) {
