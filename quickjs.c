@@ -9673,6 +9673,11 @@ static void js_fnbc_gc_update(JSRuntime *rt, JSFunctionBytecode *b)
         list_add_tail(&b->header.link, &rt->gc_obj_list);
 }
 
+#if QJS_REGVM_RECORD
+static void js_field_tpl_mark(JSRuntime *rt, struct JSFieldTpl *tp, JS_MarkFunc *mark_func);
+#else
+#define js_field_tpl_mark(rt, tp, mark_func) ((void)0)
+#endif
 /* Used before anything that may give b a cyclic child. */
 static void js_fnbc_gc_force_trace(JSRuntime *rt, JSFunctionBytecode *b)
 {
@@ -13665,6 +13670,8 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
                         mark_func(rt, &e->to_shape->header);
                 }
             }
+            if (b->field_tpl)
+                js_field_tpl_mark(rt, b->field_tpl, mark_func);
             if (b->ctor_fn_shape)
                 mark_func(rt, &b->ctor_fn_shape->header);
             if (b->ctor_final_shape)
@@ -36439,6 +36446,16 @@ static void js_field_tpl_free(JSRuntime *rt, JSFieldTpl *tp)
     js_free_rt(rt, tp);
 }
 
+/* The template's shapes are counted edges to prototype objects, so the collector must see them from the function that owns the template. */
+static void js_field_tpl_mark(JSRuntime *rt, JSFieldTpl *tp, JS_MarkFunc *mark_func)
+{
+    int i;
+    for (i = 0; i < tp->nc; i++) {
+        mark_func(rt, &tp->from[i]->header);
+        mark_func(rt, &tp->to[i]->header);
+    }
+}
+
 static bool regvm_field_code_constant(JSRuntime *rt, JSFunctionBytecode *cb)
 {
     const uint8_t *p = cb->regvm_code, *end;
@@ -36623,6 +36640,7 @@ static uint8_t *REGVM_CC regvm_t_init_fields(REGVM_ARGS)
                     }
                     if (ok) {
                         tp->from[tp->nc] = pre;
+                        js_fnbc_gc_force_trace(ctx->rt, f->b);
                         tp->to[tp->nc] = js_dup_shape(nsh);
                         tp->nc++;
                     } else {
