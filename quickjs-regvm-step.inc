@@ -1421,7 +1421,9 @@ static uint8_t *REGVM_CC regvm_s_ROP_check_ctor(uint8_t *ip, JSValue *fr, JSRegR
     int argc = rf->argc;
     (void)b; (void)p; (void)pic; (void)rpc; (void)op; (void)ret_val; (void)regs; (void)arg_buf; (void)argc;
 
-                if (JS_IsUndefined(rf->new_target)) {
+                /* a construct entry carries the flag; a light frame is otherwise a plain call, whose new target is not set */
+                if (!(rf->flags & (JS_CALL_FLAG_CONSTRUCTOR | REGVM_FLAG_LIGHT_CTOR)) &&
+                    (rf->sf == NULL || JS_IsUndefined(rf->new_target))) {
                     JS_ThrowTypeError(ctx,
                                       "class constructors must be invoked with 'new'");
                     goto exception;
