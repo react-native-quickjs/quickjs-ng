@@ -2061,6 +2061,8 @@ typedef struct JSFunctionBytecode {
     struct JSFieldTpl *field_tpl;
     uint8_t field_tpl_state; /* 0 unknown, 1 none, 2 built */
     /* A getter whose whole body is `return this.NAME`: 0 unknown, 1 no, 2 yes (acc_atom). */
+    uint8_t set_state; /* a setter whose body is `this.NAME = arg0` (2) or `this.#NAME = arg0` (3, the symbol in closure variable set_atom): 0 unknown, 1 no */
+    JSAtom set_atom;
     uint8_t acc_state; /* 3: `return this.#NAME`, the private symbol in closure variable acc_atom */
     JSAtom acc_atom;
     JSShape *ctor_fn_shape;
@@ -17829,11 +17831,19 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
     return true;
 }
 
+#if QJS_REGVM
+static int regvm_trivial_setter_store(JSContext *ctx, JSObject *setter, JSValueConst this_obj, JSValue val);
+#endif
 static int call_setter(JSContext *ctx, JSObject *setter,
                        JSValueConst this_obj, JSValue val, int flags)
 {
     JSValue ret, func;
     if (likely(setter)) {
+#if QJS_REGVM
+        if (setter->class_id == JS_CLASS_BYTECODE_FUNCTION && JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT &&
+            regvm_trivial_setter_store(ctx, setter, this_obj, val))
+            return true;
+#endif
         func = JS_MKPTR(JS_TAG_OBJECT, setter);
         /* Note: the field could be removed in the setter */
         func = js_dup(func);
@@ -34608,6 +34618,67 @@ static inline int regvm_trivial_getter_read(JSContext *ctx, JSObject *ro, JSObje
         js_priv_fill(ctx->rt, ro, atom, pr);
     }
     *pv = js_dup(pr->u.value);
+    return 1;
+}
+
+/* A setter whose body only stores its argument into an own slot of the receiver: `this.NAME = v` or `this.#NAME = v`. */
+static bool regvm_trivial_setter(JSFunctionBytecode *cb)
+{
+    const uint8_t *c = cb->regvm_code;
+
+    if (cb->set_state)
+        return cb->set_state >= 2;
+    cb->set_state = 1;
+    if (c == NULL || cb->arg_count != 1)
+        return false;
+    if (cb->regvm_len == 20 && cb->closure_var_count == 0 &&
+        c[0] == ROP_get_arg && c[3] == 0 && c[4] == 0 && c[5] == ROP_load_this && c[8] == ROP_put_field &&
+        c[19] == ROP_return_undefined && c[9] == c[6] && c[10] == c[7] && c[17] == c[1] && c[18] == c[2]) {
+        /* get_arg d, 0; load_this t; put_field t, atom, site, d; return_undefined */
+        memcpy(&cb->set_atom, c + 11, 4);
+        cb->set_state = 2;
+        return true;
+    }
+    if (cb->regvm_len == 24 && cb->closure_var_count == 1 &&
+        c[0] == ROP_load_this && c[3] == ROP_put_local_s0 && c[6] == ROP_get_arg && c[9] == 0 && c[10] == 0 &&
+        c[11] == ROP_get_var_ref && c[16] == ROP_put_private && c[23] == ROP_return_undefined &&
+        c[1] == c[4] && c[2] == c[5] && c[17] == c[1] && c[18] == c[2] && c[19] == c[7] && c[20] == c[8] &&
+        c[21] == c[12] && c[22] == c[13]) {
+        /* load_this t; put_local_s0 t; get_arg d, 0; get_var_ref k, slot; put_private t, d, k; return_undefined */
+        uint16_t slot;
+        memcpy(&slot, c + 14, 2);
+        cb->set_atom = slot;
+        cb->set_state = 3;
+        return true;
+    }
+    return false;
+}
+
+static int regvm_trivial_setter_store(JSContext *ctx, JSObject *setter, JSValueConst this_obj, JSValue val)
+{
+    JSFunctionBytecode *cb = setter->u.func.function_bytecode;
+    JSObject *ro;
+    JSProperty *pr;
+    JSShapeProperty *prs;
+    JSAtom atom;
+
+    if (cb->is_lazy || !regvm_trivial_setter(cb))
+        return 0;
+    ro = JS_VALUE_GET_OBJ(this_obj);
+    if (ro->is_exotic || ro->is_prototype || ro->gv_watched || Y_IS(ro))
+        return 0;
+    atom = cb->set_atom;
+    if (cb->set_state == 3) {
+        JSValue sym = *setter->u.func.var_refs[atom]->pvalue;
+        if (JS_VALUE_GET_TAG(sym) != JS_TAG_SYMBOL)
+            return 0;
+        atom = js_symbol_to_atom(ctx, sym);
+    }
+    prs = find_own_property(&pr, ro, atom);
+    if (prs == NULL || (prs->flags & (JS_PROP_TMASK | JS_PROP_LENGTH | JS_PROP_WRITABLE)) != JS_PROP_WRITABLE)
+        return 0;
+    js_aot_content_store(ctx->rt, ro, (uint32_t)(pr - ro->prop), val);
+    set_value(ctx, &pr->u.value, val);
     return 1;
 }
 
