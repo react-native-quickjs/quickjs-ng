@@ -10090,6 +10090,48 @@ static void js_putadd_fill(JSRuntime *rt, JSShape *shape, JSAtom atom, JSShape *
     }
 }
 
+/* Entries made by a field definition carry no store epoch: the transition from
+   a shape to the shape that has the property is a fact about the two shapes,
+   and a definition does not consult the prototype chain. A store never replays
+   such an entry (its epoch can match no counter). */
+#define JS_PUTADD_DEF_EPOCH 0xffffffffu
+
+static inline JSPutAddEntry *js_putadd_probe_def(JSRuntime *rt, JSShape *shape, JSAtom atom)
+{
+    JSPutAddEntry *e;
+    if (!rt->put_add_cache)
+        return NULL;
+    e = &rt->put_add_cache[js_putadd_slot(shape, atom)];
+    if (e->shape != shape || e->atom != atom)
+        return NULL;
+    return e;
+}
+
+static void js_putadd_fill_def(JSRuntime *rt, JSShape *shape, JSAtom atom, JSShape *to_shape, uint32_t off)
+{
+    JSPutAddEntry *e;
+    JSShape *old_a, *old_b;
+    if (!rt->put_add_cache) {
+        rt->put_add_cache = js_calloc_rt(rt, 1u << JS_PUTADD_BITS, sizeof(*rt->put_add_cache));
+        if (!rt->put_add_cache)
+            return;
+    }
+    e = &rt->put_add_cache[js_putadd_slot(shape, atom)];
+    if (e->shape == shape && e->to_shape == to_shape && e->atom == atom)
+        return;
+    old_a = e->shape;
+    old_b = e->to_shape;
+    e->shape = js_dup_shape(shape);
+    e->to_shape = js_dup_shape(to_shape);
+    e->atom = atom;
+    e->off = off;
+    e->wp_epoch = JS_PUTADD_DEF_EPOCH;
+    if (old_a)
+        js_free_shape(rt, old_a);
+    if (old_b)
+        js_free_shape(rt, old_b);
+}
+
 static void js_putadd_release(JSRuntime *rt)
 {
     uint32_t i;
@@ -33313,6 +33355,7 @@ static uint8_t *REGVM_CC regvm_t_construct_light(REGVM_ARGS);
 #endif
 static uint8_t *REGVM_CC regvm_t_apply_arguments_record(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_apply(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_define_field(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_rest(REGVM_ARGS);
 static JSFunctionBytecode *js_new_target_bytecode(JSValueConst new_target);
 static void js_learn_instance_cap(JSFunctionBytecode *nb, JSValueConst inst);
@@ -33378,9 +33421,9 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(add_imm_s, regvm_t_add_imm_s) \
     X(add_imm_self_s, regvm_t_add_imm_self_s) \
     X(append, regvm_t_cold) \
-    X(apply, regvm_t_cold) \
     X(apply_arguments, regvm_t_apply_arguments) \
     X(apply, regvm_t_apply) \
+    X(define_field, regvm_t_define_field) \
     X(rest, regvm_t_rest) \
     X(array_from, regvm_t_array_from) \
     X(array_const, regvm_t_array_const) \
@@ -33401,7 +33444,6 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(define_class, regvm_t_cold) \
     X(define_class_computed, regvm_t_cold) \
     X(define_element, regvm_t_cold) \
-    X(define_field, regvm_t_cold) \
     X(define_global, regvm_t_cold) \
     X(define_global_func, regvm_t_cold) \
     X(define_private, regvm_t_define_private) \
@@ -33476,7 +33518,6 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(put_super_value, regvm_t_cold) \
     X(put_var_ref, regvm_t_put_var_ref) \
     X(regexp, regvm_t_cold) \
-    X(rest, regvm_t_cold) \
     /* dedicated handler */ \
     X(set_name, REGVM_FAST_HANDLER(set_name)) \
     X(set_name_computed, regvm_t_cold) \
@@ -35881,6 +35922,69 @@ static uint8_t *REGVM_CC regvm_t_rest(REGVM_ARGS)
     if (JS_IsException(val))
         T_FAIL();
     T_SET_NEXT_P(d, val, 5);
+}
+
+/* A class field or object-literal property definition: CreateDataProperty with
+   the default attributes. A receiver whose shape and the atom are in the shared
+   add-transition table takes the new shape and the slot directly; an existing
+   own data property is overwritten in place; the rest is the generic definition,
+   whose add transition is then recorded. */
+static uint8_t *REGVM_CC regvm_t_define_field(REGVM_ARGS)
+{
+    int o = T_REG(1), v = T_REG(7);
+    JSAtom atom = T_U32(3);
+    JSValue ov = FR(o);
+    JSShape *pre_sh = NULL;
+    uint32_t pre_count = 0;
+    int ret;
+
+    REGVM_CAPTURE_IP();
+    if (likely(JS_VALUE_GET_TAG(ov) == JS_TAG_OBJECT)) {
+        JSObject *po = JS_VALUE_GET_OBJ(ov);
+        if (likely(!po->is_exotic)) {
+            JSProperty *pr;
+            JSShapeProperty *prs;
+            if (likely(po->extensible && !po->is_prototype && po->shape->is_hashed)) {
+                JSPutAddEntry *pe = js_putadd_probe_def(ctx->rt, po->shape, atom);
+                if (pe != NULL) {
+                    int ah = regvm_put_add_apply_i(ctx, f->b, po, FR(v), -1, 1, pe->to_shape, pe->off);
+                    if (likely(ah > 0))
+                        T_NEXT(9);
+                    if (ah < 0)
+                        T_FAIL();
+                }
+            }
+            prs = find_own_property(&pr, po, atom);
+            if (prs != NULL) {
+                if (likely((prs->flags & (JS_PROP_TMASK | JS_PROP_C_W_E | JS_PROP_LENGTH)) == JS_PROP_C_W_E)) {
+                    JSValue val = js_dup(FR(v));
+                    js_aot_content_store(ctx->rt, po, (uint32_t)(pr - po->prop), val);
+                    set_value(ctx, &pr->u.value, val);
+                    T_NEXT(9);
+                }
+            } else if (po->extensible && !po->is_prototype && po->shape->is_hashed) {
+                pre_sh = js_dup_shape(po->shape);
+                pre_count = po->shape->prop_count;
+            }
+        }
+    }
+    ret = JS_DefinePropertyValue(ctx, ov, atom, js_dup(FR(v)), JS_PROP_C_W_E | JS_PROP_THROW);
+    if (pre_sh != NULL) {
+        if (ret >= 0) {
+            JSObject *po = JS_VALUE_GET_OBJ(ov);
+            JSShape *nsh = po->shape;
+            if (nsh != pre_sh && nsh->is_hashed && nsh->prop_count == pre_count + 1) {
+                JSProperty *pr;
+                JSShapeProperty *prs = find_own_property(&pr, po, atom);
+                if (prs != NULL && (prs->flags & (JS_PROP_TMASK | JS_PROP_C_W_E | JS_PROP_LENGTH)) == JS_PROP_C_W_E)
+                    js_putadd_fill_def(ctx->rt, pre_sh, atom, nsh, (uint32_t)(pr - po->prop));
+            }
+        }
+        js_free_shape(ctx->rt, pre_sh);
+    }
+    if (unlikely(ret < 0))
+        T_FAIL();
+    T_NEXT(9);
 }
 
 static uint8_t *REGVM_CC regvm_t_apply_arguments(REGVM_ARGS)
