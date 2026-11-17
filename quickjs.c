@@ -17845,7 +17845,7 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
     return true;
 }
 
-#if QJS_REGVM
+#if QJS_REGVM && QJS_REGVM_THREAD
 static int regvm_trivial_setter_store(JSContext *ctx, JSObject *setter, JSValueConst this_obj, JSValue val);
 #endif
 static int call_setter(JSContext *ctx, JSObject *setter,
@@ -17853,7 +17853,7 @@ static int call_setter(JSContext *ctx, JSObject *setter,
 {
     JSValue ret, func;
     if (likely(setter)) {
-#if QJS_REGVM
+#if QJS_REGVM && QJS_REGVM_THREAD
         if (setter->class_id == JS_CLASS_BYTECODE_FUNCTION && JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT &&
             regvm_trivial_setter_store(ctx, setter, this_obj, val))
             return true;
@@ -43837,22 +43837,6 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
     }
 }
 
-/* The step engine: the monolith's `L_ROP_*` bodies recompiled with
-   `REGVM_NEXT()` = `return rpc`, so each runs one instruction. Included here,
-   while the RD_* and SET_REG_* macros and the frame layout are in scope. */
-#include "quickjs-regvm-step.inc"
-
-#if QJS_REGVM_THREAD
-/*
- * One cold instruction against the record.
- *
- * The case bodies are the monolith's `L_ROP_*` bodies with the frame fields
- * spelled `f->`. `REGVM_NEXT()` is redefined to `return rpc`, and `goto
- * exception` lands on this function's own label.
- *
- * An opcode with no case must have no `regvm_t_cold` table entry: eligibility
- * only asks whether the slot is non-NULL. The `default:` arm guards it.
- */
 /* The realm a "this/binding not initialized" check throws in: the stack VM
    uses caller_ctx, so the calling record's realm in a chain, else the realm
    of the frame that called this activation. */
@@ -43874,6 +43858,22 @@ static JSContext *regvm_caller_realm(JSRegRun *f, JSContext *ctx)
     return ctx;
 }
 
+/* The step engine: the monolith's `L_ROP_*` bodies recompiled with
+   `REGVM_NEXT()` = `return rpc`, so each runs one instruction. Included here,
+   while the RD_* and SET_REG_* macros and the frame layout are in scope. */
+#include "quickjs-regvm-step.inc"
+
+#if QJS_REGVM_THREAD
+/*
+ * One cold instruction against the record.
+ *
+ * The case bodies are the monolith's `L_ROP_*` bodies with the frame fields
+ * spelled `f->`. `REGVM_NEXT()` is redefined to `return rpc`, and `goto
+ * exception` lands on this function's own label.
+ *
+ * An opcode with no case must have no `regvm_t_cold` table entry: eligibility
+ * only asks whether the slot is non-NULL. The `default:` arm guards it.
+ */
 /* The cold arms come from the same monolith bodies; here the frame is the
    record `f`. */
 #undef REGVM_CAPTURE_IP_MONO
