@@ -4746,6 +4746,36 @@ static uint8_t *REGVM_CC regvm_s_ROP_put_field_cn(uint8_t *ip, JSValue *fr, JSRe
     return NULL;
 }
 
+static uint8_t *REGVM_CC regvm_s_ROP_put_field2(uint8_t *ip, JSValue *fr, JSRegRun *rf, JSContext *ctx)
+{
+    JSFunctionBytecode *b = rf->b;
+    JSRegPIC *pic = rf->pic;
+    uint8_t *rpc = ip;
+    int op = *rpc++;
+    JSValue ret_val = JS_UNDEFINED;
+    JSValue *regs = fr;
+    JSValue *arg_buf = rf->arg_buf;
+    int argc = rf->argc;
+    (void)b; (void)pic; (void)rpc; (void)op; (void)ret_val; (void)regs; (void)arg_buf; (void)argc;
+ {
+                int n = rpc[-1] == ROP_put_field3 ? 3 : 2;
+                int r = RD_REG();
+                int i;
+                REGVM_CAPTURE_IP_MONO(rpc - 1);
+                for (i = 0; i < n; i++) {
+                    JSAtom atom = RD_U32();
+                    int site = RD_U16();
+                    int v = RD_REG();
+                    if (regvm_put_field_ic(ctx, b, &pic, regs[r], atom, regs[v], site) < 0)
+                        goto exception;
+                }
+                REGVM_NEXT();
+            }
+ exception:
+    rf->ret = JS_EXCEPTION;
+    return NULL;
+}
+
 static uint8_t *REGVM_CC regvm_s_ROP_get_var_ref_check(uint8_t *ip, JSValue *fr, JSRegRun *rf, JSContext *ctx)
 {
     JSFunctionBytecode *b = rf->b;
@@ -6730,6 +6760,8 @@ static const regvm_handler regvm_step_table[ROP_COUNT] = {
     [ROP_put_element_xfer] = regvm_s_ROP_put_element_xfer,
     [ROP_put_field_xfer] = regvm_s_ROP_put_field_xfer,
     [ROP_put_field_cn] = regvm_s_ROP_put_field_cn,
+    [ROP_put_field2] = regvm_s_ROP_put_field2,
+    [ROP_put_field3] = regvm_s_ROP_put_field2,
     [ROP_get_var_ref_check] = regvm_s_ROP_get_var_ref_check,
     [ROP_put_var_ref_check] = regvm_s_ROP_put_var_ref_check,
     [ROP_get_local_check] = regvm_s_ROP_get_local_check,
@@ -6982,6 +7014,8 @@ static const uint8_t regvm_step_covered[ROP_COUNT] = {
     [ROP_put_element_xfer] = 1,
     [ROP_put_field_xfer] = 1,
     [ROP_put_field_cn] = 1,
+    [ROP_put_field2] = 1,
+    [ROP_put_field3] = 1,
     [ROP_get_var_ref_check] = 1,
     [ROP_put_var_ref_check] = 1,
     [ROP_get_local_check] = 1,

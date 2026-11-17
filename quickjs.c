@@ -32744,6 +32744,8 @@ typedef uint8_t *(*regvm_handler)(uint8_t *ip, JSValue *fr, JSRegRun *f,
 #define T_SZ_RABS  10
 #define T_SZ_RRAS  11    /* "rras"  */
 #define T_SZ_RASR  11    /* "rasr"  */
+#define T_SZ_PF2   19    /* "rasrasr"  */
+#define T_SZ_PF3   27    /* "rasrasrasr"  */
 #define T_SZ_RASB  10    /* "rasb"  */
 /* fused chain read: d1,r1,atom1,site1,d2,r2,atom2,site2 */
 #define T_SZ_CHAIN 21    /* "rrasrras" */
@@ -33194,6 +33196,8 @@ static uint8_t *REGVM_CC regvm_t_var_ref_check(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_var_ref_check_init(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_local_field_1(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_field_cn(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_put_field2(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_put_field3(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_var_ref_check(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_var_ref_check(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_local_check(REGVM_ARGS);
@@ -33585,6 +33589,8 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(put_element_xfer, regvm_t_put_element_xfer) \
     X(put_field_xfer, regvm_t_cold) \
     X(put_field_cn, regvm_t_put_field_cn) \
+    X(put_field2, regvm_t_put_field2) \
+    X(put_field3, regvm_t_put_field3) \
     X(get_var_ref_check, regvm_t_get_var_ref_check) \
     X(put_var_ref_check, regvm_t_put_var_ref_check) \
     X(get_local_check, regvm_t_get_local_check) \
@@ -33802,6 +33808,94 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_field_cn_slow(REG
         T_FAIL();
     T_NEXT(T_SZ_RASB);
 }
+
+/* Two or three consecutive stores to one receiver, each in the form of ROP_put_field. The stores run in order with the same effects: a
+   value register is only read, so nothing a store does can change what a later store writes. */
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_fieldn_slow(REGVM_ARGS)
+{
+    int n = ip[0] == ROP_put_field3 ? 3 : 2;
+    int r = T_REG(1);
+    int i;
+
+    REGVM_CAPTURE_IP();
+    for (i = 0; i < n; i++) {
+        JSAtom atom = (JSAtom)T_U32(3 + 8 * i);
+        int site = T_REG(7 + 8 * i);
+        int v = T_REG(9 + 8 * i);
+        JSValue recv = FR(r);
+
+        if (JS_VALUE_GET_TAG(recv) == JS_TAG_OBJECT) {
+            JSObject *p = JS_VALUE_GET_OBJ(recv);
+            JSRegPIC *e = &f->pic[site];
+
+            if (e->shape == p->shape && e->kind == REG_PIC_OWN_W && Y_YOUNG(p) && !p->is_prototype) {
+                /* a nursery cell counts none of its edges */
+                *(JSValue *)((char *)p->prop + e->slot_off) = FR(v);
+                continue;
+            }
+            {
+                int ah = regvm_put_field_add_hit(ctx, f->b, f->pic, p, FR(v), site, 1);
+                if (ah > 0)
+                    continue;
+                if (ah < 0)
+                    T_FAIL();
+            }
+        }
+        if (regvm_put_field_ic(ctx, f->b, &f->pic, FR(r), atom, FR(v), site) < 0)
+            T_FAIL();
+    }
+    T_NEXT(n == 3 ? T_SZ_PF3 : T_SZ_PF2);
+}
+
+/* Every store of the run is the cached add of a new property to a nursery object that has the earlier stores' shape: the object takes the
+   final shape and all the values at once. No code runs between the stores, so the intermediate shapes are never observed. */
+#define T_PUT_FIELDN(N, SZ) \
+    static uint8_t *REGVM_CC regvm_t_put_field##N(REGVM_ARGS) \
+    { \
+        JSValue recv = FR(T_REG(1)); \
+        if (likely(f->pic != NULL) && likely(JS_VALUE_GET_TAG(recv) == JS_TAG_OBJECT)) { \
+            JSObject *p = JS_VALUE_GET_OBJ(recv); \
+            if (Y_YOUNG(p) && p->extensible && !p->is_exotic && !p->is_prototype && !p->gv_watched) { \
+                JSFunctionBytecode *b = f->b; \
+                JSShape *sh = p->shape, *osh = sh; \
+                uint32_t cnt = b->regvm_pic_count; \
+                uint16_t ep = (uint16_t)ctx->rt->ic_put_epoch; \
+                JSRegPIC *e[N]; \
+                int i; \
+                for (i = 0; i < N; i++) { \
+                    int site = T_REG(7 + 8 * i); \
+                    e[i] = &f->pic[cnt + site]; \
+                    if (e[i]->shape != sh || e[i]->kind != REG_PIC_ADD_W || e[i]->misses != ep) \
+                        goto own; \
+                    sh = b->regvm_pic_holder[cnt + site]; \
+                } \
+                if ((uint32_t)sh->prop_size > p->prop_inline_cap) \
+                    goto slow; \
+                js_aot_layout_leave(ctx->rt, osh); \
+                p->shape = sh; \
+                js_aot_content_enter(ctx->rt, p); \
+                for (i = 0; i < N; i++) \
+                    p->prop[e[i]->slot_off / (uint32_t)sizeof(JSProperty)].u.value = FR(T_REG(9 + 8 * i)); \
+                js_aot_content_last(ctx->rt, p); \
+                T_NEXT(SZ); \
+            own: \
+                /* every store overwrites an existing slot of the object's current shape */ \
+                for (i = 0; i < N; i++) { \
+                    e[0] = &f->pic[T_REG(7 + 8 * i)]; \
+                    if (e[0]->shape != osh || e[0]->kind != REG_PIC_OWN_W) \
+                        goto slow; \
+                } \
+                for (i = 0; i < N; i++) \
+                    *(JSValue *)((char *)p->prop + f->pic[T_REG(7 + 8 * i)].slot_off) = FR(T_REG(9 + 8 * i)); \
+                T_NEXT(SZ); \
+            } \
+        } \
+    slow:; \
+        __attribute__((musttail)) return regvm_t_put_fieldn_slow(REGVM_PASS); \
+    }
+T_PUT_FIELDN(2, T_SZ_PF2)
+T_PUT_FIELDN(3, T_SZ_PF3)
+#undef T_PUT_FIELDN
 
 static uint8_t *REGVM_CC regvm_t_put_field_cn(REGVM_ARGS)
 {
@@ -40375,6 +40469,8 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
             [ROP_put_field] = REGVM_MONO_ENTRY(L_ROP_put_field),
             [ROP_put_field_xfer] = REGVM_MONO_ENTRY(L_ROP_put_field_xfer),
             [ROP_put_field_cn] = REGVM_MONO_ENTRY(L_ROP_put_field_cn),
+            [ROP_put_field2] = REGVM_MONO_ENTRY(L_ROP_put_field2),
+            [ROP_put_field3] = REGVM_MONO_ENTRY(L_ROP_put_field2),
             [ROP_get_var_ref_check] = REGVM_MONO_ENTRY(L_ROP_get_var_ref_check),
             [ROP_put_var_ref_check] = REGVM_MONO_ENTRY(L_ROP_put_var_ref_check),
             [ROP_get_local_check] = REGVM_MONO_ENTRY(L_ROP_get_local_check),
@@ -41567,6 +41663,21 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 if (JS_SetPropertyInternal2(ctx, regs[r], atom, js_dup(regs[v]),
                                             regs[r], JS_PROP_THROW_STRICT) < 0)
                     goto exception;
+                REGVM_NEXT();
+            }
+            L_ROP_put_field2:
+            L_ROP_put_field3: {
+                int n = rpc[-1] == ROP_put_field3 ? 3 : 2;
+                int r = RD_REG();
+                int i;
+                REGVM_CAPTURE_IP_MONO(rpc - 1);
+                for (i = 0; i < n; i++) {
+                    JSAtom atom = RD_U32();
+                    int site = RD_U16();
+                    int v = RD_REG();
+                    if (regvm_put_field_ic(ctx, b, &pic, regs[r], atom, regs[v], site) < 0)
+                        goto exception;
+                }
                 REGVM_NEXT();
             }
             L_ROP_put_field_cn: {
@@ -69392,7 +69503,7 @@ typedef struct JSRegInsn {
     uint16_t rop;
     uint16_t n_ops;
     int32_t src_pc;
-    int32_t ops[8];
+    int32_t ops[10];
     /* The stack-VM opcode this instruction came from; read only by the counter
        build. */
     uint8_t origin;
@@ -69805,6 +69916,8 @@ static const char *const regvm_rop_fmt[ROP_COUNT] = {
     [ROP_put_element_xfer] = "rrr",
     [ROP_put_field_xfer] = "rasr",
     [ROP_put_field_cn] = "rasb",
+    [ROP_put_field2] = "rasrasr",
+    [ROP_put_field3] = "rasrasrasr",
     [ROP_get_var_ref_check] = "ru",
     [ROP_put_var_ref_check] = "ur",
     [ROP_get_local_check] = "ru",
@@ -69954,6 +70067,8 @@ static void js_regvm_thread_check_sizes(void)
     T_CHK(T_SZ_RBR_I, binary_imm);
     T_CHK(T_SZ_RBRI_S, binary_imm_s);
     T_CHK(T_SZ_CHAIN, get_field_chain);
+    T_CHK(T_SZ_PF2, put_field2);
+    T_CHK(T_SZ_PF3, put_field3);
     T_CHK(T_SZ_RI32, load_i32);
     T_CHK(T_SZ_RRI_S, add_imm_s);
     T_CHK(T_SZ_RI_S, add_imm_self_s);
@@ -70255,6 +70370,8 @@ static void js_aot_scan_bytecode(JSFunctionBytecode *b, JSAotScan *s, int depth)
             }
             break;
         }
+        case ROP_put_field2:
+        case ROP_put_field3:
         case ROP_put_element:
         case ROP_put_element_xfer:
         case ROP_define_element:
@@ -80438,7 +80555,7 @@ static int regvm_encode_and_verify(JSContext *ctx, JSRegIR *ir, int wide,
     for (p = 0; p < code_len; ) {
         int op, size, m;
         const char *fmt;
-        int32_t ops[8];
+        int32_t ops[10];
         if (p >= code_len) {
             JS_ThrowInternalError(ctx, "regvm: decode past end");
             goto done;
@@ -81741,6 +81858,102 @@ static void regvm_fuse_cell_check(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
                  : hit == 3 ? ROP_get_local_check : ROP_put_local_check;
         drop[i] = 1;
         i++;
+    }
+
+    for (i = 0; i < n; i++) {
+        if (!drop[i]) {
+            if (out != i)
+                ir->insns[out] = ir->insns[i];
+            remap[i] = out;
+            out++;
+        }
+    }
+    if (out == n)
+        goto done;                          /* nothing fused */
+    ir->n_insns = out;
+    ir->uses_valid = 0;
+    first[n] = out;
+    for (i = n - 1; i >= 0; i--)
+        first[i] = drop[i] ? first[i + 1] : remap[i];
+    for (i = 0; i < n_pcs; i++) {
+        int old = pc_to_insn[i];
+        if (old < 0 || old > n)
+            old = 0;
+        pc_to_insn[i] = first[old];
+    }
+ done:
+    js_free(ctx, drop);
+    js_free(ctx, is_target);
+    js_free(ctx, remap);
+    js_free(ctx, first);
+}
+
+/* Two or three adjacent named stores to one receiver become one ROP_put_field2/3. The stores after the first must not be branch targets
+   or block starts, so the run is entered only at its first store. */
+static void regvm_fuse_put_run(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
+                               int n_pcs, const int *bstart, int n_blocks)
+{
+    int n = ir->n_insns, i, k, j, out = 0;
+    unsigned char *drop = NULL, *is_target = NULL;
+    int *remap = NULL, *first = NULL;
+
+    if (n < 2)
+        return;
+    drop = js_mallocz(ctx, (size_t)n);
+    is_target = js_mallocz(ctx, (size_t)n);
+    remap = js_malloc(ctx, (size_t)n * sizeof(int));
+    first = js_malloc(ctx, (size_t)(n + 1) * sizeof(int));
+    if (!drop || !is_target || !remap || !first)
+        goto done;
+
+    for (i = 0; i < n; i++) {
+        const char *fmt = regvm_rop_fmt[ir->insns[i].rop];
+        for (k = 0; fmt && fmt[k]; k++) {
+            int32_t pc;
+            int ti;
+            if (fmt[k] != 't')
+                continue;
+            pc = ir->insns[i].ops[k];
+            ti = (pc >= 0 && pc < n_pcs) ? pc_to_insn[pc] : -1;
+            if (ti >= 0 && ti < n)
+                is_target[ti] = 1;
+        }
+    }
+
+    for (i = 0; i + 1 < n; i++) {
+        JSRegInsn *a = &ir->insns[i];
+        int run = 1;
+
+        if (drop[i] || a->rop != ROP_put_field || a->n_ops != 4 || a->ops[2] == REG_IC_NONE)
+            continue;
+        while (run < 3 && i + run < n) {
+            JSRegInsn *b = &ir->insns[i + run];
+            int bstart_hit = 0;
+
+            if (b->rop != ROP_put_field || b->n_ops != 4 || b->ops[2] == REG_IC_NONE ||
+                b->ops[0] != a->ops[0] || is_target[i + run])
+                break;
+            for (k = 0; k < n_blocks; k++)
+                if (bstart[k] == b->src_pc) {
+                    bstart_hit = 1;
+                    break;
+                }
+            if (bstart_hit)
+                break;
+            run++;
+        }
+        if (run < 2)
+            continue;
+        for (j = 1; j < run; j++) {
+            JSRegInsn *b = &ir->insns[i + j];
+            a->ops[1 + 3 * j] = b->ops[1];
+            a->ops[2 + 3 * j] = b->ops[2];
+            a->ops[3 + 3 * j] = b->ops[3];
+            drop[i + j] = 1;
+        }
+        a->rop = run == 3 ? ROP_put_field3 : ROP_put_field2;
+        a->n_ops = (uint16_t)(1 + 3 * run);
+        i += run - 1;
     }
 
     for (i = 0; i < n; i++) {
@@ -84698,6 +84911,9 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     if (!fd->regvm_baseline)
         regvm_fuse_field_chain(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                                bstart, n_blocks);
+    if (!fd->regvm_baseline)
+        regvm_fuse_put_run(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
+                           bstart, n_blocks);
     /* A closure-cell TDZ check next to the access it guards becomes one instruction. */
     if (!fd->regvm_baseline)
         regvm_fuse_cell_check(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
@@ -88429,7 +88645,7 @@ static int regvm_baseline_spill(JSContext *ctx, JSRegIR *ir,
     for (i = 0; i < n; i++) {
         JSRegInsn *in = &ir->insns[i];
         const char *fmt = regvm_rop_fmt[in->rop];
-        int32_t ops[8];
+        int32_t ops[10];
         int has_dest, di, di2, ntmp = 0, tfor[8], j;
         int deep_col[8], is_dest_col[8], dest_read[8];
 
@@ -93423,8 +93639,8 @@ regvm_wire_decode(BCReaderState *s, JSFunctionBytecode *b,
     while (w < w_end) {
         int op, m, kind = -1, nar, q;
         const char *fmt;
-        int32_t ops[8];
-        JSAtom ins_atoms[8];
+        int32_t ops[10];
+        JSAtom ins_atoms[10];
         int n_ins_atoms = 0;
 
         op = *w++;
@@ -93451,7 +93667,7 @@ regvm_wire_decode(BCReaderState *s, JSFunctionBytecode *b,
             case 't': need = nar ? 1 : 4; break;
             default: need = -1; break;
             }
-            if (need < 0 || m >= 8 || q + need > exec_len) {
+            if (need < 0 || m >= 10 || q + need > exec_len) {
                 JS_ThrowSyntaxError(ctx, "malformed register instruction");
                 goto fail_ins;
             }
@@ -94043,7 +94259,7 @@ static int regvm_validate_code(JSContext *ctx, const JSFunctionBytecode *b)
         const char *fmt = regvm_rop_fmt[op];
         int q = p + 1, m, kind = -1;
         int nar = regvm_rop_narrow((uint16_t)op);
-        int32_t ops[8];
+        int32_t ops[10];
 
         for (m = 0; fmt[m]; m++) {
             int need, v;
@@ -94055,7 +94271,7 @@ static int regvm_validate_code(JSContext *ctx, const JSFunctionBytecode *b)
             case 't': need = nar ? 1 : 4; break;
             default: need = -1; break;
             }
-            if (need < 0 || q + need > len || m >= 8) {
+            if (need < 0 || q + need > len || m >= 10) {
                 JS_ThrowSyntaxError(ctx, "malformed register instruction");
                 goto done;
             }

@@ -615,6 +615,9 @@ typedef enum JSRegOpcode {
     /* The same for a frame binding's temporal-dead-zone check. */
     ROP_get_local_check, ROP_put_local_check,
 
+    /* Two or three consecutive ROP_put_field stores to one receiver: the receiver, then an atom, site and source register per store. */
+    ROP_put_field2, ROP_put_field3,
+
     ROP_COUNT
 } JSRegOpcode;
 
