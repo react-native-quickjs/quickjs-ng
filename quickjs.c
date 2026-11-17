@@ -89220,10 +89220,12 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     }
 #endif
 
+#if QJS_REGVM_RECORD
     if (b->field_tpl != NULL) {
         js_field_tpl_free(rt, b->field_tpl);
         b->field_tpl = NULL;
     }
+#endif
     /* release IC-held shape refs and free the table */
     js_free_ic_table(rt, b);
     if (b->ctor_fn_shape) {
