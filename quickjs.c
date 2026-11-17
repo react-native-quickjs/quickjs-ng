@@ -34358,6 +34358,52 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_method_record(RE
         return regvm_t_dispatch(f->b->regvm_code, f->fr, f, cb->realm);
 }
 
+/* A named read that finds a getter written in JavaScript (a class `get x()`) enters it as a record call, as a method call with no
+   arguments, instead of leaving the dispatch loop through the generic property read. The chain is walked as JS_GetPropertyInternal walks
+   it; anything exotic, a data property, a native getter or one that is not yet materialised takes the generic read. Returns the callee's
+   record, NULL for the generic read, or (JSRegRun *)-1 when an exception is pending. `ret_ip` is the next instruction. */
+static JSRegRun *regvm_getter_enter(JSContext *ctx, JSRegRun *f, JSValue recv, JSAtom atom, int d, uint8_t *ret_ip)
+{
+    JSObject *o = JS_VALUE_GET_OBJ(recv), *g = NULL;
+    JSFunctionBytecode *cb;
+    JSRegRecordLayout lay;
+    int depth, slots;
+
+    for (depth = 0; depth < 8 && o; depth++) {
+        JSProperty *pr;
+        JSShapeProperty *prs;
+
+        if (o->is_exotic)
+            return NULL;
+        prs = find_own_property(&pr, o, atom);
+        if (prs) {
+            if ((prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || JS_VALUE_GET_TAG(JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.getter)) != JS_TAG_OBJECT)
+                return NULL;
+            g = pr->u.getset.getter;
+            break;
+        }
+        o = o->shape->proto;
+    }
+    if (!g || g->class_id != JS_CLASS_BYTECODE_FUNCTION)
+        return NULL;
+    cb = g->u.func.function_bytecode;
+    if (cb->is_lazy || !regvm_record_eligible(cb))
+        return NULL;
+    if (unlikely(js_poll_interrupts(ctx)))
+        return (JSRegRun *)-1;
+    if (unlikely(cb->regvm_pic == NULL && cb->regvm_pic_count != 0)
+        && regvm_pic_ensure(ctx->rt, cb) == NULL) {
+        JS_ThrowOutOfMemory(ctx);
+        return (JSRegRun *)-1;
+    }
+    slots = regvm_args_borrowable(cb, 0) ? 0 : cb->arg_count;
+    regvm_light_seal(ctx->rt, f);
+    if (unlikely(regvm_record_alloc(ctx->rt, cb, slots, &lay) != 0))
+        return NULL;
+    regvm_record_fill(ctx->rt, &lay, JS_MKPTR(JS_TAG_OBJECT, g), g, cb, f, d, ret_ip, recv, f->fr, 0, slots);
+    return lay.rec;
+}
+
 #if QJS_REGVM_RECORD
 /*
  * The light-frame fast call. A light frame is the 9-slot header prefix plus
@@ -36269,6 +36315,13 @@ static uint8_t *REGVM_CC regvm_t_get_element(REGVM_ARGS)
         REGVM_CAPTURE_IP(); \
         if (regvm_string_proto_get(ctx, FR(r), atom, &val)) { \
             T_SET_NEXT_P(d, val, T_SZ_RRAS); \
+        } \
+        if (JS_VALUE_GET_TAG(FR(r)) == JS_TAG_OBJECT) { \
+            JSRegRun *gr_ = regvm_getter_enter(ctx, f, FR(r), atom, d, ip + T_SZ_RRAS); \
+            if (gr_ == (JSRegRun *)-1) \
+                T_FAIL(); \
+            if (gr_) \
+                __attribute__((musttail)) return regvm_t_dispatch(gr_->b->regvm_code, gr_->fr, gr_, gr_->b->realm); \
         } \
         if (site == REG_IC_NONE) { \
             val = JS_GetProperty(ctx, FR(r), atom); \
