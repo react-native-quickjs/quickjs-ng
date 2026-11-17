@@ -75176,7 +75176,8 @@ JSValue qjs_aot_call_generic(JSContext *ctx, JSRegRun *f, JSValue callee, JSValu
 
 int qjs_aot_special_object(JSContext *ctx, JSRegRun *f, int kind, JSValue *out)
 {
-    JSObject *p = JS_VALUE_GET_OBJ(f->sf->cur_func);
+    /* a light frame has no JSStackFrame: it runs only the instructions that need the function itself */
+    JSObject *p = f->sf ? JS_VALUE_GET_OBJ(f->sf->cur_func) : f->func;
     JSValue val;
 
     switch (kind) {
@@ -75188,7 +75189,7 @@ int qjs_aot_special_object(JSContext *ctx, JSRegRun *f, int kind, JSValue *out)
                                         min_int(f->argc, f->b->arg_count));
         break;
     case OP_SPECIAL_OBJECT_THIS_FUNC:
-        val = js_dup(f->sf->cur_func);
+        val = js_dup(JS_MKPTR(JS_TAG_OBJECT, p));
         break;
     case OP_SPECIAL_OBJECT_NEW_TARGET:
         val = js_dup(f->new_target);
