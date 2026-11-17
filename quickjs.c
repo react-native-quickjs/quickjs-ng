@@ -34858,10 +34858,15 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_construct_record(REGV
                       JS_UNDEFINED, FRP(ab), na, slots);
     f = lay.rec;
     /* own the two extra slots and point this_obj/new_target at them */
-    lay.arg_buf[slots] = obj;
-    lay.arg_buf[slots + 1] = js_dup(ntv);
-    f->this_obj = lay.arg_buf[slots];
-    f->new_target = lay.arg_buf[slots + 1];
+    {
+        /* the values are copied from the locals: reading them back from the
+           slots just written would be a wide load over two narrow stores */
+        JSValue ntd = js_dup(ntv);
+        lay.arg_buf[slots] = obj;
+        lay.arg_buf[slots + 1] = ntd;
+        f->this_obj = obj;
+        f->new_target = ntd;
+    }
     f->flags |= JS_CALL_FLAG_CONSTRUCTOR;
     /* the two owned slots above make the release walk non-empty, so the frame
        is not trivial even if the fill saw no variables */
