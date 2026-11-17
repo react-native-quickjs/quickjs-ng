@@ -33313,6 +33313,7 @@ static uint8_t *REGVM_CC regvm_t_construct_light(REGVM_ARGS);
 #endif
 static uint8_t *REGVM_CC regvm_t_apply_arguments_record(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_apply(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_rest(REGVM_ARGS);
 static JSFunctionBytecode *js_new_target_bytecode(JSValueConst new_target);
 static void js_learn_instance_cap(JSFunctionBytecode *nb, JSValueConst inst);
 static JSValue js_create_from_ctor_cap_y(JSContext *ctx, JSValueConst ctor,
@@ -33380,6 +33381,7 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(apply, regvm_t_cold) \
     X(apply_arguments, regvm_t_apply_arguments) \
     X(apply, regvm_t_apply) \
+    X(rest, regvm_t_rest) \
     X(array_from, regvm_t_array_from) \
     X(array_const, regvm_t_array_const) \
     X(get_arg2, regvm_t_get_arg2) \
@@ -35862,6 +35864,23 @@ static uint8_t *REGVM_CC regvm_t_apply(REGVM_ARGS)
     if (JS_IsException(ret_val))
         T_FAIL();
     T_SET_NEXT_P(d, ret_val, 7);
+}
+
+/* The rest parameter: the incoming arguments from `first` on, in one array
+   allocation sized by their count. */
+static uint8_t *REGVM_CC regvm_t_rest(REGVM_ARGS)
+{
+    int d = T_REG(1);
+    int first = T_U16(3);
+    int i2 = first < f->argc ? first : f->argc;
+    int n2 = f->argc - i2;
+    JSValue val;
+
+    REGVM_CAPTURE_IP();
+    val = regvm_array_from_regs(ctx, n2 ? &f->argv[i2] : NULL, n2);
+    if (JS_IsException(val))
+        T_FAIL();
+    T_SET_NEXT_P(d, val, 5);
 }
 
 static uint8_t *REGVM_CC regvm_t_apply_arguments(REGVM_ARGS)
