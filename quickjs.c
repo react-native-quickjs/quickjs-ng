@@ -32992,6 +32992,8 @@ static JSContext *regvm_caller_realm(JSRegRun *f, JSContext *ctx);
 static inline void regvm_t_xfer_local(JSContext *ctx, JSValue *dst, JSValue *src);
 static uint8_t *REGVM_CC regvm_t_branch_cmp_loc_reg(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_branch_cmp_loc_reg_slow(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_branch_cmp_loc_loc(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_branch_cmp_reg_loc(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_special_object(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_make_closure(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_set_name(REGVM_ARGS);
@@ -33286,10 +33288,10 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(array_const, regvm_t_array_const) \
     X(get_arg2, regvm_t_get_arg2) \
     X(binary_cpool, regvm_t_binary_cpool) \
-    X(branch_cmp_loc_loc, regvm_t_cold) \
+    X(branch_cmp_loc_loc, regvm_t_branch_cmp_loc_loc) \
     /* dedicated handler */ \
     X(branch_cmp_loc_reg, REGVM_FAST_HANDLER(branch_cmp_loc_reg)) \
-    X(branch_cmp_reg_loc, regvm_t_cold) \
+    X(branch_cmp_reg_loc, regvm_t_branch_cmp_reg_loc) \
     X(catch_enter, regvm_t_cold) \
     X(check_ctor, regvm_t_cold) \
     X(check_define, regvm_t_cold) \
@@ -35345,6 +35347,37 @@ static uint8_t *REGVM_CC regvm_t_branch_cmp_loc_reg(REGVM_ARGS)
     }
     __attribute__((musttail)) return regvm_t_branch_cmp_loc_reg_slow(REGVM_PASS);
 }
+
+/* "buut" and "brut": sub, then two operands (frame slots, or a register and a frame slot), target. The same int fast path and generic slow half as
+   branch_cmp_loc_reg. */
+#define T_DEF_CMP_BRANCH_LOC(NAME, AEXPR, BEXPR) \
+    static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_##NAME##_slow(REGVM_ARGS) \
+    { \
+        int sub = T_U8(1); \
+        int32_t off = T_I32(6); \
+        int take; \
+        REGVM_CAPTURE_IP(); \
+        take = regvm_cmp_take(ctx, sub, (AEXPR), (BEXPR)); \
+        if (unlikely(take < 0)) \
+            T_FAIL(); \
+        T_NEXT(T_SZ_BURT + (take ? off : 0)); \
+    } \
+    static uint8_t *REGVM_CC regvm_t_##NAME(REGVM_ARGS) \
+    { \
+        int sub = T_U8(1); \
+        int32_t off = T_I32(6); \
+        JSValue a = (AEXPR), b = (BEXPR); \
+        int r; \
+        if (likely(JS_VALUE_IS_BOTH_INT(a, b) && \
+                   !((r = regvm_int_cmp(sub & ~REG_CMP_INVERT, JS_VALUE_GET_INT(a), JS_VALUE_GET_INT(b))) < 0))) { \
+            if (unlikely(r ^ ((sub & REG_CMP_INVERT) != 0))) \
+                T_NEXT(T_SZ_BURT + off); \
+            T_NEXT(T_SZ_BURT); \
+        } \
+        __attribute__((musttail)) return regvm_t_##NAME##_slow(REGVM_PASS); \
+    }
+T_DEF_CMP_BRANCH_LOC(branch_cmp_loc_loc, f->var_buf[T_U16(2)], f->var_buf[T_U16(4)])
+T_DEF_CMP_BRANCH_LOC(branch_cmp_reg_loc, FR(T_REG(2)), f->var_buf[T_U16(4)])
 
 /* "rb": d, kind. Can allocate or run user code (import meta), so the body is
    out of line. */
@@ -68761,6 +68794,8 @@ static void js_regvm_thread_check_sizes(void)
     T_CHK(T_SZ_RRRB, tail_call_method);
     T_CHK(T_SZ_BU_IT, local_rmw_branch);
     T_CHK(T_SZ_BURT, branch_cmp_loc_reg);
+    T_CHK(T_SZ_BURT, branch_cmp_loc_loc);
+    T_CHK(T_SZ_BURT, branch_cmp_reg_loc);
     T_CHK(T_SZ_RB, special_object);
     T_CHK(T_SZ_RU, object_template);
     T_CHK(T_SZ_R, put_local_xfer_s0);
