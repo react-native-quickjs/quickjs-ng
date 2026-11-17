@@ -34617,21 +34617,47 @@ static JSRegRun *regvm_getter_enter(JSContext *ctx, JSRegRun *f, JSValue recv, J
     JSRegRecordLayout lay;
     int depth, slots;
 
-    for (depth = 0; depth < 8 && o; depth++) {
-        JSProperty *pr;
-        JSShapeProperty *prs;
+    {
+        JSObject *holder;
+        uint32_t off;
 
-        if (o->is_exotic)
-            return NULL;
-        prs = find_own_property(&pr, o, atom);
-        if (prs) {
-            if ((prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || JS_VALUE_GET_TAG(JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.getter)) != JS_TAG_OBJECT)
-                return NULL;
-            g = pr->u.getset.getter;
-            break;
+        /* the runtime's stub cache holds the receiver shape, the shapes along the chain and the holder's slot; the getter itself is read
+           from the slot, so a redefined getter is seen */
+        if (!o->is_exotic && js_megacache_probe(ctx->rt, o, atom, &holder, &off) &&
+            (get_shape_prop(holder->shape)[off].flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
+            g = holder->prop[off].u.getset.getter;
+            if (g != NULL)
+                goto have_getter;
         }
-        o = o->shape->proto;
     }
+    {
+        JSObject *mid = NULL;
+
+        for (depth = 0; depth < 8 && o; depth++) {
+            JSProperty *pr;
+            JSShapeProperty *prs;
+
+            if (o->is_exotic)
+                return NULL;
+            prs = find_own_property(&pr, o, atom);
+            if (prs) {
+                if ((prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || JS_VALUE_GET_TAG(JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.getter)) != JS_TAG_OBJECT)
+                    return NULL;
+                g = pr->u.getset.getter;
+                if (depth <= 2) {
+                    JSObject *r0 = JS_VALUE_GET_OBJ(recv);
+                    if (r0->shape->is_hashed && o->shape->is_hashed && (depth < 2 || mid->shape->is_hashed))
+                        js_megacache_fill(ctx->rt, r0->shape, atom, (uint32_t)(pr - o->prop), depth,
+                                          depth == 2 ? mid->shape : NULL, o->shape);
+                }
+                break;
+            }
+            if (depth == 1)
+                mid = o;
+            o = o->shape->proto;
+        }
+    }
+ have_getter:
     if (!g || g->class_id != JS_CLASS_BYTECODE_FUNCTION)
         return NULL;
     cb = g->u.func.function_bytecode;
