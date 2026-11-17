@@ -15938,8 +15938,11 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
 #if JS_ENABLE_IC
     /* Consume an epoch only after the prototype pointer and its ownership have
        been changed successfully. All rejection, cycle, and OOM paths above
-       return before this point. */
-    ic_watchpoint_bump(ctx->rt);
+       return before this point. An object no shape names as a prototype has no
+       dependants: what is cached about its own chain is keyed by its old shape,
+       which the edit above retired (shape_free_epoch). */
+    if (p->is_prototype)
+        ic_watchpoint_bump(ctx->rt);
 #endif
     return true;
 }
