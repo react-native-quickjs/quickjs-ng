@@ -885,6 +885,10 @@ struct JSRuntime {
        an is_prototype object. Add-transition IC entries snapshot it and only hit while
        it is unchanged. Saturates at JS_IC_EPOCH_MAX (then transition filling stops). */
     uint32_t ic_watchpoint_epoch;
+    /* The part of the watchpoint that add-transition store entries depend on: it moves when a prototype could come to intercept a store (an
+       accessor or read-only property defined on it, a property deleted, a prototype swapped), and not when a data slot of a prototype is
+       overwritten or a plain writable data property is added to it, which change folded values but never what a store to a receiver does. */
+    uint32_t ic_put_epoch;
     /* Bumped whenever a register property cache entry is cleared or refilled. A compiled
        function that validated its cache cells at some epoch may trust them while it is
        unchanged. */
@@ -10051,7 +10055,7 @@ static inline JSPutAddEntry *js_putadd_probe(JSRuntime *rt, JSShape *shape, JSAt
     if (!rt->put_add_cache)
         return NULL;
     e = &rt->put_add_cache[js_putadd_slot(shape, atom)];
-    if (e->shape != shape || e->atom != atom || e->wp_epoch != rt->ic_watchpoint_epoch)
+    if (e->shape != shape || e->atom != atom || e->wp_epoch != rt->ic_put_epoch)
         return NULL;
     return e;
 }
@@ -10059,7 +10063,7 @@ static inline JSPutAddEntry *js_putadd_probe(JSRuntime *rt, JSShape *shape, JSAt
 static void js_putadd_fill(JSRuntime *rt, JSShape *shape, JSAtom atom, JSShape *to_shape, uint32_t off)
 {
     JSPutAddEntry *e;
-    if (rt->ic_watchpoint_epoch >= JS_IC_EPOCH_MAX)
+    if (rt->ic_put_epoch >= JS_IC_EPOCH_MAX)
         return;
     if (!rt->put_add_cache) {
         rt->put_add_cache = js_calloc_rt(rt, 1u << JS_PUTADD_BITS, sizeof(*rt->put_add_cache));
@@ -10069,7 +10073,7 @@ static void js_putadd_fill(JSRuntime *rt, JSShape *shape, JSAtom atom, JSShape *
     e = &rt->put_add_cache[js_putadd_slot(shape, atom)];
     if (e->shape == shape && e->to_shape == to_shape && e->atom == atom) {
         e->off = off;
-        e->wp_epoch = rt->ic_watchpoint_epoch;
+        e->wp_epoch = rt->ic_put_epoch;
         return;
     }
     {
@@ -10078,7 +10082,7 @@ static void js_putadd_fill(JSRuntime *rt, JSShape *shape, JSAtom atom, JSShape *
         e->to_shape = js_dup_shape(to_shape);
         e->atom = atom;
         e->off = off;
-        e->wp_epoch = rt->ic_watchpoint_epoch;
+        e->wp_epoch = rt->ic_put_epoch;
         if (old_a)
             js_free_shape(rt, old_a);
         if (old_b)
@@ -10144,10 +10148,19 @@ static inline void ic_read_update_guarded(JSRuntime *rt, JSFunctionBytecode *b,
    (getset / non-writable) is introduced on a prototype, a prototype is deleted from,
    or a proto swap occurs. Add-transition IC entries snapshot the epoch and stop
    hitting once it changes. Saturates — filling stops at the cap (wrap-free). */
+static inline void ic_watchpoint_bump_data(JSRuntime *rt)
+{
+    if (rt->ic_watchpoint_epoch < JS_IC_EPOCH_MAX)
+        rt->ic_watchpoint_epoch++;
+    rt->aot_epoch_bumps++;
+    AOT_EPOCH_BUMP(rt, 1);
+}
 static inline void ic_watchpoint_bump(JSRuntime *rt)
 {
     if (rt->ic_watchpoint_epoch < JS_IC_EPOCH_MAX)
         rt->ic_watchpoint_epoch++;
+    if (rt->ic_put_epoch < JS_IC_EPOCH_MAX)
+        rt->ic_put_epoch++;
     rt->aot_epoch_bumps++;
     AOT_EPOCH_BUMP(rt, 1);    /* add-transition entries stop hitting: a compiled function's cached verdicts too */
 }
@@ -17486,9 +17499,12 @@ static JSProperty *add_property(JSContext *ctx,
             ctx->std_array_prototype = false;
         }
 #if JS_ENABLE_IC
-        /* A property added to a prototype changes folded prototype lookups:
-           invalidate the epoch. */
-        ic_watchpoint_bump(ctx->rt);
+        /* A property added to a prototype changes folded prototype lookups: invalidate the epoch. A plain writable data property cannot
+           intercept a store, so the store epoch stays. */
+        if ((prop_flags & JS_PROP_TMASK) || !(prop_flags & JS_PROP_WRITABLE))
+            ic_watchpoint_bump(ctx->rt);
+        else
+            ic_watchpoint_bump_data(ctx->rt);
 #endif
     }
     sh = p->shape;
@@ -18628,7 +18644,7 @@ retry:
                invalidate the epoch. The global object is covered by the
                global-var cell cache. */
             if (unlikely(p1->is_prototype))
-                ic_watchpoint_bump(ctx->rt);
+                ic_watchpoint_bump_data(ctx->rt);
 #endif
             js_aot_content_store(ctx->rt, p1, (uint32_t)(pr - p1->prop), val);
             set_value(ctx, &pr->u.value, val);
@@ -30403,14 +30419,14 @@ regvm_pic_install(rt, &pic[site], &b->regvm_pic_holder[site],
         JSShape *nsh = p->shape;
         /* Saturated: the epoch can no longer say that a prototype changed. The store is replayed as "append this property"
            only when it was a plain add (see ic_store_is_plain_add). */
-        int plain_add = rt->ic_watchpoint_epoch < JS_IC_EPOCH_MAX && ic_store_is_plain_add(pre_sh, atom);
+        int plain_add = rt->ic_put_epoch < JS_IC_EPOCH_MAX && ic_store_is_plain_add(pre_sh, atom);
         if (site_ok && plain_add && nsh != pre_sh && nsh->is_hashed && nsh->prop_count == pre_count + 1) {
             int s2 = b->regvm_pic_count + site;
             AOT_THRASH(b, site);
 regvm_pic_install(rt, &pic[s2], &b->regvm_pic_holder[s2],
                               REG_PIC_ADD_W, pre_sh, nsh,
                               (uint32_t)(pr - p->prop));
-            pic[s2].misses = (uint16_t)rt->ic_watchpoint_epoch;
+            pic[s2].misses = (uint16_t)rt->ic_put_epoch;
         }
         if (!site_ok && plain_add && nsh != pre_sh && nsh->is_hashed && nsh->prop_count == pre_count + 1)
             js_putadd_fill(rt, pre_sh, atom, nsh, (uint32_t)(pr - p->prop));
@@ -30489,7 +30505,7 @@ static int regvm_put_field_add_hit(JSContext *ctx, JSFunctionBytecode *b,
     /* a property added to a prototype is the generic add's to make: it moves the watchpoint epoch */
     if (unlikely(p->is_prototype))
         return 0;
-    if (e->misses != (uint16_t)ctx->rt->ic_watchpoint_epoch)
+    if (e->misses != (uint16_t)ctx->rt->ic_put_epoch)
         return 0;                   /* a prototype interceptor appeared */
     /* a nursery cell owns no shape reference and counts none of its edges until
        it is promoted; the swap below moves counted references, so it is the
@@ -33596,7 +33612,7 @@ static uint8_t *REGVM_CC regvm_t_put_field_cn(REGVM_ARGS)
                 AOT_PROF_STORE(f->b, site, p->shape, p->shape, (int)(e->slot_off / sizeof(JSProperty)), AOT_STORE_OWN);
 #if JS_ENABLE_IC
                 if (unlikely(p->is_prototype))
-                    ic_watchpoint_bump(ctx->rt);
+                    ic_watchpoint_bump_data(ctx->rt);
 #endif
                 if (Y_YOUNG(p)) {
                     *slot = cv;
@@ -36802,7 +36818,7 @@ static uint8_t *REGVM_CC regvm_t_put_field(REGVM_ARGS)
                    moves the prototype epoch itself. */
 #if JS_ENABLE_IC
                 if (unlikely(p->is_prototype))
-                    ic_watchpoint_bump(ctx->rt);
+                    ic_watchpoint_bump_data(ctx->rt);
 #endif
                 if (Y_YOUNG(p)) {
                     /* A nursery cell counts none of its edges: the slot takes the value uncounted and the old value was never counted. */
@@ -40589,7 +40605,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                             AOT_PROF_STORE(b, site, p->shape, p->shape, (int)(e->slot_off / sizeof(JSProperty)), AOT_STORE_OWN);
 #if JS_ENABLE_IC
                             if (unlikely(p->is_prototype))
-                                ic_watchpoint_bump(ctx->rt);
+                                ic_watchpoint_bump_data(ctx->rt);
 #endif
                             if (Y_YOUNG(p)) {
                                 *slot = regs[v];
@@ -69751,6 +69767,7 @@ void js_aot_gen_layout(JSAotGenLayout *out)
     out->off_regpic_misses = (uint32_t)offsetof(JSRegPIC, misses);
     out->reg_pic_add_w = REG_PIC_ADD_W;
     out->off_rt_ic_epoch = (uint32_t)offsetof(JSRuntime, ic_watchpoint_epoch);
+    out->off_rt_put_epoch = (uint32_t)offsetof(JSRuntime, ic_put_epoch);
     out->off_rt_shape_free_epoch = (uint32_t)offsetof(JSRuntime, shape_free_epoch);
     _Static_assert(offsetof(JSRuntime, shape_obs_epoch) == offsetof(JSRuntime, shape_free_epoch) + sizeof(uint32_t), "units read shape_obs_epoch right after shape_free_epoch");
     out->off_fnbc_regvm_len = (uint32_t)offsetof(JSFunctionBytecode, regvm_len);
@@ -75026,8 +75043,8 @@ int qjs_aot_ctor_replayable(JSContext *ctx, JSObject *ctor, const uint16_t *site
         cc->proto == JS_VALUE_GET_PTR(ctor->prop[cc->slot].u.value) &&
         cc->pic_epoch == rt->aot_pic_epoch && cc->sfe == rt->shape_free_epoch)
         return 1;
-    /* Past saturation the watchpoint epoch can no longer say that an interceptor appeared (and no cell is filled then). */
-    if (rt->ic_watchpoint_epoch >= JS_IC_EPOCH_MAX)
+    /* Past saturation the store epoch can no longer say that an interceptor appeared (and no cell is filled then). */
+    if (rt->ic_put_epoch >= JS_IC_EPOCH_MAX)
         return 0;
     if (n <= 0 || ctor->class_id != JS_CLASS_BYTECODE_FUNCTION || !ctor->is_constructor)
         return 0;
@@ -75055,7 +75072,7 @@ int qjs_aot_ctor_replayable(JSContext *ctx, JSObject *ctor, const uint16_t *site
         int s2 = cb->regvm_pic_count + sites[k];
         JSRegPIC *e = &pic[s2];
         if (e->kind != REG_PIC_ADD_W || e->shape != sh ||
-            e->misses != (uint16_t)rt->ic_watchpoint_epoch)
+            e->misses != (uint16_t)rt->ic_put_epoch)
             return 0;
         sh = cb->regvm_pic_holder[s2];
         if (sh == NULL)
