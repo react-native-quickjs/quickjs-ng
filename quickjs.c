@@ -87456,6 +87456,13 @@ static int regvm_baseline_spill(JSContext *ctx, JSRegIR *ir,
     newidx = js_malloc(ctx, (size_t)(n > 0 ? n : 1) * sizeof(int));
     if (!newidx)
         return -1;
+    /* room for the instructions the pass inserts, so the output rarely grows */
+    o.insn = js_malloc(ctx, (size_t)(n + n / 4 + 16) * sizeof(*o.insn));
+    if (!o.insn) {
+        js_free(ctx, newidx);
+        return -1;
+    }
+    o.cap = n + n / 4 + 16;
 
     for (i = 0; i < n; i++) {
         JSRegInsn *in = &ir->insns[i];
@@ -87465,6 +87472,24 @@ static int regvm_baseline_spill(JSContext *ctx, JSRegIR *ir,
         int deep_col[8], is_dest_col[8], dest_read[8];
 
         newidx[i] = o.n;
+        /* an instruction with no deep operand and no placeholder is copied */
+        if (fmt && !(in->rop == ROP_move && in->n_ops == 0)) {
+            for (k = 0; k < in->n_ops && fmt[k]; k++)
+                if (fmt[k] == 'r' && regvm_b_deep(C, in->ops[k]))
+                    break;
+            if (k == in->n_ops || !fmt[k]) {
+                if (o.n >= o.cap) {
+                    JSRegInsn *ni;
+                    o.cap *= 2;
+                    ni = js_realloc(ctx, o.insn, (size_t)o.cap * sizeof(*ni));
+                    if (!ni)
+                        goto fail;
+                    o.insn = ni;
+                }
+                o.insn[o.n++] = *in;
+                continue;
+            }
+        }
         /* A `move` with no operands is a placeholder: a shape, or a dropped
            instruction. Shapes are recorded in emission order, so one cursor
            finds it. */
