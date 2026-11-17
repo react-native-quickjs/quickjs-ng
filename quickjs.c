@@ -33279,6 +33279,12 @@ static inline int regvm_args_borrowable(const JSFunctionBytecode *cb, int na)
         ;
 }
 
+static void regvm_record_fill_ex(JSRuntime *rt, const JSRegRecordLayout *lay,
+                                 JSValueConst cf, JSObject *co,
+                                 JSFunctionBytecode *cb, JSRegRun *caller,
+                                 int ret_dst, uint8_t *ret_ip,
+                                 JSValueConst this_obj, const JSValue *oargv,
+                                 int na, int slots, int force_copy);
 static void regvm_record_fill(JSRuntime *rt, const JSRegRecordLayout *lay,
                               JSValueConst cf, JSObject *co,
                               JSFunctionBytecode *cb, JSRegRun *caller,
@@ -33306,6 +33312,7 @@ static uint8_t *REGVM_CC regvm_t_construct_record(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_construct_light(REGVM_ARGS);
 #endif
 static uint8_t *REGVM_CC regvm_t_apply_arguments_record(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_apply(REGVM_ARGS);
 static JSFunctionBytecode *js_new_target_bytecode(JSValueConst new_target);
 static void js_learn_instance_cap(JSFunctionBytecode *nb, JSValueConst inst);
 static JSValue js_create_from_ctor_cap_y(JSContext *ctx, JSValueConst ctor,
@@ -33372,6 +33379,7 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(append, regvm_t_cold) \
     X(apply, regvm_t_cold) \
     X(apply_arguments, regvm_t_apply_arguments) \
+    X(apply, regvm_t_apply) \
     X(array_from, regvm_t_array_from) \
     X(array_const, regvm_t_array_const) \
     X(get_arg2, regvm_t_get_arg2) \
@@ -35795,6 +35803,65 @@ static JSValue regvm_light_apply_arguments(JSContext *ctx, JSRegRun *f,
     if (!slot)
         JS_FreeValue(ctx, ao);
     return ret_val;
+}
+
+/* f.apply(this, array) and the spread call's `f(...args)`: a bytecode callee
+   that can run as a record is entered in this dispatch loop, with its
+   arguments copied out of a dense Array (the callee may mutate the array while
+   it runs, so they are never borrowed). Anything else takes the engine's
+   apply. */
+static uint8_t *REGVM_CC regvm_t_apply(REGVM_ARGS)
+{
+    int d = T_REG(1), w = T_REG(3), magic = T_U16(5);
+    JSValue *sp = FRP(w + 3 * (int)sizeof(JSValue));
+    JSValue ret_val;
+
+    REGVM_CAPTURE_IP();
+#if QJS_REGVM_RECORD
+    if (likely(magic == 0 && JS_VALUE_GET_TAG(sp[-3]) == JS_TAG_OBJECT &&
+               JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_OBJECT)) {
+        JSObject *co = JS_VALUE_GET_OBJ(sp[-3]);
+        JSObject *ap = JS_VALUE_GET_OBJ(sp[-1]);
+        if (likely(co->class_id == JS_CLASS_BYTECODE_FUNCTION) &&
+            (ap->class_id == JS_CLASS_ARRAY || ap->class_id == JS_CLASS_ARGUMENTS) &&
+            ap->fast_array && !ap->holey && JS_ARR_GENERIC(ap) &&
+            (ap->class_id != JS_CLASS_ARRAY ||
+             (JS_VALUE_GET_TAG(ap->prop[0].u.value) == JS_TAG_INT &&
+              (uint32_t)JS_VALUE_GET_INT(ap->prop[0].u.value) == ap->u.array.count))) {
+            JSFunctionBytecode *cb = co->u.func.function_bytecode;
+            if (likely(regvm_record_eligible(cb))) {
+                JSValue cf = sp[-3], tv = sp[-2];
+                JSRegRecordLayout lay;
+                int na = (int)ap->u.array.count;
+                int slots = na > cb->arg_count ? na : cb->arg_count;
+
+                if (unlikely(js_poll_interrupts(ctx)))
+                    T_FAIL();
+                if (unlikely(cb->regvm_pic == NULL && cb->regvm_pic_count != 0)
+                    && regvm_pic_ensure(ctx->rt, cb) == NULL) {
+                    JS_ThrowOutOfMemory(ctx);
+                    T_FAIL();
+                }
+                regvm_light_seal(ctx->rt, f);
+                if (likely(regvm_record_alloc(ctx->rt, cb, slots, &lay) == 0)) {
+                    regvm_record_fill_ex(ctx->rt, &lay, cf, co, cb, f, d, ip + 7,
+                                         tv, JS_ARR_VALS(ap), na, slots, na > 0);
+                    f = lay.rec;
+                    __attribute__((musttail))
+                        return regvm_t_dispatch(f->b->regvm_code, f->fr, f, cb->realm);
+                }
+                if (regvm_arena_busy(ctx->rt)) {
+                    JS_ThrowStackOverflow(ctx);
+                    T_FAIL();
+                }
+            }
+        }
+    }
+#endif
+    ret_val = js_function_apply(ctx, sp[-3], 2, &sp[-2], magic);
+    if (JS_IsException(ret_val))
+        T_FAIL();
+    T_SET_NEXT_P(d, ret_val, 7);
 }
 
 static uint8_t *REGVM_CC regvm_t_apply_arguments(REGVM_ARGS)
@@ -38832,10 +38899,11 @@ static void regvm_set_call_desc(const JSRegRopInfo *ri, JSFunctionBytecode *b)
 static const JSValue regvm_undef_tmpl[REGVM_UNDEF_TMPL_N] = {
     [0 ... REGVM_UNDEF_TMPL_N - 1] = JS_UNDEFINED,
 };
-static __attribute__((always_inline)) inline void regvm_record_fill(
+static __attribute__((always_inline)) inline void regvm_record_fill_ex(
     JSRuntime *rt, const JSRegRecordLayout *lay, JSValueConst cf, JSObject *co,
     JSFunctionBytecode *cb, JSRegRun *caller, int ret_dst, uint8_t *ret_ip,
-    JSValueConst this_obj, const JSValue *oargv, int na, int slots)
+    JSValueConst this_obj, const JSValue *oargv, int na, int slots,
+    int force_copy)
 {
     JSRegRun *rec = lay->rec;
     JSStackFrame *sf = lay->sf;
@@ -38893,7 +38961,7 @@ static __attribute__((always_inline)) inline void regvm_record_fill(
     if (cb->var_count <= 255)
         vcount = cb->regvm_var_count;
 #endif
-    if (regvm_args_borrowable(cb, na)) {
+    if (!force_copy && regvm_args_borrowable(cb, na)) {
         rec->arg_buf = (JSValue *)oargv;
         rec->arg_owned = 0;
         rec->local_buf = lay->var_buf;
@@ -39011,6 +39079,15 @@ static __attribute__((always_inline)) inline void regvm_record_fill(
    parameter perturbed the inlined normal-call path's codegen. The caller's
    frame is already released, so nothing is borrowed from it, and the
    arguments in `oargv` are owned and transferred. */
+static __attribute__((always_inline)) inline void regvm_record_fill(
+    JSRuntime *rt, const JSRegRecordLayout *lay, JSValueConst cf, JSObject *co,
+    JSFunctionBytecode *cb, JSRegRun *caller, int ret_dst, uint8_t *ret_ip,
+    JSValueConst this_obj, const JSValue *oargv, int na, int slots)
+{
+    regvm_record_fill_ex(rt, lay, cf, co, cb, caller, ret_dst, ret_ip, this_obj,
+                         oargv, na, slots, 0);
+}
+
 static __attribute__((always_inline)) inline void regvm_record_fill_tail(
     JSRuntime *rt, const JSRegRecordLayout *lay, JSValueConst cf, JSObject *co,
     JSFunctionBytecode *cb, JSRegRun *caller, int ret_dst, uint8_t *ret_ip,
