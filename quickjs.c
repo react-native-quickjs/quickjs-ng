@@ -50515,6 +50515,8 @@ typedef struct JSParseState {
     JSFunctionDef *cur_func;
     bool is_module; /* parsing a module */
     bool allow_html_comments;
+    struct JSParenMemo *paren_memo; /* js_parse_skip_parens_token results, by the position of the '(' */
+    uint32_t paren_memo_mask, paren_memo_count;
 } JSParseState;
 
 typedef struct JSOpCode {
@@ -54566,13 +54568,91 @@ static bool is_regexp_allowed(int tok)
 /* XXX: improve speed with early bailout */
 /* XXX: no longer works if regexps are present. Could use previous
    regexp parsing heuristics to handle most cases */
+/* What js_parse_skip_parens_token found after one '(' that it closed: the token that follows the matching ')' and the bits. A scan from
+   that '(' would lex the same tokens, so the answer is reusable by the later scans of the enclosing parentheses' contents. */
+typedef struct JSParenMemo {
+    const uint8_t *ptr;
+    int16_t tok;
+    uint8_t bits;
+    uint8_t newline; /* the token follows a line break */
+} JSParenMemo;
+
+static JSParenMemo *paren_memo_find(JSParseState *s, const uint8_t *ptr)
+{
+    uint32_t i;
+
+    if (!s->paren_memo)
+        return NULL;
+    for (i = (uint32_t)(((uintptr_t)ptr * 0x9E3779B97F4A7C15ull) >> 40) & s->paren_memo_mask;; i = (i + 1) & s->paren_memo_mask) {
+        JSParenMemo *e = &s->paren_memo[i];
+        if (e->ptr == ptr)
+            return e;
+        if (!e->ptr)
+            return NULL;
+    }
+}
+
+static void paren_memo_add(JSParseState *s, const uint8_t *ptr, int tok, int bits, bool newline)
+{
+    uint32_t i;
+    JSParenMemo *e;
+
+    if (!s->paren_memo || (s->paren_memo_count + 1) * 2 > s->paren_memo_mask + 1) {
+        uint32_t n = s->paren_memo ? (s->paren_memo_mask + 1) * 2 : 1024, k;
+        JSParenMemo *nt = js_mallocz(s->ctx, n * sizeof(*nt)), *old = s->paren_memo;
+        uint32_t oldn = s->paren_memo ? s->paren_memo_mask + 1 : 0;
+
+        if (!nt) {
+            JS_FreeValue(s->ctx, JS_GetException(s->ctx));
+            return;
+        }
+        s->paren_memo = nt;
+        s->paren_memo_mask = n - 1;
+        for (k = 0; k < oldn; k++) {
+            if (!old[k].ptr)
+                continue;
+            for (i = (uint32_t)(((uintptr_t)old[k].ptr * 0x9E3779B97F4A7C15ull) >> 40) & s->paren_memo_mask; nt[i].ptr; i = (i + 1) & s->paren_memo_mask)
+                ;
+            nt[i] = old[k];
+        }
+        js_free(s->ctx, old);
+    }
+    for (i = (uint32_t)(((uintptr_t)ptr * 0x9E3779B97F4A7C15ull) >> 40) & s->paren_memo_mask;; i = (i + 1) & s->paren_memo_mask) {
+        e = &s->paren_memo[i];
+        if (e->ptr == ptr)
+            return;
+        if (!e->ptr)
+            break;
+    }
+    e->ptr = ptr;
+    e->tok = (int16_t)tok;
+    e->bits = (uint8_t)bits;
+    e->newline = newline;
+    s->paren_memo_count++;
+}
+
 static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_terminator)
 {
     char state[256];
+    const uint8_t *lptr[256];
+    uint8_t lbits[256];
+    uint32_t lcnt[256];
+    uint32_t assign_count = 0;
+    const uint8_t *pend_ptr = NULL;
+    int pend_bits = 0;
     size_t level = 0;
     JSParsePos pos;
     int last_tok, tok = TOK_EOF;
     int c, tok_len, bits = 0;
+
+    if (s->token.val == '(') {
+        JSParenMemo *me = paren_memo_find(s, s->token.ptr);
+        if (me) {
+            if (pbits)
+                *pbits = me->bits;
+            return (no_line_terminator && me->newline) ? '\n' : me->tok;
+        }
+    }
 
     /* protect from underflow */
     state[level++] = 0;
@@ -54586,11 +54666,18 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
         case '{':
             if (level >= sizeof(state))
                 goto done;
+            lptr[level] = (s->token.val == '(') ? s->token.ptr : NULL;
+            lbits[level] = 0;
+            lcnt[level] = assign_count;
             state[level++] = s->token.val;
             break;
         case ')':
             if (state[--level] != '(')
                 goto done;
+            if (lptr[level]) {
+                pend_ptr = lptr[level];
+                pend_bits = lbits[level] | (lcnt[level] != assign_count ? SKIP_HAS_ASSIGNMENT : 0);
+            }
             break;
         case ']':
             if (state[--level] != '[')
@@ -54620,6 +54707,9 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
                    parsing the template */
                 if (level >= sizeof(state))
                     goto done;
+                lptr[level] = NULL;
+                lbits[level] = 0;
+                lcnt[level] = assign_count;
                 state[level++] = '`';
             }
             break;
@@ -54629,14 +54719,17 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
             if (level == 2) {
                 bits |= SKIP_HAS_SEMI;
             }
+            lbits[level - 1] |= SKIP_HAS_SEMI;
             break;
         case TOK_ELLIPSIS:
             if (level == 2) {
                 bits |= SKIP_HAS_ELLIPSIS;
             }
+            lbits[level - 1] |= SKIP_HAS_ELLIPSIS;
             break;
         case '=':
             bits |= SKIP_HAS_ASSIGNMENT;
+            assign_count++;
             break;
 
         case TOK_DIV_ASSIGN:
@@ -54665,6 +54758,14 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
         if (next_token(s)) {
             /* XXX: should clear the exception generated by next_token() */
             break;
+        }
+        if (pend_ptr) {
+            int t = s->token.val;
+
+            if (token_is_pseudo_keyword(s, JS_ATOM_of))
+                t = TOK_OF;
+            paren_memo_add(s, pend_ptr, t, pend_bits, s->last_line_num != s->token.line_num);
+            pend_ptr = NULL;
         }
         if (level <= 1) {
             tok = s->token.val;
@@ -89702,6 +89803,8 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fd->body_scope = fd->scope_level;
 
     err = js_parse_program(s);
+    js_free(ctx, s->paren_memo);
+    s->paren_memo = NULL;
     if (err) {
         if (lift_phase == 2) {
             /* the plan did not apply: compile without it */
