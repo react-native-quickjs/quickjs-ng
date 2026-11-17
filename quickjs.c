@@ -2056,6 +2056,24 @@ typedef struct JSFunctionBytecode {
     uint8_t inst_inline_cap;
     uint8_t inst_cap_seen;
     uint8_t inst_cap_samples;
+#if QJS_REGVM
+    uint8_t regvm_call_ready;
+    uint8_t regvm_light;
+#endif
+    /* The fields every call reads, kept together so a call touches one or two cache lines of the callee's bytecode. */
+#if QJS_REGVM
+    uint8_t *regvm_code;
+    JSRegPIC *regvm_pic;
+#endif
+    JSContext *realm; /* function realm */
+#if QJS_REGVM
+    uint32_t regvm_frame_need;
+    uint32_t regvm_light_need;
+#endif
+    uint16_t arg_count;
+    uint16_t var_count;
+    uint16_t closure_var_count;
+    uint16_t var_ref_count; /* number of local variable references */
     uint8_t *byte_code_buf; /* (self pointer) */
     /* The constant fields a class field initializer defines (see regvm_field_tpl_build): NULL until built. */
     struct JSFieldTpl *field_tpl;
@@ -2082,15 +2100,10 @@ typedef struct JSFunctionBytecode {
     JSAtom func_name;
     JSVarDef *vardefs; /* arguments + local variables (arg_count + var_count) (self pointer) */
     JSClosureVar *closure_var; /* list of variables in the closure (self pointer) */
-    uint16_t arg_count;
-    uint16_t var_count;
     uint16_t defined_arg_count; /* for length function property */
     uint16_t stack_size; /* maximum stack size */
-    uint16_t var_ref_count; /* number of local variable references */
-    uint16_t closure_var_count;
     uint32_t local_count; /* serialized vardef count, validated against args + vars */
     int cpool_count;
-    JSContext *realm; /* function realm */
     JSValue *cpool; /* constant pool (self pointer) */
     JSAtom filename;
     int line_num;
@@ -2109,7 +2122,6 @@ typedef struct JSFunctionBytecode {
 #if QJS_REGVM
     /* Register bytecode for this function: a self pointer into the function's
        allocation, or NULL when the register backend could not lower it. */
-    uint8_t *regvm_code;
     int regvm_len;
     int regvm_reg_count;
     int regvm_ctl_count;   /* entries the frame's control stack needs */
@@ -2125,7 +2137,6 @@ typedef struct JSFunctionBytecode {
     uint8_t regvm_owns_atoms;
     /* Runtime-only property cache owned by the register VM. Its entries hold
        counted shape references; stack-VM inline caches remain in ic_table. */
-    JSRegPIC *regvm_pic;
     /* The cold half of the register PIC, indexed by site:
        `regvm_pic_holder[site]` is the prototype holder shape for a
        REG_PIC_PROTO entry, kept out of the 16-byte hot entry. Allocated and
@@ -2144,21 +2155,17 @@ typedef struct JSFunctionBytecode {
        inputs change (compile, deserialize, lazy materialization).
        `regvm_call_ready` is `regvm_record_eligible`'s conjunction as one byte;
        `regvm_frame_need` is the borrow-case (arg_slots == 0) arena size. */
-    uint8_t regvm_call_ready;
     /* How many variable (var_buf) slots the frame fills and releases: the
        highest unpromoted slot plus one. A captured local is never promoted, so
        it is always covered. Blob functions (the promotion map is compile-time
        only) and functions with more than 255 slots use `var_count`. */
     uint8_t regvm_var_count;
-    uint32_t regvm_frame_need;
     /* Light-frame eligibility, set by regvm_set_call_desc() when the function
        is call_ready, owns no captured locals or arguments, has no control
        records, and uses only light-safe opcodes. `regvm_light_need` is a light
        frame's arena size: the 9-slot prefix, the variable area and the register
        file. */
-    uint8_t regvm_light;
     uint8_t regvm_light_fast; /* light, and its PIC needs no lazy allocation */
-    uint32_t regvm_light_need;
     /* How many JSValues of a light frame the collector must scan: the whole
        register file the compiled unit may use, which is `regvm_reg_count` plus
        the registers the generator allocates above the program's own (a
