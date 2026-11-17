@@ -72071,6 +72071,9 @@ static void js_aot_prof_free(JSRuntime *rt, JSFunctionBytecode *b)
 {
     JSAotProfFunc *pf = b->aot_prof;
 
+    /* The sampler remembers the last function it saw: drop it when that function goes away. */
+    if (rt->aot_prof_prev == (void *)b)
+        rt->aot_prof_prev_valid = 0;
     js_free_rt(rt, b->regvm_src_pc);
     b->regvm_src_pc = NULL;
     if (!pf)
