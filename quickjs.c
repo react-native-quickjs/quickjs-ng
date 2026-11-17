@@ -27700,6 +27700,40 @@ static bool js_get_fast_array(JSContext *ctx, JSValue obj,
     return false;
 }
 
+/* True when iterating 'arr' (a fast Array whose only own property is length)
+   with the default iterator visits arr[0..count) in order and runs no user
+   code: Array.prototype[Symbol.iterator] is the original values function and
+   %ArrayIteratorPrototype%.next is the original next. */
+static bool js_array_iteration_pristine(JSContext *ctx, JSObject *arr)
+{
+    JSObject *ap, *ip;
+    JSShapeProperty *prs;
+    JSProperty *pr;
+
+    ap = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]);
+    if (arr->shape->proto != ap || arr->shape->prop_count != 1 ||
+        arr->holey || !JS_ARR_GENERIC(arr) ||
+        JS_VALUE_GET_TAG(arr->prop[0].u.value) != JS_TAG_INT ||
+        (uint32_t)JS_VALUE_GET_INT(arr->prop[0].u.value) != arr->u.array.count)
+        return false;
+    prs = find_own_property(&pr, ap, JS_ATOM_Symbol_iterator);
+    if (!prs || (prs->flags & JS_PROP_TMASK) != 0 ||
+        JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT ||
+        JS_VALUE_GET_PTR(pr->u.value) != JS_VALUE_GET_PTR(ctx->array_proto_values))
+        return false;
+    ip = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY_ITERATOR]);
+    prs = find_own_property(&pr, ip, JS_ATOM_next);
+    if (!prs || (prs->flags & JS_PROP_TMASK) != 0 ||
+        JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT)
+        return false;
+    {
+        JSObject *f = JS_VALUE_GET_OBJ(pr->u.value);
+        return f->class_id == JS_CLASS_C_FUNCTION &&
+               f->u.cfunc.cproto == JS_CFUNC_iterator_next &&
+               f->u.cfunc.c_function.iterator_next == js_array_iterator_next;
+    }
+}
+
 static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
 {
     JSValue iterator, enumobj, method, value;
@@ -27713,6 +27747,34 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
     }
 
     pos = JS_VALUE_GET_INT(sp[-2]);
+
+    if (JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_TAG(sp[-3]) == JS_TAG_OBJECT) {
+        JSObject *src = JS_VALUE_GET_OBJ(sp[-1]);
+        JSObject *dst = JS_VALUE_GET_OBJ(sp[-3]);
+        if (src->class_id == JS_CLASS_ARRAY && src->fast_array &&
+            dst->class_id == JS_CLASS_ARRAY && dst->fast_array &&
+            dst->u.array.count == pos && src != dst &&
+            JS_VALUE_GET_TAG(dst->prop[0].u.value) == JS_TAG_INT &&
+            (get_shape_prop(dst->shape)->flags & JS_PROP_WRITABLE) &&
+            js_array_iteration_pristine(ctx, src)) {
+            uint32_t k, src_count = src->u.array.count;
+            uint32_t new_count = pos + src_count;
+            if (new_count >= pos) {
+                if (js_array_ensure_generic(ctx, dst) < 0)
+                    return -1;
+                if (new_count > dst->u.array.u1.size &&
+                    expand_fast_array(ctx, dst, new_count))
+                    return -1;
+                for (k = 0; k < src_count; k++)
+                    JS_ARR_VALS(dst)[pos + k] = js_dup(JS_ARR_VALS(src)[k]);
+                dst->u.array.count = new_count;
+                dst->prop[0].u.value = js_int32(new_count);
+                sp[-2] = js_int32(new_count);
+                return 0;
+            }
+        }
+    }
 
     /* XXX: further optimisations:
        - use ctx->array_proto_values?
@@ -96597,10 +96659,27 @@ static JSValue js_function_constructor(JSContext *ctx, JSValueConst new_target,
     return JS_EXCEPTION;
 }
 
+/* The length of an Array is its first own property, a data property that
+   cannot be deleted or shadowed; a fast array keeps it equal to the count. */
+static inline bool js_fast_array_length(JSValueConst obj, uint32_t *pres)
+{
+    JSObject *p;
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return false;
+    p = JS_VALUE_GET_OBJ(obj);
+    if (p->class_id != JS_CLASS_ARRAY || !p->fast_array ||
+        JS_VALUE_GET_TAG(p->prop[0].u.value) != JS_TAG_INT)
+        return false;
+    *pres = (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value);
+    return true;
+}
+
 static __exception int js_get_length32(JSContext *ctx, uint32_t *pres,
                                        JSValueConst obj)
 {
     JSValue len_val;
+    if (js_fast_array_length(obj, pres))
+        return 0;
     len_val = JS_GetProperty(ctx, obj, JS_ATOM_length);
     if (JS_IsException(len_val)) {
         *pres = 0;
@@ -96613,6 +96692,11 @@ static __exception int js_get_length64(JSContext *ctx, int64_t *pres,
                                        JSValueConst obj)
 {
     JSValue len_val;
+    uint32_t n32;
+    if (js_fast_array_length(obj, &n32)) {
+        *pres = n32;
+        return 0;
+    }
     len_val = JS_GetProperty(ctx, obj, JS_ATOM_length);
     if (JS_IsException(len_val)) {
         *pres = 0;
@@ -96704,6 +96788,30 @@ static JSValue js_function_apply(JSContext *ctx, JSValueConst this_val,
     if ((JS_VALUE_GET_TAG(array_arg) == JS_TAG_UNDEFINED ||
          JS_VALUE_GET_TAG(array_arg) == JS_TAG_NULL) && magic != 2) {
         return JS_Call(ctx, this_val, this_arg, 0, NULL);
+    }
+    if (JS_VALUE_GET_TAG(array_arg) == JS_TAG_OBJECT) {
+        /* A dense array of at most 16 elements is read straight into a local
+           argument list. */
+        JSObject *ap = JS_VALUE_GET_OBJ(array_arg);
+        if ((ap->class_id == JS_CLASS_ARRAY || ap->class_id == JS_CLASS_ARGUMENTS) &&
+            ap->fast_array && !ap->holey && JS_ARR_GENERIC(ap) &&
+            ap->u.array.count <= 16 &&
+            (ap->class_id != JS_CLASS_ARRAY ||
+             (JS_VALUE_GET_TAG(ap->prop[0].u.value) == JS_TAG_INT &&
+              (uint32_t)JS_VALUE_GET_INT(ap->prop[0].u.value) == ap->u.array.count))) {
+            JSValue buf[16];
+            uint32_t i;
+            len = ap->u.array.count;
+            for (i = 0; i < len; i++)
+                buf[i] = js_dup(JS_ARR_VALS(ap)[i]);
+            if (magic & 1)
+                ret = JS_CallConstructor2(ctx, this_val, this_arg, len, vc(buf));
+            else
+                ret = JS_Call(ctx, this_val, this_arg, len, vc(buf));
+            for (i = 0; i < len; i++)
+                JS_FreeValue(ctx, buf[i]);
+            return ret;
+        }
     }
     tab = build_arg_list(ctx, &len, array_arg);
     if (!tab)
