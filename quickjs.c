@@ -29558,6 +29558,13 @@ static inline __attribute__((always_inline)) int regvm_to_int32_fast(JSValue v, 
             *out = (int32_t)d;
             return 1;
         }
+        /* ToInt32 of a finite value below 2^63 in magnitude: truncate toward
+           zero, then reduce modulo 2^32. NaN fails the comparison; infinities
+           and larger values take the generic conversion. */
+        if (d >= -0x1p63 && d < 0x1p63) {
+            *out = (int32_t)(uint32_t)(uint64_t)(int64_t)d;
+            return 1;
+        }
     }
     return 0;
 }
