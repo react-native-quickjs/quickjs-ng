@@ -6718,7 +6718,7 @@ static inline bool is_strict_mode(JSContext *ctx)
 #define JS_ATOM_MAX     ((1U << 30) - 1)
 
 /* return the max count from the hash size */
-#define JS_ATOM_COUNT_RESIZE(n) ((n) * 2)
+#define JS_ATOM_COUNT_RESIZE(n) ((n) / 2)
 
 static inline bool __JS_AtomIsConst(JSAtom v)
 {
@@ -63573,6 +63573,54 @@ static inline void capture_var(JSFunctionDef *s, JSVarDef *vd)
 }
 
 /* return the position of the next opcode */
+/* The variable a scope's chain reaches first with this name, found through the variable table instead of by walking the chain. After the
+   scope linkage is rebuilt, the chain of scope L holds the variables of L and of its enclosing scopes down to the body scope, the
+   latest declaration first, so the answer is the candidate with the nearest scope, and the latest of those. Only for a function with a
+   table, no `with` holder and no parameter-expression scope, where a chain has no special end. -1 when the chain has none; the
+   function-level scope is not searched, find_var answers it. */
+static int scope_chain_find(JSFunctionDef *fd, JSAtom name, int scope_level)
+{
+    uint32_t i, j, m, *p;
+    int best = -1, best_depth = 0x7fffffff;
+
+    if (scope_level == 0)
+        return -1;
+    i = hash32(name);
+    j = 1;
+    m = fd->var_count + fd->var_count / 5;
+    m = UINT32_MAX >> clz32(m);
+    for (;;) {
+        int c, lvl, depth, sc;
+        p = &fd->vars_htab[i & m];
+        if (*p == UINT32_MAX)
+            break;
+        c = (int)*p;
+        i += j;
+        j += 1;
+        if (fd->vars[c].var_name != name)
+            continue;
+        lvl = fd->vars[c].scope_level;
+        if (lvl <= 0)
+            continue;
+        depth = 0;
+        for (sc = scope_level; sc > 0 && sc != lvl; sc = fd->scopes[sc].parent)
+            depth++;
+        if (sc != lvl)
+            continue;
+        if (depth < best_depth || (depth == best_depth && c > best)) {
+            best = c;
+            best_depth = depth;
+        }
+    }
+    return best;
+}
+
+/* Whether the chain of a function's scopes can be searched through its variable table (scope_chain_find). */
+static inline bool scope_find_usable(JSFunctionDef *fd)
+{
+    return fd->vars_htab != NULL && !fd->has_with_var && !fd->has_parameter_expressions;
+}
+
 /* The end of a scope's variable chain (-1, or ARG_SCOPE_END when the chain runs through the argument scope), remembered per scope. */
 static int scope_chain_end(JSFunctionDef *fd, int scope_level)
 {
@@ -63617,8 +63665,22 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
     /* resolve local scoped variables */
     var_idx = -1;
     idx = s->scopes[scope_level].first;
-    if (idx >= 0 && scope_walk_skippable(s, var_name))
+    if (scope_find_usable(s)) {
+        int f = scope_chain_find(s, var_name, scope_level);
+
+        idx = -1;
+        if (f >= 0) {
+            if ((op == OP_scope_put_var || op == OP_scope_make_ref) && s->vars[f].is_const) {
+                dbuf_putc(bc, OP_throw_error);
+                dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+                dbuf_putc(bc, JS_THROW_VAR_RO);
+                goto done;
+            }
+            var_idx = f;
+        }
+    } else if (idx >= 0 && scope_walk_skippable(s, var_name)) {
         idx = scope_chain_end(s, scope_level);
+    }
     for (; idx >= 0;) {
         vd = &s->vars[idx];
         if (vd->var_name == var_name) {
@@ -63785,8 +63847,23 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
         scope_level = fd->parent_scope_level;
         fd = fd->parent;
         idx = fd->scopes[scope_level].first;
-        if (idx >= 0 && scope_walk_skippable(fd, var_name))
+        if (scope_find_usable(fd)) {
+            int f = scope_chain_find(fd, var_name, scope_level);
+
+            idx = -1;
+            if (f >= 0) {
+                vd = &fd->vars[f];
+                if ((op == OP_scope_put_var || op == OP_scope_make_ref) && vd->is_const) {
+                    dbuf_putc(bc, OP_throw_error);
+                    dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+                    dbuf_putc(bc, JS_THROW_VAR_RO);
+                    goto done;
+                }
+                var_idx = f;
+            }
+        } else if (idx >= 0 && scope_walk_skippable(fd, var_name)) {
             idx = scope_chain_end(fd, scope_level);
+        }
         for (; idx >= 0;) {
             vd = &fd->vars[idx];
             if (vd->var_name == var_name) {
