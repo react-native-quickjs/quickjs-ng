@@ -38694,8 +38694,10 @@ static uint8_t *REGVM_CC regvm_t_check_ctor(REGVM_ARGS)
         T_NEXT(1);
     /* A compiled entry of a class constructor is only taken by a construct (a plain call goes to the record path), so the
        interpreter finishing it after a deopt is running a construct. */
+#if QJS_AOT || QJS_AOT_GEN
     if ((f->flags & REGVM_FLAG_C_ENTRY) && f->b->aot_ctor)
         T_NEXT(1);
+#endif
     /* a light frame is only ever a construct (flagged) or a plain call, which must throw; a record frame reads its new target */
     if (f->sf != NULL)
         __attribute__((musttail)) return regvm_t_cold(REGVM_PASS);
