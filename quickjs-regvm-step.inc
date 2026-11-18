@@ -1784,22 +1784,8 @@ static uint8_t *REGVM_CC regvm_s_ROP_define_field(uint8_t *ip, JSValue *fr, JSRe
                 int o = RD_REG();
                 JSAtom atom = RD_U32();
                 int v = RD_REG();
-                JSValue val = js_dup(regs[v]);
-                if (JS_VALUE_GET_TAG(regs[o]) == JS_TAG_OBJECT) {
-                    JSObject *po = JS_VALUE_GET_OBJ(regs[o]);
-                    if (likely(!po->is_exotic)) {
-                        JSProperty *pr;
-                        JSShapeProperty *prs = find_own_property(&pr, po, atom);
-                        if (likely(prs != NULL &&
-                                   (prs->flags & (JS_PROP_TMASK | JS_PROP_C_W_E |
-                                                  JS_PROP_LENGTH)) == JS_PROP_C_W_E)) {
-                            set_value(ctx, &pr->u.value, val);
-                            REGVM_NEXT();
-                        }
-                    }
-                }
-                if (JS_DefinePropertyValue(ctx, regs[o], atom, val,
-                                           JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+                /* the threaded handler's definition: a cached add transition, else the generic define */
+                if (unlikely(regvm_define_value(ctx, b, regs[o], atom, regs[v]) < 0))
                     goto exception;
                 REGVM_NEXT();
             }
