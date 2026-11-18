@@ -1927,8 +1927,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_define_private(uint8_t *ip, JSValue *fr, JS
                 int o = RD_REG();
                 int k = RD_REG();
                 int v = RD_REG();
-                int ret = JS_DefinePrivateField(ctx, regs[o], regs[k],
-                                                js_dup(regs[v]));
+                int ret = regvm_define_private_value(ctx, b, regs[o], regs[k], regs[v]);
                 /* The helper reads the object and key, and consumes only the
                    value copy. The original registers may have other aliases. */
                 JSValue obj = js_dup(regs[o]);

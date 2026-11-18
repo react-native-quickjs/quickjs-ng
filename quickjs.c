@@ -38729,54 +38729,59 @@ static uint8_t *REGVM_CC regvm_t_put_private(REGVM_ARGS)
     T_NEXT(T_SZ_RRR);
 }
 
+/* Define a private field: a cached add transition when the receiver shape has seen this definition, else the generic define, which
+   fills the cache. Returns <0 with an exception pending. */
+static int regvm_define_private_value(JSContext *ctx, JSFunctionBytecode *b, JSValue ov, JSValue kv, JSValue val)
+{
+    JSShape *pre_sh = NULL;
+    uint32_t pre_count = 0;
+    int ret;
+
+    if (likely(JS_VALUE_GET_TAG(ov) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(kv) == JS_TAG_SYMBOL)) {
+        JSObject *po = JS_VALUE_GET_OBJ(ov);
+        if (likely(!po->is_exotic && po->extensible && !po->is_prototype && po->shape->is_hashed)) {
+            JSAtom atom = js_symbol_to_atom(ctx, kv);
+            JSPutAddEntry *pe = js_putadd_probe_def(ctx->rt, po->shape, atom);
+            if (pe != NULL) {
+                /* the shape has no such property, so the definition cannot already exist */
+                int ah = regvm_put_add_apply_i(ctx, b, po, val, -1, 1, pe->to_shape, pe->off);
+                if (likely(ah > 0))
+                    return 0;
+                if (ah < 0)
+                    return -1;
+            } else if (po->shape->prop_count <= JS_PUTADD_MAX_PROPS) {
+                pre_sh = js_dup_shape(po->shape);
+                pre_count = po->shape->prop_count;
+            }
+        }
+    }
+    ret = JS_DefinePrivateField(ctx, ov, kv, js_dup(val));
+    if (pre_sh != NULL) {
+        if (ret >= 0) {
+            JSObject *po = JS_VALUE_GET_OBJ(ov);
+            JSShape *nsh = po->shape;
+            if (nsh != pre_sh && nsh->is_hashed && nsh->prop_count == pre_count + 1) {
+                JSProperty *pr;
+                JSAtom atom = js_symbol_to_atom(ctx, kv);
+                JSShapeProperty *prs = find_own_property(&pr, po, atom);
+                if (prs != NULL && (prs->flags & (JS_PROP_TMASK | JS_PROP_C_W_E | JS_PROP_LENGTH)) == JS_PROP_C_W_E)
+                    js_putadd_fill_def(ctx->rt, pre_sh, atom, nsh, (uint32_t)(pr - po->prop));
+            }
+        }
+        js_free_shape(ctx->rt, pre_sh);
+    }
+    return ret;
+}
+
 static uint8_t *REGVM_CC regvm_t_define_private(REGVM_ARGS)
 {
     int d = T_REG(1);
     int o = T_REG(3);
     int k = T_REG(5);
     int v = T_REG(7);
-    int ret;
 
     REGVM_CAPTURE_IP();
-    {
-        JSValue ov = FR(o), kv = FR(k);
-        JSShape *pre_sh = NULL;
-        uint32_t pre_count = 0;
-        if (likely(JS_VALUE_GET_TAG(ov) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(kv) == JS_TAG_SYMBOL)) {
-            JSObject *po = JS_VALUE_GET_OBJ(ov);
-            if (likely(!po->is_exotic && po->extensible && !po->is_prototype && po->shape->is_hashed)) {
-                JSAtom atom = js_symbol_to_atom(ctx, kv);
-                JSPutAddEntry *pe = js_putadd_probe_def(ctx->rt, po->shape, atom);
-                if (pe != NULL) {
-                    /* the shape has no such property, so the definition cannot already exist */
-                    int ah = regvm_put_add_apply_i(ctx, f->b, po, FR(v), -1, 1, pe->to_shape, pe->off);
-                    if (likely(ah > 0))
-                        T_SET_NEXT_P(d, js_dup(ov), T_SZ_RRRR);
-                    if (ah < 0)
-                        T_FAIL();
-                } else if (po->shape->prop_count <= JS_PUTADD_MAX_PROPS) {
-                    pre_sh = js_dup_shape(po->shape);
-                    pre_count = po->shape->prop_count;
-                }
-            }
-        }
-        ret = JS_DefinePrivateField(ctx, ov, kv, js_dup(FR(v)));
-        if (pre_sh != NULL) {
-            if (ret >= 0) {
-                JSObject *po = JS_VALUE_GET_OBJ(ov);
-                JSShape *nsh = po->shape;
-                if (nsh != pre_sh && nsh->is_hashed && nsh->prop_count == pre_count + 1) {
-                    JSProperty *pr;
-                    JSAtom atom = js_symbol_to_atom(ctx, kv);
-                    JSShapeProperty *prs = find_own_property(&pr, po, atom);
-                    if (prs != NULL && (prs->flags & (JS_PROP_TMASK | JS_PROP_C_W_E | JS_PROP_LENGTH)) == JS_PROP_C_W_E)
-                        js_putadd_fill_def(ctx->rt, pre_sh, atom, nsh, (uint32_t)(pr - po->prop));
-                }
-            }
-            js_free_shape(ctx->rt, pre_sh);
-        }
-    }
-    if (unlikely(ret < 0))
+    if (unlikely(regvm_define_private_value(ctx, f->b, FR(o), FR(k), FR(v)) < 0))
         T_FAIL();
     /* the helper reads the object and key and consumes only the value copy; the result register takes its own reference */
     T_SET_NEXT_P(d, js_dup(FR(o)), T_SZ_RRRR);
