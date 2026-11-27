@@ -84,6 +84,10 @@ typedef struct JSAotGenFunc {
     int closure_count;
     const uint8_t *closure_type;
     const uint16_t *closure_idx;
+    /* Entry i's variable name (truncated to 39 bytes) and whether it is a const binding: a class's own name inside its body is one, holding the class
+       from its definition on. */
+    const char (*closure_name)[40];
+    const uint8_t *closure_const;
 } JSAotGenFunc;
 
 /* Collect every function bytecode in `rt`, eligible or not. Returns the count
