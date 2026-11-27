@@ -72954,6 +72954,20 @@ static uint64_t aot_proto_key(JSContext *ctx, JSObject *po, int depth)
     return h;
 }
 
+/* Whether `po` is the Object.prototype of any realm of `rt`. A shell's runString makes
+   its own realm, so the Object.prototype a workload's object literals inherit is not
+   necessarily the first context's. */
+static bool aot_is_object_prototype(JSRuntime *rt, JSObject *po)
+{
+    struct list_head *el;
+    list_for_each(el, &rt->context_list) {
+        JSContext *c = list_entry(el, JSContext, link);
+        if (JS_VALUE_GET_OBJ(c->class_proto[JS_CLASS_OBJECT]) == po)
+            return true;
+    }
+    return false;
+}
+
 /* The shape table the generator reads: one `P` line per distinct shape a field
    site observed, printed once, with the prototype it belongs to and its ordered
    property list. A site's `shape%d=` entry carries the table index instead of a
@@ -73032,8 +73046,8 @@ static void aot_dump_shapes(FILE *f, JSRuntime *rt, JSContext *ctx)
             if (!named) {
                 if (po->class_id == JS_CLASS_ARRAY)
                     fprintf(f, "array");
-                else if (po->class_id == JS_CLASS_OBJECT && ctx != NULL &&
-                         po == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT]))
+                else if (po->class_id == JS_CLASS_OBJECT &&
+                         aot_is_object_prototype(rt, po))
                     fprintf(f, "object");
                 else
                     fprintf(f, "other:%p", (void *)po);
@@ -73787,13 +73801,13 @@ static void js_aot_bind(JSFunctionBytecode *b)
                bytecode final and no instance of any contracted class created by
                this unit yet. */
             if (!b->realm->rt->aot_layouts_built && &qjs_aot_layouts_build != NULL) {
-                struct list_head *el;
+                /* Object-literal layouts are built against the Object.prototype of the realm
+                   whose literals the unit constructs: the realm of the bytecode being bound.
+                   A shell's runString makes its own realm, so that is not the runtime's first
+                   context. If a unit later runs in a second realm, the literal's shape differs
+                   and the entry check sends it to the generic body. */
                 b->realm->rt->aot_layouts_built = 1;
-                list_for_each(el, &b->realm->rt->context_list) {
-                    JSContext *cx0 = list_entry(el, JSContext, link);
-                    qjs_aot_layouts_build(cx0);
-                    break;
-                }
+                qjs_aot_layouts_build(b->realm);
             }
             js_aot_bound_count++;
             return;
