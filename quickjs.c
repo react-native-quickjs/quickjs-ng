@@ -67212,65 +67212,220 @@ static inline bool js_tdz_elim_on(void)
 #endif
 }
 
-/* Rewrites OP_get_loc_check to OP_get_loc for lexical locals already known to
-   hold a value: one linear scan with a bit per local, not a dataflow fixpoint.
-   Every jump target is still an OP_label here, so labels reset the state, and
-   OP_gosub/OP_ret are barriers because a finally block can run between them.
-   Both opcodes are 3 bytes, so the rewrite is one byte in place. */
+/* The TDZ state one instruction leaves in `init` (a bit per local: the local
+   holds a value), and with `rewrite` the check it makes redundant rewritten:
+   OP_get_loc_check and OP_put_loc_check of an initialized local become
+   OP_get_loc and OP_put_loc (all four are 3 bytes, so one byte in place). A
+   check that does not throw leaves its local initialized. */
+static void tdz_step(uint8_t *bc_buf, int pos, int n, uint32_t *init,
+                     bool rewrite)
+{
+    int op = bc_buf[pos], idx;
+
+    switch (op) {
+    case OP_get_loc_check:
+    case OP_put_loc_check:
+        idx = get_u16(bc_buf + pos + 1);
+        if (idx >= n)
+            break;
+        if (rewrite && (init[idx >> 5] & (1u << (idx & 31))))
+            bc_buf[pos] = op == OP_get_loc_check ? OP_get_loc : OP_put_loc;
+        init[idx >> 5] |= 1u << (idx & 31);
+        break;
+    case OP_put_loc:
+    case OP_set_loc:
+    case OP_put_loc_check_init:
+        idx = get_u16(bc_buf + pos + 1);
+        if (idx < n)
+            init[idx >> 5] |= 1u << (idx & 31);
+        break;
+    case OP_set_loc_uninitialized:
+    case OP_close_loc:
+        idx = get_u16(bc_buf + pos + 1);
+        if (idx < n)
+            init[idx >> 5] &= ~(1u << (idx & 31));
+        break;
+    case OP_make_loc_ref:
+        idx = get_u16(bc_buf + pos + 5);
+        if (idx < n)
+            init[idx >> 5] &= ~(1u << (idx & 31));
+        break;
+    }
+}
+
+/*
+ * Removes the TDZ checks of lexical locals that hold a value on every path:
+ * a forward "definitely initialized" dataflow over the code before
+ * resolve_labels, where every jump target is an OP_label. A label's state is
+ * the intersection of the states of every jump to it and of the fall-through
+ * into it; it starts full (no path seen yet) and only shrinks, so the passes
+ * reach the greatest fixed point. A catch handler and the code after a gosub
+ * (a finally block returns there) start empty, since they are entered from
+ * points the scan does not follow. Then:
+ *
+ *   - a check whose local is initialized becomes the plain access;
+ *   - a local left with no check, no close_loc and no reference, that no
+ *     closure captures and no direct eval can name, loses its
+ *     OP_set_loc_uninitialized (three OP_nop): no remaining access can see
+ *     the uninitialized value, and a local the register VM can then keep in
+ *     a register instead of its frame slot.
+ */
 static void eliminate_tdz_checks(JSFunctionDef *s)
 {
     uint8_t *bc_buf = s->byte_code.buf;
     int bc_len = s->byte_code.size;
-    int pos, op, len, idx, n, nwords;
-    uint32_t *init;
+    int pos, op, len, idx, n, nwords, nlab, lab, pass, changed, i, reach;
+    uint32_t *init = NULL, *lin = NULL, *zero = NULL;
+    uint8_t *keep = NULL;
 
     if (!js_tdz_elim_on())
         return;
     n = s->var_count;
+    nlab = s->label_count;
     if (n <= 0)
         return;
     nwords = (n + 31) / 32;
     init = js_mallocz(s->ctx, sizeof(*init) * nwords);
-    if (init == NULL)
-        return;
+    zero = js_mallocz(s->ctx, sizeof(*zero) * nwords);
+    lin = js_malloc(s->ctx, sizeof(*lin) * nwords * (size_t)(nlab > 0 ? nlab : 1));
+    keep = js_mallocz(s->ctx, (size_t)n);
+    if (!init || !zero || !lin || !keep)
+        goto done;
+    memset(lin, 0xff, sizeof(*lin) * nwords * (size_t)(nlab > 0 ? nlab : 1));
 
+#define TDZ_MEET(dst, src) do { int w_; for (w_ = 0; w_ < nwords; w_++) { \
+            uint32_t m_ = (dst)[w_] & (src)[w_];                            \
+            if (m_ != (dst)[w_]) { (dst)[w_] = m_; changed = 1; } } } while (0)
+
+    for (pass = 0; pass < 64; pass++) {
+        changed = 0;
+        memset(init, 0, sizeof(*init) * nwords);
+        reach = 1;
+        for (pos = 0; pos < bc_len; pos += len) {
+            op = bc_buf[pos];
+            len = opcode_info[op].size;
+            if (len <= 0)
+                goto done;
+            if (op == OP_label) {
+                lab = get_u32(bc_buf + pos + 1);
+                if (lab < 0 || lab >= nlab)
+                    goto done;
+                if (reach)
+                    TDZ_MEET(lin + (size_t)lab * nwords, init);
+                memcpy(init, lin + (size_t)lab * nwords, sizeof(*init) * nwords);
+                reach = 1;
+                continue;
+            }
+            if (!reach)
+                continue;
+            tdz_step(bc_buf, pos, n, init, false);
+            switch (opcode_info[op].fmt) {
+            case OP_FMT_label:
+                lab = get_u32(bc_buf + pos + 1);
+                if (lab < 0 || lab >= nlab)
+                    goto done;
+                TDZ_MEET(lin + (size_t)lab * nwords, op == OP_catch ? zero : init);
+                break;
+            case OP_FMT_atom_label_u8:
+            case OP_FMT_atom_label_u16:
+                lab = get_u32(bc_buf + pos + 5);
+                if (lab < 0 || lab >= nlab)
+                    goto done;
+                TDZ_MEET(lin + (size_t)lab * nwords, init);
+                break;
+            default:
+                break;
+            }
+            switch (op) {
+            case OP_goto: case OP_return: case OP_return_undef:
+            case OP_return_async: case OP_throw: case OP_throw_error:
+            case OP_ret:
+                reach = 0;
+                break;
+            case OP_gosub:
+                memset(init, 0, sizeof(*init) * nwords);
+                break;
+            default:
+                break;
+            }
+        }
+        if (!changed)
+            break;
+    }
+    if (pass == 64)
+        goto done;
+#undef TDZ_MEET
+
+    /* the rewrite, with the fixed point's label states */
+    memset(init, 0, sizeof(*init) * nwords);
+    reach = 1;
     for (pos = 0; pos < bc_len; pos += len) {
         op = bc_buf[pos];
         len = opcode_info[op].size;
-        if (len <= 0)
-            break;
+        if (op == OP_label) {
+            lab = get_u32(bc_buf + pos + 1);
+            memcpy(init, lin + (size_t)lab * nwords, sizeof(*init) * nwords);
+            reach = 1;
+            continue;
+        }
+        if (!reach)
+            continue;
+        tdz_step(bc_buf, pos, n, init, true);
         switch (op) {
-        case OP_label:
-        case OP_gosub:
+        case OP_goto: case OP_return: case OP_return_undef:
+        case OP_return_async: case OP_throw: case OP_throw_error:
         case OP_ret:
+            reach = 0;
+            break;
+        case OP_gosub:
             memset(init, 0, sizeof(*init) * nwords);
             break;
-        case OP_get_loc_check:
-            idx = get_u16(bc_buf + pos + 1);
-            if (idx >= n)
-                break;
-            if (init[idx >> 5] & (1u << (idx & 31)))
-                bc_buf[pos] = OP_get_loc;
-            else
-                init[idx >> 5] |= 1u << (idx & 31);
-            break;
-        case OP_put_loc:
-        case OP_set_loc:
-        case OP_put_loc_check:
-        case OP_put_loc_check_init:
-            idx = get_u16(bc_buf + pos + 1);
-            if (idx < n)
-                init[idx >> 5] |= 1u << (idx & 31);
-            break;
-        case OP_set_loc_uninitialized:
-        case OP_close_loc:
-            idx = get_u16(bc_buf + pos + 1);
-            if (idx < n)
-                init[idx >> 5] &= ~(1u << (idx & 31));
+        default:
             break;
         }
     }
+
+    /* the locals whose uninitialized value something can still see */
+    if (s->has_eval_call)
+        goto done;
+    for (i = 0; i < n; i++)
+        if (s->vars[i].is_captured)
+            keep[i] = 1;
+    for (pos = 0; pos < bc_len; pos += len) {
+        op = bc_buf[pos];
+        len = opcode_info[op].size;
+        switch (op) {
+        case OP_get_loc_check: case OP_put_loc_check:
+        case OP_put_loc_check_init: case OP_close_loc:
+        case OP_using_dispose: case OP_using_dispose_async:
+        case OP_get_arg_el: case OP_apply_arguments:
+            idx = get_u16(bc_buf + pos + 1);
+            if (idx < n)
+                keep[idx] = 1;
+            break;
+        case OP_make_loc_ref:
+            idx = get_u16(bc_buf + pos + 5);
+            if (idx < n)
+                keep[idx] = 1;
+            break;
+        default:
+            break;
+        }
+    }
+    for (pos = 0; pos < bc_len; pos += len) {
+        op = bc_buf[pos];
+        len = opcode_info[op].size;
+        if (op == OP_set_loc_uninitialized) {
+            idx = get_u16(bc_buf + pos + 1);
+            if (idx < n && !keep[idx])
+                memset(bc_buf + pos, OP_nop, 3);
+        }
+    }
+ done:
     js_free(s->ctx, init);
+    js_free(s->ctx, zero);
+    js_free(s->ctx, lin);
+    js_free(s->ctx, keep);
 }
 
 #define JS_U3_ARMED   0x40000000u
