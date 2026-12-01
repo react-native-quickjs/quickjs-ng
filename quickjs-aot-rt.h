@@ -608,6 +608,9 @@ typedef struct JSAotCtorCache {
    object that is its arguments. Reads only; `cc` makes a repeated positive answer a few loads. */
 int qjs_aot_ctor_replayable(JSContext *ctx, JSObject *ctor, const uint16_t *sites, int n,
                             JSAotCtorCache *cc);
+/* Before the first `new C(...)` of the process: fill the cells qjs_aot_ctor_replayable reads, as that construct would. `aoffs[k]` is
+   where C's code holds the atom of the store at `sites[k]`. Makes shapes, no object, and runs no code. 1 when filled, else 0. */
+int qjs_aot_ctor_prime(JSContext *ctx, JSObject *ctor, const uint16_t *sites, const uint32_t *aoffs, int n);
 
 /* The allocating ops a compiled body runs without stepping the handler. Each does
    what the interpreter's handler does and returns 0 with an OWNED *out, or -1 on an

@@ -76650,6 +76650,130 @@ int qjs_aot_ctor_replayable(JSContext *ctx, JSObject *ctor, const uint16_t *site
     return 1;
 }
 
+/* The shape `sh` + a plain data property `atom` (configurable, writable, enumerable), as a store adding it to an object of shape `sh`
+   makes it: the hashed transition when one exists, else a hashed copy one property longer (`sh` is shared: every cache holding it
+   counts). A new reference, or NULL when out of memory. */
+static JSShape *js_aot_shape_add(JSContext *ctx, JSShape *sh, JSAtom atom)
+{
+    JSShape *nsh = find_hashed_shape_prop(ctx->rt, sh, atom, JS_PROP_C_W_E);
+
+    if (nsh)
+        return js_dup_shape(nsh);
+    nsh = js_clone_shape(ctx, sh);
+    if (!nsh)
+        return NULL;
+    nsh->parent = js_dup_shape(sh);
+    nsh->is_hashed = true;
+    js_shape_hash_link(ctx->rt, nsh);
+    if (add_shape_property(ctx, &nsh, NULL, atom, JS_PROP_C_W_E)) {
+        js_free_shape(ctx->rt, nsh);
+        return NULL;
+    }
+    return nsh;
+}
+
+/* A virtual construct (the generator's Q2VWeb: an object kept as its fields, never made) replays the constructor's stores from its
+   add-transition cells, which the first real construct fills. In a fresh process there was none, so the compiled body left at the
+   first `new` it reached, and a function called once (a benchmark's `run`) ran its whole loop in the interpreter. This fills the cells
+   as that construct would: the shape a fresh `this` gets (the constructor's instance shape, kept as the construct keeps it), then for
+   each store the transition adding its name, the store being a plain add (ic_store_is_plain_add: no setter or read-only property of
+   that name on the prototype chain, no exotic prototype) and the name new on the object. The cells carry the store epoch, so an
+   interceptor that appears later voids them as it voids filled ones. No instance is made and no code runs, so the compiled caller's
+   values stay as they are; a `prototype` not made yet is made first, as the construct's read of it makes it. 1 when every cell holds, else 0 (the caller leaves to the construct). */
+int qjs_aot_ctor_prime(JSContext *ctx, JSObject *ctor, const uint16_t *sites, const uint32_t *aoffs, int n)
+{
+    JSRuntime *rt = ctx->rt;
+    JSFunctionBytecode *cb;
+    JSRegPIC *pic;
+    JSShape *sh = NULL, *nsh;
+    JSProperty *ppr;
+    JSShapeProperty *prs;
+    JSObject *po;
+    JSValue pv;
+    int k;
+
+    if (rt->ic_put_epoch >= JS_IC_EPOCH_MAX)
+        return 0;
+    if (n <= 0 || n > 8 || ctor->class_id != JS_CLASS_BYTECODE_FUNCTION || !ctor->is_constructor)
+        return 0;
+    cb = ctor->u.func.function_bytecode;
+    if (cb->is_derived_class_constructor || !(cb->aot_fn != NULL ? cb->aot_light : cb->regvm_light) ||
+        cb->regvm_code == NULL)
+        return 0;
+    pic = regvm_pic_ensure(rt, cb);
+    if (pic == NULL)
+        return 0;
+    prs = find_own_property(&ppr, ctor, JS_ATOM_prototype);
+    if (prs != NULL && (prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
+        /* the prototype object a function makes on first touch: made here, as the construct's own read of `prototype` makes it. It
+           allocates, and the compiled caller may hold values the collector cannot see, so no collection starts inside. */
+        int r;
+        rt->aot_gc_hold++;
+        r = JS_AutoInitProperty(ctx, ctor, JS_ATOM_prototype, ppr, prs);
+        rt->aot_gc_hold--;
+        if (r < 0) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            return 0;
+        }
+        prs = find_own_property(&ppr, ctor, JS_ATOM_prototype);
+    }
+    if (prs == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
+        return 0;
+    pv = ppr->u.value;
+    if (JS_VALUE_GET_TAG(pv) != JS_TAG_OBJECT)
+        return 0;
+    po = JS_VALUE_GET_OBJ(pv);
+    for (k = 0; k < 4; k++)
+        if (cb->ctor_inst_shape[k] && cb->ctor_inst_shape[k]->proto == po)
+            sh = cb->ctor_inst_shape[k];
+    if (sh == NULL) {
+        /* the shape JS_NewObjectProtoClass gives a fresh `this`, kept in an instance slot as js_create_from_ctor_cap_slow keeps it */
+        JSShape *ish = find_hashed_shape_proto(rt, po);
+        ish = ish ? js_dup_shape(ish) : js_new_shape(ctx, po);
+        if (ish == NULL)
+            return 0;
+        js_fnbc_gc_force_trace(rt, cb);
+        k = cb->ctor_inst_next & 3;
+        if (cb->ctor_inst_shape[k])
+            js_free_shape(rt, cb->ctor_inst_shape[k]);
+        cb->ctor_inst_shape[k] = ish;
+        cb->ctor_inst_next = (uint8_t)(k + 1);
+        sh = ish;
+    }
+    for (k = 0; k < n; k++) {
+        int s2 = cb->regvm_pic_count + sites[k];
+        JSRegPIC *e = &pic[s2];
+        JSAtom atom;
+        JSShapeProperty *sp;
+        uint32_t i;
+        int dup = 0;
+
+        if (sites[k] >= cb->regvm_pic_count || aoffs[k] + 4 > (uint32_t)cb->regvm_len)
+            return 0;
+        if (e->kind == REG_PIC_ADD_W && e->shape == sh && e->misses == (uint16_t)rt->ic_put_epoch &&
+            cb->regvm_pic_holder[s2] != NULL) {
+            sh = cb->regvm_pic_holder[s2];
+            continue;
+        }
+        atom = (JSAtom)get_u32(cb->regvm_code + aoffs[k]);
+        for (i = 0, sp = get_shape_prop(sh); i < sh->prop_count; i++, sp++)
+            if (sp->atom == atom)
+                dup = 1;
+        if (dup || !ic_store_is_plain_add(sh, atom))
+            return 0;
+        nsh = js_aot_shape_add(ctx, sh, atom);
+        if (nsh == NULL)
+            return 0;
+        regvm_pic_install(rt, e, &cb->regvm_pic_holder[s2], REG_PIC_ADD_W, sh, nsh, nsh->prop_count - 1);
+        js_free_shape(rt, nsh);
+        if (e->kind != REG_PIC_ADD_W || e->shape != sh)
+            return 0;
+        e->misses = (uint16_t)rt->ic_put_epoch;
+        sh = cb->regvm_pic_holder[s2];
+    }
+    return 1;
+}
+
 /* `super` and a string-keyed element read of a compiled body, without the step handler:
    the prototype of an object (what `get_super` does), and a property read by atom with the
    object itself as the receiver (what `get_element` does for a constant string key, minus
