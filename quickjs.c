@@ -11513,7 +11513,9 @@ static JSValue regvm_array_from_regs_old(JSContext *ctx, const JSValue *src, int
     return obj;
 }
 
-static JSValue regvm_array_from_const(JSContext *ctx, JSValueConst tv)
+/* `yok` 0 makes an old-generation array: compiled code gets its arrays that way, as it gets its object literals (a unit whose stores
+   know no young cells would count elements into an array that holds them uncounted). */
+static JSValue regvm_array_from_const_y(JSContext *ctx, JSValueConst tv, int yok)
 {
     JSObject *tp;
 
@@ -11553,11 +11555,16 @@ static JSValue regvm_array_from_const(JSContext *ctx, JSValueConst tv)
 #endif
             if (js_array_ensure_generic(ctx, tp) < 0)
                 return JS_EXCEPTION;
-            return regvm_array_from_regs(ctx, JS_ARR_VALS(tp),
-                                         tp->u.array.count);
+            return yok ? regvm_array_from_regs(ctx, JS_ARR_VALS(tp), tp->u.array.count)
+                       : regvm_array_from_regs_old(ctx, JS_ARR_VALS(tp), tp->u.array.count);
         }
     }
     return JS_ThrowInternalError(ctx, "regvm: bad array template");
+}
+
+static JSValue regvm_array_from_const(JSContext *ctx, JSValueConst tv)
+{
+    return regvm_array_from_const_y(ctx, tv, 1);
 }
 #endif /* QJS_REGVM */
 
@@ -76893,7 +76900,7 @@ JSValue *qjs_aot_arg_buf(JSRegRun *f)
 QJS_AOT_STUB int qjs_aot_array_const(JSContext *ctx, JSRegRun *f, uint32_t idx,
                                      JSValue *out)
 {
-    *out = regvm_array_from_const(ctx, f->b->cpool[idx]);
+    *out = regvm_array_from_const_y(ctx, f->b->cpool[idx], 0);
     if (JS_IsException(*out))
         return -1;
     return 0;
@@ -76939,7 +76946,7 @@ int qjs_aot_load_const_b(JSContext *ctx, JSFunctionBytecode *b, int kind, uint32
 
 int qjs_aot_array_const_b(JSContext *ctx, JSFunctionBytecode *b, uint32_t idx, JSValue *out)
 {
-    *out = regvm_array_from_const(ctx, b->cpool[idx]);
+    *out = regvm_array_from_const_y(ctx, b->cpool[idx], 0);
     return JS_IsException(*out) ? -1 : 0;
 }
 
