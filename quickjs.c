@@ -77258,6 +77258,32 @@ QJS_AOT_STUB int qjs_aot_global_warm_b(JSContext *ctx, struct JSFunctionBytecode
     return qjs_aot_global_warm_pic(ctx, b, &b->regvm_pic, site, atom);
 }
 
+/* A compiled body reads a group's shape from its cells at entry. In a fresh process the cells of a group none of whose reads has run
+   are empty, so the body's first access of the group exits, and a function called once (a loop over Math.sqrt and Math.abs) ran the
+   rest of its activation in the generic body. The access fills the group's cells for the object it met instead: regvm_pic_fill looks
+   each name up and installs a data property (no getter runs, nothing is made; a shape not yet hashed is hashed in place, which
+   allocates through the runtime only and starts no collection). Filling empty cells moves only aot_pic_epoch, so the running body
+   continues; the next entry validates the cells as usual. */
+QJS_AOT_STUB void qjs_aot_group_fill(JSContext *ctx, JSRegRun *f, struct JSFunctionBytecode *b, JSValue obj, const uint16_t *sites,
+                                     const uint32_t *aoffs, int n)
+{
+    JSRegPIC **ppic;
+    int k;
+
+    if (f != NULL)
+        b = f->b;
+    if (b == NULL || b->regvm_pic == NULL || JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return;
+    ppic = &b->regvm_pic;
+    for (k = 0; k < n; k++) {
+        if (sites[k] >= b->regvm_pic_count || aoffs[k] + 4 > (uint32_t)b->regvm_len)
+            continue;
+        if ((*ppic)[sites[k]].kind != REG_PIC_EMPTY)
+            continue;
+        regvm_pic_fill(ctx, b, ppic, obj, (JSAtom)get_u32(b->regvm_code + aoffs[k]), sites[k]);
+    }
+}
+
 __attribute__((always_inline)) int qjs_aot_put_field_own(JSContext *ctx, JSRegRun *f, JSValue recv, int site, JSValue v)
 {
     if (JS_VALUE_GET_TAG(recv) == JS_TAG_OBJECT && f->pic != NULL) {

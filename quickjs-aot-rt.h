@@ -723,6 +723,11 @@ QJS_AOT_STUB int qjs_aot_global_warm(JSContext *ctx, JSRegRun *f, int site, int 
 /* The same for a frameless body: `b` is the function's bytecode, whose cache array the body read at entry. */
 struct JSFunctionBytecode;
 QJS_AOT_STUB int qjs_aot_global_warm_b(JSContext *ctx, struct JSFunctionBytecode *b, int site, int atom);
+/* Fill the read cells `sites[0..n)` of a body's shape group for `obj`, as the interpreter's first read at each would, running no user
+   code: each name `aoffs[k]` (where the code holds its atom) that is a data property of `obj` or its prototype. `f` is the frame of a
+   framed body, else NULL and `b` the frameless body's bytecode. The caller tests the cells it needs. */
+QJS_AOT_STUB void qjs_aot_group_fill(JSContext *ctx, JSRegRun *f, struct JSFunctionBytecode *b, JSValue obj, const uint16_t *sites,
+                                     const uint32_t *aoffs, int n);
 
 /* The get_global handler's site-cache hit alone: 1 with a borrowed *out (store
    with AOT_SET_B), 0 when the caller must take qjs_aot_get_global_site. Runs no
