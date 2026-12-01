@@ -4978,8 +4978,10 @@ typedef struct YChunk { uint8_t *bump; uint32_t live; uint8_t ymode; uint8_t rec
 static uint32_t y_region_next; /* at the chunk start; cells from +64 */
 typedef struct YCls { uint8_t *bump, *end; uint64_t hdrw; uint32_t stride, ready; uint8_t *run0; YChunk *cur; YChunk **rec; uint32_t rec_n, rec_cap; } YCls;
 _Static_assert(sizeof(YCls) == 64, "YCls size matches the prelude");
-YCls qjs_ycls[16];
-__attribute__((constructor)) static void y_cls_init(void) { int b; for (b = 0; b < 16; b++) qjs_ycls[b].bump = (uint8_t *)1; }
+/* size classes: 0..4 plain objects of that many inline fields, 5..12 young arrays (4 + count), 16..19 compiled class instances of 5..8 fields (11 + room) */
+#define Y_NCLS 24
+YCls qjs_ycls[Y_NCLS];
+__attribute__((constructor)) static void y_cls_init(void) { int b; for (b = 0; b < Y_NCLS; b++) qjs_ycls[b].bump = (uint8_t *)1; }
 static const uint32_t y_chunk_sz = 65536; static uint32_t y_nursery_max = 32, y_nurs_n, y_nurs_cap, y_all_n, y_all_cap;
 static YChunk **y_nurs, **y_pool, **y_all; static uint32_t y_pool_n, y_pool_cap;
 static JSRuntime *y_rt; static uint64_t y_budget, y_abytes, y_livecells, y_livepeak; static uint32_t y_chpeak; static int y_recfrac = -1;
@@ -5211,7 +5213,7 @@ static void y_runtime_free(JSRuntime *rt)
         if (y_pool_n >= y_pool_cap) { y_pool_cap = y_pool_cap ? y_pool_cap * 2 : 64; y_pool = __builtin_realloc(y_pool, (size_t)y_pool_cap * sizeof(void *)); }
         y_pool[y_pool_n++] = c;
     }
-    for (kb = 0; kb < 16; kb++) { YCls *k = &qjs_ycls[kb]; k->cur = NULL; k->bump = (uint8_t *)1; k->end = NULL; k->rec_n = 0; }
+    for (kb = 0; kb < Y_NCLS; kb++) { YCls *k = &qjs_ycls[kb]; k->cur = NULL; k->bump = (uint8_t *)1; k->end = NULL; k->rec_n = 0; }
     y_nurs_n = 0; y_roots_n = 0; y_livecells = 0; y_budget = 0; y_abytes = 0;
     __atomic_store_n(&y_rt, NULL, __ATOMIC_RELEASE);
 }
@@ -13057,7 +13059,7 @@ static void y_collect(JSRuntime *rt)
     uint64_t t0 = y_tsc(), t1, t2;
     y_rt = rt;
     y_cnt[0]++;
-    for (kb = 0; kb < 16; kb++) { YCls *k = &qjs_ycls[kb]; if (k->cur) { k->cur->bump = k->bump; y_abytes += (uint64_t)(k->bump - k->run0) / k->stride; } }
+    for (kb = 0; kb < Y_NCLS; kb++) { YCls *k = &qjs_ycls[kb]; if (k->cur) { k->cur->bump = k->bump; y_abytes += (uint64_t)(k->bump - k->run0) / k->stride; } }
 #ifdef QJS_GC_STRESS
     if (y_check_on < 0) y_check_on = 1;
 #endif
@@ -13170,7 +13172,7 @@ static void y_collect(JSRuntime *rt)
     }
     cells = (uint32_t)y_abytes; y_abytes = 0; y_budget = 0;
     if (y_livecells > y_livepeak) y_livepeak = y_livecells;
-    y_nurs_n = 0; for (kb = 0; kb < 16; kb++) { qjs_ycls[kb].cur = NULL; qjs_ycls[kb].bump = (uint8_t *)1; qjs_ycls[kb].end = NULL; } y_roots_n = 0; if (y_sites > 0) y_roots_cap = 0;
+    y_nurs_n = 0; for (kb = 0; kb < Y_NCLS; kb++) { qjs_ycls[kb].cur = NULL; qjs_ycls[kb].bump = (uint8_t *)1; qjs_ycls[kb].end = NULL; } y_roots_n = 0; if (y_sites > 0) y_roots_cap = 0;
     y_cnt[1] += cells; y_cnt[2] += ns; y_cnt[3] += cells - ns;
     y_site_eval();
     t2 = y_tsc();
@@ -71201,7 +71203,7 @@ void js_aot_gen_layout(JSAotGenLayout *out)
             for (i = 0; i < offsetof(JSMallocBlockHeader, user_data); i++)
                 if (q[i] != 0) { out->plain_gcbyte = q[i]; break; }
         }
-        for (cap = 0; cap < 5; cap++) {
+        for (cap = 0; cap < 9; cap++) {
             JSObject o;
             uint64_t w;
             size_t total = (((offsetof(JSObject, u) + (size_t)cap * sizeof(JSProperty)) + JS_ARENA_ALIGN - 1) &

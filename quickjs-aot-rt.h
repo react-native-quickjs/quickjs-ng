@@ -197,7 +197,7 @@ typedef struct JSAotGenLayout {
        the accounting delta of a block, and the first 8 bytes of the object body from the flags (what js_new_plain_object stores). */
     uint32_t off_rt_blkcache, off_rt_blkcache_n, off_rt_malloc_count, off_rt_malloc_size, off_rt_malloc_limit, off_rt_gc_obj_list;
     uint32_t off_fnbc_objlit_tab, sizeof_objlit_tpl, off_tpl_shape, off_tpl_prop_count, off_object_u, plain_gcbyte, js_obj_inline_props;
-    uint32_t plain_bsi[5], plain_acct[5], plain_hdr_lo[5], plain_hdr_hi[5];
+    uint32_t plain_bsi[9], plain_acct[9], plain_hdr_lo[9], plain_hdr_hi[9];   /* rooms 0..8: a region makes class instances up to 8 fields from the block cache or the nursery */
     uint32_t off_fnbc_ctor_final_shape, off_fnbc_ctor_fn_shape, off_fnbc_ctor_proto_slot, off_fnbc_ctor_fused_ok, off_fnbc_inst_inline_cap, object_ctor_mask;
     uint32_t off_object_func_var_refs;
     uint32_t light_prefix_slots;
