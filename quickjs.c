@@ -75073,6 +75073,27 @@ QJS_AOT_STUB JSValue qjs_aot_object_prototype(JSContext *ctx)
     return ctx->class_proto[JS_CLASS_OBJECT];
 }
 
+/* The object that holds the global binding `name` when it is read from `obj`: a top-level let, const
+   or class lives in the lexical object, which a global read consults before the global object, so for
+   `obj` the global object and `name` an own property of the lexical object the lexical object is the
+   holder; any other `obj` is its own holder. A borrowed reference. */
+QJS_AOT_STUB JSValue qjs_aot_global_holder(JSContext *ctx, JSValueConst obj, const char *name)
+{
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    JSAtom a;
+
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT ||
+        JS_VALUE_GET_OBJ(obj) != JS_VALUE_GET_OBJ(ctx->global_obj))
+        return obj;
+    a = JS_NewAtom(ctx, name);
+    if (a == JS_ATOM_NULL)
+        return obj;
+    prs = find_own_property(&pr, JS_VALUE_GET_OBJ(ctx->global_var_obj), a);
+    JS_FreeAtom(ctx, a);
+    return prs != NULL ? ctx->global_var_obj : obj;
+}
+
 /* The bytecode function object that the prototype of a receiver shape holds under
    `atom` as a plain data property, or NULL (an accessor, an exotic prototype, one without the
    prototype flag, a value that is not a bytecode function). Borrowed, and it runs no JS and allocates nothing.
