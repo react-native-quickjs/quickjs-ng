@@ -793,6 +793,9 @@ struct JSRuntime {
     size_t malloc_gc_threshold;
     bool gc_deferred; /* see JS_SetGCDeferred */
     bool gc_pending;
+    /* Nonzero while compiled code makes a lazily made builtin in the middle of a body (qjs_aot_global_warm): the body may hold values the
+       collector cannot see, so the allocations that would start a collection leave it to the next allocation past the threshold. */
+    uint8_t aot_gc_hold;
     size_t gc_deferred_limit;
     /* Yield-aware pacing. gc_cyc_empty_streak counts consecutive collections
        that reclaimed almost nothing, saturating at gc_pace_streak_cap; see
@@ -3607,6 +3610,8 @@ static bool js_gc_admit(JSRuntime *rt);
 static __attribute__((noinline)) void js_trigger_gc_slow(JSRuntime *rt, size_t size)
 {
     bool force_gc;
+    if (unlikely(rt->aot_gc_hold))
+        return;
 #ifdef FORCE_GC_AT_MALLOC
     force_gc = true;
 #else
@@ -77049,7 +77054,11 @@ QJS_AOT_STUB int qjs_aot_get_global_site(JSContext *ctx, JSRegRun *f, int site,
 /* Fill the global-read cache cell of `site` for a plain data property of the global object, without running user code or throwing:
    1 when the site now holds (the caller probes it again), 0 when the global is absent, an accessor, uninitialised or the function has no
    cache array yet. A compiled loop whose hoisted global read found the cell empty (a process that has not run the site yet) fills it here
-   and goes on, where the miss would hand the rest of the activation to the interpreter. */
+   and goes on, where the miss would hand the rest of the activation to the interpreter.
+   A builtin the context makes on first touch (Math, JSON, Reflect: a JS_AUTOINIT_ID_PROP property of the global object) is made here, as
+   the interpreter's first read makes it: that runs engine code only. It allocates, and the compiled caller may hold values the collector
+   cannot see, so no collection starts inside (aot_gc_hold). Before, the first compiled call of a function reading Math in its loop in a
+   fresh process ran that whole call in the interpreter. */
 static int qjs_aot_global_warm_pic(JSContext *ctx, JSFunctionBytecode *b, JSRegPIC **ppic, int site, int atom)
 {
     JSValue v;
@@ -77068,6 +77077,20 @@ static int qjs_aot_global_warm_pic(JSContext *ctx, JSFunctionBytecode *b, JSRegP
             prs = find_own_property(&pr, p, (JSAtom)atom);
             if (prs == NULL)
                 continue;
+            if (k == 1 && (prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT &&
+                js_autoinit_get_id(pr) == JS_AUTOINIT_ID_PROP) {
+                int r;
+                ctx->rt->aot_gc_hold++;
+                r = JS_AutoInitProperty(ctx, p, (JSAtom)atom, pr, prs);
+                ctx->rt->aot_gc_hold--;
+                if (r < 0) {
+                    JS_FreeValue(ctx, JS_GetException(ctx));
+                    return 0;
+                }
+                prs = find_own_property(&pr, p, (JSAtom)atom);   /* the property array may have moved */
+                if (prs == NULL)
+                    return 0;
+            }
             if ((prs->flags & JS_PROP_TMASK) != 0 || JS_IsUninitialized(pr->u.value))
                 return 0;
             break;
