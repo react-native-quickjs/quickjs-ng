@@ -1784,9 +1784,30 @@ static uint8_t *REGVM_CC regvm_s_ROP_define_field(uint8_t *ip, JSValue *fr, JSRe
                 int o = RD_REG();
                 JSAtom atom = RD_U32();
                 int v = RD_REG();
+#if QJS_REGVM_THREAD
                 /* the threaded handler's definition: a cached add transition, else the generic define */
                 if (unlikely(regvm_define_value(ctx, b, regs[o], atom, regs[v]) < 0))
                     goto exception;
+#else
+                /* without the threaded engine (its helper is compiled with it): an own data property is overwritten in place, else the generic define */
+                JSValue val = js_dup(regs[v]);
+                if (JS_VALUE_GET_TAG(regs[o]) == JS_TAG_OBJECT) {
+                    JSObject *po = JS_VALUE_GET_OBJ(regs[o]);
+                    if (likely(!po->is_exotic)) {
+                        JSProperty *pr;
+                        JSShapeProperty *prs = find_own_property(&pr, po, atom);
+                        if (likely(prs != NULL &&
+                                   (prs->flags & (JS_PROP_TMASK | JS_PROP_C_W_E |
+                                                  JS_PROP_LENGTH)) == JS_PROP_C_W_E)) {
+                            set_value(ctx, &pr->u.value, val);
+                            REGVM_NEXT();
+                        }
+                    }
+                }
+                if (JS_DefinePropertyValue(ctx, regs[o], atom, val,
+                                           JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+                    goto exception;
+#endif
                 REGVM_NEXT();
             }
  exception:
@@ -1927,7 +1948,13 @@ static uint8_t *REGVM_CC regvm_s_ROP_define_private(uint8_t *ip, JSValue *fr, JS
                 int o = RD_REG();
                 int k = RD_REG();
                 int v = RD_REG();
+#if QJS_REGVM_THREAD
                 int ret = regvm_define_private_value(ctx, b, regs[o], regs[k], regs[v]);
+#else
+                /* without the threaded engine (its helper is compiled with it): the generic define */
+                int ret = JS_DefinePrivateField(ctx, regs[o], regs[k],
+                                                js_dup(regs[v]));
+#endif
                 /* The helper reads the object and key, and consumes only the
                    value copy. The original registers may have other aliases. */
                 JSValue obj = js_dup(regs[o]);
