@@ -897,6 +897,11 @@ struct JSRuntime {
        function that validated its cache cells at some epoch may trust them while it is
        unchanged. */
     uint32_t aot_pic_epoch;
+    /* Bumped with aot_pic_epoch, except when the change only fills: an empty cache entry made to hold (regvm_pic_install over an empty
+       entry, a global-read site filled). A fill frees no shape and changes no value, so what a running compiled body read under the
+       epoch stays true; the body tests this one after a call or a step (Q2_EPOCH_MOVED) and continues past its own fills, while the
+       next entry still revalidates against aot_pic_epoch. Read at aot_pic_epoch's offset + 4. */
+    uint32_t aot_inval_epoch;
     /* Bumped whenever a shape is freed or edited in place: an address-keyed cache validates against it. Kept here, with the
        other epochs a compiled unit reads by offset, where its offset does not depend on the build's optional fields. */
     uint32_t shape_free_epoch;
@@ -9778,14 +9783,19 @@ static void js_aot_thrash_note(void *b, int site)
         if (t->b == b && t->site == site) { t->n++; return; }
     }
 }
-#define AOT_EPOCH_BUMP(rt_, id_) do { (rt_)->aot_pic_epoch++; js_aot_bump_n[id_]++; } while (0)
+#define AOT_EPOCH_BUMP(rt_, id_) do { (rt_)->aot_pic_epoch++; (rt_)->aot_inval_epoch++; js_aot_bump_n[id_]++; } while (0)
+#define AOT_FILL_BUMP(rt_, id_) do { (rt_)->aot_pic_epoch++; js_aot_bump_n[id_]++; } while (0)
 #define AOT_THRASH(b_, s_) js_aot_thrash_note((b_), (s_))
 #else
 #define AOT_THRASH(b_, s_) ((void)0)
-#define AOT_EPOCH_BUMP(rt_, id_) do { (rt_)->aot_pic_epoch++; } while (0)
+#define AOT_EPOCH_BUMP(rt_, id_) do { (rt_)->aot_pic_epoch++; (rt_)->aot_inval_epoch++; } while (0)
+#define AOT_FILL_BUMP(rt_, id_) do { (rt_)->aot_pic_epoch++; } while (0)
 #endif
 static void regvm_pic_entry_reset(JSRuntime *rt, JSRegPIC *e, JSShape **pholder)
 {
+    /* clearing an entry that holds nothing invalidates nothing */
+    bool held = e->kind != REG_PIC_EMPTY || e->shape != NULL || *pholder != NULL;
+
     if (e->shape && e->kind != REG_PIC_GLOBAL)
         js_free_shape(rt, e->shape);
     if (*pholder)
@@ -9795,7 +9805,10 @@ static void regvm_pic_entry_reset(JSRuntime *rt, JSRegPIC *e, JSShape **pholder)
     e->slot_off = 0;
     e->misses = 0;
     e->kind = REG_PIC_EMPTY;
-    AOT_EPOCH_BUMP(rt, 0);
+    if (held)
+        AOT_EPOCH_BUMP(rt, 0);
+    else
+        AOT_FILL_BUMP(rt, 0);
 }
 
 /* Free the whole register PIC of a function bytecode (finalizer path; RT-only).
@@ -9882,7 +9895,8 @@ static JSRegPIC *regvm_pic_ensure(JSRuntime *rt, JSFunctionBytecode *b)
     return t;
 }
 #else
-#define AOT_EPOCH_BUMP(rt_, id_) do { (rt_)->aot_pic_epoch++; } while (0)
+#define AOT_EPOCH_BUMP(rt_, id_) do { (rt_)->aot_pic_epoch++; (rt_)->aot_inval_epoch++; } while (0)
+#define AOT_FILL_BUMP(rt_, id_) do { (rt_)->aot_pic_epoch++; } while (0)
 #endif /* QJS_REGVM */
 
 #if JS_ENABLE_IC
@@ -21325,7 +21339,7 @@ static void regvm_global_site_fill(JSContext *ctx, JSFunctionBytecode *b,
     e->gslot = slot;
     e->slot_off = gen;
     e->kind = REG_PIC_GLOBAL;
-    AOT_EPOCH_BUMP(ctx->rt, 6);
+    AOT_FILL_BUMP(ctx->rt, 6);   /* a new generation's slot replaces the old one only after the generation moved, which invalidated */
     /* The profile counts the distinct generations a site was filled at: a site filled
        twice saw the global object change. */
     AOT_PROF_PIC(b, site, (JSShape *)(uintptr_t)((uintptr_t)gen + 1), REG_PIC_GLOBAL, -1);
@@ -30093,7 +30107,7 @@ static void regvm_pic_install(JSRuntime *rt, JSRegPIC *e, JSShape **pholder,
        size: JSProperty is at least 8 bytes in every encoding. */
     e->slot_off = slot * (uint32_t)sizeof(JSProperty);
     e->kind = kind;
-    AOT_EPOCH_BUMP(rt, 7);
+    AOT_FILL_BUMP(rt, 7);   /* the entry it replaced, if any, was reset above (an invalidation when it held something) */
 }
 
 /* Hash an unhashed shape in place so the per-function PIC can hold it. A
@@ -70981,6 +70995,7 @@ void js_aot_gen_layout(JSAotGenLayout *out)
     out->off_gvc_slot = (uint32_t)offsetof(JSGVCell, slot);
     out->off_gvc_wr = (uint32_t)offsetof(JSGVCell, wr);
     out->off_rt_pic_epoch = (uint32_t)offsetof(JSRuntime, aot_pic_epoch);
+    _Static_assert(offsetof(JSRuntime, aot_inval_epoch) == offsetof(JSRuntime, aot_pic_epoch) + 4, "aot_inval_epoch follows aot_pic_epoch");
     out->off_rt_layout_broken = (uint32_t)offsetof(JSRuntime, aot_layout_broken);
     out->off_rt_layout_shape = (uint32_t)offsetof(JSRuntime, aot_layout_shape);
     out->off_rt_layout_count = (uint32_t)offsetof(JSRuntime, aot_layout_count);
