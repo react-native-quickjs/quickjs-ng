@@ -17715,13 +17715,14 @@ static JSProperty *add_property(JSContext *ctx,
         }
     }
     assert(JS_REF_COUNT(p->shape) == 1);
-    /* A hashed shape that no other object or cache references and for which no transition exists is extended in place: the
-       same address now names a shape with one more property. See js_shape_prepare_update. */
-    if (p->shape->is_hashed) {
+    /* The shape is extended in place: the same address now names a shape with one more property. A hashed one (no other
+       object or cache references it, no transition exists) retires the address caches; an observed one, hashed or not (an
+       object's own unshared shape after a delete), retires the compiled code's tables keyed by it, such as an absent-name
+       verdict. See js_shape_prepare_update. */
+    if (p->shape->is_hashed)
         ctx->rt->shape_free_epoch++;
-        if (p->shape->aot_observed)
-            ctx->rt->shape_obs_epoch++;
-    }
+    if (p->shape->aot_observed)
+        ctx->rt->shape_obs_epoch++;
     if (add_shape_property(ctx, &p->shape, p, prop, prop_flags))
         return NULL;
     return &p->prop[p->shape->prop_count - 1];
@@ -20649,6 +20650,9 @@ static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
             js_shape_hash_unlink(ctx->rt, sh);
             sh->is_hashed = false;
         }
+    } else if (sh->aot_observed) {
+        /* an unshared shape is edited where it stands too: the compiled code's tables keyed by its address retire */
+        ctx->rt->shape_obs_epoch++;
     }
     return 0;
 }
