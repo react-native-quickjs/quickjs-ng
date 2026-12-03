@@ -55811,7 +55811,8 @@ static bool js_paren_may_start_arrow(JSParseState *s)
     if (*p >= 'a' && *p <= 'z') {
         for (i = 0; i < countof(kw); i++) {
             n = strlen(kw[i]);
-            if (!memcmp(p, kw[i], n) && !lre_js_is_ident_next(p[n]))
+            /* the source is NUL-terminated and may end inside the keyword: strncmp stops at the first differing byte */
+            if (!strncmp((const char *)p, kw[i], n) && !lre_js_is_ident_next(p[n]))
                 return false;
         }
     }
