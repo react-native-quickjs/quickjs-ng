@@ -28594,7 +28594,8 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
     return 0;
 
 exception:
-    JS_IteratorClose(ctx, enumobj, true);
+    /* Spread never closes the iterator: an abrupt next() is propagated as it
+       is (IteratorStepValue), and storing into the new array cannot fail. */
     JS_FreeValue(ctx, enumobj);
     JS_FreeValue(ctx, method);
     return -1;
@@ -101216,7 +101217,7 @@ static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,
         for (k = 0;; k++) {
             v = JS_IteratorNext(ctx, stack[0], stack[1], 0, NULL, &done);
             if (JS_IsException(v))
-                goto exception_close;
+                goto exception; /* an abrupt next() is not closed (IteratorStepValue) */
             if (done)
                 break;
             if (mapping) {
@@ -115741,14 +115742,17 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
         iter = JS_GetIterator(ctx, arr, false);
         if (JS_IsException(iter))
             goto fail;
+        /* Neither a failed read of next nor an abrupt next() closes the
+           iterator (GetIteratorFromMethod, IteratorStepValue): `fail` closes
+           only an iterator still held. */
         next_method = JS_GetProperty(ctx, iter, JS_ATOM_next);
         if (JS_IsException(next_method))
-            goto fail;
+            goto fail_unclosed;
 
         for(;;) {
             item = JS_IteratorNext(ctx, iter, next_method, 0, NULL, &done);
             if (JS_IsException(item))
-                goto fail;
+                goto fail_unclosed;
             if (done)
                 break;
             if (is_set) {
@@ -115793,6 +115797,9 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
         JS_FreeValue(ctx, adder);
     }
     return obj;
+ fail_unclosed:
+    JS_FreeValue(ctx, iter);
+    iter = JS_UNDEFINED;
  fail:
     if (JS_IsObject(iter)) {
         /* close the iterator object, preserving pending exception */
@@ -123147,13 +123154,15 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
         JS_FreeValue(ctx, iter);
         if (JS_IsException(stack[0]))
             goto exception;
+        /* Neither a failed read of next nor an abrupt next() closes the
+           iterator (GetIteratorFromMethod, IteratorStepValue). */
         stack[1] = JS_GetProperty(ctx, stack[0], JS_ATOM_next);
         if (JS_IsException(stack[1]))
-            goto exception_close;
+            goto exception;
         for (k = 0;; k++) {
             v = JS_IteratorNext(ctx, stack[0], stack[1], 0, NULL, &done);
             if (JS_IsException(v))
-                goto exception_close;
+                goto exception;
             if (done)
                 break;
             if (JS_DefinePropertyValueInt64(ctx, arr, k, v, JS_PROP_C_W_E | JS_PROP_THROW) < 0)
