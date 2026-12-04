@@ -738,6 +738,14 @@ JS_EXTERN int JS_GetCompileMode(JSRuntime *rt);
 JS_EXTERN void JS_UpdateStackTop(JSRuntime *rt);
 JS_EXTERN JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque);
 JS_EXTERN void JS_FreeRuntime(JSRuntime *rt);
+/* The AOT profiler, in a build with QJS_AOT_PROFILE (others return -1).
+   JS_AotProfileEnable turns it on for functions entered from then on, and
+   names the file the runtime writes at teardown (NULL: none).
+   JS_AotProfileDump writes the profile of everything run so far to `path`,
+   replacing it whole; call it on the runtime's thread. Both return 0 on
+   success. */
+JS_EXTERN int JS_AotProfileEnable(JSRuntime *rt, const char *teardown_path);
+JS_EXTERN int JS_AotProfileDump(JSRuntime *rt, const char *path);
 JS_EXTERN void *JS_GetRuntimeOpaque(JSRuntime *rt);
 JS_EXTERN void JS_SetRuntimeOpaque(JSRuntime *rt, void *opaque);
 JS_EXTERN int JS_AddRuntimeFinalizer(JSRuntime *rt,

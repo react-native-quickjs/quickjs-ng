@@ -963,8 +963,12 @@ struct JSRuntime {
     uint64_t aot_unit_tag;
 
 #if QJS_AOT_PROFILE
-    /* Nonzero when QJS_AOT_PROFILE_OUT named a file: the profiler's switch. */
+    /* Nonzero when QJS_AOT_PROFILE_OUT named a file or the embedder called
+       JS_AotProfileEnable: the profiler's switch. */
     uint8_t aot_prof_on;
+    /* Where the teardown dump goes when the embedder enabled the profiler
+       (owned; NULL: QJS_AOT_PROFILE_OUT, or no teardown dump). */
+    char *aot_prof_path;
     /* Sampling state: the location at the previous sample and when it was
        taken, so the interval is attributed to the code that ran in it. */
     void *aot_prof_prev;
@@ -5537,8 +5541,10 @@ void JS_FreeRuntime(JSRuntime *rt)
         js_regvm_count_dump();
 #endif
 #if QJS_AOT_PROFILE
-    if (getenv("QJS_AOT_PROFILE_OUT"))
+    if (rt->aot_prof_on)
         js_aot_prof_dump(rt);
+    js_free_rt(rt, rt->aot_prof_path);
+    rt->aot_prof_path = NULL;
 #endif
 #if QJS_AOT
     if (getenv("QJS_AOT_STATS")) {
@@ -73848,18 +73854,12 @@ static void aot_dump_shapes(FILE *f, JSRuntime *rt, JSContext *ctx)
 
 static void re_st_prof_dump(FILE *f);
 
-void js_aot_prof_dump(JSRuntime *rt)
+/* Writes the profile of everything run so far. It only reads the records, so
+   it can run while the program runs, on the runtime's thread. */
+static void js_aot_prof_write(JSRuntime *rt, FILE *f)
 {
-    int pass;
-    const char *out = getenv("QJS_AOT_PROFILE_OUT");
-    FILE *f = stderr;
     struct list_head *el;
 
-    if (out && out[0]) {
-        f = fopen(out, "w");
-        if (!f)
-            f = stderr;
-    }
     fprintf(f, "qjsprof 1 abi=%u bc=%u drc=%u thr=%u rec=%u callres=1 sitekinds=1 gwrites=1 vmode=%u\n",
             QJS_AOT_ABI, (unsigned)BC_VERSION, QJS_DRC,
             QJS_REGVM_THREAD, QJS_REGVM_RECORD, QJS_NAN_BOXING64);
@@ -73904,6 +73904,26 @@ void js_aot_prof_dump(JSRuntime *rt)
         if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE)
             aot_dump_one(f, rt, (JSFunctionBytecode *)gp);
     }
+}
+
+/* The teardown dump: writes the profile, then releases the shapes the site
+   records hold. */
+void js_aot_prof_dump(JSRuntime *rt)
+{
+    int pass;
+    const char *out = rt->aot_prof_path ? rt->aot_prof_path : getenv("QJS_AOT_PROFILE_OUT");
+    FILE *f = NULL;
+    struct list_head *el;
+
+    /* The embedder may enable the profiler with no teardown file and dump on
+       demand only; the shapes are released either way. */
+    if (out && out[0]) {
+        f = fopen(out, "w");
+        if (!f)
+            f = stderr;
+    }
+    if (f != NULL)
+        js_aot_prof_write(rt, f);
     /* The site records took a reference on every shape they named (see
        js_aot_prof_pic): drop them now that both the table and the site lines are
        written, so a recorded shape's address can never have been reused. */
@@ -73941,11 +73961,66 @@ void js_aot_prof_dump(JSRuntime *rt)
             }
         }
     }
-    if (f != stderr)
+    if (f != NULL && f != stderr)
         fclose(f);
+}
+
+int JS_AotProfileEnable(JSRuntime *rt, const char *teardown_path)
+{
+    char *p = NULL;
+    if (teardown_path != NULL && teardown_path[0]) {
+        size_t n = strlen(teardown_path) + 1;
+        p = js_malloc_rt(rt, n);
+        if (p == NULL)
+            return -1;
+        memcpy(p, teardown_path, n);
+    }
+    js_free_rt(rt, rt->aot_prof_path);
+    rt->aot_prof_path = p;
+    rt->aot_prof_on = 1;
+    return 0;
+}
+
+int JS_AotProfileDump(JSRuntime *rt, const char *path)
+{
+    char tmp[4096];
+    FILE *f;
+    if (!rt->aot_prof_on || path == NULL)
+        return -1;
+    /* Written beside the target and renamed over it, so a reader never sees a
+       half-written profile. */
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp))
+        return -1;
+    f = fopen(tmp, "w");
+    if (f == NULL)
+        return -1;
+    js_aot_prof_write(rt, f);
+    if (fclose(f) != 0 || rename(tmp, path) != 0) {
+        remove(tmp);
+        return -1;
+    }
+    return 0;
 }
 #endif /* QJS_AOT_PROFILE (profiler-only remainder) */
 #endif /* QJS_AOT_PROFILE || QJS_AOT || QJS_AOT_GEN */
+
+#if !QJS_AOT_PROFILE
+/* A build without the profiler: the embedder's calls link and report that
+   there is no profile. */
+int JS_AotProfileEnable(JSRuntime *rt, const char *teardown_path)
+{
+    (void)rt;
+    (void)teardown_path;
+    return -1;
+}
+
+int JS_AotProfileDump(JSRuntime *rt, const char *path)
+{
+    (void)rt;
+    (void)path;
+    return -1;
+}
+#endif
 
 #if QJS_AOT
 /* ------------------------------------------------------------------------ */
