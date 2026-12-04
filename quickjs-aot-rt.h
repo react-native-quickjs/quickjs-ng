@@ -22,6 +22,21 @@ typedef struct JSRegRun JSRegRun;
 #define QJS_AOT_STUB
 #endif
 
+/* A value a hot stub returns in one vector register. Returned as a struct, a JSValue
+   comes back in two general registers, and a caller that spills it stores two 8-byte
+   halves, which a later 16-byte load of the slot cannot forward from (a stall of a dozen
+   cycles); a vector is stored whole. */
+#if defined(__x86_64__) && !QJS_NAN_BOXING64 && !(defined(JS_NAN_BOXING) && JS_NAN_BOXING)
+typedef long long JSValueV __attribute__((vector_size(16)));
+#define QJS_AOT_VEC_JSVALUE 1
+static inline JSValue js_from_v(JSValueV x) { JSValue v; __builtin_memcpy(&v, &x, sizeof v); return v; }
+static inline JSValueV js_to_v(JSValue v) { JSValueV x; __builtin_memcpy(&x, &v, sizeof x); return x; }
+#else
+typedef JSValue JSValueV;
+static inline JSValue js_from_v(JSValueV x) { return x; }
+static inline JSValueV js_to_v(JSValue v) { return v; }
+#endif
+
 /* QJS_DRC changes the ownership rule for a register store, and the NaN-boxing
    choice changes the width and encoding of a JSValue, so both are part of the
    ABI: a unit built with a different one is refused at bind. */
@@ -236,11 +251,33 @@ typedef struct JSAotGenLayout {
     /* Whether arrays may hold int32 or double elements (QJS_PACKED_ARRAYS), and the byte holding
        the array's storage kind: any non-zero kind means the elements are not JSValues. */
     uint32_t packed_arrays, off_object_arr_kind;
+    /* The for-in read memo: the shape, the key string (NULL unless a data property) and the
+       slot index of the name the last for-in step yielded. */
+    uint32_t off_rt_forin_shape, off_rt_forin_key, off_rt_forin_idx;
+    /* A for-in step read inline: the iterator's class, where its object keeps the JSForInIterator,
+       and where that keeps the enumerated object, the index and the pinned shape; a shape's
+       hash mask; a shape property's size, where its atom sits, and in its first word the
+       enumerable bit; the runtime's memo atom and its atom table. */
+    uint32_t class_for_in_iterator, off_jsobject_forin, off_fii_obj, off_fii_idx, off_fii_pin;
+    uint32_t off_shape_hash_mask, sizeof_shape_prop, off_shape_prop_atom, shape_prop_enum_mask;
+    uint32_t off_rt_forin_atom, off_rt_atom_array;
+    /* A builtin called straight from a site: where a C function object keeps its realm, and the
+       runtime's byte that holds collections off for the length of the call. */
+    uint32_t off_cfunc_realm, off_rt_gc_hold;
+    /* The receivers and arguments such a call is admitted for: the Map and Set classes, and the
+       byte and mask of an object's exotic-handlers bit. */
+    uint32_t class_map, class_set, off_object_exotic_byte, object_exotic_mask;
+    /* A string constant read inline from the atom table: in a string's second header word, the
+       atom-type bits and their value for a string atom. */
+    uint32_t string_atom_type_mask, string_atom_type_str;
+    /* The runtime's count of atoms freed, which a cached absent-name verdict keyed by a key string's address validates against. */
+    uint32_t off_rt_atom_free_epoch;
 } JSAotGenLayout;
 
 /* The function pointer of Array Iterator's `next`, which a C function object holds when it is
    that builtin. */
 QJS_AOT_STUB const void *qjs_aot_array_iterator_next_fn(void);
+const void *qjs_aot_object_is_fn(void);
 /* The function pointer of Array.prototype.push (0), pop (1) or String.prototype.replace (2), which a C function object holds,
    with magic 0, when it is that builtin. */
 QJS_AOT_STUB const void *qjs_aot_array_builtin_fn(int which);
@@ -250,6 +287,14 @@ QJS_AOT_STUB int qjs_aot_replace_len(JSContext *ctx, JSValue this_val, JSValue r
 QJS_AOT_STUB int qjs_aot_array_push_slow(JSContext *ctx, JSValue arr, JSValue v, JSValue *out);
 /* the byte offset of the own data property `atom` in objects of `shape`, or 0 when it is not one (a compiled copy resolves its receiver's slots from the shape) */
 QJS_AOT_STUB int qjs_aot_shape_slot(const void *shape, uint32_t atom, uint32_t *off);
+/* 1 when no object of `shape` has `atom` as an own property and no link of its prototype chain (plain objects only) has it: a read of
+   the name on a plain object of the shape is undefined while the caller's epochs hold. Marks the shape observed. */
+QJS_AOT_STUB int qjs_aot_shape_absent(const void *shape, uint32_t atom);
+/* Blocks of an arena size class into the block cache, after the collector trigger; 1 when the cache then has one. */
+QJS_AOT_STUB int qjs_aot_blk_refill(JSContext *ctx, uint32_t bsi);
+/* qjs_aot_shape_absent for a string key on a plain object: the key's atom in *atom when the key is an atom's own string and the name is
+   absent from the object's shape and chain; 0 otherwise. */
+QJS_AOT_STUB int qjs_aot_key_absent(JSContext *ctx, JSValue obj, JSValue key, uint32_t *atom);
 /* For a table that holds the shape (qjs_aot_shape_hold): the offset of an own data property for a read (rslot) or a store (wslot: also writable), without marking the shape observed. */
 QJS_AOT_STUB int qjs_aot_shape_rslot(const void *shape, uint32_t atom, uint32_t *off);
 QJS_AOT_STUB int qjs_aot_shape_wslot(const void *shape, uint32_t atom, uint32_t *off);
@@ -463,6 +508,20 @@ QJS_AOT_STUB void qjs_aot_light_release(JSContext *ctx, JSRegRun *f);
  * qjs_aot_own_read_hit a borrowed value, so all three store with AOT_SET_B.
  */
 
+/* `*d = v` as two 8-byte moves through general registers. A value just written to the stack as two words and read back as one
+   16-byte load cannot take the stores' data and waits for them to reach the cache; the word moves forward from the stores. */
+static inline __attribute__((always_inline)) void qjs_aot_vcopy(JSValue *d, JSValue v)
+{
+    if (sizeof(JSValue) == 2 * sizeof(uint64_t)) {
+        uint64_t w[2];
+        __builtin_memcpy(w, &v, sizeof(w));
+        __asm__("" : "+r"(w[0]), "+r"(w[1]));
+        __builtin_memcpy(d, w, sizeof(w));
+    } else {
+        *d = v;
+    }
+}
+
 /* The register file holds JSValues at byte offsets; operands are byte offsets. */
 #define AOT_REG(fr, off) (*(JSValue *)((uint8_t *)(fr) + (off)))
 
@@ -566,6 +625,47 @@ QJS_AOT_STUB int qjs_aot_append_const(JSContext *ctx, JSRegRun *f, int kind, uin
    other case runs the instruction's handler. Same contract as qjs_aot_step. */
 QJS_AOT_STUB uint8_t *qjs_aot_for_in_next(uint8_t *ip, JSValue *fr, JSRegRun *f,
                                           JSContext *ctx);
+/* The next for-in key without the frame (a small-index array key, or a pinned walk over an
+   object that keeps its shape): the borrowed key, undefined at the end (`done`), and
+   JS_UNINITIALIZED when the step needs the handler. Runs no JavaScript. */
+QJS_AOT_STUB JSValueV qjs_aot_for_in_hit(JSContext *ctx, JSValue eo);
+
+/* The iterator of `for (k in obj)` without the frame, for an object whose prototype chain holds
+   no proxy: borrowed, JS_UNINITIALIZED when the step must build it. Runs no JavaScript and
+   starts no collection. */
+QJS_AOT_STUB JSValueV qjs_aot_for_in_start(JSContext *ctx, JSValue obj);
+
+/* A string-keyed element read / write on a plain object whose key is an atom's own string
+   (a for-in key, a property-name table entry): the shape lookup a named access does, along
+   the prototype chain of plain objects. The read gives a borrowed value (undefined for a
+   name no link has), JS_UNINITIALIZED when not this case; the write overwrites an own
+   writable data property or adds one where no accessor or read-only property is on the
+   chain, 1 done, 0 not this case. The caller takes the generic access when not this case.
+   Neither runs JavaScript. */
+QJS_AOT_STUB JSValueV qjs_aot_get_elem_str(JSContext *ctx, JSValue obj, JSValue key);
+/* qjs_aot_get_elem_str, with the slot of the own data property it read (or -1) in *slot. */
+QJS_AOT_STUB JSValueV qjs_aot_get_elem_str_kc(JSContext *ctx, JSValue obj, JSValue key, int32_t *slot);
+QJS_AOT_STUB int qjs_aot_put_private_hit(JSContext *ctx, JSValue obj, JSValue name, JSValue val);
+QJS_AOT_STUB int qjs_aot_get_getter_fill(JSContext *ctx, JSValue recv, JSAtom atom, void *cache, JSValue *pv);
+QJS_AOT_STUB int qjs_aot_define_field_hit(JSContext *ctx, JSRegRun *f, JSValue obj, JSAtom atom, JSValue val);
+QJS_AOT_STUB int qjs_aot_switch_find(JSContext *ctx, void **tabp, JSValue disc, const uint8_t *code, const uint32_t *offs, int n);
+QJS_AOT_STUB int qjs_aot_put_add_a(JSContext *ctx, JSRegRun *f, JSValue recv, JSValue v, int site, uint32_t atom);
+QJS_AOT_STUB int qjs_aot_put_add_c(JSContext *ctx, JSRegRun *f, JSValue recv, JSValue v, int site, uint32_t atom, void *cache);
+QJS_AOT_STUB int qjs_aot_define_private_hit(JSContext *ctx, JSRegRun *f, JSValue obj, JSValue name, JSValue val);
+QJS_AOT_STUB int qjs_aot_define_private_hit_c(JSContext *ctx, JSRegRun *f, JSValue obj, JSValue name, JSValue val, void *cache);
+QJS_AOT_STUB int qjs_aot_add_brand_hit(JSContext *ctx, JSRegRun *f, JSValue obj, JSValue home_obj);
+QJS_AOT_STUB int qjs_aot_check_brand_hit(JSContext *ctx, JSValue obj, JSValue func);
+QJS_AOT_STUB int qjs_aot_put_elem_str(JSContext *ctx, JSValue obj, JSValue key, JSValue v);
+/* A named read on a plain object along a chain of plain objects, undefined for a name no
+   link has: 1 with a borrowed value, 0 when not this case. Runs no JavaScript. */
+QJS_AOT_STUB int qjs_aot_get_atom_plain(JSValue obj, uint32_t atom, JSValue *out);
+
+/* typeof of an object: 0 "undefined" (HTMLDDA), 1 "object", 2 "function". Runs no JavaScript. */
+QJS_AOT_STUB int qjs_aot_obj_typeof(JSContext *ctx, JSValue v);
+QJS_AOT_STUB uint32_t qjs_aot_typeof_atom(JSContext *ctx, JSValue v);
+/* A string atom's string, borrowed (the code's bytecode holds the atom); JS_UNINITIALIZED for
+   an integer atom or a symbol. */
+QJS_AOT_STUB JSValue qjs_aot_atom_str_b(JSContext *ctx, uint32_t atom);
 
 /* The cached add-transition store of a compiled named store, before the frame
    is published. 1 when the store landed, 0 when the site has no transition for
@@ -579,6 +679,14 @@ int qjs_aot_get_prop_atom(JSContext *ctx, JSValue obj, uint32_t atom, JSValue *o
 
 /* A compiled `new` finished with `inst`: the constructor learns its instance capacity. */
 void qjs_aot_construct_done(JSObject *ctor, JSValue inst);
+/* The object a compiled body kept as its fields, made with those field values where the generic body takes over. */
+JSValue qjs_aot_virt_make(JSContext *ctx, JSValue c, const uint32_t *aoffs, const JSValue *vals, int n);
+/* The cache of a read of an absent property (qjs_aot_absent_fill). */
+typedef struct JSAotAbsent {
+    const void *sh;
+    uint32_t ep, obs;
+} JSAotAbsent;
+int qjs_aot_absent_fill(JSContext *ctx, JSValueConst o, JSAtom atom, JSAotAbsent *c);
 
 /* The `this` object of `new C(...)` for a plain constructor: allocated the way the
    interpreter's light construct does (the prototype from `C.prototype`, the profiled
@@ -623,6 +731,8 @@ int qjs_aot_object_template(JSContext *ctx, JSRegRun *f, int index, JSValue *out
 struct JSFunctionBytecode;
 /* The same with the function's bytecode instead of its frame, for a body that has none. */
 int qjs_aot_object_template_b(JSContext *ctx, struct JSFunctionBytecode *b, int index, JSValue *out);
+JSValue qjs_aot_virt_lit(JSContext *ctx, struct JSFunctionBytecode *b, int ti, const JSValue *vals, int n);
+int qjs_aot_lit_absent_fill(JSContext *ctx, struct JSFunctionBytecode *b, int ti, JSAtom atom, JSAotAbsent *c);
 int qjs_aot_special_object(JSContext *ctx, JSRegRun *f, int kind, JSValue *out);
 int qjs_aot_array_from(JSContext *ctx, JSValue *argv, int na, JSValue *out);
 /* An exception leaves a compiled frame that has no handler: builds the error's stack
@@ -820,7 +930,16 @@ QJS_AOT_STUB uint32_t qjs_aot_epoch(JSContext *ctx);QJS_AOT_STUB JSValue qjs_aot
 
 /* The specialised C-call path: 1 with an owned *out, 0 to fall back to the
    step engine, -1 on exception. `cproto` is the profile's prototype. */
-QJS_AOT_STUB int qjs_aot_call_c(JSContext *ctx, int site, int cproto, int na, JSValue callee,
+/* A call to a builtin that needs no frame, made before the caller syncs its frame: 1 with the
+   owned result, -1 on exception, 0 when not such a call (nothing has run). */
+int qjs_aot_call_lean(JSContext *ctx, JSValue callee, JSValue this_obj, int na, JSValue *argv,
+                      JSValue *out);
+/* qjs_aot_call_lean for a site the generated code may call straight, reporting how the site may
+   call the builtin from then on (*kind -1: not at all) and the test that admits a call (*guard). */
+int qjs_aot_call_lean_bind(JSContext *ctx, JSValue callee, JSValue this_obj, int na, JSValue *argv,
+                           JSValue *out, const void **fn, int *magic, int *kind, uint8_t *cproto,
+                           int *guard, int numargs);
+int qjs_aot_call_c(JSContext *ctx, int site, int cproto, int na, JSValue callee,
                    JSValue this_obj, JSValue *argv, JSValue *out);
 
 /* Direct compiled call: 1 with an owned *out, 0 to fall back to the step
