@@ -26425,7 +26425,7 @@ static int js_prim_short_text(JSValue v, uint8_t *tmp, const uint8_t **s, size_t
    through the general concatenation. A long or wide operand, a rope and a number that is not
    an int are not this case. The operands are borrowed. 1 with an owned *out, -1 on out of
    memory, 0 when the case is not this one. */
-static int js_concat_short(JSContext *ctx, JSValue a, JSValue b, JSValue *out)
+static int js_concat_short_cap(JSContext *ctx, JSValue a, JSValue b, JSValue *out, size_t min_cap)
 {
     uint8_t tmp[32], tmp2[32];
     const uint8_t *s1 = NULL, *s2 = NULL;
@@ -26456,7 +26456,7 @@ static int js_concat_short(JSContext *ctx, JSValue a, JSValue b, JSValue *out)
         }
     }
     if (s1 != NULL && s2 != NULL) {
-        JSString *p = js_alloc_string(ctx, (int)(n1 + n2), 0);
+        JSString *p = js_alloc_string(ctx, (int)(n1 + n2 > min_cap ? n1 + n2 : min_cap), 0);
 
         if (p == NULL)
             return -1;
@@ -26468,6 +26468,11 @@ static int js_concat_short(JSContext *ctx, JSValue a, JSValue b, JSValue *out)
         return 1;
     }
     return 0;
+}
+
+static int js_concat_short(JSContext *ctx, JSValue a, JSValue b, JSValue *out)
+{
+    return js_concat_short_cap(ctx, a, b, out, 0);
 }
 
 static no_inline __exception int js_add_slow(JSContext *ctx, JSValue *sp)
@@ -79816,7 +79821,8 @@ QJS_AOT_STUB int qjs_aot_binary_rr(JSContext *ctx, JSRegRun *f, int sub, JSValue
             return -1;
     }
     if (sub == REG_BIN_ADD) {
-        int cr = js_concat_short(ctx, a, b, out);
+        /* The first piece of an accumulator (`s += x` that could not extend in place): the block gets room for the next appends. */
+        int cr = js_concat_short_cap(ctx, a, b, out, d == ra && (own1 || unique) ? 24 : 0);
 
         if (cr != 0)
             return cr;
