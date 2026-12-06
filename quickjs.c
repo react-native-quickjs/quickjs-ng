@@ -26385,6 +26385,41 @@ static no_inline int js_add_accum_fused(JSContext *ctx, const uint8_t *pc,
     return (adv << 2) | pop;
 }
 
+/* The text ToString gives an int, a finite double in the short decimal form, a boolean, null or undefined, in `tmp` (at least 32 bytes), as a
+   narrow string: 1 with *s and *n set, 0 for any other value (a string, a double the short form does not take, an object). */
+static int js_prim_short_text(JSValue v, uint8_t *tmp, const uint8_t **s, size_t *n)
+{
+    int len;
+
+    switch (JS_VALUE_GET_NORM_TAG(v)) {
+    case JS_TAG_INT:
+        len = i32toa((char *)tmp, JS_VALUE_GET_INT(v));
+        break;
+    case JS_TAG_BOOL:
+        len = JS_VALUE_GET_BOOL(v) ? 4 : 5;
+        memcpy(tmp, JS_VALUE_GET_BOOL(v) ? "true" : "false", len);
+        break;
+    case JS_TAG_NULL:
+        len = 4;
+        memcpy(tmp, "null", 4);
+        break;
+    case JS_TAG_UNDEFINED:
+        len = 9;
+        memcpy(tmp, "undefined", 9);
+        break;
+    default:
+        if (!JS_TAG_IS_FLOAT64(JS_VALUE_GET_NORM_TAG(v)))
+            return 0;
+        len = js_dtoa_short((char *)tmp, JS_VALUE_GET_FLOAT64(v));
+        if (len <= 0)
+            return 0;
+        break;
+    }
+    *s = tmp;
+    *n = (size_t)len;
+    return 1;
+}
+
 /* A short flat 8-bit string with an int or another short flat 8-bit string (at least one of the
    two a string): the result is built in one allocation, with no ToString of the int and no trip
    through the general concatenation. A long or wide operand, a rope and a number that is not
@@ -26392,7 +26427,7 @@ static no_inline int js_add_accum_fused(JSContext *ctx, const uint8_t *pc,
    memory, 0 when the case is not this one. */
 static int js_concat_short(JSContext *ctx, JSValue a, JSValue b, JSValue *out)
 {
-    uint8_t tmp[16];
+    uint8_t tmp[32], tmp2[32];
     const uint8_t *s1 = NULL, *s2 = NULL;
     size_t n1 = 0, n2 = 0;
 
@@ -26405,9 +26440,8 @@ static int js_concat_short(JSContext *ctx, JSValue a, JSValue b, JSValue *out)
             s1 = str8(pa);
             n1 = pa->len;
         }
-    } else if (JS_VALUE_GET_TAG(a) == JS_TAG_INT) {
-        n1 = i32toa((char *)tmp, JS_VALUE_GET_INT(a));
-        s1 = tmp;
+    } else if (JS_VALUE_GET_TAG(b) == JS_TAG_STRING) {
+        js_prim_short_text(a, tmp, &s1, &n1);
     }
     if (s1 != NULL) {
         if (JS_VALUE_GET_TAG(b) == JS_TAG_STRING) {
@@ -26417,9 +26451,8 @@ static int js_concat_short(JSContext *ctx, JSValue a, JSValue b, JSValue *out)
                 s2 = str8(pb);
                 n2 = pb->len;
             }
-        } else if (JS_VALUE_GET_TAG(b) == JS_TAG_INT && s1 != tmp) {
-            n2 = i32toa((char *)tmp, JS_VALUE_GET_INT(b));
-            s2 = tmp;
+        } else if (JS_VALUE_GET_TAG(a) == JS_TAG_STRING) {
+            js_prim_short_text(b, tmp2, &s2, &n2);
         }
     }
     if (s1 != NULL && s2 != NULL) {
@@ -32028,7 +32061,10 @@ static int regvm_accum_append_u(JSContext *ctx, JSFunctionBytecode *b,
                                 int d, int a, JSValue op2, int unique, int own1)
 {
 #if QJS_DRC
-    JSString *p1, *p2;
+    JSString *p1, *p2 = NULL;
+    uint8_t ptmp[32];
+    const uint8_t *s2p = NULL;
+    size_t l2 = 0;
     uint32_t i, nregs, nlen, cap;
     size_t need;
     void *p1ptr;
@@ -32038,14 +32074,25 @@ static int regvm_accum_append_u(JSContext *ctx, JSFunctionBytecode *b,
         ACC_WHY(AC_DNEQA);
         return 0;
     }
-    if (JS_VALUE_GET_TAG(fr[a]) != JS_TAG_STRING ||
+    /* The right operand is a string, or a number, boolean, null or undefined whose text is appended from a stack buffer without making a
+       string of it. */
+    if (JS_VALUE_GET_TAG(fr[a]) == JS_TAG_STRING && JS_VALUE_GET_TAG(op2) != JS_TAG_STRING &&
+        js_prim_short_text(op2, ptmp, &s2p, &l2)) {
+        /* handled below: p2 stays NULL and the text is s2p */
+    } else if (JS_VALUE_GET_TAG(fr[a]) != JS_TAG_STRING ||
         JS_VALUE_GET_TAG(op2) != JS_TAG_STRING) {
         ACC_WHY(JS_VALUE_GET_TAG(fr[a]) == JS_TAG_STRING_ROPE ? AC_LEFT_ROPE :
                 JS_VALUE_GET_TAG(fr[a]) != JS_TAG_STRING ? AC_LEFT_NOTSTR : AC_RIGHT_NOTSTR);
         return 0;
     }
     p1 = JS_VALUE_GET_STRING(fr[a]);
-    p2 = JS_VALUE_GET_STRING(op2);
+    if (s2p == NULL) {
+        p2 = JS_VALUE_GET_STRING(op2);
+        if (!p2->is_wide_char) {
+            s2p = str8(p2);
+        }
+        l2 = p2->len;
+    }
     if (p1->kind != JS_STRING_KIND_NORMAL || p1->atom_type != 0) {
         ACC_WHY(p1->atom_type != 0 ? AC_ATOM : AC_KIND);
         return 0;
@@ -32063,15 +32110,15 @@ static int regvm_accum_append_u(JSContext *ctx, JSFunctionBytecode *b,
         ACC_WHY(AC_OWNED);
         return 0;
     }
-    if (p1->is_wide_char != p2->is_wide_char) {
+    if (p2 != NULL ? p1->is_wide_char != p2->is_wide_char : p1->is_wide_char) {
         ACC_WHY(AC_WIDTH);
         return 0;
     }
-    if (p2->len == 0) {
+    if (l2 == 0) {
         ACC_WHY(AC_EMPTY);
         return 0;
     }
-    if ((uint64_t)p1->len + p2->len > JS_STRING_LEN_MAX) {
+    if ((uint64_t)p1->len + l2 > JS_STRING_LEN_MAX) {
         ACC_WHY(AC_TOOLONG);
         return 0;
     }
@@ -32097,7 +32144,7 @@ static int regvm_accum_append_u(JSContext *ctx, JSFunctionBytecode *b,
             }
         }
     }
-    nlen = p1->len + p2->len;
+    nlen = p1->len + (uint32_t)l2;
     need = sizeof(*p1) + ((size_t)nlen << p1->is_wide_char) + 1 -
            p1->is_wide_char;
     if (js_malloc_usable_size(ctx, p1) >= need) {
@@ -32105,11 +32152,11 @@ static int regvm_accum_append_u(JSContext *ctx, JSFunctionBytecode *b,
         if (p1->atom_type == 0)
             p1->hash_next = 0; /* the cached Map hash (map_hash_string) */
         if (p1->is_wide_char) {
-            memcpy((uint16_t *)&p1[1] + p1->len, str16(p2), (size_t)p2->len << 1);
+            memcpy((uint16_t *)&p1[1] + p1->len, str16(p2), l2 << 1);
         } else {
             uint8_t *d1 = (uint8_t *)&p1[1];
 
-            memcpy(d1 + p1->len, str8(p2), p2->len);
+            memcpy(d1 + p1->len, s2p, l2);
             d1[nlen] = '\0';
         }
         p1->len = nlen;
@@ -32132,10 +32179,10 @@ static int regvm_accum_append_u(JSContext *ctx, JSFunctionBytecode *b,
         ACC_WHY(AC_GROW);
         if (p1->is_wide_char) {
             memcpy(str16(np), str16(p1), (size_t)p1->len << 1);
-            memcpy(str16(np) + p1->len, str16(p2), (size_t)p2->len << 1);
+            memcpy(str16(np) + p1->len, str16(p2), l2 << 1);
         } else {
             memcpy(str8(np), str8(p1), p1->len);
-            memcpy(str8(np) + p1->len, str8(p2), p2->len);
+            memcpy(str8(np) + p1->len, s2p, l2);
             str8(np)[nlen] = '\0';
         }
         np->len = nlen;
