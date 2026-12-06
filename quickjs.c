@@ -29039,6 +29039,40 @@ exception:
     return -1;
 }
 
+/* Whether an empty plain target with the source's prototype can take the source's shape (the caller has checked that every source property is an
+   enumerable, writable, configurable data property). */
+static bool js_can_adopt_shape(JSObject *tp, JSObject *sp)
+{
+    JSShape *sh = sp->shape;
+
+    return sh->is_hashed && sh->prop_count > 0 && tp->shape->prop_count == 0 &&
+           tp->shape->proto == sh->proto && !tp->is_prototype && !tp->gv_watched;
+}
+
+/* The target adopts the source's shape and takes its values: defining the properties one by one would walk the same transitions. The source's shape
+   is hashed, so later additions to either object transition away from it as usual. The steps mirror add_property's cached-transition branch. */
+static int js_adopt_shape(JSContext *ctx, JSObject *tp, JSObject *sp)
+{
+    JSShape *sh = sp->shape, *old_sh;
+    uint32_t i;
+
+    if (Y_IS(tp)) y_promote_now(tp);
+    old_sh = tp->shape;
+    if (sh->prop_size != old_sh->prop_size) {
+        JSProperty *np = js_prop_grow(ctx, tp, sizeof(tp->prop[0]) * sh->prop_size);
+        if (!np)
+            return -1;
+        tp->prop = np;
+    }
+    js_aot_layout_leave(ctx->rt, old_sh);
+    tp->shape = js_dup_shape(sh);
+    js_free_shape(ctx->rt, old_sh);
+    for (i = 0; i < sh->prop_count; i++)
+        tp->prop[i].u.value = js_dup(sp->prop[i].u.value);
+    js_aot_content_enter(ctx->rt, tp);
+    return 1;
+}
+
 /* Fast path for `{...src}`: walk the source's shape instead of building a
  * name array and probing the source per name.
  *
@@ -29091,26 +29125,8 @@ static int JS_CopyDataPropertiesFast(JSContext *ctx, JSValue target,
        shape is hashed, so later additions to either object transition away
        from it as usual. The steps mirror add_property's cached-transition
        branch. */
-    if (all_cwe && sh->is_hashed && sh->prop_count > 0 &&
-        tp->shape->prop_count == 0 && tp->shape->proto == sh->proto &&
-        !tp->is_prototype && !tp->gv_watched) {
-        JSShape *old_sh;
-        if (Y_IS(tp)) y_promote_now(tp);
-        old_sh = tp->shape;
-        if (sh->prop_size != old_sh->prop_size) {
-            JSProperty *np = js_prop_grow(ctx, tp, sizeof(tp->prop[0]) * sh->prop_size);
-            if (!np)
-                return -1;
-            tp->prop = np;
-        }
-        js_aot_layout_leave(ctx->rt, old_sh);
-        tp->shape = js_dup_shape(sh);
-        js_free_shape(ctx->rt, old_sh);
-        for (i = 0; i < sh->prop_count; i++)
-            tp->prop[i].u.value = js_dup(sp->prop[i].u.value);
-        js_aot_content_enter(ctx->rt, tp);
-        return 1;
-    }
+    if (all_cwe && js_can_adopt_shape(tp, sp))
+        return js_adopt_shape(ctx, tp, sp);
 
     for (i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
         JSValue val;
@@ -29121,6 +29137,89 @@ static int JS_CopyDataPropertiesFast(JSContext *ctx, JSValue target,
         val = js_dup(sp->prop[i].u.value);
         if (JS_DefinePropertyValue(ctx, target, prs->atom, val,
                                    JS_PROP_C_W_E) < 0)
+            return -1;
+    }
+    return 1;
+}
+
+/* Fast path for `Object.assign(target, source)` with plain objects: the source's shape is walked instead of building a name array and calling
+ * [[Get]] and [[Set]] per name. Nothing in the loop runs user code: the source has no accessors (rejected up front), neither object is exotic, and a
+ * name that is anywhere on the target's prototype chain (a setter, a read-only property) sends the whole call to the general path, which repeats
+ * the copy; what the fast path already did is what the general path would have done. A name the target holds as an enumerable, writable,
+ * configurable data property takes the new value; any other own property of the target sends the call to the general path too.
+ *
+ * Returns 1 if the copy was done, 0 if the caller should fall back, -1 on an exception. */
+static int js_assign_fast(JSContext *ctx, JSValue target, JSValue source)
+{
+    JSObject *sp, *tp, *holder;
+    JSShape *sh;
+    JSShapeProperty *prs, *tpr;
+    JSProperty *pr;
+    uint32_t i;
+
+    if (JS_VALUE_GET_TAG(source) != JS_TAG_OBJECT ||
+        JS_VALUE_GET_TAG(target) != JS_TAG_OBJECT)
+        return 0;
+    sp = JS_VALUE_GET_OBJ(source);
+    tp = JS_VALUE_GET_OBJ(target);
+    if (sp == tp)
+        return 0;
+    if (sp->class_id != JS_CLASS_OBJECT || sp->is_exotic || sp->fast_array)
+        return 0;
+    if (tp->class_id != JS_CLASS_OBJECT || tp->is_exotic || tp->fast_array)
+        return 0;
+    if (!tp->extensible)
+        return 0;
+    sh = sp->shape;
+    for (i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
+        if (prs->atom == JS_ATOM_NULL)
+            continue;
+        if (prs->flags & JS_PROP_TMASK)
+            return 0;
+    }
+    for (holder = tp->shape->proto; holder != NULL; holder = holder->shape->proto) {
+        if (holder->class_id != JS_CLASS_OBJECT || holder->is_exotic || holder->fast_array)
+            return 0;
+    }
+    /* an empty target takes the source's shape when no name of it is on the prototype chain */
+    if (sh->deleted_prop_count == 0 && js_can_adopt_shape(tp, sp)) {
+        bool all_cwe = true;
+        for (i = 0, prs = get_shape_prop(sh); i < sh->prop_count && all_cwe; i++, prs++) {
+            if (prs->flags != JS_PROP_C_W_E || __JS_AtomIsTaggedInt(prs->atom)) {
+                all_cwe = false;
+                break;
+            }
+            for (holder = tp->shape->proto; holder != NULL; holder = holder->shape->proto) {
+                JSProperty *hp;
+                if (find_own_property(&hp, holder, prs->atom) != NULL) {
+                    all_cwe = false;
+                    break;
+                }
+            }
+        }
+        if (all_cwe)
+            return js_adopt_shape(ctx, tp, sp);
+    }
+    for (i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
+        JSAtom atom = prs->atom;
+        JSValue val;
+        if (atom == JS_ATOM_NULL || !(prs->flags & JS_PROP_ENUMERABLE))
+            continue;
+        if (__JS_AtomIsTaggedInt(atom))
+            return 0;
+        tpr = find_own_property(&pr, tp, atom);
+        if (tpr != NULL) {
+            if (tpr->flags != JS_PROP_C_W_E)
+                return 0;
+        } else {
+            for (holder = tp->shape->proto; holder != NULL; holder = holder->shape->proto) {
+                JSProperty *hp;
+                if (find_own_property(&hp, holder, atom) != NULL)
+                    return 0;
+            }
+        }
+        val = js_dup(sp->prop[i].u.value);
+        if (JS_DefinePropertyValue(ctx, target, atom, val, JS_PROP_C_W_E) < 0)
             return -1;
     }
     return 1;
@@ -100971,6 +101070,15 @@ static JSValue js_object_assign(JSContext *ctx, JSValueConst this_val,
             s = JS_ToObject(ctx, argv[i]);
             if (JS_IsException(s))
                 goto exception;
+            {
+                int fr_ = js_assign_fast(ctx, obj, s);
+                if (fr_ < 0)
+                    goto exception;
+                if (fr_ > 0) {
+                    JS_FreeValue(ctx, s);
+                    continue;
+                }
+            }
             if (JS_CopyDataProperties(ctx, obj, s, JS_UNDEFINED, true))
                 goto exception;
             JS_FreeValue(ctx, s);
