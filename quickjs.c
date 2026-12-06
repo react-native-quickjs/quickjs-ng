@@ -2989,6 +2989,12 @@ static inline JSValue **js_arr_valsp_y(JSObject *p)
 #define JS_ARR_RAW(p) ((void *)(p)->u.array.u.values)
 #define JS_ARR_RAW_MEMBER u.array.u.values
 #endif
+/* The elements of an Array that can hold references, or NULL: a packed array (int32 or double elements) holds none. Reads only; no promotion. */
+#if QJS_PACKED_ARRAYS
+#define JS_ARR_REFS_RD(p) ((p)->arr_kind == JS_ARR_KIND_GENERIC ? (JSValue *)(p)->u.array.u.values_raw : NULL)
+#else
+#define JS_ARR_REFS_RD(p) ((p)->u.array.u.values)
+#endif
 
 #if QJS_PACKED_ARRAYS
 static int js_array_unpack(JSContext *ctx, JSObject *p);
@@ -5436,8 +5442,8 @@ static inline void y_promote_cell(JSObject *p) {
         }
     }
     if (unlikely(p->class_id == JS_CLASS_ARRAY)) {
-        JSValue *e = p->u.array.u.values;
-        uint32_t n = p->u.array.count;
+        JSValue *e = JS_ARR_REFS_RD(p);
+        uint32_t n = e != NULL ? p->u.array.count : 0;
         for (j = 0; j < (int)n; j++) {
             JSValue v = e[j];
             if (JS_VALUE_HAS_REF_COUNT(v)) {
@@ -13477,8 +13483,8 @@ static void y_collect(JSRuntime *rt)
             sp = y_visit(p->prop[j].u.value, sp);
         }
         if (unlikely(p->class_id == JS_CLASS_ARRAY)) {
-            JSValue *e = p->u.array.u.values;
-            uint32_t n = p->u.array.count;
+            JSValue *e = JS_ARR_REFS_RD(p);
+            uint32_t n = e != NULL ? p->u.array.count : 0;
             for (j = 0; j < n; j++)
                 sp = y_visit(e[j], sp);
         }
@@ -13507,8 +13513,8 @@ static void y_collect(JSRuntime *rt)
                 JS_REF_COUNT(JS_VALUE_GET_PTR(v))++;
         }
         if (unlikely(p->class_id == JS_CLASS_ARRAY)) {
-            JSValue *e = p->u.array.u.values;
-            uint32_t n = p->u.array.count;
+            JSValue *e = JS_ARR_REFS_RD(p);
+            uint32_t n = e != NULL ? p->u.array.count : 0;
             for (j = 0; j < n; j++)
                 if (JS_VALUE_HAS_REF_COUNT(e[j]))
                     JS_REF_COUNT(JS_VALUE_GET_PTR(e[j]))++;
