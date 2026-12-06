@@ -28691,19 +28691,45 @@ static JSValue js_create_iterator_result(JSContext *ctx,
 {
     JSValue obj;
     if (unlikely(ctx->iter_result_shape == NULL)) {
-        static const JSShapeProperty props[2] = {
-            {.atom = JS_ATOM_value, .flags = JS_PROP_C_W_E},
-            {.atom = JS_ATOM_done, .flags = JS_PROP_C_W_E},
-        };
-        if (js_new_shape_with(ctx, &ctx->iter_result_shape, ctx->class_proto[JS_CLASS_OBJECT], 2, props))
+        /* The shape of an ordinary `{value, done}` object, the hashed one every other maker of such an object reaches, so that
+           a compiled read of `done` finds one shape for results of any origin. */
+        JSValue tmp = JS_NewObject(ctx);
+        if (!JS_IsException(tmp)) {
+            if (JS_DefinePropertyValue(ctx, tmp, JS_ATOM_value, JS_UNDEFINED, JS_PROP_C_W_E) >= 0 &&
+                JS_DefinePropertyValue(ctx, tmp, JS_ATOM_done, JS_FALSE, JS_PROP_C_W_E) >= 0)
+                ctx->iter_result_shape = js_dup_shape(JS_VALUE_GET_OBJ(tmp)->shape);
+            else
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            JS_FreeValue(ctx, tmp);
+        } else {
             JS_FreeValue(ctx, JS_GetException(ctx));
+        }
     }
     if (likely(ctx->iter_result_shape != NULL)) {
-        JSProperty props2[2];
-        props2[0].u.value = val;
-        props2[1].u.value = js_bool(done);
-        /* a failed allocation frees the shape reference and the values itself */
-        return JS_NewObjectFromShape(ctx, js_dup_shape(ctx->iter_result_shape), JS_CLASS_OBJECT, props2);
+#if QJS_DRC
+        /* a nursery cell when the nursery is on: a result is read once and dropped */
+        if (likely(ctx->iter_result_shape->prop_size <= JS_OBJ_INLINE_PROPS) && JS_RELAXED_LOAD(y_interp_on) && y_mine(ctx)) {
+            obj = js_new_plain_object_ex(ctx, js_dup_shape(ctx->iter_result_shape), 2, 1);
+            if (unlikely(JS_IsException(obj))) {
+                JS_FreeValue(ctx, val);
+                return obj;
+            }
+            /* a nursery cell counts none of its slots: the reference the caller handed over is released, and a collection that
+               reaches the cell while it is live keeps the value alive */
+            JS_VALUE_GET_OBJ(obj)->prop[0].u.value = val;
+            JS_VALUE_GET_OBJ(obj)->prop[1].u.value = js_bool(done);
+            if (Y_YOUNG(JS_VALUE_GET_OBJ(obj)))
+                JS_FreeValue(ctx, val);
+            return obj;
+        }
+#endif
+        {
+            JSProperty props2[2];
+            props2[0].u.value = val;
+            props2[1].u.value = js_bool(done);
+            /* a failed allocation frees the shape reference and the values itself */
+            return JS_NewObjectFromShape(ctx, js_dup_shape(ctx->iter_result_shape), JS_CLASS_OBJECT, props2);
+        }
     }
     obj = JS_NewObject(ctx);
     if (JS_IsException(obj)) {
@@ -118087,7 +118113,12 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
         if (it->kind == JS_ITERATOR_KIND_VALUE) {
             return js_dup(args[1]);
         } else {
+#if QJS_REGVM
+            /* the interpreter's array of registers: a nursery cell when the nursery is on, values borrowed from the record */
+            return regvm_array_from_regs(ctx, args, 2);
+#else
             return js_create_array(ctx, 2, args);
+#endif
         }
     }
 }
