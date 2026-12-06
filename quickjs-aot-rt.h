@@ -631,6 +631,9 @@ QJS_AOT_STUB int qjs_aot_put_field_slow(JSContext *ctx, JSRegRun *f, uint8_t *ip
 
 /* `iter_next` for the built-in array iterator read in place; any other case runs
    the instruction's handler. Same contract as qjs_aot_step. */
+/* One step of a for-of over an Array cursor (see regvm_for_of_start): 1 with the element in *out (borrowed from the array) and the cursor advanced, 0 when the
+   array is not a dense fast array or the index is at its end (the step runs the full protocol). */
+QJS_AOT_STUB int qjs_aot_cursor_next(JSRegRun *f, JSValue arr, JSValue *out);
 QJS_AOT_STUB uint8_t *qjs_aot_iter_next(uint8_t *ip, JSValue *fr, JSRegRun *f,
                                         JSContext *ctx);
 

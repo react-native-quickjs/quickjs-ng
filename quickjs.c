@@ -75258,6 +75258,25 @@ QJS_AOT_STUB int qjs_aot_put_field_slow(JSContext *ctx, JSRegRun *f, uint8_t *ip
    the iterator at w and its `next` at w+1, and writes the value at w+2 and `done` at
    w+3. The element stays owned by the array, so the register borrows it, as the
    handler's duplicate-then-adopt leaves it. Returns the next instruction. */
+QJS_AOT_STUB int qjs_aot_cursor_next(JSRegRun *f, JSValue arr, JSValue *out)
+{
+#if QJS_DRC
+    JSRegCtl *e = regvm_ctl_top_iter(f->ctl, f->nctl);
+    JSObject *ap = JS_VALUE_GET_OBJ(arr);
+
+    if (likely(e != NULL && ap->fast_array && !ap->holey && e->pc < ap->u.array.count)) {
+#if QJS_PACKED_ARRAYS
+        *out = JS_ARR_GENERIC(ap) ? JS_ARR_VALS(ap)[e->pc] : js_arr_packed_get(ap, e->pc);
+#else
+        *out = JS_ARR_VALS(ap)[e->pc];
+#endif
+        e->pc++;
+        return 1;
+    }
+#endif
+    return 0;
+}
+
 QJS_AOT_STUB uint8_t *qjs_aot_iter_next(uint8_t *ip, JSValue *fr, JSRegRun *f,
                                         JSContext *ctx)
 {
