@@ -212,7 +212,7 @@ typedef struct JSAotGenLayout {
        the accounting delta of a block, and the first 8 bytes of the object body from the flags (what js_new_plain_object stores). */
     uint32_t off_rt_blkcache, off_rt_blkcache_n, off_rt_malloc_count, off_rt_malloc_size, off_rt_malloc_limit, off_rt_gc_obj_list;
     uint32_t off_fnbc_objlit_tab, sizeof_objlit_tpl, off_tpl_shape, off_tpl_prop_count, off_object_u, plain_gcbyte, js_obj_inline_props;
-    uint32_t plain_bsi[9], plain_acct[9], plain_hdr_lo[9], plain_hdr_hi[9];   /* rooms 0..8: a region makes class instances up to 8 fields from the block cache or the nursery */
+    uint32_t plain_bsi[32], plain_acct[32], plain_hdr_lo[32], plain_hdr_hi[32];   /* inline capacities 0..31 (prop_inline_cap is 5 bits): the block cache or the nursery */
     uint32_t off_fnbc_ctor_final_shape, off_fnbc_ctor_fn_shape, off_fnbc_ctor_proto_slot, off_fnbc_ctor_fused_ok, off_fnbc_inst_inline_cap, object_ctor_mask;
     uint32_t off_object_func_var_refs;
     uint32_t light_prefix_slots;
@@ -335,6 +335,8 @@ QJS_AOT_STUB int qjs_aot_shape_method(const void *shape, uint32_t atom, JSValue 
    `f.apply(this, arguments)` compares the `apply` it would bypass against this, so a program that
    replaced `apply` keeps its own. */
 QJS_AOT_STUB const void *qjs_aot_function_apply_fn(void);
+/* whether the value is the builtin `Function.prototype.apply`, the method `f.apply(thisArg, arguments)` reads */
+QJS_AOT_STUB int qjs_aot_is_args_apply(JSValue v);
 /* the function pointer of the builtin `Function.prototype.call` (cproto generic), to recognise the callee of `X.call(thisArg, ...)` */
 QJS_AOT_STUB const void *qjs_aot_function_call_fn(void);
 /* Whether reading `fn.apply` would return the builtin `Function.prototype.apply`: the property
@@ -481,6 +483,22 @@ extern const uint32_t qjs_aot_deopt_site_func[];
 
 /* ABI entry points implemented by the engine. */
 QJS_AOT_STUB uint8_t *qjs_aot_step(uint8_t *ip, JSValue *fr, JSRegRun *f, JSContext *ctx);
+QJS_AOT_STUB int qjs_aot_spread(JSContext *ctx, void **cell, JSValue *fr,
+                                const uint8_t *ip, const uint8_t *code,
+                                const uint32_t *aoffs, uint32_t n);
+QJS_AOT_STUB JSValue qjs_aot_array_cb_begin(JSContext *ctx, int special, JSValue this_val,
+                                            int argc, JSValue *argv, int64_t *plen, JSValue *pret);
+QJS_AOT_STUB JSValue qjs_aot_array_cb_resume(JSContext *ctx, JSValue obj, JSValue func,
+                                             JSValue this_arg, int special, JSValue ret,
+                                             int64_t k, int64_t n, int64_t len);
+QJS_AOT_STUB JSValue qjs_aot_array_reduce_begin(JSContext *ctx, int special, JSValue this_val,
+                                                int argc, JSValue *argv, int64_t *plen,
+                                                JSValue *pacc, int64_t *pk);
+QJS_AOT_STUB JSValue qjs_aot_array_reduce_resume(JSContext *ctx, JSValue obj, JSValue func,
+                                                 int special, JSValue acc, int64_t k, int64_t len);
+QJS_AOT_STUB int qjs_aot_array_cb_put(JSContext *ctx, JSValue ret, int64_t k, JSValue v);
+QJS_AOT_STUB void *qjs_aot_spread_shape(JSContext *ctx, void **cell, JSValue src,
+                                        const uint8_t *code, const uint32_t *aoffs, uint32_t n);
 uint8_t *qjs_aot_code(JSRegRun *f);
 JSValue qjs_aot_ret(JSRegRun *f);
 /* A compiled `return`: moves the value out of its register, with its own
@@ -652,8 +670,8 @@ QJS_AOT_STUB int qjs_aot_switch_find(JSContext *ctx, void **tabp, JSValue disc, 
 QJS_AOT_STUB int qjs_aot_put_add_a(JSContext *ctx, JSRegRun *f, JSValue recv, JSValue v, int site, uint32_t atom);
 QJS_AOT_STUB int qjs_aot_put_add_c(JSContext *ctx, JSRegRun *f, JSValue recv, JSValue v, int site, uint32_t atom, void *cache);
 QJS_AOT_STUB int qjs_aot_define_private_hit(JSContext *ctx, JSRegRun *f, JSValue obj, JSValue name, JSValue val);
-QJS_AOT_STUB int qjs_aot_define_private_hit_c(JSContext *ctx, JSRegRun *f, JSValue obj, JSValue name, JSValue val, void *cache);
-QJS_AOT_STUB int qjs_aot_add_brand_hit(JSContext *ctx, JSRegRun *f, JSValue obj, JSValue home_obj);
+QJS_AOT_STUB int qjs_aot_define_private_hit_c(JSContext *ctx, void *bc, JSValue obj, JSValue name, JSValue val, void *cache);
+QJS_AOT_STUB int qjs_aot_add_brand_hit(JSContext *ctx, void *bc, JSValue obj, JSValue home_obj);
 QJS_AOT_STUB int qjs_aot_check_brand_hit(JSContext *ctx, JSValue obj, JSValue func);
 QJS_AOT_STUB int qjs_aot_put_elem_str(JSContext *ctx, JSValue obj, JSValue key, JSValue v);
 /* A named read on a plain object along a chain of plain objects, undefined for a name no
@@ -786,6 +804,9 @@ int qjs_aot_typed_put(JSValue recv, uint32_t idx, JSValue v);
    object exists); -1 on an exception. `window` is the three registers (callee, apply,
    this). */
 int qjs_aot_apply_arguments(JSContext *ctx, JSRegRun *f, JSValue *window, JSValue *out);
+int qjs_aot_apply(JSContext *ctx, JSValue *window, int magic, JSValue *out);
+int qjs_aot_append(JSContext *ctx, JSValue *window);
+int qjs_aot_spread_call(JSContext *ctx, const JSValue *v, int np, int ns, JSValue *out);
 
 /* Mirror the int/float fast path of REGVM_CMP_BRANCH. Return 1 when the
    comparison is decided (*take), 0 when it needs the generic slow path. */
@@ -818,6 +839,10 @@ JSValue *qjs_aot_arg_buf(JSRegRun *f);
 
 /* Mirror put_local: set_value(ctx, &vb[slot], js_dup(v)). */
 QJS_AOT_STUB void qjs_aot_put_local(JSContext *ctx, JSValue *vb, int slot, JSValue v);
+/* The control stack of a frame whose body has try/catch: a catch handler is pushed at its `catch_enter` (the exception's register and the handler's pc), and the
+   innermost record is dropped at a `sentinel_drop` (a for-of's open iterator is closed with it). The same as the interpreter's two instructions. */
+QJS_AOT_STUB void qjs_aot_ctl_push_catch(JSRegRun *f, int reg, uint32_t pc);
+QJS_AOT_STUB void qjs_aot_ctl_drop(JSContext *ctx, JSRegRun *f);
 
 /* Mirror the get_global handler: its per-instruction site cache, then the cell
    probe, then JS_GetGlobalVar. 0 = borrowed *out (the site hit; store with
@@ -957,6 +982,14 @@ JSValue qjs_aot_call_generic(JSContext *ctx, JSRegRun *f, JSValue callee, JSValu
 int qjs_aot_slot_atom_hit(JSValue recv, uint32_t slot, JSAtom atom, JSValue *out);
 
 JSValue qjs_aot_construct_learn(JSContext *ctx, JSObject *ctor, JSValue *argv, int na, const uint32_t *fm);
+QJS_AOT_STUB JSAtom qjs_aot_closure_private_atom(JSContext *ctx, JSValue fnv, const char *name);
+JSValue qjs_aot_function_bind(JSContext *ctx, JSValueConst fn, int argc, JSValueConst *argv);
+int qjs_aot_is_function_bind(JSValueConst v);
+JSValue qjs_aot_func_home(JSContext *ctx, JSValueConst fn);
+int qjs_aot_fact_bind_target(JSContext *ctx, JSValueConst f, uint64_t *word, uint64_t mask);
+QJS_AOT_STUB JSValue qjs_aot_resume_ctl(JSContext *caller_ctx, JSObject *co, JSValueConst this_obj, JSValue *argv, int argc,
+                           uint32_t pc, const JSValue *lv, const uint16_t *offs, int n,
+                           const uint32_t *ctl, int nctl, int exc);
 int qjs_aot_call_light(JSContext *ctx, JSRegRun *caller_f, int na,
                         JSValue callee, JSValue this_obj, JSValue *argv,
                         JSValue *out);

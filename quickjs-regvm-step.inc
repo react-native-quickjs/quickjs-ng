@@ -1587,6 +1587,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_copy_props(uint8_t *ip, JSValue *fr, JSRegR
                 int t2 = RD_REG();
                 int s2 = RD_REG();
                 int e2 = RD_REG();
+                AOT_PROF_SPREAD(b, regs[s2]);
                 if (JS_CopyDataProperties(ctx, regs[t2], regs[s2], regs[e2], 0))
                     goto exception;
                 REGVM_NEXT();
@@ -5237,7 +5238,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_rest(uint8_t *ip, JSValue *fr, JSRegRun *rf
                 int first = RD_U16();
                 int i2 = min_int(first, rf->argc);
                 int n2 = rf->argc - i2;
-                JSValue val = js_create_array(ctx, n2, n2 ? &rf->argv[i2] : NULL);
+                JSValue val = js_create_array(ctx, n2, n2 ? &((rf->flags & REGVM_FLAG_LIGHT) ? rf->arg_buf : rf->argv)[i2] : NULL);
                 if (JS_IsException(val))
                     goto exception;
                 SET_REG_P(d, val);

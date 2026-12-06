@@ -1919,6 +1919,7 @@ JS_EXTERN uint64_t qjs_aot_layouts_broken(JSRuntime *rt);
 /* METHOD kind: a group on `holder` whose own data property `atom` is the function `fn`, created VALID, or NULL when the property is
    absent, an accessor, another value, `fn` is not callable, or `digest` (16 bytes, may be NULL) is not the digest of the bytecode of `fn`. */
 JS_EXTERN JSAotFact *qjs_aot_fact_method(JSContext *ctx, JSValueConst holder, JSAtom atom, JSValueConst fn, const uint8_t *digest);
+JS_EXTERN JSAotFact *qjs_aot_fact_getter(JSContext *ctx, JSValueConst holder, JSAtom atom, JSValueConst fn, const uint8_t *digest);
 /* PROTO-IDENTITY kind: a group on `obj` whose [[prototype]] stays `proto` (an object, or null), created VALID, or NULL if it is not now. */
 JS_EXTERN JSAotFact *qjs_aot_fact_proto_is(JSContext *ctx, JSValueConst obj, JSValueConst proto);
 /* ABSENT: while PENDING, the object must have no own property `atom` (adding it breaks the group). With the lookup of a method found
