@@ -28384,11 +28384,71 @@ static __exception int js_for_of_next(JSContext *ctx, JSValue *sp, int offset)
    values they store. */
 static bool js_array_iteration_pristine(JSContext *ctx, JSObject *arr);
 static JSValue js_create_array_iterator(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
+/* A for-of or an array destructuring over a pristine Array keeps no iterator object: the iterator slot holds the array, the `next` slot a
+   JS_TAG_CATCH_OFFSET marker, and the loop's control entry (its pc field) the next index. Whether `return` could run at a close: any object on the
+   iterator prototype chain that has one, or one that is not an ordinary object. */
+static bool js_array_iter_return_possible(JSContext *ctx)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY_ITERATOR]);
+    JSProperty *pr;
+
+    for (; p != NULL; p = p->shape->proto) {
+        if (p->is_exotic || p->class_id == JS_CLASS_PROXY || find_own_property(&pr, p, JS_ATOM_return) != NULL)
+            return true;
+    }
+    return false;
+}
+
+/* the innermost for-of's control entry */
+static inline JSRegCtl *regvm_ctl_top_iter(JSRegCtl *ctl, int n)
+{
+    int k;
+    for (k = n - 1; k >= 0; k--)
+        if (ctl[k].kind == REG_CTL_ITER)
+            return &ctl[k];
+    return NULL;
+}
+
+/* The close of a for-of whose control entry held `iter` and `next` and the next index `idx`: the iterator's `return`, which an array cursor has only when
+   one was added to its prototype chain after the loop began (then a real iterator at the cursor's position runs it). */
+static int regvm_iter_close(JSContext *ctx, JSValue iter, JSValue next, uint32_t idx, bool is_throw)
+{
+    if (unlikely(JS_VALUE_GET_TAG(next) == JS_TAG_CATCH_OFFSET)) {
+        JSValue it;
+        int r;
+        if (JS_IsUndefined(iter) || !js_array_iter_return_possible(ctx))
+            return 0;
+        it = js_create_array_iterator(ctx, iter, 0, NULL, JS_ITERATOR_KIND_VALUE);
+        if (JS_IsException(it)) {
+            if (is_throw)
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            return is_throw ? 0 : -1;
+        }
+        JS_VALUE_GET_OBJ(it)->u.array_iterator_data.idx = idx;
+        r = JS_IteratorClose(ctx, it, is_throw);
+        JS_FreeValue(ctx, it);
+        return r;
+    }
+    return JS_IteratorClose(ctx, iter, is_throw);
+}
+
 static __exception int regvm_for_of_start(JSContext *ctx, JSValue *regs_sp,
                                           bool is_async)
 {
 #if QJS_DRC
     JSValue obj, method;
+    /* a pristine Array with no `return` anywhere on its iterator chain: a cursor, no iterator object */
+    if (!is_async && JS_VALUE_GET_TAG(regs_sp[-1]) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_OBJ(regs_sp[-1])->class_id == JS_CLASS_ARRAY &&
+        JS_VALUE_GET_OBJ(regs_sp[-1])->fast_array &&
+        js_array_iteration_pristine(ctx, JS_VALUE_GET_OBJ(regs_sp[-1])) &&
+        !js_array_iter_return_possible(ctx)) {
+        obj = js_dup(regs_sp[-1]);
+        regs_sp[-1] = obj;
+        REG_ADOPT(ctx->rt, obj);
+        regs_sp[0] = JS_MKVAL(JS_TAG_CATCH_OFFSET, 0);
+        return 0;
+    }
     /* a plain Array iterated by the original iterator: the iterator and its next method without the two property lookups */
     if (!is_async && JS_VALUE_GET_TAG(regs_sp[-1]) == JS_TAG_OBJECT &&
         JS_VALUE_GET_OBJ(regs_sp[-1])->class_id == JS_CLASS_ARRAY &&
@@ -28429,7 +28489,7 @@ static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val, int argc
                                  JSValueConst *argv, int *pdone, int magic);
 
 static __exception int regvm_for_of_next(JSContext *ctx, JSValue *regs_sp,
-                                         int offset)
+                                         int offset, JSRegCtl *ctl, int nctl)
 {
 #if QJS_DRC
     JSValue value = JS_UNDEFINED;
@@ -28437,6 +28497,32 @@ static __exception int regvm_for_of_next(JSContext *ctx, JSValue *regs_sp,
 
     if (likely(!JS_IsUndefined(regs_sp[offset]))) {
         JSValue nx = regs_sp[offset + 1];
+
+        if (likely(JS_VALUE_GET_TAG(nx) == JS_TAG_CATCH_OFFSET)) {
+            /* the array cursor: the index is the control entry's */
+            JSRegCtl *e = regvm_ctl_top_iter(ctl, nctl);
+            JSObject *ap = JS_VALUE_GET_OBJ(regs_sp[offset]);
+            uint32_t idx = e->pc, len;
+
+            if (likely(ap->fast_array && !ap->holey && idx < ap->u.array.count)) {
+#if QJS_PACKED_ARRAYS
+                value = JS_ARR_GENERIC(ap) ? js_dup(JS_ARR_VALS(ap)[idx]) : js_arr_packed_get(ap, idx);
+#else
+                value = js_dup(JS_ARR_VALS(ap)[idx]);
+#endif
+                e->pc = idx + 1;
+                done = 0;
+            } else if (js_get_length32(ctx, &len, regs_sp[offset])) {
+                value = JS_EXCEPTION;
+            } else if (idx < len) {
+                e->pc = idx + 1;
+                value = JS_GetPropertyUint32(ctx, regs_sp[offset], idx);
+                done = 0;
+            }
+            if (JS_IsException(value))
+                done = -1;
+            goto stepped;
+        }
 
         /* a plain generator's own `next`: resume it directly. A finished or delegating
            (`yield*`) generator, and any other iterator, take the general protocol. */
@@ -28475,6 +28561,7 @@ static __exception int regvm_for_of_next(JSContext *ctx, JSValue *regs_sp,
         }
         if (JS_IsException(value))
             done = -1;
+      stepped:
         if (done) {
             /* the iterator slot only borrows: drop it, do not release it */
             regs_sp[offset] = JS_UNDEFINED;
@@ -40589,7 +40676,7 @@ static uint8_t *REGVM_CC regvm_t_unwind_loop(REGVM_ARGS)
             --f->nctl;
             JS_FreeValue(ctx, e->next);
             if (!regvm_unc)
-                JS_IteratorClose(ctx, e->iter, true);
+                regvm_iter_close(ctx, e->iter, e->next, e->pc, true);
             JS_FreeValue(ctx, e->iter);
         } else if (e->kind == REG_CTL_CATCH && !regvm_unc) {
             JSValue caught = ctx->rt->current_exception;
@@ -43203,6 +43290,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 }
                 regvm_ctl[regvm_nctl].kind = REG_CTL_ITER;
                 regvm_ctl[regvm_nctl].reg = -1;
+                regvm_ctl[regvm_nctl].pc = 0;
                 regvm_ctl[regvm_nctl].iter = js_dup(regs[w]);
                 regvm_ctl[regvm_nctl].next = js_dup(regs[w + 1]);
                 regvm_nctl++;
@@ -43222,6 +43310,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 }
                 regvm_ctl[regvm_nctl].kind = REG_CTL_ITER;
                 regvm_ctl[regvm_nctl].reg = -1;
+                regvm_ctl[regvm_nctl].pc = 0;
                 regvm_ctl[regvm_nctl].iter = js_dup(regs[w]);
                 regvm_ctl[regvm_nctl].next = js_dup(regs[w + 1]);
                 regvm_nctl++;
@@ -43285,7 +43374,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
             L_ROP_iter_next:
                 {
                     REGVM_CAPTURE_IP_MONO(rpc - 1); int w = RD_REG();
-                  if (regvm_for_of_next(ctx, &regs[w + 2], -2)) {
+                  if (regvm_for_of_next(ctx, &regs[w + 2], -2, regvm_ctl, regvm_nctl)) {
                       regvm_ctl_iter_forget(ctx, regvm_ctl, regvm_nctl);
                       goto exception;
                   }
@@ -43322,13 +43411,15 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                         break;
                 if (k >= 0) {
                     JSValue iter = regvm_ctl[k].iter;
-                    JS_FreeValue(ctx, regvm_ctl[k].next);
+                    JSValue inext = regvm_ctl[k].next;
+                    uint32_t iidx = regvm_ctl[k].pc;
+                    JS_FreeValue(ctx, inext);
                     regvm_ctl[k].iter = JS_UNDEFINED;
                     for (; k < regvm_nctl - 1; k++)
                         regvm_ctl[k] = regvm_ctl[k + 1];
                     --regvm_nctl;
                     if (!JS_IsUndefined(iter)) {
-                        if (JS_IteratorClose(ctx, iter, false)) {
+                        if (regvm_iter_close(ctx, iter, inext, iidx, false)) {
                             JS_FreeValue(ctx, iter);
                             goto exception;
                         }
@@ -44793,7 +44884,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 --regvm_nctl;
                 JS_FreeValue(ctx, e->next);
                 if (!regvm_unc)
-                    JS_IteratorClose(ctx, e->iter, true);
+                    regvm_iter_close(ctx, e->iter, e->next, e->pc, true);
                 JS_FreeValue(ctx, e->iter);
             } else if (e->kind == REG_CTL_CATCH && !regvm_unc) {
                 JSValue exc = rt->current_exception;
@@ -45818,6 +45909,7 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                     }
                     f->ctl[f->nctl].kind = REG_CTL_ITER;
                     f->ctl[f->nctl].reg = -1;
+                    f->ctl[f->nctl].pc = 0;
                     f->ctl[f->nctl].iter = js_dup(regs[w]);
                     f->ctl[f->nctl].next = js_dup(regs[w + 1]);
                     f->nctl++;
@@ -45839,6 +45931,7 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                     }
                     f->ctl[f->nctl].kind = REG_CTL_ITER;
                     f->ctl[f->nctl].reg = -1;
+                    f->ctl[f->nctl].pc = 0;
                     f->ctl[f->nctl].iter = js_dup(regs[w]);
                     f->ctl[f->nctl].next = js_dup(regs[w + 1]);
                     f->nctl++;
@@ -45880,7 +45973,7 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
 
                     {
                         f->cap_ip = rpc - 1; int w = RD_REG();
-                      if (regvm_for_of_next(ctx, &regs[w + 2], -2)) {
+                      if (regvm_for_of_next(ctx, &regs[w + 2], -2, f->ctl, f->nctl)) {
                           regvm_ctl_iter_forget(ctx, f->ctl, f->nctl);
                           goto exception;
                       }
@@ -45919,13 +46012,15 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                             break;
                     if (k >= 0) {
                         JSValue iter = f->ctl[k].iter;
-                        JS_FreeValue(ctx, f->ctl[k].next);
+                        JSValue inext = f->ctl[k].next;
+                        uint32_t iidx = f->ctl[k].pc;
+                        JS_FreeValue(ctx, inext);
                         f->ctl[k].iter = JS_UNDEFINED;
                         for (; k < f->nctl - 1; k++)
                             f->ctl[k] = f->ctl[k + 1];
                         --f->nctl;
                         if (!JS_IsUndefined(iter)) {
-                            if (JS_IteratorClose(ctx, iter, false)) {
+                            if (regvm_iter_close(ctx, iter, inext, iidx, false)) {
                                 JS_FreeValue(ctx, iter);
                                 goto exception;
                             }
@@ -75204,7 +75299,7 @@ QJS_AOT_STUB uint8_t *qjs_aot_iter_next(uint8_t *ip, JSValue *fr, JSRegRun *f,
     }
     /* any other iterator: the handler's own steps, without the step table */
     f->cap_ip = ip;
-    if (regvm_for_of_next(ctx, &fr[w + 2], -2)) {
+    if (regvm_for_of_next(ctx, &fr[w + 2], -2, f->ctl, f->nctl)) {
         regvm_ctl_iter_forget(ctx, f->ctl, f->nctl);
         f->ret = JS_EXCEPTION;
         return NULL;
@@ -80165,7 +80260,7 @@ QJS_AOT_STUB JSValue qjs_aot_unwind(JSContext *ctx, JSRegRun *f, JSValue *fr,
             --f->nctl;
             JS_FreeValue(ctx, e->next);
             if (!regvm_unc)
-                JS_IteratorClose(ctx, e->iter, true);
+                regvm_iter_close(ctx, e->iter, e->next, e->pc, true);
             JS_FreeValue(ctx, e->iter);
         } else if (e->kind == REG_CTL_CATCH && !regvm_unc) {
             JSValue exc = rt->current_exception;

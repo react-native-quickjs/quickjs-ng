@@ -2227,6 +2227,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_for_await_of_start(uint8_t *ip, JSValue *fr
                 }
                 rf->ctl[rf->nctl].kind = REG_CTL_ITER;
                 rf->ctl[rf->nctl].reg = -1;
+                rf->ctl[rf->nctl].pc = 0;
                 rf->ctl[rf->nctl].iter = js_dup(regs[w]);
                 rf->ctl[rf->nctl].next = js_dup(regs[w + 1]);
                 rf->nctl++;
@@ -3215,13 +3216,15 @@ static uint8_t *REGVM_CC regvm_s_ROP_iter_close(uint8_t *ip, JSValue *fr, JSRegR
                         break;
                 if (k >= 0) {
                     JSValue iter = rf->ctl[k].iter;
-                    JS_FreeValue(ctx, rf->ctl[k].next);
+                    JSValue inext = rf->ctl[k].next;
+                    uint32_t iidx = rf->ctl[k].pc;
+                    JS_FreeValue(ctx, inext);
                     rf->ctl[k].iter = JS_UNDEFINED;
                     for (; k < rf->nctl - 1; k++)
                         rf->ctl[k] = rf->ctl[k + 1];
                     --rf->nctl;
                     if (!JS_IsUndefined(iter)) {
-                        if (JS_IteratorClose(ctx, iter, false)) {
+                        if (regvm_iter_close(ctx, iter, inext, iidx, false)) {
                             JS_FreeValue(ctx, iter);
                             goto exception;
                         }
@@ -3263,7 +3266,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_iter_next(uint8_t *ip, JSValue *fr, JSRegRu
 
                 {
                     REGVM_CAPTURE_IP_MONO(rpc - 1); int w = RD_REG();
-                  if (regvm_for_of_next(ctx, &regs[w + 2], -2)) {
+                  if (regvm_for_of_next(ctx, &regs[w + 2], -2, rf->ctl, rf->nctl)) {
                       regvm_ctl_iter_forget(ctx, rf->ctl, rf->nctl);
                       goto exception;
                   }
@@ -3305,6 +3308,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_iter_start(uint8_t *ip, JSValue *fr, JSRegR
                 }
                 rf->ctl[rf->nctl].kind = REG_CTL_ITER;
                 rf->ctl[rf->nctl].reg = -1;
+                rf->ctl[rf->nctl].pc = 0;
                 rf->ctl[rf->nctl].iter = js_dup(regs[w]);
                 rf->ctl[rf->nctl].next = js_dup(regs[w + 1]);
                 rf->nctl++;
