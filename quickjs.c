@@ -28445,16 +28445,35 @@ static JSValue js_create_array_iterator(JSContext *ctx, JSValueConst this_val, i
 /* A for-of or an array destructuring over a pristine Array keeps no iterator object: the iterator slot holds the array, the `next` slot a
    JS_TAG_CATCH_OFFSET marker, and the loop's control entry (its pc field) the next index. Whether `return` could run at a close: any object on the
    iterator prototype chain that has one, or one that is not an ordinary object. */
-static bool js_array_iter_return_possible(JSContext *ctx)
+static bool js_array_iter_return_possible_walk(JSContext *ctx)
 {
     JSObject *p = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY_ITERATOR]);
     JSProperty *pr;
 
     for (; p != NULL; p = p->shape->proto) {
+        /* a later write to any object of the chain moves aot_pic_epoch, which the cached answer is kept under */
+        js_aot_mark_prototype(ctx->rt, p);
         if (p->is_exotic || p->class_id == JS_CLASS_PROXY || find_own_property(&pr, p, JS_ATOM_return) != NULL)
             return true;
     }
     return false;
+}
+
+/* The walk's answer, kept for the context while aot_pic_epoch has not moved: every write that can change what a prototype holds, and every
+   prototype link change, moves it. */
+static bool js_array_iter_return_possible(JSContext *ctx)
+{
+    static JSContext *c_ctx;
+    static uint32_t c_epoch;
+    static bool c_ans;
+    uint32_t ep = ctx->rt->aot_pic_epoch;
+
+    if (likely(c_ctx == ctx && c_epoch == ep))
+        return c_ans;
+    c_ans = js_array_iter_return_possible_walk(ctx);
+    c_ctx = ctx;
+    c_epoch = ep;
+    return c_ans;
 }
 
 /* the innermost for-of's control entry */
