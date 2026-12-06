@@ -11628,6 +11628,11 @@ JSValue JS_NewArrayFrom(JSContext *ctx, int count, const JSValue *values)
         p->u.array.count = count;
         p->prop[0].u.value = js_int32(count);
         memcpy(JS_ARR_VALS(p), values, count * sizeof(*values));
+#if QJS_PACKED_ARRAYS
+        /* an array of numbers is built packed, as an array literal of numbers is */
+        if (count <= 128)
+            (void)js_array_pack(ctx, p);
+#endif
         JS_ARR_PACK_TEST(ctx, p);
     }
     return obj;
@@ -28427,6 +28432,15 @@ static __exception int js_for_of_next(JSContext *ctx, JSValue *sp, int offset)
    borrow, so these do not release the input iterable and they adopt the
    values they store. */
 static bool js_array_iteration_pristine(JSContext *ctx, JSObject *arr);
+/* Element i of a dense array, owned: the stored value duplicated, or a packed array's number boxed. */
+#if QJS_PACKED_ARRAYS
+static inline JSValue js_arr_elem_dup(JSObject *p, uint32_t i)
+{
+    return JS_ARR_GENERIC(p) ? js_dup(JS_ARR_VALS(p)[i]) : js_arr_packed_get(p, i);
+}
+#else
+#define js_arr_elem_dup(p, i) js_dup(JS_ARR_VALS(p)[i])
+#endif
 static JSValue js_create_array_iterator(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
 /* A for-of or an array destructuring over a pristine Array keeps no iterator object: the iterator slot holds the array, the `next` slot a
    JS_TAG_CATCH_OFFSET marker, and the loop's control entry (its pc field) the next index. Whether `return` could run at a close: any object on the
@@ -28864,7 +28878,7 @@ static bool js_array_iteration_pristine(JSContext *ctx, JSObject *arr)
 
     ap = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]);
     if (arr->shape->proto != ap || arr->shape->prop_count != 1 ||
-        arr->holey || !JS_ARR_GENERIC(arr) ||
+        arr->holey ||
         JS_VALUE_GET_TAG(arr->prop[0].u.value) != JS_TAG_INT ||
         (uint32_t)JS_VALUE_GET_INT(arr->prop[0].u.value) != arr->u.array.count)
         return false;
@@ -28915,10 +28929,15 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
                     expand_fast_array(ctx, dst, new_count))
                     return -1;
                 for (k = 0; k < src_count; k++)
-                    JS_ARR_VALS(dst)[pos + k] = js_dup(JS_ARR_VALS(src)[k]);
+                    JS_ARR_VALS(dst)[pos + k] = js_arr_elem_dup(src, k);
                 dst->u.array.count = new_count;
                 dst->prop[0].u.value = js_int32(new_count);
                 sp[-2] = js_int32(new_count);
+#if QJS_PACKED_ARRAYS
+                /* the result of a spread of numbers is packed, as appending them one by one leaves it */
+                if (new_count <= 128)
+                    (void)js_array_pack(ctx, dst);
+#endif
                 return 0;
             }
         }
@@ -78601,7 +78620,7 @@ int qjs_aot_spread_call(JSContext *ctx, const JSValue *v, int np, int ns, JSValu
             JSObject *sp = JS_VALUE_GET_OBJ(v[2 + np + i]);
 
             for (j = 0; j < (int)sp->u.array.count; j++)
-                args[n++] = js_dup(JS_ARR_VALS(sp)[j]);
+                args[n++] = js_arr_elem_dup(sp, (uint32_t)j);
         }
         ret = JS_Call(ctx, v[0], v[1], n, vc(args));
         for (i = 0; i < n; i++)
@@ -101724,7 +101743,7 @@ static JSValue js_destructure_n(JSContext *ctx, JSValueConst src, int n)
         JSValue tab[16];
         uint32_t len = p->u.array.count;
         for (i = 0; i < n; i++)
-            tab[i] = (uint32_t)i < len ? js_dup(JS_ARR_VALS(p)[i]) : JS_UNDEFINED;
+            tab[i] = (uint32_t)i < len ? js_arr_elem_dup(p, (uint32_t)i) : JS_UNDEFINED;
         arr = js_create_array(ctx, n, tab);
         for (i = 0; i < n; i++)
             JS_FreeValue(ctx, tab[i]);
@@ -105241,6 +105260,11 @@ static JSValue js_create_array(JSContext *ctx, int len, JSValueConst *tab)
             JS_ARR_VALS(p)[i] = js_dup(tab[i]);
         /* update the 'length' field */
         set_value(ctx, &p->prop[0].u.value, js_int32(len));
+#if QJS_PACKED_ARRAYS
+        /* an array of numbers is built packed, as an array literal of numbers is */
+        if (len <= 128)
+            (void)js_array_pack(ctx, p);
+#endif
     }
     return obj;
 }
