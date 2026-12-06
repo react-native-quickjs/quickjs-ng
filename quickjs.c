@@ -79976,6 +79976,12 @@ QJS_AOT_STUB int qjs_aot_make_closure(JSContext *ctx, JSRegRun *f, uint32_t idx,
 /* The three forms below are for the code of an INLINED CALLEE (a copy): the copy has the callee's bytecode `b`
    (bound from the closure its guard proved) and no frame of its own to give the helpers above, whose `f` is the
    root's. Same operations, from `b`'s pool and without the in-place append (that needs the frame). */
+/* The constant-pool entry itself, borrowed: the bytecode owns it for as long as it runs. */
+JSValue qjs_aot_cpool_get(const JSFunctionBytecode *b, uint32_t idx)
+{
+    return b->cpool[idx];
+}
+
 int qjs_aot_load_const_b(JSContext *ctx, JSFunctionBytecode *b, int kind, uint32_t idx,
                          JSValue *out)
 {

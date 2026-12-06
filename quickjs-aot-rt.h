@@ -774,6 +774,7 @@ int qjs_aot_load_const(JSContext *ctx, JSRegRun *f, int kind, uint32_t idx, JSVa
    (see quickjs.c). The binary forms return 1 with an owned *out, 0 when the operands are not a case that runs no user
    code (the copy leaves at the instruction), -1 on out of memory. */
 int qjs_aot_load_const_b(JSContext *ctx, struct JSFunctionBytecode *b, int kind, uint32_t idx, JSValue *out);
+JSValue qjs_aot_cpool_get(const struct JSFunctionBytecode *b, uint32_t idx);
 int qjs_aot_array_const_b(JSContext *ctx, struct JSFunctionBytecode *b, uint32_t idx, JSValue *out);
 int qjs_aot_binary_pure(JSContext *ctx, int sub, JSValue a, JSValue b, JSValue *out);
 int qjs_aot_binary_cpool_pure(JSContext *ctx, struct JSFunctionBytecode *b, int sub, uint32_t idx, int kind,
