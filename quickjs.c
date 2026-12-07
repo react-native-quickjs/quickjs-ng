@@ -75970,7 +75970,9 @@ QJS_AOT_STUB JSValue qjs_aot_new_from_shape_cap(JSContext *ctx, void *shape, uin
     JSProperty *pr;
     uint32_t i, n = sh->prop_count;
 
-    if (unlikely(n > JS_OBJ_LEARNED_INLINE_MAX)) {
+    /* A shape whose property array is larger than an inline capacity can name gets the engine's out-of-line array: an object with
+       room for fewer slots than its shape's array would take the next added field in place, past its block. */
+    if (unlikely(n > JS_OBJ_LEARNED_INLINE_MAX || sh->prop_size > JS_OBJ_LEARNED_INLINE_MAX)) {
         JSValue obj = JS_NewObjectFromShape(ctx, js_dup_shape(sh), JS_CLASS_OBJECT, NULL);
         if (JS_IsException(obj))
             return obj;
