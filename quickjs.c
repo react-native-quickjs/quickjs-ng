@@ -78004,6 +78004,13 @@ QJS_AOT_STUB JSValue qjs_aot_atom_str_b(JSContext *ctx, uint32_t atom)
     return JS_MKPTR(JS_TAG_STRING, p);
 }
 
+/* `o[k] = v` as the interpreter's put_element runs it, for a copied callee: the container takes its own references to the key and the value.
+   Negative on an exception (a setter, a read-only target in strict code). */
+QJS_AOT_STUB int qjs_aot_put_elem_gen(JSContext *ctx, JSValue obj, JSValue key, JSValue v)
+{
+    return JS_SetPropertyValue(ctx, obj, js_dup(key), js_dup(v), JS_PROP_THROW_STRICT);
+}
+
 /* A string-keyed element write `o[k] = v` to a plain object, the key an atom's own string:
    an own writable data property is overwritten, and a name no link of the prototype chain
    holds as an accessor or a read-only property is added to an extensible object, as

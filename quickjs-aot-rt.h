@@ -677,6 +677,7 @@ QJS_AOT_STUB int qjs_aot_define_private_hit_c(JSContext *ctx, void *bc, JSValue 
 QJS_AOT_STUB int qjs_aot_add_brand_hit(JSContext *ctx, void *bc, JSValue obj, JSValue home_obj);
 QJS_AOT_STUB int qjs_aot_check_brand_hit(JSContext *ctx, JSValue obj, JSValue func);
 QJS_AOT_STUB int qjs_aot_put_elem_str(JSContext *ctx, JSValue obj, JSValue key, JSValue v);
+QJS_AOT_STUB int qjs_aot_put_elem_gen(JSContext *ctx, JSValue obj, JSValue key, JSValue v);
 /* A named read on a plain object along a chain of plain objects, undefined for a name no
    link has: 1 with a borrowed value, 0 when not this case. Runs no JavaScript. */
 QJS_AOT_STUB int qjs_aot_get_atom_plain(JSValue obj, uint32_t atom, JSValue *out);
