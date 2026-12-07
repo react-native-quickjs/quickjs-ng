@@ -41755,7 +41755,9 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                    exit. */
                 if (unlikely(run.flags & JS_CALL_FLAG_GENERATOR)) {
                     pc = run.sf->cur_pc;
-                    sp = run.sf->cur_sp;
+                    /* a throw leaves no resting pointer in the frame (it is NULL while the body runs): the frame rests where the interpreter's
+                       own throw leaves it */
+                    sp = JS_IsException(ret_val) ? regs + regvm_frame_regs(b) + REGVM_HS - 1 : run.sf->cur_sp;
                     goto done_generator;
                 }
                 if (likely(!JS_IsException(ret_val)))
@@ -51722,7 +51724,8 @@ static JSValue js_aot_run_coroutine(JSContext *ctx, JSAsyncFunctionState *s,
                                     (run.deopt_pc == entry_pc ? JS_CALL_FLAG_AOT_KEEP_MARKER : 0), 0);
     }
     sf->cur_pc = run.sf->cur_pc;
-    sf->cur_sp = run.sf->cur_sp;
+    /* as js_regvm_execute: a throw leaves the frame at its resting pointer, not NULL */
+    sf->cur_sp = JS_IsException(ret_val) ? regs + regvm_frame_regs(b) + REGVM_HS - 1 : run.sf->cur_sp;
     regs[regvm_frame_regs(b)] = js_int32(run.nctl);
     rt->regvm_cur = sf->rv_light;
     rt->current_stack_frame = sf->prev_frame;
