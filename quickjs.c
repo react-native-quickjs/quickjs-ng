@@ -28566,6 +28566,32 @@ static int regvm_iter_close(JSContext *ctx, JSValue iter, JSValue next, uint32_t
     return JS_IteratorClose(ctx, iter, is_throw);
 }
 
+/* A for-of start left a cursor (the iterable in the iterator slot and a marker in the next slot) and the code that follows calls `next` itself
+   (a yield*): the iterator object and its `next` method the cursor stands for, at the beginning. 0, or -1 with an exception. */
+#if QJS_DRC
+static int regvm_cursor_realize(JSContext *ctx, JSValue *iter, JSValue *next)
+{
+    JSValue it, method;
+    bool str = JS_VALUE_GET_TAG(*iter) == JS_TAG_STRING;
+
+    it = js_create_array_iterator(ctx, *iter, 0, NULL, JS_ITERATOR_KIND_VALUE | (str ? 4 : 0));
+    if (JS_IsException(it))
+        return -1;
+    method = JS_GetProperty(ctx, it, JS_ATOM_next);
+    if (JS_IsException(method)) {
+        JS_FreeValue(ctx, it);
+        return -1;
+    }
+    *iter = it;
+    REG_ADOPT(ctx->rt, it);
+    *next = method;
+    REG_ADOPT(ctx->rt, method);
+    return 0;
+}
+#else
+#define regvm_cursor_realize(ctx, iter, next) 0
+#endif
+
 static __exception int regvm_for_of_start(JSContext *ctx, JSValue *regs_sp,
                                           bool is_async)
 {
@@ -43633,6 +43659,8 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 int co = RD_REG();
                 int a = RD_REG();
                 JSValue args[1];
+                if (unlikely(JS_VALUE_GET_TAG(regs[nx]) == JS_TAG_CATCH_OFFSET) && regvm_cursor_realize(ctx, &regs[ob], &regs[nx]))
+                    goto exception;
                 args[0] = regs[a];
                 ret_val = JS_Call(ctx, regs[nx], regs[ob], 1, args);
                 if (JS_IsException(ret_val))
@@ -46256,6 +46284,8 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                     int co = RD_REG();
                     int a = RD_REG();
                     JSValue args[1];
+                    if (unlikely(JS_VALUE_GET_TAG(regs[nx]) == JS_TAG_CATCH_OFFSET) && regvm_cursor_realize(ctx, &regs[ob], &regs[nx]))
+                        goto exception;
                     args[0] = regs[a];
                     ret_val = JS_Call(ctx, regs[nx], regs[ob], 1, args);
                     if (JS_IsException(ret_val))

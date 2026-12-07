@@ -3443,6 +3443,8 @@ static uint8_t *REGVM_CC regvm_s_ROP_iterator_next(uint8_t *ip, JSValue *fr, JSR
                 int co = RD_REG();
                 int a = RD_REG();
                 JSValue args[1];
+                if (unlikely(JS_VALUE_GET_TAG(regs[nx]) == JS_TAG_CATCH_OFFSET) && regvm_cursor_realize(ctx, &regs[ob], &regs[nx]))
+                    goto exception;
                 args[0] = regs[a];
                 ret_val = JS_Call(ctx, regs[nx], regs[ob], 1, args);
                 if (JS_IsException(ret_val))
