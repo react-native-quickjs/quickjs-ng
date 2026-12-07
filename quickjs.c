@@ -28427,11 +28427,6 @@ static __exception int js_for_of_next(JSContext *ctx, JSValue *sp, int offset)
     return 0;
 }
 
-#if QJS_REGVM
-/* Register-file variants of the two for-of helpers. The destination slots
-   borrow, so these do not release the input iterable and they adopt the
-   values they store. */
-static bool js_array_iteration_pristine(JSContext *ctx, JSObject *arr);
 /* Element i of a dense array, owned: the stored value duplicated, or a packed array's number boxed. */
 #if QJS_PACKED_ARRAYS
 static inline JSValue js_arr_elem_dup(JSObject *p, uint32_t i)
@@ -28441,6 +28436,11 @@ static inline JSValue js_arr_elem_dup(JSObject *p, uint32_t i)
 #else
 #define js_arr_elem_dup(p, i) js_dup(JS_ARR_VALS(p)[i])
 #endif
+#if QJS_REGVM
+/* Register-file variants of the two for-of helpers. The destination slots
+   borrow, so these do not release the input iterable and they adopt the
+   values they store. */
+static bool js_array_iteration_pristine(JSContext *ctx, JSObject *arr);
 static JSValue js_create_array_iterator(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
 /* A for-of or an array destructuring over a pristine Array keeps no iterator object: the iterator slot holds the array, the `next` slot a
    JS_TAG_CATCH_OFFSET marker, and the loop's control entry (its pc field) the next index. Whether `return` could run at a close: any object on the
