@@ -100925,34 +100925,36 @@ static JSValue js_object_keys(JSContext *ctx, JSValueConst this_val,
         JSObject *p = JS_VALUE_GET_OBJ(argv[0]);
         JSShape *sh = p->shape;
         JSShapeProperty *prs;
-        uint32_t n = 0, num_key;
+        uint32_t num_key, j = 0, cap = (uint32_t)(sh->prop_count - sh->deleted_prop_count);
+        JSValue r;
+        JSObject *rp;
         int i;
 
+        /* one walk of the shape into an array sized for every live property; the length is then
+           cut to the keys that qualified. Allocation runs no JavaScript: the shape is still
+           the one walked. */
+        if (cap == 0)
+            return js_allocate_fast_array(ctx, 0);
+        r = js_allocate_fast_array(ctx, cap);
+        if (JS_IsException(r))
+            return r;
+        rp = JS_VALUE_GET_OBJ(r);
         for (i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
             if (prs->atom == JS_ATOM_NULL || !(prs->flags & JS_PROP_ENUMERABLE) ||
                 JS_AtomGetKind(ctx, prs->atom) != JS_ATOM_KIND_STRING)
                 continue;
-            if (JS_AtomIsArrayIndex(ctx, &num_key, prs->atom))
+            if (JS_AtomIsArrayIndex(ctx, &num_key, prs->atom)) {
+                JS_FreeValue(ctx, r);
                 goto general;
-            n++;
-        }
-        {
-            JSValue r = js_allocate_fast_array(ctx, n);
-            JSObject *rp;
-            uint32_t j = 0;
-
-            if (JS_IsException(r) || n == 0)
-                return r;
-            rp = JS_VALUE_GET_OBJ(r);
-            /* the allocation runs no JavaScript: the shape is still the one counted */
-            for (i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
-                if (prs->atom == JS_ATOM_NULL || !(prs->flags & JS_PROP_ENUMERABLE) ||
-                    JS_AtomGetKind(ctx, prs->atom) != JS_ATOM_KIND_STRING)
-                    continue;
-                JS_ARR_VALS(rp)[j++] = JS_AtomToValue(ctx, prs->atom);
             }
-            return r;
+            JS_ARR_VALS(rp)[j++] = JS_AtomToValue(ctx, prs->atom);
         }
+        if (j != cap) {
+            /* the slots past j still hold undefined */
+            rp->u.array.count = j;
+            set_value(ctx, &rp->prop[0].u.value, js_int32(j));
+        }
+        return r;
     }
  general:
     return JS_GetOwnPropertyNames2(ctx, argv[0],
