@@ -51933,6 +51933,37 @@ static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val,
     return ret;
 }
 
+#if QJS_REGVM
+/* The first run of a generator whose body begins with initial_yield (no parameter defaults or destructuring ran first): the register file
+   is filled the way the interpreter's entry fills it, and the frame is left parked after that instruction, exactly as the interpreter's
+   suspension leaves it, without entering the interpreter. 1 when parked; 0 when the body does something first (the caller resumes it). */
+static bool regvm_park_generator_start(JSStackFrame *sf)
+{
+    JSFunctionBytecode *b = JS_VALUE_GET_OBJ(sf->cur_func)->u.func.function_bytecode;
+    JSValue *regs;
+    int ninit, i;
+
+    if (!b->regvm_compiled || b->regvm_code[0] != ROP_initial_yield)
+        return false;
+    AOT_PROF_ENTER(b);
+    regs = sf->var_buf + b->var_count;
+    ninit = regvm_frame_regs(b) + REGVM_HS;
+    if (likely(b->regvm_fill != NULL)) {
+        regvm_fill_unwritten(regs, ninit);
+        for (i = 0; i < b->regvm_fill_count; i++)
+            regs[b->regvm_fill[i]] = JS_UNDEFINED;
+    } else {
+        for (i = 0; i < ninit; i++)
+            regs[i] = JS_UNDEFINED;
+    }
+    regs[regvm_frame_regs(b)] = js_int32(0);
+    sf->cur_pc = b->regvm_code + 1;
+    sf->cur_sp = regs + regvm_frame_regs(b) + REGVM_HS - 1;
+    sf->rv_owns_regs = 1;
+    return true;
+}
+#endif
+
 static JSValue js_call_generator_function(JSContext *ctx, JSValueConst func_obj,
                                           JSValueConst this_obj,
                                           int argc, JSValueConst *argv,
@@ -51951,10 +51982,15 @@ static JSValue js_call_generator_function(JSContext *ctx, JSValueConst func_obj,
     }
 
     /* execute the function up to 'OP_initial_yield' */
-    func_ret = async_func_resume(ctx, &s->func_state);
-    if (JS_IsException(func_ret))
-        goto fail;
-    JS_FreeValue(ctx, func_ret);
+#if QJS_REGVM
+    if (!regvm_park_generator_start(&s->func_state.frame))
+#endif
+    {
+        func_ret = async_func_resume(ctx, &s->func_state);
+        if (JS_IsException(func_ret))
+            goto fail;
+        JS_FreeValue(ctx, func_ret);
+    }
 
     obj = js_create_from_ctor(ctx, func_obj, JS_CLASS_GENERATOR);
     if (JS_IsException(obj))
