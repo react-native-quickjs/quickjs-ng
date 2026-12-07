@@ -77940,7 +77940,10 @@ QJS_AOT_STUB int qjs_aot_shape_absent(const void *shape, uint32_t atom)
     }
     holder = sh->proto;
     for (depth = 0; holder != NULL; depth++) {
-        if (depth >= 8 || holder->class_id != JS_CLASS_OBJECT || holder->is_exotic)
+        /* An Array (and Array.prototype) answers a name that is not an index through its shape like an object does: its length is a
+           shape property. */
+        if (depth >= 8 || (holder->class_id != JS_CLASS_OBJECT && holder->class_id != JS_CLASS_ARRAY) ||
+            (holder->is_exotic && holder->class_id != JS_CLASS_ARRAY))
             return 0;
         if (find_own_property(&pr, holder, (JSAtom)atom) != NULL)
             return 0;
