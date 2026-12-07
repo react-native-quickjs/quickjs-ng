@@ -81700,6 +81700,20 @@ int qjs_aot_call_c(JSContext *ctx, int site, int cproto, int na, JSValue callee,
             *out = rv;
             return 1;
         }
+        /* `B.call(thisArg, ...)` of a builtin B: the builtin's own frameless call with the
+           receiver and arguments it forwards, when B takes that call without a frame; else the
+           general call below. */
+        if (p->u.cfunc.c_function.generic == js_function_call && p->u.cfunc.cproto == JS_CFUNC_generic &&
+            na >= 1 && JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT &&
+            JS_VALUE_GET_OBJ(this_obj)->class_id == JS_CLASS_C_FUNCTION) {
+            int lr = qjs_aot_call_lean(ctx, this_obj, argv[0], na - 1, argv + 1, &rv);
+
+            if (lr != 0) {
+                if (lr > 0)
+                    *out = rv;
+                return lr;
+            }
+        }
         if (p->u.cfunc.c_function.generic_magic == (void *)js_array_push &&
             p->u.cfunc.magic == 0 && na == 1 && JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT) {
             /* Identity-bound by the pointer: a replaced Array.prototype.push, a JS
