@@ -634,6 +634,10 @@ QJS_AOT_STUB int qjs_aot_put_field_slow(JSContext *ctx, JSRegRun *f, uint8_t *ip
 /* One step of a for-of over an Array cursor (see regvm_for_of_start): 1 with the element in *out (borrowed from the array) and the cursor advanced, 0 when the
    array is not a dense fast array or the index is at its end (the step runs the full protocol). */
 QJS_AOT_STUB int qjs_aot_cursor_next(JSRegRun *f, JSValue arr, JSValue *out);
+/* The start and the close of a for-of or a destructuring over a pristine Array or string cursor, without the frame or the step: 1 when taken (see
+   quickjs.c), 0 when the instruction's handler must run. */
+QJS_AOT_STUB int qjs_aot_iter_start_fast(JSContext *ctx, JSRegRun *f, JSValue it, JSValue *out);
+QJS_AOT_STUB int qjs_aot_iter_close_fast(JSContext *ctx, JSRegRun *f);
 QJS_AOT_STUB uint8_t *qjs_aot_iter_next(uint8_t *ip, JSValue *fr, JSRegRun *f,
                                         JSContext *ctx);
 

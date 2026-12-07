@@ -75635,6 +75635,69 @@ QJS_AOT_STUB uint8_t *qjs_aot_iter_next(uint8_t *ip, JSValue *fr, JSRegRun *f,
 #endif
 }
 
+/* The start of a for-of or an array destructuring over a pristine Array (or a primitive string iterated by the original string iterator) with no
+   `return` reachable: the cursor entry the handler pushes, taken here without the frame. 1 with the iterator (the iterable, held by the register file
+   and the entry) in *out; 0 when the iterable or the control stack is not that case, with nothing changed. The caller's local takes the iterator; its
+   `next` is the cursor marker. */
+QJS_AOT_STUB int qjs_aot_iter_start_fast(JSContext *ctx, JSRegRun *f, JSValue it, JSValue *out)
+{
+#if QJS_DRC
+    JSValue obj;
+
+    if (unlikely(f->nctl >= f->b->regvm_ctl_count))
+        return 0;
+    if (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT) {
+        JSObject *p = JS_VALUE_GET_OBJ(it);
+        if (p->class_id != JS_CLASS_ARRAY || !p->fast_array || !js_array_iteration_pristine(ctx, p) ||
+            js_array_iter_return_possible(ctx))
+            return 0;
+    } else if (JS_VALUE_GET_TAG(it) == JS_TAG_STRING) {
+        if (!js_string_iteration_pristine(ctx))
+            return 0;
+    } else {
+        return 0;
+    }
+    obj = js_dup(it);
+    REG_ADOPT(ctx->rt, obj);
+    f->ctl[f->nctl].kind = REG_CTL_ITER;
+    f->ctl[f->nctl].reg = -1;
+    f->ctl[f->nctl].pc = 0;
+    f->ctl[f->nctl].iter = js_dup(obj);
+    f->ctl[f->nctl].next = JS_MKVAL(JS_TAG_CATCH_OFFSET, 0);
+    f->nctl++;
+    *out = obj;
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+/* The close of the innermost for-of when it is on top of the control stack, holds a cursor, and has no `return` to call (the handler's own answer
+   in that case is to pop the entry): 1 when popped, 0 when the handler must run. */
+QJS_AOT_STUB int qjs_aot_iter_close_fast(JSContext *ctx, JSRegRun *f)
+{
+#if QJS_DRC
+    JSRegCtl *e;
+    JSValue iter;
+
+    if (unlikely(f->nctl <= 0))
+        return 0;
+    e = &f->ctl[f->nctl - 1];
+    if (e->kind != REG_CTL_ITER || JS_VALUE_GET_TAG(e->next) != JS_TAG_CATCH_OFFSET)
+        return 0;
+    iter = e->iter;
+    if (!JS_IsUndefined(iter) &&
+        (JS_VALUE_GET_TAG(iter) == JS_TAG_STRING ? js_string_iter_return_possible(ctx) : js_array_iter_return_possible(ctx)))
+        return 0;
+    e->iter = JS_UNDEFINED;
+    f->nctl--;
+    JS_FreeValue(ctx, iter);
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 QJS_AOT_STUB const void *qjs_aot_array_iterator_next_fn(void)
 {
     return (const void *)js_array_iterator_next;
