@@ -28442,6 +28442,7 @@ static inline JSValue js_arr_elem_dup(JSObject *p, uint32_t i)
    values they store. */
 static bool js_array_iteration_pristine(JSContext *ctx, JSObject *arr);
 static JSValue js_create_array_iterator(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
+static JSValue js_string_iterator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
 /* A for-of or an array destructuring over a pristine Array keeps no iterator object: the iterator slot holds the array, the `next` slot a
    JS_TAG_CATCH_OFFSET marker, and the loop's control entry (its pc field) the next index. Whether `return` could run at a close: any object on the
    iterator prototype chain that has one, or one that is not an ordinary object. */
@@ -28476,6 +28477,61 @@ static bool js_array_iter_return_possible(JSContext *ctx)
     return c_ans;
 }
 
+/* The string iterator's chain, as js_array_iter_return_possible_walk reads the array iterator's: whether a `return` exists on it. */
+static bool js_string_iter_return_possible_walk(JSContext *ctx)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_STRING_ITERATOR]);
+    JSProperty *pr;
+
+    for (; p != NULL; p = p->shape->proto) {
+        js_aot_mark_prototype(ctx->rt, p);
+        if (p->is_exotic || p->class_id == JS_CLASS_PROXY || find_own_property(&pr, p, JS_ATOM_return) != NULL)
+            return true;
+    }
+    return false;
+}
+
+static bool js_string_iter_return_possible(JSContext *ctx)
+{
+    static JSContext *c_ctx;
+    static uint32_t c_epoch;
+    static bool c_ans;
+    uint32_t ep = ctx->rt->aot_pic_epoch;
+
+    if (likely(c_ctx == ctx && c_epoch == ep))
+        return c_ans;
+    c_ans = js_string_iter_return_possible_walk(ctx);
+    c_ctx = ctx;
+    c_epoch = ep;
+    return c_ans;
+}
+
+/* Whether `for (x of str)` over a primitive string runs only the built-in string iterator: String.prototype[Symbol.iterator] and the string
+   iterator's `next` are the originals. The loop then keeps no iterator object (the cursor of an array), unless a `return` is reachable. */
+static bool js_string_iteration_pristine(JSContext *ctx)
+{
+    JSObject *sp, *ip, *f;
+    JSProperty *pr;
+    JSShapeProperty *prs;
+
+    sp = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_STRING]);
+    prs = find_own_property(&pr, sp, JS_ATOM_Symbol_iterator);
+    if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL || JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT)
+        return false;
+    f = JS_VALUE_GET_OBJ(pr->u.value);
+    if (f->class_id != JS_CLASS_C_FUNCTION || f->u.cfunc.cproto != JS_CFUNC_generic_magic ||
+        f->u.cfunc.c_function.generic_magic != js_create_array_iterator ||
+        f->u.cfunc.magic != (JS_ITERATOR_KIND_VALUE | 4))
+        return false;
+    ip = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_STRING_ITERATOR]);
+    prs = find_own_property(&pr, ip, JS_ATOM_next);
+    if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL || JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT)
+        return false;
+    f = JS_VALUE_GET_OBJ(pr->u.value);
+    return f->class_id == JS_CLASS_C_FUNCTION && f->u.cfunc.cproto == JS_CFUNC_iterator_next &&
+           f->u.cfunc.c_function.iterator_next == js_string_iterator_next && !js_string_iter_return_possible(ctx);
+}
+
 /* the innermost for-of's control entry */
 static inline JSRegCtl *regvm_ctl_top_iter(JSRegCtl *ctl, int n)
 {
@@ -28493,9 +28549,10 @@ static int regvm_iter_close(JSContext *ctx, JSValue iter, JSValue next, uint32_t
     if (unlikely(JS_VALUE_GET_TAG(next) == JS_TAG_CATCH_OFFSET)) {
         JSValue it;
         int r;
-        if (JS_IsUndefined(iter) || !js_array_iter_return_possible(ctx))
+        bool str = JS_VALUE_GET_TAG(iter) == JS_TAG_STRING;
+        if (JS_IsUndefined(iter) || !(str ? js_string_iter_return_possible(ctx) : js_array_iter_return_possible(ctx)))
             return 0;
-        it = js_create_array_iterator(ctx, iter, 0, NULL, JS_ITERATOR_KIND_VALUE);
+        it = js_create_array_iterator(ctx, iter, 0, NULL, JS_ITERATOR_KIND_VALUE | (str ? 4 : 0));
         if (JS_IsException(it)) {
             if (is_throw)
                 JS_FreeValue(ctx, JS_GetException(ctx));
@@ -28514,6 +28571,14 @@ static __exception int regvm_for_of_start(JSContext *ctx, JSValue *regs_sp,
 {
 #if QJS_DRC
     JSValue obj, method;
+    /* a primitive string iterated by the original string iterator: a cursor over the string */
+    if (!is_async && JS_VALUE_GET_TAG(regs_sp[-1]) == JS_TAG_STRING && js_string_iteration_pristine(ctx)) {
+        obj = js_dup(regs_sp[-1]);
+        regs_sp[-1] = obj;
+        REG_ADOPT(ctx->rt, obj);
+        regs_sp[0] = JS_MKVAL(JS_TAG_CATCH_OFFSET, 0);
+        return 0;
+    }
     /* a pristine Array with no `return` anywhere on its iterator chain: a cursor, no iterator object */
     if (!is_async && JS_VALUE_GET_TAG(regs_sp[-1]) == JS_TAG_OBJECT &&
         JS_VALUE_GET_OBJ(regs_sp[-1])->class_id == JS_CLASS_ARRAY &&
@@ -28578,8 +28643,25 @@ static __exception int regvm_for_of_next(JSContext *ctx, JSValue *regs_sp,
         if (likely(JS_VALUE_GET_TAG(nx) == JS_TAG_CATCH_OFFSET)) {
             /* the array cursor: the index is the control entry's */
             JSRegCtl *e = regvm_ctl_top_iter(ctl, nctl);
-            JSObject *ap = JS_VALUE_GET_OBJ(regs_sp[offset]);
+            JSObject *ap;
             uint32_t idx = e->pc, len;
+
+            if (JS_VALUE_GET_TAG(regs_sp[offset]) == JS_TAG_STRING) {
+                /* the string cursor: the next code point, as the string iterator reads it */
+                JSString *sp = JS_VALUE_GET_STRING(regs_sp[offset]);
+
+                if (idx < sp->len) {
+                    uint32_t start = idx, c;
+                    int pos = (int)idx;
+
+                    c = string_getc(sp, &pos);
+                    e->pc = (uint32_t)pos;
+                    value = c <= 0xffff ? js_new_string_char(ctx, c) : js_new_string16_len(ctx, str16(sp) + start, 2);
+                    done = JS_IsException(value) ? -1 : 0;
+                }
+                goto stepped;
+            }
+            ap = JS_VALUE_GET_OBJ(regs_sp[offset]);
 
             if (likely(ap->fast_array && !ap->holey && idx < ap->u.array.count)) {
 #if QJS_PACKED_ARRAYS
