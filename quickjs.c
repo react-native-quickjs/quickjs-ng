@@ -78102,6 +78102,28 @@ QJS_AOT_STUB int qjs_aot_check_brand_hit(JSContext *ctx, JSValue obj, JSValue fu
    and the prototype chain of plain objects, as qjs_aot_get_elem_str. A name no link has
    (`config.key` when the object has no key) reads undefined. 1 with a borrowed value, 0
    when a link is not a plain object or the name is an accessor. Runs no JavaScript. */
+/* `recv.atom = v` where the receiver is a plain object that has `atom` as its own writable data property: the store the generic path
+   makes for that case, without the site bookkeeping. 1 when stored, 0 for any other case (nothing changed). The value is borrowed. */
+QJS_AOT_STUB int qjs_aot_put_own_plain(JSContext *ctx, JSValue recv, uint32_t atom, JSValue v)
+{
+    JSObject *p;
+    JSShapeProperty *prs;
+    JSProperty *pr;
+
+    if (JS_VALUE_GET_TAG(recv) != JS_TAG_OBJECT)
+        return 0;
+    p = JS_VALUE_GET_OBJ(recv);
+    if (p->class_id != JS_CLASS_OBJECT || p->is_exotic || p->is_prototype)
+        return 0;
+    prs = find_own_property(&pr, p, (JSAtom)atom);
+    if (prs == NULL || (prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) != JS_PROP_WRITABLE)
+        return 0;
+    v = js_dup(v);
+    js_aot_content_store(ctx->rt, p, (uint32_t)(pr - p->prop), v);
+    set_value(ctx, &pr->u.value, v);
+    return 1;
+}
+
 /* `key in obj` for a plain object: an own or inherited property of the name (an integer, or a string that is an atom's own
    string), through links that are all plain objects. 1 with *res set, 0 when the case is not this one (another receiver or key, an
    exotic link). Runs no JavaScript, does not allocate. */

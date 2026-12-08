@@ -685,6 +685,7 @@ QJS_AOT_STUB int qjs_aot_put_elem_gen(JSContext *ctx, JSValue obj, JSValue key, 
 /* A named read on a plain object along a chain of plain objects, undefined for a name no
    link has: 1 with a borrowed value, 0 when not this case. Runs no JavaScript. */
 QJS_AOT_STUB int qjs_aot_get_atom_plain(JSValue obj, uint32_t atom, JSValue *out);
+QJS_AOT_STUB int qjs_aot_put_own_plain(JSContext *ctx, JSValue recv, uint32_t atom, JSValue v);
 QJS_AOT_STUB int qjs_aot_in_plain(JSContext *ctx, JSValue obj, JSValue key, int *res);
 
 /* typeof of an object: 0 "undefined" (HTMLDDA), 1 "object", 2 "function". Runs no JavaScript. */
