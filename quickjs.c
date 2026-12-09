@@ -81609,6 +81609,7 @@ static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val, int argc
 static JSValue js_array_lastIndexOf(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 static JSValue js_object_hasOwnProperty(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 static inline int js_has_own_atom_key(JSContext *ctx, JSValueConst obj, JSValueConst key);
+static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
 static JSValue js_object_keys(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int kind);
 static JSValue js_object_getPrototypeOf(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
 static JSValue js_string_constructor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv);
@@ -82115,6 +82116,26 @@ int qjs_aot_call_c(JSContext *ctx, int site, int cproto, int na, JSValue callee,
         if (JS_IsException(rv))
             return -1;
         *out = rv;
+        return 1;
+    }
+    if (p->u.cfunc.cproto == JS_CFUNC_iterator_next && p->u.cfunc.c_function.iterator_next == js_map_iterator_next &&
+        p->u.cfunc.realm == ctx && JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_OBJ(this_obj)->class_id == JS_CLASS_MAP_ITERATOR + p->u.cfunc.magic) {
+        /* `it.next()` of a Map or Set iterator: the next record and its result object, with no native frame. A matching receiver
+           cannot throw, and the step runs no JavaScript: it only moves along the records and may drop the last reference to the
+           map, whose release no collection starts while aot_gc_hold is held. */
+        JSValue v;
+        int done;
+
+        rt->aot_gc_hold++;
+        v = js_map_iterator_next(ctx, this_obj, na, argv, &done, p->u.cfunc.magic);
+        rt->aot_gc_hold--;
+        if (JS_IsException(v))
+            return -1;
+        v = js_create_iterator_result(ctx, v, done);
+        if (JS_IsException(v))
+            return -1;
+        *out = v;
         return 1;
     }
     if (p->u.cfunc.cproto == JS_CFUNC_constructor_or_func ||
