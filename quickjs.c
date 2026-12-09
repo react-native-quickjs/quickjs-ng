@@ -29107,8 +29107,9 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
             if (new_count >= pos) {
                 if (js_array_ensure_generic(ctx, dst) < 0)
                     return -1;
+                /* an array with no storage yet (`[...a, ...b]` starts from `[]`) takes room for a few more appends at once */
                 if (new_count > dst->u.array.u1.size &&
-                    expand_fast_array(ctx, dst, new_count))
+                    expand_fast_array(ctx, dst, dst->u.array.u1.size == 0 ? max_uint32(new_count, 8) : new_count))
                     return -1;
                 for (k = 0; k < src_count; k++)
                     JS_ARR_VALS(dst)[pos + k] = js_arr_elem_dup(src, k);
