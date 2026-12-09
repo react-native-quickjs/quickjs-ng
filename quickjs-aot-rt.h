@@ -274,6 +274,7 @@ typedef struct JSAotGenLayout {
     uint32_t off_rt_atom_free_epoch;
     /* The context's shape of `{}` (no property, Object.prototype), which an inline `{}` takes. */
     uint32_t off_ctx_object_shape;
+    uint32_t off_fnbc_cpool;
 } JSAotGenLayout;
 
 /* The function pointer of Array Iterator's `next`, which a C function object holds when it is

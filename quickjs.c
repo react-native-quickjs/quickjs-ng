@@ -72671,6 +72671,7 @@ void js_aot_gen_layout(JSAotGenLayout *out)
     out->off_shape_ysite = (uint32_t)offsetof(JSShape, y_site);
     out->class_proxy = JS_CLASS_PROXY;
     out->off_ctx_object_shape = (uint32_t)offsetof(JSContext, object_shape);
+    out->off_fnbc_cpool = (uint32_t)offsetof(JSFunctionBytecode, cpool);
     out->off_ctx_interrupt_counter =
         (uint32_t)offsetof(JSContext, interrupt_counter);
     out->off_ctx_rt = (uint32_t)offsetof(JSContext, rt);
