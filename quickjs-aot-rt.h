@@ -637,6 +637,10 @@ QJS_AOT_STUB int qjs_aot_cursor_next(JSRegRun *f, JSValue arr, JSValue *out);
 /* The start and the close of a for-of or a destructuring over a pristine Array or string cursor, without the frame or the step: 1 when taken (see
    quickjs.c), 0 when the instruction's handler must run. */
 QJS_AOT_STUB int qjs_aot_iter_start_fast(JSContext *ctx, JSRegRun *f, JSValue it, JSValue *out);
+/* An array destructuring run without a control record over a pristine Array, and the record an exit inside the run rebuilds (see
+   quickjs.c). */
+QJS_AOT_STUB int qjs_aot_arr_run_ok(JSContext *ctx, JSRegRun *f, JSValue it);
+QJS_AOT_STUB void qjs_aot_iter_run_materialize(JSContext *ctx, JSRegRun *f, JSValue arr, uint32_t idx);
 QJS_AOT_STUB int qjs_aot_iter_close_fast(JSContext *ctx, JSRegRun *f);
 QJS_AOT_STUB uint8_t *qjs_aot_iter_next(uint8_t *ip, JSValue *fr, JSRegRun *f,
                                         JSContext *ctx);

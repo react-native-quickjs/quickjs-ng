@@ -75831,6 +75831,46 @@ QJS_AOT_STUB int qjs_aot_iter_start_fast(JSContext *ctx, JSRegRun *f, JSValue it
 #endif
 }
 
+/* An array destructuring the compiled code runs without a control record: the iterable is a plain dense Array with the original
+   iteration methods and no `return` on the iterator chain, and the frame has room for the record an exit inside the run must rebuild
+   (qjs_aot_iter_run_materialize). The elements are then read in place, as the cursor reads them. */
+QJS_AOT_STUB int qjs_aot_arr_run_ok(JSContext *ctx, JSRegRun *f, JSValue it)
+{
+#if QJS_DRC
+    JSObject *p;
+
+    if (JS_VALUE_GET_TAG(it) != JS_TAG_OBJECT || unlikely(f->nctl >= f->b->regvm_ctl_count))
+        return 0;
+    p = JS_VALUE_GET_OBJ(it);
+    if (p->class_id != JS_CLASS_ARRAY || !p->fast_array || p->holey
+#if QJS_PACKED_ARRAYS
+        || !JS_ARR_GENERIC(p)
+#endif
+        )
+        return 0;
+    return js_array_iteration_pristine(ctx, p) && !js_array_iter_return_possible(ctx);
+#else
+    return 0;
+#endif
+}
+
+/* An exit from inside such a run: the control record the interpreter's iter_start would have pushed, with the cursor at `idx`, so the
+   generic body resumes with the state the step handlers leave. */
+QJS_AOT_STUB void qjs_aot_iter_run_materialize(JSContext *ctx, JSRegRun *f, JSValue arr, uint32_t idx)
+{
+#if QJS_DRC
+    (void)ctx;
+    f->ctl[f->nctl].kind = REG_CTL_ITER;
+    f->ctl[f->nctl].reg = -1;
+    f->ctl[f->nctl].pc = idx;
+    f->ctl[f->nctl].iter = js_dup(arr);
+    f->ctl[f->nctl].next = JS_MKVAL(JS_TAG_CATCH_OFFSET, 0);
+    f->nctl++;
+#else
+    (void)ctx; (void)f; (void)arr; (void)idx;
+#endif
+}
+
 /* The close of the innermost for-of when it is on top of the control stack, holds a cursor, and has no `return` to call (the handler's own answer
    in that case is to pop the entry): 1 when popped, 0 when the handler must run. */
 QJS_AOT_STUB int qjs_aot_iter_close_fast(JSContext *ctx, JSRegRun *f)
