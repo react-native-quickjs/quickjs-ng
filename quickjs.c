@@ -29019,22 +29019,20 @@ static inline JSProperty *js_own_data_hinted(JSObject *o, JSAtom atom, uint32_t 
     return pr;
 }
 
-static bool js_array_iteration_pristine(JSContext *ctx, JSObject *arr)
+static bool js_array_iter_protos_pristine_walk(JSContext *ctx)
 {
     JSObject *ap, *ip, *f;
     JSProperty *pr;
 
     ap = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]);
-    if (arr->shape->proto != ap || arr->shape->prop_count != 1 ||
-        arr->holey ||
-        JS_VALUE_GET_TAG(arr->prop[0].u.value) != JS_TAG_INT ||
-        (uint32_t)JS_VALUE_GET_INT(arr->prop[0].u.value) != arr->u.array.count)
-        return false;
+    ip = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY_ITERATOR]);
+    /* a later write to either moves aot_pic_epoch, which the cached answer is kept under */
+    js_aot_mark_prototype(ctx->rt, ap);
+    js_aot_mark_prototype(ctx->rt, ip);
     pr = js_own_data_hinted(ap, JS_ATOM_Symbol_iterator, &ctx->iter_slot_hint[0]);
     if (!pr || JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT ||
         JS_VALUE_GET_PTR(pr->u.value) != JS_VALUE_GET_PTR(ctx->array_proto_values))
         return false;
-    ip = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY_ITERATOR]);
     pr = js_own_data_hinted(ip, JS_ATOM_next, &ctx->iter_slot_hint[1]);
     if (!pr || JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT)
         return false;
@@ -29042,6 +29040,42 @@ static bool js_array_iteration_pristine(JSContext *ctx, JSObject *arr)
     return f->class_id == JS_CLASS_C_FUNCTION &&
            f->u.cfunc.cproto == JS_CFUNC_iterator_next &&
            f->u.cfunc.c_function.iterator_next == js_array_iterator_next;
+}
+
+/* Whether Array.prototype[Symbol.iterator] is the original values() and %ArrayIteratorPrototype%.next the original next(). The
+   register VM keeps the walk's answer for the context while aot_pic_epoch has not moved: there every write to a prototype's
+   property, every add or delete on one and every prototype link change moves it. The stack VM's field-store cache overwrites a
+   prototype's data property without moving it, so that build walks every time. */
+static bool js_array_iter_protos_pristine(JSContext *ctx)
+{
+#if QJS_REGVM
+    static JSContext *c_ctx;
+    static uint32_t c_epoch;
+    static bool c_ans;
+    uint32_t ep = ctx->rt->aot_pic_epoch;
+
+    if (likely(c_ctx == ctx && c_epoch == ep))
+        return c_ans;
+    c_ans = js_array_iter_protos_pristine_walk(ctx);
+    c_ctx = ctx;
+    c_epoch = ctx->rt->aot_pic_epoch;
+    return c_ans;
+#else
+    return js_array_iter_protos_pristine_walk(ctx);
+#endif
+}
+
+static bool js_array_iteration_pristine(JSContext *ctx, JSObject *arr)
+{
+    JSObject *ap;
+
+    ap = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]);
+    if (arr->shape->proto != ap || arr->shape->prop_count != 1 ||
+        arr->holey ||
+        JS_VALUE_GET_TAG(arr->prop[0].u.value) != JS_TAG_INT ||
+        (uint32_t)JS_VALUE_GET_INT(arr->prop[0].u.value) != arr->u.array.count)
+        return false;
+    return js_array_iter_protos_pristine(ctx);
 }
 
 static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
