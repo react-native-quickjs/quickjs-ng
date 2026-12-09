@@ -1972,10 +1972,10 @@ typedef struct JSAotProfSite {
 } JSAotProfSite;
 
 typedef struct JSAotProfCallee {
-    uint8_t kind;          /* 1 = bytecode, 2 = C function, 3 = other */
-    uint8_t digest[16];    /* kind 1: the callee's own aot digest */
+    uint8_t kind;          /* 1 = bytecode, 2 = C function, 3 = other, 4 = `X.call` of bytecode X, 5 = `X.apply` of bytecode X */
+    uint8_t digest[16];    /* kind 1, 4, 5: the callee's own aot digest */
     void *cfn;             /* kind 2: c_function.generic */
-    int16_t magic;         /* kind 2 */
+    int16_t magic;         /* kind 2; kind 5: the length of every array applied, -1 when it varied or was not a packed array */
     uint8_t cproto;        /* kind 2 */
     uint32_t hits;
 } JSAotProfCallee;
@@ -2328,8 +2328,11 @@ static inline void js_aot_prof_store_packed(JSFunctionBytecode *b, JSObject *o)
 }
 static void js_aot_prof_call(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc,
                              JSValue fn, int argc);
+static int js_aot_prof_arglist_len(JSValueConst a);
+/* the argument count of a call that applies array `a`: its length, or 255 (no fixed count) */
+#define js_aot_prof_arglist_len_or(a_) (js_aot_prof_arglist_len(a_) < 0 ? 255 : js_aot_prof_arglist_len(a_))
 static void js_aot_prof_call_this(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc,
-                                  JSValue fn, JSValue thisv, int argc);
+                                  JSValue fn, JSValue thisv, int argc, const JSValue *argv);
 static void js_aot_prof_call_result(JSFunctionBytecode *b, uint8_t *rip,
                                     JSValue v);
 #if QJS_REGVM_THREAD
@@ -2378,10 +2381,10 @@ void js_aot_prof_sample(JSRuntime *rt, JSFunctionBytecode *b, int pc);
 #define AOT_PROF_CALL(c_, b_, pc_, fn_, na_) \
         do { if (unlikely(AOT_PROF_ON(b_))) \
                  js_aot_prof_call((c_), (b_), (pc_), (fn_), (na_)); } while (0)
-/* A method call: also records what `f.call(...)` is applied to, see js_aot_prof_call_this. */
-#define AOT_PROF_CALLM(c_, b_, pc_, fn_, this_, na_) \
+/* A method call: also records what `f.call(...)` and `f.apply(...)` are applied to, see js_aot_prof_call_this. */
+#define AOT_PROF_CALLM(c_, b_, pc_, fn_, this_, na_, argv_) \
         do { if (unlikely(AOT_PROF_ON(b_))) \
-                 js_aot_prof_call_this((c_), (b_), (pc_), (fn_), (this_), (na_)); } while (0)
+                 js_aot_prof_call_this((c_), (b_), (pc_), (fn_), (this_), (na_), (argv_)); } while (0)
 /* A bytecode callee returned `v_` into frame `c_` (a regvm frame) resuming at
    `rip_`: record it against the call site that ends there. */
 #define AOT_PROF_CALL_RESULT(c_, rip_, v_) \
@@ -2426,7 +2429,7 @@ void js_aot_prof_sample(JSRuntime *rt, JSFunctionBytecode *b, int pc);
 #define AOT_STORE_ADD 1
 #define AOT_STORE_OTHER 2
 #define AOT_PROF_CALL(c_, b_, pc_, fn_, na_) ((void)0)
-#define AOT_PROF_CALLM(c_, b_, pc_, fn_, this_, na_) ((void)0)
+#define AOT_PROF_CALLM(c_, b_, pc_, fn_, this_, na_, argv_) ((void)0)
 #define AOT_PROF_CALL_RESULT(c_, rip_, v_) ((void)0)
 #define AOT_PROF_TICK(f_, ip_)      ((void)0)
 #define AOT_PROF_EDGE(f_, ip_, off_) ((void)0)
@@ -35883,7 +35886,7 @@ static uint8_t *REGVM_CC regvm_t_call_method(REGVM_ARGS)
     int c = T_REG(3);
     JSValue cf = FR(c);
 
-    AOT_PROF_CALLM(ctx, f->b, (uint32_t)(ip - f->b->regvm_code) + 10, cf, FR(T_REG(5)), T_U8(9));
+    AOT_PROF_CALLM(ctx, f->b, (uint32_t)(ip - f->b->regvm_code) + 10, cf, FR(T_REG(5)), T_U8(9), FRP(T_REG(7)));
     /* Pure classify-and-jump; the lazy materialize is in
        `regvm_t_call_method_lazy`. */
     if (likely(JS_VALUE_GET_TAG(cf) == JS_TAG_OBJECT)) {
@@ -37714,6 +37717,9 @@ static uint8_t *REGVM_CC regvm_t_apply(REGVM_ARGS)
     JSValue ret_val;
 
     REGVM_CAPTURE_IP();
+    /* a spread call's callee and argument count, recorded like a call's */
+    if (magic == 0)
+        AOT_PROF_CALL(ctx, f->b, (uint32_t)(ip - f->b->regvm_code) + 7, sp[-3], js_aot_prof_arglist_len_or(sp[-1]));
 #if QJS_REGVM_RECORD
     if (likely(magic == 0 && JS_VALUE_GET_TAG(sp[-3]) == JS_TAG_OBJECT &&
                JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_OBJECT)) {
@@ -44268,6 +44274,8 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 int magic = RD_U16();
                 /* sp[-3] function, sp[-2] this, sp[-1] array, all borrowed */
                 JSValue *sp = &regs[w + 3];
+                if (magic == 0)
+                    AOT_PROF_CALL(ctx, b, (uint32_t)(rpc - b->regvm_code), sp[-3], js_aot_prof_arglist_len_or(sp[-1]));
                 ret_val = js_function_apply(ctx, sp[-3], 2, &sp[-2], magic);
                 if (JS_IsException(ret_val))
                     goto exception;
@@ -45069,7 +45077,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 int na = RD_U8();
                 /* `oargv`: `argv` is the activation's own argument vector. */
                 JSValue *oargv = &regs[ab];
-                AOT_PROF_CALLM(ctx, b, (uint32_t)(rpc - b->regvm_code), regs[c], regs[r], na);
+                AOT_PROF_CALLM(ctx, b, (uint32_t)(rpc - b->regvm_code), regs[c], regs[r], na, oargv);
 #ifdef QJS_REGVM_COUNT
                 js_regvm_argmoves += (uint64_t)na;
 #endif
@@ -73877,12 +73885,58 @@ static void js_aot_prof_call(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc,
         ce->hits++;
 }
 
+/* The length of a packed array whose elements are an argument list as they stand (`apply` and a spread read them in order, nothing
+   else), or -1. */
+static int js_aot_prof_arglist_len(JSValueConst a)
+{
+    JSObject *p;
+
+    if (JS_VALUE_GET_TAG(a) != JS_TAG_OBJECT)
+        return -1;
+    p = JS_VALUE_GET_OBJ(a);
+    if (p->class_id != JS_CLASS_ARRAY || !p->fast_array || p->holey || !JS_ARR_GENERIC(p) ||
+        JS_VALUE_GET_TAG(p->prop[0].u.value) != JS_TAG_INT ||
+        (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) != p->u.array.count || p->u.array.count > 255)
+        return -1;
+    return (int)p->u.array.count;
+}
+
 /* A call_method site whose callee is Function.prototype.call applied to a bytecode function X (`X.call(thisArg, ...)`): X is recorded as a
-   callee of kind 4, beside the builtin itself (kind 2), so the compiled caller can call X directly. */
+   callee of kind 4, beside the builtin itself (kind 2), so the compiled caller can call X directly. `X.apply(thisArg, array)` records X
+   as a callee of kind 5 with the array's length, while every array applied there was a packed array of that length. */
 static void js_aot_prof_call_this(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc,
-                                  JSValue fn, JSValue thisv, int argc)
+                                  JSValue fn, JSValue thisv, int argc, const JSValue *argv)
 {
     js_aot_prof_call(ctx, b, pc, fn, argc);
+    if (argc == 2 && JS_VALUE_GET_TAG(fn) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(thisv) == JS_TAG_OBJECT) {
+        JSObject *o = JS_VALUE_GET_OBJ(fn), *x = JS_VALUE_GET_OBJ(thisv);
+        if (o->class_id == JS_CLASS_C_FUNCTION && o->u.cfunc.c_function.generic_magic == js_function_apply &&
+            o->u.cfunc.magic == 0 && x->class_id == JS_CLASS_BYTECODE_FUNCTION) {
+            JSAotProfFunc *pf = js_aot_prof_ensure(ctx->rt, b);
+            JSAotProfCall *c = pf ? aot_call_slot(ctx->rt, pf, pc) : NULL;
+            uint8_t digest[16];
+            int i, len = js_aot_prof_arglist_len(argv[1]);
+            if (!c)
+                return;
+            js_aot_digest(x->u.func.function_bytecode, digest);
+            for (i = 0; i < c->ncallee; i++)
+                if (c->callee[i].kind == 5 && memcmp(c->callee[i].digest, digest, 16) == 0)
+                    break;
+            if (i == c->ncallee && c->ncallee < 4) {
+                memset(&c->callee[i], 0, sizeof(c->callee[i]));
+                c->callee[i].kind = 5;
+                memcpy(c->callee[i].digest, digest, 16);
+                c->callee[i].magic = (int16_t)len;
+                c->ncallee++;
+            }
+            if (i < c->ncallee) {
+                if (c->callee[i].magic != len)
+                    c->callee[i].magic = -1;
+                c->callee[i].hits++;
+            }
+        }
+        return;
+    }
     if (JS_VALUE_GET_TAG(fn) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(thisv) == JS_TAG_OBJECT) {
         JSObject *o = JS_VALUE_GET_OBJ(fn), *x = JS_VALUE_GET_OBJ(thisv);
         if (o->class_id == JS_CLASS_C_FUNCTION && o->u.cfunc.c_function.generic == js_function_call &&
@@ -74563,6 +74617,10 @@ static void aot_dump_one(FILE *f, JSRuntime *rt, JSFunctionBytecode *b)
                 char cd[33];
                 aot_digest_hex(ce->digest, cd);
                 fprintf(f, "callee=thru:%s", cd);
+            } else if (ce->kind == 5) {
+                char cd[33];
+                aot_digest_hex(ce->digest, cd);
+                fprintf(f, "callee=apply:%s:len=%d", cd, (int)ce->magic);
             } else {
                 fprintf(f, "callee=other");
             }
@@ -79036,6 +79094,57 @@ static int qjs_aot_apply_list(JSContext *ctx, JSValue fn, JSValue this_val, JSVa
     *ret = JS_Call(ctx, fn, this_val, na, vc(args));
     for (i = 0; i < na; i++)
         JS_FreeValue(ctx, args[i]);
+    return 1;
+}
+
+/* A packed array of exactly n elements, read as an argument list (the elements in order, nothing else). */
+static inline bool qjs_aot_arglist_ok(JSObject *p, int n)
+{
+    return p->class_id == JS_CLASS_ARRAY && p->fast_array && !p->holey && JS_ARR_GENERIC(p) &&
+           JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT &&
+           (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) == p->u.array.count && (int)p->u.array.count == n;
+}
+
+int qjs_aot_apply_fill(JSContext *ctx, JSValue arr, JSValue *out, int n)
+{
+    JSObject *p;
+    int i;
+
+    (void)ctx;
+    if (JS_VALUE_GET_TAG(arr) != JS_TAG_OBJECT)
+        return 0;
+    p = JS_VALUE_GET_OBJ(arr);
+    if (!qjs_aot_arglist_ok(p, n))
+        return 0;
+    for (i = 0; i < n; i++)
+        out[i] = js_dup(JS_ARR_VALS(p)[i]);
+    return 1;
+}
+
+int qjs_aot_spread_fill(JSContext *ctx, const JSValue *v, int np, int ns, JSValue *out, int n)
+{
+    int i, j, k, tot = np;
+
+    for (i = 0; i < ns; i++) {
+        JSObject *p;
+
+        if (JS_VALUE_GET_TAG(v[2 + np + i]) != JS_TAG_OBJECT)
+            return 0;
+        p = JS_VALUE_GET_OBJ(v[2 + np + i]);
+        if (!qjs_aot_arglist_ok(p, (int)p->u.array.count) || !js_array_iteration_pristine(ctx, p))
+            return 0;
+        tot += (int)p->u.array.count;
+    }
+    if (tot != n)
+        return 0;
+    for (k = 0; k < np; k++)
+        out[k] = js_dup(v[2 + k]);
+    for (i = 0; i < ns; i++) {
+        JSObject *p = JS_VALUE_GET_OBJ(v[2 + np + i]);
+
+        for (j = 0; j < (int)p->u.array.count; j++)
+            out[k++] = js_dup(JS_ARR_VALS(p)[j]);
+    }
     return 1;
 }
 

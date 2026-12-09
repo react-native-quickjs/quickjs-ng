@@ -828,6 +828,12 @@ int qjs_aot_apply_arguments(JSContext *ctx, JSRegRun *f, JSValue *window, JSValu
 int qjs_aot_apply(JSContext *ctx, JSValue *window, int magic, JSValue *out);
 int qjs_aot_append(JSContext *ctx, JSValue *window);
 int qjs_aot_spread_call(JSContext *ctx, const JSValue *v, int np, int ns, JSValue *out);
+/* The argument list of `fn(...prefix, ...a, ...b)` (v: fn, this, np prefix values, ns iterables) when every iterable is a pristine packed
+   array and the list is n long: out[0..n) takes it (each value owned), 1. Else 0 and nothing is taken. */
+int qjs_aot_spread_fill(JSContext *ctx, const JSValue *v, int np, int ns, JSValue *out, int n);
+/* The argument list `fn.apply(thisArg, arr)` reads, when arr is a packed array of length n: out[0..n) takes its elements (owned), 1.
+   Else 0 and nothing is taken. */
+int qjs_aot_apply_fill(JSContext *ctx, JSValue arr, JSValue *out, int n);
 
 /* Mirror the int/float fast path of REGVM_CMP_BRANCH. Return 1 when the
    comparison is decided (*take), 0 when it needs the generic slow path. */
