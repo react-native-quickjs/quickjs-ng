@@ -12523,7 +12523,7 @@ static void js_bound_function_finalizer(JSRuntime *rt, JSValueConst val)
     for(i = 0; i < bf->argc; i++) {
         JS_FreeValueRT(rt, bf->argv[i]);
     }
-    js_free_rt(rt, bf);
+    /* the JSBoundFunction lives in the object's own block (js_function_bind) */
 }
 
 static void js_bound_function_mark(JSRuntime *rt, JSValueConst val,
@@ -102648,6 +102648,7 @@ static JSValue js_function_bind(JSContext *ctx, JSValueConst this_val,
     JSValue func_obj, name1, len_val;
     JSObject *p;
     int arg_count, i, ret, bound_shaped = 0;
+    uint32_t bf_words;
 
     if (check_function(ctx, this_val))
         return JS_EXCEPTION;
@@ -102658,6 +102659,8 @@ static JSValue js_function_bind(JSContext *ctx, JSValueConst this_val,
         return JS_EXCEPTION;
     
     arg_count = max_int(0, argc - 1);
+    /* the JSBoundFunction lives in the object's own block, after its inline properties (js_bound_function_finalizer frees no block) */
+    bf_words = (uint32_t)((sizeof(JSBoundFunction) + arg_count * sizeof(JSValue) + sizeof(JSValue) - 1) / sizeof(JSValue));
     func_obj = JS_UNDEFINED;
     /* The cached shape applies when the target owns `length` (an int) and `name` (the string whose "bound " form is cached) as data
        properties: the reads the generic path makes then find exactly those values and run no code. */
@@ -102679,14 +102682,18 @@ static JSValue js_function_bind(JSContext *ctx, JSValueConst this_val,
 
             props[0].u.value = js_int32(len1 <= arg_count ? 0 : len1 - arg_count);
             props[1].u.value = js_dup(ctx->bind_name_val);
-            func_obj = JS_NewObjectFromShape(ctx, js_dup_shape(ctx->bind_shape),
-                                             JS_CLASS_BOUND_FUNCTION, props);
+            func_obj = JS_NewObjectFromShapeCapExtra(ctx, js_dup_shape(ctx->bind_shape),
+                                                     JS_CLASS_BOUND_FUNCTION, props, 0, bf_words);
             bound_shaped = 1;
         }
     }
-    if (!bound_shaped)
-        func_obj = JS_NewObjectProtoClass(ctx, prototype,
-                                          JS_CLASS_BOUND_FUNCTION);
+    if (!bound_shaped) {
+        JSObject *proto = object_or_null(prototype);
+        JSShape *sh = find_hashed_shape_proto(ctx->rt, proto);
+        sh = sh ? js_dup_shape(sh) : js_new_shape(ctx, proto);
+        func_obj = sh ? JS_NewObjectFromShapeCapExtra(ctx, sh, JS_CLASS_BOUND_FUNCTION, NULL, 0, bf_words)
+                      : JS_EXCEPTION;
+    }
 
     JS_FreeValue(ctx, prototype);
 
@@ -102694,9 +102701,8 @@ static JSValue js_function_bind(JSContext *ctx, JSValueConst this_val,
         return JS_EXCEPTION;
     p = JS_VALUE_GET_OBJ(func_obj);
     p->is_constructor = JS_IsConstructor(ctx, this_val);
-    bf = js_malloc(ctx, sizeof(*bf) + arg_count * sizeof(JSValue));
-    if (!bf)
-        goto exception;
+    bf = (JSBoundFunction *)((JSProperty *)((uint8_t *)p + js_object_body_size(JS_CLASS_BOUND_FUNCTION)) +
+                             p->prop_inline_cap);
     bf->func_obj = js_dup(this_val);
     bf->this_val = js_dup(argv[0]);
     bf->argc = arg_count;
