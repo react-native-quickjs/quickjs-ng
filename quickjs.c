@@ -12988,6 +12988,7 @@ static inline bool js_drc_park_array_class(JSObject *p)
 {
     switch (p->class_id) {
     case JS_CLASS_BYTECODE_FUNCTION:
+    case JS_CLASS_BOUND_FUNCTION:
     case JS_CLASS_ARRAY:
     case JS_CLASS_PROMISE:
     case JS_CLASS_PROMISE_RESOLVE_FUNCTION:
