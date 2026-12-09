@@ -79218,6 +79218,66 @@ slow:
     return 1;
 }
 
+/* `[...prefix, ...src1, ...src2]` (v: two unused slots, np prefix values, ns iterables; all borrowed), what the bytecode builds with an empty array
+   and an append per iterable, for compiled code that skipped them: when every iterable is a pristine packed Array and the list is at most
+   JS_YARR_MAX long, the array is made at its final size in one allocation; otherwise as the bytecode makes it. Returns 1 with the (owned) array
+   in *out and its length in win[1], the append's index register, or -1 with the exception pending. */
+int qjs_aot_spread_array(JSContext *ctx, const JSValue *v, int np, int ns, JSValue *win, JSValue *out)
+{
+    JSValue tmp[JS_YARR_MAX], arr;
+    int i, j, n = np;
+
+    for (i = 0; i < ns; i++) {
+        JSObject *sp;
+
+        if (JS_VALUE_GET_TAG(v[2 + np + i]) != JS_TAG_OBJECT)
+            goto slow;
+        sp = JS_VALUE_GET_OBJ(v[2 + np + i]);
+        if (sp->class_id != JS_CLASS_ARRAY || !sp->fast_array || sp->holey || !js_array_iteration_pristine(ctx, sp))
+            goto slow;
+        n += (int)sp->u.array.count;
+        if (n > JS_YARR_MAX)
+            goto slow;
+    }
+    for (i = 0; i < np; i++)
+        tmp[i] = js_dup(v[2 + i]);
+    n = np;
+    for (i = 0; i < ns; i++) {
+        JSObject *sp = JS_VALUE_GET_OBJ(v[2 + np + i]);
+
+        for (j = 0; j < (int)sp->u.array.count; j++)
+            tmp[n++] = js_arr_elem_dup(sp, (uint32_t)j);
+    }
+    arr = regvm_array_from_regs(ctx, tmp, n);
+    for (i = 0; i < n; i++)
+        JS_FreeValue(ctx, tmp[i]);
+    if (JS_IsException(arr))
+        return -1;
+    *out = arr;
+    win[1] = js_int32(n);
+    return 1;
+slow:
+    arr = regvm_array_from_regs(ctx, &v[2], np);
+    if (JS_IsException(arr))
+        return -1;
+    {
+        JSValue w[3];
+
+        w[0] = arr;
+        w[1] = js_int32(np);
+        for (i = 0; i < ns; i++) {
+            w[2] = v[2 + np + i];
+            if (js_append_enumerate(ctx, w + 3)) {
+                JS_FreeValue(ctx, arr);
+                return -1;
+            }
+        }
+        win[1] = w[1];
+    }
+    *out = arr;
+    return 1;
+}
+
 /* The `append` op (window: array being built, next index, iterable) of a compiled body: the index in the window is the new one. Returns 2 (the frame
    holds the result registers) or -1 with the exception pending. */
 int qjs_aot_append(JSContext *ctx, JSValue *window)

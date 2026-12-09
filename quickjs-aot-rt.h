@@ -828,6 +828,7 @@ int qjs_aot_apply_arguments(JSContext *ctx, JSRegRun *f, JSValue *window, JSValu
 int qjs_aot_apply(JSContext *ctx, JSValue *window, int magic, JSValue *out);
 int qjs_aot_append(JSContext *ctx, JSValue *window);
 int qjs_aot_spread_call(JSContext *ctx, const JSValue *v, int np, int ns, JSValue *out);
+int qjs_aot_spread_array(JSContext *ctx, const JSValue *v, int np, int ns, JSValue *win, JSValue *out);
 /* The argument list of `fn(...prefix, ...a, ...b)` (v: fn, this, np prefix values, ns iterables) when every iterable is a pristine packed
    array and the list is n long: out[0..n) takes it (each value owned), 1. Else 0 and nothing is taken. */
 int qjs_aot_spread_fill(JSContext *ctx, const JSValue *v, int np, int ns, JSValue *out, int n);
