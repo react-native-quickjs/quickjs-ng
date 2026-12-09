@@ -105639,6 +105639,12 @@ static JSValue js_create_array(JSContext *ctx, int len, JSValueConst *tab)
     JSObject *p;
     int i;
 
+#if QJS_REGVM
+    /* a short list (a rest parameter, a spread's arguments): the array literal's form, its elements stored in the object's own
+       block, one allocation */
+    if (len > 0 && len <= JS_ARRAY_INLINE_MAX)
+        return regvm_array_from_regs_old(ctx, tab, len);
+#endif
     obj = JS_NewArray(ctx);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
