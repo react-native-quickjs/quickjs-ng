@@ -79105,11 +79105,32 @@ int qjs_aot_append(JSContext *ctx, JSValue *window)
     return 2;
 }
 
-/* The `apply` op (window: fn, this, array) of a compiled body. Returns 1 with the result in *out, or -1 with the exception pending. */
+/* The `apply` op (window: fn, this, array) of a compiled body. Returns 1 with the result in *out, or -1 with the exception pending.
+   QJS_AOT_APPLY_DESTR_READS on a binding pattern's destructure (window: source, undefined, n) says the generator proved the result is
+   only read at the indices below n, with no JavaScript running between the reads: then a plain dense Array with at least n elements,
+   the original iteration methods and no `return` on the iterator chain is its own result (the first n values the iterator yields, with
+   no close to run), and no array is built. */
 int qjs_aot_apply(JSContext *ctx, JSValue *window, int magic, JSValue *out)
 {
     JSValue ret;
 
+    if (magic & QJS_AOT_APPLY_DESTR_READS) {
+        magic &= ~QJS_AOT_APPLY_DESTR_READS;
+#if QJS_DRC
+        if (JS_VALUE_GET_TAG(window[0]) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(window[2]) == JS_TAG_INT) {
+            JSObject *p = JS_VALUE_GET_OBJ(window[0]);
+            if (p->class_id == JS_CLASS_ARRAY && p->fast_array && !p->holey &&
+#if QJS_PACKED_ARRAYS
+                JS_ARR_GENERIC(p) &&
+#endif
+                p->u.array.count >= (uint32_t)JS_VALUE_GET_INT(window[2]) && js_array_iteration_pristine(ctx, p) &&
+                !js_array_iter_return_possible(ctx)) {
+                *out = js_dup(window[0]);
+                return 1;
+            }
+        }
+#endif
+    }
     if (!(magic == 0 && qjs_aot_apply_list(ctx, window[0], window[1], window[2], &ret)))
         ret = js_function_apply(ctx, window[0], 2, &window[1], magic);
     if (JS_IsException(ret))

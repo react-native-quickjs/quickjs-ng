@@ -819,6 +819,8 @@ int qjs_aot_typed_put(JSValue recv, uint32_t idx, JSValue v);
    object exists); -1 on an exception. `window` is the three registers (callee, apply,
    this). */
 int qjs_aot_apply_arguments(JSContext *ctx, JSRegRun *f, JSValue *window, JSValue *out);
+/* qjs_aot_apply's magic flag: a binding pattern's destructure whose result is only read at the indices below n (see quickjs.c) */
+#define QJS_AOT_APPLY_DESTR_READS 0x100
 int qjs_aot_apply(JSContext *ctx, JSValue *window, int magic, JSValue *out);
 int qjs_aot_append(JSContext *ctx, JSValue *window);
 int qjs_aot_spread_call(JSContext *ctx, const JSValue *v, int np, int ns, JSValue *out);
