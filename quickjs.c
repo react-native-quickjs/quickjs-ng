@@ -28614,6 +28614,8 @@ static int regvm_cursor_realize(JSContext *ctx, JSValue *iter, JSValue *next)
 #define regvm_cursor_realize(ctx, iter, next) 0
 #endif
 
+static JSObject *js_gen_iter_next_pristine(JSContext *ctx);
+
 static __exception int regvm_for_of_start(JSContext *ctx, JSValue *regs_sp,
                                           bool is_async)
 {
@@ -28654,6 +28656,26 @@ static __exception int regvm_for_of_start(JSContext *ctx, JSValue *regs_sp,
             regs_sp[-1] = obj;
             REG_ADOPT(ctx->rt, obj);
             method = js_dup(pr->u.value);
+            regs_sp[0] = method;
+            REG_ADOPT(ctx->rt, method);
+            return 0;
+        }
+    }
+    /* a generator with nothing of its own on itself or its function's prototype, under the original %GeneratorPrototype% and
+       %IteratorPrototype%: it is its own iterator, and its next is the original, with no lookup along the chain */
+    if (!is_async && JS_VALUE_GET_TAG(regs_sp[-1]) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_OBJ(regs_sp[-1])->class_id == JS_CLASS_GENERATOR &&
+        JS_VALUE_GET_OBJ(regs_sp[-1])->shape->prop_count == 0) {
+        JSObject *gpp = JS_VALUE_GET_OBJ(regs_sp[-1])->shape->proto;
+        JSObject *nf;
+
+        if (gpp != NULL && gpp->class_id == JS_CLASS_OBJECT && !gpp->is_exotic && gpp->shape->prop_count == 0 &&
+            gpp->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_GENERATOR]) &&
+            (nf = js_gen_iter_next_pristine(ctx)) != NULL) {
+            obj = js_dup(regs_sp[-1]);
+            regs_sp[-1] = obj;
+            REG_ADOPT(ctx->rt, obj);
+            method = js_dup(JS_MKPTR(JS_TAG_OBJECT, nf));
             regs_sp[0] = method;
             REG_ADOPT(ctx->rt, method);
             return 0;
@@ -106837,6 +106859,57 @@ static JSValue js_iterator_proto_iterator(JSContext *ctx, JSValueConst this_val,
 {
     return js_dup(this_val);
 }
+
+#if QJS_REGVM
+/* %GeneratorPrototype%.next when it and %IteratorPrototype%[Symbol.iterator] are the originals and %GeneratorPrototype% has no own
+   Symbol.iterator, else NULL: then a generator whose own object and prototype hold nothing is its own iterator and steps with the
+   original next. The answer is kept for the context while aot_pic_epoch has not moved, as js_array_iter_protos_pristine keeps
+   its own (a write, add or delete on either prototype, or a link change, moves it). */
+static JSObject *js_gen_iter_next_pristine_walk(JSContext *ctx)
+{
+    JSObject *gp = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_GENERATOR]);
+    JSObject *ip = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ITERATOR]);
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    JSObject *f, *nf;
+
+    js_aot_mark_prototype(ctx->rt, gp);
+    js_aot_mark_prototype(ctx->rt, ip);
+    if (gp->is_exotic || ip->is_exotic || gp->shape->proto != ip ||
+        find_own_property(&pr, gp, JS_ATOM_Symbol_iterator) != NULL)
+        return NULL;
+    prs = find_own_property(&pr, gp, JS_ATOM_next);
+    if (prs == NULL || (prs->flags & JS_PROP_TMASK) != 0 || JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT)
+        return NULL;
+    nf = JS_VALUE_GET_OBJ(pr->u.value);
+    if (nf->class_id != JS_CLASS_C_FUNCTION || nf->u.cfunc.cproto != JS_CFUNC_iterator_next ||
+        nf->u.cfunc.c_function.iterator_next != js_generator_next || nf->u.cfunc.magic != GEN_MAGIC_NEXT)
+        return NULL;
+    prs = find_own_property(&pr, ip, JS_ATOM_Symbol_iterator);
+    if (prs == NULL || (prs->flags & JS_PROP_TMASK) != 0 || JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT)
+        return NULL;
+    f = JS_VALUE_GET_OBJ(pr->u.value);
+    if (f->class_id != JS_CLASS_C_FUNCTION || f->u.cfunc.cproto != JS_CFUNC_generic ||
+        f->u.cfunc.c_function.generic != js_iterator_proto_iterator)
+        return NULL;
+    return nf;
+}
+
+static JSObject *js_gen_iter_next_pristine(JSContext *ctx)
+{
+    static JSContext *c_ctx;
+    static uint32_t c_epoch;
+    static JSObject *c_next;
+    uint32_t ep = ctx->rt->aot_pic_epoch;
+
+    if (likely(c_ctx == ctx && c_epoch == ep))
+        return c_next;
+    c_next = js_gen_iter_next_pristine_walk(ctx);
+    c_ctx = ctx;
+    c_epoch = ctx->rt->aot_pic_epoch;
+    return c_next;
+}
+#endif
 
 static JSValue js_iterator_proto_get_toStringTag(JSContext *ctx, JSValueConst this_val)
 {
