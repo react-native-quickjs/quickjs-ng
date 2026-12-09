@@ -89876,22 +89876,23 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
            finally has no static slot state at the throwing point. A function
            with an `arguments` binding keeps the frame too: the object is built
            from the slots and writes to them behind the SSA's back. That is
-           the parameter slots; a function with no formal parameter has none to
-           alias, and the `arguments` slot itself stays out of the map below. A function whose only
+           the parameter slots, which stay in the frame; its other variables
+           are promoted, and the `arguments` slot itself stays out of the map below. A function whose only
            variable is the `arguments` binding and the `this` copy (the forwarding wrapper `function(){ this.f.apply(this, arguments) }`) has nothing to promote and keeps its frame. */
         int real_local = 0;
         for (i = 0; i < fd->var_count; i++)
             if (fd->vars[i].var_name != JS_ATOM_this && fd->vars[i].var_name != JS_ATOM_arguments)
                 real_local = 1;
         if (!fd->has_eval_call && fd->func_kind == JS_FUNC_NORMAL &&
-            (fd->arguments_var_idx < 0 || (fd->arg_count == 0 && real_local))) {
+            (fd->arguments_var_idx < 0 || real_local)) {
             int allow = 1;
 
             for (i = 0; i < fd->var_count; i++)
                 if (js_u3_slot_private(fd, 0, i))
                     slot_ok[i] = 1;
+            /* the parameter slots of a function with an `arguments` binding stay in the frame: the object aliases them */
             for (i = 0; i < fd->arg_count; i++)
-                if (js_u3_slot_private(fd, 1, i))
+                if (js_u3_slot_private(fd, 1, i) && fd->arguments_var_idx < 0)
                     slot_ok[fd->var_count + i] = 1;
             /* the `arguments` binding is reached through its own slots */
             if (fd->arguments_var_idx >= 0 && fd->arguments_var_idx < nslots)
