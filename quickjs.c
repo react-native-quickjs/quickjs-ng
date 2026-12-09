@@ -42860,7 +42860,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 int first = RD_U16();
                 int i2 = min_int(first, argc);
                 int n2 = argc - i2;
-                JSValue val = js_create_array(ctx, n2, n2 ? &argv[i2] : NULL);
+                JSValue val = regvm_array_from_regs(ctx, n2 ? &argv[i2] : NULL, n2);
                 if (JS_IsException(val))
                     goto exception;
                 SET_REG_P(d, val);
@@ -45865,7 +45865,8 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                     int first = RD_U16();
                     int i2 = min_int(first, f->argc);
                     int n2 = f->argc - i2;
-                    JSValue val = js_create_array(ctx, n2, n2 ? &((f->flags & REGVM_FLAG_LIGHT) ? f->arg_buf : f->argv)[i2] : NULL);
+                    /* a nursery cell, as the threaded handler makes it */
+                    JSValue val = regvm_array_from_regs(ctx, n2 ? &((f->flags & REGVM_FLAG_LIGHT) ? f->arg_buf : f->argv)[i2] : NULL, n2);
                     if (JS_IsException(val))
                         goto exception;
                     SET_REG_P(d, val);

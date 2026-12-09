@@ -5244,7 +5244,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_rest(uint8_t *ip, JSValue *fr, JSRegRun *rf
                 int first = RD_U16();
                 int i2 = min_int(first, rf->argc);
                 int n2 = rf->argc - i2;
-                JSValue val = js_create_array(ctx, n2, n2 ? &((rf->flags & REGVM_FLAG_LIGHT) ? rf->arg_buf : rf->argv)[i2] : NULL);
+                JSValue val = regvm_array_from_regs(ctx, n2 ? &((rf->flags & REGVM_FLAG_LIGHT) ? rf->arg_buf : rf->argv)[i2] : NULL, n2);
                 if (JS_IsException(val))
                     goto exception;
                 SET_REG_P(d, val);
