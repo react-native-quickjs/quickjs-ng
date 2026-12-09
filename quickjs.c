@@ -29068,7 +29068,19 @@ static bool js_array_iter_protos_pristine_walk(JSContext *ctx)
         JS_VALUE_GET_PTR(pr->u.value) != JS_VALUE_GET_PTR(ctx->array_proto_values))
         return false;
     pr = js_own_data_hinted(ip, JS_ATOM_next, &ctx->iter_slot_hint[1]);
-    if (!pr || JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT)
+    if (!pr) {
+        /* `next` not read yet is the builtin's own entry, made on first touch: that entry is the original */
+        JSShapeProperty *prs = find_own_property(&pr, ip, JS_ATOM_next);
+        const JSCFunctionListEntry *e;
+
+        if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_AUTOINIT || js_autoinit_get_id(pr) != JS_AUTOINIT_ID_PROP ||
+            js_autoinit_get_realm(pr) != ctx)
+            return false;
+        e = pr->u.init.opaque;
+        return e->def_type == JS_DEF_CFUNC && e->u.func.cproto == JS_CFUNC_iterator_next &&
+               e->u.func.cfunc.iterator_next == js_array_iterator_next;
+    }
+    if (JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT)
         return false;
     f = JS_VALUE_GET_OBJ(pr->u.value);
     return f->class_id == JS_CLASS_C_FUNCTION &&
