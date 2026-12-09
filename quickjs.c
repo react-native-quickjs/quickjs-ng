@@ -101335,8 +101335,16 @@ static JSValue js_object_hasOwnProperty(JSContext *ctx, JSValueConst this_val,
     JSValue obj;
     JSAtom atom;
     JSObject *p;
+    JSProperty *pr;
     int ret;
 
+    if (JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT && !JS_VALUE_GET_OBJ(this_val)->is_exotic &&
+        JS_VALUE_GET_TAG(argv[0]) == JS_TAG_STRING && JS_VALUE_GET_STRING(argv[0])->atom_type == JS_ATOM_TYPE_STRING) {
+        /* an ordinary object and a key that is an atom's own string (no conversion, nothing that runs JavaScript): its own
+           properties are its shape's, one lookup with no reference taken; the atom lives as long as the key does */
+        return js_bool(find_own_property(&pr, JS_VALUE_GET_OBJ(this_val),
+                                         js_get_atom_index(ctx->rt, JS_VALUE_GET_STRING(argv[0]))) != NULL);
+    }
     atom = JS_ValueToAtom(ctx, argv[0]); /* must be done first */
     if (unlikely(atom == JS_ATOM_NULL))
         return JS_EXCEPTION;
