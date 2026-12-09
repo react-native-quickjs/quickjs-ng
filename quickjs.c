@@ -77761,7 +77761,29 @@ typedef struct QJSAotAddCache {
 
 QJS_AOT_STUB int qjs_aot_put_add_a(JSContext *ctx, JSRegRun *f, JSValue recv, JSValue v, int site, uint32_t atom);
 
-/* qjs_aot_put_add_a through the site's own transitions (`cache`, a QJSAotAddCache in the unit's data). Same results. */
+static inline void qjs_aot_own_slot_store(JSContext *ctx, JSObject *p, JSProperty *pr, JSValue v);
+
+static inline void qjs_aot_addc_insert(JSRuntime *rt, QJSAotAddCache *c, JSShape *from, JSShape *to, uint32_t off)
+{
+    int k;
+
+    if (c->oep != rt->shape_obs_epoch || c->wep != rt->ic_put_epoch) {
+        memset(c->e, 0, sizeof(c->e));
+        c->oep = rt->shape_obs_epoch;
+        c->wep = rt->ic_put_epoch;
+        c->next = 0;
+    }
+    k = c->next++ % QJS_AOT_ADDC_N;
+    from->aot_observed = 1;
+    to->aot_observed = 1;
+    c->e[k].from = from;
+    c->e[k].to = to;
+    c->e[k].off = (int32_t)off;
+}
+
+/* qjs_aot_put_add_a through the site's own transitions (`cache`, a QJSAotAddCache in the unit's data). Same results. An entry whose
+   `to` is its `from` is a store into an existing own writable data slot of a plain object of that shape (a site that adds to some
+   receivers and overwrites on others): the store is made there, 1. */
 QJS_AOT_STUB int qjs_aot_put_add_c(JSContext *ctx, JSRegRun *f, JSValue recv, JSValue v, int site, uint32_t atom, void *cache)
 {
     JSRuntime *rt = ctx->rt;
@@ -77778,6 +77800,13 @@ QJS_AOT_STUB int qjs_aot_put_add_c(JSContext *ctx, JSRegRun *f, JSValue recv, JS
         likely(p->extensible && !p->is_exotic && !p->is_prototype)) {
         for (k = 0; k < QJS_AOT_ADDC_N; k++) {
             if (c->e[k].from == from) {
+                if (c->e[k].to == from) {
+                    if (likely(p->class_id == JS_CLASS_OBJECT)) {
+                        qjs_aot_own_slot_store(ctx, p, &p->prop[c->e[k].off], v);
+                        return 1;
+                    }
+                    break;
+                }
                 r = regvm_put_add_apply_i(ctx, f->b, p, v, site, 1, c->e[k].to, (uint32_t)c->e[k].off);
                 if (likely(r != 0))
                     return r;
@@ -77789,18 +77818,16 @@ QJS_AOT_STUB int qjs_aot_put_add_c(JSContext *ctx, JSRegRun *f, JSValue recv, JS
     if (r > 0 && from->is_hashed && p->shape != from && p->shape->is_hashed &&
         p->shape->prop_count == from->prop_count + 1 &&
         get_shape_prop(p->shape)[p->shape->prop_count - 1].atom == (JSAtom)atom) {
-        if (c->oep != rt->shape_obs_epoch || c->wep != rt->ic_put_epoch) {
-            memset(c->e, 0, sizeof(c->e));
-            c->oep = rt->shape_obs_epoch;
-            c->wep = rt->ic_put_epoch;
-            c->next = 0;
+        qjs_aot_addc_insert(rt, c, from, p->shape, p->shape->prop_count - 1);
+    } else if (r == 0 && p->class_id == JS_CLASS_OBJECT && !p->is_exotic && !p->is_prototype && from->is_hashed) {
+        JSProperty *pr;
+        JSShapeProperty *prs = find_own_property(&pr, p, (JSAtom)atom);
+
+        if (prs != NULL && (prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) == JS_PROP_WRITABLE) {
+            qjs_aot_own_slot_store(ctx, p, pr, v);
+            qjs_aot_addc_insert(rt, c, from, from, (uint32_t)(pr - p->prop));
+            return 1;
         }
-        k = c->next++ % QJS_AOT_ADDC_N;
-        from->aot_observed = 1;
-        p->shape->aot_observed = 1;
-        c->e[k].from = from;
-        c->e[k].to = p->shape;
-        c->e[k].off = (int32_t)(p->shape->prop_count - 1);
     }
     return r;
 }
@@ -78305,6 +78332,25 @@ QJS_AOT_STUB int qjs_aot_check_brand_hit(JSContext *ctx, JSValue obj, JSValue fu
    when a link is not a plain object or the name is an accessor. Runs no JavaScript. */
 /* `recv.atom = v` where the receiver is a plain object that has `atom` as its own writable data property: the store the generic path
    makes for that case, without the site bookkeeping. 1 when stored, 0 for any other case (nothing changed). The value is borrowed. */
+/* The store into an own writable data slot of a plain object (the value borrowed): a nursery cell holds its values without a count, as
+   its adds store them (regvm_put_add_apply_i), so its slot is overwritten in place and the cell stays young; an old object takes a
+   count on the value and drops the one on the value it held. */
+static inline void qjs_aot_own_slot_store(JSContext *ctx, JSObject *p, JSProperty *pr, JSValue v)
+{
+    if (Y_YOUNG(p) && !y_formless && !p->gv_watched) {
+#if QJS_AOT_PROFILE
+        aot_note_slot(p->shape, (uint32_t)(pr - p->prop), v);
+#endif
+        if (unlikely(p->shape->layout_id != 0))
+            js_aot_content_store_slow(ctx->rt, p, (uint32_t)(pr - p->prop), v);
+        pr->u.value = v;
+        return;
+    }
+    v = js_dup(v);
+    js_aot_content_store(ctx->rt, p, (uint32_t)(pr - p->prop), v);
+    set_value(ctx, &pr->u.value, v);
+}
+
 QJS_AOT_STUB int qjs_aot_put_own_plain(JSContext *ctx, JSValue recv, uint32_t atom, JSValue v)
 {
     JSObject *p;
@@ -78319,9 +78365,7 @@ QJS_AOT_STUB int qjs_aot_put_own_plain(JSContext *ctx, JSValue recv, uint32_t at
     prs = find_own_property(&pr, p, (JSAtom)atom);
     if (prs == NULL || (prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) != JS_PROP_WRITABLE)
         return 0;
-    v = js_dup(v);
-    js_aot_content_store(ctx->rt, p, (uint32_t)(pr - p->prop), v);
-    set_value(ctx, &pr->u.value, v);
+    qjs_aot_own_slot_store(ctx, p, pr, v);
     return 1;
 }
 
