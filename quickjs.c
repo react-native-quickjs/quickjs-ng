@@ -28457,14 +28457,6 @@ static inline JSValue js_arr_elem_dup(JSObject *p, uint32_t i)
 #else
 #define js_arr_elem_dup(p, i) js_dup(JS_ARR_VALS(p)[i])
 #endif
-#if QJS_REGVM
-/* Register-file variants of the two for-of helpers. The destination slots
-   borrow, so these do not release the input iterable and they adopt the
-   values they store. */
-static bool js_array_iteration_pristine(JSContext *ctx, JSObject *arr);
-static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
-static JSValue js_create_array_iterator(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
-static JSValue js_string_iterator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
 /* A for-of or an array destructuring over a pristine Array keeps no iterator object: the iterator slot holds the array, the `next` slot a
    JS_TAG_CATCH_OFFSET marker, and the loop's control entry (its pc field) the next index. Whether `return` could run at a close: any object on the
    iterator prototype chain that has one, or one that is not an ordinary object. */
@@ -28482,6 +28474,14 @@ static bool js_array_iter_return_possible_walk(JSContext *ctx)
     return false;
 }
 
+#if QJS_REGVM
+/* Register-file variants of the two for-of helpers. The destination slots
+   borrow, so these do not release the input iterable and they adopt the
+   values they store. */
+static bool js_array_iteration_pristine(JSContext *ctx, JSObject *arr);
+static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
+static JSValue js_create_array_iterator(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
+static JSValue js_string_iterator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
 /* The walk's answer, kept for the context while aot_pic_epoch has not moved: every write that can change what a prototype holds, and every
    prototype link change, moves it. */
 static bool js_array_iter_return_possible(JSContext *ctx)
@@ -102219,8 +102219,17 @@ static JSValue js_destructure_n(JSContext *ctx, JSValueConst src, int n)
     JSValue arr, iter = JS_UNDEFINED, next = JS_UNDEFINED, v;
     int i, done = 0;
 
+    /* The iterator is closed after n steps unless it reported done, which an array iterator does only at the step after its last element:
+       the direct read is taken only when no `return` exists on the iterator chain. The stack VM's field-store cache can write a prototype
+       without moving aot_pic_epoch, so that build walks the chain every time. */
     if (JS_VALUE_GET_TAG(src) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(src)->class_id == JS_CLASS_ARRAY &&
-        JS_VALUE_GET_OBJ(src)->fast_array && js_array_iteration_pristine(ctx, JS_VALUE_GET_OBJ(src))) {
+        JS_VALUE_GET_OBJ(src)->fast_array && js_array_iteration_pristine(ctx, JS_VALUE_GET_OBJ(src)) &&
+#if QJS_REGVM
+        !js_array_iter_return_possible(ctx)
+#else
+        !js_array_iter_return_possible_walk(ctx)
+#endif
+        ) {
         JSObject *p = JS_VALUE_GET_OBJ(src);
         JSValue tab[16];
         uint32_t len = p->u.array.count;
