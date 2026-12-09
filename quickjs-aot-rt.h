@@ -641,6 +641,10 @@ QJS_AOT_STUB int qjs_aot_iter_start_fast(JSContext *ctx, JSRegRun *f, JSValue it
    quickjs.c). */
 QJS_AOT_STUB int qjs_aot_arr_run_ok(JSContext *ctx, JSRegRun *f, JSValue it);
 QJS_AOT_STUB void qjs_aot_iter_run_materialize(JSContext *ctx, JSRegRun *f, JSValue arr, uint32_t idx);
+/* A Map or Set entries step whose pair is destructured at once: the key and value without the array, and the array an exit builds (see
+   quickjs.c). */
+QJS_AOT_STUB int qjs_aot_map_pair_next(JSContext *ctx, JSRegRun *f, JSValue it, JSValue nx, JSValue *pk, JSValue *pv);
+QJS_AOT_STUB JSValue qjs_aot_map_pair_materialize(JSContext *ctx, JSValue k, JSValue v);
 QJS_AOT_STUB int qjs_aot_iter_close_fast(JSContext *ctx, JSRegRun *f);
 QJS_AOT_STUB uint8_t *qjs_aot_iter_next(uint8_t *ip, JSValue *fr, JSRegRun *f,
                                         JSContext *ctx);

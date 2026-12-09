@@ -118929,6 +118929,87 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
     }
 }
 
+#if QJS_AOT
+/* The step of a for-of over a Map or Set entries iterator whose `next` is the original, for compiled code that destructures the pair at
+   once: the next entry's key and value (owned) without the pair array, the iterator advanced as js_map_iterator_next advances it. 0, with
+   nothing changed, when the iterator is of another kind, the pair's own iteration would not be the original or could call a `return`, the iteration is at its end (the generic step then ends it), or the frame has no
+   room for the record an exit in the destructuring rebuilds (the control stack does not change between the step and the destructuring). */
+QJS_AOT_STUB int qjs_aot_map_pair_next(JSContext *ctx, JSRegRun *f, JSValue it, JSValue nx, JSValue *pk, JSValue *pv)
+{
+#if QJS_DRC
+    JSObject *pn, *pi;
+    JSMapIteratorData *d;
+    JSMapState *s;
+    JSMapRecord *mr;
+    struct list_head *el;
+    int magic;
+    bool fresh;
+
+    if (JS_VALUE_GET_TAG(it) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(nx) != JS_TAG_OBJECT || f->nctl >= f->b->regvm_ctl_count)
+        return 0;
+    pn = JS_VALUE_GET_OBJ(nx);
+    pi = JS_VALUE_GET_OBJ(it);
+    if (pn->class_id != JS_CLASS_C_FUNCTION || pn->u.cfunc.cproto != JS_CFUNC_iterator_next ||
+        pn->u.cfunc.c_function.iterator_next != js_map_iterator_next)
+        return 0;
+    magic = pn->u.cfunc.magic;
+    if (pi->class_id != JS_CLASS_MAP_ITERATOR + magic)
+        return 0;
+    d = pi->u.map_iterator_data;
+    if (d == NULL || d->kind != JS_ITERATOR_KIND_KEY_AND_VALUE || JS_IsUndefined(d->obj))
+        return 0;
+    /* the destructuring would iterate the pair, a plain new Array: with the original methods and no `return` to call */
+    if (!js_array_iter_protos_pristine(ctx) || js_array_iter_return_possible(ctx))
+        return 0;
+    s = JS_GetOpaque(d->obj, JS_CLASS_MAP + magic);
+    fresh = !d->cur_record;
+    el = fresh ? (s->scan_start ? s->scan_start : s->records.next) : d->cur_record->link.next;
+    for (;;) {
+        if (el == &s->records)
+            return 0;
+        mr = list_entry(el, JSMapRecord, link);
+        if (!mr->empty)
+            break;
+        el = mr->link.next;
+    }
+    if (!fresh)
+        map_decref_record(ctx->rt, d->cur_record); /* the record can be freed here: the next one was found first */
+    else
+        s->scan_start = &mr->link;
+    mr->ref_count++;
+    d->cur_record = mr;
+    *pk = js_dup(mr->key);
+    *pv = js_dup(magic ? mr->key : mr->value);
+    return 1;
+#else
+    (void)ctx; (void)f; (void)it; (void)nx; (void)pk; (void)pv;
+    return 0;
+#endif
+}
+
+/* The pair an elided step stands for, when compiled code leaves before destructuring it: the array the step would have written to its
+   register (adopted there, as the interpreter adopts it), taking the key and value. */
+QJS_AOT_STUB JSValue qjs_aot_map_pair_materialize(JSContext *ctx, JSValue k, JSValue v)
+{
+#if QJS_DRC
+    JSValue args[2], arr;
+
+    args[0] = k;
+    args[1] = v;
+    arr = js_create_array(ctx, 2, args);
+    JS_FreeValue(ctx, k);
+    JS_FreeValue(ctx, v);
+    if (!JS_IsException(arr))
+        REG_ADOPT(ctx->rt, arr);
+    return arr;
+#else
+    JS_FreeValue(ctx, k);
+    JS_FreeValue(ctx, v);
+    return JS_UNDEFINED;
+#endif
+}
+#endif /* QJS_AOT */
+
 static JSValue js_map_read(BCReaderState *s, int magic)
 {
     JSContext *ctx = s->ctx;
