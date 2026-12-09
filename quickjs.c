@@ -78393,7 +78393,9 @@ int qjs_aot_object_template_b(JSContext *ctx, JSFunctionBytecode *b, int index,
         JS_ThrowInternalError(ctx, "invalid object literal template");
         return -1;
     }
-    val = js_new_object_from_template_y(ctx, &b->objlit_tab[index], 0);
+    /* a unit that knows young cells (every store of it tests the receiver) takes its literal from the nursery as the interpreter does;
+       a formless unit gets an old-generation object */
+    val = js_new_object_from_template_y(ctx, &b->objlit_tab[index], !y_formless);
     if (JS_IsException(val))
         return -1;
     *out = val;
