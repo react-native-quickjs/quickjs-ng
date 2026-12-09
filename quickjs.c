@@ -81573,6 +81573,7 @@ static JSValue js_array_indexOf(JSContext *ctx, JSValueConst this_val, int argc,
 static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 static JSValue js_array_lastIndexOf(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 static JSValue js_object_hasOwnProperty(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static inline int js_has_own_atom_key(JSContext *ctx, JSValueConst obj, JSValueConst key);
 static JSValue js_object_keys(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int kind);
 static JSValue js_object_getPrototypeOf(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
 static JSValue js_string_constructor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv);
@@ -81814,6 +81815,14 @@ int qjs_aot_call_lean(JSContext *ctx, JSValue callee, JSValue this_obj, int na, 
                 return 0;
             *out = js_bool(JS_VALUE_GET_OBJ(a0)->class_id == JS_CLASS_ARRAY);
             return 1;
+        }
+        if (fp == (void *)js_object_hasOwnProperty && na >= 1) {
+            int h = js_has_own_atom_key(ctx, this_obj, argv[0]);
+
+            if (h >= 0) {
+                *out = js_bool(h);
+                return 1;
+            }
         }
         /* fall through */
     case JS_CFUNC_generic_magic:
@@ -101329,22 +101338,30 @@ static JSValue js_object_preventExtensions(JSContext *ctx, JSValueConst this_val
     }
 }
 
+/* hasOwnProperty of an ordinary object and a key that is an atom's own string (no conversion, nothing that runs JavaScript): its
+   own properties are its shape's, one lookup with no reference taken; the atom lives as long as the key does. 1 or 0, or -1 when
+   the operands are not of this kind. */
+static inline int js_has_own_atom_key(JSContext *ctx, JSValueConst obj, JSValueConst key)
+{
+    JSProperty *pr;
+
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT || JS_VALUE_GET_OBJ(obj)->is_exotic ||
+        JS_VALUE_GET_TAG(key) != JS_TAG_STRING || JS_VALUE_GET_STRING(key)->atom_type != JS_ATOM_TYPE_STRING)
+        return -1;
+    return find_own_property(&pr, JS_VALUE_GET_OBJ(obj), js_get_atom_index(ctx->rt, JS_VALUE_GET_STRING(key))) != NULL;
+}
+
 static JSValue js_object_hasOwnProperty(JSContext *ctx, JSValueConst this_val,
                                         int argc, JSValueConst *argv)
 {
     JSValue obj;
     JSAtom atom;
     JSObject *p;
-    JSProperty *pr;
     int ret;
 
-    if (JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT && !JS_VALUE_GET_OBJ(this_val)->is_exotic &&
-        JS_VALUE_GET_TAG(argv[0]) == JS_TAG_STRING && JS_VALUE_GET_STRING(argv[0])->atom_type == JS_ATOM_TYPE_STRING) {
-        /* an ordinary object and a key that is an atom's own string (no conversion, nothing that runs JavaScript): its own
-           properties are its shape's, one lookup with no reference taken; the atom lives as long as the key does */
-        return js_bool(find_own_property(&pr, JS_VALUE_GET_OBJ(this_val),
-                                         js_get_atom_index(ctx->rt, JS_VALUE_GET_STRING(argv[0]))) != NULL);
-    }
+    ret = js_has_own_atom_key(ctx, this_val, argv[0]);
+    if (ret >= 0)
+        return js_bool(ret);
     atom = JS_ValueToAtom(ctx, argv[0]); /* must be done first */
     if (unlikely(atom == JS_ATOM_NULL))
         return JS_EXCEPTION;
