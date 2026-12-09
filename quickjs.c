@@ -28462,6 +28462,7 @@ static inline JSValue js_arr_elem_dup(JSObject *p, uint32_t i)
    borrow, so these do not release the input iterable and they adopt the
    values they store. */
 static bool js_array_iteration_pristine(JSContext *ctx, JSObject *arr);
+static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
 static JSValue js_create_array_iterator(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
 static JSValue js_string_iterator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
 /* A for-of or an array destructuring over a pristine Array keeps no iterator object: the iterator slot holds the array, the `next` slot a
@@ -28761,6 +28762,17 @@ static __exception int regvm_for_of_next(JSContext *ctx, JSValue *regs_sp,
                 JS_FreeValue(ctx, value);
                 value = JS_UNDEFINED;
             }
+        } else if (JS_VALUE_GET_TAG(nx) == JS_TAG_OBJECT &&
+                   JS_VALUE_GET_OBJ(nx)->class_id == JS_CLASS_C_FUNCTION &&
+                   JS_VALUE_GET_OBJ(nx)->u.cfunc.cproto == JS_CFUNC_iterator_next &&
+                   JS_VALUE_GET_OBJ(nx)->u.cfunc.c_function.iterator_next == js_map_iterator_next &&
+                   JS_VALUE_GET_TAG(regs_sp[offset]) == JS_TAG_OBJECT &&
+                   JS_VALUE_GET_OBJ(regs_sp[offset])->class_id ==
+                       JS_CLASS_MAP_ITERATOR + JS_VALUE_GET_OBJ(nx)->u.cfunc.magic) {
+            /* a Map or Set iterator's own `next` on its own kind of iterator: the next record directly, no result object
+               (it runs no JavaScript and cannot throw for this receiver) */
+            value = js_map_iterator_next(ctx, regs_sp[offset], 0, NULL, &done,
+                                         JS_VALUE_GET_OBJ(nx)->u.cfunc.magic);
         } else {
             value = JS_IteratorNext(ctx, regs_sp[offset], regs_sp[offset + 1],
                                     0, NULL, &done);
@@ -81609,7 +81621,6 @@ static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val, int argc
 static JSValue js_array_lastIndexOf(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 static JSValue js_object_hasOwnProperty(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 static inline int js_has_own_atom_key(JSContext *ctx, JSValueConst obj, JSValueConst key);
-static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
 static JSValue js_object_keys(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int kind);
 static JSValue js_object_getPrototypeOf(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
 static JSValue js_string_constructor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv);
