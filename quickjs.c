@@ -17975,6 +17975,10 @@ static JSAtom JS_ValueToAtomInternal(JSContext *ctx, JSValueConst val,
     } else if (tag == JS_TAG_SYMBOL) {
         JSAtomStruct *p = JS_VALUE_GET_PTR(val);
         atom = JS_DupAtom(ctx, js_get_atom_index(ctx->rt, p));
+    } else if (tag == JS_TAG_STRING && JS_VALUE_GET_STRING(val)->atom_type == JS_ATOM_TYPE_STRING) {
+        /* an atom's own string (a key from Object.keys or for-in): that atom, with no numeric test and no hash lookup; a string
+           that reads as an array index is never an atom of this type */
+        atom = JS_DupAtom(ctx, js_get_atom_index(ctx->rt, JS_VALUE_GET_STRING(val)));
     } else {
         JSValue str;
         str = JS_ToPropertyKeyInternal(ctx, val, flags);
