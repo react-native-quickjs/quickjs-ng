@@ -2833,6 +2833,14 @@ struct JSShape {
        generation, a copy into a new block clears the stamp). */
     uint32_t noenum_gen;
     int noenum_count;
+    /* Object.keys of an object with this shape: its enumerable string keys in order, the atoms' own strings, borrowed from the
+       shape's entries (js_malloc'd array, owned by the shape). Valid while ekeys_gen is the runtime's noenum_gen + 1 and
+       ekeys_count the prop_count (an add moves the count, an enumerable-bit change the generation); a delete or a compaction
+       sets ekeys_count to -1. A copy of the struct into a new block keeps the array, a clone starts without one. */
+    JSString **ekeys;
+    int ekeys_n;
+    int ekeys_count;
+    uint32_t ekeys_gen;
     uint32_t hash_table[]; /* prop_hash_mask + 1 elements, then prop[prop_size] */
 };
 
@@ -9705,6 +9713,9 @@ static inline JSShape *js_new_shape_nohash(JSContext *ctx, JSObject *proto,
     sh->aot_observed = 0;
     sh->y_site = 0;
     sh->noenum_gen = 0;
+    sh->ekeys = NULL;
+    sh->ekeys_n = 0;
+    sh->ekeys_count = -1;
     return sh;
 }
 
@@ -9793,6 +9804,8 @@ static JSShape *js_clone_shape(JSContext *ctx, JSShape *sh1)
     add_gc_object(ctx->rt, &sh->header, JS_GC_OBJ_TYPE_SHAPE);
     sh->is_hashed = false;
     sh->parent = NULL;
+    sh->ekeys = NULL;
+    sh->ekeys_count = -1;
     if (sh->proto) {
         js_dup(JS_MKPTR(JS_TAG_OBJECT, sh->proto));
     }
@@ -9845,6 +9858,8 @@ static void js_free_shape0(JSRuntime *rt, JSShape *sh)
         if (parent)
             js_free_shape(rt, parent);
     }
+    if (sh->ekeys)
+        js_free_rt(rt, sh->ekeys);
     js_free_rt(rt, get_alloc_from_shape(sh));
 }
 
@@ -10783,6 +10798,7 @@ static int compact_properties(JSContext *ctx, JSObject *p)
     JS_GC_MARK(sh) = JS_GC_MARK(old_sh);
     JS_GC_NOTRACE(sh) = 0; /* shapes are never untraced */
     sh->noenum_gen = 0;
+    sh->ekeys_count = -1;
 
     /* set the new hash mask before prop_hash_end()/get_shape_prop() are used,
        as their locations depend on it in the merged-header layout */
@@ -18419,6 +18435,7 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
                 prop_hash_end(sh)[-h1 - 1] = pr->hash_next;
             }
             sh->deleted_prop_count++;
+            sh->ekeys_count = -1;
             /* free the entry */
             pr1 = &p->prop[h - 1];
             free_property(ctx->rt, pr1, pr->flags);
@@ -101209,6 +101226,17 @@ static JSValue js_object_keys(JSContext *ctx, JSValueConst this_val,
         /* one walk of the shape into an array sized for every live property; the length is then
            cut to the keys that qualified. Allocation runs no JavaScript: the shape is still
            the one walked. */
+        if (sh->ekeys_count == sh->prop_count && sh->ekeys_gen == ctx->rt->noenum_gen + 1) {
+            /* the shape's cached keys: copy them, nothing to look up */
+            uint32_t n = (uint32_t)sh->ekeys_n;
+            r = js_allocate_fast_array(ctx, n);
+            if (JS_IsException(r))
+                return r;
+            rp = JS_VALUE_GET_OBJ(r);
+            for (j = 0; j < n; j++)
+                JS_ARR_VALS(rp)[j] = js_dup(JS_MKPTR(JS_TAG_STRING, sh->ekeys[j]));
+            return r;
+        }
         if (cap == 0)
             return js_allocate_fast_array(ctx, 0);
         r = js_allocate_fast_array(ctx, cap);
@@ -101229,6 +101257,21 @@ static JSValue js_object_keys(JSContext *ctx, JSValueConst this_val,
             /* the slots past j still hold undefined */
             rp->u.array.count = j;
             set_value(ctx, &rp->prop[0].u.value, js_int32(j));
+        }
+        /* remember the keys on the shape (the allocation above ran no JavaScript: the shape is still the one walked) */
+        if (j > 0 && sh == p->shape) {
+            JSString **ek = sh->ekeys;
+            if (ek == NULL || sh->ekeys_n < (int)j)
+                ek = js_realloc_rt(ctx->rt, sh->ekeys, sizeof(ek[0]) * j);
+            if (ek != NULL) {
+                uint32_t k;
+                for (k = 0; k < j; k++)
+                    ek[k] = JS_VALUE_GET_STRING(JS_ARR_VALS(rp)[k]);
+                sh->ekeys = ek;
+                sh->ekeys_n = (int)j;
+                sh->ekeys_count = sh->prop_count;
+                sh->ekeys_gen = ctx->rt->noenum_gen + 1;
+            }
         }
         return r;
     }
