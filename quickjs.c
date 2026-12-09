@@ -72669,6 +72669,7 @@ void js_aot_gen_layout(JSAotGenLayout *out)
     out->off_shape_layout_id = (uint32_t)offsetof(JSShape, layout_id);
     out->off_shape_ysite = (uint32_t)offsetof(JSShape, y_site);
     out->class_proxy = JS_CLASS_PROXY;
+    out->off_ctx_object_shape = (uint32_t)offsetof(JSContext, object_shape);
     out->off_ctx_interrupt_counter =
         (uint32_t)offsetof(JSContext, interrupt_counter);
     out->off_ctx_rt = (uint32_t)offsetof(JSContext, rt);
@@ -78627,6 +78628,14 @@ QJS_AOT_STUB int qjs_aot_put_elem_str(JSContext *ctx, JSValue obj, JSValue key, 
     js_aot_content_last(rt, p);
     return 1;
 #endif
+}
+
+/* `{}` in compiled code, with room for `cap` properties (the names the function adds to it): a nursery cell, as the template literals of a
+   unit that knows young cells are, or an old object in a formless unit. The empty shape is the context's (object_shape), so no shape
+   lookup runs. */
+JSValue qjs_aot_new_object_cap(JSContext *ctx, uint32_t cap)
+{
+    return js_new_plain_object_ex(ctx, js_dup_shape(ctx->object_shape), cap, !y_formless);
 }
 
 int qjs_aot_object_template_b(JSContext *ctx, JSFunctionBytecode *b, int index,

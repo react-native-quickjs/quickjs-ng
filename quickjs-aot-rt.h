@@ -272,6 +272,8 @@ typedef struct JSAotGenLayout {
     uint32_t string_atom_type_mask, string_atom_type_str;
     /* The runtime's count of atoms freed, which a cached absent-name verdict keyed by a key string's address validates against. */
     uint32_t off_rt_atom_free_epoch;
+    /* The context's shape of `{}` (no property, Object.prototype), which an inline `{}` takes. */
+    uint32_t off_ctx_object_shape;
 } JSAotGenLayout;
 
 /* The function pointer of Array Iterator's `next`, which a C function object holds when it is
@@ -828,6 +830,7 @@ int qjs_aot_apply_arguments(JSContext *ctx, JSRegRun *f, JSValue *window, JSValu
 int qjs_aot_apply(JSContext *ctx, JSValue *window, int magic, JSValue *out);
 int qjs_aot_append(JSContext *ctx, JSValue *window);
 int qjs_aot_spread_call(JSContext *ctx, const JSValue *v, int np, int ns, JSValue *out);
+JSValue qjs_aot_new_object_cap(JSContext *ctx, uint32_t cap);
 int qjs_aot_spread_array(JSContext *ctx, const JSValue *v, int np, int ns, JSValue *win, JSValue *out);
 /* The argument list of `fn(...prefix, ...a, ...b)` (v: fn, this, np prefix values, ns iterables) when every iterable is a pristine packed
    array and the list is n long: out[0..n) takes it (each value owned), 1. Else 0 and nothing is taken. */
