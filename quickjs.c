@@ -119216,7 +119216,12 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
         } else {
 #if QJS_REGVM
             /* the interpreter's array of registers: a nursery cell when the nursery is on, values borrowed from the record */
-            return regvm_array_from_regs(ctx, args, 2);
+            JSValue ent = regvm_array_from_regs(ctx, args, 2);
+            /* The caller receives the cell's creation count as an owned reference, and a native caller can store it, counted, into an old
+               object; a young cell named only by such a reference is a root of the next young collection, so it is noted as one. */
+            if (JS_VALUE_GET_TAG(ent) == JS_TAG_OBJECT && Y_YOUNG(JS_VALUE_GET_PTR(ent)))
+                y_note(JS_VALUE_GET_PTR(ent));
+            return ent;
 #else
             return js_create_array(ctx, 2, args);
 #endif
