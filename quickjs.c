@@ -5584,6 +5584,7 @@ static void drc_st_site_dump(void)
 
 #if QJS_DRC
 static void ss_free_thread_bufs(void);
+static void y_free_thread_bufs(void);
 #endif
 #if QJS_AOT
 static void js_aot_spread_free_all(JSRuntime *rt);
@@ -5774,6 +5775,7 @@ void JS_FreeRuntime(JSRuntime *rt)
     JS_RELAXED_STORE(qjs_y_force, 1);
     js_drc_reconcile(rt);
     ss_free_thread_bufs();
+    y_free_thread_bufs();
     if (rt->zct)
         rt->mf.js_free(rt->malloc_state.opaque, rt->zct); /* raw realloc pair */
     if (rt->zpark)
@@ -13368,6 +13370,12 @@ static int y_check_on = -1;
 /* The young collection's work lists: the marked cells, and the dead old objects whose holds on young cells are dropped. */
 static _Thread_local JSObject **y_mk, **y_dold;
 static _Thread_local uint32_t y_mk_n, y_mk_cap, y_dold_n, y_dold_cap;
+/* the thread's young-collection work lists go back with each runtime it frees (no collection is running then) */
+static void y_free_thread_bufs(void)
+{
+    __builtin_free(y_mk); y_mk = NULL; y_mk_n = y_mk_cap = 0;
+    __builtin_free(y_dold); y_dold = NULL; y_dold_n = y_dold_cap = 0;
+}
 static inline void y_mk_push(JSObject *p)
 {
     if (y_mk_n >= y_mk_cap) { y_mk_cap = y_mk_cap ? y_mk_cap * 2 : 4096; y_mk = __builtin_realloc(y_mk, (size_t)y_mk_cap * sizeof(void *)); }
