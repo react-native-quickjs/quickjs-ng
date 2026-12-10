@@ -5190,7 +5190,8 @@ YSite qjs_ysite[4096];
 static uint32_t y_site_n = 1;
 static uint64_t y_cyc[8], y_cnt[16], y_pinr, y_pinv;
 uint64_t qjs_y_ep48 = (uint64_t)1 << 48; static uint32_t y_epoch = 1;
-static uint64_t ss_stat[8];
+/* the scan's counters (printed for a debug run): per thread, as the scan's state is */
+static _Thread_local uint64_t ss_stat[8];
 static_assert(offsetof(JSObject, arr_kind) == 21, "young flag byte");
 #define Y_KIND(p) (((uint8_t *)(p))[21])
 static inline int y_is(const void *p) { unsigned m; if (!Y_REG(p)) return 0; m = ((YChunk *)((uintptr_t)p & ~(uintptr_t)65535))->ymode; return m == 1 || (m == 2 && Y_KIND(p) == 0x80); }
