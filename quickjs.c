@@ -29446,6 +29446,9 @@ static int js_assign_fast(JSContext *ctx, JSValue target, JSValue source)
             continue;
         if (prs->flags & JS_PROP_TMASK)
             return 0;
+        /* a private key is no own property name: the general path leaves it out */
+        if (JS_AtomGetKind(ctx, prs->atom) == JS_ATOM_KIND_PRIVATE)
+            return 0;
     }
     for (holder = tp->shape->proto; holder != NULL; holder = holder->shape->proto) {
         if (holder->class_id != JS_CLASS_OBJECT || holder->is_exotic || holder->fast_array)
