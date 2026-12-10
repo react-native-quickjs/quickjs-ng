@@ -3276,6 +3276,9 @@ static JSValue js_array_pop(JSContext *ctx, JSValueConst this_val,
                             int argc, JSValueConst *argv, int shift);
 static JSValue js_array_constructor(JSContext *ctx, JSValueConst new_target,
                                     int argc, JSValueConst *argv);
+static JSValue js_function_bind(JSContext *ctx, JSValueConst this_val,
+                                int argc, JSValueConst *argv);
+static int js_function_bind_shaped(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, JSValue *out);
 static JSValue js_function_call(JSContext *ctx, JSValueConst this_val,
                                 int argc, JSValueConst *argv);
 static JSValue js_error_constructor(JSContext *ctx, JSValueConst new_target,
@@ -82373,6 +82376,19 @@ int qjs_aot_call_c(JSContext *ctx, int site, int cproto, int na, JSValue callee,
             *out = rv;
             return 1;
         }
+        /* `F.bind(thisArg, ...)` of a bytecode function the cached bound shape applies to (js_function_bind_shaped): it runs no
+           JS, so it needs no frame */
+        if (p->u.cfunc.c_function.generic == js_function_bind && p->u.cfunc.cproto == JS_CFUNC_generic && na >= 1 &&
+            JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT &&
+            JS_VALUE_GET_OBJ(this_obj)->class_id == JS_CLASS_BYTECODE_FUNCTION) {
+            int br = js_function_bind_shaped(ctx, this_obj, na, argv, &rv);
+
+            if (br != 0) {
+                if (br > 0)
+                    *out = rv;
+                return br;
+            }
+        }
         /* `B.call(thisArg, ...)` of a builtin B: the builtin's own frameless call with the
            receiver and arguments it forwards, when B takes that call without a frame; else the
            general call below. */
@@ -102643,17 +102659,78 @@ static JSValue js_function_call(JSContext *ctx, JSValueConst this_val,
     }
 }
 
+/* The bound function's object block: the JSBoundFunction lives after its inline properties (js_bound_function_finalizer frees no
+   block). */
+static void js_bound_function_fill(JSContext *ctx, JSObject *p, JSValueConst this_val, int arg_count, JSValueConst *argv)
+{
+    JSBoundFunction *bf;
+    int i;
+
+    bf = (JSBoundFunction *)((JSProperty *)((uint8_t *)p + js_object_body_size(JS_CLASS_BOUND_FUNCTION)) +
+                             p->prop_inline_cap);
+    bf->func_obj = js_dup(this_val);
+    bf->this_val = js_dup(argv[0]);
+    bf->argc = arg_count;
+    for(i = 0; i < arg_count; i++)
+        bf->argv[i] = js_dup(argv[i + 1]);
+    p->u.bound_function = bf;
+}
+
+/* `F.bind(...)` of a bytecode function `tp` whose prototype is the cached bound shape's, which owns `length` (an int) and `name`
+   (the string whose "bound " form is cached) as data properties: the object is made from the cached shape, and nothing the generic
+   path reads runs code. Returns 0 when the cache does not apply (nothing was done), 1 with the function in *out, -1 on an
+   exception. `argc` is at least 1. */
+static int js_function_bind_shaped(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, JSValue *out)
+{
+    JSObject *tp = JS_VALUE_GET_OBJ(this_val), *p;
+    JSShapeProperty *lprs, *nprs;
+    JSProperty *lpr, *npr, props[2];
+    JSValue func_obj;
+    int arg_count = max_int(0, argc - 1), len1;
+    uint32_t bf_words;
+
+    if (ctx->bind_shape == NULL || ctx->bind_shape->proto != tp->shape->proto)
+        return 0;
+    lprs = find_own_property(&lpr, tp, JS_ATOM_length);
+    nprs = find_own_property(&npr, tp, JS_ATOM_name);
+    if (!lprs || !nprs || (lprs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL ||
+        (nprs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL ||
+        JS_VALUE_GET_TAG(lpr->u.value) != JS_TAG_INT ||
+        JS_VALUE_GET_TAG(npr->u.value) != JS_TAG_STRING ||
+        JS_VALUE_GET_STRING(npr->u.value) != ctx->bind_name_key)
+        return 0;
+    len1 = JS_VALUE_GET_INT(lpr->u.value);
+    bf_words = (uint32_t)((sizeof(JSBoundFunction) + arg_count * sizeof(JSValue) + sizeof(JSValue) - 1) / sizeof(JSValue));
+    props[0].u.value = js_int32(len1 <= arg_count ? 0 : len1 - arg_count);
+    props[1].u.value = js_dup(ctx->bind_name_val);
+    func_obj = JS_NewObjectFromShapeCapExtra(ctx, js_dup_shape(ctx->bind_shape), JS_CLASS_BOUND_FUNCTION, props, 0, bf_words);
+    if (JS_IsException(func_obj))
+        return -1;
+    p = JS_VALUE_GET_OBJ(func_obj);
+    p->is_constructor = JS_IsConstructor(ctx, this_val);
+    js_bound_function_fill(ctx, p, this_val, arg_count, argv);
+    js_aot_content_last(ctx->rt, p);
+    *out = func_obj;
+    return 1;
+}
+
 static JSValue js_function_bind(JSContext *ctx, JSValueConst this_val,
                                 int argc, JSValueConst *argv)
 {
-    JSBoundFunction *bf;
     JSValue func_obj, name1, len_val;
     JSObject *p;
-    int arg_count, i, ret, bound_shaped = 0;
+    int arg_count, ret;
     uint32_t bf_words;
 
     if (check_function(ctx, this_val))
         return JS_EXCEPTION;
+    if (JS_VALUE_GET_OBJ(this_val)->class_id != JS_CLASS_PROXY) {
+        ret = js_function_bind_shaped(ctx, this_val, argc, argv, &func_obj);
+        if (ret < 0)
+            return JS_EXCEPTION;
+        if (ret > 0)
+            return func_obj;
+    }
 
     JSValue prototype = JS_GetPrototype(ctx, this_val);
 
@@ -102663,33 +102740,7 @@ static JSValue js_function_bind(JSContext *ctx, JSValueConst this_val,
     arg_count = max_int(0, argc - 1);
     /* the JSBoundFunction lives in the object's own block, after its inline properties (js_bound_function_finalizer frees no block) */
     bf_words = (uint32_t)((sizeof(JSBoundFunction) + arg_count * sizeof(JSValue) + sizeof(JSValue) - 1) / sizeof(JSValue));
-    func_obj = JS_UNDEFINED;
-    /* The cached shape applies when the target owns `length` (an int) and `name` (the string whose "bound " form is cached) as data
-       properties: the reads the generic path makes then find exactly those values and run no code. */
-    if (ctx->bind_shape != NULL && JS_VALUE_GET_TAG(prototype) == JS_TAG_OBJECT &&
-        ctx->bind_shape->proto == JS_VALUE_GET_OBJ(prototype)) {
-        JSObject *tp = JS_VALUE_GET_OBJ(this_val);
-        JSShapeProperty *lprs, *nprs;
-        JSProperty *lpr, *npr;
-
-        lprs = find_own_property(&lpr, tp, JS_ATOM_length);
-        nprs = find_own_property(&npr, tp, JS_ATOM_name);
-        if (lprs && nprs && (lprs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL &&
-            (nprs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL &&
-            JS_VALUE_GET_TAG(lpr->u.value) == JS_TAG_INT &&
-            JS_VALUE_GET_TAG(npr->u.value) == JS_TAG_STRING &&
-            JS_VALUE_GET_STRING(npr->u.value) == ctx->bind_name_key) {
-            JSProperty props[2];
-            int len1 = JS_VALUE_GET_INT(lpr->u.value);
-
-            props[0].u.value = js_int32(len1 <= arg_count ? 0 : len1 - arg_count);
-            props[1].u.value = js_dup(ctx->bind_name_val);
-            func_obj = JS_NewObjectFromShapeCapExtra(ctx, js_dup_shape(ctx->bind_shape),
-                                                     JS_CLASS_BOUND_FUNCTION, props, 0, bf_words);
-            bound_shaped = 1;
-        }
-    }
-    if (!bound_shaped) {
+    {
         JSObject *proto = object_or_null(prototype);
         JSShape *sh = find_hashed_shape_proto(ctx->rt, proto);
         sh = sh ? js_dup_shape(sh) : js_new_shape(ctx, proto);
@@ -102703,19 +102754,7 @@ static JSValue js_function_bind(JSContext *ctx, JSValueConst this_val,
         return JS_EXCEPTION;
     p = JS_VALUE_GET_OBJ(func_obj);
     p->is_constructor = JS_IsConstructor(ctx, this_val);
-    bf = (JSBoundFunction *)((JSProperty *)((uint8_t *)p + js_object_body_size(JS_CLASS_BOUND_FUNCTION)) +
-                             p->prop_inline_cap);
-    bf->func_obj = js_dup(this_val);
-    bf->this_val = js_dup(argv[0]);
-    bf->argc = arg_count;
-    for(i = 0; i < arg_count; i++) {
-        bf->argv[i] = js_dup(argv[i + 1]);
-    }
-    p->u.bound_function = bf;
-    if (bound_shaped) {
-        js_aot_content_last(ctx->rt, p);
-        return func_obj;
-    }
+    js_bound_function_fill(ctx, p, this_val, arg_count, argv);
 
     /* A target that owns `length` and `name` as data properties (every function no one has redefined them on): the
        reads below find exactly those values and run no code, and the new object has neither property yet, so each is
