@@ -5135,6 +5135,8 @@ _Static_assert(sizeof(YCls) == 64, "YCls size matches the prelude");
 YCls qjs_ycls[Y_NCLS];
 __attribute__((constructor)) static void y_cls_init(void) { int b; for (b = 0; b < Y_NCLS; b++) qjs_ycls[b].bump = (uint8_t *)1; }
 static const uint32_t y_chunk_sz = 65536; static uint32_t y_nursery_max = 32, y_nurs_n, y_nurs_cap, y_all_n, y_all_cap;
+/* Set when an append refused for the nursery asked for a collection; cleared by the collection, so one fill asks once. */
+static uint8_t y_acc_trip;
 static YChunk **y_nurs, **y_pool, **y_all; static uint32_t y_pool_n, y_pool_cap;
 /* the runtime that owns the nursery, NULL when none does; exported so a compiled unit's inline allocation tests it before taking a cell */
 JSRuntime *qjs_y_rt;
@@ -13581,6 +13583,7 @@ static void y_collect(JSRuntime *rt)
     }
     cells = (uint32_t)y_abytes; y_abytes = 0; y_budget = 0;
     if (y_livecells > y_livepeak) y_livepeak = y_livecells;
+    y_acc_trip = 0;
     y_nurs_n = 0; for (kb = 0; kb < Y_NCLS; kb++) { qjs_ycls[kb].cur = NULL; qjs_ycls[kb].bump = (uint8_t *)1; qjs_ycls[kb].end = NULL; } y_roots_n = 0; if (y_sites > 0) y_roots_cap = 0;
     y_cnt[1] += cells; y_cnt[2] += ns; y_cnt[3] += cells - ns;
     y_site_eval();
@@ -32484,6 +32487,14 @@ static int regvm_accum_append_u(JSContext *ctx, JSFunctionBytecode *b,
        property, which an in-place append would change. The counts prove
        nothing until the next minor collection promotes or frees them. */
     if (__atomic_load_n(&y_rt, __ATOMIC_ACQUIRE) == ctx->rt && y_nurs_n != 0) {
+        /* The append that cannot extend the string copies it whole (or, past the rope length, makes a rope): the nursery is collected
+           instead, once per fill, at the next poll (a compiled loop polls only every interrupt budget, so the budget is cut to one), and
+           the appends after it extend the string in place. */
+        if (p1->len >= 64 && !y_acc_trip) {
+            y_acc_trip = 1;
+            qjs_y_trip(ctx);
+            ctx->interrupt_counter = 1;
+        }
         ACC_WHY(AC_OWNED);
         return 0;
     }
