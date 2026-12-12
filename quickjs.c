@@ -961,6 +961,10 @@ struct JSRuntime {
     /* Prototype/global watchpoint bumps, counted because the AOT
        prototype-epoch guard assumes prototypes settle after startup. */
     uint64_t aot_epoch_bumps;
+    /* The digest of the last bytecode bound (aot_dg_b), so the load scan of a script just read reuses it; cleared when that
+       bytecode is freed. */
+    struct JSFunctionBytecode *aot_dg_b;
+    uint8_t aot_dg[16];
     /* Fact groups (see the block before js_aot_content_store); NULL until the first one is made. */
     struct JSAotFacts *aot_facts;
     /* The bundle tag of the unit this runtime is bound to (0: none). */
@@ -53649,7 +53653,10 @@ static void js_aot_facts_eval_scan(JSContext *ctx, JSFunctionBytecode *b)
 #if QJS_AOT
     if (qjs_aot_unit_script != NULL && b->regvm_code != NULL && b->regvm_len > 0 && !b->is_lazy) {
         uint8_t d[16];
-        js_aot_digest(b, d);
+        if (rt->aot_dg_b == b)
+            memcpy(d, rt->aot_dg, 16);
+        else
+            js_aot_digest(b, d);
         if (qjs_aot_unit_script(d))
             return;
     }
@@ -75898,6 +75905,8 @@ static void js_aot_bind(JSFunctionBytecode *b)
     if (!b->regvm_compiled || b->regvm_len <= 0 || b->is_lazy)
         return;
     js_aot_digest(b, digest);
+    b->realm->rt->aot_dg_b = b;
+    memcpy(b->realm->rt->aot_dg, digest, 16);
     {
         /* A runtime that does not own the unit interprets and registers nothing: its bytecodes must not be found by the owner's frames. */
         JSRuntime *own = __atomic_load_n(&js_aot_unit_owner, __ATOMIC_ACQUIRE);
@@ -94671,6 +94680,8 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     fn_sample_name(b);
 #endif
 #if QJS_AOT || QJS_AOT_GEN
+    if (rt->aot_dg_b == b)
+        rt->aot_dg_b = NULL;
     /* Release the polymorphic cache's shape references; it is allocated at bind
        time and is independent of the register PIC. */
     if (b->aot_poly != NULL) {
