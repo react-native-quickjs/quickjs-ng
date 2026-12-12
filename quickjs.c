@@ -35044,6 +35044,7 @@ static uint8_t *REGVM_CC regvm_t_delete(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_copy_props(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_to_propkey(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_to_object(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_append(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_load_bigint_i32(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_element(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_object_fill(REGVM_ARGS);
@@ -35230,7 +35231,7 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(add_brand, regvm_t_cold) \
     X(add_imm_s, regvm_t_add_imm_s) \
     X(add_imm_self_s, regvm_t_add_imm_self_s) \
-    X(append, regvm_t_cold) \
+    X(append, regvm_t_append) \
     X(apply_arguments, regvm_t_apply_arguments) \
     X(apply, regvm_t_apply) \
     X(define_field, regvm_t_define_field) \
@@ -40576,6 +40577,15 @@ static uint8_t *REGVM_CC regvm_t_to_object(REGVM_ARGS)
     if (JS_IsException(o))
         T_FAIL();
     T_SET_NEXT_P(d, o, T_SZ_RR);
+}
+
+/* A spread into an array literal: the window's array, index and source (registers w+1..w+3) are updated in place. */
+static uint8_t *REGVM_CC regvm_t_append(REGVM_ARGS)
+{
+    REGVM_CAPTURE_IP();
+    if (js_append_enumerate(ctx, &FR(T_REG(1) + 3 * (int)sizeof(JSValue))))
+        T_FAIL();
+    T_NEXT(T_SZ_R);
 }
 
 /* A BigInt literal that fits in 32 bits: a short BigInt, made without an allocation. */
@@ -72697,7 +72707,7 @@ static int regvm_code_has_op(const JSRegRopInfo *ri, const uint8_t *code, int le
  *     put_arg_xfer    `arg_owned`
  *   Read only prefix fields; unsafe only to keep the set of light-eligible
  *   functions fixed:
- *     branch_cmp_loc_reg, put_local_s1, get_arg_field, set_name
+ *     put_local_s1, get_arg_field, set_name
  *   get_arg_el, tail_call and tail_call_method.
  *
  * apply_arguments and construct are light-safe whatever their handler.
@@ -72713,7 +72723,6 @@ static bool regvm_op_light_unsafe(int op)
     case ROP_get_arg_el:
     case ROP_tail_call:
     case ROP_tail_call_method:
-    case ROP_branch_cmp_loc_reg:
     case ROP_special_object:
     case ROP_make_closure:
     case ROP_set_name:
