@@ -78397,6 +78397,84 @@ QJS_AOT_STUB int qjs_aot_switch_find(JSContext *ctx, void **tabp, JSValue disc, 
     return -1;
 }
 
+/* `o.name` that resolves, on a prototype up to 7 levels above a non-exotic receiver without it, to an accessor with a getter: the getter
+   called on o, a compiled one entered as compiled code enters it. `c` (a site's QJSAotGetPoly) learns up to 8 receiver shapes and their
+   getter: the getter is the same for every object of a learned shape while no prototype changes (aot_inval_epoch) and the shape is not
+   freed or edited (shape_obs_epoch, the shape being marked observed). Returns 1 with the owned result stored in frame register `off`, -1
+   with the exception pending, 0 with nothing done (every other case). */
+int qjs_aot_get_accessor(JSContext *ctx, JSRegRun *f, JSValue recv, JSAtom atom, QJSAotGetPoly *c, JSValue *fr, int off)
+{
+    JSRuntime *rt = ctx->rt;
+    JSObject *ro, *o, *g = NULL;
+    JSShape *sh;
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    JSValue r;
+    int i, k, depth;
+
+    if (JS_VALUE_GET_TAG(recv) != JS_TAG_OBJECT)
+        return 0;
+    ro = JS_VALUE_GET_OBJ(recv);
+    sh = ro->shape;
+    if (likely(c->iep == rt->aot_inval_epoch && c->oep == rt->shape_obs_epoch)) {
+        for (i = 0; i < c->n; i++)
+            if (c->sh[i] == sh) {
+                g = c->g[i];
+                goto call;
+            }
+    }
+    /* a site that learned nothing in 32 tries is not one of these: it stops asking */
+    if (c->n == 0 && c->fail >= 32)
+        return 0;
+    if (ro->is_exotic || find_own_property(&pr, ro, atom) != NULL)
+        goto fail;
+    o = sh->proto;
+    for (depth = 1; depth < 8 && o; depth++) {
+        if (o->is_exotic)
+            goto fail;
+        prs = find_own_property(&pr, o, atom);
+        if (prs) {
+            if ((prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || pr->u.getset.getter == NULL || !o->is_prototype)
+                goto fail;
+            g = pr->u.getset.getter;
+            break;
+        }
+        o = o->shape->proto;
+    }
+    if (g == NULL)
+        goto fail;
+    if (sh->is_hashed) {
+        sh->aot_observed = 1;
+        if (c->iep != rt->aot_inval_epoch || c->oep != rt->shape_obs_epoch) {
+            c->n = 0;
+            c->next = 0;
+            c->iep = rt->aot_inval_epoch;
+            c->oep = rt->shape_obs_epoch;
+        }
+        i = c->n < QJS_AOT_GETPOLY_N ? c->n++ : (c->next++ % QJS_AOT_GETPOLY_N);
+        c->sh[i] = sh;
+        c->g[i] = g;
+    }
+ call:
+    {
+        JSValue gv = JS_MKPTR(JS_TAG_OBJECT, g);
+
+        k = qjs_aot_call_light(ctx, f, 0, gv, recv, NULL, &r);
+        if (k == 0) {
+            r = JS_Call(ctx, gv, recv, 0, NULL);
+            k = JS_IsException(r) ? -1 : 1;
+        }
+    }
+    if (k < 0)
+        return -1;
+    qjs_aot_set_reg_p(ctx, fr, off, r);
+    return 1;
+ fail:
+    if (c->fail < 255)
+        c->fail++;
+    return 0;
+}
+
 /* `o.name` where the name resolves, on the object or up to 7 prototypes above it, to an accessor whose getter is a trivial getter
    (`return this.NAME` or `return this.#NAME` of an own plain data property): the value the interpreter's getter path answers without
    entering the getter, borrowed. 1 with *pv set; 0 with nothing done for every other case. Runs no JavaScript.

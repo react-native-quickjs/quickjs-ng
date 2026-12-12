@@ -683,6 +683,15 @@ QJS_AOT_STUB JSValueV qjs_aot_get_elem_str(JSContext *ctx, JSValue obj, JSValue 
 QJS_AOT_STUB JSValueV qjs_aot_get_elem_str_kc(JSContext *ctx, JSValue obj, JSValue key, int32_t *slot);
 QJS_AOT_STUB int qjs_aot_put_private_hit(JSContext *ctx, JSValue obj, JSValue name, JSValue val);
 QJS_AOT_STUB int qjs_aot_get_getter_fill(JSContext *ctx, JSValue recv, JSAtom atom, void *cache, JSValue *pv);
+/* A site's cache of prototype getters by receiver shape (qjs_aot_get_accessor). */
+#define QJS_AOT_GETPOLY_N 8
+typedef struct QJSAotGetPoly {
+    uint32_t iep, oep;
+    uint8_t n, next, fail;
+    const void *sh[QJS_AOT_GETPOLY_N];
+    struct JSObject *g[QJS_AOT_GETPOLY_N];
+} QJSAotGetPoly;
+int qjs_aot_get_accessor(JSContext *ctx, JSRegRun *f, JSValue recv, JSAtom atom, QJSAotGetPoly *c, JSValue *fr, int off);
 QJS_AOT_STUB int qjs_aot_define_field_hit(JSContext *ctx, JSRegRun *f, JSValue obj, JSAtom atom, JSValue val);
 QJS_AOT_STUB int qjs_aot_switch_find(JSContext *ctx, void **tabp, JSValue disc, const uint8_t *code, const uint32_t *offs, int n);
 QJS_AOT_STUB int qjs_aot_put_add_a(JSContext *ctx, JSRegRun *f, JSValue recv, JSValue v, int site, uint32_t atom);
