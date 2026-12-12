@@ -23449,22 +23449,65 @@ static JSBigInt *js_bigint_neg(JSContext *ctx, const JSBigInt *a)
     return js_bigint_add(ctx, b, a, 1);
 }
 
+
+/* The length of the normalized two's complement number in tab[0..l-1]: the sign limbs that repeat the sign bit of the limb below
+   are dropped. */
+static int js_bigint_norm_len(const js_limb_t *tab, int l)
+{
+    js_limb_t v;
+    while (l > 1) {
+        v = tab[l - 1];
+        if ((v != 0 && v != -1) || (v & 1) != (tab[l - 2] >> (JS_LIMB_BITS - 1)))
+            break;
+        l--;
+    }
+    return l;
+}
+
+/* A new bigint of the normalized number in tab[0..l-1]. */
+static JSBigInt *js_bigint_from_limbs(JSContext *ctx, const js_limb_t *tab, int l)
+{
+    JSBigInt *r;
+    l = js_bigint_norm_len(tab, l);
+    r = js_bigint_new(ctx, l);
+    if (!r)
+        return NULL;
+    memcpy(r->tab, tab, l * sizeof(tab[0]));
+    return r;
+}
+
+/* The limbs a product or a division works in (for a division: the dividend with two limbs of room, the divisor, the quotient
+   with its sign limb) are on the stack up to this many, and the result is allocated once at its normalized length; longer
+   work takes the heap. */
+#define JS_BIGINT_STACK_LIMBS 1024
+
 static JSBigInt *js_bigint_mul(JSContext *ctx, const JSBigInt *a,
                                const JSBigInt *b)
 {
+    js_limb_t sbuf[JS_BIGINT_STACK_LIMBS];
+    js_limb_t *t;
     JSBigInt *r;
+    int n = a->len + b->len;
 
-    r = js_bigint_new(ctx, a->len + b->len);
-    if (!r)
-        return NULL;
-    js_mp_mul_basecase(r->tab, a->tab, a->len, b->tab, b->len);
+    if (n > (int)countof(sbuf)) {
+        r = js_bigint_new(ctx, n);
+        if (!r)
+            return NULL;
+        t = r->tab;
+    } else {
+        r = NULL;
+        t = sbuf;
+    }
+    js_mp_mul_basecase(t, a->tab, a->len, b->tab, b->len);
     /* correct the result if negative operands (no overflow is
        possible) */
     if (js_bigint_sign(a))
-        js_mp_sub(r->tab + a->len, r->tab + a->len, b->tab, b->len, 0);
+        js_mp_sub(t + a->len, t + a->len, b->tab, b->len, 0);
     if (js_bigint_sign(b))
-        js_mp_sub(r->tab + b->len, r->tab + b->len, a->tab, a->len, 0);
-    return js_bigint_normalize(ctx, r);
+        js_mp_sub(t + b->len, t + b->len, a->tab, a->len, 0);
+    if (r)
+        return js_bigint_normalize(ctx, r);
+    return js_bigint_from_limbs(ctx, t, n);
 }
 
 /* return the division or the remainder. 'b' must be != 0. return NULL
@@ -23472,9 +23515,10 @@ static JSBigInt *js_bigint_mul(JSContext *ctx, const JSBigInt *a,
 static JSBigInt *js_bigint_divrem(JSContext *ctx, const JSBigInt *a,
                                   const JSBigInt *b, bool is_rem)
 {
-    JSBigInt *r, *q;
-    js_limb_t *tabb, h;
-    int na, nb, a_sign, b_sign, shift;
+    JSBigInt *res;
+    js_limb_t sbuf[JS_BIGINT_STACK_LIMBS];
+    js_limb_t *buf, *ra, *tabb, *tabq, h;
+    int na, nb, a_sign, b_sign, shift, need;
 
     if (b->len == 1 && b->tab[0] == 0) {
         JS_ThrowRangeError(ctx, "BigInt division by zero");
@@ -23486,23 +23530,27 @@ static JSBigInt *js_bigint_divrem(JSContext *ctx, const JSBigInt *a,
     na = a->len;
     nb = b->len;
 
-    r = js_bigint_new(ctx, na + 2);
-    if (!r)
-        return NULL;
-    if (a_sign) {
-        js_mp_neg(r->tab, a->tab, na);
+    need = (na + 2) + nb + (na + 2);
+    if (need <= JS_BIGINT_STACK_LIMBS) {
+        buf = sbuf;
     } else {
-        memcpy(r->tab, a->tab, na * sizeof(a->tab[0]));
+        buf = js_malloc(ctx, need * sizeof(buf[0]));
+        if (!buf)
+            return NULL;
+    }
+    ra = buf;
+    tabb = ra + na + 2;
+    tabq = tabb + nb;
+
+    if (a_sign) {
+        js_mp_neg(ra, a->tab, na);
+    } else {
+        memcpy(ra, a->tab, na * sizeof(a->tab[0]));
     }
     /* normalize */
-    while (na > 1 && r->tab[na - 1] == 0)
+    while (na > 1 && ra[na - 1] == 0)
         na--;
 
-    tabb = js_malloc(ctx, nb * sizeof(tabb[0]));
-    if (!tabb) {
-        js_free(ctx, r);
-        return NULL;
-    }
     if (b_sign) {
         js_mp_neg(tabb, b->tab, nb);
     } else {
@@ -23514,15 +23562,15 @@ static JSBigInt *js_bigint_divrem(JSContext *ctx, const JSBigInt *a,
 
     /* trivial case if 'a' is small */
     if (na < nb) {
-        js_free(ctx, r);
-        js_free(ctx, tabb);
+        if (buf != sbuf)
+            js_free(ctx, buf);
         if (is_rem) {
             /* r = a */
-            r = js_bigint_new(ctx, a->len);
-            if (!r)
+            res = js_bigint_new(ctx, a->len);
+            if (!res)
                 return NULL;
-            memcpy(r->tab, a->tab, a->len * sizeof(a->tab[0]));
-            return r;
+            memcpy(res->tab, a->tab, a->len * sizeof(a->tab[0]));
+            return res;
         } else {
             /* q = 0 */
             return js_bigint_new_si(ctx, 0);
@@ -23533,41 +23581,31 @@ static JSBigInt *js_bigint_divrem(JSContext *ctx, const JSBigInt *a,
     shift = js_limb_clz(tabb[nb - 1]);
     if (shift != 0) {
         js_mp_shl(tabb, tabb, nb, shift);
-        h = js_mp_shl(r->tab, r->tab, na, shift);
+        h = js_mp_shl(ra, ra, na, shift);
         if (h != 0)
-            r->tab[na++] = h;
+            ra[na++] = h;
     }
 
-    q = js_bigint_new(ctx, na - nb + 2); /* one more limb for the sign */
-    if (!q) {
-        js_free(ctx, r);
-        js_free(ctx, tabb);
-        return NULL;
-    }
-
-    //    js_bigint_dump1(ctx, "a", r->tab, na);
-    //    js_bigint_dump1(ctx, "b", tabb, nb);
-    js_mp_divnorm(q->tab, r->tab, na, tabb, nb);
-    js_free(ctx, tabb);
+    js_mp_divnorm(tabq, ra, na, tabb, nb);
 
     if (is_rem) {
-        js_free(ctx, q);
         if (shift != 0)
-            js_mp_shr(r->tab, r->tab, nb, shift, 0);
-        r->tab[nb++] = 0;
+            js_mp_shr(ra, ra, nb, shift, 0);
+        ra[nb++] = 0;
         if (a_sign)
-            js_mp_neg(r->tab, r->tab, nb);
-        r = js_bigint_normalize1(ctx, r, nb);
-        return r;
+            js_mp_neg(ra, ra, nb);
+        res = js_bigint_from_limbs(ctx, ra, nb);
     } else {
-        js_free(ctx, r);
-        q->tab[na - nb + 1] = 0;
+        int nq = na - nb + 2;
+        tabq[na - nb + 1] = 0;
         if (a_sign ^ b_sign) {
-            js_mp_neg(q->tab, q->tab, q->len);
+            js_mp_neg(tabq, tabq, nq);
         }
-        q = js_bigint_normalize(ctx, q);
-        return q;
+        res = js_bigint_from_limbs(ctx, tabq, nq);
     }
+    if (buf != sbuf)
+        js_free(ctx, buf);
+    return res;
 }
 
 /* and, or, xor */
