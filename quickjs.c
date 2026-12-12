@@ -38689,15 +38689,20 @@ static uint8_t *REGVM_CC regvm_t_get_element(REGVM_ARGS)
         JSString *ks = JS_VALUE_GET_STRING(k);
         JSValue pv;
 
+        /* A read by name is no dense element: the profile records it as the miss below does, so a site that also
+           reads arrays is not compiled as an array read only. */
         if (js_forinreg_lookup(ctx->rt, p, k, &pv)) {
+            AOT_PROF_ELEM(f->b, JS_UNDEFINED, 1);
             T_SET_NEXT_P(d, pv, T_SZ_RRR);
         }
         if (likely(ks->atom_type == JS_ATOM_TYPE_STRING)) {
             JSProperty *pr;
             JSShapeProperty *prs = find_own_property(&pr, p, js_get_atom_index(ctx->rt, ks));
 
-            if (prs != NULL && !(prs->flags & JS_PROP_TMASK))
+            if (prs != NULL && !(prs->flags & JS_PROP_TMASK)) {
+                AOT_PROF_ELEM(f->b, JS_UNDEFINED, 1);
                 T_SET_NEXT_B(d, pr->u.value, T_SZ_RRR);
+            }
         }
     }
     /* Not a dense array element and not a typed array's: the profile records the miss. */
