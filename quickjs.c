@@ -473,6 +473,9 @@ extern int qjs_aot_layout_ctor(const uint8_t digest[16]) __attribute__((weak));
 extern void qjs_aot_layout_fn_created(JSContext *ctx, JSValue fn,
                                       const uint8_t digest[16])
     __attribute__((weak));
+/* Whether a digest names the top-level function of a script the unit was generated from, evaluated for the first time (the unit
+   marks it seen). Weak, so a build with no unit links. */
+extern int qjs_aot_unit_script(const uint8_t digest[16]) __attribute__((weak));
 typedef struct JSString JSString;
 typedef struct JSString JSAtomStruct;
 typedef struct JSStringRope JSStringRope;
@@ -53387,6 +53390,17 @@ static void js_aot_facts_eval_scan(JSContext *ctx, JSFunctionBytecode *b)
     int i, j;
     if (F == NULL || F->n == 0 || (js_aot_facts_off_mask() & (1u << 31)))
         return;
+    /* A script the unit was generated from, evaluated for the first time (the program's own files, loaded one after another), is
+       part of the closed world the unit's analysis read: every store it makes was counted there, as for the first script, which no
+       fact predates. A second evaluation of it (another realm, a reload) and all other code are scanned. */
+#if QJS_AOT
+    if (qjs_aot_unit_script != NULL && b->regvm_code != NULL && b->regvm_len > 0 && !b->is_lazy) {
+        uint8_t d[16];
+        js_aot_digest(b, d);
+        if (qjs_aot_unit_script(d))
+            return;
+    }
+#endif
     s.n = 0;
     s.dyn = false;
     js_aot_scan_bytecode(b, &s, 0);
