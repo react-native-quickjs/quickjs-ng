@@ -22924,6 +22924,10 @@ static void js_mpw_mul(js_mpw_t *result, const js_mpw_t *op1, int n1, const js_m
 
 /* js_mp_divnorm on words: taba[0..na-1] / tabb[0..nb-1], nb >= 2, tabb[nb - 1] >= 2^63, na >= nb. taba keeps the
    remainder, tabq[0..na-nb] the quotient. */
+/* The last divisor word and its reciprocal: code that reduces modulo one number divides by the same top word every time, and
+   the reciprocal is a 128-bit division. Per thread, since it is shared by every runtime the thread runs. */
+static _Thread_local js_mpw_t js_mpw_inv_d, js_mpw_inv_v;
+
 static void js_mpw_divnorm(js_mpw_t *tabq, js_mpw_t *taba, int na, const js_mpw_t *tabb, int nb)
 {
     js_mpw_t r, a, c, q, v, b1, b1_inv;
@@ -22931,7 +22935,14 @@ static void js_mpw_divnorm(js_mpw_t *tabq, js_mpw_t *taba, int na, const js_mpw_
 
     b1 = tabb[nb - 1];
     n = na - nb;
-    b1_inv = js_mpw_udiv1norm_init(b1);
+    /* b1 >= 2^63, so the initial zero key never matches */
+    if (likely(b1 == js_mpw_inv_d)) {
+        b1_inv = js_mpw_inv_v;
+    } else {
+        b1_inv = js_mpw_udiv1norm_init(b1);
+        js_mpw_inv_d = b1;
+        js_mpw_inv_v = b1_inv;
+    }
     q = 1;
     for(j = nb - 1; j >= 0; j--) {
         if (taba[n + j] != tabb[j]) {
