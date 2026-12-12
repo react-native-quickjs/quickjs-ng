@@ -79620,6 +79620,44 @@ slow:
     return 1;
 }
 
+/* The rest array of frame f from argument `first` on, what ROP_rest makes: for compiled code that did not make it where it was defined and
+   needs it now. Returns 0 with the (owned) array in *out, or -1 with the exception pending. */
+int qjs_aot_rest_make(JSContext *ctx, JSRegRun *f, int first, JSValue *out)
+{
+    int argc = f->argc, i2 = min_int(first, argc), n2 = argc - i2;
+    JSValue v = regvm_array_from_regs(ctx, n2 ? &f->arg_buf[i2] : NULL, n2);
+
+    if (JS_IsException(v))
+        return -1;
+    *out = v;
+    return 0;
+}
+
+/* `fn(...prefix, ...rest)` where `rest` is frame f's rest array from argument `first` on and was never made (v: fn, this, np prefix values; all
+   borrowed). A fresh rest array spreads to exactly its elements while array iteration is pristine, so the call takes the arguments directly.
+   Returns 1 with the (owned) result in *out, -1 with the exception pending, or 0 when the array must be made and spread as the bytecode does. */
+int qjs_aot_spread_call_rest(JSContext *ctx, const JSValue *v, int np, JSRegRun *f, int first, JSValue *out)
+{
+    JSValue args[8], ret;
+    int i, n, argc = f->argc, i2 = min_int(first, argc), nr = argc - i2;
+
+    n = np + nr;
+    if (n > 8 || !js_array_iter_protos_pristine(ctx))
+        return 0;
+    /* owned copies: a callee entered on the caller's argument vector writes its arguments in place */
+    for (i = 0; i < np; i++)
+        args[i] = js_dup(v[2 + i]);
+    for (i = 0; i < nr; i++)
+        args[np + i] = js_dup(f->arg_buf[i2 + i]);
+    ret = JS_Call(ctx, v[0], v[1], n, vc(args));
+    for (i = 0; i < n; i++)
+        JS_FreeValue(ctx, args[i]);
+    if (JS_IsException(ret))
+        return -1;
+    *out = ret;
+    return 1;
+}
+
 /* `[...prefix, ...src1, ...src2]` (v: two unused slots, np prefix values, ns iterables; all borrowed), what the bytecode builds with an empty array
    and an append per iterable, for compiled code that skipped them: when every iterable is a pristine packed Array and the list is at most
    JS_YARR_MAX long, the array is made at its final size in one allocation; otherwise as the bytecode makes it. Returns 1 with the (owned) array
