@@ -35043,6 +35043,8 @@ static uint8_t *REGVM_CC regvm_t_define_private(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_delete(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_copy_props(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_to_propkey(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_to_object(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_load_bigint_i32(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_element(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_object_fill(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_arg_el(REGVM_ARGS);
@@ -35283,7 +35285,7 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(iter_start, regvm_t_cold) \
     X(iterator_call, regvm_t_cold) \
     X(iterator_next, regvm_t_cold) \
-    X(load_bigint_i32, regvm_t_cold) \
+    X(load_bigint_i32, regvm_t_load_bigint_i32) \
     X(load_i32, regvm_t_load_i32) \
     X(local_check, regvm_t_local_check) \
     X(local_check_init, regvm_t_local_check_init) \
@@ -35343,7 +35345,7 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(tail_call_method, regvm_t_tail_call_method) \
     X(throw, regvm_t_throw) \
     X(throw_error, regvm_t_cold) \
-    X(to_object, regvm_t_cold) \
+    X(to_object, regvm_t_to_object) \
     X(to_propkey, regvm_t_to_propkey) \
     X(to_propkey2, regvm_t_cold) \
     X(using_check, regvm_t_cold) \
@@ -40559,6 +40561,27 @@ static uint8_t *REGVM_CC regvm_t_to_propkey(REGVM_ARGS)
     if (JS_IsException(key))
         T_FAIL();
     T_SET_NEXT_P(d, key, T_SZ_RR);
+}
+
+/* The operand of a destructuring: an object is its own result; anything else is converted, or throws for null and undefined. */
+static uint8_t *REGVM_CC regvm_t_to_object(REGVM_ARGS)
+{
+    int d = T_REG(1);
+    JSValue v = FR(T_REG(3)), o;
+
+    if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT))
+        T_SET_NEXT_B(d, v, T_SZ_RR);
+    REGVM_CAPTURE_IP();
+    o = JS_ToObject(ctx, v);
+    if (JS_IsException(o))
+        T_FAIL();
+    T_SET_NEXT_P(d, o, T_SZ_RR);
+}
+
+/* A BigInt literal that fits in 32 bits: a short BigInt, made without an allocation. */
+static uint8_t *REGVM_CC regvm_t_load_bigint_i32(REGVM_ARGS)
+{
+    T_SET_NEXT_P(T_REG(1), __JS_NewShortBigInt(ctx, T_I32(3)), T_SZ_RI32);
 }
 
 static uint8_t *REGVM_CC regvm_t_define_private(REGVM_ARGS)
