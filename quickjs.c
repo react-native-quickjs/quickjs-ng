@@ -1587,6 +1587,8 @@ struct JSContext {
     uint16_t re_snap_idx[JS_RE_SNAP_N];
     uint8_t re_snap_getter[JS_RE_SNAP_N];
     JSReReq *re_req;       /* JS_RE_REQ_SLOTS entries, allocated on first use */
+    /* aot_pic_epoch + 1 when RegExp.prototype's flag accessors were last found to be the built-in ones (0: not known) */
+    uint32_t re_flags_ep;
     int re_snap_n;
     int re_species_idx;
     JSValue re_species;
@@ -111787,6 +111789,21 @@ static bool js_re_proto_flags_pristine(JSContext *ctx, JSObject *proto)
     return true;
 }
 
+/* js_re_proto_flags_pristine, kept while aot_pic_epoch has not moved: the prototype is marked, so every write to it that can change
+   an accessor moves the epoch. Only a true answer is kept. */
+static bool js_re_proto_flags_pristine_cached(JSContext *ctx, JSObject *proto)
+{
+    uint32_t ep = ctx->rt->aot_pic_epoch + 1;
+
+    if (likely(ctx->re_flags_ep == ep && ep != 0))
+        return true;
+    js_aot_mark_prototype(ctx->rt, proto);
+    if (!js_re_proto_flags_pristine(ctx, proto))
+        return false;
+    ctx->re_flags_ep = ctx->rt->aot_pic_epoch + 1;
+    return true;
+}
+
 /* True if no own property of the receiver can shadow a flag accessor.  A plain
    RegExp instance carries exactly one own property, lastIndex.  Deleted slots
    still occupy prop_count, so this is conservative in the safe direction. */
@@ -111818,7 +111835,7 @@ static JSValue js_regexp_get_flags(JSContext *ctx, JSValueConst this_val)
             JS_VALUE_GET_TAG(ctx->class_proto[JS_CLASS_REGEXP]) == JS_TAG_OBJECT &&
             proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_REGEXP]) &&
             js_re_instance_unshadowed(o) &&
-            js_re_proto_flags_pristine(ctx, proto)) {
+            js_re_proto_flags_pristine_cached(ctx, proto)) {
             int fl = lre_get_flags(str8(o->u.regexp.bytecode));
             int i;
             for (i = 0; i < 8; i++)
