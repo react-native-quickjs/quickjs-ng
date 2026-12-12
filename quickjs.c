@@ -26416,6 +26416,13 @@ static no_inline __exception int js_binary_arith_slow(JSContext *ctx, JSValue *s
         }
         return 0;
     }
+    /* two bigints are already numeric: no conversion can run, so they go to the bigint arithmetic directly */
+    if ((tag1 == JS_TAG_SHORT_BIG_INT || tag1 == JS_TAG_BIG_INT) &&
+        (tag2 == JS_TAG_SHORT_BIG_INT || tag2 == JS_TAG_BIG_INT)) {
+        sp[-2] = JS_UNDEFINED;
+        sp[-1] = JS_UNDEFINED;
+        goto slow_big_int;
+    }
     /* the slot must not name a value the helper no longer owns */
 sp[-2] = JS_UNDEFINED;
     op1 = JS_ToNumericFree(ctx, op1);
