@@ -682,6 +682,7 @@ QJS_AOT_STUB JSValueV qjs_aot_get_elem_str(JSContext *ctx, JSValue obj, JSValue 
 /* qjs_aot_get_elem_str, with the slot of the own data property it read (or -1) in *slot. */
 QJS_AOT_STUB JSValueV qjs_aot_get_elem_str_kc(JSContext *ctx, JSValue obj, JSValue key, int32_t *slot);
 QJS_AOT_STUB int qjs_aot_put_private_hit(JSContext *ctx, JSValue obj, JSValue name, JSValue val);
+void qjs_aot_entry_rebind(JSContext *ctx);
 QJS_AOT_STUB int qjs_aot_get_getter_fill(JSContext *ctx, JSValue recv, JSAtom atom, void *cache, JSValue *pv);
 /* A site's cache of prototype getters by receiver shape (qjs_aot_get_accessor). */
 #define QJS_AOT_GETPOLY_N 8

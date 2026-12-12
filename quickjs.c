@@ -78574,6 +78574,14 @@ QJS_AOT_STUB int qjs_aot_put_private_hit(JSContext *ctx, JSValue obj, JSValue na
     return 1;
 }
 
+/* A compiled entry validates its per-body statics for a second bytecode of its function at the same epoch: the invalidation epoch
+   moves first, so a running activation of the other bytecode leaves at its next post-call check instead of reading a static
+   rewritten under it. */
+void qjs_aot_entry_rebind(JSContext *ctx)
+{
+    AOT_EPOCH_BUMP(ctx->rt, 12);
+}
+
 /* Add the absent own property `prop` = val (configurable, writable, enumerable) to an extensible object, as the define handler does:
    the cached add transition when this shape has made it before, else add_property, which then fills the cache. 1 when added; 0 with
    nothing done when the property exists, the object is not extensible or memory runs out. */
