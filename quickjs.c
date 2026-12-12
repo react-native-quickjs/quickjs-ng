@@ -79649,10 +79649,15 @@ int qjs_aot_spread_call_rest(JSContext *ctx, const JSValue *v, int np, JSRegRun 
         args[i] = js_dup(v[2 + i]);
     for (i = 0; i < nr; i++)
         args[np + i] = js_dup(f->arg_buf[i2 + i]);
-    ret = JS_Call(ctx, v[0], v[1], n, vc(args));
-    for (i = 0; i < n; i++)
-        JS_FreeValue(ctx, args[i]);
-    if (JS_IsException(ret))
+    /* a compiled callee is entered as compiled code enters it, with no interpreter activation */
+    i = qjs_aot_call_light(ctx, f, n, v[0], v[1], args, &ret);
+    if (i == 0) {
+        ret = JS_Call(ctx, v[0], v[1], n, vc(args));
+        i = JS_IsException(ret) ? -1 : 1;
+    }
+    for (int k = 0; k < n; k++)
+        JS_FreeValue(ctx, args[k]);
+    if (i < 0)
         return -1;
     *out = ret;
     return 1;
