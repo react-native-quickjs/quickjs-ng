@@ -22807,6 +22807,163 @@ static js_limb_t js_mp_add_mul1(js_limb_t *tabr, const js_limb_t *taba, js_limb_
     return l;
 }
 
+#if defined(__SIZEOF_INT128__)
+/* The product and the division of long operands run on 64-bit words: two limbs, low one first, make one word, so the
+   schoolbook loops do a quarter of the steps of the limb loops. The words live in stack buffers; longer operands keep
+   the limb loops. */
+#define JS_MP_W_MIN 4        /* the shortest operand, in limbs, worth packing */
+#define JS_MP_W_MAX 128      /* the longest operand, in words, the stack buffers hold */
+typedef uint64_t js_mpw_t;
+typedef unsigned __int128 js_mpdw_t;
+
+/* w[0..nw-1] from the n limbs of t (the limbs past n read as zero). */
+static inline void js_mpw_pack(js_mpw_t *w, int nw, const js_limb_t *t, int n)
+{
+    int i;
+    for(i = 0; i < nw; i++) {
+        js_mpw_t lo = 2 * i < n ? t[2 * i] : 0;
+        js_mpw_t hi = 2 * i + 1 < n ? t[2 * i + 1] : 0;
+        w[i] = lo | (hi << 32);
+    }
+}
+
+/* the n limbs of t from w (the words hold at least n limbs). */
+static inline void js_mpw_unpack(js_limb_t *t, int n, const js_mpw_t *w)
+{
+    int i;
+    for(i = 0; i < n; i++)
+        t[i] = (js_limb_t)(w[i >> 1] >> ((i & 1) * 32));
+}
+
+static js_mpw_t js_mpw_add(js_mpw_t *res, const js_mpw_t *op1, const js_mpw_t *op2, int n)
+{
+    js_mpw_t carry = 0;
+    int i;
+    for(i = 0; i < n; i++) {
+        js_mpdw_t t = (js_mpdw_t)op1[i] + op2[i] + carry;
+        res[i] = (js_mpw_t)t;
+        carry = (js_mpw_t)(t >> 64);
+    }
+    return carry;
+}
+
+static js_mpw_t js_mpw_sub(js_mpw_t *res, const js_mpw_t *op1, const js_mpw_t *op2, int n)
+{
+    js_mpw_t k = 0;
+    int i;
+    for(i = 0; i < n; i++) {
+        js_mpw_t v = op1[i], a = v - op2[i], k1 = a > v;
+        v = a - k;
+        k = (v > a) | k1;
+        res[i] = v;
+    }
+    return k;
+}
+
+/* tabr[] += taba[] * b, return the high word. */
+static js_mpw_t js_mpw_add_mul1(js_mpw_t *tabr, const js_mpw_t *taba, int n, js_mpw_t b)
+{
+    js_mpw_t l = 0;
+    int i;
+    for(i = 0; i < n; i++) {
+        js_mpdw_t t = (js_mpdw_t)taba[i] * b + l + tabr[i];
+        tabr[i] = (js_mpw_t)t;
+        l = (js_mpw_t)(t >> 64);
+    }
+    return l;
+}
+
+/* tabr[] -= taba[] * b. Return the value to subtract from the high word. */
+static js_mpw_t js_mpw_sub_mul1(js_mpw_t *tabr, const js_mpw_t *taba, int n, js_mpw_t b)
+{
+    js_mpw_t l = 0;
+    int i;
+    for(i = 0; i < n; i++) {
+        js_mpdw_t p = (js_mpdw_t)taba[i] * b + l;
+        js_mpw_t lo = (js_mpw_t)p, v = tabr[i];
+        tabr[i] = v - lo;
+        l = (js_mpw_t)(p >> 64) + (v < lo);
+    }
+    return l;
+}
+
+/* d must be >= 2^63 */
+static inline js_mpw_t js_mpw_udiv1norm_init(js_mpw_t d)
+{
+    return (js_mpw_t)((((js_mpdw_t)(-d - 1)) << 64 | (js_mpw_t)-1) / d);
+}
+
+/* the quotient of a1*2^64+a0 by d with 0 <= a1 < d, as js_udiv1norm on limbs */
+static inline js_mpw_t js_mpw_udiv1norm(js_mpw_t a1, js_mpw_t a0, js_mpw_t d, js_mpw_t d_inv)
+{
+    js_mpw_t n1m, n_adj, q, ah;
+    js_mpdw_t a;
+    n1m = (js_mpw_t)((int64_t)a0 >> 63);
+    n_adj = a0 + (n1m & d);
+    a = (js_mpdw_t)d_inv * (a1 - n1m) + n_adj;
+    q = (js_mpw_t)(a >> 64) + a1;
+    a = ((js_mpdw_t)a1 << 64) | a0;
+    a = a - (js_mpdw_t)q * d - d;
+    ah = (js_mpw_t)(a >> 64);
+    q += 1 + ah;
+    return q;
+}
+
+/* result[0..n1+n2-1] = op1 * op2 */
+static void js_mpw_mul(js_mpw_t *result, const js_mpw_t *op1, int n1, const js_mpw_t *op2, int n2)
+{
+    int i;
+    memset(result, 0, n1 * sizeof(result[0]));
+    for(i = 0; i < n2; i++)
+        result[i + n1] = js_mpw_add_mul1(result + i, op1, n1, op2[i]);
+}
+
+/* js_mp_divnorm on words: taba[0..na-1] / tabb[0..nb-1], nb >= 2, tabb[nb - 1] >= 2^63, na >= nb. taba keeps the
+   remainder, tabq[0..na-nb] the quotient. */
+static void js_mpw_divnorm(js_mpw_t *tabq, js_mpw_t *taba, int na, const js_mpw_t *tabb, int nb)
+{
+    js_mpw_t r, a, c, q, v, b1, b1_inv;
+    int i, j, n;
+
+    b1 = tabb[nb - 1];
+    n = na - nb;
+    b1_inv = js_mpw_udiv1norm_init(b1);
+    q = 1;
+    for(j = nb - 1; j >= 0; j--) {
+        if (taba[n + j] != tabb[j]) {
+            if (taba[n + j] < tabb[j])
+                q = 0;
+            break;
+        }
+    }
+    tabq[n] = q;
+    if (q)
+        js_mpw_sub(taba + n, taba + n, tabb, nb);
+    for(i = n - 1; i >= 0; i--) {
+        if (unlikely(taba[i + nb] >= b1))
+            q = -1;
+        else
+            q = js_mpw_udiv1norm(taba[i + nb], taba[i + nb - 1], b1, b1_inv);
+        r = js_mpw_sub_mul1(taba + i, tabb, nb, q);
+        v = taba[i + nb];
+        a = v - r;
+        c = (a > v);
+        taba[i + nb] = a;
+        if (c != 0) {
+            for(;;) {
+                q--;
+                c = js_mpw_add(taba + i, taba + i, tabb, nb);
+                if (c != 0) {
+                    if (++taba[i + nb] == 0)
+                        break;
+                }
+            }
+        }
+        tabq[i] = q;
+    }
+}
+#endif
+
 /* size of the result : op1_size + op2_size. */
 static void js_mp_mul_basecase(js_limb_t *result,
                             const js_limb_t *op1, js_limb_t op1_size,
@@ -22815,6 +22972,19 @@ static void js_mp_mul_basecase(js_limb_t *result,
     int i;
     js_limb_t r;
 
+#if defined(__SIZEOF_INT128__)
+    if (op1_size >= JS_MP_W_MIN && op2_size >= JS_MP_W_MIN &&
+        op1_size <= 2 * JS_MP_W_MAX && op2_size <= 2 * JS_MP_W_MAX) {
+        js_mpw_t w1[JS_MP_W_MAX], w2[JS_MP_W_MAX], wr[2 * JS_MP_W_MAX];
+        int n1 = (op1_size + 1) / 2, n2 = (op2_size + 1) / 2;
+        js_mpw_pack(w1, n1, op1, op1_size);
+        js_mpw_pack(w2, n2, op2, op2_size);
+        js_mpw_mul(wr, w1, n1, w2, n2);
+        /* the product is below 2^(32 (op1_size + op2_size)): the limbs past it are zero */
+        js_mpw_unpack(result, op1_size + op2_size, wr);
+        return;
+    }
+#endif
     result[op1_size] = js_mp_mul1(result, op1, op1_size, op2[0], 0);
     for(i=1;i<op2_size;i++) {
         r = js_mp_add_mul1(result + i, op1, op1_size, op2[i]);
@@ -22911,6 +23081,39 @@ static void js_mp_divnorm(js_limb_t *tabq, js_limb_t *taba, js_limb_t na,
         return;
     }
     n = na - nb;
+#if defined(__SIZEOF_INT128__)
+    /* On words. An odd divisor length puts the top limb in the low half of its word, so both operands are moved up one
+       limb (a zero limb below them): the quotient is the same and the remainder is moved down again. */
+    if (nb >= JS_MP_W_MIN && na + 2 <= 2 * (2 * JS_MP_W_MAX)) {
+        js_mpw_t wa[2 * JS_MP_W_MAX], wb[JS_MP_W_MAX], wq[2 * JS_MP_W_MAX];
+        js_limb_t up = nb & 1;
+        int la = na + up, lb = nb + up, ka, kb;
+        if (lb <= 2 * JS_MP_W_MAX) {
+            ka = (la + 1) / 2;
+            kb = lb / 2;
+            for(i = 0; i < ka; i++) {
+                int l0 = 2 * i - (int)up, l1 = l0 + 1;
+                js_mpw_t lo = l0 >= 0 && l0 < (int)na ? taba[l0] : 0;
+                js_mpw_t hi = l1 >= 0 && l1 < (int)na ? taba[l1] : 0;
+                wa[i] = lo | (hi << 32);
+            }
+            for(i = 0; i < kb; i++) {
+                int l0 = 2 * i - (int)up, l1 = l0 + 1;
+                js_mpw_t lo = l0 >= 0 ? tabb[l0] : 0;
+                js_mpw_t hi = tabb[l1];
+                wb[i] = lo | (hi << 32);
+            }
+            js_mpw_divnorm(wq, wa, ka, wb, kb);
+            /* the quotient is below 2^(32 (n + 1)), its limbs past n are zero */
+            js_mpw_unpack(tabq, n + 1, wq);
+            for(i = 0; i < (int)nb; i++) {
+                int l = i + (int)up;
+                taba[i] = (js_limb_t)(wa[l >> 1] >> ((l & 1) * 32));
+            }
+            return;
+        }
+    }
+#endif
 
     if (n >= UDIV1NORM_THRESHOLD)
         b1_inv = js_udiv1norm_init(b1);
