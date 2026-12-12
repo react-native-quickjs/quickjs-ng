@@ -21606,9 +21606,9 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
                                      (prs->flags & ~mask) | (flags & mask)))
             return -1;
 #if JS_ENABLE_IC
+        /* Any writable bit counts: `{writable: true}` alone turns an accessor into a data property. */
         if (unlikely(p->is_prototype) &&
-            ((flags & (JS_PROP_HAS_GET | JS_PROP_HAS_SET | JS_PROP_HAS_VALUE)) ||
-             ((flags & JS_PROP_HAS_WRITABLE) && !(flags & JS_PROP_WRITABLE))))
+            (flags & (JS_PROP_HAS_GET | JS_PROP_HAS_SET | JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE)))
             ic_watchpoint_bump(ctx->rt);
 #endif
         return true;
