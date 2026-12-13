@@ -78872,11 +78872,21 @@ QJS_AOT_STUB int qjs_aot_in_plain(JSContext *ctx, JSValue obj, JSValue key, int 
     }
 }
 
+/* An array's length is its own data property in the first slot of every array shape: read there without the chain walk (a site
+   that reads `.length` of arrays and of plain objects). */
 QJS_AOT_STUB int qjs_aot_get_atom_plain(JSValue obj, uint32_t atom, JSValue *out)
 {
+    JSObject *p;
+
     if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
         return 0;
-    return qjs_aot_plain_chain_read(JS_VALUE_GET_OBJ(obj), (JSAtom)atom, out);
+    p = JS_VALUE_GET_OBJ(obj);
+    if (atom == JS_ATOM_length && p->class_id == JS_CLASS_ARRAY && p->shape->prop_count > 0 &&
+        get_shape_prop(p->shape)[0].atom == JS_ATOM_length) {
+        *out = p->prop[0].u.value;
+        return 1;
+    }
+    return qjs_aot_plain_chain_read(p, (JSAtom)atom, out);
 }
 
 /* Up to 16 blocks of size class `bsi` from the arenas into the block cache, after the collector trigger an allocation runs (the
