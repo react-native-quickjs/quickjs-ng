@@ -9842,7 +9842,8 @@ static JSShape *js_dup_shape(JSShape *sh)
 }
 
 #ifdef QJS_AOT_BUMPSTATS
-static uint64_t js_aot_shape_stat[8]; /* 0 frees, 1 frees of observed, 2 in-place edits, 3 in-place edits of observed */
+static uint64_t js_aot_shape_stat[8]; /* 0 frees, 1 frees of observed, 2 in-place edits, 3 in-place edits of observed,
+                                          4 in-place extensions of observed, 5 edits of observed unshared shapes */
 #endif
 static void js_free_shape0(JSRuntime *rt, JSShape *sh)
 {
@@ -18368,8 +18369,12 @@ static JSProperty *add_property(JSContext *ctx,
        verdict. See js_shape_prepare_update. */
     if (p->shape->is_hashed)
         ctx->rt->shape_free_epoch++;
-    if (p->shape->aot_observed)
+    if (p->shape->aot_observed) {
         ctx->rt->shape_obs_epoch++;
+#ifdef QJS_AOT_BUMPSTATS
+        js_aot_shape_stat[4]++;
+#endif
+    }
     if (add_shape_property(ctx, &p->shape, p, prop, prop_flags))
         return NULL;
     return &p->prop[p->shape->prop_count - 1];
@@ -20134,11 +20139,20 @@ static bool check_define_prop_flags(int prop_flags, int flags)
    layout (one-way: at most once per layout), so a compiled body that compares the epoch after a
    safepoint also learns of the break. The interpreter's `ic_watchpoint_epoch` does not move: a
    layout break says nothing about interpreter IC entries. */
+#ifdef QJS_AOT_BUMPSTATS
+static void js_aot_layout_break_at(JSRuntime *rt, uint32_t layout_id, int line);
+#define js_aot_layout_break(rt_, id_) js_aot_layout_break_at((rt_), (id_), __LINE__)
+static void js_aot_layout_break_at(JSRuntime *rt, uint32_t layout_id, int line)
+#else
 static void js_aot_layout_break(JSRuntime *rt, uint32_t layout_id)
+#endif
 {
     uint64_t bit = 1ULL << (layout_id - 1);
     if (rt->aot_layout_broken & bit)
         return;
+#ifdef QJS_AOT_BUMPSTATS
+    fprintf(stderr, "aot layout %u broken at quickjs.c:%d\n", layout_id, line);
+#endif
     rt->aot_layout_broken |= bit;
     js_aot_layout_facts_break(rt, layout_id);
 #ifdef QJS_KIT_TEST_KNOBS
@@ -21395,6 +21409,9 @@ static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
     } else if (sh->aot_observed) {
         /* an unshared shape is edited where it stands too: the compiled code's tables keyed by its address retire */
         ctx->rt->shape_obs_epoch++;
+#ifdef QJS_AOT_BUMPSTATS
+        js_aot_shape_stat[5]++;
+#endif
     }
     return 0;
 }
@@ -75679,9 +75696,10 @@ void js_aot_stats_dump(JSRuntime *rt)
         int bi;
         {
             int ti, tj;
-            fprintf(stderr, "aot shapes: frees=%llu frees_observed=%llu inplace=%llu inplace_observed=%llu\n",
+            fprintf(stderr, "aot shapes: frees=%llu frees_observed=%llu inplace=%llu inplace_observed=%llu extend_observed=%llu unshared_observed=%llu\n",
                     (unsigned long long)js_aot_shape_stat[0], (unsigned long long)js_aot_shape_stat[1],
-                    (unsigned long long)js_aot_shape_stat[2], (unsigned long long)js_aot_shape_stat[3]);
+                    (unsigned long long)js_aot_shape_stat[2], (unsigned long long)js_aot_shape_stat[3],
+                    (unsigned long long)js_aot_shape_stat[4], (unsigned long long)js_aot_shape_stat[5]);
             for (ti = 0; ti < 12; ti++) {
                 int best = -1;
                 for (tj = 0; tj < 512; tj++)
