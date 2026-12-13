@@ -78141,10 +78141,32 @@ static inline void qjs_aot_addc_insert(JSRuntime *rt, QJSAotAddCache *c, JSShape
     c->e[k].off = (int32_t)off;
 }
 
-/* qjs_aot_put_add_a through the site's own transitions (`cache`, a QJSAotAddCache in the unit's data). Same results. An entry whose
+/* The add of the site's name through the site's own transition, else the runtime's add-transition cache for the receiver's shape and
+   `atom` (which the interpreter fills for sites that see several shapes): the store of qjs_aot_put_add_a, for function `b`. */
+static int qjs_aot_put_add_ab(JSContext *ctx, JSFunctionBytecode *b, JSValue recv, JSValue v, int site, uint32_t atom)
+{
+    JSObject *p;
+    JSPutAddEntry *pe;
+    int r;
+
+    if (b->regvm_pic == NULL || JS_VALUE_GET_TAG(recv) != JS_TAG_OBJECT)
+        return 0;
+    r = regvm_put_field_add_hit(ctx, b, b->regvm_pic, JS_VALUE_GET_OBJ(recv), v, site, 1);
+    if (r != 0)
+        return r;
+    p = JS_VALUE_GET_OBJ(recv);
+    if (!p->extensible || p->is_exotic || p->is_prototype)
+        return 0;
+    pe = js_putadd_probe(ctx->rt, p->shape, (JSAtom)atom);
+    if (pe == NULL)
+        return 0;
+    return regvm_put_add_apply_i(ctx, b, p, v, site, 1, pe->to_shape, pe->off);
+}
+
+/* qjs_aot_put_add_ab through the site's own transitions (`cache`, a QJSAotAddCache in the unit's data). Same results. An entry whose
    `to` is its `from` is a store into an existing own writable data slot of a plain object of that shape (a site that adds to some
    receivers and overwrites on others): the store is made there, 1. */
-QJS_AOT_STUB int qjs_aot_put_add_c(JSContext *ctx, JSRegRun *f, JSValue recv, JSValue v, int site, uint32_t atom, void *cache)
+static int qjs_aot_put_add_cbi(JSContext *ctx, JSFunctionBytecode *b, JSValue recv, JSValue v, int site, uint32_t atom, void *cache)
 {
     JSRuntime *rt = ctx->rt;
     QJSAotAddCache *c = cache;
@@ -78167,14 +78189,14 @@ QJS_AOT_STUB int qjs_aot_put_add_c(JSContext *ctx, JSRegRun *f, JSValue recv, JS
                     }
                     break;
                 }
-                r = regvm_put_add_apply_i(ctx, f->b, p, v, site, 1, c->e[k].to, (uint32_t)c->e[k].off);
+                r = regvm_put_add_apply_i(ctx, b, p, v, site, 1, c->e[k].to, (uint32_t)c->e[k].off);
                 if (likely(r != 0))
                     return r;
                 break;
             }
         }
     }
-    r = qjs_aot_put_add_a(ctx, f, recv, v, site, atom);
+    r = qjs_aot_put_add_ab(ctx, b, recv, v, site, atom);
     if (r > 0 && from->is_hashed && p->shape != from && p->shape->is_hashed &&
         p->shape->prop_count == from->prop_count + 1 &&
         get_shape_prop(p->shape)[p->shape->prop_count - 1].atom == (JSAtom)atom) {
@@ -78192,23 +78214,22 @@ QJS_AOT_STUB int qjs_aot_put_add_c(JSContext *ctx, JSRegRun *f, JSValue recv, JS
     return r;
 }
 
+QJS_AOT_STUB int qjs_aot_put_add_c(JSContext *ctx, JSRegRun *f, JSValue recv, JSValue v, int site, uint32_t atom, void *cache)
+{
+    return qjs_aot_put_add_cbi(ctx, f->b, recv, v, site, atom, cache);
+}
+
+/* qjs_aot_put_add_c for a body that has no frame: the function's bytecode `b` names the site. */
+QJS_AOT_STUB int qjs_aot_put_add_cb(JSContext *ctx, const void *b, JSValue recv, JSValue v, int site, uint32_t atom, void *cache)
+{
+    return qjs_aot_put_add_cbi(ctx, (JSFunctionBytecode *)b, recv, v, site, atom, cache);
+}
+
 /* qjs_aot_put_add for a site that has seen several receiver shapes: the site's own transition, else the runtime's add-transition
    cache for the receiver's shape and `atom`, which the interpreter fills for such sites (regvm_put_field_ic). Same results. */
 QJS_AOT_STUB int qjs_aot_put_add_a(JSContext *ctx, JSRegRun *f, JSValue recv, JSValue v, int site, uint32_t atom)
 {
-    JSObject *p;
-    JSPutAddEntry *pe;
-    int r = qjs_aot_put_add(ctx, f, recv, v, site);
-
-    if (r != 0 || JS_VALUE_GET_TAG(recv) != JS_TAG_OBJECT)
-        return r;
-    p = JS_VALUE_GET_OBJ(recv);
-    if (!p->extensible || p->is_exotic || p->is_prototype)
-        return 0;
-    pe = js_putadd_probe(ctx->rt, p->shape, (JSAtom)atom);
-    if (pe == NULL)
-        return 0;
-    return regvm_put_add_apply_i(ctx, f->b, p, v, site, 1, pe->to_shape, pe->off);
+    return qjs_aot_put_add_ab(ctx, f->b, recv, v, site, atom);
 }
 
 /* The atom a string key names without hashing its text: the key is an atom's own string

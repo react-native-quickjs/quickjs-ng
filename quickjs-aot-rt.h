@@ -697,6 +697,7 @@ QJS_AOT_STUB int qjs_aot_define_field_hit(JSContext *ctx, JSRegRun *f, JSValue o
 QJS_AOT_STUB int qjs_aot_switch_find(JSContext *ctx, void **tabp, JSValue disc, const uint8_t *code, const uint32_t *offs, int n);
 QJS_AOT_STUB int qjs_aot_put_add_a(JSContext *ctx, JSRegRun *f, JSValue recv, JSValue v, int site, uint32_t atom);
 QJS_AOT_STUB int qjs_aot_put_add_c(JSContext *ctx, JSRegRun *f, JSValue recv, JSValue v, int site, uint32_t atom, void *cache);
+QJS_AOT_STUB int qjs_aot_put_add_cb(JSContext *ctx, const void *b, JSValue recv, JSValue v, int site, uint32_t atom, void *cache);
 QJS_AOT_STUB int qjs_aot_define_private_hit(JSContext *ctx, JSRegRun *f, JSValue obj, JSValue name, JSValue val);
 QJS_AOT_STUB int qjs_aot_define_private_hit_c(JSContext *ctx, void *bc, JSValue obj, JSValue name, JSValue val, void *cache);
 QJS_AOT_STUB int qjs_aot_add_brand_hit(JSContext *ctx, void *bc, JSValue obj, JSValue home_obj);
