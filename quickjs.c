@@ -77361,8 +77361,13 @@ QJS_AOT_STUB int qjs_aot_function_digest(JSValue fnv, uint8_t out[16])
     return 1;
 }
 
+/* The longest prototype chain the compiled code's shape lookups walk. A class hierarchy with mixins (a parser built from a dozen
+   subclasses) puts methods more than eight links up. */
+#define JS_AOT_CHAIN_MAX 32
+
 /* The method a receiver of shape `shape` finds as `atom`: 1 with the value when the shape has no own property of that name and the first
-   object of its prototype chain that has one holds it as a plain data property (ordinary objects only, at most eight links), else 0.
+   object of its prototype chain that has one holds it as a plain data property (ordinary objects only, at most JS_AOT_CHAIN_MAX links),
+   else 0.
    Like qjs_aot_shape_slot it reads the shape and the prototype objects only, so the caller keeps the answer while shape_free_epoch
    and aot_pic_epoch have not moved (every write that can change what a prototype holds, or a prototype link, moves the latter). */
 QJS_AOT_STUB int qjs_aot_shape_method(const void *shape, uint32_t atom, JSValue *out)
@@ -77387,7 +77392,7 @@ QJS_AOT_STUB int qjs_aot_shape_method(const void *shape, uint32_t atom, JSValue 
     }
     holder = sh->proto;
     for (depth = 0; holder != NULL; depth++) {
-        if (depth >= 8 || holder->class_id != JS_CLASS_OBJECT || holder->is_exotic)
+        if (depth >= JS_AOT_CHAIN_MAX || holder->class_id != JS_CLASS_OBJECT || holder->is_exotic)
             return 0;
         prs = find_own_property(&pr, holder, (JSAtom)atom);
         if (prs != NULL) {
@@ -78902,7 +78907,7 @@ QJS_AOT_STUB int qjs_aot_shape_absent(const void *shape, uint32_t atom)
     for (depth = 0; holder != NULL; depth++) {
         /* An Array (and Array.prototype) answers a name that is not an index through its shape like an object does: its length is a
            shape property. */
-        if (depth >= 8 || (holder->class_id != JS_CLASS_OBJECT && holder->class_id != JS_CLASS_ARRAY) ||
+        if (depth >= JS_AOT_CHAIN_MAX || (holder->class_id != JS_CLASS_OBJECT && holder->class_id != JS_CLASS_ARRAY) ||
             (holder->is_exotic && holder->class_id != JS_CLASS_ARRAY))
             return 0;
         if (find_own_property(&pr, holder, (JSAtom)atom) != NULL)
