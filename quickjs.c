@@ -756,6 +756,10 @@ struct JSRuntime {
     /* list of JSGCObjectHeader.link. List of allocated GC objects (used
        by the garbage collector) */
     struct list_head gc_obj_list;
+#if QJS_AOT || QJS_AOT_GEN
+    /* the bytecodes that hold a polymorphic property cache (JSFunctionBytecode.aot_poly), for its release at teardown */
+    struct list_head aot_poly_list;
+#endif
     struct list_head gc_notrace_list; /* acyclic JSFunctionBytecode */
     int gc_notrace_ok;   /* 0 once a 2nd JSContext exists */
     /* list of JSGCObjectHeader.link. Used during JS_FreeValueRT() */
@@ -2286,6 +2290,7 @@ typedef struct JSFunctionBytecode {
        with the bytecode. The entries hold counted shape references, so a shape
        cannot be freed and its address reused while the cache names it. */
     struct JSAotPolyEntry *aot_poly;
+    struct list_head aot_poly_link; /* in rt->aot_poly_list while aot_poly is set */
     uint32_t aot_poly_sites;
     uint32_t aot_poly_stride; /* the allocation's slot stride, for realloc-free fill */
     /* The record and light eligibility a bound function had before binding:
@@ -4706,6 +4711,9 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
 
     init_list_head(&rt->context_list);
     init_list_head(&rt->gc_obj_list);
+#if QJS_AOT || QJS_AOT_GEN
+    init_list_head(&rt->aot_poly_list);
+#endif
 #if QJS_REGVM
     js_regvm_rop_info_init(rt->regvm_rop_info);
 #endif
@@ -10084,27 +10092,20 @@ static void regvm_pic_entry_reset(JSRuntime *rt, JSRegPIC *e, JSShape **pholder)
    nothing is left; the caches are never used again. */
 void js_aot_poly_free_all(JSRuntime *rt)
 {
-    struct list_head *el, *en;
-    /* Iterating with the saved `next` is required: releasing a shape can drop
-       the last reference to the object that owned it, which unlinks it. */
-    list_for_each_safe(el, en, &rt->gc_obj_list) {
-        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
-        JSFunctionBytecode *b;
-        uint32_t i, n;
-        if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_FUNCTION_BYTECODE)
-            continue;
-        b = (JSFunctionBytecode *)gp;
-        if (b->aot_poly == NULL)
-            continue;
-        n = b->aot_poly_sites * AOT_POLY_WAYS;
-        for (i = 0; i < n; i++)
-            if (b->aot_poly[i].shape != NULL) {
-                js_free_shape(rt, b->aot_poly[i].shape);
-                b->aot_poly[i].shape = NULL;
-            }
-        js_free_rt(rt, b->aot_poly);
+    /* Each bytecode leaves the list before its shapes are released: releasing a shape can drop the last reference to an object
+       that owns another listed bytecode, whose finalizer then takes it off the list itself. */
+    while (!list_empty(&rt->aot_poly_list)) {
+        JSFunctionBytecode *b = list_entry(rt->aot_poly_list.next, JSFunctionBytecode, aot_poly_link);
+        JSAotPolyEntry *pe = b->aot_poly;
+        uint32_t i, n = b->aot_poly_sites * AOT_POLY_WAYS;
+
+        list_del(&b->aot_poly_link);
         b->aot_poly = NULL;
         b->aot_poly_sites = 0;
+        for (i = 0; i < n; i++)
+            if (pe[i].shape != NULL)
+                js_free_shape(rt, pe[i].shape);
+        js_free_rt(rt, pe);
     }
 }
 #endif
@@ -76051,8 +76052,10 @@ static void js_aot_bind(JSFunctionBytecode *b)
                 uint32_t n = (uint32_t)b->regvm_len + 8;
                 b->aot_poly = js_mallocz_rt(
                     b->realm->rt, sizeof(JSAotPolyEntry) * n * AOT_POLY_WAYS);
-                if (b->aot_poly != NULL)
+                if (b->aot_poly != NULL) {
                     b->aot_poly_sites = n;
+                    list_add_tail(&b->aot_poly_link, &b->realm->rt->aot_poly_list);
+                }
             }
             /* The unit's contracted layouts are built HERE, on the first bind,
                before any compiled body runs: laying out a chain allocates, and
@@ -94996,6 +94999,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
        time and is independent of the register PIC. */
     if (b->aot_poly != NULL) {
         uint32_t pi, pn = b->aot_poly_sites * AOT_POLY_WAYS;
+        list_del(&b->aot_poly_link);
         for (pi = 0; pi < pn; pi++)
             if (b->aot_poly[pi].shape != NULL)
                 js_free_shape(rt, b->aot_poly[pi].shape);
@@ -95046,6 +95050,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
         /* The entries hold weak shape pointers: each hit is revalidated by the
            compiled body's shape compare against a live object, so there is no
            reference to release here. */
+        list_del(&b->aot_poly_link);
         js_free_rt(rt, b->aot_poly);
         b->aot_poly = NULL;
         b->aot_poly_sites = 0;
