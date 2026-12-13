@@ -693,7 +693,8 @@ typedef struct QJSAotGetPoly {
     struct JSObject *g[QJS_AOT_GETPOLY_N];
 } QJSAotGetPoly;
 int qjs_aot_get_accessor(JSContext *ctx, JSRegRun *f, JSValue recv, JSAtom atom, QJSAotGetPoly *c, JSValue *fr, int off);
-int qjs_aot_getter_call(JSContext *ctx, JSRegRun *caller_f, JSValue recv, JSAtom atom, QJSAotGetPoly *c, JSValue *out);
+JSObject *qjs_aot_getter_of(JSContext *ctx, JSValue recv, JSAtom atom, QJSAotGetPoly *c);
+int qjs_aot_getter_invoke(JSContext *ctx, JSRegRun *caller_f, JSObject *g, JSValue recv, JSValue *out);
 QJS_AOT_STUB int qjs_aot_define_field_hit(JSContext *ctx, JSRegRun *f, JSValue obj, JSAtom atom, JSValue val);
 QJS_AOT_STUB int qjs_aot_switch_find(JSContext *ctx, void **tabp, JSValue disc, const uint8_t *code, const uint32_t *offs, int n);
 QJS_AOT_STUB int qjs_aot_put_add_a(JSContext *ctx, JSRegRun *f, JSValue recv, JSValue v, int site, uint32_t atom);
