@@ -10753,9 +10753,12 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
         js_free(ctx, get_alloc_from_shape(old_sh));
         /* A shape allocation was released outside js_free_shape0, so advance
            shape_free_epoch too, or a stub cache entry keyed on this address
-           could alias the next shape allocated here. */
+           could alias the next shape allocated here. The compiled code's tables
+           keyed by an address (shape_obs_epoch) hold only observed shapes: the
+           new shape carries the old one's flag. */
         ctx->rt->shape_free_epoch++;
-        ctx->rt->shape_obs_epoch++;
+        if (sh->aot_observed)
+            ctx->rt->shape_obs_epoch++;
     } else {
         /* only resize the properties */
 #if QJS_AOT_PROFILE
@@ -10773,7 +10776,8 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
         list_add_tail(&sh->header.link, &ctx->rt->gc_obj_list);
         /* js_realloc may have moved the shape allocation. */
         ctx->rt->shape_free_epoch++;
-        ctx->rt->shape_obs_epoch++;
+        if (sh->aot_observed)
+            ctx->rt->shape_obs_epoch++;
     }
     *psh = sh;
     sh->prop_size = new_size;
@@ -10857,7 +10861,8 @@ static int compact_properties(JSContext *ctx, JSObject *p)
     js_free(ctx, get_alloc_from_shape(old_sh));
     /* see resize_properties above */
     ctx->rt->shape_free_epoch++;
-    ctx->rt->shape_obs_epoch++;
+    if (sh->aot_observed)
+        ctx->rt->shape_obs_epoch++;
 
     /* reduce the size of the object properties */
     new_prop = js_prop_grow(ctx, p, sizeof(new_prop[0]) * new_size);
