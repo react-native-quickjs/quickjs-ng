@@ -79696,6 +79696,22 @@ int qjs_aot_spread_fill(JSContext *ctx, const JSValue *v, int np, int ns, JSValu
     return 1;
 }
 
+/* The argument list of `fn(...prefix, ...rest)` where `rest` is frame f's rest array from argument `first` on and was never made (v: fn, this, np
+   prefix values; borrowed): the prefix and the frame's arguments, owned, when array iteration is pristine (a fresh rest array spreads to exactly its
+   elements) and they are n values. 0 otherwise, with nothing taken. */
+int qjs_aot_spread_fill_rest(JSContext *ctx, const JSValue *v, int np, JSRegRun *f, int first, JSValue *out, int n)
+{
+    int i, argc = f->argc, i2 = min_int(first, argc), nr = argc - i2;
+
+    if (np + nr != n || !js_array_iter_protos_pristine(ctx))
+        return 0;
+    for (i = 0; i < np; i++)
+        out[i] = js_dup(v[2 + i]);
+    for (i = 0; i < nr; i++)
+        out[np + i] = js_dup(f->arg_buf[i2 + i]);
+    return 1;
+}
+
 /* `fn(...prefix, ...src1, ...src2)` (v: fn, this, np prefix values, ns iterables; all borrowed): what the bytecode does with an array it builds, appends
    to and applies, without building the array when every iterable is a pristine packed array and the list is at most eight long. Returns 1 with the
    (owned) result in *out, or -1 with the exception pending. */

@@ -844,6 +844,7 @@ int qjs_aot_append(JSContext *ctx, JSValue *window);
 int qjs_aot_spread_call(JSContext *ctx, const JSValue *v, int np, int ns, JSValue *out);
 int qjs_aot_rest_make(JSContext *ctx, JSRegRun *f, int first, JSValue *out);
 int qjs_aot_spread_call_rest(JSContext *ctx, const JSValue *v, int np, JSRegRun *f, int first, JSValue *out);
+int qjs_aot_spread_fill_rest(JSContext *ctx, const JSValue *v, int np, JSRegRun *f, int first, JSValue *out, int n);
 JSValue qjs_aot_new_object_cap(JSContext *ctx, uint32_t cap);
 int qjs_aot_spread_array(JSContext *ctx, const JSValue *v, int np, int ns, JSValue *win, JSValue *out);
 /* The argument list of `fn(...prefix, ...a, ...b)` (v: fn, this, np prefix values, ns iterables) when every iterable is a pristine packed
