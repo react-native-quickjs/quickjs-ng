@@ -78528,20 +78528,27 @@ int qjs_aot_get_accessor(JSContext *ctx, JSRegRun *f, JSValue recv, JSAtom atom,
     return 1;
 }
 
-/* qjs_aot_get_accessor for a body with no frame of its own: the getter called through the engine. Returns 1 with the owned result in
-   *out, -1 with the exception pending, 0 with nothing run (not a prototype getter of a learned or learnable shape). */
-int qjs_aot_getter_call(JSContext *ctx, JSValue recv, JSAtom atom, QJSAotGetPoly *c, JSValue *out)
+/* qjs_aot_get_accessor for a body with no frame of its own, called from frame caller_f: a compiled getter entered as compiled code
+   enters it, any other through the engine. Returns 1 with the owned result in *out, -1 with the exception pending, 0 with nothing run
+   (not a prototype getter of a learned or learnable shape). */
+int qjs_aot_getter_call(JSContext *ctx, JSRegRun *caller_f, JSValue recv, JSAtom atom, QJSAotGetPoly *c, JSValue *out)
 {
     JSObject *g;
-    JSValue r;
+    JSValue r, gv;
+    int k;
 
     if (JS_VALUE_GET_TAG(recv) != JS_TAG_OBJECT)
         return 0;
     g = aot_getter_of(ctx, JS_VALUE_GET_OBJ(recv), atom, c);
     if (g == NULL)
         return 0;
-    r = JS_Call(ctx, JS_MKPTR(JS_TAG_OBJECT, g), recv, 0, NULL);
-    if (JS_IsException(r))
+    gv = JS_MKPTR(JS_TAG_OBJECT, g);
+    k = qjs_aot_call_light(ctx, caller_f, 0, gv, recv, NULL, &r);
+    if (k == 0) {
+        r = JS_Call(ctx, gv, recv, 0, NULL);
+        k = JS_IsException(r) ? -1 : 1;
+    }
+    if (k < 0)
         return -1;
     *out = r;
     return 1;
