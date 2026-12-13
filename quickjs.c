@@ -78446,35 +78446,24 @@ QJS_AOT_STUB int qjs_aot_switch_find(JSContext *ctx, void **tabp, JSValue disc, 
     return -1;
 }
 
-/* `o.name` that resolves, on a prototype up to 7 levels above a non-exotic receiver without it, to an accessor with a getter: the getter
-   called on o, a compiled one entered as compiled code enters it. `c` (a site's QJSAotGetPoly) learns up to 8 receiver shapes and their
-   getter: the getter is the same for every object of a learned shape while no prototype changes (aot_inval_epoch) and the shape is not
-   freed or edited (shape_obs_epoch, the shape being marked observed). Returns 1 with the owned result stored in frame register `off`, -1
-   with the exception pending, 0 with nothing done (every other case). */
-int qjs_aot_get_accessor(JSContext *ctx, JSRegRun *f, JSValue recv, JSAtom atom, QJSAotGetPoly *c, JSValue *fr, int off)
+/* The getter `ro.name` resolves to as qjs_aot_get_accessor describes, through and into its cache `c`, or NULL. */
+static JSObject *aot_getter_of(JSContext *ctx, JSObject *ro, JSAtom atom, QJSAotGetPoly *c)
 {
     JSRuntime *rt = ctx->rt;
-    JSObject *ro, *o, *g = NULL;
-    JSShape *sh;
+    JSObject *o, *g = NULL;
+    JSShape *sh = ro->shape;
     JSShapeProperty *prs;
     JSProperty *pr;
-    JSValue r;
-    int i, k, depth;
+    int i, depth;
 
-    if (JS_VALUE_GET_TAG(recv) != JS_TAG_OBJECT)
-        return 0;
-    ro = JS_VALUE_GET_OBJ(recv);
-    sh = ro->shape;
     if (likely(c->iep == rt->aot_inval_epoch && c->oep == rt->shape_obs_epoch)) {
         for (i = 0; i < c->n; i++)
-            if (c->sh[i] == sh) {
-                g = c->g[i];
-                goto call;
-            }
+            if (c->sh[i] == sh)
+                return c->g[i];
     }
     /* a site that learned nothing in 32 tries is not one of these: it stops asking */
     if (c->n == 0 && c->fail >= 32)
-        return 0;
+        return NULL;
     if (ro->is_exotic || find_own_property(&pr, ro, atom) != NULL)
         goto fail;
     o = sh->proto;
@@ -78504,24 +78493,58 @@ int qjs_aot_get_accessor(JSContext *ctx, JSRegRun *f, JSValue recv, JSAtom atom,
         c->sh[i] = sh;
         c->g[i] = g;
     }
- call:
-    {
-        JSValue gv = JS_MKPTR(JS_TAG_OBJECT, g);
+    return g;
+ fail:
+    if (c->fail < 255)
+        c->fail++;
+    return NULL;
+}
 
-        k = qjs_aot_call_light(ctx, f, 0, gv, recv, NULL, &r);
-        if (k == 0) {
-            r = JS_Call(ctx, gv, recv, 0, NULL);
-            k = JS_IsException(r) ? -1 : 1;
-        }
+/* `o.name` that resolves, on a prototype up to 7 levels above a non-exotic receiver without it, to an accessor with a getter: the getter
+   called on o, a compiled one entered as compiled code enters it. `c` (a site's QJSAotGetPoly) learns up to 8 receiver shapes and their
+   getter: the getter is the same for every object of a learned shape while no prototype changes (aot_inval_epoch) and the shape is not
+   freed or edited (shape_obs_epoch, the shape being marked observed). Returns 1 with the owned result stored in frame register `off`, -1
+   with the exception pending, 0 with nothing done (every other case). */
+int qjs_aot_get_accessor(JSContext *ctx, JSRegRun *f, JSValue recv, JSAtom atom, QJSAotGetPoly *c, JSValue *fr, int off)
+{
+    JSObject *g;
+    JSValue r, gv;
+    int k;
+
+    if (JS_VALUE_GET_TAG(recv) != JS_TAG_OBJECT)
+        return 0;
+    g = aot_getter_of(ctx, JS_VALUE_GET_OBJ(recv), atom, c);
+    if (g == NULL)
+        return 0;
+    gv = JS_MKPTR(JS_TAG_OBJECT, g);
+    k = qjs_aot_call_light(ctx, f, 0, gv, recv, NULL, &r);
+    if (k == 0) {
+        r = JS_Call(ctx, gv, recv, 0, NULL);
+        k = JS_IsException(r) ? -1 : 1;
     }
     if (k < 0)
         return -1;
     qjs_aot_set_reg_p(ctx, fr, off, r);
     return 1;
- fail:
-    if (c->fail < 255)
-        c->fail++;
-    return 0;
+}
+
+/* qjs_aot_get_accessor for a body with no frame of its own: the getter called through the engine. Returns 1 with the owned result in
+   *out, -1 with the exception pending, 0 with nothing run (not a prototype getter of a learned or learnable shape). */
+int qjs_aot_getter_call(JSContext *ctx, JSValue recv, JSAtom atom, QJSAotGetPoly *c, JSValue *out)
+{
+    JSObject *g;
+    JSValue r;
+
+    if (JS_VALUE_GET_TAG(recv) != JS_TAG_OBJECT)
+        return 0;
+    g = aot_getter_of(ctx, JS_VALUE_GET_OBJ(recv), atom, c);
+    if (g == NULL)
+        return 0;
+    r = JS_Call(ctx, JS_MKPTR(JS_TAG_OBJECT, g), recv, 0, NULL);
+    if (JS_IsException(r))
+        return -1;
+    *out = r;
+    return 1;
 }
 
 /* `o.name` where the name resolves, on the object or up to 7 prototypes above it, to an accessor whose getter is a trivial getter
