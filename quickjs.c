@@ -29986,10 +29986,13 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
     }
 }
 
+/* With no frame (sf NULL), an argument variable is captured from cap_args (cap_argc values, undefined past them) as a detached
+   reference holding its value: exact for a creator that never writes the variable, whose closures never write it either. */
 static JSValue js_closure2(JSContext *ctx, JSValue func_obj,
                            JSFunctionBytecode *b,
                            JSVarRef **cur_var_refs,
-                           JSStackFrame *sf)
+                           JSStackFrame *sf,
+                           const JSValue *cap_args, int cap_argc)
 {
     JSObject *p;
     JSVarRef **var_refs;
@@ -30013,6 +30016,12 @@ static JSValue js_closure2(JSContext *ctx, JSValue func_obj,
                 var_ref = get_var_ref(ctx, sf, cv->var_idx, false);
                 break;
             case JS_CLOSURE_ARG:
+                if (sf == NULL) {
+                    var_ref = js_create_var_ref(ctx, true);
+                    if (var_ref && cv->var_idx < cap_argc)
+                        var_ref->value = js_dup(cap_args[cv->var_idx]);
+                    break;
+                }
                 /* reuse the existing variable reference if it already exists */
                 var_ref = get_var_ref(ctx, sf, cv->var_idx, true);
                 break;
@@ -30072,7 +30081,8 @@ static void js_aot_layout_fn_hook(JSContext *ctx, JSValueConst fn);
 
 static JSValue js_closure_impl(JSContext *ctx, JSValue bfunc,
                                JSVarRef **cur_var_refs,
-                               JSStackFrame *sf)
+                               JSStackFrame *sf,
+                               const JSValue *cap_args, int cap_argc)
 {
     JSFunctionBytecode *b;
     JSValue func_obj;
@@ -30127,14 +30137,14 @@ static JSValue js_closure_impl(JSContext *ctx, JSValue bfunc,
         p = JS_VALUE_GET_OBJ(func_obj);
         if (has_proto && !(b->func_kind & JS_FUNC_GENERATOR))
             p->is_constructor = true;
-        return js_closure2(ctx, func_obj, b, cur_var_refs, sf);
+        return js_closure2(ctx, func_obj, b, cur_var_refs, sf, cap_args, cap_argc);
     }
     func_obj = JS_NewObjectClass(ctx, class_id);
     if (JS_IsException(func_obj)) {
         JS_FreeValue(ctx, bfunc);
         return JS_EXCEPTION;
     }
-    func_obj = js_closure2(ctx, func_obj, b, cur_var_refs, sf);
+    func_obj = js_closure2(ctx, func_obj, b, cur_var_refs, sf, cap_args, cap_argc);
     if (JS_IsException(func_obj)) {
         /* bfunc has been freed */
         goto fail;
@@ -30188,7 +30198,7 @@ static JSValue js_closure(JSContext *ctx, JSValue bfunc,
 {
     /* A layout's chain is no longer built here: `F.prototype = X` usually follows the
        closure. See js_create_from_ctor_cap. */
-    return js_closure_impl(ctx, bfunc, cur_var_refs, sf);
+    return js_closure_impl(ctx, bfunc, cur_var_refs, sf, NULL, 0);
 }
 
 #define JS_DEFINE_CLASS_HAS_HERITAGE     (1 << 0)
@@ -30246,7 +30256,7 @@ static int js_op_define_class(JSContext *ctx, JSValue *sp,
                                   JS_CLASS_BYTECODE_FUNCTION);
     if (JS_IsException(ctor))
         goto fail;
-    ctor = js_closure2(ctx, ctor, b, cur_var_refs, sf);
+    ctor = js_closure2(ctx, ctor, b, cur_var_refs, sf, NULL, 0);
     bfunc = JS_UNDEFINED;
     if (JS_IsException(ctor))
         goto fail;
@@ -81269,6 +81279,27 @@ QJS_AOT_STUB int qjs_aot_set_name(JSContext *ctx, JSValue v, JSAtom atom)
 QJS_AOT_STUB int qjs_aot_make_closure(JSContext *ctx, JSRegRun *f, uint32_t idx, JSValue *out)
 {
     *out = js_closure(ctx, js_dup(f->b->cpool[idx]), f->var_refs, f->sf);
+    return JS_IsException(*out) ? -1 : 0;
+}
+
+/* make_closure for a body with no frame of its own (fn its function object, argv/argc its arguments): the closure of fn's pool entry
+   idx, each argument variable it captures taken by value (see js_closure2), each closure variable of fn shared. The generator emits
+   it only where no code writes a captured argument after the closure exists. Returns 0 with the owned closure in *out, -1 with the
+   exception pending, 1 with nothing made when the closure captures anything else. */
+int qjs_aot_closure_argv(JSContext *ctx, JSObject *fn, uint32_t idx, const JSValue *argv, int argc, JSValue *out)
+{
+    JSFunctionBytecode *pb = fn->u.func.function_bytecode, *b;
+    JSValue bf;
+    int i;
+
+    if (idx >= (uint32_t)pb->cpool_count || JS_VALUE_GET_TAG(pb->cpool[idx]) != JS_TAG_FUNCTION_BYTECODE)
+        return 1;
+    bf = pb->cpool[idx];
+    b = JS_VALUE_GET_PTR(bf);
+    for (i = 0; i < b->closure_var_count; i++)
+        if (b->closure_var[i].closure_type != JS_CLOSURE_ARG && b->closure_var[i].closure_type != JS_CLOSURE_REF)
+            return 1;
+    *out = js_closure_impl(ctx, js_dup(bf), fn->u.func.var_refs, NULL, argv, argc);
     return JS_IsException(*out) ? -1 : 0;
 }
 

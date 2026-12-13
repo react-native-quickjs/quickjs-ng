@@ -962,6 +962,7 @@ QJS_AOT_STUB int qjs_aot_set_name(JSContext *ctx, JSValue v, JSAtom atom);
 /* 0 with an owned closure over the function in the pool at idx, -1 on exception. */
 QJS_AOT_STUB int qjs_aot_make_closure(JSContext *ctx, JSRegRun *f, uint32_t idx,
                                       JSValue *out);
+int qjs_aot_closure_argv(JSContext *ctx, JSObject *fn, uint32_t idx, const JSValue *argv, int argc, JSValue *out);
 
 /* --- AOT typed-region helpers ----------------------------------------------
  *
