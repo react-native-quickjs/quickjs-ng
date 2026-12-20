@@ -83560,6 +83560,21 @@ int js_aot_gen_collect(JSRuntime *rt, JSAotGenFunc **pout)
                         js_free_rt(rt, np);
                     }
                 }
+                if (g->len > 0) {
+                    int32_t *pl = js_mallocz_rt(rt, sizeof(int32_t) * (size_t)g->len);
+                    if (pl != NULL) {
+                        int pc = 0;
+                        while (pc < g->len) {
+                            int op_, sz_ = js_aot_gen_insn_size(g->code, g->len, pc, &op_);
+                            int col_ = 0;
+                            if (sz_ <= 0)
+                                break;
+                            pl[pc] = find_line_num(NULL, b, regvm_line_key(b, (uint32_t)pc), &col_);
+                            pc += sz_;
+                        }
+                        g->pc_line = pl;
+                    }
+                }
             }
             n++;
         }
@@ -83582,6 +83597,7 @@ void js_aot_gen_free(JSRuntime *rt, JSAotGenFunc *arr, int n)
             js_free_rt(rt, (void *)arr[i].closure_idx);
             js_free_rt(rt, (void *)arr[i].closure_name);
             js_free_rt(rt, (void *)arr[i].closure_const);
+            js_free_rt(rt, (void *)arr[i].pc_line);
             if (arr[i].objlit_atoms != NULL) {
                 int oi;
                 for (oi = 0; oi < arr[i].objlit_count; oi++)

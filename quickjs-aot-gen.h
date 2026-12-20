@@ -88,6 +88,8 @@ typedef struct JSAotGenFunc {
        from its definition on. */
     const char (*closure_name)[40];
     const uint8_t *closure_const;
+    /* Source line number at each byte offset of the register program, or 0 when unavailable (length len). */
+    const int32_t *pc_line;
 } JSAotGenFunc;
 
 /* Collect every function bytecode in `rt`, eligible or not. Returns the count
