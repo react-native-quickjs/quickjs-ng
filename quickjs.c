@@ -40848,7 +40848,30 @@ static __attribute__((noinline)) bool regvm_ta_len_validate(JSContext *ctx)
     return true;
 }
 
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_length_rest(REGVM_ARGS);
+
+/* A string's or an Array's length, alone so that it needs no stack frame. */
 static uint8_t *REGVM_CC regvm_t_get_length(REGVM_ARGS)
+{
+    JSValue *rv = FRP(T_REG(3));
+
+    if (JS_VALUE_GET_TAG(*rv) == JS_TAG_OBJECT) {
+        JSObject *p = JS_VALUE_GET_OBJ(*rv);
+
+        /* an Array's `length` is its first own property, a plain value */
+        if (likely(p->class_id == JS_CLASS_ARRAY)) {
+            JSValue *lv = &p->prop[0].u.value;
+
+            if (likely(JS_VALUE_GET_TAG(*lv) == JS_TAG_INT))
+                T_SET_NEXT_B(T_REG(1), js_int32(JS_VALUE_GET_INT(*lv)), T_SZ_RRS);
+        }
+    } else if (JS_VALUE_GET_TAG(*rv) == JS_TAG_STRING) {
+        T_SET_NEXT_B(T_REG(1), js_int32(JS_VALUE_GET_STRING(*rv)->len), T_SZ_RRS);
+    }
+    __attribute__((musttail)) return regvm_t_get_length_rest(REGVM_PASS);
+}
+
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_length_rest(REGVM_ARGS)
 {
     int d = T_REG(1);
     int r = T_REG(3);
