@@ -38089,7 +38089,124 @@ regvm_put_elem_fast(JSContext *ctx, JSValue recv, JSValue k, JSValue v)
         return 0;
     }
 }
+#if QJS_DRC && !QJS_AOT_PROFILE
+/* The store of a number to an element a typed array has: whether it was made. A BigInt or half-float array, an immutable buffer,
+   an index out of range and a value that needs a conversion call are left to the caller. */
+static inline __attribute__((always_inline)) bool regvm_put_elem_typed(JSObject *p, uint32_t idx, JSValue v)
+{
+    unsigned c = p->class_id - JS_CLASS_UINT8C_ARRAY;
+    int32_t i;
+    double d;
+
+    /* the class first, as in regvm_get_elem_typed */
+    if (unlikely(c > (unsigned)(JS_CLASS_FLOAT64_ARRAY - JS_CLASS_UINT8C_ARRAY)) ||
+        unlikely(idx >= (uint32_t)p->u.array.count) || unlikely(typed_array_is_immutable(p)))
+        return false;
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_INT) {
+        i = JS_VALUE_GET_INT(v);
+        if (p->class_id == JS_CLASS_FLOAT64_ARRAY) {
+            p->u.array.u.double_ptr[idx] = i;
+            return true;
+        }
+        if (p->class_id == JS_CLASS_FLOAT32_ARRAY) {
+            p->u.array.u.float_ptr[idx] = (float)i;
+            return true;
+        }
+    } else if (JS_VALUE_GET_TAG(v) == JS_TAG_FLOAT64) {
+        d = JS_VALUE_GET_FLOAT64(v);
+        if (p->class_id == JS_CLASS_FLOAT64_ARRAY) {
+            p->u.array.u.double_ptr[idx] = d;
+            return true;
+        }
+        if (p->class_id == JS_CLASS_FLOAT32_ARRAY) {
+            p->u.array.u.float_ptr[idx] = (float)d;
+            return true;
+        }
+        if (p->class_id == JS_CLASS_UINT8C_ARRAY) {
+            /* halves round to even, as adding 1.5 * 2^52 does; NaN is stored as 0 */
+            i = !(d > 0) ? 0 : d >= 255 ? 255 : (int32_t)((d + 0x1.8p52) - 0x1.8p52);
+        } else {
+            /* the low bits of the truncated value, which an int64_t holds */
+            if (unlikely(!(d > -0x1p63 && d < 0x1p63)))
+                return false;
+            i = (int32_t)(uint32_t)(uint64_t)(int64_t)d;
+        }
+    } else {
+        return false;
+    }
+    switch (p->class_id) {
+    case JS_CLASS_UINT8C_ARRAY:
+        p->u.array.u.uint8_ptr[idx] = i < 0 ? 0 : i > 255 ? 255 : i;
+        return true;
+    case JS_CLASS_INT8_ARRAY:
+    case JS_CLASS_UINT8_ARRAY:
+        p->u.array.u.uint8_ptr[idx] = i;
+        return true;
+    case JS_CLASS_INT16_ARRAY:
+    case JS_CLASS_UINT16_ARRAY:
+        p->u.array.u.uint16_ptr[idx] = i;
+        return true;
+    case JS_CLASS_INT32_ARRAY:
+    case JS_CLASS_UINT32_ARRAY:
+        p->u.array.u.uint32_ptr[idx] = i;
+        return true;
+    default:
+        return false;
+    }
+}
+
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_element_rest(REGVM_ARGS);
+/* The typed-array store, alone so that it needs no stack frame. The two element stores differ only in how a register that owns its
+   value is emptied, which a borrowing register has no part in, so they share the rest. */
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_element_typed(REGVM_ARGS)
+{
+    if (likely(regvm_put_elem_typed(JS_VALUE_GET_OBJ(FR(T_REG(1))), JS_VALUE_GET_INT(FR(T_REG(3))), FR(T_REG(5)))))
+        T_NEXT(T_SZ_RRR);
+    __attribute__((musttail)) return regvm_t_put_element_rest(REGVM_PASS);
+}
+
+/* A store to an element an Array already has, alone so that it needs no stack frame: the value goes in with its own reference and
+   the old one's is given up, or, in a nursery array, uncounted. A young value (its first counted reference has work to do), a
+   packed array and every other receiver leave for the full handler. */
+#define T_PUT_ELEMENT_FAST(REST_) do { \
+        JSValue *_recv = FRP(T_REG(1)), *_k = FRP(T_REG(3)); \
+        if (likely(JS_VALUE_GET_TAG(*_recv) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(*_k) == JS_TAG_INT)) { \
+            JSObject *_p = JS_VALUE_GET_OBJ(*_recv); \
+            uint32_t _idx = JS_VALUE_GET_INT(*_k); \
+            if (likely(_p->class_id == JS_CLASS_ARRAY && _idx < (uint32_t)_p->u.array.count && \
+                       !_p->holey && JS_ARR_GENERIC(_p) && !Y_YOUNG(_p))) { \
+                JSValue _v = regvm_load_value(FRP(T_REG(5))); \
+                JSValue *_slot = &JS_ARR_VALS_RD(_p)[_idx], _old; \
+                if (JS_VALUE_HAS_REF_COUNT(_v)) { \
+                    if (unlikely(JS_REF_COUNT(JS_VALUE_GET_PTR(_v)) < 0)) \
+                        __attribute__((musttail)) return REST_(REGVM_PASS); \
+                    JS_REF_COUNT(JS_VALUE_GET_PTR(_v))++; \
+                } \
+                _old = regvm_load_value(_slot); \
+                *_slot = _v; \
+                if (unlikely(JS_VALUE_HAS_REF_COUNT(_old)) && \
+                    unlikely(--JS_REF_COUNT(JS_VALUE_GET_PTR(_old)) <= 0)) { \
+                    f->set_v = _old; \
+                    __attribute__((musttail)) return regvm_t_free_slow(ip + T_SZ_RRR, fr, f, ctx); \
+                } \
+                T_NEXT(T_SZ_RRR); \
+            } \
+            if (_p->class_id != JS_CLASS_ARRAY) \
+                __attribute__((musttail)) return regvm_t_put_element_typed(REGVM_PASS); \
+        } \
+        __attribute__((musttail)) return REST_(REGVM_PASS); \
+    } while (0)
+#else
+#define T_PUT_ELEMENT_FAST(REST_) __attribute__((musttail)) return REST_(REGVM_PASS)
+#endif
+
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_element_xfer_rest(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_element_xfer(REGVM_ARGS)
+{
+    T_PUT_ELEMENT_FAST(regvm_t_put_element_xfer_rest);
+}
+
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_element_xfer_rest(REGVM_ARGS)
 {
     int o = T_REG(1);
     int key = T_REG(3);
@@ -39072,7 +39189,49 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_element_slow(REGV
     T_SET_NEXT_P(d, val, T_SZ_RRR);
 }
 
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_element_rest(REGVM_ARGS);
+
+/* The read of a typed array, whose index is an integer, alone so that it needs no stack frame. */
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_element_typed(REGVM_ARGS)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(FR(T_REG(3)));
+    JSValue v;
+
+    if (likely(regvm_get_elem_typed(p, JS_VALUE_GET_INT(FR(T_REG(5))), &v))) {
+        AOT_PROF_ELEM(f->b, v, 2 + (int)(p->class_id - JS_CLASS_UINT8C_ARRAY));
+        T_SET_NEXT_B(T_REG(1), v, T_SZ_RRR);
+    }
+    __attribute__((musttail)) return regvm_t_get_element_rest(REGVM_PASS);
+}
+
+/* The dense array read, alone so that it needs no stack frame. String keys are regvm_t_get_element_rest's. */
 static uint8_t *REGVM_CC regvm_t_get_element(REGVM_ARGS)
+{
+    JSValue *recv = FRP(T_REG(3)), *k = FRP(T_REG(5));
+
+    if (likely(JS_VALUE_GET_TAG(*recv) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(*k) == JS_TAG_INT)) {
+        JSObject *p = JS_VALUE_GET_OBJ(*recv);
+        uint32_t idx = JS_VALUE_GET_INT(*k);
+
+        if (likely(p->class_id == JS_CLASS_ARRAY && idx < p->u.array.count && JS_ARR_GENERIC(p))) {
+            JSValue v = regvm_load_value(&JS_ARR_VALS_RD(p)[idx]);
+
+            if (likely(!js_array_slot_is_hole(v))) {
+#ifdef QJS_REGVM_COUNT
+                js_regvm_elem[0]++;
+#endif
+                AOT_PROF_ELEM(f->b, v, 0);
+                AOT_PROF_PACKED(f->b, p);
+                T_SET_NEXT_B(T_REG(1), v, T_SZ_RRR);
+            }
+        } else if (p->class_id != JS_CLASS_ARRAY) {
+            __attribute__((musttail)) return regvm_t_get_element_typed(REGVM_PASS);
+        }
+    }
+    __attribute__((musttail)) return regvm_t_get_element_rest(REGVM_PASS);
+}
+
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_element_rest(REGVM_ARGS)
 {
     int d = T_REG(1);
     int o = T_REG(3);
@@ -40918,7 +41077,13 @@ static uint8_t *REGVM_CC regvm_t_define_private(REGVM_ARGS)
     T_SET_NEXT_P(d, js_dup(FR(o)), T_SZ_RRRR);
 }
 
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_element_rest(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_element(REGVM_ARGS)
+{
+    T_PUT_ELEMENT_FAST(regvm_t_put_element_rest);
+}
+
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_element_rest(REGVM_ARGS)
 {
     int o = T_REG(1);
     int key = T_REG(3);
