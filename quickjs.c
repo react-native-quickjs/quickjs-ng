@@ -32085,6 +32085,30 @@ regvm_string_proto_get(JSContext *ctx, JSValue recv, JSAtom atom, JSValue *out)
     return regvm_string_proto_fill(ctx, p, atom, out);
 }
 
+/*
+ * A value read from memory as two 8-byte loads.
+ *
+ * Handlers often write a register's payload and tag with separate stores, and a
+ * 16-byte load of a value written that way cannot be forwarded from the store
+ * buffer: it waits until both stores have reached the cache. Two 8-byte loads
+ * forward from either form of store. The barrier keeps the compiler from
+ * merging the pair back into one vector load.
+ */
+static inline __attribute__((always_inline)) JSValue regvm_load_value(const JSValue *p)
+{
+#if !JS_NAN_BOXING && defined(__GNUC__)
+    JSValue v;
+    int64_t tag = p->tag;
+
+    __asm__("" : "+r"(tag));
+    v.u = p->u;
+    v.tag = tag;
+    return v;
+#else
+    return *p;
+#endif
+}
+
 static inline __attribute__((always_inline)) int regvm_own_read_hit(
     JSFunctionBytecode *b, JSRegPIC *pic, JSShape **holders, JSValue recv, int site, JSValue *out);
 static JSValue regvm_get_field_ic_slow(JSContext *ctx, JSFunctionBytecode *b,
@@ -32118,7 +32142,7 @@ static inline __attribute__((always_inline)) int regvm_poly_read_hit(
     }
     holders = b->regvm_pic_holder;
     if (e->kind == REG_PIC_OWN) {
-        v = *(JSValue *)((char *)p->prop + e->slot_off);
+        v = regvm_load_value((JSValue *)((char *)p->prop + e->slot_off));
     } else if (e->kind == REG_PIC_PROTO) {
         h = sh->proto;
         if (unlikely(!h || h->shape != holders[e - pic]))
@@ -32558,7 +32582,7 @@ static inline __attribute__((always_inline)) int regvm_own_read_hit(
     if (unlikely(e->shape != p->shape))
         return 0;
     if (likely(e->kind == REG_PIC_OWN)) {
-        v = *(JSValue *)((char *)p->prop + e->slot_off);
+        v = regvm_load_value((JSValue *)((char *)p->prop + e->slot_off));
     } else {
         JSObject *holder = p->shape->proto;
         if (unlikely(!holder || holder->shape != holders[site]))
@@ -35817,7 +35841,7 @@ static uint8_t *REGVM_CC regvm_t_return(REGVM_ARGS)
                 JSRuntime *rt = ctx->rt;
 
                 AOT_PROF_CALL_RESULT(c, rip, FR(s));
-                *(JSValue *)((uint8_t *)c->fr + dst) = FR(s);
+                *(JSValue *)((uint8_t *)c->fr + dst) = regvm_load_value(&FR(s));
                 rt->regvm_cur = c;
             }
             /* A light frame never tail-calls, so the caller's
@@ -35850,7 +35874,7 @@ static uint8_t *REGVM_CC regvm_t_return(REGVM_ARGS)
        register. The general path's `js_dup`/`REG_ADOPT` pair has nothing to
        free in between, so it is skipped and the handler stays frameless. */
     if (likely(f->flags & REGVM_FLAG_TRIVIAL_RET)) {
-        f->ret = FR(s);
+        f->ret = regvm_load_value(&FR(s));
         FR(s) = JS_UNDEFINED;
         __attribute__((musttail)) return regvm_t_return_trivial(REGVM_PASS);
     }
@@ -35981,7 +36005,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_return_nested(REGVM_A
     JSRegRun *c = f->caller;
     int dst = f->ret_dst;
     uint8_t *rip = f->ret_ip;
-    JSValue v = f->ret;
+    JSValue v = regvm_load_value(&f->ret);
 #if !QJS_DRC
     JSValue old;
 #endif
@@ -36046,7 +36070,7 @@ regvm_t_return_trivial(REGVM_ARGS)
     JSRegRun *c = f->caller;
     int dst = f->ret_dst;
     uint8_t *rip = f->ret_ip;
-    JSValue v = f->ret;
+    JSValue v = regvm_load_value(&f->ret);
     size_t top = (size_t)((uint8_t *)f - (uint8_t *)ctx->rt->regvm_frames);
 
     ctx->rt->regvm_frames_top = top;
@@ -36072,7 +36096,7 @@ regvm_t_return_trivial_chunk(REGVM_ARGS)
     JSRegRun *c = f->caller;
     int dst = f->ret_dst;
     uint8_t *rip = f->ret_ip;
-    JSValue v = f->ret;
+    JSValue v = regvm_load_value(&f->ret);
 
     /* top == 0 with a previous chunk: the chunk is popped */
     regvm_arena_pop_chunk(ctx->rt);
@@ -36840,7 +36864,7 @@ regvm_t_return_light_nested(REGVM_ARGS)
     JSRegRun *c = f->caller;
     int dst = f->ret_dst;
     uint8_t *rip = f->ret_ip;
-    JSValue v = f->ret;
+    JSValue v = regvm_load_value(&f->ret);
     JSFunctionBytecode *b = f->b;
     JSValue *p, *end;
     int vc = b->var_count;
@@ -38709,7 +38733,7 @@ static uint8_t *REGVM_CC regvm_t_load_const(REGVM_ARGS)
     int kind = T_U8(3);
 
     if (likely(kind == REG_CONST_CPOOL))
-        T_SET_NEXT_B(d,f->b->cpool[T_U32(4)], T_SZ_RBC);
+        T_SET_NEXT_B(d, f->b->cpool[T_U32(4)], T_SZ_RBC);
     if (kind == REG_CONST_ATOM && !__JS_AtomIsTaggedInt(T_U32(4))) {
         /* a string atom's value is the atom's own string */
         JSAtomStruct *ap = ctx->rt->atom_array[T_U32(4)];
@@ -38738,13 +38762,13 @@ static uint8_t *REGVM_CC regvm_t_load_this(REGVM_ARGS)
        only borrows either. Boxing a primitive is the one case that makes a new
        reference. */
     if (likely(f->b->is_strict_mode)) {
-        T_SET_NEXT_B(d, f->this_obj, T_SZ_R);
+        T_SET_NEXT_B(d, regvm_load_value(&f->this_obj), T_SZ_R);
     } else {
         uint32_t tag = JS_VALUE_GET_TAG(f->this_obj);
         if (tag == JS_TAG_NULL || tag == JS_TAG_UNDEFINED) {
             T_SET_NEXT_B(d, ctx->global_obj, T_SZ_R);
         } else if (likely(tag == JS_TAG_OBJECT)) {
-            T_SET_NEXT_B(d, f->this_obj, T_SZ_R);
+            T_SET_NEXT_B(d, regvm_load_value(&f->this_obj), T_SZ_R);
         } else {
             __attribute__((musttail))
                 return regvm_t_load_this_slow(REGVM_PASS);
@@ -38760,7 +38784,7 @@ static uint8_t *REGVM_CC regvm_t_move(REGVM_ARGS)
     /* A self-move is a no-op: the allocator coalesces a move's destination
        onto its source, and duplicating there would strand a reference. */
     if (d != s)
-        T_SET_NEXT_B(d,FR(s), T_SZ_RR);
+        T_SET_NEXT_B(d, regvm_load_value(&FR(s)), T_SZ_RR);
     T_NEXT(T_SZ_RR);
 }
 
@@ -38770,7 +38794,7 @@ static uint8_t *REGVM_CC regvm_t_move_s(REGVM_ARGS)
     int s = T_REG8(2);
 
     if (d != s)
-        T_SET_NEXT_B(d,FR(s), T_SZ_RR_S);
+        T_SET_NEXT_B(d, regvm_load_value(&FR(s)), T_SZ_RR_S);
     T_NEXT(T_SZ_RR_S);
 }
 
@@ -38787,7 +38811,7 @@ static uint8_t *REGVM_CC regvm_t_move_xfer(REGVM_ARGS)
 #if QJS_DRC
         /* A transfer is a plain copy plus clearing the source; the value stays
            rooted. */
-        FR(d) = FR(s);
+        FR(d) = regvm_load_value(&FR(s));
 #else
         JSValue v = FR(s), old = FR(d);
 
@@ -38811,12 +38835,12 @@ static uint8_t *REGVM_CC regvm_t_get_local(REGVM_ARGS)
 #ifdef QJS_REGVM_COUNT
     js_regvm_slot[slot < 16 ? slot : 16]++;
 #endif
-    T_SET_NEXT_B(d,f->var_buf[slot], T_SZ_RU);
+    T_SET_NEXT_B(d, regvm_load_value(&f->var_buf[slot]), T_SZ_RU);
 }
 
 #define T_DEF_GET_LOCAL_S(n) \
     static uint8_t *REGVM_CC regvm_t_get_local_s##n(REGVM_ARGS) \
-    { T_SET_NEXT_B(T_REG(1),f->var_buf[n], T_SZ_R); }
+    { T_SET_NEXT_B(T_REG(1), regvm_load_value(&f->var_buf[n]), T_SZ_R); }
 T_DEF_GET_LOCAL_S(0)
 T_DEF_GET_LOCAL_S(1)
 T_DEF_GET_LOCAL_S(2)
@@ -38827,7 +38851,7 @@ static uint8_t *REGVM_CC regvm_t_get_arg(REGVM_ARGS)
 {
     int d = T_REG(1);
     int slot = T_REG(3);
-    T_SET_NEXT_B(d,f->arg_buf[slot], T_SZ_RU);
+    T_SET_NEXT_B(d, regvm_load_value(&f->arg_buf[slot]), T_SZ_RU);
 }
 
 static inline void regvm_store_borrowed(JSRuntime *rt, JSValue *slot, JSValue v)
@@ -38847,16 +38871,16 @@ static uint8_t *REGVM_CC regvm_t_get_arg2(REGVM_ARGS)
     int d2 = T_REG(5);
     int s2 = T_REG(7);
 
-    regvm_store_borrowed(ctx->rt, &FR(d1), f->arg_buf[s1]);
+    regvm_store_borrowed(ctx->rt, &FR(d1), regvm_load_value(&f->arg_buf[s1]));
     AOT_PROF_REG_T(f, d1, FR(d1));
-    T_SET_NEXT_B(d2, f->arg_buf[s2], T_SZ_RURU);
+    T_SET_NEXT_B(d2, regvm_load_value(&f->arg_buf[s2]), T_SZ_RURU);
 }
 
 static uint8_t *REGVM_CC regvm_t_get_var_ref(REGVM_ARGS)
 {
     int d = T_REG(1);
     int slot = T_REG(3);
-    T_SET_NEXT_B(d,*f->var_refs[slot]->pvalue, T_SZ_RU);
+    T_SET_NEXT_B(d, *f->var_refs[slot]->pvalue, T_SZ_RU);
 }
 
 /* cold: the cell cache missed; the engine's lookup does the TDZ test, the
@@ -38961,7 +38985,7 @@ static uint8_t *REGVM_CC regvm_t_get_element(REGVM_ARGS)
 #endif
             AOT_PROF_ELEM(f->b, JS_ARR_VALS_RD(p)[idx], 0);
             AOT_PROF_PACKED(f->b, p);
-            T_SET_NEXT_B(d,JS_ARR_VALS_RD(p)[idx], T_SZ_RRR);
+            T_SET_NEXT_B(d, JS_ARR_VALS_RD(p)[idx], T_SZ_RRR);
         }
 #if QJS_PACKED_ARRAYS
         if (p->class_id == JS_CLASS_ARRAY && !JS_ARR_GENERIC(p) && idx < p->u.array.count) {
@@ -39116,7 +39140,7 @@ static uint8_t *REGVM_CC regvm_t_get_element(REGVM_ARGS)
             JSObject *p = JS_VALUE_GET_OBJ(recv); \
             JSRegPIC *e = &f->pic[site]; \
             if (likely(e->shape == p->shape)) { \
-                JSValue v = *(JSValue *)((char *)p->prop + e->slot_off); \
+                JSValue v = regvm_load_value((JSValue *)((char *)p->prop + e->slot_off)); \
                 if (likely(JS_VALUE_GET_TAG(v) >= 0)) { \
                     T_SET_NEXT_B(d, v, T_SZ_RRAS); \
                 } else { \
