@@ -39511,6 +39511,22 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_element_rest(REGV
             }
         }
     }
+#if !QJS_AOT_PROFILE
+    if (JS_VALUE_GET_TAG(recv) == JS_TAG_OBJECT) {
+        /* A name the receiver does not hold as plain data, or a symbol: what the lookup cache knows of it. */
+        JSObject *p = JS_VALUE_GET_OBJ(recv);
+        JSLookEntry *e = NULL;
+
+        if (JS_VALUE_GET_TAG(k) == JS_TAG_SYMBOL)
+            e = js_look(ctx->rt, p, js_symbol_to_atom(ctx, k));
+        else if (JS_VALUE_GET_TAG(k) == JS_TAG_STRING && JS_VALUE_GET_STRING(k)->atom_type == JS_ATOM_TYPE_STRING)
+            e = js_look(ctx->rt, p, js_get_atom_index(ctx->rt, JS_VALUE_GET_STRING(k)));
+        if (e != NULL && e->kind == JS_LOOK_DATA)
+            T_SET_NEXT_B(d, js_look_prop(e, p)->u.value, T_SZ_RRR);
+        if (e != NULL && e->kind == JS_LOOK_ABSENT)
+            T_SET_NEXT_B(d, JS_UNDEFINED, T_SZ_RRR);
+    }
+#endif
     /* Not a dense array element and not a typed array's: the profile records the miss. */
     AOT_PROF_ELEM(f->b, JS_UNDEFINED, 1);
     __attribute__((musttail)) return regvm_t_get_element_slow(REGVM_PASS);
