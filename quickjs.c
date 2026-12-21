@@ -77371,6 +77371,20 @@ QJS_AOT_STUB JSAtom qjs_aot_closure_private_atom(JSContext *ctx, JSValue fnv, co
     return 0;
 }
 
+/* The atom (a new reference) of the brand symbol that private methods of the class whose prototype is `home` add to their instances; 0 when `home` holds none. */
+QJS_AOT_STUB JSAtom qjs_aot_brand_atom(JSContext *ctx, JSValue home)
+{
+    JSShapeProperty *prs;
+    JSProperty *pr;
+
+    if (JS_VALUE_GET_TAG(home) != JS_TAG_OBJECT)
+        return 0;
+    prs = find_own_property(&pr, JS_VALUE_GET_OBJ(home), JS_ATOM_Private_brand);
+    if (!prs || JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_SYMBOL)
+        return 0;
+    return JS_DupAtom(ctx, js_symbol_to_atom(ctx, pr->u.value));
+}
+
 QJS_AOT_STUB int qjs_aot_function_digest(JSValue fnv, uint8_t out[16])
 {
     JSObject *p;

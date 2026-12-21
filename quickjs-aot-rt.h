@@ -1032,6 +1032,7 @@ int qjs_aot_slot_atom_hit(JSValue recv, uint32_t slot, JSAtom atom, JSValue *out
 
 JSValue qjs_aot_construct_learn(JSContext *ctx, JSObject *ctor, JSValue *argv, int na, const uint32_t *fm);
 QJS_AOT_STUB JSAtom qjs_aot_closure_private_atom(JSContext *ctx, JSValue fnv, const char *name);
+QJS_AOT_STUB JSAtom qjs_aot_brand_atom(JSContext *ctx, JSValue home);
 JSValue qjs_aot_function_bind(JSContext *ctx, JSValueConst fn, int argc, JSValueConst *argv);
 int qjs_aot_is_function_bind(JSValueConst v);
 JSValue qjs_aot_func_home(JSContext *ctx, JSValueConst fn);
