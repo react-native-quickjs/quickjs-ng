@@ -32444,6 +32444,32 @@ static __attribute__((noinline)) int regvm_put_add_apply(JSContext *ctx, JSFunct
     return regvm_put_add_apply_i(ctx, b, p, v, site, yok, nsh, off);
 }
 
+/* The cached add of a property to a nursery object, which stays one: neither its shape nor its edges are counted. The site's entry holds
+   the new shape, and no other shape's transition replaces it. False with nothing changed for any other store. For the interpreter's own
+   stores only, in a build without compiled code: a value compiled code stores has its count taken by an ordinary object's slot
+   (regvm_put_add_apply_i). */
+static inline __attribute__((always_inline)) bool regvm_put_add_young(JSContext *ctx, JSFunctionBytecode *b, JSRegPIC *pic, JSObject *p,
+                                                                      int site, JSValue v)
+{
+#if QJS_DRC && !QJS_AOT && !QJS_AOT_PROFILE
+    if (Y_YOUNG(p) && p->extensible && !p->is_exotic && !p->is_prototype && !p->gv_watched) {
+        uint32_t way = b->regvm_pic_count + (uint32_t)site;
+        JSRegPIC *e = &pic[way];
+
+        if (likely(e->shape == p->shape && e->kind == REG_PIC_ADD_W && e->misses == (uint16_t)ctx->rt->ic_put_epoch)) {
+            JSShape *nsh = b->regvm_pic_holder[way];
+
+            if (likely((uint32_t)nsh->prop_size <= p->prop_inline_cap && (p->shape->layout_id | nsh->layout_id) == 0)) {
+                p->shape = nsh;
+                *(JSValue *)((char *)p->prop + e->slot_off) = v;
+                return true;
+            }
+        }
+    }
+#endif
+    return false;
+}
+
 static int regvm_put_field_add_hit(JSContext *ctx, JSFunctionBytecode *b,
                                    JSRegPIC *pic, JSObject *p, JSValue v,
                                    int site, int yok)
@@ -35722,7 +35748,8 @@ static uint8_t *REGVM_CC regvm_t_put_field_cn(REGVM_ARGS)
                 T_NEXT(T_SZ_RASB);
             }
             {
-                int ah = regvm_put_field_add_hit(ctx, f->b, f->pic, p, cv, site, 1);
+                int ah = regvm_put_add_young(ctx, f->b, f->pic, p, site, cv) ? 1 :
+                    regvm_put_field_add_hit(ctx, f->b, f->pic, p, cv, site, 1);
                 if (ah > 0)
                     T_NEXT(T_SZ_RASB);
                 if (ah < 0)
