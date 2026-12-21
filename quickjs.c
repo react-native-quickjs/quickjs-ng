@@ -35813,7 +35813,36 @@ static uint8_t *REGVM_CC regvm_t_dispatch(REGVM_ARGS)
  * already counted the opcode and the monolith counts it again, so the
  * deferral gives the first count back.
  */
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_return_rest(REGVM_ARGS);
+
+/* The return of a light frame that owns nothing, alone so that it needs no stack frame: the value moves into the caller's
+   register and the frame is dropped. */
 static uint8_t *REGVM_CC regvm_t_return(REGVM_ARGS)
+{
+#if QJS_REGVM_RECORD
+    uint64_t hp = f->hdr_pack;
+    unsigned hf = (uint16_t)(hp >> 32);
+
+    if (likely((hf & (REGVM_FLAG_LIGHT | REGVM_FLAG_TRIVIAL_RET | REGVM_FLAG_C_ENTRY | JS_CALL_FLAG_GENERATOR)) ==
+               (REGVM_FLAG_LIGHT | REGVM_FLAG_TRIVIAL_RET))) {
+        JSRegRun *c = f->caller;
+        uint8_t *rip = f->ret_ip;
+        JSValue v = regvm_load_value(FRP(T_REG(1)));
+
+        AOT_PROF_CALL_RESULT(c, rip, v);
+        *(JSValue *)((uint8_t *)c->fr + (uint16_t)hp) = v;
+        ctx->rt->regvm_cur = c;
+        if (likely(hf & REGVM_FLAG_SAME_REALM)) {
+            __attribute__((musttail)) return regvm_t_dispatch(rip, c->fr, c, ctx);
+        } else {
+            __attribute__((musttail)) return regvm_t_dispatch(rip, c->fr, c, c->b->realm);
+        }
+    }
+#endif
+    __attribute__((musttail)) return regvm_t_return_rest(REGVM_PASS);
+}
+
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_return_rest(REGVM_ARGS)
 {
     int s;
 
