@@ -18362,6 +18362,14 @@ static JSProperty *add_property(JSContext *ctx,
             js_free_shape(ctx->rt, p->shape);
             p->shape = new_sh;
         }
+    } else if (JS_REF_COUNT(sh) != 1) {
+        /* an object's own shape that a cache holds is cloned: the holder keeps the shape it recorded, unchanged */
+        new_sh = js_clone_shape(ctx, sh);
+        if (!new_sh)
+            return NULL;
+        js_aot_layout_leave(ctx->rt, p->shape);
+        js_free_shape(ctx->rt, p->shape);
+        p->shape = new_sh;
     }
     assert(JS_REF_COUNT(p->shape) == 1);
     /* The shape is extended in place: the same address now names a shape with one more property. A hashed one (no other
@@ -21380,11 +21388,12 @@ static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
     }
 
     sh = p->shape;
-    if (sh->is_hashed) {
+    if (sh->is_hashed || JS_REF_COUNT(sh) != 1) {
         if (JS_REF_COUNT(sh) != 1) {
             if (pprs)
                 idx = *pprs - get_shape_prop(sh);
-            /* clone the shape (the resulting one is no longer hashed) */
+            /* clone the shape (the resulting one is no longer hashed); an object's own shape that a cache holds is cloned
+               too, so the holder keeps the shape it recorded */
             sh = js_clone_shape(ctx, sh);
             if (!sh)
                 return -1;
