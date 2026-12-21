@@ -39907,7 +39907,7 @@ static uint8_t *REGVM_CC regvm_t_branch_not_nullish(REGVM_ARGS)
             T_FAIL(); \
         T_NEXT((SZ_) + (_take ? _off : 0)); \
     } \
-    static uint8_t *REGVM_CC regvm_t_##NAME(REGVM_ARGS) \
+    static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_##NAME##_gen(REGVM_ARGS) \
     { \
         int _sub = (SUBEXPR); \
         int _la = (LAEXPR), _rb = (RBEXPR); \
@@ -40029,6 +40029,156 @@ T_DEF_CMP_BRANCH(branch_cmp_reg_reg, T_U8(1), T_REG(2), T_REG(4), T_I32(6),
                  T_SZ_BRRT)
 T_DEF_CMP_BRANCH(branch_cmp_reg_reg_s, T_U8(1), T_REG8(2), T_REG8(3),
                  T_OFF8(4), T_SZ_BRRT_S)
+
+/*
+ * The register-register compare-and-branch, one handler per comparison and branch sense. The comparison is a constant of the
+ * instruction, so the entry handler jumps to its handler through a table indexed by the operand, and each of those tests the
+ * operand kinds its comparison can answer inline. It stays frameless; every other operand pair goes to the generic handler.
+ * Ordered comparisons keep the two senses apart because `!(a < b)` holds for NaN; equality folds them.
+ */
+#define T_CMP_GO(TAKE_, OFFEXPR, SZ_) do { \
+        if (TAKE_) { T_BR_NEXT((SZ_) + (OFFEXPR)); } \
+        T_NEXT((SZ_)); \
+    } while (0)
+
+/* `V_` as a double when its tag `T_` is a number's; anything else leaves for the generic handler */
+#define T_CMP_NUM(D_, V_, T_, GEN_) do { \
+        if (JS_TAG_IS_FLOAT64(T_)) \
+            D_ = JS_VALUE_GET_FLOAT64(V_); \
+        else if (likely((T_) == JS_TAG_INT)) \
+            D_ = (double)JS_VALUE_GET_INT(V_); \
+        else \
+            __attribute__((musttail)) return GEN_(REGVM_PASS); \
+    } while (0)
+
+#define T_DEF_CMP_ORD(FORM, NM, OP_, INV_, LAEXPR, RBEXPR, OFFEXPR, SZ_) \
+    static uint8_t *REGVM_CC regvm_t_##FORM##_##NM(REGVM_ARGS) \
+    { \
+        JSValue _a = FR(LAEXPR), _b = FR(RBEXPR); \
+        int _ta = JS_VALUE_GET_TAG(_a), _tb = JS_VALUE_GET_TAG(_b); \
+        double _da, _db; \
+        if (likely(JS_VALUE_IS_BOTH_INT(_a, _b))) \
+            T_CMP_GO((JS_VALUE_GET_INT(_a) OP_ JS_VALUE_GET_INT(_b)) != INV_, OFFEXPR, SZ_); \
+        T_CMP_NUM(_da, _a, _ta, regvm_t_##FORM##_gen); \
+        T_CMP_NUM(_db, _b, _tb, regvm_t_##FORM##_gen); \
+        T_CMP_GO((_da OP_ _db) != INV_, OFFEXPR, SZ_); \
+    }
+
+/* WANT_ is the answer that takes the branch */
+#define T_DEF_CMP_EQ(FORM, NM, WANT_, LAEXPR, RBEXPR, OFFEXPR, SZ_) \
+    static uint8_t *REGVM_CC regvm_t_##FORM##_##NM(REGVM_ARGS) \
+    { \
+        JSValue _a = FR(LAEXPR), _b = FR(RBEXPR); \
+        int _ta = JS_VALUE_GET_TAG(_a), _tb = JS_VALUE_GET_TAG(_b); \
+        double _da, _db; \
+        if (likely(JS_VALUE_IS_BOTH_INT(_a, _b))) \
+            T_CMP_GO((JS_VALUE_GET_INT(_a) == JS_VALUE_GET_INT(_b)) == WANT_, OFFEXPR, SZ_); \
+        if (_ta == JS_TAG_OBJECT && _tb == JS_TAG_OBJECT) \
+            T_CMP_GO((JS_VALUE_GET_PTR(_a) == JS_VALUE_GET_PTR(_b)) == WANT_, OFFEXPR, SZ_); \
+        T_CMP_NUM(_da, _a, _ta, regvm_t_##FORM##_gen); \
+        T_CMP_NUM(_db, _b, _tb, regvm_t_##FORM##_gen); \
+        T_CMP_GO((_da == _db) == WANT_, OFFEXPR, SZ_); \
+    }
+
+/* Strict equality. Values of one kind compare by payload, except strings (one string, or two different atoms' own strings,
+   which differ), doubles and big ints. Of two kinds only int against double, and the kinds with two representations (a flat
+   string and a rope, a short and a heap big int), can be equal. */
+#define T_DEF_CMP_SEQ(FORM, NM, WANT_, LAEXPR, RBEXPR, OFFEXPR, SZ_) \
+    static uint8_t *REGVM_CC regvm_t_##FORM##_##NM(REGVM_ARGS) \
+    { \
+        JSValue _a = FR(LAEXPR), _b = FR(RBEXPR); \
+        int _ta = JS_VALUE_GET_TAG(_a), _tb = JS_VALUE_GET_TAG(_b); \
+        double _da, _db; \
+        if (_ta == _tb) { \
+            if (_ta == JS_TAG_STRING) { \
+                JSString *_sa = JS_VALUE_GET_STRING(_a), *_sb = JS_VALUE_GET_STRING(_b); \
+                if (_sa == _sb) \
+                    T_CMP_GO(WANT_, OFFEXPR, SZ_); \
+                if (likely((_sa->atom_type == JS_ATOM_TYPE_STRING && _sb->atom_type == JS_ATOM_TYPE_STRING) || \
+                           _sa->len != _sb->len)) \
+                    T_CMP_GO(!WANT_, OFFEXPR, SZ_); \
+                __attribute__((musttail)) return regvm_t_##FORM##_gen(REGVM_PASS); \
+            } \
+            if (_ta == JS_TAG_INT || _ta == JS_TAG_BOOL) \
+                T_CMP_GO((JS_VALUE_GET_INT(_a) == JS_VALUE_GET_INT(_b)) == WANT_, OFFEXPR, SZ_); \
+            if (_ta == JS_TAG_OBJECT || _ta == JS_TAG_SYMBOL) \
+                T_CMP_GO((JS_VALUE_GET_PTR(_a) == JS_VALUE_GET_PTR(_b)) == WANT_, OFFEXPR, SZ_); \
+            if (_ta == JS_TAG_UNDEFINED || _ta == JS_TAG_NULL) \
+                T_CMP_GO(WANT_, OFFEXPR, SZ_); \
+        } else if (_ta == JS_TAG_OBJECT || _tb == JS_TAG_OBJECT || _ta == JS_TAG_SYMBOL || _tb == JS_TAG_SYMBOL || \
+                   (unsigned)(_ta - JS_TAG_BOOL) <= (unsigned)(JS_TAG_UNDEFINED - JS_TAG_BOOL) || \
+                   (unsigned)(_tb - JS_TAG_BOOL) <= (unsigned)(JS_TAG_UNDEFINED - JS_TAG_BOOL)) { \
+            T_CMP_GO(!WANT_, OFFEXPR, SZ_); \
+        } \
+        T_CMP_NUM(_da, _a, _ta, regvm_t_##FORM##_gen); \
+        T_CMP_NUM(_db, _b, _tb, regvm_t_##FORM##_gen); \
+        T_CMP_GO((_da == _db) == WANT_, OFFEXPR, SZ_); \
+    }
+
+#define T_DEF_CMP_UNDEF(FORM, NM, WANT_, LAEXPR, RBEXPR, OFFEXPR, SZ_) \
+    static uint8_t *REGVM_CC regvm_t_##FORM##_##NM(REGVM_ARGS) \
+    { \
+        T_CMP_GO((JS_VALUE_GET_TAG(FR(LAEXPR)) == JS_TAG_UNDEFINED) == WANT_, OFFEXPR, SZ_); \
+    }
+_Static_assert(JS_TAG_BOOL < JS_TAG_NULL && JS_TAG_NULL < JS_TAG_UNDEFINED && JS_TAG_UNDEFINED == JS_TAG_BOOL + 2,
+               "bool, null and undefined are adjacent tags");
+
+#define T_DEF_CMP_FORM(FORM, ...) \
+    T_DEF_CMP_ORD(FORM, lt, <, 0, __VA_ARGS__) \
+    T_DEF_CMP_ORD(FORM, nlt, <, 1, __VA_ARGS__) \
+    T_DEF_CMP_ORD(FORM, lte, <=, 0, __VA_ARGS__) \
+    T_DEF_CMP_ORD(FORM, nlte, <=, 1, __VA_ARGS__) \
+    T_DEF_CMP_ORD(FORM, gt, >, 0, __VA_ARGS__) \
+    T_DEF_CMP_ORD(FORM, ngt, >, 1, __VA_ARGS__) \
+    T_DEF_CMP_ORD(FORM, gte, >=, 0, __VA_ARGS__) \
+    T_DEF_CMP_ORD(FORM, ngte, >=, 1, __VA_ARGS__) \
+    T_DEF_CMP_EQ(FORM, eq, 1, __VA_ARGS__) \
+    T_DEF_CMP_EQ(FORM, neq, 0, __VA_ARGS__) \
+    T_DEF_CMP_SEQ(FORM, seq, 1, __VA_ARGS__) \
+    T_DEF_CMP_SEQ(FORM, sneq, 0, __VA_ARGS__) \
+    T_DEF_CMP_UNDEF(FORM, undef, 1, __VA_ARGS__) \
+    T_DEF_CMP_UNDEF(FORM, nundef, 0, __VA_ARGS__)
+
+T_DEF_CMP_FORM(branch_cmp_reg_reg, T_REG(2), T_REG(4), T_I32(6), T_SZ_BRRT)
+T_DEF_CMP_FORM(branch_cmp_reg_reg_s, T_REG8(2), T_REG8(3), T_OFF8(4), T_SZ_BRRT_S)
+
+#define T_CMP_TABLE(FORM) { \
+        [0 ... 255] = regvm_t_##FORM##_gen, \
+        [REG_BIN_LT] = regvm_t_##FORM##_lt, [REG_BIN_LT | REG_CMP_INVERT] = regvm_t_##FORM##_nlt, \
+        [REG_BIN_LTE] = regvm_t_##FORM##_lte, [REG_BIN_LTE | REG_CMP_INVERT] = regvm_t_##FORM##_nlte, \
+        [REG_BIN_GT] = regvm_t_##FORM##_gt, [REG_BIN_GT | REG_CMP_INVERT] = regvm_t_##FORM##_ngt, \
+        [REG_BIN_GTE] = regvm_t_##FORM##_gte, [REG_BIN_GTE | REG_CMP_INVERT] = regvm_t_##FORM##_ngte, \
+        [REG_BIN_EQ] = regvm_t_##FORM##_eq, [REG_BIN_EQ | REG_CMP_INVERT] = regvm_t_##FORM##_neq, \
+        [REG_BIN_NEQ] = regvm_t_##FORM##_neq, [REG_BIN_NEQ | REG_CMP_INVERT] = regvm_t_##FORM##_eq, \
+        [REG_BIN_STRICT_EQ] = regvm_t_##FORM##_seq, [REG_BIN_STRICT_EQ | REG_CMP_INVERT] = regvm_t_##FORM##_sneq, \
+        [REG_BIN_STRICT_NEQ] = regvm_t_##FORM##_sneq, [REG_BIN_STRICT_NEQ | REG_CMP_INVERT] = regvm_t_##FORM##_seq, \
+        [REG_BIN_IS_UNDEF] = regvm_t_##FORM##_undef, [REG_BIN_IS_NOT_UNDEF] = regvm_t_##FORM##_nundef, \
+    }
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winitializer-overrides"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Woverride-init"
+#endif
+static const regvm_handler regvm_cmp_reg_reg_sub[256] = T_CMP_TABLE(branch_cmp_reg_reg);
+static const regvm_handler regvm_cmp_reg_reg_s_sub[256] = T_CMP_TABLE(branch_cmp_reg_reg_s);
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
+static uint8_t *REGVM_CC regvm_t_branch_cmp_reg_reg(REGVM_ARGS)
+{
+    __attribute__((musttail)) return regvm_cmp_reg_reg_sub[T_U8(1)](REGVM_PASS);
+}
+
+static uint8_t *REGVM_CC regvm_t_branch_cmp_reg_reg_s(REGVM_ARGS)
+{
+    __attribute__((musttail)) return regvm_cmp_reg_reg_s_sub[T_U8(1)](REGVM_PASS);
+}
+
 /* The `_s` compare-and-branch family's int-only fast path: one 4-byte operand
    decode, one combined tag test, a 32-bit payload compare, and a tail call to
    the generic slow handler for everything else. */
