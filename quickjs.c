@@ -3441,7 +3441,12 @@ static void async_func_mark(JSRuntime *rt, JSAsyncFunctionState *s,
 static int JS_AddIntrinsicBasicObjects(JSContext *ctx);
 static void js_free_shape(JSRuntime *rt, JSShape *sh);
 static void js_putadd_release(JSRuntime *rt);
+#if QJS_REGVM
 static bool js_look_release(JSRuntime *rt);
+#else
+/* the lookup cache is the register VM's */
+static inline bool js_look_release(JSRuntime *rt) { return false; }
+#endif
 static void js_free_shape_null(JSRuntime *rt, JSShape *sh);
 #if QJS_AOT_PROFILE
 static void aot_note_shape_freed(JSShape *sh);
