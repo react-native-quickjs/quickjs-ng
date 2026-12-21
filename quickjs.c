@@ -39882,13 +39882,60 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_field_slow(REGVM_
     T_NEXT(T_SZ_RASR);
 }
 
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_field_rest(REGVM_ARGS);
+
+/* The store's cache hit on an ordinary receiver, alone so that it needs no stack frame. A receiver whose stores have more to do
+   (a prototype, a watched object, a contracted shape), a young value stored into a counted object, and a miss are
+   regvm_t_put_field_rest's. */
+static uint8_t *REGVM_CC regvm_t_put_field(REGVM_ARGS)
+{
+#if QJS_DRC && !QJS_AOT_PROFILE
+    JSValue *recv = FRP(T_REG(1));
+
+    if (likely(f->pic != NULL && JS_VALUE_GET_TAG(*recv) == JS_TAG_OBJECT)) {
+        JSObject *p = JS_VALUE_GET_OBJ(*recv);
+        JSRegPIC *e = &f->pic[T_REG(7)];
+
+        if (likely(e->shape == p->shape && e->kind == REG_PIC_OWN_W && !p->is_prototype)) {
+            JSValue *slot = (JSValue *)((char *)p->prop + e->slot_off);
+            JSValue v = regvm_load_value(FRP(T_REG(9))), old;
+
+            if (Y_YOUNG(p)) {
+                /* a nursery cell counts none of its edges */
+                *slot = v;
+                T_NEXT(T_SZ_RASR);
+            }
+            if (likely(e->shape->layout_id == 0 && !p->gv_watched)) {
+                if (JS_VALUE_HAS_REF_COUNT(v)) {
+                    if (unlikely(JS_REF_COUNT(JS_VALUE_GET_PTR(v)) < 0))
+                        __attribute__((musttail)) return regvm_t_put_field_rest(REGVM_PASS);
+                    JS_REF_COUNT(JS_VALUE_GET_PTR(v))++;
+                }
+                old = regvm_load_value(slot);
+                *slot = v;
+                if (unlikely(JS_VALUE_HAS_REF_COUNT(old)) &&
+                    unlikely(--JS_REF_COUNT(JS_VALUE_GET_PTR(old)) <= 0)) {
+                    f->set_v = old;
+                    __attribute__((musttail))
+                        return regvm_t_free_slow(ip + T_SZ_RASR, fr, f, ctx);
+                }
+                T_NEXT(T_SZ_RASR);
+            }
+        } else if (regvm_put_add_young(ctx, f->b, f->pic, p, T_REG(7), regvm_load_value(FRP(T_REG(9))))) {
+            T_NEXT(T_SZ_RASR);
+        }
+    }
+#endif
+    __attribute__((musttail)) return regvm_t_put_field_rest(REGVM_PASS);
+}
+
 /*
  * The store's PIC hit: the same receiver shape and an own writable data slot.
  * Anything else falls through to the slow path, which writes and refills the
  * entry (see regvm_put_pic_fill). The release of the old value follows
  * T_SET_NEXT's shape.
  */
-static uint8_t *REGVM_CC regvm_t_put_field(REGVM_ARGS)
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_field_rest(REGVM_ARGS)
 {
     int r = T_REG(1);
     int site = T_REG(7);
