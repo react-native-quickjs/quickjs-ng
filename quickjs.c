@@ -1042,6 +1042,10 @@ struct JSRuntime {
 #endif
     JSMegaEntry *mega_cache;
     JSPutAddEntry *put_add_cache;
+    struct JSLookEntry *look_cache; /* named reads by receiver shape and atom (see js_look) */
+    /* Moves when the set of properties of any object used as a prototype changes, or its prototype does: a cached walk of a
+       prototype chain holds while it is unchanged. Overwriting a prototype's data property does not move it. */
+    uint32_t chain_epoch;
     JSPrivEntry *priv_cache;
     void *user_opaque;
     void *libc_opaque;
@@ -3437,6 +3441,7 @@ static void async_func_mark(JSRuntime *rt, JSAsyncFunctionState *s,
 static int JS_AddIntrinsicBasicObjects(JSContext *ctx);
 static void js_free_shape(JSRuntime *rt, JSShape *sh);
 static void js_putadd_release(JSRuntime *rt);
+static bool js_look_release(JSRuntime *rt);
 static void js_free_shape_null(JSRuntime *rt, JSShape *sh);
 #if QJS_AOT_PROFILE
 static void aot_note_shape_freed(JSShape *sh);
@@ -5978,6 +5983,7 @@ void JS_FreeRuntime(JSRuntime *rt)
 #if !JS_MEGA_DISABLE
     js_free_rt(rt, rt->mega_cache);
     js_free_rt(rt, rt->put_add_cache);
+    js_free_rt(rt, rt->look_cache);
     js_free_rt(rt, rt->priv_cache);
 #if QJS_REGVM_RECORD
     regvm_arena_free(rt);
@@ -10516,6 +10522,7 @@ static void js_priv_fill(JSRuntime *rt, JSObject *p, JSAtom atom, JSProperty *pr
 static void js_putadd_release(JSRuntime *rt)
 {
     uint32_t i;
+    js_look_release(rt);
     if (rt->priv_cache) {
         for (i = 0; i < (1u << JS_PRIV_BITS); i++) {
             JSShape *a = rt->priv_cache[i].shape;
@@ -10592,6 +10599,7 @@ static inline void ic_watchpoint_bump(JSRuntime *rt)
         rt->ic_watchpoint_epoch++;
     if (rt->ic_put_epoch < JS_IC_EPOCH_MAX)
         rt->ic_put_epoch++;
+    rt->chain_epoch++;
     rt->aot_epoch_bumps++;
     AOT_EPOCH_BUMP(rt, 1);    /* add-transition entries stop hitting: a compiled function's cached verdicts too */
 }
@@ -14866,6 +14874,18 @@ static void gc_stat_report(void)
 
 static void js_gc_passes(JSRuntime *rt, bool young, uint64_t t0, size_t sz0);
 
+/* Before a full collection's cycle pass, with the registers pinned and the parked values drained: the read cache's shape references
+   would keep dead prototypes alive, so they are dropped. A prototype that this leaves without a reference is parked, and the cycle
+   pass must not meet a parked object, so the parked values are drained again. */
+static void js_gc_drop_look(JSRuntime *rt)
+{
+    if (js_look_release(rt)) {
+#if QJS_DRC
+        js_drc_reconcile_locked(rt);
+#endif
+    }
+}
+
 static void js_run_gc(JSRuntime *rt, bool young)
 {
     uint64_t t0 = 0;
@@ -14883,6 +14903,8 @@ static void js_run_gc(JSRuntime *rt, bool young)
     js_drc_pin(rt);
     js_drc_reconcile_locked(rt);
 #endif
+    if (!young)
+        js_gc_drop_look(rt);
     js_gc_passes(rt, young, t0, sz0);
 #if QJS_DRC
     js_drc_unpin(rt);
@@ -15048,6 +15070,8 @@ static void js_gc_auto_pinned(JSRuntime *rt)
     gc_stat_init();
     if (young)
         rt->gc_young_streak++;
+    else
+        js_gc_drop_look(rt);
     js_gc_passes(rt, young, unlikely(JS_RELAXED_LOAD(gc_stat_on)) ? js_cycles() : 0, sz0);
     if (young && js_gc_full_due(rt))
         rt->gc_need_full = true;
@@ -18340,6 +18364,7 @@ static JSProperty *add_property(JSContext *ctx,
             ic_watchpoint_bump(ctx->rt);
         else
             ic_watchpoint_bump_data(ctx->rt);
+        ctx->rt->chain_epoch++;
 #endif
     }
     sh = p->shape;
@@ -31833,6 +31858,143 @@ static void regvm_shape_hashify(JSRuntime *rt, JSShape *sh, bool copy)
     js_shape_hash_link(rt, sh);
 }
 
+/*
+ * What a named read of `atom` finds on an object of `shape`, whatever the depth: a data property or a getter of the object or
+ * of an object on its prototype chain, or nothing. Sites read here after their own cache missed.
+ *
+ * The entry holds a reference to the receiver's shape, which is hashed: the shape is then neither freed nor edited in place, so
+ * its address names one layout and one prototype. It also holds the atom, whose number could otherwise come to name another
+ * string. The rest of the chain is made of objects marked as prototypes, and every change to the layout or the prototype of
+ * one moves chain_epoch. The value or getter is read from the holder's slot on each hit, so overwriting it needs no
+ * invalidation. The collector drops all entries, as it does the other caches that hold shapes.
+ */
+typedef enum { JS_LOOK_DATA, JS_LOOK_GETTER, JS_LOOK_ABSENT } JSLookKind;
+typedef struct JSLookEntry {
+    JSShape *shape;
+    JSObject *holder;       /* NULL: the receiver itself */
+    JSAtom atom;
+    uint32_t epoch;
+    uint32_t idx;           /* the property's index in the holder */
+    uint32_t kind;
+} JSLookEntry;
+#define JS_LOOK_BITS 11
+#define JS_LOOK_MAX_DEPTH 32
+
+static inline uint32_t js_look_slot(JSShape *sh, JSAtom atom)
+{
+    return (sh->hash ^ (uint32_t)atom * 2654435761u) & ((1u << JS_LOOK_BITS) - 1);
+}
+
+static __attribute__((noinline)) JSLookEntry *js_look_fill(JSRuntime *rt, JSObject *p, JSAtom atom)
+{
+    JSLookEntry *e;
+    JSShape *sh, *osh;
+    JSAtom oatom;
+    JSObject *o = p;
+    JSProperty *pr = NULL;
+    JSShapeProperty *prs;
+    uint32_t kind, depth = 0;
+
+    if (__JS_AtomIsTaggedInt(atom) || (p->is_exotic && p->class_id != JS_CLASS_ARRAY))
+        return NULL;
+    while ((prs = find_own_property(&pr, o, atom)) == NULL) {
+        o = o->shape->proto;
+        if (o == NULL)
+            break;
+        if (++depth > JS_LOOK_MAX_DEPTH || !o->is_prototype || (o->is_exotic && o->class_id != JS_CLASS_ARRAY))
+            return NULL;
+    }
+    if (prs == NULL)
+        kind = JS_LOOK_ABSENT;
+    else if (!(prs->flags & (JS_PROP_TMASK | JS_PROP_LENGTH)))
+        kind = JS_LOOK_DATA;
+    else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && pr->u.getset.getter != NULL)
+        kind = JS_LOOK_GETTER;
+    else
+        return NULL;
+    regvm_shape_hashify(rt, p->shape, !p->is_prototype);
+    sh = p->shape;
+    if (!sh->is_hashed)
+        return NULL;
+    if (unlikely(!rt->look_cache)) {
+        rt->look_cache = js_calloc_rt(rt, 1u << JS_LOOK_BITS, sizeof(*rt->look_cache));
+        if (!rt->look_cache)
+            return NULL;
+    }
+    e = &rt->look_cache[js_look_slot(sh, atom)];
+    osh = e->shape;
+    oatom = e->atom;
+    e->shape = js_dup_shape(sh);
+    e->atom = JS_DupAtomRT(rt, atom);
+    e->holder = o == p ? NULL : o;
+    e->idx = prs ? (uint32_t)(pr - o->prop) : 0;
+    e->kind = kind;
+    e->epoch = rt->chain_epoch;
+    /* released last: freeing a shape can run finalizers, and the entry is whole by then */
+    if (osh) {
+        JS_FreeAtomRT(rt, oatom);
+        js_free_shape(rt, osh);
+    }
+    return e->shape == sh && e->atom == atom ? e : NULL;
+}
+
+/* The entry for a read of `atom` on `p`, made when there is none; NULL when the answer cannot be cached. */
+static inline __attribute__((always_inline)) JSLookEntry *js_look(JSRuntime *rt, JSObject *p, JSAtom atom)
+{
+    if (likely(rt->look_cache != NULL)) {
+        JSShape *sh = p->shape;
+        JSLookEntry *e = &rt->look_cache[js_look_slot(sh, atom)];
+
+        /* A proxy or another object that answers by itself can have the shape of an ordinary object, so the entry is only for
+           receivers that js_look_fill takes. */
+        if (likely(e->shape == sh && e->atom == atom && e->epoch == rt->chain_epoch &&
+                   (!p->is_exotic || p->class_id == JS_CLASS_ARRAY)))
+            return e;
+    }
+    return js_look_fill(rt, p, atom);
+}
+
+static inline JSProperty *js_look_prop(JSLookEntry *e, JSObject *p)
+{
+    return &(e->holder ? e->holder : p)->prop[e->idx];
+}
+
+/* Drop every entry; whether there was one. */
+static bool js_look_release(JSRuntime *rt)
+{
+    uint32_t i;
+    bool any = false;
+
+    if (!rt->look_cache)
+        return false;
+    for (i = 0; i < (1u << JS_LOOK_BITS); i++) {
+        JSLookEntry *e = &rt->look_cache[i];
+        JSShape *sh = e->shape;
+        JSAtom atom = e->atom;
+
+        if (sh) {
+            e->shape = NULL;
+            JS_FreeAtomRT(rt, atom);
+            js_free_shape(rt, sh);
+            any = true;
+        }
+    }
+    return any;
+}
+
+/* Whether every way of a read site's own cache is taken, so that another shape is not to be installed there. */
+static inline int regvm_pic_site_full(JSFunctionBytecode *b, JSRegPIC *pic, int site)
+{
+    JSRegPIC *e;
+
+    if (site == (int)REG_IC_NONE)
+        return 1;
+    if (pic == NULL)
+        return 0;
+    e = &pic[(uint32_t)(REGVM_PIC_WAYS - 1) * b->regvm_pic_count + (uint32_t)site];
+    return e->kind != REG_PIC_EMPTY || e->misses >= REG_PIC_MISS_LIMIT;
+}
+
 static void regvm_pic_fill(JSContext *ctx, JSFunctionBytecode *b,
                            JSRegPIC **ppic, JSValue recv, JSAtom atom, int site)
 {
@@ -32291,20 +32453,15 @@ static __attribute__((noinline)) JSValue regvm_get_field_ic_slow0(JSContext *ctx
         }
     }
     if (JS_VALUE_GET_TAG(recv) == JS_TAG_OBJECT) {
-        JSObject *recv_obj = JS_VALUE_GET_OBJ(recv);
-        JSObject *holder;
-        uint32_t offset;
-        /* An AUTOINIT slot (a function's lazy `prototype`) holds a raw
-           descriptor until materialized, and the mega key records no property
-           kind, so another object of the same shape can pair the entry with an
-           unmaterialized slot. Trust the slot only when it is a non-TMASK data
-           property. */
-        if ((!recv_obj->is_exotic ||
-             (recv_obj->class_id == JS_CLASS_ARRAY &&
-              !__JS_AtomIsTaggedInt(atom))) &&
-            js_megacache_probe(ctx->rt, recv_obj, atom, &holder, &offset) &&
-            !(get_shape_prop(holder->shape)[offset].flags & JS_PROP_TMASK))
-            return js_dup(holder->prop[offset].u.value);
+        JSObject *p = JS_VALUE_GET_OBJ(recv);
+        JSLookEntry *e = js_look(ctx->rt, p, atom);
+
+        if (e != NULL) {
+            if (e->kind == JS_LOOK_ABSENT)
+                return JS_UNDEFINED;
+            if (e->kind == JS_LOOK_DATA && regvm_pic_site_full(b, *ppic, site))
+                return js_dup(js_look_prop(e, p)->u.value);
+        }
     }
     val = JS_GetPropertyInternal(ctx, recv, atom, recv, false);
     if (likely(!JS_IsException(val)))
@@ -36645,12 +36802,12 @@ static int regvm_trivial_setter_store(JSContext *ctx, JSObject *setter, JSValueC
     return 1;
 }
 
+static JSRegRun *regvm_getter_call(JSContext *ctx, JSRegRun *f, JSValue recv, JSObject *g, int d, uint8_t *ret_ip, JSValue *pv);
+
 static JSRegRun *regvm_getter_enter(JSContext *ctx, JSRegRun *f, JSValue recv, JSAtom atom, int d, uint8_t *ret_ip, JSValue *pv)
 {
     JSObject *o = JS_VALUE_GET_OBJ(recv), *g = NULL;
-    JSFunctionBytecode *cb;
-    JSRegRecordLayout lay;
-    int depth, slots;
+    int depth;
 
     {
         JSObject *holder;
@@ -36693,7 +36850,19 @@ static JSRegRun *regvm_getter_enter(JSContext *ctx, JSRegRun *f, JSValue recv, J
         }
     }
  have_getter:
-    if (!g || g->class_id != JS_CLASS_BYTECODE_FUNCTION)
+    if (!g)
+        return NULL;
+    return regvm_getter_call(ctx, f, recv, g, d, ret_ip, pv);
+}
+
+/* Enter the getter `g` as regvm_getter_enter describes, with its results. */
+static JSRegRun *regvm_getter_call(JSContext *ctx, JSRegRun *f, JSValue recv, JSObject *g, int d, uint8_t *ret_ip, JSValue *pv)
+{
+    JSFunctionBytecode *cb;
+    JSRegRecordLayout lay;
+    int slots;
+
+    if (g->class_id != JS_CLASS_BYTECODE_FUNCTION)
         return NULL;
     cb = g->u.func.function_bytecode;
     if (cb->is_lazy || !regvm_record_eligible(cb))
@@ -39356,6 +39525,32 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_element_rest(REGV
         if (regvm_string_proto_get(ctx, FR(r), atom, &val)) { \
             T_SET_NEXT_P(d, val, T_SZ_RRAS); \
         } \
+        if (JS_PLAIN_ABSENT_READ && JS_VALUE_GET_TAG(FR(r)) == JS_TAG_OBJECT) { \
+            JSObject *lp_ = JS_VALUE_GET_OBJ(FR(r)); \
+            JSLookEntry *le_ = js_look(ctx->rt, lp_, atom); \
+            if (le_ != NULL) { \
+                if (le_->kind == JS_LOOK_ABSENT) \
+                    T_SET_NEXT_B(d, JS_UNDEFINED, T_SZ_RRAS); \
+                if (le_->kind == JS_LOOK_DATA) { \
+                    if (likely(regvm_pic_site_full(f->b, f->pic, site))) \
+                        T_SET_NEXT_B(d, js_look_prop(le_, lp_)->u.value, T_SZ_RRAS); \
+                } else { \
+                    JSObject *lg_ = js_look_prop(le_, lp_)->u.getset.getter; \
+                    JSRegRun *gr_; \
+                    /* an accessor redefined without a getter keeps its slot and its shape */ \
+                    if (unlikely(lg_ == NULL)) \
+                        T_SET_NEXT_B(d, JS_UNDEFINED, T_SZ_RRAS); \
+                    gr_ = regvm_getter_call(ctx, f, FR(r), lg_, d, ip + T_SZ_RRAS, &val); \
+                    if (gr_ == (JSRegRun *)-1) \
+                        T_FAIL(); \
+                    if (gr_ == (JSRegRun *)-2) \
+                        T_SET_NEXT_P(d, val, T_SZ_RRAS); \
+                    if (gr_) \
+                        __attribute__((musttail)) return regvm_t_dispatch(gr_->b->regvm_code, gr_->fr, gr_, gr_->b->realm); \
+                } \
+                goto generic_; \
+            } \
+        } \
         if (JS_PLAIN_ABSENT_READ && JS_VALUE_GET_TAG(FR(r)) == JS_TAG_OBJECT && \
             js_plain_chain_absent(JS_VALUE_GET_OBJ(FR(r)), atom)) { \
             T_SET_NEXT_B(d, JS_UNDEFINED, T_SZ_RRAS); \
@@ -39369,6 +39564,8 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_element_rest(REGV
             if (gr_) \
                 __attribute__((musttail)) return regvm_t_dispatch(gr_->b->regvm_code, gr_->fr, gr_, gr_->b->realm); \
         } \
+        goto generic_; \
+    generic_: \
         if (site == REG_IC_NONE) { \
             val = JS_GetProperty(ctx, FR(r), atom); \
         } else { \
