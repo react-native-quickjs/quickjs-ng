@@ -32688,6 +32688,29 @@ static int regvm_put_field_ic(JSContext *ctx, JSFunctionBytecode *b,
 #endif
         if (*ppic != NULL && b->regvm_pic_count != 0)
             e2 = &(*ppic)[b->regvm_pic_count + site];
+#if !QJS_AOT_PROFILE
+        /* The site saw too many shapes and caches none (see regvm_pic_install): a plain writable property the receiver already has
+           is written here. A site that still caches takes the store below, which gives its entry the receiver's shape. */
+        if (e2 != NULL && !po->is_exotic && !po->is_prototype) {
+            JSRegPIC *e1 = &(*ppic)[site];
+
+            if (e1->kind == REG_PIC_EMPTY && e1->misses >= REG_PIC_MISS_LIMIT) {
+                JSProperty *pr2;
+                JSShapeProperty *prs2 = find_own_property(&pr2, po, atom);
+
+                if (prs2 != NULL && (prs2->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) == JS_PROP_WRITABLE) {
+                    if (Y_YOUNG(po)) {
+                        /* a nursery cell counts none of its edges */
+                        pr2->u.value = val;
+                        return 0;
+                    }
+                    js_aot_content_store(rt, po, (uint32_t)(pr2 - po->prop), val);
+                    set_value(ctx, &pr2->u.value, js_dup(val));
+                    return 0;
+                }
+            }
+        }
+#endif
         /* A store whose receiver shape and atom the shared add-transition table knows is replayed from it: the site's own entry
            holds one transition, and a base constructor run for many subclasses sees one receiver shape per subclass. */
         if (po->extensible && !po->is_exotic && !po->is_prototype && po->shape->is_hashed &&
