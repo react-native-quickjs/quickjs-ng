@@ -32365,20 +32365,7 @@ static inline __attribute__((always_inline)) int regvm_put_add_apply_i(JSContext
 {
     JSShape *osh = p->shape;
 
-    if (yok && Y_YOUNG(p)) {
-        if ((uint32_t)nsh->prop_size <= p->prop_inline_cap && !p->gv_watched) {
-            /* The cell takes the new shape without a reference and the value without a count; the value's own count is the caller's,
-               and a count that reaches zero only parks the value until the reconcile has looked at this cell. */
-            AOT_PROF_STORE(b, site, osh, nsh, (int)off, AOT_STORE_ADD);
-            js_aot_layout_leave(ctx->rt, osh);
-            p->shape = nsh;
-            js_aot_content_enter(ctx->rt, p);
-            p->prop[off].u.value = v;
-            js_aot_content_last(ctx->rt, p);
-            return 1;
-        }
-        y_promote_now(p);
-    } else if (Y_IS(p))
+    if (Y_IS(p))
         y_promote_now(p);
     /* a watched object (the global objects) gaining a property invalidates
        every cached cell, the same as the generic add paths do */
