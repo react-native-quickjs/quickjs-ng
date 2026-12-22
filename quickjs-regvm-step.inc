@@ -6450,9 +6450,9 @@ static uint8_t *REGVM_CC regvm_s_default(uint8_t *ip, JSValue *fr, JSRegRun *rf,
         rf->sf->rv_owns_regs = (JS_VALUE_GET_TAG(_sus_code) == JS_TAG_INT); \
         if (rf->sf->rv_owns_regs) \
             js_regvm_drc_suspend(ctx->rt, regs, \
-                                 (uint32_t)(b->regvm_reg_count + REGVM_HS - 1)); \
+                                 (uint32_t)(regvm_frame_regs(b) + REGVM_HS - 1)); \
         REGVM_SLOT(0) = js_int32(rf->nctl); \
-        rf->sf->cur_sp = regs + b->regvm_reg_count + REGVM_HS - 1; \
+        rf->sf->cur_sp = regs + regvm_frame_regs(b) + REGVM_HS - 1; \
         rf->ret = _sus_code; \
         return REGVM_STEP_SUSPEND; \
     } while (0)
@@ -6463,9 +6463,9 @@ static uint8_t *REGVM_CC regvm_s_default(uint8_t *ip, JSValue *fr, JSRegRun *rf,
         JSValue _sus_code = (code_); \
         rf->sf->rv_owns_regs = 1; \
         js_regvm_drc_suspend(ctx->rt, regs, \
-                             (uint32_t)(b->regvm_reg_count + REGVM_HS - 1)); \
+                             (uint32_t)(regvm_frame_regs(b) + REGVM_HS - 1)); \
         REGVM_SLOT(0) = js_int32(rf->nctl); \
-        rf->sf->cur_sp = regs + b->regvm_reg_count + REGVM_HS - 1; \
+        rf->sf->cur_sp = regs + regvm_frame_regs(b) + REGVM_HS - 1; \
         rf->ret = _sus_code; \
         return REGVM_STEP_SUSPEND; \
     } while (0)
