@@ -201,6 +201,10 @@ typedef struct JSAotGenLayout {
     uint32_t off_regrun_ret_ip, off_regrun_fr, off_regrun_var_refs;
     uint32_t off_regrun_hdr_pack, off_regrun_cap_ip;
     uint32_t off_fnbc_realm;
+    /* Parking a coroutine at a yield, and taking the resume value, in compiled code: the control depth and the resume marker of the
+       activation, and the resting state of its JSStackFrame. */
+    uint32_t off_regrun_nctl, off_regrun_resume_marker;
+    uint32_t off_sf_cur_pc, off_sf_cur_sp, off_sf_rv_owns_regs;
     uint32_t off_rt_regvm_cur, off_rt_stack_limit, off_rt_fl_top;
     /* Parking a plain object inline (the side array of parked objects, see JSRuntime.zpark), the state it reads and the
        parked bit of the allocator header (a byte `off_zct_back` before the object, bit mask `zct_mask`). */

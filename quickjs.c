@@ -74059,6 +74059,11 @@ void js_aot_gen_layout(JSAotGenLayout *out)
     out->off_regrun_hdr_pack = (uint32_t)offsetof(JSRegRun, hdr_pack);
     out->off_regrun_cap_ip = (uint32_t)offsetof(JSRegRun, cap_ip);
     out->off_fnbc_realm = (uint32_t)offsetof(JSFunctionBytecode, realm);
+    out->off_regrun_nctl = (uint32_t)offsetof(JSRegRun, nctl);
+    out->off_regrun_resume_marker = (uint32_t)offsetof(JSRegRun, resume_marker);
+    out->off_sf_cur_pc = (uint32_t)offsetof(JSStackFrame, cur_pc);
+    out->off_sf_cur_sp = (uint32_t)offsetof(JSStackFrame, cur_sp);
+    out->off_sf_rv_owns_regs = (uint32_t)offsetof(JSStackFrame, rv_owns_regs);
     out->off_rt_regvm_cur = (uint32_t)offsetof(JSRuntime, regvm_cur);
     out->off_rt_stack_limit = (uint32_t)offsetof(JSRuntime, stack_limit);
     out->off_rt_fl_top = (uint32_t)offsetof(JSRuntime, aot_fl_top);
