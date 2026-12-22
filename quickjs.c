@@ -31946,6 +31946,10 @@ static __attribute__((noinline)) JSLookEntry *js_look_fill(JSRuntime *rt, JSObje
 /* The entry for a read of `atom` on `p`, made when there is none; NULL when the answer cannot be cached. */
 static inline __attribute__((always_inline)) JSLookEntry *js_look(JSRuntime *rt, JSObject *p, JSAtom atom)
 {
+#if QJS_AOT_PROFILE
+    /* the profile records a read where its site misses, so no read is answered ahead of that */
+    return NULL;
+#else
     if (likely(rt->look_cache != NULL)) {
         JSShape *sh = p->shape;
         JSLookEntry *e = &rt->look_cache[js_look_slot(sh, atom)];
@@ -31957,6 +31961,7 @@ static inline __attribute__((always_inline)) JSLookEntry *js_look(JSRuntime *rt,
             return e;
     }
     return js_look_fill(rt, p, atom);
+#endif
 }
 
 static inline JSProperty *js_look_prop(JSLookEntry *e, JSObject *p)
