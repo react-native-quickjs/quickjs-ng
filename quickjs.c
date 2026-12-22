@@ -82082,6 +82082,20 @@ QJS_AOT_STUB int qjs_aot_append_const(JSContext *ctx, JSRegRun *f, int kind, uin
     return r;
 }
 
+/* Make the flat form of a rope the rope's own (left the whole text, right empty), as the first character access of the engine does. Runs no
+   JavaScript and changes nothing a program can see. 0 when there is no memory for it: the rope is as it was. */
+QJS_AOT_STUB int qjs_aot_rope_flat(JSContext *ctx, JSValue rope)
+{
+    JSValue r = js_linearize_string_rope(ctx, rope);
+
+    if (JS_IsException(r)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return 0;
+    }
+    JS_FreeValue(ctx, r);
+    return 1;
+}
+
 /* `a <sub> b` on two registers, for the cases the inline arithmetic does not take (a string,
    an object, a mixed pair). 1 with an owned *out, 2 when `s += x` was appended in place
    (the result is left in register `d`), -1 on exception. */

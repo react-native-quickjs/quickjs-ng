@@ -883,6 +883,7 @@ QJS_AOT_STUB int qjs_aot_binary_cpool(JSContext *ctx, JSRegRun *f, int sub,
 /* `a <sub> b` on two registers (`d` the destination, `ra` the left operand's register
    index). 1 with an owned *out, 2 when `s += x` appended in place (the result is left in
    register `d`), -1 on exception. */
+QJS_AOT_STUB int qjs_aot_rope_flat(JSContext *ctx, JSValue rope);
 QJS_AOT_STUB int qjs_aot_binary_rr(JSContext *ctx, JSRegRun *f, int sub, JSValue a,
                                    JSValue b, int d, int ra, JSValue *out);
 
