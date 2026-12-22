@@ -1489,6 +1489,7 @@ typedef struct JSGVCell {
 
 #define JS_RE_SNAP_N 16
 #define JS_RE_REQ_SLOTS 512
+#define JS_RE_REQ_WAYS 4    /* entries a bytecode address can take: its set */
 
 /* what libregexp's analysis found for a compiled pattern, by bytecode string */
 typedef struct JSReReq {
@@ -113585,6 +113586,7 @@ js_regexp_exec_data_init(JSRegExpExecData *d, JSRegExp *re, int capture_count)
 static const JSReReq *js_regexp_req(JSContext *ctx, JSRegExp *re)
 {
     JSReReq *e;
+    int w;
     JSString *bc = re->bytecode;
     uint32_t h = (uint32_t)(((uintptr_t)bc >> 4) * 2654435761u) >> 8;
 
@@ -113593,11 +113595,15 @@ static const JSReReq *js_regexp_req(JSContext *ctx, JSRegExp *re)
         if (!ctx->re_req)
             return NULL;
     }
-    e = &ctx->re_req[h & (JS_RE_REQ_SLOTS - 1)];
-    if (likely(e->bc == bc))
-        return e;
-    if (e->bc)
-        JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, e->bc));
+    e = &ctx->re_req[(h & (JS_RE_REQ_SLOTS / JS_RE_REQ_WAYS - 1)) * JS_RE_REQ_WAYS];
+    for (w = 0; w < JS_RE_REQ_WAYS; w++)
+        if (likely(e[w].bc == bc))
+            return &e[w];
+    /* The new entry goes first and the oldest of the set leaves: patterns used in turn whose addresses share a set
+       keep their analysis. */
+    if (e[JS_RE_REQ_WAYS - 1].bc)
+        JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, e[JS_RE_REQ_WAYS - 1].bc));
+    memmove(e + 1, e, sizeof(*e) * (JS_RE_REQ_WAYS - 1));
     memset(e, 0, sizeof(*e));
     e->bc = bc;
     JS_DupValue(ctx, JS_MKPTR(JS_TAG_STRING, bc));
