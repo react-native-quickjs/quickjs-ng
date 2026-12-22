@@ -466,6 +466,8 @@ extern void qjs_aot_release(JSRuntime *rt) __attribute__((weak));
    once at the first bind, with a context on the interpreter's stack, because
    laying out a chain allocates and that must not happen inside a compiled body. */
 extern int qjs_aot_layouts_build(JSContext *ctx) __attribute__((weak));
+/* Builds the object-literal layouts the function with this digest reads, in the realm it is bound in. */
+extern void qjs_aot_layouts_build_for(JSContext *ctx, const uint8_t digest[16]) __attribute__((weak));
 /* Whether a digest names the constructor of a contracted layout whose chain is
    still to be built, and the call that builds it once the constructor's function
    object (with its final `.prototype`) exists. Both weak. */
@@ -76930,6 +76932,8 @@ static void js_aot_bind(JSFunctionBytecode *b)
                 b->realm->rt->aot_layouts_built = 1;
                 qjs_aot_layouts_build(b->realm);
             }
+            if (&qjs_aot_layouts_build_for != NULL)
+                qjs_aot_layouts_build_for(b->realm, digest);
             js_aot_bound_count++;
             return;
         }
