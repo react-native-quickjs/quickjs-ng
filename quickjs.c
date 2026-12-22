@@ -83452,6 +83452,7 @@ static JSValue js_object_hasOwnProperty(JSContext *ctx, JSValueConst this_val, i
 static inline int js_has_own_atom_key(JSContext *ctx, JSValueConst obj, JSValueConst key);
 static JSValue js_object_keys(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int kind);
 static JSValue js_object_getPrototypeOf(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
+static JSValue js_string_fromCharCode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 static JSValue js_string_constructor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv);
 static JSValue js_number_constructor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv);
 static JSValue js_boolean_constructor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv);
@@ -83491,7 +83492,8 @@ static uint8_t aot_lean_kind(JSObject *p)
             f == (void *)js_global_isNaN || f == (void *)js_global_isFinite ||
             f == (void *)js_number_isInteger || f == (void *)js_number_isNaN ||
             f == (void *)js_number_isFinite || f == (void *)js_number_isSafeInteger ||
-            f == (void *)js_math_imul || f == (void *)js_math_clz32)
+            f == (void *)js_math_imul || f == (void *)js_math_clz32 ||
+            f == (void *)js_string_fromCharCode)
             return AOT_LEAN_PRIM;
         /* a search of hole-free fast elements reads no property through a prototype, and a
            primitive start index converts without JS */
