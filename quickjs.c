@@ -18750,6 +18750,12 @@ static int expand_fast_array(JSContext *ctx, JSObject *p, uint32_t new_len)
         return -1;
     }
     new_size = max_uint32(new_len, new_size);
+    /* An array whose length is already larger is being filled up to it: it grows fourfold, never past that length. */
+    if (p->class_id == JS_CLASS_ARRAY && JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT) {
+        uint32_t len = JS_VALUE_GET_INT(p->prop[0].u.value);
+        if (len > new_size)
+            new_size = min_uint32(len, max_uint32(new_size, new_len <= INT32_MAX / 4 ? new_len * 4 : new_len));
+    }
     if (p->values_inline) {
         new_array_prop = js_malloc(ctx, sizeof(JSValue) * new_size);
         if (!new_array_prop)
@@ -104937,7 +104943,9 @@ static JSValue js_array_constructor(JSContext *ctx, JSValueConst new_target,
         uint32_t len;
         if (JS_ToArrayLengthFree(ctx, &len, js_dup(argv[0]), true))
             goto fail;
-        if (JS_SetProperty(ctx, obj, JS_ATOM_length, js_uint32(len)) < 0)
+        if (likely(JS_VALUE_GET_OBJ(obj)->fast_array && JS_VALUE_GET_OBJ(obj)->u.array.count == 0))
+            JS_VALUE_GET_OBJ(obj)->prop[0].u.value = js_uint32(len);    /* just made: its length is its own, writable, first property */
+        else if (JS_SetProperty(ctx, obj, JS_ATOM_length, js_uint32(len)) < 0)
             goto fail;
 #if QJS_PACKED_ARRAYS
         /* `new Array(n)` has no elements yet: filled in order with numbers it stays packed */
