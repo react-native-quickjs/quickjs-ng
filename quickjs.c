@@ -10625,8 +10625,8 @@ static bool ic_store_is_plain_add(JSShape *pre_sh, JSAtom atom)
     JSShapeProperty *prs;
 
     for (po = pre_sh->proto; po != NULL; po = po->shape->proto) {
-        if (po->is_exotic)
-            return false;
+        if (po->is_exotic && po->class_id != JS_CLASS_ARRAY)
+            return false;               /* an array is exotic for its indices alone: the callers store under a name */
         prs = find_own_property(&ppr, po, atom);
         /* A writable data property on a prototype is shadowed by the store, which adds an own property: the plain add. */
         if (prs != NULL && ((prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL || !(prs->flags & JS_PROP_WRITABLE)))
@@ -32723,6 +32723,34 @@ static int regvm_put_field_ic(JSContext *ctx, JSFunctionBytecode *b,
         if (*ppic != NULL && b->regvm_pic_count != 0)
             e2 = &(*ppic)[b->regvm_pic_count + site];
 #if !QJS_AOT_PROFILE
+        /* A name added to an array (the fields of a class that extends Array): replayed from the shared table, which is filled by
+           the store below. */
+        if (po->class_id == JS_CLASS_ARRAY && po->extensible && !po->is_prototype && po->shape->is_hashed) {
+            JSPutAddEntry *pe = js_putadd_probe(rt, po->shape, atom);
+            JSProperty *pr3;
+            uint32_t ix;
+
+            if (pe != NULL) {
+                int ah = regvm_put_add_apply(ctx, b, po, val, site, 0, pe->to_shape, pe->off);
+                if (ah != 0)
+                    return ah < 0 ? -1 : 0;
+            } else if (po->shape->prop_count <= JS_PUTADD_MAX_PROPS && !JS_AtomIsArrayIndex(ctx, &ix, atom) &&
+                       !find_own_property(&pr3, po, atom)) {
+                pre_sh = js_dup_shape(po->shape);
+                pre_count = po->shape->prop_count;
+                ret = JS_SetPropertyInternal2(ctx, recv, atom, js_dup(val), recv, JS_PROP_THROW_STRICT);
+                if (ret >= 0) {
+                    JSShapeProperty *prs3 = find_own_property(&pr3, po, atom);
+
+                    if (prs3 != NULL && (prs3->flags & (JS_PROP_TMASK | JS_PROP_C_W_E)) == JS_PROP_C_W_E && po->shape != pre_sh &&
+                        po->shape->is_hashed && po->shape->prop_count == pre_count + 1 && rt->ic_put_epoch < JS_IC_EPOCH_MAX &&
+                        ic_store_is_plain_add(pre_sh, atom))
+                        js_putadd_fill(rt, pre_sh, atom, po->shape, (uint32_t)(pr3 - po->prop));
+                }
+                js_free_shape(rt, pre_sh);
+                return ret;
+            }
+        }
         /* The site saw too many shapes and caches none (see regvm_pic_install): a plain writable property the receiver already has
            is written here. A site that still caches takes the store below, which gives its entry the receiver's shape. */
         if (e2 != NULL && !po->is_exotic && !po->is_prototype) {
