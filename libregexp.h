@@ -127,7 +127,7 @@ typedef struct LreAotEntry {
     const uint8_t *bc;  /* the exact bytecode the matcher was generated from */
     uint32_t len;
     LreAotFn fn8;       /* subject of 8-bit units, or NULL */
-    LreAotFn fn16;      /* subject of 16-bit units (not unicode mode), or NULL */
+    LreAotFn fn16;      /* subject of 16-bit units, read as surrogate pairs when the regexp is in unicode mode, or NULL */
 } LreAotEntry;
 void lre_aot_register(const LreAotEntry *tab, int n);
 /* the entry whose bytecode equals bc[0..len), or NULL */

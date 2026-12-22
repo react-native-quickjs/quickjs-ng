@@ -3674,7 +3674,7 @@ static int lre_exec_internal(const LreAotEntry *aot, uint8_t **capture, const ui
 
     ret = LRE_RET_AOT_NOENTRY;
     if (aot) {
-        LreAotFn fn = s->cbuf_type == 0 ? aot->fn8 : s->cbuf_type == 1 ? aot->fn16 : NULL;
+        LreAotFn fn = s->cbuf_type == 0 ? aot->fn8 : aot->fn16;
         if (fn)
             ret = (int)fn(s, capture, cptr, bytecode_offset);
     }
