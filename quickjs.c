@@ -54595,6 +54595,11 @@ static void js_aot_facts_eval_scan(JSContext *ctx, JSFunctionBytecode *b)
         JSAotFact *g = F->g[i];
         if (g->state != QJS_AOT_FACT_VALID)
             continue;
+        /* A constructor-layout watch lists only the constructor's `prototype`. A store to it, a redefinition and a delete each
+           report to the group when they happen, and the break sets the layout's broken bit, which every body relying on the layout
+           tests. Code that could write the property but never does leaves the layout in use. */
+        if (g->layout != 0)
+            continue;
         if (s.dyn) {
             js_aot_fact_break_now(F, g);
             continue;
