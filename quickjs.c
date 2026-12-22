@@ -18826,6 +18826,22 @@ static int add_fast_array_element(JSContext *ctx, JSObject *p,
 #define JS_ARRAY_HOLE_DENSE_FLOOR 256
 #define JS_ARRAY_HOLE_MIN_DENSITY 4
 
+/* Whether a store at `idx`, which the array `p` does not have, adds an element and nothing else: its prototypes up to the realm's own
+   unmodified Array.prototype are ordinary objects without that index (the prototypes of a class that extends Array). */
+static bool js_array_append_is_plain(JSContext *ctx, JSObject *p, uint32_t idx)
+{
+    JSObject *ap = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]), *po = p->shape->proto;
+    JSProperty *pr;
+
+    if (!ctx->std_array_prototype || idx > JS_ATOM_MAX_INT)
+        return false;
+    for (; po != ap; po = po->shape->proto) {
+        if (po == NULL || po->class_id != JS_CLASS_OBJECT || po->is_exotic || find_own_property(&pr, po, __JS_AtomFromUInt32(idx)))
+            return false;
+    }
+    return true;
+}
+
 static inline bool js_array_can_fill_hole_fast(JSContext *ctx, JSObject *p)
 {
     return p->extensible &&
@@ -19800,8 +19816,7 @@ int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
                 if (unlikely(idx != (uint32_t)p->u.array.count ||
                              !p->fast_array ||
                              !p->extensible ||
-                             p->shape->proto != JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) ||
-                             !ctx->std_array_prototype)) {
+                             !js_array_append_is_plain(ctx, p, idx))) {
                     goto slow_path;
                 }
                 /* add element */
