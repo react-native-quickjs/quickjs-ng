@@ -82096,6 +82096,14 @@ QJS_AOT_STUB int qjs_aot_rope_flat(JSContext *ctx, JSValue rope)
     return 1;
 }
 
+/* `a == b`, for the pairs the inline comparison does not take (an object against a primitive runs its conversion). A boolean, or an exception. */
+QJS_AOT_STUB JSValue qjs_aot_loose_eq(JSContext *ctx, JSValue a, JSValue b)
+{
+    JSValue out;
+
+    return js_regvm_binary(ctx, REG_BIN_EQ, a, b, &out) ? JS_EXCEPTION : out;
+}
+
 /* `a <sub> b` on two registers, for the cases the inline arithmetic does not take (a string,
    an object, a mixed pair). 1 with an owned *out, 2 when `s += x` was appended in place
    (the result is left in register `d`), -1 on exception. */
