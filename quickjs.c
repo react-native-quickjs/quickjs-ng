@@ -77635,6 +77635,31 @@ QJS_AOT_STUB int qjs_aot_global_put(JSContext *ctx, uint32_t atom, JSValue val, 
     return 1;
 }
 
+/* `new Array(n)` of the realm's own constructor, called as itself, with an int length: 1 with the array in `out`, 0 for any other call
+   (nothing was done), -1 when there was no memory (thrown). */
+QJS_AOT_STUB int qjs_aot_new_array_len(JSContext *ctx, JSValue func, JSValue nt, JSValue len, JSValue *out)
+{
+    JSObject *p;
+    JSValue a;
+
+    if (JS_VALUE_GET_TAG(len) != JS_TAG_INT || JS_VALUE_GET_INT(len) < 0 || JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT ||
+        JS_VALUE_GET_TAG(nt) != JS_TAG_OBJECT || JS_VALUE_GET_PTR(func) != JS_VALUE_GET_PTR(nt))
+        return 0;
+    p = JS_VALUE_GET_OBJ(func);
+    if (p->class_id != JS_CLASS_C_FUNCTION || p->u.cfunc.c_function.generic != (JSCFunction *)js_array_constructor || p->u.cfunc.realm != ctx)
+        return 0;
+    a = JS_NewArray(ctx);
+    if (JS_IsException(a))
+        return -1;
+    p = JS_VALUE_GET_OBJ(a);
+    p->prop[0].u.value = len;
+#if QJS_PACKED_ARRAYS
+    p->arr_kind = JS_ARR_KIND_INT32;    /* no elements yet: filled in order with numbers it stays packed */
+#endif
+    *out = a;
+    return 1;
+}
+
 /* `new Array()` for code that knows the array will hold a few elements: an empty array of the realm's array shape whose first `n` elements
    live in the object's own allocation (the first pushes allocate nothing; a growth past them moves the elements out as for any array). */
 QJS_AOT_STUB JSValue qjs_aot_new_array_inline(JSContext *ctx, uint32_t n)
