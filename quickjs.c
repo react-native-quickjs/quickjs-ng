@@ -3003,6 +3003,7 @@ struct JSShape {
        table): freeing or editing it in place moves shape_obs_epoch, which those tables validate instead of shape_free_epoch, so the
        churn of unobserved shapes costs them nothing. Also set when a PIC cell holds the shape (the counters). */
     uint8_t aot_observed;
+    uint8_t aot_held; /* references compiled units hold on this shape as a class shape (qjs_aot_class_shape); 255 stays */
     uint16_t y_site; /* index of this shape's allocation-site record in qjs_ysite (0: none yet) */
     uint32_t hash; /* current hash value */
     uint32_t prop_hash_mask;
@@ -10149,6 +10150,7 @@ static inline JSShape *js_new_shape_nohash(JSContext *ctx, JSObject *proto,
     sh->parent = NULL;
     sh->layout_id = 0;
     sh->aot_observed = 0;
+    sh->aot_held = 0;
     sh->y_site = 0;
     sh->noenum_gen = 0;
     sh->ekeys = NULL;
@@ -10241,6 +10243,7 @@ static JSShape *js_clone_shape(JSContext *ctx, JSShape *sh1)
     JS_REF_COUNT(sh) = 1;
     add_gc_object(ctx->rt, &sh->header, JS_GC_OBJ_TYPE_SHAPE);
     sh->is_hashed = false;
+    sh->aot_held = 0;
     sh->parent = NULL;
     sh->ekeys = NULL;
     sh->ekeys_count = -1;
@@ -79773,7 +79776,10 @@ QJS_AOT_STUB void *qjs_aot_shape_hold(const void *shape)
 
 QJS_AOT_STUB void qjs_aot_shape_release(JSRuntime *rt, void *shape)
 {
-    js_free_shape(rt, (JSShape *)shape);
+    JSShape *sh = shape;
+    if (sh->aot_held != 0 && sh->aot_held != 255)
+        sh->aot_held--;
+    js_free_shape(rt, sh);
 }
 
 /* A class's instance shape, from the bundle's field list: the hashed shape an object whose prototype is `proto` reaches by adding
@@ -79812,6 +79818,8 @@ QJS_AOT_STUB void *qjs_aot_class_shape(JSContext *ctx, JSValue proto, const uint
     if (!sh->is_hashed)
         goto fail;
     sh = js_dup_shape(sh);
+    if (sh->aot_held != 255)
+        sh->aot_held++;
     JS_FreeValue(ctx, obj);
     return sh;
  fail:
@@ -80225,15 +80233,58 @@ static bool getenv_nomigfast(void)
 
 /* The heap object a stack block moves to, in two steps so that a failure leaves every block as it was. The first allocates it with the room qjs_aot_new_from_shape_cap would give (the
    fields past the block's own are undefined); the second takes the block's shape reference (no duplicate, no release) and its fields, leaves the block's fields undefined and its shape
-   NULL as qjs_aot_stack_release does, and links the object into the collector's list. */
+   NULL as qjs_aot_stack_release does, and links the object into the collector's list.
+   The object is a nursery cell when the nursery has one: it counts none of its fields and holds no shape reference, so the second step gives the block's counts back. No collection may
+   run between the two steps (it would promote a cell that is not filled yet): the caller asks for one before the first allocation. */
+static JSObject *js_aot_moved_young(JSContext *ctx, JSShape *sh, uint32_t cap)
+{
+    uint32_t cls, si, i;
+    YCls *k;
+    YSite *ys;
+    uint8_t *c;
+    JSObject *h;
+    JSProperty *pr;
+    /* a cell holds no reference to its shape: only a shape a unit keeps will do */
+    if (sh->aot_held == 0 || cap == 0 || cap > JS_OBJ_LEARNED_INLINE_MAX || y_formless || !JS_RELAXED_LOAD(y_interp_on) || !y_mine(ctx))
+        return NULL;
+    si = sh->y_site ? sh->y_site : qjs_y_site_assign(sh);
+    ys = &qjs_ysite[si];
+    if (unlikely(ys->pre) && (++ys->tick & 63))
+        return NULL;
+    cls = y_plain_cls(cap);
+    cap = y_plain_cap(cap);
+    k = &qjs_ycls[cls];
+    if (unlikely((uintptr_t)k->bump + k->stride > (uintptr_t)k->end) &&
+        !qjs_y_refill(ctx, cls, JS_RELAXED_LOAD(js_plain_obj_bsi[cap]), JS_PLAIN_GCBYTE()))
+        return NULL;
+    c = k->bump;
+    k->bump = c + k->stride;
+    h = (JSObject *)(c + 8);
+    *(uint64_t *)c = k->hdrw;
+    ys->made++;
+    *(uint32_t *)h = si;
+    memset((uint8_t *)h + offsetof(JSObject, class_id) - 2, 0, 8);
+    h->extensible = true;
+    h->prop_inline_cap = cap;
+    h->class_id = JS_CLASS_OBJECT;
+    h->arr_kind = 0x80;
+    *(uint16_t *)((uint8_t *)h + 22) = (uint16_t)(qjs_y_ep48 >> 48);
+    h->shape = sh;
+    pr = (JSProperty *)((uint8_t *)h + offsetof(JSObject, u));
+    h->prop = pr;
+    for (i = 0; i < cap; i++)
+        pr[i].u.value = JS_UNDEFINED;
+    return h;
+}
 static JSObject *js_aot_moved_alloc(JSContext *ctx, JSObject *src)
 {
-    JSRuntime *rt = ctx->rt;
     JSShape *sh = src->shape;
     uint32_t n = sh->prop_count, cap = js_aot_inline_room(sh, src->prop_inline_cap), i;
     JSObject *h;
     JSProperty *pr;
-    js_trigger_gc(rt, sizeof(JSObject));
+    h = js_aot_moved_young(ctx, sh, cap);
+    if (likely(h != NULL))
+        return h;
     h = js_malloc(ctx, offsetof(JSObject, u) + cap * sizeof(JSProperty));
     if (unlikely(!h))
         return NULL;
@@ -80267,6 +80318,25 @@ static void js_aot_moved_fill(JSContext *ctx, JSObject *h, JSObject *src, JSObje
 {
     JSShape *sh = src->shape;
     int i, n = sh->prop_count;
+    if (Y_YOUNG(h)) {
+        for (i = 0; i < n; i++) {
+            JSValue v = src->prop[i].u.value;
+            src->prop[i].u.value = JS_UNDEFINED;
+            if (JS_VALUE_HAS_REF_COUNT(v)) {
+                if (child != NULL && JS_VALUE_GET_PTR(v) == (void *)child) {
+                    h->prop[i].u.value = hchild;
+                    continue;
+                }
+                h->prop[i].u.value = v;
+                JS_FreeValue(ctx, v);
+            } else {
+                h->prop[i].u.value = v;
+            }
+        }
+        JS_REF_COUNT(sh)--;
+        src->shape = NULL;
+        return;
+    }
     for (i = 0; i < n; i++) {
         JSValue v = src->prop[i].u.value;
         if (child != NULL && JS_VALUE_HAS_REF_COUNT(v) && JS_VALUE_GET_PTR(v) == (void *)child)
@@ -80293,6 +80363,7 @@ static int js_stack_migrate2(JSContext *ctx, JSValue obj, JSValue arr, JSValue c
         c = JS_VALUE_GET_TAG(child) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(child) : NULL;
         p = JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(obj) : NULL;
         if ((c == NULL || c->shape->prop_count <= JS_OBJ_LEARNED_INLINE_MAX) && (p == NULL || p->shape->prop_count <= JS_OBJ_LEARNED_INLINE_MAX)) {
+            js_trigger_gc(ctx->rt, sizeof(JSObject));
             if (c != NULL) {
                 hq = js_aot_moved_alloc(ctx, c);
                 if (unlikely(!hq))
@@ -80301,8 +80372,8 @@ static int js_stack_migrate2(JSContext *ctx, JSValue obj, JSValue arr, JSValue c
             if (p != NULL) {
                 hp = js_aot_moved_alloc(ctx, p);
                 if (unlikely(!hp)) {
-                    if (hq != NULL)
-                        js_free(ctx, hq);
+                    if (hq != NULL && !Y_YOUNG(hq))
+                        js_free(ctx, hq);   /* a nursery cell that nothing names is dead already */
                     return 0;
                 }
             }
