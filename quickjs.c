@@ -96949,10 +96949,31 @@ static int add_module_variables(JSContext *ctx, JSFunctionDef *fd)
 }
 
 #if QJS_REGVM
+/* Whether an instruction is never the current one of a frame a stack trace walks: it calls nothing, throws nothing and polls nothing, so its
+   source position cannot be asked for. */
+static bool regvm_rop_unobserved(int op)
+{
+    switch (op) {
+    case ROP_move: case ROP_move_s: case ROP_move2: case ROP_move_xfer:
+    case ROP_load_i8: case ROP_load_i8_s: case ROP_load_i32:
+    case ROP_load_undefined: case ROP_load_null: case ROP_load_true: case ROP_load_false:
+    case ROP_load_const:
+    case ROP_get_arg: case ROP_get_arg2:
+    case ROP_get_local: case ROP_get_local_s0: case ROP_get_local_s1: case ROP_get_local_s2: case ROP_get_local_s3:
+    case ROP_put_local_xfer: case ROP_put_local_xfer_s0: case ROP_put_local_xfer_s1: case ROP_put_local_xfer_s2:
+    case ROP_put_local_xfer_s3:
+    case ROP_get_var_ref:
+    case ROP_return: case ROP_return_undefined:
+        return true;
+    default:
+        return false;
+    }
+}
+
 /* Rebuild a register-compiled function's pc2line table keyed by register
    offset. Decode the stack-keyed table once, then emit an entry (in
    compute_pc2line_info's encoding) at each instruction start whose source
-   position changes. `src_pc[off]` is the stack pc for register offset `off`, or
+   position can be asked for and differs from the last entry's. `src_pc[off]` is the stack pc for register offset `off`, or
    -1. */
 static void regvm_build_pc2line(JSContext *ctx, JSFunctionBytecode *b,
                                 const int32_t *src_pc)
@@ -97023,6 +97044,8 @@ static void regvm_build_pc2line(JSContext *ctx, JSFunctionBytecode *b,
         int lo, hi, line, col, diff_pc, diff_line, diff_col;
         if (spc < 0)
             continue; /* not an instruction start */
+        if (regvm_rop_unobserved(b->regvm_code[j]))
+            continue;
         /* lo = the number of stack entries with pc <= spc. Instructions
            mostly follow source order, so it advances from the previous
            instruction's count and is searched only when spc goes back. */
