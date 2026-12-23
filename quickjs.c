@@ -2965,8 +2965,10 @@ struct JSObject {
             uint8_t cproto;
             int16_t magic;
             /* what compiled code may do with the function without building the native frame
-               (see aot_lean_kind): 0 not decided yet */
+               (see js_lean_kind): 0 not decided yet */
             uint8_t lean;
+            /* the same for the interpreter (see js_lean_kind_interp) */
+            uint8_t lean_i;
         } cfunc;
         /* array part for fast arrays and typed arrays */
         struct { /* JS_CLASS_ARRAY, JS_CLASS_ARGUMENTS, JS_CLASS_MAPPED_ARGUMENTS, JS_CLASS_UINT8C_ARRAY..JS_CLASS_FLOAT64_ARRAY */
@@ -12072,6 +12074,7 @@ JSValue JS_NewCFunction3(JSContext *ctx, JSCFunction *func,
     p->u.cfunc.cproto = cproto;
     p->u.cfunc.magic = magic;
     p->u.cfunc.lean = 0;
+    p->u.cfunc.lean_i = 0;
     p->is_constructor = (cproto == JS_CFUNC_constructor ||
                          cproto == JS_CFUNC_constructor_magic ||
                          cproto == JS_CFUNC_constructor_or_func ||
@@ -34811,6 +34814,9 @@ typedef uint8_t *(*regvm_handler)(uint8_t *ip, JSValue *fr, JSRegRun *f,
 #define T_SZ_PF2   19    /* "rasrasr"  */
 #define T_SZ_PF3   27    /* "rasrasrasr"  */
 #define T_SZ_RASB  10    /* "rasb"  */
+#define T_SZ_RRBII 14    /* "rrbII" */
+#define T_SZ_RRRBI 12    /* "rrrbI" */
+#define T_SZ_RRBBR 9     /* "rrbbr" */
 /* fused chain read: d1,r1,atom1,site1,d2,r2,atom2,site2 */
 #define T_SZ_CHAIN 21    /* "rrasrras" */
 #define T_SZ_T      5    /* "t"     */
@@ -35507,6 +35513,7 @@ static uint8_t *REGVM_CC regvm_t_call(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_call_method(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_call_slow(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_call_method_slow(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_call_method_native(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_call_record(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_call_method_record(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_call_lazy(REGVM_ARGS);
@@ -36603,6 +36610,10 @@ static uint8_t *REGVM_CC regvm_t_call_method(REGVM_ARGS)
                     return regvm_t_call_method_record(REGVM_PASS);
             __attribute__((musttail)) return regvm_t_call_method_lazy(REGVM_PASS);
         }
+        if (likely(co->class_id == JS_CLASS_C_FUNCTION)) {
+            REGVM_CAPTURE_IP();
+            __attribute__((musttail)) return regvm_t_call_method_native(REGVM_PASS);
+        }
     }
     REGVM_CAPTURE_IP();
     __attribute__((musttail)) return regvm_t_call_method_slow(REGVM_PASS);
@@ -37458,13 +37469,348 @@ regvm_cfunc_fp_fast(JSContext *ctx, JSValueConst cf, int na,
 
 static JSValue js_map_get(JSContext *ctx, JSValueConst this_val, int argc,
                           JSValueConst *argv, int magic);
+static JSValue js_map_set(JSContext *ctx, JSValueConst this_val, int argc,
+                          JSValueConst *argv, int magic);
 static JSValue js_map_has(JSContext *ctx, JSValueConst this_val, int argc,
                           JSValueConst *argv, int magic);
+static JSValue js_map_delete(JSContext *ctx, JSValueConst this_val, int argc,
+                             JSValueConst *argv, int magic);
 
-/* A plain call of a generic or generic_magic builtin from the register interpreter: Map
-   get/has on a Map receiver run no JS and cannot throw, so they are called with no native
-   frame; any other such builtin gets the native frame without js_call_c_function's
-   per-prototype switch and constructor handling. Returns 0 for anything else. */
+static JSValue js_string_charCodeAt(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_string_at(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_string_charAt(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_string_codePointAt(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_string_substring(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_string_substr(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_string_slice(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
+static JSValue js_string_includes(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
+static JSValue js_string_trim(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
+static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
+
+static JSValue js_object_is(JSContext *ctx, JSValueConst this_val,
+                            int argc, JSValueConst *argv);
+static JSValue js_array_isArray(JSContext *ctx, JSValueConst this_val,
+                                int argc, JSValueConst *argv);
+static JSValue js_math_min_max(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
+static JSValue js_math_imul(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_math_clz32(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_parseInt(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_parseFloat(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_global_isNaN(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_global_isFinite(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_number_isInteger(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_number_isNaN(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_number_isFinite(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_number_isSafeInteger(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_array_indexOf(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_array_lastIndexOf(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_object_hasOwnProperty(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static inline int js_has_own_atom_key(JSContext *ctx, JSValueConst obj, JSValueConst key);
+static JSValue js_object_keys(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int kind);
+static JSValue js_object_getPrototypeOf(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
+static JSValue js_string_fromCharCode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_string_constructor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv);
+static JSValue js_number_constructor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv);
+static JSValue js_boolean_constructor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv);
+#define JS_LEAN_NONE 1
+#define JS_LEAN_MAP  2
+#define JS_LEAN_STR  3
+/* the arguments are primitives; the receiver is not read */
+#define JS_LEAN_PRIM 4
+/* the receiver is an array with fast, hole-free elements; the arguments are primitives */
+#define JS_LEAN_ARR  5
+/* the receiver is a plain object; the arguments are primitives */
+#define JS_LEAN_OBJ  6
+/* the first argument is a plain object */
+#define JS_LEAN_OARG 7
+
+/* Which builtins may be called straight, without the JSStackFrame js_call_c_function
+   builds: Map and Set get/has/set(add)/delete, string reads and searches, number tests and
+   parsing, Math.min/max, array searches, hasOwnProperty, Object.keys and getPrototypeOf. For
+   the receivers and arguments js_lean_ok admits they run no JS and throw nothing but
+   out-of-memory, so there is no frame to describe in a backtrace and no callback to link it
+   to. (An out-of-memory error raised inside such a call lacks the "at set (native)" line the
+   full call would give it; the allocation does not start a collection, so nothing else needs
+   the frame.) */
+static uint8_t js_lean_kind(JSObject *p)
+{
+    void *f;
+
+    f = (void *)p->u.cfunc.c_function.generic;
+    if (p->u.cfunc.cproto == JS_CFUNC_generic) {
+        if (f == (void *)js_string_at || f == (void *)js_string_charCodeAt ||
+            f == (void *)js_string_charAt || f == (void *)js_string_codePointAt ||
+            f == (void *)js_string_substring || f == (void *)js_string_substr ||
+            f == (void *)js_string_slice)
+            return JS_LEAN_STR;
+        /* number tests and parsing: ToNumber / ToString / ToInt32 of a primitive run no JS */
+        if (f == (void *)js_parseInt || f == (void *)js_parseFloat ||
+            f == (void *)js_global_isNaN || f == (void *)js_global_isFinite ||
+            f == (void *)js_number_isInteger || f == (void *)js_number_isNaN ||
+            f == (void *)js_number_isFinite || f == (void *)js_number_isSafeInteger ||
+            f == (void *)js_math_imul || f == (void *)js_math_clz32 ||
+            f == (void *)js_string_fromCharCode)
+            return JS_LEAN_PRIM;
+        /* a search of hole-free fast elements reads no property through a prototype, and a
+           primitive start index converts without JS */
+        if (f == (void *)js_array_indexOf || f == (void *)js_array_includes ||
+            f == (void *)js_array_lastIndexOf)
+            return JS_LEAN_ARR;
+        /* an own-property test of a plain object reaches no exotic handler */
+        if (f == (void *)js_object_hasOwnProperty)
+            return JS_LEAN_OBJ;
+        return JS_LEAN_NONE;
+    }
+    if (p->u.cfunc.cproto != JS_CFUNC_generic_magic)
+        return JS_LEAN_NONE;
+    if (f == (void *)js_string_indexOf || f == (void *)js_string_includes ||
+        f == (void *)js_string_trim || f == (void *)js_string_toLowerCase)
+        return JS_LEAN_STR;
+    /* Math.min / Math.max: ToNumber of primitives */
+    if (f == (void *)js_math_min_max)
+        return JS_LEAN_PRIM;
+    /* Object.keys (not values or entries, which read the values through getters) and
+       Object.getPrototypeOf of a plain object reach no exotic handler and no getter */
+    if ((f == (void *)js_object_keys && p->u.cfunc.magic == JS_ITERATOR_KIND_KEY) ||
+        f == (void *)js_object_getPrototypeOf)
+        return JS_LEAN_OARG;
+    if ((p->u.cfunc.magic & ~1) != 0)
+        return JS_LEAN_NONE;
+    if (f == (void *)js_map_get || f == (void *)js_map_set || f == (void *)js_map_has ||
+        f == (void *)js_map_delete)
+        return JS_LEAN_MAP;
+    return JS_LEAN_NONE;
+}
+
+static inline __attribute__((always_inline)) bool js_lean_args(const JSValue *argv, int na);
+
+/* Whether a builtin of lean kind `lk` (js_lean_kind) runs no JS and throws nothing but
+   out-of-memory for this receiver and these arguments. */
+static inline __attribute__((always_inline)) bool js_lean_ok(uint8_t lk, JSValueConst this_obj, int na, JSValueConst *argv,
+                               JSObject *p)
+{
+    JSObject *o;
+
+    switch (lk) {
+    case JS_LEAN_MAP:
+        return JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT &&
+               JS_VALUE_GET_OBJ(this_obj)->class_id == JS_CLASS_MAP + (p->u.cfunc.magic & 1);
+    case JS_LEAN_STR:
+        return JS_VALUE_GET_TAG(this_obj) == JS_TAG_STRING && js_lean_args(argv, na);
+    case JS_LEAN_PRIM:
+        return js_lean_args(argv, na);
+    case JS_LEAN_ARR:
+        if (JS_VALUE_GET_TAG(this_obj) != JS_TAG_OBJECT)
+            return false;
+        o = JS_VALUE_GET_OBJ(this_obj);
+        return o->class_id == JS_CLASS_ARRAY && o->fast_array && !o->holey && js_lean_args(argv, na);
+    case JS_LEAN_OBJ:
+        if (JS_VALUE_GET_TAG(this_obj) != JS_TAG_OBJECT)
+            return false;
+        o = JS_VALUE_GET_OBJ(this_obj);
+        return o->class_id == JS_CLASS_OBJECT && !o->is_exotic && js_lean_args(argv, na);
+    case JS_LEAN_OARG:
+        if (na < 1 || JS_VALUE_GET_TAG(argv[0]) != JS_TAG_OBJECT)
+            return false;
+        o = JS_VALUE_GET_OBJ(argv[0]);
+        return o->class_id == JS_CLASS_OBJECT && !o->is_exotic;
+    default:
+        return false;
+    }
+}
+
+/* Whether every argument is a value ToString/ToInteger converts without running JS and
+   without throwing: a number, a boolean, null, undefined or a flat string (not a symbol, a
+   BigInt, an object or a rope). */
+static inline __attribute__((always_inline)) bool js_lean_args(const JSValue *argv, int na)
+{
+    int i;
+
+    for (i = 0; i < na; i++) {
+        switch (JS_VALUE_GET_TAG(argv[i])) {
+        case JS_TAG_INT:
+        case JS_TAG_BOOL:
+        case JS_TAG_NULL:
+        case JS_TAG_UNDEFINED:
+        case JS_TAG_STRING:
+        case JS_TAG_FLOAT64:
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+/* What the interpreter itself does for a builtin without a native frame (cfunc.lean_i): a kind of its own below, or the shared
+   kind above. */
+#define JS_LEAN_CHARCODE 16   /* String.prototype.charCodeAt */
+#define JS_LEAN_FF       17   /* double(double) */
+#define JS_LEAN_FFF      18   /* double(double, double) */
+#define JS_LEAN_PUSH     19   /* Array.prototype.push */
+#define JS_LEAN_POP      20   /* Array.prototype.pop */
+#define JS_LEAN_ISARRAY  21   /* Array.isArray */
+#define JS_LEAN_FCALL    22   /* Function.prototype.call */
+
+static JSValue js_array_push(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int unshift);
+static JSValue js_array_pop(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int shift);
+static JSValue js_array_isArray(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static JSValue js_function_call(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+
+static no_inline uint8_t js_lean_kind_interp(JSObject *p)
+{
+    void *f = (void *)p->u.cfunc.c_function.generic;
+    uint8_t k = JS_LEAN_NONE;
+
+    switch (p->u.cfunc.cproto) {
+    case JS_CFUNC_f_f:
+        k = JS_LEAN_FF;
+        break;
+    case JS_CFUNC_f_f_f:
+        k = JS_LEAN_FFF;
+        break;
+    case JS_CFUNC_generic:
+        if (f == (void *)js_string_charCodeAt)
+            k = JS_LEAN_CHARCODE;
+        else if (f == (void *)js_array_isArray)
+            k = JS_LEAN_ISARRAY;
+        else if (f == (void *)js_function_call)
+            k = JS_LEAN_FCALL;
+        else if (p->u.cfunc.length <= 4)
+            k = js_lean_kind(p);
+        break;
+    case JS_CFUNC_generic_magic:
+        if (f == (void *)js_array_push && p->u.cfunc.magic == 0)
+            k = JS_LEAN_PUSH;
+        else if (f == (void *)js_array_pop && p->u.cfunc.magic == 0)
+            k = JS_LEAN_POP;
+        else if (p->u.cfunc.length <= 4)
+            k = js_lean_kind(p);
+        break;
+    default:
+        break;
+    }
+    p->u.cfunc.lean_i = k;
+    return k;
+}
+
+/* Whether `p` is an array of this realm whose elements are all in its value array and whose length can be written: the last
+   element may then be added or taken in place. */
+static inline __attribute__((always_inline)) bool js_array_end_in_place(JSContext *ctx, JSObject *p)
+{
+    return p->class_id == JS_CLASS_ARRAY && p->fast_array && p->extensible && JS_ARR_GENERIC(p) &&
+           p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) && ctx->std_array_prototype &&
+           JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT &&
+           (get_shape_prop(p->shape)->flags & JS_PROP_WRITABLE) &&
+           (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) == p->u.array.count;
+}
+
+/* Call the builtin `p` of kind `k` (js_lean_kind_interp) with no native frame when the receiver and the arguments allow it:
+   it then runs no JS and throws nothing but out-of-memory. 1 with the owned result in *pret, 0 to take the general call. */
+static inline __attribute__((always_inline)) int
+js_lean_call(JSContext *ctx, JSObject *p, uint8_t k, JSValueConst this_obj, int na, JSValueConst *argv, JSValue *pret)
+{
+    JSRuntime *rt = ctx->rt;
+    JSValueConst padded[4];
+    JSObject *o;
+    double d1, d2;
+    int i, len;
+
+    switch (k) {
+    case JS_LEAN_CHARCODE:
+        if (na >= 1 && JS_VALUE_GET_TAG(this_obj) == JS_TAG_STRING && JS_VALUE_GET_TAG(argv[0]) == JS_TAG_INT) {
+            JSString *sp = JS_VALUE_GET_STRING(this_obj);
+            uint32_t idx = (uint32_t)JS_VALUE_GET_INT(argv[0]);
+            *pret = idx < sp->len ? js_int32(string_get(sp, idx)) : JS_NAN;
+            return 1;
+        }
+        return 0;
+    case JS_LEAN_FF:
+        if (na < 1)
+            return 0;
+        if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(argv[0])))
+            d1 = JS_VALUE_GET_FLOAT64(argv[0]);
+        else if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_INT)
+            d1 = JS_VALUE_GET_INT(argv[0]);
+        else
+            return 0;
+        *pret = js_number(p->u.cfunc.c_function.f_f(d1));
+        return 1;
+    case JS_LEAN_FFF:
+        if (na < 2)
+            return 0;
+        if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(argv[0])))
+            d1 = JS_VALUE_GET_FLOAT64(argv[0]);
+        else if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_INT)
+            d1 = JS_VALUE_GET_INT(argv[0]);
+        else
+            return 0;
+        if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(argv[1])))
+            d2 = JS_VALUE_GET_FLOAT64(argv[1]);
+        else if (JS_VALUE_GET_TAG(argv[1]) == JS_TAG_INT)
+            d2 = JS_VALUE_GET_INT(argv[1]);
+        else
+            return 0;
+        *pret = js_number(p->u.cfunc.c_function.f_f_f(d1, d2));
+        return 1;
+    case JS_LEAN_PUSH:
+        if (na != 1 || JS_VALUE_GET_TAG(this_obj) != JS_TAG_OBJECT)
+            return 0;
+        o = JS_VALUE_GET_OBJ(this_obj);
+        if (!js_array_end_in_place(ctx, o) || o->u.array.count >= o->u.array.u1.size ||
+            o->u.array.count >= INT32_MAX)
+            return 0;
+        JS_ARR_VALS(o)[o->u.array.count] = js_dup(argv[0]);
+        o->u.array.count++;
+        *pret = o->prop[0].u.value = js_int32(o->u.array.count);
+        return 1;
+    case JS_LEAN_POP:
+        if (JS_VALUE_GET_TAG(this_obj) != JS_TAG_OBJECT)
+            return 0;
+        o = JS_VALUE_GET_OBJ(this_obj);
+        if (!js_array_end_in_place(ctx, o) || o->holey || o->u.array.count == 0)
+            return 0;
+        *pret = JS_ARR_VALS(o)[--o->u.array.count];
+        o->prop[0].u.value = js_int32(o->u.array.count);
+        return 1;
+    case JS_LEAN_ISARRAY:
+        if (na < 1 || JS_VALUE_GET_TAG(argv[0]) != JS_TAG_OBJECT)
+            *pret = JS_FALSE;
+        else if (JS_VALUE_GET_OBJ(argv[0])->class_id == JS_CLASS_PROXY)
+            return 0;
+        else
+            *pret = js_bool(JS_VALUE_GET_OBJ(argv[0])->class_id == JS_CLASS_ARRAY);
+        return 1;
+    default:
+        break;
+    }
+    if (!js_lean_ok(k, this_obj, na, argv, p))
+        return 0;
+    len = p->u.cfunc.length;
+    if (unlikely(na < len)) {
+        if (k == JS_LEAN_MAP)
+            return 0;
+        for (i = 0; i < na; i++)
+            padded[i] = argv[i];
+        for (; i < len; i++)
+            padded[i] = JS_UNDEFINED;
+        argv = padded;
+    }
+    /* the caller's registers stay published and no collection starts inside */
+    rt->aot_gc_hold++;
+    if (p->u.cfunc.cproto == JS_CFUNC_generic)
+        *pret = p->u.cfunc.c_function.generic(ctx, this_obj, na, argv);
+    else
+        *pret = p->u.cfunc.c_function.generic_magic(ctx, this_obj, na, argv, p->u.cfunc.magic);
+    rt->aot_gc_hold--;
+    return 1;
+}
+
+/* A plain call of a generic or generic_magic builtin from the register interpreter: the
+   native frame without js_call_c_function's per-prototype switch and constructor handling.
+   Returns 0 for anything else. */
 static int regvm_call_native(JSContext *ctx, JSValueConst cf, JSValueConst this_obj, int na,
                              JSValueConst *argv, JSValue *pret)
 {
@@ -37487,14 +37833,6 @@ static int regvm_call_native(JSContext *ctx, JSValueConst cf, JSValueConst this_
         return 0;
     if (unlikely(js_poll_interrupts(ctx))) {
         *pret = JS_EXCEPTION;
-        return 1;
-    }
-    if (p->u.cfunc.cproto == JS_CFUNC_generic_magic && (p->u.cfunc.magic & ~1) == 0 && na >= len &&
-        JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT &&
-        JS_VALUE_GET_OBJ(this_obj)->class_id == JS_CLASS_MAP + (p->u.cfunc.magic & 1) &&
-        (p->u.cfunc.c_function.generic_magic == js_map_get ||
-         p->u.cfunc.c_function.generic_magic == js_map_has)) {
-        *pret = p->u.cfunc.c_function.generic_magic(ctx, this_obj, na, argv, p->u.cfunc.magic);
         return 1;
     }
     if (unlikely(na < len)) {
@@ -37532,6 +37870,54 @@ static int regvm_call_native(JSContext *ctx, JSValueConst cf, JSValueConst this_
     return 1;
 }
 
+/* A method call of a C function. A builtin that needs no native frame for these operands runs here; `f.call(this, ...)` of an
+   ordinary function opens the function's own frame on the arguments where they are. Anything else takes the slow call. */
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_method_native(REGVM_ARGS)
+{
+    int d = T_REG(1), na = T_U8(9);
+    JSObject *p = JS_VALUE_GET_OBJ(FR(T_REG(3)));
+    JSValue this_obj = FR(T_REG(5)), *oargv = FRP(T_REG(7)), rv;
+    uint8_t k = p->u.cfunc.lean_i;
+
+    if (unlikely(k == 0))
+        k = js_lean_kind_interp(p);
+    if (k == JS_LEAN_NONE || unlikely(p->u.cfunc.realm != ctx))
+        goto slow;
+#if !QJS_AOT_PROFILE
+    if (k == JS_LEAN_FCALL) {
+        if (JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT &&
+            JS_VALUE_GET_OBJ(this_obj)->class_id == JS_CLASS_BYTECODE_FUNCTION) {
+            JSObject *co = JS_VALUE_GET_OBJ(this_obj);
+            JSFunctionBytecode *cb = co->u.func.function_bytecode;
+
+            if (likely(cb->regvm_light_fast)) {
+                JSValue *regs;
+                uint8_t *entry;
+                JSRegRun *nf = regvm_light_open(ctx, f, co, cb, d, ip + 10, oargv + (na > 0), na - (na > 0),
+                                                na > 0 ? regvm_load_value(oargv) : JS_UNDEFINED, 0, &entry, &regs);
+
+                if (likely(nf != NULL)) {
+                    JSContext *realm = cb->realm;
+
+                    __attribute__((musttail)) return regvm_t_dispatch(entry, regs, nf, realm);
+                }
+            }
+        }
+        goto slow;
+    }
+#endif
+    if (unlikely(--ctx->interrupt_counter <= 0))
+        goto slow;
+    if (js_lean_call(ctx, p, k, this_obj, na, vc(oargv), &rv)) {
+        if (unlikely(JS_IsException(rv)))
+            T_FAIL();
+        AOT_PROF_CALL_RESULT(f, ip + 10, rv);
+        T_SET_NEXT_P(d, rv, 10);
+    }
+ slow:;
+    __attribute__((musttail)) return regvm_t_call_method_slow(REGVM_PASS);
+}
+
 /* the unthreaded halves: exactly what the monolith's L_ROP_call did */
 static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_slow(REGVM_ARGS)
 {
@@ -37539,6 +37925,21 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_slow(REGVM_ARGS)
     JSValue *oargv = FRP(ab);
     JSValue rv;
 
+    if (JS_VALUE_GET_TAG(FR(c)) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(FR(c))->class_id == JS_CLASS_C_FUNCTION) {
+        JSObject *p = JS_VALUE_GET_OBJ(FR(c));
+        uint8_t k = p->u.cfunc.lean_i;
+
+        if (unlikely(k == 0))
+            k = js_lean_kind_interp(p);
+        if (k != JS_LEAN_NONE && k != JS_LEAN_FCALL && p->u.cfunc.realm == ctx && ctx->interrupt_counter > 1 &&
+            js_lean_call(ctx, p, k, JS_UNDEFINED, na, vc(oargv), &rv)) {
+            ctx->interrupt_counter--;
+            if (unlikely(JS_IsException(rv)))
+                T_FAIL();
+            AOT_PROF_CALL_RESULT(f, ip + 8, rv);
+            T_SET_NEXT_P(d, rv, 8);
+        }
+    }
     if (!regvm_cfunc_fp_fast(ctx, FR(c), na, vc(oargv), &rv) &&
         !regvm_call_native(ctx, FR(c), JS_UNDEFINED, na, vc(oargv), &rv) &&
         !js_call_c_function_fast(ctx, FR(c), JS_UNDEFINED, na, vc(oargv), 0, &rv))
@@ -37559,21 +37960,6 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_method_slow(REGV
     JSValue *oargv = FRP(ab);
     JSValue rv;
 
-    /* `str.charCodeAt(int)` on a flat string, answered without building the
-       native's JSStackFrame. */
-    if (JS_VALUE_GET_TAG(FR(c)) == JS_TAG_OBJECT && na >= 1 &&
-        JS_VALUE_GET_TAG(FR(r)) == JS_TAG_STRING &&
-        JS_VALUE_GET_TAG(oargv[0]) == JS_TAG_INT) {
-        JSObject *fo = JS_VALUE_GET_OBJ(FR(c));
-        if (fo->class_id == JS_CLASS_C_FUNCTION &&
-            fo->u.cfunc.c_function.generic == js_string_charCodeAt) {
-            JSString *sp_ = JS_VALUE_GET_STRING(FR(r));
-            uint32_t i_ = (uint32_t)JS_VALUE_GET_INT(oargv[0]);
-            rv = i_ < sp_->len ? js_int32(string_get(sp_, i_)) : JS_NAN;
-            AOT_PROF_CALL_RESULT(f, ip + 10, rv);
-            T_SET_NEXT_P(d, rv, 10);
-        }
-    }
     if (!regvm_cfunc_fp_fast(ctx, FR(c), na, vc(oargv), &rv) &&
         !regvm_call_native(ctx, FR(c), FR(r), na, vc(oargv), &rv) &&
         !js_call_c_function_fast(ctx, FR(c), FR(r), na, vc(oargv), 0, &rv))
@@ -83506,182 +83892,6 @@ QJS_AOT_STUB int qjs_aot_call_b(JSContext *caller_ctx, int na, JSValue callee,
     return JS_IsException(ret_val) ? -1 : 1;
 }
 
-static JSValue js_map_get(JSContext *ctx, JSValueConst this_val, int argc,
-                          JSValueConst *argv, int magic);
-static JSValue js_map_set(JSContext *ctx, JSValueConst this_val, int argc,
-                          JSValueConst *argv, int magic);
-static JSValue js_map_has(JSContext *ctx, JSValueConst this_val, int argc,
-                          JSValueConst *argv, int magic);
-static JSValue js_map_delete(JSContext *ctx, JSValueConst this_val, int argc,
-                             JSValueConst *argv, int magic);
-
-static JSValue js_string_at(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_string_charAt(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_string_codePointAt(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_string_substring(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_string_substr(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_string_slice(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
-static JSValue js_string_includes(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
-static JSValue js_string_trim(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
-static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
-
-static JSValue js_object_is(JSContext *ctx, JSValueConst this_val,
-                            int argc, JSValueConst *argv);
-static JSValue js_array_isArray(JSContext *ctx, JSValueConst this_val,
-                                int argc, JSValueConst *argv);
-static JSValue js_math_min_max(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
-static JSValue js_math_imul(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_math_clz32(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_parseInt(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_parseFloat(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_global_isNaN(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_global_isFinite(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_number_isInteger(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_number_isNaN(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_number_isFinite(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_number_isSafeInteger(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_array_indexOf(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_array_lastIndexOf(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_object_hasOwnProperty(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static inline int js_has_own_atom_key(JSContext *ctx, JSValueConst obj, JSValueConst key);
-static JSValue js_object_keys(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int kind);
-static JSValue js_object_getPrototypeOf(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
-static JSValue js_string_fromCharCode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-static JSValue js_string_constructor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv);
-static JSValue js_number_constructor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv);
-static JSValue js_boolean_constructor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv);
-#define AOT_LEAN_NONE 1
-#define AOT_LEAN_MAP  2
-#define AOT_LEAN_STR  3
-/* the arguments are primitives; the receiver is not read */
-#define AOT_LEAN_PRIM 4
-/* the receiver is an array with fast, hole-free elements; the arguments are primitives */
-#define AOT_LEAN_ARR  5
-/* the receiver is a plain object; the arguments are primitives */
-#define AOT_LEAN_OBJ  6
-/* the first argument is a plain object */
-#define AOT_LEAN_OARG 7
-
-/* Which builtins compiled code may call straight, without the JSStackFrame js_call_c_function
-   builds: Map and Set get/has/set(add)/delete, string reads and searches, number tests and
-   parsing, Math.min/max, array searches, hasOwnProperty, Object.keys and getPrototypeOf. For
-   the receivers and arguments aot_lean_ok admits they run no JS and throw nothing but
-   out-of-memory, so there is no frame to describe in a backtrace and no callback to link it
-   to. (An out-of-memory error raised inside such a call lacks the "at set (native)" line the
-   full call would give it; the allocation does not start a collection, so nothing else needs
-   the frame.) */
-static uint8_t aot_lean_kind(JSObject *p)
-{
-    void *f;
-
-    f = (void *)p->u.cfunc.c_function.generic;
-    if (p->u.cfunc.cproto == JS_CFUNC_generic) {
-        if (f == (void *)js_string_at || f == (void *)js_string_charCodeAt ||
-            f == (void *)js_string_charAt || f == (void *)js_string_codePointAt ||
-            f == (void *)js_string_substring || f == (void *)js_string_substr ||
-            f == (void *)js_string_slice)
-            return AOT_LEAN_STR;
-        /* number tests and parsing: ToNumber / ToString / ToInt32 of a primitive run no JS */
-        if (f == (void *)js_parseInt || f == (void *)js_parseFloat ||
-            f == (void *)js_global_isNaN || f == (void *)js_global_isFinite ||
-            f == (void *)js_number_isInteger || f == (void *)js_number_isNaN ||
-            f == (void *)js_number_isFinite || f == (void *)js_number_isSafeInteger ||
-            f == (void *)js_math_imul || f == (void *)js_math_clz32 ||
-            f == (void *)js_string_fromCharCode)
-            return AOT_LEAN_PRIM;
-        /* a search of hole-free fast elements reads no property through a prototype, and a
-           primitive start index converts without JS */
-        if (f == (void *)js_array_indexOf || f == (void *)js_array_includes ||
-            f == (void *)js_array_lastIndexOf)
-            return AOT_LEAN_ARR;
-        /* an own-property test of a plain object reaches no exotic handler */
-        if (f == (void *)js_object_hasOwnProperty)
-            return AOT_LEAN_OBJ;
-        return AOT_LEAN_NONE;
-    }
-    if (p->u.cfunc.cproto != JS_CFUNC_generic_magic)
-        return AOT_LEAN_NONE;
-    if (f == (void *)js_string_indexOf || f == (void *)js_string_includes ||
-        f == (void *)js_string_trim || f == (void *)js_string_toLowerCase)
-        return AOT_LEAN_STR;
-    /* Math.min / Math.max: ToNumber of primitives */
-    if (f == (void *)js_math_min_max)
-        return AOT_LEAN_PRIM;
-    /* Object.keys (not values or entries, which read the values through getters) and
-       Object.getPrototypeOf of a plain object reach no exotic handler and no getter */
-    if ((f == (void *)js_object_keys && p->u.cfunc.magic == JS_ITERATOR_KIND_KEY) ||
-        f == (void *)js_object_getPrototypeOf)
-        return AOT_LEAN_OARG;
-    if ((p->u.cfunc.magic & ~1) != 0)
-        return AOT_LEAN_NONE;
-    if (f == (void *)js_map_get || f == (void *)js_map_set || f == (void *)js_map_has ||
-        f == (void *)js_map_delete)
-        return AOT_LEAN_MAP;
-    return AOT_LEAN_NONE;
-}
-
-static inline __attribute__((always_inline)) bool aot_lean_args(const JSValue *argv, int na);
-
-/* Whether a builtin of lean kind `lk` (aot_lean_kind) runs no JS and throws nothing but
-   out-of-memory for this receiver and these arguments. */
-static inline __attribute__((always_inline)) bool aot_lean_ok(uint8_t lk, JSValueConst this_obj, int na, JSValueConst *argv,
-                               JSObject *p)
-{
-    JSObject *o;
-
-    switch (lk) {
-    case AOT_LEAN_MAP:
-        return JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT &&
-               JS_VALUE_GET_OBJ(this_obj)->class_id == JS_CLASS_MAP + (p->u.cfunc.magic & 1);
-    case AOT_LEAN_STR:
-        return JS_VALUE_GET_TAG(this_obj) == JS_TAG_STRING && aot_lean_args(argv, na);
-    case AOT_LEAN_PRIM:
-        return aot_lean_args(argv, na);
-    case AOT_LEAN_ARR:
-        if (JS_VALUE_GET_TAG(this_obj) != JS_TAG_OBJECT)
-            return false;
-        o = JS_VALUE_GET_OBJ(this_obj);
-        return o->class_id == JS_CLASS_ARRAY && o->fast_array && !o->holey && aot_lean_args(argv, na);
-    case AOT_LEAN_OBJ:
-        if (JS_VALUE_GET_TAG(this_obj) != JS_TAG_OBJECT)
-            return false;
-        o = JS_VALUE_GET_OBJ(this_obj);
-        return o->class_id == JS_CLASS_OBJECT && !o->is_exotic && aot_lean_args(argv, na);
-    case AOT_LEAN_OARG:
-        if (na < 1 || JS_VALUE_GET_TAG(argv[0]) != JS_TAG_OBJECT)
-            return false;
-        o = JS_VALUE_GET_OBJ(argv[0]);
-        return o->class_id == JS_CLASS_OBJECT && !o->is_exotic;
-    default:
-        return false;
-    }
-}
-
-/* Whether every argument is a value ToString/ToInteger converts without running JS and
-   without throwing: a number, a boolean, null, undefined or a flat string (not a symbol, a
-   BigInt, an object or a rope). */
-static inline __attribute__((always_inline)) bool aot_lean_args(const JSValue *argv, int na)
-{
-    int i;
-
-    for (i = 0; i < na; i++) {
-        switch (JS_VALUE_GET_TAG(argv[i])) {
-        case JS_TAG_INT:
-        case JS_TAG_BOOL:
-        case JS_TAG_NULL:
-        case JS_TAG_UNDEFINED:
-        case JS_TAG_STRING:
-        case JS_TAG_FLOAT64:
-            break;
-        default:
-            return false;
-        }
-    }
-    return true;
-}
-
 /* A call from compiled code to a generic or generic_magic C function, with the stack frame the
    function's backtrace line and a nested JS call need and nothing else: js_call_c_function's
    alloca, per-prototype switch and constructor handling cost a compiled loop that makes only
@@ -83735,7 +83945,7 @@ static JSValue aot_call_c_frame(JSContext *ctx, JSValueConst callee, JSObject *p
 }
 
 /* A call from compiled code made before the caller stores its live values to its frame: a
-   builtin that needs no frame (a lean kind aot_lean_ok admits for these operands, Object.is,
+   builtin that needs no frame (a lean kind js_lean_ok admits for these operands, Object.is,
    Array.isArray of anything but a proxy, a one- or two-double math function of numbers,
    String, Number or Boolean of a primitive). Nothing inside runs JavaScript, and no collection
    or reconcile starts (aot_gc_hold), so nothing reads the caller's frame. 1 with the owned
@@ -83802,9 +84012,9 @@ int qjs_aot_call_lean(JSContext *ctx, JSValue callee, JSValue this_obj, int na, 
     case JS_CFUNC_generic_magic:
         lk = p->u.cfunc.lean;
         if (unlikely(lk == 0))
-            lk = p->u.cfunc.lean = aot_lean_kind(p);
-        if (lk <= AOT_LEAN_NONE || (lk == AOT_LEAN_MAP && na < (int)p->u.cfunc.length) ||
-            !aot_lean_ok(lk, this_obj, na, argv, p))
+            lk = p->u.cfunc.lean = js_lean_kind(p);
+        if (lk <= JS_LEAN_NONE || (lk == JS_LEAN_MAP && na < (int)p->u.cfunc.length) ||
+            !js_lean_ok(lk, this_obj, na, argv, p))
             return 0;
         if (unlikely(na < (int)p->u.cfunc.length)) {
             /* the callee may read as many arguments as it declares */
@@ -83828,7 +84038,7 @@ int qjs_aot_call_lean(JSContext *ctx, JSValue callee, JSValue this_obj, int na, 
     case JS_CFUNC_constructor_or_func:
         /* a call without `new`: the new target is undefined */
         if ((fp != (void *)js_string_constructor && fp != (void *)js_number_constructor &&
-             fp != (void *)js_boolean_constructor) || na < 1 || !aot_lean_args(argv, na))
+             fp != (void *)js_boolean_constructor) || na < 1 || !js_lean_args(argv, na))
             return 0;
         rt->aot_gc_hold++;
         rv = p->u.cfunc.c_function.generic(ctx, JS_UNDEFINED, na, argv);
@@ -83849,7 +84059,7 @@ int qjs_aot_call_lean(JSContext *ctx, JSValue callee, JSValue this_obj, int na, 
    magic, 3 double(double), 4 double(double, double) (only when `numargs`: the arguments are
    numbers by their types), 6 the generic form with an undefined new target (String, Number or
    Boolean called as a function); -1 not at all, so the site stops asking. *guard is the test
-   that admits a call besides the callee's identity (aot_lean_ok, in the site's terms): 0 every
+   that admits a call besides the callee's identity (js_lean_ok, in the site's terms): 0 every
    argument the site does not know to be a number is a primitive ToString converts without JS;
    1 that, on a hole-free fast array receiver; 2 a Map receiver, 3 a Set receiver (any
    arguments); 4 the primitive arguments on a string receiver; 5 on a plain-object receiver;
@@ -83895,15 +84105,15 @@ int qjs_aot_call_lean_bind(JSContext *ctx, JSValue callee, JSValue this_obj, int
             break;
         }
         /* the site's argument array holds at least 4 values, undefined past na */
-        if (p->u.cfunc.lean <= AOT_LEAN_NONE || (na < (int)p->u.cfunc.length && p->u.cfunc.length > 4))
+        if (p->u.cfunc.lean <= JS_LEAN_NONE || (na < (int)p->u.cfunc.length && p->u.cfunc.length > 4))
             break;
         switch (p->u.cfunc.lean) {
-        case AOT_LEAN_PRIM: g = 0; break;
-        case AOT_LEAN_ARR: g = 1; break;
-        case AOT_LEAN_MAP: g = (p->u.cfunc.magic & 1) ? 3 : 2; break;
-        case AOT_LEAN_STR: g = 4; break;
-        case AOT_LEAN_OBJ: g = 5; break;
-        case AOT_LEAN_OARG: g = 6; break;
+        case JS_LEAN_PRIM: g = 0; break;
+        case JS_LEAN_ARR: g = 1; break;
+        case JS_LEAN_MAP: g = (p->u.cfunc.magic & 1) ? 3 : 2; break;
+        case JS_LEAN_STR: g = 4; break;
+        case JS_LEAN_OBJ: g = 5; break;
+        case JS_LEAN_OARG: g = 6; break;
         default: g = -1; break;
         }
         if (g >= 0)
@@ -84031,14 +84241,14 @@ int qjs_aot_call_c(JSContext *ctx, int site, int cproto, int na, JSValue callee,
         }
         {
             /* a builtin that runs no JS and cannot throw for these operands needs neither
-               the native frame nor the stack check (see aot_lean_kind) */
+               the native frame nor the stack check (see js_lean_kind) */
             uint8_t lk = p->u.cfunc.lean;
 
             if (unlikely(lk == 0))
-                lk = p->u.cfunc.lean = aot_lean_kind(p);
-            if (lk > AOT_LEAN_NONE && p->u.cfunc.length <= 3 &&
-                (na >= (int)p->u.cfunc.length || lk != AOT_LEAN_MAP) &&
-                p->u.cfunc.realm == ctx && aot_lean_ok(lk, this_obj, na, argv, p)) {
+                lk = p->u.cfunc.lean = js_lean_kind(p);
+            if (lk > JS_LEAN_NONE && p->u.cfunc.length <= 3 &&
+                (na >= (int)p->u.cfunc.length || lk != JS_LEAN_MAP) &&
+                p->u.cfunc.realm == ctx && js_lean_ok(lk, this_obj, na, argv, p)) {
                 JSValueConst *av = argv;
                 JSValueConst padded[3];
 
@@ -84100,7 +84310,7 @@ int qjs_aot_call_c(JSContext *ctx, int site, int cproto, int na, JSValue callee,
         if ((cf == (void *)js_string_constructor || cf == (void *)js_number_constructor ||
              cf == (void *)js_boolean_constructor) &&
             p->u.cfunc.cproto == JS_CFUNC_constructor_or_func && p->u.cfunc.realm == ctx &&
-            na >= 1 && aot_lean_args(argv, na)) {
+            na >= 1 && js_lean_args(argv, na)) {
             rv = p->u.cfunc.c_function.generic(ctx, JS_UNDEFINED, na, argv);
         } else {
             rv = aot_call_c_frame(ctx, callee, p, JS_UNDEFINED, na, argv);
