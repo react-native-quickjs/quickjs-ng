@@ -1456,8 +1456,12 @@ static int pk_phrase_parts(const PkWriter *w, int id, int *out)
 #define PK_DICT_SIZE   250000      /* bytes of instructions in the dictionary: an open operand or a piece has at least four, or is a template's position */
 #define PK_JOIN_GAIN   40         /* bits: about what a phrase takes in the dictionary and in the tables */
 
-/* bits of what a template that is used `count` times takes in the dictionary, for each use */
-#define PK_TPL_SHARE(count) (40.0 / (count))
+/* The least uses of a template and of a phrase in the dictionary. Fewer would make the file a little smaller, but a program that starts runs a
+   small part of its code, and making an entry for a single use takes longer than reading the instruction without one. */
+#define PK_LEAST_USES  8
+
+/* bits of what a template that is used `count` times takes in the dictionary, for each use, with what it costs the reader */
+#define PK_TPL_SHARE(count) (160.0 / (count))
 
 /* A template that is seldom used may be one that is often used but for a register or two: leave those open. */
 static int pk_open_registers(BCWriterState *s)
@@ -1485,7 +1489,7 @@ static int pk_open_registers(BCWriterState *s)
                 continue;
             for (k = n_regs = 0; k < o->n; k++)
                 n_regs += o->kind[k] == 'r';
-            best = own[i] < 2 ? 1e9 : log2((double)n / own[i]) + PK_TPL_SHARE(own[i]);
+            best = own[i] < PK_LEAST_USES ? 1e9 : log2((double)n / own[i]) + PK_TPL_SHARE(own[i]);
             if (round > 0)
                 to[i] = i;
             for (mask = 1; mask < 1 << n_regs; mask++) {
@@ -1510,7 +1514,7 @@ static int pk_open_registers(BCWriterState *s)
                     w->tpl[k].count += own[i];
                     continue;
                 }
-                if (w->tpl[k].count < 2)
+                if (w->tpl[k].count < PK_LEAST_USES)
                     continue;
                 cost = log2((double)n / w->tpl[k].count) + PK_TPL_SHARE(w->tpl[k].count) + 5.5 * m;
                 if (cost < best) {
@@ -1557,7 +1561,7 @@ static int pk_make_phrases(BCWriterState *s)
         return -1;
     for (i = 0; i < w->n_tok; i++)
         n += w->tok[i].cls == PK_T_INS;
-    for (least = 2;; least++) {
+    for (least = PK_LEAST_USES;; least++) {
         w->n_single = 0;
         for (i = 0; i < w->n_tpl; i++)
             w->n_single += w->tpl[i].op != PK_TPL_SHAPE && w->tpl[i].count >= (uint32_t)least;
@@ -1664,7 +1668,7 @@ static int pk_make_phrases(BCWriterState *s)
         PkPhrase *p = &w->phrase[i];
         p->id = -1;
         /* the reader's lists of pieces and operands have 16-bit indices; the templates alone never fill them */
-        if (p->count >= 4 && room >= p->size) {
+        if (p->count >= PK_LEAST_USES && room >= p->size) {
             room -= p->size;
             p->id = 0;
         } else {
