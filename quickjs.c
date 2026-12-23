@@ -45828,7 +45828,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 if (regvm_pair_slow(ctx, i_, regs, &r_))
                     goto exception;
                 { int d_ = RD_REG(); SET_REG_P(d_, r_); }
-                rpc = i_ + T_SZ_RRBII;
+                rpc = i_ + 1 + (2 + 2 + 1 + 4 + 4);
                 REGVM_NEXT();
             }
             L_ROP_reg_imm: {
@@ -45837,7 +45837,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 if (regvm_pair_slow(ctx, i_, regs, &r_))
                     goto exception;
                 { int d_ = RD_REG(); SET_REG_P(d_, r_); }
-                rpc = i_ + T_SZ_RRRBI;
+                rpc = i_ + 1 + (2 + 2 + 2 + 1 + 4);
                 REGVM_NEXT();
             }
             L_ROP_shift_bit: {
@@ -45846,7 +45846,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 if (regvm_pair_slow(ctx, i_, regs, &r_))
                     goto exception;
                 { int d_ = RD_REG(); SET_REG_P(d_, r_); }
-                rpc = i_ + T_SZ_RRBBR;
+                rpc = i_ + 1 + (2 + 2 + 1 + 1 + 2);
                 REGVM_NEXT();
             }
             L_ROP_move2: {
