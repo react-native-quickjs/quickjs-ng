@@ -33726,6 +33726,20 @@ static int regvm_accum_append_u(JSContext *ctx, JSFunctionBytecode *b,
     p1ptr = p1;
     nregs = b->regvm_reg_count;
     if (!unique) {
+#if QJS_NAN_BOXING64
+        /* Equal strings of one address are equal words, and one register always is it: a loop without an exit, which the compiler makes
+           wide. */
+        uint32_t same = 0;
+        const uint64_t *w = (const uint64_t *)fr;
+        uint64_t v1 = w[a];
+
+        for (i = 0; i < nregs; i++)
+            same += w[i] == v1;
+        if (same != 1) {
+            ACC_WHY(AC_ALIAS_REG);
+            return 0;
+        }
+#else
         for (i = 0; i < nregs; i++) {
             if (i == (uint32_t)a)
                 continue;
@@ -33735,6 +33749,7 @@ static int regvm_accum_append_u(JSContext *ctx, JSFunctionBytecode *b,
                 return 0;
             }
         }
+#endif
     }
     if (arg_buf != NULL) {
         for (i = 0; i < (uint32_t)argc; i++) {
