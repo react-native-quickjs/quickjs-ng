@@ -252,7 +252,7 @@ function test_poll_handler_order()
     let called = false;
     const timeout = os.setTimeout(function () {
         assert(called, true, "second pipe handler was not called");
-    }, 100);
+    }, 10000); // the tests after this one run before the first poll
 
     os.setReadHandler(first[0], function () {
         throw new Error("unexpected first pipe handler call");
