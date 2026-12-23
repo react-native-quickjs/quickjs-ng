@@ -42488,6 +42488,34 @@ static uint8_t *REGVM_CC regvm_t_put_global(REGVM_ARGS)
     int s = T_REG(5);
     int init = T_U8(7);
 
+    /* a plain store to a writable data binding the cell cache holds */
+    if (likely(init == 0)) {
+        JSGVCell *gvc = ctx->gv_cells[atom & (JS_GV_CELL_SETS - 1)];
+        uint32_t gen = ctx->rt->gv_cell_gen;
+        JSProperty *slot = NULL;
+
+        if (likely(gvc[0].atom == atom && gvc[0].gen == gen))
+            slot = gvc[0].slot;
+        else if (gvc[1].atom == atom && gvc[1].gen == gen)
+            slot = gvc[1].slot;
+        if (likely(slot != NULL)) {
+            JSObject *p = JS_VALUE_GET_OBJ(ctx->global_obj);
+
+            if (!(slot >= p->prop && slot < p->prop + p->shape->prop_size)) {
+                p = JS_VALUE_GET_OBJ(ctx->global_var_obj);
+                if (!(slot >= p->prop && slot < p->prop + p->shape->prop_size))
+                    p = NULL;
+            }
+            if (likely(p != NULL) &&
+                (get_shape_prop(p->shape)[slot - p->prop].flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) ==
+                    JS_PROP_WRITABLE &&
+                likely(!JS_IsUninitialized(slot->u.value))) {
+                js_aot_gwrite_val(ctx->rt, p, atom, FR(s));
+                set_value(ctx, &slot->u.value, js_dup(FR(s)));
+                T_NEXT(T_SZ_RAB);
+            }
+        }
+    }
     /* a global can be a setter, so publish this frame's position first */
     REGVM_CAPTURE_IP();
     if (JS_SetGlobalVar(ctx, atom, js_dup(FR(s)), init) < 0)
