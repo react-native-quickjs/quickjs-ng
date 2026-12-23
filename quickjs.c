@@ -33849,10 +33849,65 @@ static int regvm_accum_append_u(JSContext *ctx, JSFunctionBytecode *b,
 #endif
 }
 
+/* The common case of regvm_accum_append_u under the same conditions: up to 16 characters, 8-bit on both sides, that fit in the block. 1 when
+   appended, 0 when regvm_accum_append_u has to look. */
+static inline __attribute__((always_inline)) int regvm_append_short(JSContext *ctx, JSFunctionBytecode *b, JSValue *fr, JSValue *arg_buf,
+                                                                    int argc, int a, JSValue op2, int unique, int own1)
+{
+#if QJS_DRC && QJS_NAN_BOXING64
+    JSValue v = fr[a];
+    JSString *p1, *p2;
+    uint32_t i, n, l2, same = 0;
+    uint8_t *end;
+
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_STRING || JS_VALUE_GET_TAG(op2) != JS_TAG_STRING)
+        return 0;
+    p1 = JS_VALUE_GET_STRING(v);
+    p2 = JS_VALUE_GET_STRING(op2);
+    l2 = p2->len;
+    if (l2 - 1 >= 16 || p1->is_wide_char || p2->is_wide_char || p1->atom_type || p1->kind != JS_STRING_KIND_NORMAL ||
+        p2->kind != JS_STRING_KIND_NORMAL)
+        return 0;
+    if (!(JS_REF_COUNT(p1) == 0 && JS_GC_IN_ZCT(p1)) && !(own1 && JS_REF_COUNT(p1) == 1))
+        return 0;
+    if (__atomic_load_n(&y_rt, __ATOMIC_ACQUIRE) == ctx->rt && y_nurs_n != 0)
+        return 0;
+    n = p1->len;
+    if (js_malloc_usable_size(ctx, p1) < sizeof(*p1) + (size_t)n + l2 + 1)
+        return 0;
+    if (!unique) {
+        const uint64_t *w = (const uint64_t *)fr;
+
+        for (i = 0; i < b->regvm_reg_count; i++)
+            same += w[i] == (uint64_t)v;
+        if (same != 1)
+            return 0;
+    }
+    if (arg_buf != NULL) {
+        for (i = 0; i < (uint32_t)argc; i++)
+            if ((uint64_t)arg_buf[i] == (uint64_t)v)
+                return 0;
+    }
+    end = (uint8_t *)&p1[1] + n;
+    if (l2 == 1)
+        end[0] = *(const uint8_t *)&p2[1];
+    else
+        memcpy(end, &p2[1], l2);
+    end[l2] = '\0';
+    p1->hash_next = 0; /* the cached Map hash (map_hash_string) */
+    p1->len = n + l2;
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 static inline int regvm_accum_append(JSContext *ctx, JSFunctionBytecode *b,
                                      JSValue *fr, JSValue *arg_buf, int argc,
                                      int d, int a, JSValue op2)
 {
+    if (d == a && regvm_append_short(ctx, b, fr, arg_buf, argc, a, op2, 0, 0))
+        return 1;
     return regvm_accum_append_u(ctx, b, fr, arg_buf, argc, d, a, op2, 0, 0);
 }
 
@@ -84186,6 +84241,8 @@ QJS_AOT_STUB int qjs_aot_binary_rr(JSContext *ctx, JSRegRun *f, int sub, JSValue
     int unique = (sub & 0x200) != 0;   /* the generator has shown that no other register of the frame holds the string */
 
     sub &= 0xff;
+    if (sub == REG_BIN_ADD && d == ra && regvm_append_short(ctx, f->b, f->fr, f->arg_buf, f->argc, ra, b, unique, own1))
+        return 2;
     if (regvm_num_fast(sub, a, b, out))
         return 1;
     if (sub == REG_BIN_ADD) {
