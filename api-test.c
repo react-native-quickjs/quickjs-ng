@@ -2533,6 +2533,30 @@ static void compiled_program_memory(void)
     }
 }
 
+// the product inside `a * b + c` is a value of its own when it is a big integer: it is released
+static void fused_product_release(void)
+{
+    JSRuntime *rt = JS_NewRuntime();
+    JS_SetCompileMode(rt, JS_COMPILE_OPTIMIZE);
+    JSContext *ctx = JS_NewContext(rt);
+    JSMemoryUsage stats;
+    int64_t count;
+
+    JSValue ret = eval(ctx, "function f(s, n) { let r = 0n; for (let i = 0; i < n; i++) { r = s * s + s; r = s * s - s; r = s + s * s; r = s - s * s; } return r; }"
+                            "const big = 3n ** 4000n; f(big, 2); 1");
+    JS_FreeValue(ctx, ret);
+    JS_RunGC(rt);
+    JS_ComputeMemoryUsage(rt, &stats);
+    count = stats.malloc_count;
+    ret = eval(ctx, "f(big, 500) === big - big * big");
+    assert(JS_IsBool(ret) && JS_VALUE_GET_BOOL(ret));
+    JS_RunGC(rt);
+    JS_ComputeMemoryUsage(rt, &stats);
+    assert(stats.malloc_count < count + 200);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     cfunctions();
@@ -2582,5 +2606,6 @@ int main(void)
     json_stringify_oom();
     compiled_program_atoms();
     compiled_program_memory();
+    fused_product_release();
     return 0;
 }

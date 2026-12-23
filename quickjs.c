@@ -41569,6 +41569,17 @@ static inline void regvm_store_intermediate(JSRuntime *rt, JSValue *slot, JSValu
 #endif
 }
 
+/* The same for a value that comes with a reference of its own. */
+static inline void regvm_store_owned(JSRuntime *rt, JSValue *slot, JSValue v)
+{
+#if QJS_DRC
+    *slot = v;
+    REG_ADOPT(rt, v);
+#else
+    regvm_store_intermediate(rt, slot, v);
+#endif
+}
+
 static inline void regvm_store_intermediate_f64(JSRuntime *rt, JSValue *slot, double r)
 {
 #if QJS_DRC
@@ -41618,7 +41629,7 @@ static inline void regvm_store_intermediate_f64(JSRuntime *rt, JSValue *slot, do
         if (!regvm_num_fast(REG_BIN_MUL, FR(x), FR(y), &t) && \
             js_regvm_binary(ctx, REG_BIN_MUL, FR(x), FR(y), &t)) \
             T_FAIL(); \
-        regvm_store_intermediate(ctx->rt, &FR(dm), t); \
+        regvm_store_owned(ctx->rt, &FR(dm), t); \
         if (rev) { \
             if (!regvm_num_fast(sub2, FR(c), FR(dm), &r) && \
                 js_regvm_binary(ctx, sub2, FR(c), FR(dm), &r)) \
@@ -41709,16 +41720,6 @@ T_DEF_ARITH2(sub_mul, REG_BIN_SUB, REGVM_F_SUB, 1)
         } \
         __attribute__((musttail)) return regvm_t_##name##_slow(REGVM_PASS); \
     }
-
-static inline void regvm_store_owned(JSRuntime *rt, JSValue *slot, JSValue v)
-{
-#if QJS_DRC
-    *slot = v;
-    REG_ADOPT(rt, v);
-#else
-    regvm_store_intermediate(rt, slot, v);
-#endif
-}
 
 T_DEF_POST(post_inc, REG_UN_INC, INT32_MAX, 1)
 T_DEF_POST(post_dec, REG_UN_DEC, INT32_MIN, -1)
