@@ -38980,6 +38980,29 @@ static uint8_t *REGVM_CC regvm_t_unary(REGVM_ARGS)
     if (likely(regvm_unary_num_fast(sub, FR(s), &out))) {
         T_SET_NEXT_B(d, out, T_SZ_RBR);
     }
+#if QJS_DRC
+    /* the name of a primitive's type: a predefined atom's string, which lives as long as the runtime, so the register borrows it */
+    if (sub == REG_UN_TYPEOF) {
+        int tag = JS_VALUE_GET_TAG(FR(s)), atom;
+
+        if (tag == JS_TAG_STRING || tag == JS_TAG_STRING_ROPE)
+            atom = JS_ATOM_string;
+        else if (tag == JS_TAG_INT || JS_TAG_IS_FLOAT64(tag))
+            atom = JS_ATOM_number;
+        else if (tag == JS_TAG_UNDEFINED)
+            atom = JS_ATOM_undefined;
+        else if (tag == JS_TAG_BOOL)
+            atom = JS_ATOM_boolean;
+        else if (tag == JS_TAG_NULL)
+            atom = JS_ATOM_object;
+        else if (tag == JS_TAG_OBJECT && !JS_VALUE_GET_OBJ(FR(s))->is_HTMLDDA && JS_VALUE_GET_OBJ(FR(s))->class_id != JS_CLASS_PROXY)
+            atom = JS_VALUE_GET_OBJ(FR(s))->class_id == JS_CLASS_BYTECODE_FUNCTION ||
+                   ctx->rt->class_array[JS_VALUE_GET_OBJ(FR(s))->class_id].call != NULL ? JS_ATOM_function : JS_ATOM_object;
+        else
+            __attribute__((musttail)) return regvm_t_unary_slow(REGVM_PASS);
+        T_SET_NEXT_B(d, JS_MKPTR(JS_TAG_STRING, ctx->rt->atom_array[atom]), T_SZ_RBR);
+    }
+#endif
     if ((sub == REG_UN_TYPEOF_IS_FUNCTION || sub == REG_UN_TYPEOF_IS_UNDEFINED) &&
         JS_VALUE_GET_TAG(FR(s)) == JS_TAG_OBJECT) {
         /* an object is "undefined" only when it is the host's document.all stand-in and a "function" when
