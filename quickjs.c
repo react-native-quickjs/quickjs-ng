@@ -16961,10 +16961,12 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         JS_DefinePropertyValue(ctx, error_obj, JS_ATOM_stack, stack,
                                JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
     } else if (can_store_error_stack(error_obj)) {
-        /* genuine Error instance: store as the [[ErrorData]] stack value */
+        /* genuine Error instance: store as the [[ErrorData]] stack value. Undefined there means that no stack was made yet; when
+           Error.prepareStackTrace answered undefined it is JS_UNINITIALIZED, and the function is not called again in each frame that
+           the error passes. */
         p = JS_VALUE_GET_OBJ(error_obj);
         JS_FreeValue(ctx, p->u.object_data);
-        p->u.object_data = stack;
+        p->u.object_data = JS_IsUndefined(stack) ? JS_UNINITIALIZED : stack;
     } else if (can_add_backtrace(error_obj)) {
         /* DOMException and the like keep an own "stack" data property */
         JS_DefinePropertyValue(ctx, error_obj, JS_ATOM_stack, stack,
@@ -109697,6 +109699,8 @@ static JSValue js_error_get_stack(JSContext *ctx, JSValueConst this_val)
             p->u.object_data = str;
         }
     }
+    if (JS_VALUE_GET_TAG(p->u.object_data) == JS_TAG_UNINITIALIZED)
+        return JS_UNDEFINED; /* what Error.prepareStackTrace answered */
     return js_dup(p->u.object_data);
 }
 
