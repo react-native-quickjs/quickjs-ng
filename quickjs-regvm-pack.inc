@@ -625,7 +625,7 @@ static int pk_write_function(BCWriterState *s, const JSFunctionBytecode *b, cons
     bool scopes;
     PkTok *t;
 
-    if (b->lazy_src && js_materialize_function_body(b->realm, (JSFunctionBytecode *)b))
+    if (b->is_lazy && js_materialize_function_body(b->realm, (JSFunctionBytecode *)b))
         return -1;
     if (!b->regvm_compiled) {
         JS_ThrowInternalError(s->ctx, "function without a register program");

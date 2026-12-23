@@ -2211,6 +2211,13 @@ typedef struct JSFunctionBytecode {
     uint8_t is_lazy : 1;
     uint8_t lazy_has_debug : 1; /* the deferred region carries debug info */
 #if QJS_REGVM
+    /* Compiled from source at run time: the register program is made at the first call. While is_lazy, `late` holds the resolved stack
+       program and everything but the program is in place; afterwards `late_block` holds what the lowering allocated.
+       See js_lower_late_function. */
+    uint8_t is_late : 1;
+    uint8_t late_no_scan : 1; /* js_aot_facts_eval_scan had no need to read the script it is part of */
+#endif
+#if QJS_REGVM
     uint8_t pack_scopes : 1; /* the packed body carries scope links and every variable's name */
 #endif
     /* A materialization attempt failed (allocation failure, or a blob that
@@ -2311,7 +2318,13 @@ typedef struct JSFunctionBytecode {
     uint16_t objlit_count;
     /* Where the undeserialized body lives, while is_lazy. Dropped (and the
        source unref'd) on materialization. */
-    struct JSLazySource *lazy_src;
+    union {
+        struct JSLazySource *lazy_src;
+#if QJS_REGVM
+        struct JSLateBody *late; /* is_late and is_lazy */
+        void *late_block;        /* is_late and not is_lazy */
+#endif
+    };
     uint32_t lazy_off;
     uint32_t lazy_len;
 #if QJS_REGVM
@@ -10294,6 +10307,21 @@ static void ic_entry_reset(JSRuntime *rt, JSICEntry *e)
 }
 
 /* ---- untraced acyclic function bytecodes ------------------------------- */
+#if QJS_REGVM
+static size_t js_late_body_size(const struct JSLateBody *l);
+#endif
+
+/* Whether the function's constants are in place although it is lazy. */
+static inline bool js_is_late(const JSFunctionBytecode *b)
+{
+#if QJS_REGVM
+    return b->is_late;
+#else
+    (void)b;
+    return false;
+#endif
+}
+
 /* A JSFunctionBytecode qualifies when it holds no reference to a GC object
    that could be part of a cycle. Its realm reference stays counted; a context
    that is garbage only through a cycle is handled by
@@ -10305,7 +10333,7 @@ static int fnbc_is_acyclic(JSFunctionBytecode *b)
        until materialized, so marking it does nothing. A body whose
        materialization failed is excluded: its pool was filled before
        byte_code_buf was set. */
-    return (b->cpool_count == 0 || (b->is_lazy && !b->lazy_failed)) &&
+    return (b->cpool_count == 0 || (b->is_lazy && !b->lazy_failed && !js_is_late(b))) &&
            b->objlit_tab == NULL && b->ic_table == NULL &&
            b->ctor_fn_shape == NULL && b->ctor_inst_shape[0] == NULL &&
            b->ctor_final_shape == NULL
@@ -15622,6 +15650,12 @@ static void compute_bytecode_size(JSFunctionBytecode *b, JSMemoryUsage_helper *h
     if (b->byte_code_buf) {
         hp->js_func_code_size += b->byte_code_len;
     }
+#if QJS_REGVM
+    if (b->is_late) {
+        hp->js_func_code_size += b->is_lazy ? js_late_body_size(b->late) : (size_t)b->regvm_len;
+        memory_used_count++;
+    }
+#endif
     if (b->ic_table) {
         js_func_size += (size_t)b->ic_count * b->ic_entries * sizeof(JSICEntry);
         memory_used_count++;
@@ -28591,7 +28625,7 @@ static JSValue js_function_proto_fileName(JSContext *ctx,
 {
     JSFunctionBytecode *b = JS_GetFunctionBytecode(this_val);
     if (b) {
-        if (b->is_lazy && js_materialize_function_body(b->realm, b))
+        if (b->is_lazy && !js_is_late(b) && js_materialize_function_body(b->realm, b))
             return JS_EXCEPTION;
         return JS_AtomToString(ctx, b->filename);
     }
@@ -28605,7 +28639,7 @@ static JSValue js_function_proto_int32(JSContext *ctx,
     JSFunctionBytecode *b = JS_GetFunctionBytecode(this_val);
     if (b) {
         int *field;
-        if (b->is_lazy && js_materialize_function_body(b->realm, b))
+        if (b->is_lazy && !js_is_late(b) && js_materialize_function_body(b->realm, b))
             return JS_EXCEPTION;
         field = (int *) ((char *)b + magic);
         return js_int32(*field);
@@ -56354,6 +56388,10 @@ typedef struct JSFunctionDef {
     /* Lower without the instructions that fuse several stack opcodes' effects into one register op the AOT generator's analyses do not model
        (field-template apply, store runs, undefined/null stores, cell and binding checks): the code the generator reads. */
     uint8_t regvm_unfused;
+    /* Source compiled to be run now: inner functions wait for their first call to be lowered. */
+    uint8_t lower_late;
+    /* The definition is of a function that waited, without its parents: whether one of them has a direct eval. */
+    uint8_t outer_eval;
     /* The baseline tier's peak operand-stack depth. V is derived from it once
        the call window is known. */
     int regvm_baseline_depth;
@@ -56569,14 +56607,36 @@ static void js_aot_scan_bytecode(JSFunctionBytecode *b, JSAotScan *s, int depth)
 
 #endif
 
+#if QJS_AOT && QJS_REGVM
+/* A script that needs no scan needs none for its functions that are lowered later. */
+static void js_aot_mark_late(JSFunctionBytecode *b)
+{
+    int i;
+
+    for (i = 0; i < b->cpool_count; i++) {
+        if (JS_VALUE_GET_TAG(b->cpool[i]) == JS_TAG_FUNCTION_BYTECODE) {
+            JSFunctionBytecode *c = JS_VALUE_GET_PTR(b->cpool[i]);
+            if (c->is_lazy && !c->is_late)
+                continue; /* its constants are not read yet */
+            c->late_no_scan = c->is_late;
+            js_aot_mark_late(c);
+        }
+    }
+}
+#endif
+
 static void js_aot_facts_eval_scan(JSContext *ctx, JSFunctionBytecode *b)
 {
     JSRuntime *rt = ctx->rt;
     JSAotFacts *F = rt->aot_facts;
     JSAotScan s;
     int i, j;
-    if (F == NULL || F->n == 0 || (js_aot_facts_off_mask() & (1u << 31)))
+    if (F == NULL || F->n == 0 || (js_aot_facts_off_mask() & (1u << 31))) {
+#if QJS_AOT && QJS_REGVM
+        js_aot_mark_late(b);
+#endif
         return;
+    }
     /* A script the unit was generated from, evaluated for the first time (the program's own files, loaded one after another), is
        part of the closed world the unit's analysis read: every store it makes was counted there, as for the first script, which no
        fact predates. A second evaluation of it (another realm, a reload) and all other code are scanned. */
@@ -56587,8 +56647,12 @@ static void js_aot_facts_eval_scan(JSContext *ctx, JSFunctionBytecode *b)
             memcpy(d, rt->aot_dg, 16);
         else
             js_aot_digest(b, d);
-        if (qjs_aot_unit_script(d))
+        if (qjs_aot_unit_script(d)) {
+#if QJS_REGVM
+            js_aot_mark_late(b);
+#endif
             return;
+        }
     }
 #endif
     s.n = 0;
@@ -68879,6 +68943,7 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
 #if QJS_REGVM
         fd->regvm_fast = parent->regvm_fast;
         fd->regvm_unfused = parent->regvm_unfused;
+        fd->lower_late = parent->lower_late;
 #endif
         fd->parent_scope_level = parent->scope_level;
     }
@@ -87042,6 +87107,17 @@ static int regvm_build_arg_array(JSContext *ctx, JSRegIR *ir, int pos,
     return 0;
 }
 
+/* Whether a function around `fd` has a direct eval. */
+static bool regvm_eval_around(const JSFunctionDef *fd)
+{
+    if (fd->outer_eval)
+        return true;
+    for (fd = fd->parent; fd; fd = fd->parent)
+        if (fd->has_eval_call)
+            return true;
+    return false;
+}
+
 static int regvm_lower_insn(JSContext *ctx, JSRegIR *ir, const uint8_t *bc,
                             int pos, const int *pop, const uint8_t *reuse,
                             int dst, int below, const JSFunctionDef *fd,
@@ -87176,12 +87252,7 @@ static int regvm_lower_insn(JSContext *ctx, JSRegIR *ir, const uint8_t *bc,
            resolution has already failed by this point, and `with` emits its own
            `OP_with_get_var`. */
         if (get_u32(bc + pos + 1) == JS_ATOM_undefined) {
-            const JSFunctionDef *q_;
-            int ev = 0;
-            for (q_ = fd; q_; q_ = q_->parent)
-                if (q_->has_eval_call)
-                    ev = 1;
-            if (!ev) {
+            if (!fd->has_eval_call && !regvm_eval_around(fd)) {
                 ADD(ROP_load_undefined, dst);
                 return 0;
             }
@@ -98034,12 +98105,595 @@ static int js_tdz_prove(JSContext *ctx, JSFunctionDef *fd)
     return ret < 0 ? -1 : 0;
 }
 
+/* Makes the final program of a function whose variables are resolved, and the depth of its stack. */
+static __exception int js_lower_function(JSContext *ctx, JSFunctionDef *fd, int *pstack_size)
+{
+    eliminate_tdz_checks(fd);
+
+    if (resolve_labels(ctx, fd))
+        return -1;
+
+#if defined(QJS_BC_VERIFY) && QJS_BC_VERIFY
+    if (js_bc_verify(ctx, fd))
+        return -1;
+#endif
+    if (compute_stack_size(ctx, fd, pstack_size) < 0)
+        return -1;
+
+#if QJS_REGVM
+    /* The frozen input for the register backend: verify the final stream
+       decodes exactly, is fully classified, and has coherent targets. */
+    if (js_regvm_scan(ctx, fd))
+        return -1;
+#if defined(QJS_BC_VERIFY) && QJS_BC_VERIFY
+    if (fd->regvm_compiled && js_regvm_verify(ctx, fd))
+        return -1;
+#endif
+    if (!fd->regvm_compiled) {
+        /* No stack interpreter can run this function, so it must not be
+           created: the error belongs at the function's source position, not the
+           first call. */
+        const char *fname = fd->filename != JS_ATOM_NULL
+                                ? JS_AtomToCString(ctx, fd->filename) : NULL;
+        JS_ThrowInternalError(ctx,
+                              "register VM: this function cannot be lowered: %s (%s:%d)",
+                              fd->regvm_defer_why ? fd->regvm_defer_why : "unknown",
+                              fname ? fname : "?", fd->line_num);
+        if (fname)
+            JS_FreeCString(ctx, fname);
+        return -1;
+    }
+#endif
+    return 0;
+}
+
+/* Gives the function its object literal templates. */
+static __exception int js_set_objlits(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode *b)
+{
+    int n_live = 0, j;
+    for (j = 0; j < fd->objlit_count; j++) {
+        JSObjLitSite *st = &fd->objlit_sites[j];
+        if (st->pos >= 0 && st->eligible && st->prop_count > 0)
+            n_live++;
+    }
+    if (n_live > 0 && n_live <= UINT16_MAX) {
+        if (fd->objlit_pretab) {
+            b->objlit_tab = fd->objlit_pretab;
+            fd->objlit_pretab = NULL;
+        } else {
+            b->objlit_tab = js_mallocz(ctx,
+                                       sizeof(JSObjLitTemplate) * n_live);
+        }
+        if (!b->objlit_tab)
+            return -1;
+        {
+            int t = 0;
+            for (j = 0; j < fd->objlit_count; j++) {
+                JSObjLitSite *st = &fd->objlit_sites[j];
+                if (st->pos >= 0 && st->eligible && st->prop_count > 0) {
+                    JSObjLitTemplate *tpl;
+                    assert(st->template_index == (uint16_t)t);
+                    tpl = &b->objlit_tab[t++];
+                    tpl->pc = (uint32_t)st->pos;
+                    tpl->prop_count = st->prop_count;
+                    tpl->atoms = st->atoms;
+                    st->atoms = NULL;
+                }
+            }
+        }
+        b->objlit_count = (uint16_t)n_live;
+    }
+    for (j = 0; j < fd->objlit_count; j++) {
+        js_free(ctx, fd->objlit_sites[j].def_pos);
+        fd->objlit_sites[j].def_pos = NULL;
+    }
+    js_free(ctx, fd->objlit_pretab);
+    fd->objlit_pretab = NULL;
+    return 0;
+}
+
+#if QJS_REGVM
+/* Gives the function its register program, kept at `code`. */
+static void js_set_program(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode *b, uint8_t *code)
+{
+    b->regvm_code = code;
+    b->regvm_len = fd->regvm_len;
+    b->regvm_reg_count = fd->regvm_reg_count;
+    b->regvm_var_count = fd->regvm_var_count > 255
+        ? 255 : (uint8_t)fd->regvm_var_count;
+    b->regvm_ctl_count = fd->regvm_ctl_count;
+    b->regvm_pic_count = fd->regvm_pic_count;
+    b->regvm_rcc = fd->regvm_rcc;
+    fd->regvm_rcc = NULL;
+    b->regvm_fill = fd->regvm_fill;
+    b->regvm_fill_count = fd->regvm_fill_count;
+    fd->regvm_fill = NULL;
+    fd->regvm_fill_count = 0;
+    b->regvm_compiled = 1;
+    b->regvm_all_threaded = fd->regvm_all_threaded;
+    b->regvm_src_pc = fd->regvm_src_pc;
+    fd->regvm_src_pc = NULL;
+    memcpy(b->regvm_code, fd->regvm_code, fd->regvm_len);
+    js_free(ctx, fd->regvm_code);
+    fd->regvm_code = NULL;
+    fd->regvm_len = 0;
+    {
+        bool rs_argv, rs_args;
+        regvm_scan_arg_flags(ctx->rt->regvm_rop_info, b->regvm_code, b->regvm_len, &rs_argv, &rs_args);
+#if !defined(NDEBUG)
+        /* Cross-check against the stack scan, which can still run here:
+           args_captured must match exactly, and the register scan may be
+           more permissive than the stack scan, never stricter (see below).
+           */
+        {
+            bool ss_argv, ss_args;
+            js_scan_arg_flags_raw(fd->byte_code.buf, fd->byte_code.size,
+                                  &ss_argv, &ss_args);
+            /* The register scan may be more permissive than the stack scan,
+               because the lowering drops dead argument stores. So if the
+               stack program is safe the register program must be too. */
+            assert(!ss_argv || rs_argv);
+            assert(rs_args == ss_args);
+        }
+#endif
+        b->args_captured |= rs_args;
+        b->argv_safe = rs_argv;
+    }
+}
+#endif
+
+/* Gives the function its table of source positions; the program is in place. */
+static void js_set_pc2line(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode *b)
+{
+    b->pc2line_buf = js_realloc(ctx, fd->pc2line.buf, fd->pc2line.size);
+    if (!b->pc2line_buf)
+        b->pc2line_buf = fd->pc2line.buf;
+    b->pc2line_len = fd->pc2line.size;
+#if QJS_REGVM && !QJS_AOT_PROFILE
+    /* A register-compiled function's pc2line must be keyed by register offset. The
+       profiling build keeps the stack table and src_pc, which maps a register offset
+       to its stack pc (regvm_line_key). */
+    if (b->regvm_compiled && b->regvm_src_pc)
+        regvm_build_pc2line(ctx, b, b->regvm_src_pc);
+#endif
+#if QJS_REGVM && !QJS_AOT_PROFILE
+    js_free(ctx, b->regvm_src_pc);
+    b->regvm_src_pc = NULL;
+#endif
+}
+
+#if QJS_REGVM
+/* What the lowering of a function needs that its JSFunctionBytecode does not have: the program resolve_variables made and the numbers of
+   its special variables. The variables, the constants, the names and the position are in the function already.
+   Most functions of a program never run, so it is kept small: the arrays that follow the header are, in this order, the numbers of the
+   special variables that exist, the labels and the packed program. */
+typedef struct JSLateBody {
+    JSObjLitSite *objlit_sites;
+    uint32_t packed_len;
+    uint16_t code_len;
+    uint16_t label_count;
+    uint16_t jump_size;
+    uint16_t source_loc_size;
+    uint16_t objlit_count;
+    uint16_t special : 9; /* which special variables exist (js_late_special) */
+    uint16_t has_eval_call : 1;
+    uint16_t outer_eval : 1;
+    uint16_t regvm_fast : 1;
+    uint16_t data[];
+} JSLateBody;
+
+typedef struct JSLateLabel {
+    uint16_t ref_count, pos; /* pos: LabelSlot.pos2, or 0xffff */
+} JSLateLabel;
+
+/* A longer program is lowered at once. Within the limits no lowering can fail for the size of the function (operand stack, registers,
+   constants), so such an error is still reported when the source is compiled. */
+#define JS_LATE_MAX_CODE 16384
+#define JS_LATE_MAX_VALUES 4096
+
+/* C stack the lowering may need. */
+#define JS_LATE_STACK (16 * 1024)
+
+static bool js_can_lower_late(const JSFunctionDef *fd)
+{
+    int i;
+
+    if (!fd->lower_late || fd->parent == NULL || fd->byte_code.size > JS_LATE_MAX_CODE ||
+        fd->arg_count + fd->var_count > JS_LATE_MAX_VALUES || fd->cpool_count > JS_LATE_MAX_VALUES ||
+        fd->label_count > JS_LATE_MAX_CODE || fd->jump_size > JS_LATE_MAX_CODE || fd->source_loc_size > JS_LATE_MAX_CODE ||
+        fd->objlit_count > JS_LATE_MAX_CODE)
+        return false;
+    for (i = 0; i < fd->label_count; i++)
+        if ((unsigned)fd->label_slots[i].ref_count > UINT16_MAX)
+            return false;
+    return true;
+}
+
+/* The number of the special variable `i`. */
+static int *js_late_special(JSFunctionDef *fd, int i)
+{
+    switch (i) {
+    case 0: return &fd->this_var_idx;
+    case 1: return &fd->func_var_idx;
+    case 2: return &fd->arguments_var_idx;
+    case 3: return &fd->arguments_arg_idx;
+    case 4: return &fd->new_target_var_idx;
+    case 5: return &fd->this_active_func_var_idx;
+    case 6: return &fd->home_object_var_idx;
+    case 7: return &fd->var_object_idx;
+    default: return &fd->arg_var_object_idx;
+    }
+}
+
+static int js_late_special_count(const JSLateBody *l)
+{
+    int i, n = 0;
+
+    for (i = 0; i < 9; i++)
+        n += (l->special >> i) & 1;
+    return n;
+}
+
+static JSLateLabel *js_late_labels(const JSLateBody *l)
+{
+    return (JSLateLabel *)(l->data + js_late_special_count(l));
+}
+
+static uint8_t *js_late_code(const JSLateBody *l)
+{
+    return (uint8_t *)(js_late_labels(l) + l->label_count);
+}
+
+static size_t js_late_body_size(const struct JSLateBody *l)
+{
+    return js_late_code(l) - (uint8_t *)l + l->packed_len + l->objlit_count * sizeof(l->objlit_sites[0]);
+}
+
+static uint8_t *js_late_put(uint8_t *p, uint64_t v)
+{
+    for (; v >= 128; v >>= 7)
+        *p++ = v | 128;
+    *p++ = v;
+    return p;
+}
+
+static const uint8_t *js_late_get(const uint8_t *p, uint64_t *pv)
+{
+    uint64_t v = 0;
+    int shift = 0;
+
+    for (; *p & 128; shift += 7)
+        v |= (uint64_t)(*p++ & 127) << shift;
+    *pv = v | (uint64_t)*p++ << shift;
+    return p;
+}
+
+static inline uint32_t js_late_zigzag(uint32_t d)
+{
+    return d << 1 ^ -(d >> 31);
+}
+
+static inline uint32_t js_late_unzigzag(uint32_t v)
+{
+    return v >> 1 ^ -(v & 1);
+}
+
+/* A packed program is at most this long. */
+#define JS_LATE_PACK_BOUND(len) ((len) + (len) / 4 + 16)
+
+/* The program with its source positions as differences, the column first with a bit for a change of line, and its labels as short numbers.
+   Every other instruction is as it was. Returns the end. */
+static uint8_t *js_late_pack(uint8_t *p, const uint8_t *code, int len)
+{
+    uint32_t line = 0, col = 0, l, c;
+    int pos, size;
+
+    for (pos = 0; pos < len; pos += size) {
+        const JSOpCode *oi = &opcode_info[code[pos]];
+
+        size = oi->size;
+        *p++ = code[pos];
+        if (code[pos] == OP_source_loc) {
+            l = get_u32(code + pos + 1);
+            c = get_u32(code + pos + 5);
+            p = js_late_put(p, (uint64_t)js_late_zigzag(c - col) << 1 | (l != line));
+            if (l != line)
+                p = js_late_put(p, js_late_zigzag(l - line));
+            line = l;
+            col = c;
+        } else if (oi->fmt == OP_FMT_label) {
+            p = js_late_put(p, get_u32(code + pos + 1));
+        } else {
+            memcpy(p, code + pos + 1, size - 1);
+            p += size - 1;
+        }
+    }
+    return p;
+}
+
+static void js_late_unpack(uint8_t *code, int len, const uint8_t *p)
+{
+    uint32_t line = 0, col = 0;
+    uint64_t v;
+    int pos, size;
+
+    for (pos = 0; pos < len; pos += size) {
+        const JSOpCode *oi = &opcode_info[*p];
+
+        size = oi->size;
+        code[pos] = *p++;
+        if (code[pos] == OP_source_loc) {
+            p = js_late_get(p, &v);
+            col += js_late_unzigzag(v >> 1);
+            if (v & 1) {
+                p = js_late_get(p, &v);
+                line += js_late_unzigzag(v);
+            }
+            put_u32(code + pos + 1, line);
+            put_u32(code + pos + 5, col);
+        } else if (oi->fmt == OP_FMT_label) {
+            p = js_late_get(p, &v);
+            put_u32(code + pos + 1, v);
+        } else {
+            memcpy(code + pos + 1, p, size - 1);
+            p += size - 1;
+        }
+    }
+}
+
+/* Moves what js_lower_late_function needs from the definition to the function. */
+static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode *b)
+{
+    int len = fd->byte_code.size, i, n = 0, packed_len;
+    JSLateBody *l;
+    JSLateLabel *labels;
+    uint8_t *packed;
+
+    for (i = 0; i < 9; i++)
+        n += *js_late_special(fd, i) >= 0;
+    packed = js_malloc(ctx, JS_LATE_PACK_BOUND(len));
+    if (!packed)
+        return -1;
+    packed_len = js_late_pack(packed, fd->byte_code.buf, len) - packed;
+    l = js_malloc(ctx, sizeof(*l) + n * sizeof(l->data[0]) + fd->label_count * sizeof(JSLateLabel) + packed_len);
+    if (!l) {
+        js_free(ctx, packed);
+        return -1;
+    }
+    l->special = 0;
+    for (i = n = 0; i < 9; i++) {
+        int idx = *js_late_special(fd, i);
+        if (idx >= 0) {
+            l->special |= 1 << i;
+            l->data[n++] = idx;
+        }
+    }
+    l->code_len = len;
+    l->label_count = fd->label_count;
+    l->jump_size = fd->jump_size;
+    l->source_loc_size = fd->source_loc_size;
+    l->has_eval_call = fd->has_eval_call;
+    l->outer_eval = regvm_eval_around(fd);
+    l->regvm_fast = fd->regvm_fast;
+    labels = js_late_labels(l);
+    for (i = 0; i < fd->label_count; i++) {
+        labels[i].ref_count = fd->label_slots[i].ref_count;
+        labels[i].pos = fd->label_slots[i].pos2;
+    }
+    l->packed_len = packed_len;
+    memcpy(js_late_code(l), packed, packed_len);
+    js_free(ctx, packed);
+    l->objlit_sites = fd->objlit_sites;
+    l->objlit_count = fd->objlit_count;
+    fd->objlit_sites = NULL;
+    fd->objlit_count = 0;
+    /* the atoms of the program moved with it */
+    dbuf_free(&fd->byte_code);
+    js_free(ctx, fd->label_slots);
+    fd->label_slots = NULL;
+    b->is_lazy = 1;
+    b->is_late = 1;
+    b->late = l;
+    return 0;
+}
+
+static void js_free_late_body(JSRuntime *rt, JSLateBody *l)
+{
+    const uint8_t *p = js_late_code(l), *end = p + l->packed_len;
+    uint64_t v;
+    int i, k;
+
+    /* an empty one: its lowering failed */
+    while (p < end) {
+        const JSOpCode *oi = &opcode_info[*p];
+
+        if (*p == OP_source_loc) {
+            p = js_late_get(p + 1, &v);
+            if (v & 1)
+                p = js_late_get(p, &v);
+        } else if (oi->fmt == OP_FMT_label) {
+            p = js_late_get(p + 1, &v);
+        } else {
+            switch (oi->fmt) {
+            case OP_FMT_atom:
+            case OP_FMT_atom_u8:
+            case OP_FMT_atom_u16:
+            case OP_FMT_atom_label_u8:
+            case OP_FMT_atom_label_u16:
+                JS_FreeAtomRT(rt, get_u32(p + 1));
+                break;
+            default:
+                break;
+            }
+            p += oi->size;
+        }
+    }
+    for (i = 0; i < l->objlit_count; i++) {
+        JSObjLitSite *site = &l->objlit_sites[i];
+        if (site->atoms) {
+            for (k = 0; k < site->prop_count; k++)
+                JS_FreeAtomRT(rt, site->atoms[k]);
+            js_free_rt(rt, site->atoms);
+        }
+        js_free_rt(rt, site->def_pos);
+    }
+    if (l->objlit_count)
+        js_free_rt(rt, l->objlit_sites);
+    js_free_rt(rt, l);
+}
+
+/* Lowers a function that waited for its first call. The passes work on a definition rebuilt from the function, whose variables they use
+   in place; a constant they add goes to a new pool. If memory runs out the passes have used up the program, so every later call fails. */
+static __exception int js_lower_late_function(JSContext *ctx, JSFunctionBytecode *b)
+{
+    JSLateBody *l = b->late;
+    JSFunctionDef fds, *fd = &fds;
+    int i, k, stack_size, ret = -1;
+    size_t pool_size = 0;
+    uint8_t *block, *code;
+    JSLateLabel *labels;
+
+    if (b->lazy_failed) {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
+    if (js_check_stack_overflow(ctx->rt, JS_LATE_STACK)) {
+        JS_ThrowStackOverflow(ctx);
+        return -1;
+    }
+    /* the passes allocate: the constants must be traced */
+    js_fnbc_gc_force_trace(ctx->rt, b);
+
+    memset(fd, 0, sizeof(*fd));
+    fd->ctx = ctx;
+    init_list_head(&fd->child_list);
+    js_dbuf_init(ctx, &fd->byte_code);
+    js_dbuf_init(ctx, &fd->pc2line);
+    fd->label_slots = js_malloc(ctx, sizeof(fd->label_slots[0]) * max_int(l->label_count, 1));
+    fd->cpool = js_malloc(ctx, sizeof(fd->cpool[0]) * max_int(b->cpool_count, 1));
+    code = js_malloc(ctx, l->code_len);
+    if (!fd->label_slots || !fd->cpool || !code) {
+        /* nothing is used up yet: a later call can succeed */
+        js_free(ctx, fd->label_slots);
+        js_free(ctx, fd->cpool);
+        js_free(ctx, code);
+        js_fnbc_gc_update(ctx->rt, b);
+        return -1;
+    }
+    if (b->cpool_count)
+        memcpy(fd->cpool, b->cpool, sizeof(fd->cpool[0]) * b->cpool_count);
+    fd->cpool_count = fd->cpool_size = b->cpool_count;
+    fd->label_count = l->label_count;
+    labels = js_late_labels(l);
+    for (i = 0; i < l->label_count; i++) {
+        LabelSlot *ls = &fd->label_slots[i];
+        ls->ref_count = labels[i].ref_count;
+        ls->pos = ls->addr = -1;
+        ls->pos2 = labels[i].pos == 0xffff ? -1 : labels[i].pos;
+        ls->first_reloc = NULL;
+    }
+    js_late_unpack(code, l->code_len, js_late_code(l));
+    fd->byte_code.buf = code;
+    fd->byte_code.size = fd->byte_code.allocated_size = l->code_len;
+    fd->objlit_sites = l->objlit_count ? l->objlit_sites : NULL;
+    fd->objlit_count = l->objlit_count;
+    fd->is_strict_mode = b->is_strict_mode;
+    fd->has_simple_parameter_list = b->has_simple_parameter_list;
+    fd->is_derived_class_constructor = b->is_derived_class_constructor;
+    fd->has_eval_call = l->has_eval_call;
+    fd->func_kind = b->func_kind;
+    fd->func_name = b->func_name;
+    fd->filename = b->filename;
+    fd->line_num = b->line_num;
+    fd->col_num = b->col_num;
+    fd->args = b->vardefs;
+    fd->vars = b->vardefs ? b->vardefs + b->arg_count : NULL;
+    fd->arg_count = b->arg_count;
+    fd->var_count = b->var_count;
+    fd->defined_arg_count = b->defined_arg_count;
+    fd->var_ref_count = b->var_ref_count;
+    fd->closure_var = b->closure_var;
+    fd->closure_var_count = b->closure_var_count;
+    fd->jump_size = l->jump_size;
+    fd->source_loc_size = l->source_loc_size;
+    for (i = k = 0; i < 9; i++)
+        *js_late_special(fd, i) = (l->special >> i) & 1 ? l->data[k++] : -1;
+    fd->outer_eval = l->outer_eval;
+    fd->regvm_fast = l->regvm_fast;
+
+    /* the program and the sites are the passes' now */
+    l->packed_len = 0;
+    l->objlit_count = 0;
+    if (js_lower_function(ctx, fd, &stack_size) || js_set_objlits(ctx, fd, b))
+        goto done;
+    if (fd->cpool_count > b->cpool_count)
+        pool_size = sizeof(b->cpool[0]) * fd->cpool_count;
+    block = js_malloc(ctx, pool_size + fd->regvm_len);
+    if (!block)
+        goto done;
+    if (pool_size) {
+        memcpy(block, fd->cpool, pool_size);
+        b->cpool = (JSValue *)block;
+        b->cpool_count = fd->cpool_count;
+    }
+    b->ic_count = fd->ic_count;
+    b->stack_size = stack_size;
+    b->var_ref_count = fd->var_ref_count;
+    js_set_program(ctx, fd, b, block + pool_size);
+    for (i = 0; i < b->arg_count; i++)
+        if (b->vardefs[i].is_captured)
+            b->args_captured = 1;
+    js_set_pc2line(ctx, fd, b);
+    fd->pc2line.buf = NULL;
+    b->is_lazy = 0;
+    js_free(ctx, l);
+    b->late_block = block;
+#if QJS_REGVM_RECORD
+    regvm_set_call_desc(ctx->rt->regvm_rop_info, b);
+#elif QJS_AOT
+    js_aot_bind(b);
+#endif
+#if QJS_AOT
+    /* the scan of the source that made the function could not read its stores */
+    if (!b->late_no_scan)
+        js_aot_facts_eval_scan(ctx, b);
+#endif
+#ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_FINAL
+    if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_FINAL))
+        js_dump_function_bytecode(ctx, b);
+#endif
+    ret = 0;
+ done:
+    if (ret) {
+        b->lazy_failed = 1;
+        /* the atoms of the program stay alive: the pass that failed may have released some of them already */
+        for (i = b->cpool_count; i < fd->cpool_count; i++)
+            JS_FreeValue(ctx, fd->cpool[i]);
+        js_free(ctx, fd->regvm_code);
+        js_free(ctx, fd->regvm_src_pc);
+        js_free(ctx, fd->regvm_fill);
+        js_free(ctx, fd->regvm_rcc);
+        dbuf_free(&fd->pc2line);
+    }
+    dbuf_free(&fd->byte_code);
+    js_free(ctx, fd->cpool);
+    js_free(ctx, fd->label_slots);
+    js_free(ctx, fd->jump_slots);
+    js_free(ctx, fd->source_loc_slots);
+    js_free(ctx, fd->regvm_nip_pop);
+    free_objlit_sites(ctx, fd);
+    js_fnbc_gc_update(ctx->rt, b);
+    return ret;
+}
+#endif
+
 static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 {
     JSValue func_obj;
     JSFunctionBytecode *b;
     struct list_head *el, *el1;
-    int stack_size, idx;
+    int stack_size = 0, idx;
+    bool late = false; /* the program is made at the first call */
     int function_size, byte_code_offset, cpool_offset;
     int closure_var_offset, vardefs_offset;
 #if QJS_REGVM
@@ -98131,42 +98785,11 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     }
 #endif
 
-    eliminate_tdz_checks(fd);
-
-    if (resolve_labels(ctx, fd))
-        goto fail;
-
-#if defined(QJS_BC_VERIFY) && QJS_BC_VERIFY
-    if (js_bc_verify(ctx, fd))
-        goto fail;
-#endif
-    if (compute_stack_size(ctx, fd, &stack_size) < 0)
-        goto fail;
-
 #if QJS_REGVM
-    /* The frozen input for the register backend: verify the final stream
-       decodes exactly, is fully classified, and has coherent targets. */
-    if (js_regvm_scan(ctx, fd))
-        goto fail;
-#if defined(QJS_BC_VERIFY) && QJS_BC_VERIFY
-    if (fd->regvm_compiled && js_regvm_verify(ctx, fd))
-        goto fail;
+    late = js_can_lower_late(fd);
 #endif
-    if (!fd->regvm_compiled) {
-        /* No stack interpreter can run this function, so it must not be
-           created: the error belongs at the function's source position, not the
-           first call. */
-        const char *fname = fd->filename != JS_ATOM_NULL
-                                ? JS_AtomToCString(ctx, fd->filename) : NULL;
-        JS_ThrowInternalError(ctx,
-                              "register VM: this function cannot be lowered: %s (%s:%d)",
-                              fd->regvm_defer_why ? fd->regvm_defer_why : "unknown",
-                              fname ? fname : "?", fd->line_num);
-        if (fname)
-            JS_FreeCString(ctx, fname);
+    if (!late && js_lower_function(ctx, fd, &stack_size))
         goto fail;
-    }
-#endif
 
     function_size = sizeof(*b);
     cpool_offset = (function_size + 7) & ~7;
@@ -98194,54 +98817,15 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
         goto fail;
     JS_REF_COUNT(b) = 1;
 
-    {
-        int n_live = 0, j;
-        for (j = 0; j < fd->objlit_count; j++) {
-            JSObjLitSite *st = &fd->objlit_sites[j];
-            if (st->pos >= 0 && st->eligible && st->prop_count > 0)
-                n_live++;
-        }
-        if (n_live > 0 && n_live <= UINT16_MAX) {
-            if (fd->objlit_pretab) {
-                b->objlit_tab = fd->objlit_pretab;
-                fd->objlit_pretab = NULL;
-            } else {
-                b->objlit_tab = js_mallocz(ctx,
-                                           sizeof(JSObjLitTemplate) * n_live);
-            }
-            if (!b->objlit_tab) {
-                js_free(ctx, b);
-                b = NULL;
-                goto fail;
-            }
-            {
-                int t = 0;
-                for (j = 0; j < fd->objlit_count; j++) {
-                    JSObjLitSite *st = &fd->objlit_sites[j];
-                    if (st->pos >= 0 && st->eligible && st->prop_count > 0) {
-                        JSObjLitTemplate *tpl;
-                        assert(st->template_index == (uint16_t)t);
-                        tpl = &b->objlit_tab[t++];
-                        tpl->pc = (uint32_t)st->pos;
-                        tpl->prop_count = st->prop_count;
-                        tpl->atoms = st->atoms;
-                        st->atoms = NULL;
-                    }
-                }
-            }
-            b->objlit_count = (uint16_t)n_live;
-        }
-        for (j = 0; j < fd->objlit_count; j++) {
-            js_free(ctx, fd->objlit_sites[j].def_pos);
-            fd->objlit_sites[j].def_pos = NULL;
-        }
-        js_free(ctx, fd->objlit_pretab);
-        fd->objlit_pretab = NULL;
+    if (!late && js_set_objlits(ctx, fd, b)) {
+        js_free(ctx, b);
+        goto fail;
     }
 
     /* IC site count is serialized; read and transition tables are runtime-only
        and allocated independently on their first fill. */
-    b->ic_count = fd->ic_count;
+    if (!late)
+        b->ic_count = fd->ic_count;
     b->ic_entries = JS_IC_ENTRIES;
 
 #if QJS_REGVM
@@ -98258,50 +98842,13 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 #endif
 
 #if QJS_REGVM
-    if (fd->regvm_compiled) {
-        b->regvm_code = (void *)((uint8_t*)b + regvm_offset);
-        b->regvm_len = fd->regvm_len;
-        b->regvm_reg_count = fd->regvm_reg_count;
-        b->regvm_var_count = fd->regvm_var_count > 255
-            ? 255 : (uint8_t)fd->regvm_var_count;
-        b->regvm_ctl_count = fd->regvm_ctl_count;
-        b->regvm_pic_count = fd->regvm_pic_count;
-        b->regvm_rcc = fd->regvm_rcc;
-        fd->regvm_rcc = NULL;
-        b->regvm_fill = fd->regvm_fill;
-        b->regvm_fill_count = fd->regvm_fill_count;
-        fd->regvm_fill = NULL;
-        fd->regvm_fill_count = 0;
-        b->regvm_compiled = 1;
-        b->regvm_all_threaded = fd->regvm_all_threaded;
-        b->regvm_src_pc = fd->regvm_src_pc;
-        fd->regvm_src_pc = NULL;
-        memcpy(b->regvm_code, fd->regvm_code, fd->regvm_len);
-        js_free(ctx, fd->regvm_code);
-        fd->regvm_code = NULL;
-        fd->regvm_len = 0;
-        {
-            bool rs_argv, rs_args;
-            regvm_scan_arg_flags(ctx->rt->regvm_rop_info, b->regvm_code, b->regvm_len, &rs_argv, &rs_args);
-#if !defined(NDEBUG)
-            /* Cross-check against the stack scan, which can still run here:
-               args_captured must match exactly, and the register scan may be
-               more permissive than the stack scan, never stricter (see below).
-               */
-            {
-                bool ss_argv, ss_args;
-                js_scan_arg_flags_raw(fd->byte_code.buf, fd->byte_code.size,
-                                      &ss_argv, &ss_args);
-                /* The register scan may be more permissive than the stack scan,
-                   because the lowering drops dead argument stores. So if the
-                   stack program is safe the register program must be too. */
-                assert(!ss_argv || rs_argv);
-                assert(rs_args == ss_args);
-            }
-#endif
-            b->args_captured |= rs_args;
-            b->argv_safe = rs_argv;
+    if (late) {
+        if (js_save_late_function(ctx, fd, b)) {
+            js_free(ctx, b);
+            goto fail;
         }
+    } else {
+        js_set_program(ctx, fd, b, (uint8_t *)b + regvm_offset);
     }
 #endif
 
@@ -98334,7 +98881,8 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     js_free(ctx, fd->cpool);
     fd->cpool = NULL;
 
-    b->stack_size = stack_size;
+    if (!late)
+        b->stack_size = stack_size;
 
     /* XXX: source and pc2line info should be packed at the end of the
        JSFunctionBytecode structure, avoiding allocation overhead
@@ -98343,21 +98891,8 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     b->line_num = fd->line_num;
     b->col_num = fd->col_num;
 
-    b->pc2line_buf = js_realloc(ctx, fd->pc2line.buf, fd->pc2line.size);
-    if (!b->pc2line_buf)
-        b->pc2line_buf = fd->pc2line.buf;
-    b->pc2line_len = fd->pc2line.size;
-#if QJS_REGVM && !QJS_AOT_PROFILE
-    /* A register-compiled function's pc2line must be keyed by register offset. The
-       profiling build keeps the stack table and src_pc, which maps a register offset
-       to its stack pc (regvm_line_key). */
-    if (b->regvm_compiled && b->regvm_src_pc)
-        regvm_build_pc2line(ctx, b, b->regvm_src_pc);
-#endif
-#if QJS_REGVM && !QJS_AOT_PROFILE
-    js_free(ctx, b->regvm_src_pc);
-    b->regvm_src_pc = NULL;
-#endif
+    if (!late)
+        js_set_pc2line(ctx, fd, b);
     b->source = fd->source;
     b->source_len = fd->source_len;
 
@@ -98390,7 +98925,8 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     /* The frame kind is derived from the program alone, as the reader derives
        it, so a function runs the same before and after a bytecode round trip
        whichever tier lowered it. */
-    regvm_set_call_desc(ctx->rt->regvm_rop_info, b);
+    if (!late)
+        regvm_set_call_desc(ctx->rt->regvm_rop_info, b);
 #endif
 #if QJS_AOT && !QJS_REGVM_RECORD
     /* Bytecode is final here; bind the generated entry if one exists. The
@@ -98402,7 +98938,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     js_fnbc_gc_update(ctx->rt, b);
 
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_FINAL
-    if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_FINAL))
+    if (!late && check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_FINAL))
         js_dump_function_bytecode(ctx, b);
 #endif
 
@@ -98417,7 +98953,8 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     js_free(ctx, fd->regvm_nip_pop);
     fd->regvm_nip_pop = NULL;
 #endif
-    free_objlit_sites(ctx, fd);
+    if (!late) /* else they are with the waiting function */
+        free_objlit_sites(ctx, fd);
     js_free(ctx, fd);
     return JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b);
  fail:
@@ -98563,6 +99100,14 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
 
     /* Still holding the blob it was never read from (or a failed
        materialization left it attached). */
+#if QJS_REGVM
+    if (b->is_late) {
+        if (b->is_lazy)
+            js_free_late_body(rt, b->late);
+        else
+            js_free_rt(rt, b->late_block);
+    } else
+#endif
     if (b->lazy_src)
         js_lazy_source_free(rt, b->lazy_src);
 
@@ -99565,7 +100110,11 @@ static JSValue JS_EvalFunctionInternal(JSContext *ctx, JSValue fun_obj,
     uint32_t tag;
 
     tag = JS_VALUE_GET_TAG(fun_obj);
+#if QJS_AOT && QJS_REGVM
+    if (unlikely(ctx->rt->aot_facts != NULL || qjs_aot_unit_script != NULL)) {
+#else
     if (unlikely(ctx->rt->aot_facts != NULL)) {
+#endif
         if (tag == JS_TAG_FUNCTION_BYTECODE)
             js_aot_facts_eval_scan(ctx, JS_VALUE_GET_PTR(fun_obj));
         else if (tag == JS_TAG_MODULE && JS_VALUE_GET_TAG(((JSModuleDef *)JS_VALUE_GET_PTR(fun_obj))->func_obj) == JS_TAG_FUNCTION_BYTECODE)
@@ -99706,6 +100255,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fd->regvm_unfused = 1;
 #else
     fd->regvm_unfused = (flags & JS_EVAL_FLAG_AOT_INPUT) != 0;
+    fd->lower_late = !(flags & (JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_AOT_INPUT));
 #endif
 #endif
     fd->func_name = JS_DupAtom(ctx, JS_ATOM__eval_);
@@ -100961,7 +101511,7 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
     uint8_t *rbuf = NULL;
 #endif
 
-    if (b->lazy_src && js_materialize_function_body(b->realm, b))
+    if (b->is_lazy && js_materialize_function_body(b->realm, b))
         return -1;
 
 #if QJS_REGVM
@@ -104510,6 +105060,10 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
     int ret;
 
     assert(b->is_lazy);
+#if QJS_REGVM
+    if (b->is_late)
+        return js_lower_late_function(ctx, b);
+#endif
     assert(src != NULL);
 
     /* JS_ReadFunctionBody fills the constant pool and can trigger a collection,
@@ -107184,7 +107738,7 @@ static JSValue js_function_toString(JSContext *ctx, JSValueConst this_val,
         JSFunctionBytecode *b = p->u.func.function_bytecode;
         /* Source text is in the deferred region too; without this, a function
            that has not run yet would stringify as [native code]. */
-        if (b->is_lazy && js_materialize_function_body(b->realm, b))
+        if (b->is_lazy && !js_is_late(b) && js_materialize_function_body(b->realm, b))
             return JS_EXCEPTION;
         /* `b->source` must be pure ASCII or UTF-8 encoded */
         if (b->source)
