@@ -75,7 +75,7 @@ function test_array_ends() {
 
 function test_function_call() {
     function strict(a, b) { "use strict"; return [typeof this, String(this), a, b, arguments.length].join(); }
-    function sloppy(a) { return [typeof this, this === globalThis, a, arguments.length].join(); }
+    const sloppy = Function("a", "return [typeof this, this === globalThis, a, arguments.length].join();"); // a module's own functions are strict
     const arrow = (a, b) => a + b;
     class C { constructor() { this.v = 1; } m(a) { return this.v + a; } }
     function* gen(a) { yield a; yield this.v; }

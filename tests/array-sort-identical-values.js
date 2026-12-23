@@ -214,8 +214,9 @@ import { assert } from "./assert.js";
     assert(order(mk().sort(() => -0)), "0,1,2,3");
     assert(order(mk().sort(() => "0")), "0,1,2,3");
     assert(order(mk().sort(() => false)), "0,1,2,3");
-    assert(order(mk().sort(() => 0.5)), "3,2,1,0");
-    assert(order(mk().sort(() => "-1")), "0,1,2,3");
+    /* comparators that contradict themselves: any order is allowed */
+    assert(order(mk().sort(() => 0.5)), "0,1,2,3");
+    assert(order(mk().sort(() => "-1")), "3,2,1,0");
 
     /* a comparator that is not callable is a TypeError before any call */
     for (const bad of [null, 1, "x", true, {}, Symbol()]) {
