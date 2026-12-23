@@ -84093,13 +84093,17 @@ QJS_AOT_STUB int qjs_aot_global_warm_b(JSContext *ctx, struct JSFunctionBytecode
 /* A compiled body reads a group's shape from its cells at entry. In a fresh process the cells of a group none of whose reads has run
    are empty, so the body's first access of the group exits, and a function called once (a loop over Math.sqrt and Math.abs) ran the
    rest of its activation in the generic body. The access fills the group's cells for the object it met instead: regvm_pic_fill looks
-   each name up and installs a data property (no getter runs, nothing is made; a shape not yet hashed is hashed in place, which
-   allocates through the runtime only and starts no collection). Filling empty cells moves only aot_pic_epoch, so the running body
+   each name up and installs a data property (no getter runs; a builtin the realm makes at its first read is made with collections
+   held off; a shape not yet hashed is hashed in place, which allocates through the runtime only and starts no collection). Filling empty cells moves only aot_pic_epoch, so the running body
    continues; the next entry validates the cells as usual. */
 QJS_AOT_STUB void qjs_aot_group_fill(JSContext *ctx, JSRegRun *f, struct JSFunctionBytecode *b, JSValue obj, const uint16_t *sites,
                                      const uint32_t *aoffs, int n)
 {
     JSRegPIC **ppic;
+    JSObject *p;
+    JSProperty *pr;
+    JSShapeProperty *prs;
+    JSAtom atom;
     int k;
 
     if (f != NULL)
@@ -84112,7 +84116,21 @@ QJS_AOT_STUB void qjs_aot_group_fill(JSContext *ctx, JSRegRun *f, struct JSFunct
             continue;
         if ((*ppic)[sites[k]].kind != REG_PIC_EMPTY)
             continue;
-        regvm_pic_fill(ctx, b, ppic, obj, (JSAtom)get_u32(b->regvm_code + aoffs[k]), sites[k]);
+        atom = (JSAtom)get_u32(b->regvm_code + aoffs[k]);
+        p = JS_VALUE_GET_OBJ(obj);
+        if (!p->is_exotic && (prs = find_own_property(&pr, p, atom)) != NULL && (prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT &&
+            js_autoinit_get_id(pr) == JS_AUTOINIT_ID_PROP) {
+            /* a builtin the realm makes at its first read (Math.floor): made here, as that read would make it */
+            int r;
+            ctx->rt->aot_gc_hold++;
+            r = JS_AutoInitProperty(ctx, p, atom, pr, prs);
+            ctx->rt->aot_gc_hold--;
+            if (r < 0) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+                return;
+            }
+        }
+        regvm_pic_fill(ctx, b, ppic, obj, atom, sites[k]);
     }
 }
 
