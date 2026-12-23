@@ -54920,14 +54920,33 @@ static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val,
 #if QJS_REGVM
 /* The first run of a generator whose body begins with initial_yield (no parameter defaults or destructuring ran first): the register file
    is filled the way the interpreter's entry fills it, and the frame is left parked after that instruction, exactly as the interpreter's
-   suspension leaves it, without entering the interpreter. 1 when parked; 0 when the body does something first (the caller resumes it). */
-static bool regvm_park_generator_start(JSStackFrame *sf)
+   suspension leaves it, without entering the interpreter. A body that uses `this` first copies it to a local, `load_this r; put_local n, r`;
+   that is done here too, when the copy needs no conversion. 1 when parked; 0 when the body does something first (the caller resumes it). */
+static bool regvm_park_generator_start(JSStackFrame *sf, JSValueConst this_obj)
 {
     JSFunctionBytecode *b = JS_VALUE_GET_OBJ(sf->cur_func)->u.func.function_bytecode;
     JSValue *regs;
-    int ninit, i;
+    const uint8_t *code = b->regvm_code;
+    int ninit, i, this_reg = -1, this_slot = 0;
 
-    if (!b->regvm_compiled || b->regvm_code[0] != ROP_initial_yield)
+    if (!b->regvm_compiled)
+        return false;
+#if !QJS_AOT_PROFILE   /* a profile counts the instructions of the copy */
+    if (code[0] == ROP_load_this && (b->is_strict_mode || JS_IsObject(this_obj))) {
+        this_reg = regvm_ld_u16(code + 1);
+        code += 3;
+        if (code[0] >= ROP_put_local_s0 && code[0] <= ROP_put_local_s3 && regvm_ld_u16(code + 1) == this_reg) {
+            this_slot = code[0] - ROP_put_local_s0;
+            code += 3;
+        } else if (code[0] == ROP_put_local && regvm_ld_u16(code + 3) == this_reg) {
+            this_slot = regvm_ld_u16(code + 1);
+            code += 5;
+        } else {
+            return false;
+        }
+    }
+#endif
+    if (code[0] != ROP_initial_yield)
         return false;
     AOT_PROF_ENTER(b);
     regs = sf->var_buf + b->var_count;
@@ -54941,7 +54960,12 @@ static bool regvm_park_generator_start(JSStackFrame *sf)
             regs[i] = JS_UNDEFINED;
     }
     regs[regvm_frame_regs(b)] = js_int32(0);
-    sf->cur_pc = b->regvm_code + 1;
+    if (this_reg >= 0) {
+        /* a register operand is its byte offset in the file */
+        regs[this_reg / (int)sizeof(JSValue)] = js_dup(this_obj);
+        sf->var_buf[this_slot] = js_dup(this_obj);
+    }
+    sf->cur_pc = (uint8_t *)code + 1;
     sf->cur_sp = regs + regvm_frame_regs(b) + REGVM_HS - 1;
     sf->rv_owns_regs = 1;
     return true;
@@ -54967,7 +54991,7 @@ static JSValue js_call_generator_function(JSContext *ctx, JSValueConst func_obj,
 
     /* execute the function up to 'OP_initial_yield' */
 #if QJS_REGVM
-    if (!regvm_park_generator_start(&s->func_state.frame))
+    if (!regvm_park_generator_start(&s->func_state.frame, this_obj))
 #endif
     {
         func_ret = async_func_resume(ctx, &s->func_state);
