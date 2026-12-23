@@ -988,6 +988,9 @@ struct JSRuntime {
        change does. Slot indexes past JS_AOT_CLAIM_MAXF carry no promise. */
     uint8_t aot_slot_claim[63][JS_AOT_CLAIM_MAXF];
     uint64_t aot_claimed;       /* bit k-1: layout k has at least one promise */
+    /* The final shape of each built layout, held by the unit; NULL for the others. aot_layout_built: one more than the last index in use. */
+    JSShape *aot_layout_final[63];
+    uint32_t aot_layout_built;
     /* Set once the unit's chains are laid out. A chain allocates, which must
        never happen inside a compiled body, so the build runs at the first bind. */
     uint8_t aot_layouts_built;
@@ -3675,6 +3678,12 @@ enum { JS_AOT_EV_ADD = 1, JS_AOT_EV_STORE, JS_AOT_EV_EDIT, JS_AOT_EV_PROTO, JS_A
 static void js_aot_obj_event(JSRuntime *rt, JSObject *p, int ev, JSAtom atom, JSValueConst val);
 static void js_aot_facts_free(JSRuntime *rt);
 static void js_aot_layout_facts_break(JSRuntime *rt, uint32_t layout_id);
+static void js_aot_layouts_check_chain(JSRuntime *rt, JSObject *p, JSAtom atom, bool adding);
+static inline void js_aot_proto_changed(JSRuntime *rt, JSObject *p, JSAtom atom, bool adding)
+{
+    if (unlikely(rt->aot_layout_built != 0))
+        js_aot_layouts_check_chain(rt, p, atom, adding);
+}
 #if QJS_AOT
 static void js_aot_unit_release(JSRuntime *rt);
 #endif
@@ -17386,8 +17395,10 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
        return before this point. An object no shape names as a prototype has no
        dependants: what is cached about its own chain is keyed by its old shape,
        which the edit above retired (shape_free_epoch). */
-    if (p->is_prototype)
+    if (p->is_prototype) {
         ic_watchpoint_bump(ctx->rt);
+        js_aot_proto_changed(ctx->rt, p, JS_ATOM_NULL, false);
+    }
 #endif
     return true;
 }
@@ -19009,9 +19020,10 @@ static JSProperty *add_property(JSContext *ctx,
 #if JS_ENABLE_IC
         /* A property added to a prototype changes folded prototype lookups: invalidate the epoch. A plain writable data property cannot
            intercept a store, so the store epoch stays. */
-        if ((prop_flags & JS_PROP_TMASK) || !(prop_flags & JS_PROP_WRITABLE))
+        if ((prop_flags & JS_PROP_TMASK) || !(prop_flags & JS_PROP_WRITABLE)) {
             ic_watchpoint_bump(ctx->rt);
-        else
+            js_aot_proto_changed(ctx->rt, p, prop, true);
+        } else
             ic_watchpoint_bump_data(ctx->rt);
         ctx->rt->chain_epoch++;
 #endif
@@ -19188,8 +19200,10 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
                 compact_properties(ctx, p);
             }
 #if JS_ENABLE_IC
-            if (unlikely(p->is_prototype))
+            if (unlikely(p->is_prototype)) {
                 ic_watchpoint_bump(ctx->rt);
+                js_aot_proto_changed(ctx->rt, p, JS_ATOM_NULL, false);
+            }
 #endif
             return true;
         }
@@ -20921,6 +20935,50 @@ static void js_aot_layout_break(JSRuntime *rt, uint32_t layout_id)
     AOT_EPOCH_BUMP(rt, 4);
 }
 
+/* Whether adding `atom` to an object of shape `sh` runs a setter, fails or is trapped because of what the prototype chain has under that name. */
+static bool js_aot_chain_intercepts(JSShape *sh, JSAtom atom)
+{
+    JSObject *q;
+
+    for (q = sh->proto; q != NULL; q = q->shape->proto) {
+        JSShapeProperty *prs;
+        if (q->is_exotic && q->class_id != JS_CLASS_ARRAY)
+            return true;
+        prs = find_own_property1(q, atom);
+        if (prs)
+            return (prs->flags & JS_PROP_TMASK) != 0 || !(prs->flags & JS_PROP_WRITABLE);
+    }
+    return false;
+}
+
+/* Compiled code makes the objects of a layout with all their fields in place, which is right only while each field could be added as a plain
+   property. The prototype `p` changed: a layout with `p` in its chain and a field that the chain intercepts now is broken. `atom` is the
+   property that changed, JS_ATOM_NULL for the prototype's own prototype; `adding`: `atom` is about to be added and intercepts. */
+static no_inline void js_aot_layouts_check_chain(JSRuntime *rt, JSObject *p, JSAtom atom, bool adding)
+{
+    uint32_t i;
+    int k;
+
+    for (i = 0; i < rt->aot_layout_built; i++) {
+        JSShape *sh = rt->aot_layout_final[i];
+        JSShapeProperty *prs;
+        JSObject *q;
+
+        if (sh == NULL || ((rt->aot_layout_broken >> i) & 1))
+            continue;
+        for (q = sh->proto; q != NULL && q != p; q = q->shape->proto)
+            continue;
+        if (q == NULL)
+            continue;
+        for (k = 0, prs = get_shape_prop(sh); k < sh->prop_count; k++, prs++) {
+            if ((atom == JS_ATOM_NULL || prs->atom == atom) && (adding || js_aot_chain_intercepts(sh, prs->atom))) {
+                js_aot_layout_break(rt, i + 1);
+                break;
+            }
+        }
+    }
+}
+
 static inline void js_aot_layout_leave(JSRuntime *rt, JSShape *old_sh)
 {
     /* At most 63 layouts are ever emitted, which the bind path asserts, so an id
@@ -22421,8 +22479,10 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
 #if JS_ENABLE_IC
         /* Any writable bit counts: `{writable: true}` alone turns an accessor into a data property. */
         if (unlikely(p->is_prototype) &&
-            (flags & (JS_PROP_HAS_GET | JS_PROP_HAS_SET | JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE)))
+            (flags & (JS_PROP_HAS_GET | JS_PROP_HAS_SET | JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE))) {
             ic_watchpoint_bump(ctx->rt);
+            js_aot_proto_changed(ctx->rt, p, prop, false);
+        }
 #endif
         return true;
     }
@@ -81172,6 +81232,11 @@ QJS_AOT_STUB void *qjs_aot_layout_dup(void *sh)
 
 QJS_AOT_STUB void qjs_aot_layout_free(JSRuntime *rt, void *sh)
 {
+    uint32_t i;
+
+    for (i = 0; sh != NULL && i < rt->aot_layout_built; i++)
+        if (rt->aot_layout_final[i] == sh)
+            rt->aot_layout_final[i] = NULL;
     if (sh != NULL)
         js_free_shape(rt, (JSShape *)sh);
 }
@@ -81441,6 +81506,15 @@ QJS_AOT_STUB uint32_t qjs_aot_layout_build(JSContext *ctx, JSValue proto_val,
     if (JS_REF_COUNT(final_sh) > 2 &&
         js_aot_layout_held_by_prototype(ctx->rt, final_sh))
         js_aot_layout_break(ctx->rt, layout_id);
+    ctx->rt->aot_layout_final[layout_id - 1] = final_sh;
+    if (ctx->rt->aot_layout_built < layout_id)
+        ctx->rt->aot_layout_built = layout_id;
+    for (i = 0; i < n; i++) {
+        if (js_aot_chain_intercepts(final_sh, atoms[i])) {
+            js_aot_layout_break(ctx->rt, layout_id);
+            break;
+        }
+    }
     JS_FreeValue(ctx, obj);
     return stored;
 fail:
