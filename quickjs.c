@@ -19201,6 +19201,9 @@ static int expand_fast_array(JSContext *ctx, JSObject *p, uint32_t new_len)
         return -1;
     }
     new_size = max_uint32(new_len, new_size);
+    /* the first elements of an array that grows one at a time share one allocation */
+    if (new_size < 4)
+        new_size = 4;
     /* An array whose length is already larger is being filled up to it: it grows fourfold, never past that length. */
     if (p->class_id == JS_CLASS_ARRAY && JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT) {
         uint32_t len = JS_VALUE_GET_INT(p->prop[0].u.value);
