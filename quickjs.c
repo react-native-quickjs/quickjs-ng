@@ -5570,7 +5570,8 @@ typedef struct YChunk { uint8_t *bump; uint32_t live; uint8_t ymode; uint8_t rec
 static uint32_t y_region_next; /* at the chunk start; cells from +64 */
 typedef struct YCls { uint8_t *bump, *end; uint64_t hdrw; uint32_t stride, ready; uint8_t *run0; YChunk *cur; YChunk **rec; uint32_t rec_n, rec_cap; } YCls;
 _Static_assert(sizeof(YCls) == 64, "YCls size matches the prelude");
-/* size classes: 0..4 plain objects of that many inline fields, 5..12 young arrays (4 + count), 16..19 compiled class instances of 5..8 fields (11 + room) */
+/* size classes: 0..4 plain objects of that many inline fields, 5..12 young arrays (4 + count), 16..19 compiled class instances of 5..8 fields (11 + room),
+   20..23 match results with room for 2, 4, 6 and 8 captures */
 #define Y_NCLS 24
 YCls qjs_ycls[Y_NCLS];
 __attribute__((constructor)) static void y_cls_init(void) { int b; for (b = 0; b < Y_NCLS; b++) qjs_ycls[b].bump = (uint8_t *)1; }
@@ -12195,29 +12196,26 @@ exception:
 
 #if QJS_REGVM && !QJS_PACKED_ARRAYS
 #define JS_YARR_MAX 8
-static uint8_t js_young_arr_bsi[JS_YARR_MAX + 1];
-/* A nursery array of `count` elements (1..JS_YARR_MAX): the object, its length property and its elements in one cell, the elements and the
-   shape uncounted, the cell on no list. Any access that is not the interpreter's own young-aware read or in-bounds store goes through
-   JS_ARR_VALS and promotes it. JS_UNINITIALIZED when the nursery declines. */
-static JSValue js_new_young_array(JSContext *ctx, const JSValue *src, int count)
+/* The empty nursery cell of an array: the object, `props` properties (the first is its length) and room for `room` elements, uncounted, on no list.
+   `cls` is the size class, whose block size `*pbsi` remembers. NULL when the nursery declines. */
+static inline JSObject *js_young_array_cell(JSContext *ctx, unsigned cls, uint8_t *pbsi, JSShape *sh, int props, int room, int count)
 {
-    YCls *yk = &qjs_ycls[4 + count];
+    YCls *yk = &qjs_ycls[cls];
     JSObject *p;
-    JSValue *vals;
     uint8_t *c_;
 
     if (unlikely((uintptr_t)yk->bump + yk->stride > (uintptr_t)yk->end)) {
-        unsigned bsi = js_young_arr_bsi[count];
+        unsigned bsi = *pbsi;
         if (!bsi) {
-            size_t total = ((sizeof(JSObject) + sizeof(JSProperty) + (size_t)count * sizeof(JSValue) + JS_ARENA_ALIGN - 1) &
+            size_t total = ((sizeof(JSObject) + props * sizeof(JSProperty) + (size_t)room * sizeof(JSValue) + JS_ARENA_ALIGN - 1) &
                             ~(size_t)(JS_ARENA_ALIGN - 1)) + sizeof(JSMallocBlockHeader);
             int idx = arena_get_size_index(total);
             if (idx >= JS_ARENA_BLOCK_SIZE_COUNT)
-                return JS_MKVAL(JS_TAG_UNINITIALIZED, 0);
-            bsi = js_young_arr_bsi[count] = (uint8_t)(idx + 1);
+                return NULL;
+            bsi = *pbsi = (uint8_t)(idx + 1);
         }
-        if (!qjs_y_refill(ctx, 4 + count, bsi - 1, JS_PLAIN_GCBYTE()))
-            return JS_MKVAL(JS_TAG_UNINITIALIZED, 0);
+        if (!qjs_y_refill(ctx, cls, bsi - 1, JS_PLAIN_GCBYTE()))
+            return NULL;
     }
     c_ = yk->bump;
     p = (JSObject *)(c_ + 8);
@@ -12228,20 +12226,53 @@ static JSValue js_new_young_array(JSContext *ctx, const JSValue *src, int count)
     p->extensible = true;
     p->is_exotic = 1;
     p->fast_array = 1;
-    p->prop_inline_cap = 1;
+    p->prop_inline_cap = props;
     p->class_id = JS_CLASS_ARRAY;
     p->values_inline = 1;
     p->arr_kind = 0x80;
     *(uint16_t *)((uint8_t *)p + 22) = (uint16_t)(qjs_y_ep48 >> 48);
-    p->shape = ctx->array_shape;
+    p->shape = sh;
     p->prop = (JSProperty *)(p + 1);
-    vals = (JSValue *)((JSProperty *)(p + 1) + 1);
-    p->u.array.u.values = vals;
-    p->u.array.u1.size = count;
+    p->u.array.u.values = (JSValue *)(p->prop + props);
+    p->u.array.u1.size = room;
     p->u.array.count = count;
     p->u.array.hole_count = 0;
     p->prop[0].u.value = js_int32(count);
-    memcpy(vals, src, (size_t)count * sizeof(JSValue));
+    return p;
+}
+
+static uint8_t js_young_arr_bsi[JS_YARR_MAX + 1];
+/* A nursery array of `count` elements (1..JS_YARR_MAX), the elements and the shape uncounted. Any access that is not the interpreter's own
+   young-aware read or in-bounds store goes through JS_ARR_VALS and promotes it. JS_UNINITIALIZED when the nursery declines. */
+static JSValue js_new_young_array(JSContext *ctx, const JSValue *src, int count)
+{
+    JSObject *p = js_young_array_cell(ctx, 4 + count, &js_young_arr_bsi[count], ctx->array_shape, 1, count, count);
+
+    if (!p)
+        return JS_MKVAL(JS_TAG_UNINITIALIZED, 0);
+    memcpy(p->u.array.u.values, src, (size_t)count * sizeof(JSValue));
+    return JS_MKPTR(JS_TAG_OBJECT, p);
+}
+
+/* The result of a match with up to JS_YARR_MAX captures, most often read once and dropped, as a nursery cell. It takes the references to `input` and
+   to the captures `vals`: the cell counts none of its values, so they are released, and a collection that reaches the cell keeps them
+   alive. JS_UNINITIALIZED, with nothing taken, when the nursery declines. */
+static JSValue js_new_young_match(JSContext *ctx, JSValue *vals, int count, int index, JSValue input)
+{
+    static uint8_t bsi[(JS_YARR_MAX + 1) / 2];
+    int k = (count - 1) / 2, i;
+    JSObject *p = js_young_array_cell(ctx, 20 + k, &bsi[k], ctx->regexp_result_shape, 4, 2 * k + 2, count);
+
+    if (!p)
+        return JS_MKVAL(JS_TAG_UNINITIALIZED, 0);
+    p->prop[1].u.value = js_int32(index);
+    p->prop[2].u.value = input;
+    p->prop[3].u.value = JS_UNDEFINED;
+    for (i = 0; i < count; i++)
+        p->u.array.u.values[i] = vals[i];
+    for (i = 0; i < count; i++)
+        JS_FreeValue(ctx, vals[i]);
+    JS_FreeValue(ctx, input);
     return JS_MKPTR(JS_TAG_OBJECT, p);
 }
 #endif
@@ -120204,6 +120235,33 @@ static JSValue js_regexp_exec_body(JSContext *ctx, JSValueConst this_val,
             }
         }
         index = (capture[0] - str_buf) >> shift;
+#if QJS_REGVM && !QJS_PACKED_ARRAYS
+        if (!group_name_ptr && !(re_flags & LRE_FLAG_INDICES) && capture_count <= JS_YARR_MAX && JS_RELAXED_LOAD(y_interp_on) && y_mine(ctx) &&
+            ctx->regexp_result_shape->prop_size <= 4) {
+            JSValue vals[JS_YARR_MAX];
+
+            for (i = 0; i < capture_count; i++) {
+                uint8_t **match = &capture[2 * i];
+                vals[i] = JS_UNDEFINED;
+                if (match[0] && match[1]) {
+                    vals[i] = js_sub_string(ctx, str, (match[0] - str_buf) >> shift, (match[1] - str_buf) >> shift);
+                    if (JS_IsException(vals[i])) {
+                        while (i-- > 0)
+                            JS_FreeValue(ctx, vals[i]);
+                        goto fail;
+                    }
+                }
+            }
+            ret = js_new_young_match(ctx, vals, capture_count, index, str_val);
+            if (JS_VALUE_GET_TAG(ret) != JS_TAG_UNINITIALIZED) {
+                str_val = JS_UNDEFINED;
+                goto fail; /* releases what is left */
+            }
+            ret = JS_EXCEPTION;
+            for (i = 0; i < capture_count; i++)
+                JS_FreeValue(ctx, vals[i]);
+        }
+#endif
         props[0].u.value = js_int32(capture_count); // length
         props[1].u.value = js_int32(index);         // index
         props[2].u.value = str_val;                 // input
