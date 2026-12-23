@@ -75930,12 +75930,31 @@ static void aot_hash_u64(uint64_t *h0, uint64_t *h1, uint64_t v)
     aot_hash_bytes(h0, h1, &v, 8);
 }
 
-static void aot_hash_str(uint64_t *h0, uint64_t *h1, const char *s)
+/* The name an atom operand stands for: its kind, its length and every character, so that two programs whose constants differ
+   anywhere, after a NUL or far into a long string, have different digests. */
+static void aot_hash_atom(uint64_t *h0, uint64_t *h1, JSRuntime *rt, JSAtom atom)
 {
-    uint64_t n = s ? (uint64_t)strlen(s) : 0;
-    aot_hash_u64(h0, h1, n);
-    if (s)
-        aot_hash_bytes(h0, h1, s, (size_t)n);
+    const JSAtomStruct *p;
+    uint32_t i;
+
+    if (__JS_AtomIsTaggedInt(atom)) {
+        aot_hash_u32(h0, h1, 0xffffffffu);
+        aot_hash_u32(h0, h1, __JS_AtomToUInt32(atom));
+        return;
+    }
+    if (rt == NULL || atom == JS_ATOM_NULL || atom >= rt->atom_size || atom_is_free(rt->atom_array[atom])) {
+        aot_hash_u32(h0, h1, 0xfffffffeu);
+        return;
+    }
+    p = rt->atom_array[atom];
+    aot_hash_u32(h0, h1, (uint32_t)p->atom_type);
+    aot_hash_u32(h0, h1, (uint32_t)p->len);
+    if (p->is_wide_char) {
+        for (i = 0; i < p->len; i++)
+            aot_hash_u32(h0, h1, str16((JSString *)p)[i]);
+    } else {
+        aot_hash_bytes(h0, h1, str8((JSString *)p), p->len);
+    }
 }
 
 /* The opcode a quickened instruction was rewritten from. The threaded
@@ -75961,7 +75980,6 @@ static void aot_digest_code(uint64_t *h0, uint64_t *h1, JSFunctionBytecode *b)
     const uint8_t *code = b->regvm_code;
     int len = b->regvm_len, p = 0;
     JSRuntime *rt = b->realm ? b->realm->rt : NULL;
-    char buf[256];
 
     while (p < len) {
         int op = code[p];
@@ -76006,11 +76024,7 @@ static void aot_digest_code(uint64_t *h0, uint64_t *h1, JSFunctionBytecode *b)
             } else if (fmt[m] == 'a' ||
                        ((op == ROP_load_const || op == ROP_binary_cpool) &&
                         fmt[m] == 'c' && kind == REG_CONST_ATOM)) {
-                if (rt)
-                    JS_AtomGetStrRT(rt, buf, sizeof(buf), (JSAtom)v);
-                else
-                    buf[0] = '\0';
-                aot_hash_str(h0, h1, buf);
+                aot_hash_atom(h0, h1, rt, (JSAtom)v);
             } else {
                 aot_hash_u32(h0, h1, (uint32_t)v);
                 if (fmt[m] == 'b')
