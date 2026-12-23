@@ -3873,6 +3873,119 @@ static bool lre_op_target(const uint8_t *code, size_t pos, int *ptarget)
     }
 }
 
+#define LRE_UNIT_SETS_MAX 8
+#define LRE_UNIT_STATES 64
+
+/* The bytecode is run on every text at once: `cur` holds the places in it that can be reached before unit k. Assertions are taken to
+   hold and both ways of a branch are followed, so a set can be too large but never too small. */
+int lre_unit_sets(const uint8_t *bc_buf, uint32_t entry, uint8_t tab[256])
+{
+    const uint8_t *code = bc_buf + RE_HEADER_LEN;
+    size_t code_len = get_u32(bc_buf + RE_HEADER_BYTECODE_LEN), len;
+    uint32_t cur[LRE_UNIT_STATES], next[LRE_UNIT_STATES], work[LRE_UNIT_STATES * 2];
+    uint8_t seen[LRE_ANALYZE_MAX_CODE / 8 + 1], set[256], canon[256];
+    int ncur = 1, nnext, nwork, k, i, c, target;
+    bool have_canon = false;
+
+    memset(tab, 0, 256);
+    if (code_len > LRE_ANALYZE_MAX_CODE || (lre_get_flags(bc_buf) & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)))
+        return 0;
+    cur[0] = entry;
+    for (k = 0; k < LRE_UNIT_SETS_MAX; k++) {
+        memset(seen, 0, sizeof(seen));
+        memset(set, 0, sizeof(set));
+        memcpy(work, cur, ncur * sizeof(cur[0]));
+        nwork = ncur;
+        nnext = 0;
+        while (nwork > 0) {
+            uint32_t pos = work[--nwork], lo, hi;
+            uint8_t op;
+            bool fold = false;
+
+            if (pos >= code_len || !re_checked_op_len(code + pos, code_len - pos, &len))
+                return k;
+            if (seen[pos >> 3] & (1 << (pos & 7)))
+                continue;
+            seen[pos >> 3] |= 1 << (pos & 7);
+            if (nwork + 2 > (int)countof(work) || nnext >= LRE_UNIT_STATES)
+                return k;
+            op = code[pos];
+            switch (op) {
+            case REOP_save_start: case REOP_save_end: case REOP_save_reset: case REOP_set_i32: case REOP_set_char_pos:
+            case REOP_check_advance: case REOP_line_start: case REOP_line_start_m: case REOP_line_end: case REOP_line_end_m:
+            case REOP_word_boundary: case REOP_word_boundary_i: case REOP_not_word_boundary: case REOP_not_word_boundary_i:
+                work[nwork++] = pos + len;
+                continue;
+            case REOP_split_goto_first: case REOP_split_next_first: case REOP_loop: case REOP_loop_split_goto_first:
+            case REOP_loop_split_next_first: case REOP_loop_check_adv_split_goto_first: case REOP_loop_check_adv_split_next_first:
+                work[nwork++] = pos + len;
+                /* fallthrough */
+            case REOP_goto: case REOP_lookahead: case REOP_negative_lookahead:   /* the body of a lookahead is passed over */
+                if (!lre_op_target(code, pos, &target) || target < 0)
+                    return k;
+                work[nwork++] = target;
+                continue;
+            case REOP_char_i: case REOP_char32_i: case REOP_range_i: case REOP_range32_i:
+                fold = true;
+                if (!have_canon) {
+                    for (c = 0; c < 256; c++) {
+                        uint32_t cc = lre_canonicalize(c, false);
+                        canon[c] = cc > 0xff ? 0 : cc;
+                        if (cc > 0xff)   /* such a character is in every folded set */
+                            tab[c] = 0xff;
+                    }
+                    have_canon = true;
+                }
+                break;
+            case REOP_char: case REOP_char32: case REOP_range: case REOP_range32: case REOP_dot: case REOP_any:
+            case REOP_space: case REOP_not_space:
+                break;
+            default:   /* the end of a match, a reference to a group, a step back */
+                return k;
+            }
+            next[nnext++] = pos + len;
+            switch (op) {
+            case REOP_dot: case REOP_any: case REOP_space: case REOP_not_space:
+                for (c = 0; c < 256; c++)
+                    set[c] |= op == REOP_any || (op == REOP_dot && !is_line_terminator(c)) ||
+                              (op == REOP_space && lre_is_space_byte(c)) || (op == REOP_not_space && !lre_is_space_byte(c));
+                break;
+            default: {
+                bool wide = op == REOP_char32 || op == REOP_char32_i || op == REOP_range32 || op == REOP_range32_i;
+                bool range = op == REOP_range || op == REOP_range_i || op == REOP_range32 || op == REOP_range32_i;
+                int n = range ? get_u16(code + pos + 1) : 1;
+                const uint8_t *p = code + pos + (range ? 3 : 1);
+
+                for (i = 0; i < n; i++) {
+                    lo = wide ? get_u32(p) : get_u16(p);
+                    p += wide ? 4 : 2;
+                    hi = lo;
+                    if (range) {
+                        hi = wide ? get_u32(p) : get_u16(p);
+                        p += wide ? 4 : 2;
+                    }
+                    if (fold) {
+                        for (c = 0; c < 256; c++)
+                            set[c] |= canon[c] >= lo && canon[c] <= hi;
+                    } else {
+                        for (c = lo; c <= (int)min_uint32(hi, 0xff) && lo <= 0xff; c++)
+                            set[c] = 1;
+                    }
+                }
+                break;
+            }
+            }
+        }
+        if (nnext == 0)
+            return k;
+        for (c = 0; c < 256; c++)
+            tab[c] |= set[c] << k;
+        memcpy(cur, next, nnext * sizeof(next[0]));
+        ncur = nnext;
+    }
+    return k;
+}
+
 int lre_analyze2(const uint8_t *bc_buf, size_t bc_buf_len, LRERequired *out)
 {
     int32_t cover[LRE_ANALYZE_MAX_CODE + 2];

@@ -155,6 +155,9 @@ typedef struct LRERequired {
 } LRERequired;
 /* Analyse compiled bytecode. Returns 1 if anything was found, else 0. */
 int lre_analyze2(const uint8_t *bc_buf, size_t bc_buf_len, LRERequired *out);
+/* The 8-bit characters each of the first units of a match can be: bit k of tab[c] is set when unit k can be c. Returns the number of units
+   that every match has and that are known, 0 to 8. `entry` is the offset of the anchored entry; not for Unicode mode. */
+int lre_unit_sets(const uint8_t *bc_buf, uint32_t entry, uint8_t tab[256]);
 
 int lre_parse_escape(const uint8_t **pp, int allow_utf16);
 /* lre_is_space() is provided as an inline in libunicode.h */

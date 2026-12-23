@@ -1563,6 +1563,9 @@ typedef struct JSReReq {
     bool lit8_ok;          /* every unit of r.lit fits in 8 bits */
     uint8_t lit8[LRE_REQ_MAX];
     const LreAotEntry *aot; /* the matcher this program carries for the bytecode, or NULL */
+    bool sets_done;        /* unit_sets and nsets are computed */
+    uint8_t nsets;         /* lre_unit_sets' answer */
+    uint8_t *unit_sets;    /* its table of 256, or NULL */
 } JSReReq;
 
 struct JSContext {
@@ -7266,8 +7269,10 @@ void JS_FreeContext(JSContext *ctx)
         JS_FreeValue(ctx, ctx->re_species);
     if (ctx->re_req) {
         for (i = 0; i < JS_RE_REQ_SLOTS; i++)
-            if (ctx->re_req[i].bc)
+            if (ctx->re_req[i].bc) {
                 JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, ctx->re_req[i].bc));
+                js_free_rt(ctx->rt, ctx->re_req[i].unit_sets);
+            }
         js_free_rt(ctx->rt, ctx->re_req);
     }
     for (i = 0; i < (int)countof(ctx->closure_shape); i++)
@@ -116285,12 +116290,57 @@ static int js_regexp_first_set_scan8(JSContext *ctx, const uint8_t *bitmap,
     return len;
 }
 
+/* The sets of characters of the first units of a match (see lre_unit_sets), computed on first use. False when there are fewer than two. */
+static bool js_regexp_unit_sets(JSContext *ctx, JSReReq *e, const uint8_t *re_bytecode, uint32_t entry)
+{
+    if (!e->sets_done) {
+        uint8_t tab[256];
+
+        e->sets_done = true;
+        e->nsets = lre_unit_sets(re_bytecode, entry, tab);
+        if (e->nsets >= 2) {
+            e->unit_sets = js_malloc_rt(ctx->rt, sizeof(tab));
+            if (e->unit_sets)
+                memcpy(e->unit_sets, tab, sizeof(tab));
+        }
+    }
+    return e->unit_sets != NULL;
+}
+
+/* Matches on an 8-bit string from `from` on, entering the matcher only where each of the next nsets characters is in the set of its place.
+   Bit k of `st` says that the last k + 1 characters are in the sets of the places 0 to k. */
+static int js_regexp_match_unit_sets(JSContext *ctx, uint8_t **capture, const JSReReq *e, const uint8_t *re_bytecode,
+                                     uint32_t entry, const uint8_t *s, int from, int len)
+{
+    const uint8_t *tab = e->unit_sets;
+    const LreAotEntry *aot = e->aot;
+    int n = e->nsets, i = from, end, ret, attempts = 0;
+    uint32_t st = 0, top = 1u << (n - 1);
+
+    while (i < len) {
+        end = i + min_int(len - i, JS_REGEXP_SCAN_CHUNK_SIZE);
+        for (; i < end; i++) {
+            st = (st * 2 + 1) & tab[s[i]];
+            if (unlikely(st & top)) {
+                ret = lre_exec_at_ex(aot, capture, re_bytecode, entry, s, i - n + 1, len, 0, ctx);
+                if (ret != 0)
+                    return ret;
+                if ((++attempts & 1023) == 0 && lre_check_timeout(ctx))
+                    return LRE_RET_TIMEOUT;
+            }
+        }
+        if (i < len && lre_check_timeout(ctx))
+            return LRE_RET_TIMEOUT;
+    }
+    return 0;
+}
+
 /* Match a pattern with a known mandatory first-character set: scan the input
    for a character in the set (a cheap 256-bit bitmap test, SIMD-accelerated
    for 8-bit strings), then run the interpreter anchored there. Handles
    patterns like \d+, \w+, [class]... that have no literal prefix. */
 static int js_regexp_match_first_set(JSContext *ctx, uint8_t **capture,
-                                     const LreAotEntry *aot,
+                                     const LreAotEntry *aot, JSReReq *e,
                                      const uint8_t *re_bytecode,
                                      const uint8_t *fs, JSString *str,
                                      int start_index)
@@ -116317,6 +116367,10 @@ static int js_regexp_match_first_set(JSContext *ctx, uint8_t **capture,
             candidate++;
             if ((++attempts & 1023) == 0 && lre_check_timeout(ctx))
                 return LRE_RET_TIMEOUT;
+            /* the first character is a common one here: look at the next ones too before the matcher is called */
+            if (attempts == 8 && candidate - start_index < 8 * 24 && e != NULL &&
+                js_regexp_unit_sets(ctx, e, re_bytecode, entry))
+                return js_regexp_match_unit_sets(ctx, capture, e, re_bytecode, entry, s, candidate, len);
         }
         return 0;
     }
@@ -116371,7 +116425,7 @@ js_regexp_exec_data_init(JSRegExpExecData *d, JSRegExp *re, int capture_count)
 /* The analysis of 're' (see lre_analyze2), kept per context by bytecode
    string. Never NULL once the table exists; r.len == 0 and !r.anchored mean
    there is nothing to use. */
-static const JSReReq *js_regexp_req(JSContext *ctx, JSRegExp *re)
+static JSReReq *js_regexp_req(JSContext *ctx, JSRegExp *re)
 {
     JSReReq *e;
     int w;
@@ -116389,8 +116443,10 @@ static const JSReReq *js_regexp_req(JSContext *ctx, JSRegExp *re)
             return &e[w];
     /* The new entry goes first and the oldest of the set leaves: patterns used in turn whose addresses share a set
        keep their analysis. */
-    if (e[JS_RE_REQ_WAYS - 1].bc)
+    if (e[JS_RE_REQ_WAYS - 1].bc) {
         JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, e[JS_RE_REQ_WAYS - 1].bc));
+        js_free(ctx, e[JS_RE_REQ_WAYS - 1].unit_sets);
+    }
     memmove(e + 1, e, sizeof(*e) * (JS_RE_REQ_WAYS - 1));
     memset(e, 0, sizeof(*e));
     e->bc = bc;
@@ -116600,6 +116656,7 @@ js_regexp_match_raw(JSContext *ctx, uint8_t **capture, const JSRegExpExecData *d
                     JSRegExp *re, JSString *str, int start_index)
 {
     const LreAotEntry *e_aot = NULL;
+    JSReReq *e_req = NULL;
 
     switch (d->strategy) {
     case JS_REGEXP_MATCH_ATOM:
@@ -116614,15 +116671,17 @@ js_regexp_match_raw(JSContext *ctx, uint8_t **capture, const JSRegExpExecData *d
         }
     case JS_REGEXP_MATCH_FIRST_SET:
         {
-            const JSReReq *e = js_regexp_req(ctx, re);
-            int rc = js_regexp_match_bounded(ctx, capture, d, e, str, start_index);
+            JSReReq *e = js_regexp_req(ctx, re);
+            int rc;
+            e_req = e;
+            rc = js_regexp_match_bounded(ctx, capture, d, e, str, start_index);
             e_aot = e ? e->aot : NULL;
             if (rc != JS_REGEXP_NOT_BOUNDED)
                 return rc;
             if (!js_regexp_req_start(e, str, &start_index))
                 return 0;
         }
-        return js_regexp_match_first_set(ctx, capture, e_aot, d->bytecode,
+        return js_regexp_match_first_set(ctx, capture, e_aot, e_req, d->bytecode,
                                          d->metadata, str, start_index);
     case JS_REGEXP_MATCH_GENERIC:
     default:
