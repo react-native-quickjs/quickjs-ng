@@ -13500,7 +13500,10 @@ static bool js_drc_value_is_large(JSValue v)
     case JS_TAG_STRING:
         {
             JSString *p = JS_VALUE_GET_STRING(v);
-            return (uint32_t)(p->len << p->is_wide_char) >= JS_DRC_LARGE_VALUE_MIN;
+            if ((uint32_t)(p->len << p->is_wide_char) < JS_DRC_LARGE_VALUE_MIN)
+                return false;
+            /* a slice is a header and a reference to its parent: it retains the characters only when it alone owns the parent */
+            return p->kind != JS_STRING_KIND_SLICE || JS_REF_COUNT(((JSStringSlice *)&p[1])->parent) == 1;
         }
     case JS_TAG_STRING_ROPE:
         {
