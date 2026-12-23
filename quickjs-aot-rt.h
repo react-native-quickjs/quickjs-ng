@@ -204,6 +204,9 @@ typedef struct JSAotGenLayout {
     /* Parking a coroutine at a yield, and taking the resume value, in compiled code: the control depth and the resume marker of the
        activation, and the resting state of its JSStackFrame. */
     uint32_t off_regrun_nctl, off_regrun_resume_marker;
+    /* A for-of over an array, stepped in compiled code: the activation's control records and the kind of a loop's (JSRegCtl, whose first
+       member is the next index). */
+    uint32_t off_regrun_ctl, sizeof_regctl, off_regctl_kind, regctl_iter;
     uint32_t off_sf_cur_pc, off_sf_cur_sp, off_sf_rv_owns_regs;
     uint32_t off_rt_regvm_cur, off_rt_stack_limit, off_rt_fl_top;
     /* Parking a plain object inline (the side array of parked objects, see JSRuntime.zpark), the state it reads and the

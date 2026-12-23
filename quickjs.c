@@ -76463,6 +76463,11 @@ void js_aot_gen_layout(JSAotGenLayout *out)
     out->off_fnbc_realm = (uint32_t)offsetof(JSFunctionBytecode, realm);
     out->off_regrun_nctl = (uint32_t)offsetof(JSRegRun, nctl);
     out->off_regrun_resume_marker = (uint32_t)offsetof(JSRegRun, resume_marker);
+    out->off_regrun_ctl = (uint32_t)offsetof(JSRegRun, ctl);
+    out->sizeof_regctl = (uint32_t)sizeof(JSRegCtl);
+    out->off_regctl_kind = (uint32_t)offsetof(JSRegCtl, kind);
+    out->regctl_iter = REG_CTL_ITER;
+    _Static_assert(offsetof(JSRegCtl, pc) == 0, "compiled code finds the index of a loop first in its record");
     out->off_sf_cur_pc = (uint32_t)offsetof(JSStackFrame, cur_pc);
     out->off_sf_cur_sp = (uint32_t)offsetof(JSStackFrame, cur_sp);
     out->off_sf_rv_owns_regs = (uint32_t)offsetof(JSStackFrame, rv_owns_regs);
