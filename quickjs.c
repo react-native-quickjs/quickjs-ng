@@ -74781,6 +74781,8 @@ typedef struct JSRegScanStats {
 } JSRegScanStats;
 
 static JSRegScanStats js_regvm_stats;
+/* The numbers about ownership and pressure take walks of their own, which only a tool that resets the statistics first asks for. */
+static int js_regvm_stats_detail;
 
 /* Caps for the compiler-side analysis, so a pathological function cannot
    allocate without bound. A function over them is refused. */
@@ -91729,6 +91731,7 @@ typedef struct JSRegSimLog {
     int32_t *val;    /* pops then results of each record */
     uint8_t *def;    /* parallel to val: a result's pdef */
     int n_val, cap_val;
+    int moves;       /* a step has a split or a home copy */
 } JSRegSimLog;
 
 static void regvm_simlog_free(JSContext *ctx, JSRegSimLog *log)
@@ -91774,6 +91777,8 @@ static void regvm_simlog_add(JSContext *ctx, JSRegSimLog *log, int pos,
     }
     r = &log->rec[log->n_rec];
     r->ev = *ev;
+    if (ev->split_v >= 0 || ev->copy_v >= 0)
+        log->moves = 1;
     r->off = log->n_val;
     for (i = 0; i < ev->np; i++) {
         log->val[log->n_val] = ev->pop[i];
@@ -95436,7 +95441,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         if (iter == REGVM_MAX_ITERS)
             REGVM_DEFER("the liveness dataflow did not settle");
 
-        for (b = 0; b < n_blocks; b++) {
+        for (b = 0; js_regvm_stats_detail && b < n_blocks; b++) {
             long long pc = 0, po = 0;
             if (in_depth[b] < 0)
                 continue;
@@ -95463,23 +95468,14 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
     if (n_values > 0 && words > 0) {
         int cls, pass;
         val_owner = lower_malloc(ctx, n_values);
-        consumed = lower_malloc(ctx, (size_t)n_values * sizeof(int));
-        owned_bits = lower_malloc(ctx, (size_t)words * sizeof(uint64_t));
-        exit_live = lower_malloc(ctx, (size_t)words * sizeof(uint64_t));
         used_any = lower_malloc(ctx, (size_t)words * sizeof(uint64_t));
-        edge_rel = lower_malloc(ctx, (size_t)words * sizeof(uint64_t));
         phi_hint = lower_malloc(ctx, (size_t)n_values * sizeof(int));
-        if (!val_owner || !consumed || !owned_bits || !exit_live || !used_any ||
-            !edge_rel || !phi_hint)
+        if (!val_owner || !used_any || !phi_hint)
             goto done;
         memset(phi_hint, 0xff, (size_t)n_values * sizeof(int));
         for (i = 0; i < n_values; i++)
             val_owner[i] = REG_VALUE_OWNED;
-        memset(consumed, 0, (size_t)n_values * sizeof(int));
-        memset(owned_bits, 0, (size_t)words * sizeof(uint64_t));
-        memset(exit_live, 0, (size_t)words * sizeof(uint64_t));
         memset(used_any, 0, (size_t)words * sizeof(uint64_t));
-        memset(edge_rel, 0, (size_t)words * sizeof(uint64_t));
 
         for (b = 0; b < n_blocks; b++) {
             int np, ns;
@@ -95504,7 +95500,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
             /* Split and home-copy ids inherit their source's reference class,
                resolved in the phi fixed point since a source may itself be a
                phi. */
-            for (b = 0; b < n_blocks; b++) {
+            for (b = 0; (slog.moves || !slog.ok) && b < n_blocks; b++) {
                 int d2;
                 if (in_depth[b] < 0)
                     continue;
@@ -95648,104 +95644,119 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
             }
         }
 
-        /* A borrowed input feeding an owned phi is duplicated on its edge. */
-        for (b = 0; b < n_blocks; b++) {
-            int depth = in_depth[b], off;
-            if (depth < 0)
-                continue;
-            off = ent_off[b];
-            for (i = 0; i < depth; i++) {
-                if (!ent_phi[off + i] ||
-                    val_owner[ent[off + i]] != REG_VALUE_OWNED)
-                    continue;
-                for (k = pred_off[b]; k < pred_off[b + 1]; k++) {
-                    int p = pred[k];
-                    if (out_depth[p] > i &&
-                        val_owner[out[out_off[p] + i]] == REG_VALUE_BORROWED)
-                        materialize++;
-                }
-            }
-        }
-
-        for (i = 0; i < n_values; i++) {
-            if (val_owner[i] == REG_VALUE_OWNED) {
-                owned_n++;
-                regvm_bitset_set(owned_bits, i);
-            } else if (val_owner[i] == REG_VALUE_BORROWED) {
-                borrow_n++;
-            }
-        }
-
-        for (b = 0; b < n_blocks; b++) {
-            int tpc;
-            if (in_depth[b] < 0)
-                continue;
-            tpc = bterm[b];
-            switch (bc[tpc]) {
-            case OP_return:
-            case OP_return_undef:
-            case OP_return_async:
-            case OP_throw:
-            case OP_throw_error:
-            case OP_ret: {
-                int n = 0;
-                for (w = 0; w < words; w++) {
-                    uint64_t bits = live_out[(size_t)b * words + w] & owned_bits[w];
-                    exit_live[w] |= bits;
-                    n += __builtin_popcountll(bits);
-                }
-                cleanup_n += n;
-                if (n > cleanup_max)
-                    cleanup_max = n;
-                break;
-            }
-            default:
-                break;
-            }
-            for (w = 0; w < words; w++) {
-                uint64_t bits = alluse_bits[(size_t)b * words + w];
-                used_any[w] |= bits;
-                while (bits) {
-                    int v = w * 64 + __builtin_ctzll(bits);
-                    bits &= bits - 1;
-                    if (!regvm_bitset_test(live_out + (size_t)b * words, v))
-                        consumed[v]++;
-                }
-            }
-        }
-
-        /* A value live out of a block but not into a successor dies on that
-           edge, where its reference is released. */
         for (b = 0; b < n_blocks; b++) {
             if (in_depth[b] < 0)
                 continue;
-            for (k = 0; k < 2; k++) {
-                int s2 = succ[b * 2 + k];
-                if (s2 < 0 || in_depth[s2] < 0)
-                    continue;
-                for (w = 0; w < words; w++) {
-                    uint64_t bits = live_out[(size_t)b * words + w] &
-                                    ~live_in[(size_t)s2 * words + w] &
-                                    owned_bits[w];
-                    edge_rel[w] |= bits;
-                    edge_n += __builtin_popcountll(bits);
-                }
-            }
+            for (w = 0; w < words; w++)
+                used_any[w] |= alluse_bits[(size_t)b * words + w];
         }
 
-        for (i = 0; i < n_values; i++) {
-            if (val_owner[i] != REG_VALUE_OWNED)
-                continue;
-            /* A last use in two sibling branches needs a duplicate on the extra
-               path. */
-            if (consumed[i] > 1)
-                materialize += consumed[i] - 1;
-            /* A value nothing reads is dead code, not a leak. One that is read
-               but neither consumed nor live at an exit is a leak. */
-            if (consumed[i] == 0 && regvm_bitset_test(used_any, i) &&
-                !regvm_bitset_test(exit_live, i) &&
-                !regvm_bitset_test(edge_rel, i))
-                leaks++;
+        if (js_regvm_stats_detail) {
+            consumed = lower_mallocz(ctx, (size_t)n_values * sizeof(int));
+            owned_bits = lower_mallocz(ctx, (size_t)words * sizeof(uint64_t));
+            exit_live = lower_mallocz(ctx, (size_t)words * sizeof(uint64_t));
+            edge_rel = lower_mallocz(ctx, (size_t)words * sizeof(uint64_t));
+            if (!consumed || !owned_bits || !exit_live || !edge_rel)
+                goto done;
+
+            /* A borrowed input feeding an owned phi is duplicated on its edge. */
+            for (b = 0; b < n_blocks; b++) {
+                int depth = in_depth[b], off;
+                if (depth < 0)
+                    continue;
+                off = ent_off[b];
+                for (i = 0; i < depth; i++) {
+                    if (!ent_phi[off + i] ||
+                        val_owner[ent[off + i]] != REG_VALUE_OWNED)
+                        continue;
+                    for (k = pred_off[b]; k < pred_off[b + 1]; k++) {
+                        int p = pred[k];
+                        if (out_depth[p] > i &&
+                            val_owner[out[out_off[p] + i]] == REG_VALUE_BORROWED)
+                            materialize++;
+                    }
+                }
+            }
+
+            for (i = 0; i < n_values; i++) {
+                if (val_owner[i] == REG_VALUE_OWNED) {
+                    owned_n++;
+                    regvm_bitset_set(owned_bits, i);
+                } else if (val_owner[i] == REG_VALUE_BORROWED) {
+                    borrow_n++;
+                }
+            }
+
+            for (b = 0; b < n_blocks; b++) {
+                int tpc;
+                if (in_depth[b] < 0)
+                    continue;
+                tpc = bterm[b];
+                switch (bc[tpc]) {
+                case OP_return:
+                case OP_return_undef:
+                case OP_return_async:
+                case OP_throw:
+                case OP_throw_error:
+                case OP_ret: {
+                    int n = 0;
+                    for (w = 0; w < words; w++) {
+                        uint64_t bits = live_out[(size_t)b * words + w] & owned_bits[w];
+                        exit_live[w] |= bits;
+                        n += __builtin_popcountll(bits);
+                    }
+                    cleanup_n += n;
+                    if (n > cleanup_max)
+                        cleanup_max = n;
+                    break;
+                }
+                default:
+                    break;
+                }
+                for (w = 0; w < words; w++) {
+                    uint64_t bits = alluse_bits[(size_t)b * words + w];
+                    while (bits) {
+                        int v = w * 64 + __builtin_ctzll(bits);
+                        bits &= bits - 1;
+                        if (!regvm_bitset_test(live_out + (size_t)b * words, v))
+                            consumed[v]++;
+                    }
+                }
+            }
+
+            /* A value live out of a block but not into a successor dies on that
+               edge, where its reference is released. */
+            for (b = 0; b < n_blocks; b++) {
+                if (in_depth[b] < 0)
+                    continue;
+                for (k = 0; k < 2; k++) {
+                    int s2 = succ[b * 2 + k];
+                    if (s2 < 0 || in_depth[s2] < 0)
+                        continue;
+                    for (w = 0; w < words; w++) {
+                        uint64_t bits = live_out[(size_t)b * words + w] &
+                                        ~live_in[(size_t)s2 * words + w] &
+                                        owned_bits[w];
+                        edge_rel[w] |= bits;
+                        edge_n += __builtin_popcountll(bits);
+                    }
+                }
+            }
+
+            for (i = 0; i < n_values; i++) {
+                if (val_owner[i] != REG_VALUE_OWNED)
+                    continue;
+                /* A last use in two sibling branches needs a duplicate on the extra
+                   path. */
+                if (consumed[i] > 1)
+                    materialize += consumed[i] - 1;
+                /* A value nothing reads is dead code, not a leak. One that is read
+                   but neither consumed nor live at an exit is a leak. */
+                if (consumed[i] == 0 && regvm_bitset_test(used_any, i) &&
+                    !regvm_bitset_test(exit_live, i) &&
+                    !regvm_bitset_test(edge_rel, i))
+                    leaks++;
+            }
         }
     }
 
@@ -96378,7 +96389,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
     }
 
     /* Count the value definitions once, over reachable code only. */
-    for (b = 0; b < n_blocks; b++) {
+    for (b = 0; n_values <= 0 && b < n_blocks; b++) {
         int np, ns;
         if (in_depth[b] < 0)
             continue;
@@ -97955,6 +97966,7 @@ int js_regvm_count_dump(void)
 void js_regvm_stats_reset(void)
 {
     memset(&js_regvm_stats, 0, sizeof(js_regvm_stats));
+    js_regvm_stats_detail = 1;
 }
 
 long long js_regvm_stat_functions(void)    { return js_regvm_stats.functions; }
