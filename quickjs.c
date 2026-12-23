@@ -91791,6 +91791,30 @@ static void regvm_simlog_add(JSContext *ctx, JSRegSimLog *log, int pos,
     log->rec_of_pc[pos] = log->n_rec++;
 }
 
+/* A verifying build stops where a simulated step differs from its record. */
+static inline void regvm_simlog_check(const JSRegSimLog *log, const JSRegSimRec *r,
+                                      const JSRegStepEv *ev, const int32_t *pv,
+                                      const uint8_t *pdef)
+{
+#if QJS_REGVM_VERIFY
+    int i;
+
+    if (ev->np != r->ev.np || ev->ns != r->ev.ns || ev->depth != r->ev.depth ||
+        ev->slot_k != r->ev.slot_k || ev->slot_role != r->ev.slot_role ||
+        ev->slot_value != r->ev.slot_value || ev->split_v != r->ev.split_v ||
+        ev->split_src != r->ev.split_src || ev->copy_v != r->ev.copy_v ||
+        ev->copy_src != r->ev.copy_src || ev->home_k != r->ev.home_k)
+        abort();
+    for (i = 0; i < r->ev.np; i++)
+        if (ev->pop[i] != log->val[r->off + i])
+            abort();
+    for (i = 0; i < r->ev.ns; i++)
+        if (pv[i] != log->val[r->off + r->ev.np + i] ||
+            pdef[i] != log->def[r->off + r->ev.np + i])
+            abort();
+#endif
+}
+
 /* One step of a walk after the liveness walk: the recorded event when the log
    has it, else the simulation. Under QJS_REGVM_VERIFY the simulation also runs
    and must agree with the record. */
@@ -91809,20 +91833,9 @@ static int regvm_sim_replay(const JSRegSimLog *log, const JSFunctionDef *fd,
     r = &log->rec[log->rec_of_pc[pos]];
 #if QJS_REGVM_VERIFY
     if (regvm_sim_step(fd, bc, pos, scratch, pd, push_base, sim, pv, pdef, ev,
-                       popbuf, popcap, NULL, NULL) ||
-        ev->np != r->ev.np || ev->ns != r->ev.ns || ev->depth != r->ev.depth ||
-        ev->slot_k != r->ev.slot_k || ev->slot_role != r->ev.slot_role ||
-        ev->slot_value != r->ev.slot_value || ev->split_v != r->ev.split_v ||
-        ev->split_src != r->ev.split_src || ev->copy_v != r->ev.copy_v ||
-        ev->copy_src != r->ev.copy_src || ev->home_k != r->ev.home_k)
+                       popbuf, popcap, NULL, NULL))
         abort();
-    for (i = 0; i < r->ev.np; i++)
-        if (ev->pop[i] != log->val[r->off + i])
-            abort();
-    for (i = 0; i < r->ev.ns; i++)
-        if (pv[i] != log->val[r->off + r->ev.np + i] ||
-            pdef[i] != log->def[r->off + r->ev.np + i])
-            abort();
+    regvm_simlog_check(log, r, ev, pv, pdef);
 #endif
     *ev = r->ev;
     ev->pop = &log->val[r->off];
@@ -91830,6 +91843,55 @@ static int regvm_sim_replay(const JSRegSimLog *log, const JSFunctionDef *fd,
         pv[i] = log->val[r->off + r->ev.np + i];
         pdef[i] = log->def[r->off + r->ev.np + i];
     }
+    return 0;
+}
+
+/* The encoder's step: regvm_sim_step with its hook, where the record gives the
+   event and the results, and only the simulated stack and slots are advanced.
+   Counting and verifying builds simulate. */
+static int regvm_sim_encode(const JSRegSimLog *log, const JSFunctionDef *fd,
+                            const uint8_t *bc, int pos, int *scratch, int *pd,
+                            const int *push_base, JSRegSlotSim *sim,
+                            int32_t *pv, uint8_t *pdef, JSRegStepEv *ev,
+                            int *popbuf, int popcap,
+                            JSRegStepHook hook, void *opaque)
+{
+    const JSRegSimRec *r;
+    int i, d;
+
+    if (!log || !log->ok || log->rec_of_pc[pos] < 0)
+        return regvm_sim_step(fd, bc, pos, scratch, pd, push_base, sim, pv,
+                              pdef, ev, popbuf, popcap, hook, opaque);
+    r = &log->rec[log->rec_of_pc[pos]];
+#if defined(QJS_REGVM_COUNT) || QJS_REGVM_VERIFY
+    if (regvm_sim_step(fd, bc, pos, scratch, pd, push_base, sim, pv, pdef, ev,
+                       popbuf, popcap, hook, opaque))
+        return -1;
+    regvm_simlog_check(log, r, ev, pv, pdef);
+    (void)i;
+    (void)d;
+    return 0;
+#endif
+    *ev = r->ev;
+    ev->pop = &log->val[r->off];
+    d = ev->depth;
+    for (i = 0; i < ev->ns; i++) {
+        pv[i] = log->val[r->off + ev->np + i];
+        pdef[i] = log->def[r->off + ev->np + i];
+    }
+    if (ev->split_v >= 0 && sim->apply_homes) {
+        for (i = 0; i < d; i++)
+            if (scratch[i] == ev->split_src)
+                scratch[i] = ev->split_v;
+    }
+    if (hook(opaque, fd, bc, pos, scratch, push_base, sim, pv, pdef, ev))
+        return -1;
+    d -= ev->np;
+    regvm_slot_update(pos, ev->slot_k, ev->slot_role, scratch + d, push_base,
+                      scratch, ev->depth, sim);
+    for (i = 0; i < ev->ns; i++)
+        scratch[d + i] = pv[i];
+    *pd = d + ev->ns;
     return 0;
 }
 
@@ -92892,7 +92954,8 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                                        const uint64_t *live_in,
                                        const uint64_t *live_out, int live_words,
                                        const int *ireg, int n_values,
-                                       int reg_count, int *p_refused,
+                                       int reg_count, const JSRegSimLog *slog,
+                                       int *p_refused,
                                        const char **p_refused_why)
 {
     JSRegIR ir;
@@ -93377,18 +93440,19 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                              split_of, copy_of, home_slot_of_def,
                              home_mode >= 1, 1,
                              bscr_active ? &bscr : NULL };
+        JSRegEncodeStep step = { ctx, &ir, pc_to_insn, ireg, reuse, fd,
+                                 slot_ok, ok_index, sval, n_values,
+                                 ctl_ops, ev_off, ev_src, ev_dst,
+                                 pre_e, cycle_reg, 0 /* is_term */, term_branch,
+                                 stub_here, stub_pc };
         for (pos = bstart[b]; pos < bstart[b + 1];
              pos += short_opcode_info(bc[pos]).size) {
-            int is_term = (pos + short_opcode_info(bc[pos]).size >= bstart[b + 1]);
             int32_t pv[8];
             uint8_t pdef[8];
             JSRegStepEv ev;
-            JSRegEncodeStep step = { ctx, &ir, pc_to_insn, ireg, reuse, fd,
-                                     slot_ok, ok_index, sval, n_values,
-                                     ctl_ops, ev_off, ev_src, ev_dst,
-                                     pre_e, cycle_reg, is_term, term_branch,
-                                     stub_here, stub_pc };
-            if (regvm_sim_step(fd, bc, pos, scratch, &d, push_base, &sim,
+
+            step.is_term = pos == last_pos;
+            if (regvm_sim_encode(slog, fd, bc, pos, scratch, &d, push_base, &sim,
                                pv, pdef, &ev, popbuf, bc_len + 8,
                                regvm_encode_step_hook, &step)) {
                 if (JS_HasException(ctx)) {
@@ -93401,10 +93465,19 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                 break;
             }
             if (home_mode >= 2 && ns_ok > 0) {
-                for (i = 0; i < d; i++) {
+                /* What was on the stack before was compared then, and holds
+                   while no slot changes. */
+                int first = 0;
+                if (pos != bstart[b] && ev.split_v < 0 && ev.home_k < 0)
+                    first = d - ev.ns;
+                for (i = QJS_REGVM_VERIFY ? 0 : first; i < d; i++) {
                     int v = scratch[i];
                     int hk = (v >= 0 && v < n_home_values) ? home_of[v] : -1;
                     if (hk >= 0 && hk < ns_ok && sval[hk] != v) {
+#if QJS_REGVM_VERIFY
+                        if (i < first)
+                            abort();
+#endif
                         regvm_home_overlap_report(pos, hk, sval[hk], v);
                         REGVM_UNENCODABLE("home overlap: the slot's tracked value changed");
                         break;
@@ -96350,7 +96423,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                             slot_ok, ok_index, nslots, ns_ok, senc, sout,
                             sphi, entry_val, defined, live_in, live_out, words,
                             ireg, n_values,
-                            max_regs, &refused, &enc_why))
+                            max_regs, &slog, &refused, &enc_why))
             goto intervals_done;
         failed = 0;
 
@@ -97710,7 +97783,8 @@ static __exception int js_regvm_build_baseline(JSContext *ctx, JSFunctionDef *fd
                              0 /* n_slots */, 0 /* ns_ok */,
                              NULL, NULL, NULL, NULL, defined,
                              NULL, NULL, 0 /* live_words */,
-                             ident, i, i /* reg_count */, &refused, &why);
+                             ident, i, i /* reg_count */, NULL /* slog */,
+                             &refused, &why);
         lower_free(ctx, ident);
         if (rc)
             goto done;
