@@ -3485,6 +3485,7 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
                                JSValueConst array_arg);
 static JSProperty *js_prop_grow(JSContext *ctx, JSObject *p, size_t nbytes);
 static JSValue js_create_array(JSContext *ctx, int len, JSValueConst *tab);
+static JSValue js_new_array_room(JSContext *ctx, uint32_t n);
 static bool js_get_fast_array(JSContext *ctx, JSValue obj,
                               JSValue **arrpp, uint32_t *countp);
 static int expand_fast_array(JSContext *ctx, JSObject *p, uint32_t new_len);
@@ -77648,7 +77649,7 @@ QJS_AOT_STUB int qjs_aot_new_array_len(JSContext *ctx, JSValue func, JSValue nt,
     p = JS_VALUE_GET_OBJ(func);
     if (p->class_id != JS_CLASS_C_FUNCTION || p->u.cfunc.c_function.generic != (JSCFunction *)js_array_constructor || p->u.cfunc.realm != ctx)
         return 0;
-    a = JS_NewArray(ctx);
+    a = js_new_array_room(ctx, JS_VALUE_GET_INT(len));
     if (JS_IsException(a))
         return -1;
     p = JS_VALUE_GET_OBJ(a);
@@ -104993,13 +104994,29 @@ static int JS_CopySubArray(JSContext *ctx,
     return -1;
 }
 
+#define JS_ARRAY_ROOM_MAX 16
+
+/* An empty array of the realm that is about to be filled with 'n' elements: a few get their room in the object's own block, so that filling it
+   allocates nothing (a growth past them moves the elements out as for any array). */
+static JSValue js_new_array_room(JSContext *ctx, uint32_t n)
+{
+#if !QJS_PACKED_ARRAYS
+    if (n - 1 < JS_ARRAY_ROOM_MAX)
+        return JS_NewObjectFromShapeCapExtra(ctx, js_dup_shape(ctx->array_shape), JS_CLASS_ARRAY, NULL, 0, n);
+#endif
+    return JS_NewArray(ctx);
+}
+
 static JSValue js_array_constructor(JSContext *ctx, JSValueConst new_target,
                                     int argc, JSValueConst *argv)
 {
     JSValue obj;
     int i;
 
-    obj = js_create_from_ctor(ctx, new_target, JS_CLASS_ARRAY);
+    if (JS_IsUndefined(new_target))
+        obj = js_new_array_room(ctx, argc == 1 && JS_VALUE_GET_TAG(argv[0]) == JS_TAG_INT ? JS_VALUE_GET_INT(argv[0]) : argc);
+    else
+        obj = js_create_from_ctor(ctx, new_target, JS_CLASS_ARRAY);
     if (JS_IsException(obj))
         return obj;
 #if QJS_PACKED_ARRAYS
