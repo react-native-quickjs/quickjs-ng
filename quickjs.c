@@ -96389,6 +96389,7 @@ static __exception int js_regvm_verify(JSContext *ctx, JSFunctionDef *fd)
 
 static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd)
 {
+    bool has_loop = false;   /* a branch goes back */
     const uint8_t *bc_buf = fd->byte_code.buf;
     int bc_len = fd->byte_code.size;
     uint8_t *is_boundary = NULL, *is_leader = NULL;
@@ -96504,6 +96505,7 @@ static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd)
                 goto done;
             }
             is_leader[target] = 1;
+            has_loop |= target <= pos;
         }
         /* A block ends after a branch or a terminal, where sequential flow
            stops. */
@@ -96520,8 +96522,10 @@ static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd)
 
     {
         int deferred = 0;
-        /* Fast compile goes straight to the baseline tier. */
-        if (fd->regvm_fast)
+        /* Fast compile goes straight to the baseline tier. So does the program of an eval that has no loop: each of its instructions
+           runs once at most, which is less than optimizing it costs. Its functions are not affected. A program that can be suspended
+           and entered again (a module, or with top-level await) is optimized. */
+        if (fd->regvm_fast || (fd->parent == NULL && fd->lower_late && !has_loop && fd->func_kind == JS_FUNC_NORMAL))
             deferred = 1;
         else if (js_regvm_build_cfg(ctx, fd, is_leader, &deferred))
             goto done;
