@@ -10402,6 +10402,17 @@ static inline bool js_is_late(const JSFunctionBytecode *b)
 #endif
 }
 
+/* Whether the function has a baseline program, which a later call replaces. */
+static inline bool js_has_baseline(const JSFunctionBytecode *b)
+{
+#if QJS_REGVM
+    return b->is_late && b->is_lazy && b->regvm_code != NULL;
+#else
+    (void)b;
+    return false;
+#endif
+}
+
 /* A JSFunctionBytecode qualifies when it holds no reference to a GC object
    that could be part of a cycle. Its realm reference stays counted; a context
    that is garbage only through a cycle is handled by
@@ -16783,11 +16794,17 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                         : (uint32_t)rpc;
 
                     lzf->kind = 0;
-                    lzf->line_num = LINE_UNRESOLVED;
-                    lzf->col_num = -1;
                     lzf->key = bt[bi].cur_pc ? pc : regvm_line_key(b, pc);
-                    lzf->bc = (JSFunctionBytecode *)JS_VALUE_GET_PTR(
-                        js_dup(JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b)));
+                    if (js_has_baseline(b)) {
+                        /* the table of positions goes with the program */
+                        lzf->line_num = find_line_num(ctx, b, lzf->key, &lzf->col_num);
+                        lzf->bc = NULL;
+                    } else {
+                        lzf->line_num = LINE_UNRESOLVED;
+                        lzf->col_num = -1;
+                        lzf->bc = (JSFunctionBytecode *)JS_VALUE_GET_PTR(
+                            js_dup(JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b)));
+                    }
                     lzf->filename = JS_DupAtom(ctx, b->filename);
                 } else {
                     lzf->kind = b ? 1 : 2;
@@ -99182,11 +99199,6 @@ typedef struct JSBaselineCall {
     bool full;            /* `vals` has the variables */
     bool entered;         /* the program begins at the loop head */
 } JSBaselineCall;
-
-static inline bool js_has_baseline(const JSFunctionBytecode *b)
-{
-    return b->is_late && b->is_lazy && b->regvm_code != NULL;
-}
 
 typedef struct JSLateLabel {
     uint16_t ref_count, pos; /* pos: LabelSlot.pos2, or 0xffff */
