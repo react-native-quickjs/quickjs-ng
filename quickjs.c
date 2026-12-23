@@ -75131,6 +75131,29 @@ static int regvm_bitset_test(const uint64_t *bits, int v)
     return (bits[v >> 6] >> (v & 63)) & 1;
 }
 
+/* The liveness of 64 values in one block: a bit for each value. */
+typedef struct JSRegLive {
+    uint64_t use;     /* read before the block defines it */
+    uint64_t all_use; /* read */
+    uint64_t phi_use; /* read at the end of the block, by a phi of a successor */
+    uint64_t def;     /* defined */
+    uint64_t in, out; /* live at the start and at the end */
+} JSRegLive;
+
+#define REGVM_LIVE_BIT(v) ((uint64_t)1 << ((v) & 63))
+
+/* The entries of a word are next to each other for all blocks. A value is used near its definition, so in a large function most of the table is never
+   touched. */
+static inline JSRegLive *regvm_live(const JSRegLive *live, int n_blocks, int b, int w)
+{
+    return (JSRegLive *)live + (size_t)w * n_blocks + b;
+}
+
+static inline bool regvm_live_out(const JSRegLive *live, int n_blocks, int b, int v)
+{
+    return (regvm_live(live, n_blocks, b, v >> 6)->out >> (v & 63)) & 1;
+}
+
 /*
  * Ownership class of the value an instruction produces. Conservative and
  * static: it never needs a type, and where it cannot prove a value is a
@@ -75452,6 +75475,22 @@ static inline void *lower_mallocz(JSContext *ctx, size_t size)
     return p ? memset(p, 0, size) : NULL;
 }
 
+/* Like lower_mallocz, for a large table of which little is written: the allocator can hand out pages that are zero already. */
+static void *lower_calloc(JSContext *ctx, size_t size)
+{
+    uint8_t *p;
+
+    size = (size + 7) & ~(size_t)7;
+    if (size <= LOWER_LARGE)
+        return lower_mallocz(ctx, size);
+    p = js_calloc(ctx, 1, size + 16);
+    if (!p)
+        return NULL;
+    p += 16;
+    LOWER_SIZE(p) = size | 1;
+    return p;
+}
+
 static inline void lower_free(JSContext *ctx, void *p)
 {
     if (!p)
@@ -75515,6 +75554,7 @@ static void lower_scratch_reset(JSRuntime *rt)
 #else
 #define lower_malloc js_malloc
 #define lower_mallocz js_mallocz
+#define lower_calloc js_mallocz
 #define lower_realloc js_realloc
 #define lower_free js_free
 #define lower_scratch_reset(rt) ((void)0)
@@ -89942,7 +89982,7 @@ static void regvm_transfer_dead_sources(JSContext *ctx, JSRegIR *ir,
                                         const uint8_t *phi_uses,
                                         const int *home_of,
                                         int home_mode,
-                                        const uint64_t *live_out, int words,
+                                        const JSRegLive *live,
                                         const int *bstart, int n_blocks)
 {
     int n = ir->insns ? ir->n_insns : 0, i, k, v;
@@ -90010,7 +90050,7 @@ static void regvm_transfer_dead_sources(JSContext *ctx, JSRegIR *ir,
         /* Reference counts are static: a loop-invariant value read inside a
            loop looks dead while it is live across the back edge. The value must
            not be live out of the block that reads it. */
-        if (live_out && words > 0 && n_blocks > 0 && in->src_pc >= bstart[0] && in->src_pc < bstart[n_blocks]) {
+        if (live && n_blocks > 0 && in->src_pc >= bstart[0] && in->src_pc < bstart[n_blocks]) {
             int lo = 0, hi = n_blocks - 1;
 
             while (lo < hi) {
@@ -90020,7 +90060,7 @@ static void regvm_transfer_dead_sources(JSContext *ctx, JSRegIR *ir,
                 else
                     hi = mid - 1;
             }
-            if (regvm_bitset_test(live_out + (size_t)lo * words, v))
+            if (regvm_live_out(live, n_blocks, lo, v))
                 continue;
         }
         in->rop = (uint16_t)to;
@@ -93216,6 +93256,20 @@ static int regvm_baseline_record_shape(JSContext *ctx, JSRegBScratch *bs,
     return 0;
 }
 
+/* A liveness table has a row of `words` words for each block, and in a large function nearly all of them are zero. live_rows has a bit for each word
+   of a block's rows that can be other than zero in any of the tables, so that a pass over a row costs what is in it. */
+#define REGVM_ROW_WORDS(words) (((words) + 63) / 64)
+
+static inline void regvm_row_set(uint64_t *live_rows, int words, int b, int v)
+{
+    live_rows[(size_t)b * REGVM_ROW_WORDS(words) + (v >> 12)] |= (uint64_t)1 << ((v >> 6) & 63);
+}
+
+/* Visits, in ascending order, the words `w` that the row index `row` names. `rw` and `rm` are the caller's. */
+#define REGVM_FOR_ROW(row, words, w, rw, rm) \
+    for (rw = 0; rw < REGVM_ROW_WORDS(words); rw++) \
+        for (rm = (row)[rw]; rm != 0 && ((w) = rw * 64 + ctz64(rm), true); rm &= rm - 1)
+
 static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                                        const uint8_t *bc, int bc_len,
                                        const uint8_t *reuse,
@@ -93235,8 +93289,8 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                                        const int *senc, const int *sout,
                                        const uint8_t *sphi, const int *entry_val,
                                        const uint8_t *defined,
-                                       const uint64_t *live_in,
-                                       const uint64_t *live_out, int live_words,
+                                       const JSRegLive *live, int live_words,
+                                       const uint64_t *live_rows,
                                        const int *ireg, int n_values,
                                        int reg_count, const JSRegSimLog *slog,
                                        int *p_refused,
@@ -93331,18 +93385,18 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
         if (!seen)
             goto done;
         for (b = 0; b < n_blocks; b++) {
-            int side, w;
+            int side, w, rw;
+            uint64_t rm;
             if (in_depth[b] < 0)
                 continue;
             for (side = 0; side < 2; side++) {
-                const uint64_t *bits = (side ? live_out : live_in) +
-                                       (size_t)b * live_words;
                 for (k = 0; k < ns_ok; k++)
                     seen[k] = -1;
                 /* Only live values matter: visit the set bits, in ascending
                    value order as a full scan would. */
-                for (w = 0; w < live_words; w++) {
-                    uint64_t word = bits[w];
+                REGVM_FOR_ROW(live_rows + (size_t)b * REGVM_ROW_WORDS(live_words), live_words, w, rw, rm) {
+                    const JSRegLive *l = regvm_live(live, n_blocks, b, w);
+                    uint64_t word = side ? l->out : l->in;
                     for (; word; word &= word - 1) {
                         int hk;
                         i = w * 64 + ctz64(word);
@@ -94006,7 +94060,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
         regvm_transfer_dead_sources(ctx, &ir, n_values,
                                 phi_in,
                                 phi_in,
-                                home_of, home_mode, live_out, live_words,
+                                home_of, home_mode, live,
                                 bstart, n_blocks);
 
     /* The physical-register ownership state, also run by the baseline tier for
@@ -94375,9 +94429,10 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
     int *cont = NULL, n_cont = 0;
     int *split_of = NULL, *copy_of = NULL, *home_slot_of_def = NULL;
     uint8_t *ent_set = NULL, *ent_phi = NULL;
-    uint64_t *use_bits = NULL, *alluse_bits = NULL, *phi_use_bits = NULL;
-    uint64_t *def_bits = NULL;
-    uint64_t *live_in = NULL, *live_out = NULL;
+    JSRegLive *live = NULL;
+    uint64_t *live_rows = NULL, *in_rows = NULL; /* in_rows: the same for JSRegLive.in alone */
+    uint64_t rm;
+    int rw, row_words = 0;
     uint64_t *seen = NULL;
     uint8_t *val_owner = NULL;
     int *consumed = NULL;
@@ -95504,44 +95559,30 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         memset(first_op, 0xff, (size_t)n_values * sizeof(int));
     }
     if (n_values > 0 && n_blocks > 0) {
-        size_t nbits;
         words = (n_values + 63) / 64;
         if ((long long)n_blocks * words > REGVM_MAX_POOL) {
             /* Too large for the optimising liveness analysis; the baseline tier
                has no liveness at all. */
             REGVM_DEFER("liveness exceeds the analysis cap");
         }
-        nbits = (size_t)n_blocks * words * sizeof(uint64_t);
         is_const_push = lower_mallocz(ctx, (size_t)n_values);
-        use_bits = lower_malloc(ctx, nbits);
-        alluse_bits = lower_malloc(ctx, nbits);
-        phi_use_bits = lower_malloc(ctx, nbits);
-        def_bits = lower_malloc(ctx, nbits);
-        live_in = lower_malloc(ctx, nbits);
-        live_out = lower_malloc(ctx, nbits);
-        seen = lower_malloc(ctx, (size_t)words * sizeof(uint64_t));
-        if (!is_const_push || !use_bits || !alluse_bits || !phi_use_bits ||
-            !def_bits || !live_in || !live_out || !seen)
+        live = lower_calloc(ctx, (size_t)n_blocks * words * sizeof(*live));
+        row_words = REGVM_ROW_WORDS(words);
+        live_rows = lower_mallocz(ctx, (size_t)n_blocks * row_words * sizeof(uint64_t));
+        in_rows = lower_mallocz(ctx, (size_t)n_blocks * row_words * sizeof(uint64_t));
+        seen = lower_mallocz(ctx, (size_t)words * sizeof(uint64_t));
+        if (!live_rows || !in_rows || !is_const_push || !live || !seen)
             goto done;
-        memset(use_bits, 0, nbits);
-        memset(alluse_bits, 0, nbits);
-        memset(phi_use_bits, 0, nbits);
-        memset(def_bits, 0, nbits);
-        memset(live_in, 0, nbits);
-        memset(live_out, 0, nbits);
 
         for (b = 0; b < n_blocks; b++) {
             int d;
-            uint64_t *U, *D;
             if (in_depth[b] < 0)
                 continue;
-            U = use_bits + (size_t)b * words;
-            D = def_bits + (size_t)b * words;
-            memset(seen, 0, (size_t)words * sizeof(uint64_t));
             for (i = 0; i < in_depth[b]; i++) {
                 /* a phi is defined at block entry */
                 if (ent_phi[ent_off[b] + i]) {
-                    regvm_bitset_set(D, ent[ent_off[b] + i]);
+                    regvm_live(live, n_blocks, b, (ent[ent_off[b] + i]) >> 6)->def |= REGVM_LIVE_BIT(ent[ent_off[b] + i]);
+                    regvm_row_set(live_rows, words, b, ent[ent_off[b] + i]);
                     regvm_bitset_set(seen, ent[ent_off[b] + i]);
                 }
                 scratch[i] = ent[ent_off[b] + i];
@@ -95554,7 +95595,8 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                 for (i = 0; i < ns_ok; i++) {
                     int v = senc[i];
                     if (v >= 0 && v < n_values) {
-                        regvm_bitset_set(D, v);
+                        regvm_live(live, n_blocks, b, v >> 6)->def |= REGVM_LIVE_BIT(v);
+                        regvm_row_set(live_rows, words, b, v);
                         regvm_bitset_set(seen, v);
                     }
                 }
@@ -95565,7 +95607,8 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                     continue;
                 v = senc[b * ns_ok + i];
                 if (v >= 0 && v < n_values) {
-                    regvm_bitset_set(D, v);
+                    regvm_live(live, n_blocks, b, v >> 6)->def |= REGVM_LIVE_BIT(v);
+                    regvm_row_set(live_rows, words, b, v);
                     regvm_bitset_set(seen, v);
                 }
             }
@@ -95593,20 +95636,22 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                 prom_role = ev.slot_role;
                 prom_k = ev.slot_k;
                 if (sim.apply_homes && ev.split_v >= 0) {
-                    regvm_bitset_set(alluse_bits + (size_t)b * words,
-                                     ev.split_src);
+                    regvm_live(live, n_blocks, b, ev.split_src >> 6)->all_use |= REGVM_LIVE_BIT(ev.split_src);
+                    regvm_row_set(live_rows, words, b, ev.split_src);
                     if (!regvm_bitset_test(seen, ev.split_src))
-                        regvm_bitset_set(U, ev.split_src);
-                    regvm_bitset_set(D, ev.split_v);
+                        regvm_live(live, n_blocks, b, ev.split_src >> 6)->use |= REGVM_LIVE_BIT(ev.split_src);
+                    regvm_live(live, n_blocks, b, ev.split_v >> 6)->def |= REGVM_LIVE_BIT(ev.split_v);
+                    regvm_row_set(live_rows, words, b, ev.split_v);
                     regvm_bitset_set(seen, ev.split_v);
                 }
                 if (sim.apply_homes && ev.copy_v >= 0 &&
                     ev.copy_src != ev.slot_value) {
-                    regvm_bitset_set(alluse_bits + (size_t)b * words,
-                                     ev.copy_src);
+                    regvm_live(live, n_blocks, b, ev.copy_src >> 6)->all_use |= REGVM_LIVE_BIT(ev.copy_src);
+                    regvm_row_set(live_rows, words, b, ev.copy_src);
                     if (!regvm_bitset_test(seen, ev.copy_src))
-                        regvm_bitset_set(U, ev.copy_src);
-                    regvm_bitset_set(D, ev.copy_v);
+                        regvm_live(live, n_blocks, b, ev.copy_src >> 6)->use |= REGVM_LIVE_BIT(ev.copy_src);
+                    regvm_live(live, n_blocks, b, ev.copy_v >> 6)->def |= REGVM_LIVE_BIT(ev.copy_v);
+                    regvm_row_set(live_rows, words, b, ev.copy_v);
                     regvm_bitset_set(seen, ev.copy_v);
                 }
                 for (i = 0; i < ev.np; i++) {
@@ -95619,9 +95664,10 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                     /* Every read is a use for consumption; only a read no
                        earlier definition in this block reaches is
                        upward-exposed for liveness. */
-                    regvm_bitset_set(alluse_bits + (size_t)b * words, v);
+                    regvm_live(live, n_blocks, b, v >> 6)->all_use |= REGVM_LIVE_BIT(v);
+                    regvm_row_set(live_rows, words, b, v);
                     if (!regvm_bitset_test(seen, v))
-                        regvm_bitset_set(U, v);
+                        regvm_live(live, n_blocks, b, v >> 6)->use |= REGVM_LIVE_BIT(v);
                 }
                 /*
                  * A fused receiver read names the slot instead of pushing it,
@@ -95634,9 +95680,10 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                                     prom_role == REGVM_SLOT_RMW)) {
                     int v = ev.slot_value;
                     if (v >= 0 && v < n_values) {
-                        regvm_bitset_set(alluse_bits + (size_t)b * words, v);
+                        regvm_live(live, n_blocks, b, v >> 6)->all_use |= REGVM_LIVE_BIT(v);
+                        regvm_row_set(live_rows, words, b, v);
                         if (!regvm_bitset_test(seen, v))
-                            regvm_bitset_set(U, v);
+                            regvm_live(live, n_blocks, b, v >> 6)->use |= REGVM_LIVE_BIT(v);
                     }
                 }
                 {
@@ -95658,7 +95705,8 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                     /* an alias defines nothing here: its value is defined
                        where it was produced */
                     if (pdef[i]) {
-                        regvm_bitset_set(D, v);
+                        regvm_live(live, n_blocks, b, v >> 6)->def |= REGVM_LIVE_BIT(v);
+                        regvm_row_set(live_rows, words, b, v);
                         regvm_bitset_set(seen, v);
                         if (is_const_push && v >= 0 && v < n_values &&
                             regvm_is_const_push(bc[pos]))
@@ -95670,11 +95718,15 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                 if (ev.ns == 0 && prom_k >= 0 && prom_role == REGVM_SLOT_RMW) {
                     int v0b = push_base[pos];
                     if (v0b >= 0 && v0b < n_values) {
-                        regvm_bitset_set(D, v0b);
+                        regvm_live(live, n_blocks, b, v0b >> 6)->def |= REGVM_LIVE_BIT(v0b);
+                        regvm_row_set(live_rows, words, b, v0b);
                         regvm_bitset_set(seen, v0b);
                     }
                 }
             }
+            /* what the block saw is in its rows */
+            REGVM_FOR_ROW(live_rows + (size_t)b * row_words, words, w, rw, rm)
+                seen[w] = 0;
         }
 
         /* Every value any instruction defines, over the reachable blocks; the
@@ -95687,8 +95739,8 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
             for (b = 0; b < n_blocks; b++) {
                 if (in_depth[b] < 0)
                     continue;
-                for (w = 0; w < words; w++) {
-                    uint64_t bits = def_bits[(size_t)b * words + w];
+                REGVM_FOR_ROW(live_rows + (size_t)b * row_words, words, w, rw, rm) {
+                    uint64_t bits = regvm_live(live, n_blocks, b, w)->def;
                     while (bits) {
                         int v = w * 64 + __builtin_ctzll(bits);
                         bits &= bits - 1;
@@ -95714,8 +95766,9 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                     int p = pred[k];
                     if (out_depth[p] > i) {
                         int iv = out[out_off[p] + i];
-                        regvm_bitset_set(phi_use_bits + (size_t)p * words, iv);
-                        regvm_bitset_set(alluse_bits + (size_t)p * words, iv);
+                        regvm_live(live, n_blocks, p, iv >> 6)->phi_use |= REGVM_LIVE_BIT(iv);
+                        regvm_live(live, n_blocks, p, iv >> 6)->all_use |= REGVM_LIVE_BIT(iv);
+                        regvm_row_set(live_rows, words, p, iv);
                     }
                 }
             }
@@ -95728,8 +95781,9 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                         continue;
                     {
                         int iv = sout[p * ns_ok + i];
-                        regvm_bitset_set(phi_use_bits + (size_t)p * words, iv);
-                        regvm_bitset_set(alluse_bits + (size_t)p * words, iv);
+                        regvm_live(live, n_blocks, p, iv >> 6)->phi_use |= REGVM_LIVE_BIT(iv);
+                        regvm_live(live, n_blocks, p, iv >> 6)->all_use |= REGVM_LIVE_BIT(iv);
+                        regvm_row_set(live_rows, words, p, iv);
                     }
                 }
             }
@@ -95751,36 +95805,41 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         for (iter = 0; iter < REGVM_MAX_ITERS; iter++) {
             changed = 0;
             for (b = n_blocks - 1; b >= 0; b--) {
-                uint64_t *IN, *OUT, *U, *D;
+                uint64_t *row, *in_row;
                 int last;
+                bool ret;
                 if (in_depth[b] < 0)
                     continue;
-                IN = live_in + (size_t)b * words;
-                OUT = live_out + (size_t)b * words;
-                U = use_bits + (size_t)b * words;
-                D = def_bits + (size_t)b * words;
-                /* a phi input is used at the end of this block, not before it */
-                {
-                    const uint64_t *PU = phi_use_bits + (size_t)b * words, *SI[2];
+                row = live_rows + (size_t)b * row_words;
+                in_row = in_rows + (size_t)b * row_words;
+                last = bterm[b];
+                ret = bc[last] == OP_ret;
+                for (k = 0; k < 2; k++) {
+                    int s = succ[b * 2 + k];
+                    if (s >= 0 && in_depth[s] >= 0)
+                        for (w = 0; w < row_words; w++)
+                            row[w] |= in_rows[(size_t)s * row_words + w];
+                }
+                for (k = 0; ret && k < n_cont; k++)
+                    for (w = 0; w < row_words; w++)
+                        row[w] |= in_rows[(size_t)cont[k] * row_words + w];
+                REGVM_FOR_ROW(row, words, w, rw, rm) {
+                    /* the entries of this word for all blocks */
+                    JSRegLive *lw = regvm_live(live, n_blocks, 0, w), *l = lw + b;
+                    /* a phi input is used at the end of this block, not before it */
+                    uint64_t bits = l->phi_use;
                     for (k = 0; k < 2; k++) {
                         int s = succ[b * 2 + k];
-                        SI[k] = s >= 0 && in_depth[s] >= 0 ? live_in + (size_t)s * words : PU;
+                        if (s >= 0 && in_depth[s] >= 0)
+                            bits |= lw[s].in;
                     }
-                    for (w = 0; w < words; w++)
-                        OUT[w] = SI[0][w] | SI[1][w] | PU[w];
-                }
-                last = bterm[b];
-                if (bc[last] == OP_ret) {
-                    for (k = 0; k < n_cont; k++) {
-                        uint64_t *CI = live_in + (size_t)cont[k] * words;
-                        for (w = 0; w < words; w++)
-                            OUT[w] |= CI[w];
-                    }
-                }
-                for (w = 0; w < words; w++) {
-                    uint64_t nv = U[w] | (OUT[w] & ~D[w]);
-                    if (nv != IN[w]) {
-                        IN[w] = nv;
+                    for (k = 0; ret && k < n_cont; k++)
+                        bits |= lw[cont[k]].in;
+                    l->out = bits;
+                    bits = l->use | (bits & ~l->def);
+                    if (bits != l->in) {
+                        l->in = bits;
+                        in_row[rw] |= rm & -rm;
                         changed = 1;
                     }
                 }
@@ -95796,8 +95855,8 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
             if (in_depth[b] < 0)
                 continue;
             for (w = 0; w < words; w++) {
-                pc += __builtin_popcountll(live_in[(size_t)b * words + w]);
-                po += __builtin_popcountll(live_out[(size_t)b * words + w]);
+                pc += __builtin_popcountll(regvm_live(live, n_blocks, b, w)->in);
+                po += __builtin_popcountll(regvm_live(live, n_blocks, b, w)->out);
             }
             if (pc > peak_live)
                 peak_live = pc;
@@ -95997,8 +96056,8 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         for (b = 0; b < n_blocks; b++) {
             if (in_depth[b] < 0)
                 continue;
-            for (w = 0; w < words; w++)
-                used_any[w] |= alluse_bits[(size_t)b * words + w];
+            REGVM_FOR_ROW(live_rows + (size_t)b * row_words, words, w, rw, rm)
+                used_any[w] |= regvm_live(live, n_blocks, b, w)->all_use;
         }
 
         if (js_regvm_stats_detail) {
@@ -96051,7 +96110,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                 case OP_ret: {
                     int n = 0;
                     for (w = 0; w < words; w++) {
-                        uint64_t bits = live_out[(size_t)b * words + w] & owned_bits[w];
+                        uint64_t bits = regvm_live(live, n_blocks, b, w)->out & owned_bits[w];
                         exit_live[w] |= bits;
                         n += __builtin_popcountll(bits);
                     }
@@ -96064,11 +96123,11 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                     break;
                 }
                 for (w = 0; w < words; w++) {
-                    uint64_t bits = alluse_bits[(size_t)b * words + w];
+                    uint64_t bits = regvm_live(live, n_blocks, b, w)->all_use;
                     while (bits) {
                         int v = w * 64 + __builtin_ctzll(bits);
                         bits &= bits - 1;
-                        if (!regvm_bitset_test(live_out + (size_t)b * words, v))
+                        if (!regvm_live_out(live, n_blocks, b, v))
                             consumed[v]++;
                     }
                 }
@@ -96084,8 +96143,8 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                     if (s2 < 0 || in_depth[s2] < 0)
                         continue;
                     for (w = 0; w < words; w++) {
-                        uint64_t bits = live_out[(size_t)b * words + w] &
-                                        ~live_in[(size_t)s2 * words + w] &
+                        uint64_t bits = regvm_live(live, n_blocks, b, w)->out &
+                                        ~regvm_live(live, n_blocks, s2, w)->in &
                                         owned_bits[w];
                         edge_rel[w] |= bits;
                         edge_n += __builtin_popcountll(bits);
@@ -96362,13 +96421,11 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         /* No bitsets without register values; even a zero offset from a null
            pointer is undefined behavior. */
         for (b = 0; words > 0 && b < n_blocks; b++) {
-            uint64_t *bin, *bout;
             if (in_depth[b] < 0)
                 continue;
-            bin = live_in + (size_t)b * words;
-            bout = live_out + (size_t)b * words;
-            for (w = 0; w < words; w++) {
-                uint64_t bits = bin[w] | bout[w];
+            REGVM_FOR_ROW(live_rows + (size_t)b * row_words, words, w, rw, rm) {
+                const JSRegLive *l = regvm_live(live, n_blocks, b, w);
+                uint64_t bits = l->in | l->out;
                 while (bits) {
                     int v = w * 64 + __builtin_ctzll(bits);
                     bits &= bits - 1;
@@ -96393,13 +96450,11 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                 continue;
             for (k2 = 0; k2 < 2; k2++) {
                 int h = succ[b * 2 + k2];
-                uint64_t *dh, *uh;
                 if (h < 0 || h >= b || in_depth[h] < 0)
                     continue;               /* the header is the earlier block */
-                dh = def_bits + (size_t)h * words;
-                uh = alluse_bits + (size_t)h * words;
-                for (w = 0; w < words; w++) {
-                    uint64_t bits = dh[w] & uh[w];
+                REGVM_FOR_ROW(live_rows + (size_t)h * row_words, words, w, rw, rm) {
+                    const JSRegLive *l = regvm_live(live, n_blocks, h, w);
+                    uint64_t bits = l->def & l->all_use;
                     while (bits) {
                         int v = w * 64 + __builtin_ctzll(bits);
                         bits &= bits - 1;
@@ -96705,7 +96760,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                             split_of, copy_of, home_slot_of_def,
                             home_of, n_values, home_mode,
                             slot_ok, ok_index, nslots, ns_ok, senc, sout,
-                            sphi, entry_val, defined, live_in, live_out, words,
+                            sphi, entry_val, defined, live, words, live_rows,
                             ireg, n_values,
                             max_regs, &slog, &refused, &enc_why))
             goto intervals_done;
@@ -96848,12 +96903,9 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
     lower_free(ctx, home_slot_of_def);
     lower_free(ctx, reuse);
     lower_free(ctx, cont);
-    lower_free(ctx, use_bits);
-    lower_free(ctx, alluse_bits);
-    lower_free(ctx, phi_use_bits);
-    lower_free(ctx, def_bits);
-    lower_free(ctx, live_in);
-    lower_free(ctx, live_out);
+    lower_free(ctx, live);
+    lower_free(ctx, live_rows);
+    lower_free(ctx, in_rows);
     lower_free(ctx, seen);
     lower_free(ctx, val_owner);
     lower_free(ctx, consumed);
@@ -98066,7 +98118,7 @@ static __exception int js_regvm_build_baseline(JSContext *ctx, JSFunctionDef *fd
                              NULL /* slot_ok */, NULL /* ok_index */,
                              0 /* n_slots */, 0 /* ns_ok */,
                              NULL, NULL, NULL, NULL, defined,
-                             NULL, NULL, 0 /* live_words */,
+                             NULL /* live */, 0 /* live_words */, NULL /* live_rows */,
                              ident, i, i /* reg_count */, NULL /* slog */,
                              &refused, &why);
         lower_free(ctx, ident);
