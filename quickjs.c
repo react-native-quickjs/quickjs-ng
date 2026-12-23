@@ -110888,6 +110888,9 @@ static JSValue js_string_match(JSContext *ctx, JSValueConst this_val,
     return ret;
 }
 
+static JSRegExp *js_regexp_fast(JSContext *ctx, JSValueConst v);
+static JSValue js_regexp_match_unpatched(JSContext *ctx, JSValueConst rx, JSValueConst S);
+
 static JSValue js_string_match_body(JSContext *ctx, JSValueConst this_val,
                                int argc, JSValueConst *argv, int atom)
 {
@@ -110901,6 +110904,15 @@ static JSValue js_string_match_body(JSContext *ctx, JSValueConst this_val,
         return JS_ThrowTypeError(ctx, "cannot convert to object");
 
     if (JS_IsObject(regexp)) {
+        if (atom == JS_ATOM_Symbol_match && JS_IsString(O) && js_regexp_fast(ctx, regexp)) {
+            /* the regexp's Symbol.match is the builtin one and nothing it reads can run user code */
+            S = JS_ToString(ctx, O);
+            if (JS_IsException(S))
+                return JS_EXCEPTION;
+            result = js_regexp_match_unpatched(ctx, regexp, S);
+            JS_FreeValue(ctx, S);
+            return result;
+        }
         matcher = JS_GetProperty(ctx, regexp, atom);
         if (JS_IsException(matcher))
             return JS_EXCEPTION;
@@ -115287,6 +115299,15 @@ static JSValue js_regexp_Symbol_match(JSContext *ctx, JSValueConst this_val,
     return ret;
 }
 
+/* RegExp.prototype[Symbol.match] of a regexp js_regexp_fast() accepts: `flags`, `exec` and `lastIndex` are the builtin ones, so the flags come
+   from the compiled pattern and a match that is not global is one exec. S is a string. */
+static JSValue js_regexp_match_unpatched(JSContext *ctx, JSValueConst rx, JSValueConst S)
+{
+    if (lre_get_flags(str8(JS_VALUE_GET_OBJ(rx)->u.regexp.bytecode)) & LRE_FLAG_GLOBAL)
+        return js_regexp_match_global_fast(ctx, JS_VALUE_GET_OBJ(rx), S);
+    return js_regexp_exec(ctx, rx, 1, &S);
+}
+
 static JSValue js_regexp_Symbol_match_body(JSContext *ctx, JSValueConst this_val,
                        int argc, JSValueConst *argv)
 {
@@ -115307,10 +115328,8 @@ static JSValue js_regexp_Symbol_match_body(JSContext *ctx, JSValueConst this_val
     if (JS_IsException(S))
         goto exception;
 
-    if (js_regexp_fast(ctx, rx) &&
-        (lre_get_flags(str8(JS_VALUE_GET_OBJ(rx)->u.regexp.bytecode)) &
-         LRE_FLAG_GLOBAL)) {
-        A = js_regexp_match_global_fast(ctx, JS_VALUE_GET_OBJ(rx), S);
+    if (js_regexp_fast(ctx, rx)) {
+        A = js_regexp_match_unpatched(ctx, rx, S);
         if (JS_IsException(A))
             goto exception;
         JS_FreeValue(ctx, S);
