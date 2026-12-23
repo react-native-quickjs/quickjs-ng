@@ -2196,6 +2196,7 @@ typedef struct JSFunctionBytecode {
 #if QJS_REGVM
     uint8_t regvm_call_ready;
     uint8_t regvm_light;
+    uint8_t regvm_light_fast; /* light, and its PIC needs no lazy allocation */
 #endif
     /* The fields every call reads, kept together so a call touches one or two cache lines of the callee's bytecode. */
 #if QJS_REGVM
@@ -2204,7 +2205,10 @@ typedef struct JSFunctionBytecode {
 #endif
     JSContext *realm; /* function realm */
 #if QJS_REGVM
-    uint32_t regvm_frame_need;
+    /* Bytes from a frame's `fr` to its end (the larger of the record and light
+       shapes, rounded to 16), so a light callee is placed directly above its
+       caller without reading the arena top. */
+    uint32_t regvm_end_off;
     uint32_t regvm_light_need;
     /* What regvm_light_open needs to build a light frame of this function, precomputed by regvm_set_frame_shape:
        the offset of the register file in the frame, the number of values between the header and the frame's end, the
@@ -2316,7 +2320,6 @@ typedef struct JSFunctionBytecode {
        records, and uses only light-safe opcodes. `regvm_light_need` is a light
        frame's arena size: the 9-slot prefix, the variable area and the register
        file. */
-    uint8_t regvm_light_fast; /* light, and its PIC needs no lazy allocation */
     /* How many JSValues of a light frame the collector must scan: the whole
        register file the compiled unit may use, which is `regvm_reg_count` plus
        the registers the generator allocates above the program's own (a
@@ -2331,10 +2334,7 @@ typedef struct JSFunctionBytecode {
        `JSValue fr[N]`, sized to the same count, so there is nothing past the
        end. */
     uint32_t regvm_light_scan;
-    /* Bytes from a frame's `fr` to its end (the larger of the record and light
-       shapes, rounded to 16), so a light callee is placed directly above its
-       caller without reading the arena top. */
-    uint32_t regvm_end_off;
+    uint32_t regvm_frame_need;
 #endif
 #if QJS_AOT_PROFILE
     /* AOT profiler record. Lazily allocated, owned by this bytecode. */
