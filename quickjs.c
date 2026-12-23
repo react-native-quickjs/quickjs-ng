@@ -3334,6 +3334,16 @@ static size_t js_late_size(const JSFunctionBytecode *b);
 #ifdef QJS_LATE_CHECK
 static bool js_late_counted(const JSFunctionBytecode *b);
 #endif
+/* A function with a loop can run a baseline program too where the call can go on in an optimized one (see js_loop_head). */
+#define JS_LATE_LOOPS (QJS_REGVM_THREAD && !QJS_REGVM_STEPCHECK)
+/* ROP_debug kinds from here on count at the heads of a baseline program's loops: the kind less this one is the loop's number. In any other
+   program they do nothing. */
+#define JS_LOOP_HEAD_KIND 2
+struct JSRegRun;
+#if JS_LATE_LOOPS
+static bool js_loop_head(JSContext *ctx, struct JSRegRun *f, int loop);
+static bool js_loop_entry(struct JSRegRun *f);
+#endif
 static JSValue js_call_baseline(JSContext *caller_ctx, JSValueConst func_obj, JSValueConst this_obj, JSValueConst new_target,
                                 int argc, JSValueConst *argv, int flags);
 /* -DQJS_LATE_CHECK (test builds) aborts when a baseline program is entered without being counted (see js_call_baseline), and when the count
@@ -31340,6 +31350,7 @@ typedef enum {
     OP_SPECIAL_OBJECT_IMPORT_META,
     OP_SPECIAL_OBJECT_NULL_PROTO,
     OP_SPECIAL_OBJECT_ARG_COUNT,
+    OP_SPECIAL_OBJECT_LOOP_ENTRY, /* whether the call goes on in a loop: see js_loop_entry */
 } OPSpecialObjectEnum;
 
 #define FUNC_RET_AWAIT      0
@@ -39861,6 +39872,11 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_special_object_slow(R
     case OP_SPECIAL_OBJECT_ARG_COUNT:
         val = js_int32(f->argc);
         break;
+#if JS_LATE_LOOPS
+    case OP_SPECIAL_OBJECT_LOOP_ENTRY:
+        val = js_bool(js_loop_entry(f));
+        break;
+#endif
     default:
         JS_ThrowInternalError(ctx, "register VM: bad special object %d", kind);
         T_FAIL();
@@ -45824,6 +45840,8 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 REGVM_CAPTURE_IP_MONO(rpc - 1);   /* before the operand read moves rpc */
                 int dbg_flags = RD_U8();
 #if JS_ENABLE_DEBUGGER
+                if (dbg_flags >= JS_LOOP_HEAD_KIND)
+                    REGVM_NEXT(); /* see js_loop_head */
                 if (unlikely(dbg_flags > JS_DEBUG_TRACE_DEBUGGER_STMT)) {
                     JS_ThrowInternalError(ctx, "invalid debugger trap kind: %d",
                                           dbg_flags);
@@ -47702,6 +47720,9 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                     break;
                 case OP_SPECIAL_OBJECT_ARG_COUNT:
                     val = js_int32(argc);
+                    break;
+                case OP_SPECIAL_OBJECT_LOOP_ENTRY:
+                    val = JS_FALSE; /* written while a call ran it; here it starts at its start */
                     break;
                 default:
                     JS_ThrowInternalError(caller_ctx,
@@ -50269,6 +50290,9 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                     case OP_SPECIAL_OBJECT_ARG_COUNT:
                         val = js_int32(f->argc);
                         break;
+                    case OP_SPECIAL_OBJECT_LOOP_ENTRY:
+                        val = JS_FALSE; /* written while a call ran it; here it starts at its start */
+                        break;
                     default:
                         JS_ThrowInternalError(ctx,
                                               "register VM: bad special object %d", kind);
@@ -50444,6 +50468,13 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
         case ROP_debug:
      {
                     int dbg_flags = RD_U8();
+                    if (dbg_flags >= JS_LOOP_HEAD_KIND) {
+                        if (js_loop_head(ctx, f, dbg_flags - JS_LOOP_HEAD_KIND)) {
+                            f->ret = JS_UNDEFINED; /* nobody sees it: js_call_baseline goes on with the call */
+                            return REGVM_COLD_RET;
+                        }
+                        REGVM_NEXT();
+                    }
     #if JS_ENABLE_DEBUGGER
                     if (unlikely(dbg_flags > JS_DEBUG_TRACE_DEBUGGER_STMT)) {
                         JS_ThrowInternalError(ctx, "invalid debugger trap kind: %d",
@@ -56544,6 +56575,11 @@ typedef struct JSFunctionDef {
     /* Lower with the baseline tier from the start (JS_EVAL_FLAG_FAST_COMPILE
        or the runtime's fast compile mode); inner functions inherit it. */
     uint8_t regvm_fast;
+    uint8_t loop_marks;    /* a baseline program whose loop heads count */
+    uint8_t loop_refused;  /* one of them has values on the operand stack: an optimized program was made instead */
+    uint8_t loop_entry;    /* a program that a call can enter at a loop head: its variables start with what the frame holds */
+    uint16_t *loop_labels; /* the labels of the marked heads */
+    int loop_count;
     /* Lower without the instructions that fuse several stack opcodes' effects into one register op the AOT generator's analyses do not model
        (field-template apply, store runs, undefined/null stores, cell and binding checks): the code the generator reads. */
     uint8_t regvm_unfused;
@@ -74053,8 +74089,13 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
 
     js_free(ctx, s->jump_slots);
     s->jump_slots = NULL;
-    js_free(ctx, s->label_slots);
-    s->label_slots = NULL;
+#if QJS_REGVM
+    if (!s->loop_marks) /* else their addresses are used once more */
+#endif
+    {
+        js_free(ctx, s->label_slots);
+        s->label_slots = NULL;
+    }
     while (d3_k < d3_n) {
         JSObjLitSite *st = &s->objlit_sites[d3_ev[d3_k++].site];
 
@@ -90908,7 +90949,7 @@ static int regvm_try_array_const(JSContext *ctx, JSFunctionDef *fd,
     uint32_t seen = 0;
     int na, s, j, k, idx;
 
-    if (af->n_ops != 3 || af->ops[1] != REGVM_WIN(0))
+    if (af->n_ops != 3 || af->ops[1] != REGVM_WIN(0) || fd->loop_entry) /* that program adds no constant */
         return 0;
     na = af->ops[2];
     if (na < 2 || na > JS_ARRAY_INLINE_MAX || i < na)
@@ -91851,6 +91892,18 @@ static int regvm_stack_has(const int *stack, int n, int v)
         if (stack[i] == v)
             return 1;
     return 0;
+}
+
+/* Whether a block is entered by a branch back. */
+static bool regvm_is_loop_head(int b, const int *pred_off, const int *pred)
+{
+    int k;
+
+    for (k = pred_off[b]; k < pred_off[b + 1]; k++) {
+        if (pred[k] >= b)
+            return true;
+    }
+    return false;
 }
 
 static int regvm_encode_step_hook(void *opaque, const JSFunctionDef *fd,
@@ -93231,6 +93284,15 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
        itself, or undefined for a local. An unread value gets no instruction or
        register. */
     if (ns_ok > 0) {
+        /* the variables of a call that goes on in a loop come first; the register is written again below */
+        for (u = 0; fd->loop_entry && u < n_slots; u++) {
+            if (entry_val[u] >= 0 && entry_val[u] < n_values && ireg[entry_val[u]] >= 0) {
+                int32_t ops[2] = { entry_val[u], OP_SPECIAL_OBJECT_LOOP_ENTRY };
+                if (regvm_ir_add(ctx, &ir, ROP_special_object, 0, ops, 2))
+                    REGVM_UNENCODABLE("IR allocation failed (loop entry)");
+                break;
+            }
+        }
         for (u = 0; u < n_slots; u++) {
             int32_t ops[2];
             int v = entry_val[u];
@@ -93241,6 +93303,13 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                 ops[1] = u - fd->var_count;
                 if (regvm_ir_add(ctx, &ir, ROP_get_arg, 0, ops, 2)) {
                     REGVM_UNENCODABLE("IR allocation failed (entry arg value)");
+                    break;
+                }
+            } else if (fd->loop_entry) {
+                ops[0] = v;
+                ops[1] = u;
+                if (regvm_ir_add(ctx, &ir, ROP_get_local, 0, ops, 2)) {
+                    REGVM_UNENCODABLE("IR allocation failed (entry variable)");
                     break;
                 }
             } else {
@@ -93256,7 +93325,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
         goto refused;
 
     for (b = 0; b < n_blocks; b++) {
-        int two, pre_e, stub_here = -1, term_branch, last_pos;
+        int two, pre_e, stub_here = -1, term_branch, last_pos, head_insn;
         if (in_depth[b] < 0)
             continue;
         two = (succ[b * 2] >= 0 && succ[b * 2 + 1] >= 0 &&
@@ -93284,6 +93353,24 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
             scratch[i] = ent[ent_off[b] + i];
         for (i = 0; ns_ok > 0 && i < ns_ok; i++)
             sval[i] = senc[b * ns_ok + i];
+        head_insn = -1;
+        if (fd->loop_marks && regvm_is_loop_head(b, pred_off, pred)) {
+            int32_t kind = JS_LOOP_HEAD_KIND + fd->loop_count;
+
+            for (i = 0; i < fd->label_count && !(fd->label_slots[i].ref_count > 0 && fd->label_slots[i].addr == bstart[b]); i++)
+                continue;
+            if (i == fd->label_count) {
+                JS_ThrowInternalError(ctx, "regvm: a loop head without a label");
+                rc = -1;
+                goto done;
+            }
+            fd->loop_labels[fd->loop_count++] = i;
+            head_insn = ir.n_insns;
+            if (regvm_ir_add(ctx, &ir, ROP_debug, bstart[b], &kind, 1)) {
+                REGVM_UNENCODABLE("IR allocation failed (loop head)");
+                break;
+            }
+        }
         for (pos = bstart[b]; pos < bstart[b + 1];
              pos += short_opcode_info(bc[pos]).size) {
             int is_term = (pos + short_opcode_info(bc[pos]).size >= bstart[b + 1]);
@@ -93327,6 +93414,8 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
         }
         if (unencodable)
             break;
+        if (head_insn >= 0)
+            pc_to_insn[bstart[b]] = head_insn;
         /* a fall-through predecessor's moves run at the end of its block */
         if (!term_branch && pre_e >= 0 &&
             regvm_emit_edge_moves(ctx, &ir, ireg, bstart[b], ev_dst, ev_src,
@@ -94341,7 +94430,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
             for (k = 0; k < fd->var_count; k++)
                 if (!(slot_ok[k] && ok_index[k] >= 0))
                     hi = k;
-            if (hi + 1 < vc)
+            if (hi + 1 < vc && !fd->loop_entry) /* there the frame owns the first values of all */
                 vc = hi + 1;
         }
         if (vc < 0)
@@ -95492,7 +95581,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
             for (u = 0; u < nslots; u++) {
                 int v = entry_val[u];
                 if (v >= 0 && v < n_values)
-                    val_owner[v] = (u >= fd->var_count) ? REG_VALUE_OWNED
+                    val_owner[v] = (u >= fd->var_count || fd->loop_entry) ? REG_VALUE_OWNED
                                                         : REG_VALUE_PRIMITIVE;
             }
         }
@@ -96668,6 +96757,14 @@ static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd)
             fd->regvm_conservative = 0;
             if (js_regvm_build_baseline(ctx, fd, is_leader, &deferred))
                 goto done;
+            if (fd->loop_refused) {
+                fd->loop_marks = 0;
+                fd->regvm_fast = 0;
+                if (js_regvm_build_cfg(ctx, fd, is_leader, &deferred))
+                    goto done;
+                if (deferred && js_regvm_build_baseline(ctx, fd, is_leader, &deferred))
+                    goto done;
+            }
             if (deferred) {
                 rc = 0;
                 goto done;
@@ -97518,6 +97615,26 @@ static __exception int js_regvm_build_baseline(JSContext *ctx, JSFunctionDef *fd
                */
             goto done;
         }
+    }
+    if (fd->loop_marks) {
+        int n = 0;
+
+        for (b = 0; b < B.n_blocks; b++) {
+            if (B.in_depth[b] >= 0 && regvm_is_loop_head(b, B.pred_off, B.pred)) {
+                n++;
+                if (B.in_depth[b] != 0)
+                    fd->loop_refused = 1;
+            }
+        }
+        if (n > 255 - JS_LOOP_HEAD_KIND)
+            fd->loop_refused = 1;
+        if (fd->loop_refused) {
+            rc = 0;
+            goto done;
+        }
+        fd->loop_labels = js_malloc(ctx, sizeof(fd->loop_labels[0]) * max_int(n, 1));
+        if (!fd->loop_labels)
+            goto done;
     }
     if (regvm_baseline_ident(ctx, &B))
         goto done;
@@ -98798,15 +98915,41 @@ typedef struct JSLateBody {
     uint16_t outer_eval : 1;
     uint16_t regvm_fast : 1;
     uint16_t baseline_first : 1; /* see js_late_call */
+    uint16_t has_loop : 1;       /* and its loop heads count */
     uint16_t data[];
 } JSLateBody;
 
 /* What the lowering of a baseline program allocated. */
 typedef struct JSBaselineBlock {
     JSLateBody *late; /* what the optimized program is made from */
-    uint32_t active;  /* the calls that run the baseline program now */
-    uint8_t code[];
+    struct JSBaselineCall *call; /* the innermost of the calls that run the program now */
+    uint32_t active;  /* their number */
+    uint32_t loop_count;
+    uint32_t loop_limit; /* the loop heads that one of them passes before it leaves the program */
+    uint8_t code[];   /* the labels of the loop heads (uint16_t), then the program */
 } JSBaselineBlock;
+
+/* A lowered program that the function does not have yet. */
+typedef struct JSLateLowered {
+    JSFunctionDef fd;
+    JSObjLitTemplate *objlit_tab;
+    int objlit_count;
+    int stack_size;
+    int how;
+    size_t pool_size; /* what is in front of the program in `block` */
+    uint8_t *block;
+} JSLateLowered;
+
+/* A call that runs a baseline program. */
+typedef struct JSBaselineCall {
+    struct JSBaselineCall *prev;
+    JSLateLowered *enter; /* the program in which the call goes on */
+    JSValue *vals;        /* room for the variables and the arguments; NULL if the call cannot go on in another program */
+    int nargs;
+    uint32_t jumps, limit; /* the loop heads passed so far, and how many are too many */
+    bool full;            /* `vals` has the variables */
+    bool entered;         /* the program begins at the loop head */
+} JSBaselineCall;
 
 static inline bool js_has_baseline(const JSFunctionBytecode *b)
 {
@@ -98884,8 +99027,11 @@ static size_t js_late_size(const JSFunctionBytecode *b)
 {
     if (!b->is_lazy)
         return b->regvm_len;
-    if (js_has_baseline(b))
-        return sizeof(JSBaselineBlock) + b->regvm_len + js_late_body_size(((JSBaselineBlock *)b->late_block)->late);
+    if (js_has_baseline(b)) {
+        const JSBaselineBlock *base = b->late_block;
+
+        return sizeof(*base) + base->loop_count * sizeof(uint16_t) + b->regvm_len + js_late_body_size(base->late);
+    }
     return js_late_body_size(b->late);
 }
 
@@ -98981,17 +99127,21 @@ static void js_late_unpack(uint8_t *code, int len, const uint8_t *p)
     }
 }
 
-/* Whether the first call of the function runs a baseline program: one without a branch back, so a call runs each instruction once at most, and
-   that cannot be suspended. A function that names itself is likely to be on the stack at its second call, when it could not be replaced. */
-static bool js_late_baseline_first(const JSFunctionDef *fd)
+/* Whether the first call of the function runs a baseline program: one that cannot be suspended. Without a branch back a call runs each
+   instruction once at most. With one the call can go on in an optimized program (js_loop_head): nothing else may refer to its frame then, so
+   no variable is captured and there is no arguments object. *phas_loop tells which it is. A function that names itself is likely to be on the
+   stack at its second call, when it could not be replaced. */
+static bool js_late_baseline_first(const JSFunctionDef *fd, bool *phas_loop)
 {
 #if QJS_AOT_PROFILE || QJS_AOT_GEN
     (void)fd;
+    *phas_loop = false;
     return false;
 #else
     const uint8_t *code = fd->byte_code.buf;
     int pos, i;
 
+    *phas_loop = false;
     if (fd->regvm_fast || fd->func_kind != JS_FUNC_NORMAL || fd->func_var_idx >= 0)
         return false;
     for (i = 0; i < fd->closure_var_count; i++) {
@@ -99012,7 +99162,20 @@ static bool js_late_baseline_first(const JSFunctionDef *fd)
         default:
             continue;
         }
-        if (code[pos] != OP_label && fd->label_slots[label].pos2 <= pos)
+        if (code[pos] != OP_label && fd->label_slots[label].pos2 <= pos) {
+            if (opcode_info[code[pos]].fmt != OP_FMT_label)
+                return false;
+            *phas_loop = true;
+        }
+    }
+    if (!*phas_loop)
+        return true;
+    if (!JS_LATE_LOOPS || fd->var_ref_count != 0 || fd->has_eval_call || fd->var_object_idx >= 0 || fd->arg_var_object_idx >= 0 ||
+        fd->arguments_var_idx >= 0 || fd->arguments_arg_idx >= 0)
+        return false;
+    for (pos = 0; pos < fd->byte_code.size; pos += opcode_info[code[pos]].size) {
+        /* these loops keep values on the operand stack */
+        if (code[pos] == OP_for_of_start || code[pos] == OP_for_in_start)
             return false;
     }
     return true;
@@ -99023,6 +99186,7 @@ static bool js_late_baseline_first(const JSFunctionDef *fd)
 static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode *b)
 {
     int len = fd->byte_code.size, i, n = 0, packed_len;
+    bool has_loop;
     JSLateBody *l;
     JSLateLabel *labels;
     uint8_t *packed;
@@ -99053,7 +99217,8 @@ static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, 
     l->has_eval_call = fd->has_eval_call;
     l->outer_eval = regvm_eval_around(fd);
     l->regvm_fast = fd->regvm_fast;
-    l->baseline_first = js_late_baseline_first(fd);
+    l->baseline_first = js_late_baseline_first(fd, &has_loop);
+    l->has_loop = has_loop;
     labels = js_late_labels(l);
     for (i = 0; i < fd->label_count; i++) {
         labels[i].ref_count = fd->label_slots[i].ref_count;
@@ -99211,50 +99376,61 @@ enum {
     JS_LATE_OPTIMIZE, /* there is no program yet */
     JS_LATE_BASELINE,
     JS_LATE_REPLACE,  /* the baseline program by an optimized one; no activation of the function is on the stack */
+    JS_LATE_ENTER,    /* the baseline program by an optimized one that the only activation goes on in, at a loop head */
 };
 
-/* Lowers a function that waited for its first call. The passes work on a definition rebuilt from the function, whose variables they use
-   in place; a constant they add goes to a new pool.
-   JS_LATE_OPTIMIZE uses up the program: if memory runs out every later call fails. The others work on a copy. If a baseline program cannot be
-   made the call fails, and a later one can succeed. It adds no constant, so the optimized program is made from the same function. If that one
-   cannot be made the function keeps its baseline program, there is no error, and a later call tries again. */
-static __exception int js_lower_late_function(JSContext *ctx, JSFunctionBytecode *b, int how)
+#define JS_LATE_ENTER_SIZE 7 /* the instructions in front of the program: OP_special_object, OP_if_true */
+
+/* Frees what js_late_prepare made. */
+static void js_late_free_lowered(JSContext *ctx, JSFunctionBytecode *b, JSLateLowered *r)
 {
-    JSBaselineBlock *base = how == JS_LATE_REPLACE ? b->late_block : NULL;
-    JSLateBody *l = base ? base->late : b->late;
+    JSFunctionDef *fd = &r->fd;
+    int i;
+
+    js_free_objlit_tab(ctx->rt, r->objlit_tab, r->objlit_count);
+    for (i = b->cpool_count; i < fd->cpool_count; i++)
+        JS_FreeValue(ctx, fd->cpool[i]);
+    js_free(ctx, fd->regvm_code);
+    js_free(ctx, fd->regvm_src_pc);
+    js_free(ctx, fd->regvm_fill);
+    js_free(ctx, fd->regvm_rcc);
+    js_free(ctx, fd->loop_labels);
+    dbuf_free(&fd->pc2line);
+    dbuf_free(&fd->byte_code);
+    js_free(ctx, fd->cpool);
+    js_free(ctx, r->block);
+}
+
+/* Makes a program of a function that waited for its first call; the function does not change. The passes work on a definition rebuilt from
+   the function, whose variables they use in place; a constant they add goes to a new pool. JS_LATE_OPTIMIZE uses up the program: if memory
+   runs out every later call fails. The others work on a copy. A baseline program and one for JS_LATE_ENTER add no constant, so the optimized
+   program is made from the same function.
+   JS_LATE_ENTER: the program begins with a branch to `label`, taken by the call that goes on there (js_loop_entry). Any other call runs it from
+   its start. */
+static __exception int js_late_prepare(JSContext *ctx, JSFunctionBytecode *b, int how, int label, JSLateLowered *r)
+{
+    JSLateBody *l = js_has_baseline(b) ? ((JSBaselineBlock *)b->late_block)->late : b->late;
     JSObjLitTemplate *old_tab = b->objlit_tab;
     int old_tab_count = b->objlit_count;
     JSObjLitSite *sites = l->objlit_sites;
-    JSFunctionDef fds, *fd = &fds;
-    int i, k, stack_size, ret = -1;
-    size_t pool_size = 0;
-    uint8_t *block, *code;
+    JSFunctionDef *fd = &r->fd;
+    int i, k, ret = -1, shift = how == JS_LATE_ENTER ? JS_LATE_ENTER_SIZE : 0;
+    int len = l->code_len + shift;
+    uint8_t *code;
     JSLateLabel *labels;
-    JSValue pending;
 
-    if (b->lazy_failed) {
-        JS_ThrowOutOfMemory(ctx);
-        return -1;
-    }
-    if (js_check_stack_overflow(ctx->rt, JS_LATE_STACK)) {
-        if (how == JS_LATE_REPLACE)
-            return 0;
-        JS_ThrowStackOverflow(ctx);
-        return -1;
-    }
-    /* a caller can have one that it went on without; it stays what it is unless this call fails */
-    pending = JS_GetException(ctx);
     /* the passes allocate: the constants must be traced */
     js_fnbc_gc_force_trace(ctx->rt, b);
 
-    memset(fd, 0, sizeof(*fd));
+    memset(r, 0, sizeof(*r));
+    r->how = how;
     fd->ctx = ctx;
     init_list_head(&fd->child_list);
     js_dbuf_init(ctx, &fd->byte_code);
     js_dbuf_init(ctx, &fd->pc2line);
     fd->label_slots = js_malloc(ctx, sizeof(fd->label_slots[0]) * max_int(l->label_count, 1));
     fd->cpool = js_malloc(ctx, sizeof(fd->cpool[0]) * max_int(b->cpool_count, 1));
-    code = js_malloc(ctx, l->code_len);
+    code = js_malloc(ctx, len);
     if (how != JS_LATE_OPTIMIZE && l->objlit_count && fd->label_slots && fd->cpool && code)
         sites = js_late_copy_sites(ctx, l);
     if (!fd->label_slots || !fd->cpool || !code || (l->objlit_count && !sites)) {
@@ -99263,8 +99439,7 @@ static __exception int js_lower_late_function(JSContext *ctx, JSFunctionBytecode
         js_free(ctx, fd->cpool);
         js_free(ctx, code);
         js_fnbc_gc_update(ctx->rt, b);
-        ret = base ? 0 : -1;
-        goto end;
+        return -1;
     }
     if (b->cpool_count)
         memcpy(fd->cpool, b->cpool, sizeof(fd->cpool[0]) * b->cpool_count);
@@ -99275,14 +99450,25 @@ static __exception int js_lower_late_function(JSContext *ctx, JSFunctionBytecode
         LabelSlot *ls = &fd->label_slots[i];
         ls->ref_count = labels[i].ref_count;
         ls->pos = ls->addr = -1;
-        ls->pos2 = labels[i].pos == 0xffff ? -1 : labels[i].pos;
+        ls->pos2 = labels[i].pos == 0xffff ? -1 : labels[i].pos + shift;
         ls->first_reloc = NULL;
     }
-    js_late_unpack(code, l->code_len, js_late_code(l));
+    js_late_unpack(code + shift, l->code_len, js_late_code(l));
     if (how != JS_LATE_OPTIMIZE)
-        js_late_dup_atoms(ctx, code, l->code_len);
+        js_late_dup_atoms(ctx, code + shift, l->code_len);
+    if (shift) {
+        code[0] = OP_special_object;
+        code[1] = OP_SPECIAL_OBJECT_LOOP_ENTRY;
+        code[2] = OP_if_true;
+        put_u32(code + 3, label);
+        fd->label_slots[label].ref_count++;
+        for (i = 0; i < l->objlit_count; i++) {
+            if (sites[i].pos >= 0)
+                sites[i].pos += shift;
+        }
+    }
     fd->byte_code.buf = code;
-    fd->byte_code.size = fd->byte_code.allocated_size = l->code_len;
+    fd->byte_code.size = fd->byte_code.allocated_size = len;
     fd->objlit_sites = l->objlit_count ? sites : NULL;
     fd->objlit_count = l->objlit_count;
     fd->is_strict_mode = b->is_strict_mode;
@@ -99302,12 +99488,14 @@ static __exception int js_lower_late_function(JSContext *ctx, JSFunctionBytecode
     fd->var_ref_count = b->var_ref_count;
     fd->closure_var = b->closure_var;
     fd->closure_var_count = b->closure_var_count;
-    fd->jump_size = l->jump_size;
+    fd->jump_size = l->jump_size + (shift != 0);
     fd->source_loc_size = l->source_loc_size;
     for (i = k = 0; i < 9; i++)
         *js_late_special(fd, i) = (l->special >> i) & 1 ? l->data[k++] : -1;
     fd->outer_eval = l->outer_eval;
     fd->regvm_fast = l->regvm_fast || how == JS_LATE_BASELINE;
+    fd->loop_marks = how == JS_LATE_BASELINE && l->has_loop;
+    fd->loop_entry = how == JS_LATE_ENTER;
 
     if (how == JS_LATE_OPTIMIZE) {
         /* the program and the sites are the passes' now */
@@ -99316,16 +99504,75 @@ static __exception int js_lower_late_function(JSContext *ctx, JSFunctionBytecode
     }
     b->objlit_tab = NULL;
     b->objlit_count = 0;
-    if (js_lower_function(ctx, fd, &stack_size) || js_set_objlits(ctx, fd, b))
+    if (js_lower_function(ctx, fd, &r->stack_size) || js_set_objlits(ctx, fd, b))
         goto done;
-    if (fd->cpool_count > b->cpool_count)
-        pool_size = sizeof(b->cpool[0]) * fd->cpool_count;
-    assert(how != JS_LATE_BASELINE || pool_size == 0);
-    if (how == JS_LATE_BASELINE)
-        pool_size = sizeof(JSBaselineBlock);
-    block = js_malloc(ctx, pool_size + fd->regvm_len);
-    if (!block)
+    if (fd->loop_refused)
+        r->how = JS_LATE_OPTIMIZE;
+    if (r->how == JS_LATE_BASELINE || r->how == JS_LATE_ENTER) {
+        assert(fd->cpool_count == b->cpool_count);
+        r->pool_size = sizeof(JSBaselineBlock) + fd->loop_count * sizeof(fd->loop_labels[0]);
+    } else if (fd->cpool_count > b->cpool_count) {
+        r->pool_size = sizeof(b->cpool[0]) * fd->cpool_count;
+    }
+    r->block = js_malloc(ctx, r->pool_size + fd->regvm_len);
+    if (!r->block)
         goto done;
+    r->objlit_tab = b->objlit_tab;
+    r->objlit_count = b->objlit_count;
+    ret = 0;
+ done:
+    if (ret) {
+        if (how == JS_LATE_OPTIMIZE)
+            b->lazy_failed = 1;
+        /* the atoms of the program stay alive: the pass that failed may have released some of them already */
+        r->objlit_tab = b->objlit_tab;
+        r->objlit_count = b->objlit_count;
+        js_late_free_lowered(ctx, b, r);
+    }
+    b->objlit_tab = old_tab;
+    b->objlit_count = old_tab_count;
+    js_free(ctx, fd->label_slots);
+    js_free(ctx, fd->jump_slots);
+    js_free(ctx, fd->source_loc_slots);
+    js_free(ctx, fd->regvm_nip_pop);
+    free_objlit_sites(ctx, fd);
+    js_fnbc_gc_update(ctx->rt, b);
+    return ret;
+}
+
+/* How many loop heads a call passes in a baseline program. The end of a loop is not known at its head, so any number is wrong for some loop; at
+   this one the optimized program has not paid for itself yet in most. What the move costs grows with the function, and what a turn gains does
+   not, so a larger function waits longer. */
+#ifndef JS_LOOP_LIMIT
+#define JS_LOOP_LIMIT 500
+#endif
+#define JS_LOOP_LIMIT_CODE 1024
+static uint32_t js_loop_limit(uint32_t code_len)
+{
+    return code_len <= JS_LOOP_LIMIT_CODE ? JS_LOOP_LIMIT : (uint64_t)JS_LOOP_LIMIT * code_len / JS_LOOP_LIMIT_CODE;
+}
+
+/* Gives the function the program that js_late_prepare made, in place of the baseline program it may have. No activation may be using that
+   one. It cannot fail. */
+static void js_late_commit(JSContext *ctx, JSFunctionBytecode *b, JSLateLowered *r)
+{
+    JSBaselineBlock *base = js_has_baseline(b) ? b->late_block : NULL;
+    JSLateBody *l = base ? base->late : b->late;
+    JSFunctionDef *fd = &r->fd;
+    int i;
+
+    js_fnbc_gc_force_trace(ctx->rt, b);
+    if (r->how == JS_LATE_BASELINE || r->how == JS_LATE_ENTER) {
+        JSBaselineBlock *nb = (JSBaselineBlock *)r->block;
+
+        nb->late = l;
+        nb->call = base ? base->call : NULL;
+        nb->active = base ? base->active : 0;
+        nb->loop_count = fd->loop_count;
+        nb->loop_limit = js_loop_limit(l->code_len);
+        if (fd->loop_count)
+            memcpy(nb->code, fd->loop_labels, fd->loop_count * sizeof(fd->loop_labels[0]));
+    }
     if (base) {
         /* the baseline program goes, with its caches, its table of positions and its literal templates */
         js_free_regvm_pic(ctx->rt, b);
@@ -99333,33 +99580,30 @@ static __exception int js_lower_late_function(JSContext *ctx, JSFunctionBytecode
         js_free(ctx, b->regvm_rcc);
         js_free(ctx, b->pc2line_buf);
         regvm_map_atoms(b->regvm_code, b->regvm_len, 1, regvm_free_atom, ctx->rt);
-        js_free_objlit_tab(ctx->rt, old_tab, old_tab_count);
+        js_free_objlit_tab(ctx->rt, b->objlit_tab, b->objlit_count);
         js_free(ctx, base);
         b->args_captured = 0;
     }
-    if (how == JS_LATE_BASELINE) {
-        base = (JSBaselineBlock *)block;
-        base->late = l;
-        base->active = 0;
-    } else if (pool_size) {
-        memcpy(block, fd->cpool, pool_size);
-        b->cpool = (JSValue *)block;
+    b->objlit_tab = r->objlit_tab;
+    b->objlit_count = r->objlit_count;
+    if (fd->cpool_count > b->cpool_count) {
+        memcpy(r->block, fd->cpool, r->pool_size);
+        b->cpool = (JSValue *)r->block;
         b->cpool_count = fd->cpool_count;
     }
     b->ic_count = fd->ic_count;
-    b->stack_size = stack_size;
+    b->stack_size = r->stack_size;
     b->var_ref_count = fd->var_ref_count;
-    js_set_program(ctx, fd, b, block + pool_size);
+    js_set_program(ctx, fd, b, r->block + r->pool_size);
     for (i = 0; i < b->arg_count; i++)
         if (b->vardefs[i].is_captured)
             b->args_captured = 1;
     js_set_pc2line(ctx, fd, b);
-    fd->pc2line.buf = NULL;
-    if (how != JS_LATE_BASELINE) {
+    if (r->how == JS_LATE_OPTIMIZE || r->how == JS_LATE_REPLACE) {
         b->is_lazy = 0;
         js_free_late_body(ctx->rt, l);
     }
-    b->late_block = block;
+    b->late_block = r->block;
 #if QJS_REGVM_RECORD
     regvm_set_call_desc(ctx->rt->regvm_rop_info, b);
 #elif QJS_AOT
@@ -99374,42 +99618,48 @@ static __exception int js_lower_late_function(JSContext *ctx, JSFunctionBytecode
     if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_FINAL))
         js_dump_function_bytecode(ctx, b);
 #endif
-    ret = 0;
- done:
-    if (ret) {
-        if (how == JS_LATE_OPTIMIZE)
-            b->lazy_failed = 1;
-        js_free_objlit_tab(ctx->rt, b->objlit_tab, b->objlit_count);
-        b->objlit_tab = old_tab;
-        b->objlit_count = old_tab_count;
-        /* the atoms of the program stay alive: the pass that failed may have released some of them already */
-        for (i = b->cpool_count; i < fd->cpool_count; i++)
-            JS_FreeValue(ctx, fd->cpool[i]);
-        js_free(ctx, fd->regvm_code);
-        js_free(ctx, fd->regvm_src_pc);
-        js_free(ctx, fd->regvm_fill);
-        js_free(ctx, fd->regvm_rcc);
-        dbuf_free(&fd->pc2line);
-    }
     dbuf_free(&fd->byte_code);
     js_free(ctx, fd->cpool);
-    js_free(ctx, fd->label_slots);
-    js_free(ctx, fd->jump_slots);
-    js_free(ctx, fd->source_loc_slots);
-    js_free(ctx, fd->regvm_nip_pop);
-    free_objlit_sites(ctx, fd);
-    if (how == JS_LATE_REPLACE)
-        ret = 0;
+    js_free(ctx, fd->loop_labels);
     js_fnbc_gc_update(ctx->rt, b);
- end:
-    if (ret) {
-        JS_FreeValue(ctx, pending);
-    } else {
-        /* the one there is now is of a replacement that failed, or of an allocation the passes can do without */
-        JS_FreeValue(ctx, JS_GetException(ctx));
-        ctx->rt->current_exception = pending;
+}
+
+/* Puts back the exception that was pending before a lowering that succeeded, or that the caller does without. */
+static void js_late_restore_exception(JSContext *ctx, JSValue pending)
+{
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    ctx->rt->current_exception = pending;
+}
+
+/* Gives the function a program. If the one that replaces a baseline program cannot be made the function keeps that one, there is no error,
+   and a later call tries again. */
+static __exception int js_lower_late_function(JSContext *ctx, JSFunctionBytecode *b, int how)
+{
+    JSLateLowered r;
+    JSValue pending;
+    int ret;
+
+    if (b->lazy_failed) {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
     }
-    return ret;
+    if (js_check_stack_overflow(ctx->rt, JS_LATE_STACK)) {
+        if (how == JS_LATE_REPLACE)
+            return 0;
+        JS_ThrowStackOverflow(ctx);
+        return -1;
+    }
+    /* a caller can have one that it went on without; it stays what it is unless this call fails */
+    pending = JS_GetException(ctx);
+    ret = js_late_prepare(ctx, b, how, -1, &r);
+    if (!ret)
+        js_late_commit(ctx, b, &r);
+    if (ret && how != JS_LATE_REPLACE) {
+        JS_FreeValue(ctx, pending);
+        return -1;
+    }
+    js_late_restore_exception(ctx, pending);
+    return 0;
 }
 
 /* Whether the next call of the function runs a baseline program. */
@@ -99445,6 +99695,82 @@ static bool js_late_counted(const JSFunctionBytecode *b)
 }
 #endif
 
+#if JS_LATE_LOOPS
+/* At the head of a loop of a baseline program: whether the call leaves the program. An optimized one that can be entered at this head is made
+   first; if that fails the loop goes on here, and tries again after twice as many heads. Nothing is on the operand stack, so the variables and
+   the arguments are all there is: they move to `vals`, the frame ends as any other does, and js_call_baseline goes on with the call. */
+static no_inline bool js_loop_leave(JSContext *ctx, JSRegRun *f, int loop)
+{
+    JSRuntime *rt = ctx->rt;
+    JSFunctionBytecode *b = f->b;
+    JSBaselineBlock *base = b->late_block;
+    JSBaselineCall *call = base->call;
+    JSValue pending;
+    JSLateLowered *r;
+    int i, k, ret;
+
+    call->limit = call->jumps > UINT32_MAX / 2 ? UINT32_MAX : call->jumps * 2;
+    /* another call of the function computes its position from the program */
+    if (base->active != 1 || !call->vals || js_check_stack_overflow(rt, JS_LATE_STACK))
+        return false;
+    pending = JS_GetException(ctx);
+    r = js_malloc(ctx, sizeof(*r));
+    ret = r ? js_late_prepare(ctx, b, JS_LATE_ENTER, ((uint16_t *)base->code)[loop], r) : -1;
+    js_late_restore_exception(ctx, pending);
+    if (!ret && js_check_stack_overflow(rt, sizeof(JSValue) * ((size_t)r->fd.regvm_reg_count + b->var_count + call->nargs + REGVM_HS))) {
+        /* the call must not fail for want of the stack that it goes on with */
+        free_bytecode_atoms(rt, r->fd.byte_code.buf, r->fd.byte_code.size, r->fd.use_short_opcodes);
+        js_late_free_lowered(ctx, b, r);
+        ret = -1;
+    }
+    if (ret) {
+        js_free(ctx, r);
+        return false;
+    }
+    call->enter = r;
+    for (i = 0; i < b->var_count; i++) {
+        call->vals[i] = f->var_buf[i];
+        f->var_buf[i] = JS_UNDEFINED;
+    }
+    k = f->sf->arg_count;
+    for (i = 0; i < call->nargs; i++)
+        call->vals[b->var_count + i] = js_dup(i < k ? f->arg_buf[i] : f->argv[i]);
+#ifdef QJS_LATE_CHECK
+    JS_RunGC(rt);
+#endif
+    call->full = true;
+    return true;
+}
+
+static bool js_loop_head(JSContext *ctx, JSRegRun *f, int loop)
+{
+    JSBaselineCall *call;
+
+    if (!js_has_baseline(f->b)) /* a program that was written while it ran */
+        return false;
+    call = ((JSBaselineBlock *)f->b->late_block)->call;
+    if (likely(++call->jumps < call->limit))
+        return false;
+    return js_loop_leave(ctx, f, loop);
+}
+
+/* At the start of a program that can be entered at a loop head: whether this call goes on there. If so the variables go to the frame. */
+static bool js_loop_entry(JSRegRun *f)
+{
+    JSFunctionBytecode *b = f->b;
+    JSBaselineCall *call;
+
+    if (!js_has_baseline(b))
+        return false;
+    call = ((JSBaselineBlock *)b->late_block)->call;
+    if (call->full) {
+        call->full = false;
+        memcpy(f->var_buf, call->vals, sizeof(call->vals[0]) * b->var_count);
+    }
+    return call->entered;
+}
+#endif
+
 /* Runs the baseline program of a function, counted. This is the only way in: the function is not regvm_call_ready, so no register frame is made
    for it by a call instruction, and it is not bound to compiled code. The way out is the return, for exceptions too. It cannot be suspended.
    The stack bounds the count. */
@@ -99453,12 +99779,41 @@ static no_inline JSValue js_call_baseline(JSContext *caller_ctx, JSValueConst fu
 {
     JSFunctionBytecode *b = JS_VALUE_GET_OBJ(func_obj)->u.func.function_bytecode;
     JSBaselineBlock *base = b->late_block;
+    JSBaselineCall call;
     JSValue ret, held = js_dup(JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b)); /* the call can drop the last function that has it */
+    int i;
 
+    memset(&call, 0, sizeof(call));
+    call.prev = base->call;
+    if (base->loop_count) {
+        size_t size;
+
+        call.nargs = max_int(argc, b->arg_count);
+        call.limit = base->loop_limit;
+        size = sizeof(JSValue) * ((size_t)b->var_count + call.nargs + 1);
+        if (!js_check_stack_overflow(caller_ctx->rt, size))
+            call.vals = alloca(size);
+    }
+    base->call = &call;
     base->active++;
     JS_LATE_ASSERT(base->active != 0);
     ret = JS_CallInternal(caller_ctx, func_obj, this_obj, new_target, argc, argv, flags | JS_CALL_FLAG_BASELINE);
-    JS_LATE_ASSERT(js_has_baseline(b) && b->late_block == base && base->active != 0);
+    JS_LATE_ASSERT(js_has_baseline(b) && b->late_block == base && base->active != 0 && base->call == &call);
+    if (unlikely(call.enter != NULL)) {
+        /* the frame is gone: its place takes one that begins at the loop head. It has room, for the check was made deeper in the stack. */
+        JS_LATE_ASSERT(JS_IsUndefined(ret) && base->active == 1);
+        js_late_commit(b->realm, b, call.enter);
+        js_free(caller_ctx, call.enter);
+        base = b->late_block;
+        call.entered = true;
+        ret = JS_CallInternal(caller_ctx, func_obj, this_obj, new_target, call.nargs, vc(call.vals + b->var_count),
+                              flags | JS_CALL_FLAG_BASELINE | JS_CALL_FLAG_COPY_ARGV);
+        JS_LATE_ASSERT(b->late_block == base && base->active == 1 && base->call == &call);
+        /* the variables are still here if the call was interrupted before it began */
+        for (i = call.full ? 0 : b->var_count; i < b->var_count + call.nargs; i++)
+            JS_FreeValue(caller_ctx, call.vals[i]);
+    }
+    base->call = call.prev;
     base->active--;
     JS_LATE_ASSERT(base->active == js_count_activations(caller_ctx->rt, b));
     JS_FreeValue(caller_ctx, held);

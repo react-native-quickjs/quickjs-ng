@@ -66,6 +66,7 @@ static void check(JSContext *ctx, const char *src)
 
 static JSFunctionBytecode *writes;  /* the function that calls write_caller */
 static JSValue written;             /* what the reader made of it */
+static int written_len;             /* the length of its program */
 
 /* Writes the function that is running and reads it back. */
 static JSValue write_caller(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
@@ -80,6 +81,7 @@ static JSValue write_caller(JSContext *ctx, JSValueConst this_val, int argc, JSV
     buf = JS_WriteObject(ctx, &size, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, writes), JS_WRITE_OBJ_BYTECODE);
     if (!buf)
         return JS_EXCEPTION;
+    written_len = writes->regvm_len;
     written = JS_ReadObject(ctx, buf, size, JS_READ_OBJ_BYTECODE);
     js_free(ctx, buf);
     return JS_IsException(written) ? JS_EXCEPTION : JS_UNDEFINED;
@@ -100,12 +102,11 @@ static void expect(JSContext *ctx, const char *what, JSValue v, const char *want
     JS_FreeValue(ctx, v);
 }
 
-/* A function that is written while its baseline program runs is an ordinary function where it is read. */
-static void check_written(JSContext *ctx)
+/* A function that is written while its baseline program runs is an ordinary function where it is read. Returns the
+   length of the program that was written. */
+static int check_written(JSContext *ctx, const char *src, const char *want)
 {
-    static const char src[] = "(function (a, w) { let o = { a, b: [a, 2] }; if (w) w(); try { o.c.d } catch (e) { o.e = e.name } return JSON.stringify(o) + ((x) => x + a)(5) })";
-    static const char want[] = "{\"a\":1,\"b\":[1,2],\"e\":\"TypeError\"}6";
-    JSValue f = JS_Eval(ctx, src, sizeof(src) - 1, "x.js", JS_EVAL_TYPE_GLOBAL), g;
+    JSValue f = JS_Eval(ctx, src, strlen(src), "x.js", JS_EVAL_TYPE_GLOBAL), g;
     JSValue args[2] = { JS_NewInt32(ctx, 1), JS_NewCFunction(ctx, write_caller, "w", 0) };
     JSFunctionBytecode *b;
     int i;
@@ -118,7 +119,7 @@ static void check_written(JSContext *ctx)
         errors++;
     } else {
         b = JS_VALUE_GET_PTR(written);
-        if (b->is_lazy || b->is_late || b->regvm_len != writes->regvm_len) {
+        if (b->is_lazy || b->is_late || b->regvm_len != written_len) {
             printf("the function that was read waits, or has another program\n");
             errors++;
         }
@@ -134,6 +135,7 @@ static void check_written(JSContext *ctx)
     }
     JS_FreeValue(ctx, args[1]);
     JS_FreeValue(ctx, f);
+    return written_len;
 }
 
 int main(void)
@@ -153,12 +155,22 @@ int main(void)
     JSRuntime *rt = JS_NewRuntime();
     JSContext *ctx;
     size_t i;
+    int len;
 
     JS_SetCompileMode(rt, JS_COMPILE_OPTIMIZE);
     ctx = JS_NewContext(rt);
     for (i = 0; i < countof(src); i++)
         check(ctx, src[i]);
-    check_written(ctx);
+    check_written(ctx, "(function (a, w) { let o = { a, b: [a, 2] }; if (w) w(); try { o.c.d } catch (e) { o.e = e.name } return JSON.stringify(o) + ((x) => x + a)(5) })",
+                  "{\"a\":1,\"b\":[1,2],\"e\":\"TypeError\"}6");
+    /* in a loop: at a turn that runs the baseline program, and at one after the call moved to the program that begins at the loop head */
+    len = check_written(ctx, "(function (a, w) { let s = a, t = ''; for (let i = 0; i < 9000; i++) { s = (s + i) | 0; if (i % 1000 == 0) t += i; if (i == 10 && w) w() } return s + t })",
+                  "40495501010002000300040005000600070008000");
+    if (len == check_written(ctx, "(function (a, w) { let s = a, t = ''; for (let i = 0; i < 9000; i++) { s = (s + i) | 0; if (i % 1000 == 0) t += i; if (i == 8000 && w) w() } return s + t })",
+                  "40495501010002000300040005000600070008000")) {
+        printf("the call did not move\n");
+        errors++;
+    }
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
     printf("%d functions compared, %d errors\n", checked, errors);

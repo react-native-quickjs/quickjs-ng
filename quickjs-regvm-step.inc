@@ -1626,6 +1626,8 @@ static uint8_t *REGVM_CC regvm_s_ROP_debug(uint8_t *ip, JSValue *fr, JSRegRun *r
                 REGVM_CAPTURE_IP_MONO(rpc - 1);   /* before the operand read moves rpc */
                 int dbg_flags = RD_U8();
 #if JS_ENABLE_DEBUGGER
+                if (dbg_flags >= JS_LOOP_HEAD_KIND)
+                    REGVM_NEXT(); /* see js_loop_head */
                 if (unlikely(dbg_flags > JS_DEBUG_TRACE_DEBUGGER_STMT)) {
                     JS_ThrowInternalError(ctx, "invalid debugger trap kind: %d",
                                           dbg_flags);
@@ -5547,6 +5549,9 @@ static uint8_t *REGVM_CC regvm_s_ROP_special_object(uint8_t *ip, JSValue *fr, JS
                     break;
                 case OP_SPECIAL_OBJECT_ARG_COUNT:
                     val = js_int32(rf->argc);
+                    break;
+                case OP_SPECIAL_OBJECT_LOOP_ENTRY:
+                    val = JS_FALSE; /* written while a call ran it; here it starts at its start */
                     break;
                 default:
                     JS_ThrowInternalError(rf->caller_ctx,
