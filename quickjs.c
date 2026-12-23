@@ -88171,6 +88171,19 @@ static int regvm_ir_has_rop(const JSRegIR *ir, int a, int b, int c)
     return 0;
 }
 
+/* Two neighbours, the first one of a and b, the second one of c and d. */
+static int regvm_ir_has_pair(const JSRegIR *ir, int a, int b, int c, int d)
+{
+    int i, prev = -1;
+    for (i = 0; i < ir->n_insns; i++) {
+        int r = ir->insns[i].rop;
+        if ((r == c || r == d) && (prev == a || prev == b) && i > 0)
+            return 1;
+        prev = r;
+    }
+    return 0;
+}
+
 /* A backward unconditional branch (program order): what the loop passes act on. */
 static int regvm_ir_has_back_branch(const JSRegIR *ir, int n_pcs)
 {
@@ -89414,7 +89427,7 @@ static void regvm_fold_frame_reads(JSContext *ctx, JSRegIR *ir,
     unsigned char *drop = NULL;
 
     if (n <= 0 || n_values <= 0 || fd->has_eval_call ||
-        !regvm_ir_has_rop(ir, ROP_binary, -1, -1))
+        !regvm_ir_has_rop(ir, ROP_binary, -1, -1) || !regvm_ir_has_rop(ir, ROP_get_local, -1, -1))
         return;
     /* A debugger can rewrite a frame slot at a trap, so in a function with a
        trap a read stays a real frame read. */
@@ -89944,7 +89957,8 @@ static void regvm_fuse_const_operand(JSContext *ctx, JSRegIR *ir,
     int *remap = NULL, *first = NULL;
 
     if (n < 2 || n_values <= 0 ||
-        (!regvm_ir_has_rop(ir, ROP_binary, -1, -1) && !regvm_ir_has_rop(ir, ROP_put_field, -1, -1)))
+        !(regvm_ir_has_pair(ir, ROP_load_i8, ROP_load_i32, ROP_binary, -1) || regvm_ir_has_pair(ir, ROP_load_const, -1, ROP_binary, -1) ||
+          regvm_ir_has_pair(ir, ROP_load_undefined, ROP_load_null, ROP_put_field, -1)))
         return;
     nref = js_malloc(ctx, (size_t)n_values);
     drop = js_mallocz(ctx, (size_t)n);
@@ -90064,7 +90078,7 @@ static void regvm_fuse_cell_check(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
     unsigned char *drop = NULL, *is_target = NULL;
     int *remap = NULL, *first = NULL;
 
-    if (n < 2)
+    if (n < 2 || !regvm_ir_has_rop(ir, ROP_var_ref_check, ROP_local_check, -1))
         return;
     drop = js_mallocz(ctx, (size_t)n);
     is_target = js_mallocz(ctx, (size_t)n);
@@ -90160,7 +90174,7 @@ static void regvm_fuse_put_run(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
     unsigned char *drop = NULL, *is_target = NULL;
     int *remap = NULL, *first = NULL;
 
-    if (n < 2)
+    if (n < 2 || !regvm_ir_has_pair(ir, ROP_put_field, -1, ROP_put_field, -1))
         return;
     drop = js_mallocz(ctx, (size_t)n);
     is_target = js_mallocz(ctx, (size_t)n);
@@ -90259,7 +90273,8 @@ static void regvm_fuse_pairs(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
     uint8_t *cnt = NULL;
     int *remap = NULL, *first = NULL;
 
-    if (n < 2)
+    if (n < 2 || !(regvm_ir_has_pair(ir, ROP_move, ROP_move_xfer, ROP_move, ROP_move_xfer) ||
+                   regvm_ir_has_pair(ir, ROP_binary, ROP_binary_imm, ROP_binary, ROP_binary_imm)))
         return;
     drop = js_mallocz(ctx, (size_t)n);
     is_target = js_mallocz(ctx, (size_t)n);
@@ -90408,7 +90423,7 @@ static void regvm_fuse_field_chain(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
     unsigned char *drop = NULL, *is_target = NULL;
     int *remap = NULL, *first = NULL;
 
-    if (n < 2)
+    if (n < 2 || !regvm_ir_has_pair(ir, ROP_load_this, ROP_get_field, ROP_get_field, ROP_get_field2))
         return;
     drop = js_mallocz(ctx, (size_t)n);
     is_target = js_mallocz(ctx, (size_t)n);
@@ -90704,7 +90719,8 @@ static void regvm_fuse_arith_pair(JSContext *ctx, JSFunctionDef *fd,
     uint8_t *cnt = NULL;
     int *remap = NULL, *first = NULL;
 
-    if (n < 2)
+    if (n < 2 || !((ir->fuse_hint & 3) || regvm_ir_has_pair(ir, ROP_get_arg, -1, ROP_get_arg, -1) ||
+                   regvm_ir_has_pair(ir, ROP_binary, -1, ROP_binary, -1)))
         return;
     drop = js_mallocz(ctx, (size_t)n);
     is_target = js_mallocz(ctx, (size_t)n);
