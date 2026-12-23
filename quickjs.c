@@ -97581,9 +97581,17 @@ typedef struct JSTDZState {
     uint32_t *seen;  /* by atom: the last mark */
     uint32_t mark;
     uint32_t atom_count;
+    /* The variables of the function being worked on, by name (js_tdz_index). */
+    uint32_t own;    /* its mark in `seen`: on the names of its variables and arguments */
+    int *head;       /* by atom: the last variable of the name, or -1 for an argument only */
+    int *next;       /* by variable: the one of the same name before it, or -1 */
+    int *scope_end;  /* by scope: the last scope inside it (scopes are numbered in the order they open) */
+    uint8_t *to_top; /* by scope: whether its chain of variables runs on into scope 0 */
+    int next_size, scope_size;
 } JSTDZState;
 
 typedef struct JSTDZFunc {
+    JSTDZState *st;
     JSFunctionDef *fd;
     int *bit;               /* of each variable, or -1 */
     JSFunctionDef **child;  /* by constant */
@@ -97595,18 +97603,72 @@ typedef struct JSTDZFunc {
 #define TDZ_NOT_FOUND (-1)
 #define TDZ_ARGUMENT  (-2)
 
-static int js_tdz_find(JSFunctionDef *fd, JSAtom name, int scope)
+/* Prepares js_tdz_find for the names of the function; its scopes are linked. */
+static int js_tdz_index(JSTDZState *st, JSFunctionDef *fd)
 {
     int i;
 
-    for (i = fd->scopes[scope].first; i >= 0; i = fd->vars[i].scope_next) {
-        if (fd->vars[i].var_name == name)
-            return i;
+    st->own = ++st->mark;
+    if (fd->has_parameter_expressions)
+        return 0;
+    if (js_resize_array(st->ctx, (void **)&st->next, sizeof(st->next[0]), &st->next_size, fd->var_count))
+        return -1;
+    if (fd->scope_count > st->scope_size) {
+        int size = max_int(fd->scope_count, st->scope_size * 3 / 2);
+
+        js_free(st->ctx, st->scope_end);
+        st->scope_size = 0;
+        st->scope_end = js_malloc(st->ctx, (sizeof(st->scope_end[0]) + sizeof(st->to_top[0])) * size);
+        if (!st->scope_end)
+            return -1;
+        st->to_top = (uint8_t *)(st->scope_end + size);
+        st->scope_size = size;
+    }
+    for (i = 0; i < fd->arg_count; i++) {
+        st->seen[fd->args[i].var_name] = st->own;
+        st->head[fd->args[i].var_name] = -1;
     }
     for (i = 0; i < fd->var_count; i++) {
-        if (fd->vars[i].scope_level == 0 && fd->vars[i].var_name == name)
-            return i;
+        JSAtom name = fd->vars[i].var_name;
+
+        st->next[i] = st->seen[name] == st->own ? st->head[name] : -1;
+        st->seen[name] = st->own;
+        st->head[name] = i;
     }
+    for (i = 0; i < fd->scope_count; i++) {
+        st->scope_end[i] = i;
+        st->to_top[i] = i == 0 || (i > ARG_SCOPE_INDEX && st->to_top[fd->scopes[i].parent]);
+    }
+    for (i = fd->scope_count - 1; i > 0; i--) {
+        int parent = fd->scopes[i].parent;
+        if (parent >= 0 && st->scope_end[parent] < st->scope_end[i])
+            st->scope_end[parent] = st->scope_end[i];
+    }
+    return 0;
+}
+
+/* The variable that `name` means in `scope`: of the variables of that name, the one in the innermost scope around it, then the function's
+   own, then the argument. */
+static int js_tdz_find(const JSTDZState *st, JSFunctionDef *fd, JSAtom name, int scope)
+{
+    int i, best = -1, best_scope = -1, top = -1;
+
+    if (st->seen[name] != st->own)
+        return TDZ_NOT_FOUND;
+    for (i = st->head[name]; i >= 0; i = st->next[i]) {
+        int level = fd->vars[i].scope_level;
+
+        if (level == 0)
+            top = i;
+        if (level > best_scope && level <= scope && scope <= st->scope_end[level] && (level > 0 || st->to_top[scope])) {
+            best = i;
+            best_scope = level;
+        }
+    }
+    if (best >= 0)
+        return best;
+    if (top >= 0)
+        return top;
     for (i = 0; i < fd->arg_count; i++) {
         if (fd->args[i].var_name == name)
             return TDZ_ARGUMENT;
@@ -97645,7 +97707,7 @@ static void js_tdz_runnable(JSTDZFunc *f, int cpool_idx)
         return;
     f->run[cpool_idx] = f->event;
     for (i = 0; i < c->tdz_name_count; i++)
-        js_tdz_use(f, js_tdz_find(f->fd, c->tdz_names[i].name, c->tdz_names[i].scope));
+        js_tdz_use(f, js_tdz_find(f->st, f->fd, c->tdz_names[i].name, c->tdz_names[i].scope));
 }
 
 static int js_tdz_add_name(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
@@ -97667,19 +97729,17 @@ static bool js_tdz_is_access(int op)
 static int js_tdz_free_names(JSTDZState *st, JSFunctionDef *fd)
 {
     struct list_head *el;
-    uint32_t own = ++st->mark, added = ++st->mark;
+    uint32_t own, added;
     const uint8_t *buf = fd->byte_code.buf;
     int i, pos, op;
 
-    if (!fd->has_parameter_expressions) {
-        for (i = 0; i < fd->var_count; i++)
-            st->seen[fd->vars[i].var_name] = own;
-        for (i = 0; i < fd->arg_count; i++)
-            st->seen[fd->args[i].var_name] = own;
-    }
+    if (js_tdz_index(st, fd))
+        return -1;
+    own = st->own;
+    added = ++st->mark;
 #define TDZ_NAME(name_, scope_) do { \
         JSAtom n_ = (name_); \
-        if (st->seen[n_] != added && (st->seen[n_] != own || js_tdz_find(fd, n_, (scope_)) == TDZ_NOT_FOUND)) { \
+        if (st->seen[n_] != added && (st->seen[n_] != own || js_tdz_find(st, fd, n_, (scope_)) == TDZ_NOT_FOUND)) { \
             if (js_tdz_add_name(st->ctx, fd, n_)) \
                 return -1; \
             if (st->seen[n_] != own) \
@@ -97742,12 +97802,12 @@ static bool js_tdz_pass(JSTDZFunc *f, uint32_t *lin, int nwords, bool final)
         } else if (js_tdz_is_access(op)) {
             int scope = get_u16(buf + pos + (op == OP_scope_make_ref ? 9 : 5));
             if (op == OP_scope_put_var_init) {
-                i = js_tdz_find(fd, get_u32(buf + pos + 1), scope);
+                i = js_tdz_find(f->st, fd, get_u32(buf + pos + 1), scope);
                 if (i >= 0 && f->bit[i] >= 0)
                     f->init[f->bit[i] >> 5] |= 1u << (f->bit[i] & 31);
             } else if (final) {
                 f->event++;
-                js_tdz_use(f, js_tdz_find(fd, get_u32(buf + pos + 1), scope));
+                js_tdz_use(f, js_tdz_find(f->st, fd, get_u32(buf + pos + 1), scope));
             }
         } else if ((op == OP_fclosure || op == OP_push_const) && final) {   /* a class's constructor is a constant */
             f->event++;
@@ -97779,7 +97839,7 @@ static bool js_tdz_pass(JSTDZFunc *f, uint32_t *lin, int nwords, bool final)
 static int js_tdz_prove_one(JSTDZState *st, JSFunctionDef *fd)
 {
     JSContext *ctx = st->ctx;
-    JSTDZFunc f = { .fd = fd };
+    JSTDZFunc f = { .st = st, .fd = fd };
     struct list_head *el;
     uint32_t *lin = NULL;
     int i, nbits = 0, nwords, pass, ret = -1;
@@ -97886,10 +97946,12 @@ static int js_tdz_prove(JSContext *ctx, JSFunctionDef *fd)
         return 0;
 #endif
     st.seen = js_mallocz(ctx, sizeof(st.seen[0]) * st.atom_count);
-    if (!st.seen)
-        return -1;
-    ret = js_tdz_prove_tree(&st, fd);
+    st.head = js_malloc(ctx, sizeof(st.head[0]) * st.atom_count);
+    ret = st.seen && st.head ? js_tdz_prove_tree(&st, fd) : -1;
     js_free(ctx, st.seen);
+    js_free(ctx, st.head);
+    js_free(ctx, st.next);
+    js_free(ctx, st.scope_end);
     return ret < 0 ? -1 : 0;
 }
 
