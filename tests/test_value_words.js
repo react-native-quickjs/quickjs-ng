@@ -273,7 +273,7 @@ function test_many_arenas() {
 function test_call_arguments() {
     function f(a, b, c) { return [a, b, c, arguments.length].join(); }
     function g(a, b = 5) { a = 9; return a + b; }
-    function sloppy() { return typeof this; }
+    const sloppy = new Function("return typeof this;");
     function strict() { "use strict"; return this; }
     for (let i = 0; i < 100; i++) {
         assert(f(), ",,,0"); assert(f(1), "1,,,1"); assert(f(1, 2, 3, 4), "1,2,3,4"); assert(g(1), 14); assert(g(1, 2), 11);
