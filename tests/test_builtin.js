@@ -1,4 +1,5 @@
 import * as os from "qjs:os";
+import * as std from "qjs:std";
 import { assert, assertThrows } from "./assert.js";
 
 // Keep this at the top; it tests source positions.
@@ -1267,6 +1268,7 @@ function test_finalization_registry()
         let actual;
         let finrec = new FinalizationRegistry(v => { actual = v });
         finrec.register({}, expected);
+        std.gc(); // the object may be freed later than its last reference goes away
         queueMicrotask(() => {
             assert(actual, expected);
         });
@@ -1276,6 +1278,7 @@ function test_finalization_registry()
         let actual;
         let finrec = new FinalizationRegistry(v => { actual = v });
         finrec.register({}, expected);
+        std.gc(); // the object may be freed later than its last reference goes away
         queueMicrotask(() => {
             assert(actual, expected);
         });
