@@ -115172,6 +115172,23 @@ static int js_timezone_offset(JSRuntime *rt, int64_t time)
     return rt->tz_cache.offset[k];
 }
 
+/* The difference between UTC and local time, in minutes, at the local time `time` (ms from 1970 as if it were UTC). Where the offset changes
+   nearby, a local time that comes twice is the first of the two, and one that is skipped is read with the offset before the change. */
+static int js_local_to_utc_offset(JSRuntime *rt, int64_t time)
+{
+    const int64_t day = 86400000;
+    int before, after;
+
+    if (time < -9000000000000000 || time > 9000000000000000)   /* no time of a Date */
+        return js_timezone_offset(rt, time);
+    before = js_timezone_offset(rt, time - day);
+    after = js_timezone_offset(rt, time + day);
+    if (likely(before == after) || js_timezone_offset(rt, time + before * (int64_t)60000) == before ||
+        js_timezone_offset(rt, time + after * (int64_t)60000) != after)
+        return before;
+    return after;
+}
+
 /* RegExp */
 
 static void js_regexp_finalizer(JSRuntime *rt, JSValueConst val)
@@ -127120,7 +127137,7 @@ static double set_date_fields(JSContext *ctx, double fields[minimum_length(7)], 
     /* adjust for local time and clip */
     if (is_local) {
         int64_t ti = tv < INT64_MIN ? INT64_MIN : tv >= 0x1p63 ? INT64_MAX : (int64_t)tv;
-        tv += js_timezone_offset(ctx->rt, ti) * 60000;
+        tv += js_local_to_utc_offset(ctx->rt, ti) * 60000;
     }
     d = time_clip(tv);
 out:
