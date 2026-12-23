@@ -597,10 +597,32 @@ typedef struct JSMallocBlockHeader {
     _Alignas(JS_ARENA_ALIGN) uint8_t user_data[];
 } JSMallocBlockHeader;
 
+/* Arenas past the first JS_REGION_AFTER of a runtime are cut from 2 MB regions the kernel is asked to back with one huge page, so that a
+   large heap is reached through few address translations. A small heap stays in blocks of the backing allocator. Only with the default
+   allocator: another one's embedder expects to see the memory. */
+#if defined(__linux__) && !JS_ARENA_LARGE_BLOCKS_ONLY && !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_MEMORY__)
+#define JS_ARENA_REGIONS 1
+#else
+#define JS_ARENA_REGIONS 0
+#endif
+#define JS_REGION_SIZE   ((size_t)2 << 20)
+/* one cache line more than an arena, so that the headers of neighbouring arenas do not compete for the same cache set */
+#define JS_REGION_STRIDE ((size_t)JS_ARENA_SIZE + 64)
+#define JS_REGION_ARENAS ((JS_REGION_SIZE - 64) / JS_REGION_STRIDE)
+#define JS_REGION_AFTER  64
+
+typedef struct JSArenaRegion {
+    struct list_head link;        /* in region_list while it has room */
+    void *free;                   /* arenas given back, linked through their first word */
+    uint32_t n_fresh;             /* arenas cut so far; the memory past them is untouched */
+    uint32_t n_used;
+} JSArenaRegion;
+
 typedef struct JSArena {
     struct list_head free_link;   /* in free_arena_list[idx] while not full */
     struct list_head link;        /* in arena_list[idx] for the whole lifetime */
     uint8_t  block_size_idx;
+    uint8_t  in_region;           /* cut from a JSArenaRegion */
     uint16_t n_used_blocks;
     uint16_t n_blocks;
     uint16_t first_free_block;    /* JS_ARENA_FREE_NIL if none */
@@ -613,6 +635,11 @@ typedef struct JSArenaState {
     /* Empty arenas kept rather than returned to the system allocator, each on
        its class's free_arena_list; see js_arena_free. */
     uint32_t n_empty;
+#if JS_ARENA_REGIONS
+    struct list_head region_list; /* regions with room for an arena */
+    uint32_t n_plain;             /* arenas from the backing allocator */
+    bool regions_on;
+#endif
     /* A LIFO cache of blocks freed by the flat plain-object release, per size class, in front of the arenas: a push or a pop is a
        few instructions where the arena's own free and pop update its bookkeeping (first free block, used count, the free arena list).
        A cached block stays "used" in its arena (its block index in the header is kept) and is already out of the malloc accounting;
@@ -3957,6 +3984,9 @@ static inline __attribute__((always_inline)) void js_trigger_gc(JSRuntime *rt, s
 #endif
 }
 
+
+static void *js_def_malloc(void *opaque, size_t size);
+
 static size_t js_malloc_usable_size_unknown(const void *ptr)
 {
     return 0;
@@ -4011,6 +4041,11 @@ static void js_arena_init(JSRuntime *rt)
     }
     arena_zero_block(rt)->u.block_idx = JS_ARENA_FREE_NIL;
     s->n_empty = 0;
+#if JS_ARENA_REGIONS
+    init_list_head(&s->region_list);
+    s->n_plain = 0;
+    s->regions_on = rt->mf.js_malloc == js_def_malloc;
+#endif
     for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++) {
         init_list_head(&s->arena_list[i]);
         init_list_head(&s->free_arena_list[i]);
@@ -4041,6 +4076,89 @@ static inline void js_heap_note(const void *p, size_t size)
         ;
 }
 
+#if JS_ARENA_REGIONS
+static void *js_region_take(JSRuntime *rt)
+{
+    JSArenaState *s = &rt->arena_state;
+    JSArenaRegion *rg;
+    void *p;
+
+    if (list_empty(&s->region_list)) {
+        if (posix_memalign(&p, JS_REGION_SIZE, JS_REGION_SIZE))
+            return NULL;
+        madvise(p, JS_REGION_SIZE, MADV_HUGEPAGE);
+        rg = p;
+        rg->free = NULL;
+        rg->n_fresh = rg->n_used = 0;
+        list_add(&rg->link, &s->region_list);
+    } else {
+        rg = list_entry(s->region_list.next, JSArenaRegion, link);
+    }
+    if (rg->free) {
+        p = rg->free;
+        rg->free = *(void **)p;
+    } else {
+        p = (uint8_t *)rg + 64 + (size_t)rg->n_fresh++ * JS_REGION_STRIDE;
+    }
+    if (++rg->n_used == JS_REGION_ARENAS)
+        list_del(&rg->link);
+    return p;
+}
+
+static void js_region_give(JSRuntime *rt, void *p)
+{
+    JSArenaRegion *rg = (JSArenaRegion *)((uintptr_t)p & ~(uintptr_t)(JS_REGION_SIZE - 1));
+
+    if (rg->n_used-- == JS_REGION_ARENAS)
+        list_add_tail(&rg->link, &rt->arena_state.region_list);
+    if (rg->n_used == 0) {
+        list_del(&rg->link);
+        free(rg);
+        return;
+    }
+    *(void **)p = rg->free;
+    rg->free = p;
+}
+#endif
+
+/* The memory of an arena: from a region or from the backing allocator. */
+static JSArena *js_arena_mem_new(JSRuntime *rt, size_t size)
+{
+    JSArena *ar;
+
+#if JS_ARENA_REGIONS
+    JSArenaState *s = &rt->arena_state;
+
+    if (s->regions_on && s->n_plain >= JS_REGION_AFTER) {
+        ar = js_region_take(rt);
+        if (ar) {
+            ar->in_region = 1;
+            return ar;
+        }
+    }
+#endif
+    ar = rt->mf.js_malloc(rt->malloc_state.opaque, size);
+    if (ar) {
+        ar->in_region = 0;
+#if JS_ARENA_REGIONS
+        s->n_plain++;
+#endif
+    }
+    return ar;
+}
+
+static void js_arena_mem_free(JSRuntime *rt, JSArena *ar)
+{
+#if JS_ARENA_REGIONS
+    if (ar->in_region) {
+        js_region_give(rt, ar);
+        return;
+    }
+    rt->arena_state.n_plain--;
+#endif
+    rt->mf.js_free(rt->malloc_state.opaque, ar);
+}
+
 static no_inline JSArena *arena_new(JSRuntime *rt, int block_size_idx)
 {
     JSMallocBlockHeader *b;
@@ -4049,7 +4167,7 @@ static no_inline JSArena *arena_new(JSRuntime *rt, int block_size_idx)
 
     block_size = arena_block_sizes[block_size_idx];
     n_blocks = (JS_ARENA_SIZE - sizeof(JSArena)) / block_size;
-    ar = rt->mf.js_malloc(rt->malloc_state.opaque, sizeof(JSArena) + (size_t)n_blocks * block_size);
+    ar = js_arena_mem_new(rt, sizeof(JSArena) + (size_t)n_blocks * block_size);
     if (!ar)
         return NULL;
     js_heap_note(ar, sizeof(JSArena) + (size_t)n_blocks * block_size);
@@ -4168,7 +4286,7 @@ static no_inline void js_arena_empty(JSRuntime *rt, JSArena *ar)
     } else {
         list_del(&ar->link);
         list_del(&ar->free_link);
-        rt->mf.js_free(rt->malloc_state.opaque, ar);
+        js_arena_mem_free(rt, ar);
     }
 }
 
@@ -4254,7 +4372,7 @@ static void js_arena_trim(JSRuntime *rt)
                 }
                 list_del(&ar->link);
                 list_del(&ar->free_link);
-                rt->mf.js_free(rt->malloc_state.opaque, ar);
+                js_arena_mem_free(rt, ar);
             }
         }
     }
@@ -4360,7 +4478,7 @@ static void js_arena_free_all(JSRuntime *rt)
     for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++) {
         list_for_each_safe(el, el1, &s->arena_list[i]) {
             JSArena *ar = list_entry(el, JSArena, link);
-            rt->mf.js_free(rt->malloc_state.opaque, ar);
+            js_arena_mem_free(rt, ar);
         }
         init_list_head(&s->arena_list[i]);
         init_list_head(&s->free_arena_list[i]);
@@ -4816,7 +4934,6 @@ static int js_nb64_addresses_fit(const JSMallocFunctions *mf, void *opaque)
 }
 #endif
 
-static void *js_def_malloc(void *opaque, size_t size);
 JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
 {
     JSRuntime *rt;
@@ -5452,6 +5569,10 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
                 JS_RELAXED_STORE(y_interp_on, 0);
                 return 0;
             }
+#ifdef MADV_HUGEPAGE
+            /* the nursery is written from end to end before its first collection: one huge page instead of 512 small ones */
+            madvise(r, Y_REGION_SZ, MADV_HUGEPAGE);
+#endif
         }
         if ((uint64_t)y_region_next * y_chunk_sz >= Y_REGION_SZ) return 0;
         c = (YChunk *)(Y_BASE + (uint64_t)y_region_next++ * y_chunk_sz);
