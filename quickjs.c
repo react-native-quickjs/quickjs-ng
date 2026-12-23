@@ -89709,37 +89709,37 @@ static void regvm_transfer_dead_sources(JSContext *ctx, JSRegIR *ir,
             continue;
         }
         v = in->ops[vi];
+        /* Only the value's last textual use may transfer: the other use can be
+           later in the same block, which the live-out test does not see.
+           `lastu` is the last instruction that names the value. */
+        if (v < 0 || v >= n_values || nref[v] != 2 || i != lastu[v])
+            continue;
         /* A home register is the slot's storage, not an owned temporary. A
            transfer would empty it while later reads still name that home. */
-        if (home_mode < 3 && home_of && v >= 0 && v < n_values &&
-            home_of[v] >= 0)
+        if (home_mode < 3 && home_of && home_of[v] >= 0)
             continue;
         /* A coalesced phi input gets no edge move, so it looks dead by
            reference count while the phi's register is still its storage. Never
            transferred. */
-        if (phi_in && v >= 0 && v < n_values && phi_in[v])
+        if (phi_in && phi_in[v])
             continue;
         /* Reference counts are static: a loop-invariant value read inside a
            loop looks dead while it is live across the back edge. The value must
            not be live out of the block that reads it. */
-        if (live_out && words > 0 && v >= 0 && v < n_values) {
-            int bb, bfound = -1;
-            int32_t pc = in->src_pc;
-            if (pc >= 0)
-                for (bb = 0; bb < n_blocks; bb++)
-                    if (pc >= bstart[bb] && pc < bstart[bb + 1]) {
-                        bfound = bb;
-                        break;
-                    }
-            if (bfound >= 0 &&
-                regvm_bitset_test(live_out + (size_t)bfound * words, v))
+        if (live_out && words > 0 && n_blocks > 0 && in->src_pc >= bstart[0] && in->src_pc < bstart[n_blocks]) {
+            int lo = 0, hi = n_blocks - 1;
+
+            while (lo < hi) {
+                int mid = lo + (hi - lo + 1) / 2;
+                if (bstart[mid] <= in->src_pc)
+                    lo = mid;
+                else
+                    hi = mid - 1;
+            }
+            if (regvm_bitset_test(live_out + (size_t)lo * words, v))
                 continue;
         }
-        /* Only the value's last textual use may transfer: the other use can be
-           later in the same block, which the live-out test does not see.
-           `lastu` is the last instruction that names the value. */
-        if (v >= 0 && v < n_values && nref[v] == 2 && i == lastu[v])
-            in->rop = (uint16_t)to;
+        in->rop = (uint16_t)to;
     }
     lower_free(ctx, nref);
     lower_free(ctx, lastu);
@@ -94060,7 +94060,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
     long long edge_n = 0;
     long long coalesced_n = 0, reused_n = 0;
     int max_regs = 0;
-    int cleanup_max = 0;
+    int cleanup_max = 0, active_end = INT_MAX;
     int n_blocks = 0, n_edges = 0, n_exc = 0, max_depth = 0;
     int prepend_entry = 0;
     int ent_pool = 0, out_pool = 0, phi_counter = 0, n_phis = 0, unreachable = 0;
@@ -94508,10 +94508,8 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                the model starts above them and leaves them unnamed. */
             for (j = 0; j < bias + in_depth[b]; j++)
                 stk[j] = -1;
-            for (j = 0; j <= fd->var_count; j++) {
-                sval[j] = -1;
-                fwd_used[j] = 0;
-            }
+            memset(sval, 0xff, (size_t)(fd->var_count + 1) * sizeof(*sval));
+            memset(fwd_used, 0, (size_t)(fd->var_count + 1));
             depth = bias + in_depth[b];
             for (pos = bstart[b]; pos < bstart[b + 1];
                  pos += short_opcode_info(bc[pos]).size) {
@@ -94997,6 +94995,8 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                     if (sset[b]) {
                         for (i = 0; i < ns_ok; i++) {
                             int v = sout[sfirst * ns_ok + i];
+                            if (sphi[b * ns_ok + i])
+                                continue;
                             all_same = 1;
                             for (k = pred_off[b]; k < pred_off[b + 1]; k++) {
                                 int p = pred[k];
@@ -95006,12 +95006,11 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                                 }
                             }
                             if (all_same) {
-                                if (!sphi[b * ns_ok + i] &&
-                                    senc[b * ns_ok + i] != v) {
+                                if (senc[b * ns_ok + i] != v) {
                                     senc[b * ns_ok + i] = v;
                                     changed = 1;
                                 }
-                            } else if (!sphi[b * ns_ok + i]) {
+                            } else {
                                 senc[b * ns_ok + i] = phi_base + phi_counter++;
                                 regvm_note_version_raw(home_of, n_ver,
                                                        senc[b * ns_ok + i], i);
@@ -95403,21 +95402,15 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                 OUT = live_out + (size_t)b * words;
                 U = use_bits + (size_t)b * words;
                 D = def_bits + (size_t)b * words;
-                for (w = 0; w < words; w++)
-                    OUT[w] = 0;
-                for (k = 0; k < 2; k++) {
-                    int s = succ[b * 2 + k];
-                    if (s >= 0 && in_depth[s] >= 0) {
-                        uint64_t *SI = live_in + (size_t)s * words;
-                        for (w = 0; w < words; w++)
-                            OUT[w] |= SI[w];
-                    }
-                }
                 /* a phi input is used at the end of this block, not before it */
                 {
-                    uint64_t *PU = phi_use_bits + (size_t)b * words;
+                    const uint64_t *PU = phi_use_bits + (size_t)b * words, *SI[2];
+                    for (k = 0; k < 2; k++) {
+                        int s = succ[b * 2 + k];
+                        SI[k] = s >= 0 && in_depth[s] >= 0 ? live_in + (size_t)s * words : PU;
+                    }
                     for (w = 0; w < words; w++)
-                        OUT[w] |= PU[w];
+                        OUT[w] = SI[0][w] | SI[1][w] | PU[w];
                 }
                 last = bterm[b];
                 if (bc[last] == OP_ret) {
@@ -96126,14 +96119,20 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         }
         for (jj = 0; jj < n_placed; jj++) {
             int vv = order[jj];
-            aa = 0;
-            while (aa < n_active) {
-                int av = active[aa];
-                if (iend[av] < istart[vv]) {
-                    used[ireg[av]] = 0;
-                    active[aa] = active[--n_active];
-                } else {
-                    aa++;
+            /* active_end is no later than the first end of an active interval */
+            if (active_end < istart[vv]) {
+                active_end = INT_MAX;
+                aa = 0;
+                while (aa < n_active) {
+                    int av = active[aa];
+                    if (iend[av] < istart[vv]) {
+                        used[ireg[av]] = 0;
+                        active[aa] = active[--n_active];
+                    } else {
+                        if (iend[av] < active_end)
+                            active_end = iend[av];
+                        aa++;
+                    }
                 }
             }
             rr = -1;
@@ -96180,6 +96179,8 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
             if (rr + 1 > max_regs)
                 max_regs = rr + 1;
             active[n_active++] = vv;
+            if (iend[vv] < active_end)
+                active_end = iend[vv];
         }
 
         /*
