@@ -119051,6 +119051,7 @@ js_regexp_exec_prepare(JSContext *ctx, JSRegExp *re, uint8_t **capture_stack,
  * is the slot itself. The checks must run after anything that can run user
  * code (ToString of an argument, a callback). */
 
+#define JS_RE_SNAP_EXEC 0   /* the place of "exec" */
 static const char * const js_re_snap_names[] = {
     "exec", "constructor", "flags", "global", "ignoreCase", "multiline",
     "dotAll", "unicode", "unicodeSets", "sticky", "hasIndices", "source",
@@ -119209,6 +119210,26 @@ static inline JSValue *js_regexp_lastindex_slot(JSContext *ctx, JSValueConst v)
         p->gv_watched || JS_VALUE_GET_TAG(p->prop[0].u.value) != JS_TAG_INT)
         return NULL;
     return &p->prop[0].u.value;
+}
+
+/* Whether the property `i` of the snapshot is in the slot of RegExp.prototype it was in, with the value it had. */
+static inline __attribute__((always_inline)) bool js_regexp_snap_holds(JSContext *ctx, JSObject *proto, int i)
+{
+    uint32_t idx = ctx->re_snap_idx[i];
+    JSShapeProperty *prs = get_shape_prop(proto->shape) + idx;
+
+    if (idx >= proto->shape->prop_count || prs->atom != ctx->re_snap_atom[i])
+        return false;
+    if (ctx->re_snap_getter[i])
+        return (prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && (void *)JS_PR_GS(&proto->prop[idx]).getter == JS_VALUE_GET_PTR(ctx->re_snap[i]);
+    return (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET && js_regexp_same_obj(proto->prop[idx].u.value, ctx->re_snap[i]);
+}
+
+/* Whether `v` is a regexp as it was made whose `exec` is the builtin one: all that `test` asks of the prototype. */
+static inline bool js_regexp_exec_unpatched(JSContext *ctx, JSValueConst v)
+{
+    return js_regexp_lastindex_slot(ctx, v) && ctx->re_snap_n &&
+           js_regexp_snap_holds(ctx, JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_REGEXP]), JS_RE_SNAP_EXEC);
 }
 
 /* The RegExp behind 'v' when it is pristine, else NULL */
@@ -120144,9 +120165,22 @@ static JSValue js_regexp_test_body(JSContext *ctx, JSValueConst this_val,
 
     /* Fast path: a native RegExp whose 'exec' is the unmodified builtin needs
        neither the generic RegExpExec dispatch nor a match-result object. */
-    re = js_regexp_fast(ctx, this_val);
-    if (re)
-        return js_regexp_exec_bool(ctx, this_val, re, argv[0]);
+    if (unlikely(JS_VALUE_GET_TAG(argv[0]) == JS_TAG_OBJECT)) {
+        /* the text comes first: making it can replace `exec` */
+        if (!JS_IsObject(this_val))
+            return JS_ThrowTypeErrorNotAnObject(ctx);
+        JSValue text = JS_ToString(ctx, argv[0]);
+        if (JS_IsException(text))
+            return text;
+        val = js_regexp_test_body(ctx, this_val, 1, (JSValueConst *)&text);
+        JS_FreeValue(ctx, text);
+        return val;
+    }
+    if (js_regexp_exec_unpatched(ctx, this_val)) {
+        if (js_regexp_sticky_miss(ctx, this_val, argv[0]))
+            return JS_FALSE;
+        return js_regexp_exec_bool(ctx, this_val, &JS_VALUE_GET_OBJ(this_val)->u.regexp, argv[0]);
+    }
     re = js_get_regexp(ctx, this_val, false);
     if (re) {
         val = JS_GetProperty(ctx, this_val, JS_ATOM_exec);
