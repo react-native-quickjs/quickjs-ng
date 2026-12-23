@@ -716,7 +716,13 @@ function addItem() { \
     JSValue ret = eval(ctx, init_code);
     assert(!JS_IsException(ret));
 
+    /* The first read of map.set creates the method, the second enters it in the
+       inline cache of addItem, which is allocated then. From then on a call
+       leaves nothing behind. */
     JSValue ret_test = eval(ctx, test_code);
+    assert(!JS_IsException(ret_test));
+    JS_FreeValue(ctx, ret_test);
+    ret_test = eval(ctx, test_code);
     assert(!JS_IsException(ret_test));
     JS_RunGC(rt);
     JSMemoryUsage memory_usage;
@@ -1544,6 +1550,8 @@ static void bulk_free_macros(void) {
     JS_FreeAtoms(ctx, atom1, atom3, atom4);
     JS_FreeAtomsRT(rt, atom0, atom2, atom5);
 
+    /* an atom leaves the count at the next collection, like an object */
+    JS_RunGC(rt);
     JS_ComputeMemoryUsage(rt, &mem_usage);
     assert((atom_count - 6) == mem_usage.atom_count);
 
@@ -1584,6 +1592,7 @@ static void detach_array_buffer_free_once(void)
 
     /* finalizing the detached buffer must not release it a second time */
     JS_FreeValue(ctx, obj);
+    JS_RunGC(rt);
     assert(detach_free_count == 1);
 
     JS_FreeContext(ctx);
@@ -1714,13 +1723,16 @@ static void transfer_external_array_buffer(void)
             assert(JS_IsBool(det));
             assert(JS_VALUE_GET_BOOL(det));
             JS_FreeValue(ctx, det);
+            JS_RunGC(rt);
             assert(transfer_free_count == 0);
             JS_FreeValue(ctx, ret);
+            JS_RunGC(rt);
             assert(transfer_free_count == 1);
 
             ret = eval(ctx, "globalThis.ab = undefined");
             JS_FreeValue(ctx, ret);
             JS_FreeValue(ctx, obj);
+            JS_RunGC(rt);
             assert(transfer_free_count == 1);
         }
     }
@@ -1760,11 +1772,13 @@ static void transfer_external_array_buffer(void)
 
             // the source handed the store over; releasing the new AB frees it
             JS_FreeValue(ctx, ret);
+            JS_RunGC(rt);
             assert(transfer_free_count == 1);
 
             ret = eval(ctx, "globalThis.ab = undefined");
             JS_FreeValue(ctx, ret);
             JS_FreeValue(ctx, obj);
+            JS_RunGC(rt);
             assert(transfer_free_count == 1);
         }
     }
@@ -1797,6 +1811,7 @@ static void transfer_external_array_buffer(void)
         ret = eval(ctx, "globalThis.ab = undefined");
         JS_FreeValue(ctx, ret);
         JS_FreeValue(ctx, obj);
+        JS_RunGC(rt);
         assert(transfer_free_count == 1);
     }
 
@@ -1824,6 +1839,7 @@ static void transfer_external_array_buffer(void)
         ret = eval(ctx, "globalThis.ab = undefined");
         JS_FreeValue(ctx, ret);
         JS_FreeValue(ctx, obj);
+        JS_RunGC(rt);
         assert(transfer_free_count == 1);
     }
 
@@ -1908,6 +1924,7 @@ static void resize_external_array_buffer(void)
     ret = eval(ctx, "globalThis.ab = globalThis.ab2 = undefined");
     JS_FreeValue(ctx, ret);
     JS_FreeValue(ctx, obj);
+    JS_RunGC(rt);
     assert(transfer_free_count == 1);
 
     JS_FreeContext(ctx);
