@@ -29574,7 +29574,8 @@ static __exception int regvm_for_of_start(JSContext *ctx, JSValue *regs_sp,
         JSShapeProperty *prs;
         JSProperty *pr;
         prs = find_own_property(&pr, JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY_ITERATOR]), JS_ATOM_next);
-        if (prs != NULL) {
+        /* the builtin is created at its first lookup: until then the slot has no function */
+        if (prs != NULL && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL) {
             obj = js_create_array_iterator(ctx, regs_sp[-1], 0, NULL, JS_ITERATOR_KIND_VALUE);
             if (JS_IsException(obj))
                 return -1;
