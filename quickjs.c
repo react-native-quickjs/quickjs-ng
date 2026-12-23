@@ -100452,6 +100452,45 @@ static JSValue JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
                               flags, scope_idx);
 }
 
+static JSValue json_fast_parse(JSContext *ctx, const char *buf, size_t buf_len, bool latin1, const char **pend);
+
+/* `eval("(" + text + ")")` where the text is a JSON object or array: the literal's value, built without a program. JS_UNINITIALIZED when the
+   source is anything else. JSON is a part of the language except for the key __proto__, which sets the prototype in a literal: a source that
+   has the name, or an escape that could spell it, is refused. */
+static JSValue js_eval_json_literal(JSContext *ctx, const char *str, size_t len)
+{
+    const char *p = str, *end = str + len, *q;
+    JSValue val;
+
+    while (*p == ' ' || *p == '\n' || *p == '\t' || *p == '\r')
+        p++;
+    if (*p != '(')
+        return JS_UNINITIALIZED;
+    for (p++; *p == ' ' || *p == '\n' || *p == '\t' || *p == '\r'; p++)
+        continue;
+    if (*p != '{' && *p != '[')
+        return JS_UNINITIALIZED;
+    for (q = p; (q = memchr(q, '\\', end - q)) != NULL; q += 2) {
+        if (q[1] == 'u')
+            return JS_UNINITIALIZED;
+        if (end - q < 2)
+            break;
+    }
+    if (strstr(p, "__proto__"))
+        return JS_UNINITIALIZED;
+    val = json_fast_parse(ctx, p, end - p, false, &q);
+    if (JS_IsUninitialized(val) || JS_IsException(val))
+        return val;
+    if (*q == ')') {
+        for (q++; *q == ' ' || *q == '\n' || *q == '\t' || *q == '\r' || *q == ';'; q++)
+            continue;
+        if (q == end)
+            return val;
+    }
+    JS_FreeValue(ctx, val);
+    return JS_UNINITIALIZED;
+}
+
 static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
                              JSValueConst val, int flags, int scope_idx)
 {
@@ -100464,7 +100503,9 @@ static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
     str = JS_ToCStringLen(ctx, &len, val);
     if (!str)
         return JS_EXCEPTION;
-    ret = JS_EvalInternal(ctx, this_obj, str, len, "<input>", 1, flags, scope_idx);
+    ret = ctx->eval_internal ? js_eval_json_literal(ctx, str, len) : JS_UNINITIALIZED;
+    if (JS_IsUninitialized(ret))
+        ret = JS_EvalInternal(ctx, this_obj, str, len, "<input>", 1, flags, scope_idx);
     JS_FreeCString(ctx, str);
     return ret;
 
@@ -120954,8 +120995,9 @@ static int json_fast_value(JSParseState *s, const uint8_t **pp, int depth, JSVal
 }
 
 /* The whole input by json_fast_value; JS_UNINITIALIZED when it gave up (nothing pending: an exception one of its readers threw is
-   cleared, except an uncatchable one, which is returned as JS_EXCEPTION). */
-static JSValue json_fast_parse(JSContext *ctx, const char *buf, size_t buf_len, bool latin1)
+   cleared, except an uncatchable one, which is returned as JS_EXCEPTION). With `pend`, the value may be followed by other text: *pend
+   is where that starts, after white space. */
+static JSValue json_fast_parse(JSContext *ctx, const char *buf, size_t buf_len, bool latin1, const char **pend)
 {
     JSParseState s1, *s = &s1;
     const uint8_t *p;
@@ -120968,7 +121010,9 @@ static JSValue json_fast_parse(JSContext *ctx, const char *buf, size_t buf_len, 
     ok = json_fast_value(s, &p, 0, &val) == 0;
     if (ok) {
         p = json_fast_ws(p);
-        if (p != s->buf_end) {
+        if (pend) {
+            *pend = (const char *)p;
+        } else if (p != s->buf_end) {
             JS_FreeValue(ctx, val);
             ok = 0;
         }
@@ -121157,7 +121201,7 @@ static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
         /* the tokenizer reads the byte after the end (a number's last digit test): it must be the terminator */
         if (!jp->is_wide_char && str8(jp)[jp->len] == 0) {
             JSValue exc;
-            obj = json_fast_parse(ctx, (const char *)str8(jp), jp->len, true);
+            obj = json_fast_parse(ctx, (const char *)str8(jp), jp->len, true, NULL);
             if (!JS_IsUninitialized(obj))
                 return obj;
             obj = JS_ParseJSON_internal2(ctx, (const char *)str8(jp), jp->len, "<input>", NULL, true);
@@ -121212,7 +121256,7 @@ static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
         json_free_parse_record(ctx, pr);
         JS_FreeValue(ctx, root);
     } else {
-        obj = json_fast_parse(ctx, str, len, false);
+        obj = json_fast_parse(ctx, str, len, false, NULL);
         if (JS_IsUninitialized(obj))
             obj = JS_ParseJSON_internal(ctx, str, len, "<input>", NULL);
     }
