@@ -1572,6 +1572,9 @@ struct JSContext {
     JSValue async_iterator_proto;
     JSValue array_proto_values;
     JSValue throw_type_error;
+#if QJS_NAN_BOXING64
+    struct JSGetSet *throw_getset; /* throw_type_error as getter and setter */
+#endif
     JSValue eval_obj;
 
     JSValue global_obj; /* global object */
@@ -2830,6 +2833,32 @@ typedef struct JSJobEntry {
     JSValue argv[];
 } JSJobEntry;
 
+#if QJS_NAN_BOXING64
+/* The two functions of an accessor property. Properties can share a pair (`ref_count` of them), which is then not written to. The
+   references to the functions belong to the properties: each property that names the pair holds one to each function. */
+typedef struct JSGetSet {
+    JSObject *getter; /* NULL if undefined */
+    JSObject *setter; /* NULL if undefined */
+    int ref_count;
+} JSGetSet;
+
+typedef struct JSPropInit {
+    JSContext *realm;
+    void *opaque;
+} JSPropInit;
+
+/* One word, as a value is: what needs two is kept in a block of its own. */
+typedef struct JSProperty {
+    union {
+        JSValue value;      /* JS_PROP_NORMAL */
+        JSGetSet *getset;   /* JS_PROP_GETSET */
+        JSVarRef *var_ref;  /* JS_PROP_VARREF */
+        uintptr_t init;     /* JS_PROP_AUTOINIT: init_id (JS_AUTOINIT_ID_x) in the 2 low bits; the rest is the realm for
+                               JS_AUTOINIT_ID_PROTOTYPE, which has no opaque, and a JSPropInit for the others */
+    } u;
+} JSProperty;
+#define JS_PR_GS(pr) (*(pr)->u.getset)
+#else
 typedef struct JSProperty {
     union {
         JSValue value;      /* JS_PROP_NORMAL */
@@ -2847,6 +2876,8 @@ typedef struct JSProperty {
         } init;
     } u;
 } JSProperty;
+#define JS_PR_GS(pr) ((pr)->u.getset)
+#endif
 
 #define JS_PROP_INITIAL_SIZE 2
 #define JS_PROP_INITIAL_HASH_SIZE 4 /* must be a power of two */
@@ -6983,6 +7014,10 @@ void JS_FreeContext(JSContext *ctx)
     JS_FreeValue(ctx, ctx->global_obj);
     JS_FreeValue(ctx, ctx->global_var_obj);
 
+#if QJS_NAN_BOXING64
+    if (ctx->throw_getset && --ctx->throw_getset->ref_count == 0)
+        js_free_rt(rt, ctx->throw_getset);
+#endif
     JS_FreeValue(ctx, ctx->throw_type_error);
     JS_FreeValue(ctx, ctx->eval_obj);
 
@@ -12326,17 +12361,100 @@ JSValue JS_NewCFunctionData(JSContext *ctx, JSCFunctionData *func,
 
 static JSContext *js_autoinit_get_realm(JSProperty *pr)
 {
+#if QJS_NAN_BOXING64
+    if ((pr->u.init & 3) == JS_AUTOINIT_ID_PROTOTYPE)
+        return (JSContext *)pr->u.init;
+    return ((JSPropInit *)(pr->u.init & ~(uintptr_t)3))->realm;
+#else
     return (JSContext *)(pr->u.init.realm_and_id & ~3);
+#endif
 }
 
 static JSAutoInitIDEnum js_autoinit_get_id(JSProperty *pr)
 {
+#if QJS_NAN_BOXING64
+    return pr->u.init & 3;
+#else
     return pr->u.init.realm_and_id & 3;
+#endif
+}
+
+static void *js_autoinit_get_opaque(JSProperty *pr)
+{
+#if QJS_NAN_BOXING64
+    if ((pr->u.init & 3) == JS_AUTOINIT_ID_PROTOTYPE)
+        return NULL;
+    return ((JSPropInit *)(pr->u.init & ~(uintptr_t)3))->opaque;
+#else
+    return pr->u.init.opaque;
+#endif
+}
+
+/* Make `pr` a lazy property of the realm `ctx`. JS_AUTOINIT_ID_PROTOTYPE takes no opaque and cannot fail; otherwise -1 when there is no
+   memory (thrown), `pr` untouched. */
+static int js_autoinit_set(JSContext *ctx, JSProperty *pr, JSAutoInitIDEnum id, void *opaque)
+{
+    assert(id <= 3);
+#if QJS_NAN_BOXING64
+    _Static_assert(JS_AUTOINIT_ID_PROTOTYPE == 0, "a realm alone is a lazy prototype");
+    if (id == JS_AUTOINIT_ID_PROTOTYPE) {
+        pr->u.init = (uintptr_t)JS_DupContext(ctx);
+    } else {
+        JSPropInit *pi = js_malloc(ctx, sizeof(*pi));
+
+        if (!pi)
+            return -1;
+        pi->realm = JS_DupContext(ctx);
+        pi->opaque = opaque;
+        pr->u.init = (uintptr_t)pi | id;
+    }
+#else
+    pr->u.init.realm_and_id = (uintptr_t)JS_DupContext(ctx);
+    assert((pr->u.init.realm_and_id & 3) == 0);
+    pr->u.init.realm_and_id |= id;
+    pr->u.init.opaque = opaque;
+#endif
+    return 0;
 }
 
 static void js_autoinit_free(JSRuntime *rt, JSProperty *pr)
 {
-    JS_FreeContext(js_autoinit_get_realm(pr));
+    JSContext *realm = js_autoinit_get_realm(pr);
+
+#if QJS_NAN_BOXING64
+    if ((pr->u.init & 3) != JS_AUTOINIT_ID_PROTOTYPE)
+        js_free_rt(rt, (void *)(pr->u.init & ~(uintptr_t)3));
+#endif
+    JS_FreeContext(realm);
+}
+
+/* Room for the functions of an accessor property, both undefined; the caller sets `pr` to it with js_prop_set_getset. */
+#if QJS_NAN_BOXING64
+static JSGetSet *js_getset_new(JSContext *ctx)
+{
+    JSGetSet *gs = js_malloc(ctx, sizeof(*gs));
+
+    if (gs) {
+        gs->getter = gs->setter = NULL;
+        gs->ref_count = 1;
+    }
+    return gs;
+}
+#endif
+
+/* Release what an accessor property holds. */
+static void js_prop_free_getset(JSRuntime *rt, JSProperty *pr)
+{
+    JSObject *g = JS_PR_GS(pr).getter, *s = JS_PR_GS(pr).setter;
+
+#if QJS_NAN_BOXING64
+    if (--pr->u.getset->ref_count == 0)
+        js_free_rt(rt, pr->u.getset);
+#endif
+    if (g)
+        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, g));
+    if (s)
+        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, s));
 }
 
 static void js_autoinit_mark(JSRuntime *rt, JSProperty *pr,
@@ -12451,10 +12569,7 @@ static void free_property(JSRuntime *rt, JSProperty *pr, int prop_flags)
 {
     if (unlikely(prop_flags & JS_PROP_TMASK)) {
         if ((prop_flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
-            if (pr->u.getset.getter)
-                JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.getter));
-            if (pr->u.getset.setter)
-                JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.setter));
+            js_prop_free_getset(rt, pr);
         } else if ((prop_flags & JS_PROP_TMASK) == JS_PROP_VARREF) {
             free_var_ref(rt, pr->u.var_ref);
         } else if ((prop_flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
@@ -14178,10 +14293,10 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
                 if (prs->atom != JS_ATOM_NULL) {
                     if (prs->flags & JS_PROP_TMASK) {
                         if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
-                            if (pr->u.getset.getter)
-                                mark_func(rt, &pr->u.getset.getter->header);
-                            if (pr->u.getset.setter)
-                                mark_func(rt, &pr->u.getset.setter->header);
+                            if (JS_PR_GS(pr).getter)
+                                mark_func(rt, &JS_PR_GS(pr).getter->header);
+                            if (JS_PR_GS(pr).setter)
+                                mark_func(rt, &JS_PR_GS(pr).setter->header);
                         } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF) {
                             if (pr->u.var_ref->is_detached ||
                                 pr->u.var_ref->is_coro) {
@@ -14324,10 +14439,10 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
 static void mark_prop_special(JSRuntime *rt, JSProperty *pr, JSShapeProperty *prs, JS_MarkFunc *mark_func)
 {
     if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
-        if (pr->u.getset.getter)
-            mark_func(rt, &pr->u.getset.getter->header);
-        if (pr->u.getset.setter)
-            mark_func(rt, &pr->u.getset.setter->header);
+        if (JS_PR_GS(pr).getter)
+            mark_func(rt, &JS_PR_GS(pr).getter->header);
+        if (JS_PR_GS(pr).setter)
+            mark_func(rt, &JS_PR_GS(pr).setter->header);
     } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF) {
         if (pr->u.var_ref->is_detached ||
             pr->u.var_ref->is_coro) {
@@ -17214,7 +17329,7 @@ static int js_autoinit_one(JSContext *ctx, JSObject *p, JSProperty *pr, JSShapeP
     realm = js_autoinit_get_realm(pr);
     func = js_autoinit_func_table[js_autoinit_get_id(pr)];
     /* 'func' shall not modify the object properties 'pr' */
-    val = func(realm, p, prop, pr->u.init.opaque);
+    val = func(realm, p, prop, js_autoinit_get_opaque(pr));
     js_autoinit_free(ctx->rt, pr);
     prs->flags &= ~JS_PROP_TMASK;
     pr->u.value = JS_UNDEFINED;
@@ -17339,14 +17454,14 @@ static JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
             /* found */
             if (unlikely(prs->flags & JS_PROP_TMASK)) {
                 if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
-                    if (unlikely(!pr->u.getset.getter)) {
+                    if (unlikely(!JS_PR_GS(pr).getter)) {
                         return JS_UNDEFINED;
                     } else {
-                        JSValue func = JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.getter);
+                        JSValue func = JS_MKPTR(JS_TAG_OBJECT, JS_PR_GS(pr).getter);
 #if QJS_REGVM && QJS_REGVM_THREAD && QJS_REGVM_RECORD
                         {
                             /* a getter that only returns an own slot of the receiver is answered without a call */
-                            JSObject *g = pr->u.getset.getter;
+                            JSObject *g = JS_PR_GS(pr).getter;
                             JSValue gv;
                             if (g->class_id == JS_CLASS_BYTECODE_FUNCTION &&
                                 JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT &&
@@ -17942,10 +18057,10 @@ retry:
             if (unlikely(prs->flags & JS_PROP_TMASK)) {
                 if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
                     desc->flags |= JS_PROP_GETSET;
-                    if (pr->u.getset.getter)
-                        desc->getter = js_dup(JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.getter));
-                    if (pr->u.getset.setter)
-                        desc->setter = js_dup(JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.setter));
+                    if (JS_PR_GS(pr).getter)
+                        desc->getter = js_dup(JS_MKPTR(JS_TAG_OBJECT, JS_PR_GS(pr).getter));
+                    if (JS_PR_GS(pr).setter)
+                        desc->setter = js_dup(JS_MKPTR(JS_TAG_OBJECT, JS_PR_GS(pr).setter));
                 } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF) {
                     JSValue val = *pr->u.var_ref->pvalue;
                     if (unlikely(JS_IsUninitialized(val))) {
@@ -19669,7 +19784,7 @@ retry:
             assert(prop == JS_ATOM_length);
             return set_array_length(ctx, p, val, flags);
         } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
-            return call_setter(ctx, pr->u.getset.setter, this_obj, val, flags);
+            return call_setter(ctx, JS_PR_GS(pr).setter, this_obj, val, flags);
         } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF) {
             /* JS_PROP_WRITABLE is always true for variable
                references, but they are write protected in module name
@@ -19795,7 +19910,7 @@ retry:
         prs = find_own_property(&pr, p1, prop);
         if (prs) {
             if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
-                return call_setter(ctx, pr->u.getset.setter, this_obj, val, flags);
+                return call_setter(ctx, JS_PR_GS(pr).setter, this_obj, val, flags);
             } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
                 /* Instantiate property and retry (potentially useless) */
                 if (JS_AutoInitProperty(ctx, p1, prop, pr, prs))
@@ -20243,18 +20358,35 @@ static int JS_CreateProperty(JSContext *ctx, JSObject *p,
     } else {
         prop_flags = flags & JS_PROP_C_W_E;
     }
+#if QJS_NAN_BOXING64
+    JSGetSet *gs = NULL;
+
+    if (flags & (JS_PROP_HAS_GET | JS_PROP_HAS_SET)) {
+        gs = js_getset_new(ctx);
+        if (!gs)
+            return -1;
+    }
+    pr = add_property(ctx, p, prop, prop_flags);
+    if (unlikely(!pr)) {
+        js_free(ctx, gs);
+        return -1;
+    }
+    if (gs)
+        pr->u.getset = gs;
+#else
     pr = add_property(ctx, p, prop, prop_flags);
     if (unlikely(!pr))
         return -1;
+#endif
     if (flags & (JS_PROP_HAS_GET | JS_PROP_HAS_SET)) {
-        pr->u.getset.getter = NULL;
+        JS_PR_GS(pr).getter = NULL;
         if ((flags & JS_PROP_HAS_GET) && JS_IsFunction(ctx, getter)) {
-            pr->u.getset.getter =
+            JS_PR_GS(pr).getter =
                 JS_VALUE_GET_OBJ(js_dup(getter));
         }
-        pr->u.getset.setter = NULL;
+        JS_PR_GS(pr).setter = NULL;
         if ((flags & JS_PROP_HAS_SET) && JS_IsFunction(ctx, setter)) {
-            pr->u.getset.setter =
+            JS_PR_GS(pr).setter =
                 JS_VALUE_GET_OBJ(js_dup(setter));
         }
     } else {
@@ -20887,8 +21019,8 @@ static bool js_aot_fact_matches(const JSAotFact *g)
             continue;
         }
         if (g->props[i].getter) {
-            if (prs == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || pr->u.getset.getter == NULL ||
-                JS_VALUE_GET_TAG(g->props[i].val) != JS_TAG_OBJECT || pr->u.getset.getter != JS_VALUE_GET_OBJ(g->props[i].val))
+            if (prs == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || JS_PR_GS(pr).getter == NULL ||
+                JS_VALUE_GET_TAG(g->props[i].val) != JS_TAG_OBJECT || JS_PR_GS(pr).getter != JS_VALUE_GET_OBJ(g->props[i].val))
                 return false;
             continue;
         }
@@ -21351,7 +21483,7 @@ JSAotFact *qjs_aot_fact_getter(JSContext *ctx, JSValueConst holder, JSAtom atom,
 #endif
     }
     prs = find_own_property(&pr, JS_VALUE_GET_OBJ(holder), atom);
-    if (prs == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || pr->u.getset.getter != JS_VALUE_GET_OBJ(fn))
+    if (prs == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || JS_PR_GS(pr).getter != JS_VALUE_GET_OBJ(fn))
         return NULL;
     g = qjs_aot_fact_new(ctx, holder, JS_UNDEFINED, 0, NULL, 0);
     if (g == NULL)
@@ -21680,8 +21812,19 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
                 }
 
                 if ((prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET) {
+#if QJS_NAN_BOXING64
+                    JSGetSet *gs = js_getset_new(ctx);
+
+                    if (!gs)
+                        return -1;
+                    if (js_shape_prepare_update(ctx, p, &prs)) {
+                        js_free(ctx, gs);
+                        return -1;
+                    }
+#else
                     if (js_shape_prepare_update(ctx, p, &prs))
                         return -1;
+#endif
                     /* convert to getset */
                     if ((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF) {
                         free_var_ref(ctx->rt, pr->u.var_ref);
@@ -21691,43 +21834,55 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
                     prs->flags = (prs->flags &
                                   (JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE)) |
                         JS_PROP_GETSET;
-                    pr->u.getset.getter = NULL;
-                    pr->u.getset.setter = NULL;
+#if QJS_NAN_BOXING64
+                    pr->u.getset = gs;
+#endif
+                    JS_PR_GS(pr).getter = NULL;
+                    JS_PR_GS(pr).setter = NULL;
                 } else {
                     if (!(prs->flags & JS_PROP_CONFIGURABLE)) {
                         if ((flags & JS_PROP_HAS_GET) &&
-                            new_getter != pr->u.getset.getter) {
+                            new_getter != JS_PR_GS(pr).getter) {
                             goto not_configurable;
                         }
                         if ((flags & JS_PROP_HAS_SET) &&
-                            new_setter != pr->u.getset.setter) {
+                            new_setter != JS_PR_GS(pr).setter) {
                             goto not_configurable;
                         }
                     }
                 }
+#if QJS_NAN_BOXING64
+                if (pr->u.getset->ref_count > 1) {
+                    JSGetSet *gs = js_getset_new(ctx);
+
+                    if (!gs)
+                        return -1;
+                    gs->getter = pr->u.getset->getter;
+                    gs->setter = pr->u.getset->setter;
+                    pr->u.getset->ref_count--;
+                    pr->u.getset = gs;
+                }
+#endif
                 if (flags & JS_PROP_HAS_GET) {
-                    if (pr->u.getset.getter)
-                        JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.getter));
+                    if (JS_PR_GS(pr).getter)
+                        JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, JS_PR_GS(pr).getter));
                     if (new_getter)
                         js_dup(getter);
-                    pr->u.getset.getter = new_getter;
+                    JS_PR_GS(pr).getter = new_getter;
                 }
                 if (flags & JS_PROP_HAS_SET) {
-                    if (pr->u.getset.setter)
-                        JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.setter));
+                    if (JS_PR_GS(pr).setter)
+                        JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, JS_PR_GS(pr).setter));
                     if (new_setter)
                         js_dup(setter);
-                    pr->u.getset.setter = new_setter;
+                    JS_PR_GS(pr).setter = new_setter;
                 }
             } else {
                 if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
                     /* convert to data descriptor */
                     if (js_shape_prepare_update(ctx, p, &prs))
                         return -1;
-                    if (pr->u.getset.getter)
-                        JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.getter));
-                    if (pr->u.getset.setter)
-                        JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.setter));
+                    js_prop_free_getset(ctx->rt, pr);
                     prs->flags &= ~(JS_PROP_TMASK | JS_PROP_WRITABLE);
                     pr->u.value = JS_UNDEFINED;
                 } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF) {
@@ -21901,7 +22056,7 @@ static int JS_DefineAutoInitProperty(JSContext *ctx, JSValueConst this_obj,
                                      void *opaque, int flags)
 {
     JSObject *p;
-    JSProperty *pr;
+    JSProperty *pr, init;
 
     if (JS_VALUE_GET_TAG(this_obj) != JS_TAG_OBJECT)
         return false;
@@ -21915,14 +22070,14 @@ static int JS_DefineAutoInitProperty(JSContext *ctx, JSValueConst this_obj,
     }
 
     /* Specialized CreateProperty */
-    pr = add_property(ctx, p, prop, (flags & JS_PROP_C_W_E) | JS_PROP_AUTOINIT);
-    if (unlikely(!pr))
+    if (js_autoinit_set(ctx, &init, id, opaque))
         return -1;
-    pr->u.init.realm_and_id = (uintptr_t)JS_DupContext(ctx);
-    assert((pr->u.init.realm_and_id & 3) == 0);
-    assert(id <= 3);
-    pr->u.init.realm_and_id |= id;
-    pr->u.init.opaque = opaque;
+    pr = add_property(ctx, p, prop, (flags & JS_PROP_C_W_E) | JS_PROP_AUTOINIT);
+    if (unlikely(!pr)) {
+        js_autoinit_free(ctx->rt, &init);
+        return -1;
+    }
+    *pr = init;
     return true;
 }
 
@@ -26112,15 +26267,15 @@ static __maybe_unused void JS_DumpObject(JSRuntime *rt, JSObject *p)
                 printf("%s: ",
                        JS_AtomGetStrRT(rt, atom_buf, sizeof(atom_buf), prs->atom));
                 if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
-                    printf("[getset %p %p]", (void *)pr->u.getset.getter,
-                           (void *)pr->u.getset.setter);
+                    printf("[getset %p %p]", (void *)JS_PR_GS(pr).getter,
+                           (void *)JS_PR_GS(pr).setter);
                 } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF) {
                     printf("[varref %p]", (void *)pr->u.var_ref);
                 } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
                     printf("[autoinit %p %d %p]",
                            (void *)js_autoinit_get_realm(pr),
                            js_autoinit_get_id(pr),
-                           (void *)pr->u.init.opaque);
+                           js_autoinit_get_opaque(pr));
                 } else {
                     JS_DumpValue(rt, pr->u.value);
                 }
@@ -28230,8 +28385,15 @@ static JSValue js_build_arguments(JSContext *ctx, int argc, JSValueConst *argv)
 
     props[0].u.value = js_int32(argc); /* length */
     props[1].u.value = js_dup(ctx->array_proto_values); /* Symbol.iterator */
+#if QJS_NAN_BOXING64
+    props[2].u.getset = ctx->throw_getset; /* callee */
+    ctx->throw_getset->ref_count++;
+    js_dup(ctx->throw_type_error);
+    js_dup(ctx->throw_type_error);
+#else
     props[2].u.getset.getter = JS_VALUE_GET_OBJ(js_dup(ctx->throw_type_error)); /* callee */
     props[2].u.getset.setter = JS_VALUE_GET_OBJ(js_dup(ctx->throw_type_error)); /* callee */
+#endif
 
     val = JS_NewObjectFromShape(ctx, js_dup_shape(ctx->arguments_shape),
                                 JS_CLASS_ARGUMENTS, props);
@@ -29664,7 +29826,7 @@ static bool js_array_iter_protos_pristine_walk(JSContext *ctx)
         if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_AUTOINIT || js_autoinit_get_id(pr) != JS_AUTOINIT_ID_PROP ||
             js_autoinit_get_realm(pr) != ctx)
             return false;
-        e = pr->u.init.opaque;
+        e = js_autoinit_get_opaque(pr);
         return e->def_type == JS_DEF_CFUNC && e->u.func.cproto == JS_CFUNC_iterator_next &&
                e->u.func.cfunc.iterator_next == js_array_iterator_next;
     }
@@ -30403,10 +30565,7 @@ static JSValue js_closure_impl(JSContext *ctx, JSValue bfunc,
             }
             props[2].u.value = proto;
         } else if (has_proto) {
-            props[2].u.init.realm_and_id = (uintptr_t)JS_DupContext(ctx);
-            assert((props[2].u.init.realm_and_id & 3) == 0);
-            props[2].u.init.realm_and_id |= JS_AUTOINIT_ID_PROTOTYPE;
-            props[2].u.init.opaque = NULL;
+            js_autoinit_set(ctx, &props[2], JS_AUTOINIT_ID_PROTOTYPE, NULL);
         }
         func_obj = JS_NewObjectFromShape(ctx, js_dup_shape(sh), class_id, props);
         if (unlikely(JS_IsException(func_obj))) {
@@ -32168,7 +32327,7 @@ static __attribute__((noinline)) JSLookEntry *js_look_fill(JSRuntime *rt, JSObje
         kind = JS_LOOK_ABSENT;
     else if (!(prs->flags & (JS_PROP_TMASK | JS_PROP_LENGTH)))
         kind = JS_LOOK_DATA;
-    else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && pr->u.getset.getter != NULL)
+    else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && JS_PR_GS(pr).getter != NULL)
         kind = JS_LOOK_GETTER;
     else
         return NULL;
@@ -37221,7 +37380,7 @@ static JSRegRun *regvm_getter_enter(JSContext *ctx, JSRegRun *f, JSValue recv, J
            from the slot, so a redefined getter is seen */
         if (!o->is_exotic && js_megacache_probe(ctx->rt, o, atom, &holder, &off) &&
             (get_shape_prop(holder->shape)[off].flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
-            g = holder->prop[off].u.getset.getter;
+            g = JS_PR_GS(&holder->prop[off]).getter;
             if (g != NULL)
                 goto have_getter;
         }
@@ -37237,9 +37396,9 @@ static JSRegRun *regvm_getter_enter(JSContext *ctx, JSRegRun *f, JSValue recv, J
                 return NULL;
             prs = find_own_property(&pr, o, atom);
             if (prs) {
-                if ((prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || JS_VALUE_GET_TAG(JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.getter)) != JS_TAG_OBJECT)
+                if ((prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || JS_VALUE_GET_TAG(JS_MKPTR(JS_TAG_OBJECT, JS_PR_GS(pr).getter)) != JS_TAG_OBJECT)
                     return NULL;
-                g = pr->u.getset.getter;
+                g = JS_PR_GS(pr).getter;
                 if (depth <= 2) {
                     JSObject *r0 = JS_VALUE_GET_OBJ(recv);
                     if (r0->shape->is_hashed && o->shape->is_hashed && (depth < 2 || mid->shape->is_hashed))
@@ -40553,7 +40712,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_element_rest(REGV
                     if (likely(regvm_pic_site_full(f->b, f->pic, site))) \
                         T_SET_NEXT_B(d, js_look_prop(le_, lp_)->u.value, T_SZ_RRAS); \
                 } else { \
-                    JSObject *lg_ = js_look_prop(le_, lp_)->u.getset.getter; \
+                    JSObject *lg_ = JS_PR_GS(js_look_prop(le_, lp_)).getter; \
                     JSRegRun *gr_; \
                     /* an accessor redefined without a getter keeps its slot and its shape */ \
                     if (unlikely(lg_ == NULL)) \
@@ -42151,9 +42310,9 @@ static __attribute__((noinline)) bool regvm_ta_len_validate(JSContext *ctx)
     }
     prs = find_own_property(&pr, base, JS_ATOM_length);
     if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET ||
-        !pr->u.getset.getter)
+        !JS_PR_GS(pr).getter)
         return false;
-    g = pr->u.getset.getter;
+    g = JS_PR_GS(pr).getter;
     if (g->class_id != JS_CLASS_C_FUNCTION ||
         g->u.cfunc.c_function.getter != js_typed_array_get_length)
         return false;
@@ -50093,7 +50252,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                             /* found */
                             if (unlikely(prs->flags & JS_PROP_TMASK)) {
                                 if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET &&
-                                    js_ta_length_getter(pr->u.getset.getter) &&
+                                    js_ta_length_getter(JS_PR_GS(pr).getter) &&
                                     is_typed_array(JS_VALUE_GET_OBJ(sp[-1])->class_id)) {
                                     val = js_int32(JS_VALUE_GET_OBJ(sp[-1])->u.array.count);
                                     break;
@@ -80420,9 +80579,9 @@ static JSObject *aot_getter_of(JSContext *ctx, JSObject *ro, JSAtom atom, QJSAot
             goto fail;
         prs = find_own_property(&pr, o, atom);
         if (prs) {
-            if ((prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || pr->u.getset.getter == NULL || !o->is_prototype)
+            if ((prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || JS_PR_GS(pr).getter == NULL || !o->is_prototype)
                 goto fail;
-            g = pr->u.getset.getter;
+            g = JS_PR_GS(pr).getter;
             break;
         }
         o = o->shape->proto;
@@ -80533,9 +80692,9 @@ QJS_AOT_STUB int qjs_aot_get_getter_fill(JSContext *ctx, JSValue recv, JSAtom at
             return 0;
         prs = find_own_property(&pr, o, atom);
         if (prs) {
-            if ((prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || pr->u.getset.getter == NULL)
+            if ((prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || JS_PR_GS(pr).getter == NULL)
                 return 0;
-            g = pr->u.getset.getter;
+            g = JS_PR_GS(pr).getter;
             /* a prototype's accessor changes only with an epoch bump; an own one can be replaced in place */
             on_proto = depth > 0 && o->is_prototype;
             break;
@@ -106249,7 +106408,7 @@ static bool js_array_species_is_default(JSContext *ctx, JSValueConst obj)
     prs = find_own_property(&pr, ac, JS_ATOM_Symbol_species);
     if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET)
         return false;
-    getter = pr->u.getset.getter;
+    getter = JS_PR_GS(pr).getter;
     if (!getter || getter->class_id != JS_CLASS_C_FUNCTION ||
         getter->u.cfunc.cproto != JS_CFUNC_getter ||
         getter->u.cfunc.c_function.getter != js_get_this)
@@ -114160,7 +114319,7 @@ static const struct {
    JS_PROP_GETSET properties whose getter is the intrinsic js_regexp_get_flag
    with the matching magic.  Every property is re-read from the live object on
    every call, so nothing is cached and there is no stale-pointer window:
-     - a redefined getter changes pr->u.getset.getter          -> caught
+     - a redefined getter changes JS_PR_GS(pr).getter          -> caught
      - an accessor turned into a data property changes prs->flags -> caught
      - a deleted or added property changes the shape lookup    -> caught
      - a Proxy or an ordinary object in the prototype position has no such own
@@ -114186,7 +114345,7 @@ static bool js_re_proto_flags_pristine(JSContext *ctx, JSObject *proto)
         prs = find_own_property(&pr, proto, atom);
         if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET)
             return false;
-        g = pr->u.getset.getter;
+        g = JS_PR_GS(pr).getter;
         if (!g || g->class_id != JS_CLASS_C_FUNCTION)
             return false;
         if (g->u.cfunc.cproto != JS_CFUNC_getter_magic ||
@@ -115248,7 +115407,7 @@ static int js_regexp_snap_slot(JSContext *ctx, JSObject *p, JSAtom atom,
         *pgetter = 0;
         break;
     case JS_PROP_GETSET:
-        if (!pr->u.getset.getter)
+        if (!JS_PR_GS(pr).getter)
             return -1;
         *pgetter = 1;
         break;
@@ -115262,7 +115421,7 @@ static JSValue js_regexp_snap_value(JSObject *p, int idx, int getter)
 {
     JSProperty *pr = &p->prop[idx];
     if (getter)
-        return JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.getter);
+        return JS_MKPTR(JS_TAG_OBJECT, JS_PR_GS(pr).getter);
     return pr->u.value;
 }
 
@@ -115337,7 +115496,7 @@ static bool js_regexp_proto_pristine(JSContext *ctx)
             ((sp[ctx->re_snap_idx[i]].flags & JS_PROP_TMASK) == JS_PROP_GETSET) != (ctx->re_snap_getter[i] != 0))
             return false;
         if (ctx->re_snap_getter[i]) {
-            if ((void *)pr->u.getset.getter != JS_VALUE_GET_PTR(ctx->re_snap[i]))
+            if ((void *)JS_PR_GS(pr).getter != JS_VALUE_GET_PTR(ctx->re_snap[i]))
                 return false;
         } else if (!js_regexp_same_obj(pr->u.value, ctx->re_snap[i])) {
             return false;
@@ -115360,7 +115519,7 @@ static bool js_regexp_ctor_pristine(JSContext *ctx)
         (sp[ctx->re_species_idx].flags & JS_PROP_TMASK) != JS_PROP_GETSET)
         return false;
     pr = &ctor->prop[ctx->re_species_idx];
-    return (void *)pr->u.getset.getter == JS_VALUE_GET_PTR(ctx->re_species);
+    return (void *)JS_PR_GS(pr).getter == JS_VALUE_GET_PTR(ctx->re_species);
 }
 
 /* The slot holding lastIndex when it can be read and written directly. */
@@ -126936,6 +127095,12 @@ int JS_AddIntrinsicBaseObjects(JSContext *ctx)
     ctx->throw_type_error = JS_NewCFunction(ctx, js_throw_type_error, NULL, 0);
     if (JS_IsException(ctx->throw_type_error))
         return -1;
+#if QJS_NAN_BOXING64
+    ctx->throw_getset = js_getset_new(ctx);
+    if (!ctx->throw_getset)
+        return -1;
+    ctx->throw_getset->getter = ctx->throw_getset->setter = JS_VALUE_GET_OBJ(ctx->throw_type_error);
+#endif
     /* add caller and arguments properties to throw a TypeError */
     if (JS_DefineProperty(ctx, ctx->function_proto, JS_ATOM_caller, JS_UNDEFINED,
                           ctx->throw_type_error, ctx->throw_type_error,
