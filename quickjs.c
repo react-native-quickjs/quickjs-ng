@@ -40741,6 +40741,26 @@ static uint8_t *REGVM_CC regvm_t_get_element(REGVM_ARGS)
     __attribute__((musttail)) return regvm_t_get_element_rest(REGVM_PASS);
 }
 
+/* Whether element `idx` of the Array `p`, a hole or past the end of its dense part, is absent from its prototype chain too: a chain of ordinary
+   objects and empty dense Arrays without such a property. */
+static int regvm_array_absent(JSObject *p, uint32_t idx)
+{
+    JSAtom atom;
+    JSObject *o;
+    JSProperty *pr;
+    int k;
+
+    if (!p->fast_array || idx > (uint32_t)INT32_MAX)
+        return 0;
+    atom = __JS_AtomFromUInt32(idx);
+    for (o = p->shape->proto, k = 0; o != NULL; o = o->shape->proto) {
+        if (++k > 4 || (o->is_exotic && !(o->class_id == JS_CLASS_ARRAY && o->fast_array && o->u.array.count == 0)) ||
+            find_own_property(&pr, o, atom) != NULL)
+            return 0;
+    }
+    return 1;
+}
+
 static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_element_rest(REGVM_ARGS)
 {
     int d = T_REG(1);
@@ -40763,6 +40783,10 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_element_rest(REGV
             AOT_PROF_PACKED(f->b, p);
             T_SET_NEXT_B(d, JS_ARR_VALS_RD(p)[idx], T_SZ_RRR);
         }
+#if !QJS_AOT_PROFILE
+        if (p->class_id == JS_CLASS_ARRAY && (JS_ARR_GENERIC(p) || idx >= p->u.array.count) && regvm_array_absent(p, idx))
+            T_SET_NEXT_B(d, JS_UNDEFINED, T_SZ_RRR);
+#endif
 #if QJS_PACKED_ARRAYS
         if (p->class_id == JS_CLASS_ARRAY && !JS_ARR_GENERIC(p) && idx < p->u.array.count) {
             JSValue pv = js_arr_packed_get(p, idx);
