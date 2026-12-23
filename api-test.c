@@ -2715,6 +2715,48 @@ static void module_from_bytecode(void)
     }
 }
 
+#if JS_HAVE_THREADS
+/* objects that live for a while among cyclic garbage: the heap is collected in young collections, several at the same time */
+static void collect_young_objects(void *opaque)
+{
+    static const char code[] =
+"let keep = [], n = 0; \
+for (let i = 0; i < 20000; i++) \
+    keep.push({ i, o: { i } }); \
+for (let i = 0; i < 400000; i++) { \
+    const a = { i }, b = { a }; \
+    a.b = b; \
+    if (i % 40 === 0) \
+        keep.push(a); \
+    if (keep.length > 25000) \
+        keep = keep.slice(10000); \
+    for (let k = 0; k < 10; k++) \
+        n = (n + k * i) | 0; \
+} \
+keep.every(o => o.b === undefined || o.b.a === o)";
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret = eval(ctx, code);
+
+    assert(JS_IsBool(ret));
+    assert(JS_VALUE_GET_BOOL(ret));
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+/* One runtime owns the nursery; the others keep their young objects in the heap, so it takes three to have two that collect them. */
+static void collect_on_threads(void)
+{
+    js_thread_t threads[3];
+    size_t i;
+
+    for (i = 0; i < countof(threads); i++)
+        assert(js_thread_create(&threads[i], collect_young_objects, NULL, 0) == 0);
+    for (i = 0; i < countof(threads); i++)
+        assert(js_thread_join(threads[i]) == 0);
+}
+#endif
+
 int main(void)
 {
     cfunctions();
@@ -2767,5 +2809,8 @@ int main(void)
     compiled_program_atoms();
     compiled_program_memory();
     fused_product_release();
+#if JS_HAVE_THREADS
+    collect_on_threads();
+#endif
     return 0;
 }

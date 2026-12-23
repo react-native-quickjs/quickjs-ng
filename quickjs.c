@@ -1143,6 +1143,14 @@ struct JSRuntime {
         double fields[8];
         bool valid;
     } date_cache;
+    /* What a young collection works on (gc_young). The arrays are kept for the next one. Each runtime has its own: runtimes on two threads
+       collect at the same time. */
+    struct {
+        JSObject **set; /* the members of S */
+        JSObject **stk; /* the live members still to be searched from, then the garbage */
+        size_t n, cap, stk_cap;
+        size_t garbage; /* members found to be garbage */
+    } young;
 };
 
 #if QJS_REGVM_RECORD
@@ -6378,6 +6386,8 @@ void JS_FreeRuntime(JSRuntime *rt)
     js_free_rt(rt, rt->weak_tab.key);
     js_free_rt(rt, rt->weak_tab.head);
     js_free_rt(rt, rt->shape_hash);
+    __builtin_free(rt->young.set);
+    __builtin_free(rt->young.stk);
 #if !JS_MEGA_DISABLE
     js_free_rt(rt, rt->mega_cache);
     js_free_rt(rt, rt->put_add_cache);
@@ -15162,9 +15172,6 @@ static void gc_free_cycles(JSRuntime *rt)
    The edges considered are the data properties and, for an Array, its elements, that hold a member. Pass 1 takes them out of the counts; the members still counted
    are held from outside and are searched from (pass 2); the search puts back the edges of the live members (pass 3), flagging what it reaches gc_live; the rest is
    garbage, and its edges into S stay out of the counts, so freeing it only releases what it holds outside S (pass 4). */
-static JSObject **gc_y_set; static size_t gc_y_cap;
-static JSObject **gc_y_stk; static size_t gc_y_stk_cap;
-static size_t gc_young_n, gc_young_g;
 static uint64_t gc_ph[6];
 #define GC_PH(i) do { if (unlikely(JS_RELAXED_LOAD(gc_stat_on) > 0)) { uint64_t t_ = js_cycles(); if (i) gc_ph[i - 1] += t_ - gc_ph_t; gc_ph_t = t_; } } while (0)
 static uint64_t gc_ph_t;
@@ -15215,13 +15222,13 @@ gc_young_edges(JSRuntime *rt, JSObject *o, int mode, size_t *sp)
                 if (!c->gc_live) {
                     c->gc_live = 1;
                     c->gc_old = 1;
-                    if (*sp >= gc_y_stk_cap) {
-                        gc_y_stk_cap = gc_y_stk_cap ? gc_y_stk_cap * 2 : 1024;
-                        gc_y_stk = __builtin_realloc(gc_y_stk, gc_y_stk_cap * sizeof(JSObject *));
-                        if (!gc_y_stk)
+                    if (*sp >= rt->young.stk_cap) {
+                        rt->young.stk_cap = rt->young.stk_cap ? rt->young.stk_cap * 2 : 1024;
+                        rt->young.stk = __builtin_realloc(rt->young.stk, rt->young.stk_cap * sizeof(JSObject *));
+                        if (!rt->young.stk)
                             abort();
                     }
-                    gc_y_stk[(*sp)++] = c;
+                    rt->young.stk[(*sp)++] = c;
                 }
             }
             continue;
@@ -15242,8 +15249,8 @@ static void gc_young(JSRuntime *rt)
     size_t i, sp = 0, run = 0;
 
     init_list_head(&rt->tmp_obj_list);
-    gc_young_n = 0;
-    gc_young_g = 0;
+    rt->young.n = 0;
+    rt->young.garbage = 0;
     GC_PH(0);
     for (el = rt->gc_obj_list.prev; el != &rt->gc_obj_list; el = el->prev) {
         JSGCObjectHeader *p = list_entry(el, JSGCObjectHeader, link);
@@ -15260,70 +15267,70 @@ static void gc_young(JSRuntime *rt)
         run = 0;
         if (o->has_weak_ref || (o->class_id != JS_CLASS_OBJECT && o->class_id != JS_CLASS_ARRAY))
             continue;
-        if (gc_young_n >= gc_y_cap) {
-            gc_y_cap = gc_y_cap ? gc_y_cap * 2 : 4096;
-            gc_y_set = __builtin_realloc(gc_y_set, gc_y_cap * sizeof(JSObject *));
-            if (!gc_y_set)
+        if (rt->young.n >= rt->young.cap) {
+            rt->young.cap = rt->young.cap ? rt->young.cap * 2 : 4096;
+            rt->young.set = __builtin_realloc(rt->young.set, rt->young.cap * sizeof(JSObject *));
+            if (!rt->young.set)
                 abort();
         }
         o->gc_young = 1;
         o->gc_live = 0;
-        gc_y_set[gc_young_n++] = o;
+        rt->young.set[rt->young.n++] = o;
     }
     GC_PH(1);
     /* 1: take the edges inside S out of the counts */
-    for (i = 0; i < gc_young_n; i++) {
-        if (i + GC_YOUNG_PF < gc_young_n)
-            __builtin_prefetch(gc_y_set[i + GC_YOUNG_PF], 0, 3);
-        if (i + GC_YOUNG_PF / 2 < gc_young_n)
-            __builtin_prefetch(gc_y_set[i + GC_YOUNG_PF / 2]->prop, 0, 3);
-        gc_young_edges(rt, gc_y_set[i], 0, NULL);
+    for (i = 0; i < rt->young.n; i++) {
+        if (i + GC_YOUNG_PF < rt->young.n)
+            __builtin_prefetch(rt->young.set[i + GC_YOUNG_PF], 0, 3);
+        if (i + GC_YOUNG_PF / 2 < rt->young.n)
+            __builtin_prefetch(rt->young.set[i + GC_YOUNG_PF / 2]->prop, 0, 3);
+        gc_young_edges(rt, rt->young.set[i], 0, NULL);
     }
     GC_PH(2);
     /* 2: what is still counted is held from outside */
-    for (i = 0; i < gc_young_n; i++) {
-        JSObject *o = gc_y_set[i];
+    for (i = 0; i < rt->young.n; i++) {
+        JSObject *o = rt->young.set[i];
 
         if (JS_REF_COUNT(o) > 0) {
             o->gc_live = 1;
             o->gc_old = 1;
-            if (sp >= gc_y_stk_cap) {
-                gc_y_stk_cap = gc_y_stk_cap ? gc_y_stk_cap * 2 : 1024;
-                gc_y_stk = __builtin_realloc(gc_y_stk, gc_y_stk_cap * sizeof(JSObject *));
-                if (!gc_y_stk)
+            if (sp >= rt->young.stk_cap) {
+                rt->young.stk_cap = rt->young.stk_cap ? rt->young.stk_cap * 2 : 1024;
+                rt->young.stk = __builtin_realloc(rt->young.stk, rt->young.stk_cap * sizeof(JSObject *));
+                if (!rt->young.stk)
                     abort();
             }
-            gc_y_stk[sp++] = o;
+            rt->young.stk[sp++] = o;
         }
     }
     GC_PH(3);
     /* 3: put back the edges of the live members, finding the rest of the live set */
     while (sp)
-        gc_young_edges(rt, gc_y_stk[--sp], 1, &sp);
+        gc_young_edges(rt, rt->young.stk[--sp], 1, &sp);
     GC_PH(4);
     /* 4: free the garbage: release what it holds outside S, then the cells. Releasing can free an object outside S that was the only owner of a live member:
        the live members hold one extra count meanwhile, given back (parking the member if it was the last) after the release. */
     sp = 0;
-    if (gc_young_n > gc_y_stk_cap) {
-        gc_y_stk_cap = gc_young_n;
-        gc_y_stk = __builtin_realloc(gc_y_stk, gc_y_stk_cap * sizeof(JSObject *));
-        if (!gc_y_stk)
+    if (rt->young.n > rt->young.stk_cap) {
+        rt->young.stk_cap = rt->young.n;
+        rt->young.stk = __builtin_realloc(rt->young.stk, rt->young.stk_cap * sizeof(JSObject *));
+        if (!rt->young.stk)
             abort();
     }
-    for (i = 0; i < gc_young_n; i++)
-        if (gc_y_set[i]->gc_live)
-            JS_REF_COUNT(gc_y_set[i])++;
+    for (i = 0; i < rt->young.n; i++)
+        if (rt->young.set[i]->gc_live)
+            JS_REF_COUNT(rt->young.set[i])++;
     rt->gc_phase = JS_GC_PHASE_DECREF;
-    for (i = 0; i < gc_young_n; i++) {
-        JSObject *o = gc_y_set[i];
+    for (i = 0; i < rt->young.n; i++) {
+        JSObject *o = rt->young.set[i];
 
-        if (i + GC_YOUNG_PF < gc_young_n)
-            __builtin_prefetch(gc_y_set[i + GC_YOUNG_PF], 1, 3);
-        if (i + GC_YOUNG_PF / 2 < gc_young_n)
-            __builtin_prefetch(gc_y_set[i + GC_YOUNG_PF / 2]->prop, 0, 3);
+        if (i + GC_YOUNG_PF < rt->young.n)
+            __builtin_prefetch(rt->young.set[i + GC_YOUNG_PF], 1, 3);
+        if (i + GC_YOUNG_PF / 2 < rt->young.n)
+            __builtin_prefetch(rt->young.set[i + GC_YOUNG_PF / 2]->prop, 0, 3);
         if (o->gc_live)
             continue;
-        gc_young_g++;
+        rt->young.garbage++;
         gc_young_edges(rt, o, 2, NULL);
         if (o->prop_inline_cap == 0)
             js_free_rt(rt, o->prop);
@@ -15337,13 +15344,13 @@ static void gc_young(JSRuntime *rt)
 #endif
     }
     GC_PH(5);
-    for (i = 0; i < gc_young_n; i++) {
-        JSObject *o = gc_y_set[i];
+    for (i = 0; i < rt->young.n; i++) {
+        JSObject *o = rt->young.set[i];
 
         if (o->gc_live) {
             o->gc_young = 0;
             o->gc_live = 0;
-            gc_y_stk[sp++] = o;
+            rt->young.stk[sp++] = o;
         } else {
             remove_gc_object(&o->header);
             js_free_rt(rt, o);
@@ -15353,8 +15360,8 @@ static void gc_young(JSRuntime *rt)
     if (!list_empty(&rt->gc_zero_ref_count_list))
         free_zero_refcount(rt);
     for (i = 0; i < sp; i++) {
-        if (--JS_REF_COUNT(gc_y_stk[i]) <= 0)
-            js_drc_zero(rt, JS_MKPTR(JS_TAG_OBJECT, gc_y_stk[i]));
+        if (--JS_REF_COUNT(rt->young.stk[i]) <= 0)
+            js_drc_zero(rt, JS_MKPTR(JS_TAG_OBJECT, rt->young.stk[i]));
     }
 
     GC_PH(6);
@@ -15508,7 +15515,7 @@ static void js_gc_passes(JSRuntime *rt, bool young, uint64_t t0, size_t sz0)
 
         tp = js_cycles();
         if (young)
-            g = gc_young_g;
+            g = rt->young.garbage;
         else
             for (e_ = rt->tmp_obj_list.next; e_ != &rt->tmp_obj_list; e_ = e_->next)
                 g++;
@@ -15516,7 +15523,7 @@ static void js_gc_passes(JSRuntime *rt, bool young, uint64_t t0, size_t sz0)
             for (e_ = rt->tmp_pure_list.next; e_ != &rt->tmp_pure_list; e_ = e_->next)
                 g++;
         if (young) {
-            ex = gc_young_n;
+            ex = rt->young.n;
         } else {
             for (e_ = rt->gc_obj_list.next; e_ != &rt->gc_obj_list; e_ = e_->next)
                 ex++;
