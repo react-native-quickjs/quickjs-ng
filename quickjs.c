@@ -2987,6 +2987,9 @@ struct JSShape {
     /* true if the shape is inserted in the shape hash table. If not,
        JSShape.hash is not valid */
     uint8_t is_hashed;
+    /* An entry of the global stub cache names this shape by its address, without a reference: an edit in place moves shape_free_epoch
+       (js_shape_edit_in_place). A shape that none names is edited without retiring the others' entries. */
+    uint8_t stub_named;
     /* The contracted layout this shape ends, 1..N, or 0 for a shape no layout
        owns. A shape with an id is also held by the AOT unit, so its reference
        count stays above one and every in-place mutation path clones instead of
@@ -3607,6 +3610,14 @@ static void aot_note_shape_freed(JSShape *sh);
 #endif
 static inline JSShapeProperty *find_own_property(JSProperty **ppr, JSObject *p,
                                                  JSAtom atom);
+/* The properties of `sh` are about to change where it stands, at the same address: the stub cache's entries that name it retire. */
+static inline void js_shape_edit_in_place(JSRuntime *rt, JSShape *sh)
+{
+    if (sh->is_hashed || sh->stub_named) {
+        rt->shape_free_epoch++;
+        sh->stub_named = 0;
+    }
+}
 static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
                                    JSShapeProperty **pprs);
 static inline void js_aot_layout_leave(JSRuntime *rt, JSShape *old_sh);
@@ -10151,6 +10162,7 @@ static inline JSShape *js_new_shape_nohash(JSContext *ctx, JSObject *proto,
     sh->layout_id = 0;
     sh->aot_observed = 0;
     sh->aot_held = 0;
+    sh->stub_named = 0;
     sh->y_site = 0;
     sh->noenum_gen = 0;
     sh->ekeys = NULL;
@@ -10244,6 +10256,7 @@ static JSShape *js_clone_shape(JSContext *ctx, JSShape *sh1)
     add_gc_object(ctx->rt, &sh->header, JS_GC_OBJ_TYPE_SHAPE);
     sh->is_hashed = false;
     sh->aot_held = 0;
+    sh->stub_named = 0;
     sh->parent = NULL;
     sh->ekeys = NULL;
     sh->ekeys_count = -1;
@@ -10795,6 +10808,11 @@ static void js_megacache_fill(JSRuntime *rt, JSShape *recv_shape, JSAtom atom,
     e->shape = recv_shape;
     e->mid_shape = mid;
     e->holder_shape = holder_shape;
+    recv_shape->stub_named = 1;
+    if (mid)
+        mid->stub_named = 1;
+    if (holder_shape)
+        holder_shape->stub_named = 1;
     e->atom = atom;
     e->off_depth = (offset << 2) | depth;
     e->shape_epoch = rt->shape_free_epoch;
@@ -18935,11 +18953,10 @@ static JSProperty *add_property(JSContext *ctx,
     }
     assert(JS_REF_COUNT(p->shape) == 1);
     /* The shape is extended in place: the same address now names a shape with one more property. A hashed one (no other
-       object or cache references it, no transition exists) retires the address caches; an observed one, hashed or not (an
-       object's own unshared shape after a delete), retires the compiled code's tables keyed by it, such as an absent-name
-       verdict. See js_shape_prepare_update. */
-    if (p->shape->is_hashed)
-        ctx->rt->shape_free_epoch++;
+       object or cache references it, no transition exists) retires the address caches, and so does an object's own unshared
+       shape (after a delete) that the stub cache names: the new property can hide an inherited one. An observed one, hashed or
+       not, retires the compiled code's tables keyed by it, such as an absent-name verdict. See js_shape_prepare_update. */
+    js_shape_edit_in_place(ctx->rt, p->shape);
     if (p->shape->aot_observed) {
         ctx->rt->shape_obs_epoch++;
 #ifdef QJS_AOT_BUMPSTATS
@@ -22038,18 +22055,22 @@ static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
             /* The shape is about to be edited where it stands, at the same address. Every cache that names a shape by its
                address (the global stub cache, the compiled code's statics) validates with shape_free_epoch, so this move
                retires what they recorded about it. */
-            ctx->rt->shape_free_epoch++;
+            js_shape_edit_in_place(ctx->rt, sh);
             if (sh->aot_observed)
                 ctx->rt->shape_obs_epoch++;
             js_shape_hash_unlink(ctx->rt, sh);
             sh->is_hashed = false;
         }
-    } else if (sh->aot_observed) {
-        /* an unshared shape is edited where it stands too: the compiled code's tables keyed by its address retire */
-        ctx->rt->shape_obs_epoch++;
+    } else {
+        /* an unshared shape is edited where it stands too: the entries of the stub cache and the compiled code's tables keyed by its
+           address retire */
+        js_shape_edit_in_place(ctx->rt, sh);
+        if (sh->aot_observed) {
+            ctx->rt->shape_obs_epoch++;
 #ifdef QJS_AOT_BUMPSTATS
-        js_aot_shape_stat[5]++;
+            js_aot_shape_stat[5]++;
 #endif
+        }
     }
     return 0;
 }
@@ -32852,11 +32873,10 @@ static void regvm_pic_fill(JSContext *ctx, JSFunctionBytecode *b,
        by
      * pointer compare, so it accepts unhashed shapes and depth-2 holders.
      *
-     * Raw pointers are safe: moving a property offset allocates a new shape
-     * (compact_properties, the clone in js_shape_prepare_update), so the
-       probe's
-     * shape compares drop a stale entry; the probe never dereferences a cached
-     * shape; and freeing a shape bumps shape_free_epoch, retiring every entry.
+     * Raw pointers are safe: an entry marks the shapes it names (stub_named), and
+     * shape_free_epoch, which retires every entry, moves when such a shape is
+     * edited in place (a delete, an add, a redefinition) or any shape is freed;
+     * the probe never dereferences a cached shape.
      */
     need_mega = (depth > 1 || !rsh->is_hashed || (hsh && !hsh->is_hashed) ||
                  site_dead);
