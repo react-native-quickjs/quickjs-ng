@@ -2186,7 +2186,10 @@ typedef struct JSFunctionBytecode {
     uint8_t ctor_fused_ok;  /* ctor_final_shape is set and the constructor is neither derived nor a layout constructor: compiled code may allocate the instance inline */
     uint8_t ctor_final_tries;
     uint16_t ctor_proto_slot;
+    /* the next entry of ctor_inst_shape to fill, and whether the functions of shape ctor_fn_shape are known to have no own
+       Symbol.hasInstance (JS_CTOR_NO_HASINSTANCE): cleared whenever the shape changes */
     uint8_t ctor_inst_next;
+#define JS_CTOR_NO_HASINSTANCE 0x80
     uint32_t ctor_fused_ep; /* aot_pic_epoch when the field names were last checked against the prototype chain (see qjs_aot_new_fused) */
     int byte_code_len;
     /* Runtime-only unified IC storage. It is allocated on first successful fill. */
@@ -33436,15 +33439,27 @@ static inline int regvm_instanceof_fast(JSContext *ctx, JSValue a, JSValue b)
     p = JS_VALUE_GET_OBJ(b);
     if ((p->class_id == JS_CLASS_BYTECODE_FUNCTION ||
          p->class_id == JS_CLASS_C_FUNCTION) &&
-        p->shape->proto == JS_VALUE_GET_OBJ(ctx->function_proto) &&
-        !find_own_property1(p, JS_ATOM_Symbol_hasInstance)) {
+        p->shape->proto == JS_VALUE_GET_OBJ(ctx->function_proto)) {
         /* The common case without a call: the function's own `prototype` is a
            plain data property holding an object, and the receiver's chain
            holds no proxy. Anything else is the ordinary algorithm. */
         JSProperty *pr;
-        JSShapeProperty *prs = find_own_property(&pr, p, JS_ATOM_prototype);
-        if (prs && !(prs->flags & JS_PROP_TMASK) &&
-            JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT &&
+        JSFunctionBytecode *fb = p->class_id == JS_CLASS_BYTECODE_FUNCTION ? p->u.func.function_bytecode : NULL;
+
+        if (likely(fb != NULL && fb->ctor_fn_shape == p->shape && (fb->ctor_inst_next & JS_CTOR_NO_HASINSTANCE))) {
+            pr = &p->prop[fb->ctor_proto_slot];
+        } else {
+            JSShapeProperty *prs;
+
+            if (find_own_property1(p, JS_ATOM_Symbol_hasInstance))
+                return -1;
+            prs = find_own_property(&pr, p, JS_ATOM_prototype);
+            if (!prs || (prs->flags & JS_PROP_TMASK))
+                return JS_OrdinaryIsInstanceOf(ctx, a, b);
+            if (fb != NULL && fb->ctor_fn_shape == p->shape)
+                fb->ctor_inst_next |= JS_CTOR_NO_HASINSTANCE;
+        }
+        if (JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT &&
             JS_VALUE_GET_TAG(a) == JS_TAG_OBJECT) {
             JSObject *proto = JS_VALUE_GET_OBJ(pr->u.value);
             const JSObject *q = JS_VALUE_GET_OBJ(a), *q1;
@@ -52672,6 +52687,7 @@ static __attribute__((noinline)) JSValue js_create_from_ctor_cap_slow(JSContext 
                 if (fb->ctor_fn_shape)
                     js_free_shape(rt, fb->ctor_fn_shape);
                 fb->ctor_fn_shape = js_dup_shape(cp->shape);
+                fb->ctor_inst_next &= 3;
                 fb->ctor_proto_slot = (uint16_t)slot;
             }
             k = fb->ctor_inst_next & 3;
@@ -81069,6 +81085,7 @@ void qjs_aot_fused_learn(JSContext *ctx, JSObject *ctor, JSValue inst, const uin
         if (pps_ != NULL && (pps_->flags & JS_PROP_TMASK) == 0 && (uint32_t)(ppr_ - ctor->prop) <= UINT16_MAX) {
             js_fnbc_gc_force_trace(ctx->rt, cb);
             cb->ctor_fn_shape = js_dup_shape(ctor->shape);
+            cb->ctor_inst_next &= 3;
             cb->ctor_proto_slot = (uint16_t)(ppr_ - ctor->prop);
         }
     }
