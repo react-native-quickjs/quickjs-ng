@@ -2455,6 +2455,54 @@ static void dynamic_import_deferred_reject(void)
     JS_FreeRuntime(rt);
 }
 
+// the names in a program compiled from source are released with the function, and a function that outlives the eval keeps them
+static void compiled_program_atoms(void)
+{
+    int mode, i;
+
+    for (mode = 0; mode < 2; mode++) {
+        JSRuntime *rt = JS_NewRuntime();
+        JS_SetCompileMode(rt, mode ? JS_COMPILE_OPTIMIZE : JS_COMPILE_FAST);
+        JSContext *ctx = JS_NewContext(rt);
+        JSMemoryUsage stats;
+        int64_t count = 0;
+        JSValue keep = JS_UNDEFINED;
+
+        for (i = 0; i < 300; i++) {
+            char src[400];
+            // names in reads, stores, templates, calls, globals, and in a function that never runs
+            snprintf(src, sizeof(src),
+                     "(function (o) { const t = { a%d: 1, b%d: o.c%d }; o.d%d = t; o.e%d?.(typeof f%d); function g%d() { return h%d.i%d; } "
+                     "return () => Object.keys(o.d%d).join() + (typeof f%d) + `j%d`; })({})", i, i, i, i, i, i, i, i, i, i, i, i);
+            JSValue ret = eval(ctx, src);
+            assert(JS_IsFunction(ctx, ret));
+            if (i == 100) {
+                keep = ret; // called for the first time after the others are gone
+            } else {
+                JSValue str = JS_Call(ctx, ret, JS_UNDEFINED, 0, NULL);
+                assert(JS_IsString(str));
+                JS_FreeValue(ctx, str);
+                JS_FreeValue(ctx, ret);
+            }
+            if (i == 101 || i == 299) {
+                JS_RunGC(rt);
+                JS_ComputeMemoryUsage(rt, &stats);
+                if (i == 101)
+                    count = stats.atom_count;
+                assert(stats.atom_count <= count);
+            }
+        }
+        JSValue str = JS_Call(ctx, keep, JS_UNDEFINED, 0, NULL);
+        const char *s = JS_ToCString(ctx, str);
+        assert(s && !strcmp(s, "a100,b100undefinedj100"));
+        JS_FreeCString(ctx, s);
+        JS_FreeValue(ctx, str);
+        JS_FreeValue(ctx, keep);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 int main(void)
 {
     cfunctions();
@@ -2502,5 +2550,6 @@ int main(void)
     private_symbols();
     new_context_low_memory();
     json_stringify_oom();
+    compiled_program_atoms();
     return 0;
 }

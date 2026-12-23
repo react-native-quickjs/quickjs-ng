@@ -2341,8 +2341,7 @@ typedef struct JSFunctionBytecode {
     /* Every opcode in regvm_code has a threaded handler. A property of the
        interpreter build, never serialized. */
     uint8_t regvm_all_threaded;
-    /* The atoms in regvm_code are owned references: true for a function read
-       from a blob; compiled code borrows the stack bytecode's atoms. */
+    /* The atoms in regvm_code are owned references: set once the program is in place with them. */
     uint8_t regvm_owns_atoms;
     /* Runtime-only property cache owned by the register VM. Its entries hold
        counted shape references; stack-VM inline caches remain in ic_table. */
@@ -98193,6 +98192,12 @@ static __exception int js_set_objlits(JSContext *ctx, JSFunctionDef *fd, JSFunct
 }
 
 #if QJS_REGVM
+static int regvm_dup_atom(void *opaque, uint32_t *patom)
+{
+    JS_DupAtom(opaque, *patom);
+    return 0;
+}
+
 /* Gives the function its register program, kept at `code`. */
 static void js_set_program(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode *b, uint8_t *code)
 {
@@ -98239,6 +98244,11 @@ static void js_set_program(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode
         b->args_captured |= rs_args;
         b->argv_safe = rs_argv;
     }
+
+    /* the program holds its atoms, as one read from a blob does, and the stack program's go with it */
+    regvm_map_atoms(b->regvm_code, b->regvm_len, 1 /* register operands are two bytes */, regvm_dup_atom, ctx);
+    b->regvm_owns_atoms = 1;
+    free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->byte_code.size, fd->use_short_opcodes);
 }
 #endif
 
@@ -99056,8 +99066,6 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
         free_bytecode_atoms(rt, b->byte_code_buf, b->byte_code_len, true);
 
 #if QJS_REGVM
-    /* A program read from a blob interned its atoms and owns them. A compiled
-       one borrows the stack bytecode's atoms. */
     if (b->regvm_owns_atoms && b->regvm_code)
         regvm_map_atoms(b->regvm_code, b->regvm_len, 1 /* register operands are two bytes */,
                         regvm_free_atom, rt);
