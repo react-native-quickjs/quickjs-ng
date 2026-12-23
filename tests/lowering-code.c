@@ -20,10 +20,12 @@ static void compare(JSContext *ctx, const char *what, JSFunctionBytecode *ahead,
     JSFunctionBytecode *a, *b;
     int i;
 
-    /* the first time can give a baseline program, which the second time replaces */
+    /* the first time can give a baseline program, which the second time replaces if a call has run it */
     for (i = 0; i < 2 && late->is_lazy; i++) {
         if (js_materialize_function_body(ctx, late))
             break;
+        if (js_has_baseline(late))
+            ((JSBaselineBlock *)late->late_block)->started = true;
     }
     if (late->is_lazy) {
         printf("%s: not lowered\n", what);
