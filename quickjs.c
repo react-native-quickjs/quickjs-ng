@@ -32267,6 +32267,19 @@ static inline __attribute__((always_inline)) int js_num_at(const JSValue *p, int
         return 0;
     return 1;
 }
+/* The same with the tag read here, and a double as it is stored (js_f64_raw_at). */
+static inline __attribute__((always_inline)) int js_num_raw_at(const JSValue *p, double *d)
+{
+    int t = js_tag_at(p);
+
+    if (JS_TAG_IS_FLOAT64(t))
+        *d = js_f64_raw_at(p);
+    else if (t == JS_TAG_INT)
+        *d = js_i32_to_f64(js_int_at(p));
+    else
+        return 0;
+    return 1;
+}
 static inline __attribute__((always_inline)) int regvm_num_fast_imm(int sub, const JSValue *pa, int32_t imm, JSValue *out)
 {
 #if QJS_NAN_BOXING64
@@ -42071,9 +42084,9 @@ static uint8_t *REGVM_CC regvm_t_branch_cmp_reg_reg_s(REGVM_ARGS)
     __attribute__((musttail)) return regvm_cmp_reg_reg_s_sub[T_U8(1)](REGVM_PASS);
 }
 
-/* The `_s` compare-and-branch family's int-only fast path: one 4-byte operand
-   decode, one combined tag test, a 32-bit payload compare, and a tail call to
-   the generic slow handler for everything else. */
+/* The `_s` compare-and-branch family: one 4-byte operand decode, then two ints by their 32-bit payloads or any two numbers as doubles, and a
+   tail call to the generic slow handler for everything else. The sense of the branch is folded into the comparison, which holds only for
+   ordered operands, so an unordered pair (a NaN, or a stored word that has to be decoded) is left to the slow handler. */
 #define T_DEF_CMP_BRANCH_INT(NAME, SUBEXPR, CMPEXPR) \
     static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_##NAME##_slow(REGVM_ARGS) \
     { \
@@ -42102,43 +42115,18 @@ static uint8_t *REGVM_CC regvm_t_branch_cmp_reg_reg_s(REGVM_ARGS)
             if (CMPEXPR) { T_BR_NEXT(T_SZ_RRT_S + _off); } \
             T_NEXT(T_SZ_RRT_S); \
         } \
+        { \
+            double _a, _b; \
+            if (js_num_raw_at(&FR(_la), &_a) && js_num_raw_at(&FR(_rb), &_b) && likely(!__builtin_isunordered(_a, _b))) { \
+                if (CMPEXPR) { T_BR_NEXT(T_SZ_RRT_S + _off); } \
+                T_NEXT(T_SZ_RRT_S); \
+            } \
+        } \
         __attribute__((musttail)) return regvm_t_##NAME##_slow(REGVM_PASS); \
     }
 
 T_DEF_CMP_BRANCH_INT(branch_lt_s,   REG_BIN_LT,  _a < _b)
-/* `branch_nlt_s` is almost always two ints: decode the three operands with
-   one load, test both tags together, and compare the 32-bit payloads. */
-static __attribute__((noinline)) uint8_t *REGVM_CC
-regvm_t_branch_nlt_s_slow(REGVM_ARGS)
-{
-    int _sub = REG_BIN_LT | REG_CMP_INVERT;
-    int _la = T_REG8(1), _rb = T_REG8(2);
-    int32_t _off = T_OFF8(3);
-    int _take = regvm_cmp_take(ctx, _sub, FR(_la), FR(_rb));
-
-    if (unlikely(_take < 0))
-        T_FAIL();
-    T_NEXT(T_SZ_RRT_S + (_take ? _off : 0));
-}
-static uint8_t *REGVM_CC regvm_t_branch_nlt_s(REGVM_ARGS)
-{
-    uint32_t w;
-    int la, rb;
-    int32_t off, a, b;
-
-    memcpy(&w, ip, 4);
-    la = (int)((w >> 8) & 0xff);
-    rb = (int)((w >> 16) & 0xff);
-    off = (int32_t)(int8_t)(w >> 24);
-    if (likely(js_tag_at(&FR(la)) == JS_TAG_INT && js_tag_at(&FR(rb)) == JS_TAG_INT)) {
-        a = js_int_at(&FR(la));
-        b = js_int_at(&FR(rb));
-        if (a >= b)
-            T_BR_NEXT(T_SZ_RRT_S + off);
-        T_NEXT(T_SZ_RRT_S);
-    }
-    __attribute__((musttail)) return regvm_t_branch_nlt_s_slow(REGVM_PASS);
-}
+T_DEF_CMP_BRANCH_INT(branch_nlt_s,  REG_BIN_LT | REG_CMP_INVERT, _a >= _b)
 T_DEF_CMP_BRANCH_INT(branch_lte_s,  REG_BIN_LTE, _a <= _b)
 T_DEF_CMP_BRANCH_INT(branch_nlte_s, REG_BIN_LTE | REG_CMP_INVERT, _a > _b)
 T_DEF_CMP_BRANCH_INT(branch_gt_s,   REG_BIN_GT,  _a > _b)
