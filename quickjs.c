@@ -35338,13 +35338,13 @@ static const JSAotRatEnt *rat_find(uintptr_t ra)
 }
 /* Every bound bytecode by its unit digest, so a frame of the return-address table finds the function even when the unit holds no entry for it (a function only
    inlined into others) or another bytecode took its table slot. Open addressing on the first digest word; a removed entry is a tombstone. */
-typedef struct JSAotRbcEnt { uint8_t d[16]; JSFunctionBytecode *b; } JSAotRbcEnt;
+typedef struct JSAotRbcEnt { uint8_t d[16]; JSFunctionBytecode *b; JSRuntime *rt; } JSAotRbcEnt;
 static JSAotRbcEnt *rbc_tab;
 static uint32_t rbc_cap, rbc_n, rbc_used;
 #define RBC_TOMB ((JSFunctionBytecode *)1)
 static uint32_t rbc_hash(const uint8_t *d) { uint64_t h; memcpy(&h, d, 8); return (uint32_t)((h * 0x9E3779B97F4A7C15ull) >> 40); }
-/* The table is process-wide and only the runtime that owns the unit registers in it; the lock covers the moment before ownership is
-   settled, when runtimes on several threads bind their first bytecodes together. */
+/* The table is process-wide. Until a runtime owns the unit, every runtime registers its bytecodes, on several threads together: hence the
+   lock, and a lookup finds only what its own runtime registered. */
 static int rbc_lock_word;
 static void rbc_lock(void) { while (__atomic_exchange_n(&rbc_lock_word, 1, __ATOMIC_ACQUIRE)) ; }
 static void rbc_unlock(void) { __atomic_store_n(&rbc_lock_word, 0, __ATOMIC_RELEASE); }
@@ -35367,7 +35367,7 @@ static void rbc_add_locked(const uint8_t *d, JSFunctionBytecode *b)
     }
     for (i = rbc_hash(d) & (rbc_cap - 1); rbc_tab[i].b && rbc_tab[i].b != RBC_TOMB; i = (i + 1) & (rbc_cap - 1)) ;
     if (!rbc_tab[i].b) rbc_used++;
-    memcpy(rbc_tab[i].d, d, 16); rbc_tab[i].b = b; rbc_n++;
+    memcpy(rbc_tab[i].d, d, 16); rbc_tab[i].b = b; rbc_tab[i].rt = b->realm->rt; rbc_n++;
 }
 static void rbc_add(const uint8_t *d, JSFunctionBytecode *b)
 {
@@ -35383,7 +35383,7 @@ static void rbc_del(JSFunctionBytecode *b)
         if (rbc_tab[k].b == b) { rbc_tab[k].b = RBC_TOMB; rbc_n--; }
     rbc_unlock();
 }
-static JSFunctionBytecode *rbc_find(const uint8_t *d)
+static JSFunctionBytecode *rbc_find(JSRuntime *rt, const uint8_t *d)
 {
     uint32_t i;
     JSFunctionBytecode *r = NULL;
@@ -35391,14 +35391,14 @@ static JSFunctionBytecode *rbc_find(const uint8_t *d)
     rbc_lock();
     if (rbc_cap) {
         for (i = rbc_hash(d) & (rbc_cap - 1); rbc_tab[i].b; i = (i + 1) & (rbc_cap - 1))
-            if (rbc_tab[i].b != RBC_TOMB && memcmp(rbc_tab[i].d, d, 16) == 0) { r = rbc_tab[i].b; break; }
+            if (rbc_tab[i].b != RBC_TOMB && rbc_tab[i].rt == rt && memcmp(rbc_tab[i].d, d, 16) == 0) { r = rbc_tab[i].b; break; }
     }
     rbc_unlock();
     return r;
 }
-static JSFunctionBytecode *rat_bc(const uint8_t *d)
+static JSFunctionBytecode *rat_bc(JSRuntime *rt, const uint8_t *d)
 {
-    { JSFunctionBytecode *rb = rbc_find(d); if (rb) return rb; }
+    { JSFunctionBytecode *rb = rbc_find(rt, d); if (rb) return rb; }
     uint32_t lo = 0, hi = qjs_aot_count;
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2;
@@ -35423,7 +35423,7 @@ static int regvm_merge_rat_frames(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *an
         if (e) {
             int k;
             for (k = 0; k < e->n; k++) {
-                JSFunctionBytecode *b = rat_bc(rat_f[e->first + k].d);
+                JSFunctionBytecode *b = rat_bc(rt, rat_f[e->first + k].d);
                 if (!b) continue;
                 rf[nrf].addr = (uintptr_t)fp; rf[nrf].bc = b; rf[nrf].pc = rat_f[e->first + k].pc; nrf++;
             }
