@@ -12365,6 +12365,17 @@ static JSValue js_get_function_name(JSContext *ctx, JSAtom name)
    'flags'. 'flags' is a bitmask of JS_PROP_HAS_GET and
    JS_PROP_HAS_SET. Also set the home object of the method.
    Return < 0 if exception. */
+/* Whether a closure still has the layout js_closure_impl gives it: length in slot 0, name in slot 1. */
+static bool js_closure_is_new(JSContext *ctx, JSObject *p)
+{
+    JSFunctionBytecode *b;
+
+    if (!js_class_has_bytecode(p->class_id) || Y_IS(p) || p->gv_watched || p->is_prototype)
+        return false;
+    b = p->u.func.function_bytecode;
+    return p->shape == ctx->closure_shape[b->func_kind * 2 + ((b->func_kind & JS_FUNC_GENERATOR) ? 1 : b->has_prototype)];
+}
+
 static int js_method_set_properties(JSContext *ctx, JSValue func_obj,
                                     JSAtom name, int flags, JSValue home_obj)
 {
@@ -12378,7 +12389,13 @@ static int js_method_set_properties(JSContext *ctx, JSValue func_obj,
     }
     if (JS_IsException(name_str))
         return -1;
-    if (JS_DefinePropertyValue(ctx, func_obj, JS_ATOM_name, name_str,
+    if (JS_VALUE_GET_TAG(func_obj) == JS_TAG_OBJECT && js_closure_is_new(ctx, JS_VALUE_GET_OBJ(func_obj))) {
+        JSObject *p = JS_VALUE_GET_OBJ(func_obj);
+
+        js_aot_content_store(ctx->rt, p, 1, name_str);
+        JS_FreeValue(ctx, p->prop[1].u.value);
+        p->prop[1].u.value = name_str;
+    } else if (JS_DefinePropertyValue(ctx, func_obj, JS_ATOM_name, name_str,
                                JS_PROP_CONFIGURABLE) < 0)
         return -1;
     js_method_set_home_object(ctx, func_obj, home_obj);
