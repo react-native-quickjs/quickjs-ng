@@ -102726,11 +102726,13 @@ static JSValue JS_ReadModule(BCReaderState *s)
         m->req_module_entries = js_mallocz(ctx, sizeof(m->req_module_entries[0]) * m->req_module_entries_size);
         if (!m->req_module_entries)
             goto fail;
+        /* a rejected module releases every entry, read or not: zeroed memory is no value */
+        for(i = 0; i < rd_cnt; i++)
+            m->req_module_entries[i].attributes = JS_UNDEFINED;
         m->req_module_entries_count = rd_cnt;
         for(i = 0; i < m->req_module_entries_count; i++) {
             JSReqModuleEntry *rme = &m->req_module_entries[i];
             JSModuleDef **pm = &rme->module;
-            rme->attributes = JS_UNDEFINED;
             if (bc_get_name_atom(s, &rme->module_name))
                 goto fail;
             // Resolves a module either from the cache or by requesting
