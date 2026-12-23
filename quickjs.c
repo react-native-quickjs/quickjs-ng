@@ -119060,11 +119060,11 @@ typedef struct JSONStringifyContext {
     JSValue empty;
     StringBuffer *b;
     /* shapes already found to hold only string, non-index, non-varref keys (the shape walk of js_json_to_str), each held with a count */
-    JSShape *walk_ok[8];
+    JSShape *walk_ok[32]; /* by the top 5 bits of a hash of the shape's address */
     /* for each walk_ok shape, bit i: property i's key is an 8-bit string with nothing to escape (only i < 64) */
-    uint64_t walk_plain[8];
+    uint64_t walk_plain[32];
     /* for each walk_ok shape with plain keys, their `"key":` fragments side by side (see JSONKeyFrags) */
-    struct JSONKeyFrags *walk_frag[8];
+    struct JSONKeyFrags *walk_frag[32];
 } JSONStringifyContext;
 
 /* The `"key":` bytes of a shape's plain keys (bit i of walk_plain), property i at bytes[off[i]] to bytes[off[i + 1]], followed by 16
@@ -119400,7 +119400,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                 JSObject *op = JS_VALUE_GET_OBJ(val);
                 JSShape *sh = op->shape;
                 JSShapeProperty *prs = get_shape_prop(sh);
-                int si, nsp = sh->prop_count, wslot = (int)(((uintptr_t)sh >> 6) & (countof(jsc->walk_ok) - 1));
+                int si, nsp = sh->prop_count, wslot = (int)((uint32_t)((uintptr_t)sh >> 3) * 0x9e3779b1u >> 27);
                 uint32_t idx_;
                 if (jsc->walk_ok[wslot] == sh) {
                     si = nsp;
