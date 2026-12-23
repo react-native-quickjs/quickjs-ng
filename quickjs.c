@@ -92512,7 +92512,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     ev_cnt = js_malloc(ctx, (size_t)(n_edges + 1) * sizeof(int));
     if (ns_ok > 0)
         sval = js_malloc(ctx, (size_t)(ns_ok > 0 ? ns_ok : 1) * sizeof(int));
-    if (!scratch || !ev_off || !ev_cnt || (ns_ok > 0 && !sval))
+    if (!scratch || !popbuf || !ev_off || !ev_cnt || (ns_ok > 0 && !sval))
         goto done;
 
     if (regvm_ctl_ops(ctx, fd, bc, bc_len, n_blocks, bstart, succ, in_depth, &ctl_ops))
@@ -95194,7 +95194,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         int *last_use = NULL, *blk_last = NULL;
         uint8_t *used = NULL, *coal = NULL;
         int v0, jj, rr, aa, dd, home_count = ns_ok;
-        int refused = 0;
+        int refused = 0, failed = 1;
         int n_vals_alloc = n_values > 0 ? n_values : 1;
 
         if (home_mode >= 2 && home_mode < 5 && ns_ok > n_values)
@@ -95225,10 +95225,8 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         used = js_malloc(ctx, n_vals_alloc);
         coal = js_mallocz(ctx, n_vals_alloc);
         if (!istart || !iend || !ireg || !order || !active || !cnt || !last_end ||
-            !last_use || !blk_last || !used || !coal) {
-            js_free(ctx, lin);
-            goto done;
-        }
+            !last_use || !blk_last || !used || !coal)
+            goto intervals_done;
         for (i = 0; i < n_values; i++) {
             istart[i] = n_lin;
             iend[i] = -1;
@@ -95484,7 +95482,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         if (home_mode >= 5 && ns_ok > 0) {
             home_reg_of_slot = js_malloc(ctx, (size_t)ns_ok * sizeof(int));
             if (!home_reg_of_slot)
-                goto done;
+                goto intervals_done;
             for (i = 0; i < ns_ok; i++)
                 home_reg_of_slot[i] = -1;
             home_count = 0;
@@ -95593,7 +95591,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
             }
             if (rr >= n_values) {
                 JS_ThrowInternalError(ctx, "regvm: no register available");
-                goto done;
+                goto intervals_done;
             }
             ireg[vv] = rr;
             used[rr] = 1;
@@ -95730,7 +95728,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
             if (last_end[rr] > istart[vv]) {
                 JS_ThrowInternalError(ctx, "regvm: register %d overlap at value %d",
                                       rr, vv);
-                goto done;
+                goto intervals_done;
             }
             last_end[rr] = iend[vv];
         }
@@ -95770,8 +95768,10 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                             sphi, entry_val, defined, live_in, live_out, words,
                             ireg, n_values,
                             max_regs, &refused, &enc_why))
-            goto done;
+            goto intervals_done;
+        failed = 0;
 
+ intervals_done:
         js_free(ctx, lin);
         js_free(ctx, istart);
         js_free(ctx, iend);
@@ -95784,6 +95784,8 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         js_free(ctx, blk_last);
         js_free(ctx, used);
         js_free(ctx, coal);
+        if (failed)
+            goto done;
 
         /* A refused function has no register program, which is not an empty
            one: do not inject `return undefined`. The caller leaves the function
