@@ -26630,6 +26630,12 @@ sp[-1] = JS_UNDEFINED;
             r = js_bigint_divrem(ctx, p1, p2, false);
             break;
         case OP_mod:
+            if (!js_bigint_sign(p1) && !js_bigint_sign(p2) && js_bigint_cmp(ctx, p1, p2) < 0) {
+                /* 0 <= a < b: the remainder is a itself */
+                JS_FreeValue(ctx, op2);
+                sp[-2] = op1;
+                return 0;
+            }
             r = js_bigint_divrem(ctx, p1, p2, true);
             break;
         case OP_pow:
@@ -27249,6 +27255,11 @@ static int js_compare_bigint(JSContext *ctx, OPCodeEnum op,
         else
             v2 = JS_VALUE_GET_SHORT_BIG_INT(op2);
         val = (v1 > v2) - (v1 < v2);
+    } else if (tag1 == JS_TAG_BIG_INT && (tag2 == JS_TAG_SHORT_BIG_INT || tag2 == JS_TAG_INT) &&
+               ((JSBigInt *)JS_VALUE_GET_PTR(op1))->len > 1) {
+        /* a normalized number of two limbs or more lies outside the range of one: its sign decides */
+        val = 1 - 2 * js_bigint_sign(JS_VALUE_GET_PTR(op1));
+        JS_FreeValue(ctx, op1);
     } else {
         if (JS_TAG_IS_FLOAT64(tag1)) {
             p2 = JS_ToBigIntBuf(ctx, &buf2, op2);
@@ -27311,6 +27322,13 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
     /* the slot must not name a value the helper no longer owns */
 sp[-2] = JS_UNDEFINED;
 
+    /* two bigints are primitive and numeric already */
+    if ((tag1 == JS_TAG_SHORT_BIG_INT || tag1 == JS_TAG_BIG_INT) &&
+        (tag2 == JS_TAG_SHORT_BIG_INT || tag2 == JS_TAG_BIG_INT)) {
+        sp[-1] = JS_UNDEFINED;
+        sp[-2] = js_bool(js_compare_bigint(ctx, op, op1, op2));
+        return 0;
+    }
     op1 = JS_ToPrimitiveFree(ctx, op1, HINT_NUMBER);
     if (JS_IsException(op1)) {
         JS_FreeValue(ctx, op2);
