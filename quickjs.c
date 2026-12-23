@@ -1574,6 +1574,17 @@ struct JSContext {
     JSShape *regexp_shape;  /* shape for regexp objects */
     JSShape *regexp_result_shape;  /* shape for regexp result objects */
     uint32_t iter_slot_hint[2];  /* property slots of Array.prototype[Symbol.iterator] and %ArrayIteratorPrototype%.next at the last pristine check */
+    /* Answers about the built-in iterators' prototypes, each good while aot_pic_epoch is the one it was found under. They live in the
+       context: another context at the same address, or in another runtime, starts without them. */
+    struct {
+        uint32_t epoch;
+        uint8_t state; /* 0: not known, 1: false, 2: true */
+    } iter_facts[3];
+    /* The original `next` of generators while nothing on their prototypes is changed, else NULL: js_gen_iter_next_pristine's answer, kept
+       the same way. The function is a property of the prototype, and replacing it moves the epoch. */
+    JSObject *gen_iter_next;
+    uint32_t gen_iter_epoch;
+    bool gen_iter_known;
     JSShape *iter_result_shape;  /* shape of an iterator result object ({value, done}), made on first use */
     /* Empty shape of plain objects ({} and new Object()). Held so it stays in
        the shape hash table: otherwise it is freed whenever its last object
@@ -29420,17 +29431,11 @@ static JSValue js_string_iterator_next(JSContext *ctx, JSValueConst this_val, in
    prototype link change, moves it. */
 static bool js_array_iter_return_possible(JSContext *ctx)
 {
-    static JSContext *c_ctx;
-    static uint32_t c_epoch;
-    static bool c_ans;
-    uint32_t ep = ctx->rt->aot_pic_epoch;
-
-    if (likely(c_ctx == ctx && c_epoch == ep))
-        return c_ans;
-    c_ans = js_array_iter_return_possible_walk(ctx);
-    c_ctx = ctx;
-    c_epoch = ep;
-    return c_ans;
+    if (likely(ctx->iter_facts[0].state && ctx->iter_facts[0].epoch == ctx->rt->aot_pic_epoch))
+        return ctx->iter_facts[0].state == 2;
+    ctx->iter_facts[0].state = js_array_iter_return_possible_walk(ctx) ? 2 : 1;
+    ctx->iter_facts[0].epoch = ctx->rt->aot_pic_epoch;
+    return ctx->iter_facts[0].state == 2;
 }
 
 /* The string iterator's chain, as js_array_iter_return_possible_walk reads the array iterator's: whether a `return` exists on it. */
@@ -29449,17 +29454,11 @@ static bool js_string_iter_return_possible_walk(JSContext *ctx)
 
 static bool js_string_iter_return_possible(JSContext *ctx)
 {
-    static JSContext *c_ctx;
-    static uint32_t c_epoch;
-    static bool c_ans;
-    uint32_t ep = ctx->rt->aot_pic_epoch;
-
-    if (likely(c_ctx == ctx && c_epoch == ep))
-        return c_ans;
-    c_ans = js_string_iter_return_possible_walk(ctx);
-    c_ctx = ctx;
-    c_epoch = ep;
-    return c_ans;
+    if (likely(ctx->iter_facts[1].state && ctx->iter_facts[1].epoch == ctx->rt->aot_pic_epoch))
+        return ctx->iter_facts[1].state == 2;
+    ctx->iter_facts[1].state = js_string_iter_return_possible_walk(ctx) ? 2 : 1;
+    ctx->iter_facts[1].epoch = ctx->rt->aot_pic_epoch;
+    return ctx->iter_facts[1].state == 2;
 }
 
 /* Whether `for (x of str)` over a primitive string runs only the built-in string iterator: String.prototype[Symbol.iterator] and the string
@@ -30030,17 +30029,11 @@ static bool js_array_iter_protos_pristine_walk(JSContext *ctx)
 static bool js_array_iter_protos_pristine(JSContext *ctx)
 {
 #if QJS_REGVM
-    static JSContext *c_ctx;
-    static uint32_t c_epoch;
-    static bool c_ans;
-    uint32_t ep = ctx->rt->aot_pic_epoch;
-
-    if (likely(c_ctx == ctx && c_epoch == ep))
-        return c_ans;
-    c_ans = js_array_iter_protos_pristine_walk(ctx);
-    c_ctx = ctx;
-    c_epoch = ctx->rt->aot_pic_epoch;
-    return c_ans;
+    if (likely(ctx->iter_facts[2].state && ctx->iter_facts[2].epoch == ctx->rt->aot_pic_epoch))
+        return ctx->iter_facts[2].state == 2;
+    ctx->iter_facts[2].state = js_array_iter_protos_pristine_walk(ctx) ? 2 : 1;
+    ctx->iter_facts[2].epoch = ctx->rt->aot_pic_epoch;
+    return ctx->iter_facts[2].state == 2;
 #else
     return js_array_iter_protos_pristine_walk(ctx);
 #endif
@@ -111099,17 +111092,12 @@ static JSObject *js_gen_iter_next_pristine_walk(JSContext *ctx)
 
 static JSObject *js_gen_iter_next_pristine(JSContext *ctx)
 {
-    static JSContext *c_ctx;
-    static uint32_t c_epoch;
-    static JSObject *c_next;
-    uint32_t ep = ctx->rt->aot_pic_epoch;
-
-    if (likely(c_ctx == ctx && c_epoch == ep))
-        return c_next;
-    c_next = js_gen_iter_next_pristine_walk(ctx);
-    c_ctx = ctx;
-    c_epoch = ctx->rt->aot_pic_epoch;
-    return c_next;
+    if (likely(ctx->gen_iter_known && ctx->gen_iter_epoch == ctx->rt->aot_pic_epoch))
+        return ctx->gen_iter_next;
+    ctx->gen_iter_next = js_gen_iter_next_pristine_walk(ctx);
+    ctx->gen_iter_known = true;
+    ctx->gen_iter_epoch = ctx->rt->aot_pic_epoch;
+    return ctx->gen_iter_next;
 }
 #endif
 
