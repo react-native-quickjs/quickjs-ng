@@ -20890,9 +20890,12 @@ static void aot_note_slot(JSShape *sh, uint32_t slot, JSValue v)
 
 static void aot_note_object(JSObject *p, uint32_t from)
 {
+    const JSShapeProperty *prs = get_shape_prop(p->shape);
     uint32_t i, n = p->shape->prop_count;
+    /* the slot of an accessor or of a property made on first use holds no value */
     for (i = from; i < n && i < AOT_NOTE_SLOTS; i++)
-        aot_note_slot(p->shape, i, p->prop[i].u.value);
+        if ((prs[i].flags & JS_PROP_TMASK) == JS_PROP_NORMAL)
+            aot_note_slot(p->shape, i, p->prop[i].u.value);
 }
 
 /* The stores each global binding saw: how many, and the last value's type (and number, when it is one). A global stored
