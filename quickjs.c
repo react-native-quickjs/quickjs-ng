@@ -92048,11 +92048,19 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
             }
         }
         /* A sentinel flowing around a loop reaches the drop through a phi, so a
-           phi whose other inputs are all sentinels is one too. This only widens
-           the marking. */
+           phi whose inputs are all sentinels is one too. The phis of nested
+           loops name each other: all are taken for sentinels first, and one
+           with an input that is none is cleared until nothing changes. */
         {
-            int it3, ch;
-            for (it3 = 0; it3 < REGVM_MAX_ITERS; it3++) {
+            int ch;
+            for (b = 0; b < n_blocks; b++) {
+                for (i = 0; i < in_depth[b]; i++) {
+                    int phi = ent[ent_off[b] + i];
+                    if (ent_phi[ent_off[b] + i] && phi >= 0 && phi < n_values)
+                        sentinel_bits[phi] = 1;
+                }
+            }
+            do {
                 ch = 0;
                 for (b = 0; b < n_blocks; b++) {
                     int depth = in_depth[b], off;
@@ -92062,7 +92070,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                     for (i = 0; i < depth; i++) {
                         int phi = ent[off + i], nin = 0, ok = 1;
                         if (!ent_phi[off + i] || phi < 0 || phi >= n_values ||
-                            sentinel_bits[phi])
+                            !sentinel_bits[phi])
                             continue;
                         for (k = pred_off[b]; k < pred_off[b + 1]; k++) {
                             int p = pred[k], pv;
@@ -92077,15 +92085,13 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                                 break;
                             }
                         }
-                        if (ok && nin > 0) {
-                            sentinel_bits[phi] = 1;
+                        if (!ok || nin == 0) {
+                            sentinel_bits[phi] = 0;
                             ch = 1;
                         }
                     }
                 }
-                if (!ch)
-                    break;
-            }
+            } while (ch);
         }
     }
 
