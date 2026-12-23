@@ -4562,8 +4562,12 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
         if (likely(ptr != NULL)) {
             JSMallocBlockHeader *b = container_of(ptr, JSMallocBlockHeader, user_data);
 
-            *cache = *(void **)ptr;
+            void *next = *(void **)ptr;
+
+            *cache = next;
             rt->arena_state.cache_n[block_size_idx]--;
+            /* the block the next allocation of this size takes: a block freed some time ago has left the cache */
+            __builtin_prefetch((uint8_t *)next - sizeof(JSMallocBlockHeader), 1, 3);
             b->gc_notrace = 0;
             b->in_zct = 0;
         } else {
