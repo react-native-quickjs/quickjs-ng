@@ -3729,7 +3729,8 @@ static JSValue JS_NewObjectProtoList(JSContext *ctx, JSValueConst proto,
 static void js_set_uncatchable_error(JSValueConst val, bool flag);
 
 static JSValue js_new_callsite(JSContext *ctx, JSCallSiteData *csd);
-static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFrame *sf);
+struct JSRegBtFrame;
+static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, const struct JSRegBtFrame *fr);
 static void js_new_callsite_data2(JSContext *ctx, JSCallSiteData *csd, const char *filename, int line_num, int col_num);
 static int _JS_AddIntrinsicCallSite(JSContext *ctx);
 
@@ -16613,6 +16614,7 @@ typedef struct JSRegBtFrame {
     int rpc;
     JSFunctionBytecode *program; /* what `rpc` is an offset in, if it is not NULL: the frame's program, which can be older than the function's */
     JSStackFrame *sf;
+    bool is_constructor; /* the frame was made by `new` */
 } JSRegBtFrame;
 
 /* Fill `bt` innermost-first, returning the count. Defined after JSRegRun. */
@@ -16656,6 +16658,7 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
         bt[nb].cur_pc = sf->cur_pc;
         bt[nb].rpc = fb ? regvm_frame_pc(rt, sf, fb) : -1;
         bt[nb].sf = sf;
+        bt[nb].is_constructor = sf->is_constructor;
         nb++;
     }
     return nb;
@@ -16831,19 +16834,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                     lzf->filename = JS_ATOM_NULL;
                 }
             } else if (has_prepare) {
-                if (bt[bi].sf) {
-                    js_new_callsite_data(ctx, &csd[i], bt[bi].sf);
-                } else if (bt[bi].bc) {
-                    JSStackFrame tmp;
-                    memset(&tmp, 0, sizeof(tmp));
-                    tmp.cur_func = JS_UNDEFINED;
-                    js_new_callsite_data(ctx, &csd[i], &tmp);
-                } else {
-                    JSStackFrame tmp;
-                    memset(&tmp, 0, sizeof(tmp));
-                    tmp.cur_func = bt[bi].func;
-                    js_new_callsite_data(ctx, &csd[i], &tmp);
-                }
+                js_new_callsite_data(ctx, &csd[i], &bt[bi]);
             } else {
                 /* func_name_str is UTF-8 encoded if needed */
                 func_name_str = bt[bi].bc ? (b->func_name != JS_ATOM_NULL ? JS_AtomToCString(ctx, b->func_name) : NULL)
@@ -35459,6 +35450,7 @@ static int regvm_merge_rat_frames(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *an
             if (rf_used[ri]) { ri++; continue; }
             tmp[n].bc = rf[ri].bc;
             tmp[n].program = NULL;
+            tmp[n].is_constructor = false;
             tmp[n].func = JS_UNDEFINED;
             tmp[n].cur_pc = NULL;
             tmp[n].rpc = rf[ri].pc;
@@ -35510,7 +35502,8 @@ static int regvm_merge_fl_records(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *an
         if (r != NULL && (i >= nb || (uintptr_t)r < anc[i])) {
             if (r->ifunc != NULL) {
                 tmp[n].bc = NULL;
-            tmp[n].program = NULL;
+                tmp[n].program = NULL;
+                tmp[n].is_constructor = false;
                 tmp[n].func = JS_MKPTR(JS_TAG_OBJECT, r->ifunc);
                 tmp[n].cur_pc = NULL;
                 tmp[n].rpc = (int)r->ipc;
@@ -35521,6 +35514,7 @@ static int regvm_merge_fl_records(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *an
             }
             tmp[n].bc = NULL;
             tmp[n].program = NULL;
+            tmp[n].is_constructor = false;
             tmp[n].func = JS_MKPTR(JS_TAG_OBJECT, r->func);
             tmp[n].cur_pc = NULL;
             tmp[n].rpc = (int)r->pc;
@@ -35540,6 +35534,7 @@ static int regvm_merge_fl_records(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *an
 #endif
 
 static JSRegRun *regvm_rec_of_sf(JSRuntime *rt, JSStackFrame *sf);
+static bool regvm_light_is_construct(const JSRegRun *f);
 static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
 {
     JSRegDebugIter it;
@@ -35562,6 +35557,7 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
             if (bt[nb].rpc < 0)
                 bt[nb].rpc = regvm_ip_pc(lf->b, lf->cap_ip);
             bt[nb].sf = NULL;
+            bt[nb].is_constructor = regvm_light_is_construct(lf);
             anc[nb] = (uintptr_t)lf;
         } else {
             JSStackFrame *sf = fr.sf;
@@ -35583,6 +35579,11 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
             if (bt[nb].rpc < 0 && fb)
                 bt[nb].rpc = regvm_frame_pc(rt, sf, fb);
             bt[nb].sf = sf;
+            {
+                JSRegRun *rec = regvm_rec_of_sf(rt, sf);
+
+                bt[nb].is_constructor = rec ? (rec->flags & JS_CALL_FLAG_CONSTRUCTOR) != 0 : sf->is_constructor;
+            }
             anc[nb] = regvm_on_c_stack(rt, (uintptr_t)sf) ? (uintptr_t)sf : 0;
 #if QJS_AOT || QJS_AOT_GEN || QJS_AOT_PROFILE
             if (anc[nb] == 0) {
@@ -35735,6 +35736,12 @@ static void regvm_sf_materialize(JSRuntime *rt, JSStackFrame *sf)
     sf->cur_gc_obj = NULL;
 }
 #endif /* QJS_REGVM_RECORD */
+
+/* Whether `new` made the light frame. */
+static bool regvm_light_is_construct(const JSRegRun *f)
+{
+    return (f->flags & (JS_CALL_FLAG_CONSTRUCTOR | REGVM_FLAG_LIGHT_CTOR)) != 0;
+}
 
 /* The bytecode with the program that a frame of a function with bytecode `b` runs. */
 static JSFunctionBytecode *regvm_sf_program(JSStackFrame *sf, JSFunctionBytecode *b)
@@ -135914,44 +135921,42 @@ static JSValue js_new_callsite(JSContext *ctx, JSCallSiteData *csd) {
     return obj;
 }
 
-static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFrame *sf)
+static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, const JSRegBtFrame *fr)
 {
-    const char *func_name_str;
-    JSObject *p;
+    JSFunctionBytecode *b = fr->program ? fr->program : fr->bc;
 
-    regvm_sf_materialize(ctx->rt, sf);
-    csd->constructor = sf->is_constructor;
-    csd->func = js_dup(sf->cur_func);
-    /* func_name_str is UTF-8 encoded if needed */
-    func_name_str = get_func_name(ctx, sf->cur_func);
-    if (!func_name_str || func_name_str[0] == '\0')
+    csd->constructor = fr->is_constructor;
+    csd->func = js_dup(fr->func);
+    csd->func_name = fr->bc ? (b->func_name != JS_ATOM_NULL ? JS_AtomToString(ctx, b->func_name) : JS_NULL)
+                            : get_func_name_value(ctx, fr->func);
+    if (JS_IsException(csd->func_name)) {
         csd->func_name = JS_NULL;
-    else
-        csd->func_name = JS_NewString(ctx, func_name_str);
-    JS_FreeCString(ctx, func_name_str);
-    if (JS_IsException(csd->func_name))
+        JS_FreeValue(ctx, JS_GetException(ctx)); // Clear exception.
+    }
+    if (JS_VALUE_GET_TAG(csd->func_name) == JS_TAG_STRING && JS_VALUE_GET_STRING(csd->func_name)->len == 0) {
+        JS_FreeValue(ctx, csd->func_name);
         csd->func_name = JS_NULL;
+    }
+    csd->line_num = -1;
+    csd->col_num = -1;
+    csd->filename = JS_NULL;
+    if (!b) {
+        JSObject *p = JS_VALUE_GET_OBJ(fr->func);
 
-    p = JS_VALUE_GET_OBJ(sf->cur_func);
-    if (js_class_has_bytecode(p->class_id)) {
-        JSFunctionBytecode *b = p->u.func.function_bytecode;
-        int line_num1, col_num1;
-        line_num1 = find_line_num(ctx, b,
-                                  sf->cur_pc - b->byte_code_buf - 1,
-                                  &col_num1);
-        csd->native = false;
-        csd->line_num = line_num1;
-        csd->col_num = col_num1;
-        csd->filename = JS_AtomToString(ctx, b->filename);
-        if (JS_IsException(csd->filename)) {
-            csd->filename = JS_NULL;
-            JS_FreeValue(ctx, JS_GetException(ctx)); // Clear exception.
-        }
-    } else {
-        csd->native = true;
-        csd->line_num = -1;
-        csd->col_num = -1;
+        if (js_class_has_bytecode(p->class_id))
+            b = p->u.func.function_bytecode;
+    }
+    csd->native = b == NULL;
+    if (!b)
+        return;
+    if (fr->cur_pc)
+        csd->line_num = find_line_num(ctx, b, fr->cur_pc - b->byte_code_buf - 1, &csd->col_num);
+    else if (fr->rpc >= 0)
+        csd->line_num = find_line_num(ctx, b, regvm_line_key(b, (uint32_t)fr->rpc), &csd->col_num);
+    csd->filename = JS_AtomToString(ctx, b->filename);
+    if (JS_IsException(csd->filename)) {
         csd->filename = JS_NULL;
+        JS_FreeValue(ctx, JS_GetException(ctx)); // Clear exception.
     }
 }
 
