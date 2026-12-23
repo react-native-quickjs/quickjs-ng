@@ -36383,6 +36383,7 @@ static uint8_t *REGVM_CC regvm_t_check_ctor(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_private(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_private(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_define_private(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_check_brand(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_delete(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_copy_props(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_to_propkey(REGVM_ARGS);
@@ -36691,6 +36692,7 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(super_get, regvm_t_cold) \
     X(tail_call, regvm_t_tail_call) \
     X(tail_call_method, regvm_t_tail_call_method) \
+    X(check_brand, regvm_t_check_brand) \
     X(throw, regvm_t_throw) \
     X(throw_error, regvm_t_cold) \
     X(to_object, regvm_t_to_object) \
@@ -36775,7 +36777,6 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
 #define REGVM_T_FALLBACK_LIST(X) \
     X(apply_eval) \
     X(await) \
-    X(check_brand) \
     X(check_ctor_return) \
     X(compare) \
     X(define_method) \
@@ -43098,6 +43099,24 @@ static uint8_t *REGVM_CC regvm_t_put_private(REGVM_ARGS)
     if (unlikely(JS_SetPrivateField(ctx, FR(o), FR(k), js_dup(FR(v))) < 0))
         T_FAIL();
     T_NEXT(T_SZ_RRR);
+}
+
+/* The brand test before a private method is called. It reads only registers, so a function that calls private methods keeps its
+   record and light frames. */
+static uint8_t *REGVM_CC regvm_t_check_brand(REGVM_ARGS)
+{
+    int o = T_REG(1);
+    int m = T_REG(3);
+    int r;
+
+    REGVM_CAPTURE_IP();
+    r = JS_CheckBrand(ctx, FR(o), FR(m));
+    if (unlikely(r <= 0)) {
+        if (r == 0)
+            JS_ThrowTypeError(ctx, "invalid brand on object");
+        T_FAIL();
+    }
+    T_NEXT(T_SZ_RR);
 }
 
 /* Define a private field: a cached add transition when the receiver shape has seen this definition, else the generic define, which
