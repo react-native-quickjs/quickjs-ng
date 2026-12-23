@@ -39892,6 +39892,16 @@ static uint8_t *REGVM_CC regvm_t_apply(REGVM_ARGS)
     JSValue *sp = FRP(w + 3 * (int)sizeof(JSValue));
     JSValue ret_val;
 
+#if QJS_DRC
+    /* the compiler only reads a binding pattern's result, and no JavaScript runs in between: an intact array that has the elements is its
+       own result */
+    if (magic == FUNC_APPLY_DESTRUCTURE && likely(JS_VALUE_GET_TAG(sp[-3]) == JS_TAG_OBJECT)) {
+        JSObject *ap = JS_VALUE_GET_OBJ(sp[-3]);
+        if (likely(ap->class_id == JS_CLASS_ARRAY && ap->fast_array && ap->u.array.count >= (uint32_t)JS_VALUE_GET_INT(sp[-1]) &&
+                   js_array_iteration_pristine(ctx, ap) && !js_array_iter_return_possible(ctx)))
+            T_SET_NEXT_B(d, sp[-3], 7);
+    }
+#endif
     REGVM_CAPTURE_IP();
     /* a spread call's callee and argument count, recorded like a call's */
     if (magic == 0)
@@ -62237,8 +62247,11 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
         if (next_token(s))
             return -1;
     } else if (s->token.val == '[' && tok && !export_flag &&
+               (tok == TOK_LET || tok == TOK_CONST ||
+                (!s->cur_func->is_eval && !has_with_scope(s->cur_func, s->cur_func->scope_level))) &&
                js_parse_simple_array_pattern(s) > 0) {
-        /* `[a, b, c]` of plain bindings, no holes, defaults or rest: nothing between the iterator steps can throw, so one
+        /* `[a, b, c]` of plain bindings, no holes, defaults or rest, none of which can be a property with a setter (as a `var` of the
+           global object or under a `with` can): nothing between the iterator steps can throw or run JavaScript, so one
            call takes the first n values (closing the iterator when it is not done) and the bindings read them by index,
            without a control record for the close. */
         int n = js_parse_simple_array_pattern(s), i;
