@@ -3885,11 +3885,13 @@ int lre_unit_sets(const uint8_t *bc_buf, uint32_t entry, uint8_t tab[256])
     uint32_t cur[LRE_UNIT_STATES], next[LRE_UNIT_STATES], work[LRE_UNIT_STATES * 2];
     uint8_t seen[LRE_ANALYZE_MAX_CODE / 8 + 1], set[256], canon[256];
     int ncur = 1, nnext, nwork, k, i, c, target;
-    bool have_canon = false;
+    bool have_canon = false, unicode;
 
     memset(tab, 0, 256);
-    if (code_len > LRE_ANALYZE_MAX_CODE || (lre_get_flags(bc_buf) & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)))
+    if (code_len > LRE_ANALYZE_MAX_CODE)
         return 0;
+    /* the table serves 8-bit texts, where a character is a unit in Unicode mode too; only its case folding is another one */
+    unicode = (lre_get_flags(bc_buf) & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0;
     cur[0] = entry;
     for (k = 0; k < LRE_UNIT_SETS_MAX; k++) {
         memset(seen, 0, sizeof(seen));
@@ -3926,6 +3928,8 @@ int lre_unit_sets(const uint8_t *bc_buf, uint32_t entry, uint8_t tab[256])
                 work[nwork++] = target;
                 continue;
             case REOP_char_i: case REOP_char32_i: case REOP_range_i: case REOP_range32_i:
+                if (unicode)
+                    return k;
                 fold = true;
                 if (!have_canon) {
                     for (c = 0; c < 256; c++) {

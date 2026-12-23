@@ -1570,6 +1570,7 @@ typedef struct JSReReq {
     uint8_t lit8[LRE_REQ_MAX];
     const LreAotEntry *aot; /* the matcher this program carries for the bytecode, or NULL */
     bool sets_done;        /* unit_sets and nsets are computed */
+    bool sticky_sets;      /* the pattern is sticky and unit_sets holds the first units of a match */
     uint8_t nsets;         /* lre_unit_sets' answer */
     uint8_t *unit_sets;    /* its table of 256, or NULL */
 } JSReReq;
@@ -118450,13 +118451,13 @@ static bool js_regexp_unit_sets(JSContext *ctx, JSReReq *e, const uint8_t *re_by
 
         e->sets_done = true;
         e->nsets = lre_unit_sets(re_bytecode, entry, tab);
-        if (e->nsets >= 2) {
+        if (e->nsets >= 1) {
             e->unit_sets = js_malloc_rt(ctx->rt, sizeof(tab));
             if (e->unit_sets)
                 memcpy(e->unit_sets, tab, sizeof(tab));
         }
     }
-    return e->unit_sets != NULL;
+    return e->unit_sets != NULL && e->nsets >= 2;
 }
 
 /* Matches on an 8-bit string from `from` on, entering the matcher only where each of the next nsets characters is in the set of its place.
@@ -118577,19 +118578,25 @@ js_regexp_exec_data_init(JSRegExpExecData *d, JSRegExp *re, int capture_count)
 /* The analysis of 're' (see lre_analyze2), kept per context by bytecode
    string. Never NULL once the table exists; r.len == 0 and !r.anchored mean
    there is nothing to use. */
+static inline JSReReq *js_regexp_req_set(JSContext *ctx, const JSString *bc)
+{
+    uint32_t h = (uint32_t)(((uintptr_t)bc >> 4) * 2654435761u) >> 8;
+
+    return &ctx->re_req[(h & (JS_RE_REQ_SLOTS / JS_RE_REQ_WAYS - 1)) * JS_RE_REQ_WAYS];
+}
+
 static JSReReq *js_regexp_req(JSContext *ctx, JSRegExp *re)
 {
     JSReReq *e;
     int w;
     JSString *bc = re->bytecode;
-    uint32_t h = (uint32_t)(((uintptr_t)bc >> 4) * 2654435761u) >> 8;
 
     if (unlikely(!ctx->re_req)) {
         ctx->re_req = js_mallocz(ctx, sizeof(JSReReq) * JS_RE_REQ_SLOTS);
         if (!ctx->re_req)
             return NULL;
     }
-    e = &ctx->re_req[(h & (JS_RE_REQ_SLOTS / JS_RE_REQ_WAYS - 1)) * JS_RE_REQ_WAYS];
+    e = js_regexp_req_set(ctx, bc);
     for (w = 0; w < JS_RE_REQ_WAYS; w++)
         if (likely(e[w].bc == bc))
             return &e[w];
@@ -118607,6 +118614,10 @@ static JSReReq *js_regexp_req(JSContext *ctx, JSRegExp *re)
         int i;
         lre_analyze2(str8(bc), bc->len, &e->r);
         e->aot = lre_aot_find(str8(bc), bc->len);
+        if (lre_get_flags(str8(bc)) & LRE_FLAG_STICKY) {
+            js_regexp_unit_sets(ctx, e, str8(bc), 0);   /* a sticky pattern has no scan prologue */
+            e->sticky_sets = e->unit_sets != NULL;
+        }
         e->lit8_ok = true;
         for (i = 0; i < e->r.len; i++) {
             if (e->r.lit[i] > 0xff)
@@ -119563,14 +119574,42 @@ done:
 static JSValue js_regexp_exec_body(JSContext *ctx, JSValueConst this_val,
                                 int argc, JSValueConst *argv);
 
+/* Whether a sticky regexp cannot match the 8-bit string `s` at its lastIndex because the next character starts no match (or the string ends):
+   lastIndex is then 0 again, as after any failed match. A tokenizer tries its patterns in turn at one position, so most of its calls end here.
+   False says nothing. */
+static inline __attribute__((always_inline)) bool js_regexp_sticky_miss(JSContext *ctx, JSValueConst this_val, JSValueConst s)
+{
+    JSValue *li = js_regexp_lastindex_slot(ctx, this_val);
+    const JSReReq *e;
+    JSString *str;
+    uint32_t at;
+
+    if (!li || JS_VALUE_GET_TAG(s) != JS_TAG_STRING || !ctx->re_req)
+        return false;
+    e = js_regexp_req_set(ctx, JS_VALUE_GET_OBJ(this_val)->u.regexp.bytecode);
+    if (e->bc != JS_VALUE_GET_OBJ(this_val)->u.regexp.bytecode && (++e)->bc != JS_VALUE_GET_OBJ(this_val)->u.regexp.bytecode)
+        return false;
+    str = JS_VALUE_GET_STRING(s);
+    if (!e->sticky_sets || str->is_wide_char)
+        return false;
+    at = JS_VALUE_GET_INT(*li);   /* a negative index is a large one here: the general path reads it as 0 */
+    if (at > (uint32_t)INT32_MAX || (at < str->len && (e->unit_sets[str8(str)[at]] & 1)))
+        return false;
+    *li = js_int32(0);
+    return true;
+}
+
 static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
                   int argc, JSValueConst *argv)
 {
     uint64_t t0;
     JSValue ret;
 
-    if (likely(!re_st_on))
+    if (likely(!re_st_on)) {
+        if (js_regexp_sticky_miss(ctx, this_val, argv[0]))
+            return JS_NULL;
         return js_regexp_exec_body(ctx, this_val, argc, argv);
+    }
     t0 = re_st_begin();
     ret = js_regexp_exec_body(ctx, this_val, argc, argv);
     re_st_end(RE_ST_EXEC, t0, js_get_regexp(ctx, this_val, false));
