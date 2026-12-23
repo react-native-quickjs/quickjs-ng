@@ -20464,6 +20464,28 @@ static int get_prop_flags(int flags, int def_flags)
     return (flags & mask) | (def_flags & ~mask);
 }
 
+#if QJS_REGVM
+/* The method of an object literal, `flags` as for JS_DefineProperty: a name that a plain object does not have yet is added at once. */
+static int js_define_method_value(JSContext *ctx, JSValueConst obj, JSAtom atom, JSValueConst func, int flags)
+{
+    if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+
+        if (likely(p->class_id == JS_CLASS_OBJECT && !p->is_exotic && p->extensible && !p->is_prototype) &&
+            !find_own_property1(p, atom)) {
+            JSProperty *pr = add_property(ctx, p, atom, flags & JS_PROP_C_W_E);
+
+            if (unlikely(!pr))
+                return -1;
+            pr->u.value = js_dup(func);
+            js_aot_content_last(ctx->rt, p);
+            return true;
+        }
+    }
+    return JS_DefineProperty(ctx, obj, atom, func, JS_UNDEFINED, JS_UNDEFINED, flags);
+}
+#endif
+
 static int JS_CreateProperty(JSContext *ctx, JSObject *p,
                              JSAtom prop, JSValueConst val,
                              JSValueConst getter, JSValueConst setter,
@@ -46375,7 +46397,8 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                         getter = regs[f];
                     else
                         setter = regs[f];
-                    ret = JS_DefineProperty(ctx, regs[o], atom, value, getter,
+                    ret = kind == 0 ? js_define_method_value(ctx, regs[o], atom, value, flags) :
+                          JS_DefineProperty(ctx, regs[o], atom, value, getter,
                                             setter, flags);
                 }
                 if (k >= 0) {

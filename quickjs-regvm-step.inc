@@ -1926,7 +1926,8 @@ static uint8_t *REGVM_CC regvm_s_ROP_define_method(uint8_t *ip, JSValue *fr, JSR
                         getter = regs[f];
                     else
                         setter = regs[f];
-                    ret = JS_DefineProperty(ctx, regs[o], atom, value, getter,
+                    ret = kind == 0 ? js_define_method_value(ctx, regs[o], atom, value, flags) :
+                          JS_DefineProperty(ctx, regs[o], atom, value, getter,
                                             setter, flags);
                 }
                 if (k >= 0) {
