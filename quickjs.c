@@ -16594,6 +16594,16 @@ typedef struct JSRegBtFrame {
 static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt,
                                        int max);
 
+/* Whether `func` is Function.prototype.call. A call through it enters the function it forwards to with or without a frame of its own,
+   depending on what that function allows, so a backtrace never lists it. */
+static bool js_is_forwarding_call(JSValueConst func)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(func);
+
+    return p->class_id == JS_CLASS_C_FUNCTION &&
+        p->u.cfunc.c_function.generic == js_function_call;
+}
+
 #if !QJS_REGVM
 /* The stack-only build has no light frames: just the JSStackFrame chain. */
 /* The logical stack for a backtrace, innermost first. The chain at
@@ -16611,6 +16621,8 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
         JSFunctionBytecode *fb = NULL;
         JSObject *fp = JS_VALUE_GET_OBJ(sf->cur_func);
 
+        if (js_is_forwarding_call(sf->cur_func))
+            continue;
         if (js_class_has_bytecode(fp->class_id))
             fb = fp->u.func.function_bytecode;
         bt[nb].bc = NULL;
@@ -35514,6 +35526,8 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
             JSFunctionBytecode *fb = NULL;
             JSObject *fp = JS_VALUE_GET_OBJ(sf->cur_func);
 
+            if (js_is_forwarding_call(sf->cur_func))
+                continue;
             if (js_class_has_bytecode(fp->class_id))
                 fb = fp->u.func.function_bytecode;
             bt[nb].bc = NULL;
