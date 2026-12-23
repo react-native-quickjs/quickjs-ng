@@ -1583,6 +1583,9 @@ struct JSContext {
     /* The original `next` of generators while nothing on their prototypes is changed, else NULL: js_gen_iter_next_pristine's answer, kept
        the same way. The function is a property of the prototype, and replacing it moves the epoch. */
     JSObject *gen_iter_next;
+    /* The result object that stands for a generator between its call and the first `next` of a `yield*` (see regvm_delegate_call). Only
+       compared: the register holds it. */
+    JSObject *delegate_result;
     uint32_t gen_iter_epoch;
     bool gen_iter_known;
     JSShape *iter_result_shape;  /* shape of an iterator result object ({value, done}), made on first use */
@@ -2253,6 +2256,7 @@ typedef struct JSFunctionBytecode {
     uint8_t set_state; /* a setter whose body is `this.NAME = arg0` (2) or `this.#NAME = arg0` (3, the symbol in closure variable set_atom): 0 unknown, 1 no */
     JSAtom set_atom;
     uint8_t acc_state; /* 3: `return this.#NAME`, the private symbol in closure variable acc_atom */
+    uint8_t gen_yields;     /* a generator's body: 0 unknown, 1 contains a yield, 2 contains none */
     JSAtom acc_atom;
     JSShape *ctor_fn_shape;
     JSShape *ctor_inst_shape[4];
@@ -29555,6 +29559,11 @@ static __exception int regvm_for_of_start(JSContext *ctx, JSValue *regs_sp,
 {
 #if QJS_DRC
     JSValue obj, method;
+    if (unlikely(ctx->delegate_result != NULL) && JS_VALUE_GET_TAG(regs_sp[-1]) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_OBJ(regs_sp[-1]) == ctx->delegate_result) {
+        regs_sp[0] = JS_UNDEFINED;
+        return 0;
+    }
     /* a primitive string iterated by the original string iterator: a cursor over the string */
     if (!is_async && JS_VALUE_GET_TAG(regs_sp[-1]) == JS_TAG_STRING && js_string_iteration_pristine(ctx)) {
         obj = js_dup(regs_sp[-1]);
@@ -38629,6 +38638,18 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_slow(REGVM_ARGS)
 
 static JSValue js_string_charCodeAt(JSContext *ctx, JSValueConst this_val,
                                      int argc, JSValueConst *argv);
+#if QJS_DRC && !QJS_AOT_PROFILE
+#define REGVM_DELEGATE_CALL 1
+static int regvm_delegate_call(JSContext *ctx, JSRegRun *f, uint8_t *rpc, int d, JSValueConst func, JSValueConst this_obj, int argc,
+                               JSValueConst *argv, JSValue *pres);
+/* Whether a method call of `func` may be the operand of a `yield*` that runs its body (see regvm_delegate_call). */
+static inline bool regvm_may_delegate(JSValueConst func)
+{
+    return JS_VALUE_GET_TAG(func) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(func)->class_id == JS_CLASS_GENERATOR_FUNCTION &&
+           JS_VALUE_GET_OBJ(func)->u.func.function_bytecode->gen_yields != 1;
+}
+#endif
+
 static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_method_slow(REGVM_ARGS)
 {
     int d = T_REG(1), c = T_REG(3), r = T_REG(5), ab = T_REG(7);
@@ -38636,6 +38657,16 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_method_slow(REGV
     JSValue *oargv = FRP(ab);
     JSValue rv;
 
+#ifdef REGVM_DELEGATE_CALL
+    if (regvm_may_delegate(FR(c))) {
+        int done = regvm_delegate_call(ctx, f, ip + 10, d, FR(c), FR(r), na, vc(oargv), &rv);
+
+        if (done < 0)
+            T_FAIL();
+        if (done > 0)
+            T_SET_NEXT_P(d, rv, 10);
+    }
+#endif
     if (!regvm_cfunc_fp_fast(ctx, FR(c), na, vc(oargv), &rv) &&
         !regvm_call_native(ctx, FR(c), FR(r), na, vc(oargv), &rv) &&
         !js_call_c_function_fast(ctx, FR(c), FR(r), na, vc(oargv), 0, &rv))
@@ -46520,7 +46551,13 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 if (unlikely(JS_VALUE_GET_TAG(regs[nx]) == JS_TAG_CATCH_OFFSET) && regvm_cursor_realize(ctx, &regs[ob], &regs[nx]))
                     goto exception;
                 args[0] = regs[a];
-                ret_val = JS_Call(ctx, regs[nx], regs[ob], 1, args);
+                if (unlikely(ctx->delegate_result != NULL)) {
+                    /* the operand's body has run (see regvm_delegate_call) */
+                    ctx->delegate_result = NULL;
+                    ret_val = js_dup(regs[ob]);
+                } else {
+                    ret_val = JS_Call(ctx, regs[nx], regs[ob], 1, args);
+                }
                 if (JS_IsException(ret_val))
                     goto exception;
                 /* the sources may be the destinations (the allocator reuses a
@@ -49148,7 +49185,13 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                     if (unlikely(JS_VALUE_GET_TAG(regs[nx]) == JS_TAG_CATCH_OFFSET) && regvm_cursor_realize(ctx, &regs[ob], &regs[nx]))
                         goto exception;
                     args[0] = regs[a];
+                    if (unlikely(ctx->delegate_result != NULL)) {
+                    /* the operand's body has run (see regvm_delegate_call) */
+                    ctx->delegate_result = NULL;
+                    ret_val = js_dup(regs[ob]);
+                } else {
                     ret_val = JS_Call(ctx, regs[nx], regs[ob], 1, args);
+                }
                     if (JS_IsException(ret_val))
                         goto exception;
                     /* the sources may be the destinations (the allocator reuses a
@@ -55011,6 +55054,146 @@ static JSValue js_call_generator_function(JSContext *ctx, JSValueConst func_obj,
     js_free(ctx, s);
     return JS_EXCEPTION;
 }
+
+#ifdef REGVM_DELEGATE_CALL
+/* Whether the code at `p` is that of a `yield*` whose operand is in register `d`: copies of registers, the iterator's start, and the first
+   `next`. Returns the address of that iterator_next, or NULL. */
+static uint8_t *regvm_yield_star_next(uint8_t *p, int d)
+{
+    int n, k, src, dst, it = d * (int)sizeof(JSValue);
+    bool started = false;
+
+    for (n = 0; n < 32; n++) {
+        switch (*p) {
+        case ROP_move:
+        case ROP_move_xfer:
+        case ROP_move2:
+            for (k = *p == ROP_move2 ? 2 : 1, p++; k > 0; k--, p += 4) {
+                dst = regvm_ld_u16(p);
+                src = regvm_ld_u16(p + 2);
+                if (src == it)
+                    it = dst;
+                else if (dst == it)
+                    return NULL;
+            }
+            continue;
+        case ROP_move_s:
+            if (p[2] == it)
+                it = p[1];
+            else if (p[1] == it)
+                return NULL;
+            p += 3;
+            continue;
+        case ROP_load_undefined:
+            if (regvm_ld_u16(p + 1) == it)
+                return NULL;
+            p += 3;
+            continue;
+        case ROP_iter_start:
+            if (started || regvm_ld_u16(p + 1) != it)
+                return NULL;
+            started = true;
+            p += 3;
+            continue;
+        case ROP_sentinel_drop:
+            if (!started)
+                return NULL;
+            p += 1;
+            continue;
+        case ROP_iterator_next:
+            return started && regvm_ld_u16(p + 9) == it ? p : NULL;
+        default:
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+/* A method call of the generator function `func` that is the operand of a `yield*`, before the instruction at *prpc. When the generator's
+   body contains no yield and the iteration protocol is the original one, the generator that the call makes is seen by nobody: its first
+   `next` runs the body to the end and its value is the value of the `yield*`. So the body is run here, with no generator and no call of
+   `next`. The register that the generator would be in gets the result object of that `next` instead, noted in ctx->delegate_result, and the
+   two instructions that would use the generator hand it on: iter_start leaves it where it is and iterator_next gives it as its result. The
+   code between them only copies registers, so nothing else sees it. Returns 1 when that was done, with the result object in *pres, 0 when
+   the call has to be made the general way, -1 for an exception. */
+static __attribute__((noinline)) int regvm_delegate_call(JSContext *ctx, JSRegRun *f, uint8_t *rpc, int d, JSValueConst func,
+                                                         JSValueConst this_obj, int argc, JSValueConst *argv, JSValue *pres)
+{
+    JSRuntime *rt = ctx->rt;
+    JSObject *p = JS_VALUE_GET_OBJ(func), *gp, *nf;
+    JSFunctionBytecode *b = p->u.func.function_bytecode;
+    JSAsyncFunctionState fs;
+    JSStackFrame next_sf;
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    JSValue ret;
+    uint8_t *next;
+
+    if (b->gen_yields != 2) {
+        if (b->gen_yields == 1 || b->is_lazy || !b->regvm_compiled)
+            return 0;
+        b->gen_yields = 1;
+        if (b->func_kind != JS_FUNC_GENERATOR || regvm_code_has_op(rt->regvm_rop_info, b->regvm_code, b->regvm_len, ROP_yield) ||
+            regvm_code_has_op(rt->regvm_rop_info, b->regvm_code, b->regvm_len, ROP_yield_star))
+            return 0;
+        b->gen_yields = 2;
+    }
+    if (b->realm != ctx || (nf = js_gen_iter_next_pristine(ctx)) == NULL)
+        return 0;
+    prs = find_own_property(&pr, p, JS_ATOM_prototype);
+    if (prs == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL || JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT)
+        return 0;
+    gp = JS_VALUE_GET_OBJ(pr->u.value);
+    if (gp->class_id != JS_CLASS_OBJECT || gp->is_exotic || gp->shape->prop_count != 0 ||
+        gp->shape->proto != JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_GENERATOR]))
+        return 0;
+    next = regvm_yield_star_next(rpc, d);
+    if (next == NULL)
+        return 0;
+
+    memset(&fs, 0, sizeof(fs));
+    if (async_func_init(ctx, &fs, func, this_obj, argc, argv))
+        return -1;
+    /* the parameters are evaluated in the call */
+    if (!regvm_park_generator_start(&fs.frame, this_obj)) {
+        ret = async_func_resume(ctx, &fs);
+        if (JS_IsException(ret))
+            goto fail;
+        JS_FreeValue(ctx, ret);
+    }
+    /* the body runs in the first `next`, which a backtrace shows */
+    f->cap_ip = next;
+    next_sf.prev_frame = rt->current_stack_frame;
+    regvm_light_seal(rt, rt->regvm_cur);
+    next_sf.rv_light = rt->regvm_cur;
+    next_sf.rv_rec = NULL;
+    rt->regvm_cur = NULL;
+    REGVM_SET_ROOT(&next_sf, NULL, 0);
+    next_sf.is_strict_mode = false;
+    next_sf.is_constructor = false;
+    next_sf.cur_func = JS_MKPTR(JS_TAG_OBJECT, nf);
+    next_sf.arg_count = 0;
+    next_sf.arg_buf = NULL;
+    rt->current_stack_frame = &next_sf;
+    ret = async_func_resume(ctx, &fs);
+    rt->regvm_cur = next_sf.rv_light;
+    rt->current_stack_frame = next_sf.prev_frame;
+    if (JS_IsException(ret))
+        goto fail;
+    ret = fs.frame.cur_sp[-1];
+    fs.frame.cur_sp[-1] = JS_UNDEFINED;
+    async_func_free(rt, &fs);
+    ret = js_create_iterator_result(ctx, ret, true);
+    if (JS_IsException(ret))
+        return -1;
+    ctx->delegate_result = JS_VALUE_GET_OBJ(ret);
+    *pres = ret;
+    return 1;
+ fail:
+    async_func_free(rt, &fs);
+    return -1;
+}
+#endif
 
 /* AsyncFunction */
 

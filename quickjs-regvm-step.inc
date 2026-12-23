@@ -1326,6 +1326,17 @@ static uint8_t *REGVM_CC regvm_s_ROP_call_method(uint8_t *ip, JSValue *fr, JSReg
 #ifdef QJS_REGVM_COUNT
                 js_regvm_argmoves += (uint64_t)na;
 #endif
+#ifdef REGVM_DELEGATE_CALL
+                if (regvm_may_delegate(regs[c])) {
+                    int done = regvm_delegate_call(ctx, rf, rpc, d, regs[c], regs[r], na, vc(oargv), &ret_val);
+                    if (done < 0)
+                        goto exception;
+                    if (done > 0) {
+                        SET_REG_P(d, ret_val);
+                        REGVM_NEXT();
+                    }
+                }
+#endif
 #if QJS_REGVM_INLOOP_CALL
                 REGVM_INLOOP_CALL(regs[c], regs[r], d, ab, na);
 #endif
@@ -3446,7 +3457,13 @@ static uint8_t *REGVM_CC regvm_s_ROP_iterator_next(uint8_t *ip, JSValue *fr, JSR
                 if (unlikely(JS_VALUE_GET_TAG(regs[nx]) == JS_TAG_CATCH_OFFSET) && regvm_cursor_realize(ctx, &regs[ob], &regs[nx]))
                     goto exception;
                 args[0] = regs[a];
-                ret_val = JS_Call(ctx, regs[nx], regs[ob], 1, args);
+                if (unlikely(ctx->delegate_result != NULL)) {
+                    /* the operand's body has run (see regvm_delegate_call) */
+                    ctx->delegate_result = NULL;
+                    ret_val = js_dup(regs[ob]);
+                } else {
+                    ret_val = JS_Call(ctx, regs[nx], regs[ob], 1, args);
+                }
                 if (JS_IsException(ret_val))
                     goto exception;
                 /* the sources may be the destinations (the allocator reuses a
