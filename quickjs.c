@@ -122330,6 +122330,19 @@ static JSMapRecord *map_find_record(JSContext *ctx, JSMapState *s,
         }
         return NULL;
     }
+    if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING) {
+        JSString *p = JS_VALUE_GET_STRING(key);
+        list_for_each(el, &s->hash_table[h]) {
+            mr = list_entry(el, JSMapRecord, hash_link);
+            if (JS_VALUE_GET_TAG(mr->key) == JS_TAG_STRING) {
+                if (js_string_eq(JS_VALUE_GET_STRING(mr->key), p))
+                    return mr;
+            } else if (js_same_value_zero(ctx, mr->key, key)) {
+                return mr;
+            }
+        }
+        return NULL;
+    }
     list_for_each(el, &s->hash_table[h]) {
         mr = list_entry(el, JSMapRecord, hash_link);
         if (js_same_value_zero(ctx, mr->key, key))
