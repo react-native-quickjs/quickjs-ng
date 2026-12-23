@@ -54724,7 +54724,8 @@ static JSValue js_regvm_resume_coroutine(JSContext *ctx, JSAsyncFunctionState *s
     rt->current_stack_frame = sf;
     throw_pending = s->throw_flag != 0;
 #if QJS_AOT && QJS_REGVM && QJS_DRC
-    if (b->aot_fn != NULL && !throw_pending && b->regvm_compiled && pc != NULL) {   /* pc is NULL for the first run of the coroutine: that is no resume */
+    /* pc is NULL for the first run of the coroutine: that is no resume. The interpreter's own entry allocates the inline-cache table. */
+    if (b->aot_fn != NULL && !throw_pending && b->regvm_compiled && pc != NULL && (b->regvm_pic != NULL || b->regvm_pic_count == 0)) {
         JSAotRun *ar = rt->aot_run;
 
         if (likely(ar == NULL || ar->disabled == NULL ||
