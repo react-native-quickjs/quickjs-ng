@@ -10845,96 +10845,96 @@ static void js_megacache_fill(JSRuntime *rt, JSShape *recv_shape, JSAtom atom,
 }
 #endif
 
-static inline uint32_t js_putadd_slot(JSShape *shape, JSAtom atom)
-{
-    return (shape->hash ^ (uint32_t)atom * 2654435761u) & ((1u << JS_PUTADD_BITS) - 1);
-}
-
-static inline JSPutAddEntry *js_putadd_probe(JSRuntime *rt, JSShape *shape, JSAtom atom)
-{
-    JSPutAddEntry *e;
-    if (!rt->put_add_cache)
-        return NULL;
-    e = &rt->put_add_cache[js_putadd_slot(shape, atom)];
-    if (e->shape != shape || e->atom != atom || e->wp_epoch != rt->ic_put_epoch)
-        return NULL;
-    return e;
-}
-
-static void js_putadd_fill(JSRuntime *rt, JSShape *shape, JSAtom atom, JSShape *to_shape, uint32_t off)
-{
-    if (shape->prop_count > JS_PUTADD_MAX_PROPS)
-        return;
-    JSPutAddEntry *e;
-    if (rt->ic_put_epoch >= JS_IC_EPOCH_MAX)
-        return;
-    if (!rt->put_add_cache) {
-        rt->put_add_cache = js_calloc_rt(rt, 1u << JS_PUTADD_BITS, sizeof(*rt->put_add_cache));
-        if (!rt->put_add_cache)
-            return;
-    }
-    e = &rt->put_add_cache[js_putadd_slot(shape, atom)];
-    if (e->shape == shape && e->to_shape == to_shape && e->atom == atom) {
-        e->off = off;
-        e->wp_epoch = rt->ic_put_epoch;
-        return;
-    }
-    {
-        JSShape *old_a = e->shape, *old_b = e->to_shape;
-        e->shape = js_dup_shape(shape);
-        e->to_shape = js_dup_shape(to_shape);
-        e->atom = atom;
-        e->off = off;
-        e->wp_epoch = rt->ic_put_epoch;
-        if (old_a)
-            js_free_shape(rt, old_a);
-        if (old_b)
-            js_free_shape(rt, old_b);
-    }
-}
-
 /* Entries made by a field definition carry no store epoch: the transition from
    a shape to the shape that has the property is a fact about the two shapes,
    and a definition does not consult the prototype chain. A store never replays
    such an entry (its epoch can match no counter). */
 #define JS_PUTADD_DEF_EPOCH 0xffffffffu
 
-static inline JSPutAddEntry *js_putadd_probe_def(JSRuntime *rt, JSShape *shape, JSAtom atom)
+/* The first of the two entries that can hold a shape and a name. The low bits of a shape's hash depend only on the low bits of what went into
+   it, which are much alike for the shapes of one site; the high bits of the product depend on all of it. */
+static inline JSPutAddEntry *js_putadd_set(JSRuntime *rt, JSShape *shape, JSAtom atom)
 {
-    JSPutAddEntry *e;
+    return &rt->put_add_cache[((shape->hash ^ (uint32_t)atom * 2654435761u) * 2654435761u >> (33 - JS_PUTADD_BITS)) * 2];
+}
+
+/* The entry of a shape and a name, or NULL. The first of the two is the one used last. */
+static inline JSPutAddEntry *js_putadd_find(JSRuntime *rt, JSShape *shape, JSAtom atom)
+{
+    JSPutAddEntry *e, t;
+
     if (!rt->put_add_cache)
         return NULL;
-    e = &rt->put_add_cache[js_putadd_slot(shape, atom)];
-    if (e->shape != shape || e->atom != atom)
+    e = js_putadd_set(rt, shape, atom);
+    if (likely(e->shape == shape && e->atom == atom))
+        return e;
+    if (e[1].shape != shape || e[1].atom != atom)
         return NULL;
+    t = e[1];
+    e[1] = e[0];
+    e[0] = t;
     return e;
 }
 
-static void js_putadd_fill_def(JSRuntime *rt, JSShape *shape, JSAtom atom, JSShape *to_shape, uint32_t off)
+static inline JSPutAddEntry *js_putadd_probe(JSRuntime *rt, JSShape *shape, JSAtom atom)
 {
+    JSPutAddEntry *e = js_putadd_find(rt, shape, atom);
+
+    return e && e->wp_epoch == rt->ic_put_epoch ? e : NULL;
+}
+
+/* A new entry takes the place of the one of its two that was used longer ago. */
+static void js_putadd_enter(JSRuntime *rt, JSShape *shape, JSAtom atom, JSShape *to_shape, uint32_t off, uint32_t epoch)
+{
+    JSPutAddEntry *e, old;
+
     if (shape->prop_count > JS_PUTADD_MAX_PROPS)
         return;
-    JSPutAddEntry *e;
-    JSShape *old_a, *old_b;
     if (!rt->put_add_cache) {
         rt->put_add_cache = js_calloc_rt(rt, 1u << JS_PUTADD_BITS, sizeof(*rt->put_add_cache));
         if (!rt->put_add_cache)
             return;
     }
-    e = &rt->put_add_cache[js_putadd_slot(shape, atom)];
-    if (e->shape == shape && e->to_shape == to_shape && e->atom == atom)
+    e = js_putadd_find(rt, shape, atom);
+    if (e && e->to_shape == to_shape) {
+        if (epoch != JS_PUTADD_DEF_EPOCH) {
+            e->off = off;
+            e->wp_epoch = epoch;
+        }
         return;
-    old_a = e->shape;
-    old_b = e->to_shape;
+    }
+    if (e) {
+        old = *e;
+    } else {
+        e = js_putadd_set(rt, shape, atom);
+        old = e[1];
+        e[1] = e[0];
+    }
     e->shape = js_dup_shape(shape);
     e->to_shape = js_dup_shape(to_shape);
     e->atom = atom;
     e->off = off;
-    e->wp_epoch = JS_PUTADD_DEF_EPOCH;
-    if (old_a)
-        js_free_shape(rt, old_a);
-    if (old_b)
-        js_free_shape(rt, old_b);
+    e->wp_epoch = epoch;
+    if (old.shape)
+        js_free_shape(rt, old.shape);
+    if (old.to_shape)
+        js_free_shape(rt, old.to_shape);
+}
+
+static void js_putadd_fill(JSRuntime *rt, JSShape *shape, JSAtom atom, JSShape *to_shape, uint32_t off)
+{
+    if (rt->ic_put_epoch < JS_IC_EPOCH_MAX)
+        js_putadd_enter(rt, shape, atom, to_shape, off, rt->ic_put_epoch);
+}
+
+static inline JSPutAddEntry *js_putadd_probe_def(JSRuntime *rt, JSShape *shape, JSAtom atom)
+{
+    return js_putadd_find(rt, shape, atom);
+}
+
+static void js_putadd_fill_def(JSRuntime *rt, JSShape *shape, JSAtom atom, JSShape *to_shape, uint32_t off)
+{
+    js_putadd_enter(rt, shape, atom, to_shape, off, JS_PUTADD_DEF_EPOCH);
 }
 
 static inline JSProperty *js_priv_probe(JSRuntime *rt, JSObject *p, JSAtom atom)
