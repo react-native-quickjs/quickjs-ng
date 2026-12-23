@@ -109268,6 +109268,25 @@ static JSValue js_array_pop(JSContext *ctx, JSValueConst this_val,
     JSValue *arrp;
     uint32_t count32;
 
+    /* a plain array that ends at its length: no property is looked up */
+    if (likely(JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT)) {
+        JSObject *p = JS_VALUE_GET_OBJ(this_val);
+        if (p->class_id == JS_CLASS_ARRAY && p->fast_array && !p->holey && JS_ARR_GENERIC(p) && p->u.array.count > 0 &&
+            JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT && (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) == p->u.array.count &&
+            (get_shape_prop(p->shape)->flags & JS_PROP_WRITABLE) &&
+            js_get_fast_array(ctx, unsafe_unconst(this_val), &arrp, &count32)) {
+            count32--;
+            if (shift) {
+                res = arrp[0];
+                memmove(arrp, arrp + 1, count32 * sizeof(*arrp));
+            } else {
+                res = arrp[count32];
+            }
+            p->u.array.count = count32;
+            p->prop[0].u.value = js_int32(count32);
+            return res;
+        }
+    }
     obj = JS_ToObject(ctx, this_val);
     if (js_get_length64(ctx, &len, obj))
         goto exception;
