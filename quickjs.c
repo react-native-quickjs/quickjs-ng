@@ -111842,6 +111842,17 @@ static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
     uint32_t *as, *bs, *ts;
     JSValue a, b, ret;
 
+    /* Latin-1 text is its own NFC form and one code point per unit: the bytes decide */
+    if (JS_VALUE_GET_TAG(this_val) == JS_TAG_STRING && JS_VALUE_GET_TAG(argv[0]) == JS_TAG_STRING &&
+        !JS_VALUE_GET_STRING(this_val)->is_wide_char && !JS_VALUE_GET_STRING(argv[0])->is_wide_char) {
+        JSString *p1 = JS_VALUE_GET_STRING(this_val), *p2 = JS_VALUE_GET_STRING(argv[0]);
+
+        an = p1->len;
+        bn = p2->len;
+        cmp = memcmp(str8(p1), str8(p2), min_int(an, bn));
+        return js_int32(cmp != 0 ? (cmp > 0) - (cmp < 0) : (an > bn) - (an < bn));
+    }
+
     ret = JS_EXCEPTION;
     as = NULL;
     bs = NULL;
