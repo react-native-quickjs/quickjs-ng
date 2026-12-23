@@ -378,9 +378,11 @@ static inline bool JS_VALUE_IS_NAN(JSValue v)
  *
  * A pointer is stored as it is under its tag, so an object's value is the object's address. An immediate has its 32 bits at the bottom.
  *
- * A double is its bit pattern XOR JS_NB64_MASK. Arithmetic makes one NaN only, the processor's default one, and a NaN from anywhere
- * else is replaced by it (__JS_NewFloat64). The other 15 values that the top 16 bits have in a NaN of the opposite sign are then free, and
- * the mask moves them to 0..14, where they are the tags; the infinity next to them gets 15 and every other double more.
+ * A double is its own bit pattern when its top 16 bits are 15 or more, which leaves out only +0 and the smallest positive subnormals.
+ * +0 is the int 0, the same number to a program. For the subnormals there are free patterns: arithmetic makes one NaN only, the
+ * processor's default one, and a NaN from anywhere else is replaced by it (__JS_NewFloat64), so the 15 values that the top 16 bits have in a
+ * NaN of the opposite sign are not used by any double. JS_NB64_SMALL moves the tops 0..14 there. Read as a double without decoding, such a
+ * value is a NaN, so arithmetic may work on the stored words and decode them only when its result is a NaN.
  */
 typedef uint64_t JSValue;
 
@@ -388,10 +390,10 @@ typedef uint64_t JSValue;
 #define JS_NB64_P_MASK   ((1ull << JS_NB64_TAG_BITS) - 1)
 #if defined(__x86_64__) || defined(_M_X64)
 #define JS_NB64_NAN      0xfff8000000000000ull
-#define JS_NB64_MASK     (0x7fffull << JS_NB64_TAG_BITS)
+#define JS_NB64_SMALL    (0x7ff1ull << JS_NB64_TAG_BITS)
 #else
 #define JS_NB64_NAN      0x7ff8000000000000ull
-#define JS_NB64_MASK     (0xffffull << JS_NB64_TAG_BITS)
+#define JS_NB64_SMALL    (0xfff1ull << JS_NB64_TAG_BITS)
 #endif
 
 #define JS_VALUE_GET_TAG(v) ((int)((v) >> JS_NB64_TAG_BITS))
@@ -419,18 +421,28 @@ typedef uint64_t JSValue;
     (JS_NB64_CHECK_PTR(p), \
      ((uint64_t)(tag) << JS_NB64_TAG_BITS) | (uintptr_t)(p))
 
+/* Is `v` one of the subnormals that are stored moved? */
+#define JS_NB64_IS_SMALL(v) (__builtin_expect((uint64_t)(v) - JS_NB64_SMALL < (15ull << JS_NB64_TAG_BITS), 0))
+
 static inline double JS_VALUE_GET_FLOAT64(JSValue v)
 {
     union {
         uint64_t u64;
         double d;
     } u;
-    u.u64 = v ^ JS_NB64_MASK;
+    u.u64 = v;
+    if (JS_NB64_IS_SMALL(v))
+        u.u64 = v - JS_NB64_SMALL;
     return u.d;
 }
 
-/* The one NaN, encoded. */
-#define JS_NAN (JS_NB64_NAN ^ JS_NB64_MASK)
+#define JS_NAN JS_NB64_NAN
+
+/* The value of the double with the bits `u`, whose top 16 bits are below 15. */
+static inline JSValue __JS_NB64_NewSmall(uint64_t u)
+{
+    return u == 0 ? JS_MKVAL(JS_TAG_INT, 0) : u + JS_NB64_SMALL;
+}
 
 /* `d` is a number, the processor's default NaN, or the result of an addition, subtraction, multiplication or division of such values. */
 static inline JSValue __JS_NewFloat64Arith(double d)
@@ -441,7 +453,9 @@ static inline JSValue __JS_NewFloat64Arith(double d)
     } u;
 
     u.d = d;
-    return u.u64 ^ JS_NB64_MASK;
+    if (__builtin_expect(u.u64 < (15ull << JS_NB64_TAG_BITS), 0))
+        return __JS_NB64_NewSmall(u.u64);
+    return u.u64;
 }
 
 static inline JSValue __JS_NewFloat64(double d)

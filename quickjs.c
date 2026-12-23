@@ -3737,31 +3737,29 @@ typedef uint16_t __attribute__((may_alias)) js_u16_alias;
 typedef int32_t __attribute__((may_alias)) js_i32_alias;
 static inline __attribute__((always_inline)) int js_tag_at(const JSValue *p) { return ((const js_u16_alias *)p)[3]; }
 static inline __attribute__((always_inline)) int32_t js_int_at(const JSValue *p) { return *(const js_i32_alias *)p; }
-#if defined(__x86_64__) && defined(__SSE2__)
-/* written out so that the mask is applied by a floating-point instruction with the mask in memory: the compiler goes through the integer
-   side, which costs a cycle on the way in and one on the way out */
-static const uint64_t js_nb64_mask2[2] __attribute__((aligned(16))) = { JS_NB64_MASK, 0 };
 typedef double __attribute__((may_alias)) js_f64_alias;
+/* The stored word as a double: the value, or a NaN for a value that is stored moved (see JS_NB64_SMALL). */
+static inline __attribute__((always_inline)) double js_f64_raw_at(const JSValue *p) { return *(const js_f64_alias *)p; }
 static inline __attribute__((always_inline)) double js_f64_at(const JSValue *p)
 {
-    double d = *(const js_f64_alias *)p;
-
-    __asm__("xorps %1, %0" : "+x"(d) : "m"(js_nb64_mask2));
-    return d;
+    if (JS_NB64_IS_SMALL(*p))
+        return JS_VALUE_GET_FLOAT64(*p);
+    return *(const js_f64_alias *)p;
 }
 static inline __attribute__((always_inline)) void js_f64_at_put(JSValue *p, double d)
 {
-    __asm__("xorps %1, %0" : "+x"(d) : "m"(js_nb64_mask2));
     *(js_f64_alias *)p = d;
+    /* the tag is read back from memory: taken from the register, the compiler would store the word from there too, and the next use of the
+       value would wait for the way through a general register */
+    __asm__("" : "+m"(*p));
+    if (unlikely(js_tag_at(p) < JS_TAG_FLOAT64))
+        *p = __JS_NB64_NewSmall(*p);
 }
-#else
-static inline __attribute__((always_inline)) double js_f64_at(const JSValue *p) { return JS_VALUE_GET_FLOAT64(*p); }
-static inline __attribute__((always_inline)) void js_f64_at_put(JSValue *p, double d) { *p = __JS_NewFloat64Arith(d); }
-#endif
 #else
 static inline __attribute__((always_inline)) int js_tag_at(const JSValue *p) { return JS_VALUE_GET_TAG(*p); }
 static inline __attribute__((always_inline)) int32_t js_int_at(const JSValue *p) { return JS_VALUE_GET_INT(*p); }
 static inline __attribute__((always_inline)) double js_f64_at(const JSValue *p) { return JS_VALUE_GET_FLOAT64(*p); }
+static inline __attribute__((always_inline)) double js_f64_raw_at(const JSValue *p) { return JS_VALUE_GET_FLOAT64(*p); }
 static inline __attribute__((always_inline)) void js_f64_at_put(JSValue *p, double d) { *p = __JS_NewFloat64Arith(d); }
 #endif
 
@@ -35800,9 +35798,11 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_safepoint_slow(REGVM_
         int _a = T_REG(3), _b = T_REG(5); \
         if (likely(JS_TAG_IS_FLOAT64(js_tag_at(&FR(_a))) && \
                    JS_TAG_IS_FLOAT64(js_tag_at(&FR(_b))))) { \
-            double _r = REGVM_F64_OP(SUB_, js_f64_at(&FR(_a)), \
-                                      js_f64_at(&FR(_b))); \
-            T_SET_NEXT_F64(_d, _r, SZ_); \
+            double _r = REGVM_F64_OP(SUB_, js_f64_raw_at(&FR(_a)), \
+                                      js_f64_raw_at(&FR(_b))); \
+            /* a NaN can come from an operand that has to be decoded: below */ \
+            if (likely(_r == _r)) \
+                T_SET_NEXT_F64(_d, _r, SZ_); \
         } \
         if (likely(js_tag_at(&FR(_a)) == JS_TAG_INT && js_tag_at(&FR(_b)) == JS_TAG_INT)) { \
             JSValue _out; \
@@ -41380,11 +41380,13 @@ static inline void regvm_store_intermediate_f64(JSRuntime *rt, JSValue *slot, do
         if (likely(JS_TAG_IS_FLOAT64(js_tag_at(&FR(x))) && \
                    JS_TAG_IS_FLOAT64(js_tag_at(&FR(y))) && \
                    JS_TAG_IS_FLOAT64(js_tag_at(&FR(c))))) { \
-            double p = js_f64_at(&FR(x)) * js_f64_at(&FR(y)); \
-            regvm_store_intermediate_f64(ctx->rt, &FR(dm), p); \
-            T_SET_NEXT_F64(da, rev ? FOP(js_f64_at(&FR(c)), p) \
-                                   : FOP(p, js_f64_at(&FR(c))), \
-                           T_SZ_RRRRR); \
+            double p = js_f64_raw_at(&FR(x)) * js_f64_raw_at(&FR(y)); \
+            double q = rev ? FOP(js_f64_raw_at(&FR(c)), p) : FOP(p, js_f64_raw_at(&FR(c))); \
+            /* a NaN can come from an operand that has to be decoded: below */ \
+            if (likely(q == q)) { \
+                regvm_store_intermediate_f64(ctx->rt, &FR(dm), p); \
+                T_SET_NEXT_F64(da, q, T_SZ_RRRRR); \
+            } \
         } \
         if (!(js_tag_at(&FR(x)) == JS_TAG_INT && js_tag_at(&FR(y)) == JS_TAG_INT)) { \
             /* the product of an int and a double is a double, and so is the result */ \
@@ -41893,6 +41895,12 @@ T_DEF_CMP_BRANCH(branch_cmp_reg_reg_s, T_U8(1), T_REG8(2), T_REG8(3),
     { \
         if (likely(js_tag_at(&FR(LAEXPR)) == JS_TAG_INT && js_tag_at(&FR(RBEXPR)) == JS_TAG_INT)) \
             T_CMP_GO((js_int_at(&FR(LAEXPR)) OP_ js_int_at(&FR(RBEXPR))) != INV_, OFFEXPR, SZ_); \
+        if (JS_TAG_IS_FLOAT64(js_tag_at(&FR(LAEXPR))) && JS_TAG_IS_FLOAT64(js_tag_at(&FR(RBEXPR)))) { \
+            double _ra = js_f64_raw_at(&FR(LAEXPR)), _rb = js_f64_raw_at(&FR(RBEXPR)); \
+            /* unordered: a NaN, or an operand that has to be decoded, below */ \
+            if (likely(!__builtin_isunordered(_ra, _rb))) \
+                T_CMP_GO((_ra OP_ _rb) != INV_, OFFEXPR, SZ_); \
+        } \
         JSValue _a = FR(LAEXPR), _b = FR(RBEXPR); \
         int _ta = JS_VALUE_GET_TAG(_a), _tb = JS_VALUE_GET_TAG(_b); \
         double _da, _db; \
