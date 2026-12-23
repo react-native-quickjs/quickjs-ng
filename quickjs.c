@@ -124437,26 +124437,49 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
     return h ^ ctx->hash_seed ^ hash32(tag);
 }
 
+/* An int key whose chain has keys of other types: a double can have the value of an int. */
+static __attribute__((noinline)) JSMapRecord *map_find_int_mixed(JSContext *ctx, struct list_head *head, JSValueConst key)
+{
+    struct list_head *el;
+
+    list_for_each(el, head) {
+        JSMapRecord *mr = list_entry(el, JSMapRecord, hash_link);
+        if (js_same_value_zero(ctx, mr->key, key))
+            return mr;
+    }
+    return NULL;
+}
+
+/* map_find_record of an int key. It calls nothing on its way, so it saves no registers. */
+static __attribute__((noinline)) JSMapRecord *map_find_int(JSContext *ctx, JSMapState *s, JSValueConst key)
+{
+    struct list_head *el, *head;
+    JSFloat64Union u;
+    int32_t v = JS_VALUE_GET_INT(key);
+
+    /* map_hash_key of an int */
+    u.d = (double)v;
+    head = &s->hash_table[((uint32_t)map_hash_mix64(u.u64) ^ ctx->hash_seed ^ hash32(JS_TAG_FLOAT64)) & (s->hash_size - 1)];
+    list_for_each(el, head) {
+        JSMapRecord *mr = list_entry(el, JSMapRecord, hash_link);
+        if (unlikely(JS_VALUE_GET_TAG(mr->key) != JS_TAG_INT))
+            return map_find_int_mixed(ctx, head, key);
+        if (JS_VALUE_GET_INT(mr->key) == v)
+            return mr;
+    }
+    return NULL;
+}
+
 static JSMapRecord *map_find_record(JSContext *ctx, JSMapState *s,
                                     JSValueConst key)
 {
     struct list_head *el;
     JSMapRecord *mr;
     uint32_t h;
+
+    if (JS_VALUE_GET_TAG(key) == JS_TAG_INT)
+        return map_find_int(ctx, s, key);
     h = map_hash_key(ctx, key) & (s->hash_size - 1);
-    if (JS_VALUE_GET_TAG(key) == JS_TAG_INT) {
-        /* two ints are equal when their values are; any other pairing takes the general test */
-        list_for_each(el, &s->hash_table[h]) {
-            mr = list_entry(el, JSMapRecord, hash_link);
-            if (JS_VALUE_GET_TAG(mr->key) == JS_TAG_INT) {
-                if (JS_VALUE_GET_INT(mr->key) == JS_VALUE_GET_INT(key))
-                    return mr;
-            } else if (js_same_value_zero(ctx, mr->key, key)) {
-                return mr;
-            }
-        }
-        return NULL;
-    }
     if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING) {
         JSString *p = JS_VALUE_GET_STRING(key);
         list_for_each(el, &s->hash_table[h]) {
@@ -124506,7 +124529,7 @@ static void map_hash_resize(JSContext *ctx, JSMapState *s)
     }
     s->hash_table = new_hash_table;
     s->hash_size = new_hash_size;
-    s->record_count_threshold = new_hash_size * 2;
+    s->record_count_threshold = new_hash_size;
 }
 
 /* open addressing with linear probing; a removal shifts the following entries back, so there are no tombstones */
@@ -124782,8 +124805,12 @@ static JSValue js_map_get(JSContext *ctx, JSValueConst this_val,
 
     if (!s)
         return JS_EXCEPTION;
-    key = map_normalize_key_const(ctx, argv[0]);
-    mr = map_find_record(ctx, s, key);
+    if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_INT) {
+        mr = map_find_int(ctx, s, argv[0]);
+    } else {
+        key = map_normalize_key_const(ctx, argv[0]);
+        mr = map_find_record(ctx, s, key);
+    }
     if (!mr)
         return JS_UNDEFINED;
     else
