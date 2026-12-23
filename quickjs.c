@@ -488,7 +488,11 @@ typedef struct JSPrivEntry JSPrivEntry;
    struct definition below. */
 typedef struct JSVarRef JSVarRef;
 
+#if QJS_NAN_BOXING64
+#define JS_VALUE_GET_OBJ(v) ((JSObject *)(uintptr_t)(v))
+#else
 #define JS_VALUE_GET_OBJ(v) ((JSObject *)JS_VALUE_GET_PTR(v))
+#endif
 #define JS_VALUE_GET_STRING(v) ((JSString *)JS_VALUE_GET_PTR(v))
 #define JS_VALUE_GET_STRING_ROPE(v) ((JSStringRope *)JS_VALUE_GET_PTR(v))
 
@@ -1428,8 +1432,8 @@ static void js_drc_validate_roots(JSRuntime *rt)
 #endif
 
 /* bigint */
-/* JS_LIMB_BITS must match the size of short_big_int in JSValueUnion */
-#ifdef JS_SHORT_BIG_INT_64
+/* A value holds a number of JS_SHORT_BIG_INT_BITS bits itself, at most one limb; every number that fits is held that way. */
+#if defined(JS_SHORT_BIG_INT_64) || defined(JS_SHORT_BIG_INT_48)
 typedef int64_t js_slimb_t;
 typedef uint64_t js_limb_t;
 typedef __int128 js_sdlimb_t;
@@ -1437,8 +1441,15 @@ typedef unsigned __int128 js_dlimb_t;
 
 #define JS_LIMB_DIGITS 19
 #define JS_LIMB_BITS 64
+#ifdef JS_SHORT_BIG_INT_48
+#define JS_SHORT_BIG_INT_BITS 48
+#define JS_SHORT_BIG_INT_MIN (-((int64_t)1 << 47))
+#define JS_SHORT_BIG_INT_MAX (((int64_t)1 << 47) - 1)
+#else
+#define JS_SHORT_BIG_INT_BITS 64
 #define JS_SHORT_BIG_INT_MIN INT64_MIN
 #define JS_SHORT_BIG_INT_MAX INT64_MAX
+#endif
 #else
 typedef int32_t js_slimb_t;
 typedef uint32_t js_limb_t;
@@ -1447,10 +1458,10 @@ typedef uint64_t js_dlimb_t;
 
 #define JS_LIMB_DIGITS 9
 #define JS_LIMB_BITS 32
+#define JS_SHORT_BIG_INT_BITS 32
 #define JS_SHORT_BIG_INT_MIN INT32_MIN
 #define JS_SHORT_BIG_INT_MAX INT32_MAX
 #endif
-#define JS_SHORT_BIG_INT_BITS JS_LIMB_BITS
 #define JS_BIGINT_MAX_SIZE ((1024 * 1024) / JS_LIMB_BITS) /* in limbs */
 
 
@@ -3624,6 +3635,8 @@ static JSValue __JS_NewShortBigInt(JSContext *ctx, js_slimb_t d)
     (void)&ctx;
 #ifdef JS_SHORT_BIG_INT_64
     return (JSValue){ (JSValueUnion){ .short_big_int = d }, JS_TAG_SHORT_BIG_INT };
+#elif defined(JS_SHORT_BIG_INT_48)
+    return ((JSValue)JS_TAG_SHORT_BIG_INT << JS_NB64_TAG_BITS) | ((uint64_t)d & (((uint64_t)1 << JS_NB64_TAG_BITS) - 1));
 #else
     return JS_MKVAL(JS_TAG_SHORT_BIG_INT, d);
 #endif
@@ -3638,6 +3651,58 @@ static JSValue js_bool(bool v)
 {
     return JS_MKVAL(JS_TAG_BOOL, (v != 0));
 }
+
+/* An int as a double. The x86 conversion keeps the upper half of its destination register, so without the zeroing it waits for whatever
+   wrote that register last. */
+static inline __attribute__((always_inline)) double js_i32_to_f64(int32_t i)
+{
+#if defined(__x86_64__) && defined(__SSE2__)
+    __m128d z;
+
+    __asm__("xorps %0, %0" : "=x"(z));
+    return _mm_cvtsd_f64(_mm_cvtsi32_sd(z, i));
+#else
+    return i;
+#endif
+}
+
+/*
+ * The parts of a value in memory. With one-word values each part is read by a load of its own width: a tag test is then one compare
+ * with memory, as with the 16-byte value, and a double goes between memory and a vector register without passing through a general one.
+ * js_f64_at_put stores the result of arithmetic (see __JS_NewFloat64Arith).
+ */
+#if QJS_NAN_BOXING64 && defined(__GNUC__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+typedef uint16_t __attribute__((may_alias)) js_u16_alias;
+typedef int32_t __attribute__((may_alias)) js_i32_alias;
+static inline __attribute__((always_inline)) int js_tag_at(const JSValue *p) { return ((const js_u16_alias *)p)[3]; }
+static inline __attribute__((always_inline)) int32_t js_int_at(const JSValue *p) { return *(const js_i32_alias *)p; }
+#if defined(__x86_64__) && defined(__SSE2__)
+/* written out so that the mask is applied by a floating-point instruction with the mask in memory: the compiler goes through the integer
+   side, which costs a cycle on the way in and one on the way out */
+static const uint64_t js_nb64_mask2[2] __attribute__((aligned(16))) = { JS_NB64_MASK, 0 };
+typedef double __attribute__((may_alias)) js_f64_alias;
+static inline __attribute__((always_inline)) double js_f64_at(const JSValue *p)
+{
+    double d = *(const js_f64_alias *)p;
+
+    __asm__("xorps %1, %0" : "+x"(d) : "m"(js_nb64_mask2));
+    return d;
+}
+static inline __attribute__((always_inline)) void js_f64_at_put(JSValue *p, double d)
+{
+    __asm__("xorps %1, %0" : "+x"(d) : "m"(js_nb64_mask2));
+    *(js_f64_alias *)p = d;
+}
+#else
+static inline __attribute__((always_inline)) double js_f64_at(const JSValue *p) { return JS_VALUE_GET_FLOAT64(*p); }
+static inline __attribute__((always_inline)) void js_f64_at_put(JSValue *p, double d) { *p = __JS_NewFloat64Arith(d); }
+#endif
+#else
+static inline __attribute__((always_inline)) int js_tag_at(const JSValue *p) { return JS_VALUE_GET_TAG(*p); }
+static inline __attribute__((always_inline)) int32_t js_int_at(const JSValue *p) { return JS_VALUE_GET_INT(*p); }
+static inline __attribute__((always_inline)) double js_f64_at(const JSValue *p) { return JS_VALUE_GET_FLOAT64(*p); }
+static inline __attribute__((always_inline)) void js_f64_at_put(JSValue *p, double d) { *p = __JS_NewFloat64Arith(d); }
+#endif
 
 #ifdef SPL_COUNT
 unsigned long g_spl_k[16];
@@ -3710,7 +3775,7 @@ JSValue JS_DupValueRT(JSRuntime *rt, JSValueConst v)
 {
 #if QJS_NAN_BOXING64 && !defined(NDEBUG)
     /* A counted tag with a NULL pointer is an all-bits-zero word that was read
-       as a value: T 0 is the big-int tag, whose payload is the pointer. Count
+       as a value: tag 0 is the object tag, whose payload is the pointer. Count
        it here, where the value is still in hand, rather than faulting on the
        increment below. */
     assert(!JS_VALUE_HAS_REF_COUNT(v) || JS_VALUE_GET_PTR(v) != NULL);
@@ -4694,8 +4759,8 @@ QJS_AOT_STUB JSValue qjs_aot_throw_stack_overflow(JSContext *ctx);
 #endif
 
 #if QJS_NAN_BOXING64
-/* The value encoding keeps 45 bits of a pointer, so every heap or stack address
-   a value can name has to fit the 48-bit address space it covers. A tagged
+/* The value encoding keeps 48 bits of a pointer, so every heap or stack address
+   a value can name has to fit that address space. A tagged
    heap (Android 11 and later) or a wider user address space moves addresses
    outside that range, and the encoding would silently truncate them, so the
    runtime refuses to start instead. */
@@ -4708,7 +4773,7 @@ static int js_nb64_addresses_fit(const JSMallocFunctions *mf, void *opaque)
     block = mf->js_malloc(opaque, 64);
     if (!block)
         return 0;
-    ok = ((uintptr_t)block & 7) == 0 && (uintptr_t)block < (1ull << 48) &&
+    ok = (uintptr_t)block < (1ull << 48) &&
          stack_addr < (1ull << 48);
     if (!ok)
         fprintf(stderr,
@@ -6119,6 +6184,18 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     list_add_tail(&ctx->link, &rt->context_list);
     for(i = 0; i < rt->class_count; i++)
         ctx->class_proto[i] = JS_NULL;
+    /* zeroed memory is no value: every slot the collector marks holds one */
+    ctx->function_proto = JS_NULL;
+    ctx->function_ctor = JS_NULL;
+    for(i = 0; i < JS_NATIVE_ERROR_COUNT; i++)
+        ctx->native_error_proto[i] = JS_NULL;
+    ctx->iterator_proto = JS_NULL;
+    ctx->async_iterator_proto = JS_NULL;
+    ctx->array_proto_values = JS_NULL;
+    ctx->throw_type_error = JS_NULL;
+    ctx->eval_obj = JS_NULL;
+    ctx->global_obj = JS_NULL;
+    ctx->global_var_obj = JS_NULL;
     ctx->array_ctor = JS_NULL;
     ctx->iterator_ctor = JS_NULL;
     ctx->iterator_ctor_getset = JS_NULL;
@@ -6207,7 +6284,11 @@ static inline void set_value(JSContext *ctx, JSValue *pval, JSValue new_val)
 
 static inline bool js_array_slot_is_hole(JSValueConst v)
 {
+#if QJS_NAN_BOXING64
+    return v == JS_UNINITIALIZED;
+#else
     return JS_VALUE_GET_TAG(v) == JS_TAG_UNINITIALIZED;
+#endif
 }
 
 void JS_SetClassProto(JSContext *ctx, JSClassID class_id, JSValue obj)
@@ -24548,7 +24629,7 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
 static JSValue JS_CompactBigInt(JSContext *ctx, JSBigInt *p)
 {
     JSValue res;
-    if (p->len == 1) {
+    if (p->len == 1 && (js_slimb_t)p->tab[0] >= JS_SHORT_BIG_INT_MIN && (js_slimb_t)p->tab[0] <= JS_SHORT_BIG_INT_MAX) {
         res = __JS_NewShortBigInt(ctx, (js_slimb_t)p->tab[0]);
         js_free(ctx, p);
         return res;
@@ -24980,7 +25061,7 @@ static inline int JS_ToFloat64Free(JSContext *ctx, double *pres, JSValue val)
     uint32_t tag;
 
     tag = JS_VALUE_GET_TAG(val);
-    if (tag <= JS_TAG_NULL) {
+    if (JS_TAG_IS_INT_LIKE(tag) && tag != JS_TAG_UNDEFINED) {
         *pres = JS_VALUE_GET_INT(val);
         return 0;
     } else if (JS_TAG_IS_FLOAT64(tag)) {
@@ -26609,17 +26690,13 @@ static no_inline __exception int js_binary_arith_slow(JSContext *ctx, JSValue *s
             v = (js_sdlimb_t)v1 * (js_sdlimb_t)v2;
             break;
         case OP_div:
-            if (v2 == 0 ||
-                ((js_limb_t)v1 == (js_limb_t)1 << (JS_LIMB_BITS - 1) &&
-                 v2 == -1)) {
+            if (v2 == 0 || (v1 == JS_SHORT_BIG_INT_MIN && v2 == -1)) {
                 goto slow_big_int;
             }
             sp[-2] = __JS_NewShortBigInt(ctx, v1 / v2);
             return 0;
         case OP_mod:
-            if (v2 == 0 ||
-                ((js_limb_t)v1 == (js_limb_t)1 << (JS_LIMB_BITS - 1) &&
-                 v2 == -1)) {
+            if (v2 == 0 || (v1 == JS_SHORT_BIG_INT_MIN && v2 == -1)) {
                 goto slow_big_int;
             }
             sp[-2] = __JS_NewShortBigInt(ctx, v1 % v2);
@@ -27467,8 +27544,8 @@ sp[-1] = JS_UNDEFINED;
         }
         JS_FreeValue(ctx, op1);
         JS_FreeValue(ctx, op2);
-    } else if ((tag1 <= JS_TAG_NULL || JS_TAG_IS_FLOAT64(tag1)) &&
-               (tag2 <= JS_TAG_NULL || JS_TAG_IS_FLOAT64(tag2))) {
+    } else if (((JS_TAG_IS_INT_LIKE(tag1) && tag1 != JS_TAG_UNDEFINED) || JS_TAG_IS_FLOAT64(tag1)) &&
+               ((JS_TAG_IS_INT_LIKE(tag2) && tag2 != JS_TAG_UNDEFINED) || JS_TAG_IS_FLOAT64(tag2))) {
         /* fast path for float64/int */
         goto float64_compare;
     } else {
@@ -31642,7 +31719,7 @@ static inline __attribute__((always_inline)) int regvm_truthy_fast(JSValue v)
 
 static inline int regvm_to_bool(JSContext *ctx, JSValue v)
 {
-    if ((uint32_t)JS_VALUE_GET_TAG(v) <= JS_TAG_UNDEFINED)
+    if (JS_TAG_IS_INT_LIKE(JS_VALUE_GET_TAG(v)))
         return JS_VALUE_GET_INT(v) != 0;
     if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT)
         return !JS_VALUE_GET_OBJ(v)->is_HTMLDDA;
@@ -31761,10 +31838,10 @@ static inline __attribute__((always_inline)) int regvm_num_fast(int sub, JSValue
     if (JS_VALUE_IS_BOTH_FLOAT(a, b)) {
         double d1 = JS_VALUE_GET_FLOAT64(a), d2 = JS_VALUE_GET_FLOAT64(b);
         switch (sub) {
-        case REG_BIN_ADD: *out = js_float64(d1 + d2); return 1;
-        case REG_BIN_SUB: *out = js_float64(d1 - d2); return 1;
-        case REG_BIN_MUL: *out = js_float64(d1 * d2); return 1;
-        case REG_BIN_DIV: *out = js_float64(d1 / d2); return 1;
+        case REG_BIN_ADD: *out = __JS_NewFloat64Arith(d1 + d2); return 1;
+        case REG_BIN_SUB: *out = __JS_NewFloat64Arith(d1 - d2); return 1;
+        case REG_BIN_MUL: *out = __JS_NewFloat64Arith(d1 * d2); return 1;
+        case REG_BIN_DIV: *out = __JS_NewFloat64Arith(d1 / d2); return 1;
         case REG_BIN_MOD: *out = js_float64(fmod(d1, d2)); return 1;
         case REG_BIN_LT: *out = js_bool(d1 < d2); return 1;
         case REG_BIN_LTE: *out = js_bool(d1 <= d2); return 1;
@@ -31826,10 +31903,10 @@ static inline __attribute__((always_inline)) int regvm_num_fast(int sub, JSValue
         if (!js_arith_to_float64(a, &d1) || !js_arith_to_float64(b, &d2))
             return 0;
         switch (sub) {
-        case REG_BIN_ADD: *out = js_float64(d1 + d2); return 1;
-        case REG_BIN_SUB: *out = js_float64(d1 - d2); return 1;
-        case REG_BIN_MUL: *out = js_float64(d1 * d2); return 1;
-        case REG_BIN_DIV: *out = js_float64(d1 / d2); return 1;
+        case REG_BIN_ADD: *out = __JS_NewFloat64Arith(d1 + d2); return 1;
+        case REG_BIN_SUB: *out = __JS_NewFloat64Arith(d1 - d2); return 1;
+        case REG_BIN_MUL: *out = __JS_NewFloat64Arith(d1 * d2); return 1;
+        case REG_BIN_DIV: *out = __JS_NewFloat64Arith(d1 / d2); return 1;
         case REG_BIN_MOD: *out = js_float64(fmod(d1, d2)); return 1;
         case REG_BIN_LT: *out = js_bool(d1 < d2); return 1;
         case REG_BIN_LTE: *out = js_bool(d1 <= d2); return 1;
@@ -31842,6 +31919,35 @@ static inline __attribute__((always_inline)) int regvm_num_fast(int sub, JSValue
         }
     }
     return 0;
+}
+
+/* regvm_num_fast on operands in memory. One-word values are tested by their tags there, and int operands go on as their 32-bit halves. */
+static inline __attribute__((always_inline)) int regvm_num_fast_at(int sub, const JSValue *pa, const JSValue *pb, JSValue *out)
+{
+#if QJS_NAN_BOXING64
+    if (likely(js_tag_at(pa) == JS_TAG_INT && js_tag_at(pb) == JS_TAG_INT))
+        return regvm_num_fast(sub, js_int32(js_int_at(pa)), js_int32(js_int_at(pb)), out);
+#endif
+    return regvm_num_fast(sub, *pa, *pb, out);
+}
+/* Whether the value at `p`, whose tag is `t`, is a number; its value as a double. */
+static inline __attribute__((always_inline)) int js_num_at(const JSValue *p, int t, double *d)
+{
+    if (JS_TAG_IS_FLOAT64(t))
+        *d = js_f64_at(p);
+    else if (t == JS_TAG_INT)
+        *d = js_i32_to_f64(js_int_at(p));
+    else
+        return 0;
+    return 1;
+}
+static inline __attribute__((always_inline)) int regvm_num_fast_imm(int sub, const JSValue *pa, int32_t imm, JSValue *out)
+{
+#if QJS_NAN_BOXING64
+    if (likely(js_tag_at(pa) == JS_TAG_INT))
+        return regvm_num_fast(sub, js_int32(js_int_at(pa)), js_int32(imm), out);
+#endif
+    return regvm_num_fast(sub, *pa, js_int32(imm), out);
 }
 
 /*
@@ -31921,7 +32027,7 @@ static inline __attribute__((always_inline)) int regvm_unary_num_fast(
     }
     /* `!x` is the payload's zero test for every tag at or below undefined, as
        in `regvm_to_bool`. */
-    if (sub == REG_UN_LNOT && (uint32_t)tag <= JS_TAG_UNDEFINED) {
+    if (sub == REG_UN_LNOT && JS_TAG_IS_INT_LIKE(tag)) {
         *out = js_bool(JS_VALUE_GET_INT(v) == 0);
         return 1;
     }
@@ -32430,7 +32536,7 @@ regvm_string_proto_get(JSContext *ctx, JSValue recv, JSAtom atom, JSValue *out)
  */
 static inline __attribute__((always_inline)) JSValue regvm_load_value(const JSValue *p)
 {
-#if !JS_NAN_BOXING && defined(__GNUC__)
+#if !JS_NAN_BOXING && !QJS_NAN_BOXING64 && defined(__GNUC__)
     JSValue v;
     int64_t tag = p->tag;
 
@@ -32956,11 +33062,10 @@ static int regvm_put_field_ic(JSContext *ctx, JSFunctionBytecode *b,
     return ret;
 }
 
-/* The tag assumption the hit path relies on: every negative tag is a pointer,
-   every tag from zero up is an immediate, and the only uncounted negative tag
-   is the lazy-JSON marker handled below. */
-_Static_assert(JS_TAG_FIRST < 0 && JS_TAG_INT == 0,
-               "regvm read hit assumes negative tags are pointers and tags >= 0 are immediates");
+/* The tag assumption the hit path relies on: every tag below JS_TAG_INT is a
+   counted pointer, every tag from it up is an immediate. */
+_Static_assert(JS_TAG_FIRST < JS_TAG_INT && JS_TAG_OBJECT < JS_TAG_INT && JS_TAG_BOOL > JS_TAG_INT,
+               "regvm read hit assumes the tags below JS_TAG_INT are pointers and the others are immediates");
 
 /*
  * The register read hit: one shape compare and one kind test, then the slot.
@@ -32968,8 +33073,7 @@ _Static_assert(JS_TAG_FIRST < 0 && JS_TAG_INT == 0,
  * The cached shape is a counted reference, so an equal pointer means `slot`
  * still names the atom. The prototype form reads the receiver shape's own
  * prototype (kept alive by the shape) and checks the cached holder shape. A
- * slot value then takes one test, `tag < 0`: a pointer is counted, except the
- * lazy-JSON marker, which goes to the slow path.
+ * slot value then takes one test of its tag: a pointer is counted.
  */
 static inline __attribute__((always_inline)) int regvm_own_read_hit(
     JSFunctionBytecode *b, JSRegPIC *pic, JSShape **holders, JSValue recv, int site, JSValue *out)
@@ -32999,7 +33103,7 @@ static inline __attribute__((always_inline)) int regvm_own_read_hit(
     /* A register read borrows the property's reference. Only the lazy-JSON
        marker still goes to the slow path. */
 #else
-    if (unlikely(JS_VALUE_GET_TAG(v) < 0)) {
+    if (unlikely(JS_VALUE_HAS_REF_COUNT(v))) {
         JS_REF_COUNT(JS_VALUE_GET_PTR(v))++;
     }
 #endif
@@ -33354,7 +33458,7 @@ static __exception int js_regvm_unary(JSContext *ctx, int subop, JSValue v,
         return 0;
     case REG_UN_LNOT: {
         int res;
-        if ((uint32_t)JS_VALUE_GET_TAG(v) <= JS_TAG_UNDEFINED)
+        if (JS_TAG_IS_INT_LIKE(JS_VALUE_GET_TAG(v)))
             res = JS_VALUE_GET_INT(v) != 0;
         else
             res = regvm_to_bool(ctx, v);
@@ -33768,16 +33872,12 @@ extern uint64_t js_regvm_put_hit, js_regvm_put_direct, js_regvm_put_slow,
 /*
  * Whether a value held in a register carries a reference the frame owns.
  *
- * A register holds an immediate (tag >= 0) or a counted pointer (tag < 0).
- * The one uncounted negative tag, the lazy-JSON marker, never reaches a
- * register: every read that can produce one materializes it first. So the
- * test is a sign test. JS_VALUE_HAS_REF_COUNT stays the test for a value read
- * from an object slot, which can be a marker.
+ * A register holds an immediate (a tag from JS_TAG_INT up) or a counted pointer (a tag below it).
  */
 #if !JS_NAN_BOXING
-_Static_assert(JS_TAG_FIRST < 0 && JS_TAG_INT == 0,
-               "register value classification assumes negative tags are pointers and tags >= 0 are immediates");
-#define REGVM_HAS_COUNT(v) (JS_VALUE_GET_TAG(v) < 0)
+_Static_assert(JS_TAG_FIRST < JS_TAG_INT && JS_TAG_OBJECT < JS_TAG_INT && JS_TAG_BOOL > JS_TAG_INT,
+               "register value classification assumes the tags below JS_TAG_INT are pointers and the others are immediates");
+#define REGVM_HAS_COUNT(v) (JS_VALUE_GET_TAG(v) < JS_TAG_INT)
 #else
 #define REGVM_HAS_COUNT(v) JS_VALUE_HAS_REF_COUNT(v)
 #endif
@@ -35146,7 +35246,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_safepoint_slow(REGVM_
 /* The float store tail. A float is uncounted and the old value was only
    borrowed, so the store is plain. */
 #define T_SET_NEXT_F64(d, r, off) do { \
-        FR(d) = __JS_NewFloat64(r); \
+        js_f64_at_put(&FR(d), r); \
         AOT_PROF_REG_T(f, d, FR(d)); \
         T_NEXT(off); \
     } while (0)
@@ -35182,7 +35282,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_safepoint_slow(REGVM_
         JSValue _ot = FR(d), _o; \
         if (unlikely(REGVM_HAS_COUNT(_ot))) \
             _o = _ot; \
-        FR(d) = __JS_NewFloat64(r); \
+        FR(d) = __JS_NewFloat64Arith(r); \
         if (unlikely(REGVM_HAS_COUNT(_ot)) && \
             unlikely(--JS_REF_COUNT(JS_VALUE_GET_PTR(_o)) <= 0)) { \
             f->set_v = _o; \
@@ -35330,7 +35430,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_safepoint_slow(REGVM_
 #define T_FAST_RRR(SUB_, SZ_, SLOW_) do { \
         int _d = T_REG(1); \
         JSValue _out; \
-        if (likely(regvm_num_fast(SUB_, FR(T_REG(3)), FR(T_REG(5)), &_out))) { \
+        if (likely(regvm_num_fast_at(SUB_, &FR(T_REG(3)), &FR(T_REG(5)), &_out))) { \
             T_SET_NEXT_B(_d, _out, SZ_); \
         } \
         __attribute__((musttail)) return SLOW_(REGVM_PASS); \
@@ -35346,7 +35446,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_safepoint_slow(REGVM_
 #define T_FAST_SHAPE(SUB_, SZ_, SLOW_) do { \
         int _d = T_REG(1); \
         JSValue _out; \
-        if (likely(regvm_num_fast(SUB_, FR(T_REG(4)), FR(T_REG(6)), &_out))) { \
+        if (likely(regvm_num_fast_at(SUB_, &FR(T_REG(4)), &FR(T_REG(6)), &_out))) { \
             T_SET_NEXT_B(_d, _out, SZ_); \
         } \
         __attribute__((musttail)) return SLOW_(REGVM_PASS); \
@@ -35365,15 +35465,23 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_safepoint_slow(REGVM_
 #define T_FAST_RRR_F64(SUB_, SZ_, SLOW_) do { \
         int _d = T_REG(1); \
         int _a = T_REG(3), _b = T_REG(5); \
-        if (likely(JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(FR(_a))) && \
-                   JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(FR(_b))))) { \
-            double _r = REGVM_F64_OP(SUB_, JS_VALUE_GET_FLOAT64(FR(_a)), \
-                                      JS_VALUE_GET_FLOAT64(FR(_b))); \
+        if (likely(JS_TAG_IS_FLOAT64(js_tag_at(&FR(_a))) && \
+                   JS_TAG_IS_FLOAT64(js_tag_at(&FR(_b))))) { \
+            double _r = REGVM_F64_OP(SUB_, js_f64_at(&FR(_a)), \
+                                      js_f64_at(&FR(_b))); \
             T_SET_NEXT_F64(_d, _r, SZ_); \
         } \
-        JSValue _out; \
-        if (likely(regvm_num_fast(SUB_, FR(_a), FR(_b), &_out))) { \
+        if (likely(js_tag_at(&FR(_a)) == JS_TAG_INT && js_tag_at(&FR(_b)) == JS_TAG_INT)) { \
+            JSValue _out; \
+            (void)regvm_num_fast(SUB_, js_int32(js_int_at(&FR(_a))), js_int32(js_int_at(&FR(_b))), &_out); \
             T_SET_NEXT_B(_d, _out, SZ_); \
+        } \
+        { \
+            double _x, _y; \
+            if (js_num_at(&FR(_a), js_tag_at(&FR(_a)), &_x) && js_num_at(&FR(_b), js_tag_at(&FR(_b)), &_y)) { \
+                double _r = REGVM_F64_OP(SUB_, _x, _y); \
+                T_SET_NEXT_F64(_d, _r, SZ_); \
+            } \
         } \
         __attribute__((musttail)) return SLOW_(REGVM_PASS); \
     } while (0)
@@ -36701,13 +36809,12 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_method_aot(REGVM
 static uint8_t *REGVM_CC regvm_t_call(REGVM_ARGS)
 {
     int c = T_REG(3);
-    JSValue cf = FR(c);
 
-    AOT_PROF_CALL(ctx, f->b, (uint32_t)(ip - f->b->regvm_code) + 8, cf, T_U8(7));
+    AOT_PROF_CALL(ctx, f->b, (uint32_t)(ip - f->b->regvm_code) + 8, FR(c), T_U8(7));
     /* Kept a pure classify-and-jump: the lazy materialize, and its call, live
        in `regvm_t_call_lazy`, so no C frame lands on every call. */
-    if (likely(JS_VALUE_GET_TAG(cf) == JS_TAG_OBJECT)) {
-        JSObject *co = JS_VALUE_GET_OBJ(cf);
+    if (likely(js_tag_at(&FR(c)) == JS_TAG_OBJECT)) {
+        JSObject *co = JS_VALUE_GET_OBJ(FR(c));
         if (likely(co->class_id == JS_CLASS_BYTECODE_FUNCTION)) {
             JSFunctionBytecode *cb = co->u.func.function_bytecode;
             if (likely(cb->regvm_light_fast)) {
@@ -36753,13 +36860,12 @@ static uint8_t *REGVM_CC regvm_t_call(REGVM_ARGS)
 static uint8_t *REGVM_CC regvm_t_call_method(REGVM_ARGS)
 {
     int c = T_REG(3);
-    JSValue cf = FR(c);
 
-    AOT_PROF_CALLM(ctx, f->b, (uint32_t)(ip - f->b->regvm_code) + 10, cf, FR(T_REG(5)), T_U8(9), FRP(T_REG(7)));
+    AOT_PROF_CALLM(ctx, f->b, (uint32_t)(ip - f->b->regvm_code) + 10, FR(c), FR(T_REG(5)), T_U8(9), FRP(T_REG(7)));
     /* Pure classify-and-jump; the lazy materialize is in
        `regvm_t_call_method_lazy`. */
-    if (likely(JS_VALUE_GET_TAG(cf) == JS_TAG_OBJECT)) {
-        JSObject *co = JS_VALUE_GET_OBJ(cf);
+    if (likely(js_tag_at(&FR(c)) == JS_TAG_OBJECT)) {
+        JSObject *co = JS_VALUE_GET_OBJ(FR(c));
         if (likely(co->class_id == JS_CLASS_BYTECODE_FUNCTION)) {
             JSFunctionBytecode *cb = co->u.func.function_bytecode;
             if (likely(cb->regvm_light_fast)) {
@@ -37815,7 +37921,7 @@ static inline __attribute__((always_inline)) bool js_lean_args(const JSValue *ar
     int i;
 
     for (i = 0; i < na; i++) {
-        switch (JS_VALUE_GET_TAG(argv[i])) {
+        switch (JS_VALUE_GET_NORM_TAG(argv[i])) {
         case JS_TAG_INT:
         case JS_TAG_BOOL:
         case JS_TAG_NULL:
@@ -38182,14 +38288,12 @@ static uint8_t *REGVM_CC regvm_t_inc(REGVM_ARGS)
 {
     uint32_t ds;
     int d, s;
-    JSValue v;
 
     memcpy(&ds, ip + 1, 4);
     d = (int)(ds & 0xffff);
     s = (int)(ds >> 16);
-    v = FR(s);
-    if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_INT)) {
-        int32_t i = JS_VALUE_GET_INT(v);
+    if (likely(js_tag_at(&FR(s)) == JS_TAG_INT)) {
+        int32_t i = js_int_at(&FR(s));
 
         if (likely(i != INT32_MAX)) {
             FR(d) = js_int32(i + 1);
@@ -38262,7 +38366,7 @@ static uint8_t *REGVM_CC regvm_t_binary_imm_s_slow(REGVM_ARGS);
     { \
         int d = T_REG(1); \
         JSValue out; \
-        if (likely(regvm_num_fast(SUB_, FR(T_REG(4)), js_int32(T_I32(6)), &out))) { \
+        if (likely(regvm_num_fast_imm(SUB_, &FR(T_REG(4)), T_I32(6), &out))) { \
             T_SET_NEXT_B(d, out, T_SZ_RBR_I); \
         } \
         __attribute__((musttail)) return regvm_t_binary_imm_slow(REGVM_PASS); \
@@ -38271,7 +38375,7 @@ static uint8_t *REGVM_CC regvm_t_binary_imm_s_slow(REGVM_ARGS);
     { \
         int d = T_REG8(1); \
         JSValue out; \
-        if (likely(regvm_num_fast(SUB_, FR(T_REG8(3)), js_int32(T_OFF8(4)), &out))) { \
+        if (likely(regvm_num_fast_imm(SUB_, &FR(T_REG8(3)), T_OFF8(4), &out))) { \
             T_SET_NEXT_B(d, out, T_SZ_RBRI_S); \
         } \
         __attribute__((musttail)) return regvm_t_binary_imm_s_slow(REGVM_PASS); \
@@ -38333,7 +38437,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_pair_slow(REGVM_ARGS)
     static uint8_t *REGVM_CC regvm_t_imm_imm_##N_(REGVM_ARGS) \
     { \
         JSValue t, r; \
-        if (likely(regvm_num_fast(A_, FR(T_REG(3)), js_int32(T_I32(6)), &t)) && \
+        if (likely(regvm_num_fast_imm(A_, &FR(T_REG(3)), T_I32(6), &t)) && \
             likely(regvm_num_fast(B_, t, js_int32(T_I32(10)), &r))) \
             T_SET_NEXT_B(T_REG(1), r, T_SZ_RRBII); \
         __attribute__((musttail)) return regvm_t_pair_slow(REGVM_PASS); \
@@ -38342,7 +38446,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_pair_slow(REGVM_ARGS)
     static uint8_t *REGVM_CC regvm_t_reg_imm_##N_(REGVM_ARGS) \
     { \
         JSValue t, r; \
-        if (likely(regvm_num_fast(A_, FR(T_REG(3)), FR(T_REG(5)), &t)) && \
+        if (likely(regvm_num_fast_at(A_, &FR(T_REG(3)), &FR(T_REG(5)), &t)) && \
             likely(regvm_num_fast(B_, t, js_int32(T_I32(8)), &r))) \
             T_SET_NEXT_B(T_REG(1), r, T_SZ_RRRBI); \
         __attribute__((musttail)) return regvm_t_pair_slow(REGVM_PASS); \
@@ -38351,7 +38455,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_pair_slow(REGVM_ARGS)
     static uint8_t *REGVM_CC regvm_t_shift_bit_##N_(REGVM_ARGS) \
     { \
         JSValue t, r; \
-        if (likely(regvm_num_fast(A_, FR(T_REG(3)), js_int32(T_U8(6)), &t)) && \
+        if (likely(regvm_num_fast_imm(A_, &FR(T_REG(3)), T_U8(6), &t)) && \
             likely(regvm_num_fast(B_, t, FR(T_REG(7)), &r))) \
             T_SET_NEXT_B(T_REG(1), r, T_SZ_RRBBR); \
         __attribute__((musttail)) return regvm_t_pair_slow(REGVM_PASS); \
@@ -39206,7 +39310,7 @@ static inline __attribute__((always_inline)) bool regvm_put_elem_typed(JSObject 
             p->u.array.u.float_ptr[idx] = (float)i;
             return true;
         }
-    } else if (JS_VALUE_GET_TAG(v) == JS_TAG_FLOAT64) {
+    } else if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(v))) {
         d = JS_VALUE_GET_FLOAT64(v);
         if (p->class_id == JS_CLASS_FLOAT64_ARRAY) {
             p->u.array.u.double_ptr[idx] = d;
@@ -39264,9 +39368,9 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_element_typed(REG
    packed array and every other receiver leave for the full handler. */
 #define T_PUT_ELEMENT_FAST(REST_) do { \
         JSValue *_recv = FRP(T_REG(1)), *_k = FRP(T_REG(3)); \
-        if (likely(JS_VALUE_GET_TAG(*_recv) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(*_k) == JS_TAG_INT)) { \
+        if (likely(js_tag_at(_recv) == JS_TAG_OBJECT && js_tag_at(_k) == JS_TAG_INT)) { \
             JSObject *_p = JS_VALUE_GET_OBJ(*_recv); \
-            uint32_t _idx = JS_VALUE_GET_INT(*_k); \
+            uint32_t _idx = js_int_at(_k); \
             if (likely(_p->class_id == JS_CLASS_ARRAY && _idx < (uint32_t)_p->u.array.count && \
                        !_p->holey && JS_ARR_GENERIC(_p) && !Y_YOUNG(_p))) { \
                 JSValue _v = regvm_load_value(FRP(T_REG(5))); \
@@ -40303,9 +40407,9 @@ static uint8_t *REGVM_CC regvm_t_get_element(REGVM_ARGS)
 {
     JSValue *recv = FRP(T_REG(3)), *k = FRP(T_REG(5));
 
-    if (likely(JS_VALUE_GET_TAG(*recv) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(*k) == JS_TAG_INT)) {
+    if (likely(js_tag_at(recv) == JS_TAG_OBJECT && js_tag_at(k) == JS_TAG_INT)) {
         JSObject *p = JS_VALUE_GET_OBJ(*recv);
-        uint32_t idx = JS_VALUE_GET_INT(*k);
+        uint32_t idx = js_int_at(k);
 
         if (likely(p->class_id == JS_CLASS_ARRAY && idx < p->u.array.count && JS_ARR_GENERIC(p))) {
             JSValue v = regvm_load_value(&JS_ARR_VALS_RD(p)[idx]);
@@ -40539,13 +40643,12 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_element_rest(REGV
         d = (int)(dr & 0xffff); \
         r = (int)(dr >> 16); \
         site = T_REG(9); \
-        JSValue recv = FR(r); \
-        if (likely(JS_VALUE_GET_TAG(recv) == JS_TAG_OBJECT)) { \
-            JSObject *p = JS_VALUE_GET_OBJ(recv); \
+        if (likely(js_tag_at(&FR(r)) == JS_TAG_OBJECT)) { \
+            JSObject *p = JS_VALUE_GET_OBJ(FR(r)); \
             JSRegPIC *e = &f->pic[site]; \
             if (likely(e->shape == p->shape)) { \
                 JSValue v = regvm_load_value((JSValue *)((char *)p->prop + e->slot_off)); \
-                if (likely(JS_VALUE_GET_TAG(v) >= 0)) { \
+                if (likely(!REGVM_HAS_COUNT(v))) { \
                     T_SET_NEXT_B(d, v, T_SZ_RRAS); \
                 } else { \
                     T_OWN_STORE(d, v, T_SZ_RRAS); \
@@ -40761,14 +40864,14 @@ static uint8_t *REGVM_CC regvm_t_get_field_chain_own(REGVM_ARGS)
     int site1 = T_REG(9);
     int d2 = T_REG(11);
     int site2 = T_REG(19);
-    JSValue recv = FR(r1), v1, v2;
+    JSValue v1, v2;
 
-    if (likely(JS_VALUE_GET_TAG(recv) == JS_TAG_OBJECT)) {
-        JSObject *p = JS_VALUE_GET_OBJ(recv);
+    if (likely(js_tag_at(&FR(r1)) == JS_TAG_OBJECT)) {
+        JSObject *p = JS_VALUE_GET_OBJ(FR(r1));
         JSRegPIC *e = &f->pic[site1];
         if (likely(e->shape == p->shape)) {
             v1 = *(JSValue *)((char *)p->prop + e->slot_off);
-            if (likely(JS_VALUE_GET_TAG(v1) >= 0)) {
+            if (likely(!REGVM_HAS_COUNT(v1))) {
                 goto have_v1;
             } else {
 #if !QJS_DRC
@@ -40799,7 +40902,7 @@ static uint8_t *REGVM_CC regvm_t_get_field_chain_own(REGVM_ARGS)
             JSRegPIC *e = &f->pic[site2];
             if (likely(e->shape == p->shape)) {
                 v2 = *(JSValue *)((char *)p->prop + e->slot_off);
-                if (likely(JS_VALUE_GET_TAG(v2) >= 0)) {
+                if (likely(!REGVM_HAS_COUNT(v2))) {
                     T_SET_NEXT_B(d2, v2, T_SZ_CHAIN);
                 } else {
 #if !QJS_DRC
@@ -40835,12 +40938,12 @@ static inline void regvm_store_intermediate(JSRuntime *rt, JSValue *slot, JSValu
 static inline void regvm_store_intermediate_f64(JSRuntime *rt, JSValue *slot, double r)
 {
 #if QJS_DRC
-    *slot = __JS_NewFloat64(r);
+    js_f64_at_put(slot, r);
     (void)rt;
 #else
     JSValue old = *slot;
 
-    *slot = __JS_NewFloat64(r);
+    *slot = __JS_NewFloat64Arith(r);
     if (unlikely(REGVM_HAS_COUNT(old)) &&
         unlikely(--JS_REF_COUNT(JS_VALUE_GET_PTR(old)) <= 0))
         js_free_value_rt(rt, old);
@@ -40892,16 +40995,26 @@ static inline void regvm_store_intermediate_f64(JSRuntime *rt, JSValue *slot, do
         int da = T_REG(7); \
         int c = T_REG(9); \
         JSValue t, r; \
-        if (likely(JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(FR(x))) && \
-                   JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(FR(y))) && \
-                   JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(FR(c))))) { \
-            double p = JS_VALUE_GET_FLOAT64(FR(x)) * JS_VALUE_GET_FLOAT64(FR(y)); \
+        if (likely(JS_TAG_IS_FLOAT64(js_tag_at(&FR(x))) && \
+                   JS_TAG_IS_FLOAT64(js_tag_at(&FR(y))) && \
+                   JS_TAG_IS_FLOAT64(js_tag_at(&FR(c))))) { \
+            double p = js_f64_at(&FR(x)) * js_f64_at(&FR(y)); \
             regvm_store_intermediate_f64(ctx->rt, &FR(dm), p); \
-            T_SET_NEXT_F64(da, rev ? FOP(JS_VALUE_GET_FLOAT64(FR(c)), p) \
-                                   : FOP(p, JS_VALUE_GET_FLOAT64(FR(c))), \
+            T_SET_NEXT_F64(da, rev ? FOP(js_f64_at(&FR(c)), p) \
+                                   : FOP(p, js_f64_at(&FR(c))), \
                            T_SZ_RRRRR); \
         } \
-        if (likely(regvm_num_fast(REG_BIN_MUL, FR(x), FR(y), &t)) && \
+        if (!(js_tag_at(&FR(x)) == JS_TAG_INT && js_tag_at(&FR(y)) == JS_TAG_INT)) { \
+            /* the product of an int and a double is a double, and so is the result */ \
+            double _x, _y, _c; \
+            if (js_num_at(&FR(x), js_tag_at(&FR(x)), &_x) && js_num_at(&FR(y), js_tag_at(&FR(y)), &_y) && \
+                js_num_at(&FR(c), js_tag_at(&FR(c)), &_c)) { \
+                double p = _x * _y; \
+                regvm_store_intermediate_f64(ctx->rt, &FR(dm), p); \
+                T_SET_NEXT_F64(da, rev ? FOP(_c, p) : FOP(p, _c), T_SZ_RRRRR); \
+            } \
+        } \
+        if (likely(regvm_num_fast_at(REG_BIN_MUL, &FR(x), &FR(y), &t)) && \
             (rev ? likely(regvm_num_fast(sub2, FR(c), t, &r)) \
                  : likely(regvm_num_fast(sub2, t, FR(c), &r)))) { \
             regvm_store_intermediate(ctx->rt, &FR(dm), t); \
@@ -41003,7 +41116,7 @@ static uint8_t *REGVM_CC regvm_t_put_field(REGVM_ARGS)
 #if QJS_DRC && !QJS_AOT_PROFILE
     JSValue *recv = FRP(T_REG(1));
 
-    if (likely(f->pic != NULL && JS_VALUE_GET_TAG(*recv) == JS_TAG_OBJECT)) {
+    if (likely(f->pic != NULL && js_tag_at(recv) == JS_TAG_OBJECT)) {
         JSObject *p = JS_VALUE_GET_OBJ(*recv);
         JSRegPIC *e = &f->pic[T_REG(7)];
 
@@ -41136,15 +41249,15 @@ static uint8_t *REGVM_CC regvm_t_branch_if(REGVM_ARGS)
 {
     int c = T_REG(1);
     int32_t off = T_I32(3);
-    JSValue v = FR(c);
-
+    JSValue v;
     int t;
 
-    if (likely((uint32_t)JS_VALUE_GET_TAG(v) <= JS_TAG_UNDEFINED)) {
-        if (JS_VALUE_GET_INT(v) != 0)
+    if (likely(JS_TAG_IS_INT_LIKE(js_tag_at(&FR(c))))) {
+        if (js_int_at(&FR(c)) != 0)
             T_BR_NEXT(T_SZ_RT + off);
         T_NEXT(T_SZ_RT);
     }
+    v = FR(c);
     t = regvm_truthy_fast(v);
     if (likely(t >= 0)) {
         if (t)
@@ -41165,15 +41278,15 @@ static uint8_t *REGVM_CC regvm_t_branch_if_not(REGVM_ARGS)
 {
     int c = T_REG(1);
     int32_t off = T_I32(3);
-    JSValue v = FR(c);
-
+    JSValue v;
     int t;
 
-    if (likely((uint32_t)JS_VALUE_GET_TAG(v) <= JS_TAG_UNDEFINED)) {
-        if (JS_VALUE_GET_INT(v) == 0)
+    if (likely(JS_TAG_IS_INT_LIKE(js_tag_at(&FR(c))))) {
+        if (js_int_at(&FR(c)) == 0)
             T_BR_NEXT(T_SZ_RT + off);
         T_NEXT(T_SZ_RT);
     }
+    v = FR(c);
     t = regvm_truthy_fast(v);
     if (likely(t >= 0)) {
         if (!t)
@@ -41187,9 +41300,8 @@ static uint8_t *REGVM_CC regvm_t_branch_null(REGVM_ARGS)
 {
     int c = T_REG(1);
     int32_t off = T_I32(3);
-    JSValue v = FR(c);
 
-    if (JS_VALUE_GET_TAG(v) == JS_TAG_NULL) {
+    if (js_tag_at(&FR(c)) == JS_TAG_NULL) {
         T_BR_NEXT(T_SZ_RT + off);
     }
     T_NEXT(T_SZ_RT);
@@ -41199,9 +41311,8 @@ static uint8_t *REGVM_CC regvm_t_branch_not_null(REGVM_ARGS)
 {
     int c = T_REG(1);
     int32_t off = T_I32(3);
-    JSValue v = FR(c);
 
-    if (JS_VALUE_GET_TAG(v) != JS_TAG_NULL) {
+    if (js_tag_at(&FR(c)) != JS_TAG_NULL) {
         T_BR_NEXT(T_SZ_RT + off);
     }
     T_NEXT(T_SZ_RT);
@@ -41390,7 +41501,7 @@ T_DEF_CMP_BRANCH(branch_cmp_reg_reg_s, T_U8(1), T_REG8(2), T_REG8(3),
         if (JS_TAG_IS_FLOAT64(T_)) \
             D_ = JS_VALUE_GET_FLOAT64(V_); \
         else if (likely((T_) == JS_TAG_INT)) \
-            D_ = (double)JS_VALUE_GET_INT(V_); \
+            D_ = js_i32_to_f64(JS_VALUE_GET_INT(V_)); \
         else \
             __attribute__((musttail)) return GEN_(REGVM_PASS); \
     } while (0)
@@ -41398,11 +41509,11 @@ T_DEF_CMP_BRANCH(branch_cmp_reg_reg_s, T_U8(1), T_REG8(2), T_REG8(3),
 #define T_DEF_CMP_ORD(FORM, NM, OP_, INV_, LAEXPR, RBEXPR, OFFEXPR, SZ_) \
     static uint8_t *REGVM_CC regvm_t_##FORM##_##NM(REGVM_ARGS) \
     { \
+        if (likely(js_tag_at(&FR(LAEXPR)) == JS_TAG_INT && js_tag_at(&FR(RBEXPR)) == JS_TAG_INT)) \
+            T_CMP_GO((js_int_at(&FR(LAEXPR)) OP_ js_int_at(&FR(RBEXPR))) != INV_, OFFEXPR, SZ_); \
         JSValue _a = FR(LAEXPR), _b = FR(RBEXPR); \
         int _ta = JS_VALUE_GET_TAG(_a), _tb = JS_VALUE_GET_TAG(_b); \
         double _da, _db; \
-        if (likely(JS_VALUE_IS_BOTH_INT(_a, _b))) \
-            T_CMP_GO((JS_VALUE_GET_INT(_a) OP_ JS_VALUE_GET_INT(_b)) != INV_, OFFEXPR, SZ_); \
         T_CMP_NUM(_da, _a, _ta, regvm_t_##FORM##_gen); \
         T_CMP_NUM(_db, _b, _tb, regvm_t_##FORM##_gen); \
         T_CMP_GO((_da OP_ _db) != INV_, OFFEXPR, SZ_); \
@@ -41412,11 +41523,11 @@ T_DEF_CMP_BRANCH(branch_cmp_reg_reg_s, T_U8(1), T_REG8(2), T_REG8(3),
 #define T_DEF_CMP_EQ(FORM, NM, WANT_, LAEXPR, RBEXPR, OFFEXPR, SZ_) \
     static uint8_t *REGVM_CC regvm_t_##FORM##_##NM(REGVM_ARGS) \
     { \
+        if (likely(js_tag_at(&FR(LAEXPR)) == JS_TAG_INT && js_tag_at(&FR(RBEXPR)) == JS_TAG_INT)) \
+            T_CMP_GO((js_int_at(&FR(LAEXPR)) == js_int_at(&FR(RBEXPR))) == WANT_, OFFEXPR, SZ_); \
         JSValue _a = FR(LAEXPR), _b = FR(RBEXPR); \
         int _ta = JS_VALUE_GET_TAG(_a), _tb = JS_VALUE_GET_TAG(_b); \
         double _da, _db; \
-        if (likely(JS_VALUE_IS_BOTH_INT(_a, _b))) \
-            T_CMP_GO((JS_VALUE_GET_INT(_a) == JS_VALUE_GET_INT(_b)) == WANT_, OFFEXPR, SZ_); \
         if (_ta == JS_TAG_OBJECT && _tb == JS_TAG_OBJECT) \
             T_CMP_GO((JS_VALUE_GET_PTR(_a) == JS_VALUE_GET_PTR(_b)) == WANT_, OFFEXPR, SZ_); \
         T_CMP_NUM(_da, _a, _ta, regvm_t_##FORM##_gen); \
@@ -41462,10 +41573,24 @@ T_DEF_CMP_BRANCH(branch_cmp_reg_reg_s, T_U8(1), T_REG8(2), T_REG8(3),
 #define T_DEF_CMP_UNDEF(FORM, NM, WANT_, LAEXPR, RBEXPR, OFFEXPR, SZ_) \
     static uint8_t *REGVM_CC regvm_t_##FORM##_##NM(REGVM_ARGS) \
     { \
-        T_CMP_GO((JS_VALUE_GET_TAG(FR(LAEXPR)) == JS_TAG_UNDEFINED) == WANT_, OFFEXPR, SZ_); \
+        T_CMP_GO((js_tag_at(&FR(LAEXPR)) == JS_TAG_UNDEFINED) == WANT_, OFFEXPR, SZ_); \
     }
 _Static_assert(JS_TAG_BOOL < JS_TAG_NULL && JS_TAG_NULL < JS_TAG_UNDEFINED && JS_TAG_UNDEFINED == JS_TAG_BOOL + 2,
                "bool, null and undefined are adjacent tags");
+
+/* `x instanceof C` */
+#define T_DEF_CMP_INSTANCEOF(FORM, NM, WANT_, LAEXPR, RBEXPR, OFFEXPR, SZ_) \
+    static uint8_t *REGVM_CC regvm_t_##FORM##_##NM(REGVM_ARGS) \
+    { \
+        int _io = regvm_instanceof_branch(ctx, FR(LAEXPR), FR(RBEXPR)); \
+        if (likely(_io >= 0)) \
+            T_CMP_GO(_io == WANT_, OFFEXPR, SZ_); \
+        __attribute__((musttail)) return regvm_t_##FORM##_gen(REGVM_PASS); \
+    }
+static no_inline int regvm_instanceof_branch(JSContext *ctx, JSValue a, JSValue b)
+{
+    return regvm_instanceof_fast(ctx, a, b);
+}
 
 #define T_DEF_CMP_FORM(FORM, ...) \
     T_DEF_CMP_ORD(FORM, lt, <, 0, __VA_ARGS__) \
@@ -41481,7 +41606,9 @@ _Static_assert(JS_TAG_BOOL < JS_TAG_NULL && JS_TAG_NULL < JS_TAG_UNDEFINED && JS
     T_DEF_CMP_SEQ(FORM, seq, 1, __VA_ARGS__) \
     T_DEF_CMP_SEQ(FORM, sneq, 0, __VA_ARGS__) \
     T_DEF_CMP_UNDEF(FORM, undef, 1, __VA_ARGS__) \
-    T_DEF_CMP_UNDEF(FORM, nundef, 0, __VA_ARGS__)
+    T_DEF_CMP_UNDEF(FORM, nundef, 0, __VA_ARGS__) \
+    T_DEF_CMP_INSTANCEOF(FORM, inst, 1, __VA_ARGS__) \
+    T_DEF_CMP_INSTANCEOF(FORM, ninst, 0, __VA_ARGS__)
 
 T_DEF_CMP_FORM(branch_cmp_reg_reg, T_REG(2), T_REG(4), T_I32(6), T_SZ_BRRT)
 T_DEF_CMP_FORM(branch_cmp_reg_reg_s, T_REG8(2), T_REG8(3), T_OFF8(4), T_SZ_BRRT_S)
@@ -41496,6 +41623,7 @@ T_DEF_CMP_FORM(branch_cmp_reg_reg_s, T_REG8(2), T_REG8(3), T_OFF8(4), T_SZ_BRRT_
         [REG_BIN_NEQ] = regvm_t_##FORM##_neq, [REG_BIN_NEQ | REG_CMP_INVERT] = regvm_t_##FORM##_eq, \
         [REG_BIN_STRICT_EQ] = regvm_t_##FORM##_seq, [REG_BIN_STRICT_EQ | REG_CMP_INVERT] = regvm_t_##FORM##_sneq, \
         [REG_BIN_STRICT_NEQ] = regvm_t_##FORM##_sneq, [REG_BIN_STRICT_NEQ | REG_CMP_INVERT] = regvm_t_##FORM##_seq, \
+        [REG_BIN_INSTANCEOF] = regvm_t_##FORM##_inst, [REG_BIN_INSTANCEOF | REG_CMP_INVERT] = regvm_t_##FORM##_ninst, \
         [REG_BIN_IS_UNDEF] = regvm_t_##FORM##_undef, [REG_BIN_IS_NOT_UNDEF] = regvm_t_##FORM##_nundef, \
     }
 #if defined(__clang__)
@@ -41548,9 +41676,9 @@ static uint8_t *REGVM_CC regvm_t_branch_cmp_reg_reg_s(REGVM_ARGS)
         _la = (int)((_w >> 8) & 0xff); \
         _rb = (int)((_w >> 16) & 0xff); \
         _off = (int32_t)(int8_t)(_w >> 24); \
-        if (likely((JS_VALUE_GET_TAG(FR(_la)) | JS_VALUE_GET_TAG(FR(_rb))) == 0)) { \
-            _a = JS_VALUE_GET_INT(FR(_la)); \
-            _b = JS_VALUE_GET_INT(FR(_rb)); \
+        if (likely(js_tag_at(&FR(_la)) == JS_TAG_INT && js_tag_at(&FR(_rb)) == JS_TAG_INT)) { \
+            _a = js_int_at(&FR(_la)); \
+            _b = js_int_at(&FR(_rb)); \
             if (CMPEXPR) { T_BR_NEXT(T_SZ_RRT_S + _off); } \
             T_NEXT(T_SZ_RRT_S); \
         } \
@@ -41582,9 +41710,9 @@ static uint8_t *REGVM_CC regvm_t_branch_nlt_s(REGVM_ARGS)
     la = (int)((w >> 8) & 0xff);
     rb = (int)((w >> 16) & 0xff);
     off = (int32_t)(int8_t)(w >> 24);
-    if (likely((JS_VALUE_GET_TAG(FR(la)) | JS_VALUE_GET_TAG(FR(rb))) == 0)) {
-        a = JS_VALUE_GET_INT(FR(la));
-        b = JS_VALUE_GET_INT(FR(rb));
+    if (likely(js_tag_at(&FR(la)) == JS_TAG_INT && js_tag_at(&FR(rb)) == JS_TAG_INT)) {
+        a = js_int_at(&FR(la));
+        b = js_int_at(&FR(rb));
         if (a >= b)
             T_BR_NEXT(T_SZ_RRT_S + off);
         T_NEXT(T_SZ_RRT_S);
@@ -41620,7 +41748,7 @@ T_DEF_CMP_BRANCH_INT(branch_ngte_s, REG_BIN_GTE | REG_CMP_INVERT, _a < _b)
         _off = (int32_t)(int8_t)(_w >> 24); \
         _a = FR(_la); \
         _b = FR(_rb); \
-        if (likely((JS_VALUE_GET_TAG(_a) | JS_VALUE_GET_TAG(_b)) == 0)) \
+        if (likely(JS_VALUE_IS_BOTH_INT(_a, _b))) \
             _e = JS_VALUE_GET_INT(_a) == JS_VALUE_GET_INT(_b); \
         else if (unlikely((_e = regvm_loose_eq_fast(_a, _b)) < 0)) \
             __attribute__((musttail)) return regvm_t_##NAME##_slow(REGVM_PASS); \
@@ -41659,16 +41787,16 @@ static uint8_t *REGVM_CC regvm_t_add_imm_self_branch(REGVM_ARGS)
     int d = T_REG(1);
     int32_t imm = T_OFF8(3);
     int32_t off = T_I32(4);
-    JSValue v = FR(d);
 
-    if (JS_VALUE_GET_TAG(v) == JS_TAG_INT) {
+    if (js_tag_at(&FR(d)) == JS_TAG_INT) {
+        int32_t iv = js_int_at(&FR(d));
         int32_t sum;
 
-        if (likely(!__builtin_add_overflow(JS_VALUE_GET_INT(v), imm, &sum))) {
+        if (likely(!__builtin_add_overflow(iv, imm, &sum))) {
             FR(d) = js_int32(sum);
             T_NEXT(T_SZ_RIT + off);
         }
-        FR(d) = js_float64((double)((int64_t)JS_VALUE_GET_INT(v) + imm));
+        FR(d) = js_float64((double)((int64_t)iv + imm));
         T_NEXT(T_SZ_RIT + off);
     }
     __attribute__((musttail))
@@ -41695,16 +41823,16 @@ static uint8_t *REGVM_CC regvm_t_add_imm_self_branch_s(REGVM_ARGS)
     int d = T_REG8(1);
     int32_t imm = T_OFF8(2);
     int32_t off = T_OFF8(3);
-    JSValue v = FR(d);
 
-    if (JS_VALUE_GET_TAG(v) == JS_TAG_INT) {
+    if (js_tag_at(&FR(d)) == JS_TAG_INT) {
+        int32_t iv = js_int_at(&FR(d));
         int32_t sum;
 
-        if (likely(!__builtin_add_overflow(JS_VALUE_GET_INT(v), imm, &sum))) {
+        if (likely(!__builtin_add_overflow(iv, imm, &sum))) {
             FR(d) = js_int32(sum);
             T_NEXT(T_SZ_RIT_S + off);
         }
-        FR(d) = js_float64((double)((int64_t)JS_VALUE_GET_INT(v) + imm));
+        FR(d) = js_float64((double)((int64_t)iv + imm));
         T_NEXT(T_SZ_RIT_S + off);
     }
     __attribute__((musttail))
@@ -41821,14 +41949,14 @@ static uint8_t *REGVM_CC regvm_t_add_imm_s(REGVM_ARGS)
 {
     int d = T_REG8(1), a = T_REG8(2);
     int32_t imm = T_OFF8(3);
-    JSValue v = FR(a);
 
-    if (JS_VALUE_GET_TAG(v) == JS_TAG_INT) {
+    if (js_tag_at(&FR(a)) == JS_TAG_INT) {
+        int32_t iv = js_int_at(&FR(a));
         int32_t sum;
 
-        if (likely(!__builtin_add_overflow(JS_VALUE_GET_INT(v), imm, &sum)))
+        if (likely(!__builtin_add_overflow(iv, imm, &sum)))
             T_SET_NEXT_P(d, js_int32(sum), T_SZ_RRI_S);
-        T_SET_NEXT_P(d, js_float64((double)((int64_t)JS_VALUE_GET_INT(v) + imm)),
+        T_SET_NEXT_P(d, js_float64((double)((int64_t)iv + imm)),
                      T_SZ_RRI_S);
     }
     __attribute__((musttail)) return regvm_t_add_imm_s_slow(REGVM_PASS);
@@ -41851,10 +41979,10 @@ static uint8_t *REGVM_CC regvm_t_sub_imm_s(REGVM_ARGS)
 {
     int d = T_REG8(1), a = T_REG8(2);
     int32_t imm = T_OFF8(3);
-    JSValue v = FR(a);
 
-    if (JS_VALUE_GET_TAG(v) == JS_TAG_INT) {
-        int64_t sum = (int64_t)JS_VALUE_GET_INT(v) - imm;
+    if (js_tag_at(&FR(a)) == JS_TAG_INT) {
+        int32_t iv = js_int_at(&FR(a));
+        int64_t sum = (int64_t)iv - imm;
 
         if (sum >= INT32_MIN && sum <= INT32_MAX)
             T_SET_NEXT_P(d, js_int32((int32_t)sum), T_SZ_RRI_S);
@@ -41880,14 +42008,14 @@ static uint8_t *REGVM_CC regvm_t_add_imm_self_s(REGVM_ARGS)
 {
     int d = T_REG8(1);
     int32_t imm = T_OFF8(2);
-    JSValue v = FR(d);
 
-    if (JS_VALUE_GET_TAG(v) == JS_TAG_INT) {
+    if (js_tag_at(&FR(d)) == JS_TAG_INT) {
+        int32_t iv = js_int_at(&FR(d));
         int32_t sum;
 
-        if (likely(!__builtin_add_overflow(JS_VALUE_GET_INT(v), imm, &sum)))
+        if (likely(!__builtin_add_overflow(iv, imm, &sum)))
             T_SET_NEXT_P(d, js_int32(sum), T_SZ_RI_S);
-        T_SET_NEXT_P(d, js_float64((double)((int64_t)JS_VALUE_GET_INT(v) + imm)),
+        T_SET_NEXT_P(d, js_float64((double)((int64_t)iv + imm)),
                      T_SZ_RI_S);
     }
     __attribute__((musttail)) return regvm_t_add_imm_self_s_slow(REGVM_PASS);
@@ -41910,10 +42038,10 @@ static uint8_t *REGVM_CC regvm_t_sub_imm_self_s(REGVM_ARGS)
 {
     int d = T_REG8(1);
     int32_t imm = T_OFF8(2);
-    JSValue v = FR(d);
 
-    if (JS_VALUE_GET_TAG(v) == JS_TAG_INT) {
-        int64_t sum = (int64_t)JS_VALUE_GET_INT(v) - imm;
+    if (js_tag_at(&FR(d)) == JS_TAG_INT) {
+        int32_t iv = js_int_at(&FR(d));
+        int64_t sum = (int64_t)iv - imm;
 
         if (sum >= INT32_MIN && sum <= INT32_MAX)
             T_SET_NEXT_P(d, js_int32((int32_t)sum), T_SZ_RI_S);
@@ -51076,7 +51204,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
                 op1 = sp[-1];
                 pc += 4;
-                if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
+                if (JS_TAG_IS_INT_LIKE(JS_VALUE_GET_TAG(op1))) {
                     res = JS_VALUE_GET_INT(op1);
                 } else {
                     res = JS_ToBoolFree(ctx, op1);
@@ -51102,7 +51230,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
                 op1 = sp[-1];
                 pc += 4;
-                if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
+                if (JS_TAG_IS_INT_LIKE(JS_VALUE_GET_TAG(op1))) {
                     res = JS_VALUE_GET_INT(op1);
                 } else {
                     res = JS_ToBoolFree(ctx, op1);
@@ -51122,7 +51250,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
                 op1 = sp[-1];
                 pc += 1;
-                if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
+                if (JS_TAG_IS_INT_LIKE(JS_VALUE_GET_TAG(op1))) {
                     res = JS_VALUE_GET_INT(op1);
                 } else {
                     res = JS_ToBoolFree(ctx, op1);
@@ -51142,7 +51270,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
                 op1 = sp[-1];
                 pc += 1;
-                if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
+                if (JS_TAG_IS_INT_LIKE(JS_VALUE_GET_TAG(op1))) {
                     res = JS_VALUE_GET_INT(op1);
                 } else {
                     res = JS_ToBoolFree(ctx, op1);
@@ -51387,7 +51515,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 JSValue op1;
 
                 op1 = sp[-1];
-                if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
+                if (JS_TAG_IS_INT_LIKE(JS_VALUE_GET_TAG(op1))) {
                     res = JS_VALUE_GET_INT(op1) != 0;
                 } else {
                     res = JS_ToBoolFree(ctx, op1);
@@ -75391,7 +75519,7 @@ static uint32_t js_aot_code_crc(JSFunctionBytecode *b)
 /* The profiler-only remainder: record accumulation and the teardown dump. */
 static uint16_t aot_tag_class(JSValue v)
 {
-    switch (JS_VALUE_GET_TAG(v)) {
+    switch (JS_VALUE_GET_NORM_TAG(v)) {
     case JS_TAG_FLOAT64:       return AOT_TYPE_FLOAT;
     case JS_TAG_INT:           return AOT_TYPE_INT;
     case JS_TAG_BOOL:          return AOT_TYPE_BOOL;
@@ -76869,7 +76997,7 @@ static uint64_t aot_proto_key(JSContext *ctx, JSObject *po, int depth)
         h = aot_pk_mix(h, &fl, 1);
         if ((pr->flags & JS_PROP_TMASK) == JS_PROP_NORMAL && !po->is_exotic) {
             JSValue v = po->prop[k].u.value;
-            switch (JS_VALUE_GET_TAG(v)) {
+            switch (JS_VALUE_GET_NORM_TAG(v)) {
             case JS_TAG_OBJECT: {
                 JSObject *o = JS_VALUE_GET_OBJ(v);
                 if (o->class_id == JS_CLASS_BYTECODE_FUNCTION) {
@@ -79104,7 +79232,7 @@ QJS_AOT_STUB int qjs_aot_slot_fill(JSContext *ctx, JSValue slot, JSValue src, JS
 QJS_AOT_STUB int qjs_aot_add_str(JSContext *ctx, JSValue a, JSValue b, JSValue *out)
 {
     int ta = JS_VALUE_GET_NORM_TAG(a), tb = JS_VALUE_GET_NORM_TAG(b);
-#define AOT_STR_PRIM(t) ((t) == JS_TAG_STRING || (t) == JS_TAG_INT || (t) == JS_TAG_FLOAT64 || (t) == JS_TAG_BOOL || (t) == JS_TAG_NULL || (t) == JS_TAG_UNDEFINED)
+#define AOT_STR_PRIM(t) ((t) == JS_TAG_STRING || (t) == JS_TAG_INT || JS_TAG_IS_FLOAT64(t) || (t) == JS_TAG_BOOL || (t) == JS_TAG_NULL || (t) == JS_TAG_UNDEFINED)
     JSValue sa, sb, r;
     if (!((ta == JS_TAG_STRING || tb == JS_TAG_STRING) && AOT_STR_PRIM(ta) && AOT_STR_PRIM(tb)))
         return 0;
@@ -82469,7 +82597,7 @@ int qjs_aot_new_wrap(JSContext *ctx, JSRegRun *caller_f, JSObject *ctor, JSValue
                     JSValue av = a < argc ? argv[a] : JS_UNDEFINED;
                     int t;
                     /* the branch handlers' own test: int, bool, null and undefined carry their truth in the int */
-                    if ((uint32_t)JS_VALUE_GET_TAG(av) <= JS_TAG_UNDEFINED)
+                    if (JS_TAG_IS_INT_LIKE(JS_VALUE_GET_TAG(av)))
                         t = JS_VALUE_GET_INT(av) != 0;
                     else if (unlikely((t = regvm_truthy_fast(av)) < 0))
                         goto general;
@@ -83169,8 +83297,8 @@ int qjs_aot_binary_pure(JSContext *ctx, int sub, JSValue a, JSValue b, JSValue *
         return 1;
     /* numbers and the primitives that convert without running code */
     if (sub != REG_BIN_INSTANCEOF && sub != REG_BIN_IN && sub != REG_BIN_PRIVATE_IN &&
-        ((uint32_t)ta <= JS_TAG_UNDEFINED || ta == JS_TAG_FLOAT64)) {
-        if ((uint32_t)tb <= JS_TAG_UNDEFINED || tb == JS_TAG_FLOAT64)
+        (JS_TAG_IS_INT_LIKE(ta) || JS_TAG_IS_FLOAT64(ta))) {
+        if (JS_TAG_IS_INT_LIKE(tb) || JS_TAG_IS_FLOAT64(tb))
             return js_regvm_binary(ctx, sub, a, b, out) ? -1 : 1;
     }
     if (sub == REG_BIN_ADD)
@@ -101837,7 +101965,12 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
         b->closure_var = (void *)((uint8_t*)b + layout.closure_var_offset);
     }
     if (b->cpool_count != 0) {
+        int k;
+
         b->cpool = (void *)((uint8_t*)b + layout.cpool_offset);
+        /* the collector can walk the pool before every entry is read */
+        for(k = 0; k < b->cpool_count; k++)
+            b->cpool[k] = JS_UNDEFINED;
     }
 #if QJS_REGVM
     if (b->regvm_compiled) {
@@ -107020,6 +107153,36 @@ static JSValue js_array_fill(JSContext *ctx, JSValueConst this_val,
     return JS_EXCEPTION;
 }
 
+/* The first index from `n` whose element is strictly equal to `key`, or `count`. An object, a boolean, null and undefined equal themselves
+   only; an int equals the same int and the same number as a double; anything else is compared by js_strict_eq2. `mode` tells a hole and NaN
+   apart from JS_EQ_STRICT as there. */
+static int64_t js_fast_values_find(JSContext *ctx, const JSValue *arr, int64_t n, int64_t count, JSValueConst key, JSStrictEqModeEnum mode)
+{
+    int tag = JS_VALUE_GET_TAG(key);
+
+    if (tag == JS_TAG_OBJECT) {
+        void *p = JS_VALUE_GET_PTR(key);
+
+        for (; n < count; n++)
+            if (js_tag_at(&arr[n]) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(arr[n]) == p)
+                break;
+    } else if (tag == JS_TAG_INT) {
+        int32_t i = JS_VALUE_GET_INT(key);
+
+        for (; n < count; n++) {
+            int t = js_tag_at(&arr[n]);
+
+            if (t == JS_TAG_INT ? js_int_at(&arr[n]) == i : JS_TAG_IS_FLOAT64(t) && js_f64_at(&arr[n]) == i)
+                break;
+        }
+    } else {
+        for (; n < count; n++)
+            if (js_strict_eq2(ctx, key, arr[n], mode))
+                break;
+    }
+    return n;
+}
+
 static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val,
                                  int argc, JSValueConst *argv)
 {
@@ -107049,11 +107212,10 @@ static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val,
         }
 #endif
         if (js_get_fast_array(ctx, obj, &arrp, &count)) {
-            for (; n < count; n++) {
-                if (js_strict_eq2_fast(ctx, argv[0], arrp[n],
-                                  JS_EQ_SAME_VALUE_ZERO)) {
+            if (n < count) {
+                n = js_fast_values_find(ctx, arrp, n, count, argv[0], JS_EQ_SAME_VALUE_ZERO);
+                if (n < count)
                     goto done;
-                }
             }
         }
         for (; n < len; n++) {
@@ -107109,10 +107271,10 @@ static JSValue js_array_indexOf(JSContext *ctx, JSValueConst this_val,
         }
 #endif
         if (js_get_fast_array(ctx, obj, &arrp, &count)) {
-            for (; n < count; n++) {
-                if (js_strict_eq2_fast(ctx, argv[0], arrp[n], JS_EQ_STRICT)) {
+            if (n < count) {
+                n = js_fast_values_find(ctx, arrp, n, count, argv[0], JS_EQ_STRICT);
+                if (n < count)
                     goto done;
-                }
             }
         }
         for (; n < len; n++) {
@@ -108245,7 +108407,7 @@ static int js_array_sort_numeric(JSContext *ctx, JSValueConst obj, int64_t len,
     for (i = 0; i < count; i++) {
         if (JS_VALUE_GET_TAG(arrp[i]) == JS_TAG_INT)
             continue;
-        if (JS_VALUE_GET_TAG(arrp[i]) != JS_TAG_FLOAT64)
+        if (!JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(arrp[i])))
             return 0;
         if (isnan(JS_VALUE_GET_FLOAT64(arrp[i])))
             return 0;
@@ -132951,7 +133113,7 @@ int qjs_aot_slot_atom_hit(JSValue recv, uint32_t slot, JSAtom atom, JSValue *out
         return 0;
     v = p->prop[slot].u.value;
 #if !QJS_DRC
-    if (JS_VALUE_GET_TAG(v) < 0)
+    if (JS_VALUE_HAS_REF_COUNT(v))
         return 0;
 #endif
     *out = v;
