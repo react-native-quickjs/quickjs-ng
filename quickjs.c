@@ -69541,6 +69541,29 @@ static inline bool scope_walk_skippable(JSFunctionDef *fd, JSAtom var_name)
     return fd->vars_htab != NULL && !fd->has_with_var && find_var_htab(fd, var_name) < 0;
 }
 
+/* A store to a constant. Before the initialization it is a ReferenceError, which the read gives. */
+static void emit_const_store(JSContext *ctx, DynBuf *bc, JSAtom var_name, int check_op, int idx)
+{
+    if (check_op) {
+        dbuf_putc(bc, check_op);
+        dbuf_put_u16(bc, idx);
+        dbuf_putc(bc, OP_drop);
+    }
+    dbuf_putc(bc, OP_throw_error);
+    dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+    dbuf_putc(bc, JS_THROW_VAR_RO);
+}
+
+/* Whether the closure variable is an import, which is initialized from the start: a store to it is always a TypeError. */
+static bool is_import_closure_var(JSFunctionDef *fd, int idx)
+{
+    while (fd->closure_var[idx].closure_type == JS_CLOSURE_REF && fd->parent) {
+        idx = fd->closure_var[idx].var_idx;
+        fd = fd->parent;
+    }
+    return fd->closure_var[idx].closure_type == JS_CLOSURE_MODULE_IMPORT;
+}
+
 static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                              JSAtom var_name, int scope_level, int op,
                              DynBuf *bc, uint8_t *bc_buf,
@@ -69570,9 +69593,7 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
         idx = -1;
         if (f >= 0) {
             if ((op == OP_scope_put_var || op == OP_scope_make_ref) && s->vars[f].is_const) {
-                dbuf_putc(bc, OP_throw_error);
-                dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
-                dbuf_putc(bc, JS_THROW_VAR_RO);
+                emit_const_store(ctx, bc, var_name, s->vars[f].is_lexical ? OP_get_loc_check : 0, f);
                 goto done;
             }
             var_idx = f;
@@ -69585,9 +69606,7 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
         if (vd->var_name == var_name) {
             if (op == OP_scope_put_var || op == OP_scope_make_ref) {
                 if (vd->is_const) {
-                    dbuf_putc(bc, OP_throw_error);
-                    dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
-                    dbuf_putc(bc, JS_THROW_VAR_RO);
+                    emit_const_store(ctx, bc, var_name, vd->is_lexical ? OP_get_loc_check : 0, idx);
                     goto done;
                 }
             }
@@ -69628,9 +69647,7 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
             s->vars[var_idx].is_const) {
             /* only happens when assigning a function expression name
                in strict mode */
-            dbuf_putc(bc, OP_throw_error);
-            dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
-            dbuf_putc(bc, JS_THROW_VAR_RO);
+            emit_const_store(ctx, bc, var_name, s->vars[var_idx].is_lexical ? OP_get_loc_check : 0, var_idx);
             goto done;
         }
         /* OP_scope_put_var_init is only used to initialize a
@@ -69752,10 +69769,8 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
             idx = -1;
             if (f >= 0) {
                 vd = &fd->vars[f];
-                if ((op == OP_scope_put_var || op == OP_scope_make_ref) && vd->is_const) {
-                    dbuf_putc(bc, OP_throw_error);
-                    dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
-                    dbuf_putc(bc, JS_THROW_VAR_RO);
+                if ((op == OP_scope_put_var || op == OP_scope_make_ref) && vd->is_const && !vd->is_lexical) {
+                    emit_const_store(ctx, bc, var_name, 0, 0);
                     goto done;
                 }
                 var_idx = f;
@@ -69767,10 +69782,8 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
             vd = &fd->vars[idx];
             if (vd->var_name == var_name) {
                 if (op == OP_scope_put_var || op == OP_scope_make_ref) {
-                    if (vd->is_const) {
-                        dbuf_putc(bc, OP_throw_error);
-                        dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
-                        dbuf_putc(bc, JS_THROW_VAR_RO);
+                    if (vd->is_const && !vd->is_lexical) {
+                        emit_const_store(ctx, bc, var_name, 0, 0);
                         goto done;
                     }
                 }
@@ -69898,9 +69911,7 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
         has_idx:
             if ((op == OP_scope_put_var || op == OP_scope_make_ref) &&
                 s->closure_var[idx].is_const) {
-                dbuf_putc(bc, OP_throw_error);
-                dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
-                dbuf_putc(bc, JS_THROW_VAR_RO);
+                emit_const_store(ctx, bc, var_name, s->closure_var[idx].is_lexical && !is_import_closure_var(s, idx) ? OP_get_var_ref_check : 0, idx);
                 goto done;
             }
             switch (op) {
