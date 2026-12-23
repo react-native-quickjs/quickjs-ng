@@ -1006,6 +1006,11 @@ struct JSRuntime {
     struct JSAotFacts *aot_facts;
     /* The bundle tag of the unit this runtime is bound to (0: none). */
     uint64_t aot_unit_tag;
+#if QJS_REGVM
+    /* scratch memory of the register lowering (lower_malloc): the newest block and the end of what is used of it */
+    struct JSLowerBlock *lower_block;
+    uint8_t *lower_ptr;
+#endif
 
 #if QJS_AOT_PROFILE
     /* Nonzero when QJS_AOT_PROFILE_OUT named a file or the embedder called
@@ -5977,6 +5982,10 @@ static void js_aot_spread_free_all(JSRuntime *rt);
 
 void JS_FreeRuntime(JSRuntime *rt)
 {
+#if QJS_REGVM
+    js_free_rt(rt, rt->lower_block);
+    rt->lower_block = NULL;
+#endif
     while (rt->aot_sw_tabs != NULL) {
         struct QJSAotSwitchTab *t = rt->aot_sw_tabs;
         rt->aot_sw_tabs = t->next;
@@ -74986,6 +74995,153 @@ static int regvm_ctl_delta_rop(uint16_t rop)
     }
 }
 
+/* Scratch memory of the register lowering. Its passes allocate many short-lived arrays, so they come from a block that is taken back as a
+   whole when the function is done (lower_scratch_reset). Freeing the newest allocation gives it back at once; any other waits for that.
+   A large array is allocated with js_malloc, and freed when it is not needed any more: together those can take hundreds of megabytes.
+   What outlives the lowering (the code, the fill list, the position table) is allocated with js_malloc. A sanitizer build uses js_malloc
+   for all of it, so that it checks every array. */
+#if defined(__SANITIZE_ADDRESS__)
+#define LOWER_SCRATCH 0
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define LOWER_SCRATCH 0
+#endif
+#endif
+#ifndef LOWER_SCRATCH
+#define LOWER_SCRATCH 1
+#endif
+#if LOWER_SCRATCH
+/* the first block stays for the next function */
+#define LOWER_SCRATCH_SIZE (32 * 1024)
+#define LOWER_LARGE        (8 * 1024)
+
+struct JSLowerBlock {
+    struct JSLowerBlock *prev;
+    uint8_t *end;
+    uint64_t data[];
+};
+
+static __attribute__((noinline)) bool lower_scratch_grow(JSContext *ctx)
+{
+    JSRuntime *rt = ctx->rt;
+    struct JSLowerBlock *b = js_malloc(ctx, LOWER_SCRATCH_SIZE);
+
+    if (!b)
+        return false;
+    b->prev = rt->lower_block;
+    b->end = (uint8_t *)b + LOWER_SCRATCH_SIZE;
+    rt->lower_block = b;
+    rt->lower_ptr = (uint8_t *)b->data;
+    return true;
+}
+
+/* The size of an allocation stands in front of it, a multiple of 8, plus 1 when it came from js_malloc, 16 bytes before. */
+#define LOWER_SIZE(p) (((size_t *)(p))[-1])
+
+static __attribute__((noinline)) void *lower_malloc_large(JSContext *ctx, size_t size)
+{
+    uint8_t *p = js_malloc(ctx, size + 16);
+
+    if (!p)
+        return NULL;
+    p += 16;
+    LOWER_SIZE(p) = size | 1;
+    return p;
+}
+
+static inline void *lower_malloc(JSContext *ctx, size_t size)
+{
+    JSRuntime *rt = ctx->rt;
+    uint8_t *p;
+
+    size = (size + 7) & ~(size_t)7;
+    if (unlikely(size > LOWER_LARGE))
+        return lower_malloc_large(ctx, size);
+    if (unlikely(rt->lower_block == NULL || (size_t)(rt->lower_block->end - rt->lower_ptr) < size + 8)) {
+        if (!lower_scratch_grow(ctx))
+            return NULL;
+    }
+    p = rt->lower_ptr + 8;
+    LOWER_SIZE(p) = size;
+    rt->lower_ptr = p + size;
+    return p;
+}
+
+static inline void *lower_mallocz(JSContext *ctx, size_t size)
+{
+    void *p = lower_malloc(ctx, size);
+
+    return p ? memset(p, 0, size) : NULL;
+}
+
+static inline void lower_free(JSContext *ctx, void *p)
+{
+    if (!p)
+        return;
+    if (unlikely(LOWER_SIZE(p) & 1)) {
+        js_free(ctx, (uint8_t *)p - 16);
+        return;
+    }
+#ifdef QJS_LOWER_CHECK
+    {
+        /* memory of js_malloc must not come here */
+        struct JSLowerBlock *b = ctx->rt->lower_block;
+        while (b && !((uint8_t *)p > (uint8_t *)b && (uint8_t *)p < b->end))
+            b = b->prev;
+        if (!b)
+            abort();
+    }
+#endif
+    if ((uint8_t *)p + LOWER_SIZE(p) == ctx->rt->lower_ptr)
+        ctx->rt->lower_ptr = (uint8_t *)p - 8;
+}
+
+static void *lower_realloc(JSContext *ctx, void *p, size_t size)
+{
+    size_t old;
+    void *q;
+
+    if (!p)
+        return lower_malloc(ctx, size);
+    old = LOWER_SIZE(p) & ~(size_t)1;
+    if (size <= old)
+        return p;
+    size = (size + 7) & ~(size_t)7;
+    if (LOWER_SIZE(p) & 1) {
+        q = js_realloc(ctx, (uint8_t *)p - 16, size + 16);
+        if (!q)
+            return NULL;
+        q = (uint8_t *)q + 16;
+        LOWER_SIZE(q) = size | 1;
+        return q;
+    }
+    q = lower_malloc(ctx, size);
+    if (q) {
+        memcpy(q, p, old);
+        lower_free(ctx, p);
+    }
+    return q;
+}
+
+static void lower_scratch_reset(JSRuntime *rt)
+{
+    struct JSLowerBlock *b = rt->lower_block, *prev;
+
+    if (!b)
+        return;
+    for (; (prev = b->prev) != NULL; b = prev)
+        js_free_rt(rt, b);
+    rt->lower_block = b;
+    rt->lower_ptr = (uint8_t *)b->data;
+}
+#else
+#define lower_malloc js_malloc
+#define lower_mallocz js_mallocz
+#define lower_realloc js_realloc
+#define lower_free js_free
+#define lower_scratch_reset(rt) ((void)0)
+#endif
+
 /* Size the frame's control stack from the emitted IR: the largest net depth
    over any path, by a block dataflow so a diamond cannot double-count and a
    loop cannot accumulate. `blk_of_insn[i]` comes from `src_pc`, since fusion
@@ -75007,9 +75163,9 @@ static int regvm_ctl_bound(JSContext *ctx, const JSRegIR *ir, const uint8_t *bc,
         *ctl_out = 0;
         return 0;
     }
-    din = js_malloc(ctx, (size_t)(n_blocks > 0 ? n_blocks : 1) * sizeof(int));
-    dout = js_malloc(ctx, (size_t)(n_blocks > 0 ? n_blocks : 1) * sizeof(int));
-    ddelta = js_malloc(ctx, (size_t)(bc_len + 1) * sizeof(int));
+    din = lower_malloc(ctx, (size_t)(n_blocks > 0 ? n_blocks : 1) * sizeof(int));
+    dout = lower_malloc(ctx, (size_t)(n_blocks > 0 ? n_blocks : 1) * sizeof(int));
+    ddelta = lower_malloc(ctx, (size_t)(bc_len + 1) * sizeof(int));
     if (!din || !dout || !ddelta)
         goto out;
     /* Per-bytecode-pc control effect, summed over the IR instructions sharing a
@@ -75075,9 +75231,9 @@ static int regvm_ctl_bound(JSContext *ctx, const JSRegIR *ir, const uint8_t *bc,
     *ctl_out = maxctl;
     rc = 0;
  out:
-    js_free(ctx, din);
-    js_free(ctx, dout);
-    js_free(ctx, ddelta);
+    lower_free(ctx, din);
+    lower_free(ctx, dout);
+    lower_free(ctx, ddelta);
     return rc;
 }
 
@@ -86825,8 +86981,8 @@ static int regvm_ir_add(JSContext *ctx, JSRegIR *ir, int rop, int src_pc,
     if (ir->n_insns >= ir->cap) {
         int ncap = ir->cap ? ir->cap * 2 : 128;
         JSRegInsn *ni = ir->insns
-            ? js_realloc(ctx, ir->insns, (size_t)ncap * sizeof(*ni))
-            : js_malloc(ctx, (size_t)ncap * sizeof(*ni));
+            ? lower_realloc(ctx, ir->insns, (size_t)ncap * sizeof(*ni))
+            : lower_malloc(ctx, (size_t)ncap * sizeof(*ni));
         if (!ni)
             return -1;
         ir->insns = ni;
@@ -88221,9 +88377,9 @@ static void regvm_fuse_self_branch(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
             break;
     if (i + 1 >= n)
         return;
-    drop = js_mallocz(ctx, (size_t)n);
-    remap = js_malloc(ctx, (size_t)n * sizeof(int));
-    first = js_malloc(ctx, (size_t)(n + 1) * sizeof(int));
+    drop = lower_mallocz(ctx, (size_t)n);
+    remap = lower_malloc(ctx, (size_t)n * sizeof(int));
+    first = lower_malloc(ctx, (size_t)(n + 1) * sizeof(int));
     if (!drop || !remap || !first)
         goto done;
 
@@ -88269,9 +88425,9 @@ static void regvm_fuse_self_branch(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
         pc_to_insn[i] = first[old];
     }
  done:
-    js_free(ctx, drop);
-    js_free(ctx, remap);
-    js_free(ctx, first);
+    lower_free(ctx, drop);
+    lower_free(ctx, remap);
+    lower_free(ctx, first);
 }
 
 /* The back edge of a counted loop targets the constant load of its bound,
@@ -88286,8 +88442,8 @@ static void regvm_hoist_loop_const(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
 
     if (n < 3 || n_values <= 0 || !ireg || !regvm_ir_has_back_branch(ir, n_pcs))
         return;
-    defs = js_malloc(ctx, (size_t)n_values * sizeof(int));
-    insn_pc = js_malloc(ctx, (size_t)n * sizeof(int));
+    defs = lower_malloc(ctx, (size_t)n_values * sizeof(int));
+    insn_pc = lower_malloc(ctx, (size_t)n * sizeof(int));
     if (!defs || !insn_pc)
         goto done;
     /* defs[pr] is the last instruction writing physical register pr. The load
@@ -88351,8 +88507,8 @@ static void regvm_hoist_loop_const(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
         br->ops[0] = insn_pc[nxt];
     }
  done:
-    js_free(ctx, defs);
-    js_free(ctx, insn_pc);
+    lower_free(ctx, defs);
+    lower_free(ctx, insn_pc);
 }
 
 /* Loop rotation: a test-at-top loop runs the test and an unconditional back
@@ -88370,8 +88526,8 @@ static void regvm_rotate_loop_test(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
 
     if (n < 3 || n_values <= 0 || !regvm_ir_has_back_branch(ir, n_pcs))
         return;
-    insn_pc = js_malloc(ctx, (size_t)n * sizeof(int));
-    is_target = js_mallocz(ctx, (size_t)n * sizeof(int));
+    insn_pc = lower_malloc(ctx, (size_t)n * sizeof(int));
+    is_target = lower_mallocz(ctx, (size_t)n * sizeof(int));
     if (!insn_pc || !is_target)
         goto done;
     for (i = 0; i < n; i++)
@@ -88437,8 +88593,8 @@ static void regvm_rotate_loop_test(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
         br->ops[3] = insn_pc[nxt];
     }
  done:
-    js_free(ctx, insn_pc);
-    js_free(ctx, is_target);
+    lower_free(ctx, insn_pc);
+    lower_free(ctx, is_target);
 }
 
 /* The counted loop's increment and latch test in one dispatch: the rotation
@@ -88460,10 +88616,10 @@ static void regvm_fuse_inc_branch(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
             break;
     if (i + 1 >= n)
         return;
-    drop = js_mallocz(ctx, (size_t)n);
-    remap = js_malloc(ctx, (size_t)n * sizeof(int));
-    first = js_malloc(ctx, (size_t)(n + 1) * sizeof(int));
-    is_target = js_mallocz(ctx, (size_t)n * sizeof(int));
+    drop = lower_mallocz(ctx, (size_t)n);
+    remap = lower_malloc(ctx, (size_t)n * sizeof(int));
+    first = lower_malloc(ctx, (size_t)(n + 1) * sizeof(int));
+    is_target = lower_mallocz(ctx, (size_t)n * sizeof(int));
     if (!drop || !remap || !first || !is_target)
         goto done;
     for (i = 0; i < n; i++) {
@@ -88526,10 +88682,10 @@ static void regvm_fuse_inc_branch(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
         pc_to_insn[i] = first[old];
     }
  done:
-    js_free(ctx, drop);
-    js_free(ctx, remap);
-    js_free(ctx, first);
-    js_free(ctx, is_target);
+    lower_free(ctx, drop);
+    lower_free(ctx, remap);
+    lower_free(ctx, first);
+    lower_free(ctx, is_target);
 }
 
 /* Register operands are byte offsets: one wire byte reaches register 15, two
@@ -88590,7 +88746,7 @@ static int regvm_encode_and_verify(JSContext *ctx, JSRegIR *ir, int wide,
         goto done;
     }
 
-    insn_pc = js_malloc(ctx, (ir->n_insns > 0 ? ir->n_insns : 1) * sizeof(int));
+    insn_pc = lower_malloc(ctx, (ir->n_insns > 0 ? ir->n_insns : 1) * sizeof(int));
     if (!insn_pc)
         goto done;
     /* Encoding selection: start narrow where operands fit, lay out, and widen
@@ -88749,8 +88905,8 @@ static int regvm_encode_and_verify(JSContext *ctx, JSRegIR *ir, int wide,
     }
 #endif
     code = js_malloc(ctx, (code_len > 0 ? code_len : 1));
-    is_start = js_malloc(ctx, (code_len > 0 ? code_len : 1));
-    targets = js_malloc(ctx, (ir->n_insns > 0 ? ir->n_insns : 1) * sizeof(int));
+    is_start = lower_malloc(ctx, (code_len > 0 ? code_len : 1));
+    targets = lower_malloc(ctx, (ir->n_insns > 0 ? ir->n_insns : 1) * sizeof(int));
     if (!code || !is_start || !targets)
         goto done;
     memset(is_start, 0, (size_t)(code_len > 0 ? code_len : 1));
@@ -89062,9 +89218,9 @@ static int regvm_encode_and_verify(JSContext *ctx, JSRegIR *ir, int wide,
     rc = 0;
  done:
     js_free(ctx, code);
-    js_free(ctx, insn_pc);
-    js_free(ctx, targets);
-    js_free(ctx, is_start);
+    lower_free(ctx, insn_pc);
+    lower_free(ctx, targets);
+    lower_free(ctx, is_start);
     return rc;
 }
 
@@ -89110,13 +89266,13 @@ static int regvm_emit_edge_moves(JSContext *ctx, JSRegIR *ir, const int *ireg,
         }
     }
     ir->next_origin = saved_origin;
-    done = js_mallocz(ctx, (size_t)n);
-    dl = js_malloc(ctx, (size_t)n * sizeof(int));
-    sl = js_malloc(ctx, (size_t)n * sizeof(int));
+    done = lower_mallocz(ctx, (size_t)n);
+    dl = lower_malloc(ctx, (size_t)n * sizeof(int));
+    sl = lower_malloc(ctx, (size_t)n * sizeof(int));
     if (!done || !dl || !sl) {
-        js_free(ctx, done);
-        js_free(ctx, dl);
-        js_free(ctx, sl);
+        lower_free(ctx, done);
+        lower_free(ctx, dl);
+        lower_free(ctx, sl);
         return -1;
     }
     memcpy(dl, ev_dst + lo, (size_t)n * sizeof(int));
@@ -89143,9 +89299,9 @@ static int regvm_emit_edge_moves(JSContext *ctx, JSRegIR *ir, const int *ireg,
             /* Every remaining destination is still a source: a cycle. Save one
                source in the temporary; the temporary's own move goes last. */
             if (cycle_reg < 0) {
-                js_free(ctx, done);
-                js_free(ctx, dl);
-                js_free(ctx, sl);
+                lower_free(ctx, done);
+                lower_free(ctx, dl);
+                lower_free(ctx, sl);
                 return -1;              /* no temporary reserved */
             }
             for (i = 0; i < n; i++)
@@ -89157,9 +89313,9 @@ static int regvm_emit_edge_moves(JSContext *ctx, JSRegIR *ir, const int *ireg,
             mv[1] = sl[pick];
             ir->next_origin = REGVM_ORIG_CYCLE;
             if (regvm_ir_add(ctx, ir, ROP_move, src_pc, mv, 2)) {
-                js_free(ctx, done);
-                js_free(ctx, dl);
-                js_free(ctx, sl);
+                lower_free(ctx, done);
+                lower_free(ctx, dl);
+                lower_free(ctx, sl);
                 ir->next_origin = saved_origin;
                 return -1;
             }
@@ -89173,16 +89329,16 @@ static int regvm_emit_edge_moves(JSContext *ctx, JSRegIR *ir, const int *ireg,
         mv[1] = sl[pick];
         ir->next_origin = REGVM_ORIG_PHI;
         if (regvm_ir_add(ctx, ir, ROP_move, src_pc, mv, 2)) {
-            js_free(ctx, done);
-            js_free(ctx, dl);
-            js_free(ctx, sl);
+            lower_free(ctx, done);
+            lower_free(ctx, dl);
+            lower_free(ctx, sl);
             ir->next_origin = saved_origin;
             return -1;
         }
     }
-    js_free(ctx, done);
-    js_free(ctx, dl);
-    js_free(ctx, sl);
+    lower_free(ctx, done);
+    lower_free(ctx, dl);
+    lower_free(ctx, sl);
     ir->next_origin = saved_origin;
     return 0;
 }
@@ -89293,11 +89449,11 @@ static void regvm_transfer_dead_sources(JSContext *ctx, JSRegIR *ir,
 
     if (n <= 0 || n_values <= 0)
         return;
-    nref = js_malloc(ctx, (size_t)n_values);
-    lastu = js_malloc(ctx, (size_t)n_values * sizeof(int));
+    nref = lower_malloc(ctx, (size_t)n_values);
+    lastu = lower_malloc(ctx, (size_t)n_values * sizeof(int));
     if (!nref || !lastu) {
-        js_free(ctx, nref);
-        js_free(ctx, lastu);
+        lower_free(ctx, nref);
+        lower_free(ctx, lastu);
         return;
     }
     regvm_count_uses(ir, n_values, phi_uses, nref, 4);
@@ -89367,8 +89523,8 @@ static void regvm_transfer_dead_sources(JSContext *ctx, JSRegIR *ir,
         if (v >= 0 && v < n_values && nref[v] == 2 && i == lastu[v])
             in->rop = (uint16_t)to;
     }
-    js_free(ctx, nref);
-    js_free(ctx, lastu);
+    lower_free(ctx, nref);
+    lower_free(ctx, lastu);
 }
 
 static int regvm_fold_slot(const JSFunctionDef *fd, const JSRegIR *ir,
@@ -89434,13 +89590,13 @@ static void regvm_fold_frame_reads(JSContext *ctx, JSRegIR *ir,
     for (i = 0; i < n; i++)
         if (ir->insns[i].rop == ROP_debug)
             return;
-    nref = js_malloc(ctx, (size_t)n_values);
-    seen = js_mallocz(ctx, (size_t)n_values);
-    ri = js_malloc(ctx, (size_t)n_values * 2 * sizeof(int));
-    rp = js_malloc(ctx, (size_t)n_values * 2 * sizeof(int));
-    drop = js_mallocz(ctx, (size_t)n);
-    remap = js_malloc(ctx, (size_t)n * sizeof(int));
-    first = js_malloc(ctx, (size_t)(n + 1) * sizeof(int));
+    nref = lower_malloc(ctx, (size_t)n_values);
+    seen = lower_mallocz(ctx, (size_t)n_values);
+    ri = lower_malloc(ctx, (size_t)n_values * 2 * sizeof(int));
+    rp = lower_malloc(ctx, (size_t)n_values * 2 * sizeof(int));
+    drop = lower_mallocz(ctx, (size_t)n);
+    remap = lower_malloc(ctx, (size_t)n * sizeof(int));
+    first = lower_malloc(ctx, (size_t)(n + 1) * sizeof(int));
     if (!nref || !seen || !ri || !rp || !drop || !remap || !first)
         goto done;
 
@@ -89515,13 +89671,13 @@ static void regvm_fold_frame_reads(JSContext *ctx, JSRegIR *ir,
         pc_to_insn[i] = first[old];
     }
  done:
-    js_free(ctx, nref);
-    js_free(ctx, seen);
-    js_free(ctx, ri);
-    js_free(ctx, rp);
-    js_free(ctx, drop);
-    js_free(ctx, remap);
-    js_free(ctx, first);
+    lower_free(ctx, nref);
+    lower_free(ctx, seen);
+    lower_free(ctx, ri);
+    lower_free(ctx, rp);
+    lower_free(ctx, drop);
+    lower_free(ctx, remap);
+    lower_free(ctx, first);
 }
 
 /*
@@ -89553,11 +89709,11 @@ static void regvm_elide_dead_stores(JSContext *ctx, JSRegIR *ir,
     if (fd->has_eval_call || fd->var_object_idx >= 0 ||
         fd->arg_var_object_idx >= 0)
         return;
-    nref = js_malloc(ctx, (size_t)n_values);
-    read_named = js_mallocz(ctx, (size_t)nslots);
-    drop = js_mallocz(ctx, (size_t)n);
-    remap = js_malloc(ctx, (size_t)n * sizeof(int));
-    first = js_malloc(ctx, (size_t)(n + 1) * sizeof(int));
+    nref = lower_malloc(ctx, (size_t)n_values);
+    read_named = lower_mallocz(ctx, (size_t)nslots);
+    drop = lower_mallocz(ctx, (size_t)n);
+    remap = lower_malloc(ctx, (size_t)n * sizeof(int));
+    first = lower_malloc(ctx, (size_t)(n + 1) * sizeof(int));
     if (!nref || !read_named || !drop || !remap || !first)
         goto done;
 
@@ -89612,11 +89768,11 @@ static void regvm_elide_dead_stores(JSContext *ctx, JSRegIR *ir,
         pc_to_insn[i] = first[old];
     }
  done:
-    js_free(ctx, nref);
-    js_free(ctx, read_named);
-    js_free(ctx, drop);
-    js_free(ctx, remap);
-    js_free(ctx, first);
+    lower_free(ctx, nref);
+    lower_free(ctx, read_named);
+    lower_free(ctx, drop);
+    lower_free(ctx, remap);
+    lower_free(ctx, first);
 }
 
 /*
@@ -89648,10 +89804,10 @@ static void regvm_fuse_local_rmw(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
 
     if (n < 3 || n_values <= 0 || !regvm_ir_has_rop(ir, ROP_put_local, -1, -1))
         return;
-    nref = js_malloc(ctx, (size_t)n_values);
-    drop = js_mallocz(ctx, (size_t)n);
-    remap = js_malloc(ctx, (size_t)n * sizeof(int));
-    first = js_malloc(ctx, (size_t)(n + 1) * sizeof(int));
+    nref = lower_malloc(ctx, (size_t)n_values);
+    drop = lower_mallocz(ctx, (size_t)n);
+    remap = lower_malloc(ctx, (size_t)n * sizeof(int));
+    first = lower_malloc(ctx, (size_t)(n + 1) * sizeof(int));
     if (!nref || !drop || !remap || !first)
         goto done;
 
@@ -89753,10 +89909,10 @@ static void regvm_fuse_local_rmw(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
         pc_to_insn[i] = first[old];
     }
  done:
-    js_free(ctx, nref);
-    js_free(ctx, drop);
-    js_free(ctx, remap);
-    js_free(ctx, first);
+    lower_free(ctx, nref);
+    lower_free(ctx, drop);
+    lower_free(ctx, remap);
+    lower_free(ctx, first);
 }
 
 /*
@@ -89781,10 +89937,10 @@ static void regvm_fuse_branches(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
     if (n < 2 || n_values <= 0 ||
         !regvm_ir_has_rop(ir, ROP_branch_if, ROP_branch_if_not, ROP_local_rmw_imm))
         return;
-    nref = js_malloc(ctx, (size_t)n_values);
-    drop = js_mallocz(ctx, (size_t)n);
-    remap = js_malloc(ctx, (size_t)n * sizeof(int));
-    first = js_malloc(ctx, (size_t)(n + 1) * sizeof(int));
+    nref = lower_malloc(ctx, (size_t)n_values);
+    drop = lower_mallocz(ctx, (size_t)n);
+    remap = lower_malloc(ctx, (size_t)n * sizeof(int));
+    first = lower_malloc(ctx, (size_t)(n + 1) * sizeof(int));
     if (!nref || !drop || !remap || !first)
         goto done;
 
@@ -89933,10 +90089,10 @@ static void regvm_fuse_branches(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
         pc_to_insn[i] = first[old];
     }
  done:
-    js_free(ctx, nref);
-    js_free(ctx, drop);
-    js_free(ctx, remap);
-    js_free(ctx, first);
+    lower_free(ctx, nref);
+    lower_free(ctx, drop);
+    lower_free(ctx, remap);
+    lower_free(ctx, first);
 }
 
 /*
@@ -89960,10 +90116,10 @@ static void regvm_fuse_const_operand(JSContext *ctx, JSRegIR *ir,
         !(regvm_ir_has_pair(ir, ROP_load_i8, ROP_load_i32, ROP_binary, -1) || regvm_ir_has_pair(ir, ROP_load_const, -1, ROP_binary, -1) ||
           regvm_ir_has_pair(ir, ROP_load_undefined, ROP_load_null, ROP_put_field, -1)))
         return;
-    nref = js_malloc(ctx, (size_t)n_values);
-    drop = js_mallocz(ctx, (size_t)n);
-    remap = js_malloc(ctx, (size_t)n * sizeof(int));
-    first = js_malloc(ctx, (size_t)(n + 1) * sizeof(int));
+    nref = lower_malloc(ctx, (size_t)n_values);
+    drop = lower_mallocz(ctx, (size_t)n);
+    remap = lower_malloc(ctx, (size_t)n * sizeof(int));
+    first = lower_malloc(ctx, (size_t)(n + 1) * sizeof(int));
     if (!nref || !drop || !remap || !first)
         goto done;
 
@@ -90055,10 +90211,10 @@ static void regvm_fuse_const_operand(JSContext *ctx, JSRegIR *ir,
         pc_to_insn[i] = first[old];
     }
  done:
-    js_free(ctx, nref);
-    js_free(ctx, drop);
-    js_free(ctx, remap);
-    js_free(ctx, first);
+    lower_free(ctx, nref);
+    lower_free(ctx, drop);
+    lower_free(ctx, remap);
+    lower_free(ctx, first);
 }
 
 /*
@@ -90080,10 +90236,10 @@ static void regvm_fuse_cell_check(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
 
     if (n < 2 || !regvm_ir_has_rop(ir, ROP_var_ref_check, ROP_local_check, -1))
         return;
-    drop = js_mallocz(ctx, (size_t)n);
-    is_target = js_mallocz(ctx, (size_t)n);
-    remap = js_malloc(ctx, (size_t)n * sizeof(int));
-    first = js_malloc(ctx, (size_t)(n + 1) * sizeof(int));
+    drop = lower_mallocz(ctx, (size_t)n);
+    is_target = lower_mallocz(ctx, (size_t)n);
+    remap = lower_malloc(ctx, (size_t)n * sizeof(int));
+    first = lower_malloc(ctx, (size_t)(n + 1) * sizeof(int));
     if (!drop || !is_target || !remap || !first)
         goto done;
 
@@ -90159,10 +90315,10 @@ static void regvm_fuse_cell_check(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
         pc_to_insn[i] = first[old];
     }
  done:
-    js_free(ctx, drop);
-    js_free(ctx, is_target);
-    js_free(ctx, remap);
-    js_free(ctx, first);
+    lower_free(ctx, drop);
+    lower_free(ctx, is_target);
+    lower_free(ctx, remap);
+    lower_free(ctx, first);
 }
 
 /* Two or three adjacent named stores to one receiver become one ROP_put_field2/3. The stores after the first must not be branch targets
@@ -90176,10 +90332,10 @@ static void regvm_fuse_put_run(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
 
     if (n < 2 || !regvm_ir_has_pair(ir, ROP_put_field, -1, ROP_put_field, -1))
         return;
-    drop = js_mallocz(ctx, (size_t)n);
-    is_target = js_mallocz(ctx, (size_t)n);
-    remap = js_malloc(ctx, (size_t)n * sizeof(int));
-    first = js_malloc(ctx, (size_t)(n + 1) * sizeof(int));
+    drop = lower_mallocz(ctx, (size_t)n);
+    is_target = lower_mallocz(ctx, (size_t)n);
+    remap = lower_malloc(ctx, (size_t)n * sizeof(int));
+    first = lower_malloc(ctx, (size_t)(n + 1) * sizeof(int));
     if (!drop || !is_target || !remap || !first)
         goto done;
 
@@ -90255,10 +90411,10 @@ static void regvm_fuse_put_run(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
         pc_to_insn[i] = first[old];
     }
  done:
-    js_free(ctx, drop);
-    js_free(ctx, is_target);
-    js_free(ctx, remap);
-    js_free(ctx, first);
+    lower_free(ctx, drop);
+    lower_free(ctx, is_target);
+    lower_free(ctx, remap);
+    lower_free(ctx, first);
 }
 
 static uint8_t *regvm_value_read_counts(JSContext *ctx, const JSRegIR *ir, int *pn);
@@ -90276,11 +90432,11 @@ static void regvm_fuse_pairs(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
     if (n < 2 || !(regvm_ir_has_pair(ir, ROP_move, ROP_move_xfer, ROP_move, ROP_move_xfer) ||
                    regvm_ir_has_pair(ir, ROP_binary, ROP_binary_imm, ROP_binary, ROP_binary_imm)))
         return;
-    drop = js_mallocz(ctx, (size_t)n);
-    is_target = js_mallocz(ctx, (size_t)n);
-    is_start = js_mallocz(ctx, (size_t)n_pcs + 1);
-    remap = js_malloc(ctx, (size_t)n * sizeof(int));
-    first = js_malloc(ctx, (size_t)(n + 1) * sizeof(int));
+    drop = lower_mallocz(ctx, (size_t)n);
+    is_target = lower_mallocz(ctx, (size_t)n);
+    is_start = lower_mallocz(ctx, (size_t)n_pcs + 1);
+    remap = lower_malloc(ctx, (size_t)n * sizeof(int));
+    first = lower_malloc(ctx, (size_t)(n + 1) * sizeof(int));
     cnt = regvm_value_read_counts(ctx, ir, &n_cnt);
     if (!drop || !is_target || !is_start || !remap || !first || !cnt)
         goto done;
@@ -90408,12 +90564,12 @@ static void regvm_fuse_pairs(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
         pc_to_insn[i] = first[old];
     }
  done:
-    js_free(ctx, cnt);
-    js_free(ctx, drop);
-    js_free(ctx, is_target);
-    js_free(ctx, is_start);
-    js_free(ctx, remap);
-    js_free(ctx, first);
+    lower_free(ctx, cnt);
+    lower_free(ctx, drop);
+    lower_free(ctx, is_target);
+    lower_free(ctx, is_start);
+    lower_free(ctx, remap);
+    lower_free(ctx, first);
 }
 
 static void regvm_fuse_field_chain(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
@@ -90425,10 +90581,10 @@ static void regvm_fuse_field_chain(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
 
     if (n < 2 || !regvm_ir_has_pair(ir, ROP_load_this, ROP_get_field, ROP_get_field, ROP_get_field2))
         return;
-    drop = js_mallocz(ctx, (size_t)n);
-    is_target = js_mallocz(ctx, (size_t)n);
-    remap = js_malloc(ctx, (size_t)n * sizeof(int));
-    first = js_malloc(ctx, (size_t)(n + 1) * sizeof(int));
+    drop = lower_mallocz(ctx, (size_t)n);
+    is_target = lower_mallocz(ctx, (size_t)n);
+    remap = lower_malloc(ctx, (size_t)n * sizeof(int));
+    first = lower_malloc(ctx, (size_t)(n + 1) * sizeof(int));
     if (!drop || !is_target || !remap || !first)
         goto done;
 
@@ -90535,10 +90691,10 @@ static void regvm_fuse_field_chain(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
         pc_to_insn[i] = first[old];
     }
  done:
-    js_free(ctx, drop);
-    js_free(ctx, is_target);
-    js_free(ctx, remap);
-    js_free(ctx, first);
+    lower_free(ctx, drop);
+    lower_free(ctx, is_target);
+    lower_free(ctx, remap);
+    lower_free(ctx, first);
 }
 
 static uint8_t *regvm_value_read_counts(JSContext *ctx, const JSRegIR *ir,
@@ -90554,7 +90710,7 @@ static uint8_t *regvm_value_read_counts(JSContext *ctx, const JSRegIR *ir,
             if (fmt[k] == 'r' && in->ops[k] >= nv)
                 nv = in->ops[k] + 1;
     }
-    cnt = js_mallocz(ctx, (size_t)nv + 1);
+    cnt = lower_mallocz(ctx, (size_t)nv + 1);
     if (!cnt)
         return NULL;
     for (i = 0; i < ir->n_insns; i++) {
@@ -90627,7 +90783,7 @@ static int regvm_try_array_const(JSContext *ctx, JSFunctionDef *fd,
     if (seen != (1u << na) - 1)
         return 0;
     if (!*pbpc) {
-        *pbpc = js_mallocz(ctx, (size_t)n_pcs + 1);
+        *pbpc = lower_mallocz(ctx, (size_t)n_pcs + 1);
         if (!*pbpc)
             return 0;
         for (k = 0; k < n_blocks; k++)
@@ -90722,10 +90878,10 @@ static void regvm_fuse_arith_pair(JSContext *ctx, JSFunctionDef *fd,
     if (n < 2 || !((ir->fuse_hint & 3) || regvm_ir_has_pair(ir, ROP_get_arg, -1, ROP_get_arg, -1) ||
                    regvm_ir_has_pair(ir, ROP_binary, -1, ROP_binary, -1)))
         return;
-    drop = js_mallocz(ctx, (size_t)n);
-    is_target = js_mallocz(ctx, (size_t)n);
-    remap = js_malloc(ctx, (size_t)n * sizeof(int));
-    first = js_malloc(ctx, (size_t)(n + 1) * sizeof(int));
+    drop = lower_mallocz(ctx, (size_t)n);
+    is_target = lower_mallocz(ctx, (size_t)n);
+    remap = lower_malloc(ctx, (size_t)n * sizeof(int));
+    first = lower_malloc(ctx, (size_t)(n + 1) * sizeof(int));
     if (!drop || !is_target || !remap || !first)
         goto done;
 
@@ -90845,12 +91001,12 @@ static void regvm_fuse_arith_pair(JSContext *ctx, JSFunctionDef *fd,
         pc_to_insn[i] = first[old];
     }
  done:
-    js_free(ctx, cnt);
-    js_free(ctx, is_bpc);
-    js_free(ctx, drop);
-    js_free(ctx, is_target);
-    js_free(ctx, remap);
-    js_free(ctx, first);
+    lower_free(ctx, cnt);
+    lower_free(ctx, is_bpc);
+    lower_free(ctx, drop);
+    lower_free(ctx, is_target);
+    lower_free(ctx, remap);
+    lower_free(ctx, first);
 }
 
 /*
@@ -91369,10 +91525,10 @@ typedef struct JSRegSimLog {
 
 static void regvm_simlog_free(JSContext *ctx, JSRegSimLog *log)
 {
-    js_free(ctx, log->rec_of_pc);
-    js_free(ctx, log->rec);
-    js_free(ctx, log->val);
-    js_free(ctx, log->def);
+    lower_free(ctx, log->rec_of_pc);
+    lower_free(ctx, log->rec);
+    lower_free(ctx, log->val);
+    lower_free(ctx, log->def);
     memset(log, 0, sizeof(*log));
 }
 
@@ -91388,7 +91544,7 @@ static void regvm_simlog_add(JSContext *ctx, JSRegSimLog *log, int pos,
         return;
     if (log->n_rec >= log->cap_rec) {
         int cap = log->cap_rec ? log->cap_rec * 2 : 64;
-        JSRegSimRec *nr = js_realloc(ctx, log->rec, (size_t)cap * sizeof(*nr));
+        JSRegSimRec *nr = lower_realloc(ctx, log->rec, (size_t)cap * sizeof(*nr));
         if (!nr) { log->ok = 0; return; }
         log->rec = nr;
         log->cap_rec = cap;
@@ -91400,10 +91556,10 @@ static void regvm_simlog_add(JSContext *ctx, JSRegSimLog *log, int pos,
         uint8_t *nd;
         while (cap < need)
             cap *= 2;
-        nv = js_realloc(ctx, log->val, (size_t)cap * sizeof(*nv));
+        nv = lower_realloc(ctx, log->val, (size_t)cap * sizeof(*nv));
         if (!nv) { log->ok = 0; return; }
         log->val = nv;
-        nd = js_realloc(ctx, log->def, (size_t)cap);
+        nd = lower_realloc(ctx, log->def, (size_t)cap);
         if (!nd) { log->ok = 0; return; }
         log->def = nd;
         log->cap_val = cap;
@@ -91938,30 +92094,30 @@ static void regvm_own_analyze(JSContext *ctx, JSRegIR *ir, int n_blocks,
     if ((size_t)n * (size_t)nreg > (48u << 20))
         return;
     ok = 1;
-    blk = js_malloc(ctx, (size_t)n * sizeof(int));
-    ph = js_malloc(ctx, (size_t)n_blocks * sizeof(int));
-    pn = js_malloc(ctx, (size_t)(4 * n_blocks + 2) * sizeof(int));
-    pb = js_malloc(ctx, (size_t)(4 * n_blocks + 2) * sizeof(int));
-    queue = js_malloc(ctx, (size_t)n_blocks * sizeof(int));
-    bs = js_malloc(ctx, (size_t)n_blocks * sizeof(int));
-    be = js_malloc(ctx, (size_t)n_blocks * sizeof(int));
-    bl = js_malloc(ctx, (size_t)n * sizeof(int));
-    boff = js_malloc(ctx, (size_t)(n_blocks + 1) * sizeof(int));
-    blkin = js_malloc(ctx, (size_t)n_blocks * nreg);
-    blkout = js_malloc(ctx, (size_t)n_blocks * nreg);
-    inq = js_malloc(ctx, (size_t)n_blocks);
-    tmp = js_malloc(ctx, nreg);
-    sx = js_malloc(ctx, (size_t)n_blocks * 4 * sizeof(int));
-    sxn = js_malloc(ctx, (size_t)n_blocks * sizeof(int));
-    ex_entry = js_malloc(ctx, (size_t)n_blocks);
-    blkin_i = js_malloc(ctx, (size_t)n_blocks * nreg);
-    blkout_i = js_malloc(ctx, (size_t)n_blocks * nreg);
-    init_i = js_malloc(ctx, nreg);
-    weak = js_malloc(ctx, (size_t)n_blocks);
-    has_def = js_malloc(ctx, (size_t)(n_values > 0 ? n_values : 1));
-    entry_i = js_malloc(ctx, nreg);
-    init_set = js_malloc(ctx, nreg);
-    undef_set = js_malloc(ctx, nreg);
+    blk = lower_malloc(ctx, (size_t)n * sizeof(int));
+    ph = lower_malloc(ctx, (size_t)n_blocks * sizeof(int));
+    pn = lower_malloc(ctx, (size_t)(4 * n_blocks + 2) * sizeof(int));
+    pb = lower_malloc(ctx, (size_t)(4 * n_blocks + 2) * sizeof(int));
+    queue = lower_malloc(ctx, (size_t)n_blocks * sizeof(int));
+    bs = lower_malloc(ctx, (size_t)n_blocks * sizeof(int));
+    be = lower_malloc(ctx, (size_t)n_blocks * sizeof(int));
+    bl = lower_malloc(ctx, (size_t)n * sizeof(int));
+    boff = lower_malloc(ctx, (size_t)(n_blocks + 1) * sizeof(int));
+    blkin = lower_malloc(ctx, (size_t)n_blocks * nreg);
+    blkout = lower_malloc(ctx, (size_t)n_blocks * nreg);
+    inq = lower_malloc(ctx, (size_t)n_blocks);
+    tmp = lower_malloc(ctx, nreg);
+    sx = lower_malloc(ctx, (size_t)n_blocks * 4 * sizeof(int));
+    sxn = lower_malloc(ctx, (size_t)n_blocks * sizeof(int));
+    ex_entry = lower_malloc(ctx, (size_t)n_blocks);
+    blkin_i = lower_malloc(ctx, (size_t)n_blocks * nreg);
+    blkout_i = lower_malloc(ctx, (size_t)n_blocks * nreg);
+    init_i = lower_malloc(ctx, nreg);
+    weak = lower_malloc(ctx, (size_t)n_blocks);
+    has_def = lower_malloc(ctx, (size_t)(n_values > 0 ? n_values : 1));
+    entry_i = lower_malloc(ctx, nreg);
+    init_set = lower_malloc(ctx, nreg);
+    undef_set = lower_malloc(ctx, nreg);
     if (!blk || !ph || !pn || !pb || !queue || !bs || !be || !bl || !boff ||
         !blkin || !blkout || !inq || !tmp || !sx || !sxn || !ex_entry ||
         !blkin_i || !blkout_i || !init_i || !has_def || !entry_i ||
@@ -92217,11 +92373,11 @@ static void regvm_own_analyze(JSContext *ctx, JSRegIR *ir, int n_blocks,
        collect the owned set at every return and throw. */
     {
         int plain = 0, nret = 0;
-        uint8_t *st = js_malloc(ctx, nreg);
-        uint8_t *init_st = js_malloc(ctx, nreg);
+        uint8_t *st = lower_malloc(ctx, nreg);
+        uint8_t *init_st = lower_malloc(ctx, nreg);
         if (!st || !init_st) {
-            js_free(ctx, st);
-            js_free(ctx, init_st);
+            lower_free(ctx, st);
+            lower_free(ctx, init_st);
             goto done;
         }
         /* Init-all functions: `eval`, `with` and a ref into the frame
@@ -92308,8 +92464,8 @@ static void regvm_own_analyze(JSContext *ctx, JSRegIR *ir, int n_blocks,
                                     cycle_reg, weak[b]);
             }
         }
-        js_free(ctx, st);
-        js_free(ctx, init_st);
+        lower_free(ctx, st);
+        lower_free(ctx, init_st);
 #ifdef QJS_REGVM_COUNT
         js_regvm_own_plain += plain;
         js_regvm_own_returns += nret;
@@ -92317,28 +92473,28 @@ static void regvm_own_analyze(JSContext *ctx, JSRegIR *ir, int n_blocks,
     }
 
 done:
-    js_free(ctx, blk);
-    js_free(ctx, ph);
-    js_free(ctx, pn);
-    js_free(ctx, pb);
-    js_free(ctx, queue);
-    js_free(ctx, bs);
-    js_free(ctx, be);
-    js_free(ctx, bl);
-    js_free(ctx, boff);
-    js_free(ctx, blkin);
-    js_free(ctx, blkout);
-    js_free(ctx, inq);
-    js_free(ctx, tmp);
-    js_free(ctx, sx);
-    js_free(ctx, sxn);
-    js_free(ctx, ex_entry);
-    js_free(ctx, blkin_i);
-    js_free(ctx, weak);
-    js_free(ctx, blkout_i);
-    js_free(ctx, init_i);
-    js_free(ctx, has_def);
-    js_free(ctx, entry_i);
+    lower_free(ctx, blk);
+    lower_free(ctx, ph);
+    lower_free(ctx, pn);
+    lower_free(ctx, pb);
+    lower_free(ctx, queue);
+    lower_free(ctx, bs);
+    lower_free(ctx, be);
+    lower_free(ctx, bl);
+    lower_free(ctx, boff);
+    lower_free(ctx, blkin);
+    lower_free(ctx, blkout);
+    lower_free(ctx, inq);
+    lower_free(ctx, tmp);
+    lower_free(ctx, sx);
+    lower_free(ctx, sxn);
+    lower_free(ctx, ex_entry);
+    lower_free(ctx, blkin_i);
+    lower_free(ctx, weak);
+    lower_free(ctx, blkout_i);
+    lower_free(ctx, init_i);
+    lower_free(ctx, has_def);
+    lower_free(ctx, entry_i);
     /* Hand the init set to the IR for the fill list. A bail leaves it partial,
        so it is freed instead. */
     if (ok) {
@@ -92347,8 +92503,8 @@ done:
         init_set = NULL;
         undef_set = NULL;
     }
-    js_free(ctx, init_set);
-    js_free(ctx, undef_set);
+    lower_free(ctx, init_set);
+    lower_free(ctx, undef_set);
 }
 
 
@@ -92489,7 +92645,7 @@ static int regvm_baseline_record_shape(JSContext *ctx, JSRegBScratch *bs,
 
     if (bs->n_shapes >= bs->cap_shapes) {
         int nc = bs->cap_shapes ? bs->cap_shapes * 2 : 8;
-        JSRegBShape *ns2 = js_realloc(ctx, bs->shapes, (size_t)nc * sizeof(*ns2));
+        JSRegBShape *ns2 = lower_realloc(ctx, bs->shapes, (size_t)nc * sizeof(*ns2));
         if (!ns2)
             return -1;
         bs->shapes = ns2;
@@ -92593,8 +92749,8 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     /* The staging index answers the retarget scan's questions without
        scanning, so the baseline tier needs it as much as the others. */
     if (n_values > 0) {
-        int32_t *awd = js_malloc(ctx, (size_t)n_values * sizeof(int32_t));
-        int32_t *awr = js_malloc(ctx, (size_t)n_values * sizeof(int32_t));
+        int32_t *awd = lower_malloc(ctx, (size_t)n_values * sizeof(int32_t));
+        int32_t *awr = lower_malloc(ctx, (size_t)n_values * sizeof(int32_t));
         if (awd && awr) {
             for (i = 0; i < n_values; i++) {
                 awd[i] = -1;
@@ -92604,8 +92760,8 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
             ir.aw_reads = awr;
             ir.aw_n = n_values;
         } else {
-            js_free(ctx, awd);
-            js_free(ctx, awr);
+            lower_free(ctx, awd);
+            lower_free(ctx, awr);
         }
     }
     fd->regvm_fill = NULL;
@@ -92622,7 +92778,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
         /* At block boundaries each live version of a promoted slot must be the
            slot's one current value, including a home version kept only in a
            register. One pass over the live values per boundary. */
-        int *seen = js_malloc(ctx, (size_t)ns_ok * sizeof(int));
+        int *seen = lower_malloc(ctx, (size_t)ns_ok * sizeof(int));
         if (!seen)
             goto done;
         for (b = 0; b < n_blocks; b++) {
@@ -92650,7 +92806,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                             int expected = side ? sout[b * ns_ok + hk]
                                                 : senc[b * ns_ok + hk];
                             regvm_home_overlap_report(bstart[b], hk, expected, i);
-                            js_free(ctx, seen);
+                            lower_free(ctx, seen);
                             unc_why = "home overlap: a version's register holds another value";
                             goto refused;
                         }
@@ -92664,21 +92820,21 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                     expected = side ? sout[b * ns_ok + k] : senc[b * ns_ok + k];
                     if (seen[k] != expected) {
                         regvm_home_overlap_report(bstart[b], k, expected, seen[k]);
-                        js_free(ctx, seen);
+                        lower_free(ctx, seen);
                         unc_why = "home overlap: a slot's live version is not its current one";
                         goto refused;
                     }
                 }
             }
         }
-        js_free(ctx, seen);
+        lower_free(ctx, seen);
     }
-    scratch = js_malloc(ctx, (bc_len + 8) * sizeof(int));
-    popbuf = js_malloc(ctx, (bc_len + 8) * sizeof(int));
-    ev_off = js_malloc(ctx, (size_t)(n_edges + 1) * sizeof(int));
-    ev_cnt = js_malloc(ctx, (size_t)(n_edges + 1) * sizeof(int));
+    scratch = lower_malloc(ctx, (bc_len + 8) * sizeof(int));
+    popbuf = lower_malloc(ctx, (bc_len + 8) * sizeof(int));
+    ev_off = lower_malloc(ctx, (size_t)(n_edges + 1) * sizeof(int));
+    ev_cnt = lower_malloc(ctx, (size_t)(n_edges + 1) * sizeof(int));
     if (ns_ok > 0)
-        sval = js_malloc(ctx, (size_t)(ns_ok > 0 ? ns_ok : 1) * sizeof(int));
+        sval = lower_malloc(ctx, (size_t)(ns_ok > 0 ? ns_ok : 1) * sizeof(int));
     if (!scratch || !popbuf || !ev_off || !ev_cnt || (ns_ok > 0 && !sval))
         goto done;
 
@@ -92761,7 +92917,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
 
     /* A branch target is a bytecode pc, or a synthetic pc naming a stub. */
     pc_cap = bc_len + n_stubs + 2 * n_blocks + 64;
-    pc_to_insn = js_malloc(ctx, (size_t)pc_cap * sizeof(int));
+    pc_to_insn = lower_malloc(ctx, (size_t)pc_cap * sizeof(int));
     if (!pc_to_insn)
         goto done;
     for (i = 0; i < pc_cap; i++)
@@ -92777,9 +92933,9 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
         n_moves = sum;
     }
     if (n_moves > 0) {
-        ev_dst = js_malloc(ctx, (size_t)n_moves * sizeof(int));
-        ev_src = js_malloc(ctx, (size_t)n_moves * sizeof(int));
-        ev_cur = js_malloc(ctx, (size_t)n_edges * sizeof(int));
+        ev_dst = lower_malloc(ctx, (size_t)n_moves * sizeof(int));
+        ev_src = lower_malloc(ctx, (size_t)n_moves * sizeof(int));
+        ev_cur = lower_malloc(ctx, (size_t)n_edges * sizeof(int));
         if (!ev_dst || !ev_src || !ev_cur)
             goto done;
         for (k = 0; k < n_edges; k++)
@@ -92831,7 +92987,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     /* Reserve the cycle temporary only when an edge's parallel copy has a
        cycle, checked before the register file is sized. */
     if (n_moves > 0) {
-        uint8_t *cdone = js_mallocz(ctx, (size_t)n_moves);
+        uint8_t *cdone = lower_mallocz(ctx, (size_t)n_moves);
         int need_cycle = 0;
         if (!cdone)
             goto done;
@@ -92871,7 +93027,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                 }
             }
         }
-        js_free(ctx, cdone);
+        lower_free(ctx, cdone);
         if (need_cycle)
             cycle_reg = reg_count++;    /* above the window, so it aliases nothing */
     }
@@ -92880,7 +93036,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
        operand for the transfer pass's reference count, but the phi reads its
        register. */
     if (n_values > 0) {
-        phi_in = js_mallocz(ctx, (size_t)n_values);
+        phi_in = lower_mallocz(ctx, (size_t)n_values);
         if (!phi_in)
             goto done;
         for (b = 0; b < n_blocks; b++) {
@@ -92918,8 +93074,8 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     }
 
     if (n_stubs > 0) {
-        stub_edge = js_malloc(ctx, (size_t)n_stubs * sizeof(int));
-        stub_pc = js_malloc(ctx, (size_t)n_stubs * sizeof(int));
+        stub_edge = lower_malloc(ctx, (size_t)n_stubs * sizeof(int));
+        stub_pc = lower_malloc(ctx, (size_t)n_stubs * sizeof(int));
         if (!stub_edge || !stub_pc)
             goto done;
     }
@@ -93068,7 +93224,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     /* The use counts the fusion passes share (see regvm_count_uses). Without
        them every pass counts for itself. */
     if (!fd->regvm_baseline && n_values > 0)
-        ir.uses8 = js_malloc(ctx, (size_t)n_values);
+        ir.uses8 = lower_malloc(ctx, (size_t)n_values);
     if (!fd->regvm_baseline) {
     if (!fd->regvm_conservative)
         regvm_fold_frame_reads(ctx, &ir, fd, pc_to_insn, bc_len + n_stubs_used,
@@ -93102,15 +93258,15 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
      */
     if (!fd->regvm_baseline)
     {
-        int *bdef = js_malloc_rt(ctx->rt, (size_t)(fd->var_count + 1) * sizeof(int));
-        int *bval = js_malloc_rt(ctx->rt, (size_t)(fd->var_count + 1) * sizeof(int));
-        int *bpos = js_malloc_rt(ctx->rt, (size_t)(fd->var_count + 1) * sizeof(int));
-        int *bcnt = js_malloc_rt(ctx->rt, (size_t)(fd->var_count + 1) * sizeof(int));
-        int *touched = js_malloc_rt(ctx->rt, (size_t)(fd->var_count + 1) * sizeof(int));
-        int *ins_lo = js_malloc_rt(ctx->rt, (size_t)(n_blocks + 1) * sizeof(int));
-        int *ins_hi = js_malloc_rt(ctx->rt, (size_t)(n_blocks + 1) * sizeof(int));
+        int *bdef = lower_malloc(ctx, (size_t)(fd->var_count + 1) * sizeof(int));
+        int *bval = lower_malloc(ctx, (size_t)(fd->var_count + 1) * sizeof(int));
+        int *bpos = lower_malloc(ctx, (size_t)(fd->var_count + 1) * sizeof(int));
+        int *bcnt = lower_malloc(ctx, (size_t)(fd->var_count + 1) * sizeof(int));
+        int *touched = lower_malloc(ctx, (size_t)(fd->var_count + 1) * sizeof(int));
+        int *ins_lo = lower_malloc(ctx, (size_t)(n_blocks + 1) * sizeof(int));
+        int *ins_hi = lower_malloc(ctx, (size_t)(n_blocks + 1) * sizeof(int));
         int nlreg = reg_count;
-        int *lreg = js_malloc_rt(ctx->rt, (size_t)(nlreg + 1) * sizeof(int));
+        int *lreg = lower_malloc(ctx, (size_t)(nlreg + 1) * sizeof(int));
         int has_trap = 0;
 
         /* A function with a debugger trap keeps every slot read a frame read
@@ -93224,14 +93380,14 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                     bcnt[touched[k]] = 0;
             }
         }
-        js_free(ctx, bdef);
-        js_free(ctx, bval);
-        js_free(ctx, bpos);
-        js_free(ctx, bcnt);
-        js_free(ctx, touched);
-        js_free(ctx, ins_lo);
-        js_free(ctx, ins_hi);
-        js_free(ctx, lreg);
+        lower_free(ctx, bdef);
+        lower_free(ctx, bval);
+        lower_free(ctx, bpos);
+        lower_free(ctx, bcnt);
+        lower_free(ctx, touched);
+        lower_free(ctx, ins_lo);
+        lower_free(ctx, ins_hi);
+        lower_free(ctx, lreg);
     }
     if (!fd->regvm_baseline)
         regvm_elide_dead_stores(ctx, &ir, fd, pc_to_insn, bc_len + n_stubs_used,
@@ -93421,9 +93577,9 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                below V is its own register and the K temporaries are ids `V ..
                V+K-1`. The spill pass removes every deep operand, so `bl_map`
                needs no -1. */
-            bl_val = js_malloc(ctx, (size_t)(fd->regvm_baseline_depth + 1) *
+            bl_val = lower_malloc(ctx, (size_t)(fd->regvm_baseline_depth + 1) *
                                     sizeof(int));
-            bl_map = js_malloc(ctx, (size_t)(n_enc > 0 ? n_enc : 1) * sizeof(int));
+            bl_map = lower_malloc(ctx, (size_t)(n_enc > 0 ? n_enc : 1) * sizeof(int));
             if (!bl_val || !bl_map)
                 goto done;
             for (vv = 0; vv <= fd->regvm_baseline_depth; vv++)
@@ -93544,29 +93700,29 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     *p_refused = 1;
     rc = 0;
  done:
-    js_free(ctx, bl_val);
-    js_free(ctx, bl_map);
-    js_free(ctx, bscr.shapes);
-    js_free(ctx, ir.insns);
-    js_free(ctx, ir.own_init);
-    js_free(ctx, ir.uses8);
-    js_free(ctx, ir.own_undef);
-    js_free(ctx, ir.aw_def);
-    js_free(ctx, ir.aw_reads);
-    js_free(ctx, pc_to_insn);
-    js_free(ctx, scratch);
-    js_free(ctx, popbuf);
-    js_free(ctx, sval);
-    js_free(ctx, phi_in);
-    js_free(ctx, rcc_canon);
-    js_free(ctx, ctl_ops);
-    js_free(ctx, ev_off);
-    js_free(ctx, ev_cnt);
-    js_free(ctx, ev_cur);
-    js_free(ctx, ev_dst);
-    js_free(ctx, ev_src);
-    js_free(ctx, stub_edge);
-    js_free(ctx, stub_pc);
+    lower_free(ctx, bl_val);
+    lower_free(ctx, bl_map);
+    lower_free(ctx, bscr.shapes);
+    lower_free(ctx, ir.insns);
+    lower_free(ctx, ir.own_init);
+    lower_free(ctx, ir.uses8);
+    lower_free(ctx, ir.own_undef);
+    lower_free(ctx, ir.aw_def);
+    lower_free(ctx, ir.aw_reads);
+    lower_free(ctx, pc_to_insn);
+    lower_free(ctx, scratch);
+    lower_free(ctx, popbuf);
+    lower_free(ctx, sval);
+    lower_free(ctx, phi_in);
+    lower_free(ctx, rcc_canon);
+    lower_free(ctx, ctl_ops);
+    lower_free(ctx, ev_off);
+    lower_free(ctx, ev_cnt);
+    lower_free(ctx, ev_cur);
+    lower_free(ctx, ev_dst);
+    lower_free(ctx, ev_src);
+    lower_free(ctx, stub_edge);
+    lower_free(ctx, stub_pc);
     return rc;
 }
 
@@ -93695,10 +93851,10 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
        sentinels on the frame's control stack, so it is analysed like any other
        code. */
 
-    bof = js_malloc(ctx, bc_len * sizeof(int));
+    bof = lower_malloc(ctx, bc_len * sizeof(int));
     /* + 2: a prepended synthetic entry block takes one more slot, plus the
        sentinel. */
-    bstart = js_malloc(ctx, (bc_len + 2) * sizeof(int));
+    bstart = lower_malloc(ctx, (bc_len + 2) * sizeof(int));
     if (!bof || !bstart)
         goto done;
     for (i = 0; i < bc_len; i++)
@@ -93747,11 +93903,11 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
     for (b = (prepend_entry ? 1 : 0); b < n_blocks; b++)
         bof[bstart[b]] = b;
 
-    succ = js_malloc(ctx, 2 * n_blocks * sizeof(int));
-    exc = js_malloc(ctx, n_blocks * sizeof(int));
-    in_depth = js_malloc(ctx, n_blocks * sizeof(int));
-    out_depth = js_malloc(ctx, n_blocks * sizeof(int));
-    bterm = js_malloc(ctx, n_blocks * sizeof(int));
+    succ = lower_malloc(ctx, 2 * n_blocks * sizeof(int));
+    exc = lower_malloc(ctx, n_blocks * sizeof(int));
+    in_depth = lower_malloc(ctx, n_blocks * sizeof(int));
+    out_depth = lower_malloc(ctx, n_blocks * sizeof(int));
+    bterm = lower_malloc(ctx, n_blocks * sizeof(int));
     if (!succ || !exc || !in_depth || !out_depth || !bterm)
         goto done;
     /* Each block's terminator, its last instruction (its start when it is
@@ -93905,9 +94061,9 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
      */
     nslots = fd->var_count + fd->arg_count;
     if (nslots > 0) {
-        slot_ok = js_mallocz(ctx, (size_t)nslots);
-        ok_index = js_malloc(ctx, (size_t)nslots * sizeof(int));
-        entry_val = js_malloc(ctx, (size_t)nslots * sizeof(int));
+        slot_ok = lower_mallocz(ctx, (size_t)nslots);
+        ok_index = lower_malloc(ctx, (size_t)nslots * sizeof(int));
+        entry_val = lower_malloc(ctx, (size_t)nslots * sizeof(int));
         if (!slot_ok || !ok_index || !entry_val)
             goto done;
         for (i = 0; i < nslots; i++) {
@@ -94004,7 +94160,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         }
         ns_ok = 0;
         if (fd->var_count + fd->arg_count > 0) {
-            ok_slot = js_malloc(ctx, (size_t)(nslots > 0 ? nslots : 1) * sizeof(int));
+            ok_slot = lower_malloc(ctx, (size_t)(nslots > 0 ? nslots : 1) * sizeof(int));
             if (!ok_slot)
                 goto done;
             for (i = 0; i < nslots; i++) {
@@ -94049,11 +94205,11 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
     /* Dense value numbering: instruction results first, in pc order over
        reachable code, then phis, so liveness and the allocator index
        deterministically. */
-    push_base = js_malloc(ctx, bc_len * sizeof(int));
-    reuse = js_mallocz(ctx, bc_len);
-    split_of = js_malloc(ctx, bc_len * sizeof(int));
-    copy_of = js_malloc(ctx, bc_len * sizeof(int));
-    home_slot_of_def = js_malloc(ctx, bc_len * sizeof(int));
+    push_base = lower_malloc(ctx, bc_len * sizeof(int));
+    reuse = lower_mallocz(ctx, bc_len);
+    split_of = lower_malloc(ctx, bc_len * sizeof(int));
+    copy_of = lower_malloc(ctx, bc_len * sizeof(int));
+    home_slot_of_def = lower_malloc(ctx, bc_len * sizeof(int));
     if (!push_base || !reuse || !split_of || !copy_of || !home_slot_of_def)
         goto done;
     for (i = 0; i < bc_len; i++) {
@@ -94061,7 +94217,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         split_of[i] = copy_of[i] = home_slot_of_def[i] = -1;
     }
     {
-        uint8_t *lexical = js_mallocz(ctx, (size_t)(fd->var_count + 1));
+        uint8_t *lexical = lower_mallocz(ctx, (size_t)(fd->var_count + 1));
         int lb;
 
         if (lexical) {
@@ -94100,9 +94256,9 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         /* Forwarding is disabled when anything is promoted: promotion already
            resolves every promoted slot through the SSA. */
         int fwd_ok = !fd->has_eval_call && ns_ok == 0;
-        int *stk = js_malloc(ctx, (size_t)(bc_len + bias + 8) * sizeof(int));
-        int *sval = js_malloc(ctx, (size_t)(fd->var_count + 1) * sizeof(int));
-        uint8_t *fwd_used = js_mallocz(ctx, (size_t)(fd->var_count + 1));
+        int *stk = lower_malloc(ctx, (size_t)(bc_len + bias + 8) * sizeof(int));
+        int *sval = lower_malloc(ctx, (size_t)(fd->var_count + 1) * sizeof(int));
+        uint8_t *fwd_used = lower_mallocz(ctx, (size_t)(fd->var_count + 1));
 
         if (!stk || !sval || !fwd_used)
             goto done;
@@ -94285,10 +94441,10 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                 }
             }
         }
-        js_free(ctx, stk);
-        js_free(ctx, sval);
-        js_free(ctx, fwd_used);
-        js_free(ctx, lexical);
+        lower_free(ctx, stk);
+        lower_free(ctx, sval);
+        lower_free(ctx, fwd_used);
+        lower_free(ctx, lexical);
     }
     for (b = 0; b < n_blocks; b++) {
         int np, ns;
@@ -94350,15 +94506,15 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         n_entry = ns_ok;
         for (i = 0; i < ns_ok; i++)
             entry_val[ok_slot[i]] = n_pushes + i;
-        senc = js_malloc(ctx, sn * sizeof(int));
-        sout = js_malloc(ctx, sn * sizeof(int));
-        sst = js_malloc(ctx, (size_t)(ns_ok > 0 ? ns_ok : 1) * sizeof(int));
-        sset = js_mallocz(ctx, n_blocks);
-        sphi = js_mallocz(ctx, sn);
+        senc = lower_malloc(ctx, sn * sizeof(int));
+        sout = lower_malloc(ctx, sn * sizeof(int));
+        sst = lower_malloc(ctx, (size_t)(ns_ok > 0 ? ns_ok : 1) * sizeof(int));
+        sset = lower_mallocz(ctx, n_blocks);
+        sphi = lower_mallocz(ctx, sn);
         /* The version table covers the final value-id range: stack phis are
            bounded by `ent_pool`, slot phis by one per slot per block. */
         n_ver = n_pushes + n_entry + ent_pool + n_blocks * ns_ok;
-        home_of = js_malloc(ctx, (size_t)(n_ver > 0 ? n_ver : 1) * sizeof(*home_of));
+        home_of = lower_malloc(ctx, (size_t)(n_ver > 0 ? n_ver : 1) * sizeof(*home_of));
         if (!senc || !sout || !sst || !sset || !sphi || !home_of)
             goto done;
         for (i = 0; i < n_ver; i++)
@@ -94378,9 +94534,9 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
 
     /* Predecessor lists over reachable code only: edges from dead code must not
        become phi inputs. */
-    n_pred = js_malloc(ctx, n_blocks * sizeof(int));
-    pred_off = js_malloc(ctx, (n_blocks + 1) * sizeof(int));
-    pred = js_malloc(ctx, (2 * n_blocks + 1) * sizeof(int));
+    n_pred = lower_malloc(ctx, n_blocks * sizeof(int));
+    pred_off = lower_malloc(ctx, (n_blocks + 1) * sizeof(int));
+    pred = lower_malloc(ctx, (2 * n_blocks + 1) * sizeof(int));
     if (!n_pred || !pred_off || !pred)
         goto done;
     for (b = 0; b < n_blocks; b++)
@@ -94409,12 +94565,12 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         }
     }
 
-    ent_off = js_malloc(ctx, (n_blocks + 1) * sizeof(int));
-    out_off = js_malloc(ctx, (n_blocks + 1) * sizeof(int));
-    ent = js_malloc(ctx, (ent_pool > 0 ? ent_pool : 1) * sizeof(int));
-    out = js_malloc(ctx, (out_pool > 0 ? out_pool : 1) * sizeof(int));
-    ent_set = js_malloc(ctx, (ent_pool > 0 ? ent_pool : 1));
-    ent_phi = js_malloc(ctx, (ent_pool > 0 ? ent_pool : 1));
+    ent_off = lower_malloc(ctx, (n_blocks + 1) * sizeof(int));
+    out_off = lower_malloc(ctx, (n_blocks + 1) * sizeof(int));
+    ent = lower_malloc(ctx, (ent_pool > 0 ? ent_pool : 1) * sizeof(int));
+    out = lower_malloc(ctx, (out_pool > 0 ? out_pool : 1) * sizeof(int));
+    ent_set = lower_malloc(ctx, (ent_pool > 0 ? ent_pool : 1));
+    ent_phi = lower_malloc(ctx, (ent_pool > 0 ? ent_pool : 1));
     /* Scratch must hold the deepest stack any block reaches. The entry-depth
        pass measured its peak while depths were still converging, so measure it
        again here with this pass's arithmetic. */
@@ -94435,16 +94591,16 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                     peak = d2;
             }
         }
-        scratch = js_malloc(ctx, (peak + 2) * sizeof(int));
-        popbuf = js_malloc(ctx, (peak + 2) * sizeof(int));
+        scratch = lower_malloc(ctx, (peak + 2) * sizeof(int));
+        popbuf = lower_malloc(ctx, (peak + 2) * sizeof(int));
         popcap = peak + 2;
     }
     /* One entry per phi: a stack phi from a block's entry stack, a slot phi
        from its entry slot state. */
     {
         size_t nph = (size_t)ent_pool + (size_t)n_blocks * (size_t)ns_ok;
-        phi_b = js_malloc(ctx, (nph > 0 ? nph : 1) * sizeof(int));
-        phi_i = js_malloc(ctx, (nph > 0 ? nph : 1) * sizeof(int));
+        phi_b = lower_malloc(ctx, (nph > 0 ? nph : 1) * sizeof(int));
+        phi_i = lower_malloc(ctx, (nph > 0 ? nph : 1) * sizeof(int));
     }
     if (!ent_off || !out_off || !ent || !out || !ent_set || !ent_phi ||
         !scratch || !popbuf || !phi_b || !phi_i)
@@ -94486,10 +94642,10 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                 ssa_acyclic = 0;
                 break;
             }
-    ver_read = js_malloc(ctx, (size_t)(n_ver > 0 ? n_ver : 1));
+    ver_read = lower_malloc(ctx, (size_t)(n_ver > 0 ? n_ver : 1));
     if (!ver_read)
         goto done;
-    slog.rec_of_pc = js_malloc(ctx, (size_t)(bc_len > 0 ? bc_len : 1) * sizeof(int));
+    slog.rec_of_pc = lower_malloc(ctx, (size_t)(bc_len > 0 ? bc_len : 1) * sizeof(int));
     if (slog.rec_of_pc) {
         for (i = 0; i < bc_len; i++)
             slog.rec_of_pc[i] = -1;
@@ -94733,7 +94889,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
        Filled by the liveness walk, used by the allocator to reuse an operand's
        register destructively. */
     if (n_values > 0) {
-        first_op = js_malloc(ctx, (size_t)n_values * sizeof(int));
+        first_op = lower_malloc(ctx, (size_t)n_values * sizeof(int));
         if (!first_op)
             goto done;
         memset(first_op, 0xff, (size_t)n_values * sizeof(int));
@@ -94747,14 +94903,14 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
             REGVM_DEFER("liveness exceeds the analysis cap");
         }
         nbits = (size_t)n_blocks * words * sizeof(uint64_t);
-        is_const_push = js_mallocz(ctx, (size_t)n_values);
-        use_bits = js_malloc(ctx, nbits);
-        alluse_bits = js_malloc(ctx, nbits);
-        phi_use_bits = js_malloc(ctx, nbits);
-        def_bits = js_malloc(ctx, nbits);
-        live_in = js_malloc(ctx, nbits);
-        live_out = js_malloc(ctx, nbits);
-        seen = js_malloc(ctx, (size_t)words * sizeof(uint64_t));
+        is_const_push = lower_mallocz(ctx, (size_t)n_values);
+        use_bits = lower_malloc(ctx, nbits);
+        alluse_bits = lower_malloc(ctx, nbits);
+        phi_use_bits = lower_malloc(ctx, nbits);
+        def_bits = lower_malloc(ctx, nbits);
+        live_in = lower_malloc(ctx, nbits);
+        live_out = lower_malloc(ctx, nbits);
+        seen = lower_malloc(ctx, (size_t)words * sizeof(uint64_t));
         if (!is_const_push || !use_bits || !alluse_bits || !phi_use_bits ||
             !def_bits || !live_in || !live_out || !seen)
             goto done;
@@ -94916,7 +95072,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
            encoder refuses a read of anything else. Phis and entry values are
            already in the definition sets. */
         if (n_values > 0) {
-            defined = js_mallocz(ctx, (size_t)n_values);
+            defined = lower_mallocz(ctx, (size_t)n_values);
             if (!defined)
                 goto done;
             for (b = 0; b < n_blocks; b++) {
@@ -94974,7 +95130,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
            CFG has no edge for. A ret draws its live set from every gosub
            continuation block, so values live across a finally are not reused
            inside it. Conservative: it only adds liveness. */
-        cont = js_malloc(ctx, (size_t)bc_len * sizeof(int));
+        cont = lower_malloc(ctx, (size_t)bc_len * sizeof(int));
         if (!cont)
             goto done;
         for (pos = 0; pos < bc_len; pos += short_opcode_info(bc[pos]).size) {
@@ -95058,13 +95214,13 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
      */
     if (n_values > 0 && words > 0) {
         int cls, pass;
-        val_owner = js_malloc(ctx, n_values);
-        consumed = js_malloc(ctx, (size_t)n_values * sizeof(int));
-        owned_bits = js_malloc(ctx, (size_t)words * sizeof(uint64_t));
-        exit_live = js_malloc(ctx, (size_t)words * sizeof(uint64_t));
-        used_any = js_malloc(ctx, (size_t)words * sizeof(uint64_t));
-        edge_rel = js_malloc(ctx, (size_t)words * sizeof(uint64_t));
-        phi_hint = js_malloc(ctx, (size_t)n_values * sizeof(int));
+        val_owner = lower_malloc(ctx, n_values);
+        consumed = lower_malloc(ctx, (size_t)n_values * sizeof(int));
+        owned_bits = lower_malloc(ctx, (size_t)words * sizeof(uint64_t));
+        exit_live = lower_malloc(ctx, (size_t)words * sizeof(uint64_t));
+        used_any = lower_malloc(ctx, (size_t)words * sizeof(uint64_t));
+        edge_rel = lower_malloc(ctx, (size_t)words * sizeof(uint64_t));
+        phi_hint = lower_malloc(ctx, (size_t)n_values * sizeof(int));
         if (!val_owner || !consumed || !owned_bits || !exit_live || !used_any ||
             !edge_rel || !phi_hint)
             goto done;
@@ -95367,7 +95523,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         if (home_mode >= 2 && home_mode < 5 && ns_ok > n_values)
             REGVM_DEFER("more promoted slots than values (home mode 2-4)");
 
-        lin = js_malloc(ctx, bc_len * sizeof(int));
+        lin = lower_malloc(ctx, bc_len * sizeof(int));
         if (!lin)
             goto done;
         for (i = 0; i < bc_len; i++)
@@ -95380,17 +95536,17 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                 lin[pos] = n_lin++;
         }
 
-        istart = js_malloc(ctx, n_vals_alloc * sizeof(int));
-        iend = js_malloc(ctx, n_vals_alloc * sizeof(int));
-        ireg = js_malloc(ctx, n_vals_alloc * sizeof(int));
-        order = js_malloc(ctx, n_vals_alloc * sizeof(int));
-        active = js_malloc(ctx, n_vals_alloc * sizeof(int));
-        cnt = js_malloc(ctx, (size_t)(n_lin + 1) * sizeof(int));
-        last_end = js_malloc(ctx, n_vals_alloc * sizeof(int));
-        last_use = js_malloc(ctx, n_vals_alloc * sizeof(int));
-        blk_last = js_malloc(ctx, n_blocks * sizeof(int));
-        used = js_malloc(ctx, n_vals_alloc);
-        coal = js_mallocz(ctx, n_vals_alloc);
+        istart = lower_malloc(ctx, n_vals_alloc * sizeof(int));
+        iend = lower_malloc(ctx, n_vals_alloc * sizeof(int));
+        ireg = lower_malloc(ctx, n_vals_alloc * sizeof(int));
+        order = lower_malloc(ctx, n_vals_alloc * sizeof(int));
+        active = lower_malloc(ctx, n_vals_alloc * sizeof(int));
+        cnt = lower_malloc(ctx, (size_t)(n_lin + 1) * sizeof(int));
+        last_end = lower_malloc(ctx, n_vals_alloc * sizeof(int));
+        last_use = lower_malloc(ctx, n_vals_alloc * sizeof(int));
+        blk_last = lower_malloc(ctx, n_blocks * sizeof(int));
+        used = lower_malloc(ctx, n_vals_alloc);
+        coal = lower_mallocz(ctx, n_vals_alloc);
         if (!istart || !iend || !ireg || !order || !active || !cnt || !last_end ||
             !last_use || !blk_last || !used || !coal)
             goto intervals_done;
@@ -95647,7 +95803,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         }
 
         if (home_mode >= 5 && ns_ok > 0) {
-            home_reg_of_slot = js_malloc(ctx, (size_t)ns_ok * sizeof(int));
+            home_reg_of_slot = lower_malloc(ctx, (size_t)ns_ok * sizeof(int));
             if (!home_reg_of_slot)
                 goto intervals_done;
             for (i = 0; i < ns_ok; i++)
@@ -95939,18 +96095,18 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         failed = 0;
 
  intervals_done:
-        js_free(ctx, lin);
-        js_free(ctx, istart);
-        js_free(ctx, iend);
-        js_free(ctx, ireg);
-        js_free(ctx, order);
-        js_free(ctx, active);
-        js_free(ctx, cnt);
-        js_free(ctx, last_end);
-        js_free(ctx, last_use);
-        js_free(ctx, blk_last);
-        js_free(ctx, used);
-        js_free(ctx, coal);
+        lower_free(ctx, lin);
+        lower_free(ctx, istart);
+        lower_free(ctx, iend);
+        lower_free(ctx, ireg);
+        lower_free(ctx, order);
+        lower_free(ctx, active);
+        lower_free(ctx, cnt);
+        lower_free(ctx, last_end);
+        lower_free(ctx, last_use);
+        lower_free(ctx, blk_last);
+        lower_free(ctx, used);
+        lower_free(ctx, coal);
         if (failed)
             goto done;
 
@@ -96047,55 +96203,55 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
     *pdeferred = 1;
     rc = 0;
  done:
-    js_free(ctx, bof);
-    js_free(ctx, bstart);
-    js_free(ctx, succ);
-    js_free(ctx, exc);
-    js_free(ctx, in_depth);
-    js_free(ctx, out_depth);
-    js_free(ctx, bterm);
+    lower_free(ctx, bof);
+    lower_free(ctx, bstart);
+    lower_free(ctx, succ);
+    lower_free(ctx, exc);
+    lower_free(ctx, in_depth);
+    lower_free(ctx, out_depth);
+    lower_free(ctx, bterm);
     regvm_simlog_free(ctx, &slog);
-    js_free(ctx, ver_read);
-    js_free(ctx, n_pred);
-    js_free(ctx, pred_off);
-    js_free(ctx, pred);
-    js_free(ctx, ent_off);
-    js_free(ctx, out_off);
-    js_free(ctx, ent);
-    js_free(ctx, out);
-    js_free(ctx, ent_set);
-    js_free(ctx, ent_phi);
-    js_free(ctx, scratch);
-    js_free(ctx, popbuf);
-    js_free(ctx, phi_b);
-    js_free(ctx, phi_i);
-    js_free(ctx, push_base);
-    js_free(ctx, split_of);
-    js_free(ctx, copy_of);
-    js_free(ctx, home_slot_of_def);
-    js_free(ctx, reuse);
-    js_free(ctx, cont);
-    js_free(ctx, use_bits);
-    js_free(ctx, alluse_bits);
-    js_free(ctx, phi_use_bits);
-    js_free(ctx, def_bits);
-    js_free(ctx, live_in);
-    js_free(ctx, live_out);
-    js_free(ctx, seen);
-    js_free(ctx, val_owner);
-    js_free(ctx, consumed);
-    js_free(ctx, is_const_push);
-    js_free(ctx, owned_bits);
-    js_free(ctx, exit_live);
-    js_free(ctx, used_any);
-    js_free(ctx, edge_rel);
-    js_free(ctx, phi_hint);
-    js_free(ctx, first_op);
-    js_free(ctx, defined);
-    js_free(ctx, slot_ok);
-    js_free(ctx, ok_index);
-    js_free(ctx, ok_slot);
-    js_free(ctx, entry_val);
+    lower_free(ctx, ver_read);
+    lower_free(ctx, n_pred);
+    lower_free(ctx, pred_off);
+    lower_free(ctx, pred);
+    lower_free(ctx, ent_off);
+    lower_free(ctx, out_off);
+    lower_free(ctx, ent);
+    lower_free(ctx, out);
+    lower_free(ctx, ent_set);
+    lower_free(ctx, ent_phi);
+    lower_free(ctx, scratch);
+    lower_free(ctx, popbuf);
+    lower_free(ctx, phi_b);
+    lower_free(ctx, phi_i);
+    lower_free(ctx, push_base);
+    lower_free(ctx, split_of);
+    lower_free(ctx, copy_of);
+    lower_free(ctx, home_slot_of_def);
+    lower_free(ctx, reuse);
+    lower_free(ctx, cont);
+    lower_free(ctx, use_bits);
+    lower_free(ctx, alluse_bits);
+    lower_free(ctx, phi_use_bits);
+    lower_free(ctx, def_bits);
+    lower_free(ctx, live_in);
+    lower_free(ctx, live_out);
+    lower_free(ctx, seen);
+    lower_free(ctx, val_owner);
+    lower_free(ctx, consumed);
+    lower_free(ctx, is_const_push);
+    lower_free(ctx, owned_bits);
+    lower_free(ctx, exit_live);
+    lower_free(ctx, used_any);
+    lower_free(ctx, edge_rel);
+    lower_free(ctx, phi_hint);
+    lower_free(ctx, first_op);
+    lower_free(ctx, defined);
+    lower_free(ctx, slot_ok);
+    lower_free(ctx, ok_index);
+    lower_free(ctx, ok_slot);
+    lower_free(ctx, entry_val);
 #ifdef QJS_REGVM_COUNT
     if (home_of && n_values > 0) {
         int vi;
@@ -96111,13 +96267,13 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         js_regvm_ver_values += n_values;
     }
 #endif
-    js_free(ctx, home_of);
-    js_free(ctx, senc);
-    js_free(ctx, sout);
-    js_free(ctx, sst);
-    js_free(ctx, home_reg_of_slot);
-    js_free(ctx, sset);
-    js_free(ctx, sphi);
+    lower_free(ctx, home_of);
+    lower_free(ctx, senc);
+    lower_free(ctx, sout);
+    lower_free(ctx, sst);
+    lower_free(ctx, home_reg_of_slot);
+    lower_free(ctx, sset);
+    lower_free(ctx, sphi);
     if (retry)
         return js_regvm_build_cfg(ctx, fd, is_leader, pdeferred);
     return rc;
@@ -96225,8 +96381,8 @@ static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd)
         js_regvm_stats.functions++;
         return 0;
     }
-    is_boundary = js_malloc(ctx, bc_len);
-    is_leader = js_malloc(ctx, bc_len);
+    is_boundary = lower_malloc(ctx, bc_len);
+    is_leader = lower_malloc(ctx, bc_len);
     if (!is_boundary || !is_leader)
         goto done;
     memset(is_boundary, 0, bc_len);
@@ -96393,8 +96549,9 @@ static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd)
     js_regvm_stats.functions++;
     rc = 0;
  done:
-    js_free(ctx, is_boundary);
-    js_free(ctx, is_leader);
+    lower_free(ctx, is_boundary);
+    lower_free(ctx, is_leader);
+    lower_scratch_reset(ctx->rt);
     return rc;
 }
 
@@ -96485,19 +96642,19 @@ typedef struct JSRegBaseline {
 
 static void regvm_baseline_free(JSContext *ctx, JSRegBaseline *B)
 {
-    js_free(ctx, B->bstart);
-    js_free(ctx, B->succ);
-    js_free(ctx, B->pred_off);
-    js_free(ctx, B->pred);
-    js_free(ctx, B->in_depth);
-    js_free(ctx, B->ent_off);
-    js_free(ctx, B->ent);
-    js_free(ctx, B->out_off);
-    js_free(ctx, B->out);
-    js_free(ctx, B->out_depth);
-    js_free(ctx, B->push_base);
-    js_free(ctx, B->ireg);
-    js_free(ctx, B->scratch);
+    lower_free(ctx, B->bstart);
+    lower_free(ctx, B->succ);
+    lower_free(ctx, B->pred_off);
+    lower_free(ctx, B->pred);
+    lower_free(ctx, B->in_depth);
+    lower_free(ctx, B->ent_off);
+    lower_free(ctx, B->ent);
+    lower_free(ctx, B->out_off);
+    lower_free(ctx, B->out);
+    lower_free(ctx, B->out_depth);
+    lower_free(ctx, B->push_base);
+    lower_free(ctx, B->ireg);
+    lower_free(ctx, B->scratch);
     memset(B, 0, sizeof(*B));
 }
 
@@ -96516,8 +96673,8 @@ static int regvm_baseline_cfg(JSContext *ctx, JSFunctionDef *fd,
     if (bc_len <= 0)
         return 0;
 
-    bof = js_malloc(ctx, (size_t)bc_len * sizeof(int));
-    B->bstart = js_malloc(ctx, (size_t)(bc_len + 2) * sizeof(int));
+    bof = lower_malloc(ctx, (size_t)bc_len * sizeof(int));
+    B->bstart = lower_malloc(ctx, (size_t)(bc_len + 2) * sizeof(int));
     if (!bof || !B->bstart)
         goto fail;
     for (i = 0; i < bc_len; i++)
@@ -96550,9 +96707,9 @@ static int regvm_baseline_cfg(JSContext *ctx, JSFunctionDef *fd,
         bof[B->bstart[b]] = b;
 
     B->n_blocks = n_blocks;
-    B->succ = js_malloc(ctx, 2 * n_blocks * sizeof(int));
-    B->in_depth = js_malloc(ctx, n_blocks * sizeof(int));
-    B->out_depth = js_malloc(ctx, n_blocks * sizeof(int));
+    B->succ = lower_malloc(ctx, 2 * n_blocks * sizeof(int));
+    B->in_depth = lower_malloc(ctx, n_blocks * sizeof(int));
+    B->out_depth = lower_malloc(ctx, n_blocks * sizeof(int));
     if (!B->succ || !B->in_depth || !B->out_depth)
         goto fail;
     for (i = 0; i < 2 * n_blocks; i++)
@@ -96587,10 +96744,10 @@ static int regvm_baseline_cfg(JSContext *ctx, JSFunctionDef *fd,
             B->succ[b * 2 + 1] = fb;
         }
     }
-    js_free(ctx, bof);
+    lower_free(ctx, bof);
     return 0;
  fail:
-    js_free(ctx, bof);
+    lower_free(ctx, bof);
     return -1;
 }
 
@@ -96599,14 +96756,14 @@ static int regvm_baseline_preds(JSContext *ctx, JSRegBaseline *B)
 {
     int b, n_edges = 0, i, k;
 
-    B->pred_off = js_malloc(ctx, (size_t)(B->n_blocks + 1) * sizeof(int));
+    B->pred_off = lower_malloc(ctx, (size_t)(B->n_blocks + 1) * sizeof(int));
     if (!B->pred_off)
         return -1;
     for (b = 0; b < B->n_blocks; b++)
         for (k = 0; k < 2; k++)
             if (B->succ[b * 2 + k] >= 0)
                 n_edges++;
-    B->pred = js_malloc(ctx, (size_t)(n_edges > 0 ? n_edges : 1) * sizeof(int));
+    B->pred = lower_malloc(ctx, (size_t)(n_edges > 0 ? n_edges : 1) * sizeof(int));
     if (!B->pred)
         return -1;
     for (b = 0; b <= B->n_blocks; b++)
@@ -96621,7 +96778,7 @@ static int regvm_baseline_preds(JSContext *ctx, JSRegBaseline *B)
         B->pred_off[b + 1] += B->pred_off[b];
     /* fill by walking succ again, in block order so each pred list is sorted */
     {
-        int *cur = js_malloc(ctx, (size_t)B->n_blocks * sizeof(int));
+        int *cur = lower_malloc(ctx, (size_t)B->n_blocks * sizeof(int));
         if (!cur)
             return -1;
         for (b = 0; b < B->n_blocks; b++)
@@ -96632,7 +96789,7 @@ static int regvm_baseline_preds(JSContext *ctx, JSRegBaseline *B)
                 if (s >= 0)
                     B->pred[cur[s]++] = b;
             }
-        js_free(ctx, cur);
+        lower_free(ctx, cur);
     }
     (void)i;
     return 0;
@@ -96654,10 +96811,10 @@ static int regvm_baseline_depths(JSContext *ctx, JSFunctionDef *fd,
 
     if (B->bc_len <= 0)
         return 0;
-    B->push_base = js_malloc(ctx, (size_t)B->bc_len * sizeof(int));
-    work = js_malloc(ctx, (size_t)B->n_blocks * sizeof(int));
+    B->push_base = lower_malloc(ctx, (size_t)B->bc_len * sizeof(int));
+    work = lower_malloc(ctx, (size_t)B->n_blocks * sizeof(int));
     if (!B->push_base || !work) {
-        js_free(ctx, work);
+        lower_free(ctx, work);
         return -1;
     }
     for (pos = 0; pos < B->bc_len; pos++)
@@ -96701,11 +96858,11 @@ static int regvm_baseline_depths(JSContext *ctx, JSFunctionDef *fd,
             }
         }
     }
-    js_free(ctx, work);
+    lower_free(ctx, work);
     return 0;
  refuse:
     /* A depth disagreement is a modelling gap in regvm_effect; report it. */
-    js_free(ctx, work);
+    lower_free(ctx, work);
     *pdeferred = 1;
     return -1;
 }
@@ -96731,10 +96888,10 @@ static int regvm_ctl_ops(JSContext *ctx, JSFunctionDef *fd, const uint8_t *bc, i
             break;
     if (pos >= bc_len)
         return 0;
-    *pops = ops = js_mallocz(ctx, (size_t)bc_len * sizeof(ops[0]));
-    eoff = js_malloc(ctx, (size_t)n_blocks * sizeof(int));
-    work = js_malloc(ctx, (size_t)n_blocks * sizeof(int));
-    seen = js_mallocz(ctx, (size_t)n_blocks);
+    *pops = ops = lower_mallocz(ctx, (size_t)bc_len * sizeof(ops[0]));
+    eoff = lower_malloc(ctx, (size_t)n_blocks * sizeof(int));
+    work = lower_malloc(ctx, (size_t)n_blocks * sizeof(int));
+    seen = lower_mallocz(ctx, (size_t)n_blocks);
     if (!ops || !eoff || !work || !seen)
         goto done;
     for (b = 0; b < n_blocks; b++) {
@@ -96751,9 +96908,9 @@ static int regvm_ctl_ops(JSContext *ctx, JSFunctionDef *fd, const uint8_t *bc, i
             max_depth = max_int(max_depth, d + np);
         }
     }
-    cur = js_malloc(ctx, ((size_t)max_depth + 4) * sizeof(int));
-    tmp = js_malloc(ctx, ((size_t)max_depth + 4) * sizeof(int));
-    etok = js_mallocz(ctx, (size_t)(total > 0 ? total : 1) * sizeof(int));
+    cur = lower_malloc(ctx, ((size_t)max_depth + 4) * sizeof(int));
+    tmp = lower_malloc(ctx, ((size_t)max_depth + 4) * sizeof(int));
+    etok = lower_mallocz(ctx, (size_t)(total > 0 ? total : 1) * sizeof(int));
     if (!cur || !tmp || !etok)
         goto done;
     seen[0] = 1;
@@ -96815,12 +96972,12 @@ static int regvm_ctl_ops(JSContext *ctx, JSFunctionDef *fd, const uint8_t *bc, i
     }
     rc = 0;
  done:
-    js_free(ctx, eoff);
-    js_free(ctx, work);
-    js_free(ctx, seen);
-    js_free(ctx, etok);
-    js_free(ctx, cur);
-    js_free(ctx, tmp);
+    lower_free(ctx, eoff);
+    lower_free(ctx, work);
+    lower_free(ctx, seen);
+    lower_free(ctx, etok);
+    lower_free(ctx, cur);
+    lower_free(ctx, tmp);
     return rc;
 }
 
@@ -96829,11 +96986,11 @@ static int regvm_baseline_ident(JSContext *ctx, JSRegBaseline *B)
 {
     int n = B->max_depth + 1, b;
 
-    B->ent = js_malloc(ctx, (size_t)(n > 0 ? n : 1) * sizeof(int));
-    B->out = js_malloc(ctx, (size_t)(n > 0 ? n : 1) * sizeof(int));
-    B->ent_off = js_malloc(ctx, (size_t)(B->n_blocks > 0 ? B->n_blocks : 1) *
+    B->ent = lower_malloc(ctx, (size_t)(n > 0 ? n : 1) * sizeof(int));
+    B->out = lower_malloc(ctx, (size_t)(n > 0 ? n : 1) * sizeof(int));
+    B->ent_off = lower_malloc(ctx, (size_t)(B->n_blocks > 0 ? B->n_blocks : 1) *
                             sizeof(int));
-    B->out_off = js_malloc(ctx, (size_t)(B->n_blocks > 0 ? B->n_blocks : 1) *
+    B->out_off = lower_malloc(ctx, (size_t)(B->n_blocks > 0 ? B->n_blocks : 1) *
                             sizeof(int));
     if (!B->ent || !B->out || !B->ent_off || !B->out_off)
         return -1;
@@ -96873,7 +97030,7 @@ static JSRegInsn *regvm_bl_add(JSRegBlOut *o)
         return NULL;
     if (o->n >= o->cap) {
         int nc = o->cap ? o->cap * 2 : 64;
-        JSRegInsn *ni = js_realloc(o->ctx, o->insn, (size_t)nc * sizeof(*ni));
+        JSRegInsn *ni = lower_realloc(o->ctx, o->insn, (size_t)nc * sizeof(*ni));
         if (!ni) {
             o->failed = 1;
             return NULL;
@@ -97030,13 +97187,13 @@ static int regvm_baseline_spill(JSContext *ctx, JSRegIR *ir,
     /* pc_to_insn indexes the pre-spill IR, and this pass inserts instructions,
        so `newidx[i]` maps old instruction `i` to the output index of the first
        instruction it produced. */
-    newidx = js_malloc(ctx, (size_t)(n > 0 ? n : 1) * sizeof(int));
+    newidx = lower_malloc(ctx, (size_t)(n > 0 ? n : 1) * sizeof(int));
     if (!newidx)
         return -1;
     /* room for the instructions the pass inserts, so the output rarely grows */
-    o.insn = js_malloc(ctx, (size_t)(n + n / 4 + 16) * sizeof(*o.insn));
+    o.insn = lower_malloc(ctx, (size_t)(n + n / 4 + 16) * sizeof(*o.insn));
     if (!o.insn) {
-        js_free(ctx, newidx);
+        lower_free(ctx, newidx);
         return -1;
     }
     o.cap = n + n / 4 + 16;
@@ -97058,7 +97215,7 @@ static int regvm_baseline_spill(JSContext *ctx, JSRegIR *ir,
                 if (o.n >= o.cap) {
                     JSRegInsn *ni;
                     o.cap *= 2;
-                    ni = js_realloc(ctx, o.insn, (size_t)o.cap * sizeof(*ni));
+                    ni = lower_realloc(ctx, o.insn, (size_t)o.cap * sizeof(*ni));
                     if (!ni)
                         goto fail;
                     o.insn = ni;
@@ -97167,16 +97324,16 @@ static int regvm_baseline_spill(JSContext *ctx, JSRegIR *ir,
             continue;
         pc_to_insn[k] = (oi >= n) ? o.n : newidx[oi];
     }
-    js_free(ctx, newidx);
-    js_free(ctx, ir->insns);
+    lower_free(ctx, newidx);
+    lower_free(ctx, ir->insns);
     ir->insns = o.insn;
     ir->n_insns = o.n;
     ir->uses_valid = 0;
     ir->cap = o.cap;
     return 0;
  fail:
-    js_free(ctx, newidx);
-    js_free(ctx, o.insn);
+    lower_free(ctx, newidx);
+    lower_free(ctx, o.insn);
     return -1;
 }
 
@@ -97225,8 +97382,8 @@ static __exception int js_regvm_build_baseline(JSContext *ctx, JSFunctionDef *fd
     }
     if (i <= 0)
         i = 1;
-    defined = js_mallocz(ctx, (size_t)i);
-    ent_phi = js_mallocz(ctx, (size_t)i * (size_t)(B.n_blocks > 0 ? B.n_blocks : 1));
+    defined = lower_mallocz(ctx, (size_t)i);
+    ent_phi = lower_mallocz(ctx, (size_t)i * (size_t)(B.n_blocks > 0 ? B.n_blocks : 1));
     if (!defined || !ent_phi)
         goto done;
     for (v = 0; v < i; v++)
@@ -97239,7 +97396,7 @@ static __exception int js_regvm_build_baseline(JSContext *ctx, JSFunctionDef *fd
     fd->regvm_var_count = fd->var_count;
     {
         /* The identity value array the caller would normally allocate. */
-        int *ident = js_malloc(ctx, (size_t)(i > 0 ? i : 1) * sizeof(int));
+        int *ident = lower_malloc(ctx, (size_t)(i > 0 ? i : 1) * sizeof(int));
         int refused = 0;
         const char *why = NULL;
         if (!ident)
@@ -97262,7 +97419,7 @@ static __exception int js_regvm_build_baseline(JSContext *ctx, JSFunctionDef *fd
                              NULL, NULL, NULL, NULL, defined,
                              NULL, NULL, 0 /* live_words */,
                              ident, i, i /* reg_count */, &refused, &why);
-        js_free(ctx, ident);
+        lower_free(ctx, ident);
         if (rc)
             goto done;
         if (refused) {
@@ -97296,8 +97453,8 @@ static __exception int js_regvm_build_baseline(JSContext *ctx, JSFunctionDef *fd
 
  done:
     regvm_baseline_free(ctx, &B);
-    js_free(ctx, defined);
-    js_free(ctx, ent_phi);
+    lower_free(ctx, defined);
+    lower_free(ctx, ent_phi);
     (void)b;
     return rc;
 }
