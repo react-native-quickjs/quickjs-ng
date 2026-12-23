@@ -14071,6 +14071,16 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
                 __builtin_prefetch(js_rc(rt->zpark[i + 8]), 1, 3);
             if (i + 4 < w)
                 __builtin_prefetch(((JSObject *)rt->zpark[i + 4])->prop, 0, 3);
+            if (i + 2 < w) {
+                /* the children's counts, early enough for the misses to finish before the object is released */
+                JSObject *q = (JSObject *)rt->zpark[i + 2];
+                int k, n = min_int(q->shape->prop_count, 4);
+
+                if (likely(q->class_id == JS_CLASS_OBJECT))
+                    for (k = 0; k < n; k++)
+                        if (JS_VALUE_HAS_REF_COUNT(q->prop[k].u.value))
+                            __builtin_prefetch(js_rc(JS_VALUE_GET_PTR(q->prop[k].u.value)), 1, 3);
+            }
             p = rt->zpark[i];
             assert(JS_REF_COUNT(p) == 0 && JS_GC_IN_ZCT(p));
             DRC_ST(drc_st_freed);
