@@ -1131,6 +1131,12 @@ struct JSRuntime {
         int32_t span[JS_TZ_CACHE]; /* the interval's number * 2 + 1, 0: empty */
         int16_t offset[JS_TZ_CACHE]; /* minutes; JS_TZ_CHANGES: not one offset for all of the interval */
     } tz_cache;
+    /* The fields of the date asked for last: a program reads year, month, day, ... of one date in turn. */
+    struct {
+        int64_t d; /* the time, moved by the offset of local time */
+        double fields[8];
+        bool valid;
+    } date_cache;
 };
 
 #if QJS_REGVM_RECORD
@@ -127057,6 +127063,12 @@ static __exception int get_date_fields(JSContext *ctx, JSValueConst obj,
         }
     }
 
+    fields[8] = tz;
+    if (likely(ctx->rt->date_cache.valid && ctx->rt->date_cache.d == d)) {
+        memcpy(fields, ctx->rt->date_cache.fields, sizeof(ctx->rt->date_cache.fields));
+        return true;
+    }
+    ctx->rt->date_cache.d = d;
     /* result is >= 0, we can use % */
     h = math_mod(d, 86400000);
     days = (d - h) / 86400000;
@@ -127085,7 +127097,8 @@ static __exception int get_date_fields(JSContext *ctx, JSValueConst obj,
     fields[5] = s;
     fields[6] = ms;
     fields[7] = wd;
-    fields[8] = tz;
+    memcpy(ctx->rt->date_cache.fields, fields, sizeof(ctx->rt->date_cache.fields));
+    ctx->rt->date_cache.valid = true;
     return true;
 }
 
