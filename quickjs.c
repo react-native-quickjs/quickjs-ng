@@ -97806,18 +97806,25 @@ typedef struct JSTDZName {
     int scope; /* in the function around */
 } JSTDZName;
 
+typedef struct JSTDZEntry {
+    JSAtom name;
+    uint32_t seen; /* the last mark; 0 in an unused entry */
+    int head;      /* the last variable of the name, or -1 for an argument only */
+} JSTDZEntry;
+
 typedef struct JSTDZState {
     JSContext *ctx;
-    uint32_t *seen;  /* by atom: the last mark */
+    /* What is known of a name (js_tdz_entry): a hash table with free entries, as large as the names of the source need. */
+    JSTDZEntry *entries;
+    uint32_t entry_mask, entry_count;
     uint32_t mark;
-    uint32_t atom_count;
     /* The variables of the function being worked on, by name (js_tdz_index). */
     uint32_t own;    /* its mark in `seen`: on the names of its variables and arguments */
-    int *head;       /* by atom: the last variable of the name, or -1 for an argument only */
     int *next;       /* by variable: the one of the same name before it, or -1 */
     int *scope_end;  /* by scope: the last scope inside it (scopes are numbered in the order they open) */
     uint8_t *to_top; /* by scope: whether its chain of variables runs on into scope 0 */
     int next_size, scope_size;
+    JSTDZEntry first_entries[32];
 } JSTDZState;
 
 typedef struct JSTDZFunc {
@@ -97832,6 +97839,45 @@ typedef struct JSTDZFunc {
 
 #define TDZ_NOT_FOUND (-1)
 #define TDZ_ARGUMENT  (-2)
+
+/* The entry of the name, or the unused one where it belongs. */
+static inline JSTDZEntry *js_tdz_lookup(const JSTDZState *st, JSAtom name)
+{
+    uint32_t i = name * 0x9E3779B1u;
+
+    for (i ^= i >> 15;; i++) {
+        JSTDZEntry *e = &st->entries[i & st->entry_mask];
+        if (e->seen == 0 || e->name == name)
+            return e;
+    }
+}
+
+/* The entry of the name, made if there is none: the caller sets `seen` at once. NULL when out of memory. */
+static JSTDZEntry *js_tdz_entry(JSTDZState *st, JSAtom name)
+{
+    JSTDZEntry *e = js_tdz_lookup(st, name), *old = st->entries;
+    uint32_t i, size = st->entry_mask + 1;
+
+    if (e->seen != 0)
+        return e;
+    if (st->entry_count >= size / 2) {
+        JSTDZEntry *t = js_mallocz(st->ctx, sizeof(t[0]) * size * 4);
+        if (!t)
+            return NULL;
+        st->entries = t;
+        st->entry_mask = size * 4 - 1;
+        for (i = 0; i < size; i++) {
+            if (old[i].seen != 0)
+                *js_tdz_lookup(st, old[i].name) = old[i];
+        }
+        if (old != st->first_entries)
+            js_free(st->ctx, old);
+        e = js_tdz_lookup(st, name);
+    }
+    st->entry_count++;
+    e->name = name;
+    return e;
+}
 
 /* Prepares js_tdz_find for the names of the function; its scopes are linked. */
 static int js_tdz_index(JSTDZState *st, JSFunctionDef *fd)
@@ -97855,15 +97901,21 @@ static int js_tdz_index(JSTDZState *st, JSFunctionDef *fd)
         st->scope_size = size;
     }
     for (i = 0; i < fd->arg_count; i++) {
-        st->seen[fd->args[i].var_name] = st->own;
-        st->head[fd->args[i].var_name] = -1;
+        JSTDZEntry *e = js_tdz_entry(st, fd->args[i].var_name);
+
+        if (!e)
+            return -1;
+        e->seen = st->own;
+        e->head = -1;
     }
     for (i = 0; i < fd->var_count; i++) {
-        JSAtom name = fd->vars[i].var_name;
+        JSTDZEntry *e = js_tdz_entry(st, fd->vars[i].var_name);
 
-        st->next[i] = st->seen[name] == st->own ? st->head[name] : -1;
-        st->seen[name] = st->own;
-        st->head[name] = i;
+        if (!e)
+            return -1;
+        st->next[i] = e->seen == st->own ? e->head : -1;
+        e->seen = st->own;
+        e->head = i;
     }
     for (i = 0; i < fd->scope_count; i++) {
         st->scope_end[i] = i;
@@ -97882,10 +97934,11 @@ static int js_tdz_index(JSTDZState *st, JSFunctionDef *fd)
 static int js_tdz_find(const JSTDZState *st, JSFunctionDef *fd, JSAtom name, int scope)
 {
     int i, best = -1, best_scope = -1, top = -1;
+    const JSTDZEntry *e = js_tdz_lookup(st, name);
 
-    if (st->seen[name] != st->own)
+    if (e->seen != st->own)
         return TDZ_NOT_FOUND;
-    for (i = st->head[name]; i >= 0; i = st->next[i]) {
+    for (i = e->head; i >= 0; i = st->next[i]) {
         int level = fd->vars[i].scope_level;
 
         if (level == 0)
@@ -97969,11 +98022,14 @@ static int js_tdz_free_names(JSTDZState *st, JSFunctionDef *fd)
     added = ++st->mark;
 #define TDZ_NAME(name_, scope_) do { \
         JSAtom n_ = (name_); \
-        if (st->seen[n_] != added && (st->seen[n_] != own || js_tdz_find(st, fd, n_, (scope_)) == TDZ_NOT_FOUND)) { \
+        JSTDZEntry *e_ = js_tdz_entry(st, n_); \
+        if (!e_) \
+            return -1; \
+        if (e_->seen != added && (e_->seen != own || js_tdz_find(st, fd, n_, (scope_)) == TDZ_NOT_FOUND)) { \
+            if (e_->seen != own) \
+                e_->seen = added; \
             if (js_tdz_add_name(st->ctx, fd, n_)) \
                 return -1; \
-            if (st->seen[n_] != own) \
-                st->seen[n_] = added; \
         } } while (0)
     for (pos = 0; pos < fd->byte_code.size; pos += opcode_info[op].size) {
         op = buf[pos];
@@ -98164,9 +98220,26 @@ static int js_tdz_prove_tree(JSTDZState *st, JSFunctionDef *fd)
     return 0;
 }
 
+/* Whether a function of the tree has a variable that the proof can be about. */
+static bool js_tdz_any(const JSFunctionDef *fd)
+{
+    struct list_head *el;
+    int i;
+
+    for (i = 0; i < fd->var_count; i++) {
+        if (fd->vars[i].is_lexical && fd->vars[i].scope_level > 0)
+            return true;
+    }
+    list_for_each(el, &fd->child_list) {
+        if (js_tdz_any(list_entry(el, JSFunctionDef, link)))
+            return true;
+    }
+    return false;
+}
+
 static int js_tdz_prove(JSContext *ctx, JSFunctionDef *fd)
 {
-    JSTDZState st = { .ctx = ctx, .atom_count = ctx->rt->atom_size };
+    JSTDZState st;
     int ret;
 
     if (!js_tdz_elim_on())
@@ -98175,11 +98248,17 @@ static int js_tdz_prove(JSContext *ctx, JSFunctionDef *fd)
     if (fd->regvm_fast)
         return 0;
 #endif
-    st.seen = js_mallocz(ctx, sizeof(st.seen[0]) * st.atom_count);
-    st.head = js_malloc(ctx, sizeof(st.head[0]) * st.atom_count);
-    ret = st.seen && st.head ? js_tdz_prove_tree(&st, fd) : -1;
-    js_free(ctx, st.seen);
-    js_free(ctx, st.head);
+    if (js_check_stack_overflow(ctx->rt, 0))
+        return JS_ThrowStackOverflow(ctx), -1;
+    if (!js_tdz_any(fd))
+        return 0;
+    memset(&st, 0, sizeof(st));
+    st.ctx = ctx;
+    st.entries = st.first_entries;
+    st.entry_mask = countof(st.first_entries) - 1;
+    ret = js_tdz_prove_tree(&st, fd);
+    if (st.entries != st.first_entries)
+        js_free(ctx, st.entries);
     js_free(ctx, st.next);
     js_free(ctx, st.scope_end);
     return ret < 0 ? -1 : 0;
