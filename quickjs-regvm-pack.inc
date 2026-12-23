@@ -3669,7 +3669,7 @@ static int pk_read_body(BCReaderState *s, JSFunctionBytecode *b, uint32_t body_l
         }
         if (b->pack_scopes) {
             int64_t level = pk_get_num(&r, PK_HEAD, PK_H_SCOPE), link = pk_get_num(&r, PK_HEAD, PK_H_SCOPENEXT);
-            if (level < INT32_MIN || level > INT32_MAX || link < -1 || link >= (int64_t)b->local_count)
+            if (level < INT32_MIN || level > INT32_MAX || link < ARG_SCOPE_END || link >= (int64_t)b->local_count)
                 goto bad;
             vd->scope_level = level;
             vd->scope_next = link;
