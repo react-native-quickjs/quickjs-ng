@@ -56937,7 +56937,7 @@ typedef struct JSParseState {
     JSFunctionDef *cur_func;
     bool is_module; /* parsing a module */
     bool allow_html_comments;
-    struct JSParenMemo *paren_memo; /* js_parse_skip_parens_token results, by the position of the '(' */
+    struct JSParenMemo *paren_memo; /* js_parse_skip_parens_token results, by the position of the '(', '[' or '{' */
     uint32_t paren_memo_mask, paren_memo_count;
 } JSParseState;
 
@@ -61217,7 +61217,7 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
     int last_tok, tok = TOK_EOF;
     int c, tok_len, bits = 0;
 
-    if (s->token.val == '(') {
+    if (s->token.val == '(' || s->token.val == '[' || s->token.val == '{') {
         JSParenMemo *me = paren_memo_find(s, s->token.ptr);
         if (me) {
             if (pbits)
@@ -61238,7 +61238,9 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
         case '{':
             if (level >= sizeof(state))
                 goto done;
-            lptr[level] = (s->token.val == '(') ? s->token.ptr : NULL;
+            /* a '{' after ')' begins a body and a '[' after an operand an index: nobody asks for these */
+            lptr[level] = s->token.val == '(' || (s->token.val == '{' ? last_tok != ')' : last_tok != TOK_IDENT && last_tok != ')' && last_tok != ']') ?
+                s->token.ptr : NULL;
             lbits[level] = 0;
             lcnt[level] = assign_count;
             state[level++] = s->token.val;
@@ -61246,14 +61248,15 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
         case ')':
             if (state[--level] != '(')
                 goto done;
+            goto closed;
+        case ']':
+            if (state[--level] != '[')
+                goto done;
+        closed:
             if (lptr[level]) {
                 pend_ptr = lptr[level];
                 pend_bits = lbits[level] | (lcnt[level] != assign_count ? SKIP_HAS_ASSIGNMENT : 0);
             }
-            break;
-        case ']':
-            if (state[--level] != '[')
-                goto done;
             break;
         case '}':
             c = state[--level];
@@ -61271,7 +61274,7 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
             } else if (c != '{') {
                 goto done;
             }
-            break;
+            goto closed;
         case TOK_TEMPLATE:
         handle_template:
             if (s->token.u.str.sep != '`') {
