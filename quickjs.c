@@ -99201,10 +99201,18 @@ static void js_set_pc2line(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode
 }
 
 #if QJS_REGVM
+typedef struct JSLateSizes {
+    uint32_t code_len;
+    uint32_t label_count;
+    uint32_t jump_size;
+    uint32_t source_loc_size;
+} JSLateSizes;
+
 /* What the lowering of a function needs that its JSFunctionBytecode does not have: the program resolve_variables made and the numbers of
    its special variables. The variables, the constants, the names and the position are in the function already.
    Most functions of a program never run, so it is kept small: the arrays that follow the header are, in this order, the numbers of the
-   special variables that exist, the labels and the packed program. */
+   special variables that exist, the labels and the packed program. In that of a large function (js_late_is_large) the JSLateSizes come
+   before them, the labels are JSLateLargeLabels, and the sizes in the header are not used. */
 typedef struct JSLateBody {
     JSObjLitSite *objlit_sites;
     uint32_t packed_len;
@@ -99219,6 +99227,7 @@ typedef struct JSLateBody {
     uint16_t regvm_fast : 1;
     uint16_t baseline_first : 1; /* see js_late_call */
     uint16_t has_loop : 1;       /* and its loop heads count */
+    uint16_t large : 1;
     uint16_t data[];
 } JSLateBody;
 
@@ -99229,6 +99238,7 @@ typedef struct JSBaselineBlock {
     uint32_t active;  /* their number */
     uint32_t loop_count;
     uint32_t loop_limit; /* the loop heads that one of them passes before it leaves the program */
+    bool started;     /* a call has run it: the next one replaces it */
     uint8_t code[];   /* the labels of the loop heads (uint16_t), then the program */
 } JSBaselineBlock;
 
@@ -99261,27 +99271,31 @@ typedef struct JSLateLabel {
     uint16_t ref_count, pos; /* pos: LabelSlot.pos2, or 0xffff */
 } JSLateLabel;
 
-/* A longer program is lowered at once. Within the limits no lowering can fail for the size of the function (operand stack, registers,
-   constants), so such an error is still reported when the source is compiled. */
+typedef struct JSLateLargeLabel {
+    uint32_t ref_count;
+    int pos; /* LabelSlot.pos2 */
+} JSLateLargeLabel;
+
+/* Within these limits no lowering can fail for the size of the function (operand stack, registers, constants), so nothing is lowered before the
+   first call. A larger function gets its baseline program when the source is compiled, which reports such an error. */
 #define JS_LATE_MAX_CODE 16384
 #define JS_LATE_MAX_VALUES 4096
 
 /* C stack the lowering may need. */
 #define JS_LATE_STACK (16 * 1024)
 
-static bool js_can_lower_late(const JSFunctionDef *fd)
+static bool js_late_is_large(const JSFunctionDef *fd)
 {
     int i;
 
-    if (!fd->lower_late || fd->parent == NULL || fd->byte_code.size > JS_LATE_MAX_CODE ||
-        fd->arg_count + fd->var_count > JS_LATE_MAX_VALUES || fd->cpool_count > JS_LATE_MAX_VALUES ||
-        fd->label_count > JS_LATE_MAX_CODE || fd->jump_size > JS_LATE_MAX_CODE || fd->source_loc_size > JS_LATE_MAX_CODE ||
-        fd->objlit_count > JS_LATE_MAX_CODE)
-        return false;
+    if (fd->byte_code.size > JS_LATE_MAX_CODE || fd->arg_count + fd->var_count > JS_LATE_MAX_VALUES ||
+        fd->cpool_count > JS_LATE_MAX_VALUES || fd->label_count > JS_LATE_MAX_CODE || fd->jump_size > JS_LATE_MAX_CODE ||
+        fd->source_loc_size > JS_LATE_MAX_CODE || fd->objlit_count > JS_LATE_MAX_CODE)
+        return true;
     for (i = 0; i < fd->label_count; i++)
         if ((unsigned)fd->label_slots[i].ref_count > UINT16_MAX)
-            return false;
-    return true;
+            return true;
+    return false;
 }
 
 /* The number of the special variable `i`. */
@@ -99309,14 +99323,33 @@ static int js_late_special_count(const JSLateBody *l)
     return n;
 }
 
-static JSLateLabel *js_late_labels(const JSLateBody *l)
+#define JS_LATE_LARGE_DATA (sizeof(JSLateSizes) / sizeof(uint16_t))
+_Static_assert(offsetof(JSLateBody, data) % sizeof(uint32_t) == 0, "the sizes and the labels of a large function are aligned");
+
+static JSLateSizes js_late_sizes(const JSLateBody *l)
 {
-    return (JSLateLabel *)(l->data + js_late_special_count(l));
+    JSLateSizes s = { l->code_len, l->label_count, l->jump_size, l->source_loc_size };
+
+    return l->large ? *(const JSLateSizes *)l->data : s;
+}
+
+static uint16_t *js_late_specials(const JSLateBody *l)
+{
+    return (uint16_t *)l->data + (l->large ? JS_LATE_LARGE_DATA : 0);
+}
+
+/* JSLateLabel, or JSLateLargeLabel */
+static void *js_late_labels(const JSLateBody *l)
+{
+    int n = js_late_special_count(l);
+
+    return js_late_specials(l) + (l->large ? (n + 1) & ~1 : n);
 }
 
 static uint8_t *js_late_code(const JSLateBody *l)
 {
-    return (uint8_t *)(js_late_labels(l) + l->label_count);
+    return (uint8_t *)js_late_labels(l) +
+        (l->large ? js_late_sizes(l).label_count * sizeof(JSLateLargeLabel) : l->label_count * sizeof(JSLateLabel));
 }
 
 static size_t js_late_body_size(const struct JSLateBody *l)
@@ -99487,9 +99520,10 @@ static bool js_late_baseline_first(const JSFunctionDef *fd, bool *phas_loop)
 static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode *b)
 {
     int len = fd->byte_code.size, i, n = 0, packed_len;
-    bool has_loop;
+    bool has_loop, large = js_late_is_large(fd);
     JSLateBody *l;
-    JSLateLabel *labels;
+    uint16_t *specials;
+    size_t size;
     uint8_t *packed;
 
     for (i = 0; i < 9; i++)
@@ -99498,32 +99532,46 @@ static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, 
     if (!packed)
         return -1;
     packed_len = js_late_pack(packed, fd->byte_code.buf, len) - packed;
-    l = js_malloc(ctx, sizeof(*l) + n * sizeof(l->data[0]) + fd->label_count * sizeof(JSLateLabel) + packed_len);
+    size = sizeof(*l) + packed_len;
+    if (large)
+        size += sizeof(JSLateSizes) + ((n + 1) & ~1) * sizeof(l->data[0]) + fd->label_count * sizeof(JSLateLargeLabel);
+    else
+        size += n * sizeof(l->data[0]) + fd->label_count * sizeof(JSLateLabel);
+    l = js_malloc(ctx, size);
     if (!l) {
         js_free(ctx, packed);
         return -1;
     }
+    l->large = large;
     l->special = 0;
+    specials = js_late_specials(l);
     for (i = n = 0; i < 9; i++) {
         int idx = *js_late_special(fd, i);
         if (idx >= 0) {
             l->special |= 1 << i;
-            l->data[n++] = idx;
+            specials[n++] = idx;
         }
     }
-    l->code_len = len;
-    l->label_count = fd->label_count;
-    l->jump_size = fd->jump_size;
-    l->source_loc_size = fd->source_loc_size;
+    if (large) {
+        *(JSLateSizes *)l->data = (JSLateSizes){ len, fd->label_count, fd->jump_size, fd->source_loc_size };
+        l->code_len = l->label_count = l->jump_size = l->source_loc_size = 0;
+    } else {
+        l->code_len = len;
+        l->label_count = fd->label_count;
+        l->jump_size = fd->jump_size;
+        l->source_loc_size = fd->source_loc_size;
+    }
     l->has_eval_call = fd->has_eval_call;
     l->outer_eval = regvm_eval_around(fd);
     l->regvm_fast = fd->regvm_fast;
     l->baseline_first = js_late_baseline_first(fd, &has_loop);
     l->has_loop = has_loop;
-    labels = js_late_labels(l);
     for (i = 0; i < fd->label_count; i++) {
-        labels[i].ref_count = fd->label_slots[i].ref_count;
-        labels[i].pos = fd->label_slots[i].pos2;
+        const LabelSlot *ls = &fd->label_slots[i];
+        if (large)
+            ((JSLateLargeLabel *)js_late_labels(l))[i] = (JSLateLargeLabel){ ls->ref_count, ls->pos2 };
+        else
+            ((JSLateLabel *)js_late_labels(l))[i] = (JSLateLabel){ ls->ref_count, ls->pos2 };
     }
     l->packed_len = packed_len;
     memcpy(js_late_code(l), packed, packed_len);
@@ -99716,9 +99764,11 @@ static __exception int js_late_prepare(JSContext *ctx, JSFunctionBytecode *b, in
     JSObjLitSite *sites = l->objlit_sites;
     JSFunctionDef *fd = &r->fd;
     int i, k, ret = -1, shift = how == JS_LATE_ENTER ? JS_LATE_ENTER_SIZE : 0;
-    int len = l->code_len + shift;
+    JSLateSizes sizes = js_late_sizes(l);
+    int len = sizes.code_len + shift;
     uint8_t *code;
-    JSLateLabel *labels;
+    const uint16_t *specials;
+    const void *labels;
 
     /* the passes allocate: the constants must be traced */
     js_fnbc_gc_force_trace(ctx->rt, b);
@@ -99729,7 +99779,7 @@ static __exception int js_late_prepare(JSContext *ctx, JSFunctionBytecode *b, in
     init_list_head(&fd->child_list);
     js_dbuf_init(ctx, &fd->byte_code);
     js_dbuf_init(ctx, &fd->pc2line);
-    fd->label_slots = js_malloc(ctx, sizeof(fd->label_slots[0]) * max_int(l->label_count, 1));
+    fd->label_slots = js_malloc(ctx, sizeof(fd->label_slots[0]) * max_int(sizes.label_count, 1));
     fd->cpool = js_malloc(ctx, sizeof(fd->cpool[0]) * max_int(b->cpool_count, 1));
     code = js_malloc(ctx, len);
     if (how != JS_LATE_OPTIMIZE && l->objlit_count && fd->label_slots && fd->cpool && code)
@@ -99745,18 +99795,25 @@ static __exception int js_late_prepare(JSContext *ctx, JSFunctionBytecode *b, in
     if (b->cpool_count)
         memcpy(fd->cpool, b->cpool, sizeof(fd->cpool[0]) * b->cpool_count);
     fd->cpool_count = fd->cpool_size = b->cpool_count;
-    fd->label_count = l->label_count;
+    fd->label_count = sizes.label_count;
     labels = js_late_labels(l);
-    for (i = 0; i < l->label_count; i++) {
+    for (i = 0; i < sizes.label_count; i++) {
         LabelSlot *ls = &fd->label_slots[i];
-        ls->ref_count = labels[i].ref_count;
+        if (l->large) {
+            const JSLateLargeLabel *from = (const JSLateLargeLabel *)labels + i;
+            ls->ref_count = from->ref_count;
+            ls->pos2 = from->pos < 0 ? -1 : from->pos + shift;
+        } else {
+            const JSLateLabel *from = (const JSLateLabel *)labels + i;
+            ls->ref_count = from->ref_count;
+            ls->pos2 = from->pos == 0xffff ? -1 : from->pos + shift;
+        }
         ls->pos = ls->addr = -1;
-        ls->pos2 = labels[i].pos == 0xffff ? -1 : labels[i].pos + shift;
         ls->first_reloc = NULL;
     }
-    js_late_unpack(code + shift, l->code_len, js_late_code(l));
+    js_late_unpack(code + shift, sizes.code_len, js_late_code(l));
     if (how != JS_LATE_OPTIMIZE)
-        js_late_dup_atoms(ctx, code + shift, l->code_len);
+        js_late_dup_atoms(ctx, code + shift, sizes.code_len);
     if (shift) {
         code[0] = OP_special_object;
         code[1] = OP_SPECIAL_OBJECT_LOOP_ENTRY;
@@ -99789,10 +99846,11 @@ static __exception int js_late_prepare(JSContext *ctx, JSFunctionBytecode *b, in
     fd->var_ref_count = b->var_ref_count;
     fd->closure_var = b->closure_var;
     fd->closure_var_count = b->closure_var_count;
-    fd->jump_size = l->jump_size + (shift != 0);
-    fd->source_loc_size = l->source_loc_size;
+    fd->jump_size = sizes.jump_size + (shift != 0);
+    fd->source_loc_size = sizes.source_loc_size;
+    specials = js_late_specials(l);
     for (i = k = 0; i < 9; i++)
-        *js_late_special(fd, i) = (l->special >> i) & 1 ? l->data[k++] : -1;
+        *js_late_special(fd, i) = (l->special >> i) & 1 ? specials[k++] : -1;
     fd->outer_eval = l->outer_eval;
     fd->regvm_fast = l->regvm_fast || how == JS_LATE_BASELINE;
     fd->loop_marks = how == JS_LATE_BASELINE && l->has_loop;
@@ -99903,7 +99961,8 @@ static void js_late_commit(JSContext *ctx, JSFunctionBytecode *b, JSLateLowered 
         nb->call = base ? base->call : NULL;
         nb->active = base ? base->active : 0;
         nb->loop_count = fd->loop_count;
-        nb->loop_limit = js_loop_limit(l->code_len);
+        nb->loop_limit = js_loop_limit(js_late_sizes(l).code_len);
+        nb->started = base && base->started;
         if (fd->loop_count)
             memcpy(nb->code, fd->loop_labels, fd->loop_count * sizeof(fd->loop_labels[0]));
     }
@@ -99978,10 +100037,14 @@ static __exception int js_lower_late_function(JSContext *ctx, JSFunctionBytecode
     return 0;
 }
 
-/* Whether the next call of the function runs a baseline program. One that has a baseline program ran it before. */
+/* Whether the next call of the function runs a baseline program. */
 static bool js_late_waits(const JSFunctionBytecode *b)
 {
-    return b->is_lazy && !js_has_baseline(b) && b->late->baseline_first && !b->lazy_failed;
+    if (!b->is_lazy)
+        return false;
+    if (js_has_baseline(b))
+        return !((JSBaselineBlock *)b->late_block)->started; /* a large function can have it before its first call */
+    return b->late->baseline_first && !b->lazy_failed;
 }
 
 /* The caches and the frame's program are read from the frame after every call only where the threaded interpreter runs alone. */
@@ -100078,6 +100141,8 @@ static __exception int js_late_call(JSContext *ctx, JSFunctionBytecode *b)
         return js_lower_late_function(ctx, b, b->late->baseline_first && !b->lazy_failed ? JS_LATE_BASELINE : JS_LATE_OPTIMIZE);
     base = b->late_block;
     JS_LATE_ASSERT(base->active == js_count_activations(ctx->rt, b));
+    if (!base->started)
+        return 0;
     if (base->active != 0) {
 #if JS_LATE_SPLIT
         js_late_split(ctx, b);
@@ -100085,6 +100150,21 @@ static __exception int js_late_call(JSContext *ctx, JSFunctionBytecode *b)
         return 0;
     }
     return js_lower_late_function(ctx, b, JS_LATE_REPLACE);
+}
+
+/* Gives a large function its baseline program while the source is compiled; one that cannot have it is optimized. */
+static __exception int js_lower_large_function(JSContext *ctx, JSFunctionBytecode *b)
+{
+    int ret;
+
+    b->late_no_scan = 1; /* nothing of the source has run: it is scanned before it does */
+    ret = js_lower_late_function(ctx, b, JS_LATE_BASELINE);
+    if (ret) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        ret = js_lower_late_function(ctx, b, JS_LATE_OPTIMIZE);
+    }
+    b->late_no_scan = 0;
+    return ret;
 }
 
 #ifdef QJS_LATE_CHECK
@@ -100216,6 +100296,7 @@ static no_inline JSValue js_call_baseline(JSContext *caller_ctx, JSValueConst fu
             call.vals = alloca(size);
     }
     base->call = &call;
+    base->started = true;
     base->active++;
     JS_LATE_ASSERT(base->active != 0);
     rt->baseline_call = &call;
@@ -100327,6 +100408,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     int closure_var_offset, vardefs_offset;
 #if QJS_REGVM
     int regvm_offset = 0;
+    bool large = false, has_loop; /* large: the first call's program is made now */
 #endif
 
     if (fd->d3_fused > 0) {
@@ -100415,7 +100497,11 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 #endif
 
 #if QJS_REGVM
-    late = js_can_lower_late(fd);
+    late = fd->lower_late && fd->parent != NULL;
+    large = late && js_late_is_large(fd);
+    /* one that would run a loop in its baseline program that it cannot leave is optimized now */
+    if (large && (fd->objlit_count > UINT16_MAX || fd->label_count > UINT16_MAX || !js_late_baseline_first(fd, &has_loop)))
+        late = large = false;
 #endif
     if (!late && js_lower_function(ctx, fd, &stack_size))
         goto fail;
@@ -100588,6 +100674,12 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     js_free(ctx, fd->block_funcs);
     js_free(ctx, fd->lift_calls);
     js_free(ctx, fd);
+#if QJS_REGVM
+    if (large && js_lower_large_function(ctx, b)) {
+        JS_FreeValue(ctx, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
+        return JS_EXCEPTION;
+    }
+#endif
     return JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b);
  fail:
     js_free_function_def(ctx, fd);
