@@ -46789,6 +46789,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
 #endif
             L_ROP_define_method:
             L_ROP_define_method_computed: {
+                REGVM_CAPTURE_IP_MONO(rpc - 1);
                 int o = RD_REG();
                 int k = -1;
                 JSAtom atom;
@@ -47717,6 +47718,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
             }
             /* Dynamic import borrows its operands. */
             L_ROP_dynamic_import: {
+                REGVM_CAPTURE_IP_MONO(rpc - 1);
                 int d = RD_REG();
                 int spec = RD_REG();
                 int opts = RD_REG();
@@ -50270,6 +50272,7 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
 
         case ROP_dynamic_import:
      {
+                    f->cap_ip = rpc - 1;
                     int d = RD_REG();
                     int spec = RD_REG();
                     int opts = RD_REG();
@@ -53186,6 +53189,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
         CASE(OP_define_method_computed):
             {
+                sf->cur_pc = pc; /* the name may be made by program code */
                 JSColdHandlerResult r = js_cold_define_method_computed(ctx, opcode, pc, sp);
                 sp = JS_COLD_HANDLER_SP(r);
                 pc += 1;
@@ -68309,6 +68313,9 @@ done:
  exception:
     JS_FreeValue(ctx, attributes_obj);
     err = JS_GetException(ctx);
+    /* the error rejects the promise and never passes the frame that would give it a stack */
+    if (needs_backtrace(err))
+        build_backtrace(ctx, err, JS_UNDEFINED, NULL, 0, 0, 0);
     ret = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, vc(&err));
     JS_FreeValue(ctx, ret);
     JS_FreeValue(ctx, err);

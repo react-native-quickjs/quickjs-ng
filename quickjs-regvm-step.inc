@@ -2079,6 +2079,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_dynamic_import(uint8_t *ip, JSValue *fr, JS
     int argc = rf->argc;
     (void)b; (void)p; (void)pic; (void)rpc; (void)op; (void)ret_val; (void)regs; (void)arg_buf; (void)argc;
  {
+                REGVM_CAPTURE_IP_MONO(rpc - 1);
                 int d = RD_REG();
                 int spec = RD_REG();
                 int opts = RD_REG();
