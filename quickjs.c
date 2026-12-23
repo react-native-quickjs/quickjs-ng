@@ -59682,7 +59682,7 @@ static JSGlobalVar *add_global_var(JSContext *ctx, JSFunctionDef *s,
     return hf;
 }
 
-#define BLOCK_FUNC_VAR_SIZE 8 /* OP_dup, OP_scope_put_var */
+#define BLOCK_FUNC_VAR_SIZE 14 /* OP_scope_get_var, OP_scope_put_var */
 
 static int add_block_func(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope_level, int pos, int var_idx)
 {
@@ -59696,6 +59696,18 @@ static int add_block_func(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int sc
     bf->pos = pos;
     bf->var_idx = var_idx;
     return 0;
+}
+
+/* Whether a function of that name before this one in the same block assigns the `var`: then this one does too. */
+static bool has_block_func(JSFunctionDef *fd, JSAtom name)
+{
+    int i;
+
+    for (i = 0; i < fd->block_func_count; i++) {
+        if (fd->block_funcs[i].name == name && fd->block_funcs[i].scope_level == fd->scope_level)
+            return true;
+    }
+    return false;
 }
 
 /* A lexical declaration of `name` is added to the current scope. A function of that name in a block inside this scope makes no `var`: a
@@ -59713,7 +59725,8 @@ static void cancel_block_func_vars(JSContext *ctx, JSFunctionDef *fd, JSAtom nam
             i++;
             continue;
         }
-        JS_FreeAtom(ctx, get_u32(code + 2));
+        JS_FreeAtom(ctx, get_u32(code + 1));
+        JS_FreeAtom(ctx, get_u32(code + 8));
         memset(code, OP_nop, BLOCK_FUNC_VAR_SIZE);
         fd->block_func_count--;
         memmove(&fd->block_funcs[i], &fd->block_funcs[i + 1], (fd->block_func_count - i) * sizeof(fd->block_funcs[0]));
@@ -98451,7 +98464,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
     if (func_type == JS_PARSE_FUNC_VAR) {
         if (!fd->is_strict_mode
         && func_kind == JS_FUNC_NORMAL
-        &&  find_lexical_decl(ctx, fd, func_name, fd->scope_first, false) < 0
+        &&  (find_lexical_decl(ctx, fd, func_name, fd->scope_first, false) < 0 || has_block_func(fd, func_name))
         &&  !((func_idx = find_var(ctx, fd, func_name)) >= 0 && (func_idx & ARGUMENT_VAR_OFFSET))
         &&  !(func_name == JS_ATOM_arguments && fd->has_arguments_binding)) {
             create_func_var = true;
@@ -98921,8 +98934,13 @@ done:
                 }
             }
         } else if (func_type == JS_PARSE_FUNC_VAR) {
-            emit_op(s, OP_fclosure);
-            emit_u32(s, idx);
+            /* The `var` gets the value that the block's variable has here: the function made when the block was entered, or what was
+               assigned since. */
+            bool copy_var = create_func_var && lexical_func_idx >= 0;
+            if (!copy_var) {
+                emit_op(s, OP_fclosure);
+                emit_u32(s, idx);
+            }
             if (create_func_var) {
                 if (s->cur_func->is_global_var) {
                     JSGlobalVar *hf;
@@ -98936,11 +98954,17 @@ done:
                        checks) */
                     hf->scope_level = 0;
                     hf->force_init = s->cur_func->is_strict_mode;
-                    if (add_block_func(ctx, s->cur_func, func_name, s->cur_func->scope_level, s->cur_func->byte_code.size,
-                                       s->cur_func->global_var_count - 1))
+                    if (copy_var && add_block_func(ctx, s->cur_func, func_name, s->cur_func->scope_level, s->cur_func->byte_code.size,
+                                                   s->cur_func->global_var_count - 1))
                         goto fail;
                     /* store directly into global var, bypass lexical scope */
-                    emit_op(s, OP_dup);
+                    if (copy_var) {
+                        emit_op(s, OP_scope_get_var);
+                        emit_atom(s, func_name);
+                        emit_u16(s, s->cur_func->scope_level);
+                    } else {
+                        emit_op(s, OP_dup);
+                    }
                     emit_op(s, OP_scope_put_var);
                     emit_atom(s, func_name);
                     emit_u16(s, 0);
@@ -98953,10 +98977,16 @@ done:
                             goto fail;
                         s->cur_func->vars[func_idx].is_block_func_var = 1;
                     }
-                    if (add_block_func(ctx, s->cur_func, func_name, s->cur_func->scope_level, s->cur_func->byte_code.size, func_idx))
+                    if (copy_var && add_block_func(ctx, s->cur_func, func_name, s->cur_func->scope_level, s->cur_func->byte_code.size, func_idx))
                         goto fail;
                     /* store directly into local var, bypass lexical catch scope */
-                    emit_op(s, OP_dup);
+                    if (copy_var) {
+                        emit_op(s, OP_scope_get_var);
+                        emit_atom(s, func_name);
+                        emit_u16(s, s->cur_func->scope_level);
+                    } else {
+                        emit_op(s, OP_dup);
+                    }
                     emit_op(s, OP_scope_put_var);
                     emit_atom(s, func_name);
                     emit_u16(s, 0);
@@ -98965,7 +98995,8 @@ done:
             if (lexical_func_idx >= 0) {
                 /* lexical variable will be initialized upon entering scope */
                 s->cur_func->vars[lexical_func_idx].func_pool_idx = idx;
-                emit_op(s, OP_drop);
+                if (!copy_var)
+                    emit_op(s, OP_drop);
             } else {
                 /* store function object into its lexical name */
                 /* XXX: could use OP_put_loc directly */
