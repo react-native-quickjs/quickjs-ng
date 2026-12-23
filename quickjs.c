@@ -64405,17 +64405,44 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
     return 0;
 }
 
-/* allowed parse_flags: PF_IN_ACCEPTED */
+/* The precedence of a binary operator, 1 for those that bind most, and its opcode; 0 for another token. */
+static int js_binary_operator(int tok, int parse_flags, int *popcode)
+{
+    switch (tok) {
+    case '*':               *popcode = OP_mul;          return 1;
+    case '/':               *popcode = OP_div;          return 1;
+    case '%':               *popcode = OP_mod;          return 1;
+    case '+':               *popcode = OP_add;          return 2;
+    case '-':               *popcode = OP_sub;          return 2;
+    case TOK_SHL:           *popcode = OP_shl;          return 3;
+    case TOK_SAR:           *popcode = OP_sar;          return 3;
+    case TOK_SHR:           *popcode = OP_shr;          return 3;
+    case '<':               *popcode = OP_lt;           return 4;
+    case '>':               *popcode = OP_gt;           return 4;
+    case TOK_LTE:           *popcode = OP_lte;          return 4;
+    case TOK_GTE:           *popcode = OP_gte;          return 4;
+    case TOK_INSTANCEOF:    *popcode = OP_instanceof;   return 4;
+    case TOK_IN:            *popcode = OP_in;           return parse_flags & PF_IN_ACCEPTED ? 4 : 0;
+    case TOK_EQ:            *popcode = OP_eq;           return 5;
+    case TOK_NEQ:           *popcode = OP_neq;          return 5;
+    case TOK_STRICT_EQ:     *popcode = OP_strict_eq;    return 5;
+    case TOK_STRICT_NEQ:    *popcode = OP_strict_neq;   return 5;
+    case '&':               *popcode = OP_and;          return 6;
+    case '^':               *popcode = OP_xor;          return 7;
+    case '|':               *popcode = OP_or;           return 8;
+    default:                                            return 0;
+    }
+}
+
+/* Parses operands and the operators between them of the precedences up to `level`. allowed parse_flags: PF_IN_ACCEPTED */
 static __exception int js_parse_expr_binary(JSParseState *s, int level,
                                             int parse_flags)
 {
-    int op, opcode;
+    int opcode, prec, min_prec;
 
-    if (level == 0) {
-        return js_parse_unary(s, PF_POW_ALLOWED);
-    } else if (s->token.val == TOK_PRIVATE_NAME &&
-               (parse_flags & PF_IN_ACCEPTED) && level == 4 &&
-               peek_token(s, false) == TOK_IN) {
+    if (s->token.val == TOK_PRIVATE_NAME &&
+        (parse_flags & PF_IN_ACCEPTED) && level >= 4 &&
+        peek_token(s, false) == TOK_IN) {
         JSAtom atom;
         atom = JS_DupAtom(s->ctx, s->token.u.ident.atom);
         if (next_token(s))
@@ -64424,7 +64451,7 @@ static __exception int js_parse_expr_binary(JSParseState *s, int level,
             goto fail_private_in;
         if (next_token(s))
             goto fail_private_in;
-        if (js_parse_expr_binary(s, level - 1, parse_flags)) {
+        if (js_parse_expr_binary(s, 3, parse_flags)) {
         fail_private_in:
             JS_FreeAtom(s->ctx, atom);
             return -1;
@@ -64433,181 +64460,57 @@ static __exception int js_parse_expr_binary(JSParseState *s, int level,
         emit_atom(s, atom);
         emit_u16(s, s->cur_func->scope_level);
         JS_FreeAtom(s->ctx, atom);
-        return 0;
+        min_prec = 5; /* `#x in a < b` is not an expression */
     } else {
-        if (js_parse_expr_binary(s, level - 1, parse_flags))
+        if (js_parse_unary(s, PF_POW_ALLOWED))
             return -1;
+        min_prec = 1;
     }
-    for(;;) {
-        op = s->token.val;
-        switch(level) {
-        case 1:
-            switch(op) {
-            case '*':
-                opcode = OP_mul;
-                break;
-            case '/':
-                opcode = OP_div;
-                break;
-            case '%':
-                opcode = OP_mod;
-                break;
-            default:
-                return 0;
-            }
-            break;
-        case 2:
-            switch(op) {
-            case '+':
-                opcode = OP_add;
-                break;
-            case '-':
-                opcode = OP_sub;
-                break;
-            default:
-                return 0;
-            }
-            break;
-        case 3:
-            switch(op) {
-            case TOK_SHL:
-                opcode = OP_shl;
-                break;
-            case TOK_SAR:
-                opcode = OP_sar;
-                break;
-            case TOK_SHR:
-                opcode = OP_shr;
-                break;
-            default:
-                return 0;
-            }
-            break;
-        case 4:
-            switch(op) {
-            case '<':
-                opcode = OP_lt;
-                break;
-            case '>':
-                opcode = OP_gt;
-                break;
-            case TOK_LTE:
-                opcode = OP_lte;
-                break;
-            case TOK_GTE:
-                opcode = OP_gte;
-                break;
-            case TOK_INSTANCEOF:
-                opcode = OP_instanceof;
-                break;
-            case TOK_IN:
-                if (parse_flags & PF_IN_ACCEPTED) {
-                    opcode = OP_in;
-                } else {
-                    return 0;
-                }
-                break;
-            default:
-                return 0;
-            }
-            break;
-        case 5:
-            switch(op) {
-            case TOK_EQ:
-                opcode = OP_eq;
-                break;
-            case TOK_NEQ:
-                opcode = OP_neq;
-                break;
-            case TOK_STRICT_EQ:
-                opcode = OP_strict_eq;
-                break;
-            case TOK_STRICT_NEQ:
-                opcode = OP_strict_neq;
-                break;
-            default:
-                return 0;
-            }
-            break;
-        case 6:
-            switch(op) {
-            case '&':
-                opcode = OP_and;
-                break;
-            default:
-                return 0;
-            }
-            break;
-        case 7:
-            switch(op) {
-            case '^':
-                opcode = OP_xor;
-                break;
-            default:
-                return 0;
-            }
-            break;
-        case 8:
-            switch(op) {
-            case '|':
-                opcode = OP_or;
-                break;
-            default:
-                return 0;
-            }
-            break;
-        default:
-            abort();
-        }
+    for (;;) {
+        /* one that binds more than the operator before it was left by its right operand, which cannot have it either */
+        prec = js_binary_operator(s->token.val, parse_flags, &opcode);
+        if (prec < min_prec || prec > level)
+            return 0;
+        min_prec = prec;
         if (next_token(s))
             return -1;
         emit_source_loc(s);
-        if (js_parse_expr_binary(s, level - 1, parse_flags))
+        if (js_parse_expr_binary(s, prec - 1, parse_flags))
             return -1;
         emit_op(s, opcode);
     }
-    return 0;
 }
 
-/* allowed parse_flags: PF_IN_ACCEPTED */
-static __exception int js_parse_logical_and_or(JSParseState *s, int op,
-                                               int parse_flags)
+/* Parses the operands that follow the first one, which has been parsed, and the operators `op` (&& or ||) between them.
+   allowed parse_flags: PF_IN_ACCEPTED */
+static __exception int js_parse_logical_rest(JSParseState *s, int op,
+                                             int parse_flags)
 {
     int label1;
 
-    if (op == TOK_LAND) {
+    label1 = new_label(s);
+
+    for(;;) {
+        if (next_token(s))
+            return -1;
+        emit_op(s, OP_dup);
+        emit_goto(s, op == TOK_LAND ? OP_if_false : OP_if_true, label1);
+        emit_op(s, OP_drop);
+
         if (js_parse_expr_binary(s, 8, parse_flags))
             return -1;
-    } else {
-        if (js_parse_logical_and_or(s, TOK_LAND, parse_flags))
-            return -1;
-    }
-    if (s->token.val == op) {
-        label1 = new_label(s);
-
-        for(;;) {
-            if (next_token(s))
+        if (op == TOK_LOR && s->token.val == TOK_LAND) {
+            if (js_parse_logical_rest(s, TOK_LAND, parse_flags))
                 return -1;
-            emit_op(s, OP_dup);
-            emit_goto(s, op == TOK_LAND ? OP_if_false : OP_if_true, label1);
-            emit_op(s, OP_drop);
-
-            if (op == TOK_LAND) {
-                if (js_parse_expr_binary(s, 8, parse_flags))
-                    return -1;
-            } else {
-                if (js_parse_logical_and_or(s, TOK_LAND, parse_flags))
-                    return -1;
-            }
-            if (s->token.val != op) {
-                if (s->token.val == TOK_DOUBLE_QUESTION_MARK)
-                    return js_parse_error(s, "cannot mix ?? with && or ||");
-                break;
-            }
         }
-
-        emit_label(s, label1);
+        if (s->token.val != op) {
+            if (s->token.val == TOK_DOUBLE_QUESTION_MARK)
+                return js_parse_error(s, "cannot mix ?? with && or ||");
+            break;
+        }
     }
+
+    emit_label(s, label1);
     return 0;
 }
 
@@ -64615,8 +64518,16 @@ static __exception int js_parse_coalesce_expr(JSParseState *s, int parse_flags)
 {
     int label1;
 
-    if (js_parse_logical_and_or(s, TOK_LOR, parse_flags))
+    if (js_parse_expr_binary(s, 8, parse_flags))
         return -1;
+    if (s->token.val == TOK_LAND) {
+        if (js_parse_logical_rest(s, TOK_LAND, parse_flags))
+            return -1;
+    }
+    if (s->token.val == TOK_LOR) {
+        if (js_parse_logical_rest(s, TOK_LOR, parse_flags))
+            return -1;
+    }
     if (s->token.val == TOK_DOUBLE_QUESTION_MARK) {
         label1 = new_label(s);
         for(;;) {
