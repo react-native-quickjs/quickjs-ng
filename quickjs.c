@@ -98965,6 +98965,9 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 #endif
     if (!late) /* else they are with the waiting function */
         free_objlit_sites(ctx, fd);
+    js_free(ctx, fd->tdz_names);
+    js_free(ctx, fd->block_funcs);
+    js_free(ctx, fd->lift_calls);
     js_free(ctx, fd);
     return JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b);
  fail:

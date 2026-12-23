@@ -2503,6 +2503,36 @@ static void compiled_program_atoms(void)
     }
 }
 
+// compiling a source leaves nothing behind once its functions are gone
+static void compiled_program_memory(void)
+{
+    int mode, i;
+
+    for (mode = 0; mode < 2; mode++) {
+        JSRuntime *rt = JS_NewRuntime();
+        JS_SetCompileMode(rt, mode ? JS_COMPILE_OPTIMIZE : JS_COMPILE_FAST);
+        JSContext *ctx = JS_NewContext(rt);
+        JSMemoryUsage stats;
+        int64_t count = 0;
+
+        for (i = 0; i < 300; i++) {
+            // names taken from around, functions declared in blocks, calls of a function by its name
+            JSValue ret = eval(ctx, "(function () { let a = 1, b = 2; const c = () => a + b; function d(x) { return x + c(); } "
+                                    "{ function e() { return d(a); } } var e; return d(1) + d(2) + e(); })()");
+            assert(JS_VALUE_GET_INT(ret) == 13);
+            if (i == 100 || i == 299) {
+                JS_RunGC(rt);
+                JS_ComputeMemoryUsage(rt, &stats);
+                if (i == 100)
+                    count = stats.malloc_count;
+                assert(stats.malloc_count <= count);
+            }
+        }
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 int main(void)
 {
     cfunctions();
@@ -2551,5 +2581,6 @@ int main(void)
     new_context_low_memory();
     json_stringify_oom();
     compiled_program_atoms();
+    compiled_program_memory();
     return 0;
 }
