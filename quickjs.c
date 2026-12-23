@@ -42643,7 +42643,7 @@ static uint8_t *REGVM_CC regvm_t_check_ctor(REGVM_ARGS)
 }
 
 /* `obj.#name` and `obj.#name = value`: the private field is an own property keyed by the class's private symbol. */
-static uint8_t *REGVM_CC regvm_t_get_private(REGVM_ARGS)
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_private_slow(REGVM_ARGS)
 {
     int d = T_REG(1);
     int o = T_REG(3);
@@ -42655,6 +42655,22 @@ static uint8_t *REGVM_CC regvm_t_get_private(REGVM_ARGS)
     if (JS_IsException(val))
         T_FAIL();
     T_SET_NEXT_P(d, val, T_SZ_RRR);
+}
+
+/* The field at a shape and name the private-field cache holds: the value is borrowed from its slot. */
+static uint8_t *REGVM_CC regvm_t_get_private(REGVM_ARGS)
+{
+#if QJS_DRC
+    int o = T_REG(3), k = T_REG(5);
+
+    if (likely(js_tag_at(&FR(o)) == JS_TAG_OBJECT && js_tag_at(&FR(k)) == JS_TAG_SYMBOL)) {
+        JSProperty *pr = js_priv_probe(ctx->rt, JS_VALUE_GET_OBJ(FR(o)), js_symbol_to_atom(ctx, FR(k)));
+
+        if (likely(pr != NULL))
+            T_SET_NEXT_B(T_REG(1), pr->u.value, T_SZ_RRR);
+    }
+#endif
+    __attribute__((musttail)) return regvm_t_get_private_slow(REGVM_PASS);
 }
 
 static uint8_t *REGVM_CC regvm_t_put_private(REGVM_ARGS)
