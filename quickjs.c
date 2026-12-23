@@ -54938,7 +54938,10 @@ static bool regvm_park_generator_start(JSStackFrame *sf, JSValueConst this_obj)
         if (code[0] >= ROP_put_local_s0 && code[0] <= ROP_put_local_s3 && regvm_ld_u16(code + 1) == this_reg) {
             this_slot = code[0] - ROP_put_local_s0;
             code += 3;
-        } else if (code[0] == ROP_put_local && regvm_ld_u16(code + 3) == this_reg) {
+        } else if (code[0] >= ROP_put_local_xfer_s0 && code[0] <= ROP_put_local_xfer_s3 && regvm_ld_u16(code + 1) == this_reg) {
+            this_slot = code[0] - ROP_put_local_xfer_s0;
+            code += 3;
+        } else if ((code[0] == ROP_put_local || code[0] == ROP_put_local_xfer) && regvm_ld_u16(code + 3) == this_reg) {
             this_slot = regvm_ld_u16(code + 1);
             code += 5;
         } else {
