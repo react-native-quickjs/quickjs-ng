@@ -82814,15 +82814,40 @@ int qjs_aot_object_template(JSContext *ctx, JSRegRun *f, int index, JSValue *out
 /* A call from compiled code to a bytecode function the unit cannot enter natively (it builds an `arguments` object, reads closure
    variables, ...): what the step engine's `call` does for it, without decoding the instruction or going through the step. `cap` is
    the byte of the call in the caller's program (the backtrace position). JS_UNINITIALIZED, having done nothing, when the callee is
-   not such a function (a builtin, a bound function, a proxy, a non-function): the site then takes the step as before. The result
-   is owned, or an exception. QJS_AOT_NOGENCALL=1 (read at generation) leaves the site on the step. */
+   not such a function (a builtin, a bound function, a proxy, a non-function): the site then takes the step as before. The builtin
+   Function.prototype.call of a bytecode function is the call it forwards to. The result is owned, or an exception. QJS_AOT_NOGENCALL=1 (read at generation) leaves the site on the step. */
 JSValue qjs_aot_call_generic(JSContext *ctx, JSRegRun *f, JSValue callee, JSValue this_obj, JSValue *argv, int na, uint32_t cap)
 {
-    if (JS_VALUE_GET_TAG(callee) != JS_TAG_OBJECT ||
-        JS_VALUE_GET_OBJ(callee)->class_id != JS_CLASS_BYTECODE_FUNCTION)
+    if (JS_VALUE_GET_TAG(callee) != JS_TAG_OBJECT)
         return JS_UNINITIALIZED;
+    if (JS_VALUE_GET_OBJ(callee)->class_id != JS_CLASS_BYTECODE_FUNCTION) {
+        if (!js_is_forwarding_call(callee) || JS_VALUE_GET_TAG(this_obj) != JS_TAG_OBJECT ||
+            JS_VALUE_GET_OBJ(this_obj)->class_id != JS_CLASS_BYTECODE_FUNCTION)
+            return JS_UNINITIALIZED;
+        callee = this_obj;
+        this_obj = JS_UNDEFINED;
+        if (na > 0) {
+            this_obj = argv[0];
+            argv++;
+            na--;
+        }
+    }
     f->cap_ip = f->b->regvm_code + cap;
 #if QJS_AOT && QJS_REGVM && QJS_DRC
+    /* a compiled callee that runs on a light frame or makes its own */
+    {
+        JSFunctionBytecode *b = JS_VALUE_GET_OBJ(callee)->u.func.function_bytecode;
+
+        if ((b->aot_direct || (b->aot_fn != NULL && b->aot_light)) && !js_check_stack_overflow(ctx->rt, 0)) {
+            JSValue out;
+            int r;
+
+            Y_FORMLESS_ARGS(this_obj, argv, na);
+            r = qjs_aot_call_light(ctx, f, na, callee, this_obj, argv, &out);
+            if (r != 0)
+                return r < 0 ? JS_EXCEPTION : out;
+        }
+    }
     /* A compiled callee that needs a record frame (it opens a try, reads `arguments`, ...): the interrupt poll and the
        record entry JS_CallInternal would make for it, without its prologue. No arena room leaves it to JS_CallInternal. */
     {
