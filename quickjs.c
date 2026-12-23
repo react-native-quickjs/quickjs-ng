@@ -1892,6 +1892,7 @@ typedef struct JSVarDef {
     uint8_t is_captured : 1;
     uint8_t is_static_private : 1; /* only used during private class field parsing */
     uint8_t var_kind : 4; /* see JSVarKindEnum */
+    uint8_t no_tdz : 1; /* only used during compilation: no access can come before the initialization (js_tdz_prove) */
     /* if is_captured = true, provides the index of the corresponding
        JSVarRef on stack */
     uint16_t var_ref_idx;
@@ -55891,6 +55892,8 @@ typedef struct JSFunctionDef {
 
     JSVarDef *vars;
     uint32_t *vars_htab; // indexes into vars[]
+    struct JSTDZName *tdz_names; /* what the function and those in it take from around it (js_tdz_prove) */
+    int tdz_name_count, tdz_name_size;
     bool has_with_var; /* some variable is a `with` object holder */
     int var_size; /* allocated size for vars[] */
     int var_count;
@@ -68590,6 +68593,7 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
     }
     js_free(ctx, fd->vars);
     js_free(ctx, fd->vars_htab); // XXX can probably be freed earlier?
+    js_free(ctx, fd->tdz_names);
     for(i = 0; i < fd->arg_count; i++) {
         JS_FreeAtom(ctx, fd->args[i].var_name);
     }
@@ -71021,9 +71025,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
                                 dbuf_put_u32(&bc_out, vd->func_pool_idx);
                                 dbuf_putc(&bc_out, OP_put_loc);
                                 dbuf_put_u16(&bc_out, scope_idx);
-                            } else {
-                                /* XXX: should check if variable can be used
-                                   before initialization */
+                            } else if (!vd->no_tdz) {
                                 dbuf_putc(&bc_out, OP_set_loc_uninitialized);
                                 dbuf_put_u16(&bc_out, scope_idx);
                             }
@@ -97152,12 +97154,377 @@ static void regvm_scan_arg_flags(const JSRegRopInfo *ri, const uint8_t *code, in
                                  bool *argv_safe, bool *args_captured);
 #endif
 
+/* Links the variables of each scope, and each scope to the variables of the scopes around it. */
+static void js_link_scopes(JSFunctionDef *fd)
+{
+    int scope, idx;
+
+    for (scope = 0; scope < fd->scope_count; scope++) {
+        fd->scopes[scope].first = -1;
+        fd->scopes[scope].tail_state = 0;
+    }
+    if (fd->has_parameter_expressions) {
+        /* special end of variable list marker for the argument scope */
+        fd->scopes[ARG_SCOPE_INDEX].first = ARG_SCOPE_END;
+    }
+    for (idx = 0; idx < fd->var_count; idx++) {
+        JSVarDef *vd = &fd->vars[idx];
+        vd->scope_next = fd->scopes[vd->scope_level].first;
+        fd->scopes[vd->scope_level].first = idx;
+    }
+    for (scope = 2; scope < fd->scope_count; scope++) {
+        JSVarScope *sd = &fd->scopes[scope];
+        if (sd->first < 0)
+            sd->first = fd->scopes[sd->parent].first;
+    }
+    for (idx = 0; idx < fd->var_count; idx++) {
+        JSVarDef *vd = &fd->vars[idx];
+        if (vd->scope_next < 0 && vd->scope_level > 1) {
+            scope = fd->scopes[vd->scope_level].parent;
+            vd->scope_next = fd->scopes[scope].first;
+        }
+    }
+}
+
+/*
+ * Lexical variables without uninitialized state. A `let`, `const` or class of a function needs no checks, and no mark on entering its scope,
+ * if on every path its initialization comes before
+ *   - each access in the function itself, and
+ *   - the creation of each closure that uses it, itself or through a function in it.
+ * A hoisted function declaration exists from the start but runs only once something has named it: it counts as created where the function
+ * reads its name, and where a closure that uses its name is created.
+ *
+ * The walk is over the code as the parser emits it, where variables are still names with scopes, and before any function of the tree is
+ * compiled: a closure's accesses are compiled before the function that owns the variable.
+ */
+typedef struct JSTDZName {
+    JSAtom name;
+    int scope; /* in the function around */
+} JSTDZName;
+
+typedef struct JSTDZState {
+    JSContext *ctx;
+    uint32_t *seen;  /* by atom: the last mark */
+    uint32_t mark;
+    uint32_t atom_count;
+} JSTDZState;
+
+typedef struct JSTDZFunc {
+    JSFunctionDef *fd;
+    int *bit;               /* of each variable, or -1 */
+    JSFunctionDef **child;  /* by constant */
+    uint32_t *run;          /* by constant: the last event that made the function runnable */
+    uint32_t event;
+    uint32_t *init, *bad;
+} JSTDZFunc;
+
+#define TDZ_NOT_FOUND (-1)
+#define TDZ_ARGUMENT  (-2)
+
+static int js_tdz_find(JSFunctionDef *fd, JSAtom name, int scope)
+{
+    int i;
+
+    for (i = fd->scopes[scope].first; i >= 0; i = fd->vars[i].scope_next) {
+        if (fd->vars[i].var_name == name)
+            return i;
+    }
+    for (i = 0; i < fd->var_count; i++) {
+        if (fd->vars[i].scope_level == 0 && fd->vars[i].var_name == name)
+            return i;
+    }
+    for (i = 0; i < fd->arg_count; i++) {
+        if (fd->args[i].var_name == name)
+            return TDZ_ARGUMENT;
+    }
+    return TDZ_NOT_FOUND;
+}
+
+static bool js_tdz_is_function(const JSVarDef *vd)
+{
+    return vd->func_pool_idx >= 0 &&
+        (vd->scope_level == 0 || vd->var_kind == JS_VAR_FUNCTION_DECL || vd->var_kind == JS_VAR_NEW_FUNCTION_DECL);
+}
+
+static void js_tdz_runnable(JSTDZFunc *f, int cpool_idx);
+
+/* the variable is accessed, or a function that accesses it becomes runnable */
+static void js_tdz_use(JSTDZFunc *f, int idx)
+{
+    int bit;
+
+    if (idx < 0)
+        return;
+    if (js_tdz_is_function(&f->fd->vars[idx]))
+        js_tdz_runnable(f, f->fd->vars[idx].func_pool_idx);
+    bit = f->bit[idx];
+    if (bit >= 0 && !(f->init[bit >> 5] & (1u << (bit & 31))))
+        f->bad[bit >> 5] |= 1u << (bit & 31);
+}
+
+static void js_tdz_runnable(JSTDZFunc *f, int cpool_idx)
+{
+    JSFunctionDef *c;
+    int i;
+
+    if (cpool_idx >= f->fd->cpool_count || (c = f->child[cpool_idx]) == NULL || f->run[cpool_idx] == f->event)
+        return;
+    f->run[cpool_idx] = f->event;
+    for (i = 0; i < c->tdz_name_count; i++)
+        js_tdz_use(f, js_tdz_find(f->fd, c->tdz_names[i].name, c->tdz_names[i].scope));
+}
+
+static int js_tdz_add_name(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
+{
+    if (js_resize_array(ctx, (void **)&fd->tdz_names, sizeof(fd->tdz_names[0]), &fd->tdz_name_size, fd->tdz_name_count + 1))
+        return -1;
+    fd->tdz_names[fd->tdz_name_count].name = name;
+    fd->tdz_names[fd->tdz_name_count++].scope = fd->parent_scope_level;
+    return 0;
+}
+
+static bool js_tdz_is_access(int op)
+{
+    return op >= OP_scope_get_var_undef && op <= OP_scope_put_var_init;
+}
+
+/* What the function takes from around it: what it names itself and what its functions do, unless it is a variable of its own. A name that is
+   not looked up exactly is taken from around it too, which only keeps checks. */
+static int js_tdz_free_names(JSTDZState *st, JSFunctionDef *fd)
+{
+    struct list_head *el;
+    uint32_t own = ++st->mark, added = ++st->mark;
+    const uint8_t *buf = fd->byte_code.buf;
+    int i, pos, op;
+
+    if (!fd->has_parameter_expressions) {
+        for (i = 0; i < fd->var_count; i++)
+            st->seen[fd->vars[i].var_name] = own;
+        for (i = 0; i < fd->arg_count; i++)
+            st->seen[fd->args[i].var_name] = own;
+    }
+#define TDZ_NAME(name_, scope_) do { \
+        JSAtom n_ = (name_); \
+        if (st->seen[n_] != added && (st->seen[n_] != own || js_tdz_find(fd, n_, (scope_)) == TDZ_NOT_FOUND)) { \
+            if (js_tdz_add_name(st->ctx, fd, n_)) \
+                return -1; \
+            if (st->seen[n_] != own) \
+                st->seen[n_] = added; \
+        } } while (0)
+    for (pos = 0; pos < fd->byte_code.size; pos += opcode_info[op].size) {
+        op = buf[pos];
+        if (js_tdz_is_access(op))
+            TDZ_NAME(get_u32(buf + pos + 1), get_u16(buf + pos + (op == OP_scope_make_ref ? 9 : 5)));
+    }
+    list_for_each(el, &fd->child_list) {
+        JSFunctionDef *c = list_entry(el, JSFunctionDef, link);
+        for (i = 0; i < c->tdz_name_count; i++)
+            TDZ_NAME(c->tdz_names[i].name, c->tdz_names[i].scope);
+    }
+#undef TDZ_NAME
+    return 0;
+}
+
+static bool js_tdz_meet(uint32_t *dst, const uint32_t *src, int n)
+{
+    bool changed = false;
+    int i;
+
+    for (i = 0; i < n; i++) {
+        changed |= (dst[i] & ~src[i]) != 0;
+        dst[i] &= src[i];
+    }
+    return changed;
+}
+
+/* One pass over the code. `lin` has what is initialized at each label on every path seen; `final` notes the accesses. Whether a label lost
+   something. An exception leaves initialized what was when the `catch` was set up: the handler sees no variable of a scope inside. */
+static bool js_tdz_pass(JSTDZFunc *f, uint32_t *lin, int nwords, bool final)
+{
+    JSFunctionDef *fd = f->fd;
+    const uint8_t *buf = fd->byte_code.buf;
+    bool changed = false, reach = true;
+    int pos, op, i;
+
+    memset(f->init, 0, sizeof(f->init[0]) * nwords);
+    for (pos = 0; pos < fd->byte_code.size; pos += opcode_info[op].size) {
+        op = buf[pos];
+        if (op == OP_label) {
+            uint32_t *l = lin + (size_t)get_u32(buf + pos + 1) * nwords;
+            if (reach)
+                changed |= js_tdz_meet(l, f->init, nwords);
+            memcpy(f->init, l, sizeof(f->init[0]) * nwords);
+            reach = true;
+            continue;
+        }
+        if (!reach)
+            continue;
+        if (op == OP_enter_scope) {
+            int scope = get_u16(buf + pos + 1);
+            for (i = fd->scopes[scope].first; i >= 0 && fd->vars[i].scope_level == scope; i = fd->vars[i].scope_next) {
+                if (f->bit[i] >= 0)
+                    f->init[f->bit[i] >> 5] &= ~(1u << (f->bit[i] & 31));
+            }
+        } else if (js_tdz_is_access(op)) {
+            int scope = get_u16(buf + pos + (op == OP_scope_make_ref ? 9 : 5));
+            if (op == OP_scope_put_var_init) {
+                i = js_tdz_find(fd, get_u32(buf + pos + 1), scope);
+                if (i >= 0 && f->bit[i] >= 0)
+                    f->init[f->bit[i] >> 5] |= 1u << (f->bit[i] & 31);
+            } else if (final) {
+                f->event++;
+                js_tdz_use(f, js_tdz_find(fd, get_u32(buf + pos + 1), scope));
+            }
+        } else if ((op == OP_fclosure || op == OP_push_const) && final) {   /* a class's constructor is a constant */
+            f->event++;
+            js_tdz_runnable(f, get_u32(buf + pos + 1));
+        }
+        switch (opcode_info[op].fmt) {
+        case OP_FMT_label:
+            changed |= js_tdz_meet(lin + (size_t)get_u32(buf + pos + 1) * nwords, f->init, nwords);
+            break;
+        case OP_FMT_atom_label_u8:
+        case OP_FMT_atom_label_u16:
+            changed |= js_tdz_meet(lin + (size_t)get_u32(buf + pos + 5) * nwords, f->init, nwords);
+            break;
+        default:
+            break;
+        }
+        switch (op) {
+        case OP_goto: case OP_return: case OP_return_undef: case OP_return_async:
+        case OP_throw: case OP_throw_error: case OP_ret:
+            reach = false;
+            break;
+        default:
+            break;
+        }
+    }
+    return changed;
+}
+
+static int js_tdz_prove_one(JSTDZState *st, JSFunctionDef *fd)
+{
+    JSContext *ctx = st->ctx;
+    JSTDZFunc f = { .fd = fd };
+    struct list_head *el;
+    uint32_t *lin = NULL;
+    int i, nbits = 0, nwords, pass, ret = -1;
+
+    if (fd->has_parameter_expressions || fd->var_count == 0)
+        return 0;
+    f.bit = js_malloc(ctx, sizeof(f.bit[0]) * fd->var_count);
+    if (!f.bit)
+        return -1;
+    for (i = 0; i < fd->var_count; i++) {
+        JSVarDef *vd = &fd->vars[i];
+        bool candidate = vd->is_lexical && vd->scope_level > 0 && vd->var_kind == JS_VAR_NORMAL && vd->func_pool_idx < 0 &&
+            vd->var_name != JS_ATOM_this && vd->var_name != JS_ATOM_arguments && !fd->scopes[vd->scope_level].has_using;
+        f.bit[i] = candidate ? nbits++ : -1;
+    }
+    nwords = (nbits + 31) / 32;
+    ret = 0;
+    if (nbits == 0 || (size_t)nwords * (fd->label_count + 1) > 1024 * 1024)
+        goto done;
+    ret = -1;
+    f.child = js_mallocz(ctx, sizeof(f.child[0]) * (fd->cpool_count + 1));
+    f.run = js_mallocz(ctx, sizeof(f.run[0]) * (fd->cpool_count + 1));
+    f.init = js_mallocz(ctx, sizeof(f.init[0]) * nwords * 2);
+    lin = js_malloc(ctx, sizeof(lin[0]) * nwords * (fd->label_count + 1));
+    if (!f.child || !f.run || !f.init || !lin)
+        goto done;
+    f.bad = f.init + nwords;
+    memset(lin, 0xff, sizeof(lin[0]) * nwords * (fd->label_count + 1));
+    list_for_each(el, &fd->child_list) {
+        JSFunctionDef *c = list_entry(el, JSFunctionDef, link);
+        if (c->parent_cpool_idx >= 0 && c->parent_cpool_idx < fd->cpool_count)
+            f.child[c->parent_cpool_idx] = c;
+    }
+    ret = 0;
+    for (pass = 0; js_tdz_pass(&f, lin, nwords, false); pass++) {
+        if (pass == 64)
+            goto done;
+    }
+    /* functions that are visible without their name: through `arguments`, or as globals */
+    memset(f.init, 0, sizeof(f.init[0]) * nwords);
+    f.event++;
+    for (i = 0; i < fd->arg_count; i++) {
+        if (fd->args[i].func_pool_idx >= 0)
+            js_tdz_runnable(&f, fd->args[i].func_pool_idx);
+    }
+    for (i = 0; i < fd->global_var_count; i++) {
+        if (fd->global_vars[i].cpool_idx >= 0)
+            js_tdz_runnable(&f, fd->global_vars[i].cpool_idx);
+    }
+    js_tdz_pass(&f, lin, nwords, true);
+    for (i = 0; i < fd->var_count; i++) {
+        int b = f.bit[i];
+        if (b >= 0 && !(f.bad[b >> 5] & (1u << (b & 31)))) {
+            fd->vars[i].no_tdz = 1;
+            fd->vars[i].is_lexical = 0;
+        }
+    }
+ done:
+    js_free(ctx, lin);
+    js_free(ctx, f.init);
+    js_free(ctx, f.run);
+    js_free(ctx, f.child);
+    js_free(ctx, f.bit);
+    return ret;
+}
+
+/* Returns 1 if the function or one in it has a direct eval, which can name every variable around it, 0 if not, -1 on error. */
+static int js_tdz_prove_tree(JSTDZState *st, JSFunctionDef *fd)
+{
+    struct list_head *el;
+    int ret = fd->has_eval_call;
+
+    if (js_check_stack_overflow(st->ctx->rt, 0))
+        return JS_ThrowStackOverflow(st->ctx), -1;
+    list_for_each(el, &fd->child_list) {
+        int r = js_tdz_prove_tree(st, list_entry(el, JSFunctionDef, link));
+        if (r < 0)
+            return -1;
+        ret |= r;
+    }
+    if (ret)
+        return 1;
+    js_link_scopes(fd);
+    if (js_tdz_free_names(st, fd) || js_tdz_prove_one(st, fd))
+        return -1;
+    list_for_each(el, &fd->child_list) {
+        JSFunctionDef *c = list_entry(el, JSFunctionDef, link);
+        js_free(st->ctx, c->tdz_names);
+        c->tdz_names = NULL;
+        c->tdz_name_count = c->tdz_name_size = 0;
+    }
+    return 0;
+}
+
+static int js_tdz_prove(JSContext *ctx, JSFunctionDef *fd)
+{
+    JSTDZState st = { .ctx = ctx, .atom_count = ctx->rt->atom_size };
+    int ret;
+
+    if (!js_tdz_elim_on())
+        return 0;
+#if QJS_REGVM
+    if (fd->regvm_fast)
+        return 0;
+#endif
+    st.seen = js_mallocz(ctx, sizeof(st.seen[0]) * st.atom_count);
+    if (!st.seen)
+        return -1;
+    ret = js_tdz_prove_tree(&st, fd);
+    js_free(ctx, st.seen);
+    return ret < 0 ? -1 : 0;
+}
+
 static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 {
     JSValue func_obj;
     JSFunctionBytecode *b;
     struct list_head *el, *el1;
-    int stack_size, scope, idx;
+    int stack_size, idx;
     int function_size, byte_code_offset, cpool_offset;
     int closure_var_offset, vardefs_offset;
 #if QJS_REGVM
@@ -97190,32 +97557,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
         }
     }
 
-    /* recompute scope linkage */
-    for (scope = 0; scope < fd->scope_count; scope++) {
-        fd->scopes[scope].first = -1;
-        fd->scopes[scope].tail_state = 0;
-    }
-    if (fd->has_parameter_expressions) {
-        /* special end of variable list marker for the argument scope */
-        fd->scopes[ARG_SCOPE_INDEX].first = ARG_SCOPE_END;
-    }
-    for (idx = 0; idx < fd->var_count; idx++) {
-        JSVarDef *vd = &fd->vars[idx];
-        vd->scope_next = fd->scopes[vd->scope_level].first;
-        fd->scopes[vd->scope_level].first = idx;
-    }
-    for (scope = 2; scope < fd->scope_count; scope++) {
-        JSVarScope *sd = &fd->scopes[scope];
-        if (sd->first < 0)
-            sd->first = fd->scopes[sd->parent].first;
-    }
-    for (idx = 0; idx < fd->var_count; idx++) {
-        JSVarDef *vd = &fd->vars[idx];
-        if (vd->scope_next < 0 && vd->scope_level > 1) {
-            scope = fd->scopes[vd->scope_level].parent;
-            vd->scope_next = fd->scopes[scope].first;
-        }
-    }
+    js_link_scopes(fd);
 
     /* if the function contains an eval call, the closure variables
        are used to compile the eval and they must be ordered by scope,
@@ -98882,6 +99224,10 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         m->has_tla = fd->has_await;
 
     /* create the function object and all the enclosed functions */
+    if (js_tdz_prove(ctx, fd)) {
+        js_free_function_def(ctx, fd);
+        goto fail1;
+    }
     fun_obj = js_create_function(ctx, fd);
     if (JS_IsException(fun_obj))
         goto fail1;
