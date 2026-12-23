@@ -102089,6 +102089,7 @@ static int bc_atom_to_idx(BCWriterState *s, uint32_t *pres, JSAtom atom)
     return -1;
 }
 
+/* A failure is kept in the output buffer's error flag, which ends the write: the callers do not test the result. */
 static int bc_put_atom(BCWriterState *s, JSAtom atom)
 {
     uint32_t v;
@@ -102096,8 +102097,10 @@ static int bc_put_atom(BCWriterState *s, JSAtom atom)
     if (__JS_AtomIsTaggedInt(atom)) {
         v = (__JS_AtomToUInt32(atom) << 1) | 1;
     } else {
-        if (bc_atom_to_idx(s, &v, atom))
+        if (bc_atom_to_idx(s, &v, atom)) {
+            dbuf_set_error(&s->dbuf);
             return -1;
+        }
         v <<= 1;
     }
     bc_put_leb128(s, v);
@@ -103023,8 +103026,10 @@ static int js_write_function(BCWriterState *s, const JSFunctionBytecode *b)
 
     /* dbuf_put can fail silently (error flag); check before patching so we do
        not write into a buffer that never grew. */
-    if (s->dbuf.error)
+    if (s->dbuf.error) {
+        JS_ThrowOutOfMemory(s->ctx);
         goto fail;
+    }
     /* Refuse rather than truncate: a silently wrapped count would produce a
        blob that passes the checksum and then skips to the wrong offset. */
     if (s->dbuf.size - lazy_body_pos > UINT32_MAX) {
@@ -103443,7 +103448,9 @@ static int JS_WriteObjectAtoms(BCWriterState *s)
             JS_WriteString(s, p);
         }
     }
-    /* XXX: should check for OOM in above phase */
+    /* what was written may lack something that found no memory */
+    if (dbuf_error(&dbuf1) || dbuf_error(&s->dbuf))
+        goto fail;
 
     /* move the atoms at the start */
     /* XXX: could just append dbuf1 data, but it uses more memory if
@@ -103459,6 +103466,7 @@ static int JS_WriteObjectAtoms(BCWriterState *s)
     return 0;
  fail:
     dbuf_free(&dbuf1);
+    JS_ThrowOutOfMemory(s->ctx);
     return -1;
 }
 

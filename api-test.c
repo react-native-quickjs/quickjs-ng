@@ -2557,6 +2557,98 @@ static void fused_product_release(void)
     JS_FreeRuntime(rt);
 }
 
+static int allocs_left = -1; /* allocations until one fails, negative: none fails */
+static int allocs_failed;
+
+static bool fail_this_alloc(void)
+{
+    if (allocs_left < 0 || allocs_left-- > 0)
+        return false;
+    allocs_failed++;
+    return true;
+}
+
+static void *countdown_calloc(void *opaque, size_t count, size_t size)
+{
+    return fail_this_alloc() ? NULL : calloc(count, size);
+}
+
+static void *countdown_malloc(void *opaque, size_t size)
+{
+    return fail_this_alloc() ? NULL : malloc(size);
+}
+
+static void countdown_free(void *opaque, void *ptr)
+{
+    free(ptr);
+}
+
+static void *countdown_realloc(void *opaque, void *ptr, size_t size)
+{
+    return size && fail_this_alloc() ? NULL : realloc(ptr, size);
+}
+
+/* JS_WriteObject with each of its allocations failing in turn: it returns the bytes it returns with enough memory, or NULL and an exception. */
+static void write_object_oom(void)
+{
+    static const JSMallocFunctions mf = { countdown_calloc, countdown_malloc, countdown_free, countdown_realloc, NULL };
+    static const struct { const char *src; int eval, write; } cases[] = {
+        { "function outer(argument) { let captured = argument.property; class Named { #field = captured; method() { return this.#field; } }"
+          " return [new Named().method(), { first: 1, second: captured }, (parameter) => parameter + captured]; } outer({ property: 'text' });",
+          JS_EVAL_FLAG_COMPILE_ONLY, JS_WRITE_OBJ_BYTECODE },
+        { "import { f as local } from 'b'; export const exported = local; export default function named() { return exported; }",
+          JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY, JS_WRITE_OBJ_BYTECODE },
+        { "({ first: 1, second: 'text', third: { fourth: [1, 2.5, null], fifth: new Date(0) }, long: 'text'.repeat(500) })", 0, 0 },
+    };
+    size_t i, k;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        JSRuntime *rt = JS_NewRuntime2(&mf, NULL);
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue obj;
+        uint8_t *want, *got = NULL;
+        size_t want_len, len;
+        int n;
+
+        JS_SetModuleLoaderFunc(rt, NULL, loader, NULL);
+        obj = JS_Eval(ctx, cases[i].src, strlen(cases[i].src), "a", cases[i].eval);
+        assert(!JS_IsException(obj));
+        want = JS_WriteObject(ctx, &want_len, obj, cases[i].write);
+        assert(want);
+        for (n = 0; !got; n++) {
+            assert(n < 10000);
+            allocs_failed = 0;
+            allocs_left = n;
+            got = JS_WriteObject(ctx, &len, obj, cases[i].write);
+            allocs_left = -1;
+            if (!got) {
+                assert(allocs_failed > 0);
+                assert(len == 0);
+                assert(JS_HasException(ctx));
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            } else {
+                assert(len == want_len && !memcmp(got, want, len));
+                assert(!JS_HasException(ctx));
+                if (allocs_failed) { /* done without the memory that was refused */
+                    js_free(ctx, got);
+                    got = NULL;
+                }
+            }
+        }
+        assert(n > 1);
+        for (k = 0; k < 2; k++) {
+            JSValue v = JS_ReadObject(ctx, got, len, cases[i].write ? JS_READ_OBJ_BYTECODE : 0);
+            assert(!JS_IsException(v));
+            JS_FreeValue(ctx, v);
+        }
+        js_free(ctx, got);
+        js_free(ctx, want);
+        JS_FreeValue(ctx, obj);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 int main(void)
 {
     cfunctions();
@@ -2604,6 +2696,7 @@ int main(void)
     private_symbols();
     new_context_low_memory();
     json_stringify_oom();
+    write_object_oom();
     compiled_program_atoms();
     compiled_program_memory();
     fused_product_release();
