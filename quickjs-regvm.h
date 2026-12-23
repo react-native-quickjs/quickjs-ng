@@ -618,6 +618,14 @@ typedef enum JSRegOpcode {
     /* Two or three consecutive ROP_put_field stores to one receiver: the receiver, then an atom, site and source register per store. */
     ROP_put_field2, ROP_put_field3,
 
+    /* Two operations whose intermediate value nothing else reads. The kind packs the two operators as indices into REG_PAIR_*.
+       imm_imm: d, x, kind, i, j: d = (x OP i) OP2 j. reg_imm: d, x, y, kind, j: d = (x OP y) OP2 j.
+       shift_bit: d, x, kind, n, y: d = (x SHIFT n) OP y, or y OP (x SHIFT n) with REG_PAIR_REV. */
+    ROP_imm_imm, ROP_reg_imm, ROP_shift_bit,
+
+    /* Two register moves in order: d, s, d2, s2. */
+    ROP_move2,
+
     ROP_COUNT
 } JSRegOpcode;
 

@@ -33397,6 +33397,66 @@ static inline uint32_t regvm_ld_u32(const uint8_t *p)
     return v;
 }
 
+/* The operators of a fused pair (ROP_imm_imm, ROP_reg_imm, ROP_shift_bit), by the index the kind operand holds. */
+enum { REG_PAIR_ADD, REG_PAIR_SUB, REG_PAIR_AND, REG_PAIR_OR, REG_PAIR_XOR, REG_PAIR_SHL, REG_PAIR_SAR, REG_PAIR_SHR, REG_PAIR_MUL,
+       REG_PAIR_N };
+#define REG_PAIR_REV 0x80
+static const uint8_t regvm_pair_op[REG_PAIR_N] = {
+    REG_BIN_ADD, REG_BIN_SUB, REG_BIN_AND, REG_BIN_OR, REG_BIN_XOR, REG_BIN_SHL, REG_BIN_SAR, REG_BIN_SHR, REG_BIN_MUL,
+};
+static int regvm_pair_index(int sub)
+{
+    int i;
+
+    for (i = 0; i < REG_PAIR_N; i++)
+        if (regvm_pair_op[i] == sub)
+            return i;
+    return -1;
+}
+
+static no_inline __exception int regvm_binary_any(JSContext *ctx, int sub, JSValue a, JSValue b, JSValue *out)
+{
+    return js_regvm_binary(ctx, sub, a, b, out);
+}
+
+/* The fused pair at `ip` in the general way: the first operation, then the second on its owned result. */
+static no_inline int regvm_pair_slow(JSContext *ctx, const uint8_t *ip, JSValue *fr, JSValue *pout)
+{
+#define PR_(o) (*(JSValue *)((uint8_t *)fr + regvm_ld_u16(ip + (o))))
+    JSValue t;
+    int k, ret, op1, op2;
+
+    switch (ip[0]) {
+    case ROP_imm_imm:
+        k = ip[5];
+        op1 = regvm_pair_op[k >> 4];
+        op2 = regvm_pair_op[k & 15];
+        if (regvm_binary_any(ctx, op1, PR_(3), js_int32((int32_t)regvm_ld_u32(ip + 6)), &t))
+            return -1;
+        ret = regvm_binary_any(ctx, op2, t, js_int32((int32_t)regvm_ld_u32(ip + 10)), pout);
+        break;
+    case ROP_reg_imm:
+        k = ip[7];
+        op1 = regvm_pair_op[k >> 4];
+        op2 = regvm_pair_op[k & 15];
+        if (regvm_binary_any(ctx, op1, PR_(3), PR_(5), &t))
+            return -1;
+        ret = regvm_binary_any(ctx, op2, t, js_int32((int32_t)regvm_ld_u32(ip + 8)), pout);
+        break;
+    default:
+        k = ip[5];
+        op1 = regvm_pair_op[(k >> 4) & 7];
+        op2 = regvm_pair_op[k & 15];
+        if (regvm_binary_any(ctx, op1, PR_(3), js_int32(ip[6]), &t))
+            return -1;
+        ret = k & REG_PAIR_REV ? regvm_binary_any(ctx, op2, PR_(7), t, pout) : regvm_binary_any(ctx, op2, t, PR_(7), pout);
+        break;
+    }
+    JS_FreeValue(ctx, t);
+    return ret;
+#undef PR_
+}
+
 /* The integer case of a fused compare, kept small so the fused forms do not
    each inline regvm_num_fast. -1 means "not an integer comparison". */
 static inline int regvm_int_cmp(int sub, int32_t a, int32_t b)
@@ -35386,6 +35446,10 @@ static uint8_t *REGVM_CC regvm_t_get_local_field_1(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_field_cn(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_field2(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_field3(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_imm_imm(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_reg_imm(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_shift_bit(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_move2(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_var_ref_check(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_put_var_ref_check(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_local_check(REGVM_ARGS);
@@ -35867,6 +35931,10 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(post_dec, regvm_t_post_dec) \
     X(mul_sub, regvm_t_mul_sub) \
     X(add_mul, regvm_t_add_mul) \
+    X(imm_imm, regvm_t_imm_imm) \
+    X(reg_imm, regvm_t_reg_imm) \
+    X(shift_bit, regvm_t_shift_bit) \
+    X(move2, regvm_t_move2) \
     X(sub_mul, regvm_t_sub_mul) \
     X(put_field, regvm_t_put_field) \
     X(branch, regvm_t_branch) \
@@ -38246,6 +38314,231 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_binary_imm_s_slow(REG
 static uint8_t *REGVM_CC regvm_t_binary_imm_s(REGVM_ARGS)
 {
     __attribute__((musttail)) return regvm_binary_imm_s_sub[T_U8(2)](REGVM_PASS);
+}
+
+
+/* The fused pairs. The second operator's table picks the body, where both operators are constants; anything the numeric cases do
+   not take runs the two operations in order. */
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_pair_slow(REGVM_ARGS)
+{
+    int d = T_REG(1), size = ip[0] == ROP_imm_imm ? T_SZ_RRBII : ip[0] == ROP_reg_imm ? T_SZ_RRRBI : T_SZ_RRBBR;
+    JSValue r;
+
+    REGVM_CAPTURE_IP();
+    if (regvm_pair_slow(ctx, ip, fr, &r))
+        T_FAIL();
+    T_SET_NEXT_P(d, r, size);
+}
+#define T_DEF_IMM_IMM(N_, A_, B_) \
+    static uint8_t *REGVM_CC regvm_t_imm_imm_##N_(REGVM_ARGS) \
+    { \
+        JSValue t, r; \
+        if (likely(regvm_num_fast(A_, FR(T_REG(3)), js_int32(T_I32(6)), &t)) && \
+            likely(regvm_num_fast(B_, t, js_int32(T_I32(10)), &r))) \
+            T_SET_NEXT_B(T_REG(1), r, T_SZ_RRBII); \
+        __attribute__((musttail)) return regvm_t_pair_slow(REGVM_PASS); \
+    }
+#define T_DEF_REG_IMM(N_, A_, B_) \
+    static uint8_t *REGVM_CC regvm_t_reg_imm_##N_(REGVM_ARGS) \
+    { \
+        JSValue t, r; \
+        if (likely(regvm_num_fast(A_, FR(T_REG(3)), FR(T_REG(5)), &t)) && \
+            likely(regvm_num_fast(B_, t, js_int32(T_I32(8)), &r))) \
+            T_SET_NEXT_B(T_REG(1), r, T_SZ_RRRBI); \
+        __attribute__((musttail)) return regvm_t_pair_slow(REGVM_PASS); \
+    }
+#define T_DEF_SHIFT_BIT(N_, A_, B_) \
+    static uint8_t *REGVM_CC regvm_t_shift_bit_##N_(REGVM_ARGS) \
+    { \
+        JSValue t, r; \
+        if (likely(regvm_num_fast(A_, FR(T_REG(3)), js_int32(T_U8(6)), &t)) && \
+            likely(regvm_num_fast(B_, t, FR(T_REG(7)), &r))) \
+            T_SET_NEXT_B(T_REG(1), r, T_SZ_RRBBR); \
+        __attribute__((musttail)) return regvm_t_pair_slow(REGVM_PASS); \
+    }
+T_DEF_IMM_IMM(ADD_ADD, REG_BIN_ADD, REG_BIN_ADD)
+T_DEF_IMM_IMM(ADD_SUB, REG_BIN_ADD, REG_BIN_SUB)
+T_DEF_IMM_IMM(ADD_AND, REG_BIN_ADD, REG_BIN_AND)
+T_DEF_IMM_IMM(ADD_OR, REG_BIN_ADD, REG_BIN_OR)
+T_DEF_IMM_IMM(ADD_XOR, REG_BIN_ADD, REG_BIN_XOR)
+T_DEF_IMM_IMM(ADD_SHL, REG_BIN_ADD, REG_BIN_SHL)
+T_DEF_IMM_IMM(ADD_SAR, REG_BIN_ADD, REG_BIN_SAR)
+T_DEF_IMM_IMM(ADD_SHR, REG_BIN_ADD, REG_BIN_SHR)
+T_DEF_IMM_IMM(SUB_ADD, REG_BIN_SUB, REG_BIN_ADD)
+T_DEF_IMM_IMM(SUB_SUB, REG_BIN_SUB, REG_BIN_SUB)
+T_DEF_IMM_IMM(SUB_AND, REG_BIN_SUB, REG_BIN_AND)
+T_DEF_IMM_IMM(SUB_OR, REG_BIN_SUB, REG_BIN_OR)
+T_DEF_IMM_IMM(SUB_XOR, REG_BIN_SUB, REG_BIN_XOR)
+T_DEF_IMM_IMM(SUB_SHL, REG_BIN_SUB, REG_BIN_SHL)
+T_DEF_IMM_IMM(SUB_SAR, REG_BIN_SUB, REG_BIN_SAR)
+T_DEF_IMM_IMM(SUB_SHR, REG_BIN_SUB, REG_BIN_SHR)
+T_DEF_IMM_IMM(AND_ADD, REG_BIN_AND, REG_BIN_ADD)
+T_DEF_IMM_IMM(AND_SUB, REG_BIN_AND, REG_BIN_SUB)
+T_DEF_IMM_IMM(AND_AND, REG_BIN_AND, REG_BIN_AND)
+T_DEF_IMM_IMM(AND_OR, REG_BIN_AND, REG_BIN_OR)
+T_DEF_IMM_IMM(AND_XOR, REG_BIN_AND, REG_BIN_XOR)
+T_DEF_IMM_IMM(AND_SHL, REG_BIN_AND, REG_BIN_SHL)
+T_DEF_IMM_IMM(AND_SAR, REG_BIN_AND, REG_BIN_SAR)
+T_DEF_IMM_IMM(AND_SHR, REG_BIN_AND, REG_BIN_SHR)
+T_DEF_IMM_IMM(OR_ADD, REG_BIN_OR, REG_BIN_ADD)
+T_DEF_IMM_IMM(OR_SUB, REG_BIN_OR, REG_BIN_SUB)
+T_DEF_IMM_IMM(OR_AND, REG_BIN_OR, REG_BIN_AND)
+T_DEF_IMM_IMM(OR_OR, REG_BIN_OR, REG_BIN_OR)
+T_DEF_IMM_IMM(OR_XOR, REG_BIN_OR, REG_BIN_XOR)
+T_DEF_IMM_IMM(OR_SHL, REG_BIN_OR, REG_BIN_SHL)
+T_DEF_IMM_IMM(OR_SAR, REG_BIN_OR, REG_BIN_SAR)
+T_DEF_IMM_IMM(OR_SHR, REG_BIN_OR, REG_BIN_SHR)
+T_DEF_IMM_IMM(XOR_ADD, REG_BIN_XOR, REG_BIN_ADD)
+T_DEF_IMM_IMM(XOR_SUB, REG_BIN_XOR, REG_BIN_SUB)
+T_DEF_IMM_IMM(XOR_AND, REG_BIN_XOR, REG_BIN_AND)
+T_DEF_IMM_IMM(XOR_OR, REG_BIN_XOR, REG_BIN_OR)
+T_DEF_IMM_IMM(XOR_XOR, REG_BIN_XOR, REG_BIN_XOR)
+T_DEF_IMM_IMM(XOR_SHL, REG_BIN_XOR, REG_BIN_SHL)
+T_DEF_IMM_IMM(XOR_SAR, REG_BIN_XOR, REG_BIN_SAR)
+T_DEF_IMM_IMM(XOR_SHR, REG_BIN_XOR, REG_BIN_SHR)
+T_DEF_IMM_IMM(SHL_ADD, REG_BIN_SHL, REG_BIN_ADD)
+T_DEF_IMM_IMM(SHL_SUB, REG_BIN_SHL, REG_BIN_SUB)
+T_DEF_IMM_IMM(SHL_AND, REG_BIN_SHL, REG_BIN_AND)
+T_DEF_IMM_IMM(SHL_OR, REG_BIN_SHL, REG_BIN_OR)
+T_DEF_IMM_IMM(SHL_XOR, REG_BIN_SHL, REG_BIN_XOR)
+T_DEF_IMM_IMM(SHL_SHL, REG_BIN_SHL, REG_BIN_SHL)
+T_DEF_IMM_IMM(SHL_SAR, REG_BIN_SHL, REG_BIN_SAR)
+T_DEF_IMM_IMM(SHL_SHR, REG_BIN_SHL, REG_BIN_SHR)
+T_DEF_IMM_IMM(SAR_ADD, REG_BIN_SAR, REG_BIN_ADD)
+T_DEF_IMM_IMM(SAR_SUB, REG_BIN_SAR, REG_BIN_SUB)
+T_DEF_IMM_IMM(SAR_AND, REG_BIN_SAR, REG_BIN_AND)
+T_DEF_IMM_IMM(SAR_OR, REG_BIN_SAR, REG_BIN_OR)
+T_DEF_IMM_IMM(SAR_XOR, REG_BIN_SAR, REG_BIN_XOR)
+T_DEF_IMM_IMM(SAR_SHL, REG_BIN_SAR, REG_BIN_SHL)
+T_DEF_IMM_IMM(SAR_SAR, REG_BIN_SAR, REG_BIN_SAR)
+T_DEF_IMM_IMM(SAR_SHR, REG_BIN_SAR, REG_BIN_SHR)
+T_DEF_IMM_IMM(SHR_ADD, REG_BIN_SHR, REG_BIN_ADD)
+T_DEF_IMM_IMM(SHR_SUB, REG_BIN_SHR, REG_BIN_SUB)
+T_DEF_IMM_IMM(SHR_AND, REG_BIN_SHR, REG_BIN_AND)
+T_DEF_IMM_IMM(SHR_OR, REG_BIN_SHR, REG_BIN_OR)
+T_DEF_IMM_IMM(SHR_XOR, REG_BIN_SHR, REG_BIN_XOR)
+T_DEF_IMM_IMM(SHR_SHL, REG_BIN_SHR, REG_BIN_SHL)
+T_DEF_IMM_IMM(SHR_SAR, REG_BIN_SHR, REG_BIN_SAR)
+T_DEF_IMM_IMM(SHR_SHR, REG_BIN_SHR, REG_BIN_SHR)
+T_DEF_REG_IMM(ADD_ADD, REG_BIN_ADD, REG_BIN_ADD)
+T_DEF_REG_IMM(ADD_SUB, REG_BIN_ADD, REG_BIN_SUB)
+T_DEF_REG_IMM(ADD_AND, REG_BIN_ADD, REG_BIN_AND)
+T_DEF_REG_IMM(ADD_OR, REG_BIN_ADD, REG_BIN_OR)
+T_DEF_REG_IMM(ADD_XOR, REG_BIN_ADD, REG_BIN_XOR)
+T_DEF_REG_IMM(ADD_SHL, REG_BIN_ADD, REG_BIN_SHL)
+T_DEF_REG_IMM(ADD_SAR, REG_BIN_ADD, REG_BIN_SAR)
+T_DEF_REG_IMM(ADD_SHR, REG_BIN_ADD, REG_BIN_SHR)
+T_DEF_REG_IMM(SUB_ADD, REG_BIN_SUB, REG_BIN_ADD)
+T_DEF_REG_IMM(SUB_SUB, REG_BIN_SUB, REG_BIN_SUB)
+T_DEF_REG_IMM(SUB_AND, REG_BIN_SUB, REG_BIN_AND)
+T_DEF_REG_IMM(SUB_OR, REG_BIN_SUB, REG_BIN_OR)
+T_DEF_REG_IMM(SUB_XOR, REG_BIN_SUB, REG_BIN_XOR)
+T_DEF_REG_IMM(SUB_SHL, REG_BIN_SUB, REG_BIN_SHL)
+T_DEF_REG_IMM(SUB_SAR, REG_BIN_SUB, REG_BIN_SAR)
+T_DEF_REG_IMM(SUB_SHR, REG_BIN_SUB, REG_BIN_SHR)
+T_DEF_REG_IMM(AND_ADD, REG_BIN_AND, REG_BIN_ADD)
+T_DEF_REG_IMM(AND_SUB, REG_BIN_AND, REG_BIN_SUB)
+T_DEF_REG_IMM(AND_AND, REG_BIN_AND, REG_BIN_AND)
+T_DEF_REG_IMM(AND_OR, REG_BIN_AND, REG_BIN_OR)
+T_DEF_REG_IMM(AND_XOR, REG_BIN_AND, REG_BIN_XOR)
+T_DEF_REG_IMM(AND_SHL, REG_BIN_AND, REG_BIN_SHL)
+T_DEF_REG_IMM(AND_SAR, REG_BIN_AND, REG_BIN_SAR)
+T_DEF_REG_IMM(AND_SHR, REG_BIN_AND, REG_BIN_SHR)
+T_DEF_REG_IMM(OR_ADD, REG_BIN_OR, REG_BIN_ADD)
+T_DEF_REG_IMM(OR_SUB, REG_BIN_OR, REG_BIN_SUB)
+T_DEF_REG_IMM(OR_AND, REG_BIN_OR, REG_BIN_AND)
+T_DEF_REG_IMM(OR_OR, REG_BIN_OR, REG_BIN_OR)
+T_DEF_REG_IMM(OR_XOR, REG_BIN_OR, REG_BIN_XOR)
+T_DEF_REG_IMM(OR_SHL, REG_BIN_OR, REG_BIN_SHL)
+T_DEF_REG_IMM(OR_SAR, REG_BIN_OR, REG_BIN_SAR)
+T_DEF_REG_IMM(OR_SHR, REG_BIN_OR, REG_BIN_SHR)
+T_DEF_REG_IMM(XOR_ADD, REG_BIN_XOR, REG_BIN_ADD)
+T_DEF_REG_IMM(XOR_SUB, REG_BIN_XOR, REG_BIN_SUB)
+T_DEF_REG_IMM(XOR_AND, REG_BIN_XOR, REG_BIN_AND)
+T_DEF_REG_IMM(XOR_OR, REG_BIN_XOR, REG_BIN_OR)
+T_DEF_REG_IMM(XOR_XOR, REG_BIN_XOR, REG_BIN_XOR)
+T_DEF_REG_IMM(XOR_SHL, REG_BIN_XOR, REG_BIN_SHL)
+T_DEF_REG_IMM(XOR_SAR, REG_BIN_XOR, REG_BIN_SAR)
+T_DEF_REG_IMM(XOR_SHR, REG_BIN_XOR, REG_BIN_SHR)
+T_DEF_REG_IMM(MUL_ADD, REG_BIN_MUL, REG_BIN_ADD)
+T_DEF_REG_IMM(MUL_SUB, REG_BIN_MUL, REG_BIN_SUB)
+T_DEF_REG_IMM(MUL_AND, REG_BIN_MUL, REG_BIN_AND)
+T_DEF_REG_IMM(MUL_OR, REG_BIN_MUL, REG_BIN_OR)
+T_DEF_REG_IMM(MUL_XOR, REG_BIN_MUL, REG_BIN_XOR)
+T_DEF_REG_IMM(MUL_SHL, REG_BIN_MUL, REG_BIN_SHL)
+T_DEF_REG_IMM(MUL_SAR, REG_BIN_MUL, REG_BIN_SAR)
+T_DEF_REG_IMM(MUL_SHR, REG_BIN_MUL, REG_BIN_SHR)
+T_DEF_SHIFT_BIT(SHL_XOR, REG_BIN_SHL, REG_BIN_XOR)
+T_DEF_SHIFT_BIT(SHL_OR, REG_BIN_SHL, REG_BIN_OR)
+T_DEF_SHIFT_BIT(SHL_AND, REG_BIN_SHL, REG_BIN_AND)
+T_DEF_SHIFT_BIT(SHL_ADD, REG_BIN_SHL, REG_BIN_ADD)
+T_DEF_SHIFT_BIT(SAR_XOR, REG_BIN_SAR, REG_BIN_XOR)
+T_DEF_SHIFT_BIT(SAR_OR, REG_BIN_SAR, REG_BIN_OR)
+T_DEF_SHIFT_BIT(SAR_AND, REG_BIN_SAR, REG_BIN_AND)
+T_DEF_SHIFT_BIT(SAR_ADD, REG_BIN_SAR, REG_BIN_ADD)
+T_DEF_SHIFT_BIT(SHR_XOR, REG_BIN_SHR, REG_BIN_XOR)
+T_DEF_SHIFT_BIT(SHR_OR, REG_BIN_SHR, REG_BIN_OR)
+T_DEF_SHIFT_BIT(SHR_AND, REG_BIN_SHR, REG_BIN_AND)
+T_DEF_SHIFT_BIT(SHR_ADD, REG_BIN_SHR, REG_BIN_ADD)
+#undef T_DEF_IMM_IMM
+#undef T_DEF_REG_IMM
+#undef T_DEF_SHIFT_BIT
+#define P_(a, b) [REG_PAIR_##a << 4 | REG_PAIR_##b]
+static const regvm_handler regvm_imm_imm_sub[REG_PAIR_N << 4] = {
+    P_(ADD, ADD) = regvm_t_imm_imm_ADD_ADD, P_(ADD, SUB) = regvm_t_imm_imm_ADD_SUB, P_(ADD, AND) = regvm_t_imm_imm_ADD_AND, P_(ADD, OR) = regvm_t_imm_imm_ADD_OR, P_(ADD, XOR) = regvm_t_imm_imm_ADD_XOR, P_(ADD, SHL) = regvm_t_imm_imm_ADD_SHL, P_(ADD, SAR) = regvm_t_imm_imm_ADD_SAR, P_(ADD, SHR) = regvm_t_imm_imm_ADD_SHR,
+    P_(SUB, ADD) = regvm_t_imm_imm_SUB_ADD, P_(SUB, SUB) = regvm_t_imm_imm_SUB_SUB, P_(SUB, AND) = regvm_t_imm_imm_SUB_AND, P_(SUB, OR) = regvm_t_imm_imm_SUB_OR, P_(SUB, XOR) = regvm_t_imm_imm_SUB_XOR, P_(SUB, SHL) = regvm_t_imm_imm_SUB_SHL, P_(SUB, SAR) = regvm_t_imm_imm_SUB_SAR, P_(SUB, SHR) = regvm_t_imm_imm_SUB_SHR,
+    P_(AND, ADD) = regvm_t_imm_imm_AND_ADD, P_(AND, SUB) = regvm_t_imm_imm_AND_SUB, P_(AND, AND) = regvm_t_imm_imm_AND_AND, P_(AND, OR) = regvm_t_imm_imm_AND_OR, P_(AND, XOR) = regvm_t_imm_imm_AND_XOR, P_(AND, SHL) = regvm_t_imm_imm_AND_SHL, P_(AND, SAR) = regvm_t_imm_imm_AND_SAR, P_(AND, SHR) = regvm_t_imm_imm_AND_SHR,
+    P_(OR, ADD) = regvm_t_imm_imm_OR_ADD, P_(OR, SUB) = regvm_t_imm_imm_OR_SUB, P_(OR, AND) = regvm_t_imm_imm_OR_AND, P_(OR, OR) = regvm_t_imm_imm_OR_OR, P_(OR, XOR) = regvm_t_imm_imm_OR_XOR, P_(OR, SHL) = regvm_t_imm_imm_OR_SHL, P_(OR, SAR) = regvm_t_imm_imm_OR_SAR, P_(OR, SHR) = regvm_t_imm_imm_OR_SHR,
+    P_(XOR, ADD) = regvm_t_imm_imm_XOR_ADD, P_(XOR, SUB) = regvm_t_imm_imm_XOR_SUB, P_(XOR, AND) = regvm_t_imm_imm_XOR_AND, P_(XOR, OR) = regvm_t_imm_imm_XOR_OR, P_(XOR, XOR) = regvm_t_imm_imm_XOR_XOR, P_(XOR, SHL) = regvm_t_imm_imm_XOR_SHL, P_(XOR, SAR) = regvm_t_imm_imm_XOR_SAR, P_(XOR, SHR) = regvm_t_imm_imm_XOR_SHR,
+    P_(SHL, ADD) = regvm_t_imm_imm_SHL_ADD, P_(SHL, SUB) = regvm_t_imm_imm_SHL_SUB, P_(SHL, AND) = regvm_t_imm_imm_SHL_AND, P_(SHL, OR) = regvm_t_imm_imm_SHL_OR, P_(SHL, XOR) = regvm_t_imm_imm_SHL_XOR, P_(SHL, SHL) = regvm_t_imm_imm_SHL_SHL, P_(SHL, SAR) = regvm_t_imm_imm_SHL_SAR, P_(SHL, SHR) = regvm_t_imm_imm_SHL_SHR,
+    P_(SAR, ADD) = regvm_t_imm_imm_SAR_ADD, P_(SAR, SUB) = regvm_t_imm_imm_SAR_SUB, P_(SAR, AND) = regvm_t_imm_imm_SAR_AND, P_(SAR, OR) = regvm_t_imm_imm_SAR_OR, P_(SAR, XOR) = regvm_t_imm_imm_SAR_XOR, P_(SAR, SHL) = regvm_t_imm_imm_SAR_SHL, P_(SAR, SAR) = regvm_t_imm_imm_SAR_SAR, P_(SAR, SHR) = regvm_t_imm_imm_SAR_SHR,
+    P_(SHR, ADD) = regvm_t_imm_imm_SHR_ADD, P_(SHR, SUB) = regvm_t_imm_imm_SHR_SUB, P_(SHR, AND) = regvm_t_imm_imm_SHR_AND, P_(SHR, OR) = regvm_t_imm_imm_SHR_OR, P_(SHR, XOR) = regvm_t_imm_imm_SHR_XOR, P_(SHR, SHL) = regvm_t_imm_imm_SHR_SHL, P_(SHR, SAR) = regvm_t_imm_imm_SHR_SAR, P_(SHR, SHR) = regvm_t_imm_imm_SHR_SHR,
+};
+static const regvm_handler regvm_reg_imm_sub[REG_PAIR_N << 4] = {
+    P_(ADD, ADD) = regvm_t_reg_imm_ADD_ADD, P_(ADD, SUB) = regvm_t_reg_imm_ADD_SUB, P_(ADD, AND) = regvm_t_reg_imm_ADD_AND, P_(ADD, OR) = regvm_t_reg_imm_ADD_OR, P_(ADD, XOR) = regvm_t_reg_imm_ADD_XOR, P_(ADD, SHL) = regvm_t_reg_imm_ADD_SHL, P_(ADD, SAR) = regvm_t_reg_imm_ADD_SAR, P_(ADD, SHR) = regvm_t_reg_imm_ADD_SHR,
+    P_(SUB, ADD) = regvm_t_reg_imm_SUB_ADD, P_(SUB, SUB) = regvm_t_reg_imm_SUB_SUB, P_(SUB, AND) = regvm_t_reg_imm_SUB_AND, P_(SUB, OR) = regvm_t_reg_imm_SUB_OR, P_(SUB, XOR) = regvm_t_reg_imm_SUB_XOR, P_(SUB, SHL) = regvm_t_reg_imm_SUB_SHL, P_(SUB, SAR) = regvm_t_reg_imm_SUB_SAR, P_(SUB, SHR) = regvm_t_reg_imm_SUB_SHR,
+    P_(AND, ADD) = regvm_t_reg_imm_AND_ADD, P_(AND, SUB) = regvm_t_reg_imm_AND_SUB, P_(AND, AND) = regvm_t_reg_imm_AND_AND, P_(AND, OR) = regvm_t_reg_imm_AND_OR, P_(AND, XOR) = regvm_t_reg_imm_AND_XOR, P_(AND, SHL) = regvm_t_reg_imm_AND_SHL, P_(AND, SAR) = regvm_t_reg_imm_AND_SAR, P_(AND, SHR) = regvm_t_reg_imm_AND_SHR,
+    P_(OR, ADD) = regvm_t_reg_imm_OR_ADD, P_(OR, SUB) = regvm_t_reg_imm_OR_SUB, P_(OR, AND) = regvm_t_reg_imm_OR_AND, P_(OR, OR) = regvm_t_reg_imm_OR_OR, P_(OR, XOR) = regvm_t_reg_imm_OR_XOR, P_(OR, SHL) = regvm_t_reg_imm_OR_SHL, P_(OR, SAR) = regvm_t_reg_imm_OR_SAR, P_(OR, SHR) = regvm_t_reg_imm_OR_SHR,
+    P_(XOR, ADD) = regvm_t_reg_imm_XOR_ADD, P_(XOR, SUB) = regvm_t_reg_imm_XOR_SUB, P_(XOR, AND) = regvm_t_reg_imm_XOR_AND, P_(XOR, OR) = regvm_t_reg_imm_XOR_OR, P_(XOR, XOR) = regvm_t_reg_imm_XOR_XOR, P_(XOR, SHL) = regvm_t_reg_imm_XOR_SHL, P_(XOR, SAR) = regvm_t_reg_imm_XOR_SAR, P_(XOR, SHR) = regvm_t_reg_imm_XOR_SHR,
+    P_(MUL, ADD) = regvm_t_reg_imm_MUL_ADD, P_(MUL, SUB) = regvm_t_reg_imm_MUL_SUB, P_(MUL, AND) = regvm_t_reg_imm_MUL_AND, P_(MUL, OR) = regvm_t_reg_imm_MUL_OR, P_(MUL, XOR) = regvm_t_reg_imm_MUL_XOR, P_(MUL, SHL) = regvm_t_reg_imm_MUL_SHL, P_(MUL, SAR) = regvm_t_reg_imm_MUL_SAR, P_(MUL, SHR) = regvm_t_reg_imm_MUL_SHR,
+};
+/* numeric operands commute, so the reversed form has the same body; the general way keeps the order */
+static const regvm_handler regvm_shift_bit_sub[256] = {
+    P_(SHL, XOR) = regvm_t_shift_bit_SHL_XOR, P_(SHL, OR) = regvm_t_shift_bit_SHL_OR, P_(SHL, AND) = regvm_t_shift_bit_SHL_AND, P_(SHL, ADD) = regvm_t_shift_bit_SHL_ADD,
+    [REG_PAIR_REV | REG_PAIR_SHL << 4 | REG_PAIR_XOR] = regvm_t_shift_bit_SHL_XOR,
+    [REG_PAIR_REV | REG_PAIR_SHL << 4 | REG_PAIR_OR] = regvm_t_shift_bit_SHL_OR,
+    [REG_PAIR_REV | REG_PAIR_SHL << 4 | REG_PAIR_AND] = regvm_t_shift_bit_SHL_AND,
+    [REG_PAIR_REV | REG_PAIR_SHL << 4 | REG_PAIR_ADD] = regvm_t_shift_bit_SHL_ADD,
+    P_(SAR, XOR) = regvm_t_shift_bit_SAR_XOR, P_(SAR, OR) = regvm_t_shift_bit_SAR_OR, P_(SAR, AND) = regvm_t_shift_bit_SAR_AND, P_(SAR, ADD) = regvm_t_shift_bit_SAR_ADD,
+    [REG_PAIR_REV | REG_PAIR_SAR << 4 | REG_PAIR_XOR] = regvm_t_shift_bit_SAR_XOR,
+    [REG_PAIR_REV | REG_PAIR_SAR << 4 | REG_PAIR_OR] = regvm_t_shift_bit_SAR_OR,
+    [REG_PAIR_REV | REG_PAIR_SAR << 4 | REG_PAIR_AND] = regvm_t_shift_bit_SAR_AND,
+    [REG_PAIR_REV | REG_PAIR_SAR << 4 | REG_PAIR_ADD] = regvm_t_shift_bit_SAR_ADD,
+    P_(SHR, XOR) = regvm_t_shift_bit_SHR_XOR, P_(SHR, OR) = regvm_t_shift_bit_SHR_OR, P_(SHR, AND) = regvm_t_shift_bit_SHR_AND, P_(SHR, ADD) = regvm_t_shift_bit_SHR_ADD,
+    [REG_PAIR_REV | REG_PAIR_SHR << 4 | REG_PAIR_XOR] = regvm_t_shift_bit_SHR_XOR,
+    [REG_PAIR_REV | REG_PAIR_SHR << 4 | REG_PAIR_OR] = regvm_t_shift_bit_SHR_OR,
+    [REG_PAIR_REV | REG_PAIR_SHR << 4 | REG_PAIR_AND] = regvm_t_shift_bit_SHR_AND,
+    [REG_PAIR_REV | REG_PAIR_SHR << 4 | REG_PAIR_ADD] = regvm_t_shift_bit_SHR_ADD,
+};
+#undef P_
+static uint8_t *REGVM_CC regvm_t_imm_imm(REGVM_ARGS)
+{
+    __attribute__((musttail)) return regvm_imm_imm_sub[T_U8(5)](REGVM_PASS);
+}
+static uint8_t *REGVM_CC regvm_t_reg_imm(REGVM_ARGS)
+{
+    __attribute__((musttail)) return regvm_reg_imm_sub[T_U8(7)](REGVM_PASS);
+}
+static uint8_t *REGVM_CC regvm_t_shift_bit(REGVM_ARGS)
+{
+    __attribute__((musttail)) return regvm_shift_bit_sub[T_U8(5)](REGVM_PASS);
+}
+
+static uint8_t *REGVM_CC regvm_t_move2(REGVM_ARGS)
+{
+    FR(T_REG(1)) = regvm_load_value(&FR(T_REG(3)));
+    AOT_PROF_REG_T(f, T_REG(1), FR(T_REG(1)));
+    T_SET_NEXT_B(T_REG(5), regvm_load_value(&FR(T_REG(7))), T_SZ_RRRR);
 }
 
 static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_unary_slow(REGVM_ARGS)
@@ -43812,6 +44105,10 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
             [ROP_put_field_cn] = REGVM_MONO_ENTRY(L_ROP_put_field_cn),
             [ROP_put_field2] = REGVM_MONO_ENTRY(L_ROP_put_field2),
             [ROP_put_field3] = REGVM_MONO_ENTRY(L_ROP_put_field2),
+            [ROP_imm_imm] = REGVM_MONO_ENTRY(L_ROP_imm_imm),
+            [ROP_reg_imm] = REGVM_MONO_ENTRY(L_ROP_reg_imm),
+            [ROP_shift_bit] = REGVM_MONO_ENTRY(L_ROP_shift_bit),
+            [ROP_move2] = REGVM_MONO_ENTRY(L_ROP_move2),
             [ROP_get_var_ref_check] = REGVM_MONO_ENTRY(L_ROP_get_var_ref_check),
             [ROP_put_var_ref_check] = REGVM_MONO_ENTRY(L_ROP_put_var_ref_check),
             [ROP_get_local_check] = REGVM_MONO_ENTRY(L_ROP_get_local_check),
@@ -44925,6 +45222,41 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                     js_regvm_binary(ctx, REG_BIN_SUB, regs[dm_], regs[c_], &r_))
                     goto exception;
                 SET_REG_P(da_, r_);
+                REGVM_NEXT();
+            }
+            L_ROP_imm_imm: {
+                const uint8_t *i_ = rpc - 1;
+                JSValue r_;
+                if (regvm_pair_slow(ctx, i_, regs, &r_))
+                    goto exception;
+                { int d_ = RD_REG(); SET_REG_P(d_, r_); }
+                rpc = i_ + T_SZ_RRBII;
+                REGVM_NEXT();
+            }
+            L_ROP_reg_imm: {
+                const uint8_t *i_ = rpc - 1;
+                JSValue r_;
+                if (regvm_pair_slow(ctx, i_, regs, &r_))
+                    goto exception;
+                { int d_ = RD_REG(); SET_REG_P(d_, r_); }
+                rpc = i_ + T_SZ_RRRBI;
+                REGVM_NEXT();
+            }
+            L_ROP_shift_bit: {
+                const uint8_t *i_ = rpc - 1;
+                JSValue r_;
+                if (regvm_pair_slow(ctx, i_, regs, &r_))
+                    goto exception;
+                { int d_ = RD_REG(); SET_REG_P(d_, r_); }
+                rpc = i_ + T_SZ_RRBBR;
+                REGVM_NEXT();
+            }
+            L_ROP_move2: {
+                int d_ = RD_REG(), s_ = RD_REG(), d2_ = RD_REG(), s2_ = RD_REG();
+                if (d_ != s_)
+                    SET_REG_B(d_, regs[s_]);
+                if (d2_ != s2_)
+                    SET_REG_B(d2_, regs[s2_]);
                 REGVM_NEXT();
             }
             L_ROP_add_mul: {
@@ -73605,6 +73937,10 @@ static const char *const regvm_rop_fmt[ROP_COUNT] = {
     [ROP_put_field_cn] = "rasb",
     [ROP_put_field2] = "rasrasr",
     [ROP_put_field3] = "rasrasrasr",
+    [ROP_imm_imm] = "rrbII",
+    [ROP_reg_imm] = "rrrbI",
+    [ROP_shift_bit] = "rrbbr",
+    [ROP_move2] = "rrrr",
     [ROP_get_var_ref_check] = "ru",
     [ROP_put_var_ref_check] = "ur",
     [ROP_get_local_check] = "ru",
@@ -88523,6 +88859,160 @@ static void regvm_fuse_put_run(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
     js_free(ctx, first);
 }
 
+static uint8_t *regvm_value_read_counts(JSContext *ctx, const JSRegIR *ir, int *pn);
+
+/* Fuse two neighbours into one instruction: a pair of moves, or an operation whose result only the next one reads
+   (ROP_imm_imm, ROP_reg_imm, ROP_shift_bit). The second must not be a branch target or a block start. */
+static void regvm_fuse_pairs(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
+                             int n_pcs, const int *bstart, int n_blocks)
+{
+    int n = ir->n_insns, i, k, out = 0, n_cnt = 0, n_fused = 0;
+    unsigned char *drop = NULL, *is_target = NULL, *is_start = NULL;
+    uint8_t *cnt = NULL;
+    int *remap = NULL, *first = NULL;
+
+    if (n < 2)
+        return;
+    drop = js_mallocz(ctx, (size_t)n);
+    is_target = js_mallocz(ctx, (size_t)n);
+    is_start = js_mallocz(ctx, (size_t)n_pcs + 1);
+    remap = js_malloc(ctx, (size_t)n * sizeof(int));
+    first = js_malloc(ctx, (size_t)(n + 1) * sizeof(int));
+    cnt = regvm_value_read_counts(ctx, ir, &n_cnt);
+    if (!drop || !is_target || !is_start || !remap || !first || !cnt)
+        goto done;
+
+    for (i = 0; i < n; i++) {
+        const char *fmt = regvm_rop_fmt[ir->insns[i].rop];
+        for (k = 0; fmt && fmt[k]; k++) {
+            int32_t pc;
+            int ti;
+            if (fmt[k] != 't')
+                continue;
+            pc = ir->insns[i].ops[k];
+            ti = (pc >= 0 && pc < n_pcs) ? pc_to_insn[pc] : -1;
+            if (ti >= 0 && ti < n)
+                is_target[ti] = 1;
+        }
+    }
+    for (k = 0; k < n_blocks; k++)
+        if (bstart[k] >= 0 && bstart[k] <= n_pcs)
+            is_start[bstart[k]] = 1;
+
+    for (i = 0; i + 1 < n; i++) {
+        JSRegInsn *a = &ir->insns[i], *b = &ir->insns[i + 1];
+        int t, k1, k2;
+
+        if (is_target[i + 1] || b->src_pc < 0 || b->src_pc > n_pcs || is_start[b->src_pc])
+            continue;
+#if QJS_DRC
+        /* a register only borrows, so a transfer is a plain copy too */
+        if ((a->rop == ROP_move || a->rop == ROP_move_xfer) && (b->rop == ROP_move || b->rop == ROP_move_xfer) &&
+            a->n_ops == 2 && b->n_ops == 2) {
+            a->rop = ROP_move2;
+            a->ops[2] = b->ops[0];
+            a->ops[3] = b->ops[1];
+            a->n_ops = 4;
+            goto fused;
+        }
+#endif
+        if ((a->rop != ROP_binary && a->rop != ROP_binary_imm) || a->n_ops != 4 ||
+            (b->rop != ROP_binary && b->rop != ROP_binary_imm) || b->n_ops != 4)
+            continue;
+        t = a->ops[0];
+        /* one definition and one read */
+        if (t < 0 || t >= n_cnt || cnt[t] != 2)
+            continue;
+        k1 = regvm_pair_index(a->ops[1]);
+        k2 = regvm_pair_index(b->ops[1]);
+        if (k1 < 0 || k2 < 0)
+            continue;
+        if (b->rop == ROP_binary_imm) {
+            if (b->ops[2] != t || k2 == REG_PAIR_MUL)
+                continue;
+            if (a->rop == ROP_binary_imm) {
+                /* d, x, kind, i, j */
+                int32_t x = a->ops[2], i1 = a->ops[3], i2 = b->ops[3];
+                if (k1 == REG_PAIR_MUL)
+                    continue;
+                a->rop = ROP_imm_imm;
+                a->ops[0] = b->ops[0];
+                a->ops[1] = x;
+                a->ops[2] = k1 << 4 | k2;
+                a->ops[3] = i1;
+                a->ops[4] = i2;
+            } else {
+                /* d, x, y, kind, j */
+                int32_t x = a->ops[2], y = a->ops[3];
+                if (k1 >= REG_PAIR_SHL && k1 <= REG_PAIR_SHR)
+                    continue;
+                a->rop = ROP_reg_imm;
+                a->ops[0] = b->ops[0];
+                a->ops[1] = x;
+                a->ops[2] = y;
+                a->ops[3] = k1 << 4 | k2;
+                a->ops[4] = b->ops[3];
+            }
+        } else {
+            /* d, x, kind, n, y */
+            int32_t x = a->ops[2], sh = a->ops[3] & 31, y;
+            int rev;
+            if (a->rop != ROP_binary_imm || k1 < REG_PAIR_SHL || k1 > REG_PAIR_SHR ||
+                (k2 != REG_PAIR_XOR && k2 != REG_PAIR_OR && k2 != REG_PAIR_AND && k2 != REG_PAIR_ADD))
+                continue;
+            if (b->ops[2] == t) {
+                rev = 0;
+                y = b->ops[3];
+            } else if (b->ops[3] == t) {
+                rev = REG_PAIR_REV;
+                y = b->ops[2];
+            } else {
+                continue;
+            }
+            a->rop = ROP_shift_bit;
+            a->ops[0] = b->ops[0];
+            a->ops[1] = x;
+            a->ops[2] = rev | k1 << 4 | k2;
+            a->ops[3] = sh;
+            a->ops[4] = y;
+        }
+        a->n_ops = 5;
+    fused:
+        drop[i + 1] = 1;
+        n_fused++;
+        i++;
+    }
+    if (n_fused == 0)
+        goto done;
+
+    for (i = 0; i < n; i++) {
+        if (!drop[i]) {
+            if (out != i)
+                ir->insns[out] = ir->insns[i];
+            remap[i] = out;
+            out++;
+        }
+    }
+    ir->n_insns = out;
+    ir->uses_valid = 0;
+    first[n] = out;
+    for (i = n - 1; i >= 0; i--)
+        first[i] = drop[i] ? first[i + 1] : remap[i];
+    for (i = 0; i < n_pcs; i++) {
+        int old = pc_to_insn[i];
+        if (old < 0 || old > n)
+            old = 0;
+        pc_to_insn[i] = first[old];
+    }
+ done:
+    js_free(ctx, cnt);
+    js_free(ctx, drop);
+    js_free(ctx, is_target);
+    js_free(ctx, is_start);
+    js_free(ctx, remap);
+    js_free(ctx, first);
+}
+
 static void regvm_fuse_field_chain(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
                                    int n_pcs, const int *bstart, int n_blocks)
 {
@@ -91462,6 +91952,9 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     if (!fd->regvm_baseline)
         regvm_fuse_arith_pair(ctx, fd, &ir, pc_to_insn, bc_len + n_stubs_used,
                               bstart, n_blocks);
+    if (!fd->regvm_baseline && !fd->regvm_unfused)
+        regvm_fuse_pairs(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
+                         bstart, n_blocks);
     /* Slot-in-opcode for the fused frame read: for small slots the opcode names
        the slot and the operand is dropped, shifting the atom and site down. */
     for (i = 0; i < ir.n_insns; i++) {
