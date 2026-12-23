@@ -47744,7 +47744,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                     val = js_int32(argc);
                     break;
                 case OP_SPECIAL_OBJECT_LOOP_ENTRY:
-                    val = JS_FALSE; /* written while a call ran it; here it starts at its start */
+                    val = JS_FALSE; /* no call goes on in it */
                     break;
                 default:
                     JS_ThrowInternalError(caller_ctx,
@@ -50313,7 +50313,7 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                         val = js_int32(f->argc);
                         break;
                     case OP_SPECIAL_OBJECT_LOOP_ENTRY:
-                        val = JS_FALSE; /* written while a call ran it; here it starts at its start */
+                        val = JS_FALSE; /* no call goes on in it */
                         break;
                     default:
                         JS_ThrowInternalError(ctx,
@@ -99654,6 +99654,39 @@ static uint32_t js_loop_limit(uint32_t code_len)
     return code_len <= JS_LOOP_LIMIT_CODE ? JS_LOOP_LIMIT : (uint64_t)JS_LOOP_LIMIT * code_len / JS_LOOP_LIMIT_CODE;
 }
 
+/* Puts what js_late_prepare made into the function. */
+static void js_late_install(JSContext *ctx, JSFunctionBytecode *b, JSLateLowered *r)
+{
+    JSFunctionDef *fd = &r->fd;
+
+    b->objlit_tab = r->objlit_tab;
+    b->objlit_count = r->objlit_count;
+    if (fd->cpool_count > b->cpool_count) {
+        memcpy(r->block, fd->cpool, r->pool_size);
+        b->cpool = (JSValue *)r->block;
+        b->cpool_count = fd->cpool_count;
+    }
+    b->ic_count = fd->ic_count;
+    b->stack_size = r->stack_size;
+    b->var_ref_count = fd->var_ref_count;
+    js_set_program(ctx, fd, b, r->block + r->pool_size);
+    js_set_pc2line(ctx, fd, b);
+    dbuf_free(&fd->byte_code);
+    js_free(ctx, fd->cpool);
+    js_free(ctx, fd->loop_labels);
+}
+
+/* Frees the program of a function, with its caches, its table of positions and its literal templates, but not the memory it is in. */
+static void js_late_free_program(JSRuntime *rt, JSFunctionBytecode *b)
+{
+    js_free_rt(rt, b->regvm_fill);
+    js_free_rt(rt, b->regvm_rcc);
+    js_free_rt(rt, b->regvm_src_pc);
+    js_free_rt(rt, b->pc2line_buf);
+    regvm_map_atoms(b->regvm_code, b->regvm_len, 1, regvm_free_atom, rt);
+    js_free_objlit_tab(rt, b->objlit_tab, b->objlit_count);
+}
+
 /* Gives the function the program that js_late_prepare made, in place of the baseline program it may have. No activation may be using that
    one. It cannot fail. */
 static void js_late_commit(JSContext *ctx, JSFunctionBytecode *b, JSLateLowered *r)
@@ -99676,31 +99709,15 @@ static void js_late_commit(JSContext *ctx, JSFunctionBytecode *b, JSLateLowered 
             memcpy(nb->code, fd->loop_labels, fd->loop_count * sizeof(fd->loop_labels[0]));
     }
     if (base) {
-        /* the baseline program goes, with its caches, its table of positions and its literal templates */
         js_free_regvm_pic(ctx->rt, b);
-        js_free(ctx, b->regvm_fill);
-        js_free(ctx, b->regvm_rcc);
-        js_free(ctx, b->pc2line_buf);
-        regvm_map_atoms(b->regvm_code, b->regvm_len, 1, regvm_free_atom, ctx->rt);
-        js_free_objlit_tab(ctx->rt, b->objlit_tab, b->objlit_count);
+        js_late_free_program(ctx->rt, b);
         js_free(ctx, base);
         b->args_captured = 0;
     }
-    b->objlit_tab = r->objlit_tab;
-    b->objlit_count = r->objlit_count;
-    if (fd->cpool_count > b->cpool_count) {
-        memcpy(r->block, fd->cpool, r->pool_size);
-        b->cpool = (JSValue *)r->block;
-        b->cpool_count = fd->cpool_count;
-    }
-    b->ic_count = fd->ic_count;
-    b->stack_size = r->stack_size;
-    b->var_ref_count = fd->var_ref_count;
-    js_set_program(ctx, fd, b, r->block + r->pool_size);
+    js_late_install(ctx, b, r);
     for (i = 0; i < b->arg_count; i++)
         if (b->vardefs[i].is_captured)
             b->args_captured = 1;
-    js_set_pc2line(ctx, fd, b);
     if (r->how == JS_LATE_OPTIMIZE || r->how == JS_LATE_REPLACE) {
         b->is_lazy = 0;
         js_free_late_body(ctx->rt, l);
@@ -99720,9 +99737,6 @@ static void js_late_commit(JSContext *ctx, JSFunctionBytecode *b, JSLateLowered 
     if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_FINAL))
         js_dump_function_bytecode(ctx, b);
 #endif
-    dbuf_free(&fd->byte_code);
-    js_free(ctx, fd->cpool);
-    js_free(ctx, fd->loop_labels);
     js_fnbc_gc_update(ctx->rt, b);
 }
 
@@ -99848,7 +99862,7 @@ static bool js_loop_head(JSContext *ctx, JSRegRun *f, int loop)
 {
     JSBaselineCall *call;
 
-    if (!js_has_baseline(f->b)) /* a program that was written while it ran */
+    if (!js_has_baseline(f->b)) /* a file can have the program */
         return false;
     call = ((JSBaselineBlock *)f->b->late_block)->call;
     if (likely(++call->jumps < call->limit))
@@ -99923,30 +99937,71 @@ static no_inline JSValue js_call_baseline(JSContext *caller_ctx, JSValueConst fu
 }
 #endif
 
-/* Gives the function its body, and the optimized program if it can have one now: what is written out. A function that is written while its
-   baseline program runs is written with that one. It is an ordinary program of the same format: the reader makes a function of it that does
-   not wait for anything, and that keeps it. */
-static __exception int js_finish_function_body(JSContext *ctx, JSFunctionBytecode *b)
+/* What is written in the place of a function whose baseline program runs: a copy of it with an optimized program, which needs nothing else. */
+typedef struct JSWrittenFunction {
+    JSFunctionBytecode b; /* what the program is not made of belongs to the function */
+#if QJS_REGVM
+    JSLateLowered r;
+    int cpool_count;      /* of the function; the constants after these are the copy's */
+#endif
+} JSWrittenFunction;
+
+/* Gives the function its body, and returns what is to be written: the function, or a copy that js_end_write_function frees. A file never has
+   a baseline program: whoever reads it would run that one for good. The function that runs goes on with its own. */
+static const JSFunctionBytecode *js_begin_write_function(JSContext *ctx, JSFunctionBytecode *b, JSWrittenFunction **pcopy)
 {
+    *pcopy = NULL;
+    if (!b->is_lazy)
+        return b;
 #if QJS_REGVM
     if (b->is_late) {
-        if (!js_has_baseline(b))
-            return js_lower_late_function(ctx, b, JS_LATE_OPTIMIZE);
-        if (js_late_waits(b))
-            return 0;
-        if (js_lower_late_function(ctx, b, JS_LATE_REPLACE))
-            return -1;
-        if (!b->is_lazy)
-            return 0;
-        /* not replaced: a call goes on with the baseline program, but in a file it would stay for good */
-        if (js_check_stack_overflow(ctx->rt, JS_LATE_STACK))
+        JSWrittenFunction *w;
+        JSValue pending;
+
+        if (!js_late_waits(b) || !js_has_baseline(b)) {
+            if (js_lower_late_function(ctx, b, js_has_baseline(b) ? JS_LATE_REPLACE : JS_LATE_OPTIMIZE))
+                return NULL;
+            if (!b->is_lazy)
+                return b;
+            /* not replaced, which is no error for a call */
+        }
+        if (js_check_stack_overflow(ctx->rt, JS_LATE_STACK)) {
             JS_ThrowStackOverflow(ctx);
-        else
-            JS_ThrowOutOfMemory(ctx);
-        return -1;
+            return NULL;
+        }
+        w = js_malloc(ctx, sizeof(*w));
+        if (!w)
+            return NULL;
+        pending = JS_GetException(ctx);
+        if (js_late_prepare(ctx, b, JS_LATE_REPLACE, -1, &w->r)) {
+            JS_FreeValue(ctx, pending);
+            js_free(ctx, w);
+            return NULL;
+        }
+        js_late_restore_exception(ctx, pending);
+        w->b = *b;
+        w->cpool_count = b->cpool_count;
+        js_late_install(ctx, &w->b, &w->r);
+        *pcopy = w;
+        return &w->b;
     }
 #endif
-    return js_materialize_function_body(ctx, b);
+    return js_materialize_function_body(ctx, b) ? NULL : b;
+}
+
+static void js_end_write_function(JSContext *ctx, JSWrittenFunction *w)
+{
+#if QJS_REGVM
+    int i;
+
+    if (!w)
+        return;
+    js_late_free_program(ctx->rt, &w->b);
+    for (i = w->cpool_count; i < w->b.cpool_count; i++)
+        JS_FreeValue(ctx, w->b.cpool[i]);
+    js_free(ctx, w->r.block);
+    js_free(ctx, w);
+#endif
 }
 
 static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
@@ -101902,7 +101957,7 @@ typedef struct BCPack BCPack;
 struct BCReaderState;
 static struct PkWriter *pk_writer_new(JSContext *ctx);
 static void pk_writer_free(JSContext *ctx, struct PkWriter *w);
-static int pk_write_root(BCWriterState *s, const JSFunctionBytecode *b);
+static int pk_write_root(BCWriterState *s, JSFunctionBytecode *b);
 static int pk_write_file(BCWriterState *s);
 static int pk_read_header(struct BCReaderState *s);
 static int pk_intern_group(struct BCReaderState *s, uint32_t idx);
@@ -102785,9 +102840,8 @@ static int regvm_wire_encode(BCWriterState *s, const JSFunctionBytecode *b)
 }
 #endif
 
-static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
+static int js_write_function(BCWriterState *s, const JSFunctionBytecode *b)
 {
-    JSFunctionBytecode *b = JS_VALUE_GET_PTR(obj);
     uint32_t flags;
     size_t lazy_len_pos, lazy_body_pos;
     int idx, i;
@@ -102795,12 +102849,7 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
     uint8_t *rbuf = NULL;
 #endif
 
-    if (b->is_lazy && js_finish_function_body(b->realm, b))
-        return -1;
-
 #if QJS_REGVM
-    if (s->pack)
-        return pk_write_root(s, b);
     /* The VM discriminator: each build reads only its own tag, so a cross-VM
        artifact is rejected before its body is parsed. */
     bc_put_u8(s, BC_TAG_REGVM_FUNCTION_BYTECODE);
@@ -102989,6 +103038,24 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
     js_free(s->ctx, rbuf);
 #endif
     return -1;
+}
+
+static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
+{
+    JSFunctionBytecode *b = JS_VALUE_GET_PTR(obj);
+    JSContext *ctx = b->realm;
+    JSWrittenFunction *copy;
+    const JSFunctionBytecode *w;
+    int ret;
+
+#if QJS_REGVM
+    if (s->pack)
+        return pk_write_root(s, b);
+#endif
+    w = js_begin_write_function(ctx, b, &copy);
+    ret = w ? js_write_function(s, w) : -1;
+    js_end_write_function(ctx, copy);
+    return ret;
 }
 
 static int JS_WriteModule(BCWriterState *s, JSValueConst obj)

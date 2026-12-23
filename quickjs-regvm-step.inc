@@ -5551,7 +5551,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_special_object(uint8_t *ip, JSValue *fr, JS
                     val = js_int32(rf->argc);
                     break;
                 case OP_SPECIAL_OBJECT_LOOP_ENTRY:
-                    val = JS_FALSE; /* written while a call ran it; here it starts at its start */
+                    val = JS_FALSE; /* no call goes on in it */
                     break;
                 default:
                     JS_ThrowInternalError(rf->caller_ctx,

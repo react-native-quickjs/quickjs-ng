@@ -2,7 +2,7 @@
 #include "../quickjs.c"
 
 #if QJS_REGVM
-static int errors, checked;
+static int errors, checked, written, grown;
 
 static JSFunctionBytecode *inner(JSFunctionBytecode *b, int n)
 {
@@ -64,27 +64,43 @@ static void check(JSContext *ctx, const char *src)
     JS_FreeValue(ctx, f);
 }
 
-static JSFunctionBytecode *writes;  /* the function that calls write_caller */
-static JSValue written;             /* what the reader made of it */
-static int written_len;             /* the length of its program */
+typedef struct {
+    uint8_t *buf;
+    size_t size;
+} Blob;
 
-/* Writes the function that is running and reads it back. */
+static JSFunctionBytecode *writes;  /* the function that is written */
+static JSFunctionBytecode *runs;    /* the function that calls write_caller */
+static Blob while_it_runs[2];       /* in plain and in packed form */
+
+static void write_forms(JSContext *ctx, JSFunctionBytecode *b, Blob *out)
+{
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        out[i].buf = JS_WriteObject(ctx, &out[i].size, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b), JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE | (i ? JS_WRITE_OBJ_PACK : 0));
+        if (!out[i].buf) {
+            printf("not written\n");
+            errors++;
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+    }
+}
+
 static JSValue write_caller(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
-    size_t size;
-    uint8_t *buf;
+    const uint8_t *code = runs->regvm_code;
 
-    if (!js_has_baseline(writes)) {
-        printf("the function that is written does not run its baseline program\n");
+    if (!js_has_baseline(runs)) {
+        printf("the function that calls does not run its baseline program\n");
         errors++;
     }
-    buf = JS_WriteObject(ctx, &size, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, writes), JS_WRITE_OBJ_BYTECODE);
-    if (!buf)
-        return JS_EXCEPTION;
-    written_len = writes->regvm_len;
-    written = JS_ReadObject(ctx, buf, size, JS_READ_OBJ_BYTECODE);
-    js_free(ctx, buf);
-    return JS_IsException(written) ? JS_EXCEPTION : JS_UNDEFINED;
+    write_forms(ctx, writes, while_it_runs);
+    if (!js_has_baseline(runs) || runs->regvm_code != code) {
+        printf("writing changed the program that runs\n");
+        errors++;
+    }
+    return JS_UNDEFINED;
 }
 
 static void expect(JSContext *ctx, const char *what, JSValue v, const char *want)
@@ -102,40 +118,56 @@ static void expect(JSContext *ctx, const char *what, JSValue v, const char *want
     JS_FreeValue(ctx, v);
 }
 
-/* A function that is written while its baseline program runs is an ordinary function where it is read. Returns the
-   length of the program that was written. */
-static int check_written(JSContext *ctx, const char *src, const char *want)
+/* What is written while the baseline program of `src`, or of the function `sub` in it, runs is what is written if `src` is compiled ahead of
+   time. */
+static void check_written(JSContext *ctx, const char *src, int sub, const char *want)
 {
-    JSValue f = JS_Eval(ctx, src, strlen(src), "x.js", JS_EVAL_TYPE_GLOBAL), g;
+    JSValue ahead = JS_Eval(ctx, src, strlen(src), "x.js", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    JSValue f = JS_Eval(ctx, src, strlen(src), "x.js", JS_EVAL_TYPE_GLOBAL), g, r;
     JSValue args[2] = { JS_NewInt32(ctx, 1), JS_NewCFunction(ctx, write_caller, "w", 0) };
-    JSFunctionBytecode *b;
-    int i;
+    Blob want_written[2];
+    int i, k, n_const;
 
     writes = JS_VALUE_GET_OBJ(f)->u.func.function_bytecode;
-    written = JS_UNDEFINED;
+    runs = sub < 0 ? writes : inner(writes, sub);
+    n_const = writes->cpool_count;
+    memset(while_it_runs, 0, sizeof(while_it_runs));
     expect(ctx, "first call", JS_Call(ctx, f, JS_UNDEFINED, 2, args), want);
-    if (JS_VALUE_GET_TAG(written) != JS_TAG_FUNCTION_BYTECODE) {
-        printf("nothing was read\n");
-        errors++;
-    } else {
-        b = JS_VALUE_GET_PTR(written);
-        if (b->is_lazy || b->is_late || b->regvm_len != written_len) {
-            printf("the function that was read waits, or has another program\n");
-            errors++;
-        }
-        g = js_closure(ctx, written, NULL, NULL);
-        for (i = 0; i < 3; i++)
-            expect(ctx, "written while it ran", JS_Call(ctx, g, JS_UNDEFINED, 1, args), want);
-        JS_FreeValue(ctx, g);
-    }
     expect(ctx, "second call", JS_Call(ctx, f, JS_UNDEFINED, 1, args), want);
-    if (writes->is_lazy) {
+    grown += writes->cpool_count > n_const;
+    if (writes->is_lazy || runs->is_lazy) {
         printf("the second call did not replace the baseline program\n");
         errors++;
     }
+    write_forms(ctx, inner(JS_VALUE_GET_PTR(ahead), 0), want_written);
+    if (want_written[0].size == want_written[1].size) {
+        printf("the second form is not packed\n");
+        errors++;
+    }
+    for (i = 0; i < 2; i++) {
+        if (!while_it_runs[i].buf || !want_written[i].buf || while_it_runs[i].size != want_written[i].size ||
+            memcmp(while_it_runs[i].buf, want_written[i].buf, want_written[i].size)) {
+            printf("%s: form %d: %d bytes written while it ran, %d ahead of time, or their contents differ\n", src, i, (int)while_it_runs[i].size, (int)want_written[i].size);
+            errors++;
+        }
+        if (while_it_runs[i].buf) {
+            r = JS_ReadObject(ctx, while_it_runs[i].buf, while_it_runs[i].size, JS_READ_OBJ_BYTECODE);
+            if (JS_VALUE_GET_TAG(r) != JS_TAG_FUNCTION_BYTECODE) {
+                expect(ctx, "read", r, "a function");
+            } else {
+                g = js_closure(ctx, r, NULL, NULL);
+                for (k = 0; k < 2; k++)
+                    expect(ctx, "written while it ran", JS_Call(ctx, g, JS_UNDEFINED, 1, args), want);
+                JS_FreeValue(ctx, g);
+            }
+        }
+        js_free(ctx, while_it_runs[i].buf);
+        js_free(ctx, want_written[i].buf);
+        written++;
+    }
     JS_FreeValue(ctx, args[1]);
+    JS_FreeValue(ctx, ahead);
     JS_FreeValue(ctx, f);
-    return written_len;
 }
 
 int main(void)
@@ -162,18 +194,23 @@ int main(void)
     for (i = 0; i < countof(src); i++)
         check(ctx, src[i]);
     check_written(ctx, "(function (a, w) { let o = { a, b: [a, 2] }; if (w) w(); try { o.c.d } catch (e) { o.e = e.name } return JSON.stringify(o) + ((x) => x + a)(5) })",
-                  "{\"a\":1,\"b\":[1,2],\"e\":\"TypeError\"}6");
+                  -1, "{\"a\":1,\"b\":[1,2],\"e\":\"TypeError\"}6");
+    /* the optimized program has constants that the function did not have: the arrays */
+    check_written(ctx, "(function (a, w) { const c = [1, 2.5, 3, 4]; if (w) w(); return c.concat([5, 6, 7, 8]).join() + a })", -1, "1,2.5,3,4,5,6,7,81");
     /* in a loop: at a turn that runs the baseline program, and at one after the call moved to the program that begins at the loop head */
-    len = check_written(ctx, "(function (a, w) { let s = a, t = ''; for (let i = 0; i < 9000; i++) { s = (s + i) | 0; if (i % 1000 == 0) t += i; if (i == 10 && w) w() } return s + t })",
-                  "40495501010002000300040005000600070008000");
-    if (len == check_written(ctx, "(function (a, w) { let s = a, t = ''; for (let i = 0; i < 9000; i++) { s = (s + i) | 0; if (i % 1000 == 0) t += i; if (i == 8000 && w) w() } return s + t })",
-                  "40495501010002000300040005000600070008000")) {
-        printf("the call did not move\n");
-        errors++;
-    }
+    check_written(ctx, "(function (a, w) { let s = a, t = ''; for (let i = 0; i < 9000; i++) { s = (s + i) | 0; if (i % 1000 == 0) t += i; if (i == 10 && w) w() } return s + t })",
+                  -1, "40495501010002000300040005000600070008000");
+    check_written(ctx, "(function (a, w) { let s = a, t = ''; for (let i = 0; i < 9000; i++) { s = (s + i) | 0; if (i % 1000 == 0) t += i; if (i == 8000 && w) w() } return s + t })",
+                  -1, "40495501010002000300040005000600070008000");
+    /* both the function and one in it run their baseline programs */
+    check_written(ctx, "(function (a, w) { const o = { z: a }; function g(n) { const p = { n, o: o.z }; if (w) w(); return p.n * 2.5 + p.o } return g(4) + o.z })", 0, "12");
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
-    printf("%d functions compared, %d errors\n", checked, errors);
+    if (grown != 1) {
+        printf("%d functions with new constants, not 1\n", grown);
+        errors++;
+    }
+    printf("%d functions compared, %d written, %d errors\n", checked, written, errors);
     return errors != 0;
 }
 #else

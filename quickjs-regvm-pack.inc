@@ -615,7 +615,10 @@ static int pk_write_code(BCWriterState *s, const JSFunctionBytecode *b, PkRecent
     return rc;
 }
 
-static int pk_write_function(BCWriterState *s, const JSFunctionBytecode *b, const JSFunctionBytecode *parent)
+static int pk_write_function(BCWriterState *s, JSFunctionBytecode *b, const JSFunctionBytecode *parent);
+
+/* `parent` is what is written in the place of the function around this one. */
+static int pk_write_function1(BCWriterState *s, const JSFunctionBytecode *b, const JSFunctionBytecode *parent)
 {
     PkWriter *w = s->pack;
     PkRecent recent;
@@ -625,8 +628,6 @@ static int pk_write_function(BCWriterState *s, const JSFunctionBytecode *b, cons
     bool scopes;
     PkTok *t;
 
-    if (b->is_lazy && js_finish_function_body(b->realm, (JSFunctionBytecode *)b))
-        return -1;
     if (!b->regvm_compiled) {
         JS_ThrowInternalError(s->ctx, "function without a register program");
         return -1;
@@ -775,8 +776,19 @@ static int pk_write_function(BCWriterState *s, const JSFunctionBytecode *b, cons
     return 0;
 }
 
+static int pk_write_function(BCWriterState *s, JSFunctionBytecode *b, const JSFunctionBytecode *parent)
+{
+    JSContext *ctx = b->realm;
+    JSWrittenFunction *copy;
+    const JSFunctionBytecode *w = js_begin_write_function(ctx, b, &copy);
+    int ret = w ? pk_write_function1(s, w, parent) : -1;
+
+    js_end_write_function(ctx, copy);
+    return ret;
+}
+
 /* The outermost function: its place in the object's bytes is remembered, the symbols are written once all are known. */
-static int pk_write_root(BCWriterState *s, const JSFunctionBytecode *b)
+static int pk_write_root(BCWriterState *s, JSFunctionBytecode *b)
 {
     PkTok *t;
 
