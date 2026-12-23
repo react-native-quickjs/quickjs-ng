@@ -109082,6 +109082,37 @@ int qjs_aot_fact_bind_target(JSContext *ctx, JSValueConst f, uint64_t *word, uin
 }
 
 
+/* The name of a native accessor as the text of the function has it: a key that is not an identifier is a computed one (`get ["$&"]` for the
+   function named `get $&`), so that the text has the syntax of a native function. Any other name is returned as it is. Takes `name`. */
+static JSValue js_native_accessor_name(JSContext *ctx, JSValue name)
+{
+    char buf[32];
+    const uint8_t *s;
+    JSString *p;
+    int i, len;
+    bool plain = true;
+
+    if (JS_VALUE_GET_TAG(name) != JS_TAG_STRING)
+        return name;
+    p = JS_VALUE_GET_STRING(name);
+    len = p->len;
+    if (p->is_wide_char || len < 5 || len > 20)
+        return name;
+    s = str8(p);
+    if ((memcmp(s, "get ", 4) && memcmp(s, "set ", 4)) || s[4] == '[')
+        return name;
+    for (i = 4; i < len; i++) {
+        if (s[i] < ' ' || s[i] >= 0x7f || s[i] == '"' || s[i] == '\\')
+            return name;
+        plain = plain && lre_is_id_continue_byte(s[i]);
+    }
+    if (plain)
+        return name;
+    snprintf(buf, sizeof(buf), "%.4s[\"%.*s\"]", (const char *)s, len - 4, (const char *)s + 4);
+    JS_FreeValue(ctx, name);
+    return JS_NewString(ctx, buf);
+}
+
 static JSValue js_function_toString(JSContext *ctx, JSValueConst this_val,
                                     int argc, JSValueConst *argv)
 {
@@ -109135,6 +109166,8 @@ static JSValue js_function_toString(JSContext *ctx, JSValueConst this_val,
         name = JS_GetProperty(ctx, this_val, JS_ATOM_name);
         if (JS_IsUndefined(name))
             name = js_empty_string(ctx->rt);
+        if (!source_stripped)
+            name = js_native_accessor_name(ctx, name);
         return JS_ConcatString3(ctx, pref, name, suff);
     }
 }
