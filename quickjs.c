@@ -94886,20 +94886,30 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
     }
     /* Operand-stack SSA to a fixed point. */
     for (iter = 0; iter < REGVM_MAX_ITERS; iter++) {
+        /* A block's simulation depends on its entry state and on the home_of
+           entries that its split tests read. So a sweep after a clean one
+           simulates only the blocks whose entry state it changes; the outputs
+           and the record of the others are what they would be again. The first
+           sweep, and one after an entry changed that was read, simulates all. */
+        int all_blocks = iter == 0 || ver_dirty;
+
         changed = 0;
-        ver_dirty = 0;
-        memset(ver_read, 0, (size_t)(n_ver > 0 ? n_ver : 1));
-        slog.n_rec = 0;
-        slog.n_val = 0;
+        if (all_blocks) {
+            ver_dirty = 0;
+            memset(ver_read, 0, (size_t)(n_ver > 0 ? n_ver : 1));
+            slog.n_rec = 0;
+            slog.n_val = 0;
+        }
         /* Merge and simulate in one ascending sweep: a block merges its
            predecessors' outputs from this pass, so a straight-line chain
            settles in one pass and only back edges carry values from the
            previous pass. The iteration count scales with loop nesting, not
            function length. */
         for (b = 0; b < n_blocks; b++) {
-            int d = in_depth[b];
+            int d = in_depth[b], changed_before = changed;
             if (d < 0)
                 continue;
+            changed = 0;
             if (b > 0) {
                 int depth = in_depth[b], first = -1, all_same, off;
                 for (k = pred_off[b]; k < pred_off[b + 1]; k++) {
@@ -95007,7 +95017,12 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                     }
                 }
             }
-        ssa_simulate: ;
+        ssa_simulate:
+            if (!changed && !all_blocks && !ver_dirty) {
+                changed = changed_before;
+                continue;
+            }
+            changed |= changed_before;
             for (i = 0; i < d; i++)
                 scratch[i] = ent[ent_off[b] + i];
             for (i = 0; i < ns_ok; i++)
