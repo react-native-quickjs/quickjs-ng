@@ -91409,18 +91409,20 @@ static int regvm_tight_store_def(const JSFunctionDef *fd, const uint8_t *bc,
     return dpos;
 }
 
-static void regvm_pushed(const JSFunctionDef *fd, const uint8_t *bc, int pos,
+/* `k` and `role` are what regvm_slot_operand gives for the instruction. */
+static void regvm_pushed(const uint8_t *bc, int pos,
                          const int *pop, int ns, const int *push_base,
                          const uint8_t *slot_ok, const int *ok_index,
-                         const int *sval, int *out, uint8_t *isdef)
+                         const int *sval, int k, int role, int *out, uint8_t *isdef)
 {
-    int j, role = REGVM_SLOT_NONE, k;
+    int j;
 
     for (j = 0; j < ns; j++) {
         out[j] = push_base[pos] + j;
         isdef[j] = 1;
     }
-    if (ns > 0) {
+    /* an instruction that moves operands gives one of them as its first result */
+    if (ns > 0 && regvm_perm_of(bc[pos], 0) >= 0) {
         for (j = 0; j < ns; j++) {
             int src = regvm_perm_of(bc[pos], j);
             if (src >= 0) {
@@ -91452,7 +91454,6 @@ static void regvm_pushed(const JSFunctionDef *fd, const uint8_t *bc, int pos,
         }
         return;
     }
-    k = regvm_slot_operand(fd, bc, pos, slot_ok, ok_index, &role);
     if (k >= 0 && ns == 1 && (role == REGVM_SLOT_READ || role == REGVM_SLOT_SET)) {
         out[0] = (role == REGVM_SLOT_SET) ? pop[0] : sval[k];
         isdef[0] = 0;
@@ -91574,12 +91575,11 @@ static void regvm_note_version(JSRegSlotSim *sim, int v, int k)
    I4: slot-phi inputs are predecessor slot values, which I1 homes in H[k];
        stack phis remain ordinary values and are never assigned to a home. */
 
-/* Apply an instruction's write to the promoted-slot state. */
-static void regvm_slot_update(const JSFunctionDef *fd, const uint8_t *bc, int pos,
+/* Apply an instruction's write to the promoted-slot state. `k` and `role` are what regvm_slot_operand gives for it. */
+static void regvm_slot_update(int pos, int k, int role,
                               const int *pop, const int *push_base,
                               const int *stack, int sp, JSRegSlotSim *sim)
 {
-    int role = REGVM_SLOT_NONE, k;
     int *sval = sim->sval;
 
     /* A tight store's value is written by D, before its put_loc P. Reflect
@@ -91591,9 +91591,6 @@ static void regvm_slot_update(const JSFunctionDef *fd, const uint8_t *bc, int po
         regvm_note_version(sim, sval[k], k);
         return;
     }
-    if (!sim->slot_ok)
-        return;
-    k = regvm_slot_operand(fd, bc, pos, sim->slot_ok, sim->ok_index, &role);
     if (k < 0)
         return;
     switch (role) {
@@ -91643,7 +91640,6 @@ static int regvm_sim_step(const JSFunctionDef *fd, const uint8_t *bc, int pos,
                           JSRegStepHook hook, void *opaque)
 {
     int np, ns, d = *pd, role = REGVM_SLOT_NONE, k, i;
-    memset(ev, 0, sizeof(*ev));
     ev->pop = popbuf;
     ev->depth = d;
     ev->split_v = ev->split_src = -1;
@@ -91654,8 +91650,6 @@ static int regvm_sim_step(const JSFunctionDef *fd, const uint8_t *bc, int pos,
         return -1;
     ev->np = np;
     ev->ns = ns;
-    for (i = 0; i < np; i++)
-        ev->pop[i] = scratch[d - np + i];
     k = sim->slot_ok
             ? regvm_slot_operand(fd, bc, pos, sim->slot_ok, sim->ok_index, &role)
             : -1;
@@ -91699,8 +91693,8 @@ static int regvm_sim_step(const JSFunctionDef *fd, const uint8_t *bc, int pos,
     }
     for (i = 0; i < np; i++)
         ev->pop[i] = scratch[d - np + i];
-    regvm_pushed(fd, bc, pos, scratch + (d - np), ns, push_base,
-                 sim->slot_ok, sim->ok_index, sim->sval, pv, pdef);
+    regvm_pushed(bc, pos, scratch + (d - np), ns, push_base,
+                 sim->slot_ok, sim->ok_index, sim->sval, k, role, pv, pdef);
     if (sim->copy_of && sim->copy_of[pos] >= 0 && np > 0) {
         ev->copy_v = sim->copy_of[pos];
         ev->copy_src = ev->pop[0];
@@ -91708,7 +91702,7 @@ static int regvm_sim_step(const JSFunctionDef *fd, const uint8_t *bc, int pos,
     if (hook && hook(opaque, fd, bc, pos, scratch, push_base, sim,
                      pv, pdef, ev))
         return -1;
-    regvm_slot_update(fd, bc, pos, scratch + (d - np), push_base, scratch, d, sim);
+    regvm_slot_update(pos, k, role, scratch + (d - np), push_base, scratch, d, sim);
     d -= np;
     for (i = 0; i < ns; i++)
         scratch[d + i] = pv[i];
@@ -91723,9 +91717,7 @@ static int regvm_sim_step(const JSFunctionDef *fd, const uint8_t *bc, int pos,
    they read the record instead of simulating again. A walk reads only the
    step's event and results, never the simulated stack after it. */
 typedef struct JSRegSimRec {
-    int np, ns, depth;
-    int slot_k, slot_role, slot_value;
-    int split_v, split_src, copy_v, copy_src, home_k;
+    JSRegStepEv ev; /* but for `pop` */
     int off; /* its pops, then its results, in JSRegSimLog.val */
 } JSRegSimRec;
 
@@ -91781,17 +91773,7 @@ static void regvm_simlog_add(JSContext *ctx, JSRegSimLog *log, int pos,
         log->cap_val = cap;
     }
     r = &log->rec[log->n_rec];
-    r->np = ev->np;
-    r->ns = ev->ns;
-    r->depth = ev->depth;
-    r->slot_k = ev->slot_k;
-    r->slot_role = ev->slot_role;
-    r->slot_value = ev->slot_value;
-    r->split_v = ev->split_v;
-    r->split_src = ev->split_src;
-    r->copy_v = ev->copy_v;
-    r->copy_src = ev->copy_src;
-    r->home_k = ev->home_k;
+    r->ev = *ev;
     r->off = log->n_val;
     for (i = 0; i < ev->np; i++) {
         log->val[log->n_val] = ev->pop[i];
@@ -91823,38 +91805,25 @@ static int regvm_sim_replay(const JSRegSimLog *log, const JSFunctionDef *fd,
 #if QJS_REGVM_VERIFY
     if (regvm_sim_step(fd, bc, pos, scratch, pd, push_base, sim, pv, pdef, ev,
                        popbuf, popcap, NULL, NULL) ||
-        ev->np != r->np || ev->ns != r->ns || ev->depth != r->depth ||
-        ev->slot_k != r->slot_k || ev->slot_role != r->slot_role ||
-        ev->slot_value != r->slot_value || ev->split_v != r->split_v ||
-        ev->split_src != r->split_src || ev->copy_v != r->copy_v ||
-        ev->copy_src != r->copy_src || ev->home_k != r->home_k)
+        ev->np != r->ev.np || ev->ns != r->ev.ns || ev->depth != r->ev.depth ||
+        ev->slot_k != r->ev.slot_k || ev->slot_role != r->ev.slot_role ||
+        ev->slot_value != r->ev.slot_value || ev->split_v != r->ev.split_v ||
+        ev->split_src != r->ev.split_src || ev->copy_v != r->ev.copy_v ||
+        ev->copy_src != r->ev.copy_src || ev->home_k != r->ev.home_k)
         abort();
-    for (i = 0; i < r->np; i++)
+    for (i = 0; i < r->ev.np; i++)
         if (ev->pop[i] != log->val[r->off + i])
             abort();
-    for (i = 0; i < r->ns; i++)
-        if (pv[i] != log->val[r->off + r->np + i] ||
-            pdef[i] != log->def[r->off + r->np + i])
+    for (i = 0; i < r->ev.ns; i++)
+        if (pv[i] != log->val[r->off + r->ev.np + i] ||
+            pdef[i] != log->def[r->off + r->ev.np + i])
             abort();
 #endif
-    memset(ev, 0, sizeof(*ev));
-    ev->pop = popbuf;
-    ev->np = r->np;
-    ev->ns = r->ns;
-    ev->depth = r->depth;
-    ev->slot_k = r->slot_k;
-    ev->slot_role = r->slot_role;
-    ev->slot_value = r->slot_value;
-    ev->split_v = r->split_v;
-    ev->split_src = r->split_src;
-    ev->copy_v = r->copy_v;
-    ev->copy_src = r->copy_src;
-    ev->home_k = r->home_k;
-    for (i = 0; i < r->np; i++)
-        popbuf[i] = log->val[r->off + i];
-    for (i = 0; i < r->ns; i++) {
-        pv[i] = log->val[r->off + r->np + i];
-        pdef[i] = log->def[r->off + r->np + i];
+    *ev = r->ev;
+    ev->pop = &log->val[r->off];
+    for (i = 0; i < r->ev.ns; i++) {
+        pv[i] = log->val[r->off + r->ev.np + i];
+        pdef[i] = log->def[r->off + r->ev.np + i];
     }
     return 0;
 }
@@ -93399,16 +93368,16 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                 break;
             }
         }
+        JSRegSlotSim sim = { slot_ok, ok_index, sval, home_of, n_home_values,
+                             split_of, copy_of, home_slot_of_def,
+                             home_mode >= 1, 1,
+                             bscr_active ? &bscr : NULL };
         for (pos = bstart[b]; pos < bstart[b + 1];
              pos += short_opcode_info(bc[pos]).size) {
             int is_term = (pos + short_opcode_info(bc[pos]).size >= bstart[b + 1]);
             int32_t pv[8];
             uint8_t pdef[8];
             JSRegStepEv ev;
-            JSRegSlotSim sim = { slot_ok, ok_index, sval, home_of, n_home_values,
-                                 split_of, copy_of, home_slot_of_def,
-                                 home_mode >= 1, 1,
-                                 bscr_active ? &bscr : NULL };
             JSRegEncodeStep step = { ctx, &ir, pc_to_insn, ireg, reuse, fd,
                                      slot_ok, ok_index, sval, n_values,
                                      ctl_ops, ev_off, ev_src, ev_dst,
@@ -95043,15 +95012,15 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                 scratch[i] = ent[ent_off[b] + i];
             for (i = 0; i < ns_ok; i++)
                 sst[i] = senc[b * ns_ok + i];
+            JSRegSlotSim sim = { slot_ok, ok_index, sst, home_of, n_ver,
+                                 split_of, copy_of, home_slot_of_def,
+                                 home_mode >= 1, 0, NULL, ver_read,
+                                 &ver_dirty };
             for (pos = bstart[b]; pos < bstart[b + 1];
                  pos += short_opcode_info(bc[pos]).size) {
                 int32_t pv[8];
                 uint8_t pdef[8];
                 JSRegStepEv ev;
-                JSRegSlotSim sim = { slot_ok, ok_index, sst, home_of, n_ver,
-                                     split_of, copy_of, home_slot_of_def,
-                                     home_mode >= 1, 0, NULL, ver_read,
-                                     &ver_dirty };
                 if (regvm_sim_step(fd, bc, pos, scratch, &d, push_base, &sim,
                                    pv, pdef, &ev, popbuf, popcap, NULL, NULL))
                     REGVM_DEFER("the stack-shape simulator refused an instruction (SSA)");
@@ -95225,15 +95194,15 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                 }
             }
             d = in_depth[b];
+            JSRegSlotSim sim = { slot_ok, ok_index, sst, home_of, n_ver,
+                                 split_of, copy_of, home_slot_of_def,
+                                 home_mode >= 1, 0, NULL };
             for (pos = bstart[b]; pos < bstart[b + 1];
                  pos += short_opcode_info(bc[pos]).size) {
                 int32_t pv[8];
                 uint8_t pdef[8];
                 JSRegStepEv ev;
                 int prom_role, prom_k;
-                JSRegSlotSim sim = { slot_ok, ok_index, sst, home_of, n_ver,
-                                     split_of, copy_of, home_slot_of_def,
-                                     home_mode >= 1, 0, NULL };
                 if (ssa_logged) {
                     if (regvm_sim_replay(&slog, fd, bc, pos, scratch, &d,
                                          push_base, &sim, pv, pdef, &ev, popbuf,
@@ -95529,15 +95498,15 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                     scratch[i] = ent[ent_off[b] + i];
                 for (i = 0; i < ns_ok; i++)
                     sst[i] = senc[b * ns_ok + i];
+                JSRegSlotSim sim = { slot_ok, ok_index, sst, home_of,
+                                     n_ver, split_of, copy_of,
+                                     home_slot_of_def, home_mode >= 1, 0,
+                                     NULL };
                 for (pos = bstart[b]; pos < bstart[b + 1];
                      pos += short_opcode_info(bc[pos]).size) {
                     int32_t pv[8];
                     uint8_t pdef[8];
                     JSRegStepEv ev;
-                    JSRegSlotSim sim = { slot_ok, ok_index, sst, home_of,
-                                         n_ver, split_of, copy_of,
-                                         home_slot_of_def, home_mode >= 1, 0,
-                                         NULL };
                     if (regvm_sim_replay(&slog, fd, bc, pos, scratch, &d2,
                                          push_base, &sim, pv, pdef, &ev, popbuf,
                                          popcap))
@@ -95830,14 +95799,14 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
             for (i = 0; i < ns_ok; i++)
                 sst[i] = senc[b * ns_ok + i];
             d2 = in_depth[b];
+            JSRegSlotSim sim = { slot_ok, ok_index, sst, home_of, n_ver,
+                                 split_of, copy_of, home_slot_of_def,
+                                 home_mode >= 1, 0, NULL };
             for (pos = bstart[b]; pos < bstart[b + 1];
                  pos += short_opcode_info(bc[pos]).size) {
                 int32_t pv[8];
                 uint8_t pdef[8];
                 JSRegStepEv ev;
-                JSRegSlotSim sim = { slot_ok, ok_index, sst, home_of, n_ver,
-                                     split_of, copy_of, home_slot_of_def,
-                                     home_mode >= 1, 0, NULL };
                 if (regvm_sim_replay(&slog, fd, bc, pos, scratch, &d2, push_base,
                                      &sim, pv, pdef, &ev, popbuf, popcap))
                     REGVM_DEFER("the stack-shape simulator refused an instruction (intervals)");
@@ -95939,14 +95908,14 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
             for (i = 0; i < ns_ok; i++)
                 sst[i] = senc[b * ns_ok + i];
             dd = in_depth[b];
+            JSRegSlotSim sim = { slot_ok, ok_index, sst, home_of, n_ver,
+                                 split_of, copy_of, home_slot_of_def,
+                                 home_mode >= 1, 0, NULL };
             for (pos = bstart[b]; pos < bstart[b + 1];
                  pos += short_opcode_info(bc[pos]).size) {
                 int32_t pv[8];
                 uint8_t pdef[8];
                 JSRegStepEv ev;
-                JSRegSlotSim sim = { slot_ok, ok_index, sst, home_of, n_ver,
-                                     split_of, copy_of, home_slot_of_def,
-                                     home_mode >= 1, 0, NULL };
                 if (regvm_sim_replay(&slog, fd, bc, pos, scratch, &dd, push_base,
                                      &sim, pv, pdef, &ev, popbuf, popcap))
                     REGVM_DEFER("the stack-shape simulator refused an instruction (last uses)");
@@ -96240,15 +96209,15 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                                 scratch[i] = ent[ent_off[pb2] + i];
                             for (i = 0; i < ns_ok; i++)
                                 sst[i] = senc[pb2 * ns_ok + i];
+                            JSRegSlotSim sim = { slot_ok, ok_index, sst,
+                                                 home_of, n_ver, split_of,
+                                                 copy_of, home_slot_of_def,
+                                                 home_mode >= 1, 0, NULL };
                             for (pos = bstart[pb2]; pos < bstart[pb2 + 1];
                                  pos += short_opcode_info(bc[pos]).size) {
                                 int32_t pv2[8];
                                 uint8_t pd2[8];
                                 JSRegStepEv ev;
-                                JSRegSlotSim sim = { slot_ok, ok_index, sst,
-                                                     home_of, n_ver, split_of,
-                                                     copy_of, home_slot_of_def,
-                                                     home_mode >= 1, 0, NULL };
                                 if (regvm_sim_replay(&slog, fd, bc, pos, scratch,
                                                      &d2, push_base, &sim, pv2,
                                                      pd2, &ev, popbuf, popcap)) {
