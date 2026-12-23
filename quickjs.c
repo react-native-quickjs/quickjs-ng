@@ -55998,9 +55998,6 @@ typedef struct JSFunctionDef {
     /* The baseline tier's peak operand-stack depth. V is derived from it once
        the call window is known. */
     int regvm_baseline_depth;
-    /* While the baseline encodes: per bytecode pc, 1 where an OP_drop
-       discards a control-stack sentinel (NULL when the function has none). */
-    const uint8_t *regvm_baseline_sdrop;
     /* Why the backend refused this function (a static string), for the
        compile-time error. NULL when it lowered. */
     const char *regvm_defer_why;
@@ -74374,6 +74371,10 @@ typedef struct JSRegIR {
     int uses_valid;
 } JSRegIR;
 
+/* What a stack instruction does to the control stack, by pc: of an OP_drop, 1 if it discards a sentinel; of an OP_nip_catch, the number of
+   finally entries it leaves << 2 and what the sentinel under them is of. */
+enum { REGVM_NIP_CATCH = 1, REGVM_NIP_FOR_OF = 2, REGVM_NIP_FOR_AWAIT = 3 };
+
 /* Net control-stack effect of one register instruction. Counting per stack
    bytecode would count a try's `OP_catch` push but not the unmarked `OP_drop`
    that pops it, so sequential try/catch statements would sum. The lowering
@@ -74404,7 +74405,7 @@ static int regvm_ctl_delta_rop(uint16_t rop)
    normal paths bound the peak. */
 static int regvm_ctl_bound(JSContext *ctx, const JSRegIR *ir, const uint8_t *bc,
                            int bc_len, int n_blocks, const int *bstart,
-                           const int *succ, int *ctl_out)
+                           const int *succ, const uint16_t *ctl_ops, int *ctl_out)
 {
     int *din = NULL, *dout = NULL, *ddelta = NULL;
     int maxctl = 0, it, i, pos, rc = -1;
@@ -74429,8 +74430,12 @@ static int regvm_ctl_bound(JSContext *ctx, const JSRegIR *ir, const uint8_t *bc,
         ddelta[i] = 0;
     for (i = 0; i < ir->n_insns; i++) {
         int pc = ir->insns[i].src_pc;
-        if (pc >= 0 && pc <= bc_len)
-            ddelta[pc] += regvm_ctl_delta_rop(ir->insns[i].rop);
+        if (pc < 0 || pc > bc_len)
+            continue;
+        /* it leaves the entry of a loop to the instruction that closes it */
+        if (ir->insns[i].rop == ROP_nip_catch && ctl_ops && (ctl_ops[pc] & 3) != REGVM_NIP_CATCH)
+            continue;
+        ddelta[pc] += regvm_ctl_delta_rop(ir->insns[i].rop);
     }
     for (i = 0; i < n_blocks; i++) {
         din[i] = -1;
@@ -90859,6 +90864,10 @@ static void regvm_note_blockers(JSFunctionBytecode *cb)
 }
 #endif
 
+/* The table REGVM_NIP_* is of. */
+static int regvm_ctl_ops(JSContext *ctx, JSFunctionDef *fd, const uint8_t *bc, int bc_len, int n_blocks, const int *bstart, const int *succ,
+                         const int *in_depth, uint16_t **pops);
+
 typedef struct JSRegEncodeStep {
     JSContext *ctx;
     JSRegIR *ir;
@@ -90870,7 +90879,7 @@ typedef struct JSRegEncodeStep {
     const int *ok_index;
     int *sval;
     int n_values;
-    const uint8_t *sentinel_bits;
+    const uint16_t *ctl_ops;    /* see regvm_ctl_ops */
     const int *ev_off, *ev_src, *ev_dst;
     int pre_e, cycle_reg, is_term, term_branch, stub_here;
     const int32_t *stub_pc;
@@ -90949,15 +90958,25 @@ static int regvm_encode_step_hook(void *opaque, const JSFunctionDef *fd,
            keeps the true source ids for the copy. */
         for (j = 0; j < ev->ns && j < REGVM_SHAPE_MAX; j++)
             pv[j] = dst_ids[j];
-    } else if (bc[pos] == OP_drop && np == 1 && d >= 1 &&
-               (st->fd->regvm_baseline ?
-                (st->fd->regvm_baseline_sdrop &&
-                 st->fd->regvm_baseline_sdrop[pos]) :
-                (st->sentinel_bits &&
-                 scratch[d - 1] >= 0 && scratch[d - 1] < st->n_values &&
-                 st->sentinel_bits[scratch[d - 1]] &&
-                 !regvm_stack_has(scratch, d - 1, scratch[d - 1])))) {
+    } else if (bc[pos] == OP_drop && st->ctl_ops && st->ctl_ops[pos]) {
         if (regvm_ir_add(st->ctx, st->ir, ROP_sentinel_drop, pos, NULL, 0))
+            return -1;
+    } else if (bc[pos] == OP_nip_catch && st->ctl_ops) {
+        /* The entries of the finally bodies the return leaves are above the catch or the loop. The instruction itself takes a catch's entry
+           away; a for-of's goes with the iterator_close behind it, and a for-await's here, as nothing else names it. */
+        int j;
+
+        for (j = 0; j < st->ctl_ops[pos] >> 2; j++)
+            if (regvm_ir_add(st->ctx, st->ir, ROP_sentinel_drop, pos, NULL, 0))
+                return -1;
+        if (regvm_lower_insn(st->ctx, st->ir, bc, pos,
+                             scratch + (d - np), st->reuse,
+                             push_base[pos], d - np, st->fd,
+                             st->slot_ok, st->ok_index, st->sval,
+                             sim->home_of, sim->n_values))
+            return -1;
+        if ((st->ctl_ops[pos] & 3) == REGVM_NIP_FOR_AWAIT &&
+            regvm_ir_add(st->ctx, st->ir, ROP_sentinel_drop, pos, NULL, 0))
             return -1;
     } else if (regvm_lower_insn(st->ctx, st->ir, bc, pos,
                                 scratch + (d - np), st->reuse,
@@ -91869,7 +91888,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     int *scratch = NULL;
     int *popbuf = NULL;
     int *sval = NULL;
-    uint8_t *sentinel_bits = NULL;
+    uint16_t *ctl_ops = NULL;
     int *ev_off = NULL, *ev_cnt = NULL, *ev_cur = NULL;
     int *ev_dst = NULL, *ev_src = NULL;
     int *stub_edge = NULL, *stub_pc = NULL;
@@ -92009,91 +92028,8 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     if (!scratch || !ev_off || !ev_cnt || (ns_ok > 0 && !sval))
         goto done;
 
-    /*
-     * The value a for-of start or an OP_catch pushes beyond its operands is a
-     * placeholder for the sentinel, a control-stack entry outside the SSA. Only
-       an
-     * OP_drop that discards the sentinel by hand can name it. Recording these
-       ids
-     * lets the lowering turn such a drop into ROP_sentinel_drop, which removes
-       the
-     * entry and releases (without closing) the iterator a close entry records.
-     */
-    /* The baseline decides per drop instead (regvm_baseline_sentinels): its
-       value ids are depths, which a sentinel shares with ordinary values. */
-    if (n_values > 0 && !fd->regvm_baseline) {
-        sentinel_bits = js_malloc(ctx, (size_t)n_values);
-        if (!sentinel_bits)
-            goto done;
-        memset(sentinel_bits, 0, (size_t)n_values);
-        for (b = 0; b < n_blocks; b++) {
-            if (in_depth[b] < 0)
-                continue;
-            for (pos = bstart[b]; pos < bstart[b + 1];
-                 pos += short_opcode_info(bc[pos]).size) {
-                int op2 = bc[pos];
-                if (push_base[pos] < 0 || push_base[pos] >= n_values)
-                    continue;
-                if (op2 == OP_for_of_start || op2 == OP_for_await_of_start) {
-                    if (push_base[pos] + 2 < n_values)
-                        sentinel_bits[push_base[pos] + 2] = 1;
-                } else if (op2 == OP_catch) {
-                    sentinel_bits[push_base[pos]] = 1;
-                } else if (op2 == OP_gosub) {
-                    /* The return address is a slot with no value, so a hand
-                       `OP_drop` of it removes the control-stack entry (the
-                       sentinel convention of `regvm_lower`). */
-                    sentinel_bits[push_base[pos]] = 1;
-                }
-            }
-        }
-        /* A sentinel flowing around a loop reaches the drop through a phi, so a
-           phi whose inputs are all sentinels is one too. The phis of nested
-           loops name each other: all are taken for sentinels first, and one
-           with an input that is none is cleared until nothing changes. */
-        {
-            int ch;
-            for (b = 0; b < n_blocks; b++) {
-                for (i = 0; i < in_depth[b]; i++) {
-                    int phi = ent[ent_off[b] + i];
-                    if (ent_phi[ent_off[b] + i] && phi >= 0 && phi < n_values)
-                        sentinel_bits[phi] = 1;
-                }
-            }
-            do {
-                ch = 0;
-                for (b = 0; b < n_blocks; b++) {
-                    int depth = in_depth[b], off;
-                    if (depth < 0)
-                        continue;
-                    off = ent_off[b];
-                    for (i = 0; i < depth; i++) {
-                        int phi = ent[off + i], nin = 0, ok = 1;
-                        if (!ent_phi[off + i] || phi < 0 || phi >= n_values ||
-                            !sentinel_bits[phi])
-                            continue;
-                        for (k = pred_off[b]; k < pred_off[b + 1]; k++) {
-                            int p = pred[k], pv;
-                            if (out_depth[p] <= i)
-                                continue;
-                            pv = out[out_off[p] + i];
-                            if (pv == phi)
-                                continue;
-                            nin++;
-                            if (pv < 0 || pv >= n_values || !sentinel_bits[pv]) {
-                                ok = 0;
-                                break;
-                            }
-                        }
-                        if (!ok || nin == 0) {
-                            sentinel_bits[phi] = 0;
-                            ch = 1;
-                        }
-                    }
-                }
-            } while (ch);
-        }
-    }
+    if (regvm_ctl_ops(ctx, fd, bc, bc_len, n_blocks, bstart, succ, in_depth, &ctl_ops))
+        goto done;
 
     /*
      * Phi edge moves, per edge: edge 2*p is the branch-target edge out of
@@ -92395,7 +92331,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                                  bscr_active ? &bscr : NULL };
             JSRegEncodeStep step = { ctx, &ir, pc_to_insn, ireg, reuse, fd,
                                      slot_ok, ok_index, sval, n_values,
-                                     sentinel_bits, ev_off, ev_src, ev_dst,
+                                     ctl_ops, ev_off, ev_src, ev_dst,
                                      pre_e, cycle_reg, is_term, term_branch,
                                      stub_here, stub_pc };
             if (regvm_sim_step(fd, bc, pos, scratch, &d, push_base, &sim,
@@ -92461,7 +92397,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
 
     /* Size the frame's control stack from the emitted IR, where a `catch`'s
        push balances; see `regvm_ctl_delta_rop`. */
-    if (regvm_ctl_bound(ctx, &ir, bc, bc_len, n_blocks, bstart, succ, &ctl_count)) {
+    if (regvm_ctl_bound(ctx, &ir, bc, bc_len, n_blocks, bstart, succ, ctl_ops, &ctl_count)) {
         REGVM_UNENCODABLE("IR allocation failed (control-stack bound)");
         goto refused;
     }
@@ -92961,7 +92897,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     js_free(ctx, sval);
     js_free(ctx, phi_in);
     js_free(ctx, rcc_canon);
-    js_free(ctx, sentinel_bits);
+    js_free(ctx, ctl_ops);
     js_free(ctx, ev_off);
     js_free(ctx, ev_cnt);
     js_free(ctx, ev_cur);
@@ -95872,8 +95808,6 @@ typedef struct JSRegBaseline {
     int *out_depth;     /* n_blocks */
     int *push_base;     /* bc_len; first pushed value id (== its depth) */
     int max_depth;
-    int has_sentinel;   /* a catch, for-of start or gosub pushes a sentinel */
-    uint8_t *sdrop;     /* bc_len, or NULL: 1 where an OP_drop drops a sentinel */
     /* encode outputs */
     int win;
     JSRegBaselineLayout lay;
@@ -95898,7 +95832,6 @@ static void regvm_baseline_free(JSContext *ctx, JSRegBaseline *B)
     js_free(ctx, B->out);
     js_free(ctx, B->out_depth);
     js_free(ctx, B->push_base);
-    js_free(ctx, B->sdrop);
     js_free(ctx, B->ireg);
     js_free(ctx, B->scratch);
     memset(B, 0, sizeof(*B));
@@ -96089,9 +96022,6 @@ static int regvm_baseline_depths(JSContext *ctx, JSFunctionDef *fd,
             if (d > B->max_depth)
                 B->max_depth = d;
             term = pos;
-            if (bc[pos] == OP_catch || bc[pos] == OP_gosub ||
-                bc[pos] == OP_for_of_start || bc[pos] == OP_for_await_of_start)
-                B->has_sentinel = 1;
         }
         B->out_depth[b] = d;
         for (k = 0; k < 2; k++) {
@@ -96116,57 +96046,80 @@ static int regvm_baseline_depths(JSContext *ctx, JSFunctionDef *fd,
     return -1;
 }
 
-/* Which `OP_drop`s discard a sentinel: the slot an OP_catch, an OP_gosub or
-   a for-of start pushes for a control-stack entry. Value ids are depths here,
-   so one id can be a sentinel at one point and a value at another; instead
-   each stack slot carries a token, the pushing instruction's pc + 1 for a
-   sentinel and 0 otherwise, which permutations copy. A drop discards the
-   sentinel when its slot has a token no slot below it shares (a copy is not
-   the entry), as the optimising tier's id test does. Each reachable block is
-   walked once, from the tokens of the first edge that reaches it. The handler
-   edge of an OP_catch replaces the sentinel with the exception. */
-static int regvm_baseline_sentinels(JSContext *ctx, JSFunctionDef *fd,
-                                    JSRegBaseline *B)
+/* The table of js_regvm_encode's `ctl_ops`; NULL if no instruction pushes a sentinel, the slot that an OP_catch, an OP_gosub or a for-of
+   start has for its control-stack entry. A value id does not say which slots are sentinels: the exception a handler is entered with has the
+   id of its OP_catch. So each stack slot carries a token, the pushing instruction's pc + 1 for a sentinel and 0 otherwise, which permutations
+   copy. A drop discards the sentinel when its slot has a token no slot below it shares (a copy is not the entry). Each reachable block is
+   walked once, from the tokens of the first edge that reaches it. The handler edge of an OP_catch replaces the sentinel with the
+   exception. */
+static int regvm_ctl_ops(JSContext *ctx, JSFunctionDef *fd, const uint8_t *bc, int bc_len, int n_blocks, const int *bstart, const int *succ,
+                         const int *in_depth, uint16_t **pops)
 {
-    const uint8_t *bc = B->bc;
     int *eoff = NULL, *work = NULL, *etok = NULL, *cur = NULL, *tmp = NULL;
     uint8_t *seen = NULL;
-    int b, pos, n_work = 0, total = 0, rc = -1;
-    size_t dcap = (size_t)B->max_depth + 4;
+    uint16_t *ops;
+    int b, pos, n_work = 0, total = 0, max_depth = 0, rc = -1;
 
-    B->sdrop = js_mallocz(ctx, (size_t)B->bc_len);
-    eoff = js_malloc(ctx, (size_t)B->n_blocks * sizeof(int));
-    work = js_malloc(ctx, (size_t)B->n_blocks * sizeof(int));
-    seen = js_mallocz(ctx, (size_t)B->n_blocks);
-    cur = js_malloc(ctx, dcap * sizeof(int));
-    tmp = js_malloc(ctx, dcap * sizeof(int));
-    if (!B->sdrop || !eoff || !work || !seen || !cur || !tmp)
+    *pops = NULL;
+    for (pos = 0; pos < bc_len; pos += short_opcode_info(bc[pos]).size)
+        if (bc[pos] == OP_catch || bc[pos] == OP_gosub ||
+            bc[pos] == OP_for_of_start || bc[pos] == OP_for_await_of_start)
+            break;
+    if (pos >= bc_len)
+        return 0;
+    *pops = ops = js_mallocz(ctx, (size_t)bc_len * sizeof(ops[0]));
+    eoff = js_malloc(ctx, (size_t)n_blocks * sizeof(int));
+    work = js_malloc(ctx, (size_t)n_blocks * sizeof(int));
+    seen = js_mallocz(ctx, (size_t)n_blocks);
+    if (!ops || !eoff || !work || !seen)
         goto done;
-    for (b = 0; b < B->n_blocks; b++) {
+    for (b = 0; b < n_blocks; b++) {
+        int d = in_depth[b], np, ns;
+
         eoff[b] = total;
-        if (B->in_depth[b] > 0)
-            total += B->in_depth[b];
+        if (d < 0)
+            continue;
+        total += d;
+        max_depth = max_int(max_depth, d);
+        for (pos = bstart[b]; pos < bstart[b + 1]; pos += short_opcode_info(bc[pos]).size) {
+            regvm_effect(fd, bc, pos, &np, &ns);
+            d += ns - np;
+            max_depth = max_int(max_depth, d + np);
+        }
     }
+    cur = js_malloc(ctx, ((size_t)max_depth + 4) * sizeof(int));
+    tmp = js_malloc(ctx, ((size_t)max_depth + 4) * sizeof(int));
     etok = js_mallocz(ctx, (size_t)(total > 0 ? total : 1) * sizeof(int));
-    if (!etok)
+    if (!cur || !tmp || !etok)
         goto done;
     seen[0] = 1;
     work[n_work++] = 0;
     while (n_work > 0) {
-        int d, np, ns, k, j, term;
+        int d, np, ns, k, j, term = -1;
 
         b = work[--n_work];
-        d = B->in_depth[b];
+        d = in_depth[b];
         memcpy(cur, etok + eoff[b], (size_t)d * sizeof(int));
-        term = B->bstart[b];
-        for (pos = B->bstart[b]; pos < B->bstart[b + 1];
+        for (pos = bstart[b]; pos < bstart[b + 1];
              pos += short_opcode_info(bc[pos]).size) {
             int op = bc[pos];
             regvm_effect(fd, bc, pos, &np, &ns);
             if (op == OP_drop && np == 1 && ns == 0 && cur[d - 1] != 0) {
                 for (j = 0; j < d - 1 && cur[j] != cur[d - 1]; j++)
                     ;
-                B->sdrop[pos] = (j == d - 1);
+                ops[pos] = (j == d - 1);
+            }
+            if (op == OP_nip_catch) {
+                int n = 0, from = cur[d - np] != 0 ? bc[cur[d - np] - 1] : -1;
+
+                for (j = d - np + 1; j < d - 1; j++)
+                    n += cur[j] != 0 && bc[cur[j] - 1] == OP_gosub;
+                if (n > UINT16_MAX >> 2) {
+                    JS_ThrowInternalError(ctx, "regvm: too many finally blocks around a return");
+                    goto done;
+                }
+                ops[pos] = n << 2 | (from == OP_catch ? REGVM_NIP_CATCH : from == OP_for_of_start ? REGVM_NIP_FOR_OF :
+                                     from == OP_for_await_of_start ? REGVM_NIP_FOR_AWAIT : 0);
             }
             for (j = 0; j < ns; j++) {
                 int src = regvm_perm_of(op, j);
@@ -96185,13 +96138,13 @@ static int regvm_baseline_sentinels(JSContext *ctx, JSFunctionDef *fd,
             term = pos;
         }
         for (k = 0; k < 2; k++) {
-            int s = B->succ[b * 2 + k];
-            int dd = d + regvm_with_edge_delta(bc[term], k);
-            if (s < 0 || seen[s] || dd != B->in_depth[s])
+            int s = succ[b * 2 + k];
+            int dd = d + (term >= 0 ? regvm_with_edge_delta(bc[term], k) : 0);
+            if (s < 0 || seen[s] || dd != in_depth[s])
                 continue;
             seen[s] = 1;
             memcpy(etok + eoff[s], cur, (size_t)dd * sizeof(int));
-            if (k == 0 && bc[term] == OP_catch && dd > 0)
+            if (k == 0 && term >= 0 && bc[term] == OP_catch && dd > 0)
                 etok[eoff[s] + dd - 1] = 0;
             work[n_work++] = s;
         }
@@ -96596,8 +96549,6 @@ static __exception int js_regvm_build_baseline(JSContext *ctx, JSFunctionDef *fd
     }
     if (regvm_baseline_ident(ctx, &B))
         goto done;
-    if (B.has_sentinel && regvm_baseline_sentinels(ctx, fd, &B))
-        goto done;
 
     /* The encoder's baseline branch rebuilds `ireg` and grows `reg_count` to
        V+K after the spill pass; pass the depth-identity array for the calls
@@ -96634,7 +96585,6 @@ static __exception int js_regvm_build_baseline(JSContext *ctx, JSFunctionDef *fd
         if (regvm_report_deferred_on())
             fprintf(stderr, "regvm: BASELINE encode bc_len=%d blocks=%d "
                     "max_depth=%d\n", B.bc_len, B.n_blocks, B.max_depth);
-        fd->regvm_baseline_sdrop = B.sdrop;
         rc = js_regvm_encode(ctx, fd, B.bc, B.bc_len,
                              NULL /* reuse */, B.n_blocks, B.bstart, B.in_depth,
                              B.ent_off, B.ent, ent_phi, B.out_off, B.out,
@@ -96648,7 +96598,6 @@ static __exception int js_regvm_build_baseline(JSContext *ctx, JSFunctionDef *fd
                              NULL, NULL, NULL, NULL, defined,
                              NULL, NULL, 0 /* live_words */,
                              ident, i, i /* reg_count */, &refused, &why);
-        fd->regvm_baseline_sdrop = NULL;
         js_free(ctx, ident);
         if (rc)
             goto done;
