@@ -3718,12 +3718,24 @@ static JSValue js_bool(bool v)
 static inline __attribute__((always_inline)) double js_i32_to_f64(int32_t i)
 {
 #if defined(__x86_64__) && defined(__SSE2__)
-    __m128d z;
+    double d;
 
-    __asm__("xorps %0, %0" : "=x"(z));
-    return _mm_cvtsd_f64(_mm_cvtsi32_sd(z, i));
+    /* one piece: a zeroing of its own would be removed, since nothing reads the upper half */
+    __asm__("xorps %0, %0\n\tcvtsi2sdl %1, %0" : "=&x"(d) : "r"(i));
+    return d;
 #else
     return i;
+#endif
+}
+static inline __attribute__((always_inline)) double js_i64_to_f64(int64_t i)
+{
+#if defined(__x86_64__) && defined(__SSE2__)
+    double d;
+
+    __asm__("xorps %0, %0\n\tcvtsi2sdq %1, %0" : "=&x"(d) : "r"(i));
+    return d;
+#else
+    return (double)i;
 #endif
 }
 
@@ -32176,7 +32188,7 @@ static inline __attribute__((always_inline)) int regvm_num_fast(int sub, JSValue
         case REG_BIN_MUL:
             r = (int64_t)v1 * v2;
             if (unlikely((int32_t)r != r)) {
-                *out = js_float64((double)r);
+                *out = js_float64(js_i64_to_f64(r));
                 return 1;
             }
             if (unlikely(r == 0 && (v1 | v2) < 0)) {
@@ -32206,7 +32218,7 @@ static inline __attribute__((always_inline)) int regvm_num_fast(int sub, JSValue
             return 0;
         }
         if (unlikely(r < INT32_MIN || r > INT32_MAX))
-            *out = js_float64((double)r);
+            *out = js_float64(js_i64_to_f64(r));
         else
             *out = js_int32((int32_t)r);
         return 1;
@@ -35793,27 +35805,36 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_safepoint_slow(REGVM_
     ((SUB_) == REG_BIN_ADD ? (x) + (y) : \
      (SUB_) == REG_BIN_SUB ? (x) - (y) : (x) * (y))
 
+/* Each pair of operand kinds has its own way through to its own dispatch: a jump inside a handler takes a place in the history the processor
+   predicts the next dispatch from. The operands are used as they are stored; a NaN can come from one that has to be decoded, so it is left
+   to the slow handler. */
 #define T_FAST_RRR_F64(SUB_, SZ_, SLOW_) do { \
         int _d = T_REG(1); \
         int _a = T_REG(3), _b = T_REG(5); \
-        if (likely(JS_TAG_IS_FLOAT64(js_tag_at(&FR(_a))) && \
-                   JS_TAG_IS_FLOAT64(js_tag_at(&FR(_b))))) { \
-            double _r = REGVM_F64_OP(SUB_, js_f64_raw_at(&FR(_a)), \
-                                      js_f64_raw_at(&FR(_b))); \
-            /* a NaN can come from an operand that has to be decoded: below */ \
-            if (likely(_r == _r)) \
-                T_SET_NEXT_F64(_d, _r, SZ_); \
-        } \
-        if (likely(js_tag_at(&FR(_a)) == JS_TAG_INT && js_tag_at(&FR(_b)) == JS_TAG_INT)) { \
-            JSValue _out; \
-            (void)regvm_num_fast(SUB_, js_int32(js_int_at(&FR(_a))), js_int32(js_int_at(&FR(_b))), &_out); \
-            T_SET_NEXT_B(_d, _out, SZ_); \
-        } \
-        { \
-            double _x, _y; \
-            if (js_num_at(&FR(_a), js_tag_at(&FR(_a)), &_x) && js_num_at(&FR(_b), js_tag_at(&FR(_b)), &_y)) { \
-                double _r = REGVM_F64_OP(SUB_, _x, _y); \
-                T_SET_NEXT_F64(_d, _r, SZ_); \
+        int _ta = js_tag_at(&FR(_a)), _tb = js_tag_at(&FR(_b)); \
+        if (likely(JS_TAG_IS_FLOAT64(_ta))) { \
+            if (likely(JS_TAG_IS_FLOAT64(_tb))) { \
+                double _r = REGVM_F64_OP(SUB_, js_f64_raw_at(&FR(_a)), js_f64_raw_at(&FR(_b))); \
+                if (likely(_r == _r)) \
+                    T_SET_NEXT_F64(_d, _r, SZ_); \
+            } else if (likely(_tb == JS_TAG_INT)) { \
+                double _r = REGVM_F64_OP(SUB_, js_f64_raw_at(&FR(_a)), js_i32_to_f64(js_int_at(&FR(_b)))); \
+                if (likely(_r == _r)) \
+                    T_SET_NEXT_F64(_d, _r, SZ_); \
+            } \
+        } else if (likely(_ta == JS_TAG_INT)) { \
+            if (likely(_tb == JS_TAG_INT)) { \
+                int64_t _i1 = js_int_at(&FR(_a)), _i2 = js_int_at(&FR(_b)); \
+                int64_t _ir = REGVM_F64_OP(SUB_, _i1, _i2); \
+                if (unlikely((int32_t)_ir != _ir)) \
+                    T_SET_NEXT_F64(_d, js_i64_to_f64(_ir), SZ_); \
+                /* a zero product with a negative factor is -0 */ \
+                if ((SUB_) != REG_BIN_MUL || likely(_ir != 0 || (_i1 | _i2) >= 0)) \
+                    T_SET_NEXT_B(_d, js_int32((int32_t)_ir), SZ_); \
+            } else if (likely(JS_TAG_IS_FLOAT64(_tb))) { \
+                double _r = REGVM_F64_OP(SUB_, js_i32_to_f64(js_int_at(&FR(_a))), js_f64_raw_at(&FR(_b))); \
+                if (likely(_r == _r)) \
+                    T_SET_NEXT_F64(_d, _r, SZ_); \
             } \
         } \
         __attribute__((musttail)) return SLOW_(REGVM_PASS); \
@@ -41344,6 +41365,14 @@ static inline void regvm_store_intermediate_f64(JSRuntime *rt, JSValue *slot, do
 
 /* `rev` is 0 for `p OP c` and 1 for `c OP p`: the orders differ for `-` and,
    with strings, for `+`. A compile-time constant per instantiation. */
+#define T_ARITH2_F64(X_, Y_, FOP, rev) do { \
+        double p_ = (X_) * (Y_), c_ = js_f64_raw_at(&FR(c)); \
+        double q_ = rev ? FOP(c_, p_) : FOP(p_, c_); \
+        if (likely(q_ == q_)) { \
+            regvm_store_intermediate_f64(ctx->rt, &FR(dm), p_); \
+            T_SET_NEXT_F64(da, q_, T_SZ_RRRRR); \
+        } \
+    } while (0)
 #define T_DEF_ARITH2(name, sub2, FOP, rev) \
     static __attribute__((noinline)) uint8_t *REGVM_CC \
     regvm_t_##name##_slow(REGVM_ARGS) \
@@ -41377,15 +41406,16 @@ static inline void regvm_store_intermediate_f64(JSRuntime *rt, JSValue *slot, do
         int da = T_REG(7); \
         int c = T_REG(9); \
         JSValue t, r; \
-        if (likely(JS_TAG_IS_FLOAT64(js_tag_at(&FR(x))) && \
-                   JS_TAG_IS_FLOAT64(js_tag_at(&FR(y))) && \
-                   JS_TAG_IS_FLOAT64(js_tag_at(&FR(c))))) { \
-            double p = js_f64_raw_at(&FR(x)) * js_f64_raw_at(&FR(y)); \
-            double q = rev ? FOP(js_f64_raw_at(&FR(c)), p) : FOP(p, js_f64_raw_at(&FR(c))); \
-            /* a NaN can come from an operand that has to be decoded: below */ \
-            if (likely(q == q)) { \
-                regvm_store_intermediate_f64(ctx->rt, &FR(dm), p); \
-                T_SET_NEXT_F64(da, q, T_SZ_RRRRR); \
+        int tx = js_tag_at(&FR(x)), ty = js_tag_at(&FR(y)); \
+        if (likely(JS_TAG_IS_FLOAT64(js_tag_at(&FR(c))))) { \
+            /* as in T_FAST_RRR_F64: a way of its own for each pair of factor kinds, on the stored words */ \
+            if (likely(JS_TAG_IS_FLOAT64(tx))) { \
+                if (likely(JS_TAG_IS_FLOAT64(ty))) \
+                    T_ARITH2_F64(js_f64_raw_at(&FR(x)), js_f64_raw_at(&FR(y)), FOP, rev); \
+                else if (ty == JS_TAG_INT) \
+                    T_ARITH2_F64(js_f64_raw_at(&FR(x)), js_i32_to_f64(js_int_at(&FR(y))), FOP, rev); \
+            } else if (tx == JS_TAG_INT && JS_TAG_IS_FLOAT64(ty)) { \
+                T_ARITH2_F64(js_i32_to_f64(js_int_at(&FR(x))), js_f64_raw_at(&FR(y)), FOP, rev); \
             } \
         } \
         if (!(js_tag_at(&FR(x)) == JS_TAG_INT && js_tag_at(&FR(y)) == JS_TAG_INT)) { \
