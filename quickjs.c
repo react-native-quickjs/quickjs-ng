@@ -110251,9 +110251,67 @@ exception:
     return 0;
 }
 
+/* Sorts a few slots: the run at the start is found first, then each further slot is put in its place by a binary search among the sorted ones, which
+   calls the comparator less often than exchanges do. After an exception the comparisons answer 0 and the slots stay a permutation. */
+#define JS_SORT_SMALL 32
+static void js_array_sort_small(ValueSlot *a, size_t n, struct array_sort_context *psc)
+{
+    size_t i, k, lo, hi, mid;
+    ValueSlot t;
+
+    if (n < 2)
+        return;
+    i = 2;
+    if (js_array_cmp_generic(&a[1], &a[0], psc) < 0) {
+        while (i < n && js_array_cmp_generic(&a[i], &a[i - 1], psc) < 0)
+            i++;
+        for (lo = 0, hi = i - 1; lo < hi; lo++, hi--) {
+            t = a[lo];
+            a[lo] = a[hi];
+            a[hi] = t;
+        }
+    } else {
+        while (i < n && js_array_cmp_generic(&a[i], &a[i - 1], psc) >= 0)
+            i++;
+    }
+    for (; i < n; i++) {
+        t = a[i];
+        lo = 0;
+        hi = i;
+        while (lo < hi) {
+            mid = lo + ((hi - lo) >> 1);
+            if (js_array_cmp_generic(&t, &a[mid], psc) < 0)
+                hi = mid;
+            else
+                lo = mid + 1;
+        }
+        for (k = i; k > lo; k--)
+            a[k] = a[k - 1];
+        a[lo] = t;
+    }
+}
+
+/* the elements of a plain array without holes, or NULL */
+static JSValue *js_array_sort_elements(JSContext *ctx, JSValueConst obj, uint32_t *pcount)
+{
+    JSObject *p;
+    JSValue *arrp;
+
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return NULL;
+    p = JS_VALUE_GET_OBJ(obj);
+    if (p->class_id != JS_CLASS_ARRAY || !p->fast_array || p->holey || !JS_ARR_GENERIC(p) ||
+        !js_get_fast_array(ctx, unsafe_unconst(obj), &arrp, pcount))
+        return NULL;
+    return arrp;
+}
+
 static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv)
 {
+    ValueSlot small[JS_SORT_SMALL];
+    JSValue *elems;
+    uint32_t count32;
     struct array_sort_context asc = { .ctx = ctx, .method = argv[0] };
     JSValue obj = JS_UNDEFINED;
     ValueSlot *array = NULL;
@@ -110303,8 +110361,26 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
         }
     }
 
-    /* XXX: should special case fast arrays */
-    for (i = 0; i < len; i++) {
+    if (len <= JS_SORT_SMALL) {
+        array = small;
+        array_size = JS_SORT_SMALL;
+    }
+    i = 0;
+    elems = js_array_sort_elements(ctx, obj, &count32);
+    if (elems != NULL && count32 == len && len <= JS_SORT_SMALL) {
+        /* nothing runs while the elements are taken */
+        for (; i < len; i++) {
+            if (JS_IsUndefined(elems[i])) {
+                undefined_count++;
+                continue;
+            }
+            array[pos].val = js_dup(elems[i]);
+            array[pos].str = NULL;
+            array[pos].pos = i;
+            pos++;
+        }
+    }
+    for (; i < len; i++) {
         if (pos >= array_size) {
             size_t new_size;
             ValueSlot *new_array;
@@ -110328,25 +110404,34 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
         array[pos].pos = i;
         pos++;
     }
-    rqsort(array, pos, sizeof(*array), js_array_cmp_generic, &asc);
+    if (pos <= JS_SORT_SMALL)
+        js_array_sort_small(array, pos, &asc);
+    else
+        rqsort(array, pos, sizeof(*array), js_array_cmp_generic, &asc);
     if (asc.exception)
         goto exception;
 
-    /* XXX: should special case fast arrays */
+    /* the comparator may have changed the array: its elements are looked up again */
+    elems = js_array_sort_elements(ctx, obj, &count32);
+    if (elems != NULL && count32 >= pos) {
+        for (; n < pos; n++) {
+            if (array[n].str)
+                JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, array[n].str));
+            set_value(ctx, &elems[n], array[n].val);
+        }
+    }
     while (n < pos) {
         if (array[n].str)
             JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, array[n].str));
-        if (array[n].pos == n) {
-            JS_FreeValue(ctx, array[n].val);
-        } else {
-            if (JS_SetPropertyInt64(ctx, obj, n, array[n].val) < 0) {
-                n++;
-                goto exception;
-            }
+        /* every element is stored, also one that keeps its place: the comparator may have changed the array */
+        if (JS_SetPropertyInt64(ctx, obj, n, array[n].val) < 0) {
+            n++;
+            goto exception;
         }
         n++;
     }
-    js_free(ctx, array);
+    if (array != small)
+        js_free(ctx, array);
     for (i = n; undefined_count-- > 0; i++) {
         if (JS_SetPropertyInt64(ctx, obj, i, JS_UNDEFINED) < 0)
             goto fail;
@@ -110363,7 +110448,8 @@ exception:
         if (array[n].str)
             JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, array[n].str));
     }
-    js_free(ctx, array);
+    if (array != small)
+        js_free(ctx, array);
 fail:
     JS_FreeValue(ctx, obj);
     return JS_EXCEPTION;
