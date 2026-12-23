@@ -656,7 +656,8 @@ static bool re_get_first_char_set(const uint8_t *bc_buf, size_t bc_buf_len,
         memset(closure, 0, sizeof(closure));
         for (b = 0; b < 256; b++) {
             cb = lre_canonicalize(b, false);
-            if (cb <= 0xff && ((bitmap[cb >> 3] >> (cb & 7)) & 1))
+            /* U+00B5 and U+00FF have wide canonical forms */
+            if (cb > 0xff ? *phas_wide : (bitmap[cb >> 3] >> (cb & 7)) & 1)
                 closure[b >> 3] |= 1 << (b & 7);
         }
         for (b = 0; b < LRE_FIRST_SET_BITMAP_LEN; b++)
