@@ -2649,6 +2649,55 @@ static void write_object_oom(void)
     }
 }
 
+/* A module that is read from bytecode has its variables, its imports and its exports, in each form of the file. */
+static void module_from_bytecode(void)
+{
+    static const char code[] =
+        "import { f } from 'b'; import * as all from 'b'; export let n = 1; export function inc() { n++; return typeof f; }"
+        " export default class A { get v() { return n; } }; globalThis.r = [inc(), n, new A().v, all.f === f].join();";
+    static const int forms[] = { 0, JS_WRITE_OBJ_STRIP_SOURCE, JS_WRITE_OBJ_STRIP_SOURCE | JS_WRITE_OBJ_PACK };
+    size_t i;
+
+    for (i = 0; i < sizeof(forms) / sizeof(forms[0]); i++) {
+        JSRuntime *rt = new_runtime();
+        JSContext *ctx = JS_NewContext(rt);
+        JSContext *ctx1;
+        uint8_t *buf;
+        size_t len;
+        JSValue v, global;
+        const char *str;
+
+        JS_SetModuleLoaderFunc(rt, NULL, loader, NULL);
+        v = JS_Eval(ctx, code, strlen(code), "a", JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+        assert(!JS_IsException(v));
+        buf = JS_WriteObject(ctx, &len, v, JS_WRITE_OBJ_BYTECODE | forms[i]);
+        assert(buf);
+        JS_FreeValue(ctx, v);
+        JS_FreeContext(ctx);
+        while (JS_ExecutePendingJob(rt, &ctx1) > 0)
+            continue;
+
+        ctx = JS_NewContext(rt);
+        v = JS_ReadObject(ctx, buf, len, JS_READ_OBJ_BYTECODE);
+        assert(!JS_IsException(v));
+        v = JS_EvalFunction(ctx, v);
+        assert(!JS_IsException(v));
+        JS_FreeValue(ctx, v);
+        while (JS_ExecutePendingJob(rt, &ctx1) > 0)
+            continue;
+        global = JS_GetGlobalObject(ctx);
+        v = JS_GetPropertyStr(ctx, global, "r");
+        str = JS_ToCString(ctx, v);
+        assert(str && !strcmp(str, "function,2,2,true"));
+        JS_FreeCString(ctx, str);
+        JS_FreeValue(ctx, v);
+        JS_FreeValue(ctx, global);
+        js_free(ctx, buf);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 int main(void)
 {
     cfunctions();
@@ -2697,6 +2746,7 @@ int main(void)
     new_context_low_memory();
     json_stringify_oom();
     write_object_oom();
+    module_from_bytecode();
     compiled_program_atoms();
     compiled_program_memory();
     fused_product_release();

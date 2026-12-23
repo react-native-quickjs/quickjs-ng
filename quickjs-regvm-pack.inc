@@ -3776,7 +3776,9 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
     int64_t v[PK_H_LEN + 1], sub;
     uint32_t body_len = 0;
     size_t room = s->file_end - s->file_start;
+    bool module_body = s->module_body;
 
+    s->module_body = false; /* not the functions in it */
     if (js_check_stack_overflow(ctx->rt, 0)) {
         JS_ThrowStackOverflow(ctx);
         return JS_EXCEPTION;
@@ -3892,8 +3894,7 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
         cv->is_const = f >> 3 & 1;
         cv->is_lexical = f >> 4 & 1;
         cv->var_kind = f >> 5 & 15;
-        /* js_closure2 aborts on an unknown closure type */
-        if ((f & 7) > JS_CLOSURE_GLOBAL_REF)
+        if (!bc_closure_type_ok(f & 7, module_body))
             goto bad;
         at = pk_get_num(&r, PK_CIDX, f & 7);
         if (at < 0 || at > UINT16_MAX)

@@ -103562,6 +103562,7 @@ struct BCReaderState {
     bool allow_sab;
     bool allow_bytecode;
     bool allow_reference;
+    bool module_body; /* the function that is read next is the body of a module */
     /* Non-NULL when function bodies may be deferred. Also set while
        materializing, so nested functions in a materialized constant pool stay
        lazy themselves rather than dragging in the whole subtree. */
@@ -105304,9 +105305,19 @@ static int JS_ReadFunctionBodyBounded(BCReaderState *s, JSFunctionBytecode *b,
     return ret;
 }
 
+/* Whether a function that is read may have a closure variable of this type. The body of a module has the variables and the imports of the module,
+   which the module's linking creates; those of any other function are created by js_closure2, which aborts on a type it does not know. */
+static bool bc_closure_type_ok(int type, bool module_body)
+{
+    if (module_body)
+        return type == JS_CLOSURE_MODULE_DECL || type == JS_CLOSURE_MODULE_IMPORT;
+    return type <= JS_CLOSURE_GLOBAL_REF;
+}
+
 static JSValue JS_ReadFunctionTag(BCReaderState *s)
 {
     JSContext *ctx = s->ctx;
+    bool module_body = s->module_body;
     JSFunctionBytecode bc, *b;
     JSValue obj = JS_UNDEFINED;
     uint16_t v16;
@@ -105317,6 +105328,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
     uint32_t lazy_len = 0;
     const uint8_t *lazy_body_ptr = NULL;
 
+    s->module_body = false; /* not the functions in it */
     memset(&bc, 0, sizeof(bc));
     //bc.gc_header.mark = 0;
 
@@ -105515,14 +105527,11 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
                 goto fail;
             idx = 0;
             cv->closure_type = bc_get_flags(flags, &idx, 3);
-#if QJS_REGVM
-            /* js_closure2 aborts on an unknown closure type; reject it here. */
-            if (cv->closure_type > JS_CLOSURE_GLOBAL_REF) {
+            if (!bc_closure_type_ok(cv->closure_type, module_body)) {
                 JS_ThrowSyntaxError(ctx, "invalid closure type %d",
                                     cv->closure_type);
                 goto fail;
             }
-#endif
             cv->is_const = bc_get_flags(flags, &idx, 1);
             cv->is_lexical = bc_get_flags(flags, &idx, 1);
             cv->var_kind = bc_get_flags(flags, &idx, 4);
@@ -105733,7 +105742,9 @@ static JSValue JS_ReadModule(BCReaderState *s)
         goto fail;
     m->has_tla = (v8 != 0);
 
+    s->module_body = true;
     m->func_obj = JS_ReadObjectRec(s);
+    s->module_body = false;
     if (JS_IsException(m->func_obj))
         goto fail;
     /* A module's body is function bytecode. Any other value is owned by the
