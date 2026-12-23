@@ -1123,6 +1123,14 @@ struct JSRuntime {
     /* Used only during a collection, so at the end, away from the fields the program uses. */
     struct list_head tmp_pure_list; /* the garbage a full collection found that is gc_pure */
     struct list_head gc_shape_list; /* the garbage shapes of a cycle removal, freed after every object that uses them */
+
+    /* The offsets of local time from UTC found last, each for one interval of JS_TZ_SPAN seconds (see js_timezone_offset). */
+#define JS_TZ_CACHE 32
+    struct {
+        uint64_t read_ns; /* when the time zone was read */
+        int32_t span[JS_TZ_CACHE]; /* the interval's number * 2 + 1, 0: empty */
+        int16_t offset[JS_TZ_CACHE]; /* minutes; JS_TZ_CHANGES: not one offset for all of the interval */
+    } tz_cache;
 };
 
 #if QJS_REGVM_RECORD
@@ -115066,6 +115074,17 @@ static const JSCFunctionListEntry js_math_obj[] = {
 
 /* Date */
 
+/* A clock for measuring seconds, cheaper to read than the exact one where the system has such a clock. */
+static uint64_t js_coarse_time_ns(void)
+{
+#ifdef CLOCK_MONOTONIC_COARSE
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC_COARSE, &ts) == 0)
+        return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+#endif
+    return js__hrtime_ns();
+}
+
 /* OS dependent. d = argv[0] is in ms from 1970. Return the difference
    between UTC time and local time 'd' in minutes */
 static int getTimezoneOffset(int64_t time) {
@@ -115117,6 +115136,40 @@ static int getTimezoneOffset(int64_t time) {
     return -tm.tm_gmtoff / 60;
 #endif /* NO_TM_GMTOFF */
 #endif
+}
+
+/* getTimezoneOffset through a cache: the C library finds the zone's rule for every call, and a date's fields are read one by one.
+   When the offset is the same at both ends of an interval of three days it is the same inside: of the changes in the time zone database, the
+   shortest that is taken back lasts just under four days. An interval with different ends is not cached. The zone itself can change while the
+   program runs (a phone that travels), so the cache is kept for one second. */
+#define JS_TZ_SPAN (3 * 86400)
+#define JS_TZ_CHANGES INT16_MIN
+static int js_timezone_offset(JSRuntime *rt, int64_t time)
+{
+    int64_t sec = time / 1000, n;
+    uint64_t now;
+    int k, a, b;
+
+    n = sec / JS_TZ_SPAN;
+    if (sec % JS_TZ_SPAN < 0)
+        n--;
+    if (unlikely(n < -(1 << 26) || n > (1 << 26)))   /* no time of a Date: they end at 2^25 intervals from 1970 */
+        return getTimezoneOffset(time);
+    k = n & (JS_TZ_CACHE - 1);
+    now = js_coarse_time_ns();
+    if (unlikely(now - rt->tz_cache.read_ns >= 1000000000)) {
+        memset(&rt->tz_cache, 0, sizeof(rt->tz_cache));
+        rt->tz_cache.read_ns = now;
+    }
+    if (unlikely(rt->tz_cache.span[k] != (int32_t)(n * 2 + 1))) {
+        a = getTimezoneOffset(n * JS_TZ_SPAN * 1000);
+        b = getTimezoneOffset((n + 1) * JS_TZ_SPAN * 1000);
+        rt->tz_cache.span[k] = (int32_t)(n * 2 + 1);
+        rt->tz_cache.offset[k] = a == b ? a : JS_TZ_CHANGES;
+    }
+    if (unlikely(rt->tz_cache.offset[k] == JS_TZ_CHANGES))
+        return getTimezoneOffset(time);
+    return rt->tz_cache.offset[k];
 }
 
 /* RegExp */
@@ -126967,7 +127020,7 @@ static __exception int get_date_fields(JSContext *ctx, JSValueConst obj,
     } else {
         d = dval;     /* assuming -8.64e15 <= dval <= -8.64e15 */
         if (is_local) {
-            tz = -getTimezoneOffset(d);
+            tz = -js_timezone_offset(ctx->rt, d);
             d += tz * 60000;
         }
     }
@@ -127013,7 +127066,7 @@ static double time_clip(double t) {
 
 /* The spec mandates the use of 'double' and it specifies the order
    of the operations */
-static double set_date_fields(double fields[minimum_length(7)], int is_local) {
+static double set_date_fields(JSContext *ctx, double fields[minimum_length(7)], int is_local) {
     double y, m, dt, ym, mn, day, h, s, milli, time, tv;
     int yi, mi, i;
     int64_t days;
@@ -127067,7 +127120,7 @@ static double set_date_fields(double fields[minimum_length(7)], int is_local) {
     /* adjust for local time and clip */
     if (is_local) {
         int64_t ti = tv < INT64_MIN ? INT64_MIN : tv >= 0x1p63 ? INT64_MAX : (int64_t)tv;
-        tv += getTimezoneOffset(ti) * 60000;
+        tv += js_timezone_offset(ctx->rt, ti) * 60000;
     }
     d = time_clip(tv);
 out:
@@ -127127,7 +127180,7 @@ static JSValue set_date_field(JSContext *ctx, JSValueConst this_val,
         return JS_NAN;
 
     if (argc > 0)
-        d = set_date_fields(fields, is_local);
+        d = set_date_fields(ctx, fields, is_local);
 
     return JS_SetThisTimeValue(ctx, this_val, d);
 }
@@ -127307,7 +127360,7 @@ static JSValue js_date_constructor(JSContext *ctx, JSValueConst new_target,
             if (i == 0 && fields[0] >= 0 && fields[0] < 100)
                 fields[0] += 1900;
         }
-        val = (i == n) ? set_date_fields(fields, 1) : NAN;
+        val = (i == n) ? set_date_fields(ctx, fields, 1) : NAN;
     }
 has_val:
     rv = js_create_from_ctor(ctx, new_target, JS_CLASS_DATE);
@@ -127345,7 +127398,7 @@ static JSValue js_Date_UTC(JSContext *ctx, JSValueConst this_val,
         if (i == 0 && fields[0] >= 0 && fields[0] < 100)
             fields[0] += 1900;
     }
-    return js_float64(set_date_fields(fields, 0));
+    return js_float64(set_date_fields(ctx, fields, 0));
 }
 
 /* Date string parsing */
@@ -127805,7 +127858,7 @@ static JSValue js_Date_parse(JSContext *ctx, JSValueConst this_val,
         if (valid) {
             for(i = 0; i < 7; i++)
                 fields1[i] = fields[i];
-            d = set_date_fields(fields1, is_local) - fields[8] * 60000;
+            d = set_date_fields(ctx, fields1, is_local) - fields[8] * 60000;
             rv = js_float64(d);
         }
     }
@@ -127864,7 +127917,7 @@ static JSValue js_date_getTimezoneOffset(JSContext *ctx, JSValueConst this_val,
         return JS_NAN;
     else
         /* assuming -8.64e15 <= v <= -8.64e15 */
-        return js_int64(getTimezoneOffset((int64_t)trunc(v)));
+        return js_int64(js_timezone_offset(ctx->rt, (int64_t)trunc(v)));
 }
 
 static JSValue js_date_getTime(JSContext *ctx, JSValueConst this_val,
