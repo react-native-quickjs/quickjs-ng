@@ -98377,6 +98377,8 @@ typedef struct JSTDZEntry {
     JSAtom name;
     uint32_t seen; /* the last mark; 0 in an unused entry */
     int head;      /* the last variable of the name, or -1 for an argument only */
+    bool found;   /* a variable of the whole function or an argument: js_tdz_find finds the name in every scope */
+    bool matters; /* one of the variables is what the proof is about, or a function */
 } JSTDZEntry;
 
 typedef struct JSTDZState {
@@ -98474,15 +98476,23 @@ static int js_tdz_index(JSTDZState *st, JSFunctionDef *fd)
             return -1;
         e->seen = st->own;
         e->head = -1;
+        e->found = true;
+        e->matters = false;
     }
     for (i = 0; i < fd->var_count; i++) {
         JSTDZEntry *e = js_tdz_entry(st, fd->vars[i].var_name);
 
         if (!e)
             return -1;
-        st->next[i] = e->seen == st->own ? e->head : -1;
+        if (e->seen == st->own) {
+            st->next[i] = e->head;
+        } else {
+            st->next[i] = -1;
+            e->found = e->matters = false;
+        }
         e->seen = st->own;
         e->head = i;
+        e->found |= fd->vars[i].scope_level == 0;
     }
     for (i = 0; i < fd->scope_count; i++) {
         st->scope_end[i] = i;
@@ -98526,6 +98536,14 @@ static int js_tdz_find(const JSTDZState *st, JSFunctionDef *fd, JSAtom name, int
     return TDZ_NOT_FOUND;
 }
 
+/* js_tdz_find, or TDZ_NOT_FOUND for a name of which no variable matters. */
+static inline int js_tdz_find_matters(const JSTDZState *st, JSFunctionDef *fd, JSAtom name, int scope)
+{
+    const JSTDZEntry *e = js_tdz_lookup(st, name);
+
+    return e->seen == st->own && e->matters ? js_tdz_find(st, fd, name, scope) : TDZ_NOT_FOUND;
+}
+
 static bool js_tdz_is_function(const JSVarDef *vd)
 {
     return vd->func_pool_idx >= 0 &&
@@ -98557,7 +98575,7 @@ static void js_tdz_runnable(JSTDZFunc *f, int cpool_idx)
         return;
     f->run[cpool_idx] = f->event;
     for (i = 0; i < c->tdz_name_count; i++)
-        js_tdz_use(f, js_tdz_find(f->st, f->fd, c->tdz_names[i].name, c->tdz_names[i].scope));
+        js_tdz_use(f, js_tdz_find_matters(f->st, f->fd, c->tdz_names[i].name, c->tdz_names[i].scope));
 }
 
 static int js_tdz_add_name(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
@@ -98592,7 +98610,7 @@ static int js_tdz_free_names(JSTDZState *st, JSFunctionDef *fd)
         JSTDZEntry *e_ = js_tdz_entry(st, n_); \
         if (!e_) \
             return -1; \
-        if (e_->seen != added && (e_->seen != own || js_tdz_find(st, fd, n_, (scope_)) == TDZ_NOT_FOUND)) { \
+        if (e_->seen != added && (e_->seen != own || (!e_->found && js_tdz_find(st, fd, n_, (scope_)) == TDZ_NOT_FOUND))) { \
             if (e_->seen != own) \
                 e_->seen = added; \
             if (js_tdz_add_name(st->ctx, fd, n_)) \
@@ -98624,22 +98642,27 @@ static bool js_tdz_meet(uint32_t *dst, const uint32_t *src, int n)
     return changed;
 }
 
-/* One pass over the code. `lin` has what is initialized at each label on every path seen; `final` notes the accesses. Whether a label lost
-   something. An exception leaves initialized what was when the `catch` was set up: the handler sees no variable of a scope inside. */
-static bool js_tdz_pass(JSTDZFunc *f, uint32_t *lin, int nwords, bool final)
+/* One pass over the code, which notes the accesses. `lin` has what is initialized at each label on every path seen. Whether a branch back took
+   something from a label that the pass was at before (`seen` has the last pass that was): then the accesses behind it are to be noted again,
+   with less initialized, so those noted already stay. An exception leaves initialized what was when the `catch` was set up: the handler sees
+   no variable of a scope inside. */
+static bool js_tdz_pass(JSTDZFunc *f, uint32_t *lin, int nwords, uint8_t *seen, int pass)
 {
     JSFunctionDef *fd = f->fd;
     const uint8_t *buf = fd->byte_code.buf;
     bool changed = false, reach = true;
-    int pos, op, i;
+    int pos, op, i, label;
 
     memset(f->init, 0, sizeof(f->init[0]) * nwords);
     for (pos = 0; pos < fd->byte_code.size; pos += opcode_info[op].size) {
         op = buf[pos];
         if (op == OP_label) {
-            uint32_t *l = lin + (size_t)get_u32(buf + pos + 1) * nwords;
+            uint32_t *l;
+            label = get_u32(buf + pos + 1);
+            seen[label] = pass;
+            l = lin + (size_t)label * nwords;
             if (reach)
-                changed |= js_tdz_meet(l, f->init, nwords);
+                js_tdz_meet(l, f->init, nwords);
             memcpy(f->init, l, sizeof(f->init[0]) * nwords);
             reach = true;
             continue;
@@ -98655,24 +98678,26 @@ static bool js_tdz_pass(JSTDZFunc *f, uint32_t *lin, int nwords, bool final)
         } else if (js_tdz_is_access(op)) {
             int scope = get_u16(buf + pos + (op == OP_scope_make_ref ? 9 : 5));
             if (op == OP_scope_put_var_init) {
-                i = js_tdz_find(f->st, fd, get_u32(buf + pos + 1), scope);
+                i = js_tdz_find_matters(f->st, fd, get_u32(buf + pos + 1), scope);
                 if (i >= 0 && f->bit[i] >= 0)
                     f->init[f->bit[i] >> 5] |= 1u << (f->bit[i] & 31);
-            } else if (final) {
+            } else {
                 f->event++;
-                js_tdz_use(f, js_tdz_find(f->st, fd, get_u32(buf + pos + 1), scope));
+                js_tdz_use(f, js_tdz_find_matters(f->st, fd, get_u32(buf + pos + 1), scope));
             }
-        } else if ((op == OP_fclosure || op == OP_push_const) && final) {   /* a class's constructor is a constant */
+        } else if (op == OP_fclosure || op == OP_push_const) {   /* a class's constructor is a constant */
             f->event++;
             js_tdz_runnable(f, get_u32(buf + pos + 1));
         }
         switch (opcode_info[op].fmt) {
         case OP_FMT_label:
-            changed |= js_tdz_meet(lin + (size_t)get_u32(buf + pos + 1) * nwords, f->init, nwords);
+            label = get_u32(buf + pos + 1);
+            changed |= js_tdz_meet(lin + (size_t)label * nwords, f->init, nwords) && seen[label] == pass;
             break;
         case OP_FMT_atom_label_u8:
         case OP_FMT_atom_label_u16:
-            changed |= js_tdz_meet(lin + (size_t)get_u32(buf + pos + 5) * nwords, f->init, nwords);
+            label = get_u32(buf + pos + 5);
+            changed |= js_tdz_meet(lin + (size_t)label * nwords, f->init, nwords) && seen[label] == pass;
             break;
         default:
             break;
@@ -98695,6 +98720,7 @@ static int js_tdz_prove_one(JSTDZState *st, JSFunctionDef *fd)
     JSTDZFunc f = { .st = st, .fd = fd };
     struct list_head *el;
     uint32_t *lin = NULL;
+    uint8_t *seen = NULL;
     int i, nbits = 0, nwords, pass, ret = -1;
 
     if (fd->has_parameter_expressions || fd->var_count == 0)
@@ -98707,6 +98733,8 @@ static int js_tdz_prove_one(JSTDZState *st, JSFunctionDef *fd)
         bool candidate = vd->is_lexical && vd->scope_level > 0 && vd->var_kind == JS_VAR_NORMAL && vd->func_pool_idx < 0 &&
             vd->var_name != JS_ATOM_this && vd->var_name != JS_ATOM_arguments && !fd->scopes[vd->scope_level].has_using;
         f.bit[i] = candidate ? nbits++ : -1;
+        if (candidate || js_tdz_is_function(vd))
+            js_tdz_lookup(st, vd->var_name)->matters = true;
     }
     nwords = (nbits + 31) / 32;
     ret = 0;
@@ -98717,7 +98745,8 @@ static int js_tdz_prove_one(JSTDZState *st, JSFunctionDef *fd)
     f.run = js_mallocz(ctx, sizeof(f.run[0]) * (fd->cpool_count + 1));
     f.init = js_mallocz(ctx, sizeof(f.init[0]) * nwords * 2);
     lin = js_malloc(ctx, sizeof(lin[0]) * nwords * (fd->label_count + 1));
-    if (!f.child || !f.run || !f.init || !lin)
+    seen = js_mallocz(ctx, fd->label_count + 1);
+    if (!f.child || !f.run || !f.init || !lin || !seen)
         goto done;
     f.bad = f.init + nwords;
     memset(lin, 0xff, sizeof(lin[0]) * nwords * (fd->label_count + 1));
@@ -98727,12 +98756,7 @@ static int js_tdz_prove_one(JSTDZState *st, JSFunctionDef *fd)
             f.child[c->parent_cpool_idx] = c;
     }
     ret = 0;
-    for (pass = 0; js_tdz_pass(&f, lin, nwords, false); pass++) {
-        if (pass == 64)
-            goto done;
-    }
     /* functions that are visible without their name: through `arguments`, or as globals */
-    memset(f.init, 0, sizeof(f.init[0]) * nwords);
     f.event++;
     for (i = 0; i < fd->arg_count; i++) {
         if (fd->args[i].func_pool_idx >= 0)
@@ -98742,7 +98766,10 @@ static int js_tdz_prove_one(JSTDZState *st, JSFunctionDef *fd)
         if (fd->global_vars[i].cpool_idx >= 0)
             js_tdz_runnable(&f, fd->global_vars[i].cpool_idx);
     }
-    js_tdz_pass(&f, lin, nwords, true);
+    for (pass = 1; js_tdz_pass(&f, lin, nwords, seen, pass); pass++) {
+        if (pass == 64)
+            goto done;
+    }
     for (i = 0; i < fd->var_count; i++) {
         int b = f.bit[i];
         if (b >= 0 && !(f.bad[b >> 5] & (1u << (b & 31)))) {
@@ -98751,6 +98778,7 @@ static int js_tdz_prove_one(JSTDZState *st, JSFunctionDef *fd)
         }
     }
  done:
+    js_free(ctx, seen);
     js_free(ctx, lin);
     js_free(ctx, f.init);
     js_free(ctx, f.run);
