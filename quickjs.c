@@ -32559,6 +32559,19 @@ static inline int regvm_pic_site_full(JSFunctionBytecode *b, JSRegPIC *pic, int 
     return e->kind != REG_PIC_EMPTY || e->misses >= REG_PIC_MISS_LIMIT;
 }
 
+/* Whether the lookup cache's entry `e` for the receiver `p` is to answer the site: the site's own cache is full, or it does not take
+   this property, which lies more than two prototypes up. */
+static inline int regvm_look_serves(JSFunctionBytecode *b, JSRegPIC *pic, int site, JSObject *p, JSLookEntry *e)
+{
+    JSObject *o;
+
+    if (regvm_pic_site_full(b, pic, site))
+        return 1;
+    if (e->holder == NULL || (o = p->shape->proto) == e->holder)
+        return 0;
+    return o != NULL && o->shape->proto != e->holder;
+}
+
 static void regvm_pic_fill(JSContext *ctx, JSFunctionBytecode *b,
                            JSRegPIC **ppic, JSValue recv, JSAtom atom, int site)
 {
@@ -33023,7 +33036,7 @@ static __attribute__((noinline)) JSValue regvm_get_field_ic_slow0(JSContext *ctx
         if (e != NULL) {
             if (e->kind == JS_LOOK_ABSENT)
                 return JS_UNDEFINED;
-            if (e->kind == JS_LOOK_DATA && regvm_pic_site_full(b, *ppic, site))
+            if (e->kind == JS_LOOK_DATA && regvm_look_serves(b, *ppic, site, p, e))
                 return js_dup(js_look_prop(e, p)->u.value);
         }
     }
@@ -40849,7 +40862,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_element_rest(REGV
                 if (le_->kind == JS_LOOK_ABSENT) \
                     T_SET_NEXT_B(d, JS_UNDEFINED, T_SZ_RRAS); \
                 if (le_->kind == JS_LOOK_DATA) { \
-                    if (likely(regvm_pic_site_full(f->b, f->pic, site))) \
+                    if (likely(regvm_look_serves(f->b, f->pic, site, lp_, le_))) \
                         T_SET_NEXT_B(d, js_look_prop(le_, lp_)->u.value, T_SZ_RRAS); \
                 } else { \
                     JSObject *lg_ = JS_PR_GS(js_look_prop(le_, lp_)).getter; \
