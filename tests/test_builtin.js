@@ -1,5 +1,4 @@
-import * as os from "qjs:os";
-import * as std from "qjs:std";
+import * as os from "qjs:os"; import * as std from "qjs:std";
 import { assert, assertThrows } from "./assert.js";
 
 // Keep this at the top; it tests source positions.
