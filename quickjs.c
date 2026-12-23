@@ -56939,6 +56939,8 @@ typedef struct JSParseState {
     bool allow_html_comments;
     struct JSParenMemo *paren_memo; /* js_parse_skip_parens_token results, by the position of the '(', '[' or '{' */
     uint32_t paren_memo_mask, paren_memo_count;
+    bool scan_all;     /* js_parse_scan_parens reads each literal to its end */
+    bool scan_guessed; /* it did not: a failure of this parse is not reported, the source is parsed again with scan_all */
 } JSParseState;
 
 typedef struct JSOpCode {
@@ -61108,8 +61110,8 @@ static bool is_regexp_allowed(int tok)
 #define SKIP_HAS_SEMI       (1 << 0)
 #define SKIP_HAS_ELLIPSIS   (1 << 1)
 #define SKIP_HAS_ASSIGNMENT (1 << 2)
+#define PAREN_NOT_PATTERN   (1 << 7) /* JSParenMemo: the scan ended inside, at what a pattern cannot have */
 
-/* XXX: improve speed with early bailout */
 /* XXX: no longer works if regexps are present. Could use previous
    regexp parsing heuristics to handle most cases */
 /* What js_parse_skip_parens_token found after one '(' that it closed: the token that follows the matching ')' and the bits. A scan from
@@ -61163,8 +61165,12 @@ static void paren_memo_add(JSParseState *s, const uint8_t *ptr, int tok, int bit
     }
     for (i = (uint32_t)(((uintptr_t)ptr * 0x9E3779B97F4A7C15ull) >> 40) & s->paren_memo_mask;; i = (i + 1) & s->paren_memo_mask) {
         e = &s->paren_memo[i];
-        if (e->ptr == ptr)
-            return;
+        if (e->ptr == ptr) {
+            if (e->bits != PAREN_NOT_PATTERN)
+                return;
+            s->paren_memo_count--;
+            break;
+        }
         if (!e->ptr)
             break;
     }
@@ -61203,7 +61209,65 @@ static bool js_paren_may_start_arrow(JSParseState *s)
     return true;
 }
 
-static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_terminator)
+/* Where js_parse_scan_parens is in the literals that can still be patterns. */
+enum {
+    PATTERN_KEY,     /* before a key of an object literal */
+    PATTERN_COLON,   /* after the key */
+    PATTERN_TARGET,  /* before an element or the value of a key */
+    PATTERN_END,     /* after a part of one */
+    PATTERN_DEFAULT, /* after its '=' */
+};
+
+/* Takes the token `tok` of what may be an object or array pattern, or the parameters of an arrow function, and began with `open`. False when
+   it does not go on like this. It may be wrong for unusual patterns: `[f().x]` is told from `[f()]`, `[function () {}.x]` is not told from
+   `[function () {}]`. */
+static bool js_pattern_step(uint8_t *state, int open, int tok, int last_tok)
+{
+    bool array = open != '{';
+    int close = open == '[' ? ']' : open == '(' ? ')' : '}';
+
+    switch (*state) {
+    case PATTERN_KEY:
+        if (tok == TOK_ELLIPSIS)
+            *state = PATTERN_TARGET;
+        else if (tok != '}')
+            *state = PATTERN_COLON;
+        return tok != '*' && tok != ',';
+    case PATTERN_COLON:
+        *state = tok == ':' ? PATTERN_TARGET : tok == ',' ? PATTERN_KEY : PATTERN_DEFAULT;
+        return tok == ':' || tok == ',' || tok == '=' || tok == '}';
+    case PATTERN_TARGET:
+        if (array && ((tok == ',' && open == '[') || tok == close || tok == TOK_ELLIPSIS))
+            return true;
+        *state = PATTERN_END;
+        if (open == '(')
+            return tok == TOK_IDENT || tok == '[' || tok == '{';
+        return tok == TOK_IDENT || tok == TOK_THIS || tok == TOK_SUPER || tok == '(' || tok == '[' || tok == '{';
+    case PATTERN_END:
+        if (tok == ',' || tok == '=' || tok == close) {
+            *state = tok == '=' ? PATTERN_DEFAULT : array ? PATTERN_TARGET : PATTERN_KEY;
+            return last_tok != ')';
+        }
+        /* the name after a '.' can be a keyword */
+        return open != '(' && (tok == '.' || tok == '(' || tok == '[' || last_tok == '.');
+    default:
+        if (tok == ',')
+            *state = array ? PATTERN_TARGET : PATTERN_KEY;
+        return true;
+    }
+}
+
+/* An answer of js_parse_scan_parens may be wrong. The error of a parse that is repeated for it is not seen. */
+static void js_parse_guessed(JSParseState *s)
+{
+    s->scan_guessed = true;
+    s->ctx->rt->in_build_stack_trace = true;
+}
+
+/* Finds the token after the parenthesis, bracket or brace that closes the current token, without parsing what is between them. With `pattern`
+   the caller only wants to know whether a literal is an assignment pattern (a '=' follows it) or a parenthesis the parameters of an arrow
+   function: the scan ends with ';' where it cannot be. */
+static int js_parse_scan_parens(JSParseState *s, int *pbits, bool no_line_terminator, bool pattern)
 {
     char state[256];
     const uint8_t *lptr[256];
@@ -61212,14 +61276,18 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
     uint32_t assign_count = 0;
     const uint8_t *pend_ptr = NULL;
     int pend_bits = 0;
-    size_t level = 0;
+    size_t level = 0, literals = 1; /* literals: the level of the innermost literal that is part of a pattern */
+    uint8_t literal_state[256];
     JSParsePos pos;
     int last_tok, tok = TOK_EOF;
     int c, tok_len, bits = 0;
 
     if (s->token.val == '(' || s->token.val == '[' || s->token.val == '{') {
         JSParenMemo *me = paren_memo_find(s, s->token.ptr);
-        if (me) {
+        if (me && (pattern || !(me->bits & PAREN_NOT_PATTERN)) && (s->token.val == '(' || !s->scan_all)) {
+            /* the scan of an enclosing function may have taken the tokens for others, `await /=/` for a division */
+            if (s->token.val != '(')
+                js_parse_guessed(s);
             if (pbits)
                 *pbits = me->bits;
             return (no_line_terminator && me->newline) ? '\n' : me->tok;
@@ -61232,12 +61300,31 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
     js_parse_get_pos(s, &pos);
     last_tok = 0;
     for (;;) {
+        /* what is inside parentheses, an index, a computed key or a default is not looked at */
+        if (pattern && level == literals && level > 1 &&
+            !js_pattern_step(&literal_state[level - 1], state[level - 1], s->token.val, last_tok)) {
+            js_parse_guessed(s);
+            /* the literals that it is in cannot be patterns either: a scan of one of them would come here again */
+            while (level-- > 2) {
+                if (lptr[level])
+                    paren_memo_add(s, lptr[level], ';', PAREN_NOT_PATTERN, false);
+            }
+            tok = ';';
+            goto done;
+        }
         switch(s->token.val) {
         case '(':
         case '[':
         case '{':
             if (level >= sizeof(state))
                 goto done;
+            if (pattern && level == literals &&
+                (level == 1 || (s->token.val != '(' && literal_state[level - 1] == PATTERN_END &&
+                                (last_tok == ':' || last_tok == ',' || last_tok == state[level - 1] ||
+                                 last_tok == TOK_ELLIPSIS)))) {
+                literal_state[level] = s->token.val == '{' ? PATTERN_KEY : PATTERN_TARGET;
+                literals++;
+            }
             /* a '{' after ')' begins a body and a '[' after an operand an index: nobody asks for these */
             lptr[level] = s->token.val == '(' || (s->token.val == '{' ? last_tok != ')' : last_tok != TOK_IDENT && last_tok != ')' && last_tok != ']') ?
                 s->token.ptr : NULL;
@@ -61322,7 +61409,9 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
             }
             break;
         }
-        /* last_tok is only used to recognize regexps */
+        if (level < literals)
+            literals = level;
+        /* last_tok tells a regexp from a division, and what a '{' or a '[' begins */
         if (s->token.val == TOK_IDENT &&
             (token_is_pseudo_keyword(s, JS_ATOM_of) ||
              token_is_pseudo_keyword(s, JS_ATOM_yield))) {
@@ -61358,6 +61447,17 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
     if (js_parse_seek_token(s, &pos))
         return -1;
     return tok;
+}
+
+static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_terminator)
+{
+    return js_parse_scan_parens(s, pbits, no_line_terminator, false);
+}
+
+/* Whether the literal at the current token is an assignment pattern: a '=' follows it. */
+static bool js_parse_is_pattern(JSParseState *s, int *pbits)
+{
+    return js_parse_scan_parens(s, pbits, false, !s->scan_all) == '=';
 }
 
 static void set_object_name(JSParseState *s, JSAtom name)
@@ -63588,7 +63688,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
     case '[':
         {
             int skip_bits;
-            if (js_parse_skip_parens_token(s, &skip_bits, false) == '=') {
+            if (js_parse_is_pattern(s, &skip_bits)) {
                 if (js_parse_destructuring_element(s, 0, false, false, skip_bits & SKIP_HAS_ELLIPSIS, true, false) < 0)
                     return -1;
             } else {
@@ -64711,7 +64811,7 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
         }
         return 0;
     } else if (s->token.val == '(' && js_paren_may_start_arrow(s) &&
-               js_parse_skip_parens_token(s, NULL, true) == TOK_ARROW) {
+               js_parse_scan_parens(s, NULL, true, !s->scan_all) == TOK_ARROW) {
         return js_parse_function_decl(s, JS_PARSE_FUNC_ARROW,
                                       JS_FUNC_NORMAL, JS_ATOM_NULL,
                                       s->token.ptr, s->token.line_num,
@@ -64733,7 +64833,7 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
         if (next_token(s))
             return -1;
         if ((s->token.val == '(' && js_paren_may_start_arrow(s) &&
-             js_parse_skip_parens_token(s, NULL, true) == TOK_ARROW) ||
+             js_parse_scan_parens(s, NULL, true, !s->scan_all) == TOK_ARROW) ||
             (s->token.val == TOK_IDENT && !s->token.u.ident.is_reserved &&
              peek_token(s, true) == TOK_ARROW)) {
             return js_parse_function_decl(s, JS_PARSE_FUNC_ARROW,
@@ -102050,7 +102150,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     bool is_strict_mode;
     LiftPlan *lift_plan = NULL;
     int lift_phase = 0;
-    bool lift_again = false;
+    bool parse_again = false, scan_all = false, in_build_stack_trace = ctx->rt->in_build_stack_trace;
 
     js_parse_init(ctx, s, input, input_len, filename, line);
     skip_shebang(&s->buf_ptr, s->buf_end);
@@ -102085,11 +102185,12 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     if (eval_type == JS_EVAL_TYPE_GLOBAL && !(flags & JS_EVAL_FLAG_ASYNC) && lift_enabled())
         lift_phase = 1;
  retry_parse:
-    if (lift_again) {
+    if (parse_again) {
         js_parse_init(ctx, s, input, input_len, filename, line);
         skip_shebang(&s->buf_ptr, s->buf_end);
-        lift_again = false;
+        parse_again = false;
     }
+    s->scan_all = scan_all;
     fd = js_new_function_def(ctx, NULL, true, false, filename, line, 1);
     if (!fd)
         goto fail1;
@@ -102139,7 +102240,27 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     err = js_parse_program(s);
     js_free(ctx, s->paren_memo);
     s->paren_memo = NULL;
+    ctx->rt->in_build_stack_trace = in_build_stack_trace;
     if (err) {
+        if (s->scan_guessed) {
+            /* The guess may have been wrong, and with a right one the error may still be another than that of a pattern. */
+            scan_all = true;
+            free_token(s, &s->token);
+            js_free_function_def(ctx, fd);
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            if (m) {
+                /* what the parse added to the module goes with it */
+                JSAtom module_name = JS_DupAtom(ctx, m->module_name);
+                js_free_module_def(ctx, m);
+                m = js_new_module_def(ctx, module_name);
+                if (!m) {
+                    lift_plan_free(ctx, lift_plan);
+                    return JS_EXCEPTION;
+                }
+            }
+            parse_again = true;
+            goto retry_parse;
+        }
         if (lift_phase == 2) {
             /* the plan did not apply: compile without it */
             free_token(s, &s->token);
@@ -102147,7 +102268,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
             lift_plan_free(ctx, lift_plan);
             lift_plan = NULL;
             lift_phase = 0;
-            lift_again = true;
+            parse_again = true;
             JS_FreeValue(ctx, JS_GetException(ctx));
             goto retry_parse;
         }
@@ -102164,7 +102285,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
             js_free_function_def(ctx, fd);
             lift_plan = plan;
             lift_phase = 2;
-            lift_again = true;
+            parse_again = true;
             goto retry_parse;
         }
     }
