@@ -80354,7 +80354,7 @@ static int js_stack_migrate2(JSContext *ctx, JSValue obj, JSValue arr, JSValue c
         for (k = 0; k < a->u.array.count; k++)
             JS_ARR_VALS(h)[k] = JS_ARR_VALS(a)[k];
         h->u.array.count = a->u.array.count;
-        h->prop[0].u.value = js_int32((int32_t)a->u.array.count);
+        h->prop[0].u.value = a->prop[0].u.value;   /* the length: more than the elements in a `new Array(n)` that is not filled yet */
         a->u.array.count = 0;
     }
     if (c != NULL) {
