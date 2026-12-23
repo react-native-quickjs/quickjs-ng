@@ -1904,6 +1904,7 @@ typedef struct JSVarDef {
     uint8_t is_static_private : 1; /* only used during private class field parsing */
     uint8_t var_kind : 4; /* see JSVarKindEnum */
     uint8_t no_tdz : 1; /* only used during compilation: no access can come before the initialization (js_tdz_prove) */
+    uint8_t is_block_func_var : 1; /* only used during compilation: a `var` that only functions declared in blocks made */
     /* if is_captured = true, provides the index of the corresponding
        JSVarRef on stack */
     uint16_t var_ref_idx;
@@ -55870,6 +55871,13 @@ typedef struct LiftPlan {
     int *call_fn;     /* call ordinal -> fn index or -1 */
 } LiftPlan;
 
+typedef struct JSBlockFunc {
+    JSAtom name;     /* held by the function's lexical variable */
+    int scope_level; /* the block */
+    int pos;         /* of the code that assigns the `var` */
+    int var_idx;     /* in vars, or in global_vars when is_global_var is set */
+} JSBlockFunc;
+
 typedef struct JSFunctionDef {
     JSContext *ctx;
     struct JSFunctionDef *parent;
@@ -55958,6 +55966,11 @@ typedef struct JSFunctionDef {
     int global_var_count;
     int global_var_size;
     JSGlobalVar *global_vars;
+
+    /* the functions declared in blocks that also assign a `var` of their name (see cancel_block_func_vars) */
+    int block_func_count;
+    int block_func_size;
+    JSBlockFunc *block_funcs;
 
     DynBuf byte_code;
     int last_opcode_pos; /* -1 if no last opcode */
@@ -59669,6 +59682,63 @@ static JSGlobalVar *add_global_var(JSContext *ctx, JSFunctionDef *s,
     return hf;
 }
 
+#define BLOCK_FUNC_VAR_SIZE 8 /* OP_dup, OP_scope_put_var */
+
+static int add_block_func(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope_level, int pos, int var_idx)
+{
+    JSBlockFunc *bf;
+
+    if (js_resize_array(ctx, (void **)&fd->block_funcs, sizeof(fd->block_funcs[0]), &fd->block_func_size, fd->block_func_count + 1))
+        return -1;
+    bf = &fd->block_funcs[fd->block_func_count++];
+    bf->name = name;
+    bf->scope_level = scope_level;
+    bf->pos = pos;
+    bf->var_idx = var_idx;
+    return 0;
+}
+
+/* A lexical declaration of `name` is added to the current scope. A function of that name in a block inside this scope makes no `var`: a
+   `var` in its place would be an early error (ECMA-262 B.3.2). The function was parsed before the declaration, so its `var` is taken back:
+   the assignment becomes OP_nop, and the variable goes when nothing else declares it. */
+static void cancel_block_func_vars(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
+{
+    int i, j;
+
+    for (i = 0; i < fd->block_func_count;) {
+        JSBlockFunc bf = fd->block_funcs[i];
+        uint8_t *code = fd->byte_code.buf + bf.pos;
+
+        if (bf.name != name || bf.scope_level == fd->scope_level || !is_child_scope(ctx, fd, bf.scope_level, fd->scope_level)) {
+            i++;
+            continue;
+        }
+        JS_FreeAtom(ctx, get_u32(code + 2));
+        memset(code, OP_nop, BLOCK_FUNC_VAR_SIZE);
+        fd->block_func_count--;
+        memmove(&fd->block_funcs[i], &fd->block_funcs[i + 1], (fd->block_func_count - i) * sizeof(fd->block_funcs[0]));
+        if (fd->is_global_var) {
+            /* each function has an entry of its own */
+            JS_FreeAtom(ctx, fd->global_vars[bf.var_idx].var_name);
+            fd->global_var_count--;
+            memmove(&fd->global_vars[bf.var_idx], &fd->global_vars[bf.var_idx + 1],
+                    (fd->global_var_count - bf.var_idx) * sizeof(fd->global_vars[0]));
+            for (j = 0; j < fd->block_func_count; j++) {
+                if (fd->block_funcs[j].var_idx > bf.var_idx)
+                    fd->block_funcs[j].var_idx--;
+            }
+        } else if (fd->vars[bf.var_idx].is_block_func_var) {
+            for (j = 0; j < fd->block_func_count && fd->block_funcs[j].var_idx != bf.var_idx; j++)
+                ;
+            if (j == fd->block_func_count) {
+                /* other variables are known by their index, so the slot stays, without a name */
+                JS_FreeAtom(ctx, fd->vars[bf.var_idx].var_name);
+                fd->vars[bf.var_idx].var_name = JS_ATOM_NULL;
+            }
+        }
+    }
+}
+
 typedef enum {
     JS_VAR_DEF_WITH,
     JS_VAR_DEF_LET,
@@ -59740,6 +59810,9 @@ static int define_var(JSParseState *s, JSFunctionDef *fd, JSAtom name,
             }
         }
 
+        if (fd->block_func_count > 0)
+            cancel_block_func_vars(ctx, fd, name);
+
         if (fd->is_eval &&
                 (fd->eval_type == JS_EVAL_TYPE_GLOBAL ||
                 fd->eval_type == JS_EVAL_TYPE_MODULE) &&
@@ -59797,8 +59870,11 @@ static int define_var(JSParseState *s, JSFunctionDef *fd, JSAtom name,
         } else {
             /* if the variable already exists, don't add it again  */
             idx = find_var(ctx, fd, name);
-            if (idx >= 0)
+            if (idx >= 0) {
+                if (!(idx & ARGUMENT_VAR_OFFSET))
+                    fd->vars[idx].is_block_func_var = 0;
                 break;
+            }
             idx = add_var(ctx, fd, name);
             if (idx >= 0) {
                 if (name == JS_ATOM_arguments && fd->has_arguments_binding)
@@ -68632,6 +68708,7 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
         JS_FreeAtom(ctx, fd->global_vars[i].var_name);
     }
     js_free(ctx, fd->global_vars);
+    js_free(ctx, fd->block_funcs);
 
     for(i = 0; i < fd->closure_var_count; i++) {
         JSClosureVar *cv = &fd->closure_var[i];
@@ -98848,6 +98925,9 @@ done:
                        checks) */
                     hf->scope_level = 0;
                     hf->force_init = s->cur_func->is_strict_mode;
+                    if (add_block_func(ctx, s->cur_func, func_name, s->cur_func->scope_level, s->cur_func->byte_code.size,
+                                       s->cur_func->global_var_count - 1))
+                        goto fail;
                     /* store directly into global var, bypass lexical scope */
                     emit_op(s, OP_dup);
                     emit_op(s, OP_scope_put_var);
@@ -98860,7 +98940,10 @@ done:
                         func_idx = add_var(ctx, s->cur_func, func_name);
                         if (func_idx < 0)
                             goto fail;
+                        s->cur_func->vars[func_idx].is_block_func_var = 1;
                     }
+                    if (add_block_func(ctx, s->cur_func, func_name, s->cur_func->scope_level, s->cur_func->byte_code.size, func_idx))
+                        goto fail;
                     /* store directly into local var, bypass lexical catch scope */
                     emit_op(s, OP_dup);
                     emit_op(s, OP_scope_put_var);
