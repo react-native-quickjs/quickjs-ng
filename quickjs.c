@@ -1428,19 +1428,30 @@ static void js_drc_validate_roots(JSRuntime *rt)
 #endif
 
 /* bigint */
+/* JS_LIMB_BITS must match the size of short_big_int in JSValueUnion */
+#ifdef JS_SHORT_BIG_INT_64
+typedef int64_t js_slimb_t;
+typedef uint64_t js_limb_t;
+typedef __int128 js_sdlimb_t;
+typedef unsigned __int128 js_dlimb_t;
+
+#define JS_LIMB_DIGITS 19
+#define JS_LIMB_BITS 64
+#define JS_SHORT_BIG_INT_MIN INT64_MIN
+#define JS_SHORT_BIG_INT_MAX INT64_MAX
+#else
 typedef int32_t js_slimb_t;
 typedef uint32_t js_limb_t;
 typedef int64_t js_sdlimb_t;
 typedef uint64_t js_dlimb_t;
 
 #define JS_LIMB_DIGITS 9
-
-/* Must match the size of short_big_int in JSValueUnion */
 #define JS_LIMB_BITS 32
-#define JS_SHORT_BIG_INT_BITS JS_LIMB_BITS
-#define JS_BIGINT_MAX_SIZE ((1024 * 1024) / JS_LIMB_BITS) /* in limbs */
 #define JS_SHORT_BIG_INT_MIN INT32_MIN
 #define JS_SHORT_BIG_INT_MAX INT32_MAX
+#endif
+#define JS_SHORT_BIG_INT_BITS JS_LIMB_BITS
+#define JS_BIGINT_MAX_SIZE ((1024 * 1024) / JS_LIMB_BITS) /* in limbs */
 
 
 typedef struct JSBigInt {
@@ -3608,10 +3619,14 @@ static inline bool js_arith_to_float64(JSValue v, double *pd)
     return true;
 }
 
-static JSValue __JS_NewShortBigInt(JSContext *ctx, int32_t d)
+static JSValue __JS_NewShortBigInt(JSContext *ctx, js_slimb_t d)
 {
     (void)&ctx;
+#ifdef JS_SHORT_BIG_INT_64
+    return (JSValue){ (JSValueUnion){ .short_big_int = d }, JS_TAG_SHORT_BIG_INT };
+#else
     return JS_MKVAL(JS_TAG_SHORT_BIG_INT, d);
+#endif
 }
 
 JSValue JS_NewNumber(JSContext *ctx, double d)
@@ -22829,7 +22844,11 @@ static inline js_limb_t js_limb_clz(js_limb_t a)
 {
     if (!a)
         return JS_LIMB_BITS;
+#if JS_LIMB_BITS == 64
+    return clz64(a);
+#else
     return clz32(a);
+#endif
 }
 
 static js_limb_t js_mp_add(js_limb_t *res, const js_limb_t *op1, const js_limb_t *op2,
@@ -22919,7 +22938,7 @@ static js_limb_t js_mp_add_mul1(js_limb_t *tabr, const js_limb_t *taba, js_limb_
     return l;
 }
 
-#if defined(__SIZEOF_INT128__)
+#if JS_LIMB_BITS == 32 && defined(__SIZEOF_INT128__)
 /* The product and the division of long operands run on 64-bit words: two limbs, low one first, make one word, so the
    schoolbook loops do a quarter of the steps of the limb loops. The words live in stack buffers; longer operands keep
    the limb loops. */
@@ -23095,7 +23114,7 @@ static void js_mp_mul_basecase(js_limb_t *result,
     int i;
     js_limb_t r;
 
-#if defined(__SIZEOF_INT128__)
+#if JS_LIMB_BITS == 32 && defined(__SIZEOF_INT128__)
     if (op1_size >= JS_MP_W_MIN && op2_size >= JS_MP_W_MIN &&
         op1_size <= 2 * JS_MP_W_MAX && op2_size <= 2 * JS_MP_W_MAX) {
         js_mpw_t w1[JS_MP_W_MAX], w2[JS_MP_W_MAX], wr[2 * JS_MP_W_MAX];
@@ -23120,14 +23139,16 @@ static void js_mp_mul_basecase(js_limb_t *result,
 static js_limb_t js_mp_sub_mul1(js_limb_t *tabr, const js_limb_t *taba, js_limb_t n,
                           js_limb_t b)
 {
-    js_limb_t i, l;
+    js_limb_t i, l, lo, v;
     js_dlimb_t t;
 
     l = 0;
     for(i = 0; i < n; i++) {
-        t = tabr[i] - (js_dlimb_t)taba[i] * (js_dlimb_t)b - l;
-        tabr[i] = t;
-        l = -(t >> JS_LIMB_BITS);
+        t = (js_dlimb_t)taba[i] * (js_dlimb_t)b + l;
+        lo = t;
+        v = tabr[i];
+        tabr[i] = v - lo;
+        l = (js_limb_t)(t >> JS_LIMB_BITS) + (v < lo);
     }
     return l;
 }
@@ -23140,6 +23161,26 @@ static inline js_limb_t js_udiv1norm_init(js_limb_t d)
     a0 = -1;
     return (((js_dlimb_t)a1 << JS_LIMB_BITS) | a0) / d;
 }
+
+#if JS_LIMB_BITS == 64
+/* The last normalized divisor limb and its reciprocal: code that reduces modulo one number divides by the same top limb every
+   time, and the reciprocal is a 128-bit division. Per thread, since it is shared by every runtime the thread runs. A
+   normalized limb is never zero, so the initial key never matches. */
+static _Thread_local js_limb_t js_udiv_inv_d, js_udiv_inv_v;
+
+static inline js_limb_t js_udiv1norm_inv(js_limb_t d)
+{
+    if (unlikely(d != js_udiv_inv_d)) {
+        js_udiv_inv_v = js_udiv1norm_init(d);
+        js_udiv_inv_d = d;
+    }
+    return js_udiv_inv_v;
+}
+#define UDIV1NORM_THRESHOLD 1
+#else
+#define js_udiv1norm_inv(d) js_udiv1norm_init(d)
+#define UDIV1NORM_THRESHOLD 3
+#endif
 
 /* return the quotient and the remainder in '*pr'of 'a1*2^JS_LIMB_BITS+a0
    / d' with 0 <= a1 < d. */
@@ -23163,8 +23204,6 @@ static inline js_limb_t js_udiv1norm(js_limb_t *pr, js_limb_t a1, js_limb_t a0,
     return q;
 }
 
-#define UDIV1NORM_THRESHOLD 3
-
 /* b must be >= 1 << (JS_LIMB_BITS - 1) */
 static js_limb_t js_mp_div1norm(js_limb_t *tabr, const js_limb_t *taba, js_limb_t n,
                           js_limb_t b, js_limb_t r)
@@ -23173,7 +23212,7 @@ static js_limb_t js_mp_div1norm(js_limb_t *tabr, const js_limb_t *taba, js_limb_
 
     if (n >= UDIV1NORM_THRESHOLD) {
         js_limb_t b_inv;
-        b_inv = js_udiv1norm_init(b);
+        b_inv = js_udiv1norm_inv(b);
         for(i = n - 1; i >= 0; i--) {
             tabr[i] = js_udiv1norm(&r, r, taba[i], b, b_inv);
         }
@@ -23204,7 +23243,7 @@ static void js_mp_divnorm(js_limb_t *tabq, js_limb_t *taba, js_limb_t na,
         return;
     }
     n = na - nb;
-#if defined(__SIZEOF_INT128__)
+#if JS_LIMB_BITS == 32 && defined(__SIZEOF_INT128__)
     /* On words. An odd divisor length puts the top limb in the low half of its word, so both operands are moved up one
        limb (a zero limb below them): the quotient is the same and the remainder is moved down again. */
     if (nb >= JS_MP_W_MIN && na + 2 <= 2 * (2 * JS_MP_W_MAX)) {
@@ -23239,7 +23278,7 @@ static void js_mp_divnorm(js_limb_t *tabq, js_limb_t *taba, js_limb_t na,
 #endif
 
     if (n >= UDIV1NORM_THRESHOLD)
-        b1_inv = js_udiv1norm_init(b1);
+        b1_inv = js_udiv1norm_inv(b1);
     else
         b1_inv = 0;
 
@@ -23260,7 +23299,7 @@ static void js_mp_divnorm(js_limb_t *tabq, js_limb_t *taba, js_limb_t na,
     for(i = n - 1; i >= 0; i--) {
         if (unlikely(taba[i + nb] >= b1)) {
             q = -1;
-        } else if (b1_inv) {
+        } else if (n >= UDIV1NORM_THRESHOLD) {
             q = js_udiv1norm(&dummy_r, taba[i + nb], taba[i + nb - 1], b1, b1_inv);
         } else {
             js_dlimb_t al;
@@ -23353,6 +23392,10 @@ static JSBigInt *js_bigint_set_si64(JSBigIntBuf *buf, int64_t a)
 {
     JSBigInt *r = (JSBigInt *)buf->big_int_buf;
     /* stack JSBigIntBuf: no block-header ref_count slot (see js_bigint_set_si) */
+#if JS_LIMB_BITS == 64
+    r->len = 1;
+    r->tab[0] = a;
+#else
     if (a >= INT32_MIN && a <= INT32_MAX) {
         r->len = 1;
         r->tab[0] = a;
@@ -23361,6 +23404,7 @@ static JSBigInt *js_bigint_set_si64(JSBigIntBuf *buf, int64_t a)
         r->tab[0] = a;
         r->tab[1] = a >> JS_LIMB_BITS;
     }
+#endif
     return r;
 }
 
@@ -23376,7 +23420,7 @@ static __maybe_unused void js_bigint_dump1(JSContext *ctx, const char *str,
     int i;
     printf("%s: ", str);
     for(i = len - 1; i >= 0; i--) {
-        printf(" %08x", tab[i]);
+        printf(" %0*" PRIx64, JS_LIMB_BITS / 4, (uint64_t)tab[i]);
     }
     printf("\n");
 }
@@ -23399,6 +23443,9 @@ static JSBigInt *js_bigint_new_si(JSContext *ctx, js_slimb_t a)
 
 static JSBigInt *js_bigint_new_si64(JSContext *ctx, int64_t a)
 {
+#if JS_LIMB_BITS == 64
+    return js_bigint_new_si(ctx, a);
+#else
     if (a >= INT32_MIN && a <= INT32_MAX) {
         return js_bigint_new_si(ctx, a);
     } else {
@@ -23410,6 +23457,7 @@ static JSBigInt *js_bigint_new_si64(JSContext *ctx, int64_t a)
         r->tab[1] = a >> 32;
         return r;
     }
+#endif
 }
 
 static JSBigInt *js_bigint_new_ui64(JSContext *ctx, uint64_t a)
@@ -23422,8 +23470,12 @@ static JSBigInt *js_bigint_new_ui64(JSContext *ctx, uint64_t a)
         if (!r)
             return NULL;
         r->tab[0] = a;
+#if JS_LIMB_BITS == 64
+        r->tab[1] = 0;
+#else
         r->tab[1] = a >> 32;
         r->tab[2] = 0;
+#endif
         return r;
     }
 }
@@ -23602,7 +23654,7 @@ static JSBigInt *js_bigint_from_limbs(JSContext *ctx, const js_limb_t *tab, int 
 /* The limbs a product or a division works in (for a division: the dividend with two limbs of room, the divisor, the quotient
    with its sign limb) are on the stack up to this many, and the result is allocated once at its normalized length; longer
    work takes the heap. */
-#define JS_BIGINT_STACK_LIMBS 1024
+#define JS_BIGINT_STACK_LIMBS (32 * 1024 / JS_LIMB_BITS)
 
 static JSBigInt *js_bigint_mul(JSContext *ctx, const JSBigInt *a,
                                const JSBigInt *b)
@@ -23971,11 +24023,21 @@ static uint64_t js_bigint_get_mant_exp(JSContext *ctx,
         t[j] = v;
     }
 
+#if JS_LIMB_BITS == 64
+    a1 = t[1];
+    a0 = t[0];
+#else
     a1 = ((uint64_t)t[2] << 32) | t[1];
     a0 = (uint64_t)t[0] << 32;
+#endif
     a0 |= (low_bits != 0);
     /* normalize */
-    {
+    if (a1 == 0) {
+        /* only with 64-bit limbs: the top limb holds nothing but the sign, so the next one has its top bit set */
+        shift = 64;
+        a1 = a0;
+        a0 = 0;
+    } else {
         shift = clz64(a1);
         if (shift != 0) {
             a1 = (a1 << shift) | (a0 >> (64 - shift));
@@ -24178,6 +24240,18 @@ static const js_limb_t js_pow_dec[JS_LIMB_DIGITS + 1] = {
     10000000U,
     100000000U,
     1000000000U,
+#if JS_LIMB_BITS == 64
+    10000000000U,
+    100000000000U,
+    1000000000000U,
+    10000000000000U,
+    100000000000000U,
+    1000000000000000U,
+    10000000000000000U,
+    100000000000000000U,
+    1000000000000000000U,
+    10000000000000000000U,
+#endif
 };
 
 /* syntax: [-]digits in base radix. Return NULL if memory error. radix
@@ -24333,6 +24407,26 @@ static char *js_limb_to_a(char *q, js_limb_t n, unsigned int radix, int len)
 
 #define JS_RADIX_MAX 36
 
+#if JS_LIMB_BITS == 64
+static const uint8_t js_digits_per_limb_table[JS_RADIX_MAX - 1] = {
+64,40,32,27,24,22,21,20,19,18,17,17,16,16,16,15,15,15,14,14,14,14,13,13,13,13,13,13,13,12,12,12,12,12,12,
+};
+
+static const js_limb_t js_radix_base_table[JS_RADIX_MAX - 1] = {
+ 0x0000000000000000, 0xa8b8b452291fe821, 0x0000000000000000,
+ 0x6765c793fa10079d, 0x41c21cb8e1000000, 0x3642798750226111,
+ 0x0000000000000000, 0xa8b8b452291fe821, 0x8ac7230489e80000,
+ 0x4d28cb56c33fa539, 0x1eca170c00000000, 0x780c7372621bd74d,
+ 0x1e39a5057d810000, 0x5b27ac993df97701, 0x0000000000000000,
+ 0x27b95e997e21d9f1, 0x5da0e1e53c5c8000, 0xd2ae3299c1c4aedb,
+ 0x16bcc41e90000000, 0x2d04b7fdd9c0ef49, 0x5658597bcaa24000,
+ 0xa0e2073737609371, 0x0c29e98000000000, 0x14adf4b7320334b9,
+ 0x226ed36478bfa000, 0x383d9170b85ff80b, 0x5a3c23e39c000000,
+ 0x8e65137388122bcd, 0xdd41bb36d259e000, 0x0aee5720ee830681,
+ 0x0000000000000000, 0x172588ad4f5f0981, 0x211e44f7d02c1000,
+ 0x2ee56725f06e5c71, 0x41c21cb8e1000000,
+};
+#else
 static const uint8_t js_digits_per_limb_table[JS_RADIX_MAX - 1] = {
 32,20,16,13,12,11,10,10, 9, 9, 8, 8, 8, 8, 8, 7, 7, 7, 7, 7, 7, 7, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
 };
@@ -24348,6 +24442,7 @@ static const js_limb_t js_radix_base_table[JS_RADIX_MAX - 1] = {
  0x2b73a840, 0x34e63b41, 0x40000000, 0x4cfa3cc1,
  0x5c13d840, 0x6d91b519, 0x81bf1000,
 };
+#endif
 
 static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
 {
@@ -24414,7 +24509,10 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
                     }
                     break;
                 } else {
-                    v = js_mp_div1(r->tab, r->tab, len, radix_base, 0);
+                    if (radix_base >> (JS_LIMB_BITS - 1))
+                        v = js_mp_div1norm(r->tab, r->tab, len, radix_base, 0);
+                    else
+                        v = js_mp_div1(r->tab, r->tab, len, radix_base, 0);
                     q = js_limb_to_a(q, v, radix, js_digits_per_limb_table[radix - 2]);
                 }
             }
@@ -26049,7 +26147,7 @@ static __maybe_unused void JS_DumpValue(JSRuntime *rt, JSValueConst val)
             for(i = p->len - 1; i >= 0; i--) {
                 if (i != p->len - 1)
                     printf("_");
-                printf("%08x", p->tab[i]);
+                printf("%0*" PRIx64, JS_LIMB_BITS / 4, (uint64_t)p->tab[i]);
             }
             printf("n");
             if (sgn)
@@ -26268,8 +26366,10 @@ static int JS_ToBigInt64Free(JSContext *ctx, int64_t *pres, JSValue val)
         JSBigInt *p = JS_VALUE_GET_PTR(val);
         /* return the value mod 2^64 */
         res = p->tab[0];
+#if JS_LIMB_BITS == 32
         if (p->len >= 2)
             res |= (uint64_t)p->tab[1] << 32;
+#endif
         JS_FreeValue(ctx, val);
     }
     *pres = res;
@@ -26380,7 +26480,7 @@ sp[-1] = JS_UNDEFINED;
                 {
                     JSBigIntBuf buf2;
                     JSBigInt *p2;
-                    p2 = js_bigint_set_si(&buf2, 2 * (op - OP_dec) - 1);
+                    p2 = js_bigint_set_si(&buf2, op == OP_inc ? 1 : -1);
                     r = js_bigint_add(ctx, p1, p2, 0);
                 }
                 break;
@@ -98542,7 +98642,10 @@ static int JS_WriteBigInt(BCWriterState *s, JSValueConst obj)
     bc_put_leb128(s, len);
     if (len > 0) {
         for(i = 0; i < (len / (JS_LIMB_BITS / 8)); i++) {
-            bc_put_u32(s, p->tab[i]);
+            bc_put_u32(s, (uint32_t)p->tab[i]);
+#if JS_LIMB_BITS == 64
+            bc_put_u32(s, (uint32_t)(p->tab[i] >> 32));
+#endif
         }
         for(i = 0; i < len % (JS_LIMB_BITS / 8); i++) {
             bc_put_u8(s, (p->tab[p->len - 1] >> (i * 8)) & 0xff);
@@ -100500,8 +100603,16 @@ static JSValue JS_ReadBigInt(BCReaderState *s)
     if (!p)
         goto fail;
     for(i = 0; i < len / (JS_LIMB_BITS / 8); i++) {
-        if (bc_get_u32(s, &v))
+        uint32_t w;
+
+        if (bc_get_u32(s, &w))
             goto fail;
+        v = w;
+#if JS_LIMB_BITS == 64
+        if (bc_get_u32(s, &w))
+            goto fail;
+        v |= (js_limb_t)w << 32;
+#endif
         p->tab[i] = v;
     }
     n = len % (JS_LIMB_BITS / 8);

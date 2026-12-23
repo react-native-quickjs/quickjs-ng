@@ -470,7 +470,13 @@ typedef union JSValueUnion {
     int32_t int32;
     double float64;
     void *ptr;
+#if defined(__SIZEOF_INT128__) && UINTPTR_MAX == 0xffffffffffffffff
+/* a short BigInt fills the value's 64-bit word */
+#define JS_SHORT_BIG_INT_64 1
+    int64_t short_big_int;
+#else
     int32_t short_big_int;
+#endif
     uint64_t uint64;
 } JSValueUnion;
 
@@ -485,12 +491,11 @@ typedef struct JSValue {
 #ifdef __clang__
 #define JS_VALUE_GET_INT(v) ((v).u.int32)
 #define JS_VALUE_GET_BOOL(v) ((v).u.int32)
-#define JS_VALUE_GET_SHORT_BIG_INT(v) ((v).u.short_big_int)
 #else
 #define JS_VALUE_GET_INT(v) ((int)(v).u.uint64)
 #define JS_VALUE_GET_BOOL(v) ((int)(v).u.uint64)
-#define JS_VALUE_GET_SHORT_BIG_INT(v) ((int32_t)(v).u.uint64)
 #endif
+#define JS_VALUE_GET_SHORT_BIG_INT(v) ((v).u.short_big_int)
 #define JS_VALUE_GET_FLOAT64(v) ((v).u.float64)
 #define JS_VALUE_GET_PTR(v) ((v).u.ptr)
 
