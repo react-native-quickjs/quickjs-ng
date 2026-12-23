@@ -3925,6 +3925,9 @@ static int gc_stat_on = -1;
 /* counted only while the statistics are on: the counters are process-wide and runtimes on other threads count too */
 #define GC_STAT_COUNT(x) do { if (unlikely(JS_RELAXED_LOAD(gc_stat_on) > 0)) (x)++; } while (0)
 #define GC_MIN_STEP ((size_t)4 << 20)
+/* The same after a collection that freed at least a quarter of the heap: the garbage of the next megabyte is still in the cache when it is
+   collected, which makes visiting and freeing it much cheaper. */
+#define GC_MIN_STEP_DENSE ((size_t)1 << 20)
 
 /* The next collection is due after at most this much growth (doubled for each consecutive collection that freed little): the set a young collection sweeps
    then stays small enough to be cache resident, which costs a fraction per object of a set that is a large share of the heap; a full collection is scheduled
@@ -3944,17 +3947,18 @@ static void js_gc_rearm_pace(JSRuntime *rt, size_t before, size_t after)
 static void js_gc_rearm_pace0(JSRuntime *rt, size_t before, size_t after)
 {
     size_t step = after >> 1, maxstep;
-    if (step < GC_MIN_STEP)
-        step = GC_MIN_STEP;
     size_t freed = before > after ? before - after : 0;
+    size_t min_step = freed >= (before >> 2) ? GC_MIN_STEP_DENSE : GC_MIN_STEP;
     int unproductive;
 
     if (rt->gc_pace_streak_cap == 0) {
-        rt->malloc_gc_threshold = after + step;   /* the unmodified rule */
+        rt->malloc_gc_threshold = after + (step < GC_MIN_STEP ? GC_MIN_STEP : step);   /* the unmodified rule */
         return;
     }
     unproductive = (freed * JS_GC_BARREN_FRACTION < before) ||
                    (freed < (size_t)JS_GC_MIN_WORTH);
+    if (step < min_step)
+        step = min_step;
     if (unproductive) {
         if (rt->gc_cyc_empty_streak < rt->gc_pace_streak_cap)
             rt->gc_cyc_empty_streak++;
@@ -3965,8 +3969,8 @@ static void js_gc_rearm_pace0(JSRuntime *rt, size_t before, size_t after)
     maxstep = (size_t)((uint64_t)after * JS_GC_PACE_MAX_PCT / 100);
     if (maxstep < (after >> 1))
         maxstep = after >> 1;                     /* never tighter than the rule */
-    if (maxstep < GC_MIN_STEP)
-        maxstep = GC_MIN_STEP;
+    if (maxstep < min_step)
+        maxstep = min_step;
     if (step > maxstep)
         step = maxstep;
     rt->malloc_gc_threshold = after + step;
