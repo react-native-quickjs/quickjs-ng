@@ -99448,21 +99448,35 @@ typedef struct JSLateLargeLabel {
     int pos; /* LabelSlot.pos2 */
 } JSLateLargeLabel;
 
-/* Within these limits no lowering can fail for the size of the function (operand stack, registers, constants), so nothing is lowered before the
-   first call. A larger function gets its baseline program when the source is compiled, which reports such an error. */
-#define JS_LATE_MAX_CODE 16384
+/* A lowering can fail for the size of the function: a frame has at most 65535 registers. Within these limits, on the values that the program pushes
+   (each has a register at most) and on the variables and the constants, none does, and nothing is lowered before the first call. A larger function
+   gets its baseline program when the source is compiled, which reports such an error. */
+#define JS_LATE_MAX_PUSHES 32768
 #define JS_LATE_MAX_VALUES 4096
 
 /* C stack the lowering may need. */
 #define JS_LATE_STACK (16 * 1024)
 
+static bool js_late_may_fail(const JSFunctionDef *fd)
+{
+    const uint8_t *code = fd->byte_code.buf;
+    int pos, pushes = 0;
+
+    if (fd->arg_count + fd->var_count > JS_LATE_MAX_VALUES || fd->cpool_count > JS_LATE_MAX_VALUES)
+        return true;
+    if (fd->byte_code.size <= JS_LATE_MAX_PUSHES / 2)
+        return false; /* an instruction of one byte pushes three values more than it pops at most */
+    for (pos = 0; pos < fd->byte_code.size; pos += opcode_info[code[pos]].size)
+        pushes += opcode_info[code[pos]].n_push;
+    return pushes > JS_LATE_MAX_PUSHES;
+}
+
+/* Whether the sizes and the labels do not fit in the 16-bit fields of JSLateBody and JSLateLabel. */
 static bool js_late_is_large(const JSFunctionDef *fd)
 {
     int i;
 
-    if (fd->byte_code.size > JS_LATE_MAX_CODE || fd->arg_count + fd->var_count > JS_LATE_MAX_VALUES ||
-        fd->cpool_count > JS_LATE_MAX_VALUES || fd->label_count > JS_LATE_MAX_CODE || fd->jump_size > JS_LATE_MAX_CODE ||
-        fd->source_loc_size > JS_LATE_MAX_CODE || fd->objlit_count > JS_LATE_MAX_CODE)
+    if (fd->byte_code.size >= UINT16_MAX || fd->label_count > UINT16_MAX || fd->jump_size > UINT16_MAX || fd->source_loc_size > UINT16_MAX)
         return true;
     for (i = 0; i < fd->label_count; i++)
         if ((unsigned)fd->label_slots[i].ref_count > UINT16_MAX)
@@ -100580,7 +100594,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     int closure_var_offset, vardefs_offset;
 #if QJS_REGVM
     int regvm_offset = 0;
-    bool large = false, has_loop; /* large: the first call's program is made now */
+    bool may_fail = false, has_loop; /* may_fail: the first call's program is made now */
 #endif
 
     if (fd->d3_fused > 0) {
@@ -100669,11 +100683,11 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 #endif
 
 #if QJS_REGVM
-    late = fd->lower_late && fd->parent != NULL;
-    large = late && js_late_is_large(fd);
+    late = fd->lower_late && fd->parent != NULL && fd->objlit_count <= UINT16_MAX && fd->label_count <= UINT16_MAX;
+    may_fail = late && js_late_may_fail(fd);
     /* one that would run a loop in its baseline program that it cannot leave is optimized now */
-    if (large && (fd->objlit_count > UINT16_MAX || fd->label_count > UINT16_MAX || !js_late_baseline_first(fd, &has_loop)))
-        late = large = false;
+    if (may_fail && !js_late_baseline_first(fd, &has_loop))
+        late = may_fail = false;
 #endif
     if (!late && js_lower_function(ctx, fd, &stack_size))
         goto fail;
@@ -100847,7 +100861,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     js_free(ctx, fd->lift_calls);
     js_free(ctx, fd);
 #if QJS_REGVM
-    if (large && js_lower_large_function(ctx, b)) {
+    if (may_fail && js_lower_large_function(ctx, b)) {
         JS_FreeValue(ctx, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
         return JS_EXCEPTION;
     }
