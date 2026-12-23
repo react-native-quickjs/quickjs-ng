@@ -88459,6 +88459,12 @@ static int regvm_encode_and_verify(JSContext *ctx, JSRegIR *ir, int wide,
     return rc;
 }
 
+/* Whether pred[k] names the predecessor before it again: a block whose two branches go to one block is listed twice there, for a single edge. */
+static inline bool regvm_same_pred(const int *pred, int first, int k)
+{
+    return k > first && pred[k] == pred[k - 1];
+}
+
 /*
  * Append a run of phi edge moves so that every source is read before a move
  * overwrites it. The moves are a parallel copy that can share registers: a
@@ -92089,6 +92095,8 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
             phi = ent[off + i];
             for (k = pred_off[b]; k < pred_off[b + 1]; k++) {
                 int p = pred[k], e;
+                if (regvm_same_pred(pred, pred_off[b], k))
+                    continue;
                 if (out_depth[p] <= i || ireg[out[out_off[p] + i]] == ireg[phi])
                     continue;
                 if (succ[p * 2] == b)
@@ -92111,6 +92119,8 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
             phi = senc[b * ns_ok + i];
             for (k = pred_off[b]; k < pred_off[b + 1]; k++) {
                 int p = pred[k], e;
+                if (regvm_same_pred(pred, pred_off[b], k))
+                    continue;
                 if (sout[p * ns_ok + i] < 0)
                     continue;
                 if (ireg[sout[p * ns_ok + i]] == ireg[phi])
@@ -92174,6 +92184,8 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                 phi = ent[off + i];
                 for (k = pred_off[b]; k < pred_off[b + 1]; k++) {
                     int p = pred[k], e;
+                    if (regvm_same_pred(pred, pred_off[b], k))
+                        continue;
                     if (out_depth[p] <= i ||
                         ireg[out[out_off[p] + i]] == ireg[phi])
                         continue;
@@ -92190,6 +92202,8 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                 phi = senc[b * ns_ok + i];
                 for (k = pred_off[b]; k < pred_off[b + 1]; k++) {
                     int p = pred[k], e;
+                    if (regvm_same_pred(pred, pred_off[b], k))
+                        continue;
                     if (sout[p * ns_ok + i] < 0 ||
                         ireg[sout[p * ns_ok + i]] == ireg[phi])
                         continue;
