@@ -119207,7 +119207,15 @@ static JSValue js_json_check(JSContext *ctx, JSONStringifyContext *jsc,
     JSValueConst args[2];
 
     if (JS_IsObject(val) || JS_IsBigInt(val)) {
-		JSValue f = JS_GetProperty(ctx, val, JS_ATOM_toJSON);
+		JSValue f;
+#if QJS_REGVM && QJS_REGVM_RECORD
+		if (JS_IsObject(val)) {
+			JSLookEntry *e = js_look(ctx->rt, JS_VALUE_GET_OBJ(val), JS_ATOM_toJSON);
+			if (e != NULL && e->kind == JS_LOOK_ABSENT)
+				goto no_to_json;
+		}
+#endif
+		f = JS_GetProperty(ctx, val, JS_ATOM_toJSON);
 		if (JS_IsException(f))
 			goto exception;
 		if (JS_IsFunction(ctx, f)) {
@@ -119220,6 +119228,9 @@ static JSValue js_json_check(JSContext *ctx, JSONStringifyContext *jsc,
 			JS_FreeValue(ctx, f);
 		}
 	}
+#if QJS_REGVM && QJS_REGVM_RECORD
+ no_to_json:
+#endif
 
     if (!JS_IsUndefined(jsc->replacer_func)) {
         args[0] = key;
