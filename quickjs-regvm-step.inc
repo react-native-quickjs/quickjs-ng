@@ -6634,6 +6634,109 @@ static uint8_t *REGVM_CC regvm_s_await(uint8_t *ip, JSValue *fr, JSRegRun *rf, J
     REGVM_STEP_SUSPEND_CODE(js_int32(FUNC_RET_AWAIT));
 }
 
+static uint8_t *REGVM_CC regvm_s_ROP_imm_imm(uint8_t *ip, JSValue *fr, JSRegRun *rf, JSContext *ctx)
+{
+    JSFunctionBytecode *b = rf->b;
+    JSObject *p = rf->func;   /* not rf->sf->cur_func: a light frame has no JSStackFrame */
+    JSRegPIC *pic = rf->pic;
+    uint8_t *rpc = ip;
+    int op = *rpc++;
+    JSValue ret_val = JS_UNDEFINED;
+    JSValue *regs = fr;
+    JSValue *arg_buf = rf->arg_buf;
+    int argc = rf->argc;
+    (void)b; (void)p; (void)pic; (void)rpc; (void)op; (void)ret_val; (void)regs; (void)arg_buf; (void)argc;
+ {
+                const uint8_t *i_ = rpc - 1;
+                JSValue r_;
+                if (regvm_pair_slow(ctx, i_, regs, &r_))
+                    goto exception;
+                { int d_ = RD_REG(); SET_REG_P(d_, r_); }
+                rpc = i_ + 1 + (2 + 2 + 1 + 4 + 4);
+                REGVM_NEXT();
+ }
+ exception:
+    rf->ret = JS_EXCEPTION;
+    return NULL;
+}
+
+static uint8_t *REGVM_CC regvm_s_ROP_reg_imm(uint8_t *ip, JSValue *fr, JSRegRun *rf, JSContext *ctx)
+{
+    JSFunctionBytecode *b = rf->b;
+    JSObject *p = rf->func;   /* not rf->sf->cur_func: a light frame has no JSStackFrame */
+    JSRegPIC *pic = rf->pic;
+    uint8_t *rpc = ip;
+    int op = *rpc++;
+    JSValue ret_val = JS_UNDEFINED;
+    JSValue *regs = fr;
+    JSValue *arg_buf = rf->arg_buf;
+    int argc = rf->argc;
+    (void)b; (void)p; (void)pic; (void)rpc; (void)op; (void)ret_val; (void)regs; (void)arg_buf; (void)argc;
+ {
+                const uint8_t *i_ = rpc - 1;
+                JSValue r_;
+                if (regvm_pair_slow(ctx, i_, regs, &r_))
+                    goto exception;
+                { int d_ = RD_REG(); SET_REG_P(d_, r_); }
+                rpc = i_ + 1 + (2 + 2 + 2 + 1 + 4);
+                REGVM_NEXT();
+ }
+ exception:
+    rf->ret = JS_EXCEPTION;
+    return NULL;
+}
+
+static uint8_t *REGVM_CC regvm_s_ROP_shift_bit(uint8_t *ip, JSValue *fr, JSRegRun *rf, JSContext *ctx)
+{
+    JSFunctionBytecode *b = rf->b;
+    JSObject *p = rf->func;   /* not rf->sf->cur_func: a light frame has no JSStackFrame */
+    JSRegPIC *pic = rf->pic;
+    uint8_t *rpc = ip;
+    int op = *rpc++;
+    JSValue ret_val = JS_UNDEFINED;
+    JSValue *regs = fr;
+    JSValue *arg_buf = rf->arg_buf;
+    int argc = rf->argc;
+    (void)b; (void)p; (void)pic; (void)rpc; (void)op; (void)ret_val; (void)regs; (void)arg_buf; (void)argc;
+ {
+                const uint8_t *i_ = rpc - 1;
+                JSValue r_;
+                if (regvm_pair_slow(ctx, i_, regs, &r_))
+                    goto exception;
+                { int d_ = RD_REG(); SET_REG_P(d_, r_); }
+                rpc = i_ + 1 + (2 + 2 + 1 + 1 + 2);
+                REGVM_NEXT();
+ }
+ exception:
+    rf->ret = JS_EXCEPTION;
+    return NULL;
+}
+
+static uint8_t *REGVM_CC regvm_s_ROP_move2(uint8_t *ip, JSValue *fr, JSRegRun *rf, JSContext *ctx)
+{
+    JSFunctionBytecode *b = rf->b;
+    JSObject *p = rf->func;   /* not rf->sf->cur_func: a light frame has no JSStackFrame */
+    JSRegPIC *pic = rf->pic;
+    uint8_t *rpc = ip;
+    int op = *rpc++;
+    JSValue ret_val = JS_UNDEFINED;
+    JSValue *regs = fr;
+    JSValue *arg_buf = rf->arg_buf;
+    int argc = rf->argc;
+    (void)b; (void)p; (void)pic; (void)rpc; (void)op; (void)ret_val; (void)regs; (void)arg_buf; (void)argc;
+ {
+                int d_ = RD_REG(), s_ = RD_REG(), d2_ = RD_REG(), s2_ = RD_REG();
+                if (d_ != s_)
+                    SET_REG_B(d_, regs[s_]);
+                if (d2_ != s2_)
+                    SET_REG_B(d2_, regs[s2_]);
+                REGVM_NEXT();
+ }
+ exception:
+    rf->ret = JS_EXCEPTION;
+    return NULL;
+}
+
 static const regvm_handler regvm_step_table[ROP_COUNT] = {
     [ROP_invalid] = regvm_s_default,
     [ROP_load_const] = regvm_s_ROP_load_const,
@@ -6649,6 +6752,10 @@ static const regvm_handler regvm_step_table[ROP_COUNT] = {
     [ROP_new_object] = regvm_s_ROP_new_object,
     [ROP_object_template] = regvm_s_ROP_object_template,
     [ROP_move] = regvm_s_ROP_move,
+    [ROP_imm_imm] = regvm_s_ROP_imm_imm,
+    [ROP_reg_imm] = regvm_s_ROP_reg_imm,
+    [ROP_shift_bit] = regvm_s_ROP_shift_bit,
+    [ROP_move2] = regvm_s_ROP_move2,
     [ROP_get_local] = regvm_s_ROP_get_local,
     [ROP_put_local] = regvm_s_ROP_put_local,
     [ROP_get_arg] = regvm_s_ROP_get_arg,
@@ -6903,6 +7010,10 @@ static const uint8_t regvm_step_covered[ROP_COUNT] = {
     [ROP_new_object] = 1,
     [ROP_object_template] = 1,
     [ROP_move] = 1,
+    [ROP_imm_imm] = 1,
+    [ROP_reg_imm] = 1,
+    [ROP_shift_bit] = 1,
+    [ROP_move2] = 1,
     [ROP_get_local] = 1,
     [ROP_put_local] = 1,
     [ROP_get_arg] = 1,
