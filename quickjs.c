@@ -9800,7 +9800,7 @@ static JSValue js_linearize_string_rope(JSContext *ctx, JSValueConst rope)
 }
 
 /* flat string concatenation - used by rope when concatenating short strings */
-static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2);
+static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2, JSString **pmade);
 
 #define JS_STRPAD_BYTES 16
 
@@ -9865,8 +9865,10 @@ static JSValue JS_ConcatString1(JSContext *ctx, JSString *p1, JSString *p2)
     return JS_MKPTR(JS_TAG_STRING, p);
 }
 
-/* flat string concatenation - op1 and op2 must be JS_TAG_STRING */
-static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2)
+/* flat string concatenation - op1 and op2 must be JS_TAG_STRING. A string is extended in place only when nothing else names it. Under
+   deferred reference counts a register names a string without a count, and code that ran while an operand was turned into a string can have
+   cleared the parked mark, so there it must also be *pmade, the string an earlier step of the same operation made (see JS_ConcatStringTo). */
+static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2, JSString **pmade)
 {
     JSValue ret;
     JSString *p1, *p2;
@@ -9878,7 +9880,7 @@ static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2)
     if (p2->len == 0) {
         goto ret_op1;
     }
-    if (JS_DRC_UNIQUELY_OWNED(p1) && p1->is_wide_char == p2->is_wide_char
+    if (JS_DRC_UNIQUELY_OWNED(p1) && (!QJS_DRC || (pmade && p1 == *pmade)) && p1->is_wide_char == p2->is_wide_char
     &&  js_malloc_usable_size(ctx, p1) >= sizeof(*p1) + ((p1->len + p2->len) << p2->is_wide_char) + 1 - p1->is_wide_char) {
         /* Concatenate in place in available space at the end of p1 */
         if (p1->atom_type == 0)
@@ -9896,14 +9898,19 @@ static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2)
         return op1;
     }
     ret = JS_ConcatString1(ctx, p1, p2);
+    if (pmade)
+        *pmade = JS_IsException(ret) ? NULL : JS_VALUE_GET_STRING(ret);
     JS_FreeValue(ctx, op1);
     JS_FreeValue(ctx, op2);
     return ret;
 }
 
 /* op1 and op2 are converted to strings. For convenience, op1 or op2 =
-   JS_EXCEPTION are accepted and return JS_EXCEPTION.  */
-static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
+   JS_EXCEPTION are accepted and return JS_EXCEPTION. An operation of several
+   steps passes the same `pmade` to each, NULL in it at first and no other
+   holder of the results in between: a string that one step made can then be
+   extended by the next. */
+static JSValue JS_ConcatStringTo(JSContext *ctx, JSValue op1, JSValue op2, JSString **pmade)
 {
     JSString *p1, *p2;
 
@@ -9933,7 +9940,7 @@ static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
             if (JS_VALUE_GET_TAG(op1) == JS_TAG_STRING) {
                 p1 = JS_VALUE_GET_STRING(op1);
                 if (p1->len <= JS_STRING_ROPE_SHORT2_LEN) {
-                    return JS_ConcatString2(ctx, op1, op2);
+                    return JS_ConcatString2(ctx, op1, op2, pmade);
                 } else {
                     return js_new_string_rope(ctx, op1, op2);
                 }
@@ -9943,7 +9950,7 @@ static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
                 if (JS_VALUE_GET_TAG(r1->right) == JS_TAG_STRING &&
                     JS_VALUE_GET_STRING(r1->right)->len <= JS_STRING_ROPE_SHORT_LEN) {
                     JSValue val, ret;
-                    val = JS_ConcatString2(ctx, js_dup(r1->right), op2);
+                    val = JS_ConcatString2(ctx, js_dup(r1->right), op2, NULL);
                     if (JS_IsException(val)) {
                         JS_FreeValue(ctx, op1);
                         return JS_EXCEPTION;
@@ -9965,7 +9972,7 @@ static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
         if (JS_VALUE_GET_TAG(r2->left) == JS_TAG_STRING &&
             JS_VALUE_GET_STRING(r2->left)->len <= JS_STRING_ROPE_SHORT_LEN) {
             JSValue val, ret;
-            val = JS_ConcatString2(ctx, op1, js_dup(r2->left));
+            val = JS_ConcatString2(ctx, op1, js_dup(r2->left), NULL);
             if (JS_IsException(val)) {
                 JS_FreeValue(ctx, op2);
                 return JS_EXCEPTION;
@@ -9976,6 +9983,11 @@ static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
         }
     }
     return js_new_string_rope(ctx, op1, op2);
+}
+
+static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
+{
+    return JS_ConcatStringTo(ctx, op1, op2, NULL);
 }
 
 /* Shape support */
@@ -113878,7 +113890,7 @@ static JSValue js_string_concat(JSContext *ctx, JSValueConst this_val,
                                 int argc, JSValueConst *argv)
 {
     int i, is_wide_char;
-    JSString *p, *q;
+    JSString *p, *q, *made = NULL;
     int64_t len;
     uint32_t n;
     JSValue r;
@@ -113923,7 +113935,7 @@ slow_path:
     for (i = 0; i < argc; i++) {
         if (JS_IsException(r))
             break;
-        r = JS_ConcatString(ctx, r, js_dup(argv[i]));
+        r = JS_ConcatStringTo(ctx, r, js_dup(argv[i]), &made);
     }
     return r;
 }
