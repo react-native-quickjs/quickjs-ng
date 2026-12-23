@@ -2177,6 +2177,9 @@ typedef struct JSFunctionBytecode {
        See js_materialize_function_body. */
     uint8_t is_lazy : 1;
     uint8_t lazy_has_debug : 1; /* the deferred region carries debug info */
+#if QJS_REGVM
+    uint8_t pack_scopes : 1; /* the packed body carries scope links and every variable's name */
+#endif
     /* A materialization attempt failed (allocation failure, or a blob that
        passed the checksum but does not decode). The body is now partially
        filled and cannot be re-parsed, so every later call has to fail rather
@@ -2278,6 +2281,7 @@ typedef struct JSFunctionBytecode {
     uint32_t lazy_off;
     uint32_t lazy_len;
 #if QJS_REGVM
+    uint32_t lazy_atom; /* the number of the first atom a packed body introduces */
     /* Register bytecode for this function: a self pointer into the function's
        allocation, or NULL when the register backend could not lower it. */
     int regvm_len;
@@ -2608,6 +2612,9 @@ typedef struct JSLazySource {
     uint32_t *atom_offset; /* NULL when atoms were interned eagerly */
     uint32_t idx_to_atom_count;
     uint32_t first_atom;
+#if QJS_REGVM
+    struct BCPack *pack; /* the code tables of a packed file, or NULL */
+#endif
 } JSLazySource;
 
 typedef struct JSFunctionLayout {
@@ -43893,7 +43900,8 @@ static void regvm_set_frame_shape(JSFunctionBytecode *b)
 #endif
 }
 
-static void regvm_set_call_desc(const JSRegRopInfo *ri, JSFunctionBytecode *b)
+/* `light_safe`: what regvm_code_light_safe says about its code and, if it has arguments, that it does not use apply_arguments. */
+static void regvm_set_call_desc2(JSFunctionBytecode *b, bool light_safe)
 {
     b->regvm_call_ready = (b->func_kind == JS_FUNC_NORMAL && b->regvm_compiled
                            && !b->is_lazy && b->regvm_all_threaded) ? 1 : 0;
@@ -43910,10 +43918,7 @@ static void regvm_set_call_desc(const JSRegRopInfo *ri, JSFunctionBytecode *b)
 #if QJS_DRC
     if (b->regvm_call_ready && b->func_kind == JS_FUNC_NORMAL
         && b->var_ref_count == 0 && !b->args_captured
-        && b->regvm_ctl_count == 0
-        && regvm_code_light_safe(ri, b->regvm_code, b->regvm_len)
-        && !(b->arg_count != 0 &&
-             regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_apply_arguments))) {
+        && b->regvm_ctl_count == 0 && light_safe) {
         b->regvm_light = 1;
         b->regvm_light_fast = (b->regvm_pic != NULL
                                || b->regvm_pic_count == 0);
@@ -43934,6 +43939,18 @@ static void regvm_set_call_desc(const JSRegRopInfo *ri, JSFunctionBytecode *b)
         b->regvm_light_fast = 0;
     }
 #endif
+}
+
+static void regvm_set_call_desc(const JSRegRopInfo *ri, JSFunctionBytecode *b)
+{
+    bool light_safe = false;
+
+#if QJS_REGVM_RECORD && QJS_DRC
+    light_safe = b->regvm_all_threaded && b->func_kind == JS_FUNC_NORMAL && b->var_ref_count == 0 && !b->args_captured
+        && b->regvm_ctl_count == 0 && regvm_code_light_safe(ri, b->regvm_code, b->regvm_len)
+        && !(b->arg_count != 0 && regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_apply_arguments));
+#endif
+    regvm_set_call_desc2(b, light_safe);
 }
 
 /*
@@ -99116,7 +99133,12 @@ typedef enum BCTagEnum {
        BC_TAG_FUNCTION_BYTECODE, rejects the artifact before the body is parsed.
        */
     BC_TAG_REGVM_FUNCTION_BYTECODE,
+    /* the outermost of functions in packed form (quickjs-regvm-pack.inc) */
+    BC_TAG_REGVM_PACKED,
 } BCTagEnum;
+
+/* in the place of the number of atoms: the file is in packed form (quickjs-regvm-pack.inc) */
+#define PK_MARK 0x7fffffffu
 
 typedef struct BCWriterState {
     JSContext *ctx;
@@ -99137,7 +99159,24 @@ typedef struct BCWriterState {
     int sab_tab_size;
     /* list of referenced objects (used if allow_reference = true) */
     JSObjectList object_list;
+#if QJS_REGVM
+    struct PkWriter *pack; /* functions are written in packed form */
+    size_t pack_done;      /* bytes of dbuf that already have their place among the symbols */
+#endif
 } BCWriterState;
+
+#if QJS_REGVM
+typedef struct BCPack BCPack;
+struct BCReaderState;
+static struct PkWriter *pk_writer_new(JSContext *ctx);
+static void pk_writer_free(JSContext *ctx, struct PkWriter *w);
+static int pk_write_root(BCWriterState *s, const JSFunctionBytecode *b);
+static int pk_write_file(BCWriterState *s);
+static int pk_read_header(struct BCReaderState *s);
+static int pk_intern_group(struct BCReaderState *s, uint32_t idx);
+static JSValue pk_read_root(struct BCReaderState *s);
+static void pk_free(JSRuntime *rt, BCPack *k);
+#endif
 
 /* The bytecode header is the version, the checksum and then the payload, in
    both value encodings. What a file stores is tags, payloads and register
@@ -100028,6 +100067,8 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
         return -1;
 
 #if QJS_REGVM
+    if (s->pack)
+        return pk_write_root(s, b);
     /* The VM discriminator: each build reads only its own tag, so a cross-VM
        artifact is rejected before its body is parsed. */
     bc_put_u8(s, BC_TAG_REGVM_FUNCTION_BYTECODE);
@@ -100643,10 +100684,27 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
     js_dbuf_init(ctx, &s->dbuf);
     js_object_list_init(&s->object_list);
 
+#if QJS_REGVM
+    if ((flags & JS_WRITE_OBJ_PACK) && s->allow_bytecode && !s->allow_source && !s->allow_reference && !s->allow_sab) {
+        s->pack = pk_writer_new(ctx);
+        if (!s->pack)
+            goto fail;
+    }
+#endif
     if (JS_WriteObjectRec(s, obj))
         goto fail;
+#if QJS_REGVM
+    /* an object without any function has nothing to pack */
+    if (s->pack && s->pack_done) {
+        if (pk_write_file(s))
+            goto fail;
+    } else
+#endif
     if (JS_WriteObjectAtoms(s))
         goto fail;
+#if QJS_REGVM
+    pk_writer_free(ctx, s->pack);
+#endif
     js_object_list_end(ctx, &s->object_list);
     js_free(ctx, s->atom_to_idx);
     js_free(ctx, s->idx_to_atom);
@@ -100664,6 +100722,9 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
     put_u32(&d->buf[BC_HDR_SIZE - 4], h);
     return d->buf;
  fail:
+#if QJS_REGVM
+    pk_writer_free(ctx, s->pack);
+#endif
     js_object_list_end(ctx, &s->object_list);
     js_free(ctx, s->atom_to_idx);
     js_free(ctx, s->idx_to_atom);
@@ -100682,7 +100743,8 @@ uint8_t *JS_WriteObject(JSContext *ctx, size_t *psize, JSValueConst obj,
     return JS_WriteObject2(ctx, psize, obj, flags, NULL);
 }
 
-typedef struct BCReaderState {
+typedef struct BCReaderState BCReaderState;
+struct BCReaderState {
     JSContext *ctx;
     const uint8_t *buf_start, *ptr, *buf_end;
     uint32_t first_atom;
@@ -100716,9 +100778,21 @@ typedef struct BCReaderState {
     uint8_t *wire_is_start;
     int *wire_targets;
     int wire_scratch_len;
+    /* A packed file: its tables, its bounds, and what the next function's head is relative to: the number of the next new atom, and the
+       position and file of the function before it. */
+    BCPack *pack;
+    const uint8_t *file_start, *file_end;
+    uint32_t pack_next;
+    int pack_line, pack_col;
+    bool pack_positions;
+    bool pack_light; /* the function read last has only instructions a light frame can run */
+    /* scratch of pk_read_code */
+    uint8_t *pack_buf, *pack_line_buf;
+    int pack_len, pack_line_size;
+    JSAtom pack_file;
 #endif
 
-} BCReaderState;
+};
 
 #ifdef ENABLE_DUMPS // JS_DUMP_READ_OBJECT
 static void JS_PRINTF_FORMAT_ATTR(2, 3) bc_read_trace(BCReaderState *s, JS_PRINTF_FORMAT const char *fmt, ...) {
@@ -101096,6 +101170,12 @@ static int bc_idx_to_atom(BCReaderState *s, JSAtom *patom, uint32_t idx)
                 return -1;
             }
         }
+#if QJS_REGVM
+        if (s->pack && s->idx_to_atom[idx] == JS_ATOM_NULL && pk_intern_group(s, idx)) {
+            *patom = JS_ATOM_NULL;
+            return -1;
+        }
+#endif
         atom = JS_DupAtom(s->ctx, s->idx_to_atom[idx]);
     }
     *patom = atom;
@@ -103246,6 +103326,18 @@ static JSValue JS_ReadObjectRec(BCReaderState *s)
         return JS_ThrowSyntaxError(ctx,
             "register bytecode cannot be loaded by a stack-VM build");
 #endif
+    case BC_TAG_REGVM_PACKED:
+#if QJS_REGVM
+        if (!s->allow_bytecode)
+            goto no_allow_bytecode;
+        if (!s->pack)
+            goto invalid_tag;
+        obj = pk_read_root(s);
+        break;
+#else
+        return JS_ThrowSyntaxError(ctx,
+            "register bytecode cannot be loaded by a stack-VM build");
+#endif
     case BC_TAG_MODULE:
         if (!s->allow_bytecode) {
         no_allow_bytecode:
@@ -103357,6 +103449,18 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
     }
     if (bc_get_leb128(s, &s->idx_to_atom_count))
         return -1;
+    if (s->idx_to_atom_count == PK_MARK) {
+#if QJS_REGVM
+        if (!s->allow_bytecode) {
+            JS_ThrowSyntaxError(s->ctx, "no bytecode allowed");
+            return -1;
+        }
+        return pk_read_header(s);
+#else
+        JS_ThrowSyntaxError(s->ctx, "register bytecode cannot be loaded by a stack-VM build");
+        return -1;
+#endif
+    }
     if (s->idx_to_atom_count > 1000*1000) {
         JS_ThrowInternalError(s->ctx, "unreasonable atom count: %u",
                               s->idx_to_atom_count);
@@ -103459,6 +103563,9 @@ static void js_lazy_source_free(JSRuntime *rt, JSLazySource *src)
         js_free_rt(rt, src->idx_to_atom);
     }
     js_free_rt(rt, src->atom_offset);
+#if QJS_REGVM
+    pk_free(rt, src->pack);
+#endif
     if (!src->borrow_buf)
         js_free_rt(rt, (uint8_t *)src->buf);
     js_free_rt(rt, src);
@@ -103478,8 +103585,15 @@ static void bc_reader_free(BCReaderState *s)
 #if QJS_REGVM
     js_free(s->ctx, s->wire_is_start);
     js_free(s->ctx, s->wire_targets);
+    pk_free(s->ctx->rt, s->pack);
+    js_free(s->ctx, s->pack_buf);
+    js_free(s->ctx, s->pack_line_buf);
 #endif
 }
+
+#if QJS_REGVM
+#include "quickjs-regvm-pack.inc"
+#endif
 
 /* Deserializes a function body that was skipped at read time.
  *
@@ -103539,17 +103653,32 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
     /* Keep nested functions lazy. Materializing a module factory should not
        drag in every function it happens to close over. */
     s->lazy_src = src;
+#if QJS_REGVM
+    s->pack = src->pack;
+    s->file_start = s->buf_start;
+    s->file_end = s->buf_end;
+#endif
 
     /* Clear the flag first: JS_ReadFunctionBody can run arbitrary allocation
        and hence GC, and a half-filled function must not look lazy again. */
     b->is_lazy = false;
 
+#if QJS_REGVM
+    if (s->pack)
+        s->pack_positions = b->lazy_has_debug;
+    if (s->pack)
+        ret = pk_read_body(s, b, b->lazy_len);
+    else
+#endif
     ret = JS_ReadFunctionBodyBounded(s, b, b->lazy_len, b->local_count,
                                      layout.byte_code_offset,
                                      b->lazy_has_debug);
 
     s->idx_to_atom = NULL;
     s->atom_offset = NULL;
+#if QJS_REGVM
+    s->pack = NULL;
+#endif
     bc_reader_free(s);
 
     if (ret == 0) {
@@ -103561,7 +103690,10 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
             b->regvm_all_threaded =
                 regvm_code_all_threaded(ctx->rt->regvm_rop_info, b->regvm_code, b->regvm_len);
 #endif
-        regvm_set_call_desc(ctx->rt->regvm_rop_info, b);
+        if (src->pack)
+            regvm_set_call_desc2(b, s->pack_light);
+        else
+            regvm_set_call_desc(ctx->rt->regvm_rop_info, b);
 #endif
 #if QJS_AOT && !QJS_REGVM_RECORD
         js_aot_bind(b);
@@ -103600,6 +103732,10 @@ JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
     s->buf_start = buf;
     s->buf_end = buf + buf_len;
     s->ptr = buf;
+#if QJS_REGVM
+    s->file_start = s->buf_start;
+    s->file_end = s->buf_end;
+#endif
     s->allow_bytecode = ((flags & JS_READ_OBJ_BYTECODE) != 0);
     s->allow_sab = ((flags & JS_READ_OBJ_SAB) != 0);
     s->allow_reference = ((flags & JS_READ_OBJ_REFERENCE) != 0);
@@ -103671,6 +103807,9 @@ JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
         src->idx_to_atom = s->idx_to_atom;
         src->idx_to_atom_count = s->idx_to_atom_count;
         src->atom_offset = s->atom_offset;
+#if QJS_REGVM
+        src->pack = s->pack;
+#endif
         s->lazy_src = src;
     }
 
@@ -103680,6 +103819,9 @@ JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
         /* Detach before teardown: these now belong to the source. */
         s->idx_to_atom = NULL;
         s->atom_offset = NULL;
+#if QJS_REGVM
+        s->pack = NULL;
+#endif
         /* Drop the reader's own reference; the lazy functions hold theirs. If
            nothing deferred, this frees the source immediately. */
         js_lazy_source_free(ctx->rt, s->lazy_src);

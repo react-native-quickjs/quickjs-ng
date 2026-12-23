@@ -1689,6 +1689,9 @@ typedef struct JSSABTab {
 #define JS_WRITE_OBJ_REFERENCE (1 << 3) /* allow object references to encode arbitrary object graph */
 #define JS_WRITE_OBJ_STRIP_SOURCE  (1 << 4) /* do not write source code information */
 #define JS_WRITE_OBJ_STRIP_DEBUG   (1 << 5) /* do not write debug information */
+/* Write register bytecode in its packed form, about a third of the plain one's size. Has an effect only for a register-VM build, together with
+   JS_WRITE_OBJ_BYTECODE and JS_WRITE_OBJ_STRIP_SOURCE and without references and SharedArrayBuffers. JS_ReadObject reads both forms. */
+#define JS_WRITE_OBJ_PACK          (1 << 6)
 JS_EXTERN uint8_t *JS_WriteObject(JSContext *ctx, size_t *psize, JSValueConst obj, int flags);
 JS_EXTERN uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
                                    int flags, JSSABTab *psab_tab);
