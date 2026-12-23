@@ -106457,6 +106457,61 @@ static JSValue js_array_toString(JSContext *ctx, JSValueConst this_val,
     return ret;
 }
 
+/* The join of a dense array that holds only strings: no element read or conversion runs user code, so the result is allocated once at its final
+   size. 'sep' is the separator, NULL for the one 8-bit character 'c'. JS_UNDEFINED when the array is another kind, or the result is empty or
+   too long: nothing was done. */
+static JSValue js_array_join_strings(JSContext *ctx, JSObject *ap, int64_t n, JSString *sep, int c)
+{
+    JSString *str, *p;
+    const JSValue *tab;
+    int64_t i, len;
+    int wide, k, pos;
+
+    if (ap->class_id != JS_CLASS_ARRAY || !ap->fast_array || n <= 0 || ap->u.array.count != n)
+        return JS_UNDEFINED;
+#if QJS_PACKED_ARRAYS
+    if (!JS_ARR_GENERIC(ap))
+        return JS_UNDEFINED;
+#endif
+    tab = JS_ARR_VALS(ap);
+    wide = n > 1 && sep && sep->is_wide_char;
+    len = (n - 1) * (sep ? (int64_t)sep->len : 1);
+    for (i = 0; i < n; i++) {
+        if (JS_VALUE_GET_TAG(tab[i]) != JS_TAG_STRING)
+            return JS_UNDEFINED;
+        p = JS_VALUE_GET_STRING(tab[i]);
+        len += p->len;
+        wide |= p->is_wide_char;
+    }
+    if (len <= 0 || len > JS_STRING_LEN_MAX)
+        return JS_UNDEFINED;
+    str = js_alloc_string(ctx, len, wide);
+    if (!str)
+        return JS_EXCEPTION;
+    pos = 0;
+    for (i = 0; i < 2 * n - 1; i++) {
+        p = i & 1 ? sep : JS_VALUE_GET_STRING(tab[i >> 1]);
+        if (!p) {
+            if (wide)
+                str16(str)[pos++] = c;
+            else
+                str8(str)[pos++] = c;
+            continue;
+        }
+        if (!wide)
+            memcpy(str8(str) + pos, str8(p), p->len);
+        else if (p->is_wide_char)
+            memcpy(str16(str) + pos, str16(p), (size_t)p->len * 2);
+        else
+            for (k = 0; k < (int)p->len; k++)
+                str16(str)[pos + k] = str8(p)[k];
+        pos += p->len;
+    }
+    if (!wide)
+        str8(str)[pos] = '\0';
+    return JS_MKPTR(JS_TAG_STRING, str);
+}
+
 static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv, int toLocaleString)
 {
@@ -106480,6 +106535,14 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
             c = str8(p)[0];
         else
             c = -1;
+    }
+    if (!toLocaleString && JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT) {
+        el = js_array_join_strings(ctx, JS_VALUE_GET_OBJ(obj), n, c >= 0 ? NULL : p, c);
+        if (!JS_IsUndefined(el)) {
+            JS_FreeValue(ctx, sep);
+            JS_FreeValue(ctx, obj);
+            return el;
+        }
     }
     string_buffer_init(ctx, b, 0);
 
