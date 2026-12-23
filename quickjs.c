@@ -54520,6 +54520,111 @@ static JSValue js_aot_run_coroutine(JSContext *ctx, JSAsyncFunctionState *s,
 }
 #endif
 
+#if QJS_REGVM && QJS_REGVM_THREAD && QJS_DRC && !QJS_REGVM_STEPCHECK && !QJS_AOT_PROFILE
+#define REGVM_FAST_RESUME 1
+/* Resume a generator parked at a `yield`, or before its first instruction, in the threaded chain without the interpreter's own entry, and park or finish it again when the
+   chain comes back at a `yield` or a return: what js_regvm_execute does at these instructions. At any other instruction, or a throw, the
+   frame goes on there. The frame links are already made. */
+static JSValue js_regvm_run_generator(JSContext *caller_ctx, JSAsyncFunctionState *s, JSStackFrame *sf, JSFunctionBytecode *b, uint8_t *ip)
+{
+    JSContext *ctx = b->realm;
+    JSRuntime *rt = ctx->rt;
+    JSObject *p = JS_VALUE_GET_OBJ(sf->cur_func);
+    JSValue *regs = sf->var_buf + b->var_count;
+    JSValue *hs = regs + regvm_frame_regs(b);     /* the handshake slots: the control depth, the value, the resume kind */
+    JSValue code;
+    JSRegRun run;
+    int throwing = 0;
+
+    if (sf->rv_owns_regs)
+        js_regvm_drc_resume(rt, regs, (uint32_t)(regvm_frame_regs(b) + 1));
+    sf->rv_owns_regs = 0;
+    sf->cur_pc = NULL;
+    run.caller_ctx = caller_ctx;
+    run.b = b;
+    run.pic = b->regvm_pic;
+    run.sf = sf;
+    sf->rv_rec = &run;
+    run.func = p;
+    run.cap_ip = NULL;
+    run.var_refs = p->u.func.var_refs;
+    run.this_obj = s->this_val;
+    run.new_target = JS_UNDEFINED;
+    run.argc = s->argc;
+    run.argv = sf->arg_buf;
+    run.ctl = (JSRegCtl *)(sf->var_refs + b->var_ref_count);
+    run.nctl = JS_VALUE_GET_INT(hs[0]);
+    run.arg_buf = sf->arg_buf;
+    run.var_buf = sf->var_buf;
+    run.ret = JS_UNDEFINED;
+    run.flags = JS_CALL_FLAG_GENERATOR;
+    run.caller = NULL;
+    run.ret_ip = NULL;
+    run.ret_dst = 0;
+    run.fr = regs;
+    run.local_buf = sf->arg_buf;
+    run.local_count = 0;
+    run.arg_owned = 1;
+    run.resume_marker = NULL;
+#if QJS_AOT
+    run.deopt_pc = QJS_AOT_NO_DEOPT;
+#endif
+    /* the value sent in and how it was sent, to the two destinations of the `yield` */
+    if (likely(*ip == ROP_yield)) {
+        JSValue v = hs[1], k = hs[2];
+
+        hs[1] = JS_UNDEFINED;
+        hs[2] = JS_UNDEFINED;
+        *(JSValue *)((uint8_t *)regs + regvm_ld_u16(ip + 3)) = v;
+        REG_ADOPT(rt, v);
+        *(JSValue *)((uint8_t *)regs + regvm_ld_u16(ip + 5)) = k;
+        ip += 7;
+    }
+    if (likely(regvm_is_threaded[*ip]))
+        ip = regvm_t_dispatch(ip, regs, &run, ctx);
+    if (likely(ip != NULL)) {
+        JSValue *src = (JSValue *)((uint8_t *)regs + regvm_ld_u16(ip + 1));
+
+        switch (*ip) {
+        case ROP_yield:
+            hs[1] = *src;
+            *src = JS_UNDEFINED;
+            sf->rv_owns_regs = 1;
+            js_regvm_drc_suspend(rt, regs, (uint32_t)(regvm_frame_regs(b) + REGVM_HS - 1));
+            code = js_int32(FUNC_RET_YIELD);
+            goto parked;
+        case ROP_return:
+            hs[1] = js_dup(*src);
+            *src = JS_UNDEFINED;
+            ip += 3;
+            code = JS_UNDEFINED;
+            goto parked;
+        case ROP_return_undefined:
+            hs[1] = JS_UNDEFINED;
+            ip++;
+            code = JS_UNDEFINED;
+        parked:
+            sf->cur_pc = ip;
+            sf->cur_sp = hs + REGVM_HS - 1;
+            hs[0] = js_int32(run.nctl);
+            rt->regvm_cur = sf->rv_light;
+            rt->current_stack_frame = sf->prev_frame;
+            return code;
+        }
+    } else {
+        /* the position of the throw is in this record, so its trace is taken before the frame moves on */
+        if (needs_backtrace(rt->current_exception))
+            build_backtrace(ctx, rt->current_exception, JS_UNDEFINED, NULL, 0, 0, 0);
+        ip = b->regvm_code;
+        throwing = 1;
+    }
+    hs[0] = js_int32(run.nctl);
+    sf->cur_pc = ip;
+    return js_regvm_execute(caller_ctx, JS_MKPTR(JS_TAG_INT, s), s->this_val, JS_UNDEFINED, s->argc, vc(sf->arg_buf), sf, b, sf->arg_buf,
+                            sf->arg_buf, sf->var_buf, regs, hs + REGVM_HS - 1, ip, JS_CALL_FLAG_GENERATOR | JS_CALL_FLAG_AOT_DEOPT, throwing);
+}
+#endif
+
 #if QJS_REGVM
 /* Resume a parked generator or async frame directly in the register interpreter: the same
    frame hand-over JS_CallInternal does for JS_CALL_FLAG_GENERATOR, without that function's
@@ -54557,6 +54662,15 @@ static JSValue js_regvm_resume_coroutine(JSContext *ctx, JSAsyncFunctionState *s
                    !((ar->disabled[b->aot_index >> 3] >> (b->aot_index & 7)) & 1)))
             return js_aot_run_coroutine(ctx, s, sf, b, sp, pc);
     }
+#endif
+#ifdef REGVM_FAST_RESUME
+    if (likely(pc != NULL && !throw_pending && sp != stack_buf && (*pc == ROP_yield || regvm_is_threaded[*pc]) && b->regvm_compiled &&
+               (b->regvm_pic != NULL || b->regvm_pic_count == 0))
+#if QJS_AOT
+        && b->aot_fn == NULL
+#endif
+        )
+        return js_regvm_run_generator(ctx, s, sf, b, pc);
 #endif
     return js_regvm_execute(ctx, JS_MKPTR(JS_TAG_INT, s), s->this_val, JS_UNDEFINED,
                             s->argc, vc(arg_buf), sf, b, local_buf, arg_buf, var_buf,
