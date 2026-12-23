@@ -22,3 +22,7 @@ check("\n    return null\n    .x;", 3, 12);
 check("let a = 1;\na++;\nlet b = null.x;", 4, 9);
 check("if (null.x) return 1;", 2, 5);
 check("null.x = 1;", 2, 1);
+check("return this.a.b;", 2, 8);
+check("return this.a.b.c;", 2, 8);
+check("let a = 1;\na++;\nlet b = this.a.b;", 4, 9);
+check("if (this.a.b) return 1;", 2, 5);

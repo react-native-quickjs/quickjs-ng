@@ -63284,6 +63284,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
         emit_op(s, OP_null);
         break;
     case TOK_THIS:
+        emit_source_loc(s);
         if (next_token(s))
             return -1;
         emit_op(s, OP_scope_get_var);
