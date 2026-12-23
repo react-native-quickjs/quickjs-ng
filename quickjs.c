@@ -100012,7 +100012,8 @@ static bool js_loop_head(JSContext *ctx, JSRegRun *f, int loop)
     return js_loop_leave(ctx, f, loop);
 }
 
-/* At the start of a program that can be entered at a loop head: whether this call goes on there. If so the variables go to the frame. */
+/* At the start of a program that can be entered at a loop head: whether this call goes on there. If so the variables go to the frame, in place of
+   those that the program has set before this (`this` and the like). */
 static bool js_loop_entry(JSRegRun *f)
 {
     JSFunctionBytecode *b = f->b;
@@ -100022,8 +100023,14 @@ static bool js_loop_entry(JSRegRun *f)
         return false;
     call = ((JSBaselineBlock *)b->late_block)->call;
     if (call->full) {
+        int i;
+
         call->full = false;
-        memcpy(f->var_buf, call->vals, sizeof(call->vals[0]) * b->var_count);
+        for (i = 0; i < b->var_count; i++) {
+            JSValue v = f->var_buf[i];
+            f->var_buf[i] = call->vals[i];
+            JS_FreeValue(b->realm, v);
+        }
     }
     return call->entered;
 }
