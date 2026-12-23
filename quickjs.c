@@ -82327,6 +82327,15 @@ QJS_AOT_STUB int qjs_aot_define_private_hit_c(JSContext *ctx, void *bc, JSValue 
     return qjs_aot_priv_add_c(ctx, bc, JS_VALUE_GET_OBJ(obj), js_symbol_to_atom(ctx, name), val, cache);
 }
 
+/* `o.name = v` in a constructor whose object has no such field yet, own or inherited: the field is defined by the store's own cached
+   transition. 1 when defined; 0 with nothing done otherwise. */
+QJS_AOT_STUB int qjs_aot_define_add_c(JSContext *ctx, JSValue obj, JSAtom atom, JSValue val, void *cache)
+{
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return 0;
+    return qjs_aot_priv_add_c(ctx, NULL, JS_VALUE_GET_OBJ(obj), atom, val, cache);
+}
+
 /* JS_AddBrand once the home object has its brand: the object gets the brand's field. */
 QJS_AOT_STUB int qjs_aot_add_brand_hit(JSContext *ctx, void *bc, JSValue obj, JSValue home_obj)
 {
