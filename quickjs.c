@@ -2238,6 +2238,7 @@ typedef struct JSFunctionBytecode {
     /* some parameter is captured by a closure or the mapped arguments
        object: its var_ref would write into a borrowed argument window */
     uint8_t args_captured : 1;
+    uint8_t is_builtin : 1; /* a function of the engine that is written in JavaScript: its text is that of a native one */
     /* Slack tracking: when this function is used as new.target, the inline
        capacity to reserve for its instances, learned at constructor return (see
        js_learn_instance_cap). 0 = not learned yet. In the padding before
@@ -17547,6 +17548,8 @@ static JSValue js_bytecode_eval(JSContext *ctx, const uint8_t *bytecode,
         JS_FreeValue(ctx, result);
         return JS_EXCEPTION;
     }
+    if (js_class_has_bytecode(JS_VALUE_GET_OBJ(result)->class_id))
+        JS_VALUE_GET_OBJ(result)->u.func.function_bytecode->is_builtin = 1;
     return result;
 }
 
@@ -108242,8 +108245,9 @@ static JSValue js_function_toString(JSContext *ctx, JSValueConst this_val,
             return JS_NewStringLen(ctx, b->source, b->source_len);
         /* The embedded source was stripped at compile time (qjsc
          * --strip-source); only the declaration survives, so say so instead
-         * of pretending this is a native C function. */
-        source_stripped = true;
+         * of pretending this is a native C function. A function of the
+         * engine itself is a native one to the program. */
+        source_stripped = !b->is_builtin;
     }
     {
         JSValue name;
