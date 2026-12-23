@@ -5458,6 +5458,11 @@ __attribute__((constructor)) static void y_cls_init(void) { int b; for (b = 0; b
 static const uint32_t y_chunk_sz = 65536; static uint32_t y_nursery_max = 32, y_nurs_n, y_nurs_cap, y_all_n, y_all_cap;
 /* Set when an append refused for the nursery asked for a collection; cleared by the collection, so one fill asks once. */
 static uint8_t y_acc_trip;
+/* The copying that appends refused for the nursery have done since the last collection, in bytes; making and freeing the copy counts as
+   Y_ACC_CALL more. A collection costs about as much as Y_ACC_MAX of it, so it is asked for only then. */
+#define Y_ACC_CALL 256
+#define Y_ACC_MAX 32768
+static uint32_t y_acc_cost;
 static YChunk **y_nurs, **y_pool, **y_all; static uint32_t y_pool_n, y_pool_cap;
 /* the runtime that owns the nursery, NULL when none does; exported so a compiled unit's inline allocation tests it before taking a cell */
 JSRuntime *qjs_y_rt;
@@ -14012,6 +14017,7 @@ static void y_collect(JSRuntime *rt)
     cells = (uint32_t)y_abytes; y_abytes = 0; y_budget = 0;
     if (y_livecells > y_livepeak) y_livepeak = y_livecells;
     y_acc_trip = 0;
+    y_acc_cost = 0;
     y_nurs_n = 0; for (kb = 0; kb < Y_NCLS; kb++) { qjs_ycls[kb].cur = NULL; qjs_ycls[kb].bump = (uint8_t *)1; qjs_ycls[kb].end = NULL; } y_roots_n = 0; if (y_sites > 0) y_roots_cap = 0;
     y_cnt[1] += cells; y_cnt[2] += ns; y_cnt[3] += cells - ns;
     y_site_eval();
@@ -33685,7 +33691,8 @@ static int regvm_accum_append_u(JSContext *ctx, JSFunctionBytecode *b,
         /* The append that cannot extend the string copies it whole (or, past the rope length, makes a rope): the nursery is collected
            instead, once per fill, at the next poll (a compiled loop polls only every interrupt budget, so the budget is cut to one), and
            the appends after it extend the string in place. */
-        if (p1->len >= 64 && !y_acc_trip) {
+        if (p1->len >= 64 && !y_acc_trip &&
+            (y_acc_cost += min_uint32(p1->len, Y_ACC_MAX) + Y_ACC_CALL) >= Y_ACC_MAX) {
             y_acc_trip = 1;
             qjs_y_trip(ctx);
             ctx->interrupt_counter = 1;
