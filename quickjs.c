@@ -1151,6 +1151,9 @@ struct JSRuntime {
         size_t n, cap, stk_cap;
         size_t garbage; /* members found to be garbage */
     } young;
+#if QJS_REGVM
+    struct JSBaselineCall *baseline_call; /* the innermost call of js_call_baseline */
+#endif
 };
 
 #if QJS_REGVM_RECORD
@@ -1238,6 +1241,11 @@ typedef struct JSRegDebugIter {
 } JSRegDebugIter;
 static void regvm_debug_iter_init(JSRuntime *rt, JSRegDebugIter *it);
 static bool regvm_debug_iter_next(JSRegDebugIter *it, JSRegDebugFrame *out);
+#if QJS_REGVM
+static struct JSFunctionBytecode *regvm_sf_program(JSStackFrame *sf, struct JSFunctionBytecode *b);
+#else
+#define regvm_sf_program(sf, b) (b)
+#endif
 static bool regvm_debug_frame_at_level(JSRuntime *rt, int level,
                                        JSStackFrame *scratch,
                                        JSRegDebugFrame *out);
@@ -3340,6 +3348,8 @@ static void js_lazy_source_free(JSRuntime *rt, JSLazySource *src);
 static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b);
 #if QJS_REGVM
 static bool js_late_waits(const JSFunctionBytecode *b);
+static JSFunctionBytecode *js_late_program(JSRuntime *rt);
+static void js_late_set_frame(JSRuntime *rt, JSStackFrame *sf);
 static size_t js_late_size(const JSFunctionBytecode *b);
 #ifdef QJS_LATE_CHECK
 static bool js_late_counted(const JSFunctionBytecode *b);
@@ -7082,8 +7092,10 @@ int JS_GetFrameInfoAtLevel(JSContext *ctx, int level, JSDebugFrameInfo *info)
     } else {
         /* A register frame has no stack pc: its position is the callee's resume
            address when it called out, otherwise its captured ip. */
-        int rpc = regvm_debug_frame_pc(ctx->rt, sf, b, fr.callee_ret);
+        int rpc;
 
+        b = regvm_sf_program(sf, b);
+        rpc = regvm_debug_frame_pc(ctx->rt, sf, b, fr.callee_ret);
         if (rpc >= 0)
             info->line = find_line_num(ctx, b, regvm_line_key(b, (uint32_t)rpc), &info->col);
     }
@@ -16599,6 +16611,7 @@ typedef struct JSRegBtFrame {
     JSFunctionBytecode *bc; /* a frame found from a return address names its bytecode only, func is then undefined */
     const uint8_t *cur_pc;
     int rpc;
+    JSFunctionBytecode *program; /* what `rpc` is an offset in, if it is not NULL: the frame's program, which can be older than the function's */
     JSStackFrame *sf;
 } JSRegBtFrame;
 
@@ -16637,6 +16650,7 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
             continue;
         if (js_class_has_bytecode(fp->class_id))
             fb = fp->u.func.function_bytecode;
+        bt[nb].program = NULL;
         bt[nb].bc = NULL;
         bt[nb].func = sf->cur_func;
         bt[nb].cur_pc = sf->cur_pc;
@@ -16782,6 +16796,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                 }
             }
             rpc = bt[bi].rpc;
+            if (rpc >= 0 && bt[bi].program)
+                b = bt[bi].program;
 
             if (lazy) {
                 JSErrorStackFrame *lzf = &lazy_frames[i];
@@ -32933,6 +32949,8 @@ static void regvm_pic_fill(JSContext *ctx, JSFunctionBytecode *b,
     /* The site's state before the install below, which can newly kill it. A
        site with no table yet is not dead. */
     pic = *ppic;
+    if (pic && pic != b->regvm_pic)
+        return; /* the read ran a getter, and that a call after which the frame runs another program than the function (js_late_split) */
     site_dead = pic && pic[site].kind == REG_PIC_EMPTY &&
                 pic[site].misses >= REG_PIC_MISS_LIMIT;
 
@@ -33357,6 +33375,8 @@ static void regvm_put_pic_fill(JSContext *ctx, JSFunctionBytecode *b,
     JSShapeProperty *prs;
     JSRegPIC *pic;
 
+    if (*ppic && *ppic != b->regvm_pic)
+        return; /* see regvm_pic_fill */
     if (JS_VALUE_GET_TAG(recv) != JS_TAG_OBJECT)
         return;
     p = JS_VALUE_GET_OBJ(recv);
@@ -35438,6 +35458,7 @@ static int regvm_merge_rat_frames(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *an
         if (ri < nrf && (i >= nb || rf[ri].addr < anc[i])) {
             if (rf_used[ri]) { ri++; continue; }
             tmp[n].bc = rf[ri].bc;
+            tmp[n].program = NULL;
             tmp[n].func = JS_UNDEFINED;
             tmp[n].cur_pc = NULL;
             tmp[n].rpc = rf[ri].pc;
@@ -35489,6 +35510,7 @@ static int regvm_merge_fl_records(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *an
         if (r != NULL && (i >= nb || (uintptr_t)r < anc[i])) {
             if (r->ifunc != NULL) {
                 tmp[n].bc = NULL;
+            tmp[n].program = NULL;
                 tmp[n].func = JS_MKPTR(JS_TAG_OBJECT, r->ifunc);
                 tmp[n].cur_pc = NULL;
                 tmp[n].rpc = (int)r->ipc;
@@ -35498,6 +35520,7 @@ static int regvm_merge_fl_records(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *an
                     break;
             }
             tmp[n].bc = NULL;
+            tmp[n].program = NULL;
             tmp[n].func = JS_MKPTR(JS_TAG_OBJECT, r->func);
             tmp[n].cur_pc = NULL;
             tmp[n].rpc = (int)r->pc;
@@ -35527,6 +35550,7 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
 
     regvm_debug_iter_init(rt, &it);
     while (nb < max && regvm_debug_iter_next(&it, &fr)) {
+        bt[nb].program = NULL;
         if (fr.light != NULL) {
             JSRegRun *lf = fr.light;
 
@@ -35547,10 +35571,11 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
             if (js_is_forwarding_call(sf->cur_func))
                 continue;
             if (js_class_has_bytecode(fp->class_id))
-                fb = fp->u.func.function_bytecode;
+                fb = regvm_sf_program(sf, fp->u.func.function_bytecode);
             bt[nb].bc = NULL;
             bt[nb].func = sf->cur_func;
             bt[nb].cur_pc = sf->cur_pc;
+            bt[nb].program = fb;
             if (fb && fr.callee_ret)
                 bt[nb].rpc = regvm_ret_pc(fb, fr.callee_ret);
             else
@@ -35710,6 +35735,13 @@ static void regvm_sf_materialize(JSRuntime *rt, JSStackFrame *sf)
     sf->cur_gc_obj = NULL;
 }
 #endif /* QJS_REGVM_RECORD */
+
+/* The bytecode with the program that a frame of a function with bytecode `b` runs. */
+static JSFunctionBytecode *regvm_sf_program(JSStackFrame *sf, JSFunctionBytecode *b)
+{
+    /* the others cannot be set aside */
+    return b->is_late && sf->rv_rec ? sf->rv_rec->b : b;
+}
 
 /* The register-bytecode offset a frame is executing, or -1 when it is not a
    live register record or its saved ip is outside this function. A
@@ -45408,6 +45440,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
 #define REGVM_NEXT() do { \
             if (unlikely(regvm_is_threaded[*rpc])) \
                 rpc = regvm_t_dispatch(rpc, regs, &run, ctx); \
+                b = run.b; /* js_late_split can have changed it */ \
             if (unlikely(rpc == NULL)) { \
                 ret_val = run.ret; \
                 if (likely(!JS_IsException(ret_val))) \
@@ -50791,6 +50824,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                          argv, flags);
     }
     b = p->u.func.function_bytecode;
+#if QJS_REGVM
+    if (unlikely(flags & JS_CALL_FLAG_BASELINE))
+        b = js_late_program(rt);
+#endif
 
 #if QJS_AOT && QJS_REGVM && QJS_DRC
     /* A compiled function called from C (a builtin's callback, JS_Call): its unit's native
@@ -50848,6 +50885,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #if QJS_REGVM
         if (flags & JS_CALL_FLAG_BASELINE) {
             flags &= ~JS_CALL_FLAG_BASELINE;
+            js_late_set_frame(rt, sf);
         } else
 #endif
         {
@@ -99191,7 +99229,10 @@ typedef struct JSLateLowered {
 
 /* A call that runs a baseline program. */
 typedef struct JSBaselineCall {
-    struct JSBaselineCall *prev;
+    struct JSBaselineCall *prev;  /* of the same program */
+    struct JSBaselineCall *outer; /* of any */
+    JSFunctionBytecode *b; /* has the program: the function, or what js_late_split made of it */
+    JSStackFrame *sf;      /* NULL before the call has one */
     JSLateLowered *enter; /* the program in which the call goes on */
     JSValue *vals;        /* room for the variables and the arguments; NULL if the call cannot go on in another program */
     int nargs;
@@ -99608,7 +99649,7 @@ static uint32_t js_count_activations(JSRuntime *rt, const JSFunctionBytecode *b)
             return n;
         if (JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT) {
             JSObject *p = JS_VALUE_GET_OBJ(sf->cur_func);
-            n += js_class_has_bytecode(p->class_id) && p->u.func.function_bytecode == b;
+            n += js_class_has_bytecode(p->class_id) && regvm_sf_program(sf, p->u.func.function_bytecode) == b;
         }
         r = regvm_light_head(sf->rv_light);
         sf = sf->prev_frame;
@@ -99862,7 +99903,8 @@ static void js_late_commit(JSContext *ctx, JSFunctionBytecode *b, JSLateLowered 
             b->args_captured = 1;
     if (r->how == JS_LATE_OPTIMIZE || r->how == JS_LATE_REPLACE) {
         b->is_lazy = 0;
-        js_free_late_body(ctx->rt, l);
+        if (l) /* else js_late_split took it */
+            js_free_late_body(ctx->rt, l);
     }
     b->late_block = r->block;
 #if QJS_REGVM_RECORD
@@ -99920,19 +99962,98 @@ static __exception int js_lower_late_function(JSContext *ctx, JSFunctionBytecode
     return 0;
 }
 
-/* Whether the next call of the function runs a baseline program. */
+/* Whether the next call of the function runs a baseline program. One that has a baseline program ran it before. */
 static bool js_late_waits(const JSFunctionBytecode *b)
 {
-    if (!b->is_lazy)
-        return false;
-    if (!js_has_baseline(b))
-        return b->late->baseline_first && !b->lazy_failed;
-    return ((JSBaselineBlock *)b->late_block)->active != 0;
+    return b->is_lazy && !js_has_baseline(b) && b->late->baseline_first && !b->lazy_failed;
 }
+
+/* The caches and the frame's program are read from the frame after every call only where the threaded interpreter runs alone. */
+#define JS_LATE_SPLIT (QJS_REGVM_THREAD && !QJS_REGVM_STEPCHECK)
+
+#if JS_LATE_SPLIT
+/* Gives a function that runs its baseline program an optimized one. The calls that run the old program go on in it: it moves, with all that
+   belongs to it, to a bytecode of its own, which js_call_baseline frees after the last of them. That has references to the constants, for a
+   loop may still leave the program (js_loop_leave), and has the variables in common with the function, which each of the calls holds.
+   If there is no memory nothing changes, and a later call tries again. */
+static void js_late_split(JSContext *ctx, JSFunctionBytecode *b)
+{
+    JSRuntime *rt = ctx->rt;
+    JSBaselineBlock *base = b->late_block;
+    JSBaselineCall *call;
+    JSFunctionBytecode *old;
+    JSLateLowered r;
+    JSValue pending;
+    int i, ret;
+
+    if (js_check_stack_overflow(rt, JS_LATE_STACK))
+        return;
+    pending = JS_GetException(ctx);
+    old = js_malloc(ctx, sizeof(*old));
+    ret = old ? js_late_prepare(ctx, b, JS_LATE_REPLACE, -1, &r) : -1;
+    js_late_restore_exception(ctx, pending);
+    if (ret) {
+        js_free(ctx, old);
+        return;
+    }
+
+    js_fnbc_gc_force_trace(rt, b);
+    *old = *b;
+    JS_REF_COUNT(old) = 1;
+    add_gc_object(rt, &old->header, JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
+    old->realm = JS_DupContext(b->realm);
+    for (i = 0; i < old->cpool_count; i++)
+        js_dup(old->cpool[i]);
+    old->late_no_scan = 1; /* the function's own program is scanned */
+    /* what the function knows of its instances stays with it */
+    old->field_tpl = NULL;
+    old->field_tpl_state = 1;
+    old->ctor_fn_shape = NULL;
+    old->ctor_final_shape = NULL;
+    memset(old->ctor_inst_shape, 0, sizeof(old->ctor_inst_shape));
+    for (call = base->call; call; call = call->prev) {
+        call->b = old;
+        if (call->sf && call->sf->rv_rec)
+            call->sf->rv_rec->b = old;
+    }
+
+    b->regvm_code = NULL;
+    b->regvm_pic = NULL;
+    b->regvm_pic_holder = NULL;
+    b->regvm_fill = NULL;
+    b->regvm_rcc = NULL;
+    b->regvm_src_pc = NULL;
+    b->pc2line_buf = NULL;
+    b->objlit_tab = NULL;
+    b->objlit_count = 0;
+    b->ic_table = NULL;
+    b->args_captured = 0;
+    b->late = NULL;
+    js_late_commit(ctx, b, &r);
+}
+
+static void js_late_free_split(JSRuntime *rt, JSFunctionBytecode *old)
+{
+    JSBaselineBlock *base = old->late_block;
+    int i;
+
+    JS_LATE_ASSERT(JS_REF_COUNT(old) == 1);
+    remove_gc_object(&old->header);
+    js_free_ic_table(rt, old);
+    js_free_regvm_pic(rt, old);
+    js_late_free_program(rt, old);
+    js_free_late_body(rt, base->late);
+    js_free_rt(rt, base);
+    for (i = 0; i < old->cpool_count; i++)
+        JS_FreeValueRT(rt, old->cpool[i]);
+    JS_FreeContext(old->realm);
+    js_free_rt(rt, old);
+}
+#endif
 
 /* A call of a function that is_lazy: gives it the program the call runs. Optimizing a function costs several times what a baseline program does,
    and most functions that are called at all are called once. So the first call of a function without a loop runs a baseline program, and the
-   next one replaces it. An activation computes its position from the program, so the replacement waits for a call that finds none. */
+   next one replaces it, also if the first is still running: a recursion can last as long as the program. */
 static __exception int js_late_call(JSContext *ctx, JSFunctionBytecode *b)
 {
     const JSBaselineBlock *base;
@@ -99941,8 +100062,12 @@ static __exception int js_late_call(JSContext *ctx, JSFunctionBytecode *b)
         return js_lower_late_function(ctx, b, b->late->baseline_first && !b->lazy_failed ? JS_LATE_BASELINE : JS_LATE_OPTIMIZE);
     base = b->late_block;
     JS_LATE_ASSERT(base->active == js_count_activations(ctx->rt, b));
-    if (base->active != 0)
+    if (base->active != 0) {
+#if JS_LATE_SPLIT
+        js_late_split(ctx, b);
+#endif
         return 0;
+    }
     return js_lower_late_function(ctx, b, JS_LATE_REPLACE);
 }
 
@@ -100036,12 +100161,25 @@ static bool js_loop_entry(JSRegRun *f)
 }
 #endif
 
+/* The program that js_call_baseline runs, and the frame that it runs in. */
+static JSFunctionBytecode *js_late_program(JSRuntime *rt)
+{
+    return rt->baseline_call->b;
+}
+
+static void js_late_set_frame(JSRuntime *rt, JSStackFrame *sf)
+{
+    sf->rv_rec = NULL;
+    rt->baseline_call->sf = sf;
+}
+
 /* Runs the baseline program of a function, counted. This is the only way in: the function is not regvm_call_ready, so no register frame is made
    for it by a call instruction, and it is not bound to compiled code. The way out is the return, for exceptions too. It cannot be suspended.
    The stack bounds the count. */
 static no_inline JSValue js_call_baseline(JSContext *caller_ctx, JSValueConst func_obj, JSValueConst this_obj, JSValueConst new_target,
                                           int argc, JSValueConst *argv, int flags)
 {
+    JSRuntime *rt = caller_ctx->rt;
     JSFunctionBytecode *b = JS_VALUE_GET_OBJ(func_obj)->u.func.function_bytecode;
     JSBaselineBlock *base = b->late_block;
     JSBaselineCall call;
@@ -100050,37 +100188,46 @@ static no_inline JSValue js_call_baseline(JSContext *caller_ctx, JSValueConst fu
 
     memset(&call, 0, sizeof(call));
     call.prev = base->call;
+    call.outer = rt->baseline_call;
+    call.b = b;
     if (base->loop_count) {
         size_t size;
 
         call.nargs = max_int(argc, b->arg_count);
         call.limit = base->loop_limit;
         size = sizeof(JSValue) * ((size_t)b->var_count + call.nargs + 1);
-        if (!js_check_stack_overflow(caller_ctx->rt, size))
+        if (!js_check_stack_overflow(rt, size))
             call.vals = alloca(size);
     }
     base->call = &call;
     base->active++;
     JS_LATE_ASSERT(base->active != 0);
+    rt->baseline_call = &call;
     ret = JS_CallInternal(caller_ctx, func_obj, this_obj, new_target, argc, argv, flags | JS_CALL_FLAG_BASELINE);
-    JS_LATE_ASSERT(js_has_baseline(b) && b->late_block == base && base->active != 0 && base->call == &call);
+    call.sf = NULL;
+    JS_LATE_ASSERT(js_has_baseline(call.b) && call.b->late_block == base && base->active != 0 && base->call == &call);
     if (unlikely(call.enter != NULL)) {
         /* the frame is gone: its place takes one that begins at the loop head. It has room, for the check was made deeper in the stack. */
         JS_LATE_ASSERT(JS_IsUndefined(ret) && base->active == 1);
-        js_late_commit(b->realm, b, call.enter);
+        js_late_commit(b->realm, call.b, call.enter);
         js_free(caller_ctx, call.enter);
-        base = b->late_block;
+        base = call.b->late_block;
         call.entered = true;
         ret = JS_CallInternal(caller_ctx, func_obj, this_obj, new_target, call.nargs, vc(call.vals + b->var_count),
                               flags | JS_CALL_FLAG_BASELINE | JS_CALL_FLAG_COPY_ARGV);
-        JS_LATE_ASSERT(b->late_block == base && base->active == 1 && base->call == &call);
+        JS_LATE_ASSERT(call.b->late_block == base && base->active == 1 && base->call == &call);
         /* the variables are still here if the call was interrupted before it began */
         for (i = call.full ? 0 : b->var_count; i < b->var_count + call.nargs; i++)
             JS_FreeValue(caller_ctx, call.vals[i]);
     }
+    rt->baseline_call = call.outer;
     base->call = call.prev;
     base->active--;
-    JS_LATE_ASSERT(base->active == js_count_activations(caller_ctx->rt, b));
+    JS_LATE_ASSERT(base->active == js_count_activations(rt, call.b));
+#if JS_LATE_SPLIT
+    if (call.b != b && base->active == 0)
+        js_late_free_split(rt, call.b);
+#endif
     JS_FreeValue(caller_ctx, held);
     return ret;
 }
@@ -100107,7 +100254,7 @@ static const JSFunctionBytecode *js_begin_write_function(JSContext *ctx, JSFunct
         JSWrittenFunction *w;
         JSValue pending;
 
-        if (!js_late_waits(b) || !js_has_baseline(b)) {
+        if (!js_has_baseline(b) || ((JSBaselineBlock *)b->late_block)->active == 0) {
             if (js_lower_late_function(ctx, b, js_has_baseline(b) ? JS_LATE_REPLACE : JS_LATE_OPTIMIZE))
                 return NULL;
             if (!b->is_lazy)
