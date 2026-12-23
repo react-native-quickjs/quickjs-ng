@@ -20,7 +20,12 @@ static void compare(JSContext *ctx, const char *what, JSFunctionBytecode *ahead,
     JSFunctionBytecode *a, *b;
     int i;
 
-    if (late->is_lazy && js_materialize_function_body(ctx, late)) {
+    /* the first time can give a baseline program, which the second time replaces */
+    for (i = 0; i < 2 && late->is_lazy; i++) {
+        if (js_materialize_function_body(ctx, late))
+            break;
+    }
+    if (late->is_lazy) {
         printf("%s: not lowered\n", what);
         errors++;
         return;
@@ -59,6 +64,78 @@ static void check(JSContext *ctx, const char *src)
     JS_FreeValue(ctx, f);
 }
 
+static JSFunctionBytecode *writes;  /* the function that calls write_caller */
+static JSValue written;             /* what the reader made of it */
+
+/* Writes the function that is running and reads it back. */
+static JSValue write_caller(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    size_t size;
+    uint8_t *buf;
+
+    if (!js_has_baseline(writes)) {
+        printf("the function that is written does not run its baseline program\n");
+        errors++;
+    }
+    buf = JS_WriteObject(ctx, &size, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, writes), JS_WRITE_OBJ_BYTECODE);
+    if (!buf)
+        return JS_EXCEPTION;
+    written = JS_ReadObject(ctx, buf, size, JS_READ_OBJ_BYTECODE);
+    js_free(ctx, buf);
+    return JS_IsException(written) ? JS_EXCEPTION : JS_UNDEFINED;
+}
+
+static void expect(JSContext *ctx, const char *what, JSValue v, const char *want)
+{
+    const char *s;
+
+    if (JS_IsException(v))
+        v = JS_GetException(ctx);
+    s = JS_ToCString(ctx, v);
+    if (!s || strcmp(s, want)) {
+        printf("%s: %s, not %s\n", what, s ? s : "?", want);
+        errors++;
+    }
+    JS_FreeCString(ctx, s);
+    JS_FreeValue(ctx, v);
+}
+
+/* A function that is written while its baseline program runs is an ordinary function where it is read. */
+static void check_written(JSContext *ctx)
+{
+    static const char src[] = "(function (a, w) { let o = { a, b: [a, 2] }; if (w) w(); try { o.c.d } catch (e) { o.e = e.name } return JSON.stringify(o) + ((x) => x + a)(5) })";
+    static const char want[] = "{\"a\":1,\"b\":[1,2],\"e\":\"TypeError\"}6";
+    JSValue f = JS_Eval(ctx, src, sizeof(src) - 1, "x.js", JS_EVAL_TYPE_GLOBAL), g;
+    JSValue args[2] = { JS_NewInt32(ctx, 1), JS_NewCFunction(ctx, write_caller, "w", 0) };
+    JSFunctionBytecode *b;
+    int i;
+
+    writes = JS_VALUE_GET_OBJ(f)->u.func.function_bytecode;
+    written = JS_UNDEFINED;
+    expect(ctx, "first call", JS_Call(ctx, f, JS_UNDEFINED, 2, args), want);
+    if (JS_VALUE_GET_TAG(written) != JS_TAG_FUNCTION_BYTECODE) {
+        printf("nothing was read\n");
+        errors++;
+    } else {
+        b = JS_VALUE_GET_PTR(written);
+        if (b->is_lazy || b->is_late || b->regvm_len != writes->regvm_len) {
+            printf("the function that was read waits, or has another program\n");
+            errors++;
+        }
+        g = js_closure(ctx, written, NULL, NULL);
+        for (i = 0; i < 3; i++)
+            expect(ctx, "written while it ran", JS_Call(ctx, g, JS_UNDEFINED, 1, args), want);
+        JS_FreeValue(ctx, g);
+    }
+    expect(ctx, "second call", JS_Call(ctx, f, JS_UNDEFINED, 1, args), want);
+    if (writes->is_lazy) {
+        printf("the second call did not replace the baseline program\n");
+        errors++;
+    }
+    JS_FreeValue(ctx, args[1]);
+    JS_FreeValue(ctx, f);
+}
+
 int main(void)
 {
     /* The first ones stand in a program without a loop, the last ones in a program with one. */
@@ -81,6 +158,7 @@ int main(void)
     ctx = JS_NewContext(rt);
     for (i = 0; i < countof(src); i++)
         check(ctx, src[i]);
+    check_written(ctx);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
     printf("%d functions compared, %d errors\n", checked, errors);
