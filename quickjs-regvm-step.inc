@@ -2,6 +2,8 @@
  * Included by quickjs.c after js_regvm_execute; the RD_* and SET_REG_* macros
  * are still defined at that point. */
 
+#undef  REGVM_RUN
+#define REGVM_RUN rf
 #undef  REGVM_NEXT
 #define REGVM_NEXT() return rpc
 
@@ -464,7 +466,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_binary(uint8_t *ip, JSValue *fr, JSRegRun *
 #endif
                 if (!regvm_num_fast(sub, regs[a], regs[c], &out)) {
                     REGVM_CAPTURE_IP_MONO(i_start);
-                    if (js_regvm_binary(ctx, sub, regs[a], regs[c], &out))
+                    if (regvm_binary_in(ctx, rf, sub, regs[a], regs[c], &out))
                         goto exception;
                 }
                 SET_REG_P(d, out);
@@ -501,13 +503,13 @@ static uint8_t *REGVM_CC regvm_s_ROP_binary_cpool(uint8_t *ip, JSValue *fr, JSRe
                     if (!regvm_num_fast(sub, regs[a], b->cpool[idx], &out)) {
                         REGVM_CAPTURE_IP_MONO(i_start);
                         if (sub == REG_BIN_ADD) {
-                            int _ar = regvm_accum_append(ctx, b, regs, rf->arg_buf,
+                            int _ar = regvm_accum_append(ctx, rf, b, regs, rf->arg_buf,
                                                          rf->argc, d, a,
                                                          b->cpool[idx]);
                             if (_ar > 0) REGVM_NEXT();
                             if (_ar < 0) goto exception;
                         }
-                        if (js_regvm_binary(ctx, sub, regs[a], b->cpool[idx],
+                        if (regvm_binary_in(ctx, rf, sub, regs[a], b->cpool[idx],
                                             &out))
                             goto exception;
                     }
@@ -517,7 +519,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_binary_cpool(uint8_t *ip, JSValue *fr, JSRe
                         goto exception;
                     REGVM_CAPTURE_IP_MONO(i_start);
                     if (sub == REG_BIN_ADD) {
-                        int _ar = regvm_accum_append(ctx, b, regs, rf->arg_buf,
+                        int _ar = regvm_accum_append(ctx, rf, b, regs, rf->arg_buf,
                                                      rf->argc, d, a, cst);
                         if (_ar > 0) {
                             JS_FreeValue(ctx, cst);
@@ -529,7 +531,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_binary_cpool(uint8_t *ip, JSValue *fr, JSRe
                         }
                     }
                     if (!regvm_num_fast(sub, regs[a], cst, &out) &&
-                        js_regvm_binary(ctx, sub, regs[a], cst, &out)) {
+                        regvm_binary_in(ctx, rf, sub, regs[a], cst, &out)) {
                         JS_FreeValue(ctx, cst);
                         goto exception;
                     }
@@ -635,7 +637,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_binary_loc_loc(uint8_t *ip, JSValue *fr, JS
                 JSValue out;
                 if (!regvm_num_fast(sub, rf->var_buf[ls], rf->var_buf[rs], &out)) {
                     REGVM_CAPTURE_IP_MONO(i_start);
-                    if (js_regvm_binary(ctx, sub, rf->var_buf[ls], rf->var_buf[rs], &out))
+                    if (regvm_binary_in(ctx, rf, sub, rf->var_buf[ls], rf->var_buf[rs], &out))
                         goto exception;
                 }
                 SET_REG_P(d, out);
@@ -667,7 +669,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_binary_loc_reg(uint8_t *ip, JSValue *fr, JS
                 JSValue out;
                 if (!regvm_num_fast(sub, rf->var_buf[ls], regs[rc], &out)) {
                     REGVM_CAPTURE_IP_MONO(i_start);
-                    if (js_regvm_binary(ctx, sub, rf->var_buf[ls], regs[rc], &out))
+                    if (regvm_binary_in(ctx, rf, sub, rf->var_buf[ls], regs[rc], &out))
                         goto exception;
                 }
                 SET_REG_P(d, out);
@@ -699,7 +701,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_binary_reg_loc(uint8_t *ip, JSValue *fr, JS
                 JSValue out;
                 if (!regvm_num_fast(sub, regs[rc], rf->var_buf[rs], &out)) {
                     REGVM_CAPTURE_IP_MONO(i_start);
-                    if (js_regvm_binary(ctx, sub, regs[rc], rf->var_buf[rs], &out))
+                    if (regvm_binary_in(ctx, rf, sub, regs[rc], rf->var_buf[rs], &out))
                         goto exception;
                 }
                 SET_REG_P(d, out);

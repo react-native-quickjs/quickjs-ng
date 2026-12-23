@@ -1036,6 +1036,7 @@ struct JSRuntime {
        the whole unit runs interpreted. Everything the unit reads an offset of
        must therefore precede every `#if` in this struct. */
     struct JSRegRun *regvm_cur;
+    uintptr_t accum_last; /* the last number given to an activation (regvm_accum_made) */
     /* The innermost frameless activation record (see JSAotFlRec). */
     struct JSAotFlRec *aot_fl_top;
 
@@ -1799,7 +1800,10 @@ struct JSString {
     uint32_t kind : 2;
     uint32_t atom_type : 2; /* != 0 if atom, JS_ATOM_TYPE_x */
     uint32_t hash_next; /* atom_index for JS_ATOM_TYPE_SYMBOL */
-    JSWeakRefRecord *first_weak_ref;
+    union {
+        JSWeakRefRecord *first_weak_ref; /* of an atom */
+        uintptr_t maker; /* of any other string whose `hash` is 1: the activation that made it (regvm_accum_made) */
+    };
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     struct list_head link; /* string list */
 #endif
@@ -33718,6 +33722,32 @@ static void js_accum_stats_dump(void)
 #define ACC_NOTE() ((void)0)
 #endif
 
+#if QJS_DRC
+static inline void regvm_accum_made(JSContext *ctx, struct JSRegRun *f, JSValue v);
+static inline bool regvm_accum_is_own(struct JSRegRun *f, JSString *p);
+#endif
+
+/* js_regvm_binary for an instruction of the activation `f`. The string an addition of two primitives makes is a new one if it has one count and is
+   neither operand: a string that something else has, such as the cached text of a number, has more. */
+static inline int regvm_binary_in(JSContext *ctx, struct JSRegRun *f, int sub, JSValue a, JSValue b, JSValue *out)
+{
+    int r = js_regvm_binary(ctx, sub, a, b, out);
+#if QJS_DRC
+    if (sub == REG_BIN_ADD && r == 0 && JS_VALUE_GET_TAG(*out) == JS_TAG_STRING && JS_VALUE_GET_TAG(a) != JS_TAG_OBJECT &&
+        JS_VALUE_GET_TAG(b) != JS_TAG_OBJECT) {
+        JSString *p = JS_VALUE_GET_STRING(*out);
+
+        if (p->kind == JS_STRING_KIND_NORMAL && p->atom_type == 0 && JS_REF_COUNT(p) == 1 &&
+            !(JS_VALUE_GET_TAG(a) == JS_TAG_STRING && JS_VALUE_GET_STRING(a) == p) &&
+            !(JS_VALUE_GET_TAG(b) == JS_TAG_STRING && JS_VALUE_GET_STRING(b) == p))
+            regvm_accum_made(ctx, f, *out);
+    }
+#else
+    (void)f;
+#endif
+    return r;
+}
+
 /*
  * The in-place string accumulator: `s += x`, where the add's destination is
  * also its left operand. Appends in place when the register provably holds
@@ -33725,8 +33755,10 @@ static void js_accum_stats_dump(void)
  *
  * Under deferred RC a register-only string has ref_count 0 and is parked,
  * while a slot-owned one has a count; register aliases are invisible either
- * way. So the test is the count plus a scan of the register file and the
- * argument window, the only places a borrowed value can be.
+ * way. So the string must be one this activation made (regvm_accum_made): no
+ * frame above can hold it then, and what is left is the count plus a scan of
+ * the register file and the argument window, the only places of this frame a
+ * borrowed value can be.
  *
  * Returns 1 when appended (fr[a] names the result), 0 for the generic add,
  * -1 with an exception set. The right operand is borrowed. d and a are
@@ -33734,7 +33766,7 @@ static void js_accum_stats_dump(void)
  */
 /* `unique`: the caller has shown that no other register of the frame can hold this string
    (compiled code proves it from the function's data flow), so the register scan is skipped. */
-static int regvm_accum_append_u(JSContext *ctx, JSFunctionBytecode *b,
+static int regvm_accum_append_u(JSContext *ctx, struct JSRegRun *f, JSFunctionBytecode *b,
                                 JSValue *fr, JSValue *arg_buf, int argc,
                                 int d, int a, JSValue op2, int unique, int own1)
 {
@@ -33773,6 +33805,10 @@ static int regvm_accum_append_u(JSContext *ctx, JSFunctionBytecode *b,
     }
     if (p1->kind != JS_STRING_KIND_NORMAL || p1->atom_type != 0) {
         ACC_WHY(p1->atom_type != 0 ? AC_ATOM : AC_KIND);
+        return 0;
+    }
+    if (!regvm_accum_is_own(f, p1)) {
+        ACC_WHY(AC_OWNED);
         return 0;
     }
     /* No counted owner and parked (a register-only value), or, when the caller says the one count is the local slot that takes the result back, that count. */
@@ -33889,6 +33925,7 @@ static int regvm_accum_append_u(JSContext *ctx, JSFunctionBytecode *b,
         }
         np->len = nlen;
         nv = JS_MKPTR(JS_TAG_STRING, np);
+        regvm_accum_made(ctx, f, nv);
         fr[a] = nv;
         /* Adopt the producer's reference: the result is parked like any other
            register value. */
@@ -33896,7 +33933,7 @@ static int regvm_accum_append_u(JSContext *ctx, JSFunctionBytecode *b,
         return 1;
     }
 #else
-    (void)ctx; (void)b; (void)fr; (void)arg_buf; (void)argc;
+    (void)ctx; (void)f; (void)b; (void)fr; (void)arg_buf; (void)argc;
     (void)d; (void)a; (void)op2; (void)unique; (void)own1;
     return 0;
 #endif
@@ -33904,7 +33941,7 @@ static int regvm_accum_append_u(JSContext *ctx, JSFunctionBytecode *b,
 
 /* The common case of regvm_accum_append_u under the same conditions: up to 16 characters, 8-bit on both sides, that fit in the block. 1 when
    appended, 0 when regvm_accum_append_u has to look. */
-static inline __attribute__((always_inline)) int regvm_append_short(JSContext *ctx, JSFunctionBytecode *b, JSValue *fr, JSValue *arg_buf,
+static inline __attribute__((always_inline)) int regvm_append_short(JSContext *ctx, struct JSRegRun *f, JSFunctionBytecode *b, JSValue *fr, JSValue *arg_buf,
                                                                     int argc, int a, JSValue op2, int unique, int own1)
 {
 #if QJS_DRC && QJS_NAN_BOXING64
@@ -33921,7 +33958,7 @@ static inline __attribute__((always_inline)) int regvm_append_short(JSContext *c
     if (l2 - 1 >= 16 || p1->is_wide_char || p2->is_wide_char || p1->atom_type || p1->kind != JS_STRING_KIND_NORMAL ||
         p2->kind != JS_STRING_KIND_NORMAL)
         return 0;
-    if (!(JS_REF_COUNT(p1) == 0 && JS_GC_IN_ZCT(p1)) && !(own1 && JS_REF_COUNT(p1) == 1))
+    if (!regvm_accum_is_own(f, p1) || (!(JS_REF_COUNT(p1) == 0 && JS_GC_IN_ZCT(p1)) && !(own1 && JS_REF_COUNT(p1) == 1)))
         return 0;
     if (__atomic_load_n(&y_rt, __ATOMIC_ACQUIRE) == ctx->rt && y_nurs_n != 0)
         return 0;
@@ -33955,13 +33992,13 @@ static inline __attribute__((always_inline)) int regvm_append_short(JSContext *c
 #endif
 }
 
-static inline int regvm_accum_append(JSContext *ctx, JSFunctionBytecode *b,
+static inline int regvm_accum_append(JSContext *ctx, struct JSRegRun *f, JSFunctionBytecode *b,
                                      JSValue *fr, JSValue *arg_buf, int argc,
                                      int d, int a, JSValue op2)
 {
-    if (d == a && regvm_append_short(ctx, b, fr, arg_buf, argc, a, op2, 0, 0))
+    if (d == a && regvm_append_short(ctx, f, b, fr, arg_buf, argc, a, op2, 0, 0))
         return 1;
-    return regvm_accum_append_u(ctx, b, fr, arg_buf, argc, d, a, op2, 0, 0);
+    return regvm_accum_append_u(ctx, f, b, fr, arg_buf, argc, d, a, op2, 0, 0);
 }
 
 static __exception int js_regvm_unary(JSContext *ctx, int subop, JSValue v,
@@ -34524,6 +34561,11 @@ typedef struct JSRegRun {
        the bytecode or the caller. `top` is the end of a frame in the arena; `caller_fr` is set in light frames only. */
     uint8_t *top;
     JSValue *caller_fr;
+    /* This activation's number, once REGVM_FLAG_ACCUM is set (regvm_accum_made). The light prefix stays a whole number of registers. */
+    union {
+        uintptr_t accum_id;
+        JSValue accum_pad;
+    };
 
     /* ---- record-only tail: no light function may read these ---- */
     JSContext *ctx;
@@ -35455,6 +35497,31 @@ static JSValueConst regvm_cur_func(JSRuntime *rt)
 /* A C-entered light frame whose storage is on the compiled caller's C stack,
    not in the arena: a nested light frame cannot be laid after it. */
 #define REGVM_FLAG_STACK (1 << 13)
+/* The frame has a number in accum_id. Every activation, also a resumed one, starts with its flags written, so without a number. */
+#define REGVM_FLAG_ACCUM (1 << 15)
+
+#if QJS_DRC
+/* The string `v` was just made by an append or a concatenation of the activation `f` and nothing else has it: it takes the activation's number.
+   While the activation runs, the frames above it wait and cannot come to hold the string, so an append in the same activation only has to look
+   for it in its own frame. The number is of the activation, not of the frame, whose place later calls use again. */
+static inline void regvm_accum_made(JSContext *ctx, JSRegRun *f, JSValue v)
+{
+    JSString *p = JS_VALUE_GET_STRING(v);
+
+    if (!(f->flags & REGVM_FLAG_ACCUM)) {
+        f->flags |= REGVM_FLAG_ACCUM;
+        f->accum_id = ++ctx->rt->accum_last;
+    }
+    p->hash = 1;
+    p->maker = f->accum_id;
+}
+
+/* `p` is not an atom. */
+static inline bool regvm_accum_is_own(JSRegRun *f, JSString *p)
+{
+    return p->hash == 1 && (f->flags & REGVM_FLAG_ACCUM) && p->maker == f->accum_id;
+}
+#endif
 
 #if QJS_REGVM_RECORD
 typedef struct JSRegArenaChunk {
@@ -35873,13 +35940,13 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_safepoint_slow(REGVM_
         int _a = T_REG(3); \
         JSValue _o1 = FR(_a), _o2 = FR(T_REG(5)), _out; \
         if ((SUB_) == REG_BIN_ADD) { \
-            int _ar = regvm_accum_append(ctx, f->b, fr, f->arg_buf, f->argc, \
+            int _ar = regvm_accum_append(ctx, f, f->b, fr, f->arg_buf, f->argc, \
                                          (int)(_d / (int)sizeof(JSValue)), \
                                          (int)(_a / (int)sizeof(JSValue)), _o2); \
             if (_ar > 0) T_NEXT(SZ_); \
             if (_ar < 0) T_FAIL(); \
         } \
-        if (js_regvm_binary(ctx, SUB_, _o1, _o2, &_out)) \
+        if (regvm_binary_in(ctx, f, SUB_, _o1, _o2, &_out)) \
             T_FAIL(); \
         T_SET_NEXT_P(_d, _out, SZ_); \
     } while (0)
@@ -35889,7 +35956,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_safepoint_slow(REGVM_
         int _d = T_REG(1); \
         int _sub = T_U8(3); \
         JSValue _o1 = FR(T_REG(4)), _o2 = FR(T_REG(6)), _out; \
-        if (js_regvm_binary(ctx, _sub, _o1, _o2, &_out)) \
+        if (regvm_binary_in(ctx, f, _sub, _o1, _o2, &_out)) \
             T_FAIL(); \
         T_SET_NEXT_P(_d, _out, SZ_); \
     } while (0)
@@ -35899,7 +35966,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_safepoint_slow(REGVM_
         int _d = T_REG(1); \
         int _sub = T_U8(3); \
         JSValue _o1 = f->var_buf[T_REG(4)], _o2 = FR(T_REG(6)), _out; \
-        if (js_regvm_binary(ctx, _sub, _o1, _o2, &_out)) \
+        if (regvm_binary_in(ctx, f, _sub, _o1, _o2, &_out)) \
             T_FAIL(); \
         T_SET_NEXT_P(_d, _out, SZ_); \
     } while (0)
@@ -35909,7 +35976,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_safepoint_slow(REGVM_
         int _d = T_REG(1); \
         int _sub = T_U8(3); \
         JSValue _o1 = FR(T_REG(4)), _o2 = f->var_buf[T_REG(6)], _out; \
-        if (js_regvm_binary(ctx, _sub, _o1, _o2, &_out)) \
+        if (regvm_binary_in(ctx, f, _sub, _o1, _o2, &_out)) \
             T_FAIL(); \
         T_SET_NEXT_P(_d, _out, SZ_); \
     } while (0)
@@ -35919,7 +35986,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_safepoint_slow(REGVM_
         int _d = T_REG(1); \
         int _sub = T_U8(3); \
         JSValue _o1 = f->var_buf[T_REG(4)], _o2 = f->var_buf[T_REG(6)], _out; \
-        if (js_regvm_binary(ctx, _sub, _o1, _o2, &_out)) \
+        if (regvm_binary_in(ctx, f, _sub, _o1, _o2, &_out)) \
             T_FAIL(); \
         T_SET_NEXT_P(_d, _out, SZ_); \
     } while (0)
@@ -35929,7 +35996,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_safepoint_slow(REGVM_
         int _d = T_REG(1); \
         int _sub = T_U8(3); \
         JSValue _o1 = FR(T_REG(4)), _o2 = js_int32(T_I32(6)), _out; \
-        if (js_regvm_binary(ctx, _sub, _o1, _o2, &_out)) \
+        if (regvm_binary_in(ctx, f, _sub, _o1, _o2, &_out)) \
             T_FAIL(); \
         T_SET_NEXT_P(_d, _out, SZ_); \
     } while (0)
@@ -35939,7 +36006,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_safepoint_slow(REGVM_
         int _d = T_REG8(1); \
         int _sub = T_U8(2); \
         JSValue _o1 = FR(T_REG8(3)), _o2 = js_int32(T_OFF8(4)), _out; \
-        if (js_regvm_binary(ctx, _sub, _o1, _o2, &_out)) \
+        if (regvm_binary_in(ctx, f, _sub, _o1, _o2, &_out)) \
             T_FAIL(); \
         T_SET_NEXT_P(_d, _out, SZ_); \
     } while (0)
@@ -40635,14 +40702,14 @@ static uint8_t *REGVM_CC regvm_t_binary_cpool(REGVM_ARGS)
     if (kind == REG_CONST_CPOOL) {
         if (!regvm_num_fast(sub, FR(a), f->b->cpool[idx], &out)) {
             if (sub == REG_BIN_ADD) {
-                int ar = regvm_accum_append(ctx, f->b, fr, f->arg_buf, f->argc,
+                int ar = regvm_accum_append(ctx, f, f->b, fr, f->arg_buf, f->argc,
                                             (int)(d / (int)sizeof(JSValue)),
                                             (int)(a / (int)sizeof(JSValue)),
                                             f->b->cpool[idx]);
                 if (ar > 0) T_NEXT(11);
                 if (ar < 0) T_FAIL();
             }
-            if (js_regvm_binary(ctx, sub, FR(a), f->b->cpool[idx], &out))
+            if (regvm_binary_in(ctx, f, sub, FR(a), f->b->cpool[idx], &out))
                 T_FAIL();
         }
     } else {
@@ -40650,7 +40717,7 @@ static uint8_t *REGVM_CC regvm_t_binary_cpool(REGVM_ARGS)
         if (JS_IsException(cst))
             T_FAIL();
         if (sub == REG_BIN_ADD) {
-            int ar = regvm_accum_append(ctx, f->b, fr, f->arg_buf, f->argc,
+            int ar = regvm_accum_append(ctx, f, f->b, fr, f->arg_buf, f->argc,
                                         (int)(d / (int)sizeof(JSValue)),
                                         (int)(a / (int)sizeof(JSValue)), cst);
             if (ar > 0) {
@@ -40664,7 +40731,7 @@ static uint8_t *REGVM_CC regvm_t_binary_cpool(REGVM_ARGS)
         }
         REGVM_CAPTURE_IP();
         if (!regvm_num_fast(sub, FR(a), cst, &out) &&
-            js_regvm_binary(ctx, sub, FR(a), cst, &out)) {
+            regvm_binary_in(ctx, f, sub, FR(a), cst, &out)) {
             JS_FreeValue(ctx, cst);
             T_FAIL();
         }
@@ -44580,6 +44647,9 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
 #if QJS_REGVM_THREAD
         REGVM_T_CHECK_SIZES();
 #endif
+#else
+        JSRegRun run; /* only the activation's number (regvm_accum_made) */
+        run.flags = 0;
 #endif
 /* Register operands are always two bytes: a register operand is one load and
    the advance is a constant. */
@@ -45070,6 +45140,8 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
 #else
 #define REGVM_CAPTURE_IP_MONO(start_) (sf->regvm_ip = (start_))
 #endif
+/* the frame record: the monolith's own here, the step functions' parameter in quickjs-regvm-step.inc */
+#define REGVM_RUN (&run)
 #define REGVM_BIN_OP(SUB_) do { \
             const uint8_t *i_start = rpc - 1; \
             int d_ = RD_REG(); \
@@ -45079,12 +45151,12 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
             if (!regvm_num_fast(SUB_, regs[a_], regs[c_], &out_)) { \
                 REGVM_CAPTURE_IP_MONO(i_start); \
                 if ((SUB_) == REG_BIN_ADD) { \
-                    int _ar = regvm_accum_append(ctx, b, regs, arg_buf, argc, \
+                    int _ar = regvm_accum_append(ctx, REGVM_RUN, b, regs, arg_buf, argc, \
                                                  d_, a_, regs[c_]); \
                     if (_ar > 0) REGVM_NEXT(); \
                     if (_ar < 0) goto exception; \
                 } \
-                if (js_regvm_binary(ctx, SUB_, regs[a_], regs[c_], &out_)) \
+                if (regvm_binary_in(ctx, REGVM_RUN, SUB_, regs[a_], regs[c_], &out_)) \
                     goto exception; \
             } \
             SET_REG_P(d_, out_); \
@@ -47627,7 +47699,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
 #endif
                 if (!regvm_num_fast(sub, regs[a], regs[c], &out)) {
                     REGVM_CAPTURE_IP_MONO(i_start);
-                    if (js_regvm_binary(ctx, sub, regs[a], regs[c], &out))
+                    if (regvm_binary_in(ctx, REGVM_RUN, sub, regs[a], regs[c], &out))
                         goto exception;
                 }
                 SET_REG_P(d, out);
@@ -47644,7 +47716,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 JSValue out;
                 if (!regvm_num_fast(sub, var_buf[ls], regs[rc], &out)) {
                     REGVM_CAPTURE_IP_MONO(i_start);
-                    if (js_regvm_binary(ctx, sub, var_buf[ls], regs[rc], &out))
+                    if (regvm_binary_in(ctx, REGVM_RUN, sub, var_buf[ls], regs[rc], &out))
                         goto exception;
                 }
                 SET_REG_P(d, out);
@@ -47659,7 +47731,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 JSValue out;
                 if (!regvm_num_fast(sub, regs[rc], var_buf[rs], &out)) {
                     REGVM_CAPTURE_IP_MONO(i_start);
-                    if (js_regvm_binary(ctx, sub, regs[rc], var_buf[rs], &out))
+                    if (regvm_binary_in(ctx, REGVM_RUN, sub, regs[rc], var_buf[rs], &out))
                         goto exception;
                 }
                 SET_REG_P(d, out);
@@ -47674,7 +47746,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 JSValue out;
                 if (!regvm_num_fast(sub, var_buf[ls], var_buf[rs], &out)) {
                     REGVM_CAPTURE_IP_MONO(i_start);
-                    if (js_regvm_binary(ctx, sub, var_buf[ls], var_buf[rs], &out))
+                    if (regvm_binary_in(ctx, REGVM_RUN, sub, var_buf[ls], var_buf[rs], &out))
                         goto exception;
                 }
                 SET_REG_P(d, out);
@@ -47957,13 +48029,13 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                     if (!regvm_num_fast(sub, regs[a], b->cpool[idx], &out)) {
                         REGVM_CAPTURE_IP_MONO(i_start);
                         if (sub == REG_BIN_ADD) {
-                            int _ar = regvm_accum_append(ctx, b, regs, arg_buf,
+                            int _ar = regvm_accum_append(ctx, REGVM_RUN, b, regs, arg_buf,
                                                          argc, d, a,
                                                          b->cpool[idx]);
                             if (_ar > 0) REGVM_NEXT();
                             if (_ar < 0) goto exception;
                         }
-                        if (js_regvm_binary(ctx, sub, regs[a], b->cpool[idx],
+                        if (regvm_binary_in(ctx, REGVM_RUN, sub, regs[a], b->cpool[idx],
                                             &out))
                             goto exception;
                     }
@@ -47973,7 +48045,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                         goto exception;
                     REGVM_CAPTURE_IP_MONO(i_start);
                     if (sub == REG_BIN_ADD) {
-                        int _ar = regvm_accum_append(ctx, b, regs, arg_buf,
+                        int _ar = regvm_accum_append(ctx, REGVM_RUN, b, regs, arg_buf,
                                                      argc, d, a, cst);
                         if (_ar > 0) {
                             JS_FreeValue(ctx, cst);
@@ -47985,7 +48057,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                         }
                     }
                     if (!regvm_num_fast(sub, regs[a], cst, &out) &&
-                        js_regvm_binary(ctx, sub, regs[a], cst, &out)) {
+                        regvm_binary_in(ctx, REGVM_RUN, sub, regs[a], cst, &out)) {
                         JS_FreeValue(ctx, cst);
                         goto exception;
                     }
@@ -84232,7 +84304,7 @@ QJS_AOT_STUB int qjs_aot_binary_cpool(JSContext *ctx, JSRegRun *f, int sub,
         if (sub == REG_BIN_ADD) {
             /* `s += 'x'`: append in place when the register holds the only reference,
                as the interpreter's handler does. */
-            int ar = regvm_accum_append(ctx, f->b, f->fr, f->arg_buf, f->argc,
+            int ar = regvm_accum_append(ctx, f, f->b, f->fr, f->arg_buf, f->argc,
                                         d, ra, cst);
             ACC_NOTE();
             if (ar > 0)
@@ -84240,7 +84312,7 @@ QJS_AOT_STUB int qjs_aot_binary_cpool(JSContext *ctx, JSRegRun *f, int sub,
             if (ar < 0)
                 return -1;
         }
-        if (js_regvm_binary(ctx, sub, a, cst, out))
+        if (regvm_binary_in(ctx, f, sub, a, cst, out))
             return -1;
         return 1;
     }
@@ -84248,7 +84320,7 @@ QJS_AOT_STUB int qjs_aot_binary_cpool(JSContext *ctx, JSRegRun *f, int sub,
     if (JS_IsException(cst))
         return -1;
     if (sub == REG_BIN_ADD) {
-        int ar = regvm_accum_append(ctx, f->b, f->fr, f->arg_buf, f->argc,
+        int ar = regvm_accum_append(ctx, f, f->b, f->fr, f->arg_buf, f->argc,
                                     d, ra, cst);
         ACC_NOTE();
         if (ar > 0) {
@@ -84260,7 +84332,7 @@ QJS_AOT_STUB int qjs_aot_binary_cpool(JSContext *ctx, JSRegRun *f, int sub,
             return -1;
         }
     }
-    if (js_regvm_binary(ctx, sub, a, cst, out) < 0) {
+    if (regvm_binary_in(ctx, f, sub, a, cst, out) < 0) {
         JS_FreeValue(ctx, cst);
         return -1;
     }
@@ -84280,7 +84352,7 @@ QJS_AOT_STUB int qjs_aot_append_const(JSContext *ctx, JSRegRun *f, int kind, uin
     int r;
 
     if (kind == REG_CONST_CPOOL) {
-        r = regvm_accum_append_u(ctx, f->b, f->fr, f->arg_buf, f->argc, ra, ra,
+        r = regvm_accum_append_u(ctx, f, f->b, f->fr, f->arg_buf, f->argc, ra, ra,
                                  f->b->cpool[idx], unique, 0);
         ACC_NOTE();
         return r;
@@ -84288,7 +84360,7 @@ QJS_AOT_STUB int qjs_aot_append_const(JSContext *ctx, JSRegRun *f, int kind, uin
     cst = JS_AtomToValue(ctx, (JSAtom)idx);
     if (JS_IsException(cst))
         return -1;
-    r = regvm_accum_append_u(ctx, f->b, f->fr, f->arg_buf, f->argc, ra, ra, cst, unique, 0);
+    r = regvm_accum_append_u(ctx, f, f->b, f->fr, f->arg_buf, f->argc, ra, ra, cst, unique, 0);
     ACC_NOTE();
     JS_FreeValue(ctx, cst);
     return r;
@@ -84326,12 +84398,12 @@ QJS_AOT_STUB int qjs_aot_binary_rr(JSContext *ctx, JSRegRun *f, int sub, JSValue
     int unique = (sub & 0x200) != 0;   /* the generator has shown that no other register of the frame holds the string */
 
     sub &= 0xff;
-    if (sub == REG_BIN_ADD && d == ra && regvm_append_short(ctx, f->b, f->fr, f->arg_buf, f->argc, ra, b, unique, own1))
+    if (sub == REG_BIN_ADD && d == ra && regvm_append_short(ctx, f, f->b, f->fr, f->arg_buf, f->argc, ra, b, unique, own1))
         return 2;
     if (regvm_num_fast(sub, a, b, out))
         return 1;
     if (sub == REG_BIN_ADD) {
-        int ar = regvm_accum_append_u(ctx, f->b, f->fr, f->arg_buf, f->argc, d, ra, b, unique, own1);
+        int ar = regvm_accum_append_u(ctx, f, f->b, f->fr, f->arg_buf, f->argc, d, ra, b, unique, own1);
 
         ACC_NOTE();
         if (ar > 0)
@@ -84343,10 +84415,14 @@ QJS_AOT_STUB int qjs_aot_binary_rr(JSContext *ctx, JSRegRun *f, int sub, JSValue
         /* The first piece of an accumulator (`s += x` that could not extend in place): the block gets room for the next appends. */
         int cr = js_concat_short_cap(ctx, a, b, out, d == ra && (own1 || unique) ? 24 : 0);
 
+#if QJS_DRC
+        if (cr > 0)
+            regvm_accum_made(ctx, f, *out);
+#endif
         if (cr != 0)
             return cr;
     }
-    return js_regvm_binary(ctx, sub, a, b, out) ? -1 : 1;
+    return regvm_binary_in(ctx, f, sub, a, b, out) ? -1 : 1;
 }
 
 JSValue *qjs_aot_arg_buf(JSRegRun *f)
