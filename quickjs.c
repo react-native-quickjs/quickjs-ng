@@ -60791,7 +60791,7 @@ static void paren_memo_add(JSParseState *s, const uint8_t *ptr, int tok, int bit
     JSParenMemo *e;
 
     if (!s->paren_memo || (s->paren_memo_count + 1) * 2 > s->paren_memo_mask + 1) {
-        uint32_t n = s->paren_memo ? (s->paren_memo_mask + 1) * 2 : 1024, k;
+        uint32_t n = s->paren_memo ? (s->paren_memo_mask + 1) * 4 : 16, k; /* small at first: most sources that eval sees are */
         JSParenMemo *nt = js_mallocz(s->ctx, n * sizeof(*nt)), *old = s->paren_memo;
         uint32_t oldn = s->paren_memo ? s->paren_memo_mask + 1 : 0;
 
