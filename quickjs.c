@@ -2447,6 +2447,7 @@ typedef struct JSFunctionBytecode {
        its PIC table can be allocated while the function is bound, so unbind
        recomputes it from the table it finds. */
     uint8_t aot_call_ready, aot_light;
+    uint8_t aot_direct; /* aot_nfn is set and a call that is no construct may enter it: neither a coroutine nor a class constructor */
     uint8_t aot_state;
     /* A class constructor (it begins with check_ctor or init_ctor): a compiled entry takes no plain call for it, whose construct check needs the
        record frame, and a construct from compiled code does not pass through that entry. */
@@ -37529,6 +37530,50 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_method_aot(REGVM
         T_FAIL();
     T_SET_NEXT_P(d, rv, 10);
 }
+
+/* A call of a function whose native entry a plain call may enter, with every declared argument given: aot_call_light_impl without what
+   such a call does not need. Anything else about it that is not ready takes the general handler. */
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_direct(REGVM_ARGS)
+{
+    JSRuntime *rt = ctx->rt;
+    JSObject *co = JS_VALUE_GET_OBJ(FR(T_REG(3)));
+    JSFunctionBytecode *cb = co->u.func.function_bytecode;
+    int na = T_U8(7);
+    JSValue rv;
+
+    if (unlikely(na < cb->arg_count || (cb->regvm_pic == NULL && cb->regvm_pic_count != 0) || y_formless ||
+                 ctx->interrupt_counter <= 1 || js_check_stack_overflow(rt, 0)))
+        __attribute__((musttail)) return regvm_t_call_aot(REGVM_PASS);
+    REGVM_CAPTURE_IP();
+    ctx->interrupt_counter--;
+    regvm_light_seal(rt, f);
+    rv = ((JSAotNFn)cb->aot_nfn)(ctx, f, co, JS_UNDEFINED, FRP(T_REG(5)), na);
+    if (unlikely(JS_IsException(rv)))
+        T_FAIL();
+    T_SET_NEXT_P(T_REG(1), rv, 8);
+}
+
+/* A method call of a function whose native entry a plain call may enter, with every declared argument given: aot_call_light_impl without what
+   such a call does not need. Anything else about it that is not ready takes the general handler. */
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_method_direct(REGVM_ARGS)
+{
+    JSRuntime *rt = ctx->rt;
+    JSObject *co = JS_VALUE_GET_OBJ(FR(T_REG(3)));
+    JSFunctionBytecode *cb = co->u.func.function_bytecode;
+    int na = T_U8(9);
+    JSValue rv;
+
+    if (unlikely(na < cb->arg_count || (cb->regvm_pic == NULL && cb->regvm_pic_count != 0) || y_formless ||
+                 ctx->interrupt_counter <= 1 || js_check_stack_overflow(rt, 0)))
+        __attribute__((musttail)) return regvm_t_call_method_aot(REGVM_PASS);
+    REGVM_CAPTURE_IP();
+    ctx->interrupt_counter--;
+    regvm_light_seal(rt, f);
+    rv = ((JSAotNFn)cb->aot_nfn)(ctx, f, co, FR(T_REG(5)), FRP(T_REG(7)), na);
+    if (unlikely(JS_IsException(rv)))
+        T_FAIL();
+    T_SET_NEXT_P(T_REG(1), rv, 10);
+}
 #endif
 
 static uint8_t *REGVM_CC regvm_t_call(REGVM_ARGS)
@@ -37554,6 +37599,8 @@ static uint8_t *REGVM_CC regvm_t_call(REGVM_ARGS)
                 __attribute__((musttail)) return regvm_t_dispatch(entry, regs, nf, ctx);
             }
 #if QJS_AOT
+            if (cb->aot_direct)
+                __attribute__((musttail)) return regvm_t_call_direct(REGVM_PASS);
             if (cb->aot_fn != NULL && (cb->aot_light || cb->aot_nfn != NULL))
                 __attribute__((musttail)) return regvm_t_call_aot(REGVM_PASS);
 #endif
@@ -37594,6 +37641,9 @@ static uint8_t *REGVM_CC regvm_t_call_method(REGVM_ARGS)
                 __attribute__((musttail)) return regvm_t_dispatch(entry, regs, nf, ctx);
             }
 #if QJS_AOT
+            if (cb->aot_direct)
+                __attribute__((musttail))
+                    return regvm_t_call_method_direct(REGVM_PASS);
             if (cb->aot_fn != NULL && (cb->aot_light || cb->aot_nfn != NULL))
                 __attribute__((musttail))
                     return regvm_t_call_method_aot(REGVM_PASS);
@@ -79214,6 +79264,7 @@ static void js_aot_unbind_why(JSFunctionBytecode *b, const char *why)
     }
     b->aot_fn = NULL;
     b->aot_nfn = NULL;
+    b->aot_direct = 0;
     b->regvm_call_ready = b->aot_call_ready;
     b->regvm_light = b->aot_light;
     /* No compiled body runs this function any more, so its frames are the
@@ -79410,6 +79461,7 @@ static void js_aot_bind(JSFunctionBytecode *b)
     }
     b->aot_fn = NULL;
     b->aot_nfn = NULL;
+    b->aot_direct = 0;
     b->aot_ident = NULL;
     b->aot_index = UINT32_MAX;
     b->aot_state = 2;           /* known-absent until a match is found */
@@ -79466,6 +79518,7 @@ static void js_aot_bind(JSFunctionBytecode *b)
             b->aot_fn = (void *)qjs_aot_table[mid].fn;
             b->aot_nfn = (void *)qjs_aot_table[mid].nfn;
             b->aot_ctor = js_aot_is_class_ctor(b->realm->rt, b);
+            b->aot_direct = b->aot_nfn != NULL && b->func_kind == JS_FUNC_NORMAL && !b->aot_ctor;
             b->aot_index = mid;
             if (aot_bc_tab == NULL) aot_bc_tab = calloc(qjs_aot_count ? qjs_aot_count : 1, sizeof(*aot_bc_tab));
             if (aot_bc_tab && aot_bc_tab[mid] == NULL) aot_bc_tab[mid] = b;
