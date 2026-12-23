@@ -1,4 +1,4 @@
-/* Runtime-width backtracking VM body, included once from libregexp.c. */
+/* Backtracking VM body, included from libregexp.c once per subject width (LRE_CBUF_TYPE_INIT, which may be a constant). */
 static intptr_t LRE_BT_FUNC(REExecContext *s, uint8_t **capture,
                             const uint8_t *pc, const uint8_t *cptr)
 {
@@ -250,6 +250,18 @@ static intptr_t LRE_BT_FUNC(REExecContext *s, uint8_t **capture,
                     }
                     pc1 = pc;
                     pc = pc + (int)val;
+                }
+                /* a branch whose first character is not here fails without a trace: when it is the first branch the other one is
+                   taken at once, when it is the second no resume point is needed for it */
+                if (cbuf_type == 0) {
+                    if (lre_first_fails8(pc, cptr, cbuf_end)) {
+                        pc = pc1;
+                        if (lre_poll_timeout(s))
+                            return LRE_RET_TIMEOUT;
+                        BREAK;
+                    }
+                    if (lre_first_fails8(pc1, cptr, cbuf_end))
+                        BREAK;
                 }
                 CHECK_STACK_SPACE(3);
                 sp[0].ptr = (uint8_t *)pc1;
@@ -677,4 +689,7 @@ static intptr_t LRE_BT_FUNC(REExecContext *s, uint8_t **capture,
 #undef DEFAULT
 #undef BREAK
 #undef LRE_DUMP_OP
+#undef CHECK_STACK_SPACE
+#undef SAVE_CAPTURE
+#undef SAVE_CAPTURE_CHECK
 }

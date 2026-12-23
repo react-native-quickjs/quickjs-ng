@@ -3628,9 +3628,24 @@ static void stack_release(REExecContext *s)
    the stack, so that the copy can tell its four slots from three. */
 static const char lre_run_frame_mark = 0;
 
+/* Does the code at pc start, after at most one capture mark, with a literal other than the 8-bit character at cptr? */
+static inline __attribute__((always_inline)) bool lre_first_fails8(const uint8_t *pc, const uint8_t *cptr, const uint8_t *end)
+{
+    if (*pc == REOP_save_start)
+        pc += 2;
+    return *pc == REOP_char && (cptr >= end || *cptr != get_u16(pc + 1));
+}
+
 /* return 1 if match, 0 if not match or < 0 if error. */
 #define LRE_BT_FUNC lre_exec_backtrack
 #define LRE_CBUF_TYPE_INIT (s->cbuf_type)
+#include "libregexp-backtrack.c.inc"
+#undef LRE_BT_FUNC
+#undef LRE_CBUF_TYPE_INIT
+
+/* the same for a subject of 8-bit characters, without the width tests */
+#define LRE_BT_FUNC lre_exec_backtrack8
+#define LRE_CBUF_TYPE_INIT 0
 #include "libregexp-backtrack.c.inc"
 #undef LRE_BT_FUNC
 #undef LRE_CBUF_TYPE_INIT
@@ -3679,7 +3694,7 @@ static int lre_exec_internal(const LreAotEntry *aot, uint8_t **capture, const ui
             ret = (int)fn(s, capture, cptr, bytecode_offset);
     }
     if (ret == LRE_RET_AOT_NOENTRY)
-        ret = lre_exec_backtrack(s, capture,
+        ret = (s->cbuf_type == 0 ? lre_exec_backtrack8 : lre_exec_backtrack)(s, capture,
                                  bc_buf + RE_HEADER_LEN + bytecode_offset, cptr);
 
     stack_release(s);
