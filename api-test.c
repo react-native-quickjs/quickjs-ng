@@ -2780,6 +2780,70 @@ static void lazy_function_bodies(void)
 }
 
 /* A module that is read from bytecode has its variables, its imports and its exports, in each form of the file. */
+/* Source is compiled and its functions are called with a memory limit that rises in steps: each call gives the right text or is out of
+   memory, also for the functions that are compiled at their first call. */
+static void lazy_functions_oom(void)
+{
+    static const char head[] =
+        "(function () { 'use strict'; const k = 3; let v = 2;"
+        " class A { #p = 5; f = () => this.#p + k; static s(x) { return { x, k, y: [x, k] }; } }"
+        " function big(a, b = () => a + k, ...rest) { { let a = v; var h = () => a++ + v; } h(); const o = { a, k, m() { return h() + v; } };"
+        " let t = 0; for (let i = 0; i < 3; i++) { let j = i; rest.push(() => i + j + v); } for (const r of rest) t += r(); return o.m() + b() + t; }"
+        " function* gen(n = k) { while (n--) yield (() => n + v)(); }"
+        " const own = function me(d) { return d ? me(d - 1) + v : 0; };"
+        " function many(x) { let r = 0;",
+        block[] = " try { if (x) r += k; } catch (e) { r++; }",
+        tail[] = " return r; }"
+        " return () => [many(1), new A().f(), JSON.stringify(A.s(2)), big(1), [...gen()].join(), own(3)].join('|'); })()";
+    static const char want[] = "300|8|{\"x\":2,\"k\":3,\"y\":[2,3]}|23|4,3,2|6";
+    char source[8192];
+    int complete = 0, failed = 0;
+
+    strcpy(source, head);
+    for (int i = 0; i < 100; i++)
+        strcat(source, block);
+    strcat(source, tail);
+
+    for (int during_call = 0; during_call < 2; during_call++) {
+        for (size_t headroom = 0; headroom < 960 * 1024 && complete < 2 * (during_call + 1); headroom += 499 + headroom / 128) {
+            JSRuntime *rt = JS_NewRuntime();
+            JSContext *ctx = JS_NewContext(rt);
+            JSValue func = JS_UNDEFINED, ret = JS_EXCEPTION;
+            JSMemoryUsage stats;
+            const char *str;
+
+            if (during_call)
+                func = JS_Eval(ctx, source, strlen(source), "<input>", JS_EVAL_TYPE_GLOBAL);
+            JS_ComputeMemoryUsage(rt, &stats);
+            JS_SetMemoryLimit(rt, (size_t)stats.malloc_size + headroom);
+            if (!during_call)
+                func = JS_Eval(ctx, source, strlen(source), "<input>", JS_EVAL_TYPE_GLOBAL);
+            if (!JS_IsException(func))
+                ret = JS_Call(ctx, func, JS_UNDEFINED, 0, NULL);
+            JS_SetMemoryLimit(rt, 0);
+            if (JS_IsException(ret)) {
+                failed++;
+                ret = JS_GetException(ctx);
+                str = JS_ToCString(ctx, ret);
+                /* the error itself needs memory: there can be none for its text, or for the object, and then it is null. The parser can
+                   take code that is cut short for an invalid assignment. */
+                assert(str && (!strcmp(str, "InternalError: out of memory") || !strcmp(str, "InternalError") || !strcmp(str, "null") ||
+                               (!during_call && !strncmp(str, "SyntaxError", 11))));
+            } else {
+                complete++;
+                str = JS_ToCString(ctx, ret);
+                assert(str && !strcmp(str, want));
+            }
+            JS_FreeCString(ctx, str);
+            JS_FreeValue(ctx, ret);
+            JS_FreeValue(ctx, func);
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+        }
+    }
+    assert(complete == 4 && failed > 0);
+}
+
 static void module_from_bytecode(void)
 {
     static const char code[] =
@@ -2920,6 +2984,7 @@ int main(void)
     write_object_oom();
     module_from_bytecode();
     lazy_function_bodies();
+    lazy_functions_oom();
     large_functions_from_bytecode();
     compiled_program_atoms();
     compiled_program_memory();
