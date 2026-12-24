@@ -12256,8 +12256,10 @@ exception:
     return JS_EXCEPTION;
 }
 
-#if QJS_REGVM && !QJS_PACKED_ARRAYS
+#if QJS_REGVM
 #define JS_YARR_MAX 8
+#endif
+#if QJS_REGVM && !QJS_PACKED_ARRAYS
 /* The empty nursery cell of an array: the object, `props` properties (the first is its length) and room for `room` elements, uncounted, on no list.
    `cls` is the size class, whose block size `*pbsi` remembers. NULL when the nursery declines. */
 static inline JSObject *js_young_array_cell(JSContext *ctx, unsigned cls, uint8_t *pbsi, JSShape *sh, int props, int room, int count)
