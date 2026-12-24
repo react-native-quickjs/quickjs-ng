@@ -152,3 +152,43 @@ for (const I of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Arr
         let e; try { new I(l.length).set(l, 1); } catch (x) { e = x; }
         assert(e instanceof RangeError);
     }
+
+// copies of arrays with counted values in every place: each element is itself, and the copies outlive each other
+for (let n = 0; n < 14; n++)
+    for (let mask = 0; mask < (n < 7 ? 1 << n : 60); mask++) {
+        const a = [];
+        for (let i = 0; i < n; i++) a.push((mask * (n < 7 ? 1 : 137)) >> i & 1 ? (i & 1 ? { i } : "s" + i + mask) : [i, i + 0.5, null, undefined, true][i % 5]);
+        let c = [a.slice(), [...a], [].concat(a), a.slice(1), ((...r) => r)(...a), Array.prototype.slice.apply(a, [])];
+        for (const x of c) {
+            const off = x.length === n ? 0 : 1;
+            for (let i = 0; i < x.length; i++) assert(x[i], a[i + off]);
+        }
+        c.length = 0; c = null;
+        for (let i = 0; i < n; i++) if (typeof a[i] === "object" && a[i]) assert(a[i].i, i);
+    }
+
+// the first character of a class, for every narrow character at every place of a group of sixteen
+for (const [re, has] of [[/[0-9]/, (c) => c >= 48 && c <= 57], [/[\x80-\xff]/, (c) => c >= 128], [/[a-fA-F\u007f]/, (c) => (c >= 97 && c <= 102) || (c >= 65 && c <= 70) || c === 127], [/[\0\x10\xf8]/, (c) => c === 0 || c === 16 || c === 248]])
+    for (let c = 0; c < 256; c++)
+        for (const at of [0, 1, 7, 15, 16, 30, 33]) {
+            const text = "~".repeat(at) + String.fromCharCode(c) + "~".repeat(20);
+            const m = re.exec(text);
+            assert(m ? m.index : -1, has(c) ? at : -1);
+        }
+
+// a typed array made from an array takes what the array's iteration gives, also when that is not its elements
+{
+    const list = [1, 2, 3, 4, 5];
+    assert(Float64Array.from(list, (x, i) => x * 2 + i).join(), "2,5,8,11,14");
+    const own = [1, 2, 3]; own[Symbol.iterator] = function* () { yield 9; };
+    assert(new Float64Array(own).join(), "9"); assert(Uint8Array.from(own).join(), "9");
+    const evil = [{ valueOf() { evil[1] = 50; evil.length = 2; return 1; } }, 2, 3];
+    assert(new Float64Array(evil).join(), "1,2,3");
+    const proto = Object.getPrototypeOf([][Symbol.iterator]()), next = proto.next;
+    proto.next = function () { const r = next.call(this); if (!r.done) r.value += 100; return r; };
+    const a = new Int32Array(list), b = Int32Array.from(list);
+    proto.next = next;
+    assert(a.join(), "101,102,103,104,105"); assert(b.join(), "101,102,103,104,105");
+    class Big extends Float64Array { constructor(n) { super(typeof n === "number" ? n + 2 : n); } }
+    assert(Big.from(list).join(), "1,2,3,4,5,0,0");
+}

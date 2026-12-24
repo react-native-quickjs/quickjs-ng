@@ -133834,6 +133834,19 @@ static JSValue js_typed_array___speciesCreate(JSContext *ctx,
     return ret;
 }
 
+/* The array an iteration of `obj` gives, when `obj` is an array that iterates as arrays do from the start; undefined for any other. */
+static JSValue js_array_from_pristine(JSContext *ctx, JSValueConst obj)
+{
+    JSObject *p;
+
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return JS_UNDEFINED;
+    p = JS_VALUE_GET_OBJ(obj);
+    if (p->class_id != JS_CLASS_ARRAY || !p->fast_array || !JS_ARR_GENERIC(p) || !js_array_iteration_pristine(ctx, p))
+        return JS_UNDEFINED;
+    return js_create_array(ctx, p->u.array.count, vc(JS_ARR_VALS(p)));
+}
+
 static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
                                    int argc, JSValueConst *argv)
 {
@@ -133872,6 +133885,13 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
             JS_ThrowTypeError(ctx, "value is not iterable");
             goto exception;
         }
+        arr = js_array_from_pristine(ctx, items);
+        if (!JS_IsUndefined(arr)) {
+            JS_FreeValue(ctx, iter);
+            if (JS_IsException(arr))
+                goto exception;
+            goto collected;
+        }
         arr = JS_NewArray(ctx);
         if (JS_IsException(arr)) {
             JS_FreeValue(ctx, iter);
@@ -133900,6 +133920,7 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
         if (JS_IsException(arr))
             goto exception;
     }
+ collected:
     if (js_get_length64(ctx, &len, arr) < 0)
         goto exception;
     v = js_int64(len);
@@ -133907,6 +133928,8 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
     JS_FreeValue(ctx, v);
     if (JS_IsException(r))
         goto exception;
+    if (!mapping && js_typed_array_set_numbers(ctx, JS_VALUE_GET_OBJ(r), 0, arr, len))
+        goto done;
     for(k = 0; k < len; k++) {
         v = JS_GetPropertyInt64(ctx, arr, k);
         if (JS_IsException(v))
@@ -135192,6 +135215,12 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
     uint32_t k;
 
     *plen = 0;
+    arr = js_array_from_pristine(ctx, obj);
+    if (!JS_IsUndefined(arr)) {
+        if (!JS_IsException(arr))
+            *plen = JS_VALUE_GET_OBJ(arr)->u.array.count;
+        return arr;
+    }
     arr = JS_NewArray(ctx);
     if (JS_IsException(arr))
         return arr;
