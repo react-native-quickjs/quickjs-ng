@@ -77227,6 +77227,10 @@ void js_aot_gen_layout(JSAotGenLayout *out)
         (free)(r0p);
     }
     out->class_object = JS_CLASS_OBJECT;
+    out->off_object_typed_array = offsetof(JSObject, u.typed_array);
+    out->off_typed_array_buffer = offsetof(JSTypedArray, buffer);
+    out->off_object_array_buffer = offsetof(JSObject, u.array_buffer);
+    out->off_array_buffer_immutable = offsetof(JSArrayBuffer, immutable);
     out->off_rt_blkcache = (uint32_t)offsetof(JSRuntime, arena_state.cache);
     out->off_rt_blkcache_n = (uint32_t)offsetof(JSRuntime, arena_state.cache_n);
     out->off_rt_malloc_count = (uint32_t)offsetof(JSRuntime, malloc_state.malloc_count);

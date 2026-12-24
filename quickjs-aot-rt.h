@@ -48,7 +48,7 @@ static inline JSValueV js_to_v(JSValue v) { return v; }
 #endif
 
 #ifndef QJS_AOT_ABI
-#define QJS_AOT_ABI (5u | ((uint32_t)QJS_DRC << 8) | ((uint32_t)QJS_NAN_BOXING64 << 9))
+#define QJS_AOT_ABI (6u | ((uint32_t)QJS_DRC << 8) | ((uint32_t)QJS_NAN_BOXING64 << 9))
 #endif
 
 /* The engine's object layouts the generated code reads at constant offsets.
@@ -282,6 +282,9 @@ typedef struct JSAotGenLayout {
     /* The context's shape of `{}` (no property, Object.prototype), which an inline `{}` takes. */
     uint32_t off_ctx_object_shape;
     uint32_t off_fnbc_cpool;
+    /* Whether a typed array's elements may be stored to: from the array to its JSTypedArray, from there to the buffer object, its
+       JSArrayBuffer, and the byte that says the buffer is immutable, which is fixed when the buffer is made. */
+    uint32_t off_object_typed_array, off_typed_array_buffer, off_object_array_buffer, off_array_buffer_immutable;
 } JSAotGenLayout;
 
 /* The function pointer of Array Iterator's `next`, which a C function object holds when it is
