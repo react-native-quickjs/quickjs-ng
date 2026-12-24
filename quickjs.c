@@ -71853,7 +71853,7 @@ static D3Ev *d3_build_events(JSContext *ctx, JSFunctionDef *s, int *pn)
 static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
 {
     int pos, pos_next, bc_len, op, len, i, idx, line_num, col_num;
-    int objlit_k = 0;
+    int objlit_k = 0, fclosure_end = -1;
     D3Ev *d3_ev;
     int d3_n = 0, d3_k = 0;
     uint8_t *bc_buf;
@@ -71912,6 +71912,8 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
         op = bc_buf[pos];
         len = opcode_info[op].size;
         pos_next = pos + len;
+        if (op == OP_fclosure)
+            fclosure_end = pos_next;
         while (objlit_k < s->objlit_count &&
                s->objlit_sites[objlit_k].pos <= pos) {
             JSObjLitSite *site = &s->objlit_sites[objlit_k++];
@@ -72193,6 +72195,23 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
                 JSAtom name = get_u32(bc_buf + pos + 1);
                 if (name == JS_ATOM_NULL)
                     break;
+                /* the name of the function made just before is the function's own: its closures are created with it */
+                if (fclosure_end == pos) {
+                    JSValue fv = s->cpool[get_u32(bc_buf + pos - 4)];
+
+                    if (JS_VALUE_GET_TAG(fv) == JS_TAG_FUNCTION_BYTECODE) {
+                        JSFunctionBytecode *fb = JS_VALUE_GET_PTR(fv);
+
+                        if (fb->func_name == JS_ATOM_NULL) {
+                            fb->func_name = name;
+                            break;
+                        }
+                        if (fb->func_name == name) {
+                            JS_FreeAtom(ctx, name);
+                            break;
+                        }
+                    }
+                }
             }
             goto no_change;
 
