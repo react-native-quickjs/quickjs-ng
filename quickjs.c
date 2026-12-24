@@ -1958,6 +1958,7 @@ typedef struct JSVarDef {
     uint8_t var_kind : 4; /* see JSVarKindEnum */
     uint8_t no_tdz : 1; /* only used during compilation: no access can come before the initialization (js_tdz_prove) */
     uint8_t is_block_func_var : 1; /* only used during compilation: a `var` that only functions declared in blocks made */
+    uint8_t has_body_var : 1; /* only used during compilation: a parameter in the argument scope whose name the body declares with `var` */
     /* if is_captured = true, provides the index of the corresponding
        JSVarRef on stack */
     uint16_t var_ref_idx;
@@ -59720,6 +59721,40 @@ not_found:
     return find_arg(ctx, fd, name);
 }
 
+static int find_var_in_scope(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope_level);
+
+/* With parameter expressions a parameter is a variable of the argument scope, which the functions among the parameters use. The body uses the same
+   one, unless it declares the name with `var`: only then it has a variable of its own, which starts with the parameter's value. Returns the shared
+   variable, or -1. A function that calls eval keeps two, since the code of the eval finds the variables of the body by their place. */
+static int find_shared_param(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
+{
+    int idx;
+
+    if (!fd->has_parameter_expressions || fd->has_eval_call)
+        return -1;
+    idx = find_var_in_scope(ctx, fd, name, ARG_SCOPE_INDEX);
+    return idx >= 0 && !fd->vars[idx].has_body_var ? idx : -1;
+}
+
+/* The variable `idx` that a walk over the scopes found by its name, or the shared one: the walk meets the variables of the body too. */
+static int shared_param_or(JSContext *ctx, JSFunctionDef *fd, int idx)
+{
+    int v;
+
+    if (idx < 0 || !fd->has_parameter_expressions || fd->vars[idx].scope_level != 0)
+        return idx;
+    v = find_shared_param(ctx, fd, fd->vars[idx].var_name);
+    return v >= 0 ? v : idx;
+}
+
+/* The variable that a name of the body stands for when no scope of the body has it. */
+static int find_body_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
+{
+    int idx = find_shared_param(ctx, fd, name);
+
+    return idx >= 0 ? idx : find_var(ctx, fd, name);
+}
+
 /* find a variable declaration in a given scope */
 static int find_var_in_scope(JSContext *ctx, JSFunctionDef *fd,
                              JSAtom name, int scope_level)
@@ -60959,6 +60994,8 @@ static int define_var(JSParseState *s, JSFunctionDef *fd, JSAtom name,
                 return -1;
             idx = GLOBAL_VAR_OFFSET;
         } else {
+            if (fd->has_parameter_expressions && (idx = find_var_in_scope(ctx, fd, name, ARG_SCOPE_INDEX)) >= 0)
+                fd->vars[idx].has_body_var = 1;
             /* if the variable already exists, don't add it again  */
             idx = find_var(ctx, fd, name);
             if (idx >= 0) {
@@ -70756,11 +70793,12 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
         idx = vd->scope_next;
     }
     is_arg_scope = (idx == ARG_SCOPE_END);
+    var_idx = shared_param_or(ctx, s, var_idx);
     if (var_idx < 0) {
         /* argument scope: variables are not visible but pseudo
            variables are visible */
         if (!is_arg_scope) {
-            var_idx = find_var(ctx, s, var_name);
+            var_idx = find_body_var(ctx, s, var_name);
         }
 
         if (var_idx < 0 && is_pseudo_var)
@@ -70936,11 +70974,12 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
             idx = vd->scope_next;
         }
         is_arg_scope = (idx == ARG_SCOPE_END);
+        var_idx = shared_param_or(ctx, fd, var_idx);
         if (var_idx >= 0)
             break;
 
         if (!is_arg_scope) {
-            var_idx = find_var(ctx, fd, var_name);
+            var_idx = find_body_var(ctx, fd, var_name);
             if (var_idx >= 0)
                 break;
         }
@@ -71474,11 +71513,12 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
         /* add lexical variables */
         scope_idx = fd->scopes[scope_level].first;
         while (scope_idx >= 0) {
-            vd = &fd->vars[scope_idx];
+            int v = shared_param_or(ctx, fd, scope_idx);
+            vd = &fd->vars[v];
             capture_var(fd, vd);
-            get_closure_var(ctx, s, fd, JS_CLOSURE_LOCAL, scope_idx,
+            get_closure_var(ctx, s, fd, JS_CLOSURE_LOCAL, v,
                             vd->var_name, vd->is_const, vd->is_lexical, vd->var_kind);
-            scope_idx = vd->scope_next;
+            scope_idx = fd->vars[scope_idx].scope_next;
         }
         is_arg_scope = (scope_idx == ARG_SCOPE_END);
         if (!is_arg_scope) {
@@ -71487,6 +71527,13 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
             for(i = 0; i < fd->arg_count; i++) {
                 vd = &fd->args[i];
                 if (vd->var_name != JS_ATOM_NULL) {
+                    int shared = find_shared_param(ctx, fd, vd->var_name);
+                    if (shared >= 0) {
+                        vd = &fd->vars[shared];
+                        capture_var(fd, vd);
+                        get_closure_var(ctx, s, fd, JS_CLOSURE_LOCAL, shared, vd->var_name, false, vd->is_lexical, JS_VAR_NORMAL);
+                        continue;
+                    }
                     capture_var(fd, vd);
                     get_closure_var(ctx, s, fd,
                                     JS_CLOSURE_ARG, i, vd->var_name, false,
@@ -71499,9 +71546,13 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
                 if (vd->scope_level == 0 &&
                     vd->var_name != JS_ATOM__ret_ &&
                     vd->var_name != JS_ATOM_NULL) {
+                    int v = find_shared_param(ctx, fd, vd->var_name);
+                    if (v < 0)
+                        v = i;
+                    vd = &fd->vars[v];
                     capture_var(fd, vd);
                     get_closure_var(ctx, s, fd,
-                                    JS_CLOSURE_LOCAL, i, vd->var_name, false,
+                                    JS_CLOSURE_LOCAL, v, vd->var_name, false,
                                     vd->is_lexical, JS_VAR_NORMAL);
                 }
             }
@@ -72148,6 +72199,15 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
         case OP_scope_put_var_init:
             var_name = get_u32(bc_buf + pos + 1);
             scope = get_u32(bc_buf + pos + 5);
+            /* the copy of a parameter into the body's variable (js_parse_function_decl2): none for a shared one */
+            if (op == OP_scope_get_var && scope == ARG_SCOPE_INDEX && s->has_parameter_expressions && pos_next + 9 <= bc_len &&
+                bc_buf[pos_next] == OP_scope_put_var && get_u32(bc_buf + pos_next + 1) == var_name && get_u32(bc_buf + pos_next + 5) == 0 &&
+                find_shared_param(ctx, s, var_name) >= 0) {
+                JS_FreeAtom(ctx, var_name);
+                JS_FreeAtom(ctx, var_name);
+                pos_next += 9;
+                break;
+            }
             pos_next = resolve_scope_var(ctx, s, var_name, scope, op, &bc_out,
                                          NULL, NULL, pos_next);
             JS_FreeAtom(ctx, var_name);
@@ -72307,7 +72367,8 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
                 for(scope_idx = s->scopes[scope].first; scope_idx >= 0;) {
                     JSVarDef *vd = &s->vars[scope_idx];
                     if (vd->scope_level == scope) {
-                        if (vd->is_captured) {
+                        /* the body goes on with a shared parameter */
+                        if (vd->is_captured && !(scope == ARG_SCOPE_INDEX && find_shared_param(ctx, s, vd->var_name) >= 0)) {
                             dbuf_putc(&bc_out, OP_close_loc);
                             dbuf_put_u16(&bc_out, scope_idx);
                         }
@@ -101752,6 +101813,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         && func_kind == JS_FUNC_NORMAL
         &&  (find_lexical_decl(ctx, fd, func_name, fd->scope_first, false) < 0 || has_block_func(fd, func_name))
         &&  !((func_idx = find_var(ctx, fd, func_name)) >= 0 && (func_idx & ARGUMENT_VAR_OFFSET))
+        &&  !(fd->has_parameter_expressions && find_var_in_scope(ctx, fd, func_name, ARG_SCOPE_INDEX) >= 0)
         &&  !(func_name == JS_ATOM_arguments && fd->has_arguments_binding)) {
             create_func_var = true;
         }
@@ -102037,8 +102099,8 @@ static __exception int js_parse_function_decl2(JSParseState *s,
 
         /* Copy the variables in the argument scope to the variable
            scope (see FunctionDeclarationInstantiation() in spec). The
-           normal arguments are already present, so no need to copy
-           them. */
+           copy is dropped for a variable that the body shares
+           (find_shared_param). */
         idx = fd->scopes[fd->scope_level].first;
         while (idx >= 0) {
             JSVarDef *vd = &fd->vars[idx];
@@ -102048,13 +102110,13 @@ static __exception int js_parse_function_decl2(JSParseState *s,
                 if (add_var(ctx, fd, vd->var_name) < 0)
                     goto fail;
                 vd = &fd->vars[idx]; /* fd->vars may have been reallocated */
-                emit_op(s, OP_scope_get_var);
-                emit_atom(s, vd->var_name);
-                emit_scope(s, fd->scope_level);
-                emit_op(s, OP_scope_put_var);
-                emit_atom(s, vd->var_name);
-                emit_scope(s, 0);
             }
+            emit_op(s, OP_scope_get_var);
+            emit_atom(s, vd->var_name);
+            emit_scope(s, fd->scope_level);
+            emit_op(s, OP_scope_put_var);
+            emit_atom(s, vd->var_name);
+            emit_scope(s, 0);
             idx = vd->scope_next;
         }
 
