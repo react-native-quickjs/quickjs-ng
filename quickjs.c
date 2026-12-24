@@ -33905,9 +33905,11 @@ static int regvm_put_field_ic(JSContext *ctx, JSFunctionBytecode *b,
         }
 #endif
         /* A store whose receiver shape and atom the shared add-transition table knows is replayed from it: the site's own entry
-           holds one transition, and a base constructor run for many subclasses sees one receiver shape per subclass. */
-        if (po->extensible && !po->is_exotic && !po->is_prototype && po->shape->is_hashed &&
-            e2 != NULL && e2->kind != REG_PIC_EMPTY && e2->shape != po->shape) {
+           holds one transition, and a base constructor run for many subclasses sees one receiver shape per subclass. The own entry
+           is the one to use (site_ok) when it has no transition yet or holds this exact pre-add shape; one that met too many shapes
+           is empty for good and leaves its stores to the table. */
+        site_ok = e2 == NULL || (e2->kind == REG_PIC_EMPTY ? e2->misses < REG_PIC_MISS_LIMIT : e2->shape == po->shape);
+        if (po->extensible && !po->is_exotic && !po->is_prototype && po->shape->is_hashed && !site_ok) {
             JSPutAddEntry *pe = js_putadd_probe(rt, po->shape, atom);
             if (pe != NULL) {
                 int ah = regvm_put_add_apply(ctx, b, po, val, site, 0, pe->to_shape, pe->off);
@@ -33917,9 +33919,7 @@ static int regvm_put_field_ic(JSContext *ctx, JSFunctionBytecode *b,
                 }
             }
         }
-        /* Snapshot for the shared table always, and for the site's own entry only when it has no transition yet or holds this
-           exact pre-add shape (a polymorphic site's entry is left alone). */
-        site_ok = e2 == NULL || e2->kind == REG_PIC_EMPTY || e2->shape == po->shape;
+        /* Snapshot for the shared table, or for the site's own entry (site_ok). */
         if (po->extensible && !po->is_exotic && po->shape->is_hashed && po->shape->prop_count <= JS_PUTADD_MAX_PROPS) {
             JSProperty *pr0;
             if (!find_own_property(&pr0, po, atom)) {
