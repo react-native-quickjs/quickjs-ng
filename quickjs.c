@@ -8002,13 +8002,12 @@ static JSAtom __JS_NewAtomInit(JSRuntime *rt, const char *str, int len,
 }
 
 // XXX: `str` must be raw 8-bit contents. No UTF-8 encoded strings
-static JSAtom __JS_FindAtom(JSRuntime *rt, const char *str, size_t len,
-                            int atom_type)
+/* `h` is hash_string8 of the characters, from JS_ATOM_TYPE_STRING. */
+static inline JSAtom js_find_atom_hashed(JSRuntime *rt, const char *str, size_t len, uint32_t h)
 {
-    uint32_t h, h1, i;
+    uint32_t h1, i;
     JSAtomStruct *p;
 
-    h = hash_string8((const uint8_t *)str, len, JS_ATOM_TYPE_STRING);
     h &= JS_ATOM_HASH_MASK;
     h1 = h & (rt->atom_hash_size - 1);
     i = rt->atom_hash[h1];
@@ -8018,7 +8017,7 @@ static JSAtom __JS_FindAtom(JSRuntime *rt, const char *str, size_t len,
             p->atom_type == JS_ATOM_TYPE_STRING &&
             p->len == len &&
             p->is_wide_char == 0 &&
-            memcmp(str8(p), str, len) == 0) {
+            (len == 1 ? *str8(p) == (uint8_t)*str : memcmp(str8(p), str, len) == 0)) {
             if (!__JS_AtomIsConst(i))
                 JS_REF_COUNT(p)++;
             return i;
@@ -8026,6 +8025,12 @@ static JSAtom __JS_FindAtom(JSRuntime *rt, const char *str, size_t len,
         i = p->hash_next;
     }
     return JS_ATOM_NULL;
+}
+
+static JSAtom __JS_FindAtom(JSRuntime *rt, const char *str, size_t len,
+                            int atom_type)
+{
+    return js_find_atom_hashed(rt, str, len, hash_string8((const uint8_t *)str, len, JS_ATOM_TYPE_STRING));
 }
 
 static void JS_FreeAtomStruct(JSRuntime *rt, JSAtomStruct *p)
@@ -57513,7 +57518,7 @@ static void json_free_token(JSParseState *s, JSToken *token) {
     }
 }
 
-static void free_token(JSParseState *s, JSToken *token)
+static void free_token_value(JSParseState *s, JSToken *token)
 {
     switch(token->val) {
     case TOK_NUMBER:
@@ -57532,12 +57537,27 @@ static void free_token(JSParseState *s, JSToken *token)
         JS_FreeAtom(s->ctx, token->u.ident.atom);
         break;
     default:
-        if (token->val >= TOK_FIRST_KEYWORD &&
-            token->val <= TOK_LAST_KEYWORD) {
-            JS_FreeAtom(s->ctx, token->u.ident.atom);
-        }
         break;
     }
+}
+
+_Static_assert(TOK_LAST_KEYWORD < 0, "the characters are the tokens from 0 on");
+
+static inline __attribute__((always_inline)) void free_token(JSParseState *s, JSToken *token)
+{
+    /* a character stands for itself and the atom of a keyword is not counted */
+    if (token->val >= 0 || (token->val >= TOK_FIRST_KEYWORD && token->val <= TOK_LAST_KEYWORD))
+        return;
+    if (token->val == TOK_IDENT && !__JS_AtomIsConst(token->u.ident.atom)) {
+        JSAtomStruct *p = s->ctx->rt->atom_array[token->u.ident.atom];
+
+        /* the code that was made of the token mostly holds the atom too */
+        if (likely(JS_REF_COUNT(p) > 1)) {
+            JS_REF_COUNT(p)--;
+            return;
+        }
+    }
+    free_token_value(s, token);
 }
 
 static void __attribute((unused)) dump_token(JSParseState *s,
@@ -58025,6 +58045,8 @@ static __exception int ident_realloc(JSContext *ctx, char **pbuf, size_t *psize,
 /* convert a TOK_IDENT to a keyword when needed */
 static void update_token_ident(JSParseState *s)
 {
+    if (s->token.u.ident.atom > JS_ATOM_await)
+        return; /* no keyword of any function: they are the first atoms */
     /* `using` is contextually reserved, not a true keyword. Leave it as
        TOK_IDENT so it can be used as a regular identifier in expressions.
        Using declarations are detected explicitly at statement and
@@ -58277,10 +58299,27 @@ static __exception int next_token(JSParseState *s)
     case '$':
         /* identifier */
         s->mark = p;
-        p++;
         ident_has_escape = false;
+        {
+            /* one of ASCII characters only is looked up in place */
+            const uint8_t *q = p;
+            uint32_t h = JS_ATOM_TYPE_STRING;
+
+            do {
+                h = h * 263 + *q++;
+            } while (lre_is_id_continue_byte(*q));
+            if (likely(*q < 0x80 && *q != '\\')) {
+                atom = js_find_atom_hashed(s->ctx->rt, (const char *)p, q - p, h ^ hash32(q - p));
+                if (unlikely(atom == JS_ATOM_NULL))
+                    atom = JS_NewAtomLen(s->ctx, (const char *)p, q - p);
+                p = q;
+                goto ident_atom;
+            }
+        }
+        p++;
     has_ident:
         atom = parse_ident(s, &p, &ident_has_escape, c, false);
+    ident_atom:
         if (atom == JS_ATOM_NULL)
             goto fail;
         s->token.u.ident.atom = atom;
