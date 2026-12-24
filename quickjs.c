@@ -59707,6 +59707,13 @@ static __exception int emit_push_const(JSParseState *s, JSValue val,
     return 0;
 }
 
+/* vars_htab has the first variable of each name in the function itself, and the first one in its blocks, apart from each other: a large
+   function can have thousands of block variables of one name. */
+static inline uint32_t var_htab_hash(JSAtom name, bool in_block)
+{
+    return hash32(name) ^ (in_block ? 0x55555555 : 0);
+}
+
 // caveat emptor: the table size must be a power of two in order for
 // masking to work, and the load factor constant must be an odd number (5)
 //
@@ -59736,25 +59743,30 @@ static int update_var_htab(JSContext *ctx, JSFunctionDef *fd)
 insert:
     m = UINT32_MAX >> clz32(m);
     do {
-        i = hash32(fd->vars[k].var_name);
+        i = var_htab_hash(fd->vars[k].var_name, fd->vars[k].scope_level != 0);
         j = 1;
         for (;;) {
             p = &fd->vars_htab[i & m];
-            if (*p == UINT32_MAX)
+            if (*p == UINT32_MAX) {
+                *p = k;
+                break;
+            }
+            if (fd->vars[*p].var_name == fd->vars[k].var_name && (fd->vars[*p].scope_level != 0) == (fd->vars[k].scope_level != 0))
                 break;
             i += j;
             j += 1; // quadratic probing
         }
-        *p = k++;
+        k++;
     } while (k < (uint32_t)fd->var_count);
     return 0;
 }
 
-static int find_var_htab(JSFunctionDef *fd, JSAtom var_name)
+/* The first variable of the name in the function itself, or in its blocks. */
+static int find_var_htab(JSFunctionDef *fd, JSAtom var_name, bool in_block)
 {
     uint32_t i, j, m, *p;
 
-    i = hash32(var_name);
+    i = var_htab_hash(var_name, in_block);
     j = 1;
     m = fd->var_count + fd->var_count/5;
     m = UINT32_MAX >> clz32(m);
@@ -59762,7 +59774,7 @@ static int find_var_htab(JSFunctionDef *fd, JSAtom var_name)
         p = &fd->vars_htab[i & m];
         if (*p == UINT32_MAX)
             return -1;
-        if (fd->vars[*p].var_name == var_name)
+        if (fd->vars[*p].var_name == var_name && (fd->vars[*p].scope_level != 0) == in_block)
             return *p;
         i += j;
         j += 1; // quadratic probing
@@ -59788,12 +59800,8 @@ static int find_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
     int i;
 
     if (fd->vars_htab) {
-        i = find_var_htab(fd, name);
-        if (i == -1)
-            goto not_found;
-        vd = &fd->vars[i];
-        if (vd->scope_level == 0)
-            return i;
+        i = find_var_htab(fd, name, false);
+        return i >= 0 ? i : find_arg(ctx, fd, name);
     }
     for(i = fd->var_count; i-- > 0;) {
         vd = &fd->vars[i];
@@ -59801,7 +59809,6 @@ static int find_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
             if (vd->scope_level == 0)
                 return i;
     }
-not_found:
     return find_arg(ctx, fd, name);
 }
 
@@ -59872,6 +59879,11 @@ static int find_var_in_child_scope(JSContext *ctx, JSFunctionDef *fd,
                                    JSAtom name, int scope_level)
 {
     int i;
+
+    if (fd->vars_htab) {
+        i = find_var_htab(fd, name, false);
+        return i >= 0 && is_child_scope(ctx, fd, fd->vars[i].scope_next, scope_level) ? i : -1;
+    }
     for(i = 0; i < fd->var_count; i++) {
         JSVarDef *vd = &fd->vars[i];
         if (vd->var_name == name && vd->scope_level == 0) {
@@ -60000,7 +60012,7 @@ static void close_scopes(JSParseState *s, int scope, int scope_stop)
 }
 
 /* return the variable index or -1 if error */
-static int add_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
+static int add_var_at(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope_level)
 {
     JSVarDef *vd;
 
@@ -60017,6 +60029,7 @@ static int add_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
     vd = &fd->vars[fd->var_count++];
     memset(vd, 0, sizeof(*vd));
     vd->var_name = JS_DupAtom(ctx, name);
+    vd->scope_level = scope_level;
     vd->func_pool_idx = -1;
     if (name == JS_ATOM__with_)
         fd->has_with_var = true;
@@ -60025,14 +60038,18 @@ static int add_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
     return fd->var_count - 1;
 }
 
+static int add_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
+{
+    return add_var_at(ctx, fd, name, 0);
+}
+
 static int add_scope_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name,
                          JSVarKindEnum var_kind)
 {
-    int idx = add_var(ctx, fd, name);
+    int idx = add_var_at(ctx, fd, name, fd->scope_level);
     if (idx >= 0) {
         JSVarDef *vd = &fd->vars[idx];
         vd->var_kind = var_kind;
-        vd->scope_level = fd->scope_level;
         vd->scope_next = fd->scope_first;
         fd->scopes[fd->scope_level].first = idx;
         fd->scope_first = idx;
@@ -60072,12 +60089,11 @@ static int add_arguments_arg(JSContext *ctx, JSFunctionDef *fd)
             /* XXX: the scope links are not fully updated. May be an
                issue if there are child scopes of the argument
                scope */
-            idx = add_var(ctx, fd, JS_ATOM_arguments);
+            idx = add_var_at(ctx, fd, JS_ATOM_arguments, ARG_SCOPE_INDEX);
             if (idx < 0)
                 return -1;
             fd->vars[idx].scope_next = fd->scopes[ARG_SCOPE_INDEX].first;
             fd->scopes[ARG_SCOPE_INDEX].first = idx;
-            fd->vars[idx].scope_level = ARG_SCOPE_INDEX;
             fd->vars[idx].is_lexical = true;
 
             fd->arguments_arg_idx = idx;
@@ -70886,7 +70902,8 @@ static int scope_find(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope_
    found by walking a scope chain; the walk is skipped and only the chain's end is needed. */
 static inline bool scope_walk_skippable(JSFunctionDef *fd, JSAtom var_name)
 {
-    return fd->vars_htab != NULL && !fd->has_with_var && find_var_htab(fd, var_name) < 0;
+    return fd->vars_htab != NULL && !fd->has_with_var && find_var_htab(fd, var_name, false) < 0 &&
+        find_var_htab(fd, var_name, true) < 0;
 }
 
 /* A store to a constant. Before the initialization it is a ReferenceError, which the read gives. */
