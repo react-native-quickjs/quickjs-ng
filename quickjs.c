@@ -59852,13 +59852,15 @@ static int push_scope(JSParseState *s) {
             new_size = max_int(fd->scope_count + 1, fd->scope_size * 3 / 2);
             if (fd->scopes == fd->def_scope_array) {
                 new_buf = js_realloc(s->ctx, NULL, new_size * sizeof(*fd->scopes));
-                if (!new_buf)
-                    return -1;
-                memcpy(new_buf, fd->scopes, fd->scope_count * sizeof(*fd->scopes));
+                if (new_buf)
+                    memcpy(new_buf, fd->scopes, fd->scope_count * sizeof(*fd->scopes));
             } else {
                 new_buf = js_realloc(s->ctx, fd->scopes, new_size * sizeof(*fd->scopes));
-                if (!new_buf)
-                    return -1;
+            }
+            if (!new_buf) {
+                /* few callers look: the parse goes on without the scope, and the code is not used (js_parsed_code_failed) */
+                dbuf_set_error(&fd->byte_code);
+                return -1;
             }
             fd->scopes = new_buf;
             fd->scope_size = new_size;
@@ -59896,6 +59898,9 @@ static void pop_scope(JSParseState *s) {
         int scope = fd->scope_level;
         emit_op(s, OP_leave_scope);
         emit_scope(s, scope);
+        /* the end of a scope that push_scope had no memory for */
+        if (fd->scopes[scope].parent < 0)
+            return;
         fd->scope_level = fd->scopes[scope].parent;
         fd->scope_first = get_first_lexical_var(fd, fd->scope_level);
     }
