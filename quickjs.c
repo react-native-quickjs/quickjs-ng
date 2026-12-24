@@ -5579,9 +5579,9 @@ typedef struct YChunk { uint8_t *bump; uint32_t live; uint8_t ymode; uint8_t rec
 static uint32_t y_region_next; /* at the chunk start; cells from +64 */
 typedef struct YCls { uint8_t *bump, *end; uint64_t hdrw; uint32_t stride, ready; uint8_t *run0; YChunk *cur; YChunk **rec; uint32_t rec_n, rec_cap; } YCls;
 _Static_assert(sizeof(YCls) == 64, "YCls size matches the prelude");
-/* size classes: 0..4 plain objects of that many inline fields, 5..12 young arrays (4 + count), 16..19 compiled class instances of 5..8 fields (11 + room),
-   20..23 match results with room for 2, 4, 6 and 8 captures */
-#define Y_NCLS 24
+/* size classes: 0..4 plain objects of that many inline fields, 5..12 young arrays (4 + count), 16..19 plain objects of 5..8 fields (11 + room), as compiled class instances,
+   20..23 plain objects of up to 12, 16, 24 and 31 fields (y_plain_cls), 24..27 match results with room for 2, 4, 6 and 8 captures */
+#define Y_NCLS 28
 YCls qjs_ycls[Y_NCLS];
 __attribute__((constructor)) static void y_cls_init(void) { int b; for (b = 0; b < Y_NCLS; b++) qjs_ycls[b].bump = (uint8_t *)1; }
 static const uint32_t y_chunk_sz = 65536; static uint32_t y_nursery_max = 32, y_nurs_n, y_nurs_cap, y_all_n, y_all_cap;
@@ -12270,7 +12270,7 @@ static JSValue js_new_young_match(JSContext *ctx, JSValue *vals, int count, int 
 {
     static uint8_t bsi[(JS_YARR_MAX + 1) / 2];
     int k = (count - 1) / 2, i;
-    JSObject *p = js_young_array_cell(ctx, 20 + k, &bsi[k], ctx->regexp_result_shape, 4, 2 * k + 2, count);
+    JSObject *p = js_young_array_cell(ctx, 24 + k, &bsi[k], ctx->regexp_result_shape, 4, 2 * k + 2, count);
 
     if (!p)
         return JS_MKVAL(JS_TAG_UNINITIALIZED, 0);
