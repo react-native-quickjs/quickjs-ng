@@ -2935,7 +2935,7 @@ static void collect_on_threads(void)
 #endif
 
 #if JS_ENABLE_DEBUGGER
-static int debug_stops, debug_lost;
+static int debug_stops, debug_lost, debug_args;
 
 /* Evaluates in every frame, and reads the position of each before and after. */
 static int debug_eval_in_frames(JSContext *ctx, JSAtom filename, JSAtom funcname, int line, int col, int flags, void *opaque)
@@ -2949,7 +2949,9 @@ static int debug_eval_in_frames(JSContext *ctx, JSAtom filename, JSAtom funcname
     debug_stops++;
     for (level = 0; level < depth; level++) {
         JSDebugFrameInfo before, after;
+        JSDebugLocalVar *vars;
         JSValue v;
+        int i, count;
 
         assert(0 == JS_GetFrameInfoAtLevel(ctx, level, &before));
         if (before.is_native)
@@ -2957,6 +2959,17 @@ static int debug_eval_in_frames(JSContext *ctx, JSAtom filename, JSAtom funcname
         v = JS_EvalInStackFrame(ctx, level, "1 + 1", 5, "<watch>");
         assert(JS_IsNumber(v));
         JS_FreeValue(ctx, v);
+        /* an argument, read, evaluated and set, in functions of all kinds */
+        assert(0 == JS_GetLocalVariablesAtLevel(ctx, level, &vars, &count));
+        for (i = 0; i < count; i++) {
+            if (!strcmp(vars[i].name, "n") && vars[i].is_arg) {
+                debug_args++;
+                v = JS_EvalInStackFrame(ctx, level, "n", 1, "<watch>");
+                assert(JS_IsStrictEqual(ctx, v, vars[i].value));
+                assert(0 == JS_SetVariableAtLevel(ctx, level, "n", v));
+            }
+        }
+        JS_FreeLocalVariables(ctx, vars, count);
         assert(depth == JS_GetStackDepth(ctx));
         assert(0 == JS_GetFrameInfoAtLevel(ctx, level, &after));
         debug_lost += before.line < 1 || after.line != before.line || after.col != before.col;
@@ -2971,26 +2984,31 @@ static void debugger_eval_in_frame(void)
     static const char code[] =
         "function leaf(n) { let k = n; debugger; return k; }\n"
         "function outer(n) { let s = 0; for (let i = 0; i < 3; i++) s += leaf(i); debugger; return s + n; }\n"
+        "async function later(n) { debugger; await null; debugger; return outer(n); }\n"
+        "function* gen(n) { debugger; yield outer(n); debugger; yield leaf(n); }\n"
         "var total = 0, text = [3, 1, 2].sort((a, b) => { debugger; return a - b; }).join();\n"
+        "for (const v of gen(1)) total += v;\n"
+        "later(10).then((v) => { debugger; total += v; });\n"
         "total += outer(100);\n";
     JSRuntime *rt = JS_NewRuntime();
     JSContext *ctx = JS_NewContext(rt), *job;
     JSValue v;
     int n;
 
-    debug_stops = debug_lost = 0;
+    debug_stops = debug_lost = debug_args = 0;
     JS_SetDebugTraceHandler(ctx, debug_eval_in_frames, NULL);
     v = JS_Eval(ctx, code, sizeof(code) - 1, "<input>", JS_EVAL_TYPE_GLOBAL);
     assert(!JS_IsException(v));
     JS_FreeValue(ctx, v);
     while (JS_ExecutePendingJob(rt, &job) > 0)
         ;
-    v = JS_Eval(ctx, "total === 103 && text === '1,2,3'", 33, "<input>", JS_EVAL_TYPE_GLOBAL);
+    v = JS_Eval(ctx, "total === 121 && text === '1,2,3'", 33, "<input>", JS_EVAL_TYPE_GLOBAL);
     assert(JS_IsBool(v));
     assert(JS_VALUE_GET_BOOL(v));
     n = debug_stops;
-    assert(n > 10);
+    assert(n > 20);
     assert(debug_lost == 0);
+    assert(debug_args > 20);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
 }

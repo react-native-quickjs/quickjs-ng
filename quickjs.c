@@ -6783,6 +6783,7 @@ static JSValue js_build_arguments(JSContext *ctx, int argc, JSValueConst *argv);
 static JSValue js_build_mapped_arguments(JSContext *ctx, int argc,
                                          JSValueConst *argv, JSStackFrame *sf,
                                          int arg_count);
+static bool js_class_has_bytecode(JSClassID class_id);
 int JS_GetLocalVariablesAtLevel(JSContext *ctx, int level,
                                 JSDebugLocalVar **pvars, int *pcount)
 {
@@ -6806,7 +6807,7 @@ int JS_GetLocalVariablesAtLevel(JSContext *ctx, int level,
         return 0;
 
     JSObject *p = JS_VALUE_GET_OBJ(func);
-    if (p->class_id != JS_CLASS_BYTECODE_FUNCTION)
+    if (!js_class_has_bytecode(p->class_id))
         return 0;
 
     JSFunctionBytecode *b = p->u.func.function_bytecode;
@@ -6965,7 +6966,7 @@ int JS_SetVariableAtLevel(JSContext *ctx, int level,
         return -1;
     }
     JSObject *p = JS_VALUE_GET_OBJ(func);
-    if (p->class_id != JS_CLASS_BYTECODE_FUNCTION) {
+    if (!js_class_has_bytecode(p->class_id)) {
         JS_FreeValue(ctx, value);
         return -1;
     }
@@ -7056,7 +7057,7 @@ JSValue JS_EvalInStackFrame(JSContext *ctx, int level,
                                  "stack frame at level %d is not a JS function",
                                  level);
     JSObject *p = JS_VALUE_GET_OBJ(target->cur_func);
-    if (p->class_id != JS_CLASS_BYTECODE_FUNCTION)
+    if (!js_class_has_bytecode(p->class_id))
         return JS_ThrowTypeError(ctx,
                                  "stack frame at level %d is not a JS function",
                                  level);
@@ -7109,7 +7110,6 @@ JSValue JS_EvalInStackFrame(JSContext *ctx, int level,
 
 /* Defined much later in the file; declared here so the debugger block, which
    sits early enough to be next to the rest of the debug API, can use them. */
-static bool js_class_has_bytecode(JSClassID class_id);
 static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
                          uint32_t pc_value, int *col);
 
