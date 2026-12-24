@@ -57299,6 +57299,7 @@ typedef struct JSFunctionDef {
     /* The baseline tier's peak operand-stack depth. V is derived from it once
        the call window is known. */
     int regvm_baseline_depth;
+    int regvm_stack_insns; /* the instructions of the stack program, counted by js_regvm_scan */
     /* Why the backend refused this function (a static string), for the
        compile-time error. NULL when it lowered. */
     const char *regvm_defer_why;
@@ -94394,6 +94395,11 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     fd->regvm_fill = NULL;
     fd->regvm_fill_count = 0;
     *p_refused = 0;
+    /* Room for the instructions of nearly every function: growing the list copies it, and a large one is megabytes. */
+    ir.cap = fd->regvm_stack_insns + fd->regvm_stack_insns / 4 + 16;
+    ir.insns = lower_malloc(ctx, (size_t)ir.cap * sizeof(*ir.insns));
+    if (!ir.insns)
+        goto done;
     /* Call windows start at reg_count, so every assigned home must be below it. */
     if (home_mode >= 2 && ns_ok > 0)
         for (i = 0; i < n_values; i++)
@@ -98066,6 +98072,7 @@ static __exception int js_regvm_verify(JSContext *ctx, JSFunctionDef *fd)
 static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd)
 {
     bool has_loop = false;   /* a branch goes back */
+    int n_insns = 0;
     const uint8_t *bc_buf = fd->byte_code.buf;
     int bc_len = fd->byte_code.size;
     uint8_t *is_boundary = NULL, *is_leader = NULL;
@@ -98109,6 +98116,7 @@ static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd)
             goto done;
         }
         is_boundary[pos] = 1;
+        n_insns++;
         js_regvm_stats.instructions++;
         js_regvm_stats.by_kind[kind]++;
         if (kind == REG_LOWER_ELIDED)
@@ -98195,6 +98203,7 @@ static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd)
             goto done;
         }
     }
+    fd->regvm_stack_insns = n_insns;
 
     {
         int deferred = 0;
