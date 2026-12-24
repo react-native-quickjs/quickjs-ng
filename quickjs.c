@@ -2280,6 +2280,7 @@ typedef struct JSFunctionBytecode {
     uint8_t regvm_light;
     uint8_t regvm_light_fast; /* light, and its PIC needs no lazy allocation */
 #endif
+    uint8_t cycle_misses; /* js_closcyc_frame: how often in a row an object in a captured variable had no method that captured it */
     /* The fields every call reads, kept together so a call touches one or two cache lines of the callee's bytecode. */
 #if QJS_REGVM
     uint8_t *regvm_code;
@@ -32374,6 +32375,9 @@ JS_COLD_HANDLER_FN JSColdHandlerResult js_cold_using_dispose(JSContext *ctx, uin
 }
 #endif /* !QJS_REGVM */
 
+#define JS_CLOSCYC_MISSES 16
+#define JS_CLOSCYC_METHODS 64 /* of an object with more properties the first ones are looked at */
+
 #if QJS_REGVM
 /*
  * Forget the innermost for-of's iterator on the frame's control stack, after
@@ -32393,6 +32397,59 @@ static void regvm_ctl_iter_forget(JSContext *ctx, JSRegCtl *ctl, int n)
     }
 }
 #endif /* QJS_REGVM */
+
+/* The number of references to the cell in the captured variables of `o`. */
+static int js_closcyc_refs(const JSObject *o, const JSVarRef *vr)
+{
+    const JSFunctionBytecode *b = o->u.func.function_bytecode;
+    JSVarRef **vrs = o->u.func.var_refs;
+    int j, k = 0;
+
+    if (!b || !vrs)
+        return 0;
+    for (j = 0; j < b->closure_var_count; j++)
+        k += vrs[j] == vr;
+    return k;
+}
+
+/* The function in a property that has a value, or NULL. */
+static inline JSObject *js_closcyc_method(const JSObject *o, const JSShapeProperty *prs, int i)
+{
+    JSObject *m;
+
+    if ((prs[i].flags & JS_PROP_TMASK) != JS_PROP_NORMAL || JS_VALUE_GET_TAG(o->prop[i].u.value) != JS_TAG_OBJECT)
+        return NULL;
+    m = JS_VALUE_GET_OBJ(o->prop[i].u.value);
+    return m->class_id == JS_CLASS_BYTECODE_FUNCTION ? m : NULL;
+}
+
+/* The number of references that the cell's own value holds to the cell: a function that captured the variable it is in, or a plain object with
+   methods that did. `sole` counts those only that are freed with the value: `o` has the cell as its only owner, and a method has `o`. The counts
+   must be exact then. Without it the search ends at the first. */
+static int js_closcyc_holds(JSVarRef *vr, JSObject *o, bool sole)
+{
+    JSShapeProperty *prs;
+    int i, n, k = 0;
+
+    if (sole && JS_REF_COUNT(o) != 1)
+        return 0;
+    if (o->class_id == JS_CLASS_BYTECODE_FUNCTION)
+        return js_closcyc_refs(o, vr);
+    if (o->class_id != JS_CLASS_OBJECT)
+        return 0;
+    prs = get_shape_prop(o->shape);
+    n = min_int(o->shape->prop_count, JS_CLOSCYC_METHODS);
+    for (i = 0; i < n; i++) {
+        JSObject *m = js_closcyc_method(o, prs, i);
+
+        if (m && (!sole || JS_REF_COUNT(m) == 1)) {
+            k += js_closcyc_refs(m, vr);
+            if (k && !sole)
+                break;
+        }
+    }
+    return k;
+}
 
 /*
  * Break closure cycles rooted in this frame's own cells.
@@ -32441,26 +32498,26 @@ js_closcyc_frame(JSRuntime *rt, JSStackFrame *sf, bool guarded)
         /* A register can hold this closure without owning it, so "only the cell
            refers to the closure" proves nothing yet. Hand the cell to
            `js_closcyc_resolve`, which runs in the next reconcile with every
-           register pinned. The `owns` test is the non-DRC branch's. */
+           register pinned. */
         {
+            JSFunctionBytecode *fb = JS_VALUE_GET_OBJ(sf->cur_func)->u.func.function_bytecode;
             JSObject *o;
-            JSFunctionBytecode *b;
-            int j, n, owns;
 
             if (JS_VALUE_GET_TAG(vr->value) != JS_TAG_OBJECT)
                 continue;
             o = JS_VALUE_GET_OBJ(vr->value);
-            if (o->class_id != JS_CLASS_BYTECODE_FUNCTION)
+            if (o->class_id != JS_CLASS_BYTECODE_FUNCTION) {
+                /* the look at the properties of an object is worth it in some functions only */
+                if (o->class_id != JS_CLASS_OBJECT || fb->cycle_misses == JS_CLOSCYC_MISSES)
+                    continue;
+                if (!js_closcyc_holds(vr, o, false)) {
+                    fb->cycle_misses++;
+                    continue;
+                }
+                fb->cycle_misses = 0;
+            } else if (!js_closcyc_refs(o, vr)) {
                 continue;
-            b = o->u.func.function_bytecode;
-            if (!b || !o->u.func.var_refs)
-                continue;
-            n = b->closure_var_count;
-            owns = 0;
-            for (j = 0; j < n; j++)
-                if (o->u.func.var_refs[j] == vr) { owns = 1; break; }
-            if (!owns)
-                continue;
+            }
             if (rt->closcyc_n == (int)countof(rt->closcyc_cand)) {
                 /* full: force a reconcile at the next safepoint and let this
                    cell wait */
@@ -32502,9 +32559,9 @@ js_closcyc_frame(JSRuntime *rt, JSStackFrame *sf, bool guarded)
 #if QJS_DRC
 /* Resolve the cells `js_closcyc_frame` handed over. Runs at the end of
    `js_drc_reconcile_locked`, after the parked lists are drained, with every
-   register pinned, so a count of 2 (the list's reference plus the closure's)
-   is exact; with the closure as the only holder, the
-   `var f = function(){ ... f() ... }` cycle is unreachable and is broken here.
+   register pinned and no object young, so the counts are exact. A cell that only
+   the list and its own value hold is unreachable: `var f = function(){ ... f() ... }`,
+   or `const o = { a() { ... o.b() ... }, b() { ... } }`. The cycle is broken here.
    The list is reset before the loop, so a re-entrant free cannot lose a nested
    push. */
 static void js_closcyc_resolve(JSRuntime *rt)
@@ -32517,28 +32574,13 @@ static void js_closcyc_resolve(JSRuntime *rt)
     for (i = 0; i < n; i++) {
         JSVarRef *vr = cand[i];
 
-        if (JS_REF_COUNT(vr) == 2 && JS_VALUE_GET_TAG(vr->value) == JS_TAG_OBJECT) {
-            JSObject *o = JS_VALUE_GET_OBJ(vr->value);
+        if (JS_VALUE_GET_TAG(vr->value) == JS_TAG_OBJECT &&
+            JS_REF_COUNT(vr) == 1 + js_closcyc_holds(vr, JS_VALUE_GET_OBJ(vr->value), true)) {
+            JSValue t = vr->value;
 
-            if (o->class_id == JS_CLASS_BYTECODE_FUNCTION &&
-                JS_REF_COUNT(o) == 1) {
-                JSFunctionBytecode *b = o->u.func.function_bytecode;
-                int j, owns = 0;
-
-                if (b && o->u.func.var_refs) {
-                    int cn = b->closure_var_count;
-
-                    for (j = 0; j < cn; j++)
-                        if (o->u.func.var_refs[j] == vr) { owns = 1; break; }
-                }
-                if (owns) {
-                    JSValue t = vr->value;
-
-                    vr->value = JS_UNDEFINED;
-                    vr->pvalue = &vr->value;
-                    JS_FreeValueRT(rt, t);
-                }
-            }
+            vr->value = JS_UNDEFINED;
+            vr->pvalue = &vr->value;
+            JS_FreeValueRT(rt, t);
         }
         /* drop the list's reference in every case */
         free_var_ref(rt, vr);
