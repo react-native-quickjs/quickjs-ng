@@ -98631,8 +98631,12 @@ static __exception int js_regvm_build_baseline(JSContext *ctx, JSFunctionDef *fd
         if (rc)
             goto done;
         if (refused) {
-            /* The baseline is the last tier: a refusal here is a modelling gap
-               the caller must surface, and the only point where the dead-end
+            rc = -1;
+            /* no memory for the IR: that error stands */
+            if (JS_HasException(ctx))
+                goto done;
+            /* The baseline is the last tier: any other refusal here is a modelling
+               gap the caller must surface, and the only point where the dead-end
                check may fire under QJS_REGVM_VERIFY. */
             REGVM_VERIFY_DEAD_END(why ? why : "the baseline refused");
             if (regvm_report_deferred_on())
