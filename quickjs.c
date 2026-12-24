@@ -57768,6 +57768,26 @@ static __exception int js_parse_template_part(JSParseState *s,
     return -1;
 }
 
+/* The first byte in [q, end) that a string or template with the quote `sep` does not take as it is; `end` when there is none. */
+static const uint8_t *js_scan_plain(const uint8_t *q, const uint8_t *end, uint8_t sep)
+{
+    uint8_t dollar = sep == '`' ? '$' : sep;
+
+#ifdef JS_SIMD
+    while (end - q >= 16) {
+        js_u8x16 x = js_u8x16_load(q);
+        int i = js_u8x16_first((js_u8x16)(x == sep) | (js_u8x16)(x == dollar) | (js_u8x16)(x == '\\') | (js_u8x16)(x < 0x20) |
+                               (js_u8x16)(x >= 0x80));
+        if (i < 16)
+            return q + i;
+        q += 16;
+    }
+#endif
+    while (q < end && *q != sep && *q != dollar && *q != '\\' && *q >= 0x20 && *q < 0x80)
+        q++;
+    return q;
+}
+
 static __exception int js_parse_string(JSParseState *s, int sep,
                                        bool do_throw, const uint8_t *p,
                                        JSToken *token, const uint8_t **pp)
@@ -57779,9 +57799,26 @@ static __exception int js_parse_string(JSParseState *s, int sep,
     JSValue str;
 
     /* string */
+    p_next = js_scan_plain(p, s->buf_end, sep);
+    if (p_next < s->buf_end && *p_next == sep && p_next - p <= JS_STRING_LEN_MAX) {
+        str = p_next == p ? js_empty_string(s->ctx->rt) : js_new_string8_len(s->ctx, (const char *)p, p_next - p);
+        if (JS_IsException(str))
+            return -1;
+        token->val = TOK_STRING;
+        token->u.str.sep = sep;
+        token->u.str.str = str;
+        *pp = p_next + 1;
+        return 0;
+    }
     if (string_buffer_init(s->ctx, b, 32))
         goto fail;
     for(;;) {
+        p_next = js_scan_plain(p, s->buf_end, sep);
+        if (p_next != p) {
+            if (string_buffer_write8(b, p, p_next - p))
+                goto fail;
+            p = p_next;
+        }
         if (p >= s->buf_end)
             goto invalid_char;
         c = *p;
