@@ -133500,6 +133500,21 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
         if (js_typed_array_set_ints(p, dest_abuf->data + dest_ta->offset + (offset << shift), src_p,
                                     src_abuf->data + src_ta->offset, src_len))
             goto done;
+        if (dest_abuf->data == src_abuf->data) {
+            /* the elements are those from before the first store: read from a copy */
+            JSValue copy, args[1];
+
+            args[0] = JS_NewArrayBufferCopy(ctx, src_abuf->data + src_ta->offset,
+                                            (size_t)src_len << typed_array_size_log2(src_p->class_id));
+            if (JS_IsException(args[0]))
+                goto fail;
+            copy = JS_NewTypedArray(ctx, 1, vc(args), src_p->class_id - JS_CLASS_UINT8C_ARRAY);
+            JS_FreeValue(ctx, args[0]);
+            if (JS_IsException(copy))
+                goto fail;
+            JS_FreeValue(ctx, src_obj);
+            src_obj = copy;
+        }
         /* otherwise, default behavior is slow but correct */
     } else {
         // can change |dst| as a side effect; per spec,
