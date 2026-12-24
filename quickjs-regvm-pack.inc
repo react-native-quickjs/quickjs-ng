@@ -632,6 +632,11 @@ static int pk_write_function1(BCWriterState *s, const JSFunctionBytecode *b, con
         JS_ThrowInternalError(s->ctx, "function without a register program");
         return -1;
     }
+    /* the register count an instruction needs is recorded in 15 bits (PkNeed) */
+    if (b->regvm_reg_count > 0x7fff) {
+        JS_ThrowInternalError(s->ctx, "a function has too many registers to be packed");
+        return -1;
+    }
     recent.n = 0;
     /* the scope links and the names of all variables serve direct eval only */
     scopes = false;
@@ -2206,7 +2211,7 @@ static bool pk_need(PkNeed *need, int op, const int32_t *ops, int n)
     b = (JSFunctionBytecode *)mem;
     need->count = 0;
     b->arg_count = b->var_count = b->var_ref_count = UINT16_MAX;
-    b->regvm_reg_count = REGVM_WIDE_REG_MAX + 1;
+    b->regvm_reg_count = REGVM_FRAME_REG_MAX;
     if (!regvm_slot_operands_ok(b, op, ops))
         return false;
     need->var_hi = regvm_var_slot_hi(op, ops);
@@ -2216,7 +2221,7 @@ static bool pk_need(PkNeed *need, int op, const int32_t *ops, int n)
             /* a slot is an operand or part of the opcode, and may stand for itself and the next one */
             for (k = i < 0 ? 0 : 1; k <= (i < 0 ? 5 : 2); k++) {
                 uint32_t v = (i < 0 ? 0 : (uint32_t)ops[i]) + k;
-                if (v >= least || v > (c == 3 ? REGVM_WIDE_REG_MAX + 1 : UINT16_MAX))
+                if (v >= least || v > (c == 3 ? REGVM_FRAME_REG_MAX : UINT16_MAX))
                     continue;
                 if (c == 0)
                     b->arg_count = v;
@@ -2231,7 +2236,7 @@ static bool pk_need(PkNeed *need, int op, const int32_t *ops, int n)
             }
         }
         b->arg_count = b->var_count = b->var_ref_count = UINT16_MAX;
-        b->regvm_reg_count = REGVM_WIDE_REG_MAX + 1;
+        b->regvm_reg_count = REGVM_FRAME_REG_MAX;
         if (least > 0x7fff)
             return false;
         need->count |= (uint64_t)least << (16 * c);
@@ -3824,7 +3829,7 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
     if (v[PK_H_ARGS] > UINT16_MAX || v[PK_H_VARS] > UINT16_MAX || v[PK_H_DEFARGS] > v[PK_H_ARGS] || v[PK_H_VREFS] > UINT16_MAX ||
         v[PK_H_CLOSURES] > UINT16_MAX || v[PK_H_CPOOL] > (int64_t)room || v[PK_H_FLAGS] >> (PK_FLAG_BITS + 2) || v[PK_H_VARAREA] > v[PK_H_VARS] + 1 ||
         v[PK_H_SITES] > UINT16_MAX || v[PK_H_TEMPLATES] > UINT16_MAX || v[PK_H_OBJATOMS] > s->idx_to_atom_count || v[PK_H_REGS] == 0 ||
-        v[PK_H_REGS] > REGVM_WIDE_REG_MAX + 1 || v[PK_H_CTL] > UINT16_MAX || v[PK_H_LEN] == 0 || v[PK_H_LEN] > (int64_t)room * 64 ||
+        v[PK_H_REGS] > REGVM_FRAME_REG_MAX || v[PK_H_CTL] > UINT16_MAX || v[PK_H_LEN] == 0 || v[PK_H_LEN] > (int64_t)room * 64 ||
         v[PK_H_LEN] > INT32_MAX / 16)
         goto bad;
     bc.arg_count = v[PK_H_ARGS];

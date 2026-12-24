@@ -89261,6 +89261,9 @@ static void regvm_fuse_inc_branch(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
    read in the other, which the builtin bundles require. */
 #define REGVM_WIRE_REG_SCALE 16
 #define REGVM_WIDE_REG_MAX 4095
+/* The most registers a frame has: the baseline tier puts deep expression stacks above the operand's reach and gets at them with slot_get and
+   slot_put, whose slot has 16 bits. */
+#define REGVM_FRAME_REG_MAX (UINT16_MAX + 1)
 
 static int regvm_encode_and_verify(JSContext *ctx, JSRegIR *ir, int wide,
                                    int reg_count, int cpool_count, int pic_count,
@@ -106040,7 +106043,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
                 bc_get_leb128_int(s, &regvm_len))
                 goto fail;
             if (reg_count <= 0 || ctl_count < 0 || regvm_len <= 0 ||
-                reg_count > REGVM_WIDE_REG_MAX + 1 || ctl_count > UINT16_MAX ||
+                reg_count > REGVM_FRAME_REG_MAX || ctl_count > UINT16_MAX ||
                 pic_count < 0 || pic_count > UINT16_MAX ||
                 regvm_len > INT32_MAX / 2) {
                 JS_ThrowSyntaxError(ctx, "invalid register program header");
