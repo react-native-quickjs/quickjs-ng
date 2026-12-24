@@ -76534,6 +76534,7 @@ static int regvm_ctl_bound(JSContext *ctx, const JSRegIR *ir, const uint8_t *bc,
 #define REGVM_ORIG_CYCLE 0xFC   /* the copy that breaks a cycle */
 #define REGVM_ORIG_SPLIT 0xFB   /* preserve a retiring home version */
 #define REGVM_ORIG_HOMECOPY 0xFA /* copy a value into a slot home */
+#define REGVM_ORIG_SHAPE 0xF9   /* a move of a stack shape in a baseline program */
 #ifdef QJS_REGVM_COUNT
 extern uint64_t js_regvm_move_by_origin[256];
 extern uint64_t js_regvm_moves_win;
@@ -88638,7 +88639,7 @@ static int regvm_arg_retarget_scan(const JSRegIR *ir, int v,
         const JSRegInsn *d = &ir->insns[def];
         uint8_t o = d->origin;
         if (o == REGVM_ORIG_PHI || o == REGVM_ORIG_CYCLE ||
-            o == REGVM_ORIG_SPLIT || o == REGVM_ORIG_HOMECOPY)
+            o == REGVM_ORIG_SPLIT || o == REGVM_ORIG_HOMECOPY || o == REGVM_ORIG_SHAPE)
             return -1;
     }
     /* Nothing from the producer to here may name the window, nor be a stack
@@ -88745,7 +88746,7 @@ static int regvm_arg_retarget(JSRegIR *ir, int v,
         } else {
             uint8_t o = ir->insns[def].origin;
             if (o == REGVM_ORIG_PHI || o == REGVM_ORIG_CYCLE ||
-                o == REGVM_ORIG_SPLIT || o == REGVM_ORIG_HOMECOPY)
+                o == REGVM_ORIG_SPLIT || o == REGVM_ORIG_HOMECOPY || o == REGVM_ORIG_SHAPE)
                 result = -1;
             else if (ir->aw_last_win >= def)
                 result = -1;
@@ -94243,6 +94244,65 @@ static int regvm_win_size(const JSRegIR *ir)
     return win_size;
 }
 
+/* Gives an access to one of the first four variables the opcode that names the slot, and every property access its site. Returns -1 if an
+   optimized program has too many sites. */
+static int regvm_slots_and_sites(JSFunctionDef *fd, JSRegIR *ir)
+{
+    int i, n_sites = 0;
+
+    for (i = 0; i < ir->n_insns; i++) {
+        JSRegInsn *in = &ir->insns[i];
+        const char *fmt, *sp;
+        int slot;
+
+        /* The operand that names the slot is dropped, and the ones behind it move down. */
+        switch (in->rop) {
+        case ROP_get_local_field:
+            slot = in->ops[1];
+            if (slot >= 0 && slot <= 3) {
+                in->rop = (uint16_t)(ROP_get_local_field_0 + slot);
+                in->ops[1] = in->ops[2];
+                in->ops[2] = in->ops[3];
+            }
+            break;
+        case ROP_get_local:
+            slot = in->ops[1];
+            if (slot >= 0 && slot <= 3)
+                in->rop = (uint16_t)(ROP_get_local_s0 + slot);
+            continue;
+        case ROP_put_local:
+        case ROP_put_local_xfer:
+            slot = in->ops[0];
+            if (slot >= 0 && slot <= 3) {
+                in->rop = (uint16_t)((in->rop == ROP_put_local ? ROP_put_local_s0 : ROP_put_local_xfer_s0) + slot);
+                in->ops[0] = in->ops[1];
+            }
+            continue;
+        default:
+            break;
+        }
+        /* Register property sites have their own dense namespace and never index the stack VM's IC table. The format says which operand is the
+           site: it differs between the generic and the fused spellings (`get_field` is "rras", `get_local_field_0` is "ras"), and the fused
+           chain read has two. A baseline program with more than 65,535 of them has REG_IC_NONE for the rest. */
+        fmt = regvm_rop_fmt[in->rop];
+        if (!fmt)
+            continue;
+        for (sp = fmt; *sp; sp++) {
+            if (*sp != 's')
+                continue;
+            if (n_sites >= UINT16_MAX) {
+                if (!fd->regvm_baseline)
+                    return -1;
+                in->ops[sp - fmt] = REG_IC_NONE;
+                continue;
+            }
+            in->ops[sp - fmt] = n_sites++;
+        }
+    }
+    fd->regvm_pic_count = n_sites;
+    return 0;
+}
+
 /* The baseline tier's stack-shape record: the source ids regvm_pushed chose
    (`src_id[j]`, with `dst_id[j]` the slot's depth), expanded into a parallel
    copy by `regvm_baseline_spill` once the stack area is known. Recorded before
@@ -95139,76 +95199,11 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     if (!fd->regvm_baseline && !fd->regvm_unfused)
         regvm_fuse_pairs(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                          bstart, n_blocks);
-    /* Slot-in-opcode for the fused frame read: for small slots the opcode names
-       the slot and the operand is dropped, shifting the atom and site down. */
-    for (i = 0; i < ir.n_insns; i++) {
-        JSRegInsn *in = &ir.insns[i];
-        int base = in->rop, slotpos = -1;
-
-        switch (base) {
-        case ROP_get_local_field: slotpos = 1; break;
-        case ROP_get_local:       slotpos = 1; break;
-        case ROP_put_local:       slotpos = 0; break;
-        case ROP_put_local_xfer:  slotpos = 0; break;
-        case ROP_get_arg:         slotpos = 1; break;
-        case ROP_put_arg:         slotpos = 0; break;
-        default: continue;
-        }
-        if (in->ops[slotpos] < 0 || in->ops[slotpos] > 3)
-            continue;
-        if (base == ROP_get_arg || base == ROP_put_arg)
-            continue;                       /* arg_buf is indexed separately */
-        switch (base) {
-        case ROP_get_local_field:
-            in->rop = (uint16_t)(ROP_get_local_field_0 + in->ops[slotpos]); break;
-        case ROP_get_local:
-            in->rop = (uint16_t)(ROP_get_local_s0 + in->ops[slotpos]); break;
-        case ROP_put_local:
-            in->rop = (uint16_t)(ROP_put_local_s0 + in->ops[slotpos]); break;
-        case ROP_put_local_xfer:
-            in->rop = (uint16_t)(ROP_put_local_xfer_s0 + in->ops[slotpos]); break;
-        }
-        if (base == ROP_get_local_field) {
-            in->ops[1] = in->ops[2];
-            in->ops[2] = in->ops[3];
-        } else if (slotpos == 0) {
-            in->ops[0] = in->ops[1];
-        }
-    }
-
-    /* Register property sites have their own dense namespace and never index
-       the stack VM's IC table. The site's operand position comes from the
-       format string: it differs between the generic and fused spellings
-       (`get_field` is "rras", `get_local_field_0` is "ras"). */
-    fd->regvm_pic_count = 0;
-    for (i = 0; i < ir.n_insns; i++) {
-        JSRegInsn *in = &ir.insns[i];
-        const char *fmt = regvm_rop_fmt[in->rop];
-        const char *sp;
-        int sitepos;
-
-        if (!fmt)
-            continue;
-        /* Every `s` operand gets its own dense site (the fused chain read has
-           two). The baseline tier names them too, so its hot code is cached
-           like any other; a baseline function with more than 65,535 property
-           reads keeps REG_IC_NONE for the rest instead of being refused. */
-        for (sp = fmt; (sp = strchr(sp, 's')) != NULL; sp++) {
-            sitepos = (int)(sp - fmt);
-            if (fd->regvm_baseline && fd->regvm_pic_count >= UINT16_MAX) {
-                in->ops[sitepos] = REG_IC_NONE;
-                continue;
-            }
-            if (fd->regvm_pic_count >= UINT16_MAX) {
-                /* More than 65,535 property sites in one function: refuse. */
-                REGVM_UNENCODABLE("too many PIC sites");
-                break;
-            }
-            in->ops[sitepos] = fd->regvm_pic_count++;
-        }
-    }
-    if (unencodable)
+    if (regvm_slots_and_sites(fd, &ir)) {
+        /* More than 65,535 property sites in one function: refuse. */
+        unc_why = "too many PIC sites";
         goto refused;
+    }
 
 #ifdef QJS_REGVM_COUNT
     for (i = 0; i + 1 < ir.n_insns; i++)
@@ -98293,6 +98288,8 @@ static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd)
  */
 
 #define REGVM_BASELINE_SPILL_TMPS 16
+/* The widest call window: that of a call with more than 255 arguments (see regvm_win_size). */
+#define REGVM_MAX_WINDOW 262
 
 static void regvm_baseline_layout(int max_depth, int win,
                                   JSRegBaselineLayout *L)
@@ -98310,6 +98307,19 @@ static void regvm_baseline_layout(int max_depth, int win,
     L->nreg = L->V + L->K;
     L->stack_base = L->V + L->K + 1 + win;
     L->total = L->stack_base + (need > L->V ? need - L->V : 0);
+}
+
+/* The last spill temporary, if each depth has a register whatever the call window turns out to be; else -1. */
+static int regvm_baseline_cycle_reg(int max_depth)
+{
+#ifdef QJS_REGVM_BASELINE_SPILL
+    return -1; /* a test of the path that spills */
+#else
+    JSRegBaselineLayout L;
+
+    regvm_baseline_layout(max_depth, REGVM_MAX_WINDOW, &L);
+    return L.V == max_depth + 1 ? L.V + L.K - 1 : -1;
+#endif
 }
 
 /* Does the baseline tier have a register lowering for this opcode? A pure
@@ -98772,6 +98782,42 @@ static int regvm_b_deep(const JSRegBlCtx *C, int32_t v)
     return v >= 0 && v < C->n_values && C->ireg[v] < 0;
 }
 
+/* The order in which the moves src[j] -> dst[j] of a stack shape keep every source until it is read. A cycle goes through the register `cyc`.
+   Writes pairs (destination, source) to `out`, which has room for 2 * REGVM_SHAPE_MAX of them, and returns their number. */
+static int regvm_order_shape(int n, const int *src, const int *dst, int cyc, int32_t (*out)[2])
+{
+    int from[REGVM_SHAPE_MAX], j, k, n_out = 0;
+    unsigned todo = 0;
+
+    for (j = 0; j < n; j++) {
+        from[j] = src[j];
+        if (src[j] != dst[j])
+            todo |= 1u << j;
+    }
+    while (todo) {
+        for (j = 0; j < n; j++) {
+            if (!(todo >> j & 1))
+                continue;
+            for (k = 0; k < n; k++)
+                if (k != j && (todo >> k & 1) && from[k] == dst[j])
+                    break;
+            if (k == n)
+                break;
+        }
+        if (j < n) {
+            out[n_out][0] = dst[j];
+            out[n_out++][1] = from[j];
+            todo &= ~(1u << j);
+        } else {
+            j = ctz32(todo);
+            out[n_out][0] = cyc;
+            out[n_out++][1] = from[j];
+            from[j] = cyc;
+        }
+    }
+    return n_out;
+}
+
 /* Expand the recorded parallel copy at `sh`. A deep source or destination
    moves through a spill temporary. */
 static int regvm_baseline_expand_shape(JSContext *ctx, JSRegBlOut *o,
@@ -98780,8 +98826,8 @@ static int regvm_baseline_expand_shape(JSContext *ctx, JSRegBlOut *o,
 {
     int sreg[REGVM_SHAPE_MAX], dreg[REGVM_SHAPE_MAX];
     int sdeep[REGVM_SHAPE_MAX], ddeep[REGVM_SHAPE_MAX];
-    int stmp[REGVM_SHAPE_MAX], dtmp[REGVM_SHAPE_MAX];
     int srslot[REGVM_SHAPE_MAX];
+    int32_t mv[2 * REGVM_SHAPE_MAX][2];
     int n = sh->ns, j, k2, npre = 0;
     int V = C->V;
 
@@ -98810,10 +98856,6 @@ static int regvm_baseline_expand_shape(JSContext *ctx, JSRegBlOut *o,
                               "(the limit is %d)", npre, C->K);
         return -1;
     }
-    for (j = 0; j < n; j++) {
-        stmp[j] = sreg[j];
-        dtmp[j] = dreg[j];
-    }
     for (j = 0; j < n; j++)
         if (sdeep[j]) {
             JSRegInsn *in = regvm_bl_add(o);
@@ -98821,51 +98863,12 @@ static int regvm_baseline_expand_shape(JSContext *ctx, JSRegBlOut *o,
                 return -1;
             regvm_bl_op2(in, ROP_slot_get, src_pc, sreg[j], srslot[j]);
         }
-    {
-        int done[REGVM_SHAPE_MAX], rem = n;
-        int cyc = C->base + (C->K > 0 ? C->K - 1 : 0);
-        for (j = 0; j < n; j++)
-            done[j] = 0;
-        while (rem > 0) {
-            int pick = -1, blocked;
-            for (j = 0; j < n && pick < 0; j++) {
-                if (done[j] || stmp[j] == dtmp[j])
-                    continue;
-                blocked = 0;
-                for (k2 = 0; k2 < n; k2++)
-                    if (!done[k2] && k2 != j && stmp[k2] == dtmp[j]) {
-                        blocked = 1;
-                        break;
-                    }
-                if (!blocked)
-                    pick = j;
-            }
-            if (pick < 0) {
-                /* a copyless cycle: rotate through the spare and retry */
-                int bumped = 0;
-                for (j = 0; j < n; j++)
-                    if (!done[j] && stmp[j] != dtmp[j]) {
-                        JSRegInsn *in = regvm_bl_add(o);
-                        if (!in)
-                            return -1;
-                        regvm_bl_op2(in, ROP_move, src_pc, cyc, stmp[j]);
-                        stmp[j] = cyc;
-                        bumped = 1;
-                        break;
-                    }
-                if (!bumped)
-                    rem = 0;
-                continue;
-            }
-            done[pick] = 1;
-            if (stmp[pick] != dtmp[pick]) {
-                JSRegInsn *in = regvm_bl_add(o);
-                if (!in)
-                    return -1;
-                regvm_bl_op2(in, ROP_move, src_pc, dtmp[pick], stmp[pick]);
-            }
-            rem--;
-        }
+    k2 = regvm_order_shape(n, sreg, dreg, C->base + (C->K > 0 ? C->K - 1 : 0), mv);
+    for (j = 0; j < k2; j++) {
+        JSRegInsn *in = regvm_bl_add(o);
+        if (!in)
+            return -1;
+        regvm_bl_op2(in, ROP_move, src_pc, mv[j][0], mv[j][1]);
     }
     for (j = 0; j < n; j++)
         if (ddeep[j]) {
@@ -99051,6 +99054,145 @@ static int regvm_baseline_spill(JSContext *ctx, JSRegIR *ir,
     return -1;
 }
 
+/* Writes the program when every depth has a register. The value at depth d is in register d all the time, so an instruction finds its operands
+   from the depth alone, and a jump moves nothing. What each instruction means is in regvm_lower_insn, as for the optimized programs.
+   Returns -1 with an exception, or with the reason in `pwhy` if there is no program. */
+static int regvm_baseline_walk(JSContext *ctx, JSFunctionDef *fd, const JSRegBaseline *B, int cycle_reg, const char **pwhy)
+{
+    const uint8_t *bc = B->bc;
+    int n_ids = B->max_depth + 1 + REGVM_BASELINE_SPILL_TMPS, rc = -1, b, i, j, pos, win_size, n_for_of = 0;
+    JSRegBaselineLayout L;
+    uint16_t *ctl_ops = NULL;
+    int *ident, *pc_to_insn;
+    JSRegIR ir;
+
+    memset(&ir, 0, sizeof(ir));
+    ir.ri = ctx->rt->regvm_rop_info;
+    ir.aw_last_win = -1;
+    ir.cap = fd->regvm_stack_insns + fd->regvm_stack_insns / 4 + 16;
+    ir.insns = lower_malloc(ctx, (size_t)ir.cap * sizeof(*ir.insns));
+    ident = lower_malloc(ctx, (size_t)n_ids * sizeof(*ident));
+    ir.aw_def = lower_malloc(ctx, (size_t)n_ids * sizeof(*ir.aw_def));
+    ir.aw_reads = lower_mallocz(ctx, (size_t)n_ids * sizeof(*ir.aw_reads));
+    pc_to_insn = lower_malloc(ctx, (size_t)B->bc_len * sizeof(*pc_to_insn)); /* set where a block starts, for only those are jumped to */
+    if (!ir.insns || !ident || !ir.aw_def || !ir.aw_reads || !pc_to_insn)
+        goto done;
+    ir.aw_n = n_ids;
+    for (i = 0; i < n_ids; i++) {
+        ident[i] = i;
+        ir.aw_def[i] = -1;
+    }
+    if (regvm_ctl_ops(ctx, fd, bc, B->bc_len, B->n_blocks, B->bstart, B->succ, B->in_depth, &ctl_ops))
+        goto done;
+
+    for (b = 0; b < B->n_blocks; b++) {
+        int d = B->in_depth[b];
+
+        pc_to_insn[B->bstart[b]] = d < 0 ? -1 : ir.n_insns;
+        if (d < 0)
+            continue;
+        if (fd->loop_marks && regvm_is_loop_head(b, B->pred_off, B->pred)) {
+            int32_t kind = JS_LOOP_HEAD_KIND + fd->loop_count;
+
+            for (i = 0; i < fd->label_count && !(fd->label_slots[i].ref_count > 0 && fd->label_slots[i].addr == B->bstart[b]); i++)
+                continue;
+            if (i == fd->label_count) {
+                JS_ThrowInternalError(ctx, "regvm: a loop head without a label");
+                goto done;
+            }
+            fd->loop_labels[fd->loop_count++] = i;
+            if (regvm_ir_add(ctx, &ir, ROP_debug, B->bstart[b], &kind, 1))
+                goto done;
+        }
+        for (pos = B->bstart[b]; pos < B->bstart[b + 1]; pos += short_opcode_info(bc[pos]).size) {
+            int op = bc[pos], np, ns, base, drops = 0;
+
+            regvm_effect(fd, bc, pos, &np, &ns);
+            base = d - np; /* the depths have been computed: there is no underflow */
+            if (regvm_baseline_is_shaper(bc, pos)) {
+                int src[REGVM_SHAPE_MAX];
+                int32_t mv[2 * REGVM_SHAPE_MAX][2];
+
+                assert(ns <= REGVM_SHAPE_MAX);
+                for (j = 0; j < ns; j++)
+                    src[j] = base + regvm_perm_of(op, j);
+                j = regvm_order_shape(ns, src, ident + base, cycle_reg, mv);
+                ir.next_origin = REGVM_ORIG_SHAPE;
+                for (i = 0; i < j; i++)
+                    if (regvm_ir_add(ctx, &ir, ROP_move, pos, mv[i], 2))
+                        goto done;
+                d = base + ns;
+                continue;
+            }
+            if (ctl_ops && ctl_ops[pos]) {
+                if (op == OP_drop) {
+                    if (regvm_ir_add(ctx, &ir, ROP_sentinel_drop, pos, NULL, 0))
+                        goto done;
+                    d = base;
+                    continue;
+                }
+                /* The entries of the finally bodies the return leaves are above the catch or the loop. The instruction itself takes a catch's
+                   entry away; a for-of's goes with the iterator_close behind it, and a for-await's here, as nothing else names it. */
+                for (j = 0; j < ctl_ops[pos] >> 2; j++)
+                    if (regvm_ir_add(ctx, &ir, ROP_sentinel_drop, pos, NULL, 0))
+                        goto done;
+                drops = (ctl_ops[pos] & 3) == REGVM_NIP_FOR_AWAIT;
+            }
+            if (regvm_lower_insn(ctx, &ir, bc, pos, ident + base, NULL, ns > 0 ? base : -1, base, fd, NULL, NULL, NULL, NULL, 0)) {
+                *pwhy = "the lowering has no register form for an instruction";
+                goto done;
+            }
+            if (drops && regvm_ir_add(ctx, &ir, ROP_sentinel_drop, pos, NULL, 0))
+                goto done;
+            /* the receiver stays where it is, which the argument index has to see */
+            if (np > 0 && regvm_keeps_receiver(op)) {
+                int32_t mv[2] = { base, base };
+                if (regvm_ir_add(ctx, &ir, ROP_move, pos, mv, 2))
+                    goto done;
+            }
+            d = base + ns;
+        }
+    }
+
+    if (regvm_ctl_bound(ctx, &ir, bc, B->bc_len, B->n_blocks, B->bstart, B->succ, ctl_ops, &fd->regvm_ctl_count))
+        goto done;
+    regvm_slots_and_sites(fd, &ir);
+    for (i = 0; i < ir.n_insns; i++)
+        n_for_of += ir.insns[i].rop == ROP_iter_start;
+    if (n_for_of > REGVM_MAX_CLOSES) { /* the interpreter's close-entry array is a fixed size */
+        *pwhy = "too many for-of loops";
+        goto done;
+    }
+    win_size = regvm_win_size(&ir);
+    regvm_baseline_layout(B->max_depth, win_size, &L);
+    if (L.V != B->max_depth + 1) {
+        JS_ThrowInternalError(ctx, "regvm: a call window of %d registers", win_size);
+        goto done;
+    }
+    fd->regvm_rcc = NULL;
+    fd->regvm_fill = NULL;
+    fd->regvm_fill_count = 0;
+    fd->regvm_src_pc = NULL;
+    if (regvm_encode_and_verify(ctx, &ir, 1 /* register operands are two bytes */, L.nreg, fd->cpool_count, fd->regvm_pic_count,
+                                ctx->rt->atom_size, L.nreg, ident, pc_to_insn, B->bc_len, win_size, -1, &fd->regvm_code, &fd->regvm_len,
+                                &fd->regvm_reg_count, NULL, &fd->regvm_rcc, &fd->regvm_src_pc, pwhy))
+        goto done;
+#if QJS_REGVM_THREAD
+    fd->regvm_all_threaded = regvm_code_all_threaded(ctx->rt->regvm_rop_info, fd->regvm_code, fd->regvm_len);
+#endif
+    fd->regvm_reg_count = L.total;
+    js_regvm_stats.encoded_funcs++;
+    rc = 0;
+ done:
+    lower_free(ctx, ctl_ops);
+    lower_free(ctx, pc_to_insn);
+    lower_free(ctx, ir.aw_reads);
+    lower_free(ctx, ir.aw_def);
+    lower_free(ctx, ident);
+    lower_free(ctx, ir.insns);
+    return rc;
+}
+
 /* The baseline builder: the CFG, an entry-depth dataflow, the identity value
    model, `js_regvm_encode` and the spill pass. It cannot refuse a
    parser-accepted shape. The encoder gets empty promotion, liveness, home,
@@ -99101,6 +99243,25 @@ static __exception int js_regvm_build_baseline(JSContext *ctx, JSFunctionDef *fd
         fd->loop_labels = js_malloc(ctx, sizeof(fd->loop_labels[0]) * max_int(n, 1));
         if (!fd->loop_labels)
             goto done;
+    }
+    i = regvm_baseline_cycle_reg(B.max_depth);
+    if (i >= 0) {
+        const char *why = NULL;
+
+        fd->regvm_baseline = 1;
+        fd->regvm_baseline_depth = B.max_depth;
+        /* no variable is promoted; a refused optimizing attempt may have left a smaller area */
+        fd->regvm_var_count = fd->var_count;
+        rc = regvm_baseline_walk(ctx, fd, &B, i, &why);
+        if (rc) {
+            if (!JS_HasException(ctx)) {
+                REGVM_VERIFY_DEAD_END(why ? why : "the baseline refused");
+                JS_ThrowInternalError(ctx, "regvm: baseline refused: %s", why ? why : "?");
+            }
+            goto done;
+        }
+        js_regvm_stats.baseline_funcs++;
+        goto done;
     }
     if (regvm_baseline_ident(ctx, &B))
         goto done;
@@ -99239,6 +99400,7 @@ static const char *regvm_move_origin_name(int o)
     case REGVM_ORIG_SPLIT: return "home-split";
     case REGVM_ORIG_HOMECOPY: return "home-copy";
     case REGVM_ORIG_LOWER: return "lowering";
+    case REGVM_ORIG_SHAPE: return "stack-shape";
     case OP_get_field2:    return "get_field2";
     case OP_dup:           return "dup";
     case OP_put_loc:       return "put_loc";
