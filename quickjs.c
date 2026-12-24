@@ -102335,6 +102335,21 @@ static bool js_compile_fast(JSRuntime *rt, int flags)
 }
 #endif
 
+/* Whether the memory ended while the code of a function was made or its constant was added to its parent: the parser goes on without a look, and
+   the code ends inside an instruction, or nobody has the function. */
+static bool js_parsed_code_failed(const JSFunctionDef *fd)
+{
+    struct list_head *el;
+
+    if (dbuf_error(&fd->byte_code) || (fd->parent && fd->parent_cpool_idx < 0))
+        return true;
+    list_for_each(el, &fd->child_list) {
+        if (js_parsed_code_failed(list_entry(el, JSFunctionDef, link)))
+            return true;
+    }
+    return false;
+}
+
 static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
                                  const char *input, size_t input_len,
                                  const char *filename, int line, int flags, int scope_idx)
@@ -102477,6 +102492,10 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         js_free_function_def(ctx, fd);
         lift_plan_free(ctx, lift_plan);
         goto fail1;
+    }
+    if (js_parsed_code_failed(fd)) {
+        JS_ThrowOutOfMemory(ctx);
+        goto fail;
     }
     if (lift_phase == 1) {
         LiftPlan *plan = lift_analyze(ctx, fd, s->lift_call_seq);
