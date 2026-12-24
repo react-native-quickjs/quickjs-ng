@@ -28,6 +28,7 @@ enum {
 typedef struct JSAotGenFunc {
     uint8_t digest[16];        /* the binding key */
     uint32_t code_crc;         /* IRVERIFY hash of the register program */
+    uint32_t head;             /* js_aot_head: known before a lazy body is read */
     int len;                   /* register program length in bytes */
     int reg_count;
     int ctl_count;

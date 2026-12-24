@@ -478,6 +478,8 @@ extern void qjs_aot_layout_fn_created(JSContext *ctx, JSValue fn,
 /* Whether a digest names the top-level function of a script the unit was generated from, evaluated for the first time (the unit
    marks it seen). Weak, so a build with no unit links. */
 extern int qjs_aot_unit_script(const uint8_t digest[16]) __attribute__((weak));
+/* Whether a function with this js_aot_head() may be one that the unit compiled or whose instances it lays out. Weak, so a build with no unit links. */
+extern int qjs_aot_unit_head(uint32_t head) __attribute__((weak));
 typedef struct JSString JSString;
 typedef struct JSString JSAtomStruct;
 typedef struct JSStringRope JSStringRope;
@@ -2239,6 +2241,7 @@ typedef struct JSFunctionBytecode {
        See js_materialize_function_body. */
     uint8_t is_lazy : 1;
     uint8_t lazy_has_debug : 1; /* the deferred region carries debug info */
+    uint8_t aot_not_in_unit : 1; /* is_lazy, and its js_aot_head() is not in the unit: the body waits for the first call */
 #if QJS_REGVM
     /* Compiled from source at run time: the register program is made at the first call. While is_lazy, `late` holds the resolved stack
        program and everything but the program is in place; afterwards `late_block` holds what the lowering allocated.
@@ -2644,6 +2647,8 @@ static inline uint32_t regvm_frame_regs(const JSFunctionBytecode *b)
 static void js_aot_digest(JSFunctionBytecode *b, uint8_t out[16]);
 #endif
 static void js_aot_bind(JSFunctionBytecode *b);
+static int aot_unit_present(void);
+static uint32_t js_aot_head(const JSFunctionBytecode *b);
 /* Recompute the parts of the call descriptor that depend on the frame's register
    count; `js_aot_bind` calls it after the unit publishes a wider count. */
 static void regvm_set_frame_shape(JSFunctionBytecode *b);
@@ -30936,6 +30941,24 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
     }
 }
 
+#if QJS_AOT
+/* A function object is made for a function whose body is still in the file. What compiled code learns about its functions when their objects
+   are made (the layout of a constructor's instances, the callees it calls directly) needs the digest, so a function of the unit gets its
+   body now. The others, most of a bundle, keep waiting for their first call. */
+static no_inline void js_aot_closure_body(JSContext *ctx, JSFunctionBytecode *b)
+{
+    if (b->aot_not_in_unit || b->is_late || b->lazy_failed)
+        return;
+    if (&qjs_aot_unit_head == NULL || !aot_unit_present() || !qjs_aot_unit_head(js_aot_head(b))) {
+        b->aot_not_in_unit = 1;
+        return;
+    }
+    /* a body that cannot be read fails again, with its error, at the first call */
+    if (js_materialize_function_body(b->realm, b))
+        JS_FreeValue(ctx, JS_GetException(ctx));
+}
+#endif
+
 /* With no frame (sf NULL), an argument variable is captured from cap_args (cap_argc values, undefined past them) as a detached
    reference holding its value: exact for a creator that never writes the variable, whose closures never write it either. */
 static JSValue js_closure2(JSContext *ctx, JSValue func_obj,
@@ -30952,6 +30975,10 @@ static JSValue js_closure2(JSContext *ctx, JSValue func_obj,
     p->u.func.function_bytecode = b;
     p->u.func.home_object = NULL;
     p->u.func.var_refs = NULL;
+#if QJS_AOT
+    if (unlikely(b->is_lazy))
+        js_aot_closure_body(ctx, b);
+#endif
     if (b->closure_var_count) {
         var_refs = js_mallocz(ctx, sizeof(var_refs[0]) * b->closure_var_count);
         if (!var_refs)
@@ -77314,6 +77341,21 @@ static void js_aot_digest_depth(JSFunctionBytecode *b, uint8_t out[16], int dept
         out[i] = (uint8_t)((i < 8 ? h0 : h1) >> ((i & 7) * 8));
 }
 
+/* A hash of the part of the digest that is known before the body is read (js_materialize_function_body). */
+static uint32_t js_aot_head(const JSFunctionBytecode *b)
+{
+    uint64_t h0 = 0x9E3779B97F4A7C15ULL, h1 = 0xC2B2AE3D27D4EB4FULL;
+
+    aot_hash_u32(&h0, &h1, b->regvm_len > 0 ? (uint32_t)b->regvm_len : 0);
+    aot_hash_u32(&h0, &h1, (uint32_t)b->regvm_reg_count);
+    aot_hash_u32(&h0, &h1, (uint32_t)b->arg_count);
+    aot_hash_u32(&h0, &h1, (uint32_t)b->var_count);
+    aot_hash_u32(&h0, &h1, (uint32_t)b->defined_arg_count);
+    aot_hash_u32(&h0, &h1, (uint32_t)b->func_kind);
+    aot_hash_u32(&h0, &h1, (uint32_t)b->cpool_count);
+    return (uint32_t)(h0 ^ (h0 >> 32));
+}
+
 static void js_aot_digest(JSFunctionBytecode *b, uint8_t out[16])
 {
     js_aot_digest_depth(b, out, 0);
@@ -81219,7 +81261,17 @@ QJS_AOT_STUB int qjs_aot_function_digest(JSValue fnv, uint8_t out[16])
     if (p->class_id != JS_CLASS_BYTECODE_FUNCTION)
         return 0;
     b = p->u.func.function_bytecode;
-    if (b->is_lazy || !b->regvm_compiled || b->regvm_len <= 0)
+    if (b->is_lazy) {
+        /* A body that is still in the file, as nothing has called the function: compiled code asks once whether it knows its callee, so the
+           body is read now. One compiled at run time is in no unit. */
+        if (js_is_late(b) || b->lazy_failed)
+            return 0;
+        if (js_materialize_function_body(b->realm, b)) {
+            JS_FreeValue(b->realm, JS_GetException(b->realm));
+            return 0;
+        }
+    }
+    if (!b->regvm_compiled || b->regvm_len <= 0)
         return 0;
     js_aot_digest(b, out);
     return 1;
@@ -82457,7 +82509,9 @@ QJS_AOT_STUB int qjs_aot_get_getter_fill(JSContext *ctx, JSValue recv, JSAtom at
     if (g == NULL || g->class_id != JS_CLASS_BYTECODE_FUNCTION)
         goto not_trivial;
     cb = g->u.func.function_bytecode;
-    if (cb->is_lazy || !regvm_trivial_getter(rt, cb))
+    if (cb->is_lazy)
+        return 0; /* it has no body before its first call: the site asks again */
+    if (!regvm_trivial_getter(rt, cb))
         goto not_trivial;
     fa = cb->acc_atom;
     if (cb->acc_state == 3) {
@@ -83988,7 +84042,7 @@ void qjs_aot_fused_learn(JSContext *ctx, JSObject *ctor, JSValue inst, const uin
         JS_VALUE_GET_TAG(inst) != JS_TAG_OBJECT)
         return;
     cb = ctor->u.func.function_bytecode;
-    if (cb->ctor_final_shape || cb->ctor_final_tries >= 4 || cb->regvm_code == NULL)
+    if (cb->ctor_final_shape || cb->ctor_final_tries >= 4 || cb->regvm_code == NULL || cb->is_lazy)
         return;
     if (cb->ctor_fn_shape == NULL && (ctor->shape->is_hashed || js_shape_try_hash(ctx, ctor->shape))) {
         /* No construct has gone through js_create_from_ctor_cap's learning (the instances came from compiled code): note the function
@@ -84094,6 +84148,8 @@ JSValue qjs_aot_wrap_init(JSContext *ctx, JSRegRun *caller_f, JSObject *co, JSVa
         if (wc[AOT_WC_CB] != (void *)cb) {
             uint32_t a_init, a_apply;
             wc[AOT_WC_CB] = NULL;
+            if (cb->is_lazy)
+                return JS_UNINITIALIZED;
             memcpy(&a_init, cb->regvm_code + init_off, 4);
             memcpy(&a_apply, cb->regvm_code + apply_off, 4);
             if (a_apply != JS_ATOM_apply || a_init == JS_ATOM_NULL)
@@ -84381,7 +84437,7 @@ static __attribute__((noinline, cold)) int aot_rv_build(JSRuntime *rt, JSFunctio
     nc[AOT_NC_REPOCH] = (void *)UINTPTR_MAX; /* no epoch is this: the prototype part is redone */
     nc[AOT_NC_RSHAPE] = NULL;
     if (ib->func_kind != JS_FUNC_NORMAL || ib->var_ref_count != 0 || ib->regvm_ctl_count != 0 ||
-        ib->regvm_code == NULL)
+        ib->regvm_code == NULL || ib->is_lazy)
         return 0;
     w = js_malloc_rt(rt, sizeof(*w));
     if (!w)
@@ -84709,7 +84765,7 @@ int qjs_aot_ctor_prime(JSContext *ctx, JSObject *ctor, const uint16_t *sites, co
         return 0;
     cb = ctor->u.func.function_bytecode;
     if (cb->is_derived_class_constructor || !(cb->aot_fn != NULL ? cb->aot_light : cb->regvm_light) ||
-        cb->regvm_code == NULL)
+        cb->regvm_code == NULL || cb->is_lazy)
         return 0;
     pic = regvm_pic_ensure(rt, cb);
     if (pic == NULL)
@@ -87176,6 +87232,7 @@ int js_aot_gen_collect(JSRuntime *rt, JSAotGenFunc **pout)
             } else {
                 g->eligible = AOT_GEN_ELIGIBLE;
                 js_aot_digest(b, g->digest);
+                g->head = js_aot_head(b);
                 g->code_crc = js_aot_code_crc(b);
                 g->len = b->regvm_len;
                 g->reg_count = b->regvm_reg_count;
@@ -107055,6 +107112,9 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
     JSLazySource *src = b->lazy_src;
     JSFunctionLayout layout;
     int ret;
+#if QJS_AOT && !defined(NDEBUG)
+    uint32_t head = js_aot_head(b);
+#endif
 
     assert(b->is_lazy);
 #if QJS_REGVM
@@ -107150,6 +107210,9 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
         js_fnbc_gc_update(ctx->rt, b);
         b->lazy_src = NULL;
         b->lazy_off = b->lazy_len = 0;
+#if QJS_AOT && !defined(NDEBUG)
+        assert(b->is_late || js_aot_head(b) == head); /* the unit's list was made from whole functions */
+#endif
         js_lazy_source_free(ctx->rt, src);
     } else {
         /* Leave lazy_src attached; free_function_bytecode releases it. Stay
