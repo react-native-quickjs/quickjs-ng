@@ -116199,7 +116199,16 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
         if (!lastIndexOf) {
             ret = string_indexof(p, p1, start);
         } else {
-            for (i = start;; i += inc) {
+            for (i = start;; i--) {
+#ifdef JS_SIMD
+                /* to the next place that has the first character, sixteen at a time */
+                if (v_len > 0 && !p->is_wide_char && !p1->is_wide_char) {
+                    while (i >= 15 && js_u8x16_first((js_u8x16)(js_u8x16_load(str8(p) + i - 15) == str8(p1)[0])) == 16)
+                        i -= 16;
+                    if (i < 0)
+                        break;
+                }
+#endif
                 if (!string_cmp(p, p1, i, 0, v_len)) {
                     ret = i;
                     break;
