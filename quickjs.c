@@ -39218,8 +39218,8 @@ static JSValue js_string_charCodeAt(JSContext *ctx, JSValueConst this_val,
                                      int argc, JSValueConst *argv);
 #if QJS_DRC && !QJS_AOT_PROFILE
 #define REGVM_DELEGATE_CALL 1
-static int regvm_delegate_call(JSContext *ctx, JSRegRun *f, uint8_t *rpc, int d, JSValueConst func, JSValueConst this_obj, int argc,
-                               JSValueConst *argv, JSValue *pres);
+static int regvm_delegate_call(JSContext *ctx, JSRegRun *f, uint8_t *rpc, int d, uint8_t *next, JSValueConst func, JSValueConst this_obj,
+                               int argc, JSValueConst *argv, JSValue *pres);
 /* Whether a method call of `func` may be the operand of a `yield*` that runs its body (see regvm_delegate_call). */
 static inline bool regvm_may_delegate(JSValueConst func)
 {
@@ -39237,7 +39237,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_method_slow(REGV
 
 #ifdef REGVM_DELEGATE_CALL
     if (regvm_may_delegate(FR(c))) {
-        int done = regvm_delegate_call(ctx, f, ip + 10, d, FR(c), FR(r), na, vc(oargv), &rv);
+        int done = regvm_delegate_call(ctx, f, ip + 10, d, NULL, FR(c), FR(r), na, vc(oargv), &rv);
 
         if (done < 0)
             T_FAIL();
@@ -55772,8 +55772,9 @@ static uint8_t *regvm_yield_star_next(uint8_t *p, int d)
    `next`. The register that the generator would be in gets the result object of that `next` instead, noted in ctx->delegate_result, and the
    two instructions that would use the generator hand it on: iter_start leaves it where it is and iterator_next gives it as its result. The
    code between them only copies registers, so nothing else sees it. Returns 1 when that was done, with the result object in *pres, 0 when
-   the call has to be made the general way, -1 for an exception. */
-static __attribute__((noinline)) int regvm_delegate_call(JSContext *ctx, JSRegRun *f, uint8_t *rpc, int d, JSValueConst func,
+   the call has to be made the general way, -1 for an exception. `next` is the address of that first `next` when the caller knows it, else
+   NULL: it is then looked for from *prpc on. */
+static __attribute__((noinline)) int regvm_delegate_call(JSContext *ctx, JSRegRun *f, uint8_t *rpc, int d, uint8_t *next, JSValueConst func,
                                                          JSValueConst this_obj, int argc, JSValueConst *argv, JSValue *pres)
 {
     JSRuntime *rt = ctx->rt;
@@ -55784,7 +55785,6 @@ static __attribute__((noinline)) int regvm_delegate_call(JSContext *ctx, JSRegRu
     JSShapeProperty *prs;
     JSProperty *pr;
     JSValue ret;
-    uint8_t *next;
 
     if (b->gen_yields != 2) {
         if (b->gen_yields == 1 || b->is_lazy || !b->regvm_compiled)
@@ -55804,8 +55804,7 @@ static __attribute__((noinline)) int regvm_delegate_call(JSContext *ctx, JSRegRu
     if (gp->class_id != JS_CLASS_OBJECT || gp->is_exotic || gp->shape->prop_count != 0 ||
         gp->shape->proto != JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_GENERATOR]))
         return 0;
-    next = regvm_yield_star_next(rpc, d);
-    if (next == NULL)
+    if (next == NULL && (next = regvm_yield_star_next(rpc, d)) == NULL)
         return 0;
 
     memset(&fs, 0, sizeof(fs));
@@ -83118,6 +83117,49 @@ int qjs_aot_object_template(JSContext *ctx, JSRegRun *f, int index, JSValue *out
     return qjs_aot_object_template_b(ctx, f->b, index, out);
 }
 
+/* The operand of a `yield*` in compiled code, a method call at `cap` with its first `next` at `next` (offsets in the caller's program):
+   regvm_delegate_call for a site known to be one. JS_UNINITIALIZED, having done nothing, when the generator has to be made. */
+JSValue qjs_aot_delegate_call(JSContext *ctx, JSRegRun *f, JSValue callee, JSValue this_obj, JSValue *argv, int na, uint32_t cap, uint32_t next)
+{
+#ifdef REGVM_DELEGATE_CALL
+    JSValue res;
+    int done;
+
+    if (!regvm_may_delegate(callee))
+        return JS_UNINITIALIZED;
+    f->cap_ip = f->b->regvm_code + cap;
+    done = regvm_delegate_call(ctx, f, NULL, 0, f->b->regvm_code + next, callee, this_obj, na, vc(argv), &res);
+    if (done != 0)
+        return done < 0 ? JS_EXCEPTION : res;
+#endif
+    return JS_UNINITIALIZED;
+}
+
+/* The start of the iteration of that `yield*`: 1 when `it` stands for a generator whose body has run, with the control entry pushed that
+   the instruction pushes. */
+QJS_AOT_STUB int qjs_aot_delegate_start(JSContext *ctx, JSRegRun *f, JSValue it)
+{
+    if (ctx->delegate_result == NULL || JS_VALUE_GET_TAG(it) != JS_TAG_OBJECT || JS_VALUE_GET_OBJ(it) != ctx->delegate_result ||
+        unlikely(f->nctl >= f->b->regvm_ctl_count))
+        return 0;
+    f->ctl[f->nctl].kind = REG_CTL_ITER;
+    f->ctl[f->nctl].reg = -1;
+    f->ctl[f->nctl].pc = 0;
+    f->ctl[f->nctl].iter = js_dup(it);
+    f->ctl[f->nctl].next = JS_UNDEFINED;
+    f->nctl++;
+    return 1;
+}
+
+/* Its first `next`: 1 when the body has run, and what stands for the generator is the result object. */
+QJS_AOT_STUB int qjs_aot_delegate_next(JSContext *ctx)
+{
+    if (ctx->delegate_result == NULL)
+        return 0;
+    ctx->delegate_result = NULL;
+    return 1;
+}
+
 /* A call from compiled code to a bytecode function the unit cannot enter natively (it builds an `arguments` object, reads closure
    variables, ...): what the step engine's `call` does for it, without decoding the instruction or going through the step. `cap` is
    the byte of the call in the caller's program (the backtrace position). JS_UNINITIALIZED, having done nothing, when the callee is
@@ -87429,6 +87471,17 @@ void js_aot_gen_free(JSRuntime *rt, JSAotGenFunc *arr, int n)
         }
     }
     js_free_rt(rt, arr);
+}
+
+int js_aot_gen_yield_star_next(const uint8_t *code, int off, int d)
+{
+#ifdef REGVM_DELEGATE_CALL
+    uint8_t *p = regvm_yield_star_next((uint8_t *)code + off, d);
+
+    return p == NULL ? -1 : (int)(p - code);
+#else
+    return -1;
+#endif
 }
 
 int js_aot_gen_insn_size(const uint8_t *code, int len, int off, int *p_op)

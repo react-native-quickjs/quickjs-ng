@@ -107,6 +107,10 @@ void js_aot_gen_free(JSRuntime *rt, JSAotGenFunc *arr, int n);
  */
 int js_aot_gen_insn_size(const uint8_t *code, int len, int off, int *p_op);
 
+/* The offset of the first iterator_next of a `yield*` whose operand is the result, in register byte offset `d`, of the call that ends at `off`;
+   -1 when the code there is not that of a `yield*`. */
+int js_aot_gen_yield_star_next(const uint8_t *code, int off, int d);
+
 /* One decoded register instruction for the template registry. `arg[i].kind`
    is the format character, `val` the raw operand and `off` its byte offset in
    the instruction (so a remapped atom can be re-read from live code). A

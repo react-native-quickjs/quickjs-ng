@@ -1330,7 +1330,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_call_method(uint8_t *ip, JSValue *fr, JSReg
 #endif
 #ifdef REGVM_DELEGATE_CALL
                 if (regvm_may_delegate(regs[c])) {
-                    int done = regvm_delegate_call(ctx, rf, rpc, d, regs[c], regs[r], na, vc(oargv), &ret_val);
+                    int done = regvm_delegate_call(ctx, rf, rpc, d, NULL, regs[c], regs[r], na, vc(oargv), &ret_val);
                     if (done < 0)
                         goto exception;
                     if (done > 0) {

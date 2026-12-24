@@ -648,6 +648,11 @@ QJS_AOT_STUB int qjs_aot_cursor_next(JSRegRun *f, JSValue arr, JSValue *out);
 /* The start and the close of a for-of or a destructuring over a pristine Array or string cursor, without the frame or the step: 1 when taken (see
    quickjs.c), 0 when the instruction's handler must run. */
 QJS_AOT_STUB int qjs_aot_iter_start_fast(JSContext *ctx, JSRegRun *f, JSValue it, JSValue *out);
+/* A `yield*` of a method call that makes a generator without a yield: the call (JS_UNINITIALIZED: not that case), the iteration's start and
+   its first `next` (0: not that case). */
+JSValue qjs_aot_delegate_call(JSContext *ctx, JSRegRun *f, JSValue callee, JSValue this_obj, JSValue *argv, int na, uint32_t cap, uint32_t next);
+QJS_AOT_STUB int qjs_aot_delegate_start(JSContext *ctx, JSRegRun *f, JSValue it);
+QJS_AOT_STUB int qjs_aot_delegate_next(JSContext *ctx);
 /* An array destructuring run without a control record over a pristine Array, and the record an exit inside the run rebuilds (see
    quickjs.c). */
 QJS_AOT_STUB int qjs_aot_arr_run_ok(JSContext *ctx, JSRegRun *f, JSValue it);
