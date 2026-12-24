@@ -8786,6 +8786,15 @@ static JSValue js_new_string_char(JSContext *ctx, uint16_t c)
 
             if (unlikely(JS_IsException(v)))
                 return v;
+            if (!is_digit(c)) {
+                /* the string of the atom, so that a property is found by it without a search for the name */
+                JSAtom atom = JS_NewAtomStr(ctx, JS_VALUE_GET_STRING(v));
+
+                if (unlikely(atom == JS_ATOM_NULL))
+                    return JS_ThrowOutOfMemory(ctx);
+                v = JS_AtomToString(ctx, atom);
+                JS_FreeAtom(ctx, atom);
+            }
             p = JS_VALUE_GET_STRING(v);
             rt->onechar[c] = p;
             JS_REF_COUNT(p)++; /* the table's permanent reference */
@@ -8810,6 +8819,8 @@ static JSValue js_sub_string(JSContext *ctx, JSString *p, int start, int end)
     if (len <= 0) {
         return js_empty_string(ctx->rt);
     }
+    if (len == 1)
+        return js_new_string_char(ctx, string_get(p, start));
     if (len > (JS_STRING_SLICE_LEN_MAX >> p->is_wide_char)) {
         if (p->kind == JS_STRING_KIND_SLICE) {
             slice = (void *)&p[1];
@@ -117819,24 +117830,37 @@ static JSValue js_string_split_body(JSContext *ctx, JSValueConst this_val,
             goto add_tail;
         goto done;
     }
+    if (r == 0) {
+        /* each character by itself */
+        uint32_t n = min_uint32(s, lim), i;
+
+        if (expand_fast_array(ctx, JS_VALUE_GET_OBJ(A), n))
+            goto exception;
+        for (i = 0; i < n; i++) {
+            T = js_new_string_char(ctx, string_get(sp, i));
+            if (JS_IsException(T) || add_fast_array_element(ctx, JS_VALUE_GET_OBJ(A), T, 0) < 0)
+                goto exception;
+        }
+        goto done;
+    }
     q = p;
-    for (q = p; (q += !r) <= s - r - !r; q = p = e + r) {
+    for (q = p; q <= s - r; q = p = e + r) {
         e = string_indexof(sp, rp, q);
         if (e < 0)
             break;
         T = js_sub_string(ctx, sp, p, e);
         if (JS_IsException(T))
             goto exception;
-        if (JS_CreateDataPropertyUint32(ctx, A, lengthA++, T, 0) < 0)
+        if (add_fast_array_element(ctx, JS_VALUE_GET_OBJ(A), T, 0) < 0)
             goto exception;
-        if (lengthA == lim)
+        if (++lengthA == lim)
             goto done;
     }
 add_tail:
     T = js_sub_string(ctx, sp, p, s);
     if (JS_IsException(T))
         goto exception;
-    if (JS_CreateDataPropertyUint32(ctx, A, lengthA++, T,0 ) < 0)
+    if (add_fast_array_element(ctx, JS_VALUE_GET_OBJ(A), T, 0) < 0)
         goto exception;
 done:
     JS_FreeValue(ctx, S);
