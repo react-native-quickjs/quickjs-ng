@@ -1141,7 +1141,7 @@ struct JSRuntime {
     struct {
         uint64_t read_ns; /* when the time zone was read */
         int32_t span[JS_TZ_CACHE]; /* the interval's number * 2 + 1, 0: empty */
-        int16_t offset[JS_TZ_CACHE]; /* minutes; JS_TZ_CHANGES: not one offset for all of the interval */
+        int32_t offset[JS_TZ_CACHE]; /* seconds; JS_TZ_CHANGES: not one offset for all of the interval */
     } tz_cache;
     /* The fields of the date asked for last: a program reads year, month, day, ... of one date in turn. */
     struct {
@@ -119282,7 +119282,8 @@ static uint64_t js_coarse_time_ns(void)
 }
 
 /* OS dependent. d = argv[0] is in ms from 1970. Return the difference
-   between UTC time and local time 'd' in minutes */
+   between UTC time and local time 'd' in seconds: local time was the time of
+   the sun before there were time zones, so its offsets are no whole minutes */
 static int getTimezoneOffset(int64_t time) {
 #if defined(_WIN32)
     DWORD r;
@@ -119291,13 +119292,13 @@ static int getTimezoneOffset(int64_t time) {
     if (r == TIME_ZONE_ID_INVALID)
         return 0;
     if (r == TIME_ZONE_ID_DAYLIGHT)
-         return (int)(t.Bias + t.DaylightBias);
-    return (int)t.Bias;
+         return (int)(t.Bias + t.DaylightBias) * 60;
+    return (int)t.Bias * 60;
 #else
     time_t ti;
     struct tm tm;
 
-    time /= 1000; /* convert to seconds */
+    time = (time - (time < 0 ? 999 : 0)) / 1000; /* convert to seconds, rounding down */
     if (sizeof(time_t) == 4) {
         /* on 32-bit systems, we need to clamp the time value to the
            range of `time_t`. This is better than truncating values to
@@ -119327,9 +119328,9 @@ static int getTimezoneOffset(int64_t time) {
     /* disable DST adjustment on the local tm struct */
     tm.tm_isdst = 0;
 
-    return (int)difftime(mktime(&gmt), mktime(&tm)) / 60;
+    return (int)difftime(mktime(&gmt), mktime(&tm));
 #else
-    return -tm.tm_gmtoff / 60;
+    return -tm.tm_gmtoff;
 #endif /* NO_TM_GMTOFF */
 #endif
 }
@@ -119339,7 +119340,7 @@ static int getTimezoneOffset(int64_t time) {
    shortest that is taken back lasts just under four days. An interval with different ends is not cached. The zone itself can change while the
    program runs (a phone that travels), so the cache is kept for one second. */
 #define JS_TZ_SPAN (3 * 86400)
-#define JS_TZ_CHANGES INT16_MIN
+#define JS_TZ_CHANGES INT32_MIN
 static int js_timezone_offset(JSRuntime *rt, int64_t time)
 {
     int64_t sec = time / 1000, n;
@@ -119368,7 +119369,7 @@ static int js_timezone_offset(JSRuntime *rt, int64_t time)
     return rt->tz_cache.offset[k];
 }
 
-/* The difference between UTC and local time, in minutes, at the local time `time` (ms from 1970 as if it were UTC). Where the offset changes
+/* The difference between UTC and local time, in seconds, at the local time `time` (ms from 1970 as if it were UTC). Where the offset changes
    nearby, a local time that comes twice is the first of the two, and one that is skipped is read with the offset before the change. */
 static int js_local_to_utc_offset(JSRuntime *rt, int64_t time)
 {
@@ -119379,8 +119380,8 @@ static int js_local_to_utc_offset(JSRuntime *rt, int64_t time)
         return js_timezone_offset(rt, time);
     before = js_timezone_offset(rt, time - day);
     after = js_timezone_offset(rt, time + day);
-    if (likely(before == after) || js_timezone_offset(rt, time + before * (int64_t)60000) == before ||
-        js_timezone_offset(rt, time + after * (int64_t)60000) != after)
+    if (likely(before == after) || js_timezone_offset(rt, time + before * (int64_t)1000) == before ||
+        js_timezone_offset(rt, time + after * (int64_t)1000) != after)
         return before;
     return after;
 }
@@ -131512,11 +131513,11 @@ static __exception int get_date_fields(JSContext *ctx, JSValueConst obj,
         d = dval;     /* assuming -8.64e15 <= dval <= -8.64e15 */
         if (is_local) {
             tz = -js_timezone_offset(ctx->rt, d);
-            d += tz * 60000;
+            d += tz * 1000;
         }
     }
 
-    fields[8] = tz;
+    fields[8] = tz / 60; /* what is shown of it: whole minutes */
     ctx->rt->date_cache.local_time = dval;
     ctx->rt->date_cache.local_left = is_local && !isnan(dval) ? JS_DATE_LOCAL_READS : 0;
     if (likely(ctx->rt->date_cache.valid && ctx->rt->date_cache.d == d)) {
@@ -131620,7 +131621,7 @@ static double set_date_fields(JSContext *ctx, double fields[minimum_length(7)], 
     /* adjust for local time and clip */
     if (is_local) {
         int64_t ti = tv < INT64_MIN ? INT64_MIN : tv >= 0x1p63 ? INT64_MAX : (int64_t)tv;
-        tv += js_local_to_utc_offset(ctx->rt, ti) * 60000;
+        tv += js_local_to_utc_offset(ctx->rt, ti) * 1000;
     }
     d = time_clip(tv);
 out:
@@ -132427,7 +132428,7 @@ static JSValue js_date_getTimezoneOffset(JSContext *ctx, JSValueConst this_val,
         return JS_NAN;
     else
         /* assuming -8.64e15 <= v <= -8.64e15 */
-        return js_int64(js_timezone_offset(ctx->rt, (int64_t)trunc(v)));
+        return js_int64(js_timezone_offset(ctx->rt, (int64_t)trunc(v)) / 60);
 }
 
 static JSValue js_date_getTime(JSContext *ctx, JSValueConst this_val,
