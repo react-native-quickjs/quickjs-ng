@@ -57313,6 +57313,7 @@ typedef struct JSFunctionDef {
     uint16_t regvm_fill_count;
 #if QJS_REGVM
     /* regvm-offset -> stack pc table, moved to the bytecode */
+    bool regvm_pc2line; /* `pc2line` is that of the register program */
     int32_t *regvm_src_pc;
 #endif
     /* Per-pc operand pops of each nip_catch, from compute_stack_size; NULL
@@ -73109,6 +73110,27 @@ static void resolve_emit_field(JSFunctionDef *s, DynBuf *bc_out,
     dbuf_put_u32(bc_out, atom);
 }
 
+/* The table of a register program is made from the positions of the stack program when the program is written (regvm_write_pc2line). A profiling
+   build keeps the stack table and src_pc, which maps a register offset to its stack pc (regvm_line_key). */
+#if QJS_REGVM && !QJS_AOT_PROFILE
+#define QJS_REGVM_PC2LINE 1
+#else
+#define QJS_REGVM_PC2LINE 0
+#endif
+
+static void put_pc2line(DynBuf *out, int diff_pc, int diff_line, int diff_col)
+{
+    if (diff_line >= PC2LINE_BASE && diff_line < PC2LINE_BASE + PC2LINE_RANGE && diff_pc <= PC2LINE_DIFF_PC_MAX) {
+        dbuf_putc(out, (diff_line - PC2LINE_BASE) + diff_pc * PC2LINE_RANGE + PC2LINE_OP_FIRST);
+    } else {
+        /* longer encoding */
+        dbuf_putc(out, 0);
+        dbuf_put_leb128(out, diff_pc);
+        dbuf_put_sleb128(out, diff_line);
+    }
+    dbuf_put_sleb128(out, diff_col);
+}
+
 static void compute_pc2line_info(JSFunctionDef *s)
 {
     if (s->source_loc_slots) {
@@ -73136,18 +73158,7 @@ static void compute_pc2line_info(JSFunctionDef *s)
             if (diff_line == 0 && diff_col == 0)
                 continue;
 
-            if (diff_line >= PC2LINE_BASE &&
-                diff_line < PC2LINE_BASE + PC2LINE_RANGE &&
-                diff_pc <= PC2LINE_DIFF_PC_MAX) {
-                dbuf_putc(&s->pc2line, (diff_line - PC2LINE_BASE) +
-                          diff_pc * PC2LINE_RANGE + PC2LINE_OP_FIRST);
-            } else {
-                /* longer encoding */
-                dbuf_putc(&s->pc2line, 0);
-                dbuf_put_leb128(&s->pc2line, diff_pc);
-                dbuf_put_sleb128(&s->pc2line, diff_line);
-            }
-            dbuf_put_sleb128(&s->pc2line, diff_col);
+            put_pc2line(&s->pc2line, diff_pc, diff_line, diff_col);
 
             last_pc = pc;
             last_line_num = line_num;
@@ -75236,10 +75247,11 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
     }
     js_free(ctx, u3_map);
     u3_map = NULL;
-    /* XXX: should delay until copying to runtime bytecode function */
+#if !QJS_REGVM_PC2LINE /* else js_lower_function does */
     compute_pc2line_info(s);
     js_free(ctx, s->source_loc_slots);
     s->source_loc_slots = NULL;
+#endif
     /* set the new byte code */
     dbuf_free(&s->byte_code);
     s->byte_code = bc_out;
@@ -90269,6 +90281,96 @@ static void regvm_fuse_inc_branch(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
     lower_free(ctx, is_target);
 }
 
+/* Whether an instruction is never the current one of a frame a stack trace walks: it calls nothing, throws nothing and polls nothing, so its
+   source position cannot be asked for. */
+static bool regvm_rop_unobserved(int op)
+{
+    switch (op) {
+    case ROP_move: case ROP_move_s: case ROP_move2: case ROP_move_xfer:
+    case ROP_load_i8: case ROP_load_i8_s: case ROP_load_i32:
+    case ROP_load_undefined: case ROP_load_null: case ROP_load_true: case ROP_load_false:
+    case ROP_load_const:
+    case ROP_get_arg: case ROP_get_arg2:
+    case ROP_get_local: case ROP_get_local_s0: case ROP_get_local_s1: case ROP_get_local_s2: case ROP_get_local_s3:
+    case ROP_put_local_xfer: case ROP_put_local_xfer_s0: case ROP_put_local_xfer_s1: case ROP_put_local_xfer_s2:
+    case ROP_put_local_xfer_s3:
+    case ROP_get_var_ref:
+    case ROP_return: case ROP_return_undefined:
+        return true;
+    default:
+        return false;
+    }
+}
+
+#if QJS_REGVM_PC2LINE
+/* Writes the table of positions of the register program: an entry at each instruction whose position can be asked for and is not that of the
+   entry before, and at each store in ROP_put_field2/3. A failed allocation just omits the positions. */
+static void regvm_write_pc2line(JSContext *ctx, JSFunctionDef *fd, const JSRegIR *ir, const int *insn_pc)
+{
+    SourceLocSlot *slots = fd->source_loc_slots;
+    int i, j, n = 0, at = 0, prev = 0, last_line = fd->line_num, last_col = fd->col_num, last_pc = 0;
+
+    dbuf_free(&fd->pc2line);
+    js_dbuf_init(ctx, &fd->pc2line);
+    fd->regvm_pc2line = true;
+    /* the positions that count, in the order of the stack program */
+    for (i = 0; slots && i < fd->source_loc_count; i++) {
+        if (slots[i].line_num < 0 || (int)slots[i].pc < last_pc || (slots[i].line_num == last_line && slots[i].col_num == last_col))
+            continue;
+        last_pc = slots[i].pc;
+        last_line = slots[i].line_num;
+        last_col = slots[i].col_num;
+        slots[n++] = slots[i];
+    }
+    if (n == 0)
+        return;
+    fd->source_loc_count = n;
+    last_line = fd->line_num;
+    last_col = fd->col_num;
+    last_pc = 0;
+    for (i = 0; i < ir->n_insns; i++) {
+        const JSRegInsn *in = &ir->insns[i];
+        int n_pos = in->rop == ROP_put_field2 ? 2 : in->rop == ROP_put_field3 ? 3 : 1;
+
+        if (regvm_rop_unobserved(in->rop))
+            continue;
+        for (j = 0; j < n_pos; j++) {
+            int spc = in->src_pc + (j == 0 ? 0 : j == 1 ? in->src_diff1 : in->src_diff2);
+            int pc = insn_pc[i] + (j == 0 ? 0 : REGVM_PUT_RUN_OFFSET(j)), line, col;
+
+            /* `at` is the number of positions up to spc. Instructions mostly follow the source, so it goes on from the one before. */
+            if (spc < prev) {
+                int hi = at;
+                at = 0;
+                while (at < hi) {
+                    int mid = (at + hi) >> 1;
+                    if ((int)slots[mid].pc <= spc)
+                        at = mid + 1;
+                    else
+                        hi = mid;
+                }
+            } else {
+                while (at < n && (int)slots[at].pc <= spc)
+                    at++;
+            }
+            prev = spc;
+            line = at > 0 ? slots[at - 1].line_num : fd->line_num;
+            col = at > 0 ? slots[at - 1].col_num : fd->col_num;
+            if (line == last_line && col == last_col)
+                continue;
+            put_pc2line(&fd->pc2line, pc - last_pc, line - last_line, col - last_col);
+            last_pc = pc;
+            last_line = line;
+            last_col = col;
+        }
+    }
+    if (dbuf_error(&fd->pc2line)) {
+        dbuf_free(&fd->pc2line);
+        js_dbuf_init(ctx, &fd->pc2line);
+    }
+}
+#endif
+
 /* Register operands are byte offsets: one wire byte reaches register 15, two
    reach register 4095. The narrow form's byte is a register index in wire
    units (REGVM_WIRE_REG_SCALE), so 16 registers is its bound in either value
@@ -90284,7 +90386,7 @@ static void regvm_fuse_inc_branch(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
    slot_put, whose slot has 16 bits. */
 #define REGVM_FRAME_REG_MAX (UINT16_MAX + 1)
 
-static int regvm_encode_and_verify(JSContext *ctx, JSRegIR *ir, int wide,
+static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *ir, int wide,
                                    int reg_count, int cpool_count, int pic_count,
                                    int atom_count, int n_values, const int *ireg,
                                    const int *pc_to_insn, int n_pcs,
@@ -90772,6 +90874,9 @@ static int regvm_encode_and_verify(JSContext *ctx, JSRegIR *ir, int wide,
     /* No read-back: the interpreter's bounded reader is the only parser of this
        stream. */
     n_decoded = ir->n_insns;
+#endif
+#if QJS_REGVM_PC2LINE
+    regvm_write_pc2line(ctx, fd, ir, insn_pc);
 #endif
 #if QJS_REGVM
     /* Register source positions: one stack pc per register-bytecode offset,
@@ -95318,7 +95423,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
             fd->regvm_src_pc = NULL;
             const char *enc_why = NULL;
 
-            er = regvm_encode_and_verify(ctx, &ir, 1 /* register operands
+            er = regvm_encode_and_verify(ctx, fd, &ir, 1 /* register operands
                                                               are two bytes */,
                                              reg_count,
                                              fd->cpool_count, fd->regvm_pic_count,
@@ -95329,7 +95434,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                                              &fd->regvm_reg_count,
                                              rcc_canon,
                                              &fd->regvm_rcc,
-                                             &fd->regvm_src_pc,
+                                             QJS_REGVM_PC2LINE ? NULL : &fd->regvm_src_pc,
                                              &enc_why);
 
             if (er == REGVM_REFUSED) {
@@ -99192,9 +99297,9 @@ static int regvm_baseline_walk(JSContext *ctx, JSFunctionDef *fd, const JSRegBas
     fd->regvm_fill = NULL;
     fd->regvm_fill_count = 0;
     fd->regvm_src_pc = NULL;
-    if (regvm_encode_and_verify(ctx, &ir, 1 /* register operands are two bytes */, L.nreg, fd->cpool_count, fd->regvm_pic_count,
+    if (regvm_encode_and_verify(ctx, fd, &ir, 1 /* register operands are two bytes */, L.nreg, fd->cpool_count, fd->regvm_pic_count,
                                 ctx->rt->atom_size, L.nreg, ident, pc_to_insn, B->bc_len, win_size, -1, &fd->regvm_code, &fd->regvm_len,
-                                &fd->regvm_reg_count, NULL, &fd->regvm_rcc, &fd->regvm_src_pc, pwhy))
+                                &fd->regvm_reg_count, NULL, &fd->regvm_rcc, QJS_REGVM_PC2LINE ? NULL : &fd->regvm_src_pc, pwhy))
         goto done;
     fd->regvm_reg_count = L.total;
     js_regvm_stats.encoded_funcs++;
@@ -99676,171 +99781,6 @@ static int add_module_variables(JSContext *ctx, JSFunctionDef *fd)
 }
 
 #if QJS_REGVM
-/* Whether an instruction is never the current one of a frame a stack trace walks: it calls nothing, throws nothing and polls nothing, so its
-   source position cannot be asked for. */
-static bool regvm_rop_unobserved(int op)
-{
-    switch (op) {
-    case ROP_move: case ROP_move_s: case ROP_move2: case ROP_move_xfer:
-    case ROP_load_i8: case ROP_load_i8_s: case ROP_load_i32:
-    case ROP_load_undefined: case ROP_load_null: case ROP_load_true: case ROP_load_false:
-    case ROP_load_const:
-    case ROP_get_arg: case ROP_get_arg2:
-    case ROP_get_local: case ROP_get_local_s0: case ROP_get_local_s1: case ROP_get_local_s2: case ROP_get_local_s3:
-    case ROP_put_local_xfer: case ROP_put_local_xfer_s0: case ROP_put_local_xfer_s1: case ROP_put_local_xfer_s2:
-    case ROP_put_local_xfer_s3:
-    case ROP_get_var_ref:
-    case ROP_return: case ROP_return_undefined:
-        return true;
-    default:
-        return false;
-    }
-}
-
-/* Rebuild a register-compiled function's pc2line table keyed by register
-   offset. Decode the stack-keyed table once, then emit an entry (in
-   compute_pc2line_info's encoding) at each instruction start whose source
-   position can be asked for and differs from the last entry's, and at each store in ROP_put_field2/3. `src_pc[off]` is the stack pc for
-   register offset `off`, or -1. */
-static void regvm_build_pc2line(JSContext *ctx, JSFunctionBytecode *b,
-                                const int32_t *src_pc)
-{
-    DynBuf out;
-    const uint8_t *p, *p_end;
-    uint32_t *tp = NULL;
-    int *tl = NULL, *tc = NULL;
-    int tn = 0, j, rc, prev_spc = 0, prev_lo = 0;
-    int line_num, col_num, last_line, last_col;
-    uint32_t last_pc;
-    int run_end = 0; /* of the last ROP_put_field2/3 */
-
-    if (!b->pc2line_buf || b->pc2line_len <= 0 || b->regvm_len <= 0)
-        return;
-
-    /* Decode the stack-keyed table into parallel arrays. Every entry is at
-       least two bytes, so pc2line_len bounds the entry count. */
-    tp = js_malloc(ctx, (size_t)(b->pc2line_len + 1) * sizeof(*tp));
-    tl = js_malloc(ctx, (size_t)(b->pc2line_len + 1) * sizeof(*tl));
-    tc = js_malloc(ctx, (size_t)(b->pc2line_len + 1) * sizeof(*tc));
-    if (!tp || !tl || !tc)
-        goto done;
-
-    p = b->pc2line_buf;
-    p_end = p + b->pc2line_len;
-    line_num = b->line_num;
-    col_num = b->col_num;
-    {
-        uint32_t pc = 0;
-        int32_t v;
-        while (p < p_end) {
-            unsigned int op = *p++;
-            uint32_t val;
-            if (op == 0) {
-                rc = get_leb128(&val, p, p_end);
-                if (rc < 0)
-                    goto done;
-                pc += val;
-                p += rc;
-                rc = get_sleb128(&v, p, p_end);
-                if (rc < 0)
-                    goto done;
-                p += rc;
-                line_num += v;
-            } else {
-                op -= PC2LINE_OP_FIRST;
-                pc += (op / PC2LINE_RANGE);
-                line_num += (op % PC2LINE_RANGE) + PC2LINE_BASE;
-            }
-            rc = get_sleb128(&v, p, p_end);
-            if (rc < 0)
-                goto done;
-            p += rc;
-            col_num += v;
-            tp[tn] = pc;
-            tl[tn] = line_num;
-            tc[tn] = col_num;
-            tn++;
-        }
-    }
-
-    js_dbuf_init(ctx, &out);
-    last_line = b->line_num;
-    last_col = b->col_num;
-    last_pc = 0;
-    for (j = 0; j < b->regvm_len; j++) {
-        int32_t spc = src_pc[j];
-        int lo, hi, line, col, diff_pc, diff_line, diff_col;
-        if (spc < 0)
-            continue; /* not an instruction start */
-        if (j >= run_end) {
-            if (regvm_rop_unobserved(b->regvm_code[j]))
-                continue;
-            if (b->regvm_code[j] == ROP_put_field2)
-                run_end = j + REGVM_PUT_RUN_OFFSET(2);
-            else if (b->regvm_code[j] == ROP_put_field3)
-                run_end = j + REGVM_PUT_RUN_OFFSET(3);
-        }
-        /* lo = the number of stack entries with pc <= spc. Instructions
-           mostly follow source order, so it advances from the previous
-           instruction's count and is searched only when spc goes back. */
-        if (spc >= prev_spc) {
-            lo = prev_lo;
-            while (lo < tn && (int32_t)tp[lo] <= spc)
-                lo++;
-        } else {
-            lo = 0;
-            hi = tn;
-            while (lo < hi) {
-                int mid = (lo + hi) >> 1;
-                if ((int32_t)tp[mid] <= spc)
-                    lo = mid + 1;
-                else
-                    hi = mid;
-            }
-        }
-        prev_spc = spc;
-        prev_lo = lo;
-        if (lo > 0) {
-            line = tl[lo - 1];
-            col = tc[lo - 1];
-        } else {
-            line = b->line_num;
-            col = b->col_num;
-        }
-        if (line == last_line && col == last_col)
-            continue;
-        diff_pc = j - (int)last_pc;
-        diff_line = line - last_line;
-        diff_col = col - last_col;
-        if (diff_line >= PC2LINE_BASE &&
-            diff_line < PC2LINE_BASE + PC2LINE_RANGE &&
-            diff_pc <= PC2LINE_DIFF_PC_MAX) {
-            dbuf_putc(&out, (diff_line - PC2LINE_BASE) +
-                      diff_pc * PC2LINE_RANGE + PC2LINE_OP_FIRST);
-        } else {
-            dbuf_putc(&out, 0);
-            dbuf_put_leb128(&out, diff_pc);
-            dbuf_put_sleb128(&out, diff_line);
-        }
-        dbuf_put_sleb128(&out, diff_col);
-        last_pc = (uint32_t)j;
-        last_line = line;
-        last_col = col;
-    }
-
-    if (!dbuf_error(&out)) {
-        js_free(ctx, b->pc2line_buf);
-        b->pc2line_buf = out.buf;
-        b->pc2line_len = out.size;
-        out.buf = NULL;
-        out.size = 0;
-    }
-    dbuf_free(&out);
- done:
-    js_free(ctx, tp);
-    js_free(ctx, tl);
-    js_free(ctx, tc);
-}
 #endif /* QJS_REGVM */
 
 /* create a function object from a function definition. The function
@@ -100891,6 +100831,12 @@ static __exception int js_lower_function(JSContext *ctx, JSFunctionDef *fd, int 
        decodes exactly, is fully classified, and has coherent targets. */
     if (js_regvm_scan(ctx, fd))
         return -1;
+#if QJS_REGVM_PC2LINE
+    if (!fd->regvm_pc2line) /* the program of an empty body */
+        compute_pc2line_info(fd);
+    js_free(ctx, fd->source_loc_slots);
+    fd->source_loc_slots = NULL;
+#endif
 #if defined(QJS_BC_VERIFY) && QJS_BC_VERIFY
     if (fd->regvm_compiled && js_regvm_verify(ctx, fd))
         return -1;
@@ -101078,17 +101024,6 @@ static void js_set_pc2line(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode
     if (!b->pc2line_buf)
         b->pc2line_buf = fd->pc2line.buf;
     b->pc2line_len = fd->pc2line.size;
-#if QJS_REGVM && !QJS_AOT_PROFILE
-    /* A register-compiled function's pc2line must be keyed by register offset. The
-       profiling build keeps the stack table and src_pc, which maps a register offset
-       to its stack pc (regvm_line_key). */
-    if (b->regvm_compiled && b->regvm_src_pc)
-        regvm_build_pc2line(ctx, b, b->regvm_src_pc);
-#endif
-#if QJS_REGVM && !QJS_AOT_PROFILE
-    js_free(ctx, b->regvm_src_pc);
-    b->regvm_src_pc = NULL;
-#endif
 }
 
 #if QJS_REGVM
