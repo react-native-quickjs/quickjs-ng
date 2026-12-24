@@ -63245,6 +63245,11 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
         break;
     default:
     invalid_lvalue:
+        /* the last opcode may be missing */
+        if (dbuf_error(&fd->byte_code)) {
+            JS_ThrowOutOfMemory(s->ctx);
+            return -1;
+        }
         if (tok == TOK_FOR) {
             return js_parse_error(s, "invalid for in/of left hand-side");
         } else if (tok == TOK_INC || tok == TOK_DEC) {

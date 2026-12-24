@@ -3014,6 +3014,83 @@ static void debugger_eval_in_frame(void)
 }
 #endif
 
+static long alloc_count, alloc_fail_at;
+
+static bool alloc_fails(void)
+{
+    return alloc_fail_at && ++alloc_count == alloc_fail_at;
+}
+
+static void *failing_calloc(void *opaque, size_t count, size_t size)
+{
+    return alloc_fails() ? NULL : calloc(count, size);
+}
+
+static void *failing_malloc(void *opaque, size_t size)
+{
+    return alloc_fails() ? NULL : malloc(size);
+}
+
+static void failing_free(void *opaque, void *ptr)
+{
+    free(ptr);
+}
+
+static void *failing_realloc(void *opaque, void *ptr, size_t size)
+{
+    return alloc_fails() ? NULL : realloc(ptr, size);
+}
+
+/* An allocation that fails while a program is parsed is no syntax error. */
+static void parse_out_of_memory(void)
+{
+    static const JSMallocFunctions mf = { failing_calloc, failing_malloc, failing_free, failing_realloc, NULL };
+    static const char warm[] = "(function () { return [1, 2].map((x) => { switch (x) { case 1: return `${x}`; default: return { x, y: [x] }; } }); })()";
+    static const char tail[] = "p.b = p.c = 1; })({})";
+    char code[8192];
+    int k, len, pad;
+    bool failed;
+    long n, runs = 0;
+
+    /* a buffer that grows is what fails, so the code before moves that along */
+    for (pad = 0; pad < 8; pad++) {
+        len = snprintf(code, sizeof(code), "(function (p) { ");
+        for (k = 0; k < pad * 8; k++)
+            len += snprintf(code + len, sizeof(code) - len, "p.a = p; ");
+        len += snprintf(code + len, sizeof(code) - len, "%s", tail);
+        for (n = 1, failed = true; failed; n++) {
+            JSRuntime *rt = JS_NewRuntime2(&mf, NULL);
+            JSContext *ctx = JS_NewContext(rt);
+            JSValue v;
+
+            /* the list of values to free has its size then: the engine aborts when that cannot grow */
+            for (k = 0; k < 2; k++) {
+                v = JS_Eval(ctx, warm, sizeof(warm) - 1, "<input>", 0);
+                assert(!JS_IsException(v));
+                JS_FreeValue(ctx, v);
+            }
+            alloc_count = 0;
+            alloc_fail_at = n;
+            v = JS_Eval(ctx, code, len, "<input>", 0);
+            failed = alloc_count >= n;
+            alloc_fail_at = 0;
+            if (JS_IsException(v)) {
+                JSValue e = JS_GetException(ctx);
+                const char *str = JS_ToCString(ctx, e);
+                /* the error itself may not have been made */
+                assert(!str || !strstr(str, "SyntaxError"));
+                JS_FreeCString(ctx, str);
+                JS_FreeValue(ctx, e);
+            }
+            JS_FreeValue(ctx, v);
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+            runs++;
+        }
+    }
+    assert(runs > 100);
+}
+
 int main(void)
 {
     cfunctions();
@@ -3021,6 +3098,7 @@ int main(void)
 #if JS_ENABLE_DEBUGGER
     debugger_eval_in_frame();
 #endif
+    parse_out_of_memory();
     async_call();
     async_call_stack_overflow();
     raw_context_global_var();
