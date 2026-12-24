@@ -56964,8 +56964,8 @@ typedef struct JSFunctionDef {
 
     JSVarDef *vars;
     uint32_t *vars_htab; // indexes into vars[]
+    struct JSScopeIndex *scope_index; /* or NULL: js_index_scopes */
     bool outer_resolved; /* the definition is of a function that waited, without its parents: each name that is a variable of one is in closure_var */
-    struct JSNameCache *name_cache; /* of the whole program, or NULL (scope_find) */
     struct JSTDZName *tdz_names; /* what the function and those in it take from around it (js_tdz_prove) */
     int tdz_name_count, tdz_name_size;
     int tdz_own_count; /* the first of them are those that the function uses itself, in the order of their first use. -1: there is no such list,
@@ -69950,6 +69950,7 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
     }
     js_free(ctx, fd->vars);
     js_free(ctx, fd->vars_htab); // XXX can probably be freed earlier?
+    js_free(ctx, fd->scope_index);
     js_free(ctx, fd->tdz_names);
     for(i = 0; i < fd->arg_count; i++) {
         JS_FreeAtom(ctx, fd->args[i].var_name);
@@ -70734,44 +70735,116 @@ static inline void capture_var(JSFunctionDef *s, JSVarDef *vd)
 }
 
 /* return the position of the next opcode */
-/* The variable a scope's chain reaches first with this name, found through the variable table instead of by walking the chain. After the
-   scope linkage is rebuilt, the chain of scope L holds the variables of L and of its enclosing scopes down to the body scope, the
-   latest declaration first, so the answer is the candidate with the nearest scope, and the latest of those. Only for a function with a
-   table, no `with` holder and no parameter-expression scope, where a chain has no special end. -1 when the chain has none; the
-   function-level scope is not searched, find_var answers it. */
-static int scope_chain_find(JSFunctionDef *fd, JSAtom name, int scope_level)
-{
-    uint32_t i, j, m, *p;
-    int best = -1, best_level = 0;
+/* The block variables of a function that has many, for the search of the one that a name means in a scope: they are sorted by name, then by
+   scope, and each knows the next one outside. Scopes are numbered in the order they open, so one contains those from its own number to that of
+   the last one inside it. */
+typedef struct JSScopeIndex {
+    uint32_t mask;
+    struct JSScopeName {
+        JSAtom name; /* JS_ATOM_NULL in a free slot */
+        int start, count;
+    } *names;
+    struct JSScopeVar {
+        int scope, scope_end;
+        int var_idx;
+        int outer; /* the position of the one of the same name in the innermost scope around this one, or -1 */
+    } vars[];
+} JSScopeIndex;
 
-    if (scope_level == 0)
-        return -1;
-    i = hash32(name);
-    j = 1;
-    m = fd->var_count + fd->var_count / 5;
-    m = UINT32_MAX >> clz32(m);
-    for (;;) {
-        int c, lvl, sc;
-        p = &fd->vars_htab[i & m];
-        if (*p == UINT32_MAX)
-            break;
-        c = (int)*p;
-        i += j;
-        j += 1;
-        if (fd->vars[c].var_name != name)
-            continue;
-        lvl = fd->vars[c].scope_level;
-        /* a scope has a higher number than the one around it: the innermost of those around `scope_level` has the highest */
-        if (lvl > scope_level || lvl <= 0 || lvl < best_level || (lvl == best_level && c < best))
-            continue;
-        for (sc = scope_level; sc > lvl; sc = fd->scopes[sc].parent)
-            ;
-        if (sc == lvl) {
-            best = c;
-            best_level = lvl;
+static struct JSScopeName *js_scope_name(const JSScopeIndex *x, JSAtom name)
+{
+    uint32_t i = hash32(name);
+
+    for (i ^= i >> 16;; i++) {
+        struct JSScopeName *n = &x->names[i & x->mask];
+        if (n->name == name || n->name == JS_ATOM_NULL)
+            return n;
+    }
+}
+
+/* Makes the index when the scopes are linked, where it pays and a scope sees every scope around it. Without memory there is none: the searches
+   then walk the scopes. Variables that are added later belong to the function, not to a block. */
+static void js_index_scopes(JSFunctionDef *fd)
+{
+    JSRuntime *rt = fd->ctx->rt;
+    JSScopeIndex *x;
+    int *scope_end;
+    int i, n = 0, scope;
+    uint32_t size;
+
+    if (fd->scope_index || !fd->vars_htab || fd->has_with_var || fd->has_parameter_expressions)
+        return;
+    for (i = 0; i < fd->var_count; i++)
+        n += fd->vars[i].scope_level > 0;
+    size = 2u << (31 - clz32(n * 2 + 1));
+    x = js_mallocz_rt(rt, sizeof(*x) + sizeof(x->vars[0]) * n + sizeof(x->names[0]) * size + sizeof(scope_end[0]) * fd->scope_count);
+    if (!x)
+        return;
+    x->names = (struct JSScopeName *)&x->vars[n];
+    x->mask = size - 1;
+    scope_end = (int *)&x->names[size];
+    for (i = 0; i < fd->scope_count; i++)
+        scope_end[i] = i;
+    for (i = fd->scope_count - 1; i > 0; i--) {
+        int parent = fd->scopes[i].parent;
+        if (parent >= 0 && scope_end[parent] < scope_end[i])
+            scope_end[parent] = scope_end[i];
+    }
+    for (i = 0; i < fd->var_count; i++) {
+        if (fd->vars[i].scope_level > 0 && fd->vars[i].var_name != JS_ATOM_NULL) {
+            struct JSScopeName *e = js_scope_name(x, fd->vars[i].var_name);
+            e->name = fd->vars[i].var_name;
+            e->count++;
         }
     }
-    return best;
+    for (i = n = 0; i < size; i++) {
+        x->names[i].start = n;
+        n += x->names[i].count;
+        x->names[i].count = 0;
+    }
+    for (scope = 1; scope < fd->scope_count; scope++) {
+        for (i = fd->scopes[scope].first; i >= 0 && fd->vars[i].scope_level == scope; i = fd->vars[i].scope_next) {
+            struct JSScopeName *e;
+            struct JSScopeVar *v;
+            int outer;
+
+            if (fd->vars[i].var_name == JS_ATOM_NULL)
+                continue;
+            e = js_scope_name(x, fd->vars[i].var_name);
+            v = &x->vars[e->start + e->count];
+            outer = e->count ? e->start + e->count - 1 : -1;
+            /* the chain has the last declaration of the scope first, and that is the one the name means */
+            if (outer >= 0 && x->vars[outer].scope == scope)
+                continue;
+            while (outer >= 0 && x->vars[outer].scope_end < scope)
+                outer = x->vars[outer].outer;
+            *v = (struct JSScopeVar){ scope, scope_end[scope], i, outer };
+            e->count++;
+        }
+    }
+    fd->scope_index = x;
+}
+
+/* The block variable that the name means in the scope, or -1. */
+static int js_scope_index_find(const JSScopeIndex *x, JSAtom name, int scope)
+{
+    const struct JSScopeName *e = js_scope_name(x, name);
+    const struct JSScopeVar *v = &x->vars[e->start];
+    int n = e->count, i;
+
+    /* the last one whose scope opens no later */
+    while (n > 1) {
+        int half = n >> 1;
+        v += v[half].scope <= scope ? half : 0;
+        n -= half;
+    }
+    if (n == 0 || v->scope > scope)
+        return -1;
+    for (i = v - x->vars; i >= 0; i = x->vars[i].outer) {
+        if (scope <= x->vars[i].scope_end)
+            return x->vars[i].var_idx;
+    }
+    return -1;
 }
 
 /* The end of a scope's variable chain (-1, or ARG_SCOPE_END when the chain runs through the argument scope), remembered per scope. */
@@ -70788,21 +70861,6 @@ static int scope_chain_end(JSFunctionDef *fd, int scope_level)
     return sc->tail_state == 1 ? ARG_SCOPE_END : -1;
 }
 
-/* A function with a variable table and no `with` holder names every variable it has in the table, so a name the table lacks cannot be
-   found by walking a scope chain; the walk is skipped and only the chain's end is needed. */
-/* The functions of a program ask for the same names in the same scopes around them, and each search in a function with many variables is long. */
-#define JS_NAME_CACHE_SIZE 4096 /* a power of two */
-#define JS_NAME_CACHE_SOURCE 100000 /* the program has a cache if its functions together have as much text */
-typedef struct JSNameCache {
-    struct {
-        JSFunctionDef *fd;
-        JSAtom name;
-        int scope_level, var_count;
-        int var_idx;  /* -1 if there is none */
-        bool in_scope; /* scope_chain_find found it, not find_var */
-    } entries[JS_NAME_CACHE_SIZE];
-} JSNameCache;
-
 /* Whether scope_find gives what a walk of the scopes would: no `with` object is in between, and every scope sees the whole function. */
 static inline bool scope_find_plain(const JSFunctionDef *fd)
 {
@@ -70812,39 +70870,20 @@ static inline bool scope_find_plain(const JSFunctionDef *fd)
 /* The variable or argument that `name` is in a scope of `fd`, for scope_find_plain functions. */
 static int scope_find(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope_level, bool *pin_scope)
 {
-    JSNameCache *c = fd->name_cache;
-    uint32_t i = 0;
     int idx;
 
-    if (c) {
-        i = hash32(name ^ ((uint32_t)scope_level << 20) ^ (uint32_t)((uintptr_t)fd >> 4)) & (JS_NAME_CACHE_SIZE - 1);
-        /* a variable that was added since can have the name */
-        if (c->entries[i].fd == fd && c->entries[i].name == name && c->entries[i].scope_level == scope_level &&
-            c->entries[i].var_count == fd->var_count) {
-            *pin_scope = c->entries[i].in_scope;
-            return c->entries[i].var_idx;
-        }
-    }
-    if (fd->vars_htab) {
-        idx = scope_chain_find(fd, name, scope_level);
+    if (fd->scope_index) {
+        idx = js_scope_index_find(fd->scope_index, name, scope_level);
     } else {
         for (idx = fd->scopes[scope_level].first; idx >= 0 && fd->vars[idx].var_name != name; idx = fd->vars[idx].scope_next)
             ;
     }
     *pin_scope = idx >= 0;
-    if (idx < 0)
-        idx = find_var(ctx, fd, name);
-    if (c) {
-        c->entries[i].fd = fd;
-        c->entries[i].name = name;
-        c->entries[i].scope_level = scope_level;
-        c->entries[i].var_count = fd->var_count;
-        c->entries[i].var_idx = idx;
-        c->entries[i].in_scope = *pin_scope;
-    }
-    return idx;
+    return idx >= 0 ? idx : find_var(ctx, fd, name);
 }
 
+/* A function with a variable table and no `with` holder names every variable it has in the table, so a name the table lacks cannot be
+   found by walking a scope chain; the walk is skipped and only the chain's end is needed. */
 static inline bool scope_walk_skippable(JSFunctionDef *fd, JSAtom var_name)
 {
     return fd->vars_htab != NULL && !fd->has_with_var && find_var_htab(fd, var_name) < 0;
@@ -99316,6 +99355,7 @@ static void js_link_scopes(JSFunctionDef *fd)
             vd->scope_next = fd->scopes[scope].first;
         }
     }
+    js_index_scopes(fd);
 }
 
 /*
@@ -99339,6 +99379,7 @@ typedef struct JSTDZEntry {
     JSAtom name;
     uint32_t seen; /* the last mark; 0 in an unused entry */
     int head;      /* the last variable of the name, or -1 for an argument only */
+    int top;       /* the first one that is not in a block, or -1 */
     bool found;   /* a variable of the whole function or an argument: js_tdz_find finds the name in every scope */
     bool matters; /* one of the variables is what the proof is about, or a function */
 } JSTDZEntry;
@@ -99435,7 +99476,7 @@ static int js_tdz_index(JSTDZState *st, JSFunctionDef *fd)
         if (!e)
             return -1;
         e->seen = st->own;
-        e->head = -1;
+        e->head = e->top = -1;
         e->found = !fd->has_parameter_expressions;   /* the argument scope sees none of these */
         e->matters = false;
     }
@@ -99447,9 +99488,11 @@ static int js_tdz_index(JSTDZState *st, JSFunctionDef *fd)
         if (e->seen == st->own) {
             st->next[i] = e->head;
         } else {
-            st->next[i] = -1;
+            st->next[i] = e->top = -1;
             e->found = e->matters = false;
         }
+        if (fd->vars[i].scope_level == 0 && e->top < 0)
+            e->top = i;
         e->seen = st->own;
         e->head = i;
         e->found |= fd->vars[i].scope_level == 0 && !fd->has_parameter_expressions;
@@ -99471,16 +99514,16 @@ static int js_tdz_index(JSTDZState *st, JSFunctionDef *fd)
    argument: the parameters are initialized before the body starts, so its accesses need no proof. */
 static int js_tdz_find(const JSTDZState *st, JSFunctionDef *fd, JSAtom name, int scope)
 {
-    int i, best = -1, best_scope = -1, top = -1;
+    int i, best = -1, best_scope = -1;
     const JSTDZEntry *e = js_tdz_lookup(st, name);
 
     if (e->seen != st->own)
         return TDZ_NOT_FOUND;
-    for (i = e->head; i >= 0; i = st->next[i]) {
+    if (fd->scope_index)
+        best = js_scope_index_find(fd->scope_index, name, scope);
+    else for (i = e->head; i >= 0; i = st->next[i]) {
         int level = fd->vars[i].scope_level;
 
-        if (level == 0)
-            top = i;
         if (level > best_scope && level <= scope && scope <= st->scope_end[level] && (level > 0 || st->to_top[scope])) {
             best = i;
             best_scope = level;
@@ -99490,8 +99533,8 @@ static int js_tdz_find(const JSTDZState *st, JSFunctionDef *fd, JSAtom name, int
         return best;
     if (fd->has_parameter_expressions && scope >= ARG_SCOPE_INDEX && scope <= st->scope_end[ARG_SCOPE_INDEX])
         return TDZ_NOT_FOUND;
-    if (top >= 0)
-        return top;
+    if (e->top >= 0)
+        return e->top;
     for (i = 0; i < fd->arg_count; i++) {
         if (fd->args[i].var_name == name)
             return TDZ_ARGUMENT;
@@ -101045,6 +101088,7 @@ static __exception int js_late_resolve(JSContext *ctx, JSFunctionBytecode *b)
         }
     }
     fd->var_count = fd->var_size = b->var_count;
+    js_index_scopes(fd);
     fd->var_ref_count = b->var_ref_count;
     fd->closure_var = b->closure_var;
     fd->closure_var_count = b->closure_var_count;
@@ -101087,6 +101131,7 @@ static __exception int js_late_resolve(JSContext *ctx, JSFunctionBytecode *b)
     js_free(ctx, fd->args);
     js_free(ctx, fd->vars);
     js_free(ctx, fd->vars_htab);
+    js_free(ctx, fd->scope_index);
     js_fnbc_gc_update(ctx->rt, b);
     if (ret) {
         JS_FreeValue(ctx, pending);
@@ -101600,7 +101645,6 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 
         fd1 = list_entry(el, JSFunctionDef, link);
         cpool_idx = fd1->parent_cpool_idx;
-        fd1->name_cache = fd->name_cache;
         fd1->source_text = fd->source_text;
         fd1->source_start = fd->source_start;
         func_obj = js_create_function(ctx, fd1);
@@ -101749,6 +101793,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
         js_free(ctx, fd->args);
         js_free(ctx, fd->vars);
         js_free(ctx, fd->vars_htab);
+        js_free(ctx, fd->scope_index);
     }
     b->cpool_count = fd->cpool_count;
     if (b->cpool_count) {
@@ -103076,7 +103121,6 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     bool is_strict_mode;
     LiftPlan *lift_plan = NULL;
     JSSourceText *source_text;
-    JSNameCache *name_cache;
     int lift_phase = 0;
     bool parse_again = false, scan_all = false, in_build_stack_trace = ctx->rt->in_build_stack_trace;
 
@@ -103233,10 +103277,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         goto fail1;
     }
     source_text = fd->source_text;
-    name_cache = s->fn_total >= JS_NAME_CACHE_SOURCE ? js_mallocz_rt(ctx->rt, sizeof(*name_cache)) : NULL; /* it goes without */
-    fd->name_cache = name_cache;
     fun_obj = js_create_function(ctx, fd);
-    js_free(ctx, name_cache);
     js_free_source_text(ctx->rt, source_text); /* the functions have it */
     if (JS_IsException(fun_obj))
         goto fail1;
