@@ -2251,6 +2251,8 @@ typedef struct JSFunctionBytecode {
        A function that is_lazy and has a program runs a baseline one: `late_block` is its JSBaselineBlock, and a later call replaces it.
        See js_lower_late_function. */
     uint8_t is_late : 1;
+    /* is_late and is_lazy: the names in what `late` holds are not resolved yet either (js_late_resolve) */
+    uint8_t late_names : 1;
     uint8_t late_no_scan : 1; /* js_aot_facts_eval_scan had no need to read the script it is part of */
 #endif
 #if QJS_REGVM
@@ -56957,8 +56959,12 @@ typedef struct JSFunctionDef {
 
     JSVarDef *vars;
     uint32_t *vars_htab; // indexes into vars[]
+    bool outer_resolved; /* the definition is of a function that waited, without its parents: each name that is a variable of one is in closure_var */
+    struct JSNameCache *name_cache; /* of the whole program, or NULL (scope_find) */
     struct JSTDZName *tdz_names; /* what the function and those in it take from around it (js_tdz_prove) */
     int tdz_name_count, tdz_name_size;
+    int tdz_own_count; /* the first of them are those that the function uses itself, in the order of their first use. -1: there is no such list,
+                          or it is not all that the resolution of the names does to the functions around (js_resolve_outer_names) */
     bool has_with_var; /* some variable is a `with` object holder */
     int var_size; /* allocated size for vars[] */
     int var_count;
@@ -69711,6 +69717,7 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
     /* insert in parent list */
     fd->parent = parent;
     fd->parent_cpool_idx = -1;
+    fd->tdz_own_count = -1;
     if (parent) {
         list_add_tail(&fd->link, &parent->child_list);
         fd->is_strict_mode = parent->is_strict_mode;
@@ -70659,7 +70666,7 @@ static inline void capture_var(JSFunctionDef *s, JSVarDef *vd)
 static int scope_chain_find(JSFunctionDef *fd, JSAtom name, int scope_level)
 {
     uint32_t i, j, m, *p;
-    int best = -1, best_depth = 0x7fffffff;
+    int best = -1, best_level = 0;
 
     if (scope_level == 0)
         return -1;
@@ -70668,7 +70675,7 @@ static int scope_chain_find(JSFunctionDef *fd, JSAtom name, int scope_level)
     m = fd->var_count + fd->var_count / 5;
     m = UINT32_MAX >> clz32(m);
     for (;;) {
-        int c, lvl, depth, sc;
+        int c, lvl, sc;
         p = &fd->vars_htab[i & m];
         if (*p == UINT32_MAX)
             break;
@@ -70678,25 +70685,17 @@ static int scope_chain_find(JSFunctionDef *fd, JSAtom name, int scope_level)
         if (fd->vars[c].var_name != name)
             continue;
         lvl = fd->vars[c].scope_level;
-        if (lvl <= 0)
+        /* a scope has a higher number than the one around it: the innermost of those around `scope_level` has the highest */
+        if (lvl > scope_level || lvl <= 0 || lvl < best_level || (lvl == best_level && c < best))
             continue;
-        depth = 0;
-        for (sc = scope_level; sc > 0 && sc != lvl; sc = fd->scopes[sc].parent)
-            depth++;
-        if (sc != lvl)
-            continue;
-        if (depth < best_depth || (depth == best_depth && c > best)) {
+        for (sc = scope_level; sc > lvl; sc = fd->scopes[sc].parent)
+            ;
+        if (sc == lvl) {
             best = c;
-            best_depth = depth;
+            best_level = lvl;
         }
     }
     return best;
-}
-
-/* Whether the chain of a function's scopes can be searched through its variable table (scope_chain_find). */
-static inline bool scope_find_usable(JSFunctionDef *fd)
-{
-    return fd->vars_htab != NULL && !fd->has_with_var && !fd->has_parameter_expressions;
 }
 
 /* The end of a scope's variable chain (-1, or ARG_SCOPE_END when the chain runs through the argument scope), remembered per scope. */
@@ -70715,6 +70714,61 @@ static int scope_chain_end(JSFunctionDef *fd, int scope_level)
 
 /* A function with a variable table and no `with` holder names every variable it has in the table, so a name the table lacks cannot be
    found by walking a scope chain; the walk is skipped and only the chain's end is needed. */
+/* The functions of a program ask for the same names in the same scopes around them, and each search in a function with many variables is long. */
+#define JS_NAME_CACHE_SIZE 4096 /* a power of two */
+#define JS_NAME_CACHE_SOURCE 100000 /* the program has a cache if its functions together have as much text */
+typedef struct JSNameCache {
+    struct {
+        JSFunctionDef *fd;
+        JSAtom name;
+        int scope_level, var_count;
+        int var_idx;  /* -1 if there is none */
+        bool in_scope; /* scope_chain_find found it, not find_var */
+    } entries[JS_NAME_CACHE_SIZE];
+} JSNameCache;
+
+/* Whether scope_find gives what a walk of the scopes would: no `with` object is in between, and every scope sees the whole function. */
+static inline bool scope_find_plain(const JSFunctionDef *fd)
+{
+    return !fd->has_with_var && !fd->has_parameter_expressions;
+}
+
+/* The variable or argument that `name` is in a scope of `fd`, for scope_find_plain functions. */
+static int scope_find(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope_level, bool *pin_scope)
+{
+    JSNameCache *c = fd->name_cache;
+    uint32_t i = 0;
+    int idx;
+
+    if (c) {
+        i = hash32(name ^ ((uint32_t)scope_level << 20) ^ (uint32_t)((uintptr_t)fd >> 4)) & (JS_NAME_CACHE_SIZE - 1);
+        /* a variable that was added since can have the name */
+        if (c->entries[i].fd == fd && c->entries[i].name == name && c->entries[i].scope_level == scope_level &&
+            c->entries[i].var_count == fd->var_count) {
+            *pin_scope = c->entries[i].in_scope;
+            return c->entries[i].var_idx;
+        }
+    }
+    if (fd->vars_htab) {
+        idx = scope_chain_find(fd, name, scope_level);
+    } else {
+        for (idx = fd->scopes[scope_level].first; idx >= 0 && fd->vars[idx].var_name != name; idx = fd->vars[idx].scope_next)
+            ;
+    }
+    *pin_scope = idx >= 0;
+    if (idx < 0)
+        idx = find_var(ctx, fd, name);
+    if (c) {
+        c->entries[i].fd = fd;
+        c->entries[i].name = name;
+        c->entries[i].scope_level = scope_level;
+        c->entries[i].var_count = fd->var_count;
+        c->entries[i].var_idx = idx;
+        c->entries[i].in_scope = *pin_scope;
+    }
+    return idx;
+}
+
 static inline bool scope_walk_skippable(JSFunctionDef *fd, JSAtom var_name)
 {
     return fd->vars_htab != NULL && !fd->has_with_var && find_var_htab(fd, var_name) < 0;
@@ -70766,16 +70820,14 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
     /* resolve local scoped variables */
     var_idx = -1;
     idx = s->scopes[scope_level].first;
-    if (scope_find_usable(s)) {
-        int f = scope_chain_find(s, var_name, scope_level);
+    if (scope_find_plain(s)) {
+        bool in_scope;
 
+        var_idx = scope_find(ctx, s, var_name, scope_level, &in_scope);
         idx = -1;
-        if (f >= 0) {
-            if ((op == OP_scope_put_var || op == OP_scope_make_ref) && s->vars[f].is_const) {
-                emit_const_store(ctx, bc, var_name, s->vars[f].is_lexical ? OP_get_loc_check : 0, f);
-                goto done;
-            }
-            var_idx = f;
+        if (in_scope && (op == OP_scope_put_var || op == OP_scope_make_ref) && s->vars[var_idx].is_const) {
+            emit_const_store(ctx, bc, var_name, s->vars[var_idx].is_lexical ? OP_get_loc_check : 0, var_idx);
+            goto done;
         }
     } else if (idx >= 0 && scope_walk_skippable(s, var_name)) {
         idx = scope_chain_end(s, scope_level);
@@ -70804,7 +70856,7 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
     if (var_idx < 0) {
         /* argument scope: variables are not visible but pseudo
            variables are visible */
-        if (!is_arg_scope) {
+        if (!is_arg_scope && !scope_find_plain(s)) {
             var_idx = find_body_var(ctx, s, var_name);
         }
 
@@ -70943,18 +70995,23 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
         scope_level = fd->parent_scope_level;
         fd = fd->parent;
         idx = fd->scopes[scope_level].first;
-        if (scope_find_usable(fd)) {
-            int f = scope_chain_find(fd, var_name, scope_level);
+        if (scope_find_plain(fd)) {
+            bool in_scope;
+            int f = scope_find(ctx, fd, var_name, scope_level, &in_scope);
 
-            idx = -1;
             if (f >= 0) {
-                vd = &fd->vars[f];
-                if ((op == OP_scope_put_var || op == OP_scope_make_ref) && vd->is_const && !vd->is_lexical) {
-                    emit_const_store(ctx, bc, var_name, 0, 0);
-                    goto done;
+                if (in_scope) {
+                    vd = &fd->vars[f];
+                    if ((op == OP_scope_put_var || op == OP_scope_make_ref) && vd->is_const && !vd->is_lexical) {
+                        emit_const_store(ctx, bc, var_name, 0, 0);
+                        goto done;
+                    }
                 }
                 var_idx = f;
+                break;
             }
+            is_arg_scope = false;
+            goto not_a_var;
         } else if (idx >= 0 && scope_walk_skippable(fd, var_name)) {
             idx = scope_chain_end(fd, scope_level);
         }
@@ -70990,6 +71047,7 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
             if (var_idx >= 0)
                 break;
         }
+    not_a_var:
         if (is_pseudo_var) {
             var_idx = resolve_pseudo_var(ctx, fd, var_name);
             if (var_idx >= 0)
@@ -71034,10 +71092,11 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
     }
 
     /* check direct eval scope (in the closure of the eval function
-       which is necessarily at the top level) */
+       which is necessarily at the top level), or what js_resolve_outer_names
+       found for a function that waited, which has no parent any more */
     if (!fd)
         fd = s;
-    if (var_idx < 0 && fd->is_eval) {
+    if (var_idx < 0 && (fd->is_eval || fd->outer_resolved)) {
         int idx1;
         for (idx1 = 0; idx1 < fd->closure_var_count; idx1++) {
             JSClosureVar *cv = &fd->closure_var[idx1];
@@ -99196,7 +99255,8 @@ static void js_link_scopes(JSFunctionDef *fd)
  */
 typedef struct JSTDZName {
     JSAtom name;
-    int scope; /* in the function around */
+    uint32_t scope : 31; /* where the function itself uses it; for a name that only functions inside it take, no number */
+    uint32_t put : 1;    /* and assigns it there */
 } JSTDZName;
 
 typedef struct JSTDZEntry {
@@ -99402,15 +99462,16 @@ static void js_tdz_runnable(JSTDZFunc *f, int cpool_idx)
         return;
     f->run[cpool_idx] = f->event;
     for (i = 0; i < c->tdz_name_count; i++)
-        js_tdz_use(f, js_tdz_find_matters(f->st, f->fd, c->tdz_names[i].name, c->tdz_names[i].scope));
+        js_tdz_use(f, js_tdz_find_matters(f->st, f->fd, c->tdz_names[i].name, c->parent_scope_level));
 }
 
-static int js_tdz_add_name(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
+static int js_tdz_add_name(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope, bool put)
 {
     if (js_resize_array(ctx, (void **)&fd->tdz_names, sizeof(fd->tdz_names[0]), &fd->tdz_name_size, fd->tdz_name_count + 1))
         return -1;
     fd->tdz_names[fd->tdz_name_count].name = name;
-    fd->tdz_names[fd->tdz_name_count++].scope = fd->parent_scope_level;
+    fd->tdz_names[fd->tdz_name_count].scope = scope;
+    fd->tdz_names[fd->tdz_name_count++].put = put;
     return 0;
 }
 
@@ -99427,12 +99488,14 @@ static int js_tdz_free_names(JSTDZState *st, JSFunctionDef *fd)
     uint32_t own, added;
     const uint8_t *buf = fd->byte_code.buf;
     int i, pos, op;
+    bool dead = false, listed = !fd->has_with_var && fd->global_var_count == 0 && !fd->module;
 
     if (js_tdz_index(st, fd))
         return -1;
     own = st->own;
     added = ++st->mark;
-#define TDZ_NAME(name_, scope_) do { \
+    /* a variable of the body is not what the name means among the parameters: such a use is listed each time */
+#define TDZ_NAME(name_, scope_, put_) do { \
         JSAtom n_ = (name_); \
         JSTDZEntry *e_ = js_tdz_entry(st, n_); \
         if (!e_) \
@@ -99440,18 +99503,46 @@ static int js_tdz_free_names(JSTDZState *st, JSFunctionDef *fd)
         if (e_->seen != added && (e_->seen != own || (!e_->found && js_tdz_find(st, fd, n_, (scope_)) == TDZ_NOT_FOUND))) { \
             if (e_->seen != own) \
                 e_->seen = added; \
-            if (js_tdz_add_name(st->ctx, fd, n_)) \
+            if (js_tdz_add_name(st->ctx, fd, n_, (scope_), (put_))) \
                 return -1; \
         } } while (0)
     for (pos = 0; pos < fd->byte_code.size; pos += opcode_info[op].size) {
         op = buf[pos];
-        if (js_tdz_is_access(op))
-            TDZ_NAME(get_u32(buf + pos + 1), get_u32(buf + pos + (op == OP_scope_make_ref ? 9 : 5)));
+        if (js_tdz_is_access(op)) {
+            JSAtom name = get_u32(buf + pos + 1);
+            int scope = get_u32(buf + pos + (op == OP_scope_make_ref ? 9 : 5));
+
+            TDZ_NAME(name, scope, op == OP_scope_put_var || op == OP_scope_make_ref);
+            listed &= !dead;
+            continue;
+        }
+        switch (op) {
+        /* resolve_variables drops what follows, up to a label that is used, and with it the names there. A label can be used from such code
+           only: the list has no names of a function where that would have to be found out. */
+        case OP_goto: case OP_tail_call: case OP_tail_call_method: case OP_return: case OP_return_undef: case OP_throw: case OP_throw_error:
+        case OP_ret:
+            listed &= !(dead && op == OP_goto);
+            dead = true;
+            break;
+        case OP_label:
+            dead = dead && fd->label_slots[get_u32(buf + pos + 1)].ref_count == 0;
+            break;
+        case OP_gosub: case OP_if_false: case OP_if_true: case OP_catch:
+            listed &= !dead;
+            break;
+        case OP_scope_get_private_field: case OP_scope_get_private_field2: case OP_scope_put_private_field: case OP_scope_in_private_field:
+        case OP_dispose_scope:
+            listed = false;
+            break;
+        default:
+            break;
+        }
     }
+    fd->tdz_own_count = listed ? fd->tdz_name_count : -1;
     list_for_each(el, &fd->child_list) {
         JSFunctionDef *c = list_entry(el, JSFunctionDef, link);
         for (i = 0; i < c->tdz_name_count; i++)
-            TDZ_NAME(c->tdz_names[i].name, c->tdz_names[i].scope);
+            TDZ_NAME(c->tdz_names[i].name, c->parent_scope_level, false);
     }
 #undef TDZ_NAME
     return 0;
@@ -99636,9 +99727,12 @@ static int js_tdz_prove_tree(JSTDZState *st, JSFunctionDef *fd)
         return -1;
     list_for_each(el, &fd->child_list) {
         JSFunctionDef *c = list_entry(el, JSFunctionDef, link);
-        js_free(st->ctx, c->tdz_names);
-        c->tdz_names = NULL;
-        c->tdz_name_count = c->tdz_name_size = 0;
+        if (c->tdz_own_count <= 0) {
+            js_free(st->ctx, c->tdz_names);
+            c->tdz_names = NULL;
+            c->tdz_name_size = 0;
+        }
+        c->tdz_name_count = max_int(c->tdz_own_count, 0);
     }
     return 0;
 }
@@ -99910,6 +100004,21 @@ typedef struct JSLateBody {
     uint16_t data[];
 } JSLateBody;
 
+/* What the resolution of the names needs besides, for a function that has late_names. It follows the packed program, at an even address. The code
+   and the positions of the labels are then those before resolve_variables, and jump_size and source_loc_size are 0. */
+typedef struct JSLateNames {
+    uint16_t scope_count, body_scope;
+    uint16_t has_arguments_binding : 1;
+    uint16_t has_this_binding : 1;
+    uint16_t has_parameter_expressions : 1;
+    struct {
+        uint16_t parent, first; /* JSVarScope's, plus JS_LATE_SCOPE_BIAS */
+    } scopes[];
+} JSLateNames;
+
+#define JS_LATE_SCOPE_BIAS 2 /* the smallest is ARG_SCOPE_END, -2 */
+_Static_assert(ARG_SCOPE_END == -JS_LATE_SCOPE_BIAS, "the bias makes every index of a scope positive");
+
 /* What the lowering of a baseline program allocated. */
 typedef struct JSBaselineBlock {
     JSLateBody *late; /* what the optimized program is made from */
@@ -100045,6 +100154,12 @@ static uint8_t *js_late_code(const JSLateBody *l)
         (l->large ? js_late_sizes(l).label_count * sizeof(JSLateLargeLabel) : l->label_count * sizeof(JSLateLabel));
 }
 
+/* In a function that has late_names. */
+static JSLateNames *js_late_get_names(const JSLateBody *l)
+{
+    return (JSLateNames *)((uint8_t *)l + ((js_late_code(l) + l->packed_len - (uint8_t *)l + 1) & ~(size_t)1));
+}
+
 static size_t js_late_body_size(const struct JSLateBody *l)
 {
     return js_late_code(l) - (uint8_t *)l + l->packed_len + l->objlit_count * sizeof(l->objlit_sites[0]);
@@ -100059,7 +100174,8 @@ static size_t js_late_size(const JSFunctionBytecode *b)
 
         return sizeof(*base) + base->loop_count * sizeof(uint16_t) + b->regvm_len + js_late_body_size(base->late);
     }
-    return js_late_body_size(b->late);
+    return js_late_body_size(b->late) +
+        (b->late_names ? sizeof(JSLateNames) + js_late_get_names(b->late)->scope_count * sizeof(js_late_get_names(b->late)->scopes[0]) : 0);
 }
 
 static uint8_t *js_late_put(uint8_t *p, uint64_t v)
@@ -100114,8 +100230,11 @@ static uint8_t *js_late_pack(uint8_t *p, const uint8_t *code, int len)
                 p = js_late_put(p, js_late_zigzag(l - line));
             line = l;
             col = c;
-        } else if (oi->fmt == OP_FMT_label) {
+        } else if (oi->fmt == OP_FMT_label || oi->fmt == OP_FMT_u32) {
             p = js_late_put(p, get_u32(code + pos + 1));
+        } else if (oi->fmt == OP_FMT_atom_u32) {
+            memcpy(p, code + pos + 1, 4);
+            p = js_late_put(p + 4, get_u32(code + pos + 5));
         } else {
             memcpy(p, code + pos + 1, size - 1);
             p += size - 1;
@@ -100144,9 +100263,13 @@ static void js_late_unpack(uint8_t *code, int len, const uint8_t *p)
             }
             put_u32(code + pos + 1, line);
             put_u32(code + pos + 5, col);
-        } else if (oi->fmt == OP_FMT_label) {
+        } else if (oi->fmt == OP_FMT_label || oi->fmt == OP_FMT_u32) {
             p = js_late_get(p, &v);
             put_u32(code + pos + 1, v);
+        } else if (oi->fmt == OP_FMT_atom_u32) {
+            memcpy(code + pos + 1, p, 4);
+            p = js_late_get(p + 4, &v);
+            put_u32(code + pos + 5, v);
         } else {
             memcpy(code + pos + 1, p, size - 1);
             p += size - 1;
@@ -100209,8 +100332,8 @@ static bool js_late_baseline_first(const JSFunctionDef *fd, bool *phas_loop)
 #endif
 }
 
-/* Moves what js_lower_late_function needs from the definition to the function. */
-static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode *b)
+/* Moves what js_lower_late_function needs from the definition to the function; with `names`, what js_late_resolve needs. */
+static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode *b, bool names)
 {
     int len = fd->byte_code.size, i, n = 0, packed_len;
     bool has_loop, large = js_late_is_large(fd);
@@ -100230,6 +100353,8 @@ static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, 
         size += sizeof(JSLateSizes) + ((n + 1) & ~1) * sizeof(l->data[0]) + fd->label_count * sizeof(JSLateLargeLabel);
     else
         size += n * sizeof(l->data[0]) + fd->label_count * sizeof(JSLateLabel);
+    if (names)
+        size += 1 + sizeof(JSLateNames) + fd->scope_count * sizeof(((JSLateNames *)0)->scopes[0]);
     l = js_malloc(ctx, size);
     if (!l) {
         js_free(ctx, packed);
@@ -100257,18 +100382,31 @@ static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, 
     l->has_eval_call = fd->has_eval_call;
     l->outer_eval = regvm_eval_around(fd);
     l->regvm_fast = fd->regvm_fast;
-    l->baseline_first = js_late_baseline_first(fd, &has_loop);
-    l->has_loop = has_loop;
+    l->baseline_first = !names && js_late_baseline_first(fd, &has_loop);
+    l->has_loop = !names && has_loop;
     for (i = 0; i < fd->label_count; i++) {
         const LabelSlot *ls = &fd->label_slots[i];
         if (large)
             ((JSLateLargeLabel *)js_late_labels(l))[i] = (JSLateLargeLabel){ ls->ref_count, ls->pos2 };
         else
-            ((JSLateLabel *)js_late_labels(l))[i] = (JSLateLabel){ ls->ref_count, ls->pos2 };
+            ((JSLateLabel *)js_late_labels(l))[i] = (JSLateLabel){ ls->ref_count, names ? ls->pos : ls->pos2 };
     }
     l->packed_len = packed_len;
     memcpy(js_late_code(l), packed, packed_len);
     js_free(ctx, packed);
+    if (names) {
+        JSLateNames *nm = js_late_get_names(l);
+
+        nm->scope_count = fd->scope_count;
+        nm->body_scope = fd->body_scope;
+        nm->has_arguments_binding = fd->has_arguments_binding;
+        nm->has_this_binding = fd->has_this_binding;
+        nm->has_parameter_expressions = fd->has_parameter_expressions;
+        for (i = 0; i < fd->scope_count; i++) {
+            nm->scopes[i].parent = fd->scopes[i].parent + JS_LATE_SCOPE_BIAS;
+            nm->scopes[i].first = fd->scopes[i].first + JS_LATE_SCOPE_BIAS;
+        }
+    }
     l->objlit_sites = fd->objlit_sites;
     l->objlit_count = fd->objlit_count;
     fd->objlit_sites = NULL;
@@ -100279,6 +100417,7 @@ static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, 
     fd->label_slots = NULL;
     b->is_lazy = 1;
     b->is_late = 1;
+    b->late_names = names;
     b->late = l;
     return 0;
 }
@@ -100297,8 +100436,11 @@ static void js_free_late_body(JSRuntime *rt, JSLateBody *l)
             p = js_late_get(p + 1, &v);
             if (v & 1)
                 p = js_late_get(p, &v);
-        } else if (oi->fmt == OP_FMT_label) {
+        } else if (oi->fmt == OP_FMT_label || oi->fmt == OP_FMT_u32) {
             p = js_late_get(p + 1, &v);
+        } else if (oi->fmt == OP_FMT_atom_u32) {
+            JS_FreeAtomRT(rt, get_u32(p + 1));
+            p = js_late_get(p + 5, &v);
         } else {
             switch (oi->fmt) {
             case OP_FMT_atom:
@@ -100306,6 +100448,7 @@ static void js_free_late_body(JSRuntime *rt, JSLateBody *l)
             case OP_FMT_atom_u16:
             case OP_FMT_atom_label_u8:
             case OP_FMT_atom_label_u16:
+            case OP_FMT_atom_label_u32:
                 JS_FreeAtomRT(rt, get_u32(p + 1));
                 break;
             default:
@@ -100326,6 +100469,68 @@ static void js_free_late_body(JSRuntime *rt, JSLateBody *l)
     if (l->objlit_count)
         js_free_rt(rt, l->objlit_sites);
     js_free_rt(rt, l);
+}
+
+/* Whether the names of the function can wait for its first call too. Then nothing that is done with it before may need the resolved program, and what
+   the resolution does to the functions around must be known without it. */
+static bool js_names_can_wait(const JSFunctionDef *fd)
+{
+    const JSFunctionDef *f;
+
+    if (!fd->lower_late || !fd->parent || fd->tdz_own_count < 0 || fd->has_eval_call || fd->is_eval || fd->var_object_idx >= 0 ||
+        fd->arg_var_object_idx >= 0)
+        return false;
+    /* js_late_may_fail and js_late_is_large are false of the resolved program: it can be longer than this one by what makes the functions and
+       marks the variables of the scopes only */
+    if (fd->arg_count + fd->var_count > JS_LATE_MAX_VALUES / 2 || fd->cpool_count > JS_LATE_MAX_VALUES || fd->objlit_count > UINT16_MAX ||
+        fd->byte_code.size + 8 * (fd->arg_count + fd->var_count) > JS_LATE_MAX_PUSHES / 2)
+        return false;
+    for (f = fd->parent; f; f = f->parent) {
+        if (f->has_eval_call || f->has_with_var || f->var_object_idx >= 0 || f->arg_var_object_idx >= 0 ||
+            (f->is_eval && f->eval_type == JS_EVAL_TYPE_DIRECT))
+            return false;
+    }
+    return true;
+}
+
+/* Does what the resolution of the function's names does to the functions around it and to its lists of variables, in the same order. Returns 1, or 0
+   if a name has a rule that depends on how it is used at each place: then resolve_variables has to follow now, which finds done what was done. */
+static __exception int js_resolve_outer_names(JSContext *ctx, JSFunctionDef *fd)
+{
+    DynBuf code; /* not used */
+    int i, ret = 1;
+
+    js_dbuf_init(ctx, &code);
+    for (i = 0; i < fd->tdz_own_count && ret > 0; i++) {
+        const JSTDZName *n = &fd->tdz_names[i];
+
+        code.size = 0;
+        resolve_scope_var(ctx, fd, n->name, n->scope, n->put ? OP_scope_put_var : OP_scope_get_var, &code, NULL, NULL, 0);
+        if (dbuf_error(&code) || JS_HasException(ctx)) {
+            ret = -1;
+            break;
+        }
+        switch (code.buf[0]) {
+        case OP_get_var: case OP_put_var:
+            JS_FreeAtom(ctx, get_u32(code.buf + 1));
+            break;
+        case OP_get_loc: case OP_put_loc: case OP_put_loc_check: case OP_get_arg: case OP_put_arg:
+        case OP_get_var_ref: case OP_put_var_ref: case OP_put_var_ref_check:
+            break;
+        case OP_get_loc_check: case OP_get_var_ref_check:
+            if (!n->put)
+                break;
+            /* fall thru */
+        default: /* a constant is assigned, or the name of a function */
+            free_bytecode_atoms(ctx->rt, code.buf, code.size, false);
+            ret = 0;
+            break;
+        }
+    }
+    dbuf_free(&code);
+    if (ret < 0 && !JS_HasException(ctx))
+        JS_ThrowOutOfMemory(ctx);
+    return ret;
 }
 
 /* Copies the literal sites, which are in use, for a lowering. */
@@ -100382,6 +100587,8 @@ static void js_late_dup_atoms(JSContext *ctx, const uint8_t *code, int len)
         case OP_FMT_atom_u16:
         case OP_FMT_atom_label_u8:
         case OP_FMT_atom_label_u16:
+        case OP_FMT_atom_u32:
+        case OP_FMT_atom_label_u32:
             JS_DupAtom(ctx, get_u32(code + pos + 1));
             break;
         default:
@@ -100700,6 +100907,121 @@ static void js_late_restore_exception(JSContext *ctx, JSValue pending)
     ctx->rt->current_exception = pending;
 }
 
+/* Resolves the names of a function for which that waited, and saves it as js_create_function would have. Without memory the function stays as it
+   is, and a later call can succeed. */
+static __exception int js_late_resolve(JSContext *ctx, JSFunctionBytecode *b)
+{
+    JSLateBody *l = b->late;
+    const JSLateNames *nm = js_late_get_names(l);
+    const JSLateLabel *labels = js_late_labels(l);
+    const uint16_t *specials = js_late_specials(l);
+    int nvars = b->arg_count + b->var_count, i, k, ret = -1;
+    JSFunctionDef def, *fd = &def;
+    JSValue pending;
+
+    if (js_check_stack_overflow(ctx->rt, JS_LATE_STACK)) {
+        JS_ThrowStackOverflow(ctx);
+        return -1;
+    }
+    pending = JS_GetException(ctx);
+    /* the resolution allocates: the constants must be traced */
+    js_fnbc_gc_force_trace(ctx->rt, b);
+    memset(fd, 0, sizeof(*fd));
+    fd->ctx = ctx;
+    init_list_head(&fd->child_list);
+    js_dbuf_init(ctx, &fd->byte_code);
+    fd->scopes = js_mallocz(ctx, sizeof(fd->scopes[0]) * nm->scope_count);
+    fd->label_slots = js_malloc(ctx, sizeof(fd->label_slots[0]) * max_int(l->label_count, 1));
+    fd->args = js_malloc(ctx, sizeof(fd->args[0]) * max_int(b->arg_count, 1));
+    fd->vars = js_malloc(ctx, sizeof(fd->vars[0]) * max_int(b->var_count, 1));
+    fd->byte_code.buf = js_malloc(ctx, l->code_len);
+    fd->objlit_count = l->objlit_count;
+    if (l->objlit_count)
+        fd->objlit_sites = js_late_copy_sites(ctx, l);
+    if (!fd->scopes || !fd->label_slots || !fd->args || !fd->vars || !fd->byte_code.buf || (l->objlit_count && !fd->objlit_sites))
+        goto done;
+    js_late_unpack(fd->byte_code.buf, l->code_len, js_late_code(l));
+    fd->byte_code.size = fd->byte_code.allocated_size = l->code_len;
+    js_late_dup_atoms(ctx, fd->byte_code.buf, l->code_len);
+    for (i = 0; i < l->label_count; i++)
+        fd->label_slots[i] = (LabelSlot){ labels[i].ref_count, labels[i].pos == 0xffff ? -1 : labels[i].pos, -1, -1, NULL };
+    fd->label_count = fd->label_size = l->label_count;
+    fd->scope_count = fd->scope_size = nm->scope_count;
+    for (i = 0; i < nm->scope_count; i++) {
+        fd->scopes[i].parent = nm->scopes[i].parent - JS_LATE_SCOPE_BIAS;
+        fd->scopes[i].first = nm->scopes[i].first - JS_LATE_SCOPE_BIAS;
+        fd->scopes[i].using_label_catch = fd->scopes[i].using_label_end = -1;
+    }
+    fd->body_scope = nm->body_scope;
+    fd->has_arguments_binding = nm->has_arguments_binding;
+    fd->has_this_binding = nm->has_this_binding;
+    fd->has_parameter_expressions = nm->has_parameter_expressions;
+    fd->outer_resolved = 1;
+    if (nvars) {
+        memcpy(fd->args, b->vardefs, sizeof(fd->args[0]) * b->arg_count);
+        memcpy(fd->vars, b->vardefs + b->arg_count, sizeof(fd->vars[0]) * b->var_count);
+    }
+    fd->arg_count = fd->arg_size = b->arg_count;
+    for (fd->var_count = 1; fd->var_count <= b->var_count; fd->var_count++) {
+        if (update_var_htab(ctx, fd)) {
+            fd->var_count = b->var_count;
+            goto done;
+        }
+    }
+    fd->var_count = fd->var_size = b->var_count;
+    fd->var_ref_count = b->var_ref_count;
+    fd->closure_var = b->closure_var;
+    fd->closure_var_count = b->closure_var_count;
+    fd->cpool = b->cpool;
+    fd->cpool_count = b->cpool_count;
+    fd->is_strict_mode = b->is_strict_mode;
+    fd->has_simple_parameter_list = b->has_simple_parameter_list;
+    fd->is_derived_class_constructor = b->is_derived_class_constructor;
+    fd->func_kind = b->func_kind;
+    fd->func_name = b->func_name;
+    fd->defined_arg_count = b->defined_arg_count;
+    fd->regvm_fast = l->regvm_fast;
+    for (i = k = 0; i < 9; i++)
+        *js_late_special(fd, i) = (l->special >> i) & 1 ? specials[k++] : -1;
+    /* if the function uses its own name the variable is there; else func_name can be one that the place gave it later */
+    fd->is_func_expr = fd->func_var_idx >= 0;
+
+    if (resolve_variables(ctx, fd))
+        goto done;
+    /* js_resolve_outer_names found every variable, and only this keeps the counts below what the call allocates */
+    JS_LATE_ASSERT(fd->var_count == b->var_count && fd->closure_var_count == b->closure_var_count);
+    if (js_save_late_function(ctx, fd, b, false))
+        goto done;
+    js_free_late_body(ctx->rt, l);
+    b->var_ref_count = fd->var_ref_count;
+    for (i = 0; i < b->arg_count; i++) {
+        b->vardefs[i] = fd->args[i];
+        b->args_captured |= fd->args[i].is_captured;
+    }
+    for (i = 0; i < b->var_count; i++)
+        b->vardefs[b->arg_count + i] = fd->vars[i];
+    ret = 0;
+ done:
+    if (fd->byte_code.buf)
+        free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->byte_code.size, false);
+    dbuf_free(&fd->byte_code);
+    free_objlit_sites(ctx, fd);
+    js_free(ctx, fd->scopes);
+    js_free(ctx, fd->label_slots);
+    js_free(ctx, fd->args);
+    js_free(ctx, fd->vars);
+    js_free(ctx, fd->vars_htab);
+    js_fnbc_gc_update(ctx->rt, b);
+    if (ret) {
+        JS_FreeValue(ctx, pending);
+        if (!JS_HasException(ctx))
+            JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
+    js_late_restore_exception(ctx, pending);
+    return 0;
+}
+
 /* Gives the function a program. If the one that replaces a baseline program cannot be made the function keeps that one, there is no error,
    and a later call tries again. */
 static __exception int js_lower_late_function(JSContext *ctx, JSFunctionBytecode *b, int how)
@@ -100718,6 +101040,8 @@ static __exception int js_lower_late_function(JSContext *ctx, JSFunctionBytecode
         JS_ThrowStackOverflow(ctx);
         return -1;
     }
+    if (b->late_names && js_late_resolve(ctx, b))
+        return -1;
     /* a caller can have one that it went on without; it stays what it is unless this call fails */
     pending = JS_GetException(ctx);
     ret = js_late_prepare(ctx, b, how, -1, &r);
@@ -100738,7 +101062,8 @@ static bool js_late_waits(const JSFunctionBytecode *b)
         return false;
     if (js_has_baseline(b))
         return !((JSBaselineBlock *)b->late_block)->started; /* a large function can have it before its first call */
-    return b->late->baseline_first && !b->lazy_failed;
+    /* what it runs is not known before its names are resolved */
+    return (b->late->baseline_first || b->late_names) && !b->lazy_failed;
 }
 
 /* The caches and the frame's program are read from the frame after every call only where the threaded interpreter runs alone. */
@@ -100834,6 +101159,8 @@ static __exception int js_late_call(JSContext *ctx, JSFunctionBytecode *b)
 {
     const JSBaselineBlock *base;
 
+    if (b->late_names && js_late_resolve(ctx, b))
+        return -1;
     if (!js_has_baseline(b))
         return js_lower_late_function(ctx, b, b->late->baseline_first && !b->lazy_failed ? JS_LATE_BASELINE : JS_LATE_OPTIMIZE);
     base = b->late_block;
@@ -101144,6 +101471,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 #if QJS_REGVM
     int regvm_offset = 0;
     bool may_fail = false, has_loop; /* may_fail: the first call's program is made now */
+    bool names_wait = false; /* so are its names resolved */
 #endif
 
     if (fd->d3_fused > 0) {
@@ -101196,6 +101524,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 
         fd1 = list_entry(el, JSFunctionDef, link);
         cpool_idx = fd1->parent_cpool_idx;
+        fd1->name_cache = fd->name_cache;
         fd1->source_text = fd->source_text;
         fd1->source_start = fd->source_start;
         func_obj = js_create_function(ctx, fd1);
@@ -101218,6 +101547,16 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     }
 #endif
 
+#if QJS_REGVM
+    if (js_names_can_wait(fd)) {
+        int r = js_resolve_outer_names(ctx, fd);
+
+        if (r < 0)
+            goto fail;
+        names_wait = r;
+    }
+    if (!names_wait)
+#endif
     if (resolve_variables(ctx, fd))
         goto fail;
 
@@ -101235,7 +101574,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 
 #if QJS_REGVM
     late = fd->lower_late && fd->parent != NULL && fd->objlit_count <= UINT16_MAX && fd->label_count <= UINT16_MAX;
-    may_fail = late && js_late_may_fail(fd);
+    may_fail = late && !names_wait && js_late_may_fail(fd);
     /* one that would run a loop in its baseline program that it cannot leave is optimized now */
     if (may_fail && !js_late_baseline_first(fd, &has_loop))
         late = may_fail = false;
@@ -101304,7 +101643,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 
 #if QJS_REGVM
     if (late) {
-        if (js_save_late_function(ctx, fd, b)) {
+        if (js_save_late_function(ctx, fd, b, names_wait)) {
             js_free(ctx, source);
             js_free(ctx, b);
             goto fail;
@@ -102661,6 +103000,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     bool is_strict_mode;
     LiftPlan *lift_plan = NULL;
     JSSourceText *source_text;
+    JSNameCache *name_cache;
     int lift_phase = 0;
     bool parse_again = false, scan_all = false, in_build_stack_trace = ctx->rt->in_build_stack_trace;
 
@@ -102817,7 +103157,10 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         goto fail1;
     }
     source_text = fd->source_text;
+    name_cache = s->fn_total >= JS_NAME_CACHE_SOURCE ? js_mallocz_rt(ctx->rt, sizeof(*name_cache)) : NULL; /* it goes without */
+    fd->name_cache = name_cache;
     fun_obj = js_create_function(ctx, fd);
+    js_free(ctx, name_cache);
     js_free_source_text(ctx->rt, source_text); /* the functions have it */
     if (JS_IsException(fun_obj))
         goto fail1;
