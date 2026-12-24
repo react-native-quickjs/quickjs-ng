@@ -14098,8 +14098,36 @@ static inline uint32_t y_visit(JSValue v, uint32_t sp)
     }
     return sp;
 }
+/* The slots read from marked cells wait here, their referents' headers on the way into the cache, before they are visited. */
+#define Y_PFQ 8
+typedef struct YSlotQueue { JSValue v[Y_PFQ]; uint32_t head, n; } YSlotQueue;
+/* `v`, a counted value in a slot of a marked cell: visited, then counted for the slot (the cell is promoted, so its slots are counted).
+   The count comes second: a visit tells a dead old object by its count of zero. */
+static inline uint32_t y_visit_count(JSValue v, uint32_t sp)
+{
+    sp = y_visit(v, sp);
+    JS_REF_COUNT(JS_VALUE_GET_PTR(v))++;
+    return sp;
+}
+static inline uint32_t y_slot_queue(YSlotQueue *q, JSValue v, uint32_t sp)
+{
+    JSValue w;
+
+    if (!JS_VALUE_HAS_REF_COUNT(v))
+        return sp;
+    __builtin_prefetch(js_rc(JS_VALUE_GET_PTR(v)), 1, 3);
+    if (q->n < Y_PFQ) {
+        q->v[(q->head + q->n++) % Y_PFQ] = v;
+        return sp;
+    }
+    w = q->v[q->head];
+    q->v[q->head] = v;
+    q->head = (q->head + 1) % Y_PFQ;
+    return y_visit_count(w, sp);
+}
 static void y_collect(JSRuntime *rt)
 {
+    YSlotQueue q;
     uint32_t i, j, sp = 0, ns = 0, cells = 0, kb;
     uint64_t t0 = y_tsc(), t1, t2;
     y_rt = rt;
@@ -14128,6 +14156,7 @@ static void y_collect(JSRuntime *rt)
     if (y_stk_cap < y_roots_n + 64) { y_stk_cap = y_roots_n + 4096; y_stk = __builtin_realloc(y_stk, (size_t)y_stk_cap * sizeof(void *)); }
     for (i = 0; i < y_roots_n; i++) {
         JSObject *p = y_roots[i];
+        if (i + 12 < y_roots_n) __builtin_prefetch(js_rc(y_roots[i + 12]), 1, 3);
         if (Y_IS(p) && Y_RCN(JS_REF_COUNT(p)) > 0 && !js_rc(p)->mark) { js_rc(p)->mark = 1; y_stk[sp++] = p; }
     }
     y_cnt[14] += y_roots_n; y_cnt[15] += sp;
@@ -14170,22 +14199,33 @@ static void y_collect(JSRuntime *rt)
         }
     }
     /* Mark: every young cell reachable from the roots through young slots. A marked cell that names a dead old object resurrects
-       it: its holds come back and the young cells it holds are marked. */
+       it: its holds come back and the young cells it holds are marked. What a marked cell's slots name is counted. */
     y_mk_n = 0;
-    while (sp) {
-        JSObject *p = y_stk[--sp];
-        JSShape *sh = p->shape;
-        JSShapeProperty *pr = get_shape_prop(sh);
+    q.head = q.n = 0;
+    while (sp || q.n) {
+        JSObject *p;
+        JSShape *sh;
+        JSShapeProperty *pr;
+        if (sp == 0) {
+            JSValue v = q.v[q.head];
+            q.head = (q.head + 1) % Y_PFQ;
+            q.n--;
+            sp = y_visit_count(v, sp);
+            continue;
+        }
+        p = y_stk[--sp];
+        sh = p->shape;
+        pr = get_shape_prop(sh);
         y_mk_push(p);
         for (j = 0; j < (uint32_t)sh->prop_count; j++, pr++) {
             if (pr->flags & JS_PROP_TMASK) continue;
-            sp = y_visit(p->prop[j].u.value, sp);
+            sp = y_slot_queue(&q, p->prop[j].u.value, sp);
         }
         if (unlikely(p->class_id == JS_CLASS_ARRAY)) {
             JSValue *e = JS_ARR_REFS_RD(p);
             uint32_t n = e != NULL ? p->u.array.count : 0;
             for (j = 0; j < n; j++)
-                sp = y_visit(e[j], sp);
+                sp = y_slot_queue(&q, e[j], sp);
         }
     }
     /* The dead old objects left are freed by the reconcile; their holds on young cells are already dropped, so their young slots
@@ -14197,27 +14237,12 @@ static void y_collect(JSRuntime *rt)
             js_rc(o)->mark = 0;
         }
     }
-    /* Promote the marked cells in place: each joins the object list, takes its shape reference, and its slots become counted. */
+    /* Promote the marked cells in place: each joins the object list and takes its shape reference; its slots are counted already. */
     for (i = 0; i < y_mk_n; i++) {
         JSObject *p = y_mk[i];
         JSShape *sh = p->shape;
-        JSShapeProperty *pr = get_shape_prop(sh);
         ns++;
         y_site_promoted(*(uint32_t *)p);
-        for (j = 0; j < (uint32_t)sh->prop_count; j++, pr++) {
-            JSValue v;
-            if (pr->flags & JS_PROP_TMASK) continue;
-            v = p->prop[j].u.value;
-            if (JS_VALUE_HAS_REF_COUNT(v))
-                JS_REF_COUNT(JS_VALUE_GET_PTR(v))++;
-        }
-        if (unlikely(p->class_id == JS_CLASS_ARRAY)) {
-            JSValue *e = JS_ARR_REFS_RD(p);
-            uint32_t n = e != NULL ? p->u.array.count : 0;
-            for (j = 0; j < n; j++)
-                if (JS_VALUE_HAS_REF_COUNT(e[j]))
-                    JS_REF_COUNT(JS_VALUE_GET_PTR(e[j]))++;
-        }
         JS_REF_COUNT(sh)++;
         JS_REF_COUNT(p) = Y_RCN(JS_REF_COUNT(p));
         js_rc(p)->mark = 0;
