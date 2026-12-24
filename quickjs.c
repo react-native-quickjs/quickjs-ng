@@ -17088,6 +17088,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         JSErrorStackData *esd;
         uint32_t k;
 
+        /* an error of the allocations here must not take the place of the pending one */
+        saved_exception = JS_GetException(ctx);
         lazy_obj = JS_NewObjectClass(ctx, JS_CLASS_ERROR_STACK);
         esd = JS_IsException(lazy_obj) ? NULL
             : js_mallocz(ctx, sizeof(*esd) + i * sizeof(esd->frames[0]));
@@ -17101,7 +17103,6 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                     JS_FreeValue(ctx, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, lazy_frames[k].bc));
             }
             JS_FreeValue(ctx, lazy_obj);
-            JS_FreeValue(ctx, JS_GetException(ctx));
             stack = JS_NULL;
         } else {
             esd->count = i;
@@ -17109,6 +17110,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
             JS_SetOpaqueInternal(lazy_obj, esd);
             stack = lazy_obj;
         }
+        JS_Throw(ctx, saved_exception);
     } else if (has_prepare) {
         int j = 0, k;
         stack = JS_NewArray(ctx);
