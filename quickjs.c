@@ -59682,6 +59682,15 @@ static void skip_shebang(const uint8_t **pp, const uint8_t *buf_end)
     }
 }
 
+/* Before a place in the code that was remembered is written: it is not there if the buffer could not grow. */
+static __exception int js_check_code(JSContext *ctx, DynBuf *code)
+{
+    if (likely(!dbuf_error(code)))
+        return 0;
+    JS_ThrowOutOfMemory(ctx);
+    return -1;
+}
+
 static inline int get_prev_opcode(JSFunctionDef *fd) {
     if (fd->last_opcode_pos < 0 || dbuf_error(&fd->byte_code))
         return OP_invalid;
@@ -62961,6 +62970,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
         if (js_parse_class_default_ctor(s, class_flags & JS_DEFINE_CLASS_HAS_HERITAGE, &ctor_fd))
             goto fail;
     }
+    if (js_check_code(ctx, &fd->byte_code))
+        goto fail;
     /* patch the constant pool index for the constructor */
     put_u32(fd->byte_code.buf + ctor_cpool_offset, ctor_fd->parent_cpool_idx);
 
@@ -62987,6 +62998,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                 if (emit_class_init_start(s, cf))
                     goto fail;
             }
+            if (js_check_code(ctx, &cf->fields_init_fd->byte_code))
+                goto fail;
             /* patch the start of the function to enable the
                OP_add_brand_instance code */
             cf->fields_init_fd->byte_code.buf[cf->brand_push_pos] = OP_push_true;
@@ -63246,10 +63259,8 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
     default:
     invalid_lvalue:
         /* the last opcode may be missing */
-        if (dbuf_error(&fd->byte_code)) {
-            JS_ThrowOutOfMemory(s->ctx);
+        if (js_check_code(s->ctx, &fd->byte_code))
             return -1;
-        }
         if (tok == TOK_FOR) {
             return js_parse_error(s, "invalid for in/of left hand-side");
         } else if (tok == TOK_INC || tok == TOK_DEC) {
@@ -66954,6 +66965,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 }
             }
             if (js_parse_expect(s, '}'))
+                goto fail;
+            if (js_check_code(ctx, &s->cur_func->byte_code))
                 goto fail;
             if (default_label_pos >= 0) {
                 /* Ugly patch for the `default` label, shameful and risky */
@@ -74028,7 +74041,7 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
     }
 
     /* <push X> put_loc(n) get_loc(n)  ->  <push X> set_loc(n) */
-    if (prologue_put_pos >= 0 && (int)bc_out.size == prologue_put_end) {
+    if (prologue_put_pos >= 0 && prologue_put_pos < prologue_put_end && (int)bc_out.size == prologue_put_end) {
         CodeContext cc0;
         cc0.bc_buf = bc_buf;
         cc0.bc_len = bc_len;
@@ -74151,6 +74164,8 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
                 assert(label >= 0 && label < s->label_count);
                 ls = &label_slots[label];
                 assert(ls->addr == -1);
+                if (js_check_code(ctx, &bc_out))
+                    goto fail;
                 ls->addr = bc_out.size;
                 /* resolve the relocation entries */
                 for(re = ls->first_reloc; re != NULL; re = re_next) {
@@ -75080,6 +75095,9 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
         assert(label_slots[i].first_reloc == NULL);
     }
 
+    if (js_check_code(ctx, &bc_out))
+        goto fail;
+
     /* more jump optimizations */
     patch_offsets = 0;
     for (i = 0, jp = s->jump_slots; i < s->jump_count; i++, jp++) {
@@ -75201,6 +75219,13 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
  fail:
     js_free(ctx, u3_map);
     js_free(ctx, d3_ev);
+    /* what waits for a label that the code did not reach */
+    for (i = 0; i < s->label_count; i++) {
+        while ((re = s->label_slots[i].first_reloc) != NULL) {
+            s->label_slots[i].first_reloc = re->next;
+            js_free(ctx, re);
+        }
+    }
     /* XXX: not safe */
     dbuf_free(&bc_out);
     return -1;

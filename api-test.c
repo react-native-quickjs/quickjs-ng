@@ -3041,21 +3041,24 @@ static void *failing_realloc(void *opaque, void *ptr, size_t size)
     return alloc_fails() ? NULL : realloc(ptr, size);
 }
 
-/* An allocation that fails while a program is parsed is no syntax error. */
+/* An allocation that fails while a program is parsed is no syntax error, and what was made of the code is not written to. */
 static void parse_out_of_memory(void)
 {
     static const JSMallocFunctions mf = { failing_calloc, failing_malloc, failing_free, failing_realloc, NULL };
     static const char warm[] = "(function () { return [1, 2].map((x) => { switch (x) { case 1: return `${x}`; default: return { x, y: [x] }; } }); })()";
-    static const char tail[] = "p.b = p.c = 1; })({})";
+    static const char tail[] =
+        "class A { #n = 1; #m() { return this.#n + 1; } get() { return this.#m(); } } "
+        "function pick(k) { let r = 0; for (let i = 0; i < 3; i++) { switch (k) { case 1: r += 1; break; default: r += 5; case 2: r += 2; } } return r; } "
+        "return new A().get() * 1000 + pick(1) * 100 + pick(7) + pick(2); })({})";
     char code[8192];
     int k, len, pad;
     bool failed;
     long n, runs = 0;
 
     /* a buffer that grows is what fails, so the code before moves that along */
-    for (pad = 0; pad < 8; pad++) {
+    for (pad = 0; pad < 48; pad++) {
         len = snprintf(code, sizeof(code), "(function (p) { ");
-        for (k = 0; k < pad * 8; k++)
+        for (k = 0; k < pad * 3; k++)
             len += snprintf(code + len, sizeof(code) - len, "p.a = p; ");
         len += snprintf(code + len, sizeof(code) - len, "%s", tail);
         for (n = 1, failed = true; failed; n++) {
