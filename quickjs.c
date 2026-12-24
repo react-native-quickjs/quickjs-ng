@@ -111766,6 +111766,46 @@ QJS_AOT_STUB JSValue qjs_aot_array_reduce_resume(JSContext *ctx, JSValue obj, JS
 }
 #endif
 
+/* Stores `val` in the elements [start, end) as far as a store there is a write to the array's memory and nothing else. Returns the first
+   index not stored, -1 with an exception. */
+static int64_t js_array_fill_fast(JSContext *ctx, JSObject *p, JSValueConst val, int64_t start, int64_t end)
+{
+    int64_t count = p->u.array.count;
+
+    /* `new Array(n)` has a length and no elements: they are all made at once */
+    if (start == count && end > start && end <= (1 << 24) && !p->holey && js_array_can_fill_hole_fast(ctx, p) &&
+        JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT && JS_VALUE_GET_INT(p->prop[0].u.value) >= end) {
+        JSValue *restrict d;
+
+        if (end > p->u.array.u1.size && expand_fast_array(ctx, p, end))
+            return -1;
+        d = JS_ARR_VALS(p);
+        if (JS_VALUE_HAS_REF_COUNT(val)) {
+            for (; start < end; start++)
+                d[start] = js_dup(val);
+        } else {
+            for (; start < end; start++)
+                d[start] = unsafe_unconst(val);
+        }
+        p->u.array.count = end;
+        JS_ARR_PACK_TEST(ctx, p);
+        return end;
+    }
+    for (; start < end && start < p->u.array.count; start++) {
+        JSValue *slot = &JS_ARR_VALS(p)[start];
+
+        if (unlikely(p->holey) && js_array_slot_is_hole(*slot)) {
+            if (!js_array_can_fill_hole_fast(ctx, p))
+                break;
+            js_array_fill_hole(p, start, js_dup(val));
+        } else {
+            set_value(ctx, slot, js_dup(val));
+        }
+    }
+    JS_ARR_PACK_TEST(ctx, p);
+    return start;
+}
+
 static JSValue js_array_fill(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv)
 {
@@ -111805,7 +111845,12 @@ static JSValue js_array_fill(JSContext *ctx, JSValueConst this_val,
         }
     }
 #endif
-    /* XXX: should special case fast arrays */
+    if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(obj)->class_id == JS_CLASS_ARRAY &&
+        JS_VALUE_GET_OBJ(obj)->fast_array && JS_ARR_GENERIC(JS_VALUE_GET_OBJ(obj))) {
+        start = js_array_fill_fast(ctx, JS_VALUE_GET_OBJ(obj), argv[0], start, end);
+        if (start < 0)
+            goto exception;
+    }
     while (start < end) {
         if (JS_SetPropertyInt64(ctx, obj, start, js_dup(argv[0])) < 0)
             goto exception;
