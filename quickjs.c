@@ -11710,6 +11710,7 @@ static inline __attribute__((always_inline)) JSValue js_new_plain_object_ex(JSCo
         {
             uint8_t *c_ = yk_->bump;
             p = (JSObject *)(c_ + 8);
+            assert(yk_->stride >= 8 + offsetof(JSObject, u) + cap * sizeof(JSProperty)); /* a class has cells of one size */
             yk_->bump = c_ + yk_->stride;
             *(uint64_t *)c_ = yk_->hdrw;
             ys_->made++;
@@ -12228,6 +12229,7 @@ static inline JSObject *js_young_array_cell(JSContext *ctx, unsigned cls, uint8_
     }
     c_ = yk->bump;
     p = (JSObject *)(c_ + 8);
+    assert(yk->stride >= 8 + sizeof(JSObject) + props * sizeof(JSProperty) + (size_t)room * sizeof(JSValue));
     yk->bump = c_ + yk->stride;
     *(uint64_t *)c_ = yk->hdrw;
     *(uint32_t *)p = 0;
@@ -80676,6 +80678,7 @@ static JSObject *js_aot_moved_young(JSContext *ctx, JSShape *sh, uint32_t cap)
         !qjs_y_refill(ctx, cls, JS_RELAXED_LOAD(js_plain_obj_bsi[cap]), JS_PLAIN_GCBYTE()))
         return NULL;
     c = k->bump;
+    assert(k->stride >= 8 + offsetof(JSObject, u) + cap * sizeof(JSProperty));
     k->bump = c + k->stride;
     h = (JSObject *)(c + 8);
     *(uint64_t *)c = k->hdrw;
