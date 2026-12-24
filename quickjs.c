@@ -75946,6 +75946,9 @@ static int regvm_ctl_bound(JSContext *ctx, const JSRegIR *ir, const uint8_t *bc,
                    fall-through. */
                 if (k == 0 && bc[term] == OP_catch)
                     dd = d - 1;
+                /* The `ret` of a `finally` block has popped the record of the `gosub` when the code behind the `gosub` goes on. */
+                if (k == 1 && bc[term] == OP_gosub)
+                    dd = d - 1;
                 if (dd < 0)
                     dd = 0;
                 if (s >= 0 && dd > din[s]) {
