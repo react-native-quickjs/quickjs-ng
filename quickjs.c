@@ -13567,6 +13567,35 @@ free_array_object(JSRuntime *rt, JSObject *p)
     js_free_rt(rt, p);
 }
 
+/* free_object for a function (JS_CLASS_BYTECODE_FUNCTION) without weak references, in the same cases and the same order as free_plain_object. */
+static void free_function_object(JSRuntime *rt, JSObject *p, JSFreeAcc *acc)
+{
+    JSShape *sh = p->shape;
+    JSShapeProperty *pr = get_shape_prop(sh);
+    int i;
+
+    assert(p->class_id == JS_CLASS_BYTECODE_FUNCTION && !p->has_weak_ref);
+    assert(rt->gc_phase == JS_GC_PHASE_DECREF);
+    for(i = 0; i < sh->prop_count; i++, pr++) {
+        if (likely(!(pr->flags & JS_PROP_TMASK))) {
+            JSValue v = p->prop[i].u.value;
+            if (JS_VALUE_HAS_REF_COUNT(v) && --JS_REF_COUNT(JS_VALUE_GET_PTR(v)) <= 0)
+                js_free_value_rt(rt, v);
+        } else {
+            free_property(rt, &p->prop[i], pr->flags);
+        }
+    }
+    if (p->prop_inline_cap == 0)
+        js_free_rt(rt, p->prop);
+    js_free_shape(rt, sh);
+    js_bytecode_function_finalizer(rt, JS_MKPTR(JS_TAG_OBJECT, p));
+    remove_gc_object(&p->header);
+    if (acc)
+        js_free_block_acc(rt, p, acc);
+    else
+        js_free_block_flat(rt, p);
+}
+
 static void free_gc_object(JSRuntime *rt, JSGCObjectHeader *gp)
 {
     switch(JS_GC_TYPE(gp)) {
@@ -13615,6 +13644,9 @@ static void free_zero_refcount(JSRuntime *rt)
                         ((JSObject *)p)->class_id == JS_CLASS_ARRAY &&
                         !((JSObject *)p)->has_weak_ref))
             free_array_object(rt, (JSObject *)p);
+        else if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && ((JSObject *)p)->class_id == JS_CLASS_BYTECODE_FUNCTION &&
+                 !((JSObject *)p)->has_weak_ref)
+            free_function_object(rt, (JSObject *)p, NULL);
         else
             free_gc_object(rt, p);
     }
@@ -14457,6 +14489,8 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
                 free_plain_object(rt, (JSObject *)p, &facc);
             else if (((JSObject *)p)->class_id == JS_CLASS_ARRAY && !((JSObject *)p)->has_weak_ref)
                 free_array_object(rt, (JSObject *)p);
+            else if (((JSObject *)p)->class_id == JS_CLASS_BYTECODE_FUNCTION && !((JSObject *)p)->has_weak_ref)
+                free_function_object(rt, (JSObject *)p, &facc);
             else
                 free_gc_object(rt, p);
         }
@@ -31162,15 +31196,13 @@ static JSValue js_closure2(JSContext *ctx, JSValue func_obj,
     if (b->closure_var_count) {
         if (room) {
             var_refs = room;
-            for(i = 0; i < b->closure_var_count; i++)
-                var_refs[i] = NULL;
             p->values_inline = 1;
         } else {
-            var_refs = js_mallocz(ctx, sizeof(var_refs[0]) * b->closure_var_count);
+            var_refs = js_malloc(ctx, sizeof(var_refs[0]) * b->closure_var_count);
             if (!var_refs)
                 goto fail;
         }
-        p->u.func.var_refs = var_refs;
+        /* they are the object's when all of them are there: what allocates one can look at the object */
         for(i = 0; i < b->closure_var_count; i++) {
             JSClosureVar *cv = &b->closure_var[i];
             JSVarRef *var_ref;
@@ -31205,10 +31237,14 @@ static JSValue js_closure2(JSContext *ctx, JSValue func_obj,
             default:
                 abort();
             }
-            if (!var_ref)
+            if (!var_ref) {
+                memset(&var_refs[i], 0, sizeof(var_refs[0]) * (b->closure_var_count - i));
+                p->u.func.var_refs = var_refs;
                 goto fail;
+            }
             var_refs[i] = var_ref;
         }
+        p->u.func.var_refs = var_refs;
     }
     return func_obj;
  fail:
@@ -31250,6 +31286,31 @@ static void js_aot_layout_fn_hook(JSContext *ctx, JSValueConst fn);
 #define js_aot_layout_fn_hook(ctx_, fn_) ((void)0)
 #define JS_AOT_LAYOUT_CTOR(b_) 0
 #endif
+
+static_assert(offsetof(JSObject, class_id) + 6 == offsetof(JSObject, shape),
+              "js_new_function_object writes the flags, the class and what is between them and the shape at once");
+/* The object JS_NewObjectFromShapeCapExtra makes for JS_CLASS_BYTECODE_FUNCTION with a shape whose properties are inside the object, with only the
+   work that class needs: the properties and u.func are the caller's to fill in. NULL without memory, and nothing is thrown or released then. */
+static inline __attribute__((always_inline)) JSObject *js_new_function_object(JSContext *ctx, JSShape *sh, uint32_t extra_values)
+{
+    JSRuntime *rt = ctx->rt;
+    JSObject *p;
+
+    js_trigger_gc(rt, sizeof(JSObject) + sizeof(JSProperty) * sh->prop_size);
+    p = js_malloc_rt(rt, sizeof(JSObject) + sh->prop_size * sizeof(JSProperty) + extra_values * sizeof(JSValue));
+    if (unlikely(!p))
+        return NULL;
+    memset((uint8_t *)p + offsetof(JSObject, class_id) - 2, 0, 8);
+    p->extensible = true;
+    p->prop_inline_cap = sh->prop_size;
+    p->class_id = JS_CLASS_BYTECODE_FUNCTION;
+    p->arr_kind = JS_ARR_KIND_GENERIC;
+    p->shape = js_dup_shape(sh);
+    p->prop = (JSProperty *)(p + 1);
+    JS_REF_COUNT(p) = 1;
+    add_gc_object(rt, &p->header, JS_GC_OBJ_TYPE_JS_OBJECT);
+    return p;
+}
 
 static JSValue js_closure_impl(JSContext *ctx, JSValue bfunc,
                                JSVarRef **cur_var_refs,
@@ -31301,6 +31362,20 @@ static JSValue js_closure_impl(JSContext *ctx, JSValue bfunc,
         }
         if (nref > JS_CLOSURE_INLINE_REFS)
             nref = 0;
+        if (likely(class_id == JS_CLASS_BYTECODE_FUNCTION && sh->prop_size <= JS_OBJ_INLINE_PROPS &&
+                   !ctx->rt->class_array[JS_CLASS_BYTECODE_FUNCTION].exotic)) {
+            p = js_new_function_object(ctx, sh, (nref * sizeof(JSVarRef *) + sizeof(JSValue) - 1) / sizeof(JSValue));
+            if (likely(p != NULL)) {
+                p->prop[0] = props[0];
+                p->prop[1] = props[1];
+                if (has_proto) {
+                    p->prop[2] = props[2];
+                    p->is_constructor = true;
+                }
+                return js_closure2(ctx, JS_MKPTR(JS_TAG_OBJECT, p), b, cur_var_refs, sf, cap_args, cap_argc,
+                                   nref == 0 ? NULL : (JSVarRef **)(p->prop + p->prop_inline_cap));
+            }
+        }
         func_obj = JS_NewObjectFromShapeCapExtra(ctx, js_dup_shape(sh), class_id, props, 0,
                                                  (nref * sizeof(JSVarRef *) + sizeof(JSValue) - 1) / sizeof(JSValue));
         if (unlikely(JS_IsException(func_obj))) {
