@@ -2667,6 +2667,117 @@ static void write_object_oom(void)
     }
 }
 
+/* what is read from bytecode is what was compiled: the frozen strings of a tagged template, and functions with more registers than an operand
+   reaches or than the packed form can describe */
+static void large_functions_from_bytecode(void)
+{
+    static const int counts[] = { 3, 4096, 5000, 40000 };
+    static const int forms[] = { 0, JS_WRITE_OBJ_STRIP_SOURCE, JS_WRITE_OBJ_STRIP_SOURCE | JS_WRITE_OBJ_PACK };
+    static const int modes[] = { 0, JS_READ_OBJ_LAZY };
+    static const int compile[] = { 0, JS_EVAL_FLAG_FAST_COMPILE };
+    static const char head[] =
+        "function tag(s) { const f = (o) => Object.isFrozen(o) + ',' + Object.getOwnPropertyDescriptor(o, 'length').writable; return f(s) + ',' + f(s.raw); }"
+        " function count() { return arguments.length + arguments[arguments.length - 1]; } function big(k) { return count(";
+    static const char tail[] = "); } tag`a${1}b` + ',' + big(1)";
+    size_t i, j, k, n;
+
+    for (n = 0; n < sizeof(counts) / sizeof(counts[0]) * 2; n++) {
+        int count = counts[n / 2];
+        JSRuntime *rt = new_runtime();
+        JSContext *ctx = JS_NewContext(rt);
+        char want[64], *code = malloc(sizeof(head) + sizeof(tail) + 10 * count);
+        size_t at = sizeof(head) - 1;
+        JSValue v;
+
+        assert(code);
+        memcpy(code, head, at);
+        for (i = 0; i < (size_t)count; i++)
+            at += sprintf(code + at, "%sk+%d", i ? "," : "", (int)i);
+        memcpy(code + at, tail, sizeof(tail));
+        snprintf(want, sizeof(want), "true,false,true,false,%d", 2 * count);
+        v = JS_Eval(ctx, code, strlen(code), "a", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY | compile[n % 2]);
+        assert(!JS_IsException(v));
+        for (j = 0; j < sizeof(forms) / sizeof(forms[0]); j++) {
+            size_t len;
+            uint8_t *buf = JS_WriteObject(ctx, &len, v, JS_WRITE_OBJ_BYTECODE | forms[j]);
+
+            if (!buf) { /* the packed form may refuse a function; qjsc then writes the plain one */
+                assert((forms[j] & JS_WRITE_OBJ_PACK) && count == 40000);
+                JS_FreeValue(ctx, JS_GetException(ctx));
+                continue;
+            }
+            for (k = 0; k < sizeof(modes) / sizeof(modes[0]); k++) {
+                JSContext *ctx1 = JS_NewContext(rt);
+                const char *str;
+                JSValue r = JS_ReadObject(ctx1, buf, len, JS_READ_OBJ_BYTECODE | modes[k]);
+
+                assert(!JS_IsException(r));
+                r = JS_EvalFunction(ctx1, r);
+                assert(!JS_IsException(r));
+                str = JS_ToCString(ctx1, r);
+                assert(str && !strcmp(str, want));
+                JS_FreeCString(ctx1, str);
+                JS_FreeValue(ctx1, r);
+                JS_FreeContext(ctx1);
+            }
+            js_free(ctx, buf);
+        }
+        JS_FreeValue(ctx, v);
+        free(code);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
+/* a function read lazily gets its body at its first call; an accessor or a comparator that is asked for before that behaves the same */
+static void lazy_function_bodies(void)
+{
+    static const char code[] =
+        "class P { #s = 4; constructor(v) { this.v = v; } get val() { return this.v; } set val(x) { this.v = x; }"
+        " get sec() { return this.#s; } get up() { return this.v + 1; } }"
+        " function read(o, k) { return Reflect.get(o, k); }"
+        " var p = new P(3), r = [];"
+        " function rest(x, ...[a, b]) { return rest.length + a + b; } r.push(rest(0, 1, 2));"
+        " for (var i = 0; i < 3; i++) { r.push(read(p, 'val'), p.val, p.sec, read(p, 'up')); p.val = i + 7; Reflect.set(p, 'val', p.v + 1); }"
+        " r.push([10, 9, 1].sort((a, b) => a - b).join('-'), [2, 10, 9].sort((a, b) => b - a).join('-'), [5].sort((a, b) => a - b)[0]);"
+        " r.join()";
+    static const char want[] = "4,3,3,4,4,8,8,4,9,9,9,4,10,1-9-10,10-9-2,5";
+    static const int forms[] = { 0, JS_WRITE_OBJ_STRIP_SOURCE, JS_WRITE_OBJ_STRIP_SOURCE | JS_WRITE_OBJ_PACK };
+    static const int modes[] = { 0, JS_READ_OBJ_LAZY, JS_READ_OBJ_LAZY | JS_READ_OBJ_BORROW };
+    size_t i, k;
+
+    for (i = 0; i < sizeof(forms) / sizeof(forms[0]); i++) {
+        JSRuntime *rt = new_runtime();
+        JSContext *ctx = JS_NewContext(rt);
+        uint8_t *buf;
+        size_t len;
+        JSValue v;
+
+        v = JS_Eval(ctx, code, strlen(code), "a", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+        assert(!JS_IsException(v));
+        buf = JS_WriteObject(ctx, &len, v, JS_WRITE_OBJ_BYTECODE | forms[i]);
+        assert(buf);
+        JS_FreeValue(ctx, v);
+        for (k = 0; k < sizeof(modes) / sizeof(modes[0]); k++) {
+            JSContext *ctx1 = JS_NewContext(rt);
+            const char *str;
+
+            v = JS_ReadObject(ctx1, buf, len, JS_READ_OBJ_BYTECODE | modes[k]);
+            assert(!JS_IsException(v));
+            v = JS_EvalFunction(ctx1, v);
+            assert(!JS_IsException(v));
+            str = JS_ToCString(ctx1, v);
+            assert(str && !strcmp(str, want));
+            JS_FreeCString(ctx1, str);
+            JS_FreeValue(ctx1, v);
+            JS_FreeContext(ctx1);
+        }
+        js_free(ctx, buf);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 /* A module that is read from bytecode has its variables, its imports and its exports, in each form of the file. */
 static void module_from_bytecode(void)
 {
@@ -2807,6 +2918,8 @@ int main(void)
     json_stringify_oom();
     write_object_oom();
     module_from_bytecode();
+    lazy_function_bodies();
+    large_functions_from_bytecode();
     compiled_program_atoms();
     compiled_program_memory();
     fused_product_release();

@@ -37985,6 +37985,8 @@ static bool regvm_trivial_getter(JSRuntime *rt, JSFunctionBytecode *cb)
 
     if (cb->acc_state)
         return cb->acc_state >= 2;
+    if (cb->is_lazy)
+        return false; /* its code is not read yet: decided when it is */
     cb->acc_state = 1;
     if (c != NULL && cb->regvm_len == 21 && cb->arg_count == 0 && cb->closure_var_count == 1 &&
         c[0] == ROP_load_this && c[3] == ROP_put_local_s0 && c[6] == ROP_get_var_ref &&
@@ -38066,6 +38068,8 @@ static bool regvm_trivial_setter(JSFunctionBytecode *cb)
 
     if (cb->set_state)
         return cb->set_state >= 2;
+    if (cb->is_lazy)
+        return false;
     cb->set_state = 1;
     if (c == NULL || cb->arg_count != 1)
         return false;
@@ -112933,6 +112937,11 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
             JS_VALUE_GET_OBJ(asc.method)->class_id == JS_CLASS_BYTECODE_FUNCTION) {
             JSFunctionBytecode *b = JS_VALUE_GET_OBJ(asc.method)->u.func.function_bytecode;
 
+            /* a sort of two elements calls it: a body still in the file is read now, not after the choice is made (one that cannot
+               be read throws when it is called) */
+            if (b->is_lazy && !js_is_late(b) && !b->lazy_failed && len > 1 && b->func_kind == JS_FUNC_NORMAL && b->arg_count == 2 &&
+                js_materialize_function_body(b->realm, b))
+                JS_FreeValue(ctx, JS_GetException(ctx));
             if (b->func_kind == JS_FUNC_NORMAL && !b->is_lazy)
                 shape = js_array_cmp_numeric_shape(b);
         }
