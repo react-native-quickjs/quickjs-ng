@@ -9139,10 +9139,26 @@ static int string_buffer_concat_value_free(StringBuffer *s, JSValue v)
 
 static int string_buffer_fill(StringBuffer *s, int c, int count)
 {
-    /* XXX: optimize */
+    if (count <= 0)
+        return 0;
     if (s->len + count > s->size) {
         if (string_buffer_realloc(s, s->len + count, c))
             return -1;
+    }
+    /* the first one makes the buffer wide when it has to be */
+    if (string_buffer_putc16(s, c))
+        return -1;
+    count--;
+    if (s->len + count <= s->size) {
+        if (s->is_wide_char) {
+            uint16_t *d = str16(s->str) + s->len;
+            for (int i = 0; i < count; i++)
+                d[i] = c;
+        } else {
+            memset(str8(s->str) + s->len, c, count);
+        }
+        s->len += count;
+        return 0;
     }
     while (count-- > 0) {
         if (string_buffer_putc16(s, c))
@@ -117161,6 +117177,32 @@ static JSValue js_string_slice(JSContext *ctx, JSValueConst this_val,
     return ret;
 }
 
+/* Appends the first `count` characters of `p` repeated without end. What is there already is copied, so each copy is twice the last. */
+static int string_buffer_repeat(StringBuffer *b, JSString *p, int count)
+{
+    int base = b->len, done = min_int(count, p->len), n;
+
+    if (string_buffer_concat(b, p, 0, done))
+        return -1;
+    if (b->size - base >= count) {
+        for (; done < count; done += n) {
+            n = min_int(done, count - done);
+            if (b->is_wide_char)
+                memcpy(str16(b->str) + base + done, str16(b->str) + base, (size_t)n * 2);
+            else
+                memcpy(str8(b->str) + base + done, str8(b->str) + base, n);
+        }
+        b->len = base + count;
+        return 0;
+    }
+    for (; done < count; done += n) {
+        n = min_int(p->len, count - done);
+        if (string_buffer_concat(b, p, 0, n))
+            return -1;
+    }
+    return 0;
+}
+
 static JSValue js_string_pad(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv, int padEnd)
 {
@@ -117204,12 +117246,8 @@ static JSValue js_string_pad(JSContext *ctx, JSValueConst this_val,
             goto fail;
     }
     if (p1) {
-        while (n > 0) {
-            int chunk = min_int(n, p1->len);
-            if (string_buffer_concat(b, p1, 0, chunk))
-                goto fail;
-            n -= chunk;
-        }
+        if (string_buffer_repeat(b, p1, n))
+            goto fail;
     } else {
         if (string_buffer_fill(b, c, n))
             goto fail;
@@ -117272,9 +117310,7 @@ static JSValue js_string_repeat(JSContext *ctx, JSValueConst this_val,
     if (len == 1) {
         string_buffer_fill(b, string_get(p, 0), n);
     } else {
-        while (n-- > 0) {
-            string_buffer_concat(b, p, 0, len);
-        }
+        string_buffer_repeat(b, p, n * len);
     }
     JS_FreeValue(ctx, str);
     return string_buffer_end(b);
