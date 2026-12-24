@@ -31163,7 +31163,15 @@ static JSValue js_closure2(JSContext *ctx, JSValue func_obj,
             switch(cv->closure_type) {
             case JS_CLOSURE_LOCAL:
                 /* reuse the existing variable reference if it already exists */
-                var_ref = get_var_ref(ctx, sf, cv->var_idx, false);
+                {
+                    const JSFunctionBytecode *fb = JS_VALUE_GET_OBJ(sf->cur_func)->u.func.function_bytecode;
+                    const JSVarDef *vd = &fb->vardefs[fb->arg_count + cv->var_idx];
+
+                    if (vd->is_captured && (var_ref = sf->var_refs[vd->var_ref_idx]) != NULL)
+                        JS_REF_COUNT(var_ref)++;
+                    else
+                        var_ref = get_var_ref(ctx, sf, cv->var_idx, false);
+                }
                 break;
             case JS_CLOSURE_ARG:
                 if (sf == NULL) {
@@ -31277,10 +31285,6 @@ static JSValue js_closure_impl(JSContext *ctx, JSValue bfunc,
         } else if (has_proto) {
             js_autoinit_set(ctx, &props[2], JS_AUTOINIT_ID_PROTOTYPE, NULL);
         }
-#if QJS_AOT
-        if (b->is_lazy)   /* the count comes with the body */
-            nref = 0;
-#endif
         if (nref > JS_CLOSURE_INLINE_REFS)
             nref = 0;
         func_obj = JS_NewObjectFromShapeCapExtra(ctx, js_dup_shape(sh), class_id, props, 0,
