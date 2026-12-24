@@ -100520,22 +100520,45 @@ static inline uint32_t js_late_unzigzag(uint32_t v)
     return v >> 1 ^ -(v & 1);
 }
 
-/* A packed program is at most this long. */
-#define JS_LATE_PACK_BOUND(len) ((len) + (len) / 4 + 16)
+/* A packed program is at most this long, and js_late_pack writes this far. */
+#define JS_LATE_PACK_BOUND(len) ((len) + (len) / 4 + 32)
+
+/* How js_late_pack goes over an instruction: its size, and what of it gets shorter. */
+enum { JS_LATE_NUMBER = 0x40, JS_LATE_ATOM_NUMBER = 0x80, JS_LATE_POSITION = 0xc0 };
+static const uint8_t js_late_steps[] = { /* in the order of opcode_info */
+#define FMT(f)
+#define DEF(id, size, n_pop, n_push, f) \
+    size | (OP_FMT_##f == OP_FMT_u32x2 ? JS_LATE_POSITION : /* OP_source_loc */ \
+            OP_FMT_##f == OP_FMT_label || OP_FMT_##f == OP_FMT_u32 ? JS_LATE_NUMBER : \
+            OP_FMT_##f == OP_FMT_atom_u32 ? JS_LATE_ATOM_NUMBER : 0),
+#include "quickjs-opcode.h"
+#undef DEF
+#undef FMT
+};
 
 /* The program with its source positions as differences, the column first with a bit for a change of line, and its labels as short numbers.
-   Every other instruction is as it was. Returns the end. */
+   Every other instruction is as it was. Behind the program, at code[len], is an OP_source_loc that ends the search for the next one that gets
+   shorter. Returns the end. */
 static uint8_t *js_late_pack(uint8_t *p, const uint8_t *code, int len)
 {
     uint32_t line = 0, col = 0, l, c;
-    int pos, size;
+    int pos = 0, start = 0, n, step;
 
-    for (pos = 0; pos < len; pos += size) {
-        const JSOpCode *oi = &opcode_info[code[pos]];
-
-        size = oi->size;
-        *p++ = code[pos];
-        if (code[pos] == OP_source_loc) {
+    for (;;) {
+        /* the instructions up to the next one that gets shorter, with its opcode */
+        while ((step = js_late_steps[code[pos]]) < JS_LATE_NUMBER)
+            pos += step;
+        if (pos == len) {
+            memcpy(p, code + start, len - start);
+            return p + len - start;
+        }
+        n = pos + 1 - start;
+        if (n <= 16 && start + 16 <= len)
+            memcpy(p, code + start, 16);
+        else
+            memcpy(p, code + start, n);
+        p += n;
+        if (step >= JS_LATE_POSITION) {
             l = get_u32(code + pos + 1);
             c = get_u32(code + pos + 5);
             p = js_late_put(p, (uint64_t)js_late_zigzag(c - col) << 1 | (l != line));
@@ -100543,17 +100566,15 @@ static uint8_t *js_late_pack(uint8_t *p, const uint8_t *code, int len)
                 p = js_late_put(p, js_late_zigzag(l - line));
             line = l;
             col = c;
-        } else if (oi->fmt == OP_FMT_label || oi->fmt == OP_FMT_u32) {
-            p = js_late_put(p, get_u32(code + pos + 1));
-        } else if (oi->fmt == OP_FMT_atom_u32) {
+        } else if (step >= JS_LATE_ATOM_NUMBER) {
             memcpy(p, code + pos + 1, 4);
             p = js_late_put(p + 4, get_u32(code + pos + 5));
         } else {
-            memcpy(p, code + pos + 1, size - 1);
-            p += size - 1;
+            p = js_late_put(p, get_u32(code + pos + 1));
         }
+        pos += step & (JS_LATE_NUMBER - 1);
+        start = pos;
     }
-    return p;
 }
 
 static void js_late_unpack(uint8_t *code, int len, const uint8_t *p)
@@ -100653,11 +100674,16 @@ static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, 
     JSLateBody *l;
     uint16_t *specials;
     size_t size;
-    uint8_t *packed;
+    uint8_t *packed, small[1024];
 
     for (i = 0; i < 9; i++)
         n += *js_late_special(fd, i) >= 0;
-    packed = js_malloc(ctx, JS_LATE_PACK_BOUND(len));
+    if (dbuf_putc(&fd->byte_code, OP_source_loc)) {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
+    fd->byte_code.size = len;
+    packed = JS_LATE_PACK_BOUND(len) <= sizeof(small) ? small : js_malloc(ctx, JS_LATE_PACK_BOUND(len));
     if (!packed)
         return -1;
     packed_len = js_late_pack(packed, fd->byte_code.buf, len) - packed;
@@ -100670,7 +100696,8 @@ static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, 
         size += 1 + sizeof(JSLateNames) + fd->scope_count * sizeof(((JSLateNames *)0)->scopes[0]);
     l = js_malloc(ctx, size);
     if (!l) {
-        js_free(ctx, packed);
+        if (packed != small)
+            js_free(ctx, packed);
         return -1;
     }
     l->large = large;
@@ -100706,7 +100733,8 @@ static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, 
     }
     l->packed_len = packed_len;
     memcpy(js_late_code(l), packed, packed_len);
-    js_free(ctx, packed);
+    if (packed != small)
+        js_free(ctx, packed);
     if (names) {
         JSLateNames *nm = js_late_get_names(l);
 
