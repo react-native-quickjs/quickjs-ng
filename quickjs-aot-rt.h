@@ -895,6 +895,7 @@ QJS_AOT_STUB int qjs_aot_binary_cpool(JSContext *ctx, JSRegRun *f, int sub,
    register `d`), -1 on exception. */
 QJS_AOT_STUB int qjs_aot_rope_flat(JSContext *ctx, JSValue rope);
 QJS_AOT_STUB JSValue qjs_aot_loose_eq(JSContext *ctx, JSValue a, JSValue b);
+int qjs_aot_append_short(JSContext *ctx, JSRegRun *f, int flags, JSValue b, int ra);
 QJS_AOT_STUB int qjs_aot_binary_rr(JSContext *ctx, JSRegRun *f, int sub, JSValue a,
                                    JSValue b, int d, int ra, JSValue *out);
 

@@ -1826,7 +1826,8 @@ struct JSString {
     uint32_t hash : 28;
     uint32_t kind : 2;
     uint32_t atom_type : 2; /* != 0 if atom, JS_ATOM_TYPE_x */
-    uint32_t hash_next; /* atom_index for JS_ATOM_TYPE_SYMBOL */
+    uint32_t hash_next; /* atom_index for JS_ATOM_TYPE_SYMBOL; of a string that is no atom: with the top bit its Map hash (map_hash_string),
+                           else, when `hash` is 1, the bytes its block has for characters (regvm_accum_room), 0 when not known */
     union {
         JSWeakRefRecord *first_weak_ref; /* of an atom */
         uintptr_t maker; /* of any other string whose `hash` is 1: the activation that made it (regvm_accum_made) */
@@ -34053,6 +34054,17 @@ static inline int regvm_binary_in(JSContext *ctx, struct JSRegRun *f, int sub, J
  * -1 with an exception set. The right operand is borrowed. d and a are
  * register indices, not the byte offsets the threaded decoder produces.
  */
+/* The bytes the block of `p`, a string regvm_accum_is_own takes, has for characters and the final zero: asked of the allocator once. */
+static inline uint32_t regvm_accum_room(JSContext *ctx, JSString *p)
+{
+    if (unlikely((int32_t)p->hash_next <= 0)) {
+        size_t n = js_malloc_usable_size(ctx, p) - sizeof(*p);
+
+        p->hash_next = n > INT32_MAX ? INT32_MAX : (uint32_t)n;
+    }
+    return p->hash_next;
+}
+
 /* `unique`: the caller has shown that no other register of the frame can hold this string
    (compiled code proves it from the function's data flow), so the register scan is skipped. */
 static int regvm_accum_append_u(JSContext *ctx, struct JSRegRun *f, JSFunctionBytecode *b,
@@ -34172,12 +34184,9 @@ static int regvm_accum_append_u(JSContext *ctx, struct JSRegRun *f, JSFunctionBy
         }
     }
     nlen = p1->len + (uint32_t)l2;
-    need = sizeof(*p1) + ((size_t)nlen << p1->is_wide_char) + 1 -
-           p1->is_wide_char;
-    if (js_malloc_usable_size(ctx, p1) >= need) {
+    need = ((size_t)nlen << p1->is_wide_char) + 1 - p1->is_wide_char;
+    if (regvm_accum_room(ctx, p1) >= need) {   /* drops a cached Map hash */
         /* p1 is a normal string: its characters follow the header */
-        if (p1->atom_type == 0)
-            p1->hash_next = 0; /* the cached Map hash (map_hash_string) */
         if (p1->is_wide_char) {
             memcpy((uint16_t *)&p1[1] + p1->len, str16(p2), l2 << 1);
         } else {
@@ -34229,9 +34238,9 @@ static int regvm_accum_append_u(JSContext *ctx, struct JSRegRun *f, JSFunctionBy
 }
 
 /* The common case of regvm_accum_append_u under the same conditions: up to 16 characters, 8-bit on both sides, that fit in the block. 1 when
-   appended, 0 when regvm_accum_append_u has to look. */
+   appended, 0 when regvm_accum_append_u has to look (`known`: also when the room of the block is not known yet). */
 static inline __attribute__((always_inline)) int regvm_append_short(JSContext *ctx, struct JSRegRun *f, JSFunctionBytecode *b, JSValue *fr, JSValue *arg_buf,
-                                                                    int argc, int a, JSValue op2, int unique, int own1)
+                                                                    int argc, int a, JSValue op2, int unique, int own1, int known)
 {
 #if QJS_DRC && QJS_NAN_BOXING64
     JSValue v = fr[a];
@@ -34252,7 +34261,7 @@ static inline __attribute__((always_inline)) int regvm_append_short(JSContext *c
     if (__atomic_load_n(&y_rt, __ATOMIC_ACQUIRE) == ctx->rt && y_nurs_n != 0)
         return 0;
     n = p1->len;
-    if (js_malloc_usable_size(ctx, p1) < sizeof(*p1) + (size_t)n + l2 + 1)
+    if ((known ? (int32_t)p1->hash_next : (int32_t)regvm_accum_room(ctx, p1)) < (int64_t)n + l2 + 1)
         return 0;
     if (!unique) {
         const uint64_t *w = (const uint64_t *)fr;
@@ -34273,7 +34282,6 @@ static inline __attribute__((always_inline)) int regvm_append_short(JSContext *c
     else
         memcpy(end, &p2[1], l2);
     end[l2] = '\0';
-    p1->hash_next = 0; /* the cached Map hash (map_hash_string) */
     p1->len = n + l2;
     return 1;
 #else
@@ -34285,7 +34293,7 @@ static inline int regvm_accum_append(JSContext *ctx, struct JSRegRun *f, JSFunct
                                      JSValue *fr, JSValue *arg_buf, int argc,
                                      int d, int a, JSValue op2)
 {
-    if (d == a && regvm_append_short(ctx, f, b, fr, arg_buf, argc, a, op2, 0, 0))
+    if (d == a && regvm_append_short(ctx, f, b, fr, arg_buf, argc, a, op2, 0, 0, 0))
         return 1;
     return regvm_accum_append_u(ctx, f, b, fr, arg_buf, argc, d, a, op2, 0, 0);
 }
@@ -85320,6 +85328,13 @@ QJS_AOT_STUB JSValue qjs_aot_loose_eq(JSContext *ctx, JSValue a, JSValue b)
     return js_regvm_binary(ctx, REG_BIN_EQ, a, b, &out) ? JS_EXCEPTION : out;
 }
 
+/* `s += b` of the string in register `ra`, `flags` as qjs_aot_binary_rr's: 1 when it was a short append in place, else 0 with nothing done
+   and qjs_aot_binary_rr has to look. Makes no call. */
+int qjs_aot_append_short(JSContext *ctx, JSRegRun *f, int flags, JSValue b, int ra)
+{
+    return regvm_append_short(ctx, f, f->b, f->fr, f->arg_buf, f->argc, ra, b, flags & 0x200, flags & 0x100, 1);
+}
+
 /* `a <sub> b` on two registers, for the cases the inline arithmetic does not take (a string,
    an object, a mixed pair). 1 with an owned *out, 2 when `s += x` was appended in place
    (the result is left in register `d`), -1 on exception. */
@@ -85330,7 +85345,7 @@ QJS_AOT_STUB int qjs_aot_binary_rr(JSContext *ctx, JSRegRun *f, int sub, JSValue
     int unique = (sub & 0x200) != 0;   /* the generator has shown that no other register of the frame holds the string */
 
     sub &= 0xff;
-    if (sub == REG_BIN_ADD && d == ra && regvm_append_short(ctx, f, f->b, f->fr, f->arg_buf, f->argc, ra, b, unique, own1))
+    if (sub == REG_BIN_ADD && d == ra && regvm_append_short(ctx, f, f->b, f->fr, f->arg_buf, f->argc, ra, b, unique, own1, 0))
         return 2;
     if (regvm_num_fast(sub, a, b, out))
         return 1;
