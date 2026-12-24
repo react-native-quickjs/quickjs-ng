@@ -99239,8 +99239,6 @@ static int js_tdz_index(JSTDZState *st, JSFunctionDef *fd)
     int i;
 
     st->own = ++st->mark;
-    if (fd->has_parameter_expressions)
-        return 0;
     if (js_resize_array(st->ctx, (void **)&st->next, sizeof(st->next[0]), &st->next_size, fd->var_count))
         return -1;
     if (fd->scope_count > st->scope_size) {
@@ -99261,7 +99259,7 @@ static int js_tdz_index(JSTDZState *st, JSFunctionDef *fd)
             return -1;
         e->seen = st->own;
         e->head = -1;
-        e->found = true;
+        e->found = !fd->has_parameter_expressions;   /* the argument scope sees none of these */
         e->matters = false;
     }
     for (i = 0; i < fd->var_count; i++) {
@@ -99277,7 +99275,7 @@ static int js_tdz_index(JSTDZState *st, JSFunctionDef *fd)
         }
         e->seen = st->own;
         e->head = i;
-        e->found |= fd->vars[i].scope_level == 0;
+        e->found |= fd->vars[i].scope_level == 0 && !fd->has_parameter_expressions;
     }
     for (i = 0; i < fd->scope_count; i++) {
         st->scope_end[i] = i;
@@ -99292,7 +99290,8 @@ static int js_tdz_index(JSTDZState *st, JSFunctionDef *fd)
 }
 
 /* The variable that `name` means in `scope`: of the variables of that name, the one in the innermost scope around it, then the function's
-   own, then the argument. */
+   own, then the argument. The argument scope ends the search. For a parameter that the body shares (find_shared_param) the body gets the
+   argument: the parameters are initialized before the body starts, so its accesses need no proof. */
 static int js_tdz_find(const JSTDZState *st, JSFunctionDef *fd, JSAtom name, int scope)
 {
     int i, best = -1, best_scope = -1, top = -1;
@@ -99312,6 +99311,8 @@ static int js_tdz_find(const JSTDZState *st, JSFunctionDef *fd, JSAtom name, int
     }
     if (best >= 0)
         return best;
+    if (fd->has_parameter_expressions && scope >= ARG_SCOPE_INDEX && scope <= st->scope_end[ARG_SCOPE_INDEX])
+        return TDZ_NOT_FOUND;
     if (top >= 0)
         return top;
     for (i = 0; i < fd->arg_count; i++) {
@@ -99509,7 +99510,7 @@ static int js_tdz_prove_one(JSTDZState *st, JSFunctionDef *fd)
     uint8_t *seen = NULL;
     int i, nbits = 0, nwords, pass, ret = -1;
 
-    if (fd->has_parameter_expressions || fd->var_count == 0)
+    if (fd->var_count == 0)
         return 0;
     f.bit = js_malloc(ctx, sizeof(f.bit[0]) * fd->var_count);
     if (!f.bit)
