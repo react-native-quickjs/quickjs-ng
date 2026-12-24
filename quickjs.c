@@ -114,6 +114,10 @@ static inline uint64_t js_cycles(void)
 /* The register ISA and lowering inventory, needed by the register interpreter
    in JS_CallInternal as well as by the compiler-side analysis below. */
 #include "quickjs-regvm.h"
+
+/* Where in ROP_put_field2/3 the operands of store `i` begin. A store after the first has the source position of this place. */
+#define REGVM_PUT_RUN_OFFSET(i) (3 + 8 * (i))
+
 typedef struct JSRegPIC JSRegPIC;
 typedef struct JSRegIR JSRegIR;
 typedef struct JSRegRCC JSRegRCC;
@@ -37439,14 +37443,17 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_fieldn_slow(REGVM
     int n = ip[0] == ROP_put_field3 ? 3 : 2;
     int r = T_REG(1);
     int i;
+    uint8_t *at;
 
-    REGVM_CAPTURE_IP();
     for (i = 0; i < n; i++) {
         JSAtom atom = (JSAtom)T_U32(3 + 8 * i);
         int site = T_REG(7 + 8 * i);
         int v = T_REG(9 + 8 * i);
         JSValue recv = FR(r);
 
+        /* the store can call a setter */
+        at = i ? ip + REGVM_PUT_RUN_OFFSET(i) : ip;
+        f->cap_ip = at;
         if (JS_VALUE_GET_TAG(recv) == JS_TAG_OBJECT) {
             JSObject *p = JS_VALUE_GET_OBJ(recv);
             JSRegPIC *e = &f->pic[site];
@@ -37461,14 +37468,19 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_fieldn_slow(REGVM
                 if (ah > 0)
                     continue;
                 if (ah < 0)
-                    T_FAIL();
+                    goto fail;
             }
         }
         if (regvm_put_field_ic(ctx, f->b, &f->pic, FR(r), atom, FR(v), site) < 0)
-            T_FAIL();
+            goto fail;
     }
     T_NEXT(n == 3 ? T_SZ_PF3 : T_SZ_PF2);
+fail:
+    /* the exception has the position of its store */
+    ip = at;
+    T_FAIL();
 }
+
 
 /* Every store of the run is the cached add of a new property to a nursery object that has the earlier stores' shape: the object takes the
    final shape and all the values at once. No code runs between the stores, so the intermediate shapes are never observed. */
@@ -46984,8 +46996,9 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 int n = rpc[-1] == ROP_put_field3 ? 3 : 2;
                 int r = RD_REG();
                 int i;
-                REGVM_CAPTURE_IP_MONO(rpc - 1);
                 for (i = 0; i < n; i++) {
+                    /* the store can call a setter */
+                    REGVM_CAPTURE_IP_MONO(rpc - (i == 0));
                     JSAtom atom = RD_U32();
                     int site = RD_U16();
                     int v = RD_REG();
@@ -76034,8 +76047,13 @@ typedef struct JSRegInsn {
     int32_t ops[10];
     /* The stack-VM opcode this instruction came from; read only by the counter
        build. */
-    uint8_t origin;
+    uint32_t origin : 8;
+    /* ROP_put_field2/3: how far behind src_pc the stack pcs of the second and the third store are. */
+    uint32_t src_diff1 : 12;
+    uint32_t src_diff2 : 12;
 } JSRegInsn;
+
+#define REGVM_SRC_DIFF_MAX 4095
 
 /* A stack-shaping opcode (dup, swap, rot, ...) in the baseline tier. The
    optimising path aliases value ids and emits nothing; the baseline needs an
@@ -90659,6 +90677,10 @@ static int regvm_encode_and_verify(JSContext *ctx, JSRegIR *ir, int wide,
                 int pc0 = insn_pc[i];
                 if (pc0 >= 0 && pc0 < code_len)
                     sp[pc0] = ir->insns[i].src_pc;
+                if (ir->insns[i].rop == ROP_put_field2 || ir->insns[i].rop == ROP_put_field3)
+                    sp[pc0 + REGVM_PUT_RUN_OFFSET(1)] = ir->insns[i].src_pc + ir->insns[i].src_diff1;
+                if (ir->insns[i].rop == ROP_put_field3)
+                    sp[pc0 + REGVM_PUT_RUN_OFFSET(2)] = ir->insns[i].src_pc + ir->insns[i].src_diff2;
             }
         }
     }
@@ -91820,7 +91842,8 @@ static void regvm_fuse_put_run(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
             int bstart_hit = 0;
 
             if (b->rop != ROP_put_field || b->n_ops != 4 || b->ops[2] == REG_IC_NONE ||
-                b->ops[0] != a->ops[0] || is_target[i + run])
+                b->ops[0] != a->ops[0] || is_target[i + run] ||
+                (uint32_t)(b->src_pc - a->src_pc) > REGVM_SRC_DIFF_MAX)
                 break;
             for (k = 0; k < n_blocks; k++)
                 if (bstart[k] == b->src_pc) {
@@ -91838,6 +91861,10 @@ static void regvm_fuse_put_run(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
             a->ops[1 + 3 * j] = b->ops[1];
             a->ops[2 + 3 * j] = b->ops[2];
             a->ops[3 + 3 * j] = b->ops[3];
+            if (j == 1)
+                a->src_diff1 = b->src_pc - a->src_pc;
+            else
+                a->src_diff2 = b->src_pc - a->src_pc;
             drop[i + j] = 1;
         }
         a->rop = run == 3 ? ROP_put_field3 : ROP_put_field2;
@@ -99403,8 +99430,8 @@ static bool regvm_rop_unobserved(int op)
 /* Rebuild a register-compiled function's pc2line table keyed by register
    offset. Decode the stack-keyed table once, then emit an entry (in
    compute_pc2line_info's encoding) at each instruction start whose source
-   position can be asked for and differs from the last entry's. `src_pc[off]` is the stack pc for register offset `off`, or
-   -1. */
+   position can be asked for and differs from the last entry's, and at each store in ROP_put_field2/3. `src_pc[off]` is the stack pc for
+   register offset `off`, or -1. */
 static void regvm_build_pc2line(JSContext *ctx, JSFunctionBytecode *b,
                                 const int32_t *src_pc)
 {
@@ -99415,6 +99442,7 @@ static void regvm_build_pc2line(JSContext *ctx, JSFunctionBytecode *b,
     int tn = 0, j, rc, prev_spc = 0, prev_lo = 0;
     int line_num, col_num, last_line, last_col;
     uint32_t last_pc;
+    int run_end = 0; /* of the last ROP_put_field2/3 */
 
     if (!b->pc2line_buf || b->pc2line_len <= 0 || b->regvm_len <= 0)
         return;
@@ -99474,8 +99502,14 @@ static void regvm_build_pc2line(JSContext *ctx, JSFunctionBytecode *b,
         int lo, hi, line, col, diff_pc, diff_line, diff_col;
         if (spc < 0)
             continue; /* not an instruction start */
-        if (regvm_rop_unobserved(b->regvm_code[j]))
-            continue;
+        if (j >= run_end) {
+            if (regvm_rop_unobserved(b->regvm_code[j]))
+                continue;
+            if (b->regvm_code[j] == ROP_put_field2)
+                run_end = j + REGVM_PUT_RUN_OFFSET(2);
+            else if (b->regvm_code[j] == ROP_put_field3)
+                run_end = j + REGVM_PUT_RUN_OFFSET(3);
+        }
         /* lo = the number of stack entries with pc <= spc. Instructions
            mostly follow source order, so it advances from the previous
            instruction's count and is searched only when spc goes back. */

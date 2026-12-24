@@ -8,8 +8,8 @@
  * the table of the class. What makes reading fast is few symbols and small tables, more than short codes.
  *
  * Instructions. A template is an instruction without the operands that vary freely: the opcode, the registers, each by its number or by its
- * distance from the base, small immediates, slots, and whether it has a source position. The base is the register that is the first operand of
- * the last instruction before that begins with one: what an instruction reads was usually just written nearby. A template that would be rare
+ * distance from the base, small immediates, slots, and whether it has a source position; of ROP_put_field2/3, whether each store has one. The
+ * base is the register that is the first operand of the last instruction before that begins with one: what an instruction reads was usually just written nearby. A template that would be rare
  * leaves a register or two open. A phrase is one template or a sequence of them, and the instruction stream is phrases, each followed by the
  * operands its templates leave open: such registers, atoms, constants, 32-bit numbers, branches, columns. The dictionary of templates and
  * phrases belongs to the file. An instruction whose template is not in it is written operand by operand after PK_PH_ESC.
@@ -118,6 +118,7 @@ typedef struct PkOp {
     uint8_t args;                 /* regvm_op_writes_args */
     uint8_t unobserved;
     uint8_t odd;                  /* has no template: see pk_op_init */
+    uint8_t n_pos;                /* source positions it can have */
     uint8_t dst;                  /* its first operand is a register */
     uint8_t light_unsafe;
     uint16_t slot;                /* of its first operand; the others follow */
@@ -167,6 +168,7 @@ static void pk_op_init(PkOp *tab)
         o->check = !regvm_slot_operands_ok(none, op, zero) || regvm_var_slot_hi(op, zero) >= 0;
         o->args = regvm_op_writes_args(op) || op == ROP_make_local_ref || op == ROP_special_object;
         o->unobserved = regvm_rop_unobserved(op);
+        o->n_pos = o->unobserved ? 0 : op == ROP_put_field2 ? 2 : op == ROP_put_field3 ? 3 : 1;
         slot += m;
     }
     assert(slot <= PK_SLOTS);
@@ -188,6 +190,19 @@ static int pk_ctx_bases(uint16_t *base)
         }
     }
     return n;
+}
+
+/* Where in an instruction its position `i` is. A symbol of PK_POS has two bits for each position, the first lowest: 0 no position, 1 one on
+   the same line as the last, 2 one on another. */
+static inline int pk_pos_offset(int i)
+{
+    return i ? REGVM_PUT_RUN_OFFSET(i) : 0;
+}
+
+/* Whether `sym` can be PK_POS of an instruction with `n` positions. */
+static inline bool pk_pos_ok(int sym, int n)
+{
+    return sym < 1 << (2 * n) && !(sym & sym >> 1 & 0x15);
 }
 
 /* Table keys: of a class, and of one context of it. */
@@ -556,44 +571,52 @@ static int pk_write_code(BCWriterState *s, const JSFunctionBytecode *b, PkRecent
             }
         }
         if (s->allow_debug) {
-            /* the next entry of the position table */
-            if (entry < 0 && p < p_end) {
-                unsigned c = *p++;
-                uint32_t dpc;
-                int r;
+            int at_pos = w->n_tok, has = 0, m;
 
-                if (c == 0) {
-                    if ((r = get_leb128(&dpc, p, p_end)) < 0)
+            if (o->n_pos)
+                pk_put(s, PK_POS, op, 0)->part = 1;
+            for (m = 0; m < max_int(o->n_pos, 1); m++) {
+                int at = pos + pk_pos_offset(m);
+
+                /* the next entry of the position table */
+                if (entry < 0 && p < p_end) {
+                    unsigned c = *p++;
+                    uint32_t dpc;
+                    int r;
+
+                    if (c == 0) {
+                        if ((r = get_leb128(&dpc, p, p_end)) < 0)
+                            goto fail;
+                        p += r;
+                        if ((r = get_sleb128(&dline, p, p_end)) < 0)
+                            goto fail;
+                        p += r;
+                    } else {
+                        c -= PC2LINE_OP_FIRST;
+                        dpc = c / PC2LINE_RANGE;
+                        dline = (int)(c % PC2LINE_RANGE) + PC2LINE_BASE;
+                    }
+                    if ((r = get_sleb128(&dcol, p, p_end)) < 0)
                         goto fail;
                     p += r;
-                    if ((r = get_sleb128(&dline, p, p_end)) < 0)
-                        goto fail;
-                    p += r;
-                } else {
-                    c -= PC2LINE_OP_FIRST;
-                    dpc = c / PC2LINE_RANGE;
-                    dline = (int)(c % PC2LINE_RANGE) + PC2LINE_BASE;
+                    entry = last + dpc;
+                    last = entry;
                 }
-                if ((r = get_sleb128(&dcol, p, p_end)) < 0)
+                if (entry != at)
+                    continue;
+                if (o->unobserved)
                     goto fail;
-                p += r;
-                entry = last + dpc;
-                last = entry;
-            }
-            if (o->unobserved) {
-                if (entry == pos)
-                    goto fail;
-            } else {
-                int has = entry != pos ? 0 : dline == 0 ? 1 : 2;
-
-                pk_put(s, PK_POS, op, has)->part = 1;
-                tpl.v[tpl.n++] = has;
-                if (has == 2)
+                has |= (dline == 0 ? 1 : 2) << (2 * m);
+                if (dline != 0)
                     pk_num(s, PK_LINE, 0, dline);
-                if (has) {
-                    pk_num(s, PK_COL, op, dcol);
-                    entry = -1;
-                }
+                pk_num(s, PK_COL, op, dcol);
+                entry = -1;
+            }
+            if (w->error)
+                goto fail;
+            if (o->n_pos) {
+                w->tok[at_pos].sym = has;
+                tpl.v[tpl.n++] = has;
             }
         }
         k = fits ? pk_tpl_find(s, &tpl) : -1;
@@ -1964,7 +1987,7 @@ typedef struct PkTable {
 /* a template as it is in the file */
 typedef struct PkForm {
     uint8_t op;
-    uint8_t pos;                  /* the instruction has: 0 no position, 1 one on the same line, 2 on another */
+    uint8_t pos;                  /* the positions the instruction has, as in PK_POS */
     int16_t v[PK_FORM_N];         /* of an operand that is a register, its symbol; or its value; or nothing if it is open */
     bool ready;                   /* the rest is set, too */
     uint8_t flags;                /* PK_UF_* */
@@ -2008,7 +2031,7 @@ typedef struct PkPiece {
 typedef struct PkOpen {
     uint8_t kind : 4;
     uint8_t ins : 4;              /* the number of the instruction in the phrase; for a register, PK_OR_* */
-    uint8_t at;                   /* the operand, or for a position the instruction */
+    uint8_t at;                   /* the operand, or for a position its place: pk_pos_offset */
     uint16_t tab;                 /* its symbol's table; for PK_O_BASE, what to add to the phrase's base */
 } PkOpen;
 /* PK_O_REG: a register; PK_O_REGN: one by its number; PK_O_BASE is no operand, but the base of the registers after it */
@@ -2492,8 +2515,11 @@ static int pk_make_unit(JSContext *ctx, BCPack *k, int i, const uint16_t *part, 
             if (rc)
                 return -1;
         }
-        if (f->pos && pk_add_open(w, f->pos == 1 ? PK_O_POS : PK_O_LINE, t, first, PK_COL, f->op))
-            return -1;
+        for (m = 0; f->pos >> (2 * m); m++) {
+            int has = f->pos >> (2 * m) & 3;
+            if (has && pk_add_open(w, has == 1 ? PK_O_POS : PK_O_LINE, t, first + pk_pos_offset(m), PK_COL, f->op))
+                return -1;
+        }
         base = next;
         near = next_near;
         if (n > 1)
@@ -2602,7 +2628,7 @@ static int pk_load_group(BCReaderState *s, int sym)
             if (k->positions && !o->unobserved) {
                 pk_fill(&r);
                 c = pk_sym1(&r, PK_POS, op);
-                if (c > 2)
+                if (!pk_pos_ok(c, o->n_pos))
                     return -1;
                 f->pos = c;
             }
@@ -3365,8 +3391,13 @@ static no_inline int pk_read_instruction(PkRun *x, PkReader *r, uint32_t *pbase,
     if (x->s->pack_positions && !o->unobserved) {
         pk_fill(r);
         i = pk_sym1(r, PK_POS, op);
-        if (i && pk_read_pos(x, r, &k->tab[k->ctx1[k->base[PK_COL] + op]], pos, i != 1))
+        if (!pk_pos_ok(i, o->n_pos))
             return -1;
+        for (m = 0; i >> (2 * m); m++) {
+            int has = i >> (2 * m) & 3;
+            if (has && pk_read_pos(x, r, &k->tab[k->ctx1[k->base[PK_COL] + op]], pos + pk_pos_offset(m), has != 1))
+                return -1;
+        }
     }
     return o->len;
 }

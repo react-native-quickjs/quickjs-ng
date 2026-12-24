@@ -4807,8 +4807,9 @@ static uint8_t *REGVM_CC regvm_s_ROP_put_field2(uint8_t *ip, JSValue *fr, JSRegR
                 int n = rpc[-1] == ROP_put_field3 ? 3 : 2;
                 int r = RD_REG();
                 int i;
-                REGVM_CAPTURE_IP_MONO(rpc - 1);
                 for (i = 0; i < n; i++) {
+                    /* the store can call a setter */
+                    REGVM_CAPTURE_IP_MONO(rpc - (i == 0));
                     JSAtom atom = RD_U32();
                     int site = RD_U16();
                     int v = RD_REG();
