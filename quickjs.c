@@ -57176,6 +57176,7 @@ typedef struct JSFunctionDef {
     int tdz_name_count, tdz_name_size;
     int tdz_own_count; /* the first of them are those that the function uses itself, in the order of their first use. -1: there is no such list,
                           or it is not all that the resolution of the names does to the functions around (js_resolve_outer_names) */
+    bool tdz_done, tdz_eval; /* js_tdz_prove_tree was here; the function or one in it has a direct eval */
     bool has_with_var; /* some variable is a `with` object holder */
     int var_size; /* allocated size for vars[] */
     int var_count;
@@ -57397,7 +57398,10 @@ typedef struct JSParseState {
     bool scan_guessed; /* it did not: a failure of this parse is not reported, the source is parsed again with scan_all */
     const uint8_t *fn_start, *fn_end; /* the text from the first function to the end of the last one, NULL without a function */
     size_t fn_total; /* the lengths of the functions together: of one inside another both */
+    struct JSTDZState *tdz; /* or NULL: js_tdz_prove is for the whole tree, after the parse */
 } JSParseState;
+
+static int js_tdz_prove_tree(struct JSTDZState *st, JSFunctionDef *fd);
 
 typedef struct JSOpCode {
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_*
@@ -99698,7 +99702,8 @@ static void js_link_scopes(JSFunctionDef *fd)
  * reads its name, and where a closure that uses its name is created.
  *
  * The walk is over the code as the parser emits it, where variables are still names with scopes, and before any function of the tree is
- * compiled: a closure's accesses are compiled before the function that owns the variable.
+ * compiled: a closure's accesses are compiled before the function that owns the variable. It needs of the functions around nothing, so a function
+ * is done where its text ends, with its code in the cache.
  */
 typedef struct JSTDZName {
     JSAtom name;
@@ -100156,12 +100161,15 @@ static int js_tdz_prove_one(JSTDZState *st, JSFunctionDef *fd)
     return ret;
 }
 
-/* Returns 1 if the function or one in it has a direct eval, which can name every variable around it, 0 if not, -1 on error. */
+/* Does the function and those in it that are not done yet: the one that initializes the fields of a class ends with the class. Returns 1 if the
+   function or one in it has a direct eval, which can name every variable around it, 0 if not, -1 on error. */
 static int js_tdz_prove_tree(JSTDZState *st, JSFunctionDef *fd)
 {
     struct list_head *el;
     int ret = fd->has_eval_call;
 
+    if (fd->tdz_done)
+        return fd->tdz_eval;
     if (js_check_stack_overflow(st->ctx->rt, 0))
         return JS_ThrowStackOverflow(st->ctx), -1;
     list_for_each(el, &fd->child_list) {
@@ -100170,6 +100178,12 @@ static int js_tdz_prove_tree(JSTDZState *st, JSFunctionDef *fd)
             return -1;
         ret |= r;
     }
+    if (dbuf_error(&fd->byte_code)) {
+        js_throw_code_failed(st->ctx);
+        return -1;
+    }
+    fd->tdz_done = true;
+    fd->tdz_eval = ret;
     if (ret)
         return 1;
     js_link_scopes(fd);
@@ -100204,30 +100218,51 @@ static bool js_tdz_any(const JSFunctionDef *fd)
     return false;
 }
 
-static int js_tdz_prove(JSContext *ctx, JSFunctionDef *fd)
+static void js_tdz_init(JSContext *ctx, JSTDZState *st)
 {
-    JSTDZState st;
-    int ret;
+    memset(st, 0, sizeof(*st));
+    st->ctx = ctx;
+    st->entries = st->first_entries;
+    st->entry_mask = countof(st->first_entries) - 1;
+}
 
-    if (!js_tdz_elim_on())
-        return 0;
+/* Can be called again. */
+static void js_tdz_free(JSTDZState *st)
+{
+    if (st->entries != st->first_entries)
+        js_free(st->ctx, st->entries);
+    js_free(st->ctx, st->next);
+    js_free(st->ctx, st->scope_end);
+    js_tdz_init(st->ctx, st);
+}
+
+static bool js_tdz_wanted(const JSFunctionDef *fd)
+{
 #if QJS_REGVM
     if (fd->regvm_fast)
-        return 0;
+        return false;
 #endif
-    if (js_check_stack_overflow(ctx->rt, 0))
-        return JS_ThrowStackOverflow(ctx), -1;
-    if (!js_tdz_any(fd))
-        return 0;
-    memset(&st, 0, sizeof(st));
-    st.ctx = ctx;
-    st.entries = st.first_entries;
-    st.entry_mask = countof(st.first_entries) - 1;
-    ret = js_tdz_prove_tree(&st, fd);
-    if (st.entries != st.first_entries)
-        js_free(ctx, st.entries);
-    js_free(ctx, st.next);
-    js_free(ctx, st.scope_end);
+    return js_tdz_elim_on();
+}
+
+/* The proof for a whole tree, or for what is left of it with the `st` that the parse used. */
+static int js_tdz_prove(JSContext *ctx, JSFunctionDef *fd, JSTDZState *st)
+{
+    JSTDZState whole;
+    int ret;
+
+    if (!st) {
+        if (!js_tdz_wanted(fd))
+            return 0;
+        if (js_check_stack_overflow(ctx->rt, 0))
+            return JS_ThrowStackOverflow(ctx), -1;
+        if (!js_tdz_any(fd))
+            return 0;
+        st = &whole;
+        js_tdz_init(ctx, st);
+    }
+    ret = js_tdz_prove_tree(st, fd);
+    js_tdz_free(st);
     return ret < 0 ? -1 : 0;
 }
 
@@ -103094,6 +103129,8 @@ static __exception int js_parse_function_decl2(JSParseState *s,
     }
 done:
     s->cur_func = lift_q;
+    if (s->tdz && js_tdz_prove_tree(s->tdz, fd) < 0)
+        goto fail;
 
     /* Reparse identifiers after the function is terminated so that
        the token is parsed in the englobing function. It could be done
@@ -103480,11 +103517,13 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     bool is_strict_mode;
     LiftPlan *lift_plan = NULL;
     JSSourceText *source_text;
+    JSTDZState tdz;
     int lift_phase = 0;
     bool parse_again = false, scan_all = false, in_build_stack_trace = ctx->rt->in_build_stack_trace;
 
     js_parse_init(ctx, s, input, input_len, filename, line);
     skip_shebang(&s->buf_ptr, s->buf_end);
+    js_tdz_init(ctx, &tdz);
 
     eval_type = flags & JS_EVAL_TYPE_MASK;
     m = NULL;
@@ -103557,6 +103596,8 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         if (add_closure_variables(ctx, fd, b, scope_idx))
             goto fail;
     }
+    if (lift_phase == 0 && !(flags & (JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_AOT_INPUT)) && js_tdz_wanted(fd))
+        s->tdz = &tdz;
     fd->module = m;
     if (m != NULL || (flags & JS_EVAL_FLAG_ASYNC)) {
         fd->in_function_body = true;
@@ -103573,6 +103614,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     s->paren_memo = NULL;
     ctx->rt->in_build_stack_trace = in_build_stack_trace;
     if (err) {
+        js_tdz_free(&tdz);
         if (s->scan_guessed) {
             /* The guess may have been wrong, and with a right one the error may still be another than that of a pattern. */
             scan_all = true;
@@ -103604,6 +103646,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
             goto retry_parse;
         }
     fail:
+        js_tdz_free(&tdz);
         free_token(s, &s->token);
         js_free_function_def(ctx, fd);
         lift_plan_free(ctx, lift_plan);
@@ -103631,7 +103674,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         m->has_tla = fd->has_await;
 
     /* create the function object and all the enclosed functions */
-    if (js_tdz_prove(ctx, fd) || js_new_source_text(ctx, s, fd)) {
+    if (js_tdz_prove(ctx, fd, s->tdz) || js_new_source_text(ctx, s, fd)) {
         js_free_function_def(ctx, fd);
         goto fail1;
     }
