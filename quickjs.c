@@ -59682,12 +59682,19 @@ static void skip_shebang(const uint8_t **pp, const uint8_t *buf_end)
     }
 }
 
+/* The code of a function cannot be used: the memory ended, or a variable could not be added, which has said why. */
+static void js_throw_code_failed(JSContext *ctx)
+{
+    if (!JS_HasException(ctx))
+        JS_ThrowOutOfMemory(ctx);
+}
+
 /* Before a place in the code that was remembered is written: it is not there if the buffer could not grow. */
 static __exception int js_check_code(JSContext *ctx, DynBuf *code)
 {
     if (likely(!dbuf_error(code)))
         return 0;
-    JS_ThrowOutOfMemory(ctx);
+    js_throw_code_failed(ctx);
     return -1;
 }
 
@@ -72991,8 +72998,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
     dbuf_free(&s->byte_code);
     s->byte_code = bc_out;
     if (dbuf_error(&s->byte_code)) {
-        if (!JS_HasException(ctx))
-            JS_ThrowOutOfMemory(ctx);
+        js_throw_code_failed(ctx);
         return -1;
     }
     return 0;
@@ -75221,7 +75227,7 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
     s->byte_code = bc_out;
     s->use_short_opcodes = true;
     if (dbuf_error(&s->byte_code)) {
-        JS_ThrowOutOfMemory(ctx);
+        js_throw_code_failed(ctx);
         return -1;
     }
     return 0;
@@ -90738,8 +90744,9 @@ static int regvm_encode_and_verify(JSContext *ctx, JSRegIR *ir, int wide,
                 sp[i] = -1;
             for (i = 0; i < ir->n_insns; i++) {
                 int pc0 = insn_pc[i];
-                if (pc0 >= 0 && pc0 < code_len)
-                    sp[pc0] = ir->insns[i].src_pc;
+                if (pc0 < 0 || pc0 >= code_len)
+                    continue;
+                sp[pc0] = ir->insns[i].src_pc;
                 if (ir->insns[i].rop == ROP_put_field2 || ir->insns[i].rop == ROP_put_field3)
                     sp[pc0 + REGVM_PUT_RUN_OFFSET(1)] = ir->insns[i].src_pc + ir->insns[i].src_diff1;
                 if (ir->insns[i].rop == ROP_put_field3)
@@ -103603,7 +103610,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         goto fail1;
     }
     if (js_parsed_code_failed(fd)) {
-        JS_ThrowOutOfMemory(ctx);
+        js_throw_code_failed(ctx);
         goto fail;
     }
     if (lift_phase == 1) {
