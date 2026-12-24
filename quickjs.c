@@ -1147,6 +1147,8 @@ struct JSRuntime {
     struct {
         int64_t d; /* the time, moved by the offset of local time */
         double fields[8];
+        double local_time; /* the time itself, if the fields are those in local time */
+        uint8_t local_left; /* the reads by local_time that may still go without a look at the time zone; 0 if local_time is not set */
         bool valid;
     } date_cache;
     /* What a young collection works on (gc_young). The arrays are kept for the next one. Each runtime has its own: runtimes on two threads
@@ -131415,6 +131417,8 @@ static int const month_days[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
 static char const month_names[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
 static char const day_names[] = "SunMonTueWedThuFriSat";
 
+#define JS_DATE_LOCAL_READS 64
+
 static __exception int get_date_fields(JSContext *ctx, JSValueConst obj,
                                        double fields[minimum_length(9)],
                                        int is_local, int force)
@@ -131438,6 +131442,8 @@ static __exception int get_date_fields(JSContext *ctx, JSValueConst obj,
     }
 
     fields[8] = tz;
+    ctx->rt->date_cache.local_time = dval;
+    ctx->rt->date_cache.local_left = is_local && !isnan(dval) ? JS_DATE_LOCAL_READS : 0;
     if (likely(ctx->rt->date_cache.valid && ctx->rt->date_cache.d == d)) {
         memcpy(fields, ctx->rt->date_cache.fields, sizeof(ctx->rt->date_cache.fields));
         return true;
@@ -131551,11 +131557,21 @@ static JSValue get_date_field(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv, int magic)
 {
     // get_date_field(obj, n, is_local)
-    double fields[9];
+    JSRuntime *rt = ctx->rt;
+    double fields[9], v;
     int res, n, is_local;
 
     is_local = magic & 0x0F;
     n = (magic >> 4) & 0x0F;
+    if (is_local && rt->date_cache.local_left != 0 && JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_OBJ(this_val)->class_id == JS_CLASS_DATE &&
+        JS_VALUE_GET_NORM_TAG(JS_VALUE_GET_OBJ(this_val)->u.object_data) == JS_TAG_FLOAT64 &&
+        JS_VALUE_GET_FLOAT64(JS_VALUE_GET_OBJ(this_val)->u.object_data) == rt->date_cache.local_time) {
+        /* another field of the date asked for last */
+        rt->date_cache.local_left--;
+        v = rt->date_cache.fields[n];
+        return js_number(magic & 0x100 ? v - 1900 : v);
+    }
     res = get_date_fields(ctx, this_val, fields, is_local, 0);
     if (res < 0)
         return JS_EXCEPTION;
