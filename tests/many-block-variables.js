@@ -65,3 +65,7 @@ assert(early("{ let e = 1; { const f = () => e; let e = 2; f(); } }"), "none");
 assert(compile(inside("return ((x = v7, f = () => x) => { let b = 1; { let x = 2; b += x; } x = 9; return [f(), b, x].join(); })();"))(), "9,3,9");
 assert(compile(inside("with ({ v7: 'with' }) { let b = 1; { return v7 + v8; } }"))(), "with8");
 assert(compile(inside("{ let b = 'e'; { return eval('b + v7'); } }"))(), "e7");
+
+/* the variable that a function in a block made is taken back by a declaration around the block, and made again by another block */
+assert(compile(inside("let r = []; { { function g() { return 1; } } let g = 5; r.push(g); } r.push(typeof g); return r.join();"))(), "5,undefined");
+assert(compile(inside("let r = []; { { function g() { return 1; } } let g = 5; r.push(g); } { function g() { return 2; } } r.push(g()); { let g = 3; { r.push(g); } } r.push(g()); return r.join();"))(), "5,2,3,2");
