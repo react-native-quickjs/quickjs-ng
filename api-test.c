@@ -2738,10 +2738,11 @@ static void lazy_function_bodies(void)
         " function read(o, k) { return Reflect.get(o, k); }"
         " var p = new P(3), r = [];"
         " function rest(x, ...[a, b]) { return rest.length + a + b; } r.push(rest(0, 1, 2));"
+        " function outer(list) { return list.map((c) => c + 1).join('-'); } r.push(outer([1, 2]));" /* outer makes a closure, the closure calls nothing */
         " for (var i = 0; i < 3; i++) { r.push(read(p, 'val'), p.val, p.sec, read(p, 'up')); p.val = i + 7; Reflect.set(p, 'val', p.v + 1); }"
         " r.push([10, 9, 1].sort((a, b) => a - b).join('-'), [2, 10, 9].sort((a, b) => b - a).join('-'), [5].sort((a, b) => a - b)[0]);"
         " r.join()";
-    static const char want[] = "4,3,3,4,4,8,8,4,9,9,9,4,10,1-9-10,10-9-2,5";
+    static const char want[] = "4,2-3,3,3,4,4,8,8,4,9,9,9,4,10,1-9-10,10-9-2,5";
     static const int forms[] = { 0, JS_WRITE_OBJ_STRIP_SOURCE, JS_WRITE_OBJ_STRIP_SOURCE | JS_WRITE_OBJ_PACK };
     static const int modes[] = { 0, JS_READ_OBJ_LAZY, JS_READ_OBJ_LAZY | JS_READ_OBJ_BORROW };
     size_t i, k;

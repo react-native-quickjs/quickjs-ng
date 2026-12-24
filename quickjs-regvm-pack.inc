@@ -3650,6 +3650,7 @@ static int pk_read_body(BCReaderState *s, JSFunctionBytecode *b, uint32_t body_l
     int i, k, objects = 0, next_ref = 0, var_hi = -1, rc = -1;
     uint32_t next = b->lazy_atom;
     int64_t v;
+    bool light;
 
     if (body_len > (size_t)(file_end - body))
         return pk_error(ctx);
@@ -3699,6 +3700,7 @@ static int pk_read_body(BCReaderState *s, JSFunctionBytecode *b, uint32_t body_l
     }
     if (pk_read_code(s, b, &r, &recent, &next, is_object, &var_hi))
         goto done;
+    light = s->pack_light;
     b->regvm_owns_atoms = 1;
     if (b->objlit_count > 0) {
         b->objlit_tab = js_mallocz(ctx, sizeof(*b->objlit_tab) * b->objlit_count);
@@ -3757,6 +3759,7 @@ static int pk_read_body(BCReaderState *s, JSFunctionBytecode *b, uint32_t body_l
         else
             b->regvm_var_count = recorded - 1;
     }
+    s->pack_light = light; /* the functions inside were read after the code of this one */
     rc = 0;
     goto done;
  bad:
@@ -3954,7 +3957,7 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
 #if QJS_AOT
         b->regvm_all_threaded = regvm_code_all_threaded(ctx->rt->regvm_rop_info, b->regvm_code, b->regvm_len);
 #endif
-        regvm_set_call_desc2(b, s->pack_light);
+        regvm_set_call_desc_read(ctx->rt->regvm_rop_info, b, s->pack_light);
 #endif
 #if QJS_AOT && !QJS_REGVM_RECORD
         js_aot_bind(b);

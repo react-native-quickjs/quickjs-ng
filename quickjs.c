@@ -44588,6 +44588,16 @@ static void regvm_set_call_desc2(JSFunctionBytecode *b, bool light_safe)
 #endif
 }
 
+/* For a function read from the packed form, whose reader has looked at every instruction: `light_safe` is what it found. */
+static void regvm_set_call_desc_read(const JSRegRopInfo *ri, JSFunctionBytecode *b, bool light_safe)
+{
+#if QJS_REGVM_RECORD && QJS_DRC
+    assert(light_safe == (regvm_code_light_safe(ri, b->regvm_code, b->regvm_len)
+                          && !(b->arg_count != 0 && regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_apply_arguments))));
+#endif
+    regvm_set_call_desc2(b, light_safe);
+}
+
 static void regvm_set_call_desc(const JSRegRopInfo *ri, JSFunctionBytecode *b)
 {
     bool light_safe = false;
@@ -107200,7 +107210,7 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
                 regvm_code_all_threaded(ctx->rt->regvm_rop_info, b->regvm_code, b->regvm_len);
 #endif
         if (src->pack)
-            regvm_set_call_desc2(b, s->pack_light);
+            regvm_set_call_desc_read(ctx->rt->regvm_rop_info, b, s->pack_light);
         else
             regvm_set_call_desc(ctx->rt->regvm_rop_info, b);
 #endif
