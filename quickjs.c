@@ -57174,6 +57174,7 @@ typedef struct JSFunctionDef {
 
     DynBuf byte_code;
     int last_opcode_pos; /* -1 if no last opcode */
+    int source_loc_pos; /* the OP_source_loc whose position the next instruction has, or -1 if it is not known (emit_source_loc_at) */
     int ic_count; /* number of IC sites assigned in resolve_labels */
 
     LabelSlot *label_slots;
@@ -59688,6 +59689,14 @@ static void js_parse_set_source(JSParseState *s, JSFunctionDef *fd, const uint8_
         s->fn_end = end;
 }
 
+/* Takes back what the function emitted from `size` on. */
+static void truncate_code(JSFunctionDef *fd, int size)
+{
+    fd->byte_code.size = size;
+    if (fd->source_loc_pos >= size)
+        fd->source_loc_pos = -1;
+}
+
 static void emit_u16(JSParseState *s, uint16_t val)
 {
     dbuf_put_u16(&s->cur_func->byte_code, val);
@@ -59698,11 +59707,18 @@ static void emit_u32(JSParseState *s, uint32_t val)
     dbuf_put_u32(&s->cur_func->byte_code, val);
 }
 
+/* Every instruction has the position of the OP_source_loc before it in the program, so one that repeats the last position is left out. Where code
+   is taken back or moved, source_loc_pos says that the last one is not known. */
 static void emit_source_loc_at(JSParseState *s, int line_num, int col_num)
 {
     JSFunctionDef *fd = s->cur_func;
     DynBuf *bc = &fd->byte_code;
 
+    assert(fd->source_loc_pos < 0 || (fd->source_loc_pos + 9 <= bc->size && bc->buf[fd->source_loc_pos] == OP_source_loc));
+    if (fd->source_loc_pos >= 0 && get_u32(bc->buf + fd->source_loc_pos + 1) == line_num &&
+        get_u32(bc->buf + fd->source_loc_pos + 5) == col_num)
+        return;
+    fd->source_loc_pos = dbuf_claim(bc, 9) ? -1 : (int)bc->size;
     dbuf_putc(bc, OP_source_loc);
     dbuf_put_u32(bc, line_num);
     dbuf_put_u32(bc, col_num);
@@ -62024,7 +62040,7 @@ static void set_object_name(JSParseState *s, JSAtom name)
     opcode = get_prev_opcode(fd);
     if (opcode == OP_set_name) {
         /* XXX: should free atom after OP_set_name? */
-        fd->byte_code.size = fd->last_opcode_pos;
+        truncate_code(fd, fd->last_opcode_pos);
         fd->last_opcode_pos = -1;
         emit_op(s, OP_set_name);
         emit_atom(s, name);
@@ -62052,7 +62068,7 @@ static void set_object_name_computed(JSParseState *s)
     opcode = get_prev_opcode(fd);
     if (opcode == OP_set_name) {
         /* XXX: should free atom after OP_set_name? */
-        fd->byte_code.size = fd->last_opcode_pos;
+        truncate_code(fd, fd->last_opcode_pos);
         fd->last_opcode_pos = -1;
         emit_op(s, OP_set_name_computed);
     } else if (opcode == OP_set_class_name) {
@@ -63198,7 +63214,7 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
         }
     }
     /* remove the last opcode */
-    fd->byte_code.size = fd->last_opcode_pos;
+    truncate_code(fd, fd->last_opcode_pos);
     fd->last_opcode_pos = -1;
 
     if (keep) {
@@ -64420,7 +64436,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                                                   fd->last_opcode_pos + 1 + 4 + 1);
                         /* keep the object on the stack */
                         fd->byte_code.buf[fd->last_opcode_pos] = OP_get_field2;
-                        fd->byte_code.size = fd->last_opcode_pos + 1 + 4;
+                        truncate_code(fd, fd->last_opcode_pos + 1 + 4);
                         next_label = emit_goto(s, OP_goto, -1);
                         emit_label(s, opt_chain_label);
                         /* need an additional undefined value for the
@@ -64449,7 +64465,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                                                   fd->last_opcode_pos + 1 + 1);
                         /* keep the object on the stack */
                         fd->byte_code.buf[fd->last_opcode_pos] = OP_get_array_el2;
-                        fd->byte_code.size = fd->last_opcode_pos + 1;
+                        truncate_code(fd, fd->last_opcode_pos + 1);
                         next_label = emit_goto(s, OP_goto, -1);
                         emit_label(s, opt_chain_label);
                         /* need an additional undefined value for the
@@ -64492,7 +64508,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 case OP_get_super_value:
                     /* on stack: this proto key. The method is read with `this` as the
                        receiver (an accessor runs with it), and `this` stays below it. */
-                    fd->byte_code.size = fd->last_opcode_pos;
+                    truncate_code(fd, fd->last_opcode_pos);
                     fd->last_opcode_pos = -1;
                     emit_op(s, OP_dup3);
                     emit_op(s, OP_get_super_value);
@@ -64774,7 +64790,7 @@ static __exception int js_parse_delete(JSParseState *s)
                 opt_chain_label = -1;
             }
             name = get_u32(fd->byte_code.buf + fd->last_opcode_pos + 1);
-            fd->byte_code.size = fd->last_opcode_pos;
+            truncate_code(fd, fd->last_opcode_pos);
             val = JS_AtomToValue(s->ctx, name);
             ret = emit_push_const(s, val, 1);
             JS_FreeValue(s->ctx, val);
@@ -64794,7 +64810,7 @@ static __exception int js_parse_delete(JSParseState *s)
         }
         break;
     case OP_get_array_el:
-        fd->byte_code.size = fd->last_opcode_pos;
+        truncate_code(fd, fd->last_opcode_pos);
         fd->last_opcode_pos = -1;
         emit_op(s, OP_delete);
         break;
@@ -64803,7 +64819,7 @@ static __exception int js_parse_delete(JSParseState *s)
             int opt_chain_label, next_label;
             opt_chain_label = get_u32(fd->byte_code.buf +
                                       fd->last_opcode_pos + 1 + 1);
-            fd->byte_code.size = fd->last_opcode_pos;
+            truncate_code(fd, fd->last_opcode_pos);
             emit_op(s, OP_delete);
             next_label = emit_goto(s, OP_goto, -1);
             emit_label(s, opt_chain_label);
@@ -64828,7 +64844,7 @@ static __exception int js_parse_delete(JSParseState *s)
     case OP_scope_get_private_field:
         return js_parse_error(s, "cannot delete a private class field");
     case OP_get_super_value:
-        fd->byte_code.size = fd->last_opcode_pos;
+        truncate_code(fd, fd->last_opcode_pos);
         fd->last_opcode_pos = -1;
         emit_op(s, OP_throw_error);
         emit_atom(s, JS_ATOM_NULL);
@@ -65995,6 +66011,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
     label_expr = emit_goto(s, OP_goto, -1);
 
     pos_next = s->cur_func->byte_code.size;
+    s->cur_func->source_loc_pos = -1; /* this part is moved */
     emit_label(s, label_next);
 
     tok = s->token.val;
@@ -66107,6 +66124,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
     emit_goto(s, OP_goto, label_body);
 
     pos_expr = s->cur_func->byte_code.size;
+    s->cur_func->source_loc_pos = -1;
     emit_label(s, label_expr);
     if (s->token.val == '=') {
         /* XXX: potential scoping issue if inside `with` statement */
@@ -66189,6 +66207,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
         memset(bc->buf + pos_next, OP_nop, chunk_size);
         /* `next` part ends with a goto */
         s->cur_func->last_opcode_pos = bc->size - 5;
+        s->cur_func->source_loc_pos = -1;
         /* relocate labels */
         for (i = label_cont; i < s->cur_func->label_count; i++) {
             LabelSlot *ls = &s->cur_func->label_slots[i];
@@ -66683,6 +66702,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 emit_goto(s, OP_goto, label_body);
 
                 pos_cont = s->cur_func->byte_code.size;
+                s->cur_func->source_loc_pos = -1; /* this part is moved */
                 emit_label(s, label_cont);
                 if (js_parse_expr(s))
                     goto fail;
@@ -66694,6 +66714,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 goto fail;
 
             pos_body = s->cur_func->byte_code.size;
+            s->cur_func->source_loc_pos = -1;
             emit_label(s, label_body);
             if (js_parse_statement(s))
                 goto fail;
@@ -66714,6 +66735,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 memset(bc->buf + pos_cont, OP_nop, chunk_size);
                 /* increment part ends with a goto */
                 s->cur_func->last_opcode_pos = bc->size - 5;
+                s->cur_func->source_loc_pos = -1;
                 /* relocate labels */
                 for (i = label_cont; i < s->cur_func->label_count; i++) {
                     LabelSlot *ls = &s->cur_func->label_slots[i];
@@ -69989,6 +70011,7 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
     fd->is_func_expr = is_func_expr;
     js_dbuf_init(ctx, &fd->byte_code);
     fd->last_opcode_pos = -1;
+    fd->source_loc_pos = -1;
     fd->func_name = JS_ATOM_NULL;
     fd->var_object_idx = -1;
     fd->arg_var_object_idx = -1;
