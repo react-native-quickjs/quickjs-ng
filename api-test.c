@@ -2844,6 +2844,58 @@ static void lazy_functions_oom(void)
     assert(complete == 4 && failed > 0);
 }
 
+static int grow_count, grow_fails; // the block whose growth fails, counted from 1
+
+static void *one_growth_fails(void *opaque, void *ptr, size_t size)
+{
+    if (ptr && ++grow_count == grow_fails)
+        return NULL;
+    return realloc(ptr, size);
+}
+
+/* The list of a function's constants cannot grow for a function that was just parsed. The parse goes on to the end of the text around it, where the
+   names are proven: a function that has no place in the list must not be looked for there. */
+static void function_constants_oom(void)
+{
+    static const JSMallocFunctions mf = { countdown_calloc, countdown_malloc, countdown_free, one_growth_fails, NULL };
+    static const char head[] = "(function () { let v = 1; const c = 2;", inner[] = "f(()=>v,function(){return c});", tail[] = "})";
+    char source[sizeof(head) + 150 * (sizeof(inner) - 1) + sizeof(tail)];
+    int mode;
+
+    strcpy(source, head);
+    for (int i = 0; i < 150; i++)
+        strcat(source, inner);
+    strcat(source, tail);
+    for (mode = 0; mode < 2; mode++) {
+        int failed = 0;
+
+        for (grow_fails = 1;; grow_fails++) {
+            JSRuntime *rt = JS_NewRuntime2(&mf, NULL);
+            JS_SetCompileMode(rt, mode ? JS_COMPILE_OPTIMIZE : JS_COMPILE_FAST);
+            JSContext *ctx = JS_NewContext(rt);
+            JSValue func;
+            bool done;
+
+            grow_count = 0;
+            func = JS_Eval(ctx, source, strlen(source), "<input>", JS_EVAL_TYPE_GLOBAL);
+            done = grow_count < grow_fails;
+            if (JS_IsException(func)) {
+                assert(!done);
+                failed++;
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            } else {
+                assert(JS_IsFunction(ctx, func));
+            }
+            JS_FreeValue(ctx, func);
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+            if (done)
+                break;
+        }
+        assert(failed > 0);
+    }
+}
+
 static void module_from_bytecode(void)
 {
     static const char code[] =
@@ -3198,6 +3250,7 @@ int main(void)
     module_from_bytecode();
     lazy_function_bodies();
     lazy_functions_oom();
+    function_constants_oom();
     large_functions_from_bytecode();
     compiled_program_atoms();
     compiled_program_memory();

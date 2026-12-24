@@ -100231,7 +100231,8 @@ static void js_tdz_runnable(JSTDZFunc *f, int cpool_idx)
     JSFunctionDef *c;
     int i;
 
-    if (cpool_idx >= f->fd->cpool_count || (c = f->child[cpool_idx]) == NULL || f->run[cpool_idx] == f->event)
+    /* It is -1 when there was no memory for the constant: the parse goes on, and fails at its end. */
+    if (cpool_idx < 0 || cpool_idx >= f->fd->cpool_count || (c = f->child[cpool_idx]) == NULL || f->run[cpool_idx] == f->event)
         return;
     f->run[cpool_idx] = f->event;
     for (i = 0; i < c->tdz_name_count; i++)
