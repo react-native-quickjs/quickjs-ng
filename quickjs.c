@@ -125746,6 +125746,14 @@ static inline uint64_t map_hash_mix64(uint64_t x)
     return x;
 }
 
+/* The hash of an int32 key, and of a double with the value of one. The product by an odd number
+   spreads neighbours over the low bits, the shift brings down the bits of keys with a common power of two. */
+static inline uint32_t map_hash_int(int32_t v)
+{
+    uint32_t h = (uint32_t)v * 0x9e3779b1u;
+    return h ^ (h >> 15);
+}
+
 /* A string key's hash is the one a string atom keeps (hash_string with the atom type as the
    seed, cut to the atom hash width), so an atom key costs no hashing. Any other string computes
    it once and keeps it in `hash_next`, which only atoms use, with the top bit set to mark it
@@ -125787,9 +125795,7 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
         h = (uint32_t)map_hash_mix64((uint64_t)(uintptr_t)JS_VALUE_GET_PTR(key));
         break;
     case JS_TAG_INT:
-        /* the hash of the number's double, which a float64 key with the same value takes below */
-        u.d = (double)JS_VALUE_GET_INT(key);
-        h = (uint32_t)map_hash_mix64(u.u64);
+        h = map_hash_int(JS_VALUE_GET_INT(key));
         tag = JS_TAG_FLOAT64;
         break;
     case JS_TAG_SHORT_BIG_INT:
@@ -125809,7 +125815,10 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
         /* Numeric keys hash with the tag forced to FLOAT64, so 1, 1.0 and 1n
            hash alike (SameValueZero). map_normalize_key() has already turned -0
            into 0. */
-        h = (uint32_t)map_hash_mix64(u.u64);
+        if (d >= INT32_MIN && d <= INT32_MAX && (double)(int32_t)d == d)
+            h = map_hash_int((int32_t)d);
+        else
+            h = (uint32_t)map_hash_mix64(u.u64);
         tag = JS_TAG_FLOAT64;
         break;
     default:
@@ -125832,16 +125841,14 @@ static __attribute__((noinline)) JSMapRecord *map_find_int_mixed(JSContext *ctx,
     return NULL;
 }
 
-/* map_find_record of an int key. It calls nothing on its way, so it saves no registers. */
-static __attribute__((noinline)) JSMapRecord *map_find_int(JSContext *ctx, JSMapState *s, JSValueConst key)
+/* map_find_record of an int key. It calls nothing on its way, so its callers save no registers. */
+static inline __attribute__((always_inline)) JSMapRecord *map_find_int(JSContext *ctx, JSMapState *s, JSValueConst key)
 {
     struct list_head *el, *head;
-    JSFloat64Union u;
     int32_t v = JS_VALUE_GET_INT(key);
 
     /* map_hash_key of an int */
-    u.d = (double)v;
-    head = &s->hash_table[((uint32_t)map_hash_mix64(u.u64) ^ ctx->hash_seed ^ hash32(JS_TAG_FLOAT64)) & (s->hash_size - 1)];
+    head = &s->hash_table[(map_hash_int(v) ^ ctx->hash_seed ^ hash32(JS_TAG_FLOAT64)) & (s->hash_size - 1)];
     list_for_each(el, head) {
         JSMapRecord *mr = list_entry(el, JSMapRecord, hash_link);
         if (unlikely(JS_VALUE_GET_TAG(mr->key) != JS_TAG_INT))
