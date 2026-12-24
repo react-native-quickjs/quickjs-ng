@@ -312,7 +312,7 @@ const char* JS_GetVersion(void) {
    other value. Each VM build has its own value, since the two builds write
    different function bodies; bump the value of the build whose format changes. */
 #if QJS_REGVM
-#define BC_VERSION (0x80 + 23) /* register bytecode */
+#define BC_VERSION (0x80 + 24) /* register bytecode */
 #else
 #define BC_VERSION 32 /* stack bytecode */
 #endif
