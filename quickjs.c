@@ -80995,20 +80995,22 @@ QJS_AOT_STUB void *qjs_aot_class_shape(JSContext *ctx, JSValue proto, const uint
 
 /* The inline slots an object of `sh` is given when it is to hold `cap` fields: the property array of a shape doubles as fields are added, and the engine's add paths grow an object's array
    only when the shape's size changes, so an object must have room for the whole array its shape names (an add that keeps the size writes the next slot in place) and for the size the shape
-   reaches when it holds `cap` fields (the generated code cannot grow an array). A `cap` not above the field count is the shape's own array size; a room above what the inline capacity can
-   name is the field count. */
+   reaches when it holds `cap` fields (the generated code cannot grow an array). A `cap` not above the field count, or one that no
+   object has the room for, gives the shape's own array size; 0 when an object cannot have the room for that either. */
 static uint32_t js_aot_inline_room(JSShape *sh, uint32_t cap)
 {
-    uint32_t n = sh->prop_count, size = sh->prop_size, cnt = n;
+    uint32_t n = sh->prop_count, size = sh->prop_size > n ? sh->prop_size : n, cnt = n, own = size;
 
+    if (own > JS_OBJ_LEARNED_INLINE_MAX)
+        return 0;
     if (cap <= n || cap > JS_OBJ_LEARNED_INLINE_MAX)
-        return size > n && size <= JS_OBJ_LEARNED_INLINE_MAX ? size : n;
+        return own;
     while (cnt < cap) {
         cnt++;
         if (cnt > size)
             size = size * 2 > cnt ? size * 2 : cnt;
     }
-    return size <= JS_OBJ_LEARNED_INLINE_MAX ? size : n;
+    return size <= JS_OBJ_LEARNED_INLINE_MAX ? size : own;
 }
 
 /* A new ordinary object of a class shape (qjs_aot_class_shape), every field undefined. The caller writes the fields and then calls
@@ -81255,6 +81257,8 @@ QJS_AOT_STUB JSValue qjs_aot_stack_object_init_cap(void *buf, size_t bytes, void
     if (n <= 0 || n > JS_OBJ_LEARNED_INLINE_MAX)
         return JS_UNINITIALIZED;
     room = (int)js_aot_inline_room(sh, cap);
+    if (room == 0)
+        return JS_UNINITIALIZED;
     p = js_stack_block(buf, bytes, offsetof(JSObject, u) + room * sizeof(JSProperty));
     if (p == NULL)
         return JS_UNINITIALIZED;
@@ -81454,6 +81458,15 @@ static JSObject *js_aot_moved_alloc(JSContext *ctx, JSObject *src)
     h = js_malloc(ctx, offsetof(JSObject, u) + cap * sizeof(JSProperty));
     if (unlikely(!h))
         return NULL;
+    pr = (JSProperty *)((uint8_t *)h + offsetof(JSObject, u));
+    if (unlikely(cap == 0)) {
+        /* the shape's array is larger than an object's own room can be */
+        pr = js_malloc(ctx, sh->prop_size * sizeof(JSProperty));
+        if (unlikely(!pr)) {
+            js_free(ctx, h);
+            return NULL;
+        }
+    }
     h->prop_inline_cap = cap;
     h->class_id = JS_CLASS_OBJECT;
     h->values_inline = 0;
@@ -81473,7 +81486,6 @@ static JSObject *js_aot_moved_alloc(JSContext *ctx, JSObject *src)
     h->gc_old = 0;
     h->gc_young = 0;
     h->gc_live = 0;
-    pr = (JSProperty *)((uint8_t *)h + offsetof(JSObject, u));
     h->prop = pr;
     for (i = n; i < cap; i++)
         pr[i].u.value = JS_UNDEFINED;
