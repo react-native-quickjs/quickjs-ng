@@ -14853,8 +14853,8 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
     }
 }
 
-/* mark_children for the commonest garbage and live data: a plain object or a fast Array without weak references. The shape, the data properties and (for an
-   Array) the elements are marked in a loop the compiler specialises for the mark function it is called with (gc_decref_child, gc_scan_incref_child,
+/* mark_children for the commonest garbage and live data: a plain object, a function or a fast Array without weak references, and a variable that left its
+   frame. The shape, the data properties and (for an Array) the elements are marked in a loop the compiler specialises for the mark function it is called with (gc_decref_child, gc_scan_incref_child,
    gc_scan_incref_child2); a property that is not plain data (accessor, var_ref, autoinit) takes mark_children's own code. Marks the same set of references, in the same
    order, as mark_children. Returns 0 (nothing done) for any other object. */
 static void mark_prop_special(JSRuntime *rt, JSProperty *pr, JSShapeProperty *prs, JS_MarkFunc *mark_func)
@@ -14882,11 +14882,17 @@ mark_children_fast(JSRuntime *rt, JSGCObjectHeader *gp, JS_MarkFunc *mark_func)
     JSShapeProperty *prs;
     int i;
 
-    if (unlikely(JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_JS_OBJECT))
-        return 0;
+    if (unlikely(JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_JS_OBJECT)) {
+        JSVarRef *vr = (JSVarRef *)gp;
+
+        if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_VAR_REF || !vr->is_detached)
+            return 0;
+        JS_MarkValue(rt, *vr->pvalue, mark_func);
+        return 1;
+    }
     p = (JSObject *)gp;
     if (unlikely(p->has_weak_ref ||
-                 (p->class_id != JS_CLASS_OBJECT && p->class_id != JS_CLASS_ARRAY)))
+                 (p->class_id != JS_CLASS_OBJECT && p->class_id != JS_CLASS_ARRAY && p->class_id != JS_CLASS_BYTECODE_FUNCTION)))
         return 0;
     sh = p->shape;
     mark_func(rt, &sh->header);
@@ -14904,7 +14910,24 @@ mark_children_fast(JSRuntime *rt, JSGCObjectHeader *gp, JS_MarkFunc *mark_func)
         }
         prs++;
     }
-    if (p->class_id == JS_CLASS_ARRAY && JS_ARR_GENERIC(p)) {
+    if (p->class_id == JS_CLASS_BYTECODE_FUNCTION) {   /* as js_bytecode_function_mark */
+        JSVarRef **var_refs = p->u.func.var_refs;
+        JSFunctionBytecode *b = p->u.func.function_bytecode;
+
+        if (p->u.func.home_object)
+            mark_func(rt, &p->u.func.home_object->header);
+        if (b) {
+            if (var_refs) {
+                for(i = 0; i < b->closure_var_count; i++) {
+                    JSVarRef *vr = var_refs[i];
+
+                    if (vr && (vr->is_detached || vr->is_coro))
+                        mark_func(rt, &vr->header);
+                }
+            }
+            mark_func(rt, &b->header);
+        }
+    } else if (p->class_id == JS_CLASS_ARRAY && JS_ARR_GENERIC(p)) {
         uint32_t n = p->u.array.count, k;
         for(k = 0; k < n; k++) {
             JSValue v = JS_ARR_VALS(p)[k];
