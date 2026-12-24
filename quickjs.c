@@ -136,7 +136,12 @@ typedef struct JSRegRopInfo {
     int8_t dst2;     /* di2 when dst >= 0, else -1 */
     uint8_t rd_own;  /* register operands other than di and di2: the reads the ownership report checks */
     uint8_t rd_arg;  /* register operands other than dst and dst2: the reads the argument index counts */
+    uint8_t atoms[3]; /* where its names are in the wide register form, counted from the opcode; 0: no more */
+    uint8_t flags;   /* REGVM_INFO_x */
 } JSRegRopInfo;
+#define REGVM_INFO_KIND     1 /* the byte in front of the name says whether it is one (REG_CONST_ATOM) */
+#define REGVM_INFO_ARGS     2 /* it can write an argument or make a reference to one (regvm_argv_safe_op) */
+#define REGVM_INFO_THREADED 4 /* it has a threaded handler */
 /* An instruction's operand bytes in the wide register form, or -1 when the
    opcode has no format. */
 static inline int regvm_rop_wsize(const JSRegRopInfo *ri, int op)
@@ -57303,7 +57308,6 @@ typedef struct JSFunctionDef {
     /* Why the backend refused this function (a static string), for the
        compile-time error. NULL when it lowered. */
     const char *regvm_defer_why;
-    uint8_t regvm_all_threaded; /* every opcode has a threaded handler */
     JSRegRCC *regvm_rcc;    /* section 6.2 side table, moved to the bytecode */
     uint16_t *regvm_fill;   /* fill list, moved to the bytecode */
     uint16_t regvm_fill_count;
@@ -77087,9 +77091,11 @@ static int regvm_own_has_dest(uint16_t rop);
 static int regvm_own_dest_index(uint16_t rop);
 static int regvm_own_second_dest_index(uint16_t rop);
 
+static bool regvm_op_writes_args(int op);
+
 static void js_regvm_rop_info_init(JSRegRopInfo *ri)
 {
-    int op, k;
+    int op, k, n, at;
 
     for (op = 0; op < ROP_COUNT; op++) {
         const char *fmt = regvm_rop_fmt[op];
@@ -77126,6 +77132,26 @@ static void js_regvm_rop_info_init(JSRegRopInfo *ri)
             ri[op].rd_arg &= (uint8_t)~(1u << ri[op].dst);
         if (ri[op].dst2 >= 0)
             ri[op].rd_arg &= (uint8_t)~(1u << ri[op].dst2);
+        ri[op].flags = 0;
+        memset(ri[op].atoms, 0, sizeof(ri[op].atoms));
+        for (k = n = 0, at = 1; fmt && fmt[k]; k++) {
+            char one[2] = { fmt[k], 0 };
+            bool kind = fmt[k] == 'c' && (op == ROP_load_const || op == ROP_binary_cpool);
+
+            if (fmt[k] == 'a' || kind) {
+                assert(n < countof(ri[op].atoms) && (!kind || fmt[k - 1] == 'b'));
+                ri[op].atoms[n++] = (uint8_t)at;
+                if (kind)
+                    ri[op].flags |= REGVM_INFO_KIND;
+            }
+            at += regvm_fmt_size(one, 1, (uint16_t)op);
+        }
+        if (regvm_op_writes_args(op) || op == ROP_make_local_ref || op == ROP_special_object)
+            ri[op].flags |= REGVM_INFO_ARGS;
+#if QJS_REGVM_THREAD
+        if (regvm_is_threaded[op])
+            ri[op].flags |= REGVM_INFO_THREADED;
+#endif
     }
 }
 
@@ -77216,7 +77242,7 @@ static void js_aot_scan_bytecode(JSFunctionBytecode *b, JSAotScan *s, int depth)
    the encoded bytes, the final form. `regvm_all_threaded` is never serialized,
    so the bundle read path runs the same walk. */
 #if QJS_REGVM_THREAD
-static int regvm_code_all_threaded(const JSRegRopInfo *ri, const uint8_t *code, int len)
+static __maybe_unused int regvm_code_all_threaded(const JSRegRopInfo *ri, const uint8_t *code, int len)
 {
     const uint8_t *p = code, *end;
 
@@ -95306,13 +95332,6 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                                              &fd->regvm_src_pc,
                                              &enc_why);
 
-#if QJS_REGVM_THREAD
-            /* Whether every opcode has a threaded handler, read from the
-               encoded bytes, which are the final form. Shared with the bundle
-               read path. */
-            fd->regvm_all_threaded =
-                regvm_code_all_threaded(ctx->rt->regvm_rop_info, fd->regvm_code, fd->regvm_len);
-#endif
             if (er == REGVM_REFUSED) {
                 if (enc_why)
                     unc_why = enc_why;
@@ -99177,9 +99196,6 @@ static int regvm_baseline_walk(JSContext *ctx, JSFunctionDef *fd, const JSRegBas
                                 ctx->rt->atom_size, L.nreg, ident, pc_to_insn, B->bc_len, win_size, -1, &fd->regvm_code, &fd->regvm_len,
                                 &fd->regvm_reg_count, NULL, &fd->regvm_rcc, &fd->regvm_src_pc, pwhy))
         goto done;
-#if QJS_REGVM_THREAD
-    fd->regvm_all_threaded = regvm_code_all_threaded(ctx->rt->regvm_rop_info, fd->regvm_code, fd->regvm_len);
-#endif
     fd->regvm_reg_count = L.total;
     js_regvm_stats.encoded_funcs++;
     rc = 0;
@@ -99838,6 +99854,8 @@ static void js_scan_arg_flags_raw(const uint8_t *bc, int len,
 #if QJS_REGVM
 static void regvm_scan_arg_flags(const JSRegRopInfo *ri, const uint8_t *code, int len,
                                  bool *argv_safe, bool *args_captured);
+static bool regvm_arg_ref_op(int op, const uint8_t *ops);
+static bool regvm_argv_safe_op(int op, const uint8_t *ops);
 #endif
 
 #if QJS_REGVM
@@ -100959,10 +100977,32 @@ static __exception int js_set_objlits(JSContext *ctx, JSFunctionDef *fd, JSFunct
 }
 
 #if QJS_REGVM
-static int regvm_dup_atom(void *opaque, uint32_t *patom)
+/* Takes a reference to each name in a program that was just made, and finds what js_scan_argv_safe does for a stack program (see
+   regvm_scan_arg_flags) and whether every instruction has a threaded handler. */
+static void regvm_adopt_program(JSContext *ctx, JSFunctionBytecode *b, bool *argv_safe, bool *args_captured)
 {
-    JS_DupAtom(opaque, *patom);
-    return 0;
+    const JSRegRopInfo *info = ctx->rt->regvm_rop_info;
+    const uint8_t *p = b->regvm_code, *end = p + b->regvm_len;
+    unsigned all = REGVM_INFO_THREADED;
+
+    *argv_safe = true;
+    *args_captured = false;
+    for (; p < end; p += 1 + info[*p].size[1]) {
+        const JSRegRopInfo *ri = &info[*p];
+        int k;
+
+        all &= ri->flags;
+        if ((ri->flags & REGVM_INFO_ARGS) && *argv_safe) {
+            *args_captured = regvm_arg_ref_op(*p, p + 1);
+            *argv_safe = regvm_argv_safe_op(*p, p + 1);
+        }
+        if ((ri->flags & REGVM_INFO_KIND) && p[ri->atoms[0] - 1] != REG_CONST_ATOM)
+            continue;
+        for (k = 0; k < countof(ri->atoms) && ri->atoms[k]; k++)
+            JS_DupAtom(ctx, get_u32(p + ri->atoms[k]));
+    }
+    assert(p == end);
+    b->regvm_all_threaded = all != 0;
 }
 
 static int regvm_free_atom(void *opaque, uint32_t *patom)
@@ -100988,7 +101028,6 @@ static void js_set_program(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode
     fd->regvm_fill = NULL;
     fd->regvm_fill_count = 0;
     b->regvm_compiled = 1;
-    b->regvm_all_threaded = fd->regvm_all_threaded;
     b->regvm_src_pc = fd->regvm_src_pc;
     fd->regvm_src_pc = NULL;
     memcpy(b->regvm_code, fd->regvm_code, fd->regvm_len);
@@ -100997,8 +101036,16 @@ static void js_set_program(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode
     fd->regvm_len = 0;
     {
         bool rs_argv, rs_args;
-        regvm_scan_arg_flags(ctx->rt->regvm_rop_info, b->regvm_code, b->regvm_len, &rs_argv, &rs_args);
+        regvm_adopt_program(ctx, b, &rs_argv, &rs_args);
 #if !defined(NDEBUG)
+        {
+            bool argv, args;
+            regvm_scan_arg_flags(ctx->rt->regvm_rop_info, b->regvm_code, b->regvm_len, &argv, &args);
+            assert(argv == rs_argv && args == rs_args);
+#if QJS_REGVM_THREAD
+            assert(b->regvm_all_threaded == regvm_code_all_threaded(ctx->rt->regvm_rop_info, b->regvm_code, b->regvm_len));
+#endif
+        }
         /* Cross-check against the stack scan, which can still run here:
            args_captured must match exactly, and the register scan may be
            more permissive than the stack scan, never stricter (see below).
@@ -101019,7 +101066,6 @@ static void js_set_program(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode
     }
 
     /* the program holds its atoms, as one read from a blob does, and the stack program's go with it */
-    regvm_map_atoms(b->regvm_code, b->regvm_len, 1 /* register operands are two bytes */, regvm_dup_atom, ctx);
     b->regvm_owns_atoms = 1;
     free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->byte_code.size, fd->use_short_opcodes);
 }
@@ -106386,8 +106432,8 @@ static bool regvm_argv_safe_op(int op, const uint8_t *ops)
  *   argv_safe      a C caller's argv may be used in place; JS_CallInternal
  *                  reads it in every build, so a parameter write clears it.
  * A malformed program leaves both flags false. */
-static void regvm_scan_arg_flags(const JSRegRopInfo *ri, const uint8_t *code, int len,
-                                 bool *argv_safe, bool *args_captured)
+static __maybe_unused void regvm_scan_arg_flags(const JSRegRopInfo *ri, const uint8_t *code, int len,
+                                                bool *argv_safe, bool *args_captured)
 {
     const uint8_t *p = code, *end = p + len;
 
