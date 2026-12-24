@@ -117503,21 +117503,15 @@ static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
         return val;
     if (!p->is_wide_char) {
         const uint8_t *s8 = str8(p);
-        uint32_t k;
-        int ascii = 1, changed = 0;
+        uint8_t first = to_lower ? 'A' : 'a', high = 0, changed = 0;
+        uint32_t k, len8 = p->len;
 
-        for (k = 0; k < p->len; k++) {
-            uint8_t c8 = s8[k];
-
-            if (c8 >= 0x80) {
-                ascii = 0;
-                break;
-            }
-            if (to_lower ? (c8 >= 'A' && c8 <= 'Z')
-                         : (c8 >= 'a' && c8 <= 'z'))
-                changed = 1;
+        /* no exit from the loops here: the compiler makes vector loops of them */
+        for (k = 0; k < len8; k++) {
+            high |= s8[k];
+            changed |= (uint8_t)(s8[k] - first) < 26;
         }
-        if (ascii) {
+        if (high < 0x80) {
             JSString *q;
 
             if (!changed)
@@ -117526,13 +117520,10 @@ static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
             if (!q)
                 goto fail;
             q->len = p->len;
-            for (k = 0; k < p->len; k++) {
-                uint8_t c8 = s8[k];
-
-                if (to_lower ? (c8 >= 'A' && c8 <= 'Z')
-                             : (c8 >= 'a' && c8 <= 'z'))
-                    c8 += to_lower ? 32 : (uint8_t)-32;
-                str8(q)[k] = c8;
+            {
+                uint8_t *restrict d8 = str8(q);
+                for (k = 0; k < len8; k++)
+                    d8[k] = s8[k] ^ (uint8_t)(((uint8_t)(s8[k] - first) < 26) << 5);
             }
             str8(q)[p->len] = '\0';
             JS_FreeValue(ctx, val);
