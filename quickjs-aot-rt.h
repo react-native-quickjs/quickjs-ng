@@ -48,7 +48,7 @@ static inline JSValueV js_to_v(JSValue v) { return v; }
 #endif
 
 #ifndef QJS_AOT_ABI
-#define QJS_AOT_ABI (6u | ((uint32_t)QJS_DRC << 8) | ((uint32_t)QJS_NAN_BOXING64 << 9))
+#define QJS_AOT_ABI (7u | ((uint32_t)QJS_DRC << 8) | ((uint32_t)QJS_NAN_BOXING64 << 9))
 #endif
 
 /* The engine's object layouts the generated code reads at constant offsets.
@@ -79,6 +79,10 @@ typedef struct JSAotFlRec {
     /* 1 once the record is on rt->aot_fl_top: a body links it only around a safepoint (a call, a collection, a poll), so a call that
        returns without one pays nothing for it. */
     uint32_t linked;
+    /* The innermost activation with a frame outside this function, or NULL when it is not known (a call through a native
+       function): a backtrace puts the record inside it. Two functions the C compiler put into one C function have their frame
+       and their record at addresses that say nothing about their order. */
+    struct JSRegRun *outer;
 } JSAotFlRec;
 
 typedef struct JSAotGenLayout {

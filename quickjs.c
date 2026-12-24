@@ -35751,8 +35751,21 @@ static inline int regvm_on_c_stack(JSRuntime *rt, uintptr_t a)
 }
 
 #if QJS_AOT || QJS_AOT_GEN || QJS_AOT_PROFILE
-/* Put the activation records of frameless functions (JSAotFlRec) into a backtrace.
-   Light frames, entry frames and the records all sit on the C stack, so their
+/* Whether record `r` goes before frame `i`: right inside its outer activation, or by address when it names none that is still
+   to come. */
+static bool regvm_fl_rec_before(const JSAotFlRec *r, const uintptr_t *anc, JSRegRun *const *run, int i, int nb)
+{
+    int k;
+
+    if (r->outer != NULL)
+        for (k = i; k < nb; k++)
+            if (run[k] == r->outer)
+                return k == i;
+    return (uintptr_t)r < anc[i];
+}
+
+/* Put the activation records of frameless functions (JSAotFlRec) into a backtrace: a record goes right inside the activation it
+   names as its outer one (`run` holds that of each frame). A record that names none is placed by address. Light frames, entry frames and the records all sit on the C stack, so their
    addresses order them; a frame in the arena takes the address of the next outer
    frame on the C stack, which is its run's entry frame. The order assumes one C
    stack, growing down, per runtime: a runtime is used on one thread at a time. */
@@ -35918,7 +35931,7 @@ static int regvm_merge_rat_frames(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *an
     return n;
 }
 static int rec_scan = -1;
-static int regvm_merge_fl_records(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *anc,
+static int regvm_merge_fl_records(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *anc, JSRegRun *const *run,
                                   int nb, int max)
 {
     JSRegBtFrame tmp[130];
@@ -35952,7 +35965,7 @@ static int regvm_merge_fl_records(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *an
     }
     i = 0;
     while (n < max && n < 128) {
-        if (r != NULL && (i >= nb || (uintptr_t)r < anc[i])) {
+        if (r != NULL && (i >= nb || regvm_fl_rec_before(r, anc, run, i, nb))) {
             if (r->ifunc != NULL) {
                 tmp[n].bc = NULL;
                 tmp[n].program = NULL;
@@ -35995,6 +36008,7 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
     int nb = 0;
     /* The C-stack address of each frame, 0 for one that lives in the arena. */
     uintptr_t anc[128];
+    JSRegRun *run[128];     /* each frame's activation */
 
     regvm_debug_iter_init(rt, &it);
     while (nb < max && regvm_debug_iter_next(&it, &fr)) {
@@ -36012,6 +36026,7 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
             bt[nb].sf = NULL;
             bt[nb].is_constructor = regvm_light_is_construct(lf);
             anc[nb] = (uintptr_t)lf;
+            run[nb] = lf;
         } else {
             JSStackFrame *sf = fr.sf;
             JSFunctionBytecode *fb = NULL;
@@ -36036,6 +36051,7 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
                 JSRegRun *rec = regvm_rec_of_sf(rt, sf);
 
                 bt[nb].is_constructor = rec ? (rec->flags & JS_CALL_FLAG_CONSTRUCTOR) != 0 : sf->is_constructor;
+                run[nb] = rec ? rec : sf->rv_rec;
             }
             anc[nb] = regvm_on_c_stack(rt, (uintptr_t)sf) ? (uintptr_t)sf : 0;
 #if QJS_AOT || QJS_AOT_GEN || QJS_AOT_PROFILE
@@ -36055,7 +36071,7 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
     if (rec_scan < 0)
         rec_scan = (qjs_aot_form_v & 2) || getenv("QJS_RECSCAN") != NULL;
     if ((qjs_aot_form_v & 4) || rt->aot_fl_top != NULL || rec_scan > 0)
-        nb = regvm_merge_fl_records(rt, bt, anc, nb, max);
+        nb = regvm_merge_fl_records(rt, bt, anc, run, nb, max);
 #endif
     return nb;
 }
