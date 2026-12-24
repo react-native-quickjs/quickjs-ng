@@ -111821,10 +111821,47 @@ static JSValue js_array_fill(JSContext *ctx, JSValueConst this_val,
 /* The first index from `n` whose element is strictly equal to `key`, or `count`. An object, a boolean, null and undefined equal themselves
    only; an int equals the same int and the same number as a double; anything else is compared by js_strict_eq2. `mode` tells a hole and NaN
    apart from JS_EQ_STRICT as there. */
+#if QJS_NAN_BOXING64
+/* The first place in [n, count) that holds one of two words. */
+static int64_t js_words_find(const JSValue *arr, int64_t n, int64_t count, JSValue a, JSValue b)
+{
+#ifdef JS_SIMD
+    js_u64x2 va = { a, a }, vb = { b, b };
+
+    for (; count - n >= 4; n += 4) {
+        js_u64x2 x = js_u64x2_load(arr + n), y = js_u64x2_load(arr + n + 2);
+        js_u64x2 m = (js_u64x2)(x == va) | (js_u64x2)(x == vb) | (js_u64x2)(y == va) | (js_u64x2)(y == vb);
+        if (js_u8x16_first((js_u8x16)m) < 16)
+            break;
+    }
+#endif
+    for (; n < count; n++)
+        if (arr[n] == a || arr[n] == b)
+            break;
+    return n;
+}
+#endif
+
 static int64_t js_fast_values_find(JSContext *ctx, const JSValue *arr, int64_t n, int64_t count, JSValueConst key, JSStrictEqModeEnum mode)
 {
     int tag = JS_VALUE_GET_TAG(key);
 
+#if QJS_NAN_BOXING64
+    /* A value that is not a string, a symbol or a BigInt is equal to one word, a number that an int can hold to two. The double 0 is
+       the int 0, so the second word of 0 is -0. A NaN is left to the general compare. */
+    if (tag == JS_TAG_OBJECT || tag == JS_TAG_UNDEFINED || tag == JS_TAG_NULL || tag == JS_TAG_BOOL)
+        return js_words_find(arr, n, count, key, key);
+    if (tag == JS_TAG_INT || JS_TAG_IS_FLOAT64(tag)) {
+        double d = tag == JS_TAG_INT ? JS_VALUE_GET_INT(key) : JS_VALUE_GET_FLOAT64(key);
+
+        if (d == 0)
+            return js_words_find(arr, n, count, js_int32(0), __JS_NewFloat64(-0.0));
+        if (d >= INT32_MIN && d <= INT32_MAX && d == (int32_t)d)
+            return js_words_find(arr, n, count, js_int32((int32_t)d), __JS_NewFloat64(d));
+        if (d == d)
+            return js_words_find(arr, n, count, key, key);
+    }
+#endif
     if (tag == JS_TAG_OBJECT) {
         void *p = JS_VALUE_GET_PTR(key);
 
