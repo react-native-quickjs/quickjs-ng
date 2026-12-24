@@ -58554,23 +58554,19 @@ static int json_parse_error(JSParseState *s, const uint8_t *curp, const char *ms
 }
 
 /* The first byte in [q, end) that ends a run a JSON string copies as it is: a quote, a backslash, a control character, or (unless
-   latin1) a byte >= 0x80; `end` when there is none. Sixteen bytes at a time where SSE2 is there, never reading past `end`. */
+   latin1) a byte >= 0x80; `end` when there is none. Never reads past `end`. */
 static inline const uint8_t *json_scan_plain(const uint8_t *q, const uint8_t *end, bool latin1)
 {
-#if defined(__SSE2__)
-    const __m128i vq = _mm_set1_epi8('"'), vb = _mm_set1_epi8('\\'), v20 = _mm_set1_epi8(0x20), z = _mm_setzero_si128();
+#ifdef JS_SIMD
     while (end - q >= 16) {
-        __m128i x = _mm_loadu_si128((const __m128i *)q);
-        /* signed compare: < 0x20 is a control character or (as a negative) a byte >= 0x80 */
-        __m128i lo = _mm_cmplt_epi8(x, v20);
-        __m128i m;
-        int mask;
-        if (latin1)
-            lo = _mm_andnot_si128(_mm_cmplt_epi8(x, z), lo);
-        m = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(x, vq), _mm_cmpeq_epi8(x, vb)), lo);
-        mask = _mm_movemask_epi8(m);
-        if (mask)
-            return q + __builtin_ctz(mask);
+        js_u8x16 x = js_u8x16_load(q);
+        js_u8x16 m = (js_u8x16)(x == '"') | (js_u8x16)(x == '\\') | (js_u8x16)(x < 0x20);
+        int i;
+        if (!latin1)
+            m |= (js_u8x16)(x >= 0x80);
+        i = js_u8x16_first(m);
+        if (i < 16)
+            return q + i;
         q += 16;
     }
 #endif

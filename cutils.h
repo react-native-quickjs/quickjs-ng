@@ -2014,6 +2014,45 @@ static inline int js_thread_join(js_thread_t thrd)
 #endif /* !defined(_WIN32) */
 #endif /* JS_HAVE_THREADS */
 
+/* Sixteen bytes at a time. The compiler's vector types give loads, compares and bit operations on every target; what differs between
+   processors is only how the first lane of a compare is found. JS_SIMD is not defined where that is missing: each user has a scalar loop
+   for the rest of its data, which then does all of it. */
+#if defined(__GNUC__) && defined(__SSE2__)
+#include <emmintrin.h>
+#define JS_SIMD 1
+#elif defined(__GNUC__) && defined(__aarch64__) && defined(__ARM_NEON) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#include <arm_neon.h>
+#define JS_SIMD 1
+#endif
+#ifdef JS_SIMD
+typedef uint8_t js_u8x16 __attribute__((vector_size(16)));
+typedef uint64_t js_u64x2 __attribute__((vector_size(16)));
+
+static inline js_u8x16 js_u8x16_load(const void *p)
+{
+    js_u8x16 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+static inline js_u64x2 js_u64x2_load(const void *p)
+{
+    js_u64x2 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+/* The index of the first byte set in the result of a compare, 16 when there is none. */
+static inline int js_u8x16_first(js_u8x16 m)
+{
+#if defined(__SSE2__)
+    int b = _mm_movemask_epi8((__m128i)m);
+    return b ? __builtin_ctz(b) : 16;
+#else
+    uint64_t b = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8((uint8x16_t)m), 4)), 0);
+    return b ? __builtin_ctzll(b) >> 2 : 16;
+#endif
+}
+#endif /* JS_SIMD */
+
 #ifdef __cplusplus
 } /* extern "C" { */
 #endif
