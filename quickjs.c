@@ -45547,6 +45547,10 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                     /* a throw leaves no resting pointer in the frame (it is NULL while the body runs): the frame rests where the interpreter's
                        own throw leaves it */
                     sp = JS_IsException(ret_val) ? regs + regvm_frame_regs(b) + REGVM_HS - 1 : run.sf->cur_sp;
+                    /* the compiled body returns its throws: a catch, a finally or a for-of still open in this frame
+                       takes the exception here, and the interpreter runs the handler */
+                    if (unlikely(JS_IsException(ret_val)) && run.nctl > 0)
+                        goto exception;
                     goto done_generator;
                 }
                 if (likely(!JS_IsException(ret_val)))
@@ -55599,6 +55603,16 @@ static JSValue js_aot_run_coroutine(JSContext *ctx, JSAsyncFunctionState *s,
     entry_pc = (uint32_t)(pc - b->regvm_code);
     js_aot_enter_count++;
     ret_val = ((JSAotFn)b->aot_fn)(ctx, &run, regs, entry_pc);
+    /* The compiled body returns its throws: a handler still open in this frame takes the exception, and the interpreter
+       goes on there. The handler can start at the yield the frame was parked at, which then runs anew. */
+    if (unlikely(JS_IsException(ret_val)) && run.nctl > 0 && run.deopt_pc == QJS_AOT_NO_DEOPT) {
+        uint32_t hpc = 0;
+
+        if (!JS_IsException(qjs_aot_unwind(ctx, &run, regs, 0, &hpc))) {
+            run.deopt_pc = hpc;
+            entry_pc = QJS_AOT_NO_DEOPT;
+        }
+    }
     if (unlikely(run.deopt_pc != QJS_AOT_NO_DEOPT)) {
         /* Hand the frame to the interpreter: the control depth goes back to its slot and the
            continuation is the recorded pc. */
