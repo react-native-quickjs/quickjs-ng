@@ -33474,13 +33474,16 @@ static __attribute__((noinline)) JSValue regvm_get_field_ic_slow0(JSContext *ctx
     }
     if (JS_VALUE_GET_TAG(recv) == JS_TAG_OBJECT) {
         JSObject *p = JS_VALUE_GET_OBJ(recv);
-        JSLookEntry *e = js_look(ctx->rt, p, atom);
+        /* an object that answers by itself (a proxy) has no entry, and no site caches it */
+        JSLookEntry *e = p->is_exotic && p->class_id != JS_CLASS_ARRAY ? NULL : js_look(ctx->rt, p, atom);
 
         if (e != NULL) {
             if (e->kind == JS_LOOK_ABSENT)
                 return JS_UNDEFINED;
             if (e->kind == JS_LOOK_DATA && regvm_look_serves(b, *ppic, site, p, e))
                 return js_dup(js_look_prop(e, p)->u.value);
+            if (e->kind == JS_LOOK_GETTER && JS_PR_GS(js_look_prop(e, p)).getter != NULL)
+                return JS_CallFree(ctx, js_dup(JS_MKPTR(JS_TAG_OBJECT, JS_PR_GS(js_look_prop(e, p)).getter)), recv, 0, NULL);
         }
     }
     val = JS_GetPropertyInternal(ctx, recv, atom, recv, false);
