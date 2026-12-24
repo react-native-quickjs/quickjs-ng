@@ -4430,7 +4430,7 @@ static void *js_arena_malloc(JSRuntime *rt, size_t size)
 
 /* The empty arenas kept for reuse: one collector step of memory, which the program allocates again before the next collection (a
    collection that frees most of the heap would otherwise give every arena back and build each one again, block list and all, right
-   after). Arenas that empty beyond it go back to the system, and so do those js_arena_trim finds beyond it. */
+   after). Arenas that empty beyond it go back to the system. */
 #define JS_ARENA_KEEP_MAX ((uint32_t)(GC_MIN_STEP / JS_ARENA_SIZE))
 
 /* An arena just lost its last used block.
@@ -4481,7 +4481,6 @@ static void js_arena_free(JSRuntime *rt, void *ptr)
     }
 }
 
-/* Return every kept empty arena to the system allocator. */
 /* Give the cached blocks back to their arenas (their accounting was released when they were cached). */
 static void js_blk_cache_flush(JSRuntime *rt)
 {
@@ -4511,31 +4510,18 @@ static void js_blk_cache_flush(JSRuntime *rt)
 }
 
 
+/* After a collection: the cached blocks go back to their arenas when they are more than the allocations up to the next collection are
+   likely to take again. An arena that empties beyond JS_ARENA_KEEP_MAX goes to the system at once (js_arena_empty). */
 static void js_arena_trim(JSRuntime *rt)
 {
     JSArenaState *s = &rt->arena_state;
-    struct list_head *el, *el1;
-    uint32_t kept = 0;
+    size_t cached = 0;
     int i;
 
-    js_blk_cache_flush(rt);
-    if (s->n_empty == 0)
-        return;
-    for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++) {
-        list_for_each_safe(el, el1, &s->free_arena_list[i]) {
-            JSArena *ar = list_entry(el, JSArena, free_link);
-            if (ar->n_used_blocks == 0) {
-                if (kept < JS_ARENA_KEEP_MAX) {
-                    kept++;
-                    continue;
-                }
-                list_del(&ar->link);
-                list_del(&ar->free_link);
-                js_arena_mem_free(rt, ar);
-            }
-        }
-    }
-    s->n_empty = kept;
+    for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++)
+        cached += (size_t)s->cache_n[i] * arena_block_sizes[i];
+    if (cached > GC_MIN_STEP / 2)
+        js_blk_cache_flush(rt);
 }
 
 static size_t js_arena_usable_size(JSRuntime *rt, const void *ptr)
