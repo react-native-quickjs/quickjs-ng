@@ -2003,7 +2003,7 @@ typedef struct JSObjLitSite {
     int tab_idx;
     uint8_t fusable;
 } JSObjLitSite;
-#define JS_OBJLIT_MAX_PROPS 16
+#define JS_OBJLIT_MAX_PROPS 32
 
 typedef struct JSICEntry {
     JSShape  *shape;    /* receiver shape guard; ref held. NULL = empty slot. */
@@ -57003,6 +57003,7 @@ typedef struct JSParseState {
 
     /* current function code */
     JSFunctionDef *cur_func;
+    uint32_t home_uses; /* `super` and direct eval calls read so far: a method whose text adds none needs no home object */
     bool is_module; /* parsing a module */
     bool allow_html_comments;
     struct JSParenMemo *paren_memo; /* js_parse_skip_parens_token results, by the position of the '(', '[' or '{' */
@@ -61732,9 +61733,9 @@ static __exception int js_parse_object_literal(JSParseState *s)
             objlit_def(s, lit_idx);
             emit_atom(s, name);
         } else if (s->token.val == '(') {
-            objlit_kill(s, lit_idx);
             bool is_getset = (prop_type == PROP_TYPE_GET ||
                               prop_type == PROP_TYPE_SET);
+            uint32_t home_uses = s->home_uses;
             JSParseFunctionEnum func_type;
             JSFunctionKindEnum func_kind;
             int op_flags;
@@ -61754,6 +61755,19 @@ static __exception int js_parse_object_literal(JSParseState *s)
             if (js_parse_function_decl(s, func_type, func_kind, JS_ATOM_NULL,
                                        start_ptr, start_line, start_col))
                 goto fail;
+            /* A method that needs no home object is a named function in a field: the literal keeps its template. */
+            if (!is_getset && name != JS_ATOM_NULL && s->home_uses == home_uses) {
+                if (objlit_add(s, lit_idx, name) < 0)
+                    goto fail;
+                if (s->cur_func->objlit_sites[lit_idx].eligible) {
+                    set_object_name(s, name);
+                    emit_op(s, OP_define_field);
+                    objlit_def(s, lit_idx);
+                    emit_atom(s, name);
+                    goto next_prop;
+                }
+            }
+            objlit_kill(s, lit_idx);
             if (name == JS_ATOM_NULL) {
                 emit_op(s, OP_define_method_computed);
             } else {
@@ -61794,6 +61808,7 @@ static __exception int js_parse_object_literal(JSParseState *s)
                 emit_atom(s, name);
             }
         }
+    next_prop:
         JS_FreeAtom(s->ctx, name);
     next:
         name = JS_ATOM_NULL;
@@ -63808,6 +63823,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
         }
         break;
     case TOK_SUPER:
+        s->home_uses++;
         if (next_token(s))
             return -1;
         if (s->token.val == '(') {
@@ -64107,6 +64123,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     emit_op(s, OP_scope_apply_eval);
                     emit_scope(s, fd->scope_level);
                     fd->has_eval_call = true;
+                    s->home_uses++;
                     break;
                 default:
                     if (call_type == FUNC_CALL_SUPER_CTOR) {
@@ -64150,6 +64167,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     emit_u16(s, arg_count);
                     emit_scope(s, fd->scope_level);
                     fd->has_eval_call = true;
+                    s->home_uses++;
                     break;
                 default:
                     if (call_type == FUNC_CALL_SUPER_CTOR) {
