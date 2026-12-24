@@ -89448,9 +89448,37 @@ static void regvm_fuse_self_branch(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
 /* The back edge of a counted loop targets the constant load of its bound,
    which re-executes every iteration. Retarget the edge past the load. Only a
    backward edge to a pure constant load that is the last write of its register
-   qualifies, so the load has always run when the edge is taken. */
+   qualifies, so the load has always run when the edge is taken. The stubs at
+   the end, from pc `stub_pc` on, are the moves of an edge and run where it
+   leads: a write in one counts only when that is in the loop. */
+static bool regvm_loop_const_kept(const JSRegIR *ir, const int *pc_to_insn, int n_pcs, int stub_pc, int n_values,
+                                  const int *ireg, int load, int latch, int pr)
+{
+    int stub = stub_pc < n_pcs ? pc_to_insn[stub_pc] : ir->n_insns, j, k, t;
+
+    if (stub <= latch)
+        return false;
+    for (j = load + 1; j < ir->n_insns; j++) {
+        const JSRegInsn *in = &ir->insns[j];
+        const char *fmt = regvm_rop_fmt[in->rop];
+
+        if (!fmt || fmt[0] != 'r' || in->ops[0] < 0 || in->ops[0] >= n_values || ireg[in->ops[0]] != pr)
+            continue;
+        if (j < stub)
+            return false;
+        for (k = j; k < ir->n_insns && ir->insns[k].rop != ROP_branch; k++)
+            ;
+        if (k == ir->n_insns || ir->insns[k].ops[0] < 0 || ir->insns[k].ops[0] >= n_pcs)
+            return false;
+        t = pc_to_insn[ir->insns[k].ops[0]];
+        if ((t >= load && t <= latch) || t >= stub)
+            return false;
+    }
+    return true;
+}
+
 static void regvm_hoist_loop_const(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
-                                   int n_pcs, int n_values, const int *ireg)
+                                   int n_pcs, int stub_pc, int n_values, const int *ireg)
 {
     int n = ir->insns ? ir->n_insns : 0, i, p;
     int *defs = NULL, *insn_pc = NULL;
@@ -89514,7 +89542,9 @@ static void regvm_hoist_loop_const(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
         if (v < 0 || v >= n_values)
             continue;
         pr = ireg[v];
-        if (pr < 0 || pr >= n_values || defs[pr] != ti)
+        if (pr < 0 || pr >= n_values)
+            continue;
+        if (defs[pr] != ti && !regvm_loop_const_kept(ir, pc_to_insn, n_pcs, stub_pc, n_values, ireg, ti, i, pr))
             continue;                       /* the load is the register's last write */
         nxt = ti + 1;
         if (nxt >= i || insn_pc[nxt] < 0)   /* nothing between load and edge */
@@ -94364,7 +94394,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                            n_values, ireg);
     if (!fd->regvm_conservative)
         regvm_hoist_loop_const(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
-                           n_values, ireg);
+                           bc_len, n_values, ireg);
     regvm_rotate_loop_test(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                            n_values);
     regvm_fuse_inc_branch(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
