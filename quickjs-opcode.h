@@ -41,6 +41,7 @@ FMT(label16)
 FMT(npop)
 FMT(npopx)
 FMT(npop_u16)
+FMT(npop_u32)
 FMT(loc)
 FMT(arg)
 FMT(var_ref)
@@ -52,8 +53,10 @@ FMT(label)
 FMT(atom)
 FMT(atom_u8)
 FMT(atom_u16)
+FMT(atom_u32)
 FMT(atom_label_u8)
 FMT(atom_label_u16)
+FMT(atom_label_u32)
 FMT(label_u16)
 #undef FMT
 #endif /* FMT */
@@ -288,27 +291,29 @@ DEF(            nop, 1, 0, 0, none)
 /* temporary opcodes: never emitted in the final bytecode */
 
 def(init_fields_call, 1, 2, 1, none) /* emitted in phase 1, becomes init_fields in phase 3 */
-def(    enter_scope, 3, 0, 0, u16)  /* emitted in phase 1, removed in phase 2 */
-def(    leave_scope, 3, 0, 0, u16)  /* emitted in phase 1, removed in phase 2 */
+def(    enter_scope, 5, 0, 0, u32)  /* emitted in phase 1, removed in phase 2 */
+def(    leave_scope, 5, 0, 0, u32)  /* emitted in phase 1, removed in phase 2 */
 
 def(          label, 5, 0, 0, label) /* emitted in phase 1, removed in phase 3 */
 
-def(scope_get_var_undef, 7, 0, 1, atom_u16) /* emitted in phase 1, removed in phase 2 */
-def(  scope_get_var, 7, 0, 1, atom_u16) /* emitted in phase 1, removed in phase 2 */
-def(  scope_put_var, 7, 1, 0, atom_u16) /* emitted in phase 1, removed in phase 2 */
-def(scope_delete_var, 7, 0, 1, atom_u16) /* emitted in phase 1, removed in phase 2 */
-def( scope_make_ref, 11, 0, 2, atom_label_u16) /* emitted in phase 1, removed in phase 2 */
-def(  scope_get_ref, 7, 0, 2, atom_u16) /* emitted in phase 1, removed in phase 2 */
-def(scope_put_var_init, 7, 0, 2, atom_u16) /* emitted in phase 1, removed in phase 2 */
-def(scope_get_private_field, 7, 1, 1, atom_u16) /* obj -> value, emitted in phase 1, removed in phase 2 */
-def(scope_get_private_field2, 7, 1, 2, atom_u16) /* obj -> obj value, emitted in phase 1, removed in phase 2 */
-def(scope_put_private_field, 7, 2, 0, atom_u16) /* obj value ->, emitted in phase 1, removed in phase 2 */
-def(scope_in_private_field, 7, 1, 1, atom_u16) /* obj -> res emitted in phase 1, removed in phase 2 */
+def(scope_get_var_undef, 9, 0, 1, atom_u32) /* emitted in phase 1, removed in phase 2 */
+def(  scope_get_var, 9, 0, 1, atom_u32) /* emitted in phase 1, removed in phase 2 */
+def(  scope_put_var, 9, 1, 0, atom_u32) /* emitted in phase 1, removed in phase 2 */
+def(scope_delete_var, 9, 0, 1, atom_u32) /* emitted in phase 1, removed in phase 2 */
+def( scope_make_ref, 13, 0, 2, atom_label_u32) /* emitted in phase 1, removed in phase 2 */
+def(  scope_get_ref, 9, 0, 2, atom_u32) /* emitted in phase 1, removed in phase 2 */
+def(scope_put_var_init, 9, 0, 2, atom_u32) /* emitted in phase 1, removed in phase 2 */
+def(scope_get_private_field, 9, 1, 1, atom_u32) /* obj -> value, emitted in phase 1, removed in phase 2 */
+def(scope_get_private_field2, 9, 1, 2, atom_u32) /* obj -> obj value, emitted in phase 1, removed in phase 2 */
+def(scope_put_private_field, 9, 2, 0, atom_u32) /* obj value ->, emitted in phase 1, removed in phase 2 */
+def(scope_in_private_field, 9, 1, 1, atom_u32) /* obj -> res emitted in phase 1, removed in phase 2 */
+def(     scope_eval, 7, 1, 1, npop_u32) /* emitted in phase 1, becomes eval in phase 2 */
+def(scope_apply_eval, 5, 2, 1, u32) /* emitted in phase 1, becomes apply_eval in phase 2 */
 def(get_field_opt_chain, 5, 1, 1, atom) /* emitted in phase 1, removed in phase 2 */
 def(get_array_el_opt_chain, 1, 2, 1, none) /* emitted in phase 1, removed in phase 2 */
 def( set_class_name, 5, 1, 1, u32) /* emitted in phase 1, removed in phase 2 */
 
-def( dispose_scope, 3, 0, 0, u16) /* emitted in phase 1, removed in phase 2 */
+def( dispose_scope, 5, 0, 0, u32) /* emitted in phase 1, removed in phase 2 */
 
 def(     source_loc, 9, 0, 0, u32x2) /* emitted in phase 1, removed in phase 3 */
 

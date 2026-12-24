@@ -59237,6 +59237,12 @@ static void emit_u8(JSParseState *s, uint8_t val)
     dbuf_putc(&s->cur_func->byte_code, val);
 }
 
+/* The number of a scope, as the opcodes that the variable resolution removes hold it: a function can have more scopes than 16 bits count. */
+static void emit_scope(JSParseState *s, int scope)
+{
+    dbuf_put_u32(&s->cur_func->byte_code, scope);
+}
+
 static void emit_u16(JSParseState *s, uint16_t val)
 {
     dbuf_put_u16(&s->cur_func->byte_code, val);
@@ -59635,7 +59641,7 @@ static int push_scope(JSParseState *s) {
         fd->scopes[scope].using_label_catch = -1;
         fd->scopes[scope].using_label_end = -1;
         emit_op(s, OP_enter_scope);
-        emit_u16(s, scope);
+        emit_scope(s, scope);
         return fd->scope_level = scope;
     }
     return 0;
@@ -59658,7 +59664,7 @@ static void pop_scope(JSParseState *s) {
         JSFunctionDef *fd = s->cur_func;
         int scope = fd->scope_level;
         emit_op(s, OP_leave_scope);
-        emit_u16(s, scope);
+        emit_scope(s, scope);
         fd->scope_level = fd->scopes[scope].parent;
         fd->scope_first = get_first_lexical_var(fd, fd->scope_level);
     }
@@ -59668,7 +59674,7 @@ static void close_scopes(JSParseState *s, int scope, int scope_stop)
 {
     while (scope > scope_stop) {
         emit_op(s, OP_leave_scope);
-        emit_u16(s, scope);
+        emit_scope(s, scope);
         scope = s->cur_func->scopes[scope].parent;
     }
 }
@@ -59862,7 +59868,7 @@ static inline bool lift_is_write_op(int op)
 static inline int lift_scope_at(LiftFd *x, int i)
 {
     int op = lift_op(x, i);
-    return get_u16(x->fd->byte_code.buf + x->pos[i] + (op == OP_scope_make_ref ? 9 : 5));
+    return get_u32(x->fd->byte_code.buf + x->pos[i] + (op == OP_scope_make_ref ? 9 : 5));
 }
 
 static LiftFd *lift_build(LiftAll *A, JSFunctionDef *fd, LiftFd *parent)
@@ -60513,7 +60519,7 @@ static int lift_note_call(JSParseState *s, JSFunctionDef *fd, int cpos, int argc
         for (k = 0; k < pf->nextra; k++) {
             emit_op(s, OP_scope_get_var);
             emit_atom(s, pf->extra[k]);
-            emit_u16(s, fd->scope_level);
+            emit_scope(s, fd->scope_level);
         }
         argc += pf->nextra;
     }
@@ -60533,7 +60539,7 @@ static int lift_emit_hoist(JSParseState *s, int cpool_idx, LiftPlanFn *pf)
     emit_atom(s, pf->name);
     emit_op(s, OP_scope_put_var);
     emit_atom(s, pf->hidden);
-    emit_u16(s, a->scope_level);
+    emit_scope(s, a->scope_level);
     return 0;
 }
 
@@ -60558,7 +60564,7 @@ static JSGlobalVar *add_global_var(JSContext *ctx, JSFunctionDef *s,
     return hf;
 }
 
-#define BLOCK_FUNC_VAR_SIZE 14 /* OP_scope_get_var, OP_scope_put_var */
+#define BLOCK_FUNC_VAR_SIZE (opcode_info[OP_scope_get_var].size + opcode_info[OP_scope_put_var].size)
 
 static int add_block_func(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope_level, int pos, int var_idx)
 {
@@ -60602,7 +60608,7 @@ static void cancel_block_func_vars(JSContext *ctx, JSFunctionDef *fd, JSAtom nam
             continue;
         }
         JS_FreeAtom(ctx, get_u32(code + 1));
-        JS_FreeAtom(ctx, get_u32(code + 8));
+        JS_FreeAtom(ctx, get_u32(code + opcode_info[OP_scope_get_var].size + 1));
         memset(code, OP_nop, BLOCK_FUNC_VAR_SIZE);
         fd->block_func_count--;
         memmove(&fd->block_funcs[i], &fd->block_funcs[i + 1], (fd->block_func_count - i) * sizeof(fd->block_funcs[0]));
@@ -61700,7 +61706,7 @@ static __exception int js_parse_object_literal(JSParseState *s)
                 goto fail;
             emit_op(s, OP_scope_get_var);
             emit_atom(s, name);
-            emit_u16(s, s->cur_func->scope_level);
+            emit_scope(s, s->cur_func->scope_level);
             emit_op(s, OP_define_field);
             objlit_def(s, lit_idx);
             emit_atom(s, name);
@@ -61825,7 +61831,7 @@ static void emit_class_field_init(JSParseState *s)
 
     emit_op(s, OP_scope_get_var);
     emit_atom(s, JS_ATOM_class_fields_init);
-    emit_u16(s, s->cur_func->scope_level);
+    emit_scope(s, s->cur_func->scope_level);
 
     /* no need to call the class field initializer if not defined */
     emit_op(s, OP_dup);
@@ -61833,7 +61839,7 @@ static void emit_class_field_init(JSParseState *s)
 
     emit_op(s, OP_scope_get_var);
     emit_atom(s, JS_ATOM_this);
-    emit_u16(s, 0);
+    emit_scope(s, 0);
 
     emit_op(s, OP_swap);
 
@@ -61878,11 +61884,11 @@ static __exception int emit_class_init_start(JSParseState *s,
 
         emit_op(s, OP_scope_get_var);
         emit_atom(s, JS_ATOM_this);
-        emit_u16(s, 0);
+        emit_scope(s, 0);
 
         emit_op(s, OP_scope_get_var);
         emit_atom(s, JS_ATOM_home_object);
-        emit_u16(s, 0);
+        emit_scope(s, 0);
 
         emit_op(s, OP_add_brand);
 
@@ -61948,7 +61954,7 @@ static __exception int js_parse_class_default_ctor(JSParseState *s,
         // TODO(bnoordhuis) roll into OP_init_ctor
         emit_op(s, OP_scope_put_var_init);
         emit_atom(s, JS_ATOM_this);
-        emit_u16(s, 0);
+        emit_scope(s, 0);
         emit_class_field_init(s);
     } else {
         func_type = JS_PARSE_FUNC_CLASS_CONSTRUCTOR;
@@ -62102,14 +62108,14 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                 push_scope(s);
                 emit_op(s, OP_scope_get_var);
                 emit_atom(s, JS_ATOM_this);
-                emit_u16(s, 0);
+                emit_scope(s, 0);
                 // stack is now: fclosure this
                 if (class_name != JS_ATOM_NULL) {
                     // TODO(bnoordhuis) pass as argument to init method?
                     emit_op(s, OP_dup);
                     emit_op(s, OP_scope_put_var_init);
                     emit_atom(s, class_name);
-                    emit_u16(s, s->cur_func->scope_level);
+                    emit_scope(s, s->cur_func->scope_level);
                 }
                 emit_op(s, OP_swap);
                 // stack is now: this fclosure
@@ -62202,7 +62208,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                 } else {
                     emit_atom(s, name);
                 }
-                emit_u16(s, s->cur_func->scope_level);
+                emit_scope(s, s->cur_func->scope_level);
             } else {
                 if (name == JS_ATOM_NULL) {
                     emit_op(s, OP_define_method_computed);
@@ -62236,7 +62242,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                 emit_atom(s, name);
                 emit_op(s, OP_scope_put_var_init);
                 emit_atom(s, name);
-                emit_u16(s, s->cur_func->scope_level);
+                emit_scope(s, s->cur_func->scope_level);
             }
 
             if (!cf->fields_init_fd) {
@@ -62255,31 +62261,31 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                 emit_op(s, OP_to_propkey);
                 emit_op(s, OP_scope_put_var_init);
                 emit_atom(s, field_var_name);
-                emit_u16(s, s->cur_func->scope_level);
+                emit_scope(s, s->cur_func->scope_level);
             }
             s->cur_func = cf->fields_init_fd;
             emit_op(s, OP_scope_get_var);
             emit_atom(s, JS_ATOM_this);
-            emit_u16(s, 0);
+            emit_scope(s, 0);
 
             // expose class name to static initializers
             if (is_static && class_name != JS_ATOM_NULL) {
                 emit_op(s, OP_dup);
                 emit_op(s, OP_scope_put_var_init);
                 emit_atom(s, class_name);
-                emit_u16(s, s->cur_func->scope_level);
+                emit_scope(s, s->cur_func->scope_level);
             }
 
             if (name == JS_ATOM_NULL) {
                 emit_op(s, OP_scope_get_var);
                 emit_atom(s, field_var_name);
-                emit_u16(s, s->cur_func->scope_level);
+                emit_scope(s, s->cur_func->scope_level);
                 cf->computed_fields_count++;
                 JS_FreeAtom(ctx, field_var_name);
             } else if (is_private) {
                 emit_op(s, OP_scope_get_var);
                 emit_atom(s, name);
-                emit_u16(s, s->cur_func->scope_level);
+                emit_scope(s, s->cur_func->scope_level);
             }
 
             if (s->token.val == '=') {
@@ -62355,7 +62361,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                 emit_atom(s, name);
                 emit_op(s, OP_scope_put_var_init);
                 emit_atom(s, name);
-                emit_u16(s, s->cur_func->scope_level);
+                emit_scope(s, s->cur_func->scope_level);
             } else {
                 if (name == JS_ATOM_NULL) {
                     emit_op(s, OP_define_method_computed);
@@ -62429,7 +62435,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
         }
         emit_op(s, OP_scope_put_var_init);
         emit_atom(s, JS_ATOM_class_fields_init);
-        emit_u16(s, s->cur_func->scope_level);
+        emit_scope(s, s->cur_func->scope_level);
     }
 
     /* drop the prototype */
@@ -62459,7 +62465,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
         emit_op(s, OP_dup);
         emit_op(s, OP_scope_put_var_init);
         emit_atom(s, class_name);
-        emit_u16(s, fd->scope_level);
+        emit_scope(s, fd->scope_level);
     }
     pop_scope(s);
     pop_scope(s);
@@ -62470,7 +62476,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
             goto fail;
         emit_op(s, OP_scope_put_var_init);
         emit_atom(s, class_var_name);
-        emit_u16(s, fd->scope_level);
+        emit_scope(s, fd->scope_level);
     } else {
         if (class_name == JS_ATOM_NULL) {
             /* cannot use OP_set_name because the name of the class
@@ -62639,7 +62645,7 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
     switch(opcode = get_prev_opcode(fd)) {
     case OP_scope_get_var:
         name = get_u32(fd->byte_code.buf + fd->last_opcode_pos + 1);
-        scope = get_u16(fd->byte_code.buf + fd->last_opcode_pos + 5);
+        scope = get_u32(fd->byte_code.buf + fd->last_opcode_pos + 5);
         if ((name == JS_ATOM_arguments || name == JS_ATOM_eval) &&
             fd->is_strict_mode) {
             return js_parse_error(s, "invalid lvalue in strict mode");
@@ -62658,7 +62664,7 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
         break;
     case OP_scope_get_private_field:
         name = get_u32(fd->byte_code.buf + fd->last_opcode_pos + 1);
-        scope = get_u16(fd->byte_code.buf + fd->last_opcode_pos + 5);
+        scope = get_u32(fd->byte_code.buf + fd->last_opcode_pos + 5);
         depth = 1;
         break;
     case OP_get_array_el:
@@ -62694,14 +62700,14 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
                 emit_op(s, OP_scope_make_ref);
                 emit_atom(s, name);
                 emit_u32(s, label);
-                emit_u16(s, scope);
+                emit_scope(s, scope);
                 update_label(fd, label, 1);
                 emit_op(s, OP_get_ref_value);
                 opcode = OP_get_ref_value;
             } else {
                 emit_op(s, OP_scope_get_var);
                 emit_atom(s, name);
-                emit_u16(s, scope);
+                emit_scope(s, scope);
             }
             break;
         case OP_get_field:
@@ -62711,7 +62717,7 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
         case OP_scope_get_private_field:
             emit_op(s, OP_scope_get_private_field2);
             emit_atom(s, name);
-            emit_u16(s, scope);
+            emit_scope(s, scope);
             break;
         case OP_get_array_el:
             /* XXX: replace by a single opcode ? */
@@ -62737,7 +62743,7 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
                 emit_op(s, OP_scope_make_ref);
                 emit_atom(s, name);
                 emit_u32(s, label);
-                emit_u16(s, scope);
+                emit_scope(s, scope);
                 update_label(fd, label, 1);
                 opcode = OP_get_ref_value;
             }
@@ -62862,7 +62868,7 @@ static void put_lvalue(JSParseState *s, int opcode, int scope,
     case OP_scope_get_var:  /* val -- */
         emit_op(s, is_let ? OP_scope_put_var_init : OP_scope_put_var);
         emit_u32(s, name);  /* has refcount */
-        emit_u16(s, scope);
+        emit_scope(s, scope);
         break;
     case OP_get_field:
         emit_op(s, OP_put_field);
@@ -62871,7 +62877,7 @@ static void put_lvalue(JSParseState *s, int opcode, int scope,
     case OP_scope_get_private_field:
         emit_op(s, OP_scope_put_private_field);
         emit_u32(s, name);  /* name has refcount */
-        emit_u16(s, scope);
+        emit_scope(s, scope);
         break;
     case OP_get_array_el:
         emit_op(s, OP_put_array_el);
@@ -63294,7 +63300,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
                     emit_op(s, OP_dup);
                     emit_op(s, OP_scope_get_var);
                     emit_atom(s, prop_name);
-                    emit_u16(s, s->cur_func->scope_level);
+                    emit_scope(s, s->cur_func->scope_level);
                     goto lvalue;
                 }
                 var_name = JS_DupAtom(s->ctx, prop_name);
@@ -63670,7 +63676,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             return -1;
         emit_op(s, OP_scope_get_var);
         emit_atom(s, JS_ATOM_this);
-        emit_u16(s, 0);
+        emit_scope(s, 0);
         break;
     case TOK_FALSE:
         if (next_token(s))
@@ -63728,7 +63734,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 emit_source_loc_at(s, identifier_line_num, identifier_col_num);
                 emit_op(s, OP_scope_get_var);
                 emit_u32(s, name);
-                emit_u16(s, s->cur_func->scope_level);
+                emit_scope(s, s->cur_func->scope_level);
             }
         }
         break;
@@ -63764,7 +63770,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 return -1;
             emit_op(s, OP_scope_get_var);
             emit_atom(s, JS_ATOM_new_target);
-            emit_u16(s, 0);
+            emit_scope(s, 0);
         } else {
             emit_source_loc(s);
             if (js_parse_postfix_expr(s, 0))
@@ -63792,10 +63798,10 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 return js_parse_error(s, "'super' is only valid in a method");
             emit_op(s, OP_scope_get_var);
             emit_atom(s, JS_ATOM_this);
-            emit_u16(s, 0);
+            emit_scope(s, 0);
             emit_op(s, OP_scope_get_var);
             emit_atom(s, JS_ATOM_home_object);
-            emit_u16(s, 0);
+            emit_scope(s, 0);
             emit_op(s, OP_get_super);
         } else {
             return js_parse_error(s, "invalid use of 'super'");
@@ -63947,7 +63953,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                         JSAtom name;
                         int scope;
                         name = get_u32(fd->byte_code.buf + fd->last_opcode_pos + 1);
-                        scope = get_u16(fd->byte_code.buf + fd->last_opcode_pos + 5);
+                        scope = get_u32(fd->byte_code.buf + fd->last_opcode_pos + 5);
                         if (name == JS_ATOM_eval && call_type == FUNC_CALL_NORMAL && !has_optional_chain) {
                             /* direct 'eval' */
                             opcode = OP_eval;
@@ -64003,13 +64009,13 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             } else if (call_type == FUNC_CALL_SUPER_CTOR) {
                 emit_op(s, OP_scope_get_var);
                 emit_atom(s, JS_ATOM_this_active_func);
-                emit_u16(s, 0);
+                emit_scope(s, 0);
 
                 emit_op(s, OP_get_super);
 
                 emit_op(s, OP_scope_get_var);
                 emit_atom(s, JS_ATOM_new_target);
-                emit_u16(s, 0);
+                emit_scope(s, 0);
             } else if (call_type == FUNC_CALL_NEW) {
                 emit_op(s, OP_dup); /* new.target = function */
             }
@@ -64077,8 +64083,8 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     emit_u16(s, call_type == FUNC_CALL_NEW);
                     break;
                 case OP_eval:
-                    emit_op(s, OP_apply_eval);
-                    emit_u16(s, fd->scope_level);
+                    emit_op(s, OP_scope_apply_eval);
+                    emit_scope(s, fd->scope_level);
                     fd->has_eval_call = true;
                     break;
                 default:
@@ -64089,7 +64095,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                         emit_op(s, OP_dup);
                         emit_op(s, OP_scope_put_var_init);
                         emit_atom(s, JS_ATOM_this);
-                        emit_u16(s, 0);
+                        emit_scope(s, 0);
 
                         emit_class_field_init(s);
                     } else if (call_type == FUNC_CALL_NEW) {
@@ -64119,9 +64125,9 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     emit_u16(s, arg_count);
                     break;
                 case OP_eval:
-                    emit_op(s, OP_eval);
+                    emit_op(s, OP_scope_eval);
                     emit_u16(s, arg_count);
-                    emit_u16(s, fd->scope_level);
+                    emit_scope(s, fd->scope_level);
                     fd->has_eval_call = true;
                     break;
                 default:
@@ -64133,7 +64139,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                         emit_op(s, OP_dup);
                         emit_op(s, OP_scope_put_var_init);
                         emit_atom(s, JS_ATOM_this);
-                        emit_u16(s, 0);
+                        emit_scope(s, 0);
 
                         emit_class_field_init(s);
                     } else if (call_type == FUNC_CALL_NEW) {
@@ -64163,7 +64169,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 }
                 emit_op(s, OP_scope_get_private_field);
                 emit_atom(s, s->token.u.ident.atom);
-                emit_u16(s, s->cur_func->scope_level);
+                emit_scope(s, s->cur_func->scope_level);
             } else {
                 if (!token_is_ident(s->token.val)) {
                     return js_parse_error(s, "expecting field name");
@@ -64505,7 +64511,7 @@ static __exception int js_parse_expr_binary(JSParseState *s, int level,
         }
         emit_op(s, OP_scope_in_private_field);
         emit_atom(s, atom);
-        emit_u16(s, s->cur_func->scope_level);
+        emit_scope(s, s->cur_func->scope_level);
         JS_FreeAtom(s->ctx, atom);
         min_prec = 5; /* `#x in a < b` is not an expression */
     } else {
@@ -65037,7 +65043,7 @@ static __exception int emit_break(JSParseState *s, JSAtom name, int is_cont)
         if (top->has_using) {
             emit_op(s, OP_using_dispose_init);
             emit_op(s, OP_dispose_scope);
-            emit_u16(s, top->using_scope_level);
+            emit_scope(s, top->using_scope_level);
             emit_op(s, OP_using_dispose_end);
         }
         if (top->label_finally != -1) {
@@ -65102,7 +65108,7 @@ static void emit_return(JSParseState *s, bool hasval)
                    stack: ret_val */
                 emit_op(s, OP_using_dispose_init);  /* initial error_state */
                 emit_op(s, OP_dispose_scope);
-                emit_u16(s, top->using_scope_level);
+                emit_scope(s, top->using_scope_level);
                 emit_op(s, OP_using_dispose_end);
                 /* stack: ret_val */
             } else {
@@ -65129,7 +65135,7 @@ static void emit_return(JSParseState *s, bool hasval)
            ReferenceError in the caller realm */
         emit_op(s, OP_scope_get_var);
         emit_atom(s, JS_ATOM_this);
-        emit_u16(s, 0);
+        emit_scope(s, 0);
 
         emit_label(s, label_return);
         emit_op(s, OP_return);
@@ -65189,7 +65195,7 @@ static __exception int js_parse_block(JSParseState *s)
                 emit_op(s, OP_drop);  /* drop catch_offset */
                 emit_op(s, OP_using_dispose_init);  /* initial error_state: no error */
                 emit_op(s, OP_dispose_scope);
-                emit_u16(s, scope_level);
+                emit_scope(s, scope_level);
                 emit_op(s, OP_using_dispose_end);
                 emit_goto(s, OP_goto, label_end);
             }
@@ -65197,7 +65203,7 @@ static __exception int js_parse_block(JSParseState *s)
             emit_label(s, label_catch);
             /* Stack: exception_value (= initial error_state) */
             emit_op(s, OP_dispose_scope);
-            emit_u16(s, scope_level);
+            emit_scope(s, scope_level);
             /* Stack: final_error_state (original or SuppressedError) */
             emit_op(s, OP_throw);
 
@@ -65263,7 +65269,7 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
 
                     emit_op(s, OP_scope_get_var);
                     emit_atom(s, name);
-                    emit_u16(s, fd->scope_level);
+                    emit_scope(s, fd->scope_level);
                     if (get_lvalue(s, &opcode, &scope, &name1, &label, NULL, false, '=') < 0)
                         goto var_error;
                     if (js_parse_assign_expr2(s, parse_flags)) {
@@ -65317,7 +65323,7 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                     init = (tok == TOK_CONST || tok == TOK_LET || tok == TOK_USING);
                     emit_op(s, init ? OP_scope_put_var_init : OP_scope_put_var);
                     emit_atom(s, name);
-                    emit_u16(s, fd->scope_level);
+                    emit_scope(s, fd->scope_level);
                 }
             } else {
                 if (tok == TOK_CONST || tok == TOK_USING) {
@@ -65329,7 +65335,7 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                     emit_op(s, OP_undefined);
                     emit_op(s, OP_scope_put_var_init);
                     emit_atom(s, name);
-                    emit_u16(s, fd->scope_level);
+                    emit_scope(s, fd->scope_level);
                 }
             }
             JS_FreeAtom(ctx, name);
@@ -65552,7 +65558,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
             init = (tok == TOK_CONST || tok == TOK_LET || tok == TOK_USING);
             emit_op(s, init ? OP_scope_put_var_init : OP_scope_put_var);
             emit_atom(s, var_name);
-            emit_u16(s, fd->scope_level);
+            emit_scope(s, fd->scope_level);
             if (tok == TOK_USING) {
                 if (!fd->scopes[fd->scope_level].has_using) {
                     fd->scopes[fd->scope_level].has_using = 1;
@@ -65600,7 +65606,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
         if (var_name != JS_ATOM_NULL) {
             emit_op(s, OP_scope_put_var);
             emit_atom(s, var_name);
-            emit_u16(s, fd->scope_level);
+            emit_scope(s, fd->scope_level);
         }
     }
     JS_FreeAtom(ctx, var_name);
@@ -65702,7 +65708,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
             emit_op(s, OP_drop);
             emit_op(s, OP_using_dispose_init);
             emit_op(s, OP_dispose_scope);
-            emit_u16(s, using_scope_level);
+            emit_scope(s, using_scope_level);
             emit_op(s, OP_using_dispose_end);
             emit_goto(s, OP_goto,
                       fd->scopes[using_scope_level].using_label_end);
@@ -65711,7 +65717,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
         if (scope_has_using) {
             emit_label(s, fd->scopes[using_scope_level].using_label_catch);
             emit_op(s, OP_dispose_scope);
-            emit_u16(s, using_scope_level);
+            emit_scope(s, using_scope_level);
             emit_op(s, OP_throw);
 
             emit_label(s, fd->scopes[using_scope_level].using_label_end);
@@ -66215,14 +66221,14 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 emit_op(s, OP_drop);
                 emit_op(s, OP_using_dispose_init);
                 emit_op(s, OP_dispose_scope);
-                emit_u16(s, for_scope_level);
+                emit_scope(s, for_scope_level);
                 emit_op(s, OP_using_dispose_end);
                 emit_goto(s, OP_goto, label_end);
 
                 /* Catch handler: exception on stack */
                 emit_label(s, label_catch);
                 emit_op(s, OP_dispose_scope);
-                emit_u16(s, for_scope_level);
+                emit_scope(s, for_scope_level);
                 emit_op(s, OP_throw);
 
                 emit_label(s, label_end);
@@ -66448,7 +66454,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                         /* store the exception value in the catch variable */
                         emit_op(s, OP_scope_put_var);
                         emit_u32(s, name);
-                        emit_u16(s, s->cur_func->scope_level);
+                        emit_scope(s, s->cur_func->scope_level);
                     }
                     if (js_parse_expect(s, ')'))
                         goto fail;
@@ -69211,7 +69217,7 @@ static __exception int js_parse_export(JSParseState *s)
             return -1;
         emit_op(s, OP_scope_put_var_init);
         emit_atom(s, local_name);
-        emit_u16(s, 0);
+        emit_scope(s, 0);
 
         if (!add_export_entry(s, m, local_name, JS_ATOM_default,
                               JS_EXPORT_TYPE_LOCAL))
@@ -69528,8 +69534,10 @@ static void free_bytecode_atoms(JSRuntime *rt,
         case OP_FMT_atom:
         case OP_FMT_atom_u8:
         case OP_FMT_atom_u16:
+        case OP_FMT_atom_u32:
         case OP_FMT_atom_label_u8:
         case OP_FMT_atom_label_u16:
+        case OP_FMT_atom_label_u32:
             if ((pos + 1 + 4) > bc_len)
                 break; /* may happen if there is not enough memory when emiting bytecode */
             atom = get_u32(bc_buf + pos + 1);
@@ -69704,6 +69712,7 @@ static void dump_byte_code(JSContext *ctx, int pass,
                 goto has_addr;
             case OP_FMT_atom_label_u8:
             case OP_FMT_atom_label_u16:
+            case OP_FMT_atom_label_u32:
                 pos += 4;
                 /* fall thru */
             case OP_FMT_label:
@@ -69805,6 +69814,9 @@ static void dump_byte_code(JSContext *ctx, int pass,
         case OP_FMT_npop:
             printf(" %u", get_u16(tab + pos));
             break;
+        case OP_FMT_npop_u32:
+            printf(" %u,%u", get_u16(tab + pos), get_u32(tab + pos + 2));
+            break;
         case OP_FMT_npop_u16:
             printf(" %u,%u", get_u16(tab + pos), get_u16(tab + pos + 2));
             break;
@@ -69864,6 +69876,11 @@ static void dump_byte_code(JSContext *ctx, int pass,
             print_atom(ctx, get_u32(tab + pos));
             printf(",%d", get_u8(tab + pos + 4));
             break;
+        case OP_FMT_atom_u32:
+            printf(" ");
+            print_atom(ctx, get_u32(tab + pos));
+            printf(",%u", get_u32(tab + pos + 4));
+            break;
         case OP_FMT_atom_u16:
             printf(" ");
             print_atom(ctx, get_u32(tab + pos));
@@ -69871,6 +69888,7 @@ static void dump_byte_code(JSContext *ctx, int pass,
             break;
         case OP_FMT_atom_label_u8:
         case OP_FMT_atom_label_u16:
+        case OP_FMT_atom_label_u32:
             printf(" ");
             print_atom(ctx, get_u32(tab + pos));
             addr = get_u32(tab + pos + 4);
@@ -69882,6 +69900,8 @@ static void dump_byte_code(JSContext *ctx, int pass,
                 printf(",%u", addr + pos + 4);
             if (oi->fmt == OP_FMT_atom_label_u8)
                 printf(",%u", get_u8(tab + pos + 8));
+            else if (oi->fmt == OP_FMT_atom_label_u32)
+                printf(",%u", get_u32(tab + pos + 8));
             else
                 printf(",%u", get_u16(tab + pos + 8));
             break;
@@ -71527,6 +71547,12 @@ static bool code_match(CodeContext *s, int pos, ...)
                 s->val = get_u16(tab + pos + 4);
                 break;
             }
+        case OP_FMT_atom_u32:
+            {
+                s->atom = get_u32(tab + pos);
+                s->val = get_u32(tab + pos + 4);
+                break;
+            }
         case OP_FMT_atom_label_u8:
             {
                 s->atom = get_u32(tab + pos);
@@ -71709,12 +71735,14 @@ static int skip_dead_code(JSFunctionDef *s, const uint8_t *bc_buf, int bc_len,
                 break;
             case OP_FMT_atom_label_u8:
             case OP_FMT_atom_label_u16:
+            case OP_FMT_atom_label_u32:
                 label = get_u32(bc_buf + pos + 5);
                 update_label(s, label, -1);
                 /* fall thru */
             case OP_FMT_atom:
             case OP_FMT_atom_u8:
             case OP_FMT_atom_u16:
+            case OP_FMT_atom_u32:
                 atom = get_u32(bc_buf + pos + 1);
                 JS_FreeAtom(s->ctx, atom);
                 break;
@@ -71887,20 +71915,20 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
             s->source_loc_size++;
             goto no_change;
 
-        case OP_eval: /* convert scope index to adjusted variable index */
+        case OP_scope_eval: /* convert scope index to adjusted variable index */
             {
                 int call_argc = get_u16(bc_buf + pos + 1);
-                scope = get_u16(bc_buf + pos + 1 + 2);
+                scope = get_u32(bc_buf + pos + 1 + 2);
                 mark_eval_captured_variables(ctx, s, scope);
-                dbuf_putc(&bc_out, op);
+                dbuf_putc(&bc_out, OP_eval);
                 dbuf_put_u16(&bc_out, call_argc);
                 dbuf_put_u16(&bc_out, s->scopes[scope].first + 1);
             }
             break;
-        case OP_apply_eval: /* convert scope index to adjusted variable index */
-            scope = get_u16(bc_buf + pos + 1);
+        case OP_scope_apply_eval: /* convert scope index to adjusted variable index */
+            scope = get_u32(bc_buf + pos + 1);
             mark_eval_captured_variables(ctx, s, scope);
-            dbuf_putc(&bc_out, op);
+            dbuf_putc(&bc_out, OP_apply_eval);
             dbuf_put_u16(&bc_out, s->scopes[scope].first + 1);
             break;
         case OP_scope_get_var_undef:
@@ -71910,7 +71938,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
         case OP_scope_get_ref:
         case OP_scope_put_var_init:
             var_name = get_u32(bc_buf + pos + 1);
-            scope = get_u16(bc_buf + pos + 5);
+            scope = get_u32(bc_buf + pos + 5);
             pos_next = resolve_scope_var(ctx, s, var_name, scope, op, &bc_out,
                                          NULL, NULL, pos_next);
             JS_FreeAtom(ctx, var_name);
@@ -71921,7 +71949,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
                 LabelSlot *ls;
                 var_name = get_u32(bc_buf + pos + 1);
                 label = get_u32(bc_buf + pos + 5);
-                scope = get_u16(bc_buf + pos + 9);
+                scope = get_u32(bc_buf + pos + 9);
                 ls = &s->label_slots[label];
                 ls->ref_count--;  /* always remove label reference */
                 pos_next = resolve_scope_var(ctx, s, var_name, scope, op, &bc_out,
@@ -71936,7 +71964,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
             {
                 int ret;
                 var_name = get_u32(bc_buf + pos + 1);
-                scope = get_u16(bc_buf + pos + 5);
+                scope = get_u32(bc_buf + pos + 5);
                 ret = resolve_scope_private_field(ctx, s, var_name, scope, op, &bc_out);
                 if (ret < 0)
                     goto fail;
@@ -72033,7 +72061,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
 
         case OP_enter_scope:
             {
-                int scope_idx, scope = get_u16(bc_buf + pos + 1);
+                int scope_idx, scope = get_u32(bc_buf + pos + 1);
 
                 if (scope == s->body_scope) {
                     instantiate_hoisted_definitions(ctx, s, &bc_out);
@@ -72065,7 +72093,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
 
         case OP_leave_scope:
             {
-                int scope_idx, scope = get_u16(bc_buf + pos + 1);
+                int scope_idx, scope = get_u32(bc_buf + pos + 1);
 
                 for(scope_idx = s->scopes[scope].first; scope_idx >= 0;) {
                     JSVarDef *vd = &s->vars[scope_idx];
@@ -72084,7 +72112,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
 
         case OP_dispose_scope:
             {
-                int scope_idx, scope = get_u16(bc_buf + pos + 1);
+                int scope_idx, scope = get_u32(bc_buf + pos + 1);
                 bool is_async = s->scopes[scope].is_await_using;
 
                 for(scope_idx = s->scopes[scope].first; scope_idx >= 0;) {
@@ -99075,7 +99103,7 @@ static int js_tdz_free_names(JSTDZState *st, JSFunctionDef *fd)
     for (pos = 0; pos < fd->byte_code.size; pos += opcode_info[op].size) {
         op = buf[pos];
         if (js_tdz_is_access(op))
-            TDZ_NAME(get_u32(buf + pos + 1), get_u16(buf + pos + (op == OP_scope_make_ref ? 9 : 5)));
+            TDZ_NAME(get_u32(buf + pos + 1), get_u32(buf + pos + (op == OP_scope_make_ref ? 9 : 5)));
     }
     list_for_each(el, &fd->child_list) {
         JSFunctionDef *c = list_entry(el, JSFunctionDef, link);
@@ -99126,13 +99154,13 @@ static bool js_tdz_pass(JSTDZFunc *f, uint32_t *lin, int nwords, uint8_t *seen, 
         if (!reach)
             continue;
         if (op == OP_enter_scope) {
-            int scope = get_u16(buf + pos + 1);
+            int scope = get_u32(buf + pos + 1);
             for (i = fd->scopes[scope].first; i >= 0 && fd->vars[i].scope_level == scope; i = fd->vars[i].scope_next) {
                 if (f->bit[i] >= 0)
                     f->init[f->bit[i] >> 5] &= ~(1u << (f->bit[i] & 31));
             }
         } else if (js_tdz_is_access(op)) {
-            int scope = get_u16(buf + pos + (op == OP_scope_make_ref ? 9 : 5));
+            int scope = get_u32(buf + pos + (op == OP_scope_make_ref ? 9 : 5));
             if (op == OP_scope_put_var_init) {
                 i = js_tdz_find_matters(f->st, fd, get_u32(buf + pos + 1), scope);
                 if (i >= 0 && f->bit[i] >= 0)
@@ -99152,6 +99180,7 @@ static bool js_tdz_pass(JSTDZFunc *f, uint32_t *lin, int nwords, uint8_t *seen, 
             break;
         case OP_FMT_atom_label_u8:
         case OP_FMT_atom_label_u16:
+        case OP_FMT_atom_label_u32:
             label = get_u32(buf + pos + 5);
             changed |= js_tdz_meet(lin + (size_t)label * nwords, f->init, nwords) && seen[label] == pass;
             break;
@@ -101616,7 +101645,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
                         emit_op(s, OP_dup);
                         emit_op(s, OP_scope_put_var_init);
                         emit_atom(s, name);
-                        emit_u16(s, fd->scope_level);
+                        emit_scope(s, fd->scope_level);
                     }
                     emit_op(s, OP_put_arg);
                     emit_u16(s, idx);
@@ -101648,7 +101677,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
                     emit_label(s, label);
                     emit_op(s, OP_scope_put_var_init);
                     emit_atom(s, name);
-                    emit_u16(s, fd->scope_level);
+                    emit_scope(s, fd->scope_level);
                 } else {
                     if (!has_opt_arg) {
                         fd->defined_arg_count++;
@@ -101659,7 +101688,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
                         emit_u16(s, idx);
                         emit_op(s, OP_scope_put_var_init);
                         emit_atom(s, name);
-                        emit_u16(s, fd->scope_level);
+                        emit_scope(s, fd->scope_level);
                     }
                 }
             } else {
@@ -101713,17 +101742,17 @@ static __exception int js_parse_function_decl2(JSParseState *s,
                 vd = &fd->vars[idx]; /* fd->vars may have been reallocated */
                 emit_op(s, OP_scope_get_var);
                 emit_atom(s, vd->var_name);
-                emit_u16(s, fd->scope_level);
+                emit_scope(s, fd->scope_level);
                 emit_op(s, OP_scope_put_var);
                 emit_atom(s, vd->var_name);
-                emit_u16(s, 0);
+                emit_scope(s, 0);
             }
             idx = vd->scope_next;
         }
 
         /* the argument scope has no parent, hence we don't use pop_scope(s) */
         emit_op(s, OP_leave_scope);
-        emit_u16(s, fd->scope_level);
+        emit_scope(s, fd->scope_level);
 
         /* set the variable scope as the current scope */
         fd->scope_level = 0;
@@ -101821,14 +101850,14 @@ static __exception int js_parse_function_decl2(JSParseState *s,
                 emit_op(s, OP_drop);  /* drop catch_offset */
                 emit_op(s, OP_using_dispose_init);  /* initial error_state */
                 emit_op(s, OP_dispose_scope);
-                emit_u16(s, fd->body_scope);
+                emit_scope(s, fd->body_scope);
                 emit_op(s, OP_using_dispose_end);
                 emit_return(s, false);
             }
 
             emit_label(s, label_catch);
             emit_op(s, OP_dispose_scope);
-            emit_u16(s, fd->body_scope);
+            emit_scope(s, fd->body_scope);
             emit_op(s, OP_throw);
 
             emit_label(s, label_end);
@@ -101910,13 +101939,13 @@ done:
                     if (copy_var) {
                         emit_op(s, OP_scope_get_var);
                         emit_atom(s, func_name);
-                        emit_u16(s, s->cur_func->scope_level);
+                        emit_scope(s, s->cur_func->scope_level);
                     } else {
                         emit_op(s, OP_dup);
                     }
                     emit_op(s, OP_scope_put_var);
                     emit_atom(s, func_name);
-                    emit_u16(s, 0);
+                    emit_scope(s, 0);
                 } else {
                     /* do not call define_var to bypass lexical scope check */
                     func_idx = find_var(ctx, s->cur_func, func_name);
@@ -101932,13 +101961,13 @@ done:
                     if (copy_var) {
                         emit_op(s, OP_scope_get_var);
                         emit_atom(s, func_name);
-                        emit_u16(s, s->cur_func->scope_level);
+                        emit_scope(s, s->cur_func->scope_level);
                     } else {
                         emit_op(s, OP_dup);
                     }
                     emit_op(s, OP_scope_put_var);
                     emit_atom(s, func_name);
-                    emit_u16(s, 0);
+                    emit_scope(s, 0);
                 }
             }
             if (lexical_func_idx >= 0) {
@@ -101951,7 +101980,7 @@ done:
                 /* XXX: could use OP_put_loc directly */
                 emit_op(s, OP_scope_put_var_init);
                 emit_atom(s, func_name);
-                emit_u16(s, s->cur_func->scope_level);
+                emit_scope(s, s->cur_func->scope_level);
             }
         } else {
             if (!s->cur_func->is_global_var) {
@@ -102054,7 +102083,7 @@ static __exception int js_parse_program(JSParseState *s)
             emit_op(s, OP_drop);  /* drop catch_offset */
             emit_op(s, OP_using_dispose_init);  /* initial error_state */
             emit_op(s, OP_dispose_scope);
-            emit_u16(s, fd->body_scope);
+            emit_scope(s, fd->body_scope);
             emit_op(s, OP_using_dispose_end);
         }
 
@@ -102078,7 +102107,7 @@ static __exception int js_parse_program(JSParseState *s)
         /* Catch handler */
         emit_label(s, label_catch);
         emit_op(s, OP_dispose_scope);
-        emit_u16(s, fd->body_scope);
+        emit_scope(s, fd->body_scope);
         emit_op(s, OP_throw);
 
         emit_label(s, label_end);
