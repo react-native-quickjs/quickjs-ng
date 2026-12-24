@@ -119649,6 +119649,31 @@ static int js_regexp_first_set_scan8(JSContext *ctx, const uint8_t *bitmap,
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #define JS_REGEXP_FIRST_SET_SIMD 1
+#elif defined(JS_SIMD) && defined(__x86_64__)
+#include <tmmintrin.h>
+#define JS_REGEXP_FIRST_SET_SIMD 0
+#define JS_REGEXP_FIRST_SET_SSSE3 1
+
+/* As the loop below for whole groups of 16 bytes: the first member in [i, end), or the first index of what is left. The byte table look-up
+   is newer than the instructions every x86-64 processor has, so the caller asks first. */
+static __attribute__((target("ssse3"))) int js_regexp_first_set_ssse3(const uint8_t *bitmap, const uint8_t *s, int i, int end)
+{
+    const __m128i lo = _mm_loadu_si128((const __m128i *)bitmap), hi = _mm_loadu_si128((const __m128i *)(bitmap + 16));
+    const __m128i bits = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+    const __m128i low3 = _mm_set1_epi8(7), low5 = _mm_set1_epi8(31), up = _mm_set1_epi8(0x70);
+
+    for (; i + 16 <= end; i += 16) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(s + i));
+        __m128i idx = _mm_and_si128(_mm_srli_epi16(v, 3), low5);
+        /* a look-up gives 0 for an index with its top bit set: 0x70 sets it for 16 and more, the subtraction for less than 16 */
+        __m128i set = _mm_or_si128(_mm_shuffle_epi8(lo, _mm_add_epi8(idx, up)), _mm_shuffle_epi8(hi, _mm_sub_epi8(idx, _mm_set1_epi8(16))));
+        __m128i bit = _mm_shuffle_epi8(bits, _mm_and_si128(v, low3));
+        int m = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(set, bit), bit));
+        if (m)
+            return i + __builtin_ctz(m);
+    }
+    return i;
+}
 #else
 #define JS_REGEXP_FIRST_SET_SIMD 0
 #endif
@@ -119688,6 +119713,9 @@ static int js_regexp_first_set_scan8(JSContext *ctx, const uint8_t *bitmap,
                 }
             }
         }
+#elif defined(JS_REGEXP_FIRST_SET_SSSE3)
+        if (__builtin_cpu_supports("ssse3"))
+            i = js_regexp_first_set_ssse3(bitmap, s, i, chunk_end);
 #endif
         for (; i < chunk_end; i++) {
             uint8_t c = s[i];
