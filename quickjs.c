@@ -38135,8 +38135,8 @@ static bool regvm_trivial_getter(JSRuntime *rt, JSFunctionBytecode *cb)
 
     if (cb->acc_state)
         return cb->acc_state >= 2;
-    if (cb->is_lazy)
-        return false; /* its code is not read yet: decided when it is */
+    if (cb->is_lazy && !js_has_baseline(cb))
+        return false; /* it has no program yet: decided when it has one. js_late_commit asks again for the next. */
     cb->acc_state = 1;
     if (c != NULL && cb->regvm_len == 21 && cb->arg_count == 0 && cb->closure_var_count == 1 &&
         c[0] == ROP_load_this && c[3] == ROP_put_local_s0 && c[6] == ROP_get_var_ref &&
@@ -38337,10 +38337,11 @@ static JSRegRun *regvm_getter_call(JSContext *ctx, JSRegRun *f, JSValue recv, JS
     if (g->class_id != JS_CLASS_BYTECODE_FUNCTION)
         return NULL;
     cb = g->u.func.function_bytecode;
-    if (cb->is_lazy || !regvm_record_eligible(cb))
-        return NULL;
+    /* asked first, of a baseline program too: a getter that is never called keeps that one */
     if (regvm_trivial_getter(ctx->rt, cb) && regvm_trivial_getter_read(ctx, JS_VALUE_GET_OBJ(recv), g, cb, pv))
         return (JSRegRun *)-2;
+    if (cb->is_lazy || !regvm_record_eligible(cb))
+        return NULL;
     if (unlikely(js_poll_interrupts(ctx)))
         return (JSRegRun *)-1;
     if (unlikely(cb->regvm_pic == NULL && cb->regvm_pic_count != 0)
@@ -100499,6 +100500,7 @@ static void js_late_commit(JSContext *ctx, JSFunctionBytecode *b, JSLateLowered 
         js_free(ctx, base);
         b->args_captured = 0;
     }
+    b->acc_state = 0; /* regvm_trivial_getter has not seen this program */
     js_late_install(ctx, b, r);
     for (i = 0; i < b->arg_count; i++)
         if (b->vardefs[i].is_captured)
