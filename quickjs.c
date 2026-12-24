@@ -77899,7 +77899,8 @@ static void aot_digest_code(uint64_t *h0, uint64_t *h1, JSFunctionBytecode *b)
             else
                 v = code[q];
             if (fmt[m] == 'r') {
-                aot_hash_u32(h0, h1, (uint32_t)((v >> 4) & 0xfff));
+                /* a register operand is a byte offset */
+                aot_hash_u32(h0, h1, (uint32_t)v / (uint32_t)sizeof(JSValue));
             } else if (fmt[m] == 'a' ||
                        ((op == ROP_load_const || op == ROP_binary_cpool) &&
                         fmt[m] == 'c' && kind == REG_CONST_ATOM)) {
