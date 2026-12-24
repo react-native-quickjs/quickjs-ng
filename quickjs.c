@@ -100682,6 +100682,18 @@ static __exception int js_late_call(JSContext *ctx, JSFunctionBytecode *b)
     return js_lower_late_function(ctx, b, JS_LATE_REPLACE);
 }
 
+/* Gives a function that waits its optimized program before the first of several calls that a builtin is about to make. If it cannot be made
+   there is no error here: the call that needs it reports it. A baseline program that no call has run yet is left alone. */
+static void js_late_expect_calls(JSFunctionBytecode *b)
+{
+    JSContext *ctx = b->realm;
+
+    if (b->lazy_failed)
+        return;
+    if (js_has_baseline(b) ? js_late_call(ctx, b) : js_lower_late_function(ctx, b, JS_LATE_OPTIMIZE))
+        JS_FreeValue(ctx, JS_GetException(ctx));
+}
+
 /* Gives a large function its baseline program while the source is compiled; one that cannot have it is optimized. */
 static __exception int js_lower_large_function(JSContext *ctx, JSFunctionBytecode *b)
 {
@@ -113345,6 +113357,11 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
             if (b->is_lazy && !js_is_late(b) && !b->lazy_failed && len > 1 && b->func_kind == JS_FUNC_NORMAL && b->arg_count == 2 &&
                 js_materialize_function_body(b->realm, b))
                 JS_FreeValue(ctx, JS_GetException(ctx));
+#if QJS_REGVM
+            /* three elements call it twice: the program that the choice looks at is the one a second call would make */
+            if (b->is_lazy && js_is_late(b) && len > 2 && b->func_kind == JS_FUNC_NORMAL && b->arg_count == 2)
+                js_late_expect_calls(b);
+#endif
             if (b->func_kind == JS_FUNC_NORMAL && !b->is_lazy)
                 shape = js_array_cmp_numeric_shape(b);
         }
