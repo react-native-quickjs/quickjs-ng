@@ -57177,6 +57177,8 @@ typedef struct JSFunctionDef {
     int tdz_own_count; /* the first of them are those that the function uses itself, in the order of their first use. -1: there is no such list,
                           or it is not all that the resolution of the names does to the functions around (js_resolve_outer_names) */
     bool tdz_done, tdz_eval; /* js_tdz_prove_tree was here; the function or one in it has a direct eval */
+    uint8_t *late_code; /* or NULL: the program as js_late_pack makes it, which byte_code does not have then */
+    int late_packed_len, late_len; /* and its size there and in byte_code */
     bool has_with_var; /* some variable is a `with` object holder */
     int var_size; /* allocated size for vars[] */
     int var_count;
@@ -57402,6 +57404,10 @@ typedef struct JSParseState {
 } JSParseState;
 
 static int js_tdz_prove_tree(struct JSTDZState *st, JSFunctionDef *fd);
+static void js_tdz_take_buffer(struct JSTDZState *st, DynBuf *code);
+#if QJS_REGVM
+static void js_late_free_atoms(JSRuntime *rt, const uint8_t *p, const uint8_t *end);
+#endif
 
 typedef struct JSOpCode {
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_*
@@ -70202,6 +70208,9 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
                         fd->use_short_opcodes);
     dbuf_free(&fd->byte_code);
 #if QJS_REGVM
+    if (fd->late_code)
+        js_late_free_atoms(ctx->rt, fd->late_code, fd->late_code + fd->late_packed_len);
+    js_free(ctx, fd->late_code);
     js_free(ctx, fd->regvm_nip_pop);
     fd->regvm_nip_pop = NULL;
     js_free(ctx, fd->regvm_code);
@@ -99660,6 +99669,169 @@ static void regvm_scan_arg_flags(const JSRegRopInfo *ri, const uint8_t *code, in
                                  bool *argv_safe, bool *args_captured);
 #endif
 
+#if QJS_REGVM
+static uint8_t *js_late_put(uint8_t *p, uint64_t v)
+{
+    for (; v >= 128; v >>= 7)
+        *p++ = v | 128;
+    *p++ = v;
+    return p;
+}
+
+static const uint8_t *js_late_get(const uint8_t *p, uint64_t *pv)
+{
+    uint64_t v = 0;
+    int shift = 0;
+
+    for (; *p & 128; shift += 7)
+        v |= (uint64_t)(*p++ & 127) << shift;
+    *pv = v | (uint64_t)*p++ << shift;
+    return p;
+}
+
+static inline uint32_t js_late_zigzag(uint32_t d)
+{
+    return d << 1 ^ -(d >> 31);
+}
+
+static inline uint32_t js_late_unzigzag(uint32_t v)
+{
+    return v >> 1 ^ -(v & 1);
+}
+
+/* A packed program is at most this long, and js_late_pack writes this far. */
+#define JS_LATE_PACK_BOUND(len) ((len) + (len) / 4 + 32)
+
+/* How js_late_pack goes over an instruction: its size, and what of it gets shorter. */
+enum { JS_LATE_NUMBER = 0x40, JS_LATE_ATOM_NUMBER = 0x80, JS_LATE_POSITION = 0xc0 };
+static const uint8_t js_late_steps[] = { /* in the order of opcode_info */
+#define FMT(f)
+#define DEF(id, size, n_pop, n_push, f) \
+    size | (OP_FMT_##f == OP_FMT_u32x2 ? JS_LATE_POSITION : /* OP_source_loc */ \
+            OP_FMT_##f == OP_FMT_label || OP_FMT_##f == OP_FMT_u32 ? JS_LATE_NUMBER : \
+            OP_FMT_##f == OP_FMT_atom_u32 ? JS_LATE_ATOM_NUMBER : 0),
+#include "quickjs-opcode.h"
+#undef DEF
+#undef FMT
+};
+
+/* The program with its source positions as differences, the column first with a bit for a change of line, and its labels as short numbers.
+   Every other instruction is as it was. Behind the program, at code[len], is an OP_source_loc that ends the search for the next one that gets
+   shorter. Returns the end. */
+static uint8_t *js_late_pack(uint8_t *p, const uint8_t *code, int len)
+{
+    uint32_t line = 0, col = 0, l, c;
+    int pos = 0, start = 0, n, step;
+
+    for (;;) {
+        /* the instructions up to the next one that gets shorter, with its opcode */
+        while ((step = js_late_steps[code[pos]]) < JS_LATE_NUMBER)
+            pos += step;
+        if (pos == len) {
+            memcpy(p, code + start, len - start);
+            return p + len - start;
+        }
+        n = pos + 1 - start;
+        if (n <= 16 && start + 16 <= len)
+            memcpy(p, code + start, 16);
+        else
+            memcpy(p, code + start, n);
+        p += n;
+        if (step >= JS_LATE_POSITION) {
+            l = get_u32(code + pos + 1);
+            c = get_u32(code + pos + 5);
+            p = js_late_put(p, (uint64_t)js_late_zigzag(c - col) << 1 | (l != line));
+            if (l != line)
+                p = js_late_put(p, js_late_zigzag(l - line));
+            line = l;
+            col = c;
+        } else if (step >= JS_LATE_ATOM_NUMBER) {
+            memcpy(p, code + pos + 1, 4);
+            p = js_late_put(p + 4, get_u32(code + pos + 5));
+        } else {
+            p = js_late_put(p, get_u32(code + pos + 1));
+        }
+        pos += step & (JS_LATE_NUMBER - 1);
+        start = pos;
+    }
+}
+
+static void js_late_unpack(uint8_t *code, int len, const uint8_t *p)
+{
+    uint32_t line = 0, col = 0;
+    uint64_t v;
+    int pos, size;
+
+    for (pos = 0; pos < len; pos += size) {
+        const JSOpCode *oi = &opcode_info[*p];
+
+        size = oi->size;
+        code[pos] = *p++;
+        if (code[pos] == OP_source_loc) {
+            p = js_late_get(p, &v);
+            col += js_late_unzigzag(v >> 1);
+            if (v & 1) {
+                p = js_late_get(p, &v);
+                line += js_late_unzigzag(v);
+            }
+            put_u32(code + pos + 1, line);
+            put_u32(code + pos + 5, col);
+        } else if (oi->fmt == OP_FMT_label || oi->fmt == OP_FMT_u32) {
+            p = js_late_get(p, &v);
+            put_u32(code + pos + 1, v);
+        } else if (oi->fmt == OP_FMT_atom_u32) {
+            memcpy(code + pos + 1, p, 4);
+            p = js_late_get(p + 4, &v);
+            put_u32(code + pos + 5, v);
+        } else {
+            memcpy(code + pos + 1, p, size - 1);
+            p += size - 1;
+        }
+    }
+}
+
+/* A lowering can fail for the size of the function: a frame has at most 65535 registers. Within these limits, on the values that the program pushes
+   (each has a register at most) and on the variables and the constants, none does, and nothing is lowered before the first call. A larger function
+   gets its baseline program when the source is compiled, which reports such an error. */
+#define JS_LATE_MAX_PUSHES 32768
+#define JS_LATE_MAX_VALUES 4096
+
+/* Releases the names that a packed program holds. */
+static void js_late_free_atoms(JSRuntime *rt, const uint8_t *p, const uint8_t *end)
+{
+    uint64_t v;
+
+    while (p < end) {
+        const JSOpCode *oi = &opcode_info[*p];
+
+        if (*p == OP_source_loc) {
+            p = js_late_get(p + 1, &v);
+            if (v & 1)
+                p = js_late_get(p, &v);
+        } else if (oi->fmt == OP_FMT_label || oi->fmt == OP_FMT_u32) {
+            p = js_late_get(p + 1, &v);
+        } else if (oi->fmt == OP_FMT_atom_u32) {
+            JS_FreeAtomRT(rt, get_u32(p + 1));
+            p = js_late_get(p + 5, &v);
+        } else {
+            switch (oi->fmt) {
+            case OP_FMT_atom:
+            case OP_FMT_atom_u8:
+            case OP_FMT_atom_u16:
+            case OP_FMT_atom_label_u8:
+            case OP_FMT_atom_label_u16:
+            case OP_FMT_atom_label_u32:
+                JS_FreeAtomRT(rt, get_u32(p + 1));
+                break;
+            default:
+                break;
+            }
+            p += oi->size;
+        }
+    }
+}
+#endif /* QJS_REGVM */
+
 /* Links the variables of each scope, and each scope to the variables of the scopes around it. */
 static void js_link_scopes(JSFunctionDef *fd)
 {
@@ -99731,14 +99903,22 @@ typedef struct JSTDZState {
     int *next;       /* by variable: the one of the same name before it, or -1 */
     int *scope_end;  /* by scope: the last scope inside it (scopes are numbered in the order they open) */
     uint8_t *to_top; /* by scope: whether its chain of variables runs on into scope 0 */
+    int *bit;        /* by variable: its number in the proof, or -1 */
     int next_size, scope_size;
+    /* What js_tdz_walk makes of the code: the places where js_tdz_pass has something to do, and the packed program. */
+    int *events;
+    uint8_t *packed, *packed_end;
+    size_t event_size, packed_size;
+    void *work; /* for js_tdz_prove_one */
+    size_t work_size;
+    DynBuf spare; /* the buffer of a program that was packed, for the next function */
+    bool pack; /* the functions of this source may wait for their first call */
     JSTDZEntry first_entries[32];
 } JSTDZState;
 
 typedef struct JSTDZFunc {
     JSTDZState *st;
     JSFunctionDef *fd;
-    int *bit;               /* of each variable, or -1 */
     JSFunctionDef **child;  /* by constant */
     uint32_t *run;          /* by constant: the last event that made the function runnable */
     uint32_t event;
@@ -99793,8 +99973,17 @@ static int js_tdz_index(JSTDZState *st, JSFunctionDef *fd)
     int i;
 
     st->own = ++st->mark;
-    if (js_resize_array(st->ctx, (void **)&st->next, sizeof(st->next[0]), &st->next_size, fd->var_count))
-        return -1;
+    if (fd->var_count > st->next_size) {
+        int size = max_int(fd->var_count, st->next_size * 3 / 2);
+
+        js_free(st->ctx, st->next);
+        st->next_size = 0;
+        st->next = js_malloc(st->ctx, (sizeof(st->next[0]) + sizeof(st->bit[0])) * size);
+        if (!st->next)
+            return -1;
+        st->bit = st->next + size;
+        st->next_size = size;
+    }
     if (fd->scope_count > st->scope_size) {
         int size = max_int(fd->scope_count, st->scope_size * 3 / 2);
 
@@ -99903,7 +100092,7 @@ static void js_tdz_use(JSTDZFunc *f, int idx)
         return;
     if (js_tdz_is_function(&f->fd->vars[idx]))
         js_tdz_runnable(f, f->fd->vars[idx].func_pool_idx);
-    bit = f->bit[idx];
+    bit = f->st->bit[idx];
     if (bit >= 0 && !(f->init[bit >> 5] & (1u << (bit & 31))))
         f->bad[bit >> 5] |= 1u << (bit & 31);
 }
@@ -99935,72 +100124,201 @@ static bool js_tdz_is_access(int op)
     return op >= OP_scope_get_var_undef && op <= OP_scope_put_var_init;
 }
 
-/* What the function takes from around it: what it names itself and what its functions do, unless it is a variable of its own. A name that is
-   not looked up exactly is taken from around it too, which only keeps checks. */
-static int js_tdz_free_names(JSTDZState *st, JSFunctionDef *fd)
+/* A buffer of the state for `size` bytes; what it had is lost. */
+static __exception int js_tdz_room(JSContext *ctx, void *pbuf, size_t *psize, size_t size)
 {
-    struct list_head *el;
-    uint32_t own, added;
-    const uint8_t *buf = fd->byte_code.buf;
-    int i, pos, op;
-    bool dead = false, listed = !fd->has_with_var && fd->global_var_count == 0 && !fd->module;
+    void **p = pbuf;
 
-    if (js_tdz_index(st, fd))
+    if (size <= *psize)
+        return 0;
+    if (size < *psize * 3 / 2)
+        size = *psize * 3 / 2;
+    js_free(ctx, *p);
+    *psize = 0;
+    *p = js_malloc(ctx, size);
+    if (!*p)
         return -1;
-    own = st->own;
-    added = ++st->mark;
-    /* a variable of the body is not what the name means among the parameters: such a use is listed each time */
-#define TDZ_NAME(name_, scope_, put_) do { \
-        JSAtom n_ = (name_); \
-        JSTDZEntry *e_ = js_tdz_entry(st, n_); \
-        if (!e_) \
-            return -1; \
-        if (e_->seen != added && (e_->seen != own || (!e_->found && js_tdz_find(st, fd, n_, (scope_)) == TDZ_NOT_FOUND))) { \
-            if (e_->seen != own) \
-                e_->seen = added; \
-            if (js_tdz_add_name(st->ctx, fd, n_, (scope_), (put_))) \
-                return -1; \
-        } } while (0)
-    for (pos = 0; pos < fd->byte_code.size; pos += opcode_info[op].size) {
-        op = buf[pos];
-        if (js_tdz_is_access(op)) {
-            JSAtom name = get_u32(buf + pos + 1);
-            int scope = get_u32(buf + pos + (op == OP_scope_make_ref ? 9 : 5));
+    *psize = size;
+    return 0;
+}
 
-            TDZ_NAME(name, scope, op == OP_scope_put_var || op == OP_scope_make_ref);
-            listed &= !dead;
+/* Lists the name, which is used in the scope, if it is taken from around the function. `own` marks the names of its variables, `added` those listed.
+   A variable of the body is not what the name means among the parameters: such a use is listed each time. */
+static inline int js_tdz_list(JSTDZState *st, JSFunctionDef *fd, uint32_t own, uint32_t added, JSAtom name, int scope, bool put)
+{
+    JSTDZEntry *e = js_tdz_entry(st, name);
+
+    if (!e)
+        return -1;
+    if (e->seen == added || (e->seen == own && (e->found || js_tdz_find(st, fd, name, scope) != TDZ_NOT_FOUND)))
+        return 0;
+    if (e->seen != own)
+        e->seen = added;
+    return js_tdz_add_name(st->ctx, fd, name, scope, put);
+}
+
+/* How js_tdz_walk goes over an instruction: its size, and above it what there is to do. */
+enum { TDZ_SIZE = 31, TDZ_POSITION = 1 << 5, TDZ_ACCESS = 2 << 5, TDZ_NUMBER = 3 << 5, TDZ_ATOM_NUMBER = 4 << 5, TDZ_OTHER = 5 << 5 };
+static const uint8_t js_tdz_steps[] = { /* in the order of opcode_info */
+#define FMT(f)
+#define DEF(id, size, n_pop, n_push, f) \
+    size | (OP_FMT_##f == OP_FMT_u32x2 ? TDZ_POSITION : /* OP_source_loc */ \
+            OP_##id >= OP_scope_get_var_undef && OP_##id <= OP_scope_put_var_init && OP_##id != OP_scope_make_ref ? TDZ_ACCESS : \
+            OP_FMT_##f == OP_FMT_atom_u32 ? TDZ_ATOM_NUMBER : \
+            OP_FMT_##f == OP_FMT_label || OP_FMT_##f == OP_FMT_u32 ? TDZ_NUMBER : \
+            OP_FMT_##f == OP_FMT_atom_label_u8 || OP_FMT_##f == OP_FMT_atom_label_u16 || OP_FMT_##f == OP_FMT_atom_label_u32 || \
+            OP_##id == OP_push_const || OP_##id == OP_fclosure || OP_##id == OP_tail_call || OP_##id == OP_tail_call_method || \
+            OP_##id == OP_return || OP_##id == OP_return_undef || OP_##id == OP_return_async || OP_##id == OP_throw || \
+            OP_##id == OP_throw_error || OP_##id == OP_ret ? TDZ_OTHER : 0),
+#include "quickjs-opcode.h"
+#undef DEF
+#undef FMT
+};
+
+/* The one walk over the code of a function. It lists what the function takes from around it: what it names itself, and then what its functions do,
+   unless it is a variable of its own. A name that is not looked up exactly is taken from around it too, which only keeps checks.
+   With `events` it notes the places of what js_tdz_pass looks at, and with `pack` it makes what js_late_pack does. Returns the number of events. */
+static inline __attribute__((always_inline)) int js_tdz_walk(JSTDZState *st, JSFunctionDef *fd, const bool pack, bool events)
+{
+    const uint8_t *buf = fd->byte_code.buf;
+    uint32_t own = st->own, added = ++st->mark;
+    int pos = 0, len = fd->byte_code.size, op, step, n_events = 0, none, *ev = events ? st->events : &none, i;
+    bool dead = false, listed = !fd->has_with_var && fd->global_var_count == 0 && !fd->module;
+    struct list_head *el;
+#if QJS_REGVM
+    uint32_t line = 0, col = 0;
+    uint8_t *p = st->packed;
+    int start = 0;
+    /* the instructions since the last one that got shorter, with the opcode of this one */
+#define TDZ_COPY() do { \
+        int n_ = pos + 1 - start; \
+        if (n_ <= 16 && start + 16 <= len) \
+            memcpy(p, buf + start, 16); \
+        else \
+            memcpy(p, buf + start, n_); \
+        p += n_; \
+        start = pos + (step & TDZ_SIZE); \
+    } while (0)
+#else
+#define TDZ_COPY() (void)0
+#endif
+
+    for (;; pos += step & TDZ_SIZE) {
+        while ((step = js_tdz_steps[buf[pos]]) <= TDZ_SIZE)
+            pos += step;
+        op = buf[pos];
+        switch (step & ~TDZ_SIZE) {
+        case TDZ_POSITION:
+            if (pos == len)
+                goto end;
+#if QJS_REGVM
+            if (pack) {
+                uint32_t l = get_u32(buf + pos + 1), c = get_u32(buf + pos + 5);
+
+                TDZ_COPY();
+                p = js_late_put(p, (uint64_t)js_late_zigzag(c - col) << 1 | (l != line));
+                if (l != line)
+                    p = js_late_put(p, js_late_zigzag(l - line));
+                line = l;
+                col = c;
+            }
+#endif
             continue;
-        }
-        switch (op) {
-        /* resolve_variables drops what follows, up to a label that is used, and with it the names there. A label can be used from such code
-           only: the list has no names of a function where that would have to be found out. */
-        case OP_goto: case OP_tail_call: case OP_tail_call_method: case OP_return: case OP_return_undef: case OP_throw: case OP_throw_error:
-        case OP_ret:
-            listed &= !(dead && op == OP_goto);
-            dead = true;
-            break;
-        case OP_label:
-            dead = dead && fd->label_slots[get_u32(buf + pos + 1)].ref_count == 0;
-            break;
-        case OP_gosub: case OP_if_false: case OP_if_true: case OP_catch:
+        case TDZ_ACCESS: {
+            JSAtom name = get_u32(buf + pos + 1);
+            int scope = get_u32(buf + pos + 5);
+
+#if QJS_REGVM
+            if (pack) {
+                TDZ_COPY();
+                memcpy(p, buf + pos + 1, 4);
+                p = js_late_put(p + 4, scope);
+            }
+#endif
+            if (js_tdz_list(st, fd, own, added, name, scope, op == OP_scope_put_var))
+                return -1;
             listed &= !dead;
             break;
-        case OP_scope_get_private_field: case OP_scope_get_private_field2: case OP_scope_put_private_field: case OP_scope_in_private_field:
-        case OP_dispose_scope:
+        }
+        case TDZ_ATOM_NUMBER: /* a private field */
             listed = false;
-            break;
-        default:
+#if QJS_REGVM
+            if (pack) {
+                TDZ_COPY();
+                memcpy(p, buf + pos + 1, 4);
+                p = js_late_put(p + 4, get_u32(buf + pos + 5));
+            }
+#endif
+            continue;
+        case TDZ_NUMBER: {
+            uint32_t v = get_u32(buf + pos + 1);
+
+#if QJS_REGVM
+            if (pack) {
+                TDZ_COPY();
+                p = js_late_put(p, v);
+            }
+#endif
+            switch (op) {
+            /* resolve_variables drops what follows a jump, up to a label that is used, and with it the names there. A label can be used from such code
+               only: the list has no names of a function where that would have to be found out. */
+            case OP_goto:
+                listed &= !dead;
+                dead = true;
+                break;
+            case OP_label:
+                dead = dead && fd->label_slots[v].ref_count == 0;
+                break;
+            case OP_gosub: case OP_if_false: case OP_if_true: case OP_catch:
+                listed &= !dead;
+                break;
+            case OP_dispose_scope:
+                listed = false;
+                continue;
+            case OP_enter_scope:
+                break;
+            default:
+                if (opcode_info[op].fmt != OP_FMT_label)
+                    continue;
+                break;
+            }
             break;
         }
+        default:
+            switch (op) {
+            case OP_scope_make_ref:
+                if (js_tdz_list(st, fd, own, added, get_u32(buf + pos + 1), get_u32(buf + pos + 9), true))
+                    return -1;
+                listed &= !dead;
+                break;
+            case OP_tail_call: case OP_tail_call_method: case OP_return: case OP_return_undef: case OP_throw: case OP_throw_error: case OP_ret:
+                dead = true;
+                break;
+            default:
+                break;
+            }
+            break;
+        }
+        ev[n_events] = pos;
+        n_events += events;
     }
+ end:
+#if QJS_REGVM
+    if (pack) {
+        memcpy(p, buf + start, len - start);
+        st->packed_end = p + len - start;
+    }
+#endif
+#undef TDZ_COPY
     fd->tdz_own_count = listed ? fd->tdz_name_count : -1;
     list_for_each(el, &fd->child_list) {
         JSFunctionDef *c = list_entry(el, JSFunctionDef, link);
+
         for (i = 0; i < c->tdz_name_count; i++)
-            TDZ_NAME(c->tdz_names[i].name, c->parent_scope_level, false);
+            if (js_tdz_list(st, fd, own, added, c->tdz_names[i].name, c->parent_scope_level, false))
+                return -1;
     }
-#undef TDZ_NAME
-    return 0;
+    return n_events;
 }
 
 static bool js_tdz_meet(uint32_t *dst, const uint32_t *src, int n)
@@ -100015,19 +100333,20 @@ static bool js_tdz_meet(uint32_t *dst, const uint32_t *src, int n)
     return changed;
 }
 
-/* One pass over the code, which notes the accesses. `lin` has what is initialized at each label on every path seen. Whether a branch back took
+/* One pass over the code, or what js_tdz_walk found in it, which notes the accesses. `lin` has what is initialized at each label on every path seen. Whether a branch back took
    something from a label that the pass was at before (`seen` has the last pass that was): then the accesses behind it are to be noted again,
    with less initialized, so those noted already stay. An exception leaves initialized what was when the `catch` was set up: the handler sees
    no variable of a scope inside. */
-static bool js_tdz_pass(JSTDZFunc *f, uint32_t *lin, int nwords, uint8_t *seen, int pass)
+static bool js_tdz_pass(JSTDZFunc *f, uint32_t *lin, int nwords, uint8_t *seen, int pass, int n_events)
 {
     JSFunctionDef *fd = f->fd;
     const uint8_t *buf = fd->byte_code.buf;
     bool changed = false, reach = true;
-    int pos, op, i, label;
+    int k, pos, op, i, label;
 
     memset(f->init, 0, sizeof(f->init[0]) * nwords);
-    for (pos = 0; pos < fd->byte_code.size; pos += opcode_info[op].size) {
+    for (k = 0; k < n_events; k++) {
+        pos = f->st->events[k];
         op = buf[pos];
         if (op == OP_label) {
             uint32_t *l;
@@ -100045,15 +100364,15 @@ static bool js_tdz_pass(JSTDZFunc *f, uint32_t *lin, int nwords, uint8_t *seen, 
         if (op == OP_enter_scope) {
             int scope = get_u32(buf + pos + 1);
             for (i = fd->scopes[scope].first; i >= 0 && fd->vars[i].scope_level == scope; i = fd->vars[i].scope_next) {
-                if (f->bit[i] >= 0)
-                    f->init[f->bit[i] >> 5] &= ~(1u << (f->bit[i] & 31));
+                if (f->st->bit[i] >= 0)
+                    f->init[f->st->bit[i] >> 5] &= ~(1u << (f->st->bit[i] & 31));
             }
         } else if (js_tdz_is_access(op)) {
             int scope = get_u32(buf + pos + (op == OP_scope_make_ref ? 9 : 5));
             if (op == OP_scope_put_var_init) {
                 i = js_tdz_find_matters(f->st, fd, get_u32(buf + pos + 1), scope);
-                if (i >= 0 && f->bit[i] >= 0)
-                    f->init[f->bit[i] >> 5] |= 1u << (f->bit[i] & 31);
+                if (i >= 0 && f->st->bit[i] >= 0)
+                    f->init[f->st->bit[i] >> 5] |= 1u << (f->st->bit[i] & 31);
             } else {
                 f->event++;
                 js_tdz_use(f, js_tdz_find_matters(f->st, fd, get_u32(buf + pos + 1), scope));
@@ -100088,48 +100407,51 @@ static bool js_tdz_pass(JSTDZFunc *f, uint32_t *lin, int nwords, uint8_t *seen, 
     return changed;
 }
 
-static int js_tdz_prove_one(JSTDZState *st, JSFunctionDef *fd)
+/* Numbers the variables that the proof is about. Returns how many there are. */
+static int js_tdz_candidates(JSTDZState *st, JSFunctionDef *fd)
 {
-    JSContext *ctx = st->ctx;
-    JSTDZFunc f = { .st = st, .fd = fd };
-    struct list_head *el;
-    uint32_t *lin = NULL;
-    uint8_t *seen = NULL;
-    int i, nbits = 0, nwords, pass, ret = -1;
+    int i, nbits = 0;
 
-    if (fd->var_count == 0)
-        return 0;
-    f.bit = js_malloc(ctx, sizeof(f.bit[0]) * fd->var_count);
-    if (!f.bit)
-        return -1;
     for (i = 0; i < fd->var_count; i++) {
         JSVarDef *vd = &fd->vars[i];
         bool candidate = vd->is_lexical && vd->scope_level > 0 && vd->var_kind == JS_VAR_NORMAL && vd->func_pool_idx < 0 &&
             vd->var_name != JS_ATOM_this && vd->var_name != JS_ATOM_arguments && !fd->scopes[vd->scope_level].has_using;
-        f.bit[i] = candidate ? nbits++ : -1;
+
+        st->bit[i] = candidate ? nbits++ : -1;
         if (candidate || js_tdz_is_function(vd))
             js_tdz_lookup(st, vd->var_name)->matters = true;
     }
-    nwords = (nbits + 31) / 32;
-    ret = 0;
-    if (nbits == 0 || (size_t)nwords * (fd->label_count + 1) > 1024 * 1024)
-        goto done;
-    ret = -1;
-    f.child = js_mallocz(ctx, sizeof(f.child[0]) * (fd->cpool_count + 1));
-    f.run = js_mallocz(ctx, sizeof(f.run[0]) * (fd->cpool_count + 1));
-    f.init = js_mallocz(ctx, sizeof(f.init[0]) * nwords * 2);
-    lin = js_malloc(ctx, sizeof(lin[0]) * nwords * (fd->label_count + 1));
-    seen = js_mallocz(ctx, fd->label_count + 1);
-    if (!f.child || !f.run || !f.init || !lin || !seen)
-        goto done;
+    if ((size_t)((nbits + 31) / 32) * (fd->label_count + 1) > 1024 * 1024)
+        return 0;
+    return nbits;
+}
+
+static int js_tdz_prove_one(JSTDZState *st, JSFunctionDef *fd, int nbits, int n_events)
+{
+    JSTDZFunc f = { .st = st, .fd = fd };
+    struct list_head *el;
+    int i, pass, nwords = (nbits + 31) / 32, nconst = fd->cpool_count + 1, nlabel = fd->label_count + 1;
+    size_t lin_size = sizeof(uint32_t) * nwords * nlabel, zero_size = (sizeof(f.child[0]) + sizeof(f.run[0])) * nconst + sizeof(f.init[0]) * nwords * 2 + nlabel;
+    uint32_t *lin;
+    uint8_t *seen;
+
+    /* in the order of their alignment: child, run, init, bad, lin, seen */
+    if (js_tdz_room(st->ctx, &st->work, &st->work_size, lin_size + zero_size))
+        return -1;
+    f.child = st->work;
+    f.run = (uint32_t *)(f.child + nconst);
+    f.init = f.run + nconst;
     f.bad = f.init + nwords;
-    memset(lin, 0xff, sizeof(lin[0]) * nwords * (fd->label_count + 1));
+    lin = f.bad + nwords;
+    seen = (uint8_t *)lin + lin_size;
+    memset(st->work, 0, (uint8_t *)lin - (uint8_t *)st->work);
+    memset(lin, 0xff, lin_size);
+    memset(seen, 0, nlabel);
     list_for_each(el, &fd->child_list) {
         JSFunctionDef *c = list_entry(el, JSFunctionDef, link);
         if (c->parent_cpool_idx >= 0 && c->parent_cpool_idx < fd->cpool_count)
             f.child[c->parent_cpool_idx] = c;
     }
-    ret = 0;
     /* functions that are visible without their name: through `arguments`, or as globals */
     f.event++;
     for (i = 0; i < fd->arg_count; i++) {
@@ -100140,25 +100462,115 @@ static int js_tdz_prove_one(JSTDZState *st, JSFunctionDef *fd)
         if (fd->global_vars[i].cpool_idx >= 0)
             js_tdz_runnable(&f, fd->global_vars[i].cpool_idx);
     }
-    for (pass = 1; js_tdz_pass(&f, lin, nwords, seen, pass); pass++) {
+    for (pass = 1; js_tdz_pass(&f, lin, nwords, seen, pass, n_events); pass++) {
         if (pass == 64)
-            goto done;
+            return 0;
     }
     for (i = 0; i < fd->var_count; i++) {
-        int b = f.bit[i];
+        int b = st->bit[i];
         if (b >= 0 && !(f.bad[b >> 5] & (1u << (b & 31)))) {
             fd->vars[i].no_tdz = 1;
             fd->vars[i].is_lexical = 0;
         }
     }
- done:
-    js_free(ctx, seen);
-    js_free(ctx, lin);
-    js_free(ctx, f.init);
-    js_free(ctx, f.run);
-    js_free(ctx, f.child);
-    js_free(ctx, f.bit);
-    return ret;
+    return 0;
+}
+
+/* Gives the code buffer of a function that was packed to a new one. */
+static void js_tdz_take_buffer(JSTDZState *st, DynBuf *code)
+{
+    code->buf = st->spare.buf;
+    code->allocated_size = st->spare.allocated_size;
+    st->spare.buf = NULL;
+    st->spare.allocated_size = 0;
+}
+
+#if QJS_REGVM
+/* Whether the names of the function can wait for its first call, as far as the function itself tells (js_names_can_wait). With these sizes
+   js_late_may_fail and js_late_is_large are false of the resolved program: it can be longer than this one by what makes the functions and marks the
+   variables of the scopes only. */
+static bool js_names_can_wait_here(const JSFunctionDef *fd, int len)
+{
+    return fd->lower_late && fd->parent && !fd->has_eval_call && !fd->is_eval && fd->var_object_idx < 0 &&
+        fd->arg_var_object_idx < 0 && fd->arg_count + fd->var_count <= JS_LATE_MAX_VALUES / 2 && fd->cpool_count <= JS_LATE_MAX_VALUES &&
+        fd->objlit_count <= UINT16_MAX && len + 8 * (fd->arg_count + fd->var_count) <= JS_LATE_MAX_PUSHES / 2;
+}
+
+/* The function keeps the packed program that the walk made, and its buffer is for the next one. */
+static int js_tdz_keep_packed(JSTDZState *st, JSFunctionDef *fd)
+{
+    DynBuf *code = &fd->byte_code;
+    int packed_len = st->packed_end - st->packed;
+
+    fd->late_code = js_malloc(st->ctx, max_int(packed_len, 1));
+    if (!fd->late_code)
+        return -1;
+    memcpy(fd->late_code, st->packed, packed_len);
+    fd->late_packed_len = packed_len;
+    fd->late_len = code->size;
+    if (code->allocated_size > st->spare.allocated_size) {
+        js_free(st->ctx, st->spare.buf);
+        st->spare.buf = code->buf;
+        st->spare.allocated_size = code->allocated_size;
+    } else {
+        js_free(st->ctx, code->buf);
+    }
+    code->buf = NULL;
+    code->size = code->allocated_size = 0;
+    return 0;
+}
+
+/* The program is needed after all. */
+static int js_late_unpack_code(JSContext *ctx, JSFunctionDef *fd)
+{
+    DynBuf *code = &fd->byte_code;
+
+    code->buf = js_malloc(ctx, max_int(fd->late_len, 1));
+    if (!code->buf)
+        return -1;
+    js_late_unpack(code->buf, fd->late_len, fd->late_code);
+    code->size = code->allocated_size = fd->late_len;
+    js_free(ctx, fd->late_code);
+    fd->late_code = NULL;
+    return 0;
+}
+#endif
+
+/* The walk and the proof for one function; those in it are done. */
+static int js_tdz_function(JSTDZState *st, JSFunctionDef *fd)
+{
+    DynBuf *code = &fd->byte_code;
+    int nbits, n_events, len = code->size;
+
+    if (js_tdz_index(st, fd))
+        return -1;
+    nbits = js_tdz_candidates(st, fd);
+    /* the end that js_tdz_walk stops at */
+    if (dbuf_putc(code, OP_source_loc)) {
+        js_throw_code_failed(st->ctx);
+        return -1;
+    }
+    code->size = len;
+    if (nbits > 0 && js_tdz_room(st->ctx, &st->events, &st->event_size, sizeof(st->events[0]) * (len + 1)))
+        return -1;
+#if QJS_REGVM
+    if (st->pack && js_names_can_wait_here(fd, len)) {
+        if (js_tdz_room(st->ctx, &st->packed, &st->packed_size, JS_LATE_PACK_BOUND(len)))
+            return -1;
+        n_events = js_tdz_walk(st, fd, true, nbits > 0);
+    } else
+#endif
+    {
+        st->packed_end = NULL;
+        n_events = js_tdz_walk(st, fd, false, nbits > 0);
+    }
+    if (n_events < 0 || (nbits > 0 && js_tdz_prove_one(st, fd, nbits, n_events)))
+        return -1;
+#if QJS_REGVM
+    if (st->packed_end && fd->tdz_own_count >= 0)
+        return js_tdz_keep_packed(st, fd);
+#endif
+    return 0;
 }
 
 /* Does the function and those in it that are not done yet: the one that initializes the fields of a class ends with the class. Returns 1 if the
@@ -100187,7 +100599,7 @@ static int js_tdz_prove_tree(JSTDZState *st, JSFunctionDef *fd)
     if (ret)
         return 1;
     js_link_scopes(fd);
-    if (js_tdz_free_names(st, fd) || js_tdz_prove_one(st, fd))
+    if (js_tdz_function(st, fd))
         return -1;
     list_for_each(el, &fd->child_list) {
         JSFunctionDef *c = list_entry(el, JSFunctionDef, link);
@@ -100233,6 +100645,10 @@ static void js_tdz_free(JSTDZState *st)
         js_free(st->ctx, st->entries);
     js_free(st->ctx, st->next);
     js_free(st->ctx, st->scope_end);
+    js_free(st->ctx, st->events);
+    js_free(st->ctx, st->packed);
+    js_free(st->ctx, st->work);
+    js_free(st->ctx, st->spare.buf);
     js_tdz_init(st->ctx, st);
 }
 
@@ -100549,12 +100965,6 @@ typedef struct JSLateLargeLabel {
     int pos; /* LabelSlot.pos2 */
 } JSLateLargeLabel;
 
-/* A lowering can fail for the size of the function: a frame has at most 65535 registers. Within these limits, on the values that the program pushes
-   (each has a register at most) and on the variables and the constants, none does, and nothing is lowered before the first call. A larger function
-   gets its baseline program when the source is compiled, which reports such an error. */
-#define JS_LATE_MAX_PUSHES 32768
-#define JS_LATE_MAX_VALUES 4096
-
 /* C stack the lowering may need. */
 #define JS_LATE_STACK (16 * 1024)
 
@@ -100663,126 +101073,6 @@ static size_t js_late_size(const JSFunctionBytecode *b)
         (b->late_names ? sizeof(JSLateNames) + js_late_get_names(b->late)->scope_count * sizeof(js_late_get_names(b->late)->scopes[0]) : 0);
 }
 
-static uint8_t *js_late_put(uint8_t *p, uint64_t v)
-{
-    for (; v >= 128; v >>= 7)
-        *p++ = v | 128;
-    *p++ = v;
-    return p;
-}
-
-static const uint8_t *js_late_get(const uint8_t *p, uint64_t *pv)
-{
-    uint64_t v = 0;
-    int shift = 0;
-
-    for (; *p & 128; shift += 7)
-        v |= (uint64_t)(*p++ & 127) << shift;
-    *pv = v | (uint64_t)*p++ << shift;
-    return p;
-}
-
-static inline uint32_t js_late_zigzag(uint32_t d)
-{
-    return d << 1 ^ -(d >> 31);
-}
-
-static inline uint32_t js_late_unzigzag(uint32_t v)
-{
-    return v >> 1 ^ -(v & 1);
-}
-
-/* A packed program is at most this long, and js_late_pack writes this far. */
-#define JS_LATE_PACK_BOUND(len) ((len) + (len) / 4 + 32)
-
-/* How js_late_pack goes over an instruction: its size, and what of it gets shorter. */
-enum { JS_LATE_NUMBER = 0x40, JS_LATE_ATOM_NUMBER = 0x80, JS_LATE_POSITION = 0xc0 };
-static const uint8_t js_late_steps[] = { /* in the order of opcode_info */
-#define FMT(f)
-#define DEF(id, size, n_pop, n_push, f) \
-    size | (OP_FMT_##f == OP_FMT_u32x2 ? JS_LATE_POSITION : /* OP_source_loc */ \
-            OP_FMT_##f == OP_FMT_label || OP_FMT_##f == OP_FMT_u32 ? JS_LATE_NUMBER : \
-            OP_FMT_##f == OP_FMT_atom_u32 ? JS_LATE_ATOM_NUMBER : 0),
-#include "quickjs-opcode.h"
-#undef DEF
-#undef FMT
-};
-
-/* The program with its source positions as differences, the column first with a bit for a change of line, and its labels as short numbers.
-   Every other instruction is as it was. Behind the program, at code[len], is an OP_source_loc that ends the search for the next one that gets
-   shorter. Returns the end. */
-static uint8_t *js_late_pack(uint8_t *p, const uint8_t *code, int len)
-{
-    uint32_t line = 0, col = 0, l, c;
-    int pos = 0, start = 0, n, step;
-
-    for (;;) {
-        /* the instructions up to the next one that gets shorter, with its opcode */
-        while ((step = js_late_steps[code[pos]]) < JS_LATE_NUMBER)
-            pos += step;
-        if (pos == len) {
-            memcpy(p, code + start, len - start);
-            return p + len - start;
-        }
-        n = pos + 1 - start;
-        if (n <= 16 && start + 16 <= len)
-            memcpy(p, code + start, 16);
-        else
-            memcpy(p, code + start, n);
-        p += n;
-        if (step >= JS_LATE_POSITION) {
-            l = get_u32(code + pos + 1);
-            c = get_u32(code + pos + 5);
-            p = js_late_put(p, (uint64_t)js_late_zigzag(c - col) << 1 | (l != line));
-            if (l != line)
-                p = js_late_put(p, js_late_zigzag(l - line));
-            line = l;
-            col = c;
-        } else if (step >= JS_LATE_ATOM_NUMBER) {
-            memcpy(p, code + pos + 1, 4);
-            p = js_late_put(p + 4, get_u32(code + pos + 5));
-        } else {
-            p = js_late_put(p, get_u32(code + pos + 1));
-        }
-        pos += step & (JS_LATE_NUMBER - 1);
-        start = pos;
-    }
-}
-
-static void js_late_unpack(uint8_t *code, int len, const uint8_t *p)
-{
-    uint32_t line = 0, col = 0;
-    uint64_t v;
-    int pos, size;
-
-    for (pos = 0; pos < len; pos += size) {
-        const JSOpCode *oi = &opcode_info[*p];
-
-        size = oi->size;
-        code[pos] = *p++;
-        if (code[pos] == OP_source_loc) {
-            p = js_late_get(p, &v);
-            col += js_late_unzigzag(v >> 1);
-            if (v & 1) {
-                p = js_late_get(p, &v);
-                line += js_late_unzigzag(v);
-            }
-            put_u32(code + pos + 1, line);
-            put_u32(code + pos + 5, col);
-        } else if (oi->fmt == OP_FMT_label || oi->fmt == OP_FMT_u32) {
-            p = js_late_get(p, &v);
-            put_u32(code + pos + 1, v);
-        } else if (oi->fmt == OP_FMT_atom_u32) {
-            memcpy(code + pos + 1, p, 4);
-            p = js_late_get(p + 4, &v);
-            put_u32(code + pos + 5, v);
-        } else {
-            memcpy(code + pos + 1, p, size - 1);
-            p += size - 1;
-        }
-    }
-}
-
 /* Whether the first call of the function runs a baseline program: one that cannot be suspended. Without a branch back a call runs each
    instruction once at most. With one the call can go on in an optimized program (js_loop_head): nothing else may refer to its frame then, so
    no variable is captured and there is no arguments object. *phas_loop tells which it is. A function that names itself is likely to be on the
@@ -100841,7 +101131,7 @@ static bool js_late_baseline_first(const JSFunctionDef *fd, bool *phas_loop)
 /* Moves what js_lower_late_function needs from the definition to the function; with `names`, what js_late_resolve needs. */
 static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode *b, bool names)
 {
-    int len = fd->byte_code.size, i, n = 0, packed_len;
+    int len = fd->late_code ? fd->late_len : fd->byte_code.size, i, n = 0, packed_len;
     bool has_loop, large = js_late_is_large(fd);
     JSLateBody *l;
     uint16_t *specials;
@@ -100850,15 +101140,20 @@ static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, 
 
     for (i = 0; i < 9; i++)
         n += *js_late_special(fd, i) >= 0;
-    if (dbuf_putc(&fd->byte_code, OP_source_loc)) {
-        JS_ThrowOutOfMemory(ctx);
-        return -1;
+    if (fd->late_code) {
+        packed = fd->late_code;
+        packed_len = fd->late_packed_len;
+    } else {
+        if (dbuf_putc(&fd->byte_code, OP_source_loc)) {
+            JS_ThrowOutOfMemory(ctx);
+            return -1;
+        }
+        fd->byte_code.size = len;
+        packed = JS_LATE_PACK_BOUND(len) <= sizeof(small) ? small : js_malloc(ctx, JS_LATE_PACK_BOUND(len));
+        if (!packed)
+            return -1;
+        packed_len = js_late_pack(packed, fd->byte_code.buf, len) - packed;
     }
-    fd->byte_code.size = len;
-    packed = JS_LATE_PACK_BOUND(len) <= sizeof(small) ? small : js_malloc(ctx, JS_LATE_PACK_BOUND(len));
-    if (!packed)
-        return -1;
-    packed_len = js_late_pack(packed, fd->byte_code.buf, len) - packed;
     size = sizeof(*l) + packed_len;
     if (large)
         size += sizeof(JSLateSizes) + ((n + 1) & ~1) * sizeof(l->data[0]) + fd->label_count * sizeof(JSLateLargeLabel);
@@ -100868,7 +101163,7 @@ static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, 
         size += 1 + sizeof(JSLateNames) + fd->scope_count * sizeof(((JSLateNames *)0)->scopes[0]);
     l = js_malloc(ctx, size);
     if (!l) {
-        if (packed != small)
+        if (packed != small && packed != fd->late_code)
             js_free(ctx, packed);
         return -1;
     }
@@ -100907,6 +101202,7 @@ static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, 
     memcpy(js_late_code(l), packed, packed_len);
     if (packed != small)
         js_free(ctx, packed);
+    fd->late_code = NULL;
     if (names) {
         JSLateNames *nm = js_late_get_names(l);
 
@@ -100937,39 +101233,10 @@ static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, 
 
 static void js_free_late_body(JSRuntime *rt, JSLateBody *l)
 {
-    const uint8_t *p = js_late_code(l), *end = p + l->packed_len;
-    uint64_t v;
     int i, k;
 
-    /* an empty one: its lowering failed */
-    while (p < end) {
-        const JSOpCode *oi = &opcode_info[*p];
-
-        if (*p == OP_source_loc) {
-            p = js_late_get(p + 1, &v);
-            if (v & 1)
-                p = js_late_get(p, &v);
-        } else if (oi->fmt == OP_FMT_label || oi->fmt == OP_FMT_u32) {
-            p = js_late_get(p + 1, &v);
-        } else if (oi->fmt == OP_FMT_atom_u32) {
-            JS_FreeAtomRT(rt, get_u32(p + 1));
-            p = js_late_get(p + 5, &v);
-        } else {
-            switch (oi->fmt) {
-            case OP_FMT_atom:
-            case OP_FMT_atom_u8:
-            case OP_FMT_atom_u16:
-            case OP_FMT_atom_label_u8:
-            case OP_FMT_atom_label_u16:
-            case OP_FMT_atom_label_u32:
-                JS_FreeAtomRT(rt, get_u32(p + 1));
-                break;
-            default:
-                break;
-            }
-            p += oi->size;
-        }
-    }
+    /* an empty program: its lowering failed */
+    js_late_free_atoms(rt, js_late_code(l), js_late_code(l) + l->packed_len);
     for (i = 0; i < l->objlit_count; i++) {
         JSObjLitSite *site = &l->objlit_sites[i];
         if (site->atoms) {
@@ -100990,13 +101257,7 @@ static bool js_names_can_wait(const JSFunctionDef *fd)
 {
     const JSFunctionDef *f;
 
-    if (!fd->lower_late || !fd->parent || fd->tdz_own_count < 0 || fd->has_eval_call || fd->is_eval || fd->var_object_idx >= 0 ||
-        fd->arg_var_object_idx >= 0)
-        return false;
-    /* js_late_may_fail and js_late_is_large are false of the resolved program: it can be longer than this one by what makes the functions and
-       marks the variables of the scopes only */
-    if (fd->arg_count + fd->var_count > JS_LATE_MAX_VALUES / 2 || fd->cpool_count > JS_LATE_MAX_VALUES || fd->objlit_count > UINT16_MAX ||
-        fd->byte_code.size + 8 * (fd->arg_count + fd->var_count) > JS_LATE_MAX_PUSHES / 2)
+    if (fd->tdz_own_count < 0 || !js_names_can_wait_here(fd, fd->late_code ? fd->late_len : fd->byte_code.size))
         return false;
     for (f = fd->parent; f; f = f->parent) {
         if (f->has_eval_call || f->has_with_var || f->var_object_idx >= 0 || f->arg_var_object_idx >= 0 ||
@@ -102069,6 +102330,8 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
             goto fail;
         names_wait = r;
     }
+    if (!names_wait && fd->late_code && js_late_unpack_code(ctx, fd))
+        goto fail;
     if (!names_wait)
 #endif
     if (resolve_variables(ctx, fd))
@@ -102758,6 +103021,8 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         fd = js_new_function_def(ctx, lift_parent, false, is_expr, s->filename,
                                  function_line_num, function_col_num);
         if (fd) {
+            if (s->tdz)
+                js_tdz_take_buffer(s->tdz, &fd->byte_code);
             fd->lift_ord = ord;
             if (lift_fi >= 0)
                 fd->is_strict_mode = lift_q->is_strict_mode;
@@ -103598,6 +103863,12 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     }
     if (lift_phase == 0 && !(flags & (JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_AOT_INPUT)) && js_tdz_wanted(fd))
         s->tdz = &tdz;
+#if QJS_REGVM
+    tdz.pack = s->tdz != NULL;
+#ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_PASS1
+    tdz.pack &= !check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_PASS1);
+#endif
+#endif
     fd->module = m;
     if (m != NULL || (flags & JS_EVAL_FLAG_ASYNC)) {
         fd->in_function_body = true;
