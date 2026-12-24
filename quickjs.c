@@ -133409,6 +133409,41 @@ static bool js_typed_array_set_ints(JSObject *p, uint8_t *d, JSObject *src_p, co
     return false;
 }
 
+/* Stores the elements of the fast array `obj`, `len` numbers, from `offset` on: false, with nothing stored, when the array is not that
+   or the class needs more than a cast. No JS code runs. */
+static bool js_typed_array_set_numbers(JSContext *ctx, JSObject *p, int64_t offset, JSValue obj, int64_t len)
+{
+    JSValue *a;
+    uint32_t i, n, other = 0, fl = 0;
+
+    if ((p->class_id != JS_CLASS_FLOAT64_ARRAY && p->class_id != JS_CLASS_FLOAT32_ARRAY &&
+         !(p->class_id >= JS_CLASS_INT8_ARRAY && p->class_id <= JS_CLASS_UINT32_ARRAY)) ||
+        !js_get_fast_array(ctx, obj, &a, &n) || n != len || typed_array_is_immutable(p) || typed_array_is_oob(p) ||
+        offset < 0 || offset + len > p->u.array.count)
+        return false;
+    for (i = 0; i < n; i++) {
+        int tag = js_tag_at(&a[i]);
+        fl |= tag != JS_TAG_INT;
+        other |= tag != JS_TAG_INT && !JS_TAG_IS_FLOAT64(tag);
+    }
+    if (other || (fl && p->class_id != JS_CLASS_FLOAT64_ARRAY && p->class_id != JS_CLASS_FLOAT32_ARRAY))
+        return false;
+#define TA_FROM_VALUES(D, f, e) do { D *restrict d_ = p->u.array.u.f + offset; for (i = 0; i < n; i++) d_[i] = (e); } while (0)
+#define TA_NUM(v) (js_tag_at(v) == JS_TAG_INT ? js_int_at(v) : js_f64_at(v))
+    switch (p->class_id) {
+    case JS_CLASS_FLOAT64_ARRAY: TA_FROM_VALUES(double, double_ptr, TA_NUM(&a[i])); break;
+    case JS_CLASS_FLOAT32_ARRAY: TA_FROM_VALUES(float, float_ptr, TA_NUM(&a[i])); break;
+    case JS_CLASS_INT8_ARRAY:
+    case JS_CLASS_UINT8_ARRAY: TA_FROM_VALUES(uint8_t, uint8_ptr, js_int_at(&a[i])); break;
+    case JS_CLASS_INT16_ARRAY:
+    case JS_CLASS_UINT16_ARRAY: TA_FROM_VALUES(uint16_t, uint16_ptr, js_int_at(&a[i])); break;
+    default: TA_FROM_VALUES(uint32_t, uint32_ptr, js_int_at(&a[i])); break;
+    }
+#undef TA_NUM
+#undef TA_FROM_VALUES
+    return true;
+}
+
 static JSValue js_typed_array_set_internal(JSContext *ctx,
                                            JSValueConst dst,
                                            JSValueConst src,
@@ -133476,6 +133511,8 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
             JS_ThrowRangeError(ctx, "invalid array length");
             goto fail;
         }
+        if (js_typed_array_set_numbers(ctx, p, offset, src_obj, src_len))
+            goto done;
     }
     for(i = 0; i < src_len; i++) {
         val = JS_GetPropertyUint32(ctx, src_obj, i);
@@ -135146,6 +135183,8 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
     if (typed_array_init(ctx, ret, buffer, 0, len, /*track_rab*/false))
         goto fail;
 
+    if (js_typed_array_set_numbers(ctx, JS_VALUE_GET_OBJ(ret), 0, arr, len))
+        goto stored;
     for(i = 0; i < len; i++) {
         val = JS_GetPropertyUint32(ctx, arr, i);
         if (JS_IsException(val))
@@ -135153,6 +135192,7 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
         if (JS_SetPropertyUint32(ctx, ret, i, val) < 0)
             goto fail;
     }
+ stored:
     JS_FreeValue(ctx, arr);
     return ret;
  fail:
