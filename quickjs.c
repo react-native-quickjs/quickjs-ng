@@ -60242,7 +60242,7 @@ static void close_scopes(JSParseState *s, int scope, int scope_stop)
     }
 }
 
-/* return the variable index or -1 if error */
+/* return the variable index or -1 if error: not all callers look, so the code of the function is not used then */
 static int add_var_at(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope_level)
 {
     JSVarDef *vd;
@@ -60252,11 +60252,11 @@ static int add_var_at(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope_
         // XXX: add_var() should take JSParseState *s and use js_parse_error
         JS_ThrowSyntaxError(ctx, "too many variables declared (only %d allowed)",
                             JS_MAX_LOCAL_VARS - 1);
-        return -1;
+        goto fail;
     }
     if (js_resize_array(ctx, (void **)&fd->vars, sizeof(fd->vars[0]),
                         &fd->var_size, fd->var_count + 1))
-        return -1;
+        goto fail;
     vd = &fd->vars[fd->var_count++];
     memset(vd, 0, sizeof(*vd));
     vd->var_name = JS_DupAtom(ctx, name);
@@ -60265,8 +60265,11 @@ static int add_var_at(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope_
     if (name == JS_ATOM__with_)
         fd->has_with_var = true;
     if (update_var_htab(ctx, fd))
-        return -1;
+        goto fail;
     return fd->var_count - 1;
+ fail:
+    dbuf_set_error(&fd->byte_code);
+    return -1;
 }
 
 static int add_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
@@ -70752,13 +70755,13 @@ static int add_closure_var(JSContext *ctx, JSFunctionDef *s,
         // XXX: add_closure_var() should take JSParseState *s and use js_parse_error
         JS_ThrowSyntaxError(ctx, "too many closure variables used (only %d allowed)",
                             JS_MAX_LOCAL_VARS - 1);
-        return -1;
+        goto fail;
     }
 
     if (js_resize_array(ctx, (void **)&s->closure_var,
                         sizeof(s->closure_var[0]),
                         &s->closure_var_size, s->closure_var_count + 1))
-        return -1;
+        goto fail;
     cv = &s->closure_var[s->closure_var_count++];
     cv->closure_type = closure_type;
     cv->is_const = is_const;
@@ -70767,6 +70770,9 @@ static int add_closure_var(JSContext *ctx, JSFunctionDef *s,
     cv->var_idx = var_idx;
     cv->var_name = JS_DupAtom(ctx, var_name);
     return s->closure_var_count - 1;
+ fail:
+    dbuf_set_error(&s->byte_code); /* as in add_var_at */
+    return -1;
 }
 
 static int find_closure_var(JSContext *ctx, JSFunctionDef *s,
@@ -72980,10 +72986,13 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
     d3_ev = NULL;
 
     /* set the new byte code */
+    if (dbuf_error(&s->byte_code)) /* a variable could not be added */
+        dbuf_set_error(&bc_out);
     dbuf_free(&s->byte_code);
     s->byte_code = bc_out;
     if (dbuf_error(&s->byte_code)) {
-        JS_ThrowOutOfMemory(ctx);
+        if (!JS_HasException(ctx))
+            JS_ThrowOutOfMemory(ctx);
         return -1;
     }
     return 0;

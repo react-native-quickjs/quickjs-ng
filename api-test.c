@@ -3094,6 +3094,54 @@ static void parse_out_of_memory(void)
     assert(runs > 100);
 }
 
+/* `this` and the home object are variables that a function gets when its names are resolved. If the table cannot grow then, there is no program,
+   not one without them. */
+static void resolve_out_of_memory(void)
+{
+    static const JSMallocFunctions mf = { failing_calloc, failing_malloc, failing_free, failing_realloc, NULL };
+    char code[4096];
+    int k, len, vars;
+    bool failed;
+    long n;
+
+    for (vars = 0; vars < 100; vars++) {
+        len = snprintf(code, sizeof(code), "({ __proto__: { h: 2 }, k: 40, f() { var a");
+        for (k = 0; k < vars; k++)
+            len += snprintf(code + len, sizeof(code) - len, ", v%d", k);
+        len += snprintf(code + len, sizeof(code) - len, "; return this.k + super.h; } }).f()");
+        for (n = 1, failed = true; failed; n++) {
+            JSRuntime *rt = JS_NewRuntime2(&mf, NULL);
+            JSContext *ctx = JS_NewContext(rt);
+            JSValue v;
+
+            for (k = 0; k < 2; k++) { /* as in parse_out_of_memory */
+                v = JS_Eval(ctx, "[1, 2].map((x) => `${x}`)", 25, "<input>", 0);
+                assert(!JS_IsException(v));
+                JS_FreeValue(ctx, v);
+            }
+            alloc_count = 0;
+            alloc_fail_at = n;
+            v = JS_Eval(ctx, code, len, "<input>", 0);
+            failed = alloc_count >= n;
+            alloc_fail_at = 0;
+            if (JS_IsException(v)) {
+                JSValue e = JS_GetException(ctx);
+                const char *str = JS_ToCString(ctx, e);
+                assert(!str || !strstr(str, "TypeError"));
+                JS_FreeCString(ctx, str);
+                JS_FreeValue(ctx, e);
+            } else {
+                int32_t result;
+                assert(0 == JS_ToInt32(ctx, &result, v));
+                assert(result == 42);
+            }
+            JS_FreeValue(ctx, v);
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+        }
+    }
+}
+
 int main(void)
 {
     cfunctions();
@@ -3102,6 +3150,7 @@ int main(void)
     debugger_eval_in_frame();
 #endif
     parse_out_of_memory();
+    resolve_out_of_memory();
     async_call();
     async_call_stack_overflow();
     raw_context_global_var();
