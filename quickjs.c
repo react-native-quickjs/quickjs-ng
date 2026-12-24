@@ -133336,6 +133336,34 @@ static JSValue js_typed_array_get_toStringTag(JSContext *ctx,
     return JS_AtomToString(ctx, ctx->rt->class_array[p->class_id].class_name);
 }
 
+/* Stores `n` ints as floating point numbers. */
+#define TA_FROM_INTS(D, d, S, s, n) do { D *restrict d_ = (D *)(d); const S *restrict s_ = (const S *)(s); \
+        for (uint32_t i_ = 0; i_ < (n); i_++) d_[i_] = s_[i_]; } while (0)
+#define TA_FROM_INT_ARRAY(D, d, s, n, cls) \
+    switch (cls) { \
+    case JS_CLASS_INT8_ARRAY: TA_FROM_INTS(D, d, int8_t, s, n); return true; \
+    case JS_CLASS_UINT8C_ARRAY: \
+    case JS_CLASS_UINT8_ARRAY: TA_FROM_INTS(D, d, uint8_t, s, n); return true; \
+    case JS_CLASS_INT16_ARRAY: TA_FROM_INTS(D, d, int16_t, s, n); return true; \
+    case JS_CLASS_UINT16_ARRAY: TA_FROM_INTS(D, d, uint16_t, s, n); return true; \
+    case JS_CLASS_INT32_ARRAY: TA_FROM_INTS(D, d, int32_t, s, n); return true; \
+    case JS_CLASS_UINT32_ARRAY: TA_FROM_INTS(D, d, uint32_t, s, n); return true; \
+    default: return false; \
+    }
+/* A float array takes the elements of an int array in memory of its own. */
+static bool js_typed_array_set_ints(JSObject *p, uint8_t *d, JSObject *src_p, const uint8_t *s, uint32_t n)
+{
+    size_t dn = (size_t)n << typed_array_size_log2(p->class_id), sn = (size_t)n << typed_array_size_log2(src_p->class_id);
+
+    if ((uintptr_t)d < (uintptr_t)s + sn && (uintptr_t)s < (uintptr_t)d + dn)
+        return false;
+    if (p->class_id == JS_CLASS_FLOAT64_ARRAY)
+        TA_FROM_INT_ARRAY(double, d, s, n, src_p->class_id)
+    if (p->class_id == JS_CLASS_FLOAT32_ARRAY)
+        TA_FROM_INT_ARRAY(float, d, s, n, src_p->class_id)
+    return false;
+}
+
 static JSValue js_typed_array_set_internal(JSContext *ctx,
                                            JSValueConst dst,
                                            JSValueConst src,
@@ -133389,10 +133417,9 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
                     src_abuf->data + src_ta->offset, src_len << shift);
             goto done;
         }
-        if (dest_abuf->data == src_abuf->data) {
-            /* copying between the same buffer using different types of mappings
-               would require a temporary buffer */
-        }
+        if (js_typed_array_set_ints(p, dest_abuf->data + dest_ta->offset + (offset << shift), src_p,
+                                    src_abuf->data + src_ta->offset, src_len))
+            goto done;
         /* otherwise, default behavior is slow but correct */
     } else {
         // can change |dst| as a side effect; per spec,
