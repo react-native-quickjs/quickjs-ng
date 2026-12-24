@@ -74559,7 +74559,7 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
         case OP_dup:
             {
                 /* Transformation: dup put_x(n) drop -> put_x(n) */
-                int op1, line2 = -1;
+                int op1, line2 = -1, col2 = -1;
                 /* Transformation: dup put_x(n) -> set_x(n) */
                 if (code_match(&cc, pos_next, M3(OP_put_loc, OP_put_arg, OP_put_var_ref), -1, -1)) {
                     if (cc.line_num >= 0) line_num = cc.line_num;
@@ -74573,6 +74573,7 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
                         pos_next = cc.pos;
                         if (code_match(&cc, cc.pos, op1 - 1, cc.idx, -1)) {
                             line2 = cc.line_num; /* delay line number update */
+                            col2 = cc.col_num;
                             op1 += 1;   /* put_x(n) get_x(n) -> set_x(n) */
                             pos_next = cc.pos;
                         }
@@ -74580,6 +74581,7 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
                     add_pc2line_info(s, bc_out.size, line_num, col_num);
                     put_short_code(&bc_out, op1, cc.idx);
                     if (line2 >= 0) line_num = line2;
+                    if (col2 >= 0) col_num = col2;
                     break;
                 }
                 /* Transformation: dup put_x_check(n) drop -> put_x_check(n) */
@@ -74715,6 +74717,9 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
                     dbuf_putc(&bc_out, OP_esc1);
                     dbuf_putc(&bc_out, OP_ESC_GET_LOC0_LOC1);
                     pos_next = cc.pos;
+                    /* what follows has the position of the second one */
+                    if (cc.line_num >= 0) line_num = cc.line_num;
+                    if (cc.col_num >= 0) col_num = cc.col_num;
                     break;
                 }
                 if (idx >= 256)
