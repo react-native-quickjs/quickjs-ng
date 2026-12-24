@@ -41212,6 +41212,21 @@ static int regvm_field_tpl_apply_shape(JSContext *ctx, JSObject *po, JSFieldTpl 
     return 1;
 }
 
+/* Whether a definition of the template would fail on `po`, an extensible ordinary object: it has a property of that name that cannot be
+   configured. */
+static bool regvm_field_tpl_fails(JSObject *po, JSFieldTpl *tp)
+{
+    JSProperty *pr;
+    int i;
+
+    for (i = 0; i < tp->n; i++) {
+        JSShapeProperty *prs = find_own_property(&pr, po, tp->atoms[i]);
+        if (unlikely(prs != NULL) && !(prs->flags & JS_PROP_CONFIGURABLE))
+            return true;
+    }
+    return false;
+}
+
 /* `this.fields_init()` of a class constructor. A constant initializer is
    applied as its definitions on a plain receiver; any other call, and any
    receiver the definitions could observe, is the ordinary method call. */
@@ -41244,6 +41259,11 @@ static uint8_t *REGVM_CC regvm_t_init_fields(REGVM_ARGS)
                             break;
                         }
                     }
+                }
+                /* the error is one of the initializer, whose frame the call has */
+                if (unlikely(regvm_field_tpl_fails(po, tp)))
+                    __attribute__((musttail)) return regvm_t_call_method(REGVM_PASS);
+                if (likely(po->shape->is_hashed)) {
                     if (tp->nc < 2)
                         pre = js_dup_shape(po->shape);
                 }
