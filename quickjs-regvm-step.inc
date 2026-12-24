@@ -2635,8 +2635,10 @@ static uint8_t *REGVM_CC regvm_s_ROP_get_field_chain(uint8_t *ip, JSValue *fr, J
                     regvm_own_read_hit(b, pic, b->regvm_pic_holder, regs[d1], site2, &v2)) {
                     own2 = 0;
                 } else if (site2 == REG_IC_NONE) {
+                    REGVM_CAPTURE_IP_MONO(rpc - 1);
                     v2 = JS_GetProperty(ctx, regs[d1], atom2);
                 } else {
+                    REGVM_CAPTURE_IP_MONO(rpc - 1);
                     v2 = regvm_get_field_ic(ctx, b, &pic, regs[d1], atom2, site2);
                 }
                 if (JS_IsException(v2))

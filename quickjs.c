@@ -42147,6 +42147,8 @@ regvm_t_get_field_chain_second_slow(REGVM_ARGS)
     int site2 = T_REG(19);
     JSValue v2;
 
+    /* the read can call a getter, whose caller is this instruction */
+    REGVM_CAPTURE_IP();
     if (site2 == REG_IC_NONE) {
         v2 = JS_GetProperty(ctx, FR(d1), atom2);
     } else {
@@ -42183,6 +42185,7 @@ regvm_t_get_field_chain_slow(REGVM_ARGS)
     int site1 = T_REG(9);
     JSValue v1;
 
+    REGVM_CAPTURE_IP();
     if (site1 == REG_IC_NONE) {
         v1 = JS_GetProperty(ctx, FR(r1), atom1);
     } else {
@@ -46802,8 +46805,10 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                     regvm_own_read_hit(b, pic, b->regvm_pic_holder, regs[d1], site2, &v2)) {
                     own2 = 0;
                 } else if (site2 == REG_IC_NONE) {
+                    REGVM_CAPTURE_IP_MONO(rpc - 1);
                     v2 = JS_GetProperty(ctx, regs[d1], atom2);
                 } else {
+                    REGVM_CAPTURE_IP_MONO(rpc - 1);
                     v2 = regvm_get_field_ic(ctx, b, &pic, regs[d1], atom2, site2);
                 }
                 if (JS_IsException(v2))
