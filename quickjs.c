@@ -7078,6 +7078,7 @@ JSValue JS_EvalInStackFrame(JSContext *ctx, int level,
     JSRuntime *rt = ctx->rt;
     JSStackFrame *saved = rt->current_stack_frame;
     struct JSRegRun *saved_light = rt->regvm_cur;
+    struct JSRegRun *target_light = target->rv_light, *target_rec = target->rv_rec;
     JSValue *eval_vars = NULL;
     JSValue ret;
 
@@ -7097,6 +7098,9 @@ JSValue JS_EvalInStackFrame(JSContext *ctx, int level,
                           filename ? filename : "<debugger-eval>",
                           1, JS_EVAL_TYPE_DIRECT, scope_idx);
 
+    /* the frame goes on: when it returns, `rv_light` becomes the current record again */
+    target->rv_light = target_light;
+    target->rv_rec = target_rec;
     rt->regvm_cur = saved_light;
     rt->current_stack_frame = saved;
     js_free(ctx, eval_vars);

@@ -2934,10 +2934,75 @@ static void collect_on_threads(void)
 }
 #endif
 
+#if JS_ENABLE_DEBUGGER
+static int debug_stops, debug_lost;
+
+/* Evaluates in every frame, and reads the position of each before and after. */
+static int debug_eval_in_frames(JSContext *ctx, JSAtom filename, JSAtom funcname, int line, int col, int flags, void *opaque)
+{
+    static bool inside; /* what is evaluated has stops, too */
+    int level, depth = JS_GetStackDepth(ctx);
+
+    if (inside)
+        return 0;
+    inside = true;
+    debug_stops++;
+    for (level = 0; level < depth; level++) {
+        JSDebugFrameInfo before, after;
+        JSValue v;
+
+        assert(0 == JS_GetFrameInfoAtLevel(ctx, level, &before));
+        if (before.is_native)
+            continue;
+        v = JS_EvalInStackFrame(ctx, level, "1 + 1", 5, "<watch>");
+        assert(JS_IsNumber(v));
+        JS_FreeValue(ctx, v);
+        assert(depth == JS_GetStackDepth(ctx));
+        assert(0 == JS_GetFrameInfoAtLevel(ctx, level, &after));
+        debug_lost += before.line < 1 || after.line != before.line || after.col != before.col;
+    }
+    inside = false;
+    return 0;
+}
+
+/* A frame goes on as before after an evaluation in it: also what calls and returns after it did. */
+static void debugger_eval_in_frame(void)
+{
+    static const char code[] =
+        "function leaf(n) { let k = n; debugger; return k; }\n"
+        "function outer(n) { let s = 0; for (let i = 0; i < 3; i++) s += leaf(i); debugger; return s + n; }\n"
+        "var total = 0, text = [3, 1, 2].sort((a, b) => { debugger; return a - b; }).join();\n"
+        "total += outer(100);\n";
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt), *job;
+    JSValue v;
+    int n;
+
+    debug_stops = debug_lost = 0;
+    JS_SetDebugTraceHandler(ctx, debug_eval_in_frames, NULL);
+    v = JS_Eval(ctx, code, sizeof(code) - 1, "<input>", JS_EVAL_TYPE_GLOBAL);
+    assert(!JS_IsException(v));
+    JS_FreeValue(ctx, v);
+    while (JS_ExecutePendingJob(rt, &job) > 0)
+        ;
+    v = JS_Eval(ctx, "total === 103 && text === '1,2,3'", 33, "<input>", JS_EVAL_TYPE_GLOBAL);
+    assert(JS_IsBool(v));
+    assert(JS_VALUE_GET_BOOL(v));
+    n = debug_stops;
+    assert(n > 10);
+    assert(debug_lost == 0);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+#endif
+
 int main(void)
 {
     cfunctions();
     sync_call();
+#if JS_ENABLE_DEBUGGER
+    debugger_eval_in_frame();
+#endif
     async_call();
     async_call_stack_overflow();
     raw_context_global_var();
