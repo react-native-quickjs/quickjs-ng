@@ -3090,7 +3090,7 @@ struct JSObject {
                                     11 flag bits + 5 = exactly the 2-byte slot
                                     before class_id, which does not move. */
     uint16_t class_id; /* see JS_CLASS_x */
-    uint8_t values_inline : 1;
+    uint8_t values_inline : 1; /* ... of a function: u.func.var_refs is in the object's own block */
     uint8_t has_weak_ref : 1; /* the runtime's weak table holds this object's weak references */
     uint8_t gc_old : 1; /* survived a collection: the young cycle collector does not look at it */
     uint8_t gc_young : 1; /* a member of the set a young collection is processing */
@@ -13153,7 +13153,8 @@ static void js_bytecode_function_finalizer(JSRuntime *rt, JSValueConst val)
         if (var_refs) {
             for(i = 0; i < b->closure_var_count; i++)
                 free_var_ref(rt, var_refs[i]);
-            js_free_rt(rt, var_refs);
+            if (!p->values_inline)
+                js_free_rt(rt, var_refs);
         }
         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
     }
@@ -16014,7 +16015,7 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
                 JSVarRef **var_refs = p->u.func.var_refs;
                 /* home_object: object will be accounted for in list scan */
                 if (var_refs) {
-                    s->memory_used_count++;
+                    s->memory_used_count += !p->values_inline;
                     s->js_func_size += b->closure_var_count * sizeof(*var_refs);
                     for (i = 0; i < b->closure_var_count; i++) {
                         if (var_refs[i]) {
@@ -30959,13 +30960,17 @@ static no_inline void js_aot_closure_body(JSContext *ctx, JSFunctionBytecode *b)
 }
 #endif
 
+/* A closure with at most this many variable references holds them behind its properties, in one block. */
+#define JS_CLOSURE_INLINE_REFS 12
+
 /* With no frame (sf NULL), an argument variable is captured from cap_args (cap_argc values, undefined past them) as a detached
    reference holding its value: exact for a creator that never writes the variable, whose closures never write it either. */
 static JSValue js_closure2(JSContext *ctx, JSValue func_obj,
                            JSFunctionBytecode *b,
                            JSVarRef **cur_var_refs,
                            JSStackFrame *sf,
-                           const JSValue *cap_args, int cap_argc)
+                           const JSValue *cap_args, int cap_argc,
+                           JSVarRef **room)   /* room in the object's block for its variable references, or NULL */
 {
     JSObject *p;
     JSVarRef **var_refs;
@@ -30980,9 +30985,16 @@ static JSValue js_closure2(JSContext *ctx, JSValue func_obj,
         js_aot_closure_body(ctx, b);
 #endif
     if (b->closure_var_count) {
-        var_refs = js_mallocz(ctx, sizeof(var_refs[0]) * b->closure_var_count);
-        if (!var_refs)
-            goto fail;
+        if (room) {
+            var_refs = room;
+            for(i = 0; i < b->closure_var_count; i++)
+                var_refs[i] = NULL;
+            p->values_inline = 1;
+        } else {
+            var_refs = js_mallocz(ctx, sizeof(var_refs[0]) * b->closure_var_count);
+            if (!var_refs)
+                goto fail;
+        }
         p->u.func.var_refs = var_refs;
         for(i = 0; i < b->closure_var_count; i++) {
             JSClosureVar *cv = &b->closure_var[i];
@@ -31078,6 +31090,7 @@ static JSValue js_closure_impl(JSContext *ctx, JSValue bfunc,
         JSProperty props[3];
         JSValue name_str;
         JSObject *p;
+        uint32_t nref = b->closure_var_count;
 
         name_atom = b->func_name;
         if (name_atom == JS_ATOM_NULL)
@@ -31103,7 +31116,14 @@ static JSValue js_closure_impl(JSContext *ctx, JSValue bfunc,
         } else if (has_proto) {
             js_autoinit_set(ctx, &props[2], JS_AUTOINIT_ID_PROTOTYPE, NULL);
         }
-        func_obj = JS_NewObjectFromShape(ctx, js_dup_shape(sh), class_id, props);
+#if QJS_AOT
+        if (b->is_lazy)   /* the count comes with the body */
+            nref = 0;
+#endif
+        if (nref > JS_CLOSURE_INLINE_REFS)
+            nref = 0;
+        func_obj = JS_NewObjectFromShapeCapExtra(ctx, js_dup_shape(sh), class_id, props, 0,
+                                                 (nref * sizeof(JSVarRef *) + sizeof(JSValue) - 1) / sizeof(JSValue));
         if (unlikely(JS_IsException(func_obj))) {
             JS_FreeValue(ctx, bfunc);
             return JS_EXCEPTION;
@@ -31111,14 +31131,15 @@ static JSValue js_closure_impl(JSContext *ctx, JSValue bfunc,
         p = JS_VALUE_GET_OBJ(func_obj);
         if (has_proto && !(b->func_kind & JS_FUNC_GENERATOR))
             p->is_constructor = true;
-        return js_closure2(ctx, func_obj, b, cur_var_refs, sf, cap_args, cap_argc);
+        return js_closure2(ctx, func_obj, b, cur_var_refs, sf, cap_args, cap_argc, nref == 0 ? NULL :
+                           (JSVarRef **)((uint8_t *)p + js_object_body_size(class_id) + p->prop_inline_cap * sizeof(JSProperty)));
     }
     func_obj = JS_NewObjectClass(ctx, class_id);
     if (JS_IsException(func_obj)) {
         JS_FreeValue(ctx, bfunc);
         return JS_EXCEPTION;
     }
-    func_obj = js_closure2(ctx, func_obj, b, cur_var_refs, sf, cap_args, cap_argc);
+    func_obj = js_closure2(ctx, func_obj, b, cur_var_refs, sf, cap_args, cap_argc, NULL);
     if (JS_IsException(func_obj)) {
         /* bfunc has been freed */
         goto fail;
@@ -31230,7 +31251,7 @@ static int js_op_define_class(JSContext *ctx, JSValue *sp,
                                   JS_CLASS_BYTECODE_FUNCTION);
     if (JS_IsException(ctor))
         goto fail;
-    ctor = js_closure2(ctx, ctor, b, cur_var_refs, sf, NULL, 0);
+    ctor = js_closure2(ctx, ctor, b, cur_var_refs, sf, NULL, 0, NULL);
     bfunc = JS_UNDEFINED;
     if (JS_IsException(ctor))
         goto fail;
