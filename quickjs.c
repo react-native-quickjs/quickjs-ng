@@ -22364,6 +22364,11 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
                             goto not_configurable;
                         }
                     }
+                    /* the property stays an accessor, so js_shape_prepare_update does not run: whoever recorded the getter or the
+                       setter is told here */
+                    if (p->gv_watched && (((flags & JS_PROP_HAS_GET) && new_getter != JS_PR_GS(pr).getter) ||
+                                          ((flags & JS_PROP_HAS_SET) && new_setter != JS_PR_GS(pr).setter)))
+                        js_aot_obj_event(ctx->rt, p, JS_AOT_EV_EDIT, prs->atom, JS_UNDEFINED);
                 }
 #if QJS_NAN_BOXING64
                 if (pr->u.getset->ref_count > 1) {
