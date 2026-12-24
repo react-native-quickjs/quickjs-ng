@@ -1024,6 +1024,10 @@ int qjs_aot_call_lean(JSContext *ctx, JSValue callee, JSValue this_obj, int na, 
 int qjs_aot_call_lean_bind(JSContext *ctx, JSValue callee, JSValue this_obj, int na, JSValue *argv,
                            JSValue *out, const void **fn, int *magic, int *kind, uint8_t *cproto,
                            int *guard, int numargs);
+/* `this_obj.get(key)` and `this_obj.has(key)` when callee is that builtin of a Map (or a Set): JS_EXCEPTION
+   with nothing thrown, or -1, when it is not. */
+JSValue qjs_aot_map_get(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue key);
+int qjs_aot_map_has(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue key);
 int qjs_aot_call_c(JSContext *ctx, int site, int cproto, int na, JSValue callee,
                    JSValue this_obj, JSValue *argv, JSValue *out);
 

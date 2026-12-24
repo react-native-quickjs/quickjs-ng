@@ -126259,6 +126259,64 @@ static JSValue js_map_has(JSContext *ctx, JSValueConst this_val,
     return js_bool(mr != NULL);
 }
 
+#ifdef QJS_AOT
+/* The map that `callee`, called on `this_obj`, looks its key up in, when callee is the builtin `f` of Map or Set
+   and this_obj is one of that kind; NULL otherwise. */
+static inline __attribute__((always_inline)) JSMapState *aot_map_of(JSValueConst callee, JSValueConst this_obj,
+                                                                    JSCFunctionMagic *f)
+{
+    JSObject *p, *o;
+
+    if (JS_VALUE_GET_TAG(callee) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(this_obj) != JS_TAG_OBJECT)
+        return NULL;
+    p = JS_VALUE_GET_OBJ(callee);
+    o = JS_VALUE_GET_OBJ(this_obj);
+    if (p->class_id != JS_CLASS_C_FUNCTION || p->u.cfunc.c_function.generic_magic != f ||
+        (p->u.cfunc.magic & ~MAGIC_SET) != 0 || o->class_id != JS_CLASS_MAP + p->u.cfunc.magic)
+        return NULL;
+    return o->u.map_state;
+}
+
+static __attribute__((noinline)) JSMapRecord *aot_map_find(JSContext *ctx, JSMapState *s, JSValueConst key)
+{
+    JSRuntime *rt = ctx->rt;
+    JSMapRecord *mr;
+
+    rt->aot_gc_hold++;
+    mr = map_find_record(ctx, s, map_normalize_key_const(ctx, key));
+    rt->aot_gc_hold--;
+    return mr;
+}
+
+/* `this_obj.get(key)` where callee is that method: the value found, owned. JS_EXCEPTION, with nothing thrown,
+   when the callee is not Map.prototype.get or this_obj not a Map. */
+JSValue qjs_aot_map_get(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue key)
+{
+    JSMapState *s = aot_map_of(callee, this_obj, js_map_get);
+    JSMapRecord *mr;
+
+    if (unlikely(!s))
+        return JS_EXCEPTION;
+    if (likely(JS_VALUE_GET_TAG(key) == JS_TAG_INT))
+        mr = map_find_int(ctx, s, key);
+    else
+        mr = aot_map_find(ctx, s, key);
+    return mr ? js_dup(mr->value) : JS_UNDEFINED;
+}
+
+/* `this_obj.has(key)` of a Map or a Set in the same way: 1 or 0, -1 when it is not that call. */
+int qjs_aot_map_has(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue key)
+{
+    JSMapState *s = aot_map_of(callee, this_obj, js_map_has);
+
+    if (unlikely(!s))
+        return -1;
+    if (likely(JS_VALUE_GET_TAG(key) == JS_TAG_INT))
+        return map_find_int(ctx, s, key) != NULL;
+    return aot_map_find(ctx, s, key) != NULL;
+}
+#endif
+
 static JSValue js_map_delete(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv, int magic)
 {
