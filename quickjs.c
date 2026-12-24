@@ -34147,6 +34147,20 @@ static inline uint32_t regvm_accum_room(JSContext *ctx, JSString *p)
     return p->hash_next;
 }
 
+#if QJS_NAN_BOXING64
+/* Whether register `a` is the only one of the frame that can hold the string it holds. Equal strings of one address are equal words; their low
+   halves are compared, twice as many at a time, and an equal half of some other value only costs the append in place. A loop without an exit,
+   which the compiler makes wide: one register, `a`, always matches. */
+static inline __attribute__((always_inline)) bool regvm_accum_one_reg(const JSValue *fr, uint32_t nregs, int a)
+{
+    uint32_t i, same = 0, v = (uint32_t)(uint64_t)fr[a];
+
+    for (i = 0; i < nregs; i++)
+        same += (uint32_t)(uint64_t)fr[i] == v;
+    return same == 1;
+}
+#endif
+
 /* `unique`: the caller has shown that no other register of the frame can hold this string
    (compiled code proves it from the function's data flow), so the register scan is skipped. */
 static int regvm_accum_append_u(JSContext *ctx, struct JSRegRun *f, JSFunctionBytecode *b,
@@ -34232,15 +34246,7 @@ static int regvm_accum_append_u(JSContext *ctx, struct JSRegRun *f, JSFunctionBy
     nregs = b->regvm_reg_count;
     if (!unique) {
 #if QJS_NAN_BOXING64
-        /* Equal strings of one address are equal words, and one register always is it: a loop without an exit, which the compiler makes
-           wide. */
-        uint32_t same = 0;
-        const uint64_t *w = (const uint64_t *)fr;
-        uint64_t v1 = w[a];
-
-        for (i = 0; i < nregs; i++)
-            same += w[i] == v1;
-        if (same != 1) {
+        if (!regvm_accum_one_reg(fr, nregs, a)) {
             ACC_WHY(AC_ALIAS_REG);
             return 0;
         }
@@ -34327,7 +34333,7 @@ static inline __attribute__((always_inline)) int regvm_append_short(JSContext *c
 #if QJS_DRC && QJS_NAN_BOXING64
     JSValue v = fr[a];
     JSString *p1, *p2;
-    uint32_t i, n, l2, same = 0;
+    uint32_t i, n, l2;
     uint8_t *end;
 
     if (JS_VALUE_GET_TAG(v) != JS_TAG_STRING || JS_VALUE_GET_TAG(op2) != JS_TAG_STRING)
@@ -34345,14 +34351,8 @@ static inline __attribute__((always_inline)) int regvm_append_short(JSContext *c
     n = p1->len;
     if ((known ? (int32_t)p1->hash_next : (int32_t)regvm_accum_room(ctx, p1)) < (int64_t)n + l2 + 1)
         return 0;
-    if (!unique) {
-        const uint64_t *w = (const uint64_t *)fr;
-
-        for (i = 0; i < b->regvm_reg_count; i++)
-            same += w[i] == (uint64_t)v;
-        if (same != 1)
-            return 0;
-    }
+    if (!unique && !regvm_accum_one_reg(fr, b->regvm_reg_count, a))
+        return 0;
     if (arg_buf != NULL) {
         for (i = 0; i < (uint32_t)argc; i++)
             if ((uint64_t)arg_buf[i] == (uint64_t)v)
