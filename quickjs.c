@@ -3987,6 +3987,38 @@ young:
     return unsafe_unconst(v);
 }
 
+/* Whether none of the four values at `p` is counted. */
+#if QJS_NAN_BOXING64 && defined(JS_SIMD)
+#define JS_VALUES4 1
+static inline __attribute__((always_inline)) bool js_values4_uncounted(const JSValue *p)
+{
+#if defined(__SSE2__)
+    __m128i a = _mm_loadu_si128((const __m128i *)p), b = _mm_loadu_si128((const __m128i *)(p + 2));
+    /* the upper halves, whose top 16 bits are the tags; the compare is a signed one */
+    __m128i h = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b), _MM_SHUFFLE(3, 1, 3, 1)));
+    __m128i sign = _mm_set1_epi32(INT32_MIN), lim = _mm_set1_epi32((int32_t)(((uint32_t)JS_TAG_INT << 16) ^ 0x80000000u));
+    return _mm_movemask_ps(_mm_castsi128_ps(_mm_cmplt_epi32(_mm_xor_si128(h, sign), lim))) == 0;
+#else
+    uint32x4_t h = vuzp2q_u32(vreinterpretq_u32_u64(vld1q_u64((const uint64_t *)p)), vreinterpretq_u32_u64(vld1q_u64((const uint64_t *)p + 2)));
+    return vminvq_u32(h) >= (uint32_t)JS_TAG_INT << 16;
+#endif
+}
+#endif
+
+/* Copies `n` values, each copy a new reference. */
+static void js_dup_values(JSValue *restrict dst, const JSValue *restrict src, uint32_t n)
+{
+    uint32_t i = 0;
+
+#ifdef JS_VALUES4
+    /* up to the first counted value: where there is one there are usually more, and the test would be made for nothing */
+    for (; n - i >= 4 && js_values4_uncounted(src + i); i += 4)
+        memcpy(dst + i, src + i, 4 * sizeof(JSValue));
+#endif
+    for (; i < n; i++)
+        dst[i] = js_dup(src[i]);
+}
+
 JSValue JS_DupValue(JSContext *ctx, JSValueConst v)
 {
     return js_dup(v);
@@ -13097,7 +13129,12 @@ static void js_array_finalizer(JSRuntime *rt, JSValueConst val)
         return;
     }
 #endif
-    for(i = 0; i < p->u.array.count; i++) {
+    i = 0;
+#ifdef JS_VALUES4
+    while (p->u.array.count - i >= 4 && js_values4_uncounted(JS_ARR_VALS(p) + i))
+        i += 4;
+#endif
+    for(; i < p->u.array.count; i++) {
         JSValue v = JS_ARR_VALS(p)[i];
         if (JS_VALUE_HAS_REF_COUNT(v) &&
             --JS_REF_COUNT(JS_VALUE_GET_PTR(v)) <= 0)
@@ -30530,8 +30567,12 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
                 if (new_count > dst->u.array.u1.size &&
                     expand_fast_array(ctx, dst, dst->u.array.u1.size == 0 ? max_uint32(new_count, 8) : new_count))
                     return -1;
-                for (k = 0; k < src_count; k++)
-                    JS_ARR_VALS(dst)[pos + k] = js_arr_elem_dup(src, k);
+                if (JS_ARR_GENERIC(src)) {
+                    js_dup_values(JS_ARR_VALS(dst) + pos, JS_ARR_VALS(src), src_count);
+                } else {
+                    for (k = 0; k < src_count; k++)
+                        JS_ARR_VALS(dst)[pos + k] = js_arr_elem_dup(src, k);
+                }
                 dst->u.array.count = new_count;
                 dst->prop[0].u.value = js_int32(new_count);
                 sp[-2] = js_int32(new_count);
@@ -109719,9 +109760,7 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
         p->fast_array &&
         !p->holey && JS_ARR_GENERIC(p) &&
         len == p->u.array.count) {
-        for(i = 0; i < len; i++) {
-            tab[i] = js_dup(JS_ARR_VALS(p)[i]);
-        }
+        js_dup_values(tab, JS_ARR_VALS(p), len);
     } else if (p->class_id == JS_CLASS_MAPPED_ARGUMENTS &&
                p->fast_array &&
                len == p->u.array.count) {
@@ -111130,8 +111169,7 @@ static int js_concat_direct_spread(JSContext *ctx, JSObject *p, int64_t n,
     if (p->u.array.u1.size < (uint32_t)(n + len) &&
         expand_fast_array(ctx, p, (uint32_t)(n + len)) < 0)
         return -1;
-    for (i = 0; i < (uint32_t)len; i++)
-        JS_ARR_VALS(p)[n + i] = js_dup(arrp[i]);
+    js_dup_values(JS_ARR_VALS(p) + n, arrp, len);
     p->u.array.count = (uint32_t)(n + len);
     set_value(ctx, &p->prop[0].u.value, js_int32(n + len));
     return 1;
@@ -112801,8 +112839,7 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
             JS_VALUE_GET_INT(ap->prop[0].u.value) == count &&
             (ap->u.array.u1.size >= (uint32_t)count ||
              expand_fast_array(ctx, ap, count) == 0)) {
-            for (i = 0; i < (uint32_t)count; i++)
-                JS_ARR_VALS(ap)[i] = js_dup(arrp[start + i]);
+            js_dup_values(JS_ARR_VALS(ap), arrp + start, count);
             ap->u.array.count = count;
             n = count;
             k = final;
@@ -113658,8 +113695,7 @@ static JSValue js_create_array(JSContext *ctx, int len, JSValueConst *tab)
             return JS_EXCEPTION;
         }
         p->u.array.count = len;
-        for(i = 0; i < len; i++)
-            JS_ARR_VALS(p)[i] = js_dup(tab[i]);
+        js_dup_values(JS_ARR_VALS(p), (const JSValue *)tab, len);
         /* update the 'length' field */
         set_value(ctx, &p->prop[0].u.value, js_int32(len));
 #if QJS_PACKED_ARRAYS
