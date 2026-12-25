@@ -32287,6 +32287,11 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
     JSValue *arrp;
     uint32_t i, count32, pos;
 
+#if QJS_JIT
+    /* compiled code may have counted in doubles */
+    if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(sp[-2])) && JS_VALUE_GET_FLOAT64(sp[-2]) >= 0 && JS_VALUE_GET_FLOAT64(sp[-2]) <= INT32_MAX)
+        sp[-2] = js_int32((int32_t)JS_VALUE_GET_FLOAT64(sp[-2]));
+#endif
     if (JS_VALUE_GET_TAG(sp[-2]) != JS_TAG_INT) {
         JS_ThrowInternalError(ctx, "invalid index for append");
         return -1;
