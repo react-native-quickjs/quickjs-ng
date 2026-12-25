@@ -7104,6 +7104,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     if (JS_AddIntrinsicBasicObjects(ctx)) {
         JS_FreeValue(ctx, JS_GetException(ctx)); /* nobody can ask for it */
         JS_FreeContext(ctx);
+        JS_RunGC(rt);           /* its objects refer to one another, and memory is short */
         return NULL;
     }
     return ctx;
@@ -7133,6 +7134,7 @@ JSContext *JS_NewContext(JSRuntime *rt)
         JS_AddPerformance(ctx)) {
         JS_FreeValue(ctx, JS_GetException(ctx)); /* nobody can ask for it */
         JS_FreeContext(ctx);
+        JS_RunGC(rt);           /* its objects refer to one another, and memory is short */
         return NULL;
     }
 
