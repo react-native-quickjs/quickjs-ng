@@ -2647,7 +2647,7 @@ static JSValue jh_step(JSContext *ctx, JSRegRun *f, uint64_t pc)
 /* The next value of the loop whose iterator is in registers w, w+1; JS_UNINITIALIZED at its end. */
 /* A for-of step over a generator that stands at a `yield` and goes on in compiled code. `next` is its iterator's method. 0: not such a one, and
    nothing was done; 1: *pv is the next value; 2: it has ended; -1: an exception. */
-static inline __attribute__((always_inline)) int jit_gen_next(JSContext *ctx, JSValue it, JSValue next, JSValue *pv)
+static inline __attribute__((always_inline)) int jit_gen_next(JSContext *ctx, JSValue it, JSValue next, JSValue *pv, int want)
 {
     JSGeneratorData *s;
     JSObject *p;
@@ -2674,7 +2674,9 @@ static inline __attribute__((always_inline)) int jit_gen_next(JSContext *ctx, JS
     v = js_dup(*pv);
     d = JS_GetProperty(ctx, v, JS_ATOM_done);
     k = JS_IsException(d) ? -1 : JS_ToBoolFree(ctx, d) ? 2 : 1;
-    if (k == 1) {
+    if (k == 1 && !want) {
+        *pv = JS_UNDEFINED;
+    } else if (k == 1) {
         *pv = JS_GetProperty(ctx, v, JS_ATOM_value);
         if (JS_IsException(*pv))
             k = -1;
@@ -2742,7 +2744,7 @@ static JSValue jh_gen_next(JSContext *ctx, JSValue it, JSValue sent)
 static JSValue jh_iter_next(JSContext *ctx, JSRegRun *f, uint64_t w)
 {
     JSValue *r = &f->fr[w], v;
-    int k = jit_gen_next(ctx, r[0], r[1], &v);
+    int k = jit_gen_next(ctx, r[0], r[1], &v, 1);
 
     if (likely(k == 1)) {
         r[2] = JS_UNDEFINED;
@@ -3116,10 +3118,10 @@ static JSValue jh_iter_open(JSContext *ctx, JSValue v)
 }
 
 /* Its next value, or JS_UNINITIALIZED; the index it goes on with and the iterator, undefined when there is no more, go to step_out. */
-static JSValue jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue index)
+static JSValue jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue index, JSValue place)
 {
     JSJit *J = ctx->rt->jit;
-    JSValue r[4] = { it, next, JS_UNDEFINED, JS_UNDEFINED };
+    JSValue r[4] = { it, next, place, JS_UNDEFINED };
     JSJitVals h = { J->vals, r, 4 };
     JSRegCtl c;
     int e, done;
@@ -3130,7 +3132,7 @@ static JSValue jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue in
     c.iter = it;
     c.next = next;
     J->vals = &h;
-    e = jit_gen_next(ctx, it, next, &r[2]);
+    e = jit_gen_next(ctx, it, next, &r[2], JS_IsUndefined(place));
     if (e != 0) {
         J->vals = h.prev;
         if (unlikely(e < 0))

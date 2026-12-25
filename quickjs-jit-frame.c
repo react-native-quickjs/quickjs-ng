@@ -277,7 +277,7 @@ static void iter_moves(Inst *in, const JIns *s)
 static void iter_step(JB *jb, Inst *in, const JIns *s)
 {
     JGraph *g = jb->g;
-    uint32_t w = (uint32_t)s->v[0], at, a[3], r, body = 0, done = 0, idx, n = in->fn->nenv, *keep, more, yes, no, und = jb_undef(jb);
+    uint32_t w = (uint32_t)s->v[0], at, a[4], r, body = 0, done = 0, idx, n = in->fn->nenv, *keep, more, yes, no, und = jb_undef(jb);
     const JCtl *c = top_iter(in);
     int fb = in->fn->fb[s->pc], fused = iter_branch(in, s, &body, &done), arr, dirty;
 
@@ -289,6 +289,7 @@ static void iter_step(JB *jb, Inst *in, const JIns *s)
     a[0] = in->env[at];
     a[1] = in->env[at + 1];
     a[2] = in->env[at + 2];
+    a[3] = in->env[w + 2];              /* says when nobody wants the value */
     arr = fused && !jb->effect && !(fb & (JF_SHAPE | JF_BOUNDS | JF_TYPE)) && jj_at(g, a[0])->rep == R_OBJ && jj_at(g, a[2])->rep == R_I32 &&
           jj_at(g, a[1])->op == J_CONST && g->consts.v[jj_at(g, a[1])->aux] == JJ_VAL(JJ_TAG_CURSOR, 0);
     if (arr) {
@@ -299,7 +300,7 @@ static void iter_step(JB *jb, Inst *in, const JIns *s)
         /* an iterator that throws is not closed: for the time of the call the entry is empty, as the engine leaves it then */
         in->env[at] = und;
         jb->snap_pre = jb->snap_pos = JN_NONE;
-        r = jb_call(jb, J_CALL_H, JH_ITER_STEP, R_TAG, JT_ALL, 3, a);
+        r = jb_call(jb, J_CALL_H, JH_ITER_STEP, R_TAG, JT_ALL, 4, a);
         if (g->failed)
             return;
         idx = step_out(jb, 0, JT_INT);
