@@ -57579,6 +57579,7 @@ typedef struct JSFunctionDef {
     JSVarDef *vars;
     uint32_t *vars_htab; // indexes into vars[]
     struct JSScopeIndex *scope_index; /* or NULL: js_index_scopes */
+    struct JSSkimPos *skim; /* or NULL: the body was skimmed, and there is no code */
     struct JSTDZName *tdz_names; /* what the function and those in it take from around it (js_tdz_prove) */
     int tdz_name_count, tdz_name_size;
     int tdz_own_count; /* the first of them are those that the function uses itself, in the order of their first use. -1: there is no such list,
@@ -57727,6 +57728,18 @@ typedef struct JSFunctionDef {
 #endif
 } JSFunctionDef;
 
+/* Where the body of a function begins that was skimmed (quickjs-skim.inc), and what else its parse needs. The positions are relative to it. */
+typedef struct JSSkimPos {
+    uint32_t offset; /* of the body in the text of the function */
+    int line, col, last_line, last_col;
+    int eol, mark, line_start;
+    int end_line, end_col; /* of the token after the function: the return at its end has that position */
+    uint8_t func_type;
+    uint8_t has_own_name : 1; /* that nothing around it sees */
+    uint8_t is_module : 1;
+    uint8_t scan_all : 1;
+} JSSkimPos;
+
 typedef struct JSToken {
     int val;
     int line_num;   /* line number of token start */
@@ -57802,6 +57815,7 @@ typedef struct JSParseState {
 
     /* current function code */
     JSFunctionDef *cur_func;
+    bool seen_eval; /* a direct eval or a `with` */
     uint32_t home_uses; /* `super` and direct eval calls read so far: a method whose text adds none needs no home object */
     bool is_module; /* parsing a module */
     bool allow_html_comments;
@@ -57813,6 +57827,7 @@ typedef struct JSParseState {
     const uint8_t *fn_start, *fn_end; /* the text from the first function to the end of the last one, NULL without a function */
     size_t fn_total; /* the lengths of the functions together: of one inside another both */
     struct JSTDZState *tdz; /* or NULL: js_tdz_prove is for the whole tree, after the parse */
+    struct JSSkim *skim; /* or NULL: every function is parsed at once */
 } JSParseState;
 
 static int js_tdz_prove_tree(struct JSTDZState *st, JSFunctionDef *fd);
@@ -65198,6 +65213,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     emit_op(s, OP_scope_apply_eval);
                     emit_scope(s, fd->scope_level);
                     fd->has_eval_call = true;
+                    s->seen_eval = true;
                     s->home_uses++;
                     break;
                 default:
@@ -65242,6 +65258,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     emit_u16(s, arg_count);
                     emit_scope(s, fd->scope_level);
                     fd->has_eval_call = true;
+                    s->seen_eval = true;
                     s->home_uses++;
                     break;
                 default:
@@ -67822,6 +67839,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             goto fail;
         break;
     case TOK_WITH:
+        s->seen_eval = true;
         if (s->cur_func->is_strict_mode) {
             js_parse_error(s, "invalid keyword: with");
             goto fail;
@@ -70914,7 +70932,7 @@ static JSFunctionDef *js_keep_function_def(JSContext *ctx, JSFunctionDef *fd)
     size_t size = offsetof(JSFunctionDef, def_scope_array);
     JSFunctionDef *n;
 
-    if (!fd->late_code || fd->module || fd->global_vars || fd->lift_calls || fd->objlit_pretab)
+    if ((!fd->late_code && !fd->skim) || fd->module || fd->global_vars || fd->lift_calls || fd->objlit_pretab)
         return fd;
     if (fd->scopes == fd->def_scope_array)
         size += fd->scope_count * sizeof(fd->scopes[0]);
@@ -71067,6 +71085,7 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
     js_free(ctx, fd->vars_htab); // XXX can probably be freed earlier?
     js_free(ctx, fd->scope_index);
     js_free(ctx, fd->tdz_names);
+    js_free(ctx, fd->skim);
     for(i = 0; i < fd->arg_count; i++) {
         JS_FreeAtom(ctx, fd->args[i].var_name);
     }
@@ -101536,6 +101555,19 @@ static int js_tdz_prove_one(JSTDZState *st, JSFunctionDef *fd, int nbits, int n_
 }
 
 /* Gives the code buffer of a function that was packed to a new one. */
+static void js_tdz_give_buffer(JSTDZState *st, DynBuf *code)
+{
+    if (code->allocated_size > st->spare.allocated_size) {
+        js_free(st->ctx, st->spare.buf);
+        st->spare.buf = code->buf;
+        st->spare.allocated_size = code->allocated_size;
+    } else {
+        js_free(st->ctx, code->buf);
+    }
+    code->buf = NULL;
+    code->size = code->allocated_size = 0;
+}
+
 static void js_tdz_take_buffer(JSTDZState *st, DynBuf *code)
 {
     code->buf = st->spare.buf;
@@ -101567,15 +101599,7 @@ static int js_tdz_keep_packed(JSTDZState *st, JSFunctionDef *fd)
     memcpy(fd->late_code, st->packed, packed_len);
     fd->late_packed_len = packed_len;
     fd->late_len = code->size;
-    if (code->allocated_size > st->spare.allocated_size) {
-        js_free(st->ctx, st->spare.buf);
-        st->spare.buf = code->buf;
-        st->spare.allocated_size = code->allocated_size;
-    } else {
-        js_free(st->ctx, code->buf);
-    }
-    code->buf = NULL;
-    code->size = code->allocated_size = 0;
+    js_tdz_give_buffer(st, code);
     return 0;
 }
 
@@ -101984,6 +102008,7 @@ typedef struct JSLateBody {
     uint16_t baseline_first : 1; /* see js_late_call */
     uint16_t has_loop : 1;       /* and its loop heads count */
     uint16_t large : 1;
+    uint16_t skimmed : 1; /* there is only a JSSkimPos in `data`, and late_names is set */
     uint16_t data[];
 } JSLateBody;
 
@@ -102155,6 +102180,8 @@ static JSLateNames *js_late_get_names(const JSLateBody *l)
 
 static size_t js_late_body_size(const struct JSLateBody *l)
 {
+    if (l->skimmed)
+        return sizeof(*l) + sizeof(JSSkimPos);
     return js_late_code(l) - (uint8_t *)l + l->packed_len + l->objlit_count * sizeof(l->objlit_sites[0]);
 }
 
@@ -102168,7 +102195,7 @@ static size_t js_late_size(const JSFunctionBytecode *b)
         return sizeof(*base) + base->loop_count * 2 * sizeof(uint16_t) + b->regvm_len + js_late_body_size(base->late);
     }
     return js_late_body_size(b->late) +
-        (b->late_names ? sizeof(JSLateNames) + js_late_get_names(b->late)->scope_count * sizeof(js_late_get_names(b->late)->scopes[0]) : 0);
+        (b->late_names && !b->late->skimmed ? sizeof(JSLateNames) + js_late_get_names(b->late)->scope_count * sizeof(js_late_get_names(b->late)->scopes[0]) : 0);
 }
 
 /* Whether the first call of the function runs a baseline program: one that cannot be suspended. Without a branch back a call runs each
@@ -102266,6 +102293,7 @@ static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, 
         return -1;
     }
     l->large = large;
+    l->skimmed = 0;
     l->special = 0;
     specials = js_late_specials(l);
     for (i = n = 0; i < 9; i++) {
@@ -102325,6 +102353,24 @@ static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, 
     b->is_lazy = 1;
     b->is_late = 1;
     b->late_names = names;
+    b->late = l;
+    return 0;
+}
+
+/* Instead of js_save_late_function for a function whose body was skimmed. */
+static __exception int js_save_skimmed_function(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode *b)
+{
+    JSLateBody *l = js_mallocz(ctx, sizeof(*l) + sizeof(JSSkimPos));
+
+    if (!l)
+        return -1;
+    l->skimmed = 1;
+    memcpy(l->data, fd->skim, sizeof(JSSkimPos));
+    js_free(ctx, fd->skim);
+    fd->skim = NULL;
+    b->is_lazy = 1;
+    b->is_late = 1;
+    b->late_names = 1;
     b->late = l;
     return 0;
 }
@@ -102826,6 +102872,7 @@ static void js_late_restore_exception(JSContext *ctx, JSValue pending)
 
 /* Resolves the names of a function for which that waited, and saves it as js_create_function would have. Without memory the function stays as it
    is, and a later call can succeed. */
+static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b);
 static __exception int js_late_resolve(JSContext *ctx, JSFunctionBytecode *b)
 {
     JSLateBody *l = b->late;
@@ -102840,6 +102887,8 @@ static __exception int js_late_resolve(JSContext *ctx, JSFunctionBytecode *b)
         JS_ThrowStackOverflow(ctx);
         return -1;
     }
+    if (l->skimmed)
+        return js_late_parse(ctx, b);
     pending = JS_GetException(ctx);
     /* the resolution allocates: the constants must be traced */
     js_fnbc_gc_force_trace(ctx->rt, b);
@@ -103562,8 +103611,9 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 
         if (r < 0)
             goto fail;
-        names_wait = r;
+        names_wait = r || fd->skim;
     }
+    JS_LATE_ASSERT(!fd->skim || names_wait);
     if (!names_wait && fd->late_code && js_late_unpack_code(ctx, fd))
         goto fail;
     if (!names_wait)
@@ -103654,7 +103704,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 
 #if QJS_REGVM
     if (late) {
-        if (js_save_late_function(ctx, fd, b, names_wait)) {
+        if (fd->skim ? js_save_skimmed_function(ctx, fd, b) : js_save_late_function(ctx, fd, b, names_wait)) {
             js_free(ctx, source);
             js_free(ctx, b);
             goto fail;
@@ -104122,6 +104172,166 @@ static JSFunctionDef *js_parse_function_class_fields_init(JSParseState *s, int l
 
 /* func_name must be JS_ATOM_NULL for JS_PARSE_FUNC_STATEMENT and
    JS_PARSE_FUNC_EXPR, JS_PARSE_FUNC_ARROW and JS_PARSE_FUNC_VAR */
+#if QJS_REGVM && !defined(QJS_DISABLE_PARSER)
+#include "quickjs-skim.inc"
+
+/* -DQJS_LATE_CHECK builds parse everything at once if the variable is set, so that the two can be compared. */
+static bool js_skim_wanted(void)
+{
+#ifdef QJS_LATE_CHECK
+    return !getenv("QJS_NO_SKIM");
+#else
+    return true;
+#endif
+}
+
+/* Whether the code gets the stops of a debugger: that depends on when it is parsed. */
+static bool js_parse_debugged(const JSParseState *s)
+{
+#if JS_ENABLE_DEBUGGER
+    return s->ctx->debug_trace != NULL;
+#else
+    return false;
+#endif
+}
+
+/* Whether the body of the function can wait; its parameters are read. */
+static bool js_can_skim(const JSParseState *s, const JSFunctionDef *fd)
+{
+    return s->skim && !s->lift_mode && !js_parse_debugged(s) && fd->lower_late && fd->has_simple_parameter_list && fd->arguments_allowed &&
+        fd->func_type != JS_PARSE_FUNC_CLASS_STATIC_INIT && fd->func_type != JS_PARSE_FUNC_CLASS_CONSTRUCTOR &&
+        fd->func_type != JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR;
+}
+
+/* A function that is called where it stands, `(function () {...})()` or `!function () {...}()`, is parsed at once. */
+static bool js_called_at_once(const JSParseState *s, const uint8_t *p)
+{
+    int c;
+
+    while (p > s->buf_start && (p[-1] == ' ' || p[-1] == '\n' || p[-1] == '\t' || p[-1] == '\r'))
+        p--;
+    if (p == s->buf_start)
+        return false;
+    c = *--p;
+    if (c != '(')
+        return c == '!' || c == '~' || c == '+' || c == '-';
+    while (p > s->buf_start && (p[-1] == ' ' || p[-1] == '\n' || p[-1] == '\t' || p[-1] == '\r'))
+        p--;
+    /* else it is an argument */
+    return p == s->buf_start || !(lre_js_is_ident_next(p[-1]) || p[-1] == ')' || p[-1] == ']' || p[-1] >= 0x80);
+}
+
+/* Skims the function if it can wait: returns 1 with the token at its last '}', 0 if it has to be parsed. */
+static __exception int js_try_skim(JSParseState *s, JSFunctionDef *fd, const uint8_t *ptr)
+{
+    JSParsePos pos;
+    int r;
+
+    if (!js_can_skim(s, fd) || js_called_at_once(s, ptr))
+        return 0;
+    js_parse_get_pos(s, &pos);
+    r = js_skim_body(s, fd);
+    if (r <= 0)
+        return r;
+    fd->skim = js_malloc(s->ctx, sizeof(*fd->skim));
+    if (!fd->skim)
+        return -1;
+    *fd->skim = (JSSkimPos){
+        .offset = pos.ptr - ptr, .line = pos.line_num, .col = pos.col_num, .last_line = pos.last_line_num, .last_col = pos.last_col_num,
+        .eol = pos.ptr - pos.eol, .mark = pos.ptr - pos.mark, .line_start = pos.ptr - pos.line_start, .func_type = fd->func_type,
+        .has_own_name = fd->is_func_expr && fd->func_name != JS_ATOM_NULL, .is_module = s->is_module, .scan_all = s->scan_all,
+    };
+    fd->tdz_own_count = fd->tdz_name_count;
+    fd->tdz_done = true;
+    js_tdz_give_buffer(s->tdz, &fd->byte_code);
+    return 1;
+}
+
+/* Adds the text of the functions with a direct eval or a `with` around a skimmed one to JSSkim.whole. `start` and `end`: the text that `fd` is
+   in, if it has none of its own. Returns whether `fd` is or holds a skimmed one. */
+static bool js_skim_find_eval(JSSkim *k, const JSFunctionDef *fd, const uint8_t *start, const uint8_t *end)
+{
+    const struct list_head *el;
+    bool ret = fd->skim != NULL;
+
+    if (fd->source_len) {
+        start = (const uint8_t *)fd->source;
+        end = start + fd->source_len;
+    }
+    list_for_each(el, &fd->child_list)
+        ret |= js_skim_find_eval(k, list_entry(el, JSFunctionDef, link), start, end);
+    if (ret && (fd->has_eval_call || fd->has_with_var)) {
+        if (k->whole_count == countof(k->whole)) {
+            k->whole_count = 0;
+            start = NULL;
+            end = (const uint8_t *)UINTPTR_MAX;
+        }
+        k->whole[k->whole_count].start = start;
+        k->whole[k->whole_count++].end = end;
+        k->again = true;
+    }
+    return ret;
+}
+#endif
+
+/* The statements of a function up to its last '}', and the end of its program. `ptr`: where its text begins, which ends with the token after
+   that one; or NULL to stay at the '}', and that token is at `end`. */
+static __exception int js_parse_function_body(JSParseState *s, JSFunctionDef *fd, const uint8_t *ptr, const JSSkimPos *end)
+{
+    BlockEnv using_be;
+    int has_using_be = 0;
+
+    while (s->token.val != '}') {
+        if (js_parse_source_element(s))
+            return -1;
+        /* Check if a 'using' was encountered in the body scope */
+        if (!has_using_be && fd->scopes[fd->body_scope].has_using) {
+            has_using_be = 1;
+            push_break_entry(fd, &using_be, JS_ATOM_NULL, -1, -1, 1);
+            using_be.has_using = true;
+            using_be.using_scope_level = fd->body_scope;
+        }
+    }
+
+    if (ptr) {
+        /* save the function source code */
+        js_parse_set_source(s, fd, ptr, s->buf_ptr);
+        /* consume the '}' */
+        if (next_token(s))
+            return -1;
+    } else {
+        s->token.line_num = end->end_line;
+        s->token.col_num = end->end_col;
+    }
+
+    if (has_using_be) {
+        int label_catch = fd->scopes[fd->body_scope].using_label_catch;
+        int label_end = fd->scopes[fd->body_scope].using_label_end;
+
+        pop_break_entry(fd);
+
+        if (js_is_live_code(s)) {
+            emit_op(s, OP_drop);  /* drop catch_offset */
+            emit_op(s, OP_using_dispose_init);  /* initial error_state */
+            emit_op(s, OP_dispose_scope);
+            emit_scope(s, fd->body_scope);
+            emit_op(s, OP_using_dispose_end);
+            emit_return(s, false);
+        }
+
+        emit_label(s, label_catch);
+        emit_op(s, OP_dispose_scope);
+        emit_scope(s, fd->body_scope);
+        emit_op(s, OP_throw);
+
+        emit_label(s, label_end);
+    } else {
+        if (js_is_live_code(s)) {
+            emit_return(s, false);
+        }
+    }
+    return 0;
+}
 static __exception int js_parse_function_decl2(JSParseState *s,
                                                JSParseFunctionEnum func_type,
                                                JSFunctionKindEnum func_kind,
@@ -104583,57 +104793,24 @@ static __exception int js_parse_function_decl2(JSParseState *s,
     if (js_parse_function_check_names(s, fd, func_name))
         goto fail;
 
+#if QJS_REGVM
     {
-        BlockEnv using_be;
-        int has_using_be = 0;
+        int r = js_try_skim(s, fd, ptr);
 
-        while (s->token.val != '}') {
-            if (js_parse_source_element(s))
-                goto fail;
-            /* Check if a 'using' was encountered in the body scope */
-            if (!has_using_be && fd->scopes[fd->body_scope].has_using) {
-                has_using_be = 1;
-                push_break_entry(fd, &using_be, JS_ATOM_NULL, -1, -1, 1);
-                using_be.has_using = true;
-                using_be.using_scope_level = fd->body_scope;
-            }
-        }
-
-        /* save the function source code */
-        js_parse_set_source(s, fd, ptr, s->buf_ptr);
-
-        if (next_token(s)) {
-            /* consume the '}' */
+        if (r < 0)
             goto fail;
-        }
-
-        if (has_using_be) {
-            int label_catch = fd->scopes[fd->body_scope].using_label_catch;
-            int label_end = fd->scopes[fd->body_scope].using_label_end;
-
-            pop_break_entry(fd);
-
-            if (js_is_live_code(s)) {
-                emit_op(s, OP_drop);  /* drop catch_offset */
-                emit_op(s, OP_using_dispose_init);  /* initial error_state */
-                emit_op(s, OP_dispose_scope);
-                emit_scope(s, fd->body_scope);
-                emit_op(s, OP_using_dispose_end);
-                emit_return(s, false);
-            }
-
-            emit_label(s, label_catch);
-            emit_op(s, OP_dispose_scope);
-            emit_scope(s, fd->body_scope);
-            emit_op(s, OP_throw);
-
-            emit_label(s, label_end);
-        } else {
-            if (js_is_live_code(s)) {
-                emit_return(s, false);
-            }
+        if (r) {
+            js_parse_set_source(s, fd, ptr, s->buf_ptr);
+            if (next_token(s))
+                goto fail;
+            fd->skim->end_line = s->token.line_num;
+            fd->skim->end_col = s->token.col_num;
+            goto done;
         }
     }
+#endif
+    if (js_parse_function_body(s, fd, ptr, NULL))
+        goto fail;
 done:
     s->cur_func = lift_q;
     if (s->tdz && js_tdz_prove_tree(s->tdz, fd) < 0)
@@ -105019,6 +105196,194 @@ static bool js_parsed_code_failed(const JSFunctionDef *fd)
     return false;
 }
 
+#if QJS_REGVM
+/* The definition of a skimmed function, as js_parse_function_decl2 left it before the body. */
+static JSFunctionDef *js_late_function_def(JSContext *ctx, JSParseState *s, JSFunctionBytecode *b, const JSSkimPos *at)
+{
+    JSFunctionDef *fd = js_new_function_def(ctx, NULL, false, at->has_own_name, s->filename, b->line_num, b->col_num);
+    int i;
+
+    if (!fd)
+        return NULL;
+    s->cur_func = fd;
+    fd->outer_resolved = true;
+    fd->func_name = JS_DupAtom(ctx, b->func_name);
+    fd->lower_late = true;
+    fd->is_strict_mode = b->is_strict_mode;
+    fd->has_prototype = b->has_prototype;
+    fd->has_simple_parameter_list = true;
+    fd->func_type = at->func_type;
+    fd->func_kind = b->func_kind;
+    fd->has_this_binding = fd->has_arguments_binding = at->func_type != JS_PARSE_FUNC_ARROW;
+    fd->has_home_object = at->func_type == JS_PARSE_FUNC_METHOD || at->func_type == JS_PARSE_FUNC_GETTER || at->func_type == JS_PARSE_FUNC_SETTER;
+    fd->new_target_allowed = b->new_target_allowed;
+    fd->super_call_allowed = b->super_call_allowed;
+    fd->super_allowed = b->super_allowed;
+    fd->arguments_allowed = b->arguments_allowed;
+    fd->closure_var = b->closure_var;
+    fd->closure_var_count = b->closure_var_count;
+    for (i = 0; i < b->arg_count; i++) {
+        if (add_arg(ctx, fd, b->vardefs[i].var_name) < 0)
+            return fd;
+    }
+    fd->defined_arg_count = b->defined_arg_count;
+    if (b->func_kind == JS_FUNC_GENERATOR || b->func_kind == JS_FUNC_ASYNC_GENERATOR)
+        emit_op(s, OP_initial_yield);
+    fd->in_function_body = true;
+    push_scope(s);
+    fd->body_scope = fd->scope_level;
+    return fd;
+}
+
+/* The program of a function whose body was skimmed, for its first call: what js_late_resolve makes for the others. */
+static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
+{
+    JSParseState s1, *s = &s1;
+    JSLateBody *l = b->late;
+    JSSkimPos at;
+    JSSourceText *text = b->source_text;
+    JSFunctionDef *fd;
+    JSTDZState tdz;
+    JSSkim *skim;
+    JSParsePos pos;
+    JSValue pending;
+    struct list_head *el, *el1;
+    const char *filename;
+    uint8_t *block = NULL;
+    size_t vardefs;
+    int i, err, ret = -1;
+    const bool in_build_stack_trace = ctx->rt->in_build_stack_trace; /* js_parse_guessed sets it */
+#if JS_ENABLE_DEBUGGER
+    /* there was none when the source was compiled */
+    __typeof__(ctx->debug_trace) debug_trace = ctx->debug_trace;
+#endif
+
+    memcpy(&at, l->data, sizeof(at));
+    filename = JS_AtomToCString(ctx, b->filename);
+    if (!filename)
+        return -1;
+#if JS_ENABLE_DEBUGGER
+    ctx->debug_trace = NULL;
+#endif
+    pending = JS_GetException(ctx);
+    js_fnbc_gc_force_trace(ctx->rt, b);
+    skim = js_skim_new(ctx);
+    if (text)
+        text->ref_count++; /* js_unshare_source_texts can take it from the function */
+ again:
+    js_tdz_init(ctx, &tdz);
+    js_parse_init(ctx, s, text ? text->buf : b->source, text ? text->len : b->source_len, filename, 1);
+    s->scan_all = at.scan_all;
+    s->is_module = at.is_module;
+    s->allow_html_comments = !at.is_module;
+    s->skim = skim;
+    s->tdz = &tdz;
+    tdz.pack = true;
+#ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_PASS1
+    tdz.pack &= !check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_PASS1);
+#endif
+    pos.ptr = (const uint8_t *)b->source + at.offset;
+    pos.line_num = at.line;
+    pos.col_num = at.col;
+    pos.last_line_num = at.last_line;
+    pos.last_col_num = at.last_col;
+    pos.eol = pos.ptr - at.eol;
+    pos.mark = pos.ptr - at.mark;
+    pos.line_start = pos.ptr - at.line_start;
+    pos.got_lf = false;
+    fd = js_late_function_def(ctx, s, b, &at);
+    if (!fd)
+        goto done;
+    err = !skim || js_memory_failed(ctx) || js_parse_seek_token(s, &pos) || js_parse_function_body(s, fd, NULL, &at);
+    ctx->rt->in_build_stack_trace = in_build_stack_trace;
+    js_free(ctx, s->paren_memo);
+    free_token(s, &s->token);
+    if (!err && (js_parsed_code_failed(fd) || js_memory_failed(ctx))) {
+        js_throw_code_failed(ctx);
+        err = -1;
+    }
+    if (err || js_tdz_prove(ctx, fd, &tdz)) {
+        js_tdz_free(&tdz);
+        if (err && s->scan_guessed && !js_memory_failed(ctx)) {
+            at.scan_all = true;
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            fd->closure_var = NULL;
+            fd->closure_var_count = 0;
+            js_free_function_def(ctx, fd);
+            goto again;
+        }
+        goto done;
+    }
+
+    js_link_scopes(fd);
+    list_for_each_safe(el, el1, &fd->child_list) {
+        JSFunctionDef *fd1 = js_whole_function_def(ctx, list_entry(el, JSFunctionDef, link));
+        JSValue func;
+        int idx;
+
+        if (!fd1)
+            goto done;
+        idx = fd1->parent_cpool_idx;
+        fd1->source_text = text;
+        fd1->source_start = text ? text->buf : NULL;
+        func = js_create_function(ctx, fd1);
+        if (JS_IsException(func))
+            goto done;
+        fd->cpool[idx] = func;
+    }
+    if (resolve_variables(ctx, fd))
+        goto done;
+    /* js_resolve_outer_names found every variable that is around it */
+    JS_LATE_ASSERT(fd->closure_var == b->closure_var && fd->closure_var_count == b->closure_var_count && !fd->has_eval_call);
+    vardefs = fd->cpool_count * sizeof(b->cpool[0]);
+    block = js_malloc(ctx, vardefs + (fd->arg_count + fd->var_count) * sizeof(b->vardefs[0]) + 1);
+    if (!block || js_save_late_function(ctx, fd, b, false))
+        goto done;
+    js_free_late_body(ctx->rt, l);
+    for (i = 0; i < b->arg_count; i++) {
+        JS_FreeAtom(ctx, b->vardefs[i].var_name);
+        b->args_captured |= fd->args[i].is_captured;
+    }
+    if (fd->cpool_count)
+        memcpy(block, fd->cpool, vardefs);
+    b->cpool = (JSValue *)block;
+    b->cpool_count = fd->cpool_count;
+    b->vardefs = (JSVarDef *)(block + vardefs);
+    if (fd->arg_count)
+        memcpy(b->vardefs, fd->args, fd->arg_count * sizeof(b->vardefs[0]));
+    if (fd->var_count)
+        memcpy(b->vardefs + fd->arg_count, fd->vars, fd->var_count * sizeof(b->vardefs[0]));
+    b->var_count = fd->var_count;
+    b->var_ref_count = fd->var_ref_count;
+    b->body_block = block;
+    block = NULL;
+    fd->cpool_count = fd->arg_count = fd->var_count = 0;
+    ret = 0;
+ done:
+    js_free(ctx, block);
+    if (fd) {
+        fd->closure_var = NULL;
+        fd->closure_var_count = 0;
+        js_free_function_def(ctx, fd);
+    }
+    js_skim_free(ctx, skim);
+    js_free_source_text(ctx->rt, text);
+    JS_FreeCString(ctx, filename);
+#if JS_ENABLE_DEBUGGER
+    ctx->debug_trace = debug_trace;
+#endif
+    js_fnbc_gc_update(ctx->rt, b);
+    if (ret) {
+        JS_FreeValue(ctx, pending);
+        if (!JS_HasException(ctx))
+            JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
+    js_late_restore_exception(ctx, pending);
+    return 0;
+}
+#endif
+
 static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
                                  const char *input, size_t input_len,
                                  const char *filename, int line, int flags, int scope_idx)
@@ -105035,8 +105400,11 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     LiftPlan *lift_plan = NULL;
     JSSourceText *source_text;
     JSTDZState tdz;
+#if QJS_REGVM
+    struct JSSkim *skim = NULL;
+#endif
     int lift_phase = 0;
-    bool parse_again = false, scan_all = false, in_build_stack_trace = ctx->rt->in_build_stack_trace;
+    bool parse_again = false, scan_all = false, skim_again = false, in_build_stack_trace = ctx->rt->in_build_stack_trace;
     JSValue pending;
 
     js_parse_init(ctx, s, input, input_len, filename, line);
@@ -105119,6 +105487,9 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     if (lift_phase == 0 && !(flags & (JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_AOT_INPUT)) && js_tdz_wanted(fd))
         s->tdz = &tdz;
 #if QJS_REGVM
+    if (s->tdz && !skim && fd->lower_late && eval_type != JS_EVAL_TYPE_DIRECT && js_skim_wanted())
+        skim = js_skim_new(ctx); /* without memory for it everything is parsed */
+    s->skim = skim;
     tdz.pack = s->tdz != NULL;
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_PASS1
     tdz.pack &= !check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_PASS1);
@@ -105139,11 +105510,22 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     js_free(ctx, s->paren_memo);
     s->paren_memo = NULL;
     ctx->rt->in_build_stack_trace = in_build_stack_trace;
+#if QJS_REGVM
+    if (!err && skim && s->seen_eval)
+        js_skim_find_eval(skim, fd, s->buf_start, s->buf_end);
+    if (skim && skim->again && !js_memory_failed(ctx)) {
+        skim->again = false;
+        if (!err)
+            err = skim_again = true;
+    }
+#endif
     if (err) {
         js_tdz_free(&tdz);
-        if (s->scan_guessed) {
+        if (s->scan_guessed || skim_again) {
             /* The guess may have been wrong, and with a right one the error may still be another than that of a pattern. */
-            scan_all = true;
+            if (!skim_again)
+                scan_all = true;
+            skim_again = false;
             free_token(s, &s->token);
             js_free_function_def(ctx, fd);
             JS_FreeValue(ctx, JS_GetException(ctx));
@@ -105207,6 +105589,10 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     source_text = fd->source_text;
     fun_obj = js_create_function(ctx, fd);
     js_free_source_text(ctx->rt, source_text); /* the functions have it */
+#if QJS_REGVM
+    js_skim_free(ctx, skim);
+    skim = NULL;
+#endif
     if (JS_IsException(fun_obj))
         goto fail1;
     if (!JS_IsUninitialized(pending))
@@ -105226,6 +105612,9 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     }
     return ret_val;
  fail1:
+#if QJS_REGVM
+    js_skim_free(ctx, skim);
+#endif
     JS_FreeValue(ctx, pending);
     /* XXX: should free all the unresolved dependencies */
     if (m)
