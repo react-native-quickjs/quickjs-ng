@@ -37,17 +37,6 @@
 #include <emmintrin.h>
 #endif
 
-#if QJS_AOT_PROFILE && !defined(_WIN32)
-#include <dlfcn.h> /* dladdr */
-#if defined(__APPLE__)
-#include <mach-o/dyld.h>   /* the main image's header and slide */
-#include <mach-o/loader.h> /* LC_SYMTAB / __LINKEDIT walk, for naming static C callees */
-#include <mach-o/nlist.h>
-#else
-#include <elf.h>   /* symbol table walk, for naming static C callees */
-#include <link.h>  /* dl_iterate_phdr, for the image load base */
-#endif
-#endif
 
 #ifndef QJS_FNSAMPLE
 #define QJS_FNSAMPLE 0
@@ -58,7 +47,7 @@
 #include <ucontext.h>
 #include <sys/time.h>
 #include <time.h>
-#if !defined(_WIN32) && (QJS_AOT_PROFILE || QJS_FNSAMPLE)
+#if !defined(_WIN32) && QJS_FNSAMPLE
 #include <link.h>  /* dl_iterate_phdr, for the executable's load base */
 #endif
 #endif
@@ -845,7 +834,7 @@ struct JSRuntime {
     /* list of JSGCObjectHeader.link. List of allocated GC objects (used
        by the garbage collector) */
     struct list_head gc_obj_list;
-#if QJS_AOT || QJS_AOT_GEN
+#if QJS_AOT
     /* the bytecodes that hold a polymorphic property cache (JSFunctionBytecode.aot_poly), for its release at teardown */
     struct list_head aot_poly_list;
 #endif
@@ -1093,34 +1082,16 @@ struct JSRuntime {
     uint8_t *lower_ptr;
 #endif
 
-#if QJS_AOT_PROFILE
-    /* Nonzero when QJS_AOT_PROFILE_OUT named a file or the embedder called
-       JS_AotProfileEnable: the profiler's switch. */
-    uint8_t aot_prof_on;
-    /* Where the teardown dump goes when the embedder enabled the profiler
-       (owned; NULL: QJS_AOT_PROFILE_OUT, or no teardown dump). */
-    char *aot_prof_path;
-    /* Sampling state: the location at the previous sample and when it was
-       taken, so the interval is attributed to the code that ran in it. */
-    void *aot_prof_prev;
-    int32_t aot_prof_prev_pc;
-    int64_t aot_prof_prev_us;
-    uint8_t aot_prof_prev_valid;
-#endif
 
     /* The innermost light register frame, or NULL. Published on every light
        call and cleared on every push of a real JSStackFrame (which saves it in
        `JSStackFrame.rv_light`), so a walker can rebuild the logical stack.
        Present in the stack-only build too, where it stays NULL.
 
-       It sits before the conditional blocks below on purpose. The generated
-       unit needs its offset (a native entry publishes the frame it builds),
-       and the generator is built with QJS_AOT_GEN but not QJS_AOT, so a field
-       placed after a build-dependent member would have two different offsets
-       and the layout hash would disagree between the two builds. That
-       disagreement is silent: the engine simply refuses every unit at bind and
-       the whole unit runs interpreted. Everything the unit reads an offset of
-       must therefore precede every `#if` in this struct. */
+       It sits before the conditional blocks below on purpose: compiled code
+       reads it by its offset, and a field behind a build-dependent member has
+       another offset in an engine built with other options, which then refuses
+       the code. */
     struct JSRegRun *regvm_cur;
     uintptr_t accum_last; /* the last number given to an activation (regvm_accum_made) */
     /* The innermost frameless activation record (see JSAotFlRec). */
@@ -1483,7 +1454,7 @@ typedef void (*JSRegRootFn)(void *opaque, JSValue *regs, uint32_t nregs);
 #if QJS_REGVM
 static void regvm_light_walk(struct JSRegRun *lf, JSRegRootFn fn, void *opaque);
 #endif
-#if QJS_AOT || QJS_AOT_GEN || QJS_AOT_PROFILE
+#if QJS_AOT
 static int ss_src; static void regvm_fl_roots(JSRuntime *rt, JSRegRootFn fn, void *opaque);
 #endif
 
@@ -1503,7 +1474,7 @@ static void regvm_for_each_root_range(JSRuntime *rt, JSRegRootFn fn,
 #if QJS_REGVM
     regvm_light_walk(regvm_light_head(rt->regvm_cur), fn, opaque);
 #endif
-#if QJS_AOT || QJS_AOT_GEN || QJS_AOT_PROFILE
+#if QJS_AOT
     ss_src = 1; regvm_fl_roots(rt, fn, opaque); ss_src = 0;
 #endif
 #if QJS_JIT
@@ -2246,142 +2217,12 @@ struct JSPutAddEntry {
 /* The layout facts the generated unit is compiled against. The struct and its
    hash live in quickjs-aot-rt.h so the engine and the unit share one definition;
    the runtime header is included as soon as any AOT feature is on. */
-#if QJS_AOT || QJS_AOT_GEN || QJS_AOT_PROFILE
+#if QJS_AOT
 #include "quickjs-aot-rt.h"
 void js_aot_gen_layout(JSAotGenLayout *out);
 unsigned js_aot_gen_bc_version(void);
 #endif
 
-#if QJS_AOT_PROFILE
-/* AOT profiler, built with `-DQJS_AOT_PROFILE=1`. Records attach lazily to
-   their bytecode and are dumped at runtime teardown when QJS_AOT_PROFILE_OUT
-   names a file. */
-
-/* One property site: the receiver shapes observed and how often each was seen.
-   Identity only; the profiler holds no shape references. */
-typedef struct JSAotProfSite {
-    uint32_t count;
-    int32_t pc;            /* regvm offset of the first op that filled it */
-    uint8_t nshapes;
-    /* Which cache kinds fills of this site installed, one bit per REG_PIC_*
-       value: a reader that wants an own slot at a fixed offset must not group a
-       site that also filled a prototype read or an add-transition store. */
-    uint8_t kinds;
-    JSShape *shapes[4];
-    uint32_t shape_hits[4];
-    /* The slot each recorded shape put the site's property in, or -1 when the
-       fill was not an own data slot. */
-    int16_t shape_slots[4];
-    /* Executions of a store through this site, counted on every path (own-slot hit, add-transition hit, the engine store) and classified:
-       a store that overwrote an own writable data property, one that added the property, or anything else. The distinct hashed shapes
-       and transitions are kept (4 each); `arest` counts the ones that did not fit. */
-    uint64_t aown, aadd, aother, arest;
-    int32_t apc;
-    struct { JSShape *sh; int16_t slot; uint32_t n; } ao[4];
-    struct { JSShape *pre, *post; int16_t slot; uint32_t n; } ax[4];
-    /* Executions of a read through this site and the receiver shapes seen (4); `rrest` counts the reads of a fifth shape or of a value
-       that is not an object with a hashed shape. */
-    uint64_t rtotal, rrest;
-    int32_t rpc;
-    struct { JSShape *sh; uint32_t n; } rs[4];
-} JSAotProfSite;
-
-typedef struct JSAotProfCallee {
-    uint8_t kind;          /* 1 = bytecode, 2 = C function, 3 = other, 4 = `X.call` of bytecode X, 5 = `X.apply` of bytecode X */
-    uint8_t digest[16];    /* kind 1, 4, 5: the callee's own aot digest */
-    void *cfn;             /* kind 2: c_function.generic */
-    int16_t magic;         /* kind 2; kind 5: the length of every array applied, -1 when it varied or was not a packed array */
-    uint8_t cproto;        /* kind 2 */
-    uint32_t hits;
-} JSAotProfCallee;
-
-typedef struct JSAotProfCall {
-    uint32_t pc;           /* regvm offset just past the call opcode */
-    uint32_t count;
-    uint8_t argc_min, argc_max;
-    uint8_t ncallee;
-    JSAotProfCallee callee[4];
-    /* What the calls at this site returned, recorded on the return path into
-       the caller. `res_count` is how many returns were seen; a site is only
-       trustworthy when it equals `count` (a call that threw, or a path that is
-       not instrumented, leaves it short). */
-    uint32_t res_count;
-    uint16_t res_types;    /* AOT_TYPE_* of the returned values */
-    uint8_t res_has_num, res_frac, res_negzero;
-    double res_min, res_max;
-} JSAotProfCall;
-
-typedef struct JSAotProfPc {
-    uint16_t types;        /* AOT_TYPE_* of the value defined at this pc */
-    uint8_t has_num;
-    uint8_t frac;          /* a non-integral number was seen */
-    uint8_t negzero;       /* -0 was seen */
-    uint8_t elem_kinds;    /* AOT_ELEM_* stored/loaded at an element pc */
-    uint8_t packed_kinds;  /* AOT_PK_*: the storage kinds of the arrays seen at this element pc */
-    uint16_t alloc_props;  /* final property count at an allocation pc */
-    uint16_t ta_classes;   /* bit k: a typed array of class JS_CLASS_UINT8C_ARRAY + k was accessed here */
-    uint8_t rmulti;        /* objects of more than one shape were defined here */
-    JSShape *rshape;       /* the shape of the objects defined here (referenced until the dump) */
-    /* A spread (copy_props) at this pc: the source objects' shape (referenced until the dump), set to multi by a
-       second shape, an unhashed one or a source that is not a plain object; and how many times it ran. */
-    JSShape *sshape;
-    uint8_t smulti;
-    uint32_t scount;
-    double num_min;
-    double num_max;
-} JSAotProfPc;
-
-typedef struct JSAotProfFunc {
-    uint64_t ops;
-    uint32_t entries;
-    int32_t last_pc;       /* regvm offset of the instruction about to run */
-    uint32_t *loop_iters;  /* indexed by regvm offset; size loop_n */
-    uint16_t *reg_types;   /* bitmask by register; size reg_n */
-    int32_t *reg_pc;       /* regvm offset of the first write to each register */
-    JSAotProfPc *pcs;      /* by defining instruction; size pc_n */
-    uint8_t *cov;          /* executed-instruction bitmap; size (len+7)/8 */
-    int32_t cov_n;         /* regvm_len */
-    uint32_t *br_taken;    /* taken count by branch pc; size pc_n */
-    uint32_t *br_total;    /* executions by branch pc; size pc_n */
-    uint32_t *pc_samples;  /* sampler hits by pc; size pc_n */
-    uint32_t *pc_exec;     /* executions by instruction pc (saturating); size pc_n */
-    uint64_t sample_us;    /* total sampled self time, microseconds */
-    JSAotProfSite *sites;  /* size nsites */
-    JSAotProfCall *calls;
-    int ncalls;
-    int calls_cap;
-    int loop_n;
-    int reg_n;
-    int pc_n;
-    int nsites;
-} JSAotProfFunc;
-
-/* Type classes accumulated in reg_types. */
-#define AOT_TYPE_FLOAT   (1u << 0)
-#define AOT_TYPE_INT     (1u << 1)
-#define AOT_TYPE_OBJECT  (1u << 2)
-#define AOT_TYPE_STRING  (1u << 3)
-#define AOT_TYPE_BOOL    (1u << 4)
-#define AOT_TYPE_UNDEF   (1u << 5)
-#define AOT_TYPE_BIGINT  (1u << 6)
-#define AOT_TYPE_OTHER   (1u << 7)
-
-/* Element kinds seen at an element access site. */
-#define AOT_ELEM_INT    (1u << 0)
-#define AOT_ELEM_FLOAT  (1u << 1)
-#define AOT_ELEM_OBJECT (1u << 2)
-#define AOT_ELEM_MIXED  (1u << 3)
-#define AOT_ELEM_HOLEY  (1u << 4)
-#define AOT_ELEM_TA     (1u << 5)  /* a typed array's element */
-#define AOT_ELEM_BOOL   (1u << 6)
-
-/* Storage kinds of the JS_CLASS_ARRAY receivers seen at an element access site. 0 means the site
-   recorded no array storage kind (an engine built without the flag, or a profile that predates the
-   field), so compiled code forms no packed region from it. */
-#define AOT_PK_I32      (1u << 0)
-#define AOT_PK_F64      (1u << 1)
-#define AOT_PK_GENERIC  (1u << 2)
-#endif /* QJS_AOT_PROFILE */
 
 /* One polymorphic property cache entry: the receiver shape, the property's
    byte offset in its object, and whether it may be written (kind 1 = readable
@@ -2624,17 +2465,13 @@ typedef struct JSFunctionBytecode {
 #if QJS_JIT
     struct JSJitFn *jit;    /* what the JIT knows about the function: counters, feedback, all of its code; NULL until it is warm */
 #endif
-#if QJS_AOT_PROFILE
-    /* AOT profiler record. Lazily allocated, owned by this bytecode. */
-    JSAotProfFunc *aot_prof;
-#endif
 #if QJS_REGVM
     /* The stack pc of the instruction at each register-bytecode offset (-1 off
        instruction starts), for building the register-keyed pc2line table. Freed
        once that is built; a profile build keeps it. */
     int32_t *regvm_src_pc;
 #endif
-#if QJS_AOT || QJS_AOT_GEN
+#if QJS_AOT
     /* AOT runtime: the generated entry bound to this function, or NULL, and
        its index in the unit's table so a disabled function can be recognised
        at the entry. `aot_state` is 0 unknown, 1 bound, 2 known-absent, set
@@ -2687,125 +2524,10 @@ typedef struct JSSourceText {
     void *free_buf_opaque;
 } JSSourceText;
 
-#if QJS_AOT || QJS_AOT_GEN
+#if QJS_AOT
 void js_aot_poly_free_all(JSRuntime *rt);
 #endif
 
-#if QJS_AOT_PROFILE
-static JSAotProfFunc *js_aot_prof_ensure(JSRuntime *rt, JSFunctionBytecode *b);
-static int js_aot_prof_enter(JSFunctionBytecode *b);
-#if !QJS_REGVM_THREAD
-static void js_aot_prof_op(JSFunctionBytecode *b, uint8_t *rpc, uint8_t **pprev);
-#endif
-static void js_aot_prof_pic(JSFunctionBytecode *b, int site, JSShape *shape,
-                            int kind, int slot);
-static void js_aot_prof_reg(JSFunctionBytecode *b, int reg, JSValue v);
-static void js_aot_prof_spread(JSFunctionBytecode *b, JSValueConst src);
-#define AOT_STORE_OWN 0
-#define AOT_STORE_ADD 1
-#define AOT_STORE_OTHER 2
-static void js_aot_prof_store(JSFunctionBytecode *b, int site, JSShape *pre, JSShape *post, int slot, int cls);
-static void js_aot_prof_rhit(JSFunctionBytecode *b, int site, JSValue recv);
-static void js_aot_prof_elem(JSFunctionBytecode *b, JSValue v, int holey);
-static void js_aot_prof_put(JSFunctionBytecode *b, JSValue o, JSValue k);
-static void js_aot_prof_packed(JSFunctionBytecode *b, JSObject *o);
-static void js_aot_prof_alloc(JSFunctionBytecode *b, uint32_t props);
-/* The element-store site's storage-kind record: inline, so a build without the profiler pays
-   nothing and a profiling build pays one test when profiling is switched off. */
-static inline void js_aot_prof_store_packed(JSFunctionBytecode *b, JSObject *o)
-{
-    if (b->aot_prof != NULL && b->realm->rt->aot_prof_on)
-        js_aot_prof_packed(b, o);
-}
-static void js_aot_prof_call(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc,
-                             JSValue fn, int argc);
-static int js_aot_prof_arglist_len(JSValueConst a);
-/* the argument count of a call that applies array `a`: its length, or 255 (no fixed count) */
-#define js_aot_prof_arglist_len_or(a_) (js_aot_prof_arglist_len(a_) < 0 ? 255 : js_aot_prof_arglist_len(a_))
-static void js_aot_prof_call_this(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc,
-                                  JSValue fn, JSValue thisv, int argc, const JSValue *argv);
-static void js_aot_prof_call_result(JSFunctionBytecode *b, uint8_t *rip,
-                                    JSValue v);
-#if QJS_REGVM_THREAD
-static void js_aot_prof_tick(JSFunctionBytecode *b, uint8_t *rpc);
-static void js_aot_prof_taken(JSFunctionBytecode *b, uint8_t *rpc);
-static void js_aot_prof_edge(JSFunctionBytecode *b, uint8_t *target);
-#endif
-static void js_aot_prof_free(JSRuntime *rt, JSFunctionBytecode *b);
-static void js_aot_digest(JSFunctionBytecode *b, uint8_t out[16]);
-void js_aot_prof_dump(JSRuntime *rt);
-void js_aot_prof_sample(JSRuntime *rt, JSFunctionBytecode *b, int pc);
-
-/* `aot_prev_rpc`: per-activation local in js_regvm_execute, for loop detection. */
-#define AOT_PROF_ON(b_)             ((b_)->realm->rt->aot_prof_on)
-#if !QJS_REGVM_THREAD
-#define AOT_PROF_OP(b_, rpc_) \
-        do { if (unlikely(AOT_PROF_ON(b_))) \
-                 js_aot_prof_op((b_), (rpc_), &aot_prev_rpc); } while (0)
-#else
-#define AOT_PROF_OP(b_, rpc_)       ((void)0)
-#endif
-#define AOT_PROF_ENTER(b_) \
-        do { if (unlikely(AOT_PROF_ON(b_))) js_aot_prof_enter(b_); } while (0)
-#define AOT_PROF_PIC(b_, s_, sh_, k_, sl_) \
-        do { if (unlikely(AOT_PROF_ON(b_))) \
-                 js_aot_prof_pic((b_), (s_), (sh_), (k_), (sl_)); } while (0)
-#define AOT_PROF_REG(b_, d_, v_) \
-        do { if (unlikely(AOT_PROF_ON(b_))) js_aot_prof_reg((b_), (d_), (v_)); } while (0)
-#define AOT_PROF_SPREAD(b_, src_) \
-        do { if (unlikely(AOT_PROF_ON(b_))) js_aot_prof_spread((b_), (src_)); } while (0)
-/* While profiling, a read site keeps its generic handler: the own-slot handler would serve the read without the profile seeing it. */
-#define AOT_PROF_QUICKEN(b_) (!AOT_PROF_ON(b_))
-#define AOT_PROF_STORE(b_, s_, pre_, post_, sl_, cls_) \
-        do { if (unlikely(AOT_PROF_ON(b_))) \
-                 js_aot_prof_store((b_), (s_), (pre_), (post_), (sl_), (cls_)); } while (0)
-#define AOT_PROF_RHIT(b_, s_, recv_) \
-        do { if (unlikely(AOT_PROF_ON(b_))) js_aot_prof_rhit((b_), (s_), (recv_)); } while (0)
-#define AOT_PROF_ELEM(b_, v_, h_) \
-        do { if (unlikely(AOT_PROF_ON(b_))) js_aot_prof_elem((b_), (v_), (h_)); } while (0)
-#define AOT_PROF_PACKED(b_, o_) \
-        do { if (unlikely(AOT_PROF_ON(b_))) js_aot_prof_packed((b_), (o_)); } while (0)
-#define AOT_PROF_PUT(b_, o_, k_) \
-        do { if (unlikely(AOT_PROF_ON(b_))) js_aot_prof_put((b_), (o_), (k_)); } while (0)
-#define AOT_PROF_ALLOC(b_, n_) \
-        do { if (unlikely(AOT_PROF_ON(b_))) js_aot_prof_alloc((b_), (n_)); } while (0)
-#define AOT_PROF_CALL(c_, b_, pc_, fn_, na_) \
-        do { if (unlikely(AOT_PROF_ON(b_))) \
-                 js_aot_prof_call((c_), (b_), (pc_), (fn_), (na_)); } while (0)
-/* A method call: also records what `f.call(...)` and `f.apply(...)` are applied to, see js_aot_prof_call_this. */
-#define AOT_PROF_CALLM(c_, b_, pc_, fn_, this_, na_, argv_) \
-        do { if (unlikely(AOT_PROF_ON(b_))) \
-                 js_aot_prof_call_this((c_), (b_), (pc_), (fn_), (this_), (na_), (argv_)); } while (0)
-/* A bytecode callee returned `v_` into frame `c_` (a regvm frame) resuming at
-   `rip_`: record it against the call site that ends there. */
-#define AOT_PROF_CALL_RESULT(c_, rip_, v_) \
-        do { if (unlikely(AOT_PROF_ON((c_)->b))) \
-                 js_aot_prof_call_result((c_)->b, (rip_), (v_)); } while (0)
-/* The threaded chain. `d_` is a register operand: a byte offset into the
-   register file, so its index is the offset divided by the value size. */
-#define AOT_PROF_TICK(f_, ip_) \
-        do { if (unlikely(AOT_PROF_ON((f_)->b))) \
-                 js_aot_prof_tick((f_)->b, (ip_)); } while (0)
-#define AOT_PROF_EDGE(f_, ip_, off_) \
-        do { if ((off_) < 0 && unlikely(AOT_PROF_ON((f_)->b))) \
-                 js_aot_prof_edge((f_)->b, (ip_) + (off_)); } while (0)
-/* `d_` is a register operand, a byte offset. */
-#define AOT_PROF_REG_T(f_, d_, v_) \
-        do { if (unlikely(AOT_PROF_ON((f_)->b))) \
-                 js_aot_prof_reg((f_)->b, (int)((d_) / (int)sizeof(JSValue)), \
-                                 (v_)); } while (0)
-#define AOT_PROF_TAKEN(f_, ip_) \
-        do { if (unlikely(AOT_PROF_ON((f_)->b))) \
-                 js_aot_prof_taken((f_)->b, (ip_)); } while (0)
-/* The same for an instruction's FIRST destination when it has two (`get_field_chain`): the P record of the instruction's pc belongs to the
-   second, so the first is filed one byte on, a pc no instruction starts at. */
-#define AOT_PROF_REG_T1(f_, d_, v_) \
-        do { if (unlikely(AOT_PROF_ON((f_)->b))) { \
-                 JSAotProfFunc *pf1_ = (f_)->b->aot_prof; \
-                 if (pf1_) { pf1_->last_pc++; \
-                     js_aot_prof_reg((f_)->b, (int)((d_) / (int)sizeof(JSValue)), (v_)); \
-                     pf1_->last_pc--; } } } while (0)
-#else
 /* Only register code expands these, so a stack-only build never needs them. */
 #if QJS_REGVM
 #define AOT_PROF_OP(b_, rpc_)       ((void)0)
@@ -2834,7 +2556,6 @@ void js_aot_prof_sample(JSRuntime *rt, JSFunctionBytecode *b, int pc);
 #define AOT_PROF_PUT(b_, o_, k_)    ((void)0)
 #define AOT_PROF_ALLOC(b_, n_)      ((void)0)
 #endif
-#endif
 
 /* The register file a frame of `b` holds: the program's own count, widened to
    the count the unit compiled the body for when a unit is bound (see
@@ -2857,9 +2578,7 @@ static inline uint32_t regvm_frame_regs(const JSFunctionBytecode *b)
    supplies `JSAotFn`/`JSAotEntry`/`QJS_AOT_ABI` and the entry points to both
    the engine and the generated unit; JSRegRun is opaque there. */
 #include "quickjs-aot-rt.h"
-#if !QJS_AOT_PROFILE
 static void js_aot_digest(JSFunctionBytecode *b, uint8_t out[16]);
-#endif
 static void js_aot_bind(JSFunctionBytecode *b);
 static int aot_unit_present(void);
 static uint32_t js_aot_head(const JSFunctionBytecode *b);
@@ -3892,9 +3611,6 @@ static bool js_look_release(JSRuntime *rt);
 static inline bool js_look_release(JSRuntime *rt) { return false; }
 #endif
 static void js_free_shape_null(JSRuntime *rt, JSShape *sh);
-#if QJS_AOT_PROFILE
-static void aot_note_shape_freed(JSShape *sh);
-#endif
 static inline JSShapeProperty *find_own_property(JSProperty **ppr, JSObject *p,
                                                  JSAtom atom);
 /* The properties of `sh` are about to change where it stands, at the same address: the stub cache's entries that name it retire. */
@@ -5738,7 +5454,7 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
 
     init_list_head(&rt->context_list);
     init_list_head(&rt->gc_obj_list);
-#if QJS_AOT || QJS_AOT_GEN
+#if QJS_AOT
     init_list_head(&rt->aot_poly_list);
 #endif
 #if QJS_REGVM
@@ -5776,12 +5492,6 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     rt->drc_malloc_mark = rt->malloc_state.malloc_size + ((size_t)4 << 20);
 #endif
 
-#if QJS_AOT_PROFILE
-    {
-        const char *prof_out = getenv("QJS_AOT_PROFILE_OUT");
-        rt->aot_prof_on = (prof_out && prof_out[0]) ? 1 : 0;
-    }
-#endif
     /* Every build compiles at run time with the fast mode. Optimised register
        bytecode comes from qjsc; a program loaded from it is what profiles and
        AOT units are keyed by. */
@@ -6895,12 +6605,6 @@ void JS_FreeRuntime(JSRuntime *rt)
     if (getenv("QJS_REGVM_COUNTS"))
         js_regvm_count_dump();
 #endif
-#if QJS_AOT_PROFILE
-    if (rt->aot_prof_on)
-        js_aot_prof_dump(rt);
-    js_free_rt(rt, rt->aot_prof_path);
-    rt->aot_prof_path = NULL;
-#endif
 #if QJS_AOT
     if (getenv("QJS_AOT_STATS")) {
         js_aot_stats_dump(rt);
@@ -6991,7 +6695,7 @@ void JS_FreeRuntime(JSRuntime *rt)
     }
     aot_run_free(rt);
 #endif
-#if QJS_AOT || QJS_AOT_GEN
+#if QJS_AOT
     /* Release the polymorphic caches' shape references before the final
        collection, like the site callee references above: a bytecode that is
        collected below cannot release them itself, and a counted shape would
@@ -7126,7 +6830,7 @@ void JS_FreeRuntime(JSRuntime *rt)
             JS_FreeAtomRT(rt, cl->class_name);
         }
     }
-#if QJS_AOT || QJS_AOT_GEN
+#if QJS_AOT
     js_free_rt(rt, rt->aot_bound);
 #endif
 #if QJS_AOT
@@ -11330,9 +11034,6 @@ static void js_free_shape0(JSRuntime *rt, JSShape *sh)
     js_aot_shape_stat[0]++;
     if (sh->aot_observed) js_aot_shape_stat[1]++;
 #endif
-#if QJS_AOT_PROFILE
-    aot_note_shape_freed(sh);
-#endif
     if (sh->is_hashed)
         js_shape_hash_unlink(rt, sh);
     if (sh->proto != NULL) {
@@ -11571,7 +11272,7 @@ static void regvm_pic_entry_reset(JSRuntime *rt, JSRegPIC *e, JSShape **pholder)
 
 /* Free the whole register PIC of a function bytecode (finalizer path; RT-only).
    Mirrors js_free_ic_table and is called from the same place. */
-#if QJS_AOT || QJS_AOT_GEN
+#if QJS_AOT
 /* Release every polymorphic property cache still attached to a live bytecode,
    at runtime teardown. A bytecode can outlive the objects whose shapes its
    cache pinned, so those references must go before the runtime checks that
@@ -12283,9 +11984,6 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
                 prop_hash_end(sh)[-h - 1] = i + 1;
             }
         }
-#if QJS_AOT_PROFILE
-        aot_note_shape_freed(old_sh);
-#endif
         js_free(ctx, get_alloc_from_shape(old_sh));
         /* A shape allocation was released outside js_free_shape0, so advance
            shape_free_epoch too, or a stub cache entry keyed on this address
@@ -12297,9 +11995,6 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
             ctx->rt->shape_obs_epoch++;
     } else {
         /* only resize the properties */
-#if QJS_AOT_PROFILE
-        aot_note_shape_freed(sh);
-#endif
         list_del(&sh->header.link);
         sh_alloc = js_realloc(ctx, get_alloc_from_shape(sh),
                               get_shape_size(new_hash_size, new_size));
@@ -12391,9 +12086,6 @@ static int compact_properties(JSContext *ctx, JSObject *p)
 
     js_aot_layout_leave(ctx->rt, p->shape);
     p->shape = sh;
-#if QJS_AOT_PROFILE
-    aot_note_shape_freed(old_sh);
-#endif
     js_free(ctx, get_alloc_from_shape(old_sh));
     /* see resize_properties above */
     ctx->rt->shape_free_epoch++;
@@ -20425,11 +20117,7 @@ static bool js_get_fast_array_element(JSContext *ctx, JSObject *p,
    A named read of an absent property (`config.key` when there is no key) fills no cache, so
    this check keeps it off the cache-fill path. */
 /* The profiling build keeps the absent read on the generic path, so its recorded misses are unchanged. */
-#if QJS_AOT_PROFILE
-#define JS_PLAIN_ABSENT_READ 0
-#else
 #define JS_PLAIN_ABSENT_READ 1
-#endif
 static inline bool js_plain_chain_absent(JSObject *p, JSAtom atom)
 {
     JSProperty *pr;
@@ -22626,276 +22314,6 @@ static inline void js_aot_mark_prototype(JSRuntime *rt, JSObject *p)
     }
 }
 
-#if QJS_AOT_PROFILE
-/* What the program stored into the slots of each shape, noted at the hooks every store passes: the
-   types, and the shape of an object value (one, or "several"). The profile dump merges it with the
-   heap walk, which cannot see objects that are not on the collector's list or values that were
-   overwritten. */
-#define AOT_NOTE_SLOTS 32
-typedef struct AotNote {
-    JSShape *sh;
-    uint16_t types[AOT_NOTE_SLOTS];
-    JSShape *vs[AOT_NOTE_SLOTS];
-    uint8_t multi[AOT_NOTE_SLOTS];
-} AotNote;
-static AotNote *aot_notes;
-static int aot_nnotes, aot_capnotes;
-static uint16_t aot_tag_class(JSValue v);
-
-/* The notes name shapes by address and hold no reference (a counted one would turn every in-place shape edit into a copy). A freed shape is
-   taken out at its free (aot_note_shape_freed): its note is deleted, so a new shape at the same address starts a new note, and a note slot
-   that named it as the value shape becomes "several". The notes array holds only live shapes (a deleted note's place takes the last note), so
-   a program that makes and frees shapes all the time keeps it as small as its live shapes. Two open-addressed tables find a shape's note and
-   the live shapes that were noted as a value shape; a deletion leaves a tombstone, and a table is rebuilt without them when it fills. */
-#define AOT_NH_TOMB (-1)
-#define AOT_VH_TOMB ((uintptr_t)1)
-static int32_t *aot_nh;          /* shape -> note index + 1, or AOT_NH_TOMB */
-static uintptr_t *aot_vh;        /* shapes noted as a value shape, or AOT_VH_TOMB */
-static uint32_t aot_nh_mask, aot_vh_mask, aot_nh_used, aot_vh_used;  /* used: live entries plus tombstones */
-static int aot_note_last = -1;   /* the note aot_note_of found last */
-
-static uint32_t aot_ph(const void *p, uint32_t mask)
-{
-    return (uint32_t)(((uintptr_t)p >> 4) * 0x9E3779B1u >> 7) & mask;
-}
-
-static void aot_vh_add(JSShape *sh)
-{
-    uint32_t h, tomb = UINT32_MAX;
-    if (aot_vh == NULL || (aot_vh_used + 1) * 2 > aot_vh_mask + 1) {
-        uintptr_t *old = aot_vh;
-        uint32_t om = aot_vh_mask, live = 0, nm = 1023, i;
-        uintptr_t *nt;
-        for (i = 0; old && i <= om; i++)
-            live += old[i] > AOT_VH_TOMB;
-        while ((live + 1) * 4 > nm + 1)
-            nm = nm * 2 + 1;
-        nt = (calloc)((size_t)nm + 1, sizeof(*nt));
-        if (nt == NULL)
-            return;
-        for (i = 0; old && i <= om; i++)
-            if (old[i] > AOT_VH_TOMB) {
-                h = aot_ph((void *)old[i], nm);
-                while (nt[h]) h = (h + 1) & nm;
-                nt[h] = old[i];
-            }
-        (free)(old);
-        aot_vh = nt;
-        aot_vh_mask = nm;
-        aot_vh_used = live;
-    }
-    h = aot_ph(sh, aot_vh_mask);
-    while (aot_vh[h]) {
-        if (aot_vh[h] == (uintptr_t)sh)
-            return;
-        if (aot_vh[h] == AOT_VH_TOMB && tomb == UINT32_MAX)
-            tomb = h;
-        h = (h + 1) & aot_vh_mask;
-    }
-    if (tomb != UINT32_MAX) {
-        aot_vh[tomb] = (uintptr_t)sh;
-    } else {
-        aot_vh[h] = (uintptr_t)sh;
-        aot_vh_used++;
-    }
-}
-
-/* Takes `sh` out of the value-shape table; whether it was there. */
-static int aot_vh_del(JSShape *sh)
-{
-    uint32_t h;
-    if (aot_vh == NULL)
-        return 0;
-    h = aot_ph(sh, aot_vh_mask);
-    while (aot_vh[h]) {
-        if (aot_vh[h] == (uintptr_t)sh) {
-            aot_vh[h] = AOT_VH_TOMB;
-            return 1;
-        }
-        h = (h + 1) & aot_vh_mask;
-    }
-    return 0;
-}
-
-/* The table entry of the note at `idx`. */
-static uint32_t aot_nh_slot(int idx)
-{
-    uint32_t h = aot_ph(aot_notes[idx].sh, aot_nh_mask);
-    while (aot_nh[h] != idx + 1)
-        h = (h + 1) & aot_nh_mask;
-    return h;
-}
-
-static int aot_nh_find(JSShape *sh)
-{
-    uint32_t h;
-    if (aot_nh == NULL)
-        return -1;
-    h = aot_ph(sh, aot_nh_mask);
-    while (aot_nh[h]) {
-        if (aot_nh[h] > 0 && aot_notes[aot_nh[h] - 1].sh == sh)
-            return aot_nh[h] - 1;
-        h = (h + 1) & aot_nh_mask;
-    }
-    return -1;
-}
-
-/* Enters the note at `idx` (already in aot_notes) into the table; 0 when the table could not grow. */
-static int aot_nh_insert(JSShape *sh, int idx)
-{
-    uint32_t h;
-    if (aot_nh == NULL || (aot_nh_used + 1) * 2 > aot_nh_mask + 1) {
-        uint32_t nm = 1023, i;
-        int32_t *nt;
-        while ((uint32_t)(aot_nnotes + 1) * 4 > nm + 1)
-            nm = nm * 2 + 1;
-        nt = (calloc)((size_t)nm + 1, sizeof(*nt));
-        if (nt == NULL)
-            return 0;
-        for (i = 0; i < (uint32_t)aot_nnotes; i++) {
-            if (i == (uint32_t)idx)
-                continue;
-            h = aot_ph(aot_notes[i].sh, nm);
-            while (nt[h]) h = (h + 1) & nm;
-            nt[h] = (int32_t)i + 1;
-        }
-        (free)(aot_nh);
-        aot_nh = nt;
-        aot_nh_mask = nm;
-        aot_nh_used = (uint32_t)aot_nnotes - 1;
-    }
-    h = aot_ph(sh, aot_nh_mask);
-    while (aot_nh[h] > 0) h = (h + 1) & aot_nh_mask;
-    if (aot_nh[h] == 0)
-        aot_nh_used++;
-    aot_nh[h] = idx + 1;
-    return 1;
-}
-
-static void aot_note_shape_freed(JSShape *sh)
-{
-    int i, last;
-    if (aot_nnotes == 0)
-        return;
-    if ((i = aot_nh_find(sh)) >= 0) {
-        aot_nh[aot_nh_slot(i)] = AOT_NH_TOMB;
-        last = aot_nnotes - 1;
-        if (i != last) {
-            aot_nh[aot_nh_slot(last)] = i + 1;
-            aot_notes[i] = aot_notes[last];
-        }
-        aot_nnotes--;
-        aot_note_last = -1;
-    }
-    if (aot_vh_del(sh)) {
-        int k, sl;
-        for (k = 0; k < aot_nnotes; k++)
-            for (sl = 0; sl < AOT_NOTE_SLOTS; sl++)
-                if (aot_notes[k].vs[sl] == sh) {
-                    aot_notes[k].vs[sl] = NULL;
-                    aot_notes[k].multi[sl] = 1;
-                }
-    }
-}
-
-static AotNote *aot_note_of(JSShape *sh)
-{
-    int i;
-    if (aot_note_last >= 0 && aot_notes[aot_note_last].sh == sh)
-        return &aot_notes[aot_note_last];
-    if ((i = aot_nh_find(sh)) >= 0)
-        goto found;
-    if (aot_nnotes == aot_capnotes) {
-        int nc = aot_capnotes ? aot_capnotes * 2 : 64;
-        AotNote *nn = (realloc)(aot_notes, sizeof(*nn) * (size_t)nc);
-        if (nn == NULL)
-            return NULL;
-        aot_notes = nn;
-        aot_capnotes = nc;
-    }
-    memset(&aot_notes[aot_nnotes], 0, sizeof(aot_notes[0]));
-    aot_notes[aot_nnotes].sh = sh;
-    i = aot_nnotes++;
-    if (!aot_nh_insert(sh, i)) {
-        aot_nnotes--;
-        return NULL;
-    }
-found:
-    aot_note_last = i;
-    return &aot_notes[i];
-}
-
-static void aot_note_slot(JSShape *sh, uint32_t slot, JSValue v)
-{
-    AotNote *n;
-    uint16_t bit;
-    if (slot >= AOT_NOTE_SLOTS || (n = aot_note_of(sh)) == NULL)
-        return;
-    bit = aot_tag_class(v);
-    n->types[slot] |= bit;
-    if (bit == AOT_TYPE_OBJECT) {
-        JSShape *vsh = JS_VALUE_GET_OBJ(v)->shape;
-        if (n->vs[slot] == NULL) {
-            n->vs[slot] = vsh;
-            aot_vh_add(vsh);
-        }
-        else if (n->vs[slot] != vsh)
-            n->multi[slot] = 1;
-    }
-}
-
-static void aot_note_object(JSObject *p, uint32_t from)
-{
-    const JSShapeProperty *prs = get_shape_prop(p->shape);
-    uint32_t i, n = p->shape->prop_count;
-    /* the slot of an accessor or of a property made on first use holds no value */
-    for (i = from; i < n && i < AOT_NOTE_SLOTS; i++)
-        if ((prs[i].flags & JS_PROP_TMASK) == JS_PROP_NORMAL)
-            aot_note_slot(p->shape, i, p->prop[i].u.value);
-}
-
-/* The stores each global binding saw: how many, and the last value's type (and number, when it is one). A global stored
-   after its first assignment is not a constant, whatever one read of it saw. The atom is held until the dump. */
-#define AOT_GW_MAX 4096
-typedef struct AotGW {
-    JSAtom atom;
-    uint32_t writes;
-    uint16_t types;
-    double val;
-} AotGW;
-static AotGW aot_gw[AOT_GW_MAX];
-static int aot_ngw;
-
-static void aot_note_gwrite(JSRuntime *rt, JSAtom atom, JSValue v)
-{
-    static int last = -1;
-    int i;
-    AotGW *g;
-    if (last >= 0 && aot_gw[last].atom == atom) {
-        i = last;
-    } else {
-        for (i = 0; i < aot_ngw; i++)
-            if (aot_gw[i].atom == atom)
-                break;
-        if (i == aot_ngw) {
-            if (aot_ngw == AOT_GW_MAX)
-                return;
-            aot_gw[aot_ngw].atom = JS_DupAtomRT(rt, atom);
-            aot_gw[aot_ngw].writes = 0;
-            aot_gw[aot_ngw].types = 0;
-            aot_gw[aot_ngw].val = 0;
-            aot_ngw++;
-        }
-        last = i;
-    }
-    g = &aot_gw[i];
-    if (g->writes != UINT32_MAX)
-        g->writes++;
-    g->types = aot_tag_class(v);
-    g->val = g->types == AOT_TYPE_FLOAT ? JS_VALUE_GET_FLOAT64(v)
-             : g->types == AOT_TYPE_INT ? (double)JS_VALUE_GET_INT(v) : 0;
-}
-#endif
 
 /* Whether `v` keeps the promise `claim` makes about a slot. */
 static inline bool js_aot_claim_ok(JSValue v, uint8_t claim)
@@ -23075,9 +22493,6 @@ static __attribute__((noinline)) void js_aot_gwrite_slow(JSRuntime *rt, JSObject
 
 static inline void js_aot_gwrite_val(JSRuntime *rt, JSObject *p, JSAtom atom, JSValueConst v)
 {
-#if QJS_AOT_PROFILE
-    aot_note_gwrite(rt, atom, v);
-#endif
     /* the filter bit first: most stores name an unwatched atom and pay a load and a test */
     if (unlikely(rt->aot_gwatch_n != 0) && unlikely(rt->aot_gwatch_bloom[(atom >> 6) & 3] & ((uint64_t)1 << (atom & 63))))
         js_aot_gwrite_slow(rt, p, atom, v);
@@ -23807,9 +23222,6 @@ uint64_t qjs_aot_runtime_bundle(JSRuntime *rt)
 static inline void js_aot_content_store(JSRuntime *rt, JSObject *p, uint32_t slot, JSValue v)
 {
     if (unlikely(Y_YOUNG(p))) y_promote_now(p);
-#if QJS_AOT_PROFILE
-    aot_note_slot(p->shape, slot, v);
-#endif
     if (unlikely(p->shape->layout_id != 0))
         js_aot_content_store_slow(rt, p, slot, v);
     if (unlikely(p->gv_watched)) {
@@ -23914,9 +23326,6 @@ static inline void js_aot_content_enter(JSRuntime *rt, JSObject *p)
 /* Every slot, the last one included, holds its value. */
 static inline void js_aot_content_filled(JSRuntime *rt, JSObject *p)
 {
-#if QJS_AOT_PROFILE
-    aot_note_object(p, 0);
-#endif
     if (unlikely(p->shape->layout_id != 0))
         js_aot_content_enter_slow(rt, p, true);
 }
@@ -23924,9 +23333,6 @@ static inline void js_aot_content_filled(JSRuntime *rt, JSObject *p)
 /* The last slot of an object that has just adopted a shape has been written. */
 static inline void js_aot_content_last(JSRuntime *rt, JSObject *p)
 {
-#if QJS_AOT_PROFILE
-    aot_note_object(p, 0);
-#endif
     if (unlikely(p->shape->layout_id != 0) && !js_aot_claim_hooks_off()) {
         uint32_t id = p->shape->layout_id, n = p->shape->prop_count;
         if (n != 0 && n <= JS_AOT_CLAIM_MAXF) {
@@ -34953,10 +34359,6 @@ static __attribute__((noinline)) JSLookEntry *js_look_fill(JSRuntime *rt, JSObje
 /* The entry for a read of `atom` on `p`, made when there is none; NULL when there cannot be one. It is good until anything else happens. */
 static inline __attribute__((always_inline)) JSLookEntry *js_look(JSRuntime *rt, JSObject *p, JSAtom atom)
 {
-#if QJS_AOT_PROFILE
-    /* the profile records a read where its site misses, so no read is answered ahead of that */
-    return NULL;
-#else
     if (likely(rt->look_cache != NULL)) {
         JSShape *sh = p->shape;
         JSLookEntry *e = &rt->look_cache[js_look_slot(sh, atom)];
@@ -34968,7 +34370,6 @@ static inline __attribute__((always_inline)) JSLookEntry *js_look(JSRuntime *rt,
             return e;
     }
     return js_look_fill(rt, p, atom);
-#endif
 }
 
 static inline JSProperty *js_look_prop(JSLookEntry *e, JSObject *p)
@@ -35485,10 +34886,8 @@ static __attribute__((noinline)) JSValue regvm_get_field_ic_slow0(JSContext *ctx
     }
     if (JS_VALUE_GET_TAG(recv) == JS_TAG_OBJECT) {
         JSObject *p = JS_VALUE_GET_OBJ(recv);
-#if !QJS_AOT_PROFILE
         if (p->class_id == JS_CLASS_PROXY)
             return js_proxy_get(ctx, recv, atom, recv);
-#endif
         /* an object that answers by itself has no entry, and no site caches it */
         JSLookEntry *e = p->is_exotic && p->class_id != JS_CLASS_ARRAY ? NULL : js_look(ctx->rt, p, atom);
 
@@ -35648,7 +35047,7 @@ static __attribute__((noinline)) int regvm_put_add_apply(JSContext *ctx, JSFunct
 static inline __attribute__((always_inline)) bool regvm_put_add_young(JSContext *ctx, JSFunctionBytecode *b, JSRegPIC *pic, JSObject *p,
                                                                       int site, JSValue v)
 {
-#if QJS_DRC && !QJS_AOT && !QJS_AOT_PROFILE
+#if QJS_DRC && !QJS_AOT
     if (Y_YOUNG(p) && p->extensible && !p->is_exotic && !p->is_prototype && !p->gv_watched) {
         uint32_t way = b->regvm_pic_count + (uint32_t)site;
         JSRegPIC *e = &pic[way];
@@ -35711,24 +35110,8 @@ static int regvm_put_field_ic(JSContext *ctx, JSFunctionBytecode *b,
     if (JS_VALUE_GET_TAG(recv) == JS_TAG_OBJECT) {
         JSObject *po = JS_VALUE_GET_OBJ(recv);
         JSRegPIC *e2 = NULL;
-#if QJS_AOT_PROFILE
-        if (AOT_PROF_ON(b) && !po->is_exotic && po->shape->is_hashed) {
-            JSProperty *pr9;
-            sprof_own = find_own_property(&pr9, po, atom) != NULL;
-            sprof_pre = js_dup_shape(po->shape);
-            sprof_cnt = po->shape->prop_count;
-        }
-#endif
-#if QJS_AOT_PROFILE
-        /* For the profile only: did the store find `atom` already own? */
-        if (AOT_PROF_ON(b) && !po->is_exotic) {
-            JSProperty *pr1;
-            prof_was_own = find_own_property(&pr1, po, atom) != NULL;
-        }
-#endif
         if (*ppic != NULL && b->regvm_pic_count != 0)
             e2 = &(*ppic)[b->regvm_pic_count + site];
-#if !QJS_AOT_PROFILE
         /* A name added to an array (the fields of a class that extends Array): replayed from the shared table, which is filled by
            the store below. */
         if (po->class_id == JS_CLASS_ARRAY && po->extensible && !po->is_prototype && po->shape->is_hashed) {
@@ -35778,7 +35161,6 @@ static int regvm_put_field_ic(JSContext *ctx, JSFunctionBytecode *b,
                 }
             }
         }
-#endif
         /* A store whose receiver shape and atom the shared add-transition table knows is replayed from it: the site's own entry
            holds one transition, and a base constructor run for many subclasses sees one receiver shape per subclass. The own entry
            is the one to use (site_ok) when it has no transition yet or holds this exact pre-add shape; one that met too many shapes
@@ -35811,29 +35193,6 @@ static int regvm_put_field_ic(JSContext *ctx, JSFunctionBytecode *b,
     if (pre_sh)
         js_free_shape(rt, pre_sh);
  stored:
-#if QJS_AOT_PROFILE
-    if (AOT_PROF_ON(b)) {
-        int cls = AOT_STORE_OTHER, slot = -1;
-        JSShape *post = NULL;
-        if (ret >= 0 && sprof_pre != NULL && JS_VALUE_GET_TAG(recv) == JS_TAG_OBJECT) {
-            JSObject *po = JS_VALUE_GET_OBJ(recv);
-            JSProperty *pr9;
-            JSShapeProperty *prs = po->is_exotic ? NULL : find_own_property(&pr9, po, atom);
-
-            if (prs && !(prs->flags & (JS_PROP_TMASK | JS_PROP_LENGTH)) && (prs->flags & JS_PROP_WRITABLE)) {
-                post = po->shape;
-                slot = (int)(pr9 - po->prop);
-                if (sprof_own)
-                    cls = AOT_STORE_OWN;
-                else if (post != sprof_pre && post->prop_count == (uint32_t)sprof_cnt + 1)
-                    cls = AOT_STORE_ADD;
-            }
-        }
-        AOT_PROF_STORE(b, site, sprof_pre, post, slot, cls);
-    }
-    if (sprof_pre)
-        js_free_shape(rt, sprof_pre);
-#endif
     return ret;
 }
 
@@ -37286,7 +36645,7 @@ static void fn_sample_stop(JSRuntime *rt)
                    means the unit was built without it. `aot_state` is 0
                    unknown, 1 bound, 2 known-absent, and stays 1 after an
                    unbind, which is what separates disabled from absent. */
-#if QJS_AOT || QJS_AOT_GEN
+#if QJS_AOT
                 if (e->b->aot_fn != NULL)
                     st = "bound";
                 else if (e->b->aot_state == 1)
@@ -37468,7 +36827,7 @@ static void regvm_light_walk(struct JSRegRun *lf, JSRegRootFn fn, void *opaque)
 }
 #endif
 
-#if (QJS_AOT || QJS_AOT_GEN || QJS_AOT_PROFILE) && (QJS_DRC || QJS_DRC_VALIDATE)
+#if QJS_AOT && (QJS_DRC || QJS_DRC_VALIDATE)
 /* The argument windows frameless functions publish through their activation records. */
 static void regvm_fl_roots(JSRuntime *rt, JSRegRootFn fn, void *opaque)
 {
@@ -37487,7 +36846,7 @@ static inline int regvm_on_c_stack(JSRuntime *rt, uintptr_t a)
     return a < rt->stack_top && rt->stack_top - a < ((uintptr_t)1 << 28);
 }
 
-#if QJS_AOT || QJS_AOT_GEN || QJS_AOT_PROFILE
+#if QJS_AOT
 /* Whether record `r` goes before frame `i`: right inside its outer activation, or by address when it names none that is still
    to come. */
 static bool regvm_fl_rec_before(const JSAotFlRec *r, const uintptr_t *anc, JSRegRun *const *run, int i, int nb)
@@ -37821,7 +37180,7 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
                 run[nb] = rec ? rec : sf->rv_rec;
             }
             anc[nb] = regvm_on_c_stack(rt, (uintptr_t)sf) ? (uintptr_t)sf : 0;
-#if QJS_AOT || QJS_AOT_GEN || QJS_AOT_PROFILE
+#if QJS_AOT
             if (anc[nb] == 0) {
                 JSRegRun *ar = regvm_rec_of_sf(rt, sf);
 
@@ -37836,7 +37195,7 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
     for (; act != NULL; act = js_jit_act_prev(act))
         nb = js_jit_bt_frames(rt, act, bt, anc, nb, min_int(max, countof(anc)));
 #endif
-#if QJS_AOT || QJS_AOT_GEN || QJS_AOT_PROFILE
+#if QJS_AOT
     /* rec_scan is decided once (the form bits are set by the units' constructors, before any code runs): an unset QJS_RECSCAN was
        looked up again on every backtrace. */
     if (rec_scan < 0)
@@ -38053,7 +37412,7 @@ typedef uint8_t *(*regvm_handler)(uint8_t *ip, JSValue *fr, JSRegRun *f,
 
 #define REGVM_ARGS  uint8_t *ip, JSValue *fr, JSRegRun *f, JSContext *ctx, const void *regvm_k
 #define REGVM_PASS  ip, fr, f, ctx, regvm_k
-#if !QJS_AOT_PROFILE && !defined(QJS_REGVM_COUNT)
+#if !defined(QJS_REGVM_COUNT)
 #define REGVM_GO(ip_, fr_, f_, ctx_, k_) ((const regvm_handler *)(k_))[*(ip_)](ip_, fr_, f_, ctx_, k_)
 #else
 #define REGVM_GO(ip_, fr_, f_, ctx_, k_) regvm_t_dispatch(ip_, fr_, f_, ctx_, k_)
@@ -41440,7 +40799,6 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_method_native(RE
         k = js_lean_kind_interp(p);
     if (k == JS_LEAN_NONE || unlikely(p->u.cfunc.realm != ctx))
         goto slow;
-#if !QJS_AOT_PROFILE
     if (k == JS_LEAN_FCALL) {
         if (JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT &&
             JS_VALUE_GET_OBJ(this_obj)->class_id == JS_CLASS_BYTECODE_FUNCTION) {
@@ -41459,7 +40817,6 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_method_native(RE
         }
         goto slow;
     }
-#endif
     if (unlikely(--ctx->interrupt_counter <= 0))
         goto slow;
     if (js_lean_call(ctx, p, k, this_obj, na, vc(oargv), &rv)) {
@@ -41507,7 +40864,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_slow(REGVM_ARGS)
 
 static JSValue js_string_charCodeAt(JSContext *ctx, JSValueConst this_val,
                                      int argc, JSValueConst *argv);
-#if QJS_DRC && !QJS_AOT_PROFILE
+#if QJS_DRC
 #define REGVM_DELEGATE_CALL 1
 static int regvm_delegate_call(JSContext *ctx, JSRegRun *f, uint8_t *rpc, int d, uint8_t *next, JSValueConst func, JSValueConst this_obj,
                                int argc, JSValueConst *argv, int raw, JSValue *pres);
@@ -42606,7 +41963,7 @@ regvm_put_elem_fast(JSContext *ctx, JSValue recv, JSValue k, JSValue v)
         return 0;
     }
 }
-#if QJS_DRC && !QJS_AOT_PROFILE
+#if QJS_DRC
 /* The store of a number to an element a typed array has: whether it was made. A BigInt or half-float array, an immutable buffer,
    an index out of range and a value that needs a conversion call are left to the caller. */
 static inline __attribute__((always_inline)) bool regvm_put_elem_typed(JSObject *p, uint32_t idx, JSValue v)
@@ -43838,10 +43195,8 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_element_rest(REGV
             AOT_PROF_PACKED(f->b, p);
             T_SET_NEXT_B(d, JS_ARR_VALS_RD(p)[idx], T_SZ_RRR);
         }
-#if !QJS_AOT_PROFILE
         if (p->class_id == JS_CLASS_ARRAY && (JS_ARR_GENERIC(p) || idx >= p->u.array.count) && regvm_array_absent(p, idx))
             T_SET_NEXT_B(d, JS_UNDEFINED, T_SZ_RRR);
-#endif
 #if QJS_PACKED_ARRAYS
         if (p->class_id == JS_CLASS_ARRAY && !JS_ARR_GENERIC(p) && idx < p->u.array.count) {
             JSValue pv = js_arr_packed_get(p, idx);
@@ -43881,7 +43236,6 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_element_rest(REGV
             }
         }
     }
-#if !QJS_AOT_PROFILE
     if (JS_VALUE_GET_TAG(recv) == JS_TAG_OBJECT) {
         /* A name the receiver does not hold as plain data, or a symbol: what the lookup cache knows of it. */
         JSObject *p = JS_VALUE_GET_OBJ(recv);
@@ -43896,7 +43250,6 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_element_rest(REGV
         if (e != NULL && e->kind == JS_LOOK_ABSENT)
             T_SET_NEXT_B(d, JS_UNDEFINED, T_SZ_RRR);
     }
-#endif
     /* Not a dense array element and not a typed array's: the profile records the miss. */
     AOT_PROF_ELEM(f->b, JS_UNDEFINED, 1);
     __attribute__((musttail)) return regvm_t_get_element_slow(REGVM_PASS);
@@ -44519,7 +43872,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_field_rest(REGVM_
    regvm_t_put_field_rest's. */
 static uint8_t *REGVM_CC regvm_t_put_field(REGVM_ARGS)
 {
-#if QJS_DRC && !QJS_AOT_PROFILE
+#if QJS_DRC
     JSValue *recv = FRP(T_REG(1));
 
     if (likely(f->pic != NULL && js_tag_at(recv) == JS_TAG_OBJECT)) {
@@ -45651,7 +45004,7 @@ static uint8_t *REGVM_CC regvm_t_check_ctor(REGVM_ARGS)
         T_NEXT(1);
     /* A compiled entry of a class constructor is only taken by a construct (a plain call goes to the record path), so the
        interpreter finishing it after a deopt is running a construct. */
-#if QJS_AOT || QJS_AOT_GEN
+#if QJS_AOT
     if ((f->flags & REGVM_FLAG_C_ENTRY) && f->b->aot_ctor)
         T_NEXT(1);
 #endif
@@ -46814,7 +46167,7 @@ static void regvm_set_prologue(JSFunctionBytecode *b)
     b->regvm_pro_n = 0;
     b->regvm_pro_skip = 0;
     b->regvm_pro_this = REGVM_PRO_NONE;
-#if !QJS_AOT_PROFILE && !JS_NAN_BOXING
+#if !JS_NAN_BOXING
     while (pos < b->regvm_len && pos < 240) {
         int op = c[pos], nd = op == ROP_get_arg2 ? 2 : 1, sz;
         uint16_t d[2];
@@ -47349,20 +46702,10 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
     uint8_t *regvm_rpc = NULL;
     int regvm_resume_pending = 0;
     uint8_t *regvm_resume_marker = NULL;
-#if QJS_AOT_PROFILE && !QJS_REGVM_THREAD
-    /* Previous op start, for backward-branch (loop) detection. */
-    uint8_t *aot_prev_rpc = NULL;
-#endif
     JS_LATE_ASSERT(!b->is_lazy || js_late_counted(b));
     AOT_ICOUNT(b, flags);
  restart:
     {
-#if QJS_AOT_PROFILE
-#if !QJS_REGVM_THREAD
-        aot_prev_rpc = NULL;
-#endif
-        AOT_PROF_ENTER(b);
-#endif
         JSRegRun run;
         regs = stack_buf;
         /* The inline-cached handlers dereference f->pic with no NULL test, so
@@ -57789,7 +57132,7 @@ static JSValue js_aot_run_coroutine(JSContext *ctx, JSAsyncFunctionState *s,
 }
 #endif
 
-#if QJS_REGVM && QJS_REGVM_THREAD && QJS_DRC && !QJS_REGVM_STEPCHECK && !QJS_AOT_PROFILE
+#if QJS_REGVM && QJS_REGVM_THREAD && QJS_DRC && !QJS_REGVM_STEPCHECK
 #define REGVM_FAST_RESUME 1
 /* Resume a coroutine parked at a `yield` or an `await`, or start its body (`first`), in the threaded chain without the interpreter's own entry, and park or finish it again when the
    chain comes back at a `yield` or a return: what js_regvm_execute does at these instructions. At any other instruction, or a throw, the
@@ -58196,7 +57539,6 @@ static bool regvm_park_generator_start(JSStackFrame *sf, JSValueConst this_obj)
 
     if (!b->regvm_compiled)
         return false;
-#if !QJS_AOT_PROFILE   /* a profile counts the instructions of the copy */
     if (code[0] == ROP_load_this && (b->is_strict_mode || JS_IsObject(this_obj))) {
         this_reg = regvm_ld_u16(code + 1);
         code += 3;
@@ -58213,7 +57555,6 @@ static bool regvm_park_generator_start(JSStackFrame *sf, JSValueConst this_obj)
             return false;
         }
     }
-#endif
     if (code[0] != ROP_initial_yield)
         return false;
     AOT_PROF_ENTER(b);
@@ -59434,9 +58775,6 @@ typedef struct JSFunctionDef {
     /* Lower with the baseline tier from the start (JS_EVAL_FLAG_FAST_COMPILE
        or the runtime's fast compile mode); inner functions inherit it. */
     uint8_t regvm_fast;
-    /* Lower without the instructions that fuse several stack opcodes' effects into one register op the AOT generator's analyses do not model
-       (field-template apply, store runs, undefined/null stores, cell and binding checks): the code the generator reads. */
-    uint8_t regvm_unfused;
     /* Source compiled to be run now: inner functions wait for their first call to be lowered. */
     uint8_t lower_late;
 #endif
@@ -73074,7 +72412,6 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
         fd->is_strict_mode = parent->is_strict_mode;
 #if QJS_REGVM
         fd->regvm_fast = parent->regvm_fast;
-        fd->regvm_unfused = parent->regvm_unfused;
         fd->lower_late = parent->lower_late;
 #endif
         fd->parent_scope_level = parent->scope_level;
@@ -76223,7 +75560,7 @@ static void resolve_emit_field(JSFunctionDef *s, DynBuf *bc_out,
 
 /* The table of a register program is made from the positions of the stack program when the program is written (regvm_write_pc2line). A profiling
    build keeps the stack table and src_pc, which maps a register offset to its stack pc (regvm_line_key). */
-#if QJS_REGVM && !QJS_AOT_PROFILE
+#if QJS_REGVM
 #define QJS_REGVM_PC2LINE 1
 #else
 #define QJS_REGVM_PC2LINE 0
@@ -78954,27 +78291,18 @@ static int regvm_homes_mode(void)
 #endif
 #endif
 
-/* The AOT profiler has hooks in both executors: the monolith's dispatch point
-   and the threaded chain's dispatch. */
-#if QJS_AOT_PROFILE && !QJS_REGVM
-#error "QJS_AOT_PROFILE needs QJS_REGVM"
-#endif
 /*
- * AOT runtime. The generated unit is a separate translation unit; the engine
+ * AOT runtime. Compiled code is a separate object; the engine
  * binds a register-compiled function to its entry by digest and enters it
  * from js_regvm_execute, in either executor. `js_regvm_execute` builds the
  * activation record in every configuration, so the entry point and the frame
  * construction are the same on the monolith and on the threaded chain.
  *
- * `QJS_AOT_GEN` builds the generator's helpers (tools/aot/qjsaot.c) into the
- * engine. `QJS_AOT_VERIFY` also checks a per-function code CRC at bind, to
+ * `QJS_AOT_VERIFY` also checks a per-function code CRC at bind, to
  * catch a stale unit.
  */
 #ifndef QJS_AOT
 #define QJS_AOT 0
-#endif
-#ifndef QJS_AOT_GEN
-#define QJS_AOT_GEN 0
 #endif
 #ifndef QJS_AOT_VERIFY
 #define QJS_AOT_VERIFY 0
@@ -78994,9 +78322,6 @@ static int regvm_homes_mode(void)
    compiled JavaScript is linked into it. */
 #if QJS_AOT && JS_ENABLE_DEBUGGER && !QJS_JIT_AHEAD
 #error "QJS_AOT cannot be combined with JS_ENABLE_DEBUGGER"
-#endif
-#if QJS_AOT_GEN && !QJS_REGVM
-#error "QJS_AOT_GEN needs QJS_REGVM"
 #endif
 
 /*
@@ -80608,9 +79933,9 @@ static int regvm_map_atoms(uint8_t *code, int len, int wide,
 {
     return regvm_map_atoms2(code, len, wide, cb, opaque, 0, NULL);
 }
-#if QJS_AOT_PROFILE || QJS_AOT || QJS_AOT_GEN
+#if QJS_AOT
 /* ------------------------------------------------------------------------ */
-/* AOT digest (shared by the profiler, the AOT runtime and the generator).    */
+/* AOT digest: what compiled code is bound to a function by.                 */
 /* ------------------------------------------------------------------------ */
 
 static void aot_hash_bytes(uint64_t *h0, uint64_t *h1, const void *p, size_t n)
@@ -80785,7 +80110,7 @@ void js_aot_gen_layout(JSAotGenLayout *out)
     out->off_object_func_bytecode =
         (uint32_t)offsetof(JSObject, u.func.function_bytecode);
     out->class_bytecode_function = JS_CLASS_BYTECODE_FUNCTION;
-#if QJS_AOT || QJS_AOT_GEN
+#if QJS_AOT
     out->off_fnbc_aot_poly = (uint32_t)offsetof(JSFunctionBytecode, aot_poly);
     out->off_fnbc_aot_poly_sites =
         (uint32_t)offsetof(JSFunctionBytecode, aot_poly_sites);
@@ -81372,7 +80697,7 @@ static void js_aot_digest(JSFunctionBytecode *b, uint8_t out[16])
     js_aot_digest_depth(b, out, 0);
 }
 
-#if QJS_AOT_VERIFY || QJS_AOT_GEN
+#if QJS_AOT_VERIFY
 /* A cheap hash of the register program and frame metadata, emitted with each
    unit entry and recomputed at bind to catch a unit from another engine
    revision. */
@@ -81394,1816 +80719,10 @@ static uint32_t js_aot_code_crc(JSFunctionBytecode *b)
 }
 #endif
 
-#if QJS_AOT_PROFILE
-/* The profiler-only remainder: record accumulation and the teardown dump. */
-static uint16_t aot_tag_class(JSValue v)
-{
-    switch (JS_VALUE_GET_NORM_TAG(v)) {
-    case JS_TAG_FLOAT64:       return AOT_TYPE_FLOAT;
-    case JS_TAG_INT:           return AOT_TYPE_INT;
-    case JS_TAG_BOOL:          return AOT_TYPE_BOOL;
-    case JS_TAG_NULL:
-    case JS_TAG_UNDEFINED:
-    case JS_TAG_UNINITIALIZED: return AOT_TYPE_UNDEF;
-    case JS_TAG_OBJECT:        return AOT_TYPE_OBJECT;
-    case JS_TAG_STRING:
-    case JS_TAG_STRING_ROPE:   return AOT_TYPE_STRING;
-    case JS_TAG_BIG_INT:
-    case JS_TAG_SHORT_BIG_INT: return AOT_TYPE_BIGINT;
-    default:                   return AOT_TYPE_OTHER;
-    }
-}
+#endif /* QJS_AOT */
 
-static JSAotProfFunc *js_aot_prof_ensure(JSRuntime *rt, JSFunctionBytecode *b)
-{
-    JSAotProfFunc *pf = b->aot_prof;
-
-    if (pf)
-        return pf;
-    pf = js_mallocz_rt(rt, sizeof(*pf));
-    if (!pf)
-        return NULL;
-    pf->loop_n = b->regvm_len > 0 ? b->regvm_len : 0;
-    pf->reg_n = b->regvm_reg_count > 0 ? b->regvm_reg_count : 0;
-    pf->pc_n = pf->loop_n;
-    pf->nsites = b->regvm_pic_count;
-    if (pf->loop_n > 0) {
-        pf->loop_iters = js_mallocz_rt(rt, sizeof(uint32_t) * (size_t)pf->loop_n);
-        if (!pf->loop_iters)
-            goto fail;
-        pf->pcs = js_mallocz_rt(rt, sizeof(JSAotProfPc) * (size_t)pf->pc_n);
-        if (!pf->pcs)
-            goto fail;
-        pf->cov_n = pf->loop_n;
-        pf->cov = js_mallocz_rt(rt, (size_t)(pf->cov_n + 7) / 8);
-        if (!pf->cov)
-            goto fail;
-        pf->br_taken = js_mallocz_rt(rt, sizeof(uint32_t) * (size_t)pf->pc_n);
-        if (!pf->br_taken)
-            goto fail;
-        pf->br_total = js_mallocz_rt(rt, sizeof(uint32_t) * (size_t)pf->pc_n);
-        if (!pf->br_total)
-            goto fail;
-        pf->pc_samples = js_mallocz_rt(rt, sizeof(uint32_t) * (size_t)pf->pc_n);
-        if (!pf->pc_samples)
-            goto fail;
-        pf->pc_exec = js_mallocz_rt(rt, sizeof(uint32_t) * (size_t)pf->pc_n);
-        if (!pf->pc_exec)
-            goto fail;
-    }
-    if (pf->reg_n > 0) {
-        pf->reg_types = js_mallocz_rt(rt, sizeof(uint16_t) * (size_t)pf->reg_n);
-        if (!pf->reg_types)
-            goto fail;
-        pf->reg_pc = js_mallocz_rt(rt, sizeof(int32_t) * (size_t)pf->reg_n);
-        if (!pf->reg_pc)
-            goto fail;
-    }
-    if (pf->nsites > 0) {
-        pf->sites = js_mallocz_rt(rt, sizeof(JSAotProfSite) * (size_t)pf->nsites);
-        if (!pf->sites)
-            goto fail;
-    }
-    b->aot_prof = pf;
-    return pf;
-fail:
-    js_free_rt(rt, pf->loop_iters);
-    js_free_rt(rt, pf->pcs);
-    js_free_rt(rt, pf->cov);
-    js_free_rt(rt, pf->br_taken);
-    js_free_rt(rt, pf->br_total);
-    js_free_rt(rt, pf->pc_samples);
-    js_free_rt(rt, pf->pc_exec);
-    js_free_rt(rt, pf->reg_types);
-    js_free_rt(rt, pf->reg_pc);
-    js_free_rt(rt, pf->sites);
-    js_free_rt(rt, pf);
-    return NULL;
-}
-
-static int js_aot_prof_enter(JSFunctionBytecode *b)
-{
-    JSAotProfFunc *pf = js_aot_prof_ensure(b->realm->rt, b);
-
-    if (!pf)
-        return 0;
-    pf->entries++;
-    return 1;
-}
-
-#if !QJS_REGVM_THREAD
-static void js_aot_prof_op(JSFunctionBytecode *b, uint8_t *rpc, uint8_t **pprev)
-{
-    JSAotProfFunc *pf = b->aot_prof;
-
-    if (unlikely(!pf)) {
-        pf = js_aot_prof_ensure(b->realm->rt, b);
-        if (!pf) {
-            *pprev = rpc;
-            return;
-        }
-    }
-    pf->ops++;
-    pf->last_pc = (int32_t)(rpc - b->regvm_code);
-    if (pf->last_pc >= 0 && pf->last_pc < pf->cov_n)
-        pf->cov[pf->last_pc >> 3] |= (uint8_t)(1u << (pf->last_pc & 7));
-    if (pf->pc_exec && pf->last_pc >= 0 && pf->last_pc < pf->pc_n && pf->pc_exec[pf->last_pc] != UINT32_MAX)
-        pf->pc_exec[pf->last_pc]++;
-    if (unlikely((pf->ops & 0x3ff) == 0))
-        js_aot_prof_sample(b->realm->rt, b, pf->last_pc);
-    if (*pprev && rpc < *pprev) {
-        int off = (int)(rpc - b->regvm_code);
-        if (off >= 0 && off < pf->loop_n)
-            pf->loop_iters[off]++;
-    }
-    *pprev = rpc;
-}
-#endif
-
-#if QJS_REGVM_THREAD
-/* Threaded chain: one call per dispatched op. Loop trip counts come from
-   AOT_PROF_EDGE at the branch, so no previous-pc state is kept here. */
-static void js_aot_prof_tick(JSFunctionBytecode *b, uint8_t *rpc)
-{
-    JSAotProfFunc *pf = b->aot_prof;
-    int pc;
-
-    if (unlikely(!pf)) {
-        pf = js_aot_prof_ensure(b->realm->rt, b);
-        if (!pf)
-            return;
-    }
-    pf->ops++;
-    pc = pf->last_pc = (int32_t)(rpc - b->regvm_code);
-    if (pc >= 0 && pc < pf->cov_n)
-        pf->cov[pc >> 3] |= (uint8_t)(1u << (pc & 7));
-    if (pf->pc_exec && pc >= 0 && pc < pf->pc_n && pf->pc_exec[pc] != UINT32_MAX)
-        pf->pc_exec[pc]++;
-    if (pc >= 0 && pc < pf->pc_n && regvm_is_cond_branch[*rpc])
-        pf->br_total[pc]++;
-    if (unlikely((pf->ops & 0x3ff) == 0))
-        js_aot_prof_sample(b->realm->rt, b, pc);
-}
-
-static void js_aot_prof_taken(JSFunctionBytecode *b, uint8_t *rpc)
-{
-    JSAotProfFunc *pf = b->aot_prof;
-    int pc = (int)(rpc - b->regvm_code);
-
-    if (pf && pc >= 0 && pc < pf->pc_n)
-        pf->br_taken[pc]++;
-}
-
-static void js_aot_prof_edge(JSFunctionBytecode *b, uint8_t *target)
-{
-    JSAotProfFunc *pf = b->aot_prof;
-    int off;
-
-    if (unlikely(!pf)) {
-        pf = js_aot_prof_ensure(b->realm->rt, b);
-        if (!pf)
-            return;
-    }
-    off = (int)(target - b->regvm_code);
-    if (off >= 0 && off < pf->loop_n)
-        pf->loop_iters[off]++;
-}
-#endif
-
-/* The sampler. Called from the dispatched-op hook; a 1 ms wall-clock tick
-   attributes the interval since the last tick to the instruction that was
-   running through it. On a single-threaded runtime that is self time. */
-void js_aot_prof_sample(JSRuntime *rt, JSFunctionBytecode *b, int pc)
-{
-    int64_t now = js__gettimeofday_us();
-
-    if (rt->aot_prof_prev_valid) {
-        JSFunctionBytecode *pb = rt->aot_prof_prev;
-        JSAotProfFunc *ppf = pb->aot_prof;
-        int ppc = rt->aot_prof_prev_pc;
-
-        if (ppf && ppc >= 0 && ppc < ppf->pc_n) {
-            int64_t dt = now - rt->aot_prof_prev_us;
-
-            if (dt < 0)
-                dt = 0;
-            else if (dt > 100000)
-                dt = 100000;
-            ppf->sample_us += (uint64_t)dt;
-            ppf->pc_samples[ppc]++;
-        }
-    }
-    rt->aot_prof_prev = b;
-    rt->aot_prof_prev_pc = pc;
-    rt->aot_prof_prev_us = now;
-    rt->aot_prof_prev_valid = 1;
-}
-
-static void js_aot_prof_pic(JSFunctionBytecode *b, int site, JSShape *shape,
-                            int kind, int slot)
-{
-    JSAotProfFunc *pf = b->aot_prof;
-    JSAotProfSite *s;
-    uint8_t i;
-
-    if (!pf || site < 0 || site >= pf->nsites)
-        return;
-    s = &pf->sites[site];
-    s->kinds |= (uint8_t)(1u << kind);
-    if (!shape)                     /* a kind note only: no new fill */
-        return;
-    if (s->count == 0)
-        s->pc = pf->last_pc;
-    s->count++;
-    for (i = 0; i < s->nshapes; i++) {
-        if (s->shapes[i] == shape) {
-            /* Already stored at this site, so it is in the table: mark it here
-               too, since this path returns before the store below. */
-            s->shape_hits[i]++;
-            if (kind != REG_PIC_GLOBAL)
-                shape->aot_prof_seen = 1;
-            return;
-        }
-    }
-    /* A global slot's fill passes its cell GENERATION cast to a shape pointer, to
-       record the fill's kind only (see regvm_global_site_fill), so it names no
-       shape: it must not be recorded, referenced or marked, or the table would
-       hold a pointer that is not a shape at all. */
-    if (kind == REG_PIC_GLOBAL)
-        return;
-    /* An unhashed shape is owned by its one object and is mutated in place when a property is
-       added; a hashed shape is copy-on-write (js_shape_prepare_update and add_property clone it
-       while it has a second reference). A reference held here on an unhashed shape would make
-       that add assert, or, without asserts, change the shape the record names. So only a hashed
-       shape is recorded; the fill is still counted, as for a fifth shape. */
-    if (!shape->is_hashed)
-        return;
-    if (s->nshapes < 4) {
-        /* A recorded shape is REFERENCED: at most four per site, and it keeps the
-           address from being reused by a different shape before the dump reads it,
-           which an address join would otherwise attach to the wrong layout. The
-           dump drops these after printing. */
-        s->shapes[s->nshapes] = js_dup_shape(shape);
-        s->shape_hits[s->nshapes] = 1;
-        s->shape_slots[s->nshapes] = (int16_t)slot;
-        s->nshapes++;
-        shape->aot_prof_seen = 1;
-    }
-}
-
-/* A store through a site, classified by the caller. Only a hashed shape is recorded (and referenced, as in js_aot_prof_pic); a store whose
-   shapes are not hashed is counted as `other`. */
-static void js_aot_prof_store(JSFunctionBytecode *b, int site, JSShape *pre, JSShape *post, int slot, int cls)
-{
-    JSAotProfFunc *pf = b->aot_prof;
-    JSAotProfSite *s;
-    int i;
-
-    if (!pf || site < 0 || site >= pf->nsites)
-        return;
-    s = &pf->sites[site];
-    if (s->aown + s->aadd + s->aother == 0)
-        s->apc = pf->last_pc;
-    if (cls != AOT_STORE_OTHER && (!post || !post->is_hashed || (cls == AOT_STORE_ADD && (!pre || !pre->is_hashed))))
-        cls = AOT_STORE_OTHER;
-    if (cls == AOT_STORE_OTHER) {
-        s->aother++;
-        return;
-    }
-    if (cls == AOT_STORE_OWN) {
-        s->aown++;
-        for (i = 0; i < 4 && s->ao[i].sh; i++)
-            if (s->ao[i].sh == post && s->ao[i].slot == (int16_t)slot) {
-                s->ao[i].n++;
-                return;
-            }
-        if (i < 4) {
-            s->ao[i].sh = js_dup_shape(post);
-            s->ao[i].slot = (int16_t)slot;
-            s->ao[i].n = 1;
-            post->aot_prof_seen = 1;
-        } else {
-            s->arest++;
-        }
-        return;
-    }
-    s->aadd++;
-    for (i = 0; i < 4 && s->ax[i].post; i++)
-        if (s->ax[i].pre == pre && s->ax[i].post == post && s->ax[i].slot == (int16_t)slot) {
-            s->ax[i].n++;
-            return;
-        }
-    if (i < 4) {
-        s->ax[i].pre = js_dup_shape(pre);
-        s->ax[i].post = js_dup_shape(post);
-        s->ax[i].slot = (int16_t)slot;
-        s->ax[i].n = 1;
-        pre->aot_prof_seen = 1;
-        post->aot_prof_seen = 1;
-    } else {
-        s->arest++;
-    }
-}
-
-/* A read through a site: the receiver's shape, counted whether the cache served the read or the engine did. */
-static void js_aot_prof_rhit(JSFunctionBytecode *b, int site, JSValue recv)
-{
-    JSAotProfFunc *pf = b->aot_prof;
-    JSAotProfSite *s;
-    JSShape *sh;
-    int i;
-
-    if (!pf || site < 0 || site >= pf->nsites)
-        return;
-    s = &pf->sites[site];
-    if (s->rtotal == 0)
-        s->rpc = pf->last_pc;
-    s->rtotal++;
-    if (JS_VALUE_GET_TAG(recv) != JS_TAG_OBJECT) {
-        s->rrest++;
-        return;
-    }
-    sh = JS_VALUE_GET_OBJ(recv)->shape;
-    if (!sh->is_hashed) {
-        s->rrest++;
-        return;
-    }
-    for (i = 0; i < 4 && s->rs[i].sh; i++)
-        if (s->rs[i].sh == sh) {
-            s->rs[i].n++;
-            return;
-        }
-    if (i < 4) {
-        s->rs[i].sh = js_dup_shape(sh);
-        s->rs[i].n = 1;
-        sh->aot_prof_seen = 1;
-    } else {
-        s->rrest++;
-    }
-}
-
-/* The source of a spread at the instruction about to run: the shape the
-   generator compiles `{...src, k: v}` for. */
-static void js_aot_prof_spread(JSFunctionBytecode *b, JSValueConst src)
-{
-    JSAotProfFunc *pf = b->aot_prof;
-    JSAotProfPc *e;
-    JSShape *sh;
-    int pc;
-
-    if (!pf)
-        return;
-    pc = pf->last_pc;
-    if (pc < 0 || pc >= pf->pc_n)
-        return;
-    e = &pf->pcs[pc];
-    e->scount++;
-    if (JS_VALUE_GET_TAG(src) != JS_TAG_OBJECT ||
-        JS_VALUE_GET_OBJ(src)->class_id != JS_CLASS_OBJECT ||
-        !JS_VALUE_GET_OBJ(src)->shape->is_hashed) {
-        e->smulti = 1;
-        return;
-    }
-    sh = JS_VALUE_GET_OBJ(src)->shape;
-    if (e->sshape == NULL && !e->smulti) {
-        e->sshape = js_dup_shape(sh);
-        sh->aot_prof_seen = 1;
-    } else if (e->sshape != sh) {
-        e->smulti = 1;
-    }
-}
-
-static void js_aot_prof_reg(JSFunctionBytecode *b, int reg, JSValue v)
-{
-    JSAotProfFunc *pf = b->aot_prof;
-    uint16_t bit;
-    int pc;
-
-    if (reg < 0 || !pf || reg >= pf->reg_n)
-        return;
-    bit = aot_tag_class(v);
-    if (pf->reg_types[reg] == 0)
-        pf->reg_pc[reg] = pf->last_pc;
-    pf->reg_types[reg] |= bit;
-
-    pc = pf->last_pc;
-    if (pc < 0 || pc >= pf->pc_n)
-        return;
-    {
-        JSAotProfPc *e = &pf->pcs[pc];
-
-        e->types |= bit;
-        if (bit == AOT_TYPE_OBJECT) {
-            JSShape *rsh = JS_VALUE_GET_OBJ(v)->shape;
-            if (!rsh->is_hashed) {
-                e->rmulti = 1;
-            } else if (e->rshape == NULL && !e->rmulti) {
-                e->rshape = js_dup_shape(rsh);
-                rsh->aot_prof_seen = 1;
-            } else if (e->rshape != rsh) {
-                e->rmulti = 1;
-            }
-        }
-        if (bit == AOT_TYPE_INT) {
-            double d = (double)JS_VALUE_GET_INT(v);
-
-            if (!e->has_num) {
-                e->num_min = e->num_max = d;
-                e->has_num = 1;
-            } else {
-                if (d < e->num_min)
-                    e->num_min = d;
-                if (d > e->num_max)
-                    e->num_max = d;
-            }
-        } else if (bit == AOT_TYPE_FLOAT) {
-            double d = JS_VALUE_GET_FLOAT64(v);
-
-            if (d != trunc(d))
-                e->frac = 1;
-            if (d == 0.0 && 1.0 / d < 0.0)
-                e->negzero = 1;
-            if (!e->has_num) {
-                e->num_min = e->num_max = d;
-                e->has_num = 1;
-            } else {
-                if (d < e->num_min)
-                    e->num_min = d;
-                if (d > e->num_max)
-                    e->num_max = d;
-            }
-        }
-    }
-}
-
-/* Element kinds at the access site's pc, so the compiler can seed an array's
-   kind and drop the tag check under it. */
-static void js_aot_prof_elem(JSFunctionBytecode *b, JSValue v, int holey)
-{
-    JSAotProfFunc *pf = b->aot_prof;
-    uint8_t kind;
-    int pc;
-
-    if (!pf)
-        return;
-    pc = pf->last_pc;
-    if (pc < 0 || pc >= pf->pc_n)
-        return;
-    if (holey == 1)
-        kind = AOT_ELEM_HOLEY;
-    else if (JS_VALUE_GET_TAG(v) == JS_TAG_INT)
-        kind = AOT_ELEM_INT;
-    else if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(v)))
-        kind = AOT_ELEM_FLOAT;
-    else if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT)
-        kind = AOT_ELEM_OBJECT;
-    else if (JS_VALUE_GET_TAG(v) == JS_TAG_BOOL)
-        kind = AOT_ELEM_BOOL;
-    else
-        kind = AOT_ELEM_MIXED;
-    if (holey >= 2) {
-        kind |= AOT_ELEM_TA;
-        pf->pcs[pc].ta_classes |= (uint16_t)(1u << (holey - 2));
-    }
-    pf->pcs[pc].elem_kinds |= kind;
-}
-
-/* The storage kind of an array an element site just accessed (JS_CLASS_ARRAY only). A site that
-   sees only one packed kind is where compiled code can read and write the elements directly. */
-static void js_aot_prof_packed(JSFunctionBytecode *b, JSObject *o)
-{
-    JSAotProfFunc *pf = b->aot_prof;
-    int pc;
-
-    if (!pf)
-        return;
-    if (o == NULL || o->class_id != JS_CLASS_ARRAY)
-        return;
-    pc = pf->last_pc;
-    if (pc < 0 || pc >= pf->pc_n)
-        return;
-#if QJS_PACKED_ARRAYS
-    switch (o->arr_kind) {
-    case JS_ARR_KIND_INT32:
-        pf->pcs[pc].packed_kinds |= AOT_PK_I32;
-        break;
-    case JS_ARR_KIND_FLOAT64:
-        pf->pcs[pc].packed_kinds |= AOT_PK_F64;
-        break;
-    default:
-        pf->pcs[pc].packed_kinds |= AOT_PK_GENERIC;
-        break;
-    }
-#else
-    pf->pcs[pc].packed_kinds |= AOT_PK_GENERIC;
-#endif
-}
-
-/* An element store the compiled inline store would not take: not an existing, non-hole
-   element of an array or typed array. Such a store grows the array or fills a hole, and may
-   reach a setter on the prototype chain. */
-static void js_aot_prof_put(JSFunctionBytecode *b, JSValue o, JSValue k)
-{
-    JSAotProfFunc *pf = b->aot_prof;
-    int pc;
-
-    if (!pf)
-        return;
-    pc = pf->last_pc;
-    if (pc < 0 || pc >= pf->pc_n)
-        return;
-    if (JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(k) == JS_TAG_INT) {
-        JSObject *p = JS_VALUE_GET_OBJ(o);
-        uint32_t idx = (uint32_t)JS_VALUE_GET_INT(k);
-
-        if (p->class_id == JS_CLASS_ARRAY && idx < p->u.array.count) {
-#if QJS_PACKED_ARRAYS
-            if (!JS_ARR_GENERIC(p))
-                return;     /* a packed element at an index inside the count: the store is taken */
-#endif
-            if (JS_ARR_GENERIC(p) && !js_array_slot_is_hole(JS_ARR_VALS(p)[idx]))
-                return;
-        }
-        if (p->class_id >= JS_CLASS_UINT8C_ARRAY && p->class_id <= JS_CLASS_FLOAT64_ARRAY) {
-            pf->pcs[pc].elem_kinds |= AOT_ELEM_TA;
-            pf->pcs[pc].ta_classes |= (uint16_t)(1u << (p->class_id - JS_CLASS_UINT8C_ARRAY));
-            return;
-        }
-    }
-    pf->pcs[pc].elem_kinds |= AOT_ELEM_HOLEY;
-}
-
-/* The final property count an allocation site reaches, so compiled code can
-   allocate in the final shape and capacity with no transitions. */
-static void js_aot_prof_alloc(JSFunctionBytecode *b, uint32_t props)
-{
-    JSAotProfFunc *pf = b->aot_prof;
-    int pc;
-
-    if (!pf)
-        return;
-    pc = pf->last_pc;
-    if (pc < 0 || pc >= pf->pc_n)
-        return;
-    if (props > 0xffff)
-        props = 0xffff;
-    if (props > pf->pcs[pc].alloc_props)
-        pf->pcs[pc].alloc_props = (uint16_t)props;
-}
-
-static JSAotProfCall *aot_call_slot(JSRuntime *rt, JSAotProfFunc *pf, uint32_t pc)
-{
-    JSAotProfCall *c;
-    int i;
-
-    for (i = 0; i < pf->ncalls; i++)
-        if (pf->calls[i].pc == pc)
-            return &pf->calls[i];
-    if (pf->ncalls == pf->calls_cap) {
-        int nc = pf->calls_cap ? pf->calls_cap * 2 : 16;
-        JSAotProfCall *n = js_realloc_rt(rt, pf->calls, sizeof(JSAotProfCall) * (size_t)nc);
-        if (!n)
-            return NULL;
-        memset(n + pf->calls_cap, 0,
-               sizeof(JSAotProfCall) * (size_t)(nc - pf->calls_cap));
-        pf->calls = n;
-        pf->calls_cap = nc;
-    }
-    c = &pf->calls[pf->ncalls++];
-    memset(c, 0, sizeof(*c));
-    c->pc = pc;
-    c->argc_min = 255;
-    return c;
-}
-
-static void js_aot_prof_call(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc,
-                             JSValue fn, int argc)
-{
-    JSRuntime *rt = ctx->rt;
-    JSAotProfFunc *pf = js_aot_prof_ensure(rt, b);
-    JSAotProfCall *c;
-    JSAotProfCallee *ce = NULL;
-    uint8_t kind = 3, digest[16] = { 0 };
-    void *cfn = NULL;
-    int16_t magic = 0;
-    uint8_t cproto = 0;
-    int i;
-
-    if (!pf)
-        return;
-    c = aot_call_slot(rt, pf, pc);
-    if (!c)
-        return;
-    c->count++;
-    if (argc < c->argc_min)
-        c->argc_min = (uint8_t)argc;
-    if (argc > c->argc_max)
-        c->argc_max = (uint8_t)argc;
-
-    if (JS_VALUE_GET_TAG(fn) == JS_TAG_OBJECT) {
-        JSObject *o = JS_VALUE_GET_OBJ(fn);
-        int cls = o->class_id;
-        if (cls == JS_CLASS_BYTECODE_FUNCTION ||
-            cls == JS_CLASS_GENERATOR_FUNCTION ||
-            cls == JS_CLASS_ASYNC_FUNCTION ||
-            cls == JS_CLASS_ASYNC_GENERATOR_FUNCTION) {
-            kind = 1;
-            js_aot_digest(o->u.func.function_bytecode, digest);
-        } else if (cls == JS_CLASS_C_FUNCTION) {
-            kind = 2;
-            cfn = (void *)o->u.cfunc.c_function.generic;
-            magic = o->u.cfunc.magic;
-            cproto = o->u.cfunc.cproto;
-        }
-    }
-    for (i = 0; i < c->ncallee; i++) {
-        JSAotProfCallee *cc = &c->callee[i];
-        if (cc->kind != kind)
-            continue;
-        if (kind == 1 && memcmp(cc->digest, digest, 16) != 0)
-            continue;
-        if (kind == 2 && cc->cfn != cfn)
-            continue;
-        ce = cc;
-        break;
-    }
-    if (!ce && c->ncallee < 4) {
-        ce = &c->callee[c->ncallee++];
-        memset(ce, 0, sizeof(*ce));
-        ce->kind = kind;
-        memcpy(ce->digest, digest, 16);
-        ce->cfn = cfn;
-        ce->magic = magic;
-        ce->cproto = cproto;
-    }
-    if (ce)
-        ce->hits++;
-}
-
-/* The length of a packed array whose elements are an argument list as they stand (`apply` and a spread read them in order, nothing
-   else), or -1. */
-static int js_aot_prof_arglist_len(JSValueConst a)
-{
-    JSObject *p;
-
-    if (JS_VALUE_GET_TAG(a) != JS_TAG_OBJECT)
-        return -1;
-    p = JS_VALUE_GET_OBJ(a);
-    if (p->class_id != JS_CLASS_ARRAY || !p->fast_array || p->holey || !JS_ARR_GENERIC(p) ||
-        JS_VALUE_GET_TAG(p->prop[0].u.value) != JS_TAG_INT ||
-        (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) != p->u.array.count || p->u.array.count > 255)
-        return -1;
-    return (int)p->u.array.count;
-}
-
-/* A call_method site whose callee is Function.prototype.call applied to a bytecode function X (`X.call(thisArg, ...)`): X is recorded as a
-   callee of kind 4, beside the builtin itself (kind 2), so the compiled caller can call X directly. `X.apply(thisArg, array)` records X
-   as a callee of kind 5 with the array's length, while every array applied there was a packed array of that length. */
-static void js_aot_prof_call_this(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc,
-                                  JSValue fn, JSValue thisv, int argc, const JSValue *argv)
-{
-    js_aot_prof_call(ctx, b, pc, fn, argc);
-    if (argc == 2 && JS_VALUE_GET_TAG(fn) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(thisv) == JS_TAG_OBJECT) {
-        JSObject *o = JS_VALUE_GET_OBJ(fn), *x = JS_VALUE_GET_OBJ(thisv);
-        if (o->class_id == JS_CLASS_C_FUNCTION && o->u.cfunc.c_function.generic_magic == js_function_apply &&
-            o->u.cfunc.magic == 0 && x->class_id == JS_CLASS_BYTECODE_FUNCTION) {
-            JSAotProfFunc *pf = js_aot_prof_ensure(ctx->rt, b);
-            JSAotProfCall *c = pf ? aot_call_slot(ctx->rt, pf, pc) : NULL;
-            uint8_t digest[16];
-            int i, len = js_aot_prof_arglist_len(argv[1]);
-            if (!c)
-                return;
-            js_aot_digest(x->u.func.function_bytecode, digest);
-            for (i = 0; i < c->ncallee; i++)
-                if (c->callee[i].kind == 5 && memcmp(c->callee[i].digest, digest, 16) == 0)
-                    break;
-            if (i == c->ncallee && c->ncallee < 4) {
-                memset(&c->callee[i], 0, sizeof(c->callee[i]));
-                c->callee[i].kind = 5;
-                memcpy(c->callee[i].digest, digest, 16);
-                c->callee[i].magic = (int16_t)len;
-                c->ncallee++;
-            }
-            if (i < c->ncallee) {
-                if (c->callee[i].magic != len)
-                    c->callee[i].magic = -1;
-                c->callee[i].hits++;
-            }
-        }
-        return;
-    }
-    if (JS_VALUE_GET_TAG(fn) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(thisv) == JS_TAG_OBJECT) {
-        JSObject *o = JS_VALUE_GET_OBJ(fn), *x = JS_VALUE_GET_OBJ(thisv);
-        if (o->class_id == JS_CLASS_C_FUNCTION && o->u.cfunc.c_function.generic == js_function_call &&
-            x->class_id == JS_CLASS_BYTECODE_FUNCTION) {
-            JSAotProfFunc *pf = js_aot_prof_ensure(ctx->rt, b);
-            JSAotProfCall *c = pf ? aot_call_slot(ctx->rt, pf, pc) : NULL;
-            uint8_t digest[16];
-            int i;
-            if (!c)
-                return;
-            js_aot_digest(x->u.func.function_bytecode, digest);
-            for (i = 0; i < c->ncallee; i++)
-                if (c->callee[i].kind == 4 && memcmp(c->callee[i].digest, digest, 16) == 0)
-                    break;
-            if (i == c->ncallee && c->ncallee < 4) {
-                memset(&c->callee[i], 0, sizeof(c->callee[i]));
-                c->callee[i].kind = 4;
-                memcpy(c->callee[i].digest, digest, 16);
-                c->ncallee++;
-            }
-            if (i < c->ncallee)
-                c->callee[i].hits++;
-        }
-    }
-}
-
-/* Record a returned value against the call site that ends at `rip`. Find only:
-   a return into a frame whose resume address is not a profiled call site
-   (a getter, a callback) records nothing. */
-static void js_aot_prof_call_result(JSFunctionBytecode *b, uint8_t *rip,
-                                    JSValue v)
-{
-    JSAotProfFunc *pf = b->aot_prof;
-    JSAotProfCall *c = NULL;
-    uint32_t pc;
-    uint16_t bit;
-    int i;
-
-    if (!pf || !rip)
-        return;
-    pc = (uint32_t)(rip - b->regvm_code);
-    for (i = 0; i < pf->ncalls; i++)
-        if (pf->calls[i].pc == pc) {
-            c = &pf->calls[i];
-            break;
-        }
-    if (!c)
-        return;
-    bit = aot_tag_class(v);
-    c->res_count++;
-    c->res_types |= bit;
-    if (bit == AOT_TYPE_INT || bit == AOT_TYPE_FLOAT) {
-        double d = bit == AOT_TYPE_INT ? (double)JS_VALUE_GET_INT(v)
-                                       : JS_VALUE_GET_FLOAT64(v);
-
-        if (bit == AOT_TYPE_FLOAT) {
-            if (d != trunc(d))
-                c->res_frac = 1;
-            if (d == 0.0 && 1.0 / d < 0.0)
-                c->res_negzero = 1;
-        }
-        if (!c->res_has_num) {
-            c->res_min = c->res_max = d;
-            c->res_has_num = 1;
-        } else {
-            if (d < c->res_min)
-                c->res_min = d;
-            if (d > c->res_max)
-                c->res_max = d;
-        }
-    }
-}
-
-static void js_aot_prof_free(JSRuntime *rt, JSFunctionBytecode *b)
-{
-    JSAotProfFunc *pf = b->aot_prof;
-
-    /* The sampler remembers the last function it saw: drop it when that function goes away. */
-    if (rt->aot_prof_prev == (void *)b)
-        rt->aot_prof_prev_valid = 0;
-    js_free_rt(rt, b->regvm_src_pc);
-    b->regvm_src_pc = NULL;
-    if (!pf)
-        return;
-    js_free_rt(rt, pf->loop_iters);
-    if (pf->pcs != NULL) {
-        int pi;
-        for (pi = 0; pi < pf->pc_n; pi++) {
-            if (pf->pcs[pi].rshape != NULL)
-                js_free_shape(rt, pf->pcs[pi].rshape);
-            if (pf->pcs[pi].sshape != NULL)
-                js_free_shape(rt, pf->pcs[pi].sshape);
-        }
-    }
-    if (pf->sites != NULL) {
-        int si, sj;
-        for (si = 0; si < pf->nsites; si++)
-            {
-                JSAotProfSite *fs = &pf->sites[si];
-                for (sj = 0; sj < fs->nshapes; sj++)
-                    if (fs->shapes[sj] != NULL)
-                        js_free_shape(rt, fs->shapes[sj]);
-                for (sj = 0; sj < 4; sj++) {
-                    if (fs->ao[sj].sh) js_free_shape(rt, fs->ao[sj].sh);
-                    if (fs->ax[sj].pre) js_free_shape(rt, fs->ax[sj].pre);
-                    if (fs->ax[sj].post) js_free_shape(rt, fs->ax[sj].post);
-                    if (fs->rs[sj].sh) js_free_shape(rt, fs->rs[sj].sh);
-                }
-            }
-    }
-    js_free_rt(rt, pf->pcs);
-    js_free_rt(rt, pf->cov);
-    js_free_rt(rt, pf->br_taken);
-    js_free_rt(rt, pf->br_total);
-    js_free_rt(rt, pf->pc_samples);
-    js_free_rt(rt, pf->pc_exec);
-    js_free_rt(rt, pf->reg_types);
-    js_free_rt(rt, pf->reg_pc);
-    js_free_rt(rt, pf->sites);
-    js_free_rt(rt, pf->calls);
-    js_free_rt(rt, pf);
-    b->aot_prof = NULL;
-}
-
-static void aot_digest_hex(const uint8_t d[16], char out[33])
-{
-    static const char *hex = "0123456789abcdef";
-    int i;
-    for (i = 0; i < 16; i++) {
-        out[i * 2] = hex[d[i] >> 4];
-        out[i * 2 + 1] = hex[d[i] & 15];
-    }
-    out[32] = '\0';
-}
-
-static void aot_type_str(uint16_t bits, char *out, int n)
-{
-    static const struct { uint16_t bit; const char *name; } tab[] = {
-        { AOT_TYPE_FLOAT, "float" }, { AOT_TYPE_INT, "int" },
-        { AOT_TYPE_OBJECT, "object" }, { AOT_TYPE_STRING, "string" },
-        { AOT_TYPE_BOOL, "bool" }, { AOT_TYPE_UNDEF, "undef" },
-        { AOT_TYPE_BIGINT, "bigint" }, { AOT_TYPE_OTHER, "other" },
-    };
-    int i, off = 0;
-    out[0] = '\0';
-    for (i = 0; i < (int)(sizeof(tab) / sizeof(tab[0])); i++) {
-        if (bits & tab[i].bit)
-            off += snprintf(out + off, (size_t)(n - off), "%s%s",
-                            off ? "|" : "", tab[i].name);
-    }
-    if (!off)
-        snprintf(out, (size_t)n, "none");
-}
-
-#if !defined(_WIN32) && !defined(__APPLE__)
-static int aot_phdr_base(struct dl_phdr_info *info, size_t size, void *data)
-{
-    (void)size;
-    *(uintptr_t *)data = (uintptr_t)info->dlpi_addr;
-    return 1; /* first entry is the main executable */
-}
-#endif
-
-/* Name the C function at `p`. dladdr only sees dynamic symbols, so fall back
-   to the nearest preceding STT_FUNC in /proc/self/exe's .symtab. Profile
-   builds are linked -no-pie. */
-static const char *aot_sym_name(JSRuntime *rt, void *p, char *buf, int n)
-{
-#if defined(__APPLE__)
-    /* dladdr sees exported symbols only; the main image's LC_SYMTAB (in
-       __LINKEDIT, mapped) also holds the static functions of an unstripped
-       binary: the nearest preceding defined section symbol names `p`. */
-    Dl_info di;
-    const struct mach_header_64 *mh;
-    const struct load_command *lc;
-    const struct symtab_command *st = NULL;
-    const struct segment_command_64 *le = NULL;
-    const struct nlist_64 *sym;
-    const char *str;
-    uintptr_t slide, lebase, off, bestv = 0;
-    uint32_t i, best = 0;
-    int have_best = 0;
-
-    (void)rt;
-    if (!p)
-        return NULL;
-    if (dladdr(p, &di) && di.dli_sname && di.dli_saddr == p) {
-        snprintf(buf, (size_t)n, "%s", di.dli_sname[0] == '_' ? di.dli_sname + 1 : di.dli_sname);
-        return buf;
-    }
-    mh = (const struct mach_header_64 *)_dyld_get_image_header(0);
-    slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
-    if (!mh || mh->magic != MH_MAGIC_64)
-        return NULL;
-    lc = (const struct load_command *)(mh + 1);
-    for (i = 0; i < mh->ncmds; i++) {
-        if (lc->cmd == LC_SYMTAB)
-            st = (const struct symtab_command *)lc;
-        else if (lc->cmd == LC_SEGMENT_64 &&
-                 !strcmp(((const struct segment_command_64 *)lc)->segname, "__LINKEDIT"))
-            le = (const struct segment_command_64 *)lc;
-        lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
-    }
-    if (!st || !le)
-        return NULL;
-    lebase = slide + le->vmaddr - le->fileoff;
-    sym = (const struct nlist_64 *)(lebase + st->symoff);
-    str = (const char *)(lebase + st->stroff);
-    off = (uintptr_t)p - slide;
-    for (i = 0; i < st->nsyms; i++) {
-        if ((sym[i].n_type & N_STAB) || (sym[i].n_type & N_TYPE) != N_SECT)
-            continue;
-        if (sym[i].n_value <= off && (!have_best || sym[i].n_value > bestv)) {
-            best = i;
-            bestv = sym[i].n_value;
-            have_best = 1;
-        }
-    }
-    if (have_best) {
-        const char *nm = str + sym[best].n_un.n_strx;
-        snprintf(buf, (size_t)n, "%s", nm[0] == '_' ? nm + 1 : nm);
-        return buf;
-    }
-    return NULL;
-#elif !defined(_WIN32)
-    Dl_info di;
-    unsigned char *img;
-    Elf64_Ehdr *eh;
-    Elf64_Shdr *sh;
-    Elf64_Sym *sym = NULL, *best = NULL;
-    const char *str = NULL;
-    uintptr_t base = 0, off, bestv = 0;
-    FILE *fp;
-    long fsz;
-    size_t i, nsym = 0;
-    int have_best = 0;
-
-    if (!p)
-        return NULL;
-    if (dladdr(p, &di) && di.dli_sname) {
-        snprintf(buf, (size_t)n, "%s", di.dli_sname);
-        return buf;
-    }
-    dl_iterate_phdr(aot_phdr_base, &base);
-    fp = fopen("/proc/self/exe", "rb");
-    if (!fp)
-        return NULL;
-    if (fseek(fp, 0, SEEK_END) != 0 || (fsz = ftell(fp)) <= 0 ||
-        fseek(fp, 0, SEEK_SET) != 0) {
-        fclose(fp);
-        return NULL;
-    }
-    img = (unsigned char *)js_malloc_rt(rt, (size_t)fsz);
-    if (!img) {
-        fclose(fp);
-        return NULL;
-    }
-    if (fread(img, 1, (size_t)fsz, fp) != (size_t)fsz) {
-        fclose(fp);
-        js_free_rt(rt, img);
-        return NULL;
-    }
-    fclose(fp);
-    eh = (Elf64_Ehdr *)img;
-    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 ||
-        eh->e_shoff == 0 || eh->e_shnum == 0 ||
-        eh->e_shoff + (uint64_t)eh->e_shnum * eh->e_shentsize > (uint64_t)fsz) {
-        js_free_rt(rt, img);
-        return NULL;
-    }
-    sh = (Elf64_Shdr *)(img + eh->e_shoff);
-    for (i = 0; i < eh->e_shnum; i++) {
-        if (sh[i].sh_type == SHT_SYMTAB && sh[i].sh_entsize &&
-            sh[i].sh_link < eh->e_shnum) {
-            sym = (Elf64_Sym *)(img + sh[i].sh_offset);
-            nsym = sh[i].sh_size / sh[i].sh_entsize;
-            str = (const char *)(img + sh[sh[i].sh_link].sh_offset);
-            break;
-        }
-    }
-    off = (uintptr_t)p - base;
-    if (sym && str) {
-        for (i = 0; i < nsym; i++) {
-            if (ELF64_ST_TYPE(sym[i].st_info) != STT_FUNC)
-                continue;
-            if (sym[i].st_value <= off && sym[i].st_value != 0 &&
-                (!have_best || sym[i].st_value > bestv)) {
-                best = &sym[i];
-                bestv = sym[i].st_value;
-                have_best = 1;
-            }
-        }
-    }
-    if (have_best && str + best->st_name < (const char *)img + fsz) {
-        snprintf(buf, (size_t)n, "%s", str + best->st_name);
-        js_free_rt(rt, img);
-        return buf;
-    }
-    js_free_rt(rt, img);
-#else
-    (void)rt; (void)p; (void)buf; (void)n;
-#endif
-    return NULL;
-}
-
-static void aot_src_str(JSFunctionBytecode *b, int32_t regvm_off,
-                        char *out, size_t n)
-{
-    int col = 1, line;
-    int32_t src_pc, j;
-
-    if (!b->regvm_src_pc || b->regvm_len <= 0) {
-        snprintf(out, n, "?:?");
-        return;
-    }
-    j = regvm_off;
-    if (j >= b->regvm_len)
-        j = b->regvm_len - 1;
-    while (j >= 0 && b->regvm_src_pc[j] < 0)
-        j--;
-    if (j < 0) {
-        snprintf(out, n, "?:?");
-        return;
-    }
-    src_pc = b->regvm_src_pc[j];
-    line = find_line_num(NULL, b, (uint32_t)src_pc, &col);
-    snprintf(out, n, "%d:%d", line, col);
-}
-
-/* Does the register program contain a trap opcode? A profile taken with a
-   debugger attached has them and its digests differ from the shipping ones. */
-static int aot_code_has_debug(const JSFunctionBytecode *b)
-{
-    const uint8_t *p = b->regvm_code, *end;
-    int len = b->regvm_len;
-
-    if (p == NULL || len <= 0)
-        return 0;
-    end = p + len;
-    while (p < end) {
-        int op = *p, sz;
-        if (op == ROP_debug)
-            return 1;
-        if (op >= ROP_COUNT || regvm_rop_fmt[op] == NULL)
-            return 0;
-        sz = regvm_fmt_size(regvm_rop_fmt[op], 1, (uint16_t)op);
-        if (sz < 0)
-            return 0;
-        p += 1 + sz;
-    }
-    return 0;
-}
-
-/* What the live objects hold in the slots of every shape of the table: one `V <shape> <slot>
-   types=<set> vs=<shapes> vm=<0|1>` line per slot that held a value. `vs` lists up to four
-   shapes of table index the object values had; `vm` is set when there were more, or when an
-   object value's shape is not in the table. */
-#define AOT_CONT_SHAPES 4
-#define AOT_PROF_MAX_SLOTS 32
-typedef struct AotCont {
-    uint16_t types;
-    uint8_t nvs, vm;
-    int16_t vs[AOT_CONT_SHAPES];
-} AotCont;
-
-static void aot_dump_contents(FILE *f, JSRuntime *rt, int nshapes)
-{
-    struct list_head *el;
-    AotCont *tab;
-    int i, k;
-
-    if (nshapes <= 0)
-        return;
-    tab = js_mallocz_rt(rt, sizeof(*tab) * (size_t)nshapes * AOT_PROF_MAX_SLOTS);
-    if (tab == NULL)
-        return;
-    list_for_each(el, &rt->gc_obj_list) {
-        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
-        JSObject *p;
-        JSShape *sh;
-        JSShapeProperty *prs;
-        if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_JS_OBJECT)
-            continue;
-        p = (JSObject *)gp;
-        sh = p->shape;
-        if (!sh->aot_prof_seen || p->is_exotic || sh->prop_count > AOT_PROF_MAX_SLOTS)
-            continue;
-        prs = get_shape_prop(sh);
-        for (i = 0; i < sh->prop_count; i++) {
-            AotCont *c = &tab[(size_t)sh->aot_prof_id * AOT_PROF_MAX_SLOTS + (size_t)i];
-            JSValue v;
-            uint16_t bit;
-            if (prs[i].atom == JS_ATOM_NULL || (prs[i].flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
-                continue;
-            v = p->prop[i].u.value;
-            bit = aot_tag_class(v);
-            c->types |= bit;
-            if (bit == AOT_TYPE_OBJECT) {
-                JSShape *vsh = JS_VALUE_GET_OBJ(v)->shape;
-                if (!vsh->aot_prof_seen) {
-                    c->vm = 1;
-                } else {
-                    for (k = 0; k < c->nvs; k++)
-                        if (c->vs[k] == (int16_t)vsh->aot_prof_id)
-                            break;
-                    if (k == c->nvs) {
-                        if (c->nvs < AOT_CONT_SHAPES)
-                            c->vs[c->nvs++] = (int16_t)vsh->aot_prof_id;
-                        else
-                            c->vm = 1;
-                    }
-                }
-            }
-        }
-    }
-    for (k = 0; k < aot_nnotes; k++) {
-        AotNote *nt = &aot_notes[k];
-        int sl;
-        if (!nt->sh->aot_prof_seen || nt->sh->aot_prof_id >= nshapes)
-            continue;
-        for (sl = 0; sl < AOT_NOTE_SLOTS && sl < AOT_PROF_MAX_SLOTS; sl++) {
-            AotCont *c = &tab[(size_t)nt->sh->aot_prof_id * AOT_PROF_MAX_SLOTS + (size_t)sl];
-            if (nt->types[sl] == 0)
-                continue;
-            c->types |= nt->types[sl];
-            if (nt->multi[sl])
-                c->vm = 1;
-            if (nt->vs[sl] != NULL) {
-                JSShape *vsh = nt->vs[sl];
-                if (!vsh->aot_prof_seen) {
-                    c->vm = 1;
-                } else {
-                    int q;
-                    for (q = 0; q < c->nvs; q++)
-                        if (c->vs[q] == (int16_t)vsh->aot_prof_id)
-                            break;
-                    if (q == c->nvs) {
-                        if (c->nvs < AOT_CONT_SHAPES)
-                            c->vs[c->nvs++] = (int16_t)vsh->aot_prof_id;
-                        else
-                            c->vm = 1;
-                    }
-                }
-            }
-        }
-    }
-    for (i = 0; i < nshapes; i++)
-        for (k = 0; k < AOT_PROF_MAX_SLOTS; k++) {
-            AotCont *c = &tab[(size_t)i * AOT_PROF_MAX_SLOTS + (size_t)k];
-            int j;
-            if (c->types == 0)
-                continue;
-            fprintf(f, "V %d %d types=%u vs=", i, k, (unsigned)c->types);
-            if (c->nvs == 0)
-                fprintf(f, "-1");
-            for (j = 0; j < c->nvs; j++)
-                fprintf(f, "%s%d", j ? "," : "", (int)c->vs[j]);
-            fprintf(f, " vm=%u\n", (unsigned)c->vm);
-        }
-    js_free_rt(rt, tab);
-}
-
-static void aot_dump_one(FILE *f, JSRuntime *rt, JSFunctionBytecode *b)
-{
-    JSAotProfFunc *pf = b->aot_prof;
-    uint8_t dg[16];
-    char dgt[33];
-    char name[256], file[256];
-    char src[32];
-    int i, j;
-
-    if (!pf || pf->ops == 0)
-        return;
-    js_aot_digest(b, dg);
-    aot_digest_hex(dg, dgt);
-    JS_AtomGetStrRT(rt, name, sizeof(name), b->func_name);
-    JS_AtomGetStrRT(rt, file, sizeof(file), b->filename);
-    fprintf(f, "F %s name=%s file=%s:%d ops=%llu entries=%u len=%d us=%llu "
-            "inst_cap=%u inst_seen=%u dbg=%d\n",
-            dgt, name, file, b->line_num,
-            (unsigned long long)pf->ops, pf->entries, b->regvm_len,
-            (unsigned long long)pf->sample_us, b->inst_inline_cap,
-            b->inst_cap_seen,
-            aot_code_has_debug(b));
-    for (i = 0; i < pf->loop_n; i++)
-        if (pf->loop_iters[i]) {
-            aot_src_str(b, i, src, sizeof(src));
-            fprintf(f, "L %s pc=%d iters=%u src=%s\n", dgt, i, pf->loop_iters[i], src);
-        }
-    for (i = 0; i < pf->reg_n; i++) {
-        if (pf->reg_types[i]) {
-            char ts[128];
-            aot_type_str(pf->reg_types[i], ts, sizeof(ts));
-            aot_src_str(b, pf->reg_pc[i], src, sizeof(src));
-            fprintf(f, "R %s reg=%d types=%s src=%s\n", dgt, i, ts, src);
-        }
-    }
-    for (i = 0; i < pf->pc_n; i++) {
-        JSAotProfPc *e = &pf->pcs[i];
-        char ts[128];
-
-        if (!e->types && !e->elem_kinds && !e->alloc_props && !e->packed_kinds)
-            continue;
-        aot_type_str(e->types, ts, sizeof(ts));
-        aot_src_str(b, i, src, sizeof(src));
-        if (e->elem_kinds && e->ta_classes)
-            fprintf(f, "P %s pc=%d types=%s elem=%u tacls=%u pk=%u src=%s\n",
-                    dgt, i, ts, e->elem_kinds, e->ta_classes, e->packed_kinds, src);
-        else if (e->elem_kinds)
-            fprintf(f, "P %s pc=%d types=%s elem=%u pk=%u src=%s\n",
-                    dgt, i, ts, e->elem_kinds, e->packed_kinds, src);
-        else if (e->alloc_props)
-            fprintf(f, "P %s pc=%d types=%s props=%u pk=%u src=%s\n",
-                    dgt, i, ts, e->alloc_props, e->packed_kinds, src);
-        else if (e->has_num)
-            fprintf(f, "P %s pc=%d types=%s num=%.17g..%.17g frac=%u negzero=%u pk=%u src=%s\n",
-                    dgt, i, ts, e->num_min, e->num_max, e->frac, e->negzero, e->packed_kinds, src);
-        else
-            fprintf(f, "P %s pc=%d types=%s pk=%u src=%s\n", dgt, i, ts, e->packed_kinds, src);
-    }
-    if (pf->br_total) {
-        for (i = 0; i < pf->pc_n; i++) {
-            if (pf->br_total[i]) {
-                aot_src_str(b, i, src, sizeof(src));
-                fprintf(f, "B %s pc=%d taken=%u total=%u src=%s\n",
-                        dgt, i, pf->br_taken[i], pf->br_total[i], src);
-            }
-        }
-    }
-    if (pf->pc_samples) {
-        for (i = 0; i < pf->pc_n; i++) {
-            if (pf->pc_samples[i]) {
-                aot_src_str(b, i, src, sizeof(src));
-                fprintf(f, "T %s pc=%d samples=%u src=%s\n",
-                        dgt, i, pf->pc_samples[i], src);
-            }
-        }
-    }
-    if (pf->pc_exec && b->regvm_code != NULL) {
-        /* N <digest> pc=<first>..<last> n=<executions>: the instructions from first to last (starts, in order) each ran n times. The frequency
-           the generator's hot/cold decisions use; a time sample says where the profiler happened to land, not how often a pc runs. */
-        int run_a = -1, run_b = -1;
-        uint32_t run_n = 0;
-
-        for (i = 0; i <= pf->pc_n; ) {
-            uint32_t c = i < pf->pc_n ? pf->pc_exec[i] : 0;
-
-            if (c != 0 && run_a >= 0 && c == run_n) {
-                run_b = i;
-            } else {
-                if (run_a >= 0)
-                    fprintf(f, "N %s pc=%d..%d n=%u\n", dgt, run_a, run_b, run_n);
-                run_a = c != 0 ? i : -1;
-                run_b = i;
-                run_n = c;
-            }
-            if (i >= pf->pc_n)
-                break;
-            {
-                int sz = regvm_fmt_size(regvm_rop_fmt[b->regvm_code[i]], 1, (uint16_t)b->regvm_code[i]);
-
-                if (sz < 0)
-                    break;
-                i += sz + 1;
-            }
-        }
-        if (run_a >= 0 && i < pf->pc_n)
-            fprintf(f, "N %s pc=%d..%d n=%u\n", dgt, run_a, run_b, run_n);
-    }
-    if (pf->cov && pf->cov_n > 0) {
-        int nins = 0, ncov = 0, prev_un = -1;
-
-        for (i = 0; i < pf->cov_n; i++) {
-            int sz;
-            int covered = (pf->cov[i >> 3] >> (i & 7)) & 1;
-
-            nins++;
-            if (covered) {
-                ncov++;
-                if (prev_un >= 0) {
-                    fprintf(f, "U %s pc=%d..%d\n", dgt, prev_un, i - 1);
-                    prev_un = -1;
-                }
-            } else if (prev_un < 0) {
-                prev_un = i;
-            }
-            if (b->regvm_code == NULL)
-                break;
-            sz = regvm_fmt_size(regvm_rop_fmt[b->regvm_code[i]], 1,
-                                (uint16_t)b->regvm_code[i]);
-            if (sz < 0)
-                break;
-            i += sz;
-        }
-        if (prev_un >= 0)
-            fprintf(f, "U %s pc=%d..%d\n", dgt, prev_un, i - 1);
-        fprintf(f, "V %s ins=%d covered=%d\n", dgt, nins, ncov);
-    }
-    for (i = 0; i < pf->nsites; i++) {
-        JSAotProfSite *s = &pf->sites[i];
-        if (!s->count)
-            continue;
-        aot_src_str(b, s->pc, src, sizeof(src));
-        fprintf(f, "S %s site=%d count=%u src=%s kinds=%u pc=%d shapes=%u", dgt, i,
-                s->count, src, s->kinds, (int)s->pc, s->nshapes);
-        for (j = 0; j < s->nshapes; j++)
-            /* The table index: safe to read because the site holds a reference
-               on the shape, so it is alive and its id was assigned by the walk
-               that printed the `P` lines. */
-            fprintf(f, " shape%d=%u hits=%u slot%d=%d", j,
-                    s->shapes[j] != NULL ? (unsigned)s->shapes[j]->aot_prof_id : 0u,
-                    s->shape_hits[j], j, (int)s->shape_slots[j]);
-        fputc('\n', f);
-    }
-    /* A <digest> site=<n> pc=<pc> own=<N> add=<N> other=<N> nown=<k> nxf=<m> [o<i>=<shape>:<slot>:<count>]... [x<i>=<pre>:<post>:<slot>:<count>]... rest=<N>
-       R <digest> site=<n> pc=<pc> total=<N> nsh=<k> [r<i>=<shape>:<count>]... rest=<N>
-       The counts are of executions through the site, not of cache fills (see js_aot_prof_store, js_aot_prof_rhit). */
-    for (i = 0; i < pf->nsites; i++) {
-        JSAotProfSite *s = &pf->sites[i];
-        int no = 0, nx = 0;
-        if (s->aown + s->aadd + s->aother != 0) {
-            while (no < 4 && s->ao[no].sh) no++;
-            while (nx < 4 && s->ax[nx].post) nx++;
-            fprintf(f, "A %s site=%d pc=%d own=%llu add=%llu other=%llu nown=%d nxf=%d", dgt, i, (int)s->apc,
-                    (unsigned long long)s->aown, (unsigned long long)s->aadd, (unsigned long long)s->aother, no, nx);
-            for (j = 0; j < no; j++)
-                fprintf(f, " o%d=%u:%d:%u", j, (unsigned)s->ao[j].sh->aot_prof_id, (int)s->ao[j].slot, s->ao[j].n);
-            for (j = 0; j < nx; j++)
-                fprintf(f, " x%d=%u:%u:%d:%u", j, (unsigned)s->ax[j].pre->aot_prof_id, (unsigned)s->ax[j].post->aot_prof_id,
-                        (int)s->ax[j].slot, s->ax[j].n);
-            fprintf(f, " rest=%llu\n", (unsigned long long)s->arest);
-        }
-        if (s->rtotal != 0) {
-            int nr = 0;
-            while (nr < 4 && s->rs[nr].sh) nr++;
-            fprintf(f, "R %s site=%d pc=%d total=%llu nsh=%d", dgt, i, (int)s->rpc, (unsigned long long)s->rtotal, nr);
-            for (j = 0; j < nr; j++)
-                fprintf(f, " r%d=%u:%u", j, (unsigned)s->rs[j].sh->aot_prof_id, s->rs[j].n);
-            fprintf(f, " rest=%llu\n", (unsigned long long)s->rrest);
-        }
-    }
-    for (i = 0; i < pf->pc_n; i++) {
-        JSAotProfPc *e = &pf->pcs[i];
-        if (e->rshape == NULL && !e->rmulti)
-            continue;
-        fprintf(f, "W %s pc=%d rshape=%d rmulti=%u\n", dgt, i,
-                e->rshape != NULL ? (int)e->rshape->aot_prof_id : -1, (unsigned)e->rmulti);
-    }
-    for (i = 0; i < pf->pc_n; i++) {
-        JSAotProfPc *e = &pf->pcs[i];
-        if (e->scount == 0)
-            continue;
-        fprintf(f, "Y %s pc=%d sshape=%d smulti=%u n=%u\n", dgt, i,
-                e->sshape != NULL ? (int)e->sshape->aot_prof_id : -1, (unsigned)e->smulti,
-                (unsigned)e->scount);
-    }
-    for (i = 0; i < pf->ncalls; i++) {
-        JSAotProfCall *c = &pf->calls[i];
-        if (!c->count)
-            continue;
-        for (j = 0; j < c->ncallee; j++) {
-            JSAotProfCallee *ce = &c->callee[j];
-            /* c->pc is the offset just past the call opcode; the call itself
-               is the preceding instruction start. */
-            aot_src_str(b, (int32_t)c->pc - 1, src, sizeof(src));
-            fprintf(f, "C %s pc=%u count=%u argc=%u..%u src=%s ", dgt, c->pc, c->count,
-                    c->argc_min == 255 ? 0 : c->argc_min, c->argc_max, src);
-            if (ce->kind == 1) {
-                char cd[33];
-                aot_digest_hex(ce->digest, cd);
-                fprintf(f, "callee=bc:%s", cd);
-            } else if (ce->kind == 2) {
-                char sbuf[128];
-                const char *sn = aot_sym_name(rt, ce->cfn, sbuf, sizeof(sbuf));
-                fprintf(f, "callee=c:%s:fn=%p:magic=%d:cproto=%u",
-                        sn ? sn : "?", ce->cfn, ce->magic, ce->cproto);
-            } else if (ce->kind == 4) {
-                char cd[33];
-                aot_digest_hex(ce->digest, cd);
-                fprintf(f, "callee=thru:%s", cd);
-            } else if (ce->kind == 5) {
-                char cd[33];
-                aot_digest_hex(ce->digest, cd);
-                fprintf(f, "callee=apply:%s:len=%d", cd, (int)ce->magic);
-            } else {
-                fprintf(f, "callee=other");
-            }
-            fprintf(f, " hits=%u\n", ce->hits);
-        }
-        /* The site's returned values, once per site. `calls` and `results`
-           let the reader tell a complete record from a partial one. */
-        if (c->res_count) {
-            char ts[96];
-
-            aot_type_str(c->res_types, ts, sizeof(ts));
-            fprintf(f, "K %s pc=%u types=%s", dgt, c->pc, ts);
-            if (c->res_has_num)
-                fprintf(f, " num=%.17g..%.17g frac=%u negzero=%u", c->res_min,
-                        c->res_max, c->res_frac, c->res_negzero);
-            fprintf(f, " calls=%u results=%u\n", c->count, c->res_count);
-        }
-    }
-}
-
-/* The constructor of a prototype that has no own `constructor` (the
-   `Sub.prototype = new Base()` idiom): the one bytecode function digest among the
-   live functions whose own plain data `prototype` is exactly `po`. Found by
-   scanning the collector's object list, so no JS runs and nothing is allocated or
-   kept alive. Returns 1 and fills `dg` only when every such function has the same
-   digest (closures of one function agree); none, or two different functions
-   sharing a prototype, returns 0 and the shape stays unnamed. The unit later
-   checks the same claim when it builds the layout: `proto == F.prototype` at the
-   function's creation. */
-static int aot_proto_ctor_digest(JSRuntime *rt, JSObject *po, uint8_t dg[16])
-{
-    struct list_head *el;
-    int found = 0;
-
-    list_for_each(el, &rt->gc_obj_list) {
-        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
-        JSObject *fo;
-        JSProperty *pr;
-        JSShapeProperty *prs;
-        uint8_t d[16];
-
-        if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_JS_OBJECT)
-            continue;
-        fo = (JSObject *)gp;
-        if (fo->class_id != JS_CLASS_BYTECODE_FUNCTION)
-            continue;
-        prs = find_own_property(&pr, fo, JS_ATOM_prototype);
-        if (prs == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL ||
-            JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT ||
-            JS_VALUE_GET_OBJ(pr->u.value) != po)
-            continue;
-        js_aot_digest(fo->u.func.function_bytecode, d);
-        if (found && memcmp(d, dg, 16) != 0)
-            return 0;
-        memcpy(dg, d, 16);
-        found = 1;
-    }
-    return found;
-}
-
-/* A STABLE key of a prototype object, identical across processes (the profile is written by one process and read by the generator, another, so a
-   pointer is useless): FNV-1a 64 over the prototype's identity-by-construction -- its own properties in shape order (name, attribute flags, and for
-   a data property the digest of a bytecode function it holds or a one-letter kind of any other value, never the value itself, which a program may
-   change), then the key of its own prototype, to a depth of 3. A class prototype is thus keyed by its methods' digests and names; a prototype
-   replaced by a literal (`C.prototype = {...}`) by the literal's property names and function digests; Object.prototype and Array.prototype by the
-   engine's own fixed property list. Two prototypes of one class made from the same code get one key (they are one class). No JS runs: only own
-   plain data properties are looked at. Printed as `pk=<16 hex>`; the reader compares keys, nothing else. */
-static uint64_t aot_pk_mix(uint64_t h, const void *p, size_t n)
-{
-    const unsigned char *b = p;
-    while (n--) { h ^= *b++; h *= 0x100000001b3ULL; }
-    return h;
-}
-
-static uint64_t aot_proto_key(JSContext *ctx, JSObject *po, int depth)
-{
-    uint64_t h = 0xcbf29ce484222325ULL;
-    JSShape *sh;
-    uint32_t k;
-
-    if (po == NULL)
-        return 0;
-    sh = po->shape;
-    for (k = 0; k < (uint32_t)sh->prop_count; k++) {
-        JSShapeProperty *pr = &get_shape_prop(sh)[k];
-        unsigned char fl;
-        char kind = 'o';
-        if (pr->atom == JS_ATOM_NULL)
-            continue;
-        if (ctx != NULL) {
-            const char *nm = JS_AtomToCString(ctx, pr->atom);
-            if (nm != NULL) {
-                h = aot_pk_mix(h, nm, strlen(nm));
-                JS_FreeCString(ctx, nm);
-            }
-        }
-        fl = (unsigned char)(pr->flags & (JS_PROP_WRITABLE | JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE | JS_PROP_TMASK));
-        h = aot_pk_mix(h, &fl, 1);
-        if ((pr->flags & JS_PROP_TMASK) == JS_PROP_NORMAL && !po->is_exotic) {
-            JSValue v = po->prop[k].u.value;
-            switch (JS_VALUE_GET_NORM_TAG(v)) {
-            case JS_TAG_OBJECT: {
-                JSObject *o = JS_VALUE_GET_OBJ(v);
-                if (o->class_id == JS_CLASS_BYTECODE_FUNCTION) {
-                    uint8_t d[16];
-                    js_aot_digest(o->u.func.function_bytecode, d);
-                    h = aot_pk_mix(h, d, 16);
-                    kind = 'f';
-                } else {
-                    kind = o->class_id == JS_CLASS_C_FUNCTION ? 'n' : 'O';
-                }
-                break;
-            }
-            case JS_TAG_INT: case JS_TAG_FLOAT64: kind = 'i'; break;
-            case JS_TAG_STRING: kind = 's'; break;
-            default: kind = 'p'; break;
-            }
-        } else {
-            kind = 'a';
-        }
-        h = aot_pk_mix(h, &kind, 1);
-    }
-    if (depth > 0 && po->shape->proto != NULL) {
-        uint64_t up = aot_proto_key(ctx, po->shape->proto, depth - 1);
-        h = aot_pk_mix(h, &up, sizeof(up));
-    }
-    return h;
-}
-
-/* Whether `po` is the Object.prototype of any realm of `rt`. A shell's runString makes
-   its own realm, so the Object.prototype a workload's object literals inherit is not
-   necessarily the first context's. */
-static bool aot_is_object_prototype(JSRuntime *rt, JSObject *po)
-{
-    struct list_head *el;
-    list_for_each(el, &rt->context_list) {
-        JSContext *c = list_entry(el, JSContext, link);
-        if (JS_VALUE_GET_OBJ(c->class_proto[JS_CLASS_OBJECT]) == po)
-            return true;
-    }
-    return false;
-}
-
-/* The shape table the generator reads: one `P` line per distinct shape a field
-   site observed, printed once, with the prototype it belongs to and its ordered
-   property list. A site's `shape%d=` entry carries the table index instead of a
-   runtime address, so the generator derives the ordered field list, each atom's
-   slot and the prefix relations from the table. Prototype identity is the
-   prototype object's address, which is enough within one profile -- the same
-   assumption the shape addresses themselves already rest on. */
-static void aot_dump_shapes(FILE *f, JSRuntime *rt, JSContext *ctx)
-{
-    struct list_head *el;
-    int id = 0;
-
-    /* A shape some live object of which is a prototype (a class's own prototype object, which gains its methods by
-       assignment) is never a layout: bit 1 of aot_prof_seen, printed as `isproto=1`. */
-    list_for_each(el, &rt->gc_obj_list) {
-        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
-        JSObject *po;
-
-        if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_JS_OBJECT)
-            continue;
-        po = (JSObject *)gp;
-        if (po->is_prototype && po->shape->aot_prof_seen)
-            po->shape->aot_prof_seen |= 2;
-    }
-    list_for_each(el, &rt->gc_obj_list) {
-        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
-        JSShape *sh;
-        uint32_t k;
-        int first = 1;
-
-        if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_SHAPE)
-            continue;
-        sh = (JSShape *)gp;
-        if (!sh->aot_prof_seen)
-            continue;
-        sh->aot_prof_id = (uint16_t)id;
-        fprintf(f, "Q %d proto=", id);
-        if (sh->proto == NULL) {
-            fprintf(f, "null");
-        } else {
-            JSObject *po = sh->proto;
-            JSProperty *cpr = NULL;
-            JSShapeProperty *cprs = find_own_property(&cpr, po, JS_ATOM_constructor);
-            int named = 0;
-            /* Only an own plain data property, so no getter is ever run. A bytecode
-               function there is the constructor the unit binds by digest; its
-               prototype is what a chain is built from at that construct's first
-               compiled execution. */
-            if (cprs != NULL && (cprs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL &&
-                JS_VALUE_GET_TAG(cpr->u.value) == JS_TAG_OBJECT) {
-                JSObject *cf = JS_VALUE_GET_OBJ(cpr->u.value);
-                if (cf->class_id == JS_CLASS_BYTECODE_FUNCTION) {
-                    uint8_t dg[16];
-                    char hx[33];
-                    uint32_t b;
-                    js_aot_digest(cf->u.func.function_bytecode, dg);
-                    for (b = 0; b < 16; b++)
-                        snprintf(hx + b * 2, 3, "%02x", dg[b]);
-                    fprintf(f, "fn:%s", hx);
-                    named = 1;
-                }
-            }
-            if (!named && po->class_id == JS_CLASS_OBJECT && !po->is_exotic) {
-                /* No own constructor: name it by the function whose `prototype`
-                   it is, if there is exactly one (see aot_proto_ctor_digest). */
-                uint8_t dg[16];
-                char hx[33];
-                uint32_t b;
-                if (aot_proto_ctor_digest(rt, po, dg)) {
-                    for (b = 0; b < 16; b++)
-                        snprintf(hx + b * 2, 3, "%02x", dg[b]);
-                    fprintf(f, "fn:%s via=scan", hx);
-                    named = 1;
-                }
-            }
-            if (!named) {
-                if (po->class_id == JS_CLASS_ARRAY)
-                    fprintf(f, "array");
-                else if (po->class_id == JS_CLASS_OBJECT &&
-                         aot_is_object_prototype(rt, po))
-                    fprintf(f, "object");
-                else
-                    fprintf(f, "other:%p", (void *)po);
-            }
-        }
-        if (sh->aot_prof_seen & 2)
-            fprintf(f, " isproto=1");
-        fprintf(f, " pk=%016llx", (unsigned long long)(sh->proto != NULL ? aot_proto_key(ctx, sh->proto, 3) : 0));
-        fprintf(f, " n=%d props=", (int)sh->prop_count);
-        for (k = 0; k < (uint32_t)sh->prop_count; k++) {
-            JSShapeProperty *pr = &get_shape_prop(sh)[k];
-            if (pr->atom == JS_ATOM_NULL)
-                continue;
-            {
-                const char *nm = ctx != NULL ? JS_AtomToCString(ctx, pr->atom) : NULL;
-                if (!first)
-                    fputc(',', f);
-                first = 0;
-                fprintf(f, "%s:%u", nm != NULL ? nm : "?",
-                        (unsigned)(pr->flags & (JS_PROP_WRITABLE | JS_PROP_ENUMERABLE |
-                                                JS_PROP_CONFIGURABLE)));
-                if (nm != NULL)
-                    JS_FreeCString(ctx, nm);
-            }
-        }
-        fputc('\n', f);
-        id++;
-    }
-}
-
-static void re_st_prof_dump(FILE *f);
-
-/* Writes the profile of everything run so far. It only reads the records, so
-   it can run while the program runs, on the runtime's thread. */
-static void js_aot_prof_write(JSRuntime *rt, FILE *f)
-{
-    struct list_head *el;
-
-    fprintf(f, "qjsprof 1 abi=%u bc=%u drc=%u thr=%u rec=%u callres=1 sitekinds=1 gwrites=1 vmode=%u\n",
-            QJS_AOT_ABI, (unsigned)BC_VERSION, QJS_DRC,
-            QJS_REGVM_THREAD, QJS_REGVM_RECORD, QJS_NAN_BOXING64);
-    re_st_prof_dump(f);
-    {
-        /* A context is needed only to name atoms; the dump runs at teardown, when
-           the runtime's contexts are still alive. */
-        JSContext *ctx0 = list_empty(&rt->context_list)
-                              ? NULL
-                              : list_entry(rt->context_list.next, JSContext, link);
-        aot_dump_shapes(f, rt, ctx0);
-        if (ctx0 != NULL) {
-            /* G <name> writes=<n> types=<last value's type> val=<its number>: the stores each global saw (see aot_note_gwrite). */
-            int gi;
-            for (gi = 0; gi < aot_ngw; gi++) {
-                const char *gn = JS_AtomToCString(ctx0, aot_gw[gi].atom);
-                char ts[128];
-                aot_type_str(aot_gw[gi].types, ts, sizeof(ts));
-                if (gn != NULL) {
-                    fprintf(f, "G %s writes=%u types=%s val=%.17g\n", gn, aot_gw[gi].writes, ts, aot_gw[gi].val);
-                    JS_FreeCString(ctx0, gn);
-                }
-            }
-        }
-        {
-            int nseen = 0;
-            list_for_each(el, &rt->gc_obj_list) {
-                JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
-                if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_SHAPE && ((JSShape *)gp)->aot_prof_seen)
-                    nseen++;
-            }
-            aot_dump_contents(f, rt, nseen);
-        }
-    }
-    list_for_each(el, &rt->gc_obj_list) {
-        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
-        if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE)
-            aot_dump_one(f, rt, (JSFunctionBytecode *)gp);
-    }
-    list_for_each(el, &rt->gc_notrace_list) {
-        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
-        if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE)
-            aot_dump_one(f, rt, (JSFunctionBytecode *)gp);
-    }
-}
-
-/* The teardown dump: writes the profile, then releases the shapes the site
-   records hold. */
-void js_aot_prof_dump(JSRuntime *rt)
-{
-    int pass;
-    const char *out = rt->aot_prof_path ? rt->aot_prof_path : getenv("QJS_AOT_PROFILE_OUT");
-    FILE *f = NULL;
-    struct list_head *el;
-
-    /* The embedder may enable the profiler with no teardown file and dump on
-       demand only; the shapes are released either way. */
-    if (out && out[0]) {
-        f = fopen(out, "w");
-        if (!f)
-            f = stderr;
-    }
-    if (f != NULL)
-        js_aot_prof_write(rt, f);
-    /* The site records took a reference on every shape they named (see
-       js_aot_prof_pic): drop them now that both the table and the site lines are
-       written, so a recorded shape's address can never have been reused. */
-    /* Bytecode on the no-trace list holds its records too. */
-    for (pass = 0; pass < 2; pass++) {
-        list_for_each(el, pass ? &rt->gc_notrace_list : &rt->gc_obj_list) {
-            JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
-            if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_FUNCTION_BYTECODE)
-                continue;
-            {
-                JSFunctionBytecode *b = (JSFunctionBytecode *)gp;
-                JSAotProfFunc *pf = b->aot_prof;
-                int si, sj;
-                if (pf == NULL)
-                    continue;
-                for (si = 0; si < pf->nsites; si++) {
-                    JSAotProfSite *fs = &pf->sites[si];
-                    for (sj = 0; sj < fs->nshapes; sj++)
-                        if (fs->shapes[sj] != NULL) {
-                            js_free_shape(rt, fs->shapes[sj]);
-                            fs->shapes[sj] = NULL;
-                        }
-                    for (sj = 0; sj < 4; sj++) {
-                        if (fs->ao[sj].sh) { js_free_shape(rt, fs->ao[sj].sh); fs->ao[sj].sh = NULL; }
-                        if (fs->ax[sj].pre) { js_free_shape(rt, fs->ax[sj].pre); fs->ax[sj].pre = NULL; }
-                        if (fs->ax[sj].post) { js_free_shape(rt, fs->ax[sj].post); fs->ax[sj].post = NULL; }
-                        if (fs->rs[sj].sh) { js_free_shape(rt, fs->rs[sj].sh); fs->rs[sj].sh = NULL; }
-                    }
-                }
-                for (si = 0; si < pf->pc_n; si++) {
-                    if (pf->pcs[si].rshape != NULL) {
-                        js_free_shape(rt, pf->pcs[si].rshape);
-                        pf->pcs[si].rshape = NULL;
-                    }
-                    if (pf->pcs[si].sshape != NULL) {
-                        js_free_shape(rt, pf->pcs[si].sshape);
-                        pf->pcs[si].sshape = NULL;
-                    }
-                }
-            }
-        }
-    }
-    if (f != NULL && f != stderr)
-        fclose(f);
-}
-
-int JS_AotProfileEnable(JSRuntime *rt, const char *teardown_path)
-{
-    char *p = NULL;
-    if (teardown_path != NULL && teardown_path[0]) {
-        size_t n = strlen(teardown_path) + 1;
-        p = js_malloc_rt(rt, n);
-        if (p == NULL)
-            return -1;
-        memcpy(p, teardown_path, n);
-    }
-    js_free_rt(rt, rt->aot_prof_path);
-    rt->aot_prof_path = p;
-    rt->aot_prof_on = 1;
-    return 0;
-}
-
-int JS_AotProfileDump(JSRuntime *rt, const char *path)
-{
-    char tmp[4096];
-    FILE *f;
-    if (!rt->aot_prof_on || path == NULL)
-        return -1;
-    /* Written beside the target and renamed over it, so a reader never sees a
-       half-written profile. */
-    if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp))
-        return -1;
-    f = fopen(tmp, "w");
-    if (f == NULL)
-        return -1;
-    js_aot_prof_write(rt, f);
-    if (fclose(f) != 0 || rename(tmp, path) != 0) {
-        remove(tmp);
-        return -1;
-    }
-    return 0;
-}
-#endif /* QJS_AOT_PROFILE (profiler-only remainder) */
-#endif /* QJS_AOT_PROFILE || QJS_AOT || QJS_AOT_GEN */
-
-#if !QJS_AOT_PROFILE
 /* A build without the profiler: the embedder's calls link and report that
    there is no profile. */
-int JS_AotProfileEnable(JSRuntime *rt, const char *teardown_path)
-{
-    (void)rt;
-    (void)teardown_path;
-    return -1;
-}
-
-int JS_AotProfileDump(JSRuntime *rt, const char *path)
-{
-    (void)rt;
-    (void)path;
-    return -1;
-}
-#endif
-
 #if QJS_AOT
 /* ------------------------------------------------------------------------ */
 /* AOT runtime                                                              */
@@ -83590,7 +81109,7 @@ QJS_AOT_STUB JSValue qjs_aot_gated_call(JSContext *ctx, JSObject *co, JSValue th
    Returns 1 and the byte offset when it is one, 0 otherwise. A write also
    needs the slot to be writable and the object not to be a prototype. It never
    runs JavaScript, so a compiled body may call it without a safepoint. */
-#if QJS_AOT || QJS_AOT_GEN
+#if QJS_AOT
 static void regvm_shape_hashify(JSRuntime *rt, JSShape *sh, bool copy);
 
 static int js_aot_poly_lookup(JSObject *obj, JSAtom atom, int write, uint32_t *off)
@@ -83683,7 +81202,7 @@ int qjs_aot_poly_fill(
     *off = off2;
     return 1;
 }
-#endif /* QJS_AOT || QJS_AOT_GEN */
+#endif /* QJS_AOT */
 
 /* A compiled unit keeps one set of cached facts per function in its statics, so it serves ONE runtime at a time (a worklet runs its own
    bundle, which has its own unit). The first runtime to bind a function owns the unit; another runtime binds nothing and interprets,
@@ -86802,9 +84321,6 @@ QJS_AOT_STUB int qjs_aot_check_brand_hit(JSContext *ctx, JSValue obj, JSValue fu
 static inline void qjs_aot_own_slot_store(JSContext *ctx, JSObject *p, JSProperty *pr, JSValue v)
 {
     if (Y_YOUNG(p) && !y_formless && !p->gv_watched) {
-#if QJS_AOT_PROFILE
-        aot_note_slot(p->shape, (uint32_t)(pr - p->prop), v);
-#endif
         if (unlikely(p->shape->layout_id != 0))
             js_aot_content_store_slow(ctx->rt, p, (uint32_t)(pr - p->prop), v);
         pr->u.value = v;
@@ -87024,7 +84540,6 @@ QJS_AOT_STUB int qjs_aot_put_elem_str(JSContext *ctx, JSValue obj, JSValue key, 
     p = JS_VALUE_GET_OBJ(obj);
     if (p->class_id != JS_CLASS_OBJECT || p->is_exotic)
         return 0;
-#if !QJS_AOT_PROFILE
     /* A transition an earlier keyed add made: the shared add table holds the pre-add shape's successor, kept alive by the table, so
        the same keys added to fresh objects (a style flattened on every render) move along existing shapes instead of building them
        again. An entry for the shape says the name is not its own (the successor adds it) and that no prototype intercepted it when
@@ -87038,7 +84553,6 @@ QJS_AOT_STUB int qjs_aot_put_elem_str(JSContext *ctx, JSValue obj, JSValue key, 
                 return ah > 0;
         }
     }
-#endif
     prs = find_own_property(&pr, p, atom);
     if (prs != NULL) {
         if ((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) != JS_PROP_WRITABLE)
@@ -87063,7 +84577,6 @@ QJS_AOT_STUB int qjs_aot_put_elem_str(JSContext *ctx, JSValue obj, JSValue key, 
             break;
         }
     }
-#if !QJS_AOT_PROFILE
     {
         JSShape *pre_sh = NULL;
         uint32_t pre_count = 0;
@@ -87090,15 +84603,6 @@ QJS_AOT_STUB int qjs_aot_put_elem_str(JSContext *ctx, JSValue obj, JSValue key, 
         }
         return 1;
     }
-#else
-    /* out of memory: the generic write redoes the store and throws */
-    pr = add_property(ctx, p, atom, JS_PROP_C_W_E);
-    if (pr == NULL)
-        return 0;
-    pr->u.value = js_dup(v);
-    js_aot_content_last(rt, p);
-    return 1;
-#endif
 }
 
 /* `{}` in compiled code, with room for `cap` properties (the names the function adds to it): a nursery cell, as the template literals of a
@@ -91265,350 +88769,6 @@ QJS_AOT_STUB void qjs_aot_light_release(JSContext *ctx, JSRegRun *f)
 }
 #endif /* QJS_AOT */
 
-#if QJS_AOT_GEN
-/* ------------------------------------------------------------------------ */
-/* AOT generator API, linked by tools/aot/qjsaot.c.                         */
-/* ------------------------------------------------------------------------ */
-#include "quickjs-aot-gen.h"
-
-int js_aot_gen_collect(JSRuntime *rt, JSAotGenFunc **pout)
-{
-    JSAotGenFunc *arr = NULL;
-    int n = 0, cap = 0, li;
-    struct list_head *el;
-
-    *pout = NULL;
-    for (li = 0; li < 2; li++) {
-        struct list_head *head = li == 0 ? &rt->gc_obj_list : &rt->gc_notrace_list;
-
-        list_for_each(el, head) {
-            JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
-            JSFunctionBytecode *b;
-            JSAotGenFunc *g;
-
-            if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_FUNCTION_BYTECODE)
-                continue;
-            b = (JSFunctionBytecode *)gp;
-            if (n == cap) {
-                JSAotGenFunc *na;
-                cap = cap ? cap * 2 : 64;
-                na = js_realloc_rt(rt, arr, sizeof(*arr) * (size_t)cap);
-                if (!na) {
-                    js_free_rt(rt, arr);
-                    return 0;
-                }
-                arr = na;
-            }
-            g = &arr[n];
-            memset(g, 0, sizeof(*g));
-            g->arg_count = b->arg_count;
-            g->var_count = b->var_count;
-            g->defined_arg_count = b->defined_arg_count;
-            g->func_kind = b->func_kind;
-            JS_AtomGetStrRT(rt, g->name, sizeof(g->name), b->func_name);
-            if (b->filename != JS_ATOM_NULL)
-                JS_AtomGetStrRT(rt, g->file, sizeof(g->file), b->filename);
-            g->line = b->line_num;
-            g->col = b->col_num;
-
-            /* Classify for the census. The digest is computed for every
-               materialized body, so a profile can be joined by digest. */
-            if (b->is_lazy) {
-                g->eligible = AOT_GEN_REF_LAZY;
-            } else if (!b->regvm_compiled) {
-                g->eligible = AOT_GEN_REF_REGVM;
-                g->stack_len = b->byte_code_len;
-            } else if (b->regvm_len <= 0) {
-                g->eligible = AOT_GEN_REF_EMPTY;
-                g->stack_len = b->byte_code_len;
-                js_aot_digest(b, g->digest);
-            } else if (b->regvm_len > AOT_GEN_MAX_LEN) {
-                g->eligible = AOT_GEN_REF_TOO_BIG;
-                g->stack_len = b->byte_code_len;
-                js_aot_digest(b, g->digest);
-            } else {
-                g->eligible = AOT_GEN_ELIGIBLE;
-                js_aot_digest(b, g->digest);
-                g->head = js_aot_head(b);
-                g->code_crc = js_aot_code_crc(b);
-                g->len = b->regvm_len;
-                g->reg_count = b->regvm_reg_count;
-                g->ctl_count = b->regvm_ctl_count;
-                g->pic_count = b->regvm_pic_count;
-                g->code = b->regvm_code;
-                g->class_ctor = js_aot_is_class_ctor(rt, b);
-                g->light_ok = b->regvm_light != 0;
-                g->light_need = (int)b->regvm_light_need;
-                /* The variable area's size, from the engine's own rule, so a
-                   native entry fills and releases exactly the slots the engine
-                   does. `light_need` already accounts for it but does not say
-                   whether the area exists at all. */
-                {
-                    int lvc = b->var_count;
-
-#if QJS_DRC
-                    if (b->var_count <= 255)
-                        lvc = b->regvm_var_count;
-#endif
-                    g->light_var_count = lvc;
-                }
-                /* The numeric pool entries, so a folded `binary_cpool` on one
-                   can be a C literal at generation time. */
-                if (b->cpool_count > 0 && b->cpool != NULL) {
-                    double *nums = js_malloc_rt(rt, sizeof(double) * (size_t)b->cpool_count);
-                    uint8_t *mark = js_malloc_rt(rt, (size_t)b->cpool_count);
-                    if (nums && mark) {
-                        int ci;
-                        for (ci = 0; ci < b->cpool_count; ci++) {
-                            JSValue cv = b->cpool[ci];
-                            mark[ci] = 0;
-                            nums[ci] = 0;
-                            if (JS_VALUE_GET_TAG(cv) == JS_TAG_INT) {
-                                nums[ci] = (double)JS_VALUE_GET_INT(cv);
-                                mark[ci] = (uint8_t)JS_TAG_INT;
-                            } else if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(cv))) {
-                                nums[ci] = JS_VALUE_GET_FLOAT64(cv);
-                                mark[ci] = (uint8_t)JS_TAG_FLOAT64;
-                            }
-                        }
-                        g->cpool_count = b->cpool_count;
-                        g->cpool_num = nums;
-                        g->cpool_numeric = mark;
-                    } else {
-                        js_free_rt(rt, nums);
-                        js_free_rt(rt, mark);
-                    }
-                }
-                /* The short plain strings of the pool; a failed allocation leaves the table absent. */
-                if (b->cpool_count > 0 && b->cpool != NULL) {
-                    char (*strs)[16] = js_mallocz_rt(rt, 16 * (size_t)b->cpool_count);
-                    if (strs) {
-                        int ci;
-                        for (ci = 0; ci < b->cpool_count; ci++) {
-                            JSValue cv = b->cpool[ci];
-                            if (JS_VALUE_GET_TAG(cv) == JS_TAG_STRING) {
-                                JSString *sp = JS_VALUE_GET_STRING(cv);
-                                if (!sp->is_wide_char && sp->len <= 15) {
-                                    const uint8_t *sc = (const uint8_t *)strv(sp);
-                                    uint32_t k;
-                                    for (k = 0; k < sp->len; k++)
-                                        if (sc[k] == 0 || sc[k] > 127)
-                                            break;
-                                    if (k == sp->len) {
-                                        memcpy(strs[ci], sc, sp->len);
-                                        strs[ci][sp->len] = 0;
-                                    }
-                                }
-                            }
-                        }
-                        g->cpool_str = (const char (*)[16])strs;
-                    }
-                }
-                /* The digest of every function in the pool, whether or not it has numbers. */
-                if (b->cpool_count > 0 && b->cpool != NULL) {
-                    uint8_t (*fns)[16] = js_mallocz_rt(rt, 16 * (size_t)b->cpool_count);
-                    if (fns) {
-                        int ci;
-                        for (ci = 0; ci < b->cpool_count; ci++) {
-                            JSValue cv = b->cpool[ci];
-                            if (JS_VALUE_GET_TAG(cv) == JS_TAG_FUNCTION_BYTECODE) {
-                                JSFunctionBytecode *cb = JS_VALUE_GET_PTR(cv);
-                                if (!cb->is_lazy && cb->regvm_compiled)
-                                    js_aot_digest(cb, fns[ci]);
-                            }
-                        }
-                        g->cpool_fn = (const uint8_t (*)[16])fns;
-                    }
-                }
-                if (b->closure_var_count > 0 && b->closure_var != NULL) {
-                    uint8_t *cty = js_malloc_rt(rt, (size_t)b->closure_var_count);
-                    uint16_t *cix = js_malloc_rt(rt, sizeof(uint16_t) * (size_t)b->closure_var_count);
-                    char (*cnm)[40] = js_mallocz_rt(rt, sizeof(*cnm) * (size_t)b->closure_var_count);
-                    uint8_t *ccn = js_malloc_rt(rt, (size_t)b->closure_var_count);
-                    if (cty && cix && cnm && ccn) {
-                        int ci;
-                        for (ci = 0; ci < b->closure_var_count; ci++) {
-                            cty[ci] = b->closure_var[ci].closure_type;
-                            cix[ci] = b->closure_var[ci].var_idx;
-                            ccn[ci] = b->closure_var[ci].is_const;
-                            JS_AtomGetStrRT(rt, cnm[ci], sizeof(cnm[ci]), b->closure_var[ci].var_name);
-                        }
-                        g->closure_count = b->closure_var_count;
-                        g->closure_type = cty;
-                        g->closure_idx = cix;
-                        g->closure_name = (const char (*)[40])cnm;
-                        g->closure_const = ccn;
-                    } else {
-                        js_free_rt(rt, cty);
-                        js_free_rt(rt, cix);
-                        js_free_rt(rt, cnm);
-                        js_free_rt(rt, ccn);
-                    }
-                }
-                if (b->objlit_count > 0 && b->objlit_tab != NULL) {
-                    JSAtom **atoms = js_mallocz_rt(rt, sizeof(JSAtom *) * (size_t)b->objlit_count);
-                    uint16_t *np = js_mallocz_rt(rt, sizeof(uint16_t) * (size_t)b->objlit_count);
-                    if (atoms && np) {
-                        int oi, pi;
-                        for (oi = 0; oi < b->objlit_count; oi++) {
-                            JSObjLitTemplate *tp = &b->objlit_tab[oi];
-                            if (tp->prop_count == 0 || (tp->atoms == NULL && tp->shape == NULL))
-                                continue;
-                            atoms[oi] = js_malloc_rt(rt, sizeof(JSAtom) * tp->prop_count);
-                            if (atoms[oi] == NULL)
-                                continue;
-                            for (pi = 0; pi < tp->prop_count; pi++)
-                                atoms[oi][pi] = js_objlit_template_atom(tp, pi);
-                            np[oi] = tp->prop_count;
-                        }
-                        g->objlit_count = b->objlit_count;
-                        g->objlit_atoms = (const JSAtom *const *)atoms;
-                        g->objlit_nprops = np;
-                    } else {
-                        js_free_rt(rt, atoms);
-                        js_free_rt(rt, np);
-                    }
-                }
-                if (g->len > 0) {
-                    int32_t *pl = js_mallocz_rt(rt, sizeof(int32_t) * (size_t)g->len);
-                    if (pl != NULL) {
-                        int pc = 0;
-                        while (pc < g->len) {
-                            int op_, sz_ = js_aot_gen_insn_size(g->code, g->len, pc, &op_);
-                            int col_ = 0;
-                            if (sz_ <= 0)
-                                break;
-                            pl[pc] = find_line_num(NULL, b, regvm_line_key(b, (uint32_t)pc), &col_);
-                            pc += sz_;
-                        }
-                        g->pc_line = pl;
-                    }
-                }
-            }
-            n++;
-        }
-    }
-    *pout = arr;
-    return n;
-}
-
-void js_aot_gen_free(JSRuntime *rt, JSAotGenFunc *arr, int n)
-{
-    int i;
-
-    if (arr != NULL) {
-        for (i = 0; i < n; i++) {
-            js_free_rt(rt, (void *)arr[i].cpool_num);
-            js_free_rt(rt, (void *)arr[i].cpool_numeric);
-            js_free_rt(rt, (void *)arr[i].cpool_str);
-            js_free_rt(rt, (void *)arr[i].cpool_fn);
-            js_free_rt(rt, (void *)arr[i].closure_type);
-            js_free_rt(rt, (void *)arr[i].closure_idx);
-            js_free_rt(rt, (void *)arr[i].closure_name);
-            js_free_rt(rt, (void *)arr[i].closure_const);
-            js_free_rt(rt, (void *)arr[i].pc_line);
-            if (arr[i].objlit_atoms != NULL) {
-                int oi;
-                for (oi = 0; oi < arr[i].objlit_count; oi++)
-                    js_free_rt(rt, (void *)arr[i].objlit_atoms[oi]);
-            }
-            js_free_rt(rt, (void *)arr[i].objlit_atoms);
-            js_free_rt(rt, (void *)arr[i].objlit_nprops);
-        }
-    }
-    js_free_rt(rt, arr);
-}
-
-int js_aot_gen_yield_star_next(const uint8_t *code, int off, int d)
-{
-#ifdef REGVM_DELEGATE_CALL
-    uint8_t *p = regvm_yield_star_next((uint8_t *)code + off, d);
-
-    return p == NULL ? -1 : (int)(p - code);
-#else
-    return -1;
-#endif
-}
-
-int js_aot_gen_insn_size(const uint8_t *code, int len, int off, int *p_op)
-{
-    int op, sz;
-    const char *fmt;
-
-    if (off < 0 || off >= len)
-        return -1;
-    op = code[off];
-    if (op <= 0 || op >= ROP_COUNT)
-        return -1;
-    fmt = regvm_rop_fmt[op];
-    if (!fmt)
-        return -1;
-    sz = regvm_fmt_size(fmt, 1 /* register operands are two bytes */,
-                        (uint16_t)op);
-    if (sz < 0 || off + 1 + sz > len)
-        return -1;
-    if (p_op)
-        *p_op = op;
-    return 1 + sz;
-}
-
-/* Decode one instruction's operands for the AOT template registry, with the
-   interpreter's `regvm_fmt_size`/`regvm_rop_narrow` widths. */
-int js_aot_gen_decode_insn(const uint8_t *code, int len, int off, JSAotGenInsn *out)
-{
-    int op, sz, narrow;
-    const char *fmt;
-    const uint8_t *p;
-
-    if (off < 0 || off >= len)
-        return -1;
-    op = code[off];
-    if (op <= 0 || op >= ROP_COUNT)
-        return -1;
-    fmt = regvm_rop_fmt[op];
-    if (!fmt)
-        return -1;
-    sz = regvm_fmt_size(fmt, 1 /* wide register operands */, (uint16_t)op);
-    if (sz < 0 || off + 1 + sz > len)
-        return -1;
-    narrow = regvm_rop_narrow((uint16_t)op);
-
-    out->op = op;
-    out->size = 1 + sz;
-    out->nargs = 0;
-    p = code + off + 1;
-    for (; *fmt; fmt++) {
-        int64_t v;
-        int aoff = (int)(p - code);
-        switch (*fmt) {
-        case 'r':
-            if (narrow) { v = *p; p += 1; }
-            else { v = regvm_ld_u16(p); p += 2; }
-            break;
-        case 'i': v = (int8_t)*p; p += 1; break;
-        case 'I': v = (int32_t)regvm_ld_u32(p); p += 4; break;
-        case 'b': v = *p; p += 1; break;
-        case 'u': v = regvm_ld_u16(p); p += 2; break;
-        case 's': v = regvm_ld_u16(p); p += 2; break;
-        case 'c': v = regvm_ld_u32(p); p += 4; break;
-        case 'a': v = regvm_ld_u32(p); p += 4; break;
-        case 't':
-            if (narrow) { v = (int8_t)*p; p += 1; }
-            else { v = (int32_t)regvm_ld_u32(p); p += 4; }
-            break;
-        default:
-            return -1;
-        }
-        if (out->nargs < 8) {
-            out->arg[out->nargs].kind = *fmt;
-            out->arg[out->nargs].val = v;
-            out->arg[out->nargs].off = aoff;
-        }
-        out->nargs++;
-    }
-    return 0;
-}
-#endif /* QJS_AOT_GEN */
 
 
 /* Release the first `n` atom operands of a program whose rewrite stopped
@@ -92515,7 +89675,7 @@ static int regvm_lower_insn(JSContext *ctx, JSRegIR *ir, const uint8_t *bc,
         /* The class field initializer call: the call_method form with no
            arguments, so the handler can run a constant initializer without a
            frame and otherwise makes the ordinary call. */
-        ADD(fd->regvm_unfused ? ROP_call_method : ROP_init_fields, dst, pop[1], pop[0], REGVM_WIN(0), 0);
+        ADD(ROP_init_fields, dst, pop[1], pop[0], REGVM_WIN(0), 0);
         return 0;
     }
     case OP_call_method: {
@@ -94988,7 +92148,7 @@ static void regvm_fuse_branches(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
  */
 static void regvm_fuse_const_operand(JSContext *ctx, JSRegIR *ir,
                                      int *pc_to_insn, int n_pcs, int n_values,
-                                     const uint8_t *phi_uses, bool unfused)
+                                     const uint8_t *phi_uses)
 {
     int n = ir->n_insns, i, out = 0;
     uint8_t *nref = NULL;
@@ -95017,7 +92177,7 @@ static void regvm_fuse_const_operand(JSContext *ctx, JSRegIR *ir,
             int dcu = ld->ops[0];
             if (dcu < 0 || dcu >= n_values || nref[dcu] != 2)
                 continue;
-            if (!unfused && bn->rop == ROP_put_field && bn->n_ops == 4 && bn->ops[3] == dcu &&
+            if (bn->rop == ROP_put_field && bn->n_ops == 4 && bn->ops[3] == dcu &&
                 bn->ops[0] != dcu) {
                 bn->rop = ROP_put_field_cn;
                 bn->ops[3] = ld->rop == ROP_load_null;
@@ -98330,7 +95490,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     regvm_fuse_branches(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                         n_values, phi_in);
     regvm_fuse_const_operand(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
-                             n_values, phi_in, fd->regvm_unfused != 0);
+                             n_values, phi_in);
     regvm_fuse_self_branch(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                            n_values, ireg);
     if (!fd->regvm_conservative)
@@ -98541,11 +95701,11 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     if (!fd->regvm_baseline)
         regvm_fuse_field_chain(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                                bstart, n_blocks);
-    if (!fd->regvm_baseline && !fd->regvm_unfused)
+    if (!fd->regvm_baseline)
         regvm_fuse_put_run(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                            bstart, n_blocks);
     /* A closure-cell TDZ check next to the access it guards becomes one instruction. */
-    if (!fd->regvm_baseline && !fd->regvm_unfused)
+    if (!fd->regvm_baseline)
         regvm_fuse_cell_check(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                               bstart, n_blocks);
     /* Fuse `mul` into the `add`/`sub` that consumes its product, beside the
@@ -98553,7 +95713,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     if (!fd->regvm_baseline)
         regvm_fuse_arith_pair(ctx, fd, &ir, pc_to_insn, bc_len + n_stubs_used,
                               bstart, n_blocks);
-    if (!fd->regvm_baseline && !fd->regvm_unfused)
+    if (!fd->regvm_baseline)
         regvm_fuse_pairs(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                          bstart, n_blocks);
     fd->regvm_pic_count = 0;
@@ -104553,11 +101713,6 @@ static size_t js_late_size(const JSFunctionBytecode *b)
    stack at its second call, when it could not be replaced. */
 static bool js_late_baseline_first(const JSFunctionDef *fd, bool *phas_loop)
 {
-#if QJS_AOT_PROFILE || QJS_AOT_GEN
-    (void)fd;
-    *phas_loop = false;
-    return false;
-#else
     const uint8_t *code = fd->byte_code.buf;
     int pos, i;
 
@@ -104599,7 +101754,6 @@ static bool js_late_baseline_first(const JSFunctionDef *fd, bool *phas_loop)
             return false;
     }
     return true;
-#endif
 }
 
 /* Moves what js_lower_late_function needs from the definition to the function; with `names`, what js_late_resolve needs. */
@@ -106241,7 +103395,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
        entry's key is the address, which a later function can reuse. */
     fn_sample_name(b);
 #endif
-#if QJS_AOT || QJS_AOT_GEN
+#if QJS_AOT
     if (rt->aot_dg_b == b)
         rt->aot_dg_b = NULL;
     /* Release the polymorphic cache's shape references; it is allocated at bind
@@ -106290,7 +103444,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     if (b->jit)
         js_jit_free_fn(rt, b);
 #endif
-#if QJS_AOT || QJS_AOT_GEN
+#if QJS_AOT
     /* After the register PIC went (every entry reset moves aot_pic_epoch), the unit index is free for
        another bytecode to bind. */
     if (rbc_n) rbc_del(b);
@@ -106315,9 +103469,6 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     b->regvm_fill = NULL;
 #endif
 
-#if QJS_AOT_PROFILE
-    js_aot_prof_free(rt, b);
-#endif
 
     if (b->byte_code_buf)
         free_bytecode_atoms(rt, b->byte_code_buf, b->byte_code_len, true);
@@ -107622,22 +104773,14 @@ JSValue JS_EvalFunction(JSContext *ctx, JSValue fun_obj)
 /* 'input' must be zero terminated i.e. input[input_len] = '\0'. */
 /* `export_name` and `input` may be pure ASCII or UTF-8 encoded */
 #if QJS_REGVM
-/* Whether source evaluated with `flags` is lowered by the baseline tier. The
-   AOT generator always optimises: compiling a source input itself is its
-   explicit path, and the unit must match what qjsc writes for that source. */
+/* Whether source evaluated with `flags` is lowered by the baseline tier. */
 static bool js_compile_fast(JSRuntime *rt, int flags)
 {
-#if QJS_AOT_GEN
-    (void)rt;
-    (void)flags;
-    return false;
-#else
     if (flags & JS_EVAL_FLAG_OPTIMIZE)
         return false;
     if (flags & JS_EVAL_FLAG_FAST_COMPILE)
         return true;
     return rt->compile_mode == JS_COMPILE_FAST;
-#endif
 }
 #endif
 
@@ -107934,19 +105077,14 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fd->is_strict_mode = is_strict_mode;
 #if QJS_REGVM
     fd->regvm_fast = js_compile_fast(ctx->rt, flags);
-#if QJS_AOT_GEN
-    fd->regvm_unfused = 1;
-#else
-    fd->regvm_unfused = (flags & JS_EVAL_FLAG_AOT_INPUT) != 0;
-    fd->lower_late = !(flags & (JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_AOT_INPUT));
-#endif
+    fd->lower_late = !(flags & JS_EVAL_FLAG_COMPILE_ONLY);
 #endif
     fd->func_name = JS_DupAtom(ctx, JS_ATOM__eval_);
     if (b) {
         if (add_closure_variables(ctx, fd, b, scope_idx))
             goto fail;
     }
-    if (lift_phase == 0 && !(flags & (JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_AOT_INPUT)) && js_tdz_wanted(fd))
+    if (lift_phase == 0 && !(flags & JS_EVAL_FLAG_COMPILE_ONLY) && js_tdz_wanted(fd))
         s->tdz = &tdz;
 #if QJS_REGVM
     if (s->tdz && !skim && fd->lower_late && eval_type != JS_EVAL_TYPE_DIRECT && js_skim_wanted())
@@ -122661,21 +119799,18 @@ static inline uint64_t re_st_tsc(void)
 #endif
 }
 
-/* QJS_AOT_PROFILE_OUT also switches the census on (without the report): the profile then carries the matcher cycles and bytecode of every
-   pattern that ran, for the generator's matcher selection. */
 static __attribute__((constructor)) void re_st_init(void)
 {
-    const char *e = getenv("QJS_RE_STATS"), *p = getenv("QJS_AOT_PROFILE_OUT");
-    int report = e && *e && !(e[0] == '0' && !e[1]);
-    if (!report && !(p && *p))
+    const char *e = getenv("QJS_RE_STATS");
+    if (!e || !*e || (e[0] == '0' && !e[1]))
         return;
     re_st_on = 1;
-    if (report && !(e[0] == '1' && !e[1]))
+    if (e[0] != '1' || e[1])
         re_st_path = strdup(e);
     re_st_tab = calloc(RE_ST_SLOTS, sizeof(ReStEntry));
     if (!re_st_tab)
         re_st_on = 0;
-    else if (report)
+    else
         atexit(re_st_report);
 }
 
@@ -124715,7 +121850,7 @@ static double js_math_exp(double d) { return exp(d); }
 static double js_math_log(double d) { return log(d); }
 static double js_math_sin(double d) { return sin(d); }
 static double js_math_tan(double d) { return tan(d); }
-#if QJS_AOT || QJS_AOT_GEN
+#if QJS_AOT
 void *qjs_aot_intrinsic_fn(int id)
 {
     switch (id) {

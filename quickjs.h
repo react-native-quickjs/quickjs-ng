@@ -679,14 +679,9 @@ static inline bool JS_VALUE_IS_NAN(JSValue v)
    the optimising lowering, for code that is written out (qjsc, a host that
    stores compiled bytecode) or runs long; FAST_COMPILE runs the baseline tier,
    which compiles several times faster and emits slower, valid code of the same
-   format. The AOT generator always optimises a source it compiles itself.
-   The stack VM ignores both. */
+   format. The stack VM ignores both. */
 #define JS_EVAL_FLAG_OPTIMIZE (1 << 8)
 #define JS_EVAL_FLAG_FAST_COMPILE (1 << 9)
-/* Lower without the register instructions that combine the effects of several stack opcodes and that the AOT generator does not model: the
-   field-template apply, runs of stores to one receiver, undefined/null stores and the cell and binding checks folded into an access. What
-   qjsc writes for an AOT unit to bind to; the generator compiles its own sources this way. */
-#define JS_EVAL_FLAG_AOT_INPUT (1 << 10)
 
 typedef JSValue JSCFunction(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 typedef JSValue JSCFunctionMagic(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
@@ -834,14 +829,6 @@ JS_EXTERN int JS_GetCompileMode(JSRuntime *rt);
 JS_EXTERN void JS_UpdateStackTop(JSRuntime *rt);
 JS_EXTERN JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque);
 JS_EXTERN void JS_FreeRuntime(JSRuntime *rt);
-/* The AOT profiler, in a build with QJS_AOT_PROFILE (others return -1).
-   JS_AotProfileEnable turns it on for functions entered from then on, and
-   names the file the runtime writes at teardown (NULL: none).
-   JS_AotProfileDump writes the profile of everything run so far to `path`,
-   replacing it whole; call it on the runtime's thread. Both return 0 on
-   success. */
-JS_EXTERN int JS_AotProfileEnable(JSRuntime *rt, const char *teardown_path);
-JS_EXTERN int JS_AotProfileDump(JSRuntime *rt, const char *path);
 JS_EXTERN void *JS_GetRuntimeOpaque(JSRuntime *rt);
 JS_EXTERN void JS_SetRuntimeOpaque(JSRuntime *rt, void *opaque);
 JS_EXTERN int JS_AddRuntimeFinalizer(JSRuntime *rt,
