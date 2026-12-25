@@ -10,6 +10,10 @@
  *
  * What traps is a node of its own, in the order of the module, so all effects before the trap have happened and none behind it.
  *
+ * A function that catches exceptions is `plain`, and more: whatever waits on the operand stack around a block is in the frame too (`homes`). An
+ * exception arrives as a second return of the helper that was called at the start of the block; no value may live from before that until then, as
+ * the graph does not show that way.
+ *
  * An engine without the compiler has only the validation: there nothing is ever live, and all that builds falls away.
  */
 #include <stdlib.h>
@@ -38,6 +42,9 @@ typedef struct Ctl {
     uint32_t loop, header, phis;    /* of a loop: its number plus one, its first block and that block's first PHI */
     uint32_t other;                 /* of an `if`: the block for `else`, and the state it starts with */
     uint32_t *env0, *par;
+    uint32_t unit;                  /* of a block that catches: the place of what it has in the frame */
+    uint8_t linked;                 /* it is in the chain of the runtime */
+    JWRd clauses;                   /* of a try_table */
     uint32_t mark, tb;              /* for a br_table: the block that goes there */
 } Ctl;
 
@@ -80,6 +87,8 @@ typedef struct W {
     uint8_t pairs;                  /* locals in the frame have two slots each, as one of them is a vector */
     uint8_t tail;                   /* the next call returns for this function */
     uint32_t pairtab, pairbase;     /* the table, plus one, whose pairs have been looked up at the start, and where they are */
+    uint8_t catches;                /* the function catches exceptions */
+    uint32_t units, unit, extra;    /* how many of its blocks are around this place, the most there were, and where the frame has them */
     int calls, leaves;              /* makes calls of wasm functions; and some that change the instance register */
 } W;
 
@@ -354,6 +363,41 @@ static void copy_env(uint32_t *to, const uint32_t *from, uint32_t n)
         memcpy(to, from, n * sizeof(*to));
 }
 
+/*
+ * In the frame of a function that catches, behind the locals: by turns eight slots for a block that catches, by how many are around it, and the
+ * homes of four values of the operand stack, by where they are there. A value goes home before the first block that opens above it. That is ahead
+ * of all code that could find it there.
+ */
+#define HOME        0xfffffffeu     /* instead of the node */
+#define UNIT(u)     (8 * (u))
+enum { U_CATCH = 5 /* a JWCatch: the last slot has the lowest address */, U_EXN = 6 };
+static uint32_t frame_get(W *w, uint32_t slot, int t) { return emit(w, J_WLGET, rep_of(t), JN_NONE, JN_NONE, JN_NONE, w->extra + slot, kind_of(t)); }
+static void frame_set(W *w, uint32_t slot, int t, uint32_t v) { emit(w, J_WLSET, R_NONE, v, JN_NONE, JN_NONE, w->extra + slot, kind_of(t)); }
+static void need_unit(W *w, uint32_t u) { w->unit = u >= w->unit ? u + 1 : w->unit; }
+static uint32_t home_of(uint32_t i) { return UNIT(2 * (i / 4) + 1) + 2 * (i % 4); }
+
+/* Entry `i` of the operand stack. */
+static uint32_t value_at(W *w, uint32_t i)
+{
+    uint32_t v = w->sv.v[i];
+
+    return v != HOME ? v : frame_get(w, home_of(i), w->st.v[i]);
+}
+static void go_home(W *w)
+{
+    uint32_t i;
+
+    if (!w->catches || !LIVE(w))
+        return;
+    for (i = w->st.n; i-- > 0 && w->sv.v[i] != HOME;) {
+        if (w->sv.v[i] == JN_NONE || jj_is_const(at(w, w->sv.v[i])))
+            continue;
+        need_unit(w, 2 * (i / 4) + 1);
+        frame_set(w, home_of(i), w->st.v[i], w->sv.v[i]);
+        w->sv.v[i] = HOME;
+    }
+}
+
 /* The current block jumps to the label of `c`, with the values on top of the stack. The target is filled in when it is made. */
 static void edge_to(W *w, Ctl *c)
 {
@@ -362,7 +406,6 @@ static void edge_to(W *w, Ctl *c)
 
     if (!LIVE(w))
         return;
-    emit(w, J_JUMP, R_NONE, JN_NONE, JN_NONE, JN_NONE, 0, 0);
     e.block = w->cur;
     e.next = c->edges;
     e.env = mem(w, (c->nenv + 1) * sizeof(uint32_t));
@@ -371,7 +414,8 @@ static void edge_to(W *w, Ctl *c)
         return;
     copy_env(e.env, w->env, c->nenv);
     for (i = 0; i < n; i++)
-        e.vals[i] = w->sv.v[w->sv.n - n + i];
+        e.vals[i] = value_at(w, w->sv.n - n + i);       /* maybe a load: ahead of the jump */
+    emit(w, J_JUMP, R_NONE, JN_NONE, JN_NONE, JN_NONE, 0, 0);
     if (!push(w, &w->edges, e))
         return;
     c->edges = w->edges.n;
@@ -432,15 +476,17 @@ static uint32_t take(W *w, int t, int *got)
             bad(w, "type mismatch: not enough values on the stack");
         return JN_NONE;
     }
-    have = w->st.v[--w->st.n];
-    w->sv.n--;
+    have = w->st.v[w->st.n - 1];
     if (have != t && have != JWT_ANY && t != JWT_ANY) {
         bad(w, "type mismatch");
         return JN_NONE;
     }
     if (got != NULL && have != JWT_ANY)
         *got = have;
-    return w->sv.v[w->sv.n];
+    have = (int)value_at(w, w->sv.n - 1);
+    w->st.n--;
+    w->sv.n--;
+    return (uint32_t)have;
 }
 static uint32_t pop(W *w, int t) { return take(w, t, NULL); }
 
@@ -1057,6 +1103,7 @@ static void results(W *w, const JWType *t, uint32_t call)
 }
 
 static int inline_call(W *w, uint32_t f, const JWType *t, const uint32_t *args);
+static void unlink_from(W *w, uint32_t i);
 
 static void return_op(W *w);
 static void enter_yes_no(W *w, uint32_t cond, uint32_t *no);
@@ -1091,6 +1138,7 @@ static void call(W *w, uint32_t f, int tail)
     if (stopped(w))
         return;
     if (tail && LIVE(w) && w->ctl0 == 0 && f >= w->m->nimpf) {
+        unlink_from(w, 0);
         w->tail = 1;
         call_node(w, w->direct ? JWC_DIRECT : JWC_SLOT, f, ns, R_NONE, t->np, args + 1);
         w->tail = 0;
@@ -1099,6 +1147,8 @@ static void call(W *w, uint32_t f, int tail)
     }
     if (!tail && inline_call(w, f, t, args + 1))
         return;
+    if (tail)
+        unlink_from(w, 0);          /* no block of this function is there any more for what the callee throws */
     n = call_node(w, f < w->m->nimpf ? JWC_IMPORT : w->direct ? JWC_DIRECT : JWC_SLOT, f, ns,
                   t->nr != 0 ? rep_of(t->v[t->np]) : R_NONE, t->np, args + 1);
     results(w, t, n);
@@ -1135,6 +1185,7 @@ static void call_ref(W *w, const JWType *t, uint32_t ns, uint32_t *args, int tai
     uint32_t no;
 
     if (tail && LIVE(w) && w->ctl0 == 0 && kind == JWC_LOCAL) {
+        unlink_from(w, 0);
         w->tail = 1;
         call_node(w, kind, 0, ns, R_NONE, t->np + 1, args);
         w->tail = 0;
@@ -1146,11 +1197,14 @@ static void call_ref(W *w, const JWType *t, uint32_t ns, uint32_t *args, int tai
                                 pure(w, J_WADDR, R_PTR, JN_NONE, JN_NONE, JN_NONE, 0, 0)), &no);
         if (stopped(w))
             return;
+        unlink_from(w, 0);
         w->tail = 1;
         call_node(w, JWC_REF, 0, ns, R_NONE, t->np + 1, args);
         w->tail = 0;
         enter_block(w, no);
     }
+    if (tail)
+        unlink_from(w, 0);
     results(w, t, call_node(w, kind, 0, ns, t->nr != 0 ? rep_of(t->v[t->np]) : R_NONE, t->np + 1, args));
     if (tail) {
         return_op(w);
@@ -1394,6 +1448,7 @@ static void open_block(W *w, int op)
     }
     if (stopped(w))
         return;
+    go_home(w);
     c.height = w->st.n;
     c.nenv = w->nenv;
     c.live = (uint8_t)LIVE(w);
@@ -1586,6 +1641,99 @@ static void else_op(W *w)
         put(w, c->tp[i], c->par != NULL ? c->par[i] : JN_NONE);
 }
 
+static Ctl *label(W *w, uint32_t d);
+static void jump(W *w, Ctl *c);
+static uint32_t split(W *w, uint32_t cond, uint32_t *no);
+
+static int is_try(const Ctl *c) { return c->op >= CT_TABLE; }
+
+/* Control leaves all blocks that catch from number `i` on: what was in the chain in front of the outermost one is first there again. */
+static void unlink_from(W *w, uint32_t i)
+{
+    if (!w->catches || !LIVE(w))
+        return;
+    for (; i < w->ctl.n; i++)
+        if (w->ctl.v[i].linked) {
+            w->barrier++;
+            emit(w, J_WST, R_NONE, fixed(w, offsetof(JWInstance, catches), JWM_64, R_PTR),
+                 frame_get(w, UNIT(w->ctl.v[i].unit) + U_CATCH - offsetof(JWCatch, prev) / 8, JWT_EXNREF), JN_NONE, 0, JWM_64);
+            return;
+        }
+}
+
+/* The helper does not come back; the block needs an end. */
+static void no_return(W *w)
+{
+    emit(w, J_WTRAP, R_NONE, JN_NONE, JN_NONE, JN_NONE, JWTR_UNREACHABLE, 0);
+}
+
+/* An exception is there: is it one with tag `tag`, or any when `t` is NULL? Control goes on where it is, with its values on the stack; and `*no` is
+   the block for when it is not. Returns the exception, if it is wanted. */
+static uint32_t caught(W *w, const JWType *t, uint32_t tag, int want, uint32_t *no)
+{
+    uint32_t v = helper(w, JWH_CAUGHT, R_PTR, 2, c32(w, t != NULL ? tag + 1 : 0), c32(w, (uint32_t)want), 0, 0), p, i;
+
+    *no = JN_NONE;
+    if (t == NULL)
+        return v;
+    if (split(w, compare(w, J_LCMP, JCC_NE, v, c64(w, 0)), no) == JN_NONE || t->np == 0)
+        return v;
+    p = fixed(w, offsetof(JWInstance, results), JWM_64, R_PTR);
+    for (i = 0; i < t->np; i++)
+        put(w, t->v[i], emit(w, J_WLD, rep_of(t->v[i]), p, JN_NONE, JN_NONE, 16 * i, kind_of(t->v[i])));
+    return v;
+}
+
+/* The end of a block that catches: `to` is the number of the block whose tries are the first ones to be asked for what is not caught here. */
+static void end_try(W *w, uint32_t to)
+{
+    Ctl k;
+    uint32_t i, n;
+
+    unlink_from(w, w->ctl.n - 1);
+    edge_to(w, top(w));
+    k = *top(w);
+    w->ctl.n--;
+    w->units--;
+    w->nenv = k.nenv;
+    w->st.n = w->sv.n = k.height;
+    if (k.other != JN_NONE && !stopped(w)) {
+        w->live = 1;
+        enter_block(w, k.other);
+        if (k.op == CT_TABLE) {
+            JWRd r = w->r;
+
+            w->r = k.clauses;
+            for (n = jw_u32(&w->r); n-- > 0 && LIVE(w);) {
+                uint32_t kind = jw_u8(&w->r), tag = kind < 2 ? jw_u32(&w->r) : 0, d = jw_u32(&w->r), no, v;
+
+                v = caught(w, kind < 2 ? &w->m->types[w->m->tags[tag]] : NULL, tag, kind & 1, &no);
+                if (kind & 1)
+                    put(w, JWT_EXNREF, v);
+                if (stopped(w))
+                    return;
+                jump(w, label(w, d));
+                w->st.n = w->sv.n = k.height;
+                w->live = no != JN_NONE;
+                enter_block(w, no);
+            }
+            w->r = r;
+        }
+        if (LIVE(w)) {
+            unlink_from(w, to);
+            helper(w, JWH_RAISE, R_NONE, 0, 0, 0, 0, 0);
+            no_return(w);
+        }
+        w->live = 0;
+    }
+    if (GEN(w)) {
+        bind_label(w, &k);
+    } else {
+        for (i = 0; i < k.nr; i++)
+            put(w, k.tr[i], JN_NONE);
+    }
+}
+
 static void end_op(W *w)
 {
     Ctl *c = top(w), k;
@@ -1605,6 +1753,10 @@ static void end_op(W *w)
     check_results(w, c);
     if (stopped(w))
         return;
+    if (is_try(c)) {
+        end_try(w, w->ctl.n);
+        return;
+    }
     if (c->op == CT_LOOP) {
         k = *c;
         w->ctl.n--;
@@ -1646,12 +1798,13 @@ static void return_op(W *w)
         edge_to(w, c);
         return;
     }
+    unlink_from(w, 0);
     if (c->nr > 1) {
         p = fixed(w, offsetof(JWInstance, results), JWM_64, R_PTR);
         for (i = 1; i < c->nr; i++)
-            emit(w, J_WST, R_NONE, p, w->sv.v[v0 + i], JN_NONE, 16 * i, kind_of(c->tr[i]));
+            emit(w, J_WST, R_NONE, p, value_at(w, v0 + i), JN_NONE, 16 * i, kind_of(c->tr[i]));
     }
-    emit(w, J_LRET, R_NONE, c->nr != 0 ? w->sv.v[v0] : JN_NONE, JN_NONE, JN_NONE, 0, 0);
+    emit(w, J_LRET, R_NONE, c->nr != 0 ? value_at(w, v0) : JN_NONE, JN_NONE, JN_NONE, 0, 0);
 }
 
 static Ctl *label(W *w, uint32_t d)
@@ -1668,10 +1821,12 @@ static Ctl *label(W *w, uint32_t d)
 /* Go to the label, or out of the function. */
 static void jump(W *w, Ctl *c)
 {
-    if (c == &w->ctl.v[w->ctl0])
+    if (c == &w->ctl.v[w->ctl0]) {
         return_op(w);
-    else
+    } else {
+        unlink_from(w, (uint32_t)(c - w->ctl.v));
         edge_to(w, c);
+    }
 }
 
 /* `if` and `br_if` split here. Returns the block for a condition that holds, which is current; `*no` is the other one. */
@@ -2254,19 +2409,36 @@ static void throw_op(W *w)
                 emit(w, J_WST, R_NONE, p, v[i], JN_NONE, 16 * i, kind_of(t->v[i]));
         }
         helper(w, JWH_THROW, R_NONE, 1, c32(w, tag), 0, 0, 0);
-        emit(w, J_WTRAP, R_NONE, JN_NONE, JN_NONE, JN_NONE, JWTR_UNREACHABLE, 0);     /* the block needs an end */
+        no_return(w);
     }
     dead(w);
 }
 
-/* A block starts that catches. Such a function is interpreted, and never part of another one. */
+/* A block starts that catches. A function with one is never part of another function. */
 static void open_try(W *w, int op)
 {
+    uint32_t no;
+    Ctl *c;
+
     open_block(w, op);
-    if (stopped(w) || !LIVE(w))
+    if (stopped(w))
         return;
-    w->m->declared[w->func] |= JWD_TRY;
-    give_up(w, w->ninl != 0 ? JWB_SAME : JWB_NONE);
+    c = top(w);
+    c->unit = 2 * w->units++;
+    if (!LIVE(w))
+        return;
+    if (!w->catches) {
+        w->m->declared[w->func] |= JWD_TRY;
+        give_up(w, JWB_SAME);
+        return;
+    }
+    need_unit(w, c->unit);
+    no = emit(w, J_WLADDR, R_PTR, JN_NONE, JN_NONE, JN_NONE, w->extra + UNIT(c->unit) + U_CATCH, 0);
+    no = helper(w, JWH_TRY, R_I32, 1, no, 0, 0, 0);
+    if (split(w, compare(w, J_ICMP, JCC_EQ, no, c32(w, 0)), &no) == JN_NONE)
+        return;
+    c->other = no;
+    c->linked = 1;
 }
 
 static void try_table(W *w)
@@ -2274,6 +2446,9 @@ static void try_table(W *w)
     uint32_t n, i, k;
 
     open_try(w, CT_TABLE);
+    if (stopped(w))
+        return;
+    top(w)->clauses = w->r;
     n = jw_u32(&w->r);
     while (n-- > 0 && !stopped(w)) {
         uint32_t kind = jw_u8(&w->r), d;
@@ -2302,9 +2477,9 @@ static void catch_op(W *w, int op)
 {
     const JWType *t = NULL;
     Ctl *c;
-    uint32_t i;
+    uint32_t i, tag = 0, v;
 
-    if (op == CT_CATCH && (t = tag_type(w, jw_u32(&w->r))) == NULL)
+    if (op == CT_CATCH && (t = tag_type(w, tag = jw_u32(&w->r))) == NULL)
         return;
     c = top(w);
     if (c->op != CT_TRY && c->op != CT_CATCH) {
@@ -2314,12 +2489,20 @@ static void catch_op(W *w, int op)
     check_results(w, c);
     if (stopped(w))
         return;
+    unlink_from(w, w->ctl.n - 1);
     edge_to(w, c);
     w->st.n = w->sv.n = c->height;
     c->op = (uint8_t)op;
-    c->unreach = 0;
+    c->unreach = c->linked = 0;
     w->nenv = c->nenv;
     w->live = 0;
+    if (c->other != JN_NONE && GEN(w)) {
+        w->live = 1;
+        enter_block(w, c->other);
+        v = caught(w, t, tag, 1, &c->other);
+        frame_set(w, UNIT(c->unit) + U_EXN, JWT_EXNREF, v);
+        return;
+    }
     for (i = 0; t != NULL && i < t->np; i++)
         put(w, t->v[i], JN_NONE);
 }
@@ -2332,8 +2515,8 @@ static void delegate(W *w)
         return;
     if (top(w)->op != CT_TRY)
         bad(w, "delegate must follow a try");
-    else if (label(w, d == UINT32_MAX ? d : d + 1) != NULL)
-        end_op(w);
+    else if (label(w, d == UINT32_MAX ? d : d + 1) != NULL && (check_results(w, top(w)), !stopped(w)))
+        end_try(w, w->ctl.n - 1 - d);
 }
 
 static void rethrow(W *w)
@@ -2342,6 +2525,10 @@ static void rethrow(W *w)
 
     if (c != NULL && c->op != CT_CATCH && c->op != CT_CATCH_ALL)
         bad(w, "rethrow needs the label of a catch");
+    if (LIVE(w)) {
+        helper(w, JWH_THROW_REF, R_NONE, 1, frame_get(w, UNIT(c->unit) + U_EXN, JWT_EXNREF), 0, 0, 0);
+        no_return(w);
+    }
     dead(w);
 }
 
@@ -2401,7 +2588,7 @@ static void body(W *w)
             a = pop(w, JWT_EXNREF);
             if (LIVE(w)) {
                 helper(w, JWH_THROW_REF, R_NONE, 1, a, 0, 0, 0);
-                emit(w, J_WTRAP, R_NONE, JN_NONE, JN_NONE, JN_NONE, JWTR_UNREACHABLE, 0);
+                no_return(w);
             }
             dead(w);
             break;
@@ -2602,6 +2789,7 @@ int jw_build(JWComp *c, uint32_t f, int plain, int direct, JGraph *g, JWRd *r)
     w->gen = w->live = g != NULL;
     w->plain = plain;
     w->direct = direct;
+    w->catches = plain && g != NULL && (m->declared[m->nimpf + f] & JWD_TRY);
     w->func = w->in[0] = m->nimpf + f;
     w->base = JN_NONE;
     w->r.start = m->bytes;
@@ -2639,7 +2827,7 @@ int jw_build(JWComp *c, uint32_t f, int plain, int direct, JGraph *g, JWRd *r)
         locals(w, w->func, t, args);
     if (!stopped(w) && LIVE(w) && plain) {
         w->pairs = memchr(w->ltype, JWT_V128, w->nloc) != NULL;
-        g->wlocals = w->nloc << w->pairs;
+        w->extra = w->nloc << w->pairs;
         for (i = 0; i < w->nloc; i++)
             set_local(w, i, i < t->np ? args[i] : zero_of(w, w->ltype[i]));
     }
@@ -2665,6 +2853,9 @@ int jw_build(JWComp *c, uint32_t f, int plain, int direct, JGraph *g, JWRd *r)
             g->b.v[0].last = n;
     }
     if (g != NULL) {
+        if (plain)
+            g->wlocals = w->extra + UNIT(w->unit);
+        g->wcatches = w->catches;
         g->wleaves = w->leaves;
         g->wcallsany = w->calls;
     }

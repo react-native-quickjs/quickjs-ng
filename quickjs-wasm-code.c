@@ -110,7 +110,7 @@ int jw_compile(JWComp *c, uint32_t i, int direct, JWCode *out, char *err, size_t
     uint32_t len = c->m->body[i].len, k;
     int plain;
 
-    for (plain = len > JW_PLAIN_BODY; plain < 2; plain++) {
+    for (plain = len > JW_PLAIN_BODY || (c->m->declared[c->m->nimpf + i] & JWD_TRY); plain < 2; plain++) {
         JGraph *g;
         JAlloc *al;
         JJOutput *o;
@@ -130,12 +130,8 @@ int jw_compile(JWComp *c, uint32_t i, int direct, JWCode *out, char *err, size_t
             return 0;
         }
         if (b == JWB_SAME) {
-            plain--;
+            plain = (c->m->declared[c->m->nimpf + i] & JWD_TRY ? 1 : plain) - 1;
             continue;
-        }
-        if (b == JWB_NONE) {
-            snprintf(err, nerr, "function #%u catches exceptions", c->m->nimpf + i);
-            return 0;
         }
         if (b != JWB_OK || !jw_optimize(c, g) || !jj_regalloc(g, al) || !jj_lower(g, al, o)) {
 #if defined(JW_TEST_ENV) && JW_TEST_ENV

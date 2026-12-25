@@ -138,7 +138,7 @@ static inline uint32_t jw_off_pairs(uint32_t min) { return (8 * min + 15) & ~15u
 #define JW_HELPERS(X) \
     X(MEM_GROW) X(MEM_FILL) X(MEM_COPY) X(MEM_INIT) X(DATA_DROP) \
     X(TAB_SET) X(TAB_GROW) X(TAB_FILL) X(TAB_COPY) X(TAB_INIT) X(ELEM_DROP) \
-    X(REF_FUNC) X(GLOBAL_SET) X(THROW) X(THROW_REF)
+    X(REF_FUNC) X(GLOBAL_SET) X(THROW) X(THROW_REF) X(TRY) X(CAUGHT) X(RAISE)
 enum {
 #define X(n) JWH_##n,
     JW_HELPERS(X)
@@ -161,9 +161,12 @@ typedef struct JWInstance {
     const void *stub_trap;          /* jumped to, with the kind in the first scratch register */
     const void *stub_poll;          /* keeps every register but the scratch ones */
     uint64_t *results;              /* where the results of a call go that come after the first one: 16 bytes for each */
+    void **catches;                 /* what catches exceptions now is chained here (JWCatch) */
     const void *helper[JWH_COUNT];
     struct JWOwner *own;            /* what only the run time needs */
 } JWInstance;
+/* In the frame of a function that catches: where it goes on when something in the block throws. */
+typedef struct JWCatch { void *prev, *pc, *sp, *fp, *inst, *ftop; } JWCatch;
 #define JW_OFF_FUNCS ((uint32_t)((sizeof(JWInstance) + 15) & ~(size_t)15))
 #define JW_POLL_EVERY 10000
 #define JW_NEAR     4096

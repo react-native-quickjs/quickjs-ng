@@ -467,6 +467,7 @@ enum {
     X(WPARG, R_PTR, 0, 0, 0) /* aux: number among the parameters on the stack */ \
     X(WLGET, R_PTR, E_ANY, 0, 0) /* a local in the frame; aux: its number */ \
     X(WLSET, R_NONE, 0, E_ANY | E_KEEP, 0) /* value */ \
+    X(WLADDR, R_PTR, 0, 0, 0) /* its address */ \
     X(WLD, R_PTR, E_ANY, 0, 0) /* base, index or none; aux: offset */ \
     X(WST, R_NONE, 0, E_ANY | E_KEEP, 0) /* base, value, index or none */ \
     X(WFM, R_F64, E_ANY, 0, 0) /* in[0] op the number at in[1] + in[2] or none + aux; type: JWB_* */ \
@@ -800,6 +801,7 @@ typedef struct JGraph {
     int cabi;                       /* an ordinary C function: no JS frame, no exits */
 #if QJS_WASM
     int wasm;                       /* a WebAssembly function; `cabi` is set as well */
+    int wcatches;                   /* control may come back to it from calls that did not return */
     int wleaves, wcallsany;         /* it calls through a JWFunc of maybe another instance; it calls anything of WebAssembly */
     uint32_t wargs;                 /* words of the parameters on the stack, which the function takes off when it returns: even */
     uint32_t wlocals;               /* locals in the frame */

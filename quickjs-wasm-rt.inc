@@ -6,7 +6,8 @@
  * global gives up while code runs.
  *
  * A trap goes straight back to the innermost call from C: the frames in between own nothing. So does an exception that no function in between
- * catches. Only interpreted functions catch (jw_catch); one that calls compiled code is asked first when that throws.
+ * catches. What is asked for an exception from compiled code is in a chain, JWStore.csp: a block that catches in a compiled function, or a run of
+ * the interpreter that called compiled code. That one looks through the frames of its functions (jw_catch).
  *
  * A function without machine code is interpreted (quickjs-wasm-interp.inc). It is called like any other: its code is a stub that hands the
  * arguments to the interpreter, which obeys the same rules as compiled code.
@@ -47,14 +48,16 @@ typedef struct JWStore {
     JSClassID cls[JO_COUNT];
     uint32_t depth;                 /* calls from C into compiled code that are running */
     void *sp;                       /* the stack pointer of the innermost one */
-    void *csp;                      /* and where the interpreter has called compiled code since, or NULL: exceptions go there first */
+    void *csp;                      /* what catches exceptions since then, or NULL: the stack pointer where the interpreter has called compiled
+                                       code, or a JWCatch, plus one */
+    union JWSlot *ftop;             /* of the frames below; jwh_TRY knows that it is here */
     struct JWInstance *cin;         /* jw_catch leaves them for its caller */
     union JWSlot *cfp;
     struct JWTag *jstag;            /* of values JavaScript throws */
     uint8_t *top;                   /* where the outermost one is on the stack */
     uint32_t enters;                /* calls so far */
     uint64_t *results;
-    union JWSlot *frames, *ftop, *flim;     /* of interpreted functions: the block for them, the end of what is used, and of the block */
+    union JWSlot *frames, *flim;    /* of interpreted functions: the block for them, and its end; what is used ends at ftop */
     JWSig *sigs;
     uint32_t nsigs, capsigs;
     uint32_t sighash[256];          /* the index + 1 */
@@ -67,6 +70,8 @@ typedef struct JWStore {
     int cache_dir;                  /* the folder for code, or -1 */
     JSWasmCache cache;
 } JWStore;
+
+_Static_assert(offsetof(JWStore, ftop) == offsetof(JWStore, csp) + 8, "jwh_TRY copies both");
 
 typedef struct JWMemory {
     uint32_t refs;                  /* the object, the ArrayBuffer over it, the instances */
@@ -293,7 +298,30 @@ static __attribute__((naked, noinline)) void js_wasm_lazy(void)
         "movups 128(%%rsp), %%xmm4\n\tmovups 144(%%rsp), %%xmm5\n\tmovups 160(%%rsp), %%xmm6\n\tmovups 176(%%rsp), %%xmm7\n\t"
         "movq 48(%%rsp), %%r10\n\tleave\n\tjmpq *%%r11" :: "i"(jw_lazy));
 }
+/* A block that catches starts: fill its JWCatch and put it first in the chain. It returns 0, and once more, with 1, when something was thrown. */
+static __attribute__((naked, noinline)) int jwh_TRY(JWInstance *in, JWCatch *c)
+{
+    __asm__ volatile(
+        "movq (%%rsp), %%rax\n\tleaq 8(%%rsp), %%rcx\n\tmovq %%rax, 8(%%rsi)\n\tmovq %%rcx, 16(%%rsi)\n\tmovq %%rbp, 24(%%rsi)\n\tmovq %%r15, 32(%%rsi)\n\t"
+        "movq %c0(%%rdi), %%rdx\n\tmovq (%%rdx), %%rax\n\tmovq 8(%%rdx), %%rcx\n\tmovq %%rax, (%%rsi)\n\tmovq %%rcx, 40(%%rsi)\n\t"
+        "incq %%rsi\n\tmovq %%rsi, (%%rdx)\n\txorl %%eax, %%eax\n\tretq" :: "i"(offsetof(JWInstance, catches)));
+}
+static __attribute__((naked, noinline, noreturn)) void js_wasm_land(JWCatch *c)
+{
+    __asm__ volatile("movq 24(%rdi), %rbp\n\tmovq 32(%rdi), %r15\n\tmovq 16(%rdi), %rsp\n\tmovl $1, %eax\n\tjmpq *8(%rdi)");
+}
 #else
+static __attribute__((naked, noinline)) int jwh_TRY(JWInstance *in, JWCatch *c)
+{
+    __asm__ volatile(
+        "mov x9, sp\n\tstp x30, x9, [x1, #8]\n\tstp x29, x23, [x1, #24]\n\tldr x10, [x0, %0]\n\tldp x11, x12, [x10]\n\tstr x11, [x1]\n\t"
+        "str x12, [x1, #40]\n\tadd x1, x1, #1\n\tstr x1, [x10]\n\tmov w0, #0\n\tret" :: "i"(offsetof(JWInstance, catches)));
+}
+static __attribute__((naked, noinline, noreturn)) void js_wasm_land(JWCatch *c)
+{
+    __asm__ volatile(
+        "ldp x16, x9, [x0, #8]\n\tldp x29, x23, [x0, #24]\n\tmov sp, x9\n\tldr x28, [x23, #16]\n\tmov w0, #1\n\tbr x16");
+}
 static __attribute__((naked, noinline)) int js_wasm_enter(JWFunc *f, JWRegs *r, const uint64_t *stk, uint64_t n, void **psp)
 {
     __asm__ volatile(
@@ -402,7 +430,16 @@ static __attribute__((noreturn)) void jw_raise(JSRuntime *rt)
 {
     JWStore *st = rt->wasm;
 
-    js_wasm_unwind(st->csp != NULL && !jw_never_caught(rt->current_exception) ? st->csp : st->sp);
+    if (st->csp == NULL || jw_never_caught(rt->current_exception))
+        js_wasm_unwind(st->sp);
+    if ((uintptr_t)st->csp & 1) {
+        JWCatch *c = (JWCatch *)(void *)((uint8_t *)st->csp - 1);
+
+        st->csp = c->prev;
+        st->ftop = c->ftop;
+        js_wasm_land(c);
+    }
+    js_wasm_unwind(st->csp);
 }
 
 static void jw_trap(JWInstance *in, uint32_t kind)
@@ -2191,6 +2228,53 @@ static int jw_exn_read(JSRuntime *rt, const JWExn *x, uint64_t *to, uint32_t ste
     return 0;
 }
 
+/* The exception that is set is caught. Its values go to `to`, as for jw_exn_read, unless that is NULL; returns the reference to it if it is
+   wanted, else some number that is not 0. Without memory it does not come back. */
+static uint64_t jw_take_exn(JWInstance *in, int want, uint64_t *to, uint32_t step)
+{
+    JSRuntime *rt = in->own->ctx->rt;
+    JSValue v = rt->current_exception, e = v;
+    JWExn *x = JS_GetOpaque(v, rt->wasm->cls[JO_EXCEPTION]);
+
+    if (want && x == NULL) {
+        e = jw_exn_new(in->own->ctx, rt->wasm->jstag, &(uint64_t){ (uint64_t)v }, 1, JS_UNDEFINED);
+        if (JS_IsException(e))
+            jw_unwind(rt);
+        if (jw_keep(rt, e)) {
+            JS_FreeValueRT(rt, e);
+            goto oom;
+        }
+    }
+    rt->current_exception = JS_UNINITIALIZED;
+    if (jw_keep(rt, v)) {
+        JS_FreeValueRT(rt, v);
+        goto oom;
+    }
+    if (to != NULL && x == NULL)
+        *to = (uint64_t)v;
+    else if (to != NULL && jw_exn_read(rt, x, to, step))
+        goto oom;
+    return want ? (uint64_t)e : 1;
+oom:
+    JS_ThrowOutOfMemory(in->own->ctx);
+    jw_unwind(rt);
+}
+
+/* Compiled code got an exception: 0 if it does not have tag `tag` - 1, else jw_take_exn for it. */
+static uint64_t jwh_CAUGHT(JWInstance *in, uint32_t tag, uint32_t want)
+{
+    JWStore *st = in->own->ctx->rt->wasm;
+
+    if (tag != 0) {
+        const JWExn *x = JS_GetOpaque(in->own->ctx->rt->current_exception, st->cls[JO_EXCEPTION]);
+
+        if (in->own->tags[tag - 1] != (x != NULL ? x->tag : st->jstag))
+            return 0;
+    }
+    return jw_take_exn(in, (int)want, tag != 0 ? in->results : NULL, 2);
+}
+static void jwh_RAISE(JWInstance *in) { jw_raise(in->own->ctx->rt); }
+
 /* Set the exception of an exnref that is not null. */
 static void jw_throw_exn(JSContext *ctx, uint64_t v)
 {
@@ -2715,6 +2799,7 @@ static int jw_fill(JSContext *ctx, JWInstance *in)
     in->stub_trap = (const void *)js_wasm_trap;
     in->stub_poll = (const void *)js_wasm_poll;
     in->results = rt->wasm->results;
+    in->catches = &rt->wasm->csp;
     memcpy(in->helper, jw_helpers, sizeof(jw_helpers));
     for (i = 0; i < m->ntypes; i++) {
         int64_t k = jw_sig(rt, &m->types[i]);
