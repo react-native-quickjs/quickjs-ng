@@ -68460,6 +68460,8 @@ static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
                 /* follow the import alias when the slot is NULL (cyclic
                    re-export of an imported binding) */
                 en->u.var_ref = js_get_local_export_var_ref(ctx, res_m, res_me);
+                if (!en->u.var_ref && js_memory_failed(ctx))
+                    goto fail;
             }
         }
     }
@@ -68467,6 +68469,8 @@ static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
     /* sort the exported names */
     rqsort(s->exported_names, s->exported_names_count,
            sizeof(s->exported_names[0]), exported_names_cmp, ctx);
+    if (js_memory_failed(ctx)) /* names were not compared */
+        goto fail;
 
     for(i = 0; i < s->exported_names_count; i++) {
         ExportedNameEntry *en = &s->exported_names[i];
@@ -68887,6 +68891,8 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
                     /* follow the import alias when the slot is NULL (cyclic
                        re-export of an imported binding) */
                     var_ref = js_get_local_export_var_ref(ctx, res_m, res_me);
+                    if (!var_ref && js_memory_failed(ctx))
+                        goto fail;
                     if (!var_ref) {
                         char buf2[ATOM_GET_STR_BUF_SIZE];
                         char buf3[ATOM_GET_STR_BUF_SIZE];
@@ -69081,6 +69087,7 @@ static JSValue js_load_module_fulfilled(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(ns)) {
         JSValue err = JS_GetException(ctx);
         js_load_module_rejected(ctx, JS_UNDEFINED, 1, vc(&err), 0, func_data);
+        JS_FreeValue(ctx, err);
         return JS_UNDEFINED;
     }
     ret = JS_Call(ctx, resolving_funcs[0], JS_UNDEFINED, 1, vc(&ns));
