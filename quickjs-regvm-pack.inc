@@ -30,8 +30,9 @@
  *
  * Outermost function: BC_TAG_REGVM_PACKED, leb number of atoms written before it, the function.
  * Function: head symbols, leb (in 8-bit steps) byte length of the body, padding to a byte, body.
- * Body: variables, kinds of the constants, instructions with their source positions, literal templates, padding to a byte; the constants that
- * are objects, in the plain form; the functions among the constants.
+ * Body: variables, kinds of the constants, instructions, literal templates, padding to a byte; the constants that are objects, in the plain
+ * form; the functions among the constants; the instructions' source positions, padded to a byte, their last byte first. So they are found from
+ * the body's end: with a lazy source they are read when a stack trace first asks for one (js_read_positions).
  *
  * A function's shape is its flags and small counts together; it is one symbol, too, if more than one function has it.
  *
@@ -74,7 +75,7 @@ enum {
     PK_ATOMINT, PK_HEAD, PK_VFLAG, PK_VREF, PK_CFLAG, PK_CIDX, PK_CKIND, PK_ATYPE, PK_ALEN, PK_CHAR, PK_DOP, PK_DLEN, PK_SHAPE,
     PK_CLASSES,
     /* writer only: not symbols */
-    PK_T_BODY = 0x80, PK_T_END, PK_T_ALIGN, PK_T_BYTES, PK_T_INS, PK_T_HEAD,
+    PK_T_BODY = 0x80, PK_T_END, PK_T_ALIGN, PK_T_BYTES, PK_T_INS, PK_T_HEAD, PK_T_BACK,
 };
 
 /* the size of each class's first context; operand classes share one context, the operand's slot */
@@ -333,6 +334,8 @@ typedef struct PkWriter {
     /* the strings by pieces, each followed by PK_TEXT_END, and what a piece is joined from */
     uint16_t *text;
     int text_at, n_text;
+    PkTok *side;                  /* the positions of the functions that are being written, the innermost last */
+    int n_side, size_side;
     uint16_t join[PK_MAX_TEXT][2];
 } PkWriter;
 #define PK_TEXT_END 0xffff
@@ -351,6 +354,23 @@ static PkTok *pk_tok(BCWriterState *s, int cls)
     memset(t, 0, sizeof(*t));
     t->cls = cls;
     return t;
+}
+
+/* Takes the tokens from `at` on away, for the end of the body. */
+static void pk_put_aside(BCWriterState *s, int at)
+{
+    PkWriter *w = s->pack;
+    int n = w->n_tok - at;
+
+    if (w->error)
+        return;
+    if (js_resize_array(s->ctx, (void **)&w->side, sizeof(w->side[0]), &w->size_side, w->n_side + n)) {
+        w->error = true;
+        return;
+    }
+    memcpy(w->side + w->n_side, w->tok + at, n * sizeof(w->side[0]));
+    w->n_side += n;
+    w->n_tok = at;
 }
 
 static PkTok *pk_put(BCWriterState *s, int cls, int c1, int sym)
@@ -607,9 +627,11 @@ static int pk_write_code(BCWriterState *s, const JSFunctionBytecode *b, PkRecent
                 if (o->unobserved)
                     goto fail;
                 has |= (dline == 0 ? 1 : 2) << (2 * m);
+                k = w->n_tok;
                 if (dline != 0)
                     pk_num(s, PK_LINE, 0, dline);
                 pk_num(s, PK_COL, op, dcol);
+                pk_put_aside(s, k);
                 entry = -1;
             }
             if (w->error)
@@ -650,6 +672,7 @@ static int pk_write_function1(BCWriterState *s, const JSFunctionBytecode *b, con
     PkTpl shape;
     bool scopes;
     PkTok *t;
+    const int side = w->n_side;
 
     if (!b->regvm_compiled) {
         JS_ThrowInternalError(s->ctx, "function without a register program");
@@ -792,6 +815,13 @@ static int pk_write_function1(BCWriterState *s, const JSFunctionBytecode *b, con
     for (i = 0; i < b->cpool_count; i++) {
         if (JS_VALUE_GET_TAG(b->cpool[i]) == JS_TAG_FUNCTION_BYTECODE && pk_write_function(s, JS_VALUE_GET_PTR(b->cpool[i]), b))
             return -1;
+    }
+    if (w->n_side > side) {
+        pk_tok(s, PK_T_BACK);
+        for (i = side; i < w->n_side; i++)
+            *pk_tok(s, 0) = w->side[i];
+        pk_tok(s, PK_T_END);
+        w->n_side = side;
     }
     pk_tok(s, PK_T_END);
     if (w->error)
@@ -1345,6 +1375,23 @@ static int pk_emit(BCWriterState *s, int i, int end, DynBuf *d)
             dbuf_free(&body);
             continue;
         }
+        case PK_T_BACK: {
+            DynBuf back;
+            size_t at;
+
+            js_dbuf_init(s->ctx, &back);
+            i = pk_emit(s, i + 1, end, &back);
+            if (i < 0 || dbuf_error(&back)) {
+                dbuf_free(&back);
+                return -1;
+            }
+            i--;
+            pk_align(&b);
+            for (at = back.size; at > 0; at--)
+                dbuf_putc(d, back.buf[at - 1]);
+            dbuf_free(&back);
+            continue;
+        }
         default:
             break;
         }
@@ -1847,6 +1894,7 @@ static void pk_writer_free(JSContext *ctx, PkWriter *w)
     if (!w)
         return;
     js_free(ctx, w->tok);
+    js_free(ctx, w->side);
     js_free(ctx, w->text);
     js_free(ctx, w->hot);
     js_free(ctx, w->tab);
@@ -2014,10 +2062,11 @@ typedef struct PkUnit {
     uint8_t n_piece : 4;          /* the others, in BCPack.piece from `piece`; the first there is nothing if there are none */
     uint8_t n_site : 4;
     uint16_t piece;
-    uint16_t open;                /* the open operands, in BCPack.open */
+    uint16_t open;                /* the open operands, in BCPack.open, and behind them the positions */
     uint16_t need;                /* what its slots ask for, in BCPack.need */
     uint16_t base;                /* the next base, times the size of a register */
     uint8_t n_open;
+    uint8_t n_pos;
     uint8_t len;                  /* bytes of its instructions */
     uint8_t flags;
 } PkUnit;
@@ -2193,8 +2242,25 @@ static inline __attribute__((always_inline)) int pk_phrase(PkReader *r)
     return likely(e != PK_ESC) ? e : pk_raw(r, PK_SYM_BITS);
 }
 
+/* as pk_fill, for what is stored with its last byte first: `p` is behind its first byte, and `last` is how many are before that */
+static inline __attribute__((always_inline)) void pk_fill_back(PkReader *r)
+{
+    size_t at = r->bit >> 3;
+
+    r->w = bswap64(get_u64(r->p - 8 - (at < r->last ? at : r->last))) >> (r->bit & 7);
+}
+
+static void pk_open_back(PkReader *r, const BCPack *k, const uint8_t *start, const uint8_t *end)
+{
+    r->bit = 0;
+    r->p = end;
+    r->last = end - start - 8; /* the file has more than eight bytes before any function */
+    r->k = k;
+    r->entry = k->entry;
+}
+
 /* the number a symbol starts */
-static inline __attribute__((always_inline)) int64_t pk_number(PkReader *r, int sym)
+static inline __attribute__((always_inline)) int64_t pk_number1(PkReader *r, int sym, const bool back)
 {
     int n;
     int64_t a;
@@ -2204,10 +2270,18 @@ static inline __attribute__((always_inline)) int64_t pk_number(PkReader *r, int 
     n = (sym - PK_N_BIG) >> 1;
     if (unlikely(n < 1 || n > 32))
         return INT64_MIN;
-    pk_fill(r);
+    if (back)
+        pk_fill_back(r);
+    else
+        pk_fill(r);
     a = (int64_t)1 << (n - 1);
     a |= pk_raw(r, n - 1);
     return (sym - PK_N_BIG) & 1 ? -a - 1 : a;
+}
+
+static inline __attribute__((always_inline)) int64_t pk_number(PkReader *r, int sym)
+{
+    return pk_number1(r, sym, false);
 }
 
 static int64_t pk_get_num(PkReader *r, int cls, int c1)
@@ -2397,8 +2471,8 @@ static int pk_add_need(JSContext *ctx, BCPack *k, const PkNeed *need)
     return k->n_need++;
 }
 
-/* Make BCPack.unit[i] of `n` templates that are ready. */
-static int pk_make_unit(JSContext *ctx, BCPack *k, int i, const uint16_t *part, int n)
+/* Make BCPack.unit[i] of `n` templates that are ready, with `positions` also the list of its positions. */
+static int pk_make_unit(JSContext *ctx, BCPack *k, int i, const uint16_t *part, int n, bool positions)
 {
     PkUnit *u = &k->unit[i];
     PkBuild build = { ctx, k, u }, *w = &build;
@@ -2515,16 +2589,23 @@ static int pk_make_unit(JSContext *ctx, BCPack *k, int i, const uint16_t *part, 
             if (rc)
                 return -1;
         }
-        for (m = 0; f->pos >> (2 * m); m++) {
-            int has = f->pos >> (2 * m) & 3;
-            if (has && pk_add_open(w, has == 1 ? PK_O_POS : PK_O_LINE, t, first + pk_pos_offset(m), PK_COL, f->op))
-                return -1;
-        }
         base = next;
         near = next_near;
-        if (n > 1)
-            k->offset[i][t] = first;
+        k->offset[i][t] = first;
     }
+    m = u->n_open;
+    for (t = 0; t < n && positions; t++) {
+        const PkForm *f = &k->form[part[t]];
+        int j;
+
+        for (j = 0; f->pos >> (2 * j); j++) {
+            int has = f->pos >> (2 * j) & 3;
+            if (has && pk_add_open(w, has == 1 ? PK_O_POS : PK_O_LINE, t, k->offset[i][t] + pk_pos_offset(j), PK_COL, f->op))
+                return -1;
+        }
+    }
+    u->n_pos = u->n_open - m;
+    u->n_open = m;
     if (pk_end_piece(w, w->at))
         return -1;
     if (w->overflow || n_site > 15 || w->at > PK_PHRASE_SIZE)
@@ -2706,7 +2787,7 @@ static int pk_make_one(BCReaderState *s, int sym)
         if (pk_ready_form(s, part[m]))
             return -1;
     }
-    if (!pk_make_unit(s->ctx, k, sym, part, n))
+    if (!pk_make_unit(s->ctx, k, sym, part, n, !s->lazy_src))
         return 0;
     memset(&k->unit[sym], 0, sizeof(k->unit[sym]));
     return -1;
@@ -3188,6 +3269,8 @@ typedef struct PkRun {
     int64_t next_const;
     uint8_t *line, *line_end;     /* the position table */
     int last_pc;
+    bool positions;               /* they are read, from `back` */
+    PkReader back;
     int n;                        /* instructions read */
     int pos;                      /* bytes of them */
     int flags;                    /* of all instructions */
@@ -3212,8 +3295,9 @@ static no_inline int pk_grow_lines(PkRun *x)
 }
 
 /* The position of the instruction at `pos`, as an entry of the position table. */
-static inline __attribute__((always_inline)) int pk_read_pos(PkRun *x, PkReader *r, const PkTable *t, int pos, bool line)
+static inline __attribute__((always_inline)) int pk_read_pos(PkRun *x, const PkTable *t, int pos, bool line)
 {
+    PkReader *const r = &x->back;
     int64_t dline = 0, dcol;
     int dpc = pos - x->last_pc;
     uint8_t *p;
@@ -3221,12 +3305,12 @@ static inline __attribute__((always_inline)) int pk_read_pos(PkRun *x, PkReader 
 
     if (unlikely(x->line_end - x->line < 24) && pk_grow_lines(x))
         return -1;
-    pk_fill(r);
+    pk_fill_back(r);
     p = x->line;
     if (likely(!line && dpc <= PC2LINE_DIFF_PC_MAX)) {
         int sym = pk_code(r, t);
         *p++ = -PC2LINE_BASE + dpc * PC2LINE_RANGE + PC2LINE_OP_FIRST;
-        dcol = pk_number(r, sym);
+        dcol = pk_number1(r, sym, true);
         v = (uint32_t)dcol << 1 ^ -((uint32_t)dcol >> 31);
         while (unlikely(v > 0x7f)) {
             *p++ = v | 0x80;
@@ -3238,10 +3322,10 @@ static inline __attribute__((always_inline)) int pk_read_pos(PkRun *x, PkReader 
         return 0;
     }
     if (line) {
-        dline = pk_number(r, pk_sym1(r, PK_LINE, 0));
-        pk_fill(r);
+        dline = pk_number1(r, pk_sym1(r, PK_LINE, 0), true);
+        pk_fill_back(r);
     }
-    dcol = pk_number(r, pk_code(r, t));
+    dcol = pk_number1(r, pk_code(r, t), true);
     if (likely(dline >= PC2LINE_BASE && dline < PC2LINE_BASE + PC2LINE_RANGE && dpc <= PC2LINE_DIFF_PC_MAX)) {
         *p++ = (dline - PC2LINE_BASE) + dpc * PC2LINE_RANGE + PC2LINE_OP_FIRST;
     } else {
@@ -3395,7 +3479,7 @@ static no_inline int pk_read_instruction(PkRun *x, PkReader *r, uint32_t *pbase,
             return -1;
         for (m = 0; i >> (2 * m); m++) {
             int has = i >> (2 * m) & 3;
-            if (has && pk_read_pos(x, r, &k->tab[k->ctx1[k->base[PK_COL] + op]], pos + pk_pos_offset(m), has != 1))
+            if (has && x->positions && pk_read_pos(x, &k->tab[k->ctx1[k->base[PK_COL] + op]], pos + pk_pos_offset(m), has != 1))
                 return -1;
         }
     }
@@ -3414,6 +3498,7 @@ static no_inline int pk_read_phrases(PkRun *x, PkReader *pr, int len)
     unsigned all = 0, site = 0;
     uint64_t bad = 0, slots_bad = 0;
     const uint64_t have = x->have;
+    const bool positions = x->positions;
     int var_hi = -1;
     const uint64_t limit = (uint64_t)(0x8000 - x->b->regvm_reg_count) * (((uint64_t)1 << 48) + 1);
 
@@ -3494,14 +3579,6 @@ static no_inline int pk_read_phrases(PkRun *x, PkReader *pr, int len)
                     x->atoms[x->n_atoms++] = atom;
                     break;
                 }
-                case PK_O_POS:
-                    if (pk_read_pos(x, &r, t, at - x->code, false))
-                        goto fail_open;
-                    break;
-                case PK_O_LINE:
-                    if (pk_read_pos(x, &r, t, at - x->code, true))
-                        goto fail_open;
-                    break;
                 case PK_O_CONST:
                 case PK_O_CLOSURE:
                     pk_fill(&r);
@@ -3553,6 +3630,26 @@ static no_inline int pk_read_phrases(PkRun *x, PkReader *pr, int len)
                 }
             } while (++o < o_end);
         }
+        if (positions && s->positions_only) {
+            /* the units of a lazy source have no lists: few of its functions are ever asked */
+            const uint16_t self = sym, *part = sym < k->n_single ? &self : k->part[sym - k->n_single];
+            int i, j;
+
+            for (i = 0; i < u->n; i++) {
+                const PkForm *f = &k->form[part[i]];
+                for (j = 0; f->pos >> (2 * j); j++) {
+                    int has = f->pos >> (2 * j) & 3;
+                    if (has && pk_read_pos(x, &k->tab[k->ctx1[k->base[PK_COL] + f->op]], dst - x->code + k->offset[sym][i] + pk_pos_offset(j), has != 1))
+                        goto fail_open;
+                }
+            }
+        } else if (positions && u->n_pos) {
+            const PkOpen *o = &k->open[u->open + u->n_open], *o_end = o + u->n_pos;
+            do {
+                if (pk_read_pos(x, &k->tab[o->tab], dst - x->code + o->at, o->kind == PK_O_LINE))
+                    goto fail_open;
+            } while (++o < o_end);
+        }
         start += u->n;
         dst += u->len;
         continue;
@@ -3577,7 +3674,7 @@ static no_inline int pk_read_phrases(PkRun *x, PkReader *pr, int len)
 /* Decode the instructions into b->regvm_code, and their positions into b->pc2line_buf. They are checked as regvm_wire_decode checks them: a
    template once, when the dictionary is read, and then only against the function's counts. */
 static int pk_read_code(BCReaderState *s, JSFunctionBytecode *b, PkReader *r, PkRecent *recent, uint32_t *next_atom, const uint8_t *is_object,
-                        int *pvar_hi)
+                        const uint8_t **pend, int *pvar_hi)
 {
     JSContext *ctx = s->ctx;
     PkRun run, *x = &run;
@@ -3591,6 +3688,9 @@ static int pk_read_code(BCReaderState *s, JSFunctionBytecode *b, PkReader *r, Pk
     x->is_object = is_object;
     x->next_atom = next_atom;
     x->var_hi = -1;
+    x->positions = s->pack_positions && (!s->lazy_src || s->positions_only);
+    if (x->positions)
+        pk_open_back(&x->back, s->pack, s->file_start, *pend);
     for (i = 0; i < 4; i++)
         x->have |= (uint64_t)(min_uint32(counts[i], 0x7fff) | 0x8000) << (16 * i);
     if (s->pack_len < len) {
@@ -3648,6 +3748,14 @@ static int pk_read_code(BCReaderState *s, JSFunctionBytecode *b, PkReader *r, Pk
             goto bad;
         memcpy(b->pc2line_buf, s->pack_line_buf, b->pc2line_len);
     }
+    if (x->positions)
+        *pend -= (x->back.bit + 7) >> 3;
+    if (s->positions_only) {
+        for (i = 0; i < x->n_atoms; i++)
+            JS_FreeAtom(ctx, x->atoms[i]);
+        rc = 0;
+        goto bad;
+    }
     memcpy(b->regvm_code, x->code, len);
     if (x->flags & PK_UF_CAPTURE)
         b->args_captured = 1;
@@ -3674,7 +3782,7 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
 static int pk_read_body(BCReaderState *s, JSFunctionBytecode *b, uint32_t body_len)
 {
     JSContext *ctx = s->ctx;
-    const uint8_t *body = s->ptr, *file_end = s->file_end, *outer_end = s->buf_end;
+    const uint8_t *body = s->ptr, *file_end = s->file_end, *outer_end = s->buf_end, *end;
     uint8_t small[64], *is_object = small;
     PkReader r;
     PkRecent recent;
@@ -3685,6 +3793,7 @@ static int pk_read_body(BCReaderState *s, JSFunctionBytecode *b, uint32_t body_l
 
     if (body_len > (size_t)(file_end - body))
         return pk_error(ctx);
+    end = body + body_len;
     if (b->cpool_count > (int)sizeof(small)) {
         is_object = js_malloc(ctx, b->cpool_count);
         if (!is_object)
@@ -3729,8 +3838,12 @@ static int pk_read_body(BCReaderState *s, JSFunctionBytecode *b, uint32_t body_l
         is_object[i] = pk_sym1(&r, PK_CKIND, 0) != 0;
         objects += is_object[i];
     }
-    if (pk_read_code(s, b, &r, &recent, &next, is_object, &var_hi))
+    if (pk_read_code(s, b, &r, &recent, &next, is_object, &end, &var_hi))
         goto done;
+    if (s->positions_only) {
+        rc = 0;
+        goto done;
+    }
     light = s->pack_light;
     b->regvm_owns_atoms = 1;
     if (b->objlit_count > 0) {
@@ -3754,9 +3867,9 @@ static int pk_read_body(BCReaderState *s, JSFunctionBytecode *b, uint32_t body_l
         }
     }
     s->ptr = pk_close(&r);
-    if (s->ptr > body + body_len)
+    if (s->ptr > end)
         goto bad;
-    s->buf_end = body + body_len;
+    s->buf_end = end;
     for (i = 0; i < b->cpool_count && objects; i++) {
         if (is_object[i]) {
             JSValue val = JS_ReadObjectRec(s);
@@ -3777,8 +3890,13 @@ static int pk_read_body(BCReaderState *s, JSFunctionBytecode *b, uint32_t body_l
             b->cpool[i] = val;
         }
     }
-    if (s->ptr != body + body_len)
-        goto bad;
+    if (s->pack_positions && s->lazy_src) {
+        b->pos_waits = true; /* they are what is left, if anything is */
+    } else {
+        if (s->ptr != end)
+            goto bad;
+        s->ptr = body + body_len;
+    }
     {
         /* as in regvm_wire_decode: the recorded area plus one, 0 if not recorded */
         const int recorded = b->regvm_var_count, need = regvm_blob_var_count(b, var_hi, recorded == 0);
@@ -3901,6 +4019,9 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
         bc.col_num = s->pack_col;
     }
 
+    /* what a body needs is allocated when it is read: js_alloc_body */
+    if (s->lazy_src)
+        js_function_layout(0, 0, bc.closure_var_count, 0, 0, &layout);
     b = js_mallocz(ctx, layout.total_size);
     if (!b)
         goto fail;
@@ -3908,16 +4029,17 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
     bc.func_name = bc.filename = JS_ATOM_NULL;
     b->ic_entries = JS_IC_ENTRIES;
     JS_REF_COUNT(b) = 1;
-    if (b->local_count != 0)
+    if (b->local_count != 0 && !s->lazy_src)
         b->vardefs = (void *)((uint8_t *)b + layout.vardefs_offset);
     if (b->closure_var_count != 0)
         b->closure_var = (void *)((uint8_t *)b + layout.closure_var_offset);
-    if (b->cpool_count != 0) {
+    if (b->cpool_count != 0 && !s->lazy_src) {
         b->cpool = (void *)((uint8_t *)b + layout.cpool_offset);
         for (i = 0; i < b->cpool_count; i++)
             b->cpool[i] = JS_UNDEFINED;
     }
-    b->regvm_code = (void *)((uint8_t *)b + layout.byte_code_offset);
+    if (!s->lazy_src)
+        b->regvm_code = (void *)((uint8_t *)b + layout.byte_code_offset);
     add_gc_object(ctx->rt, &b->header, JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
     obj = JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b);
     s->pack_file = b->filename;
@@ -4012,4 +4134,59 @@ static JSValue pk_read_root(BCReaderState *s)
     s->pack_line = s->pack_col = 0;
     s->pack_file = JS_ATOM_NULL;
     return pk_read_function(s, NULL);
+}
+
+/* Reads the source positions of a function whose body is read already. If that fails, no error is left behind: the next one who asks tries again. */
+static int js_read_positions(JSContext *ctx, JSFunctionBytecode *b)
+{
+    JSRuntime *rt = ctx->rt;
+    BCReaderState ss, *s = &ss;
+    JSLazySource *src = b->lazy_src;
+    JSFunctionBytecode copy = *b;
+    JSValue pending;
+    int i, ret = -1;
+
+    b->pos_waits = false; /* an error thrown here makes a stack trace, too */
+    pending = rt->current_exception;
+    rt->current_exception = JS_UNINITIALIZED;
+    copy.pc2line_buf = NULL;
+    copy.pc2line_len = 0;
+    copy.regvm_pic_count = 0;
+    copy.vardefs = js_mallocz(ctx, sizeof(copy.vardefs[0]) * max_int(b->local_count, 1));
+    if (copy.vardefs) {
+        memset(s, 0, sizeof(*s));
+        s->ctx = ctx;
+        s->buf_start = s->file_start = src->buf;
+        s->buf_end = s->file_end = src->buf + src->buf_len;
+        s->ptr = src->buf + b->lazy_off;
+        s->first_atom = src->first_atom;
+        s->allow_bytecode = true;
+        s->idx_to_atom = src->idx_to_atom;
+        s->idx_to_atom_count = src->idx_to_atom_count;
+        s->atom_offset = src->atom_offset;
+        s->lazy_src = src;
+        s->pack = src->pack;
+        s->pack_positions = s->positions_only = true;
+        ret = pk_read_body(s, &copy, b->lazy_len);
+        s->idx_to_atom = NULL;
+        s->atom_offset = NULL;
+        s->pack = NULL;
+        bc_reader_free(s);
+        for (i = 0; i < b->local_count; i++)
+            JS_FreeAtom(ctx, copy.vardefs[i].var_name);
+        js_free(ctx, copy.vardefs);
+    }
+    JS_FreeValue(ctx, rt->current_exception);
+    rt->current_exception = pending;
+    if (ret) {
+        js_free(ctx, copy.pc2line_buf);
+        b->pos_waits = true;
+        return -1;
+    }
+    b->pc2line_buf = copy.pc2line_buf;
+    b->pc2line_len = copy.pc2line_len;
+    b->lazy_src = NULL;
+    b->lazy_off = b->lazy_len = 0;
+    js_lazy_source_free(rt, src);
+    return 0;
 }

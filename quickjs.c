@@ -2283,6 +2283,7 @@ typedef struct JSFunctionBytecode {
     uint8_t late_no_scan : 1; /* js_aot_facts_eval_scan had no need to read the script it is part of */
 #endif
 #if QJS_REGVM
+    uint8_t pos_waits : 1; /* the body is read, but its source positions are still in lazy_src: js_read_positions */
     uint8_t pack_scopes : 1; /* the packed body carries scope links and every variable's name */
 #endif
     uint8_t argv_safe : 1;
@@ -16865,6 +16866,10 @@ static int get_sleb128(int32_t *pval, const uint8_t *buf,
     return ret;
 }
 
+#if QJS_REGVM
+static int js_read_positions(JSContext *ctx, JSFunctionBytecode *b);
+#endif
+
 static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
                          uint32_t pc_value, int *col)
 {
@@ -16875,6 +16880,10 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
 
     /* without a table the whole function has the function's own position */
     *col = max_int(1, b->col_num);
+#if QJS_REGVM
+    if (unlikely(b->pos_waits))
+        js_read_positions(ctx, b);
+#endif
     p = b->pc2line_buf;
     if (!p)
         goto fail;
@@ -71498,8 +71507,13 @@ static __maybe_unused void js_dump_function_bytecode(JSContext *ctx, JSFunctionB
                    b->cpool, b->cpool_count,
                    b->source, b->source_len, b->line_num, NULL, b, 0);
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_PC2LINE
-    if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_PC2LINE))
+    if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_PC2LINE)) {
+#if QJS_REGVM
+        if (b->pos_waits)
+            js_read_positions(ctx, b);
+#endif
         dump_pc2line(ctx, b->pc2line_buf, b->pc2line_len, b->line_num, b->col_num);
+    }
 #endif
     printf("\n");
 }
@@ -103141,6 +103155,14 @@ typedef struct JSWrittenFunction {
 static const JSFunctionBytecode *js_begin_write_function(JSContext *ctx, JSFunctionBytecode *b, JSWrittenFunction **pcopy)
 {
     *pcopy = NULL;
+#if QJS_REGVM
+    if (b->is_lazy && !b->is_late && js_materialize_function_body(ctx, b))
+        return NULL;
+    if (b->pos_waits && js_read_positions(ctx, b)) {
+        JS_ThrowInternalError(ctx, "the source positions of a function cannot be read");
+        return NULL;
+    }
+#endif
     if (!b->is_lazy)
         return b;
 #if QJS_REGVM
@@ -106944,6 +106966,7 @@ struct BCReaderState {
     uint32_t pack_next;
     int pack_line, pack_col;
     bool pack_positions;
+    bool positions_only; /* the body was read before: js_read_positions */
     bool pack_light; /* the function read last has only instructions a light frame can run */
     /* scratch of pk_read_code */
     uint8_t *pack_buf, *pack_line_buf;
@@ -109918,12 +109941,18 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
         js_aot_bind(b);
 #endif
         js_fnbc_gc_update(ctx->rt, b);
-        b->lazy_src = NULL;
-        b->lazy_off = b->lazy_len = 0;
+#if QJS_REGVM
+        if (!b->pos_waits)
+#endif
+        {
+            b->lazy_src = NULL;
+            b->lazy_off = b->lazy_len = 0;
+        }
 #if QJS_AOT && !defined(NDEBUG)
         assert(b->is_late || js_aot_head(b) == head); /* the unit's list was made from whole functions */
 #endif
-        js_lazy_source_free(ctx->rt, src);
+        if (!b->lazy_src)
+            js_lazy_source_free(ctx->rt, src);
     } else {
         js_unread_function_body(ctx->rt, b, &before);
     }
