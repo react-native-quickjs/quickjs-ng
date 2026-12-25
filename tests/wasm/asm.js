@@ -128,9 +128,24 @@ export const tabCopy = (d = 0, s = 0) => [0xfc, 14, u32(d), u32(s)];
 export const tabGrow = t => [0xfc, 15, u32(t)], tabSize = t => [0xfc, 16, u32(t)], tabFill = t => [0xfc, 17, u32(t)];
 // Types: a reference to type `i` of the module, or to a kind of things by its byte; never null, or maybe. And the null of such a type.
 export const NOFUNC = 0x73, NOEXTERN = 0x72, NOEXN = 0x74;
-export const ref = i => [0x64, i >= 0x40 && i < 0x80 ? i : s64(i)], refOrNull = i => [0x63, i >= 0x40 && i < 0x80 ? i : s64(i)], nullOf = i => [0xd0, s64(i)];
+const heap = i => (i >= 0x40 && i < 0x80 ? i : s64(i));
+export const ref = i => [0x64, heap(i)], refOrNull = i => [0x63, heap(i)], nullOf = i => [0xd0, heap(i)];
 export const callRef = i => [0x14, u32(i)], rcallRef = i => [0x15, u32(i)];
 export const refAsNonNull = 0xd4, brOnNull = i => [0xd5, u32(i)], brOnNonNull = i => [0xd6, u32(i)];
+// Structs and arrays
+export const ANYREF = 0x6e, EQREF = 0x6d, I31REF = 0x6c, STRUCTREF = 0x6b, ARRAYREF = 0x6a, NONE = 0x71, I8 = 0x78, I16 = 0x77;
+export const mut = type => ({ mut: type });
+const field = f => (f.mut !== undefined ? [f.mut, 1] : [f, 0]);
+export const gc = (op, ...args) => [0xfb, op, args.map(u32)];
+export const structNew = t => gc(0, t), structDefault = t => gc(1, t), structGet = (t, i) => gc(2, t, i), structGetS = (t, i) => gc(3, t, i), structGetU = (t, i) => gc(4, t, i);
+export const structSet = (t, i) => gc(5, t, i), arrayNew = t => gc(6, t), arrayDefault = t => gc(7, t), arrayFixed = (t, n) => gc(8, t, n), arrayData = (t, d) => gc(9, t, d);
+export const arrayElem = (t, e) => gc(10, t, e), arrayGet = t => gc(11, t), arrayGetS = t => gc(12, t), arrayGetU = t => gc(13, t), arraySet = t => gc(14, t), arrayLen = gc(15);
+export const arrayFill = t => gc(16, t), arrayCopy = (a, b) => gc(17, a, b), arrayInitData = (t, d) => gc(18, t, d), arrayInitElem = (t, e) => gc(19, t, e);
+export const refTest = i => [0xfb, 20, heap(i)], refTestNull = i => [0xfb, 21, heap(i)], refCast = i => [0xfb, 22, heap(i)], refCastNull = i => [0xfb, 23, heap(i)];
+// from and to: types of ref() or refOrNull()
+const onCast = op => (l, from, to) => [0xfb, op, (from[0] === 0x63 ? 1 : 0) | (to[0] === 0x63 ? 2 : 0), u32(l), from[1], to[1]];
+export const brOnCast = onCast(24), brOnCastFail = onCast(25);
+export const toAny = gc(26), toExtern = gc(27), refI31 = gc(28), i31GetS = gc(29), i31GetU = gc(30), refEq = 0xd3;
 export const refNull = t => [0xd0, t], refIsNull = 0xd1, refFunc = i => [0xd2, u32(i)];
 
 // ---- modules ----
@@ -164,11 +179,13 @@ export class Mod {
     this.types.push(t);
     return i;
   }
-  // Function types that know each other: a list of { params, results, sup, open }. Returns the number of the first one.
+  // Types that know each other: a list of { params, results }, { fields } or { array }, with { sup, open }. Returns the number of the first one.
+  // A field is a type, or mut(type).
   rec(list) {
     const first = this.types.reduce((n, t) => n + (t.many ?? 1), 0);
-    const t = [0x4e, vec(list.map(({ params = [], results = [], sup, open }) =>
-      [sup !== undefined || open ? [open ? 0x50 : 0x4f, vec(sup === undefined ? [] : [u32(sup)])] : [], 0x60, vec(params), vec(results)]))];
+    const t = [0x4e, vec(list.map(({ params = [], results = [], fields, array, sup, open }) =>
+      [sup !== undefined || open ? [open ? 0x50 : 0x4f, vec(sup === undefined ? [] : [u32(sup)])] : [],
+        fields ? [0x5f, vec(fields.map(field))] : array ? [0x5e, field(array)] : [0x60, vec(params), vec(results)]]))];
     t.many = list.length;
     this.types.push(t);
     return first;

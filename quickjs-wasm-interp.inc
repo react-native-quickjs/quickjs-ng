@@ -311,6 +311,116 @@ static __attribute__((noinline)) void jw_other(JWInstance *in, JWSlot *a, uint32
     }
 }
 
+#if QJS_WASM_GC
+/* What follows the prefix 0xfb, on the operands from `a` on, each in one slot or, a vector, two. `i` and `j`: the numbers in the instruction. */
+
+static void jw_field_get(JWSlot *a, JWVal t, const uint8_t *p, int sign)
+{
+    uint32_t v = 0;
+
+    switch (jw_kind(t)) {
+    case JWT_I8: a->u = sign ? (uint32_t)(int32_t)*(const int8_t *)p : *p; break;
+    case JWT_I16: memcpy(&v, p, 2); a->u = sign ? (uint32_t)(int32_t)(int16_t)v : v; break;
+    default: a->u = 0; memcpy(a, p, jw_size_of(t)); break;
+    }
+}
+static void jw_field_set(JSRuntime *rt, const JWSlot *a, JWVal t, uint8_t *p)
+{
+    if (jw_is_ref(t))
+        jw_put_ref(rt, t, (uint64_t *)(void *)p, a->u);
+    else
+        memcpy(p, a, jw_size_of(t));
+}
+
+static __attribute__((noinline)) void jw_gc_op(JWInstance *in, JWSlot *fp, const JWCell *pc)
+{
+    JWSlot *a = &fp[pc[1].x];
+    uint32_t op = pc[1].y, i = pc[2].x, j = pc[2].y, k, n, wide;
+    JSRuntime *rt = in->own->ctx->rt;
+    const JWType *t = &in->own->m->types[op < 20 ? i : 0];
+    JWVal f = op >= 6 && op < 20 && op != 15 ? t->v[0] : 0;
+    JWObj *o = (JWObj *)(uintptr_t)a[0].u;
+
+    rt->wasm->ftop = fp + jw_ifn_at(in, pc)->frame;     /* the operands are in use */
+    wide = jw_kind(f) == JWT_V128;
+    if ((op >= 2 && op <= 5) || (op >= 11 && op <= 19) || op == 29 || op == 30)
+        if (o == NULL)
+            jw_trap(in, JWTR_NULL);
+    switch (op) {
+    case 0: case 8:                             /* struct.new, array.new_fixed */
+        n = op == 0 ? t->np : j;
+        o = (JWObj *)(uintptr_t)jwh_OBJ_NEW(in, i, op == 0 ? 0 : n);
+        t = o->type;
+        for (k = 0; k < n; k++) {
+            f = t->v[op == 0 ? k : 0];
+            jw_field_set(rt, a, f, op == 0 ? (uint8_t *)o + t->off[k] : jw_elem_at(o, k));
+            a += jw_kind(f) == JWT_V128 ? 2 : 1;
+        }
+        fp[pc[1].x].u = (uintptr_t)o;
+        break;
+    case 1: a[0].u = jwh_OBJ_NEW(in, i, 0); break;
+    case 2: case 3: case 4: jw_field_get(a, t->v[j], (uint8_t *)o + t->off[j], op == 3); break;
+    case 5: jw_field_set(rt, a + 1, o->type->v[j], (uint8_t *)o + t->off[j]); break;
+    case 6: case 16:                            /* array.new, array.fill */
+        k = 0;
+        if (op == 6)
+            o = (JWObj *)(uintptr_t)jwh_OBJ_NEW(in, i, a[1 + wide].w);
+        else
+            k = a[1].w, a += 2;
+        memcpy(in->results, a, 8 << wide);
+        jwh_ARR_FILL(in, (uintptr_t)o, k, a[0].u, a[1 + wide].w);
+        if (op == 6)
+            a[0].u = (uintptr_t)o;
+        break;
+    case 7: a[0].u = jwh_OBJ_NEW(in, i, a[0].w); break;
+    case 9: case 10: case 18: case 19: {        /* from a segment */
+        uint64_t at;
+
+        if (op < 18) {
+            n = a[1].w;
+            at = (uint64_t)a[0].w << 32;
+            o = (JWObj *)(uintptr_t)jwh_OBJ_NEW(in, i, n);
+        } else {
+            n = a[3].w;
+            at = (uint64_t)a[2].w << 32 | a[1].w;
+        }
+        if (op == 9 || op == 18)
+            jwh_ARR_DATA(in, (uintptr_t)o, j, at, n);
+        else
+            jwh_ARR_ELEM(in, (uintptr_t)o, j, at, n);
+        if (op < 18)
+            a[0].u = (uintptr_t)o;
+        break;
+    }
+    case 11: case 12: case 13: case 14:         /* array.get, array.set */
+        if (a[1].w >= o->n)
+            jw_trap(in, JWTR_ARRAY);
+        if (op == 14)
+            jw_field_set(rt, a + 2, o->type->v[0], jw_elem_at(o, a[1].w));
+        else
+            jw_field_get(a, f, jw_elem_at(o, a[1].w), op == 12);
+        break;
+    case 15: a[0].u = o->n; break;
+    case 17:
+        if (a[2].u == 0)
+            jw_trap(in, JWTR_NULL);
+        jwh_ARR_COPY(in, a[0].u, a[2].u, (uint64_t)a[3].w << 32 | a[1].w, a[4].w);
+        break;
+    case 20: a[0].u = jwh_REF_TEST(in, a[0].u, i); break;
+    case 22:
+        if (!jwh_REF_TEST(in, a[0].u, i))
+            jw_trap(in, JWTR_CAST);
+        break;
+    case 24: a[1].u = jwh_REF_TEST(in, a[0].u, i) ^ j; break;        /* the reference stays */
+    case 26: a[0].u = jwh_TO_ANY(in, a[0].u); break;
+    case 27: a[0].u = jwh_TO_EXTERN(in, a[0].u); break;
+    case 28: a[0].u = jw_i31(a[0].w); break;
+    case 29: a[0].u = a[0].w; break;
+    default: a[0].u = a[0].w & 0x7fffffff; break;
+    }
+}
+#endif
+
 /* ---- the machine ---- */
 
 enum {

@@ -1421,6 +1421,13 @@ static void js_jit_set_limit(JSRuntime *rt);
 static void js_jit_new(JSRuntime *rt);
 #if QJS_WASM && !QJS_JIT_TPL
 /* The engine's side of WebAssembly (quickjs-wasm-rt.inc). */
+#define JS_WASM_OBJS QJS_WASM_GC
+#if QJS_WASM_GC
+static void js_wasm_obj_mark(JSRuntime *rt, JSGCObjectHeader *p, JS_MarkFunc *mark_func);
+static void js_wasm_obj_free(JSRuntime *rt, JSGCObjectHeader *p);
+static void js_wasm_obj_zero(JSRuntime *rt, JSGCObjectHeader *p);
+static void js_wasm_gc_pin(JSRuntime *rt);
+#endif
 static void js_wasm_free(JSRuntime *rt);
 static void js_wasm_set_limit(JSRuntime *rt);
 static void js_wasm_set_trap(JSValueConst err);
@@ -1504,6 +1511,7 @@ typedef enum {
     JS_GC_OBJ_TYPE_VAR_REF,
     JS_GC_OBJ_TYPE_ASYNC_FUNCTION,
     JS_GC_OBJ_TYPE_JS_CONTEXT,
+    JS_GC_OBJ_TYPE_WASM,        /* a struct or an array of WebAssembly (quickjs-wasm-obj.inc); as a value it has the tag of an object */
 } JSGCObjectTypeEnum;
 
 /* header for GC objects. GC objects are C data structures with a
@@ -14358,6 +14366,11 @@ static void free_gc_object(JSRuntime *rt, JSGCObjectHeader *gp)
     case JS_GC_OBJ_TYPE_FUNCTION_BYTECODE:
         free_function_bytecode(rt, (JSFunctionBytecode *)gp);
         break;
+#if JS_WASM_OBJS
+    case JS_GC_OBJ_TYPE_WASM:
+        js_wasm_obj_free(rt, gp);
+        break;
+#endif
     default:
         abort();
     }
@@ -14560,6 +14573,12 @@ static void js_drc_zero_slow(JSRuntime *rt, JSValue v)
 #if QJS_JIT
     if (tag == JS_TAG_OBJECT && JS_GC_TYPE(JS_VALUE_GET_PTR(v)) == JS_GC_OBJ_TYPE_VAR_REF) {
         js_jit_cell_listed(rt, JS_VALUE_GET_PTR(v));    /* only compiled frames may name it */
+        return;
+    }
+#endif
+#if JS_WASM_OBJS
+    if (tag == JS_TAG_OBJECT && JS_GC_TYPE(JS_VALUE_GET_PTR(v)) == JS_GC_OBJ_TYPE_WASM) {
+        js_wasm_obj_zero(rt, JS_VALUE_GET_PTR(v));      /* registers of JavaScript never name it */
         return;
     }
 #endif
@@ -15610,6 +15629,12 @@ static void js_free_value_rt_slow(JSRuntime *rt, JSValue v)
     case JS_TAG_FUNCTION_BYTECODE:
         {
             JSGCObjectHeader *p = JS_VALUE_GET_PTR(v);
+#if JS_WASM_OBJS
+            if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_WASM) {
+                js_wasm_obj_zero(rt, p);
+                break;
+            }
+#endif
             if (rt->gc_phase != JS_GC_PHASE_REMOVE_CYCLES) {
                 list_del(&p->link);
                 list_add(&p->link, &rt->gc_zero_ref_count_list);
@@ -15847,6 +15872,11 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
             }
         }
         break;
+#if JS_WASM_OBJS
+    case JS_GC_OBJ_TYPE_WASM:
+        js_wasm_obj_mark(rt, gp, mark_func);
+        break;
+#endif
     case JS_GC_OBJ_TYPE_ASYNC_FUNCTION:
         {
             JSAsyncFunctionData *s = (JSAsyncFunctionData *)gp;
@@ -16333,6 +16363,7 @@ static void gc_free_cycles(JSRuntime *rt)
         switch(JS_GC_TYPE(p)) {
         case JS_GC_OBJ_TYPE_JS_OBJECT:
         case JS_GC_OBJ_TYPE_FUNCTION_BYTECODE:
+        case JS_GC_OBJ_TYPE_WASM:
 #ifdef ENABLE_DUMPS // JS_DUMP_GC_FREE
             if (check_dump_flag(rt, JS_DUMP_GC_FREE)) {
                 if (!header_done) {
@@ -16383,7 +16414,7 @@ static void gc_free_cycles(JSRuntime *rt)
     list_for_each_safe(el, el1, &rt->gc_zero_ref_count_list) {
         p = list_entry(el, JSGCObjectHeader, link);
         assert(JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT ||
-               JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
+               JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_WASM);
         js_free_rt(rt, p);
     }
 
@@ -16782,6 +16813,10 @@ static void js_gc_passes(JSRuntime *rt, bool young, uint64_t t0, size_t sz0)
     size_t s_in = rt->malloc_state.malloc_size;
     if (unlikely(JS_RELAXED_LOAD(gc_stat_on)))
         t1 = c_in;
+#if JS_WASM_OBJS
+    if (!young)
+        js_wasm_gc_pin(rt);
+#endif
     if (young) {
         gc_young(rt);
 #if QJS_DRC

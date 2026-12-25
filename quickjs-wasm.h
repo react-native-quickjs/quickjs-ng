@@ -30,6 +30,10 @@
 #define QJS_WASM_GUARD 0
 #endif
 #endif
+/* Structs, arrays and small integers as references, which toolchains for languages with a collector use. */
+#ifndef QJS_WASM_GC
+#define QJS_WASM_GC 0
+#endif
 #define JW_GUARD_SIZE   (((size_t)6 << 30) + 65536)     /* an address below 4 GB, an offset below 2 GB, and the access */
 #define JW_GUARD_FRONT  65536                           /* and in front of it: an address with a negative number added */
 
@@ -48,20 +52,25 @@
 #define JW_MAX_LOCALS       50000
 #define JW_MAX_PARAMS       1000
 #define JW_MAX_RESULTS      1000
+#define JW_MAX_FIELDS       10000
+#define JW_MAX_DEPTH        63          /* supertypes a type may have */
 #define JW_PAGE             65536u
 #define JW_MAX_PAGES_DECL   65536u      /* what a module may ask for */
 #define JW_MAX_PAGES        32767u      /* what it gets: an ArrayBuffer has 31 bits for its length */
-#define JW_MAX_EXPR         32          /* values a constant expression may have waiting */
+#define JW_MAX_EXPR         32          /* values a constant expression may have waiting before memory is needed for them */
 
 /* ---- types ---- */
 /* The byte of a type. That of a reference to one of the module's types is what the type is, and more is above it. */
 enum { JWT_I32 = 0x7f, JWT_I64 = 0x7e, JWT_F32 = 0x7d, JWT_F64 = 0x7c, JWT_V128 = 0x7b, JWT_NOEXN = 0x74, JWT_NOFUNC = 0x73, JWT_NOEXTERN = 0x72,
        JWT_FUNCREF = 0x70, JWT_EXTERNREF = 0x6f, JWT_EXNREF = 0x69,
+       JWT_NONE = 0x71, JWT_ANYREF = 0x6e, JWT_EQREF = 0x6d, JWT_I31REF = 0x6c, JWT_STRUCT = 0x6b, JWT_ARRAY = 0x6a,
+       JWT_I8 = 0x78, JWT_I16 = 0x77,       /* of fields only */
        JWT_ANY = 0,                 /* in code that is not reached: any value, */
        JWT_REF = 1 };               /* or any reference */
 typedef uint32_t JWVal;
 #define JWR_NONNULL     0x100u
-#define JWR_SHIFT       9           /* above it, the number of the type plus one */
+#define JWR_MUT         0x200u      /* of a field: it can be written */
+#define JWR_SHIFT       10          /* above it, the number of the type plus one */
 static inline uint32_t jw_kind(JWVal t) { return t & 0xff; }
 static inline int jw_is_ref(JWVal t) { return (jw_kind(t) >= JWT_EXNREF && jw_kind(t) <= JWT_NOEXN) || t == JWT_REF; }
 /* What a value looks like at run time: of a reference, the type that all others it could have are part of. */
@@ -71,6 +80,7 @@ static inline int jw_top(JWVal t)
     case JWT_NOFUNC: return JWT_FUNCREF;
     case JWT_NOEXTERN: return JWT_EXTERNREF;
     case JWT_NOEXN: return JWT_EXNREF;
+    case JWT_NONE: case JWT_EQREF: case JWT_I31REF: case JWT_STRUCT: case JWT_ARRAY: return JWT_ANYREF;
     default: return (int)jw_kind(t);
     }
 }
@@ -81,12 +91,16 @@ enum { JWK_FUNC, JWK_TABLE, JWK_MEMORY, JWK_GLOBAL, JWK_TAG };       /* of impor
 
 typedef struct JWType {
     uint32_t np, nr;
-    JWVal *v;                       /* the parameters, then the results */
+    JWVal *v;                       /* the parameters, then the results; or the fields, or what an array is made of: np of them */
+    uint32_t *off;                  /* of a struct: where each field is in an object, then the size of all */
+    uint32_t depth;                 /* the number of its supertypes */
     uint32_t super;                 /* the type it is a subtype of, plus one */
     uint32_t canon;                 /* the first type of the module that is the same: references to types have only these */
     uint32_t group, ngroup;         /* the types it was defined with: the first one, and how many */
     uint8_t vec;                    /* one of them is a vector or an exception, which JavaScript cannot have */
     uint8_t open;                   /* it may have subtypes */
+    uint8_t kind;                   /* JWT_FUNCREF, JWT_STRUCT or JWT_ARRAY */
+    uint8_t refs;                   /* a struct or an array with references in it */
 } JWType;
 
 typedef struct JWExpr { uint32_t off, end; } JWExpr;        /* a constant expression, in the bytes of the module */
@@ -101,7 +115,7 @@ typedef struct JWGlobalT { JWVal type; uint8_t mut, shared; JWExpr init; } JWGlo
 typedef struct JWBody { uint32_t off, len; } JWBody;
 
 enum { JWS_ACTIVE, JWS_PASSIVE, JWS_DECLARED };
-enum { JWI_NULL, JWI_FUNC, JWI_GLOBAL };
+enum { JWI_NULL, JWI_FUNC, JWI_GLOBAL, JWI_MADE /* number `idx` of JWModule.made */ };
 typedef struct JWItem { uint8_t kind; uint32_t idx; } JWItem;
 typedef struct JWElem { uint8_t mode; JWVal type; uint32_t table; JWExpr at; uint32_t n; JWItem *v; } JWElem;
 typedef struct JWData { uint8_t mode; JWExpr at; uint32_t off, len; } JWData;
@@ -124,6 +138,8 @@ typedef struct JWModule {
     JWExport *exports;      uint32_t nexports;
     JWElem *elems;          uint32_t nelems;
     JWData *datas;          uint32_t ndatas;
+    struct JWMade { JWExpr x; JWVal type; } *made;      /* the items of element segments that make something */
+    uint32_t nmade, capmade;
     uint8_t has_count;      uint32_t count;             /* the number of data segments, when the module says it in front of the code */
     uint8_t has_start;      uint32_t start;
     /* where the parts of an instance are, see JWInstance */
@@ -157,11 +173,47 @@ typedef struct JWPair { const void *code; JWFunc *f; } JWPair;
 #define JW_MAX_PAIRS    65536
 static inline uint32_t jw_off_pairs(uint32_t min) { return (8 * min + 15) & ~15u; }
 
+/* An object of wasm: what the engine's collector needs, the type (the run time's JWType), then the fields, or the length of an array and behind
+   it the elements. Numbers take the bytes they have, references 8. */
+#define JW_OBJ_TYPE     16
+#define JW_OBJ_FIELDS   24
+#define JW_OBJ_LEN      24
+#define JW_OBJ_ELEMS    32
+#define JW_SUPERS       8           /* the list of the types a type is of has at least so many entries, so that shallow types need no look at its length */
+/* What is known about the reference of a test, and what is wanted. */
+enum { JW_ISA_NULL = 1 /* null is of the type */, JW_ISA_NONNULL = 2 /* it is not null */, JW_ISA_OBJECT = 4 /* it is an object if it is not null */,
+       JW_ISA_KIND = 8 /* any struct, any array, or an integer */ };
+/* What a field or an element takes. */
+static inline uint32_t jw_size_of(JWVal t)
+{
+    switch (jw_kind(t)) {
+    case JWT_I8: return 1;
+    case JWT_I16: return 2;
+    case JWT_I32: case JWT_F32: return 4;
+    case JWT_V128: return 16;
+    default: return 8;
+    }
+}
+/* The type its value has in code. */
+static inline JWVal jw_field_type(JWVal t) { return jw_kind(t) == JWT_I8 || jw_kind(t) == JWT_I16 ? JWT_I32 : t & ~JWR_MUT; }
+
+/* A reference of the kinds `any` has, by its upper 16 bits: 0 an object of wasm, or null when all is 0; 1 an object of JavaScript; 2 one of its ints
+   that is no i31; else it is JavaScript's value as the engine has it, and an i31 is the int. */
+#define JW_ANY_OBJ      1
+#define JW_ANY_INT      2
+#define JW_I31          (7ull << 48)
+
+#if QJS_WASM_GC
+#define JW_GC_HELPERS(X) X(OBJ_NEW) X(REF_SET) X(ARR_FILL) X(ARR_COPY) X(ARR_DATA) X(ARR_ELEM) X(REF_TEST) X(TO_ANY) X(TO_EXTERN)
+#else
+#define JW_GC_HELPERS(X)
+#endif
 /* C functions code calls: helper(instance, ...). Those that can fail do not come back then. */
 #define JW_HELPERS(X) \
     X(MEM_GROW) X(MEM_FILL) X(MEM_COPY) X(MEM_INIT) X(DATA_DROP) \
     X(TAB_SET) X(TAB_GROW) X(TAB_FILL) X(TAB_COPY) X(TAB_INIT) X(ELEM_DROP) \
-    X(REF_FUNC) X(GLOBAL_SET) X(THROW) X(THROW_REF) X(TRY) X(CAUGHT) X(RAISE) X(CHECK_SIG)
+    X(REF_FUNC) X(GLOBAL_SET) X(THROW) X(THROW_REF) X(TRY) X(CAUGHT) X(RAISE) X(CHECK_SIG) \
+    JW_GC_HELPERS(X)
 enum {
 #define X(n) JWH_##n,
     JW_HELPERS(X)
@@ -171,7 +223,7 @@ enum {
 
 /* Behind it: JWFunc[nfuncs], uint32_t[ntypes], uint64_t[nglobals][2], JWTabRef[ntables]. Prepared code has all offsets in it: raise
    JW_LAYOUT_VERSION with every change to this or to what is behind it, to the helpers, or to the way calls are made. */
-#define JW_LAYOUT_VERSION 11
+#define JW_LAYOUT_VERSION 12
 typedef struct JWInstance {
     uint64_t mem_size;              /* bytes */
     uint8_t *mem_base;
@@ -200,12 +252,12 @@ _Static_assert(offsetof(JWInstance, mem_near) == 16, "the assembler code in quic
 #define JW_TICKS_COST   8           /* then takes this off the instance's poll counter; */
 #define JW_TICKS_NONE   4096        /* one that is known to be over after so many is not counted, as whatever is around it is */
 
-enum { JWTR_UNREACHABLE, JWTR_MEMORY, JWTR_DIV_ZERO, JWTR_DIV_OVER, JWTR_FLOAT, JWTR_TABLE, JWTR_CALL, JWTR_STACK, JWTR_TABLE_ACCESS, JWTR_REM_ZERO, JWTR_NULL, JWTR_COUNT };
+enum { JWTR_UNREACHABLE, JWTR_MEMORY, JWTR_DIV_ZERO, JWTR_DIV_OVER, JWTR_FLOAT, JWTR_TABLE, JWTR_CALL, JWTR_STACK, JWTR_TABLE_ACCESS, JWTR_REM_ZERO, JWTR_NULL, JWTR_ARRAY, JWTR_CAST, JWTR_COUNT };
 
 /* ---- code compiled beforehand (jit/wasmc.c writes it) ---- */
 #define JW_UNIT_MAGIC 0x314d5341574a5351ull     /* "QSJWASM1" */
-enum { JW_ARCH_X64 = 1, JW_ARCH_ARM64 = 2, JW_ARCH_GUARD = 16 };
-#define JW_ARCH_CPU (JJ_X64 ? JW_ARCH_X64 : JW_ARCH_ARM64)
+enum { JW_ARCH_X64 = 1, JW_ARCH_ARM64 = 2, JW_ARCH_GUARD = 16, JW_ARCH_GC = 32 /* the instance has the helpers for objects */ };
+#define JW_ARCH_CPU ((JJ_X64 ? JW_ARCH_X64 : JW_ARCH_ARM64) | (QJS_WASM_GC ? JW_ARCH_GC : 0))
 #define JW_ARCH (JW_ARCH_CPU | (QJS_WASM_GUARD ? JW_ARCH_GUARD : 0))     /* what code is made for */
 typedef struct JWSaved {
     uint8_t sum[32];                /* BLAKE2b-256 of the module's bytes */
@@ -245,13 +297,17 @@ int64_t jw_s64(JWRd *r);
 const uint8_t *jw_take(JWRd *r, uint32_t n);
 JWVal jw_valtype(const JWModule *m, JWRd *r);
 JWVal jw_heaptype(const JWModule *m, JWRd *r);      /* the type of references to it that may be null */
-static inline JWVal jw_ref_to(const JWModule *m, uint32_t type) { return JWT_FUNCREF | JWR_NONNULL | (m->types[type].canon + 1) << JWR_SHIFT; }
+static inline JWVal jw_ref_to(const JWModule *m, uint32_t type) { return m->types[type].kind | JWR_NONNULL | (m->types[type].canon + 1) << JWR_SHIFT; }
+
+/* Has the module a type `i`, and is it one of functions? */
+static inline int jw_is_ftype(const JWModule *m, uint32_t i) { return i < m->ntypes && m->types[i].kind == JWT_FUNCREF; }
 
 /* Is every value of type `a` one of type `b`? `super` gives the number, plus one, of what a type is a subtype of. */
 typedef uint32_t JWSuper(const void *of, uint32_t type);
 int jw_subtype(JWVal a, JWVal b, JWSuper *super, const void *of);
 int jw_sub(const JWModule *m, JWVal a, JWVal b);
 int jw_subs(const JWModule *m, uint32_t n, const JWVal *a, const JWVal *b);
+int jw_defaults(const JWType *t);           /* can all fields be 0 or null? */
 
 /* Groups of types as lists of numbers. Two groups are the same types when their lists are. */
 typedef struct JWGroups {
@@ -267,7 +323,11 @@ void jw_groups_free(JWGroups *gs);
 /* Opcodes of constant expressions; the builder has the others. */
 enum { JWO_END = 0x0b, JWO_GLOBAL_GET = 0x23, JWO_I32_CONST = 0x41, JWO_I64_CONST = 0x42, JWO_F32_CONST = 0x43, JWO_F64_CONST = 0x44, JWO_SIMD = 0xfd, JWO_V128_CONST = 12,
        JWO_I32_ADD = 0x6a, JWO_I32_SUB = 0x6b, JWO_I32_MUL = 0x6c, JWO_I64_ADD = 0x7c, JWO_I64_SUB = 0x7d, JWO_I64_MUL = 0x7e,
-       JWO_REF_NULL = 0xd0, JWO_REF_FUNC = 0xd2 };
+       JWO_REF_NULL = 0xd0, JWO_REF_FUNC = 0xd2, JWO_GC = 0xfb };
+/* and of those behind the prefix JWO_GC */
+enum { JWG_STRUCT_NEW = 0, JWG_STRUCT_DEFAULT = 1, JWG_ARRAY_NEW = 6, JWG_ARRAY_DEFAULT = 7, JWG_ARRAY_FIXED = 8, JWG_TO_ANY = 26, JWG_TO_EXTERN = 27, JWG_I31 = 28 };
+/* An i31 with the lower bits of `v`. */
+static inline uint64_t jw_i31(uint32_t v) { return JW_I31 | (uint32_t)((int32_t)(v << 1) >> 1); }
 
 /* What the operations behind the prefix 0xfd take and give, by their numbers from 0 to JV_LAST: 'u' a vector, 'b' two, 't' three; 's' a vector and
    an int for a shift; 'i' a vector, and the result is an int; '.' there is none, or it is one with an immediate operand. */

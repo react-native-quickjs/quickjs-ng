@@ -36,7 +36,7 @@
 
 _Static_assert(sizeof(JSValue) == 8, "a reference is one word in compiled code");
 
-enum { JO_MODULE, JO_INSTANCE, JO_MEMORY, JO_TABLE, JO_GLOBAL, JO_TAG, JO_EXCEPTION, JO_FUNC, JO_COMPILE_ERROR, JO_LINK_ERROR, JO_RUNTIME_ERROR, JO_COUNT };
+enum { JO_MODULE, JO_INSTANCE, JO_MEMORY, JO_TABLE, JO_GLOBAL, JO_TAG, JO_EXCEPTION, JO_FUNC, JO_OBJECT, JO_COMPILE_ERROR, JO_LINK_ERROR, JO_RUNTIME_ERROR, JO_COUNT };
 
 /* Where the code of one module is going to be kept. */
 typedef struct JWCacheJob { int dir; JSWasmCache cache; uint8_t key[32]; } JWCacheJob;
@@ -62,6 +62,11 @@ typedef struct JWStore {
     uint32_t nsigs, capsigs;
     JSValue *keep;
     uint32_t nkeep, capkeep, limkeep;
+    size_t fresh;                   /* bytes of the objects made since the stack was searched */
+    struct list_head dead;          /* objects nobody has any more, while `freeing` */
+    uint8_t freeing, has_objs;
+    struct JWWrap **wraps;          /* what JavaScript has for objects of wasm, by their address */
+    uint32_t nwraps, capwraps;
     struct list_head owners;
     uint32_t nmems, gc_mems;        /* memories there are, and at how many the collector looks for ones nobody uses */
     JSJitMem *code;
@@ -124,6 +129,8 @@ typedef struct JWOwner {
     JWTabUser *tabu;
     JWTag **tags;
     uint8_t *dropped;               /* per segment: elements, then data */
+    uint64_t *made;                 /* the values of JWModule.made, and */
+    JSValue *madeh;                 /* what they need */
 } JWOwner;
 
 typedef struct JWFuncObj { JWFunc *f; JWOwner *own; JSValue inst; } JWFuncObj;
@@ -453,6 +460,8 @@ static void jw_trap(JWInstance *in, uint32_t kind)
         [JWTR_CALL] = "null function or function signature mismatch",
         [JWTR_TABLE_ACCESS] = "table access out of bounds",
         [JWTR_NULL] = "dereferencing a null pointer",
+        [JWTR_ARRAY] = "array element access out of bounds",
+        [JWTR_CAST] = "illegal cast",
     };
     JSContext *ctx = in->own->ctx;
 
@@ -692,10 +701,17 @@ static int jw_keep(JSRuntime *rt, JSValue v)
     return 0;
 }
 
-/* Give up a reference that a table or a global had: compiled code may have read the value before. */
+/* Give up a reference that memory had: compiled code may have read the value before. What a collection of cycles frees is not kept. */
 static void jw_drop(JSRuntime *rt, JSValue v)
 {
-    if (rt->wasm->depth != 0)
+#if QJS_WASM_GC
+    /* Nothing but this gives up what refers to an object of wasm, so the last one that does it can see to that. */
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_GC_TYPE(JS_VALUE_GET_PTR(v)) == JS_GC_OBJ_TYPE_WASM && JS_REF_COUNT(JS_VALUE_GET_PTR(v)) > 1) {
+        JS_REF_COUNT(JS_VALUE_GET_PTR(v))--;
+        return;
+    }
+#endif
+    if (rt->wasm->depth != 0 && (rt->gc_phase != JS_GC_PHASE_REMOVE_CYCLES || JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT))
         (void)jw_keep(rt, v);
     else
         JS_FreeValueRT(rt, v);
@@ -716,6 +732,7 @@ static void jw_end(JSRuntime *rt)
     while (st->nkeep != 0)
         JS_FreeValueRT(rt, st->keep[--st->nkeep]);
     st->limkeep = JW_KEEP_MIN;
+    st->fresh = 0;
     if (st->capkeep > JW_KEEP_MIN) {
         js_free_rt(rt, st->keep);
         st->keep = NULL;
@@ -723,66 +740,140 @@ static void jw_end(JSRuntime *rt)
     }
 }
 
-/* A program that does not come back would keep everything it ever saw. So when the list is long, release what no word on the stack is equal to.
-   Called where all registers of compiled code are on the stack or still in the registers C saves for its caller. An instance stays: the word that
-   needs it is the address of one of its functions. */
-static __attribute__((noinline)) SS_NO_ASAN void jw_sweep(JSRuntime *rt)
+/* The words on the stack, and in the frames of interpreted functions, that can be references. `used` has 1 for each that was asked for. */
+typedef struct JWWords { uint64_t *v; uint8_t *used; uint32_t size, n; } JWWords;
+
+/* Where `v` is, or the free place for it. */
+static uint32_t jw_word(const JWWords *w, uint64_t v)
+{
+    uint32_t h = (uint32_t)(v * 0x9e3779b97f4a7c15ull >> 32) & (w->size - 1);
+
+    while (w->v[h] != 0 && w->v[h] != v)
+        h = (h + 1) & (w->size - 1);
+    return h;
+}
+
+/* Called where all registers of compiled code are on the stack or still in the registers C saves for its caller. There is room for some others.
+   0 without memory; `v` is to be freed. */
+static __attribute__((noinline)) SS_NO_ASAN int jw_seen(JSRuntime *rt, JWWords *w)
 {
     JWStore *st = rt->wasm;
-    uint32_t n = st->nkeep, size = 1024, i, h, left = 0, gone = 0, *tab;
-    uint8_t *found;
-    JSValue *old;
+    uint32_t n = 0, size = 1024;
     uintptr_t lo, at;
+    int pass;
 
-    while (size < n * 2)
-        size *= 2;
-    old = js_mallocz_rt(rt, n * sizeof(*old) + size * sizeof(*tab) + n);
-    if (old == NULL) {
-        st->limkeep = n * 2;
-        return;
-    }
-    tab = (uint32_t *)(void *)(old + n);
-    found = (uint8_t *)(tab + size);
-#define JW_HASH(v) ((uint32_t)((uint64_t)(v) * 0x9e3779b97f4a7c15ull >> 32) & (size - 1))
-    for (i = 0; i < n; i++) {
-        for (h = JW_HASH(st->keep[i]); tab[h] != 0 && st->keep[tab[h] - 1] != st->keep[i]; h = (h + 1) & (size - 1))
-            ;
-        if (tab[h] == 0) {              /* of several references to the same value one is enough */
-            tab[h] = i + 1;
-            found[i] = JS_GetClassID(st->keep[i]) == st->cls[JO_INSTANCE];
-        }
-    }
+    w->v = NULL;
+    w->n = 0;
     __builtin_unwind_init();
 #if JJ_X64
     __asm__ volatile("mov %%rsp, %0" : "=r"(lo));
 #else
     __asm__ volatile("mov %0, sp" : "=r"(lo));
 #endif
-    /* the stack, then the frames of interpreted functions */
-    for (at = lo & ~(uintptr_t)7; at != (uintptr_t)st->ftop; at += 8) {
-        JSValue v;
+    for (pass = 0; pass < 2; pass++) {
+        /* the stack, then the frames */
+        for (at = lo & ~(uintptr_t)7; at != (uintptr_t)st->ftop; at += 8) {
+            uint64_t v;
+            uint32_t h;
 
-        if (at == (uintptr_t)st->top && (at = (uintptr_t)st->frames) == (uintptr_t)st->ftop)
-            break;
-        v = *(const JSValue *)at;
-        for (h = JW_HASH(v); tab[h] != 0; h = (h + 1) & (size - 1))
-            if (st->keep[tab[h] - 1] == v) {
-                found[tab[h] - 1] = 1;
+            if (at == (uintptr_t)st->top && (at = (uintptr_t)st->frames) == (uintptr_t)st->ftop)
                 break;
+            v = *(const uint64_t *)at;
+            if (v >> 48 == JW_ANY_OBJ)
+                v &= JS_NB64_P_MASK;                /* an object of JavaScript in a reference of type `any` */
+            if (!JS_VALUE_HAS_REF_COUNT((JSValue)v) || (v & JS_NB64_P_MASK) < 4096)
+                continue;
+            if (pass == 0) {
+                n++;
+                continue;
             }
+            h = jw_word(w, v);
+            w->n += w->v[h] == 0;
+            w->v[h] = v;
+        }
+        if (pass == 0) {
+            while (size < n * 2)
+                size *= 2;
+            w->size = size;
+            w->v = js_mallocz_rt(rt, size * (sizeof(*w->v) + 1));
+            if (w->v == NULL)
+                return 0;
+            w->used = (uint8_t *)(w->v + size);
+        }
     }
-#undef JW_HASH
-    for (i = 0; i < n; i++)
-        if (found[i])
-            st->keep[left++] = st->keep[i];
-        else
-            old[gone++] = st->keep[i];
+    return 1;
+}
+
+/* A program that does not come back would keep everything it ever saw. So when the list is long, release what no word on the stack is equal to; what
+   that frees puts what it had on the list in turn. An instance stays: the word that needs it is the address of one of its functions. */
+static void jw_sweep(JSRuntime *rt)
+{
+    JWStore *st = rt->wasm;
+    uint32_t i, left = 0;
+    JWWords w;
+
+    if (!jw_seen(rt, &w)) {
+        st->limkeep = st->nkeep * 2;
+        st->fresh = 0;
+        return;
+    }
+    for (i = 0; i < st->nkeep; i++) {
+        JSValue v = st->keep[i];
+        uint32_t h = jw_word(&w, (uint64_t)v);
+
+        if (w.v[h] == 0 && JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT) {
+            void *p = JS_VALUE_GET_PTR(v);
+
+#if QJS_WASM_GC
+            if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_WASM) {
+                if (--JS_REF_COUNT(p) == 0)
+                    js_wasm_obj_zero(rt, p);
+                continue;
+            }
+#endif
+            if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && JS_GetClassID(v) == st->cls[JO_INSTANCE]) {
+                if (w.n >= w.size / 4 * 3) {
+                    st->keep[left++] = v;           /* no room to remember it */
+                    continue;
+                }
+                w.v[h] = (uint64_t)v;
+                w.n++;
+            }
+        }
+        /* of several references to the same value one is enough */
+        if (w.v[h] == 0 || w.used[h]) {
+            JS_FreeValueRT(rt, v);
+        } else {
+            w.used[h] = 1;
+            st->keep[left++] = v;
+        }
+    }
     st->nkeep = left;
     st->limkeep = left * 2 > JW_KEEP_MIN ? left * 2 : JW_KEEP_MIN;
-    while (gone != 0)
-        JS_FreeValueRT(rt, old[--gone]);
-    js_free_rt(rt, old);
+    st->fresh = 0;
+    js_free_rt(rt, w.v);
 }
+
+#if QJS_WASM_GC
+/* Before the engine frees garbage with cycles: a word on the stack may be the only thing outside of it that names an object, as reading it from
+   another one counted nothing. */
+static void js_wasm_gc_pin(JSRuntime *rt)
+{
+    JWStore *st = rt->wasm;
+    struct list_head *el;
+    JWWords w;
+
+    if (st == NULL || st->depth == 0 || !st->has_objs || !jw_seen(rt, &w))
+        return;
+    list_for_each(el, &rt->gc_obj_list) {
+        JSGCObjectHeader *p = list_entry(el, JSGCObjectHeader, link);
+
+        if ((JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_WASM || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT) && w.v[jw_word(&w, (uintptr_t)p)] != 0)
+            (void)jw_keep(rt, js_dup(JS_MKPTR(JS_TAG_OBJECT, p)));
+    }
+    js_free_rt(rt, w.v);
+}
+#endif
 
 static void jw_poll(JWInstance *in)
 {
@@ -808,21 +899,45 @@ static JWFunc *jw_exported(JSContext *ctx, JSValueConst v)
     return o != NULL ? o->f : NULL;
 }
 
-/* What has to be counted so that a reference stays good: a new reference to it. */
-static JSValue jw_hold(JWVal type, uint64_t v)
+/* What has to be counted so that a reference stays good. */
+static JSValue jw_held(JWVal type, uint64_t v)
 {
-    if (jw_top(type) == JWT_EXTERNREF || (jw_top(type) == JWT_EXNREF && v != 0))
-        return js_dup((JSValue)v);
-    if (jw_top(type) == JWT_FUNCREF && v != 0)
-        return js_dup(JS_MKPTR(JS_TAG_OBJECT, jw_home((JWFunc *)(uintptr_t)v)->own->obj));
+    switch (jw_top(type)) {
+    case JWT_EXTERNREF: return (JSValue)v;
+    case JWT_EXNREF: return v != 0 ? (JSValue)v : JS_UNDEFINED;
+    case JWT_FUNCREF: {
+        JSObject *o = v != 0 ? jw_home((JWFunc *)(uintptr_t)v)->own->obj : NULL;
+
+        return o != NULL ? JS_MKPTR(JS_TAG_OBJECT, o) : JS_UNDEFINED;
+    }
+#if QJS_WASM_GC
+    case JWT_ANYREF:
+        if (v == 0)
+            break;
+        if (v >> 48 == JW_ANY_OBJ)
+            return (JSValue)(v & JS_NB64_P_MASK);
+        return v >> 48 == JW_ANY_INT ? JS_MKVAL(JS_TAG_INT, (uint32_t)v) : (JSValue)v;
+#endif
+    }
     return JS_UNDEFINED;
 }
+/* A new reference to it. */
+static JSValue jw_hold(JWVal type, uint64_t v) { return js_dup(jw_held(type, v)); }
 
 static JSValue jw_no_vector(JSContext *ctx) { return JS_ThrowTypeError(ctx, "a value of type v128 or exnref cannot be passed to or from JavaScript"); }
 
 static uint32_t jw_super(const void *st, uint32_t i) { return ((const JWStore *)st)->sigs[i]->super; }
 static int jw_rsub(const JWStore *st, JWVal a, JWVal b) { return jw_subtype(a, b, jw_super, st); }
 static inline JWVal jw_sig_ref(uint32_t sig) { return JWT_FUNCREF | JWR_NONNULL | (sig + 1) << JWR_SHIFT; }
+
+static JWVal jw_rtype(const JWModule *m, JWVal t);
+static uint64_t jw_item(JWInstance *in, const JWElem *e, uint32_t i);
+static void jw_owner_put(JSRuntime *rt, JWOwner *own);
+#if QJS_WASM_GC
+/* The types an object of type `t` is of, by the number of their supertypes, itself last. */
+static inline uint32_t *jw_supers(const JWType *t) { return (uint32_t *)(void *)(uintptr_t)(t + 1); }
+#include "quickjs-wasm-obj.inc"
+#endif
 
 /* The value as compiled code has it. No reference is taken. */
 static int jw_from_js(JSContext *ctx, JWVal type, JSValueConst v, uint64_t *out)
@@ -873,6 +988,14 @@ static int jw_from_js(JSContext *ctx, JWVal type, JSValueConst v, uint64_t *out)
     case JWT_V128: case JWT_EXNREF:
         jw_no_vector(ctx);
         return -1;
+#if QJS_WASM_GC
+    case JWT_ANYREF:
+        *out = jw_to_any(ctx->rt, v);
+        if (jw_is_of(ctx->rt->wasm, type, *out))
+            return 0;
+        JS_ThrowTypeError(ctx, "type incompatibility when transforming from/to JS");
+        return -1;
+#endif
     default:
         if (JS_IsNull(v) ? (type & JWR_NONNULL) != 0 : jw_kind(type) == JWT_NOEXTERN) {
             JS_ThrowTypeError(ctx, "type incompatibility when transforming from/to JS");
@@ -902,6 +1025,9 @@ static JSValue jw_to_js(JSContext *ctx, JWVal type, uint64_t v)
     }
     case JWT_FUNCREF: return v == 0 ? JS_NULL : jw_func_object(ctx, (JWFunc *)(uintptr_t)v);
     case JWT_V128: case JWT_EXNREF: return jw_no_vector(ctx);
+#if QJS_WASM_GC
+    case JWT_ANYREF: return jw_from_any(ctx, v);
+#endif
     default: return js_dup((JSValue)v);
     }
 }
@@ -2103,6 +2229,7 @@ static uint64_t jw_item(JWInstance *in, const JWElem *e, uint32_t i)
     switch (it->kind) {
     case JWI_FUNC: return (uintptr_t)jw_origin(jw_func(in, it->idx));
     case JWI_GLOBAL: return jw_global_read(in, it->idx);
+    case JWI_MADE: return in->own->made[it->idx];
     default: return jw_top(e->type) == JWT_EXTERNREF ? (uint64_t)JS_NULL : 0;
     }
 }
@@ -2378,13 +2505,25 @@ static int jw_sigs(JSRuntime *rt, JWModule *m)
             m->sigs[g + i] = st->nsigs + i;
         for (i = 0; i < n; i++) {
             const JWType *t = &m->types[g + i];
-            JWType *u = malloc(sizeof(*u) + (t->np + t->nr) * sizeof(*u->v));
+            uint32_t up = t->depth < JW_SUPERS ? JW_SUPERS : t->depth + 1;
+            JWType *u = malloc(sizeof(*u) + (up + 2 * (t->np + t->nr) + 1) * sizeof(*u->v));
 
             if (u == NULL)
                 break;
             *u = *t;
-            u->v = (JWVal *)(void *)(u + 1);
+            u->v = (JWVal *)(void *)(u + 1) + up;
+            u->off = u->v + t->np + t->nr;
+            if (t->off != NULL)
+                memcpy(u->off, t->off, (t->np + 1) * sizeof(*u->off));
             u->super = t->super != 0 ? m->sigs[t->super - 1] + 1 : 0;
+            {
+                uint32_t *sup = (uint32_t *)(void *)(u + 1), s = t->super;
+
+                memset(sup, 0xff, up * sizeof(*sup));
+                sup[t->depth] = m->sigs[g + i];
+                for (k = t->depth; k-- > 0; s = m->types[s - 1].super)
+                    sup[k] = m->sigs[s - 1];
+            }
             for (k = 0; k < t->np + t->nr; k++)
                 u->v[k] = jw_rtype(m, t->v[k]);
             st->sigs[st->nsigs + i] = u;
@@ -2442,7 +2581,11 @@ static void js_wasm_instance_finalizer(JSRuntime *rt, JSValueConst val)
     for (i = 0; own->globs != NULL && i < m->nglobals; i++)
         JS_FreeValueRT(rt, own->globs[i]);
     for (i = 0; own->hold != NULL && i < m->nglobals; i++)
-        JS_FreeValueRT(rt, own->hold[i]);
+        jw_drop(rt, own->hold[i]);
+    for (i = 0; own->madeh != NULL && i < m->nmade; i++)
+        jw_drop(rt, own->madeh[i]);
+    js_free_rt(rt, own->made);
+    js_free_rt(rt, own->madeh);
     for (i = 0; own->imps != NULL && i < m->nimpf; i++)
         JS_FreeValueRT(rt, own->imps[i]);
     js_free_rt(rt, own->tabs);
@@ -2476,6 +2619,8 @@ static void js_wasm_instance_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *
         JS_MarkValue(rt, own->globs[i], mark_func);
     for (i = 0; own->hold != NULL && i < own->m->nglobals; i++)
         JS_MarkValue(rt, own->hold[i], mark_func);
+    for (i = 0; own->madeh != NULL && i < own->m->nmade; i++)
+        JS_MarkValue(rt, own->madeh[i], mark_func);
     for (i = 0; own->imps != NULL && i < own->m->nimpf; i++)
         JS_MarkValue(rt, own->imps[i], mark_func);
 }
@@ -2530,7 +2675,7 @@ static void js_wasm_table_finalizer(JSRuntime *rt, JSValueConst val)
     if (t == NULL)
         return;
     for (i = 0; i < t->n; i++)
-        JS_FreeValueRT(rt, jw_top(t->type) == JWT_EXTERNREF ? (JSValue)t->v[i] : t->hold[i]);
+        jw_drop(rt, jw_top(t->type) == JWT_EXTERNREF ? (JSValue)t->v[i] : t->hold[i]);
     t->n = 0;
     jw_table_put(rt, t);
 }
@@ -2550,7 +2695,7 @@ static void js_wasm_global_finalizer(JSRuntime *rt, JSValueConst val)
     JWGlobal *g = JS_GetOpaque(val, rt->wasm->cls[JO_GLOBAL]);
 
     if (g != NULL) {
-        JS_FreeValueRT(rt, g->hold);
+        jw_drop(rt, g->hold);
         js_free_rt(rt, g);
     }
 }
@@ -2580,7 +2725,7 @@ static void js_wasm_exception_finalizer(JSRuntime *rt, JSValueConst val)
     if (x == NULL)
         return;
     for (i = 0; i < x->tag->np; i++)
-        JS_FreeValueRT(rt, jw_exn_holds(x)[i]);
+        jw_drop(rt, jw_exn_holds(x)[i]);
     jw_tag_put(rt, x->tag);
     js_free_rt(rt, x);
 }
@@ -2631,7 +2776,10 @@ static JSValue jw_func_object(JSContext *ctx, JWFunc *f)
     f->link = JS_VALUE_GET_PTR(v);
     snprintf(buf, sizeof(buf), "%u", f->idx & JWF_IDX);
     name = JS_NewAtom(ctx, buf);
-    js_function_set_properties(ctx, v, name, (int)jw_type_of(f)->np);
+    if (name == JS_ATOM_NULL || js_function_set_properties(ctx, v, name, (int)jw_type_of(f)->np)) {
+        JS_FreeValue(ctx, v);
+        v = JS_EXCEPTION;
+    }
     JS_FreeAtom(ctx, name);
     return v;
 }
@@ -2681,12 +2829,12 @@ static JSValue jw_global_object(JSContext *ctx, JSValueConst new_target, JWVal t
     return o;
 }
 
-/* The value of a constant expression; it was checked when the module was read. `high`: the upper half of a vector. */
+/* The value of a constant expression; it was checked when the module was read. `high`: the upper half of a vector. With an exception it is 0. */
 static uint64_t jw_const(JWInstance *in, JWExpr x, uint64_t *high)
 {
     const JWModule *m = in->own->m;
-    uint64_t st[JW_MAX_EXPR], v;
-    uint32_t n = 0;
+    uint64_t some[JW_MAX_EXPR][2], (*st)[2] = some, (*more)[2] = NULL, v, h;
+    uint32_t n = 0, cap = JW_MAX_EXPR;
     JWRd r;
 
     memset(&r, 0, sizeof(r));
@@ -2696,32 +2844,103 @@ static uint64_t jw_const(JWInstance *in, JWExpr x, uint64_t *high)
     for (;;) {
         uint32_t op = jw_u8(&r);
 
+        h = 0;
         switch (op) {
         case JWO_I32_CONST: v = (uint32_t)jw_s32(&r); break;
         case JWO_I64_CONST: v = (uint64_t)jw_s64(&r); break;
         case JWO_F32_CONST: v = 0; memcpy(&v, jw_take(&r, 4), 4); break;
         case JWO_F64_CONST: memcpy(&v, jw_take(&r, 8), 8); break;
-        case JWO_SIMD: jw_u32(&r); memcpy(&v, jw_take(&r, 8), 8); memcpy(high, jw_take(&r, 8), 8); break;
+        case JWO_SIMD: jw_u32(&r); memcpy(&v, jw_take(&r, 8), 8); memcpy(&h, jw_take(&r, 8), 8); break;
         case JWO_GLOBAL_GET: {
             uint32_t g = jw_u32(&r);
 
             v = jw_global_read(in, g);
             if (m->globals[g].type == JWT_V128)
-                *high = jw_global_at(in, g)[1];
+                h = jw_global_at(in, g)[1];
             break;
         }
         case JWO_REF_NULL: v = (uint64_t)jw_s33(&r); v = (int64_t)v < 0 && jw_top(v & 0x7f) == JWT_EXTERNREF ? (uint64_t)JS_NULL : 0; break;
         case JWO_REF_FUNC: v = (uintptr_t)jw_origin(jw_func(in, jw_u32(&r))); break;
-        case JWO_I32_ADD: n -= 2; v = (uint32_t)(st[n] + st[n + 1]); break;
-        case JWO_I32_SUB: n -= 2; v = (uint32_t)(st[n] - st[n + 1]); break;
-        case JWO_I32_MUL: n -= 2; v = (uint32_t)(st[n] * st[n + 1]); break;
-        case JWO_I64_ADD: n -= 2; v = st[n] + st[n + 1]; break;
-        case JWO_I64_SUB: n -= 2; v = st[n] - st[n + 1]; break;
-        case JWO_I64_MUL: n -= 2; v = st[n] * st[n + 1]; break;
-        default: return st[0];
+        case JWO_I32_ADD: n -= 2; v = (uint32_t)(st[n][0] + st[n + 1][0]); break;
+        case JWO_I32_SUB: n -= 2; v = (uint32_t)(st[n][0] - st[n + 1][0]); break;
+        case JWO_I32_MUL: n -= 2; v = (uint32_t)(st[n][0] * st[n + 1][0]); break;
+        case JWO_I64_ADD: n -= 2; v = st[n][0] + st[n + 1][0]; break;
+        case JWO_I64_SUB: n -= 2; v = st[n][0] - st[n + 1][0]; break;
+        case JWO_I64_MUL: n -= 2; v = st[n][0] * st[n + 1][0]; break;
+#if QJS_WASM_GC
+        case JWO_GC: {
+            JSContext *ctx = in->own->ctx;
+            uint32_t sub = jw_u32(&r), i = sub <= JWG_ARRAY_FIXED ? jw_u32(&r) : 0, k = 0, c, len = 0;
+            const JWType *t = &m->types[i];
+            JWObj *o;
+
+            if (sub > JWG_ARRAY_FIXED) {
+                v = st[--n][0];
+                if (sub == JWG_I31) {
+                    v = jw_i31((uint32_t)v);
+                } else if (sub == JWG_TO_ANY) {
+                    v = jw_to_any(ctx->rt, (JSValue)v);
+                } else {
+                    JSValue e = jw_from_any(ctx, v);
+
+                    if (JS_IsException(e))
+                        goto fail;
+                    (void)jw_keep(ctx->rt, e);
+                    v = (uint64_t)e;
+                }
+                break;
+            }
+            if (sub == JWG_STRUCT_NEW)
+                k = t->np;
+            else if (sub == JWG_ARRAY_FIXED)
+                k = len = jw_u32(&r);
+            else if (sub != JWG_STRUCT_DEFAULT)
+                len = (uint32_t)st[--n][0];
+            o = jw_obj_new(ctx, m->sigs[i], len);
+            if (o == NULL)
+                goto fail;
+            if (sub == JWG_ARRAY_NEW)
+                k = len;
+            n -= sub == JWG_ARRAY_NEW ? 1 : k;
+            for (c = 0; c < k; c++) {
+                JWVal f = o->type->v[t->kind == JWT_ARRAY ? 0 : c];
+                uint8_t *p = t->kind == JWT_ARRAY ? jw_elem_at(o, c) : (uint8_t *)o + t->off[c];
+                const uint64_t *from = st[n + (sub == JWG_ARRAY_NEW ? 0 : c)];
+
+                if (jw_is_ref(f))
+                    jw_put_ref(ctx->rt, f, (uint64_t *)(void *)p, *from);
+                else
+                    memcpy(p, from, jw_size_of(f));
+            }
+            v = (uintptr_t)o;
+            break;
         }
-        st[n++] = v;
+#endif
+        default:
+            if (high != NULL)
+                *high = st[0][1];
+            v = st[0][0];
+            free(more);
+            return v;
+        }
+        if (n == cap) {
+            void *p = realloc(more, 2 * cap * sizeof(*more));
+
+            if (p == NULL) {
+                JS_ThrowOutOfMemory(in->own->ctx);
+                goto fail;
+            }
+            if (more == NULL)
+                memcpy(p, some, sizeof(some));
+            st = more = p;
+            cap *= 2;
+        }
+        st[n][0] = v;
+        st[n++][1] = h;
     }
+fail:
+    free(more);
+    return 0;
 }
 
 /* What an import may be. 0, or -1 with an exception. */
@@ -2977,7 +3196,11 @@ static int jw_make_parts(JSContext *ctx, JWInstance *in)
             for (k = 0; k < t->n; k++)
                 jw_table_set(ctx->rt, t, k, v);
         }
-    return 0;
+    for (i = 0; i < m->nmade; i++) {
+        own->made[i] = jw_const(in, m->made[i].x, NULL);
+        own->madeh[i] = jw_hold(m->made[i].type, own->made[i]);
+    }
+    return JS_HasException(ctx) ? -1 : 0;
 }
 
 static JSValue jw_export_value(JSContext *ctx, JWInstance *in, const JWExport *e)
@@ -3192,7 +3415,9 @@ static JSValue jw_instantiate(JSContext *ctx, JWModule *m, JSValueConst imports,
     own->tabu = js_mallocz(ctx, (m->ntables + 1) * sizeof(*own->tabu));
     own->tags = js_mallocz(ctx, (m->ntags + 1) * sizeof(*own->tags));
     own->dropped = js_mallocz(ctx, m->nelems + (size_t)m->ndatas + 1);
-    if (own->tabs == NULL || own->globs == NULL || own->hold == NULL || own->imps == NULL || own->tabu == NULL || own->tags == NULL ||
+    own->made = js_mallocz(ctx, (m->nmade + 1) * sizeof(*own->made));
+    own->madeh = jw_values(ctx, m->nmade);
+    if (own->made == NULL || own->madeh == NULL || own->tabs == NULL || own->globs == NULL || own->hold == NULL || own->imps == NULL || own->tabu == NULL || own->tags == NULL ||
         own->dropped == NULL)
         goto fail;
     for (i = 0; i < m->nimports; i++) {
@@ -3208,7 +3433,11 @@ static JSValue jw_instantiate(JSContext *ctx, JWModule *m, JSValueConst imports,
         if ((own->tags[i] = jw_tag_new(ctx, t->v, t->np)) == NULL)
             goto fail;
     }
-    if (jw_fill(ctx, in) || jw_make_parts(ctx, in) || jw_make_exports(ctx, in) || jw_start(ctx, in))
+    /* what constant expressions make is kept until the end, as in a call */
+    jw_begin(rt->wasm, __builtin_frame_address(0));
+    i = jw_fill(ctx, in) || jw_make_parts(ctx, in) || jw_make_exports(ctx, in) || jw_start(ctx, in);
+    jw_end(rt);
+    if (i)
         goto fail;
     goto done;
 fail:
@@ -3566,6 +3795,9 @@ static int jw_type_named(JSContext *ctx, JSValueConst v)
         { "v128", JWT_V128 },
 #endif
         { "externref", JWT_EXTERNREF }, { "anyfunc", JWT_FUNCREF },
+#if QJS_WASM_GC
+        { "anyref", JWT_ANYREF }, { "eqref", JWT_EQREF }, { "i31ref", JWT_I31REF }, { "structref", JWT_STRUCT }, { "arrayref", JWT_ARRAY },
+#endif
     };
     const char *s = JS_ToCString(ctx, v);
     int type = 0;
@@ -4107,6 +4339,11 @@ static int jw_store_new(JSRuntime *rt)
         [JO_GLOBAL] = { "WebAssembly.Global", .finalizer = js_wasm_global_finalizer, .gc_mark = js_wasm_global_mark },
         [JO_TAG] = { "WebAssembly.Tag", .finalizer = js_wasm_tag_finalizer },
         [JO_EXCEPTION] = { "WebAssembly.Exception", .finalizer = js_wasm_exception_finalizer, .gc_mark = js_wasm_exception_mark },
+#if QJS_WASM_GC
+        [JO_OBJECT] = { "Object", .finalizer = js_wasm_object_finalizer, .gc_mark = js_wasm_object_mark },
+#else
+        [JO_OBJECT] = { "Object" },
+#endif
         [JO_FUNC] = { "Function", .finalizer = js_wasm_func_finalizer, .gc_mark = js_wasm_func_mark, .call = js_wasm_func_call },
         /* no object has these: they are the places of the prototypes of the errors in each context */
         [JO_COMPILE_ERROR] = { "CompileError" },
@@ -4127,6 +4364,7 @@ static int jw_store_new(JSRuntime *rt)
     st->gc_mems = 32;
     st->cache_dir = -1;
     init_list_head(&st->owners);
+    init_list_head(&st->dead);
     rt->wasm = st;                  /* js_wasm_free takes it away, also when a class is missing */
 #if JW_TEST_ENV && JW_COMPILER
     if (getenv("QJS_WASM_CACHE") != NULL)
@@ -4166,6 +4404,7 @@ static void js_wasm_free(JSRuntime *rt)
         free(st->sigs[i]);
     free(st->sigs);
     jw_groups_free(&st->groups);
+    js_free_rt(rt, st->wraps);
     js_free_rt(rt, st->keep);
     js_free_rt(rt, st->results);
     js_free_rt(rt, st->jstag);

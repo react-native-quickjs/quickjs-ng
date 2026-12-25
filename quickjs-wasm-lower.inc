@@ -607,6 +607,37 @@ static void wasm_at(L *l, uint32_t n, int st, int base, int32_t off)
     }
 }
 
+#if QJS_WASM_GC
+/* Compare the type of a reference with another one: afterwards "equal" says that it is of it. Goes to `null` or `no` when that is known before. */
+static void wasm_isa(L *l, const JNode *x, uint32_t null, uint32_t no)
+{
+    JAsm *A = &l->A;
+    int a = gp(l, x->in[0], JR_S0);
+
+    if (!(x->aux & JW_ISA_NONNULL)) {
+        ja_cmpi(A, 1, a, 0);
+        ja_jcc(A, JCC_EQ, null);
+    }
+    if ((x->aux & JW_ISA_KIND) && x->type == JWT_I31REF) {
+        ja_opi(A, JA_SHR, 1, JR_S1, a, 48);
+        ja_cmpi(A, 0, JR_S1, (int32_t)(JW_I31 >> 48));
+        return;
+    }
+    if (!(x->aux & JW_ISA_OBJECT)) {
+        ja_opi(A, JA_SHR, 1, JR_S1, a, 48);
+        ja_cmpi(A, 0, JR_S1, 0);
+        ja_jcc(A, JCC_NE, no);
+    }
+    ja_ld(A, JSZ_64, JR_S1, a, JW_OBJ_TYPE);
+    if (x->aux & JW_ISA_KIND) {
+        ja_ld(A, JSZ_8, JR_S1, JR_S1, offsetof(JWType, kind));
+        ja_cmpi(A, 0, JR_S1, (int32_t)x->type);
+    } else {
+        ja_cmpm32(A, gp(l, x->in[1], JR_S0), JR_S1, (int32_t)(sizeof(JWType) + 4 * x->type));
+    }
+}
+#endif
+
 static void wasm_div(L *l, uint32_t n)
 {
     JNode *x = jj_at(l->g, n), *y = jj_at(l->g, x->in[1]);
@@ -851,6 +882,39 @@ static int emit_wasm(L *l, uint32_t n)
             ja_cmp(A, x->type >> 4, a, gp(l, x->in[1], JR_S1));
         ja_jcc(A, x->type & 15, to);
         break;
+#if QJS_WASM_GC
+    case J_WISA: {
+        uint32_t null = ja_label(A), no = ja_label(A), done = ja_label(A);
+
+        wasm_isa(l, x, null, no);
+        a = gdst(l, n, JR_S0);
+        ja_setcc(A, JCC_EQ, a);
+        if ((x->aux & JW_ISA_NONNULL) && ((x->aux & JW_ISA_OBJECT) || ((x->aux & JW_ISA_KIND) && x->type == JWT_I31REF))) {
+            gput(l, n, a);
+            break;
+        }
+        ja_jmp(A, done);
+        if (x->aux & JW_ISA_NULL) {
+            ja_bind(A, null);
+            ja_movi(A, a, 1);
+            ja_jmp(A, done);
+        } else {
+            ja_bind(A, null);
+        }
+        ja_bind(A, no);
+        ja_movi(A, a, 0);
+        ja_bind(A, done);
+        gput(l, n, a);
+        break;
+    }
+    case J_WCAST:
+        to = trap_label(l, JWTR_CAST);
+        ok = ja_label(A);
+        wasm_isa(l, x, x->aux & JW_ISA_NULL ? ok : to, to);
+        ja_jcc(A, JCC_NE, to);
+        ja_bind(A, ok);
+        break;
+#endif
     case J_WDIVO:
         to = trap_label(l, JWTR_DIV_OVER);
         ok = ja_label(A);

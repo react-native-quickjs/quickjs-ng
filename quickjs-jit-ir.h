@@ -475,6 +475,8 @@ enum {
     X(WLEA, R_I32, 0, 0, OF_PURE) /* (in[0] << type) + in[1] or none + aux; type 16: 64 bits */ \
     X(WBOUND, R_NONE, 0, E_KEEP, 0) /* address or none: with aux added it is not above the size of the memory */ \
     X(WTRAPIF, R_NONE, 0, E_KEEP, 0) /* trap `aux` when the comparison holds; type: JCC_*, 16 for 64 bits */ \
+    X(WISA, R_I32, 0, 0, OF_PURE) /* 1 if reference in[0] is of a type: aux: JW_ISA_*, type: the depth of the type, in[1] is its number, or its kind */ \
+    X(WCAST, R_NONE, 0, E_KEEP, 0) /* the same: trap if not */ \
     X(WDIVO, R_NONE, 0, E_KEEP, 0) /* trap when the signed division does not fit; type 1: 64 bits */ \
     X(WCHKF, R_NONE, 0, E_KEEP, 0) /* trap unless the value fits an integer; aux 1: unsigned, 2: 64 bits */ \
     X(WTRAP, R_NONE, 0, E_KEEP, OF_TERM) \
