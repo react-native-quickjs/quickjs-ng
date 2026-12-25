@@ -17949,20 +17949,27 @@ static JSValue js_hasOwnEnumProperty(JSContext *ctx, JSValueConst this_val,
 static JSValue js_bytecode_eval(JSContext *ctx, const uint8_t *bytecode,
                                 size_t len, int argc, JSValue *argv)
 {
-    JSValue obj, fun, result;
+    JSValue obj, fun, result = JS_EXCEPTION;
     int i;
 
+    for (i = 0; i < argc; i++) {
+        if (JS_IsException(argv[i]))
+            goto done;
+    }
     obj = JS_ReadObject(ctx, bytecode, len, JS_READ_OBJ_BYTECODE);
     if (JS_IsException(obj))
-        return JS_EXCEPTION;
+        goto done;
     fun = JS_EvalFunction(ctx, obj);
     if (JS_IsException(fun))
-        return JS_EXCEPTION;
+        goto done;
     assert(JS_IsFunction(ctx, fun));
     result = JS_Call(ctx, fun, JS_UNDEFINED, argc, vc(argv));
+    JS_FreeValue(ctx, fun);
+ done:
     for (i = 0; i < argc; i++)
         JS_FreeValue(ctx, argv[i]);
-    JS_FreeValue(ctx, fun);
+    if (JS_IsException(result))
+        return JS_EXCEPTION;
     if (JS_SetPrototypeInternal(ctx, result, ctx->function_proto,
                                 /*throw_flag*/true) < 0) {
         JS_FreeValue(ctx, result);
