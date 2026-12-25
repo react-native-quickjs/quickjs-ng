@@ -62859,6 +62859,7 @@ static void emit_class_init_end(JSParseState *s, ClassFieldsDef *cf)
 }
 
 static void emit_return(JSParseState *s, bool hasval);
+static void emit_return_value(JSParseState *s, bool hasval);
 
 static JSFunctionDef *js_new_function_def(JSContext *ctx,
                                           JSFunctionDef *parent,
@@ -65639,7 +65640,7 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
 
         if (is_star) {
             int label_loop, label_return, label_next;
-            int label_return1, label_yield, label_throw, label_throw1;
+            int label_return1, label_return2, label_yield, label_throw, label_throw1;
             int label_throw2;
 
             label_loop = new_label(s);
@@ -65698,12 +65699,19 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
 
             emit_op(s, OP_get_field);
             emit_atom(s, JS_ATOM_value);
-
-            emit_label(s, label_return1);
+            if (is_async) {
+                /* only a value that no return() of the iterator has seen is waited for once more */
+                label_return2 = emit_goto(s, OP_goto, -1);
+                emit_label(s, label_return1);
+                emit_op(s, OP_await);
+                emit_label(s, label_return2);
+            } else {
+                emit_label(s, label_return1);
+            }
             emit_op(s, OP_nip);
             emit_op(s, OP_nip);
             emit_op(s, OP_nip);
-            emit_return(s, true);
+            emit_return_value(s, true);
 
             /* throw handling */
             emit_label(s, label_throw);
@@ -66040,8 +66048,6 @@ static __exception int emit_break(JSParseState *s, JSAtom name, int is_cont)
 /* execute the finally blocks before return */
 static void emit_return(JSParseState *s, bool hasval)
 {
-    BlockEnv *top;
-
     if (s->cur_func->func_kind != JS_FUNC_NORMAL) {
         if (!hasval) {
             /* no value: direct return in case of async generator */
@@ -66053,6 +66059,13 @@ static void emit_return(JSParseState *s, bool hasval)
             emit_op(s, OP_await);
         }
     }
+    emit_return_value(s, hasval);
+}
+
+/* the return itself: an async generator does not wait for the value */
+static void emit_return_value(JSParseState *s, bool hasval)
+{
+    BlockEnv *top;
 
     top = s->cur_func->top_break;
     while (top != NULL) {
