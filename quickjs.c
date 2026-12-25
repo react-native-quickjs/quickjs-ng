@@ -57461,7 +57461,8 @@ typedef struct JSFunctionDef {
     JSBlockFunc *block_funcs;
 
     DynBuf byte_code;
-    int last_opcode_pos; /* -1 if no last opcode */
+    int last_opcode_pos; /* negative if no last opcode: -1, or LAST_OPCODE_PRIVATE_CHAIN */
+#define LAST_OPCODE_PRIVATE_CHAIN (-2) /* after an optional chain that ends in a private name */
     int source_loc_pos; /* the OP_source_loc whose position the next instruction has, or -1 if it is not known (emit_source_loc_at) */
     int ic_count; /* number of IC sites assigned in resolve_labels */
 
@@ -64721,6 +64722,8 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
 
         if (s->token.val == TOK_QUESTION_MARK_DOT) {
             /* optional chaining */
+            if (!accept_lparen)
+                return js_parse_error(s, "an optional chain cannot be the operand of new");
             if (next_token(s))
                 return -1;
             has_optional_chain = true;
@@ -65086,6 +65089,9 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             else
                 opcode = OP_get_array_el_opt_chain;
             fd->byte_code.buf[fd->last_opcode_pos] = opcode;
+        } else if (opcode == OP_scope_get_private_field) {
+            /* not an lvalue, and js_parse_delete refuses it */
+            fd->last_opcode_pos = LAST_OPCODE_PRIVATE_CHAIN;
         } else {
             fd->last_opcode_pos = -1;
         }
@@ -65103,6 +65109,8 @@ static __exception int js_parse_delete(JSParseState *s)
         return -1;
     if (js_parse_unary(s, PF_POW_FORBIDDEN))
         return -1;
+    if (fd->last_opcode_pos == LAST_OPCODE_PRIVATE_CHAIN)
+        return js_parse_error(s, "cannot delete a private class field");
     switch(opcode = get_prev_opcode(fd)) {
     case OP_get_field:
     case OP_get_field_opt_chain:
@@ -66308,7 +66316,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
     JSContext *ctx = s->ctx;
     JSFunctionDef *fd = s->cur_func;
     JSAtom var_name;
-    bool has_initializer, is_for_of, has_destructuring;
+    bool has_initializer, is_for_of, has_destructuring, starts_with_let;
     int tok, tok1, opcode, scope, block_scope_level;
     int label_next, label_expr, label_cont, label_body, label_break;
     int pos_next, pos_expr;
@@ -66317,6 +66325,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
     has_initializer = false;
     has_destructuring = false;
     is_for_of = false;
+    starts_with_let = false;
     block_scope_level = fd->scope_level;
     label_cont = new_label(s);
     label_body = new_label(s);
@@ -66437,6 +66446,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
                 return -1;
         } else {
             int lvalue_label;
+            starts_with_let = token_is_pseudo_keyword(s, JS_ATOM_let);
             if (js_parse_left_hand_side_expr(s))
                 return -1;
             if (get_lvalue(s, &opcode, &scope, &var_name, &lvalue_label,
@@ -66472,6 +66482,8 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
 
     if (token_is_pseudo_keyword(s, JS_ATOM_of)) {
         is_for_of = true;
+        if (starts_with_let)
+            return js_parse_error(s, "'for of' expression cannot start with 'let'");
         if (has_initializer)
             goto initializer_error;
     } else if (s->token.val == TOK_IN) {
@@ -103702,6 +103714,10 @@ static __exception int js_parse_function_decl2(JSParseState *s,
             int idx, has_initializer;
 
             if (s->token.val == TOK_ELLIPSIS) {
+                if (func_type == JS_PARSE_FUNC_SETTER) {
+                    js_parse_error(s, "a setter cannot have a rest parameter");
+                    goto fail;
+                }
                 fd->has_simple_parameter_list = false;
                 rest = true;
                 if (next_token(s))
