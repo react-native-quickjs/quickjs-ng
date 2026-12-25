@@ -2896,6 +2896,127 @@ static void function_constants_oom(void)
     }
 }
 
+static int block_count, block_fails; // the block of the system that is refused, counted from 1
+
+static bool refuse_block(void)
+{
+    return ++block_count == block_fails;
+}
+
+static void *one_block_calloc(void *opaque, size_t count, size_t size)
+{
+    return refuse_block() ? NULL : calloc(count, size);
+}
+
+static void *one_block_malloc(void *opaque, size_t size)
+{
+    return refuse_block() ? NULL : malloc(size);
+}
+
+static void *one_block_realloc(void *opaque, void *ptr, size_t size)
+{
+    return ptr && refuse_block() ? NULL : realloc(ptr, size);
+}
+
+/* One block after the other is refused while a source with a direct eval is compiled and run: the table of the inline caches at a first call, the
+   captured variables of an eval, code that grows. The run ends with the result or an error, and the engine can be used after it. */
+static void eval_one_block_oom(void)
+{
+    static const JSMallocFunctions mf = { one_block_calloc, one_block_malloc, countdown_free, one_block_realloc, NULL };
+    char *source = malloc(1 << 16), *p = source;
+    int mode;
+
+    p += sprintf(p, "(function () {");
+    for (int i = 0; i < 150; i++)
+        p += sprintf(p, " let v%d = %d;", i, i);
+    p += sprintf(p, " function f(o) { with (o) { return eval('(function () { let s = 0;");
+    for (int i = 0; i < 150; i++)
+        p += sprintf(p, " s += v%d;", i);
+    p += sprintf(p, " return s; })()'); } } let o = { a: 1 }, n = 0;");
+    for (int i = 0; i < 100; i++)
+        p += sprintf(p, " n += o.a; o.p%d = n;", i);
+    p += sprintf(p, " return f(o) + n; })()");
+    for (mode = 0; mode < 2; mode++) {
+        int complete = 0, failed = 0;
+
+        for (block_fails = 1;; block_fails++) {
+            JSRuntime *rt;
+            JSContext *ctx;
+            JSValue ret;
+            bool done;
+            int32_t v = 0;
+
+            block_count = INT_MIN / 2; // none is refused here
+            rt = JS_NewRuntime2(&mf, NULL);
+            JS_SetCompileMode(rt, mode ? JS_COMPILE_OPTIMIZE : JS_COMPILE_FAST);
+            ctx = JS_NewContext(rt);
+            JS_AddIntrinsicEval(ctx);
+            block_count = 0;
+            ret = JS_Eval(ctx, source, strlen(source), "<input>", JS_EVAL_TYPE_GLOBAL);
+            done = block_count < block_fails;
+            block_count = INT_MIN / 2;
+            if (JS_IsException(ret)) {
+                assert(!done);
+                failed++;
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            } else {
+                complete++;
+                assert(!JS_ToInt32(ctx, &v, ret) && v == 150 * 149 / 2 + 100);
+            }
+            JS_FreeValue(ctx, ret);
+            ret = eval(ctx, "[1, 2].map((x) => x + 1).join()");
+            assert(JS_IsString(ret));
+            JS_FreeValue(ctx, ret);
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+            if (done)
+                break;
+        }
+        assert(complete > 0 && failed > 0);
+    }
+    free(source);
+}
+
+/* The same with a memory limit that rises in small steps, which refuses the small blocks too: while a loop is parsed, whose parts are moved and
+   whose first label there may be no memory for, and while an eval finds the variables around it. */
+static void eval_small_block_oom(void)
+{
+    static const char loop[] = "(function () { for (const i of [3]) return i; })()",
+        names[] = "(function () { let a = 1, b = 2; return () => eval('(function () { return a + b; })()'); })()";
+    int part;
+
+    for (part = 0; part < 4; part++) {
+        bool optimize = part & 1, only_call = part & 2;
+        int complete = 0, failed = 0;
+
+        for (size_t headroom = 0; headroom < 1024 * 1024 && complete < 4; headroom += 24) {
+            JSRuntime *rt = JS_NewRuntime();
+            JS_SetCompileMode(rt, optimize ? JS_COMPILE_OPTIMIZE : JS_COMPILE_FAST);
+            JSContext *ctx = JS_NewContext(rt);
+            JSMemoryUsage stats;
+            JSValue func = only_call ? eval(ctx, names) : JS_UNDEFINED, ret;
+            int32_t v = 0;
+
+            JS_ComputeMemoryUsage(rt, &stats);
+            JS_SetMemoryLimit(rt, (size_t)stats.malloc_size + headroom);
+            ret = only_call ? JS_Call(ctx, func, JS_UNDEFINED, 0, NULL) : eval(ctx, loop);
+            JS_SetMemoryLimit(rt, 0);
+            if (JS_IsException(ret)) {
+                failed++;
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            } else {
+                complete++;
+                assert(!JS_ToInt32(ctx, &v, ret) && v == 3);
+            }
+            JS_FreeValue(ctx, ret);
+            JS_FreeValue(ctx, func);
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+        }
+        assert(complete == 4 && failed > 0);
+    }
+}
+
 static void module_from_bytecode(void)
 {
     static const char code[] =
@@ -3251,6 +3372,8 @@ int main(void)
     lazy_function_bodies();
     lazy_functions_oom();
     function_constants_oom();
+    eval_one_block_oom();
+    eval_small_block_oom();
     large_functions_from_bytecode();
     compiled_program_atoms();
     compiled_program_memory();
