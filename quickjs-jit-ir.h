@@ -30,7 +30,7 @@
 /* an offset of a slot fits a load of arm64, whose scratch register may be what is stored */
 #define JJ_MAX_SLOTS        3500
 #define JJ_MAX_CODE         (512 * 1024)
-#define JJ_ARENA_CAP        (4u << 20)
+#define JJ_ARENA_CAP        (8u << 20)          /* only what a compile uses is ever there; a function of 35 KB with others built in takes 5 MB */
 #define JJ_OPT_MAX_LEN      65000   /* bytes of register bytecode the optimizer accepts: an instruction number has 16 bits */
 #define JJ_BASE_MAX_LEN     65536
 #define JJ_INL_ALWAYS       40
