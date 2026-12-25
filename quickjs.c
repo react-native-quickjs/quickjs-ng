@@ -31496,16 +31496,18 @@ static JSValue js_closure_impl(JSContext *ctx, JSValue bfunc,
         proto = JS_NewObjectProto(ctx, ctx->class_proto[proto_class_id]);
         if (JS_IsException(proto))
             goto fail;
-        JS_DefinePropertyValue(ctx, func_obj, JS_ATOM_prototype, proto,
-                               JS_PROP_WRITABLE);
+        if (JS_DefinePropertyValue(ctx, func_obj, JS_ATOM_prototype, proto,
+                                   JS_PROP_WRITABLE) < 0)
+            goto fail;
     } else if (b->has_prototype) {
         /* add the 'prototype' property: delay instantiation to avoid
            creating cycles for every javascript function. The prototype
            object is created on the fly when first accessed */
         JS_SetConstructorBit(ctx, func_obj, true);
-        JS_DefineAutoInitProperty(ctx, func_obj, JS_ATOM_prototype,
-                                  JS_AUTOINIT_ID_PROTOTYPE, NULL,
-                                  JS_PROP_WRITABLE);
+        if (JS_DefineAutoInitProperty(ctx, func_obj, JS_ATOM_prototype,
+                                      JS_AUTOINIT_ID_PROTOTYPE, NULL,
+                                      JS_PROP_WRITABLE) < 0)
+            goto fail;
     }
     if (ctx->closure_shape[tpl_idx] == NULL) {
         JSShape *sh1 = JS_VALUE_GET_OBJ(func_obj)->shape;
@@ -31592,9 +31594,10 @@ static int js_op_define_class(JSContext *ctx, JSValue *sp,
     js_method_set_home_object(ctx, ctor, proto);
     JS_SetConstructorBit(ctx, ctor, true);
 
-    JS_DefinePropertyValue(ctx, ctor, JS_ATOM_length,
-                           js_int32(b->defined_arg_count),
-                           JS_PROP_CONFIGURABLE);
+    if (JS_DefinePropertyValue(ctx, ctor, JS_ATOM_length,
+                               js_int32(b->defined_arg_count),
+                               JS_PROP_CONFIGURABLE) < 0)
+        goto fail;
 
     if (is_computed_name) {
         if (JS_DefineObjectNameComputed(ctx, ctor, sp[-3],
@@ -104027,6 +104030,8 @@ static JSValue JS_EvalFunctionInternal(JSContext *ctx, JSValue fun_obj,
     }
     if (tag == JS_TAG_FUNCTION_BYTECODE) {
         fun_obj = js_closure(ctx, fun_obj, var_refs, sf);
+        if (JS_IsException(fun_obj))
+            return JS_EXCEPTION;
         ret_val = JS_CallFree(ctx, fun_obj, this_obj, 0, NULL);
     } else if (tag == JS_TAG_MODULE) {
         JSModuleDef *m;
