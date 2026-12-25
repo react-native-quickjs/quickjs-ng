@@ -4329,6 +4329,7 @@ static const JSCFunctionListEntry js_wasm_exception_proto[] = {
 };
 
 /* The runtime's part, made with its first context. */
+/* Make the store and register its classes, or those that are missing because memory ran out the last time. */
 static int jw_store_new(JSRuntime *rt)
 {
     static const JSClassDef defs[JO_COUNT] = {
@@ -4350,9 +4351,12 @@ static int jw_store_new(JSRuntime *rt)
         [JO_LINK_ERROR] = { "LinkError" },
         [JO_RUNTIME_ERROR] = { "RuntimeError" },
     };
-    JWStore *st = js_mallocz_rt(rt, sizeof(*st));
+    JWStore *st = rt->wasm;
     int i;
 
+    if (st != NULL)
+        goto classes;
+    st = js_mallocz_rt(rt, sizeof(*st));
     if (st == NULL)
         return -1;
     st->results = js_mallocz_rt(rt, 2 * JW_MAX_RESULTS * sizeof(*st->results));
@@ -4370,9 +4374,10 @@ static int jw_store_new(JSRuntime *rt)
     if (getenv("QJS_WASM_CACHE") != NULL)
         JS_SetWasmCacheDir(rt, getenv("QJS_WASM_CACHE"));
 #endif
+classes:
     for (i = 0; i < JO_COUNT; i++) {
         JS_NewClassID(rt, &st->cls[i]);
-        if (JS_NewClass(rt, st->cls[i], &defs[i]) < 0)
+        if (!JS_IsRegisteredClass(rt, st->cls[i]) && JS_NewClass(rt, st->cls[i], &defs[i]) < 0)
             return -1;
     }
     return 0;
@@ -4446,7 +4451,7 @@ int JS_AddIntrinsicWebAssembly(JSContext *ctx)
     JSValue ns, v;
     int i;
 
-    if (rt->wasm == NULL ? jw_store_new(rt) : !JS_IsRegisteredClass(rt, rt->wasm->cls[JO_COUNT - 1]))
+    if ((rt->wasm == NULL || !JS_IsRegisteredClass(rt, rt->wasm->cls[JO_COUNT - 1])) && jw_store_new(rt))
         return -1;
     ns = JS_NewObject(ctx);
     if (JS_IsException(ns))
