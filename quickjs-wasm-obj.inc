@@ -5,6 +5,8 @@
  * object, as a captured variable has too, so what counts, releases and marks values does the same for it. It never gets to JavaScript: that sees
  * an object of class JO_OBJECT, which has a reference to it.
  *
+ * One of a type without references cannot be part of a cycle: it is on the list of things the collector does not look at.
+ *
  * A new one belongs to the list of kept values, as a reference does that comes from outside. jw_sweep releases it when nothing on the stack names it.
  */
 typedef struct JWObj {
@@ -130,7 +132,7 @@ static void js_wasm_obj_zero(JSRuntime *rt, JSGCObjectHeader *h)
 {
     JWStore *st = rt->wasm;
 
-    if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES)
+    if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && !JS_GC_NOTRACE(h))
         return;                     /* it is garbage already */
     list_del(&h->link);
     list_add_tail(&h->link, &st->dead);
@@ -171,7 +173,14 @@ static JWObj *jw_obj_new(JSContext *ctx, uint32_t type, uint32_t n)
     if (!t->simple)
         JW_EACH_REF(o, f, p, if (jw_top(f) == JWT_EXTERNREF) *p = (uint64_t)JS_NULL);
     JS_REF_COUNT(o) = 1;
-    add_gc_object(rt, &o->header, JS_GC_OBJ_TYPE_WASM);
+    if (t->refs) {
+        add_gc_object(rt, &o->header, JS_GC_OBJ_TYPE_WASM);
+    } else {
+        JS_GC_MARK(o) = 0;
+        JS_GC_TYPE(o) = JS_GC_OBJ_TYPE_WASM;
+        JS_GC_NOTRACE(o) = 1;
+        list_add_tail(&o->header.link, &rt->gc_notrace_list);
+    }
     st->has_objs = 1;
     (void)jw_keep(rt, JS_MKPTR(JS_TAG_OBJECT, o));
     return o;

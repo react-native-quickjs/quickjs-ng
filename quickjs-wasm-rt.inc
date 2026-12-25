@@ -701,7 +701,8 @@ static int jw_keep(JSRuntime *rt, JSValue v)
     return 0;
 }
 
-/* Give up a reference that memory had: compiled code may have read the value before. What a collection of cycles frees is not kept. */
+/* Give up a reference that memory had: compiled code may have read the value before. What a collection of cycles frees is not kept, as it has looked
+   at the stack for that; objects it does not look at are. */
 static void jw_drop(JSRuntime *rt, JSValue v)
 {
 #if QJS_WASM_GC
@@ -711,7 +712,8 @@ static void jw_drop(JSRuntime *rt, JSValue v)
         return;
     }
 #endif
-    if (rt->wasm->depth != 0 && (rt->gc_phase != JS_GC_PHASE_REMOVE_CYCLES || JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT))
+    if (rt->wasm->depth != 0 && (rt->gc_phase != JS_GC_PHASE_REMOVE_CYCLES || JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT ||
+                                 (JS_GC_TYPE(JS_VALUE_GET_PTR(v)) == JS_GC_OBJ_TYPE_WASM && JS_GC_NOTRACE(JS_VALUE_GET_PTR(v)))))
         (void)jw_keep(rt, v);
     else
         JS_FreeValueRT(rt, v);
