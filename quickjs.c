@@ -640,6 +640,9 @@ typedef struct JSArena {
     uint16_t n_used_blocks;
     uint16_t n_blocks;
     uint16_t first_free_block;    /* JS_ARENA_FREE_NIL if none */
+#if UINTPTR_MAX > UINT32_MAX
+    uint8_t pad[24];              /* the blocks begin with a line of the cache in an arena of a region, so one of 64 bytes never lies in two */
+#endif
     _Alignas(JS_ARENA_ALIGN) uint8_t blocks[];
 } JSArena;
 
@@ -5787,6 +5790,14 @@ static inline void js_end_job(JSRuntime *rt)
 
 /* return < 0 if exception, 0 if no job pending, 1 if a job was
    executed successfully. the context of the job is stored in '*pctx' */
+/* The promise `v` is, or NULL. */
+static inline JSObject *js_promise_of(JSValueConst v)
+{
+    JSObject *p = JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(v) : NULL;
+
+    return p != NULL && p->class_id == JS_CLASS_PROMISE ? p : NULL;
+}
+
 static JSValue js_promise_reaction_run(JSContext *ctx, JSJobEntry *e);
 static JSValue js_promise_follow(JSContext *ctx, JSJobEntry *e, bool *pkept);
 
@@ -5824,6 +5835,14 @@ static inline void js_jobs_ahead(JSRuntime *rt)
             js_prefetch_value(e->argv[0]);
             js_prefetch_value(e->argv[2]);
         }
+    }
+    if (n > 2) {
+        /* what waits for the promise will be queued by the job */
+        JSObject *p;
+
+        e = rt->job_ahead[(rt->job_at + 2) & 7];
+        if (e->argc > 2 && (p = js_promise_of(e->argv[0])) != NULL && p->u.promise.state == JS_PROMISE_PENDING && p->u.promise.u.reactions != NULL)
+            __builtin_prefetch(p->u.promise.u.reactions, 1, 3);
     }
     if (n > 1) {
         e = rt->job_ahead[(rt->job_at + 1) & 7];
@@ -125435,14 +125454,6 @@ static const JSCFunctionListEntry js_async_disposable_stack_proto_funcs[] = {
 };
 
 /* Promise */
-
-/* The promise `v` is, or NULL. */
-static inline JSObject *js_promise_of(JSValueConst v)
-{
-    JSObject *p = JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(v) : NULL;
-
-    return p != NULL && p->class_id == JS_CLASS_PROMISE ? p : NULL;
-}
 
 typedef struct JSPromiseFunctionDataResolved {
     int ref_count;
