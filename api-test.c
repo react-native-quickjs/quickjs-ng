@@ -3108,6 +3108,26 @@ static void lazy_builtin_oom(void)
     }
 }
 
+/* The names of the keys that JSON.parse read are gone with the objects, also those that its shape cache held. */
+static void json_parse_names(void)
+{
+    static const char code[] =
+        "for (let i = 0; i < 300; i++) { const t = `[{\"first${i}\":1,\"second${i}\":{\"inner${i}\":2}},{\"first${i}\":3}]`; JSON.parse(t); JSON.parse(t, (k, v) => v); }";
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSMemoryUsage before, after;
+
+    JS_FreeValue(ctx, eval(ctx, "for (let i = 0; i < 3; i++) JSON.parse('[{\"a\":1}]', (k, v) => v);"));
+    JS_RunGC(rt);
+    JS_ComputeMemoryUsage(rt, &before);
+    JS_FreeValue(ctx, eval(ctx, code));
+    JS_RunGC(rt);
+    JS_ComputeMemoryUsage(rt, &after);
+    assert(after.atom_count < before.atom_count + 50);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 static void module_from_bytecode(void)
 {
     static const char code[] =
@@ -3465,6 +3485,7 @@ int main(void)
     function_constants_oom();
     eval_one_block_oom();
     eval_small_block_oom();
+    json_parse_names();
     lazy_builtin_oom();
     large_functions_from_bytecode();
     compiled_program_atoms();

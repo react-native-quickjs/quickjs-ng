@@ -124734,6 +124734,8 @@ static void json_shape_cache_free(JSContext *ctx, JSParseState *s)
                 js_free_shape(ctx->rt, c->shapes[k]);
             js_free(ctx, c->shapes);
         }
+        for (k = 0; k < c->n; k++)
+            JS_FreeAtom(ctx, c->atoms[k]);
         js_free(ctx, c->atoms);
         js_free(ctx, c->plain);
         js_free(ctx, c->k16);
@@ -124752,7 +124754,7 @@ static JSONShapeCache *json_shape_cache_at(JSContext *ctx, JSParseState *s, int 
         JSONShapeCache *na;
         if (newcap <= depth)
             newcap = depth + 1;
-        na = js_realloc(ctx, s->json_shapes, sizeof(*na) * newcap);
+        na = js_realloc_rt(ctx->rt, s->json_shapes, sizeof(*na) * newcap); /* the parse goes on without the cache */
         if (!na)
             return NULL;
         s->json_shapes = na;
@@ -124779,23 +124781,23 @@ static int json_shape_cache_reserve(JSContext *ctx, JSONShapeCache *c, int n)
     newcap = c->cap ? c->cap * 2 : 8;
     if (newcap < n)
         newcap = n;
-    na = js_realloc(ctx, c->atoms, sizeof(JSAtom) * newcap);
+    na = js_realloc_rt(ctx->rt, c->atoms, sizeof(JSAtom) * newcap);
     if (!na)
         return -1;
     c->atoms = na;
     {
-        uint8_t *np = js_realloc(ctx, c->plain, newcap);
+        uint8_t *np = js_realloc_rt(ctx->rt, c->plain, newcap);
         if (!np)
             return -1;
         c->plain = np;
     }
     {
-        uint8_t (*nk)[16] = js_realloc(ctx, c->k16, sizeof(*nk) * newcap);
+        uint8_t (*nk)[16] = js_realloc_rt(ctx->rt, c->k16, sizeof(*nk) * newcap);
         if (!nk)
             return -1;
         c->k16 = nk;
     }
-    ns = js_realloc(ctx, c->shapes, sizeof(JSShape *) * (newcap + 1));
+    ns = js_realloc_rt(ctx->rt, c->shapes, sizeof(JSShape *) * (newcap + 1));
     if (!ns)
         return -1;
     c->shapes = ns;
@@ -124909,7 +124911,7 @@ static int json_obj_add(JSContext *ctx, JSParseState *s, int depth, JSValue val,
         ret = JS_DefinePropertyValue(ctx, val, prop_name,
                                      prop_val, JS_PROP_C_W_E);
         /* the chain is extended only where it ends (an earlier reservation failure, or an object that did not start on it, leaves it as it is) */
-        if (ret >= 0 && jsc && jsc->n == k) {
+        if (ret >= 0 && jsc && jsc->shapes && jsc->n == k) {
             if (json_shape_cache_reserve(ctx, jsc, k + 1) == 0) {
                 jsc->atoms[k] = JS_DupAtom(ctx, prop_name);
                 jsc->plain[k] = json_atom_plain(ctx, prop_name);
