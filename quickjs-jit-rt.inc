@@ -658,6 +658,33 @@ static inline uint32_t jit_young_class(JSContext *ctx, JSFunctionBytecode *c, JS
     return room <= 4 ? 13 : room <= 8 ? 14 : 15;
 }
 
+/* Write the function object of `c` into a cell of the nursery, whose first word is `head`. */
+static inline __attribute__((always_inline)) JSObject *jit_fill_function(JSContext *ctx, JSFunctionBytecode *c, JSShape *sh, uint8_t *cell, uint64_t head, uint32_t si)
+{
+    JSObject *p = (JSObject *)(cell + 8);
+
+    *(uint64_t *)cell = head;
+    *(uint32_t *)p = si;
+    memset((uint8_t *)p + offsetof(JSObject, class_id) - 2, 0, 8);
+    p->extensible = true;
+    p->is_constructor = c->has_prototype;
+    p->prop_inline_cap = sh->prop_size;
+    p->class_id = JS_CLASS_BYTECODE_FUNCTION;
+    p->values_inline = c->closure_var_count != 0;
+    p->arr_kind = 0x80;
+    *(uint16_t *)((uint8_t *)p + 22) = (uint16_t)(qjs_y_ep48 >> 48);
+    p->shape = sh;
+    p->prop = (JSProperty *)(p + 1);
+    p->prop[0].u.value = js_int32(c->defined_arg_count);
+    p->prop[1].u.value = JS_MKPTR(JS_TAG_STRING, ctx->rt->atom_array[c->func_name == JS_ATOM_NULL ? JS_ATOM_empty_string : c->func_name]);
+    if (c->has_prototype)
+        p->prop[2].u.init = (uintptr_t)ctx;     /* JS_AUTOINIT_ID_PROTOTYPE */
+    p->u.func.function_bytecode = c;
+    p->u.func.home_object = NULL;
+    p->u.func.var_refs = c->closure_var_count != 0 ? (JSVarRef **)(p->prop + p->prop_inline_cap) : NULL;
+    return p;
+}
+
 /* A function object in the nursery, whose variables the caller fills in. It counts nothing it names: its bytecode belongs to the maker's, its cells to
    the maker or to the list of cells, and what those let go is freed by a collection at the earliest, which begins with the nursery. The first
    two of a function are ordinary objects, since compiled code may know the only one there is. NULL: make an ordinary one. */
@@ -667,7 +694,6 @@ static inline JSObject *jit_young_function(JSContext *ctx, JSFunctionBytecode *c
     uint32_t cls = jit_young_class(ctx, c, sh), si;
     YCls *yk = &qjs_ycls[cls];
     YSite *ys;
-    JSObject *p;
     uint8_t *cell;
 
     if (cls == 0)
@@ -688,27 +714,46 @@ static inline JSObject *jit_young_function(JSContext *ctx, JSFunctionBytecode *c
     cell = yk->bump;
     yk->bump = cell + yk->stride;
     assert(yk->stride >= 8 + sizeof(JSObject) + ((size_t)sh->prop_size + c->closure_var_count) * 8);
-    *(uint64_t *)cell = yk->hdrw;
-    p = (JSObject *)(cell + 8);
-    *(uint32_t *)p = si;
-    memset((uint8_t *)p + offsetof(JSObject, class_id) - 2, 0, 8);
-    p->extensible = true;
-    p->is_constructor = c->has_prototype;
-    p->prop_inline_cap = sh->prop_size;
-    p->class_id = JS_CLASS_BYTECODE_FUNCTION;
-    p->values_inline = c->closure_var_count != 0;
-    p->arr_kind = 0x80;
-    *(uint16_t *)((uint8_t *)p + 22) = (uint16_t)(qjs_y_ep48 >> 48);
-    p->shape = sh;
-    p->prop = (JSProperty *)(p + 1);
-    p->prop[0].u.value = js_int32(c->defined_arg_count);
-    p->prop[1].u.value = JS_MKPTR(JS_TAG_STRING, ctx->rt->atom_array[c->func_name == JS_ATOM_NULL ? JS_ATOM_empty_string : c->func_name]);
-    if (c->has_prototype)
-        p->prop[2].u.init = (uintptr_t)ctx;     /* JS_AUTOINIT_ID_PROTOTYPE */
-    p->u.func.function_bytecode = c;
-    p->u.func.home_object = NULL;
-    p->u.func.var_refs = c->closure_var_count != 0 ? (JSVarRef **)(p->prop + p->prop_inline_cap) : NULL;
-    return p;
+    return jit_fill_function(ctx, c, sh, cell, yk->hdrw, si);
+}
+
+/* The frequent case of jit_make_closure: a function that was made in the nursery before, whose class still has room. `cells` are the `n` variables of
+   the maker it captures, one each. Nothing here can fail or start a collection. The object is a register's, which owns nothing. NULL: not such a case. */
+static inline __attribute__((always_inline)) JSObject *jit_quick_closure(JSContext *ctx, const JSObject *m, JSFunctionBytecode *c, const JSValue *cells, uint32_t n)
+{
+    uint32_t si = c->y_site, nref = (uint32_t)c->closure_var_count, room, i, k = 0;
+    JSContext *realm = m->u.func.function_bytecode->realm;
+    JSShape *sh = realm->closure_shape[JS_FUNC_NORMAL * 2 + c->has_prototype];
+    const JSClosureVar *v = c->closure_var;
+    JSVarRef **from = m->u.func.var_refs, **to;
+    YCls *yk;
+    uint8_t *cell;
+
+    /* it has a number once jit_young_class said yes, for reasons that stay, apart from these */
+    if (unlikely(si == 0 || qjs_ysite[si].pre || sh->prop_size > JS_OBJ_INLINE_PROPS || !JS_RELAXED_LOAD(y_interp_on) || !y_mine(ctx) ||
+                 sh->proto != object_or_null(realm->class_proto[JS_CLASS_BYTECODE_FUNCTION]) || ctx->rt->class_array[JS_CLASS_BYTECODE_FUNCTION].exotic))
+        return NULL;
+    room = (uint32_t)sh->prop_size + nref;
+    if (unlikely(room > 12))
+        return NULL;
+    yk = &qjs_ycls[room <= 4 ? 13 : room <= 8 ? 14 : 15];
+    cell = yk->bump;
+    if (unlikely((uintptr_t)cell + yk->stride > (uintptr_t)yk->end))
+        return NULL;
+    to = (JSVarRef **)((JSObject *)(cell + 8) + 1) + sh->prop_size;
+    for (i = 0; i < nref; i++, v++) {
+        if (v->closure_type != JS_CLOSURE_LOCAL && v->closure_type != JS_CLOSURE_ARG)
+            to[i] = from[v->var_idx];
+        else if (likely(k < n))
+            to[i] = (JSVarRef *)JS_VALUE_GET_PTR(cells[k++]);
+        else
+            return NULL;                        /* it names one of them twice; nothing was taken yet */
+    }
+    if (unlikely(k != n))
+        return NULL;
+    qjs_ysite[si].made++;
+    yk->bump = cell + yk->stride;
+    return jit_fill_function(realm, c, sh, cell, yk->hdrw - ((uint64_t)1 << 32), si);
 }
 
 /* Make the function `c` of `maker`, whose variables that `c` captures are in `cells`. Owned, or an exception. */

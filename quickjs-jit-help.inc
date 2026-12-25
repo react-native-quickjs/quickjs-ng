@@ -2791,7 +2791,7 @@ static JSValue jh_new_cell(JSContext *ctx, JSValue v)
     return c != NULL ? JS_MKPTR(JS_TAG_OBJECT, c) : JS_EXCEPTION;
 }
 
-static JSValue jh_closure(JSContext *ctx, JSValue maker, JSFunctionBytecode *c, JSValue *w, uint64_t n)
+static __attribute__((noinline)) JSValue jit_closure_slow(JSContext *ctx, JSValue maker, JSFunctionBytecode *c, JSValue *w, uint64_t n)
 {
     JSValue r;
     JIT_ENTER_W(ctx, w, n, 1, maker);
@@ -2799,6 +2799,13 @@ static JSValue jh_closure(JSContext *ctx, JSValue maker, JSFunctionBytecode *c, 
     r = jit_make_closure(ctx, maker, c, w);
     JIT_LEAVE(ctx);
     return jit_out(ctx, r);
+}
+
+static JSValue jh_closure(JSContext *ctx, JSValue maker, JSFunctionBytecode *c, JSValue *w, uint64_t n)
+{
+    JSObject *p = jit_quick_closure(ctx, JS_VALUE_GET_OBJ(maker), c, w, (uint32_t)n);
+
+    return likely(p != NULL) ? JIT_OBJVAL(p) : jit_closure_slow(ctx, maker, c, w, n);
 }
 
 /* The next name of a for-in over an object that still has the shape the walk began with, as the instruction itself does it. 0: not such a case. */
