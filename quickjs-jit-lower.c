@@ -58,6 +58,7 @@ void ja_need_fix(JAsm *A, uint32_t at, uint32_t label, int kind)
     f.kind = (uint8_t)kind;
     f.cmp = A->cmp1 != 0 && A->cmp1 == at - 2 ? (uint8_t)(A->cmp1 - A->cmp0) : 0;
     f.fill = 0;
+    f.via = 0;
     if (!jj_push(A->a, &A->fix, f))
         A->failed = 1;
 }
@@ -79,7 +80,11 @@ uint32_t ja_moved(const JAsm *A, uint32_t at)
 
 /* ---- state ---- */
 
-typedef struct LExit { uint32_t snap, blame, label, prev; uint8_t reason; } LExit;     /* prev: the last one with this snapshot, plus one */
+typedef struct LExit { uint32_t snap, blame, label, prev, at, no; uint8_t reason; } LExit;     /* prev: the last one with this snapshot, plus one; at: where it was asked
+                                                                                               for; no: its number, by where its stub is, or JN_NONE */
+
+#define EXITS_SPARE 6
+#define EXITS_REACH 118
 
 typedef struct LCold {
     uint32_t node, in, back;
@@ -139,6 +144,9 @@ typedef struct L {
     uint32_t regs_g, regs_f;        /* their registers */
     uint32_t live_g, live_f;        /* registers in use around the current node, its operands and result included */
     uint32_t skipto;                /* the branch that was made with the test before it: no code until there */
+    uint32_t nplaced;               /* stubs of exits */
+    struct { uint32_t label, no, at; } spare[EXITS_SPARE];      /* stubs that have no exit yet, */
+    int nspare;                     /* the last ones of the group placed last */
     int small;                      /* the current block seldom runs */
     int few;                        /* its long sequences are shared routines */
     int some;                       /* its allocations and calls are */
@@ -421,28 +429,92 @@ static uint32_t encode_snap(L *l, uint32_t s, int mode)
 }
 
 /* The label of a stub that leaves the code for the reason and state of node `n`. */
-static uint32_t exit_label(L *l, uint32_t n)
+/* The label of a stub for exit `e`, which `lastexit` may know. */
+static uint32_t exit_for(L *l, LExit e)
 {
-    JNode *x = jj_at(l->g, n);
-    LExit e;
     uint32_t i;
 
-    e.snap = x->snap;
+    for (i = l->lastexit[e.snap]; i != 0; i = l->exits.v[i - 1].prev)
+        if (l->exits.v[i - 1].reason == e.reason && l->exits.v[i - 1].blame == e.blame) {
+            const LExit *o = &l->exits.v[i - 1];
+
+            /* another stub takes less room than a long jump to one that is far away */
+            if (JJ_X64 && l->A.link && l->A.len - (o->no != JN_NONE ? l->A.pos.v[o->label] : o->at) > EXITS_REACH + 40)
+                break;
+            return o->label;
+        }
+    e.at = l->A.len;
+    while (l->nspare > 0 && l->spare[l->nspare - 1].at + EXITS_REACH + (l->A.link ? 40 : 0) < e.at)
+        l->nspare--;                /* a jump would not reach it any more */
+    if (l->nspare > 0) {
+        l->nspare--;
+        e.label = l->spare[l->nspare].label;
+        e.no = l->spare[l->nspare].no;
+    } else {
+        e.label = ja_label(&l->A);
+        e.no = JN_NONE;
+    }
+    e.prev = l->lastexit[e.snap];
+    if (!jj_push(l->g->a, &l->exits, e))
+        lfail(l);
+    l->lastexit[e.snap] = l->exits.n;
+    return e.label;
+}
+
+static uint32_t exit_label(L *l, uint32_t n)
+{
+    LExit e;
+
+    memset(&e, 0, sizeof(e));
+    e.snap = jj_at(l->g, n)->snap;
     e.reason = l->g->reason[n];
     e.blame = l->g->blame[n];
     if (e.snap == JN_NONE) {
         lfail(l);
         return ja_label(&l->A);
     }
-    for (i = l->lastexit[e.snap]; i != 0; i = l->exits.v[i - 1].prev)
-        if (l->exits.v[i - 1].reason == e.reason && l->exits.v[i - 1].blame == e.blame)
-            return l->exits.v[i - 1].label;
-    e.label = ja_label(&l->A);
-    e.prev = l->lastexit[e.snap];
-    if (!jj_push(l->g->a, &l->exits, e))
-        lfail(l);
-    l->lastexit[e.snap] = l->exits.n;
-    return e.label;
+    return exit_for(l, e);
+}
+
+/* The stubs of exits asked for lately, where the short form of the jumps to them reaches. Nothing may run into this place. With `over`, code runs here and
+   jumps over them, when the first of the jumps would soon be too far away. */
+static void exits_here(L *l, int over)
+{
+    JAsm *A = &l->A;
+    uint32_t reach = EXITS_REACH + (A->link ? 70 : 0), i, m = 0, from = l->exits.n, done = JN_NONE;
+    int k;
+
+    if (!JJ_X64 || l->g->cabi || A->failed || (!over && A->stop != A->len))
+        return;
+    /* those behind which a jump has gone short by then are nearer than they look */
+    while (from > 0 && m < 60 && l->exits.v[from - 1].at + reach > A->len) {
+        from--;
+        m += l->exits.v[from].no == JN_NONE;
+    }
+    if (m < (over ? 3 : 1) || (over && l->exits.v[from].at + reach > A->len + 40) || l->nplaced + m + EXITS_SPARE > 0xffff)
+        return;
+    if (over)
+        ja_jmp(A, done = ja_label(A));
+    for (i = from; i < l->exits.n; i++) {
+        LExit *e = &l->exits.v[i];
+
+        if (e->no != JN_NONE)
+            continue;
+        e->no = l->nplaced++;
+        ja_bind(A, e->label);
+        ja_exit_jump(A, l->common, 0, 0);
+    }
+    /* some more, for exits of the code that follows */
+    for (k = 0; k < EXITS_SPARE; k++) {
+        l->spare[k].label = ja_label(A);
+        l->spare[k].no = l->nplaced++;
+        l->spare[k].at = A->len;
+        ja_bind(A, l->spare[k].label);
+        ja_exit_jump(A, l->common, l->lay->off_ctx_exit, k + 1 == EXITS_SPARE ? l->nplaced : 0);
+    }
+    l->nspare = EXITS_SPARE;
+    if (over)
+        ja_bind(A, done);
 }
 
 /* ---- calls ---- */
@@ -4833,6 +4905,42 @@ static int no_moves(L *l, uint32_t from, uint32_t to)
     return 1;
 }
 
+/* Whether going from block `from` to block `to` moves nothing (phi_moves). */
+static int phi_quiet(L *l, uint32_t from, uint32_t to)
+{
+    JGraph *g = l->g;
+    JBlock *b = &g->b.v[to];
+    uint32_t k, c;
+
+    for (k = 0; k < b->npreds && g->pool.v[b->preds + k] != from; k++)
+        ;
+    if (k == b->npreds)
+        return 0;
+    for (c = b->first; c != JN_NONE && jj_at(g, c)->op == J_PHI; c = jj_at(g, c)->next) {
+        const JLoc *o = &l->al->loc[c], *p;
+        uint32_t v = g->pool.v[jj_at(g, c)->in[0] + k];
+
+        if (o->reg == JJ_NOREG && o->slot == -1)
+            continue;
+        p = &l->al->loc[v];
+        if (jj_is_const(jj_at(g, v)) || p->reg != o->reg || p->fp != o->fp ||
+            ((o->reg == JJ_NOREG || o->slot_live) && (p->slot != o->slot || (o->reg != JJ_NOREG && !p->slot_live))))
+            return 0;
+    }
+    return 1;
+}
+
+/* Whether every way into the block is a branch: a jump would have to move for the block behind it. */
+static int from_branches(JGraph *g, uint32_t b)
+{
+    uint32_t k;
+
+    for (k = 0; k < g->b.v[b].npreds; k++)
+        if (jj_at(g, g->b.v[g->pool.v[g->b.v[b].preds + k]].last)->op != J_BRANCH)
+            return 0;
+    return 1;
+}
+
 /*
  * The order of the code. A loop whose test comes first is turned round: the block with the test goes behind the last one of the loop, which
  * then runs into it, so a turn takes one jump instead of two. A block that only jumps on is not written; jumps to it go where it goes.
@@ -4854,7 +4962,8 @@ static uint32_t place_blocks(L *l, uint32_t *emit, uint32_t ne)
         JBlock *b = &g->b.v[emit[i]];
 
         gone[emit[i]] = b->first == b->last && jj_at(g, b->last)->op == J_JUMP && !latch[emit[i]] &&
-                        jj_at(g, g->b.v[b->succ[0]].first)->op != J_PHI && b->succ[0] != emit[i];
+                        b->succ[0] != emit[i] &&
+                        (jj_at(g, g->b.v[b->succ[0]].first)->op != J_PHI || (from_branches(g, emit[i]) && phi_quiet(l, emit[i], b->succ[0])));
 #if QJS_WASM
         if (g->wasm)
             gone[emit[i]] = !latch[emit[i]] && wasm_skips(l, emit[i]);
@@ -4936,7 +5045,7 @@ int jj_lower(JGraph *g, JAlloc *al, JJOutput *out)
 {
     L *l = jj_alloc(g->a, sizeof(*l));
     JAsm *A;
-    uint32_t i, k, *emit, ne = 0, c;
+    uint32_t i, k, *exit_of = NULL, *emit, ne = 0, c;
 
     if (l == NULL)
         return 0;
@@ -5091,12 +5200,26 @@ body:
                 continue;
             }
             emit_node(l, c, i + 1 < ne ? emit[i + 1] : JN_NONE);
+            if (l->some)
+                exits_here(l, 1);
         }
+        exits_here(l, 0);
     }
     pad(A);
     out->at_cold = A->hot = A->len;
     emit_backs(l);
+    /* the exits of these pieces were asked for far from here */
+    k = JJ_X64 && A->link && !g->cabi ? A->pos.n : 0;
+    if (k != 0) {
+        exit_of = jj_alloc(g->a, k * sizeof(uint32_t));
+        if (exit_of == NULL)
+            return 0;
+        for (i = 0; i < l->exits.n; i++)
+            exit_of[l->exits.v[i].label] = i + 1;
+    }
     for (i = 0; i < l->colds.n && !A->failed; i++) {
+        if (l->colds.v[i].exit < k && exit_of[l->colds.v[i].exit] != 0)
+            l->colds.v[i].exit = exit_for(l, l->exits.v[exit_of[l->colds.v[i].exit] - 1]);
 #if QJS_JIT_DEBUG
         JReloc at = { A->len, l->colds.v[i].node };
 
@@ -5104,6 +5227,7 @@ body:
             out->marks = l->marks.v, out->nmarks = l->marks.n;
 #endif
         emit_cold(l, &l->colds.v[i]);
+        exits_here(l, 0);
     }
 #if QJS_WASM
     if (g->wasm)
@@ -5111,14 +5235,23 @@ body:
 #endif
 
     pad(A);                             /* before the first stub, which the others follow at once */
-    out->at_exits = A->len;
+    out->at_exits = A->ends = A->len;
     if (g->cabi)
         goto fix;
     /* leaving: the numbers index the exit table, in the order the stubs were asked for */
+    for (i = k = 0; i < l->exits.n; i++)
+        k += l->exits.v[i].no == JN_NONE;
     for (i = 0; i < l->exits.n && !A->failed; i++) {
-        ja_bind(A, l->exits.v[i].label);
-        ja_exit_jump(A, l->common, i + 1 == l->exits.n || (i + 1) % JJ_EXIT_GROUP == 0);
+        LExit *e = &l->exits.v[i];
+
+        if (e->no != JN_NONE)
+            continue;
+        e->no = l->nplaced++;
+        ja_bind(A, e->label);
+        ja_exit_jump(A, l->common, g->lay->off_ctx_exit, --k % JJ_EXIT_GROUP == 0 ? l->nplaced : 0);
     }
+    if (l->nplaced > 0xffff)
+        return 0;
     ja_bind(A, l->common);
     ja_tail_helper(A, JH_EXIT);
 
@@ -5152,15 +5285,27 @@ fix:
         l->marks.v[i].pos = ja_moved(A, l->marks.v[i].pos);
 #endif
 
-    out->exits = jj_alloc(g->a, (l->exits.n + 1) * sizeof(JSJitExit));
+    out->exits = jj_alloc(g->a, (l->nplaced + 1) * sizeof(JSJitExit));
     if (out->exits == NULL)
         return 0;
+    for (i = 0; i < l->nplaced; i++)
+        out->exits[i].flags = 0xff;
     for (i = 0; i < l->exits.n; i++) {
-        out->exits[i].snap = encode_snap(l, l->exits.v[i].snap, SNAP_REGS);
-        out->exits[i].blame = l->exits.v[i].blame;
-        out->exits[i].reason = l->exits.v[i].reason;
+        const LExit *e = &l->exits.v[i];
+        JSJitExit *q = &out->exits[e->no];
+
+        q->flags = 0;
+        q->snap = encode_snap(l, e->snap, SNAP_REGS);
+        q->blame = e->blame;
+        q->reason = e->reason;
     }
-    out->nexits = l->exits.n;
+    /* the numbers nobody has: as the one before, which takes the least room in a file */
+    for (i = 1; i < l->nplaced; i++)
+        if (out->exits[i].flags == 0xff)
+            out->exits[i] = out->exits[i - 1];
+    if (l->nplaced != 0 && out->exits[0].flags == 0xff)
+        memset(&out->exits[0], 0, sizeof(out->exits[0]));
+    out->nexits = l->nplaced;
     for (i = 0; i < l->patches.n; i++) {
         l->patches.v[i].at = ja_moved(A, l->patches.v[i].at);
         l->patches.v[i].stub = A->pos.v[l->patches.v[i].stub];

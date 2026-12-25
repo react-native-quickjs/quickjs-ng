@@ -52,7 +52,7 @@ _Static_assert(JJ_GPR_CALLER == 0x3fff && JJ_GPR_CALLEE == 0x1f780000 && (JJ_FPR
 #endif
 
 /* Label numbers index `pos`; a use before the label is bound is kept in `fix`. */
-typedef struct JAFix { uint32_t at, label, end; uint8_t kind, cmp, fill; } JAFix;      /* cmp: bytes of the comparison that runs as one with the jump; fill: what ja_fixup put before it; end: where it ends then */
+typedef struct JAFix { uint32_t at, label, end, via; uint8_t kind, cmp, fill; } JAFix;      /* cmp: bytes of the comparison that runs as one with the jump; fill: what ja_fixup put before it; end: where it ends then; via: the jump it goes to instead, plus one */
 
 typedef struct JAMove { uint32_t at, by; } JAMove;
 
@@ -61,10 +61,12 @@ typedef struct JAsm {
     uint8_t *buf;
     uint32_t len, cap;
     uint32_t zat, zr;               /* the flags at this position are those of a comparison of this register with 0 */
+    uint32_t stop;                  /* behind the last jump that is always taken: if this is where the code is, nothing runs into what comes next */
     uint32_t guard;                 /* no label may be bound before this position: a patch may be written there */
     int failed;
     int sse41;
     int lines;                      /* no jump may cross or touch the end of 32 bytes: see even_jumps */
+    uint32_t ends;                  /* where the ends that the code comes to at most once begin */
     uint32_t hot;                   /* where the part begins that seldom runs */
     uint32_t cmp0, cmp1;            /* the last comparison a jump may be joined with */
     int link;                       /* addresses come from the link table */
@@ -181,7 +183,8 @@ void ja_ret_link(JAsm *A);                                   /* return from a ro
 void ja_call_shared(JAsm *A, uint32_t key);                  /* the displacement is a relocation */
 void ja_prologue(JAsm *A, uint32_t size);                    /* links the frame and makes room */
 void ja_epilogue(JAsm *A);
-void ja_exit_jump(JAsm *A, uint32_t common, int end);    /* leave: the return address, which is all that is new, says which of the stubs it was */
+void ja_exit_jump(JAsm *A, uint32_t common, int32_t at, uint32_t end);   /* the stub of an exit (JJ_EXIT_GROUP): arm64 calls `common`, x86-64 what the context has `at`; `end`: 0, or for the last of a group the number of the exit
+                                                                 that would follow it */
 #if JJ_X64
 void ja_twice(JAsm *A, int r);              /* r += r, 32 bits; sets the flags for zero and, as "below", for the bit that went */
 #endif

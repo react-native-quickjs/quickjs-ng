@@ -2071,24 +2071,18 @@ static JSValue jit_state_run(JSContext *ctx, JitState *x, uint32_t nargs, JSJitE
     return ret;
 }
 
-/* Which exit the code left by: the stubs are behind one another, in the order of the exits, and `from` is behind the one that called, or on x86-64
-   behind the call of its group; `sp` is what the stack pointer was then. */
+/* Which exit the code left by. `from` is behind the call of its stub or group (JJ_EXIT_GROUP); `sp` is what the stack pointer was then. */
 static uint32_t jit_exit_no(const JSJitCode *co, void **fp, const uint8_t *from, void **sp)
 {
-    uint32_t at = (uint32_t)(from - co->code - co->exits_at), g, end;
-
 #if JJ_X64
-    g = (at - 1) / (JJ_EXIT_GROUP + JJ_EXIT_CALL);
-    end = (g + 1) * JJ_EXIT_GROUP;
-    if (end > co->nexits)
-        end = co->nexits;
+    uint16_t end;
+
+    memcpy(&end, from, 2);
     return end - (uint32_t)((void **)((uint8_t *)fp - co->frame_size) - sp);
 #else
     (void)fp;
     (void)sp;
-    (void)g;
-    (void)end;
-    return at / JJ_EXIT_BYTES - 1;
+    return (uint32_t)(from - co->code - co->exits_at) / JJ_EXIT_BYTES - 1;
 #endif
 }
 

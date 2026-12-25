@@ -155,6 +155,7 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l)
     l->off_ctx_counter = offsetof(JSContext, interrupt_counter);
     l->off_ctx_tick = offsetof(JSContext, jit_tick);
     l->off_ctx_keep = offsetof(JSContext, jit_keep);
+    l->off_ctx_exit = offsetof(JSContext, jit_exit);
     l->off_ctx_counted = offsetof(JSContext, jit_counted);
     l->off_ctx_ptr = offsetof(JSContext, jit_ptr);
     l->off_ctx_exc = offsetof(JSContext, jit_exc);

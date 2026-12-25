@@ -384,6 +384,7 @@ static void js_jit_context_init(JSContext *ctx)
 {
     ctx->jit_counted = (uint64_t)JJ_TAG_COUNTED_END << 48;
     _Static_assert(countof(ctx->jit_keep) == JSK_N, "a place for each");
+    ctx->jit_exit = (const void *)jit_exit_stub;
     ctx->jit_keep[JSK_STORE_SLOT] = (const void *)jit_k_store_slot;
     ctx->jit_keep[JSK_STORE_ELEM] = (const void *)jit_k_store_elem;
     ctx->jit_keep[JSK_GROW] = (const void *)jit_k_grow;

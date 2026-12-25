@@ -695,7 +695,7 @@ void ja_epilogue(JAsm *A)
     w4(A, 0xd65f03c0u);                         /* ret */
 }
 
-void ja_exit_jump(JAsm *A, uint32_t common, int end)
+void ja_exit_jump(JAsm *A, uint32_t common, int32_t at, uint32_t end)
 {
     (void)end;
     ja_need_fix(A, A->len, common, FIX_B26);

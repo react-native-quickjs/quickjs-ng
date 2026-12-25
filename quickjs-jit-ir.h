@@ -324,6 +324,7 @@ typedef struct JJLayout {
     const uint64_t *p_typeof_tag;               /* where compiled code finds that */
     int32_t off_func_props;                     /* where the properties of a function object are that has them inside */
     int32_t off_fn_bc, off_fn_varrefs, off_varref_pvalue, off_varref_value;
+    int32_t off_ctx_exit;
     int32_t off_ctx_keep;           /* the engine's side of the shared routines, by JSK_* */
     int32_t off_ctx_counted, off_ctx_ptr, off_ctx_counter, off_ctx_tick, off_ctx_jitfp, off_ctx_exc, off_ctx_undef, off_ctx_false, off_ctx_osr;    /* the last: the interpreter frame code is entered with */
     /* a C function, and the frame the engine wants to find while it runs */
@@ -872,11 +873,11 @@ typedef struct JAlloc {
 
 /* ---- output ---- */
 enum { JRL_HELPER, JRL_CALL };      /* x64: rel32 of a call; arm64: bl */
-/* The stubs that leave the code, one for each exit. arm64: a call. x86-64: one byte that pushes a register and falls into the next, and a call behind
-   each group of them: its return address says which group it was, and how much was pushed which of its stubs. */
+/* The stubs that leave the code, one for each exit. arm64: a call, and they are behind one another at `exits_at`. x86-64: one byte that pushes a register and falls
+   into the next one; behind the last of a group is a call, and behind that in two bytes the number that follows the last exit's. The group is where a short jump
+   reaches it, if there is such a place. How much was pushed says which of its stubs it was. */
 #define JJ_EXIT_BYTES (JJ_X64 ? 1 : 4)
 #define JJ_EXIT_GROUP 64
-#define JJ_EXIT_CALL 5
 #define JRL_TAIL (1u << 31)          /* of `helper`: a jump, not a call */
 #define JRL_SYMBOL 1024              /* helper numbers from here on are symbols of a core module */
 typedef struct JReloc { uint32_t pos; uint32_t helper; } JReloc;
