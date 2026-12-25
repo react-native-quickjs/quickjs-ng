@@ -1704,6 +1704,8 @@ typedef struct JSReReq {
     uint8_t lit8[LRE_REQ_MAX];
     const LreAotEntry *aot; /* the matcher this program carries for the bytecode, or NULL */
     bool sets_done;        /* unit_sets and nsets are computed */
+    int8_t nwide;          /* lre_first_wide's answer; -2: not asked yet */
+    uint16_t wide[LRE_WIDE_RANGES][2];
     bool sticky_sets;      /* the pattern is sticky and unit_sets holds the first units of a match */
     uint8_t nsets;         /* lre_unit_sets' answer */
 #if QJS_JIT
@@ -115954,6 +115956,81 @@ static int js_regexp_first_set_scan8(JSContext *ctx, const uint8_t *bitmap,
     return len;
 }
 
+/* The same for a 16-bit string, whose units above 255 are looked for in n ranges. */
+static int js_regexp_first_set_scan16(JSContext *ctx, const uint8_t *bitmap, const uint16_t (*r)[2], int n,
+                                      const uint16_t *s, int from, int len)
+{
+    int i = from, end, k;
+#if defined(JS_SIMD) && defined(__x86_64__)
+    const __m128i zero = _mm_setzero_si128();
+    __m128i lo[LRE_WIDE_RANGES], span[LRE_WIDE_RANGES];
+    bool low = false;                   /* are there members below 256? */
+
+    for (k = 0; k < 32; k++)
+        low |= bitmap[k] != 0;
+    for (k = 0; k < n; k++) {
+        lo[k] = _mm_set1_epi16((short)r[k][0]);
+        span[k] = _mm_set1_epi16((short)(r[k][1] - r[k][0]));
+    }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    uint16x8_t lo[LRE_WIDE_RANGES], span[LRE_WIDE_RANGES];
+    bool low = false;
+
+    for (k = 0; k < 32; k++)
+        low |= bitmap[k] != 0;
+    for (k = 0; k < n; k++) {
+        lo[k] = vdupq_n_u16(r[k][0]);
+        span[k] = vdupq_n_u16(r[k][1] - r[k][0]);
+    }
+#endif
+    while (i < len) {
+        end = i + min_int(len - i, JS_REGEXP_SCAN_CHUNK_SIZE);
+        while (i < end) {
+#if (defined(JS_SIMD) && defined(__x86_64__)) || (defined(__aarch64__) && defined(__ARM_NEON))
+            /* a group with a unit in a range, or one below 256 when some of those count, is looked at unit by unit */
+            for (; i + 16 <= end; i += 16) {
+#if defined(__x86_64__)
+                __m128i a = _mm_loadu_si128((const __m128i *)(s + i)), b = _mm_loadu_si128((const __m128i *)(s + i + 8)), h = zero;
+
+                if (low)
+                    h = _mm_or_si128(_mm_cmpeq_epi16(_mm_srli_epi16(a, 8), zero), _mm_cmpeq_epi16(_mm_srli_epi16(b, 8), zero));
+                for (k = 0; k < n; k++)
+                    h = _mm_or_si128(h, _mm_or_si128(_mm_cmpeq_epi16(_mm_subs_epu16(_mm_sub_epi16(a, lo[k]), span[k]), zero),
+                                                     _mm_cmpeq_epi16(_mm_subs_epu16(_mm_sub_epi16(b, lo[k]), span[k]), zero)));
+                if (_mm_movemask_epi8(h))
+                    break;
+#else
+                uint16x8_t a = vld1q_u16(s + i), b = vld1q_u16(s + i + 8), h = vdupq_n_u16(0);
+
+                if (low)
+                    h = vorrq_u16(vcltq_u16(a, vdupq_n_u16(256)), vcltq_u16(b, vdupq_n_u16(256)));
+                for (k = 0; k < n; k++)
+                    h = vorrq_u16(h, vorrq_u16(vcleq_u16(vsubq_u16(a, lo[k]), span[k]), vcleq_u16(vsubq_u16(b, lo[k]), span[k])));
+                if (vmaxvq_u16(h))
+                    break;
+#endif
+            }
+#endif
+            for (k = min_int(i + 16, end); i < k; i++) {
+                uint32_t c = s[i];
+                int m;
+
+                if (c < 256) {
+                    if ((bitmap[c >> 3] >> (c & 7)) & 1)
+                        return i;
+                } else {
+                    for (m = 0; m < n; m++)
+                        if (c - r[m][0] <= (uint32_t)(r[m][1] - r[m][0]))
+                            return i;
+                }
+            }
+        }
+        if (i < len && lre_check_timeout(ctx))
+            return LRE_RET_TIMEOUT;
+    }
+    return len;
+}
+
 /* The sets of characters of the first units of a match (see lre_unit_sets), computed on first use. False when there are fewer than two. */
 static bool js_regexp_unit_sets(JSContext *ctx, JSReReq *e, const uint8_t *re_bytecode, uint32_t entry)
 {
@@ -116037,6 +116114,22 @@ static int js_regexp_match_first_set(JSContext *ctx, uint8_t **capture,
                 return js_regexp_match_unit_sets(ctx, capture, e, re_bytecode, entry, s, candidate, len);
         }
         return 0;
+    }
+    if (e != NULL && e->nwide == -2)
+        e->nwide = has_wide ? (int8_t)lre_first_wide(re_bytecode, entry, e->wide) : 0;
+    if (e != NULL && e->nwide >= 0) {
+        for (candidate = start_index; ; candidate++) {
+            candidate = js_regexp_first_set_scan16(ctx, bitmap, (const uint16_t (*)[2])e->wide, e->nwide, str16(str), candidate, len);
+            if (candidate == LRE_RET_TIMEOUT)
+                return LRE_RET_TIMEOUT;
+            if (candidate >= len)
+                return 0;
+            ret = lre_exec_at_ex(aot, capture, re_bytecode, entry, str8(str), candidate, len, shift, ctx);
+            if (ret != 0)
+                return ret;
+            if ((++attempts & 1023) == 0 && lre_check_timeout(ctx))
+                return LRE_RET_TIMEOUT;
+        }
     }
     for (candidate = start_index; candidate < len; candidate++) {
         c = string_get(str, candidate);
@@ -116158,6 +116251,7 @@ static JSReReq *js_regexp_req(JSContext *ctx, JSRegExp *re, const JSString *str,
     memmove(e + 1, e, sizeof(*e) * (JS_RE_REQ_WAYS - 1));
     memset(e, 0, sizeof(*e));
     e->bc = bc;
+    e->nwide = -2;
     JS_DupValue(ctx, JS_MKPTR(JS_TAG_STRING, bc));
     if (!bc->is_wide_char) {
         int i;

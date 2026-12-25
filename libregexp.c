@@ -2125,6 +2125,14 @@ static int get_class_atom(REParseState *s, REStringList *cr,
     return c;
 }
 
+static void re_emit_char(REParseState *s, int c)
+{
+    if (c <= 0xffff)
+        re_emit_op_u16(s, s->ignore_case ? REOP_char_i : REOP_char, c);
+    else
+        re_emit_op_u32(s, s->ignore_case ? REOP_char32_i : REOP_char32, c);
+}
+
 static int re_emit_range(REParseState *s, const CharRange *cr)
 {
     int len, i;
@@ -2135,6 +2143,8 @@ static int re_emit_range(REParseState *s, const CharRange *cr)
         return re_parse_error(s, "too many ranges");
     if (len == 0) {
         re_emit_op_u32(s, REOP_char32, -1);
+    } else if (len == 1 && cr->points[1] == cr->points[0] + 1) {
+        re_emit_char(s, cr->points[0]);
     } else {
         high = cr->points[cr->len - 1];
         if (high == UINT32_MAX)
@@ -2159,14 +2169,6 @@ static int re_emit_range(REParseState *s, const CharRange *cr)
         }
     }
     return 0;
-}
-
-static void re_emit_char(REParseState *s, int c)
-{
-    if (c <= 0xffff)
-        re_emit_op_u16(s, s->ignore_case ? REOP_char_i : REOP_char, c);
-    else
-        re_emit_op_u32(s, s->ignore_case ? REOP_char32_i : REOP_char32, c);
 }
 
 /* A string set as an automaton: strings with the same beginning share it, and equal ends are there once. State 0 is the end of the
@@ -2275,9 +2277,7 @@ static int re_str_step(REStrSet *t, REParseState *s, const CharRange *cr, int k,
         re_str_goto(t, s, REOP_split_next_first, 0);
     if (backward)
         re_emit_op(s, REOP_prev);
-    if (cr->len == 2 && cr->points[1] == cr->points[0] + 1)
-        re_emit_char(s, cr->points[0]);
-    else if (re_emit_range(s, cr))
+    if (re_emit_range(s, cr))
         return -1;
     if (backward)
         re_emit_op(s, REOP_prev);
@@ -4063,6 +4063,103 @@ static bool lre_op_target(const uint8_t *code, size_t pos, int *ptarget)
 
 #define LRE_UNIT_SETS_MAX 8
 #define LRE_UNIT_STATES 64
+
+/* Add the units from lo to hi to at most LRE_WIDE_RANGES ranges in order; when there is no room, the two closest ones become one. */
+static int lre_wide_add(uint16_t (*r)[2], int n, uint32_t lo, uint32_t hi)
+{
+    uint16_t t[LRE_WIDE_RANGES + 1][2];
+    int i, k = 0, at = 0, gap, best;
+
+    lo = lo < 0x100 ? 0x100 : lo;
+    hi = hi > 0xffff ? 0xffff : hi;
+    if (lo > hi)
+        return n;
+    for (i = 0; i < n && r[i][0] <= lo; i++)
+        ;
+    memcpy(t, r, i * sizeof(t[0]));
+    t[i][0] = lo;
+    t[i][1] = hi;
+    memcpy(t + i + 1, r + i, (n - i) * sizeof(t[0]));
+    n++;
+    for (i = 1; i < n; i++) {
+        if (t[i][0] <= t[k][1] + 1) {
+            if (t[i][1] > t[k][1])
+                t[k][1] = t[i][1];
+        } else {
+            k++;
+            t[k][0] = t[i][0];
+            t[k][1] = t[i][1];
+        }
+    }
+    n = k + 1;
+    if (n > LRE_WIDE_RANGES) {
+        for (i = 1, best = INT_MAX; i < n; i++) {
+            gap = t[i][0] - t[i - 1][1];
+            if (gap < best) {
+                best = gap;
+                at = i;
+            }
+        }
+        t[at - 1][1] = t[at][1];
+        memmove(t + at, t + at + 1, (n - at - 1) * sizeof(t[0]));
+        n--;
+    }
+    memcpy(r, t, n * sizeof(t[0]));
+    return n;
+}
+
+static int lre_first_wide_scan(const uint8_t *code, size_t code_len, size_t pos, uint16_t (*r)[2], int n, int depth)
+{
+    static const uint16_t spaces[][2] = { { 0x1680, 0x1680 }, { 0x2000, 0x200a }, { 0x2028, 0x2029 }, { 0x202f, 0x202f }, { 0x205f, 0x205f }, { 0x3000, 0x3000 }, { 0xfeff, 0xfeff } };
+    size_t len;
+    int target, i;
+
+    for (;;) {
+        if (depth > 24 || pos >= code_len || !re_checked_op_len(code + pos, code_len - pos, &len))
+            return -1;
+        switch (code[pos]) {
+        case REOP_save_start: case REOP_save_end: case REOP_save_reset: case REOP_set_i32: case REOP_set_char_pos:
+            pos += len;
+            continue;
+        case REOP_goto:
+            if (!lre_op_target(code, pos, &target) || target <= (int)pos)
+                return -1;
+            pos = target;
+            continue;
+        case REOP_split_goto_first: case REOP_split_next_first:
+            if (!lre_op_target(code, pos, &target) || target <= (int)pos)
+                return -1;
+            n = lre_first_wide_scan(code, code_len, pos + len, r, n, depth + 1);
+            if (n < 0)
+                return -1;
+            pos = target;
+            depth++;
+            continue;
+        case REOP_char: return lre_wide_add(r, n, get_u16(code + pos + 1), get_u16(code + pos + 1));
+        case REOP_char32: return lre_wide_add(r, n, get_u32(code + pos + 1), get_u32(code + pos + 1));
+        case REOP_range:
+            for (i = 0; i < get_u16(code + pos + 1); i++)
+                n = lre_wide_add(r, n, get_u16(code + pos + 3 + i * 4), get_u16(code + pos + 5 + i * 4));
+            return n;
+        case REOP_range32:
+            for (i = 0; i < get_u16(code + pos + 1); i++)
+                n = lre_wide_add(r, n, get_u32(code + pos + 3 + i * 8), get_u32(code + pos + 7 + i * 8));
+            return n;
+        case REOP_space:
+            for (i = 0; i < (int)countof(spaces); i++)
+                n = lre_wide_add(r, n, spaces[i][0], spaces[i][1]);
+            return n;
+        default: return -1;
+        }
+    }
+}
+
+/* Ranges that hold every unit above 255 a match entered at `entry` can start with. Their number, or -1 when they are not known. For patterns not
+   in Unicode mode. */
+int lre_first_wide(const uint8_t *bc_buf, uint32_t entry, uint16_t r[LRE_WIDE_RANGES][2])
+{
+    return lre_first_wide_scan(bc_buf + RE_HEADER_LEN, get_u32(bc_buf + RE_HEADER_BYTECODE_LEN), entry, r, 0, 0);
+}
 
 /* The bytecode is run on every text at once: `cur` holds the places in it that can be reached before unit k. Assertions are taken to
    hold and both ways of a branch are followed, so a set can be too large but never too small. */
