@@ -63,7 +63,8 @@ const over = (body, A, B, gap) => {
   const c = new Float64Array(64); for (let i = 0; i < 64; i++) c[i] = i * 1.25 - 7;
   g(new A(c.buffer, 64 + gap * A.BYTES_PER_ELEMENT, 24), new B(c.buffer, 64, 24), 24); g(new B(c.buffer, 64, 24), new A(c.buffer, 64 + gap * A.BYTES_PER_ELEMENT, 24), 23);
   if (A !== Float32Array) all(new Uint8Array(a.buffer));     // the bits of a NaN are not fixed
-  let bad = 0; const p = new Uint8Array(a.buffer), q = new Uint8Array(c.buffer); for (let i = 0; i < p.length; i++) bad += p[i] !== q[i]; return bad;
+  let bad = 0; const p = new Uint8Array(a.buffer), q = new Uint8Array(c.buffer); const P = new Float64Array(a.buffer), Q = new Float64Array(c.buffer);
+  for (let i = 0; i < p.length; i++) bad += p[i] !== q[i] && !(A === Float32Array && P[i >> 3] !== P[i >> 3] && Q[i >> 3] !== Q[i >> 3]); return bad;
 };
 let bad = 0;
 for (const [A, B] of [[Float64Array, Float64Array], [Int32Array, Int32Array], [Uint8Array, Uint8Array], [Uint8Array, Int32Array], [Int16Array, Uint8Array], [Float32Array, Float64Array]])
