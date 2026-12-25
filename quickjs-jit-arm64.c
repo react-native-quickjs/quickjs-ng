@@ -7,7 +7,7 @@
 #include "quickjs-jit-asm.h"
 
 #define ZR 31
-enum { FIX_B26, FIX_B19 };
+enum { FIX_B26, FIX_B19, FIX_PAD /* 18 bits, forwards: the operand of a movz */ };
 
 static void w4(JAsm *A, uint32_t w) { ja_bytes(A, &w, 4); }
 
@@ -35,7 +35,11 @@ int ja_fixup(JAsm *A)
             return 0;
         d = (int32_t)(t - f->at) / 4;
         memcpy(&w, A->buf + f->at, 4);
-        if (f->kind == FIX_B26) {
+        if (f->kind == FIX_PAD) {
+            if (d < 0 || d >= 1 << 18)
+                return 0;
+            w |= ((uint32_t)d & 0xffff) << 5 | (uint32_t)d >> 16 << 21;
+        } else if (f->kind == FIX_B26) {
             w |= (uint32_t)d & 0x3ffffffu;
         } else {
             if (d < -(1 << 18) || d >= 1 << 18)
@@ -680,6 +684,14 @@ void ja_call_mem(JAsm *A, int base, int32_t off)
 }
 
 void ja_jmp_reg(JAsm *A, int r) { w4(A, 0xd61f0000u | (uint32_t)r << 5); }
+
+#if QJS_WASM
+void ja_wpad(JAsm *A, uint32_t label)
+{
+    ja_need_fix(A, A->len, label, FIX_PAD);
+    w4(A, 0xd280001fu);                         /* movz xzr, #distance: nothing else makes this */
+}
+#endif
 
 void ja_prologue(JAsm *A, uint32_t size)
 {

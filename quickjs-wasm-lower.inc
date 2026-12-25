@@ -11,12 +11,23 @@
 #define WASM_BIG_FRAME  1024        /* a function that calls nothing and needs less than this does not look at the stack */
 
 static int no_moves(L *l, uint32_t from, uint32_t to);
+static void other_instance(L *l, int base, int32_t off);
 
 static uint32_t trap_label(L *l, int kind)
 {
     if (l->wtrap[kind] == 0)
         l->wtrap[kind] = ja_label(&l->A) + 1;
     return l->wtrap[kind] - 1;
+}
+
+/* Right behind a call: where the exceptions go that it throws. */
+static void pad_mark(L *l, uint32_t pad)
+{
+    if (pad == 0)
+        return;
+    if (l->wpads[pad].label == 0)
+        l->wpads[pad].label = ja_label(&l->A) + 1;
+    ja_wpad(&l->A, l->wpads[pad].label - 1);
 }
 
 static void wasm_saved(L *l, int restore)
@@ -283,6 +294,14 @@ static void wasm_stubs(L *l)
         ja_ret_link(A);
     }
 #endif
+    for (i = 0; l->wpads != NULL && i <= l->g->wcalls.n; i++)
+        if (l->wpads[i].label != 0) {
+            /* only the frame pointer is right here */
+            ja_bind(A, l->wpads[i].label - 1);
+            ja_opi(A, JA_SUB, 1, JR_SP, JR_FP, (int32_t)l->frame);
+            other_instance(l, JR_FP, -8);
+            ja_jmp(A, l->blabel[l->wpads[i].to]);
+        }
     for (i = 0; i < JWTR_COUNT; i++)
         if (l->wtrap[i] != 0) {
             ja_bind(A, l->wtrap[i] - 1);
@@ -486,6 +505,8 @@ static void wasm_call(L *l, uint32_t n)
                 ja_st(A, JSZ_64, l->al->loc[callee].reg, JR_FP, -16);
                 kept = 1;
             }
+    if (c->kind == JWC_TRY)
+        return;
     parallel(l, m, k);
     if (tail) {
         /* the callee is of this instance, so the context register stays */
@@ -501,9 +522,11 @@ static void wasm_call(L *l, uint32_t n)
     switch (c->kind) {
     case JWC_DIRECT:
         ja_call_helper(A, (int)(JRL_SYMBOL + c->target));
+        pad_mark(l, c->pad);
         break;
     case JWC_HELPER:
         ja_call_mem(A, JR_CTX, (int32_t)(offsetof(JWInstance, helper) + 8 * c->target));
+        pad_mark(l, c->pad);
         if (c->target == JWH_MEM_GROW)
             near_again(l);
         break;
@@ -518,6 +541,7 @@ static void wasm_call(L *l, uint32_t n)
         if (c->kind == JWC_IMPORT || c->kind == JWC_REF)
             other_instance(l, JR_S1, offsetof(JWFunc, inst));
         ja_call_mem(A, JR_S1, offsetof(JWFunc, code));
+        pad_mark(l, c->pad);
         if (c->kind == JWC_IMPORT || c->kind == JWC_REF)
             other_instance(l, JR_FP, -8);
         break;

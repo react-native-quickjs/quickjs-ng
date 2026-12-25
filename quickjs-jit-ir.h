@@ -780,8 +780,9 @@ enum {
 };
 /* Who is called: a function of the module, straight or through its JWFunc; an imported one; the JWFunc that is the first operand; the same, or a
    JWPair, when it is known to be a function of the module; a helper. */
-enum { JWC_DIRECT, JWC_SLOT, JWC_IMPORT, JWC_REF, JWC_LOCAL, JWC_HELPER };
-typedef struct JWCallN { uint8_t kind; uint32_t target, nstack; } JWCallN;     /* nstack: words of arguments in memory */
+enum { JWC_DIRECT, JWC_SLOT, JWC_IMPORT, JWC_REF, JWC_LOCAL, JWC_HELPER, JWC_TRY /* nobody, and no code: the branch behind it has its `pad`, and goes to
+   its second block when a call with the same one throws */ };
+typedef struct JWCallN { uint8_t kind; uint32_t target, nstack, pad; } JWCallN;     /* nstack: words of arguments in memory; pad: number of the JWC_TRY that gets what it throws, or 0 */
 #endif
 
 typedef struct JGraph {

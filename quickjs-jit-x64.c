@@ -129,6 +129,9 @@ void ja_align(JAsm *A, uint32_t to)
     fill(A->buf, m.at, m.by);
 }
 
+/* The bytes of a jump with room for any distance, by the last one of its opcode; or of what ja_wpad makes, which stays right behind a call. */
+static uint32_t jump_size(uint8_t op) { return op >= 0xe8 ? 5 : op == 0xa9 ? 8 : 6; }
+
 /* Some processors keep the decoded form of 32 bytes only when no jump crosses their end or stops at it, a comparison joined with the jump
    included: else they decode them each time they run. The jumps with a short form are chosen (A->fix.kind), with distances that do not count what is
    put in here: one that gets too far has its long form back, and the layout is made again. 0: no memory. */
@@ -150,11 +153,11 @@ static int even_jumps(JAsm *A)
                 wr = (wr + A->pads.v[p].at - rd + 15) & ~15u;
                 p++;
             } else {
-                uint32_t is = A->buf[f[i].at - 1] >= 0xe8 ? 5 : 6, size = f[i].kind != 0 ? 2 : is, at = f[i].at + 4 - is - f[i].cmp;
+                uint32_t is = jump_size(A->buf[f[i].at - 1]), size = f[i].kind != 0 ? 2 : is, at = f[i].at + 4 - is - f[i].cmp;
 
                 size += f[i].cmp;
                 wr += at - rd;
-                f[i].fill = at < A->hot && (wr >> 5) != ((wr + size) >> 5) && size < 32 ? (0u - wr) & 31 : 0;
+                f[i].fill = at < A->hot && (wr >> 5) != ((wr + size) >> 5) && size < 32 && is != 8 ? (0u - wr) & 31 : 0;
                 if (f[i].fill != 0) {
                     wr += f[i].fill;
                     m.at = at;
@@ -195,7 +198,7 @@ static int even_jumps(JAsm *A)
             wr = fill(out, wr, (0u - wr) & 15);
             rd = at + A->pads.v[p++].by;
         } else {
-            uint32_t is = A->buf[f[i].at - 1] >= 0xe8 ? 5 : 6, at = f[i].at + 4 - is;
+            uint32_t is = jump_size(A->buf[f[i].at - 1]), at = f[i].at + 4 - is;
 
             memcpy(out + wr, A->buf + rd, at - f[i].cmp - rd);
             wr = fill(out, wr + at - f[i].cmp - rd, f[i].fill);
@@ -317,7 +320,7 @@ int ja_fixup(JAsm *A)
         if (t == JN_NONE)
             return 0;
         f[i].kind = 0;
-        if (op == 0xe8 || far > 127)
+        if (op == 0xe8 || op == 0xa9 || far > 127)
             continue;
         for (p = 0; p < A->pads.n; p++)
             if (d < 0 ? A->pads.v[p].at >= t && A->pads.v[p].at < at : A->pads.v[p].at >= at && A->pads.v[p].at < t)
@@ -1362,6 +1365,15 @@ void ja_sti(JAsm *A, int base, int32_t off, int32_t v)
     mem(A, 0, base, off);
     b4(A, (uint32_t)v);
 }
+
+#if QJS_WASM
+void ja_wpad(JAsm *A, uint32_t label)
+{
+    b4(A, 0xa9841f0f);                          /* nopl distance(%rcx, %rbp, 4): nothing else makes this */
+    ja_need_fix(A, A->len, label, 0);
+    b4(A, 0);
+}
+#endif
 
 void ja_prologue(JAsm *A, uint32_t size)
 {
