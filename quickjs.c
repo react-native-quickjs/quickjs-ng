@@ -78989,8 +78989,10 @@ static int regvm_homes_mode(void)
 /* The parser emits a debugger trap per statement when a debugger is attached
    at parse time, and a trap changes the register bytecode and its digest, so a
    unit built with the interface on binds against a different program than the
-   one that runs. AOT is release-only. */
-#if QJS_AOT && JS_ENABLE_DEBUGGER
+   one that runs. AOT is release-only. An engine without the compiler
+   (QJS_JIT_AHEAD) may have the interface, for WebAssembly, as long as no
+   compiled JavaScript is linked into it. */
+#if QJS_AOT && JS_ENABLE_DEBUGGER && !QJS_JIT_AHEAD
 #error "QJS_AOT cannot be combined with JS_ENABLE_DEBUGGER"
 #endif
 #if QJS_AOT_GEN && !QJS_REGVM
