@@ -16624,7 +16624,8 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
     int32_t v;
     unsigned int op;
 
-    *col = 1;
+    /* without a table the whole function has the function's own position */
+    *col = max_int(1, b->col_num);
     p = b->pc2line_buf;
     if (!p)
         goto fail;
