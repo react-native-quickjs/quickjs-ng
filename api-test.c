@@ -2729,6 +2729,12 @@ static void large_functions_from_bytecode(void)
     }
 }
 
+static void free_owned(JSRuntime *rt, void *opaque, const uint8_t *buf)
+{
+    ++*(int *)opaque;
+    free((void *)buf);
+}
+
 /* a function read lazily gets its body at its first call; an accessor or a comparator that is asked for before that behaves the same */
 static void lazy_function_bodies(void)
 {
@@ -2753,6 +2759,7 @@ static void lazy_function_bodies(void)
         uint8_t *buf;
         size_t len;
         JSValue v;
+        int freed[4] = { 0 };
 
         v = JS_Eval(ctx, code, strlen(code), "a", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
         assert(!JS_IsException(v));
@@ -2773,9 +2780,33 @@ static void lazy_function_bodies(void)
             JS_FreeValue(ctx1, v);
             JS_FreeContext(ctx1);
         }
+        /* a buffer that is given away comes back once, when nothing reads from it any more */
+        for (k = 0; k < 4; k++) {
+            JSContext *ctx1 = JS_NewContext(rt);
+            uint8_t *own = malloc(len);
+            const char *str;
+
+            memcpy(own, buf, len);
+            if (k == 3)
+                own[0] ^= 1; /* another version */
+            v = JS_ReadObjectOwned(ctx1, own, len, JS_READ_OBJ_BYTECODE | (k ? JS_READ_OBJ_LAZY : 0), free_owned, &freed[k]);
+            assert(JS_IsException(v) == (k == 3));
+            assert(freed[k] == (k == 0 || k == 3));
+            if (k == 1 || k == 0) {
+                v = JS_EvalFunction(ctx1, v);
+                str = JS_ToCString(ctx1, v);
+                assert(str && !strcmp(str, want));
+                JS_FreeCString(ctx1, str);
+            }
+            JS_FreeValue(ctx1, JS_GetException(ctx1));
+            JS_FreeValue(ctx1, v);
+            JS_FreeContext(ctx1);
+        }
         js_free(ctx, buf);
         JS_FreeContext(ctx);
         JS_FreeRuntime(rt);
+        for (k = 0; k < 4; k++)
+            assert(freed[k] == 1);
     }
 }
 

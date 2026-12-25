@@ -2731,7 +2731,9 @@ typedef struct JSLazySource {
     int ref_count;
     const uint8_t *buf; /* the payload; owned unless borrow_buf */
     size_t buf_len;
-    bool borrow_buf; /* caller guarantees buf outlives every lazy function */
+    bool borrow_buf; /* the caller's: it outlives every lazy function, or free_buf is called when the last one is gone */
+    JSFreeBytecodeFunc *free_buf;
+    void *free_buf_opaque;
     /* Interned atoms, one reference held per populated entry. With
        atom_offset set, entries start as JS_ATOM_NULL and are filled in on
        first use -- a bundle only interns the atoms its executed code names. */
@@ -110653,7 +110655,9 @@ static void js_lazy_source_free(JSRuntime *rt, JSLazySource *src)
 #if QJS_REGVM
     pk_free(rt, src->pack);
 #endif
-    if (!src->borrow_buf)
+    if (src->free_buf)
+        src->free_buf(rt, src->free_buf_opaque, src->buf);
+    else if (!src->borrow_buf)
         js_free_rt(rt, (uint8_t *)src->buf);
     js_free_rt(rt, src);
 }
@@ -110888,8 +110892,8 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
     return ret;
 }
 
-JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
-                       int flags, JSSABTab *psab_tab)
+static JSValue js_read_object(JSContext *ctx, const uint8_t *buf, size_t buf_len, int flags, JSSABTab *psab_tab,
+                              JSFreeBytecodeFunc *free_buf, void *free_buf_opaque)
 {
     BCReaderState ss, *s = &ss;
     JSValue obj;
@@ -110965,6 +110969,9 @@ JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
             /* Caller guarantees the payload outlives every lazy function. */
             src->buf = buf;
             src->borrow_buf = true;
+            src->free_buf = free_buf;
+            src->free_buf_opaque = free_buf_opaque;
+            free_buf = NULL;
         } else {
             uint8_t *copy = js_malloc(ctx, buf_len);
             if (!copy) {
@@ -111025,13 +111032,29 @@ JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
         js_free(ctx, s->sab_tab);
     }
     bc_reader_free(s);
+    if (free_buf)
+        free_buf(ctx->rt, free_buf_opaque, buf);
     return obj;
+}
+
+JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
+                       int flags, JSSABTab *psab_tab)
+{
+    return js_read_object(ctx, buf, buf_len, flags, psab_tab, NULL, NULL);
 }
 
 JSValue JS_ReadObject(JSContext *ctx, const uint8_t *buf, size_t buf_len,
                       int flags)
 {
-    return JS_ReadObject2(ctx, buf, buf_len, flags, NULL);
+    return js_read_object(ctx, buf, buf_len, flags, NULL, NULL, NULL);
+}
+
+JSValue JS_ReadObjectOwned(JSContext *ctx, const uint8_t *buf, size_t buf_len, int flags,
+                           JSFreeBytecodeFunc *free_func, void *opaque)
+{
+    if (flags & JS_READ_OBJ_LAZY)
+        flags |= JS_READ_OBJ_BORROW;
+    return js_read_object(ctx, buf, buf_len, flags, NULL, free_func, opaque);
 }
 
 /*******************************************************************/

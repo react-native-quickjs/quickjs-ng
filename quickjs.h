@@ -1721,6 +1721,12 @@ JS_EXTERN uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst o
 JS_EXTERN JSValue JS_ReadObject(JSContext *ctx, const uint8_t *buf, size_t buf_len, int flags);
 JS_EXTERN JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
                                  int flags, JSSABTab *psab_tab);
+typedef void JSFreeBytecodeFunc(JSRuntime *rt, void *opaque, const uint8_t *buf);
+/* As JS_ReadObject, but nothing is copied: `buf` has to stay as it is until `free_func` is called with it, also when reading fails. With
+   JS_READ_OBJ_LAZY that is when no function is left that was not read yet, at the latest in JS_FreeRuntime(), otherwise before this returns.
+   A mapped file is read only where the program goes. */
+JS_EXTERN JSValue JS_ReadObjectOwned(JSContext *ctx, const uint8_t *buf, size_t buf_len, int flags,
+                                     JSFreeBytecodeFunc *free_func, void *opaque);
 /* instantiate and evaluate a bytecode function. Only used when
    reading a script or module with JS_ReadObject() */
 JS_EXTERN JSValue JS_EvalFunction(JSContext *ctx, JSValue fun_obj);
