@@ -2392,6 +2392,10 @@ typedef struct JSFunctionBytecode {
     uint32_t lazy_len;
 #if QJS_REGVM
     uint32_t lazy_atom; /* the number of the first atom a packed body introduces */
+    /* The constants, variables and code of a function read lazily from a packed file: allocated when its body is read, as most functions of
+       a bundle never are. Until then `cpool`, `vardefs` and `regvm_code` are NULL whatever the counts say. NULL if they are in the function's
+       own allocation. */
+    void *body_block;
     /* Register bytecode for this function: a self pointer into the function's
        allocation, or NULL when the register backend could not lower it. */
     int regvm_len;
@@ -15157,7 +15161,7 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
         {
             JSFunctionBytecode *b = (JSFunctionBytecode *)gp;
             int i;
-            for(i = 0; i < b->cpool_count; i++) {
+            for(i = 0; i < b->cpool_count && b->cpool; i++) {
                 JS_MarkValue(rt, b->cpool[i], mark_func);
             }
             if (b->realm)
@@ -16296,6 +16300,9 @@ static void compute_bytecode_size(JSFunctionBytecode *b, JSMemoryUsage_helper *h
         js_func_size += 2 * REGVM_PIC_WAYS * (size_t)b->regvm_pic_count * sizeof(JSShape *);
         memory_used_count++;
     }
+#endif
+#if QJS_REGVM
+    memory_used_count += b->body_block != NULL;
 #endif
     memory_used_count++;
     if (b->source_text) {
@@ -103667,8 +103674,11 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
             JS_FreeAtomRT(rt, b->vardefs[i].var_name);
         }
     }
-    for(i = 0; i < b->cpool_count; i++)
+    for(i = 0; i < b->cpool_count && b->cpool; i++)
         JS_FreeValueRT(rt, b->cpool[i]);
+#if QJS_REGVM
+    js_free_rt(rt, b->body_block);
+#endif
 
     for(i = 0; i < b->closure_var_count; i++) {
         JSClosureVar *cv = &b->closure_var[i];
@@ -109804,11 +109814,11 @@ static void js_unread_function_body(JSRuntime *rt, JSFunctionBytecode *b, const 
     b->regvm_var_count = head->regvm_var_count;
     b->regvm_pic_count = head->regvm_pic_count;
 #endif
-    for (i = 0; i < b->local_count; i++)
+    for (i = 0; i < b->local_count && b->vardefs; i++)
         JS_FreeAtomRT(rt, b->vardefs[i].var_name);
-    if (b->local_count)
+    if (b->vardefs)
         memset(b->vardefs, 0, sizeof(b->vardefs[0]) * b->local_count);
-    for (i = 0; i < b->cpool_count; i++) {
+    for (i = 0; i < b->cpool_count && b->cpool; i++) {
         JSValue val = b->cpool[i];
 
         b->cpool[i] = JS_UNDEFINED;
@@ -109835,6 +109845,31 @@ static void js_unread_function_body(JSRuntime *rt, JSFunctionBytecode *b, const 
     b->argv_safe = head->argv_safe;
     b->is_lazy = true;
 }
+
+#if QJS_REGVM
+/* The memory for a body that is about to be read from a packed file: the constants, the variables, the code. js_function_layout has checked
+   the sizes. */
+static int js_alloc_body(JSContext *ctx, JSFunctionBytecode *b)
+{
+    size_t vardefs = b->cpool_count * sizeof(JSValue), code = vardefs + b->local_count * sizeof(JSVarDef);
+    uint8_t *p = js_malloc(ctx, code + b->regvm_len);
+    int i;
+
+    if (!p)
+        return -1;
+    b->body_block = p;
+    if (b->cpool_count)
+        b->cpool = (JSValue *)p;
+    for (i = 0; i < b->cpool_count; i++)
+        b->cpool[i] = JS_UNDEFINED;
+    if (b->local_count) {
+        b->vardefs = (JSVarDef *)(p + vardefs);
+        memset(b->vardefs, 0, code - vardefs);
+    }
+    b->regvm_code = p + code;
+    return 0;
+}
+#endif
 
 /* Deserializes a function body that was skipped at read time.
  *
@@ -109906,11 +109941,12 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
     b->is_lazy = false;
 
 #if QJS_REGVM
-    if (s->pack)
+    if (s->pack) {
         s->pack_positions = b->lazy_has_debug;
-    if (s->pack)
-        ret = pk_read_body(s, b, b->lazy_len);
-    else
+        ret = js_alloc_body(ctx, b);
+        if (!ret)
+            ret = pk_read_body(s, b, b->lazy_len);
+    } else
 #endif
     ret = JS_ReadFunctionBodyBounded(s, b, b->lazy_len, b->local_count,
                                      layout.byte_code_offset,
@@ -109955,6 +109991,15 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
             js_lazy_source_free(ctx->rt, src);
     } else {
         js_unread_function_body(ctx->rt, b, &before);
+#if QJS_REGVM
+        if (src->pack) {
+            js_free(ctx, b->body_block);
+            b->body_block = NULL;
+            b->cpool = NULL;
+            b->vardefs = NULL;
+            b->regvm_code = NULL;
+        }
+#endif
     }
     return ret;
 }
