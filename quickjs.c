@@ -77085,6 +77085,7 @@ typedef struct JSRegIR {
     int aw_n;          /* number of values the index covers (0 = disabled) */
     int aw_scanned;    /* instructions already folded into the index */
     int aw_last_win;   /* last instruction naming the call window, or -1 */
+    uint8_t scratch_known; /* 0, or 1 more than what regvm_uses_scratch says */
     const JSRegRopInfo *ri; /* the runtime's per-opcode operand facts */
     /* Each value's register-operand use count plus its phi uses, saturated at
        8 (the largest limit a pass asks for), kept while no instruction is
@@ -89339,6 +89340,9 @@ static void regvm_unmap_atoms(uint8_t *code, int len, int wide, int n,
 static int regvm_uses_scratch(const JSRegIR *ir)
 {
     int i;
+
+    if (ir->scratch_known)
+        return ir->scratch_known - 1;
     for (i = 0; i < ir->n_insns; i++) {
         unsigned m = ir->ri[ir->insns[i].rop].rmask;
         for (; m; m &= m - 1)
@@ -91244,6 +91248,8 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
 {
     uint8_t *code = NULL;
     int *insn_pc = NULL;
+    uint8_t *insn_size = NULL;
+    int *branches = NULL, n_branches = 0; /* the instructions with a short branch */
     int *targets = NULL;
     int n_targets = 0;
     uint8_t *is_start = NULL;
@@ -91278,7 +91284,9 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
     }
 
     insn_pc = lower_malloc(ctx, (ir->n_insns > 0 ? ir->n_insns : 1) * sizeof(int));
-    if (!insn_pc)
+    insn_size = lower_malloc(ctx, ir->n_insns + 1);
+    branches = lower_malloc(ctx, (ir->n_insns + 1) * sizeof(int));
+    if (!insn_pc || !insn_size || !branches)
         goto done;
     /* Encoding selection: start narrow where operands fit, lay out, and widen
        only the branches that now overflow, repeating until stable. Widths only
@@ -91368,22 +91376,26 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
                 b < REGVM_NARROW_REG_MAX)
                 in->rop = ROP_inc_branch_lt_s;
         }
+        if (ir->ri[in->rop].size[wide != 0] == 0xff) {
+            JS_ThrowInternalError(ctx, "regvm: opcode %d has no format", in->rop);
+            goto done;
+        }
+        insn_size[i] = 1 + ir->ri[in->rop].size[wide != 0];
+        if (ir->ri[in->rop].narrow && strchr(regvm_rop_fmt[in->rop], 't'))
+            branches[n_branches++] = i;
     }
     for (;;) {
-        int changed = 0;
+        int changed = 0, j;
 
-        code_len = 0;
-        for (i = 0; i < ir->n_insns; i++) {
-            int sz = ir->ri[ir->insns[i].rop].size[wide != 0];
-            if (sz == 0xff) {
-                JS_ThrowInternalError(ctx, "regvm: opcode %d has no format", ir->insns[i].rop);
-                goto done;
-            }
+        for (i = code_len = 0; i < ir->n_insns; i++) {
             insn_pc[i] = code_len;
-            code_len += 1 + sz;
+            code_len += insn_size[i];
         }
-        for (i = 0; i < ir->n_insns; i++) {
-            JSRegInsn *in = &ir->insns[i];
+        for (j = 0; j < n_branches; j++) {
+            JSRegInsn *in;
+
+            i = branches[j];
+            in = &ir->insns[i];
             const char *fmt = regvm_rop_fmt[in->rop];
             int sz;
 
@@ -91411,6 +91423,7 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
                         rc = REGVM_REFUSED;
                         goto done;
                     }
+                    insn_size[i] = 1 + ir->ri[in->rop].size[wide != 0];
                     changed = 1;
                     break;
                 }
@@ -91757,6 +91770,8 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
     rc = 0;
  done:
     js_free(ctx, code);
+    lower_free(ctx, insn_size);
+    lower_free(ctx, branches);
     lower_free(ctx, insn_pc);
     lower_free(ctx, targets);
     lower_free(ctx, is_start);
@@ -95259,7 +95274,7 @@ static int regvm_win_size(const JSRegIR *ir)
    optimized program has too many sites. */
 static int regvm_slots_and_sites(JSFunctionDef *fd, JSRegIR *ir)
 {
-    int i, n_sites = 0;
+    int i, n_sites = fd->regvm_pic_count; /* of the instructions before these */
 
     for (i = 0; i < ir->n_insns; i++) {
         JSRegInsn *in = &ir->insns[i];
@@ -95438,6 +95453,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     ir.fuse_hint = 0;
     ir.cap = 0;
     ir.big_args = 0;
+    ir.scratch_known = 0;
     ir.own_init = NULL;
     ir.own_undef = NULL;
     ir.aw_def = NULL;
@@ -96211,6 +96227,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     if (!fd->regvm_baseline && !fd->regvm_unfused)
         regvm_fuse_pairs(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                          bstart, n_blocks);
+    fd->regvm_pic_count = 0;
     if (regvm_slots_and_sites(fd, &ir)) {
         /* More than 65,535 property sites in one function: refuse. */
         unc_why = "too many PIC sites";
@@ -100070,6 +100087,7 @@ static int regvm_baseline_spill(JSContext *ctx, JSRegIR *ir,
 /* Writes the program when every depth has a register. The value at depth d is in register d all the time, so an instruction finds its operands
    from the depth alone, and a jump moves nothing. What each instruction means is in regvm_lower_insn, as for the optimized programs.
    Returns -1 with an exception, or with the reason in `pwhy` if there is no program. */
+#define REGVM_PASS_INSNS 256
 static int regvm_baseline_walk(JSContext *ctx, JSFunctionDef *fd, const JSRegBaseline *B, int cycle_reg, const char **pwhy)
 {
     const uint8_t *bc = B->bc;
@@ -100170,8 +100188,21 @@ static int regvm_baseline_walk(JSContext *ctx, JSFunctionDef *fd, const JSRegBas
 
     if (regvm_ctl_bound(ctx, &ir, bc, B->bc_len, B->n_blocks, B->bstart, B->succ, ctl_ops, &fd->regvm_ctl_count))
         goto done;
-    regvm_slots_and_sites(fd, &ir);
-    win_size = regvm_win_size(&ir);
+    /* the passes that look at each instruction alone go together over a part that the cache holds */
+    fd->regvm_pic_count = 0;
+    win_size = 0;
+    for (i = j = 0; i < ir.n_insns; i += REGVM_PASS_INSNS) {
+        JSRegIR part = ir;
+        int w;
+
+        part.insns = ir.insns + i;
+        part.n_insns = min_int(ir.n_insns - i, REGVM_PASS_INSNS);
+        regvm_slots_and_sites(fd, &part);
+        w = regvm_win_size(&part);
+        win_size = max_int(win_size, w);
+        j |= regvm_uses_scratch(&part);
+    }
+    ir.scratch_known = 1 + j;
     regvm_baseline_layout(B->max_depth, win_size, &L);
     if (L.V != B->max_depth + 1) {
         JS_ThrowInternalError(ctx, "regvm: a call window of %d registers", win_size);
