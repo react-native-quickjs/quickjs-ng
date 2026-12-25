@@ -107,7 +107,7 @@ export const rcall = i => [0x12, u32(i)], rcallInd = (type, table = 0) => [0x13,
 export const br = i => [0x0c, u32(i)], brIf = i => [0x0d, u32(i)];
 export const brTable = (list, other) => [0x0e, vec(list.map(u32)), u32(other)];
 // The type of a block: nothing, a value type, or the index of a function type as { type: n }.
-const bt = t => (t === undefined ? 0x40 : typeof t === 'object' ? s64(t.type) : t);
+const bt = t => (t === undefined ? 0x40 : t.type !== undefined ? s64(t.type) : t);
 export const block = (t, ...code) => [0x02, bt(t), code, 0x0b];
 export const loop = (t, ...code) => [0x03, bt(t), code, 0x0b];
 export const iff = (t, then, other) => [0x04, bt(t), then, other === undefined ? [] : [0x05, other], 0x0b];
@@ -126,6 +126,11 @@ export const memCopy = [0xfc, 10, 0, 0], memFill = [0xfc, 11, 0];
 export const tabInit = (seg, t = 0) => [0xfc, 12, u32(seg), u32(t)], elemDrop = seg => [0xfc, 13, u32(seg)];
 export const tabCopy = (d = 0, s = 0) => [0xfc, 14, u32(d), u32(s)];
 export const tabGrow = t => [0xfc, 15, u32(t)], tabSize = t => [0xfc, 16, u32(t)], tabFill = t => [0xfc, 17, u32(t)];
+// Types: a reference to type `i` of the module, or to a kind of things by its byte; never null, or maybe. And the null of such a type.
+export const NOFUNC = 0x73, NOEXTERN = 0x72, NOEXN = 0x74;
+export const ref = i => [0x64, i >= 0x40 && i < 0x80 ? i : s64(i)], refOrNull = i => [0x63, i >= 0x40 && i < 0x80 ? i : s64(i)], nullOf = i => [0xd0, s64(i)];
+export const callRef = i => [0x14, u32(i)], rcallRef = i => [0x15, u32(i)];
+export const refAsNonNull = 0xd4, brOnNull = i => [0xd5, u32(i)], brOnNonNull = i => [0xd6, u32(i)];
 export const refNull = t => [0xd0, t], refIsNull = 0xd1, refFunc = i => [0xd2, u32(i)];
 
 // ---- modules ----
@@ -151,9 +156,22 @@ export class Mod {
   }
   type(params, results) {
     const t = flat([0x60, vec(params), vec(results)]), key = String(t);
-    let i = this.types.findIndex(x => String(x) === key);
-    if (i < 0) i = this.types.push(t) - 1;
+    let i = 0;
+    for (const x of this.types) {
+      if (String(x) === key) return i;
+      i += x.many ?? 1;
+    }
+    this.types.push(t);
     return i;
+  }
+  // Function types that know each other: a list of { params, results, sup, open }. Returns the number of the first one.
+  rec(list) {
+    const first = this.types.reduce((n, t) => n + (t.many ?? 1), 0);
+    const t = [0x4e, vec(list.map(({ params = [], results = [], sup, open }) =>
+      [sup !== undefined || open ? [open ? 0x50 : 0x4f, vec(sup === undefined ? [] : [u32(sup)])] : [], 0x60, vec(params), vec(results)]))];
+    t.many = list.length;
+    this.types.push(t);
+    return first;
   }
   import(mod, name, kind, desc) {
     this.imports.push([str(mod), str(name), kind, desc]);
@@ -166,8 +184,12 @@ export class Mod {
   importTag(mod, name, params) { return this.import(mod, name, TAG, [0, u32(this.type(params, []))]); }
   // `locals`: a list of types. The code may use the function's own number, which is what is returned.
   func(params, results, locals, code, name) {
+    return this.funcOf(this.type(params, results), locals, code, name);
+  }
+  // one whose type is number `type`
+  funcOf(type, locals, code, name) {
     const i = this.n[FUNC]++;
-    this.funcs.push({ type: this.type(params, results), locals, code });
+    this.funcs.push({ type, locals, code });
     if (name !== undefined) this.export(name, FUNC, i);
     return i;
   }

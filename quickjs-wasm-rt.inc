@@ -29,6 +29,7 @@
 #define JW_INTERP_CALLS 8               /* a function without loops is compiled for its next call after so many */
 #define JW_WAITING          ((size_t)64 << 20)  /* bytes the thread puts aside before it stops */
 #define JW_KEEP_MIN         4096
+#define JW_MAX_SIGS         (1u << 21)      /* a reference to a type has so many bits for its number */
 #define JW_NO_CODE          0xffffffffu     /* instead of the offset of a function's code: it is interpreted */
 #define JW_NARG_G           (JJ_X64 ? 6 : 8)    /* registers for arguments that are no floating-point numbers */
 #define JW_ARGS             32              /* values of a call that need no memory of their own */
@@ -36,8 +37,6 @@
 _Static_assert(sizeof(JSValue) == 8, "a reference is one word in compiled code");
 
 enum { JO_MODULE, JO_INSTANCE, JO_MEMORY, JO_TABLE, JO_GLOBAL, JO_TAG, JO_EXCEPTION, JO_FUNC, JO_COMPILE_ERROR, JO_LINK_ERROR, JO_RUNTIME_ERROR, JO_COUNT };
-
-typedef struct JWSig { uint32_t np, nr, next; uint8_t *v; } JWSig;
 
 /* Where the code of one module is going to be kept. */
 typedef struct JWCacheJob { int dir; JSWasmCache cache; uint8_t key[32]; } JWCacheJob;
@@ -58,9 +57,9 @@ typedef struct JWStore {
     uint32_t enters;                /* calls so far */
     uint64_t *results;
     union JWSlot *frames, *flim;    /* of interpreted functions: the block for them, and its end; what is used ends at ftop */
-    JWSig *sigs;
+    JWGroups groups;                /* the types of all modules. References to types have their numbers here, not those in the module */
+    JWType **sigs;
     uint32_t nsigs, capsigs;
-    uint32_t sighash[256];          /* the index + 1 */
     JSValue *keep;
     uint32_t nkeep, capkeep, limkeep;
     struct list_head owners;
@@ -85,7 +84,8 @@ typedef struct JWMemory {
 
 typedef struct JWTable {
     uint32_t refs;                  /* the object, the instances */
-    uint8_t type, has_max;
+    JWVal type;
+    uint8_t has_max;
     uint32_t n, cap, max;
     uint64_t *v;
     uint32_t pairs;                 /* so many JWPairs are behind the entries */
@@ -94,14 +94,14 @@ typedef struct JWTable {
     struct list_head users;         /* JWTabUser */
 } JWTable;
 
-typedef struct JWGlobal { uint64_t v, high /* of a vector */; JSValue hold; uint8_t type, mut; } JWGlobal;
+typedef struct JWGlobal { uint64_t v, high /* of a vector */; JSValue hold; JWVal type; uint8_t mut; } JWGlobal;
 
 /* A tag is known by its address. */
 typedef struct JWTag {
     uint32_t refs;                  /* its object, the instances, the exceptions */
     uint32_t np, words;             /* a vector has two */
     void *link;                     /* its object, not counted */
-    uint8_t v[];                    /* the types of its values */
+    JWVal v[];                      /* the types of its values */
 } JWTag;
 /* An exception: the words of its values, then for each value what a reference holds on to. It never has the tag of JavaScript's values when it is
    thrown: what is thrown then is the value. */
@@ -173,9 +173,7 @@ static inline uint64_t *jw_slot(JWInstance *in, uint32_t i) { return (uint64_t *
 static inline JWTabRef *jw_tabref(JWInstance *in, uint32_t i) { return (JWTabRef *)(void *)((uint8_t *)in + jw_off_tab(in->own->m, i)); }
 static inline const JWType *jw_type_of(const JWFunc *f)
 {
-    const JWModule *m = jw_home(f)->own->m;
-
-    return &m->types[m->ftype[f->idx & JWF_IDX]];
+    return jw_home(f)->own->ctx->rt->wasm->sigs[f->sig];
 }
 /* The function a reference names: never the copy an importing instance has. */
 static inline JWFunc *jw_origin(JWFunc *f) { return f->idx & JWF_COPY ? (JWFunc *)f->link : f; }
@@ -811,21 +809,25 @@ static JWFunc *jw_exported(JSContext *ctx, JSValueConst v)
 }
 
 /* What has to be counted so that a reference stays good: a new reference to it. */
-static JSValue jw_hold(int type, uint64_t v)
+static JSValue jw_hold(JWVal type, uint64_t v)
 {
-    if (type == JWT_EXTERNREF || (type == JWT_EXNREF && v != 0))
+    if (jw_top(type) == JWT_EXTERNREF || (jw_top(type) == JWT_EXNREF && v != 0))
         return js_dup((JSValue)v);
-    if (type == JWT_FUNCREF && v != 0)
+    if (jw_top(type) == JWT_FUNCREF && v != 0)
         return js_dup(JS_MKPTR(JS_TAG_OBJECT, jw_home((JWFunc *)(uintptr_t)v)->own->obj));
     return JS_UNDEFINED;
 }
 
 static JSValue jw_no_vector(JSContext *ctx) { return JS_ThrowTypeError(ctx, "a value of type v128 or exnref cannot be passed to or from JavaScript"); }
 
+static uint32_t jw_super(const void *st, uint32_t i) { return ((const JWStore *)st)->sigs[i]->super; }
+static int jw_rsub(const JWStore *st, JWVal a, JWVal b) { return jw_subtype(a, b, jw_super, st); }
+static inline JWVal jw_sig_ref(uint32_t sig) { return JWT_FUNCREF | JWR_NONNULL | (sig + 1) << JWR_SHIFT; }
+
 /* The value as compiled code has it. No reference is taken. */
-static int jw_from_js(JSContext *ctx, int type, JSValueConst v, uint64_t *out)
+static int jw_from_js(JSContext *ctx, JWVal type, JSValueConst v, uint64_t *out)
 {
-    switch (type) {
+    switch (jw_top(type)) {
     case JWT_I32: {
         int32_t i;
 
@@ -860,7 +862,8 @@ static int jw_from_js(JSContext *ctx, int type, JSValueConst v, uint64_t *out)
     case JWT_FUNCREF: {
         JWFunc *f = NULL;
 
-        if (!JS_IsNull(v) && (f = jw_exported(ctx, v)) == NULL) {
+        if (JS_IsNull(v) ? (type & JWR_NONNULL) != 0 :
+            (f = jw_exported(ctx, v)) == NULL || !jw_rsub(ctx->rt->wasm, jw_sig_ref(jw_origin(f)->sig), type)) {
             JS_ThrowTypeError(ctx, "WebAssembly objects are opaque: function-typed object expected");
             return -1;
         }
@@ -871,14 +874,18 @@ static int jw_from_js(JSContext *ctx, int type, JSValueConst v, uint64_t *out)
         jw_no_vector(ctx);
         return -1;
     default:
+        if (JS_IsNull(v) ? (type & JWR_NONNULL) != 0 : jw_kind(type) == JWT_NOEXTERN) {
+            JS_ThrowTypeError(ctx, "type incompatibility when transforming from/to JS");
+            return -1;
+        }
         *out = (uint64_t)v;
         return 0;
     }
 }
 
-static JSValue jw_to_js(JSContext *ctx, int type, uint64_t v)
+static JSValue jw_to_js(JSContext *ctx, JWVal type, uint64_t v)
 {
-    switch (type) {
+    switch (jw_top(type)) {
     case JWT_I32: return js_int32((int32_t)(uint32_t)v);
     case JWT_I64: return JS_NewBigInt64(ctx, (int64_t)v);
     case JWT_F32: {
@@ -900,7 +907,7 @@ static JSValue jw_to_js(JSContext *ctx, int type, uint64_t v)
 }
 
 /* Values are stored with the size of their type, so that nothing is read that was not written. */
-static uint64_t jw_read(const uint64_t *p, int type)
+static uint64_t jw_read(const uint64_t *p, JWVal type)
 {
     return type == JWT_I32 || type == JWT_F32 ? *(const uint32_t *)(const void *)p : *p;
 }
@@ -977,7 +984,7 @@ static JSValue jw_call(JSContext *ctx, JWFunc *f, const uint64_t *a)
     st->csp = cprev;
     st->ftop = top != NULL ? top : st->frames;
     if (ok) {
-        const uint8_t *rt_ = t->v + t->np;
+        const JWVal *rt_ = t->v + t->np;
 
         if (t->nr == 0) {
             ret = JS_UNDEFINED;
@@ -1052,7 +1059,7 @@ done:
 /* Several results come as a list. They are converted one after the other, which may run anything, so no value is on its way in the meantime. */
 static int jw_host_results(JSContext *ctx, const JWType *t, JSValueConst res, uint64_t *w, JSValue *list)
 {
-    const uint8_t *rt_ = t->v + t->np;
+    const JWVal *rt_ = t->v + t->np;
     int64_t n;
     uint32_t i;
 
@@ -1085,7 +1092,7 @@ static uint64_t jw_host_call(JWFunc *f, JWRegs *r, const uint64_t *stk)
     JSRuntime *rt = ctx->rt;
     JWStore *st = rt->wasm;
     const JWType *t = jw_type_of(f);
-    const uint8_t *rt_ = t->v + t->np;
+    const JWVal *rt_ = t->v + t->np;
     JSValue small[JW_ARGS], *a = small, res = JS_EXCEPTION, list = JS_UNDEFINED;
     uint64_t w_small[JW_ARGS], *w = w_small;
     uint32_t i, g = 0, d = 0, n = 0, room = t->np > t->nr ? t->np : t->nr, made = 0;
@@ -1926,7 +1933,7 @@ static void jw_table_set(JSRuntime *rt, JWTable *t, uint32_t i, uint64_t v)
 {
     JSValue h = jw_hold(t->type, v), old;
 
-    if (t->type == JWT_EXTERNREF) {
+    if (jw_top(t->type) == JWT_EXTERNREF) {
         old = (JSValue)t->v[i];
     } else {
         old = t->hold[i];
@@ -1960,7 +1967,7 @@ static int64_t jw_table_grow(JSRuntime *rt, JWTable *t, uint32_t n, uint64_t v)
         if (cap > most)
             cap = most;
         /* the values last: their address is in the instances, which are told of it below */
-        if (t->type != JWT_EXTERNREF) {
+        if (jw_top(t->type) != JWT_EXTERNREF) {
             p = js_realloc_rt(rt, t->hold, cap * sizeof(*t->hold));
             if (p == NULL)
                 return -1;
@@ -1976,7 +1983,7 @@ static int64_t jw_table_grow(JSRuntime *rt, JWTable *t, uint32_t n, uint64_t v)
         JSValue h = jw_hold(t->type, v);
 
         t->v[i] = v;
-        if (t->type != JWT_EXTERNREF)
+        if (jw_top(t->type) != JWT_EXTERNREF)
             t->hold[i] = h;
     }
     t->n = old + n;
@@ -1989,14 +1996,14 @@ static int64_t jw_table_grow(JSRuntime *rt, JWTable *t, uint32_t n, uint64_t v)
     return old;
 }
 
-static JWTable *jw_table_new(JSContext *ctx, int type, uint32_t min, uint32_t max, int has_max, uint64_t fill)
+static JWTable *jw_table_new(JSContext *ctx, JWVal type, uint32_t min, uint32_t max, int has_max, uint64_t fill)
 {
     JWTable *t = js_mallocz(ctx, sizeof(*t));
 
     if (t == NULL)
         return NULL;
     t->refs = 1;
-    t->type = (uint8_t)type;
+    t->type = type;
     t->max = max;
     t->has_max = has_max != 0;
     init_list_head(&t->users);
@@ -2096,7 +2103,7 @@ static uint64_t jw_item(JWInstance *in, const JWElem *e, uint32_t i)
     switch (it->kind) {
     case JWI_FUNC: return (uintptr_t)jw_origin(jw_func(in, it->idx));
     case JWI_GLOBAL: return jw_global_read(in, it->idx);
-    default: return e->type == JWT_EXTERNREF ? (uint64_t)JS_NULL : 0;
+    default: return jw_top(e->type) == JWT_EXTERNREF ? (uint64_t)JS_NULL : 0;
     }
 }
 
@@ -2148,9 +2155,9 @@ static void jwh_GLOBAL_SET(JWInstance *in, uint32_t i, uint64_t v)
 
 /* ---- exceptions ---- */
 
-static JWTag *jw_tag_new(JSContext *ctx, const uint8_t *v, uint32_t n)
+static JWTag *jw_tag_new(JSContext *ctx, const JWVal *v, uint32_t n)
 {
-    JWTag *t = js_malloc(ctx, sizeof(*t) + n);
+    JWTag *t = js_malloc(ctx, sizeof(*t) + n * sizeof(*v));
     uint32_t i;
 
     if (t == NULL)
@@ -2211,7 +2218,8 @@ static int jw_exn_read(JSRuntime *rt, const JWExn *x, uint64_t *to, uint32_t ste
     uint32_t i;
 
     for (i = 0; i < x->tag->np; i++) {
-        int type = x->tag->v[i], two = type == JWT_V128;
+        JWVal type = x->tag->v[i];
+        int two = type == JWT_V128;
 
         memcpy(to, v, two ? 16 : 8);
         if (jw_is_ref(type)) {
@@ -2312,6 +2320,13 @@ static void jwh_THROW_REF(JWInstance *in, uint64_t v)
     jw_raise(in->own->ctx->rt);
 }
 
+/* A call through a table finds a function with another type than `type` of the module, which may have subtypes. */
+static void jwh_CHECK_SIG(JWInstance *in, JWFunc *f, uint32_t type)
+{
+    if (!jw_rsub(in->own->ctx->rt->wasm, jw_sig_ref(f->sig), jw_sig_ref(in->own->m->sigs[type])))
+        jw_trap(in, JWTR_CALL);
+}
+
 static const void *const jw_helpers[JWH_COUNT] = {
 #define X(n) [JWH_##n] = (const void *)jwh_##n,
     JW_HELPERS(X)
@@ -2322,41 +2337,75 @@ static const void *const jw_helpers[JWH_COUNT] = {
 
 /* ---- instances ---- */
 
-/* The number of a type in this runtime; equal types of all modules have the same. -1 without memory. */
-static int64_t jw_sig(JSRuntime *rt, const JWType *t)
+/* The type as the whole runtime knows it. */
+static JWVal jw_rtype(const JWModule *m, JWVal t)
+{
+    uint32_t i = t >> JWR_SHIFT;
+
+    return i == 0 ? t : (t & ((1u << JWR_SHIFT) - 1)) | (m->sigs[i - 1] + 1) << JWR_SHIFT;
+}
+
+/* Give the types of a module their numbers in this runtime; equal types of all modules have the same. -1 without memory. */
+static int jw_sigs(JSRuntime *rt, JWModule *m)
 {
     JWStore *st = rt->wasm;
-    uint32_t h = t->np * 31 + t->nr, i;
-    JWSig *s;
+    uint32_t g, i, k, n;
 
-    for (i = 0; i < t->np + t->nr; i++)
-        h = h * 33 + t->v[i];
-    h = (h ^ h >> 8 ^ h >> 16) & 255;
-    for (i = st->sighash[h]; i != 0; i = st->sigs[i - 1].next) {
-        s = &st->sigs[i - 1];
-        if (s->np == t->np && s->nr == t->nr && (t->np + t->nr == 0 || memcmp(s->v, t->v, t->np + t->nr) == 0))
-            return i - 1;
-    }
-    if (st->nsigs == st->capsigs) {
-        uint32_t cap = st->capsigs * 2 + 32;
-
-        s = js_realloc_rt(rt, st->sigs, cap * sizeof(*s));
-        if (s == NULL)
-            return -1;
-        st->sigs = s;
-        st->capsigs = cap;
-    }
-    s = &st->sigs[st->nsigs];
-    s->np = t->np;
-    s->nr = t->nr;
-    s->v = js_malloc_rt(rt, t->np + t->nr + 1);
-    if (s->v == NULL)
+    if (m->sigs != NULL)
+        return 0;
+    m->sigs = malloc((m->ntypes + 1) * sizeof(*m->sigs));
+    if (m->sigs == NULL)
         return -1;
-    if (t->np + t->nr != 0)
-        memcpy(s->v, t->v, t->np + t->nr);
-    s->next = st->sighash[h];
-    st->sighash[h] = ++st->nsigs;
-    return st->nsigs - 1;
+    for (g = 0; g < m->ntypes; g += n) {
+        int64_t first = m->types[g].canon;
+
+        n = m->types[g].ngroup;
+        if (first != g) {
+            memcpy(&m->sigs[g], &m->sigs[first], n * sizeof(*m->sigs));
+            continue;
+        }
+        if (st->nsigs + n > st->capsigs) {
+            uint32_t cap = st->capsigs * 2 + n + 32;
+            void *p = realloc(st->sigs, cap * sizeof(*st->sigs));
+
+            if (p == NULL)
+                goto fail;
+            st->sigs = p;
+            st->capsigs = cap;
+        }
+        /* as if they were new */
+        for (i = 0; i < n; i++)
+            m->sigs[g + i] = st->nsigs + i;
+        for (i = 0; i < n; i++) {
+            const JWType *t = &m->types[g + i];
+            JWType *u = malloc(sizeof(*u) + (t->np + t->nr) * sizeof(*u->v));
+
+            if (u == NULL)
+                break;
+            *u = *t;
+            u->v = (JWVal *)(void *)(u + 1);
+            u->super = t->super != 0 ? m->sigs[t->super - 1] + 1 : 0;
+            for (k = 0; k < t->np + t->nr; k++)
+                u->v[k] = jw_rtype(m, t->v[k]);
+            st->sigs[st->nsigs + i] = u;
+        }
+        first = i < n || st->nsigs + n > JW_MAX_SIGS ? -1 : jw_group(&st->groups, m, g, m->sigs, st->nsigs);
+        if (first == st->nsigs) {
+            st->nsigs += n;
+            continue;
+        }
+        while (i-- > 0)
+            free(st->sigs[st->nsigs + i]);
+        if (first < 0)
+            goto fail;
+        for (i = 0; i < n; i++)
+            m->sigs[g + i] = (uint32_t)first + i;
+    }
+    return 0;
+fail:
+    free(m->sigs);
+    m->sigs = NULL;
+    return -1;
 }
 
 static void jw_owner_put(JSRuntime *rt, JWOwner *own)
@@ -2481,7 +2530,7 @@ static void js_wasm_table_finalizer(JSRuntime *rt, JSValueConst val)
     if (t == NULL)
         return;
     for (i = 0; i < t->n; i++)
-        JS_FreeValueRT(rt, t->type == JWT_EXTERNREF ? (JSValue)t->v[i] : t->hold[i]);
+        JS_FreeValueRT(rt, jw_top(t->type) == JWT_EXTERNREF ? (JSValue)t->v[i] : t->hold[i]);
     t->n = 0;
     jw_table_put(rt, t);
 }
@@ -2493,7 +2542,7 @@ static void js_wasm_table_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mar
 
     if (t != NULL)
         for (i = 0; i < t->n; i++)
-            JS_MarkValue(rt, t->type == JWT_EXTERNREF ? (JSValue)t->v[i] : t->hold[i], mark_func);
+            JS_MarkValue(rt, jw_top(t->type) == JWT_EXTERNREF ? (JSValue)t->v[i] : t->hold[i], mark_func);
 }
 
 static void js_wasm_global_finalizer(JSRuntime *rt, JSValueConst val)
@@ -2613,14 +2662,14 @@ static JSValue jw_tag_object(JSContext *ctx, JWTag *t)
     return o;
 }
 
-static JSValue jw_global_object(JSContext *ctx, JSValueConst new_target, int type, int mut, uint64_t v)
+static JSValue jw_global_object(JSContext *ctx, JSValueConst new_target, JWVal type, int mut, uint64_t v)
 {
     JWGlobal *g = js_mallocz(ctx, sizeof(*g));
     JSValue o;
 
     if (g == NULL)
         return JS_EXCEPTION;
-    g->type = (uint8_t)type;
+    g->type = type;
     g->mut = mut != 0;
     g->v = v;
     g->hold = jw_hold(type, v);
@@ -2661,7 +2710,7 @@ static uint64_t jw_const(JWInstance *in, JWExpr x, uint64_t *high)
                 *high = jw_global_at(in, g)[1];
             break;
         }
-        case JWO_REF_NULL: v = jw_u8(&r) == JWT_EXTERNREF ? (uint64_t)JS_NULL : 0; break;
+        case JWO_REF_NULL: v = (uint64_t)jw_s33(&r); v = (int64_t)v < 0 && jw_top(v & 0x7f) == JWT_EXTERNREF ? (uint64_t)JS_NULL : 0; break;
         case JWO_REF_FUNC: v = (uintptr_t)jw_origin(jw_func(in, jw_u32(&r))); break;
         case JWO_I32_ADD: n -= 2; v = (uint32_t)(st[n] + st[n + 1]); break;
         case JWO_I32_SUB: n -= 2; v = (uint32_t)(st[n] - st[n + 1]); break;
@@ -2685,14 +2734,11 @@ static int jw_check_import(JSContext *ctx, const JWModule *m, uint32_t i, JSValu
     switch (im->kind) {
     case JWK_FUNC: {
         JWFunc *f = jw_exported(ctx, v);
-        const JWType *t = &m->types[m->ftype[im->idx]], *u;
 
         if (!JS_IsFunction(ctx, v)) {
             bad = "function import requires a callable";
-        } else if (f != NULL) {
-            u = jw_type_of(f);
-            if (t->np != u->np || t->nr != u->nr || (t->np + t->nr != 0 && memcmp(t->v, u->v, t->np + t->nr) != 0))
-                bad = "imported function does not match the expected type";
+        } else if (f != NULL && !jw_rsub(st, jw_sig_ref(jw_origin(f)->sig), jw_sig_ref(m->sigs[m->ftype[im->idx]]))) {
+            bad = "imported function does not match the expected type";
         }
         break;
     }
@@ -2702,7 +2748,7 @@ static int jw_check_import(JSContext *ctx, const JWModule *m, uint32_t i, JSValu
 
         if (t == NULL)
             bad = "table import requires a WebAssembly.Table";
-        else if (t->type != w->type)
+        else if (t->type != jw_rtype(m, w->type))
             bad = "imported table does not match the expected type";
         else if (t->n < w->lim.min)
             bad = "table import has fewer elements than the initial size";
@@ -2723,32 +2769,37 @@ static int jw_check_import(JSContext *ctx, const JWModule *m, uint32_t i, JSValu
     }
     case JWK_TAG: {
         const JWTag *g = JS_GetOpaque(v, st->cls[JO_TAG]);
-        const JWType *w = &m->types[m->tags[im->idx]];
+        const JWType *w = st->sigs[m->sigs[m->tags[im->idx]]];
 
         if (g == NULL)
             bad = "tag import requires a WebAssembly.Tag";
-        else if (g->np != w->np || (w->np != 0 && memcmp(g->v, w->v, w->np) != 0))
+        else if (g->np != w->np || (w->np != 0 && memcmp(g->v, w->v, w->np * sizeof(JWVal)) != 0))
             bad = "imported tag does not match the expected type";
         break;
     }
     default: {
         JWGlobal *g = JS_GetOpaque(v, st->cls[JO_GLOBAL]);
         const JWGlobalT *w = &m->globals[im->idx];
+        JWVal type;
+        uint64_t x;
 
         if (g != NULL) {
-            if (g->mut != w->mut || g->type != w->type)
+            type = jw_rtype(m, w->type);
+            if (g->mut != w->mut || (g->mut ? g->type != type : !jw_rsub(st, g->type, type)))
                 bad = "imported global does not match the expected type";
-        } else if (w->type == JWT_V128 || w->type == JWT_EXNREF) {
+        } else if (w->type == JWT_V128 || jw_top(w->type) == JWT_EXNREF) {
             bad = "imported v128 or exnref global must be a WebAssembly.Global object";
         } else if (w->mut) {
             bad = "imported mutable global must be a WebAssembly.Global object";
         } else if (w->type == JWT_I64) {
             if (!JS_IsBigInt(v))
                 bad = "global import must be a BigInt";
-        } else if (w->type == JWT_FUNCREF) {
-            if (!JS_IsNull(v) && jw_exported(ctx, v) == NULL)
-                bad = "imported funcref global must be null or an exported function";
-        } else if (w->type != JWT_EXTERNREF && !JS_IsNumber(v)) {
+        } else if (jw_is_ref(w->type)) {
+            if (jw_from_js(ctx, jw_rtype(m, w->type), v, &x)) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+                bad = "imported global of a reference type needs null or a reference of that type";
+            }
+        } else if (!JS_IsNumber(v)) {
             bad = "global import must be a number, valid Wasm reference, or WebAssembly.Global object";
         }
         break;
@@ -2792,7 +2843,7 @@ static int jw_fill(JSContext *ctx, JWInstance *in)
     JSRuntime *rt = ctx->rt;
     JWModule *m = in->own->m;
     const JWCodes *c = m->code;
-    uint32_t *sigs = (uint32_t *)(void *)((uint8_t *)in + jw_off_sig(m, 0)), i;
+    uint32_t i;
 
     in->stack_limit = jw_stack_limit(rt);
     in->poll = in->poll_loops = JW_POLL_EVERY;
@@ -2801,20 +2852,13 @@ static int jw_fill(JSContext *ctx, JWInstance *in)
     in->results = rt->wasm->results;
     in->catches = &rt->wasm->csp;
     memcpy(in->helper, jw_helpers, sizeof(jw_helpers));
-    for (i = 0; i < m->ntypes; i++) {
-        int64_t k = jw_sig(rt, &m->types[i]);
-
-        if (k < 0) {
-            JS_ThrowOutOfMemory(ctx);
-            return -1;
-        }
-        sigs[i] = (uint32_t)k;
-    }
+    if (m->ntypes != 0)
+        memcpy((uint8_t *)in + jw_off_sig(m, 0), m->sigs, m->ntypes * sizeof(*m->sigs));
     for (i = 0; i < m->nfuncs; i++) {
         JWFunc *f = jw_func(in, i), *o;
 
         f->idx = i;
-        f->sig = sigs[m->ftype[i]];
+        f->sig = m->sigs[m->ftype[i]];
         f->inst = in;
         if (i >= m->nimpf) {
             const uint8_t *p = NULL;
@@ -2876,10 +2920,10 @@ static int jw_make_parts(JSContext *ctx, JWInstance *in)
         if (i >= m->nimpt) {
             const JWTableT *w = &m->tables[i];
 
-            t = jw_table_new(ctx, w->type, w->lim.min, w->lim.max, w->lim.has_max, w->type == JWT_EXTERNREF ? (uint64_t)JS_NULL : 0);
+            t = jw_table_new(ctx, jw_rtype(m, w->type), w->lim.min, w->lim.max, w->lim.has_max, jw_top(w->type) == JWT_EXTERNREF ? (uint64_t)JS_NULL : 0);
             if (t == NULL)
                 return -1;
-            if (w->type == JWT_FUNCREF && !w->shared && !jw_table_pairs(ctx, t, m->nfuncs)) {
+            if (jw_top(w->type) == JWT_FUNCREF && !w->shared && !jw_table_pairs(ctx, t, m->nfuncs)) {
                 jw_table_put(ctx->rt, t);
                 return -1;
             }
@@ -2908,7 +2952,7 @@ static int jw_make_parts(JSContext *ctx, JWInstance *in)
             v = jw_const(in, w->init, &high);
         if (w->shared) {
             if (g == NULL) {
-                own->globs[i] = jw_global_object(ctx, JS_UNDEFINED, w->type, w->mut, v);
+                own->globs[i] = jw_global_object(ctx, JS_UNDEFINED, jw_rtype(m, w->type), w->mut, v);
                 if (JS_IsException(own->globs[i])) {
                     own->globs[i] = JS_UNDEFINED;
                     return -1;
@@ -2924,6 +2968,15 @@ static int jw_make_parts(JSContext *ctx, JWInstance *in)
                 own->hold[i] = jw_hold(w->type, v);
         }
     }
+    for (i = m->nimpt; i < m->ntables; i++)
+        if (m->tables[i].filled) {
+            JWTable *t = own->tabu[i].t;
+            uint64_t v = jw_const(in, m->tables[i].init, NULL);
+            uint32_t k;
+
+            for (k = 0; k < t->n; k++)
+                jw_table_set(ctx->rt, t, k, v);
+        }
     return 0;
 }
 
@@ -2939,7 +2992,7 @@ static JSValue jw_export_value(JSContext *ctx, JWInstance *in, const JWExport *e
     default:
         if (JS_IsUndefined(own->globs[e->idx])) {
             const JWGlobalT *w = &own->m->globals[e->idx];
-            JSValue g = jw_global_object(ctx, JS_UNDEFINED, w->type, w->mut, jw_global_read(in, e->idx));
+            JSValue g = jw_global_object(ctx, JS_UNDEFINED, jw_rtype(own->m, w->type), w->mut, jw_global_read(in, e->idx));
 
             if (JS_IsException(g))
                 return g;
@@ -3047,7 +3100,7 @@ static int jw_take_import(JSContext *ctx, JWInstance *in, const JWImport *im, JS
         if (JS_GetOpaque(v, ctx->rt->wasm->cls[JO_GLOBAL]) != NULL) {
             own->globs[im->idx] = v;
         } else {
-            int type = own->m->globals[im->idx].type;
+            JWVal type = jw_rtype(own->m, own->m->globals[im->idx].type);
             uint64_t *p = jw_slot(in, im->idx);
             /* numbers only: this runs nothing */
             int r = jw_from_js(ctx, type, v, p);
@@ -3074,6 +3127,8 @@ static JSValue jw_instantiate(JSContext *ctx, JWModule *m, JSValueConst imports,
         return JS_ThrowTypeError(ctx, "WebAssembly.Instance(): Argument 1 must be an object");
     if (m->nimports != 0 && JS_IsUndefined(imports))
         return JS_ThrowTypeError(ctx, "WebAssembly.Instance(): Imports argument must be present and must be an object");
+    if (jw_sigs(rt, m))
+        return JS_ThrowOutOfMemory(ctx);
     m->refs++;                      /* the getters below may let go of everything else that has it */
     vals = jw_values(ctx, m->nimports);
     if (vals == NULL)
@@ -3148,7 +3203,7 @@ static JSValue jw_instantiate(JSContext *ctx, JWModule *m, JSValueConst imports,
             goto fail;
     }
     for (i = m->nimptags; i < m->ntags; i++) {
-        const JWType *t = &m->types[m->tags[i]];
+        const JWType *t = rt->wasm->sigs[m->sigs[m->tags[i]]];
 
         if ((own->tags[i] = jw_tag_new(ctx, t->v, t->np)) == NULL)
             goto fail;
@@ -3419,10 +3474,10 @@ static JSValue js_wasm_memory_buffer(JSContext *ctx, JSValueConst this_val)
 }
 
 /* A value of `type` from an argument that may be missing. */
-static int jw_arg(JSContext *ctx, int type, int argc, JSValueConst *argv, int i, uint64_t *out)
+static int jw_arg(JSContext *ctx, JWVal type, int argc, JSValueConst *argv, int i, uint64_t *out)
 {
     if (i >= argc) {
-        *out = type == JWT_FUNCREF ? 0 : type == JWT_EXTERNREF ? (uint64_t)JS_UNDEFINED : 0;
+        *out = jw_top(type) == JWT_FUNCREF ? 0 : jw_top(type) == JWT_EXTERNREF ? (uint64_t)JS_UNDEFINED : 0;
         return 0;
     }
     return jw_from_js(ctx, type, argv[i], out);
@@ -3460,7 +3515,7 @@ static JSValue js_wasm_table_ctor(JSContext *ctx, JSValueConst new_target, int a
         uint32_t i;
 
         for (i = 0; i < t->n; i++)
-            JS_FreeValue(ctx, t->type == JWT_EXTERNREF ? (JSValue)t->v[i] : t->hold[i]);
+            JS_FreeValue(ctx, jw_top(t->type) == JWT_EXTERNREF ? (JSValue)t->v[i] : t->hold[i]);
         jw_table_put(ctx->rt, t);
     }
     return v;
@@ -3548,7 +3603,7 @@ static JSValue js_wasm_global_ctor(JSContext *ctx, JSValueConst new_target, int 
     if (type == 0)
         return JS_ThrowTypeError(ctx, "WebAssembly.Global(): Descriptor property 'value' must be a WebAssembly type");
     /* undefined stands for the default as well, but as an external reference it is a value */
-    if (argc > 1 && type != JWT_EXTERNREF && JS_IsUndefined(argv[1]))
+    if (argc > 1 && jw_top(type) != JWT_EXTERNREF && JS_IsUndefined(argv[1]))
         argc = 1;
     if (jw_arg(ctx, type, argc, argv, 1, &x))
         return JS_EXCEPTION;
@@ -3859,7 +3914,7 @@ static JSValue jw_list(JSContext *ctx, JSValueConst v, uint32_t *n)
 static JSValue js_wasm_tag_ctor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv)
 {
     JSValue v, a;
-    uint8_t *types;
+    JWVal *types;
     uint32_t n, i;
     JWTag *t = NULL;
 
@@ -3881,7 +3936,7 @@ static JSValue js_wasm_tag_ctor(JSContext *ctx, JSValueConst new_target, int arg
         JS_FreeValue(ctx, a);
         return JS_ThrowTypeError(ctx, "WebAssembly.Tag(): Argument 0 contains too many parameters");
     }
-    types = js_malloc(ctx, n + 1);
+    types = js_malloc(ctx, (n + 1) * sizeof(*types));
     for (i = 0; types != NULL && i < n; i++) {
         int type;
 
@@ -3893,7 +3948,7 @@ static JSValue js_wasm_tag_ctor(JSContext *ctx, JSValueConst new_target, int arg
                 JS_ThrowTypeError(ctx, "WebAssembly.Tag(): Argument 0 parameter type at index #%u must be a value type", i);
             break;
         }
-        types[i] = (uint8_t)type;
+        types[i] = (JWVal)type;
     }
     if (types != NULL && i == n)
         t = jw_tag_new(ctx, types, n);
@@ -4108,8 +4163,9 @@ static void js_wasm_free(JSRuntime *rt)
         close(st->cache_dir);
 #endif
     for (i = 0; i < st->nsigs; i++)
-        js_free_rt(rt, st->sigs[i].v);
-    js_free_rt(rt, st->sigs);
+        free(st->sigs[i]);
+    free(st->sigs);
+    jw_groups_free(&st->groups);
     js_free_rt(rt, st->keep);
     js_free_rt(rt, st->results);
     js_free_rt(rt, st->jstag);
@@ -4172,7 +4228,7 @@ int JS_AddIntrinsicWebAssembly(JSContext *ctx)
             JS_DefinePropertyValueStr(ctx, ns, errors[i].name, v, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0)
             goto fail;
     }
-    if (rt->wasm->jstag == NULL && (rt->wasm->jstag = jw_tag_new(ctx, &(uint8_t){ JWT_EXTERNREF }, 1)) == NULL)
+    if (rt->wasm->jstag == NULL && (rt->wasm->jstag = jw_tag_new(ctx, &(JWVal){ JWT_EXTERNREF }, 1)) == NULL)
         goto fail;
     v = jw_tag_object(ctx, rt->wasm->jstag);
     if (JS_IsException(v) || JS_DefinePropertyValueStr(ctx, ns, "JSTag", v, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0)

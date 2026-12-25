@@ -34,7 +34,7 @@ typedef struct JTCtl {
     uint8_t op;                     /* the opcode; 0x05 for the second half of an `if`, 0x07 for a handler of a `try`, 0 for the function */
     uint32_t try;                   /* the number of its try, plus one */
     uint32_t np, nr;
-    const uint8_t *tp, *tr;
+    const JWVal *tp, *tr;
     uint32_t height, base;          /* the entries and the slots below it */
     uint32_t chain, other;          /* jumps to its end, and of an `if` the one for a condition that does not hold: halves of cells, plus one */
     uint32_t start;                 /* of a loop */
@@ -51,7 +51,7 @@ typedef struct JT {
     JWCell *c;
     uint32_t n, cap, last;          /* last: the instruction before this place, if control comes from there only */
     uint32_t *lslot, *lref;         /* per local: its slot, and its highest entry on the stack plus one */
-    uint8_t *ltype;
+    uint8_t *ltype;                 /* the bytes of their types */
     JTVal *st;
     uint32_t sp, capst, clean;      /* clean: so many entries at the bottom are no locals */
     uint32_t top, most;             /* the next slot for an operand; the most there were */
@@ -869,18 +869,34 @@ static void jt_table(JT *w)
     w->dead = 1;
 }
 
+/* The byte of a type, and the ones behind it. */
+static int jt_heap(JT *w)
+{
+    int64_t i = (int64_t)jt_sleb(w);
+
+    return i >= 0 ? JWT_FUNCREF : (int)(i & 0x7f);
+}
+static int jt_type(JT *w)
+{
+    int t = *w->p++;
+
+    return t == 0x63 || t == 0x64 ? jt_heap(w) : t;
+}
+
 static void jt_open(JT *w, uint8_t op)
 {
+    static const JWVal kinds[] = { JWT_EXNREF, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, JWT_EXTERNREF, JWT_FUNCREF, 0x71, JWT_NOEXTERN, JWT_NOFUNC, JWT_NOEXN,
+                                   0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, JWT_V128, JWT_F64, JWT_F32, JWT_I64, JWT_I32 };
     const uint8_t *q = w->p;
     JTCond cond = { 0 };
     JTCtl *c;
     uint32_t np = 0, nr = 0, i;
-    const uint8_t *tp = q, *tr = q;
+    const JWVal *tp = kinds, *tr = kinds;
 
     if (*q == 0x40) {
         w->p++;
     } else if ((*q & 0xc0) == 0x40) {
-        w->p++;
+        tr = &kinds[jt_type(w) - JWT_EXNREF];
         nr = 1;
     } else {
         const JWType *t = &w->m->types[jt_sleb(w)];
@@ -919,10 +935,10 @@ static void jt_open(JT *w, uint8_t op)
     memcpy(c->reg, w->reg, sizeof(c->reg));
 }
 
-static void jt_values(JT *w, uint32_t n, const uint8_t *t)
+static void jt_values(JT *w, uint32_t n, const JWVal *t)
 {
     for (; n != 0; n--)
-        jt_push(w, VS_HOME, *t++);
+        jt_push(w, VS_HOME, (uint8_t)*t++);
 }
 
 /* The cells from here on belong to the block on top, which catches. */
@@ -1151,10 +1167,10 @@ static uint32_t jt_args(JT *w, uint32_t n)
     return n != 0 ? w->st[w->sp - n].home : w->top;
 }
 
-/* A call of the function at `f`, or of one with type `f` in table `tab`; `op` as in the module. */
+/* A call of the function at `f`, or of one with type `f` in table `tab`, or on the stack for op 5; `op` as in the module. */
 static void jt_call(JT *w, uint32_t op, uint32_t f, uint32_t tab)
 {
-    int ind = op & 1, tail = op & 2;
+    int ind = op & 1, tail = op & 2, ref = op & 4;
     const JWModule *m = w->m;
     const JWType *t = &m->types[ind ? f : m->ftype[f]];
     uint32_t at, args, idx = 0;
@@ -1169,10 +1185,10 @@ static void jt_call(JT *w, uint32_t op, uint32_t f, uint32_t tab)
     } else {
         args = jt_args(w, t->np);
     }
-    at = jt_op(w, ind ? tail ? JI_TCALLI : JI_CALLI : tail ? JI_TCALL : JI_CALL, tail ? 4 : 3);
+    at = jt_op(w, ref ? tail ? JI_TCALLR : JI_CALLR : ind ? tail ? JI_TCALLI : JI_CALLI : tail ? JI_TCALL : JI_CALL, tail ? 4 : 3);
     if (ind) {
         w->c[at + 1].a = s;
-        w->c[at + 1].k = jw_off_tab(m, tab);
+        w->c[at + 1].k = ref ? 0 : jw_off_tab(m, tab);
     }
     w->c[at + 2].x = args;
     w->c[at + 2].y = ind ? jw_off_sig(m, f) : f;
@@ -1186,7 +1202,7 @@ static void jt_call(JT *w, uint32_t op, uint32_t f, uint32_t tab)
     jt_forget(w);
     jt_values(w, t->nr, t->v + t->np);
     if (t->nr == 1 && t->v[t->np] != JWT_V128)
-        w->reg[jt_class(t->v[t->np])].home = args;
+        w->reg[jt_class((int)jw_kind(t->v[t->np]))].home = args;
 }
 
 /* An instruction that is done by jw_other, with `n` operands; `type`: of its result, or 0. */
@@ -1749,6 +1765,44 @@ static void jt_simd(JT *w)
 }
 #endif
 
+static void jt_block(JT *w)
+{
+    if ((*w->p & 0xc0) == 0x40)
+        jt_type(w);
+    else
+        jt_sleb(w);
+}
+
+/* br_on_null and br_on_non_null: a jump that has the reference only when there is one. */
+static void jt_br_null(JT *w, int with)
+{
+    uint32_t d = jt_leb(w), at, home;
+    uint16_t s;
+    int type;
+
+    jt_settle_top(w, 1);
+    jt_forget(w);
+    type = w->st[w->sp - 1].type;
+    home = w->st[w->sp - 1].home;
+    s = jt_src(w, home, 0);
+    at = jt_op(w, JI_ISNULL_S + 1, 2);
+    jt_put(w, at, 0, s);
+    jt_out(w, at, 2, JWT_I32, JI_ISNULL_S + 1);
+    if (with) {
+        jt_numeric(w, 0x45);
+        jt_br_if(w, d);
+        jt_truncate(w, w->sp - 1);
+        return;
+    }
+    /* the jump has the entries below it */
+    w->st[w->sp - 2] = w->st[w->sp - 1];
+    w->sp--;
+    w->clean = w->clean > w->sp ? w->sp : w->clean;
+    jt_br_if(w, d);
+    w->top = home;
+    jt_push(w, VS_HOME, type);
+}
+
 /* Go to the `else` or `end` of the block this is in: nothing gets here. */
 static void jt_skip(JT *w)
 {
@@ -1760,27 +1814,27 @@ static void jt_skip(JT *w)
             return;
         w->p++;
         switch (op) {
-        case 0x02: case 0x03: case 0x04: case 0x06: depth++; jt_sleb(w); break;
+        case 0x02: case 0x03: case 0x04: case 0x06: depth++; jt_block(w); break;
         case 0x0b: depth--; break;
         case 0x18: depth--; jt_leb(w); break;
         case 0x1f:
             depth++;
-            jt_sleb(w);
+            jt_block(w);
             for (n = jt_leb(w); n != 0; n--) {
                 if (*w->p++ < 2)
                     jt_leb(w);
                 jt_leb(w);
             }
             break;
-        case 0x07: case 0x08: case 0x09: case 0x0c: case 0x0d: case 0x10: case 0x12: case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0xd2: jt_leb(w); break;
+        case 0x07: case 0x08: case 0x09: case 0x0c: case 0x0d: case 0x10: case 0x12: case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0xd2: case 0x14: case 0x15: case 0xd5: case 0xd6: jt_leb(w); break;
         case 0x0e:
             for (n = jt_leb(w) + 1; n != 0; n--)
                 jt_leb(w);
             break;
         case 0x11: case 0x13: jt_leb(w); jt_leb(w); break;
-        case 0x1c: n = jt_leb(w); w->p += n; break;
-        case 0x3f: case 0x40: case 0xd0: w->p++; break;
-        case 0x41: case 0x42: jt_sleb(w); break;
+        case 0x1c: jt_leb(w); jt_type(w); break;
+        case 0x3f: case 0x40: w->p++; break;
+        case 0x41: case 0x42: case 0xd0: jt_sleb(w); break;
         case 0x43: w->p += 4; break;
         case 0x44: w->p += 8; break;
         case 0xfc:
@@ -1888,7 +1942,7 @@ static void jt_body(JT *w)
             jt_gone(w, &e);
             break;
         }
-        case 0x1c: i = jt_leb(w); w->p += i;
+        case 0x1c: jt_leb(w); jt_type(w);
             /* fall through */
         case 0x1b: jt_select(w); break;
         case 0x20: jt_get_local(w, jt_leb(w)); break;
@@ -1910,7 +1964,10 @@ static void jt_body(JT *w)
             w->p += op == 0x43 ? 4 : 8;
             jt_pushc(w, op == 0x43 ? JWT_F32 : JWT_F64, v);
             break;
-        case 0xd0: i = *w->p++; jt_pushc(w, (int)i, i == JWT_EXTERNREF ? (uint64_t)JS_NULL : 0); break;
+        case 0xd0: i = (uint32_t)jt_heap(w); jt_pushc(w, (int)i, jw_top(i) == JWT_EXTERNREF ? (uint64_t)JS_NULL : 0); break;
+        case 0xd4: jt_other(w, JWOT_NONNULL, 1, 0, 0, w->st[w->sp - 1].type); break;
+        case 0xd5: case 0xd6: jt_br_null(w, op == 0xd6); break;
+        case 0x14: case 0x15: jt_call(w, op == 0x15 ? 7 : 5, jt_leb(w), 0); break;
         case 0xd1: jt_unary(w, JI_ISNULL_S, JWT_I32); break;
         case 0xd2: jt_other(w, JWOT_REFFUNC, 0, jt_leb(w), 0, JWT_FUNCREF); break;
         case 0xfc: jt_prefixed(w); break;
@@ -1945,7 +2002,7 @@ static JWIFn *jw_translate(const JWModule *m, uint32_t i)
         n = t->np;
         for (groups = jt_leb(w); groups != 0; groups--) {
             n += jt_leb(w);
-            w->p++;
+            jt_type(w);
         }
         w->lslot = malloc((n + 1) * (2 * sizeof(uint32_t) + 1));
         if (w->lslot == NULL || !jt_room(w, &w->c, &w->cap, 64 + b->len, sizeof(*w->c)) || !jt_room(w, &w->st, &w->capst, 32, sizeof(*w->st)) ||
@@ -1956,7 +2013,7 @@ static JWIFn *jw_translate(const JWModule *m, uint32_t i)
         memset(w->lref, 0, n * sizeof(uint32_t));
         for (k = s = 0; k < t->np; k++) {
             w->lslot[k] = s;
-            w->ltype[k] = t->v[k];
+            w->ltype[k] = (uint8_t)t->v[k];
             s += jt_width(t->v[k]);
         }
         w->hdr = s++;
@@ -1970,8 +2027,8 @@ static JWIFn *jw_translate(const JWModule *m, uint32_t i)
             int type;
 
             g = jt_leb(w);
-            type = *w->p++;
-            if (type == JWT_EXTERNREF && g != 0) {
+            type = jt_type(w);
+            if (jw_top((JWVal)type) == JWT_EXTERNREF && g != 0) {
                 uint32_t z = jt_op(w, JI_NULLS, 2);
 
                 w->c[z + 1].x = s;

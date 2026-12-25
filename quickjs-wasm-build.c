@@ -36,8 +36,9 @@ typedef struct Edge { uint32_t block, next; uint32_t *env, *vals; } Edge;      /
 typedef struct Ctl {
     uint8_t op, unreach, live;      /* live: control got to its start */
     uint32_t np, nr;
-    const uint8_t *tp, *tr;         /* types of its parameters and results */
-    uint32_t height, nenv;          /* the operand stack and the locals around it */
+    const JWVal *tp, *tr;           /* types of its parameters and results */
+    uint32_t height, nenv;          /* the operand stack and the locals around it, */
+    uint32_t nset;                  /* and how many locals had been set that need it */
     uint32_t edges, nedges;         /* number of the last one plus one */
     uint32_t loop, header, phis;    /* of a loop: its number plus one, its first block and that block's first PHI */
     uint32_t other;                 /* of an `if`: the block for `else`, and the state it starts with */
@@ -67,12 +68,14 @@ typedef struct W {
     uint32_t func;                  /* being read; the one compiled is in[0] */
     uint32_t in[JW_INL_DEPTH + 1], ninl, inlined;
     /* locals: of the function being read from `loc0` on */
-    uint8_t *ltype;
+    JWVal *ltype;
+    uint8_t *unset;                 /* per local: it has no value yet, and there is no null for it. Or NULL */
+    JJ_VEC(uint32_t) set;           /* those that were set, in the blocks around this place */
     uint32_t nloc, loc0;
     uint32_t *env, nenv, envcap;
-    uint8_t *envt;                  /* their types */
+    uint8_t *envt;                  /* the bytes of their types */
     uint32_t copies;
-    JJ_VEC(uint8_t) st;             /* operand stack: types, nodes */
+    JJ_VEC(JWVal) st;               /* operand stack: types, nodes */
     JJ_VEC(uint32_t) sv;
     JJ_VEC(Ctl) ctl;
     uint32_t ctl0;                  /* the outermost one of the function being read */
@@ -302,9 +305,9 @@ static uint32_t vconst(W *w, uint64_t lo, uint64_t hi)
     }
     return i;
 }
-static uint32_t zero_of(W *w, int t)
+static uint32_t zero_of(W *w, JWVal t)
 {
-    switch (t) {
+    switch (jw_top(t)) {
     case JWT_I32: return c32(w, 0);
     case JWT_F32: return cwide(w, J_CONST_F64, R_F32, 0);
     case JWT_F64: return cwide(w, J_CONST_F64, R_F64, 0);
@@ -455,17 +458,17 @@ static uint32_t join(W *w, Ctl *c, int env, uint32_t i, int rep)
 
 static Ctl *top(W *w) { return &w->ctl.v[w->ctl.n - 1]; }
 
-static void put(W *w, int t, uint32_t n)
+static void put(W *w, JWVal t, uint32_t n)
 {
-    if (push(w, &w->st, (uint8_t)t))
+    if (push(w, &w->st, t))
         push(w, &w->sv, n);
 }
 
 /* Take a value of type `t`; JWT_ANY takes any. `got` gets the type it has, which is JWT_ANY in code that is not reached. */
-static uint32_t take(W *w, int t, int *got)
+static uint32_t take(W *w, JWVal t, JWVal *got)
 {
     Ctl *c = top(w);
-    int have;
+    JWVal have;
 
     if (got != NULL)
         *got = t;
@@ -477,18 +480,18 @@ static uint32_t take(W *w, int t, int *got)
         return JN_NONE;
     }
     have = w->st.v[w->st.n - 1];
-    if (have != t && have != JWT_ANY && t != JWT_ANY) {
+    if (t != JWT_ANY && !jw_sub(w->m, have, t)) {
         bad(w, "type mismatch");
         return JN_NONE;
     }
     if (got != NULL && have != JWT_ANY)
         *got = have;
-    have = (int)value_at(w, w->sv.n - 1);
+    have = value_at(w, w->sv.n - 1);
     w->st.n--;
     w->sv.n--;
-    return (uint32_t)have;
+    return have;
 }
-static uint32_t pop(W *w, int t) { return take(w, t, NULL); }
+static uint32_t pop(W *w, JWVal t) { return take(w, t, NULL); }
 
 static void dead(W *w)
 {
@@ -505,7 +508,7 @@ static void dead(W *w)
 static void check_label(W *w, Ctl *c)
 {
     uint32_t n = c->op == CT_LOOP ? c->np : c->nr, i;
-    const uint8_t *t = c->op == CT_LOOP ? c->tp : c->tr;
+    const JWVal *t = c->op == CT_LOOP ? c->tp : c->tr;
     uint32_t have = w->st.n - top(w)->height, base;
 
     if (stopped(w))
@@ -514,14 +517,11 @@ static void check_label(W *w, Ctl *c)
         bad(w, "type mismatch: not enough values on the stack");
         return;
     }
-    for (i = 0; i < n && i < have; i++) {
-        int x = w->st.v[w->st.n - 1 - i];
-
-        if (x != t[n - 1 - i] && x != JWT_ANY) {
+    for (i = 0; i < n && i < have; i++)
+        if (!jw_sub(w->m, w->st.v[w->st.n - 1 - i], t[n - 1 - i])) {
             bad(w, "type mismatch in the values of a branch");
             return;
         }
-    }
     if (have >= n)
         return;
     /* code that is not reached: put what is missing below what is there */
@@ -530,7 +530,7 @@ static void check_label(W *w, Ctl *c)
         put(w, JWT_ANY, JN_NONE);
     if (stopped(w))
         return;
-    memmove(&w->st.v[base + n - have], &w->st.v[base], have);
+    memmove(&w->st.v[base + n - have], &w->st.v[base], have * sizeof(JWVal));
     memmove(&w->sv.v[base + n - have], &w->sv.v[base], have * sizeof(uint32_t));
     for (i = 0; i < n - have; i++) {
         w->st.v[base + i] = JWT_ANY;
@@ -1094,7 +1094,7 @@ static void results(W *w, const JWType *t, uint32_t call)
     uint32_t i, p = JN_NONE;
 
     for (i = 0; i < t->nr; i++) {
-        int ty = t->v[t->np + i];
+        JWVal ty = t->v[t->np + i];
 
         if (i == 1)
             p = fixed(w, offsetof(JWInstance, results), JWM_64, R_PTR);
@@ -1113,7 +1113,7 @@ static void check_tail(W *w, const JWType *t)
 {
     const Ctl *c = &w->ctl.v[w->ctl0];
 
-    if (!stopped(w) && (t->nr != c->nr || (t->nr != 0 && memcmp(t->v + t->np, c->tr, t->nr) != 0)))
+    if (!stopped(w) && (t->nr != c->nr || !jw_subs(w->m, t->nr, t->v + t->np, c->tr)))
         bad(w, "type mismatch: a tail call needs the results of its function");
 }
 
@@ -1242,7 +1242,7 @@ static int table_kind(W *w, uint32_t tab, uint32_t ty)
     uint32_t i, k;
     int r = TK_ONE;
 
-    if (!m->seen || !LIVE(w) || tab < m->nimpt || t->shared || t->changed)
+    if (!m->seen || !LIVE(w) || tab < m->nimpt || t->shared || t->changed || t->filled)
         return TK_ANY;
     if (tab == 0 && w->c->known == NULL)
         w->c->known = calloc(m->ntypes, 1);
@@ -1261,7 +1261,7 @@ static int table_kind(W *w, uint32_t tab, uint32_t ty)
                 break;
             }
             b = &m->types[m->ftype[e->v[k].idx]];
-            if (r == TK_ONE && b != a && (b->np != a->np || b->nr != a->nr || memcmp(b->v, a->v, a->np + a->nr) != 0))
+            if (b->canon != a->canon)
                 r = TK_LOCAL;
         }
     }
@@ -1304,7 +1304,7 @@ static void call_indirect(W *w, int tail)
     }
     if (!table_arg(w, tab))
         return;
-    if (w->m->tables[tab].type != JWT_FUNCREF) {
+    if (jw_top(w->m->tables[tab].type) != JWT_FUNCREF) {
         bad(w, "type mismatch: call_indirect needs a table of functions");
         return;
     }
@@ -1326,7 +1326,10 @@ static void call_indirect(W *w, int tail)
     }
     f = entry(w, tab, i, JWTR_TABLE);
     trap_if(w, JCC_EQ, 1, f, c64(w, 0), JWTR_CALL);
-    trap_if(w, JCC_NE, 0, emit(w, J_WLD, R_I32, f, JN_NONE, JN_NONE, offsetof(JWFunc, sig), JWM_32), fixed(w, jw_off_sig(w->m, ty), JWM_32, R_I32), JWTR_CALL);
+    if (t->open)
+        helper(w, JWH_CHECK_SIG, R_NONE, 2, f, c32(w, ty), 0, 0);
+    else
+        trap_if(w, JCC_NE, 0, emit(w, J_WLD, R_I32, f, JN_NONE, JN_NONE, offsetof(JWFunc, sig), JWM_32), fixed(w, jw_off_sig(w->m, ty), JWM_32, R_I32), JWTR_CALL);
     if (args != NULL)
         args[0] = f;
     call_ref(w, t, ns, args, tail, known == TK_LOCAL ? JWC_LOCAL : JWC_REF);
@@ -1396,7 +1399,7 @@ static void global_op(W *w, int set)
 /* The type of a block. */
 static int block_type(W *w, Ctl *c)
 {
-    static const uint8_t none[1];
+    static const JWVal none[1];
     const uint8_t *p = w->r.p;
     uint32_t b = p < w->r.end ? *p : 0;
     int64_t i;
@@ -1407,11 +1410,15 @@ static int block_type(W *w, Ctl *c)
         w->r.p++;
         return !stopped(w);
     }
-    if (b == JWT_I32 || b == JWT_I64 || b == JWT_F32 || b == JWT_F64 || jw_is_ref((int)b) || (QJS_WASM_SIMD && b == JWT_V128)) {
-        w->r.p++;
+    if ((b & 0xc0) == 0x40) {
+        JWVal t = jw_valtype(w->m, &w->r), *v = mem(w, sizeof(*v));
+
+        if (stopped(w))
+            return 0;
+        *v = t;
         c->nr = 1;
-        c->tr = p;
-        return !stopped(w);
+        c->tr = v;
+        return 1;
     }
     i = jw_s33(&w->r);
     if (stopped(w))
@@ -1426,6 +1433,13 @@ static int block_type(W *w, Ctl *c)
     c->tp = w->m->types[i].v;
     c->tr = c->tp + c->np;
     return 1;
+}
+
+/* What was set in block `c` alone may not have been when control comes from elsewhere. */
+static void forget_set(W *w, const Ctl *c)
+{
+    while (w->set.n > c->nset)
+        w->unset[w->set.v[--w->set.n]] = 1;
 }
 
 /* Take the parameters of a block, remember the state around it, and put them back. */
@@ -1450,6 +1464,7 @@ static void open_block(W *w, int op)
         return;
     go_home(w);
     c.height = w->st.n;
+    c.nset = w->set.n;
     c.nenv = w->nenv;
     c.live = (uint8_t)LIVE(w);
     c.par = par;
@@ -1610,6 +1625,7 @@ static void check_results(W *w, Ctl *c)
 {
     if (stopped(w))
         return;
+    forget_set(w, c);
     check_label(w, &(Ctl){ .op = CT_BLOCK, .nr = c->nr, .tr = c->tr });
     if (!stopped(w) && w->st.n != c->height + c->nr)
         bad(w, "type mismatch: values left on the stack at the end of a block");
@@ -1741,7 +1757,7 @@ static void end_op(W *w)
 
     if (c->op == CT_IF) {
         /* without an else, the values go through unchanged */
-        if (c->np != c->nr || memcmp(c->tp, c->tr, c->np) != 0) {
+        if (c->np != c->nr || !jw_subs(w->m, c->np, c->tp, c->tr)) {
             bad(w, "type mismatch: an if with results needs an else");
             return;
         }
@@ -1871,12 +1887,11 @@ static void if_op(W *w)
     }
 }
 
-static void br_if(W *w)
+/* To label `c` if the condition holds. */
+static void branch_if(W *w, Ctl *c, uint32_t cond)
 {
-    uint32_t cond, no, v;
-    Ctl *c = label(w, jw_u32(&w->r));
+    uint32_t no, v;
 
-    cond = pop(w, JWT_I32);
     if (stopped(w))
         return;
     check_label(w, c);
@@ -1887,7 +1902,7 @@ static void br_if(W *w)
         uint32_t n = c->op == CT_LOOP ? c->np : c->nr;
 
         if (n != 0)
-            memcpy(&w->st.v[w->st.n - n], c->op == CT_LOOP ? c->tp : c->tr, n);
+            memcpy(&w->st.v[w->st.n - n], c->op == CT_LOOP ? c->tp : c->tr, n * sizeof(JWVal));
     }
     if (!LIVE(w))
         return;
@@ -1902,6 +1917,86 @@ static void br_if(W *w)
         return;
     jump(w, c);
     enter_block(w, no);
+}
+static void br_if(W *w)
+{
+    Ctl *c = label(w, jw_u32(&w->r));
+
+    branch_if(w, c, pop(w, JWT_I32));
+}
+
+/* A reference that may be null, or a number that says there is none; `t`: its type. */
+static uint32_t pop_ref(W *w, JWVal *t)
+{
+    uint32_t a = take(w, JWT_ANY, t);
+
+    if (!stopped(w) && *t != JWT_ANY && !jw_is_ref(*t))
+        bad(w, "type mismatch: the instruction needs a reference");
+    if (*t == JWT_ANY)
+        *t = JWT_REF;
+    return a;
+}
+static uint32_t is_null(W *w, JWVal t, uint32_t a, int cc)
+{
+    if (!LIVE(w))
+        return JN_NONE;
+    return t & JWR_NONNULL ? c32(w, cc == JCC_NE) : compare(w, J_LCMP, cc, a, zero_of(w, t));
+}
+static void br_on_null(W *w)
+{
+    Ctl *c = label(w, jw_u32(&w->r));
+    JWVal t;
+    uint32_t a = pop_ref(w, &t);
+
+    branch_if(w, c, is_null(w, t, a, JCC_EQ));
+    put(w, t | JWR_NONNULL * (t != JWT_REF), a);
+}
+static void br_on_non_null(W *w)
+{
+    Ctl *c = label(w, jw_u32(&w->r));
+    JWVal t;
+    uint32_t a = pop_ref(w, &t);
+
+    if (stopped(w))
+        return;
+    if ((c->op == CT_LOOP ? c->np : c->nr) == 0) {
+        bad(w, "type mismatch: the label takes no reference");
+        return;
+    }
+    put(w, t | JWR_NONNULL * (t != JWT_REF), a);
+    branch_if(w, c, is_null(w, t, a, JCC_NE));
+    take(w, JWT_ANY, NULL);
+}
+
+/* The function is on top, above its arguments. */
+static void call_ref_op(W *w, int tail)
+{
+    uint32_t ty = jw_u32(&w->r), f, ns, *args;
+    const JWType *t;
+    JWVal have;
+
+    if (stopped(w))
+        return;
+    if (ty >= w->m->ntypes) {
+        bad(w, "unknown type");
+        return;
+    }
+    t = &w->m->types[ty];
+    f = take(w, jw_ref_to(w->m, ty) & ~JWR_NONNULL, &have);
+    if (LIVE(w) && !(have & JWR_NONNULL))
+        trap_if(w, JCC_EQ, 1, f, c64(w, 0), JWTR_NULL);
+    if (LIVE(w) && at(w, f)->op == J_WADDR) {
+        call(w, (at(w, f)->aux - jw_off_func(0)) / sizeof(JWFunc), tail);       /* one of the module */
+        return;
+    }
+    args = arguments(w, t, &ns);
+    if (tail)
+        check_tail(w, t);
+    if (stopped(w))
+        return;
+    if (args != NULL)
+        args[0] = f;
+    call_ref(w, t, ns, args, tail, JWC_REF);
 }
 
 static void br_table(W *w)
@@ -2025,24 +2120,30 @@ static void locals(W *w, uint32_t f, const JWType *t, const uint32_t *args)
             break;
         }
         n += c;
-        jw_valtype(&q);
+        jw_valtype(w->m, &q);
     }
     if (q.err != NULL) {
         w->r = q;
         return;
     }
     w->nloc = n;
-    w->ltype = mem(w, n + 1);
+    w->ltype = mem(w, (n + 1) * sizeof(JWVal));
+    w->unset = NULL;
     if (w->ltype == NULL)
         return;
-    memcpy(w->ltype, t->v, t->np);
+    memcpy(w->ltype, t->v, t->np * sizeof(JWVal));
     groups = jw_u32(&w->r);
     for (i = 0, k = t->np; i < groups; i++) {
         uint32_t c = jw_u32(&w->r);
-        int ty = jw_valtype(&w->r);
+        JWVal ty = jw_valtype(w->m, &w->r);
 
-        memset(w->ltype + k, ty, c);
-        k += c;
+        if (jw_is_ref(ty) && (ty & JWR_NONNULL) && c != 0) {
+            if (w->unset == NULL && (w->unset = mem(w, n)) == NULL)
+                return;
+            memset(w->unset + k, 1, c);
+        }
+        while (c-- > 0)
+            w->ltype[k++] = ty;
     }
     if (!LIVE(w) || w->plain)
         return;
@@ -2062,7 +2163,7 @@ static void locals(W *w, uint32_t f, const JWType *t, const uint32_t *args)
     }
     for (i = 0; i < n; i++) {
         w->env[w->loc0 + i] = i < t->np ? args[i] : zero_of(w, w->ltype[i]);
-        w->envt[w->loc0 + i] = w->ltype[i];
+        w->envt[w->loc0 + i] = (uint8_t)w->ltype[i];
     }
     w->nenv = w->loc0 + n;
 }
@@ -2076,6 +2177,7 @@ static void open_function(W *w, const JWType *t)
     c.nr = t->nr;
     c.tr = c.tp = t->v + t->np;
     c.height = w->st.n;
+    c.nset = w->set.n;
     c.nenv = w->nenv;
     c.live = (uint8_t)LIVE(w);
     c.other = c.header = JN_NONE;
@@ -2086,7 +2188,7 @@ static void open_function(W *w, const JWType *t)
 static int inline_call(W *w, uint32_t f, const JWType *t, const uint32_t *args)
 {
     const JWBody *b;
-    struct { JWRd r; uint8_t *ltype; uint32_t nloc, loc0, ctl0, func; } old;
+    struct { JWRd r; JWVal *ltype; uint8_t *unset; uint32_t nloc, loc0, ctl0, func; } old;
     uint32_t i, again = 0;
 
     if (!LIVE(w) || w->plain || f < w->m->nimpf || w->ninl >= JW_INL_DEPTH)
@@ -2103,6 +2205,7 @@ static int inline_call(W *w, uint32_t f, const JWType *t, const uint32_t *args)
     w->in[++w->ninl] = f;
     old.r = w->r;
     old.ltype = w->ltype;
+    old.unset = w->unset;
     old.nloc = w->nloc;
     old.loc0 = w->loc0;
     old.ctl0 = w->ctl0;
@@ -2123,6 +2226,7 @@ static int inline_call(W *w, uint32_t f, const JWType *t, const uint32_t *args)
         old.r.p = old.r.end;
     w->r = old.r;
     w->ltype = old.ltype;
+    w->unset = old.unset;
     w->nloc = old.nloc;
     w->loc0 = old.loc0;
     w->ctl0 = old.ctl0;
@@ -2282,7 +2386,7 @@ static int memory_arg(W *w)
 static void prefixed(W *w)
 {
     uint32_t op = jw_u32(&w->r), a, b, c, i, j;
-    int t;
+    JWVal t;
 
     if (stopped(w))
         return;
@@ -2323,7 +2427,7 @@ static void prefixed(W *w)
         j = jw_u32(&w->r);
         if (!table_arg(w, j) || !elem_arg(w, i))
             return;
-        if (w->m->tables[j].type != w->m->elems[i].type) {
+        if (!jw_sub(w->m, w->m->elems[i].type, w->m->tables[j].type)) {
             bad(w, "type mismatch between a table and its elements");
             return;
         }
@@ -2342,7 +2446,7 @@ static void prefixed(W *w)
         j = jw_u32(&w->r);
         if (!table_arg(w, i) || !table_arg(w, j))
             return;
-        if (w->m->tables[j].type != w->m->tables[i].type) {
+        if (!jw_sub(w->m, w->m->tables[j].type, w->m->tables[i].type)) {
             bad(w, "type mismatch between two tables");
             return;
         }
@@ -2453,6 +2557,7 @@ static void try_table(W *w)
     while (n-- > 0 && !stopped(w)) {
         uint32_t kind = jw_u8(&w->r), d;
         const JWType *t = NULL;
+        const JWVal *to;
         Ctl *c;
 
         if (!stopped(w) && kind > 3)
@@ -2466,8 +2571,8 @@ static void try_table(W *w)
             return;
         k = t != NULL ? t->np : 0;
         i = kind & 1;
-        if ((c->op == CT_LOOP ? c->np : c->nr) != k + i || (k != 0 && memcmp(c->op == CT_LOOP ? c->tp : c->tr, t->v, k) != 0) ||
-            (i && (c->op == CT_LOOP ? c->tp : c->tr)[k] != JWT_EXNREF))
+        to = c->op == CT_LOOP ? c->tp : c->tr;
+        if ((c->op == CT_LOOP ? c->np : c->nr) != k + i || (k != 0 && !jw_subs(w->m, k, t->v, to)) || (i && !jw_sub(w->m, JWT_EXNREF | JWR_NONNULL, to[k])))
             bad(w, "type mismatch: a catch clause and its label");
     }
 }
@@ -2548,7 +2653,7 @@ static void body(W *w)
         const uint8_t *p = w->r.p;
         uint32_t op = jw_u8(&w->r), i, a, b, c;
         uint64_t v64;
-        int t, t2;
+        JWVal t, t2;
         Ctl *k;
 
         if (stopped(w))
@@ -2656,7 +2761,7 @@ static void body(W *w)
             break;
         case 0x1c:
             i = jw_u32(&w->r);
-            t = jw_valtype(&w->r);
+            t = jw_valtype(w->m, &w->r);
             if (stopped(w))
                 return;
             if (i != 1) {
@@ -2675,8 +2780,14 @@ static void body(W *w)
                 return;
             }
             if (op == 0x20) {
+                if (w->unset != NULL && w->unset[i])
+                    bad(w, "a local is read before it is set");
                 put(w, w->ltype[i], get_local(w, i));
                 break;
+            }
+            if (w->unset != NULL && w->unset[i]) {
+                w->unset[i] = 0;
+                push(w, &w->set, i);
             }
             a = pop(w, w->ltype[i]);
             if (stopped(w))
@@ -2726,21 +2837,22 @@ static void body(W *w)
             break;
         }
         case 0xd0:                              /* ref.null */
-            t = (int)jw_u8(&w->r);
-            if (!stopped(w) && !jw_is_ref(t))
-                bad(w, "malformed reference type");
+            t = jw_heaptype(w->m, &w->r);
             put(w, t, zero_of(w, t));
             break;
         case 0xd1:
-            a = take(w, JWT_ANY, &t);
-            if (stopped(w))
-                return;
-            if (t != JWT_ANY && !jw_is_ref(t)) {
-                bad(w, "type mismatch: ref.is_null needs a reference");
-                return;
-            }
-            put(w, JWT_I32, compare(w, J_LCMP, JCC_EQ, a, t == JWT_ANY ? JN_NONE : zero_of(w, t)));
+            a = pop_ref(w, &t);
+            put(w, JWT_I32, is_null(w, t, a, JCC_EQ));
             break;
+        case 0xd4:                              /* ref.as_non_null */
+            a = pop_ref(w, &t);
+            if (LIVE(w) && !(t & JWR_NONNULL))
+                trap_if(w, JCC_EQ, 1, a, zero_of(w, t), JWTR_NULL);
+            put(w, t | JWR_NONNULL * (t != JWT_REF), a);
+            break;
+        case 0xd5: br_on_null(w); break;
+        case 0xd6: br_on_non_null(w); break;
+        case 0x14: case 0x15: call_ref_op(w, op == 0x15); break;
         case 0xd2:                              /* ref.func */
             i = jw_u32(&w->r);
             if (stopped(w))
@@ -2753,7 +2865,7 @@ static void body(W *w)
                 bad(w, "undeclared function reference");
                 return;
             }
-            put(w, JWT_FUNCREF, i < w->m->nimpf ? helper(w, JWH_REF_FUNC, R_PTR, 1, c32(w, i), 0, 0, 0) :
+            put(w, jw_ref_to(w->m, w->m->ftype[i]), i < w->m->nimpf ? helper(w, JWH_REF_FUNC, R_PTR, 1, c32(w, i), 0, 0, 0) :
                                                   pure(w, J_WADDR, R_PTR, JN_NONE, JN_NONE, JN_NONE, jw_off_func(i), 0));
             break;
         case 0xfc: prefixed(w); break;
@@ -2763,8 +2875,8 @@ static void body(W *w)
         default:
             w->r.p = p;
             bad(w, op == 0xfd ? "SIMD is not supported" :
-                   op == 0xfe ? "threads are not supported" : op == 0xfb || op == 0x14 || op == 0x15 || (op >= 0xd3 && op <= 0xd6) ?
-                   "typed references are not supported" : "unknown opcode");
+                   op == 0xfe ? "threads are not supported" : op == 0xfb || op == 0xd3 ?
+                   "GC types are not supported" : "unknown opcode");
             return;
         }
     }
@@ -2828,7 +2940,8 @@ int jw_build(JWComp *c, uint32_t f, int plain, int direct, JGraph *g, JWRd *r)
     if (!stopped(w))
         locals(w, w->func, t, args);
     if (!stopped(w) && LIVE(w) && plain) {
-        w->pairs = memchr(w->ltype, JWT_V128, w->nloc) != NULL;
+        for (i = 0; i < w->nloc; i++)
+            w->pairs |= w->ltype[i] == JWT_V128;
         w->extra = w->nloc << w->pairs;
         for (i = 0; i < w->nloc; i++)
             set_local(w, i, i < t->np ? args[i] : zero_of(w, w->ltype[i]));

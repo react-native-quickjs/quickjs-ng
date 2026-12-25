@@ -104,32 +104,171 @@ int32_t jw_s32(JWRd *r) { return (int32_t)signed_leb(r, 32); }
 int64_t jw_s33(JWRd *r) { return signed_leb(r, 33); }
 int64_t jw_s64(JWRd *r) { return signed_leb(r, 64); }
 
-static int known_type(uint32_t t)
+static int abstract(uint32_t t)
 {
-    return t == JWT_I32 || t == JWT_I64 || t == JWT_F32 || t == JWT_F64 || t == JWT_FUNCREF || t == JWT_EXTERNREF || t == JWT_EXNREF || (QJS_WASM_SIMD && t == JWT_V128);
+    return t == JWT_FUNCREF || t == JWT_EXTERNREF || t == JWT_EXNREF || t == JWT_NOFUNC || t == JWT_NOEXTERN || t == JWT_NOEXN;
 }
 
-int jw_valtype(JWRd *r)
+JWVal jw_heaptype(const JWModule *m, JWRd *r)
 {
-    uint32_t t = jw_u8(r);
+    const uint8_t *p = r->p;
+    int64_t i = jw_s33(r);
 
-    if (r->err == NULL && !known_type(t)) {
+    if (r->err != NULL)
+        return JWT_FUNCREF;
+    if (i >= 0 && i < m->ntypes)
+        return JWT_FUNCREF | (m->types[i].canon + 1) << JWR_SHIFT;
+    if (i < 0 && i >= -64 && abstract((uint32_t)i & 0x7f))
+        return (uint32_t)i & 0x7f;
+    r->p = p;
+    jw_fail(r, i >= 0 ? "unknown type" : i >= -64 && i <= -14 ? "GC types are not supported" : "malformed heap type");
+    return JWT_FUNCREF;
+}
+
+/* A type that starts with byte `t`: 0 if it is none of a reference. */
+static JWVal reference(const JWModule *m, JWRd *r, uint32_t t)
+{
+    if (abstract(t))
+        return t;
+    if (t == 0x63 || t == 0x64)
+        return jw_heaptype(m, r) | (t == 0x64 ? JWR_NONNULL : 0);
+    return 0;
+}
+
+JWVal jw_valtype(const JWModule *m, JWRd *r)
+{
+    uint32_t t = jw_u8(r), v;
+
+    if (r->err != NULL || t == JWT_I32 || t == JWT_I64 || t == JWT_F32 || t == JWT_F64 || (QJS_WASM_SIMD && t == JWT_V128))
+        return r->err != NULL ? JWT_I32 : t;
+    v = reference(m, r, t);
+    if (v == 0) {
         r->p--;
-        jw_fail(r, t == JWT_V128 ? "SIMD is not supported" : "malformed value type");
+        jw_fail(r, t == JWT_V128 ? "SIMD is not supported" : t >= 0x6a && t <= 0x71 ? "GC types are not supported" : "malformed value type");
         return JWT_I32;
     }
-    return (int)t;
+    return v;
 }
 
-static int reftype(JWRd *r)
+static JWVal reftype(const JWModule *m, JWRd *r)
 {
-    uint32_t t = jw_u8(r);
+    uint32_t t = jw_u8(r), v = r->err == NULL ? reference(m, r, t) : JWT_FUNCREF;
 
-    if (r->err == NULL && !jw_is_ref((int)t)) {
+    if (v == 0) {
         r->p--;
         jw_fail(r, "malformed reference type");
+        return JWT_FUNCREF;
     }
-    return jw_is_ref((int)t) ? (int)t : JWT_FUNCREF;
+    return v;
+}
+
+/* ---- types ---- */
+
+int jw_subtype(JWVal a, JWVal b, JWSuper *super, const void *of)
+{
+    uint32_t i, k;
+
+    if (a == b || a == JWT_ANY)
+        return 1;
+    if (!jw_is_ref(a) || !jw_is_ref(b) || ((b & JWR_NONNULL) && !(a & JWR_NONNULL) && a != JWT_REF))
+        return 0;
+    if (a == JWT_REF)
+        return 1;
+    k = b >> JWR_SHIFT;
+    i = a >> JWR_SHIFT;
+    if (jw_kind(a) != jw_kind(b))
+        return i == 0 && jw_top(a) == jw_top(b) && jw_kind(b) == (uint32_t)jw_top(b);       /* what has only null */
+    if (k == 0)
+        return 1;
+    while (i != 0 && i != k)
+        i = super(of, i - 1);
+    return i != 0;
+}
+static uint32_t super_in(const void *m, uint32_t i) { return ((const JWModule *)m)->types[i].super; }
+int jw_sub(const JWModule *m, JWVal a, JWVal b) { return a == b || jw_subtype(a, b, super_in, m); }
+int jw_subs(const JWModule *m, uint32_t n, const JWVal *a, const JWVal *b)
+{
+    while (n-- > 0)
+        if (!jw_sub(m, a[n], b[n]))
+            return 0;
+    return 1;
+}
+
+#define IN_GROUP 0x80000000u
+int64_t jw_group(JWGroups *gs, const JWModule *m, uint32_t g, const uint32_t *map, uint32_t first)
+{
+    uint32_t n = m->types[g].ngroup, i, k, need = 0, *q, h = 0, at;
+
+    for (i = g; i < g + n; i++)
+        need += 4 + m->types[i].np + m->types[i].nr;
+    if (gs->nkeys + need > gs->capkeys) {
+        uint32_t cap = 2 * gs->capkeys + need + 64;
+
+        q = realloc(gs->keys, cap * sizeof(*q));
+        if (q == NULL)
+            return -1;
+        gs->keys = q;
+        gs->capkeys = cap;
+    }
+    if (4 * (gs->used + 1) > 3 * gs->cap) {
+        uint32_t cap = gs->cap * 2 + (gs->cap == 0) * 64;
+        void *old = gs->tab;
+
+        gs->tab = calloc(cap, sizeof(*gs->tab));
+        if (gs->tab == NULL) {
+            gs->tab = old;
+            return -1;
+        }
+        for (i = 0; i < gs->cap; i++) {
+            __typeof__(gs->tab) e = (__typeof__(gs->tab))old + i;
+
+            for (at = e->hash & (cap - 1); e->len != 0 && gs->tab[at].len != 0; at = (at + 1) & (cap - 1))
+                ;
+            if (e->len != 0)
+                gs->tab[at] = *e;
+        }
+        free(old);
+        gs->cap = cap;
+    }
+    /* behind the others, where it stays if it is new */
+    q = gs->keys + gs->nkeys;
+#define NAME(i) ((i) - g < n ? IN_GROUP | ((i) - g + 1) : (map != NULL ? map[i] : (i)) + 1)
+    for (i = g; i < g + n; i++) {
+        const JWType *t = &m->types[i];
+
+        *q++ = n << 1 | t->open;
+        *q++ = t->super != 0 ? NAME(t->super - 1) : 0;
+        *q++ = t->np;
+        *q++ = t->nr;
+        for (k = 0; k < t->np + t->nr; k++) {
+            uint32_t to = t->v[k] >> JWR_SHIFT;
+
+            if (to != 0) {
+                to = NAME(to - 1);
+                to = (to & IN_GROUP) | (to & ~IN_GROUP) << JWR_SHIFT;
+            }
+            *q++ = to | (t->v[k] & ((1u << JWR_SHIFT) - 1));
+        }
+    }
+#undef NAME
+    q = gs->keys + gs->nkeys;
+    for (i = 0; i < need; i++)
+        h = (h ^ q[i]) * 0x9e3779b1u, h ^= h >> 15;
+    for (at = h & (gs->cap - 1); gs->tab[at].len != 0; at = (at + 1) & (gs->cap - 1))
+        if (gs->tab[at].hash == h && gs->tab[at].len == need && memcmp(gs->keys + gs->tab[at].at, q, need * sizeof(*q)) == 0)
+            return gs->tab[at].first;
+    gs->tab[at].hash = h;
+    gs->tab[at].len = need;
+    gs->tab[at].at = gs->nkeys;
+    gs->tab[at].first = first;
+    gs->nkeys += need;
+    gs->used++;
+    return first;
+}
+void jw_groups_free(JWGroups *gs)
+{
+    free(gs->tab);
+    free(gs->keys);
 }
 
 /* A number of things, each of at least one byte. */
@@ -225,22 +364,22 @@ static int extend(JWRd *r, void *pv, uint32_t n, uint32_t more, size_t size)
 /* ---- constant expressions ---- */
 
 /* Check one that gives a value of type `type`. It may read the first `nglobals` globals, as far as they never change. */
-static JWExpr expr(JWModule *m, JWRd *r, int type, uint32_t nglobals)
+static JWExpr expr(JWModule *m, JWRd *r, JWVal type, uint32_t nglobals)
 {
     JWExpr e = { 0, 0 };
-    uint8_t st[JW_MAX_EXPR];
+    JWVal st[JW_MAX_EXPR];
     int n = 0;
 
     e.off = (uint32_t)(r->p - r->start);
     while (r->err == NULL) {
         uint32_t op = jw_u8(r), i;
-        int t = 0;
+        JWVal t = 0;
 
         if (r->err != NULL)
             break;
         switch (op) {
         case JWO_END:
-            if (n != 1 || st[0] != type) {
+            if (n != 1 || !jw_sub(m, st[0], type)) {
                 jw_fail(r, "type mismatch in a constant expression");
                 return e;
             }
@@ -272,7 +411,7 @@ static JWExpr expr(JWModule *m, JWRd *r, int type, uint32_t nglobals)
             }
             t = m->globals[i].type;
             break;
-        case JWO_REF_NULL: t = reftype(r); break;
+        case JWO_REF_NULL: t = jw_heaptype(m, r); break;
         case JWO_REF_FUNC:
             i = jw_u32(r);
             if (r->err != NULL)
@@ -282,7 +421,7 @@ static JWExpr expr(JWModule *m, JWRd *r, int type, uint32_t nglobals)
                 return e;
             }
             m->declared[i] |= JWD_REF;
-            t = JWT_FUNCREF;
+            t = jw_ref_to(m, m->ftype[i]);
             break;
         case JWO_I32_ADD: case JWO_I32_SUB: case JWO_I32_MUL: case JWO_I64_ADD: case JWO_I64_SUB: case JWO_I64_MUL:
             t = op >= JWO_I64_ADD ? JWT_I64 : JWT_I32;
@@ -301,7 +440,7 @@ static JWExpr expr(JWModule *m, JWRd *r, int type, uint32_t nglobals)
             jw_fail(r, "constant expression is too deep");
             return e;
         }
-        st[n++] = (uint8_t)t;
+        st[n++] = t;
     }
     return e;
 }
@@ -330,16 +469,28 @@ static JWLimits limits(JWRd *r, uint32_t cap, const char *too_large)
     return l;
 }
 
-static void one_table(JWModule *m, JWRd *r)
+/* `own`: not imported. It may say what it is filled with. */
+static void one_table(JWModule *m, JWRd *r, int own)
 {
     JWTableT t;
 
-    t.type = (uint8_t)reftype(r);
+    memset(&t, 0, sizeof(t));
+    if (own && r->p < r->end && *r->p == 0x40) {
+        r->p++;
+        if (jw_u8(r) != 0)
+            jw_fail(r, "malformed table");
+        t.filled = 1;
+    }
+    t.type = reftype(m, r);
     t.lim = limits(r, 0, NULL);
     if (r->err == NULL && t.lim.min > JW_MAX_TABLE) {
         jw_fail(r, "table is too large");
         return;
     }
+    if (t.filled)
+        t.init = expr(m, r, t.type, m->nglobals);
+    else if (own && (t.type & JWR_NONNULL))
+        jw_fail(r, "a table without null needs a value to be filled with");
     if (m->ntables >= JW_MAX_TABLES)
         jw_fail(r, "too many tables");
     else if (r->err == NULL)
@@ -360,12 +511,12 @@ static void one_memory(JWModule *m, JWRd *r)
     m->mem = l;
 }
 
-static void one_global_type(JWRd *r, JWGlobalT *g)
+static void one_global_type(const JWModule *m, JWRd *r, JWGlobalT *g)
 {
     uint32_t mut;
 
     memset(g, 0, sizeof(*g));
-    g->type = (uint8_t)jw_valtype(r);
+    g->type = jw_valtype(m, r);
     mut = jw_u8(r);
     if (r->err == NULL && mut > 1) {
         r->p--;
@@ -374,45 +525,123 @@ static void one_global_type(JWRd *r, JWGlobalT *g)
     g->mut = (uint8_t)(mut == 1);
 }
 
-static int foreign(int t) { return t == JWT_V128 || t == JWT_EXNREF; }
+static int foreign(JWVal t) { return t == JWT_V128 || jw_top(t) == JWT_EXNREF; }
+
+/* The types there is room for when there are `n`. */
+static uint32_t cap_types(uint32_t n)
+{
+    uint32_t cap = 16;
+
+    while (cap < n)
+        cap *= 2;
+    return cap;
+}
+
+/* `n` types behind those type `i` has. */
+static uint32_t type_list(JWModule *m, JWRd *r, uint32_t i, uint32_t max)
+{
+    JWType *t = &m->types[i];
+    uint32_t at = t->np, n = count(r, max), k;
+    JWVal *v = realloc(t->v, (at + n + 1) * sizeof(*v));
+
+    if (v == NULL) {
+        jw_fail(r, "out of memory");
+        return 0;
+    }
+    t->v = v;
+    for (k = 0; k < n; k++) {
+        v[at + k] = jw_valtype(m, r);
+        t->vec |= foreign(v[at + k]);
+    }
+    return r->err == NULL ? n : 0;
+}
+
+/* The part of a type that says what it is a subtype of, and the type. */
+static void one_type(JWModule *m, JWRd *r, uint32_t i)
+{
+    JWType *t = &m->types[i];
+    uint32_t form = jw_u8(r);
+
+    if (form == 0x50 || form == 0x4f) {
+        t->open = form == 0x50;
+        if (count(r, 1) != 0) {
+            t->super = jw_u32(r) + 1;
+            if (r->err == NULL && t->super - 1 >= i)
+                jw_fail(r, "unknown supertype");
+        }
+        form = jw_u8(r);
+    }
+    if (r->err == NULL && form != 0x60) {
+        r->p--;
+        jw_fail(r, form == 0x5f || form == 0x5e ? "GC types are not supported" : "malformed function type");
+    }
+    if (r->err != NULL)
+        return;
+    t->np = type_list(m, r, i, JW_MAX_PARAMS);
+    t->nr = type_list(m, r, i, JW_MAX_RESULTS);
+}
 
 static void sec_types(JWModule *m, JWRd *r)
 {
-    uint32_t n = count(r, JW_MAX_TYPES), i, k;
+    uint32_t n = count(r, JW_MAX_TYPES), i, k, g;
+    JWGroups gs = { 0 };
 
-    m->types = room(r, n, sizeof(JWType));
-    for (i = 0; i < n && r->err == NULL; i++) {
-        JWType *t = &m->types[i];
-        const uint8_t *p, *q;
-        uint32_t form = jw_u8(r);
-        uint8_t *both;
+    for (; n > 0 && r->err == NULL; n--) {
+        uint32_t some = 1;
+        int64_t same;
 
-        if (r->err == NULL && form != 0x60) {
-            r->p--;
-            jw_fail(r, "malformed function type");
-            return;
+        if (r->p < r->end && *r->p == 0x4e) {
+            r->p++;
+            some = count(r, JW_MAX_TYPES - m->ntypes);
+            if (some == 0)
+                continue;
         }
-        t->np = count(r, JW_MAX_PARAMS);
-        p = r->p;
-        for (k = 0; k < t->np; k++)
-            t->vec |= foreign(jw_valtype(r));
-        t->nr = count(r, JW_MAX_RESULTS);
-        q = r->p;
-        for (k = 0; k < t->nr; k++)
-            t->vec |= foreign(jw_valtype(r));
+        g = m->ntypes;
+        if (g == JW_MAX_TYPES) {
+            jw_fail(r, "too many entries");
+            break;
+        }
+        if (g + some > cap_types(g) || m->types == NULL)
+            if (!extend(r, &m->types, g, cap_types(g + some) - g, sizeof(JWType)))
+                break;
+        /* they may name each other */
+        for (i = g; i < g + some; i++) {
+            m->types[i].canon = i;
+            m->types[i].group = g;
+            m->types[i].ngroup = some;
+        }
+        m->ntypes = g + some;
+        for (i = g; i < g + some && r->err == NULL; i++)
+            one_type(m, r, i);
+        for (i = g; i < g + some && r->err == NULL; i++)
+            if (m->types[i].super != 0)
+                m->types[i].super = m->types[m->types[i].super - 1].canon + 1;
+        for (i = g; i < g + some && r->err == NULL; i++) {
+            const JWType *t = &m->types[i], *s;
+
+            if (t->super == 0)
+                continue;
+            s = &m->types[t->super - 1];
+            if (!s->open || s->np != t->np || s->nr != t->nr || !jw_subs(m, t->np, s->v, t->v) || !jw_subs(m, t->nr, t->v + t->np, s->v + s->np))
+                jw_fail(r, "a type does not match its supertype");
+        }
         if (r->err != NULL)
-            return;
-        /* the count of the results stands between the two lists */
-        both = malloc(t->np + t->nr + 1);
-        if (both == NULL) {
+            break;
+        same = jw_group(&gs, m, g, NULL, g);
+        if (same < 0) {
             jw_fail(r, "out of memory");
-            return;
+        } else if (same != g) {
+            for (i = g; i < g + some; i++) {
+                JWType *t = &m->types[i];
+
+                t->canon = (uint32_t)same + i - g;
+                t->super = m->types[t->canon].super;
+                for (k = 0; k < t->np + t->nr; k++)
+                    t->v[k] = m->types[t->canon].v[k];
+            }
         }
-        memcpy(both, p, t->np);
-        memcpy(both + t->np, q, t->nr);
-        t->v = both;
-        m->ntypes = i + 1;
     }
+    jw_groups_free(&gs);
 }
 
 static void one_tag(JWModule *m, JWRd *r)
@@ -463,7 +692,7 @@ static void sec_imports(JWModule *m, JWRd *r)
             break;
         case JWK_TABLE:
             im->idx = m->ntables;
-            one_table(m, r);
+            one_table(m, r, 0);
             break;
         case JWK_MEMORY:
             one_memory(m, r);
@@ -471,7 +700,7 @@ static void sec_imports(JWModule *m, JWRd *r)
             break;
         case JWK_GLOBAL:
             im->idx = m->nglobals;
-            one_global_type(r, &m->globals[m->nglobals]);
+            one_global_type(m, r, &m->globals[m->nglobals]);
             m->globals[m->nglobals].shared = m->globals[m->nglobals].mut;
             m->nglobals++;
             break;
@@ -523,7 +752,7 @@ static void sec_tables(JWModule *m, JWRd *r)
     uint32_t n = count(r, JW_MAX_TABLES);
 
     while (n-- > 0 && r->err == NULL)
-        one_table(m, r);
+        one_table(m, r, 1);
 }
 
 static void sec_memory(JWModule *m, JWRd *r)
@@ -543,7 +772,7 @@ static void sec_globals(JWModule *m, JWRd *r)
     for (i = 0; i < n && r->err == NULL; i++) {
         JWGlobalT g;
 
-        one_global_type(r, &g);
+        one_global_type(m, r, &g);
         if (r->err != NULL)
             return;
         g.init = expr(m, r, g.type, m->nglobals);
@@ -654,7 +883,7 @@ static void sec_elems(JWModule *m, JWRd *r)
             return;
         }
         m->nelems = i + 1;
-        e->type = JWT_FUNCREF;
+        e->type = JWT_FUNCREF | (f & 4 ? 0 : JWR_NONNULL);
         e->mode = (uint8_t)(!(f & 1) ? JWS_ACTIVE : f & 2 ? JWS_DECLARED : JWS_PASSIVE);
         if (e->mode == JWS_ACTIVE) {
             if (f & 2)
@@ -667,7 +896,7 @@ static void sec_elems(JWModule *m, JWRd *r)
         }
         if (f & 3) {
             if (f & 4) {
-                e->type = (uint8_t)reftype(r);
+                e->type = reftype(m, r);
             } else if (jw_u8(r) != 0 && r->err == NULL) {
                 r->p--;
                 jw_fail(r, "malformed element kind");
@@ -675,7 +904,7 @@ static void sec_elems(JWModule *m, JWRd *r)
         }
         if (r->err != NULL)
             return;
-        if (e->mode == JWS_ACTIVE && m->tables[e->table].type != e->type) {
+        if (e->mode == JWS_ACTIVE && !jw_sub(m, e->type, m->tables[e->table].type)) {
             jw_fail(r, "type mismatch between a table and its elements");
             return;
         }
@@ -912,10 +1141,11 @@ void jw_module_free(JWModule *m)
     if (m == NULL || --m->refs != 0)
         return;
     for (i = 0; i < m->ntypes; i++)
-        free((void *)(uintptr_t)m->types[i].v);
+        free(m->types[i].v);
     for (i = 0; i < m->nelems; i++)
         free(m->elems[i].v);
     free(m->types);
+    free(m->sigs);
     free(m->ftype);
     free(m->body);
     free(m->declared);
