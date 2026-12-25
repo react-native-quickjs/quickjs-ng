@@ -57123,29 +57123,19 @@ typedef struct JSBlockFunc {
 } JSBlockFunc;
 
 typedef struct JSFunctionDef {
-    JSContext *ctx;
+    /* The kept part: all that js_create_function needs of a function that waits for its first call. Between the end of its text and then the
+       definition is no larger than this (js_keep_function_def). */
     struct JSFunctionDef *parent;
-    int lift_ord, lift_id;          /* lambda lift: parse ordinal, analysis id */
-    LiftCallRec *lift_calls;
-    int lift_ncalls, lift_callcap;
     int parent_cpool_idx; /* index in the constant pool of the parent
                              or -1 if none */
     int parent_scope_level; /* scope level in parent at point of definition */
     struct list_head child_list; /* list of JSFunctionDef.link */
     struct list_head link;
-
-    int eval_type; /* only valid if is_eval = true */
-
     /* Pack all boolean flags together as 1-bit fields to reduce struct size
     while avoiding padding and compiler deoptimization. */
     bool is_eval : 1; /* true if eval code */
     bool is_global_var : 1; /* true if variables are not defined locally:
                            eval global, eval module or non strict eval */
-    JSObjLitSite *objlit_sites;
-    int objlit_count;
-    int objlit_size;
-    int d3_fused;
-    JSObjLitTemplate *objlit_pretab;
     bool is_func_expr : 1; /* true if function expression */
     bool has_home_object : 1; /* true if the home object is available */
     bool has_prototype : 1; /* true if a prototype field is necessary */
@@ -57173,19 +57163,30 @@ typedef struct JSFunctionDef {
     JSParseFunctionEnum func_type : 7;
     uint8_t is_strict_mode : 1;
     JSAtom func_name; /* JS_ATOM_NULL if no name */
-
+    bool tdz_done, tdz_eval; /* js_tdz_prove_tree was here; the function or one in it has a direct eval */
+    bool has_with_var; /* some variable is a `with` object holder */
+    bool is_kept; /* there is nothing behind the kept part (js_keep_function_def) */
+#if QJS_REGVM
+    /* Lower with the baseline tier from the start (JS_EVAL_FLAG_FAST_COMPILE
+       or the runtime's fast compile mode); inner functions inherit it. */
+    uint8_t regvm_fast;
+    /* Lower without the instructions that fuse several stack opcodes' effects into one register op the AOT generator's analyses do not model
+       (field-template apply, store runs, undefined/null stores, cell and binding checks): the code the generator reads. */
+    uint8_t regvm_unfused;
+    /* Source compiled to be run now: inner functions wait for their first call to be lowered. */
+    uint8_t lower_late;
+#endif
+    JSObjLitSite *objlit_sites;
+    int objlit_count;
     JSVarDef *vars;
     uint32_t *vars_htab; // indexes into vars[]
     struct JSScopeIndex *scope_index; /* or NULL: js_index_scopes */
-    bool outer_resolved; /* the definition is of a function that waited, without its parents: each name that is a variable of one is in closure_var */
     struct JSTDZName *tdz_names; /* what the function and those in it take from around it (js_tdz_prove) */
     int tdz_name_count, tdz_name_size;
     int tdz_own_count; /* the first of them are those that the function uses itself, in the order of their first use. -1: there is no such list,
                           or it is not all that the resolution of the names does to the functions around (js_resolve_outer_names) */
-    bool tdz_done, tdz_eval; /* js_tdz_prove_tree was here; the function or one in it has a direct eval */
     uint8_t *late_code; /* or NULL: the program as js_late_pack makes it, which byte_code does not have then */
     int late_packed_len, late_len; /* and its size there and in byte_code */
-    bool has_with_var; /* some variable is a `with` object holder */
     int var_size; /* allocated size for vars[] */
     int var_count;
     JSVarDef *args;
@@ -57200,19 +57201,50 @@ typedef struct JSFunctionDef {
                               -1 if none */
     int func_var_idx; /* variable containing the current function (-1
                          if none, only used if is_func_expr is true) */
-    int eval_ret_idx; /* variable containing the return value of the eval, -1 if none */
     int this_var_idx; /* variable containg the 'this' value, -1 if none */
     int new_target_var_idx; /* variable containg the 'new.target' value, -1 if none */
     int this_active_func_var_idx; /* variable containg the 'this.active_func' value, -1 if none */
     int home_object_var_idx;
+    LabelSlot *label_slots;
+    int label_size; /* allocated size for label_slots[] */
+    int label_count;
+    int jump_size;
+    int source_loc_size;
+    /* constant pool (strings, functions, numbers) */
+    JSValue *cpool;
+    int cpool_count;
+    int cpool_size;
 
-    int scope_level;    /* index into fd->scopes if the current lexical scope */
-    int scope_first;    /* index into vd->vars of first lexically scoped variable */
+    /* list of variables in the closure */
+    int closure_var_count;
+    int closure_var_size;
+    JSClosureVar *closure_var;
+    JSAtom filename;
+    int line_num;
+    int col_num;
+    int source_len;
+    const char *source;  /* raw source, utf-8 encoded: in the text being parsed, no copy */
+    int body_scope; /* scope of the body of the function or eval */
     int scope_size;     /* allocated size of fd->scopes array */
     int scope_count;    /* number of entries used in the fd->scopes array */
     JSVarScope *scopes;
-    JSVarScope def_scope_array[4];
-    int body_scope; /* scope of the body of the function or eval */
+    JSVarScope def_scope_array[4]; /* the last of the kept part, which has the used ones only */
+
+    /* The rest: for the parse of the function's own text and for its lowering. */
+    JSContext *ctx;
+    int lift_ord, lift_id;          /* lambda lift: parse ordinal, analysis id */
+    LiftCallRec *lift_calls;
+    int lift_ncalls, lift_callcap;
+
+    int eval_type; /* only valid if is_eval = true */
+
+    int objlit_size;
+    int d3_fused;
+    JSObjLitTemplate *objlit_pretab;
+    bool outer_resolved; /* the definition is of a function that waited, without its parents: each name that is a variable of one is in closure_var */
+    int eval_ret_idx; /* variable containing the return value of the eval, -1 if none */
+    int scope_level;    /* index into fd->scopes if the current lexical scope */
+    int scope_first;    /* index into vd->vars of first lexically scoped variable */
 
     int global_var_count;
     int global_var_size;
@@ -57228,40 +57260,20 @@ typedef struct JSFunctionDef {
     int source_loc_pos; /* the OP_source_loc whose position the next instruction has, or -1 if it is not known (emit_source_loc_at) */
     int ic_count; /* number of IC sites assigned in resolve_labels */
 
-    LabelSlot *label_slots;
-    int label_size; /* allocated size for label_slots[] */
-    int label_count;
     BlockEnv *top_break; /* break/continue label stack */
 
-    /* constant pool (strings, functions, numbers) */
-    JSValue *cpool;
-    int cpool_count;
-    int cpool_size;
-
-    /* list of variables in the closure */
-    int closure_var_count;
-    int closure_var_size;
-    JSClosureVar *closure_var;
-
     JumpSlot *jump_slots;
-    int jump_size;
     int jump_count;
 
     SourceLocSlot *source_loc_slots;
-    int source_loc_size;
     int source_loc_count;
     int line_number_last;
     int line_number_last_pc;
     int col_number_last;
 
     /* pc2line table */
-    JSAtom filename;
-    int line_num;
-    int col_num;
     DynBuf pc2line;
 
-    const char *source;  /* raw source, utf-8 encoded: in the text being parsed, no copy */
-    int source_len;
     JSSourceText *source_text; /* the copy that the functions keep, and what of the parsed text it starts with. Set when they are made. */
     const char *source_start;
 
@@ -57287,19 +57299,11 @@ typedef struct JSFunctionDef {
        top of the register file (ROP_slot_get/ROP_slot_put). The tier that
        refuses no parser-accepted shape. */
     uint8_t regvm_baseline;
-    /* Lower with the baseline tier from the start (JS_EVAL_FLAG_FAST_COMPILE
-       or the runtime's fast compile mode); inner functions inherit it. */
-    uint8_t regvm_fast;
     uint8_t loop_marks;    /* a baseline program whose loop heads count */
     uint8_t loop_refused;  /* one of them has values on the operand stack: an optimized program was made instead */
     uint8_t loop_entry;    /* a program that a call can enter at a loop head: its variables start with what the frame holds */
     uint16_t *loop_labels; /* the labels of the marked heads */
     int loop_count;
-    /* Lower without the instructions that fuse several stack opcodes' effects into one register op the AOT generator's analyses do not model
-       (field-template apply, store runs, undefined/null stores, cell and binding checks): the code the generator reads. */
-    uint8_t regvm_unfused;
-    /* Source compiled to be run now: inner functions wait for their first call to be lowered. */
-    uint8_t lower_late;
     /* The definition is of a function that waited, without its parents: whether one of them has a direct eval. */
     uint8_t outer_eval;
     /* The baseline tier's peak operand-stack depth. V is derived from it once
@@ -70061,6 +70065,20 @@ static __exception int js_parse_source_element(JSParseState *s)
     return 0;
 }
 
+/* What is not zero in the rest of a new definition, behind the kept part. */
+static void js_init_function_def_rest(JSContext *ctx, JSFunctionDef *fd)
+{
+    fd->ctx = ctx;
+    fd->lift_ord = -1;
+    fd->lift_id = -1;
+    fd->eval_ret_idx = -1;
+    fd->scope_first = -1;
+    js_dbuf_init(ctx, &fd->byte_code);
+    fd->last_opcode_pos = -1;
+    fd->source_loc_pos = -1;
+    js_dbuf_init(ctx, &fd->pc2line);
+}
+
 /* `filename` may be pure ASCII or UTF-8 encoded */
 static JSFunctionDef *js_new_function_def(JSContext *ctx,
                                           JSFunctionDef *parent,
@@ -70076,9 +70094,7 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
     if (!fd)
         return NULL;
 
-    fd->ctx = ctx;
-    fd->lift_ord = -1;
-    fd->lift_id = -1;
+    js_init_function_def_rest(ctx, fd);
     init_list_head(&fd->child_list);
 
     /* insert in parent list */
@@ -70098,16 +70114,12 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
 
     fd->is_eval = is_eval;
     fd->is_func_expr = is_func_expr;
-    js_dbuf_init(ctx, &fd->byte_code);
-    fd->last_opcode_pos = -1;
-    fd->source_loc_pos = -1;
     fd->func_name = JS_ATOM_NULL;
     fd->var_object_idx = -1;
     fd->arg_var_object_idx = -1;
     fd->arguments_var_idx = -1;
     fd->arguments_arg_idx = -1;
     fd->func_var_idx = -1;
-    fd->eval_ret_idx = -1;
     fd->this_var_idx = -1;
     fd->new_target_var_idx = -1;
     fd->this_active_func_var_idx = -1;
@@ -70125,19 +70137,77 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
     fd->scopes[0].using_label_catch = -1;
     fd->scopes[0].using_label_end = -1;
     fd->scope_level = 0;  /* 0: var/arg scope */
-    fd->scope_first = -1;
     fd->body_scope = -1;
 
     fd->filename = JS_NewAtom(ctx, filename);
     fd->line_num = line_num;
     fd->col_num = col_num;
 
-    js_dbuf_init(ctx, &fd->pc2line);
-    //fd->pc2line_last_line_num = line_num;
-    //fd->pc2line_last_pc = 0;
-
     return fd;
 }
+
+#if QJS_REGVM
+/* Puts the definition 'n' in the place of 'fd', of which it is a copy: in the list of the parent, for the functions in it, and its own scopes. */
+static void js_replace_function_def(JSContext *ctx, JSFunctionDef *n, JSFunctionDef *fd)
+{
+    struct list_head *el;
+
+    if (fd->scopes == fd->def_scope_array)
+        n->scopes = n->def_scope_array;
+    n->link.prev->next = &n->link;
+    n->link.next->prev = &n->link;
+    if (list_empty(&fd->child_list)) {
+        init_list_head(&n->child_list);
+    } else {
+        n->child_list.prev->next = &n->child_list;
+        n->child_list.next->prev = &n->child_list;
+        list_for_each(el, &n->child_list)
+            list_entry(el, JSFunctionDef, link)->parent = n;
+    }
+    js_free(ctx, fd);
+}
+
+/* The text of the function has ended and its program is packed. From now until its object is made it has the kept part only, and the next function
+   gets the memory. Returns the definition, which has moved, or the same if there is no memory: it is as good. */
+static JSFunctionDef *js_keep_function_def(JSContext *ctx, JSFunctionDef *fd)
+{
+    size_t size = offsetof(JSFunctionDef, def_scope_array);
+    JSFunctionDef *n;
+
+    if (!fd->late_code || fd->module || fd->global_vars || fd->lift_calls || fd->objlit_pretab)
+        return fd;
+    if (fd->scopes == fd->def_scope_array)
+        size += fd->scope_count * sizeof(fd->scopes[0]);
+    n = js_malloc_rt(ctx->rt, size);
+    if (!n)
+        return fd;
+    memcpy((void *)n, fd, size);
+    n->is_kept = true;
+    js_free(ctx, fd->block_funcs); /* done with at the end of the text */
+    js_replace_function_def(ctx, n, fd);
+    return n;
+}
+
+/* The definition with all its fields again, or NULL if there is no memory: then it is as it was. */
+static JSFunctionDef *js_whole_function_def(JSContext *ctx, JSFunctionDef *fd)
+{
+    size_t size = offsetof(JSFunctionDef, def_scope_array);
+    JSFunctionDef *n;
+
+    if (!fd->is_kept)
+        return fd;
+    n = js_mallocz(ctx, sizeof(*n));
+    if (!n)
+        return NULL;
+    if (fd->scopes == fd->def_scope_array)
+        size += fd->scope_count * sizeof(fd->scopes[0]);
+    memcpy((void *)n, fd, size);
+    n->is_kept = false;
+    js_init_function_def_rest(ctx, n);
+    js_replace_function_def(ctx, n, fd);
+    return n;
+}
+#endif
 
 #endif // QJS_DISABLE_PARSER
 
@@ -70183,8 +70253,11 @@ static void free_bytecode_atoms(JSRuntime *rt,
 static void free_objlit_sites(JSContext *ctx, JSFunctionDef *fd)
 {
     int i;
-    js_free(ctx, fd->objlit_pretab);
-    fd->objlit_pretab = NULL;
+
+    if (!fd->is_kept) {
+        js_free(ctx, fd->objlit_pretab);
+        fd->objlit_pretab = NULL;
+    }
     if (!fd->objlit_sites)
         return;
     for (i = 0; i < fd->objlit_count; i++) {
@@ -70213,25 +70286,32 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
         js_free_function_def(ctx, fd1);
     }
 
-    free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->byte_code.size,
-                        fd->use_short_opcodes);
-    dbuf_free(&fd->byte_code);
 #if QJS_REGVM
     if (fd->late_code)
         js_late_free_atoms(ctx->rt, fd->late_code, fd->late_code + fd->late_packed_len);
     js_free(ctx, fd->late_code);
-    js_free(ctx, fd->regvm_nip_pop);
-    fd->regvm_nip_pop = NULL;
-    js_free(ctx, fd->regvm_code);
-    fd->regvm_code = NULL;
-    js_free(ctx, fd->regvm_src_pc);
-    fd->regvm_src_pc = NULL;
 #endif
+    if (!fd->is_kept) {
+        free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->byte_code.size,
+                            fd->use_short_opcodes);
+        dbuf_free(&fd->byte_code);
+        dbuf_free(&fd->pc2line);
+#if QJS_REGVM
+        js_free(ctx, fd->regvm_nip_pop);
+        js_free(ctx, fd->regvm_code);
+        js_free(ctx, fd->regvm_src_pc);
+#endif
+        js_free(ctx, fd->lift_calls);
+        js_free(ctx, fd->jump_slots);
+        js_free(ctx, fd->source_loc_slots);
+        for(i = 0; i < fd->global_var_count; i++) {
+            JS_FreeAtom(ctx, fd->global_vars[i].var_name);
+        }
+        js_free(ctx, fd->global_vars);
+        js_free(ctx, fd->block_funcs);
+    }
     free_objlit_sites(ctx, fd);
-    js_free(ctx, fd->lift_calls);
-    js_free(ctx, fd->jump_slots);
     js_free(ctx, fd->label_slots);
-    js_free(ctx, fd->source_loc_slots);
 
     for(i = 0; i < fd->cpool_count; i++) {
         JS_FreeValue(ctx, fd->cpool[i]);
@@ -70252,12 +70332,6 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
     }
     js_free(ctx, fd->args);
 
-    for(i = 0; i < fd->global_var_count; i++) {
-        JS_FreeAtom(ctx, fd->global_vars[i].var_name);
-    }
-    js_free(ctx, fd->global_vars);
-    js_free(ctx, fd->block_funcs);
-
     for(i = 0; i < fd->closure_var_count; i++) {
         JSClosureVar *cv = &fd->closure_var[i];
         JS_FreeAtom(ctx, cv->var_name);
@@ -70268,7 +70342,6 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
         js_free(ctx, fd->scopes);
 
     JS_FreeAtom(ctx, fd->filename);
-    dbuf_free(&fd->pc2line);
 
     if (fd->parent) {
         /* remove in parent list */
@@ -102461,6 +102534,11 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
         int cpool_idx;
 
         fd1 = list_entry(el, JSFunctionDef, link);
+#if QJS_REGVM
+        fd1 = js_whole_function_def(ctx, fd1);
+        if (!fd1)
+            goto fail;
+#endif
         cpool_idx = fd1->parent_cpool_idx;
         fd1->source_text = fd->source_text;
         fd1->source_start = fd->source_start;
@@ -103575,6 +103653,11 @@ done:
             s->cur_func = fd->parent;
         idx = cpool_add(s, JS_NULL);
         fd->parent_cpool_idx = idx;
+#if QJS_REGVM
+        fd = js_keep_function_def(ctx, fd);
+        if (pfd)
+            *pfd = fd;
+#endif
         if (lift_fi >= 0) {
             /* the lifted function is created next to its creator's parent;
                the expression itself evaluates to undefined */
@@ -103920,7 +104003,7 @@ static bool js_parsed_code_failed(const JSFunctionDef *fd)
 {
     struct list_head *el;
 
-    if (dbuf_error(&fd->byte_code) || (fd->parent && fd->parent_cpool_idx < 0))
+    if ((!fd->is_kept && dbuf_error(&fd->byte_code)) || (fd->parent && fd->parent_cpool_idx < 0))
         return true;
     list_for_each(el, &fd->child_list) {
         if (js_parsed_code_failed(list_entry(el, JSFunctionDef, link)))
