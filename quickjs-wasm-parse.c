@@ -106,7 +106,7 @@ int64_t jw_s64(JWRd *r) { return signed_leb(r, 64); }
 
 static int known_type(uint32_t t)
 {
-    return t == JWT_I32 || t == JWT_I64 || t == JWT_F32 || t == JWT_F64 || t == JWT_FUNCREF || t == JWT_EXTERNREF || (QJS_WASM_SIMD && t == JWT_V128);
+    return t == JWT_I32 || t == JWT_I64 || t == JWT_F32 || t == JWT_F64 || t == JWT_FUNCREF || t == JWT_EXTERNREF || t == JWT_EXNREF || (QJS_WASM_SIMD && t == JWT_V128);
 }
 
 int jw_valtype(JWRd *r)
@@ -281,7 +281,7 @@ static JWExpr expr(JWModule *m, JWRd *r, int type, uint32_t nglobals)
                 jw_fail(r, "unknown function");
                 return e;
             }
-            m->declared[i] = 1;
+            m->declared[i] |= JWD_REF;
             t = JWT_FUNCREF;
             break;
         case JWO_I32_ADD: case JWO_I32_SUB: case JWO_I32_MUL: case JWO_I64_ADD: case JWO_I64_SUB: case JWO_I64_MUL:
@@ -374,6 +374,8 @@ static void one_global_type(JWRd *r, JWGlobalT *g)
     g->mut = (uint8_t)(mut == 1);
 }
 
+static int foreign(int t) { return t == JWT_V128 || t == JWT_EXNREF; }
+
 static void sec_types(JWModule *m, JWRd *r)
 {
     uint32_t n = count(r, JW_MAX_TYPES), i, k;
@@ -393,11 +395,11 @@ static void sec_types(JWModule *m, JWRd *r)
         t->np = count(r, JW_MAX_PARAMS);
         p = r->p;
         for (k = 0; k < t->np; k++)
-            t->vec |= jw_valtype(r) == JWT_V128;
+            t->vec |= foreign(jw_valtype(r));
         t->nr = count(r, JW_MAX_RESULTS);
         q = r->p;
         for (k = 0; k < t->nr; k++)
-            t->vec |= jw_valtype(r) == JWT_V128;
+            t->vec |= foreign(jw_valtype(r));
         if (r->err != NULL)
             return;
         /* the count of the results stands between the two lists */
@@ -413,13 +415,30 @@ static void sec_types(JWModule *m, JWRd *r)
     }
 }
 
+static void one_tag(JWModule *m, JWRd *r)
+{
+    uint32_t form = jw_u8(r), t = jw_u32(r);
+
+    if (r->err != NULL)
+        return;
+    if (form != 0)
+        jw_fail(r, "malformed tag attribute");
+    else if (t >= m->ntypes)
+        jw_fail(r, "unknown type");
+    else if (m->types[t].nr != 0)
+        jw_fail(r, "the type of a tag must have no results");
+    else
+        m->tags[m->ntags++] = t;
+}
+
 static void sec_imports(JWModule *m, JWRd *r)
 {
     uint32_t n = count(r, JW_MAX_IMPORTS), i;
 
     m->imports = room(r, n, sizeof(JWImport));
     /* as if all were of each kind: what follows is added behind them */
-    if (r->err != NULL || !extend(r, &m->ftype, 0, n, sizeof(uint32_t)) || !extend(r, &m->globals, 0, n, sizeof(JWGlobalT)))
+    if (r->err != NULL || !extend(r, &m->ftype, 0, n, sizeof(uint32_t)) || !extend(r, &m->globals, 0, n, sizeof(JWGlobalT)) ||
+        !extend(r, &m->tags, 0, n, sizeof(uint32_t)))
         return;
     for (i = 0; i < n && r->err == NULL; i++) {
         JWImport *im = &m->imports[i];
@@ -456,6 +475,10 @@ static void sec_imports(JWModule *m, JWRd *r)
             m->globals[m->nglobals].shared = m->globals[m->nglobals].mut;
             m->nglobals++;
             break;
+        case JWK_TAG:
+            im->idx = m->ntags;
+            one_tag(m, r);
+            break;
         default:
             jw_fail(r, "malformed import kind");
             return;
@@ -465,6 +488,17 @@ static void sec_imports(JWModule *m, JWRd *r)
     m->nimpf = m->nfuncs;
     m->nimpt = m->ntables;
     m->nimpg = m->nglobals;
+    m->nimptags = m->ntags;
+}
+
+static void sec_tags(JWModule *m, JWRd *r)
+{
+    uint32_t n = count(r, JW_MAX_TAGS);
+
+    if (r->err != NULL || !extend(r, &m->tags, m->ntags, n, sizeof(uint32_t)))
+        return;
+    while (n-- > 0 && r->err == NULL)
+        one_tag(m, r);
 }
 
 static void sec_funcs(JWModule *m, JWRd *r)
@@ -548,15 +582,16 @@ static void sec_exports(JWModule *m, JWRd *r)
         case JWK_TABLE: has = m->ntables; break;
         case JWK_MEMORY: has = m->has_mem; break;
         case JWK_GLOBAL: has = m->nglobals; break;
+        case JWK_TAG: has = m->ntags; break;
         default: jw_fail(r, "malformed export kind"); return;
         }
         if (e->idx >= has) {
             jw_fail(r, e->kind == JWK_FUNC ? "unknown function" : e->kind == JWK_TABLE ? "unknown table" :
-                       e->kind == JWK_MEMORY ? "unknown memory" : "unknown global");
+                       e->kind == JWK_MEMORY ? "unknown memory" : e->kind == JWK_TAG ? "unknown tag" : "unknown global");
             return;
         }
         if (e->kind == JWK_FUNC)
-            m->declared[e->idx] = 1;
+            m->declared[e->idx] |= JWD_REF;
         if (e->kind == JWK_TABLE)
             m->tables[e->idx].shared = 1;
         if (e->kind == JWK_GLOBAL && m->globals[e->idx].mut)
@@ -673,7 +708,7 @@ static void sec_elems(JWModule *m, JWRd *r)
                     jw_fail(r, "unknown function");
                     return;
                 }
-                m->declared[it->idx] = 1;
+                m->declared[it->idx] |= JWD_REF;
             }
         }
     }
@@ -740,8 +775,8 @@ static void sec_data(JWModule *m, JWRd *r)
 
 static void sections(JWModule *m, JWRd *r)
 {
-    /* the order of the known ones: the number of data segments stands in front of the code */
-    static const uint8_t rank[13] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 10 };
+    /* the order of the known ones: tags stand behind the memory, and the number of data segments in front of the code */
+    static const uint8_t rank[14] = { 0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 11, 6 };
     static const uint8_t head[8] = { 0, 'a', 's', 'm', 1, 0, 0, 0 };
     uint32_t last = 0;
     int code = 0;
@@ -765,9 +800,9 @@ static void sections(JWModule *m, JWRd *r)
         uint32_t id = jw_u8(r), len;
         JWRd s;
 
-        if (id > 12) {
+        if (id > 13) {
             r->p--;
-            jw_fail(r, id == 13 ? "exceptions are not supported" : "malformed section id");
+            jw_fail(r, "malformed section id");
             return;
         }
         len = jw_u32(r);
@@ -804,6 +839,7 @@ static void sections(JWModule *m, JWRd *r)
             case 10: sec_code(m, &s); code = 1; break;
             case 11: sec_data(m, &s); break;
             case 12: m->has_count = 1; m->count = jw_u32(&s); break;
+            case 13: sec_tags(m, &s); break;
             }
         if (s.err == NULL && s.p != s.end)
             jw_fail(&s, "section size mismatch");
@@ -885,6 +921,7 @@ void jw_module_free(JWModule *m)
     free(m->declared);
     free(m->tables);
     free(m->globals);
+    free(m->tags);
     free(m->imports);
     free(m->exports);
     free(m->elems);

@@ -129,6 +129,14 @@ int jw_compile(JWComp *c, uint32_t i, int direct, JWCode *out, char *err, size_t
             snprintf(err, nerr, "in function #%u: %s at byte %u", c->m->nimpf + i, r.err, r.at);
             return 0;
         }
+        if (b == JWB_SAME) {
+            plain--;
+            continue;
+        }
+        if (b == JWB_NONE) {
+            snprintf(err, nerr, "function #%u catches exceptions", c->m->nimpf + i);
+            return 0;
+        }
         if (b != JWB_OK || !jw_optimize(c, g) || !jj_regalloc(g, al) || !jj_lower(g, al, o)) {
 #if defined(JW_TEST_ENV) && JW_TEST_ENV
             /* the result would still be right, only slow: no other test finds this */

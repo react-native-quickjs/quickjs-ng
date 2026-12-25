@@ -31,7 +31,8 @@ typedef struct JTReg {
 } JTReg;
 
 typedef struct JTCtl {
-    uint8_t op;                     /* the opcode; 0x05 for the second half of an `if`, 0 for the function */
+    uint8_t op;                     /* the opcode; 0x05 for the second half of an `if`, 0x07 for a handler of a `try`, 0 for the function */
+    uint32_t try;                   /* the number of its try, plus one */
     uint32_t np, nr;
     const uint8_t *tp, *tr;
     uint32_t height, base;          /* the entries and the slots below it */
@@ -63,6 +64,9 @@ typedef struct JT {
     JTCond cmp;                     /* the last comparison, */
     uint32_t cmpat;                 /* and where it is */
     JWCell sum;                     /* see jt_addr */
+    JWTry *tries;                   /* and those of its clauses */
+    JWClause *clauses;
+    uint32_t ntries, captries, nclauses, capclauses, try;       /* try: the innermost one here, plus one */
     uint32_t hdr, far;              /* the slot with the place to return to; behind it, in a large frame, slots every instruction can name */
     uint8_t wide, again, oom, dead, loops;
 } JT;
@@ -889,7 +893,7 @@ static void jt_open(JT *w, uint8_t op)
     if (op == 0x04)
         cond = jt_cond(w);
     jt_settle_locals(w);
-    if (op != 0x02)
+    if (op == 0x03 || op == 0x04)
         jt_settle_top(w, np);
     if (!jt_room(w, &w->ctl, &w->capctl, w->nctl + 1, sizeof(*w->ctl)))
         return;
@@ -921,6 +925,138 @@ static void jt_values(JT *w, uint32_t n, const uint8_t *t)
         jt_push(w, VS_HOME, *t++);
 }
 
+/* The cells from here on belong to the block on top, which catches. */
+static void jt_try(JT *w)
+{
+    JWTry *t;
+
+    jt_settle(w);
+    if (!jt_room(w, &w->tries, &w->captries, w->ntries + 1, sizeof(*w->tries)))
+        return;
+    t = &w->tries[w->ntries++];
+    t->from = w->n;
+    t->to = t->first = 0;
+    t->outer = w->try;
+    w->ctl[w->nctl - 1].try = w->try = w->ntries;
+}
+/* And the ones from here on do not any more. Nothing is joined with the last one, which would move it out. */
+static void jt_try_end(JT *w, const JTCtl *c)
+{
+    JWTry *t = &w->tries[c->try - 1];
+
+    jt_settle(w);
+    t->to = w->n;
+    w->try = t->outer;
+}
+/* A clause of try `t`, behind the ones it has: it starts here. */
+static void jt_clause(JT *w, uint32_t t, uint32_t tag, uint32_t vals, uint32_t exn)
+{
+    uint32_t *at = &w->tries[t - 1].first;
+    JWClause *c;
+
+    if (!jt_room(w, &w->clauses, &w->capclauses, w->nclauses + 1, sizeof(*w->clauses)))
+        return;
+    c = &w->clauses[w->nclauses++];
+    c->tag = tag;
+    c->to = w->n;
+    c->vals = vals;
+    c->exn = exn;
+    c->next = 0;
+    while (*at != 0)
+        at = &w->clauses[*at - 1].next;
+    *at = w->nclauses;
+}
+
+static const JWType *jt_tag(JT *w, uint32_t i) { return &w->m->types[w->m->tags[i]]; }
+
+/* A try_table. Its clauses are jumps with values, which come first: the function jumps over them. */
+static void jt_try_table(JT *w)
+{
+    uint32_t n, sp, over = 0, first, top, k;
+    JTReg reg[CL_COUNT];
+
+    jt_open(w, 0x1f);
+    n = jt_leb(w);
+    first = w->ntries + 1;
+    if (w->oom || !jt_room(w, &w->tries, &w->captries, w->ntries + 1, sizeof(*w->tries)))
+        return;
+    memset(&w->tries[first - 1], 0, sizeof(*w->tries));
+    if (n != 0) {
+        memcpy(reg, w->reg, sizeof(reg));
+        jt_link(w, &over, 2 * jt_op(w, JI_JMP, 2) + 3);
+    }
+    for (sp = w->sp; n != 0 && !w->oom; n--) {
+        uint32_t kind = *w->p++, tag = kind < 2 ? jt_leb(w) : JW_ANY_TAG, d = jt_leb(w);
+
+        jt_forget(w);
+        top = w->top;
+        if (kind < 2)
+            jt_values(w, jt_tag(w, tag)->np, jt_tag(w, tag)->v);
+        k = kind & 1 ? jt_push(w, VS_HOME, JWT_EXNREF)->home : JW_NO_SLOT;
+        jt_clause(w, first, tag, top, k);
+        if (w->oom)
+            return;
+        jt_goto(w, jt_depth(w, d + 1));
+        jt_truncate(w, sp);
+    }
+    if (over != 0) {
+        jt_bind(w, over);
+        memcpy(w->reg, reg, sizeof(reg));
+    }
+    k = w->tries[first - 1].first;
+    jt_try(w);
+    w->tries[first - 1].first = k;
+}
+
+/* The body of a `try`, or one of its handlers, is over. */
+static void jt_leave(JT *w, JTCtl *c)
+{
+    if (c->op == 0x06 || c->op == 0x1f)
+        jt_try_end(w, c);
+    if (w->dead)
+        return;
+    /* the exception lies below what a handler leaves */
+    if (c->op == 0x07)
+        jt_moves(w, c, 0);
+    else
+        jt_settle_top(w, c->nr);
+}
+
+/* A handler of a `try`; the exception stays on the stack below what it works with, for `rethrow`. */
+static void jt_handler(JT *w, uint32_t tag)
+{
+    JTCtl *c = &w->ctl[w->nctl - 1];
+    uint32_t exn;
+
+    jt_leave(w, c);
+    if (!w->dead)
+        jt_link(w, &c->chain, jt_jmp(w));
+    c->op = 0x07;
+    jt_truncate(w, c->height);
+    jt_forget(w);
+    w->dead = 0;
+    exn = jt_push(w, VS_HOME, JWT_EXNREF)->home;
+    jt_clause(w, c->try, tag, w->top, exn);
+    if (tag != JW_ANY_TAG)
+        jt_values(w, jt_tag(w, tag)->np, jt_tag(w, tag)->v);
+}
+
+/* The end of a `try` without handlers: what it throws is for the tries around the block at depth `d`, or for that one. */
+static void jt_end(JT *w);
+static void jt_delegate(JT *w, uint32_t d)
+{
+    JTCtl *c = &w->ctl[w->nctl - 1];
+    uint32_t i, outer = 0;
+
+    for (i = w->nctl - 1 - d; i-- > 0 && outer == 0;)
+        if (w->ctl[i].op == 0x06 || w->ctl[i].op == 0x1f)
+            outer = w->ctl[i].try;
+    jt_try_end(w, c);
+    w->tries[c->try - 1].outer = outer;
+    c->op = 0x02;
+    jt_end(w);
+}
+
 static void jt_else(JT *w)
 {
     JTCtl *c = &w->ctl[w->nctl - 1];
@@ -943,10 +1079,14 @@ static void jt_end(JT *w)
 {
     JTCtl *c = &w->ctl[--w->nctl];
 
-    if ((c->chain | c->other) == 0)
+    if (c->op == 0x06 || c->op == 0x1f || (c->op == 0x07 && !w->dead))
+        jt_leave(w, c);
+    else if ((c->chain | c->other) == 0)
         return;
-    if (!w->dead)
+    else if (!w->dead)
         jt_settle_top(w, c->nr);
+    if (w->dead && (c->chain | c->other) == 0)
+        return;
     jt_bind(w, c->chain);
     jt_bind(w, c->other);
     jt_truncate(w, c->height);
@@ -1616,13 +1756,23 @@ static void jt_skip(JT *w)
 
     for (;;) {
         op = *w->p;
-        if (depth == 0 && (op == 0x05 || op == 0x0b))
+        if (depth == 0 && (op == 0x05 || op == 0x0b || op == 0x07 || op == 0x18 || op == 0x19))
             return;
         w->p++;
         switch (op) {
-        case 0x02: case 0x03: case 0x04: depth++; jt_sleb(w); break;
+        case 0x02: case 0x03: case 0x04: case 0x06: depth++; jt_sleb(w); break;
         case 0x0b: depth--; break;
-        case 0x0c: case 0x0d: case 0x10: case 0x12: case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0xd2: jt_leb(w); break;
+        case 0x18: depth--; jt_leb(w); break;
+        case 0x1f:
+            depth++;
+            jt_sleb(w);
+            for (n = jt_leb(w); n != 0; n--) {
+                if (*w->p++ < 2)
+                    jt_leb(w);
+                jt_leb(w);
+            }
+            break;
+        case 0x07: case 0x08: case 0x09: case 0x0c: case 0x0d: case 0x10: case 0x12: case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0xd2: jt_leb(w); break;
         case 0x0e:
             for (n = jt_leb(w) + 1; n != 0; n--)
                 jt_leb(w);
@@ -1694,6 +1844,30 @@ static void jt_body(JT *w)
         case 0x01: break;
         case 0x02: case 0x03: case 0x04: jt_open(w, (uint8_t)op); break;
         case 0x05: jt_else(w); break;
+        case 0x06: jt_open(w, 0x06); jt_try(w); break;
+        case 0x07: jt_handler(w, jt_leb(w)); break;
+        case 0x19: jt_handler(w, JW_ANY_TAG); break;
+        case 0x18: jt_delegate(w, jt_leb(w)); break;
+        case 0x1f: jt_try_table(w); break;
+        case 0x08:
+            i = jt_leb(w);
+            v = jt_args(w, jt_tag(w, i)->np);
+            at = jt_op(w, JI_THROW, 2);
+            w->c[at + 1].x = (uint32_t)v;
+            w->c[at + 1].y = i;
+            w->dead = 1;
+            break;
+        case 0x09: case 0x0a:
+            i = op == 0x0a ? jt_args(w, 1) : 0;
+            if (op == 0x09) {
+                const JTCtl *c = jt_depth(w, jt_leb(w));
+
+                i = w->st[c->height].home;
+            }
+            at = jt_op(w, JI_THROWREF, 2);
+            w->c[at + 1].x = i;
+            w->dead = 1;
+            break;
         case 0x0b:
             if (w->nctl == 1) {
                 if (!w->dead)
@@ -1823,13 +1997,24 @@ static JWIFn *jw_translate(const JWModule *m, uint32_t i)
         /* room for three slots too many that are cleared, and for the way to another instance */
         w->c[at + 2].x = w->most + 8;
         if (!w->oom && !w->again) {
-            f = malloc(sizeof(*f) + w->n * sizeof(*w->c));
+            size_t code = sizeof(*f) + w->n * sizeof(*w->c), tries = w->ntries * sizeof(*w->tries);
+
+            f = malloc(code + tries + w->nclauses * sizeof(*w->clauses));
             if (f != NULL) {
                 f->next = NULL;
                 f->len = w->n;
                 f->frame = w->most + 8;
                 f->loops = w->loops;
+                f->hdr = w->hdr;
+                f->ntries = w->ntries;
+                f->tries = (const JWTry *)(const void *)((uint8_t *)f + code);
+                f->clauses = (const JWClause *)(const void *)((uint8_t *)f + code + tries);
                 memcpy(f->code, w->c, w->n * sizeof(*w->c));
+                if (w->ntries != 0) {
+                    memcpy((uint8_t *)f + code, w->tries, tries);
+                    if (w->nclauses != 0)
+                        memcpy((uint8_t *)f + code + tries, w->clauses, w->nclauses * sizeof(*w->clauses));
+                }
             }
         }
 done:
@@ -1837,6 +2022,8 @@ done:
         free(w->c);
         free(w->st);
         free(w->ctl);
+        free(w->tries);
+        free(w->clauses);
         if (!w->again)
             break;
     }

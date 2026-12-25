@@ -92,11 +92,22 @@ union JWCell {
 };
 _Static_assert(sizeof(JWCell) == 8, "the translator counts in it");
 
+/* What catches exceptions of the cells from `from` to before `to`. The last one of a function that has the place of a throw is the innermost,
+   `outer` the number, plus one, of the one that is asked next. */
+typedef struct JWTry { uint32_t from, to, outer, first; } JWTry;       /* first: its first clause, plus one */
+/* The values of an exception with the tag go to the slots from `vals` on, the exception to slot `exn`; then the cell `to` is next. */
+typedef struct JWClause { uint32_t tag, to, vals, exn, next; } JWClause;
+#define JW_ANY_TAG  0xffffffffu
+#define JW_NO_SLOT  0xffffffffu
+
 struct JWIFn {
     JWIFn *next;                    /* the functions of the module that have code for the interpreter */
     uint32_t len, frame;            /* cells and slots */
     uint8_t loops;
-    JWCell code[];
+    uint32_t hdr, ntries;           /* the slot with the place to return to */
+    const JWTry *tries;
+    const JWClause *clauses;
+    JWCell code[];                  /* and then the tries and clauses */
 };
 
 #define JW_FRAMES_MIN   ((size_t)1 << 20)
@@ -243,9 +254,8 @@ static __attribute__((noinline)) void jw_poll_at(JWInstance *in, JWSlot *top)
     in->own->ctx->rt->wasm->ftop = top;
     jw_poll(in);
 }
-/* The same from a loop: which function `pc` is in says how large the frame is. The one that is found becomes the first, so the next time it is
-   found at once. */
-static __attribute__((noinline)) void jw_poll_loop(JWInstance *in, JWSlot *fp, const JWCell *pc)
+/* The function `pc` is in. The one that is found becomes the first, so the next time it is found at once. */
+static JWIFn *jw_ifn_at(JWInstance *in, const JWCell *pc)
 {
     JWCodes *c = in->own->m->code;
     JWIFn **p, *f;
@@ -255,8 +265,17 @@ static __attribute__((noinline)) void jw_poll_loop(JWInstance *in, JWSlot *fp, c
     *p = f->next;
     f->next = c->ifns;
     c->ifns = f;
-    jw_poll_at(in, fp + f->frame);
+    return f;
 }
+/* The same from a loop: which function `pc` is in says how large the frame is. */
+static __attribute__((noinline)) void jw_poll_loop(JWInstance *in, JWSlot *fp, const JWCell *pc)
+{
+    jw_poll_at(in, fp + jw_ifn_at(in, pc)->frame);
+}
+
+static __attribute__((noinline)) const JWCell *jw_catch(JWInstance *in, JWSlot *fp, const JWCell *pc);
+/* What jw_reach returns when the call has thrown. */
+static const JWCell jw_thrown[1];
 
 /* Instructions that are done by a function, by the numbers the ones behind the prefix 0xfc have, and some more. */
 enum { JWOT_TABGET = 32, JWOT_TABSET, JWOT_REFFUNC, JWOT_GLOBSET, JWOT_MEMGROW };
@@ -425,6 +444,80 @@ static const JWCell jw_back[2] = { { .u = 0 }, JW_OP(BACK) }, jw_exit[2] = { { .
 
 #include "quickjs-wasm-itrans.inc"
 
+/* The clause of `f` for the exception `x`, which was thrown in front of `pc`; `x` is NULL for a value of JavaScript. */
+static const JWClause *jw_clause(JWInstance *in, const JWIFn *f, const JWCell *pc, const JWExn *x)
+{
+    uint32_t at = (uint32_t)(pc - f->code) - 1, i, k;
+    const JWTag *tag = x != NULL ? x->tag : in->own->ctx->rt->wasm->jstag;
+
+    for (i = f->ntries; i != 0 && (at < f->tries[i - 1].from || at >= f->tries[i - 1].to); i--)
+        ;
+    for (; i != 0; i = f->tries[i - 1].outer)
+        for (k = f->tries[i - 1].first; k != 0; k = f->clauses[k - 1].next)
+            if (f->clauses[k - 1].tag == JW_ANY_TAG || in->own->tags[f->clauses[k - 1].tag] == tag)
+                return &f->clauses[k - 1];
+    return NULL;
+}
+
+/* An exception is set, thrown by the instruction in front of `pc` or by what that one called. Returns where it is caught, and leaves the
+   instance and the frame there in the runtime; it does not come back when no function of this run of the machine catches it. */
+static const JWCell *jw_catch(JWInstance *in, JWSlot *fp, const JWCell *pc)
+{
+    JSRuntime *rt = in->own->ctx->rt;
+    JWStore *st = rt->wasm;
+    JSValue v = rt->current_exception, e;
+    JWExn *x = JS_GetOpaque(v, st->cls[JO_EXCEPTION]);
+    const JWClause *c;
+    const JWIFn *f;
+
+    if (jw_never_caught(v))
+        jw_unwind(rt);
+    for (;;) {
+        if (pc == &jw_exit[1])
+            jw_raise(rt);
+        if (pc == &jw_back[1]) {
+            fp -= 3;
+            in = fp[0].in;
+            pc = fp[1].p;
+        } else {
+            f = jw_ifn_at(in, pc - 1);
+            if ((c = jw_clause(in, f, pc, x)) != NULL)
+                break;
+            pc = fp[f->hdr].p;
+        }
+        fp -= pc[-1].x;
+    }
+    e = v;
+    if (c->exn != JW_NO_SLOT && x == NULL) {
+        e = jw_exn_new(in->own->ctx, st->jstag, &v, 1, JS_UNDEFINED);
+        if (JS_IsException(e))
+            jw_unwind(rt);
+        if (jw_keep(rt, e)) {
+            JS_FreeValueRT(rt, e);
+            goto oom;
+        }
+    }
+    rt->current_exception = JS_UNINITIALIZED;
+    if (jw_keep(rt, v)) {
+        JS_FreeValueRT(rt, v);
+        goto oom;
+    }
+    if (c->exn != JW_NO_SLOT)
+        fp[c->exn].u = (uint64_t)e;
+    if (c->tag != JW_ANY_TAG) {
+        if (x == NULL)
+            fp[c->vals].u = (uint64_t)v;
+        else if (jw_exn_read(rt, x, &fp[c->vals].u, 1))
+            goto oom;
+    }
+    st->cin = in;
+    st->cfp = fp;
+    return f->code + c->to;
+oom:
+    JS_ThrowOutOfMemory(in->own->ctx);
+    jw_unwind(rt);
+}
+
 static const JWCell *jw_reach(JWFunc *f, JWSlot *a, const JWCell *at)
 {
     const void *code = f->code;
@@ -434,7 +527,7 @@ static const JWCell *jw_reach(JWFunc *f, JWSlot *a, const JWCell *at)
     const uint64_t *buf;
     uint32_t i, n, k;
     JWRegs r;
-    void *sp;
+    int ok;
 
     if (code == (const void *)js_wasm_lazy)
         code = jw_lazy(f);
@@ -462,12 +555,18 @@ static const JWCell *jw_reach(JWFunc *f, JWSlot *a, const JWCell *at)
 
         memset(&r, 0, sizeof(r));
         n = jw_deal(t, &a->u, &r, stk);
-        /* whatever ends with an exception goes past this function, to the call the runtime knows */
-        if (code == (const void *)js_wasm_host)
-            jw_host(f, &r, stk);
-        else
-            js_wasm_enter(f, &r, stk, n, &sp);
+        /* a trap goes past this function, to the call the runtime knows */
+        if (code == (const void *)js_wasm_host) {
+            ok = jw_host_call(f, &r, stk) != JW_FAILED;
+        } else {
+            void *prev = st->csp;
+
+            ok = js_wasm_enter(f, &r, stk, n, &st->csp);
+            st->csp = prev;
+        }
     }
+    if (!ok)
+        return jw_thrown;
     if (t->nr == 0)
         return NULL;
     buf = st->results;

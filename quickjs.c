@@ -1423,6 +1423,7 @@ static void js_jit_new(JSRuntime *rt);
 /* The engine's side of WebAssembly (quickjs-wasm-rt.inc). */
 static void js_wasm_free(JSRuntime *rt);
 static void js_wasm_set_limit(JSRuntime *rt);
+static void js_wasm_set_trap(JSValueConst err);
 static void *jw_buffer_release(JSRuntime *rt, void *opaque, void *ptr, size_t size);
 #endif
 struct JSJitRx;
@@ -18465,7 +18466,12 @@ JSValue JS_ThrowOutOfMemory(JSContext *ctx)
 
 static JSValue JS_ThrowStackOverflow(JSContext *ctx)
 {
-    return JS_ThrowRangeError(ctx, "Maximum call stack size exceeded");
+    JSValue ret = JS_ThrowRangeError(ctx, "Maximum call stack size exceeded");
+
+#if QJS_WASM && !QJS_JIT_TPL
+    js_wasm_set_trap(ctx->rt->current_exception);
+#endif
+    return ret;
 }
 
 static JSValue JS_ThrowTypeErrorNotAConstructor(JSContext *ctx,

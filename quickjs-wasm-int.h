@@ -34,8 +34,9 @@ struct JWComp {
 #define JW_INL_SELF     60          /* if it is no larger than this, */
 #define JW_INL_SELF_TOTAL 300       /* and as long as no more than this was taken in */
 
-enum { JWB_OK, JWB_INVALID, JWB_LARGE, JWB_MEMORY, JWB_AGAIN };
-/* Check the body of function `i`; with `g` build its graph. INVALID: `r` has the error. AGAIN: try with `plain`. */
+enum { JWB_OK, JWB_INVALID, JWB_LARGE, JWB_MEMORY, JWB_AGAIN, JWB_SAME, JWB_NONE };
+/* Check the body of function `i`; with `g` build its graph. INVALID: `r` has the error. AGAIN: try with `plain`. SAME: try as before, a function that
+   cannot be part of another one is known now. NONE: there is no way to compile it. */
 int jw_build(JWComp *c, uint32_t i, int plain, int direct, JGraph *g, JWRd *r);
 int jw_optimize(JWComp *c, JGraph *g);
 /* Put loops with vectors in front of loops over single numbers: how many, or -1 when there is no memory. */

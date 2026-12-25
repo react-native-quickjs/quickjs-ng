@@ -340,6 +340,8 @@ COLD(CALLANY,
         LOAD_ACCS(a);
         GO(0);
     }
+    if (to == jw_thrown)
+        TAIL(RAISED);
     CLEAR();
     r = (uintptr_t)pc;
     if (jw_origin(g)->inst != in) {
@@ -414,6 +416,12 @@ COLD(TCALLANY,
         fp -= pc[-1].x;
         GO(0);
     }
+    if (to == jw_thrown) {
+        /* the frame of this function was gone when it was thrown */
+        pc = ret;
+        fp -= pc[-1].x;
+        TAIL(RAISED);
+    }
     CLEAR();
     r = (uintptr_t)ret;
     if (jw_origin(g)->inst == in || ret == &jw_back[1]) {
@@ -436,6 +444,19 @@ COLD(BACK,
     FRESH();
     LOAD_ACCS(a);
     fp = a - pc[-1].x;
+    GO(0))
+/* ---- exceptions ---- */
+/* a new one with tag y and the values from slot x on; the one in slot x */
+COLD(THROW, jw_throw_new(in, pc[1].y, &fp[pc[1].x].u, 1); pc += 2; TAIL(RAISED))
+COLD(THROWREF, r = JWTR_NULL; if (fp[pc[1].x].u == 0) TAIL(TRAPPED); jw_throw_exn(in->own->ctx, fp[pc[1].x].u); pc += 2; TAIL(RAISED))
+/* one was thrown by the instruction in front of pc */
+COLD(RAISED,
+    const JWCell *to = jw_catch(in, fp, pc);
+    const JWStore *st = in->own->ctx->rt->wasm;
+    in = st->cin;
+    fp = st->cfp;
+    pc = to;
+    FRESH();
     GO(0))
 /* the call from C is over */
 OP(EXIT, return)
