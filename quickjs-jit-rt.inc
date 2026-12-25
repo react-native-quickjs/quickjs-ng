@@ -152,6 +152,7 @@ typedef struct JSJitFn {
     uint8_t selfbits;               /* what does not hold in the JS versions of builtins compiled into it: 1 a check moved out of the loop, 2 the
                                        range test before it, 4 the loop's other tests (JX_LOOP, JX_LOOP2), 8 what they are used on at all */
     uint8_t nselfs;                 /* exits in them for another reason */
+    uint8_t cold_ran;               /* for the file: a run came to places that the training has no count of */
     uint32_t ways;                  /* the shapes and functions its instructions met in the run the profile is from */
     uint8_t made, nloop;            /* it was compiled in this run: 1 from its start; loops entered on their own: */
     uint32_t loop[8];

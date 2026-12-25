@@ -1476,6 +1476,7 @@ static void im_lessons_in(JSImSave *K)
                                 K->unused[k].fn = 0;
                     } else {
                         jit_learn(jf, v[i].pc, v[i].reason);
+                        jf->cold_ran |= v[i].reason == JX_COLD && v[i].count >= 16;
                     }
                 }
         }
@@ -1517,8 +1518,9 @@ static void im_counts(JSImSave *K)
 
         if (jf->cnt == NULL || b->regvm_code == NULL)
             continue;
-        /* what begins behind a branch, or where one goes to, and has no count was never compiled: it hardly ran */
-        for (pc = 0; pc < (uint32_t)b->regvm_len; pc = ins.next) {
+        /* what begins behind a branch, or where one goes to, and has no count was never compiled: it hardly ran, or it is taken to run as often as
+           what stands before it when a run came to such places */
+        for (pc = 0; pc < (uint32_t)b->regvm_len && !jf->cold_ran; pc = ins.next) {
             int32_t tgt, handler;
             int fall;
 
