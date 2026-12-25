@@ -2814,6 +2814,54 @@ static void owned_source(void)
     }
 }
 
+/* a packed file is given back when nothing of it is left to read, and the functions keep their names, those of their variables and those in
+   their code */
+static void owned_file_names(void)
+{
+    static const char source[] =
+        "globalThis.made = (function outerName(argName) { let innerName = argName;"
+        " return function closureName() { if (globalThis.trace) new Error().stack; if (innerName > 5) return lateName; let lateName = { propertyName: innerName }; return lateName; }; })(1)";
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue v = JS_Eval(ctx, source, strlen(source), "file", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    size_t len;
+    int freed = 0;
+    uint8_t *buf, *own;
+    const char *str;
+
+    assert(!JS_IsException(v));
+    buf = JS_WriteObject(ctx, &len, v, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE | JS_WRITE_OBJ_PACK);
+    assert(buf);
+    JS_FreeValue(ctx, v);
+    JS_FreeContext(ctx);
+    own = malloc(len);
+    memcpy(own, buf, len);
+    ctx = JS_NewContext(rt);
+    js_free(ctx, buf);
+    v = JS_ReadObjectOwned(ctx, own, len, JS_READ_OBJ_BYTECODE | JS_READ_OBJ_LAZY, free_owned, &freed);
+    assert(!JS_IsException(v));
+    v = JS_EvalFunction(ctx, v);
+    assert(!JS_IsException(v));
+    JS_FreeValue(ctx, v);
+    assert(freed == 0); /* closureName was not called */
+    v = eval(ctx, "Object.keys(made())[0] + made().propertyName + made.name");
+    JS_FreeValue(ctx, eval(ctx, "globalThis.trace = true; made()"));
+    JS_RunGC(rt); /* the function around it goes */
+    assert(freed == 1);
+    str = JS_ToCString(ctx, v);
+    assert(str && !strcmp(str, "propertyName1closureName"));
+    JS_FreeCString(ctx, str);
+    JS_FreeValue(ctx, v);
+    v = eval(ctx, "for (var i = 0; i < 100; i++) made(); made.name + Object.keys(made())");
+    str = JS_ToCString(ctx, v);
+    assert(str && !strcmp(str, "closureNamepropertyName"));
+    JS_FreeCString(ctx, str);
+    JS_FreeValue(ctx, v);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    assert(freed == 1);
+}
+
 static void lazy_function_bodies(void)
 {
     static const char code[] =
@@ -3770,6 +3818,7 @@ int main(void)
     module_from_bytecode();
     lazy_function_bodies();
     owned_source();
+    owned_file_names();
     compile_leaves_nothing();
     lazy_functions_oom();
     function_constants_oom();

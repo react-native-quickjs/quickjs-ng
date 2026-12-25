@@ -2292,6 +2292,9 @@ typedef struct JSFunctionBytecode {
 #if QJS_REGVM
     uint8_t pos_waits : 1; /* the body is read, but its source positions are still in lazy_src: js_read_positions */
     uint8_t pack_scopes : 1; /* the packed body carries scope links and every variable's name */
+    /* read from a packed file as it was called: the atoms of the function, its variables and its code are lazy_src's, which it keeps for them,
+       and are not counted here. Their counts are all over the memory. */
+    uint8_t names_borrowed : 1;
 #endif
     uint8_t argv_safe : 1;
     /* some parameter is captured by a closure or the mapped arguments
@@ -2387,7 +2390,7 @@ typedef struct JSFunctionBytecode {
     JSObjLitTemplate *objlit_tab;
     uint16_t objlit_count;
     /* Where the undeserialized body lives, while is_lazy. Dropped (and the
-       source unref'd) on materialization. */
+       source unref'd) on materialization, unless names_borrowed. */
     union {
         struct JSLazySource *lazy_src;
 #if QJS_REGVM
@@ -2738,6 +2741,7 @@ extern uint32_t js_aot_icount_n;
  * freed) releases the blob. */
 typedef struct JSLazySource {
     int ref_count;
+    int unread; /* those that still have something to read: at 0 the payload and its tables go, and the atoms stay for the others */
     const uint8_t *buf; /* the payload; owned unless borrow_buf */
     size_t buf_len;
     bool borrow_buf; /* the caller's: it outlives every lazy function, or free_buf is called when the last one is gone */
@@ -3409,7 +3413,7 @@ static JSAtom __JS_NewAtomInit(JSRuntime *rt, const char *str, int len,
 static void JS_FreeAtomStruct(JSRuntime *rt, JSAtomStruct *p);
 static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b);
 static JSLazySource *js_lazy_source_dup(JSLazySource *src);
-static void js_lazy_source_free(JSRuntime *rt, JSLazySource *src);
+static void js_lazy_source_free(JSRuntime *rt, JSLazySource *src, bool unread);
 static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b);
 #if QJS_REGVM
 static bool js_late_waits(const JSFunctionBytecode *b);
@@ -104305,7 +104309,12 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
                         regvm_free_atom, rt);
 #endif
 
-    if (b->vardefs) {
+#if QJS_REGVM
+    const bool names = !b->names_borrowed;
+#else
+    const bool names = true;
+#endif
+    if (b->vardefs && names) {
         for(i = 0; i < b->arg_count + b->var_count; i++) {
             JS_FreeAtomRT(rt, b->vardefs[i].var_name);
         }
@@ -104316,7 +104325,9 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     js_free_rt(rt, b->body_block);
 #endif
 
-    for(i = 0; i < b->closure_var_count; i++) {
+    if (!names)
+        b->func_name = b->filename = JS_ATOM_NULL;
+    for(i = 0; i < b->closure_var_count && names; i++) {
         JSClosureVar *cv = &b->closure_var[i];
         JS_FreeAtomRT(rt, cv->var_name);
     }
@@ -104350,7 +104361,11 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     } else
 #endif
     if (b->lazy_src)
-        js_lazy_source_free(rt, b->lazy_src);
+#if QJS_REGVM
+        js_lazy_source_free(rt, b->lazy_src, b->is_lazy || b->pos_waits);
+#else
+        js_lazy_source_free(rt, b->lazy_src, b->is_lazy);
+#endif
 
     remove_gc_object(&b->header);
     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(b) != 0) {
@@ -110876,13 +110891,35 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
 static JSLazySource *js_lazy_source_dup(JSLazySource *src)
 {
     src->ref_count++;
+    src->unread++;
     return src;
 }
 
-static void js_lazy_source_free(JSRuntime *rt, JSLazySource *src)
+/* One of those that hold the source has read all that it needs. */
+static void js_lazy_source_read(JSRuntime *rt, JSLazySource *src)
+{
+    if (--src->unread > 0)
+        return;
+    js_free_rt(rt, src->atom_offset);
+    src->atom_offset = NULL;
+#if QJS_REGVM
+    pk_free(rt, src->pack);
+    src->pack = NULL;
+#endif
+    if (src->free_buf)
+        src->free_buf(rt, src->free_buf_opaque, src->buf);
+    else if (!src->borrow_buf)
+        js_free_rt(rt, (uint8_t *)src->buf);
+    src->buf = NULL;
+}
+
+/* `unread`: js_lazy_source_read was not called for this one. */
+static void js_lazy_source_free(JSRuntime *rt, JSLazySource *src, bool unread)
 {
     uint32_t i;
 
+    if (unread)
+        js_lazy_source_read(rt, src);
     if (--src->ref_count > 0)
         return;
     if (src->idx_to_atom) {
@@ -110891,14 +110928,6 @@ static void js_lazy_source_free(JSRuntime *rt, JSLazySource *src)
             JS_FreeAtomRT(rt, src->idx_to_atom[i]);
         js_free_rt(rt, src->idx_to_atom);
     }
-    js_free_rt(rt, src->atom_offset);
-#if QJS_REGVM
-    pk_free(rt, src->pack);
-#endif
-    if (src->free_buf)
-        src->free_buf(rt, src->free_buf_opaque, src->buf);
-    else if (!src->borrow_buf)
-        js_free_rt(rt, (uint8_t *)src->buf);
     js_free_rt(rt, src);
 }
 
@@ -110941,6 +110970,9 @@ static void js_unread_function_body(JSRuntime *rt, JSFunctionBytecode *b, const 
     b->regvm_owns_atoms = 0;
     b->regvm_var_count = head->regvm_var_count;
     b->regvm_pic_count = head->regvm_pic_count;
+#endif
+#if QJS_REGVM
+    if (!b->names_borrowed)
 #endif
     for (i = 0; i < b->local_count && b->vardefs; i++)
         JS_FreeAtomRT(rt, b->vardefs[i].var_name);
@@ -111016,6 +111048,7 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
     JSFunctionLayout layout;
     JSFunctionBytecode before;
     int ret;
+    bool read = false; /* nothing of it is left in the source */
 #if QJS_AOT && !defined(NDEBUG)
     uint32_t head = js_aot_head(b);
 #endif
@@ -111109,14 +111142,20 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
         if (!b->pos_waits)
 #endif
         {
-            b->lazy_src = NULL;
             b->lazy_off = b->lazy_len = 0;
+            js_lazy_source_read(ctx->rt, src);
+            read = true;
         }
 #if QJS_AOT && !defined(NDEBUG)
         assert(b->is_late || js_aot_head(b) == head); /* the unit's list was made from whole functions */
 #endif
-        if (!b->lazy_src)
-            js_lazy_source_free(ctx->rt, src);
+#if QJS_REGVM
+        if (!b->names_borrowed && read)
+#endif
+        {
+            b->lazy_src = NULL;
+            js_lazy_source_free(ctx->rt, src, false);
+        }
     } else {
         js_unread_function_body(ctx->rt, b, &before);
 #if QJS_REGVM
@@ -111230,7 +111269,7 @@ static JSValue js_read_object(JSContext *ctx, const uint8_t *buf, size_t buf_len
             s->pack->file_end = src->buf + src->buf_len;
         }
 #endif
-        src->ref_count = 1;
+        src->ref_count = src->unread = 1;
         src->first_atom = s->first_atom;
         /* The source retains the atom table shared by lazy functions. */
         src->idx_to_atom = s->idx_to_atom;
@@ -111260,7 +111299,7 @@ static JSValue js_read_object(JSContext *ctx, const uint8_t *buf, size_t buf_len
 #endif
         /* Drop the reader's own reference; the lazy functions hold theirs. If
            nothing deferred, this frees the source immediately. */
-        js_lazy_source_free(ctx->rt, s->lazy_src);
+        js_lazy_source_free(ctx->rt, s->lazy_src, true);
         s->lazy_src = NULL;
     }
 

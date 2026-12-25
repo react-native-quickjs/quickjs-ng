@@ -3394,8 +3394,8 @@ static int pk_intern_group(BCReaderState *s, uint32_t idx)
     return 0;
 }
 
-/* The atom that follows, with a reference. `next` is the number a new one gets; `recent` holds the last atoms themselves. */
-static inline __attribute__((always_inline)) int pk_read_atom(BCReaderState *s, PkReader *r, PkRecent *recent, const PkTable *t, uint32_t *next, JSAtom *patom)
+/* The atom that follows, with a reference if it is to be `counted`. `next` is the number a new one gets; `recent` holds the last atoms themselves. */
+static inline __attribute__((always_inline)) int pk_read_atom(BCReaderState *s, PkReader *r, PkRecent *recent, const PkTable *t, uint32_t *next, bool counted, JSAtom *patom)
 {
     const BCPack *k = r->k;
     JSContext *ctx = s->ctx;
@@ -3441,7 +3441,7 @@ static inline __attribute__((always_inline)) int pk_read_atom(BCReaderState *s, 
     }
     if (recent)
         pk_recent_add(recent, atom);
-    *patom = JS_DupAtom(ctx, atom);
+    *patom = counted ? JS_DupAtom(ctx, atom) : atom;
     return 0;
  bad:
     *patom = JS_ATOM_NULL;
@@ -3470,9 +3470,15 @@ static inline const PkTable *pk_tab(const BCPack *k, int cls, int c1)
     return &k->tab[k->ctx1[k->base[cls] + c1]];
 }
 
-static no_inline int pk_get_atom(BCReaderState *s, PkReader *r, PkRecent *recent, int c1, uint32_t *next, JSAtom *patom)
+static no_inline int pk_get_atom(BCReaderState *s, PkReader *r, PkRecent *recent, int c1, uint32_t *next, bool counted, JSAtom *patom)
 {
-    return pk_read_atom(s, r, recent, &r->k->tab[r->k->ctx1[r->k->base[PK_ATOM] + c1]], next, patom);
+    return pk_read_atom(s, r, recent, &r->k->tab[r->k->ctx1[r->k->base[PK_ATOM] + c1]], next, counted, patom);
+}
+
+/* A name in the head of a function, `borrow`ed from the atoms of the source or with a reference. */
+static no_inline int pk_get_name(BCReaderState *s, PkReader *r, int c1, bool borrow, JSAtom *patom)
+{
+    return pk_read_atom(s, r, NULL, &r->k->tab[r->k->ctx1[r->k->base[PK_ATOM] + c1]], &s->pack_next, !borrow, patom);
 }
 
 /* What reading a function's instructions keeps, apart from the reader and the base. */
@@ -3634,7 +3640,7 @@ static no_inline int pk_read_instruction(PkRun *x, PkReader *r, uint32_t *pbase,
             /* fall through */
         case 'a': {
             JSAtom atom;
-            if (pk_get_atom(x->s, r, x->recent, op, x->next_atom, &atom))
+            if (pk_get_atom(x->s, r, x->recent, op, x->next_atom, !x->s->lazy_src, &atom))
                 return -1;
             put_u32(dst + at, atom);
             ops[m] = atom;
@@ -3794,7 +3800,7 @@ static no_inline int pk_read_phrases(PkRun *x, PkReader *pr, int len)
                 switch (o->kind) {
                 case PK_O_ATOM: {
                     JSAtom atom;
-                    if (pk_read_atom(s, &r, x->recent, t, x->next_atom, &atom))
+                    if (pk_read_atom(s, &r, x->recent, t, x->next_atom, !s->lazy_src, &atom))
                         goto fail_open;
                     put_u32(at, atom);
                     x->atoms[x->n_atoms++] = atom;
@@ -3972,7 +3978,7 @@ static int pk_read_code(BCReaderState *s, JSFunctionBytecode *b, PkReader *r, Pk
     if (x->positions)
         *pend -= (x->back.bit + 7) >> 3;
     if (s->positions_only) {
-        for (i = 0; i < x->n_atoms; i++)
+        for (i = 0; i < x->n_atoms && !s->lazy_src; i++)
             JS_FreeAtom(ctx, x->atoms[i]);
         rc = 0;
         goto bad;
@@ -3991,7 +3997,7 @@ static int pk_read_code(BCReaderState *s, JSFunctionBytecode *b, PkReader *r, Pk
     s->pack_line_size = x->line_end - s->pack_line_buf;
     if (rc) {
         pk_error(ctx);
-        for (i = 0; i < x->n_atoms; i++)
+        for (i = 0; i < x->n_atoms && !s->lazy_src; i++)
             JS_FreeAtom(ctx, x->atoms[i]);
     }
     return rc;
@@ -4036,7 +4042,7 @@ static int pk_read_body(BCReaderState *s, JSFunctionBytecode *b, uint32_t body_l
         vd->is_lexical = f >> 5 & 1;
         vd->is_captured = f >> 6 & 1;
         vd->scope_next = -1;
-        if ((f & 0x80) && pk_get_atom(s, &r, &recent, PK_A_VAR, &next, &vd->var_name))
+        if ((f & 0x80) && pk_get_atom(s, &r, &recent, PK_A_VAR, &next, !s->lazy_src, &vd->var_name))
             goto done;
         if (vd->is_captured) {
             if (i < b->arg_count)
@@ -4067,7 +4073,7 @@ static int pk_read_body(BCReaderState *s, JSFunctionBytecode *b, uint32_t body_l
         goto done;
     }
     light = s->pack_light;
-    b->regvm_owns_atoms = 1;
+    b->regvm_owns_atoms = !s->lazy_src;
     if (b->objlit_count > 0) {
         b->objlit_tab = js_mallocz(ctx, sizeof(*b->objlit_tab) * b->objlit_count);
         if (!b->objlit_tab)
@@ -4083,7 +4089,7 @@ static int pk_read_body(BCReaderState *s, JSFunctionBytecode *b, uint32_t body_l
         if (!tpl->atoms)
             goto done;
         for (k = 0; k < v; k++) {
-            if (pk_get_atom(s, &r, &recent, PK_A_TEMPLATE, &next, &tpl->atoms[k]))
+            if (pk_get_atom(s, &r, &recent, PK_A_TEMPLATE, &next, true, &tpl->atoms[k]))
                 goto done;
             tpl->prop_count++;
         }
@@ -4166,6 +4172,7 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
     const BCPack *const k = s->pack;
     const PkTable *const flag_tab = pk_tab(k, PK_CFLAG, 0);
     bool module_body = s->module_body;
+    const bool borrow = s->lazy_src != NULL; /* the names stay the source's: names_borrowed */
 
     s->module_body = false; /* not the functions in it */
     if (js_check_stack_overflow(ctx->rt, 0)) {
@@ -4211,6 +4218,7 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
     if (!b)
         goto fail;
     JS_REF_COUNT(b) = 1;
+    b->names_borrowed = borrow;
     b->ic_entries = JS_IC_ENTRIES;
     flags = v[PK_H_FLAGS];
     b->has_prototype = bc_get_flags(flags, &idx, 1);
@@ -4255,14 +4263,14 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
         b->regvm_code = (void *)((uint8_t *)b + layout.byte_code_offset);
     add_gc_object(ctx->rt, &b->header, JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
     obj = JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b);
-    if (pk_get_atom(s, &r, NULL, PK_A_FUNC, &s->pack_next, &b->func_name))
+    if (pk_get_name(s, &r, PK_A_FUNC, borrow, &b->func_name))
         goto fail;
     if (debug) {
         if (v[PK_H_FILE]) {
-            if (pk_get_atom(s, &r, NULL, PK_A_FILE, &s->pack_next, &b->filename))
+            if (pk_get_name(s, &r, PK_A_FILE, borrow, &b->filename))
                 goto fail;
         } else {
-            b->filename = JS_DupAtom(ctx, s->pack_file);
+            b->filename = borrow ? s->pack_file : JS_DupAtom(ctx, s->pack_file);
         }
         s->pack_line += pk_get_num(&r, PK_HEAD, PK_H_LINE);
         s->pack_col += pk_get_num(&r, PK_HEAD, PK_H_COL);
@@ -4294,14 +4302,18 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
             goto bad;
         cv->var_idx = at;
         if (f >> 9 & 1) {
-            if (pk_get_atom(s, &r, NULL, PK_A_CLOSURE, &s->pack_next, &cv->var_name))
+            if (pk_get_name(s, &r, PK_A_CLOSURE, borrow, &cv->var_name))
                 goto fail;
             pk_fill(&r);
             filled = r.bit;
         } else if (likely((f & 7) == JS_CLOSURE_LOCAL && parent && parent->vardefs && at < parent->var_count)) {
-            cv->var_name = JS_DupAtom(ctx, parent->vardefs[parent->arg_count + at].var_name);
+            cv->var_name = parent->vardefs[parent->arg_count + at].var_name;
+            if (!borrow)
+                JS_DupAtom(ctx, cv->var_name);
         } else {
-            cv->var_name = JS_DupAtom(ctx, pk_origin_name(parent, f & 7, at));
+            cv->var_name = pk_origin_name(parent, f & 7, at);
+            if (!borrow)
+                JS_DupAtom(ctx, cv->var_name);
         }
     }
     sub = pk_get_num(&r, PK_HEAD, PK_H_SUBATOMS);
@@ -4419,9 +4431,7 @@ static int js_read_positions(JSContext *ctx, JSFunctionBytecode *b)
         s->atom_offset = NULL;
         s->pack = NULL;
         bc_reader_free(s);
-        for (i = 0; i < b->local_count; i++)
-            JS_FreeAtom(ctx, copy.vardefs[i].var_name);
-        js_free(ctx, copy.vardefs);
+        js_free(ctx, copy.vardefs); /* their names are the source's */
     }
     JS_FreeValue(ctx, rt->current_exception);
     rt->current_exception = pending;
@@ -4432,8 +4442,7 @@ static int js_read_positions(JSContext *ctx, JSFunctionBytecode *b)
     }
     b->pc2line_buf = copy.pc2line_buf;
     b->pc2line_len = copy.pc2line_len;
-    b->lazy_src = NULL;
     b->lazy_off = b->lazy_len = 0;
-    js_lazy_source_free(rt, src);
+    js_lazy_source_read(rt, src);
     return 0;
 }
