@@ -2731,8 +2731,8 @@ static JSValue jh_iter_next(JSContext *ctx, JSRegRun *f, uint64_t w)
         return v;
     }
     if (unlikely(k < 0)) {
-        r[0] = JS_UNDEFINED;        /* as the engine's step leaves it: nothing is closed after an exception of its own */
-        return JS_EXCEPTION;
+        r[0] = JS_UNDEFINED;
+        goto threw;
     }
     if (k == 2) {
         r[0] = r[2] = JS_UNDEFINED;
@@ -2740,8 +2740,12 @@ static JSValue jh_iter_next(JSContext *ctx, JSRegRun *f, uint64_t w)
         regvm_ctl_iter_forget(ctx, f->ctl, f->nctl);
         return JS_UNINITIALIZED;
     }
-    if (unlikely(regvm_for_of_next(ctx, &r[2], -2, f->ctl, f->nctl)))
+    if (unlikely(regvm_for_of_next(ctx, &r[2], -2, f->ctl, f->nctl))) {
+    threw:
+        /* an iterator whose own step throws is not closed, so the frame may not know it any more */
+        regvm_ctl_iter_forget(ctx, f->ctl, f->nctl);
         return JS_EXCEPTION;
+    }
     if (JS_VALUE_GET_TAG(r[3]) == JS_TAG_BOOL && JS_VALUE_GET_BOOL(r[3])) {
         r[0] = JS_UNDEFINED;
         r[2] = JS_UNDEFINED;
