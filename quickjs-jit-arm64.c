@@ -684,7 +684,7 @@ void ja_epilogue(JAsm *A)
     w4(A, 0xd65f03c0u);                         /* ret */
 }
 
-void ja_exit_jump(JAsm *A, uint32_t common)
+void ja_exit_jump(JAsm *A, uint32_t common, int end)
 {
     ja_need_fix(A, A->len, common, FIX_B26);
     w4(A, 0x94000000u);                         /* bl */
@@ -696,6 +696,7 @@ void ja_testlink(JAsm *A, uint32_t slot)
     ja_cmpi(A, 1, JR_S0, 0);
 }
 
+    (void)end;
 void ja_cmplink(JAsm *A, int a, uint32_t slot)
 {
     ja_ldlink(A, JR_S1, slot);

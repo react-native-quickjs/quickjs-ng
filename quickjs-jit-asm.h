@@ -177,7 +177,7 @@ void ja_call_mem(JAsm *A, int base, int32_t off);
 void ja_jmp_reg(JAsm *A, int r);
 void ja_prologue(JAsm *A, uint32_t size);                    /* links the frame and makes room */
 void ja_epilogue(JAsm *A);
-void ja_exit_jump(JAsm *A, uint32_t common);    /* leave: the return address, which is all that is new, says which of the stubs it was */
+void ja_exit_jump(JAsm *A, uint32_t common, int end);    /* leave: the return address, which is all that is new, says which of the stubs it was */
 #if JJ_X64
 void ja_twice(JAsm *A, int r);              /* r += r, 32 bits; sets the flags for zero and, as "below", for the bit that went */
 #endif

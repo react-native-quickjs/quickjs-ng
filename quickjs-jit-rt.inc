@@ -102,7 +102,7 @@ typedef struct JSJitCode {
     JSJitVObj *vobjs;
     uint64_t *consts;
     JSJitPatch *patches;
-    uint32_t nexits, nsites, npatches, nvobjs, exits_at;
+    uint32_t nexits, nsites, npatches, nvobjs, exits_at, frame_size;
     int32_t save_at;                /* the frame's save area, from the frame pointer */
     JSFunctionBytecode **fns;       /* the functions snapshots name by number */
     uint32_t nfns;
@@ -2070,12 +2070,32 @@ static JSValue jit_state_run(JSContext *ctx, JitState *x, uint32_t nargs, JSJitE
     return ret;
 }
 
-/* Compiled code cannot go on. The stub it left by is the one before `from`: they are behind one another, in the order of the exits. `regs` is what
-   the registers held. */
-static JSValue js_jit_exit(JSContext *ctx, JSJitRegs *regs, void **fp, const uint8_t *from)
+/* Which exit the code left by: the stubs are behind one another, in the order of the exits, and `from` is behind the one that called, or on x86-64
+   behind the call of its group; `sp` is what the stack pointer was then. */
+static uint32_t jit_exit_no(const JSJitCode *co, void **fp, const uint8_t *from, void **sp)
+{
+    uint32_t at = (uint32_t)(from - co->code - co->exits_at), g, end;
+
+#if JJ_X64
+    g = (at - 1) / (JJ_EXIT_GROUP + JJ_EXIT_CALL);
+    end = (g + 1) * JJ_EXIT_GROUP;
+    if (end > co->nexits)
+        end = co->nexits;
+    return end - (uint32_t)((void **)((uint8_t *)fp - co->frame_size) - sp);
+#else
+    (void)fp;
+    (void)sp;
+    (void)g;
+    (void)end;
+    return at / JJ_EXIT_BYTES - 1;
+#endif
+}
+
+/* Compiled code cannot go on. `regs` is what the registers held. */
+static JSValue js_jit_exit(JSContext *ctx, JSJitRegs *regs, void **fp, const uint8_t *from, void **sp)
 {
     JSJitCode *co = (JSJitCode *)fp[-1];
-    JSJitExit *q = &co->exits[(uint32_t)(from - co->code - co->exits_at) / JJ_EXIT_BYTES - 1];
+    JSJitExit *q = &co->exits[jit_exit_no(co, fp, from, sp)];
     JitState x;
     uint32_t nargs;
 

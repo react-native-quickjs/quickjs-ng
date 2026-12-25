@@ -3367,12 +3367,12 @@ static JSValue jh_stack_overflow(JSContext *ctx, JSValue callee, JSValue this_ob
 
 /* Where compiled code goes when it cannot go on itself. These return for it, so its frame is theirs: `leave` undoes it. */
 _Static_assert(offsetof(JSJitRegs, g) == 0 && offsetof(JSJitRegs, f) == 256 && sizeof(JSJitRegs) == 512, "the stubs below know the layout");
-/* An exit: the return address says which. Every register is saved. */
+/* An exit: the return address says which, on x86-64 with the stack pointer (JJ_EXIT_GROUP). Every register is saved. */
 static __attribute__((naked, noinline)) void jit_exit_stub(void)
 {
 #if defined(__x86_64__)
     __asm__ volatile(
-        "popq %%r11\n\tsubq $512, %%rsp\n\t"
+        "popq %%r11\n\tmovq %%r10, -8(%%rsp)\n\tmovq %%rsp, %%r10\n\tsubq $528, %%rsp\n\tandq $-16, %%rsp\n\tmovq %%r10, 512(%%rsp)\n\tmovq -8(%%r10), %%r10\n\t"
         "movq %%rax, (%%rsp)\n\tmovq %%rcx, 8(%%rsp)\n\tmovq %%rdx, 16(%%rsp)\n\tmovq %%rbx, 24(%%rsp)\n\tmovq %%rbp, 40(%%rsp)\n\tmovq %%rsi, 48(%%rsp)\n\t"
         "movq %%rdi, 56(%%rsp)\n\tmovq %%r8, 64(%%rsp)\n\tmovq %%r9, 72(%%rsp)\n\tmovq %%r10, 80(%%rsp)\n\tmovq %%r12, 96(%%rsp)\n\tmovq %%r13, 104(%%rsp)\n\t"
         "movq %%r14, 112(%%rsp)\n\tmovq %%r15, 120(%%rsp)\n\t"
@@ -3380,7 +3380,7 @@ static __attribute__((naked, noinline)) void jit_exit_stub(void)
         "movsd %%xmm4, 288(%%rsp)\n\tmovsd %%xmm5, 296(%%rsp)\n\tmovsd %%xmm6, 304(%%rsp)\n\tmovsd %%xmm7, 312(%%rsp)\n\t"
         "movsd %%xmm8, 320(%%rsp)\n\tmovsd %%xmm9, 328(%%rsp)\n\tmovsd %%xmm10, 336(%%rsp)\n\tmovsd %%xmm11, 344(%%rsp)\n\t"
         "movsd %%xmm12, 352(%%rsp)\n\tmovsd %%xmm13, 360(%%rsp)\n\tmovsd %%xmm14, 368(%%rsp)\n\tmovsd %%xmm15, 376(%%rsp)\n\t"
-        "movq %%r11, %%rcx\n\tmovq %%rbp, %%rdx\n\tmovq %%rsp, %%rsi\n\tmovq %%r15, %%rdi\n\tcallq %P0\n\tleave\n\tretq" :: "i"(js_jit_exit));
+        "movq 512(%%rsp), %%r8\n\tmovq %%r11, %%rcx\n\tmovq %%rbp, %%rdx\n\tmovq %%rsp, %%rsi\n\tmovq %%r15, %%rdi\n\tcallq %P0\n\tleave\n\tretq" :: "i"(js_jit_exit));
 #else
     __asm__ volatile(
         "sub sp, sp, #%c1\n\t"
@@ -3392,7 +3392,7 @@ static __attribute__((naked, noinline)) void jit_exit_stub(void)
         "stp d10, d11, [x9, #80]\n\tstp d12, d13, [x9, #96]\n\tstp d14, d15, [x9, #112]\n\tstp d16, d17, [x9, #128]\n\tstp d18, d19, [x9, #144]\n\t"
         "stp d20, d21, [x9, #160]\n\tstp d22, d23, [x9, #176]\n\tstp d24, d25, [x9, #192]\n\tstp d26, d27, [x9, #208]\n\tstp d28, d29, [x9, #224]\n\t"
         "stp d30, d31, [x9, #240]\n\t"
-        "mov x3, x30\n\tmov x2, x29\n\tmov x1, sp\n\tmov x0, x23\n\tbl %0\n\tmov sp, x29\n\tldp x29, x30, [sp], #16\n\tret"
+        "mov x4, #0\n\tmov x3, x30\n\tmov x2, x29\n\tmov x1, sp\n\tmov x0, x23\n\tbl %0\n\tmov sp, x29\n\tldp x29, x30, [sp], #16\n\tret"
         :: "S"(js_jit_exit), "i"((sizeof(JSJitRegs) + 15) & ~(size_t)15), "i"(offsetof(JSJitRegs, f)));
 #endif
 }

@@ -866,11 +866,11 @@ typedef struct JAlloc {
 
 /* ---- output ---- */
 enum { JRL_HELPER, JRL_CALL };      /* x64: rel32 of a call; arm64: bl */
-#if JJ_X64
-#define JJ_EXIT_BYTES 5                 /* the size of a stub that leaves the code */
-#else
-#define JJ_EXIT_BYTES 4
-#endif
+/* The stubs that leave the code, one for each exit. arm64: a call. x86-64: one byte that pushes a register and falls into the next, and a call behind
+   each group of them: its return address says which group it was, and how much was pushed which of its stubs. */
+#define JJ_EXIT_BYTES (JJ_X64 ? 1 : 4)
+#define JJ_EXIT_GROUP 64
+#define JJ_EXIT_CALL 5
 #define JRL_TAIL (1u << 31)          /* of `helper`: a jump, not a call */
 #define JRL_SYMBOL 1024              /* helper numbers from here on are symbols of a core module */
 typedef struct JReloc { uint32_t pos; uint32_t helper; } JReloc;

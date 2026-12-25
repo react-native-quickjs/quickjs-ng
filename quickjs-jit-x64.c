@@ -1265,7 +1265,7 @@ void ja_epilogue(JAsm *A)
     b1(A, 0xc3);
 }
 
-void ja_exit_jump(JAsm *A, uint32_t common)
+void ja_exit_jump(JAsm *A, uint32_t common, int end)
 {
     b1(A, 0xe8);                                /* call */
     jump_to(A, common);
@@ -1283,6 +1283,9 @@ void ja_tail_helper(JAsm *A, int helper)
         b1(A, 0x25);
         r.pos = A->len;
         if (!jj_push(A->a, &A->lrel, r))
+    b1(A, 0x50);                                /* push rax */
+    if (!end)
+        return;
             A->failed = 1;
     } else {
         b1(A, 0xe9);

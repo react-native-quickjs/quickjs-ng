@@ -2142,6 +2142,7 @@ static int jit_place(JSRuntime *rt, JSJitJob *job)
     co->exits_at = o->at_exits;
     co->save_at = o->save_at;
     co->ninstr = o->code_len - (o->table != NULL && own ? (uint32_t)(o->code_len - ((uint8_t *)o->table - o->code)) : 0);
+    co->frame_size = o->frame_size;
     if (o->table != NULL)
         o->table[JJ_LINK_SELF] = (uint64_t)(uintptr_t)co;
     if (o->mapped != NULL) {

@@ -4975,7 +4975,7 @@ body:
     /* leaving: the numbers index the exit table, in the order the stubs were asked for */
     for (i = 0; i < l->exits.n && !A->failed; i++) {
         ja_bind(A, l->exits.v[i].label);
-        ja_exit_jump(A, l->common);
+        ja_exit_jump(A, l->common, i + 1 == l->exits.n || (i + 1) % JJ_EXIT_GROUP == 0);
     }
     ja_bind(A, l->common);
     ja_tail_helper(A, JH_EXIT);
