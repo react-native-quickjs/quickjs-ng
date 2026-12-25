@@ -57552,7 +57552,7 @@ typedef struct JSFunctionDef {
     JSObjLitTemplate *objlit_pretab;
     bool outer_resolved; /* the definition is of a function that waited, without its parents: each name that is a variable of one is in closure_var */
     int eval_ret_idx; /* variable containing the return value of the eval, -1 if none */
-    int for_await_idx; /* variable the code of `for await` moves a value through, -1 if none */
+    int for_await_idx; /* variable the code of `for await` and of an async `yield*` moves a value through, -1 if none */
     int scope_level;    /* index into fd->scopes if the current lexical scope */
     int scope_first;    /* index into vd->vars of first lexically scoped variable */
 
@@ -62860,6 +62860,7 @@ static void emit_class_init_end(JSParseState *s, ClassFieldsDef *cf)
 
 static void emit_return(JSParseState *s, bool hasval);
 static void emit_return_value(JSParseState *s, bool hasval);
+static __exception int need_for_await_var(JSParseState *s);
 
 static JSFunctionDef *js_new_function_def(JSContext *ctx,
                                           JSFunctionDef *parent,
@@ -65685,8 +65686,30 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
             label_throw = emit_goto(s, OP_if_true, -1);
 
             /* return handling */
-            if (is_async)
+            if (is_async) {
+                int label_rejected, label_awaited;
+
+                /* the value is waited for; when it is rejected the generator goes on as if its throw() had been called */
+                if (need_for_await_var(s))
+                    return -1;
+                emit_op(s, OP_put_loc);
+                emit_u16(s, s->cur_func->for_await_idx);
+                label_rejected = emit_goto(s, OP_catch, -1);
+                emit_op(s, OP_get_loc);
+                emit_u16(s, s->cur_func->for_await_idx);
                 emit_op(s, OP_await);
+                emit_op(s, OP_nip_catch);
+                label_awaited = emit_goto(s, OP_goto, -1);
+                emit_label(s, label_rejected);
+                emit_op(s, OP_undefined);
+                emit_op(s, OP_put_loc);
+                emit_u16(s, s->cur_func->for_await_idx);
+                emit_goto(s, OP_goto, label_throw);
+                emit_label(s, label_awaited);
+                emit_op(s, OP_undefined);
+                emit_op(s, OP_put_loc);
+                emit_u16(s, s->cur_func->for_await_idx);
+            }
             emit_op(s, OP_iterator_call);
             emit_u8(s, 0);
             label_return1 = emit_goto(s, OP_if_true, -1);
@@ -66429,6 +66452,16 @@ static int is_using(JSParseState *s, bool is_for_of)
 
 /* XXX: handle IteratorClose when exiting the loop before the
    enumeration is done */
+/* the variable that moves a value from below a handler's place to above it */
+static __exception int need_for_await_var(JSParseState *s)
+{
+    JSFunctionDef *fd = s->cur_func;
+
+    if (fd->for_await_idx < 0)
+        fd->for_await_idx = add_var(s->ctx, fd, JS_ATOM__ret_);
+    return fd->for_await_idx < 0 ? -1 : 0;
+}
+
 /* The next step of `for await`. It runs with no handler of the loop: an iterator whose next() fails is not closed. The rest of the turn runs under
    `label_throw`, where the iterator is closed. The value goes through a variable, since the handler has its place below it. The code goes on with the
    binding of the value; the end of the iteration goes to the label that is returned. */
@@ -66528,11 +66561,8 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
     if (is_async) {
         label_step = new_label(s);
         label_throw = new_label(s);
-        if (fd->for_await_idx < 0) {
-            fd->for_await_idx = add_var(ctx, fd, JS_ATOM__ret_);
-            if (fd->for_await_idx < 0)
-                return -1;
-        }
+        if (need_for_await_var(s))
+            return -1;
     }
 
     /* create scope for the lexical variables declared in the enumeration
