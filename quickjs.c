@@ -110344,7 +110344,7 @@ static JSValue js_global_isFinite(JSContext *ctx, JSValueConst this_val,
 static JSValue js_microtask_job(JSContext *ctx,
                                 int argc, JSValueConst *argv)
 {
-    return JS_Call(ctx, argv[0], ctx->global_obj, 0, NULL);
+    return JS_Call(ctx, argv[0], JS_UNDEFINED, 0, NULL);
 }
 
 static JSValue js_global_queueMicrotask(JSContext *ctx, JSValueConst this_val,
@@ -110988,7 +110988,7 @@ static JSValue js_object_groupBy(JSContext *ctx, JSValueConst this_val,
 
         args[0] = v;
         args[1] = js_int64(idx);
-        k = JS_Call(ctx, cb, ctx->global_obj, 2, args);
+        k = JS_Call(ctx, cb, JS_UNDEFINED, 2, args);
         if (JS_IsException(k))
             goto exception;
 
@@ -129208,7 +129208,7 @@ static JSValue js_map_groupBy(JSContext *ctx, JSValueConst this_val,
 
         args[0] = v;
         args[1] = js_int64(idx);
-        k = JS_Call(ctx, cb, ctx->global_obj, 2, args);
+        k = JS_Call(ctx, cb, JS_UNDEFINED, 2, args);
         if (JS_IsException(k))
             goto exception;
 
