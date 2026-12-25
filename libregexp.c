@@ -97,6 +97,7 @@ typedef struct {
     int has_named_captures; /* -1 = don't know, 0 = no, 1 = yes */
     void *opaque;
     DynBuf group_names;
+    bool no_memory; /* re_parse_out_of_memory was called */
     union {
         char error_msg[TMP_BUF_SIZE];
         char tmp_buf[TMP_BUF_SIZE];
@@ -1569,6 +1570,7 @@ static int JS_PRINTF_FORMAT_ATTR(2, 3) re_parse_error(REParseState *s, JS_PRINTF
 
 static int re_parse_out_of_memory(REParseState *s)
 {
+    s->no_memory = true;
     return re_parse_error(s, "out of memory");
 }
 
@@ -1965,7 +1967,7 @@ static int get_class_atom(REParseState *s, REStringList *cr,
             if (!cr)
                 goto default_escape;
             if (cr_init_char_range(s, cr, c))
-                return -1;
+                return re_parse_out_of_memory(s);
             c += CLASS_RANGE_BASE;
             break;
         case 'c':
@@ -3490,10 +3492,13 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
 
     if (re_parse_disjunction(s, false)) {
     error:
+        /* code that is missing can look like another error */
+        if (dbuf_error(&s->byte_code) || dbuf_error(&s->group_names))
+            re_parse_out_of_memory(s);
         dbuf_free(&s->byte_code);
         dbuf_free(&s->group_names);
         js__pstrcpy(error_msg, error_msg_size, s->u.error_msg);
-        *plen = 0;
+        *plen = s->no_memory ? -1 : 0;
         return NULL;
     }
 
@@ -3506,7 +3511,7 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
         goto error;
     }
 
-    if (dbuf_error(&s->byte_code)) {
+    if (dbuf_error(&s->byte_code) || dbuf_error(&s->group_names)) {
         re_parse_out_of_memory(s);
         goto error;
     }

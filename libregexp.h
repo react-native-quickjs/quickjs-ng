@@ -95,6 +95,7 @@ typedef struct LREMetadata {
 /* trailer length after the group name including the trailing '\0' */
 #define LRE_GROUP_NAME_TRAILER_LEN 2
 
+/* Returns NULL with the text of the error, and *plen then is -1 if there was no memory, else 0. */
 uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
                      const char *buf, size_t buf_len, int re_flags,
                      void *opaque);

@@ -120595,6 +120595,8 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
     }
     JS_FreeCString(ctx, str);
     if (!re_bytecode_buf) {
+        if (re_bytecode_len < 0)
+            return JS_ThrowOutOfMemory(ctx);
         JS_ThrowSyntaxError(ctx, "%s", error_msg);
         return JS_EXCEPTION;
     }
