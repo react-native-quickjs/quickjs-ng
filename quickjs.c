@@ -21023,6 +21023,8 @@ static int JS_CreateProperty(JSContext *ctx, JSObject *p,
                     pslen = get_shape_prop(p->shape);
                     if (unlikely(!(pslen->flags & JS_PROP_WRITABLE)))
                         return JS_ThrowTypeErrorReadOnly(ctx, flags, JS_ATOM_length);
+                    if (!p->extensible)
+                        goto not_extensible; /* the length stays */
                     /* XXX: should update the length after defining
                        the property */
                     len = idx + 1;
