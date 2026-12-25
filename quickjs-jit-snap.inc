@@ -391,8 +391,12 @@ static const char js_jit_self_src[] =
     "function(f,t){var n=t.length,i=2,j,k,l,v;if(n>1){if(+f(t[1],t[0])<0){while(i<n&&+f(t[i],t[i-1])<0)i++;"
     "for(l=0,k=i-1;l<k;l++,k--){v=t[l];t[l]=t[k];t[k]=v}}else while(i<n&&!(+f(t[i],t[i-1])<0))i++;"
     "for(;i<n;i++){v=t[i];l=0;k=i;while(l<k){j=l+(k-l>>1);if(+f(v,t[j])<0)k=j;else l=j+1}for(k=i;k>l;k--)t[k]=t[k-1];t[l]=v}}"
-    "for(i=0;i<n;i++)this[i]=t[i];return this}]";
-enum { SELF_FOREACH, SELF_SOME, SELF_EVERY, SELF_FIND, SELF_FINDINDEX, SELF_REDUCE, SELF_MAP, SELF_FILTER, SELF_SORT, SELF_COUNT };
+    "for(i=0;i<n;i++)this[i]=t[i];return this},"
+    "function(f,a){for(var i=this.length-1,r=a;i>=0;i--)if(i in this)r=f(r,this[i],i,this);return r},"
+    "function(f){for(var i=this.length-1,v;i>=0;i--){v=this[i];if(f(v,i,this))return v}},"
+    "function(f){for(var i=this.length-1;i>=0;i--)if(f(this[i],i,this))return i;return -1}]";
+enum { SELF_FOREACH, SELF_SOME, SELF_EVERY, SELF_FIND, SELF_FINDINDEX, SELF_REDUCE, SELF_MAP, SELF_FILTER, SELF_SORT, SELF_REDUCERIGHT, SELF_FINDLAST, SELF_FINDLASTINDEX,
+       SELF_COUNT };
 
 _Static_assert(SELF_COUNT == countof(((JSJit *)0)->selfs), "JSJit.selfs has a place for each");
 
@@ -458,10 +462,16 @@ static int self_of(const JSObject *p)
         case special_filter: return SELF_FILTER;
         default: return -1;
         }
-    if (f == (const void *)js_array_reduce && p->u.cfunc.magic == special_reduce)
-        return SELF_REDUCE;
+    if (f == (const void *)js_array_reduce)
+        return p->u.cfunc.magic == special_reduce ? SELF_REDUCE : p->u.cfunc.magic == special_reduceRight ? SELF_REDUCERIGHT : -1;
     if (f == (const void *)js_array_find)
-        return p->u.cfunc.magic == ArrayFind ? SELF_FIND : p->u.cfunc.magic == ArrayFindIndex ? SELF_FINDINDEX : -1;
+        switch (p->u.cfunc.magic) {
+        case ArrayFind: return SELF_FIND;
+        case ArrayFindIndex: return SELF_FINDINDEX;
+        case ArrayFindLast: return SELF_FINDLAST;
+        case ArrayFindLastIndex: return SELF_FINDLASTINDEX;
+        default: return -1;
+        }
     return -1;
 }
 
@@ -1396,7 +1406,7 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
             c->selffn = take_fn(ctx, job, s->u.func.function_bytecode, 1);
             c->selfobj = s;
             jit_self_name(ctx, t->fobj);
-            c->selfargs = k == SELF_REDUCE ? 2 : 1;
+            c->selfargs = k == SELF_REDUCE || k == SELF_REDUCERIGHT ? 2 : 1;
             c->selfchk = k == SELF_MAP || k == SELF_FILTER ? JH_ARR_PRISTINE : k == SELF_SORT ? JH_SORT_TAKE : 0;
         }
     }
