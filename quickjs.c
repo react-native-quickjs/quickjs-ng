@@ -75434,6 +75434,10 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
  fail:
     js_free(ctx, u3_map);
     js_free(ctx, d3_ev);
+    /* the atoms are in the new code up to here and in the old code after it */
+    free_bytecode_atoms(ctx->rt, bc_out.buf, bc_out.size, true);
+    free_bytecode_atoms(ctx->rt, bc_buf + pos_next, bc_len - pos_next, false);
+    s->byte_code.size = 0;
     /* what waits for a label that the code did not reach */
     for (i = 0; i < s->label_count; i++) {
         while ((re = s->label_slots[i].first_reloc) != NULL) {
@@ -75441,7 +75445,6 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
             js_free(ctx, re);
         }
     }
-    /* XXX: not safe */
     dbuf_free(&bc_out);
     return -1;
 }
