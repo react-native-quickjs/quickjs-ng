@@ -398,7 +398,7 @@ enum {
     JS_CLASS_GENERATOR,         /* u.generator_data */
     JS_CLASS_DISPOSABLE_STACK,
     JS_CLASS_PROXY,             /* u.proxy_data */
-    JS_CLASS_PROMISE,           /* u.promise_data */
+    JS_CLASS_PROMISE,           /* u.promise */
     JS_CLASS_PROMISE_RESOLVE_FUNCTION,  /* u.promise_function_data */
     JS_CLASS_PROMISE_REJECT_FUNCTION,   /* u.promise_function_data */
     JS_CLASS_ASYNC_FUNCTION,            /* u.func */
@@ -967,7 +967,9 @@ struct JSRuntime {
     JSHostPromiseRejectionTracker *host_promise_rejection_tracker;
     void *host_promise_rejection_tracker_opaque;
 
-    struct list_head job_list; /* list of JSJobEntry.link */
+    struct JSJobEntry *job_first, *job_last;
+    struct JSJobEntry *job_ahead[8]; /* the jobs behind the first, which are being fetched into the cache; job_ahead[(job_at + k) & 7] is the k'th */
+    uint32_t job_at, job_nahead;
 
     /* The targets of the WeakRefs that were made or read since the last job ended, a reference to each: one that a program has seen does not go
        away before its job ends (js_keep_target, js_end_job). */
@@ -1754,6 +1756,7 @@ struct JSContext {
     uint32_t regvm_ta_len_epoch;
 
     JSShape *array_shape;   /* initial shape for Array objects */
+    JSShape *promise_shape; /* of a promise without properties */
     JSShape *arguments_shape;  /* shape for arguments objects */
     JSShape *mapped_arguments_shape;  /* shape for mapped arguments objects */
     JSShape *regexp_shape;  /* shape for regexp objects */
@@ -2890,13 +2893,29 @@ struct JSModuleDef {
     JSValue private_value; /* private value for C modules */
 };
 
+enum {
+    JS_JOB_CALL,                /* argv[argc] holds the address of the JSJobFunc to call */
+    JS_JOB_REACTION,            /* a promise's reaction, see JR_* */
+    JS_JOB_FOLLOW,              /* promise, thenable, its `then`: the promise takes on the outcome of the thenable. Has room for a reaction */
+};
+
 typedef struct JSJobEntry {
-    struct list_head link;
+    struct JSJobEntry *next;
     JSContext *ctx;
-    JSJobFunc *job_func;
     int argc;
+    uint8_t kind;
+    uint8_t is_reject;          /* of a reaction which is queued */
     JSValue argv[];
 } JSJobEntry;
+
+/* A reaction of a promise to its settling, for both outcomes, is made as the entry of the job queue it becomes then. Its values: */
+enum {
+    JR_RESOLVE,                 /* the capability: the promise itself when it is an ordinary one, or the two functions */
+    JR_REJECT,
+    JR_HANDLER,                 /* for a fulfilment; of the outcome once settled */
+    JR_VALUE,                   /* the handler for a rejection; the outcome once settled */
+    JR_COUNT
+};
 
 #if QJS_NAN_BOXING64
 /* The two functions of an accessor property. Properties can share a pair (`ref_count` of them), which is then not written to. The
@@ -3070,7 +3089,14 @@ struct JSObject {
         struct JSIteratorHelperData *iterator_helper_data; /* JS_CLASS_ITERATOR_HELPER */
         struct JSIteratorWrapData *iterator_wrap_data; /* JS_CLASS_ITERATOR_WRAP */
         struct JSProxyData *proxy_data; /* JS_CLASS_PROXY */
-        struct JSPromiseData *promise_data; /* JS_CLASS_PROMISE */
+        struct { /* JS_CLASS_PROMISE */
+            union {
+                JSValue result;                 /* once it is settled */
+                struct JSJobEntry *reactions;   /* before that: the last one of a ring, or NULL */
+            } u;
+            uint8_t state;                      /* JSPromiseStateEnum */
+            uint8_t is_handled;
+        } promise;
         struct JSPromiseFunctionData *promise_function_data; /* JS_CLASS_PROMISE_RESOLVE_FUNCTION, JS_CLASS_PROMISE_REJECT_FUNCTION */
         struct JSAsyncFunctionData *async_function_data; /* JS_CLASS_ASYNC_FUNCTION_RESOLVE, JS_CLASS_ASYNC_FUNCTION_REJECT */
         struct JSAsyncFromSyncIteratorData *async_from_sync_iterator_data; /* JS_CLASS_ASYNC_FROM_SYNC_ITERATOR */
@@ -3589,8 +3615,7 @@ static JSValue js_promise_resolve(JSContext *ctx, JSValueConst this_val,
 static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
                                int argc, JSValueConst *argv);
 static JSValue js_promise_then_ctor(JSContext *ctx, JSValueConst this_val, JSValue ctor, JSValueConst *argv);
-static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
-                                               int argc, JSValueConst *argv);
+static void promise_reaction_enqueue(JSContext *ctx, struct JSJobEntry *e, bool is_reject, JSValueConst value);
 static bool js_string_eq(JSString *p1, JSString *p2);
 static int js_string_compare(JSString *p1, JSString *p2);
 static int JS_NumberIsInteger(JSContext *ctx, JSValueConst val);
@@ -5505,7 +5530,6 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     init_list_head(&rt->string_list);
 #endif
-    init_list_head(&rt->job_list);
 
     if (JS_InitAtoms(rt))
         goto fail;
@@ -5674,25 +5698,43 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
     rt->sab_funcs = *sf;
 }
 
+static inline void js_job_queue(JSRuntime *rt, JSJobEntry *e)
+{
+    assert(!rt->in_free);
+    e->next = NULL;
+    if (rt->job_first == NULL)
+        rt->job_first = e;
+    else
+        rt->job_last->next = e;
+    rt->job_last = e;
+}
+
+/* An entry with room for `room` values, which takes `argc` ones over. Without memory it is NULL, and there is no exception. */
+static JSJobEntry *js_job_new(JSContext *ctx, int kind, int room, int argc, JSValueConst *argv)
+{
+    JSJobEntry *e = js_malloc_rt(ctx->rt, sizeof(*e) + room * sizeof(JSValue));
+    int i;
+
+    if (!e)
+        return NULL;
+    e->ctx = ctx;
+    e->argc = argc;
+    e->kind = kind;
+    e->is_reject = 0;
+    for (i = 0; i < argc; i++)
+        e->argv[i] = js_dup(argv[i]);
+    return e;
+}
+
 /* Returns < 0 without memory; there is no exception then. */
 static int js_enqueue_job(JSContext *ctx, JSJobFunc *job_func, int argc, JSValueConst *argv)
 {
-    JSRuntime *rt = ctx->rt;
-    JSJobEntry *e;
-    int i;
+    JSJobEntry *e = js_job_new(ctx, JS_JOB_CALL, argc + 1, argc, argv);
 
-    assert(!rt->in_free);
-
-    e = js_malloc_rt(rt, sizeof(*e) + argc * sizeof(JSValue));
     if (!e)
         return -1;
-    e->ctx = ctx;
-    e->job_func = job_func;
-    e->argc = argc;
-    for(i = 0; i < argc; i++) {
-        e->argv[i] = js_dup(argv[i]);
-    }
-    list_add_tail(&e->link, &rt->job_list);
+    memcpy(&e->argv[argc], &job_func, sizeof(job_func));
+    js_job_queue(ctx->rt, e);
     return 0;
 }
 
@@ -5709,13 +5751,13 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
 
 bool JS_IsJobPending(JSRuntime *rt)
 {
-    return !list_empty(&rt->job_list);
+    return rt->job_first != NULL;
 }
 
 JSContext *JS_GetPendingJobContext(JSRuntime *rt)
 {
     if (JS_IsJobPending(rt)) {
-        return list_entry(rt->job_list.next, JSJobEntry, link)->ctx;
+        return rt->job_first->ctx;
     }
     return NULL;
 }
@@ -5745,14 +5787,60 @@ static inline void js_end_job(JSRuntime *rt)
 
 /* return < 0 if exception, 0 if no job pending, 1 if a job was
    executed successfully. the context of the job is stored in '*pctx' */
+static JSValue js_promise_reaction_run(JSContext *ctx, JSJobEntry *e);
+static JSValue js_promise_follow(JSContext *ctx, JSJobEntry *e, bool *pkept);
+
+static inline void js_prefetch_value(JSValueConst v)
+{
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT) {
+        __builtin_prefetch(js_rc(JS_VALUE_GET_PTR(v)), 1, 3);
+        __builtin_prefetch((uint8_t *)JS_VALUE_GET_PTR(v) + 56, 0, 3);
+    }
+}
+
+/* Jobs run in the order they were queued in, long after they and the promises they are about were made, so all of it has left the cache: the entries
+   some places behind the first are fetched ahead, then the objects they name. */
+static inline void js_jobs_ahead(JSRuntime *rt)
+{
+    uint32_t n = rt->job_nahead;
+    JSJobEntry *e;
+    int k;
+
+    if (n != 0) {
+        rt->job_at++;                   /* the first of them is the one which was taken out */
+        n--;
+    }
+    for (k = 0; k < 2 && n < countof(rt->job_ahead); k++) {
+        e = n != 0 ? rt->job_ahead[(rt->job_at + n - 1) & 7]->next : rt->job_first;
+        if (e == NULL)
+            break;
+        __builtin_prefetch(e);
+        rt->job_ahead[(rt->job_at + n++) & 7] = e;
+    }
+    rt->job_nahead = n;
+    if (n > 4) {
+        e = rt->job_ahead[(rt->job_at + 4) & 7];
+        if (e->argc > 2) {
+            js_prefetch_value(e->argv[0]);
+            js_prefetch_value(e->argv[2]);
+        }
+    }
+    if (n > 1) {
+        e = rt->job_ahead[(rt->job_at + 1) & 7];
+        if (e->argc > 2 && JS_VALUE_GET_TAG(e->argv[2]) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(e->argv[2])->class_id == JS_CLASS_BYTECODE_FUNCTION)
+            __builtin_prefetch(JS_VALUE_GET_OBJ(e->argv[2])->u.func.var_refs);
+    }
+}
+
 int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
 {
     JSContext *ctx;
-    JSJobEntry *e;
+    JSJobEntry *e = rt->job_first;
     JSValue res;
     int i, ret;
+    bool kept = false;
 
-    if (list_empty(&rt->job_list)) {
+    if (e == NULL) {
         *pctx = NULL;
         return 0;
     }
@@ -5762,35 +5850,28 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
        scanned, so a cell the frame holds only through a register stays young unless the suspend path noted it. */
     JS_GC_STRESS_FORCE(rt);
 #endif
-    /* get the first pending job and execute it */
-    e = list_entry(rt->job_list.next, JSJobEntry, link);
-    list_del(&e->link);
-    /* Jobs run in queue order, and the queued entries and the promises they settle were allocated long before: the next job's object and the
-       entry after it are fetched while this job runs. */
-    if (rt->job_list.next != &rt->job_list) {
-        JSJobEntry *e1 = list_entry(rt->job_list.next, JSJobEntry, link);
-        __builtin_prefetch(e1->link.next);
-        if (e1->argc > 0 && JS_VALUE_GET_TAG(e1->argv[0]) == JS_TAG_OBJECT)
-            __builtin_prefetch(JS_VALUE_GET_PTR(e1->argv[0]));
-    }
-    if (e->argc > 0 && JS_VALUE_GET_TAG(e->argv[0]) == JS_TAG_OBJECT) {
-        /* this job's own promise state: its object was fetched while the previous job ran */
-        JSObject *po = JS_VALUE_GET_OBJ(e->argv[0]);
-        if (po->class_id == JS_CLASS_PROMISE)
-            __builtin_prefetch(po->u.promise_data);
-    }
+    rt->job_first = e->next;
+    js_jobs_ahead(rt);
     ctx = e->ctx;
     rt->job_depth++;
-    res = e->job_func(e->ctx, e->argc, vc(e->argv));
+    if (e->kind == JS_JOB_REACTION) {
+        res = js_promise_reaction_run(ctx, e);
+    } else if (e->kind == JS_JOB_FOLLOW) {
+        res = js_promise_follow(ctx, e, &kept);
+    } else {
+        JSJobFunc *f;
+
+        memcpy(&f, &e->argv[e->argc], sizeof(f));
+        res = f(ctx, e->argc, vc(e->argv));
+    }
     rt->job_depth--;
-    for(i = 0; i < e->argc; i++)
-        JS_FreeValue(ctx, e->argv[i]);
-    if (JS_IsException(res))
-        ret = -1;
-    else
-        ret = 1;
+    if (!kept) {
+        for (i = 0; i < e->argc; i++)
+            JS_FreeValue(ctx, e->argv[i]);
+        js_free(ctx, e);
+    }
+    ret = JS_IsException(res) ? -1 : 1;
     JS_FreeValue(ctx, res);
-    js_free(ctx, e);
     js_end_job(rt);
     *pctx = ctx;
     return ret;
@@ -6648,13 +6729,15 @@ void JS_FreeRuntime(JSRuntime *rt)
 #endif
     JS_FreeValueRT(rt, rt->current_exception);
 
-    list_for_each_safe(el, el1, &rt->job_list) {
-        JSJobEntry *e = list_entry(el, JSJobEntry, link);
-        for(i = 0; i < e->argc; i++)
+    while (rt->job_first != NULL) {
+        JSJobEntry *e = rt->job_first;
+
+        rt->job_first = e->next;
+        for (i = 0; i < e->argc; i++)
             JS_FreeValueRT(rt, e->argv[i]);
         js_free_rt(rt, e);
     }
-    init_list_head(&rt->job_list);
+    rt->job_nahead = 0;
     js_release_targets(rt);
 
 #if QJS_AOT
@@ -7792,6 +7875,8 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
 
     if (ctx->array_shape)
         mark_func(rt, &ctx->array_shape->header);
+    if (ctx->promise_shape)
+        mark_func(rt, &ctx->promise_shape->header);
     if (ctx->bind_shape)
         mark_func(rt, &ctx->bind_shape->header);
 
@@ -7914,6 +7999,7 @@ void JS_FreeContext(JSContext *ctx)
     JS_FreeValue(ctx, ctx->function_proto);
 
     js_free_shape_null(ctx->rt, ctx->array_shape);
+    js_free_shape_null(ctx->rt, ctx->promise_shape);
     js_free_shape_null(ctx->rt, ctx->object_shape);
     js_free_shape_null(ctx->rt, ctx->arguments_shape);
     js_free_shape_null(ctx->rt, ctx->mapped_arguments_shape);
@@ -12541,6 +12627,8 @@ static JSValue JS_NewObjectFromShapeCapExtra(JSContext *ctx, JSShape *sh,
                                 class_id == JS_CLASS_BYTECODE_FUNCTION ||
                                 class_id == JS_CLASS_BOUND_FUNCTION ||
                                 class_id == JS_CLASS_FOR_IN_ITERATOR ||
+                                class_id == JS_CLASS_PROMISE ||
+                                class_id == JS_CLASS_ASYNC_FUNCTION_RESOLVE ||
                                 class_id == JS_CLASS_ARRAY ||
                                 class_id == JS_CLASS_ARGUMENTS ||
                                 class_id == JS_CLASS_MAPPED_ARGUMENTS) &&
@@ -17393,9 +17481,9 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
         case JS_CLASS_SET_ITERATOR:      /* u.map_iterator_data */
         case JS_CLASS_ARRAY_ITERATOR:    /* u.array_iterator_data, stored inline */
         case JS_CLASS_STRING_ITERATOR:   /* no separate block to account for */
+        case JS_CLASS_PROMISE:
             break;
         case JS_CLASS_PROXY:             /* u.proxy_data */
-        case JS_CLASS_PROMISE:           /* u.promise_data */
         case JS_CLASS_PROMISE_RESOLVE_FUNCTION:  /* u.promise_function_data */
         case JS_CLASS_PROMISE_REJECT_FUNCTION:   /* u.promise_function_data */
         case JS_CLASS_ASYNC_FUNCTION_RESOLVE:    /* u.async_function_data */
@@ -57795,7 +57883,7 @@ static int js_async_function_resolve_create(JSContext *ctx,
         return 0;
     }
     /* One object stands for both outcomes: it is only ever the handler of an await's reaction, which resumes the function with the
-       reaction's outcome (promise_reaction_job) and never hands it to script. */
+       reaction's outcome (js_promise_reaction_run) and never hands it to script. */
     resolving_funcs[0] =
         JS_NewObjectProtoClass(ctx, ctx->function_proto,
                                JS_CLASS_ASYNC_FUNCTION_RESOLVE);
@@ -57856,6 +57944,29 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
 
             /* await */
             JS_FreeValue(ctx, func_ret); /* not used */
+            if (!JS_IsObject(value) && ctx->rt->promise_hook == NULL) {
+                /* nobody sees the settled promise this would make: the function goes on in a job as if there were one */
+                JSValueConst v[JR_COUNT] = { JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED };
+                JSJobEntry *e;
+
+                res = js_async_function_resolve_create(ctx, s, resolving_funcs);
+                if (res == 0) {
+                    v[JR_HANDLER] = resolving_funcs[0];
+                    e = js_job_new(ctx, JS_JOB_REACTION, JR_COUNT, JR_COUNT, v);
+                    if (e != NULL) {
+                        promise_reaction_enqueue(ctx, e, false, value);
+                    } else {
+                        JS_ThrowOutOfMemory(ctx);
+                        res = -1;
+                    }
+                    JS_FreeValue(ctx, resolving_funcs[0]);
+                    JS_FreeValue(ctx, resolving_funcs[1]);
+                }
+                JS_FreeValue(ctx, value);
+                if (res)
+                    goto fail;
+                return true;
+            }
             promise = js_promise_resolve(ctx, ctx->promise_ctor,
                                          1, vc(&value), 0);
             JS_FreeValue(ctx, value);
@@ -125325,13 +125436,13 @@ static const JSCFunctionListEntry js_async_disposable_stack_proto_funcs[] = {
 
 /* Promise */
 
-typedef struct JSPromiseData {
-    JSPromiseStateEnum promise_state;
-    /* 0=fulfill, 1=reject, list of JSPromiseReactionData.link */
-    struct list_head promise_reactions[2];
-    bool is_handled;
-    JSValue promise_result;
-} JSPromiseData;
+/* The promise `v` is, or NULL. */
+static inline JSObject *js_promise_of(JSValueConst v)
+{
+    JSObject *p = JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(v) : NULL;
+
+    return p != NULL && p->class_id == JS_CLASS_PROMISE ? p : NULL;
+}
 
 typedef struct JSPromiseFunctionDataResolved {
     int ref_count;
@@ -125343,46 +125454,29 @@ typedef struct JSPromiseFunctionData {
     JSPromiseFunctionDataResolved *presolved;
 } JSPromiseFunctionData;
 
-/* One reaction of a promise to its settling, for both outcomes. It is laid out as a JSJobEntry whose five arguments are the
-   ones promise_reaction_job takes (the capability's two functions, the handler for the outcome, the outcome, the value), so
-   when the promise settles the same block moves from the promise's reaction list to the job queue. */
-typedef struct JSPromiseReactionData {
-    struct list_head link;
-    JSContext *ctx;
-    JSJobFunc *job_func;
-    int argc;
-    JSValue resolving_funcs[2];
-    JSValue handler;            /* the fulfilment handler, then the handler of the outcome once settled */
-    JSValue is_reject;
-    JSValue value;
-    JSValue reject_handler;     /* not an argument of the job: moved to `handler` when the promise is rejected */
-} JSPromiseReactionData;
-
 JSPromiseStateEnum JS_PromiseState(JSContext *ctx, JSValueConst promise)
 {
-    JSPromiseData *s = JS_GetOpaque(promise, JS_CLASS_PROMISE);
-    if (!s)
-        return JS_PROMISE_NOT_A_PROMISE;
-    return s->promise_state;
+    JSObject *p = js_promise_of(promise);
+
+    return p != NULL ? (JSPromiseStateEnum)p->u.promise.state : JS_PROMISE_NOT_A_PROMISE;
 }
 
 JSValue JS_PromiseResult(JSContext *ctx, JSValueConst promise)
 {
-    JSPromiseData *s = JS_GetOpaque(promise, JS_CLASS_PROMISE);
-    if (!s)
-        return JS_UNDEFINED;
-    return js_dup(s->promise_result);
+    JSObject *p = js_promise_of(promise);
+
+    return p != NULL && p->u.promise.state != JS_PROMISE_PENDING ? js_dup(p->u.promise.u.result) : JS_UNDEFINED;
 }
 
 // Notify the host tracker of an unreported rejection's state
 static void call_promise_rejection_tracker(JSContext *ctx, JSValueConst promise,
                                          bool is_handled)
 {
-    JSPromiseData *s = JS_GetOpaque(promise, JS_CLASS_PROMISE);
+    JSObject *p = js_promise_of(promise);
     JSRuntime *rt = ctx->rt;
-    if (s && s->promise_state == JS_PROMISE_REJECTED && !s->is_handled &&
+    if (p && p->u.promise.state == JS_PROMISE_REJECTED && !p->u.promise.is_handled &&
         rt->host_promise_rejection_tracker) {
-        rt->host_promise_rejection_tracker(ctx, promise, s->promise_result,
+        rt->host_promise_rejection_tracker(ctx, promise, p->u.promise.u.result,
                                            is_handled, rt->host_promise_rejection_tracker_opaque);
     }
 }
@@ -125390,11 +125484,11 @@ static void call_promise_rejection_tracker(JSContext *ctx, JSValueConst promise,
 // Mark rejected promise as handled by the engine itself and let the host know that the promise is handled
 static void js_promise_set_handled(JSContext *ctx, JSValueConst promise)
 {
-    JSPromiseData *s = JS_GetOpaque(promise, JS_CLASS_PROMISE);
-    if (!s)
+    JSObject *p = js_promise_of(promise);
+    if (!p)
         return;
     call_promise_rejection_tracker(ctx, promise, true);
-    s->is_handled = true;
+    p->u.promise.is_handled = true;
 }
 
 bool JS_IsPromise(JSValueConst val)
@@ -125417,16 +125511,6 @@ JSValue JS_NewSettledPromise(JSContext *ctx, bool is_reject, JSValueConst value)
 static int js_create_resolving_functions(JSContext *ctx, JSValue *args,
                                          JSValueConst promise);
 
-static void promise_reaction_data_free(JSRuntime *rt,
-                                       JSPromiseReactionData *rd)
-{
-    JS_FreeValueRT(rt, rd->resolving_funcs[0]);
-    JS_FreeValueRT(rt, rd->resolving_funcs[1]);
-    JS_FreeValueRT(rt, rd->handler);
-    JS_FreeValueRT(rt, rd->reject_handler);
-    js_free_rt(rt, rd);
-}
-
 #ifdef ENABLE_DUMPS // JS_DUMP_PROMISE
 #define promise_trace(ctx, ...) \
    do { \
@@ -125440,20 +125524,14 @@ static void promise_reaction_data_free(JSRuntime *rt,
 static void js_promise_settle(JSContext *ctx, JSValueConst promise, JSValueConst resolution, bool is_reject);
 static bool js_async_function_continue(JSContext *ctx, JSAsyncFunctionData *s, JSValueConst waiter, bool is_reject, JSValueConst arg);
 
-static JSValue promise_reaction_job(JSContext *ctx, int argc,
-                                    JSValueConst *argv)
+static JSValue js_promise_reaction_run(JSContext *ctx, JSJobEntry *e)
 {
-    JSValueConst handler, func;
+    JSValueConst handler = e->argv[JR_HANDLER], arg = e->argv[JR_VALUE], func;
     JSValue res, res2;
-    JSValueConst arg;
-    bool is_reject;
+    JSObject *p;
+    bool is_reject = e->is_reject;
 
-    assert(argc == 5);
-    handler = argv[2];
-    is_reject = JS_ToBool(ctx, argv[3]);
-    arg = argv[4];
-
-    promise_trace(ctx, "promise_reaction_job: is_reject=%d\n", is_reject);
+    promise_trace(ctx, "js_promise_reaction_run: is_reject=%d\n", is_reject);
 
     if (JS_IsUndefined(handler)) {
         if (is_reject) {
@@ -125476,16 +125554,15 @@ static JSValue promise_reaction_job(JSContext *ctx, int argc,
             return JS_EXCEPTION;
         res = JS_GetException(ctx);
     }
-    if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_OBJECT &&
-        JS_VALUE_GET_OBJ(argv[0])->class_id == JS_CLASS_PROMISE) {
+    p = js_promise_of(e->argv[JR_RESOLVE]);
+    if (p != NULL) {
         /* the derived promise of a then() on an intrinsic promise: settled here, with no resolving functions */
-        JSPromiseData *ds = JS_VALUE_GET_OBJ(argv[0])->u.promise_data;
-        if (ds != NULL && ds->promise_state == JS_PROMISE_PENDING)
-            js_promise_settle(ctx, argv[0], res, is_reject);
+        if (p->u.promise.state == JS_PROMISE_PENDING)
+            js_promise_settle(ctx, e->argv[JR_RESOLVE], res, is_reject);
         JS_FreeValue(ctx, res);
         return JS_UNDEFINED;
     }
-    func = argv[is_reject];
+    func = e->argv[is_reject ? JR_REJECT : JR_RESOLVE];
     /* as an extension, we support undefined as value to avoid
        creating a dummy promise in the 'await' implementation of async
        functions */
@@ -125513,74 +125590,107 @@ void JS_SetHostPromiseRejectionTracker(JSRuntime *rt,
     rt->host_promise_rejection_tracker_opaque = opaque;
 }
 
-_Static_assert(offsetof(JSPromiseReactionData, resolving_funcs) == offsetof(JSJobEntry, argv),
-               "a reaction is laid out as a job entry");
-
-/* Queues the reaction `rd` (unlinked) as a job for the outcome `is_reject` with `value` */
-static void promise_reaction_enqueue(JSContext *ctx, JSPromiseReactionData *rd, bool is_reject, JSValueConst value)
+/* Queues the reaction `e`, which waits nowhere, as a job for the outcome `is_reject` with `value` */
+static void promise_reaction_enqueue(JSContext *ctx, JSJobEntry *e, bool is_reject, JSValueConst value)
 {
     JSRuntime *rt = ctx->rt;
-    assert(!rt->in_free);
-    if (is_reject) {
-        JS_FreeValueRT(rt, rd->handler);
-        rd->handler = rd->reject_handler;
+    JSValue unused = e->argv[is_reject ? JR_HANDLER : JR_VALUE];
+
+    if (is_reject)
+        e->argv[JR_HANDLER] = e->argv[JR_VALUE];
+    e->argv[JR_VALUE] = js_dup(value);
+    e->is_reject = is_reject;
+    js_job_queue(rt, e);
+    JS_FreeValueRT(rt, unused);
+}
+
+/* Lets the reaction `e` wait for the promise `p`, or queues it when that is settled. */
+static void promise_reaction_add(JSContext *ctx, JSObject *p, JSJobEntry *e)
+{
+    if (p->u.promise.state == JS_PROMISE_PENDING) {
+        JSJobEntry *last = p->u.promise.u.reactions;
+
+        if (last == NULL) {
+            e->next = e;
+        } else {
+            e->next = last->next;
+            last->next = e;
+        }
+        p->u.promise.u.reactions = e;
     } else {
-        JS_FreeValueRT(rt, rd->reject_handler);
+        call_promise_rejection_tracker(ctx, JS_MKPTR(JS_TAG_OBJECT, p), true);
+        promise_reaction_enqueue(ctx, e, p->u.promise.state == JS_PROMISE_REJECTED, p->u.promise.u.result);
     }
-    rd->reject_handler = JS_UNDEFINED;
-    rd->is_reject = js_bool(is_reject);
-    rd->value = js_dup(value);
-    list_add_tail(&rd->link, &rt->job_list);
+    p->u.promise.is_handled = true;
 }
 
 static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
                                       JSValueConst value, bool is_reject)
 {
-    JSPromiseData *s = JS_GetOpaque(promise, JS_CLASS_PROMISE);
-    struct list_head *el, *el1;
-    JSPromiseReactionData *rd;
+    JSObject *p = js_promise_of(promise);
+    JSJobEntry *e, *last;
 
-    if (!s || s->promise_state != JS_PROMISE_PENDING)
+    if (!p || p->u.promise.state != JS_PROMISE_PENDING)
         return; /* should never happen */
-    set_value(ctx, &s->promise_result, js_dup(value));
-    s->promise_state = JS_PROMISE_FULFILLED + is_reject;
+    last = p->u.promise.u.reactions;
+    p->u.promise.u.result = JS_UNDEFINED;
+    p->u.promise.state = JS_PROMISE_FULFILLED + is_reject;
+    set_value(ctx, &p->u.promise.u.result, js_dup(value));
 
     promise_trace(ctx, "fulfill_or_reject_promise: is_reject=%d\n", is_reject);
 
-    if (s->promise_state == JS_PROMISE_FULFILLED) {
+    if (!is_reject) {
         JSRuntime *rt = ctx->rt;
         if (rt->promise_hook) {
             rt->promise_hook(ctx, JS_PROMISE_HOOK_RESOLVE, promise,
                              JS_UNDEFINED, rt->promise_hook_opaque);
         }
+    } else {
+        call_promise_rejection_tracker(ctx, promise, false);
     }
 
-    call_promise_rejection_tracker(ctx, promise, false);
+    if (last != NULL) {
+        JSJobEntry *next = last->next;
 
-    list_for_each_safe(el, el1, &s->promise_reactions[0]) {
-        rd = list_entry(el, JSPromiseReactionData, link);
-        list_del(&rd->link);
-        promise_reaction_enqueue(ctx, rd, is_reject, value);
+        do {
+            e = next;
+            next = e->next;
+            promise_reaction_enqueue(ctx, e, is_reject, value);
+        } while (e != last);
     }
 }
 
-static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
-                                               int argc, JSValueConst *argv)
+static bool js_promise_then_is_plain(JSContext *ctx, JSValueConst v);
+
+/* Runs the job `e` of a promise which was resolved with a thenable. *pkept is set when the entry goes on as the promise's reaction to that. */
+static JSValue js_promise_follow(JSContext *ctx, JSJobEntry *e, bool *pkept)
 {
     JSValueConst promise, thenable, then;
     JSValue args[2], res;
     JSRuntime *rt;
 
-    promise_trace(ctx, "js_promise_resolve_thenable_job\n");
+    promise_trace(ctx, "js_promise_follow\n");
 
-    assert(argc == 3);
-    promise = argv[0];
-    thenable = argv[1];
-    then = argv[2];
+    promise = e->argv[0];
+    thenable = e->argv[1];
+    then = e->argv[2];
     rt = ctx->rt;
+    if (JS_IsCFunction(ctx, then, js_promise_then, 0) && JS_VALUE_GET_OBJ(then)->u.cfunc.realm == ctx && js_promise_then_is_plain(ctx, thenable)) {
+        /* nothing of the program is asked: the promise that then() makes and the resolving functions would be handed to it and dropped */
+        JSValue follow = e->argv[1], func = e->argv[2];
+
+        e->kind = JS_JOB_REACTION;
+        e->argc = JR_COUNT;
+        e->argv[JR_REJECT] = e->argv[JR_HANDLER] = e->argv[JR_VALUE] = JS_UNDEFINED;
+        *pkept = true;
+        promise_reaction_add(ctx, JS_VALUE_GET_OBJ(follow), e);
+        JS_FreeValue(ctx, func);
+        JS_FreeValue(ctx, follow);
+        return JS_UNDEFINED;
+    }
     if (!rt->promise_hook && JS_IsCFunction(ctx, then, js_promise_then, 0) &&
         JS_VALUE_GET_OBJ(then)->u.cfunc.realm == ctx &&
-        JS_GetOpaque(thenable, JS_CLASS_PROMISE) != NULL) {
+        js_promise_of(thenable) != NULL) {
         /* following an intrinsic promise through the intrinsic then(): the derived promise and the resolving functions would only be
            handed to that then() and dropped, so the reaction settles `promise` itself, with the resolution procedure for a fulfilment
            and a rejection for a reason */
@@ -125735,6 +125845,7 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
 static void js_promise_settle(JSContext *ctx, JSValueConst promise, JSValueConst resolution, bool is_reject)
 {
     JSValueConst args[3];
+    JSJobEntry *e;
     JSValue then;
 #ifdef ENABLE_DUMPS // JS_DUMP_PROMISE
     if (check_dump_flag(ctx->rt, JS_DUMP_PROMISE)) {
@@ -125745,11 +125856,22 @@ static void js_promise_settle(JSContext *ctx, JSValueConst promise, JSValueConst
 #endif
     if (is_reject || !JS_IsObject(resolution)) {
         goto done;
-    } else if (js_same_value(ctx, resolution, promise)) {
+    } else if (JS_VALUE_GET_OBJ(resolution) == JS_VALUE_GET_OBJ(promise)) {
         JS_ThrowTypeError(ctx, "promise self resolution");
         goto fail_reject;
     }
-    then = JS_GetProperty(ctx, resolution, JS_ATOM_then);
+    {
+        JSObject *p = JS_VALUE_GET_OBJ(resolution), *proto = p->shape->proto;
+        JSShapeProperty *prs;
+        JSProperty *pr;
+
+        /* an ordinary promise has the `then` of its prototype */
+        if (p->class_id == JS_CLASS_PROMISE && p->shape->prop_count == 0 && proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_PROMISE]) &&
+            (prs = find_own_property(&pr, proto, JS_ATOM_then)) != NULL && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL)
+            then = js_dup(pr->u.value);
+        else
+            then = JS_GetProperty(ctx, resolution, JS_ATOM_then);
+    }
     if (JS_IsException(then)) {
         JSValue error;
     fail_reject:
@@ -125764,53 +125886,59 @@ static void js_promise_settle(JSContext *ctx, JSValueConst promise, JSValueConst
         args[0] = promise;
         args[1] = resolution;
         args[2] = then;
-        if (JS_EnqueueJob(ctx, js_promise_resolve_thenable_job, 3, args) < 0) {
+        e = js_job_new(ctx, JS_JOB_FOLLOW, JR_COUNT, 3, args);
+        if (e == NULL) {
+            JS_ThrowOutOfMemory(ctx);
             JS_FreeValue(ctx, then);
             goto fail_reject;
         }
+        js_job_queue(ctx->rt, e);
         JS_FreeValue(ctx, then);
     }
 }
 
 static void js_promise_finalizer(JSRuntime *rt, JSValueConst val)
 {
-    JSPromiseData *s = JS_GetOpaque(val, JS_CLASS_PROMISE);
-    struct list_head *el, *el1;
+    JSObject *p = JS_VALUE_GET_OBJ(val);
+    JSJobEntry *e, *next, *last;
     int i;
 
-    if (!s)
+    if (p->u.promise.state != JS_PROMISE_PENDING) {
+        JS_FreeValueRT(rt, p->u.promise.u.result);
         return;
-    for(i = 0; i < 2; i++) {
-        list_for_each_safe(el, el1, &s->promise_reactions[i]) {
-            JSPromiseReactionData *rd =
-                list_entry(el, JSPromiseReactionData, link);
-            promise_reaction_data_free(rt, rd);
-        }
     }
-    JS_FreeValueRT(rt, s->promise_result);
-    js_free_rt(rt, s);
+    last = p->u.promise.u.reactions;
+    if (last == NULL)
+        return;
+    next = last->next;
+    do {
+        e = next;
+        next = e->next;
+        for (i = 0; i < JR_COUNT; i++)
+            JS_FreeValueRT(rt, e->argv[i]);
+        js_free_rt(rt, e);
+    } while (e != last);
 }
 
 static void js_promise_mark(JSRuntime *rt, JSValueConst val,
                             JS_MarkFunc *mark_func)
 {
-    JSPromiseData *s = JS_GetOpaque(val, JS_CLASS_PROMISE);
-    struct list_head *el;
+    JSObject *p = JS_VALUE_GET_OBJ(val);
+    JSJobEntry *e, *last;
     int i;
 
-    if (!s)
+    if (p->u.promise.state != JS_PROMISE_PENDING) {
+        JS_MarkValue(rt, p->u.promise.u.result, mark_func);
         return;
-    for(i = 0; i < 2; i++) {
-        list_for_each(el, &s->promise_reactions[i]) {
-            JSPromiseReactionData *rd =
-                list_entry(el, JSPromiseReactionData, link);
-            JS_MarkValue(rt, rd->resolving_funcs[0], mark_func);
-            JS_MarkValue(rt, rd->resolving_funcs[1], mark_func);
-            JS_MarkValue(rt, rd->handler, mark_func);
-            JS_MarkValue(rt, rd->reject_handler, mark_func);
-        }
     }
-    JS_MarkValue(rt, s->promise_result, mark_func);
+    e = last = p->u.promise.u.reactions;
+    if (last == NULL)
+        return;
+    do {
+        e = e->next;
+        for (i = 0; i < JR_COUNT; i++)
+            JS_MarkValue(rt, e->argv[i], mark_func);
+    } while (e != last);
 }
 
 /* Create a new promise object with resolving functions. Returns the promise
@@ -125819,23 +125947,19 @@ static JSValue js_promise_new1(JSContext *ctx, JSValueConst new_target,
                                JSValue *resolving_funcs, bool make_funcs)
 {
     JSValue obj;
-    JSPromiseData *s;
+    JSObject *p;
     JSRuntime *rt;
 
-    obj = js_create_from_ctor(ctx, new_target, JS_CLASS_PROMISE);
+    if (likely(JS_IsUndefined(new_target) && ctx->promise_shape != NULL))
+        obj = JS_NewObjectFromShape(ctx, js_dup_shape(ctx->promise_shape), JS_CLASS_PROMISE, NULL);
+    else
+        obj = js_create_from_ctor(ctx, new_target, JS_CLASS_PROMISE);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
-    s = js_mallocz(ctx, sizeof(*s));
-    if (!s) {
-        JS_FreeValue(ctx, obj);
-        return JS_EXCEPTION;
-    }
-    s->promise_state = JS_PROMISE_PENDING;
-    s->is_handled = false;
-    init_list_head(&s->promise_reactions[0]);
-    init_list_head(&s->promise_reactions[1]);
-    s->promise_result = JS_UNDEFINED;
-    JS_SetOpaqueInternal(obj, s);
+    p = JS_VALUE_GET_OBJ(obj);
+    p->u.promise.state = JS_PROMISE_PENDING;
+    p->u.promise.is_handled = false;
+    p->u.promise.u.reactions = NULL;
     if (make_funcs && js_create_resolving_functions(ctx, resolving_funcs, obj)) {
         JS_FreeValue(ctx, obj);
         return JS_EXCEPTION;
@@ -125963,8 +126087,8 @@ JSValue JS_PromiseThen(JSContext *ctx, JSValueConst promise,
     bool have_promise_hook;
     int i, ret;
 
-    if (!JS_GetOpaque2(ctx, promise, JS_CLASS_PROMISE))
-        return JS_EXCEPTION;
+    if (js_promise_of(promise) == NULL)
+        return JS_ThrowTypeErrorInvalidClass(ctx, JS_CLASS_PROMISE);
 
     /* Match the embedding API: create an intrinsic promise and do not consult
        Promise.prototype.then or Symbol.species. */
@@ -125997,7 +126121,7 @@ static JSValue js_promise_resolve(JSContext *ctx, JSValueConst this_val,
 
     if (!JS_IsObject(this_val))
         return JS_ThrowTypeErrorNotAnObject(ctx);
-    if (!is_reject && JS_GetOpaque(argv[0], JS_CLASS_PROMISE)) {
+    if (!is_reject && js_promise_of(argv[0]) != NULL) {
         JSValue ctor;
         bool is_same;
         JSObject *pp = JS_VALUE_GET_OBJ(argv[0]), *proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_PROMISE]);
@@ -126475,33 +126599,19 @@ static __exception int perform_promise_then(JSContext *ctx,
                                             JSValueConst *resolve_reject,
                                             JSValueConst *cap_resolving_funcs)
 {
-    JSPromiseData *s = JS_GetOpaque(promise, JS_CLASS_PROMISE);
-    JSPromiseReactionData *rd;
-    JSValueConst handler[2];
-    int i;
+    JSValueConst v[JR_COUNT];
+    JSJobEntry *e;
 
-    rd = js_malloc(ctx, sizeof(*rd));
-    if (!rd)
+    v[JR_RESOLVE] = cap_resolving_funcs[0];
+    v[JR_REJECT] = cap_resolving_funcs[1];
+    v[JR_HANDLER] = JS_IsFunction(ctx, resolve_reject[0]) ? resolve_reject[0] : JS_UNDEFINED;
+    v[JR_VALUE] = JS_IsFunction(ctx, resolve_reject[1]) ? resolve_reject[1] : JS_UNDEFINED;
+    e = js_job_new(ctx, JS_JOB_REACTION, JR_COUNT, JR_COUNT, v);
+    if (!e) {
+        JS_ThrowOutOfMemory(ctx);
         return -1;
-    rd->ctx = ctx;
-    rd->job_func = promise_reaction_job;
-    rd->argc = 5;
-    rd->resolving_funcs[0] = js_dup(cap_resolving_funcs[0]);
-    rd->resolving_funcs[1] = js_dup(cap_resolving_funcs[1]);
-    for(i = 0; i < 2; i++)
-        handler[i] = JS_IsFunction(ctx, resolve_reject[i]) ? resolve_reject[i] : JS_UNDEFINED;
-    rd->handler = js_dup(handler[0]);
-    rd->reject_handler = js_dup(handler[1]);
-    rd->is_reject = JS_FALSE;
-    rd->value = JS_UNDEFINED;
-
-    if (s->promise_state == JS_PROMISE_PENDING) {
-        list_add_tail(&rd->link, &s->promise_reactions[0]);
-    } else {
-        call_promise_rejection_tracker(ctx, promise, true);
-        promise_reaction_enqueue(ctx, rd, s->promise_state == JS_PROMISE_REJECTED, s->promise_result);
     }
-    s->is_handled = true;
+    promise_reaction_add(ctx, JS_VALUE_GET_OBJ(promise), e);
     return 0;
 }
 
@@ -126509,11 +126619,11 @@ static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
                                int argc, JSValueConst *argv)
 {
     JSValue ctor;
-    JSPromiseData *s;
 
-    s = JS_GetOpaque2(ctx, this_val, JS_CLASS_PROMISE);
-    if (!s)
-        return JS_EXCEPTION;
+    if (js_promise_then_is_plain(ctx, this_val))
+        return js_promise_then_ctor(ctx, this_val, JS_UNDEFINED, argv);
+    if (js_promise_of(this_val) == NULL)
+        return JS_ThrowTypeErrorInvalidClass(ctx, JS_CLASS_PROMISE);
 
     ctor = JS_SpeciesConstructor(ctx, this_val, JS_UNDEFINED);
     if (JS_IsException(ctor))
@@ -126959,6 +127069,14 @@ int JS_AddIntrinsicPromise(JSContext *ctx)
     if (JS_IsException(obj1))
         return -1;
     ctx->promise_ctor = obj1;
+    {
+        JSObject *proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_PROMISE]);
+        JSShape *sh = find_hashed_shape_proto(rt, proto);
+
+        ctx->promise_shape = sh ? js_dup_shape(sh) : js_new_shape(ctx, proto);
+        if (!ctx->promise_shape)
+            return -1;
+    }
 
     /* AsyncFunction */
     ft.generic_magic = js_function_constructor;
