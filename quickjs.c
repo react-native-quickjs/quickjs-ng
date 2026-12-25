@@ -19907,9 +19907,9 @@ static bool js_array_pack(JSContext *ctx, JSObject *p)
         }
         return false;
     }
-    buf = js_malloc(ctx, (all_int ? sizeof(int32_t) : sizeof(double)) * size);
+    buf = js_malloc_rt(ctx->rt, (all_int ? sizeof(int32_t) : sizeof(double)) * size);
     if (!buf)
-        return false;
+        return false; /* it stays as it is */
     for (i = 0; i < count; i++) {
         if (all_int)
             ((int32_t *)buf)[i] = JS_VALUE_GET_INT(src[i]);
@@ -24611,7 +24611,7 @@ static JSBigInt *js_bigint_normalize1(JSContext *ctx, JSBigInt *a, int l)
         JSBigInt *a1;
         /* realloc to reduce the size */
         a->len = l;
-        a1 = js_realloc(ctx, a, sizeof(JSBigInt) + l * sizeof(js_limb_t));
+        a1 = js_realloc_rt(ctx->rt, a, sizeof(JSBigInt) + l * sizeof(js_limb_t));
         if (a1)
             a = a1;
     }
@@ -101396,7 +101396,7 @@ static void js_set_program(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode
 /* Gives the function its table of source positions; the program is in place. */
 static void js_set_pc2line(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode *b)
 {
-    b->pc2line_buf = js_realloc(ctx, fd->pc2line.buf, fd->pc2line.size);
+    b->pc2line_buf = js_realloc_rt(ctx->rt, fd->pc2line.buf, fd->pc2line.size);
     if (!b->pc2line_buf)
         b->pc2line_buf = fd->pc2line.buf;
     b->pc2line_len = fd->pc2line.size;
@@ -119640,7 +119640,7 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
                                 ctx->rt, js_dbuf_realloc_rt);
     js_free(ctx, buf);
     if (out_len < 0)
-        return JS_EXCEPTION;
+        return JS_ThrowOutOfMemory(ctx);
     val = JS_NewUTF32String(ctx, out_buf, out_len);
     js_free(ctx, out_buf);
     return val;
@@ -121764,7 +121764,7 @@ static JSReReq *js_regexp_req(JSContext *ctx, JSRegExp *re)
     JSString *bc = re->bytecode;
 
     if (unlikely(!ctx->re_req)) {
-        ctx->re_req = js_mallocz(ctx, sizeof(JSReReq) * JS_RE_REQ_SLOTS);
+        ctx->re_req = js_mallocz_rt(ctx->rt, sizeof(JSReReq) * JS_RE_REQ_SLOTS);
         if (!ctx->re_req)
             return NULL;
     }
@@ -125856,7 +125856,7 @@ static JSONKeyFrags *json_key_frags(JSContext *ctx, JSShapeProperty *prs, int ns
             total += ctx->rt->atom_array[prs[i].atom]->len + 3;
     if (total > 60000)
         return NULL;
-    kf = js_malloc(ctx, sizeof(*kf) + total + 16);
+    kf = js_malloc_rt(ctx->rt, sizeof(*kf) + total + 16);
     if (!kf)
         return NULL;
     kf->ref = 1;
@@ -128341,13 +128341,13 @@ static void map_hash_resize(JSContext *ctx, JSMapState *s)
     struct list_head *new_hash_table, *el;
     JSMapRecord *mr;
 
-    /* XXX: no reporting of memory allocation failure */
+    /* without memory the smaller table stays in use */
     if (s->hash_size == 1)
         new_hash_size = 4;
     else
         new_hash_size = s->hash_size * 2;
-    new_hash_table = js_realloc(ctx, s->hash_table,
-                                sizeof(new_hash_table[0]) * new_hash_size);
+    new_hash_table = js_realloc_rt(ctx->rt, s->hash_table,
+                                   sizeof(new_hash_table[0]) * new_hash_size);
     if (!new_hash_table)
         return;
 
