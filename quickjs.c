@@ -20733,6 +20733,10 @@ static int add_fast_array_element(JSContext *ctx, JSObject *p,
         array_len = JS_VALUE_GET_INT(p->prop[0].u.value);
         if (new_len > array_len) {
             if (unlikely(!(get_shape_prop(p->shape)->flags & JS_PROP_WRITABLE))) {
+    /* its first element needs room */
+    if (unlikely(p->is_prototype) && p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]))
+        ctx->std_array_prototype = false;
+
                 JS_FreeValue(ctx, val);
                 return JS_ThrowTypeErrorReadOnly(ctx, flags, JS_ATOM_length);
             }
