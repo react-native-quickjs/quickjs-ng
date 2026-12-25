@@ -3675,6 +3675,9 @@ static void js_free_desc(JSContext *ctx, JSPropertyDescriptor *desc);
 static void async_func_mark(JSRuntime *rt, JSAsyncFunctionState *s,
                             JS_MarkFunc *mark_func);
 static int JS_AddIntrinsicBasicObjects(JSContext *ctx);
+#if QJS_DRC
+static bool js_drc_zct_grow(JSRuntime *rt);
+#endif
 static void js_free_shape(JSRuntime *rt, JSShape *sh);
 static void js_putadd_release(JSRuntime *rt);
 #if QJS_REGVM
@@ -5261,6 +5264,10 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     rt->class_array[JS_CLASS_GENERATOR_FUNCTION].call = js_call_generator_function;
     if (init_shape_hash(rt))
         goto fail;
+#if QJS_DRC
+    if (rt->zct_cap == 0 && !js_drc_zct_grow(rt))
+        goto fail;
+#endif
 
     rt->js_class_id_alloc = JS_CLASS_INIT_COUNT;
 
@@ -13712,18 +13719,30 @@ static void free_zero_refcount(JSRuntime *rt)
 
 
 
+/* Makes room in the table of parked values, false without memory. */
+static __attribute__((noinline)) bool js_drc_zct_grow(JSRuntime *rt)
+{
+    uint32_t ncap = rt->zct_cap ? rt->zct_cap * 2 : 256;
+    /* Not js_realloc_rt(): pushing onto the ZCT must not trigger a GC. */
+    JSValue *nz = rt->mf.js_realloc(rt->malloc_state.opaque, rt->zct,
+                                    sizeof(JSValue) * ncap);
+
+    if (!nz) {
+        rt->zct_limit = 0; /* the next safepoint empties the table */
+        return rt->zct_len < rt->zct_cap;
+    }
+    rt->zct = nz;
+    rt->zct_cap = ncap;
+    return true;
+}
+
+/* The table grows when it is half full: if there is no memory then, the other half is left until a safepoint empties it, and each value parked
+   until then tries again. One that finds no room at all cannot be freed here, a register may still name it: it stays marked as parked, and its
+   memory is lost. */
 static void js_drc_push(JSRuntime *rt, JSValue v)
 {
-    if (rt->zct_len == rt->zct_cap) {
-        uint32_t ncap = rt->zct_cap ? rt->zct_cap * 2 : 256;
-        /* Not js_realloc_rt(): pushing onto the ZCT must not trigger a GC. */
-        JSValue *nz = rt->mf.js_realloc(rt->malloc_state.opaque, rt->zct,
-                                        sizeof(JSValue) * ncap);
-        if (!nz)
-            abort(); /* out of memory while deferring a free */
-        rt->zct = nz;
-        rt->zct_cap = ncap;
-    }
+    if (unlikely(rt->zct_len >= rt->zct_cap / 2) && !js_drc_zct_grow(rt))
+        return;
     rt->zct[rt->zct_len++] = v;
 }
 
