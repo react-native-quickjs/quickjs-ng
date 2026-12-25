@@ -3375,6 +3375,13 @@ static void branch(JB *jb, uint32_t cond, uint32_t tgt)
         return;
     if (in->fn->flags & JFN_AOT)
         never_t = never_f = 0;
+    if (jb->g->in->count == 2 && in->parent == NULL && jb->g->in->osr_pc != JJ_NO_OSR && jb->g->in->osr_pc != 0 && in->fn->cnt != NULL &&
+        in->fn->cnt[pc] > JJ_ONCE) {
+        /* code entered at a loop of a function that ran once: what comes behind the loop runs once too, and is left to the interpreter. The next
+           loop has its own code. What is there may not even exist yet when this loop begins. */
+        never_t |= in->fn->cnt[tgt] <= 1;
+        never_f |= !never_t && in->fn->cnt[next] <= 1;
+    }
     c = jj_at(jb->g, cond);
     if (c->op == J_CONST_BOOL) {
         edge_to(jb, c->aux ? tgt : next, pc);

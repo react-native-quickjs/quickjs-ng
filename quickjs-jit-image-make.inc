@@ -1412,6 +1412,21 @@ static void im_counts(JSImSave *K)
 
         if (jf->cnt == NULL || b->regvm_code == NULL)
             continue;
+        /* what begins behind a branch, or where one goes to, and has no count was never compiled: it hardly ran */
+        for (pc = 0; pc < (uint32_t)b->regvm_len; pc = ins.next) {
+            int32_t tgt, handler;
+            int fall;
+
+            if (jj_decode(&K->J->lay, b->regvm_code, (uint32_t)b->regvm_len, pc, &ins) < 0)
+                break;
+            fall = jj_flow(&ins, &tgt, &handler);
+            if (tgt >= 0 && tgt < b->regvm_len && jf->cnt[tgt] == ~0u)
+                jf->cnt[tgt] = 0;
+            if (handler >= 0 && handler < b->regvm_len && jf->cnt[handler] == ~0u)
+                jf->cnt[handler] = 0;
+            if ((tgt >= 0 || !fall) && jf->cnt[ins.next] == ~0u)
+                jf->cnt[ins.next] = 0;
+        }
         for (pc = 0; pc < (uint32_t)b->regvm_len; pc = ins.next) {
             if (jj_decode(&K->J->lay, b->regvm_code, (uint32_t)b->regvm_len, pc, &ins) < 0)
                 break;
@@ -1487,6 +1502,9 @@ static int im_build_file(JSRuntime *rt)
 
         if ((jf->made == 0 && jf->nloop == 0) || b->jit_no == 0 || b->realm != K->ctx || jf->sup == 4)
             continue;
+        /* a script runs once, and what it declares is not there when it starts: it is entered at its loops */
+        if (jf->nloop != 0 && K->tree[b->jit_no - 1].parent == 0)
+            jf->made = 0;
         if (jf->made != 0 && jit_unframed(b))
             ok = im_make(K, b, 0, 0, NULL);
         if (!ok && jf->made != 0)

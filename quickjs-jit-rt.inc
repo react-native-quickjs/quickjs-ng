@@ -154,8 +154,8 @@ typedef struct JSJitFn {
     uint8_t nselfs;                 /* exits in them for another reason */
     uint32_t ways;                  /* the shapes and functions its instructions met in the run the profile is from */
     uint8_t made, nloop;            /* it was compiled in this run: 1 from its start; loops entered on their own: */
-    uint32_t loop[4];
-    uint16_t *ltypes[4];            /* what the frame held then */
+    uint32_t loop[8];
+    uint16_t *ltypes[8];            /* what the frame held then */
     uint8_t nlate;                  /* times it was watched once more for a loop it had not come to before */
     uint8_t nearly;                 /* code made again because it was early */
     uint8_t watched;                /* its runs were recorded; else `fb`, if there is one, only holds what code it was built into ran into */
@@ -329,6 +329,7 @@ static void im_drop_nobody(JSJit *J);
 static void im_want(JSContext *ctx, JSFunctionBytecode *b);
 static int im_wants(const struct JSJitImage *M, const JSFunctionBytecode *b);
 static int im_try(JSContext *ctx, JSFunctionBytecode *b);
+static void im_here(struct JSJitImage *M, const JSFunctionBytecode *b, uint32_t pc);
 static void im_look_for(struct JSJitImage *M, JSFunctionBytecode *b, int may);
 static void im_give_up(JSJit *J, const JSFunctionBytecode *b);
 static const regvm_handler regvm_image_table[256];
@@ -2377,6 +2378,8 @@ static JSJitCode *js_jit_tick(JSContext *ctx, JSRegRun *f, const uint8_t *ip)
     JSJitCode *co;
     uint32_t pc = (uint32_t)(ip - b->regvm_code), i;
 
+    if (ctx->rt->jit->image != NULL)
+        im_here(ctx->rt->jit->image, b, pc);
     jit_heat(ctx, b, f);
     jf = b->jit;
     if (jf == NULL)
