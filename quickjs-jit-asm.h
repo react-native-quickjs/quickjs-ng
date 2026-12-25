@@ -180,6 +180,7 @@ void ja_call_mem(JAsm *A, int base, int32_t off);
 void ja_jmp_reg(JAsm *A, int r);
 void ja_jmp_mem(JAsm *A, int base, int32_t off);              /* a call in the last place of a routine */
 void ja_ret_link(JAsm *A);                                   /* return from a routine without a frame */
+void ja_call_label(JAsm *A, uint32_t label);
 void ja_call_shared(JAsm *A, uint32_t key);                  /* the displacement is a relocation */
 void ja_prologue(JAsm *A, uint32_t size);                    /* links the frame and makes room */
 void ja_epilogue(JAsm *A);
@@ -212,7 +213,6 @@ void ja_wf2i(JAsm *A, int k, int sat, int s, int d, int a);         /* `a` is no
 void ja_wret(JAsm *A, uint32_t bytes);                      /* leave the frame and return, without `bytes` of arguments */
 void ja_wret_bare(JAsm *A, uint32_t bytes);                 /* the same without a frame */
 #if !JJ_X64
-void ja_call_label(JAsm *A, uint32_t label);
 void ja_cmp_shl(JAsm *A, int a, int b, int shift);
 #endif
 void ja_wlea(JAsm *A, int w, int d, int base, int idx, int scale, int32_t off);     /* base or -1, + idx << scale + off; one of base and off */

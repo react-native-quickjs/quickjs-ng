@@ -38,7 +38,7 @@ static const uint8_t rx_saved[] = { 19, 20, 21, 22, 24, 25, 26, 27 };
 static const uint8_t rx_arg[] = JJ_ARG_REGS;
 
 /* words of the C frame */
-enum { W_SP, W_BP, W_CP, W_RPC, W_A, W_B, W_OLD, W_SAVE };
+enum { W_SP, W_BP, W_CP, W_RPC, W_A, W_B, W_OLD, W_LINK, W_ARG, W_SAVE };
 typedef struct RxRegs { StackElem *sp, *bp; const uint8_t *cptr; uint64_t rpc; } RxRegs;    /* the first four, for helpers */
 
 #define RX_NFIRST 512
@@ -84,6 +84,7 @@ typedef struct RX {
     uint8_t *mapbuf;
     uint32_t no_match, undo, ret, ret_mem, ret_time;
     int32_t word_tab;
+    uint32_t sub_push, sub_save;        /* routines of this function, where it is to be small; or JN_NONE */
     int failed;
 } RX;
 
@@ -559,6 +560,8 @@ static void rx_reload(RX *x)
         x->failed = 1;
 }
 
+static void rx_arg_state(RX *x);
+static void rx_state_back(RX *x);
 static uint32_t rx_cold(RX *x, int kind, uint32_t fail, uint32_t n, int32_t tab)
 {
     RxCold c;
@@ -594,9 +597,72 @@ static void rx_poll(RX *x)
     ja_bind(A_, l + 1);
 }
 
+/* A routine of this function, called with a number in R_T0: a resume point for it, or with `save` the value of that capture noted for undoing.
+   The machine's stack may move meanwhile, and then the C stack must be as it is elsewhere in the function. */
+static void rx_sub(RX *x, uint32_t label, int save)
+{
+    uint32_t slow = ja_label(A_);
+
+    ja_bind(A_, label);
+    ja_op(A_, JA_SUB, 1, R_T1, R_LIM, R_SP);
+    ja_cmpi(A_, 1, R_T1, 24);
+    ja_jcc(A_, JCC_LT, slow);
+    ja_st(A_, JSZ_64, R_T0, R_SP, 0);
+    if (save) {
+        ja_ldx(A_, JSZ_64, R_T1, R_CAP, R_T0);
+        ja_st(A_, JSZ_64, R_T1, R_SP, 8);
+        ja_opi(A_, JA_ADD, 1, R_SP, R_SP, 16);
+    } else {
+        ja_st(A_, JSZ_64, R_CP, R_SP, 8);
+        ja_ld(A_, JSZ_64, R_T1, R_S, (int32_t)offsetof(REExecContext, stack_buf));
+        ja_op(A_, JA_SUB, 1, R_T1, R_BP, R_T1);
+        ja_st(A_, JSZ_64, R_T1, R_SP, 16);
+        ja_opi(A_, JA_ADD, 1, R_SP, R_SP, 24);
+        ja_mov(A_, R_BP, R_SP);
+    }
+    ja_ret_link(A_);
+    ja_bind(A_, slow);
+    if (JJ_X64) {
+        ja_ld(A_, JSZ_64, R_T1, JR_SP, 0);
+        ja_opi(A_, JA_ADD, 1, JR_SP, JR_SP, 8);
+        rx_slot_st(x, W_LINK, R_T1);
+    } else {
+        rx_slot_st(x, W_LINK, 30);
+    }
+    rx_slot_st(x, W_ARG, R_T0);
+    rx_arg_state(x);
+    ja_movi(A_, rx_arg[2], 3);
+    ja_call_helper(A_, JH_RX_GROW);
+    ja_cmpi(A_, 1, JR_RET, 0);
+    ja_jcc(A_, JCC_NE, x->ret_mem);
+    rx_state_back(x);
+    rx_reload(x);
+    rx_slot_ld(x, W_ARG, R_T0);
+    if (JJ_X64) {
+        rx_slot_ld(x, W_LINK, R_T1);
+        ja_opi(A_, JA_SUB, 1, JR_SP, JR_SP, 8);
+        ja_st(A_, JSZ_64, R_T1, JR_SP, 0);
+    } else {
+        rx_slot_ld(x, W_LINK, 30);
+    }
+    ja_jmp(A_, label);
+}
+
+static void rx_call_sub(RX *x, uint32_t *label, uint32_t arg)
+{
+    if (*label == JN_NONE)
+        *label = ja_label(A_);
+    ja_movi(A_, R_T0, arg);
+    ja_call_label(A_, *label);
+}
+
 /* A resume point at `pc` with the current position. */
 static void rx_push(RX *x, int pc, int type)
 {
+    if (x->A.link && type == FR_SPLIT) {
+        rx_call_sub(x, &x->sub_push, (uint32_t)x->lidx[pc]);
+        return;
+    }
     rx_room(x, 3);
     ja_movi(A_, R_T0, (uint64_t)x->lidx[pc]);
     ja_st(A_, JSZ_64, R_T0, R_SP, 0);
@@ -630,6 +696,10 @@ static void rx_push_run(RX *x, int pc)
 /* Note the value of capture `idx` for undoing. */
 static void rx_save_old(RX *x, uint32_t idx)
 {
+    if (x->A.link) {
+        rx_call_sub(x, &x->sub_save, idx);
+        return;
+    }
     rx_room(x, 2);
     ja_movi(A_, R_T0, idx);
     ja_st(A_, JSZ_64, R_T0, R_SP, 0);
@@ -1815,6 +1885,10 @@ static int rx_func(RX *x, JJRxOut *out)
     ja_movi(A_, JR_RET, (uint64_t)(int64_t)LRE_RET_AOT_NOENTRY);
     ja_jmp(A_, x->ret);
     rx_backtrack(x);
+    if (x->sub_push != JN_NONE)
+        rx_sub(x, x->sub_push, 0);
+    if (x->sub_save != JN_NONE)
+        rx_sub(x, x->sub_save, 1);
     rx_colds(x);
     ja_bind(A_, x->ret_mem);
     ja_movi(A_, JR_RET, (uint64_t)(int64_t)LRE_RET_MEMORY_ERROR);
@@ -1874,6 +1948,7 @@ int jj_rx_compile(JJArena *a, const uint8_t *bc, size_t len, int width, int link
     x->w = width;
     x->u = width / 8;
     x->word_tab = -1;
+    x->sub_push = x->sub_save = JN_NONE;
     x->tgt = jj_alloc(a, (size_t)x->len + 16);
     x->skip = jj_alloc(a, (size_t)x->len + 16);
     x->lab = jj_alloc_raw(a, ((size_t)x->len + 1) * sizeof(uint32_t));

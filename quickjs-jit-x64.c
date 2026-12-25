@@ -1329,6 +1329,12 @@ void ja_call_mem(JAsm *A, int base, int32_t off) { rm(A, 0, 0xff, 2, base, off);
 void ja_jmp_mem(JAsm *A, int base, int32_t off) { rm(A, 0, 0xff, 4, base, off); }
 void ja_ret_link(JAsm *A) { b1(A, 0xc3); }
 
+void ja_call_label(JAsm *A, uint32_t label)
+{
+    b1(A, 0xe8);
+    jump_to(A, label);
+}
+
 void ja_call_shared(JAsm *A, uint32_t key)
 {
     JReloc r;
