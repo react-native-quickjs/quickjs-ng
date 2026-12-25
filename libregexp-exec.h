@@ -133,10 +133,6 @@ typedef enum {
 #define BP_TYPE_BITS 3
 #else
 #define BP_TYPE_BITS 2
-/* growth of the backtrack stack (libregexp.c); the caller re-derives its pointers from the offsets it saved */
-int lre_stack_realloc(REExecContext *s, size_t n);
-#define stack_realloc lre_stack_realloc
-
 #endif
 
 typedef union {
