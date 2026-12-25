@@ -15210,6 +15210,7 @@ static void y_collect(JSRuntime *rt)
             } else if (Y_IS(vr) && !js_rc(vr)->mark) {
                 sp = y_stk_push((JSObject *)vr, sp);
             }
+            assert(!Y_REG(vr) || Y_KIND(vr) != 0x20);       /* freed before */
             JS_REF_COUNT(vr)++);
         } else if (p->class_id == JS_CLASS_BOUND_FUNCTION) {
             JSBoundFunction *bf = p->u.bound_function;

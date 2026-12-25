@@ -269,6 +269,8 @@ static void js_jit_stop(JSRuntime *rt)
         im_build_file(rt);
         J->mode = JS_JIT_OFF;
     }
+    if (J->ncells != 0)
+        js_drc_reconcile(rt);           /* function objects in the nursery name cells without counting them; after it they do */
     while (J->ncells != 0)
         free_var_ref(rt, J->cells[--J->ncells]);
     JS_FreeValueRT(rt, J->forin_spare);
