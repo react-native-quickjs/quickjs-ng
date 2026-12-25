@@ -5720,6 +5720,15 @@ static __attribute__((noinline)) void js_frame_note_young(const JSValue *v, cons
         if (JS_VALUE_GET_TAG(*v) == JS_TAG_OBJECT && Y_IS(JS_VALUE_GET_PTR(*v)) && Y_YOUNG(JS_VALUE_GET_PTR(*v)))
             y_note(JS_VALUE_GET_PTR(*v));
 }
+/* A native function's result that may be a nursery cell. The caller receives the cell's creation count as an owned reference, and a native
+   caller can store it, counted, into an old object; a young cell named only by such a reference is a root of the next young collection,
+   so it is noted as one. */
+static inline JSValue js_young_result(JSValue v)
+{
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && Y_YOUNG(JS_VALUE_GET_PTR(v)))
+        y_note(JS_VALUE_GET_PTR(v));
+    return v;
+}
 /* A call into compiled code that has no young-cell forms: the cells the caller's registers name are promoted first. */
 #define Y_FORMLESS_ARGS(this_, argv_, na_) do { \
         if (unlikely(y_formless)) { \
@@ -12391,7 +12400,7 @@ static JSValue js_new_young_match(JSContext *ctx, JSValue *vals, int count, int 
     for (i = 0; i < count; i++)
         JS_FreeValue(ctx, vals[i]);
     JS_FreeValue(ctx, input);
-    return JS_MKPTR(JS_TAG_OBJECT, p);
+    return js_young_result(JS_MKPTR(JS_TAG_OBJECT, p));
 }
 #endif
 
@@ -30480,7 +30489,7 @@ static JSValue js_create_iterator_result(JSContext *ctx,
             JS_VALUE_GET_OBJ(obj)->prop[1].u.value = js_bool(done);
             if (Y_YOUNG(JS_VALUE_GET_OBJ(obj)))
                 JS_FreeValue(ctx, val);
-            return obj;
+            return js_young_result(obj);
         }
 #endif
         {
@@ -128805,12 +128814,7 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
         } else {
 #if QJS_REGVM
             /* the interpreter's array of registers: a nursery cell when the nursery is on, values borrowed from the record */
-            JSValue ent = regvm_array_from_regs(ctx, args, 2);
-            /* The caller receives the cell's creation count as an owned reference, and a native caller can store it, counted, into an old
-               object; a young cell named only by such a reference is a root of the next young collection, so it is noted as one. */
-            if (JS_VALUE_GET_TAG(ent) == JS_TAG_OBJECT && Y_YOUNG(JS_VALUE_GET_PTR(ent)))
-                y_note(JS_VALUE_GET_PTR(ent));
-            return ent;
+            return js_young_result(regvm_array_from_regs(ctx, args, 2));
 #else
             return js_create_array(ctx, 2, args);
 #endif
