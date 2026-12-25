@@ -207,6 +207,9 @@ static void js_regvm_rop_info_init(JSRegRopInfo *ri);
 #define QJS_DRC_STRESS_ALLOC 1
 #endif
 #if QJS_DRC
+#if QJS_REGVM
+static void js_free_retired_programs(JSRuntime *rt);
+#endif
 static void js_drc_reconcile(JSRuntime *rt);
 #ifdef QJS_DRC_STRESS_ALLOC
 /* A reconcile at every QJS_DRC_STRESS_EVERY-th allocation (default every one): the validation mode of the conservative stack roots. */
@@ -829,6 +832,7 @@ struct JSRuntime {
     JSGCObjectHeader **zpark;
     uint32_t zpark_len;
     uint32_t zpark_cap;
+    struct JSRetiredProgram *retired_programs; /* js_retire_program */
     /* The one object whose last counted reference compiled code has just handed to a register (q2_set_reg_p), kept alive with that
        reference instead of being parked: the next such hand-over releases it. An object a loop stores into the next one it makes is
        thus never parked and resurrected. js_drc_reconcile_locked releases it first. */
@@ -5240,6 +5244,7 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     rt->zpark = NULL;
     rt->zpark_len = 0;
     rt->zpark_cap = 0;
+    rt->retired_programs = NULL;
     memset(rt->drc_pend, 0, sizeof(rt->drc_pend));
     rt->drc_pend_i = 0;
 #ifdef QJS_DRC_STRESS
@@ -6415,6 +6420,9 @@ void JS_FreeRuntime(JSRuntime *rt)
     /* No live register frames here: drain anything still parked. The machine stack holds no compiled frame either: a stale word on it must not keep an object. */
     JS_RELAXED_STORE(qjs_y_force, 1);
     js_drc_reconcile(rt);
+#if QJS_REGVM
+    js_free_retired_programs(rt); /* there may have been no memory to reconcile */
+#endif
     ss_free_thread_bufs();
     y_free_thread_bufs();
     if (rt->zct)
@@ -10864,21 +10872,44 @@ void js_aot_poly_free_all(JSRuntime *rt)
 }
 #endif
 
-static void js_free_regvm_pic(JSRuntime *rt, JSFunctionBytecode *b)
+static void js_free_pic_holders(JSRuntime *rt, JSShape **holders, uint32_t count)
 {
     uint32_t i;
-    if (!b->regvm_pic)
+
+    if (!holders)
         return;
+    for (i = 0; i < count; i++)
+        js_free_shape_null(rt, holders[i]);
+    js_free_rt(rt, holders);
+}
+
+/* Frees the caches of a function, but not the array of holder shapes: that one is the caller's. */
+static JSShape **js_take_pic_holders(JSRuntime *rt, JSFunctionBytecode *b, uint32_t *pcount)
+{
+    JSShape **holders = b->regvm_pic_holder;
+    uint32_t i;
+
+    *pcount = 0;
+    if (!b->regvm_pic)
+        return NULL;
     for (i = 0; i < (uint32_t)REGVM_PIC_WAYS * b->regvm_pic_count; i++) {
-        JSShape **pm = &b->regvm_pic_holder[(uint32_t)REGVM_PIC_WAYS * b->regvm_pic_count + i];
-        regvm_pic_entry_reset(rt, &b->regvm_pic[i], &b->regvm_pic_holder[i]);
-        if (*pm) { js_free_shape(rt, *pm); *pm = NULL; }
+        JSShape *none = NULL;
+        regvm_pic_entry_reset(rt, &b->regvm_pic[i], &none);
     }
     js_free_rt(rt, b->regvm_pic);
     b->regvm_pic = NULL;
     b->regvm_light_fast = b->regvm_light && b->regvm_pic_count == 0;
-    js_free_rt(rt, b->regvm_pic_holder);
     b->regvm_pic_holder = NULL;
+    *pcount = 2 * (uint32_t)REGVM_PIC_WAYS * b->regvm_pic_count;
+    return holders;
+}
+
+static void js_free_regvm_pic(JSRuntime *rt, JSFunctionBytecode *b)
+{
+    uint32_t count;
+    JSShape **holders = js_take_pic_holders(rt, b, &count);
+
+    js_free_pic_holders(rt, holders, count);
 }
 
 /* Allocate the register PIC on first fill, as ic_table_ensure does.
@@ -14636,6 +14667,10 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
         JS_RELAXED_STORE(qjs_y_force, 0);
         y_collect(rt);
     }
+#if QJS_REGVM
+    if (rt->retired_programs)
+        js_free_retired_programs(rt);
+#endif
 
     /* A parked object that something took a reference on again must leave the array before anything is freed: freeing a symbol or a
        registry below can drop that reference to zero and free the object on the spot, which would leave the array naming freed memory. */
@@ -101820,6 +101855,17 @@ typedef struct JSBaselineBlock {
     uint8_t code[];   /* the labels of the loop heads (uint16_t), then the program */
 } JSBaselineBlock;
 
+/* What is left of a baseline program that was replaced, in the memory of its JSBaselineBlock. A nursery object counts no reference to its shape:
+   the literal template or the cached add that gave it the shape keeps it, until a young collection has promoted the object or found it dead. */
+typedef struct JSRetiredProgram {
+    struct JSRetiredProgram *next;
+    JSObjLitTemplate *objlit_tab;
+    JSShape **pic_holders;
+    uint32_t objlit_count;
+    uint32_t pic_holder_count;
+} JSRetiredProgram;
+_Static_assert(sizeof(JSRetiredProgram) <= sizeof(JSBaselineBlock), "it is written over the block");
+
 /* A lowered program that the function does not have yet. */
 typedef struct JSLateLowered {
     JSFunctionDef fd;
@@ -102507,6 +102553,38 @@ static void js_late_free_program(JSRuntime *rt, JSFunctionBytecode *b)
     js_free_objlit_tab(rt, b->objlit_tab, b->objlit_count);
 }
 
+static void js_free_retired_programs(JSRuntime *rt)
+{
+    JSRetiredProgram *p;
+
+    while ((p = rt->retired_programs) != NULL) {
+        rt->retired_programs = p->next;
+        js_free_objlit_tab(rt, p->objlit_tab, p->objlit_count);
+        js_free_pic_holders(rt, p->pic_holders, p->pic_holder_count);
+        js_free_rt(rt, p);
+    }
+}
+
+/* Frees the baseline program of a function and `base`, its block; the shapes that nursery objects can have wait for the next young collection. */
+static void js_retire_program(JSRuntime *rt, JSFunctionBytecode *b, JSBaselineBlock *base)
+{
+    JSRetiredProgram r;
+
+    r.objlit_tab = b->objlit_tab;
+    r.objlit_count = b->objlit_count;
+    b->objlit_tab = NULL;
+    b->objlit_count = 0;
+    r.pic_holders = js_take_pic_holders(rt, b, &r.pic_holder_count);
+    js_late_free_program(rt, b);
+    if (!r.objlit_tab && !r.pic_holders) {
+        js_free_rt(rt, base);
+        return;
+    }
+    r.next = rt->retired_programs;
+    memcpy(base, &r, sizeof(r));
+    rt->retired_programs = (JSRetiredProgram *)base;
+}
+
 /* Gives the function the program that js_late_prepare made, in place of the baseline program it may have. No activation may be using that
    one. It cannot fail. */
 static void js_late_commit(JSContext *ctx, JSFunctionBytecode *b, JSLateLowered *r)
@@ -102530,9 +102608,7 @@ static void js_late_commit(JSContext *ctx, JSFunctionBytecode *b, JSLateLowered 
             memcpy(nb->code, fd->loop_labels, fd->loop_count * sizeof(fd->loop_labels[0]));
     }
     if (base) {
-        js_free_regvm_pic(ctx->rt, b);
-        js_late_free_program(ctx->rt, b);
-        js_free(ctx, base);
+        js_retire_program(ctx->rt, b, base);
         b->args_captured = 0;
     }
     b->acc_state = 0; /* regvm_trivial_getter has not seen this program */
@@ -102802,10 +102878,8 @@ static void js_late_free_split(JSRuntime *rt, JSFunctionBytecode *old)
     JS_LATE_ASSERT(JS_REF_COUNT(old) == 1);
     remove_gc_object(&old->header);
     js_free_ic_table(rt, old);
-    js_free_regvm_pic(rt, old);
-    js_late_free_program(rt, old);
     js_free_late_body(rt, base->late);
-    js_free_rt(rt, base);
+    js_retire_program(rt, old, base);
     for (i = 0; i < old->cpool_count; i++)
         JS_FreeValueRT(rt, old->cpool[i]);
     JS_FreeContext(old->realm);
