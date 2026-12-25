@@ -18142,6 +18142,11 @@ static JSValue js_bytecode_eval(JSContext *ctx, const uint8_t *bytecode,
     return result;
 }
 
+static JSValue js_is_constructor(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    return js_bool(JS_IsConstructor(ctx, argv[0]));
+}
+
 static JSValue js_bytecode_autoinit(JSContext *ctx, JSObject *p, JSAtom atom,
                                     void *opaque)
 {
@@ -18161,6 +18166,7 @@ static JSValue js_bytecode_autoinit(JSContext *ctx, JSObject *p, JSAtom atom,
                                      JS_CFUNC_generic_magic, 0),
                 JS_AtomToValue(ctx, JS_ATOM_Symbol_iterator),
                 JS_NewCFunction(ctx, js_call_function, "call", 2),
+                JS_NewCFunction(ctx, js_is_constructor, "isConstructor", 1),
             };
             return js_bytecode_eval(ctx, qjsc_builtin_array_fromasync,
                                     sizeof(qjsc_builtin_array_fromasync),
