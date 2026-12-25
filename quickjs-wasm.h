@@ -101,6 +101,8 @@ typedef struct JWType {
     uint8_t open;                   /* it may have subtypes */
     uint8_t kind;                   /* JWT_FUNCREF, JWT_STRUCT or JWT_ARRAY */
     uint8_t refs;                   /* a struct or an array with references in it */
+    uint8_t simple;                 /* they are all of the kind `any`, for which null is 0 */
+    uint32_t nat, *at;              /* a type of the runtime that is a struct: where the references are */
 } JWType;
 
 typedef struct JWExpr { uint32_t off, end; } JWExpr;        /* a constant expression, in the bytes of the module */
@@ -175,6 +177,7 @@ static inline uint32_t jw_off_pairs(uint32_t min) { return (8 * min + 15) & ~15u
 
 /* An object of wasm: what the engine's collector needs, the type (the run time's JWType), then the fields, or the length of an array and behind
    it the elements. Numbers take the bytes they have, references 8. */
+#define JW_OBJ_COUNT    (-4)        /* the references to it, an int32_t */
 #define JW_OBJ_TYPE     16
 #define JW_OBJ_FIELDS   24
 #define JW_OBJ_LEN      24
@@ -223,7 +226,7 @@ enum {
 
 /* Behind it: JWFunc[nfuncs], uint32_t[ntypes], uint64_t[nglobals][2], JWTabRef[ntables]. Prepared code has all offsets in it: raise
    JW_LAYOUT_VERSION with every change to this or to what is behind it, to the helpers, or to the way calls are made. */
-#define JW_LAYOUT_VERSION 13
+#define JW_LAYOUT_VERSION 14
 typedef struct JWInstance {
     uint64_t mem_size;              /* bytes */
     uint8_t *mem_base;

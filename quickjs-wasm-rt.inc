@@ -28,7 +28,7 @@
 #define JW_AT_ONCE          (48 * 1024)     /* a module with more bytes of code is compiled function by function */
 #define JW_INTERP_CALLS 8               /* a function without loops is compiled for its next call after so many */
 #define JW_WAITING          ((size_t)64 << 20)  /* bytes the thread puts aside before it stops */
-#define JW_KEEP_MIN         4096
+#define JW_KEEP_MIN         16384
 #define JW_MAX_SIGS         (1u << 21)      /* a reference to a type has so many bits for its number */
 #define JW_NO_CODE          0xffffffffu     /* instead of the offset of a function's code: it is interpreted */
 #define JW_NARG_G           (JJ_X64 ? 6 : 8)    /* registers for arguments that are no floating-point numbers */
@@ -740,13 +740,15 @@ static void jw_end(JSRuntime *rt)
     }
 }
 
-/* The words on the stack, and in the frames of interpreted functions, that can be references. `used` has 1 for each that was asked for. */
+/* The words on the stack, and in the frames of interpreted functions, that can be references. `used`, which is small enough for the first cache, has 1
+   for each place that is taken, and 2 when it was asked for. */
 typedef struct JWWords { uint64_t *v; uint8_t *used; uint32_t size, n; } JWWords;
 
+static inline uint32_t jw_word_at(const JWWords *w, uint64_t v) { return (uint32_t)(v * 0x9e3779b97f4a7c15ull >> 32) & (w->size - 1); }
 /* Where `v` is, or the free place for it. */
 static uint32_t jw_word(const JWWords *w, uint64_t v)
 {
-    uint32_t h = (uint32_t)(v * 0x9e3779b97f4a7c15ull >> 32) & (w->size - 1);
+    uint32_t h = jw_word_at(w, v);
 
     while (w->v[h] != 0 && w->v[h] != v)
         h = (h + 1) & (w->size - 1);
@@ -790,6 +792,7 @@ static __attribute__((noinline)) SS_NO_ASAN int jw_seen(JSRuntime *rt, JWWords *
             h = jw_word(w, v);
             w->n += w->v[h] == 0;
             w->v[h] = v;
+            w->used[h] = 1;
         }
         if (pass == 0) {
             while (size < n * 2)
@@ -819,8 +822,22 @@ static void jw_sweep(JSRuntime *rt)
     }
     for (i = 0; i < st->nkeep; i++) {
         JSValue v = st->keep[i];
-        uint32_t h = jw_word(&w, (uint64_t)v);
+        uint32_t h;
 
+#if QJS_WASM_GC
+        if (i + 8 < st->nkeep)
+            __builtin_prefetch((const char *)JS_VALUE_GET_PTR(st->keep[i + 8]) + JW_OBJ_COUNT, 1);
+        if (!w.used[jw_word_at(&w, (uint64_t)v)] && JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT) {
+            void *p = JS_VALUE_GET_PTR(v);
+
+            if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_WASM) {
+                if (--JS_REF_COUNT(p) == 0)
+                    js_wasm_obj_zero(rt, p);
+                continue;
+            }
+        }
+#endif
+        h = jw_word(&w, (uint64_t)v);
         if (w.v[h] == 0 && JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT) {
             void *p = JS_VALUE_GET_PTR(v);
 
@@ -841,10 +858,10 @@ static void jw_sweep(JSRuntime *rt)
             }
         }
         /* of several references to the same value one is enough */
-        if (w.v[h] == 0 || w.used[h]) {
+        if (w.v[h] == 0 || w.used[h] == 2) {
             JS_FreeValueRT(rt, v);
         } else {
-            w.used[h] = 1;
+            w.used[h] = 2;
             st->keep[left++] = v;
         }
     }
@@ -2507,7 +2524,7 @@ static int jw_sigs(JSRuntime *rt, JWModule *m)
         for (i = 0; i < n; i++) {
             const JWType *t = &m->types[g + i];
             uint32_t up = t->depth < JW_SUPERS ? JW_SUPERS : t->depth + 1;
-            JWType *u = malloc(sizeof(*u) + (up + 2 * (t->np + t->nr) + 1) * sizeof(*u->v));
+            JWType *u = malloc(sizeof(*u) + (up + 3 * (t->np + t->nr) + 1) * sizeof(*u->v));
 
             if (u == NULL)
                 break;
@@ -2525,8 +2542,17 @@ static int jw_sigs(JSRuntime *rt, JWModule *m)
                 for (k = t->depth; k-- > 0; s = m->types[s - 1].super)
                     sup[k] = m->sigs[s - 1];
             }
-            for (k = 0; k < t->np + t->nr; k++)
+            u->at = u->off + t->np + 1;
+            u->nat = 0;
+            u->simple = 1;
+            for (k = 0; k < t->np + t->nr; k++) {
                 u->v[k] = jw_rtype(m, t->v[k]);
+                if (jw_is_ref(u->v[k])) {
+                    u->simple &= jw_top(u->v[k]) == JWT_ANYREF;
+                    if (t->kind == JWT_STRUCT)
+                        u->at[u->nat++] = t->off[k];
+                }
+            }
             st->sigs[st->nsigs + i] = u;
         }
         first = i < n || st->nsigs + n > JW_MAX_SIGS ? -1 : jw_group(&st->groups, m, g, m->sigs, st->nsigs);

@@ -479,6 +479,7 @@ enum {
     X(WTRAPIF, R_NONE, 0, E_KEEP, 0) /* trap `aux` when the comparison holds; type: JCC_*, 16 for 64 bits */ \
     X(WISA, R_I32, 0, 0, OF_PURE) /* 1 if reference in[0] is of a type: aux: JW_ISA_*, type: the depth of the type, in[1] is its number, or its kind */ \
     X(WCAST, R_NONE, 0, E_KEEP, 0) /* the same: trap if not */ \
+    X(WINIT, R_NONE, 0, E_ANY | E_KEEP, 0) /* reference in[1] into the new object in[0], where null is; aux: offset; type: JW_ISA_* of in[1] */ \
     X(WDIVO, R_NONE, 0, E_KEEP, 0) /* trap when the signed division does not fit; type 1: 64 bits */ \
     X(WCHKF, R_NONE, 0, E_KEEP, 0) /* trap unless the value fits an integer; aux 1: unsigned, 2: 64 bits */ \
     X(WTRAP, R_NONE, 0, E_KEEP, OF_TERM) \

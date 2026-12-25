@@ -1,7 +1,7 @@
 /*
  * WebAssembly: structs, arrays and small integers as references, checked and compiled. Part of quickjs-wasm-build.c.
  *
- * Numbers in objects are read and written in place, references are written by a helper, which counts them. The address of a field is made only by the
+ * Numbers in objects are read and written in place, references are written by a helper, which counts them, but for the first ones of a new object. The address of a field is made only by the
  * instruction that uses it: what keeps an object is that its own address is in a register or on the stack.
  */
 
@@ -76,16 +76,32 @@ static void need_mutable(W *w, JWVal t)
         bad(w, "a field that never changes is written");
 }
 
+/* The first write of a field: there is nothing to give up. `have`: the type `v` is known to be of */
+static void init_field(W *w, JWVal t, uint32_t obj, uint32_t off, uint32_t v, JWVal have)
+{
+    int kind = (int)jw_kind(have), how = have & JWR_NONNULL ? JW_ISA_NONNULL : 0;
+
+    if (have >> JWR_SHIFT != 0 || kind == JWT_STRUCT || kind == JWT_ARRAY)
+        how |= JW_ISA_OBJECT;
+    if (!LIVE(w) || jw_top(t) != JWT_ANYREF || !(how & JW_ISA_OBJECT || kind == JWT_EQREF || kind == JWT_I31REF)) {
+        set_field(w, t, obj, off, JN_NONE, v);
+        return;
+    }
+    w->barrier++;
+    emit(w, J_WINIT, R_NONE, obj, v, JN_NONE, off, how);
+}
+
 /* `n` values become the fields of a struct, or the elements of an array: all of type t->v[0] then. */
 static void new_with(W *w, uint32_t type, const JWType *t, uint32_t n)
 {
     int arr = t->kind == JWT_ARRAY;
     uint32_t *v = mem(w, (n + 1) * sizeof(*v)), i, o;
+    JWVal *have = mem(w, (n + 1) * sizeof(*have));
 
     if (stopped(w))
         return;
     for (i = n; i-- > 0;)
-        v[i] = pop(w, jw_field_type(t->v[arr ? 0 : i]));
+        v[i] = take(w, jw_field_type(t->v[arr ? 0 : i]), &have[i]);
     if (stopped(w))
         return;
     o = new_object(w, type, c32(w, arr ? n : 0));
@@ -97,7 +113,7 @@ static void new_with(W *w, uint32_t type, const JWType *t, uint32_t n)
         /* a new object is all zeros, which null is too but for one kind of reference */
         if (LIVE(w) && jw_top(f) != JWT_EXTERNREF && !jw_is_fp((int)jw_kind(f)) && ((is64(w, v[i], &c) && c == 0) || (is32(w, v[i], &c4) && c4 == 0)))
             continue;
-        set_field(w, f, o, arr ? JW_OBJ_ELEMS + i * jw_size_of(f) : t->off[i], JN_NONE, v[i]);
+        init_field(w, f, o, arr ? JW_OBJ_ELEMS + i * jw_size_of(f) : t->off[i], v[i], have[i]);
     }
     put(w, jw_ref_to(w->m, type), o);
 }
