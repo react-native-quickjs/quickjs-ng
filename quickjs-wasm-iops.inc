@@ -5,6 +5,8 @@
  * pc[0] is the instruction, its operands are in the cells behind it. A letter in a name says where an operand is: S in a slot of the frame, R in the
  * register for its class, I in the instruction. D at the end: the result goes to a slot as well as to its register. Whoever changes the order inside
  * a family has to change the translator too, which counts in it.
+ *
+ * SAME(N, M): a member of a family that programs hardly ever need. M is used for it, which stores its result or reads its operand from a slot.
  */
 
 /* the classes: w and u are integers of 32 and 64 bits, f and d floating-point numbers */
@@ -41,15 +43,20 @@
     BIN2(N##_SS, F, SL(F, a), SL(F, b), P, e, 2, c) BIN2(N##_RS, F, ACC_##F, SL(F, b), P, e, 2, c) BIN2(N##_SR, F, SL(F, a), ACC_##F, P, e, 2, c) \
     BIN2(N##_SI, F, SL(F, a), IM_##F, P, e, LEN_##F, b) BIN2(N##_RI, F, ACC_##F, IM_##F, P, e, LEN_##F, b)
 #define BIN(N, F, e) BINP(N, F, , e)
+/* always with a store */
+#define BINR1(N, F, X, Y, P, e, L, C) SAME(N, N##D) OP(N##D, T_##F x = X; T_##F y = Y; P SET_##F(e); PUT_##F(C); GO(L))
+#define BINR(N, F, P, e) \
+    BINR1(N##_SS, F, SL(F, a), SL(F, b), P, e, 2, c) BINR1(N##_RS, F, ACC_##F, SL(F, b), P, e, 2, c) BINR1(N##_SR, F, SL(F, a), ACC_##F, P, e, 2, c) \
+    BINR1(N##_SI, F, SL(F, a), IM_##F, P, e, LEN_##F, b) BINR1(N##_RI, F, ACC_##F, IM_##F, P, e, LEN_##F, b)
 #define ZERO_T(k) if (unlikely(y == 0)) TRAP(k);
 #define INTS(N, F, S, W) \
     BIN(N##_ADD, F, x + y) \
     BIN(N##_SUB, F, x - y) \
     BIN(N##_MUL, F, x * y) \
-    BINP(N##_DIVS, F, ZERO_T(JWTR_DIV_ZERO) if (unlikely(y == (T_##F)-1 && x == (T_##F)1 << (W - 1))) TRAP(JWTR_DIV_OVER);, (S)x / (S)y) \
-    BINP(N##_DIVU, F, ZERO_T(JWTR_DIV_ZERO), x / y) \
-    BINP(N##_REMS, F, ZERO_T(JWTR_REM_ZERO), y == (T_##F)-1 ? 0 : (T_##F)((S)x % (S)y)) \
-    BINP(N##_REMU, F, ZERO_T(JWTR_REM_ZERO), x % y) \
+    BINR(N##_DIVS, F, ZERO_T(JWTR_DIV_ZERO) if (unlikely(y == (T_##F)-1 && x == (T_##F)1 << (W - 1))) TRAP(JWTR_DIV_OVER);, (S)x / (S)y) \
+    BINR(N##_DIVU, F, ZERO_T(JWTR_DIV_ZERO), x / y) \
+    BINR(N##_REMS, F, ZERO_T(JWTR_REM_ZERO), y == (T_##F)-1 ? 0 : (T_##F)((S)x % (S)y)) \
+    BINR(N##_REMU, F, ZERO_T(JWTR_REM_ZERO), x % y) \
     BIN(N##_AND, F, x & y) \
     BIN(N##_OR, F, x | y) \
     BIN(N##_XOR, F, x ^ y) \
@@ -57,7 +64,7 @@
     BIN(N##_SHRS, F, (S)x >> (y & (W - 1))) \
     BIN(N##_SHRU, F, x >> (y & (W - 1))) \
     BIN(N##_ROTL, F, x << (y & (W - 1)) | x >> (-y & (W - 1))) \
-    BIN(N##_ROTR, F, x >> (y & (W - 1)) | x << (-y & (W - 1)))
+    BINR(N##_ROTR, F, , x >> (y & (W - 1)) | x << (-y & (W - 1)))
 INTS(W, w, int32_t, 32)
 /* two at once: b, or the register, with the number d, then with a; to c */
 #define TWO1(N, X, e1, e2) \
@@ -75,8 +82,8 @@ INTS(U, u, int64_t, 64)
     BIN(N##_SUB, F, x - y) \
     BIN(N##_MUL, F, x * y) \
     BIN(N##_DIV, F, x / y) \
-    BIN(N##_MIN, F, jw_minmax(x, y, 0)) \
-    BIN(N##_MAX, F, jw_minmax(x, y, 1))
+    BINR(N##_MIN, F, , jw_minmax(x, y, 0)) \
+    BINR(N##_MAX, F, , jw_minmax(x, y, 1))
 FLOATS(F, f)
 FLOATS(D, d)
 #define CPYS(N, F, I, SIGN) OP(N, uint64_t x = (SL(I, a) & ~(SIGN)) | (SL(I, b) & (SIGN)); SL(u, c) = x; F = SL(F, c); GO(2))
@@ -87,24 +94,27 @@ CPYS(D_COPYSIGN, d, u, (uint64_t)1 << 63)
 #define UN2(N, F, G, X, P, e) OP(N, T_##F x = X; P SET_##G(e); GO(2)) OP(N##D, T_##F x = X; P SET_##G(e); PUT_##G(c); GO(2))
 #define UNP(N, F, G, P, e) UN2(N##_S, F, G, SL(F, a), P, e) UN2(N##_R, F, G, ACC_##F, P, e)
 #define UN(N, F, G, e) UNP(N, F, G, , e)
+/* always from a slot and with a store */
+#define UNRP(N, F, G, P, e) SAME(N##_S, N##_SD) OP(N##_SD, T_##F x = SL(F, a); P SET_##G(e); PUT_##G(c); GO(2)) SAME(N##_R, N##_SD) SAME(N##_RD, N##_SD)
+#define UNR(N, F, G, e) UNRP(N, F, G, , e)
 UN(W_CLZ, w, w, x == 0 ? 32 : __builtin_clz(x))
-UN(W_CTZ, w, w, x == 0 ? 32 : __builtin_ctz(x))
-UN(W_POP, w, w, __builtin_popcount(x))
-UN(U_CLZ, u, u, x == 0 ? 64 : __builtin_clzll(x))
-UN(U_CTZ, u, u, x == 0 ? 64 : __builtin_ctzll(x))
-UN(U_POP, u, u, __builtin_popcountll(x))
+UNR(W_CTZ, w, w, x == 0 ? 32 : __builtin_ctz(x))
+UNR(W_POP, w, w, __builtin_popcount(x))
+UNR(U_CLZ, u, u, x == 0 ? 64 : __builtin_clzll(x))
+UNR(U_CTZ, u, u, x == 0 ? 64 : __builtin_ctzll(x))
+UNR(U_POP, u, u, __builtin_popcountll(x))
 UN(W_SX8, w, w, (int32_t)(int8_t)x)
 UN(W_SX16, w, w, (int32_t)(int16_t)x)
-UN(U_SX8, u, u, (int64_t)(int8_t)x)
-UN(U_SX16, u, u, (int64_t)(int16_t)x)
+UNR(U_SX8, u, u, (int64_t)(int8_t)x)
+UNR(U_SX16, u, u, (int64_t)(int16_t)x)
 UN(U_SX32, w, u, (int64_t)(int32_t)x)
 /* no reference to a function has the bits of the engine's null, and no other value is 0 */
-UN(ISNULL, u, w, x == 0 || x == (uint64_t)JS_NULL)
+UNR(ISNULL, u, w, x == 0 || x == (uint64_t)JS_NULL)
 #define ROUND(N, F) \
-    UN(N##_CEIL, F, F, jw_ceil((double)x)) \
-    UN(N##_FLOOR, F, F, jw_floor((double)x)) \
-    UN(N##_TRUNC, F, F, jw_ftrunc((double)x)) \
-    UN(N##_NEAR, F, F, jw_near((double)x))
+    UNR(N##_CEIL, F, F, jw_ceil((double)x)) \
+    UNR(N##_FLOOR, F, F, jw_floor((double)x)) \
+    UNR(N##_TRUNC, F, F, jw_ftrunc((double)x)) \
+    UNR(N##_NEAR, F, F, jw_near((double)x))
 UN(F_ABS, f, f, jw_f32(jw_w32(x) & 0x7fffffffu))
 UN(F_NEG, f, f, jw_f32(jw_w32(x) ^ 0x80000000u))
 ROUND(F, f)
@@ -114,30 +124,30 @@ UN(D_NEG, d, d, jw_f64(jw_w64(x) ^ (uint64_t)1 << 63))
 ROUND(D, d)
 UN(D_SQRT, d, d, jw_sqrt(x))
 /* to integers; both ends are outside, and a NaN is as well */
-#define F2I(N, F, G, lo, hi, e) UNP(N, F, G, if (unlikely(!(x > (lo) && x < (hi)))) TRAP(JWTR_FLOAT);, e)
+#define F2I(N, F, G, lo, hi, e) UNRP(N, F, G, if (unlikely(!(x > (lo) && x < (hi)))) TRAP(JWTR_FLOAT);, e)
 #define F2IS(N, F) \
     F2I(N##_TO_I32, F, w, -2147483649.0, 2147483648.0, (int32_t)x) \
     F2I(N##_TO_U32, F, w, -1.0, 4294967296.0, (uint32_t)(int64_t)x)
 F2IS(F, f)
 F2IS(D, d)
 #define F2IL(N, F) \
-    UNP(N##_TO_I64, F, u, if (unlikely(!(x >= -(T_##F)9223372036854775808.0 && x < (T_##F)9223372036854775808.0))) TRAP(JWTR_FLOAT);, (int64_t)x) \
+    UNRP(N##_TO_I64, F, u, if (unlikely(!(x >= -(T_##F)9223372036854775808.0 && x < (T_##F)9223372036854775808.0))) TRAP(JWTR_FLOAT);, (int64_t)x) \
     F2I(N##_TO_U64, F, u, -1.0, 18446744073709551616.0, x < 0 ? 0 : (uint64_t)x)
 F2IL(F, f)
 F2IL(D, d)
 /* the same with the nearest number instead of a trap */
 #define SAT8(N, F) \
-    UN(N##_SAT_I32, F, w, jw_sat((double)x, 0)) \
-    UN(N##_SAT_U32, F, w, jw_sat((double)x, 1)) \
-    UN(N##_SAT_I64, F, u, jw_sat((double)x, 2)) \
-    UN(N##_SAT_U64, F, u, jw_sat((double)x, 3))
+    UNR(N##_SAT_I32, F, w, jw_sat((double)x, 0)) \
+    UNR(N##_SAT_U32, F, w, jw_sat((double)x, 1)) \
+    UNR(N##_SAT_I64, F, u, jw_sat((double)x, 2)) \
+    UNR(N##_SAT_U64, F, u, jw_sat((double)x, 3))
 SAT8(F, f)
 SAT8(D, d)
 #define I2F(N, G) \
     UN(N##_OF_I32, w, G, (int32_t)x) \
-    UN(N##_OF_U32, w, G, x) \
+    UNR(N##_OF_U32, w, G, x) \
     UN(N##_OF_I64, u, G, (int64_t)x) \
-    UN(N##_OF_U64, u, G, x)
+    UNR(N##_OF_U64, u, G, x)
 I2F(F, f)
 I2F(D, d)
 UN(DEMOTE, d, f, x)
@@ -439,8 +449,8 @@ COLD(TRAPPED, jw_trap(in, (uint32_t)r))
 #define PUTV(i)         memcpy(&fp[pc[1].i], &v, 16)
 #define VB1(N, n, X, Y) OP(N, SETV(jw_vop(n, X, Y, 0)); GO(2)) OP(N##D, SETV(jw_vop(n, X, Y, 0)); PUTV(c); GO(2))
 #define VHOT(n)         VB1(VH##n##_SS, n, SLV(a), SLV(b)) VB1(VH##n##_VS, n, ACCV, SLV(b)) VB1(VH##n##_SV, n, SLV(a), ACCV)
-#define VCOLD(n)        OP(VB##n##_SS, SETV(jw_vop(n, SLV(a), SLV(b), 0)); PUTV(c); GO(2)) OP(VB##n##_VS, SETV(jw_vop(n, ACCV, SLV(b), 0)); PUTV(c); GO(2))
-#define VUN(n)          OP(VU##n##_S, JWQ x = SLV(a); SETV(jw_vop(n, x, x, 0)); PUTV(c); GO(2)) OP(VU##n##_V, JWQ x = ACCV; SETV(jw_vop(n, x, x, 0)); PUTV(c); GO(2))
+#define VCOLD(n)        OP(VB##n, SETV(jw_vop(n, SLV(a), SLV(b), 0)); PUTV(c); GO(2))
+#define VUN(n)          OP(VU##n, JWQ x = SLV(a); SETV(jw_vop(n, x, x, 0)); PUTV(c); GO(2))
 /* the distance is the slot b or the number b */
 #define VSHIFT(n) \
     OP(VS##n##_S, JWQ x = SLV(a); SETV(jw_vop(n, x, x, SL(w, b))); PUTV(c); GO(2)) \
@@ -489,24 +499,27 @@ OP(VSPLATF_S, float y = SL(f, a); JWQ x; x.f = (JWVf32){ y, y, y, y }; SETV(x); 
 OP(VSPLATF_R, JWQ x; x.f = (JWVf32){ f, f, f, f }; SETV(x); PUTV(c); GO(2))
 OP(VSPLATD_S, double y = SL(d, a); JWQ x; x.d = (JWVf64){ y, y }; SETV(x); PUTV(c); GO(2))
 OP(VSPLATD_R, JWQ x; x.d = (JWVf64){ d, d }; SETV(x); PUTV(c); GO(2))
-/* memory; the first ones have the numbers of the format */
+/* memory; the ones that always store have the numbers of the format */
 #define VLD2(N, n, X, L, e) \
     OP(N, JWQ x = { { 0 } }; ADDR(X, n); memcpy(&x, mem + at, n); SETV(e); GO(L)) \
     OP(N##D, JWQ x = { { 0 } }; ADDR(X, n); memcpy(&x, mem + at, n); SETV(e); PUTV(b); GO(L))
 #define VLD(N, n, e) VLD2(N##_S, n, SL(w, a), 2, e) VLD2(N##_R, n, ACC_w, 2, e) VLD2(N##_I, n, SUM_I, 3, e) VLD2(N##_X, n, SUM_X, 3, e)
 VLD(VLD0, 16, x)
-VLD(VLD1, 8, jw_vop(135, x, x, 0))
-VLD(VLD2, 8, jw_vop(137, x, x, 0))
-VLD(VLD3, 8, jw_vop(167, x, x, 0))
-VLD(VLD4, 8, jw_vop(169, x, x, 0))
-VLD(VLD5, 8, jw_vop(199, x, x, 0))
-VLD(VLD6, 8, jw_vop(201, x, x, 0))
-VLD(VLD7, 1, jw_vfill(x, 1))
-VLD(VLD8, 2, jw_vfill(x, 2))
-VLD(VLD9, 4, jw_vfill(x, 4))
-VLD(VLD10, 8, jw_vfill(x, 8))
-VLD(VLD11, 4, x)
-VLD(VLD12, 8, x)
+#define VLD1(N, n, e) \
+    OP(N##_S, JWQ x = { { 0 } }; ADDR(SL(w, a), n); memcpy(&x, mem + at, n); SETV(e); PUTV(b); GO(2)) \
+    OP(N##_I, JWQ x = { { 0 } }; ADDR(SUM_I, n); memcpy(&x, mem + at, n); SETV(e); PUTV(b); GO(3))
+VLD1(VLD1, 8, jw_vop(135, x, x, 0))
+VLD1(VLD2, 8, jw_vop(137, x, x, 0))
+VLD1(VLD3, 8, jw_vop(167, x, x, 0))
+VLD1(VLD4, 8, jw_vop(169, x, x, 0))
+VLD1(VLD5, 8, jw_vop(199, x, x, 0))
+VLD1(VLD6, 8, jw_vop(201, x, x, 0))
+VLD1(VLD7, 1, jw_vfill(x, 1))
+VLD1(VLD8, 2, jw_vfill(x, 2))
+VLD1(VLD9, 4, jw_vfill(x, 4))
+VLD1(VLD10, 8, jw_vfill(x, 8))
+VLD1(VLD11, 4, x)
+VLD1(VLD12, 8, x)
 #define VST1(N, X, V) OP(N, JWQ x = V; ADDR(X, 16); memcpy(mem + at, &x, 16); GO(2))
 VST1(VST_SS, SL(w, a), SLV(b))
 VST1(VST_RS, ACC_w, SLV(b))
@@ -536,6 +549,8 @@ VLANE(8, q)
 #undef BIN1
 #undef BIN2
 #undef BINP
+#undef BINR
+#undef BINR1
 #undef CMPF
 #undef CMPI
 #undef CMPJ
@@ -578,11 +593,14 @@ VLANE(8, q)
 #undef UN
 #undef UN2
 #undef UNP
+#undef UNR
+#undef UNRP
 #undef VB1
 #undef VCOLD
 #undef VHOT
 #undef VLANE
 #undef VLD
+#undef VLD1
 #undef VLD2
 #undef VSHIFT
 #undef VSPLATS

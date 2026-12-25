@@ -293,9 +293,11 @@ static __attribute__((noinline)) void jw_other(JWInstance *in, JWSlot *a, uint32
 enum {
 #define OP(N, ...) JI_##N,
 #define COLD OP
+#define SAME(N, M) JI_##N,
 #include "quickjs-wasm-iops.inc"
 #undef OP
 #undef COLD
+#undef SAME
     JI_COUNT
 };
 
@@ -335,6 +337,7 @@ static const JWCell jw_back[2], jw_exit[2];
 /* COLD: what others jump to, and what is no part of them */
 #define OP(N, ...) JW_HANDLER void jw_i_##N(JW_PARAMS);
 #define COLD(N, ...) JW_HANDLER __attribute__((noinline)) void jw_i_##N(JW_PARAMS);
+#define SAME(N, M)
 #include "quickjs-wasm-iops.inc"
 #undef OP
 #undef COLD
@@ -345,21 +348,55 @@ static const JWCell jw_back[2], jw_exit[2];
 #include "quickjs-wasm-iops.inc"
 #undef OP
 #undef COLD
-static const JWCell jw_ops[JI_COUNT] = {
-#define OP(N, ...) [JI_##N] = { .h = jw_i_##N },
+#undef SAME
+#if defined(__ELF__) || defined(__APPLE__)
+/* Where each instruction is, counted from the table: half the size of addresses, and nothing for the loader to do. C has no such constant. */
+extern const int32_t jw_ops[] __asm__("jw_wasm_ops") __attribute__((visibility("hidden")));
+static __attribute__((used, noinline)) void jw_ops_table(void)
+{
+#ifdef __APPLE__
+    __asm__ volatile(".section __TEXT,__const\n.p2align 2\n.globl jw_wasm_ops\n.private_extern jw_wasm_ops\njw_wasm_ops:\n.text");
+#define OP(N, ...) __asm__ volatile(".section __TEXT,__const\n.long %c0 - jw_wasm_ops\n.text" :: "i"(jw_i_##N));
+#else
+    __asm__ volatile(".pushsection .rodata.jw_wasm_ops,\"a\"\n.p2align 2\n.globl jw_wasm_ops\n.hidden jw_wasm_ops\njw_wasm_ops:\n.popsection");
+#define OP(N, ...) __asm__ volatile(".pushsection .rodata.jw_wasm_ops,\"a\"\n.long %c0 - jw_wasm_ops\n.popsection" :: "i"(jw_i_##N));
+#endif
 #define COLD OP
+#define SAME(N, M) OP(M, )
 #include "quickjs-wasm-iops.inc"
 #undef OP
 #undef COLD
+#undef SAME
+}
+#define JW_OPC(n)       ((JWCell){ .u = (uint64_t)((uintptr_t)jw_ops + (uintptr_t)(intptr_t)jw_ops[n]) })
+#else
+static const JWCell jw_ops[JI_COUNT] = {
+#define OP(N, ...) [JI_##N] = { .h = jw_i_##N },
+#define COLD OP
+#define SAME(N, M) [JI_##N] = { .h = jw_i_##M },
+#include "quickjs-wasm-iops.inc"
+#undef OP
+#undef COLD
+#undef SAME
 };
-#define JW_OP(N)        { .h = jw_i_##N }
 #define JW_OPC(n)       jw_ops[n]
+#endif
+#define JW_OP(N)        { .h = jw_i_##N }
 static inline void jw_machine(JW_PARAMS) { pc->h(JW_ARGS_ON); }
 #else
 #define GO(n)           do { pc += (n); goto next; } while (0)
 #define TAIL(N)         goto L_##N
 #define JW_OP(N)        { .u = JI_##N }
-#define JW_OPC(n)       ((JWCell){ .u = (n) })
+static const uint16_t jw_ops[JI_COUNT] = {
+#define OP(N, ...) JI_##N,
+#define COLD OP
+#define SAME(N, M) JI_##M,
+#include "quickjs-wasm-iops.inc"
+#undef OP
+#undef COLD
+#undef SAME
+};
+#define JW_OPC(n)       ((JWCell){ .u = jw_ops[n] })
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-label"
 /* looking for uses of variables without a value takes minutes in a function with so many of them */
@@ -374,9 +411,11 @@ next:
     switch (pc->u) {
 #define OP(N, ...) case JI_##N: L_##N: { __VA_ARGS__; }
 #define COLD OP
+#define SAME(N, M)
 #include "quickjs-wasm-iops.inc"
 #undef OP
 #undef COLD
+#undef SAME
     default: __builtin_unreachable();
     }
 }
