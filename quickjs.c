@@ -101901,8 +101901,9 @@ typedef struct JSBaselineBlock {
     uint32_t active;  /* their number */
     uint32_t loop_count;
     uint32_t loop_limit; /* the loop heads that one of them passes before it leaves the program */
-    bool started;     /* a call has run it: the next one replaces it */
-    uint8_t code[];   /* the labels of the loop heads (uint16_t), then the program */
+    bool started;     /* a call has run it */
+    uint8_t calls;    /* that began it, up to JS_BASELINE_CALLS: then the next one replaces it */
+    uint8_t code[];   /* JSFunctionDef.loop_labels, then the program */
 } JSBaselineBlock;
 
 /* What is left of a baseline program that was replaced, in the memory of its JSBaselineBlock. A nursery object counts no reference to its shape:
@@ -102558,6 +102559,11 @@ static __exception int js_late_prepare(JSContext *ctx, JSFunctionBytecode *b, in
     return ret;
 }
 
+/* How many calls run the baseline program of a function. A call of it is slower by much less than optimizing the function costs. */
+#ifndef JS_BASELINE_CALLS
+#define JS_BASELINE_CALLS 6
+#endif
+
 /* How many loop heads a call passes in a baseline program. The end of a loop is not known at its head, so any number is wrong for some loop; at
    this one the optimized program has not paid for itself yet in most. What the move costs grows with the function, and what a turn gains does
    not, so a larger function waits longer. */
@@ -102654,6 +102660,7 @@ static void js_late_commit(JSContext *ctx, JSFunctionBytecode *b, JSLateLowered 
         nb->loop_count = fd->loop_count;
         nb->loop_limit = js_loop_limit(js_late_sizes(l).code_len);
         nb->started = base && base->started;
+        nb->calls = !base ? 0 : r->how == JS_LATE_ENTER ? JS_BASELINE_CALLS : base->calls;
         if (fd->loop_count)
             memcpy(nb->code, fd->loop_labels, fd->loop_count * sizeof(fd->loop_labels[0]));
     }
@@ -102842,13 +102849,19 @@ static __exception int js_lower_late_function(JSContext *ctx, JSFunctionBytecode
     return 0;
 }
 
+/* Whether the next call runs the baseline program too. A call inside another is optimized: a loop in it could not leave the program. */
+static bool js_baseline_stays(const JSBaselineBlock *base)
+{
+    return !base->started || (base->active == 0 && base->calls < JS_BASELINE_CALLS);
+}
+
 /* Whether the next call of the function runs a baseline program. */
 static bool js_late_waits(const JSFunctionBytecode *b)
 {
     if (!b->is_lazy)
         return false;
     if (js_has_baseline(b))
-        return !((JSBaselineBlock *)b->late_block)->started; /* a large function can have it before its first call */
+        return js_baseline_stays(b->late_block);
     /* what it runs is not known before its names are resolved */
     return b->late->baseline_first || b->late_names;
 }
@@ -102938,7 +102951,7 @@ static void js_late_free_split(JSRuntime *rt, JSFunctionBytecode *old)
 #endif
 
 /* A call of a function that is_lazy: gives it the program the call runs. Optimizing a function costs several times what a baseline program does,
-   and most functions that are called at all are called once. So the first call of a function without a loop runs a baseline program, and the
+   and most functions that are called at all are called a few times. So the first JS_BASELINE_CALLS calls run a baseline program, and the
    next one replaces it, also if the first is still running: a recursion can last as long as the program. */
 static __exception int js_late_call(JSContext *ctx, JSFunctionBytecode *b)
 {
@@ -102950,7 +102963,7 @@ static __exception int js_late_call(JSContext *ctx, JSFunctionBytecode *b)
         return js_lower_late_function(ctx, b, b->late->baseline_first ? JS_LATE_BASELINE : JS_LATE_OPTIMIZE);
     base = b->late_block;
     JS_LATE_ASSERT(base->active == js_count_activations(ctx->rt, b));
-    if (!base->started)
+    if (js_baseline_stays(base))
         return 0;
     if (base->active != 0) {
 #if JS_LATE_SPLIT
@@ -103115,6 +103128,7 @@ static no_inline JSValue js_call_baseline(JSContext *caller_ctx, JSValueConst fu
     }
     base->call = &call;
     base->started = true;
+    base->calls += base->calls < JS_BASELINE_CALLS;
     base->active++;
     JS_LATE_ASSERT(base->active != 0);
     rt->baseline_call = &call;
