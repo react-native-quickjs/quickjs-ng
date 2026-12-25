@@ -72545,6 +72545,16 @@ static int resolve_scope_private_field(JSContext *ctx, JSFunctionDef *s,
         }
         break;
     case OP_scope_in_private_field:
+        if (var_kind == JS_VAR_PRIVATE_SETTER) {
+            /* the name itself holds nothing: the brand is the setter's */
+            JSAtom setter_name = get_private_setter_name(ctx, var_name);
+            if (setter_name == JS_ATOM_NULL)
+                return -1;
+            idx = resolve_scope_private_field1(ctx, &is_ref, &var_kind, s, setter_name, scope_level);
+            JS_FreeAtom(ctx, setter_name);
+            if (idx < 0)
+                return -1;
+        }
         get_loc_or_ref(bc, is_ref, idx);
         dbuf_putc(bc, OP_private_in);
         break;
