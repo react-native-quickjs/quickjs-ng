@@ -17342,11 +17342,14 @@ static JSValue JS_MakeError2(JSContext *ctx, JSErrorEnum error_num,
     if (JS_IsException(obj))
         return JS_EXCEPTION;
     msg = JS_NewString(ctx, message);
-    if (JS_IsException(msg))
-        msg = JS_NewString(ctx, "Invalid error message");
-    if (!JS_IsException(msg)) {
+    if (JS_IsException(msg) ||
         JS_DefinePropertyValue(ctx, obj, JS_ATOM_message, msg,
-                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0) {
+        /* the error of missing memory can do without a text, no other can */
+        if (!ctx->rt->in_out_of_memory) {
+            JS_FreeValue(ctx, obj);
+            return JS_EXCEPTION;
+        }
     }
     if (add_backtrace)
         build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0);
@@ -17372,7 +17375,9 @@ JS_ThrowError2(JSContext *ctx, JSErrorEnum error_num, bool add_backtrace,
 
     obj = JS_MakeError(ctx, error_num, add_backtrace, fmt, ap);
     if (unlikely(JS_IsException(obj))) {
-        /* out of memory: throw JS_NULL to avoid recursing */
+        /* the error of missing memory was thrown in place of this one, unless this is the one: JS_NULL then, to avoid recursing */
+        if (!ctx->rt->in_out_of_memory && js_memory_failed(ctx))
+            return JS_EXCEPTION;
         obj = JS_NULL;
     }
     return JS_Throw(ctx, obj);
