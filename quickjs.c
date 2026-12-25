@@ -101568,7 +101568,6 @@ static void js_free_late_body(JSRuntime *rt, JSLateBody *l)
 {
     int i, k;
 
-    /* an empty program: its lowering failed */
     js_late_free_atoms(rt, js_late_code(l), js_late_code(l) + l->packed_len);
     for (i = 0; i < l->objlit_count; i++) {
         JSObjLitSite *site = &l->objlit_sites[i];
@@ -101752,14 +101751,15 @@ static void js_late_free_lowered(JSContext *ctx, JSFunctionBytecode *b, JSLateLo
     js_free(ctx, fd->regvm_rcc);
     js_free(ctx, fd->loop_labels);
     dbuf_free(&fd->pc2line);
+    free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->byte_code.size, fd->use_short_opcodes);
     dbuf_free(&fd->byte_code);
     js_free(ctx, fd->cpool);
     js_free(ctx, r->block);
 }
 
 /* Makes a program of a function that waited for its first call; the function does not change. The passes work on a definition rebuilt from
-   the function, whose variables they use in place; a constant they add goes to a new pool. JS_LATE_OPTIMIZE uses up the program: if memory
-   runs out every later call fails. The others work on a copy. A baseline program and one for JS_LATE_ENTER add no constant, so the optimized
+   the function, whose variables they use in place; a constant they add goes to a new pool. They work on a copy of its code: if memory runs
+   out the function still waits, and a later call can succeed. A baseline program and one for JS_LATE_ENTER add no constant, so the optimized
    program is made from the same function.
    JS_LATE_ENTER: the program begins with a branch to `label`, taken by the call that goes on there (js_loop_entry). Any other call runs it from
    its start. */
@@ -101768,7 +101768,7 @@ static __exception int js_late_prepare(JSContext *ctx, JSFunctionBytecode *b, in
     JSLateBody *l = js_has_baseline(b) ? ((JSBaselineBlock *)b->late_block)->late : b->late;
     JSObjLitTemplate *old_tab = b->objlit_tab;
     int old_tab_count = b->objlit_count;
-    JSObjLitSite *sites = l->objlit_sites;
+    JSObjLitSite *sites = NULL;
     JSFunctionDef *fd = &r->fd;
     int i, k, ret = -1, shift = how == JS_LATE_ENTER ? JS_LATE_ENTER_SIZE : 0;
     JSLateSizes sizes = js_late_sizes(l);
@@ -101789,10 +101789,9 @@ static __exception int js_late_prepare(JSContext *ctx, JSFunctionBytecode *b, in
     fd->label_slots = js_malloc(ctx, sizeof(fd->label_slots[0]) * max_int(sizes.label_count, 1));
     fd->cpool = js_malloc(ctx, sizeof(fd->cpool[0]) * max_int(b->cpool_count, 1));
     code = js_malloc(ctx, len);
-    if (how != JS_LATE_OPTIMIZE && l->objlit_count && fd->label_slots && fd->cpool && code)
+    if (l->objlit_count && fd->label_slots && fd->cpool && code)
         sites = js_late_copy_sites(ctx, l);
     if (!fd->label_slots || !fd->cpool || !code || (l->objlit_count && !sites)) {
-        /* nothing is used up yet: a later call can succeed */
         js_free(ctx, fd->label_slots);
         js_free(ctx, fd->cpool);
         js_free(ctx, code);
@@ -101819,8 +101818,7 @@ static __exception int js_late_prepare(JSContext *ctx, JSFunctionBytecode *b, in
         ls->first_reloc = NULL;
     }
     js_late_unpack(code + shift, sizes.code_len, js_late_code(l));
-    if (how != JS_LATE_OPTIMIZE)
-        js_late_dup_atoms(ctx, code + shift, sizes.code_len);
+    js_late_dup_atoms(ctx, code + shift, sizes.code_len);
     if (shift) {
         code[0] = OP_special_object;
         code[1] = OP_SPECIAL_OBJECT_LOOP_ENTRY;
@@ -101863,11 +101861,6 @@ static __exception int js_late_prepare(JSContext *ctx, JSFunctionBytecode *b, in
     fd->loop_marks = how == JS_LATE_BASELINE && l->has_loop;
     fd->loop_entry = how == JS_LATE_ENTER;
 
-    if (how == JS_LATE_OPTIMIZE) {
-        /* the program and the sites are the passes' now */
-        l->packed_len = 0;
-        l->objlit_count = 0;
-    }
     b->objlit_tab = NULL;
     b->objlit_count = 0;
     if (js_lower_function(ctx, fd, &r->stack_size) || js_set_objlits(ctx, fd, b))
@@ -101888,9 +101881,6 @@ static __exception int js_late_prepare(JSContext *ctx, JSFunctionBytecode *b, in
     ret = 0;
  done:
     if (ret) {
-        if (how == JS_LATE_OPTIMIZE)
-            b->lazy_failed = 1;
-        /* the atoms of the program stay alive: the pass that failed may have released some of them already */
         r->objlit_tab = b->objlit_tab;
         r->objlit_count = b->objlit_count;
         js_late_free_lowered(ctx, b, r);
@@ -102139,10 +102129,6 @@ static __exception int js_lower_late_function(JSContext *ctx, JSFunctionBytecode
     JSValue pending;
     int ret;
 
-    if (b->lazy_failed) {
-        JS_ThrowOutOfMemory(ctx);
-        return -1;
-    }
     if (js_check_stack_overflow(ctx->rt, JS_LATE_STACK)) {
         if (how == JS_LATE_REPLACE)
             return 0;
@@ -102172,7 +102158,7 @@ static bool js_late_waits(const JSFunctionBytecode *b)
     if (js_has_baseline(b))
         return !((JSBaselineBlock *)b->late_block)->started; /* a large function can have it before its first call */
     /* what it runs is not known before its names are resolved */
-    return (b->late->baseline_first || b->late_names) && !b->lazy_failed;
+    return b->late->baseline_first || b->late_names;
 }
 
 /* The caches and the frame's program are read from the frame after every call only where the threaded interpreter runs alone. */
@@ -102271,7 +102257,7 @@ static __exception int js_late_call(JSContext *ctx, JSFunctionBytecode *b)
     if (b->late_names && js_late_resolve(ctx, b))
         return -1;
     if (!js_has_baseline(b))
-        return js_lower_late_function(ctx, b, b->late->baseline_first && !b->lazy_failed ? JS_LATE_BASELINE : JS_LATE_OPTIMIZE);
+        return js_lower_late_function(ctx, b, b->late->baseline_first ? JS_LATE_BASELINE : JS_LATE_OPTIMIZE);
     base = b->late_block;
     JS_LATE_ASSERT(base->active == js_count_activations(ctx->rt, b));
     if (!base->started)
@@ -102291,8 +102277,6 @@ static void js_late_expect_calls(JSFunctionBytecode *b)
 {
     JSContext *ctx = b->realm;
 
-    if (b->lazy_failed)
-        return;
     if (js_has_baseline(b) ? js_late_call(ctx, b) : js_lower_late_function(ctx, b, JS_LATE_OPTIMIZE))
         JS_FreeValue(ctx, JS_GetException(ctx));
 }
@@ -102343,7 +102327,6 @@ static no_inline bool js_loop_leave(JSContext *ctx, JSRegRun *f, int loop)
     js_late_restore_exception(ctx, pending);
     if (!ret && js_check_stack_overflow(rt, sizeof(JSValue) * ((size_t)r->fd.regvm_reg_count + b->var_count + call->nargs + REGVM_HS))) {
         /* the call must not fail for want of the stack that it goes on with */
-        free_bytecode_atoms(rt, r->fd.byte_code.buf, r->fd.byte_code.size, r->fd.use_short_opcodes);
         js_late_free_lowered(ctx, b, r);
         ret = -1;
     }
