@@ -32982,10 +32982,6 @@ static void js_closcyc_resolve(JSRuntime *rt)
 #endif /* QJS_DRC */
 
 #if QJS_REGVM
-/* How many for-of loops one activation can be inside at once. A function with
-   more for-of sites is refused at compile time. */
-#define REGVM_MAX_CLOSES 64
-
 #ifdef QJS_REGVM_COUNT
 extern uint64_t js_regvm_getfield_ic[3];
 #endif
@@ -95949,19 +95945,6 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                 goto done;
         }
         {
-            int nforof = 0;
-            for (i = 0; i < ir.n_insns; i++)
-                if (ir.insns[i].rop == ROP_iter_start)
-                    nforof++;
-            if (nforof > REGVM_MAX_CLOSES) {
-                /* the interpreter's close-entry array is a fixed size */
-                js_regvm_stats.unencodable++;
-                *p_refused = 1;
-                rc = 0;
-                goto done;
-            }
-        }
-        {
             int er;
             fd->regvm_rcc = NULL;
             fd->regvm_fill = NULL;
@@ -99734,7 +99717,7 @@ static int regvm_baseline_spill(JSContext *ctx, JSRegIR *ir,
 static int regvm_baseline_walk(JSContext *ctx, JSFunctionDef *fd, const JSRegBaseline *B, int cycle_reg, const char **pwhy)
 {
     const uint8_t *bc = B->bc;
-    int n_ids = B->max_depth + 1 + REGVM_BASELINE_SPILL_TMPS, rc = -1, b, i, j, pos, win_size, n_for_of = 0;
+    int n_ids = B->max_depth + 1 + REGVM_BASELINE_SPILL_TMPS, rc = -1, b, i, j, pos, win_size;
     JSRegBaselineLayout L;
     uint16_t *ctl_ops = NULL;
     int *ident, *pc_to_insn;
@@ -99831,12 +99814,6 @@ static int regvm_baseline_walk(JSContext *ctx, JSFunctionDef *fd, const JSRegBas
     if (regvm_ctl_bound(ctx, &ir, bc, B->bc_len, B->n_blocks, B->bstart, B->succ, ctl_ops, &fd->regvm_ctl_count))
         goto done;
     regvm_slots_and_sites(fd, &ir);
-    for (i = 0; i < ir.n_insns; i++)
-        n_for_of += ir.insns[i].rop == ROP_iter_start;
-    if (n_for_of > REGVM_MAX_CLOSES) { /* the interpreter's close-entry array is a fixed size */
-        *pwhy = "too many for-of loops";
-        goto done;
-    }
     win_size = regvm_win_size(&ir);
     regvm_baseline_layout(B->max_depth, win_size, &L);
     if (L.V != B->max_depth + 1) {
