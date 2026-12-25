@@ -58,6 +58,11 @@ for (let i = 0; i < 300; i++) {
 }
 for (const f of ["NFC", "NFD", "NFKC", "NFKD"]) for (let c = 0; c < 0x320; c++) { const s = "a" + String.fromCharCode(c) + "z"; same(s.normalize(f), (s + "\u4e00").normalize(f).slice(0, -1), f + " " + c.toString(16)); }
 
+// `arguments` can have an index behind its elements, which is an ordinary property then
+const behind = new Function("const P = { value: 0, writable: false, enumerable: true, configurable: false }; Object.defineProperty(arguments, 0, P); Object.defineProperty(arguments, 3, P); const w = []; for (const k in arguments) w.push(k); return [w.join(), 0 in arguments, 3 in arguments, 4 in arguments].join();");
+for (let i = 0; i < 300; i++) same(behind(), "0,3,true,true,false", "behind the elements");
+same(Function("Object.defineProperty(arguments, 0, { value: 0, enumerable: true }); let w = ''; for (const k in arguments) w += k; return w;")(), "0", "no elements");
+
 // from here on the prototypes have elements
 class Sub extends Array {} const sub = Sub.from([1, , 3]);
 same(sub.slice(1) instanceof Sub, true, "species"); same([...make([1, H, 3])], [1, undefined, 3], "before");

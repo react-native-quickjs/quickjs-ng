@@ -19960,8 +19960,7 @@ static int js_index_present(JSContext *ctx, JSObject *p, uint32_t idx)
         case JS_CLASS_ARGUMENTS: case JS_CLASS_MAPPED_ARGUMENTS:
             if (p->fast_array) {
                 if (idx < p->u.array.count)
-                    return 1;
-                continue;
+                    return 1;                   /* an index behind the elements may be an ordinary property */
             }
             break;
         default:
