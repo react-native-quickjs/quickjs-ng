@@ -31959,6 +31959,8 @@ static JSValue js_call_bound_function(JSContext *ctx, JSValueConst func_obj,
     p = JS_VALUE_GET_OBJ(func_obj);
     bf = p->u.bound_function;
     arg_count = bf->argc + argc;
+    if (unlikely(arg_count > JS_MAX_LOCAL_VARS))
+        return JS_ThrowRangeError(ctx, "too many arguments in function call (only %d allowed)", JS_MAX_LOCAL_VARS);
     if (js_check_stack_overflow(ctx->rt, sizeof(JSValue) * arg_count))
         return JS_ThrowStackOverflow(ctx);
     arg_buf = alloca(sizeof(JSValue) * arg_count);
@@ -41081,6 +41083,7 @@ static uint8_t *REGVM_CC regvm_t_apply(REGVM_ARGS)
         if (likely(co->class_id == JS_CLASS_BYTECODE_FUNCTION) &&
             (ap->class_id == JS_CLASS_ARRAY || ap->class_id == JS_CLASS_ARGUMENTS) &&
             ap->fast_array && !ap->holey && JS_ARR_GENERIC(ap) &&
+            ap->u.array.count <= JS_MAX_LOCAL_VARS && /* more is the error of build_arg_list; a record counts in 16 bits */
             (ap->class_id != JS_CLASS_ARRAY ||
              (JS_VALUE_GET_TAG(ap->prop[0].u.value) == JS_TAG_INT &&
               (uint32_t)JS_VALUE_GET_INT(ap->prop[0].u.value) == ap->u.array.count))) {
