@@ -154,9 +154,9 @@ static void js_regvm_rop_info_init(JSRegRopInfo *ri);
 /*
  * The register VM's default executor is the threaded dispatch plus the record
  * call path. They need Clang's `musttail` and `preserve_none` and computed-goto
- * dispatch; STEPCHECK is defined against the monolith, so on it, and on other
- * compilers, the default is 0. Pass `-DQJS_REGVM_THREAD=0` for the monolith,
- * `-DQJS_REGVM_RECORD=0` for the threaded dispatch without the record call path.
+ * dispatch. The monolith (QJS_REGVM_THREAD=0, and STEPCHECK, which is defined
+ * against it) has no counterpart of the record call path that error positions
+ * and the release of captured variables rely on, so it is refused.
  *
  * Defaulted at the top because both the frame arena and the interpreter read
  * them, and a `#ifndef` default only affects code after it.
@@ -167,6 +167,9 @@ static void js_regvm_rop_info_init(JSRegRopInfo *ri);
 #else
 #define QJS_REGVM_THREAD 0
 #endif
+#endif
+#if QJS_REGVM && !QJS_REGVM_THREAD
+#error "the register VM needs its threaded handlers: Clang, for musttail and preserve_none, without QJS_REGVM_STEPCHECK"
 #endif
 #ifndef QJS_REGVM_RECORD
 #if QJS_REGVM_THREAD
