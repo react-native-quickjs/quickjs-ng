@@ -149,6 +149,8 @@ static uint64_t im_hold(JSJitImage *M, JSValue v, int tag)
 
     if (JS_VALUE_GET_TAG(v) != tag || !jit_ref(M->ctx->rt, &M->job->co->refs, v))
         return IM_NONE;
+    if (tag == JS_TAG_OBJECT)
+        jit_self_name(M->ctx, JS_VALUE_GET_OBJ(v));
     memcpy(&r, &v, sizeof(r));
     return r;
 }

@@ -409,8 +409,12 @@ static void js_jit_selfs_init(JSJit *J, JSContext *ctx)
     J->ctx = NULL;
     for (k = 0; k < SELF_COUNT; k++) {
         JS_FreeValueRT(ctx->rt, J->selfs[k]);
+        J->selfs[k] = JS_UNDEFINED;
+        /* saved code may have named the builtin before */
+        if (JS_VALUE_GET_TAG(J->selfb[k]) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(J->selfb[k])->u.cfunc.realm == ctx)
+            continue;
         JS_FreeValueRT(ctx->rt, J->selfb[k]);
-        J->selfs[k] = J->selfb[k] = JS_UNDEFINED;
+        J->selfb[k] = JS_UNDEFINED;
     }
     arr = JS_Eval(ctx, js_jit_self_src, sizeof(js_jit_self_src) - 1, "<builtin>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT);
     if (JS_IsException(arr)) {
@@ -459,6 +463,16 @@ static int self_of(const JSObject *p)
     if (f == (const void *)js_array_find)
         return p->u.cfunc.magic == ArrayFind ? SELF_FIND : p->u.cfunc.magic == ArrayFindIndex ? SELF_FINDINDEX : -1;
     return -1;
+}
+
+/* Code names the function `p`: when it is a builtin with a JS version, a backtrace shows it in the place of that one. */
+static void jit_self_name(JSContext *ctx, JSObject *p)
+{
+    JSJit *J = ctx->rt->jit;
+    int k = p->class_id == JS_CLASS_C_FUNCTION && p->u.cfunc.realm == ctx ? self_of(p) : -1;
+
+    if (k >= 0 && (J->ctx == ctx || J->ctx == NULL) && JS_VALUE_GET_TAG(J->selfb[k]) != JS_TAG_OBJECT)
+        J->selfb[k] = jit_keep(ctx->rt, JIT_OBJVAL(p));
 }
 
 /* Does the function look at how many arguments it was given? */
@@ -1381,8 +1395,7 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
 
             c->selffn = take_fn(ctx, job, s->u.func.function_bytecode, 1);
             c->selfobj = s;
-            if (JS_VALUE_GET_TAG(J->selfb[k]) != JS_TAG_OBJECT)
-                J->selfb[k] = jit_keep(ctx->rt, JIT_OBJVAL(t->fobj));
+            jit_self_name(ctx, t->fobj);
             c->selfargs = k == SELF_REDUCE ? 2 : 1;
             c->selfchk = k == SELF_MAP || k == SELF_FILTER ? JH_ARR_PRISTINE : k == SELF_SORT ? JH_SORT_TAKE : 0;
         }
