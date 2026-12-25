@@ -785,6 +785,9 @@ struct JSRuntime {
     int atom_size;
     int atom_count_resize; /* resize hash table at this count */
     uint32_t *atom_hash;
+#ifndef QJS_DISABLE_PARSER
+    struct JSNameEntry *names; /* js_parse_name: the names that sources use, or NULL */
+#endif
     JSAtomStruct **atom_array;
     int atom_free_index; /* 0 = none */
 
@@ -6241,6 +6244,10 @@ static void y_free_thread_bufs(void);
 static void js_aot_spread_free_all(JSRuntime *rt);
 #endif
 
+#ifndef QJS_DISABLE_PARSER
+static void js_free_names(JSRuntime *rt);
+#endif
+
 void JS_FreeRuntime(JSRuntime *rt)
 {
 #if QJS_REGVM
@@ -6300,6 +6307,9 @@ void JS_FreeRuntime(JSRuntime *rt)
     }
     while (rt->aot_gwatch_n != 0)
         JS_FreeAtomRT(rt, rt->aot_gwatch[--rt->aot_gwatch_n]);
+#ifndef QJS_DISABLE_PARSER
+    js_free_names(rt);
+#endif
     js_aot_facts_free(rt);
     for (int i = 0; i < JS_PIN_MEMO_SIZE; i++) {
         if (rt->pin_memo_shape[i]) {
@@ -58847,6 +58857,73 @@ static const uint8_t *js_scan_comment(const uint8_t *q, const uint8_t *end, uint
     return q;
 }
 
+/* The names of up to 16 ASCII characters that were read last, by their text: most of a source are names it has used before. A name here has
+   a reference. The table is made for the first source that is long enough and stays for the functions compiled at their first call. */
+#define JS_NAME_BITS 12
+#define JS_NAME_MIN_SOURCE 4096
+
+struct JSNameEntry {
+    uint64_t text[2]; /* padded with zeros; 0 in an unused one */
+    JSAtom atom;
+};
+
+#ifdef JS_SIMD
+static const uint8_t js_name_mask[32] = {
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+};
+
+/* The atom of the name at `p`, JS_ATOM_NULL on error, and in `*pend` its end. That stays as it is if the name has to be read in another way. */
+static inline JSAtom js_parse_name(JSParseState *s, const uint8_t *p, const uint8_t **pend)
+{
+    JSRuntime *rt = s->ctx->rt;
+    struct JSNameEntry *e;
+    js_u8x16 x, letter;
+    uint64_t text[2];
+    int n;
+
+    if (!rt->names || s->buf_end - p < 16)
+        return JS_ATOM_NULL;
+    x = js_u8x16_load(p);
+    letter = (x | 0x20) - 'a';
+    n = js_u8x16_first(~((js_u8x16)(letter < 26) | (js_u8x16)((js_u8x16)(x - '0') < 10) | (js_u8x16)(x == '_') | (js_u8x16)(x == '$')));
+    if (n == 16 || p[n] >= 0x80 || p[n] == '\\')
+        return JS_ATOM_NULL;
+    x &= js_u8x16_load(js_name_mask + 16 - n);
+    memcpy(text, &x, sizeof(text));
+    e = &rt->names[(text[0] ^ text[1] * 0x9E3779B97F4A7C15u) * 0xD6E8FEB86659FD93u >> (64 - JS_NAME_BITS)];
+    *pend = p + n;
+    if (likely(e->text[0] == text[0] && e->text[1] == text[1]))
+        return JS_DupAtom(s->ctx, e->atom);
+    JSAtom atom = JS_NewAtomLen(s->ctx, (const char *)p, n);
+    if (atom != JS_ATOM_NULL) {
+        JS_FreeAtom(s->ctx, e->atom);
+        e->atom = JS_DupAtom(s->ctx, atom);
+        e->text[0] = text[0];
+        e->text[1] = text[1];
+    }
+    return atom;
+}
+#endif
+
+/* Without memory for the table there is none. */
+static void js_parse_need_names(JSRuntime *rt, size_t source_len)
+{
+#ifdef JS_SIMD
+    if (!rt->names && source_len >= JS_NAME_MIN_SOURCE)
+        rt->names = js_mallocz_rt(rt, sizeof(rt->names[0]) << JS_NAME_BITS);
+#endif
+}
+
+static void js_free_names(JSRuntime *rt)
+{
+    if (rt->names) {
+        for (int i = 0; i < 1 << JS_NAME_BITS; i++)
+            JS_FreeAtomRT(rt, rt->names[i].atom);
+        js_free_rt(rt, rt->names);
+        rt->names = NULL;
+    }
+}
+
 static __exception int next_token(JSParseState *s)
 {
     const uint8_t *p, *p_next;
@@ -59018,6 +59095,13 @@ static __exception int next_token(JSParseState *s)
             const uint8_t *q = p;
             uint32_t h = JS_ATOM_TYPE_STRING;
 
+#ifdef JS_SIMD
+            atom = js_parse_name(s, p, &q);
+            if (likely(q != p)) {
+                p = q;
+                goto ident_atom;
+            }
+#endif
             do {
                 h = h * 263 + *q++;
             } while (lre_is_id_continue_byte(*q));
@@ -105394,6 +105478,7 @@ static void js_parse_init(JSContext *ctx, JSParseState *s,
                           const char *input, size_t input_len,
                           const char *filename, int line)
 {
+    js_parse_need_names(ctx->rt, input_len);
     memset(s, 0, sizeof(*s));
     s->ctx = ctx;
     s->filename = filename;
