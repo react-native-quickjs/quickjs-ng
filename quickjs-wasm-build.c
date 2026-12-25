@@ -1983,6 +1983,8 @@ static void call_ref_op(W *w, int tail)
     }
     t = &w->m->types[ty];
     f = take(w, jw_ref_to(w->m, ty) & ~JWR_NONNULL, &have);
+    if (stopped(w))
+        return;
     if (LIVE(w) && !(have & JWR_NONNULL))
         trap_if(w, JCC_EQ, 1, f, c64(w, 0), JWTR_NULL);
     if (LIVE(w) && at(w, f)->op == J_WADDR) {

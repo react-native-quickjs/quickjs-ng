@@ -272,6 +272,8 @@ const valid = (m, want, what) => eq(WebAssembly.validate(m.bytes()), want, what)
   bad([I32], [], [], [get(0), refIsNull, O.drop]);
   good([refOrNull(0)], [I32], [], [get(0), callRef(0)]);
   bad([refOrNull(1)], [I32], [], [get(0), callRef(0)]);
+  bad([], [], [], callRef(0));
+  bad([], [], [], rcallRef(0));
   bad([FUNCREF], [I32], [], [get(0), callRef(0)]);
   good([refOrNull(NOFUNC)], [I32], [], [get(0), callRef(0)]);
   bad([refOrNull(0)], [I32], [], [get(0), callRef(7)]);
