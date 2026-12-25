@@ -64,6 +64,9 @@ if(QJS_JIT)
     if(QJS_WASM)
         # without the compiler, -build.c and -code.c are the validator
         target_sources(qjs PRIVATE quickjs-wasm-parse.c quickjs-wasm-build.c quickjs-wasm-code.c)
+        # Nothing unwinds through these: only a debugger or a crash reporter reads their tables, so a build without debug information has none.
+        set_source_files_properties(quickjs-wasm-parse.c quickjs-wasm-build.c quickjs-wasm-opt.c PROPERTIES COMPILE_OPTIONS
+            "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-fno-asynchronous-unwind-tables>;$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-fno-unwind-tables>")
         if(NOT QJS_JIT_AHEAD)
             target_sources(qjs PRIVATE quickjs-wasm-opt.c)
             # Code that is kept between runs is good for one compiler only: a checksum of all that has a say in it.
