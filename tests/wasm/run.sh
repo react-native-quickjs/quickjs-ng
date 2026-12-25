@@ -25,6 +25,15 @@ cmp "$work/exn0" "$work/exn1" || fail "exn-fuzz: compiled as a whole, and one by
 cmp "$work/exn0" "$work/exn2" || fail "exn-fuzz: compiled and interpreted"
 cmp "$work/type0" "$work/type1" || fail "type-fuzz: compiled as a whole, and one by one"
 cmp "$work/type0" "$work/type2" || fail "type-fuzz: compiled and interpreted"
+# structs and arrays, if the engine has them
+if [ "$("$qjs" -e 'console.log(WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 3, 1, 0x5f, 0])))')" = true ]; then
+    for how in 0 1 2; do
+        QJS_WASM_LAZY=$how "$qjs" --std "$dir/gc.js" || fail "gc (QJS_WASM_LAZY=$how)"
+        QJS_WASM_LAZY=$how "$qjs" --std "$dir/gc-fuzz.js" 1 300 >"$work/gc$how" || fail "gc-fuzz (QJS_WASM_LAZY=$how)"
+        cmp "$work/gc0" "$work/gc$how" || fail "gc-fuzz: QJS_WASM_LAZY=0 and $how"
+    done
+    "$qjs" "$dir/gc-fuzz.js" 1 60 bytes || fail "gc-fuzz, damaged modules"
+fi
 "$qjs" "$dir/fuzz.js" 1 200 bytes >/dev/null || fail "fuzz, damaged modules"
 QJS_WASM_LAZY=0 "$qjs" "$dir/exn-fuzz.js" 1 200 bytes || fail "exn-fuzz, damaged modules"
 

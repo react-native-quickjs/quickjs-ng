@@ -292,6 +292,9 @@ OP(GL_SETA, uint64_t y = SL(w, a) + pc[2].x; memcpy(GLOBAL_OWN, &y, 8); GO(3))
 
 /* ---- what is done by a function: its operands from slot x on, the numbers in the instruction in the next cell. It may move the memory ---- */
 OP(OTHER, jw_other(in, &fp[pc[1].x], pc[1].y, pc[2].x, pc[2].y); FRESH(); GO(3))
+#if QJS_WASM_GC
+COLD(GCOP, jw_gc_op(in, fp, pc); FRESH(); GO(3))
+#endif
 OP(MEMSIZE, r = size / JW_PAGE; PUT_u(b); GO(2))
 
 /* ---- jumps ---- */

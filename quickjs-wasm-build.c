@@ -1298,7 +1298,7 @@ static void call_indirect(W *w, int tail)
 
     if (stopped(w))
         return;
-    if (ty >= w->m->ntypes) {
+    if (!jw_is_ftype(w->m, ty)) {
         bad(w, "unknown type");
         return;
     }
@@ -1423,7 +1423,7 @@ static int block_type(W *w, Ctl *c)
     i = jw_s33(&w->r);
     if (stopped(w))
         return 0;
-    if (i < 0 || i >= w->m->ntypes) {
+    if (i < 0 || !jw_is_ftype(w->m, (uint32_t)i)) {
         w->r.p = p;
         bad(w, i < 0 ? "malformed block type" : "unknown type");
         return 0;
@@ -1977,7 +1977,7 @@ static void call_ref_op(W *w, int tail)
 
     if (stopped(w))
         return;
-    if (ty >= w->m->ntypes) {
+    if (!jw_is_ftype(w->m, ty)) {
         bad(w, "unknown type");
         return;
     }
@@ -2489,7 +2489,10 @@ static void prefixed(W *w)
 #include "quickjs-wasm-vec.inc"
 #endif
 
-/* The instructions of a function up to the `end` that closes it. */
+#if QJS_WASM_GC
+#include "quickjs-wasm-gc.inc"
+#endif
+
 /* ---- exceptions ---- */
 
 static const JWType *tag_type(W *w, uint32_t i)
@@ -2641,6 +2644,7 @@ static void rethrow(W *w)
     dead(w);
 }
 
+/* The instructions of a function up to the `end` that closes it. */
 static void body(W *w)
 {
     static const struct { uint8_t t, kind, log; } acc[] = {
@@ -2871,6 +2875,13 @@ static void body(W *w)
                                                   pure(w, J_WADDR, R_PTR, JN_NONE, JN_NONE, JN_NONE, jw_off_func(i), 0));
             break;
         case 0xfc: prefixed(w); break;
+#if QJS_WASM_GC
+        case 0xfb: gc_op(w); break;
+        case 0xd3:                              /* ref.eq */
+            b = pop(w, JWT_EQREF), a = pop(w, JWT_EQREF);
+            put(w, JWT_I32, LIVE(w) ? compare(w, J_LCMP, JCC_EQ, a, b) : JN_NONE);
+            break;
+#endif
 #if QJS_WASM_SIMD
         case 0xfd: simd(w); break;
 #endif

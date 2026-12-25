@@ -106,6 +106,8 @@ int64_t jw_s64(JWRd *r) { return signed_leb(r, 64); }
 
 static int abstract(uint32_t t)
 {
+    if (QJS_WASM_GC && (t == JWT_NONE || (t >= JWT_ARRAY && t <= JWT_ANYREF)))
+        return 1;
     return t == JWT_FUNCREF || t == JWT_EXTERNREF || t == JWT_EXNREF || t == JWT_NOFUNC || t == JWT_NOEXTERN || t == JWT_NOEXN;
 }
 
@@ -117,7 +119,7 @@ JWVal jw_heaptype(const JWModule *m, JWRd *r)
     if (r->err != NULL)
         return JWT_FUNCREF;
     if (i >= 0 && i < m->ntypes)
-        return JWT_FUNCREF | (m->types[i].canon + 1) << JWR_SHIFT;
+        return m->types[i].kind | (m->types[i].canon + 1) << JWR_SHIFT;
     if (i < 0 && i >= -64 && abstract((uint32_t)i & 0x7f))
         return (uint32_t)i & 0x7f;
     r->p = p;
@@ -176,8 +178,13 @@ int jw_subtype(JWVal a, JWVal b, JWSuper *super, const void *of)
         return 1;
     k = b >> JWR_SHIFT;
     i = a >> JWR_SHIFT;
-    if (jw_kind(a) != jw_kind(b))
-        return i == 0 && jw_top(a) == jw_top(b) && jw_kind(b) == (uint32_t)jw_top(b);       /* what has only null */
+    if (jw_kind(a) != jw_kind(b)) {
+        if (jw_top(a) != jw_top(b))
+            return 0;
+        if (jw_kind(a) >= JWT_NONE)
+            return 1;                                       /* what has only null */
+        return k == 0 && (jw_kind(b) == JWT_ANYREF || (jw_kind(b) == JWT_EQREF && jw_kind(a) != JWT_ANYREF));
+    }
     if (k == 0)
         return 1;
     while (i != 0 && i != k)
@@ -236,7 +243,7 @@ int64_t jw_group(JWGroups *gs, const JWModule *m, uint32_t g, const uint32_t *ma
     for (i = g; i < g + n; i++) {
         const JWType *t = &m->types[i];
 
-        *q++ = n << 1 | t->open;
+        *q++ = n << 9 | (uint32_t)t->kind << 1 | t->open;
         *q++ = t->super != 0 ? NAME(t->super - 1) : 0;
         *q++ = t->np;
         *q++ = t->nr;
@@ -364,11 +371,11 @@ static int extend(JWRd *r, void *pv, uint32_t n, uint32_t more, size_t size)
 /* ---- constant expressions ---- */
 
 /* Check one that gives a value of type `type`. It may read the first `nglobals` globals, as far as they never change. */
-static JWExpr expr(JWModule *m, JWRd *r, JWVal type, uint32_t nglobals)
+static JWExpr expr_in(JWModule *m, JWRd *r, JWVal type, uint32_t nglobals, JWVal **more)
 {
     JWExpr e = { 0, 0 };
-    JWVal st[JW_MAX_EXPR];
-    int n = 0;
+    JWVal some[JW_MAX_EXPR], *st = some;
+    uint32_t n = 0, cap = JW_MAX_EXPR;
 
     e.off = (uint32_t)(r->p - r->start);
     while (r->err == NULL) {
@@ -431,18 +438,94 @@ static JWExpr expr(JWModule *m, JWRd *r, JWVal type, uint32_t nglobals)
             }
             n -= 2;
             break;
+#if QJS_WASM_GC
+        case JWO_GC: {
+            const JWType *ty = NULL;
+            uint32_t sub = jw_u32(r), k = 0, c;
+
+            i = 0;
+            if (sub <= JWG_ARRAY_FIXED) {
+                i = jw_u32(r);
+                if (r->err == NULL && (i >= m->ntypes || m->types[i].kind != (sub <= JWG_STRUCT_DEFAULT ? JWT_STRUCT : JWT_ARRAY)))
+                    jw_fail(r, "unknown type");
+                if (r->err != NULL)
+                    return e;
+                ty = &m->types[i];
+                t = jw_ref_to(m, i);
+            }
+            switch (sub) {
+            case JWG_STRUCT_NEW: k = ty->np; break;
+            case JWG_ARRAY_FIXED: k = jw_u32(r); break;
+            case JWG_ARRAY_NEW: k = 1;          /* fall through */
+            case JWG_STRUCT_DEFAULT: case JWG_ARRAY_DEFAULT:
+                if (sub != JWG_ARRAY_NEW && !jw_defaults(ty)) {
+                    jw_fail(r, "type mismatch: a field has no default value");
+                    return e;
+                }
+                if (sub != JWG_STRUCT_DEFAULT && (n == 0 || st[--n] != JWT_I32))
+                    k = UINT32_MAX;
+                break;
+            case JWG_TO_ANY: case JWG_TO_EXTERN: case JWG_I31:
+                if (n == 0 || !jw_sub(m, st[n - 1], sub == JWG_TO_ANY ? JWT_EXTERNREF : sub == JWG_I31 ? JWT_I32 : JWT_ANYREF)) {
+                    k = UINT32_MAX;
+                    break;
+                }
+                n--;
+                t = sub == JWG_I31 ? JWT_I31REF | JWR_NONNULL : (sub == JWG_TO_ANY ? JWT_ANYREF : JWT_EXTERNREF) | (st[n] & JWR_NONNULL);
+                break;
+            default:
+                jw_fail(r, "constant expression required");
+                return e;
+            }
+            for (c = 0; k <= n && c < k; c++)
+                if (!jw_sub(m, st[n - k + c], jw_field_type(ty->v[sub == JWG_STRUCT_NEW ? c : 0])))
+                    k = UINT32_MAX;
+            if (k > n) {
+                jw_fail(r, "type mismatch in a constant expression");
+                return e;
+            }
+            n -= k;
+            break;
+        }
+#endif
         default:
             r->p--;
             jw_fail(r, "constant expression required");
             return e;
         }
-        if (n == JW_MAX_EXPR) {
-            jw_fail(r, "constant expression is too deep");
-            return e;
+        if (n == cap) {
+            JWVal *p = realloc(*more, 2 * cap * sizeof(*p));
+
+            if (p == NULL) {
+                jw_fail(r, "out of memory");
+                return e;
+            }
+            if (*more == NULL)
+                memcpy(p, some, sizeof(some));
+            st = *more = p;
+            cap *= 2;
         }
         st[n++] = t;
     }
     return e;
+}
+
+static JWExpr expr(JWModule *m, JWRd *r, JWVal type, uint32_t nglobals)
+{
+    JWVal *more = NULL;
+    JWExpr e = expr_in(m, r, type, nglobals, &more);
+
+    free(more);
+    return e;
+}
+int jw_defaults(const JWType *t)
+{
+    uint32_t i;
+
+    for (i = 0; i < t->np; i++)
+        if (jw_is_ref(t->v[i]) && (t->v[i] & JWR_NONNULL))
+            return 0;
+    return 1;
 }
 
 /* ---- sections ---- */
@@ -556,6 +639,53 @@ static uint32_t type_list(JWModule *m, JWRd *r, uint32_t i, uint32_t max)
     return r->err == NULL ? n : 0;
 }
 
+#if QJS_WASM_GC
+/* `n` fields: what they hold and whether they can be written. */
+static void fields(JWModule *m, JWRd *r, JWType *t, uint32_t n)
+{
+    uint32_t i, at = JW_OBJ_FIELDS;
+
+    t->v = malloc((n + 1) * sizeof(*t->v));
+    t->off = malloc((n + 1) * sizeof(*t->off));
+    if (t->v == NULL || t->off == NULL) {
+        jw_fail(r, "out of memory");
+        return;
+    }
+    for (i = 0; i < n && r->err == NULL; i++) {
+        uint32_t k = r->p < r->end ? *r->p : 0, size, mut;
+
+        if (k == JWT_I8 || k == JWT_I16)
+            r->p++;
+        else
+            k = jw_valtype(m, r);
+        mut = jw_u8(r);
+        if (r->err == NULL && mut > 1) {
+            r->p--;
+            jw_fail(r, "malformed mutability");
+        }
+        size = jw_size_of(k);
+        if (size == 16)
+            size = 8;                   /* a vector is read from any address */
+        at = (at + size - 1) & ~(size - 1);
+        t->v[i] = k | mut * JWR_MUT;
+        t->refs |= jw_is_ref(k);
+        t->off[i] = at;
+        at += jw_size_of(k);
+        t->np = i + 1;
+    }
+    t->off[t->np] = (at + 7) & ~7u;
+}
+#endif
+
+/* Can fields `a` be used as fields `b`? One that can be written has to be of the same type. */
+static int same_fields(const JWModule *m, uint32_t n, const JWVal *a, const JWVal *b)
+{
+    for (; n > 0; n--, a++, b++)
+        if (*a != *b && ((*a & JWR_MUT) || (*b & JWR_MUT) || !jw_sub(m, *a, *b)))
+            return 0;
+    return 1;
+}
+
 /* The part of a type that says what it is a subtype of, and the type. */
 static void one_type(JWModule *m, JWRd *r, uint32_t i)
 {
@@ -571,6 +701,13 @@ static void one_type(JWModule *m, JWRd *r, uint32_t i)
         }
         form = jw_u8(r);
     }
+#if QJS_WASM_GC
+    if (r->err == NULL && (form == 0x5f || form == 0x5e)) {
+        t->kind = form == 0x5f ? JWT_STRUCT : JWT_ARRAY;
+        fields(m, r, t, form == 0x5f ? count(r, JW_MAX_FIELDS) : 1);
+        return;
+    }
+#endif
     if (r->err == NULL && form != 0x60) {
         r->p--;
         jw_fail(r, form == 0x5f || form == 0x5e ? "GC types are not supported" : "malformed function type");
@@ -609,21 +746,35 @@ static void sec_types(JWModule *m, JWRd *r)
             m->types[i].canon = i;
             m->types[i].group = g;
             m->types[i].ngroup = some;
+            m->types[i].kind = JWT_FUNCREF;
         }
         m->ntypes = g + some;
         for (i = g; i < g + some && r->err == NULL; i++)
             one_type(m, r, i);
+        /* what a type of the group is was not known when one in front of it named it */
+        for (i = g; i < g + some && r->err == NULL; i++)
+            for (k = 0; k < m->types[i].np + m->types[i].nr; k++) {
+                JWVal *v = &m->types[i].v[k];
+
+                if (*v >> JWR_SHIFT != 0)
+                    *v = (*v & ~0xffu) | m->types[(*v >> JWR_SHIFT) - 1].kind;
+            }
         for (i = g; i < g + some && r->err == NULL; i++)
             if (m->types[i].super != 0)
                 m->types[i].super = m->types[m->types[i].super - 1].canon + 1;
         for (i = g; i < g + some && r->err == NULL; i++) {
-            const JWType *t = &m->types[i], *s;
+            JWType *t = &m->types[i];
+            const JWType *s;
 
             if (t->super == 0)
                 continue;
             s = &m->types[t->super - 1];
-            if (!s->open || s->np != t->np || s->nr != t->nr || !jw_subs(m, t->np, s->v, t->v) || !jw_subs(m, t->nr, t->v + t->np, s->v + s->np))
+            if (!s->open || s->kind != t->kind || (t->kind != JWT_FUNCREF ? s->np > t->np || !same_fields(m, s->np, t->v, s->v) :
+                s->np != t->np || s->nr != t->nr || !jw_subs(m, t->np, s->v, t->v) || !jw_subs(m, t->nr, t->v + t->np, s->v + s->np)))
                 jw_fail(r, "a type does not match its supertype");
+            t->depth = s->depth + 1;
+            if (t->depth > JW_MAX_DEPTH)
+                jw_fail(r, "a type has too many supertypes");
         }
         if (r->err != NULL)
             break;
@@ -652,7 +803,7 @@ static void one_tag(JWModule *m, JWRd *r)
         return;
     if (form != 0)
         jw_fail(r, "malformed tag attribute");
-    else if (t >= m->ntypes)
+    else if (!jw_is_ftype(m, t))
         jw_fail(r, "unknown type");
     else if (m->types[t].nr != 0)
         jw_fail(r, "the type of a tag must have no results");
@@ -683,7 +834,7 @@ static void sec_imports(JWModule *m, JWRd *r)
             t = jw_u32(r);
             if (r->err != NULL)
                 return;
-            if (t >= m->ntypes) {
+            if (!jw_is_ftype(m, t)) {
                 jw_fail(r, "unknown type");
                 return;
             }
@@ -740,7 +891,7 @@ static void sec_funcs(JWModule *m, JWRd *r)
     for (i = 0; i < n && r->err == NULL; i++) {
         uint32_t t = jw_u32(r);
 
-        if (r->err == NULL && t >= m->ntypes)
+        if (r->err == NULL && !jw_is_ftype(m, t))
             jw_fail(r, "unknown type");
         else if (r->err == NULL)
             m->ftype[m->nfuncs++] = t;
@@ -923,6 +1074,34 @@ static void sec_elems(JWModule *m, JWRd *r)
                 if (r->err != NULL)
                     return;
                 q.p = r->start + x.off;
+#if QJS_WASM_GC
+                {
+                    /* more than one instruction, or one that makes something */
+                    uint32_t op = jw_u8(&q);
+
+                    if (op != JWO_GC) {
+                        if (op == JWO_REF_NULL)
+                            jw_s33(&q);
+                        else
+                            jw_u32(&q);
+                    }
+                    if (op == JWO_GC || jw_u8(&q) != JWO_END) {
+                        if (m->nmade == m->capmade) {
+                            uint32_t cap = m->capmade * 2 + 16;
+
+                            if (!extend(r, &m->made, m->nmade, cap - m->nmade, sizeof(*m->made)))
+                                return;
+                            m->capmade = cap;
+                        }
+                        m->made[m->nmade].x = x;
+                        m->made[m->nmade].type = e->type;
+                        it->kind = JWI_MADE;
+                        it->idx = m->nmade++;
+                        continue;
+                    }
+                    q.p = r->start + x.off;
+                }
+#endif
                 switch (jw_u8(&q)) {
                 case JWO_REF_NULL: it->kind = JWI_NULL; break;
                 case JWO_REF_FUNC: it->kind = JWI_FUNC; it->idx = jw_u32(&q); break;
@@ -1140,11 +1319,14 @@ void jw_module_free(JWModule *m)
 
     if (m == NULL || --m->refs != 0)
         return;
-    for (i = 0; i < m->ntypes; i++)
+    for (i = 0; i < m->ntypes; i++) {
         free(m->types[i].v);
+        free(m->types[i].off);
+    }
     for (i = 0; i < m->nelems; i++)
         free(m->elems[i].v);
     free(m->types);
+    free(m->made);
     free(m->sigs);
     free(m->ftype);
     free(m->body);

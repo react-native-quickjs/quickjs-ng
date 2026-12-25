@@ -10,6 +10,7 @@ xoption(QJS_JIT_AHEAD "Run only code that was compiled beforehand, without the c
 # .wasm files, which are then compiled as part of the build. With QJS_JIT_AHEAD all other modules are interpreted.
 xoption(QJS_WASM "WebAssembly (needs QJS_JIT)" OFF)
 xoption(QJS_WASM_SIMD "128-bit vectors in WebAssembly modules" ON)
+xoption(QJS_WASM_GC "Structs, arrays and casts in WebAssembly modules" OFF)
 # On iOS addresses are few.
 if(CMAKE_SYSTEM_NAME MATCHES "Linux|Android|Darwin")
     set(wasm_guard ON)
@@ -82,7 +83,7 @@ if(QJS_JIT)
             string(SHA256 wasm_id "${wasm_id}")
             set_source_files_properties(quickjs-wasm-code.c PROPERTIES COMPILE_DEFINITIONS "QJS_WASM_BUILD_ID=\"${wasm_id}\"")
         endif()
-        target_compile_definitions(qjs PUBLIC QJS_WASM=1 QJS_WASM_SIMD=$<BOOL:${QJS_WASM_SIMD}> QJS_WASM_GUARD=$<BOOL:${QJS_WASM_GUARD}>)
+        target_compile_definitions(qjs PUBLIC QJS_WASM=1 QJS_WASM_SIMD=$<BOOL:${QJS_WASM_SIMD}> QJS_WASM_GC=$<BOOL:${QJS_WASM_GC}> QJS_WASM_GUARD=$<BOOL:${QJS_WASM_GUARD}>)
 
         # The tool that compiles modules, one for each processor. A cross build takes it from a build for this machine.
         if(NOT CMAKE_CROSSCOMPILING)
@@ -101,7 +102,7 @@ if(QJS_JIT)
                     quickjs-jit-arm64.c
                 )
                 target_compile_definitions(qjswasmc-${cpu} PRIVATE ${qjs_defines} QJS_JIT=1 QJS_WASM=1 QJS_REGVM=1 QJS_NAN_BOXING64=1
-                    QJS_AOT=1 QJS_WASM_SIMD=$<BOOL:${QJS_WASM_SIMD}> QJS_WASM_GUARD=$<BOOL:${QJS_WASM_GUARD}> QJS_JIT_TARGET_${cpu_upper}=1)
+                    QJS_AOT=1 QJS_WASM_SIMD=$<BOOL:${QJS_WASM_SIMD}> QJS_WASM_GC=$<BOOL:${QJS_WASM_GC}> QJS_WASM_GUARD=$<BOOL:${QJS_WASM_GUARD}> QJS_JIT_TARGET_${cpu_upper}=1)
                 target_include_directories(qjswasmc-${cpu} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
                 target_link_libraries(qjswasmc-${cpu} PRIVATE ${qjs_libs})
             endforeach()

@@ -874,7 +874,7 @@ static int jt_heap(JT *w)
 {
     int64_t i = (int64_t)jt_sleb(w);
 
-    return i >= 0 ? JWT_FUNCREF : (int)(i & 0x7f);
+    return i >= 0 ? w->m->types[i].kind : (int)(i & 0x7f);
 }
 static int jt_type(JT *w)
 {
@@ -1206,9 +1206,9 @@ static void jt_call(JT *w, uint32_t op, uint32_t f, uint32_t tab)
 }
 
 /* An instruction that is done by jw_other, with `n` operands; `type`: of its result, or 0. */
-static void jt_other(JT *w, uint32_t op, uint32_t n, uint32_t i, uint32_t j, int type)
+static void jt_function(JT *w, uint32_t ji, uint32_t op, uint32_t n, uint32_t i, uint32_t j, int type)
 {
-    uint32_t a = jt_args(w, n), at = jt_op(w, JI_OTHER, 3);
+    uint32_t a = jt_args(w, n), at = jt_op(w, ji, 3);
 
     w->c[at + 1].x = a;
     w->c[at + 1].y = op;
@@ -1219,6 +1219,7 @@ static void jt_other(JT *w, uint32_t op, uint32_t n, uint32_t i, uint32_t j, int
     if (type != 0)
         jt_push(w, VS_HOME, type);
 }
+static void jt_other(JT *w, uint32_t op, uint32_t n, uint32_t i, uint32_t j, int type) { jt_function(w, JI_OTHER, op, n, i, j, type); }
 
 static void jt_prefixed(JT *w)
 {
@@ -1236,6 +1237,58 @@ static void jt_prefixed(JT *w)
         jt_leb(w);
     jt_other(w, op, op == 9 || op == 13 || op == 16 ? 0 : op == 15 ? 2 : 3, i, j, op == 15 || op == 16 ? JWT_I32 : 0);
 }
+
+#if QJS_WASM_GC
+/* The type an instruction asks for, as the module's. */
+static JWVal jt_cast_type(JT *w, int null)
+{
+    int64_t i = (int64_t)jt_sleb(w);
+
+    return (i >= 0 ? w->m->types[i].kind | (w->m->types[i].canon + 1) << JWR_SHIFT : (uint32_t)i & 0x7f) | (null ? 0 : JWR_NONNULL);
+}
+static void jt_gc(JT *w)
+{
+    uint32_t op = jt_leb(w), i = 0, j = 0, n;
+    int type = 0;
+
+    if (op == 24 || op == 25) {                 /* br_on_cast, br_on_cast_fail */
+        uint32_t flags = *w->p++, d = jt_leb(w);
+
+        jt_sleb(w);
+        i = jt_cast_type(w, flags & 2);
+        type = w->st[w->sp - 1].type;
+        jt_function(w, JI_GCOP, 24, 1, i, op == 25, type);
+        jt_push(w, VS_HOME, JWT_I32);
+        jt_br_if(w, d);
+        return;
+    }
+    if (op >= 20 && op <= 23) {
+        i = jt_cast_type(w, op & 1);
+        jt_function(w, JI_GCOP, op & ~1u, 1, i, 0, op < 22 ? JWT_I32 : (int)jw_kind(i));
+        return;
+    }
+    if (op <= 19 && op != 15) {
+        i = jt_leb(w);
+        type = w->m->types[i].kind;
+    }
+    if ((op >= 2 && op <= 5) || (op >= 8 && op <= 10) || (op >= 17 && op <= 19))
+        j = jt_leb(w);
+    switch (op) {
+    case 0: n = w->m->types[i].np; break;
+    case 1: n = 0; break;
+    case 2: case 3: case 4: n = 1; type = (int)jw_kind(jw_field_type(w->m->types[i].v[j])); break;
+    case 8: n = j; break;
+    case 11: case 12: case 13: n = 2; type = (int)jw_kind(jw_field_type(w->m->types[i].v[0])); break;
+    case 5: n = 2; type = 0; break;
+    case 6: case 9: case 10: n = 2; break;
+    case 14: n = 3; type = 0; break;
+    case 16: case 18: case 19: n = 4; type = 0; break;
+    case 17: n = 5; type = 0; break;
+    default: n = 1; type = op == 26 ? JWT_ANYREF : op == 27 ? JWT_EXTERNREF : op == 28 ? JWT_I31REF : op == 7 ? JWT_ARRAY : JWT_I32; break;
+    }
+    jt_function(w, JI_GCOP, op, n, i, j, type);
+}
+#endif
 
 static void jt_global(JT *w, uint32_t i, int set)
 {
@@ -1844,6 +1897,22 @@ static void jt_skip(JT *w)
             if (op == 8 || op == 10 || op == 12 || op == 14)
                 jt_leb(w);
             break;
+#if QJS_WASM_GC
+        case 0xfb:
+            op = jt_leb(w);
+            if (op == 24 || op == 25) {
+                w->p++;
+                jt_leb(w);
+                jt_sleb(w);
+            }
+            if (op >= 20 && op <= 25)
+                jt_sleb(w);
+            else if (op <= 19 && op != 15)
+                jt_leb(w);
+            if ((op >= 2 && op <= 5) || (op >= 8 && op <= 10) || (op >= 17 && op <= 19))
+                jt_leb(w);
+            break;
+#endif
         case 0xfd:
             op = jt_leb(w);
             if (op <= 11 || (op >= 84 && op <= 93)) {
@@ -1971,6 +2040,10 @@ static void jt_body(JT *w)
         case 0xd1: jt_unary(w, JI_ISNULL_S, JWT_I32); break;
         case 0xd2: jt_other(w, JWOT_REFFUNC, 0, jt_leb(w), 0, JWT_FUNCREF); break;
         case 0xfc: jt_prefixed(w); break;
+#if QJS_WASM_GC
+        case 0xfb: jt_gc(w); break;
+        case 0xd3: jt_numeric(w, 0x51); break;
+#endif
 #if QJS_WASM_SIMD
         case 0xfd: jt_simd(w); break;
 #endif
