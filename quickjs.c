@@ -128371,40 +128371,48 @@ static inline uint32_t weak_hash(const JSObject *p, uint32_t cap)
 {
     return (uint32_t)((((uintptr_t)p >> 4) * 0x9e3779b1u) >> 7) & (cap - 1);
 }
+/* Room for one more object. Returns -1 and throws if there is none. */
+static int weak_reserve(JSContext *ctx)
+{
+    JSRuntime *rt = ctx->rt;
+    JSWeakTab *t = &rt->weak_tab;
+    uint32_t ncap, j, k;
+    JSObject **nk;
+    JSWeakRefRecord **nh;
+
+    if (likely(t->cap != 0 && (t->n + 1) * 2 <= t->cap))
+        return 0;
+    ncap = t->cap ? t->cap * 2 : 16;
+    nk = js_mallocz(ctx, ncap * sizeof(*nk));
+    nh = nk ? js_mallocz(ctx, ncap * sizeof(*nh)) : NULL;
+    if (!nh) {
+        js_free(ctx, nk);
+        return -1;
+    }
+    for (j = 0; j < t->cap; j++) {
+        if (t->key[j]) {
+            k = weak_hash(t->key[j], ncap);
+            while (nk[k]) k = (k + 1) & (ncap - 1);
+            nk[k] = t->key[j];
+            nh[k] = t->head[j];
+        }
+    }
+    js_free(ctx, t->key);
+    js_free(ctx, t->head);
+    t->key = nk;
+    t->head = nh;
+    t->cap = ncap;
+    return 0;
+}
+
+/* The caller that lets it create an entry has called weak_reserve. */
 static JSWeakRefRecord **weak_slot(JSRuntime *rt, JSObject *p, bool create)
 {
     JSWeakTab *t = &rt->weak_tab;
     uint32_t i;
 
-    if (!p->has_weak_ref && !create)
+    if ((!p->has_weak_ref && !create) || t->cap == 0)
         return NULL;
-    if (t->cap == 0 || (t->n + 1) * 2 > t->cap) {
-        if (create) {
-            uint32_t ncap = t->cap ? t->cap * 2 : 16, j;
-            JSObject **nk = js_mallocz_rt(rt, ncap * sizeof(*nk));
-            JSWeakRefRecord **nh = js_mallocz_rt(rt, ncap * sizeof(*nh));
-            if (!nk || !nh) {
-                js_free_rt(rt, nk);
-                js_free_rt(rt, nh);
-                abort(); /* a weak reference cannot be dropped */
-            }
-            for (j = 0; j < t->cap; j++) {
-                if (t->key[j]) {
-                    uint32_t k = weak_hash(t->key[j], ncap);
-                    while (nk[k]) k = (k + 1) & (ncap - 1);
-                    nk[k] = t->key[j];
-                    nh[k] = t->head[j];
-                }
-            }
-            js_free_rt(rt, t->key);
-            js_free_rt(rt, t->head);
-            t->key = nk;
-            t->head = nh;
-            t->cap = ncap;
-        } else if (t->cap == 0) {
-            return NULL;
-        }
-    }
     i = weak_hash(p, t->cap);
     while (t->key[i]) {
         if (t->key[i] == p)
@@ -128514,7 +128522,7 @@ static JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,
     mr->map = s;
     mr->empty = false;
     if (s->is_weak) {
-        JSWeakRefRecord *wr = js_malloc(ctx, sizeof(*wr));
+        JSWeakRefRecord *wr = weak_reserve(ctx) ? NULL : js_malloc(ctx, sizeof(*wr));
         if (!wr) {
             js_free(ctx, mr);
             return NULL;
@@ -138598,7 +138606,7 @@ static JSValue js_weakref_constructor(JSContext *ctx, JSValueConst new_target,
         JS_FreeValue(ctx, obj);
         return JS_EXCEPTION;
     }
-    JSWeakRefRecord *wr = js_malloc(ctx, sizeof(*wr));
+    JSWeakRefRecord *wr = weak_reserve(ctx) ? NULL : js_malloc(ctx, sizeof(*wr));
     if (!wr) {
         JS_FreeValue(ctx, obj);
         js_free(ctx, wrd);
@@ -138760,7 +138768,7 @@ static JSValue js_finrec_register(JSContext *ctx, JSValueConst this_val,
     JSFinRecEntry *fre = js_malloc(ctx, sizeof(*fre));
     if (!fre)
         return JS_EXCEPTION;
-    JSWeakRefRecord *wr = js_malloc(ctx, sizeof(*wr));
+    JSWeakRefRecord *wr = weak_reserve(ctx) ? NULL : js_malloc(ctx, sizeof(*wr));
     if (!wr) {
         js_free(ctx, fre);
         return JS_EXCEPTION;
