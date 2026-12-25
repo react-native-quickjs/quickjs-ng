@@ -31643,6 +31643,33 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
         }
     }
 
+    /* a primitive string iterated by the original string iterator: its characters, without the iterator */
+    if (JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_STRING && JS_VALUE_GET_TAG(sp[-3]) == JS_TAG_OBJECT) {
+        JSString *s = JS_VALUE_GET_STRING(sp[-1]);
+        JSObject *dst = JS_VALUE_GET_OBJ(sp[-3]);
+
+        if (dst->class_id == JS_CLASS_ARRAY && dst->fast_array && dst->u.array.count == pos && JS_VALUE_GET_TAG(dst->prop[0].u.value) == JS_TAG_INT &&
+            (get_shape_prop(dst->shape)->flags & JS_PROP_WRITABLE) && s->len <= INT32_MAX - pos && js_string_iteration_pristine(ctx)) {
+            int at = 0, len = (int)s->len;
+
+            if (js_array_ensure_generic(ctx, dst) < 0 || (pos + s->len > dst->u.array.u1.size && expand_fast_array(ctx, dst, pos + s->len)))
+                return -1;
+            while (at < len) {
+                int start = at;
+                uint32_t c = string_getc(s, &at);
+
+                value = c <= 0xffff ? js_new_string_char(ctx, c) : js_new_string16_len(ctx, str16(s) + start, 2);
+                if (JS_IsException(value))
+                    return -1;
+                JS_ARR_VALS(dst)[pos++] = value;
+                dst->u.array.count = pos;
+                dst->prop[0].u.value = js_int32(pos);
+            }
+            sp[-2] = js_int32(pos);
+            return 0;
+        }
+    }
+
     /* XXX: further optimisations:
        - use ctx->array_proto_values?
        - check if array_iterator_prototype next method is built-in and
