@@ -120936,18 +120936,18 @@ static JSValue js_regexp_get_source(JSContext *ctx, JSValueConst this_val)
         c2 = -1;
         switch (c = string_get(p, i++)) {
         case '\\':
-            if (i < n)
-                c2 = string_get(p, i++);
+            if (i < n) {
+                c2 = string_get(p, i);
+                if (c2 == '\n' || c2 == '\r' || c2 == 0x2028 || c2 == 0x2029)
+                    continue; /* its escape has a backslash of its own */
+                i++;
+            }
             break;
         case ']':
             bra = 0;
             break;
         case '[':
-            if (!bra) {
-                if (i < n && string_get(p, i) == ']')
-                    c2 = string_get(p, i++);
-                bra = 1;
-            }
+            bra = 1;
             break;
         case '\n':
             c = '\\';
@@ -120957,6 +120957,10 @@ static JSValue js_regexp_get_source(JSContext *ctx, JSValueConst this_val)
             c = '\\';
             c2 = 'r';
             break;
+        case 0x2028:
+        case 0x2029:
+            string_buffer_puts8(b, c == 0x2028 ? "\\u2028" : "\\u2029");
+            continue;
         case '/':
             if (!bra) {
                 c = '\\';
