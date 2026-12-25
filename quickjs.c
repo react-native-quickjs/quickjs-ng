@@ -103332,6 +103332,7 @@ static __exception int js_late_resolve(JSContext *ctx, JSFunctionBytecode *b)
     js_free(ctx, fd->vars);
     js_free(ctx, fd->vars_htab);
     js_free(ctx, fd->scope_index);
+    js_free(ctx, fd->closure_index);
     js_fnbc_gc_update(ctx->rt, b);
     if (ret) {
         JS_FreeValue(ctx, pending);
@@ -104128,6 +104129,8 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     }
     js_free(ctx, fd->closure_var);
     fd->closure_var = NULL;
+    js_free(ctx, fd->closure_index);
+    fd->closure_index = NULL;
 
     b->has_prototype = fd->has_prototype;
     b->has_simple_parameter_list = fd->has_simple_parameter_list;

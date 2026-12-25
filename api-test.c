@@ -2736,6 +2736,39 @@ static void free_owned(JSRuntime *rt, void *opaque, const uint8_t *buf)
 }
 
 /* a function read lazily gets its body at its first call; an accessor or a comparator that is asked for before that behaves the same */
+/* compiling a source again and again leaves nothing behind, also for a function that uses many variables of the ones around it */
+static void compile_leaves_nothing(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    char source[8192];
+    JSMemoryUsage m;
+    int64_t before = 0;
+    int i, n = 0;
+
+    n += snprintf(source + n, sizeof(source) - n, "(function () { var v0 = 0");
+    for (i = 1; i < 200; i++)
+        n += snprintf(source + n, sizeof(source) - n, ", v%d = %d", i, i);
+    n += snprintf(source + n, sizeof(source) - n, "; return (function () { return (() => 0");
+    for (i = 0; i < 200; i++)
+        n += snprintf(source + n, sizeof(source) - n, " + v%d", i);
+    n += snprintf(source + n, sizeof(source) - n, ")(); })(); })()");
+    assert(n < (int)sizeof(source));
+    for (i = 0; i < 40; i++) {
+        JSValue v = JS_Eval(ctx, source, n, "a", JS_EVAL_TYPE_GLOBAL);
+        int32_t sum;
+
+        assert(!JS_ToInt32(ctx, &sum, v) && sum == 19900);
+        JS_RunGC(rt);
+        JS_ComputeMemoryUsage(rt, &m);
+        if (i == 19)
+            before = m.malloc_count;
+    }
+    assert(m.malloc_count <= before + 2);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 static void lazy_function_bodies(void)
 {
     static const char code[] =
@@ -3691,6 +3724,7 @@ int main(void)
     write_object_oom();
     module_from_bytecode();
     lazy_function_bodies();
+    compile_leaves_nothing();
     lazy_functions_oom();
     function_constants_oom();
     eval_one_block_oom();
