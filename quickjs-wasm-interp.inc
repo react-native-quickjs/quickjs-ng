@@ -73,8 +73,9 @@ typedef union JWQ {
 #endif
 
 typedef union JWCell JWCell;
-#define JW_PARAMS const JWCell *pc, JWSlot *fp, JWInstance *in, JWSlot *lim, uint32_t poll, uint8_t *mem, uint64_t size, uint64_t r, float f, double d JW_VPARAM
-#define JW_ARGS_ON pc, fp, in, lim, poll, mem, size, r, f, d JW_VARG
+/* On x86-64 the first four are in r12 to r15, which take a byte more in every instruction that uses them; what is used most comes behind. */
+#define JW_PARAMS JWInstance *in, JWSlot *lim, uint8_t *mem, uint64_t size, const JWCell *pc, JWSlot *fp, uint64_t r, uint32_t poll, float f, double d JW_VPARAM
+#define JW_ARGS_ON in, lim, mem, size, pc, fp, r, poll, f, d JW_VARG
 
 union JWCell {
 #if JW_THREADED
@@ -490,9 +491,9 @@ static uint64_t jw_interp(JWFunc *f, JWRegs *r, const uint64_t *stk)
         k++;
     }
 #if QJS_WASM_SIMD
-    jw_machine(fn->code, a, in, st->flim, JW_POLL_EVERY, in->mem_base, in->mem_size, (uintptr_t)&jw_exit[1], 0, 0, (JWX){ 0 });
+    jw_machine(in, st->flim, in->mem_base, in->mem_size, fn->code, a, (uintptr_t)&jw_exit[1], JW_POLL_EVERY, 0, 0, (JWX){ 0 });
 #else
-    jw_machine(fn->code, a, in, st->flim, JW_POLL_EVERY, in->mem_base, in->mem_size, (uintptr_t)&jw_exit[1], 0, 0);
+    jw_machine(in, st->flim, in->mem_base, in->mem_size, fn->code, a, (uintptr_t)&jw_exit[1], JW_POLL_EVERY, 0, 0);
 #endif
     st->ftop = a;
     for (i = 0; i < t->nr; i++) {
