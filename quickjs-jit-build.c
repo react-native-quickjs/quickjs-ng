@@ -460,8 +460,9 @@ static int order_blocks(JJArena *a, JJScan *sc)
     tmp = jj_alloc_raw(a, n * 4 + 4);
     next = jj_alloc(a, n * 4 + 4);
     body = jj_alloc_raw(a, words * 8 + 8);
-    sc->ord = jj_alloc_raw(a, sc->nins * sizeof(uint16_t) + 2);
-    sc->pos = jj_alloc_raw(a, sc->nins * sizeof(uint16_t) + 2);
+    /* with the rest of the scan, which outlives a compile: what is taken from the arena's other end does not */
+    sc->ord = jj_alloc(a, sc->nins * sizeof(uint16_t) + 2);
+    sc->pos = jj_alloc(a, sc->nins * sizeof(uint16_t) + 2);
     if (a->oom)
         return 0;
     memset(num, 0xff, n * 4);
