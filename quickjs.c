@@ -30014,7 +30014,7 @@ static JSValue js_build_mapped_arguments(JSContext *ctx, int argc,
     props[2].u.value = js_dup(ctx->rt->current_stack_frame->cur_func); /* callee */
 
     val = JS_NewObjectFromShape(ctx, js_dup_shape(ctx->mapped_arguments_shape),
-                                JS_CLASS_MAPPED_ARGUMENTS, props);
+                                arg_count == 0 ? JS_CLASS_ARGUMENTS : JS_CLASS_MAPPED_ARGUMENTS, props);
     if (JS_IsException(val))
         return val;
     p = JS_VALUE_GET_OBJ(val);
@@ -30077,6 +30077,19 @@ static no_inline JSValue js_args_memo(JSContext *ctx, JSValue *slot,
         v = js_build_arguments(ctx, argc, argv);
     else
         v = js_build_mapped_arguments(ctx, argc, argv, sf, min_int(argc, b->arg_count));
+    if (arg_count == 0) {
+        JSValue *vals = NULL;
+
+        if (argc > 0) {
+            vals = js_malloc(ctx, sizeof(vals[0]) * argc);
+            if (!vals)
+                goto fail;
+            js_dup_values(vals, (const JSValue *)argv, argc);
+        }
+        JS_ARR_VALS(p) = vals;
+        p->u.array.count = argc;
+        return val;
+    }
     if (unlikely(JS_IsException(v)))
         return JS_EXCEPTION;
     *slot = v;
