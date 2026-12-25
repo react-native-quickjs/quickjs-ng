@@ -4962,8 +4962,9 @@ JSValue js_std_await(JSContext *ctx, JSValue obj)
             if (err < 0) {
                 js_std_dump_error(ctx1);
             }
-            if (err == 0)
-                js_std_promise_rejection_check(ctx);
+            if (err != 0)
+                continue;       /* waiting for a timer or for input comes after all jobs that are ready */
+            js_std_promise_rejection_check(ctx);
             if (ts->can_js_os_poll)
                 js_os_poll(ctx);
         } else {
