@@ -1855,7 +1855,11 @@ static JSValue jit_run_levels(JSContext *ctx, JitState *x, int n, JSValue *args,
         }
     }
     jit_unhold(rt, x);
-    if (!JS_IsException(ret)) {
+    if (JS_IsException(ret)) {
+        /* thrown in there: the interpreter does not get to unwind the frames between, as it does for what it runs itself */
+        for (; f != root; f = f->caller)
+            regvm_light_free(rt, f);
+    } else {
         ip = jit_code_at(f->b, x->co->snaps[x->lv[m]].pc);
         REGVM_GO((uint8_t *)ip, f->fr, f, f->b->realm, f->jk);
         ret = root->ret;
@@ -1868,10 +1872,6 @@ static JSValue jit_run_levels(JSContext *ctx, JitState *x, int n, JSValue *args,
         if (!JS_IsException(ret))
             js_learn_instance_cap(root->b, ret);
     }
-    if (m > 0 && JS_IsException(ret))
-        /* the interpreter did not get to leave these */
-        for (; f != root; f = f->caller)
-            regvm_light_free(rt, f);
     jit_light_drop(rt, root, prev);
     return ret;
 oom:
