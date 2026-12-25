@@ -68,6 +68,7 @@ typedef struct JSAotGenFunc {
        eligible. */
     int light_ok;
     int light_need;
+    int class_ctor;            /* a class constructor: a call without `new` has to throw and never enters the compiled body */
     /* How many variable slots a light frame fills and releases: the highest
        slot the promotion map leaves in the variable area, plus one, which the
        engine holds as `regvm_var_count`. It is not `var_count` when promotion

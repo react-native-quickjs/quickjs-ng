@@ -2480,7 +2480,7 @@ typedef struct JSFunctionBytecode {
     uint8_t aot_call_ready, aot_light;
     uint8_t aot_direct; /* aot_nfn is set and a call that is no construct may enter it: neither a coroutine nor a class constructor */
     uint8_t aot_state;
-    /* A class constructor (it begins with check_ctor or init_ctor): a compiled entry takes no plain call for it, whose construct check needs the
+    /* A class constructor (js_aot_is_class_ctor): a compiled entry takes no plain call for it, whose construct check needs the
        record frame, and a construct from compiled code does not pass through that entry. */
     uint8_t aot_ctor;
     /* The function is the constructor of a contracted layout (the unit says so at
@@ -41065,16 +41065,19 @@ static void js_field_tpl_mark(JSRuntime *rt, JSFieldTpl *tp, JS_MarkFunc *mark_f
     }
 }
 
-/* Whether the register program starts as a class constructor's does: within its first few instructions comes check_ctor or init_ctor. */
+/* Whether the function is a class constructor: only the program of one has check_ctor or init_ctor. The loads of `arguments`, `new.target`,
+   the home object, `this` and the parameters come before it, so it has no fixed place. */
 static int js_aot_is_class_ctor(JSRuntime *rt, JSFunctionBytecode *cb)
 {
     const uint8_t *p = cb->regvm_code, *end;
-    int n;
 
-    if (p == NULL)
+    if (cb->is_derived_class_constructor)
+        return 1;
+    /* every class body is strict code, and its constructor is a normal function without a prototype property of its own making */
+    if (p == NULL || !cb->is_strict_mode || cb->has_prototype || cb->func_kind != JS_FUNC_NORMAL)
         return 0;
     end = p + cb->regvm_len;
-    for (n = 0; n < 6 && p < end; n++) {
+    while (p < end) {
         int op = *p, sz;
         if (op == ROP_check_ctor || op == ROP_init_ctor)
             return 1;
@@ -85198,7 +85201,7 @@ JSValue qjs_aot_wrap_init(JSContext *ctx, JSRegRun *caller_f, JSObject *co, JSVa
     }
     init = (JSObject *)wc[AOT_WC_INIT];
     cb2 = init->u.func.function_bytecode;
-    if (cb2->aot_nfn != NULL && argc >= cb2->arg_count) {
+    if (cb2->aot_direct && argc >= cb2->arg_count) {
         regvm_light_seal_out(ctx->rt, caller_f);
         ret = ((JSValue (*)(JSContext *, JSRegRun *, JSObject *, JSValue, JSValue *, int))cb2->aot_nfn)(
             ctx, caller_f, init, thisv, argv, argc);
@@ -88246,6 +88249,7 @@ int js_aot_gen_collect(JSRuntime *rt, JSAotGenFunc **pout)
                 g->ctl_count = b->regvm_ctl_count;
                 g->pic_count = b->regvm_pic_count;
                 g->code = b->regvm_code;
+                g->class_ctor = js_aot_is_class_ctor(rt, b);
                 g->light_ok = b->regvm_light != 0;
                 g->light_need = (int)b->regvm_light_need;
                 /* The variable area's size, from the engine's own rule, so a
@@ -114958,8 +114962,7 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
 
             /* the conditions under which JS_Call makes the same call (the entry's realm and stack
                check are as described there) */
-            if (b->aot_nfn != NULL && b->argv_safe && !b->args_captured && 2 >= b->arg_count &&
-                b->func_kind == JS_FUNC_NORMAL && !b->is_lazy)
+            if (b->aot_direct && b->argv_safe && !b->args_captured && 2 >= b->arg_count && !b->is_lazy)
                 asc.nb = b;
         }
 #endif
