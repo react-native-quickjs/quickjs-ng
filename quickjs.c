@@ -2269,11 +2269,6 @@ typedef struct JSFunctionBytecode {
 #if QJS_REGVM
     uint8_t pack_scopes : 1; /* the packed body carries scope links and every variable's name */
 #endif
-    /* A materialization attempt failed (allocation failure, or a blob that
-       passed the checksum but does not decode). The body is now partially
-       filled and cannot be re-parsed, so every later call has to fail rather
-       than run with a NULL byte_code_buf. */
-    uint8_t lazy_failed : 1;
     uint8_t argv_safe : 1;
     /* some parameter is captured by a closure or the mapped arguments
        object: its var_ref would write into a borrowed argument window */
@@ -10561,7 +10556,7 @@ static int fnbc_is_acyclic(JSFunctionBytecode *b)
        until materialized, so marking it does nothing. A body whose
        materialization failed is excluded: its pool was filled before
        byte_code_buf was set. */
-    return (b->cpool_count == 0 || (b->is_lazy && !b->lazy_failed && !js_is_late(b))) &&
+    return (b->cpool_count == 0 || (b->is_lazy && !js_is_late(b))) &&
            b->objlit_tab == NULL && b->ic_table == NULL &&
            b->ctor_fn_shape == NULL && b->ctor_inst_shape[0] == NULL &&
            b->ctor_final_shape == NULL
@@ -31244,7 +31239,7 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
    body now. The others, most of a bundle, keep waiting for their first call. */
 static no_inline void js_aot_closure_body(JSContext *ctx, JSFunctionBytecode *b)
 {
-    if (b->aot_not_in_unit || b->is_late || b->lazy_failed)
+    if (b->aot_not_in_unit || b->is_late)
         return;
     if (&qjs_aot_unit_head == NULL || !aot_unit_present() || !qjs_aot_unit_head(js_aot_head(b))) {
         b->aot_not_in_unit = 1;
@@ -82316,7 +82311,7 @@ QJS_AOT_STUB int qjs_aot_function_digest(JSValue fnv, uint8_t out[16])
     if (b->is_lazy) {
         /* A body that is still in the file, as nothing has called the function: compiled code asks once whether it knows its callee, so the
            body is read now. One compiled at run time is in no unit. */
-        if (js_is_late(b) || b->lazy_failed)
+        if (js_is_late(b))
             return 0;
         if (js_materialize_function_body(b->realm, b)) {
             JS_FreeValue(b->realm, JS_GetException(b->realm));
@@ -87553,7 +87548,7 @@ QJS_AOT_STUB int qjs_aot_call_b(JSContext *caller_ctx, int na, JSValue callee,
     if (p->class_id != JS_CLASS_BYTECODE_FUNCTION)
         return 0;
     b = p->u.func.function_bytecode;
-    if (b->aot_fn == NULL || b->is_lazy || b->lazy_failed)
+    if (b->aot_fn == NULL || b->is_lazy)
         return 0;
     if (b->func_kind != JS_FUNC_NORMAL)
         return 0;
@@ -109089,6 +109084,54 @@ static void bc_reader_free(BCReaderState *s)
 #include "quickjs-regvm-pack.inc"
 #endif
 
+/* Releases what a reader that failed put into the body of `b`, which was `head` before. */
+static void js_unread_function_body(JSRuntime *rt, JSFunctionBytecode *b, const JSFunctionBytecode *head)
+{
+    int i;
+
+    if (b->byte_code_buf)
+        free_bytecode_atoms(rt, b->byte_code_buf, b->byte_code_len, true);
+    b->byte_code_buf = NULL;
+    b->byte_code_len = head->byte_code_len;
+#if QJS_REGVM
+    if (b->regvm_owns_atoms)
+        regvm_map_atoms(b->regvm_code, b->regvm_len, 1, regvm_free_atom, rt);
+    b->regvm_owns_atoms = 0;
+    b->regvm_var_count = head->regvm_var_count;
+    b->regvm_pic_count = head->regvm_pic_count;
+#endif
+    for (i = 0; i < b->local_count; i++)
+        JS_FreeAtomRT(rt, b->vardefs[i].var_name);
+    if (b->local_count)
+        memset(b->vardefs, 0, sizeof(b->vardefs[0]) * b->local_count);
+    for (i = 0; i < b->cpool_count; i++) {
+        JSValue val = b->cpool[i];
+
+        b->cpool[i] = JS_UNDEFINED;
+        JS_FreeValueRT(rt, val);
+    }
+    js_free_objlit_tab(rt, b->objlit_tab, b->objlit_count);
+    b->objlit_tab = NULL;
+    b->objlit_count = head->objlit_count;
+    if (b->filename != head->filename) {
+        JS_FreeAtomRT(rt, b->filename);
+        b->filename = head->filename;
+    }
+    b->line_num = head->line_num;
+    b->col_num = head->col_num;
+    js_free_rt(rt, b->pc2line_buf);
+    b->pc2line_buf = NULL;
+    b->pc2line_len = head->pc2line_len;
+    if (b->source != head->source) {
+        js_free_rt(rt, b->source);
+        b->source = head->source;
+    }
+    b->source_len = head->source_len;
+    b->args_captured = head->args_captured;
+    b->argv_safe = head->argv_safe;
+    b->is_lazy = true;
+}
+
 /* Deserializes a function body that was skipped at read time.
  *
  * Called from the interpreter the first time the function actually runs, which
@@ -109097,12 +109140,14 @@ static void bc_reader_free(BCReaderState *s)
  *
  * The reserved regions inside `b` were sized from the eager header and are
  * already allocated, so this fills them in place -- nothing that points at `b`
- * has to be updated, and free_function_bytecode needs no special case. */
+ * has to be updated, and free_function_bytecode needs no special case. If it
+ * fails the function is as it was, and the next call reads the body again. */
 static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
 {
     BCReaderState ss, *s = &ss;
     JSLazySource *src = b->lazy_src;
     JSFunctionLayout layout;
+    JSFunctionBytecode before;
     int ret;
 #if QJS_AOT && !defined(NDEBUG)
     uint32_t head = js_aot_head(b);
@@ -109119,14 +109164,6 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
        so promote first. */
     js_fnbc_gc_force_trace(ctx->rt, b);
 
-    /* A previous attempt already consumed part of the region. Re-running it
-       would double-fill cpool slots and double-count atom references, so this
-       function is permanently unusable. */
-    if (b->lazy_failed) {
-        JS_ThrowInternalError(ctx, "function body could not be deserialized");
-        return -1;
-    }
-
     if (b->local_count != b->arg_count + (uint32_t)b->var_count ||
         js_function_layout((size_t)b->cpool_count, (size_t)b->local_count,
                            b->closure_var_count, (size_t)b->byte_code_len,
@@ -109137,7 +109174,6 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
 #endif
                            &layout)) {
         JS_ThrowInternalError(ctx, "invalid function layout");
-        b->lazy_failed = true;
         return -1;
     }
 
@@ -109162,6 +109198,7 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
 
     /* Clear the flag first: JS_ReadFunctionBody can run arbitrary allocation
        and hence GC, and a half-filled function must not look lazy again. */
+    before = *b;
     b->is_lazy = false;
 
 #if QJS_REGVM
@@ -109207,12 +109244,7 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
 #endif
         js_lazy_source_free(ctx->rt, src);
     } else {
-        /* Leave lazy_src attached; free_function_bytecode releases it. Stay
-           is_lazy so every later call routes back here and hits the
-           lazy_failed check above -- clearing it instead would let the
-           interpreter run with a NULL byte_code_buf. */
-        b->is_lazy = true;
-        b->lazy_failed = true;
+        js_unread_function_body(ctx->rt, b, &before);
     }
     return ret;
 }
@@ -115076,7 +115108,7 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
 
             /* a sort of two elements calls it: a body still in the file is read now, not after the choice is made (one that cannot
                be read throws when it is called) */
-            if (b->is_lazy && !js_is_late(b) && !b->lazy_failed && len > 1 && b->func_kind == JS_FUNC_NORMAL && b->arg_count == 2 &&
+            if (b->is_lazy && !js_is_late(b) && len > 1 && b->func_kind == JS_FUNC_NORMAL && b->arg_count == 2 &&
                 js_materialize_function_body(b->realm, b))
                 JS_FreeValue(ctx, JS_GetException(ctx));
 #if QJS_REGVM
