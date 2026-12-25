@@ -89720,13 +89720,15 @@ static int regvm_lower_insn(JSContext *ctx, JSRegIR *ir, const uint8_t *bc,
         ADD(ROP_load_undefined, REGVM_WIN(3));
         ADD(ROP_iter_next, REGVM_WIN(0));
         /* Pass through the value the helper left: on done it replaces the
-           iterator with undefined, and the closing OP_iterator_close tests that
-           value. With a non-zero offset the pair is below the window and is not
-           redefined here. */
-        if (off == 0)
+           iterator with undefined, and the next step and the closing
+           OP_iterator_close test that value. With a non-zero offset the pair is
+           below the window, and the value is carried to its slot. */
+        if (off == 0) {
             ADD(ROP_move, dst + 0, REGVM_WIN(0));
-        else
+        } else {
+            ADD(ROP_move, pop[-off], REGVM_WIN(0));
             ADD(ROP_move, dst + 0, pop[0]);
+        }
         ADD(ROP_move, dst + 1, pop[1]);
         ADD(ROP_move, dst + 2, pop[2]);
         ADD(ROP_move, dst + 3, REGVM_WIN(2));
