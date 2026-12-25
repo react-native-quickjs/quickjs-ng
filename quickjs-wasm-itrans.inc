@@ -18,6 +18,7 @@ enum { CL_R, CL_F, CL_D, CL_V, CL_COUNT };                  /* the registers */
 
 typedef struct JTVal {
     uint8_t kind, type;
+    uint8_t low;                    /* an i32 made of 64 bits, whose upper half is still there; only what reads 32 bits may take it so */
     uint32_t home;                  /* its own slot */
     uint32_t loc, prev;             /* VS_LOCAL: the local, and the next entry below that is the same one, plus one */
     uint64_t v;                     /* VS_CONST */
@@ -194,7 +195,21 @@ static void jt_copy(JT *w, uint32_t from, uint32_t to, int type)
 static void jt_const(JT *w, uint64_t v, uint32_t to)
 {
     int k = v == (uint32_t)v ? 0 : v == (uint64_t)(int64_t)(int32_t)v ? 1 : 2;
-    uint32_t at = jt_op(w, k == 0 ? JI_CONST32 : k == 1 ? JI_CONSTS : JI_CONST64, k == 2 ? 3 : 2);
+    uint32_t at;
+
+    if (k == 0 && to < 65535 && w->last != NOWHERE && w->c[w->last].u == JW_OPC(JI_CONST32).u) {
+        JWCell one = w->c[w->last + 1];
+
+        w->n = w->last;
+        at = jt_op(w, JI_CONST2, 3);
+        w->c[at + 1].a = one.b;
+        w->c[at + 1].b = (uint16_t)to;
+        w->c[at + 2].x = one.k;
+        w->c[at + 2].y = (uint32_t)v;
+        jt_wrote(w, to);
+        return;
+    }
+    at = jt_op(w, k == 0 ? JI_CONST32 : k == 1 ? JI_CONSTS : JI_CONST64, k == 2 ? 3 : 2);
 
     if (k == 2)
         w->c[at + 2].u = v;
@@ -223,6 +238,14 @@ static void jt_store(JT *w, const JTVal *e, uint32_t to)
 
     if (e->kind == VS_CONST) {
         jt_const(w, e->v, to);
+    } else if (e->low) {
+        uint32_t in = jt_inreg(w, e), at;
+        uint16_t s = in ? 0 : jt_src(w, e->kind == VS_HOME ? e->home : w->lslot[e->loc], 0);
+
+        at = jt_op(w, in ? JI_PUTW : JI_COPYW, 2);
+        w->c[at + 1].a = s;
+        jt_dst(w, at, 1, to, JWT_I32);
+        jt_wrote(w, to);
     } else if (jt_inreg(w, e)) {
         jt_dst(w, jt_op(w, put[jt_class(e->type)], 2), 1, to, e->type);
         jt_wrote(w, to);
@@ -231,18 +254,19 @@ static void jt_store(JT *w, const JTVal *e, uint32_t to)
     }
 }
 
-/* Entry `i` is no longer a local or a constant. Of entries that are the same local the highest one has to come first. */
+/* Entry `i` is no longer a local or a constant, and all of it is what its type says. Of entries that are the same local the highest one has to come first. */
 static void jt_settle_entry(JT *w, uint32_t i)
 {
     JTVal *e = &w->st[i];
-    int in = jt_inreg(w, e);
+    int in = jt_inreg(w, e) && !e->low;
 
-    if (e->kind == VS_HOME)
+    if (e->kind == VS_HOME && !e->low)
         return;
     jt_store(w, e, e->home);
     if (e->kind == VS_LOCAL)
         w->lref[e->loc] = e->prev;
     e->kind = VS_HOME;
+    e->low = 0;
     if (in) {
         w->reg[jt_class(e->type)].home = e->home;
         w->reg[jt_class(e->type)].at = NOWHERE;
@@ -278,6 +302,7 @@ static JTVal *jt_push(JT *w, int kind, int type)
     e = &w->st[w->sp++];
     e->kind = (uint8_t)kind;
     e->type = (uint8_t)type;
+    e->low = 0;
     e->home = w->top;
     w->top += jt_width(type);
     if (w->top > w->most)
@@ -286,7 +311,8 @@ static JTVal *jt_push(JT *w, int kind, int type)
 }
 static void jt_pushc(JT *w, int type, uint64_t v) { jt_push(w, VS_CONST, type)->v = v; }
 
-static JTVal jt_pop(JT *w)
+/* For what reads 32 bits of an i32. */
+static JTVal jt_pop_low(JT *w)
 {
     JTVal e = w->st[--w->sp];
 
@@ -296,6 +322,12 @@ static JTVal jt_pop(JT *w)
     if (w->clean > w->sp)
         w->clean = w->sp;
     return e;
+}
+static JTVal jt_pop(JT *w)
+{
+    if (w->st[w->sp - 1].low)
+        jt_settle_entry(w, w->sp - 1);
+    return jt_pop_low(w);
 }
 /* Its value is not needed again after this. */
 static void jt_gone(JT *w, const JTVal *e)
@@ -377,14 +409,14 @@ static int jt_is(const JT *w, uint32_t op) { return w->c[w->last].u == JW_OPC(op
 
 /* ---- arithmetic ---- */
 
-/* The letters of quickjs-wasm-iops.inc, and what an operand of an instruction can hold. */
+/* The letters of quickjs-wasm-iops.inc, and which of them have a number in a cell of its own. */
 enum { TW, TU, TF, TD };
-static int jt_fits(int t, uint64_t v) { return t != TU || v == (uint64_t)(int64_t)(int32_t)v; }
+static int jt_long(int t) { return t == TU || t == TD; }
 
 /* The two operands of the next instruction: how they are found (in the order SS, RS, SR, SI, RI), and the slots. */
 static uint32_t jt_pair(JT *w, int t, const JTVal *a, const JTVal *b, uint16_t *sa, uint16_t *sb)
 {
-    int ra = jt_inreg(w, a), rb = !ra && jt_inreg(w, b), imm = b->kind == VS_CONST && t >= 0 && jt_fits(t, b->v);
+    int ra = jt_inreg(w, a), rb = !ra && jt_inreg(w, b), imm = b->kind == VS_CONST && t >= 0;
 
     *sa = *sb = 0;
     if (ra)
@@ -403,7 +435,7 @@ static uint32_t jt_pair(JT *w, int t, const JTVal *a, const JTVal *b, uint16_t *
 /* The immediate operand of an instruction. */
 static void jt_imm(JT *w, uint32_t at, int t, uint64_t v)
 {
-    if (t == TD)
+    if (jt_long(t))
         w->c[at + 2].u = v;
     else
         w->c[at + 1].k = (uint32_t)v;
@@ -465,7 +497,7 @@ static int jt_load_op(JT *w, uint32_t base, const JTVal *a, const JTVal *b)
 /* `base`: the first of the ten instructions for the operation */
 static void jt_binary(JT *w, uint32_t base, int t, int type, int swaps)
 {
-    JTVal b = jt_pop(w), a = jt_pop(w), x;
+    JTVal b = jt_pop_low(w), a = jt_pop_low(w), x;
     uint32_t form, at;
     uint16_t sa, sb;
 
@@ -479,7 +511,7 @@ static void jt_binary(JT *w, uint32_t base, int t, int type, int swaps)
         return;
     form = jt_pair(w, t, &a, &b, &sa, &sb);
     jt_mark(w, type);
-    at = jt_op(w, base + 2 * form + 1, form >= 3 && t == TD ? 3 : 2);
+    at = jt_op(w, base + 2 * form + 1, form >= 3 && jt_long(t) ? 3 : 2);
     jt_put(w, at, 0, sa);
     if (form >= 3)
         jt_imm(w, at, t, b.v);
@@ -515,7 +547,7 @@ static const uint16_t jt_cmpj[4] = { JI_W_EQ_JSS, JI_U_EQ_JSS, JI_F_EQ_JSS, JI_D
 static void jt_compare(JT *w, int t, uint32_t k)
 {
     static const uint8_t mirror[10] = { 0, 1, 4, 5, 2, 3, 8, 9, 6, 7 }, ints[10] = { 0, 1, 2, 4, 2, 4, 3, 5, 3, 5 }, floats[6] = { 0, 1, 2, 2, 4, 4 };
-    JTVal b = jt_pop(w), a = jt_pop(w), x;
+    JTVal b = jt_pop_low(w), a = jt_pop_low(w), x;
     uint32_t form, at, op;
     int swap;
     uint16_t sa, sb;
@@ -544,7 +576,7 @@ static void jt_compare(JT *w, int t, uint32_t k)
         x = a, a = b, b = x;
     form = jt_pair(w, t, &a, &b, &sa, &sb);
     jt_mark(w, JWT_I32);
-    at = jt_op(w, jt_cmpv[t] + 5 * op + form, form >= 3 && t == TD ? 3 : 2);
+    at = jt_op(w, jt_cmpv[t] + 5 * op + form, form >= 3 && jt_long(t) ? 3 : 2);
     jt_put(w, at, 0, sa);
     if (form >= 3)
         jt_imm(w, at, t, b.v);
@@ -576,7 +608,7 @@ static JTCond jt_cond(JT *w)
 {
     JTCond q = { 1, 0, 0, 3, TW, 0 };
     int fused = jt_iscmp(w);
-    JTVal e = jt_pop(w);
+    JTVal e = jt_pop_low(w);
 
     if (fused) {
         q = w->cmp;
@@ -654,7 +686,7 @@ static int jt_moves(JT *w, const JTCtl *c, int check)
     for (i = w->sp - n; i < w->sp; i++) {
         JTVal e = w->st[i];
 
-        if (e.kind != VS_HOME || e.home != to) {
+        if (e.kind != VS_HOME || e.home != to || e.low) {
             if (check)
                 return 1;
             jt_store(w, &e, to);
@@ -674,7 +706,11 @@ static void jt_return(JT *w)
     if (f->nr == 1 && e->type != JWT_V128) {
         int cl = jt_class(e->type);
 
-        if (jt_inreg(w, e)) {
+        if (e->low) {
+            jt_store(w, e, e->home);
+            at = jt_op(w, JI_RETSR, 2);
+            w->c[at + 1].y = e->home;
+        } else if (jt_inreg(w, e)) {
             jt_use(w, e);
             at = jt_op(w, cl == CL_R ? JI_RETR : cl == CL_F ? JI_RETF : JI_RETD, 2);
         } else if (e->kind == VS_CONST && cl == CL_R) {
@@ -689,7 +725,7 @@ static void jt_return(JT *w)
     } else {
         op = f->nr != 0 ? JI_RETN : JI_RET;
         for (i = 0; i < f->nr; i++) {
-            if (e[i].kind != VS_HOME)
+            if (e[i].kind != VS_HOME || e[i].low)
                 jt_store(w, &e[i], e[i].home);
             n += jt_width(e[i].type);
         }
@@ -702,6 +738,25 @@ static void jt_return(JT *w)
     w->c[at + 1].x = w->hdr;
 }
 
+/* A jump, which takes a sum just before it along. Returns the half of a cell that says where to. */
+static uint32_t jt_jmp(JT *w)
+{
+    uint32_t at;
+
+    if (w->last != NOWHERE && jt_is(w, JI_W_ADD_SID)) {
+        JWCell c = w->c[w->last + 1];
+
+        w->n = w->last;
+        at = jt_op(w, JI_ADDJMP, 3);
+        jt_put(w, at, 0, c.a);
+        jt_put(w, at, 1, c.b);
+        w->c[at + 2].x = c.k;
+    } else {
+        at = jt_op(w, JI_JMP, 2);
+    }
+    return 2 * at + 3;
+}
+
 /* Go to a label for good. */
 static void jt_goto(JT *w, JTCtl *c)
 {
@@ -710,7 +765,7 @@ static void jt_goto(JT *w, JTCtl *c)
         return;
     }
     jt_moves(w, c, 0);
-    jt_label(w, c, 2 * jt_op(w, JI_JMP, 2) + 3);
+    jt_label(w, c, jt_jmp(w));
 }
 static JTCtl *jt_depth(JT *w, uint32_t d) { return &w->ctl[w->nctl - 1 - d]; }
 
@@ -736,7 +791,7 @@ static void jt_br_if(JT *w, uint32_t d)
 static void jt_truncate(JT *w, uint32_t n)
 {
     while (w->sp > n) {
-        JTVal e = jt_pop(w);
+        JTVal e = jt_pop_low(w);
 
         jt_gone(w, &e);
     }
@@ -769,15 +824,28 @@ static uint64_t jt_sleb(JT *w)
 
 static void jt_table(JT *w)
 {
-    JTVal e = jt_pop(w);
+    JTVal e = jt_pop_low(w);
     uint32_t n = jt_leb(w), at, i, len = 2 + (n + 2) / 2;
-    uint16_t s = jt_src(w, jt_slot(w, &e), 0);
+    uint16_t s = 0, more = 0;
+    int in;
+
+    if (jt_fresh(w, &e) && (jt_is(w, JI_W_ADD_SID) || jt_is(w, JI_W_ADD_RID)) && (int32_t)w->c[w->last + 1].k == (int16_t)w->c[w->last + 1].k) {
+        in = jt_is(w, JI_W_ADD_RID);
+        s = w->c[w->last + 1].a;
+        more = (uint16_t)w->c[w->last + 1].k;
+        jt_undo(w, &e);
+    } else if ((in = jt_inreg(w, &e))) {
+        jt_use(w, &e);
+    } else {
+        s = jt_src(w, jt_slot(w, &e), 0);
+    }
 
     jt_settle(w);
     if (!jt_room(w, &w->c, &w->cap, w->n + len, sizeof(*w->c)))
         return;
-    at = jt_op(w, JI_TABLE, len);
+    at = jt_op(w, in ? JI_TABLE_R : JI_TABLE, len);
     w->c[at + 1].a = s;
+    w->c[at + 1].b = more;
     w->c[at + 1].k = n;
     for (i = 0; i <= n; i++) {
         JTCtl *c = jt_depth(w, jt_leb(w));
@@ -859,7 +927,7 @@ static void jt_else(JT *w)
 
     if (!w->dead) {
         jt_settle_top(w, c->nr);
-        jt_link(w, &c->chain, 2 * jt_op(w, JI_JMP, 2) + 3);
+        jt_link(w, &c->chain, jt_jmp(w));
     }
     jt_bind(w, c->other);
     c->other = 0;
@@ -900,7 +968,7 @@ static void jt_get_local(JT *w, uint32_t i)
 
 static void jt_set_local(JT *w, uint32_t i, int stays)
 {
-    JTVal e = jt_pop(w);
+    JTVal e = jt_pop_low(w);
     JTReg *g = &w->reg[jt_class(e.type)];
     uint32_t s = w->lslot[i];
 
@@ -911,7 +979,12 @@ static void jt_set_local(JT *w, uint32_t i, int stays)
         while (w->lref[i] != 0)
             jt_settle_entry(w, w->lref[i] - 1);
         in = jt_inreg(w, &e);
-        if (in && e.kind == VS_HOME && g->at != NOWHERE && g->at == w->last && s < 65535) {
+        if (e.low) {
+            if (in)
+                jt_use(w, &e);
+            jt_store(w, &e, s);
+            in = 0;                 /* the register has more than the local */
+        } else if (in && e.kind == VS_HOME && g->at != NOWHERE && g->at == w->last && s < 65535) {
             w->c[g->at + 1].hw[g->k] = (uint16_t)s;
             jt_wrote(w, s);
         } else {
@@ -948,7 +1021,7 @@ static void jt_call(JT *w, uint32_t op, uint32_t f, uint32_t tab)
     uint16_t s = 0;
 
     if (ind) {
-        JTVal e = jt_pop(w);
+        JTVal e = jt_pop_low(w);
 
         idx = jt_slot(w, &e);
         args = jt_args(w, t->np);
@@ -1024,6 +1097,33 @@ static void jt_global(JT *w, uint32_t i, int set)
         int in = jt_class(e.type) == CL_R && jt_inreg(w, &e);
         uint16_t s = 0;
 
+        if (op == JI_GL_GET32 && e.type == JWT_I32 && in && w->last != NOWHERE) {
+            uint32_t k = w->undolast;
+            JWCell c = w->c[w->last + 1];
+
+            if (jt_fresh(w, &e) && jt_is(w, JI_W_ADD_SID)) {
+                jt_undo(w, &e);
+                at = jt_op(w, JI_GL_SETA, 3);
+                w->c[at + 1].a = c.a;
+                w->c[at + 1].k = jw_off_global(w->m, i);
+                w->c[at + 2].x = c.k;
+                jt_gone(w, &e);
+                return;
+            }
+            /* the global, less a number, to a local and back */
+            if (e.kind == VS_LOCAL && w->last == w->undo && k != NOWHERE && k + 2 == w->last && w->c[k].u == JW_OPC(JI_GL_GET32).u &&
+                w->c[k + 1].k == jw_off_global(w->m, i) && c.b == w->lslot[e.loc] && (jt_is(w, JI_W_SUB_RID) || jt_is(w, JI_W_ADD_RID))) {
+                uint32_t v = jt_is(w, JI_W_SUB_RID) ? 0 - c.k : c.k;
+
+                w->n = k;
+                at = jt_op(w, JI_GL_STEP, 3);
+                w->c[at + 1].b = c.b;
+                w->c[at + 1].k = jw_off_global(w->m, i);
+                w->c[at + 2].x = v;
+                return;
+            }
+        }
+
         if (in)
             jt_use(w, &e);
         else
@@ -1059,7 +1159,7 @@ static void jt_select(JT *w)
         jt_out_slot(w, at, 2, a.type);
         return;
     }
-    c = jt_pop(w);
+    c = jt_pop_low(w);
     b = jt_pop(w);
     a = jt_pop(w);
     in = b.type != JWT_V128 && jt_inreg(w, &c);
@@ -1128,7 +1228,25 @@ static void jt_load(JT *w, uint32_t base, int type)
 
     jt_leb(w);
     off = jt_leb(w);
-    a = jt_pop(w);
+    a = jt_pop_low(w);
+    if (jt_fresh(w, &a) && (jt_is(w, JI_W_SHL_SID) || jt_is(w, JI_W_SHL_RID))) {
+        static const uint16_t moved[][2] = { { JI_LD32_S, JI_LDY32_S }, { JI_LD64_S, JI_LDY64_S }, { JI_LDF_S, JI_LDYF_S }, { JI_LDD_S, JI_LDYD_S }, { JI_LD16U_S, JI_LDY16U_S } };
+        JWCell c = w->c[w->last + 1];
+        uint32_t i;
+
+        for (i = 0; i < countof(moved); i++)
+            if (moved[i][0] == base) {
+                base = moved[i][1] + 2 * (uint32_t)jt_is(w, JI_W_SHL_RID) + 1;
+                jt_undo(w, &a);
+                jt_mark(w, type);
+                at = jt_op(w, base, 3);
+                w->c[at + 1].a = c.a;
+                w->c[at + 1].k = off;
+                w->c[at + 2].x = c.k & 31;
+                jt_out(w, at, 1, type, base);
+                return;
+            }
+    }
     s = jt_addr(w, &a, &in, 3);
     base += 2 * (uint32_t)in + 1;
     jt_mark(w, type);
@@ -1149,8 +1267,23 @@ static void jt_store_op(JT *w, uint32_t base)
 
     jt_leb(w);
     off = jt_leb(w);
-    v = jt_pop(w);
-    a = jt_pop(w);
+    v = jt_pop_low(w);
+    if (base == JI_ST32_SS && jt_fresh(w, &v) && (jt_is(w, JI_W_ADD_SID) || jt_is(w, JI_W_ADD_RID))) {
+        JWCell c = w->c[w->last + 1];
+
+        op = jt_is(w, JI_W_ADD_RID) ? JI_ST32_RA : JI_ST32_SA;
+        jt_undo(w, &v);
+        a = jt_pop_low(w);
+        s = jt_src(w, jt_slot(w, &a), 1);
+        jt_gone(w, &a);
+        at = jt_op(w, op, 3);
+        w->c[at + 1].a = s;
+        w->c[at + 1].b = c.a;
+        w->c[at + 1].k = off;
+        w->c[at + 2].x = c.k;
+        return;
+    }
+    a = jt_pop_low(w);
     cl = jt_class(v.type);
     s = jt_addr(w, &a, &in, 2);
     vin = jt_inreg(w, &v) && !(cl == CL_R && in == 1);
@@ -1179,11 +1312,11 @@ static void jt_numeric(JT *w, uint32_t op)
 {
     static const uint16_t u32[] = { JI_W_CLZ_S, JI_W_CTZ_S, JI_W_POP_S }, u64[] = { JI_U_CLZ_S, JI_U_CTZ_S, JI_U_POP_S };
     static const struct { uint16_t op; uint8_t type; } conv[] = {
-        { JI_W_WRAP_S, JWT_I32 }, { JI_F_TO_I32_S, JWT_I32 }, { JI_F_TO_U32_S, JWT_I32 }, { JI_D_TO_I32_S, JWT_I32 }, { JI_D_TO_U32_S, JWT_I32 },
+        { 0, JWT_I32 }, { JI_F_TO_I32_S, JWT_I32 }, { JI_F_TO_U32_S, JWT_I32 }, { JI_D_TO_I32_S, JWT_I32 }, { JI_D_TO_U32_S, JWT_I32 },
         { JI_U_SX32_S, JWT_I64 }, { 0, JWT_I64 }, { JI_F_TO_I64_S, JWT_I64 }, { JI_F_TO_U64_S, JWT_I64 }, { JI_D_TO_I64_S, JWT_I64 }, { JI_D_TO_U64_S, JWT_I64 },
         { JI_F_OF_I32_S, JWT_F32 }, { JI_F_OF_U32_S, JWT_F32 }, { JI_F_OF_I64_S, JWT_F32 }, { JI_F_OF_U64_S, JWT_F32 }, { JI_DEMOTE_S, JWT_F32 },
         { JI_D_OF_I32_S, JWT_F64 }, { JI_D_OF_U32_S, JWT_F64 }, { JI_D_OF_I64_S, JWT_F64 }, { JI_D_OF_U64_S, JWT_F64 }, { JI_PROMOTE_S, JWT_F64 },
-        { JI_W_WRAP_S, JWT_I32 }, { 0, JWT_I64 }, { 0, JWT_F32 }, { 0, JWT_F64 },
+        { 0, JWT_I32 }, { 0, JWT_I64 }, { 0, JWT_F32 }, { 0, JWT_F64 },
         { JI_W_SX8_S, JWT_I32 }, { JI_W_SX16_S, JWT_I32 }, { JI_U_SX8_S, JWT_I64 }, { JI_U_SX16_S, JWT_I64 }, { JI_U_SX32_S, JWT_I64 },
     };
 
@@ -1224,12 +1357,17 @@ static void jt_numeric(JT *w, uint32_t op)
     } else {
         JTVal *e = &w->st[w->sp - 1];
 
-        if (op == 0xbc)
-            e->type = JWT_I32;          /* its slot is read, and the upper half cleared */
-        if (conv[op - 0xa7].op != 0)
+        if (conv[op - 0xa7].op != 0) {
             jt_unary(w, conv[op - 0xa7].op, conv[op - 0xa7].type);
-        else
-            e->type = conv[op - 0xa7].type;                 /* the same bits */
+        } else {
+            if (e->low)
+                jt_settle_entry(w, w->sp - 1);
+            e->type = conv[op - 0xa7].type;                 /* the same bits, */
+            if (op == 0xa7 || op == 0xbc) {                 /* or half of them */
+                e->low = e->kind != VS_CONST;
+                e->v = (uint32_t)e->v;
+            }
+        }
     }
 }
 
@@ -1546,7 +1684,7 @@ static void jt_body(JT *w)
         case 0x10: case 0x12: jt_call(w, op & 2, jt_leb(w), 0); break;
         case 0x11: case 0x13: i = jt_leb(w); jt_call(w, 1 | (op & 2), i, jt_leb(w)); break;
         case 0x1a: {
-            JTVal e = jt_pop(w);
+            JTVal e = jt_pop_low(w);
 
             jt_gone(w, &e);
             break;
@@ -1657,7 +1795,7 @@ static JWIFn *jw_translate(const JWModule *m, uint32_t i)
         w->last = NOWHERE;
         if (!w->oom)
             jt_body(w);
-        /* room for one slot too many that is cleared, and for the way to another instance */
+        /* room for three slots too many that are cleared, and for the way to another instance */
         w->c[at + 2].x = w->most + 8;
         if (!w->oom && !w->again) {
             f = malloc(sizeof(*f) + w->n * sizeof(*w->c));
