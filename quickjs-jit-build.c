@@ -1125,7 +1125,7 @@ uint32_t jb_raw(JB *jb, int op, int rep, int type, uint32_t a, uint32_t b, uint3
         g->feats |= GF_SUM;
     else if (op == J_IMUL)
         g->feats |= GF_MUL;
-    else if (op == J_STORE_TA)
+    else if (op == J_STORE_TA || op == J_DV_ST)
         g->feats |= GF_BITOP;
     else if (op >= J_IAND && op <= J_ISHR)
         g->feats |= op == J_ISHL ? GF_BITOP | GF_ROT : GF_BITOP;
@@ -1255,7 +1255,7 @@ uint32_t jb_node(JB *jb, int op, int rep, int type, uint32_t a, uint32_t b, uint
     if (oi->wr & E_KEEP && !(oi->flags & (OF_TERM | OF_CHECK)) && op != J_OSR && op != J_COUNT) {
         jb->effect = 1;
         /* what this code takes for granted is about properties of objects and about globals; the other stores cannot change that */
-        if (op != J_STORE_TA && op != J_STORE_VAR && op != J_STORE_ABS && op != J_FR_ST)
+        if (op != J_STORE_TA && op != J_DV_ST && op != J_STORE_VAR && op != J_STORE_ABS && op != J_FR_ST)
             jb->dirty = 1;
     }
     return id;

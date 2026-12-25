@@ -243,6 +243,7 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l)
     l->cls_bytecode_fn = JS_CLASS_BYTECODE_FUNCTION;
     l->cls_c_fn = JS_CLASS_C_FUNCTION;
     l->cls_proxy = JS_CLASS_PROXY;
+    l->cls_dataview = JS_CLASS_DATAVIEW;
     l->off_shape_proto = offsetof(JSShape, proto);
     l->cls_ta_first = JS_CLASS_UINT8C_ARRAY;
     l->cls_ta_last = JS_CLASS_FLOAT64_ARRAY;
@@ -387,7 +388,8 @@ static const char js_jit_self_src[] =
     "function(f){for(var n=this.length,i=0;i<n;i++)if((i in this)&&!f(this[i],i,this))return false;return true},"
     "function(f){for(var n=this.length,i=0,v;i<n;i++){v=this[i];if(f(v,i,this))return v}},"
     "function(f){for(var n=this.length,i=0;i<n;i++)if(f(this[i],i,this))return i;return -1},"
-    "function(f,a){for(var n=this.length,i=0,r=a;i<n;i++)if(i in this)r=f(r,this[i],i,this);return r},"
+    /* `k`: how many elements were taken already, 1 when the first (or last) one is `a` */
+    "function(f,a,k){for(var n=this.length,r=a,i=k;i<n;i++)if(i in this)r=f(r,this[i],i,this);return r},"
     "function(f,r){for(var n=this.length,i=0;i<n;i++)if(i in this)r[i]=f(this[i],i,this);else delete r[i];return r},"
     "function(f,r){for(var n=this.length,i=0,k=0,v;i<n;i++)if(i in this){v=this[i];if(f(v,i,this))r[k++]=v}r.length=k;return r},"
     /* js_array_sort_small over a copy of the elements: the same comparisons in the same order, and nothing is stored when one throws */
@@ -395,7 +397,7 @@ static const char js_jit_self_src[] =
     "for(l=0,k=i-1;l<k;l++,k--){v=t[l];t[l]=t[k];t[k]=v}}else while(i<n&&!(+f(t[i],t[i-1])<0))i++;"
     "for(;i<n;i++){v=t[i];l=0;k=i;while(l<k){j=l+(k-l>>1);if(+f(v,t[j])<0)k=j;else l=j+1}for(k=i;k>l;k--)t[k]=t[k-1];t[l]=v}}"
     "for(i=0;i<n;i++)this[i]=t[i];return this},"
-    "function(f,a){for(var i=this.length-1,r=a;i>=0;i--)if(i in this)r=f(r,this[i],i,this);return r},"
+    "function(f,a,k){for(var i=this.length-1-k,r=a;i>=0;i--)if(i in this)r=f(r,this[i],i,this);return r},"
     "function(f){for(var i=this.length-1,v;i>=0;i--){v=this[i];if(f(v,i,this))return v}},"
     "function(f){for(var i=this.length-1;i>=0;i--)if(f(this[i],i,this))return i;return -1}]";
 enum { SELF_FOREACH, SELF_SOME, SELF_EVERY, SELF_FIND, SELF_FINDINDEX, SELF_REDUCE, SELF_MAP, SELF_FILTER, SELF_SORT, SELF_REDUCERIGHT, SELF_FINDLAST, SELF_FINDLASTINDEX,
@@ -588,6 +590,21 @@ static int intrin_of(const JSObject *p)
             return JI_STRHAS;
         if (f == (const void *)js_array_slice)
             return p->u.cfunc.magic ? JI_SPLICE : JI_SLICE;
+        if (f == (const void *)js_dataview_getValue || f == (const void *)js_dataview_setValue) {
+            int first = f == (const void *)js_dataview_getValue ? JI_DVGET - TA_I8 : JI_DVSET - TA_I8;
+
+            switch (p->u.cfunc.magic) {
+            case JS_CLASS_INT8_ARRAY: return first + TA_I8;
+            case JS_CLASS_UINT8_ARRAY: return first + TA_U8;
+            case JS_CLASS_INT16_ARRAY: return first + TA_I16;
+            case JS_CLASS_UINT16_ARRAY: return first + TA_U16;
+            case JS_CLASS_INT32_ARRAY: return first + TA_I32;
+            case JS_CLASS_UINT32_ARRAY: return first + TA_U32;
+            case JS_CLASS_FLOAT32_ARRAY: return first + TA_F32;
+            case JS_CLASS_FLOAT64_ARRAY: return first + TA_F64;
+            default: return JI_NONE;
+            }
+        }
         return JI_NONE;
     default:
         return JI_NONE;
@@ -948,6 +965,45 @@ static void take_getter(JSContext *ctx, JSJitJob *job, JSObject *f, JJPicWay *w)
         w->nat = native_of(ctx, f);
 }
 
+/* `super.name` asked of the object `g->holder`: what that or one of its prototypes has. */
+static int take_super(JSContext *ctx, JSJitJob *job, const JSJitGet *g, JJPicWay *w)
+{
+    JSRuntime *rt = ctx->rt;
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    JSObject *q, *f;
+    int n = 0;
+
+    memset(w, 0, sizeof(*w));
+    w->hshape = w->mshape = w->shape = -1;
+    w->atom = g->atom;
+    w->holder = g->holder;
+    w->watched = 1;
+    for (q = g->holder; ; q = q->shape->proto) {
+        if (q == NULL || q->is_exotic || ++n > JIT_CHAIN || !jit_ref(rt, &job->co->refs, JIT_OBJVAL(q)))
+            return 0;
+        prs = find_own_property(&pr, q, g->atom);
+        if (prs != NULL)
+            break;
+        if (!watch_link(ctx, job->co, q, g->atom))
+            return 0;
+    }
+    if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && (f = JS_PR_GS(pr).getter) != NULL) {
+        if (!jit_ref(rt, &job->co->refs, JIT_OBJVAL(f)) || !watch_accessor(ctx, job->co, q, g->atom, f, 1))
+            return 0;
+        w->kind = JP_GETTER;
+        take_getter(ctx, job, f, w);
+        return 1;
+    }
+    if ((prs->flags & JS_PROP_TMASK) || rt->jit->flips[JIT_FLIP(q, g->atom)] >= JIT_FLIPS_MAX || !jit_ref(rt, &job->co->refs, pr->u.value) ||
+        !watch_value(ctx, job->co, q, g->atom, pr->u.value))
+        return 0;
+    w->kind = JP_OBJ;
+    memcpy(&w->val, &pr->u.value, 8);
+    w->valbc = jit_bc_of(pr->u.value);
+    return 1;
+}
+
 /* A getter on the prototype chain, or a name that no object of the chain has. */
 static int take_get(JSContext *ctx, JSJitJob *job, const JSJitGet *g, JJPicWay *w)
 {
@@ -1102,7 +1158,7 @@ static void take_sites(JSContext *ctx, JSJitJob *job, JJFn *fn, JSFunctionByteco
         JJSite *t;
 
         if (g->site >= JIT_SUPER_AT(0)) {
-            if (!g->many && fn->supers != NULL && take_get(ctx, job, g, &fn->supers[fn->nsupers].w)) {
+            if (!g->many && fn->supers != NULL && take_super(ctx, job, g, &fn->supers[fn->nsupers].w)) {
                 fn->supers[fn->nsupers].w.mid = rt->atom_array[g->atom];
                 fn->supers[fn->nsupers++].pc = g->site & 0x7fffffff;
             }
@@ -1412,7 +1468,7 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
             c->selffn = take_fn(ctx, job, s->u.func.function_bytecode, 1);
             c->selfobj = s;
             jit_self_name(ctx, t->fobj);
-            c->selfargs = k == SELF_REDUCE || k == SELF_REDUCERIGHT ? 2 : 1;
+            c->selfargs = k == SELF_REDUCE ? 2 : k == SELF_REDUCERIGHT ? 3 : 1;
             c->selfchk = k == SELF_MAP || k == SELF_FILTER ? JH_ARR_PRISTINE : k == SELF_SORT ? JH_SORT_TAKE : 0;
         }
     }

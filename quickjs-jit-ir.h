@@ -182,10 +182,12 @@ typedef struct JJTpl {
     int32_t from[2], to[2];
 } JJTpl;
 
+enum { TA_U8C, TA_I8, TA_U8, TA_I16, TA_U16, TA_I32, TA_U32, TA_F32, TA_F64, TA_NONE };
 enum { JC_NONE, JC_JS, JC_NATIVE };
 enum {
     JI_NONE, JI_FLOOR, JI_CEIL, JI_TRUNC, JI_ROUND, JI_ABS, JI_SQRT, JI_MIN, JI_MAX, JI_IMUL, JI_POW, JI_CHARCODEAT, JI_ISARRAY,
     JI_CODEPOINTAT, JI_CHARAT, JI_FROMCHARCODE, JI_CLZ32, JI_OBJIS, JI_PARSEINT, JI_PUSH, JI_POP, JI_FNCALL, JI_ARRAY, JI_MAPGET, JI_MAPHAS, JI_GENNEXT, JI_REMATCH, JI_RERUN, JI_REPLACE, JI_SLICE, JI_SPLICE, JI_CONCAT, JI_INDEXOF, JI_SHIFT, JI_SUBSTR, JI_STRHAS, JI_ISINT, JI_ISSAFE, JI_ISNAN, JI_ISFINITE, JI_GISNAN, JI_GISFINITE,
+    JI_DVGET, JI_DVGET_END = JI_DVGET + TA_F64 - TA_I8, JI_DVSET, JI_DVSET_END = JI_DVSET + TA_F64 - TA_I8,     /* of a DataView, by the kind of number */
     JI_F1, JI_F2,                   /* any other builtin on one or two doubles, called through its function object */
 };
 
@@ -214,7 +216,7 @@ typedef struct JJCallee {
     const void *selfobj;
     const void *only;               /* the only function object made of the JS function, or NULL */
     int32_t selffn;                 /* -1: none */
-    uint8_t selfargs, selfchk;      /* arguments the JS version is for; it fills an array made before it starts (JH_ARR_PRISTINE) */
+    uint8_t selfargs, selfchk;      /* arguments the JS version is for, 2 and 3: reduce and reduceRight; it fills an array made before it starts (JH_ARR_PRISTINE) */
     const void *cfn;
     const JJTpl *tpl;               /* a field initializer that only defines constants; or NULL */
     uint8_t used;
@@ -345,7 +347,7 @@ typedef struct JJLayout {
     int32_t off_bc_jitnat, off_bc_jitany, off_bc_nargs, off_bc_realm;
     int32_t off_shape_proto;
     uint16_t cls_proxy;
-    uint16_t cls_forin, cls_object, cls_array, cls_bytecode_fn, cls_c_fn, cls_ta_first, cls_ta_last;
+    uint16_t cls_forin, cls_object, cls_array, cls_bytecode_fn, cls_c_fn, cls_ta_first, cls_ta_last, cls_dataview;
     uint8_t ta_kind[16];                        /* element kind per typed array class, from cls_ta_first */
     const void *step_out;                       /* where a helper leaves its second result and the ones after it */
     int (*regexp_keeps)(uint64_t bc);           /* what calls with a regexp of that bytecode leave in its lastIndex: 0 nothing, 1 only `test` and `exec`, 2 all */
@@ -370,7 +372,6 @@ typedef struct JJLayout {
     uint8_t ta_frozen;                          /* a buffer that cannot be written exists: stores into typed arrays ask the engine */
 } JJLayout;
 
-enum { TA_U8C, TA_I8, TA_U8, TA_I16, TA_U16, TA_I32, TA_U32, TA_F32, TA_F64, TA_NONE };
 
 /* What reading or storing a property does to an object of a shape, for sites that met too many shapes to name them: the property at `off`,
    or, with `to`, the shape the object has after the property was added there. */
@@ -562,6 +563,7 @@ enum {
     X(ISAR, R_I32, 0, 0, OF_PURE) \
     X(ISHR, R_I32, 0, 0, OF_PURE) \
     X(IROR, R_I32, 0, 0, OF_PURE) /* to the right by aux */ \
+    X(CLZ, R_I32, 0, 0, OF_PURE) /* the zero bits at the top */ \
     X(CHECK_NONNEG, R_I32, 0, 0, OF_PURE | OF_CHECK) \
     X(ICMP, R_BOOL, 0, 0, OF_PURE) /* aux: JCC_* */ \
     X(FCMP, R_BOOL, 0, 0, OF_PURE) \
@@ -597,6 +599,8 @@ enum {
     X(LOAD_CLASS, R_I32, 0, 0, OF_PURE) /* the object's class, which never changes */ \
     X(LOAD_ELEM, R_TAG, E_ELEMS, 0, OF_PURE | OF_CHECK) /* a hole leaves the code */ \
     X(LOAD_TA, R_I32, E_ELEMS, 0, OF_PURE) /* aux: TA_*; float kinds give R_F64 */ \
+    X(DV_LD, R_I32, E_ELEMS, 0, 0) /* bytes, offset, the view; aux: TA_* | swap the bytes << 8; float kinds give R_F64. Behind its checks */ \
+    X(DV_ST, R_NONE, 0, E_ELEMS | E_KEEP, 0) /* bytes, offset, value; aux as above */ \
     X(STORE_TA, R_NONE, 0, E_ELEMS | E_KEEP, 0) \
     X(STORE_NUM, R_NONE, 0, E_ELEMS | E_KEEP, 0) /* elements, index, value: a number over a number; aux 1: an int over an int, whose tag stays */ \
     X(STORE_SLOT, R_NONE, 0, E_SLOT | E_KEEP, OF_COLD) /* object, value; aux: offset */ \

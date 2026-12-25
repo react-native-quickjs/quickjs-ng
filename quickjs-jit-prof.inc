@@ -413,6 +413,7 @@ static int prof_super(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue o, JSVal
     JSProperty *pr;
     JSShapeProperty *prs;
     JSJitGet *g;
+    JSObject *p;
     JSAtom atom;
     uint32_t i;
 
@@ -426,8 +427,10 @@ static int prof_super(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue o, JSVal
             return 1;
         }
     atom = js_get_atom_index(rt, JS_VALUE_GET_STRING(key));
-    prs = JS_VALUE_GET_OBJ(o)->is_exotic ? NULL : find_own_property(&pr, JS_VALUE_GET_OBJ(o), atom);
-    if (prs == NULL || (prs->flags & JS_PROP_TMASK) || !jit_room(rt, &jf->gets, sizeof(jf->gets[0]), &jf->cgets, jf->ngets + 1))
+    for (p = JS_VALUE_GET_OBJ(o), prs = NULL; p != NULL && !p->is_exotic && (prs = find_own_property(&pr, p, atom)) == NULL; p = p->shape->proto)
+        ;
+    if (prs == NULL || ((prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL && ((prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || JS_PR_GS(pr).getter == NULL)) ||
+        !jit_room(rt, &jf->gets, sizeof(jf->gets[0]), &jf->cgets, jf->ngets + 1))
         return 0;
     js_fnbc_gc_force_trace(rt, jf->b);
     g = &jf->gets[jf->ngets++];

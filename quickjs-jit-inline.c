@@ -337,6 +337,59 @@ static uint32_t new_array(JB *jb, uint32_t callee, const uint32_t *args, int arg
     return jb_call(jb, J_CALL_A, JH_ARRAY_FROM, R_OBJ, JT_OBJ, 2 + argc, w);
 }
 
+/* The methods of a DataView: the check of its class, one of the place, and the load or store itself. */
+static uint32_t view_access(JB *jb, int id, uint32_t thisv, const uint32_t *args, int argc)
+{
+    JGraph *g = jb->g;
+    int put = id >= JI_DVSET, kind = id - (put ? JI_DVSET : JI_DVGET) + TA_I8, fb = jb->inst->fn->fb[jb->pc];
+    int size = kind == TA_F64 ? 8 : kind >= TA_I32 ? 4 : kind >= TA_I16 ? 2 : 1, swap = size > 1;
+    uint32_t o, k, n, e, v = JN_NONE, r;
+
+    if (argc < 1 + put || jb->effect || (fb & (JF_NONNUM | JF_TYPE | JF_SHAPE | JF_BOUNDS)) || !(jj_at(g, thisv)->type & JT_OBJ) || !(jj_at(g, args[0])->type & JT_NUM) ||
+        (put && (!(jj_at(g, args[1])->type & JT_NUM) || g->lay->ta_frozen)))
+        return JN_NONE;
+    if (size > 1 && argc > 1 + put) {
+        const JNode *x = jj_at(g, jb_res(jb, args[1 + put]));
+
+        if (x->op == J_CONST_BOOL)
+            swap = x->aux == 0;
+        else if (x->op == J_CONST && (g->consts.v[x->aux] == JJ_TRUE || g->consts.v[x->aux] == JJ_FALSE || g->consts.v[x->aux] == JJ_UNDEFINED))
+            swap = g->consts.v[x->aux] != JJ_TRUE;
+        else
+            return JN_NONE;
+    }
+    o = jb_obj(jb, thisv);
+    if (jb->dead)
+        return o;
+    jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o, JN_NONE, g->lay->cls_dataview, JX_SHAPE);
+    k = jb_int(jb, args[0]);
+    if (put && !jb->dead)
+        v = kind >= TA_F32 ? jb_dbl(jb, args[1]) : jb_to_int32(jb, args[1], fb);
+    if (jb->dead)
+        return o;
+    n = jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0);
+    if (size == 1) {
+        jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, k, n, 0, JX_BOUNDS);
+    } else {
+        k = jb_check(jb, J_CHECK_NONNEG, R_I32, JT_INT, k, JN_NONE, 0, JX_BOUNDS);
+        jb_check(jb, J_CHECK_LE, R_NONE, 0, k, jb_node(jb, J_ISUBW, R_I32, JT_INT, n, jb_i32(jb, size), JN_NONE, 0), 0, JX_BOUNDS);
+    }
+    e = jb_node(jb, J_LOAD_ELEMS, R_PTR, 0, o, JN_NONE, JN_NONE, 0);
+    if (!put) {
+        r = jb_node(jb, J_DV_LD, kind >= TA_F32 ? R_F64 : R_I32, kind >= TA_F32 ? JT_DBL : JT_INT, e, k, o, (uint32_t)(kind | swap << 8));
+        if (kind == TA_U32)
+            r = jb_node(jb, J_U32_TO_F64, R_F64, JT_NUM, r, JN_NONE, JN_NONE, 0);
+        return r;
+    }
+    jb_node(jb, J_DV_ST, R_NONE, 0, e, k, v, (uint32_t)(kind | swap << 8));
+    if (!g->failed) {
+        /* the view must outlive the pointer into its buffer */
+        jb_raw(jb, J_CHECK_OBJ, R_OBJ, JT_OBJ, o, JN_NONE, JN_NONE, 1);
+        jj_at(g, g->n.n - 1)->flags |= NF_KNOWN;
+    }
+    return jb_undef(jb);
+}
+
 /* A native function with a graph fragment. The callee was checked. JN_NONE: no fragment for these operands. */
 static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint32_t thisv, const uint32_t *args, int argc)
 {
@@ -344,6 +397,8 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
     int fb = jb->inst->fn->fb[jb->pc], k;
     uint32_t a, b;
 
+    if (id >= JI_DVGET && id <= JI_DVSET_END)
+        return view_access(jb, id, thisv, args, argc);
     if (id == JI_MAPGET || id == JI_MAPHAS) {
         uint32_t c[3];
 
@@ -595,8 +650,10 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
         return jb_call(jb, J_CALL_P, JH_FROM_CHAR, R_TAG, JT_STR, 1, c);
     }
     case JI_CLZ32:
-        a = jb_to_int32(jb, a, fb | JF_FLOAT);
-        return jb_int(jb, jb_node(jb, J_FCALL, R_F64, JT_DBL, jb_dbl(jb, a), JN_NONE, JN_NONE, JH_CLZ32));
+        a = jb_node(jb, J_CLZ, R_I32, JT_INT, jb_to_int32(jb, a, fb | JF_FLOAT), JN_NONE, JN_NONE, 0);
+        if (!g->failed)
+            jj_at(g, a)->flags |= NF_NONNEG;
+        return a;
     case JI_PARSEINT:
         /* the digits of an int are the int; the text of a double may have an exponent */
         return argc != 1 ? JN_NONE : jj_at(g, a)->rep == R_I32 || jj_at(g, a)->type == JT_INT ? jb_int(jb, a) :
@@ -767,7 +824,7 @@ uint32_t jb_getter(JB *jb, const JJPicWay *w, uint32_t o)
     if (bc != NULL && callee_of(jb, bc, &t) && jb->nextra == 0 &&
         (op == ROP_get_field || op == ROP_get_field_own || op == ROP_get_field2 || op == ROP_get_field2_own || op == ROP_get_local_field ||
          op == ROP_get_local_field_0 || op == ROP_get_local_field_1 || op == ROP_get_local_field_2 || op == ROP_get_local_field_3 ||
-         op == ROP_get_arg_field || op == ROP_get_this_field || op == ROP_get_this_field2))
+         op == ROP_super_get || op == ROP_get_arg_field || op == ROP_get_this_field || op == ROP_get_this_field2))
         return call_target(jb, &t, jb_obj(jb, f), o, NULL, 0, jb->ins->v[0], 0);
     if ((r = native_call(jb, w->nat, f, o, NULL, 0)) != JN_NONE)
         return r;
@@ -799,7 +856,7 @@ static uint32_t self_hosted(JB *jb, const JJCallee *t, uint32_t thisv, uint32_t 
     JJCallee self;
     int k;
 
-    if (t->selffn < 0 || t->extra == NULL || argc != t->selfargs || jb->effect || (jb->inst->fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE)) ||
+    if (t->selffn < 0 || t->extra == NULL || (t->selfargs == 1 ? argc != 1 : argc != 2 && (argc != 1 || (jb->inst->fn->fb[jb->pc] & JF_BOUNDS))) || jb->effect || (jb->inst->fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE)) ||
         !(jj_at(g, thisv)->type & JT_OBJ) || !(jj_at(g, args[0])->type & JT_OBJ) ||
         (jb_virt(jb, args[0]) != NULL && jb_vfunc_of(jb, args[0]) == NULL))
         return JN_NONE;
@@ -826,6 +883,22 @@ static uint32_t self_hosted(JB *jb, const JJCallee *t, uint32_t thisv, uint32_t 
     a[0] = cb;
     for (k = 1; k < argc; k++)
         a[k] = args[k];
+    if (t->selfargs > 1) {
+        a[2] = jb_i32(jb, argc == 1);
+        if (argc == 1) {
+            /* it starts with the first or last element, which is there */
+            uint32_t n, i = jb_i32(jb, 0);
+
+            if (t->selfargs == 3)
+                jb_check(jb, J_CHECK_END, R_NONE, 0, thisv, JN_NONE, 0, JX_BOUNDS);
+            n = jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, thisv, JN_NONE, JN_NONE, 0);
+            if (t->selfargs == 3)
+                i = jb_node(jb, J_ISUBW, R_I32, JT_INT, n, jb_i32(jb, 1), JN_NONE, 0);
+            jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, i, n, 0, JX_BOUNDS);
+            a[1] = jb_check3(jb, J_LOAD_ELEM, R_TAG, JT_ANY, jb_node(jb, J_LOAD_ELEMS, R_PTR, 0, thisv, JN_NONE, JN_NONE, 0), i, thisv, 0, JX_BOUNDS);
+        }
+        argc = 3;
+    }
     if (t->selfchk) {
         /* the array the result goes into, already as long as it can get, or a copy to be sorted; null when a subclass or a replaced species
            has a say, or for more elements than a simple sort is good for */

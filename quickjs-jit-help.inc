@@ -3222,6 +3222,20 @@ static JSValue jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue in
     JSRegCtl c;
     int e, done;
 
+    if (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(next) == JS_TAG_OBJECT) {
+        JSObject *t = JS_VALUE_GET_OBJ(it), *f = JS_VALUE_GET_OBJ(next);
+
+        if ((t->class_id == JS_CLASS_MAP_ITERATOR || t->class_id == JS_CLASS_SET_ITERATOR) && f->class_id == JS_CLASS_C_FUNCTION &&
+            f->u.cfunc.cproto == JS_CFUNC_iterator_next && f->u.cfunc.c_function.iterator_next == js_map_iterator_next &&
+            t->class_id == JS_CLASS_MAP_ITERATOR + f->u.cfunc.magic && t->u.map_iterator_data->kind != JS_ITERATOR_KIND_KEY_AND_VALUE) {
+            /* the next key or value: nothing is made, and nothing of the program runs */
+            JSValue v = js_map_iterator_next(ctx, it, 0, NULL, &done, f->u.cfunc.magic);
+
+            J->step_out[0] = index;
+            J->step_out[1] = done ? JS_UNDEFINED : it;
+            return done ? JS_UNINITIALIZED : jit_out(ctx, v);
+        }
+    }
     c.kind = REG_CTL_ITER;
     c.reg = -1;
     c.pc = (uint32_t)JS_VALUE_GET_INT(index);

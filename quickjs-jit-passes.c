@@ -898,6 +898,11 @@ void jj_range(JGraph *g, uint32_t n, int64_t *lo, int64_t *hi, int depth)
     }
     if (x->flags & NF_NONNEG)
         *lo = 0;
+    if (x->op == J_CLZ) {
+        *lo = 0;
+        *hi = 32;
+        return;
+    }
     if (x->op == J_CHARCODE || x->op == J_ICLAMP8 || (x->op == J_LOAD_TA && x->aux <= TA_U16)) {
         int k = x->op == J_CHARCODE ? TA_U16 : x->op == J_ICLAMP8 ? TA_U8 : (int)x->aux;
 
@@ -3491,7 +3496,7 @@ static void quiet_polls(JGraph *g)
             if (x->op == J_POLL)
                 any = 1;
             else if (!parks[g->b.v[b].loop] && ((jj_ops[x->op].flags & (OF_CALL | OF_JCALL)) || (jj_ops[x->op].wr & (E_ANY | E_KEEP))) &&
-                     !(jj_ops[x->op].flags & OF_TERM) && x->op != J_STORE_TA && x->op != J_STORE_NUM && x->op != J_FCALL && x->op != J_FCALLP)
+                     !(jj_ops[x->op].flags & OF_TERM) && x->op != J_STORE_TA && x->op != J_DV_ST && x->op != J_STORE_NUM && x->op != J_FCALL && x->op != J_FCALLP)
                 for (k = g->b.v[b].loop; k != 0; k = g->loops.v[k - 1].parent)
                     parks[k] = 1;
         }

@@ -970,7 +970,7 @@ void jf_translate(JB *jb, Inst *in, const JIns *s)
             a[k] = jf_load_reg(jb, in, (uint32_t)v[k == 0 ? 2 : k == 1 ? 3 : 1]);
         for (k = 0; k < (int)in->fn->nsupers && in->fn->supers[k].pc != s->pc; k++)
             ;
-        if (k < (int)in->fn->nsupers && in->fn->supers[k].w.kind == JP_OBJ && !jb->effect && !(in->fn->fb[s->pc] & JF_SHAPE)) {
+        if (k < (int)in->fn->nsupers && !jb->effect && !(in->fn->fb[s->pc] & JF_SHAPE)) {
             const JJPicWay *w = &in->fn->supers[k].w;
             const JNode *key = jj_at(jb->g, jb_res(jb, a[1]));
 
@@ -980,8 +980,11 @@ void jf_translate(JB *jb, Inst *in, const JIns *s)
                 if (jb->dead)
                     return;
                 jb_check(jb, J_CHECK_IS, R_NONE, 0, r, JN_NONE, jb_const_index(jb, (uint64_t)(uintptr_t)w->holder), JX_SHAPE);
-                if (!jb->g->failed && !jb->dead)
-                    jf_store_reg(jb, in, (uint32_t)v[0], jb_const(jb, w->val));
+                if (!jb->g->failed && !jb->dead) {
+                    r = w->kind == JP_GETTER ? jb_getter(jb, w, a[2]) : jb_const(jb, w->val);
+                    if (!jb->g->failed && !jb->dead)
+                        jf_store_reg(jb, in, (uint32_t)v[0], r);
+                }
                 return;
             }
         }

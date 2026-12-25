@@ -1187,6 +1187,39 @@ void ja_vred(JAsm *A, int op, int d, int a)
     sse(A, 0x66, 0, 0x7e, JF_S0, d);
 }
 
+void ja_bits(JAsm *A, int op, int w, int d, int a)
+{
+    if (op == JB_SWAP) {
+        if (d != a)
+            ja_mov(A, d, a);
+        rex(A, w, 0, 0, d, 0);
+        b1(A, 0x0f);
+        b1(A, 0xc8 | (d & 7));
+        return;
+    }
+    /* bsr leaves its result alone for 0, and says so */
+    rex(A, 0, JR_S1, 0, a, 0);
+    b1(A, 0x0f);
+    b1(A, 0xbd);
+    modrm(A, 3, JR_S1, a);
+    rex(A, 0, 0, 0, JR_S0, 0);
+    b1(A, 0xb8 | (JR_S0 & 7));              /* mov, which leaves the flags */
+    b1(A, 63); b1(A, 0); b1(A, 0); b1(A, 0);
+    ja_cmov(A, JCC_EQ, JR_S1, JR_S0);
+    ja_opi(A, JA_XOR, 0, d, JR_S1, 31);
+}
+
+void ja_single(JAsm *A, int to, int g, int f)
+{
+    if (to) {
+        sse(A, 0xf2, 0, 0x5a, JF_S0, f);    /* cvtsd2ss */
+        sse(A, 0x66, 0, 0x7e, JF_S0, g);
+    } else {
+        sse(A, 0x66, 0, 0x6e, f, g);
+        sse(A, 0xf3, 0, 0x5a, f, f);        /* cvtss2sd */
+    }
+}
+
 void ja_g2f(JAsm *A, int d, int s) { sse(A, 0x66, 1, 0x6e, d, s); }
 void ja_f2g(JAsm *A, int d, int s) { sse(A, 0x66, 1, 0x7e, s, d); }
 

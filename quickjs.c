@@ -30354,6 +30354,7 @@ static no_inline JSValue js_args_apply_reified(JSContext *ctx, JSValue *slot,
      order.
    - no enumerable symbol key and no VARREF: the pinned walk yields names
      directly. */
+static bool js_shape_try_hash(JSContext *ctx, JSShape *sh);
 static bool js_for_in_try_pin(JSContext *ctx, JSForInIterator *it, JSObject *p)
 {
     JSRuntime *rt = ctx->rt;
@@ -30365,7 +30366,7 @@ static bool js_for_in_try_pin(JSContext *ctx, JSForInIterator *it, JSObject *p)
 
     if (p->class_id != JS_CLASS_OBJECT || p->fast_array || p->is_exotic)
         return false;
-    if (!sh->is_hashed)
+    if (!sh->is_hashed && !js_shape_try_hash(ctx, sh))
         return false;
     /* Per-shape admission, memoized. Low address bits carry no entropy and are
        shifted off. Both verdicts are recorded so a rejected shape is not
@@ -31035,6 +31036,8 @@ static bool js_array_iter_return_possible_walk(JSContext *ctx)
 static bool js_array_iteration_pristine(JSContext *ctx, JSObject *arr);
 static bool js_array_iteration_plain(JSContext *ctx, JSObject *arr, uint32_t *plen);
 static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
+static JSValue js_dataview_getValue(JSContext *ctx, JSValueConst this_obj, int argc, JSValueConst *argv, int class_id);
+static JSValue js_dataview_setValue(JSContext *ctx, JSValueConst this_obj, int argc, JSValueConst *argv, int class_id);
 static JSValue js_create_array_iterator(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
 static JSValue js_string_iterator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
 /* The walk's answer, kept for the context while aot_pic_epoch has not moved: every write that can change what a prototype holds, and every
@@ -129556,10 +129559,8 @@ static void js_array_buffer_finalizer(JSRuntime *rt, JSValueConst val)
             ta->link.next = NULL;
             p1 = ta->obj;
             /* Note: the typed array length and offset fields are not modified */
-            if (p1->class_id != JS_CLASS_DATAVIEW) {
-                p1->u.array.count = 0;
-                p1->u.array.u.ptr = NULL;
-            }
+            p1->u.array.count = 0;
+            p1->u.array.u.ptr = NULL;
         }
         if (abuf->shared && rt->sab_funcs.sab_free) {
             rt->sab_funcs.sab_free(rt->sab_funcs.sab_opaque, abuf->data);
@@ -129684,10 +129685,8 @@ void JS_DetachArrayBuffer(JSContext *ctx, JSValueConst obj)
         ta = list_entry(el, JSTypedArray, link);
         p = ta->obj;
         /* Note: the typed array length and offset fields are not modified */
-        if (p->class_id != JS_CLASS_DATAVIEW) {
-            p->u.array.count = 0;
-            p->u.array.u.ptr = NULL;
-        }
+        p->u.array.count = 0;
+        p->u.array.u.ptr = NULL;
     }
 }
 
@@ -132396,6 +132395,11 @@ static JSValue js_dataview_constructor(JSContext *ctx,
     ta->track_rab = track_rab;
     list_add_tail(&ta->link, &abuf->array_list);
     p->u.typed_array = ta;
+    if (!array_buffer_is_resizable(abuf) && len <= INT32_MAX) {
+        /* the bytes for compiled code, as those of a typed array; none when they may move or their number may change */
+        p->u.array.u.ptr = abuf->data + offset;
+        p->u.array.count = (uint32_t)len;
+    }
     return obj;
 }
 

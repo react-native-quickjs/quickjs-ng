@@ -655,6 +655,22 @@ void ja_f2wrap(JAsm *A, int d, int a, uint32_t cold)
     ja_mov32(A, d, JR_S0);
 }
 
+void ja_bits(JAsm *A, int op, int w, int d, int a)
+{
+    w4(A, (op == JB_CLZ ? 0x5ac01000u : w ? 0xdac00c00u : 0x5ac00800u) | (uint32_t)a << 5 | (uint32_t)d);
+}
+
+void ja_single(JAsm *A, int to, int g, int f)
+{
+    if (to) {
+        w4(A, 0x1e624000u | (uint32_t)f << 5 | JF_S0);
+        w4(A, 0x1e260000u | (uint32_t)JF_S0 << 5 | (uint32_t)g);
+    } else {
+        w4(A, 0x1e270000u | (uint32_t)g << 5 | (uint32_t)f);
+        w4(A, 0x1e22c000u | (uint32_t)f << 5 | (uint32_t)f);
+    }
+}
+
 void ja_g2f(JAsm *A, int d, int s) { w4(A, 0x9e670000u | (uint32_t)s << 5 | (uint32_t)d); }
 void ja_f2g(JAsm *A, int d, int s) { w4(A, 0x9e660000u | (uint32_t)s << 5 | (uint32_t)d); }
 

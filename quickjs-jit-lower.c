@@ -4306,6 +4306,71 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
             gput(l, n, d);
         }
         break;
+    case J_DV_LD: {
+        int kind = (int)(x->aux & 255), swap = (int)(x->aux >> 8);
+
+        ja_lea(A, JR_S1, gp(l, x->in[0], JR_S0), gp(l, x->in[1], JR_S1), 0, 0);
+        if (kind >= TA_F32) {
+            d = fdst(l, n, JF_S0);
+            if (kind == TA_F64 && !swap) {
+                ja_fld(A, d, JR_S1, 0);
+            } else {
+                ja_ld(A, kind == TA_F64 ? JSZ_64 : JSZ_32, JR_S0, JR_S1, 0);
+                if (swap)
+                    ja_bits(A, JB_SWAP, kind == TA_F64, JR_S0, JR_S0);
+                if (kind == TA_F64)
+                    ja_g2f(A, d, JR_S0);
+                else
+                    ja_single(A, 0, JR_S0, d);
+            }
+            fput(l, n, d);
+            break;
+        }
+        d = gdst(l, n, JR_S0);
+        ja_ld(A, swap && kind <= TA_U16 ? JSZ_16 : ta_size(kind), d, JR_S1, 0);
+        if (swap) {
+            ja_bits(A, JB_SWAP, 0, d, d);
+            if (kind <= TA_U16)
+                ja_opi(A, kind == TA_I16 ? JA_SAR : JA_SHR, 0, d, d, 16);
+        }
+        gput(l, n, d);
+        break;
+    }
+    case J_DV_ST: {
+        int kind = (int)(x->aux & 255), swap = (int)(x->aux >> 8), v;
+
+        ja_lea(A, JR_S1, gp(l, x->in[0], JR_S0), gp(l, x->in[1], JR_S1), 0, 0);
+        if (kind >= TA_F32) {
+            v = fpr(l, x->in[2], JF_S1);
+            if (kind == TA_F64 && !swap) {
+                ja_fst(A, v, JR_S1, 0);
+                break;
+            }
+            if (kind == TA_F64)
+                ja_f2g(A, JR_S0, v);
+            else
+                ja_single(A, 1, JR_S0, v);
+            if (swap)
+                ja_bits(A, JB_SWAP, kind == TA_F64, JR_S0, JR_S0);
+            ja_st(A, kind == TA_F64 ? JSZ_64 : JSZ_32, JR_S0, JR_S1, 0);
+            break;
+        }
+        v = gp(l, x->in[2], JR_S0);
+        if (swap) {
+            ja_bits(A, JB_SWAP, 0, JR_S0, v);
+            v = JR_S0;
+            if (kind <= TA_U16)
+                ja_opi(A, JA_SHR, 0, v, v, 16);
+        }
+        ja_st(A, ta_size(kind), v, JR_S1, 0);
+        break;
+    }
+    case J_CLZ:
+        a = gp(l, x->in[0], JR_S0);
+        d = gdst(l, n, JR_S0);
+        ja_bits(A, JB_CLZ, 0, d, a);
+        gput(l, n, d);
+        break;
     case J_STORE_NUM: {
         int v = l->al->loc[x->in[2]].reg, sz = x->aux ? JSZ_32 : JSZ_64;
 
