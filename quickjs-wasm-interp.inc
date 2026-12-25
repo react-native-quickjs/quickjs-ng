@@ -200,7 +200,7 @@ static inline float jw_sqrtf(float x) { return sqrtf(x); }
 static uint32_t jw_words(const JWFunc *f, int results)
 {
     const JWType *t = jw_type_of(f);
-    const uint8_t *v = results ? t->v + t->np : t->v;
+    const JWVal *v = results ? t->v + t->np : t->v;
     uint32_t i, n = results ? t->nr : t->np, k = n;
 
     if (t->vec)
@@ -278,7 +278,7 @@ static __attribute__((noinline)) const JWCell *jw_catch(JWInstance *in, JWSlot *
 static const JWCell jw_thrown[1];
 
 /* Instructions that are done by a function, by the numbers the ones behind the prefix 0xfc have, and some more. */
-enum { JWOT_TABGET = 32, JWOT_TABSET, JWOT_REFFUNC, JWOT_GLOBSET, JWOT_MEMGROW };
+enum { JWOT_TABGET = 32, JWOT_TABSET, JWOT_REFFUNC, JWOT_GLOBSET, JWOT_MEMGROW, JWOT_NONNULL };
 static __attribute__((noinline)) void jw_other(JWInstance *in, JWSlot *a, uint32_t op, uint32_t i, uint32_t j)
 {
     switch (op) {
@@ -302,6 +302,10 @@ static __attribute__((noinline)) void jw_other(JWInstance *in, JWSlot *a, uint32
     }
     case JWOT_TABSET: jwh_TAB_SET(in, i, a[0].w, a[1].u); break;
     case JWOT_REFFUNC: a[0].u = jwh_REF_FUNC(in, i); break;
+    case JWOT_NONNULL:
+        if (a[0].u == 0 || a[0].u == (uint64_t)JS_NULL)
+            jw_trap(in, JWTR_NULL);
+        break;
     case JWOT_GLOBSET: jwh_GLOBAL_SET(in, i, a[0].u); break;
     default: a[0].u = jwh_MEM_GROW(in, a[0].w); break;
     }
@@ -501,7 +505,7 @@ static const JWCell *jw_reach(JWFunc *f, JWSlot *a, const JWCell *at)
     const void *code = f->code;
     JWStore *st;
     const JWType *t;
-    const uint8_t *rt_;
+    const JWVal *rt_;
     const uint64_t *buf;
     uint32_t i, n, k;
     JWRegs r;
@@ -565,7 +569,7 @@ static const JWCell *jw_reach(JWFunc *f, JWSlot *a, const JWCell *at)
 static uint64_t jw_interp(JWFunc *f, JWRegs *r, const uint64_t *stk)
 {
     const JWType *t = jw_type_of(f);
-    const uint8_t *rt_ = t->v + t->np;
+    const JWVal *rt_ = t->v + t->np;
     JWInstance *in = jw_home(f = jw_origin(f));
     JSRuntime *rt = in->own->ctx->rt;
     JWStore *st = rt->wasm;

@@ -126,7 +126,7 @@ fine([], [I32], [], [block(I32, O.unreachable, br(0))]);
   bad(m => { m.table(EXTERNREF, 1); m.elemExprs(FUNCREF, [refNull(FUNCREF)], 0, i32(0)); }, MIS);
   bad(m => { for (let i = 0; i < 101; i++) m.table(FUNCREF, 0); }, 'too many');
   bad(m => { m.types.push([0x60, 0, 1, 0x7a]); }, '');
-  bad(m => { m.types.push([0x5f, 0]); }, 'malformed function type');
+  bad(m => { m.types.push([0x61, 0]); }, 'malformed function type');
 }
 
 // the container

@@ -309,17 +309,20 @@ COLD(POLL, jw_poll_loop(in, fp, pc); poll = JW_POLL_EVERY; FRESH(); GO(0))
 /* The arguments are where the callee has its first slots. The cell in front of the place to return to says how far that is from the caller's. */
 OP(CALL, r = (uintptr_t)jw_func(in, pc[2].y); pc += 3; TAIL(CALLANY))
 OP(CALLP, const JWCell *to = pc[1].p; fp += pc[2].x; r = (uintptr_t)(pc + 3); pc = to; GO(0))
-#define INDIRECT(call) \
+#define INDIRECT(sub, call) \
     const JWTabRef *tr = (const JWTabRef *)(void *)((uint8_t *)in + pc[1].k); \
     uint32_t i = SL(w, a); \
     JWFunc *g; \
     if (unlikely(i >= tr->n)) \
         TRAP(JWTR_TABLE); \
     g = (JWFunc *)(uintptr_t)tr->v[i]; \
-    if (unlikely(g == NULL || g->sig != *(const uint32_t *)(const void *)((const uint8_t *)in + pc[2].y))) \
+    if (unlikely(g == NULL)) \
         TRAP(JWTR_CALL); \
+    r = (uintptr_t)g; \
+    if (unlikely(g->sig != *(const uint32_t *)(const void *)((const uint8_t *)in + pc[2].y))) \
+        TAIL(sub); \
     call
-OP(CALLI, INDIRECT(
+OP(CALLI, INDIRECT(CALLSUB,
     if (likely(g->code == (const void *)js_wasm_interp && g->inst == in)) {
         const JWIFn *fn = ((const JWCodes *)in->own->m->code)->ifn[g->idx - in->own->m->nimpf];
         if (likely(fn != NULL)) {
@@ -330,6 +333,12 @@ OP(CALLI, INDIRECT(
         }
     })
     r = (uintptr_t)g; pc += 3; TAIL(CALLANY))
+/* r: a function with another type, which may be a subtype */
+#define CHECK_SUB() jwh_CHECK_SIG(in, (JWFunc *)(uintptr_t)r, (pc[2].y - in->own->m->off_sigs) / 4)
+COLD(CALLSUB, CHECK_SUB(); pc += 3; TAIL(CALLANY))
+COLD(TCALLSUB, CHECK_SUB(); TAIL(TCALLANY))
+/* the function in slot a */
+COLD(CALLR, r = SL(u, a); if (r == 0) TRAP(JWTR_NULL); pc += 3; TAIL(CALLANY))
 /* r: the function; pc: the place to return to */
 COLD(CALLANY,
     JWFunc *g = (JWFunc *)(uintptr_t)r;
@@ -402,7 +411,8 @@ OP(TCALLP,
         fp[i] = a[i];
     pc = pc[1].p;
     GO(0))
-OP(TCALLI, INDIRECT(r = (uintptr_t)g; TAIL(TCALLANY)))
+OP(TCALLI, INDIRECT(TCALLSUB, r = (uintptr_t)g; TAIL(TCALLANY)))
+COLD(TCALLR, r = SL(u, a); if (r == 0) TRAP(JWTR_NULL); TAIL(TCALLANY))
 COLD(TCALLANY,
     JWFunc *g = (JWFunc *)(uintptr_t)r;
     JWSlot *a = fp + pc[2].x;

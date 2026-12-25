@@ -54,8 +54,26 @@
 #define JW_MAX_EXPR         32          /* values a constant expression may have waiting */
 
 /* ---- types ---- */
-enum { JWT_I32 = 0x7f, JWT_I64 = 0x7e, JWT_F32 = 0x7d, JWT_F64 = 0x7c, JWT_V128 = 0x7b, JWT_FUNCREF = 0x70, JWT_EXTERNREF = 0x6f, JWT_EXNREF = 0x69, JWT_ANY = 0 };
-static inline int jw_is_ref(int t) { return t == JWT_FUNCREF || t == JWT_EXTERNREF || t == JWT_EXNREF; }
+/* The byte of a type. That of a reference to one of the module's types is what the type is, and more is above it. */
+enum { JWT_I32 = 0x7f, JWT_I64 = 0x7e, JWT_F32 = 0x7d, JWT_F64 = 0x7c, JWT_V128 = 0x7b, JWT_NOEXN = 0x74, JWT_NOFUNC = 0x73, JWT_NOEXTERN = 0x72,
+       JWT_FUNCREF = 0x70, JWT_EXTERNREF = 0x6f, JWT_EXNREF = 0x69,
+       JWT_ANY = 0,                 /* in code that is not reached: any value, */
+       JWT_REF = 1 };               /* or any reference */
+typedef uint32_t JWVal;
+#define JWR_NONNULL     0x100u
+#define JWR_SHIFT       9           /* above it, the number of the type plus one */
+static inline uint32_t jw_kind(JWVal t) { return t & 0xff; }
+static inline int jw_is_ref(JWVal t) { return (jw_kind(t) >= JWT_EXNREF && jw_kind(t) <= JWT_NOEXN) || t == JWT_REF; }
+/* What a value looks like at run time: of a reference, the type that all others it could have are part of. */
+static inline int jw_top(JWVal t)
+{
+    switch (jw_kind(t)) {
+    case JWT_NOFUNC: return JWT_FUNCREF;
+    case JWT_NOEXTERN: return JWT_EXTERNREF;
+    case JWT_NOEXN: return JWT_EXNREF;
+    default: return (int)jw_kind(t);
+    }
+}
 /* in the registers of floating-point numbers */
 static inline int jw_is_fp(int t) { return t == JWT_F32 || t == JWT_F64 || t == JWT_V128; }
 
@@ -63,8 +81,12 @@ enum { JWK_FUNC, JWK_TABLE, JWK_MEMORY, JWK_GLOBAL, JWK_TAG };       /* of impor
 
 typedef struct JWType {
     uint32_t np, nr;
-    const uint8_t *v;               /* the parameters, then the results: bytes of the module, or of the module's own block */
+    JWVal *v;                       /* the parameters, then the results */
+    uint32_t super;                 /* the type it is a subtype of, plus one */
+    uint32_t canon;                 /* the first type of the module that is the same: references to types have only these */
+    uint32_t group, ngroup;         /* the types it was defined with: the first one, and how many */
     uint8_t vec;                    /* one of them is a vector or an exception, which JavaScript cannot have */
+    uint8_t open;                   /* it may have subtypes */
 } JWType;
 
 typedef struct JWExpr { uint32_t off, end; } JWExpr;        /* a constant expression, in the bytes of the module */
@@ -73,15 +95,15 @@ typedef struct JWImport { JWName mod, name; uint8_t kind; uint32_t idx; } JWImpo
 typedef struct JWExport { JWName name; uint8_t kind; uint32_t idx; } JWExport;
 typedef struct JWLimits { uint32_t min, max; uint8_t has_max; } JWLimits;
 /* shared: imported or exported; changed: code writes to it, which is known once all functions have been checked */
-typedef struct JWTableT { uint8_t type, shared, changed; JWLimits lim; } JWTableT;
+typedef struct JWTableT { JWVal type; uint8_t shared, changed, filled; JWLimits lim; JWExpr init /* if filled */; } JWTableT;
 /* shared: mutable, and imported or exported: its value is in a cell others can reach */
-typedef struct JWGlobalT { uint8_t type, mut, shared; JWExpr init; } JWGlobalT;
+typedef struct JWGlobalT { JWVal type; uint8_t mut, shared; JWExpr init; } JWGlobalT;
 typedef struct JWBody { uint32_t off, len; } JWBody;
 
 enum { JWS_ACTIVE, JWS_PASSIVE, JWS_DECLARED };
 enum { JWI_NULL, JWI_FUNC, JWI_GLOBAL };
 typedef struct JWItem { uint8_t kind; uint32_t idx; } JWItem;
-typedef struct JWElem { uint8_t mode, type; uint32_t table; JWExpr at; uint32_t n; JWItem *v; } JWElem;
+typedef struct JWElem { uint8_t mode; JWVal type; uint32_t table; JWExpr at; uint32_t n; JWItem *v; } JWElem;
 typedef struct JWData { uint8_t mode; JWExpr at; uint32_t off, len; } JWData;
 
 enum { JWD_REF = 1, JWD_TRY = 2 };          /* code may take a reference to it; it catches exceptions, which is known once it has been read */
@@ -108,6 +130,7 @@ typedef struct JWModule {
     uint32_t off_sigs, off_globals, off_tabs, inst_size;
     char err[160];
     uint8_t seen;                                       /* all functions have been checked */
+    uint32_t *sigs;                                     /* the run time's: the number of each type there, or NULL */
     void *code;                                         /* the run time's: the code there is for its functions */
 } JWModule;
 
@@ -138,7 +161,7 @@ static inline uint32_t jw_off_pairs(uint32_t min) { return (8 * min + 15) & ~15u
 #define JW_HELPERS(X) \
     X(MEM_GROW) X(MEM_FILL) X(MEM_COPY) X(MEM_INIT) X(DATA_DROP) \
     X(TAB_SET) X(TAB_GROW) X(TAB_FILL) X(TAB_COPY) X(TAB_INIT) X(ELEM_DROP) \
-    X(REF_FUNC) X(GLOBAL_SET) X(THROW) X(THROW_REF) X(TRY) X(CAUGHT) X(RAISE)
+    X(REF_FUNC) X(GLOBAL_SET) X(THROW) X(THROW_REF) X(TRY) X(CAUGHT) X(RAISE) X(CHECK_SIG)
 enum {
 #define X(n) JWH_##n,
     JW_HELPERS(X)
@@ -148,7 +171,7 @@ enum {
 
 /* Behind it: JWFunc[nfuncs], uint32_t[ntypes], uint64_t[nglobals][2], JWTabRef[ntables]. Prepared code has all offsets in it: raise
    JW_LAYOUT_VERSION with every change to this or to what is behind it, to the helpers, or to the way calls are made. */
-#define JW_LAYOUT_VERSION 10
+#define JW_LAYOUT_VERSION 11
 typedef struct JWInstance {
     uint64_t mem_size;              /* bytes */
     uint8_t *mem_base;
@@ -220,7 +243,26 @@ int32_t jw_s32(JWRd *r);
 int64_t jw_s33(JWRd *r);
 int64_t jw_s64(JWRd *r);
 const uint8_t *jw_take(JWRd *r, uint32_t n);
-int jw_valtype(JWRd *r);
+JWVal jw_valtype(const JWModule *m, JWRd *r);
+JWVal jw_heaptype(const JWModule *m, JWRd *r);      /* the type of references to it that may be null */
+static inline JWVal jw_ref_to(const JWModule *m, uint32_t type) { return JWT_FUNCREF | JWR_NONNULL | (m->types[type].canon + 1) << JWR_SHIFT; }
+
+/* Is every value of type `a` one of type `b`? `super` gives the number, plus one, of what a type is a subtype of. */
+typedef uint32_t JWSuper(const void *of, uint32_t type);
+int jw_subtype(JWVal a, JWVal b, JWSuper *super, const void *of);
+int jw_sub(const JWModule *m, JWVal a, JWVal b);
+int jw_subs(const JWModule *m, uint32_t n, const JWVal *a, const JWVal *b);
+
+/* Groups of types as lists of numbers. Two groups are the same types when their lists are. */
+typedef struct JWGroups {
+    struct { uint32_t hash, at, len, first; } *tab;
+    uint32_t cap, used;
+    uint32_t *keys, nkeys, capkeys;
+} JWGroups;
+/* The number the first type of module's group `g` has, which is `first` if there was no such group yet. `map`: the numbers its other types have, or
+   NULL. -1 without memory. */
+int64_t jw_group(JWGroups *gs, const JWModule *m, uint32_t g, const uint32_t *map, uint32_t first);
+void jw_groups_free(JWGroups *gs);
 
 /* Opcodes of constant expressions; the builder has the others. */
 enum { JWO_END = 0x0b, JWO_GLOBAL_GET = 0x23, JWO_I32_CONST = 0x41, JWO_I64_CONST = 0x42, JWO_F32_CONST = 0x43, JWO_F64_CONST = 0x44, JWO_SIMD = 0xfd, JWO_V128_CONST = 12,
