@@ -8141,7 +8141,7 @@ static JSAtom __JS_NewAtom(JSRuntime *rt, JSString *str, int atom_type)
         p->hash_next = rt->atom_hash[h1];
         rt->atom_hash[h1] = i;
         if (unlikely(rt->atom_count >= rt->atom_count_resize))
-            JS_ResizeAtomHash(rt, rt->atom_hash_size * 2);
+            JS_ResizeAtomHash(rt, rt->atom_hash_size * (rt->atom_hash_size >= 4096 ? 4 : 2)); /* a large program adds many: each time all are visited */
     }
 
     //    JS_DumpAtoms(rt);
