@@ -28,9 +28,11 @@ function each() {
 }
 for (let i = 0; i < 60; i++) each();
 
+const [plain, shared, inside] = new Function(`
 function plain() { return Array.prototype.slice.call(arguments, 1); }
 function shared(a, b) { a = 10; const r = Array.prototype.slice.call(arguments); arguments[1] = 20; return r.concat(b); }
 function inside() { arguments[1] = "w"; delete arguments[0]; arguments.length = 3; return [0 in arguments, 1 in arguments, 9 in arguments, typeof arguments.callee, Object.prototype.toString.call(arguments), [...arguments].length, Array.prototype.slice.call(arguments)]; }
+return [plain, shared, inside];`)();       // never strict
 function strict() { "use strict"; return Array.prototype.slice.call(arguments, 0, 2); }
 for (let i = 0; i < 3000; i++) {
     if (i % 100 !== 0) { plain(1, 2, i); shared(1, 2, 3); inside(1, 2); strict(i, 2, 3); continue; }
