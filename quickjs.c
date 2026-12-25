@@ -30703,7 +30703,6 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
     is_array_iterator = JS_IsCFunction(ctx, iterator,
                                        ft.generic,
                                        JS_ITERATOR_KIND_VALUE);
-    JS_FreeValue(ctx, iterator);
 
     /* Used to squelch a -Wcast-function-type warning. */
     JSCFunctionType ft2 = { .iterator_next = js_array_iterator_next };
@@ -30717,8 +30716,10 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
         ret = JS_GetOwnProperty(ctx, &desc,
                                 ctx->class_proto[JS_CLASS_ARRAY_ITERATOR],
                                 JS_ATOM_next);
-        if (ret < 0)
+        if (ret < 0) {
+            JS_FreeValue(ctx, iterator);
             return -1;
+        }
         if (ret > 0 && !(desc.flags & JS_PROP_GETSET)) {
             bool next_ok = JS_IsCFunction(ctx, desc.value, ft2.generic, 0);
             if (next_ok && js_get_fast_array(ctx, sp[-1], &src_arr, &src_count)) {
@@ -30734,11 +30735,13 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
                         if (new_count >= pos) {
                             if (js_array_ensure_generic(ctx, dst) < 0) {
                                 js_free_desc(ctx, &desc);
+                                JS_FreeValue(ctx, iterator);
                                 return -1;
                             }
                             if (new_count > dst->u.array.u1.size &&
                                 expand_fast_array(ctx, dst, new_count)) {
                                 js_free_desc(ctx, &desc);
+                                JS_FreeValue(ctx, iterator);
                                 return -1;
                             }
                             for (k = 0; k < src_count; k++)
@@ -30747,6 +30750,7 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
                             dst->prop[0].u.value = js_int32(new_count);
                             sp[-2] = js_int32(new_count);
                             js_free_desc(ctx, &desc);
+                            JS_FreeValue(ctx, iterator);
                             return 0;
                         }
                     }
@@ -30757,7 +30761,14 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
             js_free_desc(ctx, &desc);
     }
 
-    enumobj = JS_GetIterator(ctx, sp[-1], false);
+    /* the method that was read above: an accessor runs once */
+    if (!JS_IsFunction(ctx, iterator)) {
+        JS_FreeValue(ctx, iterator);
+        JS_ThrowTypeError(ctx, "value is not iterable");
+        return -1;
+    }
+    enumobj = JS_GetIterator2(ctx, sp[-1], iterator);
+    JS_FreeValue(ctx, iterator);
     if (JS_IsException(enumobj))
         return -1;
     method = JS_GetProperty(ctx, enumobj, JS_ATOM_next);
