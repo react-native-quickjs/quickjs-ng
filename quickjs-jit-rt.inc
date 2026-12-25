@@ -176,7 +176,8 @@ typedef struct JSJitFn {
     uint32_t seen, quiet, budget;   /* instructions profiled, since the last news, and at most */
     uint32_t nins;
     uint32_t *cnt;                  /* for a file: how often each block ran, by its first instruction; ~0 elsewhere (JJFn.cnt) */
-    double weight;
+    double weight, inside;          /* of all of them; of those in the copies built into other functions */
+    uint8_t dropped;                /* its code was not used by an earlier run and is left out: 1, 2 for the one with a frame */
     uint8_t *fb, *fb2;              /* the feedback; reasons that led to an exit in code already thrown away */
     JSJitCall *calls;
     uint32_t ncalls, ccalls;
@@ -271,7 +272,7 @@ typedef struct JSJit {
     struct JSImSave *save;          /* code compiled for later runs, and from an earlier one (quickjs-jit-image.inc); NULL: none */
     struct JSJitImage *image;
     uint8_t count;                  /* JJInput.count */
-    double hot, small, few;
+    double hot, small, few, some;
     int inl;                        /* how much code for a file may take in from other functions; 0: as much as other code */
     const char *record;             /* the file this run's profile goes to; then functions that are freed leave their part behind: */
     uint8_t *gone;
@@ -887,16 +888,15 @@ static int jit_iter_cursor(JSContext *ctx, JSValue v)
 /* Does walking an array run nothing but the engine's own iterator? If so, code may rely on it till a change of the two prototypes is reported. */
 static int jit_iter_plain(JSContext *ctx)
 {
-    JSRuntime *rt = ctx->rt;
     JSObject *ap = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]), *ip = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY_ITERATOR]);
 
-    if (rt->iter_same[0] != NULL)
-        return rt->iter_same[0] == ap;
+    if (ctx->iter_same[0] != NULL)
+        return 1;
     if (!js_array_iter_protos_pristine(ctx))
         return 0;
     ap->gv_watched = ip->gv_watched = 1;
-    rt->iter_same[0] = ap;
-    rt->iter_same[1] = ip;
+    ctx->iter_same[0] = ap;
+    ctx->iter_same[1] = ip;
     return 1;
 }
 
@@ -2071,24 +2071,18 @@ static JSValue jit_state_run(JSContext *ctx, JitState *x, uint32_t nargs, JSJitE
     return ret;
 }
 
-/* Which exit the code left by: the stubs are behind one another, in the order of the exits, and `from` is behind the one that called, or on x86-64
-   behind the call of its group; `sp` is what the stack pointer was then. */
+/* Which exit the code left by. `from` is behind the call of its stub or group (JJ_EXIT_GROUP); `sp` is what the stack pointer was then. */
 static uint32_t jit_exit_no(const JSJitCode *co, void **fp, const uint8_t *from, void **sp)
 {
-    uint32_t at = (uint32_t)(from - co->code - co->exits_at), g, end;
-
 #if JJ_X64
-    g = (at - 1) / (JJ_EXIT_GROUP + JJ_EXIT_CALL);
-    end = (g + 1) * JJ_EXIT_GROUP;
-    if (end > co->nexits)
-        end = co->nexits;
+    uint16_t end;
+
+    memcpy(&end, from, 2);
     return end - (uint32_t)((void **)((uint8_t *)fp - co->frame_size) - sp);
 #else
     (void)fp;
     (void)sp;
-    (void)g;
-    (void)end;
-    return at / JJ_EXIT_BYTES - 1;
+    return (uint32_t)(from - co->code - co->exits_at) / JJ_EXIT_BYTES - 1;
 #endif
 }
 

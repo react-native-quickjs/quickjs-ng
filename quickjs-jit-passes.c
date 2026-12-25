@@ -2221,7 +2221,7 @@ static uint32_t unswitch(JGraph *g, uint32_t loop)
     Unsw *u;
     JLoop M;
 
-    if (g->n.n > UNSW_GRAPH || g->b.v[L.header].cold || g->b.v[L.header].small || g->b.v[L.header].npreds != 2 ||
+    if (g->n.n > UNSW_GRAPH || g->b.v[L.header].cold || g->b.v[L.header].small > 1 || g->b.v[L.header].npreds != 2 ||
         g->pool.v[g->b.v[L.header].preds] != L.preheader)
         return 0;
     /* most loops have no such branch: that is found out first */
@@ -2471,6 +2471,7 @@ static void replace_all(JGraph *g, const uint32_t *to, uint32_t n)
     for (i = 0; i < g->snaps.n; i++) {
         JSnap *s = &g->snaps.v[i];
 
+        TO(s->callee);
         TO(s->thisv);
         for (k = 0; k < s->n; k++)
             TO(g->ents.v[s->first + k].node);
@@ -3602,6 +3603,13 @@ int jj_verify(JGraph *g, const char *when)
                     continue;
                 if (pos[in[k]] == 0 || pos[in[k]] >= pos[c] || !jj_dominates(g, jj_at(g, in[k])->block, b))
                     BAD("node %u (%s) uses %u before its definition", c, jj_ops[n->op].name, in[k]);
+            }
+            for (k = n->snap; k != JN_NONE; k = g->snaps.v[k].parent) {
+                uint32_t f = g->snaps.v[k].callee;
+
+                if (f != JN_NONE && !jj_is_const(jj_at(g, f)) && jj_at(g, f)->op != J_VOBJ &&
+                    (pos[f] == 0 || pos[f] > pos[c] || !jj_dominates(g, jj_at(g, f)->block, b)))
+                    BAD("the snapshot of node %u (%s) is in the function %u before its definition", c, jj_ops[n->op].name, f);
             }
         }
         for (k = 0; k < 2; k++)

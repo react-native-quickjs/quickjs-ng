@@ -142,6 +142,33 @@ static JSShapeProperty *im_own(JSContext *ctx, JSObject *p, JSAtom a, JSProperty
     return prs;
 }
 
+/* Is the shape of `p` like `sh`? What the engine makes when it is first asked for had been made when the file was: if that is all that is
+   different it is made now. */
+static int im_like_shape(JSContext *ctx, JSObject *p, JSShape *sh)
+{
+    int i, n = p->shape->prop_count, wait = 0;
+    JSProperty *pr;
+
+    if (n != sh->prop_count || p->shape->proto != sh->proto)
+        return 0;
+    for (i = 0; i < n; i++) {
+        const JSShapeProperty *a = &get_shape_prop(p->shape)[i], *b = &get_shape_prop(sh)[i];
+
+        if (a->atom != b->atom)
+            return 0;
+        if (a->flags != b->flags) {
+            if ((a->flags & JS_PROP_TMASK) != JS_PROP_AUTOINIT || (a->flags & ~JS_PROP_TMASK) != b->flags)
+                return 0;
+            wait = 1;
+        }
+    }
+    for (i = 0; i < n && wait; i++)
+        if (get_shape_prop(p->shape)[i].flags != get_shape_prop(sh)[i].flags && im_own(ctx, p, get_shape_prop(p->shape)[i].atom, &pr) == NULL)
+            return 0;
+    regvm_shape_hashify(ctx->rt, p->shape, true);
+    return p->shape->is_hashed && im_same_shape(p->shape, sh);
+}
+
 /* The value is held as long as the code is, for the code names it. */
 static uint64_t im_hold(JSJitImage *M, JSValue v, int tag)
 {
@@ -343,7 +370,7 @@ static uint64_t im_find_ent(JSJitImage *M, uint32_t no)
         }
         if (p == NULL)
             return IM_NONE;
-        if (!p->shape->is_hashed || !im_same_shape(p->shape, (JSShape *)(uintptr_t)v))
+        if (!im_like_shape(ctx, p, (JSShape *)(uintptr_t)v))
             return e->x ? v : IM_NONE;
         return take_shape(ctx, M->job, p->shape) >= 0 ? (uint64_t)(uintptr_t)p->shape : IM_NONE;
     case IE_GSLOT:
@@ -585,7 +612,7 @@ static int im_copy(JSJitJob *job, const uint8_t *code, uint32_t len, uint32_t n)
     for (i = 0; i < o->nshared; i++) {          /* calls of the same one get its number */
         uint32_t key = o->shared[i].helper;
 
-        if ((uint64_t)o->shared[i].pos + 4 > len || key >> 24 > JSK_CHARCODE)
+        if ((uint64_t)o->shared[i].pos + 4 > len || key >> 24 >= JSK_KINDS)
             return 0;
         for (k = 0; k < nr && r[k].key != key; k++)
             ;
@@ -744,7 +771,7 @@ static int im_place(JSJitImage *M, JSContext *ctx, JSFunctionBytecode *b, uint32
             }
         }
     }
-    ok = ok && (!(e->flags & IM_ITER) || jit_iter_plain(ctx));
+    ok = ok && (!(e->flags & IM_ITER) || jit_iter_plain(b->realm));
     if (ok) {
         co->nfns = (uint32_t)im_ru(&r);
         ok = !r.bad && co->nfns <= JJ_MAX_FNS && (co->fns = js_mallocz_rt(rt, (co->nfns + 1) * sizeof(co->fns[0]))) != NULL;

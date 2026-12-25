@@ -217,6 +217,7 @@ static uint32_t inline_call(JB *jb, int fni, uint32_t callee, uint32_t thisv, co
     if (g->in->count == 2 && p->fn->cnt != NULL && fn->cnt != NULL && fn->cnt[0] != 0 && p->fn->cnt[pc] * p->share < fn->cnt[0])
         in->share = p->fn->cnt[pc] * p->share / fn->cnt[0];
     g->in->seen += fn->weight * in->share;
+    fn->inside += in->share;
     in->bare = 1;
     in->key = p->key * 31u + pc + 1;
     if (g->a->oom)

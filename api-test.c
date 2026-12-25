@@ -3796,6 +3796,36 @@ static void resolve_out_of_memory(void)
     }
 }
 
+/* Compiled code that relies on the array iterator hears of a change to it, also after another context was freed. */
+static void array_iterator_two_contexts(void)
+{
+    static const char code[] =
+        "globalThis.run = (() => {\n"
+        "    const add = (a, b, c) => a + b + c, spread = (...list) => add(...list);\n"
+        "    return n => { let s = 0; for (let i = 0; i < n; i++) s = spread(i, 1, 2); return s; };\n"
+        "})();\n"
+        "for (let k = 0; k < 300; k++) run(300);\n";
+    static const char change[] =
+        "Array.prototype[Symbol.iterator] = function* () { yield 10; yield 20; yield 30; };\n"
+        "run(5)";
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt), *other = JS_NewContext(rt);
+    JSValue ret = eval(ctx, code);
+    int32_t n = 0;
+
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    JS_FreeContext(other);
+    JS_RunGC(rt);
+    ret = eval(ctx, change);
+    assert(!JS_IsException(ret));
+    JS_ToInt32(ctx, &n, ret);
+    assert(n == 60);
+    JS_FreeValue(ctx, ret);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     cfunctions();
@@ -3869,5 +3899,6 @@ int main(void)
 #if JS_HAVE_THREADS
     collect_on_threads();
 #endif
+    array_iterator_two_contexts();
     return 0;
 }

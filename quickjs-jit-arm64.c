@@ -438,6 +438,7 @@ void ja_call_label(JAsm *A, uint32_t label)
     ja_need_fix(A, A->len, label, FIX_B26);
     w4(A, 0x94000000u);
 }
+void ja_jmp_mem(JAsm *A, int base, int32_t off) { ja_ld(A, JSZ_64, JR_S3, base, off); w4(A, 0xd61f0000u | (uint32_t)JR_S3 << 5); }
 void ja_ret_link(JAsm *A) { w4(A, 0xd65f03c0u); }
 void ja_call_shared(JAsm *A, uint32_t key)
 {
@@ -706,7 +707,7 @@ void ja_epilogue(JAsm *A)
     w4(A, 0xd65f03c0u);                         /* ret */
 }
 
-void ja_exit_jump(JAsm *A, uint32_t common, int end)
+void ja_exit_jump(JAsm *A, uint32_t common, int32_t at, uint32_t end)
 {
     (void)end;
     ja_need_fix(A, A->len, common, FIX_B26);

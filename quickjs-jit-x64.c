@@ -222,13 +222,97 @@ static int even_jumps(JAsm *A)
     return 1;
 }
 
-/* Jumps are made with room for any distance; those that turn out near get their short form, and the code behind them moves up. How far that
-   is follows from the distances before, which only get smaller, except that filling may grow. */
+/* How far a jump goes at most, in its short form and with those between short that are by now: fix `i` to position `t`. Filling only gets less by it. */
+static int64_t short_far(JAsm *A, uint32_t i, uint32_t t)
+{
+    JAFix *f = A->fix.v;
+    uint32_t at = f[i].at, end = at + 4, j;
+    int64_t far = t >= end ? (int64_t)t - end : (int64_t)end - t - 1;
+
+    if (far > 127 + 160)
+        return far;
+    for (j = 0; j < A->pads.n; j++)
+        if (t < end ? A->pads.v[j].at >= t && A->pads.v[j].at < at : A->pads.v[j].at >= at && A->pads.v[j].at < t)
+            far += 15;
+    if (t >= end) {
+        for (j = i + 1; j < A->fix.n && f[j].at + 4 <= t; j++)
+            far -= f[j].kind == 0 ? 0 : f[j].kind - 2;
+    } else {
+        far -= A->buf[at - 1] == 0xe9 ? 3 : 4;
+        for (j = i; j-- > 0 && f[j].at >= t + 2;)
+            far -= f[j].kind == 0 ? 0 : f[j].kind - 2;
+    }
+    return far;
+}
+
+/* Jumps that are short because others between them and where they go to are; and long ones to one of the ends of the code, when the next jump
+   that goes there on the same condition is near: that is as good. Returns how many. */
+static uint32_t more_short(JAsm *A)
+{
+    JAFix *f = A->fix.v;
+    uint32_t n = 0, i, j, k;
+    int again;
+
+    do {
+        again = 0;
+        for (i = k = 0; i < A->fix.n; i++) {
+            uint32_t t = A->pos.v[f[i].label], at = f[i].at, op = A->buf[at - 1], via = 0;
+
+            while (k < A->keep.n && A->keep.v[k] + JJ_PATCH_BYTES <= at - 2)
+                k++;
+            if (f[i].kind != 0 || op == 0xe8 || (k < A->keep.n && A->keep.v[k] < at + 4))
+                continue;
+            if (short_far(A, i, t) > 127) {
+                if (op == 0xe9 || at >= A->ends || t < A->ends)
+                    continue;
+                for (j = i + 1; j < A->fix.n && f[j].at < at + 127 + 160; j++)
+                    if (f[j].label == f[i].label && A->buf[f[j].at - 1] == op)
+                        break;
+                if (j == A->fix.n || f[j].at >= at + 127 + 160 || short_far(A, i, f[j].at - 2) > 127)
+                    continue;
+                via = j + 1;
+            }
+            f[i].via = via;
+            f[i].kind = op == 0xe9 ? 5 : 6;
+            again = 1;
+            n++;
+        }
+    } while (again);
+    return n;
+}
+
+/* Jumps to a jump go where that one goes. */
+static void thread_jumps(JAsm *A)
+{
+    JAFix *f = A->fix.v;
+    uint32_t i, hops;
+
+    for (i = 0; i < A->fix.n; i++)
+        for (hops = 0; hops < 4; hops++) {
+            uint32_t t = A->pos.v[f[i].label], lo = 0, hi = A->fix.n;
+
+            if (t == JN_NONE || t >= A->len || A->buf[t] != 0xe9)
+                break;
+            while (lo < hi) {
+                uint32_t mid = (lo + hi) / 2;
+
+                if (f[mid].at <= t)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            if (lo == A->fix.n || f[lo].at != t + 1 || lo == i || A->buf[f[i].at - 1] == 0xe8)
+                break;
+            f[i].label = f[lo].label;
+        }
+}
+
 int ja_fixup(JAsm *A)
 {
     uint32_t i, k, p, rd = 0, wr = 0, n = 0;
     JAFix *f = A->fix.v;
 
+    thread_jumps(A);
     for (i = k = 0; i < A->fix.n; i++) {
         uint32_t t = A->pos.v[f[i].label], at = f[i].at, op = A->buf[at - 1];
         int64_t d = (int64_t)t - (at + 4), far = d < 0 ? -d - 1 : d;
@@ -248,6 +332,8 @@ int ja_fixup(JAsm *A)
         f[i].kind = op == 0xe9 ? 5 : 6;     /* what it takes now */
         n++;
     }
+    if (A->link)
+        n += more_short(A);
     if (A->lines && A->fix.n != 0) {
         if (!even_jumps(A))
             return 0;
@@ -299,8 +385,12 @@ int ja_fixup(JAsm *A)
             A->shared.v[i].pos = ja_moved(A, A->shared.v[i].pos);
     }
     for (i = 0; i < A->fix.n; i++) {
-        uint32_t t = A->pos.v[f[i].label], at = f[i].at;
-        int32_t d = (int32_t)(t - (at + (f[i].kind ? 1 : 4)));
+        uint32_t t = A->pos.v[f[i].label], at = f[i].at, j = f[i].via;
+        int32_t d;
+
+        if (j-- != 0)
+            t = f[j].at - (f[j].kind == 0 && A->buf[f[j].at - 1] != 0xe9 ? 2 : 1);
+        d = (int32_t)(t - (at + (f[i].kind ? 1 : 4)));
 
         if (f[i].kind == 0) {
             memcpy(A->buf + at, &d, 4);
@@ -779,6 +869,7 @@ void ja_jmp(JAsm *A, uint32_t label)
 {
     b1(A, 0xe9);
     jump_to(A, label);
+    A->stop = A->len;
 }
 
 void ja_addm32(JAsm *A, int base, int32_t off, int32_t v)
@@ -1241,6 +1332,12 @@ void ja_call_mem(JAsm *A, int base, int32_t off) { rm(A, 0, 0xff, 2, base, off);
 void ja_jmp_mem(JAsm *A, int base, int32_t off) { rm(A, 0, 0xff, 4, base, off); }
 void ja_ret_link(JAsm *A) { b1(A, 0xc3); }
 
+void ja_call_label(JAsm *A, uint32_t label)
+{
+    b1(A, 0xe8);
+    jump_to(A, label);
+}
+
 void ja_call_shared(JAsm *A, uint32_t key)
 {
     JReloc r;
@@ -1292,15 +1389,18 @@ void ja_epilogue(JAsm *A)
 {
     b1(A, 0xc9);                                /* leave */
     b1(A, 0xc3);
+    A->stop = A->len;
 }
 
-void ja_exit_jump(JAsm *A, uint32_t common, int end)
+void ja_exit_jump(JAsm *A, uint32_t common, int32_t at, uint32_t end)
 {
     b1(A, 0x50);                                /* push rax */
-    if (!end)
+    if (end == 0)
         return;
-    b1(A, 0xe8);                                /* call */
-    jump_to(A, common);
+    (void)common;
+    ja_call_mem(A, JR_CTX, at);
+    b1(A, (int)(end & 255));
+    b1(A, (int)(end >> 8 & 255));
 }
 
 void ja_call_keep(JAsm *A, int helper) { ja_call_helper(A, helper); }

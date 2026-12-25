@@ -460,8 +460,9 @@ static int order_blocks(JJArena *a, JJScan *sc)
     tmp = jj_alloc_raw(a, n * 4 + 4);
     next = jj_alloc(a, n * 4 + 4);
     body = jj_alloc_raw(a, words * 8 + 8);
-    sc->ord = jj_alloc_raw(a, sc->nins * sizeof(uint16_t) + 2);
-    sc->pos = jj_alloc_raw(a, sc->nins * sizeof(uint16_t) + 2);
+    /* with the rest of the scan, which outlives a compile: what is taken from the arena's other end does not */
+    sc->ord = jj_alloc(a, sc->nins * sizeof(uint16_t) + 2);
+    sc->pos = jj_alloc(a, sc->nins * sizeof(uint16_t) + 2);
     if (a->oom)
         return 0;
     memset(num, 0xff, n * 4);
@@ -5392,7 +5393,7 @@ static uint8_t how_small(const JGraph *g, const Inst *in, uint32_t pc)
     if (g->in->count != 2 || in->fn->cnt == NULL)
         return 0;
     n = in->fn->cnt[pc] * in->share;
-    return n < g->in->small ? 2 : n < g->in->few;
+    return n < g->in->small ? 3 : n < g->in->few ? 2 : n < g->in->some;
 }
 
 /*
@@ -6217,6 +6218,8 @@ int jj_build(JGraph *g, JJInput *in)
     root.psnap = JN_NONE;
     root.share = 1;
     in->seen = root.fn->weight;
+    for (i = 0; i < in->nfns; i++)
+        in->fns[i].inside = 0;
     if (jb_scan(g, root.fn) == NULL || root.fn->scan->irreducible)
         return jb_fail(jb, "control flow");
     if (root.fn->nregs + root.fn->nvars >= JD_VAR)

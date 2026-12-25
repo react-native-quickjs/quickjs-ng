@@ -155,6 +155,7 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l)
     l->off_ctx_counter = offsetof(JSContext, interrupt_counter);
     l->off_ctx_tick = offsetof(JSContext, jit_tick);
     l->off_ctx_keep = offsetof(JSContext, jit_keep);
+    l->off_ctx_exit = offsetof(JSContext, jit_exit);
     l->off_ctx_counted = offsetof(JSContext, jit_counted);
     l->off_ctx_ptr = offsetof(JSContext, jit_ptr);
     l->off_ctx_exc = offsetof(JSContext, jit_exc);
@@ -179,6 +180,7 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l)
     l->off_shape_table = offsetof(JSShape, hash_table);
     l->off_shape_mask = offsetof(JSShape, prop_hash_mask);
     l->off_shape_count = offsetof(JSShape, prop_count);
+    l->off_shape_ysite = offsetof(JSShape, y_site);
     l->off_str_hash = offsetof(JSString, hash_next) - 4;
     l->cls_forin = JS_CLASS_FOR_IN_ITERATOR;
     _Static_assert(sizeof(JSShapeProperty) == 8 && offsetof(JSShapeProperty, atom) == 4 && sizeof(((JSShape *)0)->hash_table[0]) == 4 &&
@@ -1847,11 +1849,12 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     in->hot = J->hot;
     in->small = J->small;
     in->few = J->few;
+    in->some = J->some;
     in->within = 0;
     in->verify = J->verify;
     in->dump = J->dump;
     in->exit_every = J->exit_every;
-    job->lay.iter_plain = jit_iter_plain(ctx);
+    job->lay.iter_plain = jit_iter_plain(b->realm);
     job->lay.regexp_keeps = jit_regexp_keeps;
     js_fnbc_gc_force_trace(rt, b);          /* its code may refer to anything from now on */
     {
@@ -2232,7 +2235,7 @@ static void js_jit_finish(JSRuntime *rt, JSJitJob *job)
     job->co = NULL;
     /* what it was made for changed while it was made: a later tick asks again */
     if (co->dead || b->jit->state != JIT_READY || (job->out.uses_put_epoch && job->epoch != rt->ic_put_epoch) ||
-        (job->globals && job->gen != J->gv_gen) || (job->out.uses_iter && rt->iter_same[0] == NULL)) {
+        (job->globals && job->gen != J->gv_gen) || (job->out.uses_iter && b->realm->iter_same[0] == NULL)) {
         jit_code_drop(rt, co);
         return;
     }

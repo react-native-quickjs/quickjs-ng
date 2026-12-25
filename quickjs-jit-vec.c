@@ -1091,7 +1091,7 @@ int jj_vectorize(JGraph *g)
         v.g = g;
         v.h = l->header;
         v.b = l->latch;
-        if (g->b.v[v.h].cold || g->b.v[v.b].cold || g->b.v[v.b].small || !look(&v))
+        if (g->b.v[v.h].cold || g->b.v[v.b].cold || g->b.v[v.b].small > 1 || !look(&v))
             continue;
         if (v.ninv + v.nred * VEC_UNROLL + most_live(&v) > VEC_MAX_LIVE)
             continue;

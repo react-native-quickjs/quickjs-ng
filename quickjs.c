@@ -895,7 +895,6 @@ struct JSRuntime {
 #if QJS_JIT
     struct JSJit *jit;              /* NULL until JS_SetJITMode turns it on */
     JSObject *re_same;              /* the RegExp.prototype last found to be as the engine made it; watched, and forgotten when it changes */
-    JSObject *iter_same[2];         /* the same of Array.prototype and the prototype of its iterators: code relies on it */
     JSObject *arr_same[3];          /* Array.prototype, Array and Object.prototype, while `slice` and `concat` of a plain array make plain arrays */
     struct JSJitAct *jit_act;       /* the innermost entry from C into optimized code */
 #endif
@@ -1734,10 +1733,11 @@ struct JSContext {
 #if QJS_JIT
     /* compiled code uses these at every turn, and up here their addresses are short */
     void *jit_fp;                   /* the innermost frame of optimized code, as of its last observable call */
-    const void *jit_keep[7];              /* where routines of saved code go on (JSK_*) */
     uint64_t jit_counted, jit_ptr;  /* what it compares and masks values with: the first one without a count, and the bits of a pointer; */
     uint64_t jit_exc, jit_undef, jit_false; /* some values */
     int32_t jit_tick;               /* polls of compiled code until the next that looks at interrupt_counter */
+    const void *jit_exit;           /* what the stubs of exits call */
+    const void *jit_keep[8];        /* where routines of saved code go on (JSK_*) */
 #endif
     struct list_head link;
 
@@ -1780,6 +1780,9 @@ struct JSContext {
        every new object rebuilds and rehashes it. */
     JSShape *object_shape;
     JSShape *closure_shape[8];
+#if QJS_JIT
+    JSObject *iter_same[2];      /* Array.prototype and the prototype of its iterators while both are as the engine made them: code relies on it */
+#endif
 
     JSValue *class_proto;
     JSValue function_proto;
@@ -6190,6 +6193,8 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
         }
         break;
     }
+    /* a chunk counts as memory in use: where the limit leaves no room for it, objects come from malloc, which may still have some */
+    if (rt->malloc_state.malloc_size + y_chunk_sz > rt->malloc_state.malloc_limit - 1) { k->cur = NULL; return 0; }
     /* without memory for the tables there is no chunk; the pool has room for every chunk that was ever made */
     if (!y_nurs_room(k->stride) || !y_table_room(&y_pool, &y_pool_cap, y_region_next + 1, 64)) { k->cur = NULL; return 0; }
     if (y_pool_n) c = y_pool[--y_pool_n];
@@ -7099,6 +7104,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     if (JS_AddIntrinsicBasicObjects(ctx)) {
         JS_FreeValue(ctx, JS_GetException(ctx)); /* nobody can ask for it */
         JS_FreeContext(ctx);
+        JS_RunGC(rt);           /* its objects refer to one another, and memory is short */
         return NULL;
     }
     return ctx;
@@ -7128,6 +7134,7 @@ JSContext *JS_NewContext(JSRuntime *rt)
         JS_AddPerformance(ctx)) {
         JS_FreeValue(ctx, JS_GetException(ctx)); /* nobody can ask for it */
         JS_FreeContext(ctx);
+        JS_RunGC(rt);           /* its objects refer to one another, and memory is short */
         return NULL;
     }
 
@@ -7825,7 +7832,6 @@ void JS_FreeContext(JSContext *ctx)
 #if QJS_JIT
     js_jit_free_context(ctx);
     rt->re_same = NULL;
-    rt->iter_same[0] = rt->iter_same[1] = NULL;
     rt->arr_same[0] = NULL;
 #endif
 
@@ -18492,8 +18498,13 @@ JSValue JS_ThrowOutOfMemory(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
     if (!rt->in_out_of_memory) {
+        size_t limit = rt->malloc_state.malloc_limit;
+
+        /* The error itself is made whatever the limit is: without it nothing says that the script may not catch this. */
         rt->in_out_of_memory = true;
+        rt->malloc_state.malloc_limit = 0;
         JS_ThrowInternalError(ctx, "out of memory");
+        rt->malloc_state.malloc_limit = limit;
         rt->in_out_of_memory = false;
     }
     return JS_EXCEPTION;
@@ -22785,11 +22796,17 @@ static void js_aot_fact_break_now(JSAotFacts *F, JSAotFact *g)
 /* A watched object changes: forget that it is as the engine made it. */
 static inline void js_jit_same_lost(JSRuntime *rt, JSObject *p)
 {
+    struct list_head *el;
+
     if (p == rt->re_same)
         rt->re_same = NULL;
-    if (unlikely(p == rt->iter_same[0] || p == rt->iter_same[1]) && p != NULL) {
-        rt->iter_same[0] = rt->iter_same[1] = NULL;
-        js_jit_invalidate_kind(rt, JIT_USES_ITER);
+    list_for_each(el, &rt->context_list) {
+        JSContext *ctx = list_entry(el, JSContext, link);
+
+        if (unlikely(p == ctx->iter_same[0] || p == ctx->iter_same[1]) && p != NULL) {
+            ctx->iter_same[0] = ctx->iter_same[1] = NULL;
+            js_jit_invalidate_kind(rt, JIT_USES_ITER);
+        }
     }
     if (unlikely(p == rt->arr_same[0] || p == rt->arr_same[1] || p == rt->arr_same[2]))
         rt->arr_same[0] = NULL;
