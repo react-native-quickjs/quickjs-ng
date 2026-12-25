@@ -62829,6 +62829,14 @@ static bool js_pattern_step(uint8_t *state, int open, int tok, int last_tok)
     }
 }
 
+/* The same for a token inside the parentheses that a target begins with. */
+static bool js_lead_step(int tok, int last_tok)
+{
+    if (last_tok == '(')
+        return tok == TOK_IDENT || tok == TOK_THIS || tok == TOK_SUPER || tok == '(' || tok == '[' || tok == '{';
+    return tok != ',' && tok != '=' && tok != TOK_ARROW && tok != TOK_FUNCTION;
+}
+
 /* An answer of js_parse_scan_parens may be wrong. The error of a parse that is repeated for it is not seen. */
 static void js_parse_guessed(JSParseState *s)
 {
@@ -62849,6 +62857,7 @@ static int js_parse_scan_parens(JSParseState *s, int *pbits, bool no_line_termin
     const uint8_t *pend_ptr = NULL;
     int pend_bits = 0;
     size_t level = 0, literals = 1; /* literals: the level of the innermost literal that is part of a pattern */
+    size_t lead = 0; /* or the level of a parenthesis that a target of that literal begins with, `[(a).b]`, or of one that this begins with */
     uint8_t literal_state[256];
     JSParsePos pos;
     int last_tok, tok = TOK_EOF;
@@ -62873,10 +62882,13 @@ static int js_parse_scan_parens(JSParseState *s, int *pbits, bool no_line_termin
     js_parse_get_pos(s, &pos);
     last_tok = 0;
     for (;;) {
-        /* what is inside parentheses, an index, a computed key or a default is not looked at */
-        if (pattern && level == literals && level > 1 &&
-            !js_pattern_step(&literal_state[level - 1], state[level - 1], s->token.val, last_tok)) {
+        /* what is inside parentheses, an index, a computed key or a default is not looked at, but for the parentheses around a whole target: a value
+           there is mostly a function, `{ name: (function () {...}) }`, which would be read up to its end */
+        if (pattern && level > 1 &&
+            (level == literals ? !js_pattern_step(&literal_state[level - 1], state[level - 1], s->token.val, last_tok) :
+             level == lead && !js_lead_step(s->token.val, last_tok))) {
             js_parse_guessed(s);
+            level = literals;
             /* the literals that it is in cannot be patterns either: a scan of one of them would come here again */
             while (level-- > 2) {
                 if (lptr[level])
@@ -62897,6 +62909,11 @@ static int js_parse_scan_parens(JSParseState *s, int *pbits, bool no_line_termin
                                  last_tok == TOK_ELLIPSIS)))) {
                 literal_state[level] = s->token.val == '{' ? PATTERN_KEY : PATTERN_TARGET;
                 literals++;
+            } else if (pattern && s->token.val == '(' &&
+                       (level == literals ? literal_state[level - 1] == PATTERN_END &&
+                        (last_tok == ':' || last_tok == ',' || last_tok == state[level - 1] || last_tok == TOK_ELLIPSIS) :
+                        level == lead && last_tok == '(')) {
+                lead = level + 1;
             }
             /* a '{' after ')' begins a body and a '[' after an operand an index: nobody asks for these */
             lptr[level] = s->token.val == '(' || (s->token.val == '{' ? last_tok != ')' : last_tok != TOK_IDENT && last_tok != ')' && last_tok != ']') ?
@@ -62982,6 +62999,8 @@ static int js_parse_scan_parens(JSParseState *s, int *pbits, bool no_line_termin
         }
         if (level < literals)
             literals = level;
+        if (level < lead)
+            lead = level > literals ? level : 0;
         /* last_tok tells a regexp from a division, and what a '{' or a '[' begins */
         if (s->token.val == TOK_IDENT &&
             (token_is_pseudo_keyword(s, JS_ATOM_of) ||
