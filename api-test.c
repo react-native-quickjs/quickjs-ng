@@ -3017,6 +3017,96 @@ static void eval_small_block_oom(void)
     }
 }
 
+static JSModuleDef *namespace_loader(JSContext *ctx, const char *name, void *opaque)
+{
+    const char *code = strcmp(name, "b") ? "export * as inner from 'b';" : "export let x = 1; export function f() { return x + 1; }";
+    JSValue ret = JS_Eval(ctx, code, strlen(code), name, JS_EVAL_TYPE_MODULE|JS_EVAL_FLAG_COMPILE_ONLY);
+    JSModuleDef *m;
+
+    assert(!JS_IsException(ret));
+    m = JS_VALUE_GET_PTR(ret);
+    JS_FreeValue(ctx, ret);
+    return m;
+}
+
+/* A builtin that is made at its first use finds no memory, with a limit that rises in small steps. That use fails; without the limit the next one
+   makes it. All members, their attributes, names and results must then be those of an engine that never failed, also when only some of the members
+   of one object were made. */
+static void lazy_builtin_oom(void)
+{
+    static const char all[] =
+        "globalThis.all = (o, args) => Object.getOwnPropertyNames(o).concat(Object.getOwnPropertySymbols(o)).map((k) => {"
+        " const d = Object.getOwnPropertyDescriptor(o, k), v = d.value; let r = '';"
+        " if (typeof v === 'function') { r = Object.getOwnPropertyNames(v) + ' ' + v.name + ' ' + v.length + ' ';"
+        " if (k !== 'random') try { r += String(v(...args)); } catch (e) { r += e; } } else r = typeof v;"
+        " return [String(k), d.writable, d.enumerable, d.configurable, typeof d.get, r].join(' '); }).join('\\n');"
+        " globalThis.F = function F(a) {};",
+        module[] = "import * as ns from 'a'; globalThis.ns = ns;";
+    static const struct { const char *object, *name, *result; } tests[] = {
+        { "globalThis", "Math", "all(Math, [2, 3])" },
+        { "Math", "floor", "all(Math, [2, 3])" },
+        { "Reflect", "has", "all(Reflect, [{ a: 1 }, 'a', []])" },
+        { "globalThis", "JSON", "all(JSON, ['[1]'])" },
+        { "F", "prototype", "F.prototype.constructor === F && all(F.prototype, []) + all(F, []) + (new F() instanceof F)" },
+        { "Array.prototype", "concat", "all(Array.prototype, []).length + [4].concat([5]).join()" },
+    };
+
+    for (size_t i = 0; i < countof(tests); i++) {
+        char *want = NULL;
+        int complete = 0, failed = 0;
+
+        for (int headroom = -1; complete < 3; headroom += headroom < 0 ? 1 : 16) {
+            JSRuntime *rt = JS_NewRuntime();
+            JSContext *ctx;
+            JSMemoryUsage stats;
+            JSValue object, ret;
+            JSAtom name;
+            const char *str;
+
+            JS_SetModuleLoaderFunc(rt, NULL, namespace_loader, NULL);
+            ctx = JS_NewContext(rt);
+            JS_FreeValue(ctx, eval(ctx, all));
+            ret = JS_Eval(ctx, module, strlen(module), "m", JS_EVAL_TYPE_MODULE);
+            assert(!JS_IsException(ret));
+            JS_FreeValue(ctx, ret);
+            object = eval(ctx, tests[i].object);
+            assert(JS_IsObject(object));
+            name = JS_NewAtom(ctx, tests[i].name);
+            if (headroom >= 0) {
+                JS_ComputeMemoryUsage(rt, &stats);
+                JS_SetMemoryLimit(rt, (size_t)stats.malloc_size + headroom);
+                ret = JS_GetProperty(ctx, object, name);
+                JS_SetMemoryLimit(rt, 0);
+                if (JS_IsException(ret)) {
+                    failed++;
+                    JS_FreeValue(ctx, JS_GetException(ctx));
+                } else {
+                    complete++;
+                }
+                JS_FreeValue(ctx, ret);
+                ret = JS_GetProperty(ctx, object, name);
+                assert(!JS_IsException(ret) && !JS_IsUndefined(ret));
+                JS_FreeValue(ctx, ret);
+            }
+            ret = eval(ctx, tests[i].result);
+            str = JS_ToCString(ctx, ret);
+            assert(str && !JS_IsException(ret));
+            if (headroom < 0)
+                want = strdup(str);
+            else
+                assert(!strcmp(str, want));
+            JS_FreeCString(ctx, str);
+            JS_FreeValue(ctx, ret);
+            JS_FreeValue(ctx, object);
+            JS_FreeAtom(ctx, name);
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+        }
+        assert(failed > 0);
+        free(want);
+    }
+}
+
 static void module_from_bytecode(void)
 {
     static const char code[] =
@@ -3374,6 +3464,7 @@ int main(void)
     function_constants_oom();
     eval_one_block_oom();
     eval_small_block_oom();
+    lazy_builtin_oom();
     large_functions_from_bytecode();
     compiled_program_atoms();
     compiled_program_memory();
