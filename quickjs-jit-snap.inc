@@ -204,6 +204,9 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l)
     l->off_run_fr = offsetof(JSRegRun, fr);
     l->off_run_var_buf = offsetof(JSRegRun, var_buf);
     l->off_run_arg_buf = offsetof(JSRegRun, arg_buf);
+    l->off_rt_act = offsetof(JSRuntime, jit_act);
+    l->off_act_argc = offsetof(JSJitAct, argc);
+    l->off_act_argv = offsetof(JSJitAct, argv);
     l->off_run_argv = offsetof(JSRegRun, argv);
     _Static_assert(sizeof(((JSRegRun *)0)->argc) == 2, "read with 16 bits");
     l->off_run_argc = offsetof(JSRegRun, argc);
@@ -488,7 +491,21 @@ static void jit_self_name(JSContext *ctx, JSObject *p)
         J->selfb[k] = jit_keep(ctx->rt, JIT_OBJVAL(p));
 }
 
-/* Does the function look at how many arguments it was given? */
+/* Is there something in the function that reads what the call passed? Compiled code never calls such a function directly: every entry into its
+   code comes through js_jit_call. */
+static int jit_reads_args(const JSFunctionBytecode *b)
+{
+    const JSRegRopInfo *info = b->realm->rt->regvm_rop_info;
+    const uint8_t *p = b->regvm_code, *end = p + b->regvm_len;
+
+    for (; p < end; p += 1 + regvm_rop_wsize(info, *p))
+        if (*p == ROP_rest || *p == ROP_get_arg_el || *p == ROP_apply_arguments ||
+            (*p == ROP_special_object && (p[3] == JJ_ARGUMENTS || p[3] == JJ_MAPPED_ARGUMENTS || p[3] == JJ_ARG_COUNT)))
+            return 1;
+    return 0;
+}
+
+/* Does the function look at how it was called: with how many arguments, or as what? */
 static int jit_counts_args(const JSFunctionBytecode *b)
 {
     const JSRegRopInfo *info = b->realm->rt->regvm_rop_info;

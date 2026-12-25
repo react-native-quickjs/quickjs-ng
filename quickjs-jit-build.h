@@ -40,8 +40,7 @@ typedef struct JJScan {
     uint8_t unsup, branches, irreducible;
     uint8_t steps;                  /* has instructions only the interpreter's frame can run */
     uint8_t argout;                 /* arguments[i] past the end was read */
-    uint8_t rest0;                  /* those are only a rest parameter, made before anything can leave the code */
-    uint8_t argsteps;               /* has some that need to know what the call passed: that frame, or an inlined call */
+    uint8_t argsteps;               /* has some that need to know what the call passed */
     uint64_t *hlive;                /* what the handlers of the function read, or NULL */
     uint8_t bare;                   /* what needs a frame has a form that does without one: the function may be inlined */
     uint8_t niter;                  /* for-of loops: what is known of each has three places in the environment */
@@ -193,7 +192,7 @@ typedef struct JB {
 typedef struct RW { int nr, nw; int r[JJ_MAX_CALL_ARGS + 12]; int w[8]; int32_t tgt; int fall, step; /* 1: needs the frame, 2: or an inlined call */ int32_t handler; int hreg; } RW;
 int jf_rw(const JIns *s, RW *q);
 int jj_rw(const JIns *s, RW *q);
-int jj_rest_first(const JJLayout *lay, const uint8_t *code, uint32_t len);
+void jj_args_kind(JIns *s, uint32_t nargs);
 int jf_bare(int op);
 uint32_t jb_arg(JB *jb, const Inst *in, int32_t i);
 int jb_add_brand(JB *jb, uint32_t o, uint32_t home);

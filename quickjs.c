@@ -30114,6 +30114,33 @@ static void js_mapped_arguments_mark(JSRuntime *rt, JSValueConst val,
 }
 
 /* legacy arguments object: add references to the function arguments */
+/* The `arguments` of a sloppy function without a parameter to share: the elements are plain values, as in a strict function. */
+static JSValue js_build_own_arguments(JSContext *ctx, int argc, JSValueConst *argv, JSValueConst callee)
+{
+    JSValue val, *vals = NULL;
+    JSProperty props[3];
+    JSObject *p;
+
+    props[0].u.value = js_int32(argc); /* length */
+    props[1].u.value = js_dup(ctx->array_proto_values); /* Symbol.iterator */
+    props[2].u.value = js_dup(callee);
+    val = JS_NewObjectFromShape(ctx, js_dup_shape(ctx->mapped_arguments_shape), JS_CLASS_ARGUMENTS, props);
+    if (JS_IsException(val))
+        return val;
+    p = JS_VALUE_GET_OBJ(val);
+    if (argc > 0) {
+        vals = js_malloc(ctx, sizeof(vals[0]) * argc);
+        if (!vals) {
+            JS_FreeValue(ctx, val);
+            return JS_EXCEPTION;
+        }
+        js_dup_values(vals, (const JSValue *)argv, argc);
+    }
+    JS_ARR_VALS(p) = vals;
+    p->u.array.count = argc;
+    return val;
+}
+
 static JSValue js_build_mapped_arguments(JSContext *ctx, int argc,
                                          JSValueConst *argv,
                                          JSStackFrame *sf, int arg_count)
@@ -30124,32 +30151,21 @@ static JSValue js_build_mapped_arguments(JSContext *ctx, int argc,
     JSObject *p;
     int i, j;
 
+    if (arg_count == 0)
+        return js_build_own_arguments(ctx, argc, argv, ctx->rt->current_stack_frame->cur_func);
+
     props[0].u.value = js_int32(argc); /* length */
     props[1].u.value = js_dup(ctx->array_proto_values); /* Symbol.iterator */
     props[2].u.value = js_dup(ctx->rt->current_stack_frame->cur_func); /* callee */
 
-    /* without a parameter to share, the elements are plain values, as in a strict function */
     val = JS_NewObjectFromShape(ctx, js_dup_shape(ctx->mapped_arguments_shape),
-                                arg_count == 0 ? JS_CLASS_ARGUMENTS : JS_CLASS_MAPPED_ARGUMENTS, props);
+                                JS_CLASS_MAPPED_ARGUMENTS, props);
     if (JS_IsException(val))
         return val;
     p = JS_VALUE_GET_OBJ(val);
 
     /* initialize the fast array part */
     tab = NULL;
-    if (arg_count == 0) {
-        JSValue *vals = NULL;
-
-        if (argc > 0) {
-            vals = js_malloc(ctx, sizeof(vals[0]) * argc);
-            if (!vals)
-                goto fail;
-            js_dup_values(vals, (const JSValue *)argv, argc);
-        }
-        JS_ARR_VALS(p) = vals;
-        p->u.array.count = argc;
-        return val;
-    }
     if (argc > 0) {
         tab = js_malloc(ctx, sizeof(tab[0]) * argc);
         if (!tab)
