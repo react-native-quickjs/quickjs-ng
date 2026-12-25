@@ -450,6 +450,8 @@ COLD(TRAPPED, jw_trap(in, (uint32_t)r))
 #define VB1(N, n, X, Y) OP(N, SETV(jw_vop(n, X, Y, 0)); GO(2)) OP(N##D, SETV(jw_vop(n, X, Y, 0)); PUTV(c); GO(2))
 #define VHOT(n)         VB1(VH##n##_SS, n, SLV(a), SLV(b)) VB1(VH##n##_VS, n, ACCV, SLV(b)) VB1(VH##n##_SV, n, SLV(a), ACCV)
 #define VCOLD(n)        OP(VB##n, SETV(jw_vop(n, SLV(a), SLV(b), 0)); PUTV(c); GO(2))
+/* the first one may be in the register */
+#define VNARROW(n)      VCOLD(n) OP(VB##n##_V, SETV(jw_vop(n, ACCV, SLV(b), 0)); PUTV(c); GO(2))
 #define VUN(n)          OP(VU##n, JWQ x = SLV(a); SETV(jw_vop(n, x, x, 0)); PUTV(c); GO(2))
 /* the distance is the slot b or the number b */
 #define VSHIFT(n) \
@@ -459,6 +461,7 @@ COLD(TRAPPED, jw_trap(in, (uint32_t)r))
 #define VTEST(n)        OP(VI##n, JWQ x = SLV(a); r = jw_vtest(n, &x); PUT_u(c); GO(2))
 JW_VHOT(VHOT)
 JW_VCOLD(VCOLD)
+JW_VNARROW(VNARROW)
 JW_VUN(VUN)
 JW_VSHIFT(VSHIFT)
 JW_VTEST(VTEST)
@@ -499,15 +502,13 @@ OP(VSPLATF_S, float y = SL(f, a); JWQ x; x.f = (JWVf32){ y, y, y, y }; SETV(x); 
 OP(VSPLATF_R, JWQ x; x.f = (JWVf32){ f, f, f, f }; SETV(x); PUTV(c); GO(2))
 OP(VSPLATD_S, double y = SL(d, a); JWQ x; x.d = (JWVf64){ y, y }; SETV(x); PUTV(c); GO(2))
 OP(VSPLATD_R, JWQ x; x.d = (JWVf64){ d, d }; SETV(x); PUTV(c); GO(2))
-/* memory; the ones that always store have the numbers of the format */
+/* memory; the first ones have the numbers of the format */
 #define VLD2(N, n, X, L, e) \
     OP(N, JWQ x = { { 0 } }; ADDR(X, n); memcpy(&x, mem + at, n); SETV(e); GO(L)) \
     OP(N##D, JWQ x = { { 0 } }; ADDR(X, n); memcpy(&x, mem + at, n); SETV(e); PUTV(b); GO(L))
 #define VLD(N, n, e) VLD2(N##_S, n, SL(w, a), 2, e) VLD2(N##_R, n, ACC_w, 2, e) VLD2(N##_I, n, SUM_I, 3, e) VLD2(N##_X, n, SUM_X, 3, e)
 VLD(VLD0, 16, x)
-#define VLD1(N, n, e) \
-    OP(N##_S, JWQ x = { { 0 } }; ADDR(SL(w, a), n); memcpy(&x, mem + at, n); SETV(e); PUTV(b); GO(2)) \
-    OP(N##_I, JWQ x = { { 0 } }; ADDR(SUM_I, n); memcpy(&x, mem + at, n); SETV(e); PUTV(b); GO(3))
+#define VLD1(N, n, e) VLD2(N##_S, n, SL(w, a), 2, e) VLD2(N##_I, n, SUM_I, 3, e)
 VLD1(VLD1, 8, jw_vop(135, x, x, 0))
 VLD1(VLD2, 8, jw_vop(137, x, x, 0))
 VLD1(VLD3, 8, jw_vop(167, x, x, 0))
@@ -599,6 +600,7 @@ VLANE(8, q)
 #undef VCOLD
 #undef VHOT
 #undef VLANE
+#undef VNARROW
 #undef VLD
 #undef VLD1
 #undef VLD2

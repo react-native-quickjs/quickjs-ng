@@ -1379,6 +1379,7 @@ static const uint16_t jt_vops[256] = {
 #undef X
 #define X(n) [n] = JI_VB##n,
     JW_VCOLD(X)
+    JW_VNARROW(X)
 #undef X
 #define X(n) [n] = JI_VU##n,
     JW_VUN(X)
@@ -1409,7 +1410,7 @@ static void jt_simd(JT *w)
         jt_leb(w);
         i = jt_leb(w);
         a = jt_pop_low(w);
-        base = JI_VLD1_S + 2 * (op <= 10 ? op - 1 : op - 92 + 10);
+        base = JI_VLD1_S + 4 * (op <= 10 ? op - 1 : op - 92 + 10);
         in = jt_fresh(w, &a) && jt_is(w, JI_W_ADD_SID);
         if (in) {
             sa = w->c[w->last + 1].a;
@@ -1419,12 +1420,13 @@ static void jt_simd(JT *w)
             sa = jt_src(w, jt_slot(w, &a), 0);
             jt_gone(w, &a);
         }
-        at = jt_op(w, base + (uint32_t)in, 2 + (uint32_t)in);
+        base += 2 * (uint32_t)in + 1;
+        at = jt_op(w, base, 2 + (uint32_t)in);
         if (in)
             w->c[at + 2] = w->sum;
         w->c[at + 1].a = sa;
         w->c[at + 1].k = i;
-        jt_out(w, at, 1, JWT_V128, 0);
+        jt_out(w, at, 1, JWT_V128, base);
         return;
     }
     if (op == 11) {
@@ -1563,7 +1565,13 @@ static void jt_simd(JT *w)
             jt_out(w, at, 2, JWT_V128, base + 2 * i + 1);
             return;
         }
-        sa = jt_src(w, jt_slot(w, &a), 0);
+        in = base >= JI_VB101 && base <= JI_VB134 && jt_inreg(w, &a);
+        sa = 0;
+        if (in)
+            jt_use(w, &a);
+        else
+            sa = jt_src(w, jt_slot(w, &a), 0);
+        base += (uint32_t)in;
         sb = jt_src(w, jt_slot(w, &b), 1);
         jt_gone(w, &a);
         jt_gone(w, &b);
