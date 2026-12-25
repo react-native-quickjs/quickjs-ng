@@ -1,17 +1,18 @@
 #!/bin/sh
 # Compare the JIT's modes: every program has to print the same in all of them.
 #     tests/jit/run.sh <qjs of a build with QJS_JIT_DEBUG> [scratch directory]
-# The first run, with the JIT off, is the reference.
+# The first run, with the JIT off, is the reference. programs/ holds scripts, not modules.
 qjs=${1:?usage: run.sh qjs [scratch directory]}
 dir=${2:-$(dirname "$qjs")/jit-test}
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$dir" || exit 1
 bad=0
-for js in "$here"/*.js; do
+for js in "$here"/*.js "$here"/programs/*.js; do
+    case $js in */programs/*) as=--script;; *) as=;; esac
     name=$(basename "$js" .js)
-    QJS_JIT_MODE=off "$qjs" "$js" > "$dir/$name.off" 2>&1 || { echo "FAIL $name: the interpreter itself"; bad=1; continue; }
+    QJS_JIT_MODE=off "$qjs" $as "$js" > "$dir/$name.off" 2>&1 || { echo "FAIL $name: the interpreter itself"; bad=1; continue; }
     for mode in "QJS_JIT_MODE=base" "QJS_JIT_SYNC=1 QJS_JIT_VERIFY=1" "QJS_JIT_SYNC=0" "QJS_JIT_SYNC=1 QJS_JIT_EXIT_EVERY=7" "QJS_JIT_SYNC=1 QJS_JIT_EXIT_EVERY=101"; do
-        env $mode "$qjs" "$js" > "$dir/$name.out" 2>&1
+        env $mode "$qjs" $as "$js" > "$dir/$name.out" 2>&1
         rc=$?
         if [ $rc -ne 0 ] || ! cmp -s "$dir/$name.off" "$dir/$name.out"; then
             echo "FAIL $name ($mode), exit code $rc"
