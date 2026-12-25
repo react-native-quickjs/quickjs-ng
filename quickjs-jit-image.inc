@@ -351,7 +351,7 @@ static void im_sig(JSContext *ctx, JSFunctionBytecode *b, JSImSig *s)
 }
 
 /* The engine's own addresses. 0: there is no such number, or it does not exist here. */
-#define IM_LAY_COUNT (16 + JJ_STEP_REGS + 24 + TO_COUNT)
+#define IM_LAY_COUNT (16 + JJ_STEP_REGS + JJ_NURSERY_CLASSES + TO_COUNT)
 static uint64_t im_lay(const JJLayout *l, uint32_t k)
 {
     switch (k) {
@@ -366,10 +366,10 @@ static uint64_t im_lay(const JJLayout *l, uint32_t k)
     }
     if (k >= 16 && k < 16 + JJ_STEP_REGS)
         return (uint64_t)(uintptr_t)((const uint64_t *)l->step_out + (k - 16));
-    if (k >= 16 + JJ_STEP_REGS && k < 16 + JJ_STEP_REGS + 24)
+    if (k >= 16 + JJ_STEP_REGS && k < 16 + JJ_STEP_REGS + JJ_NURSERY_CLASSES)
         return l->y_cls == NULL ? 0 : (uint64_t)(uintptr_t)((const uint8_t *)l->y_cls + (k - 16 - JJ_STEP_REGS) * l->y_cls_size);
-    if (k >= 16 + JJ_STEP_REGS + 24 && k < IM_LAY_COUNT)
-        return l->typeof_str[k - 16 - JJ_STEP_REGS - 24];
+    if (k >= 16 + JJ_STEP_REGS + JJ_NURSERY_CLASSES && k < IM_LAY_COUNT)
+        return l->typeof_str[k - 16 - JJ_STEP_REGS - JJ_NURSERY_CLASSES];
     return 0;
 }
 
