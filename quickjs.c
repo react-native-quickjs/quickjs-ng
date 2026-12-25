@@ -9938,7 +9938,7 @@ static JSValue js_new_string_rope(JSContext *ctx, JSValue op1, JSValue op2)
         depth = max_int(depth, r2->depth);
     }
     if (len > JS_STRING_LEN_MAX) {
-        JS_ThrowInternalError(ctx, "string too long");
+        JS_ThrowRangeError(ctx, "invalid string length");
         goto fail;
     }
     r = js_malloc(ctx, sizeof(*r));
@@ -118143,8 +118143,8 @@ static JSValue js_string_concat(JSContext *ctx, JSValueConst this_val,
             goto slow_path;
         len += p->len;
     }
-    if (len > INT_MAX>>is_wide_char)
-        return JS_ThrowOutOfMemory(ctx);
+    if (len > JS_STRING_LEN_MAX)
+        return JS_ThrowRangeError(ctx, "invalid string length");
     p = JS_VALUE_GET_STRING(this_val);
     if (p->len == len)
         return js_dup(this_val);
