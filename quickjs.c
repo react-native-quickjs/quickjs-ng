@@ -69517,6 +69517,8 @@ static JSValue js_async_module_execution_fulfilled(JSContext *ctx, JSValueConst 
                 js_async_module_failed(ctx, m, error);
                 JS_FreeValue(ctx, error);
             } else {
+                /* a module that imports it later does not wait for it */
+                m->async_evaluation = false;
                 js_set_module_evaluated(ctx, m);
             }
         }
