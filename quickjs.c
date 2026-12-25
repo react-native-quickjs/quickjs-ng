@@ -29061,6 +29061,10 @@ sp[-2] = JS_UNDEFINED;
         sp[-2] = js_bool(js_compare_bigint(ctx, op, op1, op2));
         return 0;
     }
+    if (tag1 == JS_TAG_STRING && tag2 == JS_TAG_STRING) {
+        sp[-1] = JS_UNDEFINED;
+        goto strings;
+    }
     op1 = JS_ToPrimitiveFree(ctx, op1, HINT_NUMBER);
     if (JS_IsException(op1)) {
         JS_FreeValue(ctx, op2);
@@ -29077,6 +29081,7 @@ sp[-1] = JS_UNDEFINED;
 
     if (tag_is_string(tag1) && tag_is_string(tag2)) {
         if (tag1 == JS_TAG_STRING && tag2 == JS_TAG_STRING) {
+        strings:
             res = js_string_compare(JS_VALUE_GET_STRING(op1),
                                     JS_VALUE_GET_STRING(op2));
         } else {
@@ -119807,6 +119812,22 @@ static JSValue js_parseFloat(JSContext *ctx, JSValueConst this_val,
     const char *str, *p;
     JSValue ret;
 
+    if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_STRING && !JS_VALUE_GET_STRING(argv[0])->is_wide_char) {
+        /* digits, or digits with a point between them */
+        const JSString *s = JS_VALUE_GET_STRING(argv[0]);
+        const char *b = (const char *)str8(s);
+        uint32_t n = s->len, i = 0;
+        double d;
+
+        while (i < n && is_digit((uint8_t)b[i]))
+            i++;
+        if (i > 0 && i + 1 < n && b[i] == '.' && is_digit((uint8_t)b[i + 1])) {
+            for (i++; i < n && is_digit((uint8_t)b[i]); i++)
+                ;
+        }
+        if (i > 0 && (i == n || (b[i] != '.' && (b[i] | 0x20) != 'e')) && js_dec_fast(b, b + i, &d))
+            return js_number(d);
+    }
     str = JS_ToCString(ctx, argv[0]);
     if (!str)
         return JS_EXCEPTION;
@@ -121391,7 +121412,43 @@ static JSValue js_string_split_body(JSContext *ctx, JSValueConst this_val,
         }
         goto done;
     }
-    q = p;
+    if (lim == 0xffffffff) {
+        /* a few parts: the array is made with them */
+        JSValue part[8];
+        int n = 0, i;
+
+        for (;;) {
+            e = p <= s - r ? string_indexof(sp, rp, p) : -1;
+            T = js_sub_string(ctx, sp, p, e < 0 ? s : e);
+            if (JS_IsException(T))
+                break;
+            part[n++] = T;
+            if (e < 0) {
+                T = js_create_array(ctx, n, vc(part));
+                break;
+            }
+            p = e + r;
+            if (n == countof(part))
+                break;
+        }
+        if (n == countof(part) && e >= 0) {
+            for (i = 0; i < n; i++) {
+                if (add_fast_array_element(ctx, JS_VALUE_GET_OBJ(A), part[i], 0) < 0) {
+                    while (++i < n)
+                        JS_FreeValue(ctx, part[i]);
+                    goto exception;
+                }
+            }
+        } else {
+            for (i = 0; i < n; i++)
+                JS_FreeValue(ctx, part[i]);
+            if (JS_IsException(T))
+                goto exception;
+            JS_FreeValue(ctx, A);
+            A = T;
+            goto done;
+        }
+    }
     for (q = p; q <= s - r; q = p = e + r) {
         e = string_indexof(sp, rp, q);
         if (e < 0)
