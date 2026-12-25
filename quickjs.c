@@ -658,6 +658,11 @@ typedef struct JSArenaState {
 #if JS_ARENA_REGIONS
     struct list_head region_list; /* regions with room for an arena */
     uint32_t n_plain;             /* arenas from the backing allocator */
+    struct list_head big_list;    /* JSBigRegion.link: the regions of large blocks */
+    struct JSBigRegion *big_spare; /* one of them without a used block, or NULL */
+    size_t big_plain;             /* what large blocks took from the backing allocator so far, up to JS_BIG_AFTER */
+    uint64_t big_map[2];          /* the classes with a free block */
+    struct JSBigFree *big_free[128];
     bool regions_on;
 #endif
     /* A LIFO cache of blocks freed by the flat plain-object release, per size class, in front of the arenas: a push or a pop is a
@@ -4307,6 +4312,11 @@ static void js_arena_init(JSRuntime *rt)
 #if JS_ARENA_REGIONS
     init_list_head(&s->region_list);
     s->n_plain = 0;
+    init_list_head(&s->big_list);
+    s->big_spare = NULL;
+    s->big_plain = 0;
+    s->big_map[0] = s->big_map[1] = 0;
+    memset(s->big_free, 0, sizeof(s->big_free));
     s->regions_on = rt->mf.js_malloc == js_def_malloc;
 #endif
     for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++) {
@@ -4452,9 +4462,243 @@ static no_inline JSArena *arena_new(JSRuntime *rt, int block_size_idx)
     return ar;
 }
 
+#if JS_ARENA_REGIONS
+/* Large blocks: once a runtime has had JS_BIG_AFTER bytes of them, those of up to JS_BIG_MAX bytes are cut from regions like those of the
+   arenas. A compile allocates and frees many, and in huge pages that is one page fault for hundreds. A region is a row of blocks. In front of each
+   stand its size and that of the one before it, so that a free block joins its free neighbours at once; the free ones are in lists by size,
+   eight to a power of two. */
+#define JS_BIG_AFTER ((size_t)128 << 10)
+#define JS_BIG_MAX   (JS_REGION_SIZE - 1024)
+#define JS_HUGE_MAX  ((size_t)16 << 20) /* a block up to this size that is too large for a region has whole huge pages of its own */
+#define JS_BIG_MIN   64           /* a smaller rest stays with its block */
+#define JS_BIG_IDX   0xfe         /* JSMallocBlockHeader.block_size_idx of a block of a region */
+#define JS_BIG_USED  1u           /* in JSBigBlock.size, a multiple of 16 */
+
+typedef struct JSBigBlock {
+    uint32_t size;                /* of all of it */
+    uint32_t prev_size;           /* of the block before it, 0 for the first */
+    JSMallocBlockHeader h;        /* and what the user has */
+} JSBigBlock;
+
+typedef struct JSBigFree {
+    uint32_t size, prev_size;
+    struct JSBigFree *next, **pprev;
+} JSBigFree;
+
+typedef struct JSBigRegion {
+    struct list_head link;
+    _Alignas(64) uint8_t blocks[]; /* and at the end a used JSBigBlock of size 0 */
+} JSBigRegion;
+#define JS_BIG_ROOM ((uint32_t)(JS_REGION_SIZE - sizeof(JSBigRegion) - 16))
+
+static_assert(sizeof(JSBigBlock) == 16, "a large block is as aligned as one of malloc");
+
+static inline JSBigBlock *big_at(void *b, size_t off)
+{
+    return (JSBigBlock *)((uint8_t *)b + off);
+}
+
+/* The class that a free block of `size` bytes is in: all in a higher one are larger. */
+static inline int big_class(uint32_t size)
+{
+    int e = 31 - clz32(size);
+
+    return (e - 6) * 8 + ((size >> (e - 3)) & 7);
+}
+
+static void big_put(JSArenaState *s, JSBigBlock *b, uint32_t size)
+{
+    JSBigFree *f = (JSBigFree *)b;
+    int c = big_class(size);
+
+    f->size = size;
+    big_at(b, size)->prev_size = size;
+    f->next = s->big_free[c];
+    f->pprev = &s->big_free[c];
+    if (f->next)
+        f->next->pprev = &f->next;
+    s->big_free[c] = f;
+    s->big_map[c >> 6] |= (uint64_t)1 << (c & 63);
+}
+
+static void big_take(JSArenaState *s, JSBigBlock *b)
+{
+    JSBigFree *f = (JSBigFree *)b;
+    int c = big_class(f->size);
+
+    *f->pprev = f->next;
+    if (f->next)
+        f->next->pprev = f->pprev;
+    if (!s->big_free[c])
+        s->big_map[c >> 6] &= ~((uint64_t)1 << (c & 63));
+}
+
+/* `b`, of `size` bytes, is used; what it does not need of them becomes a free block, together with a free one behind it. */
+static void big_use(JSArenaState *s, JSBigBlock *b, uint32_t size, uint32_t need)
+{
+    if (size - need >= JS_BIG_MIN) {
+        JSBigBlock *rest = big_at(b, need), *next = big_at(b, size);
+        uint32_t left = size - need;
+
+        if (!(next->size & JS_BIG_USED)) {
+            left += next->size;
+            big_take(s, next);
+        }
+        rest->prev_size = need;
+        big_put(s, rest, left);
+        size = need;
+    } else {
+        big_at(b, size)->prev_size = size;
+    }
+    b->size = size | JS_BIG_USED;
+}
+
+static inline uint32_t big_need(size_t size)
+{
+    return (uint32_t)((size + sizeof(JSBigBlock) + 15) & ~(size_t)15);
+}
+
+/* A block with room for `size` bytes and an empty header, or NULL: then it is for the backing allocator. */
+static JSMallocBlockHeader *big_malloc(JSRuntime *rt, size_t size)
+{
+    JSArenaState *s = &rt->arena_state;
+    JSBigBlock *b = NULL;
+    uint32_t need;
+    int c, w;
+
+    if (size > JS_BIG_MAX || !s->regions_on)
+        return NULL;
+    if (s->big_plain < JS_BIG_AFTER) {
+        s->big_plain += size;
+        return NULL;
+    }
+    need = max_uint32(big_need(size), JS_BIG_MIN);
+    /* the first class of which every block is large enough */
+    c = big_class(need + (1u << (31 - clz32(need) - 3)) - 1);
+    for (w = c >> 6; w < 2; w++, c = 0) {
+        uint64_t m = c < (w + 1) * 64 ? s->big_map[w] & (~(uint64_t)0 << (c & 63)) : 0;
+
+        if (m) {
+            b = (JSBigBlock *)s->big_free[w * 64 + ctz64(m)];
+            break;
+        }
+    }
+    if (b) {
+        big_take(s, b);
+        if (s->big_spare && b == (JSBigBlock *)s->big_spare->blocks)
+            s->big_spare = NULL;
+        big_use(s, b, b->size, need);
+    } else {
+        JSBigRegion *rg;
+        void *p;
+
+        if (posix_memalign(&p, JS_REGION_SIZE, JS_REGION_SIZE))
+            return NULL;
+        madvise(p, JS_REGION_SIZE, MADV_HUGEPAGE);
+        js_heap_note(p, JS_REGION_SIZE);
+        rg = p;
+        list_add(&rg->link, &s->big_list);
+        b = (JSBigBlock *)rg->blocks;
+        b->prev_size = 0;
+        big_at(b, JS_BIG_ROOM)->size = JS_BIG_USED;
+        big_use(s, b, JS_BIG_ROOM, need);
+    }
+    memset(&b->h, 0, sizeof(b->h));
+    b->h.u.block_idx = JS_ARENA_FREE_NIL;
+    b->h.block_size_idx = JS_BIG_IDX;
+    return &b->h;
+}
+
+static void big_free(JSRuntime *rt, JSMallocBlockHeader *h)
+{
+    JSArenaState *s = &rt->arena_state;
+    JSBigBlock *b = container_of(h, JSBigBlock, h), *next;
+    uint32_t size = b->size & ~JS_BIG_USED;
+
+    next = big_at(b, size);
+    if (!(next->size & JS_BIG_USED)) {
+        big_take(s, next);
+        size += next->size;
+    }
+    if (b->prev_size) {
+        JSBigBlock *prev = big_at(b, -(ptrdiff_t)b->prev_size);
+
+        if (!(prev->size & JS_BIG_USED)) {
+            big_take(s, prev);
+            size += prev->size;
+            b = prev;
+        }
+    }
+    if (size == JS_BIG_ROOM) {
+        JSBigRegion *rg = container_of(b, JSBigRegion, blocks);
+
+        if (s->big_spare) {
+            list_del(&rg->link);
+            free(rg);
+            return;
+        }
+        s->big_spare = rg;
+    }
+    big_put(s, b, size);
+}
+
+static inline size_t big_usable(const JSMallocBlockHeader *h)
+{
+    return (container_of(h, JSBigBlock, h)->size & ~JS_BIG_USED) - sizeof(JSBigBlock);
+}
+
+static inline bool is_huge(JSRuntime *rt, size_t size)
+{
+    return size > JS_BIG_MAX && size <= JS_HUGE_MAX && rt->arena_state.regions_on;
+}
+
+/* A block that js_def_free and js_def_realloc can take, as one of js_def_malloc. */
+static no_inline JSMallocBlockHeader *huge_malloc(size_t size)
+{
+    void *p;
+
+    size = (size + sizeof(JSMallocBlockHeader) + JS_REGION_SIZE - 1) & ~(JS_REGION_SIZE - 1);
+    if (posix_memalign(&p, JS_REGION_SIZE, size))
+        return NULL;
+    madvise(p, size, MADV_HUGEPAGE);
+    return p;
+}
+
+/* Whether the block could be made as large where it is. */
+static bool big_resize(JSRuntime *rt, JSMallocBlockHeader *h, size_t size)
+{
+    JSArenaState *s = &rt->arena_state;
+    JSBigBlock *b = container_of(h, JSBigBlock, h), *next;
+    uint32_t have = b->size & ~JS_BIG_USED, need;
+
+    if (size > JS_BIG_MAX)
+        return false;
+    need = max_uint32(big_need(size), JS_BIG_MIN);
+    if (need > have) {
+        next = big_at(b, have);
+        if ((next->size & JS_BIG_USED) || have + next->size < need)
+            return false;
+        big_take(s, next);
+        have += next->size;
+    }
+    big_use(s, b, have, need);
+    return true;
+}
+#endif
+
 static no_inline void *arena_malloc_large(JSRuntime *rt, size_t size)
 {
     JSMallocBlockHeader *b;
+#if JS_ARENA_REGIONS
+    b = big_malloc(rt, size);
+    if (b)
+        return b->user_data;
+#endif
+#if JS_ARENA_REGIONS
+    if (is_huge(rt, size))
+        b = huge_malloc(size);
+    else
+#endif
     b = rt->mf.js_malloc(rt->malloc_state.opaque,
                          sizeof(JSMallocBlockHeader) + size);
     if (!b)
@@ -4470,6 +4714,11 @@ static no_inline void *arena_malloc_large(JSRuntime *rt, size_t size)
 static no_inline void *arena_calloc_large(JSRuntime *rt, size_t size)
 {
     JSMallocBlockHeader *b;
+#if JS_ARENA_REGIONS
+    /* a larger table may stay empty for the most part, and the backing allocator has pages that are zero already */
+    if ((b = big_malloc(rt, size)) != NULL)
+        return memset(b->user_data, 0, size);
+#endif
     b = rt->mf.js_calloc(rt->malloc_state.opaque, 1,
                          sizeof(JSMallocBlockHeader) + size);
     if (!b)
@@ -4564,6 +4813,10 @@ static void js_arena_free(JSRuntime *rt, void *ptr)
         /* large or zero-size block */
         if (b == arena_zero_block(rt)) {
             /* nothing to do */
+#if JS_ARENA_REGIONS
+        } else if (b->block_size_idx == JS_BIG_IDX) {
+            big_free(rt, b);
+#endif
         } else {
             rt->mf.js_free(rt->malloc_state.opaque, b);
         }
@@ -4638,6 +4891,10 @@ static size_t js_arena_usable_size(JSRuntime *rt, const void *ptr)
     if (b->u.block_idx == JS_ARENA_FREE_NIL) {
         if (b == arena_zero_block(rt)) {
             return 0;
+#if JS_ARENA_REGIONS
+        } else if (b->block_size_idx == JS_BIG_IDX) {
+            return big_usable(b);
+#endif
         } else {
             size_t size = rt->mf.js_malloc_usable_size(b);
             if (size != 0)
@@ -4658,8 +4915,39 @@ static void *js_arena_realloc(JSRuntime *rt, void *ptr, size_t size)
     if (b->u.block_idx == JS_ARENA_FREE_NIL) {
         if (b == arena_zero_block(rt)) {
             return js_arena_malloc(rt, size);
+#if JS_ARENA_REGIONS
+        } else if (b->block_size_idx == JS_BIG_IDX) {
+            void *new_ptr;
+            JSMallocBlockHeader *nb;
+
+            if (big_resize(rt, b, size))
+                return ptr;
+            new_ptr = arena_malloc_large(rt, size);
+            if (!new_ptr)
+                return NULL;
+            nb = container_of(new_ptr, JSMallocBlockHeader, user_data);
+            nb->gc_obj_type = b->gc_obj_type;
+            nb->mark = b->mark;
+            nb->gc_notrace = b->gc_notrace;
+            nb->in_zct = b->in_zct;
+            nb->ref_count = b->ref_count;
+            memcpy(new_ptr, ptr, size < big_usable(b) ? size : big_usable(b));
+            big_free(rt, b);
+            return new_ptr;
+#endif
         } else {
             JSMallocBlockHeader *nb;
+#if JS_ARENA_REGIONS
+            size_t have;
+
+            if (is_huge(rt, size) && (have = js_arena_usable_size(rt, ptr)) < size) {
+                nb = huge_malloc(size);
+                if (!nb)
+                    return NULL;
+                memcpy(nb, b, sizeof(JSMallocBlockHeader) + have);
+                rt->mf.js_free(rt->malloc_state.opaque, b);
+            } else
+#endif
             nb = rt->mf.js_realloc(rt->malloc_state.opaque, b,
                                    sizeof(JSMallocBlockHeader) + size);
             if (!nb)
@@ -4724,6 +5012,14 @@ static void js_arena_free_all(JSRuntime *rt)
     JSArenaState *s = &rt->arena_state;
     struct list_head *el, *el1;
     int i;
+#if JS_ARENA_REGIONS
+    list_for_each_safe(el, el1, &s->big_list)
+        free(list_entry(el, JSBigRegion, link));
+    init_list_head(&s->big_list);
+    s->big_spare = NULL;
+    s->big_map[0] = s->big_map[1] = 0;
+    memset(s->big_free, 0, sizeof(s->big_free));
+#endif
     for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++) {
         list_for_each_safe(el, el1, &s->arena_list[i]) {
             JSArena *ar = list_entry(el, JSArena, link);
