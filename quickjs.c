@@ -20475,6 +20475,9 @@ retry:
         } else if (prs->flags & JS_PROP_LENGTH) {
             assert(p->class_id == JS_CLASS_ARRAY);
             assert(prop == JS_ATOM_length);
+            /* an assignment to a read-only length does not convert the value */
+            if (unlikely(!(prs->flags & JS_PROP_WRITABLE)))
+                goto read_only_prop;
             return set_array_length(ctx, p, val, flags);
         } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
             return call_setter(ctx, JS_PR_GS(pr).setter, this_obj, val, flags);
