@@ -3676,6 +3676,38 @@ static uint32_t kind_is(JB *jb, uint32_t v, int k, int inv)
     return jb_node(jb, J_TYPEOF_IS, R_BOOL, JT_BOOL, jb_tag(jb, v), JN_NONE, JN_NONE, (uint32_t)(k | inv << 8));
 }
 
+/* The unit a string of one character is made of, when that is known: a node, or JN_NONE. A constant of another length sets *never: no string of
+   one character is like it. */
+static uint32_t one_char(JB *jb, uint32_t n, int *never)
+{
+    const JNode *x = jj_at(jb->g, n);
+    const JJLayout *lay = jb->g->lay;
+    const uint8_t *s;
+    uint32_t head;
+    uint16_t kind, unit;
+
+    if (x->op == J_CALL_P && x->aux == JH_FROM_CHAR) {
+        n = jb_int(jb, jb->g->pool.v[x->in[0]]);
+        /* String.fromCharCode takes the low half of its number */
+        return jj_at(jb->g, n)->op == J_CHARCODE ? n : jb_node(jb, J_IAND, R_I32, JT_INT, n, jb_i32(jb, 0xffff), JN_NONE, 0);
+    }
+    if (x->op != J_CONST || x->rep == R_PTR || jb->g->consts.v[x->aux] >> 48 != JJ_TAG_STRING)
+        return JN_NONE;
+    s = (const uint8_t *)(uintptr_t)(jb->g->consts.v[x->aux] & 0xffffffffffffull);
+    memcpy(&kind, s + lay->off_str_kind, 2);
+    if (kind & lay->str_other)
+        return JN_NONE;
+    memcpy(&head, s + lay->off_str_len, 4);
+    if ((head & 0x7fffffff) != 1) {
+        *never = 1;
+        return JN_NONE;
+    }
+    unit = s[lay->str_header];
+    if (head >> 31)
+        memcpy(&unit, s + lay->str_header, 2);
+    return jb_i32(jb, unit);
+}
+
 static uint32_t compare(JB *jb, int sub, uint32_t a, uint32_t b)
 {
     JGraph *g = jb->g;
@@ -3736,6 +3768,16 @@ static uint32_t compare(JB *jb, int sub, uint32_t a, uint32_t b)
             if (!(tx & ~JT_NULLISH))
                 return jb_bool(jb, cc == JCC_EQ);
             return jb_node(jb, J_NULLISH, R_BOOL, JT_BOOL, x, JN_NONE, JN_NONE, cc == JCC_NE);
+        }
+        if (ta == JT_STR && tb == JT_STR) {
+            /* characters are compared as units: nobody needs the strings then */
+            int never = 0;
+            uint32_t x = one_char(jb, a, &never), y = one_char(jb, b, &never);
+
+            if (x != JN_NONE && y != JN_NONE)
+                return jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, jj_is_const(jj_at(g, x)) ? y : x, jj_is_const(jj_at(g, x)) ? x : y, JN_NONE, (uint32_t)cc);
+            if (never && (x != JN_NONE || y != JN_NONE))
+                return jb_bool(jb, cc == JCC_NE);
         }
         if (strict && !(ta & tb) && !((ta & JT_NUM) && (tb & JT_NUM)))
             return jb_bool(jb, cc == JCC_NE);

@@ -1,10 +1,20 @@
-// Strings of one character: from a code, from a place in a string, below and above 256, and out of range.
-const print = globalThis.print ?? console.log;
-const t = "az\u00e9\u00ff\u0100\u20ac0 " + String.fromCharCode(0, 255, 256);
-const from = c => String.fromCharCode(c), at = (s, i) => s[i], chr = (s, i) => s.charAt(i), cut = (s, i) => s.slice(1)[i];
-function count(s) { const m = {}; let last = ""; for (let i = 0; i < s.length; i++) { const c = s[i]; m[c] = (m[c] | 0) + 1; if (c === "z") last += c; else if (c > last) last = c; } return JSON.stringify(m) + last; }
-let h = 0;
-for (let r = 0; r < 3000; r++) {
-  for (let i = 0; i < t.length; i++) for (const s of [at(t, i), chr(t, i), cut(t, i) ?? "none", from(r * 37 + i)]) h = (h * 31 + s.charCodeAt(0) + s.length) | 0;
-  if (r % 750 === 0) print(r, h, count(t + r), from(65.9), from(-1).charCodeAt(0), from(65536 + 66), from(1e10).charCodeAt(0), from("67"), String(at(t, 99)), chr(t, -1) === "", from(NaN).charCodeAt(0));
+// Strings of one character compared with one another and with constants, in every way they are made.
+var log = typeof console !== "undefined" ? console.log : print;
+var S = ["", "abc", "b", "\u00e9\u4e2db\ud834\udf06", "zzzb", "\u0162b"], n = 0, m = 0;
+function at(s, i) { return s.charAt(i) === "b" ? 1 : 0; }
+function never(s, i) { return ("bb" == s.charAt(i) ? 1 : 0) + (s.charAt(i) !== "\ud834\udf06" ? 2 : 0); }
+function empty(s, i) { return s.charAt(i) === "" ? 1 : 0; }
+function wide(s, i) { return (s.charAt(i) === "\u4e2d" ? 1 : 0) + (s[i] === "\u0162" ? 2 : 0) + (s[i] != "\u0062" ? 4 : 0); }
+function both(s, t, i) { return (s.charAt(i) == t.charAt(i) ? 1 : 0) + (s[i] !== t[i] ? 2 : 0); }
+function sw(s, i) { switch (s[i]) { case "a": return 1; case "b": return 2; case "\u4e2d": return 3; case "zz": return 4; case undefined: return 5; default: return 6; } }
+function code(i) { return (String.fromCharCode(i) === "A" ? 1 : 0) + (String.fromCharCode(i) === String.fromCharCode(i & 0xffff) ? 2 : 0); }
+function keep(s, i) { var c = s[i], r = c === "b" ? "yes" : "no"; if (i === 3) r += c; return r + (c === "b" ? c : ""); }
+function it(s) { var k = 0; for (var c of s) if (c === "b" || c == "\u4e2d" || c === "\ud834\udf06") k++; return k; }
+var out = "";
+for (var q = 0; q < 300; q++) {
+    out = "";
+    for (var s of S) { out += it(s); for (var i = 0; i < s.length + 1; i++) { out += at(s, i) + "," + never(s, i) + "," + empty(s, i) + "," + wide(s, i) + "," + sw(s, i) + "," + keep(s, i); for (var t of S) out += both(s, t, i); } }
+    out += code(65) + code(66) + code(65 + 65536) + code(-1) + code(q);
 }
+var h = 0; for (var i = 0; i < out.length; i++) h = (Math.imul(h, 31) + out.charCodeAt(i)) | 0;
+log(h, out.length, out.slice(0, 200));
