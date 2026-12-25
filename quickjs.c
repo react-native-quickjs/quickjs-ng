@@ -8164,6 +8164,16 @@ static void __JS_FreeAtom(JSRuntime *rt, uint32_t i)
 }
 
 /* Warning: 'p' is freed */
+static JSAtom js_new_atom_throw(JSContext *ctx, JSString *p, int atom_type)
+{
+    JSAtom atom = __JS_NewAtom(ctx->rt, p, atom_type);
+
+    if (unlikely(atom == JS_ATOM_NULL))
+        JS_ThrowOutOfMemory(ctx);
+    return atom;
+}
+
+/* Warning: 'p' is freed */
 static JSAtom JS_NewAtomStr(JSContext *ctx, JSString *p)
 {
     JSRuntime *rt = ctx->rt;
@@ -8174,8 +8184,7 @@ static JSAtom JS_NewAtomStr(JSContext *ctx, JSString *p)
             return __JS_AtomFromUInt32(n);
         }
     }
-    /* XXX: should generate an exception */
-    return __JS_NewAtom(rt, p, JS_ATOM_TYPE_STRING);
+    return js_new_atom_throw(ctx, p, JS_ATOM_TYPE_STRING);
 }
 
 /* `str` may be pure ASCII or UTF-8 encoded */
@@ -8221,8 +8230,8 @@ JSAtom JS_NewAtomUInt32(JSContext *ctx, uint32_t n)
         JSValue val = js_new_string8_len(ctx, buf, len);
         if (JS_IsException(val))
             return JS_ATOM_NULL;
-        return __JS_NewAtom(ctx->rt, JS_VALUE_GET_STRING(val),
-                            JS_ATOM_TYPE_STRING);
+        return js_new_atom_throw(ctx, JS_VALUE_GET_STRING(val),
+                                 JS_ATOM_TYPE_STRING);
     }
 }
 
@@ -8236,8 +8245,8 @@ static JSAtom JS_NewAtomInt64(JSContext *ctx, int64_t n)
         JSValue val = js_new_string8_len(ctx, buf, len);
         if (JS_IsException(val))
             return JS_ATOM_NULL;
-        return __JS_NewAtom(ctx->rt, JS_VALUE_GET_STRING(val),
-                            JS_ATOM_TYPE_STRING);
+        return js_new_atom_throw(ctx, JS_VALUE_GET_STRING(val),
+                                 JS_ATOM_TYPE_STRING);
     }
 }
 
@@ -9472,7 +9481,7 @@ const char *JS_ToCStringLen2(JSContext *ctx, size_t *plen, JSValueConst val1,
         }
         str_new = js_alloc_string(ctx, len + count, 0);
         if (!str_new)
-            goto fail;
+            goto fail_free;
         q = str8(str_new);
         for (pos = 0; pos < len; pos++) {
             c = src[pos];
@@ -9490,7 +9499,7 @@ const char *JS_ToCStringLen2(JSContext *ctx, size_t *plen, JSValueConst val1,
          */
         str_new = js_alloc_string(ctx, len * 3, 0);
         if (!str_new)
-            goto fail;
+            goto fail_free;
         q = str8(str_new);
         pos = 0;
         while (pos < len) {
@@ -9524,6 +9533,8 @@ const char *JS_ToCStringLen2(JSContext *ctx, size_t *plen, JSValueConst val1,
     if (plen)
         *plen = str_new->len;
     return (const char *)str8(str_new);
+fail_free:
+    JS_FreeValue(ctx, val);
 fail:
     if (plen)
         *plen = 0;
@@ -106783,7 +106794,7 @@ static int bc_intern_atom(BCReaderState *s, uint32_t idx)
         p = JS_ReadString(s);
         if (!p)
             goto fail;
-        atom = __JS_NewAtom(s->ctx->rt, p, type);
+        atom = js_new_atom_throw(s->ctx, p, type);
     }
     if (atom == JS_ATOM_NULL) {
         s->error_state = -1;
@@ -109199,7 +109210,7 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
             p = JS_ReadString(s);
             if (!p)
                 return -1;
-            atom = __JS_NewAtom(s->ctx->rt, p, type);
+            atom = js_new_atom_throw(s->ctx, p, type);
         }
         if (atom == JS_ATOM_NULL)
             return s->error_state = -1;
