@@ -103081,7 +103081,7 @@ static __exception int js_late_prepare(JSContext *ctx, JSFunctionBytecode *b, in
 
 /* How many calls run the baseline program of a function. A call of it is slower by much less than optimizing the function costs. */
 #ifndef JS_BASELINE_CALLS
-#define JS_BASELINE_CALLS 6
+#define JS_BASELINE_CALLS 32
 #endif
 
 /* How many loop heads a call passes in a baseline program. The end of a loop is not known at its head, so any number is wrong for some loop; at
