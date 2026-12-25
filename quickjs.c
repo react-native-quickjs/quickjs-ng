@@ -5411,9 +5411,8 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
     rt->sab_funcs = *sf;
 }
 
-/* return 0 if OK, < 0 if exception */
-int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
-                  int argc, JSValueConst *argv)
+/* Returns < 0 without memory; there is no exception then. */
+static int js_enqueue_job(JSContext *ctx, JSJobFunc *job_func, int argc, JSValueConst *argv)
 {
     JSRuntime *rt = ctx->rt;
     JSJobEntry *e;
@@ -5421,7 +5420,7 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
 
     assert(!rt->in_free);
 
-    e = js_malloc(ctx, sizeof(*e) + argc * sizeof(JSValue));
+    e = js_malloc_rt(rt, sizeof(*e) + argc * sizeof(JSValue));
     if (!e)
         return -1;
     e->ctx = ctx;
@@ -5431,6 +5430,17 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
         e->argv[i] = js_dup(argv[i]);
     }
     list_add_tail(&e->link, &rt->job_list);
+    return 0;
+}
+
+/* return 0 if OK, < 0 if exception */
+int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
+                  int argc, JSValueConst *argv)
+{
+    if (js_enqueue_job(ctx, job_func, argc, argv) < 0) {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
     return 0;
 }
 
@@ -56724,9 +56734,13 @@ static void js_async_generator_resolve(JSContext *ctx,
                                        bool done)
 {
     JSValue result;
+    bool failed;
+
     result = js_create_iterator_result(ctx, js_dup(value), done);
-    /* XXX: better exception handling ? */
-    js_async_generator_resolve_or_reject(ctx, s, result, 0);
+    failed = JS_IsException(result);
+    if (failed)
+        result = JS_GetException(ctx);
+    js_async_generator_resolve_or_reject(ctx, s, result, failed);
     JS_FreeValue(ctx, result);
  }
 
@@ -56812,7 +56826,12 @@ static void js_async_generator_resume_next(JSContext *ctx,
                 js_async_generator_resolve(ctx, s, JS_UNDEFINED, true);
             } else if (next->completion_type == GEN_MAGIC_RETURN) {
                 s->state = JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN;
-                js_async_generator_completed_return(ctx, s, next->result);
+                if (js_async_generator_completed_return(ctx, s, next->result) < 0) {
+                    value = JS_GetException(ctx);
+                    s->state = JS_ASYNC_GENERATOR_STATE_COMPLETED;
+                    js_async_generator_reject(ctx, s, value);
+                    JS_FreeValue(ctx, value);
+                }
             } else {
                 js_async_generator_reject(ctx, s, next->result);
             }
@@ -69196,7 +69215,8 @@ static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
 
     /* cannot run JS_LoadModuleInternal synchronously because it would
        cause an unexpected recursion in js_evaluate_module() */
-    JS_EnqueueJob(ctx, js_dynamic_import_job, 5, vc(args));
+    if (JS_EnqueueJob(ctx, js_dynamic_import_job, 5, vc(args)) < 0)
+        goto exception;
 done:
     JS_FreeValue(ctx, basename_val);
     JS_FreeValue(ctx, resolving_funcs[0]);
@@ -130884,7 +130904,10 @@ static void js_promise_settle(JSContext *ctx, JSValueConst promise, JSValueConst
         args[0] = promise;
         args[1] = resolution;
         args[2] = then;
-        JS_EnqueueJob(ctx, js_promise_resolve_thenable_job, 3, args);
+        if (JS_EnqueueJob(ctx, js_promise_resolve_thenable_job, 3, args) < 0) {
+            JS_FreeValue(ctx, then);
+            goto fail_reject;
+        }
         JS_FreeValue(ctx, then);
     }
 }
@@ -138653,7 +138676,8 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord *first_weak_ref)
                 JSValueConst args[2];
                 args[0] = fre->cb;
                 args[1] = fre->held_val;
-                JS_EnqueueJob(fre->ctx, js_finrec_job, 2, args);
+                /* in a collection: no exception can be made, and a callback that is not called is allowed */
+                js_enqueue_job(fre->ctx, js_finrec_job, 2, args);
             }
             js_finrec_free(rt, fre);
             break;
