@@ -1342,6 +1342,23 @@ static JSValue jh_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
     return unlikely(e) ? JS_EXCEPTION : jit_out(ctx, r);
 }
 
+static JSValue jh_in(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
+{
+    int e;
+
+    if (likely(JS_VALUE_GET_TAG(a) == JS_TAG_INT && JS_VALUE_GET_INT(a) >= 0 && JS_VALUE_GET_TAG(b) == JS_TAG_OBJECT)) {
+        JSObject *p = JS_VALUE_GET_OBJ(b);
+        uint32_t i = (uint32_t)JS_VALUE_GET_INT(a);
+
+        if (js_array_lacks(ctx, p, i))
+            return JS_FALSE;
+        e = js_index_present(ctx, p, i);
+        if (likely(e >= 0))
+            return js_bool(e);
+    }
+    return jh_binary(ctx, a, b, sub);
+}
+
 #define JIT_OWN_MARK 4              /* JSString.hash of a slice only the loop that builds it up can name */
 
 /*
@@ -1439,6 +1456,8 @@ static int jit_has_name(JSContext *ctx, JSValue k, JSValue o)
     JSProperty *pr;
     JSAtom atom;
 
+    if (JS_VALUE_GET_TAG(k) == JS_TAG_INT && JS_VALUE_GET_INT(k) >= 0 && JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT)
+        return js_index_present(ctx, JS_VALUE_GET_OBJ(o), (uint32_t)JS_VALUE_GET_INT(k));
     if (JS_VALUE_GET_TAG(k) != JS_TAG_STRING || JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT)
         return -1;
     s = JS_VALUE_GET_STRING(k);
@@ -3621,7 +3640,7 @@ static void js_jit_fill_helpers(JSJitHelper *h)
     H(K_SLOT_OR, jit_k_slot_or); H(K_NOTE, jit_k_note); H(K_WHOLE, jit_k_whole); H(K_WIDE, jit_k_wide);
     H(NEW_CELL, jh_new_cell); H(CLOSURE, jh_closure); H(LOOSE, jh_loose);
     H(ITER_CURSOR, jh_iter_cursor); H(LEAVE, jh_leave); H(PARK, jh_park); H(LEAVE_ARG, jh_leave_arg); H(GROW, jh_grow); H(ELEM_OR, jh_elem_or); H(SLOT_OR, jh_slot_or); H(TYPEOF_IS, jh_typeof_is); H(APPLY, jh_apply); H(APPEND, jh_append); H(SPREAD, jh_spread); H(ITER_PLAIN, jh_iter_plain); H(RE_MATCH, jh_re_match); H(RE_LIT, jh_re_lit); H(FLAT, jh_flat); H(SLICE, jh_slice); H(SPLICE, jh_splice); H(CONCAT, jh_concat); H(INDEX_OF, jh_index_of); H(SHIFT, jh_shift); H(PARSE_INT, jh_parse_int); H(REST_PARAM, jh_rest_param); H(ARGS_FROM, jh_args_from); H(DELEGATE, jh_delegate); H(SORT_TAKE, jh_sort_take); H(RE_RUN, jh_re_run); H(ITER_OPEN, jh_iter_open); H(ITER_STEP, jh_iter_step); H(ITER_CLOSE, jh_iter_close);
-    H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAP_GET, jh_map_get); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is);
+    H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAP_GET, jh_map_get); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IN, jh_in);
     H(GET_PRIVATE, jh_get_private); H(PUT_PRIVATE, jh_put_private); H(CHECK_BRAND, jh_check_brand);
     H(DEFINE_PRIVATE, jh_define_private); H(INIT_FIELDS, jh_init_fields);
     H(PUSH, jh_push); H(POP, jh_pop); H(CHAR_AT, jh_char_at); H(FROM_CHAR, jh_from_char); H(ARR_PRISTINE, jh_arr_pristine);

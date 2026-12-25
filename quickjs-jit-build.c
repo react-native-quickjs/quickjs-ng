@@ -3903,7 +3903,7 @@ static uint32_t binary(JB *jb, int sub, uint32_t a, uint32_t b)
         args[0] = a;
         args[1] = b;
         args[2] = jb_num(jb, (uint32_t)sub);
-        return jb_call(jb, J_CALL_H, JH_BINARY, R_TAG, JT_BOOL, 3, args);
+        return jb_call(jb, J_CALL_H, sub == REG_BIN_IN ? JH_IN : JH_BINARY, R_TAG, JT_BOOL, 3, args);
     }
     default:
         r = arith(jb, sub, a, b);
