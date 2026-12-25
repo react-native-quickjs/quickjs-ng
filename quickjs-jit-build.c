@@ -666,6 +666,17 @@ static int star_mark(JJArena *a, const JJLayout *lay, const JJFn *fn, JJScan *sc
     return 1;
 }
 
+/* The first of the parameters that an instruction reads out of the frame, all after it included; -1 when it reads none that way. */
+static int args_read_from(const JIns *s)
+{
+    switch (s->op) {
+    case ROP_rest: return s->v[1];
+    case ROP_special_object: return s->v[1] == JJ_ARGUMENTS || s->v[1] == JJ_MAPPED_ARGUMENTS ? 0 : -1;
+    case ROP_apply_arguments: case ROP_get_arg_el: return 0;
+    default: return -1;
+    }
+}
+
 JJScan *jb_scan(JGraph *g, JJFn *fn)
 {
     JJArena *a = g->a;
@@ -919,6 +930,10 @@ JJScan *jb_scan(JGraph *g, JJFn *fn)
                         tmp[j] |= sc->hlive[j];
                 for (k = 0; k < u->nr; k++)
                     tmp[x[k] >> 6] |= (uint64_t)1 << (x[k] & 63);
+                /* these read parameters without naming them */
+                if (fn->argmem && (k = args_read_from(&sc->ins[i])) >= 0)
+                    for (j = fn->nregs + fn->nvars + (uint32_t)k; j < fn->nregs + fn->nvars + fn->nargs; j++)
+                        tmp[j >> 6] |= (uint64_t)1 << (j & 63);
             }
             if (memcmp(tmp, cur, w * 8) != 0) {
                 memcpy(cur, tmp, w * 8);
