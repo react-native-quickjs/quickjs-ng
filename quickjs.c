@@ -117376,13 +117376,15 @@ exception:
 /* Sorts a few slots: the run at the start is found first, then each further slot is put in its place by a binary search among the sorted ones, which
    calls the comparator less often than exchanges do. After an exception the comparisons answer 0 and the slots stay a permutation. */
 #define JS_SORT_SMALL 32
-static void js_array_sort_small(ValueSlot *a, size_t n, struct array_sort_context *psc)
+/* Makes the start of a[0..n) a sorted run of at least min(n, least) elements and returns its length: what is in order there already, or in
+   the reverse order, and then one element after the other. */
+static size_t js_sort_run(ValueSlot *a, size_t n, size_t least, struct array_sort_context *psc)
 {
     size_t i, k, lo, hi, mid;
     ValueSlot t;
 
     if (n < 2)
-        return;
+        return n;
     i = 2;
     if (js_array_cmp_generic(&a[1], &a[0], psc) < 0) {
         while (i < n && js_array_cmp_generic(&a[i], &a[i - 1], psc) < 0)
@@ -117396,7 +117398,7 @@ static void js_array_sort_small(ValueSlot *a, size_t n, struct array_sort_contex
         while (i < n && js_array_cmp_generic(&a[i], &a[i - 1], psc) >= 0)
             i++;
     }
-    for (; i < n; i++) {
+    for (; i < n && i < least; i++) {
         t = a[i];
         lo = 0;
         hi = i;
@@ -117411,6 +117413,211 @@ static void js_array_sort_small(ValueSlot *a, size_t n, struct array_sort_contex
             a[k] = a[k - 1];
         a[lo] = t;
     }
+    return i;
+}
+
+/* How many elements of the sorted run r[0..n) come before `key`. The search goes from one end in steps that double: the place is mostly near it. */
+static size_t js_sort_gallop(const ValueSlot *key, const ValueSlot *r, size_t n, bool from_end, struct array_sort_context *psc)
+{
+    size_t lo, hi, mid, last = 0, ofs = 1;
+
+    if (n == 0)
+        return 0;
+    if (from_end) {
+        if (js_array_cmp_generic(&r[n - 1], key, psc) < 0)
+            return n;
+        while (ofs < n && js_array_cmp_generic(&r[n - 1 - ofs], key, psc) >= 0) {
+            last = ofs;
+            ofs = ofs * 2 + 1;
+        }
+        lo = ofs < n ? n - ofs : 0;
+        hi = n - 1 - last;
+    } else {
+        if (js_array_cmp_generic(&r[0], key, psc) >= 0)
+            return 0;
+        while (ofs < n && js_array_cmp_generic(&r[ofs], key, psc) < 0) {
+            last = ofs;
+            ofs = ofs * 2 + 1;
+        }
+        lo = last + 1;
+        hi = ofs < n ? ofs : n;
+    }
+    while (lo < hi) {
+        mid = lo + ((hi - lo) >> 1);
+        if (js_array_cmp_generic(&r[mid], key, psc) < 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+#define JS_SORT_GALLOP 7 /* so many elements in a row from one run: the next ones are searched for, not compared one by one */
+
+/* Merges the sorted runs a[0..na) and a[na..na + nb); `tmp` has room for the shorter one. *gallop goes down while searching pays. */
+static void js_sort_merge(ValueSlot *a, size_t na, size_t nb, ValueSlot *tmp, size_t *gallop, struct array_sort_context *psc)
+{
+    ValueSlot *b = a + na, *d;
+    size_t i, j, n, ca, cb, g = *gallop;
+
+    /* what is in its place at both ends */
+    n = js_sort_gallop(b, a, na, false, psc);
+    a += n;
+    na -= n;
+    if (na == 0)
+        return;
+    nb = js_sort_gallop(&a[na - 1], b, nb, true, psc);
+    if (nb == 0)
+        return;
+    if (na <= nb) {
+        memcpy(tmp, a, na * sizeof(*a));
+        d = a;
+        i = j = 0;
+        for (;;) {
+            ca = cb = 0;
+            do {
+                if (js_array_cmp_generic(&b[j], &tmp[i], psc) < 0) {
+                    *d++ = b[j++];
+                    cb++;
+                    ca = 0;
+                    if (j == nb)
+                        goto low_done;
+                } else {
+                    *d++ = tmp[i++];
+                    ca++;
+                    cb = 0;
+                    if (i == na)
+                        goto low_done;
+                }
+            } while (ca < g && cb < g);
+            do {
+                g -= g > 1;
+                ca = js_sort_gallop(&b[j], &tmp[i], na - i, false, psc);
+                memcpy(d, &tmp[i], ca * sizeof(*d));
+                d += ca;
+                i += ca;
+                if (i == na)
+                    goto low_done;
+                *d++ = b[j++];
+                if (j == nb)
+                    goto low_done;
+                cb = js_sort_gallop(&tmp[i], &b[j], nb - j, false, psc);
+                memmove(d, &b[j], cb * sizeof(*d));
+                d += cb;
+                j += cb;
+                if (j == nb)
+                    goto low_done;
+                *d++ = tmp[i++];
+                if (i == na)
+                    goto low_done;
+            } while (ca >= JS_SORT_GALLOP || cb >= JS_SORT_GALLOP);
+            g += 2;
+        }
+    low_done:
+        memcpy(d, &tmp[i], (na - i) * sizeof(*d));
+    } else {
+        /* the same from the end */
+        memcpy(tmp, b, nb * sizeof(*b));
+        d = b + nb;
+        i = na;
+        j = nb;
+        for (;;) {
+            ca = cb = 0;
+            do {
+                if (js_array_cmp_generic(&tmp[j - 1], &a[i - 1], psc) < 0) {
+                    *--d = a[--i];
+                    ca++;
+                    cb = 0;
+                    if (i == 0)
+                        goto high_done;
+                } else {
+                    *--d = tmp[--j];
+                    cb++;
+                    ca = 0;
+                    if (j == 0)
+                        goto high_done;
+                }
+            } while (ca < g && cb < g);
+            do {
+                g -= g > 1;
+                n = js_sort_gallop(&tmp[j - 1], a, i, true, psc);
+                ca = i - n;
+                d -= ca;
+                memmove(d, &a[n], ca * sizeof(*d));
+                i = n;
+                if (i == 0)
+                    goto high_done;
+                *--d = tmp[--j];
+                if (j == 0)
+                    goto high_done;
+                n = js_sort_gallop(&a[i - 1], tmp, j, true, psc);
+                cb = j - n;
+                d -= cb;
+                memcpy(d, &tmp[n], cb * sizeof(*d));
+                j = n;
+                if (j == 0)
+                    goto high_done;
+                *--d = a[--i];
+                if (i == 0)
+                    goto high_done;
+            } while (ca >= JS_SORT_GALLOP || cb >= JS_SORT_GALLOP);
+            g += 2;
+        }
+    high_done:
+        memcpy(d - j, tmp, j * sizeof(*d));
+    }
+    *gallop = g;
+}
+
+/* A stable merge sort of the runs that the elements have: elements that are in order for the most part take few calls of the comparator. Whatever
+   that returns, each element stays in the array once. */
+static void js_array_sort_runs(ValueSlot *a, size_t n, struct array_sort_context *psc)
+{
+    struct { size_t at, len; } run[90]; /* each is longer than the two after it together */
+    size_t least = n, at = 0, gallop = JS_SORT_GALLOP;
+    ValueSlot *tmp;
+    int top = 0, k, odd = 0;
+
+    if (n <= JS_SORT_SMALL) {
+        js_sort_run(a, n, n, psc);
+        return;
+    }
+    tmp = js_malloc_rt(psc->ctx->rt, n / 2 * sizeof(*tmp));
+    if (!tmp) {
+        rqsort(a, n, sizeof(*a), js_array_cmp_generic, psc);
+        return;
+    }
+    while (least >= 64) {
+        odd |= least & 1;
+        least >>= 1;
+    }
+    least += odd;
+    while (at < n || top > 1) {
+        if (at < n) {
+            run[top].at = at;
+            run[top].len = js_sort_run(a + at, n - at, least, psc);
+            at += run[top++].len;
+        }
+        while (top > 1) {
+            k = top - 2;
+            if (at < n) {
+                if ((k > 0 && run[k - 1].len <= run[k].len + run[k + 1].len) || (k > 1 && run[k - 2].len <= run[k - 1].len + run[k].len)) {
+                    if (run[k - 1].len < run[k + 1].len)
+                        k--;
+                } else if (run[k].len > run[k + 1].len) {
+                    break;
+                }
+            } else if (k > 0 && run[k - 1].len < run[k + 1].len) {
+                k--;
+            }
+            js_sort_merge(a + run[k].at, run[k].len, run[k + 1].len, tmp, &gallop, psc);
+            run[k].len += run[k + 1].len;
+            if (k + 2 < top)
+                run[k + 1] = run[k + 2];
+            top--;
+        }
+    }
+    js_free_rt(psc->ctx->rt, tmp);
 }
 
 /* the elements of a plain array without holes, or NULL */
@@ -117535,10 +117742,7 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
         array[pos].pos = i;
         pos++;
     }
-    if (pos <= JS_SORT_SMALL)
-        js_array_sort_small(array, pos, &asc);
-    else
-        rqsort(array, pos, sizeof(*array), js_array_cmp_generic, &asc);
+    js_array_sort_runs(array, pos, &asc);
     if (asc.exception)
         goto exception;
 
