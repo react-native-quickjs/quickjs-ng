@@ -40,7 +40,15 @@ typedef struct JSImShared {
 #define IM_ALONE_ALL 2e-4   /* and that is this part of all that ran */
 #define IM_SOME 0.1         /* in this part allocations and calls of C functions are */
 
+/* The heap's objects the program can reach: a set, and those whose own references were not followed yet. */
+typedef struct JSImAlive {
+    JSGCObjectHeader **tab, **todo;
+    uint32_t size, n, ntodo;
+    uint8_t failed;
+} JSImAlive;
+
 typedef struct JSImSave {
+    JSImAlive alive;
     JSImLesson *unused;             /* code that would not be entered */
     uint32_t nunused, cunused;
     double all;                     /* instructions that ran */
@@ -264,43 +272,82 @@ static void im_look(JSImSave *K, JSObject *p, uint32_t no, uint32_t cost)
             im_reach(K, p->u.array.u.values[i], IE_ELEM, no, (uint32_t)i, cost + 6);
 }
 
-static void im_count_held(const JSImSave *K, uint32_t *held, JSValue v)
+static void im_alive_add(JSRuntime *rt, JSGCObjectHeader *gp)
 {
-    const JSFunctionBytecode *b = jit_bc_of(v);
+    JSImAlive *L = &rt->jit->save->alive;
+    uint32_t h, i;
 
-    if (b != NULL && b->jit_no != 0 && b->jit_self == JS_VALUE_GET_OBJ(v))
-        held[b->jit_no - 1]++;
+    if (L->n * 2 >= L->size) {
+        uint32_t size = L->size != 0 ? L->size * 2 : 1u << 16;
+        JSGCObjectHeader **tab = calloc(size, sizeof(*tab)), **todo = tab != NULL ? realloc(L->todo, size * sizeof(*todo)) : NULL;
+
+        if (todo == NULL) {
+            free(tab);
+            L->failed = 1;
+            return;
+        }
+        for (i = 0; i < L->size; i++)
+            if (L->tab[i] != NULL) {
+                for (h = (uint32_t)((uintptr_t)L->tab[i] >> 4) * 0x9e3779b1u & (size - 1); tab[h] != NULL; h = (h + 1) & (size - 1))
+                    ;
+                tab[h] = L->tab[i];
+            }
+        free(L->tab);
+        L->tab = tab;
+        L->todo = todo;
+        L->size = size;
+    }
+    for (h = (uint32_t)((uintptr_t)gp >> 4) * 0x9e3779b1u & (L->size - 1); L->tab[h] != NULL; h = (h + 1) & (L->size - 1))
+        if (L->tab[h] == gp)
+            return;
+    L->tab[h] = gp;
+    L->todo[L->ntodo++] = gp;
+    L->n++;
 }
 
-/* How many of the references to the only function object of each function compiled code and what it is made from have. One without any other is
-   gone in a run that has not compiled anything, and so is all that would be found through it. NULL: no memory. */
-static uint32_t *im_held(const JSImSave *K)
+static int im_is_alive(const JSImSave *K, const JSGCObjectHeader *gp)
 {
-    uint32_t *held = calloc(K->ntree + 1, sizeof(*held)), i;
-    struct list_head *el;
-    int k;
+    const JSImAlive *L = &K->alive;
+    uint32_t h;
 
-    if (held == NULL)
-        return NULL;
-    for (k = 0; k < 2; k++)
-        list_for_each(el, k ? &K->J->dead : &K->J->codes) {
-            const JSJitCode *co = list_entry(el, JSJitCode, link);
+    if (L->failed || L->size == 0)
+        return 0;
+    for (h = (uint32_t)((uintptr_t)gp >> 4) * 0x9e3779b1u & (L->size - 1); L->tab[h] != NULL; h = (h + 1) & (L->size - 1))
+        if (L->tab[h] == gp)
+            return 1;
+    return 0;
+}
 
-            for (i = 0; i < co->refs.nv; i++)
-                im_count_held(K, held, co->refs.v[i]);
+/* The outermost function around function `i` of the program. */
+static uint32_t im_script_of(const JSImSave *K, uint32_t i)
+{
+    while (K->tree[i].parent != 0)
+        i = K->tree[i].parent - 1;
+    return i;
+}
+
+/* Find what the program itself can still reach. Compiled code, the notes it is made from and the caches of the interpreter hold more, and a cycle
+   of dead objects may not have been collected yet; in a run that has not compiled anything all that is gone when code is put in place.
+   Where nothing of a script is left, as when a program is loaded again and again, that says nothing: its code was used while it was there. */
+static void im_find_alive(JSImSave *K)
+{
+    JSRuntime *rt = K->J->rt;
+    JSImAlive *L = &K->alive;
+    int i;
+
+    im_alive_add(rt, &K->ctx->header);
+    while (L->ntodo != 0 && !L->failed) {
+        JSGCObjectHeader *gp = L->todo[--L->ntodo];
+
+        if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE) {
+            const JSFunctionBytecode *b = (const JSFunctionBytecode *)gp;
+
+            for (i = 0; i < b->cpool_count && b->cpool; i++)
+                JS_MarkValue(rt, b->cpool[i], im_alive_add);
+        } else {
+            mark_children(rt, gp, im_alive_add);
         }
-    list_for_each(el, &K->J->fns) {
-        const JSJitFn *jf = list_entry(el, JSJitFn, link);
-
-        for (i = 0; i < jf->ncalls; i++)
-            for (k = 0; k < JC_WAYS; k++)
-                if (jf->calls[i].t[k].fobj != NULL)
-                    im_count_held(K, held, JIT_OBJVAL(jf->calls[i].t[k].fobj));
-        for (i = 0; i < jf->ngets; i++)
-            if (jf->gets[i].holder != NULL)
-                im_count_held(K, held, JIT_OBJVAL(jf->gets[i].holder));
     }
-    return held;
 }
 
 /* Give a name to everything the heap has that is not too far away. */
@@ -308,8 +355,13 @@ static void im_scan(JSImSave *K)
 {
     JSContext *ctx = K->ctx;
     JSJit *J = K->J;
-    uint32_t i, c, q, *held = im_held(K);
+    uint32_t i, c, q;
+    uint8_t *lives = calloc(K->ntree + 1, 1);      /* scripts the program can still reach a function of */
 
+    im_find_alive(K);
+    for (i = 0; i < K->ntree && lives != NULL; i++)
+        if (K->tree[i].b != NULL && im_is_alive(K, &K->tree[i].b->header))
+            lives[im_script_of(K, i)] = 1;
     for (i = 1; i < IM_LAY_COUNT; i++)
         im_name(K, (const void *)(uintptr_t)(im_lay(&K->job->lay, i) & 0xffffffffffffull), IE_LAY, 0, 0, i, 0);
     im_reach(K, ctx->global_obj, IE_GOBJ, 0, 0, 0);
@@ -332,10 +384,11 @@ static void im_scan(JSImSave *K)
         if (b == NULL || b->realm != ctx)
             continue;
         no = im_name(K, b, IE_FN, 0, 0, i, 0);
-        if (b->jit_self != NULL && b->jit_clos == 1 && no != 0 && (held == NULL || (uint32_t)JS_REF_COUNT(b->jit_self) > held[i]))
+        if (b->jit_self != NULL && b->jit_clos == 1 && no != 0 &&
+            (im_is_alive(K, &b->jit_self->header) || (lives != NULL && !lives[im_script_of(K, i)])))
             im_reach(K, JIT_OBJVAL(b->jit_self), IE_ONLY, no, 0, 1);
     }
-    free(held);
+    free(lives);
     for (c = 0; c < IM_COSTS && !K->oom; c++)
         for (q = 0; q < K->nq[c] && !K->oom; q++) {
             uint32_t no = K->queue[c][q];
@@ -1685,6 +1738,8 @@ static void im_save_free(JSJit *J)
         free(K->queue[i]);
     if (K->job != NULL && K->job->in.arena.base != NULL)
         jj_arena_free(&K->job->in.arena);
+    free(K->alive.tab);
+    free(K->alive.todo);
     free(K->unused);
     free(K->lessons);
     free(K->job);
