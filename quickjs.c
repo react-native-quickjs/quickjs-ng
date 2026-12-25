@@ -30677,12 +30677,8 @@ static __exception int js_iterator_get_value_done(JSContext *ctx, JSValue *sp)
     sp[-1] = value;
     sp[0] = js_bool(done);
     if (done) {
-        /* Iterator exhausted via {done:true}: drop the iterator object (stack
-           layout at the for-await `next` call is iter_obj,next,catch_offset,result
-           so iter_obj is sp[-4]) so the trailing OP_iterator_close skips calling
-           return(). Mirrors js_for_of_next, which nulls the iterator on done.
-           Per spec AsyncIteratorClose must NOT run on normal completion. This op
-           is emitted only by the for-await-of loop, so the layout is fixed. */
+        /* The iterator has ended and is not closed: it is dropped here (the stack of `for await` is iter_obj, next, undefined, result), which
+           code written by an earlier compiler relies on; the code of today leaves the loop without closing it. */
         JS_FreeValue(ctx, sp[-4]);
         sp[-4] = JS_UNDEFINED;
     }
@@ -57556,6 +57552,7 @@ typedef struct JSFunctionDef {
     JSObjLitTemplate *objlit_pretab;
     bool outer_resolved; /* the definition is of a function that waited, without its parents: each name that is a variable of one is in closure_var */
     int eval_ret_idx; /* variable containing the return value of the eval, -1 if none */
+    int for_await_idx; /* variable the code of `for await` moves a value through, -1 if none */
     int scope_level;    /* index into fd->scopes if the current lexical scope */
     int scope_first;    /* index into vd->vars of first lexically scoped variable */
 
@@ -66419,6 +66416,78 @@ static int is_using(JSParseState *s, bool is_for_of)
 
 /* XXX: handle IteratorClose when exiting the loop before the
    enumeration is done */
+/* The next step of `for await`. It runs with no handler of the loop: an iterator whose next() fails is not closed. The rest of the turn runs under
+   `label_throw`, where the iterator is closed. The value goes through a variable, since the handler has its place below it. The code goes on with the
+   binding of the value; the end of the iteration goes to the label that is returned. */
+static int emit_for_await_step(JSParseState *s, int label_throw)
+{
+    JSFunctionDef *fd = s->cur_func;
+    int label_exhausted;
+
+    /* stack: iter_obj next undefined */
+    emit_op(s, OP_dup3);
+    emit_op(s, OP_drop);
+    emit_op(s, OP_call_method);
+    emit_u16(s, 0);
+    /* get the result of the promise */
+    emit_op(s, OP_await);
+    /* unwrap the value and done values */
+    emit_op(s, OP_iterator_get_value_done);
+    label_exhausted = emit_goto(s, OP_if_true, -1);
+    /* stack: iter_obj next undefined value */
+    emit_op(s, OP_put_loc);
+    emit_u16(s, fd->for_await_idx);
+    emit_op(s, OP_drop);
+    emit_goto(s, OP_catch, label_throw);
+    emit_op(s, OP_get_loc);
+    emit_u16(s, fd->for_await_idx);
+    emit_op(s, OP_undefined); /* keeps nothing alive */
+    emit_op(s, OP_put_loc);
+    emit_u16(s, fd->for_await_idx);
+    /* stack: iter_obj next catch_offset value */
+    return label_exhausted;
+}
+
+/* The body of `for await` has thrown: the iterator is closed, which is waited for. An error of that is dropped, the first one is thrown on. */
+static void emit_for_await_throw(JSParseState *s, int label_throw)
+{
+    JSFunctionDef *fd = s->cur_func;
+    int label_failed, label_no_return, label_closed, label_rethrow;
+
+    emit_label(s, label_throw);
+    /* stack: iter_obj next error */
+    emit_op(s, OP_nip);
+    emit_op(s, OP_swap);
+    emit_op(s, OP_put_loc);
+    emit_u16(s, fd->for_await_idx);
+    label_failed = emit_goto(s, OP_catch, -1);
+    emit_op(s, OP_get_loc);
+    emit_u16(s, fd->for_await_idx);
+    /* stack: error catch_offset iter_obj */
+    emit_op(s, OP_get_field2);
+    emit_atom(s, JS_ATOM_return);
+    emit_op(s, OP_dup);
+    emit_op(s, OP_is_undefined_or_null);
+    label_no_return = emit_goto(s, OP_if_true, -1);
+    emit_op(s, OP_call_method);
+    emit_u16(s, 0);
+    emit_op(s, OP_await);
+    label_closed = emit_goto(s, OP_goto, -1);
+    emit_label(s, label_no_return);
+    emit_op(s, OP_drop);
+    emit_label(s, label_closed);
+    emit_op(s, OP_drop);
+    emit_op(s, OP_drop); /* catch_offset */
+    label_rethrow = emit_goto(s, OP_goto, -1);
+    emit_label(s, label_failed);
+    emit_op(s, OP_drop);
+    emit_label(s, label_rethrow);
+    emit_op(s, OP_undefined);
+    emit_op(s, OP_put_loc);
+    emit_u16(s, fd->for_await_idx);
+    emit_op(s, OP_throw);
+}
+
 static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
                                           bool is_async,
                                           int source_line_num,
@@ -66430,6 +66499,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
     bool has_initializer, is_for_of, has_destructuring, starts_with_let;
     int tok, tok1, opcode, scope, block_scope_level;
     int label_next, label_expr, label_cont, label_body, label_break;
+    int label_step = -1, label_throw = -1, label_exhausted, label_end;
     int pos_next, pos_expr;
     BlockEnv break_entry;
 
@@ -66442,6 +66512,15 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
     label_body = new_label(s);
     label_break = new_label(s);
     label_next = new_label(s);
+    if (is_async) {
+        label_step = new_label(s);
+        label_throw = new_label(s);
+        if (fd->for_await_idx < 0) {
+            fd->for_await_idx = add_var(ctx, fd, JS_ATOM__ret_);
+            if (fd->for_await_idx < 0)
+                return -1;
+        }
+    }
 
     /* create scope for the lexical variables declared in the enumeration
        expressions. XXX: Not completely correct because of weird capturing
@@ -66630,16 +66709,20 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
         break_entry.has_iterator = true;
         break_entry.is_async_iterator = is_async;
         break_entry.drop_count += 2;
-        if (is_async)
+        if (is_async) {
             emit_op(s, OP_for_await_of_start);
-        else
+            /* the handler of the loop is another one (emit_for_await_step) */
+            emit_op(s, OP_drop);
+            emit_op(s, OP_undefined);
+        } else {
             emit_op(s, OP_for_of_start);
+        }
         /* on stack: enum_rec */
     } else {
         emit_op(s, OP_for_in_start);
         /* on stack: enum_obj */
     }
-    emit_goto(s, OP_goto, label_cont);
+    emit_goto(s, OP_goto, is_async ? label_step : label_cont);
 
     if (js_parse_expect(s, ')'))
         return -1;
@@ -66710,22 +66793,36 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
     close_scopes(s, s->cur_func->scope_level, block_scope_level);
 
     emit_label(s, label_cont);
+    if (is_async) {
+        /* stack: iter_obj next catch_offset */
+        emit_op(s, OP_drop);
+        emit_op(s, OP_undefined);
+        emit_label(s, label_step);
+        label_exhausted = emit_for_await_step(s, label_throw);
+        emit_goto(s, OP_goto, label_next);
+
+        emit_for_await_throw(s, label_throw);
+
+        emit_label(s, label_break);
+        /* close and drop enum_rec */
+        emit_source_loc_at(s, source_line_num, source_col_num);
+        emit_iterator_close(s, true, false);
+        label_end = emit_goto(s, OP_goto, -1);
+
+        /* stack: iter_obj next undefined value */
+        emit_label(s, label_exhausted);
+        emit_op(s, OP_drop);
+        emit_op(s, OP_drop);
+        emit_op(s, OP_drop);
+        emit_op(s, OP_drop);
+        emit_label(s, label_end);
+        pop_break_entry(s->cur_func);
+        pop_scope(s);
+        return 0;
+    }
     if (is_for_of) {
-        if (is_async) {
-            /* call the next method */
-            /* stack: iter_obj next catch_offset */
-            emit_op(s, OP_dup3);
-            emit_op(s, OP_drop);
-            emit_op(s, OP_call_method);
-            emit_u16(s, 0);
-            /* get the result of the promise */
-            emit_op(s, OP_await);
-            /* unwrap the value and done values */
-            emit_op(s, OP_iterator_get_value_done);
-        } else {
-            emit_op(s, OP_for_of_next);
-            emit_u8(s, 0);
-        }
+        emit_op(s, OP_for_of_next);
+        emit_u8(s, 0);
     } else {
         emit_op(s, OP_for_in_next);
     }
@@ -66738,7 +66835,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
     if (is_for_of) {
         /* close and drop enum_rec */
         emit_source_loc_at(s, source_line_num, source_col_num);
-        emit_iterator_close(s, is_async, false);
+        emit_iterator_close(s, false, false);
     } else {
         emit_op(s, OP_drop);
     }
@@ -70524,6 +70621,7 @@ static void js_init_function_def_rest(JSContext *ctx, JSFunctionDef *fd)
     fd->lift_ord = -1;
     fd->lift_id = -1;
     fd->eval_ret_idx = -1;
+    fd->for_await_idx = -1;
     fd->scope_first = -1;
     js_dbuf_init(ctx, &fd->byte_code);
     fd->last_opcode_pos = -1;
@@ -132252,6 +132350,15 @@ static JSValue JS_CreateAsyncFromSyncIterator(JSContext *ctx,
     return async_iter;
 }
 
+/* A promise that the synchronous iterator gave as a value is rejected: the iterator is closed, and the error goes on. */
+static JSValue js_async_from_sync_iterator_close(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic,
+                                                 JSValueConst *func_data)
+{
+    JS_Throw(ctx, js_dup(argv[0]));
+    JS_IteratorClose(ctx, func_data[0], true);
+    return JS_EXCEPTION;
+}
+
 static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst this_val,
                                                 int argc, JSValueConst *argv,
                                                 int magic)
@@ -132328,6 +132435,8 @@ static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst thi
                                                    1, vc(&value), 0);
         if (JS_IsException(value_wrapper_promise)) {
             JS_FreeValue(ctx, value);
+            if (!done && magic != GEN_MAGIC_RETURN)
+                JS_IteratorClose(ctx, s->sync_iter, true);
             goto reject;
         }
 
@@ -132337,13 +132446,22 @@ static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst thi
             JS_FreeValue(ctx, value_wrapper_promise);
             goto fail;
         }
-        JS_FreeValue(ctx, value);
         resolve_reject[1] = JS_UNDEFINED;
+        if (!done && magic != GEN_MAGIC_RETURN) {
+            resolve_reject[1] = JS_NewCFunctionData(ctx, js_async_from_sync_iterator_close, 1, 0, 1, vc(&s->sync_iter));
+            if (JS_IsException(resolve_reject[1])) {
+                JS_FreeValue(ctx, resolve_reject[0]);
+                JS_FreeValue(ctx, value_wrapper_promise);
+                goto fail;
+            }
+        }
+        JS_FreeValue(ctx, value);
 
         res = perform_promise_then(ctx, value_wrapper_promise,
                                    vc(resolve_reject),
                                    vc(resolving_funcs));
         JS_FreeValue(ctx, resolve_reject[0]);
+        JS_FreeValue(ctx, resolve_reject[1]);
         JS_FreeValue(ctx, value_wrapper_promise);
         JS_FreeValue(ctx, resolving_funcs[0]);
         JS_FreeValue(ctx, resolving_funcs[1]);
