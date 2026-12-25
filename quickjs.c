@@ -15362,8 +15362,8 @@ static void js_free_value_rt_slow(JSRuntime *rt, JSValue v)
         break;
     case JS_TAG_SYMBOL:
         {
-            JSAtomStruct *p = JS_VALUE_GET_PTR(v);
-            JS_FreeAtomStruct(rt, p);
+            /* one that was freed as the name of a property while it was parked is a plain string by now (JS_FreeAtomStruct) */
+            js_free_string0(rt, JS_VALUE_GET_PTR(v));
         }
         break;
     default:
