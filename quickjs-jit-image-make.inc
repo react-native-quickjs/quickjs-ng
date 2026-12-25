@@ -33,6 +33,7 @@ typedef struct JSImShared {
 
 /* The part of all instructions that ran which a call has to be to be worth inlining, for each byte of the function's bytecode. */
 #define IM_HOT 4e-8
+#define IM_OPEN_SHAPES 4
 #define IM_SMALL 0.001      /* the instructions that together are this part of all that ran are made small, not fast */
 #define IM_FEW 0.02         /* and in this part long sequences are calls of routines the whole file shares */
 
@@ -639,7 +640,8 @@ static void im_prune_site(JSImSave *K, JJSite *s)
         s->mega = 1;
     K->ndrop += lost;
     s->n = (uint8_t)n;
-    s->open = (uint8_t)lost;
+    /* a place that saw this many meets others in another run, and there is no compiler then to learn from it */
+    s->open = (uint8_t)(lost || n >= IM_OPEN_SHAPES);
 }
 
 static int im_prune_callee(JSImSave *K, JJCallee *t)
