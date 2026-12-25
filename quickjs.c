@@ -57619,6 +57619,9 @@ typedef struct JSFunctionDef {
     /* list of variables in the closure */
     int closure_var_count;
     int closure_var_size;
+    uint16_t *closure_index;  /* js_find_closure_var: the places of the first closure_indexed variables, plus one, by what they refer to */
+    uint32_t closure_index_size;
+    int closure_indexed;
     JSClosureVar *closure_var;
     JSAtom filename;
     int line_num;
@@ -71302,6 +71305,7 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
         JS_FreeAtom(ctx, cv->var_name);
     }
     js_free(ctx, fd->closure_var);
+    js_free(ctx, fd->closure_index);
 
     if (fd->scopes != fd->def_scope_array)
         js_free(ctx, fd->scopes);
@@ -71859,6 +71863,52 @@ static int find_closure_var(JSContext *ctx, JSFunctionDef *s,
     return -1;
 }
 
+/* The place of the closure variable of 's' that refers to the variable `var_idx` of the kind `closure_type`, or -1. A function around a large
+   program has thousands: they are found by an index then. */
+static int js_find_closure_var(JSContext *ctx, JSFunctionDef *s, JSClosureTypeEnum closure_type, int var_idx)
+{
+    const int n = s->closure_var_count;
+    const JSClosureVar *tab = s->closure_var;
+    uint32_t h, mask;
+    int i;
+
+    if (n >= 32) {
+        if (s->closure_indexed > n || (uint32_t)n * 2 > s->closure_index_size) {
+            uint32_t size = 128;
+
+            while (size < (uint32_t)n * 4)
+                size *= 2;
+            js_free(ctx, s->closure_index);
+            s->closure_index = js_mallocz_rt(ctx->rt, size * sizeof(s->closure_index[0]));
+            s->closure_index_size = s->closure_index ? size : 0;
+            s->closure_indexed = 0;
+        }
+        if (s->closure_index) {
+#define CLOSURE_HASH(type, idx) (((uint32_t)(idx) * 8 + (uint32_t)(type)) * 0x9E3779B1u >> 8)
+            mask = s->closure_index_size - 1;
+            for (; s->closure_indexed < n; s->closure_indexed++) {
+                const JSClosureVar *cv = &tab[s->closure_indexed];
+
+                for (h = CLOSURE_HASH(cv->closure_type, cv->var_idx) & mask; s->closure_index[h] != 0; h = (h + 1) & mask)
+                    ;
+                s->closure_index[h] = s->closure_indexed + 1;
+            }
+            for (h = CLOSURE_HASH(closure_type, var_idx) & mask; s->closure_index[h] != 0; h = (h + 1) & mask) {
+                i = s->closure_index[h] - 1;
+                if (tab[i].var_idx == var_idx && tab[i].closure_type == closure_type)
+                    return i;
+            }
+            return -1;
+#undef CLOSURE_HASH
+        }
+    }
+    for (i = 0; i < n; i++) {
+        if (tab[i].var_idx == var_idx && tab[i].closure_type == closure_type)
+            return i;
+    }
+    return -1;
+}
+
 /* 'fd' must be a parent of 's'. Create in 's' a closure referencing
    another one in 'fd' */
 static int get_closure_var(JSContext *ctx, JSFunctionDef *s,
@@ -71878,11 +71928,9 @@ static int get_closure_var(JSContext *ctx, JSFunctionDef *s,
         if (closure_type != JS_CLOSURE_GLOBAL_REF)
             closure_type = JS_CLOSURE_REF;
     }
-    for(i = 0; i < s->closure_var_count; i++) {
-        JSClosureVar *cv = &s->closure_var[i];
-        if (cv->var_idx == var_idx && cv->closure_type == closure_type)
-            return i;
-    }
+    i = js_find_closure_var(ctx, s, closure_type, var_idx);
+    if (i >= 0)
+        return i;
     return add_closure_var(ctx, s, closure_type, var_idx, var_name,
                            is_const, is_lexical, var_kind);
 }
