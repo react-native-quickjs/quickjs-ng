@@ -7,6 +7,8 @@
  * The frame, downwards from the frame pointer: the code object, the number of the call being made, the slots, the save area for calls on
  * cold paths, the outgoing arguments. Slot i is at fp - 24 - 8 * i; the save area continues the slot numbers, one per register.
  */
+#include <stdlib.h>
+
 #include "quickjs-jit.h"
 
 #if QJS_JIT
@@ -52,6 +54,7 @@ void ja_need_fix(JAsm *A, uint32_t at, uint32_t label, int kind)
 
     f.at = at;
     f.label = label;
+    f.end = 0;
     f.kind = (uint8_t)kind;
     f.cmp = A->cmp1 != 0 && A->cmp1 == at - 2 ? (uint8_t)(A->cmp1 - A->cmp0) : 0;
     f.fill = 0;
@@ -5038,8 +5041,15 @@ body:
     ja_bind(A, l->overflow);
     ja_tail_helper(A, JH_STACK_OVERFLOW);
 fix:
-    if (A->failed || !ja_fixup(A))
+    if (A->failed)
         return 0;
+    if (!ja_fixup(A)) {
+#if QJS_JIT_DEBUG
+        if (g->in->verify && !g->a->oom)
+            abort();                    /* code that is whole has a layout */
+#endif
+        return 0;
+    }
 #if QJS_WASM
     if (g->wasm)
         wasm_tables(l);

@@ -52,7 +52,7 @@ _Static_assert(JJ_GPR_CALLER == 0x3fff && JJ_GPR_CALLEE == 0x1f780000 && (JJ_FPR
 #endif
 
 /* Label numbers index `pos`; a use before the label is bound is kept in `fix`. */
-typedef struct JAFix { uint32_t at, label; uint8_t kind, cmp, fill; } JAFix;      /* cmp: bytes of the comparison that runs as one with the jump; fill: what ja_fixup put before it */
+typedef struct JAFix { uint32_t at, label, end; uint8_t kind, cmp, fill; } JAFix;      /* cmp: bytes of the comparison that runs as one with the jump; fill: what ja_fixup put before it; end: where it ends then */
 
 typedef struct JAMove { uint32_t at, by; } JAMove;
 

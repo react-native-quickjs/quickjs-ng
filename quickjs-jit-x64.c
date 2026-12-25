@@ -163,6 +163,7 @@ static int even_jumps(JAsm *A)
                         return 0;
                 }
                 wr += size;
+                f[i].end = wr;              /* not ja_moved() of it: that is behind what is put before a jump that follows at once */
                 m.at = f[i++].at + 4;
             }
             rd = m.at;
@@ -172,7 +173,7 @@ static int even_jumps(JAsm *A)
         }
         for (i = 0; i < A->fix.n; i++)
             if (f[i].kind != 0) {
-                int32_t d = (int32_t)(ja_moved(A, A->pos.v[f[i].label]) - ja_moved(A, f[i].at + 4));
+                int32_t d = (int32_t)(ja_moved(A, A->pos.v[f[i].label]) - f[i].end);
 
                 if (d != (int8_t)d) {
                     f[i].kind = 0;
