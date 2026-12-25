@@ -135096,6 +135096,12 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
         src_len = src_p->u.array.count;
         if (offset > dst_len - src_len)
             goto range_error;
+        /* also when there is nothing to copy */
+        if ((p->class_id == JS_CLASS_BIG_INT64_ARRAY || p->class_id == JS_CLASS_BIG_UINT64_ARRAY) !=
+            (src_p->class_id == JS_CLASS_BIG_INT64_ARRAY || src_p->class_id == JS_CLASS_BIG_UINT64_ARRAY)) {
+            JS_ThrowTypeError(ctx, "cannot mix BigInt and other types");
+            goto fail;
+        }
 
         /* copying between typed objects */
         if (src_p->class_id == p->class_id) {
