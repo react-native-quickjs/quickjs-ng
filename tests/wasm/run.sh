@@ -15,6 +15,8 @@ for how in 0 1 2; do
         QJS_WASM_LAZY=$how "$qjs" "$dir/$t.js" || fail "$t (QJS_WASM_LAZY=$how)"
     done
     QJS_WASM_LAZY=$how "$qjs" "$dir/fuzz.js" 1 500 >"$work/fuzz$how" || fail "fuzz (QJS_WASM_LAZY=$how)"
+    # a loop whose last block is left out, with more than one way to it
+    QJS_WASM_LAZY=$how "$qjs" "$dir/fuzz.js" 608 1 >>"$work/fuzz$how" || fail "fuzz, program 608 (QJS_WASM_LAZY=$how)"
     QJS_WASM_LAZY=$how "$qjs" "$dir/exn-fuzz.js" 1 300 >"$work/exn$how" || fail "exn-fuzz (QJS_WASM_LAZY=$how)"
     QJS_WASM_LAZY=$how "$qjs" "$dir/type-fuzz.js" 1 100 >"$work/type$how" || fail "type-fuzz (QJS_WASM_LAZY=$how)"
 done
