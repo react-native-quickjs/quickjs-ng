@@ -485,7 +485,7 @@ static int pk_write_code(BCWriterState *s, const JSFunctionBytecode *b, PkRecent
 {
     JSContext *ctx = s->ctx;
     PkWriter *w = s->pack;
-    const uint8_t *code = b->regvm_code, *p = b->pc2line_buf, *p_end = p ? p + b->pc2line_len : p;
+    const uint8_t *code = b->regvm_code, *p = s->allow_debug ? b->pc2line_buf : NULL, *p_end = p ? p + b->pc2line_len : p;
     int len = b->regvm_len, pos, n = 0, i, k, rc = -1;
     int p1 = 0, base = 0, site = 0, next_const = 0;
     int *index;

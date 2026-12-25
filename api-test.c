@@ -2862,6 +2862,40 @@ static void owned_file_names(void)
     assert(freed == 1);
 }
 
+/* a file can be written without positions in every form */
+static void bytecode_without_debug(void)
+{
+    static const int forms[] = { 0, JS_WRITE_OBJ_STRIP_SOURCE, JS_WRITE_OBJ_STRIP_SOURCE | JS_WRITE_OBJ_PACK };
+    static const char source[] = "(function f(a) {\n return [1, 2].map(function g(x) {\n return x + a; }).join(); })(1)";
+    size_t i;
+    int lazy;
+
+    for (i = 0; i < sizeof(forms) / sizeof(forms[0]) * 2; i++) {
+        JSRuntime *rt = new_runtime();
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue v = JS_Eval(ctx, source, strlen(source), "a", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+        const char *str;
+        uint8_t *buf;
+        size_t len;
+
+        lazy = i % 2 ? JS_READ_OBJ_LAZY : 0;
+        assert(!JS_IsException(v));
+        buf = JS_WriteObject(ctx, &len, v, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_DEBUG | forms[i / 2]);
+        assert(buf);
+        JS_FreeValue(ctx, v);
+        v = JS_ReadObject(ctx, buf, len, JS_READ_OBJ_BYTECODE | lazy);
+        js_free(ctx, buf);
+        assert(!JS_IsException(v));
+        v = JS_EvalFunction(ctx, v);
+        str = JS_ToCString(ctx, v);
+        assert(str && !strcmp(str, "2,3"));
+        JS_FreeCString(ctx, str);
+        JS_FreeValue(ctx, v);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 static void lazy_function_bodies(void)
 {
     static const char code[] =
@@ -3819,6 +3853,7 @@ int main(void)
     lazy_function_bodies();
     owned_source();
     owned_file_names();
+    bytecode_without_debug();
     compile_leaves_nothing();
     lazy_functions_oom();
     function_constants_oom();
