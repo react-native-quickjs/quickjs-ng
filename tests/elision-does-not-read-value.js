@@ -32,3 +32,16 @@ let message = "";
 try { const [, a] = { [Symbol.iterator]() { return { next() { throw new Error("next"); }, return() { closed = -1; } }; } }; } catch (e) { message = e.message; }
 assert(message + closed, "next1");
 for (const name of ["*default*", "x"]) { const [a, , b] = [name, name, name]; assert(a + b, name + name); }
+
+// the values are any, also through an iterator that is not an array's
+function* names() { yield "*default*"; yield "*default*"; yield "a"; yield "*default*"; yield "b"; }
+class Steps { constructor() { this.i = 0; } [Symbol.iterator]() { return this; } next() { return { done: this.i >= 4, value: ["*default*", "x", "*default*", "y"][this.i++] }; } }
+for (let i = 0; i < 100; i++) {
+    let all = "";
+    for (const name of names()) all += name + ",";
+    for (const name of new Steps()) all += name + ",";
+    const [a, , b, c, d] = names(), [e, f, , g] = new Steps(), [...r] = names();
+    assert(all, "*default*,*default*,a,*default*,b,*default*,x,*default*,y,");
+    assert([a, b, c, d, e, f, g].join(), "*default*,a,*default*,b,*default*,x,y");
+    assert(r.length, 5);
+}

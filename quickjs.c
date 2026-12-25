@@ -82410,6 +82410,7 @@ QJS_AOT_STUB uint8_t *qjs_aot_iter_next(uint8_t *ip, JSValue *fr, JSRegRun *f,
     }
     /* any other iterator: the handler's own steps, without the step table */
     f->cap_ip = ip;
+    fr[w + 2] = JS_UNDEFINED; /* compiled code may leave an older value here, which regvm_for_of_next would take for a mark */
     if (regvm_for_of_next(ctx, &fr[w + 2], -2, f->ctl, f->nctl)) {
         regvm_ctl_iter_forget(ctx, f->ctl, f->nctl);
         f->ret = JS_EXCEPTION;
