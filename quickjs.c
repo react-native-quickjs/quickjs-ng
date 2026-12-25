@@ -104529,6 +104529,27 @@ static bool js_skim_find_eval(JSSkim *k, const JSFunctionDef *fd, const uint8_t 
 }
 #endif
 
+#if QJS_REGVM
+static bool js_holds_skimmed(const JSFunctionDef *fd)
+{
+    const struct list_head *el;
+
+    list_for_each(el, &fd->child_list) {
+        const JSFunctionDef *c = list_entry(el, JSFunctionDef, link);
+        if (c->skim || js_holds_skimmed(c))
+            return true;
+    }
+    return false;
+}
+
+/* Whether the function that was parsed has to be parsed again with nothing in it skimmed: see JSSkim.whole. */
+static bool js_skim_wrong(const JSParseState *s, const JSFunctionDef *fd)
+{
+    return s->skim && !fd->skim && (fd->has_eval_call || fd->has_with_var) && s->skim->whole_count < countof(s->skim->whole) &&
+        js_holds_skimmed(fd);
+}
+#endif
+
 /* The statements of a function up to its last '}', and the end of its program. `ptr`: where its text begins, which ends with the token after
    that one; or NULL to stay at the '}', and that token is at `end`. */
 static __exception int js_parse_function_body(JSParseState *s, JSFunctionDef *fd, const uint8_t *ptr, const JSSkimPos *end)
@@ -104605,6 +104626,10 @@ static __exception int js_parse_function_decl2(JSParseState *s,
     int func_idx, lexical_func_idx = -1;
     bool has_opt_arg;
     bool create_func_var = false;
+#if QJS_REGVM
+    JSParsePos start;
+    bool whole = false; /* nothing in it is skimmed */
+#endif
 
     is_expr = (func_type != JS_PARSE_FUNC_STATEMENT &&
                func_type != JS_PARSE_FUNC_VAR);
@@ -104710,6 +104735,11 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         }
     }
 
+#if QJS_REGVM
+    if (s->skim)
+        js_parse_get_pos(s, &start);
+ parse_whole:
+#endif
     {
         int ord = -1;
         JSFunctionDef *lift_parent = fd;
@@ -105068,6 +105098,25 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         goto fail;
 done:
     s->cur_func = lift_q;
+#if QJS_REGVM
+    if (whole) {
+        s->skim->whole_count--;
+    } else if (unlikely(js_skim_wrong(s, fd))) {
+        s->skim->whole[s->skim->whole_count].start = start.ptr;
+        s->skim->whole[s->skim->whole_count++].end = s->token.ptr;
+        whole = true;
+        func_name = JS_DupAtom(ctx, fd->func_name);
+        js_free_function_def(ctx, fd);
+        if (pfd)
+            *pfd = NULL;
+        fd = lift_q;
+        if (js_parse_seek_token(s, &start)) {
+            JS_FreeAtom(ctx, func_name);
+            return -1;
+        }
+        goto parse_whole;
+    }
+#endif
     if (s->tdz && js_tdz_prove_tree(s->tdz, fd) < 0)
         goto fail;
 
