@@ -2430,6 +2430,8 @@ static int js_jit_gen_ready(JSContext *ctx, JSFunctionBytecode *b)
 }
 #endif
 
+#define JIT_FLAG_TICKED (1 << 7)        /* JSRegRun.flags: a poll found this call in a loop, with nothing to go on in */
+
 /* The frame is at the start of a loop in the function's code. Code to go on in, or NULL; f->jk is the table to go on with. */
 static JSJitCode *js_jit_tick(JSContext *ctx, JSRegRun *f, const uint8_t *ip)
 {
@@ -2465,6 +2467,14 @@ static JSJitCode *js_jit_tick(JSContext *ctx, JSRegRun *f, const uint8_t *ip)
     for (i = 0; i < jf->nfailed; i++)
         if (jf->failed[i] == pc)
             return NULL;
+    if (!(f->flags & JIT_FLAG_TICKED) && ctx->rt->jit->save == NULL) {
+        /* Calls that end soon need no code for the middle of the function when there is some for its start, or will be: only one that is still
+           in a loop at a later poll gets that. A file has room for both. */
+        f->flags |= JIT_FLAG_TICKED;
+        for (co = jf->code; co != NULL; co = co->next)
+            if (co->pc == 0 && !co->dead)
+                return NULL;
+    }
     if (f->ctl != NULL || b->regvm_ctl_count == 0 || f->sf == NULL)
         js_jit_request(ctx, b, pc, 1, f);
     return jit_frame_code(f, pc);           /* made at once when there is no thread */
