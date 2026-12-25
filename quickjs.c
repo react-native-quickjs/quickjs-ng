@@ -2944,8 +2944,9 @@ struct JSModuleDef {
     JSValue func_obj; /* only used for JS modules */
     JSModuleInitFunc *init_func; /* only used for C modules */
     bool has_tla; /* true if func_obj contains await */
-    bool resolved;
-    bool func_created;
+    bool resolved;      /* so are all the modules it needs */
+    bool resolve_tried; /* js_free_modules keeps it: the embedder may have it */
+    bool func_created;  /* so are those of all the modules it needs */
     JSModuleStatus status : 8;
     /* temp use during js_module_link() & js_module_evaluate() */
     int dfs_index, dfs_ancestor_index;
@@ -7264,7 +7265,7 @@ static void js_free_modules(JSContext *ctx, JSFreeModuleEnum flag)
     list_for_each_safe(el, el1, &ctx->loaded_modules) {
         JSModuleDef *m = list_entry(el, JSModuleDef, link);
         if (flag == JS_FREE_MODULE_ALL ||
-            (flag == JS_FREE_MODULE_NOT_RESOLVED && !m->resolved)) {
+            (flag == JS_FREE_MODULE_NOT_RESOLVED && !m->resolve_tried)) {
             js_free_module_def(ctx, m);
         }
     }
@@ -68515,6 +68516,38 @@ JSValue JS_GetModuleNamespace(JSContext *ctx, JSModuleDef *m)
 #define module_trace(...)
 #endif
 
+/* The resolution of 'm' failed. The modules that name it, and those that name them, are resolved again when they are needed: if 'm' is loaded
+   again it is another one. */
+static void js_unresolve_module(JSContext *ctx, JSModuleDef *m)
+{
+    struct list_head *el;
+    bool again;
+    int i;
+
+    m->resolved = false;
+    do {
+        again = false;
+        list_for_each(el, &ctx->loaded_modules) {
+            JSModuleDef *m1 = list_entry(el, JSModuleDef, link);
+
+            for (i = 0; m1->resolved && i < m1->req_module_entries_count; i++) {
+                JSModuleDef *req = m1->req_module_entries[i].module;
+
+                if (req && !req->resolved) {
+                    m1->resolved = false;
+                    again = true;
+                }
+            }
+        }
+    } while (again);
+    list_for_each(el, &ctx->loaded_modules) {
+        JSModuleDef *m1 = list_entry(el, JSModuleDef, link);
+
+        for (i = 0; !m1->resolved && i < m1->req_module_entries_count; i++)
+            m1->req_module_entries[i].module = NULL;
+    }
+}
+
 /* Load all the required modules for module 'm' */
 static int js_resolve_module(JSContext *ctx, JSModuleDef *m)
 {
@@ -68529,7 +68562,7 @@ static int js_resolve_module(JSContext *ctx, JSModuleDef *m)
         printf("resolving module '%s':\n", JS_AtomGetStr(ctx, buf1, sizeof(buf1), m->module_name));
     }
 #endif
-    m->resolved = true;
+    m->resolved = m->resolve_tried = true;
     /* resolve each requested module */
     for(i = 0; i < m->req_module_entries_count; i++) {
         JSReqModuleEntry *rme = &m->req_module_entries[i];
@@ -68537,14 +68570,17 @@ static int js_resolve_module(JSContext *ctx, JSModuleDef *m)
                                                   rme->module_name,
                                                   rme->attributes);
         if (!m1)
-            return -1;
+            goto fail;
         rme->module = m1;
         /* already done in js_host_resolve_imported_module() except if
            the module was loaded with JS_EvalBinary() */
         if (js_resolve_module(ctx, m1) < 0)
-            return -1;
+            goto fail;
     }
     return 0;
+ fail:
+    js_unresolve_module(ctx, m);
+    return -1;
 }
 
 static JSVarRef *js_create_module_var(JSContext *ctx, bool is_lexical)
@@ -68629,18 +68665,19 @@ static int js_create_module_function(JSContext *ctx, JSModuleDef *m)
 
     is_c_module = (m->init_func != NULL);
 
+    /* an attempt that failed can have made some of these */
     if (is_c_module) {
         /* initialize the exported variables */
         for(i = 0; i < m->export_entries_count; i++) {
             JSExportEntry *me = &m->export_entries[i];
-            if (me->export_type == JS_EXPORT_TYPE_LOCAL) {
+            if (me->export_type == JS_EXPORT_TYPE_LOCAL && !me->u.local.var_ref) {
                 var_ref = js_create_module_var(ctx, false);
                 if (!var_ref)
                     return -1;
                 me->u.local.var_ref = var_ref;
             }
         }
-    } else {
+    } else if (JS_VALUE_GET_TAG(m->func_obj) != JS_TAG_OBJECT) {
         if (js_create_module_bytecode_function(ctx, m))
             return -1;
     }
@@ -68650,11 +68687,29 @@ static int js_create_module_function(JSContext *ctx, JSModuleDef *m)
 
     for(i = 0; i < m->req_module_entries_count; i++) {
         JSReqModuleEntry *rme = &m->req_module_entries[i];
-        if (js_create_module_function(ctx, rme->module) < 0)
+        if (js_create_module_function(ctx, rme->module) < 0) {
+            struct list_head *el;
+
+            /* a cycle can lead from any of them to the one that failed */
+            list_for_each(el, &ctx->loaded_modules) {
+                JSModuleDef *m1 = list_entry(el, JSModuleDef, link);
+                if (m1->status == JS_MODULE_STATUS_UNLINKED)
+                    m1->func_created = false;
+            }
             return -1;
+        }
     }
 
     return 0;
+}
+
+/* Puts a variable, whose reference it takes, where an attempt to link that failed can have left one. */
+static void js_set_module_var(JSContext *ctx, JSVarRef **pvar, JSVarRef *var_ref)
+{
+    JSVarRef *old = *pvar;
+
+    *pvar = var_ref;
+    free_var_ref(ctx->rt, old);
 }
 
 
@@ -68803,7 +68858,7 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
                         goto fail;
                     }
                     set_value(ctx, &var_ref->value, val);
-                    var_refs[mi->var_idx] = var_ref;
+                    js_set_module_var(ctx, &var_refs[mi->var_idx], var_ref);
 
                     module_trace(ctx, "namespace from\n");
 
@@ -68821,7 +68876,7 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
                         goto fail;
                     }
                     JS_REF_COUNT(var_ref)++;
-                    var_refs[mi->var_idx] = var_ref;
+                    js_set_module_var(ctx, &var_refs[mi->var_idx], var_ref);
 
                     module_trace(ctx, "local export (var_ref=%p)\n", (void *)var_ref);
                 }
@@ -68836,7 +68891,7 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
             if (me->export_type == JS_EXPORT_TYPE_LOCAL) {
                 var_ref = var_refs[me->u.local.var_idx];
                 JS_REF_COUNT(var_ref)++;
-                me->u.local.var_ref = var_ref;
+                js_set_module_var(ctx, &me->u.local.var_ref, var_ref);
             }
         }
 
@@ -69051,11 +69106,16 @@ static void JS_LoadModuleInternal(JSContext *ctx, const char *basename,
     evaluate_resolving_funcs[0] = JS_NewCFunctionData(ctx, js_load_module_fulfilled, 0, 0, 3, func_data);
     evaluate_resolving_funcs[1] = JS_NewCFunctionData(ctx, js_load_module_rejected, 0, 0, 3, func_data);
     JS_FreeValue(ctx, func_obj);
-    ret = js_promise_then(ctx, evaluate_promise, 2, vc(evaluate_resolving_funcs));
-    JS_FreeValue(ctx, ret);
+    if (JS_IsException(evaluate_resolving_funcs[0]) || JS_IsException(evaluate_resolving_funcs[1]))
+        ret = JS_EXCEPTION;
+    else
+        ret = js_promise_then(ctx, evaluate_promise, 2, vc(evaluate_resolving_funcs));
     JS_FreeValue(ctx, evaluate_resolving_funcs[0]);
     JS_FreeValue(ctx, evaluate_resolving_funcs[1]);
     JS_FreeValue(ctx, evaluate_promise);
+    if (JS_IsException(ret))
+        goto fail;
+    JS_FreeValue(ctx, ret);
 }
 
 /* Return a promise or an exception in case of memory error. */
@@ -69390,12 +69450,22 @@ static JSValue js_async_module_execution_rejected(JSContext *ctx, JSValueConst t
     return JS_UNDEFINED;
 }
 
+/* Rejects `m` with `error`. */
+static void js_async_module_failed(JSContext *ctx, JSModuleDef *m, JSValueConst error)
+{
+    JSValue m_obj = JS_NewModuleValue(ctx, m);
+
+    js_async_module_execution_rejected(ctx, JS_UNDEFINED, 1, &error, 0, vc(&m_obj));
+    JS_FreeValue(ctx, m_obj);
+}
+
 static JSValue js_async_module_execution_fulfilled(JSContext *ctx, JSValueConst this_val,
                                                    int argc, JSValueConst *argv, int magic,
                                                    JSValueConst *func_data)
 {
     JSModuleDef *module = JS_VALUE_GET_PTR(func_data[0]);
     ExecModuleList exec_list_s, *exec_list = &exec_list_s;
+    JSValue error;
     int i;
 
     if (module->status == JS_MODULE_STATUS_EVALUATED) {
@@ -69413,8 +69483,13 @@ static JSValue js_async_module_execution_fulfilled(JSContext *ctx, JSValueConst 
     exec_list->size = 0;
 
     if (gather_available_ancestors(ctx, module, exec_list) < 0) {
+        /* some of the modules that wait for this one are no longer counted as waiting: none of them would be run */
         js_free(ctx, exec_list->tab);
-        return JS_EXCEPTION;
+        error = JS_GetException(ctx);
+        for (i = 0; i < module->async_parent_modules_count; i++)
+            js_async_module_failed(ctx, module->async_parent_modules[i], error);
+        JS_FreeValue(ctx, error);
+        return JS_UNDEFINED;
     }
 
     /* sort by increasing async_evaluation timestamp */
@@ -69426,15 +69501,14 @@ static JSValue js_async_module_execution_fulfilled(JSContext *ctx, JSValueConst 
         if (m->status == JS_MODULE_STATUS_EVALUATED) {
             assert(m->eval_has_exception);
         } else if (m->has_tla) {
-            js_execute_async_module(ctx, m);
+            if (js_execute_async_module(ctx, m) < 0) {
+                error = JS_GetException(ctx);
+                js_async_module_failed(ctx, m, error);
+                JS_FreeValue(ctx, error);
+            }
         } else {
-            JSValue error;
             if (js_execute_sync_module(ctx, m, &error) < 0) {
-                JSValue m_obj = JS_NewModuleValue(ctx, m);
-                js_async_module_execution_rejected(ctx, JS_UNDEFINED,
-                                                   1, vc(&error),
-                                                   0, vc(&m_obj));
-                JS_FreeValue(ctx, m_obj);
+                js_async_module_failed(ctx, m, error);
                 JS_FreeValue(ctx, error);
             } else {
                 js_set_module_evaluated(ctx, m);
@@ -69448,19 +69522,24 @@ static JSValue js_async_module_execution_fulfilled(JSContext *ctx, JSValueConst 
 static int js_execute_async_module(JSContext *ctx, JSModuleDef *m)
 {
     JSValue promise, m_obj;
-    JSValue resolve_funcs[2], ret_val;
-    promise = js_async_function_call(ctx, m->func_obj, JS_UNDEFINED, 0, NULL, 0);
-    if (JS_IsException(promise))
-        return -1;
+    JSValue resolve_funcs[2], ret_val = JS_EXCEPTION;
+
     m_obj = JS_NewModuleValue(ctx, m);
+    /* before the module runs: nothing would hear of its end without them */
     resolve_funcs[0] = JS_NewCFunctionData(ctx, js_async_module_execution_fulfilled, 0, 0, 1, vc(&m_obj));
     resolve_funcs[1] = JS_NewCFunctionData(ctx, js_async_module_execution_rejected, 0, 0, 1, vc(&m_obj));
-    ret_val = js_promise_then(ctx, promise, 2, vc(resolve_funcs));
-    JS_FreeValue(ctx, ret_val);
     JS_FreeValue(ctx, m_obj);
+    if (!JS_IsException(resolve_funcs[0]) && !JS_IsException(resolve_funcs[1])) {
+        promise = js_async_function_call(ctx, m->func_obj, JS_UNDEFINED, 0, NULL, 0);
+        if (!JS_IsException(promise))
+            ret_val = js_promise_then(ctx, promise, 2, vc(resolve_funcs));
+        JS_FreeValue(ctx, promise);
+    }
     JS_FreeValue(ctx, resolve_funcs[0]);
     JS_FreeValue(ctx, resolve_funcs[1]);
-    JS_FreeValue(ctx, promise);
+    if (JS_IsException(ret_val))
+        return -1;
+    JS_FreeValue(ctx, ret_val);
     return 0;
 }
 
@@ -69589,7 +69668,11 @@ static int js_inner_module_evaluation(JSContext *ctx, JSModuleDef *m,
         m->async_evaluation = true;
         m->async_evaluation_timestamp =
             ctx->rt->module_async_evaluation_next_timestamp++;
-        js_execute_async_module(ctx, m);
+        if (js_execute_async_module(ctx, m) < 0) {
+            m->async_evaluation = false;
+            *pvalue = JS_GetException(ctx);
+            return -1;
+        }
     } else {
         if (js_execute_sync_module(ctx, m, pvalue) < 0)
             return -1;
@@ -69634,8 +69717,10 @@ static JSValue js_evaluate_module(JSContext *ctx, JSModuleDef *m)
     if (!JS_IsUndefined(m->promise))
         return js_dup(m->promise);
     m->promise = JS_NewPromiseCapability(ctx, m->resolving_funcs);
-    if (JS_IsException(m->promise))
+    if (JS_IsException(m->promise)) {
+        m->promise = m->resolving_funcs[0] = m->resolving_funcs[1] = JS_UNDEFINED;
         return JS_EXCEPTION;
+    }
 
     stack_top = NULL;
     if (js_inner_module_evaluation(ctx, m, 0, &stack_top, &result) < 0) {
