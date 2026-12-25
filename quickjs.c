@@ -110752,10 +110752,11 @@ static JSValue js_object_seal(JSContext *ctx, JSValueConst this_val,
             res = JS_GetOwnPropertyFlagsInternal(ctx, &prop_flags, p, prop);
             if (res < 0)
                 goto exception;
-            if (res) {
-                if (prop_flags & JS_PROP_WRITABLE)
-                    desc_flags |= JS_PROP_HAS_WRITABLE;
-            }
+            if (!res)
+                continue;
+            /* a data property of a proxy gets the field also when it is said to be read-only */
+            if ((prop_flags & JS_PROP_WRITABLE) || (p->class_id == JS_CLASS_PROXY && (prop_flags & JS_PROP_TMASK) != JS_PROP_GETSET))
+                desc_flags |= JS_PROP_HAS_WRITABLE;
         }
         if (JS_DefineProperty(ctx, obj, prop, JS_UNDEFINED,
                               JS_UNDEFINED, JS_UNDEFINED, desc_flags) < 0)
