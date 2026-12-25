@@ -61,7 +61,7 @@ typedef struct JAsm {
     uint8_t *buf;
     uint32_t len, cap;
     uint32_t zat, zr;               /* the flags at this position are those of a comparison of this register with 0 */
-    uint32_t stop;                  /* behind the last jump that is always taken: if this is where the code is, nothing runs into what comes next */
+    uint32_t stop;                  /* behind the last jump that is always taken: if this is where the code is, and no label has been put here, nothing runs into what comes next */
     uint32_t guard;                 /* no label may be bound before this position: a patch may be written there */
     int failed;
     int sse41;

@@ -44,6 +44,7 @@ void ja_bind(JAsm *A, uint32_t label)
 {
     pad(A);
     A->zat = 0;
+    A->stop = JN_NONE;              /* a jump arrives here */
     if (!A->failed)
         A->pos.v[label] = A->len;
 }
