@@ -36,6 +36,8 @@ typedef struct JSImShared {
 #define IM_OPEN_SHAPES 4
 #define IM_SMALL 0.001      /* the instructions that together are this part of all that ran are made small, not fast */
 #define IM_FEW 0.02         /* and in this part long sequences are calls of routines the whole file shares */
+#define IM_ALONE 0.1        /* a function that is built in where it is called keeps code of its own if this part of its runs is elsewhere, */
+#define IM_ALONE_ALL 2e-4   /* and that is this part of all that ran */
 #define IM_SOME 0.1         /* in this part allocations and calls of C functions are */
 
 typedef struct JSImSave {
@@ -910,7 +912,9 @@ static int im_make(JSImSave *K, JSFunctionBytecode *b, uint32_t pc, int framed, 
             JSImSig s;
 
             im_sig(K->ctx, b, &s);
-            if (K->unused[i].fn == (s.d[0] ^ s.d[1] * 3)) {
+            if (K->unused[i].fn == (s.d[0] ^ s.d[1] * 3) && (pc != 0 || b->jit->dropped == 0)) {
+                if (pc == 0)
+                    b->jit->dropped = (uint8_t)(1 + framed);
                 js_free_rt(rt, co);
                 return 1;
             }
@@ -1061,6 +1065,9 @@ static int im_make(JSImSave *K, JSFunctionBytecode *b, uint32_t pc, int framed, 
             if (!im_put(&K->rec, z.p, z.n))
                 K->oom = 1;
             K->nmade++;
+            for (i = 1; i < job->in.nfns; i++)
+                if (((const JSFunctionBytecode *)job->in.fns[i].b)->jit != NULL)
+                    ((const JSFunctionBytecode *)job->in.fns[i].b)->jit->inside += job->in.fns[i].weight * job->in.fns[i].inside;
         }
     }
 done:
@@ -1644,6 +1651,16 @@ static int im_build_file(JSRuntime *rt)
                 ok |= im_make(K, b, jf->loop[i], 1, jf->ltypes[i]);
         if (!ok && jf->made == 0)
             im_make(K, b, 0, 1, NULL);
+    }
+    /* What an earlier run had no use for, since it was built in wherever it was called: this time that may not be so. */
+    list_for_each_safe(el, el1, &J->fns) {
+        JSJitFn *jf = list_entry(el, JSJitFn, link);
+
+        if (jf->dropped != 0 && jf->weight - jf->inside > IM_ALONE * jf->weight && jf->weight - jf->inside > IM_ALONE_ALL * K->all) {
+            if (J->stats > 1)
+                fprintf(stderr, "jit: made after all, %.0f%% of its runs are not built in:\n", 100 * (1 - jf->inside / jf->weight));
+            im_make(K, jf->b, 0, jf->dropped - 1, NULL);
+        }
     }
     im_matchers(K);
     if (!im_write(K)) {

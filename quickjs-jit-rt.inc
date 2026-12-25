@@ -176,7 +176,8 @@ typedef struct JSJitFn {
     uint32_t seen, quiet, budget;   /* instructions profiled, since the last news, and at most */
     uint32_t nins;
     uint32_t *cnt;                  /* for a file: how often each block ran, by its first instruction; ~0 elsewhere (JJFn.cnt) */
-    double weight;
+    double weight, inside;          /* of all of them; of those in the copies built into other functions */
+    uint8_t dropped;                /* its code was not used by an earlier run and is left out: 1, 2 for the one with a frame */
     uint8_t *fb, *fb2;              /* the feedback; reasons that led to an exit in code already thrown away */
     JSJitCall *calls;
     uint32_t ncalls, ccalls;

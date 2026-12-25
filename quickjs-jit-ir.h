@@ -296,6 +296,7 @@ typedef struct JJFn {
     uint8_t argset, argmem;         /* an argument is assigned to; other instructions look at the frame's copy of the arguments */
     uint32_t *cnt;                  /* how often each instruction ran, when that is known or found out (JJInput.count); or NULL */
     double weight;                  /* the sum of them */
+    double inside;                  /* which part of its runs the copies built into this code are */
     uint32_t ran;                   /* bytes of the instructions that ran, as far as the feedback tells: jb_ran_size */
     uint8_t ranloop;                /* a loop is among them */
 } JJFn;

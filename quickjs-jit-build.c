@@ -6218,6 +6218,8 @@ int jj_build(JGraph *g, JJInput *in)
     root.psnap = JN_NONE;
     root.share = 1;
     in->seen = root.fn->weight;
+    for (i = 0; i < in->nfns; i++)
+        in->fns[i].inside = 0;
     if (jb_scan(g, root.fn) == NULL || root.fn->scan->irreducible)
         return jb_fail(jb, "control flow");
     if (root.fn->nregs + root.fn->nvars >= JD_VAR)
