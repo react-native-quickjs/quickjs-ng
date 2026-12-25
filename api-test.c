@@ -2870,6 +2870,7 @@ static void function_constants_oom(void)
         int failed = 0;
 
         for (grow_fails = 1;; grow_fails++) {
+            grow_count = grow_fails; // none fails while the context is made
             JSRuntime *rt = JS_NewRuntime2(&mf, NULL);
             JS_SetCompileMode(rt, mode ? JS_COMPILE_OPTIMIZE : JS_COMPILE_FAST);
             JSContext *ctx = JS_NewContext(rt);

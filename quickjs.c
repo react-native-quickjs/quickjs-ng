@@ -5186,6 +5186,7 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     ms.malloc_count++;
     ms.malloc_size += rt->mf.js_malloc_usable_size(rt) + MALLOC_OVERHEAD;
     rt->malloc_state = ms;
+    rt->current_exception = JS_UNINITIALIZED;
     js_arena_init(rt);
     rt->malloc_gc_threshold = GC_MIN_STEP;
     rt->gc_pace_streak_cap = JS_GC_PACE_STREAK_DEFAULT;
@@ -5276,8 +5277,6 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     rt->stack_size_set = false;
 
     JS_UpdateStackTop(rt);
-
-    rt->current_exception = JS_UNINITIALIZED;
 
 #if QJS_FNSAMPLE && !defined(_WIN32)
     fn_sample_start(rt);
@@ -6636,6 +6635,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->hash_seed = xorshift64star(&ctx->random_state);
 
     if (JS_AddIntrinsicBasicObjects(ctx)) {
+        JS_FreeValue(ctx, JS_GetException(ctx)); /* nobody can ask for it */
         JS_FreeContext(ctx);
         return NULL;
     }
@@ -6661,6 +6661,7 @@ JSContext *JS_NewContext(JSRuntime *rt)
         JS_AddIntrinsicWeakRef(ctx) ||
         JS_AddIntrinsicAToB(ctx) ||
         JS_AddPerformance(ctx)) {
+        JS_FreeValue(ctx, JS_GetException(ctx)); /* nobody can ask for it */
         JS_FreeContext(ctx);
         return NULL;
     }
@@ -11455,9 +11456,9 @@ static int compact_properties(JSContext *ctx, JSObject *p)
 
     /* resize the hash table and the properties */
     old_sh = sh;
-    sh_alloc = js_malloc(ctx, get_shape_size(new_hash_size, new_size));
+    sh_alloc = js_malloc_rt(ctx->rt, get_shape_size(new_hash_size, new_size));
     if (!sh_alloc)
-        return -1;
+        return -1; /* no exception: the object stays as it is */
     sh = get_shape_from_alloc(sh_alloc, new_hash_size);
     list_del(&old_sh->header.link);
     memcpy(sh, old_sh, sizeof(JSShape));
@@ -19633,8 +19634,12 @@ static int set_array_length(JSContext *ctx, JSObject *p, JSValue val,
                 /* faster to iterate */
                 while (cur_len > len) {
                     atom = JS_NewAtomUInt32(ctx, cur_len - 1);
-                    ret = delete_property(ctx, p, atom);
+                    ret = atom == JS_ATOM_NULL ? -1 : delete_property(ctx, p, atom);
                     JS_FreeAtom(ctx, atom);
+                    if (unlikely(ret < 0)) {
+                        set_value(ctx, &p->prop[0].u.value, js_uint32(cur_len));
+                        return -1;
+                    }
                     if (unlikely(!ret)) {
                         /* unlikely case: property is not
                            configurable */
@@ -19664,7 +19669,8 @@ static int set_array_length(JSContext *ctx, JSObject *p, JSValue val,
                         JS_AtomIsArrayIndex(ctx, &idx, pr->atom)) {
                         if (idx >= cur_len) {
                             /* remove the property */
-                            delete_property(ctx, p, pr->atom);
+                            if (delete_property(ctx, p, pr->atom) < 0)
+                                return -1;
                             /* WARNING: the shape may have been modified */
                             sh = p->shape;
                             pr = &get_shape_prop(sh)[i];
@@ -109680,6 +109686,8 @@ static int JS_InstantiateFunctionListItem(JSContext *ctx, JSValueConst obj,
     default:
         abort();
     }
+    if (JS_IsException(val))
+        return -1;
     return JS_DefinePropertyValue(ctx, obj, atom, val, prop_flags) < 0 ? -1 : 0;
 }
 
@@ -109766,6 +109774,12 @@ static int JS_SetConstructor2(JSContext *ctx,
     return 0;
 }
 
+/* The end of a function that adds builtins and does not read each result: -1 if one of them failed. `pending`: there was an exception before. */
+static int js_builtins_added(JSContext *ctx, bool pending)
+{
+    return !pending && JS_HasException(ctx) ? -1 : 0;
+}
+
 /* return 0 if OK, -1 if exception */
 int JS_SetConstructor(JSContext *ctx, JSValueConst func_obj,
                       JSValueConst proto)
@@ -109774,16 +109788,21 @@ int JS_SetConstructor(JSContext *ctx, JSValueConst func_obj,
                               0, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
 }
 
-static void JS_NewGlobalCConstructor2(JSContext *ctx,
-                                      JSValue func_obj,
-                                      const char *name,
-                                      JSValueConst proto)
+static int JS_NewGlobalCConstructor2(JSContext *ctx,
+                                     JSValue func_obj,
+                                     const char *name,
+                                     JSValueConst proto)
 {
-    JS_DefinePropertyValueStr(ctx, ctx->global_obj, name,
-                              js_dup(func_obj),
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-    JS_SetConstructor(ctx, func_obj, proto);
+    int ret = -1;
+
+    if (JS_IsException(func_obj))
+        return -1;
+    if (JS_DefinePropertyValueStr(ctx, ctx->global_obj, name,
+                                  js_dup(func_obj),
+                                  JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) >= 0)
+        ret = JS_SetConstructor(ctx, func_obj, proto);
     JS_FreeValue(ctx, func_obj);
+    return ret;
 }
 
 static JSValue JS_NewGlobalCConstructor(JSContext *ctx, const char *name,
@@ -109792,7 +109811,8 @@ static JSValue JS_NewGlobalCConstructor(JSContext *ctx, const char *name,
 {
     JSValue func_obj;
     func_obj = JS_NewCFunction2(ctx, func, name, length, JS_CFUNC_constructor_or_func, 0);
-    JS_NewGlobalCConstructor2(ctx, func_obj, name, proto);
+    if (JS_NewGlobalCConstructor2(ctx, func_obj, name, proto) < 0)
+        return JS_EXCEPTION;
     return func_obj;
 }
 
@@ -109806,7 +109826,8 @@ static JSValue JS_NewGlobalCConstructorMagic(JSContext *ctx, const char *name,
 
     func_obj = JS_NewCFunction2(ctx, ft.constructor, name, length,
                                 JS_CFUNC_constructor_or_func_magic, magic);
-    JS_NewGlobalCConstructor2(ctx, func_obj, name, proto);
+    if (JS_NewGlobalCConstructor2(ctx, func_obj, name, proto) < 0)
+        return JS_EXCEPTION;
     return func_obj;
 }
 
@@ -109983,9 +110004,13 @@ JSValue JS_ToObject(JSContext *ctx, JSValueConst val)
                 return JS_EXCEPTION;
             obj = JS_NewObjectClass(ctx, JS_CLASS_STRING);
             if (!JS_IsException(obj)) {
-                JS_DefinePropertyValue(ctx, obj, JS_ATOM_length,
-                                       JS_NewInt32(ctx, JS_VALUE_GET_STRING(str)->len), 0);
-                JS_SetObjectData(ctx, obj, js_dup(str));
+                if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_length,
+                                           JS_NewInt32(ctx, JS_VALUE_GET_STRING(str)->len), 0) < 0) {
+                    JS_FreeValue(ctx, obj);
+                    obj = JS_EXCEPTION;
+                } else {
+                    JS_SetObjectData(ctx, obj, js_dup(str));
+                }
             }
             JS_FreeValue(ctx, str);
             return obj;
@@ -113060,13 +113085,15 @@ static void js_filter_reserve(JSContext *ctx, JSValueConst ret, int64_t len)
     cap = len < JS_FILTER_RESERVE_MAX ? len : JS_FILTER_RESERVE_MAX;
 #if QJS_PACKED_ARRAYS
     if (!JS_ARR_GENERIC(p)) {       /* keep the result packed: capacity in its own kind */
-        if (cap > 0 && p->u.array.u1.size < (uint32_t)cap)
-            js_arr_packed_reserve(ctx, p, (uint32_t)cap);
+        if (cap > 0 && p->u.array.u1.size < (uint32_t)cap &&
+            js_arr_packed_reserve(ctx, p, (uint32_t)cap) < 0)
+            JS_FreeValue(ctx, JS_GetException(ctx)); /* it grows as it fills */
         return;
     }
 #endif
-    if (cap > 0 && p->u.array.u1.size < (uint32_t)cap)
-        expand_fast_array(ctx, p, (uint32_t)cap);
+    if (cap > 0 && p->u.array.u1.size < (uint32_t)cap &&
+        expand_fast_array(ctx, p, (uint32_t)cap) < 0)
+        JS_FreeValue(ctx, JS_GetException(ctx));
 }
 
 static JSObject *get_typed_array(JSContext *ctx, JSValueConst this_val)
@@ -124404,6 +124431,7 @@ void JS_AddIntrinsicRegExpCompiler(JSContext *ctx)
 
 int JS_AddIntrinsicRegExp(JSContext *ctx)
 {
+    bool pending = JS_HasException(ctx);
     JSValue proto, obj;
 
     proto = ctx->class_proto[JS_CLASS_REGEXP] = JS_NewObject(ctx);
@@ -124451,7 +124479,7 @@ int JS_AddIntrinsicRegExp(JSContext *ctx)
     }
     js_regexp_snapshot(ctx);
     JS_AddIntrinsicRegExpCompiler(ctx);
-    return 0;
+    return js_builtins_added(ctx, pending);
 }
 
 /* JSON */
@@ -126428,7 +126456,8 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
                     goto exception;
                 }
                 if (!JS_ToBoolFree(ctx, present)) {
-                    JS_SetPropertyInt64(ctx, jsc->property_list, j++, v);
+                    if (JS_SetPropertyInt64(ctx, jsc->property_list, j++, v) < 0)
+                        goto exception;
                 } else {
                     JS_FreeValue(ctx, v);
                 }
@@ -132061,6 +132090,7 @@ static JSClassShortDef const js_async_class_def[] = {
 
 int JS_AddIntrinsicPromise(JSContext *ctx)
 {
+    bool pending = JS_HasException(ctx);
     JSRuntime *rt = ctx->rt;
     JSValue obj1;
     JSCFunctionType ft;
@@ -132150,7 +132180,7 @@ int JS_AddIntrinsicPromise(JSContext *ctx)
                                   js_disposable_stack_constructor, 0,
                                   ctx->class_proto[JS_CLASS_ASYNC_DISPOSABLE_STACK],
                                   JS_CLASS_ASYNC_DISPOSABLE_STACK);
-    return 0;
+    return js_builtins_added(ctx, pending);
 }
 
 /* URI handling */
@@ -133898,6 +133928,7 @@ static const char * const native_error_name[JS_NATIVE_ERROR_COUNT] = {
    error messages. */
 static int JS_AddIntrinsicBasicObjects(JSContext *ctx)
 {
+    bool pending = JS_HasException(ctx);
     JSValue proto;
     int i;
 
@@ -133995,11 +134026,12 @@ static int JS_AddIntrinsicBasicObjects(JSContext *ctx)
         return -1;
     }
 
-    return 0;
+    return js_builtins_added(ctx, pending);
 }
 
 int JS_AddIntrinsicBaseObjects(JSContext *ctx)
 {
+    bool pending = JS_HasException(ctx);
     JSValue obj1, obj2;
     JSCFunctionType ft;
 
@@ -134303,7 +134335,7 @@ int JS_AddIntrinsicBaseObjects(JSContext *ctx)
     /* BigInt */
     if (JS_AddIntrinsicBigInt(ctx))
         return -1;
-    return 0;
+    return js_builtins_added(ctx, pending);
 }
 
 /* Typed Arrays */
@@ -138342,6 +138374,7 @@ static const JSCFunctionListEntry js_perf_proto_funcs[] = {
 
 int JS_AddPerformance(JSContext *ctx)
 {
+    bool pending = JS_HasException(ctx);
     ctx->time_origin = js__now_ms();
 
     JSValue performance = JS_NewObject(ctx);
@@ -138353,7 +138386,7 @@ int JS_AddPerformance(JSContext *ctx)
                            js_dup(performance),
                            JS_PROP_WRITABLE | JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE);
     JS_FreeValue(ctx, performance);
-    return 0;
+    return js_builtins_added(ctx, pending);
 }
 
 /* Equality comparisons and sameness */
@@ -139166,6 +139199,7 @@ JSValue JS_PRINTF_FORMAT_ATTR(3, 4) JS_ThrowDOMException(JSContext *ctx, const c
 
 int JS_AddIntrinsicDOMException(JSContext *ctx)
 {
+    bool pending = JS_HasException(ctx);
     JSRuntime *rt = ctx->rt;
     int i;
     JSAtom name;
@@ -139194,7 +139228,7 @@ int JS_AddIntrinsicDOMException(JSContext *ctx)
     JS_DefinePropertyValue(ctx, ctx->global_obj, JS_ATOM_DOMException, ctor,
                            JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
     set_value(ctx, &ctx->class_proto[JS_CLASS_DOM_EXCEPTION], proto);
-    return 0;
+    return js_builtins_added(ctx, pending);
 }
 /* base64 */
 
@@ -140158,6 +140192,7 @@ static const JSCFunctionListEntry js_uint8array_funcs[] = {
 
 static int js_uint8array_funcs_init(JSContext *ctx)
 {
+    bool pending = JS_HasException(ctx);
     JSValue ctor, proto;
 
     ctor = JS_GetProperty(ctx, ctx->global_obj, JS_ATOM_Uint8Array);
@@ -140176,18 +140211,19 @@ static int js_uint8array_funcs_init(JSContext *ctx)
                                js_uint8array_funcs,
                                countof(js_uint8array_funcs));
     JS_FreeValue(ctx, ctor);
-    return 0;
+    return js_builtins_added(ctx, pending);
 }
 
 int JS_AddIntrinsicAToB(JSContext *ctx)
 {
+    bool pending = JS_HasException(ctx);
     if (!JS_IsRegisteredClass(ctx->rt, JS_CLASS_DOM_EXCEPTION)) {
         if (JS_AddIntrinsicDOMException(ctx))
             return -1;
     }
     JS_SetPropertyFunctionList(ctx, ctx->global_obj,
                                js_base64_funcs, countof(js_base64_funcs));
-    return 0;
+    return js_builtins_added(ctx, pending);
 }
 
 bool JS_DetectModule(const char *input, size_t input_len)
