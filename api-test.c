@@ -2825,10 +2825,8 @@ static void lazy_functions_oom(void)
                 failed++;
                 ret = JS_GetException(ctx);
                 str = JS_ToCString(ctx, ret);
-                /* the error itself needs memory: there can be none for its text, or for the object, and then it is null. The parser can
-                   take code that is cut short for an invalid assignment. */
-                assert(str && (!strcmp(str, "InternalError: out of memory") || !strcmp(str, "InternalError") || !strcmp(str, "null") ||
-                               (!during_call && !strncmp(str, "SyntaxError", 11))));
+                /* the error itself needs memory: there can be none for its text, or for the object, and then it is null. */
+                assert(str && (!strcmp(str, "InternalError: out of memory") || !strcmp(str, "InternalError") || !strcmp(str, "null")));
             } else {
                 complete++;
                 str = JS_ToCString(ctx, ret);
@@ -3050,6 +3048,9 @@ static void lazy_builtin_oom(void)
         { "globalThis", "JSON", "all(JSON, ['[1]'])" },
         { "F", "prototype", "F.prototype.constructor === F && all(F.prototype, []) + all(F, []) + (new F() instanceof F)" },
         { "Array.prototype", "concat", "all(Array.prototype, []).length + [4].concat([5]).join()" },
+        { "Array", "fromAsync", "Object.getOwnPropertyNames(Array.fromAsync) + Array.fromAsync.name + (Array.fromAsync([1]) instanceof Promise)" },
+        { "Iterator", "zip", "Object.getOwnPropertyNames(Iterator.zip) + Iterator.zip.name + [...Iterator.zip([[1, 2], [3, 4]])].join('|')" },
+        { "ns", "inner", "Object.getOwnPropertyNames(ns.inner) + ns.inner.x + ns.inner.f() + (ns.inner === ns.inner) + Object.keys(ns)" },
     };
 
     for (size_t i = 0; i < countof(tests); i++) {
@@ -3126,6 +3127,184 @@ static void json_parse_names(void)
     assert(after.atom_count < before.atom_count + 50);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
+}
+
+static char *memory_module_name(JSContext *ctx, const char *base, const char *name, void *opaque)
+{
+    return js_strdup(ctx, name);
+}
+
+static JSModuleDef *memory_module_loader(JSContext *ctx, const char *name, void *opaque)
+{
+    static const struct { const char *name, *code; } modules[] = {
+        { "leaf", "export let x = 1; export function f() { return x + 1; } export default class { static s = 3; }" },
+        { "star", "export * from 'leaf'; export * as ns from 'leaf'; import { x } from 'leaf'; export let sum = x + 1;" },
+        { "late", "import { sum } from 'star'; export const v = await Promise.resolve(sum * 10);" },
+        { "twice", "import { v } from 'late'; import { v as w } from 'later'; export { v as default }; export const both = v + w;" },
+        { "later", "import { v as u } from 'late'; await 0; export const v = u + 1;" },
+    };
+
+    for (size_t i = 0; i < countof(modules); i++) {
+        if (!strcmp(name, modules[i].name)) {
+            JSValue ret = JS_Eval(ctx, modules[i].code, strlen(modules[i].code), name, JS_EVAL_TYPE_MODULE|JS_EVAL_FLAG_COMPILE_ONLY);
+            JSModuleDef *m;
+
+            if (JS_IsException(ret))
+                return NULL;
+            m = JS_VALUE_GET_PTR(ret);
+            JS_FreeValue(ctx, ret);
+            return m;
+        }
+    }
+    JS_ThrowReferenceError(ctx, "no module %s", name);
+    return NULL;
+}
+
+/* The text of the error: what is allowed without memory is the error of missing memory, null when that error could not be made, and the stack
+   that could not grow. */
+static bool is_memory_error(JSContext *ctx, JSValue error)
+{
+    const char *str;
+    bool ret;
+
+    if (JS_IsNull(error))
+        return true;
+    JS_SetMemoryLimit(JS_GetRuntime(ctx), 0);
+    str = JS_ToCString(ctx, error);
+    ret = str && (!strcmp(str, "InternalError: out of memory") || !strcmp(str, "InternalError") ||
+                  !strcmp(str, "RangeError: Maximum call stack size exceeded"));
+    if (!ret)
+        fprintf(stderr, "unexpected error without memory: %s\n", str ? str : "?");
+    JS_FreeCString(ctx, str);
+    return ret;
+}
+
+/* Runs the program and its jobs. Returns its result, which may be that of a promise, or JS_EXCEPTION with the error in *error. */
+static JSValue run_with_jobs(JSContext *ctx, const char *code, JSValue *error)
+{
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    JSContext *job_ctx;
+    JSValue ret = JS_Eval(ctx, code, strlen(code), "test.js", JS_EVAL_TYPE_GLOBAL), value;
+    int r;
+
+    *error = JS_UNDEFINED;
+    if (JS_IsException(ret))
+        *error = JS_GetException(ctx);
+    while ((r = JS_ExecutePendingJob(rt, &job_ctx)) != 0) {
+        if (r < 0) {
+            value = JS_GetException(job_ctx);
+            if (JS_IsUndefined(*error))
+                *error = value;
+            else
+                JS_FreeValue(ctx, value);
+        }
+    }
+    if (JS_IsUndefined(*error) && JS_PromiseState(ctx, ret) != JS_PROMISE_NOT_A_PROMISE) {
+        value = JS_PromiseResult(ctx, ret);
+        if (JS_PromiseState(ctx, ret) == JS_PROMISE_PENDING) {
+            fprintf(stderr, "a promise waits for ever: %.60s\n", code);
+            abort();
+        }
+        if (JS_PromiseState(ctx, ret) == JS_PROMISE_REJECTED) {
+            *error = value;
+        } else {
+            JS_FreeValue(ctx, ret);
+            ret = value;
+        }
+    }
+    if (JS_IsUndefined(*error))
+        return ret;
+    JS_FreeValue(ctx, ret);
+    return JS_EXCEPTION;
+}
+
+/* A program runs with a memory limit that rises in small steps, which refuses each of its allocations at some step. It gives the right result or the
+   error of missing memory; when the limit is gone, the same program gives the right result, and nothing is left when the runtime is freed. */
+static void memory_comes_back(void)
+{
+    static const char *const programs[] = {
+        /* the parser: patterns, labels, templates, a class with everything */
+        "(() => { const { a, b: { c = 2 } = {}, ...r } = { a: 1, d: 3 }; let [x, , y = 5, ...z] = [1, 2, undefined, 4]; const t = (s, ...v) => s.raw + v;"
+        " outer: for (const i of [1, 2]) for (let j = 0;; j++) { if (j > i) continue outer; x += j; } return [a, c, r.d, x, y, z, t`p${a}q`].join(); })()",
+        "(() => { class A { #p = 3; static s = 4; static { this.t = this.s + 1; } get g() { return this.#p; } set g(v) { this.#p = v; } #m() { return this.#p; }"
+        " m() { return this.#m() + (#p in this); } ['c' + 1]() { return 6; } } class B extends A { constructor() { super(); this.g = 9; } m() { return super.m() + 1; } }"
+        " const b = new B(); return [b.g, b.m(), B.s, B.t, b.c1()].join(); })()",
+        /* names of functions around, a direct eval, a call that compiles */
+        "(() => { let s = 0; function f(n, g = () => n) { { let k = n; const h = () => k + s; s += h(); } return eval('n + s + g()'); } for (let i = 0; i < 3; i++) f(i); return s + f(4); })()",
+        /* generators, a finally, an iterator that is closed */
+        "(() => { let log = ''; function* g(n) { try { yield* [n, n + 1]; yield 5; } finally { log += 'f'; } } for (const v of g(1)) { log += v; if (v > 1) break; } return log + [...g(3)]; })()",
+        /* promises and async functions */
+        "(async () => { const log = []; const p = await Promise.all([1, Promise.resolve(2), { then(r) { r(3); } }]);"
+        " for (const v of await Promise.allSettled([Promise.reject(4), 5])) log.push(v.status); log.push(await Promise.any([Promise.reject(1), 6]));"
+        " async function* ag() { yield 7; yield 8; } for await (const v of ag()) log.push(v); await Promise.resolve().finally(() => log.push('f')); return p + '|' + log; })()",
+        "(async () => { const l = []; for await (const v of [Promise.resolve(1), 2]) l.push(v); return l + '|' + await Array.fromAsync([3, 4]) + '|' + [...Iterator.zip([[1, 2], [3, 4]])]; })()",
+        /* modules */
+        "import('twice').then(async (m) => { const s = await import('star'); return [m.default, m.both, s.ns.f(), s.sum, Object.keys(s), s.ns.default.s].join(); })",
+        /* a function that waits for its first call and has the `arguments` of a sloppy function, for-in over inherited keys */
+        "(() => { const r = []; function f(a, b) { arguments[0] = 9; const q = arguments; (() => a + b)(); a = 5; return q; } r.push(f(1, 2)[0], f(3).length);"
+        " for (const k in { a: 1, __proto__: { b: 2, c: 3 } }) r.push(k); const b = f.bind(null, 1); r.push(b.name, b.length); return r.join(); })()",
+        /* regular expressions, names in other scripts, weak references, descriptors */
+        "(() => { const r = [/(?<year>\\d+)-[\\w\\u00e9]/u.exec('12-\\u00e9').groups.year, new RegExp('[^a-c\\\\s]+(x)?', 'gi').exec('abXY ')[0], 'a1b22'.replace(/\\d+/g, (d) => d * 2), '\\u00c5\\u0301'.normalize('NFD').length];"
+        " const keys = Array.from({ length: 20 }, () => ({})), w = new WeakMap(keys.map((k, i) => [k, i])); r.push(w.get(keys[19]), new WeakRef(keys[3]).deref() === keys[3], new Map(keys.map((k) => [k, 1])).size);"
+        " r.push(Object.keys(new Proxy({}, { defineProperty: (t, k, d) => Reflect.defineProperty(t, k, d) , ownKeys: () => ['p'], getOwnPropertyDescriptor: () => ({ value: 1, enumerable: true, configurable: true }) })).join());"
+        " const { proxy, revoke } = Proxy.revocable({ v: 1 }, {}); r.push(proxy.v, typeof revoke, new Error('m', { cause: 7 }).cause, new AggregateError([1], 'n').errors.length); return r.join(); })()",
+        /* JSON with shapes that repeat and change */
+        "(() => JSON.stringify(JSON.parse('[{\"a\":1,\"b\":{\"c\":2}},{\"a\":3,\"b\":{\"d\":4}},{\"e\":5}]')) + JSON.parse('{\"x\":[1,{\"y\":null}]}', (k, v) => v === 1 ? 2 : v).x[0])()",
+        /* errors, a property list, an array that shrinks */
+        "(() => { const r = []; try { null.x; } catch (e) { if (e === null) throw e; r.push(e.message); } r.push(JSON.stringify({ a: [1, { b: 2 }], c: 3 }, ['a', 'b'], 1));"
+        " const a = Array.from({ length: 40 }, (_, i) => i); a[100] = 1; a.length = 5; delete a[2]; r.push(a.filter((x) => x & 1), Math.max(...a.slice(3)), Object.keys(Reflect).length); return r.join(); })()",
+    };
+    static const int modes[] = { JS_COMPILE_FAST, JS_COMPILE_OPTIMIZE };
+
+    for (size_t i = 0; i < countof(programs) * countof(modes); i++) {
+        const char *code = programs[i / countof(modes)];
+        char *want = NULL;
+        int complete = 0, failed = 0;
+
+        for (int headroom = -1; complete < 3; headroom += headroom < 0 ? 1 : 64 + headroom / 40) {
+            JSRuntime *rt = JS_NewRuntime();
+            JSContext *ctx;
+            JSMemoryUsage stats;
+            JSValue ret, error;
+            const char *str;
+
+            JS_SetCompileMode(rt, modes[i % countof(modes)]);
+            JS_SetModuleLoaderFunc(rt, memory_module_name, memory_module_loader, NULL);
+            ctx = JS_NewContext(rt);
+            for (int pass = headroom < 0; pass < 2; pass++) {
+                if (pass == 0) {
+                    JS_ComputeMemoryUsage(rt, &stats);
+                    JS_SetMemoryLimit(rt, (size_t)stats.malloc_size + headroom);
+                }
+                ret = run_with_jobs(ctx, code, &error);
+                JS_SetMemoryLimit(rt, 0);
+                if (JS_IsException(ret)) {
+                    assert(pass == 0 && is_memory_error(ctx, error));
+                    failed++;
+                } else {
+                    complete += pass == 0;
+                    str = JS_ToCString(ctx, ret);
+                    assert(str);
+                    if (headroom < 0)
+                        want = strdup(str);
+                    else
+                        assert(!strcmp(str, want));
+                    JS_FreeCString(ctx, str);
+                }
+                JS_FreeValue(ctx, error);
+                JS_FreeValue(ctx, ret);
+                /* a module that failed while it ran stays failed, as the language asks for: a new context loads it again */
+                if (pass == 0 && strstr(code, "import(")) {
+                    JS_FreeContext(ctx);
+                    ctx = JS_NewContext(rt);
+                }
+            }
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+        }
+        assert(failed > 0);
+        free(want);
+    }
 }
 
 static void module_from_bytecode(void)
@@ -3485,6 +3664,7 @@ int main(void)
     function_constants_oom();
     eval_one_block_oom();
     eval_small_block_oom();
+    memory_comes_back();
     json_parse_names();
     lazy_builtin_oom();
     large_functions_from_bytecode();
