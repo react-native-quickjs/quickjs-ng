@@ -25,7 +25,7 @@
 #define LIVE(w) ((w)->live)
 #endif
 
-enum { CT_BLOCK, CT_LOOP, CT_IF, CT_ELSE, CT_FUNC };
+enum { CT_BLOCK, CT_LOOP, CT_IF, CT_ELSE, CT_FUNC, CT_TABLE /* try_table */, CT_TRY, CT_CATCH, CT_CATCH_ALL };
 
 typedef struct Edge { uint32_t block, next; uint32_t *env, *vals; } Edge;      /* a jump to a label, with what it brings */
 
@@ -1937,7 +1937,7 @@ static int inline_call(W *w, uint32_t f, const JWType *t, const uint32_t *args)
     if (!LIVE(w) || w->plain || f < w->m->nimpf || w->ninl >= JW_INL_DEPTH)
         return 0;
     b = &w->m->body[f - w->m->nimpf];
-    if (b->len > JW_INL_BODY || w->inlined + b->len > JW_INL_TOTAL)
+    if ((w->m->declared[f] & JWD_TRY) || b->len > JW_INL_BODY || w->inlined + b->len > JW_INL_TOTAL)
         return 0;
     /* a small function that calls itself does a few levels in one call */
     for (i = 0; i <= w->ninl; i++)
@@ -2229,6 +2229,122 @@ static void prefixed(W *w)
 #endif
 
 /* The instructions of a function up to the `end` that closes it. */
+/* ---- exceptions ---- */
+
+static const JWType *tag_type(W *w, uint32_t i)
+{
+    if (!stopped(w) && i >= w->m->ntags)
+        bad(w, "unknown tag");
+    return stopped(w) ? NULL : &w->m->types[w->m->tags[i]];
+}
+
+static void throw_op(W *w)
+{
+    uint32_t tag = jw_u32(&w->r), p, i, *v;
+    const JWType *t = tag_type(w, tag);
+
+    if (t == NULL || (v = mem(w, (t->np + 1) * sizeof(*v))) == NULL)
+        return;
+    for (i = t->np; i-- > 0;)
+        v[i] = pop(w, t->v[i]);
+    if (LIVE(w)) {
+        if (t->np != 0) {
+            p = fixed(w, offsetof(JWInstance, results), JWM_64, R_PTR);
+            for (i = 0; i < t->np; i++)
+                emit(w, J_WST, R_NONE, p, v[i], JN_NONE, 16 * i, kind_of(t->v[i]));
+        }
+        helper(w, JWH_THROW, R_NONE, 1, c32(w, tag), 0, 0, 0);
+        emit(w, J_WTRAP, R_NONE, JN_NONE, JN_NONE, JN_NONE, JWTR_UNREACHABLE, 0);     /* the block needs an end */
+    }
+    dead(w);
+}
+
+/* A block starts that catches. Such a function is interpreted, and never part of another one. */
+static void open_try(W *w, int op)
+{
+    open_block(w, op);
+    if (stopped(w) || !LIVE(w))
+        return;
+    w->m->declared[w->func] |= JWD_TRY;
+    give_up(w, w->ninl != 0 ? JWB_SAME : JWB_NONE);
+}
+
+static void try_table(W *w)
+{
+    uint32_t n, i, k;
+
+    open_try(w, CT_TABLE);
+    n = jw_u32(&w->r);
+    while (n-- > 0 && !stopped(w)) {
+        uint32_t kind = jw_u8(&w->r), d;
+        const JWType *t = NULL;
+        Ctl *c;
+
+        if (!stopped(w) && kind > 3)
+            bad(w, "malformed catch clause");
+        if (kind < 2 && (t = tag_type(w, jw_u32(&w->r))) == NULL)
+            return;
+        /* the labels are the ones around the block */
+        d = jw_u32(&w->r);
+        c = label(w, d == UINT32_MAX ? d : d + 1);
+        if (c == NULL)
+            return;
+        k = t != NULL ? t->np : 0;
+        i = kind & 1;
+        if ((c->op == CT_LOOP ? c->np : c->nr) != k + i || (k != 0 && memcmp(c->op == CT_LOOP ? c->tp : c->tr, t->v, k) != 0) ||
+            (i && (c->op == CT_LOOP ? c->tp : c->tr)[k] != JWT_EXNREF))
+            bad(w, "type mismatch: a catch clause and its label");
+    }
+}
+
+/* `catch` and `catch_all`: what is behind them runs only when the body has thrown. */
+static void catch_op(W *w, int op)
+{
+    const JWType *t = NULL;
+    Ctl *c;
+    uint32_t i;
+
+    if (op == CT_CATCH && (t = tag_type(w, jw_u32(&w->r))) == NULL)
+        return;
+    c = top(w);
+    if (c->op != CT_TRY && c->op != CT_CATCH) {
+        bad(w, "catch must follow a try");
+        return;
+    }
+    check_results(w, c);
+    if (stopped(w))
+        return;
+    edge_to(w, c);
+    w->st.n = w->sv.n = c->height;
+    c->op = (uint8_t)op;
+    c->unreach = 0;
+    w->nenv = c->nenv;
+    w->live = 0;
+    for (i = 0; t != NULL && i < t->np; i++)
+        put(w, t->v[i], JN_NONE);
+}
+
+static void delegate(W *w)
+{
+    uint32_t d = jw_u32(&w->r);
+
+    if (stopped(w))
+        return;
+    if (top(w)->op != CT_TRY)
+        bad(w, "delegate must follow a try");
+    else if (label(w, d == UINT32_MAX ? d : d + 1) != NULL)
+        end_op(w);
+}
+
+static void rethrow(W *w)
+{
+    Ctl *c = label(w, jw_u32(&w->r));
+
+    if (c != NULL && c->op != CT_CATCH && c->op != CT_CATCH_ALL)
+        bad(w, "rethrow needs the label of a catch");
+    dead(w);
+}
+
 static void body(W *w)
 {
     static const struct { uint8_t t, kind, log; } acc[] = {
@@ -2277,6 +2393,21 @@ static void body(W *w)
         case 0x05:
             else_op(w);
             break;
+        case 0x06: open_try(w, CT_TRY); break;
+        case 0x07: catch_op(w, CT_CATCH); break;
+        case 0x08: throw_op(w); break;
+        case 0x09: rethrow(w); break;
+        case 0x0a:
+            a = pop(w, JWT_EXNREF);
+            if (LIVE(w)) {
+                helper(w, JWH_THROW_REF, R_NONE, 1, a, 0, 0, 0);
+                emit(w, J_WTRAP, R_NONE, JN_NONE, JN_NONE, JN_NONE, JWTR_UNREACHABLE, 0);
+            }
+            dead(w);
+            break;
+        case 0x18: delegate(w); break;
+        case 0x19: catch_op(w, CT_CATCH_ALL); break;
+        case 0x1f: try_table(w); break;
         case 0x0b:
             if (w->ctl.n - 1 != w->ctl0) {
                 end_op(w);
@@ -2429,7 +2560,7 @@ static void body(W *w)
                 bad(w, "unknown function");
                 return;
             }
-            if (!w->m->declared[i]) {
+            if (!(w->m->declared[i] & JWD_REF)) {
                 bad(w, "undeclared function reference");
                 return;
             }
@@ -2443,8 +2574,7 @@ static void body(W *w)
         default:
             w->r.p = p;
             bad(w, op == 0xfd ? "SIMD is not supported" :
-                   op == 0xfe ? "threads are not supported" : (op >= 0x06 && op <= 0x0a) || op == 0x18 || op == 0x19 || op == 0x1f ?
-                   "exceptions are not supported" : op == 0xfb || op == 0x14 || op == 0x15 || (op >= 0xd3 && op <= 0xd6) ?
+                   op == 0xfe ? "threads are not supported" : op == 0xfb || op == 0x14 || op == 0x15 || (op >= 0xd3 && op <= 0xd6) ?
                    "typed references are not supported" : "unknown opcode");
             return;
         }

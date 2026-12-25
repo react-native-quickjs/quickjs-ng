@@ -6,8 +6,8 @@
 //
 // Code is nested arrays of bytes; Mod.func puts the final `end` behind it.
 
-export const I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c, V128 = 0x7b, FUNCREF = 0x70, EXTERNREF = 0x6f;
-export const FUNC = 0, TABLE = 1, MEMORY = 2, GLOBAL = 3;
+export const I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c, V128 = 0x7b, FUNCREF = 0x70, EXTERNREF = 0x6f, EXNREF = 0x69;
+export const FUNC = 0, TABLE = 1, MEMORY = 2, GLOBAL = 3, TAG = 4;
 
 export function u32(v) {
   const r = [];
@@ -111,6 +111,14 @@ const bt = t => (t === undefined ? 0x40 : typeof t === 'object' ? s64(t.type) : 
 export const block = (t, ...code) => [0x02, bt(t), code, 0x0b];
 export const loop = (t, ...code) => [0x03, bt(t), code, 0x0b];
 export const iff = (t, then, other) => [0x04, bt(t), then, other === undefined ? [] : [0x05, other], 0x0b];
+// Exceptions. A clause is catchTag(tag, label), catchTagRef(tag, label), catchAll(label) or catchAllRef(label).
+export const throwTag = t => [0x08, u32(t)], throwRef = 0x0a;
+export const catchTag = (t, l) => [0, u32(t), u32(l)], catchTagRef = (t, l) => [1, u32(t), u32(l)], catchAll = l => [2, u32(l)], catchAllRef = l => [3, u32(l)];
+export const tryTable = (t, clauses, ...code) => [0x1f, bt(t), vec(clauses), code, 0x0b];
+// The older form: handlers are [tag, code] or [undefined, code] for all; or a label to delegate to.
+export const tryOld = (t, code, ...handlers) => [0x06, bt(t), code, handlers.map(([tag, c]) => [tag === undefined ? 0x19 : [0x07, u32(tag)], c]), 0x0b];
+export const tryDelegate = (t, code, l) => [0x06, bt(t), code, 0x18, u32(l)];
+export const rethrow = l => [0x09, u32(l)];
 export const selectT = t => [0x1c, 1, t];
 export const memSize = [0x3f, 0], memGrow = [0x40, 0];
 export const memInit = seg => [0xfc, 8, u32(seg), 0], dataDrop = seg => [0xfc, 9, u32(seg)];
@@ -128,11 +136,12 @@ export class Mod {
   constructor() {
     this.types = [];
     this.imports = [];
-    this.n = [0, 0, 0, 0];                       // of each kind, with the imported ones
+    this.n = [0, 0, 0, 0, 0];                       // of each kind, with the imported ones
     this.funcs = [];
     this.tables = [];
     this.mems = [];
     this.globals = [];
+    this.tags = [];
     this.exports = [];
     this.elems = [];
     this.datas = [];
@@ -154,6 +163,7 @@ export class Mod {
   importTable(mod, name, type, min, max) { return this.import(mod, name, TABLE, [type, limits(min, max)]); }
   importMemory(mod, name, min, max) { return this.import(mod, name, MEMORY, limits(min, max)); }
   importGlobal(mod, name, type, mut) { return this.import(mod, name, GLOBAL, [type, mut ? 1 : 0]); }
+  importTag(mod, name, params) { return this.import(mod, name, TAG, [0, u32(this.type(params, []))]); }
   // `locals`: a list of types. The code may use the function's own number, which is what is returned.
   func(params, results, locals, code, name) {
     const i = this.n[FUNC]++;
@@ -175,6 +185,11 @@ export class Mod {
     this.globals.push([type, mut ? 1 : 0, init, 0x0b]);
     if (name !== undefined) this.export(name, GLOBAL, this.n[GLOBAL]);
     return this.n[GLOBAL]++;
+  }
+  tag(params, name) {
+    this.tags.push([0, u32(this.type(params, []))]);
+    if (name !== undefined) this.export(name, TAG, this.n[TAG]);
+    return this.n[TAG]++;
   }
   export(name, kind, i) { this.exports.push([str(name), kind, u32(i)]); return this; }
   start(i) { this.startAt = i; return this; }
@@ -203,6 +218,7 @@ export class Mod {
     list(3, this.funcs.map(f => u32(f.type)));
     list(4, this.tables);
     list(5, this.mems);
+    list(13, this.tags);
     list(6, this.globals);
     list(7, this.exports);
     if (this.startAt !== undefined) section(8, u32(this.startAt));

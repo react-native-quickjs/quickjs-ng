@@ -40,6 +40,7 @@
 #define JW_MAX_IMPORTS      100000
 #define JW_MAX_EXPORTS      1000000
 #define JW_MAX_GLOBALS      1000000
+#define JW_MAX_TAGS         1000000
 #define JW_MAX_SEGMENTS     100000
 #define JW_MAX_TABLES       100
 #define JW_MAX_TABLE        10000000
@@ -53,17 +54,17 @@
 #define JW_MAX_EXPR         32          /* values a constant expression may have waiting */
 
 /* ---- types ---- */
-enum { JWT_I32 = 0x7f, JWT_I64 = 0x7e, JWT_F32 = 0x7d, JWT_F64 = 0x7c, JWT_V128 = 0x7b, JWT_FUNCREF = 0x70, JWT_EXTERNREF = 0x6f, JWT_ANY = 0 };
-static inline int jw_is_ref(int t) { return t == JWT_FUNCREF || t == JWT_EXTERNREF; }
+enum { JWT_I32 = 0x7f, JWT_I64 = 0x7e, JWT_F32 = 0x7d, JWT_F64 = 0x7c, JWT_V128 = 0x7b, JWT_FUNCREF = 0x70, JWT_EXTERNREF = 0x6f, JWT_EXNREF = 0x69, JWT_ANY = 0 };
+static inline int jw_is_ref(int t) { return t == JWT_FUNCREF || t == JWT_EXTERNREF || t == JWT_EXNREF; }
 /* in the registers of floating-point numbers */
 static inline int jw_is_fp(int t) { return t == JWT_F32 || t == JWT_F64 || t == JWT_V128; }
 
-enum { JWK_FUNC, JWK_TABLE, JWK_MEMORY, JWK_GLOBAL };       /* of imports and exports */
+enum { JWK_FUNC, JWK_TABLE, JWK_MEMORY, JWK_GLOBAL, JWK_TAG };       /* of imports and exports */
 
 typedef struct JWType {
     uint32_t np, nr;
     const uint8_t *v;               /* the parameters, then the results: bytes of the module, or of the module's own block */
-    uint8_t vec;                    /* one of them is a vector, which JavaScript cannot have */
+    uint8_t vec;                    /* one of them is a vector or an exception, which JavaScript cannot have */
 } JWType;
 
 typedef struct JWExpr { uint32_t off, end; } JWExpr;        /* a constant expression, in the bytes of the module */
@@ -83,6 +84,8 @@ typedef struct JWItem { uint8_t kind; uint32_t idx; } JWItem;
 typedef struct JWElem { uint8_t mode, type; uint32_t table; JWExpr at; uint32_t n; JWItem *v; } JWElem;
 typedef struct JWData { uint8_t mode; JWExpr at; uint32_t off, len; } JWData;
 
+enum { JWD_REF = 1, JWD_TRY = 2 };          /* code may take a reference to it; it catches exceptions, which is known once it has been read */
+
 typedef struct JWModule {
     uint32_t refs;
     uint8_t *bytes;
@@ -90,10 +93,11 @@ typedef struct JWModule {
     JWType *types;          uint32_t ntypes;
     uint32_t *ftype;        uint32_t nfuncs, nimpf;     /* the type of each function; the imported ones come first, as for all kinds */
     JWBody *body;                                       /* nfuncs - nimpf */
-    uint8_t *declared;                                  /* per function: code may take a reference to it */
+    uint8_t *declared;                                  /* per function: JWD_* */
     JWTableT *tables;       uint32_t ntables, nimpt;
     JWLimits mem;           uint8_t has_mem, imp_mem;
     JWGlobalT *globals;     uint32_t nglobals, nimpg;
+    uint32_t *tags;         uint32_t ntags, nimptags;   /* the type of each */
     JWImport *imports;      uint32_t nimports;
     JWExport *exports;      uint32_t nexports;
     JWElem *elems;          uint32_t nelems;
@@ -134,7 +138,7 @@ static inline uint32_t jw_off_pairs(uint32_t min) { return (8 * min + 15) & ~15u
 #define JW_HELPERS(X) \
     X(MEM_GROW) X(MEM_FILL) X(MEM_COPY) X(MEM_INIT) X(DATA_DROP) \
     X(TAB_SET) X(TAB_GROW) X(TAB_FILL) X(TAB_COPY) X(TAB_INIT) X(ELEM_DROP) \
-    X(REF_FUNC) X(GLOBAL_SET)
+    X(REF_FUNC) X(GLOBAL_SET) X(THROW) X(THROW_REF)
 enum {
 #define X(n) JWH_##n,
     JW_HELPERS(X)
@@ -144,7 +148,7 @@ enum {
 
 /* Behind it: JWFunc[nfuncs], uint32_t[ntypes], uint64_t[nglobals][2], JWTabRef[ntables]. Prepared code has all offsets in it: raise
    JW_LAYOUT_VERSION with every change to this or to what is behind it, to the helpers, or to the way calls are made. */
-#define JW_LAYOUT_VERSION 9
+#define JW_LAYOUT_VERSION 10
 typedef struct JWInstance {
     uint64_t mem_size;              /* bytes */
     uint8_t *mem_base;
@@ -170,7 +174,7 @@ _Static_assert(offsetof(JWInstance, mem_near) == 16, "the assembler code in quic
 #define JW_TICKS_COST   8           /* then takes this off the instance's poll counter; */
 #define JW_TICKS_NONE   4096        /* one that is known to be over after so many is not counted, as whatever is around it is */
 
-enum { JWTR_UNREACHABLE, JWTR_MEMORY, JWTR_DIV_ZERO, JWTR_DIV_OVER, JWTR_FLOAT, JWTR_TABLE, JWTR_CALL, JWTR_STACK, JWTR_TABLE_ACCESS, JWTR_REM_ZERO, JWTR_COUNT };
+enum { JWTR_UNREACHABLE, JWTR_MEMORY, JWTR_DIV_ZERO, JWTR_DIV_OVER, JWTR_FLOAT, JWTR_TABLE, JWTR_CALL, JWTR_STACK, JWTR_TABLE_ACCESS, JWTR_REM_ZERO, JWTR_NULL, JWTR_COUNT };
 
 /* ---- code compiled beforehand (jit/wasmc.c writes it) ---- */
 #define JW_UNIT_MAGIC 0x314d5341574a5351ull     /* "QSJWASM1" */

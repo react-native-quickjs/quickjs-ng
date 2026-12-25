@@ -11,14 +11,17 @@ bad=0
 fail() { echo "FAILED: $*"; bad=1; }
 
 for how in 0 1 2; do
-    for t in int float convert control interp simd tail memory bulk table globals calls refs frame places api invalid large; do
+    for t in int float convert control interp simd tail exceptions memory bulk table globals calls refs frame places api invalid large; do
         QJS_WASM_LAZY=$how "$qjs" "$dir/$t.js" || fail "$t (QJS_WASM_LAZY=$how)"
     done
     QJS_WASM_LAZY=$how "$qjs" "$dir/fuzz.js" 1 500 >"$work/fuzz$how" || fail "fuzz (QJS_WASM_LAZY=$how)"
+    QJS_WASM_LAZY=$how "$qjs" "$dir/exn-fuzz.js" 1 300 >"$work/exn$how" || fail "exn-fuzz (QJS_WASM_LAZY=$how)"
 done
 # compiled and interpreted code give the same results and trap at the same places
 cmp "$work/fuzz0" "$work/fuzz1" || fail "fuzz: compiled as a whole, and one by one"
 cmp "$work/fuzz0" "$work/fuzz2" || fail "fuzz: compiled and interpreted"
+cmp "$work/exn0" "$work/exn1" || fail "exn-fuzz: compiled as a whole, and one by one"
+cmp "$work/exn0" "$work/exn2" || fail "exn-fuzz: compiled and interpreted"
 "$qjs" "$dir/fuzz.js" 1 200 bytes >/dev/null || fail "fuzz, damaged modules"
 
 # kept code: made by the first run, used by the second, and not used when it is damaged, cut off or not ours alone

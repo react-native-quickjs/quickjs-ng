@@ -77,7 +77,6 @@ body([], [I32], [], [i32(0), 0x13, 0, 9], 'unknown table');
   m.func([], [I32], [], [0x12, f]);
   invalid(m, 'type mismatch');
 }
-body([], [], [], [0x06, 0x40], 'exceptions');
 body([], [], [], [0xff], 'unknown opcode');
 body([], [], [], [0xfc, 99], 'unknown opcode');
 body([], [], [], [0x41, 0x80, 0x80, 0x80, 0x80, 0x70, O.drop], 'integer too large');
@@ -148,7 +147,7 @@ invalid(raw(sec(5, 1, 0, 1), sec(12, 1)), 'inconsistent lengths');
 invalid(raw(sec(0, 5, 0x61)), 'unexpected end');
 invalid(raw(sec(0, 2, 0xc0, 0x80)), 'UTF-8');
 invalid(raw(sec(2, 1, str('a'), 1, 0xff, 0, 0)), 'UTF-8');
-invalid(raw(sec(2, 1, str('a'), str('b'), 4, 0)), 'malformed import kind');
+invalid(raw(sec(2, 1, str('a'), str('b'), 5, 0)), 'malformed import kind');
 invalid(raw(sec(2, 1, str('a'), str('b'), 3, I32, 2)), 'malformed mutability');
 invalid(raw(sec(5, 1, 3, 1, 2)), 'shared memory');
 invalid(raw(sec(5, 1, 4, 1)), '64-bit memory');
