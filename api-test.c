@@ -2769,6 +2769,51 @@ static void compile_leaves_nothing(void)
     JS_FreeRuntime(rt);
 }
 
+/* a source that is given away comes back once: when the last of its functions is gone, or at once if there is none or it is no program */
+static void owned_source(void)
+{
+    static const struct { const char *text; bool kept, throws; } t[] = {
+        { "globalThis.f = function (a) { return (function g() { return a + 1; })(); }; f(1); ", true, false },
+        { "globalThis.f = function (a) { return a + 1; }", true, false }, /* it has no function that is in another */
+        { "1 + 1", false, false },
+        { "", false, false },
+        { "function f( { ", false, true },
+        { "(function () { throw 1; })()", false, true },
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        JSRuntime *rt = new_runtime();
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue v, f, g = JS_GetGlobalObject(ctx);
+        const char *str;
+        char *own = strdup(t[i].text);
+        int freed = 0;
+
+        v = JS_EvalOwned(ctx, own, strlen(own), "a", JS_EVAL_TYPE_GLOBAL, free_owned, &freed);
+        assert(JS_IsException(v) == t[i].throws);
+        JS_FreeValue(ctx, v);
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        if (t[i].kept) {
+            assert(freed == 0);
+            v = eval(ctx, "f(1) + f.toString() + eval('(function h() { return 5; })()')");
+            str = JS_ToCString(ctx, v);
+            assert(str && str[0] == '2' && !strncmp(str + 1, "function (a) {", 14) && str[strlen(str) - 1] == '5');
+            JS_FreeCString(ctx, str);
+            JS_FreeValue(ctx, v);
+            f = JS_GetPropertyStr(ctx, g, "f");
+            JS_SetPropertyStr(ctx, g, "f", JS_UNDEFINED);
+            JS_RunGC(rt);
+            assert(freed == 0);
+            JS_FreeValue(ctx, f);
+        }
+        JS_FreeValue(ctx, g);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        assert(freed == 1);
+    }
+}
+
 static void lazy_function_bodies(void)
 {
     static const char code[] =
@@ -3724,6 +3769,7 @@ int main(void)
     write_object_oom();
     module_from_bytecode();
     lazy_function_bodies();
+    owned_source();
     compile_leaves_nothing();
     lazy_functions_oom();
     function_constants_oom();

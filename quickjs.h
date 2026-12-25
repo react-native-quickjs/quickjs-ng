@@ -1424,6 +1424,11 @@ JS_EXTERN bool JS_DetectModule(const char *input, size_t input_len);
 /* 'input' must be zero terminated i.e. input[input_len] = '\0'. */
 JS_EXTERN JSValue JS_Eval(JSContext *ctx, const char *input, size_t input_len,
                           const char *filename, int eval_flags);
+typedef void JSFreeBytecodeFunc(JSRuntime *rt, void *opaque, const uint8_t *buf);
+/* As JS_Eval, but the functions keep `input` itself and not a copy of their text: it has to stay as it is until `free_func` is called with it.
+   That is when the last function of the source is gone, at the latest in JS_FreeRuntime(), or before this returns. */
+JS_EXTERN JSValue JS_EvalOwned(JSContext *ctx, const char *input, size_t input_len, const char *filename, int eval_flags,
+                               JSFreeBytecodeFunc *free_func, void *opaque);
 JS_EXTERN JSValue JS_Eval2(JSContext *ctx, const char *input, size_t input_len,
                            JSEvalOptions *options);
 JS_EXTERN JSValue JS_EvalThis(JSContext *ctx, JSValueConst this_obj,
@@ -1721,7 +1726,6 @@ JS_EXTERN uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst o
 JS_EXTERN JSValue JS_ReadObject(JSContext *ctx, const uint8_t *buf, size_t buf_len, int flags);
 JS_EXTERN JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
                                  int flags, JSSABTab *psab_tab);
-typedef void JSFreeBytecodeFunc(JSRuntime *rt, void *opaque, const uint8_t *buf);
 /* As JS_ReadObject, but nothing is copied: `buf` has to stay as it is until `free_func` is called with it, also when reading fails. With
    JS_READ_OBJ_LAZY that is when no function is left that was not read yet, at the latest in JS_FreeRuntime(), otherwise before this returns.
    A mapped file is read only where the program goes. */

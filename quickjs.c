@@ -891,6 +891,10 @@ struct JSRuntime {
     /* true if inside JS_FreeRuntime */
     bool in_free;
     bool source_text_sparse; /* there is a JSSourceText that is */
+    /* the source that JS_EvalOwned was given, until the text of its functions has it */
+    const char *owned_source;
+    JSFreeBytecodeFunc *owned_free;
+    void *owned_opaque;
 
     struct JSStackFrame *current_stack_frame;
 
@@ -2517,7 +2521,9 @@ typedef struct JSSourceText {
     bool sparse; /* copies would take less: js_unshare_source_texts makes them */
     size_t len;
     size_t used; /* what the copies would take: the lengths of the functions that point here */
-    char buf[]; /* and a 0 */
+    const char *buf; /* and a 0: behind this structure, or the caller's (JS_EvalOwned) */
+    JSFreeBytecodeFunc *free_buf;
+    void *free_buf_opaque;
 } JSSourceText;
 
 #if QJS_AOT || QJS_AOT_GEN
@@ -15993,8 +15999,11 @@ static void js_gc_drop_look(JSRuntime *rt)
 
 static void js_free_source_text(JSRuntime *rt, JSSourceText *t)
 {
-    if (t && --t->ref_count == 0)
+    if (t && --t->ref_count == 0) {
+        if (t->free_buf)
+            t->free_buf(rt, t->free_buf_opaque, (const uint8_t *)t->buf);
         js_free_rt(rt, t);
+    }
 }
 
 /* A few functions of a large source keep its whole text: once copies of what they need take less than half of it, they get these. Without memory for
@@ -103841,24 +103850,33 @@ static void js_end_write_function(JSContext *ctx, JSWrittenFunction *w)
 #endif
 }
 
-/* Copies the text that the functions of a parsed program keep, unless a copy for each of them takes less. */
+/* Makes the text that the functions of a parsed program keep: the source itself if it was given away, else a copy, unless one for each of
+   them takes less. */
 static __exception int js_new_source_text(JSContext *ctx, JSParseState *s, JSFunctionDef *fd)
 {
+    JSRuntime *rt = ctx->rt;
+    const bool owned = rt->owned_source && (const uint8_t *)rt->owned_source == s->buf_start;
     size_t len = s->fn_end - s->fn_start;
     JSSourceText *t;
 
-    if (s->fn_total <= len)
+    if (owned ? s->fn_total == 0 : s->fn_total <= len)
         return 0;
-    t = js_malloc(ctx, sizeof(*t) + len + 1);
+    t = js_mallocz(ctx, sizeof(*t) + (owned ? 0 : len + 1));
     if (!t)
         return -1;
     t->ref_count = 1;
-    t->sparse = false;
-    t->len = len;
-    t->used = 0;
-    memcpy(t->buf, s->fn_start, len);
-    t->buf[len] = '\0';
     fd->source_text = t;
+    if (owned) {
+        t->len = s->buf_end - s->buf_start;
+        t->buf = rt->owned_source;
+        t->free_buf = rt->owned_free;
+        t->free_buf_opaque = rt->owned_opaque;
+        rt->owned_source = NULL;
+        fd->source_start = t->buf;
+        return 0;
+    }
+    t->len = len;
+    t->buf = memcpy(t + 1, s->fn_start, len);
     fd->source_start = (const char *)s->fn_start;
     return 0;
 }
@@ -106155,6 +106173,29 @@ JSValue JS_Eval(JSContext *ctx, const char *input, size_t input_len,
         .eval_flags = eval_flags
     };
     return JS_EvalThis2(ctx, ctx->global_obj, input, input_len, &options);
+}
+
+JSValue JS_EvalOwned(JSContext *ctx, const char *input, size_t input_len, const char *filename, int eval_flags,
+                     JSFreeBytecodeFunc *free_func, void *opaque)
+{
+    JSRuntime *rt = ctx->rt;
+    JSValue ret;
+
+    /* one that an outer call was given and nobody took stays with that call */
+    const char *outer_source = rt->owned_source;
+    JSFreeBytecodeFunc *outer_free = rt->owned_free;
+    void *outer_opaque = rt->owned_opaque;
+
+    rt->owned_source = input;
+    rt->owned_free = free_func;
+    rt->owned_opaque = opaque;
+    ret = JS_Eval(ctx, input, input_len, filename, eval_flags);
+    if (rt->owned_source && free_func)
+        free_func(rt, opaque, (const uint8_t *)input);
+    rt->owned_source = outer_source;
+    rt->owned_free = outer_free;
+    rt->owned_opaque = outer_opaque;
+    return ret;
 }
 
 JSValue JS_Eval2(JSContext *ctx, const char *input, size_t input_len, JSEvalOptions *options)
