@@ -879,6 +879,15 @@ static void im_more_names(JSImSave *K)
             }
 }
 
+#if QJS_JIT_DEBUG
+/* Is it in one of the engine's tables that code uses? */
+static int im_own_data(const void *p)
+{
+    return ((const char *)p >= (const char *)qjs_ycls && (const char *)p < (const char *)(qjs_ycls + countof(qjs_ycls))) ||
+           ((const char *)p >= (const char *)qjs_ysite && (const char *)p < (const char *)(qjs_ysite + countof(qjs_ysite)));
+}
+#endif
+
 /* Compile `b` for another process and add it to the file. */
 static int im_make(JSImSave *K, JSFunctionBytecode *b, uint32_t pc, int framed, const uint16_t *types)
 {
@@ -1003,6 +1012,10 @@ static int im_make(JSImSave *K, JSFunctionBytecode *b, uint32_t pc, int framed, 
         if (!im_put_value(K, o->links[i].v, o->links[i].kind)) {
             why = "an address without a name";
             ok = 0;
+#if QJS_JIT_DEBUG
+            if (K->J->verify && o->links[i].kind == JLK_RAW && im_own_data((const void *)(uintptr_t)o->links[i].v))
+                abort();                /* the engine's own: im_lay does not know it */
+#endif
             K->nunnamed++;
             if (K->J->stats > 1)
                 fprintf(stderr, "jit: no name for address %llx kind %u\n", (unsigned long long)o->links[i].v, o->links[i].kind);
