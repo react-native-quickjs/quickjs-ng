@@ -174,6 +174,19 @@ int jj_cond_branch(const JIns *s)
     return jj_rw(s, &q) && q.tgt >= 0 && q.fall && s->op != ROP_finally_enter;
 }
 
+/* Where it may go besides the next instruction, and where when it throws, each -1 for nowhere. Can the next one follow? */
+int jj_flow(const JIns *s, int32_t *tgt, int32_t *handler)
+{
+    RW q;
+
+    *tgt = *handler = -1;
+    if (!jj_rw(s, &q))
+        return 1;
+    *tgt = q.tgt;
+    *handler = q.handler;
+    return q.fall;
+}
+
 int jj_supported(const JJLayout *lay, const uint8_t *code, uint32_t len)
 {
     JIns s;

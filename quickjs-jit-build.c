@@ -2186,10 +2186,10 @@ static uint32_t field_room(const JJShape *s, uint32_t cap)
 
     while (n < cap)
         if (++n > size)
-            size = size * 2 > n ? size * 2 : n;
-    if (size > 31)
+            size = size * 2 == JJ_PLAIN_ROOM_MAX + 1 ? JJ_PLAIN_ROOM_MAX : size * 2 > n ? size * 2 : n;     /* as resize_properties does */
+    if (size > JJ_PLAIN_ROOM_MAX)
         size = s->psize;
-    return size > 31 ? 0 : size;
+    return size > JJ_PLAIN_ROOM_MAX ? 0 : size;
 }
 
 /* An object or array. Two that name each other are allocated first and the closing field is stored afterwards. */
@@ -3375,6 +3375,13 @@ static void branch(JB *jb, uint32_t cond, uint32_t tgt)
         return;
     if (in->fn->flags & JFN_AOT)
         never_t = never_f = 0;
+    if (jb->g->in->count == 2 && in->parent == NULL && jb->g->in->osr_pc != JJ_NO_OSR && jb->g->in->osr_pc != 0 && in->fn->cnt != NULL &&
+        in->fn->cnt[pc] > JJ_ONCE) {
+        /* code entered at a loop of a function that ran once: what comes behind the loop runs once too, and is left to the interpreter. The next
+           loop has its own code. What is there may not even exist yet when this loop begins. */
+        never_t |= in->fn->cnt[tgt] <= 1;
+        never_f |= !never_t && in->fn->cnt[next] <= 1;
+    }
     c = jj_at(jb->g, cond);
     if (c->op == J_CONST_BOOL) {
         edge_to(jb, c->aux ? tgt : next, pc);

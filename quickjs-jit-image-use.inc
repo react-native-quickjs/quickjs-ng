@@ -149,6 +149,8 @@ static uint64_t im_hold(JSJitImage *M, JSValue v, int tag)
 
     if (JS_VALUE_GET_TAG(v) != tag || !jit_ref(M->ctx->rt, &M->job->co->refs, v))
         return IM_NONE;
+    if (tag == JS_TAG_OBJECT)
+        jit_self_name(M->ctx, JS_VALUE_GET_OBJ(v));
     memcpy(&r, &v, sizeof(r));
     return r;
 }
@@ -458,6 +460,15 @@ static JSFunctionBytecode *im_get_bc(JSJitImage *M, uint32_t e)
 
 /* ---- facts ---- */
 
+/* A function that was not called yet gets its instructions now. */
+static int im_whole_fn(JSContext *ctx, JSFunctionBytecode *b)
+{
+    if (!b->is_lazy || (regvm_materialize_callee(b) && !b->is_lazy))
+        return 1;
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    return 0;
+}
+
 static int im_holds(JSJitImage *M, const uint32_t *f)
 {
     JSContext *ctx = M->ctx;
@@ -484,10 +495,8 @@ static int im_holds(JSJitImage *M, const uint32_t *f)
         no = M->ent[f[1]].a;
         if (M->node[no].sig == 0 || M->node[no].sig > M->h->nsig)
             return 0;
-        if (b->is_lazy && (!regvm_materialize_callee(b) || b->is_lazy)) {
-            JS_FreeValue(ctx, JS_GetException(ctx));
+        if (!im_whole_fn(ctx, b))
             return 0;
-        }
         js_fnbc_gc_force_trace(rt, b);
         if (M->ok[no] == 0 && b->regvm_code != NULL) {
             t = &M->sig[M->node[no].sig - 1];
@@ -542,9 +551,9 @@ static int im_holds(JSJitImage *M, const uint32_t *f)
         return s >= 0 && job->in.shapes[s].sh == sh;
     }
     case IF_MAKES:
-        return (b = im_get_bc(M, f[1])) != NULL && (uint32_t)jit_makes(rt->jit, b, ctx) == f[2];
+        return (b = im_get_bc(M, f[1])) != NULL && im_whole_fn(ctx, b) && (uint32_t)jit_makes(rt->jit, b, ctx) == f[2];
     case IF_DIRECT:
-        return (b = im_get_bc(M, f[1])) != NULL && jit_direct(rt->jit, b, ctx) && b->arg_count + 1u == f[2];
+        return (b = im_get_bc(M, f[1])) != NULL && im_whole_fn(ctx, b) && jit_direct(rt->jit, b, ctx) && b->arg_count + 1u == f[2];
     case IF_TRANS:
         sh = im_get_shape(M, f[1]);
         a = im_atom(M, f[2]);
@@ -638,6 +647,8 @@ static int im_place(JSJitImage *M, JSContext *ctx, JSFunctionBytecode *b, uint32
     uint32_t n, i, k, f[4];
     int ok = 1;
 
+    if (J->max >= 0 && M->ninst >= (uint32_t)J->max)      /* QJS_JIT_MAX: to find the piece that does something wrong */
+        return 0;
     if (M->whole[no] == 0)
         M->whole[no] = im_hash(im_hash(1, code, e->code_len), M->rec + e->rec_at, e->rec_len) == e->sum ? 1 : 2;
     if (M->whole[no] == 2) {
@@ -840,6 +851,19 @@ static int im_try(JSContext *ctx, JSFunctionBytecode *b)
     return got != 0;
 }
 
+/* The function came to a loop at `pc`. When it has code of its own it is looked for again at once: what it needs may be there since the last one. */
+static void im_here(JSJitImage *M, const JSFunctionBytecode *b, uint32_t pc)
+{
+    uint32_t no = b->jit_no - 1, i;
+
+    if (b->jit_no == 0 || M->at[no] >= pc)
+        return;
+    M->at[no] = pc;
+    for (i = 0; i < M->node[no].npiece; i++)
+        if (M->piece[M->node[no].piece + i].pc == pc)
+            M->calls[no] = 0;
+}
+
 /* The function is about to be called. */
 static void js_jit_first(JSContext *ctx, JSFunctionBytecode *b)
 {
@@ -935,6 +959,7 @@ static void im_unmap(JSJit *J)
     free(M->raw);
     free(M->whole);
     free(M->calls);
+    free(M->at);
     free(M->used);
     free(M->val);
     free(M->seen);
@@ -999,13 +1024,14 @@ static int im_parts(JSJitImage *M)
     M->was = calloc(h.nnode + 1, 1);
     M->whole = calloc(h.npiece + 1, 1);
     M->calls = calloc(h.nnode + 1, sizeof(*M->calls));
+    M->at = calloc(h.nnode + 1, sizeof(*M->at));
     M->used = calloc(h.npiece + 1, 1);
     M->val = malloc(((size_t)h.nent + 1) * sizeof(*M->val));
     M->seen = calloc(h.nent + 1, sizeof(*M->seen));
     M->late = calloc(h.nent + 1, 1);
     M->job = calloc(1, sizeof(*M->job));
     M->rx_data = calloc(h.nrx + 1, sizeof(*M->rx_data));
-    if (!M->atom || !M->fn || !M->ok || !M->was || !M->whole || !M->calls || !M->used || !M->val || !M->seen || !M->late || !M->job || !M->rx_data)
+    if (!M->atom || !M->fn || !M->ok || !M->was || !M->whole || !M->calls || !M->at || !M->used || !M->val || !M->seen || !M->late || !M->job || !M->rx_data)
         return 0;
     return 1;
 }

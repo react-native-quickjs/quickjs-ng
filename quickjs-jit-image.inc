@@ -129,6 +129,7 @@ typedef struct JSJitImage {
     JSFunctionBytecode **fn;        /* by node; not counted */
     uint8_t *ok, *whole;            /* by node: its code was compared, 1 the same, 2 not; by piece: its sum was */
     uint16_t *calls;                /* by node, until its code is in place */
+    uint32_t *at;                   /* by node: the last loop im_here was told of */
     uint8_t *was;                   /* by node: a function was found for it */
     struct JSImLesson *les;         /* what the code took for granted and was not so; a table by hash, for the next build */
     const char *les_out;

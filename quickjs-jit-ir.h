@@ -34,6 +34,7 @@
 #define JJ_OPT_MAX_LEN      65000   /* bytes of register bytecode the optimizer accepts: an instruction number has 16 bits */
 #define JJ_BASE_MAX_LEN     65536
 #define JJ_INL_ALWAYS       40
+#define JJ_ONCE             16      /* a branch that ran more often than this repeats; see branch */
 #define JJ_INL_AROUND       0.1     /* what a call costs the code around it, each time that runs, against the call itself */
 #define JJ_INL_WITHIN       0.01    /* what the callee's instructions gain from what is known where it is called, each time one runs */
 #define JJ_INL_WHOLE        1e-4    /* the same for all the code around the call: the more of the run it is, the larger it may get */
@@ -1051,6 +1052,7 @@ int jj_supported(const JJLayout *lay, const uint8_t *code, uint32_t len);
 /* Can code that starts at the function's start do without the interpreter's frame, although some instructions want one? */
 int jj_bare(const JJLayout *lay, const uint8_t *code, uint32_t len);
 int jj_cond_branch(const JIns *s);
+int jj_flow(const JIns *s, int32_t *tgt, int32_t *handler);
 /* The registers the instruction at `pc` reads and writes when it runs without a frame (JH_LOOSE), in the order of its operands there. */
 int jj_step_regs(const JJLayout *lay, const uint8_t *code, uint32_t len, uint32_t pc, int *r, int *nr, int *w, int *nw);
 #define JJ_STEP_REGS 16
