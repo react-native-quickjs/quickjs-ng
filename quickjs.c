@@ -58869,7 +58869,7 @@ static const uint8_t *js_scan_comment(const uint8_t *q, const uint8_t *end, uint
 /* The names of up to 16 ASCII characters that were read last, by their text: most of a source are names it has used before. A name here has
    a reference. The table is made for the first source that is long enough and stays for the functions compiled at their first call. */
 #define JS_NAME_BITS 12
-#define JS_NAME_MIN_SOURCE 4096
+#define JS_NAME_MIN_SOURCE 65536 /* the table takes 96 KB */
 
 struct JSNameEntry {
     uint64_t text[2]; /* padded with zeros; 0 in an unused one */

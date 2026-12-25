@@ -3,7 +3,7 @@ import { assert } from "./assert.js";
 
 const evil = (0, eval);
 /* long enough for the table: see JS_NAME_MIN_SOURCE */
-const pad = "/*" + "-".repeat(5000) + "*/\n";
+const pad = "/*" + "-".repeat(70000) + "*/\n";
 const names = [];
 for (let len = 1; len <= 20; len++) {
     for (const c of ["a", "Z", "_", "$", "z", "A"])
