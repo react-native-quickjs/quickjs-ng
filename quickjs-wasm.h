@@ -1,0 +1,246 @@
+/*
+ * WebAssembly: what the reader of modules, the compiler and the run time share.
+ *
+ * Nothing here knows the engine: a reference is a 64-bit word. So the tool that compiles modules on a build machine links the reader and the
+ * compiler alone.
+ */
+#ifndef QUICKJS_WASM_H
+#define QUICKJS_WASM_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include "quickjs-jit.h"
+
+#if QJS_WASM
+
+/*
+ * With QJS_WASM_GUARD compiled code does not compare addresses with the size of the memory. All addresses 32 bits and an offset can name are taken
+ * for each memory, and those behind its size cannot be read or written: the processor's fault becomes the trap (jw_fault in quickjs-wasm-rt.inc).
+ * That takes JW_GUARD_SIZE of address space for each memory and a handler for SIGSEGV and SIGBUS. iOS gives apps too few addresses for it. On
+ * Android an app's crash reporter has a handler for these signals too: jw_guard makes ours the first one to be asked, and it passes on what is
+ * not ours.
+ */
+#ifndef QJS_WASM_GUARD
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX)
+#define QJS_WASM_GUARD 1
+#else
+#define QJS_WASM_GUARD 0
+#endif
+#endif
+#define JW_GUARD_SIZE   (((size_t)6 << 30) + 65536)     /* an address below 4 GB, an offset below 2 GB, and the access */
+#define JW_GUARD_FRONT  65536                           /* and in front of it: an address with a negative number added */
+
+/* ---- limits: those of the JavaScript interface's specification, but for the memory ---- */
+#define JW_MAX_MODULE       (1u << 30)
+#define JW_MAX_TYPES        1000000
+#define JW_MAX_FUNCS        1000000
+#define JW_MAX_IMPORTS      100000
+#define JW_MAX_EXPORTS      1000000
+#define JW_MAX_GLOBALS      1000000
+#define JW_MAX_SEGMENTS     100000
+#define JW_MAX_TABLES       100
+#define JW_MAX_TABLE        10000000
+#define JW_MAX_BODY         7654321
+#define JW_MAX_LOCALS       50000
+#define JW_MAX_PARAMS       1000
+#define JW_MAX_RESULTS      1000
+#define JW_PAGE             65536u
+#define JW_MAX_PAGES_DECL   65536u      /* what a module may ask for */
+#define JW_MAX_PAGES        32767u      /* what it gets: an ArrayBuffer has 31 bits for its length */
+#define JW_MAX_EXPR         32          /* values a constant expression may have waiting */
+
+/* ---- types ---- */
+enum { JWT_I32 = 0x7f, JWT_I64 = 0x7e, JWT_F32 = 0x7d, JWT_F64 = 0x7c, JWT_V128 = 0x7b, JWT_FUNCREF = 0x70, JWT_EXTERNREF = 0x6f, JWT_ANY = 0 };
+static inline int jw_is_ref(int t) { return t == JWT_FUNCREF || t == JWT_EXTERNREF; }
+/* in the registers of floating-point numbers */
+static inline int jw_is_fp(int t) { return t == JWT_F32 || t == JWT_F64 || t == JWT_V128; }
+
+enum { JWK_FUNC, JWK_TABLE, JWK_MEMORY, JWK_GLOBAL };       /* of imports and exports */
+
+typedef struct JWType {
+    uint32_t np, nr;
+    const uint8_t *v;               /* the parameters, then the results: bytes of the module, or of the module's own block */
+    uint8_t vec;                    /* one of them is a vector, which JavaScript cannot have */
+} JWType;
+
+typedef struct JWExpr { uint32_t off, end; } JWExpr;        /* a constant expression, in the bytes of the module */
+typedef struct JWName { uint32_t off, len; } JWName;
+typedef struct JWImport { JWName mod, name; uint8_t kind; uint32_t idx; } JWImport;     /* idx: among the things of its kind */
+typedef struct JWExport { JWName name; uint8_t kind; uint32_t idx; } JWExport;
+typedef struct JWLimits { uint32_t min, max; uint8_t has_max; } JWLimits;
+/* shared: imported or exported; changed: code writes to it, which is known once all functions have been checked */
+typedef struct JWTableT { uint8_t type, shared, changed; JWLimits lim; } JWTableT;
+/* shared: mutable, and imported or exported: its value is in a cell others can reach */
+typedef struct JWGlobalT { uint8_t type, mut, shared; JWExpr init; } JWGlobalT;
+typedef struct JWBody { uint32_t off, len; } JWBody;
+
+enum { JWS_ACTIVE, JWS_PASSIVE, JWS_DECLARED };
+enum { JWI_NULL, JWI_FUNC, JWI_GLOBAL };
+typedef struct JWItem { uint8_t kind; uint32_t idx; } JWItem;
+typedef struct JWElem { uint8_t mode, type; uint32_t table; JWExpr at; uint32_t n; JWItem *v; } JWElem;
+typedef struct JWData { uint8_t mode; JWExpr at; uint32_t off, len; } JWData;
+
+typedef struct JWModule {
+    uint32_t refs;
+    uint8_t *bytes;
+    uint32_t len;
+    JWType *types;          uint32_t ntypes;
+    uint32_t *ftype;        uint32_t nfuncs, nimpf;     /* the type of each function; the imported ones come first, as for all kinds */
+    JWBody *body;                                       /* nfuncs - nimpf */
+    uint8_t *declared;                                  /* per function: code may take a reference to it */
+    JWTableT *tables;       uint32_t ntables, nimpt;
+    JWLimits mem;           uint8_t has_mem, imp_mem;
+    JWGlobalT *globals;     uint32_t nglobals, nimpg;
+    JWImport *imports;      uint32_t nimports;
+    JWExport *exports;      uint32_t nexports;
+    JWElem *elems;          uint32_t nelems;
+    JWData *datas;          uint32_t ndatas;
+    uint8_t has_count;      uint32_t count;             /* the number of data segments, when the module says it in front of the code */
+    uint8_t has_start;      uint32_t start;
+    /* where the parts of an instance are, see JWInstance */
+    uint32_t off_sigs, off_globals, off_tabs, inst_size;
+    char err[160];
+    uint8_t seen;                                       /* all functions have been checked */
+    void *code;                                         /* the run time's: the code there is for its functions */
+} JWModule;
+
+/* ---- what code sees at run time ---- */
+
+/* Anything that can be called. */
+typedef struct JWFunc {
+    const void *code;
+    void *inst;                     /* for the context register: the instance, or for a function of JavaScript this struct itself */
+    uint32_t sig;                   /* the number its type has in this runtime */
+    uint32_t idx;                   /* its number in its module, and the marks */
+    void *link;                     /* its function object, not counted; of a copy: the original */
+} JWFunc;
+_Static_assert(sizeof(JWFunc) == 32, "code multiplies by it");
+#define JWF_HOST    0x80000000u     /* a function of JavaScript */
+#define JWF_COPY    0x40000000u     /* an imported function of another instance */
+#define JWF_IDX     0x3fffffffu
+
+typedef struct JWTabRef { uint64_t *v; uint64_t n; } JWTabRef;
+
+/* A table of functions that is neither imported nor exported has, behind its first `min` entries, one of these for each of them: called like a
+   JWFunc, but with the address of the code at hand. An entry without a function traps. */
+typedef struct JWPair { const void *code; JWFunc *f; } JWPair;
+#define JW_MAX_PAIRS    65536
+static inline uint32_t jw_off_pairs(uint32_t min) { return (8 * min + 15) & ~15u; }
+
+/* C functions code calls: helper(instance, ...). Those that can fail do not come back then. */
+#define JW_HELPERS(X) \
+    X(MEM_GROW) X(MEM_FILL) X(MEM_COPY) X(MEM_INIT) X(DATA_DROP) \
+    X(TAB_SET) X(TAB_GROW) X(TAB_FILL) X(TAB_COPY) X(TAB_INIT) X(ELEM_DROP) \
+    X(REF_FUNC) X(GLOBAL_SET)
+enum {
+#define X(n) JWH_##n,
+    JW_HELPERS(X)
+#undef X
+    JWH_COUNT
+};
+
+/* Behind it: JWFunc[nfuncs], uint32_t[ntypes], uint64_t[nglobals][2], JWTabRef[ntables]. Prepared code has all offsets in it: raise
+   JW_LAYOUT_VERSION with every change to this or to what is behind it, to the helpers, or to the way calls are made. */
+#define JW_LAYOUT_VERSION 9
+typedef struct JWInstance {
+    uint64_t mem_size;              /* bytes */
+    uint8_t *mem_base;
+    uint64_t mem_near;              /* an access that starts below this and ends at most JW_NEAR behind its start is inside. A memory never gets
+                                       smaller, so an old value is good too: who finds an address above it looks at mem_size. On arm64 compiled code has
+                                       it in JW_NEAR_REG */
+    uint64_t stack_limit;
+    int32_t poll, poll_loops;       /* turns left until the next look at what waits: one count for functions and one for loops, as each step of a
+                                       count waits for the one before it, and a small function in a loop would wait twice */
+    const void *stub_trap;          /* jumped to, with the kind in the first scratch register */
+    const void *stub_poll;          /* keeps every register but the scratch ones */
+    uint64_t *results;              /* where the results of a call go that come after the first one: 16 bytes for each */
+    const void *helper[JWH_COUNT];
+    struct JWOwner *own;            /* what only the run time needs */
+} JWInstance;
+#define JW_OFF_FUNCS ((uint32_t)((sizeof(JWInstance) + 15) & ~(size_t)15))
+#define JW_POLL_EVERY 10000
+#define JW_NEAR     4096
+#define JW_NEAR_REG 28              /* arm64. No function saves it or holds a value in it */
+static inline uint64_t jw_near_end(uint64_t size) { return size < JW_NEAR ? 0 : size - JW_NEAR + 1; }
+_Static_assert(offsetof(JWInstance, mem_near) == 16, "the assembler code in quickjs-wasm-rt.inc knows");
+#define JW_TICKS        1024        /* a loop without calls or other loops in it counts so many turns in a register, */
+#define JW_TICKS_COST   8           /* then takes this off the instance's poll counter; */
+#define JW_TICKS_NONE   4096        /* one that is known to be over after so many is not counted, as whatever is around it is */
+
+enum { JWTR_UNREACHABLE, JWTR_MEMORY, JWTR_DIV_ZERO, JWTR_DIV_OVER, JWTR_FLOAT, JWTR_TABLE, JWTR_CALL, JWTR_STACK, JWTR_TABLE_ACCESS, JWTR_REM_ZERO, JWTR_COUNT };
+
+/* ---- code compiled beforehand (jit/wasmc.c writes it) ---- */
+#define JW_UNIT_MAGIC 0x314d5341574a5351ull     /* "QSJWASM1" */
+enum { JW_ARCH_X64 = 1, JW_ARCH_ARM64 = 2, JW_ARCH_GUARD = 16 };
+#define JW_ARCH_CPU (JJ_X64 ? JW_ARCH_X64 : JW_ARCH_ARM64)
+#define JW_ARCH (JW_ARCH_CPU | (QJS_WASM_GUARD ? JW_ARCH_GUARD : 0))     /* what code is made for */
+typedef struct JWSaved {
+    uint8_t sum[32];                /* BLAKE2b-256 of the module's bytes */
+    uint64_t len, nfuncs, size;     /* of the module; without the imported ones; of the code */
+    const uint32_t *offs;           /* nfuncs: where each function starts */
+    const uint8_t *code;
+} JWSaved;
+typedef struct JWUnit {
+    uint64_t magic;
+    uint32_t version, arch;
+    uint64_t n;
+    const JWSaved *v;
+} JWUnit;
+
+/* ---- the reader (quickjs-wasm-parse.c) ---- */
+/* `bytes` from malloc become the module's in any case. NULL when there is no memory; else look at `err`, which is empty for a good module. */
+JWModule *jw_parse(uint8_t *bytes, uint32_t len);
+void jw_module_free(JWModule *m);           /* gives back one reference */
+void jw_blake2b(uint8_t out[32], const uint8_t *p, size_t n);
+static inline uint32_t jw_off_func(uint32_t i) { return JW_OFF_FUNCS + 32 * i; }
+static inline uint32_t jw_off_sig(const JWModule *m, uint32_t i) { return m->off_sigs + 4 * i; }
+static inline uint32_t jw_off_global(const JWModule *m, uint32_t i) { return m->off_globals + 16 * i; }
+static inline uint32_t jw_off_tab(const JWModule *m, uint32_t i) { return m->off_tabs + 16 * i; }
+
+/* Walks over bytes; the first error stays, and after it everything reads as 0. */
+typedef struct JWRd {
+    const uint8_t *start, *p, *end;
+    const char *err;
+    uint32_t at;                    /* where the error is */
+} JWRd;
+void jw_fail(JWRd *r, const char *err);
+uint32_t jw_u8(JWRd *r);
+uint32_t jw_u32(JWRd *r);
+int32_t jw_s32(JWRd *r);
+int64_t jw_s33(JWRd *r);
+int64_t jw_s64(JWRd *r);
+const uint8_t *jw_take(JWRd *r, uint32_t n);
+int jw_valtype(JWRd *r);
+
+/* Opcodes of constant expressions; the builder has the others. */
+enum { JWO_END = 0x0b, JWO_GLOBAL_GET = 0x23, JWO_I32_CONST = 0x41, JWO_I64_CONST = 0x42, JWO_F32_CONST = 0x43, JWO_F64_CONST = 0x44, JWO_SIMD = 0xfd, JWO_V128_CONST = 12,
+       JWO_I32_ADD = 0x6a, JWO_I32_SUB = 0x6b, JWO_I32_MUL = 0x6c, JWO_I64_ADD = 0x7c, JWO_I64_SUB = 0x7d, JWO_I64_MUL = 0x7e,
+       JWO_REF_NULL = 0xd0, JWO_REF_FUNC = 0xd2 };
+
+/* What the operations behind the prefix 0xfd take and give, by their numbers from 0 to JV_LAST: 'u' a vector, 'b' two, 't' three; 's' a vector and
+   an int for a shift; 'i' a vector, and the result is an int; '.' there is none, or it is one with an immediate operand. */
+extern const char jw_vsig[];
+
+/* ---- the validator (quickjs-wasm-code.c, -build.c) ---- */
+typedef struct JWComp JWComp;
+JWComp *jw_comp_new(const JWModule *m);     /* for use by one thread */
+void jw_comp_guard(JWComp *c, int on);      /* make code for engines with QJS_WASM_GUARD only, or code for all; at first as this build has it */
+void jw_comp_free(JWComp *c);
+/* Check the body of function `i`, without the imported ones. 0: `err` says what is wrong. */
+int jw_validate(JWComp *c, uint32_t i, char *err, size_t nerr);
+
+/* ---- the compiler (with quickjs-wasm-opt.c); not there in an engine that makes no code ---- */
+extern const char jw_build_id[];            /* another one whenever the compiler may make other code */
+typedef struct JWCall { uint32_t at, func; } JWCall;        /* a call or jump inside the module: where its target goes, and the function */
+typedef struct JWCode { const uint8_t *code; uint32_t len; const JWCall *calls; uint32_t ncalls; } JWCode;
+/* Compile it. `direct`: calls inside the module are made straight to the function, and `calls` names them; else through its JWFunc. The result
+   is valid until the next call. */
+int jw_compile(JWComp *c, uint32_t i, int direct, JWCode *out, char *err, size_t nerr);
+/* Compile all functions of the module into one block from malloc, each at offs[i]. */
+uint8_t *jw_compile_all(JWComp *c, uint32_t *offs, uint32_t *size, char *err, size_t nerr);
+
+#endif /* QJS_WASM */
+#endif /* QUICKJS_WASM_H */

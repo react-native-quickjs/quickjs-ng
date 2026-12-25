@@ -1,0 +1,967 @@
+/*
+ * WebAssembly: the reader of modules.
+ *
+ * It takes a module apart into tables and checks everything but the function bodies, which are the builder's. The bytes come from anywhere:
+ * each count is compared with a limit and with the bytes that are left before memory is taken for it, and each index with its table.
+ */
+#include "quickjs-wasm.h"
+
+#if QJS_WASM
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- bytes and numbers ---- */
+
+void jw_fail(JWRd *r, const char *err)
+{
+    if (r->err == NULL) {
+        r->err = err;
+        r->at = (uint32_t)(r->p - r->start);
+    }
+    r->p = r->end;
+}
+
+uint32_t jw_u8(JWRd *r)
+{
+    if (r->p >= r->end) {
+        jw_fail(r, "unexpected end");
+        return 0;
+    }
+    return *r->p++;
+}
+
+const uint8_t *jw_take(JWRd *r, uint32_t n)
+{
+    const uint8_t *p = r->p;
+
+    if ((size_t)(r->end - r->p) < n) {
+        jw_fail(r, "unexpected end");
+        return NULL;
+    }
+    r->p += n;
+    return p;
+}
+
+uint32_t jw_u32(JWRd *r)
+{
+    uint32_t v = 0, b;
+    int s;
+
+    for (s = 0; s < 35; s += 7) {
+        b = jw_u8(r);
+        if (r->err != NULL)
+            return 0;
+        if (s == 28 && (b & 0xf0) != 0) {
+            jw_fail(r, b & 0x80 ? "integer representation too long" : "integer too large");
+            return 0;
+        }
+        v |= (b & 0x7f) << s;
+        if (!(b & 0x80))
+            break;
+    }
+    return v;
+}
+
+/* A signed number of `bits` bits. */
+static int64_t signed_leb(JWRd *r, int bits)
+{
+    uint64_t v = 0;
+    uint32_t b;
+    int s;
+
+    for (s = 0;; s += 7) {
+        b = jw_u8(r);
+        if (r->err != NULL)
+            return 0;
+        v |= (uint64_t)(b & 0x7f) << s;
+        if (s + 7 >= bits) {
+            /* the last byte there may be: the bits that do not fit repeat the sign */
+            int have = bits - s;
+            uint32_t top = (b & 0x7f) >> (have - 1);
+
+            if (b & 0x80) {
+                jw_fail(r, "integer representation too long");
+                return 0;
+            }
+            if (top != 0 && top != 0x7fu >> (have - 1)) {
+                jw_fail(r, "integer too large");
+                return 0;
+            }
+            if (s + 7 < 64 && (b & 0x40))
+                v |= ~(uint64_t)0 << (s + 7);
+            return (int64_t)v;
+        }
+        if (!(b & 0x80)) {
+            if (b & 0x40)
+                v |= ~(uint64_t)0 << (s + 7);
+            return (int64_t)v;
+        }
+    }
+}
+
+int32_t jw_s32(JWRd *r) { return (int32_t)signed_leb(r, 32); }
+int64_t jw_s33(JWRd *r) { return signed_leb(r, 33); }
+int64_t jw_s64(JWRd *r) { return signed_leb(r, 64); }
+
+static int known_type(uint32_t t)
+{
+    return t == JWT_I32 || t == JWT_I64 || t == JWT_F32 || t == JWT_F64 || t == JWT_FUNCREF || t == JWT_EXTERNREF || (QJS_WASM_SIMD && t == JWT_V128);
+}
+
+int jw_valtype(JWRd *r)
+{
+    uint32_t t = jw_u8(r);
+
+    if (r->err == NULL && !known_type(t)) {
+        r->p--;
+        jw_fail(r, t == JWT_V128 ? "SIMD is not supported" : "malformed value type");
+        return JWT_I32;
+    }
+    return (int)t;
+}
+
+static int reftype(JWRd *r)
+{
+    uint32_t t = jw_u8(r);
+
+    if (r->err == NULL && !jw_is_ref((int)t)) {
+        r->p--;
+        jw_fail(r, "malformed reference type");
+    }
+    return jw_is_ref((int)t) ? (int)t : JWT_FUNCREF;
+}
+
+/* A number of things, each of at least one byte. */
+static uint32_t count(JWRd *r, uint32_t max)
+{
+    uint32_t n = jw_u32(r);
+
+    if (r->err != NULL)
+        return 0;
+    if (n > max) {
+        jw_fail(r, "too many entries");
+        return 0;
+    }
+    if (n > (size_t)(r->end - r->p)) {
+        jw_fail(r, "unexpected end");
+        return 0;
+    }
+    return n;
+}
+
+static int utf8(const uint8_t *p, const uint8_t *end)
+{
+    while (p < end) {
+        uint32_t c = *p++, min;
+        int k;
+
+        if (c < 0x80)
+            continue;
+        if (c >= 0xc2 && c < 0xe0) {
+            k = 1, c &= 0x1f, min = 0x80;
+        } else if (c >= 0xe0 && c < 0xf0) {
+            k = 2, c &= 0x0f, min = 0x800;
+        } else if (c >= 0xf0 && c < 0xf5) {
+            k = 3, c &= 0x07, min = 0x10000;
+        } else {
+            return 0;
+        }
+        for (; k > 0; k--) {
+            if (p >= end || (*p & 0xc0) != 0x80)
+                return 0;
+            c = c << 6 | (*p++ & 0x3f);
+        }
+        if (c < min || c > 0x10ffff || (c >= 0xd800 && c < 0xe000))
+            return 0;
+    }
+    return 1;
+}
+
+static JWName name(JWRd *r)
+{
+    JWName n = { 0, 0 };
+    uint32_t len = jw_u32(r);
+    const uint8_t *p = jw_take(r, len);
+
+    if (p == NULL || r->err != NULL)
+        return n;
+    if (!utf8(p, p + len)) {
+        r->p = p;
+        jw_fail(r, "malformed UTF-8 encoding");
+        return n;
+    }
+    n.off = (uint32_t)(p - r->start);
+    n.len = len;
+    return n;
+}
+
+/* `n` zeroed things; an error when there is no memory. */
+static void *room(JWRd *r, uint32_t n, size_t size)
+{
+    void *p = calloc((size_t)n + 1, size);
+
+    if (p == NULL)
+        jw_fail(r, "out of memory");
+    return p;
+}
+
+/* Make room for `more` things behind the `n` there are, and clear it. */
+static int extend(JWRd *r, void *pv, uint32_t n, uint32_t more, size_t size)
+{
+    void *old, *p;
+
+    memcpy(&old, pv, sizeof(old));
+    p = realloc(old, ((size_t)n + more + 1) * size);
+    if (p == NULL) {
+        jw_fail(r, "out of memory");
+        return 0;
+    }
+    memset((uint8_t *)p + (size_t)n * size, 0, ((size_t)more + 1) * size);
+    memcpy(pv, &p, sizeof(p));
+    return 1;
+}
+
+/* ---- constant expressions ---- */
+
+/* Check one that gives a value of type `type`. It may read the first `nglobals` globals, as far as they never change. */
+static JWExpr expr(JWModule *m, JWRd *r, int type, uint32_t nglobals)
+{
+    JWExpr e = { 0, 0 };
+    uint8_t st[JW_MAX_EXPR];
+    int n = 0;
+
+    e.off = (uint32_t)(r->p - r->start);
+    while (r->err == NULL) {
+        uint32_t op = jw_u8(r), i;
+        int t = 0;
+
+        if (r->err != NULL)
+            break;
+        switch (op) {
+        case JWO_END:
+            if (n != 1 || st[0] != type) {
+                jw_fail(r, "type mismatch in a constant expression");
+                return e;
+            }
+            e.end = (uint32_t)(r->p - r->start);
+            return e;
+        case JWO_I32_CONST: jw_s32(r); t = JWT_I32; break;
+        case JWO_I64_CONST: jw_s64(r); t = JWT_I64; break;
+        case JWO_F32_CONST: jw_take(r, 4); t = JWT_F32; break;
+        case JWO_F64_CONST: jw_take(r, 8); t = JWT_F64; break;
+#if QJS_WASM_SIMD
+        case JWO_SIMD:
+            if (jw_u32(r) != JWO_V128_CONST)
+                jw_fail(r, "constant expression required");
+            jw_take(r, 16);
+            t = JWT_V128;
+            break;
+#endif
+        case JWO_GLOBAL_GET:
+            i = jw_u32(r);
+            if (r->err != NULL)
+                return e;
+            if (i >= nglobals) {
+                jw_fail(r, "unknown global");
+                return e;
+            }
+            if (m->globals[i].mut) {
+                jw_fail(r, "constant expression required");
+                return e;
+            }
+            t = m->globals[i].type;
+            break;
+        case JWO_REF_NULL: t = reftype(r); break;
+        case JWO_REF_FUNC:
+            i = jw_u32(r);
+            if (r->err != NULL)
+                return e;
+            if (i >= m->nfuncs) {
+                jw_fail(r, "unknown function");
+                return e;
+            }
+            m->declared[i] = 1;
+            t = JWT_FUNCREF;
+            break;
+        case JWO_I32_ADD: case JWO_I32_SUB: case JWO_I32_MUL: case JWO_I64_ADD: case JWO_I64_SUB: case JWO_I64_MUL:
+            t = op >= JWO_I64_ADD ? JWT_I64 : JWT_I32;
+            if (n < 2 || st[n - 1] != t || st[n - 2] != t) {
+                jw_fail(r, "type mismatch in a constant expression");
+                return e;
+            }
+            n -= 2;
+            break;
+        default:
+            r->p--;
+            jw_fail(r, "constant expression required");
+            return e;
+        }
+        if (n == JW_MAX_EXPR) {
+            jw_fail(r, "constant expression is too deep");
+            return e;
+        }
+        st[n++] = (uint8_t)t;
+    }
+    return e;
+}
+
+/* ---- sections ---- */
+
+static JWLimits limits(JWRd *r, uint32_t cap, const char *too_large)
+{
+    JWLimits l = { 0, 0, 0 };
+    uint32_t f = jw_u8(r);
+
+    if (r->err == NULL && f > 1) {
+        r->p--;
+        jw_fail(r, f <= 3 ? "shared memory is not supported" : f <= 7 ? "64-bit memory is not supported" : "malformed limits flags");
+        return l;
+    }
+    l.min = jw_u32(r);
+    l.has_max = (uint8_t)f;
+    l.max = f ? jw_u32(r) : 0;
+    if (r->err != NULL)
+        return l;
+    if (cap != 0 && (l.min > cap || (f && l.max > cap)))
+        jw_fail(r, too_large);
+    else if (f && l.max < l.min)
+        jw_fail(r, "size minimum must not be greater than maximum");
+    return l;
+}
+
+static void one_table(JWModule *m, JWRd *r)
+{
+    JWTableT t;
+
+    t.type = (uint8_t)reftype(r);
+    t.lim = limits(r, 0, NULL);
+    if (r->err == NULL && t.lim.min > JW_MAX_TABLE) {
+        jw_fail(r, "table is too large");
+        return;
+    }
+    if (m->ntables >= JW_MAX_TABLES)
+        jw_fail(r, "too many tables");
+    else if (r->err == NULL)
+        m->tables[m->ntables++] = t;
+}
+
+static void one_memory(JWModule *m, JWRd *r)
+{
+    JWLimits l = limits(r, JW_MAX_PAGES_DECL, "memory size must be at most 65536 pages (4GiB)");
+
+    if (r->err != NULL)
+        return;
+    if (m->has_mem) {
+        jw_fail(r, "multiple memories");
+        return;
+    }
+    m->has_mem = 1;
+    m->mem = l;
+}
+
+static void one_global_type(JWRd *r, JWGlobalT *g)
+{
+    uint32_t mut;
+
+    memset(g, 0, sizeof(*g));
+    g->type = (uint8_t)jw_valtype(r);
+    mut = jw_u8(r);
+    if (r->err == NULL && mut > 1) {
+        r->p--;
+        jw_fail(r, "malformed mutability");
+    }
+    g->mut = (uint8_t)(mut == 1);
+}
+
+static void sec_types(JWModule *m, JWRd *r)
+{
+    uint32_t n = count(r, JW_MAX_TYPES), i, k;
+
+    m->types = room(r, n, sizeof(JWType));
+    for (i = 0; i < n && r->err == NULL; i++) {
+        JWType *t = &m->types[i];
+        const uint8_t *p, *q;
+        uint32_t form = jw_u8(r);
+        uint8_t *both;
+
+        if (r->err == NULL && form != 0x60) {
+            r->p--;
+            jw_fail(r, "malformed function type");
+            return;
+        }
+        t->np = count(r, JW_MAX_PARAMS);
+        p = r->p;
+        for (k = 0; k < t->np; k++)
+            t->vec |= jw_valtype(r) == JWT_V128;
+        t->nr = count(r, JW_MAX_RESULTS);
+        q = r->p;
+        for (k = 0; k < t->nr; k++)
+            t->vec |= jw_valtype(r) == JWT_V128;
+        if (r->err != NULL)
+            return;
+        /* the count of the results stands between the two lists */
+        both = malloc(t->np + t->nr + 1);
+        if (both == NULL) {
+            jw_fail(r, "out of memory");
+            return;
+        }
+        memcpy(both, p, t->np);
+        memcpy(both + t->np, q, t->nr);
+        t->v = both;
+        m->ntypes = i + 1;
+    }
+}
+
+static void sec_imports(JWModule *m, JWRd *r)
+{
+    uint32_t n = count(r, JW_MAX_IMPORTS), i;
+
+    m->imports = room(r, n, sizeof(JWImport));
+    /* as if all were of each kind: what follows is added behind them */
+    if (r->err != NULL || !extend(r, &m->ftype, 0, n, sizeof(uint32_t)) || !extend(r, &m->globals, 0, n, sizeof(JWGlobalT)))
+        return;
+    for (i = 0; i < n && r->err == NULL; i++) {
+        JWImport *im = &m->imports[i];
+        uint32_t t;
+
+        im->mod = name(r);
+        im->name = name(r);
+        im->kind = (uint8_t)jw_u8(r);
+        if (r->err != NULL)
+            return;
+        switch (im->kind) {
+        case JWK_FUNC:
+            t = jw_u32(r);
+            if (r->err != NULL)
+                return;
+            if (t >= m->ntypes) {
+                jw_fail(r, "unknown type");
+                return;
+            }
+            im->idx = m->nfuncs;
+            m->ftype[m->nfuncs++] = t;
+            break;
+        case JWK_TABLE:
+            im->idx = m->ntables;
+            one_table(m, r);
+            break;
+        case JWK_MEMORY:
+            one_memory(m, r);
+            m->imp_mem = 1;
+            break;
+        case JWK_GLOBAL:
+            im->idx = m->nglobals;
+            one_global_type(r, &m->globals[m->nglobals]);
+            m->globals[m->nglobals].shared = m->globals[m->nglobals].mut;
+            m->nglobals++;
+            break;
+        default:
+            jw_fail(r, "malformed import kind");
+            return;
+        }
+        m->nimports = i + 1;
+    }
+    m->nimpf = m->nfuncs;
+    m->nimpt = m->ntables;
+    m->nimpg = m->nglobals;
+}
+
+static void sec_funcs(JWModule *m, JWRd *r)
+{
+    uint32_t n = count(r, JW_MAX_FUNCS), i;
+
+    if (r->err != NULL || !extend(r, &m->ftype, m->nfuncs, n, sizeof(uint32_t)))
+        return;
+    m->body = room(r, n, sizeof(JWBody));
+    for (i = 0; i < n && r->err == NULL; i++) {
+        uint32_t t = jw_u32(r);
+
+        if (r->err == NULL && t >= m->ntypes)
+            jw_fail(r, "unknown type");
+        else if (r->err == NULL)
+            m->ftype[m->nfuncs++] = t;
+    }
+}
+
+static void sec_tables(JWModule *m, JWRd *r)
+{
+    uint32_t n = count(r, JW_MAX_TABLES);
+
+    while (n-- > 0 && r->err == NULL)
+        one_table(m, r);
+}
+
+static void sec_memory(JWModule *m, JWRd *r)
+{
+    uint32_t n = count(r, JW_MAX_IMPORTS);
+
+    while (n-- > 0 && r->err == NULL)
+        one_memory(m, r);
+}
+
+static void sec_globals(JWModule *m, JWRd *r)
+{
+    uint32_t n = count(r, JW_MAX_GLOBALS), i;
+
+    if (r->err != NULL || !extend(r, &m->globals, m->nglobals, n, sizeof(JWGlobalT)))
+        return;
+    for (i = 0; i < n && r->err == NULL; i++) {
+        JWGlobalT g;
+
+        one_global_type(r, &g);
+        if (r->err != NULL)
+            return;
+        g.init = expr(m, r, g.type, m->nglobals);
+        if (r->err == NULL)
+            m->globals[m->nglobals++] = g;
+    }
+}
+
+typedef struct Named { const uint8_t *p; uint32_t len, i; } Named;
+static int by_name(const void *a, const void *b)
+{
+    const Named *x = a, *y = b;
+    uint32_t n = x->len < y->len ? x->len : y->len;
+    int c = n == 0 ? 0 : memcmp(x->p, y->p, n);
+
+    return c != 0 ? c : x->len < y->len ? -1 : x->len > y->len;
+}
+
+static void sec_exports(JWModule *m, JWRd *r)
+{
+    uint32_t n = count(r, JW_MAX_EXPORTS), i;
+    Named *v;
+
+    m->exports = room(r, n, sizeof(JWExport));
+    for (i = 0; i < n && r->err == NULL; i++) {
+        JWExport *e = &m->exports[i];
+        uint32_t has;
+
+        e->name = name(r);
+        e->kind = (uint8_t)jw_u8(r);
+        e->idx = jw_u32(r);
+        if (r->err != NULL)
+            return;
+        switch (e->kind) {
+        case JWK_FUNC: has = m->nfuncs; break;
+        case JWK_TABLE: has = m->ntables; break;
+        case JWK_MEMORY: has = m->has_mem; break;
+        case JWK_GLOBAL: has = m->nglobals; break;
+        default: jw_fail(r, "malformed export kind"); return;
+        }
+        if (e->idx >= has) {
+            jw_fail(r, e->kind == JWK_FUNC ? "unknown function" : e->kind == JWK_TABLE ? "unknown table" :
+                       e->kind == JWK_MEMORY ? "unknown memory" : "unknown global");
+            return;
+        }
+        if (e->kind == JWK_FUNC)
+            m->declared[e->idx] = 1;
+        if (e->kind == JWK_TABLE)
+            m->tables[e->idx].shared = 1;
+        if (e->kind == JWK_GLOBAL && m->globals[e->idx].mut)
+            m->globals[e->idx].shared = 1;
+        m->nexports = i + 1;
+    }
+    if (r->err != NULL || n < 2)
+        return;
+    /* no two may have one name */
+    v = malloc(n * sizeof(*v));
+    if (v == NULL) {
+        jw_fail(r, "out of memory");
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        v[i].p = r->start + m->exports[i].name.off;
+        v[i].len = m->exports[i].name.len;
+        v[i].i = i;
+    }
+    qsort(v, n, sizeof(*v), by_name);
+    for (i = 1; i < n; i++)
+        if (by_name(&v[i - 1], &v[i]) == 0) {
+            jw_fail(r, "duplicate export name");
+            break;
+        }
+    free(v);
+}
+
+static void sec_start(JWModule *m, JWRd *r)
+{
+    uint32_t f = jw_u32(r);
+    const JWType *t;
+
+    if (r->err != NULL)
+        return;
+    if (f >= m->nfuncs) {
+        jw_fail(r, "unknown function");
+        return;
+    }
+    t = &m->types[m->ftype[f]];
+    if (t->np != 0 || t->nr != 0) {
+        jw_fail(r, "start function must take and give nothing");
+        return;
+    }
+    m->has_start = 1;
+    m->start = f;
+}
+
+static void sec_elems(JWModule *m, JWRd *r)
+{
+    uint32_t n = count(r, JW_MAX_SEGMENTS), i, k;
+
+    m->elems = room(r, n, sizeof(JWElem));
+    for (i = 0; i < n && r->err == NULL; i++) {
+        JWElem *e = &m->elems[i];
+        uint32_t f = jw_u32(r);
+
+        if (r->err == NULL && f > 7) {
+            jw_fail(r, "malformed element segment");
+            return;
+        }
+        m->nelems = i + 1;
+        e->type = JWT_FUNCREF;
+        e->mode = (uint8_t)(!(f & 1) ? JWS_ACTIVE : f & 2 ? JWS_DECLARED : JWS_PASSIVE);
+        if (e->mode == JWS_ACTIVE) {
+            if (f & 2)
+                e->table = jw_u32(r);
+            if (r->err == NULL && e->table >= m->ntables) {
+                jw_fail(r, "unknown table");
+                return;
+            }
+            e->at = expr(m, r, JWT_I32, m->nglobals);
+        }
+        if (f & 3) {
+            if (f & 4) {
+                e->type = (uint8_t)reftype(r);
+            } else if (jw_u8(r) != 0 && r->err == NULL) {
+                r->p--;
+                jw_fail(r, "malformed element kind");
+            }
+        }
+        if (r->err != NULL)
+            return;
+        if (e->mode == JWS_ACTIVE && m->tables[e->table].type != e->type) {
+            jw_fail(r, "type mismatch between a table and its elements");
+            return;
+        }
+        k = count(r, JW_MAX_TABLE);
+        if (r->err != NULL || (e->v = room(r, k, sizeof(JWItem))) == NULL)
+            return;
+        e->n = k;
+        for (k = 0; k < e->n && r->err == NULL; k++) {
+            JWItem *it = &e->v[k];
+
+            if (f & 4) {
+                /* the value of a reference type is made by one instruction */
+                JWExpr x = expr(m, r, e->type, m->nglobals);
+                JWRd q = *r;
+
+                if (r->err != NULL)
+                    return;
+                q.p = r->start + x.off;
+                switch (jw_u8(&q)) {
+                case JWO_REF_NULL: it->kind = JWI_NULL; break;
+                case JWO_REF_FUNC: it->kind = JWI_FUNC; it->idx = jw_u32(&q); break;
+                default: it->kind = JWI_GLOBAL; it->idx = jw_u32(&q); break;
+                }
+            } else {
+                it->kind = JWI_FUNC;
+                it->idx = jw_u32(r);
+                if (r->err != NULL)
+                    return;
+                if (it->idx >= m->nfuncs) {
+                    jw_fail(r, "unknown function");
+                    return;
+                }
+                m->declared[it->idx] = 1;
+            }
+        }
+    }
+}
+
+static void sec_code(JWModule *m, JWRd *r)
+{
+    uint32_t n = count(r, JW_MAX_FUNCS), i;
+
+    if (r->err == NULL && n != m->nfuncs - m->nimpf) {
+        jw_fail(r, "function and code section have inconsistent lengths");
+        return;
+    }
+    for (i = 0; i < n && r->err == NULL; i++) {
+        uint32_t len = jw_u32(r);
+        const uint8_t *p;
+
+        if (r->err == NULL && len > JW_MAX_BODY) {
+            jw_fail(r, "function body is too large");
+            return;
+        }
+        p = jw_take(r, len);
+        if (p == NULL || r->err != NULL)
+            return;
+        m->body[i].off = (uint32_t)(p - r->start);
+        m->body[i].len = len;
+    }
+}
+
+static void sec_data(JWModule *m, JWRd *r)
+{
+    uint32_t n = count(r, JW_MAX_SEGMENTS), i;
+
+    m->datas = room(r, n, sizeof(JWData));
+    for (i = 0; i < n && r->err == NULL; i++) {
+        JWData *d = &m->datas[i];
+        uint32_t f = jw_u32(r);
+        const uint8_t *p;
+
+        if (r->err == NULL && f > 2) {
+            jw_fail(r, "malformed data segment");
+            return;
+        }
+        d->mode = f == 1 ? JWS_PASSIVE : JWS_ACTIVE;
+        if (f != 1) {
+            uint32_t mem = f == 2 ? jw_u32(r) : 0;
+
+            if (r->err == NULL && mem >= m->has_mem) {
+                jw_fail(r, "unknown memory");
+                return;
+            }
+            d->at = expr(m, r, JWT_I32, m->nglobals);
+        }
+        d->len = jw_u32(r);
+        p = jw_take(r, d->len);
+        if (p == NULL || r->err != NULL)
+            return;
+        d->off = (uint32_t)(p - r->start);
+        m->ndatas = i + 1;
+    }
+}
+
+/* ---- the module ---- */
+
+static void sections(JWModule *m, JWRd *r)
+{
+    /* the order of the known ones: the number of data segments stands in front of the code */
+    static const uint8_t rank[13] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 10 };
+    static const uint8_t head[8] = { 0, 'a', 's', 'm', 1, 0, 0, 0 };
+    uint32_t last = 0;
+    int code = 0;
+    const uint8_t *p;
+
+    p = jw_take(r, 4);
+    if (p == NULL || memcmp(p, head, 4) != 0) {
+        r->p = r->start;
+        r->err = NULL;
+        jw_fail(r, "magic header not detected");
+        return;
+    }
+    p = jw_take(r, 4);
+    if (p == NULL || memcmp(p, head + 4, 4) != 0) {
+        r->p = r->start + 4;
+        r->err = NULL;
+        jw_fail(r, "unknown binary version");
+        return;
+    }
+    while (r->p < r->end) {
+        uint32_t id = jw_u8(r), len;
+        JWRd s;
+
+        if (id > 12) {
+            r->p--;
+            jw_fail(r, id == 13 ? "exceptions are not supported" : "malformed section id");
+            return;
+        }
+        len = jw_u32(r);
+        p = jw_take(r, len);
+        if (p == NULL || r->err != NULL)
+            return;
+        s = *r;
+        s.p = p;
+        s.end = p + len;
+        if (id != 0) {
+            if (rank[id] <= last) {
+                s.err = NULL;
+                jw_fail(&s, "unexpected section");
+                *r = s;
+                return;
+            }
+            last = rank[id];
+        }
+        /* functions, and what is said about them, are all known from here on */
+        if (id != 0 && rank[id] > 3 && m->declared == NULL)
+            m->declared = room(&s, m->nfuncs, 1);
+        if (s.err == NULL)
+            switch (id) {
+            case 0: name(&s); s.p = s.end; break;
+            case 1: sec_types(m, &s); break;
+            case 2: sec_imports(m, &s); break;
+            case 3: sec_funcs(m, &s); break;
+            case 4: sec_tables(m, &s); break;
+            case 5: sec_memory(m, &s); break;
+            case 6: sec_globals(m, &s); break;
+            case 7: sec_exports(m, &s); break;
+            case 8: sec_start(m, &s); break;
+            case 9: sec_elems(m, &s); break;
+            case 10: sec_code(m, &s); code = 1; break;
+            case 11: sec_data(m, &s); break;
+            case 12: m->has_count = 1; m->count = jw_u32(&s); break;
+            }
+        if (s.err == NULL && s.p != s.end)
+            jw_fail(&s, "section size mismatch");
+        if (s.err != NULL) {
+            r->err = s.err;
+            r->at = s.at;
+            r->p = r->end;
+            return;
+        }
+    }
+    if (!code && m->nfuncs != m->nimpf) {
+        jw_fail(r, "function and code section have inconsistent lengths");
+        return;
+    }
+    if (m->has_count && m->count != m->ndatas) {
+        jw_fail(r, "data count and data section have inconsistent lengths");
+        return;
+    }
+    if (m->declared == NULL)
+        m->declared = room(r, m->nfuncs, 1);
+}
+
+static int layout(JWModule *m)
+{
+    uint64_t at = JW_OFF_FUNCS + 32 * (uint64_t)m->nfuncs;
+
+    m->off_sigs = (uint32_t)at;
+    at = (at + 4 * (uint64_t)m->ntypes + 15) & ~(uint64_t)15;
+    m->off_globals = (uint32_t)at;
+    at = (at + 16 * (uint64_t)m->nglobals + 15) & ~(uint64_t)15;
+    m->off_tabs = (uint32_t)at;
+    at += 16 * (uint64_t)m->ntables;
+    m->inst_size = (uint32_t)at;
+    return at < INT32_MAX;          /* the limits above keep it far below */
+}
+
+JWModule *jw_parse(uint8_t *bytes, uint32_t len)
+{
+    JWModule *m = calloc(1, sizeof(*m));
+    JWRd r;
+
+    if (m == NULL) {
+        free(bytes);
+        return NULL;
+    }
+    m->refs = 1;
+    m->bytes = bytes;
+    m->len = len;
+    memset(&r, 0, sizeof(r));
+    r.start = r.p = bytes;
+    r.end = bytes + len;
+    m->tables = calloc(JW_MAX_TABLES + 1, sizeof(JWTableT));
+    if (m->tables == NULL)
+        jw_fail(&r, "out of memory");
+    else if (len > JW_MAX_MODULE)
+        jw_fail(&r, "module is too large");
+    else
+        sections(m, &r);
+    if (r.err == NULL && !layout(m))
+        jw_fail(&r, "module is too large");
+    if (r.err != NULL)
+        snprintf(m->err, sizeof(m->err), "%s at byte %u", r.err, r.at);
+    return m;
+}
+
+void jw_module_free(JWModule *m)
+{
+    uint32_t i;
+
+    if (m == NULL || --m->refs != 0)
+        return;
+    for (i = 0; i < m->ntypes; i++)
+        free((void *)(uintptr_t)m->types[i].v);
+    for (i = 0; i < m->nelems; i++)
+        free(m->elems[i].v);
+    free(m->types);
+    free(m->ftype);
+    free(m->body);
+    free(m->declared);
+    free(m->tables);
+    free(m->globals);
+    free(m->imports);
+    free(m->exports);
+    free(m->elems);
+    free(m->datas);
+    free(m->bytes);
+    free(m);
+}
+
+/* ---- BLAKE2b (RFC 7693), without a key ---- */
+
+static const uint64_t b2_iv[8] = {
+    0x6a09e667f3bcc908ull, 0xbb67ae8584caa73bull, 0x3c6ef372fe94f82bull, 0xa54ff53a5f1d36f1ull,
+    0x510e527fade682d1ull, 0x9b05688c2b3e6c1full, 0x1f83d9abfb41bd6bull, 0x5be0cd19137e2179ull,
+};
+static const uint8_t b2_sigma[10][16] = {
+    { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 },
+    { 14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3 },
+    { 11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4 },
+    { 7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8 },
+    { 9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13 },
+    { 2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9 },
+    { 12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11 },
+    { 13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10 },
+    { 6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5 },
+    { 10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0 },
+};
+
+static inline uint64_t b2_ror(uint64_t x, int n) { return x >> n | x << (64 - n); }
+
+static void b2_block(uint64_t h[8], const uint8_t *p, uint64_t t, int last)
+{
+    uint64_t v[16], w[16];
+    int i;
+
+    memcpy(v, h, 64);
+    memcpy(v + 8, b2_iv, 64);
+    v[12] ^= t;                     /* the upper half of the length is 0 */
+    if (last)
+        v[14] = ~v[14];
+    memcpy(w, p, 128);              /* both processors store the low byte first */
+#define G(a, b, c, d, x, y) \
+    do { \
+        v[a] += v[b] + (x); v[d] = b2_ror(v[d] ^ v[a], 32); v[c] += v[d]; v[b] = b2_ror(v[b] ^ v[c], 24); \
+        v[a] += v[b] + (y); v[d] = b2_ror(v[d] ^ v[a], 16); v[c] += v[d]; v[b] = b2_ror(v[b] ^ v[c], 63); \
+    } while (0)
+    for (i = 0; i < 12; i++) {
+        const uint8_t *s = b2_sigma[i % 10];
+
+        G(0, 4, 8, 12, w[s[0]], w[s[1]]);
+        G(1, 5, 9, 13, w[s[2]], w[s[3]]);
+        G(2, 6, 10, 14, w[s[4]], w[s[5]]);
+        G(3, 7, 11, 15, w[s[6]], w[s[7]]);
+        G(0, 5, 10, 15, w[s[8]], w[s[9]]);
+        G(1, 6, 11, 12, w[s[10]], w[s[11]]);
+        G(2, 7, 8, 13, w[s[12]], w[s[13]]);
+        G(3, 4, 9, 14, w[s[14]], w[s[15]]);
+    }
+#undef G
+    for (i = 0; i < 8; i++)
+        h[i] ^= v[i] ^ v[i + 8];
+}
+
+void jw_blake2b(uint8_t out[32], const uint8_t *p, size_t n)
+{
+    uint64_t h[8], t = 0;
+    uint8_t rest[128];
+
+    memcpy(h, b2_iv, sizeof(h));
+    h[0] ^= 0x01010000 ^ 32;        /* 32 bytes, no key */
+    for (; n > 128; n -= 128, p += 128) {
+        t += 128;
+        b2_block(h, p, t, 0);
+    }
+    memset(rest, 0, sizeof(rest));
+    if (n != 0)
+        memcpy(rest, p, n);
+    b2_block(h, rest, t + n, 1);
+    memcpy(out, h, 32);
+}
+#endif /* QJS_WASM */

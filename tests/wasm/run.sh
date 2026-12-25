@@ -1,0 +1,52 @@
+#!/bin/sh
+# Run the WebAssembly tests: tests/wasm/run.sh QJS [spec test directory]
+#
+# QJS is an engine built with -DQJS_JIT=ON -DQJS_WASM=ON. With QJS_JIT_DEBUG as well, the environment says how functions run: QJS_WASM_LAZY=1
+# compiles each at its first call, =2 interprets all of them; and QJS_WASM_CACHE names the folder for code that is kept. The directory has the
+# official suite as wast2json converts it.
+qjs=${1:?usage: run.sh QJS [spec test directory]}
+dir=$(dirname "$0")
+work=$(mktemp -d "${TMPDIR:-.}/wasm-test.XXXXXX") || exit 2
+bad=0
+fail() { echo "FAILED: $*"; bad=1; }
+
+for how in 0 1 2; do
+    for t in int float convert control interp simd tail memory bulk table globals calls refs frame places api invalid large; do
+        QJS_WASM_LAZY=$how "$qjs" "$dir/$t.js" || fail "$t (QJS_WASM_LAZY=$how)"
+    done
+    QJS_WASM_LAZY=$how "$qjs" "$dir/fuzz.js" 1 500 >"$work/fuzz$how" || fail "fuzz (QJS_WASM_LAZY=$how)"
+done
+# compiled and interpreted code give the same results and trap at the same places
+cmp "$work/fuzz0" "$work/fuzz1" || fail "fuzz: compiled as a whole, and one by one"
+cmp "$work/fuzz0" "$work/fuzz2" || fail "fuzz: compiled and interpreted"
+"$qjs" "$dir/fuzz.js" 1 200 bytes >/dev/null || fail "fuzz, damaged modules"
+
+# kept code: made by the first run, used by the second, and not used when it is damaged, cut off or not ours alone
+keep() { QJS_WASM_CACHE="$work/code" "$qjs" "$dir/large.js" >/dev/null || fail "kept code: $1"; }
+keep "first run"
+ls "$work"/code/*.jwc >/dev/null 2>&1 || echo "no code was kept: is this a build with QJS_JIT_DEBUG?"
+keep "second run"
+for f in "$work"/code/*.jwc; do
+    [ -f "$f" ] || continue
+    size=$(wc -c <"$f")
+    printf 'x' | dd of="$f" bs=1 seek=$((size / 2)) conv=notrunc 2>/dev/null
+done
+keep "one byte changed"
+for f in "$work"/code/*.jwc; do
+    [ -f "$f" ] || continue
+    dd if="$f" of="$f.cut" bs=100 count=1 2>/dev/null
+    mv "$f.cut" "$f"
+done
+keep "cut off"
+if [ -d "$work/code" ]; then
+    chmod 0777 "$work/code"
+    keep "a folder others may write to"
+fi
+
+if [ -n "$2" ]; then
+    for how in 0 2; do
+        QJS_WASM_LAZY=$how "$qjs" --std "$dir/spec.js" "$2"/*.json || fail "the official suite (QJS_WASM_LAZY=$how)"
+    done
+fi
+rm -r "$work"
+exit $bad

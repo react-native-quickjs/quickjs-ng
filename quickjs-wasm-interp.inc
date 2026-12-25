@@ -1,0 +1,513 @@
+/*
+ * WebAssembly: the interpreter. Included by quickjs-wasm-rt.inc.
+ *
+ * A function is translated when it is interpreted for the first time (quickjs-wasm-itrans.inc), into code for a machine with registers: the slots of
+ * the function's frame. The instructions are in quickjs-wasm-iops.inc. The module has been validated, so nothing is checked here but what compiled
+ * code checks as well.
+ *
+ * Code is an array of cells with 8 bytes. The first cell of an instruction is the address of the C function that does it; the function ends with a
+ * jump to the next one. What the machine needs all the time is passed on as arguments, which stay in registers: the place in the code, the frame, the
+ * memory, and the last result of each class (`r` an integer or reference, `f`, `d`, `v`), so a value that is used at once never waits for the
+ * memory. A compiler without such jumps gets the same instructions as the cases of one switch.
+ *
+ * Frames are in a block of their own, one after the other: parameters, the place to return to, the other locals, the operands. The arguments of a
+ * call are the last operands of the caller, and the callee's frame starts with them: they are not copied. jw_sweep looks at this block as at the stack.
+ * A call between interpreted functions takes nothing from the C stack, also when they belong to different instances (jw_abroad). A trap leaves the
+ * interpreter as it leaves compiled code: nothing in between owns anything.
+ *
+ * A value of 32 bits has a clear upper half in its slot, as in a register of compiled code; one of type f32 leaves that half as it was. A vector
+ * has two slots.
+ */
+
+#ifndef JW_THREADED
+#if defined(__clang__) && defined(__has_attribute)
+#if __has_attribute(preserve_none) && __has_attribute(musttail) && (JJ_X64 || defined(__aarch64__))
+#define JW_THREADED 1
+#endif
+#endif
+#endif
+#ifndef JW_THREADED
+#define JW_THREADED 0
+#endif
+
+typedef union JWSlot {
+    uint64_t u;
+    uint32_t w;
+    float f;
+    double d;
+    const union JWCell *p;
+    JWInstance *in;
+} JWSlot;
+_Static_assert(sizeof(JWSlot) == 8, "a vector has two");
+
+#if QJS_WASM_SIMD
+/* The compiler knows vectors as types, whose operators work on every lane. */
+#define JW_VTYPE(N, T) typedef T N __attribute__((vector_size(16)))
+JW_VTYPE(JWX, uint64_t);
+JW_VTYPE(JWVu8, uint8_t);
+JW_VTYPE(JWVs8, int8_t);
+JW_VTYPE(JWVu16, uint16_t);
+JW_VTYPE(JWVs16, int16_t);
+JW_VTYPE(JWVu32, uint32_t);
+JW_VTYPE(JWVs32, int32_t);
+JW_VTYPE(JWVs64, int64_t);
+JW_VTYPE(JWVf32, float);
+JW_VTYPE(JWVf64, double);
+typedef union JWQ {
+    JWVu8 b;
+    JWVs8 sb;
+    JWVu16 h;
+    JWVs16 sh;
+    JWVu32 w;
+    JWVs32 sw;
+    JWX q;
+    JWVs64 sq;
+    JWVf32 f;
+    JWVf64 d;
+} JWQ;
+#define JW_VPARAM , JWX v
+#define JW_VARG , v
+#else
+#define JW_VPARAM
+#define JW_VARG
+#endif
+
+typedef union JWCell JWCell;
+#define JW_PARAMS const JWCell *pc, JWSlot *fp, JWInstance *in, JWSlot *lim, uint32_t poll, uint8_t *mem, uint64_t size, uint64_t r, float f, double d JW_VPARAM
+#define JW_ARGS_ON pc, fp, in, lim, poll, mem, size, r, f, d JW_VARG
+
+union JWCell {
+#if JW_THREADED
+    __attribute__((preserve_none)) void (*h)(JW_PARAMS);
+#endif
+    const union JWCell *p;
+    uint64_t u;
+    double fd;
+    float ff;
+    struct { uint16_t a, b; union { uint32_t k; float g; struct { uint16_t c, d; }; }; };
+    struct { uint32_t x, y; };
+    uint32_t h2[2];
+    uint16_t hw[4];
+};
+_Static_assert(sizeof(JWCell) == 8, "the translator counts in it");
+
+struct JWIFn {
+    JWIFn *next;                    /* the functions of the module that have code for the interpreter */
+    uint32_t len, frame;            /* cells and slots */
+    uint8_t loops;
+    JWCell code[];
+};
+
+#define JW_FRAMES_MIN   ((size_t)1 << 20)
+#define JW_FRAMES_MAX   ((size_t)16 << 20)
+
+/* ---- arithmetic that C has no operator for ---- */
+
+static inline uint32_t jw_w32(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
+static inline uint64_t jw_w64(double x) { uint64_t u; memcpy(&u, &x, 8); return u; }
+static inline float jw_f32(uint32_t u) { float x; memcpy(&x, &u, 4); return x; }
+static inline double jw_f64(uint64_t u) { double x; memcpy(&x, &u, 8); return x; }
+
+/* To an integer, i32, u32, i64 or u64, by the nearest one there is; 0 for a NaN. */
+static inline __attribute__((always_inline)) uint64_t jw_sat(double x, int kind)
+{
+    if (x != x)
+        return 0;
+    switch (kind) {
+    case 0: return x <= -2147483648.0 ? 0x80000000u : x >= 2147483647.0 ? 0x7fffffffu : (uint32_t)(int32_t)x;
+    case 1: return x <= 0 ? 0 : x >= 4294967295.0 ? 0xffffffffu : (uint32_t)(int64_t)x;
+    case 2: return x < -9223372036854775808.0 ? (uint64_t)1 << 63 : x >= 9223372036854775808.0 ? ~((uint64_t)1 << 63) : (uint64_t)(int64_t)x;
+    default: return x <= 0 ? 0 : x >= 18446744073709551616.0 ? ~(uint64_t)0 : (uint64_t)x;
+    }
+}
+
+static inline double jw_minmax(double a, double b, int max)
+{
+    if (a != a || b != b)
+        return a + b;
+    if (a == b)
+        return (signbit(a) != 0) != (max != 0) ? a : b;
+    return (a < b) != (max != 0) ? a : b;
+}
+
+/* Rounding, also of numbers that were an f32. Where the processor has no instruction for it that every machine can run, the way over an integer
+   is shorter than a call. */
+#if defined(__aarch64__) || defined(__SSE4_1__)
+static inline double jw_floor(double x) { return __builtin_floor(x); }
+static inline double jw_ceil(double x) { return __builtin_ceil(x); }
+static inline double jw_ftrunc(double x) { return __builtin_trunc(x); }
+static inline double jw_near(double x) { return __builtin_rint(x); }
+#else
+#define JW_WHOLE 4503599627370496.0         /* from here on every number is an integer; it is false for a NaN too */
+static inline double jw_floor(double x)
+{
+    double t;
+
+    if (!(fabs(x) < JW_WHOLE))
+        return x != x ? x + x : x;
+    t = (double)(int64_t)x;
+    return copysign(t > x ? t - 1 : t, x);
+}
+static inline double jw_ceil(double x)
+{
+    double t;
+
+    if (!(fabs(x) < JW_WHOLE))
+        return x != x ? x + x : x;
+    t = (double)(int64_t)x;
+    return copysign(t < x ? t + 1 : t, x);
+}
+static inline double jw_ftrunc(double x)
+{
+    return !(fabs(x) < JW_WHOLE) ? x != x ? x + x : x : copysign((double)(int64_t)x, x);
+}
+static inline double jw_near(double x)
+{
+    double t = copysign(JW_WHOLE, x);
+
+    return !(fabs(x) < JW_WHOLE) ? x != x ? x + x : x : copysign(x + t - t, x);
+}
+#undef JW_WHOLE
+#endif
+/* sqrt() in C also sets errno, which takes a test and a call */
+#if defined(__SSE2__)
+static inline double jw_sqrt(double x) { __m128d a = _mm_set_sd(x); return _mm_cvtsd_f64(_mm_sqrt_sd(a, a)); }
+static inline float jw_sqrtf(float x) { return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x))); }
+#else
+static inline double jw_sqrt(double x) { return sqrt(x); }
+static inline float jw_sqrtf(float x) { return sqrtf(x); }
+#endif
+
+#if QJS_WASM_SIMD
+#include "quickjs-wasm-ivec.inc"
+#endif
+
+/* ---- calls ---- */
+
+/* The slots the parameters or the results of a function take. */
+static uint32_t jw_words(const JWFunc *f, int results)
+{
+    const JWType *t = jw_type_of(f);
+    const uint8_t *v = results ? t->v + t->np : t->v;
+    uint32_t i, n = results ? t->nr : t->np, k = n;
+
+    if (t->vec)
+        for (i = 0; i < n; i++)
+            k += v[i] == JWT_V128;
+    return k;
+}
+
+static JWIFn *jw_translate(const JWModule *m, uint32_t i);
+
+/* The code to interpret function `i`, without the imported ones. */
+static const JWIFn *jw_ifn(JWInstance *in, uint32_t i)
+{
+    JWModule *m = in->own->m;
+    JWCodes *c = m->code;
+
+    if (c->ifn == NULL)
+        c->ifn = calloc(m->nfuncs - m->nimpf + 1, sizeof(*c->ifn));
+    if (c->ifn != NULL && c->ifn[i] == NULL)
+        if ((c->ifn[i] = jw_translate(m, i)) != NULL) {
+            c->ifn[i]->next = c->ifns;
+            c->ifns = c->ifn[i];
+        }
+    if (c->ifn == NULL || c->ifn[i] == NULL) {
+        JS_ThrowOutOfMemory(in->own->ctx);
+        jw_unwind(in->own->ctx->rt);
+    }
+    return c->ifn[i];
+}
+
+static int jw_has_loop(JWInstance *in, uint32_t i) { return jw_ifn(in, i)->loops; }
+
+/* An interpreted function calls `f`, with arguments at `a`, where its results are afterwards. If that one is interpreted too nothing is called
+   yet: the start of its code is returned. `at` is the instruction for the call; the next time it goes there at once if it can. */
+static __attribute__((noinline)) const JWCell *jw_reach(JWFunc *f, JWSlot *a, const JWCell *at);
+
+/* `f` belongs to another instance than its caller. Its frame starts three slots after `to`, and in front of it is what is needed to come back:
+   the caller's instance, the place in its code, and the slots the results have. The callee returns to an instruction that uses this. */
+static __attribute__((noinline)) JWSlot *jw_abroad(JWInstance *in, JWFunc *f, const JWSlot *a, JWSlot *to, const JWCell *ret)
+{
+    memmove(to + 3, a, jw_words(f, 0) * sizeof(*a));
+    to[0].in = in;
+    to[1].p = ret;
+    to[2].u = jw_words(f, 1);
+    return to + 3;
+}
+
+/* The frames end at `top` when something else runs that may come back here, or that looks for references. */
+static __attribute__((noinline)) void jw_poll_at(JWInstance *in, JWSlot *top)
+{
+    in->own->ctx->rt->wasm->ftop = top;
+    jw_poll(in);
+}
+/* The same from a loop: which function `pc` is in says how large the frame is. The one that is found becomes the first, so the next time it is
+   found at once. */
+static __attribute__((noinline)) void jw_poll_loop(JWInstance *in, JWSlot *fp, const JWCell *pc)
+{
+    JWCodes *c = in->own->m->code;
+    JWIFn **p, *f;
+
+    for (p = &c->ifns; (f = *p) != NULL && (size_t)((const uint8_t *)pc - (const uint8_t *)f->code) >= f->len * sizeof(JWCell); p = &f->next)
+        ;
+    *p = f->next;
+    f->next = c->ifns;
+    c->ifns = f;
+    jw_poll_at(in, fp + f->frame);
+}
+
+/* Instructions that are done by a function, by the numbers the ones behind the prefix 0xfc have, and some more. */
+enum { JWOT_TABGET = 32, JWOT_TABSET, JWOT_REFFUNC, JWOT_GLOBSET, JWOT_MEMGROW };
+static __attribute__((noinline)) void jw_other(JWInstance *in, JWSlot *a, uint32_t op, uint32_t i, uint32_t j)
+{
+    switch (op) {
+    case 8: jwh_MEM_INIT(in, i, a[0].w, a[1].w, a[2].w); break;
+    case 9: jwh_DATA_DROP(in, i); break;
+    case 10: jwh_MEM_COPY(in, a[0].w, a[1].w, a[2].w); break;
+    case 11: jwh_MEM_FILL(in, a[0].w, a[1].w, a[2].w); break;
+    case 12: jwh_TAB_INIT(in, (uint64_t)i << 32 | j, a[0].w, a[1].w, a[2].w); break;
+    case 13: jwh_ELEM_DROP(in, i); break;
+    case 14: jwh_TAB_COPY(in, (uint64_t)j << 32 | i, a[0].w, a[1].w, a[2].w); break;
+    case 15: a[0].u = jwh_TAB_GROW(in, i, a[0].u, a[1].w); break;
+    case 16: a[0].u = (uint32_t)jw_tabref(in, i)->n; break;
+    case 17: jwh_TAB_FILL(in, i, a[0].w, a[1].u, a[2].w); break;
+    case JWOT_TABGET: {
+        const JWTabRef *tr = jw_tabref(in, i);
+
+        if (a[0].w >= tr->n)
+            jw_trap(in, JWTR_TABLE);
+        a[0].u = tr->v[a[0].w];
+        break;
+    }
+    case JWOT_TABSET: jwh_TAB_SET(in, i, a[0].w, a[1].u); break;
+    case JWOT_REFFUNC: a[0].u = jwh_REF_FUNC(in, i); break;
+    case JWOT_GLOBSET: jwh_GLOBAL_SET(in, i, a[0].u); break;
+    default: a[0].u = jwh_MEM_GROW(in, a[0].w); break;
+    }
+}
+
+/* ---- the machine ---- */
+
+enum {
+#define OP(N, ...) JI_##N,
+#define COLD OP
+#include "quickjs-wasm-iops.inc"
+#undef OP
+#undef COLD
+    JI_COUNT
+};
+
+/* Where a frame that was not called by an interpreted function of the same instance returns to: the cell in front says that nothing is taken off. */
+static const JWCell jw_back[2], jw_exit[2];
+
+/* what the memory registers have is old, and the results are worth nothing */
+#define FRESH()         do { mem = in->mem_base; size = in->mem_size; CLEAR(); } while (0)
+#if QJS_WASM_SIMD
+#define CLEAR()         do { r = 0; f = 0; d = 0; v = (JWX){ 0 }; } while (0)
+#else
+#define CLEAR()         do { r = 0; f = 0; d = 0; } while (0)
+#endif
+/* the one result of a call, whatever it is */
+#define LOAD_ACCS(p)    do { r = (p)->u; f = (p)->f; d = (p)->d; } while (0)
+#define TRAP(kind)      do { r = (kind); TAIL(TRAPPED); } while (0)
+/* A jump, to a distance counted from the next cell. Each one is counted, and a jump back looks at the counter. */
+#define JUMP(e) \
+    do { \
+        int32_t to_ = (int32_t)(e); \
+        pc += (intptr_t)to_ + 1; \
+        if (unlikely(--poll == 0)) { \
+            if (to_ < 0) \
+                TAIL(POLL); \
+            poll = 1; \
+        } \
+        GO(0); \
+    } while (0)
+
+#if JW_THREADED
+/* There are so many of these functions that what a compiler adds to each counts: no entry for unwinders, which compiled code does not have either. */
+#if __has_attribute(nouwtable)
+#define JW_HANDLER static __attribute__((preserve_none, nouwtable))
+#else
+#define JW_HANDLER static __attribute__((preserve_none))
+#endif
+/* COLD: what others jump to, and what is no part of them */
+#define OP(N, ...) JW_HANDLER void jw_i_##N(JW_PARAMS);
+#define COLD(N, ...) JW_HANDLER __attribute__((noinline)) void jw_i_##N(JW_PARAMS);
+#include "quickjs-wasm-iops.inc"
+#undef OP
+#undef COLD
+#define GO(n)           do { pc += (n); __attribute__((musttail)) return pc->h(JW_ARGS_ON); } while (0)
+#define TAIL(N)         __attribute__((musttail)) return jw_i_##N(JW_ARGS_ON)
+#define OP(N, ...) JW_HANDLER void jw_i_##N(JW_PARAMS) { __VA_ARGS__; }
+#define COLD OP
+#include "quickjs-wasm-iops.inc"
+#undef OP
+#undef COLD
+static const JWCell jw_ops[JI_COUNT] = {
+#define OP(N, ...) [JI_##N] = { .h = jw_i_##N },
+#define COLD OP
+#include "quickjs-wasm-iops.inc"
+#undef OP
+#undef COLD
+};
+#define JW_OP(N)        { .h = jw_i_##N }
+#define JW_OPC(n)       jw_ops[n]
+static inline void jw_machine(JW_PARAMS) { pc->h(JW_ARGS_ON); }
+#else
+#define GO(n)           do { pc += (n); goto next; } while (0)
+#define TAIL(N)         goto L_##N
+#define JW_OP(N)        { .u = JI_##N }
+#define JW_OPC(n)       ((JWCell){ .u = (n) })
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-label"
+/* looking for uses of variables without a value takes minutes in a function with so many of them */
+#pragma GCC diagnostic ignored "-Wuninitialized"
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wsometimes-uninitialized"
+#pragma clang diagnostic ignored "-Wconditional-uninitialized"
+#endif
+static __attribute__((noinline)) void jw_machine(JW_PARAMS)
+{
+next:
+    switch (pc->u) {
+#define OP(N, ...) case JI_##N: L_##N: { __VA_ARGS__; }
+#define COLD OP
+#include "quickjs-wasm-iops.inc"
+#undef OP
+#undef COLD
+    default: __builtin_unreachable();
+    }
+}
+#pragma GCC diagnostic pop
+#endif
+static const JWCell jw_back[2] = { { .u = 0 }, JW_OP(BACK) }, jw_exit[2] = { { .u = 0 }, JW_OP(EXIT) };
+
+#include "quickjs-wasm-itrans.inc"
+
+static const JWCell *jw_reach(JWFunc *f, JWSlot *a, const JWCell *at)
+{
+    const void *code = f->code;
+    JWStore *st;
+    const JWType *t;
+    const uint8_t *rt_;
+    const uint64_t *buf;
+    uint32_t i, n, k;
+    JWRegs r;
+    void *sp;
+
+    if (code == (const void *)js_wasm_lazy)
+        code = jw_lazy(f);
+    if (code == (const void *)js_wasm_interp) {
+        JWFunc *o = jw_origin(f);
+        const JWIFn *fn = jw_ifn(jw_home(o), (o->idx & JWF_IDX) - jw_home(o)->own->m->nimpf);
+
+        /* from now on it is always interpreted */
+        if (f == o && f->code == code && (at->u == JW_OPC(JI_CALL).u || at->u == JW_OPC(JI_TCALL).u)) {
+            JWCell *c = (JWCell *)(uintptr_t)at;
+
+            c[1].p = fn->code;
+            c[0] = JW_OPC(at->u == JW_OPC(JI_CALL).u ? JI_CALLP : JI_TCALLP);
+        }
+        return fn->code;
+    }
+    t = jw_type_of(f);
+    rt_ = t->v + t->np;
+    n = jw_words(f, 0);
+    k = jw_words(f, 1);
+    st = jw_home(f)->own->ctx->rt->wasm;
+    st->ftop = a + (n > k ? n : k);
+    {
+        uint64_t stk[n + 1];
+
+        memset(&r, 0, sizeof(r));
+        n = jw_deal(t, &a->u, &r, stk);
+        /* whatever ends with an exception goes past this function, to the call the runtime knows */
+        if (code == (const void *)js_wasm_host)
+            jw_host(f, &r, stk);
+        else
+            js_wasm_enter(f, &r, stk, n, &sp);
+    }
+    if (t->nr == 0)
+        return NULL;
+    buf = st->results;
+    for (i = 0; i < t->nr; i++) {
+        const uint64_t *p = i != 0 ? &buf[2 * i] : jw_is_fp(rt_[0]) ? r.f[0] : r.g;
+
+        if (rt_[i] == JWT_V128) {
+            memcpy(a, p, 16);
+            a += 2;
+        } else {
+            a++->u = jw_read(p, rt_[i]);
+        }
+    }
+    return NULL;
+}
+
+/* Compiled code, or js_wasm_enter, calls a function that is interpreted. Returns the size of the arguments on the stack. */
+static uint64_t jw_interp(JWFunc *f, JWRegs *r, const uint64_t *stk)
+{
+    const JWType *t = jw_type_of(f);
+    const uint8_t *rt_ = t->v + t->np;
+    JWInstance *in = jw_home(f = jw_origin(f));
+    JSRuntime *rt = in->own->ctx->rt;
+    JWStore *st = rt->wasm;
+    uint32_t i, g = 0, x = 0, n = 0, k = 0;
+    const JWIFn *fn;
+    JWSlot *a;
+
+    if ((uint64_t)(uintptr_t)__builtin_frame_address(0) < in->stack_limit + 512)
+        jw_trap(in, JWTR_STACK);
+    if (st->frames == NULL) {
+        size_t size = rt->stack_size;
+
+        /* the system gives memory for what is touched */
+        size = size < JW_FRAMES_MIN ? JW_FRAMES_MIN : size > JW_FRAMES_MAX ? JW_FRAMES_MAX : size;
+        st->frames = st->ftop = malloc(size);
+        if (st->frames == NULL) {
+            JS_ThrowOutOfMemory(in->own->ctx);
+            jw_unwind(rt);
+        }
+        st->flim = st->frames + size / sizeof(JWSlot);
+    }
+    fn = jw_ifn(in, (f->idx & JWF_IDX) - in->own->m->nimpf);
+    a = st->ftop;
+    if (st->flim - a < (ptrdiff_t)2 * (t->np + t->nr) + 8)
+        jw_trap(in, JWTR_STACK);
+    for (i = 0; i < t->np; i++) {
+        if (t->v[i] == JWT_V128) {
+            memcpy(&a[k], x < 8 ? r->f[x] : &stk[n], 16);
+            n += x++ < 8 ? 0 : 2;
+            k += 2;
+            continue;
+        }
+        if (jw_is_fp(t->v[i]))
+            a[k].u = x < 8 ? r->f[x++][0] : stk[n++];
+        else
+            a[k].u = g < JW_NARG_G ? r->g[g++] : stk[n++];
+        if (t->v[i] == JWT_I32)
+            a[k].u = a[k].w;
+        k++;
+    }
+#if QJS_WASM_SIMD
+    jw_machine(fn->code, a, in, st->flim, JW_POLL_EVERY, in->mem_base, in->mem_size, (uintptr_t)&jw_exit[1], 0, 0, (JWX){ 0 });
+#else
+    jw_machine(fn->code, a, in, st->flim, JW_POLL_EVERY, in->mem_base, in->mem_size, (uintptr_t)&jw_exit[1], 0, 0);
+#endif
+    st->ftop = a;
+    for (i = 0; i < t->nr; i++) {
+        uint64_t *to = i != 0 ? &st->results[2 * i] : jw_is_fp(rt_[0]) ? r->f[0] : r->g;
+        int two = rt_[i] == JWT_V128;
+
+        memcpy(to, a, two ? 16 : 8);
+        a += 1 + two;
+    }
+    return 8 * (uint64_t)((n + 1) & ~1u);
+}
+#undef FRESH
+#undef CLEAR
+#undef LOAD_ACCS
+#undef TRAP
+#undef JUMP
+#undef GO
+#undef TAIL
