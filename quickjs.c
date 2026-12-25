@@ -19930,6 +19930,50 @@ int JS_PreventExtensions(JSContext *ctx, JSValueConst obj)
 }
 
 /* return -1 if exception otherwise true or false */
+/* Does the array p, or one of its prototypes, lack `idx`? True only when that takes no search: the elements say it for the array, and the flag
+   for its prototypes. */
+static inline bool js_array_lacks(JSContext *ctx, const JSObject *p, uint32_t idx)
+{
+    return p->class_id == JS_CLASS_ARRAY && p->fast_array &&
+           (idx >= p->u.array.count || (p->holey && js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]))) &&
+           p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) && ctx->std_array_prototype;
+}
+
+/* Has p or one of its prototypes the index? 1, 0, or -1 when that is not for this function to say. Runs nothing of the program's. */
+static int js_index_present(JSContext *ctx, JSObject *p, uint32_t idx)
+{
+    JSProperty *pr;
+
+    do {
+        switch (p->class_id) {
+        case JS_CLASS_ARRAY:
+            if (p->fast_array) {
+                if (idx < p->u.array.count && !(p->holey && js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx])))
+                    return 1;
+                if (js_array_lacks(ctx, p, idx))
+                    return 0;
+                continue;               /* no other place has its indexes */
+            }
+            break;
+        case JS_CLASS_ARGUMENTS: case JS_CLASS_MAPPED_ARGUMENTS:
+            if (p->fast_array) {
+                if (idx < p->u.array.count)
+                    return 1;
+                continue;
+            }
+            break;
+        default:
+            if (is_typed_array(p->class_id))
+                return idx < p->u.array.count ? 1 : -1;
+            if (p->is_exotic)
+                return -1;
+        }
+        if (find_own_property(&pr, p, __JS_AtomFromUInt32(idx)))
+            return 1;
+    } while ((p = p->shape->proto) != NULL);
+    return 0;
+}
+
 int JS_HasProperty(JSContext *ctx, JSValueConst obj, JSAtom prop)
 {
     JSObject *p;
@@ -19939,6 +19983,11 @@ int JS_HasProperty(JSContext *ctx, JSValueConst obj, JSAtom prop)
     if (unlikely(JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT))
         return false;
     p = JS_VALUE_GET_OBJ(obj);
+    if (__JS_AtomIsTaggedInt(prop)) {
+        ret = js_index_present(ctx, p, __JS_AtomToUInt32(prop));
+        if (ret >= 0)
+            return ret;
+    }
     for(;;) {
         if (p->is_exotic) {
             const JSClassExoticMethods *em = ctx->rt->class_array[p->class_id].exotic;
@@ -20222,6 +20271,10 @@ static int JS_TryGetPropertyInt64(JSContext *ctx, JSValueConst obj, int64_t idx,
         JSObject *p = JS_VALUE_GET_OBJ(obj);
         if (js_get_fast_array_element(ctx, p, idx, pval))
             return true;
+        if (js_array_lacks(ctx, p, idx)) {
+            *pval = JS_UNDEFINED;
+            return false;
+        }
     }
     val = JS_EXCEPTION;
     present = -1;
@@ -20252,6 +20305,8 @@ JSValue JS_GetPropertyInt64(JSContext *ctx, JSValueConst obj, int64_t idx)
         JSObject *p = JS_VALUE_GET_OBJ(obj);
         if (js_get_fast_array_element(ctx, p, idx, &val))
             return val;
+        if (js_array_lacks(ctx, p, idx))
+            return JS_UNDEFINED;
     }
     prop = JS_NewAtomInt64(ctx, idx);
     if (prop == JS_ATOM_NULL)
@@ -20678,6 +20733,10 @@ static int expand_fast_array(JSContext *ctx, JSObject *p, uint32_t new_len)
     uint32_t old_size, new_size;
     JSValue *new_array_prop;
 
+    /* its first element needs room */
+    if (unlikely(p->is_prototype) && p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]))
+        ctx->std_array_prototype = false;
+
     if (js_array_ensure_generic(ctx, p) < 0)
         return -1;
     if (unlikely(new_len > (uint32_t)INT32_MAX)) {
@@ -20733,10 +20792,6 @@ static int add_fast_array_element(JSContext *ctx, JSObject *p,
         array_len = JS_VALUE_GET_INT(p->prop[0].u.value);
         if (new_len > array_len) {
             if (unlikely(!(get_shape_prop(p->shape)->flags & JS_PROP_WRITABLE))) {
-    /* its first element needs room */
-    if (unlikely(p->is_prototype) && p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]))
-        ctx->std_array_prototype = false;
-
                 JS_FreeValue(ctx, val);
                 return JS_ThrowTypeErrorReadOnly(ctx, flags, JS_ATOM_length);
             }
@@ -30013,6 +30068,7 @@ static JSValue js_build_mapped_arguments(JSContext *ctx, int argc,
     props[1].u.value = js_dup(ctx->array_proto_values); /* Symbol.iterator */
     props[2].u.value = js_dup(ctx->rt->current_stack_frame->cur_func); /* callee */
 
+    /* without a parameter to share, the elements are plain values, as in a strict function */
     val = JS_NewObjectFromShape(ctx, js_dup_shape(ctx->mapped_arguments_shape),
                                 arg_count == 0 ? JS_CLASS_ARGUMENTS : JS_CLASS_MAPPED_ARGUMENTS, props);
     if (JS_IsException(val))
@@ -30021,6 +30077,19 @@ static JSValue js_build_mapped_arguments(JSContext *ctx, int argc,
 
     /* initialize the fast array part */
     tab = NULL;
+    if (arg_count == 0) {
+        JSValue *vals = NULL;
+
+        if (argc > 0) {
+            vals = js_malloc(ctx, sizeof(vals[0]) * argc);
+            if (!vals)
+                goto fail;
+            js_dup_values(vals, (const JSValue *)argv, argc);
+        }
+        JS_ARR_VALS(p) = vals;
+        p->u.array.count = argc;
+        return val;
+    }
     if (argc > 0) {
         tab = js_malloc(ctx, sizeof(tab[0]) * argc);
         if (!tab)
@@ -30077,19 +30146,6 @@ static no_inline JSValue js_args_memo(JSContext *ctx, JSValue *slot,
         v = js_build_arguments(ctx, argc, argv);
     else
         v = js_build_mapped_arguments(ctx, argc, argv, sf, min_int(argc, b->arg_count));
-    if (arg_count == 0) {
-        JSValue *vals = NULL;
-
-        if (argc > 0) {
-            vals = js_malloc(ctx, sizeof(vals[0]) * argc);
-            if (!vals)
-                goto fail;
-            js_dup_values(vals, (const JSValue *)argv, argc);
-        }
-        JS_ARR_VALS(p) = vals;
-        p->u.array.count = argc;
-        return val;
-    }
     if (unlikely(JS_IsException(v)))
         return JS_EXCEPTION;
     *slot = v;
@@ -30810,6 +30866,7 @@ static bool js_array_iter_return_possible_walk(JSContext *ctx)
    borrow, so these do not release the input iterable and they adopt the
    values they store. */
 static bool js_array_iteration_pristine(JSContext *ctx, JSObject *arr);
+static bool js_array_iteration_plain(JSContext *ctx, JSObject *arr, uint32_t *plen);
 static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
 static JSValue js_create_array_iterator(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
 static JSValue js_string_iterator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
@@ -30940,6 +30997,8 @@ static __exception int regvm_for_of_start(JSContext *ctx, JSValue *regs_sp,
 {
 #if QJS_DRC
     JSValue obj, method;
+    uint32_t alen;
+
     if (unlikely(ctx->delegate_result != NULL) && JS_VALUE_GET_TAG(regs_sp[-1]) == JS_TAG_OBJECT &&
         JS_VALUE_GET_OBJ(regs_sp[-1]) == ctx->delegate_result) {
         regs_sp[0] = JS_UNDEFINED;
@@ -30957,7 +31016,7 @@ static __exception int regvm_for_of_start(JSContext *ctx, JSValue *regs_sp,
     if (!is_async && JS_VALUE_GET_TAG(regs_sp[-1]) == JS_TAG_OBJECT &&
         JS_VALUE_GET_OBJ(regs_sp[-1])->class_id == JS_CLASS_ARRAY &&
         JS_VALUE_GET_OBJ(regs_sp[-1])->fast_array &&
-        js_array_iteration_pristine(ctx, JS_VALUE_GET_OBJ(regs_sp[-1])) &&
+        js_array_iteration_plain(ctx, JS_VALUE_GET_OBJ(regs_sp[-1]), &alen) &&
         !js_array_iter_return_possible(ctx)) {
         obj = js_dup(regs_sp[-1]);
         regs_sp[-1] = obj;
@@ -31063,7 +31122,7 @@ static __exception int regvm_for_of_next(JSContext *ctx, JSValue *regs_sp,
             }
             ap = JS_VALUE_GET_OBJ(regs_sp[offset]);
 
-            if (likely(ap->fast_array && !ap->holey && idx < ap->u.array.count)) {
+            if (likely(ap->fast_array && idx < ap->u.array.count && (!ap->holey || !js_array_slot_is_hole(JS_ARR_VALS(ap)[idx])))) {
 #if QJS_PACKED_ARRAYS
                 value = JS_ARR_GENERIC(ap) ? js_dup(JS_ARR_VALS(ap)[idx]) : js_arr_packed_get(ap, idx);
 #else
@@ -31444,6 +31503,23 @@ static bool js_array_iteration_pristine(JSContext *ctx, JSObject *arr)
     return js_array_iter_protos_pristine(ctx);
 }
 
+/* Can an iteration of arr give anything but its elements in order, with undefined for those it lacks? No code of the program's runs then. */
+static bool js_array_iteration_plain(JSContext *ctx, JSObject *arr, uint32_t *plen)
+{
+    JSObject *ap = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]);
+    uint32_t len;
+
+    if (arr->shape->proto != ap || arr->shape->prop_count != 1 || JS_VALUE_GET_TAG(arr->prop[0].u.value) != JS_TAG_INT)
+        return false;
+    *plen = len = (uint32_t)JS_VALUE_GET_INT(arr->prop[0].u.value);
+    if ((arr->holey || len != arr->u.array.count) &&
+        (!ctx->std_array_prototype || len < arr->u.array.count || len - arr->u.array.count > JS_ARRAY_HOLE_MAX_GAP))
+        return false;
+    return js_array_iter_protos_pristine(ctx);
+}
+
+static int js_append_map_iterator(JSContext *ctx, JSObject *dst, uint32_t *ppos, JSValueConst iter, JSValueConst method);
+
 static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
 {
     JSValue iterator, enumobj, method, value;
@@ -31472,10 +31548,10 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
             dst->u.array.count == pos && src != dst &&
             JS_VALUE_GET_TAG(dst->prop[0].u.value) == JS_TAG_INT &&
             (get_shape_prop(dst->shape)->flags & JS_PROP_WRITABLE) &&
-            js_array_iteration_pristine(ctx, src)) {
+            js_array_iteration_plain(ctx, src, &count32)) {
             uint32_t k, src_count = src->u.array.count;
-            uint32_t new_count = pos + src_count;
-            if (new_count >= pos) {
+            uint32_t new_count = pos + count32;
+            if (new_count >= pos && new_count <= INT32_MAX) {
                 if (js_array_ensure_generic(ctx, dst) < 0)
                     return -1;
                 /* an array with no storage yet (`[...a, ...b]` starts from `[]`) takes room for a few more appends at once */
@@ -31488,6 +31564,12 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
                     for (k = 0; k < src_count; k++)
                         JS_ARR_VALS(dst)[pos + k] = js_arr_elem_dup(src, k);
                 }
+                if (src->holey)
+                    for (k = 0; k < src_count; k++)
+                        if (js_array_slot_is_hole(JS_ARR_VALS(dst)[pos + k]))
+                            JS_ARR_VALS(dst)[pos + k] = JS_UNDEFINED;
+                for (k = src_count; k < count32; k++)
+                    JS_ARR_VALS(dst)[pos + k] = JS_UNDEFINED;
                 dst->u.array.count = new_count;
                 dst->prop[0].u.value = js_int32(new_count);
                 sp[-2] = js_int32(new_count);
@@ -31503,23 +31585,6 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
 
     /* XXX: further optimisations:
        - use ctx->array_proto_values?
-/* Can an iteration of arr give anything but its elements in order, with undefined for those it lacks? No code of the program's runs then. */
-static bool js_array_iteration_plain(JSContext *ctx, JSObject *arr, uint32_t *plen)
-{
-    JSObject *ap = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]);
-    uint32_t len;
-
-    if (arr->shape->proto != ap || arr->shape->prop_count != 1 || JS_VALUE_GET_TAG(arr->prop[0].u.value) != JS_TAG_INT)
-        return false;
-    *plen = len = (uint32_t)JS_VALUE_GET_INT(arr->prop[0].u.value);
-    if ((arr->holey || len != arr->u.array.count) &&
-        (!ctx->std_array_prototype || len < arr->u.array.count || len - arr->u.array.count > JS_ARRAY_HOLE_MAX_GAP))
-        return false;
-    return js_array_iter_protos_pristine(ctx);
-}
-
-static int js_append_map_iterator(JSContext *ctx, JSObject *dst, uint32_t *ppos, JSValueConst iter, JSValueConst method);
-
        - check if array_iterator_prototype next method is built-in and
          avoid constructing actual iterator object?
        - build this into js_for_of_start and use in all `for (x of o)` loops
@@ -31605,6 +31670,14 @@ static int js_append_map_iterator(JSContext *ctx, JSObject *dst, uint32_t *ppos,
         JS_FreeValue(ctx, enumobj);
         return -1;
     }
+    if (JS_VALUE_GET_TAG(sp[-3]) == JS_TAG_OBJECT) {
+        int r = js_append_map_iterator(ctx, JS_VALUE_GET_OBJ(sp[-3]), &pos, enumobj, method);
+
+        if (r < 0)
+            goto exception;
+        if (r > 0)
+            goto done;
+    }
     if (is_array_iterator
             &&  JS_IsCFunction(ctx, method, ft2.generic, 0)
             &&  js_get_fast_array(ctx, sp[-1], &arrp, &count32)) {
@@ -31636,6 +31709,7 @@ static int js_append_map_iterator(JSContext *ctx, JSObject *dst, uint32_t *ppos,
                 goto exception;
         }
     }
+done:
     /* Note: could raise an error if too many elements */
     sp[-2] = js_int32(pos);
     JS_FreeValue(ctx, enumobj);
@@ -31670,14 +31744,6 @@ static int js_adopt_shape(JSContext *ctx, JSObject *tp, JSObject *sp)
     if (Y_IS(tp)) y_promote_now(tp);
     old_sh = tp->shape;
     if (sh->prop_size != old_sh->prop_size) {
-    if (JS_VALUE_GET_TAG(sp[-3]) == JS_TAG_OBJECT) {
-        int r = js_append_map_iterator(ctx, JS_VALUE_GET_OBJ(sp[-3]), &pos, enumobj, method);
-
-        if (r < 0)
-            goto exception;
-        if (r > 0)
-            goto done;
-    }
         JSProperty *np = js_prop_grow(ctx, tp, sizeof(tp->prop[0]) * sh->prop_size);
         if (!np)
             return -1;
@@ -31709,7 +31775,6 @@ static int JS_CopyDataPropertiesFast(JSContext *ctx, JSValue target,
     JSShape *sh;
     JSShapeProperty *prs;
     uint32_t i;
-done:
 
     if (JS_VALUE_GET_TAG(source) != JS_TAG_OBJECT ||
         JS_VALUE_GET_TAG(target) != JS_TAG_OBJECT)
@@ -106398,6 +106463,7 @@ static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,
                                             JS_PROP_C_W_E | JS_PROP_THROW) < 0)
                 goto exception_close;
         }
+    walked: ;
     } else {
         arrayLike = JS_ToObject(ctx, items);
         if (JS_IsException(arrayLike))
@@ -106463,7 +106529,6 @@ static JSValue js_array_of(JSContext *ctx, JSValueConst this_val,
     }
     if (JS_IsException(obj))
         return JS_EXCEPTION;
-    walked: ;
 #if QJS_PACKED_ARRAYS
     /* The result starts as the int32 kind, so the appends below keep a run of numbers packed and
        the first other value unpacks it. A constructor's own result is left as it is. */
@@ -106734,14 +106799,36 @@ static JSObject *js_concat_direct_target(JSValueConst arr)
     return p;
 }
 
+/* Room for `more` elements from index n on in the new array p, whose elements may end before n: what is between them are holes then. 0: not in
+   this way; -1: no memory. */
+static int js_concat_room(JSContext *ctx, JSObject *p, int64_t n, int64_t more)
+{
+    uint32_t count = p->u.array.count, gap, i;
+
+    if (!JS_ARR_GENERIC(p) || count > n || n - count > JS_ARRAY_HOLE_MAX_GAP || n + more > INT32_MAX)
+        return 0;
+    if (p->u.array.u1.size < (uint32_t)(n + more) && expand_fast_array(ctx, p, (uint32_t)(n + more)) < 0)
+        return -1;
+    gap = (uint32_t)n - count;
+    if (gap != 0) {
+        for (i = 0; i < gap; i++)
+            JS_ARR_VALS(p)[count + i] = JS_UNINITIALIZED;
+        if (!p->holey) {
+            p->holey = 1;
+            p->u.array.hole_count = 0;
+        }
+        p->u.array.hole_count += gap;
+    }
+    return 1;
+}
+
 static int js_concat_direct_append(JSContext *ctx, JSObject *p, int64_t n,
                                    JSValueConst e)
 {
-    if (p->holey || !JS_ARR_GENERIC(p) || p->u.array.count != (uint32_t)n || n >= INT32_MAX)
-        return 0;
-    if (p->u.array.u1.size <= (uint32_t)n &&
-        expand_fast_array(ctx, p, (uint32_t)n + 1) < 0)
-        return -1;
+    int r = js_concat_room(ctx, p, n, 1);
+
+    if (r <= 0)
+        return r;
     JS_ARR_VALS(p)[n] = js_dup(e);
     p->u.array.count = (uint32_t)n + 1;
     set_value(ctx, &p->prop[0].u.value, js_int32(n + 1));
@@ -106751,23 +106838,45 @@ static int js_concat_direct_append(JSContext *ctx, JSObject *p, int64_t n,
 static int js_concat_direct_spread(JSContext *ctx, JSObject *p, int64_t n,
                                    JSValueConst e, int64_t len)
 {
-    JSValue *arrp;
-    uint32_t count32, i;
+    JSObject *q;
+    JSValue *src;
+    uint32_t have, i, holes = 0;
+    int r;
 
-    if (len <= 0)
+    if (len <= 0 || JS_VALUE_GET_TAG(e) != JS_TAG_OBJECT)
         return 0;
-    if (p->holey || !JS_ARR_GENERIC(p) || p->u.array.count != (uint32_t)n || n + len > INT32_MAX)
+    q = JS_VALUE_GET_OBJ(e);
+    if (q == p || q->class_id != JS_CLASS_ARRAY || !q->fast_array || !JS_ARR_GENERIC(q))
         return 0;
-    if (JS_VALUE_GET_TAG(e) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(e) == p)
+    have = q->u.array.count;
+    if (have > len)
         return 0;
-    if (!js_get_fast_array(ctx, e, &arrp, &count32) || (int64_t)count32 != len)
-        return 0;
-    if (p->u.array.u1.size < (uint32_t)(n + len) &&
-        expand_fast_array(ctx, p, (uint32_t)(n + len)) < 0)
-        return -1;
-    js_dup_values(JS_ARR_VALS(p) + n, arrp, len);
-    p->u.array.count = (uint32_t)(n + len);
-    set_value(ctx, &p->prop[0].u.value, js_int32(n + len));
+    if (q->holey || have != len) {
+        /* what it lacks its prototypes lack too */
+        if (q->shape->proto != JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) || !ctx->std_array_prototype || n + len > INT32_MAX)
+            return 0;
+        for (; have > 0 && js_array_slot_is_hole(JS_ARR_VALS(q)[have - 1]); have--)
+            ;
+        if (have == 0)
+            return 1;                   /* the length comes last */
+    }
+    r = js_concat_room(ctx, p, n, have);
+    if (r <= 0)
+        return r;
+    src = JS_ARR_VALS(q);
+    js_dup_values(JS_ARR_VALS(p) + n, src, have);
+    if (q->holey) {
+        for (i = 0; i < have; i++)
+            holes += js_array_slot_is_hole(src[i]);
+        if (holes != 0 && !p->holey) {
+            p->holey = 1;
+            p->u.array.hole_count = 0;
+        }
+        if (holes != 0)
+            p->u.array.hole_count += holes;
+    }
+    p->u.array.count = (uint32_t)(n + have);
+    set_value(ctx, &p->prop[0].u.value, js_int32(n + have));
     return 1;
 }
 
@@ -108295,6 +108404,60 @@ exception:
     return ret;
 }
 
+/* An array without elements whose length says `len`, that takes elements by a plain store. */
+static bool js_array_takes(const JSObject *ap, int64_t len)
+{
+    return ap->class_id == JS_CLASS_ARRAY && ap->fast_array && JS_ARR_GENERIC(ap) && !ap->holey && ap->extensible && ap->u.array.count == 0 &&
+           JS_VALUE_GET_TAG(ap->prop[0].u.value) == JS_TAG_INT && JS_VALUE_GET_INT(ap->prop[0].u.value) == len;
+}
+
+/* Copy the elements from `start` on, `n` of them with those that are not there, to the array ap (js_array_takes). p is an array, or the arguments
+   of a call; what it lacks its prototypes lack too. 0: not such a case; -1: no memory. */
+static int js_slice_with_holes(JSContext *ctx, JSObject *p, JSObject *ap, int64_t start, int64_t n)
+{
+    const JSValue *src;
+    JSValue *dst;
+    int64_t have, i;
+    uint32_t holes = 0;
+
+    if (n > INT32_MAX || start > INT32_MAX || !p->fast_array)
+        return 0;
+    have = start < p->u.array.count ? min_int64(n, p->u.array.count - start) : 0;
+    switch (p->class_id) {
+    case JS_CLASS_ARRAY:
+        if (!JS_ARR_GENERIC(p) || p->shape->proto != JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) || !ctx->std_array_prototype)
+            return 0;
+        for (; have > 0 && js_array_slot_is_hole(JS_ARR_VALS(p)[start + have - 1]); have--)
+            ;
+        break;
+    case JS_CLASS_ARGUMENTS: case JS_CLASS_MAPPED_ARGUMENTS:
+        if (have != n)
+            return 0;
+        break;
+    default:
+        return 0;
+    }
+    if (have > ap->u.array.u1.size && expand_fast_array(ctx, ap, (uint32_t)have))
+        return -1;
+    dst = JS_ARR_VALS(ap);
+    if (p->class_id == JS_CLASS_MAPPED_ARGUMENTS) {
+        for (i = 0; i < have; i++)
+            dst[i] = js_dup(*p->u.array.u.var_refs[start + i]->pvalue);
+    } else {
+        src = JS_ARR_VALS(p) + start;
+        js_dup_values(dst, src, (uint32_t)have);
+        if (p->class_id == JS_CLASS_ARRAY && p->holey)
+            for (i = 0; i < have; i++)
+                holes += js_array_slot_is_hole(src[i]);
+    }
+    ap->u.array.count = (uint32_t)have;
+    if (holes != 0) {
+        ap->holey = 1;
+        ap->u.array.hole_count = holes;
+    }
+    return 1;
+}
+
 static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv, int splice)
 {
@@ -108420,6 +108583,16 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
                 if (JS_CreateDataPropertyUint32Const(ctx, arr, n, arrp[k], JS_PROP_THROW) < 0)
                     goto exception;
             }
+        }
+    } else if (count > 0 && JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(arr) == JS_TAG_OBJECT &&
+               js_array_takes(JS_VALUE_GET_OBJ(arr), count)) {
+        int r = js_slice_with_holes(ctx, JS_VALUE_GET_OBJ(obj), JS_VALUE_GET_OBJ(arr), start, count);
+
+        if (r < 0)
+            goto exception;
+        if (r > 0) {
+            n = count;
+            k = final;
         }
     }
     /* Copy the remaining elements if any (handle case of inherited properties) */
@@ -109640,8 +109813,8 @@ static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val,
         goto done;
     {
         JSObject *ap = JS_VALUE_GET_OBJ(it->obj);
-        if (likely(ap->class_id == JS_CLASS_ARRAY && ap->fast_array &&
-                   !ap->holey && it->idx < ap->u.array.count)) {
+        if (likely(ap->class_id == JS_CLASS_ARRAY && ap->fast_array && it->idx < ap->u.array.count &&
+                   (!ap->holey || !js_array_slot_is_hole(JS_ARR_VALS_RD(ap)[it->idx])))) {
             uint32_t i2 = it->idx;
             it->idx = i2 + 1;
             *pdone = false;
@@ -113748,6 +113921,25 @@ static JSValue JS_NewUTF32String(JSContext *ctx, const uint32_t *buf, int len)
     return JS_EXCEPTION;
 }
 
+/* Do all characters of the string stay as they are, by a look at each alone? Below U+0300 none combines with another. */
+static bool js_string_is_normal(JSValueConst val, UnicodeNormalizationEnum type)
+{
+    JSString *s;
+    uint32_t i, c, lim = type == UNICODE_NFC ? 0x300 : type == UNICODE_NFKC ? 0x100 : 0xc0;
+    /* from U+00A0 to U+00BE: those that stand for others */
+    const uint32_t compat = type == UNICODE_NFKC || type == UNICODE_NFKD ? 0x773c8501 : 0;
+
+    if (JS_VALUE_GET_TAG(val) != JS_TAG_STRING)
+        return false;
+    s = JS_VALUE_GET_STRING(val);
+    for (i = 0; i < s->len; i++) {
+        c = string_get(s, i);
+        if (c >= lim || (c - 0xa0 < 32 && (compat >> (c - 0xa0) & 1)))
+            return false;
+    }
+    return true;
+}
+
 static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
                                    int argc, JSValueConst *argv)
 {
@@ -113792,6 +113984,12 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
         JS_FreeCString(ctx, form);
     }
 
+    if (js_string_is_normal(val, n_type))
+        return val;
+    buf_len = JS_ToUTF32String(ctx, &buf, val);
+    JS_FreeValue(ctx, val);
+    if (buf_len < 0)
+        return JS_EXCEPTION;
     out_len = unicode_normalize(&out_buf, buf, buf_len, n_type,
                                 ctx->rt, js_dbuf_realloc_rt);
     js_free(ctx, buf);
@@ -113968,25 +114166,6 @@ static const JSCFunctionListEntry js_string_proto_funcs[] = {
     JS_CFUNC_MAGIC_DEF("toUpperCase", 0, js_string_toLowerCase, 0 ),
     JS_CFUNC_MAGIC_DEF("toLocaleLowerCase", 0, js_string_toLowerCase, 1 ),
     JS_CFUNC_MAGIC_DEF("toLocaleUpperCase", 0, js_string_toLowerCase, 0 ),
-/* Do all characters of the string stay as they are, by a look at each alone? Below U+0300 none combines with another. */
-static bool js_string_is_normal(JSValueConst val, UnicodeNormalizationEnum type)
-{
-    JSString *s;
-    uint32_t i, c, lim = type == UNICODE_NFC ? 0x300 : type == UNICODE_NFKC ? 0x100 : 0xc0;
-    /* from U+00A0 to U+00BE: those that stand for others */
-    const uint32_t compat = type == UNICODE_NFKC || type == UNICODE_NFKD ? 0x773c8501 : 0;
-
-    if (JS_VALUE_GET_TAG(val) != JS_TAG_STRING)
-        return false;
-    s = JS_VALUE_GET_STRING(val);
-    for (i = 0; i < s->len; i++) {
-        c = string_get(s, i);
-        if (c >= lim || (c - 0xa0 < 32 && (compat >> (c - 0xa0) & 1)))
-            return false;
-    }
-    return true;
-}
-
     JS_CFUNC_MAGIC_DEF("[Symbol.iterator]", 0, js_create_array_iterator, JS_ITERATOR_KIND_VALUE | 4 ),
     /* ES6 Annex B 2.3.2 etc. */
     JS_CFUNC_MAGIC_DEF("anchor", 1, js_string_CreateHTML, magic_string_anchor ),
@@ -114036,12 +114215,6 @@ static double js_fmax(double a, double b)
         return a1.d;
     } else {
         return a < b ? b : a;
-    if (js_string_is_normal(val, n_type))
-        return val;
-    buf_len = JS_ToUTF32String(ctx, &buf, val);
-    JS_FreeValue(ctx, val);
-    if (buf_len < 0)
-        return JS_EXCEPTION;
     }
 }
 
@@ -123434,6 +123607,79 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
     }
 }
 
+/* Append what is left in the map's or set's iterator to the array dst, whose elements end at `pos`, when `method` is its own next(). The iterator
+   is at its end after that. -1: exception, 0: not such a case. */
+static int js_append_map_iterator(JSContext *ctx, JSObject *dst, uint32_t *ppos, JSValueConst iter, JSValueConst method)
+{
+    JSObject *f, *o;
+    JSMapIteratorData *it;
+    JSMapState *ms;
+    JSMapRecord *mr;
+    struct list_head *el;
+    JSValue val;
+    int magic, done;
+
+    if (JS_VALUE_GET_TAG(iter) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(method) != JS_TAG_OBJECT)
+        return 0;
+    o = JS_VALUE_GET_OBJ(iter);
+    f = JS_VALUE_GET_OBJ(method);
+    if ((o->class_id != JS_CLASS_MAP_ITERATOR && o->class_id != JS_CLASS_SET_ITERATOR) || f->class_id != JS_CLASS_C_FUNCTION ||
+        f->u.cfunc.cproto != JS_CFUNC_iterator_next || f->u.cfunc.c_function.iterator_next != js_map_iterator_next)
+        return 0;
+    magic = o->class_id - JS_CLASS_MAP_ITERATOR;
+    if (f->u.cfunc.magic != magic || dst->class_id != JS_CLASS_ARRAY || !dst->fast_array || dst->holey || !dst->extensible ||
+        dst->u.array.count != *ppos || JS_VALUE_GET_TAG(dst->prop[0].u.value) != JS_TAG_INT ||
+        (uint32_t)JS_VALUE_GET_INT(dst->prop[0].u.value) != *ppos || !(get_shape_prop(dst->shape)->flags & JS_PROP_WRITABLE))
+        return 0;
+    if (js_array_ensure_generic(ctx, dst) < 0)
+        return -1;
+    it = o->u.map_iterator_data;
+    if (it == NULL || JS_IsUndefined(it->obj))
+        return 0;
+    ms = JS_VALUE_GET_OBJ(it->obj)->u.map_state;
+    if (ms->record_count > (uint32_t)INT32_MAX - *ppos)
+        return 0;
+    if (*ppos + ms->record_count > dst->u.array.u1.size && expand_fast_array(ctx, dst, *ppos + ms->record_count))
+        return -1;
+    if (it->kind != JS_ITERATOR_KIND_KEY_AND_VALUE) {
+        /* keys or values: straight from the records, all of which fit; the last one is left for next(), which ends the iterator */
+        bool value = it->kind == JS_ITERATOR_KIND_VALUE && magic == 0;
+        uint32_t n = *ppos;
+
+        el = it->cur_record ? it->cur_record->link.next : ms->scan_start ? ms->scan_start : ms->records.next;
+        for (; el != &ms->records && n < dst->u.array.u1.size; el = el->next) {
+            mr = list_entry(el, JSMapRecord, link);
+            if (!mr->empty) {
+                JS_ARR_VALS(dst)[n++] = js_dup(value ? mr->value : mr->key);
+                if (el->next == &ms->records)
+                    break;
+            }
+        }
+        if (n != *ppos) {
+            mr = list_entry(el == &ms->records ? el->prev : el, JSMapRecord, link);
+            if (it->cur_record != mr) {
+                mr->ref_count++;
+                if (it->cur_record)
+                    map_decref_record(ctx->rt, it->cur_record);
+                it->cur_record = mr;
+            }
+            dst->u.array.count = n;
+            dst->prop[0].u.value = js_int32(n);
+            *ppos = n;
+        }
+    }
+    for (;;) {
+        val = js_map_iterator_next(ctx, iter, 0, NULL, &done, magic);
+        if (JS_IsException(val))
+            return -1;
+        if (done)
+            return 1;
+        if (add_fast_array_element(ctx, dst, val, JS_PROP_THROW) < 0)
+            return -1;
+        ++*ppos;
+    }
+}
+
 static JSValue js_map_read(BCReaderState *s, int magic)
 {
     JSContext *ctx = s->ctx;
@@ -123607,79 +123853,6 @@ static JSValue js_set_isDisjointFrom(JSContext *ctx, JSValueConst this_val,
             goto exception;
         found = false;
         for (;;) {
-/* Append what is left in the map's or set's iterator to the array dst, whose elements end at `pos`, when `method` is its own next(). The iterator
-   is at its end after that. -1: exception, 0: not such a case. */
-static int js_append_map_iterator(JSContext *ctx, JSObject *dst, uint32_t *ppos, JSValueConst iter, JSValueConst method)
-{
-    JSObject *f, *o;
-    JSMapIteratorData *it;
-    JSMapState *ms;
-    JSMapRecord *mr;
-    struct list_head *el;
-    JSValue val;
-    int magic, done;
-
-    if (JS_VALUE_GET_TAG(iter) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(method) != JS_TAG_OBJECT)
-        return 0;
-    o = JS_VALUE_GET_OBJ(iter);
-    f = JS_VALUE_GET_OBJ(method);
-    if ((o->class_id != JS_CLASS_MAP_ITERATOR && o->class_id != JS_CLASS_SET_ITERATOR) || f->class_id != JS_CLASS_C_FUNCTION ||
-        f->u.cfunc.cproto != JS_CFUNC_iterator_next || f->u.cfunc.c_function.iterator_next != js_map_iterator_next)
-        return 0;
-    magic = o->class_id - JS_CLASS_MAP_ITERATOR;
-    if (f->u.cfunc.magic != magic || dst->class_id != JS_CLASS_ARRAY || !dst->fast_array || dst->holey || !dst->extensible ||
-        dst->u.array.count != *ppos || JS_VALUE_GET_TAG(dst->prop[0].u.value) != JS_TAG_INT ||
-        (uint32_t)JS_VALUE_GET_INT(dst->prop[0].u.value) != *ppos || !(get_shape_prop(dst->shape)->flags & JS_PROP_WRITABLE))
-        return 0;
-    if (js_array_ensure_generic(ctx, dst) < 0)
-        return -1;
-    it = o->u.map_iterator_data;
-    if (it == NULL || JS_IsUndefined(it->obj))
-        return 0;
-    ms = JS_VALUE_GET_OBJ(it->obj)->u.map_state;
-    if (ms->record_count > (uint32_t)INT32_MAX - *ppos)
-        return 0;
-    if (*ppos + ms->record_count > dst->u.array.u1.size && expand_fast_array(ctx, dst, *ppos + ms->record_count))
-        return -1;
-    if (it->kind != JS_ITERATOR_KIND_KEY_AND_VALUE) {
-        /* keys or values: straight from the records, all of which fit; the last one is left for next(), which ends the iterator */
-        bool value = it->kind == JS_ITERATOR_KIND_VALUE && magic == 0;
-        uint32_t n = *ppos;
-
-        el = it->cur_record ? it->cur_record->link.next : ms->scan_start ? ms->scan_start : ms->records.next;
-        for (; el != &ms->records && n < dst->u.array.u1.size; el = el->next) {
-            mr = list_entry(el, JSMapRecord, link);
-            if (!mr->empty) {
-                JS_ARR_VALS(dst)[n++] = js_dup(value ? mr->value : mr->key);
-                if (el->next == &ms->records)
-                    break;
-            }
-        }
-        if (n != *ppos) {
-            mr = list_entry(el == &ms->records ? el->prev : el, JSMapRecord, link);
-            if (it->cur_record != mr) {
-                mr->ref_count++;
-                if (it->cur_record)
-                    map_decref_record(ctx->rt, it->cur_record);
-                it->cur_record = mr;
-            }
-            dst->u.array.count = n;
-            dst->prop[0].u.value = js_int32(n);
-            *ppos = n;
-        }
-    }
-    for (;;) {
-        val = js_map_iterator_next(ctx, iter, 0, NULL, &done, magic);
-        if (JS_IsException(val))
-            return -1;
-        if (done)
-            return 1;
-        if (add_fast_array_element(ctx, dst, val, JS_PROP_THROW) < 0)
-            return -1;
-        ++*ppos;
-    }
-}
-
             item = JS_IteratorNext(ctx, iter, next, 0, NULL, &done);
             if (JS_IsException(item))
                 goto exception;
