@@ -27,7 +27,7 @@ typedef struct JSImRxMade {
 
 /* A routine that is in the file once (jj_shared). */
 typedef struct JSImShared {
-    uint32_t key, len, code_at;
+    uint32_t key, len, code_at, calls;
     size_t code;                    /* in the buffer */
 } JSImShared;
 
@@ -1272,6 +1272,7 @@ static int im_shared(JSImSave *K)
             for (k = 0; k < K->nshared && K->shared[k].key != key; k++)
                 ;
             if (k < K->nshared) {
+                K->shared[k].calls++;
                 K->made[i].shared[j].helper = k;
                 continue;
             }
@@ -1279,6 +1280,7 @@ static int im_shared(JSImSave *K)
             if (code == NULL || !im_grow(K, &K->shared, sizeof(K->shared[0]), &K->cshared, K->nshared + 1))
                 return 0;
             K->shared[k].key = key;
+            K->shared[k].calls = 1;
             K->shared[k].len = len;
             K->shared[k].code = K->code.n;
             if (!im_put(&K->code, code, len))
@@ -1419,7 +1421,7 @@ static int im_write(JSImSave *K)
             shared += K->shared[i].len;
         if (K->J->stats > 3)
             for (i = 0; i < K->nshared; i++)
-                fprintf(stderr, "jit: routine %08x: %u bytes\n", K->shared[i].key, K->shared[i].len);
+                fprintf(stderr, "jit: routine %08x: %u bytes, %u calls\n", K->shared[i].key, K->shared[i].len, K->shared[i].calls);
         if (K->J->stats)
             fprintf(stderr, "jit: wrote %u pieces and %u matchers: code %zu (%u routines %zu), tables %zu, records %zu, %u entities %zu, %u nodes %zu, names %zu; %u not made (%u unnamed), %u things dropped\n",
                     K->nmade, K->nrx, c, K->nshared, shared, t, recs, K->nent, K->nent * sizeof(K->ent[0]), nnode, nnode * sizeof(*node) + K->nsig * sizeof(K->sig[0]), blob.n + 4 * K->natom,
