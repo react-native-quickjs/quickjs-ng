@@ -31503,6 +31503,23 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
 
     /* XXX: further optimisations:
        - use ctx->array_proto_values?
+/* Can an iteration of arr give anything but its elements in order, with undefined for those it lacks? No code of the program's runs then. */
+static bool js_array_iteration_plain(JSContext *ctx, JSObject *arr, uint32_t *plen)
+{
+    JSObject *ap = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]);
+    uint32_t len;
+
+    if (arr->shape->proto != ap || arr->shape->prop_count != 1 || JS_VALUE_GET_TAG(arr->prop[0].u.value) != JS_TAG_INT)
+        return false;
+    *plen = len = (uint32_t)JS_VALUE_GET_INT(arr->prop[0].u.value);
+    if ((arr->holey || len != arr->u.array.count) &&
+        (!ctx->std_array_prototype || len < arr->u.array.count || len - arr->u.array.count > JS_ARRAY_HOLE_MAX_GAP))
+        return false;
+    return js_array_iter_protos_pristine(ctx);
+}
+
+static int js_append_map_iterator(JSContext *ctx, JSObject *dst, uint32_t *ppos, JSValueConst iter, JSValueConst method);
+
        - check if array_iterator_prototype next method is built-in and
          avoid constructing actual iterator object?
        - build this into js_for_of_start and use in all `for (x of o)` loops
@@ -31653,6 +31670,14 @@ static int js_adopt_shape(JSContext *ctx, JSObject *tp, JSObject *sp)
     if (Y_IS(tp)) y_promote_now(tp);
     old_sh = tp->shape;
     if (sh->prop_size != old_sh->prop_size) {
+    if (JS_VALUE_GET_TAG(sp[-3]) == JS_TAG_OBJECT) {
+        int r = js_append_map_iterator(ctx, JS_VALUE_GET_OBJ(sp[-3]), &pos, enumobj, method);
+
+        if (r < 0)
+            goto exception;
+        if (r > 0)
+            goto done;
+    }
         JSProperty *np = js_prop_grow(ctx, tp, sizeof(tp->prop[0]) * sh->prop_size);
         if (!np)
             return -1;
@@ -31684,6 +31709,7 @@ static int JS_CopyDataPropertiesFast(JSContext *ctx, JSValue target,
     JSShape *sh;
     JSShapeProperty *prs;
     uint32_t i;
+done:
 
     if (JS_VALUE_GET_TAG(source) != JS_TAG_OBJECT ||
         JS_VALUE_GET_TAG(target) != JS_TAG_OBJECT)
@@ -106341,7 +106367,19 @@ static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,
         stack[0] = js_dup(items);
         if (js_for_of_start(ctx, &stack[1], false))
             goto exception;
-        for (k = 0;; k++) {
+        k = 0;
+        if (!mapping && JS_VALUE_GET_TAG(r) == JS_TAG_OBJECT) {
+            uint32_t pos = 0;
+
+            done = js_append_map_iterator(ctx, JS_VALUE_GET_OBJ(r), &pos, stack[0], stack[1]);
+            if (done < 0)
+                goto exception;
+            if (done > 0) {
+                k = pos;
+                goto walked;
+            }
+        }
+        for (;; k++) {
             v = JS_IteratorNext(ctx, stack[0], stack[1], 0, NULL, &done);
             if (JS_IsException(v))
                 goto exception; /* an abrupt next() is not closed (IteratorStepValue) */
@@ -106425,6 +106463,7 @@ static JSValue js_array_of(JSContext *ctx, JSValueConst this_val,
     }
     if (JS_IsException(obj))
         return JS_EXCEPTION;
+    walked: ;
 #if QJS_PACKED_ARRAYS
     /* The result starts as the int32 kind, so the appends below keep a run of numbers packed and
        the first other value unpacks it. A constructor's own result is left as it is. */
@@ -123568,6 +123607,79 @@ static JSValue js_set_isDisjointFrom(JSContext *ctx, JSValueConst this_val,
             goto exception;
         found = false;
         for (;;) {
+/* Append what is left in the map's or set's iterator to the array dst, whose elements end at `pos`, when `method` is its own next(). The iterator
+   is at its end after that. -1: exception, 0: not such a case. */
+static int js_append_map_iterator(JSContext *ctx, JSObject *dst, uint32_t *ppos, JSValueConst iter, JSValueConst method)
+{
+    JSObject *f, *o;
+    JSMapIteratorData *it;
+    JSMapState *ms;
+    JSMapRecord *mr;
+    struct list_head *el;
+    JSValue val;
+    int magic, done;
+
+    if (JS_VALUE_GET_TAG(iter) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(method) != JS_TAG_OBJECT)
+        return 0;
+    o = JS_VALUE_GET_OBJ(iter);
+    f = JS_VALUE_GET_OBJ(method);
+    if ((o->class_id != JS_CLASS_MAP_ITERATOR && o->class_id != JS_CLASS_SET_ITERATOR) || f->class_id != JS_CLASS_C_FUNCTION ||
+        f->u.cfunc.cproto != JS_CFUNC_iterator_next || f->u.cfunc.c_function.iterator_next != js_map_iterator_next)
+        return 0;
+    magic = o->class_id - JS_CLASS_MAP_ITERATOR;
+    if (f->u.cfunc.magic != magic || dst->class_id != JS_CLASS_ARRAY || !dst->fast_array || dst->holey || !dst->extensible ||
+        dst->u.array.count != *ppos || JS_VALUE_GET_TAG(dst->prop[0].u.value) != JS_TAG_INT ||
+        (uint32_t)JS_VALUE_GET_INT(dst->prop[0].u.value) != *ppos || !(get_shape_prop(dst->shape)->flags & JS_PROP_WRITABLE))
+        return 0;
+    if (js_array_ensure_generic(ctx, dst) < 0)
+        return -1;
+    it = o->u.map_iterator_data;
+    if (it == NULL || JS_IsUndefined(it->obj))
+        return 0;
+    ms = JS_VALUE_GET_OBJ(it->obj)->u.map_state;
+    if (ms->record_count > (uint32_t)INT32_MAX - *ppos)
+        return 0;
+    if (*ppos + ms->record_count > dst->u.array.u1.size && expand_fast_array(ctx, dst, *ppos + ms->record_count))
+        return -1;
+    if (it->kind != JS_ITERATOR_KIND_KEY_AND_VALUE) {
+        /* keys or values: straight from the records, all of which fit; the last one is left for next(), which ends the iterator */
+        bool value = it->kind == JS_ITERATOR_KIND_VALUE && magic == 0;
+        uint32_t n = *ppos;
+
+        el = it->cur_record ? it->cur_record->link.next : ms->scan_start ? ms->scan_start : ms->records.next;
+        for (; el != &ms->records && n < dst->u.array.u1.size; el = el->next) {
+            mr = list_entry(el, JSMapRecord, link);
+            if (!mr->empty) {
+                JS_ARR_VALS(dst)[n++] = js_dup(value ? mr->value : mr->key);
+                if (el->next == &ms->records)
+                    break;
+            }
+        }
+        if (n != *ppos) {
+            mr = list_entry(el == &ms->records ? el->prev : el, JSMapRecord, link);
+            if (it->cur_record != mr) {
+                mr->ref_count++;
+                if (it->cur_record)
+                    map_decref_record(ctx->rt, it->cur_record);
+                it->cur_record = mr;
+            }
+            dst->u.array.count = n;
+            dst->prop[0].u.value = js_int32(n);
+            *ppos = n;
+        }
+    }
+    for (;;) {
+        val = js_map_iterator_next(ctx, iter, 0, NULL, &done, magic);
+        if (JS_IsException(val))
+            return -1;
+        if (done)
+            return 1;
+        if (add_fast_array_element(ctx, dst, val, JS_PROP_THROW) < 0)
+            return -1;
+        ++*ppos;
+    }
+}
+
             item = JS_IteratorNext(ctx, iter, next, 0, NULL, &done);
             if (JS_IsException(item))
                 goto exception;
