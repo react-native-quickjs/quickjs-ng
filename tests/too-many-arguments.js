@@ -20,7 +20,7 @@ for (const [n, want] of [[300, "300:299"], [65535, "65535:65534"], [65536, "Rang
         if (typeof bound === "function")
             assert(attempt(() => bound(...a.slice(n - 200))), want);
         const twice = f.bind(null, ...list(100)).bind(null, ...list(100));
-        if (some.length <= 65535 - 200)
+        if (n < 65535) // each of the two hands on a copy: too much for the default stack where a value has 16 bytes
             assert(attempt(() => twice(...some)).split(":")[0], want.split(":")[0]);
     }
     const count = want === "RangeError" ? want : n;
