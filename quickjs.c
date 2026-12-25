@@ -8171,6 +8171,20 @@ static JSAtom __JS_NewAtomInit(JSRuntime *rt, const char *str, int len,
 
 // XXX: `str` must be raw 8-bit contents. No UTF-8 encoded strings
 /* `h` is hash_string8 of the characters, from JS_ATOM_TYPE_STRING. */
+/* memcmp(a, b, len) == 0, for names: most are short */
+static inline bool js_same_bytes(const uint8_t *a, const uint8_t *b, size_t len)
+{
+    if (len > 16)
+        return memcmp(a, b, len) == 0;
+    if (len >= 8)
+        return ((get_u64(a) ^ get_u64(b)) | (get_u64(a + len - 8) ^ get_u64(b + len - 8))) == 0;
+    if (len >= 4)
+        return ((get_u32(a) ^ get_u32(b)) | (get_u32(a + len - 4) ^ get_u32(b + len - 4))) == 0;
+    if (len >= 2)
+        return ((get_u16(a) ^ get_u16(b)) | (a[len - 1] ^ b[len - 1])) == 0;
+    return len == 0 || *a == *b;
+}
+
 static inline JSAtom js_find_atom_hashed(JSRuntime *rt, const char *str, size_t len, uint32_t h)
 {
     uint32_t h1, i;
@@ -8185,7 +8199,7 @@ static inline JSAtom js_find_atom_hashed(JSRuntime *rt, const char *str, size_t 
             p->atom_type == JS_ATOM_TYPE_STRING &&
             p->len == len &&
             p->is_wide_char == 0 &&
-            (len == 1 ? *str8(p) == (uint8_t)*str : memcmp(str8(p), str, len) == 0)) {
+            js_same_bytes(str8(p), (const uint8_t *)str, len)) {
             if (!__JS_AtomIsConst(i))
                 JS_REF_COUNT(p)++;
             return i;
@@ -58795,6 +58809,24 @@ static JSAtom parse_ident(JSParseState *s, const uint8_t **pp,
 }
 
 
+/* The first byte in [q, end) that a comment is looked at for: `stop`, the end of a line, a zero or what is not ASCII; `end` when there is none. */
+static const uint8_t *js_scan_comment(const uint8_t *q, const uint8_t *end, uint8_t stop)
+{
+#ifdef JS_SIMD
+    while (end - q >= 16) {
+        js_u8x16 x = js_u8x16_load(q);
+        int i = js_u8x16_first((js_u8x16)(x == stop) | (js_u8x16)(x == '\n') | (js_u8x16)(x == '\r') | (js_u8x16)(x == 0) |
+                               (js_u8x16)(x >= 0x80));
+        if (i < 16)
+            return q + i;
+        q += 16;
+    }
+#endif
+    while (q < end && *q != stop && *q != '\n' && *q != '\r' && *q != 0 && *q < 0x80)
+        q++;
+    return q;
+}
+
 static __exception int next_token(JSParseState *s)
 {
     const uint8_t *p, *p_next;
@@ -58847,21 +58879,26 @@ static __exception int next_token(JSParseState *s)
     line_terminator:
         s->line_start = p;
         s->eol = &p[-1];
-        s->mark = p;
         s->got_lf = true;
         s->line_num++;
-        goto redo;
+        goto skip_spaces;
     case '\f':
     case '\v':
     case ' ':
     case '\t':
-        s->mark = ++p;
+        p++;
+    skip_spaces:
+        /* the source ends with a zero byte */
+        while (*p == ' ' || *p == '\t')
+            p++;
+        s->mark = p;
         goto redo;
     case '/':
         if (p[1] == '*') {
             /* comment */
             p += 2;
             for(;;) {
+                p = js_scan_comment(p, s->buf_end, '*');
                 if (*p == '\0' && p >= s->buf_end) {
                     js_parse_error(s, "unexpected end of comment");
                     goto fail;
@@ -58897,6 +58934,7 @@ static __exception int next_token(JSParseState *s)
             p += 2;
         skip_line_comment:
             for(;;) {
+                p = js_scan_comment(p, s->buf_end, '\n');
                 if (*p == '\0' && p >= s->buf_end)
                     break;
                 if (*p == '\r' || *p == '\n')
@@ -60199,10 +60237,15 @@ static void emit_source_loc_at(JSParseState *s, int line_num, int col_num)
     if (fd->source_loc_pos >= 0 && get_u32(bc->buf + fd->source_loc_pos + 1) == line_num &&
         get_u32(bc->buf + fd->source_loc_pos + 5) == col_num)
         return;
-    fd->source_loc_pos = dbuf_claim(bc, 9) ? -1 : (int)bc->size;
-    dbuf_putc(bc, OP_source_loc);
-    dbuf_put_u32(bc, line_num);
-    dbuf_put_u32(bc, col_num);
+    if (unlikely(dbuf_claim(bc, 9))) {
+        fd->source_loc_pos = -1;
+        return; /* the buffer has the error */
+    }
+    fd->source_loc_pos = bc->size;
+    bc->buf[bc->size] = OP_source_loc;
+    put_u32(bc->buf + bc->size + 1, line_num);
+    put_u32(bc->buf + bc->size + 5, col_num);
+    bc->size += 9;
 }
 
 static void emit_source_loc(JSParseState *s)
