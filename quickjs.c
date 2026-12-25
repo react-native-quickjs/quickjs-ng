@@ -16887,7 +16887,9 @@ static bool js_gc_full_due(JSRuntime *rt)
    swept to be garbage is paced as before. After one that did not, the program is building a live structure and the next sweep would mostly
    walk live objects, so it waits until the collector's total cost is under a sixteenth of the time the runtime has run (plus a small allowance),
    judging the sweep's cost by the bytes it would walk; the heap growing to eight times what the last collection left (and past 192 MB), or nearing a memory limit,
-   ends the wait. A refused request moves the threshold up with the heap. QJS_GC_NOADMIT=1 admits every request. */
+   ends the wait. The first young collection after a full one is let through: the full one swept what the program had built until then, which says
+   nothing about what was allocated since, and a wait does not end by itself while the heap grows faster than the allowance.
+   A refused request moves the threshold up with the heap. QJS_GC_NOADMIT=1 admits every request. */
 #define GC_ADMIT_CYC_PER_BYTE 3
 static bool js_gc_pick_young(JSRuntime *rt);
 #define GC_ADMIT_ALLOWANCE    ((uint64_t)20000000)
@@ -16909,7 +16911,10 @@ static bool js_gc_admit(JSRuntime *rt)
         return true;
     window = js_gc_pick_young(rt) ? (size > rt->gc_after_last ? size - rt->gc_after_last : 0) : size;
     est = (uint64_t)window * GC_ADMIT_CYC_PER_BYTE;
-    budget = (js_cycles() - rt->gc_t0) / 16 + GC_ADMIT_ALLOWANCE;
+    budget = js_cycles() - rt->gc_t0;
+    if (rt->gc_young_streak == 0 && js_gc_pick_young(rt) && est <= budget / 4)
+        return true;
+    budget = budget / 16 + GC_ADMIT_ALLOWANCE;
     if (rt->gc_spent + est <= budget)
         return true;
     GC_STAT_COUNT(gc_admit_refused);
