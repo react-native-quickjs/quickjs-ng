@@ -260,12 +260,51 @@ static void im_look(JSImSave *K, JSObject *p, uint32_t no, uint32_t cost)
             im_reach(K, p->u.array.u.values[i], IE_ELEM, no, (uint32_t)i, cost + 6);
 }
 
+static void im_count_held(const JSImSave *K, uint32_t *held, JSValue v)
+{
+    const JSFunctionBytecode *b = jit_bc_of(v);
+
+    if (b != NULL && b->jit_no != 0 && b->jit_self == JS_VALUE_GET_OBJ(v))
+        held[b->jit_no - 1]++;
+}
+
+/* How many of the references to the only function object of each function compiled code and what it is made from have. One without any other is
+   gone in a run that has not compiled anything, and so is all that would be found through it. NULL: no memory. */
+static uint32_t *im_held(const JSImSave *K)
+{
+    uint32_t *held = calloc(K->ntree + 1, sizeof(*held)), i;
+    struct list_head *el;
+    int k;
+
+    if (held == NULL)
+        return NULL;
+    for (k = 0; k < 2; k++)
+        list_for_each(el, k ? &K->J->dead : &K->J->codes) {
+            const JSJitCode *co = list_entry(el, JSJitCode, link);
+
+            for (i = 0; i < co->refs.nv; i++)
+                im_count_held(K, held, co->refs.v[i]);
+        }
+    list_for_each(el, &K->J->fns) {
+        const JSJitFn *jf = list_entry(el, JSJitFn, link);
+
+        for (i = 0; i < jf->ncalls; i++)
+            for (k = 0; k < JC_WAYS; k++)
+                if (jf->calls[i].t[k].fobj != NULL)
+                    im_count_held(K, held, JIT_OBJVAL(jf->calls[i].t[k].fobj));
+        for (i = 0; i < jf->ngets; i++)
+            if (jf->gets[i].holder != NULL)
+                im_count_held(K, held, JIT_OBJVAL(jf->gets[i].holder));
+    }
+    return held;
+}
+
 /* Give a name to everything the heap has that is not too far away. */
 static void im_scan(JSImSave *K)
 {
     JSContext *ctx = K->ctx;
     JSJit *J = K->J;
-    uint32_t i, c, q;
+    uint32_t i, c, q, *held = im_held(K);
 
     for (i = 1; i < IM_LAY_COUNT; i++)
         im_name(K, (const void *)(uintptr_t)(im_lay(&K->job->lay, i) & 0xffffffffffffull), IE_LAY, 0, 0, i, 0);
@@ -289,9 +328,10 @@ static void im_scan(JSImSave *K)
         if (b == NULL || b->realm != ctx)
             continue;
         no = im_name(K, b, IE_FN, 0, 0, i, 0);
-        if (b->jit_self != NULL && b->jit_clos == 1 && no != 0)
+        if (b->jit_self != NULL && b->jit_clos == 1 && no != 0 && (held == NULL || (uint32_t)JS_REF_COUNT(b->jit_self) > held[i]))
             im_reach(K, JIT_OBJVAL(b->jit_self), IE_ONLY, no, 0, 1);
     }
+    free(held);
     for (c = 0; c < IM_COSTS && !K->oom; c++)
         for (q = 0; q < K->nq[c] && !K->oom; q++) {
             uint32_t no = K->queue[c][q];
