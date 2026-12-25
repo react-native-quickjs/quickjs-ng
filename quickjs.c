@@ -3953,7 +3953,12 @@ __attribute__((destructor)) static void spl_cnt_dump(void){ static const char *n
 #else
 #define SPL_K(k) ((void)0)
 #endif
+/* Where the nursery lies. A compiled unit tests for the same range (Q2_YREG in the generator's prelude). */
+#if defined(__aarch64__)
+#define Y_BASE 0x4000000000ull      /* many arm64 kernels, those of most Android phones among them, give a process addresses of 39 bits */
+#else
 #define Y_BASE 0x400000000000ull
+#endif
 #ifdef Y_OFF
 #define Y_REG(p) 0
 #else
