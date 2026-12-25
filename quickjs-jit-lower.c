@@ -145,6 +145,7 @@ typedef struct L {
 #if QJS_WASM
     int bare;                       /* it has no frame */
     uint32_t wtrap[16];             /* labels of the stubs for traps, plus one */
+    struct { uint32_t label, to; } *wpads;      /* where exceptions come to, by the number of the block that catches: a label plus one, and the block for them */
     JJ_VEC(LWPoll) wpolls;
     JJ_VEC(LWNear) wnears;
     JJ_VEC(LWTable) wtables;
@@ -2824,6 +2825,14 @@ static void emit_branch(L *l, uint32_t n, uint32_t nextb)
     uint32_t t = b->succ[0], f = b->succ[1], cmp;
     int inv = 0, cc;
 
+#if QJS_WASM
+    if (l->g->wasm && x->aux != 0) {
+        l->wpads[x->aux].to = f;
+        if (t != nextb)
+            ja_jmp(&l->A, l->blabel[t]);
+        return;
+    }
+#endif
     if (fusable(l, n, &cmp, &inv)) {
         JNode *c = jj_at(l->g, cmp);
 
@@ -4902,6 +4911,10 @@ int jj_lower(JGraph *g, JAlloc *al, JJOutput *out)
             /* calls that did not return have lost what the caller has in them */
             l->used_g |= JJ_GPR_CALLEE;
             l->used_f |= JJ_FPR_CALLEE;
+            l->wpads = jj_alloc(g->a, ((size_t)g->wcalls.n + 1) * sizeof(*l->wpads));
+            if (l->wpads == NULL)
+                return 0;
+            memset(l->wpads, 0, ((size_t)g->wcalls.n + 1) * sizeof(*l->wpads));
         }
         l->total = al->nslots + g->wlocals + (uint32_t)(__builtin_popcount(WASM_SAVED_G(l)) + __builtin_popcount(WASM_SAVED_F(l)));
     }

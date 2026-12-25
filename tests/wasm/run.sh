@@ -34,6 +34,10 @@ if [ "$("$qjs" -e 'console.log(WebAssembly.validate(new Uint8Array([0, 97, 115, 
     done
     "$qjs" "$dir/gc-fuzz.js" 1 60 bytes || fail "gc-fuzz, damaged modules"
 fi
+# throwing through compiled and interpreted functions by turns
+QJS_WASM_LAZY=3 "$qjs" "$dir/exceptions.js" || fail "exceptions (QJS_WASM_LAZY=3)"
+QJS_WASM_LAZY=3 "$qjs" "$dir/exn-fuzz.js" 1 300 >"$work/exn3" || fail "exn-fuzz (QJS_WASM_LAZY=3)"
+cmp "$work/exn0" "$work/exn3" || fail "exn-fuzz: compiled, and by turns"
 "$qjs" "$dir/fuzz.js" 1 200 bytes >/dev/null || fail "fuzz, damaged modules"
 QJS_WASM_LAZY=0 "$qjs" "$dir/exn-fuzz.js" 1 200 bytes || fail "exn-fuzz, damaged modules"
 

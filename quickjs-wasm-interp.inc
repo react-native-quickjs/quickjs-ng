@@ -588,8 +588,10 @@ static const JWCell *jw_catch(JWInstance *in, JWSlot *fp, const JWCell *pc)
     if (jw_never_caught(v))
         jw_unwind(rt);
     for (;;) {
-        if (pc == &jw_exit[1])
-            jw_raise(rt);
+        if (pc == &jw_exit[1]) {
+            st->ftop = fp;
+            jw_raise(rt, st->from);
+        }
         if (pc == &jw_back[1]) {
             fp -= 3;
             in = fp[0].in;
@@ -651,10 +653,11 @@ static const JWCell *jw_reach(JWFunc *f, JWSlot *a, const JWCell *at)
         if (code == (const void *)js_wasm_host) {
             ok = jw_host_call(f, &r, stk) != JW_FAILED;
         } else {
-            void *prev = st->csp;
+            void *prev = st->csp, **from = st->from;
 
             ok = js_wasm_enter(f, &r, stk, n, &st->csp);
             st->csp = prev;
+            st->from = from;
         }
     }
     if (!ok)
@@ -702,6 +705,7 @@ static uint64_t jw_interp(JWFunc *f, JWRegs *r, const uint64_t *stk)
         st->flim = st->frames + size / sizeof(JWSlot);
     }
     fn = jw_ifn(in, (f->idx & JWF_IDX) - in->own->m->nimpf);
+    st->from = (void **)(uintptr_t)stk - 2;
     a = st->ftop;
     if (st->flim - a < (ptrdiff_t)2 * (t->np + t->nr) + 8)
         jw_trap(in, JWTR_STACK);

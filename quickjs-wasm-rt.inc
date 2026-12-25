@@ -6,8 +6,8 @@
  * global gives up while code runs.
  *
  * A trap goes straight back to the innermost call from C: the frames in between own nothing. So does an exception that no function in between
- * catches. What is asked for an exception from compiled code is in a chain, JWStore.csp: a block that catches in a compiled function, or a run of
- * the interpreter that called compiled code. That one looks through the frames of its functions (jw_catch).
+ * catches. What compiled code throws goes up the frames of compiled functions, where a call in a block that catches has a mark behind it
+ * (jw_pad), up to the run of the interpreter that called them. That one looks through the frames of its functions (jw_catch).
  *
  * A function without machine code is interpreted (quickjs-wasm-interp.inc). It is called like any other: its code is a stub that hands the
  * arguments to the interpreter, which obeys the same rules as compiled code.
@@ -47,9 +47,9 @@ typedef struct JWStore {
     JSClassID cls[JO_COUNT];
     uint32_t depth;                 /* calls from C into compiled code that are running */
     void *sp;                       /* the stack pointer of the innermost one */
-    void *csp;                      /* what catches exceptions since then, or NULL: the stack pointer where the interpreter has called compiled
-                                       code, or a JWCatch, plus one */
-    union JWSlot *ftop;             /* of the frames below; jwh_TRY knows that it is here */
+    void *csp;                      /* the one where the interpreter has called compiled code since then, or NULL */
+    void **from;                    /* the frame of the stub that called the interpreter */
+    union JWSlot *ftop;             /* of the frames below */
     struct JWInstance *cin;         /* jw_catch leaves them for its caller */
     union JWSlot *cfp;
     struct JWTag *jstag;            /* of values JavaScript throws */
@@ -75,7 +75,6 @@ typedef struct JWStore {
     JSWasmCache cache;
 } JWStore;
 
-_Static_assert(offsetof(JWStore, ftop) == offsetof(JWStore, csp) + 8, "jwh_TRY copies both");
 
 typedef struct JWMemory {
     uint32_t refs;                  /* the object, the ArrayBuffer over it, the instances */
@@ -303,29 +302,15 @@ static __attribute__((naked, noinline)) void js_wasm_lazy(void)
         "movups 128(%%rsp), %%xmm4\n\tmovups 144(%%rsp), %%xmm5\n\tmovups 160(%%rsp), %%xmm6\n\tmovups 176(%%rsp), %%xmm7\n\t"
         "movq 48(%%rsp), %%r10\n\tleave\n\tjmpq *%%r11" :: "i"(jw_lazy));
 }
-/* A block that catches starts: fill its JWCatch and put it first in the chain. It returns 0, and once more, with 1, when something was thrown. */
-static __attribute__((naked, noinline)) int jwh_TRY(JWInstance *in, JWCatch *c)
+/* Go on where an exception is caught: in the frame `fp`, which is all that code needs to know. */
+static __attribute__((naked, noinline, noreturn)) void js_wasm_land(void *fp, const void *pc)
 {
-    __asm__ volatile(
-        "movq (%%rsp), %%rax\n\tleaq 8(%%rsp), %%rcx\n\tmovq %%rax, 8(%%rsi)\n\tmovq %%rcx, 16(%%rsi)\n\tmovq %%rbp, 24(%%rsi)\n\tmovq %%r15, 32(%%rsi)\n\t"
-        "movq %c0(%%rdi), %%rdx\n\tmovq (%%rdx), %%rax\n\tmovq 8(%%rdx), %%rcx\n\tmovq %%rax, (%%rsi)\n\tmovq %%rcx, 40(%%rsi)\n\t"
-        "incq %%rsi\n\tmovq %%rsi, (%%rdx)\n\txorl %%eax, %%eax\n\tretq" :: "i"(offsetof(JWInstance, catches)));
-}
-static __attribute__((naked, noinline, noreturn)) void js_wasm_land(JWCatch *c)
-{
-    __asm__ volatile("movq 24(%rdi), %rbp\n\tmovq 32(%rdi), %r15\n\tmovq 16(%rdi), %rsp\n\tmovl $1, %eax\n\tjmpq *8(%rdi)");
+    __asm__ volatile("movq %rdi, %rbp\n\tjmpq *%rsi");
 }
 #else
-static __attribute__((naked, noinline)) int jwh_TRY(JWInstance *in, JWCatch *c)
+static __attribute__((naked, noinline, noreturn)) void js_wasm_land(void *fp, const void *pc)
 {
-    __asm__ volatile(
-        "mov x9, sp\n\tstp x30, x9, [x1, #8]\n\tstp x29, x23, [x1, #24]\n\tldr x10, [x0, %0]\n\tldp x11, x12, [x10]\n\tstr x11, [x1]\n\t"
-        "str x12, [x1, #40]\n\tadd x1, x1, #1\n\tstr x1, [x10]\n\tmov w0, #0\n\tret" :: "i"(offsetof(JWInstance, catches)));
-}
-static __attribute__((naked, noinline, noreturn)) void js_wasm_land(JWCatch *c)
-{
-    __asm__ volatile(
-        "ldp x16, x9, [x0, #8]\n\tldp x29, x23, [x0, #24]\n\tmov sp, x9\n\tldr x28, [x23, #16]\n\tmov w0, #1\n\tbr x16");
+    __asm__ volatile("mov x29, x0\n\tbr x1");
 }
 static __attribute__((naked, noinline)) int js_wasm_enter(JWFunc *f, JWRegs *r, const uint64_t *stk, uint64_t n, void **psp)
 {
@@ -430,21 +415,36 @@ static int jw_never_caught(JSValueConst err)
     return JS_GetClassID(err) == JS_CLASS_ERROR && (JS_IsUncatchableError(err) || JS_IsBool(JS_VALUE_GET_OBJ(err)->u.object_data));
 }
 
-/* The same for an exception that may be caught. */
-static __attribute__((noreturn)) void jw_raise(JSRuntime *rt)
+/* Where an exception goes that a call throws which returns to `ret`: the call has an instruction behind it that says so (ja_wpad), or NULL. */
+static const uint8_t *jw_pad(const uint8_t *ret)
+{
+    uint32_t w;
+
+    memcpy(&w, ret, 4);
+#if JJ_X64
+    if (w != 0xa9841f0f)
+        return NULL;
+    memcpy(&w, ret + 4, 4);
+    return ret + 8 + (int32_t)w;
+#else
+    return (w & 0xff80001f) == 0xd280001f ? ret + 4 * (size_t)((w >> 5 & 0xffff) | (w >> 21 & 3) << 16) : NULL;
+#endif
+}
+
+/* The same for an exception that may be caught. `f` is the frame of what compiled code has called. The frames are linked up to the last call that
+   did not come from compiled code. */
+static __attribute__((noreturn)) SS_NO_ASAN void jw_raise(JSRuntime *rt, void **f)
 {
     JWStore *st = rt->wasm;
+    void *end = st->csp != NULL ? st->csp : st->sp;
+    const uint8_t *pad;
 
-    if (st->csp == NULL || jw_never_caught(rt->current_exception))
+    if (jw_never_caught(rt->current_exception))
         js_wasm_unwind(st->sp);
-    if ((uintptr_t)st->csp & 1) {
-        JWCatch *c = (JWCatch *)(void *)((uint8_t *)st->csp - 1);
-
-        st->csp = c->prev;
-        st->ftop = c->ftop;
-        js_wasm_land(c);
-    }
-    js_wasm_unwind(st->csp);
+    for (; (uintptr_t)f < (uintptr_t)end; f = f[0])
+        if ((pad = jw_pad(f[1])) != NULL)
+            js_wasm_land(f[0], pad);
+    js_wasm_unwind(end);
 }
 
 static void jw_trap(JWInstance *in, uint32_t kind)
@@ -1072,7 +1072,7 @@ static JSValue jw_call(JSContext *ctx, JWFunc *f, const uint64_t *a)
     JWStore *st = rt->wasm;
     const JWType *t = jw_type_of(f);
     uint64_t small[JW_ARGS], *stk = small;
-    void *prev = st->sp, *cprev = st->csp;
+    void *prev = st->sp, *cprev = st->csp, **from = st->from;
     union JWSlot *top = st->ftop;
     JSValue ret = JS_EXCEPTION, h;
     uint32_t i, n = 0;
@@ -1108,6 +1108,7 @@ static JSValue jw_call(JSContext *ctx, JWFunc *f, const uint64_t *a)
     ok = js_wasm_enter(f, &r, stk, n, &st->sp);
     st->sp = prev;
     st->csp = cprev;
+    st->from = from;
     st->ftop = top != NULL ? top : st->frames;
     if (ok) {
         const JWVal *rt_ = t->v + t->np;
@@ -1290,7 +1291,7 @@ static uint64_t jw_host(JWFunc *f, JWRegs *r, const uint64_t *stk)
     uint64_t n = jw_host_call(f, r, stk);
 
     if (n == JW_FAILED)
-        jw_raise(jw_home(f)->own->ctx->rt);
+        jw_raise(jw_home(f)->own->ctx->rt, (void **)(uintptr_t)stk - 2);
     return n;
 }
 
@@ -1521,13 +1522,13 @@ static void *jw_thread(void *arg)
     return NULL;
 }
 
-/* What a test asks for: 1: compile each function when it is called, 2: interpret everything. */
+/* What a test asks for: 1: compile each function when it is called, 2: interpret everything, 3: like 1, but every other function is interpreted. */
 static int jw_test_mode(void)
 {
 #if JW_TEST_ENV
     const char *e = getenv("QJS_WASM_LAZY");
 
-    if (e != NULL && (*e == '1' || *e == '2'))
+    if (e != NULL && *e >= '1' && *e <= '3')
         return *e - '0';
 #endif
     return 0;
@@ -1543,14 +1544,14 @@ static const void *jw_code_of(JWInstance *in, uint32_t i, int *later)
     char err[160];
     JWCode o;
 
-    if (c->fn == NULL)
+    if (c->fn == NULL || (jw_test_mode() == 3 && (i & 1)))
         return NULL;
     if (c->fn[i] != NULL)
         return c->fn[i];
     memset(&o, 0, sizeof(o));
     pthread_mutex_lock(&c->lock);
     s = c->state[i];
-    if ((s == JF_NONE || s == JF_BUSY) && c->ncalls[i] < JW_INTERP_CALLS && jw_test_mode() != 1) {
+    if ((s == JF_NONE || s == JF_BUSY) && c->ncalls[i] < JW_INTERP_CALLS && jw_test_mode() == 0) {
         /* what is called only once or twice runs sooner this way; but a loop may go on for as long as it likes */
         pthread_mutex_unlock(&c->lock);
         if (!jw_has_loop(in, i)) {
@@ -2408,7 +2409,7 @@ static uint64_t jwh_CAUGHT(JWInstance *in, uint32_t tag, uint32_t want)
     }
     return jw_take_exn(in, (int)want, tag != 0 ? in->results : NULL, 2);
 }
-static void jwh_RAISE(JWInstance *in) { jw_raise(in->own->ctx->rt); }
+static void jwh_RAISE(JWInstance *in) { jw_raise(in->own->ctx->rt, __builtin_frame_address(0)); }
 
 /* Set the exception of an exnref that is not null. */
 static void jw_throw_exn(JSContext *ctx, uint64_t v)
@@ -2437,14 +2438,14 @@ static void jw_throw_new(JWInstance *in, uint32_t i, const uint64_t *v, uint32_t
 static void jwh_THROW(JWInstance *in, uint32_t i)
 {
     jw_throw_new(in, i, in->results, 2);
-    jw_raise(in->own->ctx->rt);
+    jw_raise(in->own->ctx->rt, __builtin_frame_address(0));
 }
 static void jwh_THROW_REF(JWInstance *in, uint64_t v)
 {
     if (v == 0)
         jw_trap(in, JWTR_NULL);
     jw_throw_exn(in->own->ctx, v);
-    jw_raise(in->own->ctx->rt);
+    jw_raise(in->own->ctx->rt, __builtin_frame_address(0));
 }
 
 /* A call through a table finds a function with another type than `type` of the module, which may have subtypes. */
@@ -3069,7 +3070,6 @@ static int jw_fill(JSContext *ctx, JWInstance *in)
     in->stub_trap = (const void *)js_wasm_trap;
     in->stub_poll = (const void *)js_wasm_poll;
     in->results = rt->wasm->results;
-    in->catches = &rt->wasm->csp;
     memcpy(in->helper, jw_helpers, sizeof(jw_helpers));
     if (m->ntypes != 0)
         memcpy((uint8_t *)in + jw_off_sig(m, 0), m->sigs, m->ntypes * sizeof(*m->sigs));

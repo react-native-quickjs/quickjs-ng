@@ -206,6 +206,7 @@ void ja_wcvt(JAsm *A, int from_s, int d, int a);
 void ja_wbitcast32(JAsm *A, int to_f, int d, int a);
 void ja_wi2f(JAsm *A, int k, int s, int d, int a);          /* k: 1 unsigned, 2 64 bits; `a` is not S1; uses both scratch registers */
 void ja_wf2i(JAsm *A, int k, int sat, int s, int d, int a);         /* `a` is not JF_S1; uses both scratch registers of both classes */
+void ja_wpad(JAsm *A, uint32_t label);                     /* behind a call: an instruction that does nothing, and says where exceptions go (jw_pad reads it) */
 void ja_wret(JAsm *A, uint32_t bytes);                      /* leave the frame and return, without `bytes` of arguments */
 void ja_wret_bare(JAsm *A, uint32_t bytes);                 /* the same without a frame */
 #if !JJ_X64

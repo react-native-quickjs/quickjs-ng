@@ -212,7 +212,7 @@ static inline JWVal jw_field_type(JWVal t) { return jw_kind(t) == JWT_I8 || jw_k
 #define JW_HELPERS(X) \
     X(MEM_GROW) X(MEM_FILL) X(MEM_COPY) X(MEM_INIT) X(DATA_DROP) \
     X(TAB_SET) X(TAB_GROW) X(TAB_FILL) X(TAB_COPY) X(TAB_INIT) X(ELEM_DROP) \
-    X(REF_FUNC) X(GLOBAL_SET) X(THROW) X(THROW_REF) X(TRY) X(CAUGHT) X(RAISE) X(CHECK_SIG) \
+    X(REF_FUNC) X(GLOBAL_SET) X(THROW) X(THROW_REF) X(CAUGHT) X(RAISE) X(CHECK_SIG) \
     JW_GC_HELPERS(X)
 enum {
 #define X(n) JWH_##n,
@@ -223,7 +223,7 @@ enum {
 
 /* Behind it: JWFunc[nfuncs], uint32_t[ntypes], uint64_t[nglobals][2], JWTabRef[ntables]. Prepared code has all offsets in it: raise
    JW_LAYOUT_VERSION with every change to this or to what is behind it, to the helpers, or to the way calls are made. */
-#define JW_LAYOUT_VERSION 12
+#define JW_LAYOUT_VERSION 13
 typedef struct JWInstance {
     uint64_t mem_size;              /* bytes */
     uint8_t *mem_base;
@@ -236,12 +236,9 @@ typedef struct JWInstance {
     const void *stub_trap;          /* jumped to, with the kind in the first scratch register */
     const void *stub_poll;          /* keeps every register but the scratch ones */
     uint64_t *results;              /* where the results of a call go that come after the first one: 16 bytes for each */
-    void **catches;                 /* what catches exceptions now is chained here (JWCatch) */
     const void *helper[JWH_COUNT];
     struct JWOwner *own;            /* what only the run time needs */
 } JWInstance;
-/* In the frame of a function that catches: where it goes on when something in the block throws. */
-typedef struct JWCatch { void *prev, *pc, *sp, *fp, *inst, *ftop; } JWCatch;
 #define JW_OFF_FUNCS ((uint32_t)((sizeof(JWInstance) + 15) & ~(size_t)15))
 #define JW_POLL_EVERY 10000
 #define JW_NEAR     4096

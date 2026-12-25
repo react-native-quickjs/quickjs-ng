@@ -286,7 +286,7 @@ static uint64_t jwh_OBJ_NEW(JWInstance *in, uint32_t type, uint32_t n)
     JWObj *o = jw_obj_new(in->own->ctx, in->own->m->sigs[type], n);
 
     if (o == NULL)
-        jw_raise(in->own->ctx->rt);
+        jw_unwind(in->own->ctx->rt);           /* no code catches that there is no memory */
     return (uintptr_t)o;
 }
 
@@ -370,7 +370,7 @@ static uint64_t jwh_TO_EXTERN(JWInstance *in, uint64_t v)
     JSValue r = jw_from_any(in->own->ctx, v);
 
     if (JS_IsException(r))
-        jw_raise(rt);
+        jw_unwind(rt);
     (void)jw_keep(rt, r);
     return (uint64_t)r;
 }
