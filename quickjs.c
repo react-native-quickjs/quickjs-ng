@@ -61453,7 +61453,7 @@ static __exception int js_parse_function_decl(JSParseState *s,
                                               JSFunctionKindEnum func_kind,
                                               JSAtom func_name, const uint8_t *ptr,
                                               int start_line, int start_col);
-static JSFunctionDef *js_parse_function_class_fields_init(JSParseState *s);
+static JSFunctionDef *js_parse_function_class_fields_init(JSParseState *s, int line_num, int col_num);
 static __exception int js_parse_function_decl2(JSParseState *s,
                                                JSParseFunctionEnum func_type,
                                                JSFunctionKindEnum func_kind,
@@ -62523,11 +62523,12 @@ typedef struct {
 } ClassFieldsDef;
 
 static __exception int emit_class_init_start(JSParseState *s,
-                                             ClassFieldsDef *cf)
+                                             ClassFieldsDef *cf,
+                                             int line_num, int col_num)
 {
     int label_add_brand;
 
-    cf->fields_init_fd = js_parse_function_class_fields_init(s);
+    cf->fields_init_fd = js_parse_function_class_fields_init(s, line_num, col_num);
     if (!cf->fields_init_fd)
         return -1;
 
@@ -62651,6 +62652,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
     int class_flags = 0, i, define_class_offset;
     bool is_static, is_private, is_strict_mode;
     const uint8_t *class_start_ptr = s->token.ptr;
+    int elem_line, elem_col;    /* the place of the element that is parsed */
     const uint8_t *start_ptr;
     ClassFieldsDef class_fields[2];
 
@@ -62749,8 +62751,9 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                 goto fail;
             if (s->token.val == '{') {
                 ClassFieldsDef *cf = &class_fields[is_static];
+                int init_line = s->token.line_num, init_col = s->token.col_num;
                 if (!cf->fields_init_fd)
-                    if (emit_class_init_start(s, cf))
+                    if (emit_class_init_start(s, cf, init_line, init_col))
                         goto fail;
                 s->cur_func = cf->fields_init_fd;
                 // stack is now: <empty>
@@ -62778,6 +62781,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                 }
                 emit_op(s, OP_swap);
                 // stack is now: this fclosure
+                emit_source_loc_at(s, init_line, init_col);
                 emit_op(s, OP_call_method);
                 emit_u16(s, 0);
                 // stack is now: returnvalue
@@ -62797,6 +62801,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
         if (is_static)
             emit_op(s, OP_swap);
         start_ptr = s->token.ptr;
+        elem_line = s->token.line_num;
+        elem_col = s->token.col_num;
         if (prop_type < 0) {
             prop_type = js_parse_property_name(s, &name, true, false, true);
             if (prop_type < 0)
@@ -62905,7 +62911,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
             }
 
             if (!cf->fields_init_fd) {
-                if (emit_class_init_start(s, cf))
+                if (emit_class_init_start(s, cf, elem_line, elem_col))
                     goto fail;
             }
             if (name == JS_ATOM_NULL ) {
@@ -62923,6 +62929,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                 emit_scope(s, s->cur_func->scope_level);
             }
             s->cur_func = cf->fields_init_fd;
+            emit_source_loc_at(s, elem_line, elem_col);
             emit_op(s, OP_scope_get_var);
             emit_atom(s, JS_ATOM_this);
             emit_scope(s, 0);
@@ -63071,7 +63078,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
 
             /* define the brand field in 'this' of the initializer */
             if (!cf->fields_init_fd) {
-                if (emit_class_init_start(s, cf))
+                if (emit_class_init_start(s, cf, s->token.line_num, s->token.col_num))
                     goto fail;
             }
             if (js_check_code(ctx, &cf->fields_init_fd->byte_code))
@@ -103145,12 +103152,13 @@ duplicate:
 }
 
 /* create a function to initialize class fields */
-static JSFunctionDef *js_parse_function_class_fields_init(JSParseState *s)
+/* line_num and col_num are the place of the first element that the function initializes */
+static JSFunctionDef *js_parse_function_class_fields_init(JSParseState *s, int line_num, int col_num)
 {
     JSFunctionDef *fd;
 
     fd = js_new_function_def(s->ctx, s->cur_func, false, false,
-                             s->filename, 0, 0);
+                             s->filename, line_num, col_num);
     if (!fd)
         return NULL;
     fd->func_name = JS_ATOM_NULL;
