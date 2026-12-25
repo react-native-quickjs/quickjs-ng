@@ -91,13 +91,7 @@ static inline int cr_add_interval(CharRange *cr, uint32_t c1, uint32_t c2)
 
 int cr_op1(CharRange *cr, const uint32_t *b_pt, int b_len, int op);
 
-static inline int cr_union_interval(CharRange *cr, uint32_t c1, uint32_t c2)
-{
-    uint32_t b_pt[2];
-    b_pt[0] = c1;
-    b_pt[1] = c2 + 1;
-    return cr_op1(cr, b_pt, 2, CR_OP_UNION);
-}
+int cr_union_interval(CharRange *cr, uint32_t c1, uint32_t c2);
 
 int cr_op(CharRange *cr, const uint32_t *a_pt, int a_len,
           const uint32_t *b_pt, int b_len, int op);

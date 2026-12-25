@@ -519,6 +519,46 @@ int cr_op1(CharRange *cr, const uint32_t *b_pt, int b_len, int op)
     return ret;
 }
 
+/* Adds the characters c1 to c2, in place. */
+int cr_union_interval(CharRange *cr, uint32_t c1, uint32_t c2)
+{
+    uint32_t end = c2 + 1, *pt = cr->points;
+    int lo, hi, n, len = cr->len;
+
+    /* the points before c1, and those up to `end`; the ranges of a class are mostly written in their order, so both are found from the back */
+    if (len == 0 || pt[len - 1] < c1) {
+        lo = hi = len;
+    } else {
+        int a = 0, b = len;
+
+        while (a < b) {
+            int m = (a + b) >> 1;
+            if (pt[m] < c1)
+                a = m + 1;
+            else
+                b = m;
+        }
+        lo = a;
+        for (hi = lo; hi < len && pt[hi] <= end; hi++)
+            continue;
+    }
+    /* an odd number of points before a place means that it is inside a range or at its end, which then goes on */
+    n = !(lo & 1) + !(hi & 1);
+    if (n > hi - lo) {
+        if (cr_realloc(cr, len + n - (hi - lo)))
+            return -1;
+        pt = cr->points;
+    }
+    if (hi < len && n != hi - lo)
+        memmove(pt + lo + n, pt + hi, (len - hi) * sizeof(pt[0]));
+    cr->len = len + n - (hi - lo);
+    if (!(lo & 1))
+        pt[lo++] = c1;
+    if (!(hi & 1))
+        pt[lo] = end;
+    return 0;
+}
+
 int cr_invert(CharRange *cr)
 {
     int len;
