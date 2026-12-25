@@ -30489,9 +30489,9 @@ static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
     return JS_EXCEPTION;
 }
 
-static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
-                               JSValueConst method,
-                               int argc, JSValueConst *argv, int *pdone)
+static JSValue JS_IteratorNext3(JSContext *ctx, JSValueConst enum_obj,
+                                JSValueConst method,
+                                int argc, JSValueConst *argv, int *pdone, bool want_value)
 {
     JSValue obj, value, done_val;
     int done;
@@ -30512,7 +30512,7 @@ static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
             goto fail;
         *pdone = JS_ToBoolFree(ctx, done_val);
         value = JS_UNDEFINED;
-        if (!*pdone) {
+        if (!*pdone && want_value) {
             value = JS_GetProperty(ctx, obj, JS_ATOM_value);
         }
         JS_FreeValue(ctx, obj);
@@ -30522,6 +30522,13 @@ static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
     JS_FreeValue(ctx, obj);
     *pdone = false;
     return JS_EXCEPTION;
+}
+
+static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
+                               JSValueConst method,
+                               int argc, JSValueConst *argv, int *pdone)
+{
+    return JS_IteratorNext3(ctx, enum_obj, method, argc, argv, pdone, true);
 }
 
 /* return < 0 in case of exception */
@@ -30586,13 +30593,18 @@ static __exception int js_for_of_start(JSContext *ctx, JSValue *sp,
    objs. If 'done' is true or in case of exception, 'enum_rec' is set
    to undefined. If 'done' is true, 'value' is always set to
    undefined. */
-static __exception int js_for_of_next(JSContext *ctx, JSValue *sp, int offset)
+/* The operand of OP_for_of_next: the depth of the iterator, and whether the value is dropped (an elision of an array pattern), which then is not
+   read from the result. */
+#define FOR_OF_NEXT_DEPTH(op) ((op) & 0x7f)
+#define FOR_OF_NEXT_SKIP      0x80
+
+static __exception int js_for_of_next(JSContext *ctx, JSValue *sp, int offset, bool want_value)
 {
     JSValue value = JS_UNDEFINED;
     int done = 1;
 
     if (likely(!JS_IsUndefined(sp[offset]))) {
-        value = JS_IteratorNext(ctx, sp[offset], sp[offset + 1], 0, NULL, &done);
+        value = JS_IteratorNext3(ctx, sp[offset], sp[offset + 1], 0, NULL, &done, want_value);
         if (JS_IsException(value))
             done = -1;
         if (done) {
@@ -30862,6 +30874,11 @@ static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val, int argc
 static __exception int regvm_for_of_next(JSContext *ctx, JSValue *regs_sp,
                                          int offset, JSRegCtl *ctl, int nctl)
 {
+    /* the lowering of FOR_OF_NEXT_SKIP leaves this name, which is in no other window, in the place of the value */
+    const bool want_value = JS_VALUE_GET_TAG(regs_sp[0]) != JS_TAG_STRING ||
+        JS_VALUE_GET_STRING(regs_sp[0]) != ctx->rt->atom_array[JS_ATOM__default_];
+
+    regs_sp[0] = JS_UNDEFINED;
 #if QJS_DRC
     JSValue value = JS_UNDEFINED;
     int done = 1;
@@ -30935,7 +30952,7 @@ static __exception int regvm_for_of_next(JSContext *ctx, JSValue *regs_sp,
                 } else {
                     done = JS_ToBoolFree(ctx, done_val);
                     value = JS_UNDEFINED;
-                    if (!done)
+                    if (!done && want_value)
                         value = JS_GetProperty(ctx, obj, JS_ATOM_value);
                     JS_FreeValue(ctx, obj);
                 }
@@ -30955,8 +30972,8 @@ static __exception int regvm_for_of_next(JSContext *ctx, JSValue *regs_sp,
             value = js_map_iterator_next(ctx, regs_sp[offset], 0, NULL, &done,
                                          JS_VALUE_GET_OBJ(nx)->u.cfunc.magic);
         } else {
-            value = JS_IteratorNext(ctx, regs_sp[offset], regs_sp[offset + 1],
-                                    0, NULL, &done);
+            value = JS_IteratorNext3(ctx, regs_sp[offset], regs_sp[offset + 1],
+                                     0, NULL, &done, want_value);
         }
         if (JS_IsException(value))
             done = -1;
@@ -30975,7 +30992,7 @@ static __exception int regvm_for_of_next(JSContext *ctx, JSValue *regs_sp,
     regs_sp[1] = js_bool(done);
     return 0;
 #else
-    return js_for_of_next(ctx, regs_sp, offset);
+    return js_for_of_next(ctx, regs_sp, offset, want_value);
 #endif
 }
 #endif /* QJS_REGVM */
@@ -32796,10 +32813,11 @@ JS_COLD_HANDLER_FN JSColdHandlerResult js_cold_delete(JSContext *ctx, uint8_t *p
 
 JS_COLD_HANDLER_FN JSColdHandlerResult js_cold_for_of_next(JSContext *ctx, uint8_t *pc, JSStackFrame *sf, JSValue *sp)
 {
-    int offset = -3 - pc[0];
+    int offset = -3 - FOR_OF_NEXT_DEPTH(pc[0]);
+    bool want_value = !(pc[0] & FOR_OF_NEXT_SKIP);
     pc += 1;
     sf->cur_pc = pc;
-    if (js_for_of_next(ctx, sp, offset))
+    if (js_for_of_next(ctx, sp, offset, want_value))
         return JS_COLD_HANDLER_EXCEPTION(sp);
     sp += 2;
     return JS_COLD_HANDLER_OK(sp);
@@ -65146,7 +65164,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
             if (s->token.val == ',') {
                 /* do nothing, skip the value, has_spread is false */
                 emit_op(s, OP_for_of_next);
-                emit_u8(s, 0);
+                emit_u8(s, FOR_OF_NEXT_SKIP);
                 emit_op(s, OP_drop);
                 emit_op(s, OP_drop);
             } else if ((s->token.val == '[' || s->token.val == '{')
@@ -91129,12 +91147,15 @@ static int regvm_lower_insn(JSContext *ctx, JSRegIR *ir, const uint8_t *bc,
            the iterator pair (the stack VM reads sp[-3-off] and sp[-2-off]), so
            the pair is at pop[-off] and pop[1-off] and the window's three values
            pass through. */
-        int off = bc[pos + 1];
+        int off = FOR_OF_NEXT_DEPTH(bc[pos + 1]);
         if (off > below)
             return -1;
         ADD(ROP_move, REGVM_WIN(0), pop[-off]);
         ADD(ROP_move, REGVM_WIN(1), pop[1 - off]);
-        ADD(ROP_load_undefined, REGVM_WIN(2));
+        if (bc[pos + 1] & FOR_OF_NEXT_SKIP)
+            ADD(ROP_load_const, REGVM_WIN(2), REG_CONST_ATOM, JS_ATOM__default_);
+        else
+            ADD(ROP_load_undefined, REGVM_WIN(2));
         ADD(ROP_load_undefined, REGVM_WIN(3));
         ADD(ROP_iter_next, REGVM_WIN(0));
         /* Pass through the value the helper left: on done it replaces the
@@ -94571,8 +94592,8 @@ static int regvm_peeks(const uint8_t *bc, int pos, int np, int d, const int *scr
 
     switch (bc[pos]) {
     case OP_for_of_next: /* the iterator and its next, `offset` values down */
-        from_top[n++] = 3 + bc[pos + 1];
-        from_top[n++] = 2 + bc[pos + 1];
+        from_top[n++] = 3 + FOR_OF_NEXT_DEPTH(bc[pos + 1]);
+        from_top[n++] = 2 + FOR_OF_NEXT_DEPTH(bc[pos + 1]);
         break;
     case OP_iterator_get_value_done:
         from_top[n++] = 4;
