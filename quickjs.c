@@ -116918,14 +116918,18 @@ static JSValue js_async_dispose_to_undef(JSContext *ctx, JSValueConst this_val,
 static JSValue js_iterator_proto_dispose(JSContext *ctx, JSValueConst this_val,
                                          int argc, JSValueConst *argv)
 {
-    JSValue method;
+    JSValue method, ret;
 
     method = JS_GetProperty(ctx, this_val, JS_ATOM_return);
     if (JS_IsException(method))
         return JS_EXCEPTION;
-    if (JS_IsUndefined(method))
+    if (JS_IsUndefined(method) || JS_IsNull(method))
         return JS_UNDEFINED;
-    return JS_CallFree(ctx, method, this_val, 0, NULL);
+    ret = JS_CallFree(ctx, method, this_val, 0, NULL);
+    if (JS_IsException(ret))
+        return JS_EXCEPTION;
+    JS_FreeValue(ctx, ret);
+    return JS_UNDEFINED;
 }
 
 static JSValue js_async_iterator_proto_dispose(JSContext *ctx,
@@ -116942,7 +116946,7 @@ static JSValue js_async_iterator_proto_dispose(JSContext *ctx,
         JS_FreeValue(ctx, exc);
         return p;
     }
-    if (JS_IsUndefined(method)) {
+    if (JS_IsUndefined(method) || JS_IsNull(method)) {
         return js_promise_resolve(ctx, ctx->promise_ctor, 1, vc(&undef), 0);
     }
     ret = JS_Call(ctx, method, this_val, 0, NULL);
