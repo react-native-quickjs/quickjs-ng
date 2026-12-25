@@ -840,6 +840,102 @@ static JSValue jh_index_of(JSContext *ctx, JSValue callee, JSValue this_obj, JSV
     return jh_call_native(ctx, callee, this_obj, w, argc);
 }
 
+/* slice, substring and substr of a string with the numbers most calls have */
+static JSValue jh_substr(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
+{
+    const void *f = (const void *)JS_VALUE_GET_OBJ(callee)->u.cfunc.c_function.generic;
+    JSString *p;
+    int n, a, b;
+
+    if (JS_VALUE_GET_TAG(this_obj) != JS_TAG_STRING || JS_VALUE_GET_TAG(w[0]) != JS_TAG_INT ||
+        (argc > 1 && JS_VALUE_GET_TAG(w[1]) != JS_TAG_INT && !JS_IsUndefined(w[1])))
+        return jh_call_native(ctx, callee, this_obj, w, argc);
+    p = JS_VALUE_GET_STRING(this_obj);
+    n = (int)p->len;
+    a = JS_VALUE_GET_INT(w[0]);
+    if (a < 0)
+        a = f == (const void *)js_string_substring || a <= -n ? 0 : a + n;
+    a = min_int(a, n);
+    b = n;
+    if (argc > 1 && !JS_IsUndefined(w[1])) {
+        b = JS_VALUE_GET_INT(w[1]);
+        if (f == (const void *)js_string_substr) {
+            b = b <= 0 ? a : b < n - a ? a + b : n;
+        } else {
+            if (b < 0)
+                b = f == (const void *)js_string_substring || b <= -n ? 0 : b + n;
+            b = min_int(b, n);
+            if (b < a) {
+                int t = a;
+
+                if (f != (const void *)js_string_substring)
+                    return jit_out(ctx, js_empty_string(ctx->rt));
+                a = b;
+                b = t;
+            }
+        }
+    }
+    return jit_out(ctx, js_sub_string(ctx, p, a, b));
+}
+
+/* includes, startsWith, endsWith and the two searches for a place: one string in another, both of one block */
+static JSValue jh_str_has(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
+{
+    const JSObject *c = JS_VALUE_GET_OBJ(callee);
+    JSString *p, *q;
+    uint32_t n;
+    int at;
+
+    if (JS_VALUE_GET_TAG(this_obj) != JS_TAG_STRING || JS_VALUE_GET_TAG(w[0]) != JS_TAG_STRING)
+        return jh_call_native(ctx, callee, this_obj, w, argc);
+    p = JS_VALUE_GET_STRING(this_obj);
+    q = JS_VALUE_GET_STRING(w[0]);
+    n = q->len;
+    if ((const void *)c->u.cfunc.c_function.generic == (const void *)js_string_indexOf) {
+        if (c->u.cfunc.magic != 0)
+            return jh_call_native(ctx, callee, this_obj, w, argc);
+        return js_int32(n > p->len ? -1 : string_indexof(p, q, 0));
+    }
+    if (n > p->len)
+        return JS_FALSE;
+    if (c->u.cfunc.magic == 0)
+        return js_bool(string_indexof(p, q, 0) >= 0);
+    at = c->u.cfunc.magic == 2 ? (int)(p->len - n) : 0;
+    if (p->is_wide_char || q->is_wide_char)
+        return js_bool(string_cmp(p, q, at, 0, (int)n) == 0);
+    {
+        const uint8_t *s = str8(p) + at, *t = str8(q);
+        uint64_t a = 0, b = 0;
+
+        if (n > 16 || n == 0)
+            return js_bool(memcmp(s, t, n) == 0);
+        if (s[0] != t[0])
+            return JS_FALSE;
+        if (n >= 8) {
+            memcpy(&a, s, 8), memcpy(&b, t, 8);
+            if (a != b)
+                return JS_FALSE;
+            memcpy(&a, s + n - 8, 8), memcpy(&b, t + n - 8, 8);
+            return js_bool(a == b);
+        }
+        if (n >= 4) {
+            memcpy(&a, s, 4), memcpy(&b, t, 4);
+            if (a != b)
+                return JS_FALSE;
+            memcpy(&a, s + n - 4, 4), memcpy(&b, t + n - 4, 4);
+            return js_bool(a == b);
+        }
+        return js_bool(s[n >> 1] == t[n >> 1] && s[n - 1] == t[n - 1]);
+    }
+}
+
+/* May a for-of over this string count through it? */
+static JSValue jh_str_cursor(JSContext *ctx, JSValue none)
+{
+    (void)none;
+    return js_bool(js_string_iteration_pristine(ctx));
+}
+
 static JSValue jh_shift(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
 {
     JSObject *p = JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(this_obj) : NULL;
@@ -3641,7 +3737,7 @@ static void js_jit_fill_helpers(JSJitHelper *h)
     H(K_TRUTHY, jit_k_truthy); H(K_TYPEOF, jit_k_typeof); H(K_TYPEOF_IS, jit_k_typeof_is); H(K_FLAT, jit_k_flat); H(K_GROW, jit_k_grow); H(K_ELEM_OR, jit_k_elem_or);
     H(K_SLOT_OR, jit_k_slot_or); H(K_NOTE, jit_k_note); H(K_WHOLE, jit_k_whole); H(K_WIDE, jit_k_wide);
     H(NEW_CELL, jh_new_cell); H(CLOSURE, jh_closure); H(LOOSE, jh_loose);
-    H(ITER_CURSOR, jh_iter_cursor); H(LEAVE, jh_leave); H(PARK, jh_park); H(LEAVE_ARG, jh_leave_arg); H(GROW, jh_grow); H(ELEM_OR, jh_elem_or); H(SLOT_OR, jh_slot_or); H(TYPEOF_IS, jh_typeof_is); H(APPLY, jh_apply); H(APPEND, jh_append); H(SPREAD, jh_spread); H(ITER_PLAIN, jh_iter_plain); H(RE_MATCH, jh_re_match); H(RE_LIT, jh_re_lit); H(FLAT, jh_flat); H(SLICE, jh_slice); H(SPLICE, jh_splice); H(CONCAT, jh_concat); H(INDEX_OF, jh_index_of); H(SHIFT, jh_shift); H(PARSE_INT, jh_parse_int); H(REST_PARAM, jh_rest_param); H(ARGS_FROM, jh_args_from); H(DELEGATE, jh_delegate); H(SORT_TAKE, jh_sort_take); H(RE_RUN, jh_re_run); H(ITER_OPEN, jh_iter_open); H(ITER_STEP, jh_iter_step); H(ITER_CLOSE, jh_iter_close);
+    H(ITER_CURSOR, jh_iter_cursor); H(LEAVE, jh_leave); H(PARK, jh_park); H(LEAVE_ARG, jh_leave_arg); H(GROW, jh_grow); H(ELEM_OR, jh_elem_or); H(SLOT_OR, jh_slot_or); H(TYPEOF_IS, jh_typeof_is); H(APPLY, jh_apply); H(APPEND, jh_append); H(SPREAD, jh_spread); H(ITER_PLAIN, jh_iter_plain); H(RE_MATCH, jh_re_match); H(RE_LIT, jh_re_lit); H(FLAT, jh_flat); H(SLICE, jh_slice); H(SPLICE, jh_splice); H(CONCAT, jh_concat); H(INDEX_OF, jh_index_of); H(SHIFT, jh_shift); H(SUBSTR, jh_substr); H(STR_HAS, jh_str_has); H(STR_CURSOR, jh_str_cursor); H(PARSE_INT, jh_parse_int); H(REST_PARAM, jh_rest_param); H(ARGS_FROM, jh_args_from); H(DELEGATE, jh_delegate); H(SORT_TAKE, jh_sort_take); H(RE_RUN, jh_re_run); H(ITER_OPEN, jh_iter_open); H(ITER_STEP, jh_iter_step); H(ITER_CLOSE, jh_iter_close);
     H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAP_GET, jh_map_get); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IN, jh_in);
     H(GET_PRIVATE, jh_get_private); H(PUT_PRIVATE, jh_put_private); H(CHECK_BRAND, jh_check_brand);
     H(DEFINE_PRIVATE, jh_define_private); H(INIT_FIELDS, jh_init_fields);

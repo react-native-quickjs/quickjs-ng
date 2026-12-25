@@ -427,6 +427,8 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
         return window_call(jb, id == JI_SLICE ? JH_SLICE : id == JI_CONCAT ? JH_CONCAT : JH_SPLICE, callee, thisv, args, argc);
     if (id == JI_INDEXOF && argc == 1)
         return window_call(jb, JH_INDEX_OF, callee, thisv, args, 1);
+    if ((id == JI_SUBSTR && (argc == 1 || argc == 2)) || (id == JI_STRHAS && argc == 1))
+        return window_call(jb, id == JI_SUBSTR ? JH_SUBSTR : JH_STR_HAS, callee, thisv, args, argc);
     if (id == JI_SHIFT && argc == 0)
         return window_call(jb, JH_SHIFT, callee, thisv, args, 0);
     if (id == JI_REMATCH || id == JI_RERUN)

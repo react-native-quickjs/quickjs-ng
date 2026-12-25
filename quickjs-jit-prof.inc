@@ -1109,7 +1109,8 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
         FB_OR(pc, JF_RAN);
         news += prof_acc(ctx, jf, pc, ACC_MARK, PREG(v[0]), PREG(v[1]), JS_ATOM_NULL); break;
     case ROP_iter_start:
-        FB_OR(pc, jit_iter_cursor(ctx, PREG(v[0])) ? JF_RAN : JF_RAN | JF_SHAPE); break;
+        FB_OR(pc, jit_iter_cursor(ctx, PREG(v[0])) ? JF_RAN :
+              JS_VALUE_GET_TAG(PREG(v[0])) == JS_TAG_STRING && js_string_iteration_pristine(ctx) ? JF_RAN | JF_TYPE : JF_RAN | JF_SHAPE); break;
     case ROP_iter_next: FB_OR(pc, JF_RAN); break;
     case ROP_to_propkey2: {
         int t = JS_VALUE_GET_TAG(PREG(v[1]));

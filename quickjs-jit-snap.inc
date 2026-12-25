@@ -559,6 +559,7 @@ static int intrin_of(const JSObject *p)
     case JS_CFUNC_generic:
         return f == (const void *)js_math_imul ? JI_IMUL : f == (const void *)js_string_charCodeAt ? JI_CHARCODEAT :
                f == (const void *)js_string_codePointAt ? JI_CODEPOINTAT : f == (const void *)js_string_charAt ? JI_CHARAT :
+               f == (const void *)js_string_substring || f == (const void *)js_string_slice || f == (const void *)js_string_substr ? JI_SUBSTR :
                f == (const void *)js_string_fromCharCode ? JI_FROMCHARCODE : f == (const void *)js_math_clz32 ? JI_CLZ32 :
                f == (const void *)js_array_isArray ? JI_ISARRAY : f == (const void *)js_object_is ? JI_OBJIS : f == (const void *)js_parseInt ? JI_PARSEINT :
                f == (const void *)js_function_call ? JI_FNCALL : f == (const void *)js_array_concat ? JI_CONCAT : f == (const void *)js_array_indexOf || f == (const void *)js_array_includes ? JI_INDEXOF :
@@ -583,6 +584,8 @@ static int intrin_of(const JSObject *p)
             return JI_REMATCH;
         if (f == (const void *)js_string_replace)
             return JI_REPLACE;
+        if (f == (const void *)js_string_includes || f == (const void *)js_string_indexOf)
+            return JI_STRHAS;
         if (f == (const void *)js_array_slice)
             return p->u.cfunc.magic ? JI_SPLICE : JI_SLICE;
         return JI_NONE;

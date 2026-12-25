@@ -221,6 +221,16 @@ static void iter_open(JB *jb, Inst *in, const JIns *s)
         next = jb_const(jb, JJ_VAL(JJ_TAG_CURSOR, 0));
         r = o;
         in->env[at + 2] = jb_i32(jb, 0);
+    } else if (!(fb & JF_SHAPE) && !jb->effect && (jj_at(jb->g, o)->type & JT_STR)) {
+        /* a string of one block has the same cursor, which counts its units */
+        r = jb_check(jb, J_CHECK_FLAT, R_TAG, JT_STR, jb_tag(jb, o), JN_NONE, 0, JX_SHAPE);
+        if (jb->dead || jb->g->failed)
+            return;
+        o = jb_num(jb, 0);
+        o = jb_call(jb, J_CALL_P, JH_STR_CURSOR, R_TAG, JT_BOOL, 1, &o);
+        jb_check(jb, J_CHECK_VAL, R_NONE, 0, o, JN_NONE, jb_const_index(jb, JJ_TRUE), JX_SHAPE);
+        next = jb_const(jb, JJ_VAL(JJ_TAG_CURSOR, 0));
+        in->env[at + 2] = jb_i32(jb, 0);
     } else {
         r = jb_call(jb, J_CALL_H, JH_ITER_OPEN, R_TAG, JT_ANY, 1, &o);
         next = step_out(jb, 0, JT_ALL);
@@ -279,7 +289,7 @@ static void iter_step(JB *jb, Inst *in, const JIns *s)
     JGraph *g = jb->g;
     uint32_t w = (uint32_t)s->v[0], at, a[4], r, body = 0, done = 0, idx, n = in->fn->nenv, *keep, more, yes, no, und = jb_undef(jb);
     const JCtl *c = top_iter(in);
-    int fb = in->fn->fb[s->pc], fused = iter_branch(in, s, &body, &done), arr, dirty;
+    int fb = in->fn->fb[s->pc], fused = iter_branch(in, s, &body, &done), arr, str, dirty;
 
     if (c == NULL) {
         jb_fail(jb, "no iterator");
@@ -292,7 +302,15 @@ static void iter_step(JB *jb, Inst *in, const JIns *s)
     a[3] = in->env[w + 2];              /* says when nobody wants the value */
     arr = fused && !jb->effect && !(fb & (JF_SHAPE | JF_BOUNDS | JF_TYPE)) && jj_at(g, a[0])->rep == R_OBJ && jj_at(g, a[2])->rep == R_I32 &&
           jj_at(g, a[1])->op == J_CONST && g->consts.v[jj_at(g, a[1])->aux] == JJ_VAL(JJ_TAG_CURSOR, 0);
-    if (arr) {
+    str = !arr && fused && !jb->effect && !(fb & (JF_OVERFLOW | JF_SHAPE)) && (jj_at(g, a[0])->type & JT_STR) && jj_at(g, a[0])->rep == R_TAG && jj_at(g, a[2])->rep == R_I32 &&
+          jj_at(g, a[1])->op == J_CONST && g->consts.v[jj_at(g, a[1])->aux] == JJ_VAL(JJ_TAG_CURSOR, 0);
+    if (str) {
+        a[0] = jb_check(jb, J_CHECK_FLAT, R_TAG, JT_STR, a[0], JN_NONE, 0, JX_SHAPE);
+        if (jb->dead)
+            return;
+        more = jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, a[2], jb_node(jb, J_STR_LEN, R_I32, JT_INT, a[0], JN_NONE, JN_NONE, 0), JN_NONE, JCC_LT);
+        r = idx = und;
+    } else if (arr) {
         jb_check(jb, J_CHECK_ARR, R_NONE, 0, a[0], JN_NONE, 0, JX_SHAPE);
         more = jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, a[2], jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, a[0], JN_NONE, JN_NONE, 0), JN_NONE, JCC_LT);
         r = idx = und;
@@ -329,7 +347,7 @@ static void iter_step(JB *jb, Inst *in, const JIns *s)
         jb_check(jb, J_CHECK_END, R_NONE, 0, a[0], JN_NONE, 0, JX_BOUNDS);
     in->env[w] = in->env[at] = in->env[w + 2] = und;
     in->env[w + 3] = jb_bool(jb, 1);
-    if (!arr)
+    if (!arr && !str)
         in->env[at + 2] = idx;
     iter_moves(in, s);
     jb_edge(jb, done, (int32_t)s->pc);
@@ -342,6 +360,15 @@ static void iter_step(JB *jb, Inst *in, const JIns *s)
         r = jb_check3(jb, J_LOAD_ELEM, R_TAG, JT_ANY, e, a[2], a[0], 0, JX_BOUNDS);
         idx = jb_node(jb, J_IADDW, R_I32, JT_INT, a[2], jb_i32(jb, 1), JN_NONE, 0);
         jj_at(g, idx)->flags |= NF_NONNEG;
+    } else if (str) {
+        uint32_t u = jb_node(jb, J_CHARCODE, R_I32, JT_INT, a[0], a[2], JN_NONE, 0);
+
+        jj_at(g, u)->flags |= NF_NONNEG;
+        /* two units may be one character: the engine reads those */
+        jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, u, jb_i32(jb, 0xd800), 0, JX_OVERFLOW);
+        idx = jb_node(jb, J_IADDW, R_I32, JT_INT, a[2], jb_i32(jb, 1), JN_NONE, 0);
+        jj_at(g, idx)->flags |= NF_NONNEG;
+        r = jb_call(jb, J_CALL_P, JH_FROM_CHAR, R_TAG, JT_STR, 1, &u);
     } else {
         r = jb_node(jb, J_UNHOLE, R_TAG, JT_ANY, r, JN_NONE, JN_NONE, 0);
     }
