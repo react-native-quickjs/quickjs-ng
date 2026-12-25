@@ -2221,7 +2221,7 @@ static uint32_t unswitch(JGraph *g, uint32_t loop)
     Unsw *u;
     JLoop M;
 
-    if (g->n.n > UNSW_GRAPH || g->b.v[L.header].cold || g->b.v[L.header].small || g->b.v[L.header].npreds != 2 ||
+    if (g->n.n > UNSW_GRAPH || g->b.v[L.header].cold || g->b.v[L.header].small > 1 || g->b.v[L.header].npreds != 2 ||
         g->pool.v[g->b.v[L.header].preds] != L.preheader)
         return 0;
     /* most loops have no such branch: that is found out first */

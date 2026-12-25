@@ -271,7 +271,7 @@ typedef struct JSJit {
     struct JSImSave *save;          /* code compiled for later runs, and from an earlier one (quickjs-jit-image.inc); NULL: none */
     struct JSJitImage *image;
     uint8_t count;                  /* JJInput.count */
-    double hot, small, few;
+    double hot, small, few, some;
     int inl;                        /* how much code for a file may take in from other functions; 0: as much as other code */
     const char *record;             /* the file this run's profile goes to; then functions that are freed leave their part behind: */
     uint8_t *gone;

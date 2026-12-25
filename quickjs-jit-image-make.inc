@@ -36,6 +36,7 @@ typedef struct JSImShared {
 #define IM_OPEN_SHAPES 4
 #define IM_SMALL 0.001      /* the instructions that together are this part of all that ran are made small, not fast */
 #define IM_FEW 0.02         /* and in this part long sequences are calls of routines the whole file shares */
+#define IM_SOME 0.1         /* in this part allocations and calls of C functions are */
 
 typedef struct JSImSave {
     JSImLesson *unused;             /* code that would not be entered */
@@ -1191,6 +1192,8 @@ static void im_matchers(JSImSave *K)
                 ok = ok && im_put(&raw, o.labels, 4 * (size_t)o.nlabels) && im_put(&raw, o.data + 8 * o.nlabels, o.data_len - 8 * o.nlabels);
                 m->lrel = malloc((o.nlrelocs + 1) * sizeof(*m->lrel));
                 m->code = K->code.n;
+                if (J->stats > 3)
+                    fprintf(stderr, "jit: matcher of %u bytes of bytecode: %u bytes\n", r->bc_len, o.len);
                 ok = ok && m->lrel != NULL && im_put(&K->code, o.code, o.len) && im_lz(&K->rec, raw.p, (uint32_t)raw.n);
                 free(raw.p);
                 if (!ok) {
@@ -1265,7 +1268,7 @@ static int im_shared(JSImSave *K)
                 K->made[i].shared[j].helper = k;
                 continue;
             }
-            code = jj_shared(&K->job->in.arena, &K->J->lay, key, &len);
+            code = jj_shared(&K->job->in.arena, &K->job->lay, key, &len);
             if (code == NULL || !im_grow(K, &K->shared, sizeof(K->shared[0]), &K->cshared, K->nshared + 1))
                 return 0;
             K->shared[k].key = key;
@@ -1287,7 +1290,7 @@ static int im_write(JSImSave *K)
     JSImNode *node;
     JSImPiece *piece = calloc(K->nmade + 1, sizeof(*piece));
     uint32_t *atom_at = calloc(K->natom + 1, sizeof(*atom_at)), i, j, nnode = 0, nroot = 0, len;
-    size_t c = 0, t = 0, recs = 0, slen = strlen(K->out) + 32;
+    size_t c = 0, t = 0, recs = 0, shared = 0, slen = strlen(K->out) + 32;
     uint8_t *code = NULL;
     char *tmp = malloc(slen);
     int ok, fd;
@@ -1405,9 +1408,14 @@ static int im_write(JSImSave *K)
             unlink(tmp);
         if (ok && (K->links || getenv("QJS_JIT_UNIT") != NULL))
             ok = im_write_links(K, (uint32_t)w.n, tmp, slen);
+        for (i = 0; i < K->nshared; i++)
+            shared += K->shared[i].len;
+        if (K->J->stats > 3)
+            for (i = 0; i < K->nshared; i++)
+                fprintf(stderr, "jit: routine %08x: %u bytes\n", K->shared[i].key, K->shared[i].len);
         if (K->J->stats)
-            fprintf(stderr, "jit: wrote %u pieces and %u matchers: code %zu, tables %zu, records %zu, %u entities %zu, %u nodes %zu, names %zu; %u not made (%u unnamed), %u things dropped\n",
-                    K->nmade, K->nrx, c, t, recs, K->nent, K->nent * sizeof(K->ent[0]), nnode, nnode * sizeof(*node) + K->nsig * sizeof(K->sig[0]), blob.n + 4 * K->natom,
+            fprintf(stderr, "jit: wrote %u pieces and %u matchers: code %zu (%u routines %zu), tables %zu, records %zu, %u entities %zu, %u nodes %zu, names %zu; %u not made (%u unnamed), %u things dropped\n",
+                    K->nmade, K->nrx, c, K->nshared, shared, t, recs, K->nent, K->nent * sizeof(K->ent[0]), nnode, nnode * sizeof(*node) + K->nsig * sizeof(K->sig[0]), blob.n + 4 * K->natom,
                     K->nfail, K->nunnamed, K->ndrop);
     }
     free(tmp);
@@ -1519,7 +1527,7 @@ static void im_counts(JSImSave *K)
 {
     struct list_head *el;
     double all = 0, few[33 * 8] = { 0 };     /* by how often one ran, eight steps for each doubling: how much that was */
-    const char *s = getenv("QJS_JIT_HOT"), *s1 = getenv("QJS_JIT_SMALL"), *s2 = getenv("QJS_JIT_FEW");
+    const char *s = getenv("QJS_JIT_HOT"), *s1 = getenv("QJS_JIT_SMALL"), *s2 = getenv("QJS_JIT_FEW"), *s3 = getenv("QJS_JIT_SOME");
     int i;
 
     list_for_each(el, &K->J->fns) {
@@ -1563,6 +1571,9 @@ static void im_counts(JSImSave *K)
     K->J->hot = all * (s != NULL ? atof(s) : IM_HOT);
     K->J->small = im_below(few, all * (s1 != NULL ? atof(s1) : IM_SMALL));
     K->J->few = im_below(few, all * (s2 != NULL ? atof(s2) : IM_FEW));
+    K->J->some = im_below(few, all * (s3 != NULL ? atof(s3) : IM_SOME));
+    if (K->J->some < K->J->few)
+        K->J->some = K->J->few;
 }
 
 /* A program may run in a realm of its own beside that of what started it: the one where most was done. */

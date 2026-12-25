@@ -5392,7 +5392,7 @@ static uint8_t how_small(const JGraph *g, const Inst *in, uint32_t pc)
     if (g->in->count != 2 || in->fn->cnt == NULL)
         return 0;
     n = in->fn->cnt[pc] * in->share;
-    return n < g->in->small ? 2 : n < g->in->few;
+    return n < g->in->small ? 3 : n < g->in->few ? 2 : n < g->in->some;
 }
 
 /*

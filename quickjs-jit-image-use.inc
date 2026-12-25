@@ -585,7 +585,7 @@ static int im_copy(JSJitJob *job, const uint8_t *code, uint32_t len, uint32_t n)
     for (i = 0; i < o->nshared; i++) {          /* calls of the same one get its number */
         uint32_t key = o->shared[i].helper;
 
-        if ((uint64_t)o->shared[i].pos + 4 > len || key >> 24 > JSK_CHARCODE)
+        if ((uint64_t)o->shared[i].pos + 4 > len || key >> 24 >= JSK_KINDS)
             return 0;
         for (k = 0; k < nr && r[k].key != key; k++)
             ;

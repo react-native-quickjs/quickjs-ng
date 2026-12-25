@@ -328,7 +328,7 @@ typedef struct JJLayout {
     int32_t off_ctx_counted, off_ctx_ptr, off_ctx_counter, off_ctx_tick, off_ctx_jitfp, off_ctx_exc, off_ctx_undef, off_ctx_false, off_ctx_osr;    /* the last: the interpreter frame code is entered with */
     /* a C function, and the frame the engine wants to find while it runs */
     int32_t off_cfn, off_cfn_magic, off_rt_classes, class_size, off_class_call, off_rt_frame, off_rt_cur, off_rt_forin_shape, off_rt_forin_key, off_rt_forin_idx,
-            off_rt_forin_atom, off_rt_atoms, off_forin, off_forin_obj, off_forin_idx, off_forin_pin, off_shape_table, off_shape_mask, off_shape_count,
+            off_rt_forin_atom, off_rt_atoms, off_forin, off_forin_obj, off_forin_idx, off_forin_pin, off_shape_table, off_shape_mask, off_shape_count, off_shape_ysite,
             off_str_kind;
     int32_t frame_size, off_frame_prev, off_frame_func, off_frame_argv, off_frame_counts, off_frame_regs, off_frame_light, off_frame_rec;
     int32_t off_ctx_rt, off_rt_onechar;         /* the strings of one character below 256, where they were asked for before */
@@ -411,6 +411,7 @@ typedef struct JJInput {
     int inline_total;               /* budget; cut when a first compile was too large */
     uint8_t count;                  /* 1: the code counts how often its blocks run; 2: that is known */
     double hot;                     /* with 2: how often a call has to run, for each byte of the function, to be worth its code */
+    double some;                    /* what runs less often calls routines where the instructions for it are many and the call is no great part of its cost */
     double small;                   /* with 2: what runs less often is made small */
     double few;                     /* and in what runs less often than this, long sequences are calls of routines that all code of the file shares */
     double seen, within;            /* how many of the instructions that ran are of this code; what an earlier compile of it found, or 0 */
@@ -693,7 +694,8 @@ typedef struct JBlock {
     uint16_t loop;                  /* innermost loop + 1, or 0 */
     uint16_t depth;
     uint8_t cold, sealed;
-    uint8_t small;                  /* by the recorded counts, 2: so seldom run that what takes little room is better than what is fast; 1: long sequences are shared ones */
+    uint8_t small;                  /* by the recorded counts, 3: so seldom run that what takes little room is better than what is fast; 2: long sequences are calls
+                                       of routines; 1: those which allocate or call */
     uint32_t ver[E_NCLASS];         /* memory versions at its end */
 } JBlock;
 
@@ -1010,7 +1012,10 @@ enum {
 /* The routines a file has once for all its code. The key: which one, the registers of its operands by their numbers for JK_ARG, a number of two
    bits that depends on the kind (for a comparison whether it is for "not equal", for an append how), and whether floating-point registers are in
    use. Of a call: the helper, and whether it gets its arguments as an array. */
-enum { JSK_STORE_SLOT, JSK_STORE_ELEM, JSK_GROW, JSK_TRUTHY, JSK_SEQ, JSK_NOTE, JSK_HELPERS /* the table of helpers */, JSK_N, JSK_CALL = JSK_N, JSK_CHARCODE };
+enum { JSK_STORE_SLOT, JSK_STORE_ELEM, JSK_GROW, JSK_TRUTHY, JSK_SEQ, JSK_NOTE, JSK_HELPERS /* the table of helpers */, JSK_YOUNG /* the nursery's size classes */, JSK_N,
+       JSK_CALL = JSK_N, JSK_CHARCODE,
+       /* what a call does most often, and the call itself where that does not do */
+       JSK_ARRAY, JSK_NEW, JSK_CELL, JSK_NATIVE, JSK_DIRECT, JSK_KINDS };
 #define JSK_KEY(kind, ranks, num, fp)   ((uint32_t)(kind) << 24 | (uint32_t)(ranks) | (uint32_t)(num) << 12 | (uint32_t)(fp) << 14)
 #define JSK_CALL_SITES  (1 << 24)       /* the first scratch register has the call's number, and the count of the arguments from here on */
 #define JK_LAST             (1u << 18)      /* in the number of a store: the new value is counted already, and the old one may have its last count */

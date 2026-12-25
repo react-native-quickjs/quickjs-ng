@@ -179,6 +179,7 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l)
     l->off_shape_table = offsetof(JSShape, hash_table);
     l->off_shape_mask = offsetof(JSShape, prop_hash_mask);
     l->off_shape_count = offsetof(JSShape, prop_count);
+    l->off_shape_ysite = offsetof(JSShape, y_site);
     l->off_str_hash = offsetof(JSString, hash_next) - 4;
     l->cls_forin = JS_CLASS_FOR_IN_ITERATOR;
     _Static_assert(sizeof(JSShapeProperty) == 8 && offsetof(JSShapeProperty, atom) == 4 && sizeof(((JSShape *)0)->hash_table[0]) == 4 &&
@@ -1847,6 +1848,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     in->hot = J->hot;
     in->small = J->small;
     in->few = J->few;
+    in->some = J->some;
     in->within = 0;
     in->verify = J->verify;
     in->dump = J->dump;

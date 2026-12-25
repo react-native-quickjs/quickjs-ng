@@ -176,7 +176,7 @@ void ja_f2g(JAsm *A, int d, int s);
 void ja_call_helper(JAsm *A, int helper);
 void ja_call_mem(JAsm *A, int base, int32_t off);
 void ja_jmp_reg(JAsm *A, int r);
-void ja_jmp_mem(JAsm *A, int base, int32_t off);              /* x86-64 only */
+void ja_jmp_mem(JAsm *A, int base, int32_t off);              /* a call in the last place of a routine */
 void ja_ret_link(JAsm *A);                                   /* return from a routine without a frame */
 void ja_call_shared(JAsm *A, uint32_t key);                  /* the displacement is a relocation */
 void ja_prologue(JAsm *A, uint32_t size);                    /* links the frame and makes room */
