@@ -93707,7 +93707,41 @@ typedef struct JSRegStepEv {
     int split_v, split_src;
     int copy_v, copy_src;
     int home_k;
+    /* the values the instruction reads and leaves on the stack, below its operands (regvm_peeks) */
+    int n_peek, peek[3];
 } JSRegStepEv;
+
+/* The stack slots an instruction reads without popping them. The code after it mostly pops them, but not where it ends in a throw: without
+   these uses the register of the value would be given to another one before the read. */
+static int regvm_peeks(const uint8_t *bc, int pos, int np, int d, const int *scratch, int *peek)
+{
+    int from_top[3], n = 0, n_peek = 0, i, mask;
+
+    switch (bc[pos]) {
+    case OP_for_of_next: /* the iterator and its next, `offset` values down */
+        from_top[n++] = 3 + bc[pos + 1];
+        from_top[n++] = 2 + bc[pos + 1];
+        break;
+    case OP_iterator_get_value_done:
+        from_top[n++] = 4;
+        from_top[n++] = 3;
+        from_top[n++] = 2;
+        break;
+    case OP_copy_data_properties:
+        mask = bc[pos + 1];
+        from_top[n++] = 1 + (mask & 3);
+        from_top[n++] = 1 + ((mask >> 2) & 7);
+        from_top[n++] = 1 + ((mask >> 5) & 7);
+        break;
+    default:
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        if (from_top[i] > np && from_top[i] <= d)
+            peek[n_peek++] = scratch[d - from_top[i]];
+    }
+    return n_peek;
+}
 
 typedef int (*JSRegStepHook)(void *opaque, const JSFunctionDef *fd,
                              const uint8_t *bc, int pos, int *scratch,
@@ -93865,6 +93899,7 @@ static int regvm_sim_step(const JSFunctionDef *fd, const uint8_t *bc, int pos,
     }
     for (i = 0; i < np; i++)
         ev->pop[i] = scratch[d - np + i];
+    ev->n_peek = regvm_peeks(bc, pos, np, d, scratch, ev->peek);
     regvm_pushed(bc, pos, scratch + (d - np), ns, push_base,
                  sim->slot_ok, sim->ok_index, sim->sval, k, role, pv, pdef);
     if (sim->copy_of && sim->copy_of[pos] >= 0 && np > 0) {
@@ -97498,6 +97533,15 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                     if (!regvm_bitset_test(seen, v))
                         regvm_live(live, n_blocks, b, v >> 6)->use |= REGVM_LIVE_BIT(v);
                 }
+                for (i = 0; i < ev.n_peek; i++) {
+                    int v = ev.peek[i];
+                    if (v < 0 || v >= n_values)
+                        continue;
+                    regvm_live(live, n_blocks, b, v >> 6)->all_use |= REGVM_LIVE_BIT(v);
+                    regvm_row_set(live_rows, words, b, v);
+                    if (!regvm_bitset_test(seen, v))
+                        regvm_live(live, n_blocks, b, v >> 6)->use |= REGVM_LIVE_BIT(v);
+                }
                 /*
                  * A fused receiver read names the slot instead of pushing it,
                  * and a read-modify-write reads the slot it then rewrites: both
@@ -98192,6 +98236,11 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                     if (v >= 0 && v < n_values && last_use[v] < lin[pos])
                         last_use[v] = lin[pos];
                 }
+                for (i = 0; i < ev.n_peek; i++) {
+                    int v = ev.peek[i];
+                    if (v >= 0 && v < n_values && last_use[v] < lin[pos])
+                        last_use[v] = lin[pos];
+                }
                 /* A fused receiver read and a read-modify-write use the slot
                    without popping it. */
                 {
@@ -98498,6 +98547,9 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                                             bad = 1;
                                             break;
                                         }
+                                    for (i = 0; i < ev.n_peek; i++)
+                                        if (ev.peek[i] == P)
+                                            bad = 1;
                                 }
                                 if (!bad && seen_def) {
                                     /* a write to the slot is not a read of the
