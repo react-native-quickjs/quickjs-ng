@@ -6193,6 +6193,8 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
         }
         break;
     }
+    /* a chunk counts as memory in use: where the limit leaves no room for it, objects come from malloc, which may still have some */
+    if (rt->malloc_state.malloc_size + y_chunk_sz > rt->malloc_state.malloc_limit - 1) { k->cur = NULL; return 0; }
     /* without memory for the tables there is no chunk; the pool has room for every chunk that was ever made */
     if (!y_nurs_room(k->stride) || !y_table_room(&y_pool, &y_pool_cap, y_region_next + 1, 64)) { k->cur = NULL; return 0; }
     if (y_pool_n) c = y_pool[--y_pool_n];
