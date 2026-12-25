@@ -63622,15 +63622,212 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
     return -1;
 }
 
-static __exception int js_parse_array_literal(JSParseState *s)
+#if QJS_REGVM
+/* Reads one element of an array literal that is a plain value: a decimal or hexadecimal number, with a minus or without, a string without
+   escapes if `strings`, null, true, false, !0 or !1. Returns the end of it, NULL if it is something else, with *pval JS_EXCEPTION on an error. */
+static const uint8_t *js_scan_plain_value(JSContext *ctx, const uint8_t *p, const uint8_t *end, bool strings, JSValue *pval)
 {
-    uint32_t idx;
+    const uint8_t *q;
+    bool neg = false;
+    JSValue val;
+
+    *pval = JS_UNDEFINED;
+    if (strings && (*p == '"' || *p == '\'')) {
+        JSAtom atom;
+        q = js_scan_plain(p + 1, end, *p);
+        if (q >= end || *q != *p || q - p > 1000)
+            return NULL;
+        atom = JS_NewAtomLen(ctx, (const char *)p + 1, q - p - 1);
+        *pval = atom == JS_ATOM_NULL ? JS_EXCEPTION : JS_AtomToString(ctx, atom);
+        JS_FreeAtom(ctx, atom);
+        return q + 1;
+    }
+    if (*p == '-') {
+        neg = true;
+        p++;
+    }
+    if (is_digit(*p) || (*p == '.' && is_digit(p[1]))) {
+        uint32_t iv = 0;
+        q = p;
+        while (q - p < 9 && is_digit(*q))
+            iv = iv * 10 + (*q++ - '0');
+        if (*p == '0' && q - p > 1)
+            return NULL;
+        if (*p == '0' && (p[1] == 'x' || p[1] == 'X')) {
+            int h;
+            for (q = p + 2, iv = 0; q - p < 10 && (h = from_hex(*q)) >= 0; q++)
+                iv = iv << 4 | h;
+            if (q == p + 2)
+                return NULL;
+            val = js_uint32(iv);
+        } else if (is_digit(*q) || *q == '.' || *q == 'e' || *q == 'E') {
+            const char *e;
+            while (is_digit(*q) || *q == '.')
+                q++;
+            if (*q == 'e' || *q == 'E') {
+                q++;
+                if (*q == '-' || *q == '+')
+                    q++;
+                while (is_digit(*q))
+                    q++;
+            }
+            val = js_atof(ctx, (const char *)p, &e, 10, 0);
+            if (JS_IsException(val)) {
+                *pval = val;
+                return q;
+            }
+            if ((const uint8_t *)e != q || !JS_IsNumber(val) || JS_VALUE_IS_NAN(val)) {
+                JS_FreeValue(ctx, val);
+                return NULL;
+            }
+        } else {
+            val = js_int32(iv);
+        }
+        if (neg)
+            val = js_number(JS_VALUE_GET_TAG(val) == JS_TAG_INT ? -(double)JS_VALUE_GET_INT(val) : -JS_VALUE_GET_FLOAT64(val));
+    } else if (neg) {
+        return NULL;
+    } else if (*p == '!' && (p[1] == '0' || p[1] == '1')) {
+        q = p + 2;
+        val = js_bool(p[1] == '0');
+    } else if (end - p > 4 && !memcmp(p, "null", 4)) {
+        q = p + 4;
+        val = JS_NULL;
+    } else if (end - p > 4 && !memcmp(p, "true", 4)) {
+        q = p + 4;
+        val = JS_TRUE;
+    } else if (end - p > 5 && !memcmp(p, "false", 5)) {
+        q = p + 5;
+        val = JS_FALSE;
+    } else {
+        return NULL;
+    }
+    *pval = val;
+    return q;
+}
+
+/* Over spaces and line ends, with the position of the parser. */
+static const uint8_t *js_skip_plain_space(JSParseState *s, const uint8_t *p)
+{
+    for (;; p++) {
+        if (*p == '\n' || *p == '\r') {
+            if (*p == '\r' && p[1] == '\n')
+                p++;
+            s->line_start = p + 1;
+            s->eol = p;
+            s->line_num++;
+        } else if (*p != ' ' && *p != '\t') {
+            return p;
+        }
+        s->mark = p + 1;
+    }
+}
+
+#define JS_PLAIN_ARRAY_MIN 8 /* with fewer elements there is nothing to win over the instructions */
+
+/* The plain values an array literal starts with, the '[' being the current token. An array of nothing else, and the first part of a long one,
+   is copied from a constant when it runs. Returns the number of elements that are made, with the token after them read if there are any.
+   *pmade: whether the array is made, otherwise the elements are on the stack. */
+static int js_parse_plain_elements(JSParseState *s, bool *pmade)
+{
+    JSContext *ctx = s->ctx;
+    const uint8_t *p = s->buf_ptr, *q;
+    JSValue *tab = NULL, val, arr;
+    int n = 0, size = 0, i, idx;
+    /* in a bytecode file a string is an atom of the file, which a constant would have again */
+    const bool strings = s->cur_func->lower_late;
+
+    *pmade = false;
+    for (;;) {
+        int line_num = s->line_num;
+        const uint8_t *line_start = s->line_start, *eol = s->eol, *mark = s->mark;
+
+        p = js_skip_plain_space(s, p);
+        q = js_scan_plain_value(ctx, p, s->buf_end, strings, &val);
+        if (!q)
+            goto stop;
+        if (JS_IsException(val))
+            goto fail;
+        /* what follows says whether the element ends here */
+        q = js_skip_plain_space(s, q);
+        if (*q != ',' && *q != ']') {
+            JS_FreeValue(ctx, val);
+        stop:
+            s->line_num = line_num;
+            s->line_start = line_start;
+            s->eol = eol;
+            s->mark = mark;
+            break;
+        }
+        if (n == size) {
+            JSValue *t = js_realloc(ctx, tab, sizeof(*tab) * (size = size ? size * 2 : 16));
+            if (!t) {
+                JS_FreeValue(ctx, val);
+                goto fail;
+            }
+            tab = t;
+        }
+        tab[n++] = val;
+        s->buf_ptr = p = q + (*q == ',');
+        if (*q == ']')
+            break;
+    }
+    if (n == 0)
+        return 0;
+    if (next_token(s))
+        goto fail;
+    if (n >= 32 || (n >= JS_PLAIN_ARRAY_MIN && s->token.val == ']')) {
+        JSValue *t = js_realloc(ctx, tab, sizeof(*tab) * n);
+        if (t)
+            tab = t;
+        arr = js_new_array_from_owned(ctx, n, tab);
+        if (JS_IsException(arr))
+            return -1;
+        if (Y_YOUNG(JS_VALUE_GET_PTR(arr)))
+            y_promote_now(JS_VALUE_GET_OBJ(arr));
+        idx = cpool_add(s, arr);
+        if (idx < 0)
+            return -1;
+        emit_op(s, OP_array_const);
+        emit_u32(s, idx);
+        *pmade = true;
+        return n;
+    }
+    for (i = 0; i < n; i++) {
+        int tag = JS_VALUE_GET_TAG(tab[i]);
+        if (tag == JS_TAG_INT) {
+            emit_op(s, OP_push_i32);
+            emit_u32(s, JS_VALUE_GET_INT(tab[i]));
+        } else if (tag == JS_TAG_NULL) {
+            emit_op(s, OP_null);
+        } else if (tag == JS_TAG_BOOL) {
+            emit_op(s, JS_VALUE_GET_BOOL(tab[i]) ? OP_push_true : OP_push_false);
+        } else if (emit_push_const(s, tab[i], 1) < 0) {
+            goto fail;
+        }
+    }
+    while (i > 0)
+        JS_FreeValue(ctx, tab[--i]);
+    js_free(ctx, tab);
+    return n;
+fail:
+    while (n > 0)
+        JS_FreeValue(ctx, tab[--n]);
+    js_free(ctx, tab);
+    return -1;
+}
+#endif
+
+/* `idx`: the number of elements before the token, which js_parse_plain_elements made; with 0 the token is the '['. */
+static __exception int js_parse_array_literal(JSParseState *s, uint32_t idx, bool made)
+{
     bool need_length;
 
-    if (next_token(s))
+    if (idx == 0 && next_token(s))
         return -1;
+    if (made)
+        goto more;
     /* small regular arrays are created on the stack */
-    idx = 0;
     while (s->token.val != ']' && idx < 32) {
         if (s->token.val == ',' || s->token.val == TOK_ELLIPSIS)
             break;
@@ -63648,6 +63845,7 @@ static __exception int js_parse_array_literal(JSParseState *s)
     emit_op(s, OP_array_from);
     emit_u16(s, idx);
 
+more:
     /* larger arrays and holes are handled with explicit indices */
     need_length = false;
     while (s->token.val != ']' && idx < 0x7fffffff) {
@@ -64865,16 +65063,22 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
     case '{':
     case '[':
         {
-            int skip_bits;
-            if (js_parse_is_pattern(s, &skip_bits)) {
+            int skip_bits, n = 0;
+            bool made = false;
+#if QJS_REGVM
+            /* a pattern has no plain values for elements */
+            if (s->token.val == '[' && (n = js_parse_plain_elements(s, &made)) < 0)
+                return -1;
+#endif
+            if (n == 0 && js_parse_is_pattern(s, &skip_bits)) {
                 if (js_parse_destructuring_element(s, 0, false, false, skip_bits & SKIP_HAS_ELLIPSIS, true, false) < 0)
                     return -1;
             } else {
-                if (s->token.val == '{') {
+                if (n == 0 && s->token.val == '{') {
                     if (js_parse_object_literal(s))
                         return -1;
                 } else {
-                    if (js_parse_array_literal(s))
+                    if (js_parse_array_literal(s, n, made))
                         return -1;
                 }
             }
@@ -89903,6 +90107,7 @@ static int regvm_lower_insn(JSContext *ctx, JSRegIR *ir, const uint8_t *bc,
     /* object literals */
     case OP_object: ADD(ROP_new_object, dst); return 0;
     case OP_object_template: ADD(ROP_object_template, dst, get_u16(bc + pos + 1)); return 0;
+    case OP_array_const: ADD(ROP_array_const, dst, (int32_t)get_u32(bc + pos + 1)); return 0;
     case OP_rest: ADD(ROP_rest, dst, get_u16(bc + pos + 1)); return 0;
 
     case OP_throw: ADD(ROP_throw, pop[0]); return 0;

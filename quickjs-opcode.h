@@ -285,6 +285,9 @@ DEF(using_dispose_async, 3, 0, 1, loc)
 DEF(using_dispose_merge, 1, 2, 1, none)
 DEF(  using_dispose_end, 1, 1, 0, none)
 DEF(        using_check, 2, 1, 2, u8)
+#if QJS_REGVM
+DEF(    array_const, 5, 0, 1, const) /* an array with the elements of a constant */
+#endif
 /* must be the last non short and non temporary opcode */
 DEF(            nop, 1, 0, 0, none)
 
@@ -367,7 +370,9 @@ DEF(reserved7, 3, 0, 1, loc8_loc8)
 DEF(reserved6, 5, 1, 3, label)
 DEF(       set_arg0, 1, 1, 1, none_arg)
 DEF(    init_fields, 1, 2, 1, none) /* this fields_init -> result: run the class field initializer (parser emits init_fields_call) */
+#if !QJS_REGVM
 DEF(      reserved2, 1, 0, 0, none)
+#endif
 DEF(    put_el_recv, 2, 2, 0, loc8)
 DEF(   get_var_ref0, 1, 0, 1, none_var_ref)
 DEF(   get_var_ref1, 1, 0, 1, none_var_ref)

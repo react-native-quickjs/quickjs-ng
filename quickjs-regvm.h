@@ -103,6 +103,7 @@ typedef enum JSRegFamily {
 #define REG_LOWERING_push_true          REG_LOWER_CONST
 #define REG_LOWERING_object             REG_LOWER_CONST
 #define REG_LOWERING_object_template    REG_LOWER_CONST
+#define REG_LOWERING_array_const        REG_LOWER_CONST
 #define REG_LOWERING_special_object     REG_LOWER_CONST
 #define REG_LOWERING_rest               REG_LOWER_SPECIAL
 
@@ -363,7 +364,6 @@ typedef enum JSRegFamily {
 #define REG_LOWERING_reserved6          REG_LOWER_RESERVED
 #define REG_LOWERING_set_arg0           REG_LOWER_FRAME_WRITE
 #define REG_LOWERING_reserved1          REG_LOWER_RESERVED
-#define REG_LOWERING_reserved2          REG_LOWER_RESERVED
 #define REG_LOWERING_put_el_recv        REG_LOWER_ELEMENT
 #define REG_LOWERING_get_var_ref0       REG_LOWER_FRAME_READ
 #define REG_LOWERING_get_var_ref1       REG_LOWER_FRAME_READ
