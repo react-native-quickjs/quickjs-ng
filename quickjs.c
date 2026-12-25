@@ -104161,9 +104161,10 @@ static __exception int js_new_source_text(JSContext *ctx, JSParseState *s, JSFun
 
     if (owned ? s->fn_total == 0 : s->fn_total <= len)
         return 0;
-    t = js_mallocz(ctx, sizeof(*t) + (owned ? 0 : len + 1));
+    t = js_malloc(ctx, sizeof(*t) + (owned ? 0 : len + 1));
     if (!t)
         return -1;
+    memset(t, 0, sizeof(*t));
     t->ref_count = 1;
     fd->source_text = t;
     if (owned) {
@@ -104177,6 +104178,7 @@ static __exception int js_new_source_text(JSContext *ctx, JSParseState *s, JSFun
     }
     t->len = len;
     t->buf = memcpy(t + 1, s->fn_start, len);
+    ((char *)(t + 1))[len] = '\0';
     fd->source_start = (const char *)s->fn_start;
     return 0;
 }
