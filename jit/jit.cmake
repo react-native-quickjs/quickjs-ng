@@ -1,0 +1,160 @@
+# The JIT of the register VM. Off unless asked for: without QJS_JIT nothing of it is compiled.
+#
+# To be included by CMakeLists.txt after add_library(qjs ...). Needs the build's QJS_REGVM, QJS_NAN_BOXING64 and QJS_AOT definitions, and
+# Clang with `musttail` and `preserve_none`.
+xoption(QJS_JIT "Compile hot functions at run time (register VM, x86-64 and arm64)" OFF)
+xoption(QJS_JIT_DEBUG "Verifiers, dumps and forced exits for the JIT" OFF)
+xoption(QJS_JIT_BASELINE "Baseline code made from the interpreter's handlers" ON)
+xoption(QJS_JIT_AHEAD "Run only code that was compiled beforehand, without the compiler" OFF)
+# WebAssembly. Modules can be compiled beforehand: QJS_WASM_UNIT names the assembler file the tool wrote (jit/wasmc.c), or QJS_WASM_MODULES the
+# .wasm files, which are then compiled as part of the build. With QJS_JIT_AHEAD all other modules are interpreted.
+xoption(QJS_WASM "WebAssembly (needs QJS_JIT)" OFF)
+xoption(QJS_WASM_SIMD "128-bit vectors in WebAssembly modules" ON)
+# On iOS addresses are few.
+if(CMAKE_SYSTEM_NAME MATCHES "Linux|Android|Darwin")
+    set(wasm_guard ON)
+else()
+    set(wasm_guard OFF)
+endif()
+xoption(QJS_WASM_GUARD "Let the processor find accesses outside a WebAssembly memory (6 GB of addresses each, a handler for SIGSEGV)" ${wasm_guard})
+set(QJS_WASM_UNIT "" CACHE FILEPATH "WebAssembly modules compiled ahead of time (an assembler file)")
+set(QJS_WASM_MODULES "" CACHE STRING "WebAssembly modules to compile while building (a list of files)")
+
+if(QJS_WASM AND NOT QJS_JIT)
+    message(FATAL_ERROR "QJS_WASM needs QJS_JIT, with or without QJS_JIT_AHEAD")
+endif()
+
+if(QJS_JIT)
+    if(CMAKE_SYSTEM_NAME MATCHES "iOS|tvOS|watchOS|visionOS" AND NOT CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator" AND NOT QJS_JIT_AHEAD)
+        message(FATAL_ERROR "QJS_JIT: apps on this system cannot map executable memory")
+    endif()
+    if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "QJS_JIT needs Clang")
+    endif()
+
+    # what running compiled code takes
+    target_sources(qjs PRIVATE
+        quickjs-jit-mem.c
+        quickjs-jit-ins.c
+        quickjs-jit-regexp.c
+    )
+    if(NOT QJS_JIT_AHEAD)
+    target_sources(qjs PRIVATE
+        quickjs-jit-build.c
+        quickjs-jit-inline.c
+        quickjs-jit-frame.c
+        quickjs-jit-passes.c
+        quickjs-jit-vec.c
+        quickjs-jit-ra.c
+        quickjs-jit-lower.c
+        quickjs-jit-x64.c
+        quickjs-jit-arm64.c
+        quickjs-jit-core.c
+    )
+    endif()
+    # public: quickjs.h declares the JIT's functions only then
+    target_compile_definitions(qjs PUBLIC QJS_JIT=1)
+    if(QJS_JIT_AHEAD)
+        target_compile_definitions(qjs PUBLIC QJS_JIT_AHEAD=1)
+    endif()
+    if(QJS_JIT_DEBUG)
+        target_compile_definitions(qjs PRIVATE QJS_JIT_DEBUG=1)
+    endif()
+
+    if(QJS_WASM)
+        # without the compiler, -build.c and -code.c are the validator
+        target_sources(qjs PRIVATE quickjs-wasm-parse.c quickjs-wasm-build.c quickjs-wasm-code.c)
+        if(NOT QJS_JIT_AHEAD)
+            target_sources(qjs PRIVATE quickjs-wasm-opt.c)
+            # Code that is kept between runs is good for one compiler only: a checksum of all that has a say in it.
+            set(wasm_id "")
+            foreach(f quickjs-wasm.h quickjs-wasm-int.h quickjs-wasm-parse.c quickjs-wasm-build.c quickjs-wasm-opt.c quickjs-wasm-code.c
+                    quickjs-wasm-vec.inc quickjs-wasm-loop.inc quickjs-wasm-ra.inc quickjs-wasm-lower.inc quickjs-wasm-x64.inc quickjs-wasm-arm64.inc quickjs-jit.h quickjs-jit-ir.h quickjs-jit-asm.h
+                    quickjs-jit-ra.c quickjs-jit-lower.c quickjs-jit-x64.c quickjs-jit-arm64.c quickjs-wasm-rt.inc
+                    quickjs-wasm-interp.inc quickjs-wasm-iops.inc quickjs-wasm-itrans.inc quickjs-wasm-ivec.inc)
+                file(SHA256 ${CMAKE_CURRENT_SOURCE_DIR}/${f} wasm_sum)
+                string(APPEND wasm_id ${wasm_sum})
+                set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
+            endforeach()
+            string(SHA256 wasm_id "${wasm_id}")
+            set_source_files_properties(quickjs-wasm-code.c PROPERTIES COMPILE_DEFINITIONS "QJS_WASM_BUILD_ID=\"${wasm_id}\"")
+        endif()
+        target_compile_definitions(qjs PUBLIC QJS_WASM=1 QJS_WASM_SIMD=$<BOOL:${QJS_WASM_SIMD}> QJS_WASM_GUARD=$<BOOL:${QJS_WASM_GUARD}>)
+
+        # The tool that compiles modules, one for each processor. A cross build takes it from a build for this machine.
+        if(NOT CMAKE_CROSSCOMPILING)
+            foreach(cpu x64 arm64)
+                string(TOUPPER ${cpu} cpu_upper)
+                add_executable(qjswasmc-${cpu}
+                    jit/wasmc.c
+                    quickjs-wasm-parse.c
+                    quickjs-wasm-build.c
+                    quickjs-wasm-opt.c
+                    quickjs-wasm-code.c
+                    quickjs-jit-mem.c
+                    quickjs-jit-ra.c
+                    quickjs-jit-lower.c
+                    quickjs-jit-x64.c
+                    quickjs-jit-arm64.c
+                )
+                target_compile_definitions(qjswasmc-${cpu} PRIVATE ${qjs_defines} QJS_JIT=1 QJS_WASM=1 QJS_REGVM=1 QJS_NAN_BOXING64=1
+                    QJS_AOT=1 QJS_WASM_SIMD=$<BOOL:${QJS_WASM_SIMD}> QJS_WASM_GUARD=$<BOOL:${QJS_WASM_GUARD}> QJS_JIT_TARGET_${cpu_upper}=1)
+                target_include_directories(qjswasmc-${cpu} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+                target_link_libraries(qjswasmc-${cpu} PRIVATE ${qjs_libs})
+            endforeach()
+        endif()
+
+        set(wasm_unit "${QJS_WASM_UNIT}")
+        if(QJS_WASM_MODULES AND NOT wasm_unit)
+            if(CMAKE_CROSSCOMPILING)
+                message(FATAL_ERROR "QJS_WASM_MODULES: compile them with qjswasmc on this machine, and give the result as QJS_WASM_UNIT")
+            endif()
+            if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|ARM64")
+                set(wasm_cpu arm64)
+            else()
+                set(wasm_cpu x64)
+            endif()
+            set(wasm_unit ${CMAKE_CURRENT_BINARY_DIR}/wasm_unit.S)
+            set(wasm_format elf)
+            if(APPLE)
+                set(wasm_format macho)
+            endif()
+            add_custom_command(OUTPUT ${wasm_unit}
+                COMMAND qjswasmc-${wasm_cpu} --format ${wasm_format} $<$<BOOL:${QJS_WASM_GUARD}>:--guard> -o ${wasm_unit} ${QJS_WASM_MODULES}
+                DEPENDS qjswasmc-${wasm_cpu} ${QJS_WASM_MODULES}
+                COMMAND_EXPAND_LISTS VERBATIM)
+        endif()
+        if(wasm_unit)
+            enable_language(ASM)
+            target_sources(qjs PRIVATE ${wasm_unit})
+            # the engine names the unit's symbol weakly, which does not take a member out of an archive
+            if(APPLE)
+                target_link_options(qjs INTERFACE "LINKER:-u,_qjs_wasm_unit")
+            else()
+                target_link_options(qjs INTERFACE "LINKER:-u,qjs_wasm_unit")
+            endif()
+        endif()
+    endif()
+
+    # The templates: the engine compiled a second time with holes for operands, and its handlers written out as a table. The tool runs on
+    # the build machine, which has to be the target's kind of machine here; a cross build makes the header beforehand.
+    if(QJS_JIT_BASELINE AND NOT QJS_JIT_AHEAD AND NOT CMAKE_CROSSCOMPILING AND NOT APPLE)
+        set(tpl_dir ${CMAKE_CURRENT_BINARY_DIR}/jit-tpl)
+        file(MAKE_DIRECTORY ${tpl_dir})
+        add_executable(qjs_tplgen jit/tplgen.c)
+        get_target_property(tpl_defs qjs COMPILE_DEFINITIONS)
+        add_library(qjs_tpl OBJECT quickjs.c)
+        target_compile_definitions(qjs_tpl PRIVATE ${tpl_defs} QJS_JIT_TPL=1)
+        target_include_directories(qjs_tpl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        # the last -O wins; no option that adds checks or marks to a function's start or end may be on
+        target_compile_options(qjs_tpl PRIVATE -O2 -fpie -mcmodel=small -fomit-frame-pointer -ffunction-sections -fdata-sections
+            -fno-jump-tables -fno-stack-protector -fcf-protection=none -fno-lto -fno-sanitize=all -g0)
+        add_custom_command(OUTPUT ${tpl_dir}/quickjs-jit-tpl.h
+            COMMAND qjs_tplgen $<TARGET_OBJECTS:qjs_tpl> > ${tpl_dir}/quickjs-jit-tpl.h
+            DEPENDS qjs_tplgen qjs_tpl $<TARGET_OBJECTS:qjs_tpl>
+            VERBATIM)
+        add_custom_target(qjs_tpl_header DEPENDS ${tpl_dir}/quickjs-jit-tpl.h)
+        add_dependencies(qjs qjs_tpl_header)
+        target_include_directories(qjs PRIVATE ${tpl_dir})
+    endif()
+endif()

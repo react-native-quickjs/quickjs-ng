@@ -1,0 +1,19 @@
+// Closures that capture nothing, one, many variables, never called or called late; and a constructor with more fields than most.
+function check(got, want, what) { if (got !== want) throw Error(what + ": " + got + " instead of " + want); }
+var keep = [];
+function make(i) { var a = i, b = i + 1; var none = function none() { return 5; }, one = () => a, two = function (x) { return a + b + x; }, never = function () { return a.b.c; }; if ((i & 511) === 0) keep.push(none, one, two, never); return two; }
+for (var i = 0; i < 20000; i++) { var f = make(i); if ((i & 1023) === 1) check(f(1), 2 * i + 2, "two"); }
+check(keep.length, 160, "kept"); for (var i = 0; i < keep.length; i += 4) { check(keep[i](), 5, "none"); check(keep[i + 1](), i * 128, "one"); check(keep[i + 2](0), i * 256 + 1, "late"); check(keep[i].name + keep[i + 1].name + keep[i + 2].length + keep[i + 3].name, "noneone1never", "properties"); check(new keep[i]() instanceof keep[i], true, "constructor"); }
+function Fiber(tag, props, key, mode) { this.tag = tag; this.key = key; this.elementType = null; this.type = null; this.stateNode = null; this.return = null; this.child = null; this.sibling = null; this.index = 0; this.ref = null; this.refCleanup = null; this.pendingProps = props; this.memoizedProps = null; this.updateQueue = null; this.memoizedState = null; this.dependencies = null; this.mode = mode; this.flags = 0; this.subtreeFlags = 0; this.deletions = null; this.lanes = 0; this.childLanes = 0; this.alternate = null; }
+function Wide(n) { this.a0 = n; this.a1 = n; this.a2 = n; this.a3 = n; this.a4 = n; this.a5 = n; this.a6 = n; this.a7 = n; this.a8 = n; this.a9 = n; this.b0 = n; this.b1 = n; this.b2 = n; this.b3 = n; this.b4 = n; this.b5 = n; this.b6 = n; this.b7 = n; this.b8 = n; this.b9 = n; this.c0 = n; this.c1 = n; this.c2 = n; this.c3 = n; this.c4 = n; this.c5 = n; this.c6 = n; this.c7 = n; this.c8 = n; this.c9 = n; this.d0 = n; this.d1 = n; this.d2 = n; this.d3 = "z" + n; }
+var root = null, seen = 0; function link(i) { var f = new Fiber(i & 7, { id: i }, "k" + i, 1); f.return = root; f.type = "View"; if ((i & 15) === 0) root = f; return f.tag + f.mode + f.pendingProps.id; }
+for (var i = 0; i < 30000; i++) check(link(i), (i & 7) + 1 + i, "fiber");
+for (var f = root; f !== null; f = f.return) { seen++; check(f.key + f.type + f.index + f.alternate, "k" + f.pendingProps.id + "View0null", "fields"); } check(seen, 1875, "linked");
+check(Object.keys(root).length + Object.keys(root)[22], "23alternate", "order of the fields");
+var w = []; for (var i = 0; i < 4000; i++) { var x = new Wide(i); if (i % 100 === 0) w.push(x); check(x.a0 + x.d2 + x.d3, 2 * i + "z" + i, "wide"); } for (var i = 0; i < w.length; i++) check(w[i].d3 + w[i].c5 + Object.keys(w[i]).length, "z" + i * 100 + i * 100 + "34", "wide kept");
+var early = 0; function Part(n) { this.a = n; if (n > 9) { early++; return; } this.b = n; } for (var i = 0; i < 3000; i++) { var q = new Part(i % 12); check(q.b, i % 12 > 9 ? undefined : i % 12, "left early"); } check(early, 500, "left early");
+// Array.from
+var src = [1, "b", { c: 3 }, null, 1.5]; for (var i = 0; i < 2000; i++) { var c = Array.from(src); if (c === src) throw Error("the same array"); c.push(9); check(c.length + c[2].c + c[1] + src.length, "8b5".replace("8", "9"), "from"); }
+check(Array.from([, 1]).hasOwnProperty(0), true, "a hole becomes undefined"); check(Array.from([]).length, 0, "empty"); class Sub extends Array { } check(Sub.from([1, 2]) instanceof Sub, true, "from of a subclass");
+check(Array.from([1, 2], x => x * 2).join(), "2,4", "mapped"); var it = Array.prototype[Symbol.iterator]; Array.prototype[Symbol.iterator] = function* () { yield 7; }; check(Array.from([1, 2]).join(), "7", "another iterator"); Array.prototype[Symbol.iterator] = it; check(Array.from([1, 2]).join(), "1,2", "the old one");
+print("closures-made: ok");

@@ -1,0 +1,475 @@
+/*
+ * JIT for the register VM: code memory.
+ *
+ * One address range is reserved per runtime, near the engine's own code if the system allows it. Space is handed out in 64 KB regions, one
+ * list for baseline code and one for optimized code, in blocks of 32 bytes with free lists by size. No page is writable and executable at
+ * the same time: a write goes between js_jit_mem_begin and js_jit_mem_end, which switch the pages it touches.
+ */
+#include "quickjs-jit.h"
+
+#if QJS_JIT
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <libkern/OSCacheControl.h>
+#endif
+#include "quickjs-jit-ir.h"
+
+#define MEM_RESERVE   ((size_t)64 << 20)
+#define MEM_REGION    ((size_t)64 << 10)
+#define MEM_ALIGN     32
+#define MEM_BINS      64
+#define MEM_VENEERS   512          /* jumps to functions a direct call does not reach */
+#define VENEER_SIZE   16
+
+typedef struct MemFree { struct MemFree *next; uint32_t off, size; } MemFree;
+
+struct JSJitMem {
+    uint8_t *base;
+    size_t reserve, page;
+    size_t top;                    /* end of the regions handed out */
+    size_t limit, used;
+    struct { size_t cur, end; } reg[2];
+    /* The free lists are kept outside the code, which is not writable. */
+    MemFree *bin[2][MEM_BINS];     /* the last one holds every larger size */
+    MemFree *spare;
+    uint8_t *wr_start;
+    size_t wr_len;
+    int depth;
+    uint8_t kind[MEM_RESERVE / MEM_REGION];   /* the list each region belongs to */
+    uint32_t nveneers;
+    const void *veneer[MEM_VENEERS];
+};
+
+static void *mem_map(void *hint, size_t size)
+{
+    int prot = PROT_NONE, flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    void *p;
+#if defined(__APPLE__) && defined(__aarch64__)
+    prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+    flags |= MAP_JIT;
+#elif defined(MAP_NORESERVE)
+    flags |= MAP_NORESERVE;
+#endif
+    p = mmap(hint, size, prot, flags, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+static int mem_reaches(const uint8_t *base, size_t size, const void *addr)
+{
+#if defined(__x86_64__)
+    int64_t max = ((int64_t)1 << 31) - 4096;
+#else
+    int64_t max = ((int64_t)1 << 27) - 4096;
+#endif
+    int64_t d0 = (int64_t)((intptr_t)addr - (intptr_t)base), d1 = d0 - (int64_t)size;
+    return d0 < max && d0 > -max && d1 < max && d1 > -max;
+}
+
+JSJitMem *js_jit_mem_new(size_t limit, const void *near_addr)
+{
+    JSJitMem *m = calloc(1, sizeof(*m));
+    int64_t step = (int64_t)16 << 20;
+    int k;
+
+    if (m == NULL)
+        return NULL;
+    m->page = (size_t)sysconf(_SC_PAGESIZE);
+    m->reserve = MEM_RESERVE;
+    /* hints on both sides of the engine; the system may ignore them, and then calls go through the table of jumps */
+    for (k = 1; k <= 24 && m->base == NULL; k++) {
+        int64_t d = (k & 1 ? 1 : -1) * (int64_t)((k + 1) / 2) * step + (k & 1 ? 0 : -(int64_t)MEM_RESERVE);
+        void *hint = (void *)(((intptr_t)near_addr + d) & ~(intptr_t)(MEM_REGION - 1));
+        uint8_t *p = mem_map(hint, m->reserve);
+
+        if (p == NULL)
+            break;
+        if (mem_reaches(p, m->reserve, near_addr) || k == 24)
+            m->base = p;
+        else
+            munmap(p, m->reserve);
+    }
+    if (m->base == NULL)
+        m->base = mem_map(NULL, m->reserve);
+    if (m->base == NULL) {
+        free(m);
+        return NULL;
+    }
+    m->limit = limit;
+    /* the table of jumps comes first; probing it also tells whether the system lets this process make memory executable */
+    m->top = (MEM_VENEERS * VENEER_SIZE + MEM_REGION - 1) & ~(MEM_REGION - 1);
+#if !(defined(__APPLE__) && defined(__aarch64__))
+    if (mprotect(m->base, m->top, PROT_READ | PROT_WRITE) != 0 || mprotect(m->base, m->top, PROT_READ | PROT_EXEC) != 0) {
+        munmap(m->base, m->reserve);
+        free(m);
+        return NULL;
+    }
+#endif
+    return m;
+}
+
+void js_jit_mem_free_all(JSJitMem *m)
+{
+    MemFree *f, *next;
+    int r, b;
+
+    if (m == NULL)
+        return;
+    for (r = 0; r < 2; r++)
+        for (b = 0; b < MEM_BINS; b++)
+            for (f = m->bin[r][b]; f != NULL; f = next) {
+                next = f->next;
+                free(f);
+            }
+    for (f = m->spare; f != NULL; f = next) {
+        next = f->next;
+        free(f);
+    }
+    munmap(m->base, m->reserve);
+    free(m);
+}
+
+void js_jit_mem_span(const JSJitMem *m, uintptr_t *lo, uintptr_t *hi)
+{
+    *lo = (uintptr_t)m->base;
+    *hi = *lo + m->reserve;
+}
+
+size_t js_jit_mem_used(const JSJitMem *m) { return m->used; }
+void js_jit_mem_set_limit(JSJitMem *m, size_t limit) { m->limit = limit; }
+
+static int mem_bin(size_t size)
+{
+    size_t k = size / MEM_ALIGN;
+    return k >= MEM_BINS ? MEM_BINS - 1 : (int)k;
+}
+
+static void mem_put(JSJitMem *m, int r, size_t off, size_t size)
+{
+    MemFree *f = m->spare;
+    int b = mem_bin(size);
+
+    if (size < MEM_ALIGN)
+        return;
+    if (f != NULL)
+        m->spare = f->next;
+    else if ((f = malloc(sizeof(*f))) == NULL)
+        return;                     /* the block is lost until the runtime ends */
+    f->off = (uint32_t)off;
+    f->size = (uint32_t)size;
+    f->next = m->bin[r][b];
+    m->bin[r][b] = f;
+}
+
+static int mem_cmp(const void *a, const void *b)
+{
+    uint32_t x = (*(MemFree *const *)a)->off, y = (*(MemFree *const *)b)->off;
+    return x < y ? -1 : x > y;
+}
+
+/* Join free blocks that touch. Only done when there is no room otherwise: freeing stays cheap. */
+static int mem_merge(JSJitMem *m, int r)
+{
+    MemFree *f, **v;
+    size_t n = 0, i, k;
+    int b, joined = 0;
+
+    for (b = 0; b < MEM_BINS; b++)
+        for (f = m->bin[r][b]; f != NULL; f = f->next)
+            n++;
+    if (n < 2 || (v = malloc(n * sizeof(*v))) == NULL)
+        return 0;
+    for (b = 0, i = 0; b < MEM_BINS; b++) {
+        for (f = m->bin[r][b]; f != NULL; f = f->next)
+            v[i++] = f;
+        m->bin[r][b] = NULL;
+    }
+    qsort(v, n, sizeof(*v), mem_cmp);
+    for (i = 0; i < n; i = k) {
+        f = v[i];
+        for (k = i + 1; k < n && v[k]->off == f->off + f->size; k++) {
+            f->size += v[k]->size;
+            v[k]->next = m->spare;
+            m->spare = v[k];
+            joined = 1;
+        }
+        b = mem_bin(f->size);
+        f->next = m->bin[r][b];
+        m->bin[r][b] = f;
+    }
+    free(v);
+    return joined;
+}
+
+/* `size` bytes of a free block, or NULL. */
+static void *mem_take(JSJitMem *m, size_t size, int r)
+{
+    int b;
+
+    for (b = mem_bin(size); b < MEM_BINS; b++) {
+        MemFree **pf = &m->bin[r][b], *f;
+
+        while ((f = *pf) != NULL) {
+            if (f->size >= size) {
+                size_t off = f->off, rest = f->size - size;
+
+                *pf = f->next;
+                f->next = m->spare;
+                m->spare = f;
+                mem_put(m, r, off + size, rest);
+                m->used += size;
+                return m->base + off;
+            }
+            pf = &f->next;
+        }
+    }
+    return NULL;
+}
+
+void *js_jit_mem_alloc(JSJitMem *m, size_t size, int r)
+{
+    void *p;
+
+    size = (size + MEM_ALIGN - 1) & ~(size_t)(MEM_ALIGN - 1);
+    if (m->used + size > m->limit)
+        return NULL;
+    if ((p = mem_take(m, size, r)) != NULL)
+        return p;
+    if (m->reg[r].cur + size > m->reg[r].end) {
+        size_t need = (size + MEM_REGION - 1) & ~(MEM_REGION - 1);
+
+        if (m->top + need > m->reserve)
+            return mem_merge(m, r) ? mem_take(m, size, r) : NULL;
+        if (m->reg[r].end > m->reg[r].cur)
+            mem_put(m, r, m->reg[r].cur, m->reg[r].end - m->reg[r].cur);
+        m->reg[r].cur = m->top;
+        m->reg[r].end = m->top + need;
+        memset(&m->kind[m->top / MEM_REGION], r, need / MEM_REGION);
+        m->top += need;
+    }
+    {
+        size_t off = m->reg[r].cur;
+
+        m->reg[r].cur += size;
+        m->used += size;
+        return m->base + off;
+    }
+}
+
+void js_jit_mem_free(JSJitMem *m, void *p, size_t size)
+{
+    size_t off = (size_t)((uint8_t *)p - m->base);
+
+    size = (size + MEM_ALIGN - 1) & ~(size_t)(MEM_ALIGN - 1);
+    m->used -= size;
+    mem_put(m, m->kind[off / MEM_REGION], off, size);
+}
+
+/* Make [p, p + size) and the table of jumps writable. Nested calls widen nothing: the outer range has to cover the inner one, or the inner
+   call switches its own pages and they go back with the outer end. */
+int js_jit_mem_begin(JSJitMem *m, void *p, size_t size)
+{
+    uint8_t *s = (uint8_t *)((uintptr_t)p & ~(uintptr_t)(m->page - 1));
+    uint8_t *e = (uint8_t *)(((uintptr_t)p + size + m->page - 1) & ~(uintptr_t)(m->page - 1));
+
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (m->depth++ == 0)
+        pthread_jit_write_protect_np(0);
+    if (m->wr_start == NULL || s < m->wr_start) {
+        if (m->wr_start != NULL && m->wr_start + m->wr_len > e)
+            e = m->wr_start + m->wr_len;
+        m->wr_start = s;
+        m->wr_len = (size_t)(e - s);
+    } else if (e > m->wr_start + m->wr_len) {
+        m->wr_len = (size_t)(e - m->wr_start);
+    }
+    return 0;
+#else
+    if (m->depth != 0) {
+        /* one range that covers both */
+        if (s > m->wr_start)
+            s = m->wr_start;
+        if (e < m->wr_start + m->wr_len)
+            e = m->wr_start + m->wr_len;
+    }
+    if (mprotect(s, (size_t)(e - s), PROT_READ | PROT_WRITE) != 0)
+        return -1;
+    if (m->depth == 0 && mprotect(m->base, m->top < MEM_REGION ? m->top : MEM_REGION, PROT_READ | PROT_WRITE) != 0) {
+        mprotect(s, (size_t)(e - s), PROT_READ | PROT_EXEC);
+        return -1;
+    }
+    m->wr_start = s;
+    m->wr_len = (size_t)(e - s);
+    m->depth++;
+    return 0;
+#endif
+}
+
+void js_jit_mem_end(JSJitMem *m)
+{
+    if (--m->depth != 0)
+        return;
+#if defined(__APPLE__) && defined(__aarch64__)
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(m->wr_start, m->wr_len);
+    sys_icache_invalidate(m->base, MEM_REGION);
+#else
+#if defined(__aarch64__)
+    __builtin___clear_cache((char *)m->wr_start, (char *)m->wr_start + m->wr_len);
+    __builtin___clear_cache((char *)m->base, (char *)m->base + MEM_REGION);
+#endif
+    /* A page that cannot be made executable again would make the next jump into it fail: nothing can go on from there. */
+    if (mprotect(m->wr_start, m->wr_len, PROT_READ | PROT_EXEC) != 0 ||
+        mprotect(m->base, MEM_REGION, PROT_READ | PROT_EXEC) != 0)
+        abort();
+#endif
+    m->wr_start = NULL;
+    m->wr_len = 0;
+}
+
+/* The jump to `target` in the table at the start of the range. The caller has the memory open for writing. */
+static uint8_t *mem_veneer(JSJitMem *m, const void *target)
+{
+    uint32_t i;
+    uint8_t *v;
+
+    for (i = 0; i < m->nveneers; i++)
+        if (m->veneer[i] == target)
+            return m->base + i * VENEER_SIZE;
+    if (m->nveneers == MEM_VENEERS)
+        return NULL;
+    v = m->base + m->nveneers * VENEER_SIZE;
+    m->veneer[m->nveneers++] = target;
+#if defined(__x86_64__)
+    v[0] = 0xff; v[1] = 0x25;                       /* jmp [rip + 0] */
+    memset(v + 2, 0, 4);
+    memcpy(v + 6, &target, 8);
+#else
+    {
+        uint32_t code[2] = { 0x58000050u, 0xd61f0200u };  /* ldr x16, #8 ; br x16 */
+
+        memcpy(v, code, 8);
+        memcpy(v + 8, &target, 8);
+    }
+#endif
+    return v;
+}
+
+static int mem_link(JSJitMem *m, uint8_t *at, const void *target, int call)
+{
+    int tries;
+
+    for (tries = 0; tries < 2; tries++) {
+#if defined(__x86_64__)
+        /* `at` is the 32-bit displacement of a call or jump */
+        int64_t d = (int64_t)((intptr_t)target - (intptr_t)(at + 4));
+
+        (void)call;
+        if (d == (int32_t)d) {
+            int32_t d32 = (int32_t)d;
+
+            memcpy(at, &d32, 4);
+            return 0;
+        }
+#else
+        int64_t d = (int64_t)((intptr_t)target - (intptr_t)at);
+
+        if (d >= -((int64_t)1 << 27) && d < ((int64_t)1 << 27)) {
+            uint32_t w = (call ? 0x94000000u : 0x14000000u) | ((uint32_t)(d >> 2) & 0x3ffffffu);
+
+            memcpy(at, &w, 4);
+            return 0;
+        }
+#endif
+        target = mem_veneer(m, target);
+        if (target == NULL)
+            return -1;
+    }
+    return -1;
+}
+
+int js_jit_link_call(JSJitMem *m, uint8_t *at, const void *target) { return mem_link(m, at, target, 1); }
+int js_jit_link_jump(JSJitMem *m, uint8_t *at, const void *target) { return mem_link(m, at, target, 0); }
+
+/* ---- the optimizer's memory ---- */
+
+int jj_arena_init(JJArena *a) { return jj_arena_init_cap(a, JJ_ARENA_CAP); }
+
+int jj_arena_init_cap(JJArena *a, size_t cap)
+{
+    void *p = mmap(NULL, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    memset(a, 0, sizeof(*a));
+    if (p == MAP_FAILED)
+        return -1;
+    a->base = p;
+    a->cap = a->top = a->low = cap;
+    return 0;
+}
+
+void jj_arena_free(JJArena *a)
+{
+    if (a->base != NULL)
+        munmap(a->base, a->cap);
+    a->base = NULL;
+}
+
+/* Ready for the next compile. The pages stay, so a compile neither maps memory nor takes a page fault for it. */
+void jj_arena_reset(JJArena *a)
+{
+    memset(a->base, 0, a->used);
+    a->used = 0;
+    a->top = a->cap;
+    a->oom = 0;
+}
+
+/* Memory whose content is not defined, for tables that are written before they are read. */
+void *jj_alloc_raw(JJArena *a, size_t n)
+{
+    n = (n + 15) & ~(size_t)15;
+    if (a->oom || a->used + n > a->top) {
+        a->oom = 1;
+        return NULL;
+    }
+    a->top -= n;
+    if (a->top < a->low)
+        a->low = a->top;
+    return a->base + a->top;
+}
+
+void *jj_alloc(JJArena *a, size_t n)
+{
+    void *p;
+
+    n = (n + 15) & ~(size_t)15;
+    if (a->oom || a->used + n > a->top) {
+        a->oom = 1;
+        return NULL;
+    }
+    p = a->base + a->used;          /* zero: fresh from the system, or cleared by the reset */
+    if (a->used + n > a->low)       /* but for what jj_alloc_raw gave out in an earlier compile */
+        memset(a->base + (a->used > a->low ? a->used : a->low), 0, a->used + n - (a->used > a->low ? a->used : a->low));
+    a->used += n;
+    return p;
+}
+
+int jj_grow(JJArena *a, void *vec, size_t elem, uint32_t need)
+{
+    struct { void *v; uint32_t n, cap; } *w = vec;
+    uint32_t cap = w->cap ? w->cap * 2 : 32;
+    void *p;
+
+    if (cap < need)
+        cap = need;
+    p = jj_alloc(a, (size_t)cap * elem);
+    if (p == NULL)
+        return 0;
+    if (w->n)
+        memcpy(p, w->v, (size_t)w->n * elem);
+    w->v = p;
+    w->cap = cap;
+    return 1;
+}
+#endif /* QJS_JIT */

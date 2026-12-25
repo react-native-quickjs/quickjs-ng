@@ -1,0 +1,26 @@
+#!/bin/sh
+# Compare the JIT's modes: every program has to print the same in all of them.
+#     tests/jit/run.sh <qjs of a build with QJS_JIT_DEBUG> [scratch directory]
+# The first run, with the JIT off, is the reference.
+qjs=${1:?usage: run.sh qjs [scratch directory]}
+dir=${2:-$(dirname "$qjs")/jit-test}
+here=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$dir" || exit 1
+bad=0
+for js in "$here"/*.js; do
+    name=$(basename "$js" .js)
+    QJS_JIT_MODE=off "$qjs" "$js" > "$dir/$name.off" 2>&1 || { echo "FAIL $name: the interpreter itself"; bad=1; continue; }
+    for mode in "QJS_JIT_MODE=base" "QJS_JIT_SYNC=1 QJS_JIT_VERIFY=1" "QJS_JIT_SYNC=0" "QJS_JIT_SYNC=1 QJS_JIT_EXIT_EVERY=7" "QJS_JIT_SYNC=1 QJS_JIT_EXIT_EVERY=101"; do
+        env $mode "$qjs" "$js" > "$dir/$name.out" 2>&1
+        rc=$?
+        if [ $rc -ne 0 ] || ! cmp -s "$dir/$name.off" "$dir/$name.out"; then
+            echo "FAIL $name ($mode), exit code $rc"
+            diff "$dir/$name.off" "$dir/$name.out" | head -5
+            bad=1
+        fi
+    done
+done
+# a run in which nothing was compiled proves nothing
+QJS_JIT_SYNC=1 QJS_JIT_STATS=1 "$qjs" "$here/hot.js" 2>&1 >/dev/null | grep -q "jit: .* [1-9][0-9]* optimized" || { echo "FAIL: no optimized code was made"; bad=1; }
+[ $bad = 0 ] && echo "jit tests: ok"
+exit $bad

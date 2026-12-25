@@ -753,6 +753,74 @@ JS_EXTERN void JS_SetGCPacingCap(JSRuntime *rt, int cap);
 /* Without a call to this, the limit is derived from the thread's real stack (up to
    64 MB, less a margin) each time the stack top is recorded. */
 JS_EXTERN void JS_SetMaxStackSize(JSRuntime *rt, size_t stack_size);
+#if defined(QJS_JIT) && QJS_JIT
+/* The JIT of the register VM. Off, templates only, or the optimizer too, which is what a new runtime starts with. A change applies to code
+   compiled later; optimized code is thrown away when the optimizer is switched off. */
+enum { JS_JIT_OFF = 0, JS_JIT_BASELINE = 1, JS_JIT_FULL = 2, JS_JIT_AHEAD = 3 /* only code compiled ahead of time, see JSJITUnit */ };
+JS_EXTERN void JS_SetJITMode(JSRuntime *rt, int mode);
+/* Code that was compiled ahead of time and is part of the program: jit/unit.mjs makes an assembler file of this from what a run with
+   QJS_JIT_KEEP and QJS_JIT_UNIT set left behind. A program linked with one uses it in every runtime, without the compiler: JS_SetJITMode asks for
+   that as well. */
+typedef struct JSJITUnit {
+    const uint8_t *head;
+    uint64_t nhead;
+    uint8_t *code;
+    uint64_t *tables;
+} JSJITUnit;
+/* Making such code in an app that goes on running. The first two are for a runtime right after JS_NewRuntime, before it has a context.
+   JS_StartJITTraining: learn all that code compiled ahead of time needs. `lessons` names a file of JS_WriteJITLessons, or is NULL.
+   JS_LoadJITCode: run with the code in the file `path` and without the compiler, as a program linked with it would, and note what it lacks.
+   JS_WriteJITCode: write the code to `path` and what a unit needs beside it to `path`.links. The runtime goes on as before, and may be asked again.
+   JS_WriteJITLessons: write what was noted since JS_LoadJITCode. A file is complete, or it is not there under its name.
+   All return 0, or -1 when it cannot be done: the file is of another engine or processor, the runtime was not prepared, the disk is full. */
+JS_EXTERN int JS_StartJITTraining(JSRuntime *rt, const char *lessons);
+JS_EXTERN int JS_LoadJITCode(JSRuntime *rt, const char *path);
+JS_EXTERN int JS_WriteJITCode(JSRuntime *rt, const char *path);
+JS_EXTERN int JS_WriteJITLessons(JSRuntime *rt, const char *path);
+/* What the engine was told it is with QJS_JIT_BUILD_ID, or "". */
+JS_EXTERN const char *JS_GetJITBuildID(void);
+/* The unit linked into the program: 1 this runtime uses it, 0 there is none, -1 it was made for another engine or processor. The last is known
+   for certain only after the first function of the program was loaded. */
+JS_EXTERN int JS_GetJITUnitState(JSRuntime *rt);
+/* Upper bound of the machine code of this runtime, in bytes. */
+JS_EXTERN void JS_SetJITMemoryLimit(JSRuntime *rt, size_t bytes);
+/* What a run learned about its hot functions, to give to a later run of the same program before it is evaluated: its hot functions are then
+   compiled at their first call. The profile holds no machine code and fits every CPU; a wrong or old one costs time, never correctness.
+   JS_WriteJITProfile returns NULL without a JIT; free the result with js_free_rt. JS_SetJITProfile copies the buffer (NULL: none any more) and
+   returns -1 when it is not a profile. */
+JS_EXTERN uint8_t *JS_WriteJITProfile(JSRuntime *rt, size_t *psize);
+JS_EXTERN int JS_SetJITProfile(JSRuntime *rt, const uint8_t *buf, size_t size);
+#endif
+#if defined(QJS_WASM) && QJS_WASM
+/* The code of WebAssembly modules that was compiled ahead of time (jit/wasmc.c) and linked into the program: there is none, the program uses it, or
+   it was made for another version of the engine or another processor. */
+enum { JS_WASM_UNIT_NONE = 0, JS_WASM_UNIT_USED = 1, JS_WASM_UNIT_OTHER = -1 };
+JS_EXTERN int JS_GetWasmUnitState(JSRuntime *rt);
+
+/* On 64-bit Linux, Android and macOS an access outside a WebAssembly memory is found by SIGSEGV or SIGBUS (docs: Signals and WebAssembly). The engine
+   puts its handler in front of the others with every new memory and now and then between calls. JS_InstallWasmSignalHandler does that right away:
+   call it after something else, like a crash reporter, has installed a handler. It does nothing before the first memory, and on other systems.
+   JS_HandleWasmSignal is for a handler of the program's own, with the arguments of a SA_SIGINFO handler: 1 means that this was such an access and
+   the handler has to return at once, 0 that it was something else. */
+JS_EXTERN void JS_InstallWasmSignalHandler(void);
+JS_EXTERN int JS_HandleWasmSignal(int sig, void *info, void *context);
+
+/* Keep the machine code of WebAssembly modules from one run of the program to the next. Both functions return -1 when that is not possible: in an
+   engine that makes no code (QJS_JIT_AHEAD), and before the runtime has a context.
+
+   With a folder, the engine writes and maps the files itself. It is made if it is missing. It has to belong to the user, and nobody else may be
+   able to write to it, because what is in it is executed. The engine deletes nothing there: files of an older engine or of modules that are gone
+   stay until the host empties the folder, which it may do at any time. NULL: no folder any more. */
+JS_EXTERN int JS_SetWasmCacheDir(JSRuntime *rt, const char *dir);
+
+/* Or the host keeps the bytes. The same holds for the place it puts them. `name` has only characters that are good in a file name. */
+typedef struct JSWasmCache {
+    void *opaque;
+    uint8_t *(*load)(void *opaque, const char *name, size_t *len);     /* a block from malloc, which the engine frees; or NULL */
+    void (*store)(void *opaque, const char *name, const uint8_t *data, size_t len);    /* called on any thread */
+} JSWasmCache;
+JS_EXTERN int JS_SetWasmCache(JSRuntime *rt, const JSWasmCache *cache);
+#endif
 /* The compile mode of source evaluated without JS_EVAL_FLAG_OPTIMIZE or
    JS_EVAL_FLAG_FAST_COMPILE, including eval() and new Function. The default is
    JS_COMPILE_FAST in every build: optimised bytecode is written offline (qjsc)
@@ -938,6 +1006,10 @@ JS_EXTERN int JS_AddIntrinsicWeakRef(JSContext *ctx);
 JS_EXTERN int JS_AddPerformance(JSContext *ctx);
 JS_EXTERN int JS_AddIntrinsicDOMException(JSContext *ctx);
 JS_EXTERN int JS_AddIntrinsicAToB(JSContext *ctx);
+#if defined(QJS_WASM) && QJS_WASM
+/* The object WebAssembly. JS_NewContext adds it. */
+JS_EXTERN int JS_AddIntrinsicWebAssembly(JSContext *ctx);
+#endif
 
 /* for equality comparisons and sameness */
 JS_EXTERN int JS_IsEqual(JSContext *ctx, JSValueConst op1, JSValueConst op2);

@@ -363,7 +363,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_apply_arguments(uint8_t *ip, JSValue *fr, J
                     ret_val = JS_Call(ctx, sp[-3], sp[-1], rf->argc, vc(rf->arg_buf));
                 } else {
                     ret_val = js_args_apply_reified(ctx, &rf->var_buf[idx], sp - 3,
-                                                    rf->argc, rf->argv, rf->sf, b->arg_count);
+                                                    rf->argc, rf->argv, rf->sf, b);
                 }
                 if (JS_IsException(ret_val))
                     goto exception;
@@ -1330,7 +1330,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_call_method(uint8_t *ip, JSValue *fr, JSReg
 #endif
 #ifdef REGVM_DELEGATE_CALL
                 if (regvm_may_delegate(regs[c])) {
-                    int done = regvm_delegate_call(ctx, rf, rpc, d, NULL, regs[c], regs[r], na, vc(oargv), &ret_val);
+                    int done = regvm_delegate_call(ctx, rf, rpc, d, NULL, regs[c], regs[r], na, vc(oargv), 0, &ret_val);
                     if (done < 0)
                         goto exception;
                     if (done > 0) {
@@ -2377,7 +2377,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_get_arg_el(uint8_t *ip, JSValue *fr, JSRegR
                     }
                 }
                 v2 = js_args_el_slow(ctx, &rf->var_buf[idx], js_dup(regs[s]), rf->argc, rf->argv,
-                                     rf->sf, b->arg_count);
+                                     rf->sf, b);
                 if (JS_IsException(v2))
                     goto exception;
                 SET_REG_P(d, v2);
@@ -3999,7 +3999,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_make_local_ref(uint8_t *ip, JSValue *fr, JS
                     goto exception;
                 if (kind == 2) {
                     var_ref = rf->var_refs[slot];
-                    JS_REF_COUNT(var_ref)++;
+                    JS_VAR_REF_DUP(var_ref);
                 } else {
                     var_ref = get_var_ref(ctx, rf->sf, slot, kind == 1);
                     if (!var_ref) {
@@ -6741,7 +6741,8 @@ static uint8_t *REGVM_CC regvm_s_ROP_move2(uint8_t *ip, JSValue *fr, JSRegRun *r
     return NULL;
 }
 
-static const regvm_handler regvm_step_table[ROP_COUNT] = {
+typedef uint8_t *(*regvm_step_handler)(uint8_t *ip, JSValue *fr, JSRegRun *rf, JSContext *ctx) REGVM_CC;
+static const regvm_step_handler regvm_step_table[ROP_COUNT] = {
     [ROP_invalid] = regvm_s_default,
     [ROP_load_const] = regvm_s_ROP_load_const,
     [ROP_private_symbol] = regvm_s_ROP_private_symbol,

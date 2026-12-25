@@ -1065,6 +1065,144 @@ static inline uint32_t utf8_decode_len(const uint8_t *p, size_t max_len, const u
     return 0xFFFD;
 }
 
+/* Sixteen bytes at a time. The compiler's vector types give loads, compares and bit operations on every target; what differs between
+   processors is only how the first lane of a compare is found. JS_SIMD is not defined where that is missing: each user has a scalar loop
+   for the rest of its data, which then does all of it. */
+#if defined(__GNUC__) && defined(__SSE2__)
+#include <emmintrin.h>
+#define JS_SIMD 1
+#elif defined(__GNUC__) && defined(__aarch64__) && defined(__ARM_NEON) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#include <arm_neon.h>
+#define JS_SIMD 1
+#endif
+#ifdef JS_SIMD
+typedef uint8_t js_u8x16 __attribute__((vector_size(16)));
+typedef uint64_t js_u64x2 __attribute__((vector_size(16)));
+typedef uint16_t js_u16x8 __attribute__((vector_size(16)));
+typedef int8_t js_i8x16 __attribute__((vector_size(16)));
+
+static inline js_u8x16 js_u8x16_load(const void *p)
+{
+    js_u8x16 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+static inline js_u64x2 js_u64x2_load(const void *p)
+{
+    js_u64x2 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+/* The index of the first byte set in the result of a compare, 16 when there is none. */
+static inline int js_u8x16_first(js_u8x16 m)
+{
+#if defined(__SSE2__)
+    int b = _mm_movemask_epi8((__m128i)m);
+    return b ? __builtin_ctz(b) : 16;
+#else
+    uint64_t b = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8((uint8x16_t)m), 4)), 0);
+    return b ? __builtin_ctzll(b) >> 2 : 16;
+#endif
+}
+static inline js_u16x8 js_u16x8_load(const void *p)
+{
+    js_u16x8 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+/* The index of the first lane set in the result of a compare of 16-bit lanes, 8 when there is none. */
+static inline int js_u16x8_first(js_u16x8 m) { return js_u8x16_first((js_u8x16)m) >> 1; }
+/* Eight bytes as 16-bit lanes. */
+static inline js_u16x8 js_u16x8_load_bytes(const void *p)
+{
+#if defined(__SSE2__)
+    return (js_u16x8)_mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)p), _mm_setzero_si128());
+#else
+    return (js_u16x8)vmovl_u8(vld1_u8((const uint8_t *)p));
+#endif
+}
+/* The low bytes of eight 16-bit lanes; a lane above 255 stores some byte. */
+static inline void js_u16x8_store_bytes(void *p, js_u16x8 v)
+{
+#if defined(__SSE2__)
+    _mm_storel_epi64((__m128i *)p, _mm_packus_epi16((__m128i)v, (__m128i)v));
+#else
+    vst1_u8((uint8_t *)p, vmovn_u16((uint16x8_t)v));
+#endif
+}
+/* The index of the first of 16 bytes that is not ASCII, 16 when all are. */
+static inline int js_u8x16_ascii(js_u8x16 v) { return js_u8x16_first((js_u8x16)((js_i8x16)v < (js_i8x16){ 0 })); }
+#endif /* JS_SIMD */
+
+/* The index of the first of the n units at s that is c, or -1. */
+static inline int js_u16_find(const uint16_t *s, uint32_t c, int n)
+{
+    int i = 0;
+
+    if (c > 0xffff)
+        return -1;
+#ifdef JS_SIMD
+    {
+        js_u16x8 vc = (js_u16x8){ 0 } + (uint16_t)c;
+
+        for (; n - i >= 8; i += 8) {
+            int k = js_u16x8_first((js_u16x8)(js_u16x8_load(s + i) == vc));
+            if (k < 8)
+                return i + k;
+        }
+    }
+#endif
+    for (; i < n; i++)
+        if (s[i] == c)
+            return i;
+    return -1;
+}
+
+/* The first place at or behind `i` where the `m` bytes at `p` are found in the `n` at `s`, or -1; m >= 2. The first and the last byte are looked for
+   together: a place where both are right seldom is a wrong one. */
+static inline int js_u8_search(const uint8_t *s, int n, const uint8_t *p, int m, int i)
+{
+    int end = n - m;
+
+#ifdef JS_SIMD
+    js_u8x16 a = (js_u8x16){ 0 } + p[0], b = (js_u8x16){ 0 } + p[m - 1];
+
+    for (; end - i >= 15; i += 16) {
+        int k = js_u8x16_first((js_u8x16)(js_u8x16_load(s + i) == a) & (js_u8x16)(js_u8x16_load(s + i + m - 1) == b));
+
+        for (; k < 16; k++)
+            if (s[i + k] == p[0] && s[i + k + m - 1] == p[m - 1] && memcmp(s + i + k + 1, p + 1, (size_t)(m - 2)) == 0)
+                return i + k;
+    }
+#endif
+    for (; i <= end; i++)
+        if (s[i] == p[0] && s[i + m - 1] == p[m - 1] && memcmp(s + i + 1, p + 1, (size_t)(m - 2)) == 0)
+            return i;
+    return -1;
+}
+
+/* The same for 16-bit characters. */
+static inline int js_u16_search(const uint16_t *s, int n, const uint16_t *p, int m, int i)
+{
+    int end = n - m;
+
+#ifdef JS_SIMD
+    js_u16x8 a = (js_u16x8){ 0 } + p[0], b = (js_u16x8){ 0 } + p[m - 1];
+
+    for (; end - i >= 7; i += 8) {
+        int k = js_u16x8_first((js_u16x8)(js_u16x8_load(s + i) == a) & (js_u16x8)(js_u16x8_load(s + i + m - 1) == b));
+
+        for (; k < 8; k++)
+            if (s[i + k] == p[0] && s[i + k + m - 1] == p[m - 1] && memcmp(s + i + k + 1, p + 1, (size_t)(m - 2) * 2) == 0)
+                return i + k;
+    }
+#endif
+    for (; i <= end; i++)
+        if (s[i] == p[0] && s[i + m - 1] == p[m - 1] && memcmp(s + i + 1, p + 1, (size_t)(m - 2) * 2) == 0)
+            return i;
+    return -1;
+}
+
 /* Scan a UTF-8 encoded buffer for content type
    `buf` is a valid pointer to a UTF-8 encoded string
    `len` is the number of bytes to scan
@@ -1086,7 +1224,6 @@ static inline int utf8_scan(const char *buf, size_t buf_len, size_t *plen)
     kind = UTF8_PLAIN_ASCII;
     cbits = 0;
     len = buf_len;
-    // TODO: handle more than 1 byte at a time
     for (i = 0; i < buf_len; i++)
         cbits |= buf[i];
     if (cbits >= 0x80) {
@@ -1095,6 +1232,14 @@ static inline int utf8_scan(const char *buf, size_t buf_len, size_t *plen)
         kind = UTF8_NON_ASCII;
         len = 0;
         while (p < p_end) {
+#ifdef JS_SIMD
+            if (*p < 0x80 && p_end - p >= 16) {
+                int n = js_u8x16_ascii(js_u8x16_load(p));
+                p += n;
+                len += n;
+                continue;
+            }
+#endif
             len++;
             if (*p++ >= 0x80) {
                 /* parse UTF-8 sequence, check for encoding error */
@@ -1132,7 +1277,20 @@ static inline size_t utf8_decode_buf8(uint8_t *dest, size_t dest_len, const char
     p = (const uint8_t *)src;
     p_end = p + src_len;
     for (i = 0; p < p_end; i++) {
-        uint32_t c = *p++;
+        uint32_t c;
+#ifdef JS_SIMD
+        while (p_end - p >= 16 && i < dest_len && dest_len - i >= 16 && *p < 0x80) {
+            /* what is stored behind the ASCII bytes is stored over */
+            js_u8x16 v = js_u8x16_load(p);
+            int n = js_u8x16_ascii(v);
+            memcpy(dest + i, &v, sizeof(v));
+            p += n;
+            i += n;
+        }
+        if (p == p_end)
+            break;
+#endif
+        c = *p++;
         if (c >= 0xC0)
             c = (c << 6) + *p++ - ((0xC0 << 6) + 0x80);
         if (i < dest_len)
@@ -1160,7 +1318,20 @@ static inline size_t utf8_decode_buf16(uint16_t *dest, size_t dest_len, const ch
     p = (const uint8_t *)src;
     p_end = p + src_len;
     for (i = 0; p < p_end; i++) {
-        uint32_t c = *p++;
+        uint32_t c;
+#ifdef JS_SIMD
+        while (p_end - p >= 16 && i < dest_len && dest_len - i >= 16 && *p < 0x80) {
+            js_u16x8 v = js_u16x8_load_bytes(p), w = js_u16x8_load_bytes(p + 8);
+            int n = js_u8x16_ascii(js_u8x16_load(p));
+            memcpy(dest + i, &v, sizeof(v));
+            memcpy(dest + i + 8, &w, sizeof(w));
+            p += n;
+            i += n;
+        }
+        if (p == p_end)
+            break;
+#endif
+        c = *p++;
         if (c >= 0x80) {
             /* parse utf-8 sequence */
             c = utf8_decode_len(p - 1, p_end - (p - 1), &p);
@@ -1191,6 +1362,17 @@ static inline size_t utf8_encode_buf8(char *dest, size_t dest_len, const uint8_t
     uint32_t c;
 
     for (i = j = 0; i < src_len; i++) {
+#ifdef JS_SIMD
+        while (src_len - i >= 16 && j < dest_len && dest_len - j > 16 && src[i] < 0x80) {
+            js_u8x16 v = js_u8x16_load(src + i);
+            int n = js_u8x16_ascii(v);
+            memcpy(dest + j, &v, sizeof(v));
+            i += n;
+            j += n;
+        }
+        if (i == src_len)
+            break;
+#endif
         c = src[i];
         if (c < 0x80) {
             if (j + 1 >= dest_len)
@@ -1228,6 +1410,17 @@ static inline size_t utf8_encode_buf16(char *dest, size_t dest_len, const uint16
     uint32_t c;
 
     for (i = j = 0; i < src_len;) {
+#ifdef JS_SIMD
+        while (src_len - i >= 8 && j < dest_len && dest_len - j > 8 && src[i] < 0x80) {
+            js_u16x8 v = js_u16x8_load(src + i);
+            int n = js_u16x8_first((js_u16x8)(v > (js_u16x8){ 0 } + (uint16_t)0x7f));
+            js_u16x8_store_bytes(dest + j, v);
+            i += n;
+            j += n;
+        }
+        if (i == src_len)
+            break;
+#endif
         c = src[i++];
         if (c < 0x80) {
             if (j + 1 >= dest_len)
@@ -2016,44 +2209,6 @@ static inline int js_thread_join(js_thread_t thrd)
 #endif /* !defined(_WIN32) */
 #endif /* JS_HAVE_THREADS */
 
-/* Sixteen bytes at a time. The compiler's vector types give loads, compares and bit operations on every target; what differs between
-   processors is only how the first lane of a compare is found. JS_SIMD is not defined where that is missing: each user has a scalar loop
-   for the rest of its data, which then does all of it. */
-#if defined(__GNUC__) && defined(__SSE2__)
-#include <emmintrin.h>
-#define JS_SIMD 1
-#elif defined(__GNUC__) && defined(__aarch64__) && defined(__ARM_NEON) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-#include <arm_neon.h>
-#define JS_SIMD 1
-#endif
-#ifdef JS_SIMD
-typedef uint8_t js_u8x16 __attribute__((vector_size(16)));
-typedef uint64_t js_u64x2 __attribute__((vector_size(16)));
-
-static inline js_u8x16 js_u8x16_load(const void *p)
-{
-    js_u8x16 v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-static inline js_u64x2 js_u64x2_load(const void *p)
-{
-    js_u64x2 v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-/* The index of the first byte set in the result of a compare, 16 when there is none. */
-static inline int js_u8x16_first(js_u8x16 m)
-{
-#if defined(__SSE2__)
-    int b = _mm_movemask_epi8((__m128i)m);
-    return b ? __builtin_ctz(b) : 16;
-#else
-    uint64_t b = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8((uint8x16_t)m), 4)), 0);
-    return b ? __builtin_ctzll(b) >> 2 : 16;
-#endif
-}
-#endif /* JS_SIMD */
 
 #ifdef __cplusplus
 } /* extern "C" { */

@@ -1,0 +1,3134 @@
+/*
+ * JIT for the register VM: the engine's side.
+ *
+ * Included at the end of quickjs.c, so it sees every struct. The optimizer does not: it is given a snapshot of what it needs
+ * (quickjs-jit-snap.inc) and may run on another thread.
+ *
+ * A function moves through these states. Its first ticks (a loop's back edge or a call that was due for a poll) start the profiler, a
+ * handler table that records operand kinds before each instruction runs. When nothing new is seen for a while the function is compiled,
+ * from its start or from the loop it is in. A failed assumption leaves the code for the interpreter at the same instruction; when that
+ * happens too often the code is thrown away, and the function is profiled and compiled again.
+ *
+ *   state, frames, exits, entries      this file
+ *   what compiled code calls           quickjs-jit-help.inc
+ *   the profiler                       quickjs-jit-prof.inc
+ *   snapshots, compiling, installing   quickjs-jit-snap.inc
+ *   machine code without optimization  quickjs-jit-base.inc
+ */
+#include <pthread.h>
+#include "quickjs-jit-ir.h"
+#include "quickjs-jit-rx.h"
+#if QJS_JIT_AHEAD
+/* there is no memory for code: what would be written into it is not used */
+#define js_jit_mem_new(limit, at) NULL
+#define js_jit_mem_free_all(m) ((void)0)
+#define js_jit_mem_alloc(m, size, region) NULL
+#define js_jit_mem_free(m, p, size) ((void)0)
+#define js_jit_mem_used(m) ((size_t)0)
+#define js_jit_mem_set_limit(m, limit) ((void)0)
+#define js_jit_mem_begin(m, p, size) (-1)
+#define js_jit_mem_end(m) ((void)0)
+#define js_jit_link_call(m, at, to) (-1)
+#define js_jit_link_jump(m, at, to) (-1)
+#define jj_compile(in, out) 0
+#define jj_rx_compile(a, bc, len, width, link, out) 0
+#endif
+
+/* Polls come this often, in back edges and calls; the embedder's interrupt handler is asked at every fifth. */
+#define JIT_TICK            2000
+#define JIT_WATCH           5000    /* instructions of the interpreter after compiled code was left that look for a loop with code */
+#define JIT_LEARN_SHAPES 4       /* so often a function is compiled anew for shapes it had not met */
+#define JIT_BACKS           8       /* so many turns of a loop without code there: it gets some */
+#define JIT_POLLS           5
+#define JIT_SITE_EXITS      10      /* exits at one place, and in all, after which code is thrown away */
+#define JIT_CODE_EXITS      50
+#ifndef JIT_EXIT_BYTES
+#define JIT_EXIT_BYTES 100
+#endif
+#define JIT_COLDS 4                 /* code thrown away at places never seen that count like one assumption that did not hold */
+#define JIT_BASE_WORK       150000  /* bytes of register code begun by calls, after which a function in baseline code is hot whether or not a poll met it */
+#define JIT_EARLY_POLLS     24      /* polls after which code made too early is made again, */
+#define JIT_MAX_EARLY       3       /* and how often */
+#define JIT_LITS            64      /* regexp literals whose object is shared */
+#define JIT_SELF_EXITS      40      /* exits in them before a function calls the builtins instead */
+#define JIT_MAX_SELFS       8       /* times the JS versions of array builtins are made, each time for another realm */
+#define JIT_WARY            7       /* after so many times nothing is left out because it never ran */
+#define JIT_FORCE           6       /* and after so many every exit that counts ends the assumption it stands for, whatever is known */
+#define JIT_MAX_INVAL       60      /* times a function's code may be thrown away for its own exits */
+#define JIT_MAX_BREAK       40      /* ... and because something it relied on changed */
+#define JIT_MAX_FAILED      8       /* loops of one function that were not compiled */
+#define JIT_JOBS            12      /* compiles waiting or running: with a profile, */
+#define JIT_JOBS_ALONE      3       /* and without one */
+#define JIT_SPEED_TICK      250     /* the distance of polls while functions a profile knows are being compiled, or recorded */
+#define JIT_LEVELS          (JJ_INL_DEPTH + 2)
+#define JIT_MEM_LIMIT       ((size_t)48 << 20)
+
+/* Values and shapes something keeps alive. */
+typedef struct JSJitRefs {
+    JSValue *v;
+    JSShape **sh;
+    uint32_t nv, cv, nsh, csh;
+    JSAtom *ga;                     /* names of the globals it uses; no counts: a global that goes away ends the code first */
+    uint32_t nga, cga;
+    JSAtom *gk;                     /* ... and of those whose values are in the code */
+    uint32_t ngk, cgk;
+} JSJitRefs;
+
+/* Compiled code. The arrays are the compiler's output, in one block. */
+typedef struct JSJitCode {
+    struct list_head link;          /* in JSJit.codes while it may be entered, in JSJit.dead until it is freed */
+    struct JSJitCode *next;         /* of the same function */
+    JSFunctionBytecode *b;
+    uint8_t *code;                  /* NULL until it is installed */
+    uint32_t len, pc;               /* the bytecode address it is entered at */
+    uint8_t framed;                 /* runs on an interpreter's frame */
+    uint8_t dead, uses;
+    uint8_t late;                   /* it is from a file, and some of what it knows did not exist yet when it was put in place */
+    uint16_t pins;                  /* C frames that will return into it */
+    uint32_t nexit;                 /* weighted exits taken */
+    uint32_t log_no;                /* its number in the log */
+    uint32_t died;                  /* JSJit.ncollect when it was killed */
+    uint32_t born;                  /* JSJit.ntaught when its compile started */
+    uint8_t early;                  /* made while a function it could have built in was still being watched for the first time */
+    uint8_t polls;                  /* that came while it ran, if so */
+    uint8_t mapped;                 /* the code, its table and most of what follows are in a mapped file */
+    uint64_t *table;                /* its link table, if it has one */
+    uint32_t ninstr;                /* bytes of code without the table, so the same however it came here */
+    void *block;
+    JSJitExit *exits;
+    JSJitSite *sites;
+    uint32_t *maps, *words;
+    JSJitSnap *snaps;
+    JSJitVObj *vobjs;
+    uint64_t *consts;
+    JSJitPatch *patches;
+    uint32_t nexits, nsites, npatches, nvobjs, exits_at;
+    int32_t save_at;                /* the frame's save area, from the frame pointer */
+    JSFunctionBytecode **fns;       /* the functions snapshots name by number */
+    uint32_t nfns;
+    JSJitRefs refs;                 /* `sh` is indexed like the snapshot's shapes */
+    struct JSJitJob *job;           /* being compiled */
+} JSJitCode;
+
+/* What a call, or the read of a property that is not a plain value, was seen to do. */
+typedef struct JSJitTarget { JSFunctionBytecode *bc, *extra; JSObject *fobj; uint8_t many; } JSJitTarget;
+typedef struct JSJitCall { uint32_t pc; uint8_t n; JSJitTarget t[JC_WAYS]; } JSJitCall;     /* n: JC_MANY when there were more */
+/* A read the inline cache cannot hold; a site has one for each shape. No holder: absent; no shape: of a string; `value` 1: `getter` is what is
+   found, a method so far up the prototype chain that the cache does not reach it, or of a shape more than it holds; 2: such a shape has the
+   property itself. */
+/* value: 0 a getter, 1 a method far up the chain, 2 an own value, 3 a function of the engine that one object, `holder`, has itself, 4 a getter that
+   it has itself, where its shape is its own and may change in place */
+/* put: a store, and `getter` is the setter it calls */
+typedef struct JSJitGet { uint32_t site; uint8_t many, value, own, put; JSAtom atom; JSShape *shape; JSObject *holder, *getter; } JSJitGet;
+#define JIT_GET_WAYS 4
+#define JIT_GETTER_WAYS 12          /* as many when all of them lead to one getter */
+#define JIT_CHAIN 16                /* prototypes looked at */
+
+/* An access without an inline cache: a private member, or the definition of a property. n: 0 when there were too many shapes. */
+typedef struct JSJitAcc {
+    uint32_t pc;
+    uint8_t kind, n, many;
+    JSValue key;                    /* the private name; the function, of a brand check or `instanceof`; or undefined */
+    struct { JSShape *sh, *to; uint32_t off; uint16_t epoch; } w[4];    /* epoch: ic_put_epoch when `to` was right */
+} JSJitAcc;
+/* The last is a store with an inline cache, which holds one shape only; its place is JIT_STORE_AT(site). */
+enum { ACC_GET, ACC_PUT, ACC_DEFINE, ACC_BRAND, ACC_MARK, ACC_STORE, ACC_INSTOF };
+#define JIT_STORE_AT(site) ((uint32_t)(site) | 0x80000000u)
+#define JIT_SUPER_AT(pc) ((uint32_t)(pc) | 0x80000000u)     /* in JSJitGet.site: `super.name`, which has no cache */
+
+enum { JIT_COLD, JIT_PROF, JIT_READY, JIT_REFUSED };
+#define JIT_IS_PROF(state) (!QJS_JIT_AHEAD && (state) == JIT_PROF)    /* nothing is watched when nothing will be compiled */
+enum { JIT_LATE = 8, JIT_TEACH = 300, JIT_TEACHERS = 6, JIT_ONLY_EXITS = 2000 };
+
+typedef struct JSJitFn {
+    struct list_head link;
+    JSFunctionBytecode *b;
+    uint8_t state, sup;             /* sup: what jj_supported said, 3 before it was asked */
+    uint8_t bare;                   /* sup is 2, but code from the function's start needs no frame */
+    uint8_t ctor;                   /* a class constructor */
+    uint8_t in_loop;                /* the last tick came from a back edge */
+    uint8_t njobs;
+    uint8_t ninval, nbreak, nfailed;
+    uint8_t selfbits;               /* what does not hold in the JS versions of builtins compiled into it: 1 a check moved out of the loop, 2 the
+                                       range test before it, 4 the loop's other tests (JX_LOOP, JX_LOOP2), 8 what they are used on at all */
+    uint8_t nselfs;                 /* exits in them for another reason */
+    uint32_t ways;                  /* the shapes and functions its instructions met in the run the profile is from */
+    uint8_t made, nloop;            /* it was compiled in this run: 1 from its start; loops entered on their own: */
+    uint32_t loop[4];
+    uint16_t *ltypes[4];            /* what the frame held then */
+    uint8_t nlate;                  /* times it was watched once more for a loop it had not come to before */
+    uint8_t nearly;                 /* code made again because it was early */
+    uint8_t watched;                /* its runs were recorded; else `fb`, if there is one, only holds what code it was built into ran into */
+    uint8_t ncold;                  /* code thrown away because it reached a place for the first time */
+    uint8_t seeded;                 /* its feedback came from a profile, which says: */
+    uint8_t own_loop;               /* a loop of it was entered on its own */
+    uint8_t mixed;                  /* it met several shapes or functions at one place */
+    uint8_t waits;                  /* it is in JSJit.want */
+    uint8_t stars;                  /* a generator: 1, it has no `yield*`; 2, it has */
+    struct list_head wlink;
+    uint8_t no_entry;               /* the optimizer gave up on the whole function */
+    uint8_t base_tried;
+    uint8_t nback;                  /* loops gone round in the interpreter after compiled code was left */
+    uint32_t failed[JIT_MAX_FAILED];/* loops it gave up on */
+    uint32_t ticks;
+    uint32_t taught;                /* JSJit.ntaught when fb2 last grew */
+    uint32_t seen, quiet, budget;   /* instructions profiled, since the last news, and at most */
+    uint32_t nins;
+    uint32_t *cnt;                  /* for a file: how often each block ran, by its first instruction; ~0 elsewhere (JJFn.cnt) */
+    double weight;
+    uint8_t *fb, *fb2;              /* the feedback; reasons that led to an exit in code already thrown away */
+    JSJitCall *calls;
+    uint32_t ncalls, ccalls;
+    JSJitGet *gets;
+    uint32_t ngets, cgets;
+    JSJitAcc *accs;
+    uint32_t naccs, caccs;
+    JSJitCode *code;
+    JSJitCode *gen[16];             /* the code a generator was last resumed in, by its place */
+    struct JSJitBase *base;
+} JSJitFn;
+
+/* An entry from C into compiled code. */
+typedef struct JSJitAct {
+    uint8_t js;                     /* the interpreter ran a call instruction for it, not C code */
+    struct JSJitAct *prev;
+    JSContext *ctx;
+    void **prev_fp;                 /* the outer entry's innermost frame when this one was made */
+    void *saved;                    /* the context's jit_fp before */
+    JSRegRun *cur;                  /* the interpreter's innermost frame then */
+    JSStackFrame *sf;
+    JSRegRun *f;                    /* the interpreter frame the code runs on, or NULL */
+    uint32_t pc;                    /* where that frame goes on, or was when something was thrown */
+    uint8_t how;
+    uint8_t gen;                    /* 1: a generator is resumed, and may park its frame itself; 2: it did, `val` is what it yields */
+    JSValue val;
+} JSJitAct;
+enum { ACT_RETURN, ACT_CONT, ACT_THROW };
+
+/* Values in C arrays that have to be found by the collector. */
+typedef struct JSJitVals { struct JSJitVals *prev; JSValue *v; uint32_t n; } JSJitVals;
+
+#define JIT_RX_SLOTS 256
+
+/* The registers of an instruction that JH_LOOSE runs. Not valid when a function went away since: another may have got its address. */
+typedef struct JSJitStep { const uint8_t *ip; uint32_t gen; int nregs, nr, no; uint16_t r[JJ_STEP_REGS], o[JJ_STEP_REGS]; } JSJitStep;
+#define JIT_STEPS 128
+
+typedef const void *JSJitHelper;
+#define JIT_HELD 64
+#define JIT_GSEEN 1024
+#define JIT_FLIP(p, atom) (((uint32_t)((uintptr_t)(p) >> 5) ^ (uint32_t)(atom) * 0x9e3779b1u >> 20) & 255)
+#define JIT_FLIPS_MAX 3
+typedef struct JSJit {
+    JSRuntime *rt;
+    uint32_t ncollect;              /* counts the runs of the engine's collector */
+    uint32_t gv_gen;                /* counts the times every place of a global was given up */
+    /* Globals, by their atoms: the value when a snapshot named it last, and the number of that snapshot; and whether it is known to be written. The
+       last is for all atoms of the place, and stays. */
+    struct { JSAtom atom; uint32_t turn; uint64_t v; } gseen[JIT_GSEEN];
+    uint8_t gvar[JIT_GSEEN];
+    uint32_t turn;                  /* counts snapshots */
+    uint8_t flips[256];             /* how often a watched value changed, by JIT_FLIP */
+    int32_t teach_left;             /* instructions still watched after an exit, in whatever frame */
+    uint32_t ntaught;               /* counts what exits taught, to tell code made before from code made after */
+    JSContext *ctx;                 /* the first context; the engine's own JS functions live in it */
+    int mode;
+    JSJitMem *mem;
+    size_t mem_limit;
+    JSValue (*thunk)(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *argv, uint64_t count, const void *entry);
+    const void *call_stub, *ctor_stub;
+    JSJitHelper helper[JH_COUNT];
+    JJLayout lay;
+    uintptr_t stack_limit;          /* no compiled code is entered with the stack pointer below this */
+    struct list_head fns, codes, dead;
+    uint32_t ndead;
+    JSJitVals *vals;
+    JSRegRun none;                  /* stands for the caller of a light frame that has no light caller */
+    JSStackFrame none_sf;
+    uint32_t polls, rnd;
+    uint8_t selfs_tried;
+    /* the profiler's last conditional branch: which way it goes is seen at the next instruction */
+    JSRegRun *br_f;
+    JSJitFn *br_fn;
+    uint32_t br_pc, br_next;
+    JSValue selfs[9], selfb[9];     /* ... and the builtins they stand for, which a backtrace names */
+    /* one object for each regexp literal whose own objects nobody sees; it keeps its bytecode, so `bc` names it. `lits_busy`: one is in use */
+    struct { const void *bc; JSContext *ctx; JSValue re; } lits[JIT_LITS];
+    uint8_t lits_busy;
+    JSVarRef **cells;               /* homes of captured variables that compiled code made and may still name: a count is held for each */
+    uint32_t ncells, ccells, nseen;
+    JSValue forin_spare;            /* the iterator of a for-in that has ended, for the next one; or undefined */
+    uint16_t objsite[512];          /* nursery records of the places that make an empty object, by a hash of the place */
+    JSValue step_out[JJ_STEP_REGS]; /* results of a helper that has more than one; read at once */
+    struct JSJitTpls *tpls;
+    /* the compiler's thread */
+    struct JSJitJob *jobs, *todo, *done, *free;
+    uint32_t jobs_out;              /* given to the thread and not installed */
+    uint32_t njobs;                 /* how many of `jobs` are in use */
+    struct list_head want;          /* functions of a profile that found no free job */
+    struct JSJitSpeed *speed;       /* what an earlier run learned (quickjs-jit-speed.inc) */
+    struct JSImSave *save;          /* code compiled for later runs, and from an earlier one (quickjs-jit-image.inc); NULL: none */
+    struct JSJitImage *image;
+    uint8_t count;                  /* JJInput.count */
+    double hot, small;
+    int inl;                        /* how much code for a file may take in from other functions; 0: as much as other code */
+    const char *record;             /* the file this run's profile goes to; then functions that are freed leave their part behind: */
+    uint8_t *gone;
+    uint32_t ngone, cgone, ngonefn;
+    uint64_t st_seed;
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t wake;
+    uint8_t threaded, quit, sync;
+    volatile int ndone;
+    JJArena rx_arena;               /* regexps are compiled on the engine's thread */
+    struct JSJitRx *rx_tab[JIT_RX_SLOTS], *rx_dead;
+    JSShape *held[JIT_HELD];        /* shapes given to nursery objects, which do not count them, at the time held_at: see jit_hold_shape */
+    uint32_t held_at;
+    JSJitStep steps[JIT_STEPS];
+    uint32_t step_gen;              /* never 0 */
+    int hurry_left;
+    int passed;                     /* the arguments of the last call js_jit_call made: for a rest parameter, which is made first of all */
+    JSValue *passed_v;
+    uint8_t hurry;                  /* the counter was cut to look at a loop soon: the poll is not one of the embedder's */
+    const JSRegRun *watch_f;        /* the frame regvm_t_watch saw last, and where */
+    const uint8_t *watch_ip;
+    int watch_left;
+    uint32_t nrx;
+    int rx_busy;
+    uint8_t rx_arena_ok;
+    uint64_t st_rx, st_opt, st_base, st_fail, st_exit, st_inval, st_bytes, st_ns;
+    int stats, verify, dump, exit_every, in_nat;
+    int tick, where;
+    FILE *perf;
+    FILE *log;                      /* debug builds: a line per event, in log_dir; code number n is described in log_dir/n.txt and n.bin */
+    const char *log_dir;
+    uint32_t nlog;
+    const char *log_why;            /* what is throwing code away */
+    const char *only;               /* debug builds: compile only this function, and at most `max` */
+    int max;
+    pthread_t owner;                /* the thread that runs it */
+    struct JSJit *next_all;
+} JSJit;
+
+static void js_jit_set_tab(JSRuntime *rt, JSFunctionBytecode *b);
+static const void *js_jit_plain_tab(const JSFunctionBytecode *b);
+static const void *jit_watch_tab(JSJit *J, const JSFunctionBytecode *b);
+static uint32_t sp_ways(const JSJitFn *jf);
+static void js_jit_request(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc, int framed, JSRegRun *f);
+static void js_jit_job_poll(JSJit *J);
+static void js_jit_speed_fn(JSFunctionBytecode *b);
+static void js_jit_speed_seed(JSJit *J, JSJitFn *jf);
+static void js_jit_speed_open(JSRuntime *rt);
+static void js_jit_speed_close(JSRuntime *rt);
+static void js_jit_image_open(JSRuntime *rt);
+static void js_jit_image_fn(JSJit *J, JSFunctionBytecode *b);
+static int im_only(const JSJit *J);
+static void im_lesson(struct JSJitImage *M, JSFunctionBytecode *b, uint32_t pc, uint32_t reason);
+static void im_drop_nobody(JSJit *J);
+static void im_want(JSContext *ctx, JSFunctionBytecode *b);
+static int im_wants(const struct JSJitImage *M, const JSFunctionBytecode *b);
+static int im_try(JSContext *ctx, JSFunctionBytecode *b);
+static void im_look_for(struct JSJitImage *M, JSFunctionBytecode *b, int may);
+static void im_give_up(JSJit *J, const JSFunctionBytecode *b);
+static const regvm_handler regvm_image_table[256];
+static void js_jit_speed_free(JSJit *J);
+static void js_jit_speed_keep(JSRuntime *rt, const JSJitFn *jf);
+static void js_jit_start(JSJit *J);
+static void js_jit_base_make(JSJit *J, JSFunctionBytecode *b);
+static void js_jit_base_free(JSJit *J, struct JSJitBase *base);
+static void js_jit_prof_start(JSRuntime *rt, JSFunctionBytecode *b, int again);
+static int jit_fb_make(JSRuntime *rt, JSFunctionBytecode *b);
+static JSJitFn *jit_fn(JSRuntime *rt, JSFunctionBytecode *b);
+static void js_jit_cancel(struct JSJitJob *job);
+static void js_jit_drop_job(JSJit *J, struct JSJitJob *job);
+static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_t *ip, JIns *s);
+static uint8_t *REGVM_CC regvm_t_prof(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_speed(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_to_base(REGVM_ARGS);
+static void jit_base_hot(JSContext *ctx, JSFunctionBytecode *b);
+static uint8_t *REGVM_CC regvm_t_to_opt(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_watch(REGVM_ARGS);
+
+#define JT4(h)  h, h, h, h
+#define JT16(h) JT4(h), JT4(h), JT4(h), JT4(h)
+#define JT64(h) JT16(h), JT16(h), JT16(h), JT16(h)
+static const regvm_handler regvm_prof_table[256] = { JT64(regvm_t_prof), JT64(regvm_t_prof), JT64(regvm_t_prof), JT64(regvm_t_prof) };
+static const regvm_handler regvm_base_table[256] = { JT64(regvm_t_to_base), JT64(regvm_t_to_base), JT64(regvm_t_to_base), JT64(regvm_t_to_base) };
+static const regvm_handler regvm_watch_table[256] = { JT64(regvm_t_watch), JT64(regvm_t_watch), JT64(regvm_t_watch), JT64(regvm_t_watch) };
+static const regvm_handler regvm_opt_table[256] = { JT64(regvm_t_to_opt), JT64(regvm_t_to_opt), JT64(regvm_t_to_opt), JT64(regvm_t_to_opt) };
+
+/* ---- kept values ---- */
+
+static int jit_room(JSRuntime *rt, void *vec, size_t elem, uint32_t *cap, uint32_t need)
+{
+    void **v = vec, *p;
+    uint32_t c = *cap ? *cap : 8;
+
+    if (need <= *cap)
+        return 1;
+    while (c < need)
+        c *= 2;
+    p = js_realloc_rt(rt, *v, c * elem);
+    if (p == NULL)
+        return 0;
+    *v = p;
+    *cap = c;
+    return 1;
+}
+
+/* A counted reference to a value from outside the registers. A nursery cell's count says nothing, so it is made an ordinary object first. */
+static JSValue jit_keep(JSRuntime *rt, JSValue v)
+{
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && Y_IS(JS_VALUE_GET_OBJ(v)))
+        y_promote_now(JS_VALUE_GET_OBJ(v));
+    return js_dup(v);
+}
+
+static int jit_ref(JSRuntime *rt, JSJitRefs *r, JSValue v)
+{
+    if (!JS_VALUE_HAS_REF_COUNT(v))
+        return 1;
+    if (!jit_room(rt, &r->v, sizeof(r->v[0]), &r->cv, r->nv + 1))
+        return 0;
+    r->v[r->nv++] = jit_keep(rt, v);
+    return 1;
+}
+#define JIT_BCVAL(b)  JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, (b))
+#define JIT_OBJVAL(p) JS_MKPTR(JS_TAG_OBJECT, (p))
+
+static void jit_refs_free(JSRuntime *rt, JSJitRefs *r)
+{
+    uint32_t i;
+
+    for (i = 0; i < r->nv; i++)
+        JS_FreeValueRT(rt, r->v[i]);
+    for (i = 0; i < r->nsh; i++)
+        js_free_shape(rt, r->sh[i]);
+    js_free_rt(rt, r->ga);
+    js_free_rt(rt, r->gk);
+    js_free_rt(rt, r->v);
+    js_free_rt(rt, r->sh);
+    memset(r, 0, sizeof(*r));
+}
+
+static void jit_refs_mark(JSRuntime *rt, const JSJitRefs *r, JS_MarkFunc *mark_func)
+{
+    uint32_t i;
+
+    for (i = 0; i < r->nv; i++)
+        JS_MarkValue(rt, r->v[i], mark_func);
+    for (i = 0; i < r->nsh; i++)
+        mark_func(rt, &r->sh[i]->header);
+}
+
+/* ---- frames of compiled code ---- */
+
+/*
+ * fp[1] is the return address, fp[0] the caller's frame, fp[2 + i] argument i. fp[-1] names the code: 1 is the frame of the thunk C entered
+ * through, 0 one whose state went to the interpreter. fp[-2] is the number of the call it is at, or the argument count of a frame that was
+ * left. Slots follow from fp[-3] down: the callee, `this`, then what the register allocator put there.
+ */
+#define JIT_SLOT(fp, i)  (((JSValue *)(fp))[-3 - (int32_t)(i)])
+#define JIT_ARGS(fp)     ((JSValue *)(fp) + 2)
+
+/* The frame an entry's walk starts at: what it published last, or, when C went on from it into compiled code again, what it had
+   published then. */
+static inline void **jit_act_top(const JSJitAct *a, const JSJitAct *inner) { return inner ? inner->prev_fp : (void **)a->ctx->jit_fp; }
+static inline int jit_frame_ok(void **fp) { return fp != NULL && (uintptr_t)fp[-1] != 1; }
+
+static void js_jit_roots(JSRuntime *rt, JSRegRootFn fn, void *opaque)
+{
+    JSJitAct *a, *inner = NULL;
+    JSJitVals *x;
+
+    for (a = rt->jit_act; a != NULL; inner = a, a = a->prev) {
+        void **fp;
+
+        for (fp = jit_act_top(a, inner); jit_frame_ok(fp); fp = (void **)fp[0]) {
+            const JSJitCode *co = (const JSJitCode *)fp[-1];
+            uint32_t nargs = co ? co->b->arg_count : (uint32_t)(uintptr_t)fp[-2], i;
+
+            if (nargs)
+                fn(opaque, JIT_ARGS(fp), nargs);
+            fn(opaque, &JIT_SLOT(fp, JJ_SLOT_THIS), 2);         /* and the callee, the word above */
+            if (co != NULL) {
+                const JSJitSite *s = &co->sites[(uint32_t)(uintptr_t)fp[-2]];
+
+                for (i = 0; i < s->nmap; i++)
+                    fn(opaque, &JIT_SLOT(fp, co->maps[s->map + i]), 1);
+            }
+        }
+    }
+    for (x = rt->jit ? rt->jit->vals : NULL; x != NULL; x = x->prev)
+        if (x->n)
+            fn(opaque, x->v, x->n);
+}
+
+static void jit_cell_seen(void *opaque, JSValue *v, uint32_t n)
+{
+    uint32_t i;
+
+    (void)opaque;
+    for (i = 0; i < n; i++)
+        if (JS_VALUE_GET_TAG(v[i]) == JS_TAG_OBJECT && JS_VALUE_GET_PTR(v[i]) != NULL &&
+            JS_GC_TYPE(JS_VALUE_GET_PTR(v[i])) == JS_GC_OBJ_TYPE_VAR_REF)
+            ((JSVarRef *)JS_VALUE_GET_PTR(v[i]))->is_lexical = 1;
+}
+
+/* The nursery is empty: its objects are gone, or count their shapes themselves. */
+static void jit_drop_held(JSRuntime *rt)
+{
+    JSShape *t[JIT_HELD];
+    uint32_t i;
+
+    memcpy(t, rt->jit->held, sizeof(t));
+    memset(rt->jit->held, 0, sizeof(t));
+    for (i = 0; i < JIT_HELD; i++)
+        if (t[i] != NULL)
+            js_free_shape(rt, t[i]);
+}
+
+/* The engine is about to free what nobody names. The cells compiled frames still name go to the front of the list. */
+static void js_jit_cells_look(JSRuntime *rt)
+{
+    JSJit *J = rt->jit;
+    uint32_t i, n = 0;
+
+    if (J == NULL)
+        return;
+    J->ncollect++;
+    J->nseen = 0;
+    if (J->ncells == 0)
+        return;
+    js_jit_roots(rt, jit_cell_seen, NULL);
+    for (i = 0; i < J->ncells; i++) {
+        JSVarRef *c = J->cells[i];
+
+        if (c->is_lexical) {
+            c->is_lexical = 0;
+            J->cells[i] = J->cells[n];
+            J->cells[n++] = c;
+        }
+    }
+    J->nseen = n;
+}
+
+/* A young collection is about to start. A cell only the list has, and nursery function objects, which count nothing, does not keep the
+   nursery object it holds: the collection counts that again when it finds one of those functions alive. */
+static void js_jit_cells_hold(JSRuntime *rt)
+{
+    JSJit *J = rt->jit;
+    uint32_t i;
+
+    if (J == NULL)
+        return;
+    for (i = J->nseen; i < J->ncells; i++) {
+        JSVarRef *c = J->cells[i];
+
+        if (JS_REF_COUNT(c) == 1 && c->is_detached && JS_VALUE_GET_TAG(c->value) == JS_TAG_OBJECT && Y_IS(JS_VALUE_GET_OBJ(c->value))) {
+            JS_REF_COUNT(JS_VALUE_GET_OBJ(c->value))--;
+            c->is_lexical = Y_CELL_HELD;
+        }
+    }
+}
+
+/* Give up the cells no compiled frame names any more. Their closures, which all count them now, keep those they have. */
+static void js_jit_cells_sweep(JSRuntime *rt)
+{
+    JSJit *J = rt->jit;
+    uint32_t i, m;
+
+    if (J == NULL)
+        return;
+    m = J->ncells;
+    J->ncells = J->nseen;
+    for (i = J->nseen; i < m; i++) {
+        JSVarRef *c = J->cells[i];
+
+        if (c->is_lexical == Y_CELL_HELD) {
+            c->is_lexical = 0;
+            c->value = JS_UNDEFINED;        /* it died with the nursery */
+        }
+        free_var_ref(rt, c);
+    }
+}
+
+/* Nothing counts the cell but compiled frames may name it: it goes on the list of cells, which has a reference to each. */
+static void js_jit_cell_listed(JSRuntime *rt, JSVarRef *c)
+{
+    JSJit *J = rt->jit;
+
+    JS_REF_COUNT(c) = 1;
+    if (jit_room(rt, &J->cells, sizeof(J->cells[0]), &J->ccells, J->ncells + 1))
+        J->cells[J->ncells++] = c;          /* without room it stays until the runtime goes */
+}
+
+/* ... besides those that count it. */
+static void js_jit_cell_kept(JSRuntime *rt, JSVarRef *c)
+{
+    int n = JS_REF_COUNT(c);
+
+    js_jit_cell_listed(rt, c);
+    JS_REF_COUNT(c) = n + 1;
+}
+
+/* The collector's byte in the header of a cell. */
+static inline unsigned long long jit_cell_gcbyte(void)
+{
+    JSMallocBlockHeader h;
+
+    memset(&h, 0, sizeof(h));
+    h.gc_obj_type = JS_GC_OBJ_TYPE_VAR_REF;
+    return ((uint8_t *)&h)[3];
+}
+
+/* A new cell, held for the compiled code that asked for it. NULL: an exception. `v` is borrowed. */
+static JSVarRef *jit_cell_new(JSContext *ctx, JSValue v)
+{
+    JSJit *J = ctx->rt->jit;
+    YCls *yk = &qjs_ycls[Y_CLS_CELL];
+    JSVarRef *c;
+
+    /* A nursery cell counts neither its value nor the compiled code that names it. A compiled unit's own stores to captured variables know
+       no such cells. */
+    if (likely(JS_RELAXED_LOAD(y_interp_on)) && y_mine(ctx) && likely(!y_gate_want && qjs_aot_form_v == 0)) {
+        if (likely((uintptr_t)yk->bump + yk->stride <= (uintptr_t)yk->end) ||
+            qjs_y_refill(ctx, Y_CLS_CELL, (unsigned)arena_get_size_index(sizeof(JSMallocBlockHeader) + sizeof(JSVarRef)), jit_cell_gcbyte())) {
+            uint64_t *cell = (uint64_t *)yk->bump;
+
+            yk->bump += yk->stride;
+            cell[0] = yk->hdrw - ((uint64_t)1 << 32);
+            cell[1] = 0;
+            c = (JSVarRef *)(cell + 1);
+            cell[3] = (uint64_t)1 | (uint64_t)0x80 << 40 | qjs_y_ep48;        /* is_detached, in the nursery, since when */
+            c->pvalue = &c->value;
+            c->value = v;
+            return c;
+        }
+    }
+    if (!jit_room(ctx->rt, &J->cells, sizeof(J->cells[0]), &J->ccells, J->ncells + 1)) {
+        JS_ThrowOutOfMemory(ctx);
+        return NULL;
+    }
+    c = js_create_var_ref(ctx, true);
+    if (c == NULL)
+        return NULL;
+    c->is_lexical = c->is_const = 0;        /* only variables of modules and of the global scope use these; the first is the sweep's mark */
+    c->value = js_dup(v);
+    J->cells[J->ncells++] = c;
+    return c;
+}
+
+/* Which of the maker's own variables, in the order they first appear, does captured variable `i` name? */
+static int jit_own_index(const JSFunctionBytecode *c, int i)
+{
+    const JSClosureVar *v = c->closure_var;
+    int j, k, n = 0;
+
+    for (j = 0; j <= i; j++) {
+        if (v[j].closure_type != JS_CLOSURE_LOCAL && v[j].closure_type != JS_CLOSURE_ARG)
+            continue;
+        for (k = 0; k < j && (v[k].closure_type != v[j].closure_type || v[k].var_idx != v[j].var_idx); k++)
+            ;
+        if (k == j) {
+            if (j == i)
+                return n;
+            n++;
+        } else if (j == i) {
+            return jit_own_index(c, k);
+        }
+    }
+    return -1;
+}
+
+/* The nursery's size class for function objects of `c`; 0: they are ordinary ones. */
+static inline uint32_t jit_young_class(JSContext *ctx, JSFunctionBytecode *c, JSShape *sh)
+{
+    uint32_t room = sh->prop_size + c->closure_var_count;
+    JSAtomStruct *name = ctx->rt->atom_array[c->func_name == JS_ATOM_NULL ? JS_ATOM_empty_string : __JS_AtomIsTaggedInt(c->func_name) ? JS_ATOM_NULL :
+                                             c->func_name];
+
+    if (c->jit_clos < 2 || c->need_home_object || room > 12 || sh->prop_size > JS_OBJ_INLINE_PROPS || !JS_RELAXED_LOAD(y_interp_on) || !y_mine(ctx) ||
+        name == NULL || name->atom_type != JS_ATOM_TYPE_STRING || ctx->rt->class_array[JS_CLASS_BYTECODE_FUNCTION].exotic)
+        return 0;
+    return room <= 4 ? 13 : room <= 8 ? 14 : 15;
+}
+
+/* A function object in the nursery, whose variables the caller fills in. It counts nothing it names: its bytecode belongs to the maker's, its cells to
+   the maker or to the list of cells, and what those let go is freed by a collection at the earliest, which begins with the nursery. The first
+   two of a function are ordinary objects, since compiled code may know the only one there is. NULL: make an ordinary one. */
+static inline JSObject *jit_young_function(JSContext *ctx, JSFunctionBytecode *c, JSShape *sh)
+{
+    static uint8_t bsis[3];
+    uint32_t cls = jit_young_class(ctx, c, sh), si;
+    YCls *yk = &qjs_ycls[cls];
+    YSite *ys;
+    JSObject *p;
+    uint8_t *cell;
+
+    if (cls == 0)
+        return NULL;
+    si = c->y_site;
+    if (unlikely(si == 0) && y_site_n < countof(qjs_ysite))
+        si = c->y_site = (uint16_t)y_site_n++;
+    ys = &qjs_ysite[si];
+    if (unlikely(ys->pre) && (++ys->tick & 63))
+        return NULL;
+    if (unlikely((uintptr_t)yk->bump + yk->stride > (uintptr_t)yk->end)) {
+        if (!bsis[cls - 13])
+            bsis[cls - 13] = (uint8_t)(arena_get_size_index(sizeof(JSMallocBlockHeader) + sizeof(JSObject) + (4 + 4 * (cls - 13)) * 8) + 1);
+        if (!qjs_y_refill(ctx, cls, bsis[cls - 13] - 1, JS_PLAIN_GCBYTE()))
+            return NULL;
+    }
+    ys->made++;
+    cell = yk->bump;
+    yk->bump = cell + yk->stride;
+    assert(yk->stride >= 8 + sizeof(JSObject) + ((size_t)sh->prop_size + c->closure_var_count) * 8);
+    *(uint64_t *)cell = yk->hdrw;
+    p = (JSObject *)(cell + 8);
+    *(uint32_t *)p = si;
+    memset((uint8_t *)p + offsetof(JSObject, class_id) - 2, 0, 8);
+    p->extensible = true;
+    p->is_constructor = c->has_prototype;
+    p->prop_inline_cap = sh->prop_size;
+    p->class_id = JS_CLASS_BYTECODE_FUNCTION;
+    p->values_inline = c->closure_var_count != 0;
+    p->arr_kind = 0x80;
+    *(uint16_t *)((uint8_t *)p + 22) = (uint16_t)(qjs_y_ep48 >> 48);
+    p->shape = sh;
+    p->prop = (JSProperty *)(p + 1);
+    p->prop[0].u.value = js_int32(c->defined_arg_count);
+    p->prop[1].u.value = JS_MKPTR(JS_TAG_STRING, ctx->rt->atom_array[c->func_name == JS_ATOM_NULL ? JS_ATOM_empty_string : c->func_name]);
+    if (c->has_prototype)
+        p->prop[2].u.init = (uintptr_t)ctx;     /* JS_AUTOINIT_ID_PROTOTYPE */
+    p->u.func.function_bytecode = c;
+    p->u.func.home_object = NULL;
+    p->u.func.var_refs = c->closure_var_count != 0 ? (JSVarRef **)(p->prop + p->prop_inline_cap) : NULL;
+    return p;
+}
+
+/* Make the function `c` of `maker`, whose variables that `c` captures are in `cells`. Owned, or an exception. */
+static JSValue jit_make_closure(JSContext *ctx, JSValue maker, JSFunctionBytecode *c, const JSValue *cells)
+{
+    JSObject *m = JS_VALUE_GET_OBJ(maker);
+    JSFunctionBytecode *b = m->u.func.function_bytecode;
+    JSVarRef **refs;
+    JSStackFrame sf;
+    int i, pass, n = 0;
+    JSContext *realm = b->realm;
+    JSShape *sh = realm->closure_shape[JS_FUNC_NORMAL * 2 + c->has_prototype];
+
+#if QJS_AOT
+    if (unlikely(c->is_lazy))
+        js_aot_closure_body(realm, c);
+#endif
+    if (likely(c->func_kind == JS_FUNC_NORMAL && (uint32_t)c->closure_var_count <= JS_CLOSURE_INLINE_REFS && sh != NULL &&
+               sh->proto == object_or_null(realm->class_proto[JS_CLASS_BYTECODE_FUNCTION]))) {
+        /* what js_closure would do, without a frame to find the cells in */
+        uint32_t nref = c->closure_var_count;
+        JSProperty props[3];
+        JSVarRef **to;
+        JSObject *p;
+        JSValue r;
+        int j;
+
+        p = jit_young_function(realm, c, sh);
+        if (p != NULL) {
+            to = p->u.func.var_refs;
+            for (i = 0; i < (int)nref; i++) {
+                const JSClosureVar *v = &c->closure_var[i];
+
+                if (v->closure_type != JS_CLOSURE_LOCAL && v->closure_type != JS_CLOSURE_ARG) {
+                    to[i] = m->u.func.var_refs[v->var_idx];
+                } else {
+                    for (j = 0; j < i && (c->closure_var[j].closure_type != v->closure_type || c->closure_var[j].var_idx != v->var_idx); j++)
+                        ;
+                    to[i] = j < i ? to[j] : (JSVarRef *)JS_VALUE_GET_PTR(cells[n++]);
+                }
+            }
+            return JIT_OBJVAL(p);
+        }
+        props[0].u.value = js_int32(c->defined_arg_count);
+        props[1].u.value = JS_AtomToString(realm, c->func_name == JS_ATOM_NULL ? JS_ATOM_empty_string : c->func_name);
+        if (JS_IsException(props[1].u.value))
+            return JS_EXCEPTION;
+        if (c->has_prototype)
+            js_autoinit_set(realm, &props[2], JS_AUTOINIT_ID_PROTOTYPE, NULL);
+        j = (int)((nref * sizeof(JSVarRef *) + sizeof(JSValue) - 1) / sizeof(JSValue));
+        if (likely(sh->prop_size <= JS_OBJ_INLINE_PROPS && !realm->rt->class_array[JS_CLASS_BYTECODE_FUNCTION].exotic &&
+                   (p = js_new_function_object(realm, sh, (uint32_t)j)) != NULL)) {
+            memcpy(p->prop, props, (c->has_prototype ? 3 : 2) * sizeof(props[0]));
+            r = JIT_OBJVAL(p);
+        } else {
+            r = JS_NewObjectFromShapeCapExtra(realm, js_dup_shape(sh), JS_CLASS_BYTECODE_FUNCTION, props, 0, (uint32_t)j);
+            if (JS_IsException(r))
+                return r;
+            p = JS_VALUE_GET_OBJ(r);
+        }
+        p->is_constructor = c->has_prototype;
+        to = (JSVarRef **)((uint8_t *)p + js_object_body_size(JS_CLASS_BYTECODE_FUNCTION) + p->prop_inline_cap * sizeof(JSProperty));
+        for (i = 0; i < (int)nref; i++) {
+            const JSClosureVar *v = &c->closure_var[i];
+
+            if (v->closure_type != JS_CLOSURE_LOCAL && v->closure_type != JS_CLOSURE_ARG) {
+                to[i] = m->u.func.var_refs[v->var_idx];
+            } else {
+                /* one cell for each variable, in the order they first appear */
+                for (j = 0; j < i && (c->closure_var[j].closure_type != v->closure_type || c->closure_var[j].var_idx != v->var_idx); j++)
+                    ;
+                to[i] = j < i ? to[j] : (JSVarRef *)JS_VALUE_GET_PTR(cells[n++]);
+            }
+            JS_VAR_REF_DUP(to[i]);
+        }
+        p->values_inline = nref != 0;
+        p->u.func.function_bytecode = JS_VALUE_GET_PTR(js_dup(JIT_BCVAL(c)));
+        js_jit_closure_made(c, p);
+        p->u.func.home_object = NULL;
+        p->u.func.var_refs = nref != 0 ? to : NULL;
+        return r;
+    }
+
+    refs = alloca((b->var_ref_count + 1) * sizeof(*refs));
+    /* the engine finds the cells where it would find those of a running function. It looks at those of this closure only, and the function
+       around it, such as a whole bundle, may have thousands. */
+    memset(&sf, 0, sizeof(sf));
+    sf.cur_func = maker;
+    sf.var_refs = refs;
+    for (pass = 0; pass < 2; pass++)
+        for (i = 0; i < c->closure_var_count; i++) {
+            const JSClosureVar *v = &c->closure_var[i];
+            JSVarRef **q;
+
+            if (v->closure_type != JS_CLOSURE_LOCAL && v->closure_type != JS_CLOSURE_ARG)
+                continue;
+            q = &refs[b->vardefs[(v->closure_type == JS_CLOSURE_LOCAL ? b->arg_count : 0) + v->var_idx].var_ref_idx];
+            if (pass == 0)
+                *q = NULL;
+            else if (*q == NULL)
+                *q = (JSVarRef *)JS_VALUE_GET_PTR(cells[n++]);      /* one cell each, in the order they first appear */
+        }
+    return js_closure(b->realm, js_dup(JIT_BCVAL(c)), m->u.func.var_refs, &sf);
+}
+
+/* The value at a location of a snapshot. `regs` is NULL for a snapshot made for a call, which names no register. */
+static JSValue jit_loc(const JSJitCode *co, uint32_t l, void **fp, const JSJitRegs *regs, const uint32_t *vid, const JSValue *vv, uint32_t nv)
+{
+    uint32_t i = JLOC_IDX(l);
+    uint64_t w = 0;
+
+    switch (JLOC_KIND(l)) {
+    case JL_CONST: w = co->consts[i]; break;
+    case JL_GPR: w = regs->g[i]; break;
+    case JL_FPR: return JLOC_REP(l) == R_VEC ? js_int32((int32_t)regs->f[i]) : __JS_NewFloat64(regs->f[i]);
+    case JL_SLOT: w = (uint64_t)JIT_SLOT(fp, i); break;
+    case JL_PARAM: w = (uint64_t)JIT_ARGS(fp)[i]; break;
+    case JL_THIS: w = (uint64_t)JIT_SLOT(fp, JJ_SLOT_THIS); break;
+    case JL_CALLEE: w = (uint64_t)JIT_SLOT(fp, JJ_SLOT_CALLEE); break;
+    case JL_VOBJ:
+        for (i = 0; i < nv; i++)
+            if (vid[i] == JLOC_IDX(l))
+                return vv[i];
+        return JS_UNDEFINED;
+    }
+    switch (JLOC_REP(l)) {
+    case R_I32: return js_int32((int32_t)w);
+    case R_BOOL: return js_bool((uint32_t)w & 1);
+    case R_F64: case R_VEC: {
+        double d;
+
+        memcpy(&d, &w, 8);
+        return JLOC_REP(l) == R_VEC ? js_int32((int32_t)d) : __JS_NewFloat64(d);
+    }
+    default: return (JSValue)w;
+    }
+}
+
+/* Is a function running in compiled code the innermost one? Its bytecode and, if asked, its function object. */
+static JSFunctionBytecode *js_jit_innermost(JSRuntime *rt, JSValue *pfunc)
+{
+    const JSJitAct *a = rt->jit_act;
+    void **fp = a->ctx->jit_fp;
+    const JSJitCode *co;
+    const JSJitSnap *s;
+
+    /* anything the interpreter or a C function entered since then is further in */
+    if (!jit_frame_ok(fp) || fp[-1] == NULL || rt->regvm_cur != a->cur || rt->current_stack_frame != a->sf)
+        return NULL;
+    co = (const JSJitCode *)fp[-1];
+    s = &co->snaps[co->sites[(uint32_t)(uintptr_t)fp[-2]].bt];
+    if (pfunc)
+        *pfunc = jit_loc(co, s->callee, fp, NULL, NULL, NULL, 0);
+    return co->fns[s->fn];
+}
+
+_Static_assert(OP_SPECIAL_OBJECT_THIS_FUNC == JJ_THIS_FUNC && OP_SPECIAL_OBJECT_MAPPED_ARGUMENTS == JJ_MAPPED_ARGUMENTS, "operand of special_object");
+
+static inline int js_same_value_bits(JSValue a, JSValue b) { return memcmp(&a, &b, sizeof(a)) == 0; }
+
+/* The bytecode of a function value, or NULL. */
+static inline JSFunctionBytecode *jit_bc_of(JSValue v)
+{
+    return JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_BYTECODE_FUNCTION ?
+           JS_VALUE_GET_OBJ(v)->u.func.function_bytecode : NULL;
+}
+
+/* Does a for-of over `v` go by the index alone? */
+static int jit_iter_cursor(JSContext *ctx, JSValue v)
+{
+    JSObject *p = JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(v) : NULL;
+
+    return p != NULL && p->class_id == JS_CLASS_ARRAY && p->fast_array && p != ctx->delegate_result && js_array_iteration_pristine(ctx, p) &&
+           !js_array_iter_return_possible(ctx);
+}
+
+/* Does walking an array run nothing but the engine's own iterator? If so, code may rely on it till a change of the two prototypes is reported. */
+static int jit_iter_plain(JSContext *ctx)
+{
+    JSRuntime *rt = ctx->rt;
+    JSObject *ap = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]), *ip = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY_ITERATOR]);
+
+    if (rt->iter_same[0] != NULL)
+        return rt->iter_same[0] == ap;
+    if (!js_array_iter_protos_pristine(ctx))
+        return 0;
+    ap->gv_watched = ip->gv_watched = 1;
+    rt->iter_same[0] = ap;
+    rt->iter_same[1] = ip;
+    return 1;
+}
+
+/* `v` is an array made like a literal, with all its elements in place, whose `slice` and `concat` give arrays like that: NULL, or the array. */
+static JSObject *jit_plain_array(JSContext *ctx, JSValue v)
+{
+    JSRuntime *rt = ctx->rt;
+    JSObject *p, *ap = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]);
+
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
+        return NULL;
+    p = JS_VALUE_GET_OBJ(v);
+    if (p->class_id != JS_CLASS_ARRAY || p->shape != ctx->array_shape || !p->fast_array || p->holey || !JS_ARR_GENERIC(p) || p == ap ||
+        JS_VALUE_GET_TAG(p->prop[0].u.value) != JS_TAG_INT || (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) != p->u.array.count)
+        return NULL;
+    if (unlikely(rt->arr_same[0] != ap)) {
+        JSObject *op = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT]), *ac;
+
+        JSProperty *pr;
+
+        if (!js_array_species_is_default(ctx, v) || ap->shape->proto != op || op->shape->proto != NULL ||
+            find_own_property(&pr, ap, JS_ATOM_Symbol_isConcatSpreadable) != NULL || find_own_property(&pr, op, JS_ATOM_Symbol_isConcatSpreadable) != NULL)
+            return NULL;
+        ac = JS_VALUE_GET_OBJ(ctx->array_ctor);
+        ap->gv_watched = op->gv_watched = ac->gv_watched = 1;   /* every way of changing them is reported from now on */
+        rt->arr_same[0] = ap;
+        rt->arr_same[1] = ac;
+        rt->arr_same[2] = op;
+    }
+    return p;
+}
+
+/* ---- backtraces ---- */
+
+static bool js_jit_act_at(JSJitAct *act, JSRegRun *light, JSStackFrame *sf)
+{
+    JSRegRun *h = regvm_light_head(act->cur);
+
+    return h != NULL ? light == h : light == NULL && sf == act->sf;
+}
+
+static JSJitAct *js_jit_act_prev(JSJitAct *act) { return act->prev; }
+
+/* A frame that returned: the interpreter's own `return` finishes it with the value in its first register. */
+static const uint8_t jit_return_code[8] = { ROP_return, 0, 0 };
+static bool js_jit_is_return(const uint8_t *ip) { return ip == jit_return_code; }
+
+/* The functions running in the compiled frames of `act`, innermost first; inlined ones have a line of their own. */
+static int js_jit_bt_frames(JSRuntime *rt, JSJitAct *act, JSRegBtFrame *bt, uintptr_t *anc, int nb, int max)
+{
+    const JSJitAct *a, *inner = NULL;
+    void **fp;
+
+    for (a = rt->jit_act; a != act; inner = a, a = a->prev)
+        ;
+    for (fp = jit_act_top(act, inner); jit_frame_ok(fp); fp = (void **)fp[0]) {
+        const JSJitCode *co = (const JSJitCode *)fp[-1];
+        uint32_t sn;
+
+        if (co == NULL)
+            continue;                       /* its functions have interpreter frames by now */
+        for (sn = co->sites[(uint32_t)(uintptr_t)fp[-2]].bt; sn != JN_NONE; sn = co->snaps[sn].parent) {
+            const JSJitSnap *s = &co->snaps[sn];
+            JSFunctionBytecode *b = co->fns[s->fn];
+
+            if (s->parent == JN_NONE && co->framed) {
+                act->f->cap_ip = b->regvm_code + s->cur_pc;     /* the interpreter's frame is the entry for this one */
+                break;
+            }
+            if (nb >= max)
+                return nb;
+            /* `return f()` gives its frame up when both its caller and `f` are JS functions */
+            if ((b->regvm_code[s->cur_pc] == ROP_tail_call || b->regvm_code[s->cur_pc] == ROP_tail_call_method) && nb != 0 &&
+                (s->parent != JN_NONE || jit_frame_ok((void **)fp[0]) || act->js) && jit_bc_of(bt[nb - 1].func) != NULL)
+                continue;
+            memset(&bt[nb], 0, sizeof(bt[nb]));
+            bt[nb].func = jit_loc(co, s->callee, fp, NULL, NULL, NULL, 0);
+            if (JS_VALUE_GET_TAG(bt[nb].func) != JS_TAG_OBJECT)
+                bt[nb].bc = b;              /* a closure that is not in memory has no value here */
+            bt[nb].is_constructor = (s->flags & JSF_CTOR) != 0;
+            bt[nb].rpc = b->jit != NULL && b->jit->state == JIT_REFUSED && b->jit->sup == 4 ? -1 : (int)s->cur_pc;
+            anc[nb++] = (uintptr_t)fp;
+        }
+    }
+    return nb;
+}
+
+/* The JS version of a builtin shows as the builtin. */
+static void js_jit_bt_builtins(JSRuntime *rt, JSRegBtFrame *bt, int nb)
+{
+    const JSJit *J = rt->jit;
+    int i, k;
+
+    for (i = 0; i < nb; i++) {
+        const JSFunctionBytecode *b = bt[i].bc != NULL ? bt[i].bc : jit_bc_of(bt[i].func);
+
+        if (b == NULL || b->jit == NULL || b->jit->state != JIT_REFUSED || b->jit->sup != 4)
+            continue;
+        for (k = 0; k < (int)countof(J->selfs) && jit_bc_of(J->selfs[k]) != b; k++)
+            ;
+        if (k == countof(J->selfs) || JS_VALUE_GET_TAG(J->selfb[k]) != JS_TAG_OBJECT)
+            continue;
+        bt[i].func = J->selfb[k];
+        bt[i].bc = NULL;
+        bt[i].program = NULL;
+        bt[i].cur_pc = NULL;
+        bt[i].rpc = -1;
+    }
+}
+
+/* ---- entering ---- */
+
+/* Is there too little of the C stack left for compiled code? The interpreter runs the call then. The entry tests the limit again, with the
+   size of its frame; the distance kept here makes that fail only for the largest. */
+static inline int js_jit_deep(JSRuntime *rt)
+{
+    uintptr_t lim = rt->jit->stack_limit;
+
+    return unlikely(lim != 0 && (uintptr_t)js_get_stack_pointer() < lim + 4096);
+}
+
+static bool js_jit_room(JSRuntime *rt) { return !js_jit_deep(rt); }
+
+static inline __attribute__((always_inline)) JSValue jit_enter_as(JSContext *ctx, JSJitCode *co, JSObject *fn, JSValue this_obj, JSValue *argv,
+                                                                  JSRegRun *f, JSJitAct *a, int js, int gen)
+{
+    JSRuntime *rt = ctx->rt;
+    JSValue rv;
+
+    a->prev = rt->jit_act;
+    a->prev_fp = a->prev ? (void **)a->prev->ctx->jit_fp : NULL;
+    a->ctx = ctx;
+    a->saved = ctx->jit_fp;
+    a->cur = rt->regvm_cur;
+    a->sf = rt->current_stack_frame;
+    a->f = f;
+    a->how = ACT_RETURN;
+    a->js = (uint8_t)js;
+    a->gen = (uint8_t)gen;
+    a->pc = 0;
+    ctx->jit_fp = NULL;
+    ctx->jit_osr = f;
+    rt->jit_act = a;
+    rv = rt->jit->thunk(ctx, JIT_OBJVAL(fn), this_obj, argv, co->b->arg_count, co->code);
+    rt->jit_act = a->prev;
+    ctx->jit_fp = a->saved;
+    return rv;
+}
+
+static JSValue jit_enter(JSContext *ctx, JSJitCode *co, JSObject *fn, JSValue this_obj, JSValue *argv, JSRegRun *f, JSJitAct *a, int js)
+{
+    return jit_enter_as(ctx, co, fn, this_obj, argv, f, a, js, 0);
+}
+
+static inline uint8_t *jit_code_at(const JSFunctionBytecode *b, uint32_t pc);
+
+/*
+ * The code a parked coroutine goes on in: behind its `yield` or `await`, or at the start of a function that has not run yet. NULL: the
+ * interpreter takes it.
+ */
+static inline __attribute__((always_inline)) JSJitCode *jit_co_code(JSContext *ctx, const JSStackFrame *sf)
+{
+    JSRuntime *rt = ctx->rt;
+    JSFunctionBytecode *b = JS_VALUE_GET_OBJ(sf->cur_func)->u.func.function_bytecode;
+    const uint8_t *ip = sf->cur_pc;
+    JSJitCode *co, **last;
+    uint32_t pc;
+
+    if (b->jit == NULL || b->jit->code == NULL || b->aot_fn != NULL || ctx->interrupt_counter <= 1 ||
+        (b->regvm_pic == NULL && b->regvm_pic_count != 0))
+        return NULL;
+    if (sf->cur_sp == sf->var_buf + b->var_count)
+        pc = 0;
+    else if (ip != NULL && (*ip == ROP_yield || *ip == ROP_await))
+        pc = (uint32_t)(ip - b->regvm_code) + (*ip == ROP_yield ? 7 : 5);
+    else
+        return NULL;
+    last = &b->jit->gen[pc * 0x9e3779b1u >> 28];
+    co = *last;
+    if (co == NULL || co->pc != pc || co->dead) {
+        for (co = b->jit->code; co != NULL; co = co->next)
+            if (co->framed && !co->dead && co->code != NULL && co->pc == pc)
+                break;
+        if (co == NULL)
+            return NULL;
+        *last = co;
+    }
+    return js_check_stack_overflow(rt, 0) || js_jit_deep(rt) ? NULL : co;
+}
+
+/*
+ * Run a coroutine in that code, without the interpreter; `sent` is what it was resumed with. 1: it is parked again, with only the registers
+ * kept that the code behind that place needs, and *pv is the value it handed over, which is borrowed. 0: *pv is what the interpreter's resume
+ * returns.
+ */
+static inline __attribute__((always_inline)) int jit_co_run(JSContext *ctx, JSAsyncFunctionState *s, JSJitCode *co, JSValue sent, JSValue *pv)
+{
+    JSRuntime *rt = ctx->rt;
+    JSStackFrame *sf = &s->frame;
+    JSObject *p = JS_VALUE_GET_OBJ(sf->cur_func);
+    JSFunctionBytecode *b = p->u.func.function_bytecode;
+    uint8_t *ip = sf->cur_pc;
+    JSValue *regs, *hs, rv;
+    uint32_t i, n;
+    uint64_t live;
+    JSRegRun run;
+    JSJitAct a;
+
+    ctx->interrupt_counter--;
+    n = (uint32_t)regvm_frame_regs(b);
+    regs = sf->var_buf + b->var_count;
+    hs = regs + n;
+    s->throw_flag = false;
+    sf->cur_sp = NULL;
+    sf->cur_pc = NULL;
+    sf->prev_frame = rt->current_stack_frame;
+    regvm_light_seal(rt, rt->regvm_cur);
+    sf->rv_light = rt->regvm_cur;
+    rt->regvm_cur = NULL;
+    rt->current_stack_frame = sf;
+    sf->rv_rec = &run;
+    live = sf->rv_live;
+    sf->rv_live = 0;
+    if (co->pc == 0) {
+        for (i = 0; i < n + REGVM_HS; i++)
+            regs[i] = JS_UNDEFINED;
+        hs[0] = js_int32(0);
+        sf->rv_owns_regs = 0;
+    } else {
+        /* what the frame owned while it was parked it only borrows now */
+        if (sf->rv_owns_regs) {
+            sf->rv_owns_regs = 0;
+            if (live != 0)
+                for (live &= ~((uint64_t)1 << 63); live != 0; live &= live - 1)
+                    REG_ADOPT(rt, regs[ctz64(live)]);
+            else
+                for (i = 0; i <= n; i++)
+                    REG_ADOPT(rt, regs[i]);
+        }
+        *(JSValue *)((uint8_t *)regs + regvm_ld_u16(ip + 3)) = sent;
+        if (*ip == ROP_yield)
+            *(JSValue *)((uint8_t *)regs + regvm_ld_u16(ip + 5)) = js_int32(0);     /* GEN_MAGIC_NEXT */
+    }
+    run.cap_ip = NULL;
+    run.caller = NULL;
+    run.ret_ip = NULL;
+    run.anchor = 0;
+    run.ret_dst = 0;
+    run.local_count = 0;
+    run.resume_marker = NULL;
+    run.caller_ctx = ctx;
+    run.ctx = b->realm;
+    run.b = b;
+    run.pic = b->regvm_pic;
+    run.sf = sf;
+    run.func = p;
+    run.var_refs = p->u.func.var_refs;
+    run.this_obj = s->this_val;
+    run.new_target = run.ret = run.set_v = JS_UNDEFINED;
+    run.argc = s->argc;
+    run.argv = run.arg_buf = run.local_buf = sf->arg_buf;
+    run.var_buf = sf->var_buf;
+    run.ctl = (JSRegCtl *)(sf->var_refs + b->var_ref_count);
+    run.nctl = JS_VALUE_GET_INT(hs[0]);
+    run.flags = JS_CALL_FLAG_GENERATOR;
+    run.fr = regs;
+    run.arg_owned = 1;
+#if QJS_AOT
+    run.deopt_pc = QJS_AOT_NO_DEOPT;
+#endif
+    co->pins++;
+    rv = jit_enter_as(b->realm, co, p, run.this_obj, run.arg_buf, &run, &a, 0, 1);
+    co->pins--;
+    if (likely(a.gen == 2)) {
+        sf->cur_pc = b->regvm_code + a.pc;
+        sf->cur_sp = hs + REGVM_HS - 1;
+        hs[0] = js_int32(run.nctl);
+        rt->regvm_cur = sf->rv_light;
+        rt->current_stack_frame = sf->prev_frame;
+        *pv = a.val;
+        return 1;
+    }
+    run.jk = JIT_IS_PROF(b->jit->state) ? (const void *)regvm_prof_table : js_jit_plain_tab(b);
+    if (a.how == ACT_THROW) {
+        run.cap_ip = b->regvm_code + a.pc;
+        ip = NULL;
+    } else {
+        if (a.how == ACT_CONT) {
+            ip = jit_code_at(b, a.pc);
+        } else {
+            regs[0] = rv;
+            ip = (uint8_t *)jit_return_code;
+        }
+        if (regvm_is_threaded[*ip])
+            ip = REGVM_GO(ip, regs, &run, b->realm, run.jk);
+    }
+    *pv = js_regvm_generator_end(ctx, s, sf, b, ip, &run);
+    return 0;
+}
+
+/* Resume a generator that waits at a `yield`. 0: it has no code, and nothing was done. Else what js_generator_ran says about the end, plus
+   one, and the value, which is borrowed. */
+static int js_jit_gen_step(JSContext *ctx, JSGeneratorData *s, JSValueConst sent, JSValue *pv)
+{
+    JSJitCode *co = s->func_state.frame.cur_pc != NULL && *s->func_state.frame.cur_pc == ROP_yield ? jit_co_code(ctx, &s->func_state.frame) : NULL;
+    JSValue rv;
+    int done;
+
+    if (co == NULL || co->pc == 0)
+        return 0;
+    s->state = JS_GENERATOR_STATE_EXECUTING;
+    if (likely(jit_co_run(ctx, &s->func_state, co, (JSValue)sent, pv))) {
+        s->state = JS_GENERATOR_STATE_SUSPENDED_YIELD;
+        return 1;
+    }
+    rv = js_generator_ran(ctx, s, *pv, &done);
+    REG_ADOPT(ctx->rt, rv);
+    *pv = rv;
+    return 1 + done;
+}
+
+/* Start an async function, or go on behind its `await`. 0: it has no code, and nothing was done. 1: it waits again, for *pv, which is
+   borrowed. 2: *pv is what the interpreter's resume returns. */
+static int js_jit_async_step(JSContext *ctx, JSAsyncFunctionState *s, JSValue *pv)
+{
+    JSStackFrame *sf = &s->frame;
+    JSJitCode *co = jit_co_code(ctx, sf);
+    JSValue sent = JS_UNDEFINED;
+
+    if (co == NULL || (co->pc != 0 && *sf->cur_pc != ROP_await))
+        return 0;
+    if (co->pc != 0) {
+        sent = sf->cur_sp[-1];
+        sf->cur_sp[-1] = JS_UNDEFINED;
+        REG_ADOPT(ctx->rt, sent);
+    }
+    return jit_co_run(ctx, s, co, sent, pv) ? 1 : 2;
+}
+
+/* Call a function that has code of its own for any caller; `js`: a JS function makes the call. The result is borrowed. */
+static JSValue js_jit_call(JSContext *ctx, JSObject *fn, JSValue this_obj, JSValue *argv, int argc, int js)
+{
+    JSFunctionBytecode *b = fn->u.func.function_bytecode;
+    JSValue pad[JJ_MAX_CALL_ARGS];
+    JSJitAct a;
+
+    if (unlikely(argc < b->arg_count)) {
+        int i;
+
+        for (i = 0; i < argc; i++)
+            pad[i] = argv[i];
+        for (; i < b->arg_count; i++)
+            pad[i] = JS_UNDEFINED;
+        argv = pad;
+    }
+    regvm_light_seal(ctx->rt, ctx->rt->regvm_cur);
+    ctx->rt->jit->passed = argc;
+    ctx->rt->jit->passed_v = argv;
+    return jit_enter(b->realm, b->jit_opt, fn, this_obj, argv, NULL, &a, js);
+}
+
+/* The same for the engine's general call: JS_UNINITIALIZED when it has to be made another way. */
+static JSValue js_jit_call_entry(JSContext *ctx, JSObject *co, JSValue this_obj, JSValue *argv, int argc, int js)
+{
+    JSFunctionBytecode *b = co->u.func.function_bytecode;
+
+    if (b->jit->ctor)
+        return JS_UNINITIALIZED;            /* only `new` may call it: the general call throws */
+    if (unlikely(js_poll_interrupts(ctx)))
+        return JS_EXCEPTION;
+    if (unlikely(b->jit_opt == NULL) || js_jit_deep(ctx->rt))
+        return JS_UNINITIALIZED;
+    return js_jit_call(ctx, co, this_obj, argv, argc, js);
+}
+
+/* The interpreter's own small frame for a function that has code, for when the code cannot be entered. NULL: it needs the other kind. */
+static JSRegRun *jit_open_light(JSContext *ctx, JSRegRun *f, JSObject *co, int d, uint8_t *ret, JSValue *argv, int argc, JSValue this_obj)
+{
+    JSFunctionBytecode *b = co->u.func.function_bytecode;
+    JSRegRun *nf;
+    JSValue *regs;
+    uint8_t *entry;
+
+    if (!b->regvm_light || (b->regvm_pic == NULL && b->regvm_pic_count != 0))
+        return NULL;
+    nf = regvm_light_open(ctx, f, co, b, d, ret, argv, argc, this_obj, 0, 0, &entry, &regs);
+    if (nf != NULL)
+        nf->ret_ip = ret;
+    return nf;
+}
+
+/* `return f(...)` in a small frame. It is not given up for f's, as a frame of the other kind is: the call returns to a `return`. */
+static uint8_t *tail_from_light(JSContext *ctx, JSRegRun *f, JSValue callee, JSValue this_obj, JSValue *argv, int argc)
+{
+    JSFunctionBytecode *b = jit_bc_of(callee);
+    JSValue rv;
+
+    if (b != NULL && b->jit_opt == NULL && b->jit != NULL && !b->jit->ctor) {
+        JSRegRun *nf = jit_open_light(ctx, f, JS_VALUE_GET_OBJ(callee), 0, (uint8_t *)jit_return_code, argv, argc, this_obj);
+
+        if (nf != NULL)
+            return nf->b->regvm_code;
+    }
+    rv = JS_CallInternal(ctx, callee, this_obj, JS_UNDEFINED, argc, vc(argv), 0);
+    if (JS_IsException(rv))
+        return NULL;
+    f->fr[0] = rv;
+    REG_ADOPT(ctx->rt, rv);
+    return (uint8_t *)jit_return_code;
+}
+
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_tail_call_light(REGVM_ARGS)
+{
+    int m = *ip == ROP_tail_call_method;
+
+    REGVM_CAPTURE_IP();
+    ip = tail_from_light(ctx, f, FR(get_u16(ip + 1)), m ? FR(get_u16(ip + 3)) : JS_UNDEFINED, FRP(get_u16(ip + 3 + 2 * m)), ip[5 + 2 * m]);
+    if (unlikely(ip == NULL)) {
+        ip = (uint8_t *)f->cap_ip;
+        T_FAIL();
+    }
+    if (ip != jit_return_code)
+        f = ctx->rt->regvm_cur;             /* the callee's frame */
+    __attribute__((musttail)) return REGVM_GO(ip, f->fr, f, ctx, f->jk);
+}
+
+/* A function that may have code made beforehand is called, by one of three instructions: what it needs is there now if it ever is. */
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_first(REGVM_ARGS)
+{
+    JSFunctionBytecode *b = JS_VALUE_GET_OBJ(FR(T_REG(3)))->u.func.function_bytecode;
+    int op = *ip;
+    JSValue rv;
+
+    REGVM_CAPTURE_IP();
+    js_jit_first(ctx, b);
+    if (!b->jit_first || b->jit_opt != NULL)
+        __attribute__((musttail)) return regvm_threaded[op](REGVM_PASS);        /* the question is settled */
+    if (op == ROP_construct) {
+        if (regvm_record_eligible(b) && !b->is_derived_class_constructor)
+            __attribute__((musttail)) return regvm_t_construct_record(REGVM_PASS);
+        rv = JS_CallConstructorInternal(ctx, FR(T_REG(3)), FR(T_REG(5)), T_U8(9), vc(FRP(T_REG(7))), 0);
+        if (JS_IsException(rv))
+            T_FAIL();
+        T_SET_NEXT_P(T_REG(1), rv, 10);
+    }
+    if (op == ROP_call_method || op == ROP_init_fields) {      /* the second has the operands of the first */
+        if (regvm_record_eligible(b))
+            __attribute__((musttail)) return regvm_t_call_method_record(REGVM_PASS);
+        __attribute__((musttail)) return regvm_t_call_method_lazy(REGVM_PASS);
+    }
+    if (regvm_record_eligible(b))
+        __attribute__((musttail)) return regvm_t_call_record(REGVM_PASS);
+    __attribute__((musttail)) return regvm_t_call_lazy(REGVM_PASS);
+}
+
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_jit(REGVM_ARGS)
+{
+    JSObject *co = JS_VALUE_GET_OBJ(FR(T_REG(3)));
+    JSValue rv;
+
+    REGVM_CAPTURE_IP();
+    if (unlikely(co->u.func.function_bytecode->jit->ctor))
+        __attribute__((musttail)) return regvm_t_call_slow(REGVM_PASS);
+    if (js_jit_deep(ctx->rt)) {
+        JSRegRun *nf = jit_open_light(ctx, f, co, T_REG(1), ip + 8, FRP(T_REG(5)), T_U8(7), JS_UNDEFINED);
+
+        if (nf != NULL)
+            __attribute__((musttail)) return REGVM_GO(nf->b->regvm_code, nf->fr, nf, ctx, nf->jk);
+        if (regvm_record_eligible(co->u.func.function_bytecode))
+            __attribute__((musttail)) return regvm_t_call_record(REGVM_PASS);
+        __attribute__((musttail)) return regvm_t_call_slow(REGVM_PASS);
+    }
+    rv = js_jit_call(ctx, co, JS_UNDEFINED, FRP(T_REG(5)), T_U8(7), 1);
+    if (unlikely(JS_IsException(rv)))
+        T_FAIL();
+    T_SET_NEXT_B(T_REG(1), rv, 8);
+}
+
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_method_jit(REGVM_ARGS)
+{
+    JSObject *co = JS_VALUE_GET_OBJ(FR(T_REG(3)));
+    JSValue rv;
+
+    REGVM_CAPTURE_IP();
+    if (unlikely(co->u.func.function_bytecode->jit->ctor))
+        __attribute__((musttail)) return regvm_t_call_method_slow(REGVM_PASS);
+    if (js_jit_deep(ctx->rt)) {
+        JSRegRun *nf = jit_open_light(ctx, f, co, T_REG(1), ip + 10, FRP(T_REG(7)), T_U8(9), FR(T_REG(5)));
+
+        if (nf != NULL)
+            __attribute__((musttail)) return REGVM_GO(nf->b->regvm_code, nf->fr, nf, ctx, nf->jk);
+        if (regvm_record_eligible(co->u.func.function_bytecode))
+            __attribute__((musttail)) return regvm_t_call_method_record(REGVM_PASS);
+        __attribute__((musttail)) return regvm_t_call_method_slow(REGVM_PASS);
+    }
+    rv = js_jit_call(ctx, co, FR(T_REG(5)), FRP(T_REG(7)), T_U8(9), 1);
+    if (unlikely(JS_IsException(rv)))
+        T_FAIL();
+    T_SET_NEXT_B(T_REG(1), rv, 10);
+}
+
+/* `new` of a function with code, or super() to one; nt: new.target, a function with bytecode. The object, the call, and `this` unless the body returned an object. Owned, or an exception. */
+static JSValue js_jit_construct(JSContext *ctx, JSObject *co, JSValue nt, JSValue *argv, int argc)
+{
+    JSFunctionBytecode *b = JS_VALUE_GET_OBJ(nt)->u.func.function_bytecode;
+    JSValue obj = js_create_from_ctor_cap_y(ctx, nt, JS_CLASS_OBJECT, b->inst_inline_cap, 1), rv;
+
+    if (unlikely(JS_IsException(obj)))
+        return obj;
+    rv = js_jit_call(ctx, co, obj, argv, argc, 1);
+    if (unlikely(JS_IsException(rv))) {
+        REG_ADOPT(ctx->rt, obj);
+        return rv;
+    }
+    if (JS_VALUE_GET_TAG(rv) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(rv) != JS_VALUE_GET_OBJ(obj)) {
+        rv = js_dup(rv);
+        REG_ADOPT(ctx->rt, obj);
+        obj = rv;
+    }
+    js_learn_instance_cap(b, obj);
+    return obj;
+}
+
+/* Reflect.construct of a function that has code, with a few arguments out of an array or an `arguments`: how the super call of a class compiled to
+   functions is made. JS_UNINITIALIZED: not such a case. */
+static JSValue js_jit_reflect_construct(JSContext *ctx, JSValueConst func, JSValueConst new_target, JSValueConst args)
+{
+    JSObject *co, *p;
+    JSFunctionBytecode *b;
+    JSValue v[JJ_MAX_CALL_ARGS], r;
+    uint32_t i, n;
+
+    if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(args) != JS_TAG_OBJECT || jit_bc_of((JSValue)new_target) == NULL ||
+        (co = JS_VALUE_GET_OBJ(func))->class_id != JS_CLASS_BYTECODE_FUNCTION || !co->is_constructor)
+        return JS_UNINITIALIZED;
+    b = co->u.func.function_bytecode;
+    p = JS_VALUE_GET_OBJ(args);
+    if (b->is_derived_class_constructor || b->aot_fn != NULL || !b->regvm_light || b->realm != ctx || b->jit_opt == NULL || js_jit_deep(ctx->rt) ||
+        !(p->class_id == JS_CLASS_ARRAY || p->class_id == JS_CLASS_ARGUMENTS) || !p->fast_array || p->holey || !JS_ARR_GENERIC(p) ||
+        (n = p->u.array.count) > countof(v) || p->shape->prop_count == 0 || get_shape_prop(p->shape)[0].atom != JS_ATOM_length ||
+        (get_shape_prop(p->shape)[0].flags & JS_PROP_TMASK) != 0 || JS_VALUE_GET_TAG(p->prop[0].u.value) != JS_TAG_INT ||
+        (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) != n || ctx->interrupt_counter <= 1)
+        return JS_UNINITIALIZED;
+    ctx->interrupt_counter--;
+    for (i = 0; i < n; i++)
+        v[i] = js_dup(JS_ARR_VALS(p)[i]);
+    r = js_jit_construct(ctx, co, (JSValue)new_target, v, (int)n);
+    while (n != 0)
+        JS_FreeValue(ctx, v[--n]);
+    return r;
+}
+
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_construct_jit(REGVM_ARGS)
+{
+    JSValue v;
+
+    REGVM_CAPTURE_IP();
+    if (js_jit_deep(ctx->rt)) {
+        if (regvm_record_eligible(JS_VALUE_GET_OBJ(FR(T_REG(3)))->u.func.function_bytecode))
+            __attribute__((musttail)) return regvm_t_construct_record(REGVM_PASS);
+        v = JS_CallConstructorInternal(ctx, FR(T_REG(3)), FR(T_REG(5)), T_U8(9), vc(FRP(T_REG(7))), 0);
+        if (unlikely(JS_IsException(v)))
+            T_FAIL();
+        T_SET_NEXT_P(T_REG(1), v, 10);
+    }
+    v = js_jit_construct(ctx, JS_VALUE_GET_OBJ(FR(T_REG(3))), FR(T_REG(3)), FRP(T_REG(7)), T_U8(9));
+    if (unlikely(JS_IsException(v)))
+        T_FAIL();
+    T_SET_NEXT_P(T_REG(1), v, 10);
+}
+
+/* ---- leaving compiled code ---- */
+
+/* The state being moved: the levels of the snapshot, innermost first, and the objects made for it. */
+#define JIT_VOBJS (JJ_MAX_VOBJ * 2)
+typedef struct JitState {
+    JSJitCode *co;
+    void **fp;
+    const JSJitRegs *regs;
+    uint32_t lv[JIT_LEVELS];
+    int n;
+    uint8_t held;                   /* collections are held off for it */
+    uint8_t thrown;                 /* an exception is on its way out of the innermost level */
+    uint32_t vid[JIT_VOBJS], nv;
+    uint8_t cell[JIT_VOBJS];        /* it is a cell: gone when a frame has taken its value and no closure has it */
+    JSValue vv[JIT_VOBJS];
+} JitState;
+
+/* Where in the frame of the caller `b` a result goes. One that nobody wants goes where the interpreter keeps what it works with for the length
+   of one instruction. */
+static inline uint32_t jit_dst(const JSFunctionBytecode *b, uint32_t dst)
+{
+    return dst != JJ_DST_NONE ? dst : (regvm_frame_regs(b) + 1) * (uint32_t)sizeof(JSValue);
+}
+
+#define JIT_LIT_AT(bc) (((uintptr_t)(bc) >> 5 ^ (uintptr_t)(bc) >> 11) % JIT_LITS)
+#define ST_VAL(x, l) jit_loc((x)->co, (l), (x)->fp, (x)->regs, (x)->vid, (x)->vv, (x)->nv)
+
+/* Make closure `i` of the state, and before it the function that makes it, if that is one of them. */
+static int jit_state_func(JSContext *ctx, JitState *x, const JSJitVObj **vo, uint32_t i)
+{
+    const uint32_t *w = &x->co->words[vo[i]->first];
+    JSValue cells[JJ_MAX_VFIELDS];
+    uint32_t k, j;
+
+    if (vo[i]->shape != JV_FUNC || !JS_IsUndefined(x->vv[i]))
+        return 0;
+    if (JLOC_KIND(w[0]) == JL_VOBJ)
+        for (j = 0; j < x->nv; j++)
+            if (x->vid[j] == JLOC_IDX(w[0]) && jit_state_func(ctx, x, vo, j) < 0)
+                return -1;
+    for (k = 2; k < vo[i]->n; k++)
+        cells[k - 2] = ST_VAL(x, w[k]);
+    x->vv[i] = jit_make_closure(ctx, ST_VAL(x, w[0]), JS_VALUE_GET_PTR(ST_VAL(x, w[1])), cells);
+    return JS_IsException(x->vv[i]) ? -1 : 0;
+}
+
+/* The objects made for a state are in frames, or not needed: their counts go. Those of cells belong to the list. */
+static void jit_state_done(JSRuntime *rt, JitState *x)
+{
+    uint32_t i;
+
+    for (i = 0; i < x->nv; i++)
+        if (!x->cell[i] && JS_VALUE_GET_TAG(x->vv[i]) == JS_TAG_OBJECT)
+            REG_ADOPT(rt, x->vv[i]);
+    x->nv = 0;
+}
+
+/* Allocate the objects the code kept as values, then fill them in: they may name each other. */
+static int jit_state_objects(JSContext *ctx, JitState *x)
+{
+    const JSJitVObj *vo[JIT_VOBJS];
+    uint32_t i, j;
+    int k;
+
+    x->nv = 0;
+    for (k = 0; k < x->n; k++) {
+        const JSJitSnap *s = &x->co->snaps[x->lv[k]];
+
+        for (i = 0; i < s->nv; i++) {
+            const JSJitVObj *o = &x->co->vobjs[s->vfirst + i];
+
+            for (j = 0; j < x->nv && x->vid[j] != o->id; j++)
+                ;
+            if (j < x->nv)
+                continue;
+            if (x->nv == JIT_VOBJS) {
+                JS_ThrowInternalError(ctx, "too many objects in a compiled frame");
+                return -1;
+            }
+            vo[x->nv] = o;
+            x->vid[x->nv] = o->id;
+            x->cell[x->nv] = o->shape == JV_CELL;
+            if (o->shape == JV_FUNC) {
+                x->vv[x->nv++] = JS_UNDEFINED;          /* made below, when its cells exist */
+                continue;
+            }
+            if (o->shape == JV_CELL) {
+                JSVarRef *c = jit_cell_new(ctx, JS_UNDEFINED);
+
+                x->vv[x->nv] = c != NULL ? JS_MKPTR(JS_TAG_OBJECT, c) : JS_EXCEPTION;
+            } else if (o->shape == JV_REGEXP) {
+                const uint32_t *w = &x->co->words[o->first];
+
+                x->vv[x->nv] = js_regexp_constructor_internal(ctx, JS_UNDEFINED, js_dup(ST_VAL(x, w[0])), js_dup(ST_VAL(x, w[1])));
+            } else if (o->shape == JV_ARRAY) {
+                JSValue u[JJ_MAX_VFIELDS];
+
+                for (j = 0; j < o->n; j++)
+                    u[j] = JS_UNDEFINED;
+                x->vv[x->nv] = regvm_array_from_regs_old(ctx, u, (int)o->n);
+            } else {
+                x->vv[x->nv] = qjs_aot_new_from_shape(ctx, x->co->refs.sh[o->shape]);
+            }
+            if (JS_IsException(x->vv[x->nv]))
+                return -1;
+            x->nv++;
+        }
+    }
+    for (i = 0; i < x->nv; i++)
+        if (jit_state_func(ctx, x, vo, i) < 0)
+            return -1;
+    for (i = 0; i < x->nv; i++) {
+        JSObject *p = JS_VALUE_GET_OBJ(x->vv[i]);
+
+        if (vo[i]->shape == JV_FUNC || vo[i]->shape == JV_REGEXP)
+            continue;
+        if (vo[i]->shape == JV_CELL) {
+            ((JSVarRef *)p)->value = js_dup(ST_VAL(x, x->co->words[vo[i]->first]));
+            continue;
+        }
+
+        for (j = 0; j < vo[i]->n; j++) {
+            JSValue v = js_dup(ST_VAL(x, x->co->words[vo[i]->first + j]));
+
+            if (vo[i]->shape == JV_ARRAY)
+                JS_ARR_VALS(p)[j] = v;
+            else
+                p->prop[j].u.value = v;
+        }
+    }
+    return 0;
+}
+
+static inline uint8_t *jit_code_at(const JSFunctionBytecode *b, uint32_t pc)
+{
+    return pc == JJ_PC_RETURN ? (uint8_t *)jit_return_code : b->regvm_code + pc;
+}
+
+#define JIT_ARGS_DONE ((JSValue *)-1)       /* the caller has put them where they belong */
+
+/* A captured variable of a function that gets a frame lives in that frame from now on, where its closures look for it. */
+static void jit_attach_cell(JSRuntime *rt, JSRegRun *f, int idx, int arg, JSVarRef *c)
+{
+    JSFunctionBytecode *b = f->b;
+    JSValue *home = arg ? &f->arg_buf[idx] : &f->var_buf[idx], old = *home;
+    int k = b->vardefs[arg ? idx : b->arg_count + idx].var_ref_idx;
+
+    if (Y_IS(c)) {
+        JS_REF_COUNT(c)++;
+        y_promote_now((JSObject *)c);
+        JS_REF_COUNT(c)--;
+        js_jit_cell_kept(rt, c);
+    }
+    /* It stays on the list of cells, which holds it for the nursery's function objects: whether one has it is not known until a collection. */
+    *home = c->value;
+    remove_gc_object(&c->header);
+    c->is_detached = false;
+    c->is_coro = false;
+    c->pvalue = home;
+    c->var_ref_idx = (uint16_t)k;
+    c->stack_frame = f->sf;
+    f->sf->var_refs[k] = c;
+    JS_FreeValueRT(rt, old);
+}
+
+/* One value of an entry of a frame's control stack. */
+static void jit_state_ctl(JSRegRun *f, uint32_t d, JSValue v)
+{
+    JSRegCtl *e = &f->ctl[d >> 2];
+
+    switch (d & 3) {
+    case JDC_ITER: e->iter = js_dup(v); break;
+    case JDC_NEXT: e->next = js_dup(v); break;
+    case JDC_INDEX: e->pc = (uint32_t)JS_VALUE_GET_INT(v); break;
+    default: {
+        int32_t w = JS_VALUE_GET_INT(v);
+
+        e->kind = JJ_CTL_KIND(w);
+        e->reg = JJ_CTL_REG(w);
+        if (e->kind != REG_CTL_ITER) {
+            e->pc = JJ_CTL_PC(w);
+            e->iter = e->next = JS_UNDEFINED;
+        }
+        f->nctl = (uint16_t)((d >> 2) + 1);
+        break;
+    }
+    }
+}
+
+/* Write what a level's registers, variables and arguments hold into an interpreter frame. `args`: where the arguments of a frame are that
+   does not own them; NULL: the frame knows. */
+static void jit_state_regs(JSContext *ctx, const JitState *x, const JSJitSnap *s, JSRegRun *f, uint32_t nvars, JSValue *args)
+{
+    const uint32_t *w = &x->co->words[s->first];
+    uint32_t i;
+
+    for (i = 0; i < s->n; i++, w += 2) {
+        uint32_t d = JD_IDX(w[0]);
+        JSValue v = ST_VAL(x, w[1]);
+
+        if (JD_KIND(w[0]) == JD_MORE) {
+            d = JD_IDX2(w[0]);
+            if (JD_KIND2(w[0]) == JD_CTL)
+                jit_state_ctl(f, d, v);
+            else if (JD_KIND2(w[0]) == JD_NT)
+                f->new_target = v;          /* only functions that run on a whole frame have this entry */
+            else
+                jit_attach_cell(ctx->rt, f, (int)d, JD_KIND2(w[0]) == JD_CELLA, (JSVarRef *)JS_VALUE_GET_PTR(v));
+            continue;
+        }
+        switch (JD_KIND(w[0])) {
+        case JD_REG: f->fr[d] = v; break;
+        case JD_VAR:
+            if (d < nvars)
+                set_value(ctx, &f->var_buf[d], js_dup(v));
+            break;
+        default:
+            if (args == JIT_ARGS_DONE)
+                ;
+            else if (args)
+                args[d] = v;
+            else
+                regvm_put_arg(ctx, f->arg_buf, f->sf != NULL && f->arg_owned, (int)d, v);
+            break;
+        }
+    }
+}
+
+static uint32_t jit_frame_vars(const JSFunctionBytecode *b) { return b->var_count <= 255 ? b->regvm_var_count : b->var_count; }
+
+/*
+ * Can the function run on a small frame that compiled code builds? More can than the interpreter calls on one: such a frame owns its copy of
+ * the arguments, so they may be assigned to, and a `return f()` in it is an ordinary call.
+ */
+static int js_jit_light(JSFunctionBytecode *b)
+{
+    if (b->jit_light == 0) {
+        b->jit_light = 1 + (b->regvm_light || b->aot_light ||
+                            (b->regvm_code != NULL && b->regvm_compiled && !b->is_lazy && b->regvm_all_threaded && b->func_kind == JS_FUNC_NORMAL &&
+                             b->var_ref_count == 0 && !b->args_captured && b->regvm_ctl_count == 0 && b->realm != NULL &&
+                             regvm_frame_regs(b) < 0xffff / (int)sizeof(JSValue) &&
+                             regvm_code_light_safe(b->realm->rt->regvm_rop_info, b->regvm_code, b->regvm_len, 1) &&
+                             !(b->arg_count != 0 && regvm_code_has_op(b->realm->rt->regvm_rop_info, b->regvm_code, b->regvm_len, ROP_apply_arguments))));
+        /* compiled code calls a function with exactly the arguments it declares, which one that counts them must not be */
+        if (b->jit_light == 2 && (regvm_code_has_op(b->realm->rt->regvm_rop_info, b->regvm_code, b->regvm_len, ROP_apply_arguments) ||
+                                  regvm_code_has_op(b->realm->rt->regvm_rop_info, b->regvm_code, b->regvm_len, ROP_rest)))
+            b->jit_light = 3;
+    }
+    return b->jit_light > 1;
+}
+
+/* A generator without a yield whose body compiled code may run like that of an ordinary function: for a `yield*`, see regvm_delegate_call. */
+static int jit_gen_plain(const JSFunctionBytecode *b)
+{
+#ifdef REGVM_DELEGATE_CALL
+    return b->func_kind == JS_FUNC_GENERATOR && regvm_gen_kind((JSFunctionBytecode *)b) == 3;
+#else
+    return 0;
+#endif
+}
+
+/* Can an inlined call of the function be turned into one on a frame of the other kind, with a control stack and captured variables? */
+static int jit_framable(const JSFunctionBytecode *b)
+{
+    if (b->regvm_code == NULL || !b->regvm_compiled || b->is_lazy || b->aot_fn != NULL || (!b->regvm_all_threaded && !jit_gen_plain(b)) ||
+        (b->func_kind != JS_FUNC_NORMAL && !jit_gen_plain(b)) || b->realm == NULL || b->regvm_ctl_count > 255 ||
+        b->var_count > 0xfff || b->arg_count > JJ_MAX_CALL_ARGS || b->regvm_len >= 0x3fff)
+        return 0;
+    return 1;
+}
+
+/* Room for `need` bytes of light frames in one chunk: a frame never lies in two, and a chunk opened between them would not be closed. */
+static int jit_light_room(JSRuntime *rt, size_t need)
+{
+    if (likely(rt->regvm_frames != NULL && ((rt->regvm_frames_top + 15) & ~(size_t)15) + need <= rt->regvm_frames_size))
+        return 1;
+    if (regvm_arena_push_slow(rt, need) == NULL)
+        return 0;
+    rt->regvm_frames_top = 0;
+    return 1;
+}
+
+/* Drop a light frame entered from C, and everything above it. */
+static void jit_light_drop(JSRuntime *rt, JSRegRun *f, JSRegRun *prev)
+{
+    size_t top = (size_t)((uint8_t *)f - rt->regvm_frames);
+
+    rt->regvm_cur = prev;
+    regvm_light_free(rt, f);
+    rt->regvm_frames_top = top;
+    if (unlikely(top == 0 && rt->regvm_chunk->prev))
+        regvm_arena_pop_chunk(rt);
+}
+
+/* Every value is in a frame, or named by one of the arrays the collector knows: it may run again. */
+static void jit_unhold(JSRuntime *rt, JitState *x)
+{
+    if (x->held) {
+        x->held = 0;
+        rt->aot_gc_hold--;
+    }
+}
+
+static JSValue jit_run_record(JSContext *ctx, JitState *x, int n, JSValue *args, JSValue *arg0);
+
+/*
+ * Finish the functions of levels lv[0 .. n-1] in the interpreter; the result of the outermost, lv[n-1], is owned. `args` has room for the
+ * arguments of all of them; arg0: where those of the outermost are already, or NULL.
+ *
+ * Functions of small frames that call each other run in one entry of the interpreter. One that needs a full frame is entered from C on its
+ * own, because only an entry's own C code sees an exception before it leaves the frame: jit_run_record then looks for the handler.
+ */
+static JSValue jit_run_levels(JSContext *ctx, JitState *x, int n, JSValue *args, JSValue *arg0)
+{
+    JSRuntime *rt = ctx->rt;
+    JSJit *J = rt->jit;
+    JSRegRun *f = NULL, *root = NULL, *prev = rt->regvm_cur;
+    JSRegRun *up = regvm_light_head(prev);
+    size_t need = 64;
+    JSValue ret = JS_UNDEFINED, *regs;
+    const uint8_t *ip;
+    int k, m;
+
+    if (!js_jit_light(x->co->fns[x->co->snaps[x->lv[n - 1]].fn]))
+        return jit_run_record(ctx, x, n, args, arg0);
+    for (m = n; m > 0; m--) {
+        JSFunctionBytecode *b = x->co->fns[x->co->snaps[x->lv[m - 1]].fn];
+
+        if (!js_jit_light(b))
+            break;
+        need += b->regvm_light_need + 16 + 3 * sizeof(JSValue);
+        if (b->regvm_pic == NULL && b->regvm_pic_count != 0 && regvm_pic_ensure(rt, b) == NULL)
+            goto oom;
+    }
+    regvm_light_seal(rt, prev);
+    if (!jit_light_room(rt, need))
+        goto oom;
+    if (up == NULL)
+        up = &J->none;
+    for (k = n - 1; k >= m; k--) {
+        const JSJitSnap *s = &x->co->snaps[x->lv[k]];
+        JSFunctionBytecode *b = x->co->fns[s->fn];
+        JSObject *fn = JS_VALUE_GET_OBJ(ST_VAL(x, s->callee));
+        JSValue thisv = ST_VAL(x, s->thisv), *av;
+        uint32_t na = s->argc > b->arg_count ? s->argc : b->arg_count, i;
+        JSRegRun *nf = regvm_light_alloc(rt, f ? f : &J->none, b, 0, 3 * sizeof(JSValue));
+
+        if (nf == NULL)
+            goto oom;           /* not reached: the room was asked for */
+        if (k == n - 1 && arg0 != NULL && b->argv_safe) {
+            av = arg0;
+        } else {
+            /* the collector reads a light frame's registers only, and no register need name these any more */
+            *args++ = JIT_OBJVAL(fn);
+            *args++ = thisv;
+            av = args;
+            for (i = 0; i < na; i++)
+                av[i] = k == n - 1 && arg0 != NULL && i < b->arg_count ? arg0[i] : JS_UNDEFINED;
+            args += na;
+        }
+        if (f == NULL) {
+            regvm_light_fill(b->realm, nf, fn, b, up, 0, NULL, av, (int)s->argc, thisv, &regs);
+            nf->flags |= REGVM_FLAG_C_ENTRY;
+            nf->anchor = (uintptr_t)x->fp - 1;          /* further in than the frame it replaces */
+            root = nf;
+        } else {
+            regvm_light_fill(b->realm, nf, fn, b, f, jit_dst(f->b, s->dst), jit_code_at(f->b, x->co->snaps[x->lv[k + 1]].pc), av, (int)s->argc, thisv, &regs);
+        }
+        if (s->flags & JSF_CTOR) {
+            nf->flags = (nf->flags & ~REGVM_FLAG_TRIVIAL_RET) | REGVM_FLAG_LIGHT_CTOR;
+            nf->this_obj = js_dup(thisv);               /* a frame entered by `new` owns it */
+        }
+        jit_state_regs(ctx, x, s, nf, jit_frame_vars(b), av);
+        nf->cap_ip = b->regvm_code + s->cur_pc;
+        nf->jk = jit_watch_tab(J, b);
+        f = nf;
+    }
+    rt->regvm_cur = f;
+    if (m > 0) {
+        ret = jit_run_record(ctx, x, m, args, NULL);
+        rt->regvm_cur = f;
+        if (!JS_IsException(ret)) {
+            *(JSValue *)((uint8_t *)f->fr + jit_dst(f->b, x->co->snaps[x->lv[m - 1]].dst)) = ret;
+            REG_ADOPT(rt, ret);
+        }
+    }
+    jit_unhold(rt, x);
+    if (!JS_IsException(ret)) {
+        ip = jit_code_at(f->b, x->co->snaps[x->lv[m]].pc);
+        REGVM_GO((uint8_t *)ip, f->fr, f, f->b->realm, f->jk);
+        ret = root->ret;
+    }
+    if (root->flags & REGVM_FLAG_LIGHT_CTOR) {
+        if (!JS_IsException(ret) && JS_VALUE_GET_TAG(ret) != JS_TAG_OBJECT) {
+            JS_FreeValueRT(rt, ret);
+            ret = js_dup(root->this_obj);
+        }
+        if (!JS_IsException(ret))
+            js_learn_instance_cap(root->b, ret);
+    }
+    if (m > 0 && JS_IsException(ret))
+        /* the interpreter did not get to leave these */
+        for (; f != root; f = f->caller)
+            regvm_light_free(rt, f);
+    jit_light_drop(rt, root, prev);
+    return ret;
+oom:
+    jit_unhold(rt, x);
+    rt->regvm_cur = prev;
+    JS_ThrowStackOverflow(ctx);
+    return JS_EXCEPTION;
+}
+
+/* The same when the outermost of the levels needs a frame with a JSStackFrame. With x->thrown, the innermost level is where an exception
+   is being unwound. */
+static JSValue jit_run_record(JSContext *ctx, JitState *x, int n, JSValue *args, JSValue *arg0)
+{
+    JSRuntime *rt = ctx->rt;
+    const JSJitSnap *s = &x->co->snaps[x->lv[n - 1]];
+    JSFunctionBytecode *b = x->co->fns[s->fn];
+    JSObject *fn = JS_VALUE_GET_OBJ(ST_VAL(x, s->callee));
+    JSValue thisv = ST_VAL(x, s->thisv), ret = JS_UNDEFINED, *av = arg0;
+    JSRegRun *prev = rt->regvm_cur;
+    JSRegRecordLayout lay;
+    JSRegRun *rec;
+    JSStackFrame *sf;
+    uint32_t pc = s->pc;
+    int na = b->arg_count, slots, thrown = n == 1 && x->thrown;
+
+    if (arg0 == NULL) {
+        const uint32_t *w = &x->co->words[s->first];
+        int i;
+
+        na = s->argc > b->arg_count ? s->argc : b->arg_count;
+        *args++ = JIT_OBJVAL(fn);
+        *args++ = thisv;
+        av = args;
+        args += na;
+        for (i = 0; i < (int)s->n; i++, w += 2)
+            if (JD_KIND(w[0]) == JD_ARG)
+                av[JD_IDX(w[0])] = ST_VAL(x, w[1]);
+    }
+    slots = regvm_args_borrowable(b, na) ? 0 : na;
+    if ((b->regvm_pic == NULL && b->regvm_pic_count != 0 && regvm_pic_ensure(rt, b) == NULL) ||
+        (regvm_light_seal(rt, prev), regvm_record_alloc(rt, b, slots, &lay) != 0)) {
+        jit_unhold(rt, x);
+        JS_ThrowStackOverflow(ctx);
+        return JS_EXCEPTION;
+    }
+    regvm_record_fill(rt, &lay, JIT_OBJVAL(fn), fn, b, NULL, 0, NULL, thisv, av, na, slots);
+    rec = lay.rec;
+    sf = lay.sf;
+    rec->argc = (uint16_t)(arg0 != NULL ? na : s->argc);
+    rec->caller_ctx = ctx;
+    rec->ctx = b->realm;
+    rec->flags = (rec->flags & ~REGVM_FLAG_TRIVIAL_RET) | REGVM_FLAG_AOT_REC;
+    if (s->flags & JSF_CTOR) {
+        rec->flags |= JS_CALL_FLAG_CONSTRUCTOR;
+        rec->new_target = JIT_OBJVAL(fn);
+    }
+    rec->aot_anchor = (uintptr_t)x->fp - 1;
+    rec->deopt_pc = QJS_AOT_NO_DEOPT;
+    rec->resume_marker = NULL;
+    jit_state_regs(ctx, x, s, rec, b->var_count, arg0 == NULL ? JIT_ARGS_DONE : NULL);
+    rec->cap_ip = b->regvm_code + s->cur_pc;
+    if (n > 1) {
+        ret = jit_run_levels(ctx, x, n - 1, args, NULL);
+        rt->regvm_cur = rec;
+        rt->current_stack_frame = sf;
+        if (JS_IsException(ret)) {
+            thrown = 1;
+        } else {
+            *(JSValue *)((uint8_t *)rec->fr + jit_dst(b, x->co->snaps[x->lv[n - 2]].dst)) = ret;
+            REG_ADOPT(rt, ret);
+        }
+    }
+    jit_unhold(rt, x);
+    for (;;) {
+        const void *k;
+
+        if (thrown) {
+            ret = qjs_aot_unwind(b->realm, rec, rec->fr, 0, &pc);
+            if (JS_IsException(ret))
+                break;
+        }
+        k = jit_watch_tab(rt->jit, b);
+        rec->jk = k;
+        rec->ret = JS_UNDEFINED;
+        REGVM_GO(jit_code_at(b, pc), rec->fr, rec, b->realm, k);
+        ret = rec->ret;
+        if (!JS_IsException(ret))
+            break;
+        thrown = 1;
+        rt->regvm_cur = rec;
+        rt->current_stack_frame = sf;
+    }
+    if ((s->flags & JSF_CTOR) && !JS_IsException(ret) && JS_VALUE_GET_TAG(ret) != JS_TAG_OBJECT) {
+        JS_FreeValueRT(rt, ret);
+        ret = js_dup(thisv);
+    }
+    rt->regvm_cur = sf->rv_light;
+    rt->current_stack_frame = sf->prev_frame;
+    regvm_record_release(rt, rec);
+    return ret;
+}
+
+static void jit_note_exit(JSContext *ctx, JitState *x, JSJitExit *e);
+
+/* The levels of snapshot `sn`, innermost first. Returns the room their arguments take. */
+static uint32_t jit_state_levels(JitState *x, uint32_t sn)
+{
+    uint32_t n = 0;
+
+    x->n = 0;
+    x->nv = 0;
+    x->held = x->thrown = 0;
+    for (; sn != JN_NONE; sn = x->co->snaps[sn].parent) {
+        const JSJitSnap *s = &x->co->snaps[sn];
+        uint32_t ac = x->co->fns[s->fn]->arg_count;
+
+        if (x->n == JIT_LEVELS)
+            abort();
+        x->lv[x->n++] = sn;
+        n += 2 + (s->argc > ac ? s->argc : ac);
+    }
+    return n;
+}
+
+/* Finish in the interpreter what the levels of `x` say. What this returns, the compiled function returns. */
+static JSValue jit_state_run(JSContext *ctx, JitState *x, uint32_t nargs, JSJitExit *q)
+{
+    JSRuntime *rt = ctx->rt;
+    JSJit *J = rt->jit;
+    JSJitCode *co = x->co;
+    void **fp = x->fp;
+    JSJitVals vals;
+    JSValue ret, *args;
+    uint32_t i;
+
+    co->pins++;                             /* this function returns into it, whatever happens to it meanwhile */
+    rt->aot_gc_hold++;
+    x->held = 1;
+    if (jit_state_objects(ctx, x) < 0) {
+        jit_state_done(rt, x);
+        jit_unhold(rt, x);
+        co->pins--;
+        if (co->framed) {
+            rt->jit_act->how = ACT_THROW;
+            rt->jit_act->pc = co->snaps[x->lv[x->n - 1]].cur_pc;
+        }
+        return JS_EXCEPTION;
+    }
+    args = alloca((nargs + 1) * sizeof(JSValue));
+    for (i = 0; i < nargs; i++)
+        args[i] = JS_UNDEFINED;
+    vals.prev = J->vals;
+    vals.v = args;
+    vals.n = nargs;
+    J->vals = &vals;
+    if (q != NULL)
+        jit_note_exit(ctx, x, q);
+    /* from here on the frame only keeps its arguments, its function and `this` alive; the objects are held by their count until they are
+       in a frame */
+    fp[-1] = NULL;
+    fp[-2] = (void *)(uintptr_t)co->b->arg_count;
+    ctx->jit_fp = fp;
+
+    if (co->framed) {
+        JSJitAct *a = rt->jit_act;
+        const JSJitSnap *s = &co->snaps[x->lv[x->n - 1]];
+        JSRegRun *f = a->f;
+
+        jit_state_regs(ctx, x, s, f, co->b->var_count, NULL);
+        f->cap_ip = co->b->regvm_code + s->cur_pc;
+        a->how = ACT_CONT;
+        a->pc = s->pc;
+        if (x->n > 1) {
+            uint32_t dst = jit_dst(co->b, co->snaps[x->lv[x->n - 2]].dst);
+
+            ret = jit_run_levels(ctx, x, x->n - 1, args, NULL);
+            if (JS_IsException(ret)) {
+                a->how = ACT_THROW;
+                a->pc = s->cur_pc;
+            } else {
+                *(JSValue *)((uint8_t *)f->fr + dst) = ret;
+                REG_ADOPT(rt, ret);
+            }
+        } else if (x->thrown) {
+            a->how = ACT_THROW;
+            a->pc = s->cur_pc;
+        }
+        ret = JS_UNDEFINED;
+    } else {
+        ret = jit_run_levels(ctx, x, x->n, args, JIT_ARGS(fp));
+        REG_ADOPT(rt, ret);
+    }
+    jit_unhold(rt, x);
+    jit_state_done(rt, x);
+    J->vals = vals.prev;
+    co->pins--;
+    return ret;
+}
+
+/* Compiled code cannot go on. The stub it left by is the one before `from`: they are behind one another, in the order of the exits. `regs` is what
+   the registers held. */
+static JSValue js_jit_exit(JSContext *ctx, JSJitRegs *regs, void **fp, const uint8_t *from)
+{
+    JSJitCode *co = (JSJitCode *)fp[-1];
+    JSJitExit *q = &co->exits[(uint32_t)(from - co->code - co->exits_at) / JJ_EXIT_BYTES - 1];
+    JitState x;
+    uint32_t nargs;
+
+    x.co = co;
+    x.fp = fp;
+    x.regs = regs;
+    nargs = jit_state_levels(&x, q->snap);
+    ctx->rt->jit->st_exit++;
+    return jit_state_run(ctx, &x, nargs, q);
+}
+
+/* Has the level anything open that an exception does not simply pass? */
+static int jit_level_catches(const JSJitCode *co, const JSJitSnap *s)
+{
+    const uint32_t *w = &co->words[s->first];
+    uint32_t i;
+
+    for (i = 0; i < s->n; i++, w += 2)
+        if (JD_KIND2(w[0]) == JD_CTL)
+            return 1;
+    return 0;
+}
+
+/* A helper returned an exception. Where a handler or an open iterator may be concerned, the state was saved at the call: the function that
+   has it gets its frame, and the interpreter's unwinding does the rest. */
+static JSValue js_jit_throw(JSContext *ctx, void **fp)
+{
+    JSRuntime *rt = ctx->rt;
+    JSJitCode *co = (JSJitCode *)fp[-1];
+    const JSJitSite *t = &co->sites[(uint32_t)(uintptr_t)fp[-2]];
+    JitState x;
+    uint32_t nargs = 0;
+    int k;
+
+    ctx->jit_fp = fp;
+    if (needs_backtrace(rt->current_exception))
+        build_backtrace(ctx, rt->current_exception, JS_UNDEFINED, NULL, 0, 0, 0);
+    if (t->snap == JN_NONE) {
+        if (co->framed) {
+            uint32_t sn = t->bt;
+
+            while (co->snaps[sn].parent != JN_NONE)
+                sn = co->snaps[sn].parent;
+            rt->jit_act->how = ACT_THROW;
+            rt->jit_act->pc = co->snaps[sn].cur_pc;
+        }
+        return JS_EXCEPTION;
+    }
+    x.co = co;
+    x.fp = fp;
+    x.regs = NULL;
+    nargs = jit_state_levels(&x, t->snap);
+    for (k = 0; k < x.n - 1 && !jit_level_catches(co, &co->snaps[x.lv[k]]); k++)
+        ;
+    if (!co->framed && !jit_level_catches(co, &co->snaps[x.lv[k]]))
+        return JS_EXCEPTION;
+    x.n -= k;
+    memmove(x.lv, x.lv + k, (size_t)x.n * sizeof(x.lv[0]));
+    x.thrown = 1;
+    return jit_state_run(ctx, &x, nargs, NULL);
+}
+
+/* ---- optimized code on an interpreter's frame ---- */
+
+/* Compiled code was left: the table to go on with. It looks for a way back in at every loop. */
+static const void *jit_watch_tab(JSJit *J, const JSFunctionBytecode *b)
+{
+    if (!QJS_JIT_AHEAD && J->teach_left > 0 && b->jit != NULL && b->jit->fb != NULL)
+        return regvm_prof_table;
+    if (b->jit == NULL || b->jit->state != JIT_READY)
+        return b->jit != NULL && JIT_IS_PROF(b->jit->state) ? (const void *)regvm_prof_table : js_jit_plain_tab(b);
+    J->watch_f = NULL;
+    J->watch_left = JIT_WATCH;
+    return regvm_watch_table;
+}
+
+/* The code for going on at `pc` in this frame, or NULL. */
+static JSJitCode *jit_frame_code(const JSRegRun *f, uint32_t pc)
+{
+    const JSFunctionBytecode *b = f->b;
+    JSJitCode *co;
+
+    if (b->jit == NULL || (f->ctl == NULL && b->regvm_ctl_count != 0 && f->sf != NULL))
+        return NULL;                /* the control stack is in the local variables of the interpreter that began it */
+    if (js_jit_deep(b->realm->rt))
+        return NULL;
+    for (co = b->jit->code; co != NULL; co = co->next)
+        if (co->framed && !co->dead && co->code != NULL && co->pc == pc)
+            break;
+    if (co != NULL && pc == 0 && b->jit->ctor && !(f->flags & (JS_CALL_FLAG_CONSTRUCTOR | REGVM_FLAG_LIGHT_CTOR)))
+        return NULL;                /* a class called without `new`: the interpreter throws */
+    return co;
+}
+
+/* Run the frame's function from the code's entry on. Where the interpreter goes on, or NULL when an exception is to be unwound from
+   f->cap_ip. */
+static uint8_t *js_jit_run_frame(JSContext *ctx, JSRegRun *f, JSJitCode *co)
+{
+    JSFunctionBytecode *b = f->b;
+    JSValue rv, thisv = f->this_obj;
+    JSJitAct a;
+
+    co->pins++;
+    regvm_light_seal(ctx->rt, ctx->rt->regvm_cur);
+    rv = jit_enter(ctx, co, f->sf ? JS_VALUE_GET_OBJ(f->sf->cur_func) : f->func, thisv, f->arg_buf, f, &a, 0);
+    co->pins--;
+    switch (a.how) {
+    case ACT_CONT:
+        return jit_code_at(b, a.pc);
+    case ACT_THROW:
+        f->cap_ip = b->regvm_code + a.pc;
+        return NULL;
+    default:
+        f->fr[0] = rv;
+        return (uint8_t *)jit_return_code;
+    }
+}
+
+/* Frames of functions with such code start here, and generators come back here when they are resumed. */
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_to_opt(REGVM_ARGS)
+{
+    JSFunctionBytecode *b = f->b;
+    uint32_t pc = (uint32_t)(ip - b->regvm_code);
+    JSJitCode *co;
+
+    if (*ip == ROP_yield || *ip == ROP_yield_star || *ip == ROP_await || *ip == ROP_initial_yield)       /* resumed: this instruction takes the value sent */
+        __attribute__((musttail)) return regvm_threaded[*ip](REGVM_PASS);
+    if (pc != 0 && pc == b->regvm_pro_skip && f->sf == NULL)
+        pc = 0;                     /* the call made the first copies already; making them again changes nothing */
+    co = jit_frame_code(f, pc);
+    f->jk = regvm_k = js_jit_plain_tab(b);
+    if (co != NULL) {
+        ip = js_jit_run_frame(ctx, f, co);
+        if (ip == NULL) {
+            ip = (uint8_t *)f->cap_ip;
+            T_FAIL();
+        }
+        if (ip != (uint8_t *)jit_return_code)
+            f->jk = regvm_k = jit_watch_tab(ctx->rt->jit, b);
+    } else if (pc != 0 && pc < (uint32_t)b->regvm_len && b->jit->state == JIT_READY && (++b->jit->ticks & 63) == 0) {
+        js_jit_request(ctx, b, pc, 1, f);       /* a coroutine that is resumed here often */
+    }
+    __attribute__((musttail)) return REGVM_GO(ip, fr, f, ctx, regvm_k);
+}
+
+/* ---- ticks ---- */
+
+/* Which kind of code can the function have? */
+static void jit_ask(JSRuntime *rt, JSJitFn *jf)
+{
+    const JSFunctionBytecode *b = jf->b;
+
+    jf->sup = (uint8_t)jj_supported(&rt->jit->lay, b->regvm_code, (uint32_t)b->regvm_len);
+    jf->bare = jf->sup == 2 && !b->is_derived_class_constructor && jit_framable(b) && jj_bare(&rt->jit->lay, b->regvm_code, (uint32_t)b->regvm_len);
+}
+
+/* Only `new` may enter a class constructor. The check for that comes behind the loads of the arguments and of `this`. */
+static int jit_class_ctor(JSRuntime *rt, const JSFunctionBytecode *b)
+{
+    const uint8_t *p = b->regvm_code, *end = p + b->regvm_len, *size = rt->jit->lay.opsize;
+    int n;
+
+    if (b->is_derived_class_constructor)
+        return 1;
+    for (n = 0; p != NULL && n < 40 && p < end; n++) {
+        if (*p == ROP_check_ctor || *p == ROP_init_ctor)
+            return 1;
+        if (size[*p] == 0)
+            break;
+        p += size[*p];
+    }
+    return 0;
+}
+
+#if QJS_JIT_DEBUG
+static void js_jit_perf_note(JSJit *J, const void *code, uint32_t len, const char *kind, JSFunctionBytecode *b, uint32_t pc);
+#endif
+
+static JSJitFn *jit_fn(JSRuntime *rt, JSFunctionBytecode *b)
+{
+    JSJitFn *jf = b->jit;
+
+    if (jf == NULL) {
+        jf = js_mallocz_rt(rt, sizeof(*jf));
+        if (jf == NULL)
+            return NULL;
+        jf->b = b;
+        jf->sup = 3;
+        jf->ctor = (uint8_t)jit_class_ctor(rt, b);
+        list_add_tail(&jf->link, &rt->jit->fns);
+        b->jit = jf;
+#if QJS_JIT_DEBUG
+        if (b->regvm_code != NULL)
+            js_jit_perf_note(rt->jit, b->regvm_code, (uint32_t)b->regvm_len, "bytecode", b, 0);
+#endif
+    }
+    return jf;
+}
+
+/* May this function have code of its own at all? */
+static int jit_eligible(const JSFunctionBytecode *b)
+{
+    return b->regvm_code != NULL && b->regvm_compiled && !b->is_lazy && b->aot_fn == NULL && b->realm != NULL &&
+           b->regvm_len <= JJ_OPT_MAX_LEN && b->arg_count <= JJ_MAX_CALL_ARGS;
+}
+
+/* The function was seen running: in a loop at `f`, or by a call. */
+#if QJS_JIT_DEBUG
+static void jit_log_name(JSJit *J, FILE *f, const JSFunctionBytecode *b);
+#endif
+
+static void jit_heat(JSContext *ctx, JSFunctionBytecode *b, JSRegRun *f)
+{
+    JSRuntime *rt = ctx->rt;
+    JSJitFn *jf;
+
+#if QJS_JIT_DEBUG
+    if (rt->jit->log != NULL && b->jit_opt == NULL) {
+        jf = b->jit;
+        fprintf(rt->jit->log, "slow %d %d %d ", b->is_lazy ? 5 : jf == NULL ? 0 : jf->state == JIT_READY && jf->code != NULL && jf->code->framed && jf->code->code != NULL ? 6 : (int)jf->state, f != NULL,
+                jf == NULL ? 0 : jf->no_entry | (jf->nfailed != 0) << 1);
+        jit_log_name(rt->jit, rt->jit->log, b);
+        fputc('\n', rt->jit->log);
+    }
+#endif
+
+    if (b->is_lazy)
+        return;                             /* its first program, which is run once: the lasting one is not made yet */
+    if (b->aot_fn != NULL || rt->jit->mode == JS_JIT_OFF)
+        return;                     /* compiled ahead of time, which beats starting over */
+    if (rt->jit->image != NULL) {
+        if (b->jit_no != 0 && b->jit_opt == NULL && im_try(ctx, b))
+            return;
+        if (im_only(rt->jit)) {
+            if (b->jit_opt == NULL && (jf = jit_fn(rt, b)) != NULL && ++jf->ticks == 2)
+                im_want(ctx, b);
+            return;
+        }
+    }
+    jf = jit_fn(rt, b);
+    if (jf == NULL || jf->state == JIT_REFUSED)
+        return;
+    jf->ticks++;
+    jf->in_loop = f != NULL;
+    if (jf->state == JIT_COLD) {
+        if (!jf->base_tried) {
+            jf->base_tried = 1;
+            js_jit_base_make(rt->jit, b);
+        }
+        if (rt->jit->mode < JS_JIT_FULL || !jit_eligible(b)) {
+            jf->state = JIT_REFUSED;
+            js_jit_set_tab(rt, b);
+            return;
+        }
+        if (jf->sup == 3)
+            jit_ask(rt, jf);
+        if (jf->sup == 0) {
+            jf->state = JIT_REFUSED;
+            js_jit_set_tab(rt, b);
+            return;
+        }
+        js_jit_prof_start(rt, b, 0);
+    }
+}
+
+/* Does the function run without an interpreter's frame when it is compiled from its start? */
+static int jit_unframed(const JSFunctionBytecode *b)
+{
+    if (b->func_kind != JS_FUNC_NORMAL)
+        return b->jit->bare && jit_gen_plain(b);
+    return (b->jit->sup == 1 || b->jit->bare) && !b->is_derived_class_constructor && (b->regvm_light || b->regvm_all_threaded);
+}
+
+static void js_jit_credit(JSContext *ctx, JSFunctionBytecode *b)
+{
+    jit_heat(ctx, b, NULL);
+    if (b->jit != NULL && b->jit->state == JIT_READY && !b->jit->no_entry)
+        js_jit_request(ctx, b, 0, !jit_unframed(b), NULL);
+}
+
+#ifdef REGVM_DELEGATE_CALL
+/* The body of such a generator is about to run: can js_jit_call run it? Counts the run, as a call does. -1: interrupted. */
+static int js_jit_gen_ready(JSContext *ctx, JSFunctionBytecode *b)
+{
+    if (unlikely(--ctx->interrupt_counter <= 0)) {
+        if (unlikely(__js_poll_interrupts(ctx)))
+            return -1;
+        if (b->jit_opt == NULL && b->aot_fn == NULL)
+            js_jit_credit(ctx, b);
+    }
+    return b->jit_opt != NULL && !js_jit_deep(ctx->rt);
+}
+#endif
+
+/* The frame is at the start of a loop in the function's code. Code to go on in, or NULL; f->jk is the table to go on with. */
+static JSJitCode *js_jit_tick(JSContext *ctx, JSRegRun *f, const uint8_t *ip)
+{
+    JSFunctionBytecode *b = f->b;
+    JSJitFn *jf;
+    JSJitCode *co;
+    uint32_t pc = (uint32_t)(ip - b->regvm_code), i;
+
+    jit_heat(ctx, b, f);
+    jf = b->jit;
+    if (jf == NULL)
+        return NULL;
+    if (JIT_IS_PROF(jf->state)) {
+        f->jk = regvm_prof_table;
+        return NULL;
+    }
+    f->jk = js_jit_plain_tab(b);
+    if (jf->state != JIT_READY)
+        return NULL;
+    co = jit_frame_code(f, pc);
+    if (co != NULL)
+        return co;
+    if (!jf->seeded && jf->sup != 4 && jf->fb != NULL && jf->nlate < JIT_LATE && !(jf->fb[(uint32_t)b->regvm_len + 2 + pc] & 8)) {
+        /* nothing is known about this loop: it was not reached while the function was watched */
+        jf->nlate++;
+        js_jit_prof_start(ctx->rt, b, 1);
+        if (JIT_IS_PROF(jf->state))
+            f->jk = regvm_prof_table;
+        return NULL;
+    }
+    for (i = 0; i < jf->nfailed; i++)
+        if (jf->failed[i] == pc)
+            return NULL;
+    if (f->ctl != NULL || b->regvm_ctl_count == 0 || f->sf == NULL)
+        js_jit_request(ctx, b, pc, 1, f);
+    return jit_frame_code(f, pc);           /* made at once when there is no thread */
+}
+
+static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_tick(REGVM_ARGS)
+{
+    JSJitCode *co = js_jit_tick(ctx, f, ip);
+
+    regvm_k = f->jk;
+    if (co != NULL) {
+        ip = js_jit_run_frame(ctx, f, co);
+        if (ip == NULL) {
+            ip = (uint8_t *)f->cap_ip;
+            T_FAIL();
+        }
+        if (ip != (uint8_t *)jit_return_code)
+            f->jk = regvm_k = jit_watch_tab(ctx->rt->jit, f->b);
+    }
+    __attribute__((musttail)) return REGVM_GO(ip, fr, f, ctx, regvm_k);
+}
+
+/* The interpreter goes on for compiled code. An instruction behind which the frame goes back is the start of a loop: the code for it, if there
+   is some, takes over there, and else it is asked for after a few turns. */
+static uint8_t *REGVM_CC regvm_t_watch(REGVM_ARGS)
+{
+    JSJit *J = ctx->rt->jit;
+    JSFunctionBytecode *b = f->b;
+    const uint8_t *last = J->watch_f == f ? J->watch_ip : NULL;
+    uint32_t pc = (uint32_t)(ip - b->regvm_code);
+
+    J->watch_f = f;
+    J->watch_ip = ip;
+    if (unlikely(ip < last) && pc != 0 && pc < (uint32_t)b->regvm_len && b->jit != NULL && b->jit->state == JIT_READY) {
+        JSJitCode *co = jit_frame_code(f, pc);
+
+        if (co != NULL) {
+            ip = js_jit_run_frame(ctx, f, co);
+            if (ip == NULL) {
+                f->jk = regvm_k = js_jit_plain_tab(b);
+                ip = (uint8_t *)f->cap_ip;
+                T_FAIL();
+            }
+            f->jk = regvm_k = ip != (uint8_t *)jit_return_code ? jit_watch_tab(J, b) : js_jit_plain_tab(b);
+            __attribute__((musttail)) return REGVM_GO(ip, fr, f, ctx, regvm_k);
+        }
+        if (++b->jit->nback >= JIT_BACKS) {
+            b->jit->nback = 0;
+            f->jk = js_jit_plain_tab(b);
+            (void)js_jit_tick(ctx, f, ip);
+            J = ctx->rt->jit;
+            if (f->jk == (const void *)regvm_threaded)
+                f->jk = regvm_watch_table;
+            regvm_k = f->jk;
+        }
+    }
+    if (--J->watch_left <= 0 && f->jk == (const void *)regvm_watch_table)
+        f->jk = regvm_k = js_jit_plain_tab(b);
+    __attribute__((musttail)) return regvm_threaded[*ip](REGVM_PASS);
+}
+
+/* A poll of the engine's, with the counter just reset. 1: only the compiler wanted it. */
+#if QJS_JIT_DEBUG
+void js_jit_where(JSRuntime *rt, JSRegRun *f);
+#endif
+
+static int js_jit_on_poll(JSContext *ctx)
+{
+    JSJit *J = ctx->rt->jit;
+    unsigned tick;
+
+    if (J->hurry) {
+        J->hurry = 0;
+        if (J->hurry_left > 1) {
+            ctx->interrupt_counter = J->hurry_left;
+            return 1;
+        }
+    }
+    /* never the same distance twice, or a loop of that length would only ever be seen at one place */
+    J->rnd = J->rnd * 1103515245u + 12345u;
+    tick = J->record != NULL || (J->speed != NULL && (J->jobs_out != 0 || !list_empty(&J->want))) ? JIT_SPEED_TICK : JIT_TICK;
+#if QJS_JIT_DEBUG
+    if (J->tick != 0)
+        tick = J->tick;
+    if (J->where != 0 && J->polls % J->where == 0) {
+        fprintf(stderr, "-- where\n");
+        js_jit_where(ctx->rt, ctx->rt->regvm_cur);
+    }
+#endif
+    ctx->interrupt_counter = tick - tick / 8 + (int)((J->rnd >> 16) % (tick / 4));
+    if (QJS_JIT_AHEAD ? J->ndead : J->ndone || J->ndead)
+        js_jit_job_poll(J);
+#ifdef QJS_GC_STRESS
+    return 0;
+#else
+    return ++J->polls % JIT_POLLS != 0;
+#endif
+}
+
+/* ---- which table a function's frames start with ---- */
+
+/* The table for going on in the interpreter, or in the code made from its handlers. */
+static const void *js_jit_plain_tab(const JSFunctionBytecode *b)
+{
+    return b->jit != NULL && b->jit->base != NULL ? (const void *)regvm_base_table : (const void *)regvm_threaded;
+}
+
+static void js_jit_set_tab(JSRuntime *rt, JSFunctionBytecode *b)
+{
+    const JSJitFn *jf = b->jit;
+    const JSJitCode *co;
+
+    (void)rt;
+    b->jit_tab = js_jit_plain_tab(b);
+    if (b->jit_no != 0)
+        im_look_for(rt->jit->image, b, (jf == NULL || !JIT_IS_PROF(jf->state)) && b->jit_opt == NULL);
+    if (jf == NULL)
+        return;
+    if (JIT_IS_PROF(jf->state)) {
+        b->jit_tab = regvm_prof_table;
+        return;
+    }
+    if (jf->state != JIT_READY)
+        return;
+    for (co = jf->code; co != NULL; co = co->next)
+        if (co->framed && !co->dead && co->code != NULL && (co->pc == 0 || b->func_kind != JS_FUNC_NORMAL))
+            b->jit_tab = regvm_opt_table;
+    if (b->func_kind != JS_FUNC_NORMAL && jf->sup == 2 && !(jf->bare && jit_gen_plain(b)) && jf->nfailed < JIT_MAX_FAILED)
+        b->jit_tab = regvm_opt_table;       /* its resumptions are counted there */
+}
+
+/* Every function gets its fields once its register code is there. */
+static void js_jit_fn_init(JSFunctionBytecode *b)
+{
+    if (b->jit_tab == NULL) {
+        b->jit_tab = regvm_threaded;
+        if (!QJS_JIT_AHEAD)
+            js_jit_speed_fn(b);
+        if (b->realm != NULL && b->realm->rt->jit != NULL && (b->realm->rt->jit->save != NULL || b->realm->rt->jit->image != NULL))
+            js_jit_image_fn(b->realm->rt->jit, b);
+    }
+}
+
+/* ---- throwing code away ---- */
+
+static int jit_live(JSRuntime *rt, const JSJitCode *co)
+{
+    const JSJitAct *a, *inner = NULL;
+
+    if (co->pins)
+        return 1;
+    for (a = rt->jit_act; a != NULL; inner = a, a = a->prev) {
+        void **fp;
+
+        for (fp = jit_act_top(a, inner); jit_frame_ok(fp); fp = (void **)fp[0])
+            if (fp[-1] == co)
+                return 1;
+    }
+    return 0;
+}
+
+static void jit_undepend(JSRuntime *rt, const JSJitCode *co)
+{
+    JSAotFacts *F = rt->aot_facts;
+    int i, j, k;
+
+    if (F == NULL)
+        return;
+    for (i = 0; i < F->n; i++) {
+        JSAotFact *g = F->g[i];
+
+        for (j = k = 0; j < g->ndep; j++)
+            if (!(g->dep[j].wide == 2 && g->dep[j].word == co))
+                g->dep[k++] = g->dep[j];
+        if (k == 0 && g->ndep != 0 && g->by_jit) {
+            g->state = QJS_AOT_FACT_BROKEN;     /* nobody asks any more; the next sweep releases the object */
+            F->sweep_pending = 1;
+        }
+        g->ndep = k;
+    }
+}
+
+/* Free the code's memory and what it kept. The function's list still names it unless the caller took it out. */
+static void jit_code_free(JSRuntime *rt, JSJitCode *co)
+{
+    JSJitFn *jf = co->b != NULL ? co->b->jit : NULL;
+    int i;
+
+    for (i = 0; jf != NULL && i < (int)countof(jf->gen); i++)
+        if (jf->gen[i] == co)
+            jf->gen[i] = NULL;
+    jit_undepend(rt, co);
+    if (co->dead && co->code != NULL)
+        rt->jit->ndead--;
+    list_del(&co->link);
+    if (co->mapped)
+        co->table[JJ_LINK_SELF] = 0;        /* the place is free */
+    else if (co->code != NULL)
+        js_jit_mem_free(rt->jit->mem, co->code, co->len);
+    jit_refs_free(rt, &co->refs);
+    js_free_rt(rt, co->fns);
+    js_free_rt(rt, co->block);
+    js_free_rt(rt, co);
+}
+
+/* Free the dead code nothing returns into any more. */
+static void jit_sweep(JSRuntime *rt)
+{
+    struct list_head *el, *el1;
+
+    list_for_each_safe(el, el1, &rt->jit->dead) {
+        JSJitCode *co = list_entry(el, JSJitCode, link), **p;
+
+        /* objects of the nursery may still have shapes that only this code holds */
+        if (co->job != NULL || co->died == rt->jit->ncollect || jit_live(rt, co))
+            continue;
+        for (p = &co->b->jit->code; *p != NULL && *p != co; p = &(*p)->next)
+            ;
+        if (*p == co)
+            *p = co->next;
+        jit_code_free(rt, co);
+    }
+}
+
+/*
+ * The code is wrong from now on: nothing enters it, and a frame inside it leaves at its next instruction, because a jump to an exit is
+ * written over the place after each of its calls. This runs in the middle of a store, so it frees nothing and allocates nothing.
+ */
+static void jit_kill(JSRuntime *rt, JSJitCode *co)
+{
+    JSJit *J = rt->jit;
+    JSFunctionBytecode *b = co->b;
+    uint32_t i;
+
+    if (co->dead)
+        return;
+#if QJS_JIT_DEBUG
+    if (J->log != NULL)
+        fprintf(J->log, "kill %u %s\n", co->log_no, J->log_why != NULL ? J->log_why : "exits");
+#endif
+    co->dead = 1;
+    list_del(&co->link);
+    list_add_tail(&co->link, &J->dead);
+    co->died = J->ncollect;
+    if (co->job != NULL)
+        js_jit_cancel(co->job);
+    if (co->code == NULL)
+        return;
+    J->ndead++;
+    J->st_inval++;
+    if (b->jit_opt == co) {
+        b->jit_opt = NULL;
+        b->jit_nat = b->jit->ctor ? J->ctor_stub : J->call_stub;
+        b->jit_any = NULL;
+        b->regvm_light_fast = b->regvm_light && (b->regvm_pic != NULL || b->regvm_pic_count == 0);
+    }
+    if (co->mapped) {
+        co->table[JJ_LINK_DEAD] = ~(uint64_t)0;
+    } else if (co->npatches != 0 || co->table != NULL) {
+        if (js_jit_mem_begin(J->mem, co->code, co->len) != 0)
+            abort();                /* code that must not run could not be stopped */
+        if (co->table != NULL)
+            co->table[JJ_LINK_DEAD] = ~(uint64_t)0;
+        for (i = 0; i < co->npatches; i++) {
+            uint8_t *at = co->code + co->patches[i].at;
+
+#if defined(__x86_64__)
+            *at++ = 0xe9;
+#endif
+            js_jit_link_jump(J->mem, at, co->code + co->patches[i].stub);
+        }
+        js_jit_mem_end(J->mem);
+    }
+}
+
+#if QJS_JIT_DEBUG
+static void js_jit_why(JSRuntime *rt, const char *why) { rt->jit->log_why = why; }
+#endif
+
+/* A value of `p` that code relied on changed. */
+static void js_jit_flipped(JSRuntime *rt, JSObject *p, JSAtom atom)
+{
+    uint8_t *n = &rt->jit->flips[JIT_FLIP(p, atom)];
+
+    if (*n < JIT_FLIPS_MAX)
+        ++*n;
+}
+
+/* Something the code relied on changed. */
+static void js_jit_invalidate(JSRuntime *rt, void *code)
+{
+    JSJitCode *co = code;
+    JSJitFn *jf = co->b->jit;
+
+    if (co->dead)
+        return;
+    jit_kill(rt, co);
+    if (co->code == NULL)
+        return;                     /* found out when its compile ends */
+    if (++jf->nbreak >= JIT_MAX_BREAK)
+        jf->state = JIT_REFUSED;
+    else if (jf->state == JIT_READY)
+        js_jit_prof_start(rt, co->b, 1);
+    js_jit_set_tab(rt, co->b);
+}
+
+static void js_jit_invalidate_kind(JSRuntime *rt, int uses)
+{
+    struct list_head *el, *el1;
+
+    rt->jit->log_why = uses == JIT_USES_ALL ? "all" : uses == JIT_USES_GLOBALS ? "globals" : "prototypes";
+    list_for_each_safe(el, el1, &rt->jit->codes) {
+        JSJitCode *co = list_entry(el, JSJitCode, link);
+
+        if (uses == JIT_USES_ALL || (co->uses & uses))
+            js_jit_invalidate(rt, co);
+    }
+    rt->jit->log_why = NULL;
+}
+
+/* See js_gv_obj_changes. p: NULL for all global objects. */
+static void js_jit_global_changed(JSRuntime *rt, JSObject *p, JSAtom atom)
+{
+    struct list_head *el, *el1;
+
+    if (rt->jit == NULL)
+        return;
+    if (p != NULL) {
+        int global = 0;
+
+        list_for_each(el, &rt->context_list) {
+            const JSContext *c = list_entry(el, JSContext, link);
+
+            global |= (JS_VALUE_GET_TAG(c->global_obj) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(c->global_obj) == p) ||
+                      (JS_VALUE_GET_TAG(c->global_var_obj) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(c->global_var_obj) == p);
+        }
+        if (!global)
+            return;
+    }
+    if (atom == JS_ATOM_NULL) {
+        rt->jit->gv_gen++;
+        js_jit_invalidate_kind(rt, JIT_USES_GLOBALS);
+        return;
+    }
+    rt->jit->log_why = "a global of that name";
+    list_for_each_safe(el, el1, &rt->jit->codes) {
+        JSJitCode *co = list_entry(el, JSJitCode, link);
+        uint32_t i;
+
+        for (i = 0; i < co->refs.nga && co->refs.ga[i] != atom; i++)
+            ;
+        if (i < co->refs.nga)
+            js_jit_invalidate(rt, co);
+    }
+    rt->jit->log_why = NULL;
+}
+
+/* The global `atom`, whose value is in compiled code, is about to be written. It happens once for a global: from then on it is a variable. */
+static void js_jit_const_lost(JSRuntime *rt, JSAtom atom)
+{
+    struct list_head *el, *el1;
+
+    if (rt->jit == NULL)
+        return;
+    rt->jit->gvar[atom % JIT_GSEEN] = 1;
+    rt->jit->log_why = "a constant global";
+    list_for_each_safe(el, el1, &rt->jit->codes) {
+        JSJitCode *co = list_entry(el, JSJitCode, link);
+        uint32_t i;
+
+        for (i = 0; i < co->refs.ngk && co->refs.gk[i] != atom; i++)
+            ;
+        if (i < co->refs.ngk) {
+            int n = co->b->jit->nbreak;
+
+            co->b->jit->nbreak = 0;         /* no sign that its code does not last */
+            js_jit_invalidate(rt, co);
+            co->b->jit->nbreak = n;
+        }
+    }
+    rt->jit->log_why = NULL;
+}
+
+/* What an exit teaches, and whether the code is worth keeping. */
+#if QJS_JIT_DEBUG
+/* The kind of a value, for the log: what a failed check met. */
+static void jit_log_val(FILE *f, JSValue v)
+{
+    int tag = JS_VALUE_GET_TAG(v);
+
+    if (tag == JS_TAG_OBJECT) {
+        JSObject *p = JS_VALUE_GET_OBJ(v);
+
+        if (p->class_id == JS_CLASS_ARRAY)
+        {
+            uint32_t n = p->fast_array ? p->u.array.count : 0, i;
+
+            fprintf(f, "array(%" PRIx64 "):%s%s:%u:", *(uint64_t *)((char *)p + 16), p->fast_array ? "fast" : "slow", p->holey ? "+holes" : "", n);
+            for (i = 0; i < n && i < 4 && JS_ARR_GENERIC(p); i++)
+                fprintf(f, "%s%d", i ? "," : "", JS_VALUE_GET_TAG(JS_ARR_VALS_RD(p)[i]));
+        }
+        else
+            fprintf(f, "object:%d:%p:%d%s:%u", p->class_id, (void *)p->shape, p->shape->prop_count, p->shape->is_hashed ? "" : "own", p->shape->layout_id);
+    } else if (tag == JS_TAG_INT) {
+        fprintf(f, "%d", JS_VALUE_GET_INT(v));
+    } else if (JS_TAG_IS_FLOAT64(tag)) {
+        fprintf(f, "%.17g", JS_VALUE_GET_FLOAT64(v));
+    } else if (tag == JS_TAG_BOOL) {
+        fprintf(f, JS_VALUE_GET_BOOL(v) ? "true" : "false");
+    } else {
+        fprintf(f, tag == JS_TAG_UNDEFINED ? "undefined" : tag == JS_TAG_NULL ? "null" : tag == JS_TAG_UNINITIALIZED ? "unset" :
+                   tag == JS_TAG_STRING ? "string" : tag == JS_TAG_STRING_ROPE ? "rope" : tag == JS_TAG_SYMBOL ? "symbol" : "tag%d", tag);
+    }
+}
+#endif
+
+/* A bit operation, which has a form for undefined, null and booleans? */
+static int jit_is_bits(const uint8_t *ip)
+{
+    switch (regvm_rop_canonical(*ip)) {
+    case ROP_bitand: case ROP_bitor: case ROP_bitxor: case ROP_shl: case ROP_sar: case ROP_not: case ROP_binary: case ROP_binary_imm:
+    case ROP_binary_cpool: case ROP_binary_loc_reg: case ROP_binary_reg_loc: case ROP_binary_loc_loc:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Code of this function failed at `pc` for this reason, and there are no values to look at: do without the assumption. */
+static void jit_learn(JSJitFn *jf, uint32_t pc, uint32_t reason)
+{
+    JSFunctionBytecode *b = jf->b;
+    uint8_t *fb = &jf->fb[pc], *loop = &jf->fb[(uint32_t)b->regvm_len + 2 + pc];
+    JIns ins;
+
+    switch (reason) {
+    case JX_HOIST: *fb |= JF_HOIST; break;
+    case JX_HOIST2: *loop |= 4; break;
+    case JX_LOOP: *loop |= 1; break;
+    case JX_LOOP2: *loop |= 2; break;
+    case JX_WIDE: *loop |= 8; break;
+    case JX_SHAPE: case JX_TARGET: *fb |= JF_SHAPE; break;
+    case JX_BOUNDS: *fb |= JF_BOUNDS; break;
+    case JX_OVERFLOW: *fb |= JF_OVERFLOW; break;
+    case JX_TYPE:
+        *fb |= strchr(regvm_rop_fmt[b->regvm_code[pc]], 'a') != NULL ? JF_TYPE : !(*fb & (JF_FLOAT | JF_NONNUM)) ? JF_FLOAT :
+               !(*fb & JF_NONNUM) && jit_is_bits(b->regvm_code + pc) ? JF_NONNUM : JF_TYPE;
+        break;
+    case JX_COLD:
+        *fb |= JF_RAN;
+        if (jj_decode(&b->realm->rt->jit->lay, b->regvm_code, (uint32_t)b->regvm_len, pc, &ins) >= 0 && jj_cond_branch(&ins))
+            jf->fb[pc + 1] = 1;
+        break;
+    }
+}
+
+static void jit_note_exit(JSContext *ctx, JitState *x, JSJitExit *e)
+{
+    static const uint8_t bit[JX_NREASONS] = { [JX_TYPE] = JF_TYPE, [JX_SHAPE] = JF_SHAPE, [JX_BOUNDS] = JF_BOUNDS,
+                                              [JX_OVERFLOW] = JF_OVERFLOW, [JX_TARGET] = JF_SHAPE, [JX_HOIST] = JF_HOIST };
+    JSRuntime *rt = ctx->rt;
+    JSJitCode *co = x->co;
+    JSFunctionBytecode *b = co->fns[e->blame >> 16];    /* NULL: saved code knows of a function this run has not made yet */
+    JSJitFn *jf = b != NULL ? b->jit : NULL, *own = co->b->jit;
+    uint32_t pc = e->blame & 0xffff, w = 1;
+
+#if QJS_JIT_DEBUG
+    if (rt->jit->log != NULL)
+        fprintf(rt->jit->log, "exit %u %u %u %u %u\n", co->log_no, (uint32_t)(e - co->exits), e->reason, e->blame >> 16, pc);
+#endif
+    if (e->reason >= JX_NREASONS || e->reason == JX_POLL || e->reason == JX_LEAVE || e->reason == JX_INVALID || co->dead)
+        return;
+    if (rt->jit->image != NULL && !co->late && b != NULL)
+        im_lesson(rt->jit->image, b, pc, e->reason);
+    if (!QJS_JIT_AHEAD && b != NULL && !b->is_lazy && b->regvm_code != NULL && pc < (uint32_t)b->regvm_len && e->reason != JX_SELF) {
+        /* a function that has only run as a part of others was never watched: what goes wrong in it is learned all the same, or the next code
+           would fail at the same place */
+        jf = jit_fn(rt, b);
+        if (jf != NULL && jf->fb == NULL)
+            (void)jit_fb_make(rt, b);
+    }
+    if (e->reason == JX_SELF) {
+        if (b != NULL) {
+            b->jit_clos = 2;                /* counted, unless its first function object was made by code that does not count */
+            b->jit_self = NULL;
+        }
+        jit_kill(rt, co);
+        if (own->state == JIT_READY)
+            js_jit_prof_start(rt, co->b, 1);
+        js_jit_set_tab(rt, co->b);
+        return;
+    }
+    /* what broke the code here often goes on to break it further down: the frames made of it are watched for a while, so that the next code
+       knows about all those places at once */
+    rt->jit->teach_left = e->count < JIT_TEACHERS && e->reason < JX_HOIST ? JIT_TEACH : 0;
+    if (jf != NULL && jf->sup == 4) {
+        /* many functions share it, so what was learned is remembered for this one */
+        own->selfbits |= e->reason == JX_HOIST ? 1 : e->reason == JX_HOIST2 ? 2 : e->reason == JX_LOOP || e->reason == JX_LOOP2 ? 4 :
+                         ++own->nselfs == JIT_SELF_EXITS ? 8 : 0;
+        if (own->nselfs == JIT_SELF_EXITS)
+            own->nselfs--;
+    } else if (!QJS_JIT_AHEAD && jf != NULL && jf->fb != NULL && pc < (uint32_t)b->regvm_len) {
+        const JSJitSnap *s = &co->snaps[x->lv[0]];
+        int news = 0;
+
+        if (e->reason == JX_COLD)
+            w = 4;
+        if (e->reason != JX_HOIST && e->reason != JX_HOIST2 && e->reason != JX_LOOP && e->reason != JX_LOOP2 && co->fns[s->fn] == b && s->pc == pc && x->n > 0) {
+            /* the values that broke it are here: record them the way the profiler does, on a frame made up for it */
+            JSRegRun t;
+            uint32_t nr = regvm_frame_regs(b), na = s->argc > b->arg_count ? s->argc : b->arg_count, i;
+            JSValue *r = alloca((nr + b->var_count + na + 1) * sizeof(JSValue));
+            JIns ins;
+
+            for (i = 0; i < nr + b->var_count + na; i++)
+                r[i] = JS_UNDEFINED;
+            memset(&t, 0, sizeof(t));
+            t.b = b;
+            t.fr = r;
+            t.var_buf = r + nr;
+            t.arg_buf = r + nr + b->var_count;
+            t.this_obj = ST_VAL(x, s->thisv);
+            if (JS_VALUE_GET_TAG(ST_VAL(x, s->callee)) == JS_TAG_OBJECT)
+                t.func = JS_VALUE_GET_OBJ(ST_VAL(x, s->callee));
+            t.argc = s->argc;
+            if (x->n == 1 && co->framed) {
+                /* captured variables are only in the real one */
+                for (i = 0; i < b->var_count; i++)
+                    t.var_buf[i] = rt->jit_act->f->var_buf != NULL && i < jit_frame_vars(b) ? rt->jit_act->f->var_buf[i] : JS_UNDEFINED;
+            }
+            if (x->n == 1)
+                for (i = 0; i < b->arg_count; i++)
+                    t.arg_buf[i] = JIT_ARGS(x->fp)[i];
+            for (i = 0; i < s->n; i++) {
+                const uint32_t *q = &co->words[s->first + 2 * i];
+                JSValue v = ST_VAL(x, q[1]);
+                uint32_t d = JD_IDX(q[0]);
+
+                if (JD_KIND(q[0]) == JD_MORE) {
+                    /* a captured variable: what is in its cell */
+                    d = JD_IDX2(q[0]);
+                    if (JD_KIND2(q[0]) == JD_CELLV && d < b->var_count)
+                        t.var_buf[d] = *((JSVarRef *)JS_VALUE_GET_PTR(v))->pvalue;
+                    else if (JD_KIND2(q[0]) == JD_CELLA && d < na)
+                        t.arg_buf[d] = *((JSVarRef *)JS_VALUE_GET_PTR(v))->pvalue;
+                    continue;
+                }
+                switch (JD_KIND(q[0])) {
+                case JD_REG: if (d < nr) r[d] = v; break;
+                case JD_VAR: if (d < b->var_count) t.var_buf[d] = v; break;
+                default: if (d < na) t.arg_buf[d] = v; break;
+                }
+            }
+#if QJS_JIT_DEBUG
+            if (rt->jit->log != NULL && e->count < 2) {
+                fprintf(rt->jit->log, "met %u %u", co->log_no, (uint32_t)(e - co->exits));
+                for (i = 0; i < nr; i++)
+                    if (!JS_IsUndefined(r[i])) {
+                        fprintf(rt->jit->log, " r%u=", i);
+                        jit_log_val(rt->jit->log, r[i]);
+                    }
+                for (i = 0; i < b->arg_count && i < 6; i++) {
+                    fprintf(rt->jit->log, " a%u=", i);
+                    jit_log_val(rt->jit->log, t.arg_buf[i]);
+                }
+                fprintf(rt->jit->log, "\n");
+            }
+#endif
+            news = js_jit_prof_op(ctx, &t, r, b->regvm_code + pc, &ins);
+            if (e->reason == JX_COLD && jj_cond_branch(&ins)) {
+                jf->fb[pc] |= JF_RAN;
+                jf->fb[pc + 1] = 1;
+                news = 1;
+            }
+        }
+        if (e->reason == JX_HOIST) {
+            jf->fb[pc] |= JF_HOIST;
+        } else if (e->reason == JX_HOIST2) {
+            jf->fb[(uint32_t)b->regvm_len + 2 + pc] |= 4;
+        } else if (e->reason == JX_LOOP || e->reason == JX_LOOP2) {
+            jf->fb[(uint32_t)b->regvm_len + 2 + pc] |= e->reason == JX_LOOP ? 1 : 2;
+        } else if (e->reason == JX_WIDE) {
+            jf->fb[(uint32_t)b->regvm_len + 2 + pc] |= 8;
+        } else if (!news && bit[e->reason]) {
+            /* nothing new in the feedback, and code made from it failed here before: do without the assumption */
+            if ((own->ninval >= JIT_FORCE || ((jf->fb2[pc] & bit[e->reason]) && co->born >= jf->taught)) &&     /* and it knew. One step for all exits here: the next code */
+                (e->reason != JX_TYPE || e->count == 0))                        /* may already do */
+                /* of an int that was none, a double is the likely reason */
+                jf->fb[pc] |= e->reason != JX_TYPE || strchr(regvm_rop_fmt[b->regvm_code[pc]], 'a') != NULL ? bit[e->reason] : !(jf->fb[pc] & (JF_FLOAT | JF_NONNUM)) ? JF_FLOAT :
+                              !(jf->fb[pc] & JF_NONNUM) && jit_is_bits(b->regvm_code + pc) ? JF_NONNUM : JF_TYPE;
+        }
+    }
+    e->count = (uint16_t)(e->count + w);
+    co->nexit += w;
+    /* an exit costs about what compiling a few bytes does: the larger the code, the more of them a new one has to save */
+    w = co->ninstr / JIT_EXIT_BYTES;
+    if (im_only(rt->jit) && !co->late)
+        w += JIT_ONLY_EXITS;                /* there will be no other */
+    if (e->count < JIT_SITE_EXITS + w && co->nexit < JIT_CODE_EXITS + 2 * w)
+        return;
+    /* what its other exits say is learned too, else a function with many such places loses its code once for each of them */
+    for (uint32_t k = 0; k < co->nexits; k++) {
+        const JSJitExit *q = &co->exits[k];
+        JSFunctionBytecode *qb = co->fns[q->blame >> 16];
+        JSJitFn *qf = qb != NULL ? qb->jit : NULL;
+        uint32_t at = q->blame & 0xffff;
+
+        if ((q != e && q->count < 2) || q->reason >= JX_NREASONS || qf == NULL || qf->fb2 == NULL || at >= (uint32_t)qb->regvm_len)
+            continue;
+        if (q->reason == JX_SHAPE && own->ninval >= JIT_LEARN_SHAPES)
+            /* this function meets new shapes again and again: from now on those known are compiled and the engine is asked about others */
+            qf->fb[at] |= JF_SHAPE;
+        if (bit[q->reason] & ~qf->fb2[at])
+            qf->taught = ++rt->jit->ntaught;
+        else if (q->reason == JX_SHAPE)
+            /* the second time its shapes were not all: a place many of them reach, where asking the engine is cheaper than learning each */
+            qf->fb[at] |= JF_SHAPE;
+        qf->fb2[at] |= bit[q->reason];
+    }
+    jit_kill(rt, co);
+    if (!co->late)                          /* else it is put in place again, with what exists by now */
+        im_give_up(rt->jit, co->b);
+    /* a place never seen before says nothing against the rest of what is known: only several of them count */
+    if (e->reason == JX_COLD && ++own->ncold % JIT_COLDS != 0) {
+        if (own->state == JIT_READY)
+            js_jit_prof_start(rt, co->b, 1);
+    } else if (++own->ninval >= JIT_MAX_INVAL)
+        own->state = JIT_REFUSED;
+    else if (own->state == JIT_READY)
+        js_jit_prof_start(rt, co->b, 1);
+    js_jit_set_tab(rt, co->b);
+}
+
+/* ---- with the function's bytecode ---- */
+
+static void js_jit_free_fn(JSRuntime *rt, JSFunctionBytecode *b)
+{
+    JSJitFn *jf = b->jit;
+    JSJitCode *co, *next;
+    uint32_t i;
+    int k;
+
+    if (rt->jit->record != NULL)
+        js_jit_speed_keep(rt, jf);
+    b->jit = NULL;
+    b->jit_opt = NULL;
+    if (jf->waits)
+        list_del(&jf->wlink);
+    if (++rt->jit->step_gen == 0)
+        rt->jit->step_gen = 1;
+    for (co = jf->code; co != NULL; co = next) {
+        next = co->next;
+        if (co->job != NULL)
+            js_jit_drop_job(rt->jit, co->job);
+        jit_code_free(rt, co);
+    }
+    for (i = 0; i < jf->ncalls; i++)
+        for (k = 0; k < JC_WAYS; k++) {
+            JSJitTarget *t = &jf->calls[i].t[k];
+
+            if (t->bc) JS_FreeValueRT(rt, JIT_BCVAL(t->bc));
+            if (t->extra) JS_FreeValueRT(rt, JIT_BCVAL(t->extra));
+            if (t->fobj) JS_FreeValueRT(rt, JIT_OBJVAL(t->fobj));
+        }
+    for (i = 0; i < jf->ngets; i++) {
+        if (jf->gets[i].shape) js_free_shape(rt, jf->gets[i].shape);
+        if (jf->gets[i].holder) JS_FreeValueRT(rt, JIT_OBJVAL(jf->gets[i].holder));
+        if (jf->gets[i].getter) JS_FreeValueRT(rt, JIT_OBJVAL(jf->gets[i].getter));
+    }
+    for (i = 0; i < jf->naccs; i++) {
+        JS_FreeValueRT(rt, jf->accs[i].key);
+        for (k = 0; k < jf->accs[i].n; k++) {
+            js_free_shape(rt, jf->accs[i].w[k].sh);
+            if (jf->accs[i].w[k].to) js_free_shape(rt, jf->accs[i].w[k].to);
+        }
+    }
+    if (jf->base)
+        js_jit_base_free(rt->jit, jf->base);
+    if (rt->jit->br_fn == jf)
+        rt->jit->br_f = NULL;
+    list_del(&jf->link);
+    js_free_rt(rt, jf->calls);
+    js_free_rt(rt, jf->gets);
+    js_free_rt(rt, jf->accs);
+    js_free_rt(rt, jf->fb);
+    js_free_rt(rt, jf->fb2);
+    free(jf->cnt);
+    for (k = 0; k < jf->nloop; k++)
+        js_free_rt(rt, jf->ltypes[k]);
+    js_free_rt(rt, jf);
+}
+
+static void js_jit_mark_fn(JSRuntime *rt, JSFunctionBytecode *b, JS_MarkFunc *mark_func)
+{
+    const JSJitFn *jf = b->jit;
+    const JSJitCode *co;
+    uint32_t i;
+    int k;
+
+    for (co = jf->code; co != NULL; co = co->next)
+        jit_refs_mark(rt, &co->refs, mark_func);
+    for (i = 0; i < jf->ncalls; i++)
+        for (k = 0; k < JC_WAYS; k++) {
+            const JSJitTarget *t = &jf->calls[i].t[k];
+
+            if (t->bc) mark_func(rt, &t->bc->header);
+            if (t->extra) mark_func(rt, &t->extra->header);
+            if (t->fobj) mark_func(rt, &t->fobj->header);
+        }
+    for (i = 0; i < jf->ngets; i++) {
+        if (jf->gets[i].shape) mark_func(rt, &jf->gets[i].shape->header);
+        if (jf->gets[i].holder) mark_func(rt, &jf->gets[i].holder->header);
+        if (jf->gets[i].getter) mark_func(rt, &jf->gets[i].getter->header);
+    }
+    for (i = 0; i < jf->naccs; i++) {
+        JS_MarkValue(rt, jf->accs[i].key, mark_func);
+        for (k = 0; k < jf->accs[i].n; k++) {
+            mark_func(rt, &jf->accs[i].w[k].sh->header);
+            if (jf->accs[i].w[k].to) mark_func(rt, &jf->accs[i].w[k].to->header);
+        }
+    }
+}
+
+#include "quickjs-jit-help.inc"
+#include "quickjs-jit-prof.inc"
+#include "quickjs-jit-snap.inc"
+#include "quickjs-jit-base.inc"
+#include "quickjs-jit-speed.inc"
+#include "quickjs-jit-image.inc"
+#include "quickjs-jit-api.inc"
