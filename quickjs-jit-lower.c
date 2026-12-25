@@ -4812,7 +4812,6 @@ int jj_lower(JGraph *g, JAlloc *al, JJOutput *out)
     l->lay = g->lay;
     A->a = g->a;
     A->sse41 = g->lay->has_sse41;
-    A->lines = g->lay->slow_jumps && !A->link;
     A->link = g->in->link;
     A->far = A->link && !g->cabi;
     if (g->cabi)
@@ -4863,6 +4862,7 @@ int jj_lower(JGraph *g, JAlloc *al, JJOutput *out)
         if (!l->bare)
             ja_prologue(A, l->frame);
         wasm_entry(l);
+    A->lines = g->lay->slow_jumps && !A->link;
         goto body;
     }
 #endif
