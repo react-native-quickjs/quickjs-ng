@@ -64134,6 +64134,8 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
             js_parse_error(s, "too complicated destructuring expression");
             return -1;
         }
+        if (js_check_code(s->ctx, &s->cur_func->byte_code))
+            return -1;
         /* remove test and decrement label ref count */
         memset(s->cur_func->byte_code.buf + start_addr, OP_nop,
                assign_addr - start_addr);
@@ -66286,7 +66288,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
         int chunk_size = pos_expr - pos_next;
         int offset = bc->size - pos_next;
         int i;
-        if (dbuf_claim(bc, chunk_size))
+        if (js_check_code(s->ctx, bc) || dbuf_claim(bc, chunk_size))
             return -1;
         dbuf_put(bc, bc->buf + pos_next, chunk_size);
         memset(bc->buf + pos_next, OP_nop, chunk_size);
@@ -66814,7 +66816,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 int chunk_size = pos_body - pos_cont;
                 int offset = bc->size - pos_cont;
                 int i;
-                if (dbuf_claim(bc, chunk_size))
+                if (js_check_code(ctx, bc) || dbuf_claim(bc, chunk_size))
                     return -1;
                 dbuf_put(bc, bc->buf + pos_cont, chunk_size);
                 memset(bc->buf + pos_cont, OP_nop, chunk_size);
