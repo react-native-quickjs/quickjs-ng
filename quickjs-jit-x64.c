@@ -291,6 +291,8 @@ int ja_fixup(JAsm *A)
             A->rel.v[i].pos = ja_moved(A, A->rel.v[i].pos);
         for (i = 0; i < A->lrel.n; i++)
             A->lrel.v[i].pos = ja_moved(A, A->lrel.v[i].pos);
+        for (i = 0; i < A->shared.n; i++)
+            A->shared.v[i].pos = ja_moved(A, A->shared.v[i].pos);
     }
     for (i = 0; i < A->fix.n; i++) {
         uint32_t t = A->pos.v[f[i].label], at = f[i].at;
@@ -1232,6 +1234,20 @@ void ja_call_helper(JAsm *A, int helper)
 }
 
 void ja_call_mem(JAsm *A, int base, int32_t off) { rm(A, 0, 0xff, 2, base, off); }
+void ja_jmp_mem(JAsm *A, int base, int32_t off) { rm(A, 0, 0xff, 4, base, off); }
+void ja_ret_link(JAsm *A) { b1(A, 0xc3); }
+
+void ja_call_shared(JAsm *A, uint32_t key)
+{
+    JReloc r;
+
+    b1(A, 0xe8);
+    r.pos = A->len;
+    r.helper = key;
+    if (!jj_push(A->a, &A->shared, r))
+        A->failed = 1;
+    b4(A, 0);
+}
 
 void ja_jmp_reg(JAsm *A, int r)
 {
@@ -1267,6 +1283,9 @@ void ja_epilogue(JAsm *A)
 
 void ja_exit_jump(JAsm *A, uint32_t common, int end)
 {
+    b1(A, 0x50);                                /* push rax */
+    if (!end)
+        return;
     b1(A, 0xe8);                                /* call */
     jump_to(A, common);
 }
@@ -1283,9 +1302,6 @@ void ja_tail_helper(JAsm *A, int helper)
         b1(A, 0x25);
         r.pos = A->len;
         if (!jj_push(A->a, &A->lrel, r))
-    b1(A, 0x50);                                /* push rax */
-    if (!end)
-        return;
             A->failed = 1;
     } else {
         b1(A, 0xe9);

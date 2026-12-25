@@ -324,6 +324,7 @@ typedef struct JJLayout {
     const uint64_t *p_typeof_tag;               /* where compiled code finds that */
     int32_t off_func_props;                     /* where the properties of a function object are that has them inside */
     int32_t off_fn_bc, off_fn_varrefs, off_varref_pvalue, off_varref_value;
+    int32_t off_ctx_keep;           /* the engine's side of the shared routines, by JSK_* */
     int32_t off_ctx_counted, off_ctx_ptr, off_ctx_counter, off_ctx_tick, off_ctx_jitfp, off_ctx_exc, off_ctx_undef, off_ctx_false, off_ctx_osr;    /* the last: the interpreter frame code is entered with */
     /* a C function, and the frame the engine wants to find while it runs */
     int32_t off_cfn, off_cfn_magic, off_rt_classes, class_size, off_class_call, off_rt_frame, off_rt_cur, off_rt_forin_shape, off_rt_forin_key, off_rt_forin_idx,
@@ -411,6 +412,7 @@ typedef struct JJInput {
     uint8_t count;                  /* 1: the code counts how often its blocks run; 2: that is known */
     double hot;                     /* with 2: how often a call has to run, for each byte of the function, to be worth its code */
     double small;                   /* with 2: what runs less often is made small */
+    double few;                     /* and in what runs less often than this, long sequences are calls of routines that all code of the file shares */
     double seen, within;            /* how many of the instructions that ran are of this code; what an earlier compile of it found, or 0 */
     int inline_floor;               /* how far small functions, which are inlined without one, may go below it */
     volatile uint32_t cancelled;
@@ -690,7 +692,7 @@ typedef struct JBlock {
     uint16_t loop;                  /* innermost loop + 1, or 0 */
     uint16_t depth;
     uint8_t cold, sealed;
-    uint8_t small;                  /* seldom run by the recorded counts: what takes little room is better here than what is fast */
+    uint8_t small;                  /* by the recorded counts, 2: so seldom run that what takes little room is better than what is fast; 1: long sequences are shared ones */
     uint32_t ver[E_NCLASS];         /* memory versions at its end */
 } JBlock;
 
@@ -950,6 +952,7 @@ typedef struct JJOutput {
     uint8_t uses_put_epoch, uses_iter;
     JLink *links;       uint32_t nlinks;
     JReloc *lrelocs;    uint32_t nlrelocs;      /* loads from that table: position, entry */
+    JReloc *shared;     uint32_t nshared;       /* calls of shared routines: position, key */
     uint64_t *table;                /* filled in, for code that has one: behind the code, or */
     const uint8_t *mapped;          /* where the table of code belongs that is in a mapped file, and this is where that code is */
 } JJOutput;
@@ -1002,6 +1005,12 @@ enum {
 #define JK_AUX(n)           ((uint32_t)(n) << 12)
 #define JK_AUX_MAX          0x7ffff
 #define JK_FP               (1u << 31)
+/* The routines a file has once for all its code. The key: which one, the registers of its operands by their numbers for JK_ARG, a number of two
+   bits that depends on the kind (for a comparison whether it is for "not equal", for an append how), and whether floating-point registers are in
+   use. Of a call: the helper, and whether it gets its arguments as an array. */
+enum { JSK_STORE_SLOT, JSK_STORE_ELEM, JSK_GROW, JSK_TRUTHY, JSK_SEQ, JSK_NOTE, JSK_HELPERS /* the table of helpers */, JSK_N, JSK_CALL = JSK_N, JSK_CHARCODE };
+#define JSK_KEY(kind, ranks, num, fp)   ((uint32_t)(kind) << 24 | (uint32_t)(ranks) | (uint32_t)(num) << 12 | (uint32_t)(fp) << 14)
+#define JSK_CALL_SITES  (1 << 24)       /* the first scratch register has the call's number, and the count of the arguments from here on */
 #define JK_LAST             (1u << 18)      /* in the number of a store: the new value is counted already, and the old one may have its last count */
 #define JK_HOLE             1               /* in the number of JH_K_STORE_ELEM: the result says whether there is a hole, and then nothing was done */
 #define JK_TICK             (1u << 30)      /* JH_K_POLL, whose number is the site: the loop counts in jit_tick */
@@ -1044,6 +1053,7 @@ void jj_passes(JGraph *g);
 int jj_regalloc(JGraph *g, JAlloc *al);
 int jj_vectorize(JGraph *g);         /* loops over arrays (quickjs-jit-vec.c) */
 int jj_lower(JGraph *g, JAlloc *al, JJOutput *out);
+const uint8_t *jj_shared(JJArena *a, const JJLayout *lay, uint32_t key, uint32_t *plen);     /* a routine that code calls by ja_call_shared */
 int jj_compile(JJInput *in, JJOutput *out);
 int jj_verify(JGraph *g, const char *when);
 void jj_dump(JGraph *g, const char *when);

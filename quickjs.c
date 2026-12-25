@@ -1725,6 +1725,7 @@ struct JSContext {
 #if QJS_JIT
     /* compiled code uses these at every turn, and up here their addresses are short */
     void *jit_fp;                   /* the innermost frame of optimized code, as of its last observable call */
+    const void *jit_keep[7];              /* where routines of saved code go on (JSK_*) */
     uint64_t jit_counted, jit_ptr;  /* what it compares and masks values with: the first one without a count, and the bits of a pointer; */
     uint64_t jit_exc, jit_undef, jit_false; /* some values */
     int32_t jit_tick;               /* polls of compiled code until the next that looks at interrupt_counter */

@@ -154,6 +154,7 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l)
     l->off_varref_value = offsetof(JSVarRef, value);
     l->off_ctx_counter = offsetof(JSContext, interrupt_counter);
     l->off_ctx_tick = offsetof(JSContext, jit_tick);
+    l->off_ctx_keep = offsetof(JSContext, jit_keep);
     l->off_ctx_counted = offsetof(JSContext, jit_counted);
     l->off_ctx_ptr = offsetof(JSContext, jit_ptr);
     l->off_ctx_exc = offsetof(JSContext, jit_exc);
@@ -1845,6 +1846,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     in->count = J->count;
     in->hot = J->hot;
     in->small = J->small;
+    in->few = J->few;
     in->within = 0;
     in->verify = J->verify;
     in->dump = J->dump;
@@ -2140,9 +2142,9 @@ static int jit_place(JSRuntime *rt, JSJitJob *job)
     co->npatches = o->npatches;
     co->nvobjs = o->nvobjs;
     co->exits_at = o->at_exits;
+    co->frame_size = o->frame_size;
     co->save_at = o->save_at;
     co->ninstr = o->code_len - (o->table != NULL && own ? (uint32_t)(o->code_len - ((uint8_t *)o->table - o->code)) : 0);
-    co->frame_size = o->frame_size;
     if (o->table != NULL)
         o->table[JJ_LINK_SELF] = (uint64_t)(uintptr_t)co;
     if (o->mapped != NULL) {

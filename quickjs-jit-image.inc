@@ -488,6 +488,25 @@ static int jk_link_near(uint8_t *code, uint32_t at, uint32_t entry)
 #endif
 }
 
+/* A call of a shared routine, at `from`. */
+static int im_call_shared(uint8_t *at, int64_t from, int64_t to)
+{
+#if defined(__x86_64__)
+    int32_t d = (int32_t)(to - (from + 4));
+
+    memcpy(at, &d, 4);
+#else
+    int64_t d = (to - from) >> 2;
+    uint32_t w;
+
+    if (d >= 1 << 25 || d < -(1 << 25))
+        return 0;
+    w = 0x94000000u | ((uint32_t)d & 0x3ffffffu);
+    memcpy(at, &w, 4);
+#endif
+    return 1;
+}
+
 /* Several shapes may say the same: a property's flags are changed in place, for one. */
 static int im_same_shape(JSShape *a, JSShape *b)
 {

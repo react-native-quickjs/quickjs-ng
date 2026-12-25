@@ -435,6 +435,16 @@ void ja_call_label(JAsm *A, uint32_t label)
     w4(A, 0x94000000u);
 }
 void ja_ret_link(JAsm *A) { w4(A, 0xd65f03c0u); }
+void ja_call_shared(JAsm *A, uint32_t key)
+{
+    JReloc r;
+
+    r.pos = A->len;
+    r.helper = key;
+    if (!jj_push(A->a, &A->shared, r))
+        A->failed = 1;
+    w4(A, 0x94000000u);
+}
 /* cmp a, b, lsl #shift: 64 bits */
 void ja_cmp_shl(JAsm *A, int a, int b, int shift) { w4(A, 0xeb00001fu | (uint32_t)b << 16 | (uint32_t)shift << 10 | (uint32_t)a << 5); }
 
@@ -686,6 +696,7 @@ void ja_epilogue(JAsm *A)
 
 void ja_exit_jump(JAsm *A, uint32_t common, int end)
 {
+    (void)end;
     ja_need_fix(A, A->len, common, FIX_B26);
     w4(A, 0x94000000u);                         /* bl */
 }
@@ -696,7 +707,6 @@ void ja_testlink(JAsm *A, uint32_t slot)
     ja_cmpi(A, 1, JR_S0, 0);
 }
 
-    (void)end;
 void ja_cmplink(JAsm *A, int a, uint32_t slot)
 {
     ja_ldlink(A, JR_S1, slot);

@@ -383,6 +383,14 @@ static void js_jit_free_context(JSContext *ctx)
 static void js_jit_context_init(JSContext *ctx)
 {
     ctx->jit_counted = (uint64_t)JJ_TAG_COUNTED_END << 48;
+    _Static_assert(countof(ctx->jit_keep) == JSK_N, "a place for each");
+    ctx->jit_keep[JSK_STORE_SLOT] = (const void *)jit_k_store_slot;
+    ctx->jit_keep[JSK_STORE_ELEM] = (const void *)jit_k_store_elem;
+    ctx->jit_keep[JSK_GROW] = (const void *)jit_k_grow;
+    ctx->jit_keep[JSK_TRUTHY] = (const void *)jit_k_truthy;
+    ctx->jit_keep[JSK_SEQ] = (const void *)jit_k_seq;
+    ctx->jit_keep[JSK_NOTE] = (const void *)jit_k_note;
+    ctx->jit_keep[JSK_HELPERS] = ctx->rt->jit->helper;
     ctx->jit_ptr = 0xffffffffffffu;
     ctx->jit_exc = JJ_EXCEPTION;
     ctx->jit_undef = JJ_UNDEFINED;

@@ -16,6 +16,11 @@ one() {
     if [ "$(basename "$f")" = script-loops.js ]; then
         QJS_JIT_KEPT=$n.c QJS_JIT_KEPT_ONLY=1 QJS_JIT_STATS=2 "$q" "$f" 2>&1 | grep -q "<eval>@[1-9]" || echo "FAIL script-loops.js: its loops are not entered"
     fi
+    if [ "$(basename "$f")" = shared-routines.js ]; then
+        QJS_JIT_KEEP=$n.c QJS_JIT_FEW=1 "$q" "$f" > "$n.o3" 2>&1; QJS_JIT_KEPT=$n.c QJS_JIT_KEPT_ONLY=1 "$q" "$f" > "$n.o2" 2>&1
+        QJS_JIT_KEPT=$n.c QJS_JIT_KEPT_ONLY=1 QJS_JIT_KEPT_COPY=1 "$q" "$f" > "$n.o4" 2>&1
+        cmp -s "$n.want" "$n.o2" && cmp -s "$n.want" "$n.o4" || echo "FAIL shared-routines.js: with all of them shared, or from a copy"
+    fi
     rm -f "$n".*
 }
 export -f one; export q d
