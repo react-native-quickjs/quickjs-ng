@@ -4154,7 +4154,7 @@ static int pk_read_body(BCReaderState *s, JSFunctionBytecode *b, uint32_t body_l
 static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *parent)
 {
     JSContext *ctx = s->ctx;
-    JSFunctionBytecode bc, *b;
+    JSFunctionBytecode *b;
     JSFunctionLayout layout;
     JSValue obj = JS_UNDEFINED;
     PkReader r;
@@ -4172,7 +4172,6 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
         JS_ThrowStackOverflow(ctx);
         return JS_EXCEPTION;
     }
-    memset(&bc, 0, sizeof(bc));
     pk_open(&r, s->pack, s->ptr, s->file_end);
     i = pk_sym1(&r, PK_SHAPE, 0);
     if (i < s->pack->n_shape) {
@@ -4196,73 +4195,53 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
         if (v[i] < 0)
             goto bad;
     }
-    flags = v[PK_H_FLAGS];
-    bc.has_prototype = bc_get_flags(flags, &idx, 1);
-    bc.has_simple_parameter_list = bc_get_flags(flags, &idx, 1);
-    bc.is_derived_class_constructor = bc_get_flags(flags, &idx, 1);
-    bc.need_home_object = bc_get_flags(flags, &idx, 1);
-    bc.func_kind = bc_get_flags(flags, &idx, 2);
-    bc.new_target_allowed = bc_get_flags(flags, &idx, 1);
-    bc.super_call_allowed = bc_get_flags(flags, &idx, 1);
-    bc.super_allowed = bc_get_flags(flags, &idx, 1);
-    bc.arguments_allowed = bc_get_flags(flags, &idx, 1);
-    bc.backtrace_barrier = bc_get_flags(flags, &idx, 1);
-    debug = bc_get_flags(flags, &idx, 1);
-    flags >>= PK_FLAG_BITS;
-    bc.is_strict_mode = (flags & PK_F_STRICT) != 0;
-    bc.pack_scopes = (flags & PK_F_SCOPES) != 0;
     /* the sizes are bounded by the file: no instruction decodes to more than its codes allow, and one takes at least an operand's bits */
     if (v[PK_H_ARGS] > UINT16_MAX || v[PK_H_VARS] > UINT16_MAX || v[PK_H_DEFARGS] > v[PK_H_ARGS] || v[PK_H_VREFS] > UINT16_MAX ||
         v[PK_H_CLOSURES] > UINT16_MAX || v[PK_H_CPOOL] > (int64_t)room || v[PK_H_FLAGS] >> (PK_FLAG_BITS + 2) || v[PK_H_VARAREA] > v[PK_H_VARS] + 1 ||
         v[PK_H_SITES] > UINT16_MAX || v[PK_H_TEMPLATES] > UINT16_MAX || v[PK_H_OBJATOMS] > s->idx_to_atom_count || v[PK_H_REGS] == 0 ||
         v[PK_H_REGS] > REGVM_FRAME_REG_MAX || v[PK_H_CTL] > UINT16_MAX || v[PK_H_LEN] == 0 || v[PK_H_LEN] > (int64_t)room * 64 ||
-        v[PK_H_LEN] > INT32_MAX / 16)
+        v[PK_H_LEN] > INT32_MAX / 16 || (v[PK_H_VARAREA] > 0 && v[PK_H_VARS] > 126))
         goto bad;
-    bc.arg_count = v[PK_H_ARGS];
-    bc.var_count = v[PK_H_VARS];
-    bc.local_count = (uint32_t)bc.arg_count + bc.var_count;
-    bc.defined_arg_count = v[PK_H_ARGS] - v[PK_H_DEFARGS];
-    bc.var_ref_count = v[PK_H_VREFS];
-    bc.closure_var_count = v[PK_H_CLOSURES];
-    bc.cpool_count = v[PK_H_CPOOL];
-    bc.objlit_count = v[PK_H_TEMPLATES];
-    bc.regvm_pic_count = v[PK_H_SITES];
-    if (v[PK_H_VARAREA] > 0) {
-        if (v[PK_H_VARS] > 126)
-            goto bad;
-        bc.regvm_var_count = v[PK_H_VARS] - v[PK_H_VARAREA] + 2;
-    }
-    bc.regvm_reg_count = v[PK_H_REGS];
-    bc.regvm_ctl_count = v[PK_H_CTL];
-    bc.regvm_len = v[PK_H_LEN];
-    bc.regvm_compiled = 1;
-    if (js_function_layout((size_t)bc.cpool_count, (size_t)bc.local_count, bc.closure_var_count, 0, (size_t)bc.regvm_len, &layout))
+    if (js_function_layout((size_t)v[PK_H_CPOOL], (size_t)(v[PK_H_ARGS] + v[PK_H_VARS]), v[PK_H_CLOSURES], 0, (size_t)v[PK_H_LEN], &layout))
         goto bad;
-    if (pk_get_atom(s, &r, NULL, PK_A_FUNC, &s->pack_next, &bc.func_name))
-        goto fail;
-    if (debug) {
-        if (v[PK_H_FILE]) {
-            if (pk_get_atom(s, &r, NULL, PK_A_FILE, &s->pack_next, &bc.filename))
-                goto fail;
-        } else {
-            bc.filename = JS_DupAtom(ctx, s->pack_file);
-        }
-        s->pack_line += pk_get_num(&r, PK_HEAD, PK_H_LINE);
-        s->pack_col += pk_get_num(&r, PK_HEAD, PK_H_COL);
-        bc.line_num = s->pack_line;
-        bc.col_num = s->pack_col;
-    }
-
     /* what a body needs is allocated when it is read: js_alloc_body */
     if (s->lazy_src)
-        js_function_layout(0, 0, bc.closure_var_count, 0, 0, &layout);
+        js_function_layout(0, 0, v[PK_H_CLOSURES], 0, 0, &layout);
     b = js_mallocz(ctx, layout.total_size);
     if (!b)
         goto fail;
-    memcpy(b, &bc, sizeof(*b));
-    bc.func_name = bc.filename = JS_ATOM_NULL;
-    b->ic_entries = JS_IC_ENTRIES;
     JS_REF_COUNT(b) = 1;
+    b->ic_entries = JS_IC_ENTRIES;
+    flags = v[PK_H_FLAGS];
+    b->has_prototype = bc_get_flags(flags, &idx, 1);
+    b->has_simple_parameter_list = bc_get_flags(flags, &idx, 1);
+    b->is_derived_class_constructor = bc_get_flags(flags, &idx, 1);
+    b->need_home_object = bc_get_flags(flags, &idx, 1);
+    b->func_kind = bc_get_flags(flags, &idx, 2);
+    b->new_target_allowed = bc_get_flags(flags, &idx, 1);
+    b->super_call_allowed = bc_get_flags(flags, &idx, 1);
+    b->super_allowed = bc_get_flags(flags, &idx, 1);
+    b->arguments_allowed = bc_get_flags(flags, &idx, 1);
+    b->backtrace_barrier = bc_get_flags(flags, &idx, 1);
+    debug = bc_get_flags(flags, &idx, 1);
+    flags >>= PK_FLAG_BITS;
+    b->is_strict_mode = (flags & PK_F_STRICT) != 0;
+    b->pack_scopes = (flags & PK_F_SCOPES) != 0;
+    b->arg_count = v[PK_H_ARGS];
+    b->var_count = v[PK_H_VARS];
+    b->local_count = (uint32_t)b->arg_count + b->var_count;
+    b->defined_arg_count = v[PK_H_ARGS] - v[PK_H_DEFARGS];
+    b->var_ref_count = v[PK_H_VREFS];
+    b->closure_var_count = v[PK_H_CLOSURES];
+    b->cpool_count = v[PK_H_CPOOL];
+    b->objlit_count = v[PK_H_TEMPLATES];
+    b->regvm_pic_count = v[PK_H_SITES];
+    if (v[PK_H_VARAREA] > 0)
+        b->regvm_var_count = v[PK_H_VARS] - v[PK_H_VARAREA] + 2;
+    b->regvm_reg_count = v[PK_H_REGS];
+    b->regvm_ctl_count = v[PK_H_CTL];
+    b->regvm_len = v[PK_H_LEN];
+    b->regvm_compiled = 1;
     if (b->local_count != 0 && !s->lazy_src)
         b->vardefs = (void *)((uint8_t *)b + layout.vardefs_offset);
     if (b->closure_var_count != 0)
@@ -4276,6 +4255,20 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
         b->regvm_code = (void *)((uint8_t *)b + layout.byte_code_offset);
     add_gc_object(ctx->rt, &b->header, JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
     obj = JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b);
+    if (pk_get_atom(s, &r, NULL, PK_A_FUNC, &s->pack_next, &b->func_name))
+        goto fail;
+    if (debug) {
+        if (v[PK_H_FILE]) {
+            if (pk_get_atom(s, &r, NULL, PK_A_FILE, &s->pack_next, &b->filename))
+                goto fail;
+        } else {
+            b->filename = JS_DupAtom(ctx, s->pack_file);
+        }
+        s->pack_line += pk_get_num(&r, PK_HEAD, PK_H_LINE);
+        s->pack_col += pk_get_num(&r, PK_HEAD, PK_H_COL);
+        b->line_num = s->pack_line;
+        b->col_num = s->pack_col;
+    }
     s->pack_file = b->filename;
 
     pk_fill(&r);
@@ -4341,8 +4334,6 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
  bad:
     pk_error(ctx);
  fail:
-    JS_FreeAtom(ctx, bc.func_name);
-    JS_FreeAtom(ctx, bc.filename);
     JS_FreeValue(ctx, obj);
     return JS_EXCEPTION;
 }
