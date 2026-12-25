@@ -18496,8 +18496,13 @@ JSValue JS_ThrowOutOfMemory(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
     if (!rt->in_out_of_memory) {
+        size_t limit = rt->malloc_state.malloc_limit;
+
+        /* The error itself is made whatever the limit is: without it nothing says that the script may not catch this. */
         rt->in_out_of_memory = true;
+        rt->malloc_state.malloc_limit = 0;
         JS_ThrowInternalError(ctx, "out of memory");
+        rt->malloc_state.malloc_limit = limit;
         rt->in_out_of_memory = false;
     }
     return JS_EXCEPTION;
