@@ -18,11 +18,11 @@
 #define ACC_f           f
 #define ACC_d           d
 #define IM_w            pc[1].k
-#define IM_u            ((uint64_t)(int64_t)(int32_t)pc[1].k)
+#define IM_u            pc[2].u
 #define IM_f            pc[1].g
 #define IM_d            pc[2].fd
 #define LEN_w           2
-#define LEN_u           2
+#define LEN_u           3
 #define LEN_f           2
 #define LEN_d           3
 #define SET_w(e)        r = (uint32_t)(e)
@@ -98,7 +98,6 @@ UN(W_SX16, w, w, (int32_t)(int16_t)x)
 UN(U_SX8, u, u, (int64_t)(int8_t)x)
 UN(U_SX16, u, u, (int64_t)(int16_t)x)
 UN(U_SX32, w, u, (int64_t)(int32_t)x)
-UN(W_WRAP, w, w, x)
 /* no reference to a function has the bits of the engine's null, and no other value is 0 */
 UN(ISNULL, u, w, x == 0 || x == (uint64_t)JS_NULL)
 #define ROUND(N, F) \
@@ -205,6 +204,13 @@ LD(LD16U, uint16_t, w, uint32_t)
 LD(LD8L, int8_t, u, int64_t)
 LD(LD16L, int16_t, u, int64_t)
 LD(LD32L, int32_t, u, int64_t)
+/* the address is a slot or the register moved to the left */
+#define LDY(N, T, F) LD2(N##_S, T, F, (SL(w, a) << pc[2].x), 3, T) LD2(N##_R, T, F, (ACC_w << pc[2].x), 3, T)
+LDY(LDY32, uint32_t, w)
+LDY(LDY64, uint64_t, u)
+LDY(LDYF, float, f)
+LDY(LDYD, double, d)
+LDY(LDY16U, uint16_t, w)
 /* x op the number at an address, x from slot c of the last cell */
 #define LDO1(N, F, X, L, x_, op) \
     OP(N, T_##F x = fp[x_].F; T_##F y; ADDR(X, sizeof(y)); memcpy(&y, mem + at, sizeof(y)); SET_##F(x op y); GO(L)) \
@@ -226,6 +232,9 @@ ST(ST8, uint8_t)
 ST(ST16, uint16_t)
 ST(ST32, uint32_t)
 ST(ST64, uint64_t)
+/* the sum of slot b or the register and a number */
+ST1(ST32_SA, uint32_t, SL(w, a), SL(w, b) + pc[2].x, 3)
+ST1(ST32_RA, uint32_t, SL(w, a), ACC_w + pc[2].x, 3)
 ST1(STF_SR, float, SL(w, a), f, 2)
 ST1(STF_RR, float, ACC_w, f, 2)
 ST1(STF_IR, float, SUM_I, f, 3)
@@ -241,10 +250,15 @@ OP(COPYV, uint64_t x = SL(u, a); uint64_t y = fp[pc[1].a + 1].u; SL(u, b) = x; f
 OP(FAR1, fp[pc[1].y].u = fp[pc[1].x].u; GO(2))
 OP(FAR2, uint64_t x = fp[pc[1].x].u; uint64_t y = fp[pc[1].x + 1].u; fp[pc[1].y].u = x; fp[pc[1].y + 1].u = y; GO(2))
 OP(PUTR, SL(u, b) = r; GO(2))
+/* the lower half of a value */
+OP(PUTW, SL(u, b) = (uint32_t)r; GO(2))
+OP(COPYW, SL(u, b) = SL(w, a); GO(2))
 OP(PUTF, SL(f, b) = f; GO(2))
 OP(PUTD, SL(d, b) = d; GO(2))
 OP(CONST32, SL(u, b) = pc[1].k; GO(2))
-OP(CONSTS, SL(u, b) = IM_u; GO(2))
+OP(CONSTS, SL(u, b) = (uint64_t)(int64_t)(int32_t)pc[1].k; GO(2))
+/* two numbers: x to slot a, y to slot b */
+OP(CONST2, SL(u, a) = pc[2].x; SL(u, b) = pc[2].y; GO(3))
 OP(CONST64, SL(u, b) = pc[2].u; GO(3))
 OP(NULLS, uint32_t i; for (i = 0; i < pc[1].y; i++) fp[pc[1].x + i].u = (uint64_t)JS_NULL; GO(2))
 /* a or b, by d, to c */
@@ -262,6 +276,9 @@ OP(SEL_R, uint64_t x = SL(u, a); uint64_t y = SL(u, b); r = ACC_w != 0 ? x : y; 
     OP(N##_SETV, uint8_t *at = AT; memcpy(at, &fp[pc[1].b], 16); GO(2))
 GLOB(GL, GLOBAL_OWN)
 GLOB(GC, GLOBAL_CELL)
+/* a global of the instance changed by a number, also to slot b; or set to slot a and a number. Programs move their stack this way. */
+OP(GL_STEP, uint32_t y; memcpy(&y, GLOBAL_OWN, 4); r = y + pc[2].x; PUT_u(b); memcpy(GLOBAL_OWN, &r, 8); GO(3))
+OP(GL_SETA, uint64_t y = SL(w, a) + pc[2].x; memcpy(GLOBAL_OWN, &y, 8); GO(3))
 
 /* ---- what is done by a function: its operands from slot x on, the numbers in the instruction in the next cell. It may move the memory ---- */
 OP(OTHER, jw_other(in, &fp[pc[1].x], pc[1].y, pc[2].x, pc[2].y); FRESH(); GO(3))
@@ -269,7 +286,12 @@ OP(MEMSIZE, r = size / JW_PAGE; PUT_u(b); GO(2))
 
 /* ---- jumps ---- */
 OP(JMP, JUMP(pc[1].k))
-OP(TABLE, uint32_t i = SL(w, a); uint32_t n = pc[1].k; pc += 1; i = i < n ? i : n; pc += i >> 1; JUMP(pc[1].h2[i & 1]))
+/* the same after a sum: a and a number to b */
+OP(ADDJMP, r = SL(w, a) + pc[2].x; PUT_u(b); JUMP(pc[1].k))
+/* the index is a slot or the register, and the number b */
+#define SWITCH(N, X) OP(N, uint32_t i = X + (uint32_t)(int32_t)(int16_t)pc[1].b; uint32_t n = pc[1].k; pc += 1; i = i < n ? i : n; pc += i >> 1; JUMP(pc[1].h2[i & 1]))
+SWITCH(TABLE, SL(w, a))
+SWITCH(TABLE_R, ACC_w)
 OP(UNREACH, TRAP(JWTR_UNREACHABLE))
 COLD(POLL, jw_poll_loop(in, fp, pc); poll = JW_POLL_EVERY; FRESH(); GO(0))
 
@@ -329,17 +351,20 @@ OP(ENTER0,
         TAIL(POLLENTER);
     GO(3))
 OP(ENTER,
-    uint32_t i;
     JWSlot *to = fp + pc[1].x;
+    const JWSlot *end = to + pc[1].y;
     if (unlikely((size_t)(lim - fp) < pc[2].x))
         TRAP(JWTR_STACK);
     fp[pc[2].y].u = r;
-    /* two at a time: a frame has room for one too many */
-    for (i = 0; i < pc[1].y; i += 2) {
-        to[i].u = 0;
-        to[i + 1].u = 0;
+    /* four at a time, which most functions do once: a frame has room for three too many */
+    do {
+        to[0].u = 0;
+        to[1].u = 0;
+        to[2].u = 0;
+        to[3].u = 0;
         __asm__ volatile("");
-    }
+        to += 4;
+    } while (unlikely(to < end));
     if (unlikely(--poll == 0))
         TAIL(POLLENTER);
     GO(3))
@@ -575,5 +600,7 @@ VLANE(8, q)
 #undef SUM_I
 #undef SUM_X
 #undef LDO1
+#undef LDY
+#undef SWITCH
 #undef LDO
 #undef SIMM
