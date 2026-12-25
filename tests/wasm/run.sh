@@ -41,6 +41,10 @@ for f in "$work"/code/*.jwc; do
     mv "$f.cut" "$f"
 done
 keep "cut off"
+for n in 1 2; do
+    QJS_WASM_CACHE="$work/code" "$qjs" "$dir/exn-fuzz.js" 1 300 >"$work/kept$n" || fail "kept code: exceptions, run $n"
+    cmp "$work/exn0" "$work/kept$n" || fail "kept code: exceptions, run $n"
+done
 if [ -d "$work/code" ]; then
     chmod 0777 "$work/code"
     keep "a folder others may write to"

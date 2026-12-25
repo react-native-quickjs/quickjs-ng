@@ -749,6 +749,13 @@ static int emit_wasm(L *l, uint32_t n)
     case J_WLGET: case J_WLSET:
         wasm_at(l, n, x->op == J_WLSET, JR_SLOT, slot_off(l, (int32_t)(l->al->nslots + x->aux)) - ((x->type & 0xff) == JWM_V128 ? 8 : 0));
         break;
+    case J_WLADDR: {
+        int d = gdst(l, n, JR_S0);
+
+        ja_opi(A, JA_ADD, 1, d, JR_SLOT, slot_off(l, (int32_t)(l->al->nslots + x->aux)));
+        gput(l, n, d);
+        break;
+    }
     case J_WLD: case J_WST: wasm_mem(l, n); break;
     case J_WLEA: {
         int d = gdst(l, n, JR_S0);

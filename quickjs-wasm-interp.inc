@@ -465,7 +465,8 @@ static const JWCell *jw_catch(JWInstance *in, JWSlot *fp, const JWCell *pc)
 {
     JSRuntime *rt = in->own->ctx->rt;
     JWStore *st = rt->wasm;
-    JSValue v = rt->current_exception, e;
+    JSValue v = rt->current_exception;
+    uint64_t e;
     JWExn *x = JS_GetOpaque(v, st->cls[JO_EXCEPTION]);
     const JWClause *c;
     const JWIFn *f;
@@ -487,35 +488,12 @@ static const JWCell *jw_catch(JWInstance *in, JWSlot *fp, const JWCell *pc)
         }
         fp -= pc[-1].x;
     }
-    e = v;
-    if (c->exn != JW_NO_SLOT && x == NULL) {
-        e = jw_exn_new(in->own->ctx, st->jstag, &v, 1, JS_UNDEFINED);
-        if (JS_IsException(e))
-            jw_unwind(rt);
-        if (jw_keep(rt, e)) {
-            JS_FreeValueRT(rt, e);
-            goto oom;
-        }
-    }
-    rt->current_exception = JS_UNINITIALIZED;
-    if (jw_keep(rt, v)) {
-        JS_FreeValueRT(rt, v);
-        goto oom;
-    }
+    e = jw_take_exn(in, c->exn != JW_NO_SLOT, c->tag != JW_ANY_TAG ? &fp[c->vals].u : NULL, 1);
     if (c->exn != JW_NO_SLOT)
-        fp[c->exn].u = (uint64_t)e;
-    if (c->tag != JW_ANY_TAG) {
-        if (x == NULL)
-            fp[c->vals].u = (uint64_t)v;
-        else if (jw_exn_read(rt, x, &fp[c->vals].u, 1))
-            goto oom;
-    }
+        fp[c->exn].u = e;
     st->cin = in;
     st->cfp = fp;
     return f->code + c->to;
-oom:
-    JS_ThrowOutOfMemory(in->own->ctx);
-    jw_unwind(rt);
 }
 
 static const JWCell *jw_reach(JWFunc *f, JWSlot *a, const JWCell *at)

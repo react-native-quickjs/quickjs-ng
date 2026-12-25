@@ -4845,8 +4845,14 @@ int jj_lower(JGraph *g, JAlloc *al, JJOutput *out)
         return 0;
     l->total = al->nslots + (al->any_cold || g->cabi ? (uint32_t)(__builtin_popcount(ALL_GPR) + __builtin_popcount(ALL_FPR)) : 0);
 #if QJS_WASM
-    if (g->wasm)
+    if (g->wasm) {
+        if (g->wcatches) {
+            /* calls that did not return have lost what the caller has in them */
+            l->used_g |= JJ_GPR_CALLEE;
+            l->used_f |= JJ_FPR_CALLEE;
+        }
         l->total = al->nslots + g->wlocals + (uint32_t)(__builtin_popcount(WASM_SAVED_G(l)) + __builtin_popcount(WASM_SAVED_F(l)));
+    }
 #endif
     l->frame = (16 + 8 * l->total + 8 * al->out_words + 15) & ~15u;
     for (i = 0; i < g->b.n; i++)
