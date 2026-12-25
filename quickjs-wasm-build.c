@@ -2525,6 +2525,8 @@ static void rethrow(W *w)
 
     if (c != NULL && c->op != CT_CATCH && c->op != CT_CATCH_ALL)
         bad(w, "rethrow needs the label of a catch");
+    if (stopped(w))
+        return;
     if (LIVE(w)) {
         helper(w, JWH_THROW_REF, R_NONE, 1, frame_get(w, UNIT(c->unit) + U_EXN, JWT_EXNREF), 0, 0, 0);
         no_return(w);

@@ -1,5 +1,5 @@
 // Random functions that throw and catch, in both forms: exn-fuzz.js FIRST COUNT. Prints what each call gave, which is the same in every engine
-// and for every way to run a function.
+// and for every way to run a function. With `bytes` as a third argument the modules are damaged instead, and no more than an error may happen.
 import {
   Mod, O, I32, I64, F64, V128, EXTERNREF, EXNREF, i32, i64, f64, get, set, tee, gget, gset, block, loop, iff, br, brIf, brTable, call, callInd, refNull, refIsNull, V,
   FUNCREF, throwTag, throwRef, catchTag, catchTagRef, catchAll, catchAllRef, tryTable, tryOld, tryDelegate, rethrow,
@@ -142,6 +142,15 @@ const words = v => (typeof v === 'bigint' ? `${v}n` : Object.is(v, -0) ? '-0' : 
 for (let seed = first; seed < first + count; seed++) {
   const { m, funcs, rnd } = make(seed), out = [];
   let e, depth = 0;
+  if (args[2] === 'bytes') {
+    const whole = m.bytes();
+    for (let k = 0; k < 40; k++) {
+      const b = whole.slice();
+      for (let j = 1 + (rnd() % 3); j > 0; j--) b[8 + (rnd() % (b.length - 8))] = rnd() & 255;
+      try { new WebAssembly.Module(b); } catch (x) { if (!(x instanceof WebAssembly.CompileError)) throw x; }
+    }
+    continue;
+  }
   const js = v => {
     switch (v & 7) {
       case 0: throw `text ${v}`;

@@ -302,6 +302,7 @@ for (const old of [false, true]) {
   bad(tryTable(undefined, [[7, 0]]), 'malformed catch');
   bad([block(EXNREF, tryTable(undefined, [catchAll(0)]), refNull(EXNREF)), O.drop], MIS);
   bad(rethrow(0), 'rethrow');
+  bad(rethrow(9), 'unknown label');
   bad(tryOld(undefined, rethrow(0), [undefined, []]), 'rethrow');
   bad(block(undefined, [0x19]), 'catch must follow');
   bad([0x06, 0x40, 0x19, 0x19, 0x0b], 'catch must follow');
