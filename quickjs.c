@@ -16582,6 +16582,14 @@ bool JS_HasException(JSContext *ctx)
     return !JS_IsUninitialized(ctx->rt->current_exception);
 }
 
+/* Whether memory ran out since the last exception was taken: the error of that is uncatchable, or null where there was none for it either. */
+static bool js_memory_failed(JSContext *ctx)
+{
+    JSValue val = ctx->rt->current_exception;
+
+    return unlikely(!JS_IsUninitialized(val)) && (JS_IsNull(val) || JS_IsUncatchableError(val));
+}
+
 static void dbuf_put_leb128(DynBuf *s, uint32_t v)
 {
     uint32_t a;
@@ -57929,6 +57937,9 @@ int JS_PRINTF_FORMAT_ATTR(2, 3) js_parse_error(JSParseState *s, JS_PRINTF_FORMAT
     va_list ap;
     int backtrace_flags;
 
+    /* what the parser could not remember for want of memory it now takes for a mistake in the source */
+    if (s->cur_func && js_memory_failed(ctx))
+        return -1;
     va_start(ap, fmt);
     JS_ThrowError2(ctx, JS_SYNTAX_ERROR, false, fmt, ap);
     va_end(ap);
@@ -61871,13 +61882,11 @@ static void paren_memo_add(JSParseState *s, const uint8_t *ptr, int tok, int bit
 
     if (!s->paren_memo || (s->paren_memo_count + 1) * 2 > s->paren_memo_mask + 1) {
         uint32_t n = s->paren_memo ? (s->paren_memo_mask + 1) * 4 : 16, k; /* small at first: most sources that eval sees are */
-        JSParenMemo *nt = js_mallocz(s->ctx, n * sizeof(*nt)), *old = s->paren_memo;
+        JSParenMemo *nt = js_mallocz_rt(s->ctx->rt, n * sizeof(*nt)), *old = s->paren_memo;
         uint32_t oldn = s->paren_memo ? s->paren_memo_mask + 1 : 0;
 
-        if (!nt) {
-            JS_FreeValue(s->ctx, JS_GetException(s->ctx));
-            return;
-        }
+        if (!nt)
+            return; /* the scans are repeated */
         s->paren_memo = nt;
         s->paren_memo_mask = n - 1;
         for (k = 0; k < oldn; k++) {
@@ -62165,8 +62174,10 @@ static int js_parse_scan_parens(JSParseState *s, int *pbits, bool no_line_termin
  done:
     if (0) {
     fail:
-        /* the tokens may have been taken for others here: only the parser, when it comes to them, reports an error */
-        JS_FreeValue(s->ctx, JS_GetException(s->ctx));
+        /* the tokens may have been taken for others here: only the parser, when it comes to them, reports an error. If memory ran out there is
+           no answer, and that error stays: the parse fails with it. */
+        if (!js_memory_failed(s->ctx))
+            JS_FreeValue(s->ctx, JS_GetException(s->ctx));
     }
     if (pbits) {
         *pbits = bits;
@@ -73174,7 +73185,8 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
         dbuf_set_error(&bc_out);
     dbuf_free(&s->byte_code);
     s->byte_code = bc_out;
-    if (dbuf_error(&s->byte_code)) {
+    /* a variable that could not be added was taken for one that is not there */
+    if (dbuf_error(&s->byte_code) || js_memory_failed(ctx)) {
         js_throw_code_failed(ctx);
         return -1;
     }
@@ -101022,7 +101034,7 @@ static __exception int js_lower_function(JSContext *ctx, JSFunctionDef *fd, int 
         return -1;
     }
 #endif
-    return 0;
+    return js_memory_failed(ctx) ? -1 : 0;
 }
 
 static void js_free_objlit_tab(JSRuntime *rt, JSObjLitTemplate *tab, int count)
@@ -102601,8 +102613,11 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
        so it is necessary to create the closure variables before any
        other variable lookup is done. */
 #ifndef QJS_DISABLE_PARSER
-    if (fd->has_eval_call)
+    if (fd->has_eval_call) {
         add_eval_variables(ctx, fd);
+        if (js_memory_failed(ctx))
+            goto fail;
+    }
 #endif // QJS_DISABLE_PARSER
 
     /* add the module global variables in the closure */
@@ -104116,6 +104131,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     JSTDZState tdz;
     int lift_phase = 0;
     bool parse_again = false, scan_all = false, in_build_stack_trace = ctx->rt->in_build_stack_trace;
+    JSValue pending;
 
     js_parse_init(ctx, s, input, input_len, filename, line);
     skip_shebang(&s->buf_ptr, s->buf_end);
@@ -104150,6 +104166,8 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     }
     if (eval_type == JS_EVAL_TYPE_GLOBAL && !(flags & JS_EVAL_FLAG_ASYNC) && lift_enabled())
         lift_phase = 1;
+    /* one that the caller left is not an error of this source */
+    pending = JS_GetException(ctx);
  retry_parse:
     if (parse_again) {
         js_parse_init(ctx, s, input, input_len, filename, line);
@@ -104230,7 +104248,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
                 m = js_new_module_def(ctx, module_name);
                 if (!m) {
                     lift_plan_free(ctx, lift_plan);
-                    return JS_EXCEPTION;
+                    goto fail1;
                 }
             }
             parse_again = true;
@@ -104254,7 +104272,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         lift_plan_free(ctx, lift_plan);
         goto fail1;
     }
-    if (js_parsed_code_failed(fd)) {
+    if (js_parsed_code_failed(fd) || js_memory_failed(ctx)) {
         js_throw_code_failed(ctx);
         goto fail;
     }
@@ -104285,6 +104303,9 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     js_free_source_text(ctx->rt, source_text); /* the functions have it */
     if (JS_IsException(fun_obj))
         goto fail1;
+    if (!JS_IsUninitialized(pending))
+        JS_Throw(ctx, pending);
+    pending = JS_UNINITIALIZED;
     /* Could add a flag to avoid resolution if necessary */
     if (m) {
         m->func_obj = fun_obj;
@@ -104299,6 +104320,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     }
     return ret_val;
  fail1:
+    JS_FreeValue(ctx, pending);
     /* XXX: should free all the unresolved dependencies */
     if (m)
         js_free_module_def(ctx, m);
