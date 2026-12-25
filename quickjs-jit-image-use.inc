@@ -572,16 +572,44 @@ static int im_holds(JSJitImage *M, const uint32_t *f)
 
 /* ---- putting code in place ---- */
 
-/* The job's code is `code`, with a table of `n` entries behind it that is still to be filled. */
+/* The job's code is a copy of `code` with the shared routines it calls, and a table of `n` entries behind it that is still to be filled. */
 static int im_copy(JSJitJob *job, const uint8_t *code, uint32_t len, uint32_t n)
 {
     JJOutput *o = &job->out;
-    uint32_t tab = (len + 7) & ~7u, i;
-    uint8_t *q = jj_alloc_raw(&job->in.arena, tab + 8 * (size_t)n + 8);
+    uint32_t tab, i, k, size = len, nr = 0;
+    struct { const uint8_t *code; uint32_t key, len, at; } *r = jj_alloc_raw(&job->in.arena, (o->nshared + 1) * sizeof(*r));
+    uint8_t *q;
 
+    if (r == NULL)
+        return 0;
+    for (i = 0; i < o->nshared; i++) {          /* calls of the same one get its number */
+        uint32_t key = o->shared[i].helper;
+
+        if ((uint64_t)o->shared[i].pos + 4 > len || key >> 24 > JSK_CHARCODE)
+            return 0;
+        for (k = 0; k < nr && r[k].key != key; k++)
+            ;
+        if (k == nr) {
+            r[k].key = key;
+            r[k].code = jj_shared(&job->in.arena, job->in.lay, key, &r[k].len);
+            if (r[k].code == NULL)
+                return 0;
+            r[k].at = (size + 15) & ~15u;
+            size = r[k].at + r[k].len;
+            nr++;
+        }
+        o->shared[i].helper = k;
+    }
+    tab = (size + 7) & ~7u;
+    q = jj_alloc_raw(&job->in.arena, tab + 8 * (size_t)n + 8);
     if (q == NULL)
         return 0;
     memcpy(q, code, len);
+    for (k = 0; k < nr; k++)
+        memcpy(q + r[k].at, r[k].code, r[k].len);
+    for (i = 0; i < o->nshared; i++)
+        if (!im_call_shared(q + o->shared[i].pos, o->shared[i].pos, r[o->shared[i].helper].at))
+            return 0;
     for (i = 0; i < o->nlrelocs; i++)
         if ((uint64_t)o->lrelocs[i].pos + 4 > len || o->lrelocs[i].helper >= n || !jk_link_near(q, o->lrelocs[i].pos, tab + 8 * o->lrelocs[i].helper))
             return 0;
@@ -743,14 +771,7 @@ static int im_place(JSJitImage *M, JSContext *ctx, JSFunctionBytecode *b, uint32
             ok = sh != NULL;
             map[i] = ok ? (uint32_t)take_shape(ctx, job, sh) : 0;
         }
-        o->exits = im_unpack(&r, &job->in.arena, IP_EXITS, &o->nexits);
-        o->sites = im_unpack(&r, &job->in.arena, IP_SITES, &o->nsites);
-        o->maps = im_unpack(&r, &job->in.arena, IP_MAPS, &o->nmaps);
-        o->words = im_unpack(&r, &job->in.arena, IP_WORDS, &o->nwords);
-        o->snaps = im_unpack(&r, &job->in.arena, IP_SNAPS, &o->nsnaps);
-        o->vobjs = im_unpack(&r, &job->in.arena, IP_VOBJS, &o->nvobjs);
-        o->lrelocs = im_unpack(&r, &job->in.arena, IP_LRELOCS, &o->nlrelocs);
-        ok = ok && !r.bad;
+        ok = ok && im_sides(NULL, &r, &job->in.arena, o);
         for (i = 0; i < o->nvobjs && ok; i++) {
             if (!JV_PLAIN(o->vobjs[i].shape))
                 continue;
@@ -761,6 +782,10 @@ static int im_place(JSJitImage *M, JSContext *ctx, JSFunctionBytecode *b, uint32
     }
     if (ok) {
         o->table = M->exec ? M->tab + e->tab_at / 8 : NULL;
+#if QJS_JIT_DEBUG
+        if (getenv("QJS_JIT_KEPT_COPY") != NULL)     /* as for the second instance of a function */
+            o->table = NULL;
+#endif
         if (o->table != NULL && o->table[JJ_LINK_SELF] == 0) {
             o->mapped = code;
             o->code_len = (e->code_len + 7) & ~7u;

@@ -1342,6 +1342,23 @@ static JSValue jh_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
     return unlikely(e) ? JS_EXCEPTION : jit_out(ctx, r);
 }
 
+static JSValue jh_in(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
+{
+    int e;
+
+    if (likely(JS_VALUE_GET_TAG(a) == JS_TAG_INT && JS_VALUE_GET_INT(a) >= 0 && JS_VALUE_GET_TAG(b) == JS_TAG_OBJECT)) {
+        JSObject *p = JS_VALUE_GET_OBJ(b);
+        uint32_t i = (uint32_t)JS_VALUE_GET_INT(a);
+
+        if (js_array_lacks(ctx, p, i))
+            return JS_FALSE;
+        e = js_index_present(ctx, p, i);
+        if (likely(e >= 0))
+            return js_bool(e);
+    }
+    return jh_binary(ctx, a, b, sub);
+}
+
 #define JIT_OWN_MARK 4              /* JSString.hash of a slice only the loop that builds it up can name */
 
 /*
@@ -1439,6 +1456,8 @@ static int jit_has_name(JSContext *ctx, JSValue k, JSValue o)
     JSProperty *pr;
     JSAtom atom;
 
+    if (JS_VALUE_GET_TAG(k) == JS_TAG_INT && JS_VALUE_GET_INT(k) >= 0 && JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT)
+        return js_index_present(ctx, JS_VALUE_GET_OBJ(o), (uint32_t)JS_VALUE_GET_INT(k));
     if (JS_VALUE_GET_TAG(k) != JS_TAG_STRING || JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT)
         return -1;
     s = JS_VALUE_GET_STRING(k);
@@ -2628,7 +2647,7 @@ static JSValue jh_step(JSContext *ctx, JSRegRun *f, uint64_t pc)
 /* The next value of the loop whose iterator is in registers w, w+1; JS_UNINITIALIZED at its end. */
 /* A for-of step over a generator that stands at a `yield` and goes on in compiled code. `next` is its iterator's method. 0: not such a one, and
    nothing was done; 1: *pv is the next value; 2: it has ended; -1: an exception. */
-static inline __attribute__((always_inline)) int jit_gen_next(JSContext *ctx, JSValue it, JSValue next, JSValue *pv)
+static inline __attribute__((always_inline)) int jit_gen_next(JSContext *ctx, JSValue it, JSValue next, JSValue *pv, int want)
 {
     JSGeneratorData *s;
     JSObject *p;
@@ -2655,7 +2674,9 @@ static inline __attribute__((always_inline)) int jit_gen_next(JSContext *ctx, JS
     v = js_dup(*pv);
     d = JS_GetProperty(ctx, v, JS_ATOM_done);
     k = JS_IsException(d) ? -1 : JS_ToBoolFree(ctx, d) ? 2 : 1;
-    if (k == 1) {
+    if (k == 1 && !want) {
+        *pv = JS_UNDEFINED;
+    } else if (k == 1) {
         *pv = JS_GetProperty(ctx, v, JS_ATOM_value);
         if (JS_IsException(*pv))
             k = -1;
@@ -2723,7 +2744,7 @@ static JSValue jh_gen_next(JSContext *ctx, JSValue it, JSValue sent)
 static JSValue jh_iter_next(JSContext *ctx, JSRegRun *f, uint64_t w)
 {
     JSValue *r = &f->fr[w], v;
-    int k = jit_gen_next(ctx, r[0], r[1], &v);
+    int k = jit_gen_next(ctx, r[0], r[1], &v, 1);
 
     if (likely(k == 1)) {
         r[2] = JS_UNDEFINED;
@@ -3097,10 +3118,10 @@ static JSValue jh_iter_open(JSContext *ctx, JSValue v)
 }
 
 /* Its next value, or JS_UNINITIALIZED; the index it goes on with and the iterator, undefined when there is no more, go to step_out. */
-static JSValue jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue index)
+static JSValue jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue index, JSValue place)
 {
     JSJit *J = ctx->rt->jit;
-    JSValue r[4] = { it, next, JS_UNDEFINED, JS_UNDEFINED };
+    JSValue r[4] = { it, next, place, JS_UNDEFINED };
     JSJitVals h = { J->vals, r, 4 };
     JSRegCtl c;
     int e, done;
@@ -3111,7 +3132,7 @@ static JSValue jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue in
     c.iter = it;
     c.next = next;
     J->vals = &h;
-    e = jit_gen_next(ctx, it, next, &r[2]);
+    e = jit_gen_next(ctx, it, next, &r[2], JS_IsUndefined(place));
     if (e != 0) {
         J->vals = h.prev;
         if (unlikely(e < 0))
@@ -3346,12 +3367,12 @@ static JSValue jh_stack_overflow(JSContext *ctx, JSValue callee, JSValue this_ob
 
 /* Where compiled code goes when it cannot go on itself. These return for it, so its frame is theirs: `leave` undoes it. */
 _Static_assert(offsetof(JSJitRegs, g) == 0 && offsetof(JSJitRegs, f) == 256 && sizeof(JSJitRegs) == 512, "the stubs below know the layout");
-/* An exit: the return address says which. Every register is saved. */
+/* An exit: the return address says which, on x86-64 with the stack pointer (JJ_EXIT_GROUP). Every register is saved. */
 static __attribute__((naked, noinline)) void jit_exit_stub(void)
 {
 #if defined(__x86_64__)
     __asm__ volatile(
-        "popq %%r11\n\tsubq $512, %%rsp\n\t"
+        "popq %%r11\n\tmovq %%r10, -8(%%rsp)\n\tmovq %%rsp, %%r10\n\tsubq $528, %%rsp\n\tandq $-16, %%rsp\n\tmovq %%r10, 512(%%rsp)\n\tmovq -8(%%r10), %%r10\n\t"
         "movq %%rax, (%%rsp)\n\tmovq %%rcx, 8(%%rsp)\n\tmovq %%rdx, 16(%%rsp)\n\tmovq %%rbx, 24(%%rsp)\n\tmovq %%rbp, 40(%%rsp)\n\tmovq %%rsi, 48(%%rsp)\n\t"
         "movq %%rdi, 56(%%rsp)\n\tmovq %%r8, 64(%%rsp)\n\tmovq %%r9, 72(%%rsp)\n\tmovq %%r10, 80(%%rsp)\n\tmovq %%r12, 96(%%rsp)\n\tmovq %%r13, 104(%%rsp)\n\t"
         "movq %%r14, 112(%%rsp)\n\tmovq %%r15, 120(%%rsp)\n\t"
@@ -3359,7 +3380,7 @@ static __attribute__((naked, noinline)) void jit_exit_stub(void)
         "movsd %%xmm4, 288(%%rsp)\n\tmovsd %%xmm5, 296(%%rsp)\n\tmovsd %%xmm6, 304(%%rsp)\n\tmovsd %%xmm7, 312(%%rsp)\n\t"
         "movsd %%xmm8, 320(%%rsp)\n\tmovsd %%xmm9, 328(%%rsp)\n\tmovsd %%xmm10, 336(%%rsp)\n\tmovsd %%xmm11, 344(%%rsp)\n\t"
         "movsd %%xmm12, 352(%%rsp)\n\tmovsd %%xmm13, 360(%%rsp)\n\tmovsd %%xmm14, 368(%%rsp)\n\tmovsd %%xmm15, 376(%%rsp)\n\t"
-        "movq %%r11, %%rcx\n\tmovq %%rbp, %%rdx\n\tmovq %%rsp, %%rsi\n\tmovq %%r15, %%rdi\n\tcallq %P0\n\tleave\n\tretq" :: "i"(js_jit_exit));
+        "movq 512(%%rsp), %%r8\n\tmovq %%r11, %%rcx\n\tmovq %%rbp, %%rdx\n\tmovq %%rsp, %%rsi\n\tmovq %%r15, %%rdi\n\tcallq %P0\n\tleave\n\tretq" :: "i"(js_jit_exit));
 #else
     __asm__ volatile(
         "sub sp, sp, #%c1\n\t"
@@ -3371,7 +3392,7 @@ static __attribute__((naked, noinline)) void jit_exit_stub(void)
         "stp d10, d11, [x9, #80]\n\tstp d12, d13, [x9, #96]\n\tstp d14, d15, [x9, #112]\n\tstp d16, d17, [x9, #128]\n\tstp d18, d19, [x9, #144]\n\t"
         "stp d20, d21, [x9, #160]\n\tstp d22, d23, [x9, #176]\n\tstp d24, d25, [x9, #192]\n\tstp d26, d27, [x9, #208]\n\tstp d28, d29, [x9, #224]\n\t"
         "stp d30, d31, [x9, #240]\n\t"
-        "mov x3, x30\n\tmov x2, x29\n\tmov x1, sp\n\tmov x0, x23\n\tbl %0\n\tmov sp, x29\n\tldp x29, x30, [sp], #16\n\tret"
+        "mov x4, #0\n\tmov x3, x30\n\tmov x2, x29\n\tmov x1, sp\n\tmov x0, x23\n\tbl %0\n\tmov sp, x29\n\tldp x29, x30, [sp], #16\n\tret"
         :: "S"(js_jit_exit), "i"((sizeof(JSJitRegs) + 15) & ~(size_t)15), "i"(offsetof(JSJitRegs, f)));
 #endif
 }
@@ -3621,7 +3642,7 @@ static void js_jit_fill_helpers(JSJitHelper *h)
     H(K_SLOT_OR, jit_k_slot_or); H(K_NOTE, jit_k_note); H(K_WHOLE, jit_k_whole); H(K_WIDE, jit_k_wide);
     H(NEW_CELL, jh_new_cell); H(CLOSURE, jh_closure); H(LOOSE, jh_loose);
     H(ITER_CURSOR, jh_iter_cursor); H(LEAVE, jh_leave); H(PARK, jh_park); H(LEAVE_ARG, jh_leave_arg); H(GROW, jh_grow); H(ELEM_OR, jh_elem_or); H(SLOT_OR, jh_slot_or); H(TYPEOF_IS, jh_typeof_is); H(APPLY, jh_apply); H(APPEND, jh_append); H(SPREAD, jh_spread); H(ITER_PLAIN, jh_iter_plain); H(RE_MATCH, jh_re_match); H(RE_LIT, jh_re_lit); H(FLAT, jh_flat); H(SLICE, jh_slice); H(SPLICE, jh_splice); H(CONCAT, jh_concat); H(INDEX_OF, jh_index_of); H(SHIFT, jh_shift); H(PARSE_INT, jh_parse_int); H(REST_PARAM, jh_rest_param); H(ARGS_FROM, jh_args_from); H(DELEGATE, jh_delegate); H(SORT_TAKE, jh_sort_take); H(RE_RUN, jh_re_run); H(ITER_OPEN, jh_iter_open); H(ITER_STEP, jh_iter_step); H(ITER_CLOSE, jh_iter_close);
-    H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAP_GET, jh_map_get); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is);
+    H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAP_GET, jh_map_get); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IN, jh_in);
     H(GET_PRIVATE, jh_get_private); H(PUT_PRIVATE, jh_put_private); H(CHECK_BRAND, jh_check_brand);
     H(DEFINE_PRIVATE, jh_define_private); H(INIT_FIELDS, jh_init_fields);
     H(PUSH, jh_push); H(POP, jh_pop); H(CHAR_AT, jh_char_at); H(FROM_CHAR, jh_from_char); H(ARR_PRISTINE, jh_arr_pristine);

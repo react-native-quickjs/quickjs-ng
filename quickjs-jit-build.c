@@ -3903,7 +3903,7 @@ static uint32_t binary(JB *jb, int sub, uint32_t a, uint32_t b)
         args[0] = a;
         args[1] = b;
         args[2] = jb_num(jb, (uint32_t)sub);
-        return jb_call(jb, J_CALL_H, JH_BINARY, R_TAG, JT_BOOL, 3, args);
+        return jb_call(jb, J_CALL_H, sub == REG_BIN_IN ? JH_IN : JH_BINARY, R_TAG, JT_BOOL, 3, args);
     }
     default:
         r = arith(jb, sub, a, b);
@@ -5384,6 +5384,17 @@ static int only_moves(const JIns *q, int32_t callee)
     }
 }
 
+/* How much room the code of an instruction may take, by how often it ran (JBlock.small). */
+static uint8_t how_small(const JGraph *g, const Inst *in, uint32_t pc)
+{
+    double n;
+
+    if (g->in->count != 2 || in->fn->cnt == NULL)
+        return 0;
+    n = in->fn->cnt[pc] * in->share;
+    return n < g->in->small ? 2 : n < g->in->few;
+}
+
 /*
  * A method read from objects of several shapes, `o`, and called right behind that: each shape with its own method gets a copy of the
  * instructions up to the call. So the shape is tested once, and in the callee that is built into a copy it is known. Returns 0 when this is
@@ -5507,7 +5518,7 @@ static int method_calls(JB *jb, Inst *in, const JIns *s, uint32_t o, int32_t sit
             jb->effect = 0;
             if (jb->cur == JN_NONE || jb->dead || g->failed)
                 break;
-            jb->small = g->in->count == 2 && in->fn->cnt != NULL && in->fn->cnt[q->pc] * in->share < g->in->small;
+            jb->small = how_small(g, in, q->pc);
             translate(jb, in, q);
             if (q->op == ROP_call_method || q->op == ROP_tail_call_method)
                 break;
@@ -6081,7 +6092,7 @@ int jb_walk(JB *jb, Inst *in, uint32_t start_pc)
         if (jb->cur != JN_NONE) {
             jb->pc = s->pc;
             jb->snap_pre = jb->snap_pos = JN_NONE;
-            jb->small = g->in->count == 2 && in->fn->cnt != NULL && in->fn->cnt[s->pc] * in->share < g->in->small;
+            jb->small = how_small(g, in, s->pc);
             if (g->in->count == 1 && in->fn->cnt != NULL && ((sc->mark[s->pc] & (SM_START | SM_HEADER)) || s->pc == start_pc)) {
                 if (in->fn->cnt[s->pc] == ~0u)
                     in->fn->cnt[s->pc] = 0;

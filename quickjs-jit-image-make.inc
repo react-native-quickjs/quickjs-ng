@@ -14,6 +14,8 @@ typedef struct JSImMade {
     size_t code, rec;               /* in the buffers */
     JReloc *lrel;
     uint32_t nlrel;
+    JReloc *shared;                 /* its calls of shared routines, behind lrel */
+    uint32_t nshared;
 } JSImMade;
 
 typedef struct JSImRxMade {
@@ -23,9 +25,17 @@ typedef struct JSImRxMade {
     uint32_t nlrel;
 } JSImRxMade;
 
+/* A routine that is in the file once (jj_shared). */
+typedef struct JSImShared {
+    uint32_t key, len, code_at;
+    size_t code;                    /* in the buffer */
+} JSImShared;
+
 /* The part of all instructions that ran which a call has to be to be worth inlining, for each byte of the function's bytecode. */
 #define IM_HOT 4e-8
+#define IM_OPEN_SHAPES 4
 #define IM_SMALL 0.001      /* the instructions that together are this part of all that ran are made small, not fast */
+#define IM_FEW 0.02         /* and in this part long sequences are calls of routines the whole file shares */
 
 typedef struct JSImSave {
     JSImLesson *unused;             /* code that would not be entered */
@@ -55,6 +65,8 @@ typedef struct JSImSave {
     const JSFunctionBytecode *own;  /* what is being compiled */
     struct JSImRxMade *rx;          /* matchers of regexps */
     uint32_t nrx, crx;
+    JSImShared *shared;
+    uint32_t nshared, cshared;
     JSJitBuf code, rec;
     uint8_t oom, done;
     uint32_t nfail, nunnamed, ndrop;
@@ -249,12 +261,51 @@ static void im_look(JSImSave *K, JSObject *p, uint32_t no, uint32_t cost)
             im_reach(K, p->u.array.u.values[i], IE_ELEM, no, (uint32_t)i, cost + 6);
 }
 
+static void im_count_held(const JSImSave *K, uint32_t *held, JSValue v)
+{
+    const JSFunctionBytecode *b = jit_bc_of(v);
+
+    if (b != NULL && b->jit_no != 0 && b->jit_self == JS_VALUE_GET_OBJ(v))
+        held[b->jit_no - 1]++;
+}
+
+/* How many of the references to the only function object of each function compiled code and what it is made from have. One without any other is
+   gone in a run that has not compiled anything, and so is all that would be found through it. NULL: no memory. */
+static uint32_t *im_held(const JSImSave *K)
+{
+    uint32_t *held = calloc(K->ntree + 1, sizeof(*held)), i;
+    struct list_head *el;
+    int k;
+
+    if (held == NULL)
+        return NULL;
+    for (k = 0; k < 2; k++)
+        list_for_each(el, k ? &K->J->dead : &K->J->codes) {
+            const JSJitCode *co = list_entry(el, JSJitCode, link);
+
+            for (i = 0; i < co->refs.nv; i++)
+                im_count_held(K, held, co->refs.v[i]);
+        }
+    list_for_each(el, &K->J->fns) {
+        const JSJitFn *jf = list_entry(el, JSJitFn, link);
+
+        for (i = 0; i < jf->ncalls; i++)
+            for (k = 0; k < JC_WAYS; k++)
+                if (jf->calls[i].t[k].fobj != NULL)
+                    im_count_held(K, held, JIT_OBJVAL(jf->calls[i].t[k].fobj));
+        for (i = 0; i < jf->ngets; i++)
+            if (jf->gets[i].holder != NULL)
+                im_count_held(K, held, JIT_OBJVAL(jf->gets[i].holder));
+    }
+    return held;
+}
+
 /* Give a name to everything the heap has that is not too far away. */
 static void im_scan(JSImSave *K)
 {
     JSContext *ctx = K->ctx;
     JSJit *J = K->J;
-    uint32_t i, c, q;
+    uint32_t i, c, q, *held = im_held(K);
 
     for (i = 1; i < IM_LAY_COUNT; i++)
         im_name(K, (const void *)(uintptr_t)(im_lay(&K->job->lay, i) & 0xffffffffffffull), IE_LAY, 0, 0, i, 0);
@@ -278,9 +329,10 @@ static void im_scan(JSImSave *K)
         if (b == NULL || b->realm != ctx)
             continue;
         no = im_name(K, b, IE_FN, 0, 0, i, 0);
-        if (b->jit_self != NULL && b->jit_clos == 1 && no != 0)
+        if (b->jit_self != NULL && b->jit_clos == 1 && no != 0 && (held == NULL || (uint32_t)JS_REF_COUNT(b->jit_self) > held[i]))
             im_reach(K, JIT_OBJVAL(b->jit_self), IE_ONLY, no, 0, 1);
     }
+    free(held);
     for (c = 0; c < IM_COSTS && !K->oom; c++)
         for (q = 0; q < K->nq[c] && !K->oom; q++) {
             uint32_t no = K->queue[c][q];
@@ -588,7 +640,8 @@ static void im_prune_site(JSImSave *K, JJSite *s)
         s->mega = 1;
     K->ndrop += lost;
     s->n = (uint8_t)n;
-    s->open = (uint8_t)lost;
+    /* a place that saw this many meets others in another run, and there is no compiler then to learn from it */
+    s->open = (uint8_t)(lost || n >= IM_OPEN_SHAPES);
 }
 
 static int im_prune_callee(JSImSave *K, JJCallee *t)
@@ -826,6 +879,15 @@ static void im_more_names(JSImSave *K)
             }
 }
 
+#if QJS_JIT_DEBUG
+/* Is it in one of the engine's tables that code uses? */
+static int im_own_data(const void *p)
+{
+    return ((const char *)p >= (const char *)qjs_ycls && (const char *)p < (const char *)(qjs_ycls + countof(qjs_ycls))) ||
+           ((const char *)p >= (const char *)qjs_ysite && (const char *)p < (const char *)(qjs_ysite + countof(qjs_ysite)));
+}
+#endif
+
 /* Compile `b` for another process and add it to the file. */
 static int im_make(JSImSave *K, JSFunctionBytecode *b, uint32_t pc, int framed, const uint16_t *types)
 {
@@ -945,14 +1007,15 @@ static int im_make(JSImSave *K, JSFunctionBytecode *b, uint32_t pc, int framed, 
         if (!ok)
             why = "a shape without a name";
     }
-    ok = ok && im_pack(&K->rec, IP_EXITS, o->exits, o->nexits) && im_pack(&K->rec, IP_SITES, o->sites, o->nsites) &&
-         im_pack(&K->rec, IP_MAPS, o->maps, o->nmaps) && im_pack(&K->rec, IP_WORDS, o->words, o->nwords) &&
-         im_pack(&K->rec, IP_SNAPS, o->snaps, o->nsnaps) && im_pack(&K->rec, IP_VOBJS, o->vobjs, o->nvobjs) &&
-         im_pack(&K->rec, IP_LRELOCS, o->lrelocs, o->nlrelocs);
+    ok = ok && im_sides(&K->rec, NULL, NULL, o);
     for (i = JJ_LINK_DEAD + 1; i < o->nlinks && ok; i++)
         if (!im_put_value(K, o->links[i].v, o->links[i].kind)) {
             why = "an address without a name";
             ok = 0;
+#if QJS_JIT_DEBUG
+            if (K->J->verify && o->links[i].kind == JLK_RAW && im_own_data((const void *)(uintptr_t)o->links[i].v))
+                abort();                /* the engine's own: im_lay does not know it */
+#endif
             K->nunnamed++;
             if (K->J->stats > 1)
                 fprintf(stderr, "jit: no name for address %llx kind %u\n", (unsigned long long)o->links[i].v, o->links[i].kind);
@@ -971,12 +1034,15 @@ static int im_make(JSImSave *K, JSFunctionBytecode *b, uint32_t pc, int framed, 
     if (ok) {
         m = &K->made[K->nmade];
         memset(m, 0, sizeof(*m));
-        m->lrel = malloc((o->nlrelocs + 1) * sizeof(JReloc));
+        m->lrel = malloc((o->nlrelocs + o->nshared + 1) * sizeof(JReloc));
         if (m->lrel == NULL) {
             ok = 0;
         } else {
             memcpy(m->lrel, o->lrelocs, o->nlrelocs * sizeof(JReloc));
             m->nlrel = o->nlrelocs;
+            m->shared = m->lrel + o->nlrelocs;
+            m->nshared = o->nshared;
+            memcpy(m->shared, o->shared, o->nshared * sizeof(JReloc));
             m->code = code;
             m->rec = rec;
             m->h.node = b->jit_no - 1;
@@ -1182,6 +1248,38 @@ static int im_write_links(JSImSave *K, uint32_t nhead, char *name, size_t size)
     return fclose(f) == 0 && ok;
 }
 
+/* Make the shared routines that the code calls; their code follows that of the pieces. */
+static int im_shared(JSImSave *K)
+{
+    uint32_t i, j, k, len;
+    size_t top = K->job->in.arena.top;
+
+    for (i = 0; i < K->nmade; i++)
+        for (j = 0; j < K->made[i].nshared; j++) {
+            uint32_t key = K->made[i].shared[j].helper;
+            const uint8_t *code;
+
+            for (k = 0; k < K->nshared && K->shared[k].key != key; k++)
+                ;
+            if (k < K->nshared) {
+                K->made[i].shared[j].helper = k;
+                continue;
+            }
+            code = jj_shared(&K->job->in.arena, &K->J->lay, key, &len);
+            if (code == NULL || !im_grow(K, &K->shared, sizeof(K->shared[0]), &K->cshared, K->nshared + 1))
+                return 0;
+            K->shared[k].key = key;
+            K->shared[k].len = len;
+            K->shared[k].code = K->code.n;
+            if (!im_put(&K->code, code, len))
+                return 0;
+            K->nshared++;
+            K->job->in.arena.top = top;
+            K->made[i].shared[j].helper = k;
+        }
+    return 1;
+}
+
 static int im_write(JSImSave *K)
 {
     JSImHead h;
@@ -1195,7 +1293,7 @@ static int im_write(JSImSave *K)
     int ok, fd;
 
     node = im_nodes(K, &nnode, &nroot);
-    ok = piece != NULL && atom_at != NULL && tmp != NULL && node != NULL && !K->oom;
+    ok = piece != NULL && atom_at != NULL && tmp != NULL && node != NULL && !K->oom && im_shared(K);
     for (i = 0; i < K->natom && ok; i++) {
         const JSString *s = K->ctx->rt->atom_array[K->atom[i]];
 
@@ -1234,6 +1332,10 @@ static int im_write(JSImSave *K)
             t += 8 * (size_t)e->ntab;
             recs += e->rec_len;
         }
+        for (i = 0; i < K->nshared; i++) {
+            K->shared[i].code_at = (uint32_t)c;
+            c = (c + K->shared[i].len + 15) & ~(size_t)15;
+        }
         memset(&h, 0, sizeof(h));
         memcpy(h.magic, IM_MAGIC, 8);
         h.build = im_build();
@@ -1241,12 +1343,16 @@ static int im_write(JSImSave *K)
         h.ntab = im_page(t);
         ok = h.ncode < (uint64_t)1 << 31 && h.ntab < (uint64_t)1 << 31 && (code = calloc(1, h.ncode + 1)) != NULL;
     }
+    for (i = 0; i < K->nshared && ok; i++)
+        memcpy(code + K->shared[i].code_at, K->code.p + K->shared[i].code, K->shared[i].len);
     for (i = 0; i < K->nmade && ok; i++) {
         const JSImMade *m = &K->made[i];
 
         memcpy(code + m->h.code_at, K->code.p + m->code, m->h.code_len);
         for (j = 0; j < m->nlrel && ok; j++)
             ok = jk_link(code + m->h.code_at + m->lrel[j].pos, (int64_t)(m->h.code_at + m->lrel[j].pos), (int64_t)(h.ncode + m->h.tab_at + 8 * (uint64_t)m->lrel[j].helper));
+        for (j = 0; j < m->nshared && ok; j++)
+            ok = im_call_shared(code + m->h.code_at + m->shared[j].pos, m->h.code_at + m->shared[j].pos, K->shared[m->shared[j].helper].code_at);
         piece[i] = m->h;
         piece[i].sum = im_hash(im_hash(1, code + m->h.code_at, m->h.code_len), K->rec.p + m->rec, m->h.rec_len);
     }
@@ -1382,6 +1488,7 @@ static void im_lessons_in(JSImSave *K)
                                 K->unused[k].fn = 0;
                     } else {
                         jit_learn(jf, v[i].pc, v[i].reason);
+                        jf->cold_ran |= v[i].reason == JX_COLD && v[i].count >= 16;
                     }
                 }
         }
@@ -1396,12 +1503,23 @@ static int im_step(uint32_t n)
     return k * 8 + (int)((uint64_t)n * 8 >> k & 7);
 }
 
+/* The count below which instructions that together ran `part` times ran each. */
+static double im_below(const double *few, double part)
+{
+    double below = 0;
+    int i;
+
+    for (i = 0; i < 33 * 8 && (below += few[i]) <= part; i++)
+        ;
+    return (double)((uint64_t)(8 + i % 8) << i / 8) / 8;
+}
+
 /* The counts of the blocks become those of all instructions, and `hot` follows from them: how much of the whole a call must be. */
 static void im_counts(JSImSave *K)
 {
     struct list_head *el;
-    double all = 0, few[33 * 8] = { 0 }, below = 0;     /* by how often one ran, eight steps for each doubling: how much that was */
-    const char *s = getenv("QJS_JIT_HOT"), *s1 = getenv("QJS_JIT_SMALL");
+    double all = 0, few[33 * 8] = { 0 };     /* by how often one ran, eight steps for each doubling: how much that was */
+    const char *s = getenv("QJS_JIT_HOT"), *s1 = getenv("QJS_JIT_SMALL"), *s2 = getenv("QJS_JIT_FEW");
     int i;
 
     list_for_each(el, &K->J->fns) {
@@ -1412,8 +1530,9 @@ static void im_counts(JSImSave *K)
 
         if (jf->cnt == NULL || b->regvm_code == NULL)
             continue;
-        /* what begins behind a branch, or where one goes to, and has no count was never compiled: it hardly ran */
-        for (pc = 0; pc < (uint32_t)b->regvm_len; pc = ins.next) {
+        /* what begins behind a branch, or where one goes to, and has no count was never compiled: it hardly ran, or it is taken to run as often as
+           what stands before it when a run came to such places */
+        for (pc = 0; pc < (uint32_t)b->regvm_len && !jf->cold_ran; pc = ins.next) {
             int32_t tgt, handler;
             int fall;
 
@@ -1442,9 +1561,8 @@ static void im_counts(JSImSave *K)
     K->all = all;
     K->J->count = 2;
     K->J->hot = all * (s != NULL ? atof(s) : IM_HOT);
-    for (i = 0; i < (int)countof(few) && (below += few[i]) <= all * (s1 != NULL ? atof(s1) : IM_SMALL); i++)
-        ;
-    K->J->small = (double)((uint64_t)(8 + i % 8) << i / 8) / 8;
+    K->J->small = im_below(few, all * (s1 != NULL ? atof(s1) : IM_SMALL));
+    K->J->few = im_below(few, all * (s2 != NULL ? atof(s2) : IM_FEW));
 }
 
 /* A program may run in a realm of its own beside that of what started it: the one where most was done. */
@@ -1549,6 +1667,7 @@ static void im_save_free(JSJit *J)
     free(K->atom);
     free(K->fact);
     free(K->made);
+    free(K->shared);
     while (K->nrx != 0)
         free(K->rx[--K->nrx].lrel);
     free(K->rx);

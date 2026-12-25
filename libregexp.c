@@ -2125,6 +2125,14 @@ static int get_class_atom(REParseState *s, REStringList *cr,
     return c;
 }
 
+static void re_emit_char(REParseState *s, int c)
+{
+    if (c <= 0xffff)
+        re_emit_op_u16(s, s->ignore_case ? REOP_char_i : REOP_char, c);
+    else
+        re_emit_op_u32(s, s->ignore_case ? REOP_char32_i : REOP_char32, c);
+}
+
 static int re_emit_range(REParseState *s, const CharRange *cr)
 {
     int len, i;
@@ -2135,6 +2143,8 @@ static int re_emit_range(REParseState *s, const CharRange *cr)
         return re_parse_error(s, "too many ranges");
     if (len == 0) {
         re_emit_op_u32(s, REOP_char32, -1);
+    } else if (len == 1 && cr->points[1] == cr->points[0] + 1) {
+        re_emit_char(s, cr->points[0]);
     } else {
         high = cr->points[cr->len - 1];
         if (high == UINT32_MAX)
@@ -2161,109 +2171,287 @@ static int re_emit_range(REParseState *s, const CharRange *cr)
     return 0;
 }
 
-static int re_string_cmp_len(const void *a, const void *b, void *arg)
+/* A string set as an automaton: strings with the same beginning share it, and equal ends are there once. State 0 is the end of the
+   set, and a state's edges go to states with lower numbers, so code written from the highest state down only jumps forward. */
+typedef struct REStrEdge {
+    uint32_t c;
+    int to;
+} REStrEdge;
+
+typedef struct REStrState {
+    int first, n;               /* its edges, by character */
+    bool accept;                /* a string ends here */
+    int fix;                    /* the places in the code that jump here, linked through their operands */
+    int next;                   /* the next one with the same hash */
+} REStrState;
+
+typedef struct REStrSet {
+    REStrEdge *pend;            /* edges of the states on the path to the current string's end */
+    REStrEdge *edge;
+    REStrState *st;
+    int *hash;
+    int npend, nedge, nst, hash_mask;
+} REStrSet;
+
+typedef struct REStrOrder { bool backward; } REStrOrder;
+
+static uint32_t re_str_at(const REString *p, uint32_t i, bool backward)
 {
-    REString *p1 = *(REString **)a;
-    REString *p2 = *(REString **)b;
-    return (p1->len < p2->len) - (p1->len > p2->len);
+    return p->buf[backward ? p->len - 1 - i : i];
 }
 
-static void re_emit_char(REParseState *s, int c)
+static int re_str_cmp(const void *a, const void *b, void *arg)
 {
-    if (c <= 0xffff)
-        re_emit_op_u16(s, s->ignore_case ? REOP_char_i : REOP_char, c);
-    else
-        re_emit_op_u32(s, s->ignore_case ? REOP_char32_i : REOP_char32, c);
+    const REString *p1 = *(REString *const *)a, *p2 = *(REString *const *)b;
+    bool backward = ((REStrOrder *)arg)->backward;
+    uint32_t i, n = p1->len < p2->len ? p1->len : p2->len, c1, c2;
+
+    for (i = 0; i < n; i++) {
+        c1 = re_str_at(p1, i, backward);
+        c2 = re_str_at(p2, i, backward);
+        if (c1 != c2)
+            return c1 < c2 ? -1 : 1;
+    }
+    return (p1->len > p2->len) - (p1->len < p2->len);
 }
 
-static int re_emit_string_list(REParseState *s, const REStringList *sl)
+/* The state with the pending edges from `from` on; an equal one if there is one and `share`. */
+static int re_str_state(REStrSet *t, int from, bool accept, bool share)
 {
-    REString **tab, *p;
-    int i, j, split_pos, last_match_pos, n;
-    bool has_empty_string, is_last;
-    
-    //    re_string_list_dump("sl", sl);
+    int n = t->npend - from, i, k;
+    uint32_t h = accept;
+
+    t->npend = from;
+    if (n == 0 && accept && share)
+        return 0;
+    for (i = 0; i < n; i++)
+        h = (h * 263 + t->pend[from + i].c) * 263 + t->pend[from + i].to;
+    h = hash32(h) & t->hash_mask;
+    if (share)
+        for (k = t->hash[h]; k >= 0; k = t->st[k].next)
+            if (t->st[k].n == n && t->st[k].accept == accept &&
+                !memcmp(t->edge + t->st[k].first, t->pend + from, n * sizeof(t->pend[0])))
+                return k;
+    k = t->nst++;
+    t->st[k].first = t->nedge;
+    t->st[k].n = n;
+    t->st[k].accept = accept;
+    t->st[k].fix = -1;
+    t->st[k].next = t->hash[h];
+    t->hash[h] = k;
+    memcpy(t->edge + t->nedge, t->pend + from, n * sizeof(t->pend[0]));
+    t->nedge += n;
+    return k;
+}
+
+static bool re_ranges_have(const CharRange *cr, uint32_t c)
+{
+    int lo = 0, hi = cr->len / 2 - 1, m;
+
+    while (lo <= hi) {
+        m = (lo + hi) / 2;
+        if (c < cr->points[2 * m])
+            hi = m - 1;
+        else if (c >= cr->points[2 * m + 1])
+            lo = m + 1;
+        else
+            return true;
+    }
+    return false;
+}
+
+/* The place at `pos` in the code, an operand, jumps to state k. */
+static void re_str_goto(REStrSet *t, REParseState *s, int op, int k)
+{
+    t->st[k].fix = re_emit_op_u32(s, op, t->st[k].fix);
+}
+
+/* A state's code: one of the characters of cr, then on to state `to`; if that fails, what follows. */
+static int re_str_step(REStrSet *t, REParseState *s, const CharRange *cr, int k, int to, bool last, bool backward)
+{
+    int split = -1;
+
+    if (!last)
+        split = re_emit_op_u32(s, REOP_split_next_first, 0);
+    else if (t->st[k].accept)
+        re_str_goto(t, s, REOP_split_next_first, 0);
+    if (backward)
+        re_emit_op(s, REOP_prev);
+    if (re_emit_range(s, cr))
+        return -1;
+    if (backward)
+        re_emit_op(s, REOP_prev);
+    if (!last || to != k - 1)
+        re_str_goto(t, s, REOP_goto, to);
+    if (dbuf_error(&s->byte_code))
+        return re_parse_out_of_memory(s);
+    if (split >= 0)
+        put_u32(s->byte_code.buf + split, s->byte_code.size - (split + 4));
+    return 0;
+}
+
+static void re_str_land(REStrSet *t, REParseState *s, int k)
+{
+    int pos = t->st[k].fix, next;
+
+    while (pos != -1) {
+        next = get_u32(s->byte_code.buf + pos);
+        put_u32(s->byte_code.buf + pos, s->byte_code.size - (pos + 4));
+        pos = next;
+    }
+}
+
+/* The longest string is tried first, then the shorter ones it begins with. */
+static int re_emit_string_list(REParseState *s, const REStringList *sl, bool backward)
+{
+    REString **tab = NULL, *p;
+    REStrOrder order = { backward };
+    REStrSet t;
+    CharRange cr, rest;
+    int *start = NULL, i, j, k, n, len, prev_len, common, left, ret = -1;
+    uint32_t total = 1, maxlen = 0, c, from;
+    bool *accept;
+
     if (sl->n_strings == 0) {
         /* simple case: only characters */
+        if (backward)
+            re_emit_op(s, REOP_prev);
         if (re_emit_range(s, &sl->cr))
             return -1;
-    } else {
-        /* at least one string list is present : match the longest ones first */
-        /* XXX: add a new op_switch opcode to compile as a trie */
-        tab = lre_realloc(s->opaque, NULL, sizeof(tab[0]) * sl->n_strings);
-        if (!tab) {
-            re_parse_out_of_memory(s);
-            return -1;
+        if (backward)
+            re_emit_op(s, REOP_prev);
+        return 0;
+    }
+    memset(&t, 0, sizeof(t));
+    cr_init(&cr, s->opaque, lre_realloc);
+    cr_init(&rest, s->opaque, lre_realloc);
+    tab = lre_realloc(s->opaque, NULL, sizeof(tab[0]) * sl->n_strings);
+    if (!tab)
+        goto out_of_memory;
+    n = 0;
+    for (i = 0; i < sl->hash_size; i++)
+        for (p = sl->hash_table[i]; p != NULL; p = p->next) {
+            tab[n++] = p;
+            if (p->len > maxlen)
+                maxlen = p->len;
+            if (p->len > (1 << 24) - total)
+                goto out_of_memory;
+            total += p->len;
         }
-        has_empty_string = false;
-        n = 0;
-        for(i = 0; i < sl->hash_size; i++) {
-            for(p = sl->hash_table[i]; p != NULL; p = p->next) {
-                if (p->len == 0) {
-                    has_empty_string = true;
-                } else {
-                    tab[n++] = p;
-                }
-            }
-        }
-        assert(n <= sl->n_strings);
-        
-        rqsort(tab, n, sizeof(tab[0]), re_string_cmp_len, NULL);
+    assert(n <= sl->n_strings);
+    rqsort(tab, n, sizeof(tab[0]), re_str_cmp, &order);
 
-        last_match_pos = -1;
-        for(i = 0; i < n; i++) {
-            p = tab[i];
-            is_last = !has_empty_string && sl->cr.len == 0 && i == (n - 1);
-            if (!is_last)
-                split_pos = re_emit_op_u32(s, REOP_split_next_first, 0);
-            else
-                split_pos = 0;
-            for(j = 0; j < p->len; j++) {
-                re_emit_char(s, p->buf[j]);
-            }
-            if (!is_last) {
-                last_match_pos = re_emit_op_u32(s, REOP_goto, last_match_pos);
-                /* the positions to patch are only valid if all the byte code
-                   could be emitted */
-                if (dbuf_error(&s->byte_code))
-                    goto out_of_memory;
-                put_u32(s->byte_code.buf + split_pos, s->byte_code.size - (split_pos + 4));
-            }
-        }
+    for (t.hash_mask = 15; t.hash_mask < total && t.hash_mask < 4095;)
+        t.hash_mask = t.hash_mask * 2 + 1;
+    t.pend = lre_realloc(s->opaque, NULL, sizeof(t.pend[0]) * total);
+    t.edge = lre_realloc(s->opaque, NULL, sizeof(t.edge[0]) * total);
+    t.st = lre_realloc(s->opaque, NULL, sizeof(t.st[0]) * (total + 1));
+    t.hash = lre_realloc(s->opaque, NULL, sizeof(t.hash[0]) * (t.hash_mask + 1));
+    start = lre_realloc(s->opaque, NULL, (sizeof(start[0]) + sizeof(accept[0])) * (maxlen + 1));
+    if (!t.pend || !t.edge || !t.st || !t.hash || !start)
+        goto out_of_memory;
+    accept = (bool *)(start + maxlen + 1);
+    memset(t.hash, 0xff, sizeof(t.hash[0]) * (t.hash_mask + 1));
+    memset(&t.st[0], 0, sizeof(t.st[0]));
+    t.st[0].accept = true;
+    t.st[0].fix = -1;
+    t.nst = 1;
 
-        if (sl->cr.len != 0) {
-            /* char range */
-            is_last = !has_empty_string;
-            if (!is_last)
-                split_pos = re_emit_op_u32(s, REOP_split_next_first, 0);
-            else
-                split_pos = 0; /* not used */
-            if (re_emit_range(s, &sl->cr))
-                goto fail;
-            if (!is_last) {
-                if (dbuf_error(&s->byte_code))
-                    goto out_of_memory;
-                put_u32(s->byte_code.buf + split_pos, s->byte_code.size - (split_pos + 4));
-            }
+    start[0] = 0;
+    accept[0] = false;
+    prev_len = 0;
+    for (i = 0; i <= n; i++) {
+        p = i < n ? tab[i] : NULL;
+        len = p ? p->len : 0;
+        for (common = 0; common < len && common < prev_len; common++)
+            if (re_str_at(p, common, backward) != re_str_at(tab[i - 1], common, backward))
+                break;
+        /* the states behind the common beginning are complete */
+        for (j = prev_len; j > common; j--) {
+            k = re_str_state(&t, start[j], accept[j], true);
+            t.pend[t.npend].c = re_str_at(tab[i - 1], j - 1, backward);
+            t.pend[t.npend++].to = k;
         }
+        if (!p)
+            break;
+        for (j = common + 1; j <= len; j++) {
+            start[j] = t.npend;
+            /* one character is a string of its own when it is in the ranges */
+            accept[j] = j == 1 && re_ranges_have(&sl->cr, re_str_at(p, 0, backward));
+        }
+        accept[len] = true;
+        prev_len = len;
+    }
 
-        /* patch the 'goto match' */
+    /* the ranges without the characters that also start a string */
+    for (i = j = 0; i < sl->cr.len; i += 2) {
+        from = sl->cr.points[i];
+        while (j < t.npend && t.pend[j].c < from)
+            j++;
+        for (; j < t.npend && (c = t.pend[j].c) < sl->cr.points[i + 1]; j++) {
+            if (c > from && cr_add_interval(&rest, from, c))
+                goto out_of_memory;
+            from = c + 1;
+        }
+        if (from < sl->cr.points[i + 1] && cr_add_interval(&rest, from, sl->cr.points[i + 1]))
+            goto out_of_memory;
+    }
+    k = re_str_state(&t, 0, accept[0], false);
+
+    for (; k > 0; k--) {
+        REStrEdge *e = t.edge + t.st[k].first;
+        bool last_rest = k == t.nst - 1 && rest.len != 0;
+
         if (dbuf_error(&s->byte_code))
             goto out_of_memory;
-        while (last_match_pos != -1) {
-            int next_pos = get_u32(s->byte_code.buf + last_match_pos);
-            put_u32(s->byte_code.buf + last_match_pos, s->byte_code.size - (last_match_pos + 4));
-            last_match_pos = next_pos;
+        re_str_land(&t, s, k);
+        n = t.st[k].n;
+        /* the characters that lead to the same state are one class; the state that comes next in the code is last */
+        for (left = n; left > 0;) {
+            int to = -1;
+            bool more = false;
+
+            for (i = 0; i < n; i++)
+                if (e[i].to >= 0 && (to < 0 || e[i].to < to) && e[i].to != k - 1)
+                    to = e[i].to;
+            if (to < 0)
+                to = k - 1;
+            cr.len = 0;
+            for (i = 0; i < n; i++) {
+                if (e[i].to == to) {
+                    c = e[i].c;
+                    if (cr.len != 0 && cr.points[cr.len - 1] == c)
+                        cr.points[cr.len - 1] = c + 1;
+                    else if (cr_add_interval(&cr, c, c + 1))
+                        goto out_of_memory;
+                    e[i].to = -1;
+                    left--;
+                }
+            }
+            more = left > 0 || last_rest;
+            if (re_str_step(&t, s, &cr, k, to, !more, backward))
+                goto done;
         }
-        
-        lre_realloc(s->opaque, tab, 0);
+        if (last_rest && re_str_step(&t, s, &rest, k, 0, true, backward))
+            goto done;
     }
-    return 0;
- out_of_memory:
-    re_parse_out_of_memory(s);
- fail:
+    if (dbuf_error(&s->byte_code))
+        goto out_of_memory;
+    re_str_land(&t, s, 0);
+    ret = 0;
+ done:
+    lre_realloc(s->opaque, start, 0);
+    lre_realloc(s->opaque, t.hash, 0);
+    lre_realloc(s->opaque, t.st, 0);
+    lre_realloc(s->opaque, t.edge, 0);
+    lre_realloc(s->opaque, t.pend, 0);
     lre_realloc(s->opaque, tab, 0);
-    return -1;
+    cr_free(&cr);
+    cr_free(&rest);
+    return ret;
+ out_of_memory:
+    ret = re_parse_out_of_memory(s);
+    goto done;
 }
 
 static int re_parse_nested_class(REParseState *s, REStringList *cr, const uint8_t **pp);
@@ -2451,13 +2639,13 @@ static int re_parse_nested_class(REParseState *s, REStringList *cr, const uint8_
     return -1;
 }
 
-static int re_parse_char_class(REParseState *s, const uint8_t **pp)
+static int re_parse_char_class(REParseState *s, const uint8_t **pp, bool backward)
 {
     REStringList cr_s, *cr = &cr_s;
 
     if (re_parse_nested_class(s, cr, pp))
         return -1;
-    if (re_emit_string_list(s, cr))
+    if (re_emit_string_list(s, cr, backward))
         goto fail;
     re_string_list_free(cr);
     return 0;
@@ -3068,12 +3256,8 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
     case '[':
         last_atom_start = s->byte_code.size;
         last_capture_count = s->capture_count;
-        if (is_backward_dir)
-            re_emit_op(s, REOP_prev);
-        if (re_parse_char_class(s, &p))
+        if (re_parse_char_class(s, &p, is_backward_dir))
             return -1;
-        if (is_backward_dir)
-            re_emit_op(s, REOP_prev);
         break;
     case ']':
     case '}':
@@ -3088,21 +3272,20 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
     normal_char:
         last_atom_start = s->byte_code.size;
         last_capture_count = s->capture_count;
-        if (is_backward_dir)
-            re_emit_op(s, REOP_prev);
-        if (c >= CLASS_RANGE_BASE) {
-            int ret = 0;
-            /* optimize the common 'space' tests */
-            if (c == (CLASS_RANGE_BASE + CHAR_RANGE_s)) {
-                re_emit_op(s, REOP_space);
-            } else if (c == (CLASS_RANGE_BASE + CHAR_RANGE_S)) {
-                re_emit_op(s, REOP_not_space);
-            } else {
-                ret = re_emit_string_list(s, cr);
-            }
+        if (c >= CLASS_RANGE_BASE && c != (CLASS_RANGE_BASE + CHAR_RANGE_s) && c != (CLASS_RANGE_BASE + CHAR_RANGE_S)) {
+            int ret = re_emit_string_list(s, cr, is_backward_dir);
+
             re_string_list_free(cr);
             if (ret)
                 return -1;
+            break;
+        }
+        if (is_backward_dir)
+            re_emit_op(s, REOP_prev);
+        if (c >= CLASS_RANGE_BASE) {
+            /* optimize the common 'space' tests */
+            re_emit_op(s, c == (CLASS_RANGE_BASE + CHAR_RANGE_s) ? REOP_space : REOP_not_space);
+            re_string_list_free(cr);
         } else {
             if (s->ignore_case)
                 c = lre_canonicalize(c, s->is_unicode);
@@ -3880,6 +4063,103 @@ static bool lre_op_target(const uint8_t *code, size_t pos, int *ptarget)
 
 #define LRE_UNIT_SETS_MAX 8
 #define LRE_UNIT_STATES 64
+
+/* Add the units from lo to hi to at most LRE_WIDE_RANGES ranges in order; when there is no room, the two closest ones become one. */
+static int lre_wide_add(uint16_t (*r)[2], int n, uint32_t lo, uint32_t hi)
+{
+    uint16_t t[LRE_WIDE_RANGES + 1][2];
+    int i, k = 0, at = 0, gap, best;
+
+    lo = lo < 0x100 ? 0x100 : lo;
+    hi = hi > 0xffff ? 0xffff : hi;
+    if (lo > hi)
+        return n;
+    for (i = 0; i < n && r[i][0] <= lo; i++)
+        ;
+    memcpy(t, r, i * sizeof(t[0]));
+    t[i][0] = lo;
+    t[i][1] = hi;
+    memcpy(t + i + 1, r + i, (n - i) * sizeof(t[0]));
+    n++;
+    for (i = 1; i < n; i++) {
+        if (t[i][0] <= t[k][1] + 1) {
+            if (t[i][1] > t[k][1])
+                t[k][1] = t[i][1];
+        } else {
+            k++;
+            t[k][0] = t[i][0];
+            t[k][1] = t[i][1];
+        }
+    }
+    n = k + 1;
+    if (n > LRE_WIDE_RANGES) {
+        for (i = 1, best = INT_MAX; i < n; i++) {
+            gap = t[i][0] - t[i - 1][1];
+            if (gap < best) {
+                best = gap;
+                at = i;
+            }
+        }
+        t[at - 1][1] = t[at][1];
+        memmove(t + at, t + at + 1, (n - at - 1) * sizeof(t[0]));
+        n--;
+    }
+    memcpy(r, t, n * sizeof(t[0]));
+    return n;
+}
+
+static int lre_first_wide_scan(const uint8_t *code, size_t code_len, size_t pos, uint16_t (*r)[2], int n, int depth)
+{
+    static const uint16_t spaces[][2] = { { 0x1680, 0x1680 }, { 0x2000, 0x200a }, { 0x2028, 0x2029 }, { 0x202f, 0x202f }, { 0x205f, 0x205f }, { 0x3000, 0x3000 }, { 0xfeff, 0xfeff } };
+    size_t len;
+    int target, i;
+
+    for (;;) {
+        if (depth > 24 || pos >= code_len || !re_checked_op_len(code + pos, code_len - pos, &len))
+            return -1;
+        switch (code[pos]) {
+        case REOP_save_start: case REOP_save_end: case REOP_save_reset: case REOP_set_i32: case REOP_set_char_pos:
+            pos += len;
+            continue;
+        case REOP_goto:
+            if (!lre_op_target(code, pos, &target) || target <= (int)pos)
+                return -1;
+            pos = target;
+            continue;
+        case REOP_split_goto_first: case REOP_split_next_first:
+            if (!lre_op_target(code, pos, &target) || target <= (int)pos)
+                return -1;
+            n = lre_first_wide_scan(code, code_len, pos + len, r, n, depth + 1);
+            if (n < 0)
+                return -1;
+            pos = target;
+            depth++;
+            continue;
+        case REOP_char: return lre_wide_add(r, n, get_u16(code + pos + 1), get_u16(code + pos + 1));
+        case REOP_char32: return lre_wide_add(r, n, get_u32(code + pos + 1), get_u32(code + pos + 1));
+        case REOP_range:
+            for (i = 0; i < get_u16(code + pos + 1); i++)
+                n = lre_wide_add(r, n, get_u16(code + pos + 3 + i * 4), get_u16(code + pos + 5 + i * 4));
+            return n;
+        case REOP_range32:
+            for (i = 0; i < get_u16(code + pos + 1); i++)
+                n = lre_wide_add(r, n, get_u32(code + pos + 3 + i * 8), get_u32(code + pos + 7 + i * 8));
+            return n;
+        case REOP_space:
+            for (i = 0; i < (int)countof(spaces); i++)
+                n = lre_wide_add(r, n, spaces[i][0], spaces[i][1]);
+            return n;
+        default: return -1;
+        }
+    }
+}
+
+/* Ranges that hold every unit above 255 a match entered at `entry` can start with. Their number, or -1 when they are not known. For patterns not
+   in Unicode mode. */
+int lre_first_wide(const uint8_t *bc_buf, uint32_t entry, uint16_t r[LRE_WIDE_RANGES][2])
+{
+    return lre_first_wide_scan(bc_buf + RE_HEADER_LEN, get_u32(bc_buf + RE_HEADER_BYTECODE_LEN), entry, r, 0, 0);
+}
 
 /* The bytecode is run on every text at once: `cur` holds the places in it that can be reached before unit k. Assertions are taken to
    hold and both ways of a branch are followed, so a set can be too large but never too small. */

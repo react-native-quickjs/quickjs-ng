@@ -102,7 +102,7 @@ typedef struct JSJitCode {
     JSJitVObj *vobjs;
     uint64_t *consts;
     JSJitPatch *patches;
-    uint32_t nexits, nsites, npatches, nvobjs, exits_at;
+    uint32_t nexits, nsites, npatches, nvobjs, exits_at, frame_size;
     int32_t save_at;                /* the frame's save area, from the frame pointer */
     JSFunctionBytecode **fns;       /* the functions snapshots name by number */
     uint32_t nfns;
@@ -152,6 +152,7 @@ typedef struct JSJitFn {
     uint8_t selfbits;               /* what does not hold in the JS versions of builtins compiled into it: 1 a check moved out of the loop, 2 the
                                        range test before it, 4 the loop's other tests (JX_LOOP, JX_LOOP2), 8 what they are used on at all */
     uint8_t nselfs;                 /* exits in them for another reason */
+    uint8_t cold_ran;               /* for the file: a run came to places that the training has no count of */
     uint32_t ways;                  /* the shapes and functions its instructions met in the run the profile is from */
     uint8_t made, nloop;            /* it was compiled in this run: 1 from its start; loops entered on their own: */
     uint32_t loop[8];
@@ -251,7 +252,7 @@ typedef struct JSJit {
     JSRegRun *br_f;
     JSJitFn *br_fn;
     uint32_t br_pc, br_next;
-    JSValue selfs[9], selfb[9];     /* ... and the builtins they stand for, which a backtrace names */
+    JSValue selfs[12], selfb[12];   /* ... and the builtins they stand for, which a backtrace names */
     /* one object for each regexp literal whose own objects nobody sees; it keeps its bytecode, so `bc` names it. `lits_busy`: one is in use */
     struct { const void *bc; JSContext *ctx; JSValue re; } lits[JIT_LITS];
     uint8_t lits_busy;
@@ -270,7 +271,7 @@ typedef struct JSJit {
     struct JSImSave *save;          /* code compiled for later runs, and from an earlier one (quickjs-jit-image.inc); NULL: none */
     struct JSJitImage *image;
     uint8_t count;                  /* JJInput.count */
-    double hot, small;
+    double hot, small, few;
     int inl;                        /* how much code for a file may take in from other functions; 0: as much as other code */
     const char *record;             /* the file this run's profile goes to; then functions that are freed leave their part behind: */
     uint8_t *gone;
@@ -1854,7 +1855,11 @@ static JSValue jit_run_levels(JSContext *ctx, JitState *x, int n, JSValue *args,
         }
     }
     jit_unhold(rt, x);
-    if (!JS_IsException(ret)) {
+    if (JS_IsException(ret)) {
+        /* thrown in there: the interpreter does not get to unwind the frames between, as it does for what it runs itself */
+        for (; f != root; f = f->caller)
+            regvm_light_free(rt, f);
+    } else {
         ip = jit_code_at(f->b, x->co->snaps[x->lv[m]].pc);
         REGVM_GO((uint8_t *)ip, f->fr, f, f->b->realm, f->jk);
         ret = root->ret;
@@ -1867,10 +1872,6 @@ static JSValue jit_run_levels(JSContext *ctx, JitState *x, int n, JSValue *args,
         if (!JS_IsException(ret))
             js_learn_instance_cap(root->b, ret);
     }
-    if (m > 0 && JS_IsException(ret))
-        /* the interpreter did not get to leave these */
-        for (; f != root; f = f->caller)
-            regvm_light_free(rt, f);
     jit_light_drop(rt, root, prev);
     return ret;
 oom:
@@ -2070,12 +2071,32 @@ static JSValue jit_state_run(JSContext *ctx, JitState *x, uint32_t nargs, JSJitE
     return ret;
 }
 
-/* Compiled code cannot go on. The stub it left by is the one before `from`: they are behind one another, in the order of the exits. `regs` is what
-   the registers held. */
-static JSValue js_jit_exit(JSContext *ctx, JSJitRegs *regs, void **fp, const uint8_t *from)
+/* Which exit the code left by: the stubs are behind one another, in the order of the exits, and `from` is behind the one that called, or on x86-64
+   behind the call of its group; `sp` is what the stack pointer was then. */
+static uint32_t jit_exit_no(const JSJitCode *co, void **fp, const uint8_t *from, void **sp)
+{
+    uint32_t at = (uint32_t)(from - co->code - co->exits_at), g, end;
+
+#if JJ_X64
+    g = (at - 1) / (JJ_EXIT_GROUP + JJ_EXIT_CALL);
+    end = (g + 1) * JJ_EXIT_GROUP;
+    if (end > co->nexits)
+        end = co->nexits;
+    return end - (uint32_t)((void **)((uint8_t *)fp - co->frame_size) - sp);
+#else
+    (void)fp;
+    (void)sp;
+    (void)g;
+    (void)end;
+    return at / JJ_EXIT_BYTES - 1;
+#endif
+}
+
+/* Compiled code cannot go on. `regs` is what the registers held. */
+static JSValue js_jit_exit(JSContext *ctx, JSJitRegs *regs, void **fp, const uint8_t *from, void **sp)
 {
     JSJitCode *co = (JSJitCode *)fp[-1];
-    JSJitExit *q = &co->exits[(uint32_t)(from - co->code - co->exits_at) / JJ_EXIT_BYTES - 1];
+    JSJitExit *q = &co->exits[jit_exit_no(co, fp, from, sp)];
     JitState x;
     uint32_t nargs;
 

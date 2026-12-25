@@ -41,11 +41,13 @@ static const uint8_t rx_arg[] = JJ_ARG_REGS;
 enum { W_SP, W_BP, W_CP, W_RPC, W_A, W_B, W_OLD, W_SAVE };
 typedef struct RxRegs { StackElem *sp, *bp; const uint8_t *cptr; uint64_t rpc; } RxRegs;    /* the first four, for helpers */
 
-#define RX_NFIRST 128
+#define RX_NFIRST 512
+#define RX_FIRSTDEPTH 100
 #define RX_NALT 32
 #define RX_ALTDEPTH 8
 #define RX_ALTSPAN 256
-#define RX_NIV 8
+#define RX_NIV 5
+#define RX_MAPTOP 0x20000u       /* a map has the characters below */
 
 /* Characters a test accepts. */
 typedef struct RxSet {
@@ -55,9 +57,11 @@ typedef struct RxSet {
     uint8_t niv;
     uint32_t val;
     int iv[RX_NIV][2];          /* AB_IV: the intervals above 255 */
-    int apc;
+    int apc;                    /* the atom, or -1 */
+    uint32_t map, top;          /* AB_MAP: its place in the data, and the first character it does not have */
+    uint8_t more;               /* there are accepted characters behind the map */
 } RxSet;
-enum { AB_NONE, AB_ALL, AB_DOT, AB_VAL, AB_IV, AB_CALL };
+enum { AB_NONE, AB_ALL, AB_DOT, AB_VAL, AB_IV, AB_MAP, AB_CALL };
 
 enum { CO_GROW, CO_POLL, CO_ATOM };
 typedef struct RxCold { uint8_t kind; uint32_t label, back, fail, n; int32_t tab; } RxCold;
@@ -75,6 +79,9 @@ typedef struct RX {
     JJ_VEC(uint8_t) data;
     JJ_VEC(uint32_t) bases;
     JJ_VEC(RxCold) cold;
+    JJ_VEC(uint32_t) maps;      /* place and size of each map in the data */
+    uint64_t *bits;             /* room for a map while it is made */
+    uint8_t *mapbuf;
     uint32_t no_match, undo, ret, ret_mem, ret_time;
     int32_t word_tab;
     int failed;
@@ -408,11 +415,27 @@ static int rx_prepass(RX *x)
     return 1;
 }
 
+/* The intervals of the class at p, both ends inside. */
+static int rx_ranges(const uint8_t *p, uint32_t (*iv)[2], int max)
+{
+    int n = get_u16(p + 1), i, big = p[0] == REOP_range32 || p[0] == REOP_range32_i;
+
+    if (n > max)
+        return -1;
+    for (i = 0; i < n; i++) {
+        iv[i][0] = big ? get_u32(p + 3 + i * 8) : get_u16(p + 3 + i * 4);
+        iv[i][1] = big ? get_u32(p + 7 + i * 8) : get_u16(p + 5 + i * 4);
+        if (!big && iv[i][1] == 0xffff)
+            iv[i][1] = 0xffffffffu;     /* this last bound means "and above" */
+    }
+    return n;
+}
+
 /* The characters a match from q on can start with, as intervals. 0 when it can be empty, folds case, or is not a plain set. */
 static int rx_first_set(RX *x, int q, uint32_t (*iv)[2], int *n, int depth)
 {
     const uint8_t *code = x->code;
-    int a, e, i, k, steps;
+    int a, e, k, steps;
 
     for (steps = 0; steps < 64 && q >= 0 && q < x->len; steps++) {
         int op = code[q];
@@ -429,7 +452,7 @@ static int rx_first_set(RX *x, int q, uint32_t (*iv)[2], int *n, int depth)
             continue;
         case REOP_split_next_first: case REOP_split_goto_first:
             k = q + 5 + (int32_t)get_u32(code + q + 1);
-            if (depth > 24 || k <= q || rx_run_of(code, q, &a, &e))
+            if (depth > RX_FIRSTDEPTH || k <= q || rx_run_of(code, q, &a, &e))
                 return 0;
             return rx_first_set(x, q + 5, iv, n, depth + 1) && rx_first_set(x, k, iv, n, depth + 1);
         case REOP_char: case REOP_char32:
@@ -439,15 +462,10 @@ static int rx_first_set(RX *x, int q, uint32_t (*iv)[2], int *n, int depth)
             (*n)++;
             return 1;
         case REOP_range: case REOP_range32:
-            k = get_u16(code + q + 1);
-            if (k == 0 || *n + k > RX_NFIRST)
+            k = rx_ranges(code + q, iv + *n, RX_NFIRST - *n);
+            if (k <= 0)
                 return 0;
-            for (i = 0; i < k; i++, (*n)++) {
-                iv[*n][0] = op == REOP_range ? get_u16(code + q + 3 + i * 4) : get_u32(code + q + 3 + i * 8);
-                iv[*n][1] = op == REOP_range ? get_u16(code + q + 5 + i * 4) : get_u32(code + q + 7 + i * 8);
-                if (op == REOP_range && i == k - 1 && iv[*n][1] == 0xffff)
-                    iv[*n][1] = 0xffffffffu;            /* the last bound means "and above" */
-            }
+            *n += k;
             return 1;
         default:
             return 0;
@@ -460,6 +478,8 @@ static int rx_disjoint(uint32_t (*a)[2], int n, uint32_t (*b)[2], int m)
 {
     int i, k;
 
+    if (n * m > 20000)
+        return 0;                       /* not worth the look */
     for (i = 0; i < n; i++)
         for (k = 0; k < m; k++)
             if (a[i][0] <= b[k][1] && b[k][0] <= a[i][1])
@@ -653,7 +673,74 @@ static void rx_set_add(RxSet *s, uint32_t lo, uint32_t hi)
     s->iv[s->niv++][1] = (int)(hi > 0x10ffff ? 0x10ffff : hi);
 }
 
-static void rx_set_of(const RX *x, int apc, RxSet *s)
+/* The set as a map: for every 64 characters the number of a word, whose bits are those characters. Leaves the set as it is when there are too
+   many different words. */
+static void rx_set_map(RX *x, RxSet *s, uint32_t (*iv)[2], int n)
+{
+    uint32_t top = 0, nidx, nw = 0, size, i, k, c, hi;
+    uint64_t *bits, *word;
+    uint8_t *m;
+
+    for (i = 0; i < (uint32_t)n; i++) {
+        if (iv[i][0] >= RX_MAPTOP) {
+            s->more = 1;
+            continue;
+        }
+        hi = iv[i][1];
+        if (hi >= RX_MAPTOP) {
+            s->more = 1;
+            hi = RX_MAPTOP - 1;
+        }
+        if (hi >= top)
+            top = hi + 1;
+    }
+    nidx = (top + 63) / 64;
+    if (x->bits == NULL) {
+        x->bits = jj_alloc_raw(x->a, RX_MAPTOP / 8);
+        x->mapbuf = jj_alloc_raw(x->a, RX_MAPTOP / 64 + 256 * 8);
+    }
+    bits = x->bits;
+    m = x->mapbuf;
+    if (bits == NULL || m == NULL || top == 0)
+        return;
+    memset(bits, 0, (size_t)nidx * 8);
+    memset(m, 0, (size_t)nidx + 8);
+    for (i = 0; i < (uint32_t)n; i++)
+        for (c = iv[i][0]; c <= iv[i][1] && c < top;)
+            if ((c & 63) == 0 && c + 63 <= iv[i][1]) {
+                bits[c >> 6] = ~(uint64_t)0;
+                c += 64;
+            } else {
+                bits[c >> 6] |= (uint64_t)1 << (c & 63);
+                c++;
+            }
+    size = (nidx + 7) & ~7u;
+    word = (uint64_t *)(void *)(m + size);
+    for (i = 0; i < nidx; i++) {
+        for (k = nw; k > 0 && word[k - 1] != bits[i]; k--)
+            ;
+        if (k == 0) {
+            if (nw == 256)
+                return;
+            word[nw++] = bits[i];
+            k = nw;
+        }
+        m[i] = (uint8_t)(k - 1);
+    }
+    s->above = AB_MAP;
+    s->top = nidx * 64;
+    size += nw * 8;
+    for (i = 0; i < x->maps.n; i += 2)
+        if (x->maps.v[i + 1] == size && !memcmp(x->data.v + x->maps.v[i], m, size)) {
+            s->map = x->maps.v[i];
+            return;
+        }
+    s->map = rx_data(x, m, size, 8);
+    if (!jj_push(x->a, &x->maps, s->map) || !jj_push(x->a, &x->maps, size))
+        x->failed = 1;
+}
+
+static void rx_set_of(RX *x, int apc, RxSet *s)
 {
     const uint8_t *p = x->code + apc;
     uint32_t c;
@@ -698,6 +785,12 @@ static void rx_set_of(const RX *x, int apc, RxSet *s)
                 s->above = AB_ALL;
             else
                 rx_set_add(s, lo, hi);
+        }
+        if (s->above == AB_CALL && x->w == 16) {
+            uint32_t (*iv)[2] = jj_alloc_raw(x->a, ((size_t)n + 1) * sizeof(*iv));
+
+            if (iv != NULL)
+                rx_set_map(x, s, iv, rx_ranges(p, iv, n));
         }
         return;
     default:
@@ -784,6 +877,33 @@ static void rx_test(RX *x, const RxSet *s, int32_t tab, uint32_t fail)
                 ja_bind(A_, ok);
                 return;
             }
+            ja_jmp(A_, ok);
+            ja_bind(A_, low);
+            goto below;
+        }
+        if (s->above == AB_MAP) {
+            uint32_t low = ja_label(A_), out = fail;
+
+            ja_cmpi(A_, 0, R_C, 256);
+            ja_jcc(A_, JCC_B, low);
+            if (s->top <= (x->pair ? 0x10ffffu : 0xffffu)) {
+                if (s->more && s->apc < 0)
+                    out = ok;
+                else if (s->more)
+                    out = rx_cold(x, CO_ATOM, fail, (uint32_t)s->apc, tab);
+                ja_cmpi(A_, 0, R_C, (int32_t)s->top);
+                ja_jcc(A_, JCC_AE, out);
+            }
+            ja_opi(A_, JA_SHR, 0, R_T1, R_C, 6);
+            ja_opi(A_, JA_ADD, 1, R_T0, R_DATA, (int32_t)s->map);
+            ja_ldx(A_, JSZ_8, R_T1, R_T0, R_T1);
+            ja_opi(A_, JA_ADD, 1, R_T0, R_DATA, (int32_t)(s->map + ((s->top / 64 + 7) & ~7u)));
+            ja_ldx(A_, JSZ_64, R_T1, R_T0, R_T1);
+            ja_op(A_, JA_SHR, 1, R_T1, R_T1, R_C);
+            ja_tsti(A_, R_T1, 1);
+            ja_jcc(A_, JCC_EQ, fail);
+            if (s->more && s->apc >= 0 && out != fail)
+                ja_bind(A_, out + 1);
             ja_jmp(A_, ok);
             ja_bind(A_, low);
             goto below;
@@ -1068,12 +1188,13 @@ static int rx_first_test(RX *x, int pc, int next, int other)
         if (iv[i][1] >= 256)
             rx_set_add(&s, iv[i][0], iv[i][1]);
     }
-    if (s.above == AB_CALL) {
-        s.above = AB_ALL;               /* too many: let them all pass; the branch itself looks closer */
-        s.exact = 0;
+    if (s.above == AB_CALL && x->w == 16) {
+        s.apc = -1;
+        rx_set_map(x, &s, iv, n);
+        s.exact = s.above == AB_MAP && (!s.more || !x->pair);
+        if (s.above == AB_CALL)
+            s.above = AB_ALL;           /* let them all pass; the branch itself looks closer */
     }
-    if (x->w == 8)
-        s.exact = 1;
     tab = rx_set_table(x, &s);
     ja_cmp(A_, 1, R_CP, R_END);
     ja_jcc(A_, JCC_AE, x->lab[other]);

@@ -104,10 +104,11 @@ static void js_jit_tpls_init(JSJit *J)
     J->tpls = t;
 }
 
-/* The handler an instruction ends up in: some only choose another one by an operand. */
+/* The handler an instruction ends up in: some only choose another one by an operand. A handler for fields the object itself has relies on the
+   opcode being written back when its cache comes to hold anything else, which code that was made from it would not see: the general one is used. */
 static regvm_handler tpl_handler(const uint8_t *ip)
 {
-    regvm_handler h = regvm_threaded[*ip], s = NULL;
+    regvm_handler h = regvm_threaded[regvm_rop_canonical(*ip)], s = NULL;
 
     if (h == regvm_t_binary_imm)
         s = regvm_binary_imm_sub[ip[3]];

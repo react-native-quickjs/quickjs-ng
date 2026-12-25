@@ -7,6 +7,8 @@
  * The frame, downwards from the frame pointer: the code object, the number of the call being made, the slots, the save area for calls on
  * cold paths, the outgoing arguments. Slot i is at fp - 24 - 8 * i; the save area continues the slot numbers, one per register.
  */
+#include <stdlib.h>
+
 #include "quickjs-jit.h"
 
 #if QJS_JIT
@@ -52,6 +54,7 @@ void ja_need_fix(JAsm *A, uint32_t at, uint32_t label, int kind)
 
     f.at = at;
     f.label = label;
+    f.end = 0;
     f.kind = (uint8_t)kind;
     f.cmp = A->cmp1 != 0 && A->cmp1 == at - 2 ? (uint8_t)(A->cmp1 - A->cmp0) : 0;
     f.fill = 0;
@@ -137,6 +140,7 @@ typedef struct L {
     uint32_t live_g, live_f;        /* registers in use around the current node, its operands and result included */
     uint32_t skipto;                /* the branch that was made with the test before it: no code until there */
     int small;                      /* the current block seldom runs */
+    int few;                        /* its long sequences are shared routines */
     uint32_t nextlab;               /* the label of the block that comes next */
 #if QJS_WASM
     int bare;                       /* it has no frame */
@@ -1299,7 +1303,7 @@ static void emit_call(L *l, uint32_t n)
     JAsm *A = &l->A;
     uint32_t *in = jj_inputs(l->g, x), cnt = x->in[1], k, site, inregs = cnt, done = JN_NONE;
     PMove m[8];
-    int window = jj_windowed(x);
+    int window = jj_windowed(x), shared;
 
     if (window || x->op == J_CALL_JIT) {
         /* the memory part first: it only reads */
@@ -1320,7 +1324,9 @@ static void emit_call(L *l, uint32_t n)
     }
     parallel(l, m, inregs);
     site = new_site(l, n, 0);
-    publish(l, site);
+    shared = l->few && x->op != J_CALL_JIT && site < JSK_CALL_SITES && cnt < 256;
+    if (!shared || (!l->small && ((x->op == J_CALL_H && (x->aux == JH_FOR_IN_NEXT || x->aux == JH_GET_NAMED)) || x->op == J_CALL_D)))
+        publish(l, site);
     if (x->op == J_CALL_H && x->aux == JH_FOR_IN_NEXT && !l->small) {
         uint32_t slow = ja_label(A);
 
@@ -1391,6 +1397,15 @@ static void emit_call(L *l, uint32_t n)
     if (x->op == J_CALL_JIT) {
         load_const(l, JR_S0, l->g->consts.v[x->aux], 0);
         ja_call_mem(A, JR_S0, l->lay->off_bc_jitnat);
+    } else if (shared) {
+        ja_movi(A, JR_S0, site | (window ? (cnt - 2) * (uint64_t)JSK_CALL_SITES : 0));
+        ja_call_shared(A, JSK_KEY(JSK_CALL, x->aux, window != 0, 0));
+        if (done == JN_NONE) {
+            ja_jcc(A, JCC_EQ, l->throw_label);  /* the routine compared the result */
+            if (x->rep != R_NONE)
+                gput(l, n, JR_RET);
+            return;
+        }
     } else {
         if (window) {
             ja_mov(A, arg_regs[3], JR_SP);
@@ -1536,6 +1551,19 @@ static int keep_call(L *l, int helper, const uint32_t *in, uint32_t n, uint32_t 
         return 0;
     if (away != JN_NONE)
         ja_mov(&l->A, JR_S1, gp(l, away, JR_S1));
+    if (l->few && (aux & JK_LAST) == 0 && (helper != JH_K_STORE_ELEM || aux == JK_HOLE)) {
+        int kind = helper == JH_K_STORE_SLOT ? JSK_STORE_SLOT : helper == JH_K_STORE_ELEM ? JSK_STORE_ELEM : helper == JH_K_GROW ? JSK_GROW :
+                   helper == JH_K_TRUTHY ? JSK_TRUTHY : helper == JH_K_SEQ ? JSK_SEQ : -1, fp = (fsave & ALL_FPR) != 0;
+
+        if (kind == JSK_STORE_SLOT) {
+            ja_movi(&l->A, JR_S0, w | (fp ? JK_FP : 0));        /* it says which field */
+            aux = fp = 0;
+        }
+        if (kind >= 0) {
+            ja_call_shared(&l->A, JSK_KEY(kind, w & 0xfff, aux, fp));
+            return 1;
+        }
+    }
     ja_movi(&l->A, JR_S0, w | (fsave & ALL_FPR ? JK_FP : 0));
     ja_call_keep(&l->A, helper);
     return 1;
@@ -2454,7 +2482,7 @@ static void emit_store(L *l, uint32_t n)
     uint32_t kw, kaway;
     int over = elem && x->aux != 0 && (!(jj_at(l->g, valn)->type & JT_COUNTED) || jj_at(l->g, valn)->op == J_CONST_I32);
 
-    if (l->small && keep_here(l, n, -1, JN_NONE, JN_NONE, elem ? exit_label(l, n) : JN_NONE))
+    if ((l->small || l->few) && keep_here(l, n, -1, JN_NONE, JN_NONE, elem ? exit_label(l, n) : JN_NONE))
         return;
     c = cold(l, n, -1, 0);
     if (c == NULL)
@@ -2530,6 +2558,68 @@ static void emit_store(L *l, uint32_t n)
     ja_ld(A, JSZ_64, JR_S1, o, elem ? lay->off_arr_values : lay->off_prop);
     counted_store(l, n, o, v, old, k, elem ? 0 : (int32_t)x->aux, in, valn, hole, c);
     ja_bind(A, back);
+}
+
+/* Room for one more element of the array `a` at its end, `b`; `t` is free. To `ex` when the element is there already, to `ok` when that is for the
+   engine to do; goes on at `ex`. `how`: 1, the array's length is its number of elements; 2, an element that is a hole goes to the engine. */
+static void append_fast(L *l, int a, int b, int t, uint32_t how, uint32_t ok, uint32_t ex)
+{
+    JAsm *A = &l->A;
+    const JJLayout *lay = l->lay;
+
+    ja_ld(A, JSZ_32, JR_S0, a, lay->off_arr_count);
+    ja_cmp(A, 0, b, JR_S0);
+    if (how == 2) {
+        uint32_t end = ja_label(A);
+
+        ja_jcc(A, JCC_AE, end);
+        ja_ld(A, JSZ_64, JR_S1, a, lay->off_arr_values);
+        ja_ldx(A, JSZ_64, JR_S1, JR_S1, b);
+        tag_of(l, JR_S0, JR_S1);
+        ja_cmpi(A, 0, JR_S0, JJ_TAG_UNINIT);
+        ja_jcc(A, JCC_EQ, ok);
+        ja_jmp(A, ex);
+        ja_bind(A, end);
+    } else {
+        ja_jcc(A, JCC_B, ex);
+    }
+    ja_jcc(A, JCC_NE, ok);
+    ja_ld(A, JSZ_32, JR_S1, a, lay->off_arr_size);
+    ja_cmp(A, 0, JR_S0, JR_S1);
+    ja_jcc(A, JCC_AE, ok);
+    ja_ld(A, JSZ_64, JR_S1, a, lay->off_shape);
+    ja_ld(A, JSZ_64, t, JR_CTX, lay->off_ctx_array_shape);
+    ja_cmp(A, 1, JR_S1, t);
+    ja_jcc(A, JCC_NE, ok);
+    ja_ld(A, JSZ_16, JR_S1, a, lay->off_flags);
+    ja_opi(A, JA_AND, 0, JR_S1, JR_S1, (int32_t)(lay->flags_plain | lay->fast_mask));
+    ja_cmpi(A, 0, JR_S1, (int32_t)(lay->flags_arr | lay->fast_mask));
+    ja_jcc(A, JCC_NE, ok);
+    ja_testi(A, JSZ_8, JR_CTX, lay->off_ctx_std, lay->std_mask);
+    ja_jcc(A, JCC_EQ, ok);
+    ja_ld(A, JSZ_64, t, a, lay->off_prop);
+    ja_ldt(A, JR_S1, t, -1, 0, JJ_TAG_INT, ok);
+    ja_cmp(A, 0, JR_S1, b);
+    if (how == 1) {
+        ja_jcc(A, JCC_NE, ok);
+        ja_opi(A, JA_ADD, 0, JR_S1, JR_S1, 1);
+        ja_st(A, JSZ_32, JR_S1, t, 0);
+    } else {
+        /* `new Array(n)` filled from its start has its length before it has the elements */
+        uint32_t longer = ja_label(A);
+
+        ja_jcc(A, JCC_LT, ok);
+        ja_jcc(A, JCC_NE, longer);
+        ja_opi(A, JA_ADD, 0, JR_S1, JR_S1, 1);
+        ja_st(A, JSZ_32, JR_S1, t, 0);
+        ja_bind(A, longer);
+        ja_opi(A, JA_ADD, 0, JR_S1, b, 1);
+    }
+    ja_st(A, JSZ_32, JR_S1, a, lay->off_arr_count);
+    ja_ld(A, JSZ_64, t, a, lay->off_arr_values);
+    load_const(l, JR_S1, (uint64_t)JJ_TAG_UNDEFINED << 48, 0);
+    ja_stx(A, JSZ_64, JR_S1, t, b);
+    ja_bind(A, ex);
 }
 
 /* The string in S0 is a slice of another one, or its characters are somewhere else: put into S0 what lies as far in front of its characters
@@ -3689,7 +3779,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         d = gdst(l, n, JR_S0);
         if (fusable_test(l, n, &tt, &tf, &br))
             l->skipto = br;
-        if (l->small && keep_here(l, n, d, tt, tf, JN_NONE)) {
+        if ((l->small || l->few) && keep_here(l, n, d, tt, tf, JN_NONE)) {
             if (tt == JN_NONE)
                 gput(l, n, d);
             break;
@@ -3789,7 +3879,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         uint32_t in, back, tt = JN_NONE, tf = JN_NONE, br;
 
         d = gdst(l, n, JR_S0);
-        if (l->small) {
+        if (l->small || l->few) {
             if (fusable_test(l, n, &tt, &tf, &br))
                 l->skipto = br;
             if (keep_here(l, n, d, tt, tf, JN_NONE)) {
@@ -3958,8 +4048,20 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         break;
     }
     case J_CHARCODE: {
-        uint32_t wide = ja_label(A), end = ja_label(A), far[2], back[2];
+        uint32_t wide, end, far[2], back[2], w, away;
 
+        if (l->few && keep_word(l, x->in, 2, 0, &w, &away)) {
+            if (away != JN_NONE)
+                ja_mov(A, JR_S1, gp(l, away, JR_S1));
+            ja_call_shared(A, JSK_KEY(JSK_CHARCODE, w & 0xff, 0, 0));
+            d = gdst(l, n, JR_S1);
+            if (d != JR_S1)
+                ja_mov32(A, d, JR_S1);
+            gput(l, n, d);
+            break;
+        }
+        wide = ja_label(A);
+        end = ja_label(A);
         untag(l, JR_S0, gp(l, x->in[0], JR_S0), NULL);
         d = gdst(l, n, JR_S0);
         ja_ld(A, JSZ_32, JR_S1, JR_S0, lay->off_str_len);
@@ -4338,6 +4440,8 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         JLoc *p = &l->al->loc[x->in[0]], *q = &l->al->loc[x->in[1]];
         int kc = jj_is_const(jj_at(l->g, x->in[1])), t;
 
+        if (l->few && keep_here(l, n, -1, JN_NONE, JN_NONE, ex))
+            break;
         c = cold(l, n, -1, 0);
         if (c == NULL)
             break;
@@ -4354,59 +4458,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         }
         gp(l, x->in[0], a);
         gp(l, x->in[1], b);
-        ja_ld(A, JSZ_32, JR_S0, a, lay->off_arr_count);
-        ja_cmp(A, 0, b, JR_S0);
-        if (x->aux == 2) {
-            uint32_t end = ja_label(A);
-
-            ja_jcc(A, JCC_AE, end);
-            ja_ld(A, JSZ_64, JR_S1, a, lay->off_arr_values);
-            ja_ldx(A, JSZ_64, JR_S1, JR_S1, b);
-            tag_of(l, JR_S0, JR_S1);
-            ja_cmpi(A, 0, JR_S0, JJ_TAG_UNINIT);
-            ja_jcc(A, JCC_EQ, ok);
-            ja_jmp(A, ex);
-            ja_bind(A, end);
-        } else {
-            ja_jcc(A, JCC_B, ex);
-        }
-        ja_jcc(A, JCC_NE, ok);
-        ja_ld(A, JSZ_32, JR_S1, a, lay->off_arr_size);
-        ja_cmp(A, 0, JR_S0, JR_S1);
-        ja_jcc(A, JCC_AE, ok);
-        ja_ld(A, JSZ_64, JR_S1, a, lay->off_shape);
-        ja_ld(A, JSZ_64, t, JR_CTX, lay->off_ctx_array_shape);
-        ja_cmp(A, 1, JR_S1, t);
-        ja_jcc(A, JCC_NE, ok);
-        ja_ld(A, JSZ_16, JR_S1, a, lay->off_flags);
-        ja_opi(A, JA_AND, 0, JR_S1, JR_S1, (int32_t)(lay->flags_plain | lay->fast_mask));
-        ja_cmpi(A, 0, JR_S1, (int32_t)(lay->flags_arr | lay->fast_mask));
-        ja_jcc(A, JCC_NE, ok);
-        ja_testi(A, JSZ_8, JR_CTX, lay->off_ctx_std, lay->std_mask);
-        ja_jcc(A, JCC_EQ, ok);
-        ja_ld(A, JSZ_64, t, a, lay->off_prop);
-        ja_ldt(A, JR_S1, t, -1, 0, JJ_TAG_INT, ok);
-        ja_cmp(A, 0, JR_S1, b);
-        if (x->aux == 1) {
-            ja_jcc(A, JCC_NE, ok);
-            ja_opi(A, JA_ADD, 0, JR_S1, JR_S1, 1);
-            ja_st(A, JSZ_32, JR_S1, t, 0);
-        } else {
-            /* `new Array(n)` filled from its start has its length before it has the elements */
-            uint32_t longer = ja_label(A);
-
-            ja_jcc(A, JCC_LT, ok);
-            ja_jcc(A, JCC_NE, longer);
-            ja_opi(A, JA_ADD, 0, JR_S1, JR_S1, 1);
-            ja_st(A, JSZ_32, JR_S1, t, 0);
-            ja_bind(A, longer);
-            ja_opi(A, JA_ADD, 0, JR_S1, b, 1);
-        }
-        ja_st(A, JSZ_32, JR_S1, a, lay->off_arr_count);
-        ja_ld(A, JSZ_64, t, a, lay->off_arr_values);
-        load_const(l, JR_S1, (uint64_t)JJ_TAG_UNDEFINED << 48, 0);
-        ja_stx(A, JSZ_64, JR_S1, t, b);
-        ja_bind(A, ex);
+        append_fast(l, a, b, t, x->aux, ok, ex);
         break;
     }
     case J_CHECK_END:
@@ -4812,8 +4864,8 @@ int jj_lower(JGraph *g, JAlloc *al, JJOutput *out)
     l->lay = g->lay;
     A->a = g->a;
     A->sse41 = g->lay->has_sse41;
-    A->lines = g->lay->slow_jumps && !A->link;
     A->link = g->in->link;
+    A->lines = g->lay->slow_jumps && !A->link;
     A->far = A->link && !g->cabi;
     if (g->cabi)
         for (i = 0; i < al->live.n; i++) {
@@ -4931,7 +4983,8 @@ body:
     for (i = 0; i < ne && !A->failed; i++) {
         uint32_t lp = g->b.v[emit[i]].loop;
 
-        l->small = g->b.v[emit[i]].small;
+        l->small = g->b.v[emit[i]].small == 2;
+        l->few = g->b.v[emit[i]].small != 0 && A->far;
         l->nextlab = i + 1 < ne ? l->blabel[emit[i + 1]] : JN_NONE;
         l->skipto = JN_NONE;
         l->plain_obj = JN_NONE;
@@ -4981,7 +5034,7 @@ body:
     /* leaving: the numbers index the exit table, in the order the stubs were asked for */
     for (i = 0; i < l->exits.n && !A->failed; i++) {
         ja_bind(A, l->exits.v[i].label);
-        ja_exit_jump(A, l->common);
+        ja_exit_jump(A, l->common, i + 1 == l->exits.n || (i + 1) % JJ_EXIT_GROUP == 0);
     }
     ja_bind(A, l->common);
     ja_tail_helper(A, JH_EXIT);
@@ -4994,8 +5047,15 @@ body:
     ja_bind(A, l->overflow);
     ja_tail_helper(A, JH_STACK_OVERFLOW);
 fix:
-    if (A->failed || !ja_fixup(A))
+    if (A->failed)
         return 0;
+    if (!ja_fixup(A)) {
+#if QJS_JIT_DEBUG
+        if (g->in->verify && !g->a->oom)
+            abort();                    /* code that is whole has a layout */
+#endif
+        return 0;
+    }
 #if QJS_WASM
     if (g->wasm)
         wasm_tables(l);
@@ -5039,7 +5099,434 @@ fix:
     out->patches = l->patches.v;    out->npatches = l->patches.n;
     out->links = A->links.v;        out->nlinks = A->links.n;
     out->lrelocs = A->lrel.v;       out->nlrelocs = A->lrel.n;
+    out->shared = A->shared.v;      out->nshared = A->shared.n;
     out->relocs = A->rel.v;         out->nrelocs = A->rel.n;
     return 1;
+}
+
+/*
+ * The routines a file has once for all its code, one for each choice of registers. They are called as the helpers that keep the registers are: the
+ * operands stay where they are, one may be in the second scratch register, and that is where a result comes back, with "equal" when it is zero.
+ * What they do not do themselves the engine's helper does, which gets everything as the caller left it.
+ */
+typedef struct LShared {
+    L *l;
+    int t0, t1;                     /* registers that are kept in the frame; t1 has the operand from the second scratch register */
+    int framed, two;
+} LShared;
+
+enum { SHARED_WORD = 16, SHARED_LINK = 24, SHARED_FRAME = JJ_X64 ? 24 : 32 };
+
+static void shared_enter(LShared *h)
+{
+    JAsm *A = &h->l->A;
+
+    h->framed = 1;
+    ja_opi(A, JA_SUB, 1, JR_SP, JR_SP, SHARED_FRAME);
+    ja_st(A, JSZ_64, h->t0, JR_SP, 0);
+    if (h->two) {
+        ja_st(A, JSZ_64, h->t1, JR_SP, 8);
+        ja_mov(A, h->t1, JR_S1);
+    }
+}
+
+static void shared_leave(LShared *h, int whole)
+{
+    JAsm *A = &h->l->A;
+
+    if (!h->framed)
+        return;
+    if (h->two) {
+        if (whole)
+            ja_mov(A, JR_S1, h->t1);
+        ja_ld(A, JSZ_64, h->t1, JR_SP, 8);
+    }
+    ja_ld(A, JSZ_64, h->t0, JR_SP, 0);
+    ja_opi(A, JA_ADD, 1, JR_SP, JR_SP, SHARED_FRAME);
+}
+
+/* Go on in the engine: it returns to the caller. */
+static void shared_engine(LShared *h, int kind)
+{
+    JAsm *A = &h->l->A;
+    int32_t at = h->l->lay->off_ctx_keep + 8 * kind;
+
+#if JJ_X64
+    ja_jmp_mem(A, JR_CTX, at);
+#else
+    ja_opi(A, JA_SUB, 1, JR_SP, JR_SP, 16);
+    ja_st(A, JSZ_64, 30, JR_SP, 0);
+    ja_call_mem(A, JR_CTX, at);
+    ja_ld(A, JSZ_64, 30, JR_SP, 0);
+    ja_opi(A, JA_ADD, 1, JR_SP, JR_SP, 16);
+    ja_ret_link(A);
+#endif
+}
+
+/* `k`: the register of an element's number, or -1 for a field, whose number is in the first scratch register. The result for an element that is a
+   hole is 1, and nothing was done. */
+static void shared_store(LShared *h, int o, int v, int k, uint32_t word)
+{
+    L *l = h->l;
+    JAsm *A = &l->A;
+    const JJLayout *lay = l->lay;
+    int t = h->t0, saved = !JJ_X64 || k >= 0;   /* is the word in the frame? */
+    int32_t rc = lay->off_rc;
+    uint32_t slow = ja_label(A), last = ja_label(A), less = ja_label(A), store = ja_label(A), done = ja_label(A), v_ok = ja_label(A), out = ja_label(A);
+#if JJ_X64
+    uint32_t note = ja_label(A), noted = ja_label(A);
+#endif
+
+    shared_enter(h);
+    if (k >= 0)
+        ja_movi(A, JR_S0, word);
+    if (saved)
+        ja_st(A, JSZ_64, JR_S0, JR_SP, SHARED_WORD);
+    /* a prototype or a watched object: the engine wants to know */
+    ja_testi(A, JSZ_16, o, lay->off_flags, lay->flags_event);
+    ja_jcc(A, JCC_NE, slow);
+    if (k < 0) {
+        ja_opi(A, JA_SHL, 0, t, JR_S0, 2);
+        ja_opi(A, JA_SHR, 0, t, t, 14);         /* the field's number, without the two marks above it */
+        ja_ld(A, JSZ_64, JR_S1, o, lay->off_prop);
+        ja_lea(A, JR_S1, JR_S1, t, 3, 0);
+        ja_cmpm64(A, v, JR_S1, 0);
+        ja_jcc(A, JCC_EQ, done);
+    } else {
+        ja_ld(A, JSZ_64, JR_S1, o, lay->off_arr_values);
+        ja_lea(A, JR_S1, JR_S1, k, 3, 0);
+        ja_ld(A, JSZ_64, t, JR_S1, 0);
+        ja_cmp(A, 1, v, t);
+        ja_jcc(A, JCC_EQ, done);                /* no value is a hole */
+        tag_of(l, JR_S0, t);
+        ja_cmpi(A, 0, JR_S0, JJ_TAG_UNINIT);
+        ja_jcc(A, JCC_EQ, slow);                /* the helper finds the hole again */
+    }
+    ja_cmpmi32(A, o, rc, 0);                    /* the fields of a nursery object hold no counts */
+    ja_jcc(A, JCC_LT, store);
+    if_free(l, v, v_ok);
+    untag(l, t, v, NULL);
+    ja_cmpmi32(A, t, rc, lay->rc_noted);        /* the first uses of a nursery value in old objects have to be noted */
+#if JJ_X64
+    ja_jcc(A, JCC_LT, note);
+    ja_bind(A, noted);
+    ja_stepm32(A, t, rc, 0);
+#else
+    ja_jcc(A, JCC_LT, slow);
+    ja_addm32(A, t, rc, 1);
+#endif
+    ja_bind(A, v_ok);
+    ja_ld(A, JSZ_64, t, JR_S1, 0);
+    if_free(l, t, store);
+    untag(l, t, t, NULL);
+    ja_cmpmi32(A, t, rc, 1);
+    ja_jcc(A, JCC_BE, last);
+    ja_bind(A, less);
+#if JJ_X64
+    ja_stepm32(A, t, rc, 1);
+#else
+    ja_addm32(A, t, rc, -1);
+#endif
+    ja_bind(A, store);
+    ja_st(A, JSZ_64, v, JR_S1, 0);
+    ja_bind(A, done);
+    shared_leave(h, 0);
+    if (k >= 0) {
+        ja_movi(A, JR_S1, 0);
+        ja_cmpi(A, 0, JR_S1, 0);
+    }
+    ja_ret_link(A);
+#if JJ_X64
+    ja_bind(A, note);
+    if (!saved)
+        ja_st(A, JSZ_64, JR_S0, JR_SP, SHARED_WORD);
+    ja_mov(A, JR_S0, t);
+    ja_call_mem(A, JR_CTX, lay->off_ctx_keep + 8 * JSK_NOTE);
+    if (!saved)
+        ja_ld(A, JSZ_64, JR_S0, JR_SP, SHARED_WORD);
+    ja_jcc(A, JCC_EQ, noted);
+    ja_jmp(A, slow);
+#endif
+    /* the old value's last count: an object that waits already for being looked at goes on waiting */
+    ja_bind(A, last);
+    ja_testi(A, JSZ_16, JR_S1, 6, 0xffff);
+    ja_jcc(A, JCC_NE, out);
+    ja_testi(A, JSZ_8, t, lay->off_parked, lay->parked_bit);
+    ja_jcc(A, JCC_NE, less);
+    ja_bind(A, out);
+    out = ja_label(A);
+    if (saved)
+        ja_ld(A, JSZ_64, JR_S0, JR_SP, SHARED_WORD);
+    if (k >= 0)                                 /* it is known that there is no hole */
+        ja_opi(A, JA_XOR, 0, JR_S0, JR_S0, (int32_t)JK_AUX(JK_LAST | JK_HOLE));
+    else
+        ja_opi(A, JA_OR, 0, JR_S0, JR_S0, (int32_t)JK_AUX(JK_LAST));
+    ja_jmp(A, out);
+    ja_bind(A, slow);
+    if (saved)
+        ja_ld(A, JSZ_64, JR_S0, JR_SP, SHARED_WORD);
+    ja_bind(A, out);
+    shared_leave(h, 1);
+    shared_engine(h, k >= 0 ? JSK_STORE_ELEM : JSK_STORE_SLOT);
+}
+
+static void shared_grow(LShared *h, int a, int b, uint32_t how, uint32_t word)
+{
+    JAsm *A = &h->l->A;
+    uint32_t slow = ja_label(A), done = ja_label(A);
+
+    shared_enter(h);
+    append_fast(h->l, a, b, h->t0, how, slow, done);
+    shared_leave(h, 0);
+    ja_movi(A, JR_S1, 1);
+    ja_cmpi(A, 0, JR_S1, 0);
+    ja_ret_link(A);
+    ja_bind(A, slow);
+    shared_leave(h, 1);
+    ja_movi(A, JR_S0, word);
+    shared_engine(h, JSK_GROW);
+}
+
+/* The character of the string `s` at `i`, which it has. */
+static void shared_charcode(LShared *h, int s, int i)
+{
+    L *l = h->l;
+    JAsm *A = &l->A;
+    const JJLayout *lay = l->lay;
+    uint32_t far = ja_label(A), near = ja_label(A), wide = ja_label(A);
+
+    if (h->two)
+        shared_enter(h);
+    untag(l, JR_S0, s, NULL);
+    ja_testi(A, JSZ_16, JR_S0, lay->off_str_kind, lay->str_other);
+    ja_ld(A, JSZ_32, JR_S1, JR_S0, lay->off_str_len);       /* leaves the flags alone */
+    ja_jcc(A, JCC_NE, far);
+    ja_bind(A, near);
+    ja_opi(A, JA_ADD, 1, JR_S0, JR_S0, lay->str_header);
+    ja_cmpi(A, 0, JR_S1, 0);                    /* the top bit says how wide the characters are */
+    ja_jcc(A, JCC_LT, wide);
+    ja_ldx(A, JSZ_8, JR_S1, JR_S0, i);
+    shared_leave(h, 0);
+    ja_ret_link(A);
+    ja_bind(A, wide);
+    ja_ldx(A, JSZ_16, JR_S1, JR_S0, i);
+    shared_leave(h, 0);
+    ja_ret_link(A);
+    ja_bind(A, far);
+    /* its characters are somewhere else: as string_base, and how wide they are is kept in the meantime */
+    if (!h->framed) {
+        h->framed = 1;
+        ja_opi(A, JA_SUB, 1, JR_SP, JR_SP, SHARED_FRAME);
+        ja_st(A, JSZ_64, JR_S1, JR_SP, SHARED_WORD);
+        string_base(l);
+        ja_ld(A, JSZ_64, JR_S1, JR_SP, SHARED_WORD);
+        ja_opi(A, JA_ADD, 1, JR_SP, JR_SP, SHARED_FRAME);
+        h->framed = 0;
+    } else {
+        ja_st(A, JSZ_64, JR_S1, JR_SP, SHARED_WORD);
+        string_base(l);
+        ja_ld(A, JSZ_64, JR_S1, JR_SP, SHARED_WORD);
+    }
+    ja_jmp(A, near);
+}
+
+/* What stands around every call of a helper: the call's number and the frame are noted, and the result is compared with the mark of an exception. */
+static void shared_call(L *l, int helper, int window)
+{
+    JAsm *A = &l->A;
+
+    if (window) {
+        ja_mov32(A, arg_regs[4], JR_S0);
+        ja_opi(A, JA_SHR, 0, arg_regs[4], arg_regs[4], 24);
+        ja_opi(A, JA_AND, 0, JR_S0, JR_S0, JSK_CALL_SITES - 1);
+        ja_mov(A, arg_regs[3], JR_SP);
+        if (JJ_X64)                             /* the arguments are above the return address */
+            ja_opi(A, JA_ADD, 1, arg_regs[3], arg_regs[3], 8);
+    }
+    ja_st(A, JSZ_32, JR_S0, JR_FP, -16);
+    ja_st(A, JSZ_64, JR_FP, JR_CTX, l->lay->off_ctx_jitfp);
+    ja_mov(A, arg_regs[0], JR_CTX);
+    ja_opi(A, JA_SUB, 1, JR_SP, JR_SP, JJ_X64 ? 8 : 16);
+    if (!JJ_X64)
+        ja_st(A, JSZ_64, 30, JR_SP, 0);
+    ja_ld(A, JSZ_64, JR_S0, JR_CTX, l->lay->off_ctx_keep + 8 * JSK_HELPERS);
+    ja_call_mem(A, JR_S0, 8 * helper);
+    if (!JJ_X64)
+        ja_ld(A, JSZ_64, 30, JR_SP, 0);
+    ja_opi(A, JA_ADD, 1, JR_SP, JR_SP, JJ_X64 ? 8 : 16);
+    ja_cmpm64(A, JR_RET, JR_CTX, l->lay->off_ctx_exc);
+    ja_ret_link(A);
+}
+
+static void shared_truthy(LShared *h, int v, uint32_t word)
+{
+    L *l = h->l;
+    JAsm *A = &l->A;
+    uint32_t yes = ja_label(A), str = ja_label(A), slow = ja_label(A);
+
+    tag_of(l, JR_S0, v);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_OBJECT);
+    ja_jcc(A, JCC_EQ, yes);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_STRING);
+    ja_jcc(A, JCC_EQ, str);
+    /* int, bool, null, undefined: the low half decides */
+    ja_opi(A, JA_SUB, 0, JR_S0, JR_S0, JJ_TAG_INT);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_UNDEFINED - JJ_TAG_INT);
+    ja_jcc(A, JCC_A, slow);
+    ja_cmpi(A, 0, v, 0);
+    ja_setcc(A, JCC_NE, JR_S1);
+    ja_ret_link(A);
+    ja_bind(A, str);
+    untag(l, JR_S0, v, NULL);
+    ja_ld(A, JSZ_32, JR_S0, JR_S0, l->lay->off_str_len);
+    ja_tsti(A, JR_S0, 0x7fffffff);
+    ja_setcc(A, JCC_NE, JR_S1);
+    ja_ret_link(A);
+    ja_bind(A, yes);
+    ja_movi(A, JR_S1, 1);
+    ja_cmpi(A, 0, JR_S1, 0);
+    ja_ret_link(A);
+    ja_bind(A, slow);
+    ja_movi(A, JR_S0, word);
+    shared_engine(h, JSK_TRUTHY);
+}
+
+/* What equals nothing but itself: an object, a symbol, true, false, null, undefined. The tag is in the first scratch register. */
+static void only_itself(L *l, uint32_t ne)
+{
+    JAsm *A = &l->A;
+    uint32_t no = ja_label(A);
+
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_OBJECT);
+    ja_jcc(A, JCC_EQ, ne);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_SYMBOL);
+    ja_jcc(A, JCC_EQ, ne);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_BOOL);
+    ja_jcc(A, JCC_B, no);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_UNDEFINED);
+    ja_jcc(A, JCC_BE, ne);
+    ja_bind(A, no);
+}
+
+static void shared_seq(LShared *h, int a, int b, int neg, uint32_t word)
+{
+    L *l = h->l;
+    JAsm *A = &l->A;
+    uint32_t eq = ja_label(A), ne = ja_label(A), slow = ja_label(A), other = ja_label(A);
+    int t = JR_S1;
+
+    if (a == JR_S1 || b == JR_S1) {             /* only one more register is needed: the operand stays in the scratch register */
+        t = h->t0;
+        shared_enter(h);
+    }
+    tag_of(l, JR_S0, a);
+    ja_cmp(A, 1, a, b);
+    ja_jcc(A, JCC_NE, other);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_DOUBLE);
+    ja_jcc(A, JCC_AE, slow);                    /* the same double, or the same NaN */
+    ja_jmp(A, eq);
+    ja_bind(A, other);
+    only_itself(l, ne);
+    tag_of(l, JR_S0, b);
+    only_itself(l, ne);
+    other = ja_label(A);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_INT);
+    ja_jcc(A, JCC_NE, other);
+    tag_of(l, JR_S0, a);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_INT);
+    ja_jcc(A, JCC_EQ, ne);
+    ja_jmp(A, slow);
+    ja_bind(A, other);
+    /* two strings: with other lengths they differ, and so do two names, of which there is one for each text */
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_STRING);
+    ja_jcc(A, JCC_NE, slow);
+    tag_of(l, JR_S0, a);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_STRING);
+    ja_jcc(A, JCC_NE, slow);
+    untag(l, JR_S0, a, NULL);
+    ja_ld(A, JSZ_64, JR_S0, JR_S0, l->lay->off_str_len);
+    untag(l, t, b, NULL);
+    ja_ld(A, JSZ_64, t, t, l->lay->off_str_len);
+    ja_op(A, JA_XOR, 1, JR_S0, JR_S0, t);
+    ja_tsti(A, JR_S0, 0x7fffffff);              /* without the bit that says the characters are wide */
+    ja_jcc(A, JCC_NE, ne);
+    /* the two highest bits say whether it is the name of a property: 1 in both */
+    ja_opi(A, JA_SHR, 1, JR_S0, JR_S0, 62);
+    ja_cmpi(A, 0, JR_S0, 0);
+    ja_jcc(A, JCC_NE, slow);
+    ja_opi(A, JA_SHR, 1, t, t, 62);
+    ja_cmpi(A, 0, t, 1);
+    ja_jcc(A, JCC_EQ, ne);
+    ja_bind(A, slow);
+    shared_leave(h, 0);
+    ja_movi(A, JR_S0, word);
+    shared_engine(h, JSK_SEQ);
+    ja_bind(A, eq);
+    shared_leave(h, 0);
+    ja_movi(A, JR_S1, !neg);
+    ja_cmpi(A, 0, JR_S1, 0);
+    ja_ret_link(A);
+    ja_bind(A, ne);
+    shared_leave(h, 0);
+    ja_movi(A, JR_S1, neg);
+    ja_cmpi(A, 0, JR_S1, 0);
+    ja_ret_link(A);
+}
+
+/* The routine for a key. NULL when there is no memory. */
+const uint8_t *jj_shared(JJArena *a, const JJLayout *lay, uint32_t key, uint32_t *plen)
+{
+    L *l = jj_alloc(a, sizeof(*l));
+    LShared h;
+    int r[3], k, i, kind = (int)(key >> 24), num = key >> 12 & 3, n = kind == JSK_CALL ? 0 : kind == JSK_TRUTHY ? 1 : kind == JSK_STORE_ELEM ? 3 : 2;
+    uint32_t word = (key & 0xfff) | (key >> 14 & 1 ? JK_FP : 0) | JK_AUX(num), set = ALL_GPR;
+
+    if (l == NULL || (l->g = jj_alloc(a, sizeof(*l->g))) == NULL || (l->A.buf = jj_alloc_raw(a, l->A.cap = 2048)) == NULL)
+        return NULL;
+    l->g->a = a;
+    l->lay = l->g->lay = lay;
+    l->A.a = a;
+    l->A.link = l->A.far = 1;
+    memset(&h, 0, sizeof(h));
+    h.l = l;
+    for (k = 0; k < n; k++) {
+        uint32_t rank = key >> 4 * k & 15;
+
+        r[k] = JR_S1;
+        if (rank == JK_S1) {
+            h.two = 1;
+            continue;
+        }
+        for (i = 0; i < 32; i++)
+            if ((uint32_t)ALL_GPR >> i & 1 && rank_of(ALL_GPR, i) == rank)
+                r[k] = i;
+        set &= ~(1u << r[k]);
+    }
+    h.t0 = __builtin_ctz(set);
+    h.t1 = __builtin_ctz(set & (set - 1));
+    if (kind != JSK_TRUTHY && kind != JSK_SEQ)
+        for (k = 0; k < n; k++)
+            if (r[k] == JR_S1)
+                r[k] = h.t1;
+    switch (kind) {
+    case JSK_STORE_SLOT: shared_store(&h, r[0], r[1], -1, 0); break;
+    case JSK_STORE_ELEM: shared_store(&h, r[0], r[2], r[1], word); break;
+    case JSK_GROW: shared_grow(&h, r[0], r[1], (uint32_t)num, word); break;
+    case JSK_CHARCODE: shared_charcode(&h, r[0], r[1]); break;
+    case JSK_TRUTHY:
+        h.two = 0;
+        shared_truthy(&h, r[0], word);
+        break;
+    case JSK_SEQ:
+        h.two = 0;
+        shared_seq(&h, r[0], r[1], num, word);
+        break;
+    case JSK_CALL: shared_call(l, (int)(key & 0xff), num); break;
+    default: return NULL;
+    }
+    if (l->A.failed || !ja_fixup(&l->A) || a->oom || l->A.lrel.n != 0)
+        return NULL;
+    *plen = l->A.len;
+    return l->A.buf;
 }
 #endif /* QJS_JIT */
