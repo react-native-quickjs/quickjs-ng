@@ -57759,6 +57759,7 @@ typedef struct JSParseState {
     bool allow_html_comments;
     struct JSParenMemo *paren_memo; /* js_parse_skip_parens_token results, by the position of the '(', '[' or '{' */
     uint32_t paren_memo_mask, paren_memo_count;
+    uint32_t paren_memo_from; /* where the last scan began: the parse is there, and asks for nothing before it, or for little */
     bool scan_all;     /* js_parse_scan_parens reads each literal to its end */
     bool scan_guessed; /* it did not: a failure of this parse is not reported, the source is parsed again with scan_all */
     const uint8_t *fn_start, *fn_end; /* the text from the first function to the end of the last one, NULL without a function */
@@ -62144,62 +62145,86 @@ static bool is_regexp_allowed(int tok)
 /* What js_parse_skip_parens_token found after one '(' that it closed: the token that follows the matching ')' and the bits. A scan from
    that '(' would lex the same tokens, so the answer is reusable by the later scans of the enclosing parentheses' contents. */
 typedef struct JSParenMemo {
-    const uint8_t *ptr;
+    uint32_t pos; /* in the source, plus one; 0 in a free entry */
     int16_t tok;
     uint8_t bits;
     uint8_t newline; /* the token follows a line break */
 } JSParenMemo;
 
+static inline uint32_t paren_memo_hash(uint32_t pos)
+{
+    return (uint32_t)((pos * 0x9E3779B97F4A7C15ull) >> 40);
+}
+
+/* The number of a place in the source, or 0 if it has none. */
+static inline uint32_t paren_memo_pos(const JSParseState *s, const uint8_t *ptr)
+{
+    size_t at = ptr - s->buf_start;
+    return at < UINT32_MAX ? (uint32_t)at + 1 : 0;
+}
+
 static JSParenMemo *paren_memo_find(JSParseState *s, const uint8_t *ptr)
 {
-    uint32_t i;
+    uint32_t i, pos = paren_memo_pos(s, ptr);
 
-    if (!s->paren_memo)
+    if (!s->paren_memo || !pos)
         return NULL;
-    for (i = (uint32_t)(((uintptr_t)ptr * 0x9E3779B97F4A7C15ull) >> 40) & s->paren_memo_mask;; i = (i + 1) & s->paren_memo_mask) {
+    for (i = paren_memo_hash(pos) & s->paren_memo_mask;; i = (i + 1) & s->paren_memo_mask) {
         JSParenMemo *e = &s->paren_memo[i];
-        if (e->ptr == ptr)
+        if (e->pos == pos)
             return e;
-        if (!e->ptr)
+        if (!e->pos)
             return NULL;
     }
 }
 
+/* Makes room for one more. What is before the last scan goes: a parse that does go back there scans again. */
+static int paren_memo_grow(JSParseState *s)
+{
+    JSParenMemo *old = s->paren_memo, *nt;
+    uint32_t oldn = old ? s->paren_memo_mask + 1 : 0, n, k, i, live = 0;
+
+    for (k = 0; k < oldn; k++)
+        live += old[k].pos >= s->paren_memo_from && old[k].pos != 0;
+    n = !old ? 16 : live * 4 > oldn ? oldn * 4 : oldn; /* small at first: most sources that eval sees are */
+    nt = js_mallocz_rt(s->ctx->rt, n * sizeof(*nt));
+    if (!nt)
+        return -1;
+    for (k = 0; k < oldn; k++) {
+        if (old[k].pos < s->paren_memo_from || old[k].pos == 0)
+            continue;
+        for (i = paren_memo_hash(old[k].pos) & (n - 1); nt[i].pos; i = (i + 1) & (n - 1))
+            ;
+        nt[i] = old[k];
+    }
+    js_free(s->ctx, old);
+    s->paren_memo = nt;
+    s->paren_memo_mask = n - 1;
+    s->paren_memo_count = live;
+    return 0;
+}
+
 static void paren_memo_add(JSParseState *s, const uint8_t *ptr, int tok, int bits, bool newline)
 {
-    uint32_t i;
+    uint32_t i, pos = paren_memo_pos(s, ptr);
     JSParenMemo *e;
 
-    if (!s->paren_memo || (s->paren_memo_count + 1) * 2 > s->paren_memo_mask + 1) {
-        uint32_t n = s->paren_memo ? (s->paren_memo_mask + 1) * 4 : 16, k; /* small at first: most sources that eval sees are */
-        JSParenMemo *nt = js_mallocz_rt(s->ctx->rt, n * sizeof(*nt)), *old = s->paren_memo;
-        uint32_t oldn = s->paren_memo ? s->paren_memo_mask + 1 : 0;
-
-        if (!nt)
-            return; /* the scans are repeated */
-        s->paren_memo = nt;
-        s->paren_memo_mask = n - 1;
-        for (k = 0; k < oldn; k++) {
-            if (!old[k].ptr)
-                continue;
-            for (i = (uint32_t)(((uintptr_t)old[k].ptr * 0x9E3779B97F4A7C15ull) >> 40) & s->paren_memo_mask; nt[i].ptr; i = (i + 1) & s->paren_memo_mask)
-                ;
-            nt[i] = old[k];
-        }
-        js_free(s->ctx, old);
-    }
-    for (i = (uint32_t)(((uintptr_t)ptr * 0x9E3779B97F4A7C15ull) >> 40) & s->paren_memo_mask;; i = (i + 1) & s->paren_memo_mask) {
+    if (!pos)
+        return;
+    if ((!s->paren_memo || (s->paren_memo_count + 1) * 2 > s->paren_memo_mask + 1) && paren_memo_grow(s))
+        return; /* the scans are repeated */
+    for (i = paren_memo_hash(pos) & s->paren_memo_mask;; i = (i + 1) & s->paren_memo_mask) {
         e = &s->paren_memo[i];
-        if (e->ptr == ptr) {
+        if (e->pos == pos) {
             if (e->bits != PAREN_NOT_PATTERN)
                 return;
             s->paren_memo_count--;
             break;
         }
-        if (!e->ptr)
+        if (!e->pos)
             break;
     }
-    e->ptr = ptr;
+    e->pos = pos;
     e->tok = (int16_t)tok;
     e->bits = (uint8_t)bits;
     e->newline = newline;
@@ -62322,6 +62347,7 @@ static int js_parse_scan_parens(JSParseState *s, int *pbits, bool no_line_termin
     /* protect from underflow */
     state[level++] = 0;
 
+    s->paren_memo_from = paren_memo_pos(s, s->token.ptr);
     js_parse_get_pos(s, &pos);
     last_tok = 0;
     for (;;) {
