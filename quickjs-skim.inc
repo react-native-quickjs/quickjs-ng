@@ -73,11 +73,20 @@ typedef struct JSSkim {
     struct { const uint8_t *start, *end; } whole[16];
     int whole_count;
     bool again;
+    /* the functions inside the one that is skimmed, with positions from s->buf_start, and the numbers of their names */
+    JSSkimRec *rec;
+    int *rec_name;
+    int rec_count, rec_size, rec_name_count, rec_name_size;
+    /* what an earlier skim found out about the functions of the text that is parsed, which begins at inner_base; or NULL */
+    const JSSkimInner *inner;
+    const uint8_t *inner_base;
+    const JSSkimRec *found; /* the function that js_skim_body took from there */
 } JSSkim;
 
 #define JS_SKIM_MAX_TEXT 65000 /* a longer body can exceed what the lowering of a waiting function takes */
 #define JS_SKIM_MAX_VARS 1500
 #define JS_SKIM_MAX_DEPTH 400
+#define JS_SKIM_REC_MIN 160 /* a shorter body is as well read again */
 
 /* what an expression can be used as */
 enum { SKIM_VALUE, SKIM_NAME, SKIM_PLACE };
@@ -1213,6 +1222,32 @@ static int skim_body(JSParseState *s, JSSkim *k)
     return 0;
 }
 
+/* Completes the record of a function that was closed. */
+static int skim_record(JSParseState *s, JSSkim *k, JSSkimRec *r, const JSSkimFunc *f, const JSParsePos *end, int name_first, bool home)
+{
+    int n = k->ref_count - f->ref;
+
+    if (js_resize_array(s->ctx, (void **)&k->rec_name, sizeof(k->rec_name[0]), &k->rec_name_size, k->rec_name_count + n))
+        return -1;
+    if (n)
+        memcpy(k->rec_name + k->rec_name_count, k->ref + f->ref, n * sizeof(k->ref[0]));
+    r->end = end->ptr - s->buf_start;
+    r->next = k->rec_count;
+    r->name_first = name_first;
+    r->name = k->rec_name_count;
+    r->name_end = k->rec_name_count += n;
+    r->line = end->line_num;
+    r->col = end->col_num;
+    r->last_line = end->last_line_num;
+    r->last_col = end->last_col_num;
+    r->eol = end->ptr - end->eol;
+    r->mark = end->ptr - end->mark;
+    r->line_start = end->ptr - end->line_start;
+    r->got_lf = end->got_lf;
+    r->home = home;
+    return 0;
+}
+
 /* A function inside the one that is skimmed; the token is where js_parse_function_decl2 begins. */
 static int skim_function(JSParseState *s, JSSkim *k, JSParseFunctionEnum type, JSFunctionKindEnum kind)
 {
@@ -1222,8 +1257,9 @@ static int skim_function(JSParseState *s, JSSkim *k, JSParseFunctionEnum type, J
     const bool arrow = type == JS_PARSE_FUNC_ARROW;
     JSAtom self = JS_ATOM_NULL;
     JSSkimFunc f;
-    int params = 0;
-    bool rest = false;
+    JSParsePos end;
+    int params = 0, rec, rec_name;
+    bool rest = false, home;
 
     SKIM_TRY(skim_enter(s, k));
     if (type == JS_PARSE_FUNC_STATEMENT || type == JS_PARSE_FUNC_VAR || type == JS_PARSE_FUNC_EXPR) {
@@ -1323,12 +1359,25 @@ static int skim_function(JSParseState *s, JSSkim *k, JSParseFunctionEnum type, J
     if (k->level < (int)countof(k->body))
         k->body[k->level] = s->token.ptr;
     k->level++;
+    if (js_resize_array(s->ctx, (void **)&k->rec, sizeof(k->rec[0]), &k->rec_size, k->rec_count + 1))
+        return -1;
+    rec = k->rec_count++;
+    rec_name = k->rec_name_count;
+    k->rec[rec].start = s->token.ptr - s->buf_start;
     SKIM_TRY(skim_body(s, k));
     k->level--;
+    js_parse_get_pos(s, &end);
     if (next_token(s))
         return -1;
+    home = skim_close_function(k, &f, self);
+    if (!f.simple || end.ptr - s->buf_start - k->rec[rec].start < JS_SKIM_REC_MIN)
+        k->rec_count -= k->rec_count == rec + 1;
+    if (rec < k->rec_count)
+        SKIM_TRY(skim_record(s, k, &k->rec[rec], &f, &end, rec_name, home));
+    goto closed;
  done:
     skim_close_function(k, &f, self);
+ closed:
     fd->in_function_body = in_body;
     fd->func_kind = func_kind;
     fd->func_type = func_type;
@@ -1348,6 +1397,8 @@ static void js_skim_free(JSContext *ctx, JSSkim *k)
     js_free(ctx, k->name);
     js_free(ctx, k->hash);
     js_free(ctx, k->ref);
+    js_free(ctx, k->rec);
+    js_free(ctx, k->rec_name);
     js_free(ctx, k->lex);
     js_free(ctx, k->var);
     js_free(ctx, k);
@@ -1367,6 +1418,114 @@ static JSSkim *js_skim_new(JSContext *ctx)
     }
     return k;
 }
+
+static void js_skim_use_inner(JSSkim *k, const JSSkimInner *in, const uint8_t *base)
+{
+    k->inner = in;
+    k->inner_base = base;
+}
+
+/* The record of the body that begins at `start`, or NULL. */
+static const JSSkimRec *skim_find_inner(const JSSkim *k, const uint8_t *start)
+{
+    uint32_t at = start - k->inner_base, lo = 0, hi, mid;
+
+    if (!k->inner)
+        return NULL;
+    hi = k->inner->count;
+    while (lo < hi) {
+        mid = (lo + hi) >> 1;
+        if (k->inner->rec[mid].start < at)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < k->inner->count && k->inner->rec[lo].start == at ? &k->inner->rec[lo] : NULL;
+}
+
+/* The function `fd` was skimmed before: goes to its last '}'. */
+static __exception int skim_take_inner(JSParseState *s, JSFunctionDef *fd, const JSSkimRec *r)
+{
+    const JSAtom *names = js_skim_inner_names(s->skim->inner);
+    JSParsePos pos;
+    uint32_t i;
+
+    for (i = r->name; i < r->name_end; i++) {
+        if (js_tdz_add_name(s->ctx, fd, names[i], fd->scope_level, false))
+            return -1;
+    }
+    if (r->home)
+        fd->need_home_object = true;
+    pos.ptr = s->skim->inner_base + r->end;
+    pos.line_num = r->line;
+    pos.col_num = r->col;
+    pos.last_line_num = r->last_line;
+    pos.last_col_num = r->last_col;
+    pos.eol = pos.ptr - r->eol;
+    pos.mark = pos.ptr - r->mark;
+    pos.line_start = pos.ptr - r->line_start;
+    pos.got_lf = r->got_lf;
+    return js_parse_seek_token(s, &pos);
+}
+
+/* Gives the function that js_skim_body skimmed, whose text begins at `ptr`, the records of those inside it. */
+static __exception int js_skim_keep_inner(JSParseState *s, JSSkimPos *at, const uint8_t *ptr)
+{
+    JSSkim *k = s->skim;
+    const JSSkimRec *r = k->rec;
+    uint32_t count = k->rec_count, name_count = k->rec_name_count, first = 0, name_first = 0, i, base = ptr - s->buf_start;
+    JSSkimInner *in;
+    JSAtom *names;
+
+    if (k->found) {
+        r = k->found + 1;
+        first = r - k->inner->rec;
+        count = k->found->next - first;
+        name_first = k->found->name_first;
+        name_count = k->found->name - name_first;
+        base = ptr - k->inner_base;
+    }
+    if (count == 0)
+        return 0;
+    in = js_malloc(s->ctx, sizeof(*in) + count * sizeof(in->rec[0]) + name_count * sizeof(JSAtom));
+    if (!in)
+        return -1;
+    in->count = count;
+    in->name_count = name_count;
+    for (i = 0; i < count; i++) {
+        JSSkimRec *d = &in->rec[i];
+
+        *d = r[i];
+        d->start -= base;
+        d->end -= base;
+        d->next -= first;
+        d->name_first -= name_first;
+        d->name -= name_first;
+        d->name_end -= name_first;
+    }
+    names = js_skim_inner_names(in);
+    for (i = 0; i < name_count; i++)
+        names[i] = JS_DupAtom(s->ctx, k->found ? js_skim_inner_names(k->inner)[name_first + i] : k->name[k->rec_name[i]].atom);
+    at->inner = in;
+    return 0;
+}
+
+#ifdef QJS_LATE_CHECK
+/* The skim that a record saves gives the same. */
+static void skim_check_inner(const JSParseState *s, const JSFunctionDef *fd, const JSSkimRec *r)
+{
+    const JSSkim *k = s->skim;
+    const JSAtom *names = js_skim_inner_names(k->inner);
+    uint32_t i;
+
+    JS_LATE_ASSERT(s->token.val == '}' && s->token.ptr == k->inner_base + r->end && s->token.line_num == r->line && s->token.col_num == r->col &&
+                   s->last_line_num == r->last_line && s->last_col_num == r->last_col && s->got_lf == r->got_lf && s->token.ptr - s->eol == r->eol &&
+                   s->token.ptr - s->mark == r->mark && s->token.ptr - s->line_start == r->line_start && k->ref_count == (int)(r->name_end - r->name) &&
+                   fd->need_home_object >= r->home);
+    for (i = r->name; i < r->name_end; i++)
+        JS_LATE_ASSERT(k->name[k->ref[i - r->name]].atom == names[i]);
+}
+#endif
 
 /* Skims the body of the function; the token is the first one in it. Returns 1 with the token at its last '}' and the names in fd->tdz_names, 0 with
    the token as it was if the parser has to read it, or -1 on error. */
@@ -1389,7 +1548,13 @@ static int js_skim_body(JSParseState *s, JSFunctionDef *fd)
         if (start >= k->whole[i].start && start < k->whole[i].end)
             return 0;
     }
+    k->found = skim_find_inner(k, start);
+#ifndef QJS_LATE_CHECK
+    if (k->found)
+        return skim_take_inner(s, fd, k->found) ? -1 : 1;
+#endif
     js_parse_get_pos(s, &pos);
+    k->rec_count = k->rec_name_count = 0;
     k->ref_count = k->lex_count = k->var_count = k->depth = k->level = 0;
     k->place = 0;
     k->scope = NULL;
@@ -1409,8 +1574,13 @@ static int js_skim_body(JSParseState *s, JSFunctionDef *fd)
         for (i = 0; i < k->ref_count; i++)
             if (js_tdz_add_name(ctx, fd, k->name[k->ref[i]].atom, fd->scope_level, false))
                 return -1;
+#ifdef QJS_LATE_CHECK
+        if (k->found)
+            skim_check_inner(s, fd, k->found);
+#endif
         return 1;
     }
+    JS_LATE_ASSERT(!k->found || js_memory_failed(ctx));
     if (s->token.ptr <= k->limit) {
         k->refused_count = min_int(k->level, countof(k->body));
         memcpy(k->refused, k->body, k->refused_count * sizeof(k->body[0]));

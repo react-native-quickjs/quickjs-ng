@@ -58075,8 +58075,28 @@ typedef struct JSFunctionDef {
 #endif
 } JSFunctionDef;
 
+/* What the skim of a function found out about one inside it, for js_late_parse, which would skim that again: the last '}' of its body, and the names
+   that it takes from around it. Those inside it follow it. Positions are from the start of the text of the outer function. */
+typedef struct JSSkimRec {
+    uint32_t start, end;  /* of the body: its first token and the '}' */
+    uint32_t next;        /* the first one that is not inside it */
+    uint32_t name_first;  /* of the names of those inside it, which come before its own */
+    uint32_t name, name_end;
+    int line, col, last_line, last_col;
+    int eol, mark, line_start;
+    bool got_lf, home;
+} JSSkimRec;
+
+typedef struct JSSkimInner {
+    uint32_t count, name_count;
+    JSSkimRec rec[];      /* in the order of the text; and behind them the names, each with a reference */
+} JSSkimInner;
+
+static void js_free_skim_inner(JSRuntime *rt, JSSkimInner *in);
+
 /* Where the body of a function begins that was skimmed (quickjs-skim.inc), and what else its parse needs. The positions are relative to it. */
 typedef struct JSSkimPos {
+    JSSkimInner *inner; /* or NULL */
     uint32_t offset; /* of the body in the text of the function */
     int line, col, last_line, last_col;
     int eol, mark, line_start;
@@ -71743,7 +71763,12 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
     js_free(ctx, fd->vars_htab); // XXX can probably be freed earlier?
     js_free(ctx, fd->scope_index);
     js_free(ctx, fd->tdz_names);
-    js_free(ctx, fd->skim);
+#if QJS_REGVM
+    if (fd->skim) {
+        js_free_skim_inner(ctx->rt, fd->skim->inner);
+        js_free(ctx, fd->skim);
+    }
+#endif
     for(i = 0; i < fd->arg_count; i++) {
         JS_FreeAtom(ctx, fd->args[i].var_name);
     }
@@ -103104,6 +103129,22 @@ static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, 
     return 0;
 }
 
+static JSAtom *js_skim_inner_names(const JSSkimInner *in)
+{
+    return (JSAtom *)&in->rec[in->count];
+}
+
+static void js_free_skim_inner(JSRuntime *rt, JSSkimInner *in)
+{
+    uint32_t i;
+
+    if (!in)
+        return;
+    for (i = 0; i < in->name_count; i++)
+        JS_FreeAtomRT(rt, js_skim_inner_names(in)[i]);
+    js_free_rt(rt, in);
+}
+
 /* Instead of js_save_late_function for a function whose body was skimmed. */
 static __exception int js_save_skimmed_function(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode *b)
 {
@@ -103126,6 +103167,12 @@ static void js_free_late_body(JSRuntime *rt, JSLateBody *l)
 {
     int i, k;
 
+    if (l->skimmed) {
+        JSSkimPos at;
+
+        memcpy(&at, l->data, sizeof(at));
+        js_free_skim_inner(rt, at.inner);
+    }
     js_late_free_atoms(rt, js_late_code(l), js_late_code(l) + l->packed_len);
     for (i = 0; i < l->objlit_count; i++) {
         JSObjLitSite *site = &l->objlit_sites[i];
@@ -105013,6 +105060,8 @@ static __exception int js_try_skim(JSParseState *s, JSFunctionDef *fd, const uin
         .eol = pos.ptr - pos.eol, .mark = pos.ptr - pos.mark, .line_start = pos.ptr - pos.line_start, .func_type = fd->func_type,
         .has_own_name = fd->is_func_expr && fd->func_name != JS_ATOM_NULL, .is_module = s->is_module, .scan_all = s->scan_all,
     };
+    if (js_skim_keep_inner(s, fd->skim, ptr))
+        return -1;
     fd->tdz_own_count = fd->tdz_name_count;
     fd->tdz_done = true;
     js_tdz_give_buffer(s->tdz, &fd->byte_code);
@@ -106099,6 +106148,8 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
     s->is_module = at.is_module;
     s->allow_html_comments = !at.is_module;
     s->skim = skim;
+    if (skim)
+        js_skim_use_inner(skim, at.inner, (const uint8_t *)b->source);
     s->tdz = &tdz;
     tdz.pack = true;
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_PASS1
