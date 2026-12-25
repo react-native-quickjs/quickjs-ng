@@ -29681,6 +29681,14 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
                     it->idx <= (uint32_t)ao->u.array.count && JS_ARR_GENERIC(ao) &&
                     !js_array_slot_is_hole(JS_ARR_VALS(ao)[it->idx - 1]))
                     break;
+                /* no prototype has an enumerable key (build_for_in_iterator), so a hole is no key, also where a prototype has a
+                   property of that index */
+                ret = JS_GetOwnPropertyInternal(ctx, NULL, ao, prop);
+                if (ret < 0)
+                    return ret;
+                if (ret)
+                    break;
+                continue;
             }
         } else {
             JSShape *sh = p->shape;
