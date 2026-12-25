@@ -922,6 +922,12 @@ struct JSRuntime {
 
     struct list_head job_list; /* list of JSJobEntry.link */
 
+    /* The targets of the WeakRefs that were made or read since the last job ended, a reference to each: one that a program has seen does not go
+       away before its job ends (js_keep_target, js_end_job). */
+    JSValue *kept_targets;
+    int kept_count, kept_size;
+    int job_depth; /* the jobs and evaluations that run: a call that returns to the embedder is a job of its own when there is none */
+
     bool module_normalize_has_attr;
     union {
         JSModuleNormalizeFunc *module_normalize_func;
@@ -3126,6 +3132,7 @@ struct JSObject {
        gc_free_cycles frees it without releasing them. Recorded because gc_cycle_plain can change before the object is freed: freeing
        the garbage that holds its weak references (a WeakMap it is a key of) clears has_weak_ref. */
     uint8_t gc_cut : 1;
+    uint8_t is_kept : 1; /* in the runtime's kept_targets */
     uint8_t arr_kind; /* JS_CLASS_ARRAY only: JS_ARR_KIND_* (see QJS_PACKED_ARRAYS); always 0 unless the flag is on */
     /* byte offsets: 16/24 */
     JSShape *shape; /* prototype and property names + flag */
@@ -5457,6 +5464,29 @@ JSContext *JS_GetPendingJobContext(JSRuntime *rt)
     return NULL;
 }
 
+static __attribute__((noinline)) void js_release_targets(JSRuntime *rt)
+{
+    JSValue *tab = rt->kept_targets;
+    int i, count = rt->kept_count;
+
+    rt->kept_targets = NULL;
+    rt->kept_count = rt->kept_size = 0;
+    for (i = 0; i < count; i++) {
+        if (JS_VALUE_GET_TAG(tab[i]) == JS_TAG_OBJECT)
+            JS_VALUE_GET_OBJ(tab[i])->is_kept = 0;
+    }
+    for (i = 0; i < count; i++)
+        JS_FreeValueRT(rt, tab[i]);
+    js_free_rt(rt, tab);
+}
+
+/* Where control goes back to the embedder. */
+static inline void js_end_job(JSRuntime *rt)
+{
+    if (unlikely(rt->kept_count != 0) && rt->job_depth == 0 && rt->current_stack_frame == NULL && !regvm_light_head(rt->regvm_cur))
+        js_release_targets(rt);
+}
+
 /* return < 0 if exception, 0 if no job pending, 1 if a job was
    executed successfully. the context of the job is stored in '*pctx' */
 int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
@@ -5494,7 +5524,9 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
             __builtin_prefetch(po->u.promise_data);
     }
     ctx = e->ctx;
+    rt->job_depth++;
     res = e->job_func(e->ctx, e->argc, vc(e->argv));
+    rt->job_depth--;
     for(i = 0; i < e->argc; i++)
         JS_FreeValue(ctx, e->argv[i]);
     if (JS_IsException(res))
@@ -5503,6 +5535,7 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
         ret = 1;
     JS_FreeValue(ctx, res);
     js_free(ctx, e);
+    js_end_job(rt);
     *pctx = ctx;
     return ret;
 }
@@ -6202,6 +6235,7 @@ void JS_FreeRuntime(JSRuntime *rt)
         js_free_rt(rt, e);
     }
     init_list_head(&rt->job_list);
+    js_release_targets(rt);
 
 #if QJS_AOT
     /* The unit's own caches hold counted references: its site callees and the
@@ -11919,6 +11953,7 @@ y_old:
     p->values_inline = 0;
     p->arr_kind = JS_ARR_KIND_GENERIC;
     p->has_weak_ref = 0;
+    p->is_kept = 0;
     p->gc_old = 0;
     p->gc_young = 0;
     p->gc_live = 0;
@@ -11994,6 +12029,7 @@ static JSValue JS_NewObjectFromShapeCapExtra(JSContext *ctx, JSShape *sh,
     p->gv_watched = 0;
     p->is_prototype = 0;
     p->has_weak_ref = 0;
+    p->is_kept = 0;
     p->gc_old = 0;
     p->gc_young = 0;
     p->gc_live = 0;
@@ -55186,6 +55222,7 @@ JSValue JS_Call(JSContext *ctx, JSValueConst func_obj, JSValueConst this_obj,
                 res = ((JSAotNFn)b->aot_nfn)(ctx, rt->regvm_cur, p, this_obj, (JSValue *)argv, argc);
                 if (rt->current_stack_frame == NULL && regvm_light_head(rt->regvm_cur) == NULL)
                     js_drc_safepoint(rt);
+                js_end_job(rt);
                 return res;
             }
         }
@@ -55208,6 +55245,7 @@ JSValue JS_Call(JSContext *ctx, JSValueConst func_obj, JSValueConst this_obj,
                     res = r < 0 ? JS_EXCEPTION : out;
                     if (rt->current_stack_frame == NULL && regvm_light_head(rt->regvm_cur) == NULL)
                         js_drc_safepoint(rt);
+                    js_end_job(rt);
                     return res;
                 }
             }
@@ -55221,6 +55259,7 @@ JSValue JS_Call(JSContext *ctx, JSValueConst func_obj, JSValueConst this_obj,
         && regvm_light_head(ctx->rt->regvm_cur) == NULL)
         js_drc_safepoint(ctx->rt);
 #endif
+    js_end_job(ctx->rt);
     return res;
 }
 
@@ -55563,9 +55602,11 @@ JSValue JS_CallConstructor2(JSContext *ctx, JSValueConst func_obj,
 JSValue JS_CallConstructor(JSContext *ctx, JSValueConst func_obj,
                            int argc, JSValueConst *argv)
 {
-    return JS_CallConstructorInternal(ctx, func_obj, func_obj,
-                                      argc, argv,
-                                      JS_CALL_FLAG_COPY_ARGV);
+    JSValue res = JS_CallConstructorInternal(ctx, func_obj, func_obj,
+                                             argc, argv,
+                                             JS_CALL_FLAG_COPY_ARGV);
+    js_end_job(ctx->rt);
+    return res;
 }
 
 JSValue JS_Invoke(JSContext *ctx, JSValueConst this_val, JSAtom atom,
@@ -81602,6 +81643,7 @@ QJS_AOT_STUB JSValue qjs_aot_new_from_shape_cap(JSContext *ctx, void *shape, uin
     p->gv_watched = 0;
     p->is_prototype = 0;
     p->has_weak_ref = 0;
+    p->is_kept = 0;
     p->gc_old = 0;
     p->gc_young = 0;
     p->gc_live = 0;
@@ -82024,6 +82066,7 @@ static JSObject *js_aot_moved_alloc(JSContext *ctx, JSObject *src)
     h->gv_watched = 0;
     h->is_prototype = 0;
     h->has_weak_ref = 0;
+    h->is_kept = 0;
     h->gc_old = 0;
     h->gc_young = 0;
     h->gc_live = 0;
@@ -104234,10 +104277,11 @@ static JSValue JS_EvalFunctionInternal(JSContext *ctx, JSValue fun_obj,
         else if (tag == JS_TAG_MODULE && JS_VALUE_GET_TAG(((JSModuleDef *)JS_VALUE_GET_PTR(fun_obj))->func_obj) == JS_TAG_FUNCTION_BYTECODE)
             js_aot_facts_eval_scan(ctx, JS_VALUE_GET_PTR(((JSModuleDef *)JS_VALUE_GET_PTR(fun_obj))->func_obj));
     }
+    ctx->rt->job_depth++; /* the modules that a module needs run in the same job */
     if (tag == JS_TAG_FUNCTION_BYTECODE) {
         fun_obj = js_closure(ctx, fun_obj, var_refs, sf);
         if (JS_IsException(fun_obj))
-            return JS_EXCEPTION;
+            goto fail;
         ret_val = JS_CallFree(ctx, fun_obj, this_obj, 0, NULL);
     } else if (tag == JS_TAG_MODULE) {
         JSModuleDef *m;
@@ -104251,12 +104295,14 @@ static JSValue JS_EvalFunctionInternal(JSContext *ctx, JSValue fun_obj,
         ret_val = js_evaluate_module(ctx, m);
         if (JS_IsException(ret_val)) {
         fail:
-            return JS_EXCEPTION;
+            ret_val = JS_EXCEPTION;
         }
     } else {
         JS_FreeValue(ctx, fun_obj);
         ret_val = JS_ThrowTypeError(ctx, "bytecode function expected");
     }
+    ctx->rt->job_depth--;
+    js_end_job(ctx->rt);
     return ret_val;
 }
 
@@ -138589,6 +138635,30 @@ static void js_weakref_finalizer(JSRuntime *rt, JSValueConst val)
     js_free_rt(rt, wr);
 }
 
+/* The AddToKeptObjects of the language. An object is in the list once, a symbol at most once in the last few entries. */
+static int js_keep_target(JSContext *ctx, JSValueConst target)
+{
+    JSRuntime *rt = ctx->rt;
+    int i;
+
+    if (JS_VALUE_GET_TAG(target) == JS_TAG_OBJECT) {
+        if (JS_VALUE_GET_OBJ(target)->is_kept)
+            return 0;
+    } else {
+        for (i = rt->kept_count; i > 0 && i > rt->kept_count - 8; i--) {
+            if (JS_VALUE_GET_TAG(rt->kept_targets[i - 1]) == JS_TAG_SYMBOL &&
+                JS_VALUE_GET_PTR(rt->kept_targets[i - 1]) == JS_VALUE_GET_PTR(target))
+                return 0;
+        }
+    }
+    if (js_resize_array(ctx, (void **)&rt->kept_targets, sizeof(rt->kept_targets[0]), &rt->kept_size, rt->kept_count + 1))
+        return -1;
+    rt->kept_targets[rt->kept_count++] = js_dup(target);
+    if (JS_VALUE_GET_TAG(target) == JS_TAG_OBJECT)
+        JS_VALUE_GET_OBJ(target)->is_kept = 1;
+    return 0;
+}
+
 static JSValue js_weakref_constructor(JSContext *ctx, JSValueConst new_target,
                                       int argc, JSValueConst *argv)
 {
@@ -138606,7 +138676,7 @@ static JSValue js_weakref_constructor(JSContext *ctx, JSValueConst new_target,
         JS_FreeValue(ctx, obj);
         return JS_EXCEPTION;
     }
-    JSWeakRefRecord *wr = weak_reserve(ctx) ? NULL : js_malloc(ctx, sizeof(*wr));
+    JSWeakRefRecord *wr = weak_reserve(ctx) || js_keep_target(ctx, arg) ? NULL : js_malloc(ctx, sizeof(*wr));
     if (!wr) {
         JS_FreeValue(ctx, obj);
         js_free(ctx, wrd);
@@ -138629,6 +138699,8 @@ static JSValue js_weakref_deref(JSContext *ctx, JSValueConst this_val, int argc,
         return JS_EXCEPTION;
     if (wrd == &js_weakref_sentinel)
         return JS_UNDEFINED;
+    if (js_keep_target(ctx, wrd->target))
+        return JS_EXCEPTION;
     return js_dup(wrd->target);
 }
 
