@@ -59194,6 +59194,20 @@ static __exception int next_token(JSParseState *s)
                     s->token.u.num.val = js_int32(iv);
                     break;
                 }
+                /* so are up to eight hexadecimal digits */
+                if (p[0] == '0' && (p[1] | 0x20) == 'x') {
+                    uint32_t v = 0;
+                    int d;
+
+                    for (q = p + 2; q - p < 10 && (d = js_to_digit(*q)) < 16; q++)
+                        v = v << 4 | d;
+                    if (q > p + 2 && js_to_digit(*q) >= 36 && *q != '_' && *q != '$' && *q != '\\' && *q < 0x80) {
+                        p = q;
+                        s->token.val = TOK_NUMBER;
+                        s->token.u.num.val = js_uint32(v);
+                        break;
+                    }
+                }
             }
             flags = ATOD_ACCEPT_BIN_OCT | ATOD_ACCEPT_LEGACY_OCTAL |
                 ATOD_ACCEPT_UNDERSCORES | ATOD_ACCEPT_SUFFIX;
