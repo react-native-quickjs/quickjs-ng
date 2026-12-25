@@ -60549,6 +60549,9 @@ static JSGlobalVar *find_lexical_global_var(JSFunctionDef *fd, JSAtom name)
 static int find_lexical_decl(JSContext *ctx, JSFunctionDef *fd, JSAtom name,
                              int scope_idx, bool check_catch_var)
 {
+    /* most names are declared once: a large function is not searched for one that it does not have */
+    if (scope_idx >= 0 && fd->vars_htab && find_var_htab(fd, name, true) < 0 && find_var_htab(fd, name, false) < 0)
+        scope_idx = -1;
     while (scope_idx >= 0) {
         JSVarDef *vd = &fd->vars[scope_idx];
         if (vd->var_name == name &&
