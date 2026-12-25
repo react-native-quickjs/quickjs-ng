@@ -771,15 +771,7 @@ static int im_place(JSJitImage *M, JSContext *ctx, JSFunctionBytecode *b, uint32
             ok = sh != NULL;
             map[i] = ok ? (uint32_t)take_shape(ctx, job, sh) : 0;
         }
-        o->exits = im_unpack(&r, &job->in.arena, IP_EXITS, &o->nexits);
-        o->sites = im_unpack(&r, &job->in.arena, IP_SITES, &o->nsites);
-        o->maps = im_unpack(&r, &job->in.arena, IP_MAPS, &o->nmaps);
-        o->words = im_unpack(&r, &job->in.arena, IP_WORDS, &o->nwords);
-        o->snaps = im_unpack(&r, &job->in.arena, IP_SNAPS, &o->nsnaps);
-        o->vobjs = im_unpack(&r, &job->in.arena, IP_VOBJS, &o->nvobjs);
-        o->lrelocs = im_unpack(&r, &job->in.arena, IP_LRELOCS, &o->nlrelocs);
-        o->shared = im_unpack(&r, &job->in.arena, IP_LRELOCS, &o->nshared);
-        ok = ok && !r.bad;
+        ok = ok && im_sides(NULL, &r, &job->in.arena, o);
         for (i = 0; i < o->nvobjs && ok; i++) {
             if (!JV_PLAIN(o->vobjs[i].shape))
                 continue;

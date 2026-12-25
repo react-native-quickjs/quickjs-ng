@@ -998,10 +998,7 @@ static int im_make(JSImSave *K, JSFunctionBytecode *b, uint32_t pc, int framed, 
         if (!ok)
             why = "a shape without a name";
     }
-    ok = ok && im_pack(&K->rec, IP_EXITS, o->exits, o->nexits) && im_pack(&K->rec, IP_SITES, o->sites, o->nsites) &&
-         im_pack(&K->rec, IP_MAPS, o->maps, o->nmaps) && im_pack(&K->rec, IP_WORDS, o->words, o->nwords) &&
-         im_pack(&K->rec, IP_SNAPS, o->snaps, o->nsnaps) && im_pack(&K->rec, IP_VOBJS, o->vobjs, o->nvobjs) &&
-         im_pack(&K->rec, IP_LRELOCS, o->lrelocs, o->nlrelocs) && im_pack(&K->rec, IP_LRELOCS, o->shared, o->nshared);
+    ok = ok && im_sides(&K->rec, NULL, NULL, o);
     for (i = JJ_LINK_DEAD + 1; i < o->nlinks && ok; i++)
         if (!im_put_value(K, o->links[i].v, o->links[i].kind)) {
             why = "an address without a name";

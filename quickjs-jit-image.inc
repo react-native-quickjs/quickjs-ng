@@ -24,7 +24,7 @@
 #include <unistd.h>
 #include "quickjs-jit-rx.h"
 
-#define IM_MAGIC "QJSAOTI1"
+#define IM_MAGIC "QJSAOTI2"
 #define IM_PAGE ((size_t)16384)     /* no page of the systems this runs on is larger; where one is, code is copied */
 
 /* What an entity is. `a` is another one unless it says otherwise, `x` the tag a value must have. */
@@ -205,78 +205,174 @@ static uint64_t im_ru(JSImIn *r)
     }
 }
 
-/* Records with fields of these sizes, each as its distance from the one before; 'r': the place of a value (JLOC), whose kind is in the high bits and moves to the
-   low ones. */
-static const char *const im_form[] = { "4422", "4444", "4", "4r", "44444444rr224", "4444", "44" };
-enum { IP_EXITS, IP_SITES, IP_MAPS, IP_WORDS, IP_SNAPS, IP_VOBJS, IP_LRELOCS };
-_Static_assert(sizeof(JSJitExit) == 12 && sizeof(JSJitSite) == 16 && sizeof(JSJitSnap) == 48 && sizeof(JSJitVObj) == 16 && sizeof(JReloc) == 8, "im_form");
+/* The tables that say how the state of the interpreter is made when code is left, for a file: field by field, each value as its distance from what the ones
+   before it make likely, so that most are 0 and packing (im_lz) leaves little of them. One description of the form serves both directions. */
+typedef struct JSImCols {
+    JSJitBuf *b;                    /* written to here, or */
+    JSImIn *r;                      /* read from here */
+    JJArena *a;
+    int ok;
+} JSImCols;
 
-static size_t im_width(int part)
+/* One value, whose likely one is `guess`. */
+static uint32_t im_col(JSImCols *c, uint32_t v, uint32_t guess)
 {
-    const char *f;
-    size_t w = 0;
+    if (c->b != NULL) {
+        uint32_t d = v - guess;
 
-    for (f = im_form[part]; *f != 0; f++)
-        w += *f == '2' ? 2 : 4;
-    return w;
-}
-
-static int im_pack(JSJitBuf *b, int part, const void *p, uint32_t n)
-{
-    const uint8_t *q = p;
-    uint32_t last[16] = { 0 }, i, k, v;
-    const char *f;
-
-    int odd = part == IP_WORDS && (n & 1);          /* half a record at the end */
-
-    if (part == IP_WORDS)
-        n = (n + 1) / 2;
-    if (!im_u(b, n))
-        return 0;
-    for (i = 0; i < n; i++)
-        for (f = im_form[part], k = 0; f[k] != 0; k++) {
-            v = 0;
-            if (!odd || i + 1 < n || k == 0)
-                memcpy(&v, q, f[k] == '2' ? 2 : 4);
-            q += f[k] == '2' ? 2 : 4;
-            if (f[k] == 'r') {
-                v = v << 8 | v >> 24;
-            } else {
-                uint32_t d = v - last[k];
-
-                last[k] = v;
-                v = d << 1 ^ (uint32_t)((int32_t)d >> 31);
-            }
-            if (!im_u(b, v))
-                return 0;
-        }
-    return 1;
-}
-
-static void *im_unpack(JSImIn *r, JJArena *a, int part, uint32_t *pn)
-{
-    uint64_t n = im_ru(r);
-    uint32_t last[16] = { 0 }, i, k, v;
-    const char *f;
-    uint8_t *q, *o;
-
-    *pn = 0;
-    if (r->bad || n > (uint64_t)(r->end - r->p) || (o = q = jj_alloc_raw(a, n * im_width(part) + 8)) == NULL) {
-        r->bad = 1;
-        return NULL;
+        c->ok = c->ok && im_u(c->b, d << 1 ^ (uint32_t)((int32_t)d >> 31));
+        return v;
     }
-    for (i = 0; i < n; i++)
-        for (f = im_form[part], k = 0; f[k] != 0; k++) {
-            v = (uint32_t)im_ru(r);
-            if (f[k] == 'r')
-                v = v >> 8 | v << 24;
-            else
-                v = last[k] += v >> 1 ^ (0u - (v & 1));
-            memcpy(q, &v, f[k] == '2' ? 2 : 4);
-            q += f[k] == '2' ? 2 : 4;
+    v = (uint32_t)im_ru(c->r);
+    return guess + (v >> 1 ^ (0u - (v & 1)));
+}
+
+/* The place of a value (JLOC), whose kind is in the high bits: 0 where it is the likely one. */
+static uint32_t im_col_loc(JSImCols *c, uint32_t v, uint32_t guess)
+{
+    if (c->b != NULL) {
+        c->ok = c->ok && im_u(c->b, v == guess ? 0 : (uint64_t)(v << 8 | v >> 24) + 1);
+        return v;
+    }
+    {
+        uint64_t q = im_ru(c->r);
+
+        v = (uint32_t)(q - 1);
+        return q == 0 ? guess : v >> 8 | v << 24;
+    }
+}
+
+/* The number of records of a table, and room for them. Each takes a byte or more. */
+static void *im_col_table(JSImCols *c, void *p, uint32_t *pn, size_t size)
+{
+    uint64_t n;
+
+    if (c->b != NULL) {
+        c->ok = c->ok && im_u(c->b, *pn);
+        return p;
+    }
+    n = im_ru(c->r);
+    p = c->r->bad || n > (uint64_t)(c->r->end - c->r->p) ? NULL : jj_alloc_raw(c->a, (size_t)n * size + 8);
+    c->ok = c->ok && p != NULL;
+    *pn = p == NULL ? 0 : (uint32_t)n;
+    return p;
+}
+
+#define IM_LOCS 2048
+#define IM_COL(tab, n, field, guess) for (i = 0; i < (n); i++) (tab)[i].field = im_col(&c, (tab)[i].field, guess)
+
+/* Write the tables of `o` to `b`, or read them from `r`. */
+static int im_sides(JSJitBuf *b, JSImIn *r, JJArena *a, JJOutput *o)
+{
+    JSImCols c = { b, r, a, 1 };
+    uint32_t last[JJ_MAX_FNS][8] = { { 0 } }, i, j, k, at, *fn_of, *locs;
+    uint8_t *seen;
+    JSJitSnap *s;
+
+    o->snaps = s = im_col_table(&c, o->snaps, &o->nsnaps, sizeof(*s));
+    o->exits = im_col_table(&c, o->exits, &o->nexits, sizeof(o->exits[0]));
+    o->sites = im_col_table(&c, o->sites, &o->nsites, sizeof(o->sites[0]));
+    o->maps = im_col_table(&c, o->maps, &o->nmaps, 4);
+    o->vobjs = im_col_table(&c, o->vobjs, &o->nvobjs, sizeof(o->vobjs[0]));
+    o->lrelocs = im_col_table(&c, o->lrelocs, &o->nlrelocs, sizeof(o->lrelocs[0]));
+    o->shared = im_col_table(&c, o->shared, &o->nshared, sizeof(o->shared[0]));
+    {
+        uint64_t n = b != NULL ? o->nwords : im_ru(r);      /* they are at least half as many bytes */
+
+        if (b != NULL)
+            c.ok = c.ok && im_u(b, n);
+        else if (r->bad || n > 2 * (uint64_t)(r->end - r->p) || (o->words = jj_alloc_raw(a, (size_t)n * 4 + 8)) == NULL)
+            n = 0, c.ok = 0;
+        o->nwords = (uint32_t)n;
+    }
+    fn_of = calloc((size_t)o->nsnaps + 1, 4);
+    locs = calloc(IM_LOCS, 4);
+    seen = calloc((size_t)o->nwords + 1, 1);
+    if (!c.ok || fn_of == NULL || locs == NULL || seen == NULL) {
+        c.ok = 0;
+        goto done;
+    }
+    /* Snapshots. A place where a function is inlined says which one it is. */
+    for (i = 0; i < o->nsnaps && c.ok; i++) {
+        uint32_t d = i != 0 ? s[i - 1].parent : JN_NONE, q;
+
+        /* 0: the one before has it too */
+        q = im_col(&c, s[i].parent == d ? 0 : i - s[i].parent, 0);
+        if (b == NULL)
+            s[i].parent = q == 0 ? d : i - q;
+        c.ok = c.ok && (s[i].parent == JN_NONE || s[i].parent < i);
+    }
+    for (i = 0; i < o->nsnaps && c.ok; i++) {
+        k = s[i].parent + 1;
+        s[i].fn = fn_of[k] = im_col(&c, s[i].fn, fn_of[k]);
+        c.ok = c.ok && s[i].fn < JJ_MAX_FNS;
+    }
+    if (!c.ok)
+        goto done;
+#define PER_FN(k, field) for (i = 0; i < o->nsnaps; i++) s[i].field = last[s[i].fn][k] = im_col(&c, s[i].field, last[s[i].fn][k])
+    PER_FN(0, pc);
+    IM_COL(s, o->nsnaps, cur_pc, s[i].pc);
+    PER_FN(1, n);
+    IM_COL(s, o->nsnaps, first, i != 0 ? s[i - 1].first + 2 * s[i - 1].n : 0);
+    IM_COL(s, o->nsnaps, nv, 0);
+    IM_COL(s, o->nsnaps, vfirst, i != 0 ? s[i - 1].vfirst + s[i - 1].nv : 0);
+    for (i = 0; i < o->nsnaps; i++)
+        s[i].callee = last[s[i].fn][2] = im_col_loc(&c, s[i].callee, last[s[i].fn][2]);
+    for (i = 0; i < o->nsnaps; i++)
+        s[i].thisv = last[s[i].fn][3] = im_col_loc(&c, s[i].thisv, last[s[i].fn][3]);
+    PER_FN(4, argc);
+    PER_FN(5, dst);
+    PER_FN(6, flags);
+#undef PER_FN
+    /* Pairs of a slot and where its value is: likely the next slot, and where that slot's value was the last time. */
+    for (i = 0; i < o->nsnaps && c.ok; i++) {
+        c.ok = s[i].n <= o->nwords / 2 && s[i].first <= o->nwords - 2 * s[i].n;
+        for (j = 0, at = 0; j < s[i].n && c.ok; j++) {
+            k = s[i].first + 2 * j;
+            c.ok = !seen[k] && !seen[k + 1];
+            seen[k] = seen[k + 1] = 1;
+            o->words[k] = im_col(&c, o->words[k], at);
+            at = o->words[k] + 1;
         }
-    *pn = (uint32_t)(part == IP_WORDS ? 2 * n : n);
-    return o;
+    }
+    for (i = 0; i < o->nsnaps && c.ok; i++)
+        for (j = 0; j < s[i].n; j++) {
+            k = s[i].first + 2 * j;
+            at = (o->words[k] + 61 * s[i].fn) % IM_LOCS;
+            o->words[k + 1] = locs[at] = im_col_loc(&c, o->words[k + 1], locs[at]);
+        }
+    /* the rest: the fields of objects that are not made */
+    for (k = 0, at = 0; k < o->nwords && c.ok; k++)
+        if (!seen[k])
+            o->words[k] = at = im_col_loc(&c, o->words[k], at);
+    IM_COL(o->vobjs, o->nvobjs, shape, i != 0 ? o->vobjs[i - 1].shape : 0);
+    IM_COL(o->vobjs, o->nvobjs, n, i != 0 ? o->vobjs[i - 1].n : 0);
+    IM_COL(o->vobjs, o->nvobjs, first, i != 0 ? o->vobjs[i - 1].first + o->vobjs[i - 1].n : 0);
+    IM_COL(o->vobjs, o->nvobjs, id, i != 0 ? o->vobjs[i - 1].id : 0);
+    IM_COL(o->exits, o->nexits, snap, i != 0 ? o->exits[i - 1].snap + 1 : 0);
+    for (i = 0; i < o->nexits && c.ok; i++) {
+        JSJitExit *e = &o->exits[i];
+
+        e->blame = im_col(&c, e->blame, e->snap < o->nsnaps ? s[e->snap].fn << 16 | (s[e->snap].cur_pc & 0xffff) : 0);
+    }
+    IM_COL(o->exits, o->nexits, count, 0);
+    IM_COL(o->exits, o->nexits, reason, 0);
+    IM_COL(o->exits, o->nexits, flags, 0);
+    IM_COL(o->sites, o->nsites, snap, i != 0 ? o->sites[i - 1].snap : JN_NONE);
+    IM_COL(o->sites, o->nsites, bt, i != 0 ? o->sites[i - 1].bt + 1 : 0);
+    IM_COL(o->sites, o->nsites, nmap, 0);
+    IM_COL(o->sites, o->nsites, map, i != 0 ? o->sites[i - 1].map + o->sites[i - 1].nmap : 0);
+    for (i = 0, at = 0; i < o->nmaps; i++)
+        o->maps[i] = at = im_col(&c, o->maps[i], at);
+    IM_COL(o->lrelocs, o->nlrelocs, pos, i != 0 ? o->lrelocs[i - 1].pos : 0);
+    IM_COL(o->lrelocs, o->nlrelocs, helper, i != 0 ? o->lrelocs[i - 1].helper : 0);
+    IM_COL(o->shared, o->nshared, pos, i != 0 ? o->shared[i - 1].pos : 0);
+    IM_COL(o->shared, o->nshared, helper, 0);
+done:
+    free(fn_of);
+    free(locs);
+    free(seen);
+    return c.ok && (r == NULL || !r->bad);
 }
 
 static uint64_t im_hash(uint64_t h, const void *p, size_t n)
