@@ -106149,6 +106149,9 @@ static void pk_writer_free(JSContext *ctx, struct PkWriter *w);
 static int pk_write_root(BCWriterState *s, JSFunctionBytecode *b);
 static int pk_write_file(BCWriterState *s);
 static int pk_read_header(struct BCReaderState *s);
+static bool js_is_packed(const struct BCReaderState *s);
+static int pk_open_file(struct BCReaderState *s, uint32_t h);
+static int pk_check(struct BCReaderState *s, const uint8_t *from, const uint8_t *to);
 static int pk_intern_group(struct BCReaderState *s, uint32_t idx);
 static JSValue pk_read_root(struct BCReaderState *s);
 static void pk_free(JSRuntime *rt, BCPack *k);
@@ -106734,19 +106737,6 @@ static uint32_t bc_csum_sw(const uint8_t *p, size_t n)
 #define BC_CSUM_CRC32CB __builtin_aarch64_crc32cb
 #endif
 
-BC_CSUM_HW_ATTR
-static uint32_t bc_csum_hw(const uint8_t *p, size_t n)
-{
-    uint32_t h = 0xffffffff;
-    size_t i = 0;
-
-    for (; i + 8 <= n; i += 8)
-        h = BC_CSUM_CRC32CD(h, get_u64(p + i));
-    for (; i < n; i++)
-        h = BC_CSUM_CRC32CB(h, p[i]);
-    return h ^ 0xffffffff;
-}
-
 #if defined(__ARM_FEATURE_CRC32)
 #define bc_csum_hw_available() 1
 #elif defined(__linux__)
@@ -106765,18 +106755,8 @@ static uint32_t bc_csum_hw(const uint8_t *p, size_t n)
 #define BC_CSUM_HW_ATTR __attribute__((target("sse4.2")))
 #endif
 
-BC_CSUM_HW_ATTR
-static uint32_t bc_csum_hw(const uint8_t *p, size_t n)
-{
-    uint64_t h = 0xffffffff;
-    size_t i = 0;
-
-    for (; i + 8 <= n; i += 8)
-        h = __builtin_ia32_crc32di(h, get_u64(p + i));
-    for (; i < n; i++)
-        h = __builtin_ia32_crc32qi((uint32_t)h, p[i]);
-    return (uint32_t)h ^ 0xffffffff;
-}
+#define BC_CSUM_CRC32CD __builtin_ia32_crc32di
+#define BC_CSUM_CRC32CB __builtin_ia32_crc32qi
 
 #if defined(__SSE4_2__)
 #define bc_csum_hw_available() 1
@@ -106786,6 +106766,61 @@ static uint32_t bc_csum_hw(const uint8_t *p, size_t n)
 
 #endif /* arch */
 
+#ifdef BC_CSUM_CRC32CD
+/* What each bit of a checksum becomes over 8192 and over 512 bytes of zeros. */
+static const uint32_t bc_csum_zeros[2][32] = {
+    {
+      0xe040e0ac, 0xc56db7a9, 0x8f3719a3, 0x1b8245b7, 0x37048b6e, 0x6e0916dc, 0xdc122db8, 0xbdc82d81,
+      0x7e7c2df3, 0xfcf85be6, 0xfc1cc13d, 0xfdd5f48b, 0xfe479fe7, 0xf963493f, 0xf72ae48f, 0xebb9bfef,
+      0xd29f092f, 0xa0d264af, 0x4448bfaf, 0x88917f5e, 0x14ce884d, 0x299d109a, 0x533a2134, 0xa6744268,
+      0x4904f221, 0x9209e442, 0x21ffbe75, 0x43ff7cea, 0x87fef9d4, 0x0a118559, 0x14230ab2, 0x28461564,
+    }, {
+      0xbd6f81f8, 0x7f337501, 0xfe66ea02, 0xf921a2f5, 0xf7af331b, 0xeab210c7, 0xd088577f, 0xa4fcd80f,
+      0x4c15c6ef, 0x982b8dde, 0x35bb6d4d, 0x6b76da9a, 0xd6edb534, 0xa8371c99, 0x55824fc3, 0xab049f86,
+      0x53e549fd, 0xa7ca93fa, 0x4a795105, 0x94f2a20a, 0x2c0932e5, 0x581265ca, 0xb024cb94, 0x65a5e1d9,
+      0xcb4bc3b2, 0x937bf195, 0x231b95db, 0x46372bb6, 0x8c6e576c, 0x1d30d829, 0x3a61b052, 0x74c360a4,
+    }
+};
+
+static uint32_t bc_csum_over_zeros(const uint32_t *zeros, uint32_t h)
+{
+    uint32_t ret = 0;
+    int i;
+
+    for (i = 0; i < 32; i++)
+        ret ^= zeros[i] & -(h >> i & 1);
+    return ret;
+}
+
+/* The instruction takes three cycles and one can start in each, so three parts are read side by side and then joined. */
+BC_CSUM_HW_ATTR
+static uint32_t bc_csum_hw(const uint8_t *p, size_t n)
+{
+    uint64_t h = 0xffffffff;
+    int k;
+
+    for (k = 0; k < 2; k++) {
+        const size_t part = k == 0 ? 8192 : 512;
+        for (; n >= 3 * part; n -= 3 * part, p += 3 * part) {
+            uint64_t h1 = 0, h2 = 0;
+            size_t i;
+            for (i = 0; i < part; i += 8) {
+                h = BC_CSUM_CRC32CD(h, get_u64(p + i));
+                h1 = BC_CSUM_CRC32CD(h1, get_u64(p + part + i));
+                h2 = BC_CSUM_CRC32CD(h2, get_u64(p + 2 * part + i));
+            }
+            h = bc_csum_over_zeros(bc_csum_zeros[k], (uint32_t)h) ^ (uint32_t)h1;
+            h = bc_csum_over_zeros(bc_csum_zeros[k], (uint32_t)h) ^ (uint32_t)h2;
+        }
+    }
+    for (; n >= 8; n -= 8, p += 8)
+        h = BC_CSUM_CRC32CD(h, get_u64(p));
+    for (; n > 0; n--, p++)
+        h = BC_CSUM_CRC32CB((uint32_t)h, *p);
+    return (uint32_t)h ^ 0xffffffff;
+}
+#endif
+
 static uint32_t bc_csum(const uint8_t *p, size_t n)
 {
 #ifdef bc_csum_hw_available
@@ -106794,6 +106829,18 @@ static uint32_t bc_csum(const uint8_t *p, size_t n)
         return bc_csum_hw(p, n);
 #endif
     return bc_csum_sw(p, n);
+}
+
+/* A packed file has a checksum for each block of BC_BLOCK_SIZE bytes, behind the last one; the field at the start is that of these. The reader
+   looks at a block when it first reads something in it. */
+#define BC_BLOCK_SIZE 16384
+
+/* The checksum of block `i`, at `p`, of a file that ends at `end`. The first is without the version and the field. */
+static uint32_t bc_csum_block(const uint8_t *p, const uint8_t *end, size_t i)
+{
+    size_t n = end - p < BC_BLOCK_SIZE ? end - p : BC_BLOCK_SIZE;
+
+    return i == 0 ? bc_csum(p + BC_HDR_SIZE, n - BC_HDR_SIZE) : bc_csum(p, n);
 }
 
 static int JS_WriteFunctionBytecode(BCWriterState *s,
@@ -107664,6 +107711,9 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
     BCWriterState ss, *s = &ss;
     uint32_t h;
     DynBuf *d;
+#if QJS_REGVM
+    bool packed = false;
+#endif
 
     memset(s, 0, sizeof(*s));
     s->ctx = ctx;
@@ -107694,6 +107744,7 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
     if (s->pack && s->pack_done) {
         if (pk_write_file(s))
             goto fail;
+        packed = true;
     } else
 #endif
     if (JS_WriteObjectAtoms(s))
@@ -107714,6 +107765,23 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
     /* Don't include the version, the value-encoding byte or the checksum field
        itself in the checksum. */
     d = &s->dbuf;
+#if QJS_REGVM
+    if (packed) {
+        const size_t size = d->size, n = (size + BC_BLOCK_SIZE - 1) / BC_BLOCK_SIZE;
+        size_t i;
+
+        if (dbuf_claim(d, 4 * n)) {
+            js_free(ctx, d->buf);
+            *psize = 0;
+            JS_ThrowOutOfMemory(ctx);
+            return NULL;
+        }
+        for (i = 0; i < n; i++)
+            put_u32(d->buf + size + 4 * i, bc_csum_block(d->buf + i * BC_BLOCK_SIZE, d->buf + size, i));
+        *psize = d->size = size + 4 * n;
+        h = bc_csum(d->buf + size, 4 * n);
+    } else
+#endif
     h = bc_csum(&d->buf[BC_HDR_SIZE], d->size - BC_HDR_SIZE);
     put_u32(&d->buf[BC_HDR_SIZE - 4], h);
     return d->buf;
@@ -109812,6 +109880,9 @@ static JSValue JS_ReadModule(BCReaderState *s)
     JSAtom module_name;
     int i;
     uint8_t v8;
+#if QJS_REGVM
+    const uint8_t *start = s->ptr;
+#endif
 
     if (bc_get_name_atom(s, &module_name))
         goto fail;
@@ -109932,6 +110003,10 @@ static JSValue JS_ReadModule(BCReaderState *s)
     m->has_tla = (v8 != 0);
 
     s->module_body = true;
+#if QJS_REGVM
+    if (s->pack && pk_check(s, start, s->ptr))
+        goto fail;
+#endif
     m->func_obj = JS_ReadObjectRec(s);
     s->module_body = false;
     if (JS_IsException(m->func_obj))
@@ -110445,6 +110520,17 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
 
     if (bc_get_u32(s, &h))
         return -1;
+#if QJS_REGVM
+    if (js_is_packed(s)) {
+        if (!s->allow_bytecode) {
+            JS_ThrowSyntaxError(s->ctx, "no bytecode allowed");
+            return -1;
+        }
+        if (pk_open_file(s, h) || bc_get_leb128(s, &s->idx_to_atom_count))
+            return -1;
+        return pk_read_header(s);
+    }
+#endif
     // allow UINT32_MAX as an escape hatch, otherwise updating
     // the test corpus in tests/test_bjson.js gets too tedious
     if (h != UINT32_MAX && h != bc_csum(s->ptr, s->buf_end - s->ptr)) {
@@ -110459,16 +110545,8 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
     if (bc_get_leb128(s, &s->idx_to_atom_count))
         return -1;
     if (s->idx_to_atom_count == PK_MARK) {
-#if QJS_REGVM
-        if (!s->allow_bytecode) {
-            JS_ThrowSyntaxError(s->ctx, "no bytecode allowed");
-            return -1;
-        }
-        return pk_read_header(s);
-#else
         JS_ThrowSyntaxError(s->ctx, "register bytecode cannot be loaded by a stack-VM build");
         return -1;
-#endif
     }
     if (s->idx_to_atom_count > 1000*1000) {
         JS_ThrowInternalError(s->ctx, "unreasonable atom count: %u",
@@ -110898,6 +110976,13 @@ JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
             src->buf = copy;
         }
         src->buf_len = buf_len;
+#if QJS_REGVM
+        if (s->pack) {
+            src->buf_len = s->file_end - s->file_start;
+            s->pack->file = src->buf;
+            s->pack->file_end = src->buf + src->buf_len;
+        }
+#endif
         src->ref_count = 1;
         src->first_atom = s->first_atom;
         /* The source retains the atom table shared by lazy functions. */
@@ -110910,6 +110995,13 @@ JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
         s->lazy_src = src;
     }
 
+#if QJS_REGVM
+    /* functions and modules check what they read; anything else is read whole */
+    if (s->pack && s->ptr < s->buf_end &&
+        pk_check(s, s->ptr, *s->ptr == BC_TAG_REGVM_PACKED || *s->ptr == BC_TAG_MODULE ? s->ptr + 1 : s->buf_end))
+        obj = JS_EXCEPTION;
+    else
+#endif
     obj = JS_ReadObjectRec(s);
 
     if (s->lazy_src) {
