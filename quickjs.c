@@ -101148,6 +101148,12 @@ static void js_tdz_use(JSTDZFunc *f, int idx)
         f->bad[bit >> 5] |= 1u << (bit & 31);
 }
 
+/* Whether the name is the one that the function expression has inside it: resolve_scope_var finds it there if nothing else in it has it. */
+static bool js_tdz_is_own_name(const JSFunctionDef *fd, JSAtom name)
+{
+    return fd->is_func_expr && fd->func_name == name;
+}
+
 static void js_tdz_runnable(JSTDZFunc *f, int cpool_idx)
 {
     JSFunctionDef *c;
@@ -101158,7 +101164,8 @@ static void js_tdz_runnable(JSTDZFunc *f, int cpool_idx)
         return;
     f->run[cpool_idx] = f->event;
     for (i = 0; i < c->tdz_name_count; i++)
-        js_tdz_use(f, js_tdz_find_matters(f->st, f->fd, c->tdz_names[i].name, c->parent_scope_level));
+        if (!js_tdz_is_own_name(c, c->tdz_names[i].name))
+            js_tdz_use(f, js_tdz_find_matters(f->st, f->fd, c->tdz_names[i].name, c->parent_scope_level));
 }
 
 static int js_tdz_add_name(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope, bool put)
@@ -101367,7 +101374,7 @@ static inline __attribute__((always_inline)) int js_tdz_walk(JSTDZState *st, JSF
         JSFunctionDef *c = list_entry(el, JSFunctionDef, link);
 
         for (i = 0; i < c->tdz_name_count; i++)
-            if (js_tdz_list(st, fd, own, added, c->tdz_names[i].name, c->parent_scope_level, false))
+            if (!js_tdz_is_own_name(c, c->tdz_names[i].name) && js_tdz_list(st, fd, own, added, c->tdz_names[i].name, c->parent_scope_level, false))
                 return -1;
     }
     return n_events;
