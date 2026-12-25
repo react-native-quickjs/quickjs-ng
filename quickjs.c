@@ -97142,6 +97142,9 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
     int *push_base = NULL;
     uint8_t *reuse = NULL;
     int *cont = NULL, n_cont = 0;
+    int *live_seen = NULL, cont_changes = 1;
+    uint8_t *is_cont = NULL;
+    uint64_t *cont_live = NULL; /* JSRegLive.in of all continuations together, by value, and then their in_rows */
     int *split_of = NULL, *copy_of = NULL, *home_slot_of_def = NULL;
     uint8_t *ent_set = NULL, *ent_phi = NULL;
     JSRegLive *live = NULL;
@@ -98529,28 +98532,44 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
             if (bc[pos] == OP_gosub && pos + sz < bc_len && bof[pos + sz] >= 0)
                 cont[n_cont++] = bof[pos + sz];
         }
+        /* A block is done again only when what it draws from has changed: `live_seen` is 0 for one with a changed successor, and for a ret the
+           count of the changes of continuations that it has seen. What all continuations have together is kept, for the many rets of nested
+           finally blocks. */
+        live_seen = lower_mallocz(ctx, (size_t)n_blocks * sizeof(int));
+        if (!live_seen)
+            goto done;
+        if (n_cont > 0) {
+            is_cont = lower_mallocz(ctx, n_blocks);
+            cont_live = lower_mallocz(ctx, ((size_t)words + row_words) * sizeof(uint64_t));
+            if (!is_cont || !cont_live)
+                goto done;
+            for (k = 0; k < n_cont; k++)
+                is_cont[cont[k]] = 1;
+        }
 
         for (iter = 0; iter < REGVM_MAX_ITERS; iter++) {
             changed = 0;
             for (b = n_blocks - 1; b >= 0; b--) {
                 uint64_t *row, *in_row;
                 int last;
-                bool ret;
+                bool ret, in_changed = false;
                 if (in_depth[b] < 0)
                     continue;
+                last = bterm[b];
+                ret = bc[last] == OP_ret && n_cont > 0;
+                if (live_seen[b] == (ret ? cont_changes : 1))
+                    continue;
+                live_seen[b] = ret ? cont_changes : 1;
                 row = live_rows + (size_t)b * row_words;
                 in_row = in_rows + (size_t)b * row_words;
-                last = bterm[b];
-                ret = bc[last] == OP_ret;
                 for (k = 0; k < 2; k++) {
                     int s = succ[b * 2 + k];
                     if (s >= 0 && in_depth[s] >= 0)
                         for (w = 0; w < row_words; w++)
                             row[w] |= in_rows[(size_t)s * row_words + w];
                 }
-                for (k = 0; ret && k < n_cont; k++)
-                    for (w = 0; w < row_words; w++)
-                        row[w] |= in_rows[(size_t)cont[k] * row_words + w];
+                for (w = 0; ret && w < row_words; w++)
+                    row[w] |= cont_live[words + w];
                 REGVM_FOR_ROW(row, words, w, rw, rm) {
                     /* the entries of this word for all blocks */
                     JSRegLive *lw = regvm_live(live, n_blocks, 0, w), *l = lw + b;
@@ -98561,15 +98580,26 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                         if (s >= 0 && in_depth[s] >= 0)
                             bits |= lw[s].in;
                     }
-                    for (k = 0; ret && k < n_cont; k++)
-                        bits |= lw[cont[k]].in;
+                    if (ret)
+                        bits |= cont_live[w];
                     l->out = bits;
                     bits = l->use | (bits & ~l->def);
                     if (bits != l->in) {
                         l->in = bits;
                         in_row[rw] |= rm & -rm;
-                        changed = 1;
+                        if (n_cont > 0 && is_cont[b]) {
+                            cont_live[w] |= bits;
+                            cont_live[words + rw] |= rm & -rm;
+                        }
+                        in_changed = true;
                     }
+                }
+                if (in_changed) {
+                    changed = 1;
+                    for (k = pred_off[b]; k < pred_off[b + 1]; k++)
+                        live_seen[pred[k]] = 0;
+                    if (n_cont > 0 && is_cont[b])
+                        cont_changes++;
                 }
             }
             if (!changed)
@@ -99262,6 +99292,9 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
             for (i = 0; i < home_count; i++)
                 used[i] = 1;
         }
+        /* every register below it is used */
+        int first_free = home_mode >= 5 ? home_count :
+                         home_mode >= 2 ? ns_ok : 0;
         for (jj = 0; jj < n_placed; jj++) {
             int vv = order[jj];
             /* active_end is no later than the first end of an active interval */
@@ -99272,6 +99305,9 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                     int av = active[aa];
                     if (iend[av] < istart[vv]) {
                         used[ireg[av]] = 0;
+                        /* a register below the first that is looked at is a fixed one */
+                        if (ireg[av] < first_free && ireg[av] >= (home_mode >= 5 ? home_count : home_mode >= 2 ? ns_ok : 0))
+                            first_free = ireg[av];
                         active[aa] = active[--n_active];
                     } else {
                         if (iend[av] < active_end)
@@ -99310,10 +99346,10 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
             }
             }
             if (rr < 0) {
-                rr = home_mode >= 5 ? home_count :
-                     home_mode >= 2 ? ns_ok : 0;
+                rr = first_free;
                 while (rr < n_values && used[rr])
                     rr++;
+                first_free = rr + 1;
             }
             if (rr >= n_values) {
                 JS_ThrowInternalError(ctx, "regvm: no register available");
@@ -99642,6 +99678,9 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
     lower_free(ctx, live);
     lower_free(ctx, live_rows);
     lower_free(ctx, in_rows);
+    lower_free(ctx, live_seen);
+    lower_free(ctx, is_cont);
+    lower_free(ctx, cont_live);
     lower_free(ctx, seen);
     lower_free(ctx, val_owner);
     lower_free(ctx, consumed);
