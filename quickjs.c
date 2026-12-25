@@ -550,6 +550,9 @@ typedef struct JSMallocState {
 #ifndef JS_ENABLE_IC
 #define JS_ENABLE_IC 1
 #endif
+#if QJS_REGVM && !JS_ENABLE_IC
+#error "the register VM needs JS_ENABLE_IC: its caches are part of its handlers"
+#endif
 /* JS_IC_ENTRIES is the per-site width. The shipping default is four entries;
    an explicit -DJS_IC_ENTRIES=1 retains the cheap monomorphic configuration. */
 #ifndef JS_IC_POLY
@@ -11441,6 +11444,11 @@ static void ic_verify_read(JSObject *recv, JSAtom atom,
     }
 }
 #endif /* IC_VERIFY */
+#else
+/* Without inline caches the cache of private fields holds nothing. */
+static inline JSProperty *js_priv_probe(JSRuntime *rt, JSObject *p, JSAtom atom) { return NULL; }
+static inline void js_priv_fill(JSRuntime *rt, JSObject *p, JSAtom atom, JSProperty *pr) { }
+static inline void js_putadd_release(JSRuntime *rt) { }
 #endif /* JS_ENABLE_IC */
 
 /* make space to hold at least 'count' properties */
