@@ -96064,8 +96064,12 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         int *sval = lower_malloc(ctx, (size_t)(fd->var_count + 1) * sizeof(int));
         uint8_t *fwd_used = lower_mallocz(ctx, (size_t)(fd->var_count + 1));
 
-        if (!stk || !sval || !fwd_used)
+        if (!stk || !sval || !fwd_used) {
+            lower_free(ctx, stk);
+            lower_free(ctx, sval);
+            lower_free(ctx, fwd_used);
             goto done;
+        }
         for (b = 0; b < n_blocks; b++) {
             int np, ns, depth, j;
             if (in_depth[b] < 0)
