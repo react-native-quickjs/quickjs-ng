@@ -45355,12 +45355,14 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
 #endif
         AOT_PROF_ENTER(b);
 #endif
+        JSRegRun run;
         regs = stack_buf;
         /* The inline-cached handlers dereference f->pic with no NULL test, so
            the first activation of a function with a site-bearing opcode
            allocates the table. */
         if (unlikely(b->regvm_pic == NULL && b->regvm_pic_count != 0)) {
             if (regvm_pic_ensure(rt, b) == NULL) {
+                memset(&run, 0, sizeof(run)); /* the handler of the exception reads it */
                 JS_ThrowOutOfMemory(ctx);
                 goto exception;
             }
@@ -45376,7 +45378,6 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
         /* Filled once per activation. The handlers only read these, and all are
            fixed for the activation (the var_refs pointer too, though not its
            contents). */
-        JSRegRun run;
         run.caller_ctx = caller_ctx;
         run.b = b;
         run.pic = b->regvm_pic;
@@ -45414,7 +45415,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
         REGVM_T_CHECK_SIZES();
 #endif
 #else
-        JSRegRun run; /* only the activation's number (regvm_accum_made) */
+        /* only the activation's number (regvm_accum_made) */
         run.flags = 0;
 #endif
 /* Register operands are always two bytes: a register operand is one load and
