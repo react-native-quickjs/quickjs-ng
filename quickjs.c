@@ -38352,7 +38352,12 @@ static bool regvm_materialize_callee(JSFunctionBytecode *cb)
 {
     if (cb->is_late && js_late_waits(cb))
         return false;
-    return js_materialize_function_body(cb->realm, cb) == 0 && regvm_record_eligible(cb);
+    if (js_materialize_function_body(cb->realm, cb)) {
+        /* the general call tries again and reports what happens then */
+        JS_FreeValue(cb->realm, JS_GetException(cb->realm));
+        return false;
+    }
+    return regvm_record_eligible(cb);
 }
 
 /* The lazy-materialize half of the call classifiers, split out so the
@@ -102068,6 +102073,15 @@ static __exception int js_late_prepare(JSContext *ctx, JSFunctionBytecode *b, in
         r->objlit_tab = b->objlit_tab;
         r->objlit_count = b->objlit_count;
         js_late_free_lowered(ctx, b, r);
+        /* the passes capture in the function's own list, and the count of references is not installed */
+        for (i = 0; i < b->arg_count + b->var_count; i++) {
+            JSVarDef *vd = &b->vardefs[i];
+
+            if (vd->is_captured && vd->var_ref_idx >= b->var_ref_count) {
+                vd->is_captured = 0;
+                vd->var_ref_idx = 0;
+            }
+        }
     }
     b->objlit_tab = old_tab;
     b->objlit_count = old_tab_count;
