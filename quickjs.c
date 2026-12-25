@@ -59895,6 +59895,18 @@ static void emit_scope(JSParseState *s, int scope)
     dbuf_put_u32(&s->cur_func->byte_code, scope);
 }
 
+/* Writes a name that the caller gives away. */
+static void dbuf_put_atom(JSContext *ctx, DynBuf *bc, JSAtom atom)
+{
+    if (dbuf_put_u32(bc, atom))
+        JS_FreeAtom(ctx, atom);
+}
+
+static void emit_own_atom(JSParseState *s, JSAtom name)
+{
+    dbuf_put_atom(s->ctx, &s->cur_func->byte_code, name);
+}
+
 /* The text of a function, or of the class for its constructor. */
 static void js_parse_set_source(JSParseState *s, JSFunctionDef *fd, const uint8_t *start, const uint8_t *end)
 {
@@ -60092,7 +60104,7 @@ static __exception int emit_push_const(JSParseState *s, JSValue val,
         atom = JS_NewAtomStr(s->ctx, JS_VALUE_GET_STRING(val));
         if (atom != JS_ATOM_NULL && !__JS_AtomIsTaggedInt(atom)) {
             emit_op(s, OP_push_atom_value);
-            emit_u32(s, atom);
+            emit_own_atom(s, atom);
             return 0;
         }
     }
@@ -63458,8 +63470,10 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
         case OP_scope_get_var:
             if (depth != 0) {
                 label = new_label(s);
-                if (label < 0)
+                if (label < 0) {
+                    JS_FreeAtom(s->ctx, name);
                     return -1;
+                }
                 emit_op(s, OP_scope_make_ref);
                 emit_atom(s, name);
                 emit_u32(s, label);
@@ -63501,8 +63515,10 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
         case OP_scope_get_var:
             if (depth != 0) {
                 label = new_label(s);
-                if (label < 0)
+                if (label < 0) {
+                    JS_FreeAtom(s->ctx, name);
                     return -1;
+                }
                 emit_op(s, OP_scope_make_ref);
                 emit_atom(s, name);
                 emit_u32(s, label);
@@ -63630,16 +63646,16 @@ static void put_lvalue(JSParseState *s, int opcode, int scope,
     switch(opcode) {
     case OP_scope_get_var:  /* val -- */
         emit_op(s, is_let ? OP_scope_put_var_init : OP_scope_put_var);
-        emit_u32(s, name);  /* has refcount */
+        emit_own_atom(s, name);
         emit_scope(s, scope);
         break;
     case OP_get_field:
         emit_op(s, OP_put_field);
-        emit_u32(s, name);  /* name has refcount */
+        emit_own_atom(s, name);
         break;
     case OP_scope_get_private_field:
         emit_op(s, OP_scope_put_private_field);
-        emit_u32(s, name);  /* name has refcount */
+        emit_own_atom(s, name);
         emit_scope(s, scope);
         break;
     case OP_get_array_el:
@@ -63941,7 +63957,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
                         }
                         /* get the named property from the source object */
                         emit_op(s, OP_get_field2);
-                        emit_u32(s, prop_name);
+                        emit_own_atom(s, prop_name);
                     }
                     if (js_parse_destructuring_element(s, tok, is_arg, true, -1, true, export_flag) < 0)
                         return -1;
@@ -64038,7 +64054,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
                     /* XXX: should have OP_get_field2x with depth */
                     /* source -- val */
                     emit_op(s, OP_get_field);
-                    emit_u32(s, prop_name);
+                    emit_own_atom(s, prop_name);
                 }
             } else {
                 /* prop_type = PROP_TYPE_VAR, cannot be a computed property */
@@ -64069,7 +64085,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
                 var_name = JS_DupAtom(s->ctx, prop_name);
                 /* source -- source val */
                 emit_op(s, OP_get_field2);
-                emit_u32(s, prop_name);
+                emit_own_atom(s, prop_name);
             }
         set_val:
             if (tok) {
@@ -64498,7 +64514,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             do_get_var:
                 emit_source_loc_at(s, identifier_line_num, identifier_col_num);
                 emit_op(s, OP_scope_get_var);
-                emit_u32(s, name);
+                emit_own_atom(s, name);
                 emit_scope(s, s->cur_func->scope_level);
             }
         }
@@ -67229,7 +67245,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                         }
                         /* store the exception value in the catch variable */
                         emit_op(s, OP_scope_put_var);
-                        emit_u32(s, name);
+                        emit_own_atom(s, name);
                         emit_scope(s, s->cur_func->scope_level);
                     }
                     if (js_parse_expect(s, ')'))
@@ -71241,7 +71257,7 @@ static int optimize_scope_make_global_ref(JSContext *ctx, JSFunctionDef *s,
     /* XXX: need 2 extra OP_true if destructuring an array */
     if (bc_buf[pos_next] == OP_get_ref_value) {
         dbuf_putc(bc, OP_get_var);
-        dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+        dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, var_name));
         pos_next++;
     }
     /* remove the OP_label to make room for replacement */
@@ -71323,7 +71339,7 @@ static void var_object_test(JSContext *ctx, JSFunctionDef *s,
                             int *plabel_done, bool is_with)
 {
     dbuf_putc(bc, get_with_scope_opcode(op));
-    dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+    dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, var_name));
     if (*plabel_done < 0) {
         *plabel_done = new_label_fd(s);
         if (*plabel_done < 0) {
@@ -71510,7 +71526,7 @@ static void emit_const_store(JSContext *ctx, DynBuf *bc, JSAtom var_name, int ch
         dbuf_putc(bc, OP_drop);
     }
     dbuf_putc(bc, OP_throw_error);
-    dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+    dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, var_name));
     dbuf_putc(bc, JS_THROW_VAR_RO);
 }
 
@@ -71621,9 +71637,9 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                 dbuf_putc(bc, OP_get_loc);
                 dbuf_put_u16(bc, var_idx);
                 dbuf_putc(bc, OP_define_field);
-                dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+                dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, var_name));
                 dbuf_putc(bc, OP_push_atom_value);
-                dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+                dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, var_name));
             } else
             if (label_done == -1 && can_opt_put_ref_value(bc_buf, ls->pos)) {
                 int get_op;
@@ -71644,12 +71660,12 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                 if (var_idx & ARGUMENT_VAR_OFFSET) {
                     capture_var(s, &s->args[var_idx - ARGUMENT_VAR_OFFSET]);
                     dbuf_putc(bc, OP_make_arg_ref);
-                    dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+                    dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, var_name));
                     dbuf_put_u16(bc, var_idx - ARGUMENT_VAR_OFFSET);
                 } else {
                     capture_var(s, &s->vars[var_idx]);
                     dbuf_putc(bc, OP_make_loc_ref);
-                    dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+                    dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, var_name));
                     dbuf_put_u16(bc, var_idx);
                 }
             }
@@ -71891,9 +71907,9 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                     dbuf_putc(bc, OP_get_var_ref);
                     dbuf_put_u16(bc, idx);
                     dbuf_putc(bc, OP_define_field);
-                    dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+                    dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, var_name));
                     dbuf_putc(bc, OP_push_atom_value);
-                    dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+                    dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, var_name));
                 } else
                 if (label_done == -1 &&
                     can_opt_put_ref_value(bc_buf, ls->pos)) {
@@ -71909,7 +71925,7 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                     /* Create a dummy object with a named slot that is
                        a reference to the closure variable */
                     dbuf_putc(bc, OP_make_var_ref_ref);
-                    dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+                    dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, var_name));
                     dbuf_put_u16(bc, idx);
                 }
                 break;
@@ -71971,7 +71987,7 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                                                       pos_next, var_name);
         } else {
             dbuf_putc(bc, OP_make_var_ref);
-            dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+            dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, var_name));
         }
         break;
     case OP_scope_get_ref:
@@ -71979,21 +71995,21 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
            a reference to the global variable */
         dbuf_putc(bc, OP_undefined);
         dbuf_putc(bc, OP_get_var);
-        dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+        dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, var_name));
         break;
     case OP_scope_get_var_undef:
     case OP_scope_get_var:
     case OP_scope_put_var:
         dbuf_putc(bc, OP_get_var_undef + (op - OP_scope_get_var_undef));
-        dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+        dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, var_name));
         break;
     case OP_scope_put_var_init:
         dbuf_putc(bc, OP_put_var_init);
-        dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+        dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, var_name));
         break;
     case OP_scope_delete_var:
         dbuf_putc(bc, OP_delete_var);
-        dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+        dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, var_name));
         break;
     }
 done:
@@ -72135,7 +72151,7 @@ static int resolve_scope_private_field(JSContext *ctx, JSFunctionDef *s,
         case JS_VAR_PRIVATE_SETTER:
             /* XXX: add clearer error message */
             dbuf_putc(bc, OP_throw_error);
-            dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+            dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, var_name));
             dbuf_putc(bc, JS_THROW_VAR_RO);
             break;
         default:
@@ -72152,7 +72168,7 @@ static int resolve_scope_private_field(JSContext *ctx, JSFunctionDef *s,
         case JS_VAR_PRIVATE_GETTER:
             /* XXX: add clearer error message */
             dbuf_putc(bc, OP_throw_error);
-            dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+            dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, var_name));
             dbuf_putc(bc, JS_THROW_VAR_RO);
             break;
         case JS_VAR_PRIVATE_SETTER:
@@ -72703,7 +72719,7 @@ static void instantiate_hoisted_definitions(JSContext *ctx, JSFunctionDef *s, Dy
                 dbuf_put_u32(bc, hf->cpool_idx);
 
                 dbuf_putc(bc, OP_define_func);
-                dbuf_put_u32(bc, JS_DupAtom(ctx, hf->var_name));
+                dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, hf->var_name));
                 dbuf_putc(bc, flags);
 
                 goto done_global_var;
@@ -72714,7 +72730,7 @@ static void instantiate_hoisted_definitions(JSContext *ctx, JSFunctionDef *s, Dy
                         flags |= JS_PROP_WRITABLE;
                 }
                 dbuf_putc(bc, OP_define_var);
-                dbuf_put_u32(bc, JS_DupAtom(ctx, hf->var_name));
+                dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, hf->var_name));
                 dbuf_putc(bc, flags);
             }
         }
@@ -72725,7 +72741,7 @@ static void instantiate_hoisted_definitions(JSContext *ctx, JSFunctionDef *s, Dy
                 if (hf->var_name == JS_ATOM__default_) {
                     /* set default export function name */
                     dbuf_putc(bc, OP_set_name);
-                    dbuf_put_u32(bc, JS_DupAtom(ctx, JS_ATOM_default));
+                    dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, JS_ATOM_default));
                 }
             } else {
                 dbuf_putc(bc, OP_undefined);
@@ -72735,12 +72751,12 @@ static void instantiate_hoisted_definitions(JSContext *ctx, JSFunctionDef *s, Dy
                 dbuf_put_u16(bc, idx);
             } else if (has_closure == 1) {
                 dbuf_putc(bc, OP_define_field);
-                dbuf_put_u32(bc, JS_DupAtom(ctx, hf->var_name));
+                dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, hf->var_name));
                 dbuf_putc(bc, OP_drop);
             } else {
                 /* XXX: Check if variable is writable and enumerable */
                 dbuf_putc(bc, OP_put_var);
-                dbuf_put_u32(bc, JS_DupAtom(ctx, hf->var_name));
+                dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, hf->var_name));
             }
         }
     done_global_var:
@@ -72917,7 +72933,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
                        with the other checks, we delay the
                        error generation. */
                     dbuf_putc(&bc_out, OP_throw_error);
-                    dbuf_put_u32(&bc_out, JS_DupAtom(ctx, hf->var_name));
+                    dbuf_put_atom(ctx, &bc_out, JS_DupAtom(ctx, hf->var_name));
                     dbuf_putc(&bc_out, JS_THROW_VAR_REDECL);
                 }
                 goto next;
@@ -72928,7 +72944,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
         }
 
         dbuf_putc(&bc_out, OP_check_define_var);
-        dbuf_put_u32(&bc_out, JS_DupAtom(ctx, hf->var_name));
+        dbuf_put_atom(ctx, &bc_out, JS_DupAtom(ctx, hf->var_name));
         flags = 0;
         if (hf->is_lexical)
             flags |= DEFINE_GLOBAL_LEX_VAR;
@@ -72941,6 +72957,9 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
     line_num = 0; /* avoid warning */
     col_num = 0;
     for (pos = 0; pos < bc_len; pos = pos_next) {
+        /* room for what one instruction becomes, so that each name is in the new code or in the old code from here on */
+        if (dbuf_claim(&bc_out, 64))
+            goto fail;
         op = bc_buf[pos];
         len = opcode_info[op].size;
         pos_next = pos + len;
@@ -73344,16 +73363,11 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
     while (d3_k < d3_n)
         s->objlit_sites[d3_ev[d3_k++].site].fusable = 0;
     js_free(ctx, d3_ev);
-    /* continue the copy to keep the atom refcounts consistent */
-    /* XXX: find a better solution ? */
-    for (; pos < bc_len; pos = pos_next) {
-        op = bc_buf[pos];
-        len = opcode_info[op].size;
-        pos_next = pos + len;
-        dbuf_put(&bc_out, bc_buf + pos, len);
-    }
+    /* the names are in the new code up to here and in the old code after it */
+    free_bytecode_atoms(ctx->rt, bc_buf + pos, bc_len - pos, false);
     dbuf_free(&s->byte_code);
     s->byte_code = bc_out;
+    js_throw_code_failed(ctx);
     return -1;
 }
 
@@ -74447,6 +74461,11 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
         grow_pos = pos;
         grow_out = bc_out.size;
 #endif
+        pos_next = pos;
+        if (dbuf_claim(&bc_out, 64)) { /* as in resolve_variables */
+            js_throw_code_failed(ctx);
+            goto fail;
+        }
         objlit_template_index = -1;
         op = bc_buf[pos];
         len = opcode_info[op].size;
@@ -101762,6 +101781,7 @@ static __exception int js_resolve_outer_names(JSContext *ctx, JSFunctionDef *fd)
         code.size = 0;
         resolve_scope_var(ctx, fd, n->name, n->scope, n->put ? OP_scope_put_var : OP_scope_get_var, &code, NULL, NULL, 0);
         if (dbuf_error(&code) || JS_HasException(ctx)) {
+            free_bytecode_atoms(ctx->rt, code.buf, code.size, false);
             ret = -1;
             break;
         }
