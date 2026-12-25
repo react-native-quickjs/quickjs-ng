@@ -113710,11 +113710,6 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(val))
         return val;
     buf = NULL; // appease bogus -Wmaybe-uninitialized warning
-    buf_len = JS_ToUTF32String(ctx, &buf, val);
-    JS_FreeValue(ctx, val);
-    if (buf_len < 0)
-        return JS_EXCEPTION;
-
     if (argc == 0 || JS_IsUndefined(argv[0])) {
         n_type = UNICODE_NFC;
     } else {
@@ -113739,7 +113734,7 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
             JS_FreeCString(ctx, form);
             JS_ThrowRangeError(ctx, "bad normalization form");
         fail1:
-            js_free(ctx, buf);
+            JS_FreeValue(ctx, val);
             return JS_EXCEPTION;
         }
         JS_FreeCString(ctx, form);
@@ -113921,6 +113916,25 @@ static const JSCFunctionListEntry js_string_proto_funcs[] = {
     JS_CFUNC_MAGIC_DEF("toUpperCase", 0, js_string_toLowerCase, 0 ),
     JS_CFUNC_MAGIC_DEF("toLocaleLowerCase", 0, js_string_toLowerCase, 1 ),
     JS_CFUNC_MAGIC_DEF("toLocaleUpperCase", 0, js_string_toLowerCase, 0 ),
+/* Do all characters of the string stay as they are, by a look at each alone? Below U+0300 none combines with another. */
+static bool js_string_is_normal(JSValueConst val, UnicodeNormalizationEnum type)
+{
+    JSString *s;
+    uint32_t i, c, lim = type == UNICODE_NFC ? 0x300 : type == UNICODE_NFKC ? 0x100 : 0xc0;
+    /* from U+00A0 to U+00BE: those that stand for others */
+    const uint32_t compat = type == UNICODE_NFKC || type == UNICODE_NFKD ? 0x773c8501 : 0;
+
+    if (JS_VALUE_GET_TAG(val) != JS_TAG_STRING)
+        return false;
+    s = JS_VALUE_GET_STRING(val);
+    for (i = 0; i < s->len; i++) {
+        c = string_get(s, i);
+        if (c >= lim || (c - 0xa0 < 32 && (compat >> (c - 0xa0) & 1)))
+            return false;
+    }
+    return true;
+}
+
     JS_CFUNC_MAGIC_DEF("[Symbol.iterator]", 0, js_create_array_iterator, JS_ITERATOR_KIND_VALUE | 4 ),
     /* ES6 Annex B 2.3.2 etc. */
     JS_CFUNC_MAGIC_DEF("anchor", 1, js_string_CreateHTML, magic_string_anchor ),
@@ -113970,6 +113984,12 @@ static double js_fmax(double a, double b)
         return a1.d;
     } else {
         return a < b ? b : a;
+    if (js_string_is_normal(val, n_type))
+        return val;
+    buf_len = JS_ToUTF32String(ctx, &buf, val);
+    JS_FreeValue(ctx, val);
+    if (buf_len < 0)
+        return JS_EXCEPTION;
     }
 }
 
