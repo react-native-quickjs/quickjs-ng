@@ -310,6 +310,25 @@ for (const [t, get1, a, b] of [[I8, arrayGetS, -3, 100], [I16, arrayGetS, -300, 
   ok(e.any(s) === s);
 }
 
+// a ring that nobody has holds an object without references, which only the stack has when the collector takes the ring
+{
+  const m = new Mod(), S = m.rec([{ fields: [mut(ANYREF), mut(refOrNull(0))] }]), N = m.rec([{ fields: [mut(I32)] }]), A = m.rec([{ array: mut(refOrNull(N)) }]), s = refOrNull(S);
+  const js = m.importFunc('m', 'js', [], []);
+  const G = m.global(s, true, nullOf(S)), churn = m.func([I32], [], [], [loop(undefined, i32(-1), structNew(N), O.drop, get(0), i32(1), O.i32_sub, tee(0), brIf(0))], 'churn');
+  const mk = m.func([I32], [], [s], [get(0), structNew(N), nullOf(S), structNew(S), tee(1), get(1), structSet(S, 1), get(1), gset(G)], 'mk');
+  const take = m.func([], [ANYREF], [], [gget(G), structGet(S, 0), nullOf(S), gset(G)], 'take');
+  // writes over what earlier calls left on the stack
+  const deep = m.func([I32], [I32], [], [get(0), O.i32_eqz, iff(I32, i32(0), [get(0), i32(1), O.i32_sub, call(m.funcs.length + 1), get(0), O.i32_add])], 'deep');
+  // so many objects that the stack is searched; and as many that stay, which take the memory that was given up
+  const fill = m.func([I32], [refOrNull(A)], [refOrNull(A)], [get(0), arrayDefault(A), set(1),
+    loop(undefined, get(1), get(0), i32(1), O.i32_sub, tee(0), i32(-1), structNew(N), arraySet(A), get(0), brIf(0)), get(1)], 'fill');
+  const clean = [i32(500), call(deep), O.drop], many = [clean, i32(40000), call(churn)];
+  m.func([I32], [I32], [ANYREF], [get(0), call(mk), many, call(take), set(1), many, clean, call(js), i32(40000), call(fill), O.drop, get(1), refCast(N), structGet(N, 0)], 'leaf');
+  const e = m.make({ m: { js: () => { (globalThis.std?.gc ?? globalThis.gc ?? (() => {}))(); } } });
+  for (let i = 0; i < 20; i++)
+    eq(e.leaf(i), i);
+}
+
 // what is valid
 {
   const make = (params, results, locals, code, more) => {

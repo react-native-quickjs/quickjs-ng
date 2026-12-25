@@ -5,6 +5,8 @@
  * object, as a captured variable has too, so what counts, releases and marks values does the same for it. It never gets to JavaScript: that sees
  * an object of class JO_OBJECT, which has a reference to it.
  *
+ * One of a type without references cannot be part of a cycle: it is on the list of things the collector does not look at.
+ *
  * A new one belongs to the list of kept values, as a reference does that comes from outside. jw_sweep releases it when nothing on the stack names it.
  */
 typedef struct JWObj {
@@ -13,6 +15,7 @@ typedef struct JWObj {
     uint32_t n;                     /* elements of an array; the fields of a struct start here */
 } JWObj;
 _Static_assert(offsetof(JWObj, type) == JW_OBJ_TYPE && offsetof(JWObj, n) == JW_OBJ_LEN && JW_OBJ_LEN == JW_OBJ_FIELDS, "code has these");
+_Static_assert((int)offsetof(JSMallocBlockHeader, ref_count) - (int)offsetof(JSMallocBlockHeader, user_data) == JW_OBJ_COUNT, "and this");
 _Static_assert((uint64_t)JS_MKVAL(JS_TAG_INT, 0) == JW_I31 && JS_TAG_OBJECT == 0 && JS_TAG_FUNCTION_BYTECODE == JW_ANY_OBJ && JS_TAG_MODULE == JW_ANY_INT, "of values");
 
 #define JW_MAX_OBJ      (1u << 30)          /* bytes */
@@ -37,6 +40,15 @@ static void jw_uncount(JSRuntime *rt, JWVal type, uint64_t v)
         jw_owner_put(rt, own);
 }
 
+/* Memory gives up `v`, which is not null, of the kind `any`. */
+static inline void jw_give(JSRuntime *rt, uint64_t v)
+{
+    if (v >> 48 == 0 && JS_REF_COUNT((JWObj *)(uintptr_t)v) > 1)
+        JS_REF_COUNT((JWObj *)(uintptr_t)v)--;
+    else if (v >> 48 != JW_I31 >> 48)
+        jw_drop(rt, jw_held(JWT_ANYREF, v));
+}
+
 static void jw_put_ref(JSRuntime *rt, JWVal type, uint64_t *p, uint64_t v)
 {
     uint64_t old = *p;
@@ -46,7 +58,7 @@ static void jw_put_ref(JSRuntime *rt, JWVal type, uint64_t *p, uint64_t v)
             JS_REF_COUNT((JWObj *)(uintptr_t)v)++;
         *p = v;
         if (old != 0)
-            jw_drop(rt, jw_held(JWT_ANYREF, old));
+            jw_give(rt, old);
         return;
     }
     jw_count(type, v);
@@ -67,10 +79,34 @@ static void jw_put_ref(JSRuntime *rt, JWVal type, uint64_t *p, uint64_t v)
         } \
     } while (0)
 
+/* The same for a type whose references are all of the kind `any`: `v` is each that is not null. */
+#define JW_EACH_ANY(o, v, body) \
+    do { \
+        const JWType *ty_ = (o)->type; \
+        int arr_ = ty_->kind == JWT_ARRAY; \
+        uint32_t i_, n_ = arr_ ? (o)->n : ty_->nat; \
+        for (i_ = 0; i_ < n_; i_++) { \
+            uint64_t v = *(const uint64_t *)(const void *)((const uint8_t *)(o) + (arr_ ? JW_OBJ_ELEMS + 8 * (size_t)i_ : ty_->at[i_])); \
+            if (v != 0) \
+                body; \
+        } \
+    } while (0)
+
 static void js_wasm_obj_mark(JSRuntime *rt, JSGCObjectHeader *h, JS_MarkFunc *mark_func)
 {
     JWObj *o = (JWObj *)h;
 
+    if (!o->type->refs)
+        return;
+    if (o->type->simple) {
+        JW_EACH_ANY(o, v, {
+            if (v >> 48 == 0)
+                mark_func(rt, &((JWObj *)(uintptr_t)v)->header);
+            else
+                JS_MarkValue(rt, jw_held(JWT_ANYREF, v), mark_func);
+        });
+        return;
+    }
     JW_EACH_REF(o, t, p, JS_MarkValue(rt, jw_held(t, *p), mark_func));
 }
 
@@ -78,7 +114,12 @@ static void js_wasm_obj_free(JSRuntime *rt, JSGCObjectHeader *h)
 {
     JWObj *o = (JWObj *)h;
 
-    JW_EACH_REF(o, t, p, jw_uncount(rt, t, *p));
+    if (o->type->refs) {
+        if (o->type->simple)
+            JW_EACH_ANY(o, v, jw_give(rt, v));
+        else
+            JW_EACH_REF(o, t, p, jw_uncount(rt, t, *p));
+    }
     remove_gc_object(h);
     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(h) != 0)
         list_add_tail(&h->link, &rt->gc_zero_ref_count_list);
@@ -91,7 +132,7 @@ static void js_wasm_obj_zero(JSRuntime *rt, JSGCObjectHeader *h)
 {
     JWStore *st = rt->wasm;
 
-    if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES)
+    if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && !JS_GC_NOTRACE(h))
         return;                     /* it is garbage already */
     list_del(&h->link);
     list_add_tail(&h->link, &st->dead);
@@ -129,9 +170,17 @@ static JWObj *jw_obj_new(JSContext *ctx, uint32_t type, uint32_t n)
     o->type = t;
     if (t->kind == JWT_ARRAY)
         o->n = n;
-    JW_EACH_REF(o, f, p, if (jw_top(f) == JWT_EXTERNREF) *p = (uint64_t)JS_NULL);
+    if (!t->simple)
+        JW_EACH_REF(o, f, p, if (jw_top(f) == JWT_EXTERNREF) *p = (uint64_t)JS_NULL);
     JS_REF_COUNT(o) = 1;
-    add_gc_object(rt, &o->header, JS_GC_OBJ_TYPE_WASM);
+    if (t->refs) {
+        add_gc_object(rt, &o->header, JS_GC_OBJ_TYPE_WASM);
+    } else {
+        JS_GC_MARK(o) = 0;
+        JS_GC_TYPE(o) = JS_GC_OBJ_TYPE_WASM;
+        JS_GC_NOTRACE(o) = 1;
+        list_add_tail(&o->header.link, &rt->gc_notrace_list);
+    }
     st->has_objs = 1;
     (void)jw_keep(rt, JS_MKPTR(JS_TAG_OBJECT, o));
     return o;

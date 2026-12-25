@@ -938,6 +938,23 @@ static int emit_wasm(L *l, uint32_t n)
         ja_jcc(A, JCC_NE, to);
         ja_bind(A, ok);
         break;
+    case J_WINIT:
+        a = gp(l, x->in[0], JR_S0);
+        b = gp(l, x->in[1], JR_S1);
+        ja_st(A, JSZ_64, b, a, (int32_t)x->aux);
+        ok = ja_label(A);
+        if (!(x->type & JW_ISA_NONNULL)) {
+            ja_cmpi(A, 1, b, 0);
+            ja_jcc(A, JCC_EQ, ok);
+        }
+        if (!(x->type & JW_ISA_OBJECT)) {
+            ja_opi(A, JA_SHR, 1, JR_S0, b, 48);
+            ja_cmpi(A, 0, JR_S0, 0);
+            ja_jcc(A, JCC_NE, ok);
+        }
+        ja_addm32(A, b, JW_OBJ_COUNT, 1);
+        ja_bind(A, ok);
+        break;
 #endif
     case J_WDIVO:
         to = trap_label(l, JWTR_DIV_OVER);

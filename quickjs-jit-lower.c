@@ -4980,6 +4980,31 @@ static int no_moves(L *l, uint32_t from, uint32_t to)
     return 1;
 }
 
+/* Every branch to block `from` goes to `to`: once blocks are left out there can be others than that of its predecessor. 0, with nothing changed: a
+   block that jumps there has values to move, which it would not find among those `to` joins. */
+static int branches_to(JGraph *g, const uint8_t *gone, uint32_t from, uint32_t to)
+{
+    uint32_t i, k;
+
+    for (i = 0; i < g->b.n; i++)
+        if (!gone[i] && g->b.v[i].succ[0] == from && g->b.v[i].last != JN_NONE && jj_at(g, g->b.v[i].last)->op == J_JUMP)
+            return 0;
+    for (i = 0; i < g->b.n; i++) {
+        JBlock *b = &g->b.v[i];
+
+        for (k = 0; k < 2; k++)
+            if (b->succ[k] == from)
+                b->succ[k] = to;
+#if QJS_WASM
+        if (g->wasm && b->last != JN_NONE && jj_at(g, b->last)->op == J_WTABLE)
+            for (k = 0; k < jj_at(g, b->last)->type; k++)
+                if (g->pool.v[jj_at(g, b->last)->aux + k] == from)
+                    g->pool.v[jj_at(g, b->last)->aux + k] = to;
+#endif
+    }
+    return 1;
+}
+
 /* Whether going from block `from` to block `to` moves nothing (phi_moves). */
 static int phi_quiet(L *l, uint32_t from, uint32_t to)
 {
@@ -5087,10 +5112,9 @@ static uint32_t place_blocks(L *l, uint32_t *emit, uint32_t ne)
         JBlock *b = &g->b.v[emit[i]], *p = &g->b.v[emit[i - 1]];
 
         if (latch[emit[i]] && at[emit[i]] == 0 && b->first == b->last && jj_at(g, b->last)->op == J_JUMP && jj_at(g, p->last)->op == J_BRANCH &&
-            b->npreds == 1 && (p->succ[0] == emit[i] || p->succ[1] == emit[i]) && no_moves(l, emit[i], b->succ[0])) {
-            p->succ[p->succ[0] == emit[i] ? 0 : 1] = b->succ[0];
+            b->npreds == 1 && (p->succ[0] == emit[i] || p->succ[1] == emit[i]) && no_moves(l, emit[i], b->succ[0]) &&
+            branches_to(g, gone, emit[i], b->succ[0]))
             continue;
-        }
         emit[n++] = emit[i];
     }
     ne = n;
