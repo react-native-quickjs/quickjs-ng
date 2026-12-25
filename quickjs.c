@@ -17680,8 +17680,11 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
 
     if (unlikely(p->gv_watched))
         js_aot_obj_event(ctx->rt, p, JS_AOT_EV_PROTO, JS_ATOM_NULL, JS_UNDEFINED);
-    if (js_shape_prepare_update(ctx, p, NULL))
+    if (js_shape_prepare_update(ctx, p, NULL)) {
+        if (proto)
+            JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, proto));
         return -1;
+    }
     sh = p->shape;
     if (sh->proto)
         JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, sh->proto));
@@ -130358,7 +130361,10 @@ static JSValue js_async_dispose_step(JSContext *ctx, JSValueConst this_val,
                                         1, &prev_err);
         then_args[0] = resolve_fn;
         then_args[1] = reject_fn;
-        result = JS_Invoke(ctx, ret_promise, JS_ATOM_then, 2, vc(then_args));
+        if (JS_IsException(resolve_fn) || JS_IsException(reject_fn))
+            result = JS_EXCEPTION;
+        else
+            result = JS_Invoke(ctx, ret_promise, JS_ATOM_then, 2, vc(then_args));
         JS_FreeValue(ctx, resolve_fn);
         JS_FreeValue(ctx, reject_fn);
         JS_FreeValue(ctx, ret_promise);
@@ -131391,7 +131397,8 @@ static JSValue js_promise_all_resolve_element(JSContext *ctx,
     JSValueConst values = func_data[2];
     JSValueConst resolve = func_data[3];
     JSValueConst resolve_element_env = func_data[4];
-    JSValue ret, obj;
+    JSValueConst reject = func_data[5];
+    JSValue ret, obj, error;
     int is_zero;
     int32_t index;
 
@@ -131406,7 +131413,7 @@ static JSValue js_promise_all_resolve_element(JSContext *ctx,
 
         obj = JS_NewObject(ctx);
         if (JS_IsException(obj))
-            return JS_EXCEPTION;
+            goto fail;
         str = js_new_string8(ctx, is_reject ? "rejected" : "fulfilled");
         if (JS_IsException(str))
             goto fail1;
@@ -131420,24 +131427,23 @@ static JSValue js_promise_all_resolve_element(JSContext *ctx,
                                    JS_PROP_C_W_E) < 0) {
         fail1:
             JS_FreeValue(ctx, obj);
-            return JS_EXCEPTION;
+            goto fail;
         }
     } else {
         obj = js_dup(argv[0]);
     }
     if (JS_DefinePropertyValueUint32(ctx, values, index,
                                      obj, JS_PROP_C_W_E) < 0)
-        return JS_EXCEPTION;
+        goto fail;
 
     is_zero = remainingElementsCount_add(ctx, resolve_element_env, -1);
     if (is_zero < 0)
-        return JS_EXCEPTION;
+        goto fail;
     if (is_zero) {
         if (resolve_type == PROMISE_MAGIC_any) {
-            JSValue error;
             error = js_aggregate_error_constructor(ctx, values);
             if (JS_IsException(error))
-                return JS_EXCEPTION;
+                goto fail;
             ret = JS_Call(ctx, resolve, JS_UNDEFINED, 1, vc(&error));
             JS_FreeValue(ctx, error);
         } else {
@@ -131448,6 +131454,15 @@ static JSValue js_promise_all_resolve_element(JSContext *ctx,
         JS_FreeValue(ctx, ret);
     }
     return JS_UNDEFINED;
+ fail:
+    /* Only missing memory comes here. An error that JavaScript can see, which is null when there was no memory for the error either, would only
+       reject the promise of the then() that called this, which nobody has: the one that waits for all elements is rejected with it. */
+    if (JS_IsUncatchableError(ctx->rt->current_exception))
+        return JS_EXCEPTION;
+    error = JS_GetException(ctx);
+    ret = JS_Call(ctx, reject, JS_UNDEFINED, 1, vc(&error));
+    JS_FreeValue(ctx, error);
+    return ret;
 }
 
 /* magic = 0: Promise.all 1: Promise.allSettled */
@@ -131458,7 +131473,7 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
     JSValue next_method = JS_UNDEFINED, values = JS_UNDEFINED;
     JSValue resolve_element_env = JS_UNDEFINED, resolve_element, reject_element;
     JSValue promise_resolve = JS_UNDEFINED, iter = JS_UNDEFINED;
-    JSValueConst then_args[2], resolve_element_data[5];
+    JSValueConst then_args[2], resolve_element_data[6];
     int done, index, is_zero, is_promise_any = (magic == PROMISE_MAGIC_any);
 
     if (!JS_IsObject(this_val))
@@ -131518,9 +131533,10 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
             resolve_element_data[2] = values;
             resolve_element_data[3] = resolving_funcs[is_promise_any];
             resolve_element_data[4] = resolve_element_env;
+            resolve_element_data[5] = resolving_funcs[1];
             resolve_element =
                 JS_NewCFunctionData(ctx, js_promise_all_resolve_element, 1,
-                                    magic, 5, resolve_element_data);
+                                    magic, 6, resolve_element_data);
             if (JS_IsException(resolve_element)) {
                 JS_FreeValue(ctx, next_promise);
                 goto fail_reject1;
@@ -131529,15 +131545,19 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
             if (magic == PROMISE_MAGIC_allSettled) {
                 reject_element =
                     JS_NewCFunctionData(ctx, js_promise_all_resolve_element, 1,
-                                        magic | 4, 5, resolve_element_data);
+                                        magic | 4, 6, resolve_element_data);
                 if (JS_IsException(reject_element)) {
                     JS_FreeValue(ctx, next_promise);
+                    JS_FreeValue(ctx, resolve_element);
                     goto fail_reject1;
                 }
             } else if (magic == PROMISE_MAGIC_any) {
                 if (JS_DefinePropertyValueUint32(ctx, values, index,
-                                                 JS_UNDEFINED, JS_PROP_C_W_E) < 0)
+                                                 JS_UNDEFINED, JS_PROP_C_W_E) < 0) {
+                    JS_FreeValue(ctx, next_promise);
+                    JS_FreeValue(ctx, resolve_element);
                     goto fail_reject1;
+                }
                 reject_element = resolve_element;
                 resolve_element = js_dup(resolving_funcs[0]);
             } else {
