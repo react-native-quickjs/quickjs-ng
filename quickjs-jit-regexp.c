@@ -7,7 +7,8 @@
  * a table of addresses.
  *
  * Beyond that: a class is a few compares or one load from a table; a branch looks at the next character first, and leaves no resume
- * point when that decides it; an alternation tests its first characters against all alternatives at once; and a greedy run gives
+ * point when that decides it; an alternation tests its first characters against all alternatives at once, and one of words only is a tree
+ * of comparisons that finds every word the subject goes on with, most often none or one (rx_words); and a greedy run gives
  * nothing back when what follows cannot start with a character of the run.
  *
  * In unicode mode a character of a 16-bit subject may be two units (`pair`). It is read as one, a run counts characters instead of comparing
@@ -72,6 +73,8 @@ typedef struct RX {
     const uint8_t *code;
     int len, ncap, uni, pair, w, u;     /* u: bytes per unit */
     uint8_t *tgt, *skip;
+    int32_t *words;             /* at a choice between words: where all of them go on, else 0 */
+    uint32_t looked;            /* bytes read to find those */
     uint32_t *lab;              /* by address; JN_NONE: none */
     int32_t *lidx;              /* its place in the table of addresses, or -1 */
     uint32_t nlab;
@@ -329,6 +332,69 @@ static int rx_counted(const uint8_t *code, int len, int pc, uint32_t *min, uint3
     return l + 10;
 }
 
+/* ---- alternatives that are words ---- */
+
+typedef struct RxWord { uint32_t at, len; } RxWord;
+typedef struct RxWordNode { uint32_t c; int kid, next, end, min; } RxWordNode;   /* end: the first alternative that ends here, or -1; min: characters to the nearest end */
+typedef struct RxWordEnd { uint32_t label, n, *len; } RxWordEnd;
+typedef struct RxWords {
+    int n, e;
+    JJ_VEC(RxWord) w;
+    JJ_VEC(uint16_t) c;
+    JJ_VEC(RxWordNode) t;
+    JJ_VEC(RxWordEnd) ends;             /* where to go on, for each list of lengths that can be found together */
+} RxWords;
+#define RX_WORDS 2000
+#define RX_WORDLEN 200
+
+/* The alternatives from `lo` to `hi`, where all of them go on. `ws` NULL: only look. 0: they are not only words. */
+static int rx_words_in(RX *x, RxWords *ws, int lo, int hi, int *n, int depth)
+{
+    const uint8_t *code = x->code;
+    int to, k;
+    RxWord w;
+
+    while (lo + 5 <= hi && code[lo] == REOP_split_next_first) {
+        to = lo + 5 + (int32_t)get_u32(code + lo + 1);
+        if (to < lo + 10 || to > hi || code[to - 5] != REOP_goto || to + (int32_t)get_u32(code + to - 4) != hi || depth > 500 || !rx_words_in(x, ws, lo + 5, to - 5, n, depth + 1))
+            return 0;
+        lo = to;
+    }
+    if ((hi - lo) % 3 != 0 || hi - lo > 3 * RX_WORDLEN || ++*n > RX_WORDS || (ws == NULL && (x->looked += (uint32_t)(hi - lo) + 11) > 1u << 18))
+        return 0;
+    for (k = lo; k < hi; k += 3)
+        if (code[k] != REOP_char || (x->uni && (get_u16(code + k + 1) & 0xf800) == 0xd800))
+            return 0;
+    if (ws == NULL)
+        return 1;
+    w.at = ws->c.n;
+    w.len = (uint32_t)(hi - lo) / 3;
+    for (k = lo; k < hi; k += 3) {
+        uint16_t c = (uint16_t)get_u16(code + k + 1);
+
+        if (!jj_push(x->a, &ws->c, c))
+            x->failed = 1;
+    }
+    if (!jj_push(x->a, &ws->w, w))
+        x->failed = 1;
+    return 1;
+}
+
+/* The split at pc chooses between words: where all of them go on, or 0. */
+static int rx_words_end(RX *x, RxWords *ws, int pc)
+{
+    const uint8_t *code = x->code;
+    int to, hi, n = 0;
+
+    if (code[pc] != REOP_split_next_first)
+        return 0;
+    to = pc + 5 + (int32_t)get_u32(code + pc + 1);
+    if (to < pc + 10 || to > x->len || code[to - 5] != REOP_goto)
+        return 0;
+    hi = to + (int32_t)get_u32(code + to - 4);
+    return hi >= to && hi < x->len && rx_words_in(x, ws, pc, hi, &n, 0) ? hi : 0;
+}
+
 static int rx_mark(RX *x, int pc)
 {
     if (pc < 0 || pc >= x->len)
@@ -382,6 +448,15 @@ static int rx_prepass(RX *x)
                 return 0;
             break;
         case REOP_split_goto_first: case REOP_split_next_first:
+            if ((end = rx_words_end(x, NULL, pc)) != 0) {
+                if (!rx_mark(x, end))
+                    return 0;
+                for (k = pc + n; k < end; k++)
+                    x->skip[k] = 1;
+                x->words[pc] = end;
+                pc = end;
+                continue;
+            }
             if (rx_run_of(code, pc, &a, &e)) {
                 if (!rx_mark(x, e))
                     return 0;
@@ -1565,6 +1640,227 @@ static void rx_line(RX *x, int op)
 }
 
 /* Count down the counter `idx`; its new value is in R_C, and the flags compare it with `limit`. */
+static int rx_word_node(RX *x, RxWords *ws, uint32_t c)
+{
+    RxWordNode n;
+
+    n.c = c;
+    n.kid = n.next = n.end = -1;
+    n.min = RX_WORDLEN + 1;
+    if (!jj_push(x->a, &ws->t, n))
+        x->failed = 1;
+    return (int)ws->t.n - 1;
+}
+
+/* The tree of the words; brothers are in the order of their characters. */
+static void rx_word_tree(RX *x, RxWords *ws)
+{
+    uint32_t i, k;
+
+    rx_word_node(x, ws, 0);
+    for (i = 0; i < ws->w.n && !x->failed; i++) {
+        const uint16_t *c = ws->c.v + ws->w.v[i].at;
+        int at = 0, len = (int)ws->w.v[i].len;
+
+        for (k = 0; k < (uint32_t)len && (x->w == 16 || c[k] < 256); k++)
+            ;
+        if (k < (uint32_t)len)
+            continue;                       /* the subject has no such character */
+        for (k = 0; ; k++) {
+            int q, last = -1;
+
+            if (ws->t.v[at].min > len - (int)k)
+                ws->t.v[at].min = len - (int)k;
+            if (k == (uint32_t)len)
+                break;
+            for (q = ws->t.v[at].kid; q >= 0 && ws->t.v[q].c < c[k]; q = ws->t.v[q].next)
+                last = q;
+            if (q < 0 || ws->t.v[q].c != c[k]) {
+                int nn = rx_word_node(x, ws, c[k]);
+
+                if (x->failed)
+                    return;
+                ws->t.v[nn].next = q;
+                if (last < 0)
+                    ws->t.v[at].kid = nn;
+                else
+                    ws->t.v[last].next = nn;
+                q = nn;
+            }
+            at = q;
+        }
+        if (ws->t.v[at].end < 0)
+            ws->t.v[at].end = (int)i;       /* the same word again would fail as this one did */
+    }
+}
+
+/* Where to go on when the subject has `n` of the words, those in `end`: with the first of them, and with the others in their order when that fails. */
+static uint32_t rx_word_end(RX *x, RxWords *ws, const int *end, int n)
+{
+    RxWordEnd *w, v;
+    int *o, i, k;
+
+    if (n == 0)
+        return x->no_match;
+    o = jj_alloc(x->a, (uint32_t)n * sizeof(*o));
+    v.len = jj_alloc(x->a, (uint32_t)n * sizeof(*v.len));
+    if (o == NULL || v.len == NULL) {
+        x->failed = 1;
+        return x->no_match;
+    }
+    for (i = 0; i < n; i++) {
+        for (k = i; k > 0 && o[k - 1] > end[i]; k--)
+            o[k] = o[k - 1];
+        o[k] = end[i];
+    }
+    for (i = 0; i < n; i++)
+        v.len[i] = ws->w.v[o[i]].len;
+    for (w = ws->ends.v; w < ws->ends.v + ws->ends.n; w++)
+        if (w->n == (uint32_t)n && memcmp(w->len, v.len, (uint32_t)n * sizeof(*v.len)) == 0)
+            return w->label;
+    v.n = (uint32_t)n;
+    v.label = ja_label(A_);
+    if (!jj_push(x->a, &ws->ends, v))
+        x->failed = 1;
+    return v.label;
+}
+
+static void rx_word_fork(RX *x, RxWords *ws, int q, int nkid, int depth, int avail, int *end, int n, uint32_t none);
+
+/* At a node `depth` characters in; the subject has `avail` characters at least, and the words in `end` were found on the way. R_T2 is what is left
+   of the subject, in bytes. */
+static void rx_word_walk(RX *x, RxWords *ws, int at, int depth, int avail, int *end, int n)
+{
+    int u = x->u;
+
+    while (!x->failed && !x->A.failed) {
+        const RxWordNode *t = &ws->t.v[at];
+        int kid = t->kid, q, k, need = RX_WORDLEN + 1, nkid = 0;
+        uint32_t none;
+
+        if (t->end >= 0)
+            end[n++] = t->end;
+        none = rx_word_end(x, ws, end, n);
+        for (q = kid; q >= 0; q = ws->t.v[q].next, nkid++)
+            if (ws->t.v[q].min + 1 < need)
+                need = ws->t.v[q].min + 1;
+        if (nkid == 0) {
+            ja_jmp(A_, none);
+            return;
+        }
+        if (depth + need > avail) {
+            avail = depth + need;
+            ja_cmpi(A_, 1, R_T2, avail * u);
+            ja_jcc(A_, JCC_LT, none);
+        }
+        if (nkid == 1) {
+            /* no choice up to the next end or fork: many characters at once */
+            uint64_t v = 0;
+            int most = 8 / u, size;
+
+            for (k = 0, q = kid; ; q = ws->t.v[q].kid) {
+                v |= (uint64_t)ws->t.v[q].c << 8 * u * k;
+                at = q;
+                k++;
+                if (k == most || ws->t.v[q].end >= 0 || ws->t.v[q].kid < 0 || ws->t.v[ws->t.v[q].kid].next >= 0)
+                    break;
+            }
+            for (q = 0; q < k; q += size, v = size * u == 8 ? 0 : v >> 8 * u * size) {
+                for (size = most; size > k - q; size /= 2)
+                    ;
+                ja_ld(A_, size * u == 8 ? JSZ_64 : size * u == 4 ? JSZ_32 : size * u == 2 ? JSZ_16 : JSZ_8, R_C, R_CP, (depth + q) * u);
+                if (size * u == 8) {
+                    ja_movi(A_, R_T0, v);
+                    ja_cmp(A_, 1, R_C, R_T0);
+                } else {
+                    ja_cmpi(A_, 0, R_C, (int32_t)(uint32_t)(size * u == 4 ? v : v & ((1u << 8 * u * size) - 1)));
+                }
+                ja_jcc(A_, JCC_NE, none);
+            }
+            depth += k;
+            continue;
+        }
+        rx_load_unit(x, R_C, R_CP, depth * u);
+        rx_word_fork(x, ws, kid, nkid, depth, avail, end, n, none);
+        return;
+    }
+}
+
+/* The next character is in R_C: which of these `nkid` nodes is it, from `q` on? */
+static void rx_word_fork(RX *x, RxWords *ws, int q, int nkid, int depth, int avail, int *end, int n, uint32_t none)
+{
+    uint32_t lab[3];
+    int k, m = q;
+
+    if (nkid > 3) {
+        uint32_t upper = ja_label(A_);
+
+        for (k = 0; k < nkid / 2; k++)
+            m = ws->t.v[m].next;
+        ja_cmpi(A_, 0, R_C, (int32_t)ws->t.v[m].c);
+        ja_jcc(A_, JCC_AE, upper);
+        rx_word_fork(x, ws, q, nkid / 2, depth, avail, end, n, none);
+        ja_bind(A_, upper);
+        rx_word_fork(x, ws, m, nkid - nkid / 2, depth, avail, end, n, none);
+        return;
+    }
+    for (k = 0; k < nkid; k++, m = ws->t.v[m].next) {
+        ja_cmpi(A_, 0, R_C, (int32_t)ws->t.v[m].c);
+        if (k + 1 < nkid)
+            ja_jcc(A_, JCC_EQ, lab[k] = ja_label(A_));
+        else
+            ja_jcc(A_, JCC_NE, none);
+    }
+    for (k = nkid - 1, m = q; k >= 0; k--) {
+        int i;
+
+        for (i = 0, m = q; i < k; i++)
+            m = ws->t.v[m].next;
+        if (k + 1 < nkid)
+            ja_bind(A_, lab[k]);
+        rx_word_walk(x, ws, m, depth + 1, avail, end, n);
+    }
+}
+
+/* A choice between words at `pc`. The words the subject goes on with are beginnings of one another. */
+static void rx_words(RX *x, int pc)
+{
+    RxWords *ws = jj_alloc(x->a, sizeof(*ws));
+    int *end = jj_alloc_raw(x->a, (RX_WORDLEN + 2) * sizeof(int)), e;
+    uint32_t i, k;
+
+    if (ws == NULL || end == NULL || (e = rx_words_end(x, ws, pc)) == 0) {
+        x->failed = 1;
+        return;
+    }
+    rx_word_tree(x, ws);
+    if (x->failed)
+        return;
+    if (ws->t.v[0].min > RX_WORDLEN) {
+        ja_jmp(A_, x->no_match);
+        return;
+    }
+    ja_op(A_, JA_SUB, 1, R_T2, R_END, R_CP);
+    rx_word_walk(x, ws, 0, 0, 0, end, 0);
+    for (i = 0; i < ws->ends.n && !x->failed; i++) {
+        const RxWordEnd *w = &ws->ends.v[i];
+        int32_t at = 0;
+
+        ja_bind(A_, w->label);
+        for (k = w->n; k-- > 0;) {
+            int32_t d = (int32_t)w->len[k] * x->u - at;
+
+            if (d != 0)
+                ja_opi(A_, d > 0 ? JA_ADD : JA_SUB, 1, R_CP, R_CP, d > 0 ? d : -d);
+            at += d;
+            if (k != 0)
+                rx_push(x, e, FR_SPLIT);
+        }
+        if (i + 1 < ws->ends.n)
+            ja_jmp(A_, x->lab[e]);
+    }
+}
+
 static void rx_count_down(RX *x, uint32_t idx, uint32_t limit)
 {
     rx_save_old_once(x, idx);
@@ -1643,6 +1939,10 @@ static int rx_insn(RX *x, int pc)
         rx_jump(x, pc, pc + 5 + (int32_t)get_u32(code + pc + 1));
         break;
     case REOP_split_goto_first: case REOP_split_next_first:
+        if (x->words[pc] != 0) {
+            rx_words(x, pc);
+            break;
+        }
         if (rx_run_of(code, pc, &a, &e)) {
             rx_run(x, a, e);
             break;
@@ -1951,6 +2251,7 @@ int jj_rx_compile(JJArena *a, const uint8_t *bc, size_t len, int width, int link
     x->sub_push = x->sub_save = JN_NONE;
     x->tgt = jj_alloc(a, (size_t)x->len + 16);
     x->skip = jj_alloc(a, (size_t)x->len + 16);
+    x->words = jj_alloc(a, ((size_t)x->len + 1) * sizeof(int32_t));
     x->lab = jj_alloc_raw(a, ((size_t)x->len + 1) * sizeof(uint32_t));
     x->lidx = jj_alloc_raw(a, ((size_t)x->len + 1) * sizeof(int32_t));
     x->A.cap = 16384 + (uint32_t)x->len * 192;
