@@ -8152,11 +8152,20 @@ JSAtom JS_NewAtomLen(JSContext *ctx, const char *str, size_t len)
     JSValue val;
 
     if (len == 0 || !is_digit(*str)) {
-        // TODO(chqrlie): this does not work if `str` has UTF-8 encoded contents
-        // bug example: `({ "\u00c3\u00a9": 1 }).\u00e9` evaluates to `1`.
-        JSAtom atom = __JS_FindAtom(ctx->rt, str, len, JS_ATOM_TYPE_STRING);
-        if (atom)
-            return atom;
+        uint32_t h = JS_ATOM_TYPE_STRING;
+        uint8_t all = 0;
+        size_t i;
+
+        /* the hash of hash_string8. Only the bytes of an ASCII name are its characters. */
+        for (i = 0; i < len; i++) {
+            h = h * 263 + (uint8_t)str[i];
+            all |= (uint8_t)str[i];
+        }
+        if (likely(all < 0x80)) {
+            JSAtom atom = js_find_atom_hashed(ctx->rt, str, len, h ^ hash32(len));
+            if (atom)
+                return atom;
+        }
     }
     val = JS_NewStringLen(ctx, str, len);
     if (JS_IsException(val))
