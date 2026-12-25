@@ -744,7 +744,7 @@ static int im_place(JSJitImage *M, JSContext *ctx, JSFunctionBytecode *b, uint32
             }
         }
     }
-    ok = ok && (!(e->flags & IM_ITER) || jit_iter_plain(ctx));
+    ok = ok && (!(e->flags & IM_ITER) || jit_iter_plain(b->realm));
     if (ok) {
         co->nfns = (uint32_t)im_ru(&r);
         ok = !r.bad && co->nfns <= JJ_MAX_FNS && (co->fns = js_mallocz_rt(rt, (co->nfns + 1) * sizeof(co->fns[0]))) != NULL;

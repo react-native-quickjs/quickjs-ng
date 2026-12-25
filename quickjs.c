@@ -895,7 +895,6 @@ struct JSRuntime {
 #if QJS_JIT
     struct JSJit *jit;              /* NULL until JS_SetJITMode turns it on */
     JSObject *re_same;              /* the RegExp.prototype last found to be as the engine made it; watched, and forgotten when it changes */
-    JSObject *iter_same[2];         /* the same of Array.prototype and the prototype of its iterators: code relies on it */
     JSObject *arr_same[3];          /* Array.prototype, Array and Object.prototype, while `slice` and `concat` of a plain array make plain arrays */
     struct JSJitAct *jit_act;       /* the innermost entry from C into optimized code */
 #endif
@@ -1773,6 +1772,9 @@ struct JSContext {
        every new object rebuilds and rehashes it. */
     JSShape *object_shape;
     JSShape *closure_shape[8];
+#if QJS_JIT
+    JSObject *iter_same[2];      /* Array.prototype and the prototype of its iterators while both are as the engine made them: code relies on it */
+#endif
 
     JSValue *class_proto;
     JSValue function_proto;
@@ -7818,7 +7820,6 @@ void JS_FreeContext(JSContext *ctx)
 #if QJS_JIT
     js_jit_free_context(ctx);
     rt->re_same = NULL;
-    rt->iter_same[0] = rt->iter_same[1] = NULL;
     rt->arr_same[0] = NULL;
 #endif
 
@@ -22751,11 +22752,17 @@ static void js_aot_fact_break_now(JSAotFacts *F, JSAotFact *g)
 /* A watched object changes: forget that it is as the engine made it. */
 static inline void js_jit_same_lost(JSRuntime *rt, JSObject *p)
 {
+    struct list_head *el;
+
     if (p == rt->re_same)
         rt->re_same = NULL;
-    if (unlikely(p == rt->iter_same[0] || p == rt->iter_same[1]) && p != NULL) {
-        rt->iter_same[0] = rt->iter_same[1] = NULL;
-        js_jit_invalidate_kind(rt, JIT_USES_ITER);
+    list_for_each(el, &rt->context_list) {
+        JSContext *ctx = list_entry(el, JSContext, link);
+
+        if (unlikely(p == ctx->iter_same[0] || p == ctx->iter_same[1]) && p != NULL) {
+            ctx->iter_same[0] = ctx->iter_same[1] = NULL;
+            js_jit_invalidate_kind(rt, JIT_USES_ITER);
+        }
     }
     if (unlikely(p == rt->arr_same[0] || p == rt->arr_same[1] || p == rt->arr_same[2]))
         rt->arr_same[0] = NULL;

@@ -887,16 +887,15 @@ static int jit_iter_cursor(JSContext *ctx, JSValue v)
 /* Does walking an array run nothing but the engine's own iterator? If so, code may rely on it till a change of the two prototypes is reported. */
 static int jit_iter_plain(JSContext *ctx)
 {
-    JSRuntime *rt = ctx->rt;
     JSObject *ap = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]), *ip = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY_ITERATOR]);
 
-    if (rt->iter_same[0] != NULL)
-        return rt->iter_same[0] == ap;
+    if (ctx->iter_same[0] != NULL)
+        return 1;
     if (!js_array_iter_protos_pristine(ctx))
         return 0;
     ap->gv_watched = ip->gv_watched = 1;
-    rt->iter_same[0] = ap;
-    rt->iter_same[1] = ip;
+    ctx->iter_same[0] = ap;
+    ctx->iter_same[1] = ip;
     return 1;
 }
 

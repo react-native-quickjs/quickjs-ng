@@ -1854,7 +1854,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     in->verify = J->verify;
     in->dump = J->dump;
     in->exit_every = J->exit_every;
-    job->lay.iter_plain = jit_iter_plain(ctx);
+    job->lay.iter_plain = jit_iter_plain(b->realm);
     job->lay.regexp_keeps = jit_regexp_keeps;
     js_fnbc_gc_force_trace(rt, b);          /* its code may refer to anything from now on */
     {
@@ -2235,7 +2235,7 @@ static void js_jit_finish(JSRuntime *rt, JSJitJob *job)
     job->co = NULL;
     /* what it was made for changed while it was made: a later tick asks again */
     if (co->dead || b->jit->state != JIT_READY || (job->out.uses_put_epoch && job->epoch != rt->ic_put_epoch) ||
-        (job->globals && job->gen != J->gv_gen) || (job->out.uses_iter && rt->iter_same[0] == NULL)) {
+        (job->globals && job->gen != J->gv_gen) || (job->out.uses_iter && b->realm->iter_same[0] == NULL)) {
         jit_code_drop(rt, co);
         return;
     }
