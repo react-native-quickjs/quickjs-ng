@@ -23,6 +23,7 @@ cmp "$work/fuzz0" "$work/fuzz2" || fail "fuzz: compiled and interpreted"
 cmp "$work/exn0" "$work/exn1" || fail "exn-fuzz: compiled as a whole, and one by one"
 cmp "$work/exn0" "$work/exn2" || fail "exn-fuzz: compiled and interpreted"
 "$qjs" "$dir/fuzz.js" 1 200 bytes >/dev/null || fail "fuzz, damaged modules"
+QJS_WASM_LAZY=0 "$qjs" "$dir/exn-fuzz.js" 1 200 bytes || fail "exn-fuzz, damaged modules"
 
 # kept code: made by the first run, used by the second, and not used when it is damaged, cut off or not ours alone
 keep() { QJS_WASM_CACHE="$work/code" "$qjs" "$dir/large.js" >/dev/null || fail "kept code: $1"; }
