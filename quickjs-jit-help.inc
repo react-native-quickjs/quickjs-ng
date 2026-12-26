@@ -186,28 +186,50 @@ general:
     return JS_CallInternal(ctx, callee, this_obj, JS_UNDEFINED, argc, vc(argv), 0);
 }
 
+static JSValue jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JSValue *w, uint64_t n);
+
+#define JIT_APPLY_FEW 32
+#define JIT_APPLY_MANY 512
+
+/* f(...p), or new f(...p) with new.target in the place of `this`. The list may change in the call, so the arguments are a copy. Owned. */
+static inline __attribute__((always_inline)) JSValue jit_apply_list(JSContext *ctx, JSValue f, JSValue this_obj, JSObject *p, JSValue *buf, int make)
+{
+    uint32_t n = p->u.array.count;
+    JSValue r;
+    JIT_ENTER_W(ctx, buf, n, 3, f, this_obj, JIT_OBJVAL(p));
+
+    memcpy(buf, JS_ARR_VALS_RD(p), n * sizeof(buf[0]));
+    r = make ? js_dup(jh_construct(ctx, f, this_obj, buf, n)) : jit_call(ctx, f, this_obj, buf, (int)n);
+    JIT_LEAVE(ctx);
+    return r;
+}
+
+static __attribute__((noinline)) JSValue jit_apply_many(JSContext *ctx, JSValue f, JSValue this_obj, JSObject *p, int make)
+{
+    JSValue buf[JIT_APPLY_MANY];
+
+    if (js_check_stack_overflow(ctx->rt, sizeof(buf)))
+        return JS_ThrowStackOverflow(ctx);
+    return jit_apply_list(ctx, f, this_obj, p, buf, make);
+}
+
 /* A call with the elements of `arr` as arguments. The result is owned. */
 static JSValue jit_apply(JSContext *ctx, JSValue f, JSValue this_obj, JSValue arr, int magic)
 {
     JSValue av[2];
 
-    if (JS_VALUE_GET_TAG(arr) == JS_TAG_OBJECT && !(magic & 1) && magic <= 2 && JS_VALUE_GET_TAG(f) == JS_TAG_OBJECT &&
+    if (JS_VALUE_GET_TAG(arr) == JS_TAG_OBJECT && magic <= 2 && JS_VALUE_GET_TAG(f) == JS_TAG_OBJECT &&
         (JS_VALUE_GET_OBJ(f)->class_id == JS_CLASS_BYTECODE_FUNCTION || JS_VALUE_GET_OBJ(f)->class_id == JS_CLASS_C_FUNCTION)) {
         JSObject *p = JS_VALUE_GET_OBJ(arr);
 
         if ((p->class_id == JS_CLASS_ARRAY || p->class_id == JS_CLASS_ARGUMENTS) && p->fast_array && !p->holey && JS_ARR_GENERIC(p) &&
-            p->u.array.count <= 32 &&
+            p->u.array.count <= JIT_APPLY_MANY &&
             (p->class_id != JS_CLASS_ARRAY ||
              (JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT && (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) == p->u.array.count))) {
-            JSValue buf[33], r;
-            uint32_t i, n = p->u.array.count;
-            JIT_ENTER_W(ctx, buf, n, 3, f, this_obj, arr);
+            JSValue buf[JIT_APPLY_FEW + 1];
 
-            for (i = 0; i < n; i++)
-                buf[i] = JS_ARR_VALS_RD(p)[i];
-            r = jit_call(ctx, f, this_obj, buf, (int)n);
-            JIT_LEAVE(ctx);
-            return r;
+            return p->u.array.count > JIT_APPLY_FEW ? jit_apply_many(ctx, f, this_obj, p, magic & 1)
+                                                    : jit_apply_list(ctx, f, this_obj, p, buf, magic & 1);
         }
     }
     av[0] = this_obj;
@@ -246,6 +268,25 @@ static JSValue jh_append(JSContext *ctx, JSValue arr, JSValue pos, JSValue it)
 {
     JSValue sp[3] = { arr, pos, it };
     int r;
+#if !QJS_PACKED_ARRAYS
+    JSObject *p = JS_VALUE_GET_TAG(arr) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(arr) : NULL, *q;
+
+    if (likely(p != NULL && p->shape == ctx->array_shape && JS_VALUE_GET_TAG(pos) == JS_TAG_INT && Y_IS(p) && p->class_id == JS_CLASS_ARRAY &&
+               p->fast_array && JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && (q = JS_VALUE_GET_OBJ(it))->class_id == JS_CLASS_ARRAY && q->fast_array &&
+               !q->holey && JS_ARR_GENERIC(q) && q != p && js_array_iteration_pristine(ctx, q))) {
+        uint32_t n = p->u.array.count, m = q->u.array.count;
+
+        /* a nursery array counts none of its elements */
+        if (likely(n == (uint32_t)JS_VALUE_GET_INT(pos) && m <= p->u.array.u1.size - n && JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT &&
+                   (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) == n)) {
+            if (m != 0)
+                memcpy(p->u.array.u.values + n, JS_ARR_VALS_RD(q), m * sizeof(JSValue));
+            p->u.array.count = n + m;
+            p->prop[0].u.value = js_int32((int32_t)(n + m));
+            return p->prop[0].u.value;
+        }
+    }
+#endif
     JIT_ENTER_W(ctx, sp, 3, 0, JS_UNDEFINED);
 
     r = js_append_enumerate(ctx, sp + 3);
@@ -795,8 +836,6 @@ static JSValue jh_rest_param(JSContext *ctx, uint64_t first, JSValue callee)
 }
 
 /* `callee` called with what the function compiled was passed. */
-static JSValue jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JSValue *w, uint64_t n);
-
 /* What `constructor(...args) { super(...args) }` does, the constructor of a class that has none written. */
 static JSValue jh_construct_passed(JSContext *ctx, JSValue callee, JSValue nt)
 {

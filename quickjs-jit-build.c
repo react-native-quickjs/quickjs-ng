@@ -5823,10 +5823,46 @@ static uint32_t singles_after(const Inst *in, const JIns *s)
 
         if (q->op == ROP_define_element)
             n++;
-        else if (q->op == ROP_append || sc->rw[i].tgt >= 0 || !sc->rw[i].fall)
+        else if (q->op == ROP_append)
+            return n + (q->v[0] == s->v[0] ? 8 : 0);        /* another spread: some room for that, too */
+        else if (sc->rw[i].tgt >= 0 || !sc->rw[i].fall)
             break;
     }
     return n;
+}
+
+/* The list that the spread at `s` starts is the arguments of the call that comes next, `f(...a)`. */
+static int spread_is_all(const Inst *in, const JIns *s)
+{
+    const JJScan *sc = in->fn->scan;
+    uint32_t i = sc->idx[s->pc] + 1u, end = i + 8, n = 1, k;
+    int32_t has[8];
+
+    has[0] = s->v[0];
+    for (; i < sc->nins && i < end; i++) {
+        const JIns *q = &sc->ins[i];
+        int32_t from = -1;
+
+        if (sc->rw[i].tgt >= 0)
+            return 0;
+        if (q->op == ROP_move || q->op == ROP_move_s || q->op == ROP_move_xfer)
+            from = q->v[1];
+        else if (q->op == ROP_apply && (q->v[2] == 0 || q->v[2] == 1))
+            from = q->v[1] + 2;
+        else if (q->op != ROP_load_undefined && q->op != ROP_load_null)
+            return 0;
+        for (k = 0; k < n && has[k] != from; k++)
+            continue;
+        if (q->op == ROP_apply)
+            return k < n;
+        if (k < n && n < countof(has))
+            has[n++] = q->v[0];
+        else if (k == n)
+            for (k = 0; k < n; k++)
+                if (has[k] == q->v[0])
+                    has[k--] = has[--n];
+    }
+    return 0;
 }
 
 static void translate(JB *jb, Inst *in, const JIns *s)
@@ -6231,6 +6267,20 @@ static void translate(JB *jb, Inst *in, const JIns *s)
             break;
         }
         if (jb_virt(jb, a) != NULL && jb_virt(jb, a)->shape == JV_ARRAY && jb_virt(jb, a)->n == 0 && a != b) {
+            b = jb_res(jb, REG(v[0] + 2));
+            if (jb->g->lay->iter_plain && in->fn->fb[jb->pc + 1] != 0 && !(in->fn->fb[jb->pc] & (JF_SHAPE | JF_BOUNDS)) && !jb->effect &&
+                (jj_at(jb->g, b)->type & JT_OBJ) && jb_virt(jb, b) == NULL && spread_is_all(in, s)) {
+                /* the call reads the elements before it runs anything: no copy */
+                b = jb_obj(jb, jb_tag(jb, b));
+                if (jb->dead || jb->g->failed)
+                    break;
+                jb->g->iter_used = 1;
+                jb_check(jb, J_CHECK_ARR, R_NONE, 0, b, JN_NONE, 0, JX_SHAPE);
+                jb_check(jb, J_CHECK_END, R_NONE, 0, b, JN_NONE, 0, JX_SHAPE);
+                SETR(v[0], b);
+                SETR(v[0] + 1, jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, b, JN_NONE, JN_NONE, 0));
+                break;
+            }
             /* nothing in the list yet: it starts as a copy */
             args[0] = REG(v[0] + 2);
             args[1] = jb_num(jb, singles_after(in, s));
