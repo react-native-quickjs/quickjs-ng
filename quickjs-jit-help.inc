@@ -701,33 +701,46 @@ static JSValue jh_re_run(JSContext *ctx, JSValue callee, JSValue this_obj, JSVal
     return jit_re_run(ctx, callee, this_obj, w, n);
 }
 
-static JSValue jh_args_from(JSContext *ctx, uint64_t u0, uint64_t u1, JSValue *w, uint64_t n)
+/* An `arguments` object whose elements are its own: of a strict function, or with a `callee`, of a sloppy one that names no parameter. */
+static JSValue jit_arguments(JSContext *ctx, int argc, JSValue *argv, JSValue callee)
+{
+    return JS_VALUE_GET_PTR(callee) == NULL ? js_build_arguments(ctx, argc, vc(argv)) : js_build_own_arguments(ctx, argc, vc(argv), callee);
+}
+
+static JSValue jh_args_from(JSContext *ctx, JSValue callee, uint64_t u1, JSValue *w, uint64_t n)
 {
     JSValue r;
     JSJitVals h = { ctx->rt->jit->vals, w, (uint32_t)n };
 
-    (void)u0;
     (void)u1;
     ctx->rt->jit->vals = &h;
-    r = js_build_arguments(ctx, (int)n, vc(w));
+    r = jit_arguments(ctx, (int)n, w, callee);
     ctx->rt->jit->vals = h.prev;
     return jit_out(ctx, r);
 }
 
-/* The array of a rest parameter, before anything else happens in the function; a `first` past all arguments: the `arguments` object. */
-static JSValue jh_rest_param(JSContext *ctx, uint64_t first)
+/* The array of a rest parameter; a `first` past all arguments: the `arguments` object. */
+static JSValue jh_rest_param(JSContext *ctx, uint64_t first, JSValue callee)
 {
-    JSJit *J = ctx->rt->jit;
-    int n = J->passed - (int)first;
+    const JSJitAct *a = ctx->rt->jit_act;
+    int n = a->argc - (int)first;
     JSValue r;
-    JIT_ENTER(ctx, 0);
+    JIT_ENTER(ctx, 0);              /* the frame of the function holds `callee` */
 
     if (first == UINT32_MAX)
-        r = js_build_arguments(ctx, J->passed, vc(J->passed_v));
+        r = jit_arguments(ctx, a->argc, a->argv, callee);
     else
-        r = regvm_array_from_regs(ctx, n > 0 ? J->passed_v + first : NULL, n > 0 ? n : 0);
+        r = regvm_array_from_regs(ctx, n > 0 ? a->argv + first : NULL, n > 0 ? n : 0);
     JIT_LEAVE(ctx);
     return jit_out(ctx, r);
+}
+
+/* `callee` called with what the function compiled was passed. */
+static JSValue jh_call_passed(JSContext *ctx, JSValue callee, JSValue this_obj)
+{
+    const JSJitAct *a = ctx->rt->jit_act;
+
+    return jh_call(ctx, callee, this_obj, a->argv, (uint64_t)a->argc);
 }
 
 /* The entry every function has that is called directly and has no code: exactly the declared arguments. */
@@ -3471,11 +3484,13 @@ static JSValue jh_stack_overflow(JSContext *ctx, JSValue callee, JSValue this_ob
         return JS_UNDEFINED;
     }
     {
-        JIT_ENTER_W(ctx, JIT_ARGS(fp), b->arg_count, 2, callee, this_obj);
+        int counts = jit_reads_args(b), n = counts ? ctx->rt->jit_act->argc : b->arg_count;
+        JSValue *v = counts ? ctx->rt->jit_act->argv : JIT_ARGS(fp);
+        JIT_ENTER_W(ctx, v, n, 2, callee, this_obj);
 
-        r = jit_call_light(ctx, JS_VALUE_GET_OBJ(callee), this_obj, JIT_ARGS(fp), b->arg_count, b->jit->ctor);
+        r = jit_call_light(ctx, JS_VALUE_GET_OBJ(callee), this_obj, v, n, b->jit->ctor);
         if (JS_IsUninitialized(r))
-            r = JS_CallInternal(ctx, callee, this_obj, b->jit->ctor ? callee : JS_UNDEFINED, b->arg_count, vc(JIT_ARGS(fp)),
+            r = JS_CallInternal(ctx, callee, this_obj, b->jit->ctor ? callee : JS_UNDEFINED, n, vc(v),
                                 b->jit->ctor ? JS_CALL_FLAG_CONSTRUCTOR : 0);
         JIT_LEAVE(ctx);
     }
@@ -3758,7 +3773,7 @@ static void js_jit_fill_helpers(JSJitHelper *h)
     H(K_TRUTHY, jit_k_truthy); H(K_TYPEOF, jit_k_typeof); H(K_TYPEOF_IS, jit_k_typeof_is); H(K_FLAT, jit_k_flat); H(K_GROW, jit_k_grow); H(K_ELEM_OR, jit_k_elem_or);
     H(K_SLOT_OR, jit_k_slot_or); H(K_NOTE, jit_k_note); H(K_WHOLE, jit_k_whole); H(K_WIDE, jit_k_wide);
     H(NEW_CELL, jh_new_cell); H(CLOSURE, jh_closure); H(LOOSE, jh_loose);
-    H(ITER_CURSOR, jh_iter_cursor); H(LEAVE, jh_leave); H(PARK, jh_park); H(LEAVE_ARG, jh_leave_arg); H(GROW, jh_grow); H(ELEM_OR, jh_elem_or); H(SLOT_OR, jh_slot_or); H(TYPEOF_IS, jh_typeof_is); H(APPLY, jh_apply); H(APPEND, jh_append); H(SPREAD, jh_spread); H(ITER_PLAIN, jh_iter_plain); H(RE_MATCH, jh_re_match); H(RE_LIT, jh_re_lit); H(FLAT, jh_flat); H(SLICE, jh_slice); H(SPLICE, jh_splice); H(CONCAT, jh_concat); H(INDEX_OF, jh_index_of); H(SHIFT, jh_shift); H(SUBSTR, jh_substr); H(STR_HAS, jh_str_has); H(STR_CURSOR, jh_str_cursor); H(PARSE_INT, jh_parse_int); H(REST_PARAM, jh_rest_param); H(ARGS_FROM, jh_args_from); H(DELEGATE, jh_delegate); H(SORT_TAKE, jh_sort_take); H(RE_RUN, jh_re_run); H(ITER_OPEN, jh_iter_open); H(ITER_STEP, jh_iter_step); H(ITER_CLOSE, jh_iter_close);
+    H(ITER_CURSOR, jh_iter_cursor); H(LEAVE, jh_leave); H(PARK, jh_park); H(LEAVE_ARG, jh_leave_arg); H(GROW, jh_grow); H(ELEM_OR, jh_elem_or); H(SLOT_OR, jh_slot_or); H(TYPEOF_IS, jh_typeof_is); H(APPLY, jh_apply); H(APPEND, jh_append); H(SPREAD, jh_spread); H(ITER_PLAIN, jh_iter_plain); H(RE_MATCH, jh_re_match); H(RE_LIT, jh_re_lit); H(FLAT, jh_flat); H(SLICE, jh_slice); H(SPLICE, jh_splice); H(CONCAT, jh_concat); H(INDEX_OF, jh_index_of); H(SHIFT, jh_shift); H(SUBSTR, jh_substr); H(STR_HAS, jh_str_has); H(STR_CURSOR, jh_str_cursor); H(PARSE_INT, jh_parse_int); H(REST_PARAM, jh_rest_param); H(ARGS_FROM, jh_args_from); H(DELEGATE, jh_delegate); H(SORT_TAKE, jh_sort_take); H(RE_RUN, jh_re_run); H(ITER_OPEN, jh_iter_open); H(ITER_STEP, jh_iter_step); H(ITER_CLOSE, jh_iter_close); H(CALL_PASSED, jh_call_passed);
     H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAP_GET, jh_map_get); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IN, jh_in);
     H(GET_PRIVATE, jh_get_private); H(PUT_PRIVATE, jh_put_private); H(CHECK_BRAND, jh_check_brand);
     H(DEFINE_PRIVATE, jh_define_private); H(INIT_FIELDS, jh_init_fields);

@@ -3248,6 +3248,16 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
             ja_ld(A, JSZ_64, d, d, x->aux == 1 ? lay->off_run_fr : x->aux == 2 ? lay->off_run_var_buf : lay->off_run_arg_buf);
         gput(l, n, d);
         break;
+    case J_ACT_ARGC: case J_ACT_ARGV:
+        d = gdst(l, n, JR_S0);
+        ja_ld(A, JSZ_64, JR_S0, JR_CTX, lay->off_ctx_rt);
+        ja_ld(A, JSZ_64, JR_S0, JR_S0, lay->off_rt_act);
+        if (x->op == J_ACT_ARGC)
+            ja_ld(A, JSZ_32, d, JR_S0, lay->off_act_argc);
+        else
+            ja_ld(A, JSZ_64, d, JR_S0, lay->off_act_argv);
+        gput(l, n, d);
+        break;
     case J_RUN_ARGC:
         a = gp(l, x->in[0], JR_S0);
         d = gdst(l, n, JR_S0);
@@ -3260,6 +3270,11 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
 
         a = gp(l, x->in[0], JR_S0);
         d = gdst(l, n, JR_S0);
+        if (x->aux == JN_NONE) {
+            ja_ldx(A, JSZ_64, d, a, ix);
+            gput(l, n, d);
+            break;
+        }
         if (x->aux != 0) {
             uint32_t far = ja_label(A), end = ja_label(A);
 

@@ -207,47 +207,32 @@ int jj_supported(const JJLayout *lay, const uint8_t *code, uint32_t len)
     return r;
 }
 
-/* Is everything in the function that looks at what the call passed a rest parameter or `arguments` at its start? Before that only `this` and
-   registers are touched, so it can be made first of all: no exit of the code has to tell the interpreter how many arguments there were. */
-int jj_rest_first(const JJLayout *lay, const uint8_t *code, uint32_t len)
+/* The `arguments` of a sloppy function shares its elements with the parameters. Without any it is like that of a strict one. */
+void jj_args_kind(JIns *s, uint32_t nargs)
 {
-    JIns s;
-    RW q;
-    uint32_t pc;
-    int seen = 0, start = 1;
-
-    for (pc = 0; pc < len; pc = s.next) {
-        if (jj_decode(lay, code, len, pc, &s) < 0 || !jj_rw(&s, &q))
-            return 0;
-        if (q.step == 2) {
-            if ((s.op != ROP_rest && (s.op != ROP_special_object || s.v[1] != JJ_ARGUMENTS)) || !start)
-                return 0;
-            seen = 1;
-        }
-        switch (s.op) {
-        case ROP_load_this: case ROP_put_local: case ROP_put_local_s0: case ROP_put_local_s1: case ROP_put_local_s2: case ROP_put_local_s3:
-        case ROP_put_local_xfer_s0: case ROP_put_local_xfer_s1: case ROP_put_local_xfer_s2: case ROP_put_local_xfer_s3:
-        case ROP_move: case ROP_move_s: case ROP_move2: case ROP_move_xfer: case ROP_load_undefined: case ROP_load_i32: case ROP_load_i8_s:
-        case ROP_get_arg: case ROP_get_arg2: case ROP_get_local: case ROP_get_local_s0: case ROP_get_local_s1: case ROP_get_local_s2:
-        case ROP_get_local_s3: case ROP_rest: case ROP_special_object:
-            break;
-        default:
-            start = 0;
-        }
-    }
-    return seen;
+    if (s->op == ROP_special_object && s->v[1] == JJ_MAPPED_ARGUMENTS && nargs == 0)
+        s->v[1] = JJ_OWN_ARGUMENTS;
 }
 
-int jj_bare(const JJLayout *lay, const uint8_t *code, uint32_t len)
+/* Can the function run without the interpreter's frame? What the call passed is with the entry (JSJitAct), except that a parameter it assigns to
+   is not: a read of `arguments[k]` wants the new value. */
+int jj_bare(const JJLayout *lay, const uint8_t *code, uint32_t len, uint32_t nargs)
 {
     JIns s;
     RW q;
     uint32_t pc;
+    int set = 0, el = 0;
 
-    for (pc = 0; pc < len; pc = s.next)
-        if (jj_decode(lay, code, len, pc, &s) < 0 || !jj_rw(&s, &q) || (q.step == 2 && !jj_rest_first(lay, code, len)) || (q.step == 1 && !jf_bare(s.op)))
+    for (pc = 0; pc < len; pc = s.next) {
+        if (jj_decode(lay, code, len, pc, &s) < 0)
             return 0;
-    return 1;
+        jj_args_kind(&s, nargs);
+        if (!jj_rw(&s, &q) || (q.step == 1 && !jf_bare(s.op)) || s.op == ROP_init_ctor)
+            return 0;
+        set |= s.op == ROP_put_arg || s.op == ROP_put_arg_xfer;
+        el |= s.op == ROP_get_arg_el || s.op == ROP_apply_arguments;
+    }
+    return !(set && el);
 }
 
 /* ---- what the instructions read and write ---- */
@@ -326,7 +311,7 @@ int jf_rw(const JIns *s, RW *q)
     if (t == NULL)
         return 0;
     q->step = s->op == ROP_rest || s->op == ROP_apply_arguments || s->op == ROP_init_ctor || s->op == ROP_get_arg_el ? 2 : 1;
-    if (s->op == ROP_special_object && (v[1] == JJ_ARGUMENTS || v[1] == JJ_ARG_COUNT))
+    if (s->op == ROP_special_object && (v[1] == JJ_ARGUMENTS || v[1] == JJ_OWN_ARGUMENTS || v[1] == JJ_ARG_COUNT))
         q->step = 2;
     if (s->op == ROP_special_object && v[1] == JJ_THIS_FUNC)
         q->step = 0;

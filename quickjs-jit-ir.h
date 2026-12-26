@@ -336,6 +336,7 @@ typedef struct JJLayout {
             off_str_kind;
     int32_t frame_size, off_frame_prev, off_frame_func, off_frame_argv, off_frame_counts, off_frame_regs, off_frame_light, off_frame_rec;
     int32_t off_ctx_rt, off_rt_onechar;         /* the strings of one character below 256, where they were asked for before */
+    int32_t off_rt_act, off_act_argc, off_act_argv;
     int32_t off_run_fr, off_run_var_buf, off_run_arg_buf, off_run_argv, off_run_argc, off_run_ctl, off_run_nctl;
     int32_t ctl_size, off_ctl_kind, off_ctl_pc, ctl_iter;   /* a control entry of the frame; the kind of a for-of's */
     int32_t off_str_len, str_header, off_str_hash;
@@ -513,8 +514,10 @@ enum {
     X(CALLEE, R_OBJ, 0, 0, OF_PURE) \
     X(OSR, R_TAG, 0, E_KEEP, 0) /* aux: register, or JD_VAR | variable */ \
     X(OSRPTR, R_PTR, 0, 0, OF_PURE) /* aux: 0 the interpreter's frame, 1 its registers, 2 its variables */ \
+    X(ACT_ARGC, R_I32, 0, 0, OF_PURE) /* the entry from C the code runs in, which is of the function compiled if that looks at it: what the call passed */ \
+    X(ACT_ARGV, R_PTR, 0, 0, OF_PURE) /* and where that is */ \
     X(RUN_ARGC, R_I32, 0, 0, OF_PURE) /* the interpreter's frame: what the call passed */ \
-    X(ARG_EL, R_TAG, E_CELL, 0, OF_PURE) /* that frame, a place among the arguments passed; aux: how many the function declares */ \
+    X(ARG_EL, R_TAG, E_CELL, 0, OF_PURE) /* that frame, a place among the arguments passed; aux: how many the function declares, or JN_NONE: in[0] is where they are */ \
     X(PHI, R_NONE, 0, 0, OF_POOL) \
     X(VOBJ, R_OBJ, 0, 0, 0) /* aux: virtual object; makes no code */ \
     X(JUMP, R_NONE, 0, E_KEEP, OF_TERM) \
@@ -976,6 +979,7 @@ typedef struct JJOutput {
 #define JJ_THIS_FUNC 2              /* the operand of special_object for the function itself, */
 #define JJ_NEW_TARGET 3             /* what `new.target` is, */
 #define JJ_ARG_COUNT 8              /* `arguments.length` where the object itself is not made */
+#define JJ_OWN_ARGUMENTS 9          /* jj_args_kind: JJ_MAPPED_ARGUMENTS where there is no parameter, so its elements are its own; it has `callee` */
 #define JJ_HOME_OBJECT 4            /* and the object its `super` starts from */
 
 /* The registers a stub saved, as js_jit_exit reads them. */
@@ -1000,7 +1004,7 @@ enum {
     JH_CONST_ARRAY, JH_REGEXP, JH_DEFINE_PRIVATE, JH_INIT_FIELDS,
     /* the frame of a function that has none, because it is built into its caller */
     JH_NEW_CELL, JH_CLOSURE, JH_LOOSE, JH_LEAVE, JH_PARK, JH_LEAVE_ARG, JH_GROW, JH_ELEM_OR, JH_SLOT_OR, JH_TYPEOF_IS, JH_APPLY, JH_APPEND, JH_SPREAD, JH_ITER_CURSOR, JH_ITER_OPEN, JH_ITER_STEP, JH_ITER_CLOSE,
-    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_GEN_NEXT, JH_CODE_POINT, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE,
+    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_GEN_NEXT, JH_CODE_POINT, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED,
     /* double functions */
     JH_FMOD, JH_POW, JH_FLOOR, JH_CEIL, JH_TRUNC, JH_RINT, JH_JSROUND, JH_FMIN, JH_FMAX, JH_CLZ32,
     /* regexp matchers */
@@ -1077,7 +1081,7 @@ void jj_dump(JGraph *g, const char *when);
 /* 0: has an instruction the optimizer cannot translate; 1: needs no frame; 2: runs on the interpreter's frame */
 int jj_supported(const JJLayout *lay, const uint8_t *code, uint32_t len);
 /* Can code that starts at the function's start do without the interpreter's frame, although some instructions want one? */
-int jj_bare(const JJLayout *lay, const uint8_t *code, uint32_t len);
+int jj_bare(const JJLayout *lay, const uint8_t *code, uint32_t len, uint32_t nargs);
 int jj_cond_branch(const JIns *s);
 int jj_flow(const JIns *s, int32_t *tgt, int32_t *handler);
 /* The registers the instruction at `pc` reads and writes when it runs without a frame (JH_LOOSE), in the order of its operands there. */

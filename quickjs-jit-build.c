@@ -672,7 +672,7 @@ static int args_read_from(const JIns *s)
 {
     switch (s->op) {
     case ROP_rest: return s->v[1];
-    case ROP_special_object: return s->v[1] == JJ_ARGUMENTS || s->v[1] == JJ_MAPPED_ARGUMENTS ? 0 : -1;
+    case ROP_special_object: return s->v[1] == JJ_ARGUMENTS || s->v[1] == JJ_MAPPED_ARGUMENTS || s->v[1] == JJ_OWN_ARGUMENTS ? 0 : -1;
     case ROP_apply_arguments: case ROP_get_arg_el: return 0;
     default: return -1;
     }
@@ -701,10 +701,11 @@ JJScan *jb_scan(JGraph *g, JJFn *fn)
     for (pc = 0; pc < fn->len; pc = s.next, n++) {
         if (jj_decode(g->lay, fn->code, fn->len, pc, &s) < 0)
             return NULL;
+        jj_args_kind(&s, fn->nargs);
         switch (s.op) {
         case ROP_put_arg: case ROP_put_arg_xfer: fn->argset = 1; break;
         case ROP_special_object:
-            if (s.v[1] == JJ_MAPPED_ARGUMENTS && fn->nargs != 0) {
+            if (s.v[1] == JJ_MAPPED_ARGUMENTS) {
                 /* its elements are the parameters: a store to one changes the other */
                 uint8_t *m = jj_alloc(a, fn->nargs);
 
@@ -745,7 +746,6 @@ JJScan *jb_scan(JGraph *g, JJFn *fn)
         }
     }
     fn->nenv = fn->nregs + fn->nvars + fn->nargs + 3u * sc->niter;
-    sc->rest0 = fn->argmem && jj_rest_first(g->lay, fn->code, fn->len);
     sc->nins = n;
     sc->ins = jj_alloc(a, n * sizeof(JIns));
     sc->rw = jj_alloc(a, n * sizeof(JJScanRW));
@@ -757,6 +757,7 @@ JJScan *jb_scan(JGraph *g, JJFn *fn)
     memset(sc->idx, 0xff, (fn->len + 1) * sizeof(uint16_t));
     for (pc = 0, i = 0; pc < fn->len; pc = s.next, i++) {
         jj_decode(g->lay, fn->code, fn->len, pc, &s);
+        jj_args_kind(&s, fn->nargs);
         sc->ins[i] = s;
         sc->idx[pc] = (uint16_t)i;
         if (s.op == ROP_return || s.op == ROP_return_undefined || s.op == ROP_return_async || s.op == ROP_tail_call || s.op == ROP_tail_call_method)
@@ -5638,7 +5639,7 @@ static void translate(JB *jb, Inst *in, const JIns *s)
     case ROP_put_arg: case ROP_put_arg_xfer:
         if ((uint32_t)v[0] >= in->nargs) { jb_fail(jb, "argument index"); break; }
         a = REG(v[1]);
-        if (in->parent == NULL && in->fn->argmem && !(in->bare && in->fn->scan->rest0)) {
+        if (in->parent == NULL && in->fn->argmem && !in->bare) {
             /* another instruction reads the arguments in the frame */
             jf_frame_arg(jb, in, s);
             a = REG(v[1]);
@@ -6289,7 +6290,7 @@ int jj_build(JGraph *g, JJInput *in)
             jb->runargs = jb_node(jb, J_OSRPTR, R_PTR, 0, JN_NONE, JN_NONE, JN_NONE, 3);
     } else {
         root.bare = 1;
-        if ((root.fn->scan->steps && !root.fn->scan->bare) || (root.fn->scan->argsteps && !root.fn->scan->rest0) || root.fn->nvars > 0xfff || !jb_cap_scan(g, root.fn))
+        if ((root.fn->scan->steps && !root.fn->scan->bare) || root.fn->nvars > 0xfff || !jb_cap_scan(g, root.fn))
             return jb_fail(jb, "needs the interpreter's frame");
     }
     root.callee = jb_node(jb, J_CALLEE, R_OBJ, JT_OBJ, JN_NONE, JN_NONE, JN_NONE, 0);
@@ -6310,13 +6311,10 @@ int jj_build(JGraph *g, JJInput *in)
         jb_body(jb, &root, in->osr_pc);
     } else {
         /* a recursion has no loop that would look for an interrupt or for values to free */
-        i = JN_NONE;
-        if (!root.fn->scan->rest0) {
-            i = jb_raw(jb, J_POLL, R_NONE, 0, JN_NONE, JN_NONE, JN_NONE, 1);
-            jj_at(g, i)->snap = jb_snap_at(jb, 0);
-            g->reason[i] = JX_POLL;
-        }
-        if (in->ntrans != 0 && in->this_shape >= 0 && !root.fn->scan->rest0 && layout_free(jb, in->this_shape) && !(root.fn->fb[0] & (JF_SHAPE | JF_TYPE))) {
+        i = jb_raw(jb, J_POLL, R_NONE, 0, JN_NONE, JN_NONE, JN_NONE, 1);
+        jj_at(g, i)->snap = jb_snap_at(jb, 0);
+        g->reason[i] = JX_POLL;
+        if (in->ntrans != 0 && in->this_shape >= 0 && layout_free(jb, in->this_shape) && !(root.fn->fb[0] & (JF_SHAPE | JF_TYPE))) {
             /* a constructor: with the shape of the new object known, so is what each of its stores makes of it */
             uint32_t o;
 
@@ -6326,13 +6324,13 @@ int jj_build(JGraph *g, JJInput *in)
             if (!jb->dead)
                 check_shape(jb, o, in->this_shape);
         }
-        if (!jb->dead && !root.fn->scan->rest0) {
+        if (!jb->dead) {
             jb->inst = &root;
             jb->pc = 0;
             jb_self_check(jb, &root);
         }
         jb_body(jb, &root, 0);
-        if (jb->ncalls == 0 && !g->failed && i != JN_NONE) {
+        if (jb->ncalls == 0 && !g->failed) {
             jj_at(g, i)->op = J_NOP;
             jj_at(g, i)->snap = JN_NONE;
         }

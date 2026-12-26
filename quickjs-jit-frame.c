@@ -737,6 +737,9 @@ static void rest_inline(JB *jb, Inst *in, const JIns *s)
         jf_store_reg(jb, in, (uint32_t)s->v[0], r);
 }
 
+/* Is this the function compiled, without the interpreter's frame? What the call passed is with the entry then. */
+static int from_entry(const Inst *in) { return in->xargs == NULL && in->parent == NULL && in->bare; }
+
 /* arguments[k]: of an inlined call the value that was passed, picked when k is not constant; else read where the interpreter would. */
 static void arg_element(JB *jb, Inst *in, const JIns *s)
 {
@@ -746,10 +749,13 @@ static void arg_element(JB *jb, Inst *in, const JIns *s)
     if (jb->g->failed || jb->dead)
         return;
     if (in->xargs == NULL) {
-        n = jb_node(jb, J_RUN_ARGC, R_I32, JT_INT, jb->run, JN_NONE, JN_NONE, 0);
+        int own = from_entry(in);
+
+        n = own ? jb_node(jb, J_ACT_ARGC, R_I32, JT_INT, JN_NONE, JN_NONE, JN_NONE, 0) : jb_node(jb, J_RUN_ARGC, R_I32, JT_INT, jb->run, JN_NONE, JN_NONE, 0);
         jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, k, n, 0, JX_BOUNDS);
         if (!jb->g->failed && !jb->dead)
-            jf_store_reg(jb, in, (uint32_t)s->v[0], jb_node(jb, J_ARG_EL, R_TAG, JT_ANY, jb->run, k, JN_NONE, in->nargs));
+            jf_store_reg(jb, in, (uint32_t)s->v[0], jb_node(jb, J_ARG_EL, R_TAG, JT_ANY, own ? jb_node(jb, J_ACT_ARGV, R_PTR, 0, JN_NONE, JN_NONE, JN_NONE, 0) : jb->run, k, JN_NONE,
+                                                                own ? JN_NONE : in->nargs));
         return;
     }
     if (jj_at(jb->g, k)->op == J_CONST_I32 && jj_at(jb->g, k)->aux < in->argc) {
@@ -780,6 +786,8 @@ static void args_inline(JB *jb, Inst *in, const JIns *s)
     uint32_t a[JJ_MAX_CALL_ARGS + 2], i, r;
 
     a[0] = a[1] = jb_num(jb, 0);
+    if (s->v[1] == JJ_OWN_ARGUMENTS)
+        a[0] = in->callee;
     for (i = 0; i < in->argc; i++)
         a[2 + i] = passed(jb, in, i);
     r = jb_call(jb, J_CALL_A, JH_ARGS_FROM, R_OBJ, JT_OBJ, 2 + (int)in->argc, a);
@@ -787,41 +795,19 @@ static void args_inline(JB *jb, Inst *in, const JIns *s)
         jf_store_reg(jb, in, (uint32_t)s->v[0], r);
 }
 
-/* The rest parameter or the `arguments` of the function compiled: what the call passed is still where js_jit_call noted it, so no check comes before
-   it. The one of the function itself comes after the last of them. */
+/* The rest parameter or the `arguments` of the function compiled. */
 static void rest_param(JB *jb, Inst *in, const JIns *s)
 {
-    JGraph *g = jb->g;
-    uint32_t i, r;
-    int after;
+    uint32_t a[2], r;
 
-    for (i = 0; i < g->n.n; i++)
-        if (jj_ops[jj_at(g, i)->op].flags & OF_CHECK) {
-            jb_fail(jb, "needs the interpreter's frame");
-            return;
-        }
-    r = jb_num(jb, s->op == ROP_rest ? (uint32_t)s->v[1] : UINT32_MAX);
-    r = jb_call(jb, J_CALL_A, JH_REST_PARAM, R_OBJ, JT_OBJ, 1, &r);
-    for (i = in->fn->scan->idx[s->pc] + 1u; i < in->fn->scan->nins; i++) {
-        int op = in->fn->scan->ins[i].op;
-
-        if (op == ROP_rest || op == ROP_special_object)
-            break;
-    }
-    after = i == in->fn->scan->nins;
-    jf_store_reg(jb, in, (uint32_t)s->v[0], r);
-    if (g->failed)
-        return;
-    i = jb_raw(jb, J_POLL, R_NONE, 0, JN_NONE, JN_NONE, JN_NONE, 1);
-    jj_at(g, i)->snap = jb_snap_at(jb, s->next);
-    g->reason[i] = JX_POLL;
-    if (after) {
-        jb->pc = s->next;
-        jb_self_check(jb, in);
-    }
+    a[0] = jb_num(jb, s->op == ROP_rest ? (uint32_t)s->v[1] : UINT32_MAX);
+    a[1] = s->op != ROP_rest && s->v[1] == JJ_OWN_ARGUMENTS ? in->callee : jb_num(jb, 0);
+    r = jb_call(jb, J_CALL_A, JH_REST_PARAM, R_OBJ, JT_OBJ, 2, a);
+    if (!jb->g->failed)
+        jf_store_reg(jb, in, (uint32_t)s->v[0], r);
 }
 
-/* f.apply(this, arguments) in an inlined call, whose arguments have names here: the call of f with them. */
+/* f.apply(this, arguments): the call of f with them. In an inlined call they have names here. */
 static void apply_inline(JB *jb, Inst *in, const JIns *s)
 {
     JGraph *g = jb->g;
@@ -836,6 +822,14 @@ static void apply_inline(JB *jb, Inst *in, const JIns *s)
         if (jb->dead)
             return;
         jb_check(jb, J_CHECK_IS, R_NONE, 0, ap, JN_NONE, k, JX_SHAPE);
+    }
+    if (in->xargs == NULL) {
+        a[0] = jb_res(jb, in->env[w]);
+        a[1] = jb_res(jb, in->env[w + 2]);
+        r = jb_call(jb, J_CALL_H, JH_CALL_PASSED, R_TAG, JT_ANY, 2, a);
+        if (!g->failed)
+            jf_store_reg(jb, in, (uint32_t)s->v[1], r);
+        return;
     }
     for (i = 0; i < in->argc; i++)
         a[i] = passed(jb, in, i);
@@ -923,12 +917,16 @@ void jf_translate(JB *jb, Inst *in, const JIns *s)
             jf_store_reg(jb, in, (uint32_t)v[0], r);
         return;
     case ROP_special_object:
-        if (v[1] == JJ_ARGUMENTS && in->xargs == NULL && in->parent == NULL && in->bare && in->fn->scan->rest0) {
+        if ((v[1] == JJ_ARGUMENTS || v[1] == JJ_OWN_ARGUMENTS) && from_entry(in)) {
             rest_param(jb, in, s);
             return;
         }
-        if (v[1] == JJ_ARGUMENTS && in->xargs != NULL) {
+        if ((v[1] == JJ_ARGUMENTS || v[1] == JJ_OWN_ARGUMENTS) && in->xargs != NULL) {
             args_inline(jb, in, s);
+            return;
+        }
+        if (v[1] == JJ_ARG_COUNT && from_entry(in)) {
+            jf_store_reg(jb, in, (uint32_t)v[0], jb_node(jb, J_ACT_ARGC, R_I32, JT_INT, JN_NONE, JN_NONE, JN_NONE, 0));
             return;
         }
         if (v[1] == JJ_ARG_COUNT && (in->xargs != NULL || (!in->bare && jb->run != JN_NONE))) {
@@ -1019,13 +1017,16 @@ void jf_translate(JB *jb, Inst *in, const JIns *s)
             jf_store_reg(jb, in, (uint32_t)v[0], r);
         return;
     case ROP_get_arg_el:
-        if (jb->effect || (in->fn->fb[s->pc] & (JF_BOUNDS | JF_TYPE)) || (in->xargs == NULL && (in->bare || jb->run == JN_NONE)))
+        if (jb->effect || (in->fn->fb[s->pc] & (JF_BOUNDS | JF_TYPE)) || (in->xargs == NULL && !from_entry(in) && jb->run == JN_NONE))
             break;
         arg_element(jb, in, s);
         return;
     case ROP_rest: case ROP_apply_arguments:
-        if (in->xargs == NULL && in->parent == NULL && in->bare && in->fn->scan->rest0) {
-            rest_param(jb, in, s);
+        if (from_entry(in)) {
+            if (s->op == ROP_apply_arguments)
+                apply_inline(jb, in, s);
+            else
+                rest_param(jb, in, s);
             return;
         }
         if (in->xargs == NULL)

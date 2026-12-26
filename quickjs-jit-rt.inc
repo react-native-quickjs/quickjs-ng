@@ -204,6 +204,8 @@ typedef struct JSJitAct {
     uint8_t how;
     uint8_t gen;                    /* 1: a generator is resumed, and may park its frame itself; 2: it did, `val` is what it yields */
     JSValue val;
+    int argc;                       /* what the call passed, of a function that looks at that (jit_reads_args) */
+    JSValue *argv;
 } JSJitAct;
 enum { ACT_RETURN, ACT_CONT, ACT_THROW };
 
@@ -290,8 +292,6 @@ typedef struct JSJit {
     JSJitStep steps[JIT_STEPS];
     uint32_t step_gen;              /* never 0 */
     int hurry_left;
-    int passed;                     /* the arguments of the last call js_jit_call made: for a rest parameter, which is made first of all */
-    JSValue *passed_v;
     uint8_t hurry;                  /* the counter was cut to look at a loop soon: the poll is not one of the embedder's */
     const JSRegRun *watch_f;        /* the frame regvm_t_watch saw last, and where */
     const uint8_t *watch_ip;
@@ -1288,6 +1288,8 @@ static JSValue js_jit_call(JSContext *ctx, JSObject *fn, JSValue this_obj, JSVal
     JSValue pad[JJ_MAX_CALL_ARGS];
     JSJitAct a;
 
+    a.argc = argc;
+    a.argv = argv;
     if (unlikely(argc < b->arg_count)) {
         int i;
 
@@ -1298,8 +1300,6 @@ static JSValue js_jit_call(JSContext *ctx, JSObject *fn, JSValue this_obj, JSVal
         argv = pad;
     }
     regvm_light_seal(ctx->rt, ctx->rt->regvm_cur);
-    ctx->rt->jit->passed = argc;
-    ctx->rt->jit->passed_v = argv;
     return jit_enter(b->realm, b->jit_opt, fn, this_obj, argv, NULL, &a, js);
 }
 
@@ -1523,6 +1523,7 @@ typedef struct JitState {
     const JSJitRegs *regs;
     uint32_t lv[JIT_LEVELS];
     int n;
+    int argc;                       /* what the outermost level was passed, when its arguments are not in `args` */
     uint8_t held;                   /* collections are held off for it */
     uint8_t thrown;                 /* an exception is on its way out of the innermost level */
     uint32_t vid[JIT_VOBJS], nv;
@@ -1817,6 +1818,7 @@ static void jit_unhold(JSRuntime *rt, JitState *x)
 }
 
 static JSValue jit_run_record(JSContext *ctx, JitState *x, int n, JSValue *args, JSValue *arg0);
+static int jit_reads_args(const JSFunctionBytecode *b);
 
 /*
  * Finish the functions of levels lv[0 .. n-1] in the interpreter; the result of the outermost, lv[n-1], is owned. `args` has room for the
@@ -1857,7 +1859,7 @@ static JSValue jit_run_levels(JSContext *ctx, JitState *x, int n, JSValue *args,
         JSFunctionBytecode *b = x->co->fns[s->fn];
         JSObject *fn = JS_VALUE_GET_OBJ(ST_VAL(x, s->callee));
         JSValue thisv = ST_VAL(x, s->thisv), *av;
-        uint32_t na = s->argc > b->arg_count ? s->argc : b->arg_count, i;
+        uint32_t argc = k == n - 1 && arg0 != NULL ? (uint32_t)x->argc : s->argc, na = argc > b->arg_count ? argc : b->arg_count, i;
         JSRegRun *nf = regvm_light_alloc(rt, f ? f : &J->none, b, 0, 3 * sizeof(JSValue));
 
         if (nf == NULL)
@@ -1870,16 +1872,16 @@ static JSValue jit_run_levels(JSContext *ctx, JitState *x, int n, JSValue *args,
             *args++ = thisv;
             av = args;
             for (i = 0; i < na; i++)
-                av[i] = k == n - 1 && arg0 != NULL && i < b->arg_count ? arg0[i] : JS_UNDEFINED;
+                av[i] = k == n - 1 && arg0 != NULL ? arg0[i] : JS_UNDEFINED;
             args += na;
         }
         if (f == NULL) {
-            regvm_light_fill(b->realm, nf, fn, b, up, 0, NULL, av, (int)s->argc, thisv, &regs);
+            regvm_light_fill(b->realm, nf, fn, b, up, 0, NULL, av, (int)argc, thisv, &regs);
             nf->flags |= REGVM_FLAG_C_ENTRY;
             nf->anchor = (uintptr_t)x->fp - 1;          /* further in than the frame it replaces */
             root = nf;
         } else {
-            regvm_light_fill(b->realm, nf, fn, b, f, jit_dst(f->b, s->dst), jit_code_at(f->b, x->co->snaps[x->lv[k + 1]].pc), av, (int)s->argc, thisv, &regs);
+            regvm_light_fill(b->realm, nf, fn, b, f, jit_dst(f->b, s->dst), jit_code_at(f->b, x->co->snaps[x->lv[k + 1]].pc), av, (int)argc, thisv, &regs);
         }
         if (s->flags & JSF_CTOR) {
             nf->flags = (nf->flags & ~REGVM_FLAG_TRIVIAL_RET) | REGVM_FLAG_LIGHT_CTOR;
@@ -1940,7 +1942,7 @@ static JSValue jit_run_record(JSContext *ctx, JitState *x, int n, JSValue *args,
     JSRegRun *rec;
     JSStackFrame *sf;
     uint32_t pc = s->pc;
-    int na = b->arg_count, slots, thrown = n == 1 && x->thrown;
+    int na = max_int(x->argc, b->arg_count), slots, thrown = n == 1 && x->thrown;
 
     if (arg0 == NULL) {
         const uint32_t *w = &x->co->words[s->first];
@@ -1965,7 +1967,7 @@ static JSValue jit_run_record(JSContext *ctx, JitState *x, int n, JSValue *args,
     regvm_record_fill(rt, &lay, JIT_OBJVAL(fn), fn, b, NULL, 0, NULL, thisv, av, na, slots);
     rec = lay.rec;
     sf = lay.sf;
-    rec->argc = (uint16_t)(arg0 != NULL ? na : s->argc);
+    rec->argc = (uint16_t)(arg0 != NULL ? x->argc : s->argc);
     rec->caller_ctx = ctx;
     rec->ctx = b->realm;
     rec->flags = (rec->flags & ~REGVM_FLAG_TRIVIAL_RET) | REGVM_FLAG_AOT_REC;
@@ -2049,9 +2051,14 @@ static JSValue jit_state_run(JSContext *ctx, JitState *x, uint32_t nargs, JSJitE
     JSJitCode *co = x->co;
     void **fp = x->fp;
     JSJitVals vals;
-    JSValue ret, *args;
-    uint32_t i;
+    JSValue ret, *args, *arg0 = JIT_ARGS(fp);
+    uint32_t i, nd = co->b->arg_count, extra = 0;
 
+    x->argc = (int)nd;
+    if (!co->framed && jit_reads_args(co->b)) {
+        x->argc = rt->jit_act->argc;
+        nargs += extra = 2 * (uint32_t)max_int(x->argc, (int)nd);      /* the whole list, and a copy that a frame may own */
+    }
     co->pins++;                             /* this function returns into it, whatever happens to it meanwhile */
     rt->aot_gc_hold++;
     x->held = 1;
@@ -2068,6 +2075,12 @@ static JSValue jit_state_run(JSContext *ctx, JitState *x, uint32_t nargs, JSJitE
     args = alloca((nargs + 1) * sizeof(JSValue));
     for (i = 0; i < nargs; i++)
         args[i] = JS_UNDEFINED;
+    if (extra != 0) {
+        /* the interpreter finds the declared ones and the others side by side */
+        arg0 = args + nargs - extra / 2;
+        for (i = 0; i < extra / 2; i++)
+            arg0[i] = i < nd ? JIT_ARGS(fp)[i] : rt->jit_act->argv[i];
+    }
     vals.prev = J->vals;
     vals.v = args;
     vals.n = nargs;
@@ -2106,7 +2119,7 @@ static JSValue jit_state_run(JSContext *ctx, JitState *x, uint32_t nargs, JSJitE
         }
         ret = JS_UNDEFINED;
     } else {
-        ret = jit_run_levels(ctx, x, x->n, args, JIT_ARGS(fp));
+        ret = jit_run_levels(ctx, x, x->n, args, arg0);
         REG_ADOPT(rt, ret);
     }
     jit_unhold(rt, x);
@@ -2289,7 +2302,7 @@ static void jit_ask(JSRuntime *rt, JSJitFn *jf)
     const JSFunctionBytecode *b = jf->b;
 
     jf->sup = (uint8_t)jj_supported(&rt->jit->lay, b->regvm_code, (uint32_t)b->regvm_len);
-    jf->bare = jf->sup == 2 && !b->is_derived_class_constructor && jit_framable(b) && jj_bare(&rt->jit->lay, b->regvm_code, (uint32_t)b->regvm_len);
+    jf->bare = jf->sup == 2 && !b->is_derived_class_constructor && jit_framable(b) && jj_bare(&rt->jit->lay, b->regvm_code, (uint32_t)b->regvm_len, b->arg_count);
 }
 
 /* Only `new` may enter a class constructor. The check for that comes behind the loads of the arguments and of `this`. */
@@ -2985,7 +2998,7 @@ static void jit_note_exit(JSContext *ctx, JitState *x, JSJitExit *e)
         if (e->reason != JX_HOIST && e->reason != JX_HOIST2 && e->reason != JX_LOOP && e->reason != JX_LOOP2 && co->fns[s->fn] == b && s->pc == pc && x->n > 0) {
             /* the values that broke it are here: record them the way the profiler does, on a frame made up for it */
             JSRegRun t;
-            uint32_t nr = regvm_frame_regs(b), na = s->argc > b->arg_count ? s->argc : b->arg_count, i;
+            uint32_t nr = regvm_frame_regs(b), argc = x->n == 1 && !co->framed ? (uint32_t)x->argc : s->argc, na = argc > b->arg_count ? argc : b->arg_count, i;
             JSValue *r = alloca((nr + b->var_count + na + 1) * sizeof(JSValue));
             JIns ins;
 
@@ -2999,7 +3012,7 @@ static void jit_note_exit(JSContext *ctx, JitState *x, JSJitExit *e)
             t.this_obj = ST_VAL(x, s->thisv);
             if (JS_VALUE_GET_TAG(ST_VAL(x, s->callee)) == JS_TAG_OBJECT)
                 t.func = JS_VALUE_GET_OBJ(ST_VAL(x, s->callee));
-            t.argc = s->argc;
+            t.argc = argc;
             if (x->n == 1 && co->framed) {
                 /* captured variables are only in the real one */
                 for (i = 0; i < b->var_count; i++)
@@ -3008,6 +3021,9 @@ static void jit_note_exit(JSContext *ctx, JitState *x, JSJitExit *e)
             if (x->n == 1)
                 for (i = 0; i < b->arg_count; i++)
                     t.arg_buf[i] = JIT_ARGS(x->fp)[i];
+            if (x->n == 1 && !co->framed)
+                for (i = b->arg_count; i < argc; i++)
+                    t.arg_buf[i] = rt->jit_act->argv[i];
             for (i = 0; i < s->n; i++) {
                 const uint32_t *q = &co->words[s->first + 2 * i];
                 JSValue v = ST_VAL(x, q[1]);
