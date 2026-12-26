@@ -1760,6 +1760,10 @@ typedef struct JSSABTab {
 /* Write register bytecode in its packed form, about a third of the plain one's size. Has an effect only for a register-VM build, together with
    JS_WRITE_OBJ_BYTECODE and JS_WRITE_OBJ_STRIP_SOURCE and without references and SharedArrayBuffers. JS_ReadObject reads both forms. */
 #define JS_WRITE_OBJ_PACK          (1 << 6)
+/* Register VM: a function that was not called yet is written as a place in the source text, which the file has once, and is compiled at its first
+   call by whoever reads the file. Takes JS_WRITE_OBJ_BYTECODE, the source and the debug information, no references, SharedArrayBuffers or
+   JS_WRITE_OBJ_PACK; it is ignored otherwise. For code compiled with JS_EVAL_FLAG_COMPILE_ONLY and without JS_EVAL_FLAG_FOR_WRITE. */
+#define JS_WRITE_OBJ_WAITING       (1 << 7)
 JS_EXTERN uint8_t *JS_WriteObject(JSContext *ctx, size_t *psize, JSValueConst obj, int flags);
 JS_EXTERN uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
                                    int flags, JSSABTab *psab_tab);

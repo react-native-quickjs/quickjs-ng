@@ -2655,6 +2655,9 @@ typedef struct JSLazySource {
     uint32_t idx_to_atom_count;
     uint32_t first_atom;
 #if QJS_REGVM
+    bool has_text;
+    uint32_t text_off, text_len; /* of the source text in the payload */
+    struct JSSourceText *text;   /* it, while a function that was read points into it: not counted */
     struct BCPack *pack; /* the code tables of a packed file, or NULL */
 #endif
 } JSLazySource;
@@ -99253,6 +99256,8 @@ typedef enum BCTagEnum {
     BC_TAG_REGVM_FUNCTION_BYTECODE,
     /* the outermost of functions in packed form (quickjs-regvm-pack.inc) */
     BC_TAG_REGVM_PACKED,
+    /* before the object: the text that functions of the file point into, some of which wait for their first call (JS_WRITE_OBJ_WAITING) */
+    BC_TAG_REGVM_TEXT,
 } BCTagEnum;
 
 /* in the place of the number of atoms: the file is in packed form (quickjs-regvm-pack.inc) */
@@ -99260,6 +99265,10 @@ typedef enum BCTagEnum {
 
 typedef struct BCWriterState {
     JSContext *ctx;
+#if QJS_REGVM
+    bool waiting;           /* there is a BC_TAG_REGVM_TEXT */
+    JSSourceText *text;     /* what it has, counted; or NULL */
+#endif
     DynBuf dbuf;
     bool allow_bytecode;
     bool allow_sab;
@@ -99336,6 +99345,8 @@ static const char * const bc_tag_str[] = {
     "Set",
     "Symbol",
     "regvm-function",
+    "regvm-packed",
+    "regvm-text",
 };
 
 static const char *bc_tag_name(uint8_t tag)
@@ -100221,8 +100232,101 @@ static int regvm_wire_encode(BCWriterState *s, const JSFunctionBytecode *b)
 }
 #endif
 
+#if QJS_REGVM
+/* Whether the function is written as it is, its body only as a place in the text: it was not called yet. */
+static bool js_written_waiting(const BCWriterState *s, const JSFunctionBytecode *b)
+{
+    return s->waiting && b->is_lazy && b->is_late && !js_has_baseline(b) && b->late_names && b->late->skimmed && b->cpool_count == 0;
+}
+
+static void bc_put_skim_pos(BCWriterState *s, const JSLateBody *l)
+{
+    JSSkimPos at;
+    uint32_t flags = 0;
+    int idx = 0;
+
+    memcpy(&at, l->data, sizeof(at));
+    bc_put_leb128(s, at.base);
+    bc_put_leb128(s, at.offset);
+    bc_put_sleb128(s, at.line);
+    bc_put_sleb128(s, at.col);
+    bc_put_sleb128(s, at.last_line);
+    bc_put_sleb128(s, at.last_col);
+    bc_put_sleb128(s, at.eol);
+    bc_put_sleb128(s, at.mark);
+    bc_put_sleb128(s, at.line_start);
+    bc_put_sleb128(s, at.end_line);
+    bc_put_sleb128(s, at.end_col);
+    bc_put_u8(s, at.func_type);
+    bc_set_flags(&flags, &idx, at.has_own_name, 1);
+    bc_set_flags(&flags, &idx, at.is_module, 1);
+    bc_set_flags(&flags, &idx, at.scan_all, 1);
+    bc_set_flags(&flags, &idx, at.compile_only, 1);
+    bc_set_flags(&flags, &idx, at.regvm_fast, 1);
+    bc_set_flags(&flags, &idx, at.params, 1);
+    bc_put_u8(s, flags);
+    /* what is known about the functions inside, so that they are not skimmed again */
+    bc_put_leb128(s, at.inner ? at.inner->count : 0);
+    if (at.inner) {
+        const JSAtom *names = js_skim_inner_names(at.inner);
+        uint32_t i, last = 0;
+
+        bc_put_leb128(s, at.inner->name_count);
+        for (i = 0; i < at.inner->count; i++) {
+            const JSSkimRec *r = &at.inner->rec[i];
+
+            bc_put_leb128(s, r->start - last);
+            last = r->start;
+            bc_put_leb128(s, r->end ? r->end - r->start + 1 : 0);
+            if (!r->end)
+                continue;
+            bc_put_leb128(s, r->next - i);
+            bc_put_leb128(s, r->name_first);
+            bc_put_leb128(s, r->name - r->name_first);
+            bc_put_leb128(s, r->name_end - r->name);
+            bc_put_sleb128(s, r->line);
+            bc_put_sleb128(s, r->col);
+            bc_put_sleb128(s, r->last_line);
+            bc_put_sleb128(s, r->last_col);
+            bc_put_sleb128(s, r->eol);
+            bc_put_sleb128(s, r->mark);
+            bc_put_sleb128(s, r->line_start);
+            bc_put_u8(s, r->got_lf | r->home << 1);
+        }
+        for (i = 0; i < at.inner->name_count; i++)
+            bc_put_atom(s, names[i]);
+    }
+}
+
+/* The text that the functions of the program share, or NULL. */
+static JSSourceText *js_shared_source_text(JSValueConst obj)
+{
+    const JSFunctionBytecode *b;
+    int i;
+
+    if (JS_VALUE_GET_TAG(obj) == JS_TAG_MODULE)
+        obj = ((JSModuleDef *)JS_VALUE_GET_PTR(obj))->func_obj;
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_FUNCTION_BYTECODE)
+        return NULL;
+    b = JS_VALUE_GET_PTR(obj);
+    if (b->source_text)
+        return b->source_text;
+    for (i = 0; i < b->cpool_count && b->cpool; i++) {
+        if (JS_VALUE_GET_TAG(b->cpool[i]) == JS_TAG_FUNCTION_BYTECODE) {
+            const JSFunctionBytecode *c = JS_VALUE_GET_PTR(b->cpool[i]);
+            if (c->source_text)
+                return c->source_text;
+        }
+    }
+    return NULL;
+}
+#endif
+
 static int js_write_function(BCWriterState *s, const JSFunctionBytecode *b)
 {
+#if QJS_REGVM
+    const bool waits = b->is_lazy; /* js_written_waiting */
+#endif
     uint32_t flags;
     size_t lazy_len_pos, lazy_body_pos;
     int idx, i;
@@ -100290,8 +100394,8 @@ static int js_write_function(BCWriterState *s, const JSFunctionBytecode *b)
     /* The register program. A refused function is written as "not compiled",
        which the flag keeps distinct from an empty program. */
     /* Bit 0 is the flag; the other bits carry the compiler's variable area plus one (0: not recorded, the reader derives it). */
-    bc_put_u8(s, !b->regvm_compiled ? 0 : b->var_count <= 126 ? (uint8_t)(1 | ((b->regvm_var_count + 1) << 1)) : 1);
-    if (b->regvm_compiled) {
+    bc_put_u8(s, waits ? 2 : !b->regvm_compiled ? 0 : b->var_count <= 126 ? (uint8_t)(1 | ((b->regvm_var_count + 1) << 1)) : 1);
+    if (b->regvm_compiled && !waits) {
         bc_put_leb128(s, b->regvm_reg_count);
         bc_put_leb128(s, b->regvm_ctl_count);
         bc_put_leb128(s, b->regvm_pic_count);
@@ -100351,6 +100455,12 @@ static int js_write_function(BCWriterState *s, const JSFunctionBytecode *b)
         }
     }
 
+#if QJS_REGVM
+    if (waits) {
+        bc_put_skim_pos(s, b->late);
+        goto debug;
+    }
+#endif
     // write constant pool before code so code can be disassembled
     // on the fly at read time
     for(i = 0; i < b->cpool_count; i++) {
@@ -100387,6 +100497,9 @@ static int js_write_function(BCWriterState *s, const JSFunctionBytecode *b)
             bc_put_atom(s, js_objlit_template_atom(tpl, k));
     }
 
+#if QJS_REGVM
+ debug:
+#endif
     if (s->allow_debug) {
         bc_put_atom(s, b->filename);
         bc_put_leb128(s, b->line_num);
@@ -100395,12 +100508,24 @@ static int js_write_function(BCWriterState *s, const JSFunctionBytecode *b)
         dbuf_put(&s->dbuf, b->pc2line_buf, b->pc2line_len);
         if (s->allow_source && b->source) {
             bc_put_leb128(s, b->source_len);
+#if QJS_REGVM
+            if (s->waiting) { /* where it is in the text, plus one; 0: it follows */
+                const bool shared = s->text && b->source_text == s->text;
+
+                bc_put_leb128(s, shared ? (uint32_t)(b->source - s->text->buf) + 1 : 0);
+                if (shared)
+                    goto done;
+            }
+#endif
             dbuf_put(&s->dbuf, b->source, b->source_len);
         } else {
             bc_put_leb128(s, 0);
         }
     }
 
+#if QJS_REGVM
+ done:
+#endif
     /* dbuf_put can fail silently (error flag); check before patching so we do
        not write into a buffer that never grew. */
     if (s->dbuf.error) {
@@ -100434,6 +100559,10 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
 #if QJS_REGVM
     if (s->pack)
         return pk_write_root(s, b);
+#endif
+#if QJS_REGVM
+    if (js_written_waiting(s, b))
+        return js_write_function(s, b);
 #endif
     w = js_begin_write_function(ctx, b, &copy);
     ret = w ? js_write_function(s, w) : -1;
@@ -100883,9 +101012,28 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
         const bool outer = ctx->rt->writes_object;
         int ret;
 
+#if QJS_REGVM
+        if ((flags & JS_WRITE_OBJ_WAITING) && s->allow_bytecode && s->allow_source && s->allow_debug && !s->allow_reference && !s->allow_sab) {
+            const JSSourceText *t = s->text = js_shared_source_text(obj);
+
+            if (t && t->len >= UINT32_MAX)
+                s->text = NULL, t = NULL;
+            if (t)
+                s->text->ref_count++; /* a collection can take it from the functions */
+            s->waiting = true;
+            bc_put_u8(s, BC_TAG_REGVM_TEXT);
+            bc_put_leb128(s, t ? t->len : 0);
+            if (t)
+                dbuf_put(&s->dbuf, t->buf, t->len);
+            bc_put_u8(s, 0); /* the parser stops there */
+        }
+#endif
         ctx->rt->writes_object = true;
         ret = JS_WriteObjectRec(s, obj);
         ctx->rt->writes_object = outer;
+#if QJS_REGVM
+        js_free_source_text(ctx->rt, s->text);
+#endif
         if (ret)
             goto fail;
     }
@@ -100960,6 +101108,10 @@ uint8_t *JS_WriteObject(JSContext *ctx, size_t *psize, JSValueConst obj,
 typedef struct BCReaderState BCReaderState;
 struct BCReaderState {
     JSContext *ctx;
+#if QJS_REGVM
+    bool has_text;          /* the file has a BC_TAG_REGVM_TEXT */
+    JSSourceText *text;     /* a copy of it, counted, if nothing is read lazily: else see bc_source_text */
+#endif
     const uint8_t *buf_start, *ptr, *buf_end;
     uint32_t first_atom;
     uint32_t idx_to_atom_count;
@@ -102447,6 +102599,165 @@ static int regvm_validate_code(JSContext *ctx, const JSFunctionBytecode *b)
 #endif /* QJS_AOT */
 #endif /* QJS_REGVM */
 
+#if QJS_REGVM
+/* The functions that point into the text of a file that is read lazily are gone. */
+static void js_lazy_text_free(JSRuntime *rt, void *opaque, const uint8_t *buf)
+{
+    JSLazySource *src = opaque;
+
+    src->text = NULL;
+    js_lazy_source_free(rt, src, true);
+}
+
+/* A reference to the text of the file. */
+static JSSourceText *bc_source_text(BCReaderState *s)
+{
+    JSLazySource *src = s->lazy_src;
+    JSSourceText *t = src ? src->text : s->text;
+
+    if (t) {
+        t->ref_count++;
+        return t;
+    }
+    if (!src)
+        return NULL;
+    t = js_mallocz(s->ctx, sizeof(*t));
+    if (!t)
+        return NULL;
+    t->ref_count = 1;
+    t->len = src->text_len;
+    t->buf = (const char *)src->buf + src->text_off;
+    t->free_buf = js_lazy_text_free;
+    t->free_buf_opaque = js_lazy_source_dup(src);
+    src->text = t;
+    return t;
+}
+
+/* The text at the start of a file with waiting functions. */
+static __exception int bc_read_text(BCReaderState *s)
+{
+    JSSourceText *t;
+    uint32_t len;
+
+    s->ptr++;
+    if (bc_get_leb128(s, &len))
+        return -1;
+    if ((size_t)len >= (size_t)(s->buf_end - s->ptr) || s->ptr[len] != 0) {
+        JS_ThrowSyntaxError(s->ctx, "invalid source text");
+        return -1;
+    }
+    s->has_text = true;
+    if (s->lazy_src) {
+        s->lazy_src->has_text = true;
+        s->lazy_src->text_off = s->ptr - s->buf_start;
+        s->lazy_src->text_len = len;
+    } else {
+        t = js_malloc(s->ctx, sizeof(*t) + len + 1);
+        if (!t)
+            return -1;
+        memset(t, 0, sizeof(*t));
+        t->ref_count = 1;
+        t->len = len;
+        t->buf = memcpy(t + 1, s->ptr, len + 1);
+        s->text = t;
+    }
+    s->ptr += len + 1;
+    return 0;
+}
+
+static __exception int bc_get_skim_inner(BCReaderState *s, JSSkimInner **pin)
+{
+    JSSkimInner *in;
+    JSAtom *names;
+    uint32_t count, name_count, i, last = 0, n;
+    uint8_t v8;
+
+    if (bc_get_leb128(s, &count))
+        return -1;
+    if (count == 0)
+        return 0;
+    if (bc_get_leb128(s, &name_count))
+        return -1;
+    /* each takes at least a byte */
+    if (count > (size_t)(s->buf_end - s->ptr) || name_count > (size_t)(s->buf_end - s->ptr))
+        goto invalid;
+    in = js_mallocz(s->ctx, sizeof(*in) + count * sizeof(in->rec[0]) + name_count * sizeof(JSAtom));
+    if (!in)
+        return -1;
+    *pin = in; /* JS_ATOM_NULL for the names that are not read yet */
+    in->count = count;
+    in->name_count = name_count;
+    for (i = 0; i < count; i++) {
+        JSSkimRec *r = &in->rec[i];
+
+        if (bc_get_leb128(s, &n))
+            return -1;
+        r->start = last += n;
+        if (bc_get_leb128(s, &n))
+            return -1;
+        if (n == 0)
+            continue;
+        r->end = r->start + n - 1;
+        if (bc_get_leb128(s, &r->next) || bc_get_leb128(s, &r->name_first) || bc_get_leb128(s, &r->name) || bc_get_leb128(s, &r->name_end) ||
+            bc_get_sleb128(s, &r->line) || bc_get_sleb128(s, &r->col) || bc_get_sleb128(s, &r->last_line) || bc_get_sleb128(s, &r->last_col) ||
+            bc_get_sleb128(s, &r->eol) || bc_get_sleb128(s, &r->mark) || bc_get_sleb128(s, &r->line_start) || bc_get_u8(s, &v8))
+            return -1;
+        r->next += i;
+        r->name += r->name_first;
+        r->name_end += r->name;
+        r->got_lf = v8 & 1;
+        r->home = v8 >> 1 & 1;
+        if (r->next <= i || r->next > count || r->name_first > r->name || r->name > r->name_end || r->name_end > name_count || r->end < r->start)
+            goto invalid;
+    }
+    names = js_skim_inner_names(in);
+    for (i = 0; i < name_count; i++) {
+        if (bc_get_atom(s, &names[i]))
+            return -1;
+    }
+    return 0;
+ invalid:
+    JS_ThrowSyntaxError(s->ctx, "invalid waiting function");
+    return -1;
+}
+
+/* What a function that waits for its first call has in the place of a program. */
+static __exception int bc_get_skim_pos(BCReaderState *s, JSFunctionBytecode *b)
+{
+    JSSkimPos at;
+    JSLateBody *l;
+    uint8_t flags;
+    int idx = 0;
+
+    memset(&at, 0, sizeof(at));
+    if (bc_get_leb128(s, &at.base) || bc_get_leb128(s, &at.offset) || bc_get_sleb128(s, &at.line) || bc_get_sleb128(s, &at.col) ||
+        bc_get_sleb128(s, &at.last_line) || bc_get_sleb128(s, &at.last_col) || bc_get_sleb128(s, &at.eol) || bc_get_sleb128(s, &at.mark) ||
+        bc_get_sleb128(s, &at.line_start) || bc_get_sleb128(s, &at.end_line) || bc_get_sleb128(s, &at.end_col) ||
+        bc_get_u8(s, &at.func_type) || bc_get_u8(s, &flags))
+        return -1;
+    at.has_own_name = bc_get_flags(flags, &idx, 1);
+    at.is_module = bc_get_flags(flags, &idx, 1);
+    at.scan_all = bc_get_flags(flags, &idx, 1);
+    at.compile_only = bc_get_flags(flags, &idx, 1);
+    at.regvm_fast = bc_get_flags(flags, &idx, 1);
+    at.params = bc_get_flags(flags, &idx, 1);
+    if (at.func_type > JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR) {
+        JS_ThrowSyntaxError(s->ctx, "invalid waiting function");
+        return -1;
+    }
+    if (bc_get_skim_inner(s, &at.inner) || !(l = js_mallocz(s->ctx, sizeof(*l) + sizeof(at)))) {
+        js_free_skim_inner(s->ctx->rt, at.inner);
+        return -1;
+    }
+    l->skimmed = 1;
+    memcpy(l->data, &at, sizeof(at));
+    b->is_lazy = 1;
+    b->is_late = 1;
+    b->late = l;
+    return 0;
+}
+#endif
+
 /* Parses the deferrable region of a function record: vardefs, constant pool,
    bytecode and debug info. Shared by the eager read and by materialization, so
    the two can never drift apart -- the whole scheme rests on them producing
@@ -102508,6 +102819,13 @@ static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b,
         bc_read_trace(s, "}\n");
     }
 
+#if QJS_REGVM
+    if (b->late_names) {
+        if (bc_get_skim_pos(s, b))
+            return -1;
+        goto debug;
+    }
+#endif
     if (b->cpool_count != 0) {
         bc_read_trace(s, "cpool {\n");
         for(i = 0; i < b->cpool_count; i++) {
@@ -102640,6 +102958,9 @@ objlit_done:
     if (!has_debug_info)
         return 0;
 
+#if QJS_REGVM
+ debug:
+#endif
     /* read optional debug information */
     bc_read_trace(s, "debug {\n");
     if (bc_get_atom(s, &b->filename))
@@ -102669,6 +102990,29 @@ objlit_done:
         return -1;
     if (b->source_len) {
         bc_read_trace(s, "source: %d bytes\n", b->source_len);
+#if QJS_REGVM
+        if (s->has_text) {
+            uint32_t at;
+            JSSourceText *t;
+
+            if (bc_get_leb128(s, &at))
+                return -1;
+            if (at != 0) {
+                t = bc_source_text(s);
+                if (!t)
+                    return -1;
+                if (b->source_len < 0 || at - 1 > t->len || (size_t)b->source_len > t->len - (at - 1)) {
+                    js_free_source_text(ctx->rt, t);
+                    JS_ThrowSyntaxError(ctx, "invalid source position");
+                    return -1;
+                }
+                b->source_text = t;
+                t->used += b->source_len;
+                b->source = (char *)t->buf + (at - 1);
+                goto have_source;
+            }
+        }
+#endif
         if (s->ptr_last)
             s->ptr_last += b->source_len;  // omit source code hex dump
         /* b->source is a UTF-8 encoded null terminated C string */
@@ -102678,6 +103022,18 @@ objlit_done:
         if (bc_get_buf(s, b->source, b->source_len))
             return -1;
     }
+#if QJS_REGVM
+ have_source:
+    if (b->late_names) {
+        JSSkimPos at;
+
+        memcpy(&at, b->late->data, sizeof(at));
+        if (at.base >= (uint32_t)b->source_len || at.offset >= (uint32_t)b->source_len - at.base) {
+            JS_ThrowSyntaxError(ctx, "invalid waiting function");
+            return -1;
+        }
+    }
+#endif
     bc_read_trace(s, "}\n");
     return 0;
 }
@@ -102720,6 +103076,12 @@ static bool bc_closure_type_ok(int type, bool module_body)
         return type == JS_CLOSURE_MODULE_DECL || type == JS_CLOSURE_MODULE_IMPORT;
     return type <= JS_CLOSURE_GLOBAL_REF;
 }
+
+#if QJS_REGVM
+#define JS_LATE_NAMES(b) ((b)->late_names)
+#else
+#define JS_LATE_NAMES(b) false
+#endif
 
 static JSValue JS_ReadFunctionTag(BCReaderState *s)
 {
@@ -102815,13 +103177,16 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
         if (bc_get_u8(s, &compiled))
             goto fail;
         bc.regvm_var_count = compiled >> 1;   /* the writer's variable area plus one, 0 if not recorded: regvm_wire_decode checks it */
-        if (!compiled) {
+        if (compiled == 2 && s->has_text && has_debug_info && bc.cpool_count == 0 && bc.byte_code_len == 0) {
+            bc.late_names = 1; /* it waits for its first call */
+            bc.regvm_var_count = 0;
+        } else if (!(compiled & 1)) {
             /* No stack interpreter can run a function without a register
                program, so reject the blob at load. */
             JS_ThrowSyntaxError(ctx, "bytecode without a register program");
             goto fail;
         }
-        if (compiled) {
+        if (compiled & 1) {
             int reg_count, ctl_count, pic_count, regvm_len;
             if (bc_get_leb128_int(s, &reg_count) ||
                 bc_get_leb128_int(s, &ctl_count) ||
@@ -102966,7 +103331,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
         goto fail;
     }
     lazy_body_ptr = s->ptr;
-    if (s->lazy_src && lazy_len > 0) {
+    if (s->lazy_src && lazy_len > 0 && !JS_LATE_NAMES(b)) {
         b->is_lazy = true;
         b->lazy_has_debug = has_debug_info;
         b->lazy_src = js_lazy_source_dup(s->lazy_src);
@@ -102982,6 +103347,10 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
                                    layout.byte_code_offset, has_debug_info))
         goto fail;
     b->realm = JS_DupContext(ctx);
+    if (JS_LATE_NAMES(b)) {
+        js_fnbc_gc_update(ctx->rt, b);
+        return obj;
+    }
 #if QJS_REGVM_RECORD
     /* `regvm_all_threaded` is never serialized. regvm_wire_decode computes it;
        only the AOT layout needs the extra walk here. */
@@ -103890,7 +104259,13 @@ static void js_unread_function_body(JSRuntime *rt, JSFunctionBytecode *b, const 
     b->pc2line_buf = NULL;
     b->pc2line_len = head->pc2line_len;
     if (b->source != head->source) {
-        js_free_rt(rt, b->source);
+        if (b->source_text) {
+            b->source_text->used -= b->source_len;
+            js_free_source_text(rt, b->source_text);
+            b->source_text = NULL;
+        } else {
+            js_free_rt(rt, b->source);
+        }
         b->source = head->source;
     }
     b->source_len = head->source_len;
@@ -103985,6 +104360,7 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
     s->lazy_src = src;
 #if QJS_REGVM
     s->pack = src->pack;
+    s->has_text = src->has_text;
     s->file_start = s->buf_start;
     s->file_end = s->buf_end;
 #endif
@@ -104179,9 +104555,14 @@ static JSValue js_read_object(JSContext *ctx, const uint8_t *buf, size_t buf_len
     if (s->pack && s->ptr < s->buf_end &&
         pk_check(s, s->ptr, *s->ptr == BC_TAG_REGVM_PACKED || *s->ptr == BC_TAG_MODULE ? s->ptr + 1 : s->buf_end))
         obj = JS_EXCEPTION;
+    else if (s->allow_bytecode && !s->pack && s->ptr < s->buf_end && *s->ptr == BC_TAG_REGVM_TEXT && bc_read_text(s))
+        obj = JS_EXCEPTION;
     else
 #endif
     obj = JS_ReadObjectRec(s);
+#if QJS_REGVM
+    js_free_source_text(ctx->rt, s->text);
+#endif
 
     if (s->lazy_src) {
         /* Detach before teardown: these now belong to the source. */

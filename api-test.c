@@ -4030,6 +4030,116 @@ static void native_fields(void)
     JS_FreeRuntime(rt);
 }
 
+/* JS_WRITE_OBJ_WAITING: the functions that were not called are places in the source text of the file, and their first call gives the results, the text and
+   the errors that it gives where the source was compiled. */
+static void waiting_functions_from_bytecode(void)
+{
+    static const char src[] =
+        "'use strict'; globalThis.log = []; const k = 3; let v = 2;\n"
+        "class A { #p = 5; static #n = 0; constructor(a, { b } = { b: a }, ...r) { A.#n++; this.s = a + b + r.length; }\n"
+        "  get #q() { return this.#p; } set #q(x) { this.#p = x; } m() { return (() => { this.#q += k; return this.#q; })(); }\n"
+        "  static n(o) { return #p in o ? A.#n : -1; } dyn() { return eval('this.#p + v'); } }\n"
+        "class B extends A { constructor(...a) { const f = () => super(...a); f(); } m() { return (() => super.m() + 1)(); } }\n"
+        "function* gen(n = k) { while (n--) yield () => n + v; }\n"
+        "function outer(x) { let { y = x, ...z } = { w: 1 }; [x, y] = [y, x + 1]; return function inner() { return [x, y, z.w, v++].join(); }; }\n"
+        "function fails() {\n  return null.x; }\n"
+        "const at = (f) => { try { f(); } catch (e) { return e.message + e.stack.split('\\n')[0].trim(); } };\n"
+        "log.push(new B(1).m(), new A(1, { b: 2 }, 0).s, A.n(new A(1)), A.n({}), new A(4).dyn(), [...gen()].map((f) => f()).join('-'),"
+        " outer(7)(), v, at(fails), String(fails), String(A).length, outer.length, A.length, gen.name); log.join('|')";
+    const int reads[] = { 0, JS_READ_OBJ_LAZY, JS_READ_OBJ_LAZY | JS_READ_OBJ_BORROW };
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue v = JS_Eval(ctx, src, strlen(src), "a", JS_EVAL_TYPE_GLOBAL), ret;
+    const char *str = JS_ToCString(ctx, v);
+    char want[1024];
+    size_t len, len2;
+    uint8_t *buf, *buf2, *copy;
+    unsigned i, complete = 0, failed = 0;
+
+    assert(!JS_IsException(v) && str && strlen(str) < sizeof(want));
+    strcpy(want, str);
+    JS_FreeCString(ctx, str);
+    JS_FreeValue(ctx, v);
+    JS_FreeContext(ctx);
+    ctx = JS_NewContext(rt);
+    v = JS_Eval(ctx, src, strlen(src), "a", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(!JS_IsException(v));
+    buf = JS_WriteObject(ctx, &len, v, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_WAITING);
+    assert(buf);
+    buf2 = JS_WriteObject(ctx, &len2, v, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_WAITING); /* the first write changed nothing */
+    assert(buf2 && len == len2 && !memcmp(buf, buf2, len));
+    js_free(ctx, buf2);
+    copy = malloc(len);
+    memcpy(copy, buf, len);
+    js_free(ctx, buf);
+    JS_FreeValue(ctx, v);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+
+    for (i = 0; i < 2 * (sizeof(reads) / sizeof(reads[0])); i++) {
+        rt = JS_NewRuntime();
+        ctx = JS_NewContext(rt);
+        v = JS_ReadObject(ctx, copy, len, JS_READ_OBJ_BYTECODE | reads[i / 2]);
+        assert(!JS_IsException(v));
+        if (i & 1) { /* what was read can be written again before it is run */
+            buf = JS_WriteObject(ctx, &len2, v, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_WAITING);
+            assert(buf);
+            JS_FreeValue(ctx, v);
+            v = JS_ReadObject(ctx, buf, len2, JS_READ_OBJ_BYTECODE);
+            js_free(ctx, buf);
+        }
+        ret = JS_EvalFunction(ctx, v);
+        str = JS_ToCString(ctx, ret);
+        assert(str && !strcmp(str, want));
+        JS_FreeCString(ctx, str);
+        JS_FreeValue(ctx, ret);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+    /* a damaged file */
+    rt = JS_NewRuntime();
+    ctx = JS_NewContext(rt);
+    for (i = 0; i < 2 * len; i += 1 + len / 97) {
+        const uint8_t old = copy[i % len];
+
+        if (i < len)
+            copy[i] ^= 0x41;
+        v = JS_ReadObject(ctx, copy, i < len ? len : i - len, JS_READ_OBJ_BYTECODE | (i & 1 ? JS_READ_OBJ_LAZY : 0));
+        assert(JS_IsException(v));
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        copy[i % len] = old;
+    }
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    /* no memory while it is read, or while a function is compiled */
+    for (size_t headroom = 0; headroom < 960 * 1024 && complete < 2; headroom += 499 + headroom / 128) {
+        JSMemoryUsage stats;
+
+        rt = JS_NewRuntime();
+        ctx = JS_NewContext(rt);
+        JS_ComputeMemoryUsage(rt, &stats);
+        JS_SetMemoryLimit(rt, (size_t)stats.malloc_size + headroom);
+        v = JS_ReadObject(ctx, copy, len, JS_READ_OBJ_BYTECODE | reads[headroom % (sizeof(reads) / sizeof(reads[0]))]);
+        ret = JS_IsException(v) ? v : JS_EvalFunction(ctx, v);
+        JS_SetMemoryLimit(rt, 0);
+        if (JS_IsException(ret)) {
+            failed++;
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        } else {
+            str = JS_ToCString(ctx, ret);
+            /* the script catches an error of its own */
+            if (str && !strcmp(str, want))
+                complete++;
+            JS_FreeCString(ctx, str);
+            JS_FreeValue(ctx, ret);
+        }
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+    assert(failed > 0 && complete == 2);
+    free(copy);
+}
+
 int main(void)
 {
     native_fields();
@@ -4086,6 +4196,7 @@ int main(void)
     write_object_oom();
     write_waiting_functions(0);
     write_waiting_functions(JS_EVAL_FLAG_FOR_WRITE);
+    waiting_functions_from_bytecode();
     module_from_bytecode();
     lazy_function_bodies();
     owned_source();
