@@ -13391,6 +13391,7 @@ static JSValue js_new_young_array_room(JSContext *ctx, const JSValue *src, int c
 
     if (!p)
         return JS_MKVAL(JS_TAG_UNINITIALIZED, 0);
+    if (count != 0)         /* `src` is NULL for none */
     memcpy(p->u.array.u.values, src, (size_t)count * sizeof(JSValue));
     return JS_MKPTR(JS_TAG_OBJECT, p);
 }
