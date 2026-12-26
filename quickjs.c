@@ -114543,7 +114543,34 @@ static JSValue js_string_split_body(JSContext *ctx, JSValueConst this_val,
         }
         if (expand_fast_array(ctx, JS_VALUE_GET_OBJ(A), n))
             goto exception;
-        for (i = 0; i < n; i++) {
+        i = 0;
+#if !QJS_PACKED_ARRAYS
+        {
+            JSObject *ap = JS_VALUE_GET_OBJ(A);
+            JSValue *av = JS_ARR_VALS(ap);
+            JSString **one = ctx->rt->onechar;
+
+            /* the array has its room, and most characters have a string that is kept: only counts change */
+            for (; i < n; i++) {
+                uint32_t c = sp->is_wide_char ? str16(sp)[i] : str8(sp)[i];
+
+                if (c < 0x100 && likely(one[c] != NULL)) {
+                    JS_REF_COUNT(one[c])++;
+                    T = JS_MKPTR(JS_TAG_STRING, one[c]);
+                } else {
+                    T = js_new_string_char(ctx, c);
+                    if (JS_IsException(T))
+                        break;
+                }
+                av[i] = T;
+            }
+            ap->u.array.count = i;
+            ap->prop[0].u.value = js_int32(i);
+            if (i < n)
+                goto exception;
+        }
+#endif
+        for (; i < n; i++) {
             T = js_new_string_char(ctx, string_get(sp, i));
             if (JS_IsException(T) || add_fast_array_element(ctx, JS_VALUE_GET_OBJ(A), T, 0) < 0)
                 goto exception;
