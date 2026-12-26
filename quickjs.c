@@ -6421,13 +6421,13 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
         if (c && c->rec == 2) {
             uint8_t *p = c->scan, *e = (uint8_t *)c + y_chunk_sz;
             while (p + k->stride <= e && *(uint16_t *)p == Y_CHUNK_IDX && Y_KIND(p + 8) == 0x40) {
-                __builtin_prefetch(p + 8 * (size_t)k->stride);
+                __builtin_prefetch(p + 24 * (size_t)k->stride);
                 p += k->stride;
             }
             if (p + k->stride <= e) {
                 uint8_t *q = p + k->stride;
                 while (q + k->stride <= e && !(*(uint16_t *)q == Y_CHUNK_IDX && Y_KIND(q + 8) == 0x40)) {
-                    __builtin_prefetch(q + 8 * (size_t)k->stride, 1);
+                    __builtin_prefetch(q + 24 * (size_t)k->stride, 1);
                     q += k->stride;
                 }
                 k->bump = k->run0 = p; k->end = q; c->scan = q; y_budget += (uint64_t)(q - p); y_cnt[7]++;
@@ -15372,6 +15372,18 @@ static inline uint32_t y_visit(JSValue v, uint32_t sp)
     if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return sp;
     o = JS_VALUE_GET_OBJ(v);
+    if (JS_GC_TYPE(o) == JS_GC_OBJ_TYPE_VAR_REF) {      /* a function's, see y_collect */
+        JSVarRef *vr = (JSVarRef *)o;
+
+        if (unlikely(vr->is_lexical == Y_CELL_HELD)) {
+            o = JS_VALUE_GET_OBJ(vr->value);
+            vr->is_lexical = 0;
+            JS_REF_COUNT(o)++;
+            return js_rc(o)->mark ? sp : y_stk_push(o, sp);
+        }
+        assert(!Y_REG(vr) || Y_KIND(vr) != 0x20);       /* freed before */
+        return Y_IS(vr) && !js_rc(vr)->mark ? y_stk_push(o, sp) : sp;
+    }
     if (Y_IS(o)) {
         if (!js_rc(o)->mark)
             sp = y_stk_push(o, sp);
@@ -15430,6 +15442,7 @@ static void y_collect(JSRuntime *rt)
     y_dold_n = 0;
     for (i = 0; i < rt->zpark_len; i++) {
         JSObject *o = (JSObject *)rt->zpark[i];
+        if (i + 12 < rt->zpark_len) __builtin_prefetch(js_rc(rt->zpark[i + 12]), 1, 3);
         if (JS_REF_COUNT(o) == 0 && !js_rc(o)->mark)
             y_dold_hold(o, -1);
     }
@@ -15518,16 +15531,8 @@ static void y_collect(JSRuntime *rt)
             uint32_t n = e != NULL ? p->u.array.count : 0;
             JS_EACH_COUNTED(e, n, v, sp = y_slot_queue(&q, v, sp););
         } else if (p->class_id == JS_CLASS_BYTECODE_FUNCTION) {
-            Y_FUNC_HOLDS(p, vr, if (vr->is_lexical == Y_CELL_HELD) {
-                JSObject *o = JS_VALUE_GET_OBJ(vr->value);
-                vr->is_lexical = 0;
-                JS_REF_COUNT(o)++;
-                if (!js_rc(o)->mark) sp = y_stk_push(o, sp);
-            } else if (Y_IS(vr) && !js_rc(vr)->mark) {
-                sp = y_stk_push((JSObject *)vr, sp);
-            }
-            assert(!Y_REG(vr) || Y_KIND(vr) != 0x20);       /* freed before */
-            JS_REF_COUNT(vr)++);
+            /* the captured variables wait in the queue with the slots, under the tag of an object */
+            Y_FUNC_HOLDS(p, vr, sp = y_slot_queue(&q, JS_MKPTR(JS_TAG_OBJECT, vr), sp));
         } else if (p->class_id == JS_CLASS_BOUND_FUNCTION) {
             JSBoundFunction *bf = p->u.bound_function;
 
