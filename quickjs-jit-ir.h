@@ -193,7 +193,7 @@ enum { TA_U8C, TA_I8, TA_U8, TA_I16, TA_U16, TA_I32, TA_U32, TA_F32, TA_F64, TA_
 enum { JC_NONE, JC_JS, JC_NATIVE };
 enum {
     JI_NONE, JI_FLOOR, JI_CEIL, JI_TRUNC, JI_ROUND, JI_ABS, JI_SQRT, JI_MIN, JI_MAX, JI_IMUL, JI_POW, JI_CHARCODEAT, JI_ISARRAY,
-    JI_CODEPOINTAT, JI_CHARAT, JI_FROMCHARCODE, JI_CLZ32, JI_OBJIS, JI_ASSIGN, JI_PARSEINT, JI_PUSH, JI_POP, JI_FNCALL, JI_ARRAY, JI_MAPGET, JI_MAPHAS, JI_HASOWN, JI_HASOWNOF, JI_GENNEXT, JI_MAPNEXT, JI_SETNEXT, JI_REMATCH, JI_RERUN, JI_REPLACE, JI_SLICE, JI_SPLICE, JI_CONCAT, JI_INDEXOF, JI_SHIFT, JI_SUBSTR, JI_STRHAS, JI_ISINT, JI_ISSAFE, JI_ISNAN, JI_ISFINITE, JI_GISNAN, JI_GISFINITE,
+    JI_CODEPOINTAT, JI_CHARAT, JI_STRAT, JI_AT, JI_FROMCHARCODE, JI_CLZ32, JI_OBJIS, JI_ASSIGN, JI_PARSEINT, JI_PUSH, JI_POP, JI_FNCALL, JI_ARRAY, JI_MAPGET, JI_MAPHAS, JI_HASOWN, JI_HASOWNOF, JI_GENNEXT, JI_MAPNEXT, JI_SETNEXT, JI_REMATCH, JI_RERUN, JI_REPLACE, JI_SLICE, JI_SPLICE, JI_CONCAT, JI_INDEXOF, JI_SHIFT, JI_SUBSTR, JI_STRHAS, JI_ISINT, JI_ISSAFE, JI_ISNAN, JI_ISFINITE, JI_GISNAN, JI_GISFINITE,
     JI_DVGET, JI_DVGET_END = JI_DVGET + TA_F64 - TA_I8, JI_DVSET, JI_DVSET_END = JI_DVSET + TA_F64 - TA_I8,     /* of a DataView, by the kind of number */
     JI_F1, JI_F2,                   /* any other builtin on one or two doubles, called through its function object */
 };
@@ -203,6 +203,7 @@ enum {
 #define JJ_DST_NONE 0xffffu          /* JJSnap.dst: nobody wants the result, as that of a setter */
 enum { NK_NONE, NK_GENERIC, NK_GENERIC_MAGIC, NK_FUNC, NK_FUNC_MAGIC, NK_GETTER, NK_GETTER_MAGIC, NK_CLASS,
        NK_SETTER, NK_SETTER_MAGIC, NK_NEW, NK_NEW_MAGIC,          /* the last two: called by `new`, with the function as new.target */
+       NK_VIEWLEN, /* of a getter: the bytes of a DataView that has some */
        NK_FIELD };                   /* not called: it reads a field, JJPicWay.field. Bits 8 to 15: what the field holds, TA_*, or TA_NONE for a byte that
                                         is a boolean */
 
@@ -226,6 +227,7 @@ typedef struct JJCallee {
     const void *only;               /* the only function object made of the JS function, or NULL */
     int32_t selffn;                 /* -1: none */
     uint8_t own;                    /* Function.prototype.call: of Object.prototype.hasOwnProperty, so far */
+    uint8_t selfplain;              /* the function it was given does not look at `this`: a second argument of an iterating method says nothing */
     uint8_t selfargs, selfchk;      /* arguments the JS version is for, 2 and 3: reduce and reduceRight; it fills an array made before it starts (JH_ARR_PRISTINE) */
     const void *cfn;
     const JJTpl *tpl;               /* a field initializer that only defines constants; or NULL */
@@ -628,13 +630,14 @@ enum {
     X(LOAD_TA, R_I32, E_ELEMS, 0, OF_PURE) /* aux: TA_*; float kinds give R_F64 */ \
     X(DV_LD, R_I32, E_ELEMS, 0, 0) /* bytes, offset, the view; aux: TA_* | swap the bytes << 8; float kinds give R_F64. Behind its checks */ \
     X(DV_ST, R_NONE, 0, E_ELEMS | E_KEEP, 0) /* bytes, offset, value; aux as above */ \
+    X(DV_SWAP, R_I32, 0, 0, OF_PURE) /* the int as it is stored in the other order of bytes; aux: TA_* */ \
     X(STORE_TA, R_NONE, 0, E_ELEMS | E_KEEP, 0) \
     X(STORE_NUM, R_NONE, 0, E_ELEMS | E_KEEP, 0) /* elements, index, value: a number over a number; aux 1: an int over an int, whose tag stays */ \
     X(STORE_SLOT, R_NONE, 0, E_SLOT | E_KEEP, OF_COLD) /* object, value; aux: offset */ \
     X(STORE_ELEM, R_NONE, 0, E_ELEMS | E_KEEP, OF_COLD | OF_CHECK) /* object, index, value */ \
     X(SLOT_OR, R_TAG, E_SHAPE | E_SLOT | E_COUNT | E_GLOBAL, 0, OF_PURE | OF_CHECK | OF_COLD) /* object, name, offset: the property's value for the shapes in the list `aux` (as CHECK_SHAPES), for others what a lookup finds */ \
     X(LEQ, R_BOOL, 0, 0, OF_PURE | OF_CHECK | OF_COLD) /* == of two values, as long as it runs no code; aux: invert */ \
-    X(ELEM_OR, R_TAG, E_SHAPE | E_COUNT | E_ELEMS, 0, OF_PURE | OF_CHECK | OF_COLD) /* array, index: the element, or undefined when there is none */ \
+    X(ELEM_OR, R_TAG, E_SHAPE | E_COUNT | E_ELEMS, 0, OF_PURE | OF_CHECK | OF_COLD) /* array, index: the element, or undefined when there is none; aux 1: whether there is one */ \
     X(CHECK_END, R_NONE, E_SHAPE | E_SLOT | E_COUNT, 0, OF_PURE | OF_CHECK) /* a plain array without holes that ends with its last element */ \
     X(GROW, R_NONE, 0, E_SLOT | E_ELEMS | E_COUNT | E_KEEP, OF_COLD | OF_CHECK) /* array, index: there is an element, a new last one if need be */ \
     X(SHRINK, R_NONE, 0, E_SLOT | E_COUNT | E_KEEP, 0) /* array: without its last element, which holds nothing any more */ \
@@ -642,7 +645,8 @@ enum {
     X(LOAD_ABS, R_TAG, E_GLOBAL, 0, OF_PURE) /* aux: constant holding an address */ \
     X(STORE_ABS, R_NONE, 0, E_GLOBAL | E_KEEP, OF_COLD) /* value; aux: constant holding an address */ \
     X(STR_LEN, R_I32, 0, 0, OF_PURE) \
-    X(CHARCODE, R_I32, 0, 0, OF_PURE) /* flat string, index in range */ \
+    X(CHARCODE, R_I32, 0, 0, OF_PURE) /* flat string, index in range, and STR_DATA of the string where that was moved out of a loop */ \
+    X(STR_DATA, R_PTR, 0, 0, OF_PURE) /* where the characters of a flat string are, with all bits inverted when they have 16 bits */ \
     X(LOAD_VAR, R_TAG, E_CELL, 0, OF_PURE) /* a variable at a CELL_PTR or in the interpreter's frame; aux: offset */ \
     X(STORE_VAR, R_NONE, 0, E_CELL | E_KEEP, OF_COLD) /* variables, value; aux: offset */ \
     /* a load and the check of its value in one, made late; the result says which: an int, a double or an object. Operands as above */ \
@@ -1027,8 +1031,8 @@ enum {
     JH_STEP, JH_ITER_NEXT, JH_GET_PRIVATE, JH_PUT_PRIVATE, JH_CHECK_BRAND, JH_PUSH, JH_POP, JH_CHAR_AT, JH_FROM_CHAR, JH_ARR_PRISTINE,
     JH_CONST_ARRAY, JH_REGEXP, JH_DEFINE_PRIVATE, JH_INIT_FIELDS,
     /* the frame of a function that has none, because it is built into its caller */
-    JH_NEW_CELL, JH_CLOSURE, JH_LOOSE, JH_LEAVE, JH_PARK, JH_LEAVE_ARG, JH_GROW, JH_ELEM_OR, JH_SLOT_OR, JH_TYPEOF_IS, JH_APPLY, JH_APPEND, JH_SPREAD, JH_LIST_ADD, JH_ITER_CURSOR, JH_ITER_OPEN, JH_ITER_STEP, JH_ITER_CLOSE,
-    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_HAS_OWN, JH_HAS_OWN_OF, JH_GEN_NEXT, JH_MAPIT_NEXT, JH_MAP_PAIR, JH_CODE_POINT, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_ADD_VAR, JH_ADD_CELL, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED, JH_CONSTRUCT_PASSED,
+    JH_NEW_CELL, JH_CLOSURE, JH_LOOSE, JH_LEAVE, JH_PARK, JH_LEAVE_ARG, JH_GROW, JH_ELEM_OR, JH_HAS_ELEM, JH_SLOT_OR, JH_TYPEOF_IS, JH_APPLY, JH_APPEND, JH_SPREAD, JH_LIST_ADD, JH_ITER_CURSOR, JH_ITER_OPEN, JH_ITER_STEP, JH_ITER_CLOSE,
+    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_HAS_OWN, JH_HAS_OWN_OF, JH_GEN_NEXT, JH_MAPIT_NEXT, JH_MAP_PAIR, JH_CODE_POINT, JH_EMPTY_STR, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_ADD_VAR, JH_ADD_CELL, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED, JH_CONSTRUCT_PASSED,
     /* double functions */
     JH_FMOD, JH_POW, JH_FLOOR, JH_CEIL, JH_TRUNC, JH_RINT, JH_JSROUND, JH_FMIN, JH_FMAX,
     /* regexp matchers */

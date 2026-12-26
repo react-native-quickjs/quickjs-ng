@@ -16,4 +16,4 @@ for (let k = 0; k < 20000; k++) {
 }
 let threw = 0;
 for (let k = 0; k < 100; k++) try { F(k); } catch { threw++; }
-console.log(n, JSON.stringify(kinds), threw);
+print(n, JSON.stringify(kinds), threw);

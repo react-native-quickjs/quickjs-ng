@@ -186,28 +186,50 @@ general:
     return JS_CallInternal(ctx, callee, this_obj, JS_UNDEFINED, argc, vc(argv), 0);
 }
 
+static JSValue jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JSValue *w, uint64_t n);
+
+#define JIT_APPLY_FEW 32
+#define JIT_APPLY_MANY 512
+
+/* f(...p), or new f(...p) with new.target in the place of `this`. The list may change in the call, so the arguments are a copy. Owned. */
+static inline __attribute__((always_inline)) JSValue jit_apply_list(JSContext *ctx, JSValue f, JSValue this_obj, JSObject *p, JSValue *buf, int make)
+{
+    uint32_t n = p->u.array.count;
+    JSValue r;
+    JIT_ENTER_W(ctx, buf, n, 3, f, this_obj, JIT_OBJVAL(p));
+
+    memcpy(buf, JS_ARR_VALS_RD(p), n * sizeof(buf[0]));
+    r = make ? js_dup(jh_construct(ctx, f, this_obj, buf, n)) : jit_call(ctx, f, this_obj, buf, (int)n);
+    JIT_LEAVE(ctx);
+    return r;
+}
+
+static __attribute__((noinline)) JSValue jit_apply_many(JSContext *ctx, JSValue f, JSValue this_obj, JSObject *p, int make)
+{
+    JSValue buf[JIT_APPLY_MANY];
+
+    if (js_check_stack_overflow(ctx->rt, sizeof(buf)))
+        return JS_ThrowStackOverflow(ctx);
+    return jit_apply_list(ctx, f, this_obj, p, buf, make);
+}
+
 /* A call with the elements of `arr` as arguments. The result is owned. */
 static JSValue jit_apply(JSContext *ctx, JSValue f, JSValue this_obj, JSValue arr, int magic)
 {
     JSValue av[2];
 
-    if (JS_VALUE_GET_TAG(arr) == JS_TAG_OBJECT && !(magic & 1) && magic <= 2 && JS_VALUE_GET_TAG(f) == JS_TAG_OBJECT &&
+    if (JS_VALUE_GET_TAG(arr) == JS_TAG_OBJECT && magic <= 2 && JS_VALUE_GET_TAG(f) == JS_TAG_OBJECT &&
         (JS_VALUE_GET_OBJ(f)->class_id == JS_CLASS_BYTECODE_FUNCTION || JS_VALUE_GET_OBJ(f)->class_id == JS_CLASS_C_FUNCTION)) {
         JSObject *p = JS_VALUE_GET_OBJ(arr);
 
         if ((p->class_id == JS_CLASS_ARRAY || p->class_id == JS_CLASS_ARGUMENTS) && p->fast_array && !p->holey && JS_ARR_GENERIC(p) &&
-            p->u.array.count <= 32 &&
+            p->u.array.count <= JIT_APPLY_MANY &&
             (p->class_id != JS_CLASS_ARRAY ||
              (JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT && (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) == p->u.array.count))) {
-            JSValue buf[33], r;
-            uint32_t i, n = p->u.array.count;
-            JIT_ENTER_W(ctx, buf, n, 3, f, this_obj, arr);
+            JSValue buf[JIT_APPLY_FEW + 1];
 
-            for (i = 0; i < n; i++)
-                buf[i] = JS_ARR_VALS_RD(p)[i];
-            r = jit_call(ctx, f, this_obj, buf, (int)n);
-            JIT_LEAVE(ctx);
-            return r;
+            return p->u.array.count > JIT_APPLY_FEW ? jit_apply_many(ctx, f, this_obj, p, magic & 1)
+                                                    : jit_apply_list(ctx, f, this_obj, p, buf, magic & 1);
         }
     }
     av[0] = this_obj;
@@ -246,6 +268,25 @@ static JSValue jh_append(JSContext *ctx, JSValue arr, JSValue pos, JSValue it)
 {
     JSValue sp[3] = { arr, pos, it };
     int r;
+#if !QJS_PACKED_ARRAYS
+    JSObject *p = JS_VALUE_GET_TAG(arr) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(arr) : NULL, *q;
+
+    if (likely(p != NULL && p->shape == ctx->array_shape && JS_VALUE_GET_TAG(pos) == JS_TAG_INT && Y_IS(p) && p->class_id == JS_CLASS_ARRAY &&
+               p->fast_array && JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && (q = JS_VALUE_GET_OBJ(it))->class_id == JS_CLASS_ARRAY && q->fast_array &&
+               !q->holey && JS_ARR_GENERIC(q) && q != p && js_array_iteration_pristine(ctx, q))) {
+        uint32_t n = p->u.array.count, m = q->u.array.count;
+
+        /* a nursery array counts none of its elements */
+        if (likely(n == (uint32_t)JS_VALUE_GET_INT(pos) && m <= p->u.array.u1.size - n && JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT &&
+                   (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) == n)) {
+            if (m != 0)
+                memcpy(p->u.array.u.values + n, JS_ARR_VALS_RD(q), m * sizeof(JSValue));
+            p->u.array.count = n + m;
+            p->prop[0].u.value = js_int32((int32_t)(n + m));
+            return p->prop[0].u.value;
+        }
+    }
+#endif
     JIT_ENTER_W(ctx, sp, 3, 0, JS_UNDEFINED);
 
     r = js_append_enumerate(ctx, sp + 3);
@@ -795,8 +836,6 @@ static JSValue jh_rest_param(JSContext *ctx, uint64_t first, JSValue callee)
 }
 
 /* `callee` called with what the function compiled was passed. */
-static JSValue jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JSValue *w, uint64_t n);
-
 /* What `constructor(...args) { super(...args) }` does, the constructor of a class that has none written. */
 static JSValue jh_construct_passed(JSContext *ctx, JSValue callee, JSValue nt)
 {
@@ -1373,6 +1412,8 @@ static JSValue jh_code_point(JSContext *ctx, JSValue s, JSValue i)
     return js_int32(c);
 }
 
+static JSValue jh_empty_str(JSContext *ctx, JSValue s) { (void)s; return jit_out(ctx, js_empty_string(ctx->rt)); }
+
 static JSValue jh_create_this(JSContext *ctx, JSValue ctor)
 {
     JSValue r;
@@ -1594,6 +1635,8 @@ static JSValue jh_in(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
         JSObject *p = JS_VALUE_GET_OBJ(b);
         uint32_t i = (uint32_t)JS_VALUE_GET_INT(a);
 
+        if (is_typed_array(p->class_id))
+            return js_bool(i < p->u.array.count);       /* no prototype is asked for an index */
         if (js_array_lacks(ctx, p, i))
             return JS_FALSE;
         e = js_index_present(ctx, p, i);
@@ -3734,6 +3777,17 @@ static JSValue jh_elem_or(JSContext *ctx, JSValue o, uint64_t idx)
     return JS_UNINITIALIZED;
 }
 
+/* `idx in o` of a plain array. */
+static JSValue jh_has_elem(JSContext *ctx, JSValue o, uint64_t idx)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(o);
+    uint32_t i = (uint32_t)idx;
+
+    if (i < p->u.array.count && !js_array_slot_is_hole(JS_ARR_VALS_RD(p)[i]))
+        return JS_TRUE;
+    return jit_array_absent(ctx, p, i) ? JS_FALSE : JS_UNINITIALIZED;
+}
+
 /* A property of an object of any shape, borrowed. Unset when reading it would run code or is not simple in another way. */
 static JSValue jh_slot_or(JSContext *ctx, JSValue o, uint64_t atom)
 {
@@ -3804,31 +3858,6 @@ static void jh_set_var(JSContext *ctx, JSValue *var_buf, JSValue v, uint64_t off
     set_value(ctx, (JSValue *)((uint8_t *)var_buf + off), js_dup(v));
 }
 
-/* `n` bytes, at least 1, seldom many. */
-static inline __attribute__((always_inline)) void jit_copy_few(uint8_t *d, const uint8_t *s, size_t n)
-{
-    uint64_t x, y;
-    uint32_t u, v;
-
-    if (n > 16) {
-        memcpy(d, s, n);
-    } else if (n >= 8) {
-        memcpy(&x, s, 8);
-        memcpy(&y, s + n - 8, 8);
-        memcpy(d, &x, 8);
-        memcpy(d + n - 8, &y, 8);
-    } else if (n >= 4) {
-        memcpy(&u, s, 4);
-        memcpy(&v, s + n - 4, 4);
-        memcpy(d, &u, 4);
-        memcpy(d + n - 4, &v, 4);
-    } else {
-        d[0] = s[0];
-        d[n >> 1] = s[n >> 1];
-        d[n - 1] = s[n - 1];
-    }
-}
-
 #if !defined(ENABLE_DUMPS)
 /*
  * The usual case of the function below, without a call: `a` is what the variable holds, a slice that ends where its buffer does; there is room
@@ -3868,7 +3897,7 @@ static inline __attribute__((always_inline)) JSValue jit_add_quick(JSContext *ct
     js_drc_malloc_pressure(rt);
 
     if (likely(t->is_wide_char == wide)) {
-        jit_copy_few((uint8_t *)&buf[1] + ((size_t)len << wide), strv(t), (size_t)n << wide);
+        jit_copy_short((uint8_t *)&buf[1] + ((size_t)len << wide), strv(t), (size_t)n << wide);
     } else {
         const uint8_t *s = str8(t);
         uint16_t *d = (uint16_t *)&buf[1] + len;
@@ -4265,11 +4294,11 @@ static void js_jit_fill_helpers(JSJitHelper *h)
     H(K_TRUTHY, jit_k_truthy); H(K_TYPEOF, jit_k_typeof); H(K_TYPEOF_IS, jit_k_typeof_is); H(K_FLAT, jit_k_flat); H(K_GROW, jit_k_grow); H(K_ELEM_OR, jit_k_elem_or);
     H(K_SLOT_OR, jit_k_slot_or); H(K_NOTE, jit_k_note); H(K_WHOLE, jit_k_whole); H(K_WIDE, jit_k_wide);
     H(NEW_CELL, jh_new_cell); H(CLOSURE, jh_closure); H(LOOSE, jh_loose);
-    H(ITER_CURSOR, jh_iter_cursor); H(LEAVE, jh_leave); H(PARK, jh_park); H(LEAVE_ARG, jh_leave_arg); H(GROW, jh_grow); H(ELEM_OR, jh_elem_or); H(SLOT_OR, jh_slot_or); H(TYPEOF_IS, jh_typeof_is); H(APPLY, jh_apply); H(APPEND, jh_append); H(SPREAD, jh_spread); H(LIST_ADD, jh_list_add); H(ITER_PLAIN, jh_iter_plain); H(RE_MATCH, jh_re_match); H(RE_LIT, jh_re_lit); H(FLAT, jh_flat); H(SLICE, jh_slice); H(SPLICE, jh_splice); H(CONCAT, jh_concat); H(INDEX_OF, jh_index_of); H(SHIFT, jh_shift); H(SUBSTR, jh_substr); H(STR_HAS, jh_str_has); H(STR_CURSOR, jh_str_cursor); H(PARSE_INT, jh_parse_int); H(REST_PARAM, jh_rest_param); H(ARGS_FROM, jh_args_from); H(DELEGATE, jh_delegate); H(SORT_TAKE, jh_sort_take); H(RE_RUN, jh_re_run); H(ITER_OPEN, jh_iter_open); H(ITER_STEP, jh_iter_step); H(ITER_CLOSE, jh_iter_close); H(CALL_PASSED, jh_call_passed); H(CONSTRUCT_PASSED, jh_construct_passed);
+    H(ITER_CURSOR, jh_iter_cursor); H(LEAVE, jh_leave); H(PARK, jh_park); H(LEAVE_ARG, jh_leave_arg); H(GROW, jh_grow); H(ELEM_OR, jh_elem_or); H(HAS_ELEM, jh_has_elem); H(SLOT_OR, jh_slot_or); H(TYPEOF_IS, jh_typeof_is); H(APPLY, jh_apply); H(APPEND, jh_append); H(SPREAD, jh_spread); H(LIST_ADD, jh_list_add); H(ITER_PLAIN, jh_iter_plain); H(RE_MATCH, jh_re_match); H(RE_LIT, jh_re_lit); H(FLAT, jh_flat); H(SLICE, jh_slice); H(SPLICE, jh_splice); H(CONCAT, jh_concat); H(INDEX_OF, jh_index_of); H(SHIFT, jh_shift); H(SUBSTR, jh_substr); H(STR_HAS, jh_str_has); H(STR_CURSOR, jh_str_cursor); H(PARSE_INT, jh_parse_int); H(REST_PARAM, jh_rest_param); H(ARGS_FROM, jh_args_from); H(DELEGATE, jh_delegate); H(SORT_TAKE, jh_sort_take); H(RE_RUN, jh_re_run); H(ITER_OPEN, jh_iter_open); H(ITER_STEP, jh_iter_step); H(ITER_CLOSE, jh_iter_close); H(CALL_PASSED, jh_call_passed); H(CONSTRUCT_PASSED, jh_construct_passed);
     H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAPIT_NEXT, jh_mapit_next); H(MAP_PAIR, jh_map_pair); H(MAP_GET, jh_map_get); H(HAS_OWN, jh_has_own); H(HAS_OWN_OF, jh_has_own_of); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IN, jh_in);
     H(GET_PRIVATE, jh_get_private); H(PUT_PRIVATE, jh_put_private); H(CHECK_BRAND, jh_check_brand);
     H(DEFINE_PRIVATE, jh_define_private); H(INIT_FIELDS, jh_init_fields);
-    H(PUSH, jh_push); H(POP, jh_pop); H(CHAR_AT, jh_char_at); H(FROM_CHAR, jh_from_char); H(ARR_PRISTINE, jh_arr_pristine);
+    H(PUSH, jh_push); H(POP, jh_pop); H(CHAR_AT, jh_char_at); H(FROM_CHAR, jh_from_char); H(EMPTY_STR, jh_empty_str); H(ARR_PRISTINE, jh_arr_pristine);
     H(FMOD, jh_fmod); H(POW, jh_pow); H(FLOOR, jh_floor); H(CEIL, jh_ceil); H(TRUNC, jh_trunc); H(RINT, jh_rint);
     H(JSROUND, jh_round); H(FMIN, jh_fmin); H(FMAX, jh_fmax);
 #undef H

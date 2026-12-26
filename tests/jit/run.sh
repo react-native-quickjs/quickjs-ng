@@ -31,5 +31,7 @@ bad=0
 printf '%s\n' "$here"/*.js "$here"/programs/*.js | xargs -P "${JOBS:-4}" -I{} sh "$0" --one "$qjs" "$dir" {} || bad=1
 # a run in which nothing was compiled proves nothing
 QJS_JIT_SYNC=1 QJS_JIT_STATS=1 "$qjs" "$here/hot.js" 2>&1 >/dev/null | grep -q "jit: .* [1-9][0-9]* optimized" || { echo "FAIL: no optimized code was made"; bad=1; }
+# without the engine's JS versions of the array methods every result is still right, and twenty times slower
+QJS_JIT_SYNC=1 QJS_JIT_STATS=1 "$qjs" "$here/this-arg.js" 2>&1 >/dev/null | grep -q "jit: 12 array methods" || { echo "FAIL: the array methods have no JS versions"; bad=1; }
 [ $bad = 0 ] && echo "jit tests: ok"
 exit $bad

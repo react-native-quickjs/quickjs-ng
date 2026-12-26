@@ -10,4 +10,4 @@ for (let k = 0; k < 6000; k++) {
         seen.set(key, t);
     }
 }
-console.log([...seen].map(([k, v]) => k + " " + v).join("\n"));
+print([...seen].map(([k, v]) => k + " " + v).join("\n"));

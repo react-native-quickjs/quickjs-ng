@@ -337,6 +337,8 @@ static void js_jit_free(JSRuntime *rt)
             q->t = 0;
         }
 #endif
+    if (J->stats && J->selfs_made != 0)
+        fprintf(stderr, "jit: %u array methods in JavaScript\n", J->selfs_made);
     if (J->stats)
         fprintf(stderr, "jit: %llu baseline, %llu optimized (%llu bytes, %.1f ms), %llu refused, %llu exits, %llu thrown away, %llu regexps, %llu from a profile\n",
                 (unsigned long long)J->st_base, (unsigned long long)J->st_opt, (unsigned long long)J->st_bytes, (double)J->st_ns / 1e6,

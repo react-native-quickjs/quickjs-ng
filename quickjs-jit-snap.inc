@@ -423,6 +423,17 @@ enum { SELF_FOREACH, SELF_SOME, SELF_EVERY, SELF_FIND, SELF_FINDINDEX, SELF_REDU
 
 _Static_assert(SELF_COUNT == countof(((JSJit *)0)->selfs), "JSJit.selfs has a place for each");
 
+/* A function that was not called yet, or was called a few times only, gets its instructions now. 0: it cannot. */
+static int jit_whole_fn(JSContext *ctx, JSFunctionBytecode *b)
+{
+    if (b->is_late && js_has_baseline(b) && ((JSBaselineBlock *)b->late_block)->active != 0)
+        return 0;                       /* a call of it runs the program that would be replaced */
+    if (b->is_lazy &&
+        (b->is_late ? js_lower_late_function(ctx, b, js_has_baseline(b) ? JS_LATE_REPLACE : JS_LATE_OPTIMIZE) : js_materialize_function_body(ctx, b)))
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    return !b->is_lazy;
+}
+
 static void js_jit_selfs_init(JSJit *J, JSContext *ctx)
 {
     JSValue arr;
@@ -433,6 +444,7 @@ static void js_jit_selfs_init(JSJit *J, JSContext *ctx)
     if (J->ctx == ctx || J->selfs_tried >= JIT_MAX_SELFS || ctx->rt->current_exception != JS_UNINITIALIZED)
         return;
     J->selfs_tried++;
+    J->selfs_made = 0;
     J->ctx = NULL;
     for (k = 0; k < SELF_COUNT; k++) {
         JS_FreeValueRT(ctx->rt, J->selfs[k]);
@@ -453,13 +465,12 @@ static void js_jit_selfs_init(JSJit *J, JSContext *ctx)
         JSFunctionBytecode *b = jit_bc_of(v);
         JSJitFn *jf;
 
-        if (b != NULL && b->is_lazy && !regvm_materialize_callee(b))
-            JS_FreeValue(ctx, JS_GetException(ctx));
-        if (b != NULL && b->regvm_light && !b->is_lazy && b->regvm_code != NULL && (jf = jit_fn(ctx->rt, b)) != NULL) {
+        if (b != NULL && jit_whole_fn(ctx, b) && b->regvm_light && b->regvm_code != NULL && (jf = jit_fn(ctx->rt, b)) != NULL) {
             /* never compiled by itself; `sup` 4 tells a backtrace that there is no line to show */
             jf->state = JIT_REFUSED;
             jf->sup = 4;
             J->selfs[k] = jit_keep(ctx->rt, v);
+            J->selfs_made++;
         }
         JS_FreeValue(ctx, v);
     }
@@ -598,7 +609,7 @@ static int intrin_of(const JSObject *p)
         return f == (const void *)js_math_pow ? JI_POW : JI_F2;
     case JS_CFUNC_generic:
         return f == (const void *)js_math_imul ? JI_IMUL : f == (const void *)js_string_charCodeAt ? JI_CHARCODEAT :
-               f == (const void *)js_string_codePointAt ? JI_CODEPOINTAT : f == (const void *)js_string_charAt ? JI_CHARAT :
+               f == (const void *)js_string_codePointAt ? JI_CODEPOINTAT : f == (const void *)js_string_charAt ? JI_CHARAT : f == (const void *)js_string_at ? JI_STRAT : f == (const void *)js_array_at ? JI_AT :
                f == (const void *)js_string_substring || f == (const void *)js_string_slice || f == (const void *)js_string_substr ? JI_SUBSTR :
                f == (const void *)js_string_fromCharCode ? JI_FROMCHARCODE : f == (const void *)js_math_clz32 ? JI_CLZ32 :
                f == (const void *)js_array_isArray ? JI_ISARRAY : f == (const void *)js_object_is ? JI_OBJIS : f == (const void *)js_object_assign ? JI_ASSIGN : f == (const void *)js_parseInt ? JI_PARSEINT :
@@ -1003,6 +1014,14 @@ static void take_getter(JSContext *ctx, JSJitJob *job, JSObject *f, JJPicWay *w)
         take_fn(ctx, job, fb, 0);
     else if ((w->kind == JP_GETTER || w->kind == JP_SETTER) && f->class_id == JS_CLASS_C_FUNCTION)
         w->nat = native_of(ctx, f), w->field = f->u.cfunc.cproto == JS_CFUNC_field ? (uint32_t)(uintptr_t)f->u.cfunc.c_function.generic : 0;
+    if (w->kind == JP_GETTER && fb == NULL && f->class_id == JS_CLASS_C_FUNCTION && f->u.cfunc.realm == ctx) {
+        const void *c = (const void *)f->u.cfunc.c_function.generic;
+
+        if (c == (const void *)js_dataview_get_byteLength)
+            w->nat = NK_VIEWLEN;
+        else if (c == (const void *)js_array_buffer_get_byteLength)     /* a detached buffer has the length 0 */
+            w->nat = NK_FIELD | TA_I32 << 8, w->field = (uint32_t)f->u.cfunc.magic << 16 | (uint32_t)offsetof(JSArrayBuffer, byte_length);
+    }
 }
 
 /* `super.name` asked of the object `g->holder`: what that or one of its prototypes has. */
@@ -1499,6 +1518,14 @@ static int32_t take_instance(JSContext *ctx, JSJitJob *job, JSObject *co)
     return sh;
 }
 
+static bool jit_looks_at_this(const JSFunctionBytecode *b)
+{
+    const JSRegRopInfo *ri = b->realm->rt->regvm_rop_info;
+
+    return regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_load_this) || regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_get_this_field) ||
+        regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_get_this_field2);
+}
+
 static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int ctor, JJCallee *c)
 {
     JSJit *J = ctx->rt->jit;
@@ -1510,6 +1537,8 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
         c->obj = t->bc;
         c->nargs = t->bc->arg_count;
         c->fn = take_fn(ctx, job, t->bc, ctor ? 2 : 0);
+        if (c->fn >= 0 && t->extra != NULL)
+            take_fn(ctx, job, t->extra, 0);
         c->direct = (uint8_t)jit_direct(J, t->bc, ctx);
         c->tpl = take_tpl(ctx, job, t->bc);
         if (t->bc->jit_self != NULL && jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(t->bc->jit_self)))
@@ -1559,6 +1588,7 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
             c->selfobj = s;
             jit_self_name(ctx, t->fobj);
             c->selfargs = k == SELF_REDUCE ? 2 : k == SELF_REDUCERIGHT ? 3 : 1;
+            c->selfplain = c->selfargs == 1 && k != SELF_SORT && !t->extra->is_lazy && !jit_looks_at_this(t->extra);
             c->selfchk = k == SELF_MAP || k == SELF_FILTER ? JH_ARR_PRISTINE : k == SELF_SORT ? JH_SORT_TAKE : 0;
         }
     }

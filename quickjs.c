@@ -19053,6 +19053,40 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
     }
 }
 
+#if QJS_REGVM
+static void regvm_shape_hashify(JSRuntime *rt, JSShape *sh, bool copy);
+/*
+ * `p` has a shape of its own since its prototype was changed. Objects that are treated alike, such as those of one literal with `__proto__`,
+ * are to have one shape, by which the property caches know them: it takes that of an earlier object, or its own is entered for the next one.
+ */
+static void js_shape_share(JSRuntime *rt, JSObject *p)
+{
+    JSShape *sh = p->shape, *sh1;
+    JSShapeProperty *a = get_shape_prop(sh), *b;
+    uint32_t h, i, n = sh->prop_count;
+
+    if (sh->is_hashed || JS_REF_COUNT(sh) != 1 || sh->deleted_prop_count != 0 || n > 64)
+        return;
+    h = shape_initial_hash(sh->proto);
+    for (i = 0; i < n; i++)
+        h = shape_hash(shape_hash(h, a[i].atom), a[i].flags);
+    for (sh1 = rt->shape_hash[get_shape_hash(h, rt->shape_hash_bits)]; sh1 != NULL; sh1 = sh1->shape_hash_next) {
+        if (sh1->hash != h || sh1->proto != sh->proto || sh1->prop_count != n || sh1->prop_size != sh->prop_size || sh1->deleted_prop_count != 0)
+            continue;
+        b = get_shape_prop(sh1);
+        for (i = 0; i < n && a[i].atom == b[i].atom && a[i].flags == b[i].flags; i++)
+            ;
+        if (i == n) {
+            p->shape = js_dup_shape(sh1);
+            js_free_shape(rt, sh);
+            js_aot_content_enter(rt, p);
+            return;
+        }
+    }
+    regvm_shape_hashify(rt, sh, false);
+}
+#endif
+
 /* return -1 (exception) or true/false */
 static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
                                    JSValueConst proto_val, bool throw_flag)
@@ -19134,6 +19168,10 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
     sh->proto = proto;
     if (proto)
         js_aot_mark_prototype(ctx->rt, proto);
+#if QJS_REGVM
+    if (!p->is_prototype)
+        js_shape_share(ctx->rt, p);
+#endif
     if (p->is_prototype) {
         /* track modification of Array.prototype */
         if (unlikely(p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]))) {
@@ -21306,6 +21344,9 @@ static int add_fast_array_element(JSContext *ctx, JSObject *p,
 #define JS_ARRAY_HOLE_MAX_GAP     256
 #define JS_ARRAY_HOLE_DENSE_FLOOR 256
 #define JS_ARRAY_HOLE_MIN_DENSITY 4
+/* An array that was given this length or a smaller one before its elements, as by `new Array(n)`, keeps them in one block (of at most 1 MB)
+   however few there are. */
+#define JS_ARRAY_HOLE_DECLARED    (1 << 17)
 
 /* Whether a store at `idx`, which the array `p` does not have, adds an element and nothing else: its prototypes up to the realm's own
    unmodified Array.prototype are ordinary objects without that index (the prototypes of a class that extends Array). */
@@ -21873,30 +21914,32 @@ static int js_array_store_hole_gap(JSContext *ctx, JSObject *p, uint32_t idx,
                                    JSValue val)
 {
     uint32_t count, gap, new_count, elems, array_len, i;
+    bool declared;
 
     if (js_array_ensure_generic(ctx, p) < 0) {
         JS_FreeValue(ctx, val);
         return -1;
     }
+    if (unlikely(JS_VALUE_GET_TAG(p->prop[0].u.value) != JS_TAG_INT))
+        goto decline;
+    array_len = JS_VALUE_GET_INT(p->prop[0].u.value);
+    declared = idx < array_len && array_len <= JS_ARRAY_HOLE_DECLARED;
     count = p->u.array.count;
     gap = idx - count;
-    if (gap > JS_ARRAY_HOLE_MAX_GAP)
+    if (gap > JS_ARRAY_HOLE_MAX_GAP && !declared)
         goto decline;
     if (idx >= (uint32_t)INT32_MAX)
         goto decline;
     new_count = idx + 1;
     elems = new_count - ((p->holey ? p->u.array.hole_count : 0) + gap);
-    if (new_count > JS_ARRAY_HOLE_DENSE_FLOOR &&
+    if (new_count > JS_ARRAY_HOLE_DENSE_FLOOR && !declared &&
         elems * (uint64_t)JS_ARRAY_HOLE_MIN_DENSITY < new_count)
         goto decline;
-    if (unlikely(JS_VALUE_GET_TAG(p->prop[0].u.value) != JS_TAG_INT))
-        goto decline;
-    array_len = JS_VALUE_GET_INT(p->prop[0].u.value);
     if (new_count > array_len &&
         unlikely(!(get_shape_prop(p->shape)->flags & JS_PROP_WRITABLE)))
         goto decline;
     if (new_count > p->u.array.u1.size) {
-        if (expand_fast_array(ctx, p, new_count)) {
+        if (expand_fast_array(ctx, p, declared ? array_len : new_count)) {
             JS_FreeValue(ctx, val);
             return -1;
         }
@@ -32042,7 +32085,7 @@ static bool js_array_iteration_plain(JSContext *ctx, JSObject *arr, uint32_t *pl
         return false;
     *plen = len = (uint32_t)JS_VALUE_GET_INT(arr->prop[0].u.value);
     if ((arr->holey || len != arr->u.array.count) &&
-        (!ctx->std_array_prototype || len < arr->u.array.count || len - arr->u.array.count > JS_ARRAY_HOLE_MAX_GAP))
+        (!ctx->std_array_prototype || len < arr->u.array.count || (len - arr->u.array.count > JS_ARRAY_HOLE_MAX_GAP && len > JS_ARRAY_HOLE_DECLARED)))
         return false;
     return js_array_iter_protos_pristine(ctx);
 }
@@ -38023,6 +38066,7 @@ static uint8_t *REGVM_CC regvm_t_tail_call_light(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_tick(REGVM_ARGS);
 static bool js_jit_room(JSRuntime *rt);
 static JSValue js_jit_construct_derived(JSContext *ctx, JSObject *co, JSValue nt, JSValue *argv, int argc);
+static JSValue js_jit_construct(JSContext *ctx, JSObject *co, JSValue nt, JSValue *argv, int argc);
 static int js_jit_gen_ready(JSContext *ctx, JSFunctionBytecode *b);
 static JSValue js_jit_call(JSContext *ctx, JSObject *fn, JSValue this_obj, JSValue *argv, int argc, int js);
 static JSValue js_jit_reflect_construct(JSContext *ctx, JSValueConst func, JSValueConst new_target, JSValueConst args);
@@ -57288,6 +57332,13 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
     } else {
         JSValue obj, ret;
         JSFunctionBytecode *nb = js_new_target_bytecode(new_target);
+
+#if QJS_JIT
+        /* not one that asks for new.target: the entry does not say what that is */
+        if (b->jit_opt != NULL && b->regvm_light && b->aot_fn == NULL && !b->jit_first && b->realm == ctx && nb != NULL && js_jit_room(ctx->rt) &&
+            (flags & ~(JS_CALL_FLAG_COPY_ARGV | JS_CALL_FLAG_CONSTRUCTOR)) == 0)
+            return js_jit_construct(ctx, p, (JSValue)new_target, (JSValue *)argv, argc);
+#endif
         /* legacy constructor behavior */
         obj = js_create_from_ctor_cap(ctx, new_target, JS_CLASS_OBJECT,
                                       nb ? nb->inst_inline_cap : 0);
@@ -108368,7 +108419,7 @@ static int js_concat_room(JSContext *ctx, JSObject *p, int64_t n, int64_t more)
 {
     uint32_t count = p->u.array.count, gap, i;
 
-    if (!JS_ARR_GENERIC(p) || count > n || n - count > JS_ARRAY_HOLE_MAX_GAP || n + more > INT32_MAX)
+    if (!JS_ARR_GENERIC(p) || count > n || (n - count > JS_ARRAY_HOLE_MAX_GAP && n > JS_ARRAY_HOLE_DECLARED) || n + more > INT32_MAX)
         return 0;
     if (p->u.array.u1.size < (uint32_t)(n + more) && expand_fast_array(ctx, p, (uint32_t)(n + more)) < 0)
         return -1;

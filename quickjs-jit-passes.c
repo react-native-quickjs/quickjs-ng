@@ -142,7 +142,7 @@ static void hoist(JGraph *g, uint32_t loop)
 {
     JLoop *L = &g->loops.v[loop];
     uint32_t moved[MAX_MOVED], nmoved = 0, *to = NULL, nto = g->n.n;
-    uint32_t guard[MAX_GUARDS], ng = 0, i, k, blame, sure[MAX_SURE], nsure = sure_blocks(g, loop, sure);
+    uint32_t guard[MAX_GUARDS], ng = 0, i, k, blame, sure[MAX_SURE], nsure = sure_blocks(g, loop, sure), chars[4][2], nchars = 0;
     int started = 0, must;
 
     blame = g->snaps.v[L->snap].fn << 16 | g->snaps.v[L->snap].pc;
@@ -162,6 +162,22 @@ static void hoist(JGraph *g, uint32_t loop)
             uint32_t *in = jj_inputs(g, n);
 
             next = n->next;
+            if (n->op == J_CHARCODE && in[2] == JN_NONE && !g->b.v[b].cold) {
+                /* the string is known to be flat before the loop: so is where its characters are */
+                uint32_t s = in[0], data = JN_NONE;
+
+                if (jj_at(g, s)->op == J_CHECK_FLAT && !(jj_at(g, s)->flags & NF_KNOWN) && invariant(g, s, loop)) {
+                    for (k = 0; k < nchars && chars[k][0] != s; k++)
+                        ;
+                    if (k < nchars)
+                        data = chars[k][1];
+                    else if (nchars < 4 && (data = new_node(g, L->preheader, J_STR_DATA, R_PTR, s, JN_NONE, 0, JN_NONE, 0, 0)) != JN_NONE)
+                        chars[nchars][0] = s, chars[nchars++][1] = data;
+                    jj_at(g, c)->in[2] = data;
+                }
+                p = c;
+                continue;
+            }
             load = oi->rd != 0 || n->op == J_STR_LEN;
             /* the same was moved already: it is known here, whichever branch this is behind */
             if (nmoved != 0 && nin > 0 && (oi->flags & OF_PURE) && !jj_is_const(n) && !(oi->flags & OF_POOL) && !(oi->rd & L->writes) &&
@@ -195,7 +211,8 @@ static void hoist(JGraph *g, uint32_t loop)
                 check = 2;
             /* an element may be read before the loop only where the first turn reads it, behind the test of its index */
             ok = (oi->flags & OF_PURE) && !jj_is_const(n) && !g->b.v[b].cold && !(oi->rd & L->writes) && !(check && L->nohoist && !must) &&
-                 check != 2 && ((n->op != J_LOAD_TA && n->op != J_LOAD_ELEM) || must) && n->op != J_CHARCODE;
+                 check != 2 && ((n->op != J_LOAD_TA && n->op != J_LOAD_ELEM) || must) && n->op != J_CHARCODE &&
+                 (n->op != J_STR_DATA || jj_at(g, in[0])->op == J_CHECK_FLAT);
             for (k = 0; ok && k < (uint32_t)nin; k++)
                 ok = invariant(g, in[k], loop);
             if (ok && load) {
