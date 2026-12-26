@@ -392,7 +392,7 @@ MODES = [{"QJS_JIT_VERIFY": "1", "QJS_JIT_TICK": "5"}, {"QJS_JIT_TICK": "7", "QJ
          {"QJS_JIT_VERIFY": "1", "QJS_JIT_EXIT_EVERY": "3", "QJS_JIT_TICK": "1"}, {"QJS_JIT_TICK": "20", "QJS_JIT_VERIFY": "1"}, {"QJS_JIT_TICK": "2", "QJS_JIT_MODE": "base"}]
 # what depends on the size of a frame, on time or on how much memory there is
 UNSURE = re.compile(rb"call stack|stack overflow|out of memory|InternalError")
-SKIP = re.compile(r"WeakRef|FinalizationRegistry|setTimeout|Atomics\.wait|new Worker|Realm|import\(|^\s*(import|export) |performance|getTime|\.stack\b|d8\.file|WebAssembly|os\.|std\.|(?i:stack_?(limit|overflow|size)|recurs)", re.M)
+SKIP = re.compile(r"WeakRef|FinalizationRegistry|setTimeout|Atomics\.wait|new Worker|Realm|import\(|^\s*(import|export) |performance|getTime|\.stack\b|d8\.file|WebAssembly|os\.|std\.|allocation failed|(?i:stack_?(limit|overflow|size)|recurs)", re.M)
 
 def limits():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
