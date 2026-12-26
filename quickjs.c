@@ -105476,12 +105476,18 @@ static JSValue js_own_list(JSContext *ctx, JSObject *p, int kind)
     for (i = 0; i < n; i++) {
         uint32_t k = JS_VALUE_GET_INT(t[i]);
 
-        pair[0] = JS_AtomToValue(ctx, get_shape_prop(sh)[k].atom);
-        if (JS_IsException(pair[0]))
-            goto fail;
         pair[1] = p->prop[k].u.value;
-        t[i] = js_create_array(ctx, 2, vc(pair));
-        JS_FreeValue(ctx, pair[0]);
+        if (named && sh->ekeys_n == n) {
+            /* the shape has the names as strings */
+            pair[0] = JS_MKPTR(JS_TAG_STRING, sh->ekeys[i]);
+            t[i] = js_create_array(ctx, 2, vc(pair));
+        } else {
+            pair[0] = JS_AtomToValue(ctx, get_shape_prop(sh)[k].atom);
+            if (JS_IsException(pair[0]))
+                goto fail;
+            t[i] = js_create_array(ctx, 2, vc(pair));
+            JS_FreeValue(ctx, pair[0]);
+        }
         if (JS_IsException(t[i]))
             goto fail;
     }
