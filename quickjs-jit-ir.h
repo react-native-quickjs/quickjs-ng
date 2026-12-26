@@ -1112,7 +1112,7 @@ void jj_dump(JGraph *g, const char *when);
 /* 0: has an instruction the optimizer cannot translate; 1: needs no frame; 2: runs on the interpreter's frame */
 int jj_supported(const JJLayout *lay, const uint8_t *code, uint32_t len);
 /* Can code that starts at the function's start do without the interpreter's frame, although some instructions want one? */
-int jj_bare(const JJLayout *lay, const uint8_t *code, uint32_t len, uint32_t nargs);
+int jj_bare(const JJLayout *lay, const uint8_t *code, uint32_t len, uint32_t nargs, int argset, int ctor);
 int jj_cond_branch(const JIns *s);
 int jj_flow(const JIns *s, int32_t *tgt, int32_t *handler);
 /* The registers the instruction at `pc` reads and writes when it runs without a frame (JH_LOOSE), in the order of its operands there. */

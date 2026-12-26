@@ -277,19 +277,20 @@ void jj_args_kind(JIns *s, uint32_t nargs)
 }
 
 /* Can the function run without the interpreter's frame? What the call passed is with the entry (JSJitAct), except that a parameter it assigns to
-   is not: a read of `arguments[k]` wants the new value. */
-int jj_bare(const JJLayout *lay, const uint8_t *code, uint32_t len, uint32_t nargs)
+   is not: a read of `arguments[k]` wants the new value. `argset`: a closure may assign to one, too. Nothing with the entry says whether it was
+   `new` that called; `ctor`: nothing else can. */
+int jj_bare(const JJLayout *lay, const uint8_t *code, uint32_t len, uint32_t nargs, int argset, int ctor)
 {
     JIns s;
     RW q;
     uint32_t pc;
-    int set = 0, el = 0;
+    int set = argset, el = 0;
 
     for (pc = 0; pc < len; pc = s.next) {
         if (jj_decode(lay, code, len, pc, &s) < 0)
             return 0;
         jj_args_kind(&s, nargs);
-        if (!jj_rw(&s, &q) || (q.step == 1 && !jf_bare(s.op)))
+        if (!jj_rw(&s, &q) || (q.step == 1 && !jf_bare(s.op)) || (s.op == ROP_special_object && s.v[1] == JJ_NEW_TARGET && !ctor))
             return 0;
         set |= s.op == ROP_put_arg || s.op == ROP_put_arg_xfer;
         el |= s.op == ROP_get_arg_el || s.op == ROP_apply_arguments || s.op == ROP_init_ctor;
