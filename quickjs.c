@@ -3994,7 +3994,20 @@ __attribute__((constructor)) static void y_pre_init(void)
     if (e && sscanf(e, "%u,%u", &a, &b) == 2 && b <= a && a <= 1000) { y_pre_on = a; y_pre_off = b; }
 }
 static void y_promote_now(JSObject *p);
-static __attribute__((noinline, preserve_all)) void y_dup_young(void *p) { if (unlikely(y_formless)) { y_promote_now((JSObject *)p); return; } if (Y_RCN(JS_REF_COUNT(p)) <= 2) y_note(p); }
+/* The rare halves of the helpers that keep every register. Only these save the vector registers: a helper that calls nothing else has none to save. */
+static __attribute__((noinline, preserve_all)) void y_note_kept(void *p) { qjs_y_note_slow(p); }
+static __attribute__((noinline, preserve_all)) void y_promote_kept(void *p) { y_promote_now((JSObject *)p); }
+static __attribute__((noinline, preserve_all)) void y_dup_young(void *p)
+{
+    if (unlikely(y_formless))
+        y_promote_kept(p);
+    else if (Y_RCN(JS_REF_COUNT(p)) > 2)
+        return;
+    else if (unlikely(y_roots_n >= y_roots_cap))
+        y_note_kept(p);
+    else
+        y_roots[y_roots_n++] = p;
+}
 static inline __attribute__((always_inline)) JSValue js_dup(JSValueConst v)
 {
     if (JS_VALUE_HAS_REF_COUNT(v)) {
@@ -6726,14 +6739,14 @@ static __attribute__((noinline, preserve_all)) void y_slot_touch_slow(JSValue *p
     p = (uintptr_t)ch + 64 + idx * ch->stride + 8;
     if (JS_GC_TYPE((void *)p) == JS_GC_OBJ_TYPE_VAR_REF) {
         if (Y_IS((void *)p))
-            y_promote_now((JSObject *)p);
+            y_promote_kept((void *)p);
         return;
     }
     if ((uintptr_t)pval < p + offsetof(JSObject, u))
         return;
     if ((*(JSProperty **)(p + offsetof(JSObject, prop)) == (JSProperty *)(p + offsetof(JSObject, u)) ||
          ((JSObject *)p)->class_id == JS_CLASS_BYTECODE_FUNCTION || ((JSObject *)p)->class_id == JS_CLASS_BOUND_FUNCTION) && Y_IS((void *)p))
-        y_promote_now((JSObject *)p);
+        y_promote_kept((void *)p);
 }
 static inline void y_slot_touch(JSValue *pval) { if (unlikely(Y_REG(pval))) y_slot_touch_slow(pval); }
 static size_t js_drc_slack_min = (size_t)4 << 20;
