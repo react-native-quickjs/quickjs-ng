@@ -1148,6 +1148,153 @@ static void js_jit_bt_builtins(JSRuntime *rt, JSRegBtFrame *bt, int nb)
     }
 }
 
+#if JS_ENABLE_DEBUGGER
+/* The debugger's walk (js_debug_walk_next): the next function that runs in compiled code and is further in than the interpreter's frame the walk
+   comes to next. */
+static bool js_jit_debug_step(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out)
+{
+    const JSJitCode *co;
+    const JSJitSnap *s;
+    uint32_t pos, vals;
+    int op;
+
+    (void)rt;
+    for (;;) {
+        if (!w->in_act) {
+            if (w->act == NULL || ((w->it.light != NULL || w->it.sf != NULL) && !js_jit_act_at(w->act, w->it.light, w->it.light ? NULL : w->it.sf)))
+                return false;
+            w->fp = jit_act_top(w->act, w->inner);
+            w->in_act = true;
+            w->in_frame = false;
+        }
+        if (!w->in_frame) {
+            if (!jit_frame_ok(w->fp)) {
+                w->inner = w->act;
+                w->act = w->act->prev;
+                w->in_act = false;
+                continue;
+            }
+            co = (const JSJitCode *)w->fp[-1];
+            if (co == NULL) {
+                w->fp = (void **)w->fp[0];      /* its functions have interpreter frames by now */
+                continue;
+            }
+            w->pos = co->sites[(uint32_t)(uintptr_t)w->fp[-2]].bt;
+            w->vals = co->sites[(uint32_t)(uintptr_t)w->fp[-2]].snap;
+            w->in_frame = true;
+        }
+        if (w->pos == JN_NONE) {
+            w->fp = (void **)w->fp[0];
+            w->in_frame = false;
+            continue;
+        }
+        co = (const JSJitCode *)w->fp[-1];
+        pos = w->pos;
+        vals = w->vals;
+        s = &co->snaps[pos];
+        w->pos = s->parent;
+        if (vals != JN_NONE) {
+            w->vals = co->snaps[vals].parent;
+            if (co->snaps[vals].fn != s->fn)
+                vals = JN_NONE;
+        }
+        memset(out, 0, sizeof(*out));
+        out->co = co;
+        out->fp = w->fp;
+        out->pos = pos;
+        out->vals = vals;
+        if (s->parent == JN_NONE && co->framed) {
+            w->act->f->cap_ip = co->fns[s->fn]->regvm_code + s->cur_pc;     /* the interpreter's frame is the entry for this one */
+            w->under = *out;
+            continue;
+        }
+        out->cb = co->fns[s->fn];
+        op = out->cb->regvm_code[s->cur_pc];
+        /* `return f()` gives its frame up when both its caller and `f` are JS functions */
+        if ((op == ROP_tail_call || op == ROP_tail_call_method) && w->after_js && (s->parent != JN_NONE || jit_frame_ok((void **)w->fp[0]) || w->act->js))
+            continue;
+        w->after_js = true;
+        return true;
+    }
+}
+
+/* Is it the JS version of a builtin? */
+static bool js_jit_debug_builtin(const JSFunctionBytecode *b)
+{
+    return b->jit != NULL && b->jit->state == JIT_REFUSED && b->jit->sup == 4;
+}
+
+static int js_jit_debug_pc(const JSDebugFrame *f) { return (int)((const JSJitCode *)f->co)->snaps[f->pos].cur_pc; }
+
+static JSValue js_jit_debug_callee(const JSDebugFrame *f)
+{
+    const JSJitCode *co = (const JSJitCode *)f->co;
+    JSValue v = jit_loc(co, co->snaps[f->pos].callee, f->fp, NULL, NULL, NULL, 0);
+
+    return jit_bc_of(v) == f->cb ? v : JS_UNDEFINED;
+}
+
+/* Does the function assign to its argument `i`? */
+static bool jit_debug_sets_arg(JSRuntime *rt, const JSFunctionBytecode *b, uint32_t i)
+{
+    int pc, n;
+
+    for (pc = 0; pc < b->regvm_len; pc += 1 + n) {
+        int op = b->regvm_code[pc];
+
+        if ((op == ROP_put_arg || op == ROP_put_arg_xfer) && get_u16(b->regvm_code + pc + 1) == i)
+            return true;
+        n = regvm_rop_wsize(rt->regvm_rop_info, op);
+        if (n < 0)
+            return true;
+    }
+    return false;
+}
+
+/* The arguments and variables that can be told while the function runs in compiled code, into `out`; the others stay as they are. `args` and `vars`: what
+   the interpreter's frame under it has, whose captured variables are the real ones. */
+static void js_jit_debug_values(JSRuntime *rt, const JSDebugFrame *f, const JSFunctionBytecode *b, const JSValue *args, const JSValue *vars, int nvars, JSValue *out)
+{
+    const JSJitCode *co = (const JSJitCode *)f->co;
+    const uint32_t *w;
+    uint32_t i, na = b->arg_count;
+
+    if (co->snaps[f->pos].parent == JN_NONE) {
+        for (i = 0; i < na; i++)
+            if (b->vardefs[i].is_captured ? f->cb == NULL : !jit_debug_sets_arg(rt, b, i))
+                out[i] = (f->cb == NULL ? args : JIT_ARGS(f->fp))[i];
+        for (i = 0; f->cb == NULL && (int)i < nvars; i++)
+            if (b->vardefs[na + i].is_captured)
+                out[na + i] = vars[i];
+    }
+    if (f->vals == JN_NONE)
+        return;
+    w = &co->words[co->snaps[f->vals].first];
+    for (i = 0; i < co->snaps[f->vals].n; i++, w += 2) {
+        uint32_t d = JD_IDX(w[0]);
+        int kind = JLOC_KIND(w[1]);
+        JSValue v;
+
+        /* what is not in memory cannot be told */
+        if (kind == JL_GPR || kind == JL_FPR || kind == JL_VOBJ || JD_KIND(w[0]) == JD_REG)
+            continue;
+        v = jit_loc(co, w[1], f->fp, NULL, NULL, NULL, 0);
+        if (JD_KIND(w[0]) == JD_MORE) {
+            d = JD_IDX2(w[0]);
+            if (JD_KIND2(w[0]) == JD_CELLV && d < b->var_count)
+                out[na + d] = *((JSVarRef *)JS_VALUE_GET_PTR(v))->pvalue;
+            else if (JD_KIND2(w[0]) == JD_CELLA && d < na)
+                out[d] = *((JSVarRef *)JS_VALUE_GET_PTR(v))->pvalue;
+        } else if (JD_KIND(w[0]) == JD_VAR) {
+            if (d < b->var_count)
+                out[na + d] = v;
+        } else if (d < na) {
+            out[d] = v;
+        }
+    }
+}
+#endif
+
 /* ---- entering ---- */
 
 /* Is there too little of the C stack left for compiled code? The interpreter runs the call then. The entry tests the limit again, with the
@@ -2629,10 +2776,26 @@ static JSJitFn *jit_fn(JSRuntime *rt, JSFunctionBytecode *b)
     return jf;
 }
 
-/* May this function have code of its own at all? */
-static int jit_eligible(const JSFunctionBytecode *b)
+/* Has a debugger to stop in the function? Then the interpreter runs it. A `debugger` statement counts as long as somebody hears of it. */
+static bool jit_has_stops(JSFunctionBytecode *b)
 {
-    return b->regvm_code != NULL && b->regvm_compiled && !b->is_lazy && b->aot_fn == NULL && b->realm != NULL &&
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(!b->has_stops && b->realm != NULL && b->realm->debug_trace != NULL && b->regvm_code != NULL && b->regvm_len <= JJ_OPT_MAX_LEN)) {
+        const JSRegRopInfo *ri = b->realm->rt->regvm_rop_info;
+        int pc, n;
+
+        for (pc = 0; pc < b->regvm_len && (n = regvm_rop_wsize(ri, b->regvm_code[pc])) >= 0; pc += 1 + n)
+            if (b->regvm_code[pc] == ROP_debug && b->regvm_code[pc + 1] == JS_DEBUG_TRACE_DEBUGGER_STMT)
+                b->has_stops = 1;
+    }
+#endif
+    return b->has_stops;
+}
+
+/* May this function have code of its own at all? */
+static int jit_eligible(JSFunctionBytecode *b)
+{
+    return !jit_has_stops(b) && b->regvm_code != NULL && b->regvm_compiled && !b->is_lazy && b->aot_fn == NULL && b->realm != NULL &&
            b->regvm_len <= JJ_OPT_MAX_LEN && b->arg_count <= JJ_MAX_CALL_ARGS;
 }
 
@@ -2713,6 +2876,11 @@ static void jit_heat(JSContext *ctx, JSFunctionBytecode *b, JSRegRun *f)
         jit_form(rt, b)->free = JIT_WAIT_FREE;      /* it stayed hot: those of its form are worth their code */
     jf->in_loop = f != NULL;
     if (jf->state == JIT_COLD) {
+        if (jit_has_stops(b)) {
+            jf->state = JIT_REFUSED;
+            js_jit_set_tab(rt, b);
+            return;
+        }
         if (!jf->base_tried) {
             jf->base_tried = 1;
             js_jit_base_make(rt->jit, b);

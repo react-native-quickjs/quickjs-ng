@@ -934,6 +934,12 @@ JS_EXTERN JSValue JS_GetFunctionProto(JSContext *ctx);
    will not invoke the callback.  In practice, install the handler before
    evaluating any application code.
 
+   The JIT and code compiled ahead of time leave functions parsed with a
+   handler installed to the interpreter, which stops in them; all others run
+   as fast as without a debugger.  A `debugger` statement of a function that
+   was parsed before is met as long as the function had not been compiled
+   when the handler was installed.
+
    'filename' and 'funcname' are JSAtom values identifying the source file
    and enclosing function name.  They are valid only for the duration of
    the callback; call JS_DupAtom() if you need to retain them.  Either
@@ -990,7 +996,8 @@ JS_EXTERN int JS_GetStackDepth(JSContext *ctx);
    *pcount is set to 0.  Returns -1 on exception.
 
    The returned array contains arguments first, then locals, then any closure
-   variables captured from enclosing scopes (with `is_closure = true`). */
+   variables captured from enclosing scopes (with `is_closure = true`).
+   A variable that optimized code keeps no value of is `undefined`. */
 JS_EXTERN int JS_GetLocalVariablesAtLevel(JSContext *ctx, int level,
                                           JSDebugLocalVar **pvars,
                                           int *pcount);
@@ -1000,7 +1007,8 @@ JS_EXTERN void JS_FreeLocalVariables(JSContext *ctx, JSDebugLocalVar *vars, int 
 
 /* Set a local or closure variable in a stack frame by name.
    Returns 0 on success, -1 if the variable is not found, -2 if it is a const
-   binding (read-only), or -3 on type/argument errors. */
+   binding (read-only), or -3 on type/argument errors. The own variables of a
+   function that runs in optimized code cannot be set (-1). */
 JS_EXTERN int JS_SetVariableAtLevel(JSContext *ctx, int level,
                                     const char *name, JSValue value);
 
@@ -1028,6 +1036,8 @@ typedef struct JSDebugFrameInfo {
     int line;          /* 1-based, or -1 */
     int col;           /* 1-based, or -1 */
     bool is_native;    /* true for a C function frame */
+    JSContext *realm;  /* borrowed: the context of the function, which is the
+                          one to evaluate in this frame with; NULL if native */
 } JSDebugFrameInfo;
 
 /* Fill *info for the frame at `level` (0 = the innermost frame, 1 = its

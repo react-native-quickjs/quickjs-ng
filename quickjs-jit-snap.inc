@@ -469,7 +469,18 @@ static void js_jit_selfs_init(JSJit *J, JSContext *ctx)
         JS_FreeValueRT(ctx->rt, J->selfb[k]);
         J->selfb[k] = JS_UNDEFINED;
     }
-    arr = JS_Eval(ctx, js_jit_self_src, sizeof(js_jit_self_src) - 1, "<builtin>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT);
+    {
+#if JS_ENABLE_DEBUGGER
+        /* no debugger stops in the engine's own functions */
+        JSDebugTraceFunc *trace = ctx->debug_trace;
+
+        ctx->debug_trace = NULL;
+#endif
+        arr = JS_Eval(ctx, js_jit_self_src, sizeof(js_jit_self_src) - 1, "<builtin>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT);
+#if JS_ENABLE_DEBUGGER
+        ctx->debug_trace = trace;
+#endif
+    }
     if (JS_IsException(arr)) {
         JS_FreeValue(ctx, JS_GetException(ctx));
         return;
@@ -905,7 +916,7 @@ static int32_t take_fn(JSContext *ctx, JSJitJob *job, JSFunctionBytecode *b, int
     if (in->nfns == JJ_MAX_FNS)
         return -1;
     if (in->nfns != 0) {
-        if (b->realm != ctx || b->is_lazy || b->regvm_code == NULL || b->regvm_len > (self == 1 ? JJ_INL_SELF : b->jit != NULL && b->jit->watched ? JJ_INL_WATCHED : self == 2 ? JJ_INL_CTOR : JJ_INL_MAX) || (!js_jit_light(b) && !jit_framable(b)) ||
+        if (b->has_stops || b->realm != ctx || b->is_lazy || b->regvm_code == NULL || b->regvm_len > (self == 1 ? JJ_INL_SELF : b->jit != NULL && b->jit->watched ? JJ_INL_WATCHED : self == 2 ? JJ_INL_CTOR : JJ_INL_MAX) || (!js_jit_light(b) && !jit_framable(b)) ||
             b->func_kind != JS_FUNC_NORMAL || b->arg_count > JJ_MAX_CALL_ARGS ||
             job->bytes > 10 * JJ_INL_TOTAL)
             return -1;
