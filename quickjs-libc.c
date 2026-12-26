@@ -2418,6 +2418,7 @@ static JSValue js_os_signal(JSContext *ctx, JSValueConst this_val,
             if (!sh)
                 return JS_EXCEPTION;
             sh->sig_num = sig_num;
+            sh->func = JS_UNDEFINED;
             list_add_tail(&sh->link, &ts->os_signal_handlers);
         }
         JS_FreeValue(ctx, sh->func);
