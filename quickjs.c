@@ -10473,13 +10473,48 @@ static int memcmp16(const uint16_t *src1, const uint16_t *src2, int len)
     return 0;
 }
 
+/* memcmp of at most 16 bytes: two loads from each side, which overlap when there are fewer. */
+static inline __attribute__((always_inline)) int js_short_memcmp(const uint8_t *a, const uint8_t *b, uint32_t len)
+{
+    uint64_t x, y;
+
+    if (len >= 8) {
+        x = get_u64(a);
+        y = get_u64(b);
+        if (x == y) {
+            x = get_u64(a + len - 8);
+            y = get_u64(b + len - 8);
+        }
+    } else if (len >= 4) {
+        x = get_u32(a);
+        y = get_u32(b);
+        if (x == y) {
+            x = get_u32(a + len - 4);
+            y = get_u32(b + len - 4);
+        }
+    } else {
+        for (; len != 0; len--, a++, b++)
+            if (*a != *b)
+                return *a < *b ? -1 : 1;
+        return 0;
+    }
+    if (x == y)
+        return 0;
+    if (!is_be()) {
+        /* the first byte that differs decides: the lowest one, which this makes the highest */
+        x = bswap64(x);
+        y = bswap64(y);
+    }
+    return x < y ? -1 : 1;
+}
+
 static int js_string_memcmp(JSString *p1, JSString *p2, int len)
 {
     int res;
 
     if (likely(!p1->is_wide_char)) {
         if (likely(!p2->is_wide_char))
-            res = memcmp(str8(p1), str8(p2), len);
+            res = len <= 16 ? js_short_memcmp(str8(p1), str8(p2), (uint32_t)len) : memcmp(str8(p1), str8(p2), len);
         else
             res = -memcmp16_8(str16(p2), str8(p1), len);
     } else {
