@@ -656,6 +656,21 @@ static int jit_own_index(const JSFunctionBytecode *c, int i)
     return -1;
 }
 
+/*
+ * The size class of the nursery whose cells hold a function object with `room` words of properties and captured variables. Above 12 words these
+ * are the cells of plain objects with 16, 24 and 31 fields, which begin inside what a function object is without its properties, and then those
+ * of arrays with 32 elements and one property.
+ */
+#define JIT_FN_ROOM_MAX 33
+#define JIT_FN_ROOM_LESS ((uint32_t)((sizeof(JSObject) - offsetof(JSObject, u) + 7) / 8))
+#define JIT_FN_CLS_LONG (Y_CLS_LONG + 3)
+static_assert(JS_CLOSURE_INLINE_REFS + 3 <= JIT_FN_ROOM_MAX, "a function with its variables in one block fits");
+static inline __attribute__((always_inline)) uint32_t jit_room_class(uint32_t room)
+{
+    return room <= 4 ? 13 : room <= 8 ? 14 : room <= 12 ? 15 : room <= 16 - JIT_FN_ROOM_LESS ? 21 : room <= 24 - JIT_FN_ROOM_LESS ? 22 :
+           room <= 31 - JIT_FN_ROOM_LESS ? 23 : JIT_FN_CLS_LONG;
+}
+
 /* The nursery's size class for function objects of `c`; 0: they are ordinary ones. */
 static inline uint32_t jit_young_class(JSContext *ctx, JSFunctionBytecode *c, JSShape *sh)
 {
@@ -663,10 +678,10 @@ static inline uint32_t jit_young_class(JSContext *ctx, JSFunctionBytecode *c, JS
     JSAtomStruct *name = ctx->rt->atom_array[c->func_name == JS_ATOM_NULL ? JS_ATOM_empty_string : __JS_AtomIsTaggedInt(c->func_name) ? JS_ATOM_NULL :
                                              c->func_name];
 
-    if (c->jit_clos < 2 || c->need_home_object || room > 12 || sh->prop_size > JS_OBJ_INLINE_PROPS || !JS_RELAXED_LOAD(y_interp_on) || !y_mine(ctx) ||
+    if (c->jit_clos < 2 || c->need_home_object || c->closure_var_count > JS_CLOSURE_INLINE_REFS || room > JIT_FN_ROOM_MAX || sh->prop_size > JS_OBJ_INLINE_PROPS || !JS_RELAXED_LOAD(y_interp_on) || !y_mine(ctx) ||
         name == NULL || name->atom_type != JS_ATOM_TYPE_STRING || ctx->rt->class_array[JS_CLASS_BYTECODE_FUNCTION].exotic)
         return 0;
-    return room <= 4 ? 13 : room <= 8 ? 14 : 15;
+    return jit_room_class(room);
 }
 
 /* Write the function object of `c` into a cell of the nursery, whose first word is `head`. */
@@ -716,9 +731,21 @@ static inline JSObject *jit_young_function(JSContext *ctx, JSFunctionBytecode *c
     if (unlikely(ys->pre) && (++ys->tick & 63))
         return NULL;
     if (unlikely((uintptr_t)yk->bump + yk->stride > (uintptr_t)yk->end)) {
-        if (!bsis[cls - 13])
-            bsis[cls - 13] = (uint8_t)(arena_get_size_index(sizeof(JSMallocBlockHeader) + sizeof(JSObject) + (4 + 4 * (cls - 13)) * 8) + 1);
-        if (!qjs_y_refill(ctx, cls, bsis[cls - 13] - 1, JS_PLAIN_GCBYTE()))
+        uint32_t bsi;
+
+        if (cls <= 15) {
+            if (!bsis[cls - 13])
+                bsis[cls - 13] = (uint8_t)(arena_get_size_index(sizeof(JSMallocBlockHeader) + sizeof(JSObject) + (4 + 4 * (cls - 13)) * 8) + 1);
+            bsi = bsis[cls - 13] - 1u;
+        } else if (cls == JIT_FN_CLS_LONG) {
+            assert(y_long_room[JIT_FN_CLS_LONG - Y_CLS_LONG] == 32);
+            bsi = (uint32_t)arena_get_size_index(sizeof(JSMallocBlockHeader) + sizeof(JSObject) + JIT_FN_ROOM_MAX * 8);
+        } else {
+            bsi = JS_RELAXED_LOAD(js_plain_obj_bsi[cls == 21 ? 16 : cls == 22 ? 24 : 31]);
+        }
+        if (bsi >= JS_ARENA_BLOCK_SIZE_COUNT)
+            return NULL;
+        if (!qjs_y_refill(ctx, cls, bsi, JS_PLAIN_GCBYTE()))
             return NULL;
     }
     ys->made++;
@@ -745,9 +772,9 @@ static inline __attribute__((always_inline)) JSObject *jit_quick_closure(JSConte
                  sh->proto != object_or_null(realm->class_proto[JS_CLASS_BYTECODE_FUNCTION]) || ctx->rt->class_array[JS_CLASS_BYTECODE_FUNCTION].exotic))
         return NULL;
     room = (uint32_t)sh->prop_size + nref;
-    if (unlikely(room > 12))
+    if (unlikely(nref > JS_CLOSURE_INLINE_REFS || room > JIT_FN_ROOM_MAX))
         return NULL;
-    yk = &qjs_ycls[room <= 4 ? 13 : room <= 8 ? 14 : 15];
+    yk = &qjs_ycls[jit_room_class(room)];
     cell = yk->bump;
     if (unlikely((uintptr_t)cell + yk->stride > (uintptr_t)yk->end))
         return NULL;

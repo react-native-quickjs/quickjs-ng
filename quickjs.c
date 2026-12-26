@@ -6135,7 +6135,7 @@ typedef struct YCls { uint8_t *bump, *end; uint64_t hdrw; uint32_t stride, ready
 _Static_assert(sizeof(YCls) == 64, "YCls size matches the prelude");
 /* size classes: 0..4 plain objects of that many inline fields, 5..12 young arrays (4 + count), 16..19 plain objects of 5..8 fields (11 + room), as compiled class instances,
    13..15 function objects with room for 4, 8 and 12 words behind them: properties and captured variables, or what a bound function binds,
-   20..23 plain objects of up to 12, 16, 24 and 31 fields (y_plain_cls), 24..27 match results with room for 2, 4, 6 and 8 captures */
+   20..23 plain objects of up to 12, 16, 24 and 31 fields (y_plain_cls), 21..23 also function objects with more words (jit_room_class), 24..27 match results with room for 2, 4, 6 and 8 captures */
 #define Y_NCLS 41
 #define Y_CLS_CELL 28          /* the cells of captured variables that compiled code makes */
 #define Y_CLS_LONG 29          /* arrays of up to 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512 and 1024 elements (y_long_room): larger than the blocks of the arena */
@@ -32512,7 +32512,7 @@ static no_inline void js_aot_closure_body(JSContext *ctx, JSFunctionBytecode *b)
 #endif
 
 /* A closure with at most this many variable references holds them behind its properties, in one block. */
-#define JS_CLOSURE_INLINE_REFS 12
+#define JS_CLOSURE_INLINE_REFS 30
 
 /* With no frame (sf NULL), an argument variable is captured from cap_args (cap_argc values, undefined past them) as a detached
    reference holding its value: exact for a creator that never writes the variable, whose closures never write it either. */
