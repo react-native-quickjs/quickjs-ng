@@ -363,7 +363,7 @@ static uint32_t view_access(JB *jb, int id, uint32_t thisv, const uint32_t *args
     JGraph *g = jb->g;
     int put = id >= JI_DVSET, kind = id - (put ? JI_DVSET : JI_DVGET) + TA_I8, fb = jb->inst->fn->fb[jb->pc];
     int size = kind == TA_F64 ? 8 : kind >= TA_I32 ? 4 : kind >= TA_I16 ? 2 : 1, swap = size > 1;
-    uint32_t o, k, n, e, v = JN_NONE, r;
+    uint32_t o, k, n, e, v = JN_NONE, r, little = JN_NONE;
 
     if (argc < 1 + put || jb->effect || (fb & (JF_NONNUM | JF_TYPE | JF_SHAPE | JF_BOUNDS)) || !(jj_at(g, thisv)->type & JT_OBJ) || !(jj_at(g, args[0])->type & JT_NUM) ||
         (put && (!(jj_at(g, args[1])->type & JT_NUM) || g->lay->ta_frozen)))
@@ -375,12 +375,16 @@ static uint32_t view_access(JB *jb, int id, uint32_t thisv, const uint32_t *args
             swap = x->aux == 0;
         else if (x->op == J_CONST && (g->consts.v[x->aux] == JJ_TRUE || g->consts.v[x->aux] == JJ_FALSE || g->consts.v[x->aux] == JJ_UNDEFINED))
             swap = g->consts.v[x->aux] != JJ_TRUE;
+        else if (!(put && kind >= TA_F32))
+            little = args[1 + put];             /* known when it runs: both orders are made and one is taken */
         else
             return JN_NONE;
     }
     o = jb_obj(jb, thisv);
     if (jb->dead)
         return o;
+    if (little != JN_NONE)
+        little = jb_truth(jb, little);
     jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o, JN_NONE, g->lay->cls_dataview, JX_SHAPE);
     k = jb_int(jb, args[0]);
     if (put && !jb->dead)
@@ -396,10 +400,17 @@ static uint32_t view_access(JB *jb, int id, uint32_t thisv, const uint32_t *args
     }
     e = jb_node(jb, J_LOAD_ELEMS, R_PTR, 0, o, JN_NONE, JN_NONE, 0);
     if (!put) {
-        r = jb_node(jb, J_DV_LD, kind >= TA_F32 ? R_F64 : R_I32, kind >= TA_F32 ? JT_DBL : JT_INT, e, k, o, (uint32_t)(kind | swap << 8));
+        r = jb_node(jb, J_DV_LD, kind >= TA_F32 ? R_F64 : R_I32, kind >= TA_F32 ? JT_DBL : JT_INT, e, k, o, (uint32_t)(kind | (swap && little == JN_NONE) << 8));
+        if (little != JN_NONE)
+            r = kind >= TA_F32 ? jb_node(jb, J_LSEL, R_F64, JT_DBL, little, r, jb_node(jb, J_DV_LD, R_F64, JT_DBL, e, k, o, (uint32_t)(kind | 1 << 8)), 0) :
+                jb_node(jb, J_LSEL, R_I32, JT_INT, little, r, jb_node(jb, J_DV_SWAP, R_I32, JT_INT, r, JN_NONE, JN_NONE, (uint32_t)kind), 0);
         if (kind == TA_U32)
             r = jb_node(jb, J_U32_TO_F64, R_F64, JT_NUM, r, JN_NONE, JN_NONE, 0);
         return r;
+    }
+    if (little != JN_NONE) {
+        v = jb_node(jb, J_LSEL, R_I32, JT_INT, little, v, jb_node(jb, J_DV_SWAP, R_I32, JT_INT, v, JN_NONE, JN_NONE, (uint32_t)kind), 0);
+        swap = 0;
     }
     jb_node(jb, J_DV_ST, R_NONE, 0, e, k, v, (uint32_t)(kind | swap << 8));
     if (!g->failed) {

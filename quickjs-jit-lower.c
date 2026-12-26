@@ -4489,6 +4489,13 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         gput(l, n, d);
         break;
     }
+    case J_DV_SWAP:
+        d = gdst(l, n, JR_S0);
+        ja_bits(A, JB_SWAP, 0, d, gp(l, x->in[0], JR_S0));
+        if (x->aux <= TA_U16)
+            ja_opi(A, x->aux == TA_I16 ? JA_SAR : JA_SHR, 0, d, d, 16);
+        gput(l, n, d);
+        break;
     case J_DV_ST: {
         int kind = (int)(x->aux & 255), swap = (int)(x->aux >> 8), v;
 

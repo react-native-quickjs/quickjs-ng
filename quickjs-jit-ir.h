@@ -628,6 +628,7 @@ enum {
     X(LOAD_TA, R_I32, E_ELEMS, 0, OF_PURE) /* aux: TA_*; float kinds give R_F64 */ \
     X(DV_LD, R_I32, E_ELEMS, 0, 0) /* bytes, offset, the view; aux: TA_* | swap the bytes << 8; float kinds give R_F64. Behind its checks */ \
     X(DV_ST, R_NONE, 0, E_ELEMS | E_KEEP, 0) /* bytes, offset, value; aux as above */ \
+    X(DV_SWAP, R_I32, 0, 0, OF_PURE) /* the int as it is stored in the other order of bytes; aux: TA_* */ \
     X(STORE_TA, R_NONE, 0, E_ELEMS | E_KEEP, 0) \
     X(STORE_NUM, R_NONE, 0, E_ELEMS | E_KEEP, 0) /* elements, index, value: a number over a number; aux 1: an int over an int, whose tag stays */ \
     X(STORE_SLOT, R_NONE, 0, E_SLOT | E_KEEP, OF_COLD) /* object, value; aux: offset */ \
