@@ -7402,6 +7402,18 @@ static inline void set_value(JSContext *ctx, JSValue *pval, JSValue new_val)
     JS_FreeValue(ctx, old_val);
 }
 
+/* set_value for an argument, a local or an operand of a frame. The young region holds only objects and variable references, so no frame is in
+   it, neither one on the native stack nor a coroutine's, whose block comes from js_malloc: there is no cell to promote, and set_value's
+   test would cost every call, as the compiler computes its masks when a function is entered. A variable reached through a JSVarRef can be
+   in the region and needs set_value. */
+static inline void set_frame_value(JSContext *ctx, JSValue *pval, JSValue new_val)
+{
+    JSValue old_val = *pval;
+
+    *pval = new_val;
+    JS_FreeValue(ctx, old_val);
+}
+
 static inline bool js_array_slot_is_hole(JSValueConst v)
 {
 #if QJS_NAN_BOXING64
@@ -54038,7 +54050,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 int idx;
                 idx = get_u16(pc);
                 pc += 2;
-                set_value(ctx, &var_buf[idx], sp[-1]);
+                set_frame_value(ctx, &var_buf[idx], sp[-1]);
                 sp--;
             }
             BREAK;
@@ -54047,7 +54059,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 int idx;
                 idx = get_u16(pc);
                 pc += 2;
-                set_value(ctx, &var_buf[idx], js_dup(sp[-1]));
+                set_frame_value(ctx, &var_buf[idx], js_dup(sp[-1]));
             }
             BREAK;
         CASE(OP_get_arg):
@@ -54064,7 +54076,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 int idx;
                 idx = get_u16(pc);
                 pc += 2;
-                set_value(ctx, &arg_buf[idx], sp[-1]);
+                set_frame_value(ctx, &arg_buf[idx], sp[-1]);
                 sp--;
             }
             BREAK;
@@ -54073,13 +54085,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 int idx;
                 idx = get_u16(pc);
                 pc += 2;
-                set_value(ctx, &arg_buf[idx], js_dup(sp[-1]));
+                set_frame_value(ctx, &arg_buf[idx], js_dup(sp[-1]));
             }
             BREAK;
 
         CASE(OP_get_loc8): *sp++ = js_dup(var_buf[*pc++]); BREAK;
-        CASE(OP_put_loc8): set_value(ctx, &var_buf[*pc++], *--sp); BREAK;
-        CASE(OP_set_loc8): set_value(ctx, &var_buf[*pc++], js_dup(sp[-1])); BREAK;
+        CASE(OP_put_loc8): set_frame_value(ctx, &var_buf[*pc++], *--sp); BREAK;
+        CASE(OP_set_loc8): set_frame_value(ctx, &var_buf[*pc++], js_dup(sp[-1])); BREAK;
 
         // Observation: get_loc0 and get_loc1 are individually very
         // frequent opcodes _and_ they are very often paired together,
@@ -54237,20 +54249,20 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_get_loc1): *sp++ = js_dup(var_buf[1]); BREAK;
         CASE(OP_get_loc2): *sp++ = js_dup(var_buf[2]); BREAK;
         CASE(OP_get_loc3): *sp++ = js_dup(var_buf[3]); BREAK;
-        CASE(OP_put_loc0): set_value(ctx, &var_buf[0], *--sp); BREAK;
-        CASE(OP_put_loc1): set_value(ctx, &var_buf[1], *--sp); BREAK;
-        CASE(OP_put_loc2): set_value(ctx, &var_buf[2], *--sp); BREAK;
-        CASE(OP_put_loc3): set_value(ctx, &var_buf[3], *--sp); BREAK;
-        CASE(OP_set_loc0): set_value(ctx, &var_buf[0], js_dup(sp[-1])); BREAK;
-        CASE(OP_set_loc1): set_value(ctx, &var_buf[1], js_dup(sp[-1])); BREAK;
-        CASE(OP_set_loc2): set_value(ctx, &var_buf[2], js_dup(sp[-1])); BREAK;
-        CASE(OP_set_loc3): set_value(ctx, &var_buf[3], js_dup(sp[-1])); BREAK;
+        CASE(OP_put_loc0): set_frame_value(ctx, &var_buf[0], *--sp); BREAK;
+        CASE(OP_put_loc1): set_frame_value(ctx, &var_buf[1], *--sp); BREAK;
+        CASE(OP_put_loc2): set_frame_value(ctx, &var_buf[2], *--sp); BREAK;
+        CASE(OP_put_loc3): set_frame_value(ctx, &var_buf[3], *--sp); BREAK;
+        CASE(OP_set_loc0): set_frame_value(ctx, &var_buf[0], js_dup(sp[-1])); BREAK;
+        CASE(OP_set_loc1): set_frame_value(ctx, &var_buf[1], js_dup(sp[-1])); BREAK;
+        CASE(OP_set_loc2): set_frame_value(ctx, &var_buf[2], js_dup(sp[-1])); BREAK;
+        CASE(OP_set_loc3): set_frame_value(ctx, &var_buf[3], js_dup(sp[-1])); BREAK;
         CASE(OP_get_arg0): *sp++ = js_dup(arg_buf[0]); BREAK;
         CASE(OP_get_arg1): *sp++ = js_dup(arg_buf[1]); BREAK;
         CASE(OP_get_arg2): *sp++ = js_dup(arg_buf[2]); BREAK;
         CASE(OP_get_arg3): *sp++ = js_dup(arg_buf[3]); BREAK;
-        CASE(OP_put_arg0): set_value(ctx, &arg_buf[0], *--sp); BREAK;
-        CASE(OP_set_arg0): set_value(ctx, &arg_buf[0], js_dup(sp[-1])); BREAK;
+        CASE(OP_put_arg0): set_frame_value(ctx, &arg_buf[0], *--sp); BREAK;
+        CASE(OP_set_arg0): set_frame_value(ctx, &arg_buf[0], js_dup(sp[-1])); BREAK;
         CASE(OP_reserved2):
         CASE(OP_get_var_ref0): *sp++ = js_dup(*var_refs[0]->pvalue); BREAK;
         CASE(OP_get_var_ref1): *sp++ = js_dup(*var_refs[1]->pvalue); BREAK;
@@ -54333,7 +54345,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 int idx;
                 idx = get_u16(pc);
                 pc += 2;
-                set_value(ctx, &var_buf[idx], JS_UNINITIALIZED);
+                set_frame_value(ctx, &var_buf[idx], JS_UNINITIALIZED);
             }
             BREAK;
         CASE(OP_get_loc_check):
@@ -54360,7 +54372,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                                          false);
                     goto exception;
                 }
-                set_value(ctx, &var_buf[idx], sp[-1]);
+                set_frame_value(ctx, &var_buf[idx], sp[-1]);
                 sp--;
             }
             BREAK;
@@ -54374,7 +54386,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                            "'this' can be initialized only once");
                     goto exception;
                 }
-                set_value(ctx, &var_buf[idx], sp[-1]);
+                set_frame_value(ctx, &var_buf[idx], sp[-1]);
                 sp--;
             }
             BREAK;
@@ -55844,7 +55856,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     op1 = JS_ConcatString(ctx, js_dup(*pv), op1);
                     if (JS_IsException(op1))
                         goto exception;
-                    set_value(ctx, pv, op1);
+                    set_frame_value(ctx, pv, op1);
                 } else {
                     JSValue ops[2];
                     /* In case of exception, js_add_slow frees ops[0]
@@ -55855,7 +55867,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     sp--;
                     if (js_add_slow(ctx, ops + 2))
                         goto exception;
-                    set_value(ctx, pv, ops[0]);
+                    set_frame_value(ctx, pv, ops[0]);
                 }
             }
             BREAK;
@@ -56143,7 +56155,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     op1 = js_dup(op1);
                     if (js_unary_arith_slow(ctx, &op1 + 1, OP_inc))
                         goto exception;
-                    set_value(ctx, &var_buf[idx], op1);
+                    set_frame_value(ctx, &var_buf[idx], op1);
                 }
             }
             BREAK;
@@ -56169,7 +56181,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     op1 = js_dup(op1);
                     if (js_unary_arith_slow(ctx, &op1 + 1, OP_dec))
                         goto exception;
-                    set_value(ctx, &var_buf[idx], op1);
+                    set_frame_value(ctx, &var_buf[idx], op1);
                 }
             }
             BREAK;
@@ -56464,7 +56476,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                             if (unlikely(JS_IsException(val)))
                                 goto exception;
                         }
-                        set_value(ctx, &sp[-1], val);
+                        set_frame_value(ctx, &sp[-1], val);
                         break;
                     case OP_with_put_var:
                         /* XXX: check if strict mode */
