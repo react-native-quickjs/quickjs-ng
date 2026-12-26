@@ -23132,6 +23132,11 @@ retry:
                         if (ret < 0)
                             goto fail;
                     typed_array_oob:
+                        /* a name that `with` found is gone, and behind it no index of a typed array counts as one */
+                        if (unlikely(flags & JS_PROP_NO_ADD)) {
+                            JS_ThrowReferenceErrorNotDefined(ctx, prop);
+                            goto fail;
+                        }
                         /* [[Set]] (10.4.5.5): an out-of-bounds or non-canonical
                            integer index only coerces the value (step i, via
                            TypedArraySetElement) when the receiver is the typed
