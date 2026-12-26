@@ -1211,6 +1211,7 @@ struct JSRuntime {
     /* Set by JS_FreeRuntime for its final collection: this runtime scans no native stack (every word on it is stale). A field of the runtime, not a
        process-wide variable: two threads tearing down their runtimes at once must not see each other's flag. */
     bool ss_final;
+    struct JSJoining *joining; /* the arrays that Array.prototype.join is at work on, the last one first */
 #if QJS_REGVM
     JSRegRopInfo regvm_rop_info[ROP_COUNT];
 #endif
@@ -111863,12 +111864,18 @@ static JSValue js_array_join_strings(JSContext *ctx, JSObject *ap, int64_t n, JS
     return JS_MKPTR(JS_TAG_STRING, str);
 }
 
+typedef struct JSJoining {
+    struct JSJoining *prev;
+    JSObject *obj;
+} JSJoining;
+
 static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv, int toLocaleString)
 {
     JSValue obj, sep = JS_UNDEFINED, el;
     StringBuffer b_s, *b = &b_s;
     JSString *p = NULL;
+    JSJoining self, *j;
     int64_t i, n;
     int c;
 
@@ -111922,6 +111929,14 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
     }
 #endif
 
+    /* an array that is reached again while its own elements are written gives nothing there */
+    self.obj = JS_VALUE_GET_OBJ(obj);
+    for (j = ctx->rt->joining; j; j = j->prev) {
+        if (j->obj == self.obj)
+            n = 0;
+    }
+    self.prev = ctx->rt->joining;
+    ctx->rt->joining = &self;
     for(i = 0; i < n; i++) {
         if (i > 0) {
             if (c >= 0) {
@@ -111932,19 +111947,22 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
         }
         el = JS_GetPropertyUint32(ctx, obj, i);
         if (JS_IsException(el))
-            goto fail;
+            goto fail_joining;
         if (!JS_IsNull(el) && !JS_IsUndefined(el)) {
             if (toLocaleString) {
                 el = JS_ToLocaleStringFree(ctx, el);
             }
             if (string_buffer_concat_value_free(b, el))
-                goto fail;
+                goto fail_joining;
         }
     }
+    ctx->rt->joining = self.prev;
     JS_FreeValue(ctx, sep);
     JS_FreeValue(ctx, obj);
     return string_buffer_end(b);
 
+fail_joining:
+    ctx->rt->joining = self.prev;
 fail:
     string_buffer_free(b);
     JS_FreeValue(ctx, sep);
