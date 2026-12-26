@@ -1655,7 +1655,7 @@ uint32_t jb_call(JB *jb, int op, int helper, int rep, int type, int n, const uin
     /* an operand that is an integer or an address for the helper itself is wrapped by the caller; every other one is a value */
     for (k = 0; k < n; k++)
         tmp[k] = (args[k] & JB_RAW) ? args[k] & ~JB_RAW : jb_tag(jb, args[k]);
-    jb->ncalls += op == J_CALL_JIT || op == J_CALL_W || op == J_CALL_D || op == J_CALL_N;
+    jb->ncalls += op == J_CALL_JIT || op == J_CALL_W || op == J_CALL_D || op == J_CALL_N || op == J_CALL_F;
     start = g->pool.n;
     for (k = 0; k < n; k++)
         if (!jj_push(g->a, &g->pool, tmp[k]))
@@ -1663,7 +1663,8 @@ uint32_t jb_call(JB *jb, int op, int helper, int rep, int type, int n, const uin
     id = jb_node(jb, op, rep, type, start, (uint32_t)n, JN_NONE, (uint32_t)helper);
     if (g->failed)
         return 0;
-    jb_call_state(jb, id);
+    if (op != J_CALL_F)                     /* that one neither throws nor looks at the stack */
+        jb_call_state(jb, id);
     return id;
 }
 

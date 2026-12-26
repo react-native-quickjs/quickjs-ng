@@ -291,8 +291,8 @@ static int allocate(JGraph *g, JAlloc *al)
                 act[ns++] = c;
             if (f & OF_COLD)
                 al->any_cold = 1;
-            if (jj_windowed(n) || n->op == J_CALL_JIT || n->op == J_CALL_N) {
-                uint32_t w = n->in[1] - 2 + (n->op == J_CALL_N ? ((uint32_t)g->lay->frame_size + 7) / 8 : 0);
+            if (jj_windowed(n) || n->op == J_CALL_JIT || n->op == J_CALL_N || n->op == J_CALL_F) {
+                uint32_t w = n->in[1] - 2 + (n->op == J_CALL_N || n->op == J_CALL_F ? ((uint32_t)g->lay->frame_size + 7) / 8 : 0);
 
                 if (w > out)
                     out = w;
