@@ -14566,8 +14566,11 @@ typedef struct JSLazyHost {
 static JSLazyHost *js_lazy_host(JSProperty *pr);
 static int js_make_lazy_host(JSContext *ctx, JSObject *p, JSAtom prop, JSLazyHost *l);
 static int js_native_data_flags(JSObject *getter);
-/* in JSObject.arr_kind, which only arrays use */
-#define JS_OBJ_IMMUTABLE_PROTO 0x80
+#endif
+#if QJS_EMBED
+#define JS_TEXT_THIS_TWICE "Super constructor may only be called once"
+#else
+#define JS_TEXT_THIS_TWICE "'this' can be initialized only once"
 #endif
 
 static JSContext *js_autoinit_get_realm(JSProperty *pr)
@@ -43251,7 +43254,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_local_check_fail(REGV
 static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_local_check_init_fail(REGVM_ARGS)
 {
     REGVM_CAPTURE_IP();
-    JS_ThrowReferenceError(regvm_caller_realm(f, ctx), "'this' can be initialized only once");
+    JS_ThrowReferenceError(regvm_caller_realm(f, ctx), JS_TEXT_THIS_TWICE);
     T_FAIL();
 }
 
@@ -49538,7 +49541,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 int slot = RD_U16();
                 if (!JS_IsUninitialized(var_buf[slot])) {
                     JS_ThrowReferenceError(caller_ctx,
-                                           "'this' can be initialized only once");
+                                           JS_TEXT_THIS_TWICE);
                     goto exception;
                 }
                 REGVM_NEXT();
@@ -52676,7 +52679,7 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                     int slot = RD_U16();
                     if (!JS_IsUninitialized(f->var_buf[slot])) {
                         JS_ThrowReferenceError(regvm_caller_realm(f, ctx),
-                                               "'this' can be initialized only once");
+                                               JS_TEXT_THIS_TWICE);
                         goto exception;
                     }
                     REGVM_NEXT();
@@ -55856,7 +55859,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 pc += 2;
                 if (unlikely(!JS_IsUninitialized(var_buf[idx]))) {
                     JS_ThrowReferenceError(caller_ctx,
-                                           "'this' can be initialized only once");
+                                           JS_TEXT_THIS_TWICE);
                     goto exception;
                 }
                 set_frame_value(ctx, &var_buf[idx], sp[-1]);

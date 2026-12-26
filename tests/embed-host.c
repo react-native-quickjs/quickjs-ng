@@ -749,6 +749,7 @@ static void values(void)
     RUN("before = lazy.y; lazy.y = 1; before + ' ' + lazy.y", "9 1");
     CHECK(JS_SetImmutablePrototype(ctx, o) == 0);
     RUN("[Reflect.setPrototypeOf(lazy, {}), Reflect.setPrototypeOf(lazy, Object.prototype)].join()", "false,true");
+    RUN("try { new (class extends Object { constructor() { super(); super() } }) } catch (e) { String(e) }", "ReferenceError: Super constructor may only be called once");
     RUN("try { Object.setPrototypeOf(lazy, null) } catch (e) { e.name }", "TypeError");
     /* only that object is fixed, and it stays so when memory is collected */
     RUN("var refused = 0; for (let i = 0; i < 5000; i++) if (!Reflect.setPrototypeOf({ a: i }, { b: i })) refused++; refused", "0");

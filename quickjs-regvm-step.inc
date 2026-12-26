@@ -3754,7 +3754,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_local_check_init(uint8_t *ip, JSValue *fr, 
                 int slot = RD_U16();
                 if (!JS_IsUninitialized(rf->var_buf[slot])) {
                     JS_ThrowReferenceError(rf->caller_ctx,
-                                           "'this' can be initialized only once");
+                                           JS_TEXT_THIS_TWICE);
                     goto exception;
                 }
                 REGVM_NEXT();
