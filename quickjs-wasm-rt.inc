@@ -678,7 +678,8 @@ static void jw_guard(void)
         uint64_t k;
 
         for (k = 0; k < qjs_wasm_unit.n; k++)
-            jw_span_add((uintptr_t)qjs_wasm_unit.v[k].code, (uintptr_t)qjs_wasm_unit.v[k].code + qjs_wasm_unit.v[k].size);
+            if (qjs_wasm_unit.v[k].size != 0)
+                jw_span_add((uintptr_t)qjs_wasm_unit.v[k].code, (uintptr_t)qjs_wasm_unit.v[k].code + qjs_wasm_unit.v[k].size);
     }
     __atomic_store_n(&jw_guarded, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&lock);
