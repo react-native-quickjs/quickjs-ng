@@ -889,6 +889,8 @@ struct JSRuntime {
        use. */
 #define JS_STRPROTO_HINTS 32
     struct { JSAtom atom; uint32_t idx; } strproto_hint[JS_STRPROTO_HINTS];
+    /* a name this String.prototype does not have, as long as no prototype changes */
+    struct { JSAtom atom; uint32_t epoch; JSObject *proto; } strproto_none[JS_STRPROTO_HINTS];
 #if QJS_DRC
     /* Detached cells whose closure is still in flight (a
        `var loop = function() { ... loop() ... }` self-cycle), collected by
@@ -19073,7 +19075,7 @@ static void js_shape_share(JSRuntime *rt, JSObject *p)
     JSShapeProperty *a = get_shape_prop(sh), *b;
     uint32_t h, i, n = sh->prop_count;
 
-    if (sh->is_hashed || JS_REF_COUNT(sh) != 1 || sh->deleted_prop_count != 0 || n > 64)
+    if (sh->is_hashed || JS_REF_COUNT(sh) != 1 || sh->deleted_prop_count != 0 || n > 64 || Y_YOUNG(p))
         return;
     h = shape_initial_hash(sh->proto);
     for (i = 0; i < n; i++)
@@ -19625,7 +19627,14 @@ static int JS_AutoInitProperty(JSContext *ctx, JSObject *p, JSAtom prop,
             return 0;
         }
     }
-    return js_autoinit_one(ctx, p, pr, prs);
+    if (js_autoinit_one(ctx, p, pr, prs))
+        return -1;
+#if QJS_REGVM
+    /* the functions whose `prototype` was made have the same properties: they get one shape, not a copy each */
+    if (p->class_id == JS_CLASS_BYTECODE_FUNCTION && !p->is_prototype)
+        js_shape_share(ctx->rt, p);
+#endif
+    return 0;
 }
 
 #if QJS_REGVM && QJS_REGVM_THREAD && QJS_REGVM_RECORD
@@ -34903,6 +34912,9 @@ static __attribute__((noinline)) JSLookEntry *js_look_fill(JSRuntime *rt, JSObje
         kind = JS_LOOK_GETTER;
     else
         return NULL;
+    /* shapes that are alike have one hash and would drive each other's entries out: the object takes the one that is there already */
+    if (!p->is_prototype)
+        js_shape_share(rt, p);
     regvm_shape_hashify(rt, p->shape, !p->is_prototype);
     sh = p->shape;
     if (unlikely(!rt->look_cache)) {
@@ -35228,14 +35240,21 @@ regvm_pic_install(rt, &pic[s2], &b->regvm_pic_holder[s2],
 static __attribute__((noinline)) int
 regvm_string_proto_fill(JSContext *ctx, JSObject *p, JSAtom atom, JSValue *out)
 {
+    JSRuntime *rt = ctx->rt;
     JSProperty *pr;
-    JSShapeProperty *prs = find_own_property(&pr, p, atom);
     unsigned h = atom & (JS_STRPROTO_HINTS - 1);
+    int none = rt->strproto_none[h].atom == atom && rt->strproto_none[h].proto == p && rt->strproto_none[h].epoch == rt->chain_epoch;
+    JSShapeProperty *prs = none ? NULL : find_own_property(&pr, p, atom);
 
     if (!prs) {
         JSObject *o = p->shape->proto;
-        JSLookEntry *e = o != NULL ? js_look(ctx->rt, o, atom) : NULL;
+        JSLookEntry *e = o != NULL ? js_look(rt, o, atom) : NULL;
 
+        if (p->is_prototype) {
+            rt->strproto_none[h].atom = atom;
+            rt->strproto_none[h].proto = p;
+            rt->strproto_none[h].epoch = rt->chain_epoch;
+        }
         if (e == NULL || e->kind == JS_LOOK_GETTER)
             return 0;
         *out = e->kind == JS_LOOK_DATA ? js_dup(js_look_prop(e, o)->u.value) : JS_UNDEFINED;
