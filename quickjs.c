@@ -38063,6 +38063,7 @@ static uint8_t *REGVM_CC regvm_t_tail_call_light(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_tick(REGVM_ARGS);
 static bool js_jit_room(JSRuntime *rt);
 static JSValue js_jit_construct_derived(JSContext *ctx, JSObject *co, JSValue nt, JSValue *argv, int argc);
+static JSValue js_jit_construct(JSContext *ctx, JSObject *co, JSValue nt, JSValue *argv, int argc);
 static int js_jit_gen_ready(JSContext *ctx, JSFunctionBytecode *b);
 static JSValue js_jit_call(JSContext *ctx, JSObject *fn, JSValue this_obj, JSValue *argv, int argc, int js);
 static JSValue js_jit_reflect_construct(JSContext *ctx, JSValueConst func, JSValueConst new_target, JSValueConst args);
@@ -57330,7 +57331,8 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
         JSFunctionBytecode *nb = js_new_target_bytecode(new_target);
 
 #if QJS_JIT
-        if (b->jit_opt != NULL && !b->jit_first && b->realm == ctx && nb != NULL && js_jit_room(ctx->rt) &&
+        /* not one that asks for new.target: the entry does not say what that is */
+        if (b->jit_opt != NULL && b->regvm_light && b->aot_fn == NULL && !b->jit_first && b->realm == ctx && nb != NULL && js_jit_room(ctx->rt) &&
             (flags & ~(JS_CALL_FLAG_COPY_ARGV | JS_CALL_FLAG_CONSTRUCTOR)) == 0)
             return js_jit_construct(ctx, p, (JSValue)new_target, (JSValue *)argv, argc);
 #endif
