@@ -842,6 +842,24 @@ JS_EXTERN void JS_MarkValue(JSRuntime *rt, JSValueConst val,
                             JS_MarkFunc *mark_func);
 JS_EXTERN void JS_RunGC(JSRuntime *rt);
 JS_EXTERN size_t JS_GetMallocSize(JSRuntime *rt);
+/* Bound the garbage in cycles that waits for a collection: a full collection
+   runs when the memory in use passes twice what the last one left, and 16 MB
+   more. Off by default: the engine then lets garbage wait while collections
+   have found little, which is faster, but a small program can come to use
+   hundreds of megabytes and stops for as long as it takes to free them.
+
+   Measured on a desktop processor, off -> on:
+   - a program that keeps replacing the objects of a doubly linked list of
+     40,000: at most 899 -> 45 MB, longest stop 105 -> 10 ms, 46% more time;
+     with 1,200,000: 995 -> 244 MB, 146 -> 94 ms, 96% more time
+   - a library for reactive data (MobX): 199 -> 58 MB, 10% more time
+   - parsers of JavaScript: espree 263 -> 179 MB, 12% more time; TypeScript
+     306 -> 265 MB, 4% more time
+   - programs that make few cycles: 0 to 3% more time
+
+   It can be switched at any time, also from a function that JS called. A
+   collection that is deferred (JS_SetGCDeferred) is not started by this. */
+JS_EXTERN void JS_SetGCBound(JSRuntime *rt, bool bounded);
 /* A collection of cycles stops the program, the longer the more objects there
    are. An embedder that knows when its program is idle (between two frames,
    after a request, while it waits for events) can have collections run then:

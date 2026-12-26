@@ -1195,6 +1195,7 @@ struct JSRuntime {
 #endif
     /* JS_COMPILE_FAST or JS_COMPILE_OPTIMIZE: see JS_SetCompileMode. */
     uint8_t compile_mode;
+    bool gc_bounded; /* see JS_SetGCBound */
     bool writes_object; /* JS_WriteObject needs the program of every function that it comes to */
     /* Used only during a collection, so at the end, away from the fields the program uses. */
     struct list_head tmp_pure_list; /* the garbage a full collection found that is gc_pure */
@@ -17342,11 +17343,18 @@ static bool js_gc_full_due(JSRuntime *rt)
    judging the sweep's cost by the bytes it would walk; the heap growing to eight times what the last collection left (and past 192 MB), or nearing a memory limit,
    ends the wait. The first young collection after a full one is let through: the full one swept what the program had built until then, which says
    nothing about what was allocated since, and a wait does not end by itself while the heap grows faster than the allowance.
-   A refused request moves the threshold up with the heap. QJS_GC_NOADMIT=1 admits every request. */
+   In a runtime with a bound (JS_SetGCBound) the wait also ends at js_gc_bound, and with a full collection: a young one does not find what older garbage
+   refers to. A refused request moves the threshold up with the heap, up to the bound. QJS_GC_NOADMIT=1 admits every request. */
 #define GC_ADMIT_CYC_PER_BYTE 3
 static bool js_gc_pick_young(JSRuntime *rt);
 #define GC_ADMIT_ALLOWANCE    ((uint64_t)20000000)
 #define GC_ADMIT_HEAP_FLOOR   ((size_t)192 << 20)
+/* The memory in use that a runtime with a bound does not pass without a full collection. */
+static size_t js_gc_bound(JSRuntime *rt)
+{
+    return rt->gc_full_after * 2 + ((size_t)16 << 20);
+}
+
 static bool js_gc_admit(JSRuntime *rt)
 {
     static int off = -1;
@@ -17362,6 +17370,10 @@ static bool js_gc_admit(JSRuntime *rt)
     if ((size > (rt->gc_after_last << 3) && size > GC_ADMIT_HEAP_FLOOR) ||
         (rt->malloc_state.malloc_limit != 0 && size > (rt->malloc_state.malloc_limit >> 1)))
         return true;
+    if (rt->gc_bounded && size > js_gc_bound(rt)) {
+        rt->gc_need_full = true;
+        return true;
+    }
     window = js_gc_pick_young(rt) ? (size > rt->gc_after_last ? size - rt->gc_after_last : 0) : size;
     est = (uint64_t)window * GC_ADMIT_CYC_PER_BYTE;
     budget = js_cycles() - rt->gc_t0;
@@ -17372,7 +17384,17 @@ static bool js_gc_admit(JSRuntime *rt)
         return true;
     GC_STAT_COUNT(gc_admit_refused);
     rt->malloc_gc_threshold = size + (size >> 1);
+    if (rt->gc_bounded && rt->malloc_gc_threshold > js_gc_bound(rt))
+        rt->malloc_gc_threshold = js_gc_bound(rt);
     return false;
+}
+
+void JS_SetGCBound(JSRuntime *rt, bool bounded)
+{
+    rt->gc_bounded = bounded;
+    /* the threshold may already be far above the bound */
+    if (bounded && rt->malloc_gc_threshold > js_gc_bound(rt))
+        rt->malloc_gc_threshold = js_gc_bound(rt);
 }
 
 static bool js_gc_pick_young(JSRuntime *rt)
