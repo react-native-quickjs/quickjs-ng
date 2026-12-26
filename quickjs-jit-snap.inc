@@ -2055,7 +2055,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     }
     if (take_fn(ctx, job, b, 0) != 0)
         return 0;
-    in->this_shape = b->ctor != NULL && b->ctor->inst_shape[0] != NULL && b->ctor->inst_shape[1] == NULL && b->ctor->inst_shape[0]->prop_count == 0 ?
+    in->this_shape = b->func_kind == JS_FUNC_NORMAL && b->ctor != NULL && b->ctor->inst_shape[0] != NULL && b->ctor->inst_shape[1] == NULL && b->ctor->inst_shape[0]->prop_count == 0 ?
                      take_shape(ctx, job, b->ctor->inst_shape[0]) : -1;
     for (i = 0; i < in->nfns; i++)
         take_rest(ctx, job, i);

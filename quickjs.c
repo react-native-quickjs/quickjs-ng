@@ -57238,7 +57238,7 @@ static __attribute__((noinline)) JSValue js_create_from_ctor_cap_slow(JSContext 
         if (JS_VALUE_GET_TAG(ctor) == JS_TAG_OBJECT) {
             cp = JS_VALUE_GET_OBJ(ctor);
 
-            if (cp->class_id == JS_CLASS_BYTECODE_FUNCTION) {
+            if (cp->class_id == JS_CLASS_BYTECODE_FUNCTION || cp->class_id == JS_CLASS_GENERATOR_FUNCTION) {
                 JSShapeProperty *prs;
                 JSValue pv;
 
@@ -57259,7 +57259,8 @@ static __attribute__((noinline)) JSValue js_create_from_ctor_cap_slow(JSContext 
                 }
                 if (ppr) {
                     pv = ppr->u.value;
-                    if (class_id == JS_CLASS_OBJECT &&
+                    /* generators have no properties at first either, and their function makes nothing else */
+                    if ((class_id == JS_CLASS_OBJECT || class_id == JS_CLASS_GENERATOR) &&
                         JS_VALUE_GET_TAG(pv) == JS_TAG_OBJECT) {
                         JSObject *po = JS_VALUE_GET_OBJ(pv);
                         int k;
@@ -57290,7 +57291,7 @@ static __attribute__((noinline)) JSValue js_create_from_ctor_cap_slow(JSContext 
         }
     }
     obj = JS_NewObjectProtoClassCap(ctx, proto, class_id, req_cap);
-    if (ppr && class_id == JS_CLASS_OBJECT && !JS_IsException(obj)) {
+    if (ppr && (class_id == JS_CLASS_OBJECT || class_id == JS_CLASS_GENERATOR) && !JS_IsException(obj)) {
         JSShape *ish = JS_VALUE_GET_OBJ(obj)->shape;
 
         if (ish->is_hashed && ish->prop_count == 0 &&
@@ -57707,7 +57708,8 @@ static void async_func_free(JSRuntime *rt, JSAsyncFunctionState *s)
         {
             JSValue *end = sf->rv_owns_regs ? sf->cur_sp : sf->rv_regs;
             for(sp = sf->arg_buf; sp < end; sp++) {
-                JS_FreeValueRT(rt, *sp);
+                if (JS_VALUE_HAS_REF_COUNT(*sp))        /* few registers hold one */
+                    JS_FreeValueRT(rt, *sp);
             }
         }
 #else
