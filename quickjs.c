@@ -124109,6 +124109,49 @@ static __attribute__((noinline)) int map_table_grow(JSContext *ctx, JSMapState *
     return 0;
 }
 
+static JSValue js_map_set(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
+
+/* Fill the new collection `obj` from an array when nothing of the program can run on the way: `adder` is the engine's own, the array iterates as
+   arrays do, and each entry of a Map is an array that has both elements. 0: not such a case, and nothing was added; -1: exception. */
+static int js_map_fill(JSContext *ctx, JSValueConst obj, JSValueConst adder, JSValueConst arr, int magic)
+{
+    JSObject *f, *a, *q;
+    JSValueConst *v, *w;
+    JSValue r;
+    uint32_t i, n;
+
+    if (JS_VALUE_GET_TAG(arr) != JS_TAG_OBJECT)
+        return 0;
+    f = JS_VALUE_GET_OBJ(adder);
+    a = JS_VALUE_GET_OBJ(arr);
+    if (f->class_id != JS_CLASS_C_FUNCTION || f->u.cfunc.cproto != JS_CFUNC_generic_magic || f->u.cfunc.c_function.generic_magic != js_map_set ||
+        f->u.cfunc.magic != magic || a->class_id != JS_CLASS_ARRAY || !a->fast_array || !JS_ARR_GENERIC(a) || !js_array_iteration_pristine(ctx, a))
+        return 0;
+    n = a->u.array.count;
+    v = vc(JS_ARR_VALS(a));
+    for (i = 0; i < n; i++) {
+        if (!(magic & MAGIC_SET)) {
+            if (JS_VALUE_GET_TAG(v[i]) != JS_TAG_OBJECT)
+                return 0;
+            q = JS_VALUE_GET_OBJ(v[i]);
+            if (q->class_id != JS_CLASS_ARRAY || !q->fast_array || q->holey || !JS_ARR_GENERIC(q) || q->u.array.count < 2)
+                return 0;
+            if ((magic & MAGIC_WEAK) && !is_valid_weakref_target(JS_ARR_VALS(q)[0]))
+                return 0;
+        } else if ((magic & MAGIC_WEAK) && !is_valid_weakref_target(v[i])) {
+            return 0;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        w = magic & MAGIC_SET ? &v[i] : vc(JS_ARR_VALS(JS_VALUE_GET_OBJ(v[i])));
+        r = js_map_set(ctx, obj, magic & MAGIC_SET ? 1 : 2, w, magic);
+        if (JS_IsException(r))
+            return -1;
+        JS_FreeValue(ctx, r);
+    }
+    return 1;
+}
+
 static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
                                   int argc, JSValueConst *argv, int magic)
 {
@@ -124145,6 +124188,13 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
             goto fail;
         }
 
+        done = js_map_fill(ctx, obj, adder, arr, magic);
+        if (done < 0)
+            goto fail;
+        if (done > 0) {
+            JS_FreeValue(ctx, adder);
+            return obj;
+        }
         iter = JS_GetIterator(ctx, arr, false);
         if (JS_IsException(iter))
             goto fail;
