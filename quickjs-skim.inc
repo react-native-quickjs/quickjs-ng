@@ -286,7 +286,7 @@ static void skim_drop_vars(JSSkim *k, const JSSkimFunc *f, int from)
     k->ref_count = n;
 }
 
-/* `self`: the name that the function has inside it only, or JS_ATOM_NULL. Returns whether an arrow function in it uses its home object. */
+/* `self`: the name that the function has inside it only, or JS_ATOM_NULL. Returns whether it, or an arrow function in it, uses its home object. */
 static bool skim_close_function(JSSkim *k, JSSkimFunc *f, JSAtom self)
 {
     int i, n;
@@ -710,12 +710,9 @@ static int skim_postfix(JSParseState *s, JSSkim *k, bool call)
         if (!k->func->super_allowed || (s->token.val != '.' && s->token.val != '['))
             return -1;
         super = true;
-        if (k->func->arrow) {
+        if (k->func->arrow)
             SKIM_TRY(skim_ref(s, k, JS_ATOM_this));
-            SKIM_TRY(skim_ref(s, k, JS_ATOM_home_object));
-        } else if (!k->func->prev) {
-            s->cur_func->need_home_object = true;
-        }
+        SKIM_TRY(skim_ref(s, k, JS_ATOM_home_object));      /* the function around the arrow functions takes it: skim_close_function */
         break;
     case TOK_CLASS:
         SKIM_TRY(skim_class(s, k, true));
