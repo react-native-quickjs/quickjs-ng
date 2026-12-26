@@ -109,6 +109,29 @@ for (let i = 0; i < count; i++) {
   const name = dat.toString('latin1', nameAt, dat.indexOf(0, nameAt)).replace(/^[^/]*\//, '');
   if (wanted(name)) items.push({ name, data: dat.subarray(from, to), block: blockOf(name) });
 }
+// A converter can be written as what differs from another one, which it names; ICU opens neither if that one is missing. After the two headers of the
+// file (ucnv_bld.h, ucnvmbcs.h): bits 0 to 7 of word 6 are 14 for such a converter, and the name follows the second header, whose length in words is 8,
+// or the low 6 bits of word 8 from version 5.3 on.
+{
+  const names = new Set(items.map((i) => i.name));
+  const missing = [];
+  for (const { name, data } of items) {
+    if (!name.endsWith('.cnv')) continue;
+    const fixed = data.readUInt16LE(0);
+    const MBCS = 2;
+    if (data.readInt8(fixed + 69) !== MBCS) continue;
+    const at = fixed + data.readUInt32LE(fixed);
+    if ((data.readUInt32LE(at + 24) & 0xff) !== 14) continue;
+    const version = data[at];
+    const words = version > 5 || (version === 5 && data[at + 1] >= 3) ? data.readUInt32LE(at + 32) & 0x3f : 8;
+    const base = data.toString('latin1', at + 4 * words, data.indexOf(0, at + 4 * words));
+    if (!names.has(base + '.cnv')) missing.push(`${name} needs ${base}.cnv`);
+  }
+  if (missing.length) {
+    console.error(`pack.mjs: ${missing.join('; ')}: add it to the encodings`);
+    process.exit(1);
+  }
+}
 items.sort((a, b) => (a.name < b.name ? -1 : 1)); // ASCII, so this is the order of strcmp()
 
 /* ---------------------------------------------------------------- blocks */
