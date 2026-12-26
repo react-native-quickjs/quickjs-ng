@@ -60655,6 +60655,7 @@ typedef struct BlockEnv {
     uint8_t has_iterator : 1;
     uint8_t is_async_iterator : 1;
     uint8_t is_regular_stmt : 1; // i.e. not a loop statement
+    uint8_t before_label : 1; /* a label right before another one: `continue` to it goes on with the loop that they both name */
     uint8_t has_using : 1; /* scope has using declarations needing disposal */
     int using_scope_level; /* scope level for OP_dispose_scope (-1 if none) */
 } BlockEnv;
@@ -69801,6 +69802,7 @@ static void push_break_entry(JSFunctionDef *fd, BlockEnv *be,
     be->has_iterator = false;
     be->is_async_iterator = false;
     be->is_regular_stmt = false;
+    be->before_label = false;
     be->has_using = false;
     be->using_scope_level = -1;
 }
@@ -69852,6 +69854,18 @@ static void emit_iterator_close(JSParseState *s, bool is_async,
     emit_op(s, OP_drop);
 }
 
+/* Is `name` a label of the loop `top`, the last one before it or one before that? */
+static bool js_loop_has_label(const BlockEnv *top, JSAtom name)
+{
+    if (top->label_name == name)
+        return true;
+    while ((top = top->prev) != NULL && top->before_label) {
+        if (top->label_name == name)
+            return true;
+    }
+    return false;
+}
+
 static __exception int emit_break(JSParseState *s, JSAtom name, int is_cont)
 {
     BlockEnv *top;
@@ -69864,7 +69878,7 @@ static __exception int emit_break(JSParseState *s, JSAtom name, int is_cont)
         scope_level = top->scope_level;
         if (is_cont &&
             top->label_cont != -1 &&
-            (name == JS_ATOM_NULL || top->label_name == name)) {
+            (name == JS_ATOM_NULL || js_loop_has_label(top, name))) {
             /* continue stays inside the same block */
             emit_goto(s, OP_goto, top->label_cont);
             return 0;
@@ -70748,7 +70762,6 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
     int tok;
 
     /* specific label handling */
-    /* XXX: support multiple labels on loop statements */
     label_name = JS_ATOM_NULL;
     if (is_label(s)) {
         BlockEnv *be;
@@ -70783,6 +70796,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             label_break = new_label(s);
             push_break_entry(fd, &break_entry, label_name, label_break, -1, 0);
             fd->top_break->is_regular_stmt = 1;
+            fd->top_break->before_label = is_label(s);
             if (!fd->is_strict_mode &&
                 (decl_mask & DECL_MASK_FUNC_WITH_LABEL)) {
                 mask = DECL_MASK_FUNC | DECL_MASK_FUNC_WITH_LABEL;
