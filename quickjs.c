@@ -5106,7 +5106,7 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
 
     if (!JS_ARENA_LARGE_BLOCKS_ONLY &&
         size <= JS_ARENA_MAX_SMALL_SIZE - sizeof(JSMallocBlockHeader)) {
-        int block_size_idx = arena_size_index_tab[(size + JS_ARENA_ALIGN - 1) / JS_ARENA_ALIGN];
+        int block_size_idx = JS_RELAXED_LOAD(arena_size_index_tab[(size + JS_ARENA_ALIGN - 1) / JS_ARENA_ALIGN]);
         unsigned int block_size = arena_block_sizes[block_size_idx];
 
         ptr = rt->arena_state.cache[block_size_idx];
