@@ -10484,11 +10484,7 @@ static void copy_str16(uint16_t *dst, JSString *p, int offset, int len)
     if (p->is_wide_char) {
         memcpy(dst, str16(p) + offset, len * 2);
     } else {
-        const uint8_t *src1 = str8(p) + offset;
-        int i;
-
-        for(i = 0; i < len; i++)
-            dst[i] = src1[i];
+        js_widen(dst, str8(p) + offset, (size_t)len);
     }
 }
 

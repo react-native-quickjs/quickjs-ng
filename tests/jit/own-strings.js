@@ -18,8 +18,9 @@ function same(n) { var t = "q".repeat(70), add = x => { t += x; }; for (var i = 
 function two(n) { var t = "", u = "", a = x => { t += x; }, b = x => { u += x; }; for (var i = 0; i < n; i++) { a("1"); b("22"); if (i % 90 === 89) u = t; } return t.length + " " + u.length + " " + u.slice(-3); }
 function alias(n) { var t = "", w = "", add = x => { t += x; }, copy = () => { w = t; }; for (var i = 0; i < n; i++) { add("-" + i); if (i === n >> 1) copy(); } return w.length + " " + t.length; }
 function wide(n) { var t = "", add = x => { t += x; }; for (var i = 0; i < n; i++) add(i === n - 9 ? "\u4e00" : "a"); return t.length + " " + t.charCodeAt(n - 9) + " " + t.charCodeAt(n - 1); }
+function lengths(from) { var t = from, w = [], add = x => { t += x; }; for (var i = 0; i < 90; i++) w.push("0123456789abcdefghijklmnopqrstuvwxyz<>&;".slice(0, i % 41)); for (var k = 0; k < 4; k++) for (i = 0; i < w.length; i++) add(w[i]); var h = 0; for (i = 0; i < t.length; i++) h = h * 31 + t.charCodeAt(i) | 0; return t.length + " " + h; }
 function mixed(n) { var t = "", add = x => { t += x; }; for (var i = 0; i < n; i++) add(i % 3 ? "s" : i); return t.length; }
 function nested(n) { var t = "", add = x => { t += x; }, l = []; for (var i = 0; i < 5; i++) { for (var j = 0; j < n; j++) add("n"); l.push(t); } return l.map(x => x.length).join(); }
 function thrown(n) { var t = "", add = x => { t += x; }, a = []; for (var k = 0; k < 3; k++) try { for (var i = 0; ; i++) add(i < n ? "e" : null.x); } catch (e) { a.push(t); } return a.map(x => x.length).join(); }
-for (r = 0; r < 60; r++) var out = [kept(300), held(300), same(300), two(300), alias(300), wide(300), mixed(300), nested(100), thrown(90)];
+for (r = 0; r < 60; r++) var out = [kept(300), held(300), same(300), two(300), alias(300), wide(300), mixed(300), nested(100), thrown(90), lengths(""), lengths("\u20ac")];
 print(out.join("; "));

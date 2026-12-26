@@ -1553,8 +1553,7 @@ static __attribute__((noinline)) JSValue jit_str_append(JSContext *ctx, JSString
     } else if (s16 != NULL) {
         memcpy((uint16_t *)&buf[1] + len, s16, n * 2);
     } else {
-        for (i = 0; i < n; i++)
-            ((uint16_t *)&buf[1])[len + i] = s8[i];
+        js_widen((uint16_t *)&buf[1] + len, s8, n);
     }
     buf->len = len + (uint32_t)n;
     q->is_wide_char = wide;
@@ -4203,12 +4202,7 @@ static inline __attribute__((always_inline)) JSValue jit_add_quick(JSContext *ct
     if (likely(t->is_wide_char == wide)) {
         js_copy_short((uint8_t *)&buf[1] + ((size_t)len << wide), strv(t), (size_t)n << wide);
     } else {
-        const uint8_t *s = str8(t);
-        uint16_t *d = (uint16_t *)&buf[1] + len;
-        uint32_t i;
-
-        for (i = 0; i < n; i++)
-            d[i] = s[i];
+        js_widen((uint16_t *)&buf[1] + len, str8(t), n);
     }
     buf->len = len + n;
     JS_REF_COUNT(buf)++;
@@ -4284,8 +4278,11 @@ static JSValue jh_own_var(JSContext *ctx, JSValue a, JSValue b, JSValue *slot)
         buf = ((JSStringSlice *)&q[1])->parent;
         len = q->len;
         wide = q->is_wide_char;
-        if (likely(t->is_wide_char == wide && buf->len == len && n <= buf->hash_next - len)) {
-            js_copy_short((uint8_t *)&buf[1] + ((size_t)len << wide), strv((JSString *)t), (size_t)n << wide);
+        if (likely(t->is_wide_char <= wide && buf->len == len && n <= buf->hash_next - len)) {
+            if (t->is_wide_char == wide)
+                js_copy_short((uint8_t *)&buf[1] + ((size_t)len << wide), strv((JSString *)t), (size_t)n << wide);
+            else
+                js_widen((uint16_t *)&buf[1] + len, str8((JSString *)t), n);
             buf->len = q->len = len + n;
             return a;
         }
