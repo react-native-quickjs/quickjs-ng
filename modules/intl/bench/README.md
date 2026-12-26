@@ -141,8 +141,8 @@ token. `modules/intl/` is not under version control in its own right, so
 
 ```sh
 node modules/intl/bench/ab.mjs \
-     --a /path/to/intl-cli-apple-before \
-     --b build-intl/modules/intl/intl-cli-apple \
+     --a /path/to/intl-cli-before \
+     --b build-intl/modules/intl/intl-cli \
      --runs 7 --workload 06-
 ```
 

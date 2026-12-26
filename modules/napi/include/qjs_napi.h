@@ -49,9 +49,9 @@ EXTERN_C_START
  * (NODE_API_SUPPORTED_VERSION_MAX in src/node_version.h) is 10 as of Node
  * 27.0, and napi_get_version reports this number.
  *
- * "Claims" is doing real work in that sentence: see docs/napi-parity.md for
- * the per-function table of what is implemented, what deviates, and what is
- * absent. Raise this only when the corresponding Node tests pass.
+ * It says which functions the headers declare, not that Node's own tests pass;
+ * README.md has the deviations. Raise it only when the corresponding Node
+ * tests pass.
  */
 #define QJS_NODE_API_SUPPORTED_VERSION_MAX 10
 #define QJS_NODE_API_SUPPORTED_VERSION_MIN 1

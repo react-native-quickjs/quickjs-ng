@@ -56,8 +56,8 @@
  *
  * USAGE
  *   node modules/intl/bench/ab.mjs \
- *        --a /path/to/intl-cli-apple-before \
- *        --b build-intl/modules/intl/intl-cli-apple \
+ *        --a /path/to/intl-cli-before \
+ *        --b build-intl/modules/intl/intl-cli \
  *        --runs 9 --workload 06-
  *
  *   --a, --b     the two engine binaries (required; --b defaults to the
@@ -94,7 +94,7 @@ if (argv.includes("--help")) {
 }
 
 const A = path.resolve(ROOT, opt("a", ""));
-const B = path.resolve(ROOT, opt("b", "build-intl/modules/intl/intl-cli-apple"));
+const B = path.resolve(ROOT, opt("b", "build-intl/modules/intl/intl-cli"));
 const RUNS = Number(opt("runs", 7));
 const FILTER = opt("workload", null);
 const ROWFILTER = opt("row", null);

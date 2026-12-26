@@ -4,13 +4,13 @@
 # consumer of it.
 #
 # The assertion this file makes is in what is absent. There is no
-# target_include_directories() here, no -I for vendor/quickjs-ng, no reference
+# target_include_directories() here, no -I for the engine, no reference
 # to cpp/vendor. Everything example_addon.c and main.c need arrives through
 # the single `target_link_libraries(... qjs_napi)` below, via qjs_napi's
 # PUBLIC include directory. If someone makes modules/napi depend on a header
 # it does not export, this target stops compiling.
 #
-# Built as part of the host build (see the root CMakeLists.txt) and run by
+# Built with QJS_BUILD_MODULE_TESTS and run by
 # ctest as `napi_consumer_contract`.
 
 add_executable(qjs_napi_consumer
