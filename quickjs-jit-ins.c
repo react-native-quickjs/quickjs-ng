@@ -29,7 +29,7 @@ void jj_decode_init(JJLayout *lay, JJDec *d)
     int op;
 
     for (op = 0; op < 256; op++, d++) {
-        const char *f = lay->fmt[op];
+        const char *f = (uint32_t)op < lay->nfmt ? lay->fmt[op] : NULL;
         int n = 0, at = 1, w = lay->narrow[op];
 
         d->n = 0xff;
@@ -87,7 +87,7 @@ static int decode_last(const JJLayout *lay, const uint8_t *code, uint32_t len, u
     if (pc >= len)
         return -1;
     op = code[pc];
-    f = lay->fmt[op];
+    f = (uint32_t)op < lay->nfmt ? lay->fmt[op] : NULL;
     narrow = lay->narrow[op];
     if (f == NULL || pc + lay->opsize[op] > len)
         return -1;

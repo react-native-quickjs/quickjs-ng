@@ -2635,6 +2635,11 @@ static void write_object_oom(void)
         assert(want);
         for (n = 0; !got; n++) {
             assert(n < 10000);
+            if (n % 2) { /* its functions wait: the write gives them their programs */
+                JS_FreeValue(ctx, obj);
+                obj = JS_Eval(ctx, cases[i].src, strlen(cases[i].src), "a", cases[i].eval);
+                assert(!JS_IsException(obj));
+            }
             allocs_failed = 0;
             allocs_left = n;
             got = JS_WriteObject(ctx, &len, obj, cases[i].write);
@@ -2664,6 +2669,69 @@ static void write_object_oom(void)
         JS_FreeValue(ctx, obj);
         JS_FreeContext(ctx);
         JS_FreeRuntime(rt);
+    }
+}
+
+/* The functions of a source that is only compiled wait for their first call. Written while they do, a second time, or after some
+   have run, the program loads and runs. */
+static void write_waiting_functions(int mode)
+{
+    static const char src[] =
+        "var log = []; function tag(s) { return s.raw.length; }"
+        " function used(a) { const list = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i']; let o = { x: a, y: [a] }; if (a > 1) o.x += list.length; return o.x; }"
+        " function unused(a) { class C { #p = a; get p() { return this.#p; } static s = 1; } return new C().p + tag`x${a}y`; }"
+        " function* gen(n) { try { for (let i = 0; i < n; i++) yield () => i; } finally { log.push('end'); } }"
+        " function around(v) { return eval('v + used(v)'); }"
+        " function named() { return typeof named; }"
+        " const arrow = ([a, b = 2] = [1], ...rest) => a + b + rest.length;"
+        " log.push(used(3), arrow()); log.push([...gen(3)].map((f) => f()).join('-'));"
+        " globalThis.late = () => [unused(5), around(4), named(), /x+/.exec('axx')[0]].join(); log.join() + (globalThis.go ? ';' + late() : '')";
+    static const char want[] = "12,3,end,0-1-2;7,17,function,xx";
+    static const int forms[] = { 0, JS_WRITE_OBJ_STRIP_SOURCE, JS_WRITE_OBJ_STRIP_SOURCE | JS_WRITE_OBJ_PACK };
+    size_t i, k, len, len2;
+    uint8_t *buf, *buf2;
+
+    for (i = 0; i < sizeof(forms) / sizeof(forms[0]); i++) {
+        for (k = 0; k < 3; k++) { /* written at once, after a run, after a run that calls every function */
+            JSRuntime *rt = JS_NewRuntime();
+            JSContext *ctx = JS_NewContext(rt), *ctx1;
+            JSValue v = JS_Eval(ctx, src, strlen(src), "a", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY | mode), r, global;
+            const char *str;
+
+            assert(!JS_IsException(v));
+            if (k > 0) {
+                global = JS_GetGlobalObject(ctx);
+                JS_SetPropertyStr(ctx, global, "go", JS_NewBool(ctx, k > 1));
+                JS_FreeValue(ctx, global);
+                r = JS_EvalFunction(ctx, JS_DupValue(ctx, v));
+                assert(!JS_IsException(r));
+                JS_FreeValue(ctx, r);
+            }
+            buf = JS_WriteObject(ctx, &len, v, JS_WRITE_OBJ_BYTECODE | forms[i]);
+            buf2 = JS_WriteObject(ctx, &len2, v, JS_WRITE_OBJ_BYTECODE | forms[i]);
+            assert(buf && buf2 && len == len2 && !memcmp(buf, buf2, len2));
+            js_free(ctx, buf2);
+            JS_FreeValue(ctx, v);
+
+            ctx1 = JS_NewContext(rt);
+            global = JS_GetGlobalObject(ctx1);
+            JS_SetPropertyStr(ctx1, global, "go", JS_NewBool(ctx1, true));
+            JS_FreeValue(ctx1, global);
+            v = JS_ReadObject(ctx1, buf, len, JS_READ_OBJ_BYTECODE);
+            assert(!JS_IsException(v));
+            r = JS_EvalFunction(ctx1, v);
+            assert(!JS_IsException(r));
+            str = JS_ToCString(ctx1, r);
+            if (!str || strcmp(str, want))
+                fprintf(stderr, "write_waiting_functions: %s\n", str ? str : "?");
+            assert(str && !strcmp(str, want));
+            JS_FreeCString(ctx1, str);
+            JS_FreeValue(ctx1, r);
+            JS_FreeContext(ctx1);
+            js_free(ctx, buf);
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+        }
     }
 }
 
@@ -3879,6 +3947,8 @@ int main(void)
     new_context_low_memory();
     json_stringify_oom();
     write_object_oom();
+    write_waiting_functions(0);
+    write_waiting_functions(JS_EVAL_FLAG_FOR_WRITE);
     module_from_bytecode();
     lazy_function_bodies();
     owned_source();
