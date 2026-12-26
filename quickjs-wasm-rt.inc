@@ -1917,8 +1917,14 @@ static int jw_bytes(JSContext *ctx, JSValueConst v, uint8_t **out, uint32_t *ple
     JSValue buf = JS_UNDEFINED;
     size_t n = 0, off = 0, len = 0;
     int cls = JS_GetClassID(v), whole = 0;
+    const JSObject *under = cls == JS_CLASS_ARRAY_BUFFER ? JS_VALUE_GET_OBJ(v) :
+                            cls == JS_CLASS_DATAVIEW || JS_GetTypedArrayType(v) >= 0 ? JS_VALUE_GET_OBJ(v)->u.typed_array->buffer : NULL;
     uint8_t *p;
 
+    if (under != NULL && under->u.array_buffer->detached) {
+        p = NULL;                   /* it has no bytes, which is not an error yet */
+        goto copy;
+    }
     if (cls == JS_CLASS_ARRAY_BUFFER || cls == JS_CLASS_SHARED_ARRAY_BUFFER) {
         buf = js_dup(v);
         whole = 1;
@@ -1943,16 +1949,18 @@ static int jw_bytes(JSContext *ctx, JSValueConst v, uint8_t **out, uint32_t *ple
     p = JS_GetArrayBuffer(ctx, &n, buf);
     if (p == NULL) {
         JS_FreeValue(ctx, buf);
-        if (whole && !JS_HasException(ctx))
-            JS_ThrowTypeError(ctx, "%s: BufferSource argument is empty", what);
-        return -1;
+        if (JS_HasException(ctx))
+            return -1;
+        buf = JS_UNDEFINED;
+        n = 0;
     }
     if (whole)
         len = n;
     if (off > n || len > n - off)
         len = 0;
+copy:
     *out = malloc(len != 0 ? len : 1);
-    if (*out != NULL)
+    if (*out != NULL && len != 0)
         memcpy(*out, p + off, len);
     JS_FreeValue(ctx, buf);
     if (*out == NULL) {
@@ -2375,6 +2383,7 @@ static JWTag *jw_tag_new(JSContext *ctx, const JWVal *v, uint32_t n, uint32_t si
         return NULL;
     t->refs = 1;
     t->np = t->words = n;
+    t->sig = sig;
     t->link = NULL;
     for (i = 0; i < n; i++) {
         t->v[i] = v[i];
@@ -2383,7 +2392,6 @@ static JWTag *jw_tag_new(JSContext *ctx, const JWVal *v, uint32_t n, uint32_t si
     return t;
 }
 static void jw_tag_put(JSRuntime *rt, JWTag *t)
-    t->sig = sig;
 {
     if (t != NULL && --t->refs == 0)
         js_free_rt(rt, t);
@@ -2641,14 +2649,6 @@ fail:
     return -1;
 }
 
-static void jw_owner_put(JSRuntime *rt, JWOwner *own)
-{
-    if (--own->refs != 0)
-        return;
-    js_free_rt(rt, own->in);
-    js_free_rt(rt, own);
-}
-
 /* The tag that JavaScript makes: its type is a function type that was defined on its own. */
 static JWTag *jw_tag_of(JSContext *ctx, JWVal *v, uint32_t n)
 {
@@ -2666,6 +2666,14 @@ static JWTag *jw_tag_of(JSContext *ctx, JWVal *v, uint32_t n)
     t = jw_tag_new(ctx, v, n, m.sigs[0]);
     free(m.sigs);
     return t;
+}
+
+static void jw_owner_put(JSRuntime *rt, JWOwner *own)
+{
+    if (--own->refs != 0)
+        return;
+    js_free_rt(rt, own->in);
+    js_free_rt(rt, own);
 }
 
 static void js_wasm_instance_finalizer(JSRuntime *rt, JSValueConst val)

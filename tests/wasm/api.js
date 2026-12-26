@@ -190,4 +190,17 @@ const empty = new Mod().bytes();
     delete globalThis.Response;
   }
 }
+// a buffer without bytes, or that has lost them, is no module; it is no wrong argument
+{
+  const gone = () => { const b = new Uint8Array(empty).slice().buffer; b.transfer(); return b; };
+  const view = Type => { const b = new Uint8Array(empty).slice().buffer, v = new Type(b); b.transfer(); return v; };
+  for (const make of [() => new ArrayBuffer(0), () => new Uint8Array(0), gone, () => view(Uint8Array), () => view(DataView)]) {
+    eq(W.validate(make()), false);
+    throws(() => new Module(make()), CompileError);
+    let e;
+    await W.compile(make()).catch(x => { e = x; });
+    ok(e instanceof CompileError);
+  }
+}
+
 done('api');
