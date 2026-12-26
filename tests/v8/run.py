@@ -34,7 +34,7 @@ def matches(name, patterns):
 LIMIT = []      # what a test is started with, so that one that grows without end is stopped alone
 
 def run(cmd, env, limit):
-    env = {"PATH": "/usr/bin:/bin", "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=0:exitcode=99", "UBSAN_OPTIONS": "print_stacktrace=1", **env}
+    env = {"PATH": "/usr/bin:/bin", "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=0:exitcode=99", "UBSAN_OPTIONS": "print_stacktrace=0", **env}
     try:
         r = subprocess.run([*LIMIT, "/usr/bin/env", "-i", *(f"{k}={v}" for k, v in env.items()), *cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=limit)
         return r.returncode, r.stdout, r.stderr
@@ -45,6 +45,7 @@ def too_big(r):
     return r[0] in (137, -9)
 
 def crashed(r):
+    # no stack traces from UBSan: it cannot walk through frames of the JIT, and crashes there itself
     if too_big(r):
         return False
     if r[0] == 99 or (isinstance(r[0], int) and r[0] < 0) or b"AddressSanitizer" in r[2]:
