@@ -429,6 +429,17 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
         c[2] = callee;
         return jb_call(jb, J_CALL_H, id == JI_MAPGET ? JH_MAP_GET : JH_MAP_HAS, R_TAG, id == JI_MAPGET ? JT_ANY : JT_BOOL, 3, c);
     }
+    if (id == JI_HASOWN || id == JI_HASOWNOF) {
+        uint32_t c[3];
+        int of = id == JI_HASOWNOF;
+
+        if (argc < 1 + of)
+            return JN_NONE;
+        c[0] = of ? args[0] : thisv;
+        c[1] = args[of];
+        c[2] = callee;
+        return jb_call(jb, J_CALL_H, of ? JH_HAS_OWN_OF : JH_HAS_OWN, R_TAG, JT_BOOL, 3, c);
+    }
     if (id >= JI_GENNEXT && id <= JI_SETNEXT) {
         uint32_t c[2], r, done;
         JVObj *o;
@@ -737,7 +748,7 @@ static uint32_t native_call(JB *jb, uint32_t nat, uint32_t callee, uint32_t this
 
     if (n < argc)
         n = argc;
-    if (kind == NK_NONE || n > JJ_MAX_CALL_ARGS)
+    if (kind == NK_NONE || kind == NK_FIELD || n > JJ_MAX_CALL_ARGS)
         return JN_NONE;
     a[0] = callee;
     a[1] = kind == NK_FUNC || kind == NK_FUNC_MAGIC ? jb_undef(jb) : kind == NK_NEW || kind == NK_NEW_MAGIC ? callee : thisv;     /* one that may be called with `new` is not given `this` */
@@ -845,6 +856,31 @@ static uint32_t own_accessor(JB *jb, const JJPicWay *w, uint32_t o)
     return f;
 }
 
+/* The value of a field of the C structure behind `o` (NK_FIELD), which is read here; JN_NONE when the getter has to be called for it. */
+static uint32_t field_load(JB *jb, const JJPicWay *w, uint32_t o)
+{
+    static const uint8_t sizes[] = { [TA_I8] = 1, [TA_U8] = 1, [TA_I16] = 2, [TA_U16] = 2, [TA_I32] = 4, [TA_U32] = 4, [TA_F32] = 4, [TA_F64] = 8 };
+    uint32_t off = w->field & 0xffff, e, r;
+    int kind = (int)(w->nat >> 8 & 0xff), truth = kind == TA_NONE;
+
+    if ((w->nat & 0xff) != NK_FIELD || jb->effect || (jb->inst->fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE)))
+        return JN_NONE;
+    if (truth)
+        kind = TA_U8;
+    if (off % sizes[kind] != 0)
+        return JN_NONE;
+    /* objects of another class can have the same shape */
+    jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o, JN_NONE, w->field >> 16, JX_SHAPE);
+    e = jb_check(jb, J_LOAD_OPAQUE, R_PTR, 0, o, JN_NONE, 0, JX_SHAPE);
+    if (jb->dead)
+        return o;
+    r = jb_node(jb, J_LOAD_TA, kind >= TA_F32 ? R_F64 : R_I32, kind >= TA_F32 ? JT_DBL : JT_INT, e, jb_i32(jb, (int32_t)(off / sizes[kind])), o,
+                (uint32_t)kind);
+    if (truth)
+        return jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, r, jb_i32(jb, 0), JN_NONE, JCC_NE);
+    return kind == TA_U32 ? jb_node(jb, J_U32_TO_F64, R_F64, JT_NUM, r, JN_NONE, JN_NONE, 0) : r;
+}
+
 /* Read a property whose getter, that of `w`, was found on the watched prototype chain of `o`. */
 uint32_t jb_getter(JB *jb, const JJPicWay *w, uint32_t o)
 {
@@ -855,6 +891,8 @@ uint32_t jb_getter(JB *jb, const JJPicWay *w, uint32_t o)
 
     if (jb->dead)
         return f;
+    if ((r = field_load(jb, w, o)) != JN_NONE)
+        return r;
 
     /* an instruction that does more than this read cannot be gone on with behind the getter's own exits */
     if (bc != NULL && callee_of(jb, bc, &t) && jb->nextra == 0 &&
@@ -972,6 +1010,12 @@ static uint32_t function_call(JB *jb, const JJCallee *t, uint32_t callee, uint32
             return f;
         jb_check(jb, J_CHECK_BC, R_NONE, 0, f, JN_NONE, jb_const_index(jb, (uint64_t)(uintptr_t)t->extra), JX_TARGET);
         return call_target(jb, &k, f, th, args, argc, dst, 0);
+    }
+    if (t->own && argc == 1) {
+        /* f was that function so far: the helper looks, and calls any other */
+        uint32_t c[3] = { th, args[0], f };
+
+        return jb_call(jb, J_CALL_H, JH_HAS_OWN, R_TAG, JT_ANY, 3, c);
     }
     return window_call(jb, JH_CALL, f, th, args, argc);
 }

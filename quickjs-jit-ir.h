@@ -151,6 +151,7 @@ typedef struct JJPicWay {
     uint8_t used;
     uint32_t atom;                  /* the property, where the way is not about the receiver alone */
     uint32_t nat;                   /* a getter that is a C function: how it is called, NK_* */
+    uint32_t field;                 /* of NK_FIELD: the class, and in the lower 16 bits the offset in what an object of it stands for */
 } JJPicWay;
 /* The builder marks what it takes from its input. Code for another process is built from such things only as that process can make sure of,
    and those nobody looked at need not be. */
@@ -192,7 +193,7 @@ enum { TA_U8C, TA_I8, TA_U8, TA_I16, TA_U16, TA_I32, TA_U32, TA_F32, TA_F64, TA_
 enum { JC_NONE, JC_JS, JC_NATIVE };
 enum {
     JI_NONE, JI_FLOOR, JI_CEIL, JI_TRUNC, JI_ROUND, JI_ABS, JI_SQRT, JI_MIN, JI_MAX, JI_IMUL, JI_POW, JI_CHARCODEAT, JI_ISARRAY,
-    JI_CODEPOINTAT, JI_CHARAT, JI_FROMCHARCODE, JI_CLZ32, JI_OBJIS, JI_ASSIGN, JI_PARSEINT, JI_PUSH, JI_POP, JI_FNCALL, JI_ARRAY, JI_MAPGET, JI_MAPHAS, JI_GENNEXT, JI_MAPNEXT, JI_SETNEXT, JI_REMATCH, JI_RERUN, JI_REPLACE, JI_SLICE, JI_SPLICE, JI_CONCAT, JI_INDEXOF, JI_SHIFT, JI_SUBSTR, JI_STRHAS, JI_ISINT, JI_ISSAFE, JI_ISNAN, JI_ISFINITE, JI_GISNAN, JI_GISFINITE,
+    JI_CODEPOINTAT, JI_CHARAT, JI_FROMCHARCODE, JI_CLZ32, JI_OBJIS, JI_ASSIGN, JI_PARSEINT, JI_PUSH, JI_POP, JI_FNCALL, JI_ARRAY, JI_MAPGET, JI_MAPHAS, JI_HASOWN, JI_HASOWNOF, JI_GENNEXT, JI_MAPNEXT, JI_SETNEXT, JI_REMATCH, JI_RERUN, JI_REPLACE, JI_SLICE, JI_SPLICE, JI_CONCAT, JI_INDEXOF, JI_SHIFT, JI_SUBSTR, JI_STRHAS, JI_ISINT, JI_ISSAFE, JI_ISNAN, JI_ISFINITE, JI_GISNAN, JI_GISFINITE,
     JI_DVGET, JI_DVGET_END = JI_DVGET + TA_F64 - TA_I8, JI_DVSET, JI_DVSET_END = JI_DVSET + TA_F64 - TA_I8,     /* of a DataView, by the kind of number */
     JI_F1, JI_F2,                   /* any other builtin on one or two doubles, called through its function object */
 };
@@ -201,7 +202,9 @@ enum {
    16 the class whose function is called, for NK_CLASS. 0: only the engine knows. */
 #define JJ_DST_NONE 0xffffu          /* JJSnap.dst: nobody wants the result, as that of a setter */
 enum { NK_NONE, NK_GENERIC, NK_GENERIC_MAGIC, NK_FUNC, NK_FUNC_MAGIC, NK_GETTER, NK_GETTER_MAGIC, NK_CLASS,
-       NK_SETTER, NK_SETTER_MAGIC, NK_NEW, NK_NEW_MAGIC };       /* the last two: called by `new`, with the function as new.target */
+       NK_SETTER, NK_SETTER_MAGIC, NK_NEW, NK_NEW_MAGIC,          /* the last two: called by `new`, with the function as new.target */
+       NK_FIELD };                   /* not called: it reads a field, JJPicWay.field. Bits 8 to 15: what the field holds, TA_*, or TA_NONE for a byte that
+                                        is a boolean */
 
 typedef struct JJCallee {
     const void *obj;                /* the bytecode of a JS function, the function object of a native one */
@@ -222,6 +225,7 @@ typedef struct JJCallee {
     const void *selfobj;
     const void *only;               /* the only function object made of the JS function, or NULL */
     int32_t selffn;                 /* -1: none */
+    uint8_t own;                    /* Function.prototype.call: of Object.prototype.hasOwnProperty, so far */
     uint8_t selfargs, selfchk;      /* arguments the JS version is for, 2 and 3: reduce and reduceRight; it fills an array made before it starts (JH_ARR_PRISTINE) */
     const void *cfn;
     const JJTpl *tpl;               /* a field initializer that only defines constants; or NULL */
@@ -329,7 +333,7 @@ typedef struct JJLayout {
     int32_t off_shape, off_prop, off_class, off_flags, off_rc, off_parked, parked_bit, off_fast_byte;
     int32_t rc_noted;                           /* from this count on a value may gain one in place: a nursery cell with fewer has to be noted */
     uint8_t fast_mask;
-    int32_t off_arr_values, off_arr_count, off_arr_kind, off_arr_size;
+    int32_t off_arr_values, off_arr_count, off_arr_kind, off_arr_size, off_opaque;
     int32_t off_home;
     int32_t off_ctx_array_shape, off_ctx_std;    /* the second: the byte that says that Array.prototype has no elements */
     uint8_t std_mask, holey_mask;
@@ -618,6 +622,7 @@ enum {
     X(LOAD_SLOT, R_TAG, E_SLOT, 0, OF_PURE) \
     X(LOAD_ELEMS, R_PTR, E_COUNT, 0, OF_PURE) \
     X(LOAD_COUNT, R_I32, E_COUNT, 0, OF_PURE) \
+    X(LOAD_OPAQUE, R_PTR, E_ELEMS, 0, OF_PURE | OF_CHECK) /* the C structure behind an object of an embedder's class; none leaves the code */ \
     X(LOAD_CLASS, R_I32, 0, 0, OF_PURE) /* the object's class, which never changes */ \
     X(LOAD_ELEM, R_TAG, E_ELEMS, 0, OF_PURE | OF_CHECK) /* a hole leaves the code */ \
     X(LOAD_TA, R_I32, E_ELEMS, 0, OF_PURE) /* aux: TA_*; float kinds give R_F64 */ \
@@ -1021,8 +1026,8 @@ enum {
     JH_STEP, JH_ITER_NEXT, JH_GET_PRIVATE, JH_PUT_PRIVATE, JH_CHECK_BRAND, JH_PUSH, JH_POP, JH_CHAR_AT, JH_FROM_CHAR, JH_ARR_PRISTINE,
     JH_CONST_ARRAY, JH_REGEXP, JH_DEFINE_PRIVATE, JH_INIT_FIELDS,
     /* the frame of a function that has none, because it is built into its caller */
-    JH_NEW_CELL, JH_CLOSURE, JH_LOOSE, JH_LEAVE, JH_PARK, JH_LEAVE_ARG, JH_GROW, JH_ELEM_OR, JH_SLOT_OR, JH_TYPEOF_IS, JH_APPLY, JH_APPEND, JH_SPREAD, JH_ITER_CURSOR, JH_ITER_OPEN, JH_ITER_STEP, JH_ITER_CLOSE,
-    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_GEN_NEXT, JH_MAPIT_NEXT, JH_MAP_PAIR, JH_CODE_POINT, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED, JH_CONSTRUCT_PASSED,
+    JH_NEW_CELL, JH_CLOSURE, JH_LOOSE, JH_LEAVE, JH_PARK, JH_LEAVE_ARG, JH_GROW, JH_ELEM_OR, JH_SLOT_OR, JH_TYPEOF_IS, JH_APPLY, JH_APPEND, JH_SPREAD, JH_LIST_ADD, JH_ITER_CURSOR, JH_ITER_OPEN, JH_ITER_STEP, JH_ITER_CLOSE,
+    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_HAS_OWN, JH_HAS_OWN_OF, JH_GEN_NEXT, JH_MAPIT_NEXT, JH_MAP_PAIR, JH_CODE_POINT, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED, JH_CONSTRUCT_PASSED,
     /* double functions */
     JH_FMOD, JH_POW, JH_FLOOR, JH_CEIL, JH_TRUNC, JH_RINT, JH_JSROUND, JH_FMIN, JH_FMAX,
     /* regexp matchers */

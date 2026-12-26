@@ -4406,6 +4406,14 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         ja_ld(A, JSZ_64, d, a, x->op == J_LOAD_PROPS ? lay->off_prop : lay->off_arr_values);
         gput(l, n, d);
         break;
+    case J_LOAD_OPAQUE:
+        a = gp(l, x->in[0], JR_S0);
+        d = gdst(l, n, JR_S0);
+        ja_ld(A, JSZ_64, d, a, lay->off_opaque);
+        ja_cmpi(A, 1, d, 0);
+        ja_jcc(A, JCC_EQ, ex);
+        gput(l, n, d);
+        break;
     case J_LOAD_CLASS:
         a = gp(l, x->in[0], JR_S0);
         d = gdst(l, n, JR_S0);

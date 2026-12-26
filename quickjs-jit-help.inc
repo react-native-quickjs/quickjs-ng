@@ -151,6 +151,8 @@ static JSValue jit_call(JSContext *ctx, JSValue callee, JSValue this_obj, JSValu
     } else if (p->class_id == JS_CLASS_C_FUNCTION && p->u.cfunc.realm == ctx) {
         uint8_t k = p->u.cfunc.lean_i;
 
+        if (p->u.cfunc.cproto == JS_CFUNC_field)
+            return js_field_get(p, this_obj);
         if (p->u.cfunc.cproto >= JS_CFUNC_getter && p->u.cfunc.cproto <= JS_CFUNC_setter_magic && argc <= 1)
             return jit_call_accessor(ctx, p, this_obj, argv, argc);
         if (unlikely(k == 0))
@@ -251,16 +253,52 @@ static JSValue jh_append(JSContext *ctx, JSValue arr, JSValue pos, JSValue it)
     return unlikely(r) ? JS_EXCEPTION : sp[1];
 }
 
-/* `[...it`: the array the list starts with. */
-static JSValue jh_spread(JSContext *ctx, JSValue it)
+/* One more element at the end of a list in brackets. */
+static JSValue jh_list_add(JSContext *ctx, JSValue arr, JSValue pos, JSValue v)
+{
+    int r;
+#if !QJS_PACKED_ARRAYS
+    JSObject *p = JS_VALUE_GET_TAG(arr) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(arr) : NULL;
+
+    if (likely(p != NULL && p->shape == ctx->array_shape && JS_VALUE_GET_TAG(pos) == JS_TAG_INT && Y_IS(p) && p->class_id == JS_CLASS_ARRAY && p->fast_array)) {
+        uint32_t n = p->u.array.count;
+
+        /* a nursery array counts none of its elements */
+        if (likely(n == (uint32_t)JS_VALUE_GET_INT(pos) && n < p->u.array.u1.size && JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT &&
+                   (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) == n)) {
+            p->u.array.u.values[n] = v;
+            p->u.array.count = n + 1;
+            p->prop[0].u.value = js_int32((int32_t)(n + 1));
+            return JS_UNDEFINED;
+        }
+    }
+#endif
+    JIT_ENTER(ctx, 3, arr, pos, v);
+
+    r = JS_DefinePropertyValueValue(ctx, arr, js_dup(pos), js_dup(v), JS_PROP_C_W_E | JS_PROP_THROW);
+    JIT_LEAVE(ctx);
+    return unlikely(r < 0) ? JS_EXCEPTION : JS_UNDEFINED;
+}
+
+/* `[...it`: the array the list starts with. `more`: how many single elements the list goes on with. */
+static JSValue jh_spread(JSContext *ctx, JSValue it, uint64_t more)
 {
     JSObject *p;
     JSValue sp[3];
     int r;
 
     if (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && (p = JS_VALUE_GET_OBJ(it))->class_id == JS_CLASS_ARRAY && p->fast_array && !p->holey &&
-        JS_ARR_GENERIC(p) && p->u.array.count - 1 < JS_YARR_LONG && js_array_iteration_pristine(ctx, p))
+        JS_ARR_GENERIC(p) && p->u.array.count - 1 < JS_YARR_LONG && js_array_iteration_pristine(ctx, p)) {
+#if !QJS_PACKED_ARRAYS
+        if (more != 0 && p->u.array.count + more <= JS_YARR_LONG && JS_RELAXED_LOAD(y_interp_on) && y_mine(ctx)) {
+            JSValue r = js_new_young_array_room(ctx, JS_ARR_VALS_RD(p), (int)p->u.array.count, (int)(p->u.array.count + more));
+
+            if (likely(JS_VALUE_GET_TAG(r) != JS_TAG_UNINITIALIZED))
+                return jit_out(ctx, r);
+        }
+#endif
         return jit_out(ctx, regvm_array_from_regs(ctx, JS_ARR_VALS_RD(p), (int)p->u.array.count));
+    }
     sp[0] = JS_NewArray(ctx);
     if (JS_IsException(sp[0]))
         return JS_EXCEPTION;
@@ -1203,6 +1241,18 @@ static JSValue jh_new_array(JSContext *ctx, JSValue callee, JSValue v)
 }
 
 /* Map.prototype.get and has, and has of a Set and the weak ones. Anything but such an object is left to the builtin, which complains. */
+/* The record of a key that is no rope. */
+static inline __attribute__((always_inline)) JSMapRecord *jit_map_find(JSContext *ctx, JSMapState *s, JSValue key)
+{
+    if (JS_VALUE_GET_TAG(key) == JS_TAG_OBJECT)
+        return map_find_object(ctx, s, key);
+    if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING)
+        return map_find_string(ctx, s, key);
+    if (likely(JS_VALUE_GET_TAG(key) == JS_TAG_INT))
+        return map_find_int(ctx, s, key);
+    return map_find_record(ctx, s, map_normalize_key_const(ctx, key));
+}
+
 static JSValue jh_map_get(JSContext *ctx, JSValue m, JSValue key, JSValue callee)
 {
     int magic = JS_VALUE_GET_OBJ(callee)->u.cfunc.magic;
@@ -1212,7 +1262,7 @@ static JSValue jh_map_get(JSContext *ctx, JSValue m, JSValue key, JSValue callee
     if (likely(JS_VALUE_GET_TAG(m) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(m)->class_id == JS_CLASS_MAP + magic && JS_VALUE_GET_TAG(key) != JS_TAG_STRING_ROPE)) {
         /* nothing is allocated and nothing called; the map keeps what is returned */
         JSMapState *s = JS_VALUE_GET_OBJ(m)->u.map_state;
-        JSMapRecord *mr = likely(JS_VALUE_GET_TAG(key) == JS_TAG_INT) ? map_find_int(ctx, s, key) : map_find_record(ctx, s, map_normalize_key_const(ctx, key));
+        JSMapRecord *mr = jit_map_find(ctx, s, key);
 
         return mr != NULL ? mr->value : JS_UNDEFINED;
     }
@@ -1226,6 +1276,46 @@ static JSValue jh_map_get(JSContext *ctx, JSValue m, JSValue key, JSValue callee
     return jit_out(ctx, r);
 }
 
+static bool jit_is_has_own(JSValue f)
+{
+    const JSObject *p = JS_VALUE_GET_TAG(f) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(f) : NULL;
+
+    return p != NULL && p->class_id == JS_CLASS_C_FUNCTION && p->u.cfunc.cproto == JS_CFUNC_generic && p->u.cfunc.c_function.generic == js_object_hasOwnProperty;
+}
+
+/* o.hasOwnProperty(key), which is `f` as far as anybody has seen */
+static JSValue jh_has_own(JSContext *ctx, JSValue o, JSValue key, JSValue f)
+{
+    JSValue r;
+
+    if (likely(jit_is_has_own(f))) {
+        int k = js_has_own_atom_key(ctx, o, key);
+
+        if (likely(k >= 0))
+            return js_bool(k);
+    }
+    JIT_ENTER(ctx, 3, o, key, f);
+
+    r = jit_call(ctx, f, o, &key, 1);
+    JIT_LEAVE(ctx);
+    return jit_out(ctx, r);
+}
+
+/* Object.hasOwn(o, key), which is `f` */
+static JSValue jh_has_own_of(JSContext *ctx, JSValue o, JSValue key, JSValue f)
+{
+    int k = js_has_own_atom_key(ctx, o, key);
+    JSValue r, a[2] = { o, key };
+
+    if (likely(k >= 0))
+        return js_bool(k);
+    JIT_ENTER(ctx, 3, o, key, f);
+
+    r = jit_call(ctx, f, JS_UNDEFINED, a, 2);
+    JIT_LEAVE(ctx);
+    return jit_out(ctx, r);
+}
+
 static JSValue jh_map_has(JSContext *ctx, JSValue m, JSValue key, JSValue callee)
 {
     int magic = JS_VALUE_GET_OBJ(callee)->u.cfunc.magic;
@@ -1235,7 +1325,7 @@ static JSValue jh_map_has(JSContext *ctx, JSValue m, JSValue key, JSValue callee
     if (likely(JS_VALUE_GET_TAG(m) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(m)->class_id == JS_CLASS_MAP + magic && JS_VALUE_GET_TAG(key) != JS_TAG_STRING_ROPE)) {
         /* nothing is allocated and nothing called; the map keeps what is returned */
         JSMapState *s = JS_VALUE_GET_OBJ(m)->u.map_state;
-        JSMapRecord *mr = likely(JS_VALUE_GET_TAG(key) == JS_TAG_INT) ? map_find_int(ctx, s, key) : map_find_record(ctx, s, map_normalize_key_const(ctx, key));
+        JSMapRecord *mr = jit_map_find(ctx, s, key);
 
         return js_bool(mr != NULL);
     }
@@ -3408,7 +3498,7 @@ static JSValue jh_park(JSContext *ctx, uint64_t pc, uint64_t live)
         return JS_UNDEFINED;
     n = (uint32_t)regvm_frame_regs(f->b) + REGVM_HS;
     a->val = *(JSValue *)((uint8_t *)fr + regvm_ld_u16(ip + 1));
-    if (__builtin_popcountll(live) <= (int)countof(t)) {
+    if (n > 24 && __builtin_popcountll(live) <= (int)countof(t)) {
         for (k = 0, m = live; m != 0; m &= m - 1)
             t[k++] = js_dup(fr[ctz64(m)]);
         for (i = 0; i < n; i++)
@@ -3416,11 +3506,14 @@ static JSValue jh_park(JSContext *ctx, uint64_t pc, uint64_t live)
         for (k = 0, m = live; m != 0; m &= m - 1)
             fr[ctz64(m)] = t[k++];
     } else {
-        for (i = 0; i < n; i++)
-            if (i < 64 && live >> i & 1)
-                js_dup(fr[i]);
-            else
+        /* what is between two that live, and behind the last */
+        for (i = 0, m = live; m != 0; m &= m - 1, i++) {
+            for (k = (uint32_t)ctz64(m); i < k; i++)
                 fr[i] = JS_UNDEFINED;
+            js_dup(fr[k]);
+        }
+        for (; i < n; i++)
+            fr[i] = JS_UNDEFINED;
     }
     a->gen = 2;
     f->sf->rv_owns_regs = 1;
@@ -3456,6 +3549,42 @@ static JSValue jh_iter_open(JSContext *ctx, JSValue v)
 }
 
 /* Its next value, or JS_UNINITIALIZED; the index it goes on with and the iterator, undefined when there is no more, go to step_out. */
+/* The property `name` of the object `o` that an iterator's step returned: owned, and read without a call where the object has it as plain data. */
+static inline JSValue jit_step_field(JSContext *ctx, JSValue o, JSAtom name)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(o);
+    JSLookEntry *e = p->is_exotic ? NULL : js_look(ctx->rt, p, name);
+
+    if (likely(e != NULL && e->kind == JS_LOOK_DATA))
+        return js_dup(js_look_prop(e, p)->u.value);
+    return JS_GetProperty(ctx, o, name);
+}
+
+/* The step of an iterator whose `next` is a function of the program: 1, or 2 at the end, with the value, or -1. The caller keeps `it` and `next`. */
+static int jit_js_step(JSContext *ctx, JSValue it, JSValue next, int want, JSValue *pv)
+{
+    JSValue o = jit_call(ctx, next, it, NULL, 0), d;
+    int done;
+
+    *pv = JS_UNDEFINED;
+    if (unlikely(JS_IsException(o)))
+        return -1;
+    if (unlikely(JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT)) {
+        JS_FreeValue(ctx, o);
+        JS_ThrowTypeError(ctx, "iterator must return an object");
+        return -1;
+    }
+    d = jit_step_field(ctx, o, JS_ATOM_done);
+    done = likely(JS_VALUE_GET_TAG(d) == JS_TAG_BOOL) ? JS_VALUE_GET_BOOL(d) : JS_ToBoolFree(ctx, d);      /* -1: the read threw */
+    if (done == 0 && want) {
+        *pv = jit_step_field(ctx, o, JS_ATOM_value);
+        if (unlikely(JS_IsException(*pv)))
+            done = -1;
+    }
+    JS_FreeValue(ctx, o);
+    return done < 0 ? -1 : done + 1;
+}
+
 static JSValue jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue index, JSValue place)
 {
     JSJit *J = ctx->rt->jit;
@@ -3492,6 +3621,15 @@ static JSValue jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue in
         J->step_out[0] = index;
         J->step_out[1] = e == 2 ? JS_UNDEFINED : it;
         return e == 2 ? JS_UNINITIALIZED : r[2];
+    }
+    if (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && jit_bc_of(next) != NULL) {
+        e = jit_js_step(ctx, it, next, JS_IsUndefined(place), &r[2]);
+        J->vals = h.prev;
+        if (unlikely(e < 0))
+            return JS_EXCEPTION;
+        J->step_out[0] = index;
+        J->step_out[1] = e == 2 ? JS_UNDEFINED : it;
+        return e == 2 ? JS_UNINITIALIZED : jit_out(ctx, r[2]);
     }
     e = regvm_for_of_next(ctx, &r[2], -2, &c, 1);
     J->vals = h.prev;
@@ -3989,8 +4127,8 @@ static void js_jit_fill_helpers(JSJitHelper *h)
     H(K_TRUTHY, jit_k_truthy); H(K_TYPEOF, jit_k_typeof); H(K_TYPEOF_IS, jit_k_typeof_is); H(K_FLAT, jit_k_flat); H(K_GROW, jit_k_grow); H(K_ELEM_OR, jit_k_elem_or);
     H(K_SLOT_OR, jit_k_slot_or); H(K_NOTE, jit_k_note); H(K_WHOLE, jit_k_whole); H(K_WIDE, jit_k_wide);
     H(NEW_CELL, jh_new_cell); H(CLOSURE, jh_closure); H(LOOSE, jh_loose);
-    H(ITER_CURSOR, jh_iter_cursor); H(LEAVE, jh_leave); H(PARK, jh_park); H(LEAVE_ARG, jh_leave_arg); H(GROW, jh_grow); H(ELEM_OR, jh_elem_or); H(SLOT_OR, jh_slot_or); H(TYPEOF_IS, jh_typeof_is); H(APPLY, jh_apply); H(APPEND, jh_append); H(SPREAD, jh_spread); H(ITER_PLAIN, jh_iter_plain); H(RE_MATCH, jh_re_match); H(RE_LIT, jh_re_lit); H(FLAT, jh_flat); H(SLICE, jh_slice); H(SPLICE, jh_splice); H(CONCAT, jh_concat); H(INDEX_OF, jh_index_of); H(SHIFT, jh_shift); H(SUBSTR, jh_substr); H(STR_HAS, jh_str_has); H(STR_CURSOR, jh_str_cursor); H(PARSE_INT, jh_parse_int); H(REST_PARAM, jh_rest_param); H(ARGS_FROM, jh_args_from); H(DELEGATE, jh_delegate); H(SORT_TAKE, jh_sort_take); H(RE_RUN, jh_re_run); H(ITER_OPEN, jh_iter_open); H(ITER_STEP, jh_iter_step); H(ITER_CLOSE, jh_iter_close); H(CALL_PASSED, jh_call_passed); H(CONSTRUCT_PASSED, jh_construct_passed);
-    H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAPIT_NEXT, jh_mapit_next); H(MAP_PAIR, jh_map_pair); H(MAP_GET, jh_map_get); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IN, jh_in);
+    H(ITER_CURSOR, jh_iter_cursor); H(LEAVE, jh_leave); H(PARK, jh_park); H(LEAVE_ARG, jh_leave_arg); H(GROW, jh_grow); H(ELEM_OR, jh_elem_or); H(SLOT_OR, jh_slot_or); H(TYPEOF_IS, jh_typeof_is); H(APPLY, jh_apply); H(APPEND, jh_append); H(SPREAD, jh_spread); H(LIST_ADD, jh_list_add); H(ITER_PLAIN, jh_iter_plain); H(RE_MATCH, jh_re_match); H(RE_LIT, jh_re_lit); H(FLAT, jh_flat); H(SLICE, jh_slice); H(SPLICE, jh_splice); H(CONCAT, jh_concat); H(INDEX_OF, jh_index_of); H(SHIFT, jh_shift); H(SUBSTR, jh_substr); H(STR_HAS, jh_str_has); H(STR_CURSOR, jh_str_cursor); H(PARSE_INT, jh_parse_int); H(REST_PARAM, jh_rest_param); H(ARGS_FROM, jh_args_from); H(DELEGATE, jh_delegate); H(SORT_TAKE, jh_sort_take); H(RE_RUN, jh_re_run); H(ITER_OPEN, jh_iter_open); H(ITER_STEP, jh_iter_step); H(ITER_CLOSE, jh_iter_close); H(CALL_PASSED, jh_call_passed); H(CONSTRUCT_PASSED, jh_construct_passed);
+    H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAPIT_NEXT, jh_mapit_next); H(MAP_PAIR, jh_map_pair); H(MAP_GET, jh_map_get); H(HAS_OWN, jh_has_own); H(HAS_OWN_OF, jh_has_own_of); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IN, jh_in);
     H(GET_PRIVATE, jh_get_private); H(PUT_PRIVATE, jh_put_private); H(CHECK_BRAND, jh_check_brand);
     H(DEFINE_PRIVATE, jh_define_private); H(INIT_FIELDS, jh_init_fields);
     H(PUSH, jh_push); H(POP, jh_pop); H(CHAR_AT, jh_char_at); H(FROM_CHAR, jh_from_char); H(ARR_PRISTINE, jh_arr_pristine);

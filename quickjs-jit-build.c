@@ -5799,6 +5799,24 @@ static int method_calls(JB *jb, Inst *in, const JIns *s, uint32_t o, int32_t sit
     return 1;
 }
 
+/* How many single elements a list in brackets goes on with after the spread at `s`, as far as the code runs straight. Another list's may be
+   counted, too: it is only the room to begin with. */
+static uint32_t singles_after(const Inst *in, const JIns *s)
+{
+    const JJScan *sc = in->fn->scan;
+    uint32_t i = sc->idx[s->pc] + 1u, n = 0;
+
+    for (; i < sc->nins && n < 8; i++) {
+        const JIns *q = &sc->ins[i];
+
+        if (q->op == ROP_define_element)
+            n++;
+        else if (q->op == ROP_append || sc->rw[i].tgt >= 0 || !sc->rw[i].fall)
+            break;
+    }
+    return n;
+}
+
 static void translate(JB *jb, Inst *in, const JIns *s)
 {
     const int32_t *v = s->v;
@@ -6203,7 +6221,8 @@ static void translate(JB *jb, Inst *in, const JIns *s)
         if (jb_virt(jb, a) != NULL && jb_virt(jb, a)->shape == JV_ARRAY && jb_virt(jb, a)->n == 0 && a != b) {
             /* nothing in the list yet: it starts as a copy */
             args[0] = REG(v[0] + 2);
-            a = jb_call(jb, J_CALL_H, JH_SPREAD, R_TAG, JT_OBJ, 1, args);
+            args[1] = jb_num(jb, singles_after(in, s));
+            a = jb_call(jb, J_CALL_H, JH_SPREAD, R_TAG, JT_OBJ, 2, args);
             if (jb->dead || jb->g->failed)
                 break;
             a = jb_obj(jb, a);

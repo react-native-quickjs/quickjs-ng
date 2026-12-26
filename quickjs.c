@@ -147,6 +147,9 @@ typedef struct JSRegRopInfo {
 #define REGVM_INFO_ARGS     2 /* it can write an argument or make a reference to one (regvm_argv_safe_op) */
 #define REGVM_INFO_THREADED 4 /* it has a threaded handler */
 #define REGVM_INFO_UNOBSERVED 8 /* regvm_rop_unobserved */
+#define REGVM_INFO_SITE    16 /* regvm_slots_and_sites changes it */
+#define REGVM_INFO_SELECT  64 /* the encoder may choose another form for it */
+#define REGVM_INFO_WINDOW  32 /* it needs registers of the call window (regvm_win_size) */
 /* An instruction's operand bytes in the wide register form, or -1 when the
    opcode has no format. */
 static inline int regvm_rop_wsize(const JSRegRopInfo *ri, int op)
@@ -1254,6 +1257,7 @@ typedef struct JSStackFrame {
        the coroutine's locals keep the (suspended) coroutine reachable by
        the cycle collector. */
     struct JSGCObjectHeader *cur_gc_obj;
+#if QJS_REGVM
     /* The register window this frame owns, or NULL when it does not run
        register code. `rv_regs[0..rv_nregs)` are roots for the deferred-RC
        collector. */
@@ -1280,6 +1284,7 @@ typedef struct JSStackFrame {
     struct JSRegRun *rv_rec;
 #if QJS_JIT
     uint64_t rv_live;           /* parked by compiled code: bit 63, and the registers that hold something; 0: not known */
+#endif
 #endif
 } JSStackFrame;
 
@@ -1510,9 +1515,9 @@ static void regvm_for_each_root_range(JSRuntime *rt, JSRegRootFn fn,
         js_jit_roots(rt, fn, opaque);
 #endif
     for (sf = rt->current_stack_frame; sf != NULL; sf = sf->prev_frame) {
+#if QJS_REGVM
         if (sf->rv_regs && sf->rv_nregs)
             fn(opaque, sf->rv_regs, sf->rv_nregs);
-#if QJS_REGVM
         regvm_light_walk(regvm_light_head(sf->rv_light), fn, opaque);
 #endif
     }
@@ -1521,10 +1526,25 @@ static void regvm_for_each_root_range(JSRuntime *rt, JSRegRootFn fn,
 
 /* Publish a frame's live register window as a GC root range. A no-op without
    the deferred-RC collector. */
-#if QJS_DRC || QJS_DRC_VALIDATE
+#if QJS_REGVM && (QJS_DRC || QJS_DRC_VALIDATE)
 #define REGVM_SET_ROOT(sf_, r_, n_) do { (sf_)->rv_regs = (r_); (sf_)->rv_nregs = (n_); } while (0)
 #else
 #define REGVM_SET_ROOT(sf_, r_, n_) ((void)0)
+#endif
+
+/* A frame that has no record of its own goes on the chain, or leaves it: it keeps the current record and there is none while it runs. The stack
+   VM has no records. */
+#if QJS_REGVM
+#define REGVM_ENTER_FRAME(rt_, sf_) do { \
+        regvm_light_seal(rt_, (rt_)->regvm_cur); \
+        (sf_)->rv_light = (rt_)->regvm_cur; \
+        (sf_)->rv_rec = NULL; \
+        (rt_)->regvm_cur = NULL; \
+    } while (0)
+#define REGVM_LEAVE_FRAME(rt_, sf_) ((void)((rt_)->regvm_cur = (sf_)->rv_light))
+#else
+#define REGVM_ENTER_FRAME(rt_, sf_) ((void)0)
+#define REGVM_LEAVE_FRAME(rt_, sf_) ((void)0)
 #endif
 
 typedef enum {
@@ -3992,7 +4012,20 @@ __attribute__((constructor)) static void y_pre_init(void)
     if (e && sscanf(e, "%u,%u", &a, &b) == 2 && b <= a && a <= 1000) { y_pre_on = a; y_pre_off = b; }
 }
 static void y_promote_now(JSObject *p);
-static __attribute__((noinline, preserve_all)) void y_dup_young(void *p) { if (unlikely(y_formless)) { y_promote_now((JSObject *)p); return; } if (Y_RCN(JS_REF_COUNT(p)) <= 2) y_note(p); }
+/* The rare halves of the helpers that keep every register. Only these save the vector registers: a helper that calls nothing else has none to save. */
+static __attribute__((noinline, preserve_all)) void y_note_kept(void *p) { qjs_y_note_slow(p); }
+static __attribute__((noinline, preserve_all)) void y_promote_kept(void *p) { y_promote_now((JSObject *)p); }
+static __attribute__((noinline, preserve_all)) void y_dup_young(void *p)
+{
+    if (unlikely(y_formless))
+        y_promote_kept(p);
+    else if (Y_RCN(JS_REF_COUNT(p)) > 2)
+        return;
+    else if (unlikely(y_roots_n >= y_roots_cap))
+        y_note_kept(p);
+    else
+        y_roots[y_roots_n++] = p;
+}
 static inline __attribute__((always_inline)) JSValue js_dup(JSValueConst v)
 {
     if (JS_VALUE_HAS_REF_COUNT(v)) {
@@ -6797,14 +6830,14 @@ static __attribute__((noinline, preserve_all)) void y_slot_touch_slow(JSValue *p
     p = (uintptr_t)ch + 64 + idx * ch->stride + 8;
     if (JS_GC_TYPE((void *)p) == JS_GC_OBJ_TYPE_VAR_REF) {
         if (Y_IS((void *)p))
-            y_promote_now((JSObject *)p);
+            y_promote_kept((void *)p);
         return;
     }
     if ((uintptr_t)pval < p + offsetof(JSObject, u))
         return;
     if ((*(JSProperty **)(p + offsetof(JSObject, prop)) == (JSProperty *)(p + offsetof(JSObject, u)) ||
          ((JSObject *)p)->class_id == JS_CLASS_BYTECODE_FUNCTION || ((JSObject *)p)->class_id == JS_CLASS_BOUND_FUNCTION) && Y_IS((void *)p))
-        y_promote_now((JSObject *)p);
+        y_promote_kept((void *)p);
 }
 static inline void y_slot_touch(JSValue *pval) { if (unlikely(Y_REG(pval))) y_slot_touch_slow(pval); }
 static size_t js_drc_slack_min = (size_t)4 << 20;
@@ -7499,6 +7532,18 @@ static inline void set_value(JSContext *ctx, JSValue *pval, JSValue new_val)
     JS_FreeValue(ctx, old_val);
 }
 
+/* set_value for an argument, a local or an operand of a frame. The young region holds only objects and variable references, so no frame is in
+   it, neither one on the native stack nor a coroutine's, whose block comes from js_malloc: there is no cell to promote, and set_value's
+   test would cost every call, as the compiler computes its masks when a function is entered. A variable reached through a JSVarRef can be
+   in the region and needs set_value. */
+static inline void set_frame_value(JSContext *ctx, JSValue *pval, JSValue new_val)
+{
+    JSValue old_val = *pval;
+
+    *pval = new_val;
+    JS_FreeValue(ctx, old_val);
+}
+
 static inline bool js_array_slot_is_hole(JSValueConst v)
 {
 #if QJS_NAN_BOXING64
@@ -7913,11 +7958,14 @@ JSValue JS_EvalInStackFrame(JSContext *ctx, int level,
 
     JSRuntime *rt = ctx->rt;
     JSStackFrame *saved = rt->current_stack_frame;
+#if QJS_REGVM
     struct JSRegRun *saved_light = rt->regvm_cur;
     struct JSRegRun *target_light = target->rv_light, *target_rec = target->rv_rec;
+#endif
     JSValue *eval_vars = NULL;
     JSValue ret;
 
+#if QJS_REGVM
     regvm_light_seal(rt, rt->regvm_cur);
     if (fr.light != NULL) {
         /* the scratch stands in for the target's missing JSStackFrame */
@@ -7928,16 +7976,19 @@ JSValue JS_EvalInStackFrame(JSContext *ctx, int level,
         target->rv_rec = NULL;
     }
     rt->regvm_cur = NULL;
+#endif
     rt->current_stack_frame = target;
 
     ret = JS_EvalInternal(ctx, JS_UNDEFINED, input, input_len,
                           filename ? filename : "<debugger-eval>",
                           1, JS_EVAL_TYPE_DIRECT, scope_idx);
 
+#if QJS_REGVM
     /* the frame goes on: when it returns, `rv_light` becomes the current record again */
     target->rv_light = target_light;
     target->rv_rec = target_rec;
     rt->regvm_cur = saved_light;
+#endif
     rt->current_stack_frame = saved;
     js_free(ctx, eval_vars);
     return ret;
@@ -10531,13 +10582,48 @@ static int memcmp16(const uint16_t *src1, const uint16_t *src2, int len)
     return 0;
 }
 
+/* memcmp of at most 16 bytes: two loads from each side, which overlap when there are fewer. */
+static inline __attribute__((always_inline)) int js_short_memcmp(const uint8_t *a, const uint8_t *b, uint32_t len)
+{
+    uint64_t x, y;
+
+    if (len >= 8) {
+        x = get_u64(a);
+        y = get_u64(b);
+        if (x == y) {
+            x = get_u64(a + len - 8);
+            y = get_u64(b + len - 8);
+        }
+    } else if (len >= 4) {
+        x = get_u32(a);
+        y = get_u32(b);
+        if (x == y) {
+            x = get_u32(a + len - 4);
+            y = get_u32(b + len - 4);
+        }
+    } else {
+        for (; len != 0; len--, a++, b++)
+            if (*a != *b)
+                return *a < *b ? -1 : 1;
+        return 0;
+    }
+    if (x == y)
+        return 0;
+    if (!is_be()) {
+        /* the first byte that differs decides: the lowest one, which this makes the highest */
+        x = bswap64(x);
+        y = bswap64(y);
+    }
+    return x < y ? -1 : 1;
+}
+
 static int js_string_memcmp(JSString *p1, JSString *p2, int len)
 {
     int res;
 
     if (likely(!p1->is_wide_char)) {
         if (likely(!p2->is_wide_char))
-            res = memcmp(str8(p1), str8(p2), len);
+            res = len <= 16 ? js_short_memcmp(str8(p1), str8(p2), (uint32_t)len) : memcmp(str8(p1), str8(p2), len);
         else
             res = -memcmp16_8(str16(p2), str8(p1), len);
     } else {
@@ -13344,7 +13430,8 @@ static inline JSObject *js_young_array_cell(JSContext *ctx, unsigned cls, uint8_
 }
 
 static uint8_t js_young_arr_bsi[JS_YARR_MAX + 1];
-static JSObject *js_young_long_array(JSContext *ctx, int count)
+/* `room`: of how many elements it is meant to be soon; it has some more */
+static JSObject *js_young_long_array(JSContext *ctx, int count, int room)
 {
     static uint8_t bsi[Y_NCLS - Y_CLS_LONG];
     static uint16_t site[Y_NCLS - Y_CLS_LONG];
@@ -13352,7 +13439,7 @@ static JSObject *js_young_long_array(JSContext *ctx, int count)
     YSite *ys;
     JSObject *p;
 
-    while (y_long_room[k] < count)
+    while (y_long_room[k] < room)
         k++;
     if (unlikely(site[k] == 0)) {
         if (y_site_n >= 4096)
@@ -13371,16 +13458,18 @@ static JSObject *js_young_long_array(JSContext *ctx, int count)
 }
 /* A nursery array of `count` elements (1..JS_YARR_LONG), the elements and the shape uncounted. Any access that is not the interpreter's own
    young-aware read or in-bounds store goes through JS_ARR_VALS and promotes it. JS_UNINITIALIZED when the nursery declines. */
-static JSValue js_new_young_array(JSContext *ctx, const JSValue *src, int count)
+static JSValue js_new_young_array_room(JSContext *ctx, const JSValue *src, int count, int room)
 {
-    JSObject *p = count <= JS_YARR_MAX ? js_young_array_cell(ctx, 4 + count, &js_young_arr_bsi[count], ctx->array_shape, 1, count, count)
-                                       : js_young_long_array(ctx, count);
+    JSObject *p = room <= JS_YARR_MAX ? js_young_array_cell(ctx, 4 + room, &js_young_arr_bsi[room], ctx->array_shape, 1, room, count)
+                                      : js_young_long_array(ctx, count, room);
 
     if (!p)
         return JS_MKVAL(JS_TAG_UNINITIALIZED, 0);
     memcpy(p->u.array.u.values, src, (size_t)count * sizeof(JSValue));
     return JS_MKPTR(JS_TAG_OBJECT, p);
 }
+
+static JSValue js_new_young_array(JSContext *ctx, const JSValue *src, int count) { return js_new_young_array_room(ctx, src, count, count); }
 
 /* The result of a match with up to JS_YARR_MAX captures, most often read once and dropped, as a nursery cell. It takes the references to `input` and
    to the captures `vals`: the cell counts none of its values, so they are released, and a collection that reaches the cell keeps them
@@ -13822,10 +13911,7 @@ static JSValue js_call_c_function_data(JSContext *ctx, JSValueConst func_obj,
     }
     prev_sf = rt->current_stack_frame;
     sf->prev_frame = prev_sf;
-    regvm_light_seal(rt, rt->regvm_cur);
-    sf->rv_light = rt->regvm_cur;
-    sf->rv_rec = NULL;
-    rt->regvm_cur = NULL;
+    REGVM_ENTER_FRAME(rt, sf);
     REGVM_SET_ROOT(sf, NULL, 0);
     rt->current_stack_frame = sf;
     // TODO(bnoordhuis) switch realms like js_call_c_function does
@@ -13834,7 +13920,7 @@ static JSValue js_call_c_function_data(JSContext *ctx, JSValueConst func_obj,
     sf->cur_func = unsafe_unconst(func_obj);
     sf->arg_count = argc;
     ret = s->func(ctx, this_val, argc, arg_buf, s->magic, vc(s->data));
-    rt->regvm_cur = sf->rv_light;
+    REGVM_LEAVE_FRAME(rt, sf);
     rt->current_stack_frame = sf->prev_frame;
     return ret;
 }
@@ -14051,10 +14137,7 @@ static JSValue js_call_c_closure(JSContext *ctx, JSValueConst func_obj,
 
     prev_sf = rt->current_stack_frame;
     sf->prev_frame = prev_sf;
-    regvm_light_seal(rt, rt->regvm_cur);
-    sf->rv_light = rt->regvm_cur;
-    sf->rv_rec = NULL;
-    rt->regvm_cur = NULL;
+    REGVM_ENTER_FRAME(rt, sf);
     REGVM_SET_ROOT(sf, NULL, 0);
     rt->current_stack_frame = sf;
     // TODO(bnoordhuis) switch realms like js_call_c_function does
@@ -14063,7 +14146,7 @@ static JSValue js_call_c_closure(JSContext *ctx, JSValueConst func_obj,
     sf->cur_func = unsafe_unconst(func_obj);
     sf->arg_count = argc;
     ret = s->func(ctx, this_val, argc, arg_buf, s->magic, s->opaque);
-    rt->regvm_cur = sf->rv_light;
+    REGVM_LEAVE_FRAME(rt, sf);
     rt->current_stack_frame = sf->prev_frame;
 
     return ret;
@@ -33120,6 +33203,37 @@ static void close_lexical_var(JSContext *ctx, JSFunctionBytecode *b,
 /* js_call_baseline has counted the call: the function runs the program it has */
 #define JS_CALL_FLAG_BASELINE    (1 << 5)
 
+/* The value of the field that the getter `p` (JS_CFUNC_field) stands for. Its function pointer holds the class and the offset, its magic the type.
+   Nothing of the program runs. */
+static JSValue js_field_get(JSObject *p, JSValueConst this_val)
+{
+    uintptr_t w = (uintptr_t)p->u.cfunc.c_function.generic;
+    const uint8_t *d = JS_GetOpaque2(p->u.cfunc.realm, this_val, (JSClassID)(w >> 16));
+    union { int8_t i8; uint8_t u8; int16_t i16; uint16_t u16; int32_t i32; uint32_t u32; float f32; double f64; } u;
+
+    if (unlikely(d == NULL))
+        return JS_EXCEPTION;
+    d += w & 0xffff;
+    switch (p->u.cfunc.magic) {
+    case JS_FIELD_BOOL: return js_bool(*d != 0);
+    case JS_FIELD_INT8: memcpy(&u, d, 1); return js_int32(u.i8);
+    case JS_FIELD_UINT8: return js_int32(*d);
+    case JS_FIELD_INT16: memcpy(&u, d, 2); return js_int32(u.i16);
+    case JS_FIELD_UINT16: memcpy(&u, d, 2); return js_int32(u.u16);
+    case JS_FIELD_INT32: memcpy(&u, d, 4); return js_int32(u.i32);
+    case JS_FIELD_UINT32: memcpy(&u, d, 4); return js_uint32(u.u32);
+    case JS_FIELD_FLOAT32: memcpy(&u, d, 4); return js_number(u.f32);
+    default: memcpy(&u, d, 8); return js_number(u.f64);
+    }
+}
+
+JSValue JS_NewFieldGetter(JSContext *ctx, const char *name, JSClassID class_id, size_t offset, JSFieldType type)
+{
+    if (class_id == 0 || class_id > 0xffff || offset > 0xffff || (unsigned)type > JS_FIELD_FLOAT64)
+        return JS_ThrowRangeError(ctx, "invalid field");
+    return JS_NewCFunction2(ctx, (JSCFunction *)((uintptr_t)class_id << 16 | offset), name, 0, JS_CFUNC_field, type);
+}
+
 static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
                                   JSValueConst this_obj,
                                   int argc, JSValueConst *argv, int flags)
@@ -33135,6 +33249,8 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
 
     p = JS_VALUE_GET_OBJ(func_obj);
     cproto = p->u.cfunc.cproto;
+    if (cproto == JS_CFUNC_field)
+        return js_field_get(p, this_obj);
     arg_count = p->u.cfunc.length;
 
     /* better to always check stack overflow */
@@ -33143,10 +33259,7 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
 
     prev_sf = rt->current_stack_frame;
     sf->prev_frame = prev_sf;
-    regvm_light_seal(rt, rt->regvm_cur);
-    sf->rv_light = rt->regvm_cur;
-    sf->rv_rec = NULL;
-    rt->regvm_cur = NULL;
+    REGVM_ENTER_FRAME(rt, sf);
     REGVM_SET_ROOT(sf, NULL, 0);
     rt->current_stack_frame = sf;
     ctx = p->u.cfunc.realm; /* change the current realm */
@@ -33252,7 +33365,7 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
         abort();
     }
 
-    rt->regvm_cur = sf->rv_light;
+    REGVM_LEAVE_FRAME(rt, sf);
     rt->current_stack_frame = sf->prev_frame;
     return ret_val;
 }
@@ -33343,6 +33456,19 @@ static inline int js_call_c_function_fast(
         *pret = call_func(ctx, func_obj, this_obj, argc, argv, flags);
     return 1;
 }
+
+#if !QJS_REGVM
+/* OP_call of anything but a bytecode function. It is kept out of JS_CallInternal, where it would cost the calls of bytecode functions time. */
+static no_inline JSValue js_call_other(JSContext *ctx, JSValueConst func_obj,
+                                       int argc, JSValueConst *argv)
+{
+    JSValue ret;
+
+    if (!js_call_c_function_fast(ctx, func_obj, JS_UNDEFINED, argc, argv, 0, &ret))
+        ret = JS_CallInternal(ctx, func_obj, JS_UNDEFINED, JS_UNDEFINED, argc, argv, 0);
+    return ret;
+}
+#endif
 
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
 static __attribute__((noinline)) bool
@@ -40211,8 +40337,12 @@ static JSRegRun *regvm_getter_call(JSContext *ctx, JSRegRun *f, JSValue recv, JS
     JSRegRecordLayout lay;
     int slots;
 
-    if (g->class_id != JS_CLASS_BYTECODE_FUNCTION)
-        return NULL;
+    if (g->class_id != JS_CLASS_BYTECODE_FUNCTION) {
+        if (g->class_id != JS_CLASS_C_FUNCTION || g->u.cfunc.cproto != JS_CFUNC_field)
+            return NULL;
+        *pv = js_field_get(g, recv);
+        return JS_IsException(*pv) ? (JSRegRun *)-1 : (JSRegRun *)-2;
+    }
     cb = g->u.func.function_bytecode;
     /* asked first, of a baseline program too: a getter that is never called keeps that one */
     if (regvm_trivial_getter(ctx->rt, cb) && regvm_trivial_getter_read(ctx, JS_VALUE_GET_OBJ(recv), g, cb, pv))
@@ -41133,10 +41263,7 @@ static int regvm_call_native(JSContext *ctx, JSValueConst cf, JSValueConst this_
         return 1;
     }
     sf->prev_frame = rt->current_stack_frame;
-    regvm_light_seal(rt, rt->regvm_cur);
-    sf->rv_light = rt->regvm_cur;
-    sf->rv_rec = NULL;
-    rt->regvm_cur = NULL;
+    REGVM_ENTER_FRAME(rt, sf);
     REGVM_SET_ROOT(sf, NULL, 0);
     rt->current_stack_frame = sf;
     sf->is_strict_mode = false;
@@ -41148,7 +41275,7 @@ static int regvm_call_native(JSContext *ctx, JSValueConst cf, JSValueConst this_
         *pret = p->u.cfunc.c_function.generic(p->u.cfunc.realm, this_obj, na, av);
     else
         *pret = p->u.cfunc.c_function.generic_magic(p->u.cfunc.realm, this_obj, na, av, p->u.cfunc.magic);
-    rt->regvm_cur = sf->rv_light;
+    REGVM_LEAVE_FRAME(rt, sf);
     rt->current_stack_frame = sf->prev_frame;
     return 1;
 }
@@ -50889,7 +51016,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
         sf->cur_pc = pc;
         sf->cur_sp = sp;
         regs[regvm_frame_regs(b)] = js_int32(regvm_nctl);
-        rt->regvm_cur = sf->rv_light;
+        REGVM_LEAVE_FRAME(rt, sf);
         rt->current_stack_frame = sf->prev_frame;
         return ret_val;
 
@@ -50922,7 +51049,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
         }
         if (unlikely(sf->var_ref_count != 0))
             js_closcyc_frame(rt, sf, true);
-        rt->regvm_cur = sf->rv_light;
+        REGVM_LEAVE_FRAME(rt, sf);
         rt->current_stack_frame = sf->prev_frame;
         if (unlikely(y_formless) && JS_VALUE_GET_TAG(ret_val) == JS_TAG_OBJECT && Y_IS(JS_VALUE_GET_PTR(ret_val)) && Y_YOUNG(JS_VALUE_GET_PTR(ret_val)))
             y_promote_now(JS_VALUE_GET_OBJ(ret_val));
@@ -53028,7 +53155,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #include "quickjs-opcode.h"
         [OP_COUNT] = &&case_default
     };
-#define SWITCH(pc)      DUMP_BYTECODE_OR_DONT(pc) __extension__ ({ goto *dispatch_table[opcode = *pc++]; });
+    /* The address is hidden from the compiler: it then stays in a register, where a known one is made again in every handler. */
+    const void * const *dispatch = dispatch_table;
+    __asm__("" : "+r"(dispatch));
+#define SWITCH(pc)      DUMP_BYTECODE_OR_DONT(pc) __extension__ ({ goto *dispatch[opcode = *pc++]; });
 #define CASE(op)        case_ ## op
 #define DEFAULT         case_default
 #define BREAK           SWITCH(pc)
@@ -53073,10 +53203,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             sf->cur_sp = NULL; /* cur_sp is NULL if the function is running */
             pc = sf->cur_pc;
             sf->prev_frame = rt->current_stack_frame;
-            regvm_light_seal(rt, rt->regvm_cur);
-            sf->rv_light = rt->regvm_cur;
-            sf->rv_rec = NULL;
-            rt->regvm_cur = NULL;
+            REGVM_ENTER_FRAME(rt, sf);
             rt->current_stack_frame = sf;
             if (s->throw_flag) {
 #if QJS_REGVM
@@ -53286,10 +53413,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     /* sf->cur_pc must we set to pc before any recursive calls to JS_CallInternal. */
     sf->cur_pc = NULL;
     sf->prev_frame = rt->current_stack_frame;
-    regvm_light_seal(rt, rt->regvm_cur);
-    sf->rv_light = rt->regvm_cur;
-    sf->rv_rec = NULL;
-    rt->regvm_cur = NULL;
+    REGVM_ENTER_FRAME(rt, sf);
     rt->current_stack_frame = sf;
     ctx = b->realm; /* set the current realm */
 
@@ -53736,11 +53860,14 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             has_call_argc:
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
-                if (!js_call_c_function_fast(ctx, call_argv[-1], JS_UNDEFINED, call_argc,
-                                             vc(call_argv), 0, &ret_val))
-                ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
-                                          JS_UNDEFINED, call_argc,
-                                          vc(call_argv), 0);
+                if (likely(JS_VALUE_GET_TAG(call_argv[-1]) == JS_TAG_OBJECT &&
+                           JS_VALUE_GET_OBJ(call_argv[-1])->class_id == JS_CLASS_BYTECODE_FUNCTION))
+                    ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
+                                              JS_UNDEFINED, call_argc,
+                                              vc(call_argv), 0);
+                else
+                    ret_val = js_call_other(ctx, call_argv[-1], call_argc,
+                                            vc(call_argv));
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
                 if (opcode == OP_tail_call)
@@ -54145,7 +54272,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 int idx;
                 idx = get_u16(pc);
                 pc += 2;
-                set_value(ctx, &var_buf[idx], sp[-1]);
+                set_frame_value(ctx, &var_buf[idx], sp[-1]);
                 sp--;
             }
             BREAK;
@@ -54154,7 +54281,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 int idx;
                 idx = get_u16(pc);
                 pc += 2;
-                set_value(ctx, &var_buf[idx], js_dup(sp[-1]));
+                set_frame_value(ctx, &var_buf[idx], js_dup(sp[-1]));
             }
             BREAK;
         CASE(OP_get_arg):
@@ -54171,7 +54298,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 int idx;
                 idx = get_u16(pc);
                 pc += 2;
-                set_value(ctx, &arg_buf[idx], sp[-1]);
+                set_frame_value(ctx, &arg_buf[idx], sp[-1]);
                 sp--;
             }
             BREAK;
@@ -54180,13 +54307,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 int idx;
                 idx = get_u16(pc);
                 pc += 2;
-                set_value(ctx, &arg_buf[idx], js_dup(sp[-1]));
+                set_frame_value(ctx, &arg_buf[idx], js_dup(sp[-1]));
             }
             BREAK;
 
         CASE(OP_get_loc8): *sp++ = js_dup(var_buf[*pc++]); BREAK;
-        CASE(OP_put_loc8): set_value(ctx, &var_buf[*pc++], *--sp); BREAK;
-        CASE(OP_set_loc8): set_value(ctx, &var_buf[*pc++], js_dup(sp[-1])); BREAK;
+        CASE(OP_put_loc8): set_frame_value(ctx, &var_buf[*pc++], *--sp); BREAK;
+        CASE(OP_set_loc8): set_frame_value(ctx, &var_buf[*pc++], js_dup(sp[-1])); BREAK;
 
         // Observation: get_loc0 and get_loc1 are individually very
         // frequent opcodes _and_ they are very often paired together,
@@ -54344,20 +54471,20 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_get_loc1): *sp++ = js_dup(var_buf[1]); BREAK;
         CASE(OP_get_loc2): *sp++ = js_dup(var_buf[2]); BREAK;
         CASE(OP_get_loc3): *sp++ = js_dup(var_buf[3]); BREAK;
-        CASE(OP_put_loc0): set_value(ctx, &var_buf[0], *--sp); BREAK;
-        CASE(OP_put_loc1): set_value(ctx, &var_buf[1], *--sp); BREAK;
-        CASE(OP_put_loc2): set_value(ctx, &var_buf[2], *--sp); BREAK;
-        CASE(OP_put_loc3): set_value(ctx, &var_buf[3], *--sp); BREAK;
-        CASE(OP_set_loc0): set_value(ctx, &var_buf[0], js_dup(sp[-1])); BREAK;
-        CASE(OP_set_loc1): set_value(ctx, &var_buf[1], js_dup(sp[-1])); BREAK;
-        CASE(OP_set_loc2): set_value(ctx, &var_buf[2], js_dup(sp[-1])); BREAK;
-        CASE(OP_set_loc3): set_value(ctx, &var_buf[3], js_dup(sp[-1])); BREAK;
+        CASE(OP_put_loc0): set_frame_value(ctx, &var_buf[0], *--sp); BREAK;
+        CASE(OP_put_loc1): set_frame_value(ctx, &var_buf[1], *--sp); BREAK;
+        CASE(OP_put_loc2): set_frame_value(ctx, &var_buf[2], *--sp); BREAK;
+        CASE(OP_put_loc3): set_frame_value(ctx, &var_buf[3], *--sp); BREAK;
+        CASE(OP_set_loc0): set_frame_value(ctx, &var_buf[0], js_dup(sp[-1])); BREAK;
+        CASE(OP_set_loc1): set_frame_value(ctx, &var_buf[1], js_dup(sp[-1])); BREAK;
+        CASE(OP_set_loc2): set_frame_value(ctx, &var_buf[2], js_dup(sp[-1])); BREAK;
+        CASE(OP_set_loc3): set_frame_value(ctx, &var_buf[3], js_dup(sp[-1])); BREAK;
         CASE(OP_get_arg0): *sp++ = js_dup(arg_buf[0]); BREAK;
         CASE(OP_get_arg1): *sp++ = js_dup(arg_buf[1]); BREAK;
         CASE(OP_get_arg2): *sp++ = js_dup(arg_buf[2]); BREAK;
         CASE(OP_get_arg3): *sp++ = js_dup(arg_buf[3]); BREAK;
-        CASE(OP_put_arg0): set_value(ctx, &arg_buf[0], *--sp); BREAK;
-        CASE(OP_set_arg0): set_value(ctx, &arg_buf[0], js_dup(sp[-1])); BREAK;
+        CASE(OP_put_arg0): set_frame_value(ctx, &arg_buf[0], *--sp); BREAK;
+        CASE(OP_set_arg0): set_frame_value(ctx, &arg_buf[0], js_dup(sp[-1])); BREAK;
         CASE(OP_reserved2):
         CASE(OP_get_var_ref0): *sp++ = js_dup(*var_refs[0]->pvalue); BREAK;
         CASE(OP_get_var_ref1): *sp++ = js_dup(*var_refs[1]->pvalue); BREAK;
@@ -54440,7 +54567,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 int idx;
                 idx = get_u16(pc);
                 pc += 2;
-                set_value(ctx, &var_buf[idx], JS_UNINITIALIZED);
+                set_frame_value(ctx, &var_buf[idx], JS_UNINITIALIZED);
             }
             BREAK;
         CASE(OP_get_loc_check):
@@ -54467,7 +54594,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                                          false);
                     goto exception;
                 }
-                set_value(ctx, &var_buf[idx], sp[-1]);
+                set_frame_value(ctx, &var_buf[idx], sp[-1]);
                 sp--;
             }
             BREAK;
@@ -54481,7 +54608,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                            "'this' can be initialized only once");
                     goto exception;
                 }
-                set_value(ctx, &var_buf[idx], sp[-1]);
+                set_frame_value(ctx, &var_buf[idx], sp[-1]);
                 sp--;
             }
             BREAK;
@@ -55951,7 +56078,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     op1 = JS_ConcatString(ctx, js_dup(*pv), op1);
                     if (JS_IsException(op1))
                         goto exception;
-                    set_value(ctx, pv, op1);
+                    set_frame_value(ctx, pv, op1);
                 } else {
                     JSValue ops[2];
                     /* In case of exception, js_add_slow frees ops[0]
@@ -55962,7 +56089,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     sp--;
                     if (js_add_slow(ctx, ops + 2))
                         goto exception;
-                    set_value(ctx, pv, ops[0]);
+                    set_frame_value(ctx, pv, ops[0]);
                 }
             }
             BREAK;
@@ -56250,7 +56377,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     op1 = js_dup(op1);
                     if (js_unary_arith_slow(ctx, &op1 + 1, OP_inc))
                         goto exception;
-                    set_value(ctx, &var_buf[idx], op1);
+                    set_frame_value(ctx, &var_buf[idx], op1);
                 }
             }
             BREAK;
@@ -56276,7 +56403,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     op1 = js_dup(op1);
                     if (js_unary_arith_slow(ctx, &op1 + 1, OP_dec))
                         goto exception;
-                    set_value(ctx, &var_buf[idx], op1);
+                    set_frame_value(ctx, &var_buf[idx], op1);
                 }
             }
             BREAK;
@@ -56571,7 +56698,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                             if (unlikely(JS_IsException(val)))
                                 goto exception;
                         }
-                        set_value(ctx, &sp[-1], val);
+                        set_frame_value(ctx, &sp[-1], val);
                         break;
                     case OP_with_put_var:
                         /* XXX: check if strict mode */
@@ -56745,15 +56872,15 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         if (unlikely(sf->var_ref_count != 0)) {
             /* variable references reference the stack: must close them */
             close_var_refs(rt, sf);
-        }
-        /* free the local variables and stack */
-        for(pval = local_buf; pval < sp; pval++) {
-            JS_FreeValue(ctx, *pval);
-        }
-        if (unlikely(sf->var_ref_count != 0))
+            for(pval = local_buf; pval < sp; pval++)
+                JS_FreeValue(ctx, *pval);
             js_closcyc_frame(rt, sf, false);
+        } else {
+            for(pval = local_buf; pval < sp; pval++)
+                JS_FreeValue(ctx, *pval);
+        }
     }
-    rt->regvm_cur = sf->rv_light;
+    REGVM_LEAVE_FRAME(rt, sf);
     rt->current_stack_frame = sf->prev_frame;
     return ret_val;
 }
@@ -57278,7 +57405,9 @@ static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
     int i, arg_buf_len, n;
 
     sf = &s->frame;
+#if QJS_REGVM
     sf->rv_rec = NULL;
+#endif
 #if QJS_JIT
     s->jit_steps = 0;
     s->jit_co = NULL;
@@ -57522,7 +57651,7 @@ static JSValue js_aot_run_coroutine(JSContext *ctx, JSAsyncFunctionState *s,
     /* as js_regvm_execute: a throw leaves the frame at its resting pointer, not NULL */
     sf->cur_sp = JS_IsException(ret_val) ? regs + regvm_frame_regs(b) + REGVM_HS - 1 : run.sf->cur_sp;
     regs[regvm_frame_regs(b)] = js_int32(run.nctl);
-    rt->regvm_cur = sf->rv_light;
+    REGVM_LEAVE_FRAME(rt, sf);
     rt->current_stack_frame = sf->prev_frame;
     return ret_val;
 }
@@ -57653,7 +57782,7 @@ static JSValue js_regvm_generator_end(JSContext *caller_ctx, JSAsyncFunctionStat
             sf->cur_pc = ip;
             sf->cur_sp = hs + REGVM_HS - 1;
             hs[0] = js_int32(run->nctl);
-            rt->regvm_cur = sf->rv_light;
+            REGVM_LEAVE_FRAME(rt, sf);
             rt->current_stack_frame = sf->prev_frame;
             return code;
         }
@@ -58190,10 +58319,7 @@ static __attribute__((noinline)) int regvm_delegate_call(JSContext *ctx, JSRegRu
     /* the body runs in the first `next`, which a backtrace shows */
     f->cap_ip = next;
     next_sf.prev_frame = rt->current_stack_frame;
-    regvm_light_seal(rt, rt->regvm_cur);
-    next_sf.rv_light = rt->regvm_cur;
-    next_sf.rv_rec = NULL;
-    rt->regvm_cur = NULL;
+    REGVM_ENTER_FRAME(rt, &next_sf);
     REGVM_SET_ROOT(&next_sf, NULL, 0);
     next_sf.is_strict_mode = false;
     next_sf.is_constructor = false;
@@ -59423,7 +59549,8 @@ static void js_free_skim_inner(JSRuntime *rt, JSSkimInner *in);
 /* Where the body of a function begins that was skimmed (quickjs-skim.inc), and what else its parse needs. The positions are relative to it. */
 typedef struct JSSkimPos {
     JSSkimInner *inner; /* or NULL */
-    uint32_t offset; /* of the body in the text of the function */
+    uint32_t base;   /* of the function in its source text: that of a constructor is the text of its class */
+    uint32_t offset; /* of the body in the text of the function; with `params`, of the '(' */
     int line, col, last_line, last_col;
     int eol, mark, line_start;
     int end_line, end_col; /* of the token after the function: the return at its end has that position */
@@ -59433,6 +59560,7 @@ typedef struct JSSkimPos {
     uint8_t scan_all : 1;
     uint8_t compile_only : 1;
     uint8_t regvm_fast : 1;
+    uint8_t params : 1; /* the parameters have code: they are parsed again too */
 } JSSkimPos;
 
 typedef struct JSToken {
@@ -65312,6 +65440,10 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
     put_u32(fd->byte_code.buf + ctor_cpool_offset, ctor_fd->parent_cpool_idx);
 
     /* store the class source code in the constructor. */
+#if QJS_REGVM
+    if (ctor_fd->skim)
+        ctor_fd->skim->base = (const uint8_t *)ctor_fd->source - class_start_ptr;
+#endif
     js_parse_set_source(s, ctor_fd, class_start_ptr, s->buf_ptr);
 
     /* consume the '}' */
@@ -74632,8 +74764,9 @@ static int resolve_scope_private_field1(JSContext *ctx,
             var_kind = fd->vars[idx].var_kind;
             if (is_ref) {
                 capture_var(fd, &fd->vars[idx]);
+                /* a function that is parsed later, and code of eval, have to know what the name is */
                 idx = get_closure_var(ctx, s, fd, JS_CLOSURE_LOCAL, idx, var_name,
-                                      true, true, JS_VAR_NORMAL);
+                                      true, true, var_kind);
                 if (idx < 0)
                     return -1;
             }
@@ -74641,8 +74774,8 @@ static int resolve_scope_private_field1(JSContext *ctx,
         }
         scope_level = fd->parent_scope_level;
         if (!fd->parent) {
-            if (fd->is_eval) {
-                /* closure of the eval function (top level) */
+            if (fd->is_eval || fd->outer_resolved) {
+                /* closure of the eval function (top level), or of one that waited */
                 for (idx = 0; idx < fd->closure_var_count; idx++) {
                     JSClosureVar *cv = &fd->closure_var[idx];
                     if (cv->var_name == var_name) {
@@ -80047,6 +80180,20 @@ static int regvm_own_second_dest_index(uint16_t rop);
 static bool regvm_op_writes_args(int op);
 
 static bool regvm_rop_unobserved(int op);
+/* Whether regvm_win_size counts the instruction. */
+static bool regvm_rop_window(int op)
+{
+    switch (op) {
+    case ROP_call: case ROP_call_method: case ROP_init_fields: case ROP_construct: case ROP_tail_call: case ROP_tail_call_method:
+    case ROP_array_from: case ROP_object_fill: case ROP_define_class: case ROP_define_class_computed: case ROP_for_in_start:
+    case ROP_for_in_next: case ROP_append: case ROP_apply_arguments: case ROP_iter_start: case ROP_for_await_of_start: case ROP_iter_next:
+    case ROP_iter_value_done: case ROP_iterator_call: case ROP_apply: case ROP_apply_eval: case ROP_eval:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static void js_regvm_rop_info_init(JSRegRopInfo *ri)
 {
     int op, k, n, at;
@@ -80087,6 +80234,13 @@ static void js_regvm_rop_info_init(JSRegRopInfo *ri)
         if (ri[op].dst2 >= 0)
             ri[op].rd_arg &= (uint8_t)~(1u << ri[op].dst2);
         ri[op].flags = regvm_rop_unobserved(op) ? REGVM_INFO_UNOBSERVED : 0;
+        if ((fmt && strchr(fmt, 's')) || op == ROP_get_local || op == ROP_put_local || op == ROP_put_local_xfer)
+            ri[op].flags |= REGVM_INFO_SITE;
+        if (op == ROP_binary || op == ROP_unary || op == ROP_branch_cmp_reg_reg || op == ROP_binary_imm || op == ROP_branch || op == ROP_load_i8 ||
+            op == ROP_move || op == ROP_add_imm_self_branch || op == ROP_inc_branch_lt)
+            ri[op].flags |= REGVM_INFO_SELECT;
+        if (regvm_rop_window(op))
+            ri[op].flags |= REGVM_INFO_WINDOW;
         memset(ri[op].atoms, 0, sizeof(ri[op].atoms));
         for (k = n = 0, at = 1; fmt && fmt[k]; k++) {
             char one[2] = { fmt[k], 0 };
@@ -82171,7 +82325,7 @@ aot_call_record(JSContext *caller_ctx, JSObject *co, JSFunctionBytecode *cb,
         sf->cur_pc = NULL;
         build_backtrace(cb->realm, rt->current_exception, JS_UNDEFINED, NULL, 0, 0, 0);
     }
-    rt->regvm_cur = sf->rv_light;
+    REGVM_LEAVE_FRAME(rt, sf);
     rt->current_stack_frame = sf->prev_frame;
     regvm_record_release(rt, rec);
     *out = ret;
@@ -82504,14 +82658,16 @@ static void regvm_arg_index_sync(JSRegIR *ir)
     for (i = ir->aw_scanned; i < ir->n_insns; i++) {
         const JSRegInsn *in = &ir->insns[i];
         const JSRegRopInfo *oi = &ir->ri[in->rop];
-        int k, nk = in->n_ops < oi->flen ? in->n_ops : oi->flen;
-        unsigned m;
-        if (!regvm_rop_fmt[in->rop])
-            continue;
-        for (m = oi->rd_arg & ((1u << nk) - 1); m; m &= m - 1) {
-            int r = in->ops[__builtin_ctz(m)];
-            if (r >= 0 && r < ir->aw_n)
-                ir->aw_reads[r]++;
+        int k, nk = in->n_ops < oi->flen ? in->n_ops : oi->flen; /* flen is 0 without a format */
+        unsigned m = oi->rd_arg;
+
+        for (k = 0; k < nk; k++, m >>= 1) {
+            int r = in->ops[k];
+
+            if ((unsigned)r < (unsigned)ir->aw_n)
+                ir->aw_reads[r] += m & 1;
+            else if (r <= REGVM_WIN(0))
+                ir->aw_last_win = i;
         }
         /* A placeholder (a `move` with no operands) has no destination. */
         if (oi->dst >= 0 && oi->dst < nk) {
@@ -82519,9 +82675,6 @@ static void regvm_arg_index_sync(JSRegIR *ir)
             if (d >= 0 && d < ir->aw_n)
                 ir->aw_def[d] = i;
         }
-        for (k = 0; k < nk; k++)
-            if (in->ops[k] <= REGVM_WIN(0))
-                ir->aw_last_win = i;
     }
     ir->aw_scanned = ir->n_insns;
 }
@@ -83800,11 +83953,14 @@ static void regvm_fuse_self_branch(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
    backward edge to a pure constant load that is the last write of its register
    qualifies, so the load has always run when the edge is taken. The stubs at
    the end, from pc `stub_pc` on, are the moves of an edge and run where it
-   leads: a write in one counts only when that is in the loop. */
+   leads: a write in one does not count when that is behind the back edge and
+   nothing there leads into the loop again, as a finally body does that returns
+   to its caller, or a turn of an inner loop that has this back edge in it. */
 static bool regvm_loop_const_kept(const JSRegIR *ir, const int *pc_to_insn, int n_pcs, int stub_pc, int n_values,
                                   const int *ireg, int load, int latch, int pr)
 {
     int stub = stub_pc < n_pcs ? pc_to_insn[stub_pc] : ir->n_insns, j, k, t;
+    bool leaves = false;
 
     if (stub <= latch)
         return false;
@@ -83823,18 +83979,68 @@ static bool regvm_loop_const_kept(const JSRegIR *ir, const int *pc_to_insn, int 
         t = pc_to_insn[ir->insns[k].ops[0]];
         if ((t >= load && t <= latch) || t >= stub)
             return false;
+        leaves = true;
+    }
+    for (j = load; leaves && j < ir->n_insns; j++) {
+        const JSRegInsn *in = &ir->insns[j];
+        const char *fmt = regvm_rop_fmt[in->rop];
+
+        if (in->rop == ROP_finally_enter && j <= latch)
+            return false;
+        for (k = 0; j > latch && in->src_pc > ir->insns[latch].src_pc && fmt && fmt[k]; k++) {
+            if (fmt[k] == 't' && in->ops[k] >= 0 && in->ops[k] < n_pcs) {
+                t = pc_to_insn[in->ops[k]];
+                if (t > load && t <= latch)
+                    return false;
+            }
+        }
     }
     return true;
 }
 
-static void regvm_hoist_loop_const(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
-                                   int n_pcs, int stub_pc, int n_values, const int *ireg)
+/* Where a call that goes on in a loop enters the program: the target of the program's first branch, or what the stub leads to that makes
+   the moves of that edge. -1: not found. */
+static int regvm_loop_entry_insn(const JSRegIR *ir, const int *pc_to_insn, int n_pcs, int stub_pc)
 {
-    int n = ir->insns ? ir->n_insns : 0, i, p;
+    int i, k, t;
+
+    for (i = 0; i < ir->n_insns; i++) {
+        const char *fmt = regvm_rop_fmt[ir->insns[i].rop];
+        const char *at = fmt ? strchr(fmt, 't') : NULL;
+
+        if (!at)
+            continue;
+        t = ir->insns[i].ops[at - fmt];
+        if (t < 0 || t >= n_pcs)
+            return -1;
+        k = pc_to_insn[t];
+        if (t < stub_pc)
+            return k;
+        while (k >= 0 && k < ir->n_insns && ir->insns[k].rop != ROP_branch)
+            k++;
+        if (k < 0 || k >= ir->n_insns)
+            return -1;
+        t = ir->insns[k].ops[0];
+        return t >= 0 && t < n_pcs ? pc_to_insn[t] : -1;
+    }
+    return -1;
+}
+
+/* `loop_entry`: a call can enter the program at the head of a loop. The loops around that one are entered behind their constant, which
+   then has to be loaded at each turn. */
+static void regvm_hoist_loop_const(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
+                                   int n_pcs, int stub_pc, int n_values, const int *ireg, bool loop_entry)
+{
+    int n = ir->insns ? ir->n_insns : 0, i, p, entry = -1;
     int *defs = NULL, *insn_pc = NULL;
 
     if (n < 3 || n_values <= 0 || !ireg || !regvm_ir_has_back_branch(ir, n_pcs))
         return;
+    if (loop_entry) {
+        entry = regvm_loop_entry_insn(ir, pc_to_insn, n_pcs, stub_pc);
+        if (entry < 0)
+            return;
+    }
     defs = lower_malloc(ctx, (size_t)n_values * sizeof(int));
     insn_pc = lower_malloc(ctx, (size_t)n * sizeof(int));
     if (!defs || !insn_pc)
@@ -83880,6 +84086,8 @@ static void regvm_hoist_loop_const(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
         ti = pc_to_insn[br->ops[0]];
         if (ti < 0 || ti >= n)
             continue;
+        if (entry > ti && entry <= i)
+            continue;                       /* a call can come in behind the load */
         switch (ir->insns[ti].rop) {
         case ROP_load_i8: case ROP_load_i8_s: case ROP_load_i32:
         case ROP_load_const: case ROP_load_undefined: case ROP_load_null:
@@ -84248,7 +84456,9 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
         JSRegInsn *in = &ir->insns[i];
         int a, b;
 
-        if (in->rop == ROP_binary) {
+        if (!(ir->ri[in->rop].flags & REGVM_INFO_SELECT)) {
+            ;
+        } else if (in->rop == ROP_binary) {
             /* The kind moves into the opcode, dropping its operand: dst, lhs,
                rhs. Idempotent across relaxation passes. */
             int dop = in->n_ops == 4 ? regvm_bin_opcode(in->ops[1]) : -1;
@@ -84334,18 +84544,15 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
             goto done;
         }
         insn_size[i] = 1 + ir->ri[in->rop].size[wide != 0];
+        insn_pc[i] = code_len;
+        code_len += insn_size[i];
         if (ir->ri[in->rop].narrow && ir->ri[in->rop].tidx >= 0)
             branches[n_branches++] = i;
     }
-    for (;;) {
+    /* in less code every branch fits; the emission checks the targets */
+    while (code_len > 127) {
         int changed = 0, j;
 
-        for (i = code_len = 0; i < ir->n_insns; i++) {
-            insn_pc[i] = code_len;
-            code_len += insn_size[i];
-        }
-        if (code_len <= 127)
-            break; /* every branch fits; the emission checks the targets */
         for (j = 0; j < n_branches; j++) {
             JSRegInsn *in;
 
@@ -84386,6 +84593,10 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
         }
         if (!changed)
             break;
+        for (i = code_len = 0; i < ir->n_insns; i++) {
+            insn_pc[i] = code_len;
+            code_len += insn_size[i];
+        }
     }
 #ifdef QJS_REGVM_COUNT
     if (REGVM_KNOB("REGVM_DUMP")) {
@@ -84424,7 +84635,7 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
             int32_t v = in->ops[k];
             switch (fmt[k]) {
             case 'r': {
-                int r = regvm_reg_of(in, k, ireg, n_values, scratch_reg, win_base, cycle_reg);
+                int r = v >= 0 && v < n_values ? ireg[v] : regvm_reg_of(in, k, ireg, n_values, scratch_reg, win_base, cycle_reg);
                 if (r < 0) {
                     /* A value the allocator never saw: a modelling gap, so
                        refuse. */
@@ -84436,7 +84647,7 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
                 /* The narrow form holds offsets 0..255, i.e. registers below
                    REGVM_NARROW_REG_MAX. */
                 r *= (int)sizeof(JSValue);
-                if (wide && !nar) { code[p++] = (uint8_t)r; code[p++] = (uint8_t)(r >> 8); }
+                if (wide && !nar) { put_u16(code + p, r); p += 2; }
                 else code[p++] = (uint8_t)r;
                 break;
             }
@@ -84444,12 +84655,12 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
                 code[p++] = (uint8_t)v;
                 break;
             case 'u': case 's':
-                code[p++] = (uint8_t)v; code[p++] = (uint8_t)((uint32_t)v >> 8);
+                put_u16(code + p, v);
+                p += 2;
                 break;
             case 'I': case 'c': case 'a':
-                code[p++] = (uint8_t)v; code[p++] = (uint8_t)((uint32_t)v >> 8);
-                code[p++] = (uint8_t)((uint32_t)v >> 16);
-                code[p++] = (uint8_t)((uint32_t)v >> 24);
+                put_u32(code + p, v);
+                p += 4;
                 break;
             case 't': {
                 int ti = (v >= 0 && v < n_pcs) ? pc_to_insn[v] : -1;
@@ -88154,6 +88365,9 @@ static int regvm_win_size(const JSRegIR *ir)
 
     for (i = 0; i < ir->n_insns; i++) {
         int rop = ir->insns[i].rop;
+
+        if (!(ir->ri[rop].flags & REGVM_INFO_WINDOW))
+            continue;
         if (rop == ROP_call || rop == ROP_call_method || rop == ROP_init_fields ||
             rop == ROP_construct || rop == ROP_tail_call ||
             rop == ROP_tail_call_method || rop == ROP_array_from) {
@@ -88237,6 +88451,8 @@ static int regvm_slots_and_sites(JSFunctionDef *fd, JSRegIR *ir)
         const char *fmt, *sp;
         int slot;
 
+        if (!(ir->ri[in->rop].flags & REGVM_INFO_SITE))
+            continue;
         /* The operand that names the slot is dropped, and the ones behind it move down. */
         switch (in->rop) {
         case ROP_get_local_field:
@@ -88962,7 +89178,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                            n_values, ireg);
     if (!fd->regvm_conservative)
         regvm_hoist_loop_const(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
-                           bc_len, n_values, ireg);
+                           bc_len, n_values, ireg, fd->loop_entry);
     regvm_rotate_loop_test(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                            n_values);
     regvm_fuse_inc_branch(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
@@ -95455,6 +95671,35 @@ static bool js_names_can_wait(const JSFunctionDef *fd)
     return true;
 }
 
+static bool js_is_private_name(JSRuntime *rt, JSAtom atom)
+{
+    const JSString *p;
+
+    if (__JS_AtomIsTaggedInt(atom))
+        return false;
+    p = rt->atom_array[atom];
+    return p->len > 0 && (p->is_wide_char ? str16(p)[0] : str8(p)[0]) == '#';
+}
+
+/* The function takes the private name from a class around it. A setter has a variable of its own. */
+static __exception int js_resolve_outer_private_name(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope)
+{
+    bool is_ref;
+    int kind, ret = 0;
+    JSAtom setter;
+
+    if (resolve_scope_private_field1(ctx, &is_ref, &kind, fd, name, scope) < 0)
+        return -1;
+    if (kind == JS_VAR_PRIVATE_SETTER || kind == JS_VAR_PRIVATE_GETTER_SETTER) {
+        setter = get_private_setter_name(ctx, name);
+        if (setter == JS_ATOM_NULL)
+            return -1;
+        ret = resolve_scope_private_field1(ctx, &is_ref, &kind, fd, setter, scope);
+        JS_FreeAtom(ctx, setter);
+    }
+    return ret < 0 ? -1 : 0;
+}
+
 /* Does what the resolution of the function's names does to the functions around it and to its lists of variables, in the same order. Returns 1, or 0
    if a name has a rule that depends on how it is used at each place: then resolve_variables has to follow now, which finds done what was done. */
 static __exception int js_resolve_outer_names(JSContext *ctx, JSFunctionDef *fd)
@@ -95466,6 +95711,11 @@ static __exception int js_resolve_outer_names(JSContext *ctx, JSFunctionDef *fd)
     for (i = 0; i < fd->tdz_own_count && ret > 0; i++) {
         const JSTDZName *n = &fd->tdz_names[i];
 
+        if (js_is_private_name(ctx->rt, n->name)) {
+            if (js_resolve_outer_private_name(ctx, fd, n->name, n->scope))
+                ret = -1;
+            continue;
+        }
         code.size = 0;
         resolve_scope_var(ctx, fd, n->name, n->scope, n->put ? OP_scope_put_var : OP_scope_get_var, &code, NULL, NULL, 0);
         if (dbuf_error(&code) || JS_HasException(ctx)) {
@@ -97306,6 +97556,251 @@ static JSFunctionDef *js_parse_function_class_fields_init(JSParseState *s, int l
     return fd;
 }
 
+/* What a class constructor does before its parameters. */
+static void js_parse_constructor_start(JSParseState *s, JSFunctionDef *fd)
+{
+    if (fd->func_type == JS_PARSE_FUNC_CLASS_CONSTRUCTOR || fd->func_type == JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR) {
+        /* error if not invoked as a constructor */
+        emit_op(s, OP_check_ctor);
+    }
+    if (fd->func_type == JS_PARSE_FUNC_CLASS_CONSTRUCTOR)
+        emit_class_field_init(s);
+}
+
+/* The parameters of the function, up to the token after them, and the scope of its body. */
+static __exception int js_parse_function_params(JSParseState *s, JSFunctionDef *fd, const LiftPlanFn *lift)
+{
+    JSContext *ctx = s->ctx;
+    const JSParseFunctionEnum func_type = fd->func_type;
+    const JSFunctionKindEnum func_kind = fd->func_kind;
+    bool has_opt_arg;
+
+    /* parse arguments */
+    fd->has_simple_parameter_list = true;
+    fd->has_parameter_expressions = false;
+    has_opt_arg = false;
+    if (func_type == JS_PARSE_FUNC_ARROW && s->token.val == TOK_IDENT) {
+        JSAtom name;
+        if (s->token.u.ident.is_reserved) {
+            js_parse_error_reserved_identifier(s);
+            return -1;
+        }
+        name = s->token.u.ident.atom;
+        if (add_arg(ctx, fd, name) < 0)
+            return -1;
+        fd->defined_arg_count = 1;
+    } else if (func_type != JS_PARSE_FUNC_CLASS_STATIC_INIT) {
+        if (s->token.val == '(') {
+            int skip_bits;
+            /* if there is an '=' inside the parameter list, we
+               consider there is a parameter expression inside */
+            js_parse_skip_parens_token(s, &skip_bits, false);
+            if (skip_bits & SKIP_HAS_ASSIGNMENT)
+                fd->has_parameter_expressions = true;
+            if (next_token(s))
+                return -1;
+        } else {
+            if (js_parse_expect(s, '('))
+                return -1;
+        }
+
+        if (fd->has_parameter_expressions) {
+            fd->scope_level = -1; /* force no parent scope */
+            if (push_scope(s) < 0)
+                return -1;
+        }
+
+        while (s->token.val != ')') {
+            JSAtom name;
+            bool rest = false;
+            int idx, has_initializer;
+
+            if (s->token.val == TOK_ELLIPSIS) {
+                if (func_type == JS_PARSE_FUNC_SETTER) {
+                    js_parse_error(s, "a setter cannot have a rest parameter");
+                    return -1;
+                }
+                fd->has_simple_parameter_list = false;
+                rest = true;
+                if (next_token(s))
+                    return -1;
+            }
+            if (s->token.val == '[' || s->token.val == '{') {
+                fd->has_simple_parameter_list = false;
+                if (rest) {
+                    emit_op(s, OP_rest);
+                    emit_u16(s, fd->arg_count);
+                } else {
+                    /* unnamed arg for destructuring */
+                    idx = add_arg(ctx, fd, JS_ATOM_NULL);
+                    emit_op(s, OP_get_arg);
+                    emit_u16(s, idx);
+                }
+                has_initializer = js_parse_destructuring_element(s, fd->has_parameter_expressions ? TOK_LET : TOK_VAR, true, true, -1, true, false);
+                if (has_initializer < 0)
+                    return -1;
+                if (has_initializer || rest) /* a rest parameter does not count for `length` */
+                    has_opt_arg = true;
+                if (!has_opt_arg)
+                    fd->defined_arg_count++;
+            } else if (s->token.val == TOK_IDENT) {
+                if (s->token.u.ident.is_reserved) {
+                    js_parse_error_reserved_identifier(s);
+                    return -1;
+                }
+                name = s->token.u.ident.atom;
+                if (name == JS_ATOM_yield && fd->func_kind == JS_FUNC_GENERATOR) {
+                    js_parse_error_reserved_identifier(s);
+                    return -1;
+                }
+                if (fd->has_parameter_expressions) {
+                    if (js_parse_check_duplicate_parameter(s, name))
+                        return -1;
+                    if (define_var(s, fd, name, JS_VAR_DEF_LET) < 0)
+                        return -1;
+                }
+                /* XXX: could avoid allocating an argument if rest is true */
+                idx = add_arg(ctx, fd, name);
+                if (idx < 0)
+                    return -1;
+                if (next_token(s))
+                    return -1;
+                if (rest) {
+                    emit_op(s, OP_rest);
+                    emit_u16(s, idx);
+                    if (fd->has_parameter_expressions) {
+                        emit_op(s, OP_dup);
+                        emit_op(s, OP_scope_put_var_init);
+                        emit_atom(s, name);
+                        emit_scope(s, fd->scope_level);
+                    }
+                    emit_op(s, OP_put_arg);
+                    emit_u16(s, idx);
+                    fd->has_simple_parameter_list = false;
+                    has_opt_arg = true;
+                } else if (s->token.val == '=') {
+                    int label;
+
+                    fd->has_simple_parameter_list = false;
+                    has_opt_arg = true;
+
+                    if (next_token(s))
+                        return -1;
+
+                    label = new_label(s);
+                    emit_op(s, OP_get_arg);
+                    emit_u16(s, idx);
+                    emit_op(s, OP_dup);
+                    emit_op(s, OP_undefined);
+                    emit_op(s, OP_strict_eq);
+                    emit_goto(s, OP_if_false, label);
+                    emit_op(s, OP_drop);
+                    if (js_parse_assign_expr(s))
+                        return -1;
+                    set_object_name(s, name);
+                    emit_op(s, OP_dup);
+                    emit_op(s, OP_put_arg);
+                    emit_u16(s, idx);
+                    emit_label(s, label);
+                    emit_op(s, OP_scope_put_var_init);
+                    emit_atom(s, name);
+                    emit_scope(s, fd->scope_level);
+                } else {
+                    if (!has_opt_arg) {
+                        fd->defined_arg_count++;
+                    }
+                    if (fd->has_parameter_expressions) {
+                        /* copy the argument to the argument scope */
+                        emit_op(s, OP_get_arg);
+                        emit_u16(s, idx);
+                        emit_op(s, OP_scope_put_var_init);
+                        emit_atom(s, name);
+                        emit_scope(s, fd->scope_level);
+                    }
+                }
+            } else {
+                /* A pending exception (stack overflow, interrupt, OOM) set while
+                   reading this token is the real error; reporting a syntax error
+                   here would replace it and hide what actually happened. */
+                if (JS_HasException(s->ctx))
+                    return -1;
+                js_parse_error(s, "missing formal parameter");
+                return -1;
+            }
+            if (rest && s->token.val != ')') {
+                js_parse_expect(s, ')');
+                return -1;
+            }
+            if (s->token.val == ')')
+                break;
+            if (js_parse_expect(s, ','))
+                return -1;
+        }
+        if ((func_type == JS_PARSE_FUNC_GETTER && fd->arg_count != 0) ||
+            (func_type == JS_PARSE_FUNC_SETTER && fd->arg_count != 1)) {
+            js_parse_error(s, "invalid number of arguments for getter or setter");
+            return -1;
+        }
+    }
+
+    if (lift) {
+        int k;
+        for (k = 0; k < lift->nextra; k++)
+            if (add_arg(ctx, fd, lift->extra[k]) < 0)
+                return -1;
+    }
+
+    if (fd->has_parameter_expressions) {
+        int idx;
+
+        /* Copy the variables in the argument scope to the variable
+           scope (see FunctionDeclarationInstantiation() in spec). The
+           copy is dropped for a variable that the body shares
+           (find_shared_param). */
+        idx = fd->scopes[fd->scope_level].first;
+        while (idx >= 0) {
+            JSVarDef *vd = &fd->vars[idx];
+            if (vd->scope_level != fd->scope_level)
+                break;
+            if (find_var(ctx, fd, vd->var_name) < 0) {
+                if (add_var(ctx, fd, vd->var_name) < 0)
+                    return -1;
+                vd = &fd->vars[idx]; /* fd->vars may have been reallocated */
+            }
+            emit_op(s, OP_scope_get_var);
+            emit_atom(s, vd->var_name);
+            emit_scope(s, fd->scope_level);
+            emit_op(s, OP_scope_put_var);
+            emit_atom(s, vd->var_name);
+            emit_scope(s, 0);
+            idx = vd->scope_next;
+        }
+
+        /* the argument scope has no parent, hence we don't use pop_scope(s) */
+        emit_op(s, OP_leave_scope);
+        emit_scope(s, fd->scope_level);
+
+        /* set the variable scope as the current scope */
+        fd->scope_level = 0;
+        fd->scope_first = fd->scopes[fd->scope_level].first;
+    }
+
+    if (next_token(s))
+        return -1;
+
+    /* generator function: yield after the parameters are evaluated */
+    if (func_kind == JS_FUNC_GENERATOR ||
+        func_kind == JS_FUNC_ASYNC_GENERATOR)
+        emit_op(s, OP_initial_yield);
+
+    /* in generators, yield expression is forbidden during the parsing
+       of the arguments */
+    fd->in_function_body = true;
+    push_scope(s);  /* enter body scope */
+    fd->body_scope = fd->scope_level;
+    return 0;
+}
+
 /* func_name must be JS_ATOM_NULL for JS_PARSE_FUNC_STATEMENT and
    JS_PARSE_FUNC_EXPR, JS_PARSE_FUNC_ARROW and JS_PARSE_FUNC_VAR */
 #if QJS_REGVM && !defined(QJS_DISABLE_PARSER)
@@ -97334,9 +97829,37 @@ static bool js_parse_debugged(const JSParseState *s)
 /* Whether the body of the function can wait; its parameters are read. */
 static bool js_can_skim(const JSParseState *s, const JSFunctionDef *fd)
 {
-    return s->skim && !s->lift_mode && !js_parse_debugged(s) && fd->lower_late && fd->has_simple_parameter_list && fd->arguments_allowed &&
-        fd->func_type != JS_PARSE_FUNC_CLASS_STATIC_INIT && fd->func_type != JS_PARSE_FUNC_CLASS_CONSTRUCTOR &&
-        fd->func_type != JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR;
+    return s->skim && !s->lift_mode && !js_parse_debugged(s) && fd->lower_late && fd->func_type != JS_PARSE_FUNC_CLASS_STATIC_INIT &&
+        (fd->has_simple_parameter_list || (list_empty(&fd->child_list) && !fd->has_eval_call));
+}
+
+/* The parameters of the function have code and variables, which are made again with the body: takes them away. */
+static void js_drop_params_code(JSContext *ctx, JSFunctionDef *fd)
+{
+    int i;
+
+    free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->byte_code.size, false);
+    fd->byte_code.size = 0;
+    fd->last_opcode_pos = -1;
+    for (i = 0; i < fd->cpool_count; i++)
+        JS_FreeValue(ctx, fd->cpool[i]);
+    fd->cpool_count = 0;
+    for (i = 0; i < fd->var_count; i++)
+        JS_FreeAtom(ctx, fd->vars[i].var_name);
+    fd->var_count = 0;
+    js_free(ctx, fd->vars_htab);
+    fd->vars_htab = NULL;
+    free_objlit_sites(ctx, fd);
+    fd->objlit_sites = NULL;
+    fd->objlit_count = 0;
+    fd->label_count = fd->jump_size = fd->source_loc_count = fd->source_loc_size = 0;
+    fd->scope_count = 1;
+    fd->scopes[0].first = -1;
+    fd->scope_level = fd->body_scope = 0;
+    fd->scope_first = -1;
+    fd->has_parameter_expressions = false;
+    for (i = 0; i < fd->tdz_name_count; i++)
+        fd->tdz_names[i].scope = 0; /* none is of the function itself */
 }
 
 /* A function that is called where it stands, `(function () {...})()` or `!function () {...}()`, is parsed at once. */
@@ -97358,17 +97881,22 @@ static bool js_called_at_once(const JSParseState *s, const uint8_t *p)
 }
 
 /* Skims the function if it can wait: returns 1 with the token at its last '}', 0 if it has to be parsed. */
-static __exception int js_try_skim(JSParseState *s, JSFunctionDef *fd, const uint8_t *ptr)
+static __exception int js_try_skim(JSParseState *s, JSFunctionDef *fd, const uint8_t *ptr, const JSParsePos *params)
 {
+    const bool with_params = !fd->has_simple_parameter_list;
     JSParsePos pos;
     int r;
 
     if (!js_can_skim(s, fd) || js_called_at_once(s, ptr))
         return 0;
     js_parse_get_pos(s, &pos);
-    r = js_skim_body(s, fd);
+    r = js_skim_body(s, fd, with_params ? params : NULL);
     if (r <= 0)
         return r;
+    if (with_params) {
+        pos = *params;
+        js_drop_params_code(s->ctx, fd);
+    }
     fd->skim = js_malloc(s->ctx, sizeof(*fd->skim));
     if (!fd->skim)
         return -1;
@@ -97376,7 +97904,7 @@ static __exception int js_try_skim(JSParseState *s, JSFunctionDef *fd, const uin
         .offset = pos.ptr - ptr, .line = pos.line_num, .col = pos.col_num, .last_line = pos.last_line_num, .last_col = pos.last_col_num,
         .eol = pos.ptr - pos.eol, .mark = pos.ptr - pos.mark, .line_start = pos.ptr - pos.line_start, .func_type = fd->func_type,
         .has_own_name = fd->is_func_expr && fd->func_name != JS_ATOM_NULL, .is_module = s->is_module, .scan_all = s->scan_all,
-        .compile_only = s->compile_only, .regvm_fast = fd->regvm_fast,
+        .compile_only = s->compile_only, .regvm_fast = fd->regvm_fast, .params = with_params,
     };
     if (js_skim_keep_inner(s, fd->skim, ptr))
         return -1;
@@ -97508,10 +98036,9 @@ static __exception int js_parse_function_decl2(JSParseState *s,
     int lift_fi = -1;
     bool is_expr;
     int func_idx, lexical_func_idx = -1;
-    bool has_opt_arg;
     bool create_func_var = false;
 #if QJS_REGVM
-    JSParsePos start;
+    JSParsePos start, params;
     bool whole = false; /* nothing in it is skimmed */
 #endif
 
@@ -97690,240 +98217,12 @@ static __exception int js_parse_function_decl2(JSParseState *s,
     fd->func_kind = func_kind;
     fd->func_type = func_type;
 
-    if (func_type == JS_PARSE_FUNC_CLASS_CONSTRUCTOR ||
-        func_type == JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR) {
-        /* error if not invoked as a constructor */
-        emit_op(s, OP_check_ctor);
-    }
-
-    if (func_type == JS_PARSE_FUNC_CLASS_CONSTRUCTOR) {
-        emit_class_field_init(s);
-    }
-
-    /* parse arguments */
-    fd->has_simple_parameter_list = true;
-    fd->has_parameter_expressions = false;
-    has_opt_arg = false;
-    if (func_type == JS_PARSE_FUNC_ARROW && s->token.val == TOK_IDENT) {
-        JSAtom name;
-        if (s->token.u.ident.is_reserved) {
-            js_parse_error_reserved_identifier(s);
-            goto fail;
-        }
-        name = s->token.u.ident.atom;
-        if (add_arg(ctx, fd, name) < 0)
-            goto fail;
-        fd->defined_arg_count = 1;
-    } else if (func_type != JS_PARSE_FUNC_CLASS_STATIC_INIT) {
-        if (s->token.val == '(') {
-            int skip_bits;
-            /* if there is an '=' inside the parameter list, we
-               consider there is a parameter expression inside */
-            js_parse_skip_parens_token(s, &skip_bits, false);
-            if (skip_bits & SKIP_HAS_ASSIGNMENT)
-                fd->has_parameter_expressions = true;
-            if (next_token(s))
-                goto fail;
-        } else {
-            if (js_parse_expect(s, '('))
-                goto fail;
-        }
-
-        if (fd->has_parameter_expressions) {
-            fd->scope_level = -1; /* force no parent scope */
-            if (push_scope(s) < 0)
-                return -1;
-        }
-
-        while (s->token.val != ')') {
-            JSAtom name;
-            bool rest = false;
-            int idx, has_initializer;
-
-            if (s->token.val == TOK_ELLIPSIS) {
-                if (func_type == JS_PARSE_FUNC_SETTER) {
-                    js_parse_error(s, "a setter cannot have a rest parameter");
-                    goto fail;
-                }
-                fd->has_simple_parameter_list = false;
-                rest = true;
-                if (next_token(s))
-                    goto fail;
-            }
-            if (s->token.val == '[' || s->token.val == '{') {
-                fd->has_simple_parameter_list = false;
-                if (rest) {
-                    emit_op(s, OP_rest);
-                    emit_u16(s, fd->arg_count);
-                } else {
-                    /* unnamed arg for destructuring */
-                    idx = add_arg(ctx, fd, JS_ATOM_NULL);
-                    emit_op(s, OP_get_arg);
-                    emit_u16(s, idx);
-                }
-                has_initializer = js_parse_destructuring_element(s, fd->has_parameter_expressions ? TOK_LET : TOK_VAR, true, true, -1, true, false);
-                if (has_initializer < 0)
-                    goto fail;
-                if (has_initializer || rest) /* a rest parameter does not count for `length` */
-                    has_opt_arg = true;
-                if (!has_opt_arg)
-                    fd->defined_arg_count++;
-            } else if (s->token.val == TOK_IDENT) {
-                if (s->token.u.ident.is_reserved) {
-                    js_parse_error_reserved_identifier(s);
-                    goto fail;
-                }
-                name = s->token.u.ident.atom;
-                if (name == JS_ATOM_yield && fd->func_kind == JS_FUNC_GENERATOR) {
-                    js_parse_error_reserved_identifier(s);
-                    goto fail;
-                }
-                if (fd->has_parameter_expressions) {
-                    if (js_parse_check_duplicate_parameter(s, name))
-                        goto fail;
-                    if (define_var(s, fd, name, JS_VAR_DEF_LET) < 0)
-                        goto fail;
-                }
-                /* XXX: could avoid allocating an argument if rest is true */
-                idx = add_arg(ctx, fd, name);
-                if (idx < 0)
-                    goto fail;
-                if (next_token(s))
-                    goto fail;
-                if (rest) {
-                    emit_op(s, OP_rest);
-                    emit_u16(s, idx);
-                    if (fd->has_parameter_expressions) {
-                        emit_op(s, OP_dup);
-                        emit_op(s, OP_scope_put_var_init);
-                        emit_atom(s, name);
-                        emit_scope(s, fd->scope_level);
-                    }
-                    emit_op(s, OP_put_arg);
-                    emit_u16(s, idx);
-                    fd->has_simple_parameter_list = false;
-                    has_opt_arg = true;
-                } else if (s->token.val == '=') {
-                    int label;
-
-                    fd->has_simple_parameter_list = false;
-                    has_opt_arg = true;
-
-                    if (next_token(s))
-                        goto fail;
-
-                    label = new_label(s);
-                    emit_op(s, OP_get_arg);
-                    emit_u16(s, idx);
-                    emit_op(s, OP_dup);
-                    emit_op(s, OP_undefined);
-                    emit_op(s, OP_strict_eq);
-                    emit_goto(s, OP_if_false, label);
-                    emit_op(s, OP_drop);
-                    if (js_parse_assign_expr(s))
-                        goto fail;
-                    set_object_name(s, name);
-                    emit_op(s, OP_dup);
-                    emit_op(s, OP_put_arg);
-                    emit_u16(s, idx);
-                    emit_label(s, label);
-                    emit_op(s, OP_scope_put_var_init);
-                    emit_atom(s, name);
-                    emit_scope(s, fd->scope_level);
-                } else {
-                    if (!has_opt_arg) {
-                        fd->defined_arg_count++;
-                    }
-                    if (fd->has_parameter_expressions) {
-                        /* copy the argument to the argument scope */
-                        emit_op(s, OP_get_arg);
-                        emit_u16(s, idx);
-                        emit_op(s, OP_scope_put_var_init);
-                        emit_atom(s, name);
-                        emit_scope(s, fd->scope_level);
-                    }
-                }
-            } else {
-                /* A pending exception (stack overflow, interrupt, OOM) set while
-                   reading this token is the real error; reporting a syntax error
-                   here would replace it and hide what actually happened. */
-                if (JS_HasException(s->ctx))
-                    goto fail;
-                js_parse_error(s, "missing formal parameter");
-                goto fail;
-            }
-            if (rest && s->token.val != ')') {
-                js_parse_expect(s, ')');
-                goto fail;
-            }
-            if (s->token.val == ')')
-                break;
-            if (js_parse_expect(s, ','))
-                goto fail;
-        }
-        if ((func_type == JS_PARSE_FUNC_GETTER && fd->arg_count != 0) ||
-            (func_type == JS_PARSE_FUNC_SETTER && fd->arg_count != 1)) {
-            js_parse_error(s, "invalid number of arguments for getter or setter");
-            goto fail;
-        }
-    }
-
-    if (lift_fi >= 0) {
-        LiftPlanFn *pf = &s->lift_plan->fn[lift_fi];
-        int k;
-        for (k = 0; k < pf->nextra; k++)
-            if (add_arg(ctx, fd, pf->extra[k]) < 0)
-                goto fail;
-    }
-
-    if (fd->has_parameter_expressions) {
-        int idx;
-
-        /* Copy the variables in the argument scope to the variable
-           scope (see FunctionDeclarationInstantiation() in spec). The
-           copy is dropped for a variable that the body shares
-           (find_shared_param). */
-        idx = fd->scopes[fd->scope_level].first;
-        while (idx >= 0) {
-            JSVarDef *vd = &fd->vars[idx];
-            if (vd->scope_level != fd->scope_level)
-                break;
-            if (find_var(ctx, fd, vd->var_name) < 0) {
-                if (add_var(ctx, fd, vd->var_name) < 0)
-                    goto fail;
-                vd = &fd->vars[idx]; /* fd->vars may have been reallocated */
-            }
-            emit_op(s, OP_scope_get_var);
-            emit_atom(s, vd->var_name);
-            emit_scope(s, fd->scope_level);
-            emit_op(s, OP_scope_put_var);
-            emit_atom(s, vd->var_name);
-            emit_scope(s, 0);
-            idx = vd->scope_next;
-        }
-
-        /* the argument scope has no parent, hence we don't use pop_scope(s) */
-        emit_op(s, OP_leave_scope);
-        emit_scope(s, fd->scope_level);
-
-        /* set the variable scope as the current scope */
-        fd->scope_level = 0;
-        fd->scope_first = fd->scopes[fd->scope_level].first;
-    }
-
-    if (next_token(s))
+    js_parse_constructor_start(s, fd);
+#if QJS_REGVM
+    js_parse_get_pos(s, &params);
+#endif
+    if (js_parse_function_params(s, fd, lift_fi >= 0 ? &s->lift_plan->fn[lift_fi] : NULL))
         goto fail;
-
-    /* generator function: yield after the parameters are evaluated */
-    if (func_kind == JS_FUNC_GENERATOR ||
-        func_kind == JS_FUNC_ASYNC_GENERATOR)
-        emit_op(s, OP_initial_yield);
-
-    /* in generators, yield expression is forbidden during the parsing
-       of the arguments */
-    fd->in_function_body = true;
-    push_scope(s);  /* enter body scope */
-    fd->body_scope = fd->scope_level;
 
     if (s->token.val == TOK_ARROW) {
         if (next_token(s))
@@ -97964,7 +98263,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
 
 #if QJS_REGVM
     {
-        int r = js_try_skim(s, fd, ptr);
+        int r = js_try_skim(s, fd, ptr, &params);
 
         if (r < 0)
             goto fail;
@@ -98397,13 +98696,18 @@ static JSFunctionDef *js_late_function_def(JSContext *ctx, JSParseState *s, JSFu
     fd->func_type = at->func_type;
     fd->func_kind = b->func_kind;
     fd->has_this_binding = fd->has_arguments_binding = at->func_type != JS_PARSE_FUNC_ARROW;
-    fd->has_home_object = at->func_type == JS_PARSE_FUNC_METHOD || at->func_type == JS_PARSE_FUNC_GETTER || at->func_type == JS_PARSE_FUNC_SETTER;
+    fd->has_home_object = at->func_type == JS_PARSE_FUNC_METHOD || at->func_type == JS_PARSE_FUNC_GETTER || at->func_type == JS_PARSE_FUNC_SETTER ||
+        at->func_type == JS_PARSE_FUNC_CLASS_CONSTRUCTOR || at->func_type == JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR;
+    fd->is_derived_class_constructor = b->is_derived_class_constructor;
     fd->new_target_allowed = b->new_target_allowed;
     fd->super_call_allowed = b->super_call_allowed;
     fd->super_allowed = b->super_allowed;
     fd->arguments_allowed = b->arguments_allowed;
     fd->closure_var = b->closure_var;
     fd->closure_var_count = b->closure_var_count;
+    js_parse_constructor_start(s, fd);
+    if (at->params)
+        return fd;
     for (i = 0; i < b->arg_count; i++) {
         if (add_arg(ctx, fd, b->vardefs[i].var_name) < 0)
             return fd;
@@ -98415,6 +98719,17 @@ static JSFunctionDef *js_late_function_def(JSContext *ctx, JSParseState *s, JSFu
     push_scope(s);
     fd->body_scope = fd->scope_level;
     return fd;
+}
+
+/* From the '(' to the first token of the body. */
+static __exception int js_late_parse_params(JSParseState *s, JSFunctionDef *fd)
+{
+    fd->scope_level = 0;
+    if (js_parse_function_params(s, fd, NULL))
+        return -1;
+    if (s->token.val == TOK_ARROW && next_token(s))
+        return -1;
+    return js_parse_expect(s, '{') || js_parse_directives(s) ? -1 : 0;
 }
 
 /* The program of a function whose body was skimmed, for its first call: what js_late_resolve makes for the others. */
@@ -98465,14 +98780,14 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
     s->compile_only = at.compile_only;
     s->skim = skim;
     if (skim)
-        js_skim_use_inner(skim, at.inner, (const uint8_t *)b->source);
+        js_skim_use_inner(skim, at.inner, (const uint8_t *)b->source + at.base);
     s->tdz = whole ? NULL : &tdz;
     tdz.pack = true;
     tdz.names_only = at.regvm_fast;
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_PASS1
     tdz.pack &= !check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_PASS1);
 #endif
-    pos.ptr = (const uint8_t *)b->source + at.offset;
+    pos.ptr = (const uint8_t *)b->source + at.base + at.offset;
     pos.line_num = at.line;
     pos.col_num = at.col;
     pos.last_line_num = at.last_line;
@@ -98485,7 +98800,8 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
     if (!fd)
         goto done;
     fd->lower_late = !whole;
-    err = (!skim && !whole) || js_memory_failed(ctx) || js_parse_seek_token(s, &pos) || js_parse_function_body(s, fd, NULL, &at);
+    err = (!skim && !whole) || js_memory_failed(ctx) || js_parse_seek_token(s, &pos) || (at.params && js_late_parse_params(s, fd)) ||
+        js_parse_function_body(s, fd, NULL, &at);
     ctx->rt->in_build_stack_trace = in_build_stack_trace;
     js_free(ctx, s->paren_memo);
     free_token(s, &s->token);
@@ -104185,6 +104501,24 @@ static int JS_InstantiateFunctionListItem(JSContext *ctx, JSValueConst obj,
     JSValue val;
     int prop_flags = e->prop_flags;
 
+    if (e->def_type >= JS_DEF_FIELD) {
+        JSValue getter, setter = JS_UNDEFINED;
+        char buf[64];
+
+        snprintf(buf, sizeof(buf), "get %s", e->name);
+        getter = JS_NewFieldGetter(ctx, buf, *e->u.field.class_id, (uint16_t)e->magic, (JSFieldType)(e->def_type - JS_DEF_FIELD));
+        if (JS_IsException(getter))
+            return -1;
+        if (e->u.field.set.generic) {
+            snprintf(buf, sizeof(buf), "set %s", e->name);
+            setter = JS_NewCFunction2(ctx, e->u.field.set.generic, buf, 1, JS_CFUNC_setter, 0);
+            if (JS_IsException(setter)) {
+                JS_FreeValue(ctx, getter);
+                return -1;
+            }
+        }
+        return JS_DefinePropertyGetSet(ctx, obj, atom, getter, setter, prop_flags) < 0 ? -1 : 0;
+    }
     switch(e->def_type) {
     case JS_DEF_ALIAS: /* using autoinit for aliases is not safe */
         {
@@ -105313,12 +105647,18 @@ static JSValue js_own_list(JSContext *ctx, JSObject *p, int kind)
     for (i = 0; i < n; i++) {
         uint32_t k = JS_VALUE_GET_INT(t[i]);
 
-        pair[0] = JS_AtomToValue(ctx, get_shape_prop(sh)[k].atom);
-        if (JS_IsException(pair[0]))
-            goto fail;
         pair[1] = p->prop[k].u.value;
-        t[i] = js_create_array(ctx, 2, vc(pair));
-        JS_FreeValue(ctx, pair[0]);
+        if (named && sh->ekeys_n == n) {
+            /* the shape has the names as strings */
+            pair[0] = JS_MKPTR(JS_TAG_STRING, sh->ekeys[i]);
+            t[i] = js_create_array(ctx, 2, vc(pair));
+        } else {
+            pair[0] = JS_AtomToValue(ctx, get_shape_prop(sh)[k].atom);
+            if (JS_IsException(pair[0]))
+                goto fail;
+            t[i] = js_create_array(ctx, 2, vc(pair));
+            JS_FreeValue(ctx, pair[0]);
+        }
         if (JS_IsException(t[i]))
             goto fail;
     }
@@ -123909,6 +124249,12 @@ static inline uint64_t map_hash_mix64(uint64_t x)
     return x;
 }
 
+/* The hash of an object or symbol, which is its address: the upper half of the product depends on all bits that tell addresses apart. */
+static inline uint32_t map_hash_ptr(const void *p)
+{
+    return (uint32_t)(((uint64_t)(uintptr_t)p * UINT64_C(0x9e3779b97f4a7c15)) >> 32);
+}
+
 /* The hash of an int32 key, and of a double with the value of one. The product by an odd number
    spreads neighbours over the low bits, the shift brings down the bits of keys with a common power of two. */
 static inline uint32_t map_hash_int(int32_t v)
@@ -123956,7 +124302,7 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
         break;
     case JS_TAG_OBJECT:
     case JS_TAG_SYMBOL:
-        h = (uint32_t)map_hash_mix64((uint64_t)(uintptr_t)JS_VALUE_GET_PTR(key));
+        h = map_hash_ptr(JS_VALUE_GET_PTR(key));
         break;
     case JS_TAG_INT:
         h = map_hash_int(JS_VALUE_GET_INT(key));
@@ -124017,35 +124363,52 @@ static inline __attribute__((always_inline)) JSMapRecord *map_find_int(JSContext
     return NULL;
 }
 
+/* map_find_record of an object: the same one and nothing else. */
+static inline __attribute__((always_inline)) JSMapRecord *map_find_object(JSContext *ctx, JSMapState *s, JSValueConst key)
+{
+    uint32_t h = map_hash_ptr(JS_VALUE_GET_PTR(key)) ^ ctx->hash_seed ^ hash32(JS_TAG_OBJECT);     /* map_hash_key of an object */
+
+    MAP_EACH(s, h, mr, {
+#if QJS_NAN_BOXING64
+        if (likely(mr->key == key))
+            return mr;
+#else
+        if (likely(JS_VALUE_GET_TAG(mr->key) == JS_TAG_OBJECT && JS_VALUE_GET_PTR(mr->key) == JS_VALUE_GET_PTR(key)))
+            return mr;
+#endif
+    });
+    return NULL;
+}
+
+/* map_find_record of a string that is no rope: often it is the very one that is the key. */
+static __attribute__((noinline)) JSMapRecord *map_find_string(JSContext *ctx, JSMapState *s, JSValueConst key)
+{
+    JSString *p = JS_VALUE_GET_STRING(key);
+    uint32_t h = map_hash_string(p) ^ ctx->hash_seed ^ hash32(JS_TAG_STRING);       /* map_hash_key of a string */
+
+    MAP_EACH(s, h, mr, {
+        if (likely(JS_VALUE_GET_TAG(mr->key) == JS_TAG_STRING)) {
+            JSString *q = JS_VALUE_GET_STRING(mr->key);
+
+            if (q == p || js_string_eq(q, p))
+                return mr;
+        } else if (js_same_value_zero(ctx, mr->key, key)) {
+            return mr;
+        }
+    });
+    return NULL;
+}
+
 static JSMapRecord *map_find_record(JSContext *ctx, JSMapState *s,
                                     JSValueConst key)
 {
-    uint32_t h;
-
     if (JS_VALUE_GET_TAG(key) == JS_TAG_INT)
         return map_find_int(ctx, s, key);
-    h = map_hash_key(ctx, key);
-    if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING) {
-        JSString *p = JS_VALUE_GET_STRING(key);
-        MAP_EACH(s, h, mr, {
-            if (JS_VALUE_GET_TAG(mr->key) == JS_TAG_STRING) {
-                if (js_string_eq(JS_VALUE_GET_STRING(mr->key), p))
-                    return mr;
-            } else if (js_same_value_zero(ctx, mr->key, key)) {
-                return mr;
-            }
-        });
-        return NULL;
-    }
-    if (JS_VALUE_GET_TAG(key) == JS_TAG_OBJECT) {
-        /* the same object and nothing else */
-        MAP_EACH(s, h, mr, {
-            if (JS_VALUE_GET_TAG(mr->key) == JS_TAG_OBJECT && JS_VALUE_GET_PTR(mr->key) == JS_VALUE_GET_PTR(key))
-                return mr;
-        });
-        return NULL;
-    }
-    return map_find_same(ctx, s, key, h);
+    if (JS_VALUE_GET_TAG(key) == JS_TAG_OBJECT)
+        return map_find_object(ctx, s, key);
+    if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING)
+        return map_find_string(ctx, s, key);
+    return map_find_same(ctx, s, key, map_hash_key(ctx, key));
 }
 
 /* open addressing with linear probing; a removal shifts the following entries back, so there are no tombstones */

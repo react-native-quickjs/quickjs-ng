@@ -2575,6 +2575,29 @@ static void fused_product_release(void)
     JS_FreeRuntime(rt);
 }
 
+// a loop compares with its constant again after a call went on in a loop inside it, or behind a finally body whose edge writes the register
+static void loop_constant_kept(void)
+{
+    static const char *const sources[] = {
+        "var s = 0; function f(n) { for (var r = 0; r < 5; r++) for (var i = 0; i < n; i++) s = r; } f(4000); s === 4",
+        "var g = 0; function f() { var b = 1; try { b = 2 } finally { g = 1 } for (let i = 0; i < 700; i++); var k = 0; do { k++; var j = 0; "
+        "while (j != 2) { j++; if (j > 9) return false; try { b = 70000 } finally { g = 0.5 } } } while (k != 30); return true } f()",
+    };
+    int i, mode;
+
+    for (i = 0; i < countof(sources); i++) {
+        for (mode = 0; mode < 2; mode++) {
+            JSRuntime *rt = JS_NewRuntime();
+            JS_SetCompileMode(rt, mode ? JS_COMPILE_OPTIMIZE : JS_COMPILE_FAST);
+            JSContext *ctx = JS_NewContext(rt);
+            JSValue ret = eval(ctx, sources[i]);
+            assert(JS_IsBool(ret) && JS_VALUE_GET_BOOL(ret));
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+        }
+    }
+}
+
 static int allocs_left = -1; /* allocations until one fails, negative: none fails */
 static int allocs_failed;
 
@@ -3962,8 +3985,122 @@ static void array_iterator_two_contexts(void)
     JS_FreeRuntime(rt);
 }
 
+typedef struct Box { double w; float f; int32_t i; uint32_t u; int16_t s; uint16_t us; int8_t b; uint8_t ub; bool on; } Box;
+static JSClassID box_class_id, crate_class_id;
+static int box_sets;
+
+static JSValue box_set_w(JSContext *ctx, JSValueConst this_val, JSValueConst val)
+{
+    Box *b = JS_GetOpaque2(ctx, this_val, box_class_id);
+
+    box_sets++;
+    return b == NULL || JS_ToFloat64(ctx, &b->w, val) ? JS_EXCEPTION : JS_UNDEFINED;
+}
+
+static const JSCFunctionListEntry box_fields[] = {
+    JS_FIELD_DEF2("w", box_class_id, offsetof(Box, w), JS_FIELD_FLOAT64, box_set_w), JS_FIELD_DEF("f", box_class_id, offsetof(Box, f), JS_FIELD_FLOAT32),
+    JS_FIELD_DEF("i", box_class_id, offsetof(Box, i), JS_FIELD_INT32), JS_FIELD_DEF("u", box_class_id, offsetof(Box, u), JS_FIELD_UINT32),
+    JS_FIELD_DEF("s", box_class_id, offsetof(Box, s), JS_FIELD_INT16), JS_FIELD_DEF("us", box_class_id, offsetof(Box, us), JS_FIELD_UINT16),
+    JS_FIELD_DEF("b", box_class_id, offsetof(Box, b), JS_FIELD_INT8), JS_FIELD_DEF("ub", box_class_id, offsetof(Box, ub), JS_FIELD_UINT8),
+    JS_FIELD_DEF("on", box_class_id, offsetof(Box, on), JS_FIELD_BOOL), JS_FIELD_DEF("odd", box_class_id, offsetof(Box, w) + 1, JS_FIELD_INT32),
+};
+static Box the_box;
+
+/* change(): other values in the C structure, which nothing in the script shows */
+static JSValue box_change(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    the_box = (Box){ 0.5, -1.5f, INT32_MIN, UINT32_MAX, -32768, 65535, -128, 255, true };
+    return JS_UNDEFINED;
+}
+
+/* gone(o): what is behind the object is no more */
+static JSValue box_gone(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JS_SetOpaque(argv[0], NULL);
+    return JS_UNDEFINED;
+}
+
+// JS_FIELD_DEF: properties that are fields of a C structure, read in warm code as in cold
+static void native_fields(void)
+{
+    static const char code[] =
+        "const sum = (o, n) => { let s = 0; for (let i = 0; i < n; i++) s += o.w + o.f + o.i + o.u + o.s + o.us + o.b + o.ub + (o.on ? 1 : 0); return s; };\n"
+        "const twice = (o, n) => { let s = 0; for (let i = 0; i < n; i++) { const a = o.i; if (i === n - 1) change(); s += a + o.i + o.w; } return s; };\n"
+        "const get = o => o.i, put = (o, v) => { o.w = v; return o.w; }, odd = o => o.odd;\n"
+        "const thrown = f => { try { f(); return 'nothing'; } catch (e) { return e instanceof TypeError ? 'TypeError' : String(e); } };\n"
+        "const say = [];\n"
+        "for (let k = 0; k < 300; k++) { sum(box, 100); get(box); put(box, 1.25); odd(box); }\n"
+        "say.push(sum(box, 1), odd(box), put(box, 1.25), twice(box, 300));\n"
+        "say.push(sum(box, 1), box.on, get(Object.create(box, {})) === undefined);\n";
+    static const char more[] =
+        "say.length = 0;\n"
+        "say.push(box.on, 1 / box.w, typeof box.u, box.u, box.i, box.s, box.us, box.b, box.ub, box.f);\n"
+        /* objects of other classes that look the same */
+        "for (const o of [Object.create(Object.getPrototypeOf(box)), crate, new Proxy(box, {}), new Proxy(crate, {})]) say.push(thrown(() => get(o)));\n"
+        "say.push(get({ i: 7 }), get(box));\n"
+        "const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(box), 'w');\n"
+        "say.push(d.get.name, d.get.length, d.set.name, d.get.call(box), thrown(() => d.get.call(1)), thrown(() => new d.get()), d.enumerable, d.configurable);\n"
+        "say.push(Reflect.get(Object.getPrototypeOf(box), 'i', box), box.w = 3, box.w, thrown(() => { 'use strict'; box.i = 1; }));\n"
+        "gone(box); say.push(thrown(() => get(box)), thrown(() => sum(box, 5)));\n"
+        "say.join()";
+    static const char want[] =
+        "true,2,number,4294967295,-2147483648,-32768,65535,-128,255,-1.5,TypeError,TypeError,TypeError,TypeError,7,-2147483648,"
+        "get w,0,set w,0.5,TypeError,TypeError,false,true,-2147483648,3,3,TypeError,TypeError,TypeError";
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSClassDef box_def = { "Box" }, crate_def = { "Crate" };
+    JSValue global = JS_GetGlobalObject(ctx), proto = JS_NewObject(ctx), o, ret, f;
+    const char *s;
+    int32_t n;
+
+    JS_NewClassID(rt, &box_class_id);
+    JS_NewClassID(rt, &crate_class_id);
+    assert(JS_NewClass(rt, box_class_id, &box_def) == 0 && JS_NewClass(rt, crate_class_id, &crate_def) == 0);
+    assert(JS_SetPropertyFunctionList(ctx, proto, box_fields, (int)(sizeof(box_fields) / sizeof(box_fields[0]))) == 0);
+    the_box = (Box){ 2.5, 0.25f, 7, 3000000000u, -5, 60000, -7, 200, false };
+    o = JS_NewObjectProtoClass(ctx, proto, box_class_id);
+    JS_SetOpaque(o, &the_box);
+    JS_SetPropertyStr(ctx, global, "box", o);
+    o = JS_NewObjectProtoClass(ctx, proto, crate_class_id);
+    JS_SetOpaque(o, &the_box);
+    JS_SetPropertyStr(ctx, global, "crate", o);
+    JS_SetPropertyStr(ctx, global, "change", JS_NewCFunction(ctx, box_change, "change", 0));
+    JS_SetPropertyStr(ctx, global, "gone", JS_NewCFunction(ctx, box_gone, "gone", 1));
+
+    ret = eval(ctx, code);
+    /* the last read, of an object whose prototype is the box, fails */
+    assert(JS_IsException(ret));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    ret = eval(ctx, "say.slice(0, 3).join() + '|' + say[3]");
+    s = JS_ToCString(ctx, ret);
+    assert(s != NULL && strcmp(s, "3000060196.5,0,1.25|-2147479080.75") == 0 || (printf("%s\n", s), 0));
+    JS_FreeCString(ctx, s);
+    JS_FreeValue(ctx, ret);
+    ret = eval(ctx, more);
+    s = JS_ToCString(ctx, ret);
+    assert(s != NULL && strcmp(s, want) == 0 || (printf("%s\n", s), 0));
+    JS_FreeCString(ctx, s);
+    JS_FreeValue(ctx, ret);
+    assert(box_sets > 300);
+    /* made by hand, and what cannot be */
+    f = JS_NewFieldGetter(ctx, "get x", crate_class_id, offsetof(Box, w), JS_FIELD_FLOAT64);
+    o = JS_GetPropertyStr(ctx, global, "crate");
+    ret = JS_Call(ctx, f, o, 0, NULL);
+    assert(!JS_IsException(ret) && JS_ToInt32(ctx, &n, ret) == 0 && n == 3);
+    JS_FreeValue(ctx, f);
+    JS_FreeValue(ctx, o);
+    ret = JS_NewFieldGetter(ctx, "get x", crate_class_id, 65536, JS_FIELD_FLOAT64);
+    assert(JS_IsException(ret));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, proto);
+    JS_FreeValue(ctx, global);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
+    native_fields();
     cfunctions();
     sync_call();
 #if JS_ENABLE_DEBUGGER
@@ -4034,6 +4171,7 @@ int main(void)
     compiled_program_atoms();
     compiled_program_memory();
     fused_product_release();
+    loop_constant_kept();
 #if JS_HAVE_THREADS
     collect_on_threads();
 #endif

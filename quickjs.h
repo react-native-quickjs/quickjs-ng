@@ -1839,6 +1839,7 @@ typedef enum JSCFunctionEnum {  /* XXX: should rename for namespace isolation */
     JS_CFUNC_getter_magic,
     JS_CFUNC_setter_magic,
     JS_CFUNC_iterator_next,
+    JS_CFUNC_field, /* a getter that reads a field in memory: JS_FIELD_DEF and JS_NewFieldGetter make it */
 } JSCFunctionEnum;
 
 typedef union JSCFunctionType {
@@ -1895,6 +1896,24 @@ static inline JSValue JS_NewCFunctionMagic(JSContext *ctx, JSCFunctionMagic *fun
 JS_EXTERN int JS_SetConstructor(JSContext *ctx, JSValueConst func_obj,
                                 JSValueConst proto);
 
+/* What a field in a C structure holds. All but JS_FIELD_BOOL, a byte that is not 0 for true, are read as a number. */
+typedef enum JSFieldType {
+    JS_FIELD_BOOL,
+    JS_FIELD_INT8,
+    JS_FIELD_UINT8,
+    JS_FIELD_INT16,
+    JS_FIELD_UINT16,
+    JS_FIELD_INT32,
+    JS_FIELD_UINT32,
+    JS_FIELD_FLOAT32,
+    JS_FIELD_FLOAT64,
+} JSFieldType;
+
+/* A getter that reads the field at `offset` (less than 65536) of what JS_GetOpaque2(ctx, this_val, class_id) gives. Compiled code reads the field
+   itself, with no call, so the memory may be read whenever a property of the object is: the opaque pointer has to be good, or NULL, for as long as
+   the object can be reached. Code that runs in a loop without calls may read a field once: only the thread of the runtime may change it. */
+JS_EXTERN JSValue JS_NewFieldGetter(JSContext *ctx, const char *name, JSClassID class_id, size_t offset, JSFieldType type);
+
 /* C property definition */
 
 typedef struct JSCFunctionListEntry {
@@ -1912,6 +1931,10 @@ typedef struct JSCFunctionListEntry {
             JSCFunctionType get;
             JSCFunctionType set;
         } getset;
+        struct {
+            const JSClassID *class_id;
+            JSCFunctionType set;
+        } field;                /* the offset is in `magic` */
         struct {
             const char *name;
             int base;
@@ -1940,12 +1963,19 @@ typedef struct JSCFunctionListEntry {
 #define JS_DEF_ALIAS          9
 #define JS_DEF_PROP_SYMBOL   10
 #define JS_DEF_PROP_BOOL     11
+#define JS_DEF_FIELD         16 /* and the JSFieldType */
 
 /* Note: c++ does not like nested designators */
 #define JS_CFUNC_DEF(name, length, func1) { name, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE, JS_DEF_CFUNC, 0, { .func = { length, JS_CFUNC_generic, { .generic = func1 } } } }
 #define JS_CFUNC_DEF2(name, length, func1, prop_flags) { name, prop_flags, JS_DEF_CFUNC, 0, { .func = { length, JS_CFUNC_generic, { .generic = func1 } } } }
 #define JS_CFUNC_MAGIC_DEF(name, length, func1, magic) { name, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE, JS_DEF_CFUNC, magic, { .func = { length, JS_CFUNC_generic_magic, { .generic_magic = func1 } } } }
 #define JS_CFUNC_SPECIAL_DEF(name, length, cproto, func1) { name, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE, JS_DEF_CFUNC, 0, { .func = { length, JS_CFUNC_ ## cproto, { .cproto = func1 } } } }
+/* A property that is a field of the C structure behind an object, like
+       JS_FIELD_DEF("width", js_box_class_id, offsetof(Box, width), JS_FIELD_FLOAT64)
+   js_box_class_id is the variable that JS_NewClassID filled; it is read when the list is used. See JS_NewFieldGetter for what the memory has to
+   fulfil. The property is an accessor like that of JS_CGETSET_DEF; fsetter is a C function or NULL. The offset is less than 65536. */
+#define JS_FIELD_DEF(name, class_id, offset, type) JS_FIELD_DEF2(name, class_id, offset, type, NULL)
+#define JS_FIELD_DEF2(name, class_id, offset, type, fsetter) { name, JS_PROP_CONFIGURABLE, JS_DEF_FIELD + (type), (int16_t)((offset) + 0 * sizeof(char[(offset) < 65536 ? 1 : -1])), { .field = { &(class_id), { .setter = fsetter } } } }
 #define JS_ITERATOR_NEXT_DEF(name, length, func1, magic) { name, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE, JS_DEF_CFUNC, magic, { .func = { length, JS_CFUNC_iterator_next, { .iterator_next = func1 } } } }
 #define JS_CGETSET_DEF(name, fgetter, fsetter) { name, JS_PROP_CONFIGURABLE, JS_DEF_CGETSET, 0, { .getset = { .get = { .getter = fgetter }, .set = { .setter = fsetter } } } }
 #define JS_CGETSET_DEF2(name, fgetter, fsetter, prop_flags) { name, prop_flags, JS_DEF_CGETSET, 0, { .getset = { .get = { .getter = fgetter }, .set = { .setter = fsetter } } } }
