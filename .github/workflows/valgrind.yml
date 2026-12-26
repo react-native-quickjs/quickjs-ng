@@ -1,18 +1,7 @@
 name: valgrind
 
 on:
-  push:
-    branches:
-      - master
-    paths:
-      - '**'
-      - '!.gitignore'
-      - '!LICENSE'
-      - '!README.md'
-      - '!docs/**'
-      - '!examples/**'
-      - '.github/workflows/tsan.yml'
-      - '.github/workflows/valgrind.yml'
+  # by hand only: tests.yml has the checks of this fork
   workflow_dispatch:
 
 jobs:

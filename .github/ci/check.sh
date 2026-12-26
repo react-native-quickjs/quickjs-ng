@@ -1,0 +1,82 @@
+#!/bin/bash
+# check.sh [CONFIGURATION...]: builds the engine in each configuration, several at a time, and then runs the tests that apply to each. Without
+# arguments: those of this system. CC: the compiler. The builds are in build-ci/ (or $BUILD_DIR); ccache is used where there is one.
+cd "$(dirname "$0")/../.." || exit 2
+out=${BUILD_DIR:-$PWD/build-ci}; bad=0; sys=$(uname -s); ulimit -c 0 2>/dev/null
+jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+regvm="-DQJS_REGVM=1 -DQJS_NAN_BOXING64=1 -DQJS_AOT=1 -DJS_ENABLE_DEBUGGER=0"
+case $sys in MINGW*|MSYS*) exe=.exe;; *) exe=;; esac
+command -v ccache > /dev/null && export CMAKE_C_COMPILER_LAUNCHER=ccache
+command -v ninja > /dev/null && export CMAKE_GENERATOR=Ninja
+
+fail() { echo "  FAIL  $1"; [ -z "$GITHUB_ACTIONS" ] || echo "::error::$name: $1"; bad=1; }
+run() { # WHAT COMMAND...: one test; the end of its output is shown when it fails
+    local what=$1 t=$SECONDS; shift
+    if "$@" > "$b/test.log" 2>&1; then echo "  ok    $what ($((SECONDS - t)) s)"; else fail "$what"; tail -40 "$b/test.log"; fi
+}
+basic() {
+    run "engine tests" "$b/run-test262$exe" -c tests.conf
+    run "API" "$b/api-test$exe"
+    run "regular expressions" "$b/lre-test$exe"
+}
+saved() { TMPDIR=$b JOBS=$jobs bash tests/jit/saved.sh "$b/qjs" > "$b/saved.log" 2>&1; cat "$b/saved.log"; grep -q "^saved code" "$b/saved.log" && ! grep -q "^FAIL" "$b/saved.log"; }
+linked() {
+    local objs cpu=x64; case $(uname -m) in aarch64|arm64) cpu=arm64;; esac
+    objs="$(find "$b/CMakeFiles/qjs_exe.dir" -name '*.o' | tr '\n' ' ') $b/libqjs-libc.a $b/libqjs.a"
+    TMPDIR=$b bash tests/jit/linked.sh "$b/qjs" "$objs" && TMPDIR=$b GUARD=--guard sh tests/wasm/linked.sh "$b/qjs" "$b/qjswasmc-$cpu" "$objs"
+}
+build() { # CONFIGURATION
+    local flags="$regvm" target= asan="-DCMAKE_BUILD_TYPE=RelWithDebInfo -DQJS_ENABLE_ASAN=ON -DQJS_ENABLE_UBSAN=ON"
+    case $1 in
+        stack) flags=; set --;;
+        # values of one word, no debugger, no inline caches, the library with the standard modules in it
+        stack-options) flags="-DQJS_NAN_BOXING64=1 -DJS_ENABLE_DEBUGGER=0 -DJS_ENABLE_IC=0"; set -- -DQJS_BUILD_LIBC=ON;;
+        stack-asan) flags=; set -- $asan;;
+        register) set --;;
+        register-asan) set -- $asan;;
+        # values of two words, with the debugger
+        register-plain) flags=-DQJS_REGVM=1; set --;;
+        jit) set -- -DQJS_JIT=ON -DQJS_WASM=ON;;
+        # assertions, the verifier, forced exits and all of WebAssembly
+        jit-checks) set -- -DCMAKE_C_FLAGS_RELEASE=-O2 -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON -DQJS_WASM_GC=ON;;
+        jit-minimal) set -- -DQJS_JIT=ON -DQJS_JIT_BASELINE=OFF -DQJS_WASM=ON -DQJS_WASM_SIMD=OFF -DQJS_WASM_GUARD=OFF;;
+        # only code compiled beforehand, as an app has it where the system allows no other
+        ahead) set -- -DQJS_JIT=ON -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON;;
+        android) target=qjs; set -- "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DQJS_JIT=ON -DQJS_WASM=ON;;
+        ios) target=qjs; set -- -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DQJS_JIT=ON -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON;;
+        *) echo "no configuration $1"; return 1;;
+    esac
+    cmake -B "$b" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_FLAGS=$flags" "$@" && cmake --build "$b" -j 2 ${target:+--target $target}
+}
+if [ "$1" = --build ]; then
+    name=$2; b=$out/$name; mkdir -p "$b"; rm -f "$b/built"; t=$SECONDS
+    build "$name" > "$b/build.log" 2>&1 && echo "built in $((SECONDS - t)) s" > "$b/built"
+    exit 0
+fi
+if [ $# = 0 ]; then
+    case $sys-$(uname -m) in
+        Linux-x86_64) set -- stack stack-asan register-asan jit jit-checks ahead android;;
+        Linux-*) set -- stack-options register register-plain jit jit-checks jit-minimal;;
+        Darwin-*) set -- stack register jit jit-checks ios;;
+        *) set -- stack register;;
+    esac
+fi
+printf '%s\n' "$@" | xargs -P "$jobs" -I{} bash "$0" --build {}
+echo "all builds: $SECONDS s"
+for name in "$@"; do
+    b=$out/$name; echo "== $name"
+    [ -f "$b/built" ] || { fail build; grep -E -m 5 -A 6 "rror[: ]" "$b/build.log" || tail -40 "$b/build.log"; continue; }
+    echo "  $(cat "$b/built")"
+    case $name in
+        android|ios) ;;
+        jit-checks)
+            run "JIT, in every mode" env JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes"
+            run "saved code" saved
+            run "WebAssembly" env TMPDIR="$b" sh tests/wasm/run.sh "$b/qjs"
+            [ "$sys" != Linux ] || run "code linked into a program" linked;;
+        *) basic;;
+    esac
+    if [ "$name" = jit ] && [ -d test262/test ]; then run "test262" "$b/run-test262" -m -c test262.conf -a -t "$jobs"; fi
+done
+[ $bad = 0 ] && echo "all passed in $SECONDS s"
+exit $bad

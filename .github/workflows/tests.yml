@@ -1,0 +1,67 @@
+name: tests
+
+# One runner for each system. Each builds the engine in several configurations and tests them: .github/ci/check.sh, which has the list and can be
+# run by hand. Linux builds for Android too, and macOS for iOS.
+on:
+  push:
+    branches:
+      - develop
+    paths-ignore: ['docs/**', '**/*.md', 'LICENSE']
+  pull_request:
+    paths-ignore: ['docs/**', '**/*.md', 'LICENSE']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# a newer push replaces the run of an older one
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x64 and Android, runner: ubuntu-24.04 }
+          - { name: Linux arm64, runner: ubuntu-24.04-arm }
+          - { name: macOS and iOS, runner: macos-15 }
+          - { name: Windows x64, runner: windows-latest }
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_MAXSIZE: 400M
+      # the register VM needs preserve_none, which Clang has from version 19 on
+      CC: ${{ runner.os == 'Linux' && 'clang-19' || 'clang' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: tools
+        run: |
+          case $RUNNER_OS in
+            Linux) sudo apt-get update -qq; sudo apt-get install -y -qq clang-19 llvm-19 ccache ninja-build ;;
+            macOS) brew install -q ccache coreutils ninja; echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH" ;;
+            Windows) choco install -y --no-progress ccache ninja ;;
+          esac
+      - name: compiler cache
+        uses: actions/cache@v6
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.name }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.name }}-
+      - name: test262
+        if: runner.os == 'Linux'
+        run: git submodule update --init --checkout --depth 1
+      - name: build and test
+        run: bash .github/ci/check.sh
+      - name: cache statistics
+        if: ${{ !cancelled() }}
+        run: ccache -s
