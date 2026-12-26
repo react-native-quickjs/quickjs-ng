@@ -32759,6 +32759,21 @@ static int js_adopt_shape(JSContext *ctx, JSObject *tp, JSObject *sp)
     return 1;
 }
 
+#if QJS_REGVM
+static int regvm_define_value(JSContext *ctx, JSFunctionBytecode *b, JSValue ov, JSAtom atom, JSValue val);
+#endif
+
+/* The property `atom` of a plain object becomes `val`, which stays the caller's. The table of transitions keeps the shapes objects pass through, also
+   when no object has them any more: the next copy of the same kind makes none. */
+static int js_define_plain(JSContext *ctx, JSValue target, JSAtom atom, JSValue val)
+{
+#if QJS_REGVM
+    return regvm_define_value(ctx, NULL, target, atom, val);
+#else
+    return JS_DefinePropertyValue(ctx, target, atom, js_dup(val), JS_PROP_C_W_E);
+#endif
+}
+
 /* Fast path for `{...src}`: walk the source's shape instead of building a
  * name array and probing the source per name.
  *
@@ -32815,14 +32830,11 @@ static int JS_CopyDataPropertiesFast(JSContext *ctx, JSValue target,
         return js_adopt_shape(ctx, tp, sp);
 
     for (i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
-        JSValue val;
         if (prs->atom == JS_ATOM_NULL)
             continue;
         if (!(prs->flags & JS_PROP_ENUMERABLE))
             continue;
-        val = js_dup(sp->prop[i].u.value);
-        if (JS_DefinePropertyValue(ctx, target, prs->atom, val,
-                                   JS_PROP_C_W_E) < 0)
+        if (js_define_plain(ctx, target, prs->atom, sp->prop[i].u.value) < 0)
             return -1;
     }
     return 1;
@@ -32891,7 +32903,6 @@ static int js_assign_fast(JSContext *ctx, JSValue target, JSValue source)
     }
     for (i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
         JSAtom atom = prs->atom;
-        JSValue val;
         if (atom == JS_ATOM_NULL || !(prs->flags & JS_PROP_ENUMERABLE))
             continue;
         if (__JS_AtomIsTaggedInt(atom))
@@ -32907,8 +32918,7 @@ static int js_assign_fast(JSContext *ctx, JSValue target, JSValue source)
                     return 0;
             }
         }
-        val = js_dup(sp->prop[i].u.value);
-        if (JS_DefinePropertyValue(ctx, target, atom, val, JS_PROP_C_W_E) < 0)
+        if (js_define_plain(ctx, target, atom, sp->prop[i].u.value) < 0)
             return -1;
     }
     return 1;
