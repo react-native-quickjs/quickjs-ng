@@ -105521,9 +105521,33 @@ static JSValue js_own_list(JSContext *ctx, JSObject *p, int kind)
 
 #if !QJS_PACKED_ARRAYS
     if (p->class_id == JS_CLASS_ARRAY) {
-        if (!p->fast_array || p->holey || sh->prop_count != 1 || p->u.array.count > countof(t))
+        if (!p->fast_array || p->holey || sh->prop_count != 1)
             return JS_UNINITIALIZED;
         n = p->u.array.count;
+        if (n > countof(t)) {
+            JSObject *q;
+
+            if (kind != JS_ITERATOR_KIND_KEY)
+                return JS_UNINITIALIZED;
+            r = JS_NewArray(ctx);
+            if (JS_IsException(r))
+                return r;
+            q = JS_VALUE_GET_OBJ(r);
+            if (expand_fast_array(ctx, q, n))
+                goto fail_keys;
+            for (i = 0; i < n; i++) {
+                pair[0] = js_index_to_string(ctx, i);
+                if (JS_IsException(pair[0]))
+                    goto fail_keys;
+                JS_ARR_VALS(q)[i] = pair[0];
+                q->u.array.count = i + 1;
+            }
+            q->prop[0].u.value = js_int32(n);
+            return r;
+        fail_keys:
+            JS_FreeValue(ctx, r);
+            return JS_EXCEPTION;
+        }
         if (n == 0)
             return js_empty_result(ctx);
         for (i = 0; i < n; i++)
