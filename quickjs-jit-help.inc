@@ -3804,31 +3804,6 @@ static void jh_set_var(JSContext *ctx, JSValue *var_buf, JSValue v, uint64_t off
     set_value(ctx, (JSValue *)((uint8_t *)var_buf + off), js_dup(v));
 }
 
-/* `n` bytes, at least 1, seldom many. */
-static inline __attribute__((always_inline)) void jit_copy_few(uint8_t *d, const uint8_t *s, size_t n)
-{
-    uint64_t x, y;
-    uint32_t u, v;
-
-    if (n > 16) {
-        memcpy(d, s, n);
-    } else if (n >= 8) {
-        memcpy(&x, s, 8);
-        memcpy(&y, s + n - 8, 8);
-        memcpy(d, &x, 8);
-        memcpy(d + n - 8, &y, 8);
-    } else if (n >= 4) {
-        memcpy(&u, s, 4);
-        memcpy(&v, s + n - 4, 4);
-        memcpy(d, &u, 4);
-        memcpy(d + n - 4, &v, 4);
-    } else {
-        d[0] = s[0];
-        d[n >> 1] = s[n >> 1];
-        d[n - 1] = s[n - 1];
-    }
-}
-
 #if !defined(ENABLE_DUMPS)
 /*
  * The usual case of the function below, without a call: `a` is what the variable holds, a slice that ends where its buffer does; there is room
@@ -3868,7 +3843,7 @@ static inline __attribute__((always_inline)) JSValue jit_add_quick(JSContext *ct
     js_drc_malloc_pressure(rt);
 
     if (likely(t->is_wide_char == wide)) {
-        jit_copy_few((uint8_t *)&buf[1] + ((size_t)len << wide), strv(t), (size_t)n << wide);
+        jit_copy_short((uint8_t *)&buf[1] + ((size_t)len << wide), strv(t), (size_t)n << wide);
     } else {
         const uint8_t *s = str8(t);
         uint16_t *d = (uint16_t *)&buf[1] + len;
