@@ -282,10 +282,10 @@ enum { JWOT_TABGET = 32, JWOT_TABSET, JWOT_REFFUNC, JWOT_GLOBSET, JWOT_MEMGROW, 
 static __attribute__((noinline)) void jw_other(JWInstance *in, JWSlot *a, uint32_t op, uint32_t i, uint32_t j)
 {
     switch (op) {
-    case 8: jwh_MEM_INIT(in, i, a[0].w, a[1].w, a[2].w); break;
+    case 8: jwh_MEM_INIT(in, (uint64_t)j << 32 | i, a[0].w, a[1].w, a[2].w); break;
     case 9: jwh_DATA_DROP(in, i); break;
-    case 10: jwh_MEM_COPY(in, a[0].w, a[1].w, a[2].w); break;
-    case 11: jwh_MEM_FILL(in, a[0].w, a[1].w, a[2].w); break;
+    case 10: jwh_MEM_COPY(in, a[0].w, a[1].w, a[2].w, i << 16 | j); break;
+    case 11: jwh_MEM_FILL(in, a[0].w, a[1].w, a[2].w, i); break;
     case 12: jwh_TAB_INIT(in, (uint64_t)i << 32 | j, a[0].w, a[1].w, a[2].w); break;
     case 13: jwh_ELEM_DROP(in, i); break;
     case 14: jwh_TAB_COPY(in, (uint64_t)j << 32 | i, a[0].w, a[1].w, a[2].w); break;
@@ -307,7 +307,7 @@ static __attribute__((noinline)) void jw_other(JWInstance *in, JWSlot *a, uint32
             jw_trap(in, JWTR_NULL);
         break;
     case JWOT_GLOBSET: jwh_GLOBAL_SET(in, i, a[0].u); break;
-    default: a[0].u = jwh_MEM_GROW(in, a[0].w); break;
+    default: a[0].u = jwh_MEM_GROW(in, a[0].w, i); break;
     }
 }
 

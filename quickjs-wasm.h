@@ -47,6 +47,7 @@
 #define JW_MAX_TAGS         1000000
 #define JW_MAX_SEGMENTS     100000
 #define JW_MAX_TABLES       100
+#define JW_MAX_MEMS         100
 #define JW_MAX_TABLE        10000000
 #define JW_MAX_BODY         7654321
 #define JW_MAX_LOCALS       50000
@@ -120,7 +121,7 @@ enum { JWS_ACTIVE, JWS_PASSIVE, JWS_DECLARED };
 enum { JWI_NULL, JWI_FUNC, JWI_GLOBAL, JWI_MADE /* number `idx` of JWModule.made */ };
 typedef struct JWItem { uint8_t kind; uint32_t idx; } JWItem;
 typedef struct JWElem { uint8_t mode; JWVal type; uint32_t table; JWExpr at; uint32_t n; JWItem *v; } JWElem;
-typedef struct JWData { uint8_t mode; JWExpr at; uint32_t off, len; } JWData;
+typedef struct JWData { uint8_t mode; uint32_t mem; JWExpr at; uint32_t off, len; } JWData;
 
 enum { JWD_REF = 1, JWD_TRY = 2 };          /* code may take a reference to it; it catches exceptions, which is known once it has been read */
 
@@ -133,7 +134,7 @@ typedef struct JWModule {
     JWBody *body;                                       /* nfuncs - nimpf */
     uint8_t *declared;                                  /* per function: JWD_* */
     JWTableT *tables;       uint32_t ntables, nimpt;
-    JWLimits mem;           uint8_t has_mem, imp_mem;
+    JWLimits *mems;         uint32_t nmems, nimpmem;
     JWGlobalT *globals;     uint32_t nglobals, nimpg;
     uint32_t *tags;         uint32_t ntags, nimptags;   /* the type of each */
     JWImport *imports;      uint32_t nimports;
@@ -145,7 +146,7 @@ typedef struct JWModule {
     uint8_t has_count;      uint32_t count;             /* the number of data segments, when the module says it in front of the code */
     uint8_t has_start;      uint32_t start;
     /* where the parts of an instance are, see JWInstance */
-    uint32_t off_sigs, off_globals, off_tabs, inst_size;
+    uint32_t off_sigs, off_globals, off_tabs, off_mems, inst_size;
     char err[160];
     uint8_t seen;                                       /* all functions have been checked */
     uint32_t *sigs;                                     /* the run time's: the number of each type there, or NULL */
@@ -168,6 +169,7 @@ _Static_assert(sizeof(JWFunc) == 32, "code multiplies by it");
 #define JWF_IDX     0x3fffffffu
 
 typedef struct JWTabRef { uint64_t *v; uint64_t n; } JWTabRef;
+typedef struct JWMemRef { uint64_t size; uint8_t *base; } JWMemRef;     /* the first one is the start of the instance */
 
 /* A table of functions that is neither imported nor exported has, behind its first `min` entries, one of these for each of them: called like a
    JWFunc, but with the address of the code at hand. An entry without a function traps. */
@@ -224,9 +226,9 @@ enum {
     JWH_COUNT
 };
 
-/* Behind it: JWFunc[nfuncs], uint32_t[ntypes], uint64_t[nglobals][2], JWTabRef[ntables]. Prepared code has all offsets in it: raise
+/* Behind it: JWFunc[nfuncs], uint32_t[ntypes], uint64_t[nglobals][2], JWTabRef[ntables], JWMemRef[nmems - 1]. Prepared code has all offsets in it: raise
    JW_LAYOUT_VERSION with every change to this or to what is behind it, to the helpers, or to the way calls are made. */
-#define JW_LAYOUT_VERSION 14
+#define JW_LAYOUT_VERSION 15
 typedef struct JWInstance {
     uint64_t mem_size;              /* bytes */
     uint8_t *mem_base;
@@ -247,6 +249,7 @@ typedef struct JWInstance {
 #define JW_NEAR     4096
 #define JW_NEAR_REG 28              /* arm64. No function saves it or holds a value in it */
 static inline uint64_t jw_near_end(uint64_t size) { return size < JW_NEAR ? 0 : size - JW_NEAR + 1; }
+_Static_assert(offsetof(JWInstance, mem_size) == offsetof(JWMemRef, size) && offsetof(JWInstance, mem_base) == offsetof(JWMemRef, base), "jw_off_mem");
 _Static_assert(offsetof(JWInstance, mem_near) == 16, "the assembler code in quickjs-wasm-rt.inc knows");
 #define JW_TICKS        1024        /* a loop without calls or other loops in it counts so many turns in a register, */
 #define JW_TICKS_COST   8           /* then takes this off the instance's poll counter; */
@@ -280,6 +283,7 @@ void jw_blake2b(uint8_t out[32], const uint8_t *p, size_t n);
 static inline uint32_t jw_off_func(uint32_t i) { return JW_OFF_FUNCS + 32 * i; }
 static inline uint32_t jw_off_sig(const JWModule *m, uint32_t i) { return m->off_sigs + 4 * i; }
 static inline uint32_t jw_off_global(const JWModule *m, uint32_t i) { return m->off_globals + 16 * i; }
+static inline uint32_t jw_off_mem(const JWModule *m, uint32_t i) { return i == 0 ? 0 : m->off_mems + 16 * (i - 1); }
 static inline uint32_t jw_off_tab(const JWModule *m, uint32_t i) { return m->off_tabs + 16 * i; }
 
 /* Walks over bytes; the first error stays, and after it everything reads as 0. */

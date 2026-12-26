@@ -58,6 +58,7 @@ typedef struct W {
     int traps;                      /* JWM_TRAPS when the access `address` was asked for last may be outside the memory */
     JWComp *c;
     const JWModule *m;
+    uint32_t mem;                   /* the memory the last instruction with one names */
     JGraph *g;
     JJArena *a;
     JWRd r;
@@ -861,6 +862,8 @@ static uint32_t mem_base(W *w)
 
     if (!LIVE(w))
         return JN_NONE;
+    if (w->mem != 0)
+        return fixed(w, jw_off_mem(w->m, w->mem) + offsetof(JWMemRef, base), JWM_64, R_PTR);
     if (w->plain) {
         if (w->base == JN_NONE || w->baseblk != w->cur) {
             w->base = field(w, offsetof(JWInstance, mem_base), JWM_64, R_PTR);
@@ -946,12 +949,20 @@ static void in_bounds(W *w, uint32_t addr, uint32_t end)
 /* The access of `size` bytes at `a` + `*off` is inside the memory from here on. Returns the index to use, and the offset. */
 static uint32_t address(W *w, uint32_t a, uint32_t *off, uint32_t size)
 {
-    uint64_t end = (uint64_t)*off + size, have = (uint64_t)w->m->mem.min * JW_PAGE;
+    uint64_t end = (uint64_t)*off + size, have = (uint64_t)w->m->mems[w->mem].min * JW_PAGE;
     uint32_t c;
 
     w->traps = 0;
     if (!LIVE(w) || a == JN_NONE)
         return JN_NONE;
+    if (w->mem != 0) {
+        /* The first memory has a check of its own kind, and maybe none. For the others the end is compared with the size each time. */
+        a = bin64(w, JA_ADD, is32(w, a, &c) ? c64(w, c) : a, c64(w, *off));
+        *off = 0;
+        if (!is64(w, a, &end) || end + size > have)
+            trap_if(w, JCC_A, 1, bin64(w, JA_ADD, a, c64(w, size)), field(w, jw_off_mem(w->m, w->mem) + offsetof(JWMemRef, size), JWM_64, R_PTR), JWTR_MEMORY);
+        return a;
+    }
     if (is32(w, a, &c) && c + end <= INT32_MAX) {
         if (c + end > have)
             in_bounds(w, JN_NONE, (uint32_t)(c + end));
@@ -972,11 +983,14 @@ static uint32_t address(W *w, uint32_t a, uint32_t *off, uint32_t size)
 
 static uint32_t memarg(W *w, uint32_t max_align)
 {
-    uint32_t al = jw_u32(&w->r), off = jw_u32(&w->r);
+    uint32_t al = jw_u32(&w->r), off;
 
+    w->mem = al & 0x40 ? jw_u32(&w->r) : 0;
+    al &= ~0x40u;
+    off = jw_u32(&w->r);
     if (stopped(w))
         return 0;
-    if (!w->m->has_mem)
+    if (w->mem >= w->m->nmems)
         bad(w, "unknown memory");
     else if (al >= 32)
         bad(w, "malformed memop flags");
@@ -2365,13 +2379,10 @@ static int elem_arg(W *w, uint32_t i)
 }
 static int memory_arg(W *w)
 {
-    uint32_t b = jw_u8(&w->r);
-
+    w->mem = jw_u32(&w->r);
     if (stopped(w))
         return 0;
-    if (b != 0)
-        bad(w, "malformed memory index: several memories are not supported");
-    else if (!w->m->has_mem)
+    if (w->mem >= w->m->nmems)
         bad(w, "unknown memory");
     return !stopped(w);
 }
@@ -2396,7 +2407,7 @@ static void prefixed(W *w)
         if (!memory_arg(w) || !data_arg(w, i))
             return;
         c = pop(w, JWT_I32), b = pop(w, JWT_I32), a = pop(w, JWT_I32);
-        helper(w, JWH_MEM_INIT, R_NONE, 4, c32(w, i), a, b, c);
+        helper(w, JWH_MEM_INIT, R_NONE, 4, c64(w, (uint64_t)w->mem << 32 | i), a, b, c);
         break;
     case 9:
         i = jw_u32(&w->r);
@@ -2404,16 +2415,19 @@ static void prefixed(W *w)
             helper(w, JWH_DATA_DROP, R_NONE, 1, c32(w, i), 0, 0, 0);
         break;
     case 10:                                    /* memory.copy */
-        if (!memory_arg(w) || !memory_arg(w))
+        if (!memory_arg(w))
+            return;
+        i = w->mem;
+        if (!memory_arg(w))
             return;
         c = pop(w, JWT_I32), b = pop(w, JWT_I32), a = pop(w, JWT_I32);
-        helper(w, JWH_MEM_COPY, R_NONE, 3, a, b, c, 0);
+        helper(w, JWH_MEM_COPY, R_NONE, 4, a, b, c, c32(w, i << 16 | w->mem));
         break;
     case 11:                                    /* memory.fill */
         if (!memory_arg(w))
             return;
         c = pop(w, JWT_I32), b = pop(w, JWT_I32), a = pop(w, JWT_I32);
-        helper(w, JWH_MEM_FILL, R_NONE, 3, a, b, c, 0);
+        helper(w, JWH_MEM_FILL, R_NONE, 4, a, b, c, c32(w, w->mem));
         break;
     case 12:                                    /* table.init */
         i = jw_u32(&w->r);
@@ -2815,13 +2829,13 @@ static void body(W *w)
         case 0x3f:
             if (!memory_arg(w))
                 return;
-            put(w, JWT_I32, bin64(w, JA_SHR, field(w, offsetof(JWInstance, mem_size), JWM_64, R_PTR), c64(w, 16)));
+            put(w, JWT_I32, bin64(w, JA_SHR, field(w, jw_off_mem(w->m, w->mem) + offsetof(JWMemRef, size), JWM_64, R_PTR), c64(w, 16)));
             break;
         case 0x40:
             if (!memory_arg(w))
                 return;
             a = pop(w, JWT_I32);
-            put(w, JWT_I32, helper(w, JWH_MEM_GROW, R_I32, 1, a, 0, 0, 0));
+            put(w, JWT_I32, helper(w, JWH_MEM_GROW, R_I32, 2, a, c32(w, w->mem), 0, 0));
             break;
         case 0x41: put(w, JWT_I32, c32(w, (uint32_t)jw_s32(&w->r))); break;
         case 0x42: put(w, JWT_I64, c64(w, (uint64_t)jw_s64(&w->r))); break;

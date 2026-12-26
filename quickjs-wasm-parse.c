@@ -586,12 +586,10 @@ static void one_memory(JWModule *m, JWRd *r)
 
     if (r->err != NULL)
         return;
-    if (m->has_mem) {
-        jw_fail(r, "multiple memories");
-        return;
-    }
-    m->has_mem = 1;
-    m->mem = l;
+    if (m->nmems >= JW_MAX_MEMS)
+        jw_fail(r, "too many memories");
+    else
+        m->mems[m->nmems++] = l;
 }
 
 static void one_global_type(const JWModule *m, JWRd *r, JWGlobalT *g)
@@ -846,8 +844,8 @@ static void sec_imports(JWModule *m, JWRd *r)
             one_table(m, r, 0);
             break;
         case JWK_MEMORY:
+            im->idx = m->nmems;
             one_memory(m, r);
-            m->imp_mem = 1;
             break;
         case JWK_GLOBAL:
             im->idx = m->nglobals;
@@ -867,6 +865,7 @@ static void sec_imports(JWModule *m, JWRd *r)
     }
     m->nimpf = m->nfuncs;
     m->nimpt = m->ntables;
+    m->nimpmem = m->nmems;
     m->nimpg = m->nglobals;
     m->nimptags = m->ntags;
 }
@@ -960,7 +959,7 @@ static void sec_exports(JWModule *m, JWRd *r)
         switch (e->kind) {
         case JWK_FUNC: has = m->nfuncs; break;
         case JWK_TABLE: has = m->ntables; break;
-        case JWK_MEMORY: has = m->has_mem; break;
+        case JWK_MEMORY: has = m->nmems; break;
         case JWK_GLOBAL: has = m->nglobals; break;
         case JWK_TAG: has = m->ntags; break;
         default: jw_fail(r, "malformed export kind"); return;
@@ -1164,10 +1163,11 @@ static void sec_data(JWModule *m, JWRd *r)
         if (f != 1) {
             uint32_t mem = f == 2 ? jw_u32(r) : 0;
 
-            if (r->err == NULL && mem >= m->has_mem) {
+            if (r->err == NULL && mem >= m->nmems) {
                 jw_fail(r, "unknown memory");
                 return;
             }
+            d->mem = mem;
             d->at = expr(m, r, JWT_I32, m->nglobals);
         }
         d->len = jw_u32(r);
@@ -1280,6 +1280,8 @@ static int layout(JWModule *m)
     at = (at + 16 * (uint64_t)m->nglobals + 15) & ~(uint64_t)15;
     m->off_tabs = (uint32_t)at;
     at += 16 * (uint64_t)m->ntables;
+    m->off_mems = (uint32_t)at;
+    at += 16 * (uint64_t)(m->nmems != 0 ? m->nmems - 1 : 0);
     m->inst_size = (uint32_t)at;
     return at < INT32_MAX;          /* the limits above keep it far below */
 }
@@ -1300,6 +1302,7 @@ JWModule *jw_parse(uint8_t *bytes, uint32_t len)
     r.start = r.p = bytes;
     r.end = bytes + len;
     m->tables = calloc(JW_MAX_TABLES + 1, sizeof(JWTableT));
+    m->mems = calloc(JW_MAX_MEMS + 1, sizeof(JWLimits));
     if (m->tables == NULL)
         jw_fail(&r, "out of memory");
     else if (len > JW_MAX_MODULE)
@@ -1332,6 +1335,7 @@ void jw_module_free(JWModule *m)
     free(m->body);
     free(m->declared);
     free(m->tables);
+    free(m->mems);
     free(m->globals);
     free(m->tags);
     free(m->imports);

@@ -82,7 +82,7 @@ typedef struct JWMemory {
     size_t reserved, size;
     uint32_t max;                   /* pages */
     uint8_t has_max;
-    struct list_head users;         /* JWOwner.mem_link */
+    struct list_head users;         /* JWMemUser */
     JSValue buffer;                 /* of the object */
 } JWMemory;
 
@@ -113,19 +113,20 @@ typedef struct JWExn { JWTag *tag; uint64_t v[]; } JWExn;
 static inline JSValue *jw_exn_holds(JWExn *x) { return (JSValue *)(void *)&x->v[x->tag->words]; }
 
 typedef struct JWTabUser { struct list_head link; JWTable *t; JWTabRef *ref; } JWTabUser;
+typedef struct JWMemUser { struct list_head link; JWMemory *m; JWInstance *in; JWMemRef *ref; } JWMemUser;
 
 /* What an instance needs outside of compiled code. */
 typedef struct JWOwner {
     uint32_t refs;                  /* the instance object, the objects of its functions */
-    struct list_head link, mem_link;
+    struct list_head link;
     JWInstance *in;
     JWModule *m;
     JSContext *ctx;
     JSObject *obj;                  /* the instance object, not counted */
-    JSValue exports, mem;           /* the Memory object */
-    JWMemory *mp;
-    JSValue *tabs, *globs, *hold, *imps;    /* Table and Global objects; what the values of the other globals need; the imported functions */
+    JSValue exports;
+    JSValue *mems, *tabs, *globs, *hold, *imps;     /* Memory, Table and Global objects; what the values of the other globals need; the imported functions */
     JWTabUser *tabu;
+    JWMemUser *memu;
     JWTag **tags;
     uint8_t *dropped;               /* per segment: elements, then data */
     uint64_t *made;                 /* the values of JWModule.made, and */
@@ -176,6 +177,7 @@ static inline JWInstance *jw_home(const JWFunc *f)
 }
 static inline JWFunc *jw_func(JWInstance *in, uint32_t i) { return (JWFunc *)(void *)((uint8_t *)in + jw_off_func(i)); }
 static inline uint64_t *jw_slot(JWInstance *in, uint32_t i) { return (uint64_t *)(void *)((uint8_t *)in + jw_off_global(in->own->m, i)); }
+static inline JWMemRef *jw_memref(JWInstance *in, uint32_t i) { return (JWMemRef *)(void *)((uint8_t *)in + jw_off_mem(in->own->m, i)); }
 static inline JWTabRef *jw_tabref(JWInstance *in, uint32_t i) { return (JWTabRef *)(void *)((uint8_t *)in + jw_off_tab(in->own->m, i)); }
 static inline const JWType *jw_type_of(const JWFunc *f)
 {
@@ -2034,10 +2036,11 @@ static int64_t jw_memory_grow(JSContext *ctx, JWMemory *m, uint32_t pages)
     jw_memory_detach(ctx, m);
     m->size += more;
     list_for_each(el, &m->users) {
-        JWOwner *own = list_entry(el, JWOwner, mem_link);
+        JWMemUser *u = list_entry(el, JWMemUser, link);
 
-        own->in->mem_size = m->size;
-        own->in->mem_near = jw_near_end(m->size);
+        u->ref->size = m->size;
+        if (u->ref == (void *)u->in)
+            u->in->mem_near = jw_near_end(m->size);
     }
     return old;
 }
@@ -2163,30 +2166,38 @@ static JWTable *jw_table_new(JSContext *ctx, JWVal type, uint32_t min, uint32_t 
 
 /* ---- what compiled code calls; what fails goes back to the call from C ---- */
 
-static uint32_t jwh_MEM_GROW(JWInstance *in, uint32_t pages) { return (uint32_t)jw_memory_grow(in->own->ctx, in->own->mp, pages); }
+static uint32_t jwh_MEM_GROW(JWInstance *in, uint32_t pages, uint32_t mem) { return (uint32_t)jw_memory_grow(in->own->ctx, in->own->memu[mem].m, pages); }
 
-static void jwh_MEM_FILL(JWInstance *in, uint32_t d, uint32_t v, uint32_t n)
+static void jwh_MEM_FILL(JWInstance *in, uint32_t d, uint32_t v, uint32_t n, uint32_t mem)
 {
-    if ((uint64_t)d + n > in->mem_size)
+    const JWMemRef *to = jw_memref(in, mem);
+
+    if ((uint64_t)d + n > to->size)
         jw_trap(in, JWTR_MEMORY);
-    memset(in->mem_base + d, (int)(v & 0xff), n);
+    memset(to->base + d, (int)(v & 0xff), n);
 }
 
-static void jwh_MEM_COPY(JWInstance *in, uint32_t d, uint32_t s, uint32_t n)
+/* `mems`: the memory it goes to, << 16, and the one it comes from */
+static void jwh_MEM_COPY(JWInstance *in, uint32_t d, uint32_t s, uint32_t n, uint32_t mems)
 {
-    if ((uint64_t)d + n > in->mem_size || (uint64_t)s + n > in->mem_size)
+    const JWMemRef *to = jw_memref(in, mems >> 16), *from = jw_memref(in, mems & 0xffff);
+
+    if ((uint64_t)d + n > to->size || (uint64_t)s + n > from->size)
         jw_trap(in, JWTR_MEMORY);
-    memmove(in->mem_base + d, in->mem_base + s, n);
+    memmove(to->base + d, from->base + s, n);
 }
 
-static void jwh_MEM_INIT(JWInstance *in, uint32_t seg, uint32_t d, uint32_t s, uint32_t n)
+/* `what`: the memory, << 32, and the segment */
+static void jwh_MEM_INIT(JWInstance *in, uint64_t what, uint32_t d, uint32_t s, uint32_t n)
 {
     const JWModule *m = in->own->m;
+    const JWMemRef *to = jw_memref(in, (uint32_t)(what >> 32));
+    uint32_t seg = (uint32_t)what;
     uint32_t len = in->own->dropped[m->nelems + seg] ? 0 : m->datas[seg].len;
 
-    if ((uint64_t)d + n > in->mem_size || (uint64_t)s + n > len)
+    if ((uint64_t)d + n > to->size || (uint64_t)s + n > len)
         jw_trap(in, JWTR_MEMORY);
-    memcpy(in->mem_base + d, m->bytes + m->datas[seg].off + s, n);
+    memcpy(to->base + d, m->bytes + m->datas[seg].off + s, n);
 }
 
 static void jwh_DATA_DROP(JWInstance *in, uint32_t seg) { in->own->dropped[in->own->m->nelems + seg] = 1; }
@@ -2594,17 +2605,19 @@ static void js_wasm_instance_finalizer(JSRuntime *rt, JSValueConst val)
         return;
     m = own->m;
     list_del(&own->link);
-    if (own->mp != NULL) {
-        list_del(&own->mem_link);
-        jw_memory_put(rt, own->mp);
-    }
+    for (i = 0; own->memu != NULL && i < m->nmems; i++)
+        if (own->memu[i].m != NULL) {
+            list_del(&own->memu[i].link);
+            jw_memory_put(rt, own->memu[i].m);
+        }
     for (i = 0; own->tabu != NULL && i < m->ntables; i++)
         if (own->tabu[i].t != NULL) {
             list_del(&own->tabu[i].link);
             jw_table_put(rt, own->tabu[i].t);
         }
     JS_FreeValueRT(rt, own->exports);
-    JS_FreeValueRT(rt, own->mem);
+    for (i = 0; own->mems != NULL && i < m->nmems; i++)
+        JS_FreeValueRT(rt, own->mems[i]);
     for (i = 0; own->tabs != NULL && i < m->ntables; i++)
         JS_FreeValueRT(rt, own->tabs[i]);
     for (i = 0; own->globs != NULL && i < m->nglobals; i++)
@@ -2622,6 +2635,8 @@ static void js_wasm_instance_finalizer(JSRuntime *rt, JSValueConst val)
     js_free_rt(rt, own->hold);
     js_free_rt(rt, own->imps);
     js_free_rt(rt, own->tabu);
+    js_free_rt(rt, own->mems);
+    js_free_rt(rt, own->memu);
     for (i = 0; own->tags != NULL && i < m->ntags; i++)
         jw_tag_put(rt, own->tags[i]);
     js_free_rt(rt, own->tags);
@@ -2641,7 +2656,8 @@ static void js_wasm_instance_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *
         return;
     mark_func(rt, &own->ctx->header);
     JS_MarkValue(rt, own->exports, mark_func);
-    JS_MarkValue(rt, own->mem, mark_func);
+    for (i = 0; own->mems != NULL && i < own->m->nmems; i++)
+        JS_MarkValue(rt, own->mems[i], mark_func);
     for (i = 0; own->tabs != NULL && i < own->m->ntables; i++)
         JS_MarkValue(rt, own->tabs[i], mark_func);
     for (i = 0; own->globs != NULL && i < own->m->nglobals; i++)
@@ -3006,12 +3022,13 @@ static int jw_check_import(JSContext *ctx, const JWModule *m, uint32_t i, JSValu
     }
     case JWK_MEMORY: {
         JWMemory *t = JS_GetOpaque(v, st->cls[JO_MEMORY]);
+        const JWLimits *w = &m->mems[im->idx];
 
         if (t == NULL)
             bad = "memory import must be a WebAssembly.Memory object";
-        else if (t->size / JW_PAGE < m->mem.min)
+        else if (t->size / JW_PAGE < w->min)
             bad = "memory import has fewer pages than the initial size";
-        else if (m->mem.has_max && (!t->has_max || t->max > m->mem.max))
+        else if (w->has_max && (!t->has_max || t->max > w->max))
             bad = "memory import has no maximum or a larger one than declared";
         break;
     }
@@ -3139,27 +3156,31 @@ static int jw_make_parts(JSContext *ctx, JWInstance *in)
     JWStore *st = ctx->rt->wasm;
     uint32_t i;
 
-    if (m->has_mem) {
+    for (i = 0; i < m->nmems; i++) {
+        JWMemUser *u = &own->memu[i];
         JWMemory *mem;
 
-        if (!m->imp_mem) {
-            mem = jw_memory_new(ctx, m->mem.min, m->mem.max, m->mem.has_max);
+        if (i >= m->nimpmem) {
+            mem = jw_memory_new(ctx, m->mems[i].min, m->mems[i].max, m->mems[i].has_max);
             if (mem == NULL)
                 return -1;
-            own->mem = jw_object(ctx, JS_UNDEFINED, JO_MEMORY, mem);
-            if (JS_IsException(own->mem)) {
-                own->mem = JS_UNDEFINED;
+            own->mems[i] = jw_object(ctx, JS_UNDEFINED, JO_MEMORY, mem);
+            if (JS_IsException(own->mems[i])) {
+                own->mems[i] = JS_UNDEFINED;
                 jw_memory_put(ctx->rt, mem);
                 return -1;
             }
         }
-        mem = JS_GetOpaque(own->mem, st->cls[JO_MEMORY]);
+        mem = JS_GetOpaque(own->mems[i], st->cls[JO_MEMORY]);
         mem->refs++;
-        own->mp = mem;
-        list_add_tail(&own->mem_link, &mem->users);
-        in->mem_base = mem->base;
-        in->mem_size = mem->size;
-        in->mem_near = jw_near_end(mem->size);
+        u->m = mem;
+        u->in = in;
+        u->ref = jw_memref(in, i);
+        u->ref->base = mem->base;
+        u->ref->size = mem->size;
+        if (i == 0)
+            in->mem_near = jw_near_end(mem->size);
+        list_add_tail(&u->link, &mem->users);
     }
     for (i = 0; i < m->ntables; i++) {
         JWTable *t;
@@ -3238,7 +3259,7 @@ static JSValue jw_export_value(JSContext *ctx, JWInstance *in, const JWExport *e
     switch (e->kind) {
     case JWK_FUNC: return jw_func_object(ctx, jw_func(in, e->idx));
     case JWK_TABLE: return js_dup(own->tabs[e->idx]);
-    case JWK_MEMORY: return js_dup(own->mem);
+    case JWK_MEMORY: return js_dup(own->mems[e->idx]);
     case JWK_TAG: return jw_tag_object(ctx, own->tags[e->idx]);
     default:
         if (JS_IsUndefined(own->globs[e->idx])) {
@@ -3302,14 +3323,16 @@ static int jw_start(JSContext *ctx, JWInstance *in)
     }
     for (i = 0; i < m->ndatas; i++) {
         const JWData *d = &m->datas[i];
+        const JWMemRef *to;
 
         if (d->mode == JWS_ACTIVE) {
             at = (uint32_t)jw_const(in, d->at, NULL);
-            if ((uint64_t)at + d->len > in->mem_size) {
+            to = jw_memref(in, d->mem);
+            if ((uint64_t)at + d->len > to->size) {
                 jw_throw(ctx, JO_RUNTIME_ERROR, "WebAssembly.Instance(): data segment %u is out of bounds", i);
                 return -1;
             }
-            memcpy(in->mem_base + at, m->bytes + d->off, d->len);
+            memcpy(to->base + at, m->bytes + d->off, d->len);
         }
         own->dropped[m->nelems + i] = d->mode != JWS_PASSIVE;
     }
@@ -3341,7 +3364,7 @@ static int jw_take_import(JSContext *ctx, JWInstance *in, const JWImport *im, JS
     switch (im->kind) {
     case JWK_FUNC: own->imps[im->idx] = v; return 0;
     case JWK_TABLE: own->tabs[im->idx] = v; return 0;
-    case JWK_MEMORY: own->mem = v; return 0;
+    case JWK_MEMORY: own->mems[im->idx] = v; return 0;
     case JWK_TAG:
         own->tags[im->idx] = JS_GetOpaque(v, ctx->rt->wasm->cls[JO_TAG]);
         own->tags[im->idx]->refs++;
@@ -3432,10 +3455,12 @@ static JSValue jw_instantiate(JSContext *ctx, JWModule *m, JSValueConst imports,
     m->refs++;
     own->ctx = JS_DupContext(ctx);
     own->obj = JS_VALUE_GET_OBJ(obj);
-    own->exports = own->mem = JS_UNDEFINED;
+    own->exports = JS_UNDEFINED;
     list_add_tail(&own->link, &rt->wasm->owners);
     /* the object cleans up from here on */
     JS_SetOpaque(obj, own);
+    own->mems = jw_values(ctx, m->nmems);
+    own->memu = js_mallocz(ctx, (m->nmems + 1) * sizeof(*own->memu));
     own->tabs = jw_values(ctx, m->ntables);
     own->globs = jw_values(ctx, m->nglobals);
     own->hold = jw_values(ctx, m->nglobals);
@@ -3446,7 +3471,7 @@ static JSValue jw_instantiate(JSContext *ctx, JWModule *m, JSValueConst imports,
     own->made = js_mallocz(ctx, (m->nmade + 1) * sizeof(*own->made));
     own->madeh = jw_values(ctx, m->nmade);
     if (own->made == NULL || own->madeh == NULL || own->tabs == NULL || own->globs == NULL || own->hold == NULL || own->imps == NULL || own->tabu == NULL || own->tags == NULL ||
-        own->dropped == NULL)
+        own->dropped == NULL || own->mems == NULL || own->memu == NULL)
         goto fail;
     for (i = 0; i < m->nimports; i++) {
         JSValue v = vals[i];

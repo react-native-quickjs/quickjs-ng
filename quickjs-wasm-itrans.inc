@@ -1229,12 +1229,9 @@ static void jt_prefixed(JT *w)
         jt_unary(w, (op & 2 ? JI_D_SAT_I32_S : JI_F_SAT_I32_S) + 4 * ((op & 1) | (op >> 1 & 2)), op >= 4 ? JWT_I64 : JWT_I32);
         return;
     }
-    if (op != 11)
-        i = jt_leb(w);
+    i = jt_leb(w);
     if (op == 8 || op == 10 || op == 12 || op == 14)
         j = jt_leb(w);
-    if (op == 11)
-        jt_leb(w);
     jt_other(w, op, op == 9 || op == 13 || op == 16 ? 0 : op == 15 ? 2 : 3, i, j, op == 15 || op == 16 ? JWT_I32 : 0);
 }
 
@@ -1396,6 +1393,31 @@ static void jt_select(JT *w)
         jt_out_slot(w, at, 2, a.type);
 }
 
+/* What stands behind an access: how it is aligned, maybe the memory, and the offset, which is returned. */
+static uint32_t jt_memarg(JT *w)
+{
+    if (jt_leb(w) & 0x40)
+        jt_leb(w);
+    return jt_leb(w);
+}
+/* The memory the access at `p` names. */
+static uint32_t jt_memory(JT *w, const uint8_t *p)
+{
+    const uint8_t *old = w->p;
+    uint32_t i;
+
+    w->p = p;
+    i = jt_leb(w) & 0x40 ? jt_leb(w) : 0;
+    w->p = old;
+    return i;
+}
+static void jt_use_memory(JT *w, uint32_t i)
+{
+    uint32_t at = jt_op(w, JI_MEMORY, 2);
+
+    w->c[at + 1].k = jw_off_mem(w->m, i);
+}
+
 /* The address of an access is popped: its slot, and whether it is in the register (1), or the sum in the next cell (2: with a number, 3: with
    another slot), which goes there with jt_sum. */
 static uint16_t jt_addr(JT *w, const JTVal *a, int *in, int sums)
@@ -1435,8 +1457,7 @@ static void jt_load(JT *w, uint32_t base, int type)
     uint16_t s;
     int in;
 
-    jt_leb(w);
-    off = jt_leb(w);
+    off = jt_memarg(w);
     a = jt_pop_low(w);
     if (jt_fresh(w, &a) && (jt_is(w, JI_W_SHL_SID) || jt_is(w, JI_W_SHL_RID))) {
         static const uint16_t moved[][2] = { { JI_LD32_S, JI_LDY32_S }, { JI_LD64_S, JI_LDY64_S }, { JI_LDF_S, JI_LDYF_S }, { JI_LDD_S, JI_LDYD_S }, { JI_LD16U_S, JI_LDY16U_S } };
@@ -1474,8 +1495,7 @@ static void jt_store_op(JT *w, uint32_t base)
     JTVal a, v;
     int in, cl, vin;
 
-    jt_leb(w);
-    off = jt_leb(w);
+    off = jt_memarg(w);
     v = jt_pop_low(w);
     if (base == JI_ST32_SS && jt_fresh(w, &v) && (jt_is(w, JI_W_ADD_SID) || jt_is(w, JI_W_ADD_RID))) {
         JWCell c = w->c[w->last + 1];
@@ -1616,8 +1636,7 @@ static void jt_simd(JT *w)
             jt_load(w, JI_VLD0_S, JWT_V128);
             return;
         }
-        jt_leb(w);
-        i = jt_leb(w);
+        i = jt_memarg(w);
         a = jt_pop_low(w);
         base = JI_VLD1_S + 4 * (op <= 10 ? op - 1 : op - 92 + 10);
         in = jt_fresh(w, &a) && jt_is(w, JI_W_ADD_SID);
@@ -1639,8 +1658,7 @@ static void jt_simd(JT *w)
         return;
     }
     if (op == 11) {
-        jt_leb(w);
-        i = jt_leb(w);
+        i = jt_memarg(w);
         b = jt_pop(w);
         a = jt_pop(w);
         sa = jt_addr(w, &a, &in, 0);
@@ -1718,8 +1736,7 @@ static void jt_simd(JT *w)
     if (op >= 84 && op <= 91) {
         uint32_t off, lane, to;
 
-        jt_leb(w);
-        off = jt_leb(w);
+        off = jt_memarg(w);
         lane = *w->p++;
         b = jt_pop(w);
         a = jt_pop(w);
@@ -1886,7 +1903,7 @@ static void jt_skip(JT *w)
             break;
         case 0x11: case 0x13: jt_leb(w); jt_leb(w); break;
         case 0x1c: jt_leb(w); jt_type(w); break;
-        case 0x3f: case 0x40: w->p++; break;
+        case 0x3f: case 0x40: jt_leb(w); break;
         case 0x41: case 0x42: case 0xd0: jt_sleb(w); break;
         case 0x43: w->p += 4; break;
         case 0x44: w->p += 8; break;
@@ -1916,8 +1933,7 @@ static void jt_skip(JT *w)
         case 0xfd:
             op = jt_leb(w);
             if (op <= 11 || (op >= 84 && op <= 93)) {
-                jt_leb(w);
-                jt_leb(w);
+                jt_memarg(w);
                 w->p += op >= 84 && op <= 91;
             } else if (op == 12 || op == 13) {
                 w->p += 16;
@@ -1926,10 +1942,8 @@ static void jt_skip(JT *w)
             }
             break;
         default:
-            if (op >= 0x28 && op <= 0x3e) {
-                jt_leb(w);
-                jt_leb(w);
-            }
+            if (op >= 0x28 && op <= 0x3e)
+                jt_memarg(w);
             break;
         }
     }
@@ -1954,12 +1968,16 @@ static void jt_body(JT *w)
             jt_numeric(w, op);
             continue;
         }
-        if (op >= 0x28 && op <= 0x35) {
-            jt_load(w, load[op - 0x28].op, load[op - 0x28].type);
-            continue;
-        }
-        if (op >= 0x36 && op <= 0x3e) {
-            jt_store_op(w, store[op - 0x36]);
+        if (op >= 0x28 && op <= 0x3e) {
+            i = jt_memory(w, w->p);
+            if (i != 0)
+                jt_use_memory(w, i);
+            if (op <= 0x35)
+                jt_load(w, load[op - 0x28].op, load[op - 0x28].type);
+            else
+                jt_store_op(w, store[op - 0x36]);
+            if (i != 0)
+                jt_use_memory(w, 0);
             continue;
         }
         switch (op) {
@@ -2020,11 +2038,15 @@ static void jt_body(JT *w)
         case 0x25: i = jt_leb(w); jt_other(w, JWOT_TABGET, 1, i, 0, w->m->tables[i].type); break;
         case 0x26: jt_other(w, JWOT_TABSET, 2, jt_leb(w), 0, 0); break;
         case 0x3f:
-            w->p++;
+            i = jt_leb(w);
+            if (i != 0)
+                jt_use_memory(w, i);
             at = jt_op(w, JI_MEMSIZE, 2);
             jt_out(w, at, 1, JWT_I32, 0);
+            if (i != 0)
+                jt_use_memory(w, 0);
             break;
-        case 0x40: w->p++; jt_other(w, JWOT_MEMGROW, 1, 0, 0, JWT_I32); break;
+        case 0x40: jt_other(w, JWOT_MEMGROW, 1, jt_leb(w), 0, JWT_I32); break;
         case 0x41: jt_pushc(w, JWT_I32, (uint32_t)jt_sleb(w)); break;
         case 0x42: jt_pushc(w, JWT_I64, jt_sleb(w)); break;
         case 0x43: case 0x44:
@@ -2045,7 +2067,19 @@ static void jt_body(JT *w)
         case 0xd3: jt_numeric(w, 0x51); break;
 #endif
 #if QJS_WASM_SIMD
-        case 0xfd: jt_simd(w); break;
+        case 0xfd: {
+            const uint8_t *p = w->p;
+
+            at = jt_leb(w);
+            i = at <= 11 || (at >= 84 && at <= 93) ? jt_memory(w, w->p) : 0;
+            w->p = p;
+            if (i != 0)
+                jt_use_memory(w, i);
+            jt_simd(w);
+            if (i != 0)
+                jt_use_memory(w, 0);
+            break;
+        }
 #endif
         default: __builtin_unreachable();           /* the validator lets nothing else through */
         }
