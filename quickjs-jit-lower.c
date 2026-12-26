@@ -4127,6 +4127,20 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         d = gdst(l, n, JR_S0);
         if (fusable_test(l, n, &tt, &tf, &br))
             l->skipto = br;
+        if (jj_at(l->g, x->in[0])->type == JT_BOOL) {
+            ja_cmpi(A, 0, gp(l, x->in[0], JR_S1), 0);
+            if (tt == JN_NONE) {
+                ja_setcc(A, JCC_NE, d);
+                gput(l, n, d);
+            } else if (tt == l->nextlab) {
+                ja_jcc(A, JCC_EQ, tf);
+            } else {
+                ja_jcc(A, JCC_NE, tt);
+                if (tf != l->nextlab)
+                    ja_jmp(A, tf);
+            }
+            break;
+        }
         if ((l->small || l->few) && keep_here(l, n, d, tt, tf, JN_NONE)) {
             if (tt == JN_NONE)
                 gput(l, n, d);
