@@ -3464,13 +3464,6 @@ static double jh_rint(double a) { return rint(a); }
 static double jh_round(double a) { return js_math_round(a); }
 static double jh_fmin(double a, double b) { return isnan(a) ? a : isnan(b) ? b : js_fmin(a, b); }
 static double jh_fmax(double a, double b) { return isnan(a) ? a : isnan(b) ? b : js_fmax(a, b); }
-static double jh_clz32(double a)
-{
-    uint32_t u = (uint32_t)jh_f64_wrap(a);
-
-    return u ? __builtin_clz(u) : 32;
-}
-
 /* Code was entered and has no room for its frame `fp`; nothing of it ran. What this returns, the function returns. */
 static JSValue jh_stack_overflow(JSContext *ctx, JSValue callee, JSValue this_obj, void **fp)
 {
@@ -3779,6 +3772,6 @@ static void js_jit_fill_helpers(JSJitHelper *h)
     H(DEFINE_PRIVATE, jh_define_private); H(INIT_FIELDS, jh_init_fields);
     H(PUSH, jh_push); H(POP, jh_pop); H(CHAR_AT, jh_char_at); H(FROM_CHAR, jh_from_char); H(ARR_PRISTINE, jh_arr_pristine);
     H(FMOD, jh_fmod); H(POW, jh_pow); H(FLOOR, jh_floor); H(CEIL, jh_ceil); H(TRUNC, jh_trunc); H(RINT, jh_rint);
-    H(JSROUND, jh_round); H(FMIN, jh_fmin); H(FMAX, jh_fmax); H(CLZ32, jh_clz32);
+    H(JSROUND, jh_round); H(FMIN, jh_fmin); H(FMAX, jh_fmax);
 #undef H
 }
