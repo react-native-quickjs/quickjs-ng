@@ -80792,6 +80792,8 @@ typedef struct JSRegIR {
        of that kind clears uses_valid. */
     uint8_t *uses8;
     const uint8_t *uses_phi;
+    const uint8_t *phi_in;  /* per value, how many joins it flows into, or NULL; no instruction shows those reads */
+    int n_phi_in;
     int uses_valid;
 } JSRegIR;
 
@@ -87888,6 +87890,10 @@ static uint8_t *regvm_value_read_counts(JSContext *ctx, const JSRegIR *ir,
             if (fmt[k] == 'r' && in->ops[k] >= 0 && cnt[in->ops[k]] < 255)
                 cnt[in->ops[k]]++;
     }
+    /* a value that flows into a join, as from one round of a loop to the next, is read there */
+    if (ir->phi_in)
+        for (i = 0; i < nv && i < ir->n_phi_in; i++)
+            cnt[i] = min_int(255, cnt[i] + ir->phi_in[i]);
     *pn = nv;
     return cnt;
 }
@@ -90060,6 +90066,8 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     ir.ri = ctx->rt->regvm_rop_info;
     ir.uses8 = NULL;
     ir.uses_phi = NULL;
+    ir.phi_in = NULL;
+    ir.n_phi_in = 0;
     ir.uses_valid = 0;
     ir.n_insns = 0;
     ir.fuse_hint = 0;
@@ -90602,6 +90610,8 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
 
     /* The use counts the fusion passes share (see regvm_count_uses). Without
        them every pass counts for itself. */
+    ir.phi_in = phi_in;
+    ir.n_phi_in = n_values;
     if (!fd->regvm_baseline && n_values > 0)
         ir.uses8 = lower_malloc(ctx, (size_t)n_values);
     if (!fd->regvm_baseline) {

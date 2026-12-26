@@ -4355,9 +4355,46 @@ static void native_fields(void)
     JS_FreeRuntime(rt);
 }
 
+// The optimizing compiler, which makes the bytecode that a program ships, runs two operations as one instruction when nothing else reads what is
+// between them. The next round of a loop reads it too.
+static void optimized_loops(void)
+{
+    static const char *const programs[] = {
+        "function f(){var x=1,y=0;for(var i=0;i<3;i++){x=x-7;y=x|0;} return x*100+y} f()",
+        "function f(){var x=1,y=0;for(var i=0;i<3;i++){x-=7;y=x+1;} return x*100+y} f()",
+        "function f(){var x=1,y=0;for(var i=0;i<3;i++){x=y-7;y=x&5;} return x*100+y} f()",
+        "function f(a){var x=1,y=0;for(var i=0;i<3;i++){x=x<<2;y=x^a;} return x*100+y} f(3)",
+        "function f(a){var x=1,y=0;for(var i=0;i<3;i++){x=x+a;y=x>>1;} return x*100+y} f(3)",
+        "function f(a){var x=1,y=0;for(var i=0;i<3;i++){x=x*a;y=x+a;} return x*100+y} f(3)",
+        "function f(){var x=1,y=0;for(var i=0;i<3;i++){y=x++;} return x*100+y} f()",
+        "function f(a){var x=1;if(a){x=a-7;if((x|0)==5)return 0;} return x*100} f(3)",
+    };
+    static const int flags[] = { JS_EVAL_FLAG_FAST_COMPILE, JS_EVAL_FLAG_OPTIMIZE };
+    size_t i, k;
+
+    for (i = 0; i < countof(programs); i++) {
+        int32_t res[2];
+        for (k = 0; k < 2; k++) {
+            JSRuntime *rt = JS_NewRuntime();
+            JSContext *ctx = JS_NewContext(rt);
+            JSValue v = JS_Eval(ctx, programs[i], strlen(programs[i]), "<loop>", flags[k] | JS_EVAL_FLAG_COMPILE_ONLY);
+            assert(!JS_IsException(v));
+            v = JS_EvalFunction(ctx, v);
+            assert(!JS_ToInt32(ctx, &res[k], v));
+            JS_FreeValue(ctx, v);
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+        }
+        if (res[0] != res[1])
+            fprintf(stderr, "%s: %d, optimized %d\n", programs[i], res[0], res[1]);
+        assert(res[0] == res[1]);
+    }
+}
+
 int main(void)
 {
     native_fields();
+    optimized_loops();
     cfunctions();
     sync_call();
 #if JS_ENABLE_DEBUGGER
