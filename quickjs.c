@@ -21981,22 +21981,41 @@ static void js_array_fill_hole(JSObject *p, uint32_t idx, JSValue val)
 
 static bool js_array_try_repack(JSObject *p)
 {
-    uint32_t i, count, holes;
+    uint32_t i, count;
 
     if (p->u.array.hole_count == 0) {   /* kept exact; this is the usual exit */
         p->holey = 0;
         return true;
     }
     count = p->u.array.count;
-    holes = 0;
     for (i = 0; i < count; i++)
-        holes += js_array_slot_is_hole(JS_ARR_VALS(p)[i]);
-    p->u.array.hole_count = holes;
-    if (holes == 0) {
-        p->holey = 0;
-        return true;
+        if (js_array_slot_is_hole(JS_ARR_VALS(p)[i]))
+            return false;
+    p->u.array.hole_count = 0;
+    p->holey = 0;
+    return true;
+}
+
+/* How many of the `n` elements at `v` are holes. */
+static uint32_t js_count_holes(const JSValue *v, uint32_t n)
+{
+    uint32_t i = 0, holes = 0;
+
+#if defined(JS_SIMD) && QJS_NAN_BOXING64
+    const uint64_t h = (uint64_t)JS_UNINITIALIZED;
+    js_u64x2 hole = { h, h }, a = { 0, 0 }, b = { 0, 0 };
+
+    for (; i + 4 <= n; i += 4) {
+        /* a lane that is equal is -1 */
+        a -= (js_u64x2)(js_u64x2_load(v + i) == hole);
+        b -= (js_u64x2)(js_u64x2_load(v + i + 2) == hole);
     }
-    return false;
+    a += b;
+    holes = (uint32_t)(a[0] + a[1]);
+#endif
+    for (; i < n; i++)
+        holes += js_array_slot_is_hole(v[i]);
+    return holes;
 }
 
 /* Allocate a new fast array initialized to JS_UNDEFINED. Its maximum
@@ -109804,8 +109823,7 @@ static int js_slice_with_holes(JSContext *ctx, JSObject *p, JSObject *ap, int64_
         src = JS_ARR_VALS(p) + start;
         js_dup_values(dst, src, (uint32_t)have);
         if (p->class_id == JS_CLASS_ARRAY && p->holey)
-            for (i = 0; i < have; i++)
-                holes += js_array_slot_is_hole(src[i]);
+            holes = js_count_holes(src, (uint32_t)have);
     }
     ap->u.array.count = (uint32_t)have;
     if (holes != 0) {
