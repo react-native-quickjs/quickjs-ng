@@ -1944,7 +1944,7 @@ static void take_fobjs(JSContext *ctx, JSJitJob *job)
         cells += n;
         memmove(&in->fobjs[lo + 1], &in->fobjs[lo], (in->nfobjs - lo) * sizeof(JJFobj));
         in->nfobjs++;
-        in->fobjs[lo] = (JJFobj){ p, b, c, n, 0, (uint8_t *)(c + 2 * n) };
+        in->fobjs[lo] = (JJFobj){ p, b, c, n, 0, c != NULL ? (uint8_t *)(c + 2 * n) : NULL };
         for (k = 0; k < n; k++) {
             const JSVarRef *vr = p->u.func.var_refs[k];
             uint32_t h;

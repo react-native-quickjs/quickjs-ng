@@ -1093,12 +1093,14 @@ static JSValue jh_concat(JSContext *ctx, JSValue callee, JSValue this_obj, JSVal
     if (n > countof(u) && (v = js_malloc(ctx, n * sizeof(*v))) == NULL)
         return JS_EXCEPTION;
     m = p->u.array.count;
-    memcpy(v, JS_ARR_VALS_RD(p), m * sizeof(*v));
+    if (m != 0)
+        memcpy(v, JS_ARR_VALS_RD(p), m * sizeof(*v));
     for (k = 0; k < argc; k++) {
         if (JS_VALUE_GET_TAG(w[k]) == JS_TAG_OBJECT) {
             JSObject *q = JS_VALUE_GET_OBJ(w[k]);
 
-            memcpy(v + m, JS_ARR_VALS_RD(q), q->u.array.count * sizeof(*v));
+            if (q->u.array.count != 0)
+                memcpy(v + m, JS_ARR_VALS_RD(q), q->u.array.count * sizeof(*v));
             m += q->u.array.count;
         } else {
             v[m++] = w[k];
