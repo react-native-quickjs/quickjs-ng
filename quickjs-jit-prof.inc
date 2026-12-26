@@ -260,6 +260,38 @@ static int prof_get_of(JSContext *ctx, JSJitFn *jf, JSValue recv, JSAtom atom, i
     return 1;
 }
 
+/* The accessor noted at `g` is one of its receiver itself, and here is another object of that shape: does it have a closure of the same code?
+   Then the object says which one, and only the code is known. */
+static int prof_accessor(JSContext *ctx, JSJitFn *jf, JSJitGet *g, JSObject *p, int put)
+{
+    JSProperty *pr;
+    JSShapeProperty *prs;
+    JSObject *f;
+    JSFunctionBytecode *b = NULL;
+    uint32_t i, site = g->site;
+
+    if (g->many || !g->own || g->value != 0 || g->holder == p || g->put != put || p->is_exotic)
+        return 0;
+    prs = find_own_property(&pr, p, g->atom);
+    if (prs == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET)
+        return 0;
+    f = put ? JS_PR_GS(pr).setter : JS_PR_GS(pr).getter;
+    if (f != NULL)
+        b = jit_bc_of(JIT_OBJVAL(f));
+    if (b != NULL && b == jit_bc_of(JIT_OBJVAL(g->getter))) {
+        if (g->own == 2)
+            return 0;
+        g->own = 2;
+        if (!put)
+            prof_trivial(ctx, f, JIT_OBJVAL(p));
+        return 1;
+    }
+    for (i = 0; i < jf->ngets; i++)
+        if (jf->gets[i].site == site)
+            jf->gets[i].many = 1;
+    return 1;
+}
+
 /* What a read of a name found when the inline cache cannot say it: the getter on the way, or nothing at all. `own`: an own value is noted, too,
    whatever the cache holds. */
 static int prof_get2(JSContext *ctx, JSJitFn *jf, JSValue recv, JSAtom atom, int site, int own)
@@ -351,7 +383,7 @@ static int prof_get2(JSContext *ctx, JSJitFn *jf, JSValue recv, JSAtom atom, int
     for (i = 0; i < jf->ngets; i++)
         if (jf->gets[i].site == (uint32_t)site) {
             if (jf->gets[i].shape == p->shape || jf->gets[i].many)
-                return 0;
+                return own ? 0 : prof_accessor(ctx, jf, &jf->gets[i], p, 0);
             if (jf->gets[i].shape == NULL || ++k == JIT_GETTER_WAYS) {
             many:
                 for (i = 0; i < jf->ngets; i++)
@@ -736,7 +768,7 @@ static int prof_setter(JSContext *ctx, JSJitFn *jf, JSObject *p, JSAtom atom, in
         return 0;
     for (i = 0; i < jf->ngets; i++)
         if (jf->gets[i].site == (uint32_t)site && (jf->gets[i].many || jf->gets[i].shape == p->shape))
-            return 0;
+            return prof_accessor(ctx, jf, &jf->gets[i], p, 1);
     for (q = p, i = 0; q != NULL; q = q->shape->proto) {
         JSProperty *pr;
         JSShapeProperty *prs;

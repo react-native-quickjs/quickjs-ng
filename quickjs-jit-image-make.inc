@@ -634,6 +634,8 @@ static int im_way(JSImSave *K, const JJPicWay *w)
 
         return w->watched || im_fact3(K, IF_TRANS, sh, im_atomref(K, get_shape_prop((JSShape *)to)[to->prop_count - 1].atom), im_shape_no(K, w->hshape));
     }
+    case JP_GET_OWN: case JP_SET_OWN:
+        return im_ent(K, w->valbc) != 0;
     case JP_PROTO: case JP_PROTO2: case JP_GETTER: case JP_SETTER: case JP_ABSENT: {
         const JSObject *q = w->own ? w->holder : ((const JSShape *)in->shapes[w->shape].sh)->proto;
         int n = 0;

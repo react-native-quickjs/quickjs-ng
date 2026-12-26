@@ -4635,6 +4635,15 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         gput(l, n, d);
         break;
     }
+    case J_ACCESSOR:
+        a = gp(l, x->in[0], JR_S0);
+        d = gdst(l, n, JR_S1);
+        ja_ld(A, JSZ_64, JR_S1, a, (int32_t)(x->aux & ~1u));
+        ja_ld(A, JSZ_64, d, JR_S1, (x->aux & 1) != 0 ? 8 : 0);
+        ja_cmpi(A, 1, d, 0);
+        ja_jcc(A, JCC_EQ, ex);
+        gput(l, n, d);
+        break;
     case J_PROTO:
         a = gp(l, x->in[0], JR_S0);
         d = gdst(l, n, JR_S1);

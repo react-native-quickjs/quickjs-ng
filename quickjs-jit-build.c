@@ -4100,6 +4100,7 @@ static const JJPicWay *way_at(JB *jb, const JJSite *s, int shape, uint32_t atom,
 }
 
 static void check_shapes(JB *jb, uint32_t o, const JJSite *s);
+static int own_accessors(const JJSite *s, int kind);
 static uint32_t shape_list(JB *jb, const JJSite *s);
 static uint32_t known_or(JB *jb, const JJSite *s, uint32_t o, uint32_t atom);
 static uint32_t ways_or(JB *jb, const JJSite *s, uint32_t o, uint32_t atom, int site, uint32_t v, int put);
@@ -4239,6 +4240,18 @@ uint32_t jb_get_field(JB *jb, uint32_t o, uint32_t atom, int site)
     }
     if (s->mega || (fb & (JF_SHAPE | JF_TYPE)) || !may_be(jb, o, JT_OBJ))
         return ways_or(jb, s, o, atom, site, JN_NONE, 0);
+    if (own_accessors(s, JP_GET_OWN)) {
+        o = jb_obj(jb, o);
+        if (jb->dead)
+            return o;
+        for (k = 0; k < s->n; k++)
+            JJ_USE(&s->w[k], JU_ANY);
+        if (s->n == 1)
+            check_shape(jb, o, s->w[0].shape);
+        else
+            check_shapes(jb, o, s);
+        return jb->dead ? o : jb_getter(jb, &s->w[0], o);
+    }
     for (k = 0; k < s->n && s->w[k].kind == JP_GETTER && (s->w[k].shape >= 0 || s->w[k].own) && s->w[k].val == s->w[0].val && (s->n == 1 || !s->w[k].own); k++)
         ;
     if (k == s->n) {
@@ -4404,6 +4417,16 @@ static uint32_t known_or(JB *jb, const JJSite *s, uint32_t o, uint32_t atom)
 }
 
 static int layout_free(JB *jb, int32_t shape);
+
+/* Do all ways lead to an accessor of the receiver at one place, of one code? */
+static int own_accessors(const JJSite *s, int kind)
+{
+    int k;
+
+    for (k = 0; k < s->n && s->w[k].kind == kind && s->w[k].off == s->w[0].off && s->w[k].valbc == s->w[0].valbc; k++)
+        ;
+    return k != 0 && k == s->n && s->nmore == 0;
+}
 
 /* A block for each shape that needs no further check, and the engine for everything else: at a place that has met other shapes than those it
    was compiled for, or behind something visible, where nothing can be left to the interpreter any more. put: `v` is stored. */
@@ -4673,6 +4696,21 @@ void jb_put_field(JB *jb, uint32_t o, uint32_t atom, int site, uint32_t v)
         else if (s->n == 1 && s->nmore == 0)
             check_shape(jb, o, s->w[0].shape);
         else if (known_shape(jb, o) < 0 || way_of(s, known_shape(jb, o)) == NULL)
+            check_shapes(jb, o, s);
+        if (!jb->dead)
+            jb_setter(jb, &s->w[0], o, v);
+        return;
+    }
+    if (own_accessors(s, JP_SET_OWN) && jb->acc == NULL && !s->mega && !s->open && !(fb & (JF_SHAPE | JF_TYPE)) && may_be(jb, o, JT_OBJ)) {
+        JJ_USE(s, JU_LIST);
+        o = jb_obj(jb, o);
+        if (jb->dead)
+            return;
+        for (k = 0; k < s->n; k++)
+            JJ_USE(&s->w[k], JU_ANY);
+        if (s->n == 1)
+            check_shape(jb, o, s->w[0].shape);
+        else
             check_shapes(jb, o, s);
         if (!jb->dead)
             jb_setter(jb, &s->w[0], o, v);

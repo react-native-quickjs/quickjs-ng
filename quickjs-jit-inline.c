@@ -832,13 +832,27 @@ static int callee_of(JB *jb, const void *bc, JJCallee *t)
     return 0;
 }
 
+/* The function of the accessor that `o`, whose shape is known, has itself: one of the code the way names. */
+static uint32_t own_accessor(JB *jb, const JJPicWay *w, uint32_t o)
+{
+    uint32_t f = jb_check(jb, J_ACCESSOR, R_OBJ, JT_OBJ, jb_node(jb, J_LOAD_PROPS, R_PTR, 0, o, JN_NONE, JN_NONE, 0), o, w->off | (w->kind == JP_SET_OWN), JX_SHAPE);
+
+    if (jb->dead || jb->g->failed)
+        return f;
+    jb_check(jb, J_CHECK_BC, R_NONE, 0, f, JN_NONE, jb_const_index(jb, (uint64_t)(uintptr_t)w->valbc), JX_TARGET);
+    return f;
+}
+
 /* Read a property whose getter, that of `w`, was found on the watched prototype chain of `o`. */
 uint32_t jb_getter(JB *jb, const JJPicWay *w, uint32_t o)
 {
     JJCallee t;
     const void *bc = w->valbc;
-    uint32_t f = jb_const(jb, w->val), r;
+    uint32_t f = w->kind == JP_GET_OWN ? own_accessor(jb, w, o) : jb_const(jb, w->val), r;
     int op = jb->ins->op;
+
+    if (jb->dead)
+        return f;
 
     /* an instruction that does more than this read cannot be gone on with behind the getter's own exits */
     if (bc != NULL && callee_of(jb, bc, &t) && jb->nextra == 0 &&
@@ -855,8 +869,11 @@ uint32_t jb_getter(JB *jb, const JJPicWay *w, uint32_t o)
 void jb_setter(JB *jb, const JJPicWay *w, uint32_t o, uint32_t v)
 {
     JJCallee t;
-    uint32_t f = jb_const(jb, w->val), a[1] = { v };
+    uint32_t f = w->kind == JP_SET_OWN ? own_accessor(jb, w, o) : jb_const(jb, w->val), a[1] = { v };
     int op = jb->ins->op;
+
+    if (jb->dead)
+        return;
 
     if (w->valbc != NULL && callee_of(jb, w->valbc, &t) && jb->nextra == 0 &&
         (op == ROP_put_field || op == ROP_put_field_xfer || op == ROP_put_field_cn)) {

@@ -130,6 +130,8 @@ enum { JP_EMPTY = 0, JP_OWN = 1, JP_PROTO = 2, JP_OWN_W = 3, JP_ADD_W = 4, JP_PR
        JP_ABSENT = 8,               /* no object of the chain has the property, and gaining it is reported */
        JP_STR = 9,                  /* `val` is what String.prototype has, watched; the receiver is a string */
        JP_NUM = 11,                 /* the same of Number.prototype, for a number */
+       JP_GET_OWN = 13, JP_SET_OWN = 14,    /* an accessor of the receiver itself, read from the property at `off`: many objects of the shape, each
+                                       with its own closure of `valbc` */
        JP_SETTER = 12,              /* a store: `val` is the setter, on the watched prototype chain */
        JP_OBJ = 10 };               /* `val` is what `holder` has, watched; the receiver is that object, such as Math */
 
@@ -589,6 +591,7 @@ enum {
     X(BC_IS, R_BOOL, 0, 0, OF_PURE) /* a function object with this bytecode */ \
     X(SEQ, R_BOOL, 0, 0, OF_PURE | OF_COLD) /* strict equality of any two values; aux: invert */ \
     X(HOME, R_TAG, 0, 0, OF_PURE) /* function: the object its `super` starts from, or undefined; it gets that when it is made */ \
+    X(ACCESSOR, R_OBJ, E_SLOT, 0, OF_PURE | OF_CHECK) /* property array, object: the getter of the accessor at offset aux & ~1, or its setter (aux & 1); none leaves the code */ \
     X(PROTO, R_OBJ, E_SHAPE, 0, OF_PURE | OF_CHECK) /* object: its prototype; one without leaves the code */ \
     X(INSTOF, R_BOOL, E_SHAPE, 0, OF_PURE | OF_CHECK | OF_COLD) /* value, object: is it among the value's prototypes? A proxy leaves the code */ \
     X(TYPEOF, R_TAG, 0, 0, OF_PURE | OF_COLD) \

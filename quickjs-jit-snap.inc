@@ -1075,6 +1075,21 @@ static int take_get(JSContext *ctx, JSJitJob *job, const JSJitGet *g, JJPicWay *
     w->shape = take_shape(ctx, job, g->shape);
     if (w->shape < 0)
         return 0;
+    if (g->own == 2) {
+        const JSShapeProperty *prs = get_shape_prop(g->shape);
+        JSFunctionBytecode *fb = jit_bc_of(JIT_OBJVAL(g->getter));
+        uint32_t i;
+
+        for (i = 0; i < (uint32_t)g->shape->prop_count && prs[i].atom != g->atom; i++)
+            ;
+        if (fb == NULL || i == (uint32_t)g->shape->prop_count || (prs[i].flags & JS_PROP_TMASK) != JS_PROP_GETSET || !jit_ref(ctx->rt, &job->co->refs, JIT_BCVAL(fb)))
+            return 0;
+        w->kind = g->put ? JP_SET_OWN : JP_GET_OWN;
+        w->off = i * (uint32_t)sizeof(JSProperty);
+        w->valbc = fb;
+        take_fn(ctx, job, fb, 0);
+        return 1;
+    }
     w->own = g->own;
     if (g->value == 2) {
         const JSShapeProperty *prs = get_shape_prop(g->shape);
@@ -2142,7 +2157,7 @@ static void jit_log_open(JSJit *J, JSJitJob *job, JSJitCode *co)
             fputc('\n', to);
         }
         for (pc = 0; pc < job->in.fns[i].nsites; pc++) {
-            static const char *const kind[] = { "empty", "own", "proto", "own_w", "add_w", "proto2", "global", "getter", "absent", "str", "obj", "num", "setter" };
+            static const char *const kind[] = { "empty", "own", "proto", "own_w", "add_w", "proto2", "global", "getter", "absent", "str", "obj", "num", "setter", "getter of its own", "setter of its own" };
             const JJSite *s = &job->in.fns[i].sites[pc];
             int k;
 
