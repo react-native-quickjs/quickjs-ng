@@ -1205,6 +1205,18 @@ static JSValue jh_new_array(JSContext *ctx, JSValue callee, JSValue v)
 }
 
 /* Map.prototype.get and has, and has of a Set and the weak ones. Anything but such an object is left to the builtin, which complains. */
+/* The record of a key that is no rope. */
+static inline __attribute__((always_inline)) JSMapRecord *jit_map_find(JSContext *ctx, JSMapState *s, JSValue key)
+{
+    if (JS_VALUE_GET_TAG(key) == JS_TAG_OBJECT)
+        return map_find_object(ctx, s, key);
+    if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING)
+        return map_find_string(ctx, s, key);
+    if (likely(JS_VALUE_GET_TAG(key) == JS_TAG_INT))
+        return map_find_int(ctx, s, key);
+    return map_find_record(ctx, s, map_normalize_key_const(ctx, key));
+}
+
 static JSValue jh_map_get(JSContext *ctx, JSValue m, JSValue key, JSValue callee)
 {
     int magic = JS_VALUE_GET_OBJ(callee)->u.cfunc.magic;
@@ -1214,7 +1226,7 @@ static JSValue jh_map_get(JSContext *ctx, JSValue m, JSValue key, JSValue callee
     if (likely(JS_VALUE_GET_TAG(m) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(m)->class_id == JS_CLASS_MAP + magic && JS_VALUE_GET_TAG(key) != JS_TAG_STRING_ROPE)) {
         /* nothing is allocated and nothing called; the map keeps what is returned */
         JSMapState *s = JS_VALUE_GET_OBJ(m)->u.map_state;
-        JSMapRecord *mr = likely(JS_VALUE_GET_TAG(key) == JS_TAG_INT) ? map_find_int(ctx, s, key) : map_find_record(ctx, s, map_normalize_key_const(ctx, key));
+        JSMapRecord *mr = jit_map_find(ctx, s, key);
 
         return mr != NULL ? mr->value : JS_UNDEFINED;
     }
@@ -1237,7 +1249,7 @@ static JSValue jh_map_has(JSContext *ctx, JSValue m, JSValue key, JSValue callee
     if (likely(JS_VALUE_GET_TAG(m) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(m)->class_id == JS_CLASS_MAP + magic && JS_VALUE_GET_TAG(key) != JS_TAG_STRING_ROPE)) {
         /* nothing is allocated and nothing called; the map keeps what is returned */
         JSMapState *s = JS_VALUE_GET_OBJ(m)->u.map_state;
-        JSMapRecord *mr = likely(JS_VALUE_GET_TAG(key) == JS_TAG_INT) ? map_find_int(ctx, s, key) : map_find_record(ctx, s, map_normalize_key_const(ctx, key));
+        JSMapRecord *mr = jit_map_find(ctx, s, key);
 
         return js_bool(mr != NULL);
     }

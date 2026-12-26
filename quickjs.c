@@ -124037,6 +124037,12 @@ static inline uint64_t map_hash_mix64(uint64_t x)
     return x;
 }
 
+/* The hash of an object or symbol, which is its address: the upper half of the product depends on all bits that tell addresses apart. */
+static inline uint32_t map_hash_ptr(const void *p)
+{
+    return (uint32_t)(((uint64_t)(uintptr_t)p * UINT64_C(0x9e3779b97f4a7c15)) >> 32);
+}
+
 /* The hash of an int32 key, and of a double with the value of one. The product by an odd number
    spreads neighbours over the low bits, the shift brings down the bits of keys with a common power of two. */
 static inline uint32_t map_hash_int(int32_t v)
@@ -124084,7 +124090,7 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
         break;
     case JS_TAG_OBJECT:
     case JS_TAG_SYMBOL:
-        h = (uint32_t)map_hash_mix64((uint64_t)(uintptr_t)JS_VALUE_GET_PTR(key));
+        h = map_hash_ptr(JS_VALUE_GET_PTR(key));
         break;
     case JS_TAG_INT:
         h = map_hash_int(JS_VALUE_GET_INT(key));
@@ -124145,35 +124151,52 @@ static inline __attribute__((always_inline)) JSMapRecord *map_find_int(JSContext
     return NULL;
 }
 
+/* map_find_record of an object: the same one and nothing else. */
+static inline __attribute__((always_inline)) JSMapRecord *map_find_object(JSContext *ctx, JSMapState *s, JSValueConst key)
+{
+    uint32_t h = map_hash_ptr(JS_VALUE_GET_PTR(key)) ^ ctx->hash_seed ^ hash32(JS_TAG_OBJECT);     /* map_hash_key of an object */
+
+    MAP_EACH(s, h, mr, {
+#if QJS_NAN_BOXING64
+        if (likely(mr->key == key))
+            return mr;
+#else
+        if (likely(JS_VALUE_GET_TAG(mr->key) == JS_TAG_OBJECT && JS_VALUE_GET_PTR(mr->key) == JS_VALUE_GET_PTR(key)))
+            return mr;
+#endif
+    });
+    return NULL;
+}
+
+/* map_find_record of a string that is no rope: often it is the very one that is the key. */
+static __attribute__((noinline)) JSMapRecord *map_find_string(JSContext *ctx, JSMapState *s, JSValueConst key)
+{
+    JSString *p = JS_VALUE_GET_STRING(key);
+    uint32_t h = map_hash_string(p) ^ ctx->hash_seed ^ hash32(JS_TAG_STRING);       /* map_hash_key of a string */
+
+    MAP_EACH(s, h, mr, {
+        if (likely(JS_VALUE_GET_TAG(mr->key) == JS_TAG_STRING)) {
+            JSString *q = JS_VALUE_GET_STRING(mr->key);
+
+            if (q == p || js_string_eq(q, p))
+                return mr;
+        } else if (js_same_value_zero(ctx, mr->key, key)) {
+            return mr;
+        }
+    });
+    return NULL;
+}
+
 static JSMapRecord *map_find_record(JSContext *ctx, JSMapState *s,
                                     JSValueConst key)
 {
-    uint32_t h;
-
     if (JS_VALUE_GET_TAG(key) == JS_TAG_INT)
         return map_find_int(ctx, s, key);
-    h = map_hash_key(ctx, key);
-    if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING) {
-        JSString *p = JS_VALUE_GET_STRING(key);
-        MAP_EACH(s, h, mr, {
-            if (JS_VALUE_GET_TAG(mr->key) == JS_TAG_STRING) {
-                if (js_string_eq(JS_VALUE_GET_STRING(mr->key), p))
-                    return mr;
-            } else if (js_same_value_zero(ctx, mr->key, key)) {
-                return mr;
-            }
-        });
-        return NULL;
-    }
-    if (JS_VALUE_GET_TAG(key) == JS_TAG_OBJECT) {
-        /* the same object and nothing else */
-        MAP_EACH(s, h, mr, {
-            if (JS_VALUE_GET_TAG(mr->key) == JS_TAG_OBJECT && JS_VALUE_GET_PTR(mr->key) == JS_VALUE_GET_PTR(key))
-                return mr;
-        });
-        return NULL;
-    }
-    return map_find_same(ctx, s, key, h);
+    if (JS_VALUE_GET_TAG(key) == JS_TAG_OBJECT)
+        return map_find_object(ctx, s, key);
+    if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING)
+        return map_find_string(ctx, s, key);
+    return map_find_same(ctx, s, key, map_hash_key(ctx, key));
 }
 
 /* open addressing with linear probing; a removal shifts the following entries back, so there are no tombstones */
