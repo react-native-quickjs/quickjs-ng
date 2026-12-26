@@ -33263,6 +33263,19 @@ static inline int js_call_c_function_fast(
     return 1;
 }
 
+#if !QJS_REGVM
+/* OP_call of anything but a bytecode function. It is kept out of JS_CallInternal, where it would cost the calls of bytecode functions time. */
+static no_inline JSValue js_call_other(JSContext *ctx, JSValueConst func_obj,
+                                       int argc, JSValueConst *argv)
+{
+    JSValue ret;
+
+    if (!js_call_c_function_fast(ctx, func_obj, JS_UNDEFINED, argc, argv, 0, &ret))
+        ret = JS_CallInternal(ctx, func_obj, JS_UNDEFINED, JS_UNDEFINED, argc, argv, 0);
+    return ret;
+}
+#endif
+
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
 static __attribute__((noinline)) bool
 js_ta_store_inline(JSObject *p, uint32_t idx, JSValue val)
@@ -53646,11 +53659,14 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             has_call_argc:
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
-                if (!js_call_c_function_fast(ctx, call_argv[-1], JS_UNDEFINED, call_argc,
-                                             vc(call_argv), 0, &ret_val))
-                ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
-                                          JS_UNDEFINED, call_argc,
-                                          vc(call_argv), 0);
+                if (likely(JS_VALUE_GET_TAG(call_argv[-1]) == JS_TAG_OBJECT &&
+                           JS_VALUE_GET_OBJ(call_argv[-1])->class_id == JS_CLASS_BYTECODE_FUNCTION))
+                    ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
+                                              JS_UNDEFINED, call_argc,
+                                              vc(call_argv), 0);
+                else
+                    ret_val = js_call_other(ctx, call_argv[-1], call_argc,
+                                            vc(call_argv));
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
                 if (opcode == OP_tail_call)
