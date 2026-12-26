@@ -26,6 +26,8 @@ typedef struct RA {
     int keep;                               /* the uses being noted belong to a handler: they must be in memory */
     uint32_t back[2];                       /* operands of the node whose uses are being noted that its way out puts back, or JN_NONE */
     int named;                              /* they are only looked at when the code is left: a slot is as good as a register */
+    uint32_t *bweight;                      /* per block: what a use there counts */
+    uint32_t *seen;                         /* per snapshot: the last block its uses were noted for, twice, and one more when that was for all of them */
 } RA;
 
 /* The value is needed until `p` (even: by the node there; odd: after it), in block `b`. */
@@ -33,7 +35,7 @@ static void use(RA *ra, uint32_t n, uint32_t p, uint32_t b)
 {
     JGraph *g = ra->g;
     JLoc *l = &ra->al->loc[n];
-    uint32_t k, w = 1, d;
+    uint32_t k;
 
     if (n == JN_NONE || jj_is_const(jj_at(g, n)) || jj_at(g, n)->op == J_VOBJ)
         return;
@@ -48,19 +50,24 @@ static void use(RA *ra, uint32_t n, uint32_t p, uint32_t b)
     if (jj_at(g, n)->op == J_PHI && k != 0 && p > ra->lastin[n] && p <= ra->loop_last[k - 1])
         ra->lastin[n] = p;
     l->in_slot |= (uint8_t)(ra->keep != 0);
-    for (d = g->b.v[b].depth; d > 0 && w < 100000; d--)
-        w *= 8;
-    ra->weight[n] += g->b.v[b].cold || ra->named ? 0 : w;
+    if (!ra->named)
+        ra->weight[n] += ra->bweight[b];
 }
 
+/* The uses in a snapshot. A block's are noted from its end on, so that one it has met says nothing new in front of there. */
 static void use_snap(RA *ra, uint32_t s, uint32_t p, uint32_t b, int full)
 {
     JGraph *g = ra->g;
-    uint32_t i, k;
+    uint32_t i, k, at = 2 * (b + 1);
 
     for (; s != JN_NONE; s = g->snaps.v[s].parent) {
         JSnap *q = &g->snaps.v[s];
 
+        if (!ra->keep) {
+            if (ra->seen[s] >= at + (uint32_t)full && ra->seen[s] <= at + 1)
+                return;
+            ra->seen[s] = at + (uint32_t)full;
+        }
         use(ra, q->callee, p, b);
         if (!full)
             continue;
@@ -188,8 +195,10 @@ static int allocate(JGraph *g, JAlloc *al)
     ra.with = jj_alloc(g->a, (nn + 1) * sizeof(uint32_t));
     ra.loop_first = jj_alloc(g->a, (g->loops.n + 1) * sizeof(uint32_t));
     ra.loop_last = jj_alloc(g->a, (g->loops.n + 1) * sizeof(uint32_t));
-    act = jj_alloc(g->a, (nn + 1) * sizeof(uint32_t));
-    freeslot = jj_alloc(g->a, (nn + 1) * sizeof(uint32_t));
+    act = jj_alloc_raw(g->a, (nn + 1) * sizeof(uint32_t));
+    freeslot = jj_alloc_raw(g->a, (nn + 1) * sizeof(uint32_t));
+    ra.bweight = jj_alloc(g->a, (g->b.n + 1) * sizeof(uint32_t));
+    ra.seen = jj_alloc(g->a, (g->snaps.n + 1) * sizeof(uint32_t));
     if (g->a->oom)
         return 0;
     /* positions; every node has an even one, and the odd one behind it is "after it" */
@@ -197,6 +206,9 @@ static int allocate(JGraph *g, JAlloc *al)
         uint32_t b = g->order.v[i], bp = p;
 
         al->block_pos[b] = p;
+        if (!g->b.v[b].cold)
+            for (ra.bweight[b] = 1, j = g->b.v[b].depth; j > 0 && ra.bweight[b] < 100000; j--)
+                ra.bweight[b] *= 8;
         for (c = g->b.v[b].first; c != JN_NONE; c = jj_at(g, c)->next, p += 2) {
             JLoc *l = &al->loc[c];
 
@@ -233,7 +245,7 @@ static int allocate(JGraph *g, JAlloc *al)
     }
     /* uses */
     for (i = 0; i < g->order.n; i++) {
-        uint32_t b = g->order.v[i];
+        uint32_t b = g->order.v[i], ns = 0;
 
         for (c = g->b.v[b].first; c != JN_NONE; c = jj_at(g, c)->next) {
             JNode *n = jj_at(g, c);
@@ -269,17 +281,8 @@ static int allocate(JGraph *g, JAlloc *al)
             }
             if (n->op == J_LSEL)
                 ra.hint[c] = n->in[2];
-            if (n->snap != JN_NONE) {
-                ra.keep = g->reason[c] == JX_CATCH;
-                ra.named = 1;
-                if (jj_undoable(g, n) && !ra.keep) {
-                    ra.back[0] = n->in[0];
-                    ra.back[1] = n->in[1];
-                }
-                use_snap(&ra, n->snap, p + 1, b, ((f & OF_CHECK) && !(n->flags & NF_KNOWN)) || ra.keep);
-                ra.keep = ra.named = 0;
-                ra.back[0] = ra.back[1] = JN_NONE;
-            }
+            if (n->snap != JN_NONE)
+                act[ns++] = c;
             if (f & OF_COLD)
                 al->any_cold = 1;
             if (jj_windowed(n) || n->op == J_CALL_JIT || n->op == J_CALL_N) {
@@ -289,6 +292,18 @@ static int allocate(JGraph *g, JAlloc *al)
                     out = w;
             }
         }
+        for (ra.named = 1; ns-- > 0;) {
+            JNode *n = jj_at(g, act[ns]);
+
+            ra.keep = g->reason[act[ns]] == JX_CATCH;
+            if (jj_undoable(g, n) && !ra.keep) {
+                ra.back[0] = n->in[0];
+                ra.back[1] = n->in[1];
+            }
+            use_snap(&ra, n->snap, al->pos[act[ns]] + 1, b, ((jj_ops[n->op].flags & OF_CHECK) && !(n->flags & NF_KNOWN)) || ra.keep);
+            ra.back[0] = ra.back[1] = JN_NONE;
+        }
+        ra.keep = ra.named = 0;
     }
     /* a value lives as long as the registers loaded from it */
     for (i = g->order.n; i-- > 0;)

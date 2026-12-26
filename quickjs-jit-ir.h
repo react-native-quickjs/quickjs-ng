@@ -291,7 +291,6 @@ typedef struct JJFn {
     JJClos *clos;                   /* the functions it makes */
     uint32_t nclos;
     uint32_t ncells;                /* variables it captures */
-    uint8_t *cellset;               /* per captured variable: this function assigns to it; or NULL */
     struct JJScan *scan;            /* made by the builder */
     uint32_t nenv;                  /* values the builder follows: registers, variables, arguments, open iterators */
     uint8_t used;
