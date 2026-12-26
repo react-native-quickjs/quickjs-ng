@@ -302,6 +302,15 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "WASI")
     list(APPEND qjs_libs ${CMAKE_THREAD_LIBS_INIT})
 endif()
 
+# What a unit of code compiled ahead of time defines. The register VM names it weakly, with or without the JIT, and it is not there without a unit:
+# on Apple's systems the linker has to be told of each such name. A name that nothing refers to changes nothing.
+if(APPLE)
+    foreach(symbol aot_abi aot_bundle_tag aot_count aot_layout aot_layout_ctor aot_layout_fn_created aot_layouts_build aot_layouts_build_for
+            aot_release aot_table aot_unit_head aot_unit_script jit_unit wasm_unit)
+        target_link_options(qjs PUBLIC "LINKER:-U,_qjs_${symbol}")
+    endforeach()
+endif()
+
 add_library(qjs ${qjs_sources})
 target_compile_definitions(qjs PRIVATE ${qjs_defines})
 target_include_directories(qjs PUBLIC
