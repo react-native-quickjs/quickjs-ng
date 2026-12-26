@@ -121,6 +121,9 @@ export const tryDelegate = (t, code, l) => [0x06, bt(t), code, 0x18, u32(l)];
 export const rethrow = l => [0x09, u32(l)];
 export const selectT = t => [0x1c, 1, t];
 export const memSize = [0x3f, 0], memGrow = [0x40, 0];
+// the same for memory `m`: an access is the instruction, how it is aligned and the offset
+export const inMem = (m, op, align = 0, off = 0) => [op, 0x40 | align, u32(m), u32(off)], sizeOf = m => [0x3f, u32(m)], growOf = m => [0x40, u32(m)];
+export const initOf = (m, seg) => [0xfc, 8, u32(seg), u32(m)], copyOf = (to, from) => [0xfc, 10, u32(to), u32(from)], fillOf = m => [0xfc, 11, u32(m)];
 export const memInit = seg => [0xfc, 8, u32(seg), 0], dataDrop = seg => [0xfc, 9, u32(seg)];
 export const memCopy = [0xfc, 10, 0, 0], memFill = [0xfc, 11, 0];
 export const tabInit = (seg, t = 0) => [0xfc, 12, u32(seg), u32(t)], elemDrop = seg => [0xfc, 13, u32(seg)];
@@ -242,9 +245,9 @@ export class Mod {
     this.elems.push(at === undefined ? [5, type, v] : [6, u32(table), at, 0x0b, type, v]);
     return this.elems.length - 1;
   }
-  data(at, bytes) {
+  data(at, bytes, mem = 0) {
     const b = typeof bytes === 'string' ? text(bytes) : [...bytes];
-    this.datas.push(at === undefined ? [1, vec(b)] : [0, at, 0x0b, vec(b)]);
+    this.datas.push(at === undefined ? [1, vec(b)] : [mem ? [2, u32(mem)] : 0, at, 0x0b, vec(b)]);
     return this.datas.length - 1;
   }
   custom(name, bytes) { this.customs.push([str(name), bytes]); return this; }

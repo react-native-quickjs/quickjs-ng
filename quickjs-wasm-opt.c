@@ -656,7 +656,7 @@ static void ease_check(const JWComp *comp, Ranges *r, JNode *n)
         n->aux += y->aux;
         n->in[0] = x->in[0];
     }
-    if (jj_at(r->g, n->in[0])->rep == R_I32 && most_of(r, n->in[0], 0) + n->aux <= (uint64_t)comp->m->mem.min * JW_PAGE) {
+    if (jj_at(r->g, n->in[0])->rep == R_I32 && most_of(r, n->in[0], 0) + n->aux <= (uint64_t)comp->m->mems[0].min * JW_PAGE) {
         n->op = J_NOP;
         n->in[0] = JN_NONE;
         return;

@@ -102,7 +102,7 @@ fine([], [I32], [], [block(I32, O.unreachable, br(0))]);
 // around the functions
 {
   const bad = (f, text) => { const m = new Mod(); f(m); invalid(m, text); };
-  bad(m => { m.memory(1); m.memory(1); }, 'multiple memories');
+  bad(m => { for (let i = 0; i <= 100; i++) m.memory(1); }, 'memories');
   bad(m => m.memory(65537), 'at most 65536 pages');
   bad(m => m.memory(2, 1), 'must not be greater than maximum');
   bad(m => m.table(FUNCREF, 2, 1), 'must not be greater than maximum');
