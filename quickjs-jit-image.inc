@@ -507,6 +507,7 @@ static void im_plain_layout(JJLayout *o, const JJLayout *l)
     o->ctx = o->step_out = o->p_stack_limit = o->p_zct_len = o->p_zct_nobj = o->p_zct_limit = o->p_global_obj = o->no_text = NULL;
     o->y_cls = o->y_cls != NULL ? (const void *)1 : NULL;
     o->y_site = o->y_epoch = NULL;
+    o->objsite = NULL;
 }
 
 /* The numbers the compiler needs, and what holds in this context. */

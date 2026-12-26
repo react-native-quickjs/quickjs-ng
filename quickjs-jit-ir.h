@@ -383,7 +383,9 @@ typedef struct JJLayout {
     const void *y_cls;                          /* NULL: none */
     const void *y_site, *y_epoch;
     uint32_t y_region;                          /* what bits 30 and up of an address in the nursery are */
-    uint32_t y_cls_size, y_site_size, off_y_bump, off_y_end, off_y_pre, off_y_made;
+    uint32_t y_cls_size, y_site_size, off_y_bump, off_y_end, off_y_pre, off_y_made, off_y_pad;
+    const uint16_t *objsite;                    /* the records of the places that make an empty object, by the number of the place */
+    uint32_t nobjsite;
     uint32_t y_stride[JJ_NURSERY_CLASSES];      /* 0: the class was not used yet */
     uint64_t y_head[JJ_NURSERY_CLASSES];
     uint64_t y_arr_word;                        /* the same word of an array of up to 8 elements that is not longer than its room */

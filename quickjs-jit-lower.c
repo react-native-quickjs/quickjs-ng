@@ -783,14 +783,16 @@ static uint32_t plain_cap(uint32_t cap) { return cap <= 8 ? cap : cap <= 12 ? 12
 /*
  * A plain object with its fields, from the nursery: the next cell is taken when there is one and the objects made here usually die young.
  * What is written is what js_new_plain_object_ex writes. Everything else goes to the helper behind it. 0: there is no short way.
+ * With `empty` the call is that of jh_new_object: no fields, and the place has a nursery record of its own instead of the shape's, which also says how
+ * much room the objects made here needed so far. One that comes to need more than this code gives goes to the helper from then on.
  */
-static int emit_new(L *l, uint32_t n, uint32_t slow)
+static int emit_new(L *l, uint32_t n, uint32_t slow, int empty)
 {
     JNode *x = jj_at(l->g, n);
     const JJLayout *lay = l->lay;
     const JJInput *input = l->g->in;
     JAsm *A = &l->A;
-    uint32_t *in = jj_inputs(l->g, x), cnt = x->in[1], k, cap, cls, used = 0;
+    uint32_t *in = jj_inputs(l->g, x), cnt = x->in[1], k, cap, cls, used = 0, no;
     uint64_t sh = l->g->consts.v[jj_at(l->g, in[0])->aux];
     const JJShape *s = NULL;
     int t[2], i = 0, r, val = JR_S1;
@@ -799,11 +801,27 @@ static int emit_new(L *l, uint32_t n, uint32_t slow)
 
     if (lay->y_cls == NULL)
         return 0;
-    for (k = 0; k < input->nshapes && s == NULL; k++)
-        if ((uint64_t)(uintptr_t)input->shapes[k].sh == sh)
-            s = &input->shapes[k];
-    cap = (uint32_t)l->g->consts.v[jj_at(l->g, in[1])->aux];
-    if (s == NULL || s->ysite == 0)
+    if (empty) {
+        if (input->link || l->some || lay->objsite == NULL || input->object_shape < 0)
+            return 0;
+        no = lay->objsite[sh % lay->nobjsite];      /* the argument is the number of the place */
+        if (no == 0)
+            return 0;
+        s = &input->shapes[input->object_shape];
+        sh = (uint64_t)(uintptr_t)s->sh;
+        cap = *(const uint16_t *)((const char *)lay->y_site + (size_t)no * lay->y_site_size + lay->off_y_pad);
+        cap = cap > s->psize ? cap : s->psize;
+        cnt = 2;
+        if (s->nprops != 0)
+            return 0;
+    } else {
+        for (k = 0; k < input->nshapes && s == NULL; k++)
+            if ((uint64_t)(uintptr_t)input->shapes[k].sh == sh)
+                s = &input->shapes[k];
+        cap = (uint32_t)l->g->consts.v[jj_at(l->g, in[1])->aux];
+        no = s != NULL ? s->ysite : 0;
+    }
+    if (s == NULL || no == 0)
         return 0;
     /* the learned cap is not used above what js_plain_block_cached and its like have a class for */
     if (cap == 0 || cap > JJ_PLAIN_ROOM_MAX || cap < s->psize || cnt - 2 > s->nprops)
@@ -812,7 +830,7 @@ static int emit_new(L *l, uint32_t n, uint32_t slow)
     cap = plain_cap(cap);
     if (lay->y_stride[cls] == 0)
         return 0;
-    sitep = (const char *)lay->y_site + (size_t)s->ysite * lay->y_site_size;
+    sitep = (const char *)lay->y_site + (size_t)no * lay->y_site_size;
     site = sitep - ((const char *)lay->y_cls + cls * lay->y_cls_size);
     ep = (const char *)lay->y_epoch - ((const char *)lay->y_cls + cls * lay->y_cls_size);
     if (site != (int32_t)site || ep != (int32_t)ep || site > 0x7fffff00 || site < -0x7fffff00)
@@ -837,6 +855,11 @@ static int emit_new(L *l, uint32_t n, uint32_t slow)
         ja_testi(A, JSZ_8, t[0], (int32_t)site + (int32_t)lay->off_y_pre, 0xff);
     }
     ja_jcc(A, JCC_NE, slow);
+    if (empty) {
+        ja_ld(A, JSZ_16, JR_S0, t[0], (int32_t)site + (int32_t)lay->off_y_pad);
+        ja_cmpi(A, 0, JR_S0, (int32_t)cap);
+        ja_jcc(A, JCC_A, slow);
+    }
     ja_ld(A, JSZ_64, t[1], t[0], (int32_t)lay->off_y_bump);
     ja_opi(A, JA_ADD, 1, JR_S1, t[1], (int32_t)lay->y_stride[cls]);
     ja_ld(A, JSZ_64, JR_S0, t[0], (int32_t)lay->off_y_end);
@@ -854,7 +877,7 @@ static int emit_new(L *l, uint32_t n, uint32_t slow)
     if (input->link)
         ja_ldlink(A, val, link_slot(l, (uint64_t)(uintptr_t)sitep, JLK_SITE));
     else
-        ja_movi(A, val, s->ysite);
+        ja_movi(A, val, no);
     ja_st(A, JSZ_32, val, t[1], 8);
     ja_ld(A, JSZ_64, t[0], t[0], (int32_t)ep);
     ja_movi(A, val, lay->y_word + ((uint64_t)cap << lay->y_room_shift));
@@ -1231,8 +1254,8 @@ static int emit_alloc(L *l, uint32_t n)
         if (!emit_adds(l, n, slow))
             return 0;
         break;
-    case JH_NEW_FILLED:
-        if (!emit_new(l, n, slow))
+    case JH_NEW_FILLED: case JH_NEW_OBJECT:
+        if (!emit_new(l, n, slow, jj_at(l->g, n)->aux == JH_NEW_OBJECT))
             return 0;
         break;
     case JH_ARRAY_FROM:

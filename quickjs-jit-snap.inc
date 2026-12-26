@@ -692,6 +692,9 @@ static void take_nursery(JSContext *ctx, JJLayout *l)
     l->off_y_end = offsetof(YCls, end);
     l->off_y_pre = offsetof(YSite, pre);
     l->off_y_made = offsetof(YSite, made);
+    l->off_y_pad = offsetof(YSite, pad);
+    l->objsite = ctx->rt->jit->objsite;
+    l->nobjsite = countof(ctx->rt->jit->objsite);
     static_assert(Y_CLS_CELL == JJ_CLS_CELL, "the cells of captured variables");
     static_assert(Y_NCLS == JJ_NURSERY_CLASSES, "the compiler knows every size class of the nursery");
     for (i = 0; i < Y_NCLS; i++) {
