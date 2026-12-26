@@ -34627,6 +34627,11 @@ static inline __attribute__((always_inline)) int regvm_num_fast_imm(int sub, con
 #endif
     return regvm_num_fast(sub, *pa, js_int32(imm), out);
 }
+/* regvm_num_fast for an operator read from the instruction: nothing folds, so the instructions of that kind share it. */
+static no_inline int regvm_num_any(int sub, JSValue a, JSValue b, JSValue *out)
+{
+    return regvm_num_fast(sub, a, b, out);
+}
 
 /*
  * Inline numeric unary (neg, plus, inc, dec, not) for an int or a double, as
@@ -38436,7 +38441,7 @@ extern uint8_t *REGVM_CC J_TARGET(REGVM_ARGS) __attribute__((visibility("hidden"
 #define T_FAST_SHAPE(SUB_, SZ_, SLOW_) do { \
         int _d = T_REG(1); \
         JSValue _out; \
-        if (likely(regvm_num_fast_at(SUB_, &FR(T_REG(4)), &FR(T_REG(6)), &_out))) { \
+        if (likely(regvm_num_any(SUB_, FR(T_REG(4)), FR(T_REG(6)), &_out))) { \
             T_SET_NEXT_B(_d, _out, SZ_); \
         } \
         __attribute__((musttail)) return SLOW_(REGVM_PASS); \
@@ -41512,7 +41517,7 @@ static uint8_t *REGVM_CC regvm_t_binary_loc_reg(REGVM_ARGS)
     int rc = T_REG(6);
     JSValue out;
 
-    if (likely(regvm_num_fast(sub, f->var_buf[ls], FR(rc), &out))) {
+    if (likely(regvm_num_any(sub, f->var_buf[ls], FR(rc), &out))) {
         T_SET_NEXT_B(d, out, T_SZ_RBUR);
     }
     __attribute__((musttail)) return regvm_t_binary_loc_reg_slow(REGVM_PASS);
@@ -41528,7 +41533,7 @@ static uint8_t *REGVM_CC regvm_t_binary_reg_loc(REGVM_ARGS)
     int rs = T_REG(6);
     JSValue out;
 
-    if (likely(regvm_num_fast(sub, FR(rc), f->var_buf[rs], &out))) {
+    if (likely(regvm_num_any(sub, FR(rc), f->var_buf[rs], &out))) {
         T_SET_NEXT_B(d, out, T_SZ_RBRU);
     }
     __attribute__((musttail)) return regvm_t_binary_reg_loc_slow(REGVM_PASS);
@@ -41544,7 +41549,7 @@ static uint8_t *REGVM_CC regvm_t_binary_loc_loc(REGVM_ARGS)
     int rs = T_REG(6);
     JSValue out;
 
-    if (likely(regvm_num_fast(sub, f->var_buf[ls], f->var_buf[rs], &out))) {
+    if (likely(regvm_num_any(sub, f->var_buf[ls], f->var_buf[rs], &out))) {
         T_SET_NEXT_B(d, out, T_SZ_RBUU);
     }
     __attribute__((musttail)) return regvm_t_binary_loc_loc_slow(REGVM_PASS);
@@ -43287,7 +43292,7 @@ static uint8_t *REGVM_CC regvm_t_binary_cpool(REGVM_ARGS)
     /* the engine call can coerce with valueOf/toString */
     REGVM_CAPTURE_IP();
     if (kind == REG_CONST_CPOOL) {
-        if (!regvm_num_fast(sub, FR(a), f->b->cpool[idx], &out)) {
+        if (!regvm_num_any(sub, FR(a), f->b->cpool[idx], &out)) {
             if (sub == REG_BIN_ADD) {
                 int ar = regvm_accum_append(ctx, f, f->b, fr, f->arg_buf, f->argc,
                                             (int)(d / (int)sizeof(JSValue)),
@@ -43317,7 +43322,7 @@ static uint8_t *REGVM_CC regvm_t_binary_cpool(REGVM_ARGS)
             }
         }
         REGVM_CAPTURE_IP();
-        if (!regvm_num_fast(sub, FR(a), cst, &out) &&
+        if (!regvm_num_any(sub, FR(a), cst, &out) &&
             regvm_binary_in(ctx, f, sub, FR(a), cst, &out)) {
             JS_FreeValue(ctx, cst);
             T_FAIL();
