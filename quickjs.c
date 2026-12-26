@@ -298,11 +298,7 @@ static void js_closcyc_resolve(JSRuntime *rt);
 #endif
 
 #ifndef JS_ENABLE_DEBUGGER
-#if QJS_AOT
-#define JS_ENABLE_DEBUGGER 0 /* the two cannot be combined */
-#else
 #define JS_ENABLE_DEBUGGER 1
-#endif
 #endif
 
 #ifndef __GNUC__
@@ -1261,6 +1257,12 @@ struct JSRuntime {
 #if QJS_REGVM
     struct JSBaselineCall *baseline_call; /* the innermost call of js_call_baseline */
 #endif
+#if JS_ENABLE_DEBUGGER
+    /* The value a debugger was told of last, counted, and whether the pending exception was looked at already: it passes several places that throw
+       on its way out. */
+    JSValue debug_thrown;
+    bool debug_seen, debug_asking;
+#endif
 #if QJS_EMBED
     JSEmbedRT embed;
 #endif
@@ -1361,24 +1363,50 @@ static struct JSFunctionBytecode *regvm_sf_program(JSStackFrame *sf, struct JSFu
 #else
 #define regvm_sf_program(sf, b) (b)
 #endif
-static bool regvm_debug_frame_at_level(JSRuntime *rt, int level,
-                                       JSStackFrame *scratch,
-                                       JSRegDebugFrame *out);
-static int regvm_debug_eval_light(JSContext *ctx, struct JSRegRun *lf,
-                                  JSStackFrame *target, JSStackFrame *saved,
-                                  JSValue **peval_vars);
+
+/* What the debugger sees as one frame: one of the interpreter's, or a function that runs in compiled code (`cb`). An interpreter's frame that compiled
+   code runs on has `co` set too: what is in it can be old. */
+typedef struct JSDebugFrame {
+    JSRegDebugFrame at;             /* the interpreter's frame, if it is one */
+    struct JSFunctionBytecode *cb;
+    const void *co;                 /* the compiled code, its frame, and its records of the position and of the values (none: ~0) */
+    void **fp;
+    uint32_t pos, vals;
+    JSValue *copies;                /* made by js_debug_open_frame: arguments and variables, counted */
+    int ncopies;
+} JSDebugFrame;
+typedef struct JSDebugWalk {
+    JSRegDebugIter it;
+#if QJS_JIT
+    struct JSJitAct *act, *inner;   /* the entry into compiled code to look at next, and the one made after it */
+    void **fp;
+    uint32_t pos, vals;
+    bool in_act, in_frame, after_js;
+    JSDebugFrame under;             /* of the interpreter's frame that comes next */
+#endif
+} JSDebugWalk;
+#if JS_ENABLE_DEBUGGER
+static void js_debug_walk_init(JSRuntime *rt, JSDebugWalk *w);
+static bool js_debug_walk_next(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out);
+static bool js_debug_find_frame(JSRuntime *rt, int level, JSDebugFrame *out);
+static struct JSFunctionBytecode *js_debug_frame_fn(const JSDebugFrame *f);
+static JSStackFrame *js_debug_open_frame(JSContext *ctx, int level, JSStackFrame *scratch, JSDebugFrame *out);
+static void js_debug_close_frame(JSContext *ctx, JSDebugFrame *f);
+static int js_debug_frame_line(JSContext *ctx, const JSDebugFrame *f, int *pcol);
+static void close_var_ref(JSRuntime *rt, struct JSVarRef *var_ref);
+#endif
 
 #if !QJS_REGVM
 /* The stack-only build has no light frames: the logical stack is the real
    chain. */
-static void regvm_debug_iter_init(JSRuntime *rt, JSRegDebugIter *it)
+static inline void regvm_debug_iter_init(JSRuntime *rt, JSRegDebugIter *it)
 {
     it->light = NULL;
     it->sf = rt->current_stack_frame;
     it->callee_ret = NULL;
 }
 
-static bool regvm_debug_iter_next(JSRegDebugIter *it, JSRegDebugFrame *out)
+static inline bool regvm_debug_iter_next(JSRegDebugIter *it, JSRegDebugFrame *out)
 {
     if (it->sf == NULL)
         return false;
@@ -1390,38 +1418,6 @@ static bool regvm_debug_iter_next(JSRegDebugIter *it, JSRegDebugFrame *out)
     return true;
 }
 
-static bool regvm_debug_frame_at_level(JSRuntime *rt, int level,
-                                       JSStackFrame *scratch,
-                                       JSRegDebugFrame *out)
-{
-    JSRegDebugIter it;
-    JSRegDebugFrame fr;
-    int i = 0;
-
-    (void)scratch;
-    regvm_debug_iter_init(rt, &it);
-    while (regvm_debug_iter_next(&it, &fr)) {
-        if (i == level) {
-            regvm_sf_materialize(rt, fr.sf);
-            *out = fr;
-            return true;
-        }
-        i++;
-    }
-    return false;
-}
-
-static int regvm_debug_eval_light(JSContext *ctx, struct JSRegRun *lf,
-                                  JSStackFrame *target, JSStackFrame *saved,
-                                  JSValue **peval_vars)
-{
-    (void)ctx;
-    (void)lf;
-    (void)target;
-    (void)saved;
-    *peval_vars = NULL;
-    return 0;
-}
 #endif
 
 #if QJS_REGVM
@@ -1937,6 +1933,8 @@ struct JSContext {
        Atomic because arming happens off the JS thread; relaxed is correct,
        as a stale read only costs one more statement before the pause. */
     _Atomic bool debug_trace_armed;
+    JSDebugExceptionFunc *debug_exception;
+    void *debug_exception_opaque;
 #endif
 
     /* What RegExp.prototype and RegExp looked like when they were built: the
@@ -2399,6 +2397,7 @@ typedef struct JSFunctionBytecode {
     /* some parameter is captured by a closure or the mapped arguments
        object: its var_ref would write into a borrowed argument window */
     uint8_t args_captured : 1;
+    uint8_t has_stops : 1; /* parsed for a debugger: compiled code would run over its stops, so it has none */
     uint8_t is_builtin : 1; /* a function of the engine that is written in JavaScript: its text is that of a native one */
     /* Slack tracking: when this function is used as new.target, the inline
        capacity to reserve for its instances, learned at constructor return (see
@@ -5747,6 +5746,9 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     ms.malloc_size += rt->mf.js_malloc_usable_size(rt) + MALLOC_OVERHEAD;
     rt->malloc_state = ms;
     rt->current_exception = JS_UNINITIALIZED;
+#if JS_ENABLE_DEBUGGER
+    rt->debug_thrown = JS_UNINITIALIZED;
+#endif
 #if QJS_EMBED
     js_embed_init(rt);
 #endif
@@ -7384,6 +7386,10 @@ void JS_FreeRuntime(JSRuntime *rt)
     js_icstat_dump();
 #endif
     JS_FreeValueRT(rt, rt->current_exception);
+#if JS_ENABLE_DEBUGGER
+    JS_FreeValueRT(rt, rt->debug_thrown);
+    rt->debug_thrown = JS_UNINITIALIZED;
+#endif
 
     while (rt->job_first != NULL) {
         JSJobEntry *e = rt->job_first;
@@ -7976,42 +7982,33 @@ void JS_SetDebugTraceHandler(JSContext *ctx, JSDebugTraceFunc *cb, void *opaque)
     js_atomic_store_relaxed(&ctx->debug_trace_armed, cb != NULL);
 }
 
+void JS_SetDebugExceptionHandler(JSContext *ctx, JSDebugExceptionFunc *cb, void *opaque)
+{
+    JSRuntime *rt = ctx->rt;
+
+    ctx->debug_exception = cb;
+    ctx->debug_exception_opaque = opaque;
+    if (cb == NULL) {
+        JSValue v = rt->debug_thrown;
+
+        rt->debug_thrown = JS_UNINITIALIZED;
+        JS_FreeValueRT(rt, v);
+    }
+}
+
 void JS_SetDebugTraceArmed(JSContext *ctx, bool armed)
 {
     js_atomic_store_relaxed(&ctx->debug_trace_armed, armed);
 }
 
-#if QJS_REGVM
-/* The register pc of a debugger frame: the callee's resume address names this
-   frame's call site; the frame's captured ip is the fallback and the innermost
-   frame's only source. */
-static int regvm_debug_frame_pc(JSRuntime *rt, JSStackFrame *sf,
-                                JSFunctionBytecode *b,
-                                const uint8_t *callee_ret);
-#else
-#define regvm_debug_frame_pc(rt, sf, b, callee_ret) (-1)
-#endif
-
-/* The frame at `level` on the logical stack (0 = innermost). A light frame is
-   reconstructed into `scratch` and `*out` names it; a real frame is
-   materialized in place. NULL when the level is out of range. */
-static JSStackFrame *js_get_stack_frame_at_level(JSContext *ctx, int level,
-                                                 JSStackFrame *scratch,
-                                                 JSRegDebugFrame *out)
-{
-    if (!regvm_debug_frame_at_level(ctx->rt, level, scratch, out))
-        return NULL;
-    return out->sf;
-}
-
 int JS_GetStackDepth(JSContext *ctx)
 {
-    JSRegDebugIter it;
-    JSRegDebugFrame fr;
+    JSDebugWalk w;
+    JSDebugFrame fr;
     int depth = 0;
 
-    regvm_debug_iter_init(ctx->rt, &it);
-    while (regvm_debug_iter_next(&it, &fr))
+    js_debug_walk_init(ctx->rt, &w);
+    while (js_debug_walk_next(ctx->rt, &w, &fr))
         depth++;
     return depth;
 }
@@ -8021,38 +8018,19 @@ static JSValue js_build_mapped_arguments(JSContext *ctx, int argc,
                                          JSValueConst *argv, JSStackFrame *sf,
                                          int arg_count);
 static bool js_class_has_bytecode(JSClassID class_id);
-int JS_GetLocalVariablesAtLevel(JSContext *ctx, int level,
-                                JSDebugLocalVar **pvars, int *pcount)
+static int js_debug_locals(JSContext *ctx, JSStackFrame *sf, const JSDebugFrame *fr, JSDebugLocalVar **pvars, int *pcount)
 {
-    if (pvars)
-        *pvars = NULL;
-    if (pcount)
-        *pcount = 0;
-    if (!pvars) {
-        JS_ThrowTypeError(ctx, "pvars must not be NULL");
-        return -1;
-    }
+    JSFunctionBytecode *b = js_debug_frame_fn(fr);
+    /* a closure that compiled code did not make an object of has no value */
+    JSObject *p = JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(sf->cur_func) : NULL;
 
-    JSStackFrame scratch;
-    JSRegDebugFrame fr;
-    JSStackFrame *sf = js_get_stack_frame_at_level(ctx, level, &scratch, &fr);
-    if (sf == NULL)
+    if (b == NULL)
         return 0;
-
-    JSValue func = sf->cur_func;
-    if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT)
-        return 0;
-
-    JSObject *p = JS_VALUE_GET_OBJ(func);
-    if (!js_class_has_bytecode(p->class_id))
-        return 0;
-
-    JSFunctionBytecode *b = p->u.func.function_bytecode;
     int total_vars = b->arg_count + b->var_count + b->closure_var_count;
     /* A light frame stores only the unpromoted slots in `var_buf`. A slot at or
        above the bound is reported as `undefined`, as for a record frame, and
        never read: it is not initialised. */
-    int var_bound = fr.light ? regvm_light_var_bound(b) : b->var_count;
+    int var_bound = fr->at.light && !fr->copies ? regvm_light_var_bound(b) : b->var_count;
 
     if (total_vars == 0)
         return 0;
@@ -8062,7 +8040,7 @@ int JS_GetLocalVariablesAtLevel(JSContext *ctx, int level,
         return -1;
 
     int idx = 0;
-    for (int i = 0; i < b->var_count; i++) {
+    for (int i = 0; i < b->var_count && !fr->copies; i++) {
         if (i >= var_bound)
             break;
         if (b->vardefs[b->arg_count + i].var_name == JS_ATOM_arguments &&
@@ -8122,7 +8100,7 @@ int JS_GetLocalVariablesAtLevel(JSContext *ctx, int level,
 
     /* Append closure variables captured from enclosing scopes. */
     {
-        JSVarRef **var_refs = p->u.func.var_refs;
+        JSVarRef **var_refs = p ? p->u.func.var_refs : NULL;
         for (int i = 0; i < b->closure_var_count; i++) {
             JSClosureVar *cv = &b->closure_var[i];
             JSAtom name = cv->var_name;
@@ -8170,6 +8148,29 @@ fail:
     return -1;
 }
 
+int JS_GetLocalVariablesAtLevel(JSContext *ctx, int level,
+                                JSDebugLocalVar **pvars, int *pcount)
+{
+    JSStackFrame scratch, *sf;
+    JSDebugFrame fr;
+    int r;
+
+    if (pvars)
+        *pvars = NULL;
+    if (pcount)
+        *pcount = 0;
+    if (!pvars) {
+        JS_ThrowTypeError(ctx, "pvars must not be NULL");
+        return -1;
+    }
+    sf = js_debug_open_frame(ctx, level, &scratch, &fr);
+    if (sf == NULL)
+        return 0;
+    r = js_debug_locals(ctx, sf, &fr, pvars, pcount);
+    js_debug_close_frame(ctx, &fr);
+    return r;
+}
+
 void JS_FreeLocalVariables(JSContext *ctx, JSDebugLocalVar *vars, int count)
 {
     if (!vars)
@@ -8184,36 +8185,36 @@ void JS_FreeLocalVariables(JSContext *ctx, JSDebugLocalVar *vars, int count)
 int JS_SetVariableAtLevel(JSContext *ctx, int level,
                           const char *name, JSValue value)
 {
+    JSStackFrame scratch, *sf;
+    JSDebugFrame fr;
+    JSFunctionBytecode *b;
+    JSObject *p;
+
     if (!name) {
         JS_FreeValue(ctx, value);
         return -3;
     }
-
-    JSStackFrame scratch;
-    JSRegDebugFrame fr;
-    JSStackFrame *sf = js_get_stack_frame_at_level(ctx, level, &scratch, &fr);
+    sf = js_debug_open_frame(ctx, level, &scratch, &fr);
     if (sf == NULL) {
         JS_FreeValue(ctx, value);
         return -1;
     }
-
-    JSValue func = sf->cur_func;
-    if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT) {
+    b = js_debug_frame_fn(&fr);
+    if (b == NULL || JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT) {
+        js_debug_close_frame(ctx, &fr);
         JS_FreeValue(ctx, value);
         return -1;
     }
-    JSObject *p = JS_VALUE_GET_OBJ(func);
-    if (!js_class_has_bytecode(p->class_id)) {
-        JS_FreeValue(ctx, value);
-        return -1;
-    }
-    JSFunctionBytecode *b = p->u.func.function_bytecode;
+    p = JS_VALUE_GET_OBJ(sf->cur_func);
     /* A promoted slot has no storage in a light frame, so it is not
-       addressable; do not search past the bound. */
-    int var_bound = fr.light ? regvm_light_var_bound(b) : b->var_count;
+       addressable; do not search past the bound. What compiled code runs on
+       cannot be written: only what the function captured can. */
+    int arg_bound = fr.copies ? 0 : b->arg_count;
+    int var_bound = fr.copies ? 0 : fr.at.light ? regvm_light_var_bound(b) : b->var_count;
 
     JSAtom target_atom = JS_NewAtom(ctx, name);
     if (target_atom == JS_ATOM_NULL) {
+        js_debug_close_frame(ctx, &fr);
         JS_FreeValue(ctx, value);
         return -3;
     }
@@ -8221,7 +8222,7 @@ int JS_SetVariableAtLevel(JSContext *ctx, int level,
     int rc = -1;
 
     /* Search arguments. */
-    for (int i = 0; i < b->arg_count; i++) {
+    for (int i = 0; i < arg_bound; i++) {
         if (b->vardefs[i].var_name == target_atom) {
             JSValue old = sf->arg_buf[i];
             sf->arg_buf[i] = js_dup(value);
@@ -8267,6 +8268,7 @@ int JS_SetVariableAtLevel(JSContext *ctx, int level,
     }
 
 done:
+    js_debug_close_frame(ctx, &fr);
     JS_FreeAtom(ctx, target_atom);
     JS_FreeValue(ctx, value);
     return rc;
@@ -8279,26 +8281,21 @@ JSValue JS_EvalInStackFrame(JSContext *ctx, int level,
     if (!input)
         return JS_ThrowTypeError(ctx, "input must not be NULL");
 
-    /* Reuse the normal direct-eval pipeline: temporarily swap the runtime's
-       current stack frame to the target frame so that JS_EVAL_TYPE_DIRECT
-       picks up its bytecode, var_refs and closure chain via the same path
-       used by the `eval(...)` operator at runtime. */
-    JSStackFrame scratch;
-    JSRegDebugFrame fr;
-    JSStackFrame *target = js_get_stack_frame_at_level(ctx, level, &scratch, &fr);
-    if (!target)
-        return JS_ThrowReferenceError(ctx, "no stack frame at level %d", level);
+    JSStackFrame scratch, frame, *sf, *real;
+    JSDebugFrame fr;
+    JSFunctionBytecode *b;
+    JSRuntime *rt = ctx->rt;
 
-    if (JS_VALUE_GET_TAG(target->cur_func) != JS_TAG_OBJECT)
+    sf = js_debug_open_frame(ctx, level, &scratch, &fr);
+    if (!sf)
+        return JS_ThrowReferenceError(ctx, "no stack frame at level %d", level);
+    b = js_debug_frame_fn(&fr);
+    if (b == NULL || JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT) {
+        js_debug_close_frame(ctx, &fr);
         return JS_ThrowTypeError(ctx,
                                  "stack frame at level %d is not a JS function",
                                  level);
-    JSObject *p = JS_VALUE_GET_OBJ(target->cur_func);
-    if (!js_class_has_bytecode(p->class_id))
-        return JS_ThrowTypeError(ctx,
-                                 "stack frame at level %d is not a JS function",
-                                 level);
-    JSFunctionBytecode *b = p->u.func.function_bytecode;
+    }
 
     /* Pick the deepest lexical scope index so add_closure_variables() walks
        through every enclosing block scope, exposing let/const bindings as
@@ -8313,41 +8310,75 @@ JSValue JS_EvalInStackFrame(JSContext *ctx, int level,
         }
     }
 
-    JSRuntime *rt = ctx->rt;
+    /* Reuse the normal direct-eval pipeline: a frame like the wanted one is put on the stack, so that JS_EVAL_TYPE_DIRECT picks up its bytecode,
+       variables and closure chain as the `eval(...)` operator does. The frames that are there stay where the collector looks for them. */
     JSStackFrame *saved = rt->current_stack_frame;
+    JSValue *eval_vars = NULL, ret = JS_EXCEPTION;
+    JSVarRef **refs, **src = fr.cb ? NULL : sf->var_refs;
+    int i, nrefs = fr.cb || fr.at.light ? b->var_ref_count : sf->var_ref_count;
+
+    real = fr.cb || fr.at.light || fr.copies ? NULL : sf;
+    refs = js_mallocz(ctx, sizeof(refs[0]) * (nrefs + 1));
+    if (!refs)
+        goto done;
+    frame = *sf;
+#if QJS_REGVM
+    if (fr.at.light && !fr.copies && regvm_light_var_bound(b) < b->var_count) {
+        /* the frame has no place for the others, and an uncaptured variable is copied from its slot */
+        eval_vars = js_malloc(ctx, sizeof(JSValue) * b->var_count);
+        if (!eval_vars)
+            goto done;
+        for (i = 0; i < b->var_count; i++)
+            eval_vars[i] = i < regvm_light_var_bound(b) ? sf->var_buf[i] : JS_UNDEFINED;
+        frame.var_buf = eval_vars;
+    }
+    regvm_light_seal(rt, rt->regvm_cur);
+    frame.rv_light = rt->regvm_cur;
+    frame.rv_rec = NULL;
+    frame.rv_owns_regs = 0;
+    REGVM_SET_ROOT(&frame, NULL, 0);
+#endif
+    for (i = 0; i < nrefs; i++) {
+        refs[i] = src ? src[i] : NULL;
+        if (refs[i])
+            JS_VAR_REF_DUP(refs[i]);
+    }
+    frame.var_refs = refs;
+    frame.var_ref_count = nrefs;
+    frame.prev_frame = saved;
 #if QJS_REGVM
     struct JSRegRun *saved_light = rt->regvm_cur;
-    struct JSRegRun *target_light = target->rv_light, *target_rec = target->rv_rec;
-#endif
-    JSValue *eval_vars = NULL;
-    JSValue ret;
-
-#if QJS_REGVM
-    regvm_light_seal(rt, rt->regvm_cur);
-    if (fr.light != NULL) {
-        /* the scratch stands in for the target's missing JSStackFrame */
-        if (regvm_debug_eval_light(ctx, fr.light, target, saved, &eval_vars))
-            return JS_EXCEPTION;
-    } else {
-        target->rv_light = rt->regvm_cur;
-        target->rv_rec = NULL;
-    }
     rt->regvm_cur = NULL;
 #endif
-    rt->current_stack_frame = target;
+    rt->current_stack_frame = &frame;
 
     ret = JS_EvalInternal(ctx, JS_UNDEFINED, input, input_len,
                           filename ? filename : "<debugger-eval>",
                           1, JS_EVAL_TYPE_DIRECT, scope_idx);
 
+    rt->current_stack_frame = saved;
 #if QJS_REGVM
-    /* the frame goes on: when it returns, `rv_light` becomes the current record again */
-    target->rv_light = target_light;
-    target->rv_rec = target_rec;
     rt->regvm_cur = saved_light;
 #endif
-    rt->current_stack_frame = saved;
+    for (i = 0; i < nrefs; i++) {
+        JSVarRef *ref = refs[i];
+
+        if (!ref)
+            continue;
+        if (ref->is_detached || ref->stack_frame != &frame) {
+            free_var_ref(rt, ref);
+        } else if (real && real->var_refs[i] == NULL) {
+            /* a closure of the evaluation captured the variable: from now on it is captured in the frame */
+            ref->stack_frame = real;
+            real->var_refs[i] = ref;
+        } else {
+            close_var_ref(rt, ref);
+        }
+    }
+ done:
+    js_free(ctx, refs);
     js_free(ctx, eval_vars);
+    js_debug_close_frame(ctx, &fr);
     return ret;
 }
 
@@ -8358,10 +8389,7 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
 
 int JS_GetFrameInfoAtLevel(JSContext *ctx, int level, JSDebugFrameInfo *info)
 {
-    JSStackFrame *sf;
-    JSStackFrame scratch;
-    JSRegDebugFrame fr;
-    JSObject *p;
+    JSDebugFrame fr;
     JSFunctionBytecode *b;
 
     if (!info)
@@ -8372,37 +8400,17 @@ int JS_GetFrameInfoAtLevel(JSContext *ctx, int level, JSDebugFrameInfo *info)
     info->line = -1;
     info->col = -1;
 
-    sf = js_get_stack_frame_at_level(ctx, level, &scratch, &fr);
-    if (sf == NULL)
+    if (!js_debug_find_frame(ctx->rt, level, &fr))
         return -1;
-
-    if (JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT) {
+    b = js_debug_frame_fn(&fr);
+    if (b == NULL) {
         info->is_native = true;
         return 0;
     }
-    p = JS_VALUE_GET_OBJ(sf->cur_func);
-    if (!js_class_has_bytecode(p->class_id)) {
-        info->is_native = true;
-        return 0;
-    }
-
-    b = p->u.func.function_bytecode;
     info->filename = b->filename;
     info->func_name = b->func_name;
-    if (sf->cur_pc) {
-        /* cur_pc points just past the executing instruction */
-        uint32_t pc = (uint32_t)(sf->cur_pc - b->byte_code_buf - 1);
-        info->line = find_line_num(ctx, b, pc, &info->col);
-    } else {
-        /* A register frame has no stack pc: its position is the callee's resume
-           address when it called out, otherwise its captured ip. */
-        int rpc;
-
-        b = regvm_sf_program(sf, b);
-        rpc = regvm_debug_frame_pc(ctx->rt, sf, b, fr.callee_ret);
-        if (rpc >= 0)
-            info->line = find_line_num(ctx, b, (uint32_t)rpc, &info->col);
-    }
+    info->realm = b->realm;
+    info->line = js_debug_frame_line(ctx, &fr, &info->col);
     return 0;
 }
 
@@ -8418,6 +8426,11 @@ void JS_SetDebugTraceHandler(JSContext *ctx, JSDebugTraceFunc *cb, void *opaque)
 void JS_SetDebugTraceArmed(JSContext *ctx, bool armed)
 {
     (void)ctx; (void)armed;
+}
+
+void JS_SetDebugExceptionHandler(JSContext *ctx, JSDebugExceptionFunc *cb, void *opaque)
+{
+    (void)ctx; (void)cb; (void)opaque;
 }
 
 int JS_GetStackDepth(JSContext *ctx)
@@ -18704,6 +18717,9 @@ JSValue JS_Throw(JSContext *ctx, JSValue obj)
     rt->current_exception = obj;
 #if QJS_EMBED
     rt->embed.place_waits = true;
+#endif
+#if JS_ENABLE_DEBUGGER
+    rt->debug_seen = false;
 #endif
     return JS_EXCEPTION;
 }
@@ -34578,6 +34594,23 @@ static void dump_single_byte_code(JSContext *ctx, const uint8_t *pc,
 static void print_func_name(JSFunctionBytecode *b);
 #endif
 
+#if JS_ENABLE_DEBUGGER
+/* An exception leaves the instruction the innermost frame is at. Its position is known, and nothing was unwound. */
+static no_inline void js_debug_exception(JSContext *ctx);
+static inline void js_debug_throw(JSContext *ctx)
+{
+    if (unlikely(ctx->debug_exception != NULL))
+        js_debug_exception(ctx);
+}
+#else
+static inline void js_debug_throw(JSContext *ctx) { (void)ctx; }
+#endif
+#if JS_ENABLE_DEBUGGER
+#define JS_DEBUG_THROWS(ctx) ((ctx)->debug_exception != NULL)
+#else
+#define JS_DEBUG_THROWS(ctx) false
+#endif
+
 static bool needs_backtrace(JSValue exc)
 {
     return can_store_error_stack(exc) || can_add_backtrace(exc);
@@ -38391,14 +38424,14 @@ static void fn_sample_stop(JSRuntime *rt)
 /* The debugger entry points walk the logical stack, innermost first: the light
    frames above `current_stack_frame`, then each real frame followed by the
    light chain saved under it in `rv_light`. */
-static void regvm_debug_iter_init(JSRuntime *rt, JSRegDebugIter *it)
+static inline void regvm_debug_iter_init(JSRuntime *rt, JSRegDebugIter *it)
 {
     it->light = regvm_light_head(rt->regvm_cur);
     it->sf = rt->current_stack_frame;
     it->callee_ret = NULL;
 }
 
-static bool regvm_debug_iter_next(JSRegDebugIter *it, JSRegDebugFrame *out)
+static inline bool regvm_debug_iter_next(JSRegDebugIter *it, JSRegDebugFrame *out)
 {
     if (it->light != NULL) {
         JSRegRun *lf = it->light;
@@ -38440,78 +38473,6 @@ static void regvm_debug_light_fill(JSRegRun *lf, JSStackFrame *sf)
     sf->is_strict_mode = b->is_strict_mode;
     sf->regvm_ip = lf->cap_ip;
 }
-
-static bool regvm_debug_frame_at_level(JSRuntime *rt, int level,
-                                       JSStackFrame *scratch,
-                                       JSRegDebugFrame *out)
-{
-    JSRegDebugIter it;
-    JSRegDebugFrame fr;
-    int i = 0;
-
-    regvm_debug_iter_init(rt, &it);
-    while (regvm_debug_iter_next(&it, &fr)) {
-        if (i == level) {
-            if (fr.light != NULL) {
-                regvm_debug_light_fill(fr.light, scratch);
-                fr.sf = scratch;
-            } else {
-                regvm_sf_materialize(rt, fr.sf);
-            }
-            *out = fr;
-            return true;
-        }
-        i++;
-    }
-    return false;
-}
-
-/* Setup for evaluating in a light frame. The scratch takes the target's place
-   in the chain and the target's registers are published as roots for the
-   duration. `*peval_vars` gets a full-width read-only copy of the variable
-   area when the frame stores only unpromoted slots, because `get_var_ref`'s
-   detached path reads every slot. */
-#if QJS_REGVM
-static int regvm_debug_eval_light(JSContext *ctx, JSRegRun *lf,
-                                  JSStackFrame *target, JSStackFrame *saved,
-                                  JSValue **peval_vars)
-{
-    JSFunctionBytecode *b = lf->b;
-    int vc = regvm_light_var_bound(b);
-    int var_count = b->var_count;
-    int i;
-
-    *peval_vars = NULL;
-    target->prev_frame = saved;
-    target->rv_light = regvm_light_head(lf->caller);
-    target->rv_rec = NULL;
-    REGVM_SET_ROOT(target, lf->fr, regvm_frame_regs(b));
-    if (vc < var_count) {
-        JSValue *vars = js_malloc(ctx, sizeof(JSValue) * var_count);
-        if (!vars)
-            return -1;
-        for (i = 0; i < vc; i++)
-            vars[i] = lf->var_buf[i];
-        for (; i < var_count; i++)
-            vars[i] = JS_UNDEFINED;
-        target->var_buf = vars;
-        *peval_vars = vars;
-    }
-    return 0;
-}
-#else
-static int regvm_debug_eval_light(JSContext *ctx, JSRegRun *lf,
-                                  JSStackFrame *target, JSStackFrame *saved,
-                                  JSValue **peval_vars)
-{
-    (void)ctx;
-    (void)lf;
-    (void)target;
-    (void)saved;
-    *peval_vars = NULL;
-    return 0;
-}
-#endif
 
 /* A light frame entered by `new`: it owns its `this_obj`, and its return
    applies the this-unless-an-object-was-returned rule. Never set with
@@ -47758,6 +47719,14 @@ static uint8_t *REGVM_CC regvm_t_unwind(REGVM_ARGS)
         REGVM_CAPTURE_IP();
         build_backtrace(ctx, exc, JS_UNDEFINED, NULL, 0, 0, 0);
     }
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(ctx->debug_exception != NULL)) {
+        if (f->sf)
+            f->sf->cur_pc = NULL;
+        REGVM_CAPTURE_IP();
+        js_debug_exception(ctx);
+    }
+#endif
     __attribute__((musttail)) return regvm_t_unwind_loop(REGVM_PASS);
 }
 
@@ -52226,6 +52195,10 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
             sf->cur_pc = NULL;
             build_backtrace(ctx, rt->current_exception, JS_UNDEFINED,
                             NULL, 0, 0, 0);
+        }
+        if (unlikely(JS_DEBUG_THROWS(ctx))) {
+            sf->cur_pc = NULL;
+            js_debug_throw(ctx);
         }
         /* With no operand stack for the close sentinel, an exception leaving
            the frame closes every for-of it passes here, innermost first. A
@@ -58100,6 +58073,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                         NULL, 0, 0, 0);
     }
 #if !QJS_REGVM
+    if (unlikely(JS_DEBUG_THROWS(ctx))) {
+        sf->cur_pc = pc;
+        js_debug_throw(ctx);
+    }
     if (!JS_IsUncatchableError(rt->current_exception)) {
         while (sp > stack_buf) {
             JSValue val = *--sp;
@@ -59085,6 +59062,7 @@ static JSValue js_regvm_generator_end(JSContext *caller_ctx, JSAsyncFunctionStat
         /* the position of the throw is in this record, so its trace is taken before the frame moves on */
         if (JS_THROW_SEEN(rt))
             build_backtrace(ctx, rt->current_exception, JS_UNDEFINED, NULL, 0, 0, 0);
+        js_debug_throw(ctx);
         ip = b->regvm_code;
         throwing = 1;
     }
@@ -60766,6 +60744,7 @@ typedef struct JSFunctionDef {
     bool need_home_object : 1;
     bool use_short_opcodes : 1; /* true if short opcodes are used in byte_code */
     bool has_await : 1; /* true if await is used (used in module eval) */
+    bool has_stops : 1; /* made while a debugger was there */
 
     JSFunctionKindEnum func_kind : 8;
     JSParseFunctionEnum func_type : 7;
@@ -74658,6 +74637,9 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
 
     fd->is_eval = is_eval;
     fd->is_func_expr = is_func_expr;
+#if JS_ENABLE_DEBUGGER
+    fd->has_stops = ctx->debug_trace != NULL;
+#endif
     fd->func_name = JS_ATOM_NULL;
     fd->var_object_idx = -1;
     fd->arg_var_object_idx = -1;
@@ -80269,9 +80251,10 @@ static __exception int js_bc_verify(JSContext *ctx, JSFunctionDef *fd)
 }
 #endif
 
-static __exception int compute_stack_size(JSContext *ctx,
+/* `pcatch`, if not NULL, gets for each instruction the position of the `catch` or for-of that is open there, or -1. The caller frees it. */
+static __exception int compute_stack_tabs(JSContext *ctx,
                                           JSFunctionDef *fd,
-                                          int *pstack_size)
+                                          int *pstack_size, int32_t **pcatch)
 {
     StackSizeState s_s, *s = &s_s;
     int i, diff, n_pop, n_push, pos_next, stack_len, pos, op, catch_pos, catch_level;
@@ -80477,7 +80460,10 @@ static __exception int compute_stack_size(JSContext *ctx,
     done_insn: ;
     }
     js_free(ctx, s->pc_stack);
-    js_free(ctx, s->catch_pos_tab);
+    if (pcatch)
+        *pcatch = s->catch_pos_tab;
+    else
+        js_free(ctx, s->catch_pos_tab);
     js_free(ctx, s->stack_level_tab);
     *pstack_size = s->stack_len_max;
     return 0;
@@ -80488,6 +80474,78 @@ static __exception int compute_stack_size(JSContext *ctx,
     *pstack_size = 0;
     return -1;
 }
+
+static __exception int compute_stack_size(JSContext *ctx, JSFunctionDef *fd, int *pstack_size)
+{
+    return compute_stack_tabs(ctx, fd, pstack_size, NULL);
+}
+
+#if JS_ENABLE_DEBUGGER && !QJS_REGVM
+/* The start of the instruction that `at` is in. */
+static int js_debug_op_at(const JSFunctionBytecode *b, int at)
+{
+    int pos = 0, n;
+
+    while (pos < b->byte_code_len && (n = short_opcode_info(b->byte_code_buf[pos]).size) != 0 && pos + n <= at)
+        pos += n;
+    return pos;
+}
+
+/* Is `pos` the start of a handler that only cleans up and throws again: of a `finally`, or of `using`? */
+static bool js_debug_cleans_up(const JSFunctionBytecode *b, int pos)
+{
+    const uint8_t *p = b->byte_code_buf;
+
+    return p[pos] == OP_throw || (p[pos] == OP_gosub && p[pos + 5] == OP_throw) || (p[pos] >= OP_using_dispose_init && p[pos] <= OP_using_check);
+}
+
+/* Does a `catch` of the function take an exception of the instruction that ends before `pc`? */
+static bool js_debug_catches(JSContext *ctx, JSFunctionBytecode *b, const uint8_t *pc)
+{
+    JSFunctionDef fd;
+    int32_t *tab = NULL;
+    int size, at;
+    bool r = false;
+
+    if (pc == NULL)
+        return false;
+    memset(&fd, 0, sizeof(fd));
+    fd.byte_code.buf = b->byte_code_buf;
+    fd.byte_code.size = b->byte_code_len;
+    if (compute_stack_tabs(ctx, &fd, &size, &tab)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return false;
+    }
+    for (at = tab[js_debug_op_at(b, (int)(pc - b->byte_code_buf) - 1)]; at >= 0 && !r; at = tab[at])
+        r = b->byte_code_buf[at] == OP_catch && !js_debug_cleans_up(b, at + 1 + (int)get_u32(b->byte_code_buf + at + 1));
+    js_free(ctx, tab);
+    return r;
+}
+
+/* Is the innermost frame at a `throw` of the program? The one that ends a `finally` is not. */
+static bool js_debug_at_throw(JSContext *ctx, JSFunctionBytecode *b, const uint8_t *pc)
+{
+    const uint8_t *p = b->byte_code_buf;
+    int at, pos, n, prev = OP_invalid;
+
+    (void)ctx;
+    if (pc == NULL)
+        return false;
+    at = js_debug_op_at(b, (int)(pc - p) - 1);
+    if (p[at] != OP_throw)
+        return false;
+    for (pos = 0; pos < b->byte_code_len; pos += n) {
+        if (pos < at)
+            prev = p[pos];
+        if (p[pos] == OP_catch && pos + 1 + (int)get_u32(p + pos + 1) == at)
+            return false;
+        n = short_opcode_info(p[pos]).size;
+        if (n == 0)
+            break;
+    }
+    return prev != OP_gosub && !(prev >= OP_using_dispose_init && prev <= OP_using_check);
+}
+#endif
 
 #if QJS_REGVM
 /*
@@ -80564,15 +80622,6 @@ static int regvm_homes_mode(void)
 /* Compiled code is entered against the threaded chain's activation record. */
 #if QJS_AOT && !QJS_REGVM_THREAD
 #error "QJS_AOT needs QJS_REGVM_THREAD"
-#endif
-/* The parser emits a debugger trap per statement when a debugger is attached
-   at parse time, and a trap changes the register bytecode and its digest, so a
-   unit built with the interface on binds against a different program than the
-   one that runs. AOT is release-only. An engine without the compiler
-   (QJS_JIT_AHEAD) may have the interface, for WebAssembly, as long as no
-   compiled JavaScript is linked into it. */
-#if QJS_AOT && JS_ENABLE_DEBUGGER && !QJS_JIT_AHEAD
-#error "QJS_AOT cannot be combined with JS_ENABLE_DEBUGGER"
 #endif
 
 /*
@@ -83227,7 +83276,7 @@ static void js_aot_bind(JSFunctionBytecode *b)
     b->aot_state = 2;           /* known-absent until a match is found */
     b->aot_layout_ctor = 0;
     b->aot_layout_tries = 0;
-    if (!aot_unit_present())
+    if (b->has_stops || !aot_unit_present())
         return;
 #if defined(QJS_AOT_ICOUNT) && QJS_AOT
     if (js_aot_icount == NULL && js_env("QJS_AOT_STATS") != NULL) {
@@ -83664,6 +83713,7 @@ QJS_AOT_STUB JSValue qjs_aot_unwind(JSContext *ctx, JSRegRun *f, JSValue *fr,
         build_backtrace(ctx, rt->current_exception, JS_UNDEFINED,
                         NULL, 0, 0, 0);
     }
+    js_debug_throw(ctx);
     /* An uncatchable error (an out-of-memory or an internal error) is never
        caught: no catch handler resumes and no for-of is closed, as the stack
        interpreter's unwinder does. */
@@ -98785,6 +98835,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     b->has_prototype = fd->has_prototype;
     b->has_simple_parameter_list = fd->has_simple_parameter_list;
     b->is_strict_mode = fd->is_strict_mode;
+    b->has_stops = fd->has_stops;
     b->is_derived_class_constructor = fd->is_derived_class_constructor;
     b->func_kind = fd->func_kind;
     b->need_home_object = (fd->home_object_var_idx >= 0 ||
@@ -139433,6 +139484,327 @@ uintptr_t js_std_cmd(int cmd, ...) {
 #if QJS_JIT
 #include "quickjs-jit-rt.inc"
 #endif
+#if JS_ENABLE_DEBUGGER
+/* ---- the debugger's view of the stack ---- */
+
+#if QJS_JIT
+static bool js_jit_debug_step(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out);
+static bool js_jit_debug_builtin(const JSFunctionBytecode *b);
+static void js_jit_debug_values(JSRuntime *rt, const JSDebugFrame *f, const JSFunctionBytecode *b, const JSValue *args, const JSValue *vars, int nvars, JSValue *out);
+static JSValue js_jit_debug_callee(const JSDebugFrame *f);
+static int js_jit_debug_pc(const JSDebugFrame *f);
+static bool js_jit_debug_catches(const JSDebugFrame *f, const JSFunctionBytecode *b);
+#endif
+
+static void js_debug_walk_init(JSRuntime *rt, JSDebugWalk *w)
+{
+    memset(w, 0, sizeof(*w));
+    regvm_debug_iter_init(rt, &w->it);
+#if QJS_JIT
+    w->act = rt->jit_act;
+#endif
+}
+
+/* The next frame, innermost first. */
+static bool js_debug_walk_next(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out)
+{
+    for (;;) {
+#if QJS_JIT
+        /* the frames of compiled code that was entered from an interpreter's frame are further in than that */
+        if (js_jit_debug_step(rt, w, out))
+            return true;
+#endif
+        memset(out, 0, sizeof(*out));
+        out->pos = out->vals = UINT32_MAX;
+#if QJS_JIT
+        if (w->under.co != NULL)
+            *out = w->under;
+        w->under.co = NULL;
+#endif
+        if (!regvm_debug_iter_next(&w->it, &out->at))
+            return false;
+#if QJS_JIT
+        w->after_js = out->at.light != NULL || jit_bc_of(out->at.sf->cur_func) != NULL;
+        if (out->at.callee_ret != NULL && js_jit_is_return(out->at.callee_ret))
+            continue;                   /* `return f()`: its frame is only there because compiled code made the call */
+#endif
+        return true;
+    }
+}
+
+static bool js_debug_find_frame(JSRuntime *rt, int level, JSDebugFrame *out)
+{
+    JSDebugWalk w;
+
+    js_debug_walk_init(rt, &w);
+    while (js_debug_walk_next(rt, &w, out))
+        if (level-- == 0)
+            return true;
+    return false;
+}
+
+/* The function of the frame with the program it runs, or NULL for a native one. */
+static JSFunctionBytecode *js_debug_frame_fn(const JSDebugFrame *f)
+{
+    JSFunctionBytecode *b = f->cb;
+
+    if (b == NULL) {
+#if QJS_REGVM
+        if (f->at.light != NULL)
+            return f->at.light->b;
+#endif
+        if (JS_VALUE_GET_TAG(f->at.sf->cur_func) != JS_TAG_OBJECT || !js_class_has_bytecode(JS_VALUE_GET_OBJ(f->at.sf->cur_func)->class_id))
+            return NULL;
+        return regvm_sf_program(f->at.sf, JS_VALUE_GET_OBJ(f->at.sf->cur_func)->u.func.function_bytecode);
+    }
+#if QJS_JIT
+    if (js_jit_debug_builtin(b))
+        return NULL;
+#endif
+    return b;
+}
+
+/* The frame at `level` for a reader. A frame that is not one of the interpreter's own is put together in `scratch`: of what runs in compiled code
+   the values are copies, `undefined` where that code keeps none. To be closed again, unless the result is NULL. */
+static JSStackFrame *js_debug_open_frame(JSContext *ctx, int level, JSStackFrame *scratch, JSDebugFrame *out)
+{
+    JSRuntime *rt = ctx->rt;
+    JSStackFrame *sf;
+
+    if (!js_debug_find_frame(rt, level, out))
+        return NULL;
+    sf = out->at.sf;
+#if QJS_REGVM
+    if (out->at.light != NULL) {
+        regvm_debug_light_fill(out->at.light, scratch);
+        sf = scratch;
+    } else if (sf != NULL)
+#endif
+        regvm_sf_materialize(rt, sf);
+#if QJS_JIT
+    if (out->co != NULL) {
+        JSFunctionBytecode *b = out->cb;
+        int i, n, nvars = 0;
+
+        if (b == NULL)
+            b = js_debug_frame_fn(out);
+        if (b == NULL)
+            return NULL;
+        n = b->arg_count + b->var_count;
+        if (out->cb != NULL) {
+            memset(scratch, 0, sizeof(*scratch));
+            scratch->cur_func = js_jit_debug_callee(out);
+            scratch->is_strict_mode = b->is_strict_mode;
+        } else {
+            nvars = out->at.light != NULL ? regvm_light_var_bound(b) : b->var_count;
+            if (sf != scratch)
+                *scratch = *sf;
+        }
+        out->copies = js_malloc_rt(rt, sizeof(JSValue) * (n + 1));
+        if (out->copies == NULL)
+            return NULL;
+        for (i = 0; i < n; i++)
+            out->copies[i] = JS_UNDEFINED;
+        js_jit_debug_values(rt, out, b, scratch->arg_buf, scratch->var_buf, nvars, out->copies);
+        for (i = 0; i < n; i++)
+            js_dup(out->copies[i]);
+        out->ncopies = n;
+        scratch->arg_buf = out->copies;
+        scratch->var_buf = out->copies + b->arg_count;
+        scratch->arg_count = b->arg_count;
+        sf = scratch;
+    }
+#endif
+    return sf;
+}
+
+static void js_debug_close_frame(JSContext *ctx, JSDebugFrame *f)
+{
+    int i;
+
+    for (i = 0; i < f->ncopies; i++)
+        JS_FreeValue(ctx, f->copies[i]);
+    js_free(ctx, f->copies);
+    f->copies = NULL;
+    f->ncopies = 0;
+}
+
+#if QJS_REGVM
+/* The register address of the instruction the frame is at, or -1. */
+static int js_debug_frame_pc(JSRuntime *rt, const JSDebugFrame *f, JSFunctionBytecode *b)
+{
+    int pc = -1;
+
+#if QJS_JIT
+    if (f->cb != NULL)
+        return js_jit_debug_pc(f);
+#endif
+    if (f->at.light == NULL)
+        return regvm_debug_frame_pc(rt, f->at.sf, b, f->at.callee_ret);
+    if (f->at.callee_ret != NULL)
+        pc = regvm_ret_pc(b, f->at.callee_ret);
+    return pc >= 0 ? pc : regvm_ip_pc(b, f->at.light->cap_ip);
+}
+
+/* The next instruction from `pc` on that is no copy: the lowering may put some in front of one that takes a register. */
+static int js_debug_skip_moves(JSRuntime *rt, const JSFunctionBytecode *b, int pc)
+{
+    while (pc < b->regvm_len) {
+        int op = b->regvm_code[pc], n;
+
+        if (op != ROP_move && op != ROP_move_s && op != ROP_move2 && op != ROP_slot_get && op != ROP_slot_put)
+            break;
+        n = regvm_rop_wsize(rt->regvm_rop_info, op);
+        if (n < 0)
+            break;
+        pc += 1 + n;
+    }
+    return pc;
+}
+
+static bool js_debug_is_using(int op) { return op >= ROP_using_init && op <= ROP_using_check; }
+
+/* Is `pc` the start of a handler that only cleans up and throws again: of a `finally`, or of `using`? */
+static bool js_debug_cleans_up(JSRuntime *rt, const JSFunctionBytecode *b, int pc)
+{
+    pc = js_debug_skip_moves(rt, b, pc);
+    if (pc < b->regvm_len && b->regvm_code[pc] == ROP_finally_enter)
+        pc = js_debug_skip_moves(rt, b, pc + 1 + regvm_rop_wsize(rt->regvm_rop_info, ROP_finally_enter));
+    return pc < b->regvm_len && (b->regvm_code[pc] == ROP_throw || js_debug_is_using(b->regvm_code[pc]));
+}
+
+/* Is the frame at a `throw` of the program? The one that ends a `finally` is not. */
+static bool js_debug_at_throw(JSContext *ctx, const JSDebugFrame *f, JSFunctionBytecode *b)
+{
+    JSRuntime *rt = ctx->rt;
+    int at = js_debug_frame_pc(rt, f, b), pc, n, prev = ROP_invalid;
+
+    if (at < 0 || b->regvm_code[at] != ROP_throw)
+        return false;
+    for (pc = 0; pc < b->regvm_len; pc += 1 + n) {
+        int op = b->regvm_code[pc];
+
+        n = regvm_rop_wsize(rt->regvm_rop_info, op);
+        if (n < 0)
+            break;
+        if (pc < at && js_debug_skip_moves(rt, b, pc) == pc)
+            prev = op;
+        if (op == ROP_catch_enter && js_debug_skip_moves(rt, b, pc + 1 + n + (int32_t)get_u32(b->regvm_code + pc + 3)) == at)
+            return false;
+    }
+    return prev != ROP_finally_enter && !js_debug_is_using(prev);
+}
+
+/* Does a `catch` that is open in the frame take an exception of the instruction it is at? */
+static bool js_debug_catches(JSContext *ctx, const JSDebugFrame *f, JSFunctionBytecode *b)
+{
+    JSRuntime *rt = ctx->rt;
+    JSRegRun *r;
+    int i;
+
+#if QJS_JIT
+    if (f->vals != UINT32_MAX && js_jit_debug_catches(f, b))
+        return true;
+    if (f->cb != NULL)
+        return false;                   /* otherwise the function has an interpreter's frame, which knows its control stack */
+#endif
+    if (f->at.light != NULL)
+        return false;                   /* such a function has none */
+    r = f->at.sf->rv_rec;
+    if (r == NULL)
+        r = regvm_rec_of_sf(rt, f->at.sf);
+    if (r == NULL || r->ctl == NULL)
+        return false;
+    for (i = 0; i < r->nctl; i++)
+        if (r->ctl[i].kind == REG_CTL_CATCH && !js_debug_cleans_up(rt, b, (int)r->ctl[i].pc))
+            return true;
+    return false;
+}
+#endif
+
+static int js_debug_frame_line(JSContext *ctx, const JSDebugFrame *f, int *pcol)
+{
+    JSFunctionBytecode *b = js_debug_frame_fn(f);
+
+    if (f->at.sf != NULL && f->at.sf->cur_pc != NULL)
+        return find_line_num(ctx, b, (uint32_t)(f->at.sf->cur_pc - b->byte_code_buf - 1), pcol); /* it is just past the instruction */
+#if QJS_REGVM
+    {
+        int pc = js_debug_frame_pc(ctx->rt, f, b);
+
+        if (pc >= 0)
+            return find_line_num(ctx, b, (uint32_t)pc, pcol);
+    }
+#endif
+    return -1;
+}
+
+static bool js_debug_same(JSValueConst a, JSValueConst b)
+{
+    int tag = JS_VALUE_GET_TAG(a);
+
+    if (JS_TAG_IS_FLOAT64(tag) || JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(b)))
+        return JS_TAG_IS_FLOAT64(tag) && JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(b)) && JS_VALUE_GET_FLOAT64(a) == JS_VALUE_GET_FLOAT64(b);
+    if (tag != JS_VALUE_GET_TAG(b))
+        return false;
+    if (JS_VALUE_HAS_REF_COUNT(a))
+        return JS_VALUE_GET_PTR(a) == JS_VALUE_GET_PTR(b);
+    return tag == JS_TAG_UNDEFINED || tag == JS_TAG_NULL || JS_VALUE_GET_INT(a) == JS_VALUE_GET_INT(b);
+}
+
+/* Tell the debugger of the pending exception, once: not again where it passes a `finally`, a native function or an `await` on its way out, but again
+   when the program itself throws the value once more. */
+static no_inline void js_debug_exception(JSContext *ctx)
+{
+    JSRuntime *rt = ctx->rt;
+    JSValue exc = rt->current_exception, trace, old;
+    JSDebugWalk w;
+    JSDebugFrame f;
+    bool same, caught = false, first = true;
+
+    if (rt->debug_seen || rt->debug_asking || JS_IsUninitialized(exc) || js_memory_failed(ctx))
+        return;
+    rt->debug_seen = true;
+    same = js_debug_same(exc, rt->debug_thrown);
+    /* the debugger may run code of its own, which begins without an exception */
+    trace = ctx->error_back_trace;
+    ctx->error_back_trace = JS_UNDEFINED;
+    rt->current_exception = JS_UNINITIALIZED;
+    js_debug_walk_init(rt, &w);
+    while (!caught && js_debug_walk_next(rt, &w, &f)) {
+        JSFunctionBytecode *b = js_debug_frame_fn(&f);
+
+        if (b == NULL)
+            continue;
+#if QJS_REGVM
+        if (first && same && !js_debug_at_throw(ctx, &f, b))
+            goto done;
+        caught = js_debug_catches(ctx, &f, b);
+#else
+        if (first && same && !js_debug_at_throw(ctx, b, f.at.sf->cur_pc))
+            goto done;
+        caught = js_debug_catches(ctx, b, f.at.sf->cur_pc);
+#endif
+        first = false;
+        if (b->func_kind == JS_FUNC_ASYNC || b->func_kind == JS_FUNC_ASYNC_GENERATOR)
+            break;                      /* it goes into a promise and no further */
+    }
+
+    old = rt->debug_thrown;
+    rt->debug_thrown = js_dup(exc);
+    JS_FreeValueRT(rt, old);
+    rt->debug_asking = true;
+    ctx->debug_exception(ctx, exc, !caught, ctx->debug_exception_opaque);
+    rt->debug_asking = false;
+ done:
+    JS_FreeValueRT(rt, rt->current_exception);
+    JS_FreeValueRT(rt, ctx->error_back_trace);
+    rt->current_exception = exc;
+    ctx->error_back_trace = trace;
+    rt->debug_seen = true;
+}
+#endif /* JS_ENABLE_DEBUGGER */
+
 #if QJS_WASM && !QJS_JIT_TPL
 #include "quickjs-wasm-rt.inc"
 #endif

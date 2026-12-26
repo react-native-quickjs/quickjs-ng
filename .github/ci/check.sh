@@ -5,7 +5,7 @@ cd "$(dirname "$0")/../.." || exit 2
 out=${BUILD_DIR:-$PWD/build-ci}; bad=0; sys=$(uname -s); ulimit -c 0 2>/dev/null
 jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 more="-ferror-limit=0"      # every error of a file, for systems that are only seen here
-regvm="-DQJS_REGVM=1 -DQJS_NAN_BOXING64=1 -DQJS_AOT=1 -DJS_ENABLE_DEBUGGER=0"
+regvm="-DQJS_REGVM=1 -DQJS_NAN_BOXING64=1 -DQJS_AOT=1"
 case $sys in MINGW*|MSYS*) exe=.exe;; *) exe=;; esac
 command -v ccache > /dev/null && export CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache
 command -v ninja > /dev/null && export CMAKE_GENERATOR=Ninja
