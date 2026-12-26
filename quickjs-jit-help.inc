@@ -734,21 +734,6 @@ static JSValue jit_re_direct(JSContext *ctx, JSValue callee, JSValue rv, JSValue
                 goto fail;
         }
     }
-    if (n > JS_YARR_MAX) {
-        /* the nursery has no cells of that size: an ordinary array, which takes the strings over */
-        JSProperty props[4];
-
-        props[0].u.value = js_int32(n);
-        props[1].u.value = js_int32((int)((capture[0] - s) >> wide));
-        props[2].u.value = js_dup(text);
-        props[3].u.value = JS_UNDEFINED;
-        r = JS_NewObjectFromShapeCapExtra(ctx, js_dup_shape(ctx->regexp_result_shape), JS_CLASS_ARRAY, props, 0, n);
-        if (JS_IsException(r))
-            goto fail_free;
-        memcpy(JS_ARR_VALS(JS_VALUE_GET_OBJ(r)), vals, n * sizeof(vals[0]));
-        JS_VALUE_GET_OBJ(r)->u.array.count = n;
-        return jit_out(ctx, r);
-    }
     r = js_new_young_match(ctx, vals, n, (int)((capture[0] - s) >> wide), js_dup(text));
     if (likely(JS_VALUE_GET_TAG(r) != JS_TAG_UNINITIALIZED))
         return jit_out(ctx, r);
@@ -757,13 +742,13 @@ static JSValue jit_re_direct(JSContext *ctx, JSValue callee, JSValue rv, JSValue
     if (flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY))
         *li = js_int32((int)at);
     r = no;
-fail_free:
+    goto give_back;
+fail:
+    r = JS_EXCEPTION;
+give_back:
     while (i-- > 0)
         JS_FreeValue(ctx, vals[i]);
     return r;
-fail:
-    r = JS_EXCEPTION;
-    goto fail_free;
 }
 
 static __attribute__((noinline)) JSValue jit_re_run(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n)
@@ -1897,29 +1882,6 @@ static int jit_has_name(JSContext *ctx, JSValue k, JSValue o)
 }
 
 /* Several values with a string among the first or last two, joined in this order. All are primitives, none is a symbol. */
-/* `n` bytes that do not overlap: most pieces are a few characters, for which a call costs more than the copy. */
-static inline __attribute__((always_inline)) void jit_copy_short(uint8_t *d, const uint8_t *s, size_t n)
-{
-    if (n >= 8) {
-        uint64_t a, b;
-
-        if (unlikely(n > 16)) {
-            memcpy(d, s, n);
-            return;
-        }
-        memcpy(&a, s, 8), memcpy(&b, s + n - 8, 8);
-        memcpy(d, &a, 8), memcpy(d + n - 8, &b, 8);
-    } else if (n >= 4) {
-        uint32_t a, b;
-
-        memcpy(&a, s, 4), memcpy(&b, s + n - 4, 4);
-        memcpy(d, &a, 4), memcpy(d + n - 4, &b, 4);
-    } else if (n != 0) {
-        uint8_t a = s[0], b = s[n >> 1], c = s[n - 1];
-
-        d[0] = a, d[n >> 1] = b, d[n - 1] = c;
-    }
-}
 
 static JSValue jit_join(JSContext *ctx, const JSValue *v, int n)
 {
@@ -1948,7 +1910,7 @@ static JSValue jit_join(JSContext *ctx, const JSValue *v, int n)
     if (unlikely(q == NULL))
         return JS_EXCEPTION;
     for (d = str8(q), i = 0; i < n; d += len[i++])
-        jit_copy_short(d, s[i], len[i]);
+        js_copy_short(d, s[i], len[i]);
     *d = '\0';
     return jit_out(ctx, JS_MKPTR(JS_TAG_STRING, q));
 one_by_one:
@@ -4161,7 +4123,7 @@ static inline __attribute__((always_inline)) JSValue jit_add_quick(JSContext *ct
     js_drc_malloc_pressure(rt);
 
     if (likely(t->is_wide_char == wide)) {
-        jit_copy_short((uint8_t *)&buf[1] + ((size_t)len << wide), strv(t), (size_t)n << wide);
+        js_copy_short((uint8_t *)&buf[1] + ((size_t)len << wide), strv(t), (size_t)n << wide);
     } else {
         const uint8_t *s = str8(t);
         uint16_t *d = (uint16_t *)&buf[1] + len;

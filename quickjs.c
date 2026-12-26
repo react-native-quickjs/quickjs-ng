@@ -9703,6 +9703,30 @@ static inline unsigned js_char2_slot(const char *buf)
 
 // XXX: `buf` contains raw 8-bit data, no UTF-8 decoding is performed
 // XXX: no special case for len == 0
+/* `n` bytes that do not overlap: most pieces are a few characters, for which a call costs more than the copy. */
+static inline __attribute__((always_inline)) void js_copy_short(uint8_t *d, const uint8_t *s, size_t n)
+{
+    if (n >= 8) {
+        uint64_t a, b;
+
+        if (unlikely(n > 16)) {
+            memcpy(d, s, n);
+            return;
+        }
+        memcpy(&a, s, 8), memcpy(&b, s + n - 8, 8);
+        memcpy(d, &a, 8), memcpy(d + n - 8, &b, 8);
+    } else if (n >= 4) {
+        uint32_t a, b;
+
+        memcpy(&a, s, 4), memcpy(&b, s + n - 4, 4);
+        memcpy(d, &a, 4), memcpy(d + n - 4, &b, 4);
+    } else if (n != 0) {
+        uint8_t a = s[0], b = s[n >> 1], c = s[n - 1];
+
+        d[0] = a, d[n >> 1] = b, d[n - 1] = c;
+    }
+}
+
 static JSValue js_new_string8_len(JSContext *ctx, const char *buf, int len)
 {
     JSString *str;
@@ -9720,7 +9744,7 @@ static JSValue js_new_string8_len(JSContext *ctx, const char *buf, int len)
     str = js_alloc_string(ctx, len, 0);
     if (!str)
         return JS_EXCEPTION;
-    memcpy(str8(str), buf, len);
+    js_copy_short(str8(str), (const uint8_t *)buf, len);
     str8(str)[len] = '\0';
     if (len == 2) {
         h = js_char2_slot(buf);
@@ -13414,15 +13438,24 @@ static JSValue js_new_young_array_room(JSContext *ctx, const JSValue *src, int c
 
 static JSValue js_new_young_array(JSContext *ctx, const JSValue *src, int count) { return js_new_young_array_room(ctx, src, count, count); }
 
-/* The result of a match with up to JS_YARR_MAX captures, most often read once and dropped, as a nursery cell. It takes the references to `input` and
+/* The result of a match with up to JS_ARRAY_INLINE_MAX captures, most often read once and dropped, as a nursery cell. It takes the references to `input` and
    to the captures `vals`: the cell counts none of its values, so they are released, and a collection that reaches the cell keeps them
    alive. JS_UNINITIALIZED, with nothing taken, when the nursery declines. */
 static JSValue js_new_young_match(JSContext *ctx, JSValue *vals, int count, int index, JSValue input)
 {
-    static uint8_t bsi[(JS_YARR_MAX + 1) / 2];
+    static uint8_t bsi[(JS_YARR_MAX + 1) / 2], long_bsi[Y_NCLS - Y_CLS_LONG];
     int k = (count - 1) / 2, i;
-    JSObject *p = js_young_array_cell(ctx, 24 + k, &bsi[k], ctx->regexp_result_shape, 4, 2 * k + 2, count);
+    JSObject *p;
 
+    if (count <= JS_YARR_MAX) {
+        p = js_young_array_cell(ctx, 24 + k, &bsi[k], ctx->regexp_result_shape, 4, 2 * k + 2, count);
+    } else {
+        /* a cell of the long arrays, which have one property: the other three take the room of as many elements */
+        static_assert(sizeof(JSProperty) == sizeof(JSValue), "a property is as large as an element");
+        for (k = 0; y_long_room[k] < count + 3; k++)
+            ;
+        p = js_young_array_cell(ctx, Y_CLS_LONG + k, &long_bsi[k], ctx->regexp_result_shape, 4, y_long_room[k] - 3, count);
+    }
     if (!p)
         return JS_MKVAL(JS_TAG_UNINITIALIZED, 0);
     p->prop[1].u.value = js_int32(index);
@@ -119100,14 +119133,24 @@ static JSValue js_regexp_replace_fast(JSContext *ctx, JSObject *rxo,
         int64_t total = 0;
         JSString *out;
         uint8_t *w;
+        int kept = 0, from = 0;         /* the spans of the subject that stay, and where the last one starts */
+
         for (mi = 0; mi < m.n; mi++) {
             const int32_t *e = m.v + mi * m.stride;
             if (e[0] >= next) {
                 total += (int64_t)(e[0] - next) + rp->len;
+                if (e[0] != next) {
+                    kept++;
+                    from = next;
+                }
                 next = e[1];
             }
         }
         total += (int64_t)sp->len - next;
+        if ((int64_t)sp->len != next) {
+            kept++;
+            from = next;
+        }
         if (total == 0) {
             js_re_matches_free(&m);
             return js_empty_string(ctx->rt);
@@ -119116,6 +119159,11 @@ static JSValue js_regexp_replace_fast(JSContext *ctx, JSObject *rxo,
             /* only empty matches were taken out */
             js_re_matches_free(&m);
             return js_dup(S);
+        }
+        if (rp->len == 0 && kept == 1) {
+            /* the ends were taken off */
+            js_re_matches_free(&m);
+            return js_sub_string(ctx, sp, from, from + (int)total);
         }
         if (total > JS_STRING_LEN_MAX) {
             js_re_matches_free(&m);
@@ -119131,14 +119179,14 @@ static JSValue js_regexp_replace_fast(JSContext *ctx, JSObject *rxo,
         for (mi = 0; mi < m.n; mi++) {
             const int32_t *e = m.v + mi * m.stride;
             if (e[0] >= next) {
-                memcpy(w, str8(sp) + next, (size_t)(e[0] - next));
+                js_copy_short(w, str8(sp) + next, (size_t)(e[0] - next));
                 w += e[0] - next;
-                memcpy(w, str8(rp), rp->len);
+                js_copy_short(w, str8(rp), rp->len);
                 w += rp->len;
                 next = e[1];
             }
         }
-        memcpy(w, str8(sp) + next, (size_t)(sp->len - next));
+        js_copy_short(w, str8(sp) + next, (size_t)(sp->len - next));
         w[sp->len - next] = 0;
         js_re_matches_free(&m);
         return JS_MKPTR(JS_TAG_STRING, out);
@@ -119365,9 +119413,9 @@ static JSValue js_regexp_exec_body(JSContext *ctx, JSValueConst this_val,
         }
         index = (capture[0] - str_buf) >> shift;
 #if QJS_REGVM && !QJS_PACKED_ARRAYS
-        if (!group_name_ptr && !(re_flags & LRE_FLAG_INDICES) && capture_count <= JS_YARR_MAX && JS_RELAXED_LOAD(y_interp_on) && y_mine(ctx) &&
+        if (!group_name_ptr && !(re_flags & LRE_FLAG_INDICES) && capture_count <= JS_ARRAY_INLINE_MAX && JS_RELAXED_LOAD(y_interp_on) && y_mine(ctx) &&
             ctx->regexp_result_shape->prop_size <= 4) {
-            JSValue vals[JS_YARR_MAX];
+            JSValue vals[JS_ARRAY_INLINE_MAX];
 
             for (i = 0; i < capture_count; i++) {
                 uint8_t **match = &capture[2 * i];
