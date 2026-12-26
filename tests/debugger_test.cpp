@@ -1051,6 +1051,54 @@ TEST_F(DebuggerTest, EvaluatingInAnOuterFrame) {
       "4498500");
 }
 
+// Nothing but the frame holds the object of a constructor that never reads
+// `this`: it is there after the collections of what is evaluated in a pause.
+TEST_F(DebuggerTest, AConstructorPausedKeepsItsObject) {
+  JS_SetDebugTraceHandler(
+      ctx_,
+      [](JSContext *ctx, JSAtom, JSAtom, int, int, int flags, void *) {
+        if (!(flags & JS_DEBUG_TRACE_DEBUGGER_STMT)) return 0;
+        static const char text[] =
+            "(function () { var keep = []; for (var i = 0; i < 20000; i++)"
+            " keep.push({ i, me: keep }); collect(); collect();"
+            " return keep.length })()";
+        for (int level = 0; level < 2; level++) {
+          JSValue v = JS_EvalInStackFrame(
+              ctx, level, text, sizeof(text) - 1, "<expr>");
+          EXPECT_EQ(valueToString(ctx, v), "20000");
+          JS_FreeValue(ctx, v);
+        }
+        return 0;
+      },
+      nullptr);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "collect",
+      JS_NewCFunction(
+          ctx_,
+          [](JSContext *ctx, JSValueConst, int, JSValueConst *) -> JSValue {
+            JS_RunGC(JS_GetRuntime(ctx));
+            return JS_UNDEFINED;
+          },
+          "collect", 0));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(
+      evalToString(
+          "function Plain() { debugger }\n"
+          "Plain.prototype.name = 'plain';\n"
+          "class Base { constructor() { debugger } get name() { return 'base' } }\n"
+          "class Derived extends Base { constructor() { super(); debugger } }\n"
+          "class Field { v = 7; constructor() { debugger } }\n"
+          "function make(C) { return new C() }\n"
+          "var out = [];\n"
+          "for (var i = 0; i < 3; i++) {\n"
+          "  var a = make(Plain), b = make(Base), c = make(Derived), d = make(Field);\n"
+          "  a.x = b.x = c.x = i;\n"
+          "  out.push(a.name, b.name, c.name, d.v, a.x + b.x + c.x) }\n"
+          "out.join()"),
+      "plain,base,base,7,0,plain,base,base,7,3,plain,base,base,7,6");
+}
+
 #endif  // JS_ENABLE_DEBUGGER
 
 }  // namespace
