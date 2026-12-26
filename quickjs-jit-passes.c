@@ -2077,6 +2077,26 @@ static void unsw_use(UnswOut *o, uint32_t *n)
                     if (u->to[k][i] == g->pool.v[e->preds])
                         x = unsw_node(u, (int)k, old);
             o->phi[old] = x + 1;
+        } else if (jj_at(g, old)->op == J_VOBJ) {
+            /* An object that was not made: it has no value to join, only a name in the records of the ways out, whose fields are joined one by one. */
+            p = *jj_at(g, old);
+            p.block = (uint16_t)o->e;
+            for (i = JN_NONE, k = e->first; k != JN_NONE && jj_at(g, k)->op == J_PHI; k = jj_at(g, k)->next)
+                i = k;
+            p.next = k;
+            id = g->n.n;
+            if (id >= JJ_MAX_NODES || !jj_push(g->a, &g->n, p)) {
+                g->failed = 1;
+                g->why = "too much code";
+                return;
+            }
+            g->reason[id] = 0;
+            g->blame[id] = 0;
+            if (i == JN_NONE)
+                g->b.v[o->e].first = id;
+            else
+                jj_at(g, i)->next = id;
+            o->phi[old] = id + 1;
         } else {
             start = g->pool.n;
             for (k = 0; k < 2; k++) {
