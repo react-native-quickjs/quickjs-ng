@@ -3972,7 +3972,20 @@ __attribute__((destructor)) static void spl_cnt_dump(void){ static const char *n
 #endif
 extern JSObject **y_roots; extern uint32_t y_roots_n, y_roots_cap;
 void qjs_y_note_slow(void *p);
-static inline __attribute__((always_inline)) void y_note(void *p) { if (unlikely(y_roots_n >= y_roots_cap)) qjs_y_note_slow(p); else y_roots[y_roots_n++] = p; }
+/* A nursery cell that is in the table of roots already: the bit that says "on the zero-count table" for every other object, where no nursery cell is. It
+   is cleared when the cell leaves the nursery. */
+#define Y_NOTED(p) (js_rc(p)->in_zct)
+static inline __attribute__((always_inline)) void y_note(void *p)
+{
+    if (Y_NOTED(p))
+        return;
+    if (unlikely(y_roots_n >= y_roots_cap)) {
+        qjs_y_note_slow(p);
+    } else {
+        Y_NOTED(p) = 1;
+        y_roots[y_roots_n++] = p;
+    }
+}
 #ifdef Y_OFF
 #define Y_YOUNG(p) 0
 #else
@@ -4000,12 +4013,14 @@ static __attribute__((noinline, preserve_all)) void y_dup_young(void *p)
 {
     if (unlikely(y_formless))
         y_promote_kept(p);
-    else if (Y_RCN(JS_REF_COUNT(p)) > 2)
+    else if (Y_RCN(JS_REF_COUNT(p)) > 2 || Y_NOTED(p))
         return;
-    else if (unlikely(y_roots_n >= y_roots_cap))
+    else if (unlikely(y_roots_n >= y_roots_cap)) {
         y_note_kept(p);
-    else
+    } else {
+        Y_NOTED(p) = 1;
         y_roots[y_roots_n++] = p;
+    }
 }
 static inline __attribute__((always_inline)) JSValue js_dup(JSValueConst v)
 {
@@ -6237,6 +6252,7 @@ void qjs_y_note_slow(void *p) {
     if (y_roots_n >= y_roots_sz && !y_table_room(&y_roots, &y_roots_sz, y_roots_n + 1, 65536))
         y_roots_compact();
     y_roots_cap = y_sites_on() ? 0 : y_roots_sz;
+    Y_NOTED(p) = 1;
     y_roots[y_roots_n++] = p;
 }
 /* Whether reconciles are paced by allocation pressure alone, because compiled code allocates (nursery cells never reach the zero-count table, and
@@ -6292,6 +6308,8 @@ static void y_roots_compact(void)
         if (Y_IS(p) && Y_RCN(JS_REF_COUNT(p)) > 0 && !js_rc(p)->mark) {
             js_rc(p)->mark = 1;
             y_roots[n++] = p;
+        } else if (Y_YOUNG(p) && !js_rc(p)->mark) {
+            Y_NOTED(p) = 0;
         }
     }
     for (i = 0; i < n; i++)
@@ -6741,6 +6759,7 @@ static __attribute__((noinline)) void y_promote_var(JSVarRef *c)
     y_site_promoted(*(uint32_t *)p);
     JS_REF_COUNT(p) = Y_RCN(JS_REF_COUNT(p));
     js_rc(p)->mark = 0;
+    Y_NOTED(p) = 0;
     Y_CHUNK_OF(p)->ymode = 2;
     Y_KIND(p) = 0x40;
     js_dup(c->value);
@@ -6753,6 +6772,7 @@ static inline void y_promote_cell(JSObject *p) {
     y_site_promoted(*(uint32_t *)p); JSShapeProperty *pr = get_shape_prop(sh); int j;
     JS_REF_COUNT(p) = Y_RCN(JS_REF_COUNT(p));
     js_rc(p)->mark = 0;
+    Y_NOTED(p) = 0;
     Y_CHUNK_OF(p)->ymode = 2;
     Y_KIND(p) = 0x40;
     for (j = 0; j < sh->prop_count; j++, pr++) {
@@ -15647,6 +15667,7 @@ static void y_collect(JSRuntime *rt)
             JS_REF_COUNT(p->shape)++;
         JS_REF_COUNT(p) = Y_RCN(JS_REF_COUNT(p));
         js_rc(p)->mark = 0;
+        Y_NOTED(p) = 0;
         list_add_tail(&p->header.link, &rt->gc_obj_list);
         Y_CHUNK_OF(p)->live++; y_livecells++;
         y_occ_set(Y_CHUNK_OF(p), p);

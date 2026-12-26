@@ -4476,10 +4476,14 @@ JIT_KEEP_STUB(jit_k_poll, jk_poll, JIT_KEEP_THROWS)
 static __attribute__((noinline, preserve_all)) void jit_note_full(void *p) { qjs_y_note_slow(p); }
 static __attribute__((noinline, preserve_all)) void jit_note(void *p)
 {
-    if (unlikely(y_roots_n >= y_roots_cap))
+    if (Y_NOTED(p))
+        return;
+    if (unlikely(y_roots_n >= y_roots_cap)) {
         jit_note_full(p);
-    else
+    } else {
+        Y_NOTED(p) = 1;
         y_roots[y_roots_n++] = p;
+    }
 }
 static __attribute__((naked, noinline)) void jit_k_note(void)
 {
