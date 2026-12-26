@@ -59328,6 +59328,7 @@ typedef struct JSParseState {
     uint32_t home_uses; /* `super` and direct eval calls read so far: a method whose text adds none needs no home object */
     bool is_module; /* parsing a module */
     bool allow_html_comments;
+    bool compile_only; /* what is made can be written to a file */
     struct JSParenMemo *paren_memo; /* js_parse_skip_parens_token results, by the position of the '(', '[' or '{' */
     uint32_t paren_memo_mask, paren_memo_count;
     uint32_t paren_memo_from; /* where the last scan began: the parse is there, and asks for nothing before it, or for little */
@@ -65351,7 +65352,7 @@ static int js_parse_plain_elements(JSParseState *s, bool *pmade)
     JSValue *tab = NULL, val, arr;
     int n = 0, size = 0, i, idx;
     /* in a bytecode file a string is an atom of the file, which a constant would have again */
-    const bool strings = s->cur_func->lower_late;
+    const bool strings = !s->compile_only;
 
     *pmade = false;
     for (;;) {
@@ -98334,7 +98335,10 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fd->is_strict_mode = is_strict_mode;
 #if QJS_REGVM
     fd->regvm_fast = js_compile_fast(ctx->rt, flags);
-    fd->lower_late = !(flags & JS_EVAL_FLAG_COMPILE_ONLY);
+    /* The optimized program of a file is made at once. With the fast mode it is the same whenever it is made: JS_WriteObject or the first
+       call does. */
+    fd->lower_late = !(flags & JS_EVAL_FLAG_COMPILE_ONLY) || fd->regvm_fast;
+    s->compile_only = (flags & JS_EVAL_FLAG_COMPILE_ONLY) != 0;
 #endif
     fd->func_name = JS_DupAtom(ctx, JS_ATOM__eval_);
     if (b) {

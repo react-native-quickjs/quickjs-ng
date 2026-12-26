@@ -2635,6 +2635,11 @@ static void write_object_oom(void)
         assert(want);
         for (n = 0; !got; n++) {
             assert(n < 10000);
+            if (n % 2) { /* its functions wait: the write gives them their programs */
+                JS_FreeValue(ctx, obj);
+                obj = JS_Eval(ctx, cases[i].src, strlen(cases[i].src), "a", cases[i].eval);
+                assert(!JS_IsException(obj));
+            }
             allocs_failed = 0;
             allocs_left = n;
             got = JS_WriteObject(ctx, &len, obj, cases[i].write);
