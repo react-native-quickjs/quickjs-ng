@@ -959,10 +959,6 @@ struct JSRuntime {
     JSAtomStruct *forin_key;
     uint32_t noenum_gen; /* moves when a property's enumerable bit changes (JSShape.noenum_gen) */
 
-    /* The atom of a string that is an atom's own string, by the string's address
-       (js_get_atom_index without its hash-chain walk). JS_FreeAtomStruct clears
-       the entry of the string it frees, so an entry never names a dead string. */
-    struct { JSAtomStruct *str; JSAtom atom; } key_atom[1024];
 
     /* Memo for js_for_in_try_pin's O(properties) admission scan. The verdict is
        a property of the shape, so one entry serves every object of that shape.
@@ -2052,7 +2048,8 @@ struct JSString {
     uint32_t hash_next; /* atom_index for JS_ATOM_TYPE_SYMBOL; of a string that is no atom: with the top bit its Map hash (map_hash_string),
                            else, when `hash` is 1, the bytes its block has for characters (regvm_accum_room), 0 when not known */
     union {
-        JSWeakRefRecord *first_weak_ref; /* of an atom */
+        JSWeakRefRecord *first_weak_ref; /* of an atom that is a symbol, but not one of Symbol.for */
+        JSAtom atom_index; /* of any other atom: its own number */
         uintptr_t maker; /* of any other string whose `hash` is 1: the activation that made it (regvm_accum_made) */
     };
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
@@ -9092,25 +9089,11 @@ static JSAtomKindEnum JS_AtomGetKind(JSContext *ctx, JSAtom v)
     return (JSAtomKindEnum){-1}; // pacify compiler
 }
 
-static JSAtom js_get_atom_index(JSRuntime *rt, JSAtomStruct *p)
+static inline JSAtom js_get_atom_index(JSRuntime *rt, JSAtomStruct *p)
 {
-    uint32_t i = p->hash_next;  /* atom_index */
-    if (p->atom_type != JS_ATOM_TYPE_SYMBOL) {
-        JSAtomStruct *p1;
-        uint32_t ka = (((uintptr_t)p >> 5) ^ ((uintptr_t)p >> 15)) & 1023;
+    JSAtom i = p->atom_type != JS_ATOM_TYPE_SYMBOL ? p->atom_index : p->hash_next;
 
-        if (likely(rt->key_atom[ka].str == p))
-            return rt->key_atom[ka].atom;
-        i = rt->atom_hash[p->hash & (rt->atom_hash_size - 1)];
-        p1 = rt->atom_array[i];
-        while (p1 != p) {
-            assert(i != 0);
-            i = p1->hash_next;
-            p1 = rt->atom_array[i];
-        }
-        rt->key_atom[ka].str = p;
-        rt->key_atom[ka].atom = i;
-    }
+    assert(rt->atom_array[i] == p);
     return i;
 }
 
@@ -9254,6 +9237,7 @@ static JSAtom __JS_NewAtom(JSRuntime *rt, JSString *str, int atom_type)
     rt->atom_count++;
 
     if (atom_type != JS_ATOM_TYPE_SYMBOL) {
+        p->atom_index = i;
         p->hash_next = rt->atom_hash[h1];
         rt->atom_hash[h1] = i;
         if (unlikely(rt->atom_count >= rt->atom_count_resize))
@@ -9352,11 +9336,6 @@ static void JS_FreeAtomStruct(JSRuntime *rt, JSAtomStruct *p)
 {
     uint32_t i = p->hash_next;  /* atom_index */
     rt->aot_atom_free_epoch++;
-    {
-        uint32_t ka = (((uintptr_t)p >> 5) ^ ((uintptr_t)p >> 15)) & 1023;
-        if (rt->key_atom[ka].str == p)
-            rt->key_atom[ka].str = NULL;
-    }
     if (p->atom_type != JS_ATOM_TYPE_SYMBOL) {
         JSAtomStruct *p0, *p1;
         uint32_t h0;
@@ -9382,7 +9361,9 @@ static void JS_FreeAtomStruct(JSRuntime *rt, JSAtomStruct *p)
     /* insert in free atom list */
     rt->atom_array[i] = atom_set_free(rt->atom_free_index);
     rt->atom_free_index = i;
-    if (unlikely(p->first_weak_ref)) {
+    if (p->atom_type != JS_ATOM_TYPE_SYMBOL) {
+        p->first_weak_ref = NULL;       /* it may go on as a string: the number was in this place */
+    } else if (unlikely(p->first_weak_ref)) {
         JSWeakRefRecord *wh = p->first_weak_ref;
         p->first_weak_ref = NULL;
         reset_weak_ref(rt, wh);
@@ -125965,6 +125946,7 @@ static JSWeakRefRecord **get_first_weak_ref(JSRuntime *rt, JSValueConst key)
         case JS_TAG_SYMBOL:
             {
                 JSAtomStruct *p = JS_VALUE_GET_PTR(key);
+                assert(p->atom_type == JS_ATOM_TYPE_SYMBOL);
                 return &p->first_weak_ref;
             }
             break;
