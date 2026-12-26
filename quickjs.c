@@ -1779,6 +1779,7 @@ struct JSContext {
     JSObject *delegate_result;
     uint32_t gen_iter_epoch;
     bool gen_iter_known;
+    JSShape *desc_shape;  /* of the descriptor of a data property ({value, writable, enumerable, configurable}), made on first use */
     JSShape *iter_result_shape;  /* shape of an iterator result object ({value, done}), made on first use */
     /* Empty shape of plain objects ({} and new Object()). Held so it stays in
        the shape hash table: otherwise it is freed whenever its last object
@@ -7922,6 +7923,8 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
     for (i = 0; i < (int)countof(ctx->closure_shape); i++)
         if (ctx->closure_shape[i])
             mark_func(rt, &ctx->closure_shape[i]->header);
+    if (ctx->desc_shape)
+        mark_func(rt, &ctx->desc_shape->header);
 }
 
 static void js_gv_cell_invalidate(JSRuntime *rt);
@@ -8033,6 +8036,7 @@ void JS_FreeContext(JSContext *ctx)
         JS_FreeValue(ctx, ctx->re_species);
 #if QJS_JIT
     if (ctx->re_text) {
+    js_free_shape_null(ctx->rt, ctx->desc_shape);
         for (i = 0; i < JS_RE_TEXT_SLOTS; i++) {
             JS_FreeValue(ctx, ctx->re_text[i].pattern);
             JS_FreeValue(ctx, ctx->re_text[i].flags);
@@ -104416,6 +104420,18 @@ static JSValue js_object_getOwnPropertyDescriptor(JSContext *ctx, JSValueConst t
     JS_FreeAtom(ctx, atom);
     JS_FreeValue(ctx, obj);
     return ret;
+        if (res && !(desc.flags & JS_PROP_GETSET) && ctx->desc_shape != NULL) {
+            JSProperty props[4];
+
+            props[0].u.value = desc.value;
+            props[1].u.value = js_bool(desc.flags & JS_PROP_WRITABLE);
+            props[2].u.value = js_bool(desc.flags & JS_PROP_ENUMERABLE);
+            props[3].u.value = js_bool(desc.flags & JS_PROP_CONFIGURABLE);
+            JS_FreeAtom(ctx, atom);
+            JS_FreeValue(ctx, obj);
+            /* a failed allocation frees the shape reference and the values itself */
+            return JS_NewObjectFromShape(ctx, js_dup_shape(ctx->desc_shape), JS_CLASS_OBJECT, props);
+        }
 
 exception1:
     js_free_desc(ctx, &desc);
@@ -104439,6 +104455,8 @@ static JSValue js_object_getOwnPropertyDescriptors(JSContext *ctx, JSValueConst 
     obj = JS_ToObject(ctx, argv[0]);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
+            if (!(desc.flags & JS_PROP_GETSET) && JS_VALUE_GET_OBJ(ret)->shape->is_hashed)
+                ctx->desc_shape = js_dup_shape(JS_VALUE_GET_OBJ(ret)->shape);
 
     p = JS_VALUE_GET_OBJ(obj);
     if (JS_GetOwnPropertyNamesInternal(ctx, &props, &len, p,
