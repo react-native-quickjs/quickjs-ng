@@ -1406,17 +1406,7 @@ static void js_skim_free(JSContext *ctx, JSSkim *k)
 
 static JSSkim *js_skim_new(JSContext *ctx)
 {
-    JSSkim *k = js_mallocz(ctx, sizeof(*k));
-
-    if (!k)
-        return NULL;
-    k->hash_mask = 255;
-    k->hash = js_mallocz(ctx, sizeof(k->hash[0]) * (k->hash_mask + 1));
-    if (!k->hash) {
-        js_free(ctx, k);
-        return NULL;
-    }
-    return k;
+    return js_mallocz(ctx, sizeof(JSSkim));
 }
 
 static void js_skim_use_inner(JSSkim *k, const JSSkimInner *in, const uint8_t *base)
@@ -1553,6 +1543,12 @@ static int js_skim_body(JSParseState *s, JSFunctionDef *fd)
     if (k->found)
         return skim_take_inner(s, fd, k->found) ? -1 : 1;
 #endif
+    if (!k->hash) { /* the first body: most functions have none in them */
+        k->hash = js_mallocz(ctx, sizeof(k->hash[0]) * 256);
+        if (!k->hash)
+            return -1;
+        k->hash_mask = 255;
+    }
     js_parse_get_pos(s, &pos);
     k->rec_count = k->rec_name_count = 0;
     k->ref_count = k->lex_count = k->var_count = k->depth = k->level = 0;
