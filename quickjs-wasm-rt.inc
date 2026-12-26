@@ -3743,16 +3743,27 @@ static JSValue jw_size(JSContext *ctx, int wide, uint32_t n) { return wide ? JS_
 static int jw_to_u32(JSContext *ctx, JSValueConst v, const char *what, int wide, uint32_t *out)
 {
     double d;
-    int64_t i;
 
     if (wide) {
-        if (JS_ToBigInt64(ctx, &i, v))
+        JSValue b = JS_ToBigInt(ctx, v), u;
+        uint64_t i;
+        int same;
+
+        if (JS_IsException(b))
             return -1;
-        if (i < 0) {
-            JS_ThrowTypeError(ctx, "%s must not be negative", what);
+        /* it is taken modulo 2 ** 64: is it still the same number? */
+        if (JS_ToBigUint64(ctx, &i, b) || JS_IsException(u = JS_NewBigUint64(ctx, i))) {
+            JS_FreeValue(ctx, b);
             return -1;
         }
-        *out = jw_clamp((uint64_t)i);
+        same = js_strict_eq(ctx, b, u);
+        JS_FreeValue(ctx, b);
+        JS_FreeValue(ctx, u);
+        if (!same) {
+            JS_ThrowTypeError(ctx, "%s must be between 0 and 2 ** 64 - 1", what);
+            return -1;
+        }
+        *out = jw_clamp(i);
         return 0;
     }
     if (JS_ToFloat64(ctx, &d, v))

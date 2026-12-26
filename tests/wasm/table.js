@@ -159,4 +159,14 @@ const BAD = 'null function or function signature mismatch', OUT = 'table index i
   throws(() => new WebAssembly.Instance(mod), RangeError);
 }
 
+// indices of 64 bits: all of them, and nothing that is only the same modulo 2 ** 64
+{
+  const t = new WebAssembly.Table({ element: 'anyfunc', address: 'i64', initial: 1n, maximum: 2n ** 64n - 1n });
+  eq(t.get(0n), null);
+  for (const i of [2n ** 64n, -1n, '0x10000000000000000', -(2n ** 64n)])
+    for (const f of [() => t.get(i), () => t.set(i, null), () => t.grow(i)]) throws(f, TypeError);
+  for (const i of [1n, 2n ** 63n, 2n ** 64n - 1n]) throws(() => t.get(i), RangeError);
+  throws(() => new WebAssembly.Memory({ address: 'i64', initial: 2n ** 64n }), TypeError);
+  throws(() => new WebAssembly.Memory({ address: 'i64', initial: 0n, maximum: 2n ** 64n }), TypeError);
+}
 done('table');
