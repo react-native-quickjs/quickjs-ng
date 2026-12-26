@@ -91,7 +91,8 @@ JetStream kind, most of which are not in the profile):
 | `-DQJS_SMALL=ON -DQJS_PROFILE=...` | 3.25 MB | 1.59 MB | -0.5% |
 
 `QJS_SMALL` compiles for size, leaves out functions that nothing calls and, on Linux and Android, the tables for walking the C stack: a crash report
-then shows addresses without the callers inside the engine. Together with a profile it costs no speed, which makes the two the best choice for apps.
+then shows addresses without the callers inside the engine. Together with a profile it costs no speed with the JIT, and about 2% where
+only the interpreter runs, as on iOS, which makes the two the best choice for apps.
 
 - The text form can be read by other versions of Clang than the one that recorded it, for other processors and in other directories. The build
   converts it with the `llvm-profdata` next to the compiler, and goes on without a profile, with a warning, when there is none.
