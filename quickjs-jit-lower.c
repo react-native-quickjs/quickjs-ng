@@ -4660,9 +4660,11 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         }
         gp(l, x->in[1], b);
         a = gp(l, x->in[0], JR_S0);
-        tag_of(l, JR_S1, a);
-        ja_cmpi(A, 0, JR_S1, JJ_TAG_OBJECT);
-        ja_jcc(A, JCC_NE, no);
+        if (x->aux == 0) {                  /* else it is known to be an object */
+            tag_of(l, JR_S1, a);
+            ja_cmpi(A, 0, JR_S1, JJ_TAG_OBJECT);
+            ja_jcc(A, JCC_NE, no);
+        }
         ja_mov(A, JR_S0, a);
         ja_bind(A, loop);
         ja_ld(A, JSZ_64, JR_S1, JR_S0, lay->off_shape);

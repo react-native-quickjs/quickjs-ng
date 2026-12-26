@@ -2905,9 +2905,9 @@ static uint32_t shape_owner(JGraph *g, uint32_t n)
     return n;
 }
 
-enum { SHAPE_FACTS = 12 };
+enum { SHAPE_FACTS = 12, OBJ_FACTS = 16 };
 typedef struct ShapeFact { uint32_t n, op, aux; } ShapeFact;
-typedef struct ShapeFacts { ShapeFact v[SHAPE_FACTS]; uint32_t n, done; } ShapeFacts;
+typedef struct ShapeFacts { ShapeFact v[SHAPE_FACTS]; uint32_t n, done, nobj, obj[OBJ_FACTS]; } ShapeFacts;  /* obj: values that are objects */
 
 static int shape_fact(const ShapeFacts *s, uint32_t n, uint32_t op, uint32_t aux)
 {
@@ -2932,11 +2932,34 @@ static void shape_learn(ShapeFacts *s, uint32_t n, uint32_t op, uint32_t aux)
     s->v[s->n++].aux = aux;
 }
 
+static int obj_fact(JGraph *g, const ShapeFacts *s, uint32_t n)
+{
+    uint32_t i;
+
+    if (jj_at(g, n)->rep == R_OBJ || jj_at(g, n)->type == JT_OBJ)
+        return 1;
+    for (i = 0; i < s->nobj; i++)
+        if (s->obj[i] == n)
+            return 1;
+    return 0;
+}
+
+static void obj_learn(JGraph *g, ShapeFacts *s, uint32_t n)
+{
+    if (obj_fact(g, s, n))
+        return;
+    if (s->nobj == OBJ_FACTS) {
+        memmove(s->obj, s->obj + 1, (OBJ_FACTS - 1) * sizeof(s->obj[0]));
+        s->nobj--;
+    }
+    s->obj[s->nobj++] = n;
+}
+
 /*
  * The builder finds a check again when the one before it dominates this one. Here also those are found that every way to the block has made,
  * each for itself: above all at the start of a loop that makes a call, where the check in front of the loop and the one behind the call
  * leave nothing to be tested. The first walk takes nothing for granted at the start of a loop, the second what the first found at its end.
- * Returns how many checks went.
+ * That a value is an object stays true whatever runs; a branch on `instanceof` or on the tag says it too. Returns how many checks went.
  */
 static uint32_t shape_checks(JGraph *g)
 {
@@ -2945,7 +2968,8 @@ static uint32_t shape_checks(JGraph *g)
 
     for (i = 0; i < g->order.n && any < 2; i++)
         for (c = g->b.v[g->order.v[i]].first; c != JN_NONE; c = jj_at(g, c)->next)
-            any += jj_at(g, c)->op == J_CHECK_SHAPE || jj_at(g, c)->op == J_CHECK_SHAPES || jj_at(g, c)->op == J_SHAPE_IS;
+            any += jj_at(g, c)->op == J_CHECK_SHAPE || jj_at(g, c)->op == J_CHECK_SHAPES || jj_at(g, c)->op == J_SHAPE_IS ||
+                   (jj_at(g, c)->op == J_CHECK_OBJ && !(jj_at(g, c)->flags & NF_KNOWN)) || jj_at(g, c)->op == J_INSTOF;
     if (any < 2 || (out = jj_alloc(g->a, (g->b.n + 1) * sizeof(*out))) == NULL)
         return 0;
     for (turn = 0; turn < 2; turn++) {
@@ -2955,6 +2979,7 @@ static uint32_t shape_checks(JGraph *g)
             ShapeFacts s;
 
             s.n = 0;
+            s.nobj = 0;
             s.done = 1;
             for (k = 0; k < bl->npreds && out[g->pool.v[bl->preds + k]].done; k++)
                 ;
@@ -2967,7 +2992,32 @@ static uint32_t shape_checks(JGraph *g)
                     if (br->op == J_BRANCH && g->b.v[p0].succ[0] == b && g->b.v[p0].succ[1] != b && jj_at(g, br->in[0])->op == J_SHAPE_IS &&
                         jj_at(g, br->in[0])->block == p0)
                         shape_learn(&s, shape_owner(g, jj_at(g, br->in[0])->in[0]), J_CHECK_SHAPE, jj_at(g, br->in[0])->aux);
+                    if (br->op == J_BRANCH && g->b.v[p0].succ[0] != g->b.v[p0].succ[1]) {
+                        const JNode *t = jj_at(g, br->in[0]);
+                        int yes = g->b.v[p0].succ[0] == b;
+
+                        if ((t->op == J_INSTOF && yes) || (t->op == J_TAGCMP && t->aux == (JJ_TAG_OBJECT | (uint32_t)!yes << 8)))
+                            obj_learn(g, &s, shape_owner(g, t->in[0]));
+                    }
                 } else {
+                    for (j = 0; j < out[p0].nobj; j++) {
+                        for (k = 1; k < bl->npreds && obj_fact(g, &out[g->pool.v[bl->preds + k]], out[p0].obj[j]); k++)
+                            ;
+                        if (k == bl->npreds)
+                            obj_learn(g, &s, out[p0].obj[j]);
+                    }
+                    for (c = bl->first; c != JN_NONE && jj_at(g, c)->op == J_PHI; c = jj_at(g, c)->next) {
+                        if (jj_at(g, c)->rep != R_TAG || jj_at(g, c)->in[1] != bl->npreds)
+                            continue;
+                        for (k = 0; k < bl->npreds; k++) {
+                            uint32_t v = shape_owner(g, g->pool.v[jj_at(g, c)->in[0] + k]);
+
+                            if (v != c && !obj_fact(g, &out[g->pool.v[bl->preds + k]], v))
+                                break;
+                        }
+                        if (k == bl->npreds)
+                            obj_learn(g, &s, c);
+                    }
                     for (j = 0; j < out[p0].n; j++) {
                         const ShapeFact *f = &out[p0].v[j];
 
@@ -3003,6 +3053,18 @@ static uint32_t shape_checks(JGraph *g)
                         n->in[0] = JN_NONE;
                         gone++;
                     }
+                } else if (n->op == J_CHECK_OBJ && !(n->flags & NF_KNOWN) && n->aux == 0) {
+                    uint32_t o = shape_owner(g, n->in[0]);
+
+                    if (!obj_fact(g, &s, o)) {
+                        obj_learn(g, &s, o);
+                    } else if (turn == 1) {
+                        n->flags |= NF_KNOWN;
+                        n->snap = JN_NONE;
+                        gone++;
+                    }
+                } else if (n->op == J_INSTOF && turn == 1 && n->aux == 0 && obj_fact(g, &s, shape_owner(g, n->in[0]))) {
+                    n->aux = 1;             /* it needs no test of the tag */
                 } else if (jj_ops[n->op].wr & E_SHAPE) {
                     s.n = 0;
                 }
