@@ -4465,6 +4465,17 @@ int lre_analyze2(const uint8_t *bc_buf, size_t bc_buf_len, LRERequired *out)
         case REOP_not_word_boundary: case REOP_not_word_boundary_i:
         case REOP_set_i32: case REOP_set_char_pos: case REOP_check_advance:
             break;
+        case REOP_loop:
+            /* a body that runs a given number of times, whose counter is set right before it */
+            lre_op_target(code, pos, &target);
+            if (target < (int)entry + 6 || (size_t)target > pos || code[target - 6] != REOP_set_i32 || code[target - 5] != code[pos + 1] ||
+                maxw[target - 6] < 0 || maxw[target - 6] != maxw[target] || get_u32(code + target - 4) > 64) {
+                ok = 0;
+                break;
+            }
+            nw = maxw[target] + (int)get_u32(code + target - 4) * (w - maxw[target]);
+            ok = nw <= 1 << 20;
+            break;
         case REOP_goto: case REOP_split_goto_first: case REOP_split_next_first:
         case REOP_lookahead: case REOP_negative_lookahead:
             lre_op_target(code, pos, &target);
