@@ -2192,7 +2192,7 @@ static void jit_log_open(JSJit *J, JSJitJob *job, JSJitCode *co)
         jit_log_name(J, to, b);
         fprintf(to, " args %d vars %d regs %d bytes %d\n", b->arg_count, b->var_count, regvm_frame_regs(b), b->regvm_len);
         for (pc = 0; jj_decode(&J->lay, b->regvm_code, (uint32_t)b->regvm_len, pc, &ins) >= 0; pc = ins.next) {
-            int k, col, line = b->realm != NULL ? find_line_num(b->realm, b, regvm_line_key(b, pc + 1), &col) : 0;
+            int k, col, line = b->realm != NULL ? find_line_num(b->realm, b, pc + 1, &col) : 0;
 
             fprintf(to, "i %u %u %d %d", pc, ins.op, line, jf != NULL && jf->fb != NULL ? jf->fb[pc] : -1);
             for (k = 0; k < ins.nv; k++)
