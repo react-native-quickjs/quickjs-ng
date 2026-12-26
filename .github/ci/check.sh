@@ -11,9 +11,9 @@ command -v ccache > /dev/null && export CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_C
 command -v ninja > /dev/null && export CMAKE_GENERATOR=Ninja
 
 fail() { echo "  FAIL  $1"; [ -z "$GITHUB_ACTIONS" ] || echo "::error::$name: $1"; bad=1; }
-run() { # WHAT COMMAND...: one test; the end of its output is shown when it fails
+run() { # WHAT COMMAND...: one test; the end of its output and what failed are shown when it fails
     local what=$1 t=$SECONDS; shift
-    if "$@" > "$b/test.log" 2>&1; then echo "  ok    $what ($((SECONDS - t)) s)"; else fail "$what"; tail -40 "$b/test.log"; fi
+    if "$@" > "$b/test.log" 2>&1; then echo "  ok    $what ($((SECONDS - t)) s)"; else fail "$what"; tail -40 "$b/test.log"; grep -a -A5 "^FAIL" "$b/test.log" | head -60; fi
 }
 basic() { # with arguments for the engine tests: for a build whose error texts are others
     run "engine tests" "$b/run-test262$exe" -c tests.conf "$@"
