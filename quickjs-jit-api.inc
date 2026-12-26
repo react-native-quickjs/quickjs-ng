@@ -493,7 +493,8 @@ void JS_SetJITMode(JSRuntime *rt, int mode)
 }
 
 #if QJS_JIT_DEBUG
-/* For tests that say when a function is compiled: 1 watches it from now on, 2 compiles it with what was seen, however little that is.
+/* For tests that say when a function is compiled: 1 watches it from now on, 2 compiles it with what was seen, however little that is,
+   and 2 + 4 * n makes that code leave at every nth check.
    Returns the state it is in: 0 not compiled, 1 watched, 2 with optimized code, 3 refused, -1 not a function of the program. */
 int JS_JITTestFunction(JSContext *ctx, JSValueConst func, int what)
 {
@@ -501,7 +502,9 @@ int JS_JITTestFunction(JSContext *ctx, JSValueConst func, int what)
     JSJit *J = rt->jit;
     JSFunctionBytecode *b;
     JSJitFn *jf;
+    int exits = what >> 2;
 
+    what &= 3;
     if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT || !js_class_has_bytecode(JS_VALUE_GET_OBJ(func)->class_id))
         return -1;
     b = JS_VALUE_GET_OBJ(func)->u.func.function_bytecode;
@@ -526,8 +529,14 @@ int JS_JITTestFunction(JSContext *ctx, JSValueConst func, int what)
             jf->state = JIT_READY;
             js_jit_set_tab(rt, b);
         }
-        if (what == 2 && jf->state == JIT_READY && !jf->no_entry)
+        if (what == 2 && jf->state == JIT_READY && !jf->no_entry) {
+            int before = J->exit_every;
+
+            if (exits > 0)
+                J->exit_every = exits;
             js_jit_request(ctx, b, 0, !jit_unframed(b), NULL);
+            J->exit_every = before;
+        }
     }
     jf = b->jit;
     return jf == NULL || jf->state == JIT_COLD ? 0 : jf->state == JIT_REFUSED ? 3 : b->jit_opt != NULL ? 2 : 1;
