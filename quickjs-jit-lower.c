@@ -4272,6 +4272,24 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
             ja_jcc(A, JCC_EQ, no);
             ja_cmpi(A, 0, JR_S1, JJ_TAG_SYMBOL);
             ja_jcc(A, JCC_EQ, no);
+            if (jj_at(l->g, x->in[1])->type == JT_INT) {
+                /* another integer, or a string */
+                ja_cmpi(A, 0, JR_S1, JJ_TAG_INT);
+                ja_jcc(A, JCC_EQ, no);
+                ja_cmpi(A, 0, JR_S1, JJ_TAG_STRING);
+                ja_jcc(A, JCC_EQ, no);
+            } else if (b != JR_S1 && jj_at(l->g, x->in[0])->type & jj_at(l->g, x->in[1])->type & JT_INT) {
+                uint32_t rest = ja_label(A);
+
+                /* two integers that are not the same one */
+                ja_cmpi(A, 0, JR_S1, JJ_TAG_INT);
+                ja_jcc(A, JCC_NE, rest);
+                tag_of(l, JR_S1, b);
+                ja_cmpi(A, 0, JR_S1, JJ_TAG_INT);
+                ja_jcc(A, JCC_NE, in);
+                ja_jmp(A, no);
+                ja_bind(A, rest);
+            }
             ja_opi(A, JA_SUB, 0, JR_S1, JR_S1, JJ_TAG_BOOL);
             ja_cmpi(A, 0, JR_S1, JJ_TAG_UNDEFINED - JJ_TAG_BOOL);
             ja_jcc(A, JCC_A, in);
@@ -4314,6 +4332,22 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
                 ja_movi(A, d, x->aux ? 1 : 0);
                 ja_jcc(A, JCC_NE, back);
                 both_names(l);
+                ja_jcc(A, JCC_EQ, back);
+                ja_jmp(A, in);
+                ja_bind(A, rest);
+            }
+            if (jj_at(l->g, x->in[1])->type == JT_INT) {
+                ja_cmpi(A, 0, JR_S1, JJ_TAG_INT);
+                ja_jcc(A, JCC_EQ, back);
+                ja_cmpi(A, 0, JR_S1, JJ_TAG_STRING);
+                ja_jcc(A, JCC_EQ, back);
+            } else if (b != JR_S1 && jj_at(l->g, x->in[0])->type & jj_at(l->g, x->in[1])->type & JT_INT) {
+                uint32_t rest = ja_label(A);
+
+                ja_cmpi(A, 0, JR_S1, JJ_TAG_INT);
+                ja_jcc(A, JCC_NE, rest);
+                tag_of(l, JR_S1, b);
+                ja_cmpi(A, 0, JR_S1, JJ_TAG_INT);
                 ja_jcc(A, JCC_EQ, back);
                 ja_jmp(A, in);
                 ja_bind(A, rest);
