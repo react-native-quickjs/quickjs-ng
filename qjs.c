@@ -40,10 +40,20 @@
 #include <mimalloc.h>
 #endif
 
+#if QJS_REGVM
+/* gen/repl.c and gen/standalone.c have the bytecode of the stack VM */
+#include "gen/repl.regvm.h"
+#include "gen/standalone.regvm.h"
+#define qjsc_repl qjsc_repl_regvm
+#define qjsc_repl_size qjsc_repl_regvm_size
+#define qjsc_standalone qjsc_standalone_regvm
+#define qjsc_standalone_size qjsc_standalone_regvm_size
+#else
 extern const uint8_t qjsc_repl[];
 extern const uint32_t qjsc_repl_size;
 extern const uint8_t qjsc_standalone[];
 extern const uint32_t qjsc_standalone_size;
+#endif
 
 #if defined(EMSCRIPTEN) || defined(__wasi__)
 // Standalone executables (the --compile option and detecting/running an

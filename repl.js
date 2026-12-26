@@ -193,6 +193,8 @@ import * as bjson from "qjs:bjson";
     function term_read_handler() {
         var l, i;
         l = os.read(term_fd, term_read_buf.buffer, 0, term_read_buf.length);
+        if (l === 0) /* the end of a file or a pipe: what runs still finishes */
+            os.setReadHandler(term_fd, null);
         for(i = 0; i < l; i++)
             handle_byte(term_read_buf[i]);
     }

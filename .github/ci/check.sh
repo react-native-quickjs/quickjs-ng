@@ -19,6 +19,7 @@ basic() {
     run "engine tests" "$b/run-test262$exe" -c tests.conf
     run "API" "$b/api-test$exe"
     run "regular expressions" "$b/lre-test$exe"
+    run "console" env TMPDIR="$b" sh tests/console.sh "$b/qjs$exe"
 }
 saved() { TMPDIR=$b JOBS=$jobs bash tests/jit/saved.sh "$b/qjs" > "$b/saved.log" 2>&1; cat "$b/saved.log"; grep -q "^saved code" "$b/saved.log" && ! grep -q "^FAIL" "$b/saved.log"; }
 linked() {
