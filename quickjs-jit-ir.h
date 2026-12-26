@@ -608,6 +608,8 @@ enum {
     X(SHAPE_IS, R_BOOL, E_SHAPE, 0, OF_PURE) \
     X(BC_IS, R_BOOL, 0, 0, OF_PURE) /* a function object with this bytecode */ \
     X(SEQ, R_BOOL, 0, 0, OF_PURE | OF_COLD) /* strict equality of any two values; aux: invert */ \
+    X(NAME, R_PTR, 0, 0, OF_PURE | OF_COLD) /* a value that is only compared with names known now: the one string of its text that names of properties\
+       have, or something that is none of those; not counted */ \
     X(HOME, R_TAG, 0, 0, OF_PURE) /* function: the object its `super` starts from, or undefined; it gets that when it is made */ \
     X(ACCESSOR, R_OBJ, E_SLOT, 0, OF_PURE | OF_CHECK) /* property array, object: the getter of the accessor at offset aux & ~1, or its setter (aux & 1); none leaves the code */ \
     X(PROTO, R_OBJ, E_SHAPE, 0, OF_PURE | OF_CHECK) /* object: its prototype; one without leaves the code */ \
@@ -881,7 +883,7 @@ static inline int jj_dominates(JGraph *g, uint32_t a, uint32_t b)
     return a == b;
 }
 
-enum { GF_SUM = 1, GF_BITOP = 2, GF_CALL = 4, GF_MUL = 8, GF_JOIN = 16, GF_WRAP = 32, GF_ROT = 64 };
+enum { GF_SUM = 1, GF_BITOP = 2, GF_CALL = 4, GF_MUL = 8, GF_JOIN = 16, GF_WRAP = 32, GF_ROT = 64, GF_SEQ = 128 };
 
 /* ---- allocation result ---- */
 #define JJ_NOREG 0xff
@@ -1038,7 +1040,7 @@ enum {
     JH_CONST_ARRAY, JH_REGEXP, JH_DEFINE_PRIVATE, JH_INIT_FIELDS,
     /* the frame of a function that has none, because it is built into its caller */
     JH_NEW_CELL, JH_CLOSURE, JH_LOOSE, JH_LEAVE, JH_PARK, JH_LEAVE_ARG, JH_GROW, JH_ELEM_OR, JH_HAS_ELEM, JH_SLOT_OR, JH_TYPEOF_IS, JH_APPLY, JH_APPEND, JH_SPREAD, JH_LIST_ADD, JH_ITER_CURSOR, JH_ITER_OPEN, JH_ITER_STEP, JH_ITER_CLOSE,
-    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_HAS_OWN, JH_HAS_OWN_OF, JH_GEN_NEXT, JH_MAPIT_NEXT, JH_MAP_PAIR, JH_MAP_STEP, JH_CODE_POINT, JH_EMPTY_STR, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_ADD_VAR, JH_ADD_CELL, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_SUBSTR_HERE, JH_EVAL_NAME, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED, JH_CONSTRUCT_PASSED,
+    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_HAS_OWN, JH_HAS_OWN_OF, JH_GEN_NEXT, JH_MAPIT_NEXT, JH_MAP_PAIR, JH_MAP_STEP, JH_CODE_POINT, JH_EMPTY_STR, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_ADD_VAR, JH_ADD_CELL, JH_OWN_VAR, JH_OWN_CELL, JH_OWN_NONE, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_SUBSTR_HERE, JH_EVAL_NAME, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED, JH_CONSTRUCT_PASSED,
     /* double functions */
     JH_FMOD, JH_POW, JH_FLOOR, JH_CEIL, JH_TRUNC, JH_RINT, JH_JSROUND, JH_FMIN, JH_FMAX,
     /* regexp matchers */
@@ -1070,10 +1072,11 @@ enum { JSK_STORE_SLOT, JSK_STORE_ELEM, JSK_GROW, JSK_TRUTHY, JSK_SEQ, JSK_NOTE, 
 #define JSK_CALL_SITES  (1 << 24)       /* the first scratch register has the call's number, and the count of the arguments from here on */
 #define JK_LAST             (1u << 18)      /* in the number of a store: the new value is counted already, and the old one may have its last count */
 #define JK_HOLE             1               /* in the number of JH_K_STORE_ELEM: the result says whether there is a hole, and then nothing was done */
+#define JK_NAME             2               /* the number of JH_K_FLAT for J_NAME */
 #define JK_TICK             (1u << 30)      /* JH_K_POLL, whose number is the site: the loop counts in jit_tick */
 #define JK_SITE_MAX         0x3fffffff
 enum { JIT_POLL_EVERY = 256 };
-_Static_assert(JH_COUNT <= 160, "helper table size");
+_Static_assert(JH_COUNT <= 192, "helper table size");
 
 /* ---- decoding ---- */
 typedef struct JIns {

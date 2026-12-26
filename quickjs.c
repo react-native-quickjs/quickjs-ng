@@ -889,8 +889,8 @@ struct JSRuntime {
        use. */
 #define JS_STRPROTO_HINTS 32
     struct { JSAtom atom; uint32_t idx; } strproto_hint[JS_STRPROTO_HINTS];
-    /* a name this String.prototype does not have, as long as no prototype changes */
-    struct { JSAtom atom; uint32_t epoch; JSObject *proto; } strproto_none[JS_STRPROTO_HINTS];
+    /* a name this String.prototype does not have, as long as no prototype changes; `absent`: nor has an object behind it */
+    struct { JSAtom atom; uint32_t epoch; JSObject *proto; bool absent; } strproto_none[JS_STRPROTO_HINTS];
 #if QJS_DRC
     /* Detached cells whose closure is still in flight (a
        `var loop = function() { ... loop() ... }` self-cycle), collected by
@@ -968,8 +968,9 @@ struct JSRuntime {
        Each slot holds a counted reference, which forces mutations onto the
        clone path, so the shape the memo describes cannot change and its address
        cannot be reused. Direct-mapped by shape address. */
-#define JS_PIN_MEMO_BITS 3
+#define JS_PIN_MEMO_BITS 6
 #define JS_PIN_MEMO_SIZE (1 << JS_PIN_MEMO_BITS)
+#define JS_PIN_MEMO_SLOT(sh) ((uint32_t)((uintptr_t)(sh) >> 4) * 0x9e3779b1u >> (32 - JS_PIN_MEMO_BITS))
     JSShape *pin_memo_shape[JS_PIN_MEMO_SIZE];
     uint8_t pin_memo_ok[JS_PIN_MEMO_SIZE];
 
@@ -1487,6 +1488,7 @@ typedef void (*JSRegRootFn)(void *opaque, JSValue *regs, uint32_t nregs);
 /* Walk one light chain (innermost first). Defined after JSRegRun. */
 #if QJS_REGVM
 static void regvm_light_walk(struct JSRegRun *lf, JSRegRootFn fn, void *opaque);
+static void regvm_record_this(struct JSRegRun *rec, JSRegRootFn fn, void *opaque);
 #endif
 #if QJS_AOT
 static int ss_src; static void regvm_fl_roots(JSRuntime *rt, JSRegRootFn fn, void *opaque);
@@ -1521,6 +1523,8 @@ static void regvm_for_each_root_range(JSRuntime *rt, JSRegRootFn fn,
 #if QJS_REGVM
         if (sf->rv_regs && sf->rv_nregs)
             fn(opaque, sf->rv_regs, sf->rv_nregs);
+        if (sf->rv_rec != NULL)
+            regvm_record_this(sf->rv_rec, fn, opaque);
         regvm_light_walk(regvm_light_head(sf->rv_light), fn, opaque);
 #endif
     }
@@ -10488,11 +10492,7 @@ static void copy_str16(uint16_t *dst, JSString *p, int offset, int len)
     if (p->is_wide_char) {
         memcpy(dst, str16(p) + offset, len * 2);
     } else {
-        const uint8_t *src1 = str8(p) + offset;
-        int i;
-
-        for(i = 0; i < len; i++)
-            dst[i] = src1[i];
+        js_widen(dst, str8(p) + offset, (size_t)len);
     }
 }
 
@@ -13436,6 +13436,7 @@ static JSValue js_new_young_array_room(JSContext *ctx, const JSValue *src, int c
 
     if (!p)
         return JS_MKVAL(JS_TAG_UNINITIALIZED, 0);
+    if (count != 0)         /* `src` is NULL for none */
     memcpy(p->u.array.u.values, src, (size_t)count * sizeof(JSValue));
     return JS_MKPTR(JS_TAG_OBJECT, p);
 }
@@ -15567,6 +15568,7 @@ static inline uint32_t y_slot_queue(YSlotQueue *q, JSValue v, uint32_t sp)
     q->head = (q->head + 1) % Y_PFQ;
     return y_visit_count(w, sp);
 }
+#define Y_AHEAD 32      /* how far ahead the loops that only look at a count fetch: a few cycles an entry, against some hundred for memory */
 static void y_collect(JSRuntime *rt)
 {
     YSlotQueue q;
@@ -15586,7 +15588,7 @@ static void y_collect(JSRuntime *rt)
     y_dold_n = 0;
     for (i = 0; i < rt->zpark_len; i++) {
         JSObject *o = (JSObject *)rt->zpark[i];
-        if (i + 12 < rt->zpark_len) __builtin_prefetch(js_rc(rt->zpark[i + 12]), 1, 3);
+        if (i + Y_AHEAD < rt->zpark_len) __builtin_prefetch(js_rc(rt->zpark[i + Y_AHEAD]), 1, 3);
         if (JS_REF_COUNT(o) == 0 && !js_rc(o)->mark)
             y_dold_hold(o, -1);
     }
@@ -15600,8 +15602,9 @@ static void y_collect(JSRuntime *rt)
     }
     for (i = 0; i < y_roots_n; i++) {
         JSObject *p = y_roots[i];
-        if (i + 12 < y_roots_n) __builtin_prefetch(js_rc(y_roots[i + 12]), 1, 3);
-        if (Y_IS(p) && Y_RCN(JS_REF_COUNT(p)) > 0 && !js_rc(p)->mark) sp = y_stk_push(p, sp);
+        if (i + Y_AHEAD < y_roots_n) __builtin_prefetch(js_rc(y_roots[i + Y_AHEAD]), 1, 3);
+        /* the count first: most cells have none left, and what kind of cell it is may be in the next cache line */
+        if (Y_RCN(JS_REF_COUNT(p)) > 0 && !js_rc(p)->mark && Y_IS(p)) sp = y_stk_push(p, sp);
     }
     y_cnt[14] += y_roots_n; y_cnt[15] += sp;
     if (y_check_on) {
@@ -30892,7 +30895,7 @@ static bool js_for_in_try_pin(JSContext *ctx, JSForInIterator *it, JSObject *p)
     /* Per-shape admission, memoized. Low address bits carry no entropy and are
        shifted off. Both verdicts are recorded so a rejected shape is not
        re-scanned. */
-    slot = (int)(((uintptr_t)sh >> 5) & (JS_PIN_MEMO_SIZE - 1));
+    slot = (int)JS_PIN_MEMO_SLOT(sh);
     if (sh == rt->pin_memo_shape[slot]) {
         ok = rt->pin_memo_ok[slot] != 0;
     } else {
@@ -34750,6 +34753,11 @@ static inline __attribute__((always_inline)) int regvm_num_fast_imm(int sub, con
 #endif
     return regvm_num_fast(sub, *pa, js_int32(imm), out);
 }
+/* regvm_num_fast for an operator read from the instruction: nothing folds, so the instructions of that kind share it. */
+static no_inline int regvm_num_any(int sub, JSValue a, JSValue b, JSValue *out)
+{
+    return regvm_num_fast(sub, a, b, out);
+}
 
 /*
  * Inline numeric unary (neg, plus, inc, dec, not) for an int or a double, as
@@ -35317,6 +35325,7 @@ regvm_string_proto_fill(JSContext *ctx, JSObject *p, JSAtom atom, JSValue *out)
             rt->strproto_none[h].atom = atom;
             rt->strproto_none[h].proto = p;
             rt->strproto_none[h].epoch = rt->chain_epoch;
+            rt->strproto_none[h].absent = o == NULL || (o->is_prototype && e != NULL && e->kind == JS_LOOK_ABSENT);
         }
         if (e == NULL || e->kind == JS_LOOK_GETTER)
             return 0;
@@ -35361,6 +35370,10 @@ regvm_string_proto_get(JSContext *ctx, JSValue recv, JSAtom atom, JSValue *out)
             *out = js_dup(p->prop[idx].u.value);
             return 1;
         }
+    }
+    if (rt->strproto_none[h].atom == atom && rt->strproto_none[h].absent && rt->strproto_none[h].proto == p && rt->strproto_none[h].epoch == rt->chain_epoch) {
+        *out = JS_UNDEFINED;
+        return 1;
     }
     return regvm_string_proto_fill(ctx, p, atom, out);
 }
@@ -36084,6 +36097,19 @@ static inline int regvm_binary_in(JSContext *ctx, struct JSRegRun *f, int sub, J
     return r;
 }
 
+/* js_regvm_binary where the operator is not a constant or the operands are rarely what it takes: one function for all of these. */
+static no_inline __exception int regvm_binary_any(JSContext *ctx, int sub, JSValue a, JSValue b, JSValue *out)
+{
+    return js_regvm_binary(ctx, sub, a, b, out);
+}
+/* The same with the numbers in front. */
+static no_inline __exception int regvm_arith_any(JSContext *ctx, int sub, JSValue a, JSValue b, JSValue *out)
+{
+    if (regvm_num_fast(sub, a, b, out))
+        return 0;
+    return js_regvm_binary(ctx, sub, a, b, out);
+}
+
 /*
  * The in-place string accumulator: `s += x`, where the add's destination is
  * also its left operand. Appends in place when the register provably holds
@@ -36436,10 +36462,6 @@ static int regvm_pair_index(int sub)
     return -1;
 }
 
-static no_inline __exception int regvm_binary_any(JSContext *ctx, int sub, JSValue a, JSValue b, JSValue *out)
-{
-    return js_regvm_binary(ctx, sub, a, b, out);
-}
 
 /* The fused pair at `ip` in the general way: the first operation, then the second on its owned result. */
 static no_inline int regvm_pair_slow(JSContext *ctx, const uint8_t *ip, JSValue *fr, JSValue *pout)
@@ -36734,8 +36756,7 @@ static __exception int regvm_cmp_take(JSContext *ctx, int sub, JSValue a,
         if (likely(e >= 0))
             return e ^ inv;
     }
-    if (!regvm_num_fast(sub, a, b, &out) &&
-        js_regvm_binary(ctx, sub, a, b, &out))
+    if (regvm_arith_any(ctx, sub, a, b, &out))
         return -1;
     inv = regvm_to_bool(ctx, out) ^ inv;
     JS_FreeValue(ctx, out);
@@ -37471,6 +37492,11 @@ static int regvm_debug_eval_light(JSContext *ctx, JSRegRun *lf,
 }
 #endif
 
+/* A light frame entered by `new`: it owns its `this_obj`, and its return
+   applies the this-unless-an-object-was-returned rule. Never set with
+   TRIVIAL_RET. */
+#define REGVM_FLAG_LIGHT_CTOR (1 << 11)
+
 #if QJS_REGVM && (QJS_DRC || QJS_DRC_VALIDATE)
 /* Walk one light chain, innermost first, publishing each frame's register
    window as a root range (registers borrow under DRC). The chain ends at the
@@ -37496,7 +37522,17 @@ static void regvm_light_walk(struct JSRegRun *lf, JSRegRootFn fn, void *opaque)
             n = (uint32_t)b->regvm_reg_count;
         if (lf->fr && n)
             fn(opaque, lf->fr, n);
+        if (lf->flags & REGVM_FLAG_LIGHT_CTOR)
+            fn(opaque, &lf->this_obj, 1);
     }
+}
+
+/* The object that `new` made for the function of this frame. The frame owns it with the count it was made with, which does not keep a nursery object:
+   where the function has no use for `this`, no register names it, and only this shows it to the collector. */
+static void regvm_record_this(struct JSRegRun *rec, JSRegRootFn fn, void *opaque)
+{
+    if (rec->flags & JS_CALL_FLAG_CONSTRUCTOR)
+        fn(opaque, &rec->this_obj, 1);
 }
 #endif
 
@@ -37899,10 +37935,6 @@ static JSValueConst regvm_cur_func(JSRuntime *rt)
 /* The callee's realm is the caller's, so a return can keep `ctx` instead of
    loading `c->b->realm`. */
 #define REGVM_FLAG_SAME_REALM (1 << 10)
-/* A light frame entered by `new`: it owns its `this_obj`, and its return
-   applies the this-unless-an-object-was-returned rule. Never set with
-   TRIVIAL_RET. */
-#define REGVM_FLAG_LIGHT_CTOR (1 << 11)
 /* A light frame entered from compiled code, which is a C caller rather than a
    threaded handler: its `return` hands the value back to that C frame instead
    of tail-calling into a caller's dispatch. */
@@ -38562,7 +38594,7 @@ extern uint8_t *REGVM_CC J_TARGET(REGVM_ARGS) __attribute__((visibility("hidden"
 #define T_FAST_SHAPE(SUB_, SZ_, SLOW_) do { \
         int _d = T_REG(1); \
         JSValue _out; \
-        if (likely(regvm_num_fast_at(SUB_, &FR(T_REG(4)), &FR(T_REG(6)), &_out))) { \
+        if (likely(regvm_num_any(SUB_, FR(T_REG(4)), FR(T_REG(6)), &_out))) { \
             T_SET_NEXT_B(_d, _out, SZ_); \
         } \
         __attribute__((musttail)) return SLOW_(REGVM_PASS); \
@@ -41638,7 +41670,7 @@ static uint8_t *REGVM_CC regvm_t_binary_loc_reg(REGVM_ARGS)
     int rc = T_REG(6);
     JSValue out;
 
-    if (likely(regvm_num_fast(sub, f->var_buf[ls], FR(rc), &out))) {
+    if (likely(regvm_num_any(sub, f->var_buf[ls], FR(rc), &out))) {
         T_SET_NEXT_B(d, out, T_SZ_RBUR);
     }
     __attribute__((musttail)) return regvm_t_binary_loc_reg_slow(REGVM_PASS);
@@ -41654,7 +41686,7 @@ static uint8_t *REGVM_CC regvm_t_binary_reg_loc(REGVM_ARGS)
     int rs = T_REG(6);
     JSValue out;
 
-    if (likely(regvm_num_fast(sub, FR(rc), f->var_buf[rs], &out))) {
+    if (likely(regvm_num_any(sub, FR(rc), f->var_buf[rs], &out))) {
         T_SET_NEXT_B(d, out, T_SZ_RBRU);
     }
     __attribute__((musttail)) return regvm_t_binary_reg_loc_slow(REGVM_PASS);
@@ -41670,7 +41702,7 @@ static uint8_t *REGVM_CC regvm_t_binary_loc_loc(REGVM_ARGS)
     int rs = T_REG(6);
     JSValue out;
 
-    if (likely(regvm_num_fast(sub, f->var_buf[ls], f->var_buf[rs], &out))) {
+    if (likely(regvm_num_any(sub, f->var_buf[ls], f->var_buf[rs], &out))) {
         T_SET_NEXT_B(d, out, T_SZ_RBUU);
     }
     __attribute__((musttail)) return regvm_t_binary_loc_loc_slow(REGVM_PASS);
@@ -43413,7 +43445,7 @@ static uint8_t *REGVM_CC regvm_t_binary_cpool(REGVM_ARGS)
     /* the engine call can coerce with valueOf/toString */
     REGVM_CAPTURE_IP();
     if (kind == REG_CONST_CPOOL) {
-        if (!regvm_num_fast(sub, FR(a), f->b->cpool[idx], &out)) {
+        if (!regvm_num_any(sub, FR(a), f->b->cpool[idx], &out)) {
             if (sub == REG_BIN_ADD) {
                 int ar = regvm_accum_append(ctx, f, f->b, fr, f->arg_buf, f->argc,
                                             (int)(d / (int)sizeof(JSValue)),
@@ -43443,7 +43475,7 @@ static uint8_t *REGVM_CC regvm_t_binary_cpool(REGVM_ARGS)
             }
         }
         REGVM_CAPTURE_IP();
-        if (!regvm_num_fast(sub, FR(a), cst, &out) &&
+        if (!regvm_num_any(sub, FR(a), cst, &out) &&
             regvm_binary_in(ctx, f, sub, FR(a), cst, &out)) {
             JS_FreeValue(ctx, cst);
             T_FAIL();
@@ -44412,17 +44444,14 @@ static inline void regvm_store_intermediate_f64(JSRuntime *rt, JSValue *slot, do
         int da = T_REG(7); \
         int c = T_REG(9); \
         JSValue t, r; \
-        if (!regvm_num_fast(REG_BIN_MUL, FR(x), FR(y), &t) && \
-            js_regvm_binary(ctx, REG_BIN_MUL, FR(x), FR(y), &t)) \
+        if (regvm_arith_any(ctx, REG_BIN_MUL, FR(x), FR(y), &t)) \
             T_FAIL(); \
         regvm_store_owned(ctx->rt, &FR(dm), t); \
         if (rev) { \
-            if (!regvm_num_fast(sub2, FR(c), FR(dm), &r) && \
-                js_regvm_binary(ctx, sub2, FR(c), FR(dm), &r)) \
+            if (regvm_arith_any(ctx, sub2, FR(c), FR(dm), &r)) \
                 T_FAIL(); \
         } else { \
-            if (!regvm_num_fast(sub2, FR(dm), FR(c), &r) && \
-                js_regvm_binary(ctx, sub2, FR(dm), FR(c), &r)) \
+            if (regvm_arith_any(ctx, sub2, FR(dm), FR(c), &r)) \
                 T_FAIL(); \
         } \
         T_SET_NEXT_P(da, r, T_SZ_RRRRR); \
@@ -46037,9 +46066,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_local_rmw_branch_slow
         if (js_regvm_unary(ctx, sub & ~REG_RMW_UNARY, f->var_buf[slot], &out))
             T_FAIL();
     REGVM_CAPTURE_IP();
-    } else if (!regvm_num_fast(sub, f->var_buf[slot], js_int32(imm), &out) &&
-               js_regvm_binary(ctx, sub, f->var_buf[slot], js_int32(imm),
-                               &out)) {
+    } else if (regvm_arith_any(ctx, sub, f->var_buf[slot], js_int32(imm), &out)) {
         T_FAIL();
     }
     set_value(ctx, &f->var_buf[slot], out);
@@ -62527,7 +62554,7 @@ static void emit_source_loc_debug(JSParseState *s)
 #endif
 }
 
-static void emit_op(JSParseState *s, uint8_t val)
+static no_inline void emit_op(JSParseState *s, uint8_t val)
 {
     JSFunctionDef *fd = s->cur_func;
     DynBuf *bc = &fd->byte_code;
@@ -99532,8 +99559,11 @@ static JSEvalKept *js_eval_look(JSContext *ctx, JSValueConst val, bool *phit)
     h = hash_string(p, 1);
     e = &rt->evals[(h ^ h >> 16) & (JS_EVALS - 1)];
     if (e->hash == h && e->len == len && e->wide == p->is_wide_char) {
-        if (e->ctx == ctx && e->fast == rt->compile_mode && !JS_IsUndefined(e->fn))
-            *phit = memcmp(strv(JS_VALUE_GET_STRING(e->text)), strv(p), (size_t)len << p->is_wide_char) == 0;
+        if (e->ctx == ctx && e->fast == rt->compile_mode && !JS_IsUndefined(e->fn)) {
+            JSString *t = JS_VALUE_GET_STRING(e->text);     /* of an earlier text, until the program of this one is there */
+
+            *phit = t->len == len && t->is_wide_char == p->is_wide_char && memcmp(strv(t), strv(p), (size_t)len << p->is_wide_char) == 0;
+        }
         return e;
     }
     e->hash = h;
@@ -108332,7 +108362,8 @@ static bool js_array_species_is_default(JSContext *ctx, JSValueConst obj)
         /* it has nothing but a length: the two places are where the last lookups found them */
         JSLookEntry *e = js_look(ctx->rt, p, JS_ATOM_constructor);
 
-        if (likely(e != NULL && e->kind == JS_LOOK_DATA && e->holder == proto) && js_look_prop(e, p)->u.value == JS_MKPTR(JS_TAG_OBJECT, ac) &&
+        if (likely(e != NULL && e->kind == JS_LOOK_DATA && e->holder == proto) && JS_IsObject(js_look_prop(e, p)->u.value) &&
+            JS_VALUE_GET_OBJ(js_look_prop(e, p)->u.value) == ac &&
             (e = js_look(ctx->rt, ac, JS_ATOM_Symbol_species)) != NULL && e->kind == JS_LOOK_GETTER && e->holder == NULL &&
             (getter = JS_PR_GS(js_look_prop(e, ac)).getter) != NULL && getter->class_id == JS_CLASS_C_FUNCTION &&
             getter->u.cfunc.cproto == JS_CFUNC_getter && getter->u.cfunc.c_function.getter == js_get_this)
@@ -119053,20 +119084,102 @@ done:
     return ret;
 }
 
+/* How often the unit `c` is among the `n` at `s`. */
+static uint32_t js_count_byte(const uint8_t *s, uint32_t n, uint8_t c)
+{
+    uint32_t i = 0, j, sum = 0;
+
+    for (; i + 192 <= n; i += 192) {
+        uint8_t k = 0;
+
+        for (j = 0; j < 192; j++)
+            k += s[i + j] == c;
+        sum += k;
+    }
+    for (; i < n; i++)
+        sum += s[i] == c;
+    return sum;
+}
+
+#define JS_ARRAY_ALL_MAX 1024      /* as many as an array of the nursery can have */
+/* The array of all matches of a global pattern that is one 8-bit character: they are only counted. JS_UNINITIALIZED: it is another pattern or
+   text. */
+static JSValue js_regexp_match_all_char(JSContext *ctx, JSRegExp *re, JSString *sp)
+{
+    uint8_t *capture[JS_REGEXP_CAPTURE_STACK_SIZE], **cap = capture;
+    JSRegExpExecData ed;
+    JSValue tab[JS_ARRAY_ALL_MAX], v, r;
+    const uint8_t *s;
+    uint32_t i, n;
+    int c;
+
+    if (sp->is_wide_char || unlikely(re_st_on) ||
+        lre_get_alloc_count(str8(re->bytecode)) > JS_REGEXP_CAPTURE_STACK_SIZE)
+        return JS_UNINITIALIZED;
+    js_regexp_exec_data_init(&ed, re, 1);
+    if (ed.strategy != JS_REGEXP_MATCH_ATOM)
+        return JS_UNINITIALIZED;
+    if (ed.metadata[LRE_META_FLAGS_OFFSET] & LRE_META_FLAG_SOURCE) {
+        if (re->pattern->len != 1)
+            return JS_UNINITIALIZED;
+        c = string_get(re->pattern, 0);
+    } else {
+        if (ed.metadata[LRE_META_ENCODING_OFFSET] || get_u32(ed.metadata + LRE_META_LENGTH_OFFSET) != 1)
+            return JS_UNINITIALIZED;
+        c = ed.metadata[LRE_META_HEADER_LEN];
+    }
+    if (c > 0xff)
+        return JS_NULL;
+    s = str8(sp);
+    n = js_count_byte(s, sp->len, (uint8_t)c);
+    if (n == 0)
+        return JS_NULL;
+    for (i = sp->len; s[--i] != c;)
+        ;
+    cap[0] = (uint8_t *)s + i;
+    cap[1] = (uint8_t *)s + i + 1;
+    js_regexp_legacy_update(ctx, cap, &ed, re, sp);
+    v = js_new_string_char(ctx, c);
+    if (JS_IsException(v))
+        return v;
+    if (n <= countof(tab)) {
+        for (i = 0; i < n; i++)
+            tab[i] = v;
+        r = js_create_array(ctx, (int)n, vc(tab));
+    } else {
+        r = js_allocate_fast_array(ctx, n);
+        if (!JS_IsException(r)) {
+            JSValue *d = JS_ARR_VALS(JS_VALUE_GET_OBJ(r));
+
+            for (i = 0; i < n; i++)
+                d[i] = v;
+            JS_REF_COUNT(JS_VALUE_GET_PTR(v)) += (int)n;
+        }
+    }
+    JS_FreeValue(ctx, v);
+    return r;
+}
+
 /* RegExp.prototype[Symbol.match] of a pristine global RegExp */
 static JSValue js_regexp_match_global_fast(JSContext *ctx, JSObject *rxo,
                                            JSValueConst S)
 {
     JSRegExp *re = &rxo->u.regexp;
     const uint8_t *bc = str8(re->bytecode);
-    int flags = lre_get_flags(bc);
+    int flags = lre_get_flags(bc), ncap = lre_get_capture_count(bc);
     JSString *sp = JS_VALUE_GET_STRING(S);
     JSReMatches m;
-    JSValue A = JS_EXCEPTION, sub;
-    size_t i;
+    JSValue A = JS_EXCEPTION, tab[64], *v = tab;
+    size_t i = 0;
 
-    js_re_matches_init(&m, ctx, lre_get_capture_count(bc));
     rxo->prop[0].u.value = js_int32(0);
+    if (ncap == 1 && !(flags & LRE_FLAG_STICKY)) {
+        A = js_regexp_match_all_char(ctx, re, sp);
+        if (!JS_IsUninitialized(A))
+            return A;
+        A = JS_EXCEPTION;
+    }
+    js_re_matches_init(&m, ctx, ncap);
     if (js_regexp_match_loop(ctx, re, sp, true,
                              (flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0,
                              &m))
@@ -119075,21 +119188,22 @@ static JSValue js_regexp_match_global_fast(JSContext *ctx, JSObject *rxo,
         A = JS_NULL;
         goto done;
     }
-    A = JS_NewArray(ctx);
-    if (JS_IsException(A))
+    if (m.n > countof(tab) && !(v = js_malloc(ctx, m.n * sizeof(*v)))) {
+        v = tab;
         goto done;
-    for (i = 0; i < m.n; i++) {
-        const int32_t *e = m.v + i * m.stride;
-        sub = js_sub_string(ctx, sp, e[0], e[1]);
-        if (JS_IsException(sub) ||
-            JS_DefinePropertyValueInt64(ctx, A, i, sub,
-                                        JS_PROP_C_W_E | JS_PROP_THROW) < 0) {
-            JS_FreeValue(ctx, A);
-            A = JS_EXCEPTION;
-            goto done;
-        }
     }
+    for (; i < m.n; i++) {
+        const int32_t *e = m.v + i * m.stride;
+        v[i] = js_sub_string(ctx, sp, e[0], e[1]);
+        if (JS_IsException(v[i]))
+            goto done;
+    }
+    A = js_create_array(ctx, (int)m.n, vc(v));
 done:
+    while (i > 0)
+        JS_FreeValue(ctx, v[--i]);
+    if (v != tab)
+        js_free(ctx, v);
     js_re_matches_free(&m);
     return A;
 }

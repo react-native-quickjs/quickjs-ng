@@ -1133,7 +1133,35 @@ static inline void js_u16x8_store_bytes(void *p, js_u16x8 v)
 }
 /* The index of the first of 16 bytes that is not ASCII, 16 when all are. */
 static inline int js_u8x16_ascii(js_u8x16 v) { return js_u8x16_first((js_u8x16)((js_i8x16)v < (js_i8x16){ 0 })); }
+/* `n` characters of 8 bits as ones of 16 bits: 8 at a time, the last 8 over some of those before. */
+static inline void js_widen(uint16_t *d, const uint8_t *s, size_t n)
+{
+    size_t i;
+
+    if (n >= 8) {
+        for (i = 0;; i += 8) {
+            if (i > n - 8)
+                i = n - 8;
+#if defined(__SSE2__)
+            _mm_storeu_si128((__m128i *)(d + i), _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(s + i)), _mm_setzero_si128()));
+#else
+            vst1q_u16(d + i, vmovl_u8(vld1_u8(s + i)));
+#endif
+            if (i == n - 8)
+                return;
+        }
+    }
+    for (i = 0; i < n; i++)
+        d[i] = s[i];
+}
 #endif /* JS_SIMD */
+#ifndef JS_SIMD
+static inline void js_widen(uint16_t *d, const uint8_t *s, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        d[i] = s[i];
+}
+#endif
 
 /* The index of the first of the n units at s that is c, or -1. */
 static inline int js_u16_find(const uint16_t *s, uint32_t c, int n)

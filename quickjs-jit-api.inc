@@ -297,6 +297,8 @@ static void js_jit_stop(JSRuntime *rt)
         JS_FreeValueRT(rt, J->mapit_spare[i]);
         J->mapit_spare[i] = JS_UNDEFINED;
     }
+    for (i = 0; i < JIT_PAIRS; i++)
+        jit_pair_drop(rt, &J->pair[i]);
     if (J->held_at == J->ncollect)
         js_drc_reconcile(rt);           /* objects of the nursery have shapes that only the table holds */
     jit_drop_held(rt);

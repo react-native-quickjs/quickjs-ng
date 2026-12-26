@@ -2074,6 +2074,10 @@ static int keep_cold(L *l, LCold *c, const JNode *x, int here)
         keep_call(l, JH_K_FLAT, x->in, 1, x->aux, f);
         leave = c->exit;
         break;
+    case J_NAME:
+        if (!keep_call(l, JH_K_FLAT, x->in, 1, JK_NAME, f))
+            return 0;
+        break;
     case J_GROW: case J_ELEM_OR: case J_SLOT_OR:
         if (x->op == J_ELEM_OR && c->asked)
             elem_absent(l, c, x);
@@ -2100,7 +2104,7 @@ static int keep_cold(L *l, LCold *c, const JNode *x, int here)
     }
     if (leave != JN_NONE)
         ja_jcc(A, cc, leave);
-    if (c->dst >= 0 && (x->op == J_TYPEOF || x->op == J_CHECK_FLAT || x->op == J_ELEM_OR || x->op == J_SLOT_OR))
+    if (c->dst >= 0 && (x->op == J_TYPEOF || x->op == J_NAME || x->op == J_CHECK_FLAT || x->op == J_ELEM_OR || x->op == J_SLOT_OR))
         ja_mov(A, c->dst, JR_S1);
     else if (c->dst >= 0)
         ja_mov32(A, c->dst, JR_S1);
@@ -5025,6 +5029,33 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         ja_ldx(A, JSZ_64, d, d, JR_S0);
         ja_cmpi(A, 1, d, 0);
         ja_jcc(A, JCC_EQ, ok);
+        ja_bind(A, ex);
+        gput(l, n, d);
+        break;
+    }
+    case J_NAME: {
+        uint32_t other = ja_label(A);
+
+        d = gdst(l, n, JR_S1);
+        c = cold(l, n, d, 0);
+        if (c == NULL)
+            break;
+        ok = c->in;
+        ex = c->back;
+        a = gp(l, x->in[0], JR_S1);
+        tag_of(l, JR_S0, a);
+        ja_opi(A, JA_SUB, 0, JR_S0, JR_S0, JJ_TAG_ROPE);
+        ja_cmpi(A, 0, JR_S0, 0);
+        ja_jcc(A, JCC_EQ, ok);
+        ja_cmpi(A, 0, JR_S0, JJ_TAG_STRING - JJ_TAG_ROPE);
+        ja_jcc(A, JCC_NE, other);
+        untag(l, JR_S0, a, NULL);
+        ja_ld(A, JSZ_64, JR_S0, JR_S0, lay->off_str_len);
+        ja_opi(A, JA_SHR, 1, JR_S0, JR_S0, 62);     /* what kind of name the string is */
+        ja_cmpi(A, 0, JR_S0, 1);
+        ja_jcc(A, JCC_NE, ok);
+        ja_bind(A, other);
+        ja_mov(A, d, a);
         ja_bind(A, ex);
         gput(l, n, d);
         break;

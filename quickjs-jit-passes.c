@@ -231,7 +231,9 @@ static void hoist(JGraph *g, uint32_t loop)
                     jj_at(g, p)->next = next;
                 if (check && !(n->flags & NF_KNOWN)) {
                     n->snap = L->snap;
-                    if (!must) {            /* the first turn would fail there anyway: that is about the access, not about the loop */
+                    /* The first turn would fail there anyway: that is about the access, not about the loop. So is which function it is, of
+                       those made in one place: the call is then built to test for its code. */
+                    if (!must && n->op != J_CHECK_IS) {
                         g->reason[c] = JX_HOIST;
                         g->blame[c] = blame;
                     }
@@ -1371,7 +1373,153 @@ static void add_to_vars(JGraph *g)
             jj_at(g, c)->in[1] = 3;
             jj_at(g, c)->aux = jj_at(g, s)->aux == 0 ? JH_ADD_VAR : JH_ADD_CELL;
             jj_at(g, s)->op = J_NOP;
+            jj_at(g, s)->in[0] = jj_at(g, s)->in[1] = JN_NONE;
         }
+}
+
+/* Does the state `s` or one around it name `n`? */
+static int snap_names(JGraph *g, uint32_t s, uint32_t n)
+{
+    uint32_t i, k;
+
+    for (; s != JN_NONE; s = g->snaps.v[s].parent) {
+        const JSnap *q = &g->snaps.v[s];
+
+        if (q->callee == n || q->thisv == n)
+            return 1;
+        for (i = 0; i < q->n; i++)
+            if (g->ents.v[q->first + i].node == n)
+                return 1;
+        for (i = 0; i < q->nv; i++) {
+            const JSnapV *v = &g->vsnaps.v[q->vfirst + i];
+
+            if (v->node == n)
+                return 1;
+            for (k = 0; k < v->n; k++)
+                if (g->pool.v[v->first + k] == n)
+                    return 1;
+        }
+    }
+    return 0;
+}
+
+/* Is `c`, a sum of add_to_vars, the only one that ever sees what the variable held before, and does nobody look at what it makes? */
+static int own_sum(JGraph *g, uint32_t c)
+{
+    enum { MOST = 4 };
+    uint32_t v[MOST], n = 0, a = jj_inputs(g, jj_at(g, c))[0], i, x, b = jj_at(g, c)->block;
+    int j, k, behind;
+
+    for (;; a = jj_inputs(g, jj_at(g, a))[0]) {
+        if (n == MOST || jj_at(g, a)->block != b)
+            return 0;
+        v[n++] = a;
+        if (!is_same(jj_at(g, a)))
+            break;
+    }
+    for (i = 0; i < g->order.n; i++)
+        for (behind = 1, x = g->b.v[g->order.v[i]].first; x != JN_NONE; x = jj_at(g, x)->next) {
+            const JNode *y = jj_at(g, x);
+            uint32_t *in = jj_inputs(g, jj_at(g, x));
+            int nin = jj_ninputs(jj_at(g, x)), mine = x == c;
+
+            for (k = 0; k < (int)n; k++)
+                mine |= x == v[k];
+            if (x == v[n - 1])
+                behind = 0;                 /* from the load to the sum an exit may take the old string along: it is not changed any more then */
+            for (j = 0; j < nin; j++) {
+                if (in[j] == c)
+                    return 0;
+                for (k = 0; k < (int)n; k++)
+                    if (in[j] == v[k] && (!mine || j != 0))
+                        return 0;
+            }
+            if (y->snap != JN_NONE) {
+                if (snap_names(g, y->snap, c))
+                    return 0;
+                for (k = 0; behind && k < (int)n; k++)
+                    if (snap_names(g, y->snap, v[k]))
+                        return 0;
+            }
+            if (x == c)
+                behind = 1;
+        }
+    return 1;
+}
+
+/* A variable read in a loop: the value is an object or a number, which a test in the same block says before a sum can run. */
+static int no_string(JGraph *g, uint32_t n)
+{
+    uint32_t c;
+
+    if (!(jj_at(g, n)->type & JT_STR))
+        return 1;
+    for (c = jj_at(g, n)->next; c != JN_NONE; c = jj_at(g, c)->next) {
+        const JNode *x = jj_at(g, c);
+
+        if ((x->op == J_CHECK_OBJ || x->op == J_UNBOX_I32 || x->op == J_UNBOX_F64) && x->in[0] == n)
+            return 1;
+        if (jj_ops[x->op].flags & (OF_CALL | OF_JCALL))
+            return 0;
+    }
+    return 0;
+}
+
+/*
+ * `v += x` in a loop that runs no code but its own and reads `v` for the sums only: the string a turn made is made longer in the next one.
+ * It cannot be known here what `v` holds when the loop begins, so the first turn makes a string.
+ */
+static void own_strings(JGraph *g)
+{
+    enum { MOST = 8 };
+    uint32_t k, i, c, v[MOST], n, j;
+
+    for (k = 0; k < g->loops.n; k++) {
+        JLoop *L = &g->loops.v[k];
+
+        if (L->latch == JN_NONE || L->preheader == JN_NONE)
+            continue;
+        for (i = 0, n = 0; i < g->order.n && n <= MOST; i++) {
+            if (!in_loop(g, g->order.v[i], k))
+                continue;
+            for (c = g->b.v[g->order.v[i]].first; c != JN_NONE; c = jj_at(g, c)->next) {
+                const JNode *x = jj_at(g, c);
+
+                if (x->op == J_CALL_V && (x->aux == JH_ADD_VAR || x->aux == JH_ADD_CELL) && n < MOST)
+                    v[n++] = c;
+                else if ((jj_ops[x->op].flags & (OF_CALL | OF_JCALL)) && (x->op != J_CALL_P || x->aux == JH_PARK || x->aux == JH_LEAVE))
+                    n = MOST + 1;
+                if (n > MOST)
+                    break;
+            }
+        }
+        if (n == 0 || n > MOST)
+            continue;
+        for (j = 0; j < n && own_sum(g, v[j]); j++)
+            ;
+        for (i = 0; j == n && i < g->order.n; i++) {
+            if (!in_loop(g, g->order.v[i], k))
+                continue;
+            for (c = g->b.v[g->order.v[i]].first; c != JN_NONE && j == n; c = jj_at(g, c)->next) {
+                uint32_t q, a;
+
+                if (jj_at(g, c)->op != J_LOAD_VAR && jj_at(g, c)->op != J_FR_LD)
+                    continue;
+                for (q = 0; q < n; q++) {
+                    for (a = jj_inputs(g, jj_at(g, v[q]))[0]; is_same(jj_at(g, a)); a = jj_inputs(g, jj_at(g, a))[0])
+                        ;
+                    if (a == c)
+                        break;
+                }
+                if (q == n && !no_string(g, c))
+                    j = 0;
+            }
+        }
+        if (j != n || new_node(g, L->preheader, J_CALL_V, R_TAG, g->pool.n, 0, JH_OWN_NONE, JN_NONE, JX_TYPE, 0) == JN_NONE)
+            continue;
+        for (j = 0; j < n; j++)
+            jj_at(g, v[j])->aux = jj_at(g, v[j])->aux == JH_ADD_VAR ? JH_OWN_VAR : JH_OWN_CELL;
+    }
 }
 
 /* a + b + c with strings: the string in the middle is not made when nothing else needs it. */
@@ -3328,11 +3476,160 @@ static void split_joins(JGraph *g)
     g->order.n = k;
 }
 
+/* Is `n` a constant string that names properties? */
+static int is_name(JGraph *g, uint32_t n)
+{
+    const JNode *x = jj_at(g, n);
+    uint64_t v;
+
+    if (x->op != J_CONST || x->rep == R_PTR || g->consts.v[x->aux] >> 48 != JJ_TAG_STRING)
+        return 0;
+    memcpy(&v, (const uint8_t *)(uintptr_t)(g->consts.v[x->aux] & 0xffffffffffffull) + g->lay->off_str_len, 8);
+    return v >> 62 == 1;
+}
+
+/*
+ * A value compared with several constant strings, as a `switch` does. Strings that name properties are the same object when they have the same
+ * text, so the value is made such a string first, which most often it is, and each comparison is one of two pointers.
+ */
+static void compare_names(JGraph *g)
+{
+    enum { MOST = 8, FROM = 3 };
+    struct { uint32_t v, at, b, name, n; } t[MOST];
+    uint32_t i, c, p, n = 0, k;
+    int side, pass;
+
+    for (pass = 0; pass < 2; pass++) {
+        for (i = 0; i < g->order.n; i++) {
+            uint32_t b = g->order.v[i];
+
+            for (p = JN_NONE, c = g->b.v[b].first; c != JN_NONE; p = c, c = jj_at(g, c)->next) {
+                JNode *x = jj_at(g, c);
+
+                if (x->op != J_SEQ)
+                    continue;
+                side = is_name(g, x->in[1]) ? 0 : is_name(g, x->in[0]) ? 1 : 2;
+                if (side == 2 || jj_is_const(jj_at(g, x->in[side])) || jj_at(g, x->in[side])->rep != R_TAG)
+                    continue;
+                for (k = 0; k < n && t[k].v != x->in[side]; k++)
+                    ;
+                if (pass == 0) {
+                    if (k == n && n < MOST) {
+                        t[n].v = x->in[side];
+                        t[n].at = c;
+                        t[n].b = b;
+                        t[n].name = JN_NONE;
+                        t[n++].n = 1;
+                    } else if (k < n) {
+                        t[k].n += t[k].b == b || jj_dominates(g, t[k].b, b);
+                    }
+                    continue;
+                }
+                if (k == n || t[k].n < FROM || !(t[k].b == b || jj_dominates(g, t[k].b, b)))
+                    continue;
+                if (c == t[k].at) {
+                    JNode m;
+
+                    memset(&m, 0, sizeof(m));
+                    m.op = J_NAME;
+                    m.rep = R_PTR;
+                    m.in[0] = t[k].v;
+                    m.in[1] = m.in[2] = JN_NONE;
+                    m.next = c;
+                    m.block = (uint16_t)b;
+                    m.snap = JN_NONE;
+                    t[k].name = g->n.n;
+                    if (g->n.n >= JJ_MAX_NODES || !jj_push(g->a, &g->n, m)) {
+                        t[k].name = JN_NONE;
+                        continue;
+                    }
+                    if (p == JN_NONE)
+                        g->b.v[b].first = t[k].name;
+                    else
+                        jj_at(g, p)->next = t[k].name;
+                    x = jj_at(g, c);
+                }
+                if (t[k].name == JN_NONE)
+                    continue;
+                x->op = J_VCMP;
+                x->in[1] = x->in[1 - side];
+                x->in[0] = t[k].name;
+                x->aux = x->aux ? JCC_NE : JCC_EQ;
+            }
+        }
+        for (k = 0; k < n && t[k].n < FROM; k++)
+            ;
+        if (k == n)
+            return;
+    }
+}
+
+/* Code that is left right behind a branch: the state it takes along has the condition as what it was found to be, so that nothing but the branch
+   wants it and it need not be made a value. */
+static void decided(JGraph *g)
+{
+    uint8_t *used = NULL;
+    uint32_t i, c, k, c1;
+
+    for (i = 0; i < g->order.n; i++) {
+        uint32_t b = g->order.v[i], d, t;
+        int yes;
+
+        if (g->b.v[b].npreds != 1 || !g->b.v[b].cold)
+            continue;
+        d = g->pool.v[g->b.v[b].preds];
+        t = g->b.v[d].last;
+        if (t == JN_NONE || jj_at(g, t)->op != J_BRANCH || g->b.v[d].succ[0] == g->b.v[d].succ[1])
+            continue;
+        for (c = g->b.v[b].first; c != JN_NONE && jj_at(g, c)->op != J_EXIT; c = jj_at(g, c)->next)
+            ;
+        if (c == JN_NONE || jj_at(g, c)->snap == JN_NONE)
+            continue;
+        if (used == NULL) {
+            uint32_t q, x;
+
+            used = jj_alloc(g->a, g->snaps.n + 1);
+            if (used == NULL)
+                return;
+            for (q = 0; q < g->order.n; q++)
+                for (x = g->b.v[g->order.v[q]].first; x != JN_NONE; x = jj_at(g, x)->next)
+                    if (jj_at(g, x)->snap != JN_NONE)
+                        used[jj_at(g, x)->snap] += used[jj_at(g, x)->snap] < 2;
+            for (q = 0; q < g->snaps.n; q++)
+                if (g->snaps.v[q].parent != JN_NONE)
+                    used[g->snaps.v[q].parent] = 2;
+        }
+        if (used[jj_at(g, c)->snap] != 1)
+            continue;
+        yes = g->b.v[d].succ[0] == b;
+        for (c1 = jj_at(g, t)->in[0]; ; c1 = jj_at(g, c1)->in[0], yes = !yes) {
+            const JSnap *s = &g->snaps.v[jj_at(g, c)->snap];
+            uint32_t known = JN_NONE;
+
+            if (jj_at(g, c1)->rep != R_BOOL || jj_is_const(jj_at(g, c1)))
+                break;
+            for (k = 0; k < s->n; k++)
+                if (g->ents.v[s->first + k].node == c1) {
+                    if (known == JN_NONE && (known = new_node(g, b, J_CONST_BOOL, R_BOOL, JN_NONE, JN_NONE, (uint32_t)yes, JN_NONE, JX_TYPE, 0)) == JN_NONE)
+                        return;
+                    jj_at(g, known)->type = JT_BOOL;
+                    g->ents.v[s->first + k].node = known;
+                }
+            if (jj_at(g, c1)->op != J_BNOT)
+                break;
+        }
+    }
+}
+
 void jj_passes(JGraph *g)
 {
     uint32_t k, checks = 0;
     int more;
 
+    if ((g->feats & GF_SEQ) && !g->cabi && !g->in->link)
+        compare_names(g);
+    if (!g->cabi)
+        decided(g);
     mark_all(g);
     if (g->a->oom)
         return;
@@ -3341,6 +3638,8 @@ void jj_passes(JGraph *g)
         if (g->loops.n != 0 && !g->cabi)
             grow_strings(g);
         add_to_vars(g);
+        if (g->loops.n != 0 && !g->cabi)
+            own_strings(g);
         join_strings(g);
         mark_all(g);
         if (g->a->oom)

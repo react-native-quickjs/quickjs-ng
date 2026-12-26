@@ -1553,8 +1553,7 @@ static __attribute__((noinline)) JSValue jit_str_append(JSContext *ctx, JSString
     } else if (s16 != NULL) {
         memcpy((uint16_t *)&buf[1] + len, s16, n * 2);
     } else {
-        for (i = 0; i < n; i++)
-            ((uint16_t *)&buf[1])[len + i] = s8[i];
+        js_widen((uint16_t *)&buf[1] + len, s8, n);
     }
     buf->len = len + (uint32_t)n;
     q->is_wide_char = wide;
@@ -1641,12 +1640,87 @@ static inline int jit_prim_num(JSValue v, double *d)
     return 1;
 }
 
+static JSAtom jit_find_atom(JSRuntime *rt, JSString *s);
+
+static void jit_pair_drop(JSRuntime *rt, JSJitPair *e)
+{
+    JSString *a = e->a, *b = e->b, *r = e->r;
+
+    e->a = e->b = e->r = NULL;
+    if (r != NULL) {
+        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, a));
+        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, b));
+        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, r));
+    }
+}
+
+/* Two names joined, which most often names a property: a name that is made again is there already, as the atom's string when there is such an atom, and
+   the lookup that comes next need not hash it. Uninitialized: they are joined in the ordinary way, and *pe is where jit_pair_note is told, or NULL. */
+static inline JSValue jit_pair_find(JSRuntime *rt, JSString *a, JSString *b, JSJitPair **pe)
+{
+    JSJitPair *e = &rt->jit->pair[(((uintptr_t)a >> 4) * 5 ^ (uintptr_t)b >> 4) & (JIT_PAIRS - 1)];
+
+    *pe = NULL;
+    if (e->a == a && e->b == b) {
+        if (likely(e->r != NULL)) {
+            if (unlikely((++e->hits & 63) == 0) && e->r->atom_type == 0) {
+                JSAtom atom = jit_find_atom(rt, e->r);      /* there may be a property of that name by now */
+
+                if (atom != JS_ATOM_NULL) {
+                    JSString *old = e->r;
+
+                    e->r = rt->atom_array[atom];
+                    JS_REF_COUNT(e->r)++;
+                    JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, old));
+                }
+            }
+            return JS_MKPTR(JS_TAG_STRING, e->r);
+        }
+        *pe = e;
+        return JS_UNINITIALIZED;
+    }
+    jit_pair_drop(rt, e);
+    e->a = a;
+    e->b = b;
+    e->hits = 0;
+    return JS_UNINITIALIZED;
+}
+
+/* `r`, owned, is what the pair makes. Gives back what is used of the two strings of that text. */
+static JSValue jit_pair_note(JSRuntime *rt, JSJitPair *e, JSString *a, JSString *b, JSValue r)
+{
+    JSString *s = JS_VALUE_GET_STRING(r);
+    JSAtom atom;
+
+    if (s->len > 64 || s->len < 2 || e->a != a || e->b != b)
+        return r;
+    atom = jit_find_atom(rt, s);
+    if (atom != JS_ATOM_NULL) {
+        s = rt->atom_array[atom];
+        JS_REF_COUNT(s)++;
+        JS_FreeValueRT(rt, r);
+        r = JS_MKPTR(JS_TAG_STRING, s);
+    }
+    JS_REF_COUNT(a)++;
+    JS_REF_COUNT(b)++;
+    JS_REF_COUNT(s)++;
+    e->r = s;
+    return r;
+}
+
 static JSValue jh_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
 {
     JSValue r;
     double x, y;
     int e;
+    JSJitPair *pair = NULL;
 
+    if (sub == REG_BIN_ADD && JS_VALUE_GET_TAG(a) == JS_TAG_STRING && JS_VALUE_GET_TAG(b) == JS_TAG_STRING &&
+        JS_VALUE_GET_STRING(a)->atom_type == JS_ATOM_TYPE_STRING && JS_VALUE_GET_STRING(b)->atom_type == JS_ATOM_TYPE_STRING) {
+        r = jit_pair_find(ctx->rt, JS_VALUE_GET_STRING(a), JS_VALUE_GET_STRING(b), &pair);
+        if (likely(!JS_IsUninitialized(r)))
+            return r;
+    }
     if ((sub == REG_BIN_ADD || sub == REG_BIN_SUB || sub == REG_BIN_MUL || sub == REG_BIN_DIV) && jit_prim_num(a, &x) && jit_prim_num(b, &y))
         return js_number(sub == REG_BIN_ADD ? x + y : sub == REG_BIN_SUB ? x - y : sub == REG_BIN_MUL ? x * y : x / y);
 
@@ -1675,6 +1749,8 @@ static JSValue jh_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
     JIT_ENTER(ctx, 2, a, b);
 
     if (sub == REG_BIN_ADD && (e = js_concat_short_cap(ctx, a, b, &r, 0)) != 0) {
+        if (pair != NULL && e > 0)
+            r = jit_pair_note(ctx->rt, pair, JS_VALUE_GET_STRING(a), JS_VALUE_GET_STRING(b), r);
         JIT_LEAVE(ctx);
         return unlikely(e < 0) ? JS_EXCEPTION : jit_out(ctx, r);
     }
@@ -3541,7 +3617,7 @@ static bool jit_for_in_again(JSContext *ctx, JSValue o, JSValue s)
         it->array_length = p->u.array.count;
         return true;
     }
-    slot = (int)(((uintptr_t)sh >> 5) & (JS_PIN_MEMO_SIZE - 1));
+    slot = (int)JS_PIN_MEMO_SLOT(sh);
     if (p->class_id != JS_CLASS_OBJECT || p->fast_array || p->is_exotic || !sh->is_hashed || rt->pin_memo_shape[slot] != sh || !rt->pin_memo_ok[slot])
         return false;
     for (t = sh->proto; t != NULL; t = t->shape->proto)
@@ -3939,6 +4015,7 @@ static int jh_poll(JSContext *ctx)
     JSJitCode *co = (JSJitCode *)fp[-1];
 
     if (ctx->interrupt_counter <= 0) {
+        ctx->rt->jit->own = NULL;           /* the handler may run code that reads the variable */
         if (unlikely(__js_poll_interrupts(ctx)))
             return 2;
         if (unlikely(co->early) && ++co->polls == JIT_EARLY_POLLS && !co->dead && co->b->jit->nearly < JIT_MAX_EARLY) {
@@ -4125,12 +4202,7 @@ static inline __attribute__((always_inline)) JSValue jit_add_quick(JSContext *ct
     if (likely(t->is_wide_char == wide)) {
         js_copy_short((uint8_t *)&buf[1] + ((size_t)len << wide), strv(t), (size_t)n << wide);
     } else {
-        const uint8_t *s = str8(t);
-        uint16_t *d = (uint16_t *)&buf[1] + len;
-        uint32_t i;
-
-        for (i = 0; i < n; i++)
-            d[i] = s[i];
+        js_widen((uint16_t *)&buf[1] + len, str8(t), n);
     }
     buf->len = len + n;
     JS_REF_COUNT(buf)++;
@@ -4187,6 +4259,49 @@ static JSValue jit_add_var_slow(JSContext *ctx, JSValue a, JSValue b, JSValue *s
     return r;
 }
 static JSValue jh_add_cell(JSContext *ctx, JSValue a, JSValue b, JSVarRef *cell) { return jh_add_var(ctx, a, b, &cell->value); }
+
+/*
+ * `v += b` in a loop where nothing but the next turn reads `v` (own_strings): when `a` is the string this made in the turn before, only the
+ * variable has it, and it is made longer where it is. jh_own_none is called before the loop, which knows nothing of the string there is then.
+ */
+static JSValue jh_own_var(JSContext *ctx, JSValue a, JSValue b, JSValue *slot)
+{
+    JSJit *j = ctx->rt->jit;
+    JSString *q, *buf;
+    JSValue r;
+
+    if (likely(JS_VALUE_GET_TAG(a) == JS_TAG_STRING && JS_VALUE_GET_STRING(a) == j->own && JS_VALUE_GET_TAG(b) == JS_TAG_STRING)) {
+        const JSString *t = JS_VALUE_GET_STRING(b);
+        uint32_t n = t->len, len, wide;
+
+        q = j->own;
+        buf = ((JSStringSlice *)&q[1])->parent;
+        len = q->len;
+        wide = q->is_wide_char;
+        if (likely(t->is_wide_char <= wide && buf->len == len && n <= buf->hash_next - len)) {
+            if (t->is_wide_char == wide)
+                js_copy_short((uint8_t *)&buf[1] + ((size_t)len << wide), strv((JSString *)t), (size_t)n << wide);
+            else
+                js_widen((uint16_t *)&buf[1] + len, str8((JSString *)t), n);
+            buf->len = q->len = len + n;
+            return a;
+        }
+    }
+    r = jh_add_var(ctx, a, b, slot);
+    j->own = NULL;
+    if (JS_VALUE_GET_TAG(r) == JS_TAG_STRING && JS_VALUE_GET_TAG(*slot) == JS_TAG_STRING && JS_VALUE_GET_PTR(*slot) == JS_VALUE_GET_PTR(r)) {
+        q = JS_VALUE_GET_STRING(r);
+        if (q->kind == JS_STRING_KIND_SLICE && q->atom_type == 0 && JS_REF_COUNT(q) == 1 && !JS_GC_IN_ZCT(q)) {
+            const JSStringSlice *sl = (const JSStringSlice *)&q[1];
+
+            if (sl->start == 0 && sl->parent->hash == JIT_GROW_MARK && sl->parent->atom_type == 0 && sl->parent->len == q->len && q->hash == 0)
+                j->own = q;
+        }
+    }
+    return r;
+}
+static JSValue jh_own_cell(JSContext *ctx, JSValue a, JSValue b, JSVarRef *cell) { return jh_own_var(ctx, a, b, &cell->value); }
+static JSValue jh_own_none(JSContext *ctx) { ctx->rt->jit->own = NULL; return JS_UNDEFINED; }
 
 static JSValue jh_box_f64(double d) { return js_number(d); }
 static double jh_unbox_f64(JSValue v) { return JS_VALUE_GET_TAG(v) == JS_TAG_INT ? JS_VALUE_GET_INT(v) : JS_VALUE_GET_FLOAT64(v); }
@@ -4374,7 +4489,18 @@ JK_HELPER(jk_leq) { int r = jh_leq(ctx, JK(0), JK(1), JK_NUM); (void)fp; return 
 JK_HELPER(jk_truthy) { (void)fp; return (uint32_t)jh_truthy(ctx, JK(0)); }
 JK_HELPER(jk_typeof) { (void)fp; return jh_typeof(ctx, JK(0)); }
 JK_HELPER(jk_typeof_is) { (void)fp; return (uint32_t)jh_typeof_is(ctx, JK(0), JK_NUM); }
-JK_HELPER(jk_flat) { (void)fp; return jh_flat(ctx, JK(0), JK_NUM); }
+/* The string that names of properties with the text of `v` have; anything that is no such string when there is none. */
+static uint64_t jh_name(JSContext *ctx, JSValue v)
+{
+    JSAtom atom;
+
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING_ROPE && (v = (JSValue)jh_flat(ctx, v, 0)) == 0)
+        return 0;
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_STRING || !js_key_atom_known(ctx->rt, v, &atom) || atom == JS_ATOM_NULL || __JS_AtomIsTaggedInt(atom))
+        return 0;
+    return JS_MKPTR(JS_TAG_STRING, ctx->rt->atom_array[atom]);
+}
+JK_HELPER(jk_flat) { (void)fp; return JK_NUM == JK_NAME ? jh_name(ctx, JK(0)) : jh_flat(ctx, JK(0), JK_NUM); }
 JK_HELPER(jk_grow) { (void)fp; return jh_grow(ctx, JK(0), JK(1), JK_NUM); }
 JK_HELPER(jk_elem_or) { JSValue v = jh_elem_or(ctx, JK(0), JK(1)); (void)fp; return v == JJ_UNINIT ? 0 : v; }
 JK_HELPER(jk_slot_or) { JSValue v = jh_slot_or(ctx, JK(0), JK(1)); (void)fp; return v == JJ_UNINIT ? 0 : v; }
@@ -4507,7 +4633,7 @@ static __attribute__((naked, noinline)) void jit_k_wide(void)
 static void js_jit_fill_helpers(JSJitHelper *h)
 {
 #define H(n, f) h[JH_##n] = (const void *)(f)
-    H(JOIN3, jh_join3); H(JOIN4, jh_join4); H(JOIN5, jh_join5); H(JOINN, jh_joinn); H(BINARY, jh_binary); H(STR_ADD, jh_str_add); H(STR_KEEP, jh_str_keep); H(ADD_VAR, jh_add_var); H(ADD_CELL, jh_add_cell); H(UNARY, jh_unary); H(COMPARE, jh_compare); H(TRUTHY, jh_truthy);
+    H(JOIN3, jh_join3); H(JOIN4, jh_join4); H(JOIN5, jh_join5); H(JOINN, jh_joinn); H(BINARY, jh_binary); H(STR_ADD, jh_str_add); H(STR_KEEP, jh_str_keep); H(ADD_VAR, jh_add_var); H(ADD_CELL, jh_add_cell); H(OWN_VAR, jh_own_var); H(OWN_CELL, jh_own_cell); H(OWN_NONE, jh_own_none); H(UNARY, jh_unary); H(COMPARE, jh_compare); H(TRUTHY, jh_truthy);
     H(GET_FIELD, jh_get_field); H(PUT_FIELD, jh_put_field); H(GET_ELEM, jh_get_elem); H(PUT_ELEM, jh_put_elem); H(GET_NAMED, jh_get_named); H(PUT_NAMED, jh_put_named);
     H(GET_GLOBAL, jh_get_global); H(PUT_GLOBAL, jh_put_global); H(GET_LENGTH, jh_get_length);
     H(CALL, jh_call); H(CALL_NATIVE, jh_call_native); H(ADOPT, jh_adopt); H(SAME_VALUE, jh_same_value); H(SUPER_GET, jh_super_get); H(GET_SUPER, jh_get_super); H(FOR_IN_NEXT, jh_for_in_next); H(FOR_IN_START, jh_for_in_start); H(CONSTRUCT, jh_construct); H(CALL_STUB, jh_call_stub); H(CTOR_STUB, jh_ctor_stub);
