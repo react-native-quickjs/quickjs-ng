@@ -52911,6 +52911,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #define CASE(op)        case op
 #define DEFAULT         default
 #define BREAK           break
+#define BREAK_LOOP      goto next_instruction   /* the end of an instruction from inside a loop, where BREAK would only leave the loop */
 #elif !QJS_REGVM
     /* Dispatch is byte-indexed and the IC opcode set fills all 256 entries. */
     _Static_assert(OP_COUNT <= 256, "opcode space exceeds one-byte dispatch");
@@ -52924,6 +52925,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #define CASE(op)        case_ ## op
 #define DEFAULT         case_default
 #define BREAK           SWITCH(pc)
+#define BREAK_LOOP      BREAK
 #else
     /* The register VM has no stack dispatch table: its interpreter is below. */
 #endif
@@ -53212,6 +53214,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     for(;;) {
         int call_argc;
         JSValue *call_argv;
+
+#if !DIRECT_DISPATCH
+    next_instruction:
+#endif
 
         SWITCH(pc) {
         CASE(OP_esc1):
@@ -54151,7 +54157,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                             }
                             *sp++ = val;
                             QJS_ICSTAT_INC(qjs_ic_hits);
-                            BREAK;
+                            BREAK_LOOP;
                             }
                         }
 #endif
@@ -54891,7 +54897,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                             JS_FreeValue(ctx, sp[-1]);
                             sp[-1] = val;
                             QJS_ICSTAT_INC(qjs_ic_hits);
-                            BREAK;
+                            BREAK_LOOP;
                         }
                     }
 #endif
@@ -55028,7 +55034,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                             }
                             *sp++ = val;
                             QJS_ICSTAT_INC(qjs_ic_hits);
-                            BREAK;
+                            BREAK_LOOP;
                         }
                     }
 #endif
@@ -55169,7 +55175,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                 js_aot_content_last(ctx->rt, p);
                                 JS_FreeValue(ctx, obj);
                                 sp -= 2;
-                                BREAK;
+                                BREAK_LOOP;
                             }
                             goto put_field_ic_slow; /* guard failed: generic + re-fill */
                         }
@@ -55178,7 +55184,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                         set_value(ctx, &p->prop[ic[k].offset].u.value, sp[-1]);
                         JS_FreeValue(ctx, obj);
                         sp -= 2;
-                        BREAK;
+                        BREAK_LOOP;
                     }
 #endif
                     prs = find_own_property(&pr, p, atom);
