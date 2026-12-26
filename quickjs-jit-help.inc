@@ -3458,6 +3458,42 @@ static JSValue jh_iter_open(JSContext *ctx, JSValue v)
 }
 
 /* Its next value, or JS_UNINITIALIZED; the index it goes on with and the iterator, undefined when there is no more, go to step_out. */
+/* The property `name` of the object `o` that an iterator's step returned: owned, and read without a call where the object has it as plain data. */
+static inline JSValue jit_step_field(JSContext *ctx, JSValue o, JSAtom name)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(o);
+    JSLookEntry *e = p->is_exotic ? NULL : js_look(ctx->rt, p, name);
+
+    if (likely(e != NULL && e->kind == JS_LOOK_DATA))
+        return js_dup(js_look_prop(e, p)->u.value);
+    return JS_GetProperty(ctx, o, name);
+}
+
+/* The step of an iterator whose `next` is a function of the program: 1, or 2 at the end, with the value, or -1. The caller keeps `it` and `next`. */
+static int jit_js_step(JSContext *ctx, JSValue it, JSValue next, int want, JSValue *pv)
+{
+    JSValue o = jit_call(ctx, next, it, NULL, 0), d;
+    int done;
+
+    *pv = JS_UNDEFINED;
+    if (unlikely(JS_IsException(o)))
+        return -1;
+    if (unlikely(JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT)) {
+        JS_FreeValue(ctx, o);
+        JS_ThrowTypeError(ctx, "iterator must return an object");
+        return -1;
+    }
+    d = jit_step_field(ctx, o, JS_ATOM_done);
+    done = likely(JS_VALUE_GET_TAG(d) == JS_TAG_BOOL) ? JS_VALUE_GET_BOOL(d) : JS_ToBoolFree(ctx, d);      /* -1: the read threw */
+    if (done == 0 && want) {
+        *pv = jit_step_field(ctx, o, JS_ATOM_value);
+        if (unlikely(JS_IsException(*pv)))
+            done = -1;
+    }
+    JS_FreeValue(ctx, o);
+    return done < 0 ? -1 : done + 1;
+}
+
 static JSValue jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue index, JSValue place)
 {
     JSJit *J = ctx->rt->jit;
@@ -3494,6 +3530,15 @@ static JSValue jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue in
         J->step_out[0] = index;
         J->step_out[1] = e == 2 ? JS_UNDEFINED : it;
         return e == 2 ? JS_UNINITIALIZED : r[2];
+    }
+    if (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && jit_bc_of(next) != NULL) {
+        e = jit_js_step(ctx, it, next, JS_IsUndefined(place), &r[2]);
+        J->vals = h.prev;
+        if (unlikely(e < 0))
+            return JS_EXCEPTION;
+        J->step_out[0] = index;
+        J->step_out[1] = e == 2 ? JS_UNDEFINED : it;
+        return e == 2 ? JS_UNINITIALIZED : jit_out(ctx, r[2]);
     }
     e = regvm_for_of_next(ctx, &r[2], -2, &c, 1);
     J->vals = h.prev;
