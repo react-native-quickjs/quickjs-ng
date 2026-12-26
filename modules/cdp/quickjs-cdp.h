@@ -50,12 +50,27 @@ typedef void QJSCDPSendFunc(
 
 /* Creates the agent and installs the engine's trace handler on `ctx`.
    `execution_context_id` is the id reported in Runtime.executionContextCreated
-   and echoed back in every remote object. */
+   and echoed back in every remote object. NULL: there is no memory. */
 QJSCDPAgent *qjs_cdp_new(
     JSContext *ctx, int execution_context_id, QJSCDPSendFunc *send,
     void *send_opaque);
 
+/* May be called at any time on the JS thread, also by code the agent itself is
+   running: inside qjs_cdp_poll, qjs_cdp_console_message, qjs_cdp_script_loaded,
+   a pause, or the send and wait functions. From then on the agent calls neither
+   send nor wait and does not pause, and a paused program goes on. Its memory
+   goes away when the last of those calls has returned; until then it holds a
+   count of its context. No other thread may use the agent any more. */
 void qjs_cdp_free(QJSCDPAgent *agent);
+
+/* While the program is paused and no message is queued, the agent calls `wait`
+   with true, again and again, instead of sleeping by itself. The call returns
+   when a message may be there. With false, once: the program goes on. An
+   embedder whose messages arrive through its own event loop runs that loop
+   there. JS thread only. */
+typedef void QJSCDPWaitFunc(void *opaque, bool paused);
+void qjs_cdp_set_wait_hook(
+    QJSCDPAgent *agent, QJSCDPWaitFunc *wait, void *opaque);
 
 /* True when this agent implements `method`.
    A request it does not implement must be left to whoever else is listening

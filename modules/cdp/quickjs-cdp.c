@@ -14,8 +14,9 @@
 
 #include "quickjs-cdp.h"
 
+#include "cutils.h"
+
 #include <math.h>
-#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -66,11 +67,21 @@ struct QJSCDPAgent {
 
   /* Messages arrive on the inspector thread and are handled on the JS thread.
      The condition variable is what lets the pause loop sleep rather than spin. */
-  pthread_mutex_t lock;
-  pthread_cond_t cond;
+  js_mutex_t lock;
+  js_cond_t cond;
   char **queue;
   void **queue_session;
   int queue_len, queue_cap;
+
+  /* What waits for the next message in place of the agent, while paused. */
+  QJSCDPWaitFunc *wait;
+  void *wait_opaque;
+
+  /* How many calls into the agent are running. qjs_cdp_free() may come from inside one of them, through code the frontend evaluates: the agent is
+     `dead` from then on, and its memory goes with the last of them. */
+  int busy;
+  bool dead;
+  bool holds_ctx;
 
   /* The session whose request is being handled right now. Replies go to it;
      events go to everyone. */
@@ -90,8 +101,42 @@ struct QJSCDPAgent {
   int step_depth;
   bool paused;
   bool resumed;
-  bool pause_pending;
+  bool skip_all_pauses;
+  bool pause_pending; /* under `lock`: any thread may ask for a pause */
 };
+
+static void destroy_agent(QJSCDPAgent *agent);
+
+static void enter(QJSCDPAgent *agent) { agent->busy++; }
+
+/* False when the agent is gone with this call. */
+static bool leave(QJSCDPAgent *agent) {
+  if (--agent->busy == 0 && agent->dead) {
+    destroy_agent(agent);
+    return false;
+  }
+  return true;
+}
+
+/* Room for one more element behind `n`. False: there is no memory, and nothing has changed. */
+static bool grow(void *list, int n, size_t size) {
+  void **p = list, *q;
+
+  /* n is a power of two (or 0) each time the list is full */
+  if (n != 0 && (n & (n - 1)) != 0) return true;
+  if ((size_t)n > SIZE_MAX / 2 / size) return false;
+  q = realloc(*p, size * (n ? (size_t)n * 2 : 1));
+  if (!q) return false;
+  *p = q;
+  return true;
+}
+
+static char *copy_string(const char *s) {
+  const size_t n = strlen(s) + 1;
+  char *p = malloc(n);
+  if (p) memcpy(p, s, n);
+  return p;
+}
 
 /* ---------------------------------------------------------------- JSON --- */
 
@@ -168,8 +213,10 @@ static void send_message(QJSCDPAgent *agent, JSValue msg) {
   size_t len = 0;
   const char *text = JS_ToCStringLen(agent->jctx, &len, s);
   if (text) {
-    agent->send(agent->send_opaque, agent->session, text, len);
+    if (!agent->dead) agent->send(agent->send_opaque, agent->session, text, len);
     JS_FreeCString(agent->jctx, text);
+  } else {
+    JS_FreeValue(agent->jctx, JS_GetException(agent->jctx));
   }
   JS_FreeValue(agent->jctx, s);
   JS_FreeValue(agent->jctx, msg);
@@ -225,13 +272,22 @@ static void send_event(QJSCDPAgent *agent, const char *method, JSValue params) {
 
 /* ------------------------------------------------------- remote objects --- */
 
-static int remember_object(QJSCDPAgent *agent, JSValue v, const char *group) {
-  agent->objs = realloc(agent->objs, sizeof(RemoteObject) * (agent->nobjs + 1));
+/* Sets the objectId of `out`. Without memory it has none: the frontend shows the object and cannot open it. */
+static void remember_object(
+    QJSCDPAgent *agent, JSValue out, JSValue v, const char *group) {
+  char *copy = group ? copy_string(group) : NULL;
+  char id[16];
+
+  if ((group && !copy) || !grow(&agent->objs, agent->nobjs, sizeof(RemoteObject))) {
+    free(copy);
+    return;
+  }
   RemoteObject *r = &agent->objs[agent->nobjs++];
   r->id = ++agent->next_obj_id;
   r->value = JS_DupValue(agent->ctx, v);
-  r->group = group ? strdup(group) : NULL;
-  return r->id;
+  r->group = copy;
+  snprintf(id, sizeof(id), "%d", r->id);
+  json_set_string(agent, out, "objectId", id);
 }
 
 static RemoteObject *find_object(QJSCDPAgent *agent, const char *object_id) {
@@ -356,9 +412,7 @@ static JSValue to_remote_object(
     json_set_string(agent, o, "type", "symbol");
     json_set_string(agent, o, "description", s);
     free_debuggee_string(agent, s);
-    char sid[16];
-    snprintf(sid, sizeof(sid), "%d", remember_object(agent, v, group));
-    json_set_string(agent, o, "objectId", sid);
+    remember_object(agent, o, v, group);
     return o;
   }
 
@@ -381,9 +435,7 @@ static JSValue to_remote_object(
 
   set_description(agent, o, v);
 
-  char id[16];
-  snprintf(id, sizeof(id), "%d", remember_object(agent, v, group));
-  json_set_string(agent, o, "objectId", id);
+  remember_object(agent, o, v, group);
   return o;
 }
 
@@ -478,13 +530,40 @@ static void resolve_breakpoints(QJSCDPAgent *agent, const Script *script) {
   }
 }
 
-static Breakpoint *breakpoint_at(
-    QJSCDPAgent *agent, const char *file, int line) {
-  if (!agent->breakpoints_active || !file) return NULL;
-  for (int i = 0; i < agent->nbps; i++)
-    if (agent->bps[i].line == line && url_matches(file, agent->bps[i].url))
-      return &agent->bps[i];
-  return NULL;
+/* Does the condition hold in the innermost frame? One that throws does not. */
+static bool condition_holds(QJSCDPAgent *agent, const char *condition) {
+  const bool was_paused = agent->paused;
+  bool holds;
+
+  agent->paused = true; /* no breakpoint inside the condition stops */
+  JSValue v = JS_EvalInStackFrame(
+      agent->ctx, 0, condition, strlen(condition), "<condition>");
+  if (JS_IsException(v)) {
+    JS_FreeValue(agent->ctx, JS_GetException(agent->ctx));
+    holds = false;
+  } else {
+    holds = JS_ToBool(agent->ctx, v) == 1;
+    JS_FreeValue(agent->ctx, v);
+  }
+  agent->paused = was_paused;
+  return holds;
+}
+
+/* The id of the breakpoint that stops the program here, or 0. A condition runs the program's code, which can change the list. */
+static int breakpoint_at(QJSCDPAgent *agent, const char *file, int line) {
+  if (!agent->breakpoints_active || !file) return 0;
+  for (int i = 0; i < agent->nbps && !agent->dead; i++) {
+    const Breakpoint *bp = &agent->bps[i];
+    if (bp->line != line || !url_matches(file, bp->url)) continue;
+    const int id = bp->id;
+    if (!bp->condition) return id;
+    char *condition = copy_string(bp->condition);
+    if (!condition) return id;
+    const bool holds = condition_holds(agent, condition);
+    free(condition);
+    if (holds) return id;
+  }
+  return 0;
 }
 
 /* --------------------------------------------------------- call frames --- */
@@ -571,7 +650,6 @@ static JSValue call_frames(QJSCDPAgent *agent) {
 
 static void handle_message(QJSCDPAgent *agent, const char *json, size_t len);
 
-/* Caller holds the lock. */
 /*
  * The agent's own runtime is entered from whichever thread is currently
  * driving the agent, and the engine records the stack bounds of the thread
@@ -589,6 +667,7 @@ static void enter_agent_runtime(QJSCDPAgent *agent) {
   JS_UpdateStackTop(agent->jrt);
 }
 
+/* Caller holds the lock. */
 static char *take_message(QJSCDPAgent *agent, void **session) {
   if (agent->queue_len == 0) return NULL;
   char *msg = agent->queue[0];
@@ -611,7 +690,9 @@ static void pause_until_resumed(
     QJSCDPAgent *agent, const char *reason, int breakpoint_id) {
   agent->paused = true;
   agent->resumed = false;
+  js_mutex_lock(&agent->lock);
   agent->pause_pending = false;
+  js_mutex_unlock(&agent->lock);
   agent->mode = MODE_RUN;
 
   JSValue params = json_object(agent);
@@ -626,23 +707,33 @@ static void pause_until_resumed(
   }
   send_event(agent, "Debugger.paused", params);
 
-  pthread_mutex_lock(&agent->lock);
+  bool waited = false;
+  js_mutex_lock(&agent->lock);
   for (;;) {
     void *session = NULL;
+    if (agent->dead) break;
     char *msg = take_message(agent, &session);
     if (msg) {
-      pthread_mutex_unlock(&agent->lock);
+      js_mutex_unlock(&agent->lock);
       agent->session = session;
       handle_message(agent, msg, strlen(msg));
       agent->session = NULL;
       free(msg);
-      pthread_mutex_lock(&agent->lock);
+      js_mutex_lock(&agent->lock);
       continue;
     }
     if (agent->resumed) break;
-    pthread_cond_wait(&agent->cond, &agent->lock);
+    if (agent->wait) {
+      js_mutex_unlock(&agent->lock);
+      waited = true;
+      agent->wait(agent->wait_opaque, true);
+      js_mutex_lock(&agent->lock);
+    } else {
+      js_cond_wait(&agent->cond, &agent->lock);
+    }
   }
-  pthread_mutex_unlock(&agent->lock);
+  js_mutex_unlock(&agent->lock);
+  if (waited && !agent->dead && agent->wait) agent->wait(agent->wait_opaque, false);
 
   agent->paused = false;
   send_event(agent, "Debugger.resumed", json_object(agent));
@@ -654,17 +745,22 @@ static int on_statement(
   (void)funcname;
   (void)col;
   QJSCDPAgent *agent = opaque;
-  enter_agent_runtime(agent);
 
   /* Re-entrant: an evaluate issued from the pause loop runs instrumented code
      of its own, and stopping inside it would deadlock the frontend. */
-  if (agent->paused || !agent->debugger_enabled) return 0;
+  if (agent->paused || agent->dead || !agent->debugger_enabled || agent->skip_all_pauses) return 0;
+  enter(agent);
+  enter_agent_runtime(agent);
 
   const char *reason = NULL;
   int breakpoint_id = 0;
   int depth = JS_GetStackDepth(ctx);
 
-  if (agent->pause_pending) {
+  js_mutex_lock(&agent->lock);
+  const bool asked = agent->pause_pending;
+  js_mutex_unlock(&agent->lock);
+
+  if (asked) {
     reason = "other";
   } else if (flags & JS_DEBUG_TRACE_DEBUGGER_STMT) {
     reason = "debuggerStatement";
@@ -680,25 +776,23 @@ static int on_statement(
 
   if (!reason && filename != JS_ATOM_NULL) {
     const char *file = JS_AtomToCString(ctx, filename);
-    Breakpoint *bp = breakpoint_at(agent, file, line);
-    if (bp) {
-      reason = "other";
-      breakpoint_id = bp->id;
-    }
-    JS_FreeCString(ctx, file);
+    breakpoint_id = breakpoint_at(agent, file, line);
+    if (breakpoint_id) reason = "other";
+    if (file) JS_FreeCString(ctx, file);
   }
 
-  if (reason) pause_until_resumed(agent, reason, breakpoint_id);
+  if (reason && !agent->dead) pause_until_resumed(agent, reason, breakpoint_id);
+  leave(agent);
   return 0;
 }
 
 static void resume_with(QJSCDPAgent *agent, PauseMode mode) {
   agent->mode = mode;
   agent->step_depth = JS_GetStackDepth(agent->ctx);
-  pthread_mutex_lock(&agent->lock);
+  js_mutex_lock(&agent->lock);
   agent->resumed = true;
-  pthread_cond_broadcast(&agent->cond);
-  pthread_mutex_unlock(&agent->lock);
+  js_cond_broadcast(&agent->cond);
+  js_mutex_unlock(&agent->lock);
 }
 
 /* ------------------------------------------------------------- methods --- */
@@ -750,13 +844,17 @@ static void send_properties(QJSCDPAgent *agent, int id, JSValue params) {
     return;
   }
 
+  /* describing a property remembers it, which can move the table that `remote` points into */
+  const JSValue target = JS_DupValue(agent->ctx, remote->value);
+
   /* Not JS_GPN_ENUM_ONLY: the frontend asked for own properties and expects the
      non-enumerable ones too, which is how an empty array still has a `length`
      to show. */
   JSPropertyEnum *props = NULL;
   uint32_t count = 0;
   if (JS_GetOwnPropertyNames(
-          agent->ctx, &props, &count, remote->value, JS_GPN_STRING_MASK) < 0) {
+          agent->ctx, &props, &count, target, JS_GPN_STRING_MASK) < 0) {
+    JS_FreeValue(agent->ctx, target);
     JS_FreeValue(agent->ctx, JS_GetException(agent->ctx));
     send_error(agent, id, "Could not read the object's properties");
     return;
@@ -768,7 +866,7 @@ static void send_properties(QJSCDPAgent *agent, int id, JSValue params) {
 
     JSPropertyDescriptor desc;
     int described =
-        JS_GetOwnProperty(agent->ctx, &desc, remote->value, props[i].atom);
+        JS_GetOwnProperty(agent->ctx, &desc, target, props[i].atom);
     if (described < 0) JS_FreeValue(agent->ctx, JS_GetException(agent->ctx));
 
     JSValue entry = json_object(agent);
@@ -807,10 +905,29 @@ static void send_properties(QJSCDPAgent *agent, int id, JSValue params) {
     if (name) JS_FreeCString(agent->ctx, name);
   }
   JS_FreePropertyEnum(agent->ctx, props, count);
+  JS_FreeValue(agent->ctx, target);
 
   JSValue result = json_object(agent);
   json_set(agent, result, "result", list);
   send_result(agent, id, result);
+}
+
+static Breakpoint *add_breakpoint(
+    QJSCDPAgent *agent, const char *url, const char *condition) {
+  char *u = copy_string(url);
+  char *c = condition && *condition ? copy_string(condition) : NULL;
+
+  if (!u || (condition && *condition && !c) ||
+      !grow(&agent->bps, agent->nbps, sizeof(Breakpoint))) {
+    free(u);
+    free(c);
+    return NULL;
+  }
+  Breakpoint *bp = &agent->bps[agent->nbps++];
+  memset(bp, 0, sizeof(*bp));
+  bp->url = u;
+  bp->condition = c;
+  return bp;
 }
 
 static void set_breakpoint_by_url(QJSCDPAgent *agent, int id, JSValue params) {
@@ -821,11 +938,14 @@ static void set_breakpoint_by_url(QJSCDPAgent *agent, int id, JSValue params) {
   }
   const char *condition = json_get_string(agent, params, "condition");
 
-  agent->bps = realloc(agent->bps, sizeof(Breakpoint) * (agent->nbps + 1));
-  Breakpoint *bp = &agent->bps[agent->nbps++];
+  Breakpoint *bp = add_breakpoint(agent, url, condition);
+  if (!bp) {
+    send_error(agent, id, "Out of memory");
+    JS_FreeCString(agent->jctx, url);
+    if (condition) JS_FreeCString(agent->jctx, condition);
+    return;
+  }
   bp->id = ++agent->next_bp_id;
-  bp->url = strdup(url);
-  bp->condition = condition && *condition ? strdup(condition) : NULL;
   bp->line = json_get_int(agent, params, "lineNumber", 0) + 1;
   bp->col = json_get_int(agent, params, "columnNumber", 0) + 1;
   bp->resolved = false;
@@ -1000,10 +1120,8 @@ static void dispatch(
     send_result(agent, id, result);
 
   } else if (
-      is(method, "Runtime.discardConsoleEntries") ||
-      is(method, "Runtime.setAsyncCallStackDepth") ||
-      is(method, "Runtime.setCustomObjectFormatterEnabled") ||
-      is(method, "Runtime.setMaxCallStackSizeToCapture")) {
+      /* the agent keeps no console entries */
+      is(method, "Runtime.discardConsoleEntries")) {
     send_empty_result(agent, id);
 
     /* --- Debugger --- */
@@ -1047,7 +1165,7 @@ static void dispatch(
     resume_with(agent, MODE_STEP_OUT);
 
   } else if (is(method, "Debugger.pause")) {
-    agent->pause_pending = true;
+    qjs_cdp_pause(agent);
     send_empty_result(agent, id);
 
   } else if (is(method, "Debugger.evaluateOnCallFrame")) {
@@ -1079,12 +1197,33 @@ static void dispatch(
     }
 
   } else if (
-      is(method, "Debugger.setPauseOnExceptions") ||
+      is(method, "Debugger.setSkipAllPauses")) {
+    agent->skip_all_pauses = json_get_bool(agent, params, "skip", false);
+    send_empty_result(agent, id);
+
+  } else if (is(method, "Debugger.setPauseOnExceptions")) {
+    const char *state = json_get_string(agent, params, "state");
+    if (state && strcmp(state, "none") == 0)
+      send_empty_result(agent, id);
+    else
+      send_error(agent, id, "Pausing on exceptions is not supported");
+    if (state) JS_FreeCString(agent->jctx, state);
+
+  } else if (
       is(method, "Debugger.setAsyncCallStackDepth") ||
       is(method, "Debugger.setBlackboxPatterns") ||
-      is(method, "Debugger.setBlackboxedRanges") ||
-      is(method, "Debugger.setSkipAllPauses")) {
-    send_empty_result(agent, id);
+      is(method, "Debugger.setBlackboxedRanges")) {
+    /* an answer of success would let the frontend rely on what does not happen; switching it off is what is the case already */
+    JSValue list = json_get(agent, params, "patterns");
+    const bool off = is(method, "Debugger.setAsyncCallStackDepth")
+                         ? json_get_int(agent, params, "maxDepth", 1) == 0
+                         : is(method, "Debugger.setBlackboxPatterns") &&
+                               json_get_int(agent, list, "length", 1) == 0;
+    JS_FreeValue(agent->jctx, list);
+    if (off)
+      send_empty_result(agent, id);
+    else
+      send_error(agent, id, "This is not supported");
   }
 }
 
@@ -1120,20 +1259,25 @@ QJSCDPAgent *qjs_cdp_new(
     JSContext *ctx, int execution_context_id, QJSCDPSendFunc *send,
     void *send_opaque) {
   QJSCDPAgent *agent = calloc(1, sizeof(*agent));
+  if (!agent) return NULL;
+  /* Base objects and JSON, nothing else: this runtime never runs a program. */
+  agent->jrt = JS_NewRuntime();
+  agent->jctx = agent->jrt ? JS_NewContextRaw(agent->jrt) : NULL;
+  if (!agent->jctx || JS_AddIntrinsicBaseObjects(agent->jctx) < 0 ||
+      JS_AddIntrinsicJSON(agent->jctx) < 0) {
+    if (agent->jctx) JS_FreeContext(agent->jctx);
+    if (agent->jrt) JS_FreeRuntime(agent->jrt);
+    free(agent);
+    return NULL;
+  }
   agent->ctx = ctx;
   agent->exec_ctx_id = execution_context_id;
   agent->send = send;
   agent->send_opaque = send_opaque;
   agent->breakpoints_active = true;
   agent->mode = MODE_RUN;
-  pthread_mutex_init(&agent->lock, NULL);
-  pthread_cond_init(&agent->cond, NULL);
-
-  /* Base objects and JSON, nothing else: this runtime never runs a program. */
-  agent->jrt = JS_NewRuntime();
-  agent->jctx = JS_NewContextRaw(agent->jrt);
-  JS_AddIntrinsicBaseObjects(agent->jctx);
-  JS_AddIntrinsicJSON(agent->jctx);
+  js_mutex_init(&agent->lock);
+  js_cond_init(&agent->cond);
 
   JS_SetDebugTraceHandler(ctx, on_statement, agent);
   JS_SetDebugTraceArmed(ctx, false);
@@ -1141,9 +1285,21 @@ QJSCDPAgent *qjs_cdp_new(
 }
 
 void qjs_cdp_free(QJSCDPAgent *agent) {
-  if (!agent) return;
+  if (!agent || agent->dead) return;
   JS_SetDebugTraceHandler(agent->ctx, NULL, NULL);
+  agent->dead = true;
+  agent->debugger_enabled = false;
+  if (agent->busy == 0) {
+    destroy_agent(agent);
+    return;
+  }
+  /* The calls that are running go on to their end with the context, whoever else lets go of it. */
+  JS_DupContext(agent->ctx);
+  agent->holds_ctx = true;
+}
 
+static void destroy_agent(QJSCDPAgent *agent) {
+  enter_agent_runtime(agent);
   for (int i = 0; i < agent->nobjs; i++) {
     JS_FreeValue(agent->ctx, agent->objs[i].value);
     free(agent->objs[i].group);
@@ -1166,48 +1322,64 @@ void qjs_cdp_free(QJSCDPAgent *agent) {
 
   JS_FreeContext(agent->jctx);
   JS_FreeRuntime(agent->jrt);
-  pthread_cond_destroy(&agent->cond);
-  pthread_mutex_destroy(&agent->lock);
+  js_cond_destroy(&agent->cond);
+  js_mutex_destroy(&agent->lock);
+  if (agent->holds_ctx) JS_FreeContext(agent->ctx);
   free(agent);
 }
 
 void qjs_cdp_send_message(
     QJSCDPAgent *agent, void *session, const char *json, size_t len) {
   char *copy = malloc(len + 1);
-  memcpy(copy, json, len);
-  copy[len] = '\0';
-
-  pthread_mutex_lock(&agent->lock);
-  if (agent->queue_len == agent->queue_cap) {
-    agent->queue_cap = agent->queue_cap ? agent->queue_cap * 2 : 8;
-    agent->queue =
-        realloc(agent->queue, sizeof(char *) * (size_t)agent->queue_cap);
-    agent->queue_session = realloc(
-        agent->queue_session, sizeof(void *) * (size_t)agent->queue_cap);
+  if (copy) {
+    memcpy(copy, json, len);
+    copy[len] = '\0';
   }
-  agent->queue_session[agent->queue_len] = session;
-  agent->queue[agent->queue_len++] = copy;
-  pthread_cond_broadcast(&agent->cond);
-  pthread_mutex_unlock(&agent->lock);
+
+  js_mutex_lock(&agent->lock);
+  if (copy && agent->queue_len == agent->queue_cap) {
+    const size_t cap = agent->queue_cap ? (size_t)agent->queue_cap * 2 : 8;
+    char **q = realloc(agent->queue, sizeof(char *) * cap);
+    void **s = q ? realloc(agent->queue_session, sizeof(void *) * cap) : NULL;
+    if (q) agent->queue = q;
+    if (s) {
+      agent->queue_session = s;
+      agent->queue_cap = (int)cap;
+    } else {
+      free(copy);
+      copy = NULL;
+    }
+  }
+  if (copy) {
+    agent->queue_session[agent->queue_len] = session;
+    agent->queue[agent->queue_len++] = copy;
+  }
+  js_cond_broadcast(&agent->cond);
+  js_mutex_unlock(&agent->lock);
 }
 
 void qjs_cdp_poll(QJSCDPAgent *agent) {
+  if (agent->dead) return;
+  enter(agent);
   enter_agent_runtime(agent);
-  for (;;) {
-    void *session = NULL;
-    pthread_mutex_lock(&agent->lock);
+  while (!agent->dead) {
+    void *session = NULL, *outer = agent->session;
+    js_mutex_lock(&agent->lock);
     char *msg = take_message(agent, &session);
-    pthread_mutex_unlock(&agent->lock);
-    if (!msg) return;
+    js_mutex_unlock(&agent->lock);
+    if (!msg) break;
     agent->session = session;
     handle_message(agent, msg, strlen(msg));
-    agent->session = NULL;
+    agent->session = outer;
     free(msg);
   }
+  leave(agent);
 }
 
 void qjs_cdp_console_message(
     QJSCDPAgent *agent, const char *type, const JSValue *args, int count) {
+  if (agent->dead) return;
+  enter(agent);
   enter_agent_runtime(agent);
   JSValue list = json_array(agent);
   for (int i = 0; i < count; i++)
@@ -1220,22 +1392,30 @@ void qjs_cdp_console_message(
   json_set_int(agent, params, "executionContextId", agent->exec_ctx_id);
   json_set(agent, params, "timestamp", JS_NewFloat64(agent->jctx, 0));
   send_event(agent, "Runtime.consoleAPICalled", params);
+  leave(agent);
 }
 
 void qjs_cdp_script_loaded(
     QJSCDPAgent *agent, const char *url, const char *source) {
+  char *u = copy_string(url ? url : "");
+  char *t = copy_string(source ? source : "");
+
+  if (agent->dead || !u || !t ||
+      !grow(&agent->scripts, agent->nscripts, sizeof(Script))) {
+    free(u); /* no memory: the frontend never hears of this script */
+    free(t);
+    return;
+  }
+  enter(agent);
   enter_agent_runtime(agent);
-  agent->scripts =
-      realloc(agent->scripts, sizeof(Script) * (size_t)(agent->nscripts + 1));
-  Script *script = &agent->scripts[agent->nscripts++];
-  script->id = agent->nscripts;
-  script->url = strdup(url ? url : "");
-  script->source = strdup(source ? source : "");
+  const int at = agent->nscripts++;
+  agent->scripts[at] = (Script){at + 1, u, t};
 
   if (agent->debugger_enabled) {
-    announce_script(agent, script, true);
-    resolve_breakpoints(agent, script);
+    announce_script(agent, &agent->scripts[at], true);
+    if (!agent->dead) resolve_breakpoints(agent, &agent->scripts[at]);
   }
+  leave(agent);
 }
 
 char *qjs_cdp_export_state(QJSCDPAgent *agent) {
@@ -1264,8 +1444,10 @@ char *qjs_cdp_export_state(QJSCDPAgent *agent) {
   char *out = NULL;
   if (json) {
     out = malloc(len + 1);
-    memcpy(out, json, len);
-    out[len] = '\0';
+    if (out) {
+      memcpy(out, json, len);
+      out[len] = '\0';
+    }
     JS_FreeCString(agent->jctx, json);
   }
   JS_FreeValue(agent->jctx, text);
@@ -1294,16 +1476,14 @@ void qjs_cdp_import_state(QJSCDPAgent *agent, const char *json) {
     const char *url = json_get_string(agent, e, "url");
     if (url) {
       const char *condition = json_get_string(agent, e, "condition");
-      agent->bps = realloc(agent->bps, sizeof(Breakpoint) * (agent->nbps + 1));
-      Breakpoint *bp = &agent->bps[agent->nbps++];
-      bp->id = json_get_int(agent, e, "id", 0);
-      bp->url = strdup(url);
-      bp->condition = condition ? strdup(condition) : NULL;
-      bp->line = json_get_int(agent, e, "line", 1);
-      bp->col = json_get_int(agent, e, "col", 1);
       /* Unresolved again on purpose: the scripts are gone with the old runtime,
          and each one that comes back re-announces the breakpoints it binds. */
-      bp->resolved = false;
+      Breakpoint *bp = add_breakpoint(agent, url, condition);
+      if (bp) {
+        bp->id = json_get_int(agent, e, "id", 0);
+        bp->line = json_get_int(agent, e, "line", 1);
+        bp->col = json_get_int(agent, e, "col", 1);
+      }
       if (condition) JS_FreeCString(agent->jctx, condition);
       JS_FreeCString(agent->jctx, url);
     }
@@ -1318,6 +1498,7 @@ bool qjs_cdp_debugger_enabled(QJSCDPAgent *agent) {
 }
 
 void qjs_cdp_set_debugger_enabled(QJSCDPAgent *agent, bool enabled) {
+  if (agent->dead) return;
   agent->debugger_enabled = enabled;
   /* Disarmed rather than uninstalled: uninstalling the handler would
      permanently un-instrument everything parsed afterwards. */
@@ -1367,8 +1548,10 @@ char *qjs_cdp_capture_stack_trace(QJSCDPAgent *agent, int frames_to_skip) {
   char *out = NULL;
   if (json) {
     out = malloc(len + 1);
-    memcpy(out, json, len);
-    out[len] = '\0';
+    if (out) {
+      memcpy(out, json, len);
+      out[len] = '\0';
+    }
     JS_FreeCString(agent->jctx, json);
   }
   JS_FreeValue(agent->jctx, text);
@@ -1381,6 +1564,13 @@ void qjs_cdp_set_execution_context(QJSCDPAgent *agent, int id) {
 }
 
 void qjs_cdp_pause(QJSCDPAgent *agent) {
-  enter_agent_runtime(agent);
+  js_mutex_lock(&agent->lock);
   agent->pause_pending = true;
+  js_mutex_unlock(&agent->lock);
+}
+
+void qjs_cdp_set_wait_hook(
+    QJSCDPAgent *agent, QJSCDPWaitFunc *wait, void *opaque) {
+  agent->wait = wait;
+  agent->wait_opaque = opaque;
 }
