@@ -766,6 +766,10 @@ JS_EXTERN void JS_SetMaxStackSize(JSRuntime *rt, size_t stack_size);
    compiled later; optimized code is thrown away when the optimizer is switched off. */
 enum { JS_JIT_OFF = 0, JS_JIT_BASELINE = 1, JS_JIT_FULL = 2, JS_JIT_AHEAD = 3 /* only code compiled ahead of time, see JSJITUnit */ };
 JS_EXTERN void JS_SetJITMode(JSRuntime *rt, int mode);
+/* The mode a runtime is in, or why it has no JIT: JS_NewRuntime found too little memory, the system gives no memory for code, or the engine was
+   built wrongly (a build with the JIT's checks aborts then). */
+enum { JS_JIT_NO_MEMORY = -1, JS_JIT_NO_EXEC = -2, JS_JIT_NO_LAYOUT = -3 };
+JS_EXTERN int JS_GetJITMode(JSRuntime *rt);
 #if defined(QJS_JIT_DEBUG) && QJS_JIT_DEBUG
 JS_EXTERN int JS_JITTestFunction(JSContext *ctx, JSValueConst func, int what); /* see quickjs-jit-api.inc */
 #endif

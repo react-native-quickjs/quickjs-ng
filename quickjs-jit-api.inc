@@ -130,6 +130,7 @@ static void js_jit_new(JSRuntime *rt)
     JSJitJob *jobs;
     int i;
 
+    rt->jit_none = JS_JIT_NO_MEMORY;
     if (J == NULL)
         return;
     jobs = js_mallocz_rt(rt, JIT_JOBS * sizeof(*jobs));
@@ -154,7 +155,16 @@ static void js_jit_new(JSRuntime *rt)
     js_jit_fill_helpers(J->helper);
     jj_rx_helpers(J->helper);
     J->mem = js_jit_mem_new(J->mem_limit, (const void *)regvm_t_dispatch);
-    if (jobs == NULL || (!QJS_JIT_AHEAD && J->mem == NULL) || !js_jit_layout(rt, &J->lay, J->dec)) {
+    if (!js_jit_layout(rt, &J->lay, J->dec)) {
+        rt->jit_none = JS_JIT_NO_LAYOUT;
+#if QJS_JIT_DEBUG
+        fprintf(stderr, "jit: a flag or field is not where js_jit_layout expects it\n");
+        abort();
+#endif
+    } else if (jobs != NULL && !QJS_JIT_AHEAD && J->mem == NULL) {
+        rt->jit_none = JS_JIT_NO_EXEC;
+    }
+    if (rt->jit_none == JS_JIT_NO_LAYOUT || jobs == NULL || (!QJS_JIT_AHEAD && J->mem == NULL)) {
         js_jit_mem_free_all(J->mem);
         js_free_rt(rt, jobs);
         js_free_rt(rt, J);
@@ -442,6 +452,15 @@ static void jit_compile_all(JSJit *J)
         if (jf->state == JIT_READY && !jf->watched)
             jf->state = JIT_COLD;               /* from now on it can be watched and compiled */
     }
+}
+
+int JS_GetJITMode(JSRuntime *rt)
+{
+    const JSJit *J = rt->jit;
+
+    if (J == NULL)
+        return rt->jit_none;
+    return J->mode == JS_JIT_FULL && im_only(J) ? JS_JIT_AHEAD : J->mode;
 }
 
 void JS_SetJITMode(JSRuntime *rt, int mode)

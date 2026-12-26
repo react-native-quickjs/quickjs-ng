@@ -516,6 +516,12 @@ target_compile_definitions(api-test PRIVATE ${qjs_defines})
 target_link_libraries(api-test PRIVATE qjs)
 add_qjs_libc_if_needed(api-test)
 
+add_executable(embed-test
+    tests/embed.c
+)
+target_compile_definitions(embed-test PRIVATE ${qjs_defines})
+target_link_libraries(embed-test PRIVATE qjs)
+
 add_executable(lre-test
     lre-test.c
     libregexp.c
