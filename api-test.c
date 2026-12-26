@@ -3796,6 +3796,23 @@ static void nursery_in_turn(void)
     free_nursery_program(a);
 }
 
+/* The runtime that was there first ends, and a new one takes the chunks it gave back, while the second one goes on. */
+static void nursery_first_ends(void)
+{
+    JSContext *a = new_nursery_program(-1), *b;
+    int i;
+
+    for (i = 0; i < 6; i++) {
+        b = new_nursery_program(-1);
+        nursery_rounds(a, 900);
+        nursery_rounds(b, 900);
+        free_nursery_program(a);
+        nursery_rounds(b, 900);
+        a = b;
+    }
+    free_nursery_program(a);
+}
+
 #if JS_HAVE_THREADS
 /* runtimes that begin and end while those of the other threads work */
 static void nursery_thread(void *opaque)
@@ -3816,6 +3833,26 @@ static void nursery_moved_thread(void *opaque)
 
     JS_UpdateStackTop(JS_GetRuntime(ctx));
     nursery_rounds(ctx, 2000);
+}
+
+/* two threads: the first runtime ends while the second one makes objects */
+static void nursery_first_ends_on_threads(void)
+{
+    js_thread_t other;
+    int i;
+
+    for (i = 0; i < 6; i++) {
+        JSContext *a = new_nursery_program(-1), *b = new_nursery_program(-1);
+
+        nursery_rounds(a, 900);
+        assert(js_thread_create(&other, nursery_moved_thread, b, 0) == 0);
+        nursery_rounds(a, 300 * i);
+        free_nursery_program(a);
+        assert(js_thread_join(other) == 0);
+        JS_UpdateStackTop(JS_GetRuntime(b));
+        nursery_rounds(b, 900);
+        free_nursery_program(b);
+    }
 }
 
 static void nursery_on_threads(void)
@@ -4394,8 +4431,10 @@ int main(void)
     loop_constant_kept();
     nursery_switch();
     nursery_in_turn();
+    nursery_first_ends();
 #if JS_HAVE_THREADS
     collect_on_threads();
+    nursery_first_ends_on_threads();
     nursery_on_threads();
 #endif
     array_iterator_two_contexts();

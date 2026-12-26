@@ -15663,6 +15663,12 @@ static void y_collect(JSRuntime *rt)
     }
     yn->cnt[14] += nroots; yn->cnt[15] += sp;
     if (y_check_on) {
+        for (i = 0; i < nroots; i++) {
+            if (Y_IS(roots[i]) && Y_NUR_OF(roots[i]) != yn) {
+                fprintf(stderr, "Y_CHECK: root %p is a cell of another runtime\n", (void *)roots[i]);
+                abort();
+            }
+        }
         for (i = 0; i < yn->nurs_n; i++) {
             YChunk *c = yn->nurs[i];
             uint8_t *blk = (uint8_t *)c + 64; uint32_t stride = c->stride;
