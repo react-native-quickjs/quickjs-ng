@@ -83655,11 +83655,14 @@ static void regvm_fuse_self_branch(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
    backward edge to a pure constant load that is the last write of its register
    qualifies, so the load has always run when the edge is taken. The stubs at
    the end, from pc `stub_pc` on, are the moves of an edge and run where it
-   leads: a write in one counts only when that is in the loop. */
+   leads: a write in one does not count when that is behind the back edge and
+   nothing there leads into the loop again, as a finally body does that returns
+   to its caller, or a turn of an inner loop that has this back edge in it. */
 static bool regvm_loop_const_kept(const JSRegIR *ir, const int *pc_to_insn, int n_pcs, int stub_pc, int n_values,
                                   const int *ireg, int load, int latch, int pr)
 {
     int stub = stub_pc < n_pcs ? pc_to_insn[stub_pc] : ir->n_insns, j, k, t;
+    bool leaves = false;
 
     if (stub <= latch)
         return false;
@@ -83678,6 +83681,21 @@ static bool regvm_loop_const_kept(const JSRegIR *ir, const int *pc_to_insn, int 
         t = pc_to_insn[ir->insns[k].ops[0]];
         if ((t >= load && t <= latch) || t >= stub)
             return false;
+        leaves = true;
+    }
+    for (j = load; leaves && j < ir->n_insns; j++) {
+        const JSRegInsn *in = &ir->insns[j];
+        const char *fmt = regvm_rop_fmt[in->rop];
+
+        if (in->rop == ROP_finally_enter && j <= latch)
+            return false;
+        for (k = 0; j > latch && in->src_pc > ir->insns[latch].src_pc && fmt && fmt[k]; k++) {
+            if (fmt[k] == 't' && in->ops[k] >= 0 && in->ops[k] < n_pcs) {
+                t = pc_to_insn[in->ops[k]];
+                if (t > load && t <= latch)
+                    return false;
+            }
+        }
     }
     return true;
 }

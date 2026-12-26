@@ -2575,11 +2575,13 @@ static void fused_product_release(void)
     JS_FreeRuntime(rt);
 }
 
-// a loop compares with its constant again after a call went on in a loop inside it
+// a loop compares with its constant again after a call went on in a loop inside it, or behind a finally body whose edge writes the register
 static void loop_constant_kept(void)
 {
     static const char *const sources[] = {
         "var s = 0; function f(n) { for (var r = 0; r < 5; r++) for (var i = 0; i < n; i++) s = r; } f(4000); s === 4",
+        "var g = 0; function f() { var b = 1; try { b = 2 } finally { g = 1 } for (let i = 0; i < 700; i++); var k = 0; do { k++; var j = 0; "
+        "while (j != 2) { j++; if (j > 9) return false; try { b = 70000 } finally { g = 0.5 } } } while (k != 30); return true } f()",
     };
     int i, mode;
 
