@@ -9,7 +9,7 @@
  * agent could pass while the wire format was wrong.
  */
 
-#include <gtest/gtest.h>
+#include "small-test.h"
 
 extern "C" {
 #include "quickjs-cdp.h"
@@ -17,7 +17,9 @@ extern "C" {
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <string>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -29,10 +31,16 @@ class CDPTest : public ::testing::Test {
     rt_ = JS_NewRuntime();
     ctx_ = JS_NewContext(rt_);
     agent_ = qjs_cdp_new(ctx_, 1, &CDPTest::collect, this);
+    JS_SetContextOpaque(ctx_, this);
+    JSValue global = JS_GetGlobalObject(ctx_);
+    JS_SetPropertyStr(
+        ctx_, global, "freeAgent",
+        JS_NewCFunction(ctx_, freeAgent, "freeAgent", 0));
+    JS_FreeValue(ctx_, global);
   }
 
   void TearDown() override {
-    qjs_cdp_free(agent_);
+    if (agent_ != nullptr) qjs_cdp_free(agent_);
     JS_FreeContext(ctx_);
     JS_FreeRuntime(rt_);
   }
@@ -43,6 +51,28 @@ class CDPTest : public ::testing::Test {
     auto *self = static_cast<CDPTest *>(opaque);
     std::lock_guard<std::mutex> guard(self->lock_);
     self->sent_.emplace_back(json, len);
+  }
+
+  /* A program that ends its own debugging. */
+  static JSValue freeAgent(JSContext *ctx, JSValue, int, JSValue *) {
+    auto *self = static_cast<CDPTest *>(JS_GetContextOpaque(ctx));
+    QJSCDPAgent *agent = self->agent_;
+    self->agent_ = nullptr;
+    qjs_cdp_free(agent);
+    return JS_UNDEFINED;
+  }
+
+  /// Runs a program on this thread, where a pause is answered by the wait hook.
+  int32_t run(const std::string &source, const char *name) {
+    JSValue v = JS_Eval(
+        ctx_, source.c_str(), source.size(), name, JS_EVAL_TYPE_GLOBAL);
+    int32_t n = -1;
+    if (JS_IsException(v))
+      JS_FreeValue(ctx_, JS_GetException(ctx_));
+    else
+      JS_ToInt32(ctx_, &n, v);
+    JS_FreeValue(ctx_, v);
+    return n;
   }
 
   void send(const std::string &message) {
@@ -307,6 +337,158 @@ TEST_F(CDPPauseTest, DestroyingTheAgentWhilePausedDoesNotHang) {
   post(R"J({"id":3,"method":"Debugger.resume"})J");
   thread_.join();
   SUCCEED();
+}
+
+// --- on one thread, with the embedder's own way of waiting -----------------
+
+class CDPWaitTest : public CDPTest {
+ protected:
+  void SetUp() override {
+    CDPTest::SetUp();
+    qjs_cdp_set_wait_hook(agent_, &CDPWaitTest::wait, this);
+    send(R"J({"id":1,"method":"Debugger.enable"})J");
+  }
+
+  static void wait(void *opaque, bool paused) {
+    auto *self = static_cast<CDPWaitTest *>(opaque);
+    if (!paused) {
+      self->ends_++;
+      return;
+    }
+    self->waits_++;
+    if (self->freeInPause_) {
+      freeAgent(self->ctx_, JS_UNDEFINED, 0, nullptr);
+      return;
+    }
+    const std::string message =
+        self->answers_.empty() ? R"J({"id":99,"method":"Debugger.resume"})J"
+                               : self->answers_.front();
+    if (!self->answers_.empty()) self->answers_.erase(self->answers_.begin());
+    qjs_cdp_send_message(
+        self->agent_, self, message.c_str(), message.size());
+  }
+
+  int pauses() {
+    int n = 0;
+    std::lock_guard<std::mutex> guard(lock_);
+    for (const auto &m : sent_)
+      if (m.find("Debugger.paused") != std::string::npos) n++;
+    return n;
+  }
+
+  void breakpoint(const char *condition) {
+    qjs_cdp_script_loaded(agent_, "loop.js", kLoop);
+    send(
+        std::string(
+            R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"loop.js","lineNumber":2,"condition":")J") +
+        condition + R"J("}})J");
+  }
+
+  static constexpr const char *kLoop =
+      "var n = 0;\n"
+      "for (var i = 0; i < 10; i++) {\n"
+      "  n += i;\n"
+      "}\n"
+      "n;\n";
+  std::vector<std::string> answers_;
+  int waits_ = 0, ends_ = 0;
+  bool freeInPause_ = false;
+};
+
+TEST_F(CDPWaitTest, TheHookIsAskedUntilTheProgramGoesOn) {
+  answers_ = {
+      R"J({"id":5,"method":"Debugger.evaluateOnCallFrame","params":{"callFrameId":"0","expression":"1 + 1"}})J"};
+  EXPECT_EQ(run("debugger; 7", "stop.js"), 7);
+  EXPECT_NE(find(R"J("id":5)J").find(R"J("value":2)J"), std::string::npos);
+  EXPECT_EQ(waits_, 2);
+  EXPECT_EQ(ends_, 1);
+}
+
+TEST_F(CDPWaitTest, AConditionDecidesWhetherABreakpointStops) {
+  breakpoint("i == 3 || i == 7");
+  EXPECT_EQ(run(kLoop, "loop.js"), 45);
+  EXPECT_EQ(pauses(), 2);
+}
+
+TEST_F(CDPWaitTest, AConditionThatThrowsDoesNotStop) {
+  breakpoint("nothing.here");
+  EXPECT_EQ(run(kLoop, "loop.js"), 45);
+  EXPECT_EQ(pauses(), 0);
+}
+
+TEST_F(CDPWaitTest, SkippingAllPausesSkipsThem) {
+  breakpoint("");
+  send(R"J({"id":3,"method":"Debugger.setSkipAllPauses","params":{"skip":true}})J");
+  EXPECT_EQ(run(kLoop, "loop.js"), 45);
+  EXPECT_EQ(pauses(), 0);
+  send(R"J({"id":4,"method":"Debugger.setSkipAllPauses","params":{"skip":false}})J");
+  EXPECT_EQ(run(kLoop, "loop.js"), 45);
+  EXPECT_EQ(pauses(), 10);
+}
+
+// What the agent cannot do is refused, so that a frontend does not show it as done.
+TEST_F(CDPWaitTest, WhatIsNotSupportedIsRefused) {
+  const char *const refused[] = {
+      R"J("method":"Debugger.setPauseOnExceptions","params":{"state":"all"})J",
+      R"J("method":"Debugger.setAsyncCallStackDepth","params":{"maxDepth":32})J",
+      R"J("method":"Debugger.setBlackboxPatterns","params":{"patterns":["x"]})J"};
+  const char *const accepted[] = {
+      R"J("method":"Debugger.setPauseOnExceptions","params":{"state":"none"})J",
+      R"J("method":"Debugger.setAsyncCallStackDepth","params":{"maxDepth":0})J",
+      R"J("method":"Debugger.setBlackboxPatterns","params":{"patterns":[]})J"};
+  for (const char *m : refused) {
+    sent_.clear();
+    send(std::string(R"J({"id":8,)J") + m + "}");
+    EXPECT_NE(find(R"J("id":8)J").find(R"J("error")J"), std::string::npos) << m;
+  }
+  for (const char *m : accepted) {
+    sent_.clear();
+    send(std::string(R"J({"id":8,)J") + m + "}");
+    EXPECT_FALSE(find(R"J("id":8)J").empty()) << m;
+    EXPECT_EQ(find(R"J("id":8)J").find(R"J("error")J"), std::string::npos) << m;
+  }
+}
+
+TEST_F(CDPWaitTest, FreeingTheAgentInAPauseLetsTheProgramGoOn) {
+  freeInPause_ = true;
+  EXPECT_EQ(run("debugger; debugger; 8", "stop.js"), 8);
+  EXPECT_EQ(waits_, 1);
+  EXPECT_EQ(ends_, 0);
+}
+
+TEST_F(CDPWaitTest, FreeingTheAgentInItsOwnEvaluation) {
+  const char *m =
+      R"J({"id":6,"method":"Runtime.evaluate","params":{"expression":"freeAgent()"}})J";
+  QJSCDPAgent *agent = agent_;
+  qjs_cdp_send_message(agent, this, m, strlen(m));
+  m = R"J({"id":7,"method":"Runtime.evaluate","params":{"expression":"1"}})J";
+  qjs_cdp_send_message(agent, this, m, strlen(m));
+  qjs_cdp_poll(agent);
+  EXPECT_TRUE(agent_ == nullptr);
+  EXPECT_TRUE(find(R"J("id":7)J").empty());
+}
+
+TEST_F(CDPWaitTest, FreeingTheAgentInAGetterOfAConsoleMessage) {
+  JSValue v = JS_Eval(
+      ctx_, "({ get a() { freeAgent(); return 1; } })", 40, "<o>",
+      JS_EVAL_TYPE_GLOBAL);
+  qjs_cdp_console_message(agent_, "log", &v, 1);
+  JS_FreeValue(ctx_, v);
+}
+
+// The table of held objects grows while the properties of one of them are listed.
+TEST_F(CDPTest, AnObjectWithManyObjectsInIt) {
+  send(
+      R"J({"id":1,"method":"Runtime.evaluate","params":{"expression":"var o = {}; for (var i = 0; i < 500; i++) o['k' + i] = {i}; o"}})J");
+  const std::string evaluated = find(R"J("id":1)J");
+  const size_t at = evaluated.find(R"J("objectId":")J");
+  ASSERT_NE(at, std::string::npos);
+  const std::string id =
+      evaluated.substr(at + 12, evaluated.find('"', at + 12) - at - 12);
+  send(
+      R"J({"id":2,"method":"Runtime.getProperties","params":{"ownProperties":true,"objectId":")J" +
+      id + R"J("}})J");
+  EXPECT_NE(find(R"J("id":2)J").find(R"J("name":"k499")J"), std::string::npos);
 }
 
 }  // namespace
