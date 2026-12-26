@@ -3550,6 +3550,23 @@ static JSValue js_object_defineProperty(JSContext *ctx, JSValueConst this_val,
                                         int argc, JSValueConst *argv, int magic);
 static uint64_t xorshift64star(uint64_t *pstate);
 
+static void (*js_random_source)(void *opaque, void *buf, size_t len);
+static void *js_random_opaque;
+
+void JS_SetRandomSource(void (*fill)(void *opaque, void *buf, size_t len), void *opaque)
+{
+    js_random_opaque = opaque;
+    js_random_source = fill;
+}
+
+static void js_random_bytes(void *buf, size_t len)
+{
+    if (js_random_source != NULL)
+        js_random_source(js_random_opaque, buf, len);
+    else
+        js__random_bytes(buf, len);
+}
+
 typedef enum JSStrictEqModeEnum {
     JS_EQ_STRICT,
     JS_EQ_SAME_VALUE,
@@ -7468,8 +7485,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->error_prepare_stack = JS_UNDEFINED;
     ctx->error_stack_trace_limit = js_int32(10);
     init_list_head(&ctx->loaded_modules);
-    // TODO(bnoordhuis) use getrandom() etc.
-    ctx->random_state = js__gettimeofday_us();
+    js_random_bytes(&ctx->random_state, sizeof(ctx->random_state));
     // the state must be non zero
     if (ctx->random_state == 0)
         ctx->random_state = 1;

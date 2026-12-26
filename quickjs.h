@@ -735,6 +735,11 @@ typedef void JSRuntimeFinalizer(JSRuntime *rt, void *arg);
 
 typedef struct JSGCObjectHeader JSGCObjectHeader;
 
+/* Where the engine takes random bytes from: the keys of its hashes, once for the process when the first runtime is made, and the start of
+   Math.random in each context. NULL, as it is at first: the system. For a host with a source of its own, and for tests and measurements that need
+   the same bytes every time. The function is called on the thread that makes the runtime or context and has to fill the buffer. The keys keep a
+   program safe from input made of names that share a hash, so bytes that others can guess are for tests only. Call it before the first runtime. */
+JS_EXTERN void JS_SetRandomSource(void (*fill)(void *opaque, void *buf, size_t len), void *opaque);
 JS_EXTERN JSRuntime *JS_NewRuntime(void);
 /* info lifetime must exceed that of rt */
 JS_EXTERN void JS_SetRuntimeInfo(JSRuntime *rt, const char *info);
