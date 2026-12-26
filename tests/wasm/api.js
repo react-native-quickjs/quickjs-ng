@@ -221,4 +221,10 @@ const empty = new Mod().bytes();
   ok(e instanceof RangeError);
 }
 
+// names of types are whole strings
+throws(() => new Global({ value: 'i32\0' }), TypeError);
+throws(() => new Global({ value: 'v128' }), TypeError);
+throws(() => new Table({ element: 'i32', initial: 1 }), TypeError);
+throws(() => new Table({ element: 'externref\0', initial: 1 }), TypeError);
+
 done('api');

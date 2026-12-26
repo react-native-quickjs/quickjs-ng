@@ -3907,9 +3907,10 @@ static int jw_arg(JSContext *ctx, JWVal type, int argc, JSValueConst *argv, int 
     return jw_from_js(ctx, type, argv[i], out);
 }
 
+static int jw_type_named(JSContext *ctx, JSValueConst v);
+
 static JSValue js_wasm_table_ctor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv)
 {
-    const char *s;
     JWTable *t;
     JWLimits l;
     uint64_t fill;
@@ -3921,13 +3922,11 @@ static JSValue js_wasm_table_ctor(JSContext *ctx, JSValueConst new_target, int a
     v = JS_GetPropertyStr(ctx, argv[0], "element");
     if (JS_IsException(v))
         return v;
-    s = JS_ToCString(ctx, v);
+    type = jw_type_named(ctx, v);
     JS_FreeValue(ctx, v);
-    if (s == NULL)
+    if (type < 0)
         return JS_EXCEPTION;
-    type = !strcmp(s, "anyfunc") ? JWT_FUNCREF : !strcmp(s, "externref") ? JWT_EXTERNREF : 0;
-    JS_FreeCString(ctx, s);
-    if (type == 0)
+    if (type == 0 || !jw_is_ref((JWVal)type))
         return JS_ThrowTypeError(ctx, "WebAssembly.Table(): Descriptor property 'element' must be a WebAssembly reference type");
     if (jw_limits(ctx, argv[0], "WebAssembly.Table()", JW_MAX_TABLE, &l) || jw_arg(ctx, type, argc, argv, 1, &fill))
         return JS_EXCEPTION;
@@ -3995,14 +3994,14 @@ static int jw_type_named(JSContext *ctx, JSValueConst v)
         { "anyref", JWT_ANYREF }, { "eqref", JWT_EQREF }, { "i31ref", JWT_I31REF }, { "structref", JWT_STRUCT }, { "arrayref", JWT_ARRAY },
 #endif
     };
-    const char *s = JS_ToCString(ctx, v);
+    size_t len, i;
+    const char *s = JS_ToCStringLen(ctx, &len, v);
     int type = 0;
-    size_t i;
 
     if (s == NULL)
         return -1;
     for (i = 0; i < countof(types); i++)
-        if (!strcmp(s, types[i].name))
+        if (len == strlen(types[i].name) && !memcmp(s, types[i].name, len))
             type = types[i].type;
     JS_FreeCString(ctx, s);
     return type;
@@ -4030,6 +4029,8 @@ static JSValue js_wasm_global_ctor(JSContext *ctx, JSValueConst new_target, int 
         return JS_EXCEPTION;
     if (type == 0)
         return JS_ThrowTypeError(ctx, "WebAssembly.Global(): Descriptor property 'value' must be a WebAssembly type");
+    if (type == JWT_V128)
+        return JS_ThrowTypeError(ctx, "WebAssembly.Global(): JavaScript has no value for a global of type v128");
     /* undefined stands for the default as well, but as an external reference it is a value */
     if (argc > 1 && jw_top(type) != JWT_EXTERNREF && JS_IsUndefined(argv[1]))
         argc = 1;
