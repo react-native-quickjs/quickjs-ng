@@ -67,5 +67,42 @@ with another machine. The first calls of functions are not in them: they take lo
 Read without a copy, 1.5 to 4% of the time stays on the thread that runs the script.
 
 Compiling elsewhere takes four to eight times as long as compiling where the script runs, because there functions wait for their first call. So this
-pays when the text is there well before the thread is free, or when the bytes are kept for the next start. When the script is wanted at once,
-compile it where it runs.
+pays when the text is there well before the thread is free, or when the bytes are kept for the next start. When the script is wanted soon, let its
+functions wait in the bytes too, as follows.
+
+## When the script is wanted soon
+
+With `JS_WRITE_OBJ_WAITING` a function that was not called is written as a place in the source text, which the bytes have once. The other thread is
+done three to seven times sooner, and a function is compiled at its first call, on the thread that calls it.
+
+On the other thread, leave out `JS_EVAL_FLAG_FOR_WRITE` and write with the flag; the rest is as above:
+
+```c
+JSValue code = JS_Eval(ctx, text, text_len, "app.js",
+                       JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+
+if (!JS_IsException(code))
+    bytes = JS_WriteObject(ctx, &len, code, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_WAITING);
+```
+
+The thread that runs the script does the same as above: `JS_ReadObjectOwned`, then `JS_EvalFunction`. It needs nothing but the bytes; the text can be
+freed on the other thread.
+
+- The source text is in the bytes, and functions are compiled from there. With `JS_ReadObjectOwned` keep the bytes as they are until `free_code` is
+  called: that is after the last function that has its text there is gone, whether it was compiled or not. With `JS_READ_OBJ_BORROW` keep them until the
+  runtime is freed. A copy (`JS_READ_OBJ_LAZY` alone, or neither) needs no care.
+- Errors, their positions and `toString` are the same as when the script is compiled where it runs. Syntax errors are all found on the other thread.
+- The flag has no effect together with `JS_WRITE_OBJ_STRIP_SOURCE`, `JS_WRITE_OBJ_STRIP_DEBUG`, `JS_WRITE_OBJ_PACK`, `JS_WRITE_OBJ_REFERENCE` or
+  `JS_WRITE_OBJ_SAB`, and in the stack VM: then every function is compiled at the write.
+
+Milliseconds on the same machine at another time, the best of seven. "Start" is reading without a copy and running the top level; react-dom and jsdom
+stop early there, as the measurement had no `require` and no `console`.
+
+| script | elsewhere, all | elsewhere, waiting | bytes, all | bytes, waiting | start, all | start, waiting | start, compiled in place |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-dom | 23 | 6.0 | 1.0 MB | 0.7 MB | 0.7 | 0.8 | 5.7 |
+| typescript | 369 | 99 | 29.1 MB | 11.2 MB | 19 | 20 | 94 |
+| jsdom and d3 | 325 | 44 | 19.7 MB | 4.8 MB | 25 | 69 | 106 |
+
+jsdom calls about 850 functions as it starts, and each of them is compiled then. For bytes that are kept and started often, `JS_EVAL_FLAG_FOR_WRITE`
+is the better choice.
