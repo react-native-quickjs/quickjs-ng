@@ -656,6 +656,27 @@ static int im_way(JSImSave *K, const JJPicWay *w)
     }
 }
 
+/* The same for `super.name`: from the object asked to the one that has the name, and what it has. */
+static int im_super(JSImSave *K, const JJPicWay *w)
+{
+    JSObject *q = w->holder;
+    JSProperty *pr;
+    uint32_t atom, n = 0;
+
+    if (w->kind != JP_OBJ && w->kind != JP_GETTER)
+        return 0;
+    atom = im_atomref(K, w->atom);
+    if (atom == 0 || im_ent(K, q) == 0)
+        return 0;
+    for (; find_own_property(&pr, q, w->atom) == NULL; q = q->shape->proto)
+        if (q->is_exotic || q->shape->proto == NULL || ++n > JIT_CHAIN || im_ent(K, q->shape->proto) == 0 ||
+            !im_fact(K, IF_LINK, im_ent(K, q), atom, im_ent(K, q->shape->proto)))
+            return 0;
+    return im_fact3(K, w->kind == JP_GETTER ? IF_GETTER : IF_VALUE, im_ent(K, q), atom, im_value(K, im_bits(w->val))) &&
+           im_fact_bc(K, im_bits(w->val), w->valbc) &&
+           (w->nat == 0 || im_fact(K, IF_NATIVE, im_ent(K, JS_VALUE_GET_OBJ(im_bits(w->val))), im_native(K->ctx, JS_VALUE_GET_OBJ(im_bits(w->val))), 0));
+}
+
 /* ---- the input without what cannot be promised ---- */
 
 static void im_prune_site(JSImSave *K, JJSite *s)
@@ -801,7 +822,7 @@ static int im_prune(JSImSave *K)
             im_prune_site(K, &f->sites[k]);
         }
         for (k = 0; k < f->nsupers; k++)
-            if (!f->supers[k].w.used || !im_way(K, &f->supers[k].w))
+            if (!f->supers[k].w.used || !im_super(K, &f->supers[k].w))
                 f->supers[k].w.kind = JP_EMPTY;
         for (k = n = 0; k < f->naccs; k++) {
             JJAcc *a = &f->accs[k];

@@ -968,7 +968,7 @@ void jf_translate(JB *jb, Inst *in, const JIns *s)
             a[k] = jf_load_reg(jb, in, (uint32_t)v[k == 0 ? 2 : k == 1 ? 3 : 1]);
         for (k = 0; k < (int)in->fn->nsupers && in->fn->supers[k].pc != s->pc; k++)
             ;
-        if (k < (int)in->fn->nsupers && !jb->effect && !(in->fn->fb[s->pc] & JF_SHAPE)) {
+        if (k < (int)in->fn->nsupers && (in->fn->supers[k].w.kind == JP_OBJ || in->fn->supers[k].w.kind == JP_GETTER) && !jb->effect && !(in->fn->fb[s->pc] & JF_SHAPE)) {
             const JJPicWay *w = &in->fn->supers[k].w;
             const JNode *key = jj_at(jb->g, jb_res(jb, a[1]));
 
