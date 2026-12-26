@@ -20467,6 +20467,31 @@ static inline bool js_array_lacks(JSContext *ctx, const JSObject *p, uint32_t id
            p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) && ctx->std_array_prototype;
 }
 
+/* `idx` is missing in `obj`: the first index behind it, below `len`, that may be there. The ones between are holes, in the prototypes too. */
+static int64_t js_behind_holes(JSContext *ctx, JSValueConst obj, int64_t idx, int64_t len)
+{
+    JSObject *p;
+    const JSValue *v;
+    int64_t end;
+
+    idx++;
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT || idx >= len || idx > INT32_MAX)
+        return idx;
+    p = JS_VALUE_GET_OBJ(obj);
+    if (!js_array_lacks(ctx, p, (uint32_t)idx))
+        return idx;
+    end = p->u.array.count;
+    if (end > len)
+        end = len;
+    if (idx >= end)
+        return len <= INT32_MAX ? len : idx;    /* there is nothing behind the elements */
+    v = JS_ARR_VALS_RD(p);
+    do
+        idx++;
+    while (idx < end && js_array_slot_is_hole(v[idx]));
+    return idx;
+}
+
 /* Has p or one of its prototypes the index? 1, 0, or -1 when that is not for this function to say. Runs nothing of the program's. */
 static int js_index_present(JSContext *ctx, JSObject *p, uint32_t idx)
 {
@@ -31731,6 +31756,9 @@ static __exception int regvm_for_of_next(JSContext *ctx, JSValue *regs_sp,
                 value = js_dup(JS_ARR_VALS(ap)[idx]);
 #endif
                 e->pc = idx + 1;
+                done = 0;
+            } else if (ap->fast_array && idx < ap->u.array.count && js_array_lacks(ctx, ap, idx)) {
+                e->pc = idx + 1;    /* undefined */
                 done = 0;
             } else if (js_get_length32(ctx, &len, regs_sp[offset])) {
                 value = JS_EXCEPTION;
@@ -108775,6 +108803,8 @@ static JSValue js_array_reduce_begin(JSContext *ctx, JSValueConst this_val,
                     goto exception;
                 if (present)
                     break;
+                if (!(special & special_reduceRight))
+                    k = js_behind_holes(ctx, obj, k1, len);
             }
         }
     }
@@ -108812,6 +108842,10 @@ static JSValue js_array_reduce_loop(JSContext *ctx, JSValue obj, JSValueConst fu
             present = JS_TryGetPropertyInt64(ctx, obj, k1, &val);
             if (present < 0)
                 goto exception;
+            if (!present) {
+                k = js_behind_holes(ctx, obj, k, len) - 1;
+                continue;
+            }
         }
         if (present) {
             index_val = js_int64(k1);
@@ -108927,6 +108961,11 @@ static JSValue js_array_fill(JSContext *ctx, JSValueConst this_val,
             }
             if (js_array_ensure_generic(ctx, p) < 0)
                 goto exception;
+            if (!present) {
+                if (!(special & special_reduceRight))
+                    k = js_behind_holes(ctx, obj, k1, len) - 1;
+                continue;
+            }
         }
     }
 #endif
