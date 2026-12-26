@@ -645,7 +645,8 @@ enum {
     X(LOAD_ABS, R_TAG, E_GLOBAL, 0, OF_PURE) /* aux: constant holding an address */ \
     X(STORE_ABS, R_NONE, 0, E_GLOBAL | E_KEEP, OF_COLD) /* value; aux: constant holding an address */ \
     X(STR_LEN, R_I32, 0, 0, OF_PURE) \
-    X(CHARCODE, R_I32, 0, 0, OF_PURE) /* flat string, index in range */ \
+    X(CHARCODE, R_I32, 0, 0, OF_PURE) /* flat string, index in range, and STR_DATA of the string where that was moved out of a loop */ \
+    X(STR_DATA, R_PTR, 0, 0, OF_PURE) /* where the characters of a flat string are, with all bits inverted when they have 16 bits */ \
     X(LOAD_VAR, R_TAG, E_CELL, 0, OF_PURE) /* a variable at a CELL_PTR or in the interpreter's frame; aux: offset */ \
     X(STORE_VAR, R_NONE, 0, E_CELL | E_KEEP, OF_COLD) /* variables, value; aux: offset */ \
     /* a load and the check of its value in one, made late; the result says which: an int, a double or an object. Operands as above */ \

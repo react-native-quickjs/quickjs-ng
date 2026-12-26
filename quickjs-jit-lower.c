@@ -4374,9 +4374,52 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         gput(l, n, d);
         break;
     }
+    case J_STR_DATA: {
+        uint32_t wide = ja_label(A), end = ja_label(A);
+
+        untag(l, JR_S0, gp(l, x->in[0], JR_S0), NULL);
+        ja_ld(A, JSZ_32, JR_S1, JR_S0, lay->off_str_len);
+        ja_cmpi(A, 0, JR_S1, 0);
+        ja_jcc(A, JCC_LT, wide);
+        for (k = 0; k < 2; k++) {
+            uint32_t here = ja_label(A);
+
+            if (k == 1)
+                ja_bind(A, wide);
+            ja_testi(A, JSZ_16, JR_S0, lay->off_str_kind, lay->str_other);
+            ja_jcc(A, JCC_EQ, here);
+            string_base(l);
+            ja_bind(A, here);
+            ja_opi(A, JA_ADD, 1, JR_S0, JR_S0, lay->str_header);
+            if (k == 0)
+                ja_jmp(A, end);
+        }
+        ja_opi(A, JA_XOR, 1, JR_S0, JR_S0, -1);
+        ja_bind(A, end);
+        gput(l, n, JR_S0);
+        break;
+    }
     case J_CHARCODE: {
         uint32_t wide, end, far[2], back[2], w, away;
 
+        if (x->in[2] != JN_NONE) {
+            /* the characters were found before the loop */
+            a = gp(l, x->in[2], JR_S0);
+            b = gp(l, x->in[1], JR_S1);
+            d = gdst(l, n, JR_S1);
+            wide = ja_label(A);
+            end = ja_label(A);
+            ja_cmpi(A, 1, a, 0);
+            ja_jcc(A, JCC_LT, wide);
+            ja_ldx(A, JSZ_8, d, a, b);
+            ja_jmp(A, end);
+            ja_bind(A, wide);
+            ja_opi(A, JA_XOR, 1, JR_S0, a, -1);
+            ja_ldx(A, JSZ_16, d, JR_S0, b);
+            ja_bind(A, end);
+            gput(l, n, d);
+            break;
+        }
         if (l->few && keep_word(l, x->in, 2, 0, &w, &away)) {
             if (away != JN_NONE)
                 ja_mov(A, JR_S1, gp(l, away, JR_S1));
