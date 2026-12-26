@@ -12904,18 +12904,7 @@ static JSValue JS_NewObjectFromShapeCapExtra(JSContext *ctx, JSShape *sh,
 
     js_trigger_gc(ctx->rt, sizeof(JSObject) + sizeof(JSProperty) * sh->prop_size);
     {
-        uint32_t inline_cap = ((class_id == JS_CLASS_OBJECT ||
-                                class_id == JS_CLASS_BYTECODE_FUNCTION ||
-                                class_id == JS_CLASS_BOUND_FUNCTION ||
-                                class_id == JS_CLASS_FOR_IN_ITERATOR ||
-                                class_id == JS_CLASS_PROMISE ||
-                                class_id == JS_CLASS_PROMISE_RESOLVE_FUNCTION ||
-                                class_id == JS_CLASS_PROMISE_REJECT_FUNCTION ||
-                                class_id == JS_CLASS_ARRAY ||
-                                class_id == JS_CLASS_ARGUMENTS ||
-                                class_id == JS_CLASS_MAPPED_ARGUMENTS) &&
-                               sh->prop_size <= JS_OBJ_INLINE_PROPS) ?
-                              sh->prop_size : 0;
+        uint32_t inline_cap = sh->prop_size <= JS_OBJ_INLINE_PROPS ? sh->prop_size : 0;
         if (req_cap > inline_cap && class_id == JS_CLASS_OBJECT) {
             if (req_cap > JS_OBJ_LEARNED_INLINE_MAX)
                 req_cap = JS_OBJ_LEARNED_INLINE_MAX;
@@ -125035,7 +125024,7 @@ static void js_map_iterator_finalizer(JSRuntime *rt, JSValueConst val)
             map_decref_record(rt, it->cur_record);
         }
         JS_FreeValueRT(rt, it->obj);
-        js_free_rt(rt, it);
+        /* it lives in the object's own block (js_create_map_iterator) */
     }
 }
 
@@ -125058,27 +125047,30 @@ static JSValue js_create_map_iterator(JSContext *ctx, JSValueConst this_val,
     JSMapState *s;
     JSMapIteratorData *it;
     JSValue enum_obj;
+    JSObject *proto, *p;
+    JSShape *sh;
 
     kind = magic >> 2;
     magic &= 3;
     s = JS_GetOpaque2(ctx, this_val, JS_CLASS_MAP + magic);
     if (!s)
         return JS_EXCEPTION;
-    enum_obj = JS_NewObjectClass(ctx, JS_CLASS_MAP_ITERATOR + magic);
+    proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_MAP_ITERATOR + magic]);
+    sh = find_hashed_shape_proto(ctx->rt, proto);
+    sh = likely(sh != NULL) ? js_dup_shape(sh) : js_new_shape(ctx, proto);
+    if (!sh)
+        return JS_EXCEPTION;
+    enum_obj = JS_NewObjectFromShapeCapExtra(ctx, sh, JS_CLASS_MAP_ITERATOR + magic, NULL, 0,
+                                             (sizeof(*it) + sizeof(JSValue) - 1) / sizeof(JSValue));
     if (JS_IsException(enum_obj))
-        goto fail;
-    it = js_malloc(ctx, sizeof(*it));
-    if (!it) {
-        JS_FreeValue(ctx, enum_obj);
-        goto fail;
-    }
+        return enum_obj;
+    p = JS_VALUE_GET_OBJ(enum_obj);
+    it = (JSMapIteratorData *)((JSProperty *)((uint8_t *)p + js_object_body_size(p->class_id)) + p->prop_inline_cap);
     it->obj = js_dup(this_val);
     it->kind = kind;
     it->cur_record = NULL;
-    JS_SetOpaqueInternal(enum_obj, it);
+    p->u.map_iterator_data = it;
     return enum_obj;
- fail:
-    return JS_EXCEPTION;
 }
 
 /* The next record, which the iterator keeps in memory until it moves on, or NULL at the end. */
