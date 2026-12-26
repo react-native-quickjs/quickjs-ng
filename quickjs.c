@@ -3411,6 +3411,16 @@ static void js_array_pack_test(JSContext *ctx, JSObject *p)
 #define JS_ARR_PACK_TEST(ctx, p) ((void)0)
 #endif
 
+/* Are the elements that `p` holds side by side all that it has as an array-like: is `length` their number? An array has its length first. An
+   `arguments` has it there while it has the shape that it was made with; the program can change, redefine and delete it. */
+static inline bool js_is_plain_list(const JSContext *ctx, const JSObject *p)
+{
+    return (p->class_id == JS_CLASS_ARRAY ||
+            (p->class_id == JS_CLASS_ARGUMENTS && (p->shape == ctx->mapped_arguments_shape || p->shape == ctx->arguments_shape))) &&
+        p->fast_array && !p->holey && JS_ARR_GENERIC(p) &&
+        JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT && (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) == p->u.array.count;
+}
+
 /* An array that Object.freeze was given keeps its elements in their block, without holes and as JSValues: fast_array is off, `count` is 0, as in
    every array whose elements are properties, and hole_count is the number of elements. Whatever goes by fast_array or `count` thus finds nothing
    here to read or to write, and asks the general functions, which know the form. An array that a prototype chain began with is not kept so. */
@@ -43920,12 +43930,8 @@ static uint8_t *REGVM_CC regvm_t_apply(REGVM_ARGS)
         JSObject *co = JS_VALUE_GET_OBJ(sp[-3]);
         JSObject *ap = JS_VALUE_GET_OBJ(sp[-1]);
         if (likely(co->class_id == JS_CLASS_BYTECODE_FUNCTION) &&
-            (ap->class_id == JS_CLASS_ARRAY || ap->class_id == JS_CLASS_ARGUMENTS) &&
-            ap->fast_array && !ap->holey && JS_ARR_GENERIC(ap) &&
-            ap->u.array.count <= JS_MAX_LOCAL_VARS && /* more is the error of build_arg_list; a record counts in 16 bits */
-            (ap->class_id != JS_CLASS_ARRAY ||
-             (JS_VALUE_GET_TAG(ap->prop[0].u.value) == JS_TAG_INT &&
-              (uint32_t)JS_VALUE_GET_INT(ap->prop[0].u.value) == ap->u.array.count))) {
+            js_is_plain_list(ctx, ap) &&
+            ap->u.array.count <= JS_MAX_LOCAL_VARS) { /* more is the error of build_arg_list; a record counts in 16 bits */
             JSFunctionBytecode *cb = co->u.func.function_bytecode;
             if (likely(regvm_record_eligible(cb))) {
                 JSValue cf = sp[-3], tv = sp[-2];
@@ -108871,12 +108877,7 @@ static JSValue js_function_apply(JSContext *ctx, JSValueConst this_val,
         /* A dense array of at most 16 elements is read straight into a local
            argument list. */
         JSObject *ap = JS_VALUE_GET_OBJ(array_arg);
-        if ((ap->class_id == JS_CLASS_ARRAY || ap->class_id == JS_CLASS_ARGUMENTS) &&
-            ap->fast_array && !ap->holey && JS_ARR_GENERIC(ap) &&
-            ap->u.array.count <= 16 &&
-            (ap->class_id != JS_CLASS_ARRAY ||
-             (JS_VALUE_GET_TAG(ap->prop[0].u.value) == JS_TAG_INT &&
-              (uint32_t)JS_VALUE_GET_INT(ap->prop[0].u.value) == ap->u.array.count))) {
+        if (js_is_plain_list(ctx, ap) && ap->u.array.count <= 16) {
             JSValue buf[16];
             uint32_t i;
             len = ap->u.array.count;

@@ -223,10 +223,7 @@ static JSValue jit_apply(JSContext *ctx, JSValue f, JSValue this_obj, JSValue ar
         (JS_VALUE_GET_OBJ(f)->class_id == JS_CLASS_BYTECODE_FUNCTION || JS_VALUE_GET_OBJ(f)->class_id == JS_CLASS_C_FUNCTION)) {
         JSObject *p = JS_VALUE_GET_OBJ(arr);
 
-        if ((p->class_id == JS_CLASS_ARRAY || p->class_id == JS_CLASS_ARGUMENTS) && p->fast_array && !p->holey && JS_ARR_GENERIC(p) &&
-            p->u.array.count <= JIT_APPLY_MANY &&
-            (p->class_id != JS_CLASS_ARRAY ||
-             (JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT && (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) == p->u.array.count))) {
+        if (js_is_plain_list(ctx, p) && p->u.array.count <= JIT_APPLY_MANY) {
             JSValue buf[JIT_APPLY_FEW + 1];
 
             return p->u.array.count > JIT_APPLY_FEW ? jit_apply_many(ctx, f, this_obj, p, magic & 1)
