@@ -3250,6 +3250,35 @@ static int jit_for_in_next(JSContext *ctx, JSValue ev, JSValue *name, JSValue *d
         return 0;
     it = JS_VALUE_GET_OBJ(ev)->u.for_in_iterator;
     pin = it->pin_shape;
+    if (it->is_array && JS_VALUE_GET_TAG(it->obj) == JS_TAG_OBJECT) {
+        /* the elements of an array: the present ones need no look-up */
+        JSObject *p = JS_VALUE_GET_OBJ(it->obj);
+        JSValue v;
+
+        i = it->idx;
+        if (i >= it->array_length) {
+            if (JS_VALUE_GET_TAG(rt->jit->forin_spare) == JS_TAG_UNDEFINED) {
+                v = it->obj;
+                it->obj = JS_UNDEFINED;
+                JS_FreeValueRT(rt, v);
+                rt->jit->forin_spare = js_dup(ev);
+            }
+            *name = JS_UNDEFINED;
+            *done = JS_TRUE;
+            return 1;
+        }
+        if (p->class_id != JS_CLASS_ARRAY || !p->fast_array || i >= p->u.array.count || !JS_ARR_GENERIC(p) || js_array_slot_is_hole(JS_ARR_VALS(p)[i]))
+            return 0;
+        v = js_index_to_string(ctx, i);
+        if (JS_IsException(v)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            return 0;
+        }
+        it->idx = i + 1;
+        *name = jit_out(ctx, v);
+        *done = JS_FALSE;
+        return 1;
+    }
     if (pin == NULL || JS_VALUE_GET_OBJ(it->obj)->shape != pin)
         return 0;
     prs = get_shape_prop(pin);
@@ -3306,13 +3335,27 @@ static bool jit_for_in_again(JSContext *ctx, JSValue o, JSValue s)
         return false;
     p = JS_VALUE_GET_OBJ(o);
     sh = p->shape;
+    it = JS_VALUE_GET_OBJ(s)->u.for_in_iterator;
+    if (p->class_id == JS_CLASS_ARRAY) {
+        /* with nothing but its length beside the elements, and no names in its prototypes */
+        if (!p->fast_array || sh->prop_count != 1)
+            return false;
+        for (t = sh->proto; t != NULL; t = t->shape->proto)
+            if (t->class_id == JS_CLASS_PROXY || js_proto_has_enum_string_prop(ctx, t) != 0)
+                return false;
+        it->obj = js_dup(o);
+        it->pin_shape = NULL;
+        it->idx = 0;
+        it->is_array = true;
+        it->array_length = p->u.array.count;
+        return true;
+    }
     slot = (int)(((uintptr_t)sh >> 5) & (JS_PIN_MEMO_SIZE - 1));
     if (p->class_id != JS_CLASS_OBJECT || p->fast_array || p->is_exotic || !sh->is_hashed || rt->pin_memo_shape[slot] != sh || !rt->pin_memo_ok[slot])
         return false;
     for (t = sh->proto; t != NULL; t = t->shape->proto)
         if (t->is_exotic || t->shape->noenum_gen != rt->noenum_gen + 1 || t->shape->noenum_count != t->shape->prop_count)
             return false;
-    it = JS_VALUE_GET_OBJ(s)->u.for_in_iterator;
     it->obj = js_dup(o);
     it->pin_shape = js_dup_shape(sh);
     it->idx = 0;
@@ -3606,12 +3649,12 @@ static JSValue jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue in
         if ((t->class_id == JS_CLASS_MAP_ITERATOR || t->class_id == JS_CLASS_SET_ITERATOR) && f->class_id == JS_CLASS_C_FUNCTION &&
             f->u.cfunc.cproto == JS_CFUNC_iterator_next && f->u.cfunc.c_function.iterator_next == js_map_iterator_next &&
             t->class_id == JS_CLASS_MAP_ITERATOR + f->u.cfunc.magic && t->u.map_iterator_data->kind != JS_ITERATOR_KIND_KEY_AND_VALUE) {
-            /* the next key or value: nothing is made, and nothing of the program runs */
-            JSValue v = js_map_iterator_next(ctx, it, 0, NULL, &done, f->u.cfunc.magic);
+            /* the next key or value: nothing is made, and nothing of the program runs. The record keeps the value */
+            JSMapRecord *mr = js_map_iterator_move(ctx, t->u.map_iterator_data, f->u.cfunc.magic);
 
             J->step_out[0] = index;
-            J->step_out[1] = done ? JS_UNDEFINED : it;
-            return done ? JS_UNINITIALIZED : jit_out(ctx, v);
+            J->step_out[1] = mr == NULL ? JS_UNDEFINED : it;
+            return mr == NULL ? JS_UNINITIALIZED : t->u.map_iterator_data->kind == JS_ITERATOR_KIND_KEY || f->u.cfunc.magic ? mr->key : mr->value;
         }
     }
     c.kind = REG_CTL_ITER;
