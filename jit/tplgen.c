@@ -81,7 +81,8 @@ static uint8_t *consts;         /* constants, 16-byte aligned each */
 static uint32_t nconsts;
 static uint8_t *code;
 static uint32_t ncode;
-static JitTplRel *rels;
+typedef struct Rel { uint32_t at; uint8_t kind, how; uint32_t sym; int32_t add; } Rel;
+static Rel *rels;
 static uint32_t nrels;
 
 static uint32_t name_index(const char *s)
@@ -165,7 +166,7 @@ static const Sym *covering(int sec, uint64_t off, uint64_t *in)
 }
 
 /* What symbol + addend is, seen from the engine. 0: nothing it can name. */
-static int resolve(const Sym *s, int64_t add, JitTplRel *r)
+static int resolve(const Sym *s, int64_t add, Rel *r)
 {
     const char *n = sym_name(s);
     int type = s->info & 15;
@@ -233,7 +234,7 @@ static int resolve(const Sym *s, int64_t add, JitTplRel *r)
 }
 
 /* One relocation of a handler. 0: not possible. */
-static int convert(const Rela *a, uint8_t *body, uint32_t len, uint64_t base, JitTplRel *r)
+static int convert(const Rela *a, uint8_t *body, uint32_t len, uint64_t base, Rel *r)
 {
     uint32_t type = (uint32_t)a->info, si = (uint32_t)(a->info >> 32);
     const Sym *s;
@@ -360,11 +361,12 @@ int main(int argc, char **argv)
                 continue;
             a = at(sh[sec].off, sh[sec].size);
             for (m = 0; m < sh[sec].size / sizeof(*a) && ok; m++) {
-                JitTplRel r;
+                Rel r;
 
                 if (a[m].off < s->value || a[m].off >= s->value + s->size)
                     continue;
-                ok = convert(&a[m], body, len, s->value, &r);
+                memset(&r, 0, sizeof(r));
+                ok = convert(&a[m], body, len, s->value, &r) && r.at <= 0xffff && r.sym <= 0xffff && r.kind < 16 && r.how < 16 && r.add == (int8_t)r.add;
                 if (ok) {
                     rels = grow(rels, nrels, sizeof(*rels));
                     rels[nrels++] = r;
@@ -394,12 +396,14 @@ int main(int argc, char **argv)
         printf("    { (const void *)%s, %u, %u, %u, %u, %d },\n", n, c0, len, first, nrels - first, falls);
         ntpl++;
     }
+    if (nrels > 0xffff)
+        die("too many relocations");
     if (ntpl == 0)
         die("no handler found: was the object built with QJS_JIT_TPL?");
     printf("};\nstatic const JitTplRel jit_tpl_rels[] = {\n");
     for (i = 0; i < nrels; i++)
-        printf("    { %u, %u, %u, 0, %u, %d },\n", rels[i].at, rels[i].kind, rels[i].how, rels[i].sym, rels[i].add);
-    printf("    { 0, 0, 0, 0, 0, 0 }\n};\nstatic const void *const jit_tpl_syms[] = {\n");
+        printf("    { %u, %u, %u, %d },\n", rels[i].at, rels[i].sym, rels[i].kind | rels[i].how << 4, rels[i].add);
+    printf("    { 0, 0, 0, 0 }\n};\nstatic const void *const jit_tpl_syms[] = {\n");
     for (i = 0; i < nnames; i++)
         printf("    (const void *)&%s,\n", names[i]);
     printf("    0\n};\nstatic const uint8_t jit_tpl_consts[] = {");
