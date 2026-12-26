@@ -4,10 +4,10 @@
  * This source code is licensed under the MIT license found in the
  * LICENSE file in the root directory of this source tree.
  *
- * Tests the engine-level debugger interface added by engine/patches/0003, 0004
- * and 0005: JS_SetDebugTraceHandler, JS_GetStackDepth,
- * JS_GetLocalVariablesAtLevel, JS_SetVariableAtLevel, JS_EvalInStackFrame,
- * JS_GetFrameInfoAtLevel and JS_SetDebugTraceArmed.
+ * Tests the engine-level debugger interface: JS_SetDebugTraceHandler,
+ * JS_SetDebugExceptionHandler, JS_GetStackDepth, JS_GetLocalVariablesAtLevel,
+ * JS_SetVariableAtLevel, JS_EvalInStackFrame, JS_GetFrameInfoAtLevel and
+ * JS_SetDebugTraceArmed, in each VM and together with the JIT.
  *
  * These are C entry points on the engine rather than JSI surface, so the tests
  * drive JSRuntime/JSContext directly. What is being protected here:
@@ -710,6 +710,345 @@ TEST_F(DebuggerTest, LightFramesAreVisibleToFrameInspection) {
   EXPECT_EQ(cap.levels[4].line, 1);
   EXPECT_EQ(cap.levels[5].func, "<eval>");
   EXPECT_EQ(cap.levels[5].line, 5);
+}
+
+// --- the pause on exceptions ------------------------------------------------
+
+struct Thrown {
+  std::string seen;     // "value uncaught" or "value caught", joined by ", "
+  const char *expr = nullptr;  // evaluated in the innermost frame each time
+  std::string answer;
+  int count = 0, uncaught = 0;
+};
+
+std::string valueToString(JSContext *ctx, JSValueConst v) {
+  const char *s = JS_ToCString(ctx, v);
+  std::string out = s ? s : "?";
+  if (s)
+    JS_FreeCString(ctx, s);
+  else
+    JS_FreeValue(ctx, JS_GetException(ctx));
+  return out;
+}
+
+void onException(
+    JSContext *ctx, JSValueConst exc, bool uncaught, void *opaque) {
+  auto *t = static_cast<Thrown *>(opaque);
+  t->count++;
+  t->uncaught += uncaught;
+  if (t->seen.size() < 200) {
+    if (!t->seen.empty()) t->seen += ", ";
+    t->seen += valueToString(ctx, exc) + (uncaught ? " uncaught" : " caught");
+  }
+  if (t->expr) {
+    JSValue v =
+        JS_EvalInStackFrame(ctx, 0, t->expr, strlen(t->expr), "<expr>");
+    if (JS_IsException(v)) {
+      JS_FreeValue(ctx, JS_GetException(ctx));
+      t->answer = "EXCEPTION";
+    } else {
+      t->answer = valueToString(ctx, v);
+    }
+    JS_FreeValue(ctx, v);
+  }
+}
+
+struct ThrowCase {
+  const char *source;
+  const char *expected;
+};
+
+const ThrowCase kThrows[] = {
+    {"throw 1", "1 uncaught"},
+    {"try { throw 1 } catch (e) {}", "1 caught"},
+    {"null.x", "TypeError: cannot read property 'x' of null uncaught"},
+    {"try { try { throw 2 } finally { 1 } } catch (e) {}", "2 caught"},
+    {"try { try { throw 2 } finally { } } catch { }", "2 caught"},
+    {"try { throw 'x' } finally { 1 }", "x uncaught"},
+    {"var n = 0; try { throw 'x' } finally { n++ }", "x uncaught"},
+    // the catch has gone when its body throws
+    {"try { throw 4 } catch (e) { throw e }", "4 caught, 4 uncaught"},
+    {"try { throw 4 } catch (e) { throw 5 } finally { 1 }",
+     "4 caught, 5 uncaught"},
+    {"function f() { throw 6 } function g() { f() } try { g() } catch (e) {}",
+     "6 caught"},
+    {"function f() { throw 6 } function g() { f() } g()", "6 uncaught"},
+    // through native code
+    {"[1].forEach(function () { throw 7 })", "7 uncaught"},
+    {"try { [1].forEach(function () { throw 7 }) } catch (e) {}", "7 caught"},
+    {"for (var x of [1, 2]) throw 8", "8 uncaught"},
+    {"try { for (var x of [1, 2]) { throw 8 } } catch (e) {}", "8 caught"},
+    {"function* g() { try { yield 1; throw 9 } finally { 1 } }"
+     " for (var x of g()) ;",
+     "9 uncaught"},
+    {"function* g() { yield 1; throw 9 }"
+     " try { for (var x of g()) ; } catch (e) {}",
+     "9 caught"},
+    // into a promise, and out of it into another function: once
+    {"(async function () { throw 10 })()", "10 uncaught"},
+    {"async function f() { await 0; throw 11 }"
+     " (async function () { try { await f() } catch (e) {} })()",
+     "11 uncaught"},
+    {"(async function () { await 0; try { throw 12 } catch (e) {} })()",
+     "12 caught"},
+    {"1 + 1", ""}};
+
+TEST_F(DebuggerTest, EachExceptionIsReportedOnce) {
+  for (int parsedWithTraps = 0; parsedWithTraps < 2; parsedWithTraps++) {
+    for (const ThrowCase &c : kThrows) {
+      Thrown t;
+      TraceState st;
+      if (parsedWithTraps) JS_SetDebugTraceHandler(ctx_, traceCb, &st);
+      JS_SetDebugExceptionHandler(ctx_, onException, &t);
+      JSValue v = eval(c.source);
+      if (JS_IsException(v)) JS_FreeValue(ctx_, JS_GetException(ctx_));
+      JS_FreeValue(ctx_, v);
+      JSContext *job;
+      while (JS_ExecutePendingJob(rt_, &job) > 0) {
+      }
+      JS_SetDebugExceptionHandler(ctx_, nullptr, nullptr);
+      JS_SetDebugTraceHandler(ctx_, nullptr, nullptr);
+      EXPECT_EQ(t.seen, std::string(c.expected)) << c.source;
+    }
+  }
+}
+
+// The functions become hot, so that the JIT, if there is one, compiles both
+// the one that throws and the one that catches.
+TEST_F(DebuggerTest, ExceptionsOfHotCode) {
+  Thrown t;
+  t.expr = "a";
+  JS_SetDebugExceptionHandler(ctx_, onException, &t);
+  EXPECT_EQ(
+      evalToString(
+          "function thrower(a) { if (a % 100 == 99) throw a; return a }\n"
+          "function through(a) { return thrower(a) + 1 }\n"
+          "function catcher(n) { var c = 0; for (var i = 0; i < n; i++) {\n"
+          "  try { through(i) } catch (e) { c += e } } return c }\n"
+          "catcher(200000)"),
+      "200098000");
+  EXPECT_EQ(t.count, 2000);
+  EXPECT_EQ(t.uncaught, 0);
+  EXPECT_EQ(t.seen.rfind("99 caught, 199 caught", 0), 0u);
+  // compiled code no longer keeps an argument that nothing reads after the throw
+  EXPECT_TRUE(t.answer == "199999" || t.answer == "undefined") << t.answer;
+  // a `finally` around it is no catch, in hot code either
+  t = Thrown();
+  EXPECT_EQ(
+      evalToString(
+          "function cleans(n) { var c = 0; for (var i = 0; i < n; i++) {\n"
+          "  try { c += through(i % 99) } finally { c++ } }\n"
+          "  try { through(99) } finally { c++ } return c }\n"
+          "cleans(100000)"),
+      "EXCEPTION");
+  EXPECT_EQ(t.seen, "99 uncaught");
+  t = Thrown();
+  EXPECT_EQ(evalToString("through(5); through(299)"), "EXCEPTION");
+  EXPECT_EQ(t.seen, "299 uncaught");
+}
+
+TEST_F(DebuggerTest, TheProgramGoesOnWithItsOwnException) {
+  Thrown t;
+  t.expr = "nothing.here";
+  JS_SetDebugExceptionHandler(ctx_, onException, &t);
+  EXPECT_EQ(
+      evalToString(
+          "var r; function f(a) { throw new Error('mine ' + a) }"
+          "try { f(3) } catch (e) { r = e.message + (e.stack.length > 0) } r"),
+      "mine 3true");
+  EXPECT_EQ(t.answer, "EXCEPTION");
+}
+
+// --- together with compiled code --------------------------------------------
+
+struct StackSeen {
+  int calls = 0, wrong = 0;
+  std::string first, differs;
+};
+
+std::string describeStack(JSContext *ctx) {
+  std::string out;
+  JSDebugFrameInfo info;
+  for (int level = 0; JS_GetFrameInfoAtLevel(ctx, level, &info) == 0;
+       level++) {
+    if (info.is_native) {
+      out += "native;";
+      continue;
+    }
+    out += atomToString(ctx, info.func_name) + ":" + std::to_string(info.line);
+    out += ";";
+  }
+  return out;
+}
+
+StackSeen stackSeen;
+
+// The stack is the same each time, and an argument that is known is right.
+JSValue checkStack(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+  StackSeen &s = stackSeen;
+  const std::string now = describeStack(ctx);
+  if (s.calls++ == 0) s.first = now;
+  if (now != s.first) {
+    s.wrong++;
+    s.differs = now;
+  }
+  const std::string wanted = valueToString(ctx, argv[0]);
+  for (int level = 1; level <= 2; level++) {
+    JSDebugLocalVar *vars = nullptr;
+    int count = 0;
+    JS_GetLocalVariablesAtLevel(ctx, level, &vars, &count);
+    bool found = false;
+    for (int i = 0; i < count; i++) {
+      if (strcmp(vars[i].name, "a") != 0) continue;
+      const std::string v = valueToString(ctx, vars[i].value);
+      found = v == wanted || v == "undefined";
+      if (!found) s.differs = "a=" + v + " and not " + wanted;
+    }
+    if (!found) s.wrong++;
+    JS_FreeLocalVariables(ctx, vars, count);
+  }
+  return JS_DupValue(ctx, argv[0]);
+}
+
+TEST_F(DebuggerTest, TheStackLooksTheSameInCompiledCode) {
+  stackSeen = StackSeen();
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "check", JS_NewCFunction(ctx_, checkStack, "check", 1));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(
+      evalToString(
+          "function inner(a) { var r = check(a);\n return r + 1 }\n"
+          "function outer(a) {\n var r = inner(a); return r + 1 }\n"
+          "function loop(n) { var s = 0; for (var i = 0; i < n; i++)\n"
+          " s += outer(i); return s }\n"
+          "loop(60000)"),
+      "1800090000");
+  EXPECT_EQ(stackSeen.calls, 60000);
+  EXPECT_EQ(stackSeen.wrong, 0) << stackSeen.differs << " / "
+                                << stackSeen.first;
+  EXPECT_EQ(
+      stackSeen.first,
+      std::string("native;inner:1;outer:4;loop:6;<eval>:7;"));
+}
+
+// Code parsed with a handler keeps its stops however hot it is; other code
+// that is as hot does not get in the way.
+TEST_F(DebuggerTest, HotCodeKeepsItsStops) {
+  EXPECT_EQ(
+      evalToString(
+          "function before(n) { var s = 0; for (var i = 0; i < n; i++) s += i;"
+          " return s } before(100000)"),
+      "4999950000");
+  TraceState st;
+  JS_SetDebugTraceHandler(
+      ctx_,
+      [](JSContext *, JSAtom, JSAtom, int line, int, int, void *opaque) {
+        if (line == 3) static_cast<TraceState *>(opaque)->calls++;
+        return 0;
+      },
+      &st);
+  EXPECT_EQ(
+      evalToString(
+          "function one(a) {\n"
+          "  a = a + 1;\n"
+          "  return a;\n"
+          "}\n"
+          "function loop(n) { var s = 0; for (var i = 0; i < n; i++)"
+          " s += one(i) + before(2); return s }\n"
+          "loop(100000)"),
+      "5000150000");
+  EXPECT_EQ(st.calls, 100000);
+#if defined(QJS_JIT_DEBUG) && QJS_JIT_DEBUG
+  if (JS_GetJITMode(rt_) > 0) {
+    JSValue global = JS_GetGlobalObject(ctx_);
+    JSValue b = JS_GetPropertyStr(ctx_, global, "before");
+    JSValue o = JS_GetPropertyStr(ctx_, global, "one");
+    printf(
+        "compiled: before %d, one %d\n", JS_JITTestFunction(ctx_, b, 0),
+        JS_JITTestFunction(ctx_, o, 0));
+    JS_FreeValue(ctx_, b);
+    JS_FreeValue(ctx_, o);
+    JS_FreeValue(ctx_, global);
+  }
+#endif
+}
+
+TEST_F(DebuggerTest, ADebuggerStatementOfOlderCodeThatGetsHot) {
+  JS_FreeValue(ctx_, eval("function f(a) { debugger; return a + 1 }"));
+  TraceState st;
+  JS_SetDebugTraceHandler(
+      ctx_,
+      [](JSContext *, JSAtom, JSAtom, int, int, int flags, void *opaque) {
+        if (flags & JS_DEBUG_TRACE_DEBUGGER_STMT)
+          static_cast<TraceState *>(opaque)->debuggerStmts++;
+        return 0;
+      },
+      &st);
+  JS_SetDebugTraceArmed(ctx_, false);
+  EXPECT_EQ(
+      evalToString("var s = 0; for (var i = 0; i < 50000; i++) s += f(i); s"),
+      "1250025000");
+  EXPECT_EQ(st.debuggerStmts, 50000);
+}
+
+// Evaluating in a frame that is not the innermost one, with collections, and
+// with a closure that outlives the evaluation.
+JSValue evalAbove(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+  int32_t level = 0;
+  JS_ToInt32(ctx, &level, argv[0]);
+  const std::string text = valueToString(ctx, argv[1]);
+  if (argc > 2) {
+    JSValue v = JS_DupValue(ctx, argv[2]);
+    return JS_NewInt32(
+        ctx, JS_SetVariableAtLevel(ctx, level, text.c_str(), v));
+  }
+  JSValue r =
+      JS_EvalInStackFrame(ctx, level, text.c_str(), text.size(), "<above>");
+  JS_RunGC(JS_GetRuntime(ctx));
+  return r;
+}
+
+TEST_F(DebuggerTest, EvaluatingInAnOuterFrame) {
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "above", JS_NewCFunction(ctx_, evalAbove, "above", 2));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(
+      evalToString(
+          "function inner(p) { var q = { v: p.v * 2 };\n"
+          "  var r = above(2, 'x.v + y.length'); return r + q.v + p.v }\n"
+          "function outer(x) { var y = ['a', 'b']; var z = { v: 5 };\n"
+          "  var i = inner(z); return i + x.v + y.length + z.v }\n"
+          "outer({ v: 100 })"),
+      "224");
+  EXPECT_EQ(
+      evalToString(
+          "function counts() { var n = 1, get = function () { return n };\n"
+          "  above(1, 'globalThis.add = function () { n += 10 }');\n"
+          "  add(); add(); return get() + ' ' + n }\n"
+          "counts()"),
+      "21 21");
+  EXPECT_EQ(
+      evalToString(
+          "function sets(o) { var l = { v: 1 };\n"
+          "  var a = above(1, 'o', { v: 7 }), b = above(1, 'l', { v: 8 });\n"
+          "  for (var i = 0; i < 1000; i++) ({ i });\n"
+          "  return [a, b, o.v, l.v].join() }\n"
+          "sets({ v: 0 })"),
+      "0,0,7,8");
+  // hot, so that the frames are those of compiled code, which may have no such
+  // object at all: the value is the right one or undefined, and the program
+  // computes the same
+  EXPECT_EQ(
+      evalToString(
+          "var wrong = 0;\n"
+          "function callee(a) { var r = above(1, 'a === undefined ? -1 : a.v');\n"
+          "  if (r != -1 && r !== a.v) wrong++; return a.v }\n"
+          "function hot(n) { var t = 0; for (var i = 0; i < n; i++)\n"
+          "  t += callee({ v: i }); return t }\n"
+          "hot(3000) + wrong"),
+      "4498500");
 }
 
 #endif  // JS_ENABLE_DEBUGGER
