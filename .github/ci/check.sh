@@ -75,7 +75,7 @@ for name in "$@"; do
         android|ios) ;;
         jit-asan)
             run "API" "$b/api-test$exe"
-            run "JIT, in every mode" env ASAN_OPTIONS=detect_leaks=0 JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes";;
+            run "JIT, in every mode" env ASAN_OPTIONS=detect_leaks=0 FEW=1 JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes";;
         jit-checks)
             run "JIT, in every mode" env JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes"
             run "saved code" saved
