@@ -4,6 +4,7 @@
 cd "$(dirname "$0")/../.." || exit 2
 out=${BUILD_DIR:-$PWD/build-ci}; bad=0; sys=$(uname -s); ulimit -c 0 2>/dev/null
 jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+more="-ferror-limit=0"      # every error of a file, for systems that are only seen here
 regvm="-DQJS_REGVM=1 -DQJS_NAN_BOXING64=1 -DQJS_AOT=1 -DJS_ENABLE_DEBUGGER=0"
 case $sys in MINGW*|MSYS*) exe=.exe;; *) exe=;; esac
 command -v ccache > /dev/null && export CMAKE_C_COMPILER_LAUNCHER=ccache
@@ -46,7 +47,7 @@ build() { # CONFIGURATION
         ios) target=qjs; set -- -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DQJS_JIT=ON -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON;;
         *) echo "no configuration $1"; return 1;;
     esac
-    cmake -B "$b" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_FLAGS=$flags" "$@" && cmake --build "$b" -j 2 ${target:+--target $target}
+    cmake -B "$b" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_FLAGS=$flags $more" "$@" && cmake --build "$b" -j 2 ${target:+--target $target}
 }
 if [ "$1" = --build ]; then
     name=$2; b=$out/$name; mkdir -p "$b"; rm -f "$b/built"; t=$SECONDS
@@ -65,7 +66,7 @@ printf '%s\n' "$@" | xargs -P "$jobs" -I{} bash "$0" --build {}
 echo "all builds: $SECONDS s"
 for name in "$@"; do
     b=$out/$name; echo "== $name"
-    [ -f "$b/built" ] || { fail build; grep -E -m 5 -A 6 "rror[: ]" "$b/build.log" || tail -40 "$b/build.log"; continue; }
+    [ -f "$b/built" ] || { fail build; grep -E "error:|undefined symbol|unresolved|Error at" "$b/build.log" | sort -u | head -60; tail -25 "$b/build.log"; continue; }
     echo "  $(cat "$b/built")"
     case $name in
         android|ios) ;;
