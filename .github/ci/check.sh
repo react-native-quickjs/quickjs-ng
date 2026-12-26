@@ -27,14 +27,15 @@ linked() {
     TMPDIR=$b bash tests/jit/linked.sh "$b/qjs" "$objs" && TMPDIR=$b GUARD=--guard sh tests/wasm/linked.sh "$b/qjs" "$b/qjswasmc-$cpu" "$objs"
 }
 build() { # CONFIGURATION
-    local flags="$regvm" target= asan="-DCMAKE_BUILD_TYPE=RelWithDebInfo -DQJS_ENABLE_ASAN=ON -DQJS_ENABLE_UBSAN=ON"
+    local flags="$regvm" target= asan="-DCMAKE_C_FLAGS_RELEASE= -DQJS_ENABLE_ASAN=ON -DQJS_ENABLE_UBSAN=ON"
     case $1 in
         stack) flags=; set --;;
         # values of one word, no debugger, no inline caches, the library with the standard modules in it
         stack-options) flags="-DQJS_NAN_BOXING64=1 -DJS_ENABLE_DEBUGGER=0 -DJS_ENABLE_IC=0"; set -- -DQJS_BUILD_LIBC=ON;;
-        stack-asan) flags=; set -- $asan;;
+        # with sanitizers most of the time goes into compiling, so these are optimized less
+        stack-asan) flags="-O1 -g1"; set -- $asan;;
         register) set --;;
-        register-asan) set -- $asan;;
+        register-asan) flags="$regvm -O1 -g1"; set -- $asan;;
         # values of two words, with the debugger
         register-plain) flags=-DQJS_REGVM=1; set --;;
         jit) set -- -DQJS_JIT=ON -DQJS_WASM=ON;;
