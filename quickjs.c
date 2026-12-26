@@ -1772,7 +1772,7 @@ struct JSContext {
     struct {
         uint32_t epoch;
         uint8_t state; /* 0: not known, 1: false, 2: true */
-    } iter_facts[3];
+    } iter_facts[4];
     /* The original `next` of generators while nothing on their prototypes is changed, else NULL: js_gen_iter_next_pristine's answer, kept
        the same way. The function is a property of the prototype, and replacing it moves the epoch. */
     JSObject *gen_iter_next;
@@ -126709,17 +126709,13 @@ static __exception int perform_promise_then(JSContext *ctx, JSValueConst promise
 static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 
 /* Whether calling `then` of `v` runs the engine's own, and nothing of the program, and makes an ordinary promise. */
-static bool js_promise_then_is_plain(JSContext *ctx, JSValueConst v)
+/* What js_promise_then_is_plain asks of the realm, as it is now. */
+static bool js_promise_proto_is_plain(JSContext *ctx, JSObject *proto)
 {
-    JSObject *p, *proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_PROMISE]), *f;
+    JSObject *f;
     JSShapeProperty *prs;
     JSProperty *pr;
 
-    if (ctx->rt->promise_hook || JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
-        return false;
-    p = JS_VALUE_GET_OBJ(v);
-    if (p->class_id != JS_CLASS_PROMISE || p->shape->prop_count != 0 || p->shape->proto != proto)
-        return false;
     prs = find_own_property(&pr, proto, JS_ATOM_then);
     if (prs == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL || JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT)
         return false;
@@ -126734,6 +126730,29 @@ static bool js_promise_then_is_plain(JSContext *ctx, JSValueConst v)
     if (prs == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || (f = JS_PR_GS(pr).getter) == NULL)
         return false;
     return f->class_id == JS_CLASS_C_FUNCTION && f->u.cfunc.c_function.getter == js_get_this;
+}
+
+static bool js_promise_then_is_plain(JSContext *ctx, JSValueConst v)
+{
+    JSObject *p, *proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_PROMISE]);
+
+    if (ctx->rt->promise_hook || JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
+        return false;
+    p = JS_VALUE_GET_OBJ(v);
+    if (p->class_id != JS_CLASS_PROMISE || p->shape->prop_count != 0 || p->shape->proto != proto)
+        return false;
+#if QJS_REGVM
+    /* kept while no prototype changes, and the constructor is watched like one */
+    if (unlikely(!ctx->iter_facts[3].state || ctx->iter_facts[3].epoch != ctx->rt->aot_pic_epoch)) {
+        js_aot_mark_prototype(ctx->rt, proto);
+        js_aot_mark_prototype(ctx->rt, JS_VALUE_GET_OBJ(ctx->promise_ctor));
+        ctx->iter_facts[3].state = js_promise_proto_is_plain(ctx, proto) ? 2 : 1;
+        ctx->iter_facts[3].epoch = ctx->rt->aot_pic_epoch;
+    }
+    return ctx->iter_facts[3].state == 2;
+#else
+    return js_promise_proto_is_plain(ctx, proto);
+#endif
 }
 
 static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
