@@ -598,7 +598,7 @@ static int intrin_of(const JSObject *p)
         return f == (const void *)js_math_pow ? JI_POW : JI_F2;
     case JS_CFUNC_generic:
         return f == (const void *)js_math_imul ? JI_IMUL : f == (const void *)js_string_charCodeAt ? JI_CHARCODEAT :
-               f == (const void *)js_string_codePointAt ? JI_CODEPOINTAT : f == (const void *)js_string_charAt ? JI_CHARAT :
+               f == (const void *)js_string_codePointAt ? JI_CODEPOINTAT : f == (const void *)js_string_charAt ? JI_CHARAT : f == (const void *)js_string_at ? JI_STRAT : f == (const void *)js_array_at ? JI_AT :
                f == (const void *)js_string_substring || f == (const void *)js_string_slice || f == (const void *)js_string_substr ? JI_SUBSTR :
                f == (const void *)js_string_fromCharCode ? JI_FROMCHARCODE : f == (const void *)js_math_clz32 ? JI_CLZ32 :
                f == (const void *)js_array_isArray ? JI_ISARRAY : f == (const void *)js_object_is ? JI_OBJIS : f == (const void *)js_object_assign ? JI_ASSIGN : f == (const void *)js_parseInt ? JI_PARSEINT :

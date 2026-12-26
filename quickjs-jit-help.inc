@@ -1371,6 +1371,8 @@ static JSValue jh_code_point(JSContext *ctx, JSValue s, JSValue i)
     return js_int32(c);
 }
 
+static JSValue jh_empty_str(JSContext *ctx, JSValue s) { (void)s; return jit_out(ctx, js_empty_string(ctx->rt)); }
+
 static JSValue jh_create_this(JSContext *ctx, JSValue ctor)
 {
     JSValue r;
@@ -4244,7 +4246,7 @@ static void js_jit_fill_helpers(JSJitHelper *h)
     H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAPIT_NEXT, jh_mapit_next); H(MAP_PAIR, jh_map_pair); H(MAP_GET, jh_map_get); H(HAS_OWN, jh_has_own); H(HAS_OWN_OF, jh_has_own_of); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IN, jh_in);
     H(GET_PRIVATE, jh_get_private); H(PUT_PRIVATE, jh_put_private); H(CHECK_BRAND, jh_check_brand);
     H(DEFINE_PRIVATE, jh_define_private); H(INIT_FIELDS, jh_init_fields);
-    H(PUSH, jh_push); H(POP, jh_pop); H(CHAR_AT, jh_char_at); H(FROM_CHAR, jh_from_char); H(ARR_PRISTINE, jh_arr_pristine);
+    H(PUSH, jh_push); H(POP, jh_pop); H(CHAR_AT, jh_char_at); H(FROM_CHAR, jh_from_char); H(EMPTY_STR, jh_empty_str); H(ARR_PRISTINE, jh_arr_pristine);
     H(FMOD, jh_fmod); H(POW, jh_pow); H(FLOOR, jh_floor); H(CEIL, jh_ceil); H(TRUNC, jh_trunc); H(RINT, jh_rint);
     H(JSROUND, jh_round); H(FMIN, jh_fmin); H(FMAX, jh_fmax);
 #undef H
