@@ -13812,15 +13812,18 @@ JSValue JS_NewObjectFrom(JSContext *ctx, int count, const JSAtom *props,
     JSValue obj;
     int i;
 
+    i = -1;
     obj = JS_NewObject(ctx);
     if (JS_IsException(obj))
-        return JS_EXCEPTION;
+        goto fail;
+    /* defined, not set: a setter of the prototype does not get the value */
     for (i = 0; i < count; i++)
-        if (JS_SetProperty(ctx, obj, props[i], values[i]) < 0)
+        if (JS_DefinePropertyValue(ctx, obj, props[i], values[i], JS_PROP_C_W_E) < 0)
             goto fail;
     return obj;
 fail:
-    for (/*empty*/; i < count; i++)
+    /* the value at `i` is gone already */
+    while (++i < count)
         JS_FreeValue(ctx, values[i]);
     JS_FreeValue(ctx, obj);
     return JS_EXCEPTION;
@@ -13831,7 +13834,7 @@ JSValue JS_NewObjectFromStr(JSContext *ctx, int count, const char **props,
 {
     JSAtom atoms_s[16], *atoms = atoms_s;
     JSValue ret;
-    int i;
+    int i, k;
 
     i = 0;
     ret = JS_EXCEPTION;
@@ -13840,14 +13843,18 @@ JSValue JS_NewObjectFromStr(JSContext *ctx, int count, const char **props,
     if (count > (int)countof(atoms_s)) {
         atoms = js_malloc(ctx, count * sizeof(*atoms));
         if (!atoms)
-            return JS_EXCEPTION;
+            goto free_values;
     }
     for (i = 0; i < count; i++) {
         atoms[i] = JS_NewAtom(ctx, props[i]);
         if (atoms[i] == JS_ATOM_NULL)
-            goto out;
+            goto free_values;
     }
     ret = JS_NewObjectFrom(ctx, count, atoms, values);
+    goto out;
+free_values:
+    for (k = 0; k < count; k++)
+        JS_FreeValue(ctx, values[k]);
 out:
     while (i-- > 0)
         JS_FreeAtom(ctx, atoms[i]);
