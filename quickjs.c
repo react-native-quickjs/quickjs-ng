@@ -57800,7 +57800,7 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
         /* not one that asks for new.target: the entry does not say what that is */
         if (b->jit_opt != NULL && js_jit_new_enters(b) && b->aot_fn == NULL && !b->jit_first && b->realm == ctx && nb != NULL && js_jit_room(ctx->rt) &&
             (flags & ~(JS_CALL_FLAG_COPY_ARGV | JS_CALL_FLAG_CONSTRUCTOR)) == 0)
-            return js_jit_construct(ctx, p, (JSValue)new_target, (JSValue *)argv, argc);
+            return js_young_result(js_jit_construct(ctx, p, (JSValue)new_target, (JSValue *)argv, argc));      /* C code may put it into any object */
 #endif
         /* legacy constructor behavior */
         obj = js_create_from_ctor_cap(ctx, new_target, JS_CLASS_OBJECT,
@@ -123600,7 +123600,7 @@ static JSValue js_reflect_construct(JSContext *ctx, JSValueConst this_val,
 #if QJS_JIT
     ret = js_jit_reflect_construct(ctx, func, new_target, array_arg);
     if (!JS_IsUninitialized(ret))
-        return ret;
+        return js_young_result(ret);
 #endif
     tab = build_arg_list(ctx, &len, array_arg);
     if (!tab)
