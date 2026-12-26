@@ -2218,7 +2218,7 @@ static void real_object(JB *jb, uint32_t n)
     JGraph *g = jb->g;
     const JVObj *v = jb_virt(jb, n);
     uint32_t args[JJ_MAX_VFIELDS + 2], id, late[JJ_MAX_VFIELDS], tgt[JJ_MAX_VFIELDS], self = jj_at(g, n)->aux;
-    uint32_t i, nf = v->n, nlate = 0, shape = v->shape, cap = shape == JV_ARRAY ? 0 : field_room(&g->in->shapes[shape], v->cap);
+    uint32_t i, nf = v->n, nlate = 0, shape = v->shape, cap = shape == JV_ARRAY ? v->cap : field_room(&g->in->shapes[shape], v->cap);
 
     jb->vbusy[self] = 1;
     memcpy(args + 2, v->f, sizeof(v->f));
@@ -6423,6 +6423,15 @@ static void translate(JB *jb, Inst *in, const JIns *s)
             SETR(v[0], a);
             SETR(v[0] + 1, jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, a, JN_NONE, JN_NONE, 0));
             break;
+        }
+        if (jb_virt(jb, a) != NULL && jb_virt(jb, a)->shape == JV_ARRAY && list_goes_on(jb, a, jb_res(jb, REG(v[0] + 1)))) {
+            /* the list is made here, and what comes is as long as it was before: it stays in the nursery when it has the room from the start */
+            JVObj *vo = jb_vset(jb, a);
+            uint32_t was = in->fn->fb[jb->pc + 1];
+
+            if (vo == NULL)
+                break;
+            vo->cap = (uint8_t)((was != 0 && was != 255 ? (was - 1 < 200 ? was - 1 : 200) : 12) + singles_after(in, s));
         }
         for (k = 0; k < 3; k++)
             args[k] = REG(v[0] + k);

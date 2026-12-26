@@ -3114,15 +3114,21 @@ static JSValue jh_new_filled(JSContext *ctx, JSShape *sh, uint64_t cap, JSValue 
     return jit_out(ctx, r);
 }
 
-static JSValue jh_array_from(JSContext *ctx, uint64_t u0, uint64_t u1, JSValue *w, uint64_t n)
+/* An array of the values at `w`, with room for `more`. */
+static JSValue jh_array_from(JSContext *ctx, uint64_t u0, uint64_t more, JSValue *w, uint64_t n)
 {
-    JSValue r;
+    JSValue r = JS_UNINITIALIZED;
     JSJitVals h = { ctx->rt->jit->vals, w, (uint32_t)n };
 
     (void)u0;
-    (void)u1;
+    (void)more;
     ctx->rt->jit->vals = &h;
-    r = regvm_array_from_regs(ctx, w, (int)n);
+#if !QJS_PACKED_ARRAYS
+    if (more != 0 && n + more <= JS_YARR_LONG && JS_RELAXED_LOAD(y_interp_on) && y_mine(ctx))
+        r = js_new_young_array_room(ctx, w, (int)n, (int)(n + more));
+#endif
+    if (JS_IsUninitialized(r))
+        r = regvm_array_from_regs(ctx, w, (int)n);
     ctx->rt->jit->vals = h.prev;
     return jit_out(ctx, r);
 }
@@ -3972,6 +3978,7 @@ static JSValue jh_park(JSContext *ctx, uint64_t pc, uint64_t live)
                 fprintf(stderr, "jit: register %u of %u was written in a step of a generator and is not in the mask %llx, pc %u, value %llx\n", i, n,
                         (unsigned long long)((JSJitCo *)f)->held, (unsigned)pc, (unsigned long long)fr[i]);
                 abort();
+            }
 #endif
     } else if (n > 24 && __builtin_popcountll(live) <= (int)countof(t)) {
         for (k = 0, m = live; m != 0; m &= m - 1)

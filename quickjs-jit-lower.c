@@ -945,7 +945,8 @@ static int emit_new_array(L *l, uint32_t n, uint32_t slow)
     int32_t body = 8 + lay->off_arr_body;
     int t[2];
 
-    if (lay->y_cls == NULL || cnt > 10 || lay->y_stride[cls] == 0 || ep != (int32_t)ep || !young_regs(l, in, 2, cnt, t))
+    /* one with more room than elements is made by the helper */
+    if (lay->y_cls == NULL || cnt > 10 || l->g->consts.v[jj_at(l->g, in[1])->aux] != 0 || lay->y_stride[cls] == 0 || ep != (int32_t)ep || !young_regs(l, in, 2, cnt, t))
         return 0;
     young_cell(l, cls, t, slow);
     ja_movi(A, JR_S1, lay->y_head[cls]);
@@ -1222,7 +1223,7 @@ static uint32_t own_routine(L *l, uint32_t n)
         return 0;
     switch (x->aux) {
     case JH_ARRAY_FROM:
-        return cnt < 3 || cnt > 10 || lay->y_stride[4 + cnt - 2] == 0 ? 0 : JSK_KEY(JSK_ARRAY, cnt - 2, 0, 0);
+        return cnt < 3 || cnt > 10 || lay->y_stride[4 + cnt - 2] == 0 || l->g->consts.v[jj_at(l->g, in[1])->aux] != 0 ? 0 : JSK_KEY(JSK_ARRAY, cnt - 2, 0, 0);
     case JH_NEW_CELL:
         return lay->y_stride[JJ_CLS_CELL] == 0 ? 0 : JSK_KEY(JSK_CELL, 0, 0, 0);
     case JH_NEW_FILLED:
