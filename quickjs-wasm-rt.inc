@@ -4552,7 +4552,7 @@ static int jw_store_new(JSRuntime *rt)
         [JO_TAG] = { "WebAssembly.Tag", .finalizer = js_wasm_tag_finalizer },
         [JO_EXCEPTION] = { "WebAssembly.Exception", .finalizer = js_wasm_exception_finalizer, .gc_mark = js_wasm_exception_mark },
 #if QJS_WASM_GC
-        [JO_OBJECT] = { "Object", .finalizer = js_wasm_object_finalizer, .gc_mark = js_wasm_object_mark },
+        [JO_OBJECT] = { "Object", .finalizer = js_wasm_object_finalizer, .gc_mark = js_wasm_object_mark, .exotic = &js_wasm_object_methods },
 #else
         [JO_OBJECT] = { "Object" },
 #endif
