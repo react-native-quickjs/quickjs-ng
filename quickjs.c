@@ -108274,7 +108274,8 @@ static bool js_array_species_is_default(JSContext *ctx, JSValueConst obj)
         /* it has nothing but a length: the two places are where the last lookups found them */
         JSLookEntry *e = js_look(ctx->rt, p, JS_ATOM_constructor);
 
-        if (likely(e != NULL && e->kind == JS_LOOK_DATA && e->holder == proto) && js_look_prop(e, p)->u.value == JS_MKPTR(JS_TAG_OBJECT, ac) &&
+        if (likely(e != NULL && e->kind == JS_LOOK_DATA && e->holder == proto) && JS_IsObject(js_look_prop(e, p)->u.value) &&
+            JS_VALUE_GET_OBJ(js_look_prop(e, p)->u.value) == ac &&
             (e = js_look(ctx->rt, ac, JS_ATOM_Symbol_species)) != NULL && e->kind == JS_LOOK_GETTER && e->holder == NULL &&
             (getter = JS_PR_GS(js_look_prop(e, ac)).getter) != NULL && getter->class_id == JS_CLASS_C_FUNCTION &&
             getter->u.cfunc.cproto == JS_CFUNC_getter && getter->u.cfunc.c_function.getter == js_get_this)
