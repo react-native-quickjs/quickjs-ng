@@ -130695,6 +130695,18 @@ static JSValue js_bigint_asUintN(JSContext *ctx,
     uint64_t bits;
     JSValue res, a;
 
+#if JS_LIMB_BITS == 64
+    /* up to 64 bits are all in the lowest limb */
+    if (likely(JS_VALUE_GET_TAG(argv[0]) == JS_TAG_INT && (uint32_t)JS_VALUE_GET_INT(argv[0]) - 1 < 64 &&
+               (JS_VALUE_GET_TAG(argv[1]) == JS_TAG_SHORT_BIG_INT || JS_VALUE_GET_TAG(argv[1]) == JS_TAG_BIG_INT))) {
+        int shift = 64 - JS_VALUE_GET_INT(argv[0]);
+        uint64_t v = JS_VALUE_GET_TAG(argv[1]) == JS_TAG_SHORT_BIG_INT ? (uint64_t)(int64_t)JS_VALUE_GET_SHORT_BIG_INT(argv[1]) :
+                     ((const JSBigInt *)JS_VALUE_GET_PTR(argv[1]))->tab[0];
+
+        v <<= shift;
+        return asIntN ? JS_NewBigInt64(ctx, (int64_t)v >> shift) : JS_NewBigUint64(ctx, v >> shift);
+    }
+#endif
     if (JS_ToIndex(ctx, &bits, argv[0]))
         return JS_EXCEPTION;
     a = JS_ToBigInt(ctx, argv[1]);
