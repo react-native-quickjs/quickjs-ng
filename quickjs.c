@@ -146,6 +146,7 @@ typedef struct JSRegRopInfo {
 #define REGVM_INFO_KIND     1 /* the byte in front of the name says whether it is one (REG_CONST_ATOM) */
 #define REGVM_INFO_ARGS     2 /* it can write an argument or make a reference to one (regvm_argv_safe_op) */
 #define REGVM_INFO_THREADED 4 /* it has a threaded handler */
+#define REGVM_INFO_UNOBSERVED 8 /* regvm_rop_unobserved */
 /* An instruction's operand bytes in the wide register form, or -1 when the
    opcode has no format. */
 static inline int regvm_rop_wsize(const JSRegRopInfo *ri, int op)
@@ -1195,6 +1196,7 @@ struct JSRuntime {
 #endif
     /* JS_COMPILE_FAST or JS_COMPILE_OPTIMIZE: see JS_SetCompileMode. */
     uint8_t compile_mode;
+    bool writes_object; /* JS_WriteObject needs the program of every function that it comes to */
     /* Used only during a collection, so at the end, away from the fields the program uses. */
     struct list_head tmp_pure_list; /* the garbage a full collection found that is gc_pure */
     struct list_head gc_shape_list; /* the garbage shapes of a cycle removal, freed after every object that uses them */
@@ -6195,7 +6197,7 @@ static JSObject **y_stk, **y_mk; static uint32_t y_stk_cap, y_mk_n, y_mk_cap;
 /* the runtime that owns the nursery, NULL when none does; exported so a compiled unit's inline allocation tests it before taking a cell */
 JSRuntime *qjs_y_rt;
 #define y_rt qjs_y_rt
-#define Y_NURSERY_LIMIT 256     /* chunks: 16 MB */
+#define Y_NURSERY_LIMIT 384     /* chunks: 24 MB */
 static int y_nursery_fixed;     /* the size was given */
 static uint64_t y_budget, y_abytes, y_livecells, y_livepeak; static uint32_t y_chpeak; static int y_recfrac = -1;
 /* y_roots_sz entries are allocated; y_roots_cap is where a note leaves the inline path, 0 while the sites that note are counted (QJS_Y_SITES) */
@@ -15584,7 +15586,7 @@ static void y_collect(JSRuntime *rt)
     /* It was full and an eighth of it was still in use: the program's objects live longer than it takes to fill, and with more room more of them
        die before they are made old, counted and freed one by one. */
     if (full && ns >= cells / 8 && y_nursery_max < Y_NURSERY_LIMIT && !y_nursery_fixed)
-        y_nursery_max *= 2;
+        y_nursery_max = y_nursery_max * 2 < Y_NURSERY_LIMIT ? y_nursery_max * 2 : Y_NURSERY_LIMIT;
     if (y_livecells > y_livepeak) y_livepeak = y_livecells;
     y_acc_trip = 0;
     y_acc_cost = 0;
@@ -59348,6 +59350,8 @@ typedef struct JSSkimPos {
     uint8_t has_own_name : 1; /* that nothing around it sees */
     uint8_t is_module : 1;
     uint8_t scan_all : 1;
+    uint8_t compile_only : 1;
+    uint8_t regvm_fast : 1;
 } JSSkimPos;
 
 typedef struct JSToken {
@@ -59430,6 +59434,7 @@ typedef struct JSParseState {
     uint32_t home_uses; /* `super` and direct eval calls read so far: a method whose text adds none needs no home object */
     bool is_module; /* parsing a module */
     bool allow_html_comments;
+    bool compile_only; /* what is made can be written to a file */
     struct JSParenMemo *paren_memo; /* js_parse_skip_parens_token results, by the position of the '(', '[' or '{' */
     uint32_t paren_memo_mask, paren_memo_count;
     uint32_t paren_memo_from; /* where the last scan began: the parse is there, and asks for nothing before it, or for little */
@@ -65453,7 +65458,7 @@ static int js_parse_plain_elements(JSParseState *s, bool *pmade)
     JSValue *tab = NULL, val, arr;
     int n = 0, size = 0, i, idx;
     /* in a bytecode file a string is an atom of the file, which a constant would have again */
-    const bool strings = s->cur_func->lower_late;
+    const bool strings = !s->compile_only;
 
     *pmade = false;
     for (;;) {
@@ -76479,7 +76484,7 @@ static void eliminate_tdz_checks(JSFunctionDef *s)
     int bc_len = s->byte_code.size;
     int pos, op, len, idx, n, nwords, nlab, lab, pass, changed, i, reach;
     uint32_t *init = NULL, *lin = NULL, *zero = NULL;
-    uint8_t *keep = NULL;
+    uint8_t *keep = NULL, *seen; /* seen: by label, the last pass that was there */
 
     if (!js_tdz_elim_on())
         return;
@@ -76487,18 +76492,29 @@ static void eliminate_tdz_checks(JSFunctionDef *s)
     nlab = s->label_count;
     if (n <= 0)
         return;
+    /* without one of these there is nothing to rewrite */
+    for (pos = 0; pos < bc_len; pos += opcode_info[op].size) {
+        op = bc_buf[pos];
+        if (op == OP_get_loc_check || op == OP_put_loc_check || op == OP_set_loc_uninitialized)
+            break;
+    }
+    if (pos >= bc_len)
+        return;
     nwords = (n + 31) / 32;
     init = js_mallocz(s->ctx, sizeof(*init) * nwords);
     zero = js_mallocz(s->ctx, sizeof(*zero) * nwords);
-    lin = js_malloc(s->ctx, sizeof(*lin) * nwords * (size_t)(nlab > 0 ? nlab : 1));
+    lin = js_malloc(s->ctx, (sizeof(*lin) * nwords + 1) * (size_t)(nlab > 0 ? nlab : 1));
     keep = js_mallocz(s->ctx, (size_t)n);
     if (!init || !zero || !lin || !keep)
         goto done;
+    seen = (uint8_t *)(lin + nwords * (size_t)(nlab > 0 ? nlab : 1));
     memset(lin, 0xff, sizeof(*lin) * nwords * (size_t)(nlab > 0 ? nlab : 1));
+    memset(seen, 0xff, nlab > 0 ? nlab : 1);
 
+    /* a change counts only if the pass was at the label before: else it still comes there */
 #define TDZ_MEET(dst, src) do { int w_; for (w_ = 0; w_ < nwords; w_++) { \
             uint32_t m_ = (dst)[w_] & (src)[w_];                            \
-            if (m_ != (dst)[w_]) { (dst)[w_] = m_; changed = 1; } } } while (0)
+            if (m_ != (dst)[w_]) { (dst)[w_] = m_; changed |= seen[lab] == pass; } } } while (0)
 
     for (pass = 0; pass < 64; pass++) {
         changed = 0;
@@ -76516,6 +76532,7 @@ static void eliminate_tdz_checks(JSFunctionDef *s)
                 if (reach)
                     TDZ_MEET(lin + (size_t)lab * nwords, init);
                 memcpy(init, lin + (size_t)lab * nwords, sizeof(*init) * nwords);
+                seen[lab] = pass;
                 reach = 1;
                 continue;
             }
@@ -79948,6 +79965,7 @@ static int regvm_own_second_dest_index(uint16_t rop);
 
 static bool regvm_op_writes_args(int op);
 
+static bool regvm_rop_unobserved(int op);
 static void js_regvm_rop_info_init(JSRegRopInfo *ri)
 {
     int op, k, n, at;
@@ -79987,7 +80005,7 @@ static void js_regvm_rop_info_init(JSRegRopInfo *ri)
             ri[op].rd_arg &= (uint8_t)~(1u << ri[op].dst);
         if (ri[op].dst2 >= 0)
             ri[op].rd_arg &= (uint8_t)~(1u << ri[op].dst2);
-        ri[op].flags = 0;
+        ri[op].flags = regvm_rop_unobserved(op) ? REGVM_INFO_UNOBSERVED : 0;
         memset(ri[op].atoms, 0, sizeof(ri[op].atoms));
         for (k = n = 0, at = 1; fmt && fmt[k]; k++) {
             char one[2] = { fmt[k], 0 };
@@ -84035,7 +84053,7 @@ static void regvm_write_pc2line(JSContext *ctx, JSFunctionDef *fd, const JSRegIR
         const JSRegInsn *in = &ir->insns[i];
         int n_pos = in->rop == ROP_put_field2 ? 2 : in->rop == ROP_put_field3 ? 3 : 1;
 
-        if (regvm_rop_unobserved(in->rop))
+        if (ir->ri[in->rop].flags & REGVM_INFO_UNOBSERVED)
             continue;
         for (j = 0; j < n_pos; j++) {
             int spc = in->src_pc + (j == 0 ? 0 : j == 1 ? in->src_diff1 : in->src_diff2);
@@ -84235,7 +84253,7 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
             goto done;
         }
         insn_size[i] = 1 + ir->ri[in->rop].size[wide != 0];
-        if (ir->ri[in->rop].narrow && strchr(regvm_rop_fmt[in->rop], 't'))
+        if (ir->ri[in->rop].narrow && ir->ri[in->rop].tidx >= 0)
             branches[n_branches++] = i;
     }
     for (;;) {
@@ -84245,6 +84263,8 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
             insn_pc[i] = code_len;
             code_len += insn_size[i];
         }
+        if (code_len <= 127)
+            break; /* every branch fits; the emission checks the targets */
         for (j = 0; j < n_branches; j++) {
             JSRegInsn *in;
 
@@ -84303,11 +84323,14 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
     }
 #endif
     code = js_malloc(ctx, (code_len > 0 ? code_len : 1));
-    is_start = lower_malloc(ctx, (code_len > 0 ? code_len : 1));
-    targets = lower_malloc(ctx, (ir->n_insns > 0 ? ir->n_insns : 1) * sizeof(int));
-    if (!code || !is_start || !targets)
+    if (!code)
         goto done;
-    memset(is_start, 0, (size_t)(code_len > 0 ? code_len : 1));
+#if QJS_REGVM_VERIFY
+    is_start = lower_mallocz(ctx, (code_len > 0 ? code_len : 1));
+    targets = lower_malloc(ctx, (ir->n_insns > 0 ? ir->n_insns : 1) * sizeof(int));
+    if (!is_start || !targets)
+        goto done;
+#endif
 
     for (i = 0; i < ir->n_insns; i++) {
         JSRegInsn *in = &ir->insns[i];
@@ -91985,8 +92008,9 @@ static __exception int js_regvm_verify(JSContext *ctx, JSFunctionDef *fd)
 }
 #endif
 
-static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd)
+static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd, int *pstack_size)
 {
+    bool plain = fd->regvm_fast; /* the baseline tier finds the depth of the stack: see below */
     bool has_loop = false;   /* a branch goes back */
     int n_insns = 0;
     const uint8_t *bc_buf = fd->byte_code.buf;
@@ -91996,14 +92020,12 @@ static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd)
 
     if (bc_len <= 0) {
         js_regvm_stats.functions++;
-        return 0;
+        return compute_stack_size(ctx, fd, pstack_size);
     }
-    is_boundary = lower_malloc(ctx, bc_len);
-    is_leader = lower_malloc(ctx, bc_len);
+    is_boundary = lower_mallocz(ctx, bc_len + 7);
+    is_leader = lower_mallocz(ctx, bc_len + 7);
     if (!is_boundary || !is_leader)
         goto done;
-    memset(is_boundary, 0, bc_len);
-    memset(is_leader, 0, bc_len);
     is_leader[0] = 1;
 
     for (pos = 0; pos < bc_len; pos += short_opcode_info(bc_buf[pos]).size) {
@@ -92068,9 +92090,16 @@ static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd)
         case OP_catch:
         case OP_gosub:
         case OP_reserved6:
+            plain = false;
             diff = (int32_t)get_u32(bc_buf + pos + 1);
             target = pos + 1 + diff;
             has_target = 1;
+            break;
+        case OP_nip_catch:
+        case OP_for_of_start:
+        case OP_for_await_of_start:
+        case OP_iterator_close:
+            plain = false;
             break;
         /* The with family branches to the with body or falls through, at
            different depths. The label sits after the atom, so the diff is read
@@ -92081,10 +92110,14 @@ static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd)
         case OP_with_make_ref:
         case OP_with_get_ref:
         case OP_with_get_ref_undef:
+            plain = false;
             diff = (int32_t)get_u32(bc_buf + pos + 5);
             target = pos + 5 + diff;
             has_target = 1;
             break;
+        case OP_ret:
+            plain = false;
+            /* fall thru */
         case OP_tail_call:
         case OP_tail_call_method:
         case OP_return:
@@ -92092,7 +92125,6 @@ static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd)
         case OP_return_async:
         case OP_throw:
         case OP_throw_error:
-        case OP_ret:
             fallthrough = 0;
             break;
         default:
@@ -92113,13 +92145,22 @@ static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd)
             is_leader[pos + size] = 1;
     }
 
-    for (i = 0; i < bc_len; i++) {
-        if (is_leader[i] && !is_boundary[i]) {
+    for (i = 0; i < bc_len; i += 8) {
+        uint64_t l, b;
+
+        memcpy(&l, is_leader + i, 8);
+        memcpy(&b, is_boundary + i, 8);
+        if (l & ~b) {
             JS_ThrowInternalError(ctx, "regvm: control-flow target into an instruction (pc=%d)", i);
             goto done;
         }
     }
     fd->regvm_stack_insns = n_insns;
+    /* Without a sentinel on the stack each instruction has its declared effect, which the baseline tier follows too. A program that could push
+       more than the stack may hold gets its error here. */
+    plain = plain && bc_len <= JS_STACK_SIZE_MAX / 2 && !QJS_REGVM_VERIFY;
+    if (!plain && compute_stack_size(ctx, fd, pstack_size))
+        goto done;
 
     {
         int deferred = 0;
@@ -92175,6 +92216,8 @@ static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd)
     }
 
     /* Execution is known to arrive here, so the program is the backend's. */
+    if (plain)
+        *pstack_size = fd->regvm_baseline_depth;
     fd->regvm_compiled = 1;
     js_regvm_stats.functions++;
     rc = 0;
@@ -92274,6 +92317,7 @@ typedef struct JSRegBaseline {
     int *out_depth;     /* n_blocks */
     int *push_base;     /* bc_len; first pushed value id (== its depth) */
     int max_depth;
+    bool has_ctl;       /* an instruction pushes a sentinel: see regvm_ctl_ops */
     /* encode outputs */
     int win;
     JSRegBaselineLayout lay;
@@ -92310,7 +92354,7 @@ static int regvm_baseline_cfg(JSContext *ctx, JSFunctionDef *fd,
 {
     const uint8_t *bc = fd->byte_code.buf;
     int bc_len = fd->byte_code.size;
-    int *bof = NULL;
+    int *bof = NULL, *last_of = NULL; /* by block, one slot late like bstart: its last instruction */
     int n_blocks = 1, prepend_entry = 0, b, pos, i;
 
     B->bc = bc;
@@ -92320,25 +92364,24 @@ static int regvm_baseline_cfg(JSContext *ctx, JSFunctionDef *fd,
 
     bof = lower_malloc(ctx, (size_t)bc_len * sizeof(int));
     B->bstart = lower_malloc(ctx, (size_t)(bc_len + 2) * sizeof(int));
-    if (!bof || !B->bstart)
+    last_of = lower_malloc(ctx, (size_t)(bc_len + 2) * sizeof(int));
+    if (!bof || !B->bstart || !last_of)
         goto fail;
-    for (i = 0; i < bc_len; i++)
-        bof[i] = -1;
-    /* provisional leaders, one slot late for a possible synthetic entry */
-    for (pos = 0; pos < bc_len; pos++)
+    /* provisional leaders, one slot late for a possible synthetic entry; js_regvm_scan checked that each begins an instruction */
+    for (pos = 0; pos < bc_len; pos += short_opcode_info(bc[pos]).size) {
         if (is_leader[pos])
             B->bstart[n_blocks++] = pos;
+        last_of[n_blocks - 1] = pos;
+        B->has_ctl |= bc[pos] == OP_catch || bc[pos] == OP_gosub || bc[pos] == OP_for_of_start || bc[pos] == OP_for_await_of_start;
+    }
     B->bstart[n_blocks] = bc_len;
 
     /* If the first block has a predecessor it is a loop header reached from pc
        0; prepend an empty entry block as the optimising path does. */
     for (b = 1; b < n_blocks && !prepend_entry; b++) {
-        int last = B->bstart[b], fall = 1, target = -1;
+        int fall = 1, target = -1;
 
-        for (pos = B->bstart[b]; pos < B->bstart[b + 1];
-             pos += short_opcode_info(bc[pos]).size)
-            last = pos;
-        regvm_control(bc, last, &fall, &target);
+        regvm_control(bc, last_of[b], &fall, &target);
         if (target == 0)
             prepend_entry = 1;
     }
@@ -92367,31 +92410,23 @@ static int regvm_baseline_cfg(JSContext *ctx, JSFunctionDef *fd,
             B->succ[0] = 1;
             continue;
         }
-        last = B->bstart[b];
-        for (pos = B->bstart[b]; pos < B->bstart[b + 1];
-             pos += short_opcode_info(bc[pos]).size)
-            last = pos;
+        last = last_of[prepend_entry ? b : b + 1];
         regvm_control(bc, last, &fall, &target);
         if (target >= 0) {
-            int tb = bof[target];
-            if (tb < 0) {
+            if (!is_leader[target]) {
                 JS_ThrowInternalError(ctx, "regvm: branch target is not a block (pc=%d)", target);
                 goto fail;
             }
-            B->succ[b * 2] = tb;
+            B->succ[b * 2] = bof[target];
         }
-        if (fall && last + short_opcode_info(bc[last]).size < bc_len) {
-            int fb = bof[last + short_opcode_info(bc[last]).size];
-            if (fb < 0) {
-                JS_ThrowInternalError(ctx, "regvm: fall-through is not a block (pc=%d)", last);
-                goto fail;
-            }
-            B->succ[b * 2 + 1] = fb;
-        }
+        if (fall && B->bstart[b + 1] < bc_len)
+            B->succ[b * 2 + 1] = b + 1;
     }
+    lower_free(ctx, last_of);
     lower_free(ctx, bof);
     return 0;
  fail:
+    lower_free(ctx, last_of);
     lower_free(ctx, bof);
     return -1;
 }
@@ -92442,9 +92477,8 @@ static int regvm_baseline_preds(JSContext *ctx, JSRegBaseline *B)
 
 /* Entry-depth dataflow: every reachable block is entered at one depth
    (`regvm_with_edge_delta` adjusts the with family and the finally return
-   address). Produces B->in_depth/out_depth/max_depth and push_base[pos], the
-   depth of each instruction's first pushed value, so every value's id is its
-   depth (the with family uses its declared, taken-arm effect). A disagreement
+   address). Produces B->in_depth/out_depth/max_depth (the with family uses its
+   declared, taken-arm effect). A disagreement
    cannot happen for a parser-accepted shape; if it does, return -1 as a hard
    error. */
 static int regvm_baseline_depths(JSContext *ctx, JSFunctionDef *fd,
@@ -92456,14 +92490,9 @@ static int regvm_baseline_depths(JSContext *ctx, JSFunctionDef *fd,
 
     if (B->bc_len <= 0)
         return 0;
-    B->push_base = lower_malloc(ctx, (size_t)B->bc_len * sizeof(int));
     work = lower_malloc(ctx, (size_t)B->n_blocks * sizeof(int));
-    if (!B->push_base || !work) {
-        lower_free(ctx, work);
+    if (!work)
         return -1;
-    }
-    for (pos = 0; pos < B->bc_len; pos++)
-        B->push_base[pos] = -1;
     /* A block's entry depth is set once, by the first edge reaching it, and
        every later edge must agree; so each reachable block is walked once,
        when it is first reached. */
@@ -92482,8 +92511,6 @@ static int regvm_baseline_depths(JSContext *ctx, JSFunctionDef *fd,
                 /* cannot happen for a parser-accepted stack shape */
                 goto refuse;
             }
-            if (ns > 0)
-                B->push_base[pos] = d - np;
             d += ns - np;
             if (d > B->max_depth)
                 B->max_depth = d;
@@ -92510,6 +92537,29 @@ static int regvm_baseline_depths(JSContext *ctx, JSFunctionDef *fd,
     lower_free(ctx, work);
     *pdeferred = 1;
     return -1;
+}
+
+/* push_base[pos]: the depth of each instruction's first pushed value, so every value's id is its depth. */
+static int regvm_baseline_push_base(JSContext *ctx, JSFunctionDef *fd, JSRegBaseline *B)
+{
+    int b, pos;
+
+    B->push_base = lower_malloc(ctx, (size_t)B->bc_len * sizeof(int));
+    if (!B->push_base)
+        return -1;
+    for (pos = 0; pos < B->bc_len; pos++)
+        B->push_base[pos] = -1;
+    for (b = 0; b < B->n_blocks; b++) {
+        int d = B->in_depth[b], np, ns;
+
+        for (pos = B->bstart[b]; d >= 0 && pos < B->bstart[b + 1]; pos += short_opcode_info(B->bc[pos]).size) {
+            regvm_effect(fd, B->bc, pos, &np, &ns);
+            if (ns > 0)
+                B->push_base[pos] = d - np;
+            d += ns - np;
+        }
+    }
+    return 0;
 }
 
 /* The table of js_regvm_encode's `ctl_ops`; NULL if no instruction pushes a sentinel, the slot that an OP_catch, an OP_gosub or a for-of
@@ -93004,7 +93054,7 @@ static int regvm_baseline_walk(JSContext *ctx, JSFunctionDef *fd, const JSRegBas
         ident[i] = i;
         ir.aw_def[i] = -1;
     }
-    if (regvm_ctl_ops(ctx, fd, bc, B->bc_len, B->n_blocks, B->bstart, B->succ, B->in_depth, &ctl_ops))
+    if (B->has_ctl && regvm_ctl_ops(ctx, fd, bc, B->bc_len, B->n_blocks, B->bstart, B->succ, B->in_depth, &ctl_ops))
         goto done;
 
     for (b = 0; b < B->n_blocks; b++) {
@@ -93077,7 +93127,8 @@ static int regvm_baseline_walk(JSContext *ctx, JSFunctionDef *fd, const JSRegBas
         }
     }
 
-    if (regvm_ctl_bound(ctx, &ir, bc, B->bc_len, B->n_blocks, B->bstart, B->succ, ctl_ops, &fd->regvm_ctl_count))
+    fd->regvm_ctl_count = 0;
+    if (B->has_ctl && regvm_ctl_bound(ctx, &ir, bc, B->bc_len, B->n_blocks, B->bstart, B->succ, ctl_ops, &fd->regvm_ctl_count))
         goto done;
     /* the passes that look at each instruction alone go together over a part that the cache holds */
     fd->regvm_pic_count = 0;
@@ -93141,7 +93192,7 @@ static __exception int js_regvm_build_baseline(JSContext *ctx, JSFunctionDef *fd
         goto done;
     if (B.bc_len <= 0)
         goto empty;
-    if (regvm_baseline_preds(ctx, &B))
+    if (fd->loop_marks && regvm_baseline_preds(ctx, &B))
         goto done;
     {
         int deferred = 0;
@@ -93197,7 +93248,7 @@ static __exception int js_regvm_build_baseline(JSContext *ctx, JSFunctionDef *fd
         js_regvm_stats.baseline_funcs++;
         goto done;
     }
-    if (regvm_baseline_ident(ctx, &B))
+    if (regvm_baseline_push_base(ctx, fd, &B) || (!fd->loop_marks && regvm_baseline_preds(ctx, &B)) || regvm_baseline_ident(ctx, &B))
         goto done;
 
     /* The encoder's baseline branch rebuilds `ireg` and grows `reg_count` to
@@ -93852,6 +93903,7 @@ typedef struct JSTDZState {
     size_t work_size;
     DynBuf spare; /* the buffer of a program that was packed, for the next function */
     bool pack; /* the functions of this source may wait for their first call */
+    bool names_only; /* there is no proof */
     JSTDZEntry first_entries[32];
 } JSTDZState;
 
@@ -93859,8 +93911,9 @@ typedef struct JSTDZFunc {
     JSTDZState *st;
     JSFunctionDef *fd;
     JSFunctionDef **child;  /* by constant */
-    uint32_t *run;          /* by constant: the last event that made the function runnable */
+    uint32_t *run;          /* by constant: the event at which the function was last looked through */
     uint32_t event;
+    uint32_t since;         /* the event at which a variable was last uninitialized again */
     uint32_t *init, *bad;
 } JSTDZFunc;
 
@@ -94048,7 +94101,10 @@ static void js_tdz_runnable(JSTDZFunc *f, int cpool_idx)
     int i;
 
     /* It is -1 when there was no memory for the constant: the parse goes on, and fails at its end. */
-    if (cpool_idx < 0 || cpool_idx >= f->fd->cpool_count || (c = f->child[cpool_idx]) == NULL || f->run[cpool_idx] == f->event)
+    if (cpool_idx < 0 || cpool_idx >= f->fd->cpool_count || (c = f->child[cpool_idx]) == NULL)
+        return;
+    /* what was not initialized when it was here is noted, and since then there is only less of that */
+    if (f->run[cpool_idx] >= f->since)
         return;
     f->run[cpool_idx] = f->event;
     for (i = 0; i < c->tdz_name_count; i++)
@@ -94292,6 +94348,7 @@ static bool js_tdz_pass(JSTDZFunc *f, uint32_t *lin, int nwords, uint8_t *seen, 
     int k, pos, op, i, label;
 
     memset(f->init, 0, sizeof(f->init[0]) * nwords);
+    f->since = ++f->event;
     for (k = 0; k < n_events; k++) {
         pos = f->st->events[k];
         op = buf[pos];
@@ -94302,6 +94359,8 @@ static bool js_tdz_pass(JSTDZFunc *f, uint32_t *lin, int nwords, uint8_t *seen, 
             l = lin + (size_t)label * nwords;
             if (reach)
                 js_tdz_meet(l, f->init, nwords);
+            if (js_tdz_meet(f->init, l, nwords))
+                f->since = ++f->event;
             memcpy(f->init, l, sizeof(f->init[0]) * nwords);
             reach = true;
             continue;
@@ -94311,8 +94370,12 @@ static bool js_tdz_pass(JSTDZFunc *f, uint32_t *lin, int nwords, uint8_t *seen, 
         if (op == OP_enter_scope) {
             int scope = get_u32(buf + pos + 1);
             for (i = fd->scopes[scope].first; i >= 0 && fd->vars[i].scope_level == scope; i = fd->vars[i].scope_next) {
-                if (f->st->bit[i] >= 0)
-                    f->init[f->st->bit[i] >> 5] &= ~(1u << (f->st->bit[i] & 31));
+                int bit = f->st->bit[i];
+
+                if (bit >= 0 && (f->init[bit >> 5] & (1u << (bit & 31)))) {
+                    f->init[bit >> 5] &= ~(1u << (bit & 31));
+                    f->since = ++f->event;
+                }
             }
         } else if (js_tdz_is_access(op)) {
             int scope = get_u32(buf + pos + (op == OP_scope_make_ref ? 9 : 5));
@@ -94400,7 +94463,7 @@ static int js_tdz_prove_one(JSTDZState *st, JSFunctionDef *fd, int nbits, int n_
             f.child[c->parent_cpool_idx] = c;
     }
     /* functions that are visible without their name: through `arguments`, or as globals */
-    f.event++;
+    f.since = ++f.event;
     for (i = 0; i < fd->arg_count; i++) {
         if (fd->args[i].func_pool_idx >= 0)
             js_tdz_runnable(&f, fd->args[i].func_pool_idx);
@@ -94496,7 +94559,7 @@ static int js_tdz_function(JSTDZState *st, JSFunctionDef *fd)
 
     if (js_tdz_index(st, fd))
         return -1;
-    nbits = js_tdz_candidates(st, fd);
+    nbits = st->names_only ? 0 : js_tdz_candidates(st, fd);
     /* the end that js_tdz_walk stops at */
     if (dbuf_putc(code, OP_source_loc)) {
         js_throw_code_failed(st->ctx);
@@ -94646,13 +94709,13 @@ static __exception int js_lower_function(JSContext *ctx, JSFunctionDef *fd, int 
     if (js_bc_verify(ctx, fd))
         return -1;
 #endif
+#if !QJS_REGVM
     if (compute_stack_size(ctx, fd, pstack_size) < 0)
         return -1;
-
-#if QJS_REGVM
+#else
     /* The frozen input for the register backend: verify the final stream
        decodes exactly, is fully classified, and has coherent targets. */
-    if (js_regvm_scan(ctx, fd))
+    if (js_regvm_scan(ctx, fd, pstack_size))
         return -1;
 #if QJS_REGVM_PC2LINE
     if (!fd->regvm_pc2line) /* the program of an empty body */
@@ -94772,6 +94835,22 @@ static void regvm_adopt_program(JSContext *ctx, JSFunctionBytecode *b, bool *arg
     }
     assert(p == end);
     b->regvm_all_threaded = all != 0;
+}
+
+/* Frees the names of a program in the wide register form, which regvm_adopt_program took. */
+static void regvm_free_program_atoms(JSRuntime *rt, const uint8_t *p, int len)
+{
+    const uint8_t *end = p + len;
+
+    for (; p < end; p += 1 + rt->regvm_rop_info[*p].size[1]) {
+        const JSRegRopInfo *ri = &rt->regvm_rop_info[*p];
+        int k;
+
+        if ((ri->flags & REGVM_INFO_KIND) && p[ri->atoms[0] - 1] != REG_CONST_ATOM)
+            continue;
+        for (k = 0; k < countof(ri->atoms) && ri->atoms[k]; k++)
+            JS_FreeAtomRT(rt, get_u32(p + ri->atoms[k]));
+    }
 }
 
 static int regvm_free_atom(void *opaque, uint32_t *patom)
@@ -95657,7 +95736,7 @@ static void js_late_free_program(JSRuntime *rt, JSFunctionBytecode *b)
     js_free_rt(rt, b->regvm_rcc);
     js_free_rt(rt, b->regvm_src_pc);
     js_free_rt(rt, b->pc2line_buf);
-    regvm_map_atoms(b->regvm_code, b->regvm_len, 1, regvm_free_atom, rt);
+    regvm_free_program_atoms(rt, b->regvm_code, b->regvm_len);
     js_free_objlit_tab(rt, b->objlit_tab, b->objlit_count);
 }
 
@@ -95755,8 +95834,45 @@ static void js_late_restore_exception(JSContext *ctx, JSValue pending)
     ctx->rt->current_exception = pending;
 }
 
-/* Resolves the names of a function for which that waited, and saves it as js_create_function would have. Without memory the function stays as it
-   is, and a later call can succeed. */
+/* Lowers `fd`, the definition of a waiting function whose names are resolved, with the fast mode: what js_save_late_function and js_late_prepare
+   would do by way of a packed program. The function has not changed if this fails. Else js_late_install_fast follows. */
+static __exception int js_late_lower_fast(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode *b, JSLateLowered *r)
+{
+    JS_LATE_ASSERT(fd->regvm_fast && b->objlit_tab == NULL);
+    r->how = JS_LATE_OPTIMIZE;
+    r->pool_size = 0;
+    r->block = NULL;
+    if (!js_lower_function(ctx, fd, &r->stack_size) && !js_set_objlits(ctx, fd, b))
+        r->block = js_malloc(ctx, fd->regvm_len);
+    r->objlit_tab = b->objlit_tab;
+    r->objlit_count = b->objlit_count;
+    b->objlit_tab = NULL;
+    b->objlit_count = 0;
+    if (!r->block) {
+        js_free_objlit_tab(ctx->rt, r->objlit_tab, r->objlit_count);
+        return -1;
+    }
+    return 0;
+}
+
+/* The constants and variables of the function are those of `fd`. */
+static void js_late_install_fast(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode *b, JSLateLowered *r)
+{
+    JS_LATE_ASSERT(fd->loop_count == 0);
+    r->fd = *fd;
+    r->fd.cpool = NULL;
+    r->fd.cpool_count = b->cpool_count;
+    memset(&fd->byte_code, 0, sizeof(fd->byte_code));
+    memset(&fd->pc2line, 0, sizeof(fd->pc2line));
+    fd->regvm_code = NULL;
+    fd->regvm_src_pc = NULL;
+    fd->loop_labels = NULL;
+    b->late_names = 0;
+    js_late_commit(ctx, b, r);
+}
+
+/* Resolves the names of a function for which that waited, and saves it as js_create_function would have. With the fast mode it gets
+   its program at once, and waits no more. Without memory the function stays as it is, and a later call can succeed. */
 static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b);
 static __exception int js_late_resolve(JSContext *ctx, JSFunctionBytecode *b)
 {
@@ -95766,7 +95882,9 @@ static __exception int js_late_resolve(JSContext *ctx, JSFunctionBytecode *b)
     const uint16_t *specials = js_late_specials(l);
     int nvars = b->arg_count + b->var_count, i, k, ret = -1;
     JSFunctionDef def, *fd = &def;
+    JSLateLowered r;
     JSValue pending;
+    const bool fast = l->regvm_fast;
 
     if (js_check_stack_overflow(ctx->rt, JS_LATE_STACK)) {
         JS_ThrowStackOverflow(ctx);
@@ -95781,6 +95899,7 @@ static __exception int js_late_resolve(JSContext *ctx, JSFunctionBytecode *b)
     fd->ctx = ctx;
     init_list_head(&fd->child_list);
     js_dbuf_init(ctx, &fd->byte_code);
+    js_dbuf_init(ctx, &fd->pc2line);
     fd->scopes = js_mallocz(ctx, sizeof(fd->scopes[0]) * nm->scope_count);
     fd->label_slots = js_malloc(ctx, sizeof(fd->label_slots[0]) * max_int(l->label_count, 1));
     fd->args = js_malloc(ctx, sizeof(fd->args[0]) * max_int(b->arg_count, 1));
@@ -95842,9 +95961,17 @@ static __exception int js_late_resolve(JSContext *ctx, JSFunctionBytecode *b)
         goto done;
     /* js_resolve_outer_names found every variable, and only this keeps the counts below what the call allocates */
     JS_LATE_ASSERT(fd->var_count == b->var_count && fd->closure_var_count == b->closure_var_count);
-    if (js_save_late_function(ctx, fd, b, false))
-        goto done;
-    js_free_late_body(ctx->rt, l);
+    if (fast) {
+        fd->line_num = b->line_num;
+        fd->col_num = b->col_num;
+        fd->filename = b->filename;
+        if (js_late_lower_fast(ctx, fd, b, &r))
+            goto done;
+    } else {
+        if (js_save_late_function(ctx, fd, b, false))
+            goto done;
+        js_free_late_body(ctx->rt, l);
+    }
     b->var_ref_count = fd->var_ref_count;
     for (i = 0; i < b->arg_count; i++) {
         b->vardefs[i] = fd->args[i];
@@ -95852,11 +95979,18 @@ static __exception int js_late_resolve(JSContext *ctx, JSFunctionBytecode *b)
     }
     for (i = 0; i < b->var_count; i++)
         b->vardefs[b->arg_count + i] = fd->vars[i];
+    if (fast)
+        js_late_install_fast(ctx, fd, b, &r);
     ret = 0;
  done:
     if (fd->byte_code.buf)
-        free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->byte_code.size, false);
+        free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->byte_code.size, fd->use_short_opcodes);
     dbuf_free(&fd->byte_code);
+    dbuf_free(&fd->pc2line);
+    js_free(ctx, fd->regvm_code);
+    js_free(ctx, fd->regvm_nip_pop);
+    js_free(ctx, fd->jump_slots);
+    js_free(ctx, fd->source_loc_slots);
     free_objlit_sites(ctx, fd);
     js_free(ctx, fd->scopes);
     js_free(ctx, fd->label_slots);
@@ -95892,6 +96026,8 @@ static __exception int js_lower_late_function(JSContext *ctx, JSFunctionBytecode
     }
     if (b->late_names && js_late_resolve(ctx, b))
         return -1;
+    if (!b->is_lazy)
+        return 0;
     /* a caller can have one that it went on without; it stays what it is unless this call fails */
     pending = JS_GetException(ctx);
     ret = js_late_prepare(ctx, b, how, -1, 0, &r);
@@ -96021,6 +96157,8 @@ static __exception int js_late_call(JSContext *ctx, JSFunctionBytecode *b)
 
     if (b->late_names && js_late_resolve(ctx, b))
         return -1;
+    if (!b->is_lazy)
+        return 0;
     if (!js_has_baseline(b))
         return js_lower_late_function(ctx, b, b->late->baseline_first ? JS_LATE_BASELINE : JS_LATE_OPTIMIZE);
     base = b->late_block;
@@ -96834,8 +96972,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
 
 #if QJS_REGVM
     if (b->regvm_owns_atoms && b->regvm_code)
-        regvm_map_atoms(b->regvm_code, b->regvm_len, 1 /* register operands are two bytes */,
-                        regvm_free_atom, rt);
+        regvm_free_program_atoms(rt, b->regvm_code, b->regvm_len);
 #endif
 
 #if QJS_REGVM
@@ -97158,6 +97295,7 @@ static __exception int js_try_skim(JSParseState *s, JSFunctionDef *fd, const uin
         .offset = pos.ptr - ptr, .line = pos.line_num, .col = pos.col_num, .last_line = pos.last_line_num, .last_col = pos.last_col_num,
         .eol = pos.ptr - pos.eol, .mark = pos.ptr - pos.mark, .line_start = pos.ptr - pos.line_start, .func_type = fd->func_type,
         .has_own_name = fd->is_func_expr && fd->func_name != JS_ATOM_NULL, .is_module = s->is_module, .scan_all = s->scan_all,
+        .compile_only = s->compile_only, .regvm_fast = fd->regvm_fast,
     };
     if (js_skim_keep_inner(s, fd->skim, ptr))
         return -1;
@@ -98171,6 +98309,7 @@ static JSFunctionDef *js_late_function_def(JSContext *ctx, JSParseState *s, JSFu
     fd->outer_resolved = true;
     fd->func_name = JS_DupAtom(ctx, b->func_name);
     fd->lower_late = true;
+    fd->regvm_fast = at->regvm_fast;
     fd->is_strict_mode = b->is_strict_mode;
     fd->has_prototype = b->has_prototype;
     fd->has_simple_parameter_list = true;
@@ -98206,6 +98345,7 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
     JSSourceText *text = b->source_text;
     JSFunctionDef *fd;
     JSTDZState tdz;
+    JSLateLowered r;
     JSSkim *skim;
     JSParsePos pos;
     JSValue pending;
@@ -98220,7 +98360,10 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
     __typeof__(ctx->debug_trace) debug_trace = ctx->debug_trace;
 #endif
 
+    bool whole; /* the functions in it are parsed and lowered too */
+
     memcpy(&at, l->data, sizeof(at));
+    whole = at.regvm_fast && ctx->rt->writes_object;
     filename = JS_AtomToCString(ctx, b->filename);
     if (!filename)
         return -1;
@@ -98229,7 +98372,7 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
 #endif
     pending = JS_GetException(ctx);
     js_fnbc_gc_force_trace(ctx->rt, b);
-    skim = js_skim_new(ctx);
+    skim = whole ? NULL : js_skim_new(ctx);
     if (text)
         text->ref_count++; /* js_unshare_source_texts can take it from the function */
  again:
@@ -98238,11 +98381,13 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
     s->scan_all = at.scan_all;
     s->is_module = at.is_module;
     s->allow_html_comments = !at.is_module;
+    s->compile_only = at.compile_only;
     s->skim = skim;
     if (skim)
         js_skim_use_inner(skim, at.inner, (const uint8_t *)b->source);
-    s->tdz = &tdz;
+    s->tdz = whole ? NULL : &tdz;
     tdz.pack = true;
+    tdz.names_only = at.regvm_fast;
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_PASS1
     tdz.pack &= !check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_PASS1);
 #endif
@@ -98258,7 +98403,8 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
     fd = js_late_function_def(ctx, s, b, &at);
     if (!fd)
         goto done;
-    err = !skim || js_memory_failed(ctx) || js_parse_seek_token(s, &pos) || js_parse_function_body(s, fd, NULL, &at);
+    fd->lower_late = !whole;
+    err = (!skim && !whole) || js_memory_failed(ctx) || js_parse_seek_token(s, &pos) || js_parse_function_body(s, fd, NULL, &at);
     ctx->rt->in_build_stack_trace = in_build_stack_trace;
     js_free(ctx, s->paren_memo);
     free_token(s, &s->token);
@@ -98266,7 +98412,7 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
         js_throw_code_failed(ctx);
         err = -1;
     }
-    if (err || js_tdz_prove(ctx, fd, &tdz)) {
+    if (err || js_tdz_prove(ctx, fd, s->tdz)) {
         js_tdz_free(&tdz);
         if (err && s->scan_guessed && !js_memory_failed(ctx)) {
             at.scan_all = true;
@@ -98301,9 +98447,10 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
     JS_LATE_ASSERT(fd->closure_var == b->closure_var && fd->closure_var_count == b->closure_var_count && !fd->has_eval_call);
     vardefs = fd->cpool_count * sizeof(b->cpool[0]);
     block = js_malloc(ctx, vardefs + (fd->arg_count + fd->var_count) * sizeof(b->vardefs[0]) + 1);
-    if (!block || js_save_late_function(ctx, fd, b, false))
+    if (!block || (at.regvm_fast ? js_late_lower_fast(ctx, fd, b, &r) : js_save_late_function(ctx, fd, b, false)))
         goto done;
-    js_free_late_body(ctx->rt, l);
+    if (!at.regvm_fast)
+        js_free_late_body(ctx->rt, l);
     for (i = 0; i < b->arg_count; i++) {
         JS_FreeAtom(ctx, b->vardefs[i].var_name);
         b->args_captured |= fd->args[i].is_captured;
@@ -98321,6 +98468,8 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
     b->var_ref_count = fd->var_ref_count;
     b->body_block = block;
     block = NULL;
+    if (at.regvm_fast)
+        js_late_install_fast(ctx, fd, b, &r);
     fd->cpool_count = fd->arg_count = fd->var_count = 0;
     ret = 0;
  done:
@@ -98436,16 +98585,20 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fd->is_strict_mode = is_strict_mode;
 #if QJS_REGVM
     fd->regvm_fast = js_compile_fast(ctx->rt, flags);
-    fd->lower_late = !(flags & JS_EVAL_FLAG_COMPILE_ONLY);
+    /* The optimized program of a file is made at once. In the fast mode JS_WriteObject or the first call can make it. */
+    fd->lower_late = !(flags & JS_EVAL_FLAG_COMPILE_ONLY) || (fd->regvm_fast && !(flags & JS_EVAL_FLAG_FOR_WRITE));
+    s->compile_only = (flags & JS_EVAL_FLAG_COMPILE_ONLY) != 0;
 #endif
     fd->func_name = JS_DupAtom(ctx, JS_ATOM__eval_);
     if (b) {
         if (add_closure_variables(ctx, fd, b, scope_idx))
             goto fail;
     }
-    if (lift_phase == 0 && !(flags & JS_EVAL_FLAG_COMPILE_ONLY) && js_tdz_wanted(fd))
-        s->tdz = &tdz;
 #if QJS_REGVM
+    /* the walk finds the names that wait; the proof is for optimized programs */
+    if (lift_phase == 0 && fd->lower_late && (fd->regvm_fast || js_tdz_wanted(fd)))
+        s->tdz = &tdz;
+    tdz.names_only = fd->regvm_fast;
     if (s->tdz && !skim && fd->lower_late && eval_type != JS_EVAL_TYPE_DIRECT && js_skim_wanted())
         skim = js_skim_new(ctx); /* without memory for it everything is parsed */
     s->skim = skim;
@@ -98453,6 +98606,9 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_PASS1
     tdz.pack &= !check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_PASS1);
 #endif
+#else
+    if (lift_phase == 0 && !(flags & JS_EVAL_FLAG_COMPILE_ONLY) && js_tdz_wanted(fd))
+        s->tdz = &tdz;
 #endif
     fd->module = m;
     if (m != NULL || (flags & JS_EVAL_FLAG_ASYNC)) {
@@ -100514,8 +100670,16 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
             goto fail;
     }
 #endif
-    if (JS_WriteObjectRec(s, obj))
-        goto fail;
+    {
+        const bool outer = ctx->rt->writes_object;
+        int ret;
+
+        ctx->rt->writes_object = true;
+        ret = JS_WriteObjectRec(s, obj);
+        ctx->rt->writes_object = outer;
+        if (ret)
+            goto fail;
+    }
 #if QJS_REGVM
     /* an object without any function has nothing to pack */
     if (s->pack && s->pack_done) {
@@ -103486,7 +103650,7 @@ static void js_unread_function_body(JSRuntime *rt, JSFunctionBytecode *b, const 
     b->byte_code_len = head->byte_code_len;
 #if QJS_REGVM
     if (b->regvm_owns_atoms)
-        regvm_map_atoms(b->regvm_code, b->regvm_len, 1, regvm_free_atom, rt);
+        regvm_free_program_atoms(rt, b->regvm_code, b->regvm_len);
     b->regvm_owns_atoms = 0;
     b->regvm_var_count = head->regvm_var_count;
     b->regvm_pic_count = head->regvm_pic_count;
