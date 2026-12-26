@@ -558,13 +558,16 @@ add_executable(unicode_gen EXCLUDE_FROM_ALL
 )
 target_compile_definitions(unicode_gen PRIVATE ${qjs_defines})
 
-add_executable(function_source
-    gen/function_source.c
-)
-add_qjs_libc_if_needed(function_source)
-target_include_directories(function_source PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_definitions(function_source PRIVATE ${qjs_defines})
-target_link_libraries(function_source PRIVATE qjs)
+# its bytecode, like that of the examples, is the stack VM's
+if(NOT QJS_EMBED AND NOT "${CMAKE_C_FLAGS}" MATCHES "QJS_REGVM=1")
+    add_executable(function_source
+        gen/function_source.c
+    )
+    add_qjs_libc_if_needed(function_source)
+    target_include_directories(function_source PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(function_source PRIVATE ${qjs_defines})
+    target_link_libraries(function_source PRIVATE qjs)
+endif()
 
 # Examples
 #
