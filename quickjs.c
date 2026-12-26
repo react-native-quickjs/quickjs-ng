@@ -9583,6 +9583,8 @@ static JSValue JS_AtomIsNumericIndex1(JSContext *ctx, JSAtom atom)
         return JS_UNDEFINED;
     p = p1;
     len = p->len;
+    if (len == 3 && !p->is_wide_char && !memcmp(str8(p), "NaN", 3))
+        return js_float64(NAN);
     if (p->is_wide_char) {
         const uint16_t *r = str16(p), *r_end = str16(p) + len;
         if (r >= r_end)
@@ -9597,7 +9599,6 @@ static JSValue JS_AtomIsNumericIndex1(JSContext *ctx, JSAtom atom)
             if (c == '0' && len == 2)
                 goto minus_zero;
         }
-        /* XXX: should test NaN, but the tests do not check it */
         if (!is_num(c)) {
             /* XXX: String should be normalized, therefore 8-bit only */
             const uint16_t nfinity16[7] = { 'n', 'f', 'i', 'n', 'i', 't', 'y' };
