@@ -968,8 +968,9 @@ struct JSRuntime {
        Each slot holds a counted reference, which forces mutations onto the
        clone path, so the shape the memo describes cannot change and its address
        cannot be reused. Direct-mapped by shape address. */
-#define JS_PIN_MEMO_BITS 3
+#define JS_PIN_MEMO_BITS 6
 #define JS_PIN_MEMO_SIZE (1 << JS_PIN_MEMO_BITS)
+#define JS_PIN_MEMO_SLOT(sh) ((uint32_t)((uintptr_t)(sh) >> 4) * 0x9e3779b1u >> (32 - JS_PIN_MEMO_BITS))
     JSShape *pin_memo_shape[JS_PIN_MEMO_SIZE];
     uint8_t pin_memo_ok[JS_PIN_MEMO_SIZE];
 
@@ -30888,7 +30889,7 @@ static bool js_for_in_try_pin(JSContext *ctx, JSForInIterator *it, JSObject *p)
     /* Per-shape admission, memoized. Low address bits carry no entropy and are
        shifted off. Both verdicts are recorded so a rejected shape is not
        re-scanned. */
-    slot = (int)(((uintptr_t)sh >> 5) & (JS_PIN_MEMO_SIZE - 1));
+    slot = (int)JS_PIN_MEMO_SLOT(sh);
     if (sh == rt->pin_memo_shape[slot]) {
         ok = rt->pin_memo_ok[slot] != 0;
     } else {

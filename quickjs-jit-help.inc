@@ -3617,7 +3617,7 @@ static bool jit_for_in_again(JSContext *ctx, JSValue o, JSValue s)
         it->array_length = p->u.array.count;
         return true;
     }
-    slot = (int)(((uintptr_t)sh >> 5) & (JS_PIN_MEMO_SIZE - 1));
+    slot = (int)JS_PIN_MEMO_SLOT(sh);
     if (p->class_id != JS_CLASS_OBJECT || p->fast_array || p->is_exotic || !sh->is_hashed || rt->pin_memo_shape[slot] != sh || !rt->pin_memo_ok[slot])
         return false;
     for (t = sh->proto; t != NULL; t = t->shape->proto)
