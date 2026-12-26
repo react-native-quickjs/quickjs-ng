@@ -1537,6 +1537,8 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
         c->obj = t->bc;
         c->nargs = t->bc->arg_count;
         c->fn = take_fn(ctx, job, t->bc, ctor ? 2 : 0);
+        if (c->fn >= 0 && t->extra != NULL)
+            take_fn(ctx, job, t->extra, 0);
         c->direct = (uint8_t)jit_direct(J, t->bc, ctx);
         c->tpl = take_tpl(ctx, job, t->bc);
         if (t->bc->jit_self != NULL && jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(t->bc->jit_self)))

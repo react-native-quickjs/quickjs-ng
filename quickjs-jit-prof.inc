@@ -1032,6 +1032,10 @@ static int prof_call(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee, J
             own = jit_is_has_own(this_obj);
         } else if (argc > 0)
             extra = jit_bc_of(argv[0]);
+    } else if (bc != NULL) {
+        /* a function it is given may be built into it where it calls that */
+        for (k = 0; k < argc && k < 4 && extra == NULL; k++)
+            extra = jit_bc_of(argv[k]);
     }
     for (k = 0; k < c->n; k++) {
         JSJitTarget *t = &c->t[k];
