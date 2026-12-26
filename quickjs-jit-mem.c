@@ -15,6 +15,13 @@
 #include <pthread.h>
 #include <libkern/OSCacheControl.h>
 #endif
+/* macOS on arm64 gives memory that a thread switches between writing and running. The systems of phones have none of it: there the plain way is
+   tried, which a device refuses, so only code that is part of the program runs. */
+#if defined(__APPLE__) && defined(__aarch64__) && !TARGET_OS_IPHONE
+#define MEM_SWITCHED 1
+#else
+#define MEM_SWITCHED 0
+#endif
 #include "quickjs-jit-ir.h"
 
 #define MEM_RESERVE   ((size_t)64 << 20)
@@ -48,7 +55,7 @@ static void *mem_map(void *hint, size_t size)
 {
     int prot = PROT_NONE, flags = MAP_PRIVATE | MAP_ANONYMOUS;
     void *p;
-#if defined(__APPLE__) && defined(__aarch64__)
+#if MEM_SWITCHED
     prot = PROT_READ | PROT_WRITE | PROT_EXEC;
     flags |= MAP_JIT;
 #elif defined(MAP_NORESERVE)
@@ -105,7 +112,7 @@ JSJitMem *js_jit_mem_new(size_t limit, const void *near_addr)
     m->limit = limit;
     /* the table of jumps comes first; probing it also tells whether the system lets this process make memory executable */
     m->top = (MEM_VENEERS * VENEER_SIZE + MEM_REGION - 1) & ~(MEM_REGION - 1);
-#if !(defined(__APPLE__) && defined(__aarch64__))
+#if !MEM_SWITCHED
     if (mprotect(m->base, m->top, PROT_READ | PROT_WRITE) != 0 || mprotect(m->base, m->top, PROT_READ | PROT_EXEC) != 0) {
         munmap(m->base, m->reserve);
         free(m);
@@ -279,7 +286,7 @@ int js_jit_mem_begin(JSJitMem *m, void *p, size_t size)
     uint8_t *s = (uint8_t *)((uintptr_t)p & ~(uintptr_t)(m->page - 1));
     uint8_t *e = (uint8_t *)(((uintptr_t)p + size + m->page - 1) & ~(uintptr_t)(m->page - 1));
 
-#if defined(__APPLE__) && defined(__aarch64__)
+#if MEM_SWITCHED
     if (m->depth++ == 0)
         pthread_jit_write_protect_np(0);
     if (m->wr_start == NULL || s < m->wr_start) {
@@ -316,7 +323,7 @@ void js_jit_mem_end(JSJitMem *m)
 {
     if (--m->depth != 0)
         return;
-#if defined(__APPLE__) && defined(__aarch64__)
+#if MEM_SWITCHED
     pthread_jit_write_protect_np(1);
     sys_icache_invalidate(m->wr_start, m->wr_len);
     sys_icache_invalidate(m->base, MEM_REGION);
