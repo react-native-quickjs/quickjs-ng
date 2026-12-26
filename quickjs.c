@@ -31918,7 +31918,8 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
                     expand_fast_array(ctx, dst, dst->u.array.u1.size == 0 ? max_uint32(new_count, 8) : new_count))
                     return -1;
                 if (JS_ARR_GENERIC(src)) {
-                    js_dup_values(JS_ARR_VALS(dst) + pos, JS_ARR_VALS(src), src_count);
+                    if (src_count != 0) /* neither may have storage otherwise */
+                        js_dup_values(JS_ARR_VALS(dst) + pos, JS_ARR_VALS(src), src_count);
                 } else {
                     for (k = 0; k < src_count; k++)
                         JS_ARR_VALS(dst)[pos + k] = js_arr_elem_dup(src, k);
