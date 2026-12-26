@@ -5372,7 +5372,7 @@ static int filled_soon(JB *jb, Inst *in, const JIns *s)
         if (a->pc <= s->pc || a->pc > s->pc + 100 || a->s.n == 0)
             continue;
         n = &fn->scan->ins[fn->scan->idx[a->pc]];
-        if ((n->op == ROP_define_field && a->s.w[0].shape == jb->g->in->object_shape && n->v[0] == s->v[0]) ||
+        if (((n->op == ROP_define_field || n->op == ROP_define_element) && a->s.w[0].shape == jb->g->in->object_shape && n->v[0] == s->v[0]) ||
             (a->map != NULL && a->s.w[0].shape == jb->g->in->object_shape && (n->op != ROP_copy_props || n->v[0] == s->v[0])))
             return 1;
     }

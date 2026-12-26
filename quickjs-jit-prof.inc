@@ -549,10 +549,10 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
             JSProperty *q;
             JSShapeProperty *prs = find_own_property(&q, p, atom);
 
-            /* what is there already is written over */
-            if (prs == NULL || prs->flags != JS_PROP_C_W_E)
+            /* what is there already is written over; else where the shape led last time */
+            if (prs != NULL ? prs->flags != JS_PROP_C_W_E : (to = find_hashed_shape_prop(rt, sh, atom, JS_PROP_C_W_E)) == NULL)
                 return 0;
-            off = (uint32_t)(q - p->prop);
+            off = prs != NULL ? (uint32_t)(q - p->prop) : (uint32_t)sh->prop_count;
         }
     } else {
         JSProperty *q;
