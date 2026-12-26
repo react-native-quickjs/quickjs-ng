@@ -3564,6 +3564,63 @@ static void compare_names(JGraph *g)
     }
 }
 
+/* Code that is left right behind a branch: the state it takes along has the condition as what it was found to be, so that nothing but the branch
+   wants it and it need not be made a value. */
+static void decided(JGraph *g)
+{
+    uint8_t *used = NULL;
+    uint32_t i, c, k, c1;
+
+    for (i = 0; i < g->order.n; i++) {
+        uint32_t b = g->order.v[i], d, t;
+        int yes;
+
+        if (g->b.v[b].npreds != 1 || !g->b.v[b].cold)
+            continue;
+        d = g->pool.v[g->b.v[b].preds];
+        t = g->b.v[d].last;
+        if (t == JN_NONE || jj_at(g, t)->op != J_BRANCH || g->b.v[d].succ[0] == g->b.v[d].succ[1])
+            continue;
+        for (c = g->b.v[b].first; c != JN_NONE && jj_at(g, c)->op != J_EXIT; c = jj_at(g, c)->next)
+            ;
+        if (c == JN_NONE || jj_at(g, c)->snap == JN_NONE)
+            continue;
+        if (used == NULL) {
+            uint32_t q, x;
+
+            used = jj_alloc(g->a, g->snaps.n + 1);
+            if (used == NULL)
+                return;
+            for (q = 0; q < g->order.n; q++)
+                for (x = g->b.v[g->order.v[q]].first; x != JN_NONE; x = jj_at(g, x)->next)
+                    if (jj_at(g, x)->snap != JN_NONE)
+                        used[jj_at(g, x)->snap] += used[jj_at(g, x)->snap] < 2;
+            for (q = 0; q < g->snaps.n; q++)
+                if (g->snaps.v[q].parent != JN_NONE)
+                    used[g->snaps.v[q].parent] = 2;
+        }
+        if (used[jj_at(g, c)->snap] != 1)
+            continue;
+        yes = g->b.v[d].succ[0] == b;
+        for (c1 = jj_at(g, t)->in[0]; ; c1 = jj_at(g, c1)->in[0], yes = !yes) {
+            const JSnap *s = &g->snaps.v[jj_at(g, c)->snap];
+            uint32_t known = JN_NONE;
+
+            if (jj_at(g, c1)->rep != R_BOOL || jj_is_const(jj_at(g, c1)))
+                break;
+            for (k = 0; k < s->n; k++)
+                if (g->ents.v[s->first + k].node == c1) {
+                    if (known == JN_NONE && (known = new_node(g, b, J_CONST_BOOL, R_BOOL, JN_NONE, JN_NONE, (uint32_t)yes, JN_NONE, JX_TYPE, 0)) == JN_NONE)
+                        return;
+                    jj_at(g, known)->type = JT_BOOL;
+                    g->ents.v[s->first + k].node = known;
+                }
+            if (jj_at(g, c1)->op != J_BNOT)
+                break;
+        }
+    }
+}
+
 void jj_passes(JGraph *g)
 {
     uint32_t k, checks = 0;
@@ -3571,6 +3628,8 @@ void jj_passes(JGraph *g)
 
     if ((g->feats & GF_SEQ) && !g->cabi && !g->in->link)
         compare_names(g);
+    if (!g->cabi)
+        decided(g);
     mark_all(g);
     if (g->a->oom)
         return;
