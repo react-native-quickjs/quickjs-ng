@@ -909,7 +909,8 @@ struct JSRuntime {
     struct JWStore *wasm;           /* NULL until a context has WebAssembly */
 #endif
 #if QJS_JIT
-    struct JSJit *jit;              /* NULL until JS_SetJITMode turns it on */
+    struct JSJit *jit;              /* NULL when there is none */
+    int jit_none;                   /* and why, JS_JIT_NO_... */
     JSObject *re_same;              /* the RegExp.prototype last found to be as the engine made it; watched, and forgotten when it changes */
     JSObject *arr_same[3];          /* Array.prototype, Array and Object.prototype, while `slice` and `concat` of a plain array make plain arrays */
     struct JSJitAct *jit_act;       /* the innermost entry from C into optimized code */
