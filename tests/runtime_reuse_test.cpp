@@ -1,10 +1,10 @@
 // Runtimes made one after another in one process. The first JS_FreeRuntime used to leave a process-wide flag set that
 // turned off the native-stack scan for every later runtime, so a young object held only by a stack-VM frame or a C
-// local was not a root of the young collection (engine/patches/0618). QJS_Y_CHECK makes the young collection report
+// local was not a root of the young collection (the nursery). QJS_Y_CHECK makes the young collection report
 // such an object ("unrecorded root"); this test runs the same script in three runtimes with it on and fails on a
 // report or a wrong result. Then two threads each make and free three runtimes, so teardowns overlap: the flag that
 // keeps a runtime's final collection off its (stale) stack was one process-wide pointer, and a second thread's
-// teardown overwrote the first's (engine/patches/0622). Its own executable: QJS_Y_CHECK is read once per process.
+// teardown overwrote the first's (the nursery). Its own executable: QJS_Y_CHECK is read once per process.
 // No gtest, like json_oom_test.cpp.
 #include <cstdio>
 #include <cstdlib>

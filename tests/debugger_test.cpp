@@ -33,7 +33,7 @@
  * hold in every configuration: `debugger;` being semantically inert.
  */
 
-#include <gtest/gtest.h>
+#include "small-test.h"
 
 extern "C" {
 #include <quickjs.h>
