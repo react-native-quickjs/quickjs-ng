@@ -80,6 +80,30 @@ class CDPTest : public ::testing::Test {
     qjs_cdp_poll(agent_);
   }
 
+  /// The reply to a request, given without its braces and id.
+  std::string ask(const std::string &request) {
+    const std::string id = std::to_string(++asked_);
+    send(R"J({"id":)J" + id + "," + request + "}");
+    return find(R"J({"id":)J" + id + ",");
+  }
+
+  /// The first objectId in a message, or "".
+  static std::string objectId(const std::string &message) {
+    const size_t at = message.find(R"J("objectId":")J");
+    if (at == std::string::npos) return "";
+    return message.substr(at + 12, message.find('"', at + 12) - at - 12);
+  }
+
+  std::string hold(const char *expression) {
+    return objectId(ask(
+        std::string(R"J("method":"Runtime.evaluate","params":{"expression":")J") +
+        expression + R"J(","objectGroup":"held"})J"));
+  }
+
+  std::string call(const std::string &params) {
+    return ask(R"J("method":"Runtime.callFunctionOn","params":{)J" + params + "}");
+  }
+
   /// The first message containing `needle`, or "" if none did.
   std::string find(const std::string &needle) {
     std::lock_guard<std::mutex> guard(lock_);
@@ -101,6 +125,7 @@ class CDPTest : public ::testing::Test {
   QJSCDPAgent *agent_ = nullptr;
   std::mutex lock_;
   std::vector<std::string> sent_;
+  int asked_ = 1000;
 };
 
 // A frontend talks to several agents at once, so refusing a method this one
@@ -118,6 +143,7 @@ TEST_F(CDPTest, AMethodThisAgentDoesNotImplementIsLeftAlone) {
 TEST_F(CDPTest, EveryAdvertisedMethodIsImplemented) {
   static const char *kAdvertised[] = {
       "Runtime.evaluate",
+      "Runtime.callFunctionOn",
       "Runtime.getProperties",
       "Runtime.releaseObject",
       "Runtime.releaseObjectGroup",
@@ -429,11 +455,12 @@ TEST_F(CDPWaitTest, SkippingAllPausesSkipsThem) {
 // What the agent cannot do is refused, so that a frontend does not show it as done.
 TEST_F(CDPWaitTest, WhatIsNotSupportedIsRefused) {
   const char *const refused[] = {
-      R"J("method":"Debugger.setPauseOnExceptions","params":{"state":"all"})J",
+      R"J("method":"Debugger.setPauseOnExceptions","params":{"state":"some"})J",
       R"J("method":"Debugger.setAsyncCallStackDepth","params":{"maxDepth":32})J",
       R"J("method":"Debugger.setBlackboxPatterns","params":{"patterns":["x"]})J"};
   const char *const accepted[] = {
       R"J("method":"Debugger.setPauseOnExceptions","params":{"state":"none"})J",
+      R"J("method":"Debugger.setPauseOnExceptions","params":{"state":"caught"})J",
       R"J("method":"Debugger.setAsyncCallStackDepth","params":{"maxDepth":0})J",
       R"J("method":"Debugger.setBlackboxPatterns","params":{"patterns":[]})J"};
   for (const char *m : refused) {
@@ -489,6 +516,299 @@ TEST_F(CDPTest, AnObjectWithManyObjectsInIt) {
       R"J({"id":2,"method":"Runtime.getProperties","params":{"ownProperties":true,"objectId":")J" +
       id + R"J("}})J");
   EXPECT_NE(find(R"J("id":2)J").find(R"J("name":"k499")J"), std::string::npos);
+}
+
+bool has(const std::string &message, const char *part) {
+  return message.find(part) != std::string::npos;
+}
+
+// --- the messages themselves ------------------------------------------------
+
+TEST_F(CDPTest, StringsKeepWhatIsInThem) {
+  std::string r = ask(
+      R"J("method":"Runtime.evaluate","params":{"expression":"'a\\u0000b' + '\\\\ \\\"' + '\\n\\u0001' + '\ud83d\ude00\u00e9'"})J");
+  EXPECT_TRUE(has(r, R"J("value":"a\u0000b\\ \"\u000a\u0001😀é")J")) << r;
+  // half a pair is text too
+  r = ask(
+      R"J("method":"Runtime.evaluate","params":{"expression":"'\\ud83d'"})J");
+  EXPECT_TRUE(has(r, R"J("value":"\ud83d")J")) << r;
+  r = ask(
+      R"J("method":"Runtime.evaluate","params":{"expression":"'\udc00'.charCodeAt(0)"})J");
+  EXPECT_TRUE(has(r, R"J("value":56320)J")) << r;
+}
+
+TEST_F(CDPTest, NumbersKeepTheirValue) {
+  EXPECT_TRUE(has(
+      ask(R"J("method":"Runtime.evaluate","params":{"expression":"[1e300, 0.1, 5e-324][0]"})J"),
+      R"J("value":1e+300)J"));
+  EXPECT_TRUE(has(
+      ask(R"J("method":"Runtime.evaluate","params":{"expression":"-0"})J"),
+      R"J("unserializableValue":"-0")J"));
+}
+
+TEST_F(CDPTest, WhatIsNotJsonIsIgnored) {
+  const std::string deep(100000, '[');
+  const char *const bad[] = {
+      "", "{", "[1,]", "{\"id\":1,}", "{\"id\" 1}", "\"\\u12\"", "\"\\", "nul",
+      "{\"id\":1,\"method\":\"Runtime.evaluate\"} x", deep.c_str()};
+  for (const char *m : bad) send(m);
+  EXPECT_TRUE(sent_.empty());
+}
+
+// --- calling functions ------------------------------------------------------
+
+TEST_F(CDPTest, CallFunctionOnUsesTheObjectAndTheArguments) {
+  const std::string o = hold("({ v: 40 })"), p = hold("({ w: 2 })");
+  std::string r = call(
+      R"J("functionDeclaration":"function (a, b) { return this.v + a.w + b } // sum","objectId":")J" +
+      o + R"J(","arguments":[{"objectId":")J" + p +
+      R"J("},{"value":100}])J");
+  EXPECT_TRUE(has(r, R"J("value":142)J")) << r;
+
+  r = call(
+      R"J("functionDeclaration":"(...a) => a.map((x) => typeof x + ':' + (Object.is(x, -0) ? '-0' : typeof x == 'object' ? JSON.stringify(x) : String(x))).join()","executionContextId":1,"arguments":[{"unserializableValue":"-0"},{"unserializableValue":"NaN"},{"unserializableValue":"-123n"},{},{"value":{"a":[1,"é"]}},{"value":null}])J");
+  EXPECT_TRUE(has(
+      r,
+      R"J(number:-0,number:NaN,bigint:-123,undefined:undefined,object:{\"a\":[1,\"é\"]},object:null)J"))
+      << r;
+}
+
+TEST_F(CDPTest, CallFunctionOnByValueAndInTheGroupOfItsObject) {
+  const std::string o = hold("({ v: [1, { x: 'y' }] })");
+  const std::string decl =
+      R"J("functionDeclaration":"function () { return this.v }","objectId":")J" +
+      o + "\"";
+  std::string r = call(decl + R"J(,"returnByValue":true)J");
+  EXPECT_TRUE(has(r, R"J("value":[1,{"x":"y"}])J")) << r;
+  EXPECT_FALSE(has(r, "objectId"));
+
+  const std::string result = objectId(call(decl));
+  ASSERT_FALSE(result.empty());
+  ask(R"J("method":"Runtime.releaseObjectGroup","params":{"objectGroup":"held"})J");
+  r = ask(
+      R"J("method":"Runtime.getProperties","params":{"objectId":")J" + result +
+      "\"}");
+  EXPECT_TRUE(has(r, R"J("error")J")) << r;
+}
+
+TEST_F(CDPTest, CallFunctionOnReportsWhatGoesWrong) {
+  const std::string o = hold("({})");
+  const std::string on = R"J(,"objectId":")J" + o + "\"";
+  EXPECT_TRUE(has(call(R"J("executionContextId":1)J"), R"J("error")J"));
+  EXPECT_TRUE(has(
+      call(R"J("functionDeclaration":"function () {}")J"), R"J("error")J"));
+  EXPECT_TRUE(has(
+      call(R"J("functionDeclaration":"function () {}","executionContextId":7)J"),
+      "-32600"));
+  EXPECT_TRUE(has(
+      call(R"J("functionDeclaration":"function () {}","objectId":"12345")J"),
+      R"J("error")J"));
+  EXPECT_TRUE(has(
+      call(R"J("functionDeclaration":"1 + 1")J" + on),
+      "does not evaluate to a function"));
+  EXPECT_TRUE(has(
+      call(
+          R"J("functionDeclaration":"function () {}","arguments":[{"unserializableValue":"alert()n"}])J" +
+          on),
+      R"J("error")J"));
+  std::string r = call(
+      R"J("functionDeclaration":"function () { throw new TypeError('no') }")J" +
+      on);
+  EXPECT_TRUE(has(r, R"J("exceptionDetails")J") && has(r, "TypeError: no")) << r;
+  r = call(R"J("functionDeclaration":"function ( {")J" + on);
+  EXPECT_TRUE(has(r, "SyntaxError")) << r;
+  // a cycle has no JSON
+  r = call(
+      R"J("functionDeclaration":"function () { this.me = this; return this }","returnByValue":true)J" +
+      on);
+  EXPECT_TRUE(has(r, R"J("error")J")) << r;
+  // and none of it is left behind for the program
+  EXPECT_EQ(run("5", "after.js"), 5);
+}
+
+TEST_F(CDPTest, CallFunctionOnWithAPromise) {
+  const std::string end =
+      R"J(,"executionContextId":1,"awaitPromise":true)J";
+  EXPECT_TRUE(has(
+      call(R"J("functionDeclaration":"() => Promise.resolve(3)")J" + end),
+      R"J("value":3)J"));
+  EXPECT_TRUE(has(
+      call(R"J("functionDeclaration":"() => Promise.reject(4)")J" + end),
+      R"J("exceptionDetails")J"));
+  EXPECT_TRUE(has(
+      call(R"J("functionDeclaration":"() => new Promise(() => {})")J" + end),
+      R"J("error")J"));
+}
+
+// --- stopping at exceptions -------------------------------------------------
+
+TEST_F(CDPWaitTest, ExceptionsStopTheProgramWhenAskedFor) {
+  const char *caught = "try { throw 1 } catch (e) { 1 }";
+  const char *uncaught =
+      "function f(secret) {\n  throw new Error('oh ' + secret)\n}\nf(5)";
+  EXPECT_EQ(run(caught, "a.js"), 1);
+  EXPECT_EQ(run(uncaught, "a.js"), -1);
+  EXPECT_EQ(pauses(), 0);
+
+  ask(R"J("method":"Debugger.setPauseOnExceptions","params":{"state":"uncaught"})J");
+  EXPECT_EQ(run(caught, "a.js"), 1);
+  EXPECT_EQ(pauses(), 0);
+  answers_ = {
+      R"J({"id":5,"method":"Debugger.evaluateOnCallFrame","params":{"callFrameId":"0","expression":"secret * 2"}})J"};
+  EXPECT_EQ(run(uncaught, "a.js"), -1);
+  EXPECT_EQ(pauses(), 1);
+  const std::string m = find("Debugger.paused");
+  EXPECT_TRUE(has(m, R"J("reason":"exception")J")) << m;
+  EXPECT_TRUE(has(m, R"J("uncaught":true)J")) << m;
+  EXPECT_TRUE(has(m, "Error: oh 5")) << m;
+  EXPECT_TRUE(has(m, R"J("functionName":"f")J")) << m;
+  EXPECT_TRUE(has(m, R"J("lineNumber":1)J")) << m;
+  EXPECT_TRUE(has(find(R"J("id":5)J"), R"J("value":10)J"));
+
+  ask(R"J("method":"Debugger.setPauseOnExceptions","params":{"state":"all"})J");
+  sent_.clear();
+  EXPECT_EQ(run(caught, "a.js"), 1);
+  EXPECT_EQ(pauses(), 1);
+  EXPECT_TRUE(has(find("Debugger.paused"), R"J("uncaught":false)J"));
+  ask(R"J("method":"Debugger.setSkipAllPauses","params":{"skip":true})J");
+  EXPECT_EQ(run(caught, "a.js"), 1);
+  EXPECT_EQ(pauses(), 1);
+  ask(R"J("method":"Debugger.setSkipAllPauses","params":{"skip":false})J");
+  ask(R"J("method":"Debugger.setPauseOnExceptions","params":{"state":"none"})J");
+  EXPECT_EQ(run(caught, "a.js"), 1);
+  EXPECT_EQ(pauses(), 1);
+}
+
+TEST_F(CDPWaitTest, FreeingTheAgentInAPauseAtAnException) {
+  ask(R"J("method":"Debugger.setPauseOnExceptions","params":{"state":"all"})J");
+  freeInPause_ = true;
+  EXPECT_EQ(run("var r; try { throw 6 } catch (e) { r = e } r", "a.js"), 6);
+  EXPECT_EQ(waits_, 1);
+}
+
+TEST_F(CDPWaitTest, SilentCallsDoNotStop) {
+  ask(R"J("method":"Debugger.setPauseOnExceptions","params":{"state":"all"})J");
+  const std::string f =
+      R"J("functionDeclaration":"function () { debugger; throw 1 }","executionContextId":1)J";
+  EXPECT_TRUE(has(call(f + R"J(,"silent":true)J"), "exceptionDetails"));
+  EXPECT_EQ(pauses(), 0);
+  EXPECT_TRUE(has(call(f), "exceptionDetails"));
+  EXPECT_EQ(pauses(), 2);
+}
+
+// A frontend that reloads the program finds its settings again.
+TEST_F(CDPWaitTest, TheStateMovesToAnotherAgent) {
+  ask(R"J("method":"Debugger.setPauseOnExceptions","params":{"state":"all"})J");
+  breakpoint("i == 3");
+  char *state = qjs_cdp_export_state(agent_);
+  qjs_cdp_free(agent_);
+  agent_ = qjs_cdp_new(ctx_, 1, &CDPTest::collect, static_cast<CDPTest *>(this));
+  qjs_cdp_set_wait_hook(agent_, &CDPWaitTest::wait, this);
+  qjs_cdp_import_state(agent_, state);
+  free(state);
+  sent_.clear();
+  EXPECT_EQ(run(kLoop, "loop.js"), 45);
+  EXPECT_EQ(pauses(), 1);
+  EXPECT_EQ(run("try { throw 1 } catch (e) { 1 }", "a.js"), 1);
+  EXPECT_EQ(pauses(), 2);
+}
+
+// --- several contexts -------------------------------------------------------
+
+class CDPContextsTest : public CDPWaitTest {
+ protected:
+  void SetUp() override {
+    CDPWaitTest::SetUp();
+    other_ = JS_NewContext(rt_);
+    ASSERT_TRUE(qjs_cdp_add_context(agent_, other_, 2));
+    runIn(other_, "var where = 'other'", "o.js");
+    runIn(ctx_, "var where = 'first'", "f.js");
+  }
+  void TearDown() override {
+    if (other_ != nullptr) dropOther();
+    CDPWaitTest::TearDown();
+  }
+  void dropOther() {
+    if (agent_ != nullptr) qjs_cdp_remove_context(agent_, other_);
+    JS_FreeContext(other_);
+    other_ = nullptr;
+  }
+  void runIn(JSContext *ctx, const char *source, const char *name) {
+    JSValue v =
+        JS_Eval(ctx, source, strlen(source), name, JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(v)) JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, v);
+  }
+  JSContext *other_ = nullptr;
+};
+
+TEST_F(CDPContextsTest, ARequestGoesToTheContextItNames) {
+  const std::string e =
+      R"J("method":"Runtime.evaluate","params":{"expression":"where")J";
+  EXPECT_TRUE(has(ask(e + "}"), "first"));
+  EXPECT_TRUE(has(ask(e + R"J(,"contextId":1})J"), "first"));
+  EXPECT_TRUE(has(ask(e + R"J(,"contextId":2})J"), "other"));
+  EXPECT_TRUE(has(ask(e + R"J(,"contextId":3})J"), "-32600"));
+  EXPECT_TRUE(has(
+      call(R"J("functionDeclaration":"() => where","executionContextId":2)J"),
+      "other"));
+  // a call on an object runs where the object was given out
+  const std::string o = objectId(ask(
+      R"J("method":"Runtime.evaluate","params":{"expression":"({})","contextId":2})J"));
+  EXPECT_TRUE(has(
+      call(
+          R"J("functionDeclaration":"function () { return where }","objectId":")J" +
+          o + "\""),
+      "other"));
+}
+
+TEST_F(CDPContextsTest, EachContextStopsAndEvaluatesInItsOwnFrames) {
+  qjs_cdp_script_loaded_in(agent_, ctx_, "same.js", "first");
+  qjs_cdp_script_loaded_in(agent_, other_, "same.js", "other");
+  EXPECT_TRUE(has(find(R"J("executionContextId":2)J"), R"J("scriptId":"2")J"));
+  const char *look =
+      R"J({"id":5,"method":"Debugger.evaluateOnCallFrame","params":{"callFrameId":"0","expression":"where + 1"}})J";
+  answers_ = {look};
+  runIn(other_, "debugger", "same.js");
+  EXPECT_EQ(pauses(), 1);
+  EXPECT_TRUE(has(find(R"J("id":5)J"), "other1"));
+  EXPECT_TRUE(has(find("Debugger.paused"), R"J("scriptId":"2")J"));
+  sent_.clear();
+  answers_ = {look};
+  runIn(ctx_, "debugger", "same.js");
+  EXPECT_TRUE(has(find(R"J("id":5)J"), "first1"));
+  EXPECT_TRUE(has(find("Debugger.paused"), R"J("scriptId":"1")J"));
+
+  ask(R"J("method":"Debugger.setPauseOnExceptions","params":{"state":"all"})J");
+  sent_.clear();
+  runIn(other_, "throw 1", "same.js");
+  EXPECT_EQ(pauses(), 1);
+}
+
+TEST_F(CDPContextsTest, ARemovedContextIsForgotten) {
+  const std::string o = objectId(ask(
+      R"J("method":"Runtime.evaluate","params":{"expression":"({})","contextId":2})J"));
+  JSValue arg = JS_NewInt32(other_, 1);
+  qjs_cdp_console_message_in(agent_, other_, "log", &arg, 1);
+  EXPECT_TRUE(has(find("consoleAPICalled"), R"J("executionContextId":2)J"));
+  dropOther();
+  EXPECT_TRUE(has(
+      ask(R"J("method":"Runtime.getProperties","params":{"objectId":")J" + o +
+          "\"}"),
+      R"J("error")J"));
+  EXPECT_TRUE(has(
+      ask(R"J("method":"Runtime.evaluate","params":{"expression":"1","contextId":2})J"),
+      "-32600"));
+  EXPECT_EQ(run("debugger; 3", "a.js"), 3);
+  EXPECT_EQ(pauses(), 1);
+}
+
+TEST_F(CDPContextsTest, AContextOfAnotherRuntimeIsRefused) {
+  JSRuntime *rt = JS_NewRuntime();
+  JSContext *ctx = JS_NewContext(rt);
+  EXPECT_FALSE(qjs_cdp_add_context(agent_, ctx, 3));
+  JS_FreeContext(ctx);
+  JS_FreeRuntime(rt);
 }
 
 }  // namespace

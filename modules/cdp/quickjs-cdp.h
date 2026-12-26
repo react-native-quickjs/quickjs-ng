@@ -6,10 +6,9 @@
  *
  * The Chrome DevTools Protocol, for QuickJS.
  *
- * This is plain C over <quickjs.h> and nothing else, with no generated
- * marshalling code: protocol messages are JSON, and
- * the engine already has a JSON parser, so they are handled as JSValues on a
- * private context of the agent's own.
+ * This is plain C over <quickjs.h> and nothing else. The agent has no runtime
+ * and no context of its own: it reads and writes the JSON of the protocol by
+ * itself, and runs in the program's contexts only what the frontend asks for.
  *
  * THREADS
  *   Every protocol message is handled on the JS thread. qjs_cdp_send_message()
@@ -23,6 +22,16 @@
  *   The engine emits statement traps only into code parsed while a trace
  *   handler is installed, so qjs_cdp_new() must be called before any script is
  *   evaluated. A runtime that started without one cannot be attached to later.
+ *   The same goes for qjs_cdp_add_context() and the scripts of that context.
+ *   The JIT leaves such code to the interpreter. Exceptions are different: the
+ *   program stops at them whatever code throws.
+ *
+ * CONTEXTS
+ *   One agent speaks for all contexts of a runtime that it was given. While it
+ *   is paused in one of them, none of them runs. The embedder numbers the
+ *   contexts, tells the frontend of them (Runtime.enable and
+ *   Runtime.executionContextCreated are its own to answer and send), and
+ *   removes a context from the agent before it frees it.
  */
 
 #ifndef QUICKJS_CDP_H
@@ -50,7 +59,8 @@ typedef void QJSCDPSendFunc(
 
 /* Creates the agent and installs the engine's trace handler on `ctx`.
    `execution_context_id` is the id reported in Runtime.executionContextCreated
-   and echoed back in every remote object. NULL: there is no memory. */
+   and used for everything that names no other context. NULL: there is no
+   memory. */
 QJSCDPAgent *qjs_cdp_new(
     JSContext *ctx, int execution_context_id, QJSCDPSendFunc *send,
     void *send_opaque);
@@ -59,9 +69,20 @@ QJSCDPAgent *qjs_cdp_new(
    running: inside qjs_cdp_poll, qjs_cdp_console_message, qjs_cdp_script_loaded,
    a pause, or the send and wait functions. From then on the agent calls neither
    send nor wait and does not pause, and a paused program goes on. Its memory
-   goes away when the last of those calls has returned; until then it holds a
-   count of its context. No other thread may use the agent any more. */
+   goes away when the last of those calls has returned. The values it held for
+   the frontend go at once. No other thread may use the agent any more. */
 void qjs_cdp_free(QJSCDPAgent *agent);
+
+/* Lets the agent speak for another context of the same runtime, or gives one it
+   knows another id. False: the context is of another runtime, or there is no
+   memory. JS thread only. */
+bool qjs_cdp_add_context(QJSCDPAgent *agent, JSContext *ctx, int id);
+
+/* The agent forgets the context and every value it held of it. The agent does
+   not keep a context alive, so this comes before JS_FreeContext(). The context
+   given to qjs_cdp_new() can be removed too; the next one takes its place. JS
+   thread only. */
+void qjs_cdp_remove_context(QJSCDPAgent *agent, JSContext *ctx);
 
 /* While the program is paused and no message is queued, the agent calls `wait`
    with true, again and again, instead of sleeping by itself. The call returns
@@ -79,8 +100,9 @@ void qjs_cdp_set_wait_hook(
 bool qjs_cdp_handles(const char *method);
 
 /* Tells the agent which execution context it is speaking for. The embedder
-   assigns the id, and a Runtime.evaluate naming any other context is refused
-   rather than run in this one. */
+   assigns the id, and a Runtime.evaluate naming an unknown context is refused
+   rather than run in this one. This is the id of the first context;
+   qjs_cdp_add_context() changes that of any. */
 void qjs_cdp_set_execution_context(QJSCDPAgent *agent, int id);
 
 /* Queues one CDP message from `session`. Any thread. */
@@ -95,15 +117,23 @@ void qjs_cdp_poll(QJSCDPAgent *agent);
    for the duration of the call. JS thread only. */
 void qjs_cdp_console_message(
     QJSCDPAgent *agent, const char *type, const JSValue *args, int count);
+/* The same for a call in `ctx`. */
+void qjs_cdp_console_message_in(
+    QJSCDPAgent *agent, JSContext *ctx, const char *type, const JSValue *args,
+    int count);
 
 /* Tells the agent a script was loaded, so it can answer Debugger.scriptParsed
    and resolve breakpoints set against `url`. Call after evaluating each script.
    JS thread only. */
 void qjs_cdp_script_loaded(
     QJSCDPAgent *agent, const char *url, const char *source);
+/* The same for a script of `ctx`. */
+void qjs_cdp_script_loaded_in(
+    QJSCDPAgent *agent, JSContext *ctx, const char *url, const char *source);
 
 /* Everything a replacement agent needs to carry on where this one left off:
-   whether the debugger was enabled and which breakpoints the frontend has set.
+   whether the debugger was enabled, which breakpoints the frontend has set and
+   at which exceptions it wants to stop.
    React Native destroys and recreates the runtime on a reload, and the frontend
    is not told -- from its side the breakpoints it set are still set.
 

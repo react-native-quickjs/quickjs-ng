@@ -1,7 +1,7 @@
 # The Chrome DevTools Protocol, for QuickJS
 
 Two files. `quickjs-cdp.h` is the API, `quickjs-cdp.c` is the whole
-implementation — about 1,360 lines of C over `<quickjs.h>` and nothing else.
+implementation, in C over `<quickjs.h>` and nothing else.
 
 ## What the protocol is
 
@@ -20,17 +20,33 @@ evaluating expressions and inspecting values, `Debugger` for breakpoints,
 stepping and stack frames — and the domain is part of the method name.
 Everything below is in service of those three lines.
 
-## The idea that keeps it small
+## What keeps it small and out of the way
 
-**The engine already parses JSON.** So there is no JSON library here, and no
-generated marshalling code either. A message is parsed with `JS_ParseJSON` into
-a `JSValue`, a reply is a `JSValue` built by setting properties, and
-`JS_JSONStringify` turns it back into text.
+A message is read into a small tree of C structs (`Json`), and a reply is such a
+tree, written out as text. That is about 400 lines, and there is no generated
+marshalling code.
 
-Protocol JSON is parsed on **a second, private QuickJS runtime** that never
-runs a program. It exists so that answering a message cannot allocate in,
-collect from, or throw into the heap the debugger is supposed to be observing.
-It is built with base objects and JSON only, so it is small.
+The agent has no JavaScript runtime or context of its own. Answering a message
+does not allocate in, collect from or throw into the program's heap, except where
+the frontend asks for that: to evaluate something, to call a function, to look
+into an object.
+
+## Contexts
+
+One agent speaks for all contexts of a runtime that it was given:
+
+```c
+QJSCDPAgent *agent = qjs_cdp_new(first, 1, send_to_frontend, socket);
+qjs_cdp_add_context(agent, second, 2);
+...
+qjs_cdp_remove_context(agent, second);  /* before JS_FreeContext(second) */
+```
+
+A request names a context by `contextId` or `executionContextId`; without one it
+means the first. An unknown one is refused. An object the frontend holds is used
+in the context it was given out in, and a paused frame in the context of its
+function. The embedder announces the contexts itself (`Runtime.enable`,
+`Runtime.executionContextCreated`).
 
 ## How pausing works
 
@@ -54,6 +70,10 @@ qjs_cdp_send_message  --->  queue  ---> pause_until_resumed drains it
                                         (or qjs_cdp_poll, when not paused)
 ```
 
+An embedder that has other things to do in the meantime, or that reads its socket
+on the same thread, gives the agent a function to call in place of sleeping:
+`qjs_cdp_set_wait_hook`.
+
 `Debugger.resume` and the three step methods set a flag and signal a condition
 variable; the loop notices, returns, and the engine carries on from the
 statement it stopped at. Stepping is then a comparison against the stack depth
@@ -76,17 +96,33 @@ to.
 `Debugger.disable` therefore *disarms* the handler rather than removing it.
 Removing it would permanently un-instrument everything parsed afterwards.
 
+The JIT compiles no code that has traps, and such code is not taken from an
+image made ahead of time either. All other code is compiled as always. In a frame
+of compiled code a variable that the code no longer keeps shows as `undefined`,
+and the frame's own variables cannot be set.
+
+## Pausing on exceptions
+
+`Debugger.setPauseOnExceptions` takes `none`, `caught`, `uncaught` and `all`. The
+engine calls `on_exception` where an exception starts, before any frame is left,
+for all code, with traps or without. An exception counts as caught when a `catch`
+of the functions that are running will get it. An async function ends the search:
+what leaves it goes into its promise.
+
+Each exception is reported once; `throw e` in a `catch` is a new one.
+
 ## What is in the file
 
 | | |
 |---|---|
-| JSON helpers | `json_object`, `json_set_string`, `json_get_int`, … over the private runtime |
+| JSON | `json_parse`, `json_print`, `json_object`, `json_set_string`, `json_get_int`, … |
 | Sending | `send_result`, `send_error`, `send_event` |
+| Contexts | the contexts the agent speaks for, and their ids |
 | Remote objects | the `objectId` ↔ live `JSValue` table the frontend holds references through |
 | `to_remote_object` | a `JSValue` as the frontend wants to see it: type, class, description |
 | Scripts and breakpoints | plain arrays; a breakpoint URL matches any script URL ending with it |
 | `call_frames` | the stack, from `JS_GetFrameInfoAtLevel` and `JS_GetLocalVariablesAtLevel` |
-| Pausing | `on_statement`, `pause_until_resumed`, `resume_with` |
+| Pausing | `on_statement`, `on_exception`, `pause_until_resumed`, `resume_with` |
 | `dispatch` | one `else if` per method. No tables, no registration |
 
 The protocol counts lines and columns from zero and the engine counts from one,
@@ -96,9 +132,8 @@ up as "breakpoints are off by one", never as a crash.
 ## Editing a variable in a paused frame
 
 `Debugger.setVariableValue` writes a local in a frame that is stopped, and the
-program then uses the new value. The engine patch that added
-`JS_GetLocalVariablesAtLevel` added `JS_SetVariableAtLevel` alongside it, so the
-frontend's "edit value" reaches the live frame rather than a copy of it:
+program then uses the new value. This is
+`JS_SetVariableAtLevel`, so the frontend's "edit value" reaches the live frame rather than a copy of it:
 
 ```
 paused in add(2, 3), set y = 40, resume  ->  result is 42
@@ -126,61 +161,18 @@ match. The engine records a frame's column from the pc2line table at the call
 instruction, so closing this means changing what the engine records, not what
 this layer reports.
 
-## What it does not do yet
-
-Worth knowing, because several of these are accepted and quietly ignored rather
-than refused -- the frontend gets an empty success and nothing happens:
+## What it does not do
 
 | | |
 |---|---|
-| `Debugger.setPauseOnExceptions` | accepted, ignored. The engine has no throw hook to hang it on |
-| `Debugger.setBlackboxPatterns`, `setBlackboxedRanges` | accepted, ignored |
-| `Debugger.setSkipAllPauses` | accepted, ignored |
-| breakpoint `condition` | stored and handed back, never evaluated. A conditional breakpoint stops every time |
-| `Debugger.setBreakpoint` | not implemented. Breakpoints are set by URL only |
-| `Runtime.callFunctionOn`, `compileScript`, `globalLexicalScopeNames` | not implemented |
-
-## Roadmap
-
-Roughly in order of value for effort. The first group needs nothing from the
-engine that is not already there.
-
-**Cheap, and the engine already supports them**
-
-- **Evaluate breakpoint conditions.** The condition is already stored; this is
-  a `JS_EvalInStackFrame` at the trap and a check of the result.
-- **`Debugger.setSkipAllPauses`** -- one flag consulted in `on_statement`.
-- **`Debugger.continueToLocation`** -- a one-shot breakpoint, then resume.
-- **`Debugger.setBreakpoint`** -- the same as `setBreakpointByUrl` addressed by
-  scriptId instead of URL.
-- **`Runtime.terminateExecution`** -- `JS_SetInterruptHandler` already exists to
-  stop a running program.
-- **`Runtime.callFunctionOn`** -- call a function against an object the frontend
-  holds by objectId. Used by DevTools when expanding values.
-
-**Needs a little engine work**
-
-- **`Debugger.getPossibleBreakpoints`** -- answerable properly from the pc2line
-  table; today a frontend gets back only the location it asked about.
-- **Pause on exceptions.** Needs a seam at `OP_throw` rather than at `JS_Throw`,
-  which is called internally and would fire spuriously.
-- **Stack trace columns**, to match what other engines report.
-
-**Whole domains**
-
-- **`Profiler`.** Sample the stack on a timer and return a `Profile` of nodes,
-  samples and time deltas. `JS_SetInterruptHandler` already runs periodically on
-  the JS thread at a safe point, which is the hard part of sampling solved.
-- **`HeapProfiler`.** `takeHeapSnapshot` streams a column-oriented document --
-  flat integer arrays of nodes and edges over a string table -- built by a
-  traversal shaped like the mark phase. Note that this needs backpressure, not
-  just a chunk loop: React Native has an open bug where snapshots over about
-  100 MB overflow the WebSocket send queue and close the connection.
-
-**Probably not**
-
-`Debugger.setScriptSource` (live edit), `restartFrame` and `setReturnValue` all
-need the engine to rewrite or unwind a live frame, which QuickJS cannot do.
+| `Debugger.setBlackboxPatterns`, `setBlackboxedRanges`, `setAsyncCallStackDepth` | refused, unless they switch it off |
+| `this` of a call frame | always `undefined` |
+| `awaitPromise` | a promise that is settled is answered with its result; one that is not is refused. `Runtime.evaluate` ignores it |
+| exceptions that native code swallows | reported as uncaught, for example one thrown in the function given to `new Promise` |
+| `Debugger.setBreakpoint`, `continueToLocation`, `getPossibleBreakpoints` | not implemented. Breakpoints are set by URL only |
+| `Runtime.compileScript`, `globalLexicalScopeNames`, `terminateExecution` | not implemented |
+| `Profiler`, `HeapProfiler` | not implemented |
+| `Debugger.setScriptSource`, `restartFrame`, `setReturnValue` | not possible: the engine cannot rewrite or unwind a live frame |
 
 ## Using it
 
@@ -188,7 +180,7 @@ need the engine to rewrite or unwind a live frame, which QuickJS cannot do.
 ```c
 QJSCDPAgent *agent = qjs_cdp_new(ctx, 1, send_to_frontend, socket);
 
-qjs_cdp_send_message(agent, text, len);   /* any thread */
+qjs_cdp_send_message(agent, session, text, len);  /* any thread */
 qjs_cdp_poll(agent);                      /* JS thread */
 
 qjs_cdp_script_loaded(agent, url, source);  /* after evaluating each script */
