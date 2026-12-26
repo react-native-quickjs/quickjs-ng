@@ -969,8 +969,11 @@ struct JSRuntime {
     void *host_promise_rejection_tracker_opaque;
 
     struct JSJobEntry *job_first, *job_last;
-    struct JSJobEntry *job_ahead[8]; /* the jobs behind the first, which are being fetched into the cache; job_ahead[(job_at + k) & 7] is the k'th */
-    uint32_t job_at, job_nahead;
+    /* The same jobs in a ring, so that one far behind the first is found without reading those between: job_tab[(job_head + k) & (job_cap - 1)] is the k'th
+       of the job_tail - job_head there are. Without memory for it job_lost is set until the list is empty, and nothing is fetched ahead. */
+    struct JSJobEntry **job_tab;
+    uint32_t job_cap, job_head, job_tail;
+    bool job_lost;
 
     /* The targets of the WeakRefs that were made or read since the last job ended, a reference to each: one that a program has seen does not go
        away before its job ends (js_keep_target, js_end_job). */
@@ -5725,6 +5728,25 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
     rt->sab_funcs = *sf;
 }
 
+/* The ring of the jobs is full. */
+static __attribute__((noinline)) void js_job_grow(JSRuntime *rt)
+{
+    uint32_t cap = rt->job_cap != 0 ? 2 * rt->job_cap : 64, i, n = rt->job_tail - rt->job_head;
+    JSJobEntry **tab = cap <= (1u << 28) ? js_malloc_rt(rt, cap * sizeof(tab[0])) : NULL;
+
+    if (tab == NULL) {
+        rt->job_lost = true;
+        return;
+    }
+    for (i = 0; i < n; i++)
+        tab[i] = rt->job_tab[(rt->job_head + i) & (rt->job_cap - 1)];
+    js_free_rt(rt, rt->job_tab);
+    rt->job_tab = tab;
+    rt->job_cap = cap;
+    rt->job_head = 0;
+    rt->job_tail = n;
+}
+
 static inline void js_job_queue(JSRuntime *rt, JSJobEntry *e)
 {
     assert(!rt->in_free);
@@ -5734,6 +5756,10 @@ static inline void js_job_queue(JSRuntime *rt, JSJobEntry *e)
     else
         rt->job_last->next = e;
     rt->job_last = e;
+    if (unlikely(rt->job_tail - rt->job_head == rt->job_cap) && !rt->job_lost)
+        js_job_grow(rt);
+    if (likely(!rt->job_lost))
+        rt->job_tab[rt->job_tail++ & (rt->job_cap - 1)] = e;
 }
 
 /* An entry with room for `room` values, which takes `argc` ones over. Without memory it is NULL, and there is no exception. */
@@ -5839,46 +5865,36 @@ static inline void js_prefetch_value(JSValueConst v)
    some places behind the first are fetched ahead, then the objects they name. */
 static inline void js_jobs_ahead(JSRuntime *rt)
 {
-    uint32_t n = rt->job_nahead;
+    uint32_t n = rt->job_tail - rt->job_head, m = rt->job_cap - 1, at = rt->job_head;
+    JSObject *p;
     JSJobEntry *e;
     int k;
 
-    if (n != 0) {
-        rt->job_at++;                   /* the first of them is the one which was taken out */
-        n--;
-    }
-    for (k = 0; k < 2 && n < countof(rt->job_ahead); k++) {
-        e = n != 0 ? rt->job_ahead[(rt->job_at + n - 1) & 7]->next : rt->job_first;
-        if (e == NULL)
-            break;
+    if (n > 8) {
+        e = rt->job_tab[(at + 8) & m];
         __builtin_prefetch(e);
-        rt->job_ahead[(rt->job_at + n++) & 7] = e;
+        __builtin_prefetch((char *)e + 56);
     }
-    rt->job_nahead = n;
     if (n > 4) {
-        e = rt->job_ahead[(rt->job_at + 4) & 7];
+        e = rt->job_tab[(at + 4) & m];
         if (e->argc > 2) {
             js_prefetch_value(e->argv[0]);
             js_prefetch_value(e->argv[2]);
-        }
-    }
-    if (n > 2) {
-        /* what waits for the promise will be queued by the job */
-        JSObject *p;
-
-        e = rt->job_ahead[(rt->job_at + 2) & 7];
-        if (e->kind == JS_JOB_AWAIT) {
+            if (e->kind == JS_JOB_FOLLOW)
+                js_prefetch_value(e->argv[1]);
+        } else if (e->kind == JS_JOB_AWAIT) {
             /* an async function goes on: what it keeps, and its values behind that */
             const char *q = (const char *)js_job_waiter(e);
 
             for (k = 0; k < 6; k++)
                 __builtin_prefetch(q + 64 * k, 1, 3);
         }
+    }
+    if (n > 2) {
+        /* what waits for the promise will be queued by the job */
+        e = rt->job_tab[(at + 2) & m];
         if (e->argc > 2 && (p = js_promise_of(e->argv[0])) != NULL && p->u.promise.state == JS_PROMISE_PENDING && p->u.promise.u.reactions != NULL)
             __builtin_prefetch(p->u.promise.u.reactions, 1, 3);
-    }
-    if (n > 1) {
-        e = rt->job_ahead[(rt->job_at + 1) & 7];
         if (e->argc > 2 && JS_VALUE_GET_TAG(e->argv[2]) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(e->argv[2])->class_id == JS_CLASS_BYTECODE_FUNCTION)
             __builtin_prefetch(JS_VALUE_GET_OBJ(e->argv[2])->u.func.var_refs);
     }
@@ -5903,7 +5919,18 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
     JS_GC_STRESS_FORCE(rt);
 #endif
     rt->job_first = e->next;
-    js_jobs_ahead(rt);
+    if (e->next == NULL) {
+        rt->job_head = rt->job_tail = 0;
+        rt->job_lost = false;
+        if (rt->job_cap > 4096) {
+            js_free_rt(rt, rt->job_tab);
+            rt->job_tab = NULL;
+            rt->job_cap = 0;
+        }
+    } else if (likely(!rt->job_lost)) {
+        rt->job_head++;
+        js_jobs_ahead(rt);
+    }
     ctx = e->ctx;
     rt->job_depth++;
     if (e->kind == JS_JOB_REACTION) {
@@ -6836,7 +6863,9 @@ void JS_FreeRuntime(JSRuntime *rt)
             JS_FreeValueRT(rt, e->argv[i]);
         js_free_rt(rt, e);
     }
-    rt->job_nahead = 0;
+    js_free_rt(rt, rt->job_tab);
+    rt->job_tab = NULL;
+    rt->job_cap = 0;
     js_release_targets(rt);
 
 #if QJS_AOT
@@ -14151,6 +14180,8 @@ static void js_bytecode_function_finalizer(JSRuntime *rt, JSValueConst val)
 #endif
         var_refs = p->u.func.var_refs;
         if (var_refs) {
+            for (i = 1; i < b->closure_var_count; i++)
+                __builtin_prefetch(var_refs[i], 1, 3);
             for(i = 0; i < b->closure_var_count; i++)
                 free_var_ref(rt, var_refs[i]);
             if (!p->values_inline)
