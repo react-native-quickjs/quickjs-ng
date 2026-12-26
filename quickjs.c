@@ -75,6 +75,11 @@
 #include "cutils.h"
 #include "list.h"
 #include "quickjs.h"
+#if defined(_WIN32)
+/* words of 16-bit compilers that <windows.h> defines as nothing */
+#undef near
+#undef far
+#endif
 #if QJS_FNSAMPLE && !defined(_WIN32)
 static int fn_sample_start(JSRuntime *rt);
 static void fn_sample_stop(JSRuntime *rt);
@@ -80993,7 +80998,7 @@ static uint32_t js_aot_code_crc(JSFunctionBytecode *b)
 
 /* The generated unit defines the table and its size. Weak references keep a
    QJS_AOT build with no unit linkable; then no function is bound. */
-#if defined(__GNUC__)
+#if defined(__GNUC__) || defined(__clang__)
 extern const JSAotEntry qjs_aot_table[] __attribute__((weak));
 extern const uint32_t qjs_aot_count __attribute__((weak));
 extern const uint32_t qjs_aot_abi __attribute__((weak));

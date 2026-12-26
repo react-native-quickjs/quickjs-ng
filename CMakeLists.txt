@@ -309,6 +309,16 @@ target_include_directories(qjs PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_link_libraries(qjs PUBLIC ${qjs_libs})
+# Clang for Windows does not link its own support library, which divides numbers of 128 bits and knows what the processor can do.
+if(WIN32 AND CMAKE_C_COMPILER_ID STREQUAL "Clang" AND CMAKE_C_SIMULATE_ID STREQUAL "MSVC")
+    execute_process(COMMAND ${CMAKE_C_COMPILER} --print-libgcc-file-name --rtlib=compiler-rt
+        OUTPUT_VARIABLE qjs_clang_rt OUTPUT_STRIP_TRAILING_WHITESPACE)
+    file(TO_CMAKE_PATH "${qjs_clang_rt}" qjs_clang_rt)
+    message(STATUS "Support library of Clang: ${qjs_clang_rt}")
+    if(EXISTS "${qjs_clang_rt}")
+        target_link_libraries(qjs PUBLIC "${qjs_clang_rt}")
+    endif()
+endif()
 include(jit/jit.cmake)
 
 # Pass a compiler definition so that Windows gets its declspec's right.
