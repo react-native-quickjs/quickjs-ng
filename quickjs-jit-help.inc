@@ -3830,7 +3830,7 @@ static inline __attribute__((always_inline)) void jit_copy_few(uint8_t *d, const
 #if !defined(ENABLE_DUMPS)
 /*
  * The usual case of the function below, without a call: `a` is what the variable holds, a slice that ends where its buffer does; there is room
- * for `b`, which is as wide; a block for the new slice is free; and the old one only has to be parked. UNINIT: it is another case.
+ * for `b`, whose characters fit; a block for the new slice is free; and the old one only has to be parked. UNINIT: it is another case.
  */
 static inline __attribute__((always_inline)) JSValue jit_add_quick(JSContext *ctx, JSString *a, JSValue b, JSValue *slot)
 {
@@ -3849,7 +3849,7 @@ static inline __attribute__((always_inline)) JSValue jit_add_quick(JSContext *ct
     n = t->len;
     sl = (JSStringSlice *)&a[1];
     buf = sl->parent;
-    if (n == 0 || t->is_wide_char != wide || buf->hash != JIT_GROW_MARK || buf->atom_type != 0 || sl->start != 0 || buf->len != len ||
+    if (n == 0 || t->is_wide_char > wide || buf->hash != JIT_GROW_MARK || buf->atom_type != 0 || sl->start != 0 || buf->len != len ||
         (uint64_t)len + n > buf->hash_next || JS_VALUE_GET_TAG(*slot) != JS_TAG_STRING || JS_VALUE_GET_STRING(*slot) != a ||
         rt->zct_len >= rt->zct_cap || rt->drc_in_reconcile || rt->gc_phase != JS_GC_PHASE_NONE)
         return JS_UNINITIALIZED;
@@ -3865,7 +3865,16 @@ static inline __attribute__((always_inline)) JSValue jit_add_quick(JSContext *ct
     ms->malloc_size += arena_block_sizes[bsi] - sizeof(JSMallocBlockHeader) + MALLOC_OVERHEAD;
     js_drc_malloc_pressure(rt);
 
-    jit_copy_few((uint8_t *)&buf[1] + ((size_t)len << wide), strv(t), (size_t)n << wide);
+    if (likely(t->is_wide_char == wide)) {
+        jit_copy_few((uint8_t *)&buf[1] + ((size_t)len << wide), strv(t), (size_t)n << wide);
+    } else {
+        const uint8_t *s = str8(t);
+        uint16_t *d = (uint16_t *)&buf[1] + len;
+        uint32_t i;
+
+        for (i = 0; i < n; i++)
+            d[i] = s[i];
+    }
     buf->len = len + n;
     JS_REF_COUNT(buf)++;
     JS_REF_COUNT(q) = 1;
