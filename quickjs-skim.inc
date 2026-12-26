@@ -65,6 +65,7 @@ typedef struct JSSkim {
     JSSkimFunc *func;
     const uint8_t *body[32]; /* of the functions that are open: the first is that of the one inside the function that is skimmed */
     int level;
+    bool reread; /* the text is read a second time, as a pattern */
     bool cover; /* there was a `{a = 1}` that has to become a pattern */
     int private_uses;
     /* functions inside one that was given up, which hold the place where that happened: the skim would give up there again */
@@ -947,14 +948,17 @@ static int skim_assign(JSParseState *s, JSSkim *k, int flags)
     tok = s->token.val;
     if (tok == '=' || (tok >= TOK_MUL_ASSIGN && tok <= TOK_POW_ASSIGN) || (tok >= TOK_LAND_ASSIGN && tok <= TOK_DOUBLE_QUESTION_MARK_ASSIGN)) {
         if (kind == SKIM_VALUE) {
-            if (tok != '=' || !literal || js_parse_seek_token(s, &start))
+            /* a pattern inside one would be read twice each time, and the time double with every level */
+            if (tok != '=' || !literal || k->reread || js_parse_seek_token(s, &start))
                 return -1;
             /* it was a pattern */
             k->ref_count = refs;
             k->rec_count = recs;
             k->rec_name_count = rec_names;
             k->cover = cover;
+            k->reread = true;
             SKIM_TRY(skim_pattern(s, k, SKIM_TARGET));
+            k->reread = false;
             if (s->token.val != '=')
                 return -1;
         }
@@ -1931,7 +1935,7 @@ static int js_skim_body(JSParseState *s, JSFunctionDef *fd, const JSParsePos *pa
     f.super_allowed = fd->super_allowed;
     f.super_call_allowed = fd->super_call_allowed;
     f.arguments_allowed = fd->arguments_allowed;
-    k->cover = false;
+    k->cover = k->reread = false;
     r = fd->func_type == JS_PARSE_FUNC_CLASS_CONSTRUCTOR ? skim_ref(s, k, JS_ATOM_class_fields_init) : 0;
     if (params && r == 0) {
         fd->in_function_body = false;
