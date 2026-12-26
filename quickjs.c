@@ -34743,9 +34743,10 @@ typedef struct JSLookEntry {
 #define JS_LOOK_BITS 11
 #define JS_LOOK_MAX_DEPTH 32
 
+/* Both are products, whose upper bits depend on all of what went in; the lower ones are the same for many shapes. */
 static inline uint32_t js_look_slot(JSShape *sh, JSAtom atom)
 {
-    return (sh->hash ^ (uint32_t)atom * 2654435761u) & ((1u << JS_LOOK_BITS) - 1);
+    return (sh->hash ^ (uint32_t)atom * 2654435761u) >> (32 - JS_LOOK_BITS);
 }
 
 static __attribute__((noinline)) JSLookEntry *js_look_fill(JSRuntime *rt, JSObject *p, JSAtom atom)
