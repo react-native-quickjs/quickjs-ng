@@ -35292,6 +35292,27 @@ static inline uint32_t js_look_slot(JSShape *sh, JSAtom atom)
     return (sh->hash ^ (uint32_t)atom * 2654435761u) >> (32 - JS_LOOK_BITS);
 }
 
+/* Can the name be that of an element of a typed array, which answers for all numbers in their usual form? Never false for one that is. */
+static inline bool js_atom_like_number(JSRuntime *rt, JSAtom atom)
+{
+    const JSString *s;
+    uint32_t c;
+
+    if (__JS_AtomIsTaggedInt(atom))
+        return true;
+    s = rt->atom_array[atom];
+    if (s->atom_type != JS_ATOM_TYPE_STRING || s->len == 0)
+        return false;
+    c = string_get(s, 0);
+    return c - '0' < 10 || c == '-' || (c == 'I' && s->len == 8) || (c == 'N' && s->len == 3);
+}
+
+/* Is the property `atom` of `p` what its shape and its prototypes say? An object that answers by itself can have the shape of an ordinary one. */
+static inline __attribute__((always_inline)) bool js_look_takes(JSRuntime *rt, const JSObject *p, JSAtom atom)
+{
+    return likely(!p->is_exotic) || p->class_id == JS_CLASS_ARRAY || (is_typed_array(p->class_id) && !js_atom_like_number(rt, atom));
+}
+
 static __attribute__((noinline)) JSLookEntry *js_look_fill(JSRuntime *rt, JSObject *p, JSAtom atom)
 {
     JSLookEntry *e;
@@ -35302,7 +35323,7 @@ static __attribute__((noinline)) JSLookEntry *js_look_fill(JSRuntime *rt, JSObje
     JSShapeProperty *prs;
     uint32_t kind, depth = 0;
 
-    if (__JS_AtomIsTaggedInt(atom) || (p->is_exotic && p->class_id != JS_CLASS_ARRAY))
+    if (__JS_AtomIsTaggedInt(atom) || !js_look_takes(rt, p, atom))
         return NULL;
     while ((prs = find_own_property(&pr, o, atom)) == NULL) {
         o = o->shape->proto;
@@ -35364,8 +35385,7 @@ static inline __attribute__((always_inline)) JSLookEntry *js_look(JSRuntime *rt,
 
         /* A proxy or another object that answers by itself can have the shape of an ordinary object, so the entry is only for
            receivers that js_look_fill takes. */
-        if (likely(e->shape == sh && e->atom == atom && e->epoch == rt->chain_epoch &&
-                   (!p->is_exotic || p->class_id == JS_CLASS_ARRAY)))
+        if (likely(e->shape == sh && e->atom == atom && e->epoch == rt->chain_epoch && js_look_takes(rt, p, atom)))
             return e;
     }
     return js_look_fill(rt, p, atom);
@@ -35443,8 +35463,7 @@ static void regvm_pic_fill(JSContext *ctx, JSFunctionBytecode *b,
     p = JS_VALUE_GET_OBJ(recv);
     /* A plain object only: an exotic object answers through its own handler,
        which find_own_property would not see. */
-    if (p->is_exotic &&
-        !(p->class_id == JS_CLASS_ARRAY && !__JS_AtomIsTaggedInt(atom)))
+    if (p->is_exotic && (__JS_AtomIsTaggedInt(atom) || !js_look_takes(rt, p, atom)))
         return;
 
     holder = p;
@@ -35454,7 +35473,10 @@ static void regvm_pic_fill(JSContext *ctx, JSFunctionBytecode *b,
     kind = REG_PIC_OWN;
     prs = find_own_property(&pr, p, atom);
     if (!prs) {
-        /* The direct prototype, the depth a method load reaches. */
+        /* The direct prototype, the depth a method load reaches. The site asks for the shape only, and a typed array with that shape does not
+           ask its prototype for a number. */
+        if (js_atom_like_number(rt, atom))
+            return;
         holder = p->shape->proto;
         if (!holder || (holder->is_exotic &&
                         !(holder->class_id == JS_CLASS_ARRAY &&
@@ -35911,7 +35933,7 @@ static __attribute__((noinline)) JSValue regvm_get_field_ic_slow0(JSContext *ctx
         if (p->class_id == JS_CLASS_PROXY)
             return js_proxy_get(ctx, recv, atom, recv);
         /* an object that answers by itself has no entry, and no site caches it */
-        JSLookEntry *e = p->is_exotic && p->class_id != JS_CLASS_ARRAY ? NULL : js_look(ctx->rt, p, atom);
+        JSLookEntry *e = js_look(ctx->rt, p, atom);
 
         if (e != NULL) {
             if (e->kind == JS_LOOK_ABSENT)

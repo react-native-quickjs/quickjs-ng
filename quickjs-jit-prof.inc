@@ -405,7 +405,8 @@ static int prof_get2(JSContext *ctx, JSJitFn *jf, JSValue recv, JSAtom atom, int
         JSProperty *pr;
         JSShapeProperty *prs;
 
-        if (q->is_exotic || i > JIT_CHAIN)
+        /* a typed array answers for names that can be numbers, and an ordinary object can have its shape */
+        if ((q->is_exotic && !(q == p && is_typed_array(q->class_id))) || i > JIT_CHAIN || (i != 0 && js_atom_like_number(rt, atom)))
             return 0;
         prs = find_own_property(&pr, q, atom);
         if (prs != NULL) {
