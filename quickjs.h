@@ -757,6 +757,9 @@ JS_EXTERN void JS_SetMaxStackSize(JSRuntime *rt, size_t stack_size);
    compiled later; optimized code is thrown away when the optimizer is switched off. */
 enum { JS_JIT_OFF = 0, JS_JIT_BASELINE = 1, JS_JIT_FULL = 2, JS_JIT_AHEAD = 3 /* only code compiled ahead of time, see JSJITUnit */ };
 JS_EXTERN void JS_SetJITMode(JSRuntime *rt, int mode);
+#if defined(QJS_JIT_DEBUG) && QJS_JIT_DEBUG
+JS_EXTERN int JS_JITTestFunction(JSContext *ctx, JSValueConst func, int what); /* see quickjs-jit-api.inc */
+#endif
 /* Code that was compiled ahead of time and is part of the program: jit/unit.mjs makes an assembler file of this from what a run with
    QJS_JIT_KEEP and QJS_JIT_UNIT set left behind. A program linked with one uses it in every runtime, without the compiler: JS_SetJITMode asks for
    that as well. */
