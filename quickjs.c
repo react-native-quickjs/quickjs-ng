@@ -23328,6 +23328,12 @@ retry:
                            index is dropped (step ii) without evaluating the
                            value. p is the receiver object (NULL for a primitive
                            receiver), p1 is the typed array. */
+                        if (unlikely(flags & JS_PROP_NO_ADD)) {
+                            /* an assignment in strict code to a name that `with` found, and that is gone */
+                            JS_FreeValue(ctx, val);
+                            JS_ThrowReferenceErrorNotDefined(ctx, prop);
+                            return -1;
+                        }
                         if (p == p1) {
                             // evaluate value for side effects
                             if (p1->class_id == JS_CLASS_BIG_INT64_ARRAY ||
