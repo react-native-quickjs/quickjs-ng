@@ -3665,6 +3665,8 @@ static bool js_drc_zct_grow(JSRuntime *rt);
 static void js_free_shape(JSRuntime *rt, JSShape *sh);
 static void js_putadd_release(JSRuntime *rt);
 static void js_release_context(JSContext *ctx);
+static void js_generator_inner(JSStackFrame *sf, JSFunctionBytecode *b, JSValueConst it, JSValueConst next);
+static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
 static void js_eval_forget(JSRuntime *rt);
 #ifndef QJS_DISABLE_PARSER
 static void js_eval_keep(struct JSEvalKept *e, JSValueConst fn);
@@ -31708,8 +31710,6 @@ static __exception int regvm_for_of_start(JSContext *ctx, JSValue *regs_sp,
 #endif
 }
 
-static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val, int argc,
-                                 JSValueConst *argv, int *pdone, int magic);
 
 static __exception int regvm_for_of_next(JSContext *ctx, JSValue *regs_sp,
                                          int offset, JSRegCtl *ctl, int nctl)
@@ -49493,8 +49493,11 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                     /* the operand's body has run (see regvm_delegate_call) */
                     ctx->delegate_result = NULL;
                     ret_val = js_dup(regs[ob]);
+                    js_generator_inner(sf, b, JS_UNDEFINED, JS_UNDEFINED);
                 } else {
                     ret_val = JS_Call(ctx, regs[nx], regs[ob], 1, args);
+                    if (!JS_IsException(ret_val))
+                        js_generator_inner(sf, b, regs[ob], regs[nx]);
                 }
                 if (JS_IsException(ret_val))
                     goto exception;
@@ -52149,8 +52152,11 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                     /* the operand's body has run (see regvm_delegate_call) */
                     ctx->delegate_result = NULL;
                     ret_val = js_dup(regs[ob]);
+                    js_generator_inner(f->sf, b, JS_UNDEFINED, JS_UNDEFINED);
                 } else {
                     ret_val = JS_Call(ctx, regs[nx], regs[ob], 1, args);
+                    if (!JS_IsException(ret_val))
+                        js_generator_inner(f->sf, b, regs[ob], regs[nx]);
                 }
                     if (JS_IsException(ret_val))
                         goto exception;
@@ -55036,6 +55042,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 ret = JS_Call(ctx, sp[-3], sp[-4], 1, vc(sp - 1));
                 if (JS_IsException(ret))
                     goto exception;
+                js_generator_inner(sf, b, sp[-4], sp[-3]);
                 JS_FreeValue(ctx, sp[-1]);
                 sp[-1] = ret;
             }
@@ -58000,6 +58007,9 @@ typedef enum JSGeneratorStateEnum {
 typedef struct JSGeneratorData {
     JSGeneratorStateEnum state;
     JSAsyncFunctionState func_state;
+    /* At a `yield*`: the iterator it hands on, when that is one of the engine's own, and its `next` method. The frame holds both. */
+    JSObject *inner, *inner_next;
+    JSValue final;                  /* what a generator returned to a `yield*` that is about to ask for it, else undefined */
 } JSGeneratorData;
 
 static void free_generator_stack_rt(JSRuntime *rt, JSGeneratorData *s)
@@ -58078,10 +58088,89 @@ static JSValue js_generator_ran(JSContext *ctx, JSGeneratorData *s, JSValue func
     return ret;
 }
 
+static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
+static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
+
+/* The generator with frame `sf` called `next` of the iterator `it` for a `yield*`. */
+static void js_generator_inner(JSStackFrame *sf, JSFunctionBytecode *b, JSValueConst it, JSValueConst next)
+{
+    JSGeneratorData *s;
+    JSObject *p;
+
+    if (b->func_kind != JS_FUNC_GENERATOR)
+        return;
+    s = container_of(sf, JSGeneratorData, func_state.frame);
+    s->inner = NULL;
+    if (JS_VALUE_GET_TAG(it) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(next) != JS_TAG_OBJECT)
+        return;
+    p = JS_VALUE_GET_OBJ(next);
+    if (p->class_id != JS_CLASS_C_FUNCTION || p->u.cfunc.cproto != JS_CFUNC_iterator_next)
+        return;
+    /* Iterators that can be asked once more after their end. The generator that is asked must be one, for its end is kept in it. */
+    if (p->u.cfunc.c_function.iterator_next == js_generator_next
+            ? p->u.cfunc.magic != GEN_MAGIC_NEXT || JS_VALUE_GET_OBJ(it)->class_id != JS_CLASS_GENERATOR
+            : p->u.cfunc.c_function.iterator_next != js_array_iterator_next && p->u.cfunc.c_function.iterator_next != js_map_iterator_next)
+        return;
+    s->inner = JS_VALUE_GET_OBJ(it);
+    s->inner_next = p;
+}
+
+/*
+ * `next` of a generator that waits at a `yield*`: asks the inner iterator while this one goes on waiting. 1: *pret and *pdone are the result.
+ * 0: this one has to run. The inner iterator is at its end then, and if it is a generator, *pend is it, holding a reference, and what it returned is
+ * kept for the call that this one makes now; or it threw, which the flag of the frame says.
+ */
+static int js_generator_pass(JSContext *ctx, JSGeneratorData *s, JSValueConst *argv, JSValue *pret, int *pdone, JSObject **pend)
+{
+    JSRuntime *rt = ctx->rt;
+    JSStackFrame *sf = &s->func_state.frame, nf;
+    JSObject *it = s->inner, *np = s->inner_next;
+    JSValue v;
+    int done = true;
+
+    *pend = NULL;
+    if (js_check_stack_overflow(rt, 0))
+        return 0;
+    s->state = JS_GENERATOR_STATE_EXECUTING;
+    /* a stack trace shows this generator and the method */
+    sf->prev_frame = rt->current_stack_frame;
+    REGVM_ENTER_FRAME(rt, sf);
+    memset(&nf, 0, sizeof(nf));
+    nf.prev_frame = sf;
+    REGVM_ENTER_FRAME(rt, &nf);
+    nf.cur_func = JS_MKPTR(JS_TAG_OBJECT, np);
+    nf.arg_count = 1;
+    nf.arg_buf = (JSValue *)argv;
+    rt->current_stack_frame = &nf;
+    v = np->u.cfunc.c_function.iterator_next(np->u.cfunc.realm, JS_MKPTR(JS_TAG_OBJECT, it), 1, argv, &done, np->u.cfunc.magic);
+    REGVM_LEAVE_FRAME(rt, &nf);
+    REGVM_LEAVE_FRAME(rt, sf);
+    rt->current_stack_frame = sf->prev_frame;
+    s->state = JS_GENERATOR_STATE_SUSPENDED_YIELD_STAR;
+    if (JS_IsException(v)) {
+        s->func_state.throw_flag = true;
+        return 0;
+    }
+    if (done != true) {
+        *pret = v;
+        *pdone = done;
+        return 1;
+    }
+    if (it->class_id == JS_CLASS_GENERATOR) {
+        JS_REF_COUNT(it)++;
+        it->u.generator_data->final = v;
+        *pend = it;
+    } else {
+        JS_FreeValue(ctx, v);
+    }
+    return 0;
+}
+
 static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val,
                                  int argc, JSValueConst *argv,
                                  int *pdone, int magic)
 {
+    JSObject *ended = NULL;
     JSGeneratorData *s = JS_GetOpaque(this_val, JS_CLASS_GENERATOR);
     JSStackFrame *sf;
     JSValue ret;
@@ -58111,6 +58200,14 @@ static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val,
         }
         break;
     case JS_GENERATOR_STATE_SUSPENDED_YIELD_STAR:
+        if (magic == GEN_MAGIC_NEXT && s->inner != NULL) {
+            s->func_state.throw_flag = false;
+            if (js_generator_pass(ctx, s, argv, &ret, pdone, &ended))
+                return ret;
+            if (s->func_state.throw_flag)
+                goto exec;
+        }
+        /* fall thru */
     case JS_GENERATOR_STATE_SUSPENDED_YIELD:
 #if QJS_JIT
         if (magic == GEN_MAGIC_NEXT && s->state == JS_GENERATOR_STATE_SUSPENDED_YIELD && ctx->rt->jit != NULL) {
@@ -58135,8 +58232,16 @@ static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val,
         exec_no_arg:
             s->func_state.throw_flag = false;
         }
+    exec:
         s->state = JS_GENERATOR_STATE_EXECUTING;
         ret = js_generator_ran(ctx, s, async_func_resume(ctx, &s->func_state), pdone);
+        if (ended != NULL) {
+            JSValue v = ended->u.generator_data->final;     /* not asked for when this one was stopped before */
+
+            ended->u.generator_data->final = JS_UNDEFINED;
+            JS_FreeValue(ctx, v);
+            JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, ended));
+        }
         break;
     case JS_GENERATOR_STATE_COMPLETED:
     done:
@@ -58144,7 +58249,8 @@ static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val,
         switch(magic) {
         default:
         case GEN_MAGIC_NEXT:
-            ret = JS_UNDEFINED;
+            ret = s->final;
+            s->final = JS_UNDEFINED;
             break;
         case GEN_MAGIC_RETURN:
             ret = js_dup(argv[0]);
@@ -58237,6 +58343,7 @@ static JSValue js_call_generator_function(JSContext *ctx, JSValueConst func_obj,
         return JS_EXCEPTION;
     memset(s, 0, sizeof(*s));
     s->state = JS_GENERATOR_STATE_SUSPENDED_START;
+    s->final = JS_UNDEFINED;
     if (async_func_init(ctx, &s->func_state, func_obj, this_obj, argc, argv, room != 0 ? s + 1 : NULL)) {
         s->state = JS_GENERATOR_STATE_COMPLETED;
         goto fail;
@@ -108658,6 +108765,10 @@ static JSValue js_array_every_loop(JSContext *ctx, JSValue obj, JSValueConst fun
             present = JS_TryGetPropertyInt64(ctx, obj, k, &val);
             if (present < 0)
                 goto exception;
+            if (!present) {
+                k = js_behind_holes(ctx, obj, k, len) - 1;
+                continue;
+            }
         }
         if (present) {
             index_val = js_int64(k);
@@ -108843,7 +108954,8 @@ static JSValue js_array_reduce_loop(JSContext *ctx, JSValue obj, JSValueConst fu
             if (present < 0)
                 goto exception;
             if (!present) {
-                k = js_behind_holes(ctx, obj, k, len) - 1;
+                if (!(special & special_reduceRight))
+                    k = js_behind_holes(ctx, obj, k1, len) - 1;
                 continue;
             }
         }
@@ -108961,11 +109073,6 @@ static JSValue js_array_fill(JSContext *ctx, JSValueConst this_val,
             }
             if (js_array_ensure_generic(ctx, p) < 0)
                 goto exception;
-            if (!present) {
-                if (!(special & special_reduceRight))
-                    k = js_behind_holes(ctx, obj, k1, len) - 1;
-                continue;
-            }
         }
     }
 #endif
