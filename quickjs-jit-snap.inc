@@ -46,6 +46,7 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
 
     memset(l, 0, sizeof(*l));
     l->fmt = regvm_rop_fmt;
+    l->nfmt = countof(regvm_rop_fmt);
     for (op = 0; op < ROP_COUNT && op < 256; op++) {
         const JSRegRopInfo *ri = &rt->regvm_rop_info[op];
         int n = ri->size[ri->narrow ? 0 : 1];

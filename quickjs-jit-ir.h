@@ -321,6 +321,7 @@ typedef struct JJDec { uint8_t n, size, at[JJ_MAX_OPERANDS], kind[JJ_MAX_OPERAND
 /* Struct offsets, class numbers and addresses. */
 typedef struct JJLayout {
     const char *const *fmt;                     /* operand format of each opcode */
+    uint32_t nfmt;                              /* how many opcodes it has */
     const struct JJDec *dec;                    /* the same for quick reading */
     uint8_t opsize[256];                        /* 0: no format */
     uint8_t narrow[256];
