@@ -1,6 +1,7 @@
 // What a host can ask of the engine and give it. embed.c, with the defines and the library the engine was built with.
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "../quickjs.h"
 
@@ -47,6 +48,105 @@ static void maps(JSRuntime *rt)
     JS_FreeContext(b);
 }
 
+static JSValue eval(JSContext *ctx, const char *src)
+{
+    JSValue v = JS_Eval(ctx, src, strlen(src), "<test>", 0);
+
+    assert(!JS_IsException(v));
+    return v;
+}
+
+// a host's function that puts a new object, made as `magic` says, into one that is old
+static JSValue put(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic)
+{
+    JSValue v = magic ? JS_CallConstructor(ctx, argv[1], argc - 2, argv + 2) : JS_Call(ctx, argv[1], JS_UNDEFINED, argc - 2, argv + 2);
+
+    if (JS_IsException(v))
+        return v;
+    JS_SetPropertyStr(ctx, argv[0], "last", v);
+    return JS_UNDEFINED;
+}
+
+// What the public functions return is the host's until it frees it, also when it is kept where the engine does not look, or only by an old object.
+static void held(JSRuntime *rt)
+{
+    static const char setup[] =
+        "globalThis.old = {}; globalThis.C = class { constructor(n) { this.n = n; } }; globalThis.F = function (n) { this.n = n; };"
+        "globalThis.make = (n) => ({ n }); globalThis.o = { get g() { return { n: 5 }; }, m(n) { return [n]; } };"
+        "globalThis.churn = () => { let a = []; for (let i = 0; i < 4000; i++) { a.push({ i }, [i]); if (i % 500 == 0) a = []; } return a.length; };"
+        "for (let i = 0; i < 3000; i++) { new C(i); new F(i); make(i); o.g; o.m(i); }"
+        "globalThis.putBoth = () => { put(old, make, 6); churn(); let a = old.last.n; construct(old, C, 7); churn(); let b = old.last.n;"
+        "construct(old, F, 8); churn(); return a * 100 + b * 10 + old.last.n; }";
+    enum { KINDS = 11, MANY = 40 };
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue g = JS_GetGlobalObject(ctx), churn, c, f, make, o, old, n, v;
+    JSValue *kept = malloc(sizeof(JSValue) * KINDS * MANY);
+    int i, k, round, got;
+    char name[16];
+
+    JS_SetPropertyStr(ctx, g, "put", JS_NewCFunctionMagic(ctx, put, "put", 3, JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, g, "construct", JS_NewCFunctionMagic(ctx, put, "construct", 3, JS_CFUNC_generic_magic, 1));
+    JS_FreeValue(ctx, eval(ctx, setup));
+    churn = JS_GetPropertyStr(ctx, g, "churn"); c = JS_GetPropertyStr(ctx, g, "C"); f = JS_GetPropertyStr(ctx, g, "F");
+    make = JS_GetPropertyStr(ctx, g, "make"); o = JS_GetPropertyStr(ctx, g, "o"); old = JS_GetPropertyStr(ctx, g, "old");
+    for (round = 0; round < 4; round++) {
+        for (i = 0; i < MANY; i++) {
+            JSValue *a = kept + i * KINDS;
+            JSAtom m = JS_NewAtom(ctx, "m");
+
+            n = JS_NewInt32(ctx, i);
+            a[0] = JS_NewObject(ctx);
+            JS_SetPropertyStr(ctx, a[0], "n", JS_NewInt32(ctx, i));
+            a[1] = JS_NewArray(ctx);
+            JS_SetPropertyUint32(ctx, a[1], 0, JS_NewInt32(ctx, i));
+            a[2] = JS_CallConstructor(ctx, c, 1, (JSValueConst *)&n);
+            a[3] = JS_CallConstructor(ctx, f, 1, (JSValueConst *)&n);
+            a[4] = JS_Call(ctx, make, JS_UNDEFINED, 1, (JSValueConst *)&n);
+            a[5] = JS_GetPropertyStr(ctx, o, "g");
+            a[6] = JS_Invoke(ctx, o, m, 1, (JSValueConst *)&n);
+            a[7] = eval(ctx, "({ n: 3 })");
+            a[8] = eval(ctx, "[4]");
+            a[9] = JS_ParseJSON(ctx, "{\"n\":9}", 7, "<test>");
+            a[10] = JS_NewObjectProto(ctx, a[0]);       // and this one holds a[0] once more
+            JS_FreeAtom(ctx, m);
+            // half of them only in an old object
+            for (k = 0; k < KINDS; k++) {
+                assert(JS_IsObject(a[k]));
+                if (i % 2) {
+                    snprintf(name, sizeof(name), "p%d", i * KINDS + k);
+                    if (k % 2)
+                        JS_DefinePropertyValueStr(ctx, old, name, a[k], JS_PROP_C_W_E);
+                    else
+                        JS_SetPropertyStr(ctx, old, name, a[k]);
+                }
+            }
+            if (i % 4 == 3) {
+                v = JS_Call(ctx, churn, JS_UNDEFINED, 0, NULL);
+                assert(!JS_IsException(v));
+                JS_FreeValue(ctx, v);
+            }
+        }
+        if (round == 2)
+            JS_RunGC(rt);
+        for (i = 0; i < MANY * KINDS; i++) {
+            static const int want[KINDS] = { -1, -1, -1, -1, -1, 5, -1, 3, 4, 9, -1 };
+
+            k = i % KINDS;
+            snprintf(name, sizeof(name), "p%d", i);
+            v = i / KINDS % 2 ? JS_GetPropertyStr(ctx, old, name) : kept[i];
+            n = k == 1 || k == 6 || k == 8 ? JS_GetPropertyUint32(ctx, v, 0) : JS_GetPropertyStr(ctx, v, "n");
+            assert(JS_IsNumber(n) && !JS_ToInt32(ctx, &got, n) && got == (want[k] < 0 ? i / KINDS : want[k]));
+            JS_FreeValue(ctx, v);
+        }
+        v = eval(ctx, "putBoth()");
+        assert(!JS_ToInt32(ctx, &got, v) && got == 678);
+    }
+    free(kept);
+    JS_FreeValue(ctx, churn); JS_FreeValue(ctx, c); JS_FreeValue(ctx, f); JS_FreeValue(ctx, make); JS_FreeValue(ctx, o); JS_FreeValue(ctx, old);
+    JS_FreeValue(ctx, g);
+    JS_FreeContext(ctx);
+}
+
 int main(void)
 {
     int byte = 7;
@@ -70,6 +170,7 @@ int main(void)
     b = number(rt, "Math.random()");
     assert(asked == 5 && a != b);
     maps(rt);
+    held(rt);
 
 #if defined(QJS_JIT) && QJS_JIT
 #if QJS_JIT_AHEAD
