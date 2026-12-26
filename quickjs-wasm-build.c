@@ -97,7 +97,8 @@ typedef struct W {
     int calls, leaves;              /* makes calls of wasm functions; and some that change the instance register */
 } W;
 
-static void bad(W *w, const char *err) { jw_fail(&w->r, err); }
+/* noinline here and in the files this one includes: called from many places, but not for every instruction, so the call costs nothing and copies would be large */
+static __attribute__((noinline)) void bad(W *w, const char *err) { jw_fail(&w->r, err); }
 static void give_up(W *w, int why)
 {
     if (w->err == JWB_OK)
@@ -631,9 +632,9 @@ static uint32_t bin32(W *w, int op, uint32_t a, uint32_t b)
     return pure(w, op, R_I32, a, b, JN_NONE, 0, 0);
 }
 
-static uint32_t un(W *w, int op, int rep, uint32_t a) { return pure(w, J_WUN, rep, a, JN_NONE, JN_NONE, (uint32_t)op, 0); }
+static __attribute__((noinline)) uint32_t un(W *w, int op, int rep, uint32_t a) { return pure(w, J_WUN, rep, a, JN_NONE, JN_NONE, (uint32_t)op, 0); }
 
-static void trap_if(W *w, int cc, int wide, uint32_t a, uint32_t b, int kind)
+static __attribute__((noinline)) void trap_if(W *w, int cc, int wide, uint32_t a, uint32_t b, int kind)
 {
     w->barrier++;
     emit(w, J_WTRAPIF, R_NONE, a, b, JN_NONE, (uint32_t)kind, cc | wide << 4);
@@ -851,7 +852,7 @@ static uint32_t select_op(W *w, int t, uint32_t cond, uint32_t a, uint32_t b)
 /* ---- the instance and the memory ---- */
 
 /* A field of the instance that never changes. */
-static uint32_t fixed(W *w, uint32_t off, int kind, int rep) { return pure(w, J_WIL, rep, JN_NONE, JN_NONE, JN_NONE, off, kind | JWM_FIXED); }
+static __attribute__((noinline)) uint32_t fixed(W *w, uint32_t off, int kind, int rep) { return pure(w, J_WIL, rep, JN_NONE, JN_NONE, JN_NONE, off, kind | JWM_FIXED); }
 /* One that may. */
 static uint32_t field(W *w, uint32_t off, int kind, int rep) { return emit(w, J_WIL, rep, JN_NONE, JN_NONE, JN_NONE, off, kind); }
 
@@ -1132,7 +1133,7 @@ static void changes(W *w, uint32_t tab)
         w->m->tables[tab].changed = 1;
 }
 
-static uint32_t helper(W *w, int h, int rep, uint32_t n, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+static __attribute__((noinline)) uint32_t helper(W *w, int h, int rep, uint32_t n, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 {
     uint32_t args[4];
 

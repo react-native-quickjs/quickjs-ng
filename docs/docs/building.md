@@ -47,6 +47,23 @@ Download quickjs-amalgam.zip from [Releases](https://github.com/quickjs-ng/quick
 To enable the std, os and bjson modules, compile quickjs-amalgam.c with
 `-DQJS_BUILD_LIBC`.
 
+## Small builds
+
+`-DCMAKE_BUILD_TYPE=MinSizeRel` optimizes for size (`-Os`) instead of speed. With the register VM and the JIT, clang 19 on x86-64 gives:
+
+| Build | Code and data | Time of five programs, `-O2` = 1 | Interpreter alone, `-O2` = 1 |
+|---|---|---|---|
+| `-O3` | 4.28 MB | 0.90 to 1.05 | 0.97 to 1.00 |
+| `-O2` | 3.92 MB | 1 | 1 |
+| `-Os` | 3.18 MB | 0.98 to 1.11 | 1.04 to 1.09 |
+
+The times are processor cycles of single runs, so differences of a few percent are noise. Machine code that the JIT makes is the same in all
+three; what gets slower is the engine around it.
+
+Take `-Os` where the download counts more than a tenth of the speed. Another 8% (0.25 MB) goes with
+`-DCMAKE_C_FLAGS="-fno-asynchronous-unwind-tables -fno-unwind-tables"`: the tables are only for debuggers, for crash reports that show the
+engine's own C functions, and for C++ exceptions that pass through the engine, which an embedder's functions must not throw anyway.
+
 ## Debug builds
 
 ```bash

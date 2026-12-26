@@ -43,7 +43,7 @@ static uint32_t v2(W *w, int op, uint32_t a, uint32_t b)
         return JN_NONE;
     return ja_wvnative(op) ? vlane(w, op, 0, a, b) : vec_other(w, op, a, b);
 }
-static uint32_t v1(W *w, int op, uint32_t a) { return v2(w, op, a, JN_NONE); }
+static __attribute__((noinline)) uint32_t v1(W *w, int op, uint32_t a) { return v2(w, op, a, JN_NONE); }
 
 /* A constant in all lanes of `bits` bits. */
 static uint32_t vfill(W *w, int bits, uint64_t v)
