@@ -1446,6 +1446,7 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
         if (a->kind == ACC_STORE || a->n == 0 || (!JS_IsUndefined(a->key) && !jit_ref(ctx->rt, &job->co->refs, a->key)))
             continue;
         o->pc = a->pc;
+        o->s.open = JS_VALUE_GET_TAG(a->key) == JS_TAG_STRING && (a->kind == ACC_GET || a->kind == ACC_PUT);
         memcpy(&o->key, &a->key, 8);
         for (k = 0; k < a->n; k++) {
             JJPicWay *w = &o->s.w[o->s.n];
@@ -1453,8 +1454,10 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
             if (a->kind == ACC_INSTOF)          /* the function, then what it inherits from */
                 w->holder = k == 0 ? (const void *)JS_VALUE_GET_OBJ(a->key) : (const void *)a->w[k - 1].sh->proto;
 
-            w->kind = a->kind == ACC_DEFINE && a->w[k].to == NULL ? JP_OWN_W : way[a->kind];
-            w->watched = w->kind == JP_ADD_W;
+            w->kind = a->kind == ACC_DEFINE && a->w[k].to == NULL ? JP_OWN_W : a->kind == ACC_PUT && a->w[k].to != NULL ? JP_ADD_W : way[a->kind];
+            if (a->kind == ACC_PUT && a->w[k].to != NULL && a->w[k].epoch != (uint16_t)ctx->rt->ic_put_epoch)
+                break;
+            w->watched = w->kind == JP_ADD_W && a->kind != ACC_PUT;     /* a store looks at what the object inherits from, a definition does not */
             w->off = a->w[k].off * (uint32_t)sizeof(JSProperty);
             w->mshape = w->hshape = -1;
             w->shape = take_shape(ctx, job, a->w[k].sh);

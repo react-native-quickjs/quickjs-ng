@@ -510,7 +510,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
     } else if (kind != ACC_DEFINE || !JS_IsUndefined(key)) {
         if (JS_VALUE_GET_TAG(key) == JS_TAG_SYMBOL)
             atom = js_symbol_to_atom(ctx, key);
-        else if (kind == ACC_DEFINE && JS_VALUE_GET_TAG(key) == JS_TAG_STRING && JS_VALUE_GET_STRING(key)->atom_type == JS_ATOM_TYPE_STRING)
+        else if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING && (kind == ACC_DEFINE || !p->is_exotic) && JS_VALUE_GET_STRING(key)->atom_type == JS_ATOM_TYPE_STRING)
             atom = js_get_atom_index(rt, JS_VALUE_GET_STRING(key));
         else
             return 0;
@@ -558,9 +558,19 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
         JSProperty *q;
         JSShapeProperty *prs = find_own_property(&q, p, atom);
 
-        if (prs == NULL || (prs->flags & JS_PROP_TMASK) || (kind == ACC_PUT && !(prs->flags & JS_PROP_WRITABLE)))
-            return 0;
-        off = (uint32_t)(q - p->prop);
+        if (prs == NULL && kind == ACC_PUT && JS_VALUE_GET_TAG(key) == JS_TAG_STRING && p->extensible) {
+            /* a new property: where the shape led last time, when nothing it inherits from was in the way */
+            JSPutAddEntry *e = js_putadd_probe(rt, sh, atom);
+
+            if (e == NULL)
+                return 0;
+            to = e->to_shape;
+            off = e->off;
+        } else {
+            if (prs == NULL || (prs->flags & JS_PROP_TMASK) || (kind == ACC_PUT && !(prs->flags & JS_PROP_WRITABLE)))
+                return 0;
+            off = (uint32_t)(q - p->prop);
+        }
     }
     js_fnbc_gc_force_trace(rt, jf->b);
     if (a == NULL) {
@@ -582,6 +592,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
     }
     a->w[a->n].sh = js_dup_shape(sh);
     a->w[a->n].to = to != NULL ? js_dup_shape(to) : NULL;
+    a->w[a->n].epoch = (uint16_t)rt->ic_put_epoch;
     a->w[a->n++].off = off;
     return 1;
 }
@@ -1212,11 +1223,17 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
         break;
     case ROP_get_global:
         PUT(); break;
-    case ROP_get_element: ELEM(PREG(v[1]), PREG(v[2]), NULL); break;
+    case ROP_get_element:
+        ELEM(PREG(v[1]), PREG(v[2]), NULL);
+        if (JS_VALUE_GET_TAG(PREG(v[2])) == JS_TAG_STRING)
+            news += prof_acc(ctx, jf, pc, ACC_GET, PREG(v[1]), PREG(v[2]), JS_ATOM_NULL);
+        break;
     case ROP_put_element: case ROP_put_element_xfer: {
         JSValue val = PREG(v[2]);
 
         ELEM(PREG(v[0]), PREG(v[1]), &val);
+        if (JS_VALUE_GET_TAG(PREG(v[1])) == JS_TAG_STRING)
+            news += prof_acc(ctx, jf, pc, ACC_PUT, PREG(v[0]), PREG(v[1]), JS_ATOM_NULL);
         break;
     }
     case ROP_get_length: {

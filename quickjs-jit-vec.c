@@ -204,7 +204,7 @@ static int pick_op(JGraph *g, const JNode *x)
     const JNode *c = jj_at(g, x->in[0]);
     int less;
 
-    if (x->op != J_LSEL || x->rep != R_I32 || !(x->flags & NF_FUSED) || c->op != J_ICMP)
+    if (x->op != J_LSEL || x->rep != R_I32 || x->aux != JJ_SEL_FUSED || c->op != J_ICMP)
         return -1;
     if (c->aux != JCC_LT && c->aux != JCC_LE && c->aux != JCC_GT && c->aux != JCC_GE)
         return -1;
@@ -538,7 +538,7 @@ static int look(Vec *v)
             continue;                   /* a step; as an index it is read apart */
         if (js && (n->op == J_POLL || (n->op == J_CHECK_OBJ && (n->flags & NF_KNOWN))))
             continue;                   /* the loop as it was looks after a while whether anybody waits; an array is short enough to be done */
-        if (n->op == J_ICMP && jj_at(g, n->next)->op == J_LSEL && (jj_at(g, n->next)->flags & NF_FUSED) && jj_at(g, n->next)->in[0] == x)
+        if (n->op == J_ICMP && jj_at(g, n->next)->op == J_LSEL && (jj_at(g, n->next)->aux == JJ_SEL_FUSED) && jj_at(g, n->next)->in[0] == x)
             continue;                   /* looked at with the select */
         if (n->op == J_LOAD_TA || n->op == J_STORE_TA || n->op == J_LLD || n->op == J_LST) {
             if (!look_mem(v, x))

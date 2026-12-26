@@ -274,7 +274,7 @@ static int allocate(JGraph *g, JAlloc *al)
             }
             if (!(f & OF_POOL) && nin > 0 && ra.hint[c] == JN_NONE && !late)
                 ra.hint[c] = in[0];
-            if (n->op == J_LSEL && (n->flags & NF_FUSED)) {
+            if (n->op == J_LSEL && n->aux == JJ_SEL_FUSED) {
                 /* the comparison is made here; a value may have been loaded in between */
                 use(&ra, jj_at(g, n->in[0])->in[0], p, b);
                 use(&ra, jj_at(g, n->in[0])->in[1], p, b);
