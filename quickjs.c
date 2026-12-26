@@ -57328,6 +57328,12 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
     } else {
         JSValue obj, ret;
         JSFunctionBytecode *nb = js_new_target_bytecode(new_target);
+
+#if QJS_JIT
+        if (b->jit_opt != NULL && !b->jit_first && b->realm == ctx && nb != NULL && js_jit_room(ctx->rt) &&
+            (flags & ~(JS_CALL_FLAG_COPY_ARGV | JS_CALL_FLAG_CONSTRUCTOR)) == 0)
+            return js_jit_construct(ctx, p, (JSValue)new_target, (JSValue *)argv, argc);
+#endif
         /* legacy constructor behavior */
         obj = js_create_from_ctor_cap(ctx, new_target, JS_CLASS_OBJECT,
                                       nb ? nb->inst_inline_cap : 0);
