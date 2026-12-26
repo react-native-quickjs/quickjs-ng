@@ -2439,7 +2439,7 @@ static JSValue js_jit_throw(JSContext *ctx, void **fp)
     int k;
 
     ctx->jit_fp = fp;
-    if (needs_backtrace(rt->current_exception))
+    if (JS_THROW_SEEN(rt))
         build_backtrace(ctx, rt->current_exception, JS_UNDEFINED, NULL, 0, 0, 0);
     if (t->snap == JN_NONE) {
         if (co->framed) {

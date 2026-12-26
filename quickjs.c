@@ -3951,10 +3951,12 @@ static JSValue JS_NewObjectProtoList(JSContext *ctx, JSValueConst proto,
 
 static void js_set_uncatchable_error(JSValueConst val, bool flag);
 
+#if !QJS_EMBED
 static JSValue js_new_callsite(JSContext *ctx, JSCallSiteData *csd);
 struct JSRegBtFrame;
 static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, const struct JSRegBtFrame *fr);
 static void js_new_callsite_data2(JSContext *ctx, JSCallSiteData *csd, const char *filename, int line_num, int col_num);
+#endif
 static int _JS_AddIntrinsicCallSite(JSContext *ctx);
 
 static void JS_SetOpaqueInternal(JSValueConst obj, void *opaque);
@@ -18669,6 +18671,9 @@ JSValue JS_Throw(JSContext *ctx, JSValue obj)
     JSRuntime *rt = ctx->rt;
     JS_FreeValue(ctx, rt->current_exception);
     rt->current_exception = obj;
+#if QJS_EMBED
+    rt->embed.place_waits = true;
+#endif
     return JS_EXCEPTION;
 }
 
@@ -18811,6 +18816,7 @@ fail:
     return b->line_num;
 }
 
+#if !QJS_EMBED
 /* in order to avoid executing arbitrary code during the stack trace
    generation, we only look at simple 'name' properties containing a
    string. */
@@ -18832,6 +18838,7 @@ static const char *get_func_name(JSContext *ctx, JSValueConst func)
         return NULL;
     return JS_ToCString(ctx, val);
 }
+#endif
 
 /* Note: it is important that no exception is returned by this function */
 static bool can_add_backtrace(JSValueConst obj)
@@ -18876,6 +18883,10 @@ static bool can_store_error_stack(JSValueConst obj)
    can take part in a reference cycle and the class needs no mark function. The
    name is captured eagerly because `f.name` is writable and the trace must show
    the name as it was when the Error was constructed. */
+#if QJS_EMBED
+static void js_error_stack_finalizer(JSRuntime *rt, JSValueConst val);
+static void js_error_stack_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func);
+#else
 typedef struct JSErrorStackFrame {
     JSValue func_name;   /* JS_TAG_STRING, or JS_NULL => "<anonymous>" */
     JSAtom filename;     /* JS_ATOM_NULL => "<null>" */
@@ -18924,6 +18935,8 @@ static void js_error_stack_mark(JSRuntime *rt, JSValueConst val,
     }
 }
 
+#endif /* QJS_EMBED */
+
 static const JSClassShortDef js_error_stack_class_def[] = {
     { JS_ATOM_Error, js_error_stack_finalizer, js_error_stack_mark }, /* JS_CLASS_ERROR_STACK */
 };
@@ -18950,6 +18963,7 @@ static JSValue get_func_name_value(JSContext *ctx, JSValueConst func)
     return js_dup(val);
 }
 
+#if !QJS_EMBED
 /* Formats captured frames into the exact byte sequence the eager path produced.
    Consumes nothing; returns JS_NULL where the eager path also yielded NULL on a
    dbuf error. */
@@ -19004,6 +19018,8 @@ static JSValue js_error_stack_format(JSContext *ctx, JSErrorStackData *esd)
     dbuf_free(&dbuf);
     return ret;
 }
+
+#endif /* !QJS_EMBED */
 
 #if QJS_REGVM
 static int regvm_frame_pc(JSRuntime *rt, JSStackFrame *sf,
@@ -19090,6 +19106,16 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
 }
 #endif
 
+#if QJS_EMBED
+static void build_backtrace(JSContext *ctx, JSValueConst error_val, JSValueConst filter_func, const char *filename, int line_num, int col_num,
+                            int backtrace_flags);
+static const char *js_v8_text(const char *fmt, bool *unexpected);
+static int js_unnamed_kind(const char *fmt);
+static const char *js_brief_value(JSContext *ctx, JSValueConst v, char *buf, size_t size);
+/* also for an exception that has a stack: the place of the throw is noted where the frames still are */
+#define JS_THROW_SEEN(rt) ((rt)->embed.place_waits || needs_backtrace((rt)->current_exception))
+#else
+#define JS_THROW_SEEN(rt) needs_backtrace((rt)->current_exception)
 static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                             JSValueConst filter_func, const char *filename,
                             int line_num, int col_num, int backtrace_flags)
@@ -19406,6 +19432,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     rt->in_build_stack_trace = false;
 }
 
+#endif /* QJS_EMBED */
+
 JSValue JS_NewError(JSContext *ctx)
 {
     JSValue obj = JS_NewObjectClass(ctx, JS_CLASS_ERROR);
@@ -19459,8 +19487,20 @@ JS_ThrowError2(JSContext *ctx, JSErrorEnum error_num, bool add_backtrace,
                JS_PRINTF_FORMAT const char *fmt, va_list ap)
 {
     JSValue obj;
+#if QJS_EMBED
+    const int kind = error_num == JS_TYPE_ERROR ? js_unnamed_kind(fmt) : 0;
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+    fmt = js_v8_text(fmt, NULL);
+#endif
 
     obj = JS_MakeError(ctx, error_num, add_backtrace, fmt, ap);
+#if QJS_EMBED
+#pragma GCC diagnostic pop
+    ctx->rt->embed.unnamed = !add_backtrace && kind != 0 && JS_IsObject(obj) ? JS_VALUE_GET_OBJ(obj) : NULL;
+    ctx->rt->embed.unnamed_kind = kind;
+#endif
     if (unlikely(JS_IsException(obj))) {
         /* the error of missing memory was thrown in place of this one, unless this is the one: JS_NULL then, to avoid recursing */
         if (!ctx->rt->in_out_of_memory && js_memory_failed(ctx))
@@ -19649,6 +19689,12 @@ static JSValue JS_ThrowReferenceErrorNotDefined(JSContext *ctx, JSAtom name)
 static JSValue JS_ThrowReferenceErrorUninitialized(JSContext *ctx, JSAtom name)
 {
     char buf[ATOM_GET_STR_BUF_SIZE];
+#if QJS_EMBED
+    if (name == JS_ATOM_this)
+        return JS_ThrowReferenceError(ctx, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
+    if (name != JS_ATOM_NULL)
+        return JS_ThrowReferenceError(ctx, "Cannot access '%s' before initialization", JS_AtomGetStr(ctx, buf, sizeof(buf), name));
+#endif
     return JS_ThrowReferenceError(ctx, "%s is not initialized",
                                   name == JS_ATOM_NULL ? "lexical variable" :
                                   JS_AtomGetStr(ctx, buf, sizeof(buf), name));
@@ -28001,6 +28047,11 @@ static JSValue JS_ToNumberHintFree(JSContext *ctx, JSValue val,
     case JS_TAG_SHORT_BIG_INT:
         if (flag != TON_FLAG_NUMERIC) {
             JS_FreeValue(ctx, val);
+#if QJS_EMBED
+            /* a builtin converts its argument; elsewhere it is mostly the operand of an operator */
+            return JS_ThrowTypeError(ctx, ctx->rt->current_stack_frame && JS_GetFunctionBytecode(ctx->rt->current_stack_frame->cur_func) ?
+                                     "Cannot mix BigInt and other types, use explicit conversions" : "Cannot convert a BigInt value to a number");
+#endif
             return JS_ThrowTypeError(ctx, "cannot convert BigInt to number");
         }
         ret = val;
@@ -31163,6 +31214,17 @@ static __exception int js_operator_in(JSContext *ctx, JSValue *sp)
     op2 = sp[-1];
 
     if (JS_VALUE_GET_TAG(op2) != JS_TAG_OBJECT) {
+#if QJS_EMBED
+        char buf[ATOM_GET_STR_BUF_SIZE], buf2[64];
+
+        atom = JS_ValueToAtom(ctx, op1);
+        if (atom == JS_ATOM_NULL)
+            return -1;
+        JS_ThrowTypeError(ctx, "Cannot use 'in' operator to search for '%s' in %s", JS_AtomGetStr(ctx, buf, sizeof(buf), atom),
+                          js_brief_value(ctx, op2, buf2, sizeof(buf2)));
+        JS_FreeAtom(ctx, atom);
+        return -1;
+#endif
         JS_ThrowTypeError(ctx, "invalid 'in' operand");
         return -1;
     }
@@ -32127,6 +32189,12 @@ static JSValue JS_GetIterator(JSContext *ctx, JSValueConst obj, bool is_async)
     }
     if (!JS_IsFunction(ctx, method)) {
         JS_FreeValue(ctx, method);
+#if QJS_EMBED
+        char buf[64];
+
+        return JS_ThrowTypeError(ctx, JS_IsObject(obj) && !JS_IsFunction(ctx, obj) ? "object is not iterable (cannot read property Symbol(Symbol.iterator))" :
+                                 "%s is not iterable", js_brief_value(ctx, obj, buf, sizeof(buf)));
+#endif
         return JS_ThrowTypeError(ctx, "value is not iterable");
     }
     ret = JS_GetIterator2(ctx, obj, method);
@@ -47540,7 +47608,7 @@ static uint8_t *REGVM_CC regvm_t_unwind(REGVM_ARGS)
 {
     JSValue exc = ctx->rt->current_exception;
 
-    if (needs_backtrace(exc)) {
+    if (JS_THROW_SEEN(ctx->rt)) {
         if (f->sf)
             f->sf->cur_pc = NULL;
         REGVM_CAPTURE_IP();
@@ -52007,7 +52075,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 goto exception;
 
      exception:
-        if (needs_backtrace(rt->current_exception)) {
+        if (JS_THROW_SEEN(rt)) {
             /* A register frame's pc is a register-bytecode pointer, which
                build_backtrace would read as a stack pc: publish nothing, so the
                frame has no line rather than a wrong one. */
@@ -57882,7 +57950,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     }
 #endif /* QJS_REGVM */
  exception:
-    if (needs_backtrace(rt->current_exception)) {
+    if (JS_THROW_SEEN(rt)) {
         sf->cur_pc = pc;
         build_backtrace(ctx, rt->current_exception, JS_UNDEFINED,
                         NULL, 0, 0, 0);
@@ -58871,7 +58939,7 @@ static JSValue js_regvm_generator_end(JSContext *caller_ctx, JSAsyncFunctionStat
         }
     } else {
         /* the position of the throw is in this record, so its trace is taken before the frame moves on */
-        if (needs_backtrace(rt->current_exception))
+        if (JS_THROW_SEEN(rt))
             build_backtrace(ctx, rt->current_exception, JS_UNDEFINED, NULL, 0, 0, 0);
         ip = b->regvm_code;
         throwing = 1;
@@ -60818,6 +60886,9 @@ typedef struct JSParseState {
     JSToken token;
     bool got_lf; /* true if got line feed before the current token */
     const uint8_t *last_ptr;
+#if QJS_EMBED
+    const uint8_t *await_end; /* behind the last `await` that was taken for a variable, as last_ptr gives it */
+#endif
     const uint8_t *buf_start;
     const uint8_t *buf_ptr;
     const uint8_t *buf_end;
@@ -61298,6 +61369,10 @@ static void __attribute((unused)) dump_token(JSParseState *s,
     }
 }
 
+#if QJS_EMBED && !defined(QJS_DISABLE_PARSER)
+static int js_parse_unexpected(JSParseState *s);
+#endif
+
 int JS_PRINTF_FORMAT_ATTR(2, 3) js_parse_error(JSParseState *s, JS_PRINTF_FORMAT const char *fmt, ...)
 {
     JSContext *ctx = s->ctx;
@@ -61307,6 +61382,13 @@ int JS_PRINTF_FORMAT_ATTR(2, 3) js_parse_error(JSParseState *s, JS_PRINTF_FORMAT
     /* what the parser could not remember for want of memory it now takes for a mistake in the source */
     if (s->cur_func && js_memory_failed(ctx))
         return -1;
+#if QJS_EMBED && !defined(QJS_DISABLE_PARSER)
+    bool unexpected = false;
+
+    js_v8_text(fmt, &unexpected);
+    if (unexpected)
+        return js_parse_unexpected(s);
+#endif
     va_start(ap, fmt);
     JS_ThrowError2(ctx, JS_SYNTAX_ERROR, false, fmt, ap);
     va_end(ap);
@@ -61318,6 +61400,9 @@ int JS_PRINTF_FORMAT_ATTR(2, 3) js_parse_error(JSParseState *s, JS_PRINTF_FORMAT
     int err_col_num = s->token.col_num;
     if (s->token.ptr && s->token.ptr >= s->token.line_start)
         err_col_num = (int)(s->token.ptr - s->token.line_start) + 1;
+#if QJS_EMBED
+    err_col_num = s->token.col_num; /* the first line can start in the middle of another */
+#endif
     build_backtrace(ctx, ctx->rt->current_exception, JS_UNDEFINED, s->filename,
                     s->token.line_num, err_col_num, backtrace_flags);
     return -1;
@@ -61327,13 +61412,19 @@ int JS_PRINTF_FORMAT_ATTR(2, 3) js_parse_error(JSParseState *s, JS_PRINTF_FORMAT
 
 static __exception int next_token(JSParseState *s);
 
-static int js_parse_expect(JSParseState *s, int tok)
+/* The token that is there cannot be there. */
+static int js_parse_unexpected(JSParseState *s)
 {
     char buf[ATOM_GET_STR_BUF_SIZE];
 
-    if (s->token.val == tok)
-        return next_token(s);
-
+#if QJS_EMBED
+    if (s->await_end != NULL && s->await_end == s->last_ptr)
+        return js_parse_error(s, "await is only valid in async functions and the top level bodies of modules");
+    if (s->token.val == TOK_ENUM || (s->token.val == TOK_IDENT && s->token.u.ident.is_reserved && s->token.u.ident.atom == JS_ATOM_enum))
+        return js_parse_error(s, "Unexpected reserved word");
+    if (s->token.val == TOK_IDENT && s->token.u.ident.is_reserved)
+        return js_parse_error(s, "Unexpected strict mode reserved word");
+#endif
     switch(s->token.val) {
     case TOK_EOF:
         return js_parse_error(s, "Unexpected end of input");
@@ -61357,6 +61448,25 @@ static int js_parse_expect(JSParseState *s, int tok)
                               (const char *)s->token.ptr);
     }
 }
+
+static int js_parse_expect(JSParseState *s, int tok)
+{
+    if (s->token.val == tok)
+        return next_token(s);
+    return js_parse_unexpected(s);
+}
+
+#if QJS_EMBED
+static int js_parse_redefined(JSParseState *s, JSAtom name)
+{
+    char buf[ATOM_GET_STR_BUF_SIZE];
+
+    return js_parse_error(s, "Identifier '%s' has already been declared", JS_AtomGetStr(s->ctx, buf, sizeof(buf), name));
+}
+#define JS_REDEFINED(s, name, text) js_parse_redefined(s, name)
+#else
+#define JS_REDEFINED(s, name, text) js_parse_error(s, text)
+#endif
 
 static int js_parse_expect_semi(JSParseState *s)
 {
@@ -63381,6 +63491,13 @@ static void emit_source_loc_at(JSParseState *s, int line_num, int col_num)
     bc->size += 9;
 }
 
+/* The next instruction is at the place that V8 gives for it. */
+#if QJS_EMBED
+#define JS_EMIT_AT(s, line, col) emit_source_loc_at(s, line, col)
+#else
+#define JS_EMIT_AT(s, line, col) ((void)0)
+#endif
+
 static void emit_source_loc(JSParseState *s)
 {
     emit_source_loc_at(s, s->token.line_num, s->token.col_num);
@@ -64860,7 +64977,7 @@ static int define_var(JSParseState *s, JSFunctionDef *fd, JSAtom name,
                 if (fd->scope_level == fd->body_scope) {
                 redef_lex_error:
                     /* redefining a scoped var in the same scope: error */
-                    return js_parse_error(s, "invalid redefinition of lexical identifier");
+                    return JS_REDEFINED(s, name, "invalid redefinition of lexical identifier");
                 }
             }
         }
@@ -64869,11 +64986,11 @@ static int define_var(JSParseState *s, JSFunctionDef *fd, JSAtom name,
             fd->scope_level == fd->body_scope &&
             find_arg(ctx, fd, name) >= 0) {
             /* lexical variable redefines a parameter name */
-            return js_parse_error(s, "invalid redefinition of parameter name");
+            return JS_REDEFINED(s, name, "invalid redefinition of parameter name");
         }
 
         if (find_var_in_child_scope(ctx, fd, name, fd->scope_level) >= 0) {
-            return js_parse_error(s, "invalid redefinition of a variable");
+            return JS_REDEFINED(s, name, "invalid redefinition of a variable");
         }
 
         if (fd->is_global_var) {
@@ -64881,7 +64998,7 @@ static int define_var(JSParseState *s, JSFunctionDef *fd, JSAtom name,
             hf = find_global_var(fd, name);
             if (hf && is_child_scope(ctx, fd, hf->scope_level,
                                      fd->scope_level)) {
-                return js_parse_error(s, "invalid redefinition of global identifier");
+                return JS_REDEFINED(s, name, "invalid redefinition of global identifier");
             }
         }
 
@@ -64929,7 +65046,7 @@ static int define_var(JSParseState *s, JSFunctionDef *fd, JSAtom name,
                               false) >= 0) {
        invalid_lexical_redefinition:
             /* error to redefine a var that inside a lexical scope */
-            return js_parse_error(s, "invalid redefinition of lexical identifier");
+            return JS_REDEFINED(s, name, "invalid redefinition of lexical identifier");
         }
         if (fd->is_global_var) {
             JSGlobalVar *hf;
@@ -68022,6 +68139,9 @@ static void optional_chain_test(JSParseState *s, int *poptional_chaining_label,
 /* allowed parse_flags: PF_POSTFIX_CALL */
 static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
 {
+#if QJS_EMBED
+    int at_line = s->token.line_num, at_col = s->token.col_num; /* of the expression, or of its last member */
+#endif
     FuncCallType call_type;
     int optional_chaining_label;
     int import_line_num, import_col_num;
@@ -68189,6 +68309,10 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     JS_FreeAtom(s->ctx, name);
                     return -1;
                 }
+#if QJS_EMBED
+                if (name == JS_ATOM_await)
+                    s->await_end = s->last_ptr;
+#endif
             do_get_var:
                 emit_source_loc_at(s, identifier_line_num, identifier_col_num);
                 emit_op(s, OP_scope_get_var);
@@ -68244,6 +68368,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             if (s->token.val != '(') {
                 /* new operator on an object */
                 emit_op(s, OP_dup);
+                JS_EMIT_AT(s, at_line, at_col);
                 emit_op(s, OP_call_constructor);
                 emit_u16(s, 0);
             } else {
@@ -68290,6 +68415,10 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             emit_op(s, OP_special_object);
             emit_u8(s, OP_SPECIAL_OBJECT_IMPORT_META);
         } else {
+#if QJS_EMBED
+            if (!s->is_module && (s->token.val == TOK_IDENT || s->token.val == TOK_STRING || s->token.val == '{' || s->token.val == '*'))
+                return js_parse_error(s, "Cannot use import statement outside a module");
+#endif
             if (js_parse_expect(s, '('))
                 return -1;
             if (!accept_lparen)
@@ -68540,6 +68669,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 emit_op(s, OP_drop);
 
                 /* apply function call */
+                JS_EMIT_AT(s, at_line, at_col);
                 switch(opcode) {
                 case OP_get_field:
                 case OP_scope_get_private_field:
@@ -68586,6 +68716,8 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 if (next_token(s))
                     return -1;
             emit_func_call:
+                if (!(lift_cpos >= 0 && opcode == OP_scope_get_var && call_type == FUNC_CALL_NORMAL))
+                    JS_EMIT_AT(s, at_line, at_col);
                 switch(opcode) {
                 case OP_get_field:
                 case OP_scope_get_private_field:
@@ -68620,6 +68752,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     } else {
                         if (lift_cpos >= 0 && opcode == OP_scope_get_var && call_type == FUNC_CALL_NORMAL)
                             arg_count = lift_note_call(s, fd, lift_cpos, arg_count);
+                        JS_EMIT_AT(s, at_line, at_col);
                         emit_op(s, OP_call);
                         emit_u16(s, arg_count);
                     }
@@ -68634,6 +68767,10 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             if (next_token(s))
                 return -1;
         parse_property:
+#if QJS_EMBED
+    at_line = s->token.line_num;
+    at_col = s->token.col_num;
+#endif
             if (s->token.val == TOK_PRIVATE_NAME) {
                 /* private class field */
                 if (get_prev_opcode(fd) == OP_get_super) {
@@ -68642,6 +68779,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 if (has_optional_chain) {
                     optional_chain_test(s, &optional_chaining_label, 1);
                 }
+                JS_EMIT_AT(s, at_line, at_col);
                 emit_op(s, OP_scope_get_private_field);
                 emit_atom(s, s->token.u.ident.atom);
                 emit_scope(s, s->cur_func->scope_level);
@@ -68662,6 +68800,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     if (has_optional_chain) {
                         optional_chain_test(s, &optional_chaining_label, 1);
                     }
+                    JS_EMIT_AT(s, at_line, at_col);
                     emit_op(s, OP_get_field);
                     emit_atom(s, s->token.u.ident.atom);
                 }
@@ -68678,6 +68817,10 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             }
             if (next_token(s))
                 return -1;
+#if QJS_EMBED
+    at_line = s->token.line_num;
+    at_col = s->token.col_num;
+#endif
             if (js_parse_expr(s))
                 return -1;
             if (js_parse_expect(s, ']'))
@@ -68685,6 +68828,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             if (prev_op == OP_get_super) {
                 emit_op(s, OP_get_super_value);
             } else {
+                JS_EMIT_AT(s, at_line, at_col);
                 emit_op(s, OP_get_array_el);
             }
         } else {
@@ -68895,8 +69039,12 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
             return js_parse_error(s, "await in default expression");
         if (next_token(s))
             return -1;
+#if QJS_EMBED
+        const int at_line = s->last_line_num, at_col = s->last_col_num;
+#endif
         if (js_parse_unary(s, PF_POW_FORBIDDEN))
             return -1;
+        JS_EMIT_AT(s, at_line, at_col);
         emit_op(s, OP_await);
         s->cur_func->has_await = true;
         parse_flags = 0;
@@ -69569,6 +69717,11 @@ static __exception int emit_break(JSParseState *s, JSAtom name, int is_cont)
         else
             return js_parse_error(s, "break must be inside loop or switch");
     } else {
+#if QJS_EMBED
+        char buf[ATOM_GET_STR_BUF_SIZE];
+
+        return js_parse_error(s, "Undefined label '%s'", JS_AtomGetStr(s->ctx, buf, sizeof(buf), name));
+#endif
         return js_parse_error(s, "break/continue label not found");
     }
 }
@@ -70418,6 +70571,12 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
 
         for (be = s->cur_func->top_break; be; be = be->prev) {
             if (be->label_name == label_name) {
+#if QJS_EMBED
+                char buf[ATOM_GET_STR_BUF_SIZE];
+
+                js_parse_error(s, "Label '%s' has already been declared", JS_AtomGetStr(ctx, buf, sizeof(buf), label_name));
+                goto fail;
+#endif
                 js_parse_error(s, "duplicate label name");
                 goto fail;
             }
@@ -70486,10 +70645,14 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             js_parse_error(s, "line terminator not allowed after throw");
             goto fail;
         }
+#if QJS_EMBED
+        const int at_line = s->last_line_num, at_col = s->last_col_num;
+#endif
         emit_source_loc(s);
         emit_debug(s);
         if (js_parse_expr(s))
             goto fail;
+        JS_EMIT_AT(s, at_line, at_col);
         emit_op(s, OP_throw);
         if (js_parse_expect_semi(s))
             goto fail;
@@ -71122,6 +71285,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 emit_label(s, label_catch2);
                 /* catch value is at TOS, no need to push undefined */
                 emit_goto(s, OP_gosub, label_finally);
+                if (s->token.val == TOK_FINALLY)
+                    JS_EMIT_AT(s, s->token.line_num, s->token.col_num);
                 emit_op(s, OP_throw);
 
             } else if (s->token.val == TOK_FINALLY) {
@@ -71130,6 +71295,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 emit_label(s, label_catch);
                 /* catch value is at TOS, no need to push undefined */
                 emit_goto(s, OP_gosub, label_finally);
+                JS_EMIT_AT(s, s->token.line_num, s->token.col_num);
                 emit_op(s, OP_throw);
             } else {
                 js_parse_error(s, "expecting catch or finally");
@@ -83314,7 +83480,7 @@ QJS_AOT_STUB JSValue qjs_aot_unwind(JSContext *ctx, JSRegRun *f, JSValue *fr,
     f->nctl = 0; /* drop the handlers so the exception cannot be caught */
     return JS_EXCEPTION;
 #endif
-    if (needs_backtrace(rt->current_exception)) {
+    if (JS_THROW_SEEN(rt)) {
         f->sf->cur_pc = NULL;
         build_backtrace(ctx, rt->current_exception, JS_UNDEFINED,
                         NULL, 0, 0, 0);
@@ -83595,7 +83761,7 @@ aot_call_record(JSContext *caller_ctx, JSObject *co, JSFunctionBytecode *cb,
         REGVM_ENTER(cb->regvm_code + hpc, rec->fr, rec, cb->realm);
         ret = rec->ret;
     }
-    if (JS_IsException(ret) && needs_backtrace(rt->current_exception)) {
+    if (JS_IsException(ret) && JS_THROW_SEEN(rt)) {
         sf->cur_pc = NULL;
         build_backtrace(cb->realm, rt->current_exception, JS_UNDEFINED, NULL, 0, 0, 0);
     }
@@ -99006,6 +99172,10 @@ static __exception int js_parse_function_params(JSParseState *s, JSFunctionDef *
         }
         if ((func_type == JS_PARSE_FUNC_GETTER && fd->arg_count != 0) ||
             (func_type == JS_PARSE_FUNC_SETTER && fd->arg_count != 1)) {
+#if QJS_EMBED
+            js_parse_error(s, func_type == JS_PARSE_FUNC_GETTER ? "Getter must not have any formal parameters." : "Setter must have exactly one formal parameter.");
+            return -1;
+#endif
             js_parse_error(s, "invalid number of arguments for getter or setter");
             return -1;
         }
@@ -105970,6 +106140,12 @@ static int check_function(JSContext *ctx, JSValueConst obj)
 {
     if (likely(JS_IsFunction(ctx, obj)))
         return 0;
+#if QJS_EMBED
+    char buf[64];
+
+    JS_ThrowTypeError(ctx, "%s is not a function", js_brief_value(ctx, obj, buf, sizeof(buf)));
+    return -1;
+#endif
     JS_ThrowTypeErrorNotAFunction(ctx);
     return -1;
 }
@@ -109004,6 +109180,10 @@ static JSValue js_error_toString(JSContext *ctx, JSValueConst this_val,
     return JS_ConcatString(ctx, name, msg);
 }
 
+#if QJS_EMBED
+static JSValue js_embed_error_stack(JSContext *ctx, JSValueConst error);
+#endif
+
 static JSValue js_error_get_stack(JSContext *ctx, JSValueConst this_val)
 {
     JSObject *p;
@@ -109013,6 +109193,9 @@ static JSValue js_error_get_stack(JSContext *ctx, JSValueConst this_val)
     p = JS_VALUE_GET_OBJ(this_val);
     if (p->class_id != JS_CLASS_ERROR)
         return JS_UNDEFINED;
+#if QJS_EMBED
+    return js_embed_error_stack(ctx, this_val);
+#else
     /* Format once and replace the slot with the string: two reads of .stack
        must return the same bytes and the frames are gone by then. */
     if (JS_VALUE_GET_TAG(p->u.object_data) == JS_TAG_OBJECT) {
@@ -109032,6 +109215,7 @@ static JSValue js_error_get_stack(JSContext *ctx, JSValueConst this_val)
     if (JS_VALUE_GET_TAG(p->u.object_data) == JS_TAG_UNINITIALIZED)
         return JS_UNDEFINED; /* what Error.prepareStackTrace answered */
     return js_dup(p->u.object_data);
+#endif
 }
 
 static JSValue js_error_set_stack(JSContext *ctx, JSValueConst this_val,
@@ -109089,6 +109273,7 @@ static JSValue js_error_set_stackTraceLimit(JSContext *ctx, JSValueConst this_va
 {
     if (JS_IsUndefined(this_val) || JS_IsNull(this_val))
         return JS_ThrowTypeErrorNotAnObject(ctx);
+    JS_FreeValue(ctx, ctx->error_stack_trace_limit);
     ctx->error_stack_trace_limit = js_dup(value);
     return JS_UNDEFINED;
 }
@@ -109120,6 +109305,10 @@ static JSValue js_error_capture_stack_trace(JSContext *ctx, JSValueConst this_va
     if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return JS_ThrowTypeErrorNotAnObject(ctx);
     build_backtrace(ctx, v, argv[1], NULL, 0, 0, JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL|JS_BACKTRACE_FLAG_FILTER_FUNC);
+#if QJS_EMBED
+    if (JS_HasException(ctx))
+        return JS_EXCEPTION;
+#endif
     return JS_UNDEFINED;
 }
 
@@ -130672,6 +130861,9 @@ static int JS_PRINTF_FORMAT_ATTR(2, 3) js_throw_URIError(JSContext *ctx, JS_PRIN
 {
     va_list ap;
 
+#if QJS_EMBED
+    fmt = "URI malformed";
+#endif
     va_start(ap, fmt);
     JS_ThrowError(ctx, JS_URI_ERROR, fmt, ap);
     va_end(ap);
@@ -137495,6 +137687,43 @@ static void insert_weakref_record(JSRuntime *rt, JSValueConst target,
 
 /* CallSite */
 
+#if QJS_EMBED
+static void js_callsite_finalizer(JSRuntime *rt, JSValueConst val);
+static void js_callsite_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func);
+static JSValue js_callsite_get(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
+
+enum {
+    JS_SITE_LINE, JS_SITE_COLUMN, JS_SITE_ENCLOSING_LINE, JS_SITE_ENCLOSING_COLUMN, JS_SITE_FILE, JS_SITE_URL, JS_SITE_FUNCTION, JS_SITE_NAME,
+    JS_SITE_POSITION, JS_SITE_PROMISE_INDEX, JS_SITE_ORIGIN, JS_SITE_NULL, JS_SITE_THIS, JS_SITE_HASH, JS_SITE_IS_ASYNC, JS_SITE_IS_CONSTRUCTOR,
+    JS_SITE_IS_EVAL, JS_SITE_IS_NATIVE, JS_SITE_IS_PROMISE_ALL, JS_SITE_IS_TOPLEVEL, JS_SITE_TEXT,
+};
+
+static const JSCFunctionListEntry js_callsite_proto_funcs[] = {
+    JS_CFUNC_MAGIC_DEF("getColumnNumber", 0, js_callsite_get, JS_SITE_COLUMN),
+    JS_CFUNC_MAGIC_DEF("getEnclosingColumnNumber", 0, js_callsite_get, JS_SITE_ENCLOSING_COLUMN),
+    JS_CFUNC_MAGIC_DEF("getEnclosingLineNumber", 0, js_callsite_get, JS_SITE_ENCLOSING_LINE),
+    JS_CFUNC_MAGIC_DEF("getEvalOrigin", 0, js_callsite_get, JS_SITE_ORIGIN),
+    JS_CFUNC_MAGIC_DEF("getFileName", 0, js_callsite_get, JS_SITE_FILE),
+    JS_CFUNC_MAGIC_DEF("getFunction", 0, js_callsite_get, JS_SITE_FUNCTION),
+    JS_CFUNC_MAGIC_DEF("getFunctionName", 0, js_callsite_get, JS_SITE_NAME),
+    JS_CFUNC_MAGIC_DEF("getLineNumber", 0, js_callsite_get, JS_SITE_LINE),
+    JS_CFUNC_MAGIC_DEF("getMethodName", 0, js_callsite_get, JS_SITE_NULL),
+    JS_CFUNC_MAGIC_DEF("getPosition", 0, js_callsite_get, JS_SITE_POSITION),
+    JS_CFUNC_MAGIC_DEF("getPromiseIndex", 0, js_callsite_get, JS_SITE_PROMISE_INDEX),
+    JS_CFUNC_MAGIC_DEF("getScriptNameOrSourceURL", 0, js_callsite_get, JS_SITE_URL),
+    JS_CFUNC_MAGIC_DEF("getScriptHash", 0, js_callsite_get, JS_SITE_HASH),
+    JS_CFUNC_MAGIC_DEF("getThis", 0, js_callsite_get, JS_SITE_THIS),
+    JS_CFUNC_MAGIC_DEF("getTypeName", 0, js_callsite_get, JS_SITE_NULL),
+    JS_CFUNC_MAGIC_DEF("isAsync", 0, js_callsite_get, JS_SITE_IS_ASYNC),
+    JS_CFUNC_MAGIC_DEF("isConstructor", 0, js_callsite_get, JS_SITE_IS_CONSTRUCTOR),
+    JS_CFUNC_MAGIC_DEF("isEval", 0, js_callsite_get, JS_SITE_IS_EVAL),
+    JS_CFUNC_MAGIC_DEF("isNative", 0, js_callsite_get, JS_SITE_IS_NATIVE),
+    JS_CFUNC_MAGIC_DEF("isPromiseAll", 0, js_callsite_get, JS_SITE_IS_PROMISE_ALL),
+    JS_CFUNC_MAGIC_DEF("isToplevel", 0, js_callsite_get, JS_SITE_IS_TOPLEVEL),
+    JS_CFUNC_MAGIC_DEF("toString", 0, js_callsite_get, JS_SITE_TEXT),
+    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "CallSite", JS_PROP_CONFIGURABLE ),
+};
+#else
 static void js_callsite_finalizer(JSRuntime *rt, JSValueConst val)
 {
     JSCallSiteData *csd = JS_GetOpaque(val, JS_CLASS_CALL_SITE);
@@ -137642,6 +137871,8 @@ static const JSCFunctionListEntry js_callsite_proto_funcs[] = {
     JS_CFUNC_MAGIC_DEF("getLineNumber", 0, js_callsite_getnumber, offsetof(JSCallSiteData, line_num)),
     JS_PROP_STRING_DEF("[Symbol.toStringTag]", "CallSite", JS_PROP_CONFIGURABLE ),
 };
+
+#endif /* QJS_EMBED */
 
 static const JSClassShortDef js_callsite_class_def[] = {
     { JS_ATOM_CallSite, js_callsite_finalizer, js_callsite_mark }, /* JS_CLASS_CALL_SITE */

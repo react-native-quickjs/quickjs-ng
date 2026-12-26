@@ -7,6 +7,14 @@
 #error QJS_EMBED needs the register VM and NaN boxed values
 #endif
 
+/* Where something is in the code. The line and column are looked up in `bc` when they are needed, or are here. */
+typedef struct JSThrowPlace {
+    struct JSFunctionBytecode *bc; /* counted, or NULL */
+    uint32_t key;
+    struct JSObject *script; /* counted; not needed with `bc` */
+    int line, col;           /* from 1; 0: there is no place, unless there is `bc` */
+} JSThrowPlace;
+
 /* A script or module that was compiled for the host. It belongs to an object of the class JS_CLASS_SCRIPT, which each of its functions holds a
    count of, so that the collector sees what the host's data refers to. */
 typedef struct JSScript {
@@ -17,6 +25,9 @@ typedef struct JSScript {
     int line_offset, column_offset;
     uint32_t host_hash;
     bool is_module, is_eval;
+    bool ascii;           /* the text has no other characters */
+    JSValue eval_name;    /* of an `eval`: the function that called it, a string or null, and where */
+    JSThrowPlace eval_place;
     JSAtom filename; /* the name as the functions have it */
     struct JSSourceText *text; /* counted. NULL: not known, as for the code of an `eval` */
     int skip, skip_end; /* what was put before and after the host's text */
@@ -79,8 +90,10 @@ typedef struct JSEmbedRT {
     void *prepare_opaque;
     /* the last value thrown that is no error object, and where that was */
     JSValue thrown;
-    struct JSObject *thrown_script;
-    int thrown_line, thrown_col;
+    JSThrowPlace thrown_place;
+    bool place_waits;         /* something was thrown, and no frame was left since */
+    int unnamed_kind;         /* js_unnamed_kind */
+    struct JSObject *unnamed; /* the error whose message still needs a name, not counted */
 
     uint32_t attention; /* JS_ATT_x; any thread writes it */
     JSInterruptRequest *requests, **requests_end; /* under js_embed_mutex */

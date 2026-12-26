@@ -79,6 +79,8 @@ static void js_script_place(const JSScript *s, size_t pos, int *line, int *colum
 
 /* ---- the record of a script ---- */
 
+static void js_place_in_script(JSContext *ctx, JSObject *script);
+
 /* The value of the last comment `//# name=value` in the text, or undefined */
 static void js_magic_comments(JSContext *ctx, const char *text, size_t len, JSValue *source_url, JSValue *map_url)
 {
@@ -150,6 +152,20 @@ static JSSourceText *js_embed_text(JSContext *ctx, const QJSSource *src, const c
     return t;
 }
 
+static bool js_has_high_byte(const char *p, size_t len)
+{
+    uint64_t w, any = 0;
+    size_t i;
+
+    for (i = 0; i + 8 <= len; i += 8) {
+        memcpy(&w, p + i, 8);
+        any |= w;
+    }
+    for (; i < len; i++)
+        any |= (uint64_t)(uint8_t)p[i] << 56;
+    return (any & 0x8080808080808080u) != 0;
+}
+
 /* The record of a new script, whose text it takes over. */
 static JSObject *js_new_script(JSContext *ctx, JSSourceText *text, JSValueConst name)
 {
@@ -166,8 +182,9 @@ static JSObject *js_new_script(JSContext *ctx, JSSourceText *text, JSValueConst 
     s->obj = p;
     s->id = ++rt->embed.last_script_id;
     s->name = js_dup(name);
-    s->source_url = s->source_map_url = s->host_data = JS_UNDEFINED;
+    s->source_url = s->source_map_url = s->host_data = s->eval_name = JS_UNDEFINED;
     s->text = text;
+    s->ascii = !text || !js_has_high_byte(text->buf, text->len);
     if (JS_IsString(name) || JS_IsNumber(name))
         str = JS_ToCString(ctx, name);
     s->filename = JS_NewAtom(ctx, str ? str : "<anonymous>");
@@ -287,8 +304,8 @@ JSValue JS_GetScriptSource(JSContext *ctx, int script_id)
     return text ? JS_NewStringLen(ctx, text, len) : JS_UNDEFINED;
 }
 
-/* The script of the code that runs: of the innermost frame that has one */
-static JSObject *js_running_script(JSContext *ctx)
+/* The script of the code that runs: of the innermost frame that has one. *name and *place: of that frame */
+static JSObject *js_running_frame(JSContext *ctx, JSValue *name, JSThrowPlace *place)
 {
     JSRegBtFrame bt[16];
     int i, n = regvm_fill_backtrace_frames(ctx->rt, bt, countof(bt));
@@ -296,15 +313,29 @@ static JSObject *js_running_script(JSContext *ctx)
     for (i = 0; i < n; i++) {
         JSFunctionBytecode *b = bt[i].bc ? bt[i].bc : js_code_of(bt[i].func);
 
-        if (b && b->script)
-            return b->script;
+        if (!b || !b->script)
+            continue;
+        if (place && bt[i].rpc >= 0) {
+            *name = b->func_name != JS_ATOM_NULL && b->func_name != JS_ATOM__eval_ ? JS_AtomToString(ctx, b->func_name) : JS_NULL;
+            place->bc = bt[i].program ? bt[i].program : b;
+            js_dup(JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, place->bc));
+            place->key = bt[i].rpc;
+        }
+        return b->script;
     }
     return NULL;
 }
 
+static JSObject *js_running_script(JSContext *ctx)
+{
+    return js_running_frame(ctx, NULL, NULL);
+}
+
 static JSObject *js_embed_eval_script(JSContext *ctx, const char *text, size_t len)
 {
-    JSObject *from = ctx->rt->embed.last_script_id != 0 ? js_running_script(ctx) : NULL, *p;
+    JSValue name = JS_NULL;
+    JSThrowPlace place = { 0 };
+    JSObject *from = ctx->rt->embed.last_script_id != 0 ? js_running_frame(ctx, &name, &place) : NULL, *p;
     JSScript *s;
 
     if (!from)
@@ -312,9 +343,13 @@ static JSObject *js_embed_eval_script(JSContext *ctx, const char *text, size_t l
     p = js_new_script(ctx, NULL, JS_UNDEFINED);
     if (!p) {
         JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, name);
+        js_place_free(ctx->rt, &place);
         return NULL;
     }
     s = js_script_of(p);
+    s->eval_name = name;
+    s->eval_place = place;
     s->is_eval = true;
     s->module = js_script_of(from)->module;
     s->host_data = js_dup(js_script_of(from)->host_data);
@@ -646,8 +681,10 @@ static JSValue js_embed_compile(JSContext *ctx, JSObject *obj, QJSCode *code, in
         e->next_script = NULL;
         e->column = 0;
         JS_FreeCString(ctx, filename);
-        if (JS_IsException(v))
+        if (JS_IsException(v)) {
+            js_place_in_script(ctx, obj);
             return v;
+        }
         if (kind == JS_CODE_MODULE && js_make_requests(ctx, JS_VALUE_GET_PTR(v), true)) {
             js_free_module_def(ctx, JS_VALUE_GET_PTR(v));
             return JS_EXCEPTION;

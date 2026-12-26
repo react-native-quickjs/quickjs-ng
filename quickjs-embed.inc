@@ -537,6 +537,8 @@ JSValue JS_ConstructFromHost(JSContext *ctx, JSValueConst func, JSValueConst new
 
 /* ---- classes, start and end ---- */
 
+static void js_place_free(JSRuntime *rt, JSThrowPlace *p);
+
 static void js_script_finalizer(JSRuntime *rt, JSValueConst val)
 {
     JSScript *s = JS_VALUE_GET_OBJ(val)->u.opaque;
@@ -548,6 +550,8 @@ static void js_script_finalizer(JSRuntime *rt, JSValueConst val)
     JS_FreeValueRT(rt, s->source_url);
     JS_FreeValueRT(rt, s->source_map_url);
     JS_FreeValueRT(rt, s->host_data);
+    JS_FreeValueRT(rt, s->eval_name);
+    js_place_free(rt, &s->eval_place);
     JS_FreeAtomRT(rt, s->filename);
     js_free_source_text(rt, s->text);
     js_free_rt(rt, s->code);
@@ -563,6 +567,8 @@ static void js_script_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_fu
     JS_MarkValue(rt, s->name, mark_func);
     JS_MarkValue(rt, s->source_map_url, mark_func);
     JS_MarkValue(rt, s->host_data, mark_func);
+    if (s->eval_place.bc)
+        JS_MarkValue(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, s->eval_place.bc), mark_func);
 }
 
 static int js_embed_classes(JSRuntime *rt)
@@ -623,9 +629,7 @@ static void js_embed_release(JSRuntime *rt)
     e->continuation = JS_UNDEFINED;
     JS_FreeValueRT(rt, e->thrown);
     e->thrown = JS_UNINITIALIZED;
-    if (e->thrown_script)
-        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, e->thrown_script));
-    e->thrown_script = NULL;
+    js_place_free(rt, &e->thrown_place);
     js_mutex_lock(&js_embed_mutex);
     while ((r = e->requests) != NULL) {
         e->requests = r->next;
