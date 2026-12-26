@@ -3301,7 +3301,8 @@ struct JSObject {
     /* byte sizes: 40/48/72 */
 };
 
-_Static_assert(sizeof(((JSObject *)0)->u.array) <= sizeof(((JSObject *)0)->u.func),
+/* in a 32-bit program the object is larger than that */
+_Static_assert(sizeof(void *) < 8 || sizeof(((JSObject *)0)->u.array) <= sizeof(((JSObject *)0)->u.func),
                "u.array outgrew u.func");
 
 /* Array storage kinds. With QJS_PACKED_ARRAYS off every array is generic (a JSValue array) and
@@ -4153,7 +4154,7 @@ __attribute__((destructor)) static void spl_cnt_dump(void){ static const char *n
 #else
 #define Y_BASE 0x400000000000ull
 #endif
-#ifdef Y_OFF
+#if defined(Y_OFF) || UINTPTR_MAX == UINT32_MAX
 #define Y_REG(p) 0
 #else
 #define Y_REG(p) (((uintptr_t)(p) >> 30) == (Y_BASE >> 30))
@@ -6445,7 +6446,7 @@ typedef struct YChunk { uint8_t *bump; uint32_t live; uint8_t ymode; uint8_t rec
 typedef uint64_t YOcc[Y_OCC_WORDS];
 #define Y_OCC_SZ (Y_REGION_SZ / 65536 * sizeof(YOcc))
 typedef struct YCls { uint8_t *bump, *end; uint64_t hdrw; uint32_t stride, ready; uint8_t *run0; YChunk *cur; YChunk **rec; uint32_t rec_n, rec_cap; } YCls;
-_Static_assert(sizeof(YCls) == 64, "YCls size matches the prelude");
+_Static_assert(sizeof(void *) < 8 || sizeof(YCls) == 64, "YCls size matches the prelude");
 /* size classes: 0..4 plain objects of that many inline fields, 5..12 young arrays (4 + count), 16..19 plain objects of 5..8 fields (11 + room), as compiled class instances,
    13..15 function objects with room for 4, 8 and 12 words behind them: properties and captured variables, or what a bound function binds,
    20..23 plain objects of up to 12, 16, 24 and 31 fields (y_plain_cls), 21..23 also function objects with more words (jit_room_class), 24..27 match results with room for 2, 4, 6 and 8 captures */
@@ -6586,8 +6587,8 @@ static inline unsigned long long JS_PLAIN_GCBYTE(void)
 }
 /* the scan's counters (printed for a debug run): per thread, as the scan's state is */
 static _Thread_local uint64_t ss_stat[8];
-static_assert(offsetof(JSObject, arr_kind) == 21, "young flag byte");
-#define Y_KIND(p) (((uint8_t *)(p))[21])
+static_assert(sizeof(void *) < 8 || offsetof(JSObject, arr_kind) == 21, "young flag byte");
+#define Y_KIND(p) (((uint8_t *)(p))[offsetof(JSObject, arr_kind)])
 static inline int y_is(const void *p) { unsigned m; if (!Y_REG(p)) return 0; m = ((YChunk *)((uintptr_t)p & ~(uintptr_t)65535))->ymode; return m == 1 || (m == 2 && Y_KIND(p) == 0x80); }
 #define Y_IS(p) y_is(p)
 /* The table of roots is full and there is no memory for a larger one: each cell that is a root now stays once. A cell without a counted reference is
@@ -6774,7 +6775,7 @@ static int y_region_map(void)
 
     if (state != 0)
         return state == 1;
-#if JS_HAVE_MMAP
+#if JS_HAVE_MMAP && UINTPTR_MAX > UINT32_MAX    /* a 32-bit program has no room for the range, and no nursery */
     r = mmap((void *)Y_BASE, Y_REGION_SZ + Y_OCC_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
     if (r != (void *)Y_BASE) {
         if (r != MAP_FAILED)
@@ -6823,9 +6824,9 @@ static YChunk *y_region_take(YNursery *yn)
    heap is small has the nursery collected long before it is full, and with it objects that would have died there. */
 static inline void y_marks_move(JSRuntime *rt, ptrdiff_t by)
 {
-    if (rt->malloc_gc_threshold < ((size_t)1 << 60) && rt->malloc_gc_threshold > (size_t)y_chunk_sz)
+    if (rt->malloc_gc_threshold < (SIZE_MAX >> 4) && rt->malloc_gc_threshold > (size_t)y_chunk_sz)
         rt->malloc_gc_threshold += by;
-    if (rt->drc_malloc_mark < ((size_t)1 << 60) && rt->drc_malloc_mark > (size_t)y_chunk_sz)
+    if (rt->drc_malloc_mark < (SIZE_MAX >> 4) && rt->drc_malloc_mark > (size_t)y_chunk_sz)
         rt->drc_malloc_mark += by;
 }
 int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long gcw)

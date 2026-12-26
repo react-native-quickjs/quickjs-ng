@@ -57,6 +57,8 @@ build() { # CONFIGURATION
         # only code compiled beforehand, as an app has it where the system allows no other
         ahead) set -- -DQJS_JIT=ON -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON;;
         android) target=qjs; set -- "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DQJS_JIT=ON -DQJS_WASM=ON;;
+        # the 32-bit phones: the stack VM
+        android-32) target=qjs; flags=; set -- "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=armeabi-v7a -DANDROID_PLATFORM=android-24;;
         # Intl, the text encodings, the debugger protocol, Node-API, the programs of bench/ and tools/, and their tests
         modules) flags=; set -- $extras;;
         modules-asan) flags="-O1 -g1"; set -- $extras $asan;;
@@ -76,7 +78,7 @@ if [ "$1" = --build ]; then
 fi
 if [ $# = 0 ]; then
     case $sys-$(uname -m) in
-        Linux-x86_64) set -- stack stack-asan register-asan jit jit-asan jit-checks ahead embed embed-asan android modules modules-asan modules-android;;
+        Linux-x86_64) set -- stack stack-asan register-asan jit jit-asan jit-checks ahead embed embed-asan android android-32 modules modules-asan modules-android;;
         Linux-*) set -- stack-options register register-plain jit jit-checks jit-minimal modules;;
         Darwin-*) set -- stack register jit jit-checks ios modules;;
         *) set -- stack register;;
@@ -89,7 +91,7 @@ for name in "$@"; do
     [ -f "$b/built" ] || { fail build; grep -E "error:|undefined symbol|unresolved|Error at" "$b/build.log" | sort -u | head -60; tail -25 "$b/build.log"; continue; }
     echo "  $(cat "$b/built")"
     case $name in
-        android|ios|modules-android) ;;
+        android|android-32|ios|modules-android) ;;
         modules*|intl-*) run "modules" modules;;
         jit-asan)
             run "API" "$b/api-test$exe"
