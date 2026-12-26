@@ -88,6 +88,9 @@ typedef struct JWMemory {
     uint8_t has_max, wide;
     struct list_head users;         /* JWMemUser */
     JSValue buffer;                 /* of the object */
+#if QJS_EMBED
+    QJSStore *map, *view;           /* NULL until the host asks for the buffer's store: who has the addresses then, and that store */
+#endif
 } JWMemory;
 
 typedef struct JWTable {
@@ -677,6 +680,7 @@ static void jw_guard(void)
     if (!jw_guarded && jw_unit_state() == JS_WASM_UNIT_USED) {
         uint64_t k;
 
+        /* a module without functions has no code, and the next module's starts at the same address */
         for (k = 0; k < qjs_wasm_unit.n; k++)
             if (qjs_wasm_unit.v[k].size != 0)
                 jw_span_add((uintptr_t)qjs_wasm_unit.v[k].code, (uintptr_t)qjs_wasm_unit.v[k].code + qjs_wasm_unit.v[k].size);
@@ -1938,6 +1942,12 @@ static void jw_memory_put(JSRuntime *rt, JWMemory *m)
     if (--m->refs != 0)
         return;
     rt->wasm->nmems--;
+#if QJS_EMBED
+    JS_StoreUnref(m->view);
+    if (m->map != NULL)
+        JS_StoreUnref(m->map);
+    else
+#endif
     munmap(m->base - JW_FRONT, m->reserved + JW_FRONT);
     js_free_rt(rt, m);
 }
@@ -2021,6 +2031,10 @@ static void jw_memory_detach(JSContext *ctx, JWMemory *m)
     JSValue b = m->buffer;
 
     m->buffer = JS_UNDEFINED;
+#if QJS_EMBED
+    JS_StoreUnref(m->view);         /* it has the old length */
+    m->view = NULL;
+#endif
     if (!JS_IsUndefined(b)) {
         JS_DetachArrayBuffer(ctx, b);
         JS_FreeValue(ctx, b);

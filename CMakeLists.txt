@@ -523,6 +523,14 @@ add_executable(embed-test
 target_compile_definitions(embed-test PRIVATE ${qjs_defines})
 target_link_libraries(embed-test PRIVATE qjs)
 
+if(QJS_EMBED AND NOT WIN32)
+    add_executable(embed-mem-test
+        tests/embed_mem.c
+    )
+    target_compile_definitions(embed-mem-test PRIVATE ${qjs_defines})
+    target_link_libraries(embed-mem-test PRIVATE qjs Threads::Threads)
+endif()
+
 add_executable(lre-test
     lre-test.c
     libregexp.c

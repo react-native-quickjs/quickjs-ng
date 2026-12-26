@@ -1370,12 +1370,19 @@ static void shared_array_buffer_growth(void)
     assert(JS_VALUE_GET_BOOL(ret));
     JS_FreeValue(ctx, ret);
 
+#if defined(QJS_EMBED) && QJS_EMBED
+    // the engine has memory for shared buffers of its own
+    ret = eval(ctx, "new SharedArrayBuffer(16, { maxByteLength: 16384 }).grow(16384)");
+    assert(!JS_IsException(ret));
+    (void)exception;
+#else
     ret = eval(ctx, "new SharedArrayBuffer(16, { maxByteLength: 16384 })");
     assert(JS_IsException(ret));
     assert(JS_HasException(ctx));
     exception = JS_GetException(ctx);
     assert(JS_IsError(exception));
     JS_FreeValue(ctx, exception);
+#endif
 
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);

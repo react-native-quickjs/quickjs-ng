@@ -698,7 +698,10 @@ JS_EXTERN bool JS_StoreIsShared(const QJSStore *s);
 JS_EXTERN bool JS_StoreIsResizable(const QJSStore *s);
 /* The buffer takes a count of its own. */
 JS_EXTERN JSValue JS_NewArrayBufferFromStore(JSContext *ctx, QJSStore *s);
-/* A new count. NULL if the buffer is detached. Works for every buffer. */
+/* A new count. NULL if the buffer is detached. Works for every buffer. The
+   store of a buffer whose memory the program gave with a realloc function
+   (JS_NewArrayBuffer) calls that function: let go of it on the runtime's thread
+   and before the runtime is freed. The other stores may outlive it. */
 JS_EXTERN QJSStore *JS_GetArrayBufferStore(JSContext *ctx, JSValueConst buffer);
 
 typedef struct QJSBufferInfo {
@@ -716,6 +719,7 @@ typedef struct QJSViewInfo {
     int type;                  /* JSTypedArrayEnum, -1: DataView */
 } QJSViewInfo;
 JS_EXTERN void JS_GetViewInfo(JSValueConst view, QJSViewInfo *out);
+/* `length`: in elements, for a DataView in bytes. */
 JS_EXTERN JSValue JS_NewTypedArrayView(JSContext *ctx, JSValueConst buffer,
                                        size_t offset, size_t length, int type);
 JS_EXTERN void JS_SetDetachKey(JSContext *ctx, JSValueConst buffer,

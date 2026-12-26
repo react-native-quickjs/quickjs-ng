@@ -1042,7 +1042,7 @@ static void take_getter(JSContext *ctx, JSJitJob *job, JSObject *f, JJPicWay *w)
 
         if (c == (const void *)js_dataview_get_byteLength)
             w->nat = NK_VIEWLEN;
-        else if (c == (const void *)js_array_buffer_get_byteLength)     /* a detached buffer has the length 0 */
+        else if (c == (const void *)js_array_buffer_get_byteLength && !(QJS_EMBED && f->u.cfunc.magic == JS_CLASS_SHARED_ARRAY_BUFFER))     /* a detached buffer has the length 0 */
             w->nat = NK_FIELD | TA_I32 << 8, w->field = (uint32_t)f->u.cfunc.magic << 16 | (uint32_t)offsetof(JSArrayBuffer, byte_length);
     }
 }
