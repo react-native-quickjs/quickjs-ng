@@ -51,6 +51,7 @@
 #define JIT_BASE_WORK       150000  /* bytes of register code begun by calls, after which a function in baseline code is hot whether or not a poll met it */
 #define JIT_EARLY_POLLS     24      /* polls after which code made too early is made again, */
 #define JIT_MAX_EARLY       3       /* and how often */
+#define JIT_FORIN_SPARES 4
 #define JIT_LITS            64      /* regexp literals whose object is shared */
 #define JIT_SELF_EXITS      40      /* exits in them before a function calls the builtins instead */
 #define JIT_MAX_SELFS       8       /* times the JS versions of array builtins are made, each time for another realm */
@@ -276,9 +277,11 @@ typedef struct JSJit {
     uint8_t lits_busy;
     JSVarRef **cells;               /* homes of captured variables that compiled code made and may still name: a count is held for each */
     uint32_t ncells, ccells, nseen;
-    JSValue forin_spare;            /* the iterator of a for-in that has ended, for the next one; or undefined */
     uint16_t objsite[512];          /* nursery records of the places that make an empty object, by a hash of the place */
     JSValue step_out[JJ_STEP_REGS]; /* results of a helper that has more than one; read at once */
+    JSValue forin_spare[JIT_FORIN_SPARES]; /* iterators of for-in loops that have ended, for the next ones, or undefined: loops inside each other
+                                       take one each. Behind step_out, by whose address compiled code finds the first. One keeps its last object until
+                                       it is used again or the next reconcile */
     struct JSJitTpls *tpls;
     /* the compiler's thread */
     struct JSJitJob *jobs, *todo, *done, *free;

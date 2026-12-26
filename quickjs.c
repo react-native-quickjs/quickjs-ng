@@ -1496,6 +1496,7 @@ static int ss_src; static void regvm_fl_roots(JSRuntime *rt, JSRegRootFn fn, voi
 /* The slots of optimized code's frames that hold values. */
 static void js_jit_roots(JSRuntime *rt, JSRegRootFn fn, void *opaque);
 static void js_jit_cells_look(JSRuntime *rt);
+static void js_jit_forin_rest(JSRuntime *rt);
 static void js_jit_cell_listed(JSRuntime *rt, JSVarRef *c);
 static void js_jit_cells_hold(JSRuntime *rt);
 static void js_jit_cells_sweep(JSRuntime *rt);
@@ -15695,6 +15696,7 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
     uint32_t i;
 
 #if QJS_JIT
+    js_jit_forin_rest(rt);
     js_jit_cells_look(rt);
 #endif
     rt->drc_in_reconcile = 1;

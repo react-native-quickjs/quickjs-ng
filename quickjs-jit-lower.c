@@ -1416,6 +1416,7 @@ static void forin_step(L *l, uint32_t slow, uint32_t done)
     const JJLayout *lay = l->lay;
     JAsm *A = &l->A;
     int ev = arg_regs[1], it = arg_regs[4], pin = arg_regs[5], rt = JR_RET, i = arg_regs[JJ_NARG_REGS > 6 ? 6 : 0];
+    uint32_t over = ja_label(A);
 
     ja_mov(A, JR_S0, ev);
     ja_opi(A, JA_SHR, 1, JR_S0, JR_S0, 48);
@@ -1439,7 +1440,7 @@ static void forin_step(L *l, uint32_t slow, uint32_t done)
     ja_ld(A, JSZ_32, i, it, lay->off_forin_idx);
     ja_ld(A, JSZ_32, JR_S0, pin, lay->off_shape_count);
     ja_cmp(A, 0, i, JR_S0);
-    ja_jcc(A, JCC_AE, slow);
+    ja_jcc(A, JCC_AE, over);
     /* the fields follow the hash table */
     ja_ld(A, JSZ_32, JR_S0, pin, lay->off_shape_mask);
     ja_lea(A, JR_S1, pin, JR_S0, 2, lay->off_shape_table + 4);
@@ -1470,6 +1471,20 @@ static void forin_step(L *l, uint32_t slow, uint32_t done)
     ja_st(A, JSZ_64, i, pin, 0);
     ja_movi(A, i, (uint64_t)JJ_TAG_STRING << 48);
     ja_op(A, JA_OR, 1, JR_RET, it, i);
+    ja_jmp(A, done);
+    /* no field is left: the iterator is kept for the next loop, unless there is one already */
+    ja_bind(A, over);
+    load_addr(l, pin, lay->step_out);
+    ja_movi(A, JR_RET, JJ_UNDEFINED);
+    ja_ld(A, JSZ_64, JR_S0, pin, 8 * JJ_STEP_REGS);
+    ja_cmp(A, 1, JR_S0, JR_RET);
+    ja_jcc(A, JCC_NE, slow);
+    ja_st(A, JSZ_64, ev, pin, 8 * JJ_STEP_REGS);
+    ja_ld(A, JSZ_32, i, ev, -4);
+    ja_opi(A, JA_ADD, 0, i, i, 1);
+    ja_st(A, JSZ_32, i, ev, -4);
+    ja_movi(A, i, JJ_TRUE);
+    ja_st(A, JSZ_64, i, pin, 0);
     ja_jmp(A, done);
 }
 

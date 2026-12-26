@@ -1392,7 +1392,13 @@ static JSValue jh_has_own(JSContext *ctx, JSValue o, JSValue key, JSValue f)
     JSValue r;
 
     if (likely(jit_is_has_own(f))) {
-        int k = js_has_own_atom_key(ctx, o, key);
+        int k;
+
+        /* the name a for-in over an object of this shape is at */
+        if (JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(key) == JS_TAG_STRING && JS_VALUE_GET_OBJ(o)->shape == ctx->rt->forin_shape &&
+            JS_VALUE_GET_STRING(key) == (JSString *)ctx->rt->forin_key)
+            return JS_TRUE;
+        k = js_has_own_atom_key(ctx, o, key);
 
         if (likely(k >= 0))
             return js_bool(k);
@@ -3409,6 +3415,41 @@ static JSValue jh_closure(JSContext *ctx, JSValue maker, JSFunctionBytecode *c, 
     return likely(p != NULL) ? JIT_OBJVAL(p) : jit_closure_slow(ctx, maker, c, w, n);
 }
 
+/* The loop of the iterator `ev` is over and nothing asks it again: it is kept for the next one. What it holds goes when that begins, or with the next
+   reconcile. */
+static inline void jit_forin_keep(JSRuntime *rt, JSValue ev)
+{
+    JSJit *J = rt->jit;
+    int i;
+
+    for (i = 0; i < JIT_FORIN_SPARES; i++)
+        if (JS_VALUE_GET_TAG(J->forin_spare[i]) == JS_TAG_UNDEFINED) {
+            J->forin_spare[i] = js_dup(ev);
+            return;
+        }
+}
+
+static void jit_forin_let_go(JSRuntime *rt, JSForInIterator *it)
+{
+    JSValue v = it->obj;
+
+    if (it->pin_shape != NULL)
+        js_free_shape(rt, it->pin_shape);
+    it->pin_shape = NULL;
+    it->obj = JS_UNDEFINED;
+    JS_FreeValueRT(rt, v);
+}
+
+/* What the kept iterators still hold is given back. */
+static void js_jit_forin_rest(JSRuntime *rt)
+{
+    int i;
+
+    for (i = 0; rt->jit != NULL && i < JIT_FORIN_SPARES; i++)
+        if (JS_VALUE_GET_TAG(rt->jit->forin_spare[i]) == JS_TAG_OBJECT)
+            jit_forin_let_go(rt, JS_VALUE_GET_OBJ(rt->jit->forin_spare[i])->u.for_in_iterator);
+}
+
 /* The next name of a for-in over an object that still has the shape the walk began with, as the instruction itself does it. 0: not such a case. */
 static int jit_for_in_next(JSContext *ctx, JSValue ev, JSValue *name, JSValue *done)
 {
@@ -3430,12 +3471,7 @@ static int jit_for_in_next(JSContext *ctx, JSValue ev, JSValue *name, JSValue *d
 
         i = it->idx;
         if (i >= it->array_length) {
-            if (JS_VALUE_GET_TAG(rt->jit->forin_spare) == JS_TAG_UNDEFINED) {
-                v = it->obj;
-                it->obj = JS_UNDEFINED;
-                JS_FreeValueRT(rt, v);
-                rt->jit->forin_spare = js_dup(ev);
-            }
+            jit_forin_keep(rt, ev);
             *name = JS_UNDEFINED;
             *done = JS_TRUE;
             return 1;
@@ -3461,16 +3497,7 @@ static int jit_for_in_next(JSContext *ctx, JSValue ev, JSValue *name, JSValue *d
     if (i >= n) {
         if (it->idx < i)
             it->idx = i;
-        if (JS_VALUE_GET_TAG(rt->jit->forin_spare) == JS_TAG_UNDEFINED) {
-            /* the loop is over and nothing asks its iterator again */
-            JSValue obj = it->obj;
-
-            it->obj = JS_UNDEFINED;
-            it->pin_shape = NULL;
-            js_free_shape(rt, pin);
-            JS_FreeValueRT(rt, obj);
-            rt->jit->forin_spare = js_dup(ev);
-        }
+        jit_forin_keep(rt, ev);
         *name = JS_UNDEFINED;
         *done = JS_TRUE;
         return 1;
@@ -3502,6 +3529,7 @@ static bool jit_for_in_again(JSContext *ctx, JSValue o, JSValue s)
     JSObject *p, *t;
     JSForInIterator *it;
     JSShape *sh;
+    JSValue old;
     int slot;
 
     if (JS_VALUE_GET_TAG(s) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT || JS_REF_COUNT(JS_VALUE_GET_OBJ(s)) != 1)
@@ -3516,8 +3544,8 @@ static bool jit_for_in_again(JSContext *ctx, JSValue o, JSValue s)
         for (t = sh->proto; t != NULL; t = t->shape->proto)
             if (t->class_id == JS_CLASS_PROXY || js_proto_has_enum_string_prop(ctx, t) != 0)
                 return false;
+        jit_forin_let_go(rt, it);
         it->obj = js_dup(o);
-        it->pin_shape = NULL;
         it->idx = 0;
         it->is_array = true;
         it->array_length = p->u.array.count;
@@ -3529,10 +3557,24 @@ static bool jit_for_in_again(JSContext *ctx, JSValue o, JSValue s)
     for (t = sh->proto; t != NULL; t = t->shape->proto)
         if (t->is_exotic || t->shape->noenum_gen != rt->noenum_gen + 1 || t->shape->noenum_count != t->shape->prop_count)
             return false;
+    old = it->obj;
     it->obj = js_dup(o);
-    it->pin_shape = js_dup_shape(sh);
+    JS_FreeValueRT(rt, old);
+    if (it->pin_shape != sh) {
+        if (it->pin_shape != NULL)
+            js_free_shape(rt, it->pin_shape);
+        it->pin_shape = js_dup_shape(sh);
+    }
     it->idx = 0;
     it->is_array = false;
+    if (rt->forin_shape != sh) {
+        /* the first step finds the shape noted, and no name with it */
+        if (rt->forin_shape)
+            js_free_shape(rt, rt->forin_shape);
+        rt->forin_shape = js_dup_shape(sh);
+        rt->forin_atom = JS_ATOM_NULL;
+        rt->forin_key = NULL;
+    }
     return true;
 }
 
@@ -3555,10 +3597,14 @@ static JSValue jh_eval_name(JSContext *ctx, JSValue o, uint64_t atom)
 
 static JSValue jh_for_in_start(JSContext *ctx, JSValue o)
 {
-    JSValue r = ctx->rt->jit->forin_spare;
+    JSValue *spare = ctx->rt->jit->forin_spare, r;
+    int i;
 
+    for (i = 0; i < JIT_FORIN_SPARES - 1 && JS_VALUE_GET_TAG(spare[i]) == JS_TAG_UNDEFINED; i++)
+        ;
+    r = spare[i];
     if (likely(jit_for_in_again(ctx, o, r))) {
-        ctx->rt->jit->forin_spare = JS_UNDEFINED;
+        spare[i] = JS_UNDEFINED;
         return jit_out(ctx, r);
     }
     {
