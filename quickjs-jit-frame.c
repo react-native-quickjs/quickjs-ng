@@ -949,8 +949,14 @@ void jf_translate(JB *jb, Inst *in, const JIns *s)
         }
         break;
     case ROP_copy_props:
-        if (jb_copy_props(jb, jb_res(jb, jf_load_reg(jb, in, (uint32_t)v[0])), jb_res(jb, jf_load_reg(jb, in, (uint32_t)v[1])),
-                          jb_res(jb, jf_load_reg(jb, in, (uint32_t)v[2]))))
+        for (k = 0; k < 3; k++)
+            a[k] = jb_res(jb, jf_load_reg(jb, in, (uint32_t)v[k]));
+        if (jb_copy_props(jb, a, jj_at(jb->g, a[2])->type & JT_OBJ ? 3 : 2, 1))
+            return;
+        break;
+    case ROP_define_element:
+        if (jb_define_known(jb, jb_res(jb, jf_load_reg(jb, in, (uint32_t)v[0])), jb_res(jb, jf_load_reg(jb, in, (uint32_t)v[1])),
+                            jb_res(jb, jf_load_reg(jb, in, (uint32_t)v[2]))))
             return;
         break;
     case ROP_get_super:

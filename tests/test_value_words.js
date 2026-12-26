@@ -280,7 +280,11 @@ function test_call_arguments() {
         assert(sloppy.call(1), "object"); assert(strict(), undefined); assert(strict.call(7), 7);
     }
     const rec = (n) => n === 0 ? 0 : 1 + rec(n - 1);
-    assert(rec(2000), 2000);
+    // as deep as the stack allows: frames are larger in some builds, and with sanitizers
+    let depth = 2000;
+    for (;;) {
+        try { assert(rec(depth), depth); break; } catch (e) { if (!(e instanceof RangeError) || depth < 100) throw e; depth >>= 1; }
+    }
 }
 
 test_double_edges();

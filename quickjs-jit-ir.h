@@ -175,9 +175,9 @@ typedef struct JJAcc {
                                        address of its value */
     JJSite s;
     uint8_t used;
-    uint8_t nmap;                   /* of `{...x}`: the fields of the object after it, and where each comes from: the field of that number of x, */
-    const uint8_t *map;             /* with 128 added of the object itself. s.w[0]: x's shape and the one after it; [1]: the one before; [2]: that
-                                       of the object whose names are left out */
+    uint8_t nmap;                   /* of `{...x}` and Object.assign: the fields of the object after it, and where each comes from: 256 times which */
+    const uint16_t *map;            /* object, plus the number of the field in it. 0 is the object filled, s.w[0] its shape before and after; 1 and
+                                       on are those copied, or for `{...x}` x and the object whose names are left out */
 } JJAcc;
 
 /* The constant fields a class's field initializer defines: from[k] is the shape before, to[k] the one after. */
@@ -192,7 +192,7 @@ enum { TA_U8C, TA_I8, TA_U8, TA_I16, TA_U16, TA_I32, TA_U32, TA_F32, TA_F64, TA_
 enum { JC_NONE, JC_JS, JC_NATIVE };
 enum {
     JI_NONE, JI_FLOOR, JI_CEIL, JI_TRUNC, JI_ROUND, JI_ABS, JI_SQRT, JI_MIN, JI_MAX, JI_IMUL, JI_POW, JI_CHARCODEAT, JI_ISARRAY,
-    JI_CODEPOINTAT, JI_CHARAT, JI_FROMCHARCODE, JI_CLZ32, JI_OBJIS, JI_PARSEINT, JI_PUSH, JI_POP, JI_FNCALL, JI_ARRAY, JI_MAPGET, JI_MAPHAS, JI_GENNEXT, JI_MAPNEXT, JI_SETNEXT, JI_REMATCH, JI_RERUN, JI_REPLACE, JI_SLICE, JI_SPLICE, JI_CONCAT, JI_INDEXOF, JI_SHIFT, JI_SUBSTR, JI_STRHAS, JI_ISINT, JI_ISSAFE, JI_ISNAN, JI_ISFINITE, JI_GISNAN, JI_GISFINITE,
+    JI_CODEPOINTAT, JI_CHARAT, JI_FROMCHARCODE, JI_CLZ32, JI_OBJIS, JI_ASSIGN, JI_PARSEINT, JI_PUSH, JI_POP, JI_FNCALL, JI_ARRAY, JI_MAPGET, JI_MAPHAS, JI_GENNEXT, JI_MAPNEXT, JI_SETNEXT, JI_REMATCH, JI_RERUN, JI_REPLACE, JI_SLICE, JI_SPLICE, JI_CONCAT, JI_INDEXOF, JI_SHIFT, JI_SUBSTR, JI_STRHAS, JI_ISINT, JI_ISSAFE, JI_ISNAN, JI_ISFINITE, JI_GISNAN, JI_GISFINITE,
     JI_DVGET, JI_DVGET_END = JI_DVGET + TA_F64 - TA_I8, JI_DVSET, JI_DVSET_END = JI_DVSET + TA_F64 - TA_I8,     /* of a DataView, by the kind of number */
     JI_F1, JI_F2,                   /* any other builtin on one or two doubles, called through its function object */
 };
@@ -1120,6 +1120,7 @@ int js_jit_mem_begin(JSJitMem *m, void *p, size_t size);
 void js_jit_mem_end(JSJitMem *m);
 int js_jit_link_call(JSJitMem *m, uint8_t *at, const void *target);
 int js_jit_link_jump(JSJitMem *m, uint8_t *at, const void *target);
+int js_jit_link_helper(JSJitMem *m, uint8_t *at, const void *target, int tail);       /* a call, or a jump, that the optimizer wrote */
 
 
 #endif /* QUICKJS_JIT_IR_H */

@@ -30,7 +30,9 @@
 #define js_jit_mem_end(m) ((void)0)
 #define js_jit_link_call(m, at, to) (-1)
 #define js_jit_link_jump(m, at, to) (-1)
+#define js_jit_link_helper(m, at, to, tail) (-1)
 #define jj_compile(in, out) 0
+#define jj_shared(a, lay, key, plen) NULL    /* code of a program has its shared routines beside it */
 #define jj_rx_compile(a, bc, len, width, link, out) 0
 #endif
 
@@ -135,7 +137,7 @@ typedef struct JSJitAcc {
     struct { JSShape *sh, *to; uint32_t off; uint16_t epoch; } w[4];    /* epoch: ic_put_epoch when `to` was right */
 } JSJitAcc;
 /* The last is a store with an inline cache, which holds one shape only; its place is JIT_STORE_AT(site). */
-enum { ACC_GET, ACC_PUT, ACC_DEFINE, ACC_BRAND, ACC_MARK, ACC_STORE, ACC_INSTOF, ACC_COPY };
+enum { ACC_GET, ACC_PUT, ACC_DEFINE, ACC_BRAND, ACC_MARK, ACC_STORE, ACC_INSTOF, ACC_COPY, ACC_ASSIGN };
 #define JIT_STORE_AT(site) ((uint32_t)(site) | 0x80000000u)
 #define JIT_SUPER_AT(pc) ((uint32_t)(pc) | 0x80000000u)     /* in JSJitGet.site: `super.name`, which has no cache */
 

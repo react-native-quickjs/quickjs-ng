@@ -1,26 +1,8 @@
 name: ci
 
 on:
-  pull_request:
-    paths:
-      - '**'
-      - '!.gitignore'
-      - '!LICENSE'
-      - '!README.md'
-      - '!docs/**'
-      - '!examples/**'
-      - '.github/workflows/ci.yml'
-  push:
-    branches:
-      - master
-    paths:
-      - '**'
-      - '!.gitignore'
-      - '!LICENSE'
-      - '!README.md'
-      - '!docs/**'
-      - '!examples/**'
-      - '.github/workflows/ci.yml'
+  # by hand only: tests.yml has the checks of this fork
+  workflow_dispatch:
 
 jobs:
   codegen:

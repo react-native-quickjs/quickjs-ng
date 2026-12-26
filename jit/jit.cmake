@@ -1,7 +1,7 @@
 # The JIT of the register VM. Off unless asked for: without QJS_JIT nothing of it is compiled.
 #
-# To be included by CMakeLists.txt after add_library(qjs ...). Needs the build's QJS_REGVM, QJS_NAN_BOXING64 and QJS_AOT definitions, and
-# Clang with `musttail` and `preserve_none`.
+# To be included by CMakeLists.txt after add_library(qjs ...). Turns on QJS_REGVM, QJS_NAN_BOXING64 and QJS_AOT, which it needs, and
+# needs Clang with `musttail` and `preserve_none`.
 xoption(QJS_JIT "Compile hot functions at run time (register VM, x86-64 and arm64)" OFF)
 xoption(QJS_JIT_DEBUG "Verifiers, dumps and forced exits for the JIT" OFF)
 xoption(QJS_JIT_BASELINE "Baseline code made from the interpreter's handlers" ON)
@@ -54,7 +54,15 @@ if(QJS_JIT)
     )
     endif()
     # public: quickjs.h declares the JIT's functions only then
-    target_compile_definitions(qjs PUBLIC QJS_JIT=1)
+    target_compile_definitions(qjs PUBLIC QJS_JIT=1 QJS_REGVM=1 QJS_NAN_BOXING64=1 QJS_AOT=1)
+    # What a unit of code compiled ahead of time defines. The engine names it weakly, and it is not there without a unit: on Apple's systems the
+    # linker has to be told of each such name.
+    if(APPLE)
+        foreach(symbol aot_abi aot_bundle_tag aot_count aot_layout aot_layout_ctor aot_layout_fn_created aot_layouts_build aot_layouts_build_for
+                aot_release aot_table aot_unit_head aot_unit_script jit_unit wasm_unit)
+            target_link_options(qjs PUBLIC "LINKER:-U,_qjs_${symbol}")
+        endforeach()
+    endif()
     if(QJS_JIT_AHEAD)
         target_compile_definitions(qjs PUBLIC QJS_JIT_AHEAD=1)
     endif()
@@ -105,6 +113,8 @@ if(QJS_JIT)
                     QJS_AOT=1 QJS_WASM_SIMD=$<BOOL:${QJS_WASM_SIMD}> QJS_WASM_GC=$<BOOL:${QJS_WASM_GC}> QJS_WASM_GUARD=$<BOOL:${QJS_WASM_GUARD}> QJS_JIT_TARGET_${cpu_upper}=1)
                 target_include_directories(qjswasmc-${cpu} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
                 target_link_libraries(qjswasmc-${cpu} PRIVATE ${qjs_libs})
+                # The options of the build are definitions for every target, but the tool has the compiler whatever the engine has.
+                target_compile_options(qjswasmc-${cpu} PRIVATE -UQJS_JIT_AHEAD)
             endforeach()
         endif()
 
