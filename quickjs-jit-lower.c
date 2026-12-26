@@ -3996,7 +3996,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         ja_i2f(A, 0, JF_S1, b);
         ja_i2f(A, 0, JF_S0, gp(l, x->in[0], JR_S0));
         ja_fop(A, JFO_DIV, JF_S0, JF_S0, JF_S1);
-        ja_f2i(A, 0, JR_S0, JF_S0);
+        ja_f2i(A, 1, JR_S0, JF_S0);             /* the smallest integer by -1 is one more than fits in 32 bits, and arm64 would give the largest */
         ja_op(A, JA_MUL, 0, JR_S0, JR_S0, b);
         ja_neg(A, JR_S0, JR_S0);
         a = gp(l, x->in[0], JR_S1);
