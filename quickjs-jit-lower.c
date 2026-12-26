@@ -1824,6 +1824,23 @@ static int keep_cold(L *l, LCold *c, const JNode *x, int here)
         cc = JCC_LT;
         break;
     case J_TRUTHY:
+        if (!here) {
+            /* a string is true unless it is empty; what was compared last is still in the first scratch register */
+            uint32_t slow = ja_label(A);
+
+            ja_cmpi(A, 0, JR_S0, JJ_TAG_STRING - JJ_TAG_INT);
+            ja_jcc(A, JCC_NE, slow);
+            untag(l, JR_S0, gp(l, x->in[0], JR_S1), NULL);
+            ja_testi(A, JSZ_32, JR_S0, l->lay->off_str_len, 0x7fffffff);
+            if (c->t != JN_NONE) {
+                ja_jcc(A, JCC_NE, c->t);
+                ja_jmp(A, c->f);
+            } else {
+                ja_setcc(A, JCC_NE, c->dst);
+                ja_jmp(A, c->back);
+            }
+            ja_bind(A, slow);
+        }
         if (!keep_call(l, JH_K_TRUTHY, x->in, 1, 0, f))
             return 0;
         break;
