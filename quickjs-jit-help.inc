@@ -1267,7 +1267,7 @@ static JSValue jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JSValue 
         JSObject *co = JS_VALUE_GET_OBJ(callee);
         JSFunctionBytecode *b = co->u.func.function_bytecode;
 
-        if ((b->is_derived_class_constructor || b->regvm_light) && b->aot_fn == NULL && b->realm == ctx) {
+        if ((b->is_derived_class_constructor || js_jit_new_enters(b)) && b->aot_fn == NULL && b->realm == ctx) {
             if (unlikely(--ctx->interrupt_counter <= 0)) {
                 if (unlikely(__js_poll_interrupts(ctx))) {
                     JIT_LEAVE(ctx);
@@ -1284,7 +1284,7 @@ static JSValue jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JSValue 
                     r = js_jit_construct(ctx, co, nt, w, (int)n);
             } else if (b->is_derived_class_constructor) {
                 /* the general way */
-            } else if (b->regvm_code != NULL && !b->is_lazy) {
+            } else if (b->regvm_code != NULL && !b->is_lazy && b->regvm_light) {
                 JSFunctionBytecode *nb = jit_bc_of(nt);
                 JSValue obj = js_create_from_ctor_cap_y(ctx, nt, JS_CLASS_OBJECT, nb->inst_inline_cap, 1);
 
