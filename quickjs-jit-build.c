@@ -694,7 +694,7 @@ static inline __attribute__((always_inline)) int live_regs(const JJFn *fn, JJSca
         changed = 0;
         for (i = top; i-- > 0;) {
             const JJScanRW *u = &sc->rw[i];
-            const uint16_t *x = sc->rwx.v + u->at;
+            const uint16_t *x = sc->rwx.v != NULL ? sc->rwx.v + u->at : NULL;
             uint64_t *cur = &sc->live[i * w], tmp[64], diff = 0;
 
             for (j = 0; j < w; j++)
@@ -1476,7 +1476,7 @@ uint32_t jb_int(JB *jb, uint32_t n)
     case R_I32: return n;
     case R_BOOL: return jb_node(jb, J_BOOL_TO_I32, R_I32, JT_INT, n, JN_NONE, JN_NONE, 0);
     case R_F64:
-        if (is_f64c(jb, n, &d) && d == (int32_t)d && !(d == 0 && signbit(d)))
+        if (is_f64c(jb, n, &d) && d >= INT32_MIN && d <= INT32_MAX && d == (int32_t)d && !(d == 0 && signbit(d)))
             return jb_i32(jb, (int32_t)d);
         return jb_check(jb, J_F64_TO_I32, R_I32, JT_INT, n, JN_NONE, 0, JX_TYPE);
     case R_TAG:
