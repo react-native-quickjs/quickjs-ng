@@ -977,6 +977,19 @@ JS_EXTERN void JS_SetDebugTraceHandler(JSContext *ctx,
                                        JSDebugTraceFunc *cb,
                                        void *opaque);
 
+/* Called where a program throws, before anything is unwound: the functions below show the stack as it is there. `uncaught` says that no `catch` on
+   the stack takes the exception; one that ends in a promise counts as uncaught, and what native code does with it is not known. The value is
+   borrowed. The handler can run code; an exception it leaves behind is dropped, and the program goes on with its own.
+
+   An exception is reported once on its way out, where it is first seen in JavaScript, and again when the program throws the same value again.
+   Errors that no `catch` can take (interrupts, lack of memory) are not reported. It works for all code, whenever that was parsed or compiled, and
+   costs nothing but where an exception is thrown. One handler for each context; NULL removes it. */
+typedef void JSDebugExceptionFunc(JSContext *ctx, JSValueConst exception,
+                                  bool uncaught, void *opaque);
+JS_EXTERN void JS_SetDebugExceptionHandler(JSContext *ctx,
+                                           JSDebugExceptionFunc *cb,
+                                           void *opaque);
+
 /* Debug API: Get local variables in stack frames */
 typedef struct JSDebugLocalVar {
     const char *name;

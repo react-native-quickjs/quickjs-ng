@@ -1293,6 +1293,25 @@ static void js_jit_debug_values(JSRuntime *rt, const JSDebugFrame *f, const JSFu
         }
     }
 }
+
+static bool js_debug_cleans_up(JSRuntime *rt, const JSFunctionBytecode *b, int pc);
+/* Is a `catch` open where the function is, in what compiled code says about its control stack? */
+static bool js_jit_debug_catches(const JSDebugFrame *f, const JSFunctionBytecode *b)
+{
+    const JSJitCode *co = (const JSJitCode *)f->co;
+    const JSJitSnap *s = &co->snaps[f->vals];
+    const uint32_t *w = &co->words[s->first];
+    uint32_t i;
+
+    for (i = 0; i < s->n; i++, w += 2)
+        if (JD_KIND2(w[0]) == JD_CTL && (JD_IDX2(w[0]) & 3) == JDC_WHAT && JLOC_KIND(w[1]) == JL_CONST) {
+            int32_t c = JS_VALUE_GET_INT(jit_loc(co, w[1], f->fp, NULL, NULL, NULL, 0));
+
+            if (JJ_CTL_KIND(c) == JCK_CATCH && !js_debug_cleans_up(b->realm->rt, b, (int)JJ_CTL_PC(c)))
+                return true;
+        }
+    return false;
+}
 #endif
 
 /* ---- entering ---- */
@@ -2588,6 +2607,7 @@ static JSValue js_jit_throw(JSContext *ctx, void **fp)
     ctx->jit_fp = fp;
     if (needs_backtrace(rt->current_exception))
         build_backtrace(ctx, rt->current_exception, JS_UNDEFINED, NULL, 0, 0, 0);
+    js_debug_throw(ctx);
     if (t->snap == JN_NONE) {
         if (co->framed) {
             uint32_t sn = t->bt;

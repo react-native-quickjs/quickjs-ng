@@ -1257,6 +1257,12 @@ struct JSRuntime {
 #if QJS_REGVM
     struct JSBaselineCall *baseline_call; /* the innermost call of js_call_baseline */
 #endif
+#if JS_ENABLE_DEBUGGER
+    /* The value a debugger was told of last, counted, and whether the pending exception was looked at already: it passes several places that throw
+       on its way out. */
+    JSValue debug_thrown;
+    bool debug_seen, debug_asking;
+#endif
 #if QJS_EMBED
     JSEmbedRT embed;
 #endif
@@ -1927,6 +1933,8 @@ struct JSContext {
        Atomic because arming happens off the JS thread; relaxed is correct,
        as a stale read only costs one more statement before the pause. */
     _Atomic bool debug_trace_armed;
+    JSDebugExceptionFunc *debug_exception;
+    void *debug_exception_opaque;
 #endif
 
     /* What RegExp.prototype and RegExp looked like when they were built: the
@@ -5735,6 +5743,9 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     ms.malloc_size += rt->mf.js_malloc_usable_size(rt) + MALLOC_OVERHEAD;
     rt->malloc_state = ms;
     rt->current_exception = JS_UNINITIALIZED;
+#if JS_ENABLE_DEBUGGER
+    rt->debug_thrown = JS_UNINITIALIZED;
+#endif
 #if QJS_EMBED
     js_embed_init(rt);
 #endif
@@ -7372,6 +7383,10 @@ void JS_FreeRuntime(JSRuntime *rt)
     js_icstat_dump();
 #endif
     JS_FreeValueRT(rt, rt->current_exception);
+#if JS_ENABLE_DEBUGGER
+    JS_FreeValueRT(rt, rt->debug_thrown);
+    rt->debug_thrown = JS_UNINITIALIZED;
+#endif
 
     while (rt->job_first != NULL) {
         JSJobEntry *e = rt->job_first;
@@ -7964,6 +7979,20 @@ void JS_SetDebugTraceHandler(JSContext *ctx, JSDebugTraceFunc *cb, void *opaque)
     js_atomic_store_relaxed(&ctx->debug_trace_armed, cb != NULL);
 }
 
+void JS_SetDebugExceptionHandler(JSContext *ctx, JSDebugExceptionFunc *cb, void *opaque)
+{
+    JSRuntime *rt = ctx->rt;
+
+    ctx->debug_exception = cb;
+    ctx->debug_exception_opaque = opaque;
+    if (cb == NULL) {
+        JSValue v = rt->debug_thrown;
+
+        rt->debug_thrown = JS_UNINITIALIZED;
+        JS_FreeValueRT(rt, v);
+    }
+}
+
 void JS_SetDebugTraceArmed(JSContext *ctx, bool armed)
 {
     js_atomic_store_relaxed(&ctx->debug_trace_armed, armed);
@@ -8394,6 +8423,11 @@ void JS_SetDebugTraceHandler(JSContext *ctx, JSDebugTraceFunc *cb, void *opaque)
 void JS_SetDebugTraceArmed(JSContext *ctx, bool armed)
 {
     (void)ctx; (void)armed;
+}
+
+void JS_SetDebugExceptionHandler(JSContext *ctx, JSDebugExceptionFunc *cb, void *opaque)
+{
+    (void)ctx; (void)cb; (void)opaque;
 }
 
 int JS_GetStackDepth(JSContext *ctx)
@@ -18642,6 +18676,9 @@ JSValue JS_Throw(JSContext *ctx, JSValue obj)
     JSRuntime *rt = ctx->rt;
     JS_FreeValue(ctx, rt->current_exception);
     rt->current_exception = obj;
+#if JS_ENABLE_DEBUGGER
+    rt->debug_seen = false;
+#endif
     return JS_EXCEPTION;
 }
 
@@ -34360,6 +34397,23 @@ static void dump_single_byte_code(JSContext *ctx, const uint8_t *pc,
 static void print_func_name(JSFunctionBytecode *b);
 #endif
 
+#if JS_ENABLE_DEBUGGER
+/* An exception leaves the instruction the innermost frame is at. Its position is known, and nothing was unwound. */
+static no_inline void js_debug_exception(JSContext *ctx);
+static inline void js_debug_throw(JSContext *ctx)
+{
+    if (unlikely(ctx->debug_exception != NULL))
+        js_debug_exception(ctx);
+}
+#else
+static inline void js_debug_throw(JSContext *ctx) { (void)ctx; }
+#endif
+#if JS_ENABLE_DEBUGGER
+#define JS_DEBUG_THROWS(ctx) ((ctx)->debug_exception != NULL)
+#else
+#define JS_DEBUG_THROWS(ctx) false
+#endif
+
 static bool needs_backtrace(JSValue exc)
 {
     return can_store_error_stack(exc) || can_add_backtrace(exc);
@@ -47447,6 +47501,14 @@ static uint8_t *REGVM_CC regvm_t_unwind(REGVM_ARGS)
         REGVM_CAPTURE_IP();
         build_backtrace(ctx, exc, JS_UNDEFINED, NULL, 0, 0, 0);
     }
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(ctx->debug_exception != NULL)) {
+        if (f->sf)
+            f->sf->cur_pc = NULL;
+        REGVM_CAPTURE_IP();
+        js_debug_exception(ctx);
+    }
+#endif
     __attribute__((musttail)) return regvm_t_unwind_loop(REGVM_PASS);
 }
 
@@ -51915,6 +51977,10 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
             sf->cur_pc = NULL;
             build_backtrace(ctx, rt->current_exception, JS_UNDEFINED,
                             NULL, 0, 0, 0);
+        }
+        if (unlikely(JS_DEBUG_THROWS(ctx))) {
+            sf->cur_pc = NULL;
+            js_debug_throw(ctx);
         }
         /* With no operand stack for the close sentinel, an exception leaving
            the frame closes every for-of it passes here, innermost first. A
@@ -57789,6 +57855,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                         NULL, 0, 0, 0);
     }
 #if !QJS_REGVM
+    if (unlikely(JS_DEBUG_THROWS(ctx))) {
+        sf->cur_pc = pc;
+        js_debug_throw(ctx);
+    }
     if (!JS_IsUncatchableError(rt->current_exception)) {
         while (sp > stack_buf) {
             JSValue val = *--sp;
@@ -58774,6 +58844,7 @@ static JSValue js_regvm_generator_end(JSContext *caller_ctx, JSAsyncFunctionStat
         /* the position of the throw is in this record, so its trace is taken before the frame moves on */
         if (needs_backtrace(rt->current_exception))
             build_backtrace(ctx, rt->current_exception, JS_UNDEFINED, NULL, 0, 0, 0);
+        js_debug_throw(ctx);
         ip = b->regvm_code;
         throwing = 1;
     }
@@ -79831,9 +79902,10 @@ static __exception int js_bc_verify(JSContext *ctx, JSFunctionDef *fd)
 }
 #endif
 
-static __exception int compute_stack_size(JSContext *ctx,
+/* `pcatch`, if not NULL, gets for each instruction the position of the `catch` or for-of that is open there, or -1. The caller frees it. */
+static __exception int compute_stack_tabs(JSContext *ctx,
                                           JSFunctionDef *fd,
-                                          int *pstack_size)
+                                          int *pstack_size, int32_t **pcatch)
 {
     StackSizeState s_s, *s = &s_s;
     int i, diff, n_pop, n_push, pos_next, stack_len, pos, op, catch_pos, catch_level;
@@ -80039,7 +80111,10 @@ static __exception int compute_stack_size(JSContext *ctx,
     done_insn: ;
     }
     js_free(ctx, s->pc_stack);
-    js_free(ctx, s->catch_pos_tab);
+    if (pcatch)
+        *pcatch = s->catch_pos_tab;
+    else
+        js_free(ctx, s->catch_pos_tab);
     js_free(ctx, s->stack_level_tab);
     *pstack_size = s->stack_len_max;
     return 0;
@@ -80050,6 +80125,78 @@ static __exception int compute_stack_size(JSContext *ctx,
     *pstack_size = 0;
     return -1;
 }
+
+static __exception int compute_stack_size(JSContext *ctx, JSFunctionDef *fd, int *pstack_size)
+{
+    return compute_stack_tabs(ctx, fd, pstack_size, NULL);
+}
+
+#if JS_ENABLE_DEBUGGER && !QJS_REGVM
+/* The start of the instruction that `at` is in. */
+static int js_debug_op_at(const JSFunctionBytecode *b, int at)
+{
+    int pos = 0, n;
+
+    while (pos < b->byte_code_len && (n = short_opcode_info(b->byte_code_buf[pos]).size) != 0 && pos + n <= at)
+        pos += n;
+    return pos;
+}
+
+/* Is `pos` the start of a handler that only cleans up and throws again: of a `finally`, or of `using`? */
+static bool js_debug_cleans_up(const JSFunctionBytecode *b, int pos)
+{
+    const uint8_t *p = b->byte_code_buf;
+
+    return p[pos] == OP_throw || (p[pos] == OP_gosub && p[pos + 5] == OP_throw) || (p[pos] >= OP_using_dispose_init && p[pos] <= OP_using_check);
+}
+
+/* Does a `catch` of the function take an exception of the instruction that ends before `pc`? */
+static bool js_debug_catches(JSContext *ctx, JSFunctionBytecode *b, const uint8_t *pc)
+{
+    JSFunctionDef fd;
+    int32_t *tab = NULL;
+    int size, at;
+    bool r = false;
+
+    if (pc == NULL)
+        return false;
+    memset(&fd, 0, sizeof(fd));
+    fd.byte_code.buf = b->byte_code_buf;
+    fd.byte_code.size = b->byte_code_len;
+    if (compute_stack_tabs(ctx, &fd, &size, &tab)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return false;
+    }
+    for (at = tab[js_debug_op_at(b, (int)(pc - b->byte_code_buf) - 1)]; at >= 0 && !r; at = tab[at])
+        r = b->byte_code_buf[at] == OP_catch && !js_debug_cleans_up(b, at + 1 + (int)get_u32(b->byte_code_buf + at + 1));
+    js_free(ctx, tab);
+    return r;
+}
+
+/* Is the innermost frame at a `throw` of the program? The one that ends a `finally` is not. */
+static bool js_debug_at_throw(JSContext *ctx, JSFunctionBytecode *b, const uint8_t *pc)
+{
+    const uint8_t *p = b->byte_code_buf;
+    int at, pos, n, prev = OP_invalid;
+
+    (void)ctx;
+    if (pc == NULL)
+        return false;
+    at = js_debug_op_at(b, (int)(pc - p) - 1);
+    if (p[at] != OP_throw)
+        return false;
+    for (pos = 0; pos < b->byte_code_len; pos += n) {
+        if (pos < at)
+            prev = p[pos];
+        if (p[pos] == OP_catch && pos + 1 + (int)get_u32(p + pos + 1) == at)
+            return false;
+        n = short_opcode_info(p[pos]).size;
+        if (n == 0)
+            break;
+    }
+    return prev != OP_gosub && !(prev >= OP_using_dispose_init && prev <= OP_using_check);
+}
+#endif
 
 #if QJS_REGVM
 /*
@@ -83215,6 +83362,7 @@ QJS_AOT_STUB JSValue qjs_aot_unwind(JSContext *ctx, JSRegRun *f, JSValue *fr,
         build_backtrace(ctx, rt->current_exception, JS_UNDEFINED,
                         NULL, 0, 0, 0);
     }
+    js_debug_throw(ctx);
     /* An uncatchable error (an out-of-memory or an internal error) is never
        caught: no catch handler resumes and no for-of is closed, as the stack
        interpreter's unwinder does. */
@@ -138884,6 +139032,7 @@ static bool js_jit_debug_builtin(const JSFunctionBytecode *b);
 static void js_jit_debug_values(JSRuntime *rt, const JSDebugFrame *f, const JSFunctionBytecode *b, const JSValue *args, const JSValue *vars, int nvars, JSValue *out);
 static JSValue js_jit_debug_callee(const JSDebugFrame *f);
 static int js_jit_debug_pc(const JSDebugFrame *f);
+static bool js_jit_debug_catches(const JSDebugFrame *f, const JSFunctionBytecode *b);
 #endif
 
 static void js_debug_walk_init(JSRuntime *rt, JSDebugWalk *w)
@@ -139035,6 +139184,81 @@ static int js_debug_frame_pc(JSRuntime *rt, const JSDebugFrame *f, JSFunctionByt
         pc = regvm_ret_pc(b, f->at.callee_ret);
     return pc >= 0 ? pc : regvm_ip_pc(b, f->at.light->cap_ip);
 }
+
+/* The next instruction from `pc` on that is no copy: the lowering may put some in front of one that takes a register. */
+static int js_debug_skip_moves(JSRuntime *rt, const JSFunctionBytecode *b, int pc)
+{
+    while (pc < b->regvm_len) {
+        int op = b->regvm_code[pc], n;
+
+        if (op != ROP_move && op != ROP_move_s && op != ROP_move2 && op != ROP_slot_get && op != ROP_slot_put)
+            break;
+        n = regvm_rop_wsize(rt->regvm_rop_info, op);
+        if (n < 0)
+            break;
+        pc += 1 + n;
+    }
+    return pc;
+}
+
+static bool js_debug_is_using(int op) { return op >= ROP_using_init && op <= ROP_using_check; }
+
+/* Is `pc` the start of a handler that only cleans up and throws again: of a `finally`, or of `using`? */
+static bool js_debug_cleans_up(JSRuntime *rt, const JSFunctionBytecode *b, int pc)
+{
+    pc = js_debug_skip_moves(rt, b, pc);
+    if (pc < b->regvm_len && b->regvm_code[pc] == ROP_finally_enter)
+        pc = js_debug_skip_moves(rt, b, pc + 1 + regvm_rop_wsize(rt->regvm_rop_info, ROP_finally_enter));
+    return pc < b->regvm_len && (b->regvm_code[pc] == ROP_throw || js_debug_is_using(b->regvm_code[pc]));
+}
+
+/* Is the frame at a `throw` of the program? The one that ends a `finally` is not. */
+static bool js_debug_at_throw(JSContext *ctx, const JSDebugFrame *f, JSFunctionBytecode *b)
+{
+    JSRuntime *rt = ctx->rt;
+    int at = js_debug_frame_pc(rt, f, b), pc, n, prev = ROP_invalid;
+
+    if (at < 0 || b->regvm_code[at] != ROP_throw)
+        return false;
+    for (pc = 0; pc < b->regvm_len; pc += 1 + n) {
+        int op = b->regvm_code[pc];
+
+        n = regvm_rop_wsize(rt->regvm_rop_info, op);
+        if (n < 0)
+            break;
+        if (pc < at && js_debug_skip_moves(rt, b, pc) == pc)
+            prev = op;
+        if (op == ROP_catch_enter && js_debug_skip_moves(rt, b, pc + 1 + n + (int32_t)get_u32(b->regvm_code + pc + 3)) == at)
+            return false;
+    }
+    return prev != ROP_finally_enter && !js_debug_is_using(prev);
+}
+
+/* Does a `catch` that is open in the frame take an exception of the instruction it is at? */
+static bool js_debug_catches(JSContext *ctx, const JSDebugFrame *f, JSFunctionBytecode *b)
+{
+    JSRuntime *rt = ctx->rt;
+    JSRegRun *r;
+    int i;
+
+#if QJS_JIT
+    if (f->vals != UINT32_MAX && js_jit_debug_catches(f, b))
+        return true;
+    if (f->cb != NULL)
+        return false;                   /* otherwise the function has an interpreter's frame, which knows its control stack */
+#endif
+    if (f->at.light != NULL)
+        return false;                   /* such a function has none */
+    r = f->at.sf->rv_rec;
+    if (r == NULL)
+        r = regvm_rec_of_sf(rt, f->at.sf);
+    if (r == NULL || r->ctl == NULL)
+        return false;
+    for (i = 0; i < r->nctl; i++)
+        if (r->ctl[i].kind == REG_CTL_CATCH && !js_debug_cleans_up(rt, b, (int)r->ctl[i].pc))
+            return true;
+    return false;
+}
 #endif
 
 static int js_debug_frame_line(JSContext *ctx, const JSDebugFrame *f, int *pcol)
@@ -139052,6 +139276,71 @@ static int js_debug_frame_line(JSContext *ctx, const JSDebugFrame *f, int *pcol)
     }
 #endif
     return -1;
+}
+
+static bool js_debug_same(JSValueConst a, JSValueConst b)
+{
+    int tag = JS_VALUE_GET_TAG(a);
+
+    if (JS_TAG_IS_FLOAT64(tag) || JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(b)))
+        return JS_TAG_IS_FLOAT64(tag) && JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(b)) && JS_VALUE_GET_FLOAT64(a) == JS_VALUE_GET_FLOAT64(b);
+    if (tag != JS_VALUE_GET_TAG(b))
+        return false;
+    if (JS_VALUE_HAS_REF_COUNT(a))
+        return JS_VALUE_GET_PTR(a) == JS_VALUE_GET_PTR(b);
+    return tag == JS_TAG_UNDEFINED || tag == JS_TAG_NULL || JS_VALUE_GET_INT(a) == JS_VALUE_GET_INT(b);
+}
+
+/* Tell the debugger of the pending exception, once: not again where it passes a `finally`, a native function or an `await` on its way out, but again
+   when the program itself throws the value once more. */
+static no_inline void js_debug_exception(JSContext *ctx)
+{
+    JSRuntime *rt = ctx->rt;
+    JSValue exc = rt->current_exception, trace, old;
+    JSDebugWalk w;
+    JSDebugFrame f;
+    bool same, caught = false, first = true;
+
+    if (rt->debug_seen || rt->debug_asking || JS_IsUninitialized(exc) || js_memory_failed(ctx))
+        return;
+    rt->debug_seen = true;
+    same = js_debug_same(exc, rt->debug_thrown);
+    /* the debugger may run code of its own, which begins without an exception */
+    trace = ctx->error_back_trace;
+    ctx->error_back_trace = JS_UNDEFINED;
+    rt->current_exception = JS_UNINITIALIZED;
+    js_debug_walk_init(rt, &w);
+    while (!caught && js_debug_walk_next(rt, &w, &f)) {
+        JSFunctionBytecode *b = js_debug_frame_fn(&f);
+
+        if (b == NULL)
+            continue;
+#if QJS_REGVM
+        if (first && same && !js_debug_at_throw(ctx, &f, b))
+            goto done;
+        caught = js_debug_catches(ctx, &f, b);
+#else
+        if (first && same && !js_debug_at_throw(ctx, b, f.at.sf->cur_pc))
+            goto done;
+        caught = js_debug_catches(ctx, b, f.at.sf->cur_pc);
+#endif
+        first = false;
+        if (b->func_kind == JS_FUNC_ASYNC || b->func_kind == JS_FUNC_ASYNC_GENERATOR)
+            break;                      /* it goes into a promise and no further */
+    }
+
+    old = rt->debug_thrown;
+    rt->debug_thrown = js_dup(exc);
+    JS_FreeValueRT(rt, old);
+    rt->debug_asking = true;
+    ctx->debug_exception(ctx, exc, !caught, ctx->debug_exception_opaque);
+    rt->debug_asking = false;
+ done:
+    JS_FreeValueRT(rt, rt->current_exception);
+    JS_FreeValueRT(rt, ctx->error_back_trace);
+    rt->current_exception = exc;
+    ctx->error_back_trace = trace;
+    rt->debug_seen = true;
 }
 #endif /* JS_ENABLE_DEBUGGER */
 
