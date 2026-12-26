@@ -121940,6 +121940,40 @@ static JSValue js_reflect_deleteProperty(JSContext *ctx, JSValueConst this_val,
         return js_bool(ret);
 }
 
+#if QJS_REGVM
+/* The name `prop` is, without a reference to it, when `obj` is an object whose properties can be looked up in the table all reads share. */
+static inline JSAtom js_reflect_name(JSContext *ctx, JSValueConst obj, JSValueConst prop)
+{
+    uint32_t t = JS_VALUE_GET_TAG(prop);
+
+    if (JS_VALUE_GET_OBJ(obj)->is_exotic)
+        return JS_ATOM_NULL;
+    if (t == JS_TAG_SYMBOL || (t == JS_TAG_STRING && JS_VALUE_GET_STRING(prop)->atom_type == JS_ATOM_TYPE_STRING))
+        return js_get_atom_index(ctx->rt, JS_VALUE_GET_PTR(prop));
+    return JS_ATOM_NULL;
+}
+
+/* Whether a store with the proxy `receiver` as its receiver, to a property `obj` has, ends as a store to `obj`: the proxy is one of `obj`, and nothing
+   of its handler hears of it. */
+static bool js_reflect_set_direct(JSContext *ctx, JSValueConst obj, JSValueConst receiver, JSAtom atom)
+{
+    JSProxyData *s = JS_GetOpaque(receiver, JS_CLASS_PROXY);
+    JSShapeProperty *prs;
+    JSLookEntry *e;
+    JSProperty *pr;
+    JSObject *h;
+
+    if (s == NULL || s->is_revoked || JS_VALUE_GET_OBJ(s->target) != JS_VALUE_GET_OBJ(obj))
+        return false;
+    prs = find_own_property(&pr, JS_VALUE_GET_OBJ(obj), atom);
+    if (prs == NULL || (prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) != JS_PROP_WRITABLE)
+        return false;
+    h = JS_VALUE_GET_OBJ(s->handler);
+    return !h->is_exotic && (e = js_look(ctx->rt, h, JS_ATOM_getOwnPropertyDescriptor)) != NULL && e->kind == JS_LOOK_ABSENT &&
+           (e = js_look(ctx->rt, h, JS_ATOM_defineProperty)) != NULL && e->kind == JS_LOOK_ABSENT;
+}
+#endif
+
 static JSValue js_reflect_get(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv)
 {
@@ -121955,6 +121989,14 @@ static JSValue js_reflect_get(JSContext *ctx, JSValueConst this_val,
         receiver = argv[2];
     else
         receiver = obj;
+#if QJS_REGVM
+    if ((atom = js_reflect_name(ctx, obj, prop)) != JS_ATOM_NULL) {
+        JSLookEntry *e = js_look(ctx->rt, JS_VALUE_GET_OBJ(obj), atom);
+
+        if (likely(e != NULL && e->kind != JS_LOOK_GETTER))
+            return e->kind == JS_LOOK_DATA ? js_dup(js_look_prop(e, JS_VALUE_GET_OBJ(obj))->u.value) : JS_UNDEFINED;
+    }
+#endif
     atom = JS_ValueToAtom(ctx, prop);
     if (unlikely(atom == JS_ATOM_NULL))
         return JS_EXCEPTION;
@@ -121974,6 +122016,14 @@ static JSValue js_reflect_has(JSContext *ctx, JSValueConst this_val,
     prop = argv[1];
     if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
         return JS_ThrowTypeErrorNotAnObject(ctx);
+#if QJS_REGVM
+    if ((atom = js_reflect_name(ctx, obj, prop)) != JS_ATOM_NULL) {
+        JSLookEntry *e = js_look(ctx->rt, JS_VALUE_GET_OBJ(obj), atom);
+
+        if (likely(e != NULL))
+            return js_bool(e->kind != JS_LOOK_ABSENT);
+    }
+#endif
     atom = JS_ValueToAtom(ctx, prop);
     if (unlikely(atom == JS_ATOM_NULL))
         return JS_EXCEPTION;
@@ -122001,6 +122051,10 @@ static JSValue js_reflect_set(JSContext *ctx, JSValueConst this_val,
         receiver = obj;
     if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
         return JS_ThrowTypeErrorNotAnObject(ctx);
+#if QJS_REGVM
+    if ((atom = js_reflect_name(ctx, obj, prop)) != JS_ATOM_NULL && js_reflect_set_direct(ctx, obj, receiver, atom))
+        receiver = obj;
+#endif
     atom = JS_ValueToAtom(ctx, prop);
     if (unlikely(atom == JS_ATOM_NULL))
         return JS_EXCEPTION;
@@ -122121,8 +122175,8 @@ have:
     return s;
 }
 
-/* Whether any answer of a trap about `atom` will do: the target is an object that keeps its properties itself, and it has no such property, or one
-   that can be deleted. */
+/* Whether any answer of a `get` or `set` trap about `atom` will do: the target is an object that keeps its properties itself, and it has no such
+   property, or one that can be deleted, or a value that can be written, such as the length of an array. */
 static inline bool js_proxy_target_open(JSValueConst target, JSAtom atom)
 {
     JSObject *p = JS_VALUE_GET_OBJ(target);
@@ -122136,7 +122190,7 @@ static inline bool js_proxy_target_open(JSValueConst target, JSAtom atom)
         return false;
     }
     prs = find_own_property(&pr, p, atom);
-    return prs == NULL || (prs->flags & JS_PROP_CONFIGURABLE);
+    return prs == NULL || (prs->flags & JS_PROP_CONFIGURABLE) || (prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE)) == JS_PROP_WRITABLE;
 }
 
 static JSValue js_proxy_getPrototypeOf(JSContext *ctx, JSValueConst obj)
@@ -122279,14 +122333,14 @@ static int js_proxy_preventExtensions(JSContext *ctx, JSValueConst obj)
     return res;
 }
 
+static int js_proxy_has_answer(JSContext *ctx, JSValueConst target, JSAtom atom, JSValue ret1);
+static JSValue js_proxy_get_answer(JSContext *ctx, JSValueConst target, JSAtom atom, JSValue ret);
+static int js_proxy_set_answer(JSContext *ctx, JSValueConst target, JSAtom atom, JSValueConst value, JSValue ret1, int flags);
 static int js_proxy_has(JSContext *ctx, JSValueConst obj, JSAtom atom)
 {
     JSProxyData *s;
     JSValue method, ret1, atom_val;
-    int res;
-    JSObject *p;
     JSValueConst args[2];
-    bool ret;
 
     s = get_proxy_method(ctx, &method, obj, JS_ATOM_has);
     if (!s)
@@ -122304,10 +122358,19 @@ static int js_proxy_has(JSContext *ctx, JSValueConst obj, JSAtom atom)
     JS_FreeValue(ctx, atom_val);
     if (JS_IsException(ret1))
         return -1;
-    ret = JS_ToBoolFree(ctx, ret1);
+    return js_proxy_has_answer(ctx, s->target, atom, ret1);
+}
+
+/* What the `has` trap said, unless the target does not allow it; the answer is freed. */
+static int js_proxy_has_answer(JSContext *ctx, JSValueConst target, JSAtom atom, JSValue ret1)
+{
+    bool ret = JS_ToBoolFree(ctx, ret1);
+    int res;
+
     if (!ret) {
+        JSObject *p = JS_VALUE_GET_OBJ(target);
         int desc_flags;
-        p = JS_VALUE_GET_OBJ(s->target);
+
         res = JS_GetOwnPropertyFlagsInternal(ctx, &desc_flags, p, atom);
         if (res < 0)
             return -1;
@@ -122316,7 +122379,7 @@ static int js_proxy_has(JSContext *ctx, JSValueConst obj, JSAtom atom)
                 goto inconsistent;
             /* must go through IsExtensible(): the target can be a proxy
                itself, whose isExtensible trap is observable */
-            res = JS_IsExtensible(ctx, s->target);
+            res = JS_IsExtensible(ctx, target);
             if (res < 0)
                 return -1;
             if (!res) {
@@ -122334,9 +122397,7 @@ static JSValue js_proxy_get(JSContext *ctx, JSValueConst obj, JSAtom atom,
 {
     JSProxyData *s;
     JSValue method, ret, atom_val;
-    int res;
     JSValueConst args[3];
-    JSPropertyDescriptor desc;
 
     s = get_proxy_method(ctx, &method, obj, JS_ATOM_get);
     if (!s)
@@ -122356,9 +122417,18 @@ static JSValue js_proxy_get(JSContext *ctx, JSValueConst obj, JSAtom atom,
     JS_FreeValue(ctx, atom_val);
     if (JS_IsException(ret))
         return JS_EXCEPTION;
-    if (likely(js_proxy_target_open(s->target, atom)))
+    return js_proxy_get_answer(ctx, s->target, atom, ret);
+}
+
+/* What the `get` trap said, unless the target does not allow it. */
+static JSValue js_proxy_get_answer(JSContext *ctx, JSValueConst target, JSAtom atom, JSValue ret)
+{
+    JSPropertyDescriptor desc;
+    int res;
+
+    if (likely(js_proxy_target_open(target, atom)))
         return ret;
-    res = JS_GetOwnPropertyInternal(ctx, &desc, JS_VALUE_GET_OBJ(s->target), atom);
+    res = JS_GetOwnPropertyInternal(ctx, &desc, JS_VALUE_GET_OBJ(target), atom);
     if (res < 0) {
         JS_FreeValue(ctx, ret);
         return JS_EXCEPTION;
@@ -122386,8 +122456,6 @@ static int js_proxy_set(JSContext *ctx, JSValueConst obj, JSAtom atom,
 {
     JSProxyData *s;
     JSValue method, ret1, atom_val;
-    bool ret;
-    int res;
     JSValueConst args[4];
 
     s = get_proxy_method(ctx, &method, obj, JS_ATOM_set);
@@ -122410,13 +122478,21 @@ static int js_proxy_set(JSContext *ctx, JSValueConst obj, JSAtom atom,
     JS_FreeValue(ctx, atom_val);
     if (JS_IsException(ret1))
         return -1;
-    ret = JS_ToBoolFree(ctx, ret1);
+    return js_proxy_set_answer(ctx, s->target, atom, value, ret1, flags);
+}
+
+/* What the `set` trap said, unless the target does not allow it; the answer is freed. */
+static int js_proxy_set_answer(JSContext *ctx, JSValueConst target, JSAtom atom, JSValueConst value, JSValue ret1, int flags)
+{
+    bool ret = JS_ToBoolFree(ctx, ret1);
+    int res;
+
     if (ret) {
         JSPropertyDescriptor desc;
 
-        if (likely(js_proxy_target_open(s->target, atom)))
+        if (likely(js_proxy_target_open(target, atom)))
             return ret;
-        res = JS_GetOwnPropertyInternal(ctx, &desc, JS_VALUE_GET_OBJ(s->target), atom);
+        res = JS_GetOwnPropertyInternal(ctx, &desc, JS_VALUE_GET_OBJ(target), atom);
         if (res < 0)
             return -1;
         if (res) {

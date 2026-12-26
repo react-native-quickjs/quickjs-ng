@@ -1491,6 +1491,9 @@ static JSValue jh_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
     return unlikely(e) ? JS_EXCEPTION : jit_out(ctx, r);
 }
 
+static inline JSAtom jit_key_atom(JSContext *ctx, JSValue k);
+static inline bool jit_is_proxy(JSValue o);
+static JSValue jit_proxy_has(JSContext *ctx, JSValue o, JSAtom atom);
 static JSValue jh_in(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
 {
     int e;
@@ -1504,6 +1507,12 @@ static JSValue jh_in(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
         e = js_index_present(ctx, p, i);
         if (likely(e >= 0))
             return js_bool(e);
+    }
+    if (jit_is_proxy(b)) {
+        JSAtom atom = jit_key_atom(ctx, a);
+
+        if (atom != JS_ATOM_NULL)
+            return jit_proxy_has(ctx, b, atom);
     }
     return jh_binary(ctx, a, b, sub);
 }
@@ -1811,6 +1820,132 @@ static void jit_unquicken(JSFunctionBytecode *b, uint64_t site)
         *ip = (uint8_t)regvm_rop_canonical(*ip);
 }
 
+/* The name `k` is, when it is known without asking an object for its text; not counted. */
+static inline JSAtom jit_key_atom(JSContext *ctx, JSValue k)
+{
+    int t = JS_VALUE_GET_TAG(k);
+
+    if (t == JS_TAG_INT)
+        return JS_VALUE_GET_INT(k) >= 0 ? __JS_AtomFromUInt32((uint32_t)JS_VALUE_GET_INT(k)) : JS_ATOM_NULL;
+    if (t == JS_TAG_SYMBOL || (t == JS_TAG_STRING && JS_VALUE_GET_STRING(k)->atom_type == JS_ATOM_TYPE_STRING))
+        return js_get_atom_index(ctx->rt, JS_VALUE_GET_PTR(k));
+    return JS_ATOM_NULL;
+}
+
+static inline bool jit_is_proxy(JSValue o)
+{
+    return JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(o)->class_id == JS_CLASS_PROXY;
+}
+
+/* The trap `name` of the proxy `o`, called like any other function a helper calls: with the target, the property's name, and then `more` values (`x`,
+   the proxy). JS_UNINITIALIZED: nothing was done, the engine has to do all of it; `target` is an
+   object then only when the handler has no such trap. The answer is not checked. */
+static JSValue jit_trap(JSContext *ctx, JSValue o, JSAtom name, JSAtom atom, JSValue x, int more, JSValue *target)
+{
+    JSProxyData *s = JS_GetOpaque(o, JS_CLASS_PROXY);
+    JSValue w[4], trap, r;
+    JSLookEntry *e;
+    JSObject *h;
+    int n = 2;
+
+    *target = JS_UNDEFINED;
+    if (s->is_revoked || js_check_stack_overflow(ctx->rt, 1024))
+        return JS_UNINITIALIZED;
+    h = JS_VALUE_GET_OBJ(s->handler);
+    if (h->is_exotic || (e = js_look(ctx->rt, h, name)) == NULL || e->kind != JS_LOOK_DATA) {
+        if (!h->is_exotic && e != NULL && e->kind == JS_LOOK_ABSENT)
+            *target = s->target;
+        return JS_UNINITIALIZED;
+    }
+    trap = js_look_prop(e, h)->u.value;
+    if (JS_VALUE_GET_TAG(trap) != JS_TAG_OBJECT)
+        return JS_UNINITIALIZED;
+    w[0] = *target = s->target;
+    if (__JS_AtomIsTaggedInt(atom)) {
+        w[1] = JS_AtomToValue(ctx, atom);
+        if (JS_IsException(w[1]))
+            return JS_EXCEPTION;
+    } else {
+        JSAtomStruct *a = ctx->rt->atom_array[atom];
+
+        w[1] = JS_MKPTR(a->atom_type == JS_ATOM_TYPE_STRING ? JS_TAG_STRING : JS_TAG_SYMBOL, a);
+    }
+    if (more == 2)
+        w[n++] = x;
+    if (more != 0)
+        w[n++] = o;
+    {
+    JSValue key = w[1];
+    JIT_ENTER_W(ctx, w, n, 5, o, trap, s->handler, x, key);
+
+    r = jit_call(ctx, trap, s->handler, w, n);
+    JIT_LEAVE(ctx);
+    if (__JS_AtomIsTaggedInt(atom))
+        JS_FreeValue(ctx, key);
+    }
+    return r;
+}
+
+/* o[atom] for a proxy. */
+static JSValue jit_proxy_get(JSContext *ctx, JSValue o, JSAtom atom)
+{
+    JSValue target, r = jit_trap(ctx, o, JS_ATOM_get, atom, JS_UNDEFINED, 1, &target);
+
+    if (likely(!JS_IsUninitialized(r))) {
+        if (likely(!JS_IsException(r)) && unlikely(!js_proxy_target_open(target, atom))) {
+            JIT_ENTER(ctx, 1, o);
+
+            r = js_proxy_get_answer(ctx, target, atom, r);
+            JIT_LEAVE(ctx);
+        }
+    } else {
+        JIT_ENTER(ctx, 1, o);
+
+        if (JS_VALUE_GET_TAG(target) == JS_TAG_OBJECT && !JS_VALUE_GET_OBJ(target)->is_exotic) {
+            JSLookEntry *e = js_look(ctx->rt, JS_VALUE_GET_OBJ(target), atom);
+
+            if (likely(e != NULL && e->kind != JS_LOOK_GETTER)) {
+                JIT_LEAVE(ctx);
+                return e->kind == JS_LOOK_DATA ? js_look_prop(e, JS_VALUE_GET_OBJ(target))->u.value : JS_UNDEFINED;
+            }
+        }
+
+        r = js_proxy_get(ctx, o, atom, o);
+        JIT_LEAVE(ctx);
+    }
+    return jit_out(ctx, r);
+}
+
+/* o[atom] = v for a proxy, in strict code or not as JS_PROP_THROW_STRICT finds out. */
+static JSValue jit_proxy_set(JSContext *ctx, JSValue o, JSAtom atom, JSValue v)
+{
+    JSValue target, r = jit_trap(ctx, o, JS_ATOM_set, atom, v, 2, &target);
+    int k;
+    JIT_ENTER(ctx, 2, o, v);
+
+    if (likely(!JS_IsUninitialized(r)))
+        k = JS_IsException(r) ? -1 : js_proxy_set_answer(ctx, target, atom, v, r, JS_PROP_THROW_STRICT);
+    else
+        k = js_proxy_set(ctx, o, atom, v, o, JS_PROP_THROW_STRICT);
+    JIT_LEAVE(ctx);
+    return unlikely(k < 0) ? JS_EXCEPTION : JS_UNDEFINED;
+}
+
+/* atom in o for a proxy. */
+static JSValue jit_proxy_has(JSContext *ctx, JSValue o, JSAtom atom)
+{
+    JSValue target, r = jit_trap(ctx, o, JS_ATOM_has, atom, JS_UNDEFINED, 0, &target);
+    int k;
+    JIT_ENTER(ctx, 1, o);
+
+    if (likely(!JS_IsUninitialized(r)))
+        k = JS_IsException(r) ? -1 : js_proxy_has_answer(ctx, target, atom, r);
+    else
+        k = js_proxy_has(ctx, o, atom);
+    JIT_LEAVE(ctx);
+    return unlikely(k < 0) ? JS_EXCEPTION : js_bool(k);
+}
+
 static JSValue jh_get_field(JSContext *ctx, JSValue o, uint64_t atom, JSFunctionBytecode *b, uint64_t site)
 {
     JSRegPIC *pic = b->regvm_pic;
@@ -1823,13 +1958,8 @@ static JSValue jh_get_field(JSContext *ctx, JSValue o, uint64_t atom, JSFunction
 
         if (atom == JS_ATOM_length && p->class_id == JS_CLASS_ARRAY && JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT)
             return p->prop[0].u.value;
-        if (p->class_id == JS_CLASS_PROXY) {
-            JIT_ENTER(ctx, 1, o);
-
-            r = js_proxy_get(ctx, o, (JSAtom)atom, o);
-            JIT_LEAVE(ctx);
-            return jit_out(ctx, r);
-        }
+        if (p->class_id == JS_CLASS_PROXY)
+            return jit_proxy_get(ctx, o, (JSAtom)atom);
         e = js_look(ctx->rt, p, (JSAtom)atom);
         if (likely(e != NULL)) {
             if (likely(e->kind == JS_LOOK_DATA))
@@ -1997,6 +2127,8 @@ static JSValue jh_put_field(JSContext *ctx, JSValue o, JSValue v, uint64_t atom,
     r = jit_put_name(ctx, o, v, (JSAtom)atom);
     if (likely(r != 0))
         return unlikely(r < 0) ? JS_EXCEPTION : JS_UNDEFINED;
+    if (jit_is_proxy(o))
+        return jit_proxy_set(ctx, o, (JSAtom)atom, v);
     if (atom == JS_ATOM_length && JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(o)->class_id == JS_CLASS_ARRAY &&
         JS_VALUE_GET_OBJ(o)->fast_array && JS_VALUE_GET_TAG(v) == JS_TAG_INT && JS_VALUE_GET_INT(v) >= 0) {
         JIT_ENTER(ctx, 2, o, v);
@@ -2237,6 +2369,12 @@ static JSValue jh_get_elem(JSContext *ctx, JSValue o, JSValue k)
         }
     }
 general:
+    if (jit_is_proxy(o)) {
+        JSAtom atom = jit_key_atom(ctx, k);
+
+        if (atom != JS_ATOM_NULL)
+            return jit_proxy_get(ctx, o, atom);
+    }
     {
         JIT_ENTER(ctx, 2, o, k);
 
@@ -2292,6 +2430,12 @@ static JSValue jh_put_elem(JSContext *ctx, JSValue o, JSValue k, JSValue v)
             }
             return JS_UNDEFINED;
         }
+    }
+    if (jit_is_proxy(o)) {
+        JSAtom atom = jit_key_atom(ctx, k);
+
+        if (atom != JS_ATOM_NULL)
+            return jit_proxy_set(ctx, o, atom, v);
     }
     {
         JIT_ENTER(ctx, 3, o, k, v);
