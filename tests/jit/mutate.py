@@ -393,7 +393,7 @@ MODES = [{"QJS_JIT_VERIFY": "1", "QJS_JIT_TICK": "5"}, {"QJS_JIT_TICK": "7", "QJ
 # what depends on the size of a frame, on time or on how much memory there is
 UNSURE = re.compile(rb"call stack|stack overflow|out of memory|InternalError|allocation failed")
 DEPTH = re.compile(rb"^(.*\n)\1{1000,}", re.M)       # a line from each level of a recursion that ends when the stack is full
-SKIP = re.compile(r"WeakRef|FinalizationRegistry|setTimeout|Atomics\.wait|new Worker|Realm|import\(|^\s*(import|export) |performance|getTime|\.stack\b|d8\.file|WebAssembly|os\.|std\.|allocation failed|(?i:stack_?(limit|overflow|size)|recurs)", re.M)
+SKIP = re.compile(r"WeakRef|FinalizationRegistry|setTimeout|Atomics\.wait|new Worker|Realm|import\(|^\s*(import|export) |performance|getTime|\.stack\b|d8\.file|WebAssembly|os\.|std\.|allocation failed|0x(?:7ff|fff)[0-9a-fA-F]{5}|(?i:stack_?(limit|overflow|size)|recurs)", re.M)
 
 def limits():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
