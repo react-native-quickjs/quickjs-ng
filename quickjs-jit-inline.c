@@ -409,7 +409,7 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
         c[2] = callee;
         return jb_call(jb, J_CALL_H, id == JI_MAPGET ? JH_MAP_GET : JH_MAP_HAS, R_TAG, id == JI_MAPGET ? JT_ANY : JT_BOOL, 3, c);
     }
-    if (id == JI_GENNEXT) {
+    if (id >= JI_GENNEXT && id <= JI_SETNEXT) {
         uint32_t c[2], r, done;
         JVObj *o;
 
@@ -419,8 +419,8 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
         if (b == JN_NONE || g->failed)
             return JN_NONE;
         c[0] = thisv;
-        c[1] = argc != 0 ? args[0] : jb_undef(jb);
-        r = jb_call(jb, J_CALL_H, JH_GEN_NEXT, R_TAG, JT_ANY, 2, c);
+        c[1] = id != JI_GENNEXT ? jb_num(jb, (uint32_t)(id - JI_MAPNEXT)) : argc != 0 ? args[0] : jb_undef(jb);
+        r = jb_call(jb, J_CALL_H, id != JI_GENNEXT ? JH_MAPIT_NEXT : JH_GEN_NEXT, R_TAG, JT_ANY, 2, c);
         if (g->failed)
             return r;
         done = jb_node(jb, J_LOAD_ABS, R_TAG, JT_ALL, JN_NONE, JN_NONE, JN_NONE, jb_const_index(jb, (uint64_t)(uintptr_t)g->lay->step_out));

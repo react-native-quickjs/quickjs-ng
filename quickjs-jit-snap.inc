@@ -572,7 +572,8 @@ static int intrin_of(const JSObject *p)
                f == (const void *)js_math_round ? JI_ROUND : f == (const void *)js_math_fabs ? JI_ABS : f == (const void *)js_math_sqrt ? JI_SQRT :
                JI_F1;
     case JS_CFUNC_iterator_next:
-        return f == (const void *)js_generator_next && p->u.cfunc.magic == GEN_MAGIC_NEXT ? JI_GENNEXT : JI_NONE;
+        return f == (const void *)js_generator_next && p->u.cfunc.magic == GEN_MAGIC_NEXT ? JI_GENNEXT :
+               f == (const void *)js_map_iterator_next ? (p->u.cfunc.magic == 0 ? JI_MAPNEXT : JI_SETNEXT) : JI_NONE;
     case JS_CFUNC_f_f_f:
         return f == (const void *)js_math_pow ? JI_POW : JI_F2;
     case JS_CFUNC_generic:
@@ -1466,7 +1467,7 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
     if ((c->intrin == JI_ARRAY || c->intrin == JI_MAPGET || c->intrin == JI_MAPHAS) && t->fobj->u.cfunc.realm != ctx)
         c->intrin = JI_NONE;                /* its results and errors belong to another realm */
     c->cfn = &t->fobj->u.cfunc.c_function;
-    if (c->intrin == JI_GENNEXT && (t->fobj->u.cfunc.realm != ctx || ctx->iter_result_shape == NULL ||
+    if (c->intrin >= JI_GENNEXT && c->intrin <= JI_SETNEXT && (t->fobj->u.cfunc.realm != ctx || ctx->iter_result_shape == NULL ||
                                     (job->in.result_shape < 0 && (job->in.result_shape = take_shape(ctx, job, ctx->iter_result_shape)) < 0)))
         c->intrin = JI_NONE;
     if (t->extra != NULL && jit_ref(ctx->rt, &job->co->refs, JIT_BCVAL(t->extra))) {
