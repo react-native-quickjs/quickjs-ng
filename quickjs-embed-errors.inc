@@ -6,6 +6,7 @@
 typedef struct JSSite {
     JSValue func;           /* undefined: only the code is known */
     JSValue name;           /* a string, or null */
+    JSValue receiver;       /* `this`; uninitialized: not known */
     JSFunctionBytecode *bc; /* counted; NULL: a function that is not made of JS */
     uint32_t key;
     int line, col;          /* from 1; 0: unknown; LINE_UNRESOLVED */
@@ -37,6 +38,7 @@ static void js_site_free(JSRuntime *rt, JSSite *s)
 {
     JS_FreeValueRT(rt, s->func);
     JS_FreeValueRT(rt, s->name);
+    JS_FreeValueRT(rt, s->receiver);
     if (s->bc)
         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, s->bc));
 }
@@ -44,6 +46,7 @@ static void js_site_free(JSRuntime *rt, JSSite *s)
 static void js_site_mark(JSRuntime *rt, JSSite *s, JS_MarkFunc *mark_func)
 {
     JS_MarkValue(rt, s->func, mark_func);
+    JS_MarkValue(rt, s->receiver, mark_func);
     if (s->bc)
         JS_MarkValue(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, s->bc), mark_func);
 }
@@ -210,9 +213,15 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
         return NULL;
     esd->text = JS_UNINITIALIZED;
     for (i = start; i < nb && count < limit; i++) {
-        JSSite *s = &esd->sites[count++];
+        JSSite *s = &esd->sites[count];
 
+        /* V8's constructor of arrays has no frame */
+        if (JS_IsObject(bt[i].func) && JS_VALUE_GET_OBJ(bt[i].func)->class_id == JS_CLASS_C_FUNCTION &&
+            JS_VALUE_GET_OBJ(bt[i].func)->u.cfunc.c_function.generic == js_array_constructor)
+            continue;
+        count++;
         s->func = js_dup(bt[i].func);
+        s->receiver = js_dup(bt[i].receiver);
         s->constructor = bt[i].is_constructor;
         s->promise_index = -1;
         b = js_frame_code(&bt[i], &pc);
@@ -225,6 +234,10 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
             if (b->func_name == JS_ATOM__eval_) {
                 JS_FreeValue(ctx, s->name);
                 s->name = b->script && js_script_of(b->script)->is_eval ? JS_AtomToString(ctx, JS_ATOM_eval) : JS_NULL;
+                JS_FreeValue(ctx, s->func);
+                s->func = JS_UNDEFINED;
+                JS_FreeValue(ctx, s->receiver);
+                s->receiver = JS_UNDEFINED;
             }
             js_site_code(ctx, s, b, pc);
         }
@@ -244,6 +257,7 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
             continue;
         s = &esd->sites[count++];
         s->func = JS_UNDEFINED;
+        s->receiver = JS_UNINITIALIZED;
         s->name = JS_NULL;
         s->async = true;
         s->promise_index = index;
@@ -361,6 +375,200 @@ static void js_put_location(JSContext *ctx, DynBuf *d, JSSite *s)
         dbuf_printf(d, ":%d:%d", s->line, s->col);
 }
 
+/* The value of an own data property that can be read without running code, or undefined */
+static JSValueConst js_plain_property(JSObject *p, JSAtom atom)
+{
+    JSProperty *pr;
+    JSShapeProperty *prs = find_own_property(&pr, p, atom);
+
+    return prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL ? pr->u.value : JS_UNDEFINED;
+}
+
+/* The text of an atom or of a function's name: a string, or undefined */
+static JSValue js_tag_or_constructor(JSContext *ctx, JSObject *p)
+{
+    JSValueConst v;
+    JSValue name;
+
+    for (; p != NULL && p->class_id != JS_CLASS_PROXY; p = p->shape->proto) {
+        v = js_plain_property(p, JS_ATOM_Symbol_toStringTag);
+        if (JS_IsString(v))
+            return js_dup(v);
+        v = js_plain_property(p, JS_ATOM_constructor);
+        if (JS_IsFunction(ctx, v)) {
+            name = get_func_name_value(ctx, v);
+            if (JS_IsString(name) && js_string_length(name) != 0)
+                return name;
+            JS_FreeValue(ctx, name);
+        }
+    }
+    return JS_UNDEFINED;
+}
+
+/* A builtin does not note its receiver: the class or object that has this function stands for it. */
+static JSValue js_builtin_type_name(JSContext *ctx, JSValueConst func)
+{
+    static const char *const spaces[] = { "JSON", "Math", "Reflect", "Atomics", "Intl", "WebAssembly" };
+    JSObject *f = JS_VALUE_GET_OBJ(func), *p;
+    JSContext *realm = f->class_id == JS_CLASS_C_FUNCTION ? f->u.cfunc.realm : NULL;
+    JSValue name = JS_UNDEFINED;
+    JSValueConst v, c;
+    JSAtom atom, atom1;
+    int i, n;
+
+    if (!realm)
+        return JS_UNDEFINED;
+    v = js_plain_property(f, JS_ATOM_name);
+    if (!JS_IsString(v) || (atom = JS_ValueToAtom(ctx, v)) == JS_ATOM_NULL)
+        return JS_UNDEFINED;
+    for (i = 1, n = ctx->rt->class_count; i < n && JS_IsUndefined(name); i++) {
+        if (!JS_IsObject(realm->class_proto[i]))
+            continue;
+        p = JS_VALUE_GET_OBJ(realm->class_proto[i]);
+        v = js_plain_property(p, atom);
+        if (JS_IsObject(v) && JS_VALUE_GET_OBJ(v) == f) {
+            name = js_tag_or_constructor(ctx, p);
+            break;
+        }
+        c = js_plain_property(p, JS_ATOM_constructor);
+        if (!JS_IsObject(c))
+            continue;
+        v = js_plain_property(JS_VALUE_GET_OBJ(c), atom);
+        if (JS_IsObject(v) && JS_VALUE_GET_OBJ(v) == f)
+            name = get_func_name_value(ctx, c);
+    }
+    for (i = 0; i < (int)countof(spaces) && JS_IsUndefined(name) && JS_IsObject(realm->global_obj); i++) {
+        atom1 = JS_NewAtom(ctx, spaces[i]);
+        c = js_plain_property(JS_VALUE_GET_OBJ(realm->global_obj), atom1);
+        if (JS_IsObject(c)) {
+            v = js_plain_property(JS_VALUE_GET_OBJ(c), atom);
+            if (JS_IsObject(v) && JS_VALUE_GET_OBJ(v) == f)
+                name = JS_AtomToString(ctx, atom1);
+        }
+        JS_FreeAtom(ctx, atom1);
+    }
+    JS_FreeAtom(ctx, atom);
+    return name;
+}
+
+static bool js_site_is_toplevel(JSContext *ctx, const JSSite *s)
+{
+    JSObject *p;
+
+    if (JS_IsUndefined(s->receiver) || JS_IsNull(s->receiver))
+        return true;
+    if (!s->bc)
+        return false;
+    if (JS_VALUE_GET_TAG(s->receiver) == JS_TAG_UNINITIALIZED)
+        return true;
+    if (!JS_IsObject(s->receiver))
+        return false;
+    p = JS_VALUE_GET_OBJ(s->receiver);
+    return JS_IsObject(ctx->global_obj) && p == JS_VALUE_GET_OBJ(ctx->global_obj);
+}
+
+/* What V8 calls the type: a string, or undefined */
+static JSValue js_site_type_name(JSContext *ctx, const JSSite *s)
+{
+    JSValue name;
+    int id;
+
+    if (!s->bc)
+        return JS_IsObject(s->func) ? js_builtin_type_name(ctx, s->func) : JS_UNDEFINED;
+    if (JS_VALUE_GET_TAG(s->receiver) == JS_TAG_UNINITIALIZED || JS_IsUndefined(s->receiver) || JS_IsNull(s->receiver))
+        return JS_UNDEFINED;
+    if (JS_IsObject(s->receiver)) {
+        if (JS_VALUE_GET_OBJ(s->receiver)->class_id == JS_CLASS_PROXY)
+            return JS_NewString(ctx, "Proxy");
+        if (JS_IsFunction(ctx, s->receiver)) {
+            name = get_func_name_value(ctx, s->receiver);
+            if (JS_IsString(name) && js_string_length(name) != 0)
+                return name;
+            JS_FreeValue(ctx, name);
+            return JS_AtomToString(ctx, JS_ATOM_Function);
+        }
+        name = js_tag_or_constructor(ctx, JS_VALUE_GET_OBJ(s->receiver));
+        return JS_IsUndefined(name) ? JS_AtomToString(ctx, JS_ATOM_Object) : name;
+    }
+    id = JS_IsString(s->receiver) ? JS_CLASS_STRING : JS_IsNumber(s->receiver) ? JS_CLASS_NUMBER : JS_IsBool(s->receiver) ? JS_CLASS_BOOLEAN :
+        JS_IsSymbol(s->receiver) ? JS_CLASS_SYMBOL : JS_CLASS_BIG_INT;
+    return JS_IsObject(ctx->class_proto[id]) ? js_tag_or_constructor(ctx, JS_VALUE_GET_OBJ(ctx->class_proto[id])) : JS_UNDEFINED;
+}
+
+static bool js_property_is(JSShapeProperty *prs, JSProperty *pr, const JSObject *f)
+{
+    if ((prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL)
+        return JS_IsObject(pr->u.value) && JS_VALUE_GET_OBJ(pr->u.value) == f;
+    if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET)
+        return JS_PR_GS(pr).getter == f || JS_PR_GS(pr).setter == f;
+    return false;
+}
+
+/* The one property of the receiver that has the function: a string, or null */
+static JSValue js_site_method_name(JSContext *ctx, const JSSite *s)
+{
+    JSObject *p, *f;
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    JSAtom found = JS_ATOM_NULL, atom;
+    uint32_t i;
+
+    if (!JS_IsObject(s->receiver) || !JS_IsObject(s->func) || !s->bc)
+        return JS_NULL;
+    f = JS_VALUE_GET_OBJ(s->func);
+    atom = s->bc->func_name;
+    if (atom != JS_ATOM_NULL) {
+        for (p = JS_VALUE_GET_OBJ(s->receiver); p != NULL && p->class_id != JS_CLASS_PROXY; p = p->shape->proto) {
+            prs = find_own_property(&pr, p, atom);
+            if (prs) {
+                if (js_property_is(prs, pr, f))
+                    return JS_AtomToString(ctx, atom);
+                break;
+            }
+        }
+    }
+    for (p = JS_VALUE_GET_OBJ(s->receiver); p != NULL && p->class_id != JS_CLASS_PROXY; p = p->shape->proto) {
+        for (i = 0, prs = get_shape_prop(p->shape); i < p->shape->prop_count; i++, prs++) {
+            if (prs->atom == JS_ATOM_NULL || !js_property_is(prs, &p->prop[i], f))
+                continue;
+            if (found != JS_ATOM_NULL && found != prs->atom)
+                return JS_NULL;
+            found = prs->atom;
+        }
+    }
+    return found != JS_ATOM_NULL ? JS_AtomToString(ctx, found) : JS_NULL;
+}
+
+/* "Type.name [as other]" */
+static void js_put_method(JSContext *ctx, DynBuf *d, const JSSite *s)
+{
+    JSValue type = js_site_type_name(ctx, s), method = js_site_method_name(ctx, s);
+    const char *t = JS_IsString(type) ? JS_ToCString(ctx, type) : NULL, *m = JS_IsString(method) ? JS_ToCString(ctx, method) : NULL,
+        *n = js_site_has_name(s) ? JS_ToCString(ctx, s->name) : NULL;
+    size_t tl = t ? strlen(t) : 0, ml = m ? strlen(m) : 0, nl = n ? strlen(n) : 0;
+
+    if (nl != 0) {
+        const bool access = !strncmp(n, "get ", 4) || !strncmp(n, "set ", 4);
+
+        if (tl != 0 && strncmp(n, t, tl) && !access && n[0] != '#')
+            dbuf_putstr(d, t), dbuf_putc(d, '.');
+        dbuf_putstr(d, n);
+        if (ml != 0 && !access && !(nl >= ml && !strcmp(n + nl - ml, m) && (nl == ml || n[nl - ml - 1] == '.' || n[nl - ml - 1] == ' ')))
+            dbuf_putstr(d, " [as "), dbuf_putstr(d, m), dbuf_putc(d, ']');
+    } else {
+        if (tl != 0)
+            dbuf_putstr(d, t), dbuf_putc(d, '.');
+        dbuf_putstr(d, ml ? m : "<anonymous>");
+    }
+    JS_FreeCString(ctx, t);
+    JS_FreeCString(ctx, m);
+    JS_FreeCString(ctx, n);
+    JS_FreeValue(ctx, type);
+    JS_FreeValue(ctx, method);
+    if (JS_HasException(ctx))
+        js_drop_exception(ctx);
+}
+
 static void js_put_site(JSContext *ctx, DynBuf *d, JSSite *s)
 {
     if (s->async)
@@ -369,6 +577,8 @@ static void js_put_site(JSContext *ctx, DynBuf *d, JSSite *s)
         dbuf_putstr(d, "new ");
     if (s->promise_index >= 0)
         dbuf_putstr(d, "Promise.all (");
+    else if (!s->async && !s->constructor && !js_site_is_toplevel(ctx, s))
+        js_put_method(ctx, d, s), dbuf_putstr(d, " (");
     else if (js_site_has_name(s))
         js_put_value(ctx, d, s->name), dbuf_putstr(d, " (");
     else if (s->constructor || !s->bc)
@@ -404,10 +614,26 @@ static JSValue js_new_site(JSContext *ctx, const JSSite *s)
     *s1 = *s;
     js_dup(s1->func);
     js_dup(s1->name);
+    js_dup(s1->receiver);
     if (s1->bc)
         js_dup(JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, s1->bc));
     JS_SetOpaqueInternal(obj, s1);
     return obj;
+}
+
+/* Error.prepareStackTrace, as the program has it now */
+static JSValue js_prepare_function(JSContext *ctx)
+{
+    JSValue f = JS_IsObject(ctx->error_ctor) ? JS_GetPropertyStr(ctx, ctx->error_ctor, "prepareStackTrace") : JS_UNDEFINED;
+
+    if (JS_IsException(f)) {
+        js_drop_exception(ctx);
+        return JS_UNDEFINED;
+    }
+    if (JS_IsFunction(ctx, f))
+        return f;
+    JS_FreeValue(ctx, f);
+    return JS_UNDEFINED;
 }
 
 /* The value of `stack`. The host's function makes it, or Error.prepareStackTrace; else it is a text. */
@@ -415,7 +641,8 @@ static JSValue js_make_stack(JSContext *ctx, JSErrorStackData *esd, JSValueConst
 {
     JSRuntime *rt = ctx->rt;
     JSEmbedRT *e = &rt->embed;
-    const bool prepared = !rt->in_build_stack_trace && (e->prepare_hook != NULL || JS_IsFunction(ctx, ctx->error_prepare_stack));
+    JSValue f = rt->in_build_stack_trace || e->prepare_hook ? JS_UNDEFINED : js_prepare_function(ctx);
+    const bool prepared = !rt->in_build_stack_trace && (e->prepare_hook != NULL || !JS_IsUndefined(f));
     JSValue v;
     DynBuf d;
     uint32_t i;
@@ -424,12 +651,15 @@ static JSValue js_make_stack(JSContext *ctx, JSErrorStackData *esd, JSValueConst
         JSValue sites = JS_NewArray(ctx);
         JSValueConst args[2];
 
-        if (JS_IsException(sites))
+        if (JS_IsException(sites)) {
+            JS_FreeValue(ctx, f);
             return sites;
+        }
         for (i = 0; i < esd->count; i++) {
             v = js_new_site(ctx, &esd->sites[i]);
             if (JS_IsException(v) || JS_DefinePropertyValueUint32(ctx, sites, i, v, JS_PROP_C_W_E) < 0) {
                 JS_FreeValue(ctx, sites);
+                JS_FreeValue(ctx, f);
                 return JS_EXCEPTION;
             }
         }
@@ -443,8 +673,6 @@ static JSValue js_make_stack(JSContext *ctx, JSErrorStackData *esd, JSValueConst
             if (JS_IsException(v))
                 js_host_failed(ctx);
         } else {
-            JSValue f = js_dup(ctx->error_prepare_stack);
-
             args[0] = error;
             args[1] = sites;
             v = JS_Call(ctx, f, ctx->error_ctor, 2, args);
@@ -532,6 +760,17 @@ static size_t js_skip_brackets(const char *t, size_t i, size_t end)
     return end;
 }
 
+static bool js_is_statement_word(const char *t, size_t len)
+{
+    static const char words[] = " function class async var let const return throw await yield for if while do switch case typeof void delete ";
+    size_t i;
+
+    for (i = 0; i + len + 1 < sizeof(words); i++)
+        if (words[i] == ' ' && words[i + len + 1] == ' ' && !memcmp(words + i + 1, t, len))
+            return true;
+    return false;
+}
+
 /* Prints the expression whose value was called at `pos`: V8 names it in this way. False: it is not one of the simple kinds. */
 static bool js_put_callee(DynBuf *d, const char *t, size_t len, size_t pos)
 {
@@ -544,7 +783,9 @@ static bool js_put_callee(DynBuf *d, const char *t, size_t len, size_t pos)
     for (;;) {
         for (j = i; j > low && js_is_blank(t[j - 1]); j--)
             ;
-        if (j > low && t[j - 1] == '.' && !(j > low + 1 && t[j - 2] == '.')) {
+        if (i == pos && (t[pos] == '(' || t[pos] == '`') && j > low && (js_is_name_byte(t[j - 1]) || t[j - 1] == ')' || t[j - 1] == ']')) {
+            /* the brackets of the call: what is called is before them */
+        } else if (j > low && t[j - 1] == '.' && !(j > low + 1 && t[j - 2] == '.')) {
             j--;
             if (j > low && t[j - 1] == '?')
                 j--;
@@ -560,7 +801,16 @@ static bool js_put_callee(DynBuf *d, const char *t, size_t len, size_t pos)
 
             do {
                 j--;
-                if (t[j] == '"' || t[j] == '\'' || t[j] == '`')
+                if (t[j] == '"' || t[j] == '\'') {
+                    uint8_t quote = t[j];
+
+                    while (j > low && t[--j] != quote)
+                        ;
+                    if (j == low || t[j - 1] == '\\')
+                        return false;
+                    continue;
+                }
+                if (t[j] == '`')
                     return false;
                 depth += (t[j] == ')' || t[j] == ']') - (t[j] == '(' || t[j] == '[');
             } while (depth > 0 && j > low);
@@ -587,7 +837,7 @@ static bool js_put_callee(DynBuf *d, const char *t, size_t len, size_t pos)
             j = i;
             while (i < end && js_is_name_byte(t[i]))
                 i++;
-            if ((i - j == 8 && !memcmp(t + j, "function", 8)) || (i - j == 5 && (!memcmp(t + j, "class", 5) || !memcmp(t + j, "async", 5))))
+            if (!any && js_is_statement_word(t + j, i - j))
                 return false;
             dbuf_put(d, (const uint8_t *)t + j, i - j);
             any = true;
@@ -664,17 +914,24 @@ static const char *js_code_text(JSContext *ctx, JSFunctionBytecode *b, uint32_t 
 /* Puts the name of what was called into the message of an error that was made without it. */
 static void js_name_callee(JSContext *ctx, JSObject *error, const JSSite *s, int kind)
 {
-    static const char *const before[] = { "", "", "Class constructor " };
-    static const char *const after[] = { " is not a function", " is not a constructor", " cannot be invoked without 'new'" };
+    static const char *const before[] = { "", "", "Class constructor ", "" };
+    static const char *const after[] = { " is not a function", " is not a constructor", " cannot be invoked without 'new'", " is not iterable" };
     const char *text;
     size_t len, pos;
     JSValue v;
     DynBuf d;
 
-    if (!s->bc || (int)s->key < 0 || !(text = js_code_text(ctx, s->bc, s->key, &len, &pos)))
+    if (kind == 3) {
+        js_dbuf_init(ctx, &d);
+        if (js_site_has_name(s))
+            js_put_value(ctx, &d, s->name);
+    } else if (!s->bc || (int)s->key < 0 || !(text = js_code_text(ctx, s->bc, s->key, &len, &pos))) {
         return;
-    js_dbuf_init(ctx, &d);
-    if (!js_put_callee(&d, text, len, pos)) {
+    } else if (js_dbuf_init(ctx, &d), !js_put_callee(&d, text, len, pos)) {
+        if (kind == 4) {
+            dbuf_free(&d);
+            return; /* it says the value */
+        }
         d.size = 0;
         dbuf_putstr(&d, "(intermediate value)");
     }
@@ -833,6 +1090,11 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val, JSValueConst
         if (esd && kept && !(backtrace_flags & JS_BACKTRACE_FLAG_FILTER_FUNC)) {
             if (e->unnamed == JS_VALUE_GET_OBJ(error_val) && esd->count > 0)
                 js_name_callee(ctx, e->unnamed, &esd->sites[0], e->unnamed_kind);
+            if (e->unnamed == JS_VALUE_GET_OBJ(error_val) && e->unnamed_kind == 3 && esd->count > 1) {
+                /* the class was not entered */
+                js_site_free(rt, &esd->sites[0]);
+                memmove(&esd->sites[0], &esd->sites[1], --esd->count * sizeof(esd->sites[0]));
+            }
             if (filename) {
                 esd->place.line = max_int(line_num, 1);
                 esd->place.col = max_int(col_num, 1);
@@ -1027,10 +1289,21 @@ static JSValue js_callsite_get(JSContext *ctx, JSValueConst this_val, int argc, 
         js_dbuf_init(ctx, &d);
         js_put_eval_origin(ctx, &d, script);
         return js_dbuf_string(ctx, &d);
-    case JS_SITE_NULL:
-        return JS_NULL;
+    case JS_SITE_TYPE:
+        if (s->constructor)
+            return JS_NULL;
+        v = js_site_type_name(ctx, s);
+        return JS_IsUndefined(v) ? JS_NULL : v;
+    case JS_SITE_METHOD:
+        if (s->constructor)
+            return JS_NULL;
+        if (!s->bc && js_site_has_name(s))
+            return js_dup(s->name);
+        return js_site_method_name(ctx, s);
     case JS_SITE_THIS:
-        return JS_UNDEFINED;
+        if (!s->bc || s->bc->is_strict_mode || JS_VALUE_GET_TAG(s->receiver) == JS_TAG_UNINITIALIZED)
+            return JS_UNDEFINED;
+        return JS_IsUndefined(s->receiver) || JS_IsNull(s->receiver) ? js_dup(ctx->global_obj) : js_dup(s->receiver);
     case JS_SITE_HASH:
         return js_empty_string(ctx->rt);
     case JS_SITE_IS_ASYNC:
@@ -1040,11 +1313,11 @@ static JSValue js_callsite_get(JSContext *ctx, JSValueConst this_val, int argc, 
     case JS_SITE_IS_EVAL:
         return js_bool(script && script->is_eval);
     case JS_SITE_IS_NATIVE:
-        return js_bool(s->bc == NULL && s->promise_index < 0);
+        return JS_FALSE; /* builtins are not that for V8 either */
     case JS_SITE_IS_PROMISE_ALL:
         return js_bool(s->promise_index >= 0);
     case JS_SITE_IS_TOPLEVEL:
-        return js_bool(!s->constructor && s->bc != NULL);
+        return js_bool(js_site_is_toplevel(ctx, s));
     default:
         js_dbuf_init(ctx, &d);
         js_put_site(ctx, &d, s);
@@ -1071,6 +1344,7 @@ static const JSTextPair js_v8_texts[] = {
     { "cannot convert symbol to string", "Cannot convert a Symbol value to a string" },
     { "cannot convert symbol to number", "Cannot convert a Symbol value to a number" },
     { "circular reference", "Converting circular structure to JSON" },
+    { "empty array", "Reduce of empty array with no initial value" },
     { "invalid repeat count", "Invalid count value" },
     { "invalid array length", "Invalid array length" },
     { "cannot convert to BigInt: not an integer", "The number cannot be converted to a BigInt because it is not an integer" },
@@ -1174,7 +1448,8 @@ static const char *js_v8_text(const char *fmt, bool *unexpected)
 static int js_unnamed_kind(const char *fmt)
 {
     return !strcmp(fmt, "not a function") ? 1 : !strcmp(fmt, "not a constructor") || !strcmp(fmt, "%s is not a constructor") ? 2 :
-        !strcmp(fmt, "class constructors must be invoked with 'new'") ? 3 : 0;
+        !strcmp(fmt, "class constructors must be invoked with 'new'") ? 3 :
+        !strcmp(fmt, "%s is not iterable (cannot read property Symbol(Symbol.iterator))") || !strcmp(fmt, "value is not iterable") ? 4 : 0;
 }
 
 /* A value in a message */
@@ -1203,5 +1478,19 @@ static const char *js_brief_value(JSContext *ctx, JSValueConst v, char *buf, siz
     JS_FreeCString(ctx, str);
     if (JS_HasException(ctx))
         js_drop_exception(ctx);
+    return buf;
+}
+
+/* The same after the word for its type, as V8 shows what a builtin could not call or iterate */
+static const char *js_typed_value(JSContext *ctx, JSValueConst v, char *buf, size_t size)
+{
+    char one[48];
+    const char *type = JS_IsString(v) ? "string" : JS_IsNumber(v) ? "number" : JS_IsBool(v) ? "boolean" : JS_IsUndefined(v) ? "undefined" :
+        JS_IsSymbol(v) ? "symbol" : JS_IsBigInt(v) ? "bigint" : JS_IsFunction(ctx, v) ? "function" : "object";
+
+    if (JS_IsString(v) || JS_IsNumber(v) || JS_IsBool(v) || JS_IsNull(v))
+        snprintf(buf, size, "%s %s", type, js_brief_value(ctx, v, one, sizeof(one)));
+    else
+        snprintf(buf, size, "%s", type);
     return buf;
 }

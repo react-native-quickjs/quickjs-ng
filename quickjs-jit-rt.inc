@@ -1118,6 +1118,9 @@ static int js_jit_bt_frames(JSRuntime *rt, JSJitAct *act, JSRegBtFrame *bt, uint
             if (JS_VALUE_GET_TAG(bt[nb].func) != JS_TAG_OBJECT)
                 bt[nb].bc = b;              /* a closure that is not in memory has no value here */
             bt[nb].is_constructor = (s->flags & JSF_CTOR) != 0;
+#if QJS_EMBED
+            bt[nb].receiver = jit_loc(co, s->thisv, fp, NULL, NULL, NULL, 0);
+#endif
             bt[nb].rpc = b->jit != NULL && b->jit->state == JIT_REFUSED && b->jit->sup == 4 ? -1 : (int)s->cur_pc;
             anc[nb++] = (uintptr_t)fp;
         }

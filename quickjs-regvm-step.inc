@@ -5912,7 +5912,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_throw_error(uint8_t *ip, JSValue *fr, JSReg
                 JSAtom atom = RD_U32();
                 int type = RD_U8();
                 if (type == JS_THROW_VAR_RO)
-                    JS_ThrowTypeErrorReadOnly(ctx, JS_PROP_THROW, atom);
+                    js_throw_constant(ctx, atom);
                 else if (type == JS_THROW_VAR_REDECL)
                     JS_ThrowSyntaxErrorVarRedeclaration(ctx, atom);
                 else if (type == JS_THROW_VAR_UNINITIALIZED)

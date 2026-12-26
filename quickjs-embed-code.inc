@@ -338,9 +338,13 @@ static JSObject *js_embed_eval_script(JSContext *ctx, const char *text, size_t l
     JSObject *from = ctx->rt->embed.last_script_id != 0 ? js_running_frame(ctx, &name, &place) : NULL, *p;
     JSScript *s;
 
+    QJSSource src = { .text = text, .len = len };
+    JSSourceText *t;
+
     if (!from)
         return NULL;
-    p = js_new_script(ctx, NULL, JS_UNDEFINED);
+    t = js_embed_text(ctx, &src, "", "");
+    p = t ? js_new_script(ctx, t, JS_UNDEFINED) : NULL;
     if (!p) {
         JS_FreeValue(ctx, JS_GetException(ctx));
         JS_FreeValue(ctx, name);
@@ -432,7 +436,7 @@ static void js_code_head(JSCodeHead *h, const JSScript *s, int kind)
 {
     memset(h, 0, sizeof(*h));
     h->magic = JS_CODE_MAGIC;
-    h->engine = (uint32_t)js_text_hash(QJS_VERSION, sizeof(QJS_VERSION) - 1) ^ BC_VERSION;
+    h->engine = (uint32_t)js_text_hash(JS_GetVersion(), strlen(JS_GetVersion())) ^ BC_VERSION;
     h->kind = kind;
     h->line = s->line_offset;
     h->column = s->column_offset;
@@ -994,7 +998,7 @@ static void js_embed_module_gone(JSContext *ctx, JSModuleDef *m)
     struct list_head *el;
 
     if (m->script) {
-        if (js_script_of(m->script)->module == m) {
+        if (js_script_of(m->script) != NULL && js_script_of(m->script)->module == m) { /* the script can be gone before the module */
             /* the scripts of an `eval` in it name it too */
             list_for_each(el, &ctx->rt->embed.scripts)
                 if (list_entry(el, JSScript, link)->module == m)
