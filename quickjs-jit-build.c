@@ -1480,6 +1480,8 @@ uint32_t jb_int(JB *jb, uint32_t n)
             return jb_i32(jb, (int32_t)d);
         return jb_check(jb, J_F64_TO_I32, R_I32, JT_INT, n, JN_NONE, 0, JX_TYPE);
     case R_TAG:
+        if (x->op == J_BOX && jj_at(jb->g, x->in[0])->rep == R_I32)
+            return x->in[0];
         if (x->type & JT_INT)
             return jb_check(jb, J_UNBOX_I32, R_I32, JT_INT, n, JN_NONE, 0, JX_TYPE);        /* takes a whole double, too */
         if (x->type & JT_NUM)
