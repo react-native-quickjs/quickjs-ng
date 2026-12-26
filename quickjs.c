@@ -2392,6 +2392,7 @@ typedef struct JSFunctionBytecode {
     uint16_t var_count;
     uint16_t closure_var_count;
     uint16_t var_ref_count; /* number of local variable references */
+    uint16_t defined_arg_count; /* for length function property */
     uint8_t *byte_code_buf; /* (self pointer) */
     /* The constant fields a class field initializer defines (see regvm_field_tpl_build): NULL until built. */
     struct JSFieldTpl *field_tpl;
@@ -2405,27 +2406,37 @@ typedef struct JSFunctionBytecode {
     struct JSFnCtor *ctor; /* what `new` learned about the function, or NULL */
     int byte_code_len;
 #if !QJS_REGVM
+#if !QJS_REGVM
     /* Runtime-only unified IC storage, JS_IC_ENTRIES for each site. It is allocated on first successful fill. */
     JSICEntry *ic_table;
     uint32_t ic_count;
 #endif
+#endif
     JSAtom func_name;
     JSVarDef *vardefs; /* arguments + local variables (arg_count + var_count) (self pointer) */
     JSClosureVar *closure_var; /* list of variables in the closure (self pointer) */
-    uint16_t defined_arg_count; /* for length function property */
     uint16_t stack_size; /* maximum stack size */
+    uint16_t objlit_count; /* of objlit_tab */
     uint32_t local_count; /* serialized vardef count, validated against args + vars */
     int cpool_count;
+#if QJS_REGVM
+    uint16_t regvm_pic_count;
+    uint16_t regvm_fill_count; /* of regvm_fill */
+#endif
     JSValue *cpool; /* constant pool (self pointer) */
     JSAtom filename;
     int line_num;
     int col_num;
     int source_len;
     int pc2line_len;
+    uint32_t lazy_off; /* of the body in lazy_src */
+    uint32_t lazy_len;
+#if QJS_REGVM
+    uint32_t lazy_atom; /* the number of the first atom a packed body introduces */
+#endif
     uint8_t *pc2line_buf;
     char *source;
     JSObjLitTemplate *objlit_tab;
-    uint16_t objlit_count;
     /* Where the undeserialized body lives, while is_lazy. Dropped (and the
        source unref'd) on materialization, unless names_borrowed. */
     union {
@@ -2435,20 +2446,19 @@ typedef struct JSFunctionBytecode {
         void *late_block;        /* is_late and not is_lazy */
 #endif
     };
-    uint32_t lazy_off;
-    uint32_t lazy_len;
 #if QJS_REGVM
-    uint32_t lazy_atom; /* the number of the first atom a packed body introduces */
     /* The constants, variables and code of a function read lazily from a packed file: allocated when its body is read, as most functions of
        a bundle never are. Until then `cpool`, `vardefs` and `regvm_code` are NULL whatever the counts say. NULL if they are in the function's
        own allocation. */
     void *body_block;
+#if QJS_JIT
+    struct JSJitFn *jit;    /* what the JIT knows about the function: counters, feedback, all of its code; NULL until it is warm */
+#endif
     /* Register bytecode for this function: a self pointer into the function's
        allocation, or NULL when the register backend could not lower it. */
     int regvm_len;
     int regvm_reg_count;
     int regvm_ctl_count;   /* entries the frame's control stack needs */
-    uint16_t regvm_pic_count;
     /* A refused function is serialized with no register program, an empty one
        with a one-instruction program, so "compiled" needs its own flag. */
     uint8_t regvm_compiled;
@@ -2457,6 +2467,11 @@ typedef struct JSFunctionBytecode {
     uint8_t regvm_all_threaded;
     /* The atoms in regvm_code are owned references: set once the program is in place with them. */
     uint8_t regvm_owns_atoms;
+    /* How many variable (var_buf) slots the frame fills and releases: the
+       highest unpromoted slot plus one. A captured local is never promoted, so
+       it is always covered. Blob functions (the promotion map is compile-time
+       only) and functions with more than 255 slots use `var_count`. */
+    uint8_t regvm_var_count;
     /* Runtime-only property cache owned by the register VM. Its entries hold
        counted shape references; stack-VM inline caches remain in ic_table. */
     /* The cold half of the register PIC, indexed by site:
@@ -2470,16 +2485,10 @@ typedef struct JSFunctionBytecode {
        zero count means "fill every register", which every function read from a
        blob gets (the field is never serialized). */
     uint16_t *regvm_fill;
-    uint16_t regvm_fill_count;
     /* Precomputed call descriptor, set by regvm_set_call_desc() whenever its
        inputs change (compile, deserialize, lazy materialization).
        `regvm_call_ready` is `regvm_record_eligible`'s conjunction as one byte;
        `regvm_frame_need` is the borrow-case (arg_slots == 0) arena size. */
-    /* How many variable (var_buf) slots the frame fills and releases: the
-       highest unpromoted slot plus one. A captured local is never promoted, so
-       it is always covered. Blob functions (the promotion map is compile-time
-       only) and functions with more than 255 slots use `var_count`. */
-    uint8_t regvm_var_count;
     /* Light-frame eligibility, set by regvm_set_call_desc() when the function
        is call_ready, owns no captured locals or arguments, has no control
        records, and uses only light-safe opcodes. `regvm_light_need` is a light
@@ -2500,9 +2509,6 @@ typedef struct JSFunctionBytecode {
        end. */
     uint32_t regvm_light_scan;
     uint32_t regvm_frame_need;
-#endif
-#if QJS_JIT
-    struct JSJitFn *jit;    /* what the JIT knows about the function: counters, feedback, all of its code; NULL until it is warm */
 #endif
 #if QJS_AOT
     /* AOT runtime: the generated entry bound to this function, or NULL, and
