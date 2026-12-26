@@ -61,6 +61,8 @@ typedef struct JAsm {
     uint8_t *buf;
     uint32_t len, cap;
     uint32_t zat, zr;               /* the flags at this position are those of a comparison of this register with 0 */
+    uint32_t sat, sr;               /* at this position a general register was just written to a slot: */
+    int32_t sslot;
     uint32_t stop;                  /* behind the last jump that is always taken: if this is where the code is, and no label has been put here, nothing runs into what comes next */
     uint32_t guard;                 /* no label may be bound before this position: a patch may be written there */
     int failed;
@@ -80,6 +82,7 @@ typedef struct JAsm {
     JJ_VEC(JAMove) pads;            /* where filling was put in: position and bytes */
     JJ_VEC(uint32_t) keep;          /* JJ_PATCH_BYTES from each of these positions on are written over some time, and must stay as long as they are */
     JJ_VEC(JAMove) moves;           /* what ja_fixup moved: whatever is at `at` or behind it went down by `by` bytes in all */
+    uint32_t *movedix, nmovedix;    /* where to look for a position in there: per 64 bytes of code the moves in front of them; or NULL */
 #if QJS_WASM
     int scale;                      /* the index of the next access of a WebAssembly memory is shifted left by this */
     int cross;                      /* of a store: read its last byte first */

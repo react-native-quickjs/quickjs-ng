@@ -496,6 +496,7 @@ static void im_plain_layout(JJLayout *o, const JJLayout *l)
         if (!(used >> i & 1))
             o->y_stride[i] = 0, o->y_head[i] = 0;       /* other classes than those of plain objects are there when they were used */
     o->fmt = NULL;
+    o->dec = NULL;
     memset(o->typeof_str, 0, sizeof(o->typeof_str));
     memset(o->typeof_tag, 0, sizeof(o->typeof_tag));
     o->p_typeof_tag = NULL;

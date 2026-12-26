@@ -99,6 +99,29 @@ static void js_jit_gone(JSRuntime *rt, JSFunctionBytecode *b)
 
 /* ---- entities ---- */
 
+/* A function that was not called yet gets its instructions now. */
+static int im_whole_fn(JSContext *ctx, JSFunctionBytecode *b)
+{
+    if (!b->is_lazy || (regvm_materialize_callee(b) && !b->is_lazy))
+        return 1;
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    return 0;
+}
+
+/* The function in which function `no` is written is there without its instructions, so `no` is not. Code that the first is built into passes the check
+   for it from its first call on and makes `no` then, so nothing may stand in for `no`. */
+static void im_whole_maker(JSJitImage *M, uint32_t no)
+{
+    uint32_t i;
+
+    for (i = 0; i < M->h->nnode; i++)
+        if (no - M->node[i].first < M->node[i].n) {
+            if (M->fn[i] != NULL && M->fn[i]->is_lazy)
+                im_whole_fn(M->ctx, M->fn[i]);
+            return;
+        }
+}
+
 #define IM_NONE (~(uint64_t)0)
 
 static uint64_t im_get(JSJitImage *M, uint32_t e);
@@ -265,6 +288,8 @@ static uint64_t im_find_ent(JSJitImage *M, uint32_t no)
             im_hold(M, JIT_OBJVAL(M->job->lay.fn_apply), JS_TAG_OBJECT);
         return v != 0 ? v : IM_NONE;
     case IE_FN:
+        if (e->a < M->h->nnode && M->fn[e->a] == NULL)
+            im_whole_maker(M, e->a);
         return e->a < M->h->nnode && M->fn[e->a] != NULL && M->fn[e->a]->realm == ctx && jit_ref(rt, &M->job->co->refs, JIT_BCVAL(M->fn[e->a])) ?
                (uint64_t)(uintptr_t)M->fn[e->a] : IM_NONE;
     case IE_SELFFN: case IE_SELF:
@@ -488,13 +513,6 @@ static JSFunctionBytecode *im_get_bc(JSJitImage *M, uint32_t e)
 /* ---- facts ---- */
 
 /* A function that was not called yet gets its instructions now. */
-static int im_whole_fn(JSContext *ctx, JSFunctionBytecode *b)
-{
-    if (!b->is_lazy || (regvm_materialize_callee(b) && !b->is_lazy))
-        return 1;
-    JS_FreeValue(ctx, JS_GetException(ctx));
-    return 0;
-}
 
 static int im_holds(JSJitImage *M, const uint32_t *f)
 {

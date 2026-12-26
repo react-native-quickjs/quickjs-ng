@@ -64,6 +64,23 @@ static double worth(JB *jb, const JJFn *fn)
     return n + run * JJ_INL_AROUND + (all == 0 ? 0 : fn->weight * (n < all ? n / all : 1)) * JJ_INL_WITHIN + jb->g->in->within * JJ_INL_WHOLE;
 }
 
+/* What a byte of a copy costs: a function that is called from one place has no code but the copy there, and one of which a tenth of the runs come from here
+   will be there about ten times. One that gives an object its fields is worth more than its runs: built in, the object is made with room for them, and
+   what reads them later is faster. */
+static double copies(const JB *jb, const JJFn *fn, int ctor)
+{
+    double n = jb->inst->fn->cnt[jb->pc] * jb->inst->share, all = fn->cnt != NULL ? fn->cnt[0] : 0;
+    int i, k;
+
+    if (ctor)
+        return 1;
+    for (i = 0; i < (int)fn->nsites; i++)
+        for (k = 0; k < fn->sites[i].n; k++)
+            if (fn->sites[i].w[k].kind == JP_ADD_W)
+                return 1;
+    return n >= all ? 1 : n * jb->g->in->copies <= all ? jb->g->in->copies : all / n;
+}
+
 /* Whether the feedback says that the instruction never ran. The code made for one is an exit. */
 static int cold_ins(const JJFn *fn, const JIns *s)
 {
@@ -161,8 +178,11 @@ static int may_inline(JB *jb, const JJCallee *t, int ctor)
         return 0;
     if (!(fn->flags & JFN_SELF) && (g->in->inline_total <= JJ_INL_ALWAYS || jb->budget <= g->in->inline_floor) && size > JJ_INL_ALWAYS / 2)
         return 0;
-    if (g->in->count == 2 && size > JJ_INL_TINY && !(fn->flags & JFN_SELF) && jb->inst->fn->cnt != NULL && worth(jb, fn) < g->in->hot * size)
+    if (g->in->count == 2 && size > JJ_INL_TINY && !(fn->flags & JFN_SELF) && jb->inst->fn->cnt != NULL && worth(jb, fn) < g->in->hot * size * copies(jb, fn, ctor)) {
+        if (g->in->dump)
+            fprintf(stderr, "not built in at %u: %u bytes, worth %.0f, needed %.0f for each of %.1f copies\n", jb->pc, size, worth(jb, fn), g->in->hot * size, copies(jb, fn, ctor));
         return 0;
+    }
     for (in = jb->inst; in != NULL; in = in->parent)
         same += in->fn == fn;
     if (same > 1)
@@ -409,7 +429,7 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
         c[2] = callee;
         return jb_call(jb, J_CALL_H, id == JI_MAPGET ? JH_MAP_GET : JH_MAP_HAS, R_TAG, id == JI_MAPGET ? JT_ANY : JT_BOOL, 3, c);
     }
-    if (id == JI_GENNEXT) {
+    if (id >= JI_GENNEXT && id <= JI_SETNEXT) {
         uint32_t c[2], r, done;
         JVObj *o;
 
@@ -419,8 +439,8 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
         if (b == JN_NONE || g->failed)
             return JN_NONE;
         c[0] = thisv;
-        c[1] = argc != 0 ? args[0] : jb_undef(jb);
-        r = jb_call(jb, J_CALL_H, JH_GEN_NEXT, R_TAG, JT_ANY, 2, c);
+        c[1] = id != JI_GENNEXT ? jb_num(jb, (uint32_t)(id - JI_MAPNEXT)) : argc != 0 ? args[0] : jb_undef(jb);
+        r = jb_call(jb, J_CALL_H, id != JI_GENNEXT ? JH_MAPIT_NEXT : JH_GEN_NEXT, R_TAG, JT_ANY, 2, c);
         if (g->failed)
             return r;
         done = jb_node(jb, J_LOAD_ABS, R_TAG, JT_ALL, JN_NONE, JN_NONE, JN_NONE, jb_const_index(jb, (uint64_t)(uintptr_t)g->lay->step_out));
@@ -435,6 +455,8 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
         o->f[1] = done;
         return b;
     }
+    if (id == JI_ASSIGN)
+        return argc >= 2 && argc <= 4 && jb_copy_props(jb, args, argc, 0) ? jb->dead ? jb_undef(jb) : args[0] : JN_NONE;
     if (id == JI_OBJIS) {
         uint32_t c[2], vals[2], t, f, dom;
         PEdge e[2] = { { 0 } };
@@ -812,13 +834,27 @@ static int callee_of(JB *jb, const void *bc, JJCallee *t)
     return 0;
 }
 
+/* The function of the accessor that `o`, whose shape is known, has itself: one of the code the way names. */
+static uint32_t own_accessor(JB *jb, const JJPicWay *w, uint32_t o)
+{
+    uint32_t f = jb_check(jb, J_ACCESSOR, R_OBJ, JT_OBJ, jb_node(jb, J_LOAD_PROPS, R_PTR, 0, o, JN_NONE, JN_NONE, 0), o, w->off | (w->kind == JP_SET_OWN), JX_SHAPE);
+
+    if (jb->dead || jb->g->failed)
+        return f;
+    jb_check(jb, J_CHECK_BC, R_NONE, 0, f, JN_NONE, jb_const_index(jb, (uint64_t)(uintptr_t)w->valbc), JX_TARGET);
+    return f;
+}
+
 /* Read a property whose getter, that of `w`, was found on the watched prototype chain of `o`. */
 uint32_t jb_getter(JB *jb, const JJPicWay *w, uint32_t o)
 {
     JJCallee t;
     const void *bc = w->valbc;
-    uint32_t f = jb_const(jb, w->val), r;
+    uint32_t f = w->kind == JP_GET_OWN ? own_accessor(jb, w, o) : jb_const(jb, w->val), r;
     int op = jb->ins->op;
+
+    if (jb->dead)
+        return f;
 
     /* an instruction that does more than this read cannot be gone on with behind the getter's own exits */
     if (bc != NULL && callee_of(jb, bc, &t) && jb->nextra == 0 &&
@@ -835,8 +871,11 @@ uint32_t jb_getter(JB *jb, const JJPicWay *w, uint32_t o)
 void jb_setter(JB *jb, const JJPicWay *w, uint32_t o, uint32_t v)
 {
     JJCallee t;
-    uint32_t f = jb_const(jb, w->val), a[1] = { v };
+    uint32_t f = w->kind == JP_SET_OWN ? own_accessor(jb, w, o) : jb_const(jb, w->val), a[1] = { v };
     int op = jb->ins->op;
+
+    if (jb->dead)
+        return;
 
     if (w->valbc != NULL && callee_of(jb, w->valbc, &t) && jb->nextra == 0 &&
         (op == ROP_put_field || op == ROP_put_field_xfer || op == ROP_put_field_cn)) {

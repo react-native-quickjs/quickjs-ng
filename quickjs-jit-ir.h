@@ -94,6 +94,7 @@ enum {
     JF_RAN = 8,         /* the out-of-line path ran */
     JF_SHAPE = 16,      /* a shape, class or callee check failed */
     JF_BOUNDS = 32,     /* an index was out of range, or a hole was read */
+    JF_REFS = 32,       /* of an operator: an operand was an object, a string or a BigInt, or it is not known what it was */
     JF_HOIST = 64,      /* a check moved out of this loop failed */
     JF_TYPE = 128,      /* a value had another type than expected */
 };
@@ -129,6 +130,8 @@ enum { JP_EMPTY = 0, JP_OWN = 1, JP_PROTO = 2, JP_OWN_W = 3, JP_ADD_W = 4, JP_PR
        JP_ABSENT = 8,               /* no object of the chain has the property, and gaining it is reported */
        JP_STR = 9,                  /* `val` is what String.prototype has, watched; the receiver is a string */
        JP_NUM = 11,                 /* the same of Number.prototype, for a number */
+       JP_GET_OWN = 13, JP_SET_OWN = 14,    /* an accessor of the receiver itself, read from the property at `off`: many objects of the shape, each
+                                       with its own closure of `valbc` */
        JP_SETTER = 12,              /* a store: `val` is the setter, on the watched prototype chain */
        JP_OBJ = 10 };               /* `val` is what `holder` has, watched; the receiver is that object, such as Math */
 
@@ -172,6 +175,9 @@ typedef struct JJAcc {
                                        address of its value */
     JJSite s;
     uint8_t used;
+    uint8_t nmap;                   /* of `{...x}` and Object.assign: the fields of the object after it, and where each comes from: 256 times which */
+    const uint16_t *map;            /* object, plus the number of the field in it. 0 is the object filled, s.w[0] its shape before and after; 1 and
+                                       on are those copied, or for `{...x}` x and the object whose names are left out */
 } JJAcc;
 
 /* The constant fields a class's field initializer defines: from[k] is the shape before, to[k] the one after. */
@@ -186,7 +192,7 @@ enum { TA_U8C, TA_I8, TA_U8, TA_I16, TA_U16, TA_I32, TA_U32, TA_F32, TA_F64, TA_
 enum { JC_NONE, JC_JS, JC_NATIVE };
 enum {
     JI_NONE, JI_FLOOR, JI_CEIL, JI_TRUNC, JI_ROUND, JI_ABS, JI_SQRT, JI_MIN, JI_MAX, JI_IMUL, JI_POW, JI_CHARCODEAT, JI_ISARRAY,
-    JI_CODEPOINTAT, JI_CHARAT, JI_FROMCHARCODE, JI_CLZ32, JI_OBJIS, JI_PARSEINT, JI_PUSH, JI_POP, JI_FNCALL, JI_ARRAY, JI_MAPGET, JI_MAPHAS, JI_GENNEXT, JI_REMATCH, JI_RERUN, JI_REPLACE, JI_SLICE, JI_SPLICE, JI_CONCAT, JI_INDEXOF, JI_SHIFT, JI_SUBSTR, JI_STRHAS, JI_ISINT, JI_ISSAFE, JI_ISNAN, JI_ISFINITE, JI_GISNAN, JI_GISFINITE,
+    JI_CODEPOINTAT, JI_CHARAT, JI_FROMCHARCODE, JI_CLZ32, JI_OBJIS, JI_ASSIGN, JI_PARSEINT, JI_PUSH, JI_POP, JI_FNCALL, JI_ARRAY, JI_MAPGET, JI_MAPHAS, JI_GENNEXT, JI_MAPNEXT, JI_SETNEXT, JI_REMATCH, JI_RERUN, JI_REPLACE, JI_SLICE, JI_SPLICE, JI_CONCAT, JI_INDEXOF, JI_SHIFT, JI_SUBSTR, JI_STRHAS, JI_ISINT, JI_ISSAFE, JI_ISNAN, JI_ISFINITE, JI_GISNAN, JI_GISFINITE,
     JI_DVGET, JI_DVGET_END = JI_DVGET + TA_F64 - TA_I8, JI_DVSET, JI_DVSET_END = JI_DVSET + TA_F64 - TA_I8,     /* of a DataView, by the kind of number */
     JI_F1, JI_F2,                   /* any other builtin on one or two doubles, called through its function object */
 };
@@ -290,7 +296,6 @@ typedef struct JJFn {
     JJClos *clos;                   /* the functions it makes */
     uint32_t nclos;
     uint32_t ncells;                /* variables it captures */
-    uint8_t *cellset;               /* per captured variable: this function assigns to it; or NULL */
     struct JJScan *scan;            /* made by the builder */
     uint32_t nenv;                  /* values the builder follows: registers, variables, arguments, open iterators */
     uint8_t used;
@@ -308,9 +313,14 @@ typedef struct JJFn {
 #define JJ_CLS_CELL 28              /* the class of captured variables' cells */
 #define JJ_NURSERY_CLASSES 41       /* as many as the engine has */
 
+#define JJ_MAX_OPERANDS 10
+/* How the operands of an opcode are read: how many, the size of the instruction, and for each its place and kind (jj_decode_init). */
+typedef struct JJDec { uint8_t n, size, at[JJ_MAX_OPERANDS], kind[JJ_MAX_OPERANDS]; } JJDec;
+
 /* Struct offsets, class numbers and addresses. */
 typedef struct JJLayout {
     const char *const *fmt;                     /* operand format of each opcode */
+    const struct JJDec *dec;                    /* the same for quick reading */
     uint8_t opsize[256];                        /* 0: no format */
     uint8_t narrow[256];
     uint32_t atom_length, atom_done, atom_value;    /* the names `length`, `done` and `value` */
@@ -337,6 +347,7 @@ typedef struct JJLayout {
     int32_t frame_size, off_frame_prev, off_frame_func, off_frame_argv, off_frame_counts, off_frame_regs, off_frame_light, off_frame_rec;
     int32_t off_ctx_rt, off_rt_onechar;         /* the strings of one character below 256, where they were asked for before */
     int32_t off_rt_act, off_act_argc, off_act_argv;
+    int32_t off_rt_look, off_rt_chain, off_shape_hash;      /* the table of named reads by shape and name (js_look), what its entries hold for */
     int32_t off_run_fr, off_run_var_buf, off_run_arg_buf, off_run_argv, off_run_argc, off_run_ctl, off_run_nctl;
     int32_t ctl_size, off_ctl_kind, off_ctl_pc, ctl_iter;   /* a control entry of the frame; the kind of a for-of's */
     int32_t off_str_len, str_header, off_str_hash;
@@ -406,15 +417,18 @@ typedef struct JJInput {
     const uint16_t *osr_types;      /* type sets of registers then variables, for a loop entry */
     const void *global_obj;
     const void *self_obj;           /* the only function object of the function, or NULL */
+    JJCallee self_new;              /* the constructor of a derived class: what is known of its own instances. ishape -1: nothing */
     JJFobj *fobjs;                  /* by address */
     uint32_t nfobjs;
     int32_t array_shape;            /* a new array's; -1: unknown */
     int32_t regexp_shape;           /* a new regexp's; -1: unknown */
+    int32_t object_shape;           /* that of `{}`; -1: unknown */
     int32_t result_shape;           /* that of the { value, done } the engine makes; -1: unknown */
     struct JBWidenTab *widen;       /* loop variables that needed a wider form in an earlier try */
     int inline_total;               /* budget; cut when a first compile was too large */
     uint8_t count;                  /* 1: the code counts how often its blocks run; 2: that is known */
     double hot;                     /* with 2: how often a call has to run, for each byte of the function, to be worth its code */
+    double copies;                  /* and at most so many times as often when the function runs from other places, too */
     double some;                    /* what runs less often calls routines where the instructions for it are many and the call is no great part of its cost */
     double small;                   /* with 2: what runs less often is made small */
     double few;                     /* and in what runs less often than this, long sequences are calls of routines that all code of the file shares */
@@ -549,6 +563,7 @@ enum {
     X(F64_TO_I32, R_I32, 0, 0, OF_PURE | OF_CHECK) \
     X(F64_WRAP, R_I32, 0, 0, OF_PURE | OF_COLD) \
     X(TO_BITS, R_I32, 0, 0, OF_PURE | OF_CHECK | OF_COLD) /* ToInt32 of a number, undefined, null or a boolean */ \
+    X(TO_NUM, R_F64, 0, 0, OF_PURE | OF_CHECK | OF_COLD) /* ToNumber of a number, undefined, null or a boolean; aux: null gives NaN as well */ \
     X(BOOL_TO_I32, R_I32, 0, 0, OF_PURE) \
     X(IADD, R_I32, 0, 0, OF_PURE | OF_CHECK) \
     X(ISUB, R_I32, 0, 0, OF_PURE | OF_CHECK) \
@@ -580,6 +595,7 @@ enum {
     X(BC_IS, R_BOOL, 0, 0, OF_PURE) /* a function object with this bytecode */ \
     X(SEQ, R_BOOL, 0, 0, OF_PURE | OF_COLD) /* strict equality of any two values; aux: invert */ \
     X(HOME, R_TAG, 0, 0, OF_PURE) /* function: the object its `super` starts from, or undefined; it gets that when it is made */ \
+    X(ACCESSOR, R_OBJ, E_SLOT, 0, OF_PURE | OF_CHECK) /* property array, object: the getter of the accessor at offset aux & ~1, or its setter (aux & 1); none leaves the code */ \
     X(PROTO, R_OBJ, E_SHAPE, 0, OF_PURE | OF_CHECK) /* object: its prototype; one without leaves the code */ \
     X(INSTOF, R_BOOL, E_SHAPE, 0, OF_PURE | OF_CHECK | OF_COLD) /* value, object: is it among the value's prototypes? A proxy leaves the code */ \
     X(TYPEOF, R_TAG, 0, 0, OF_PURE | OF_COLD) \
@@ -1004,7 +1020,7 @@ enum {
     JH_CONST_ARRAY, JH_REGEXP, JH_DEFINE_PRIVATE, JH_INIT_FIELDS,
     /* the frame of a function that has none, because it is built into its caller */
     JH_NEW_CELL, JH_CLOSURE, JH_LOOSE, JH_LEAVE, JH_PARK, JH_LEAVE_ARG, JH_GROW, JH_ELEM_OR, JH_SLOT_OR, JH_TYPEOF_IS, JH_APPLY, JH_APPEND, JH_SPREAD, JH_ITER_CURSOR, JH_ITER_OPEN, JH_ITER_STEP, JH_ITER_CLOSE,
-    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_GEN_NEXT, JH_CODE_POINT, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED,
+    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_GEN_NEXT, JH_MAPIT_NEXT, JH_CODE_POINT, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED, JH_CONSTRUCT_PASSED,
     /* double functions */
     JH_FMOD, JH_POW, JH_FLOOR, JH_CEIL, JH_TRUNC, JH_RINT, JH_JSROUND, JH_FMIN, JH_FMAX,
     /* regexp matchers */
@@ -1031,6 +1047,8 @@ enum { JSK_STORE_SLOT, JSK_STORE_ELEM, JSK_GROW, JSK_TRUTHY, JSK_SEQ, JSK_NOTE, 
        /* what a call does most often, and the call itself where that does not do */
        JSK_ARRAY, JSK_NEW, JSK_CELL, JSK_NATIVE, JSK_DIRECT, JSK_KINDS };
 #define JSK_KEY(kind, ranks, num, fp)   ((uint32_t)(kind) << 24 | (uint32_t)(ranks) | (uint32_t)(num) << 12 | (uint32_t)(fp) << 14)
+#define JJ_FLAG_EXOTIC  8               /* in the word at off_flags: an object that answers by itself, or an array */
+#define JJ_LOOK_BITS    11              /* js_look has 1 << this entries */
 #define JSK_CALL_SITES  (1 << 24)       /* the first scratch register has the call's number, and the count of the arguments from here on */
 #define JK_LAST             (1u << 18)      /* in the number of a store: the new value is counted already, and the old one may have its last count */
 #define JK_HOLE             1               /* in the number of JH_K_STORE_ELEM: the result says whether there is a hole, and then nothing was done */
@@ -1043,8 +1061,9 @@ _Static_assert(JH_COUNT <= 160, "helper table size");
 typedef struct JIns {
     uint8_t op, nv;
     uint32_t pc, next;
-    int32_t v[10];                  /* operands; registers as numbers, branch targets as addresses */
+    int32_t v[JJ_MAX_OPERANDS];     /* operands; registers as numbers, branch targets as addresses */
 } JIns;
+void jj_decode_init(JJLayout *lay, JJDec *d);
 int jj_decode(const JJLayout *lay, const uint8_t *code, uint32_t len, uint32_t pc, JIns *ins);
 
 #define JJ_JOIN_MAX 16              /* pieces of a string made at once */

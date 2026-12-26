@@ -151,7 +151,7 @@ static void js_jit_new(JSRuntime *rt)
     js_jit_fill_helpers(J->helper);
     jj_rx_helpers(J->helper);
     J->mem = js_jit_mem_new(J->mem_limit, (const void *)regvm_t_dispatch);
-    if (jobs == NULL || (!QJS_JIT_AHEAD && J->mem == NULL) || !js_jit_layout(rt, &J->lay)) {
+    if (jobs == NULL || (!QJS_JIT_AHEAD && J->mem == NULL) || !js_jit_layout(rt, &J->lay, J->dec)) {
         js_jit_mem_free_all(J->mem);
         js_free_rt(rt, jobs);
         js_free_rt(rt, J);
@@ -244,6 +244,19 @@ static void js_jit_start(JSJit *J)
     else
         J->sync = 1;
     pthread_attr_destroy(&a);
+}
+
+/* For a runtime that only parses: it compiles nothing, and the file with saved code is for the program's own. Before there is any function. */
+static void js_jit_none(JSRuntime *rt)
+{
+    JSJit *J = rt->jit;
+
+    if (J == NULL)
+        return;
+    J->mode = JS_JIT_OFF;
+    im_unmap(J);
+    if (!QJS_JIT_AHEAD)
+        im_save_free(J);
 }
 
 /* The runtime is about to be freed: nothing is compiled from now on, and nothing is kept for it. */

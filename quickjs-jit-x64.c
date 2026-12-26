@@ -132,6 +132,20 @@ void ja_align(JAsm *A, uint32_t to)
 /* The bytes of a jump with room for any distance, by the last one of its opcode; or of what ja_wpad makes, which stays right behind a call. */
 static uint32_t jump_size(uint8_t op) { return op >= 0xe8 ? 5 : op == 0xa9 ? 8 : 6; }
 
+/* The pieces between two jumps are short: 16 bytes at a time, with room for that behind both ends. */
+static inline void copy_code(const JAsm *A, uint8_t *to, uint32_t at, uint32_t n)
+{
+    const uint8_t *from = A->buf + at;
+    uint32_t i;
+
+    if (at + n + 16 > A->cap) {
+        memcpy(to, from, n);
+        return;
+    }
+    for (i = 0; i < n; i += 16)
+        memcpy(to + i, from + i, 16);
+}
+
 /* Some processors keep the decoded form of 32 bytes only when no jump crosses their end or stops at it, a comparison joined with the jump
    included: else they decode them each time they run. The jumps with a short form are chosen (A->fix.kind), with distances that do not count what is
    put in here: one that gets too far has its long form back, and the layout is made again. 0: no memory. */
@@ -142,6 +156,10 @@ static int even_jumps(JAsm *A)
     uint8_t *out;
     int again;
 
+    A->nmovedix = (A->len >> 6) + 1;
+    A->movedix = jj_alloc_raw(A->a, A->nmovedix * sizeof(uint32_t));
+    if (A->movedix == NULL)
+        return 0;
     do {
         again = 0;
         A->moves.n = 0;
@@ -174,6 +192,11 @@ static int even_jumps(JAsm *A)
             if (!jj_push(A->a, &A->moves, m))
                 return 0;
         }
+        for (i = p = 0; i < A->nmovedix; i++) {
+            while (p < A->moves.n && A->moves.v[p].at < i << 6)
+                p++;
+            A->movedix[i] = p;
+        }
         for (i = 0; i < A->fix.n; i++)
             if (f[i].kind != 0) {
                 int32_t d = (int32_t)(ja_moved(A, A->pos.v[f[i].label]) - f[i].end);
@@ -186,23 +209,23 @@ static int even_jumps(JAsm *A)
     } while (again);
     for (i = 0; i < A->fix.n; i++)
         room += f[i].fill;
-    out = jj_alloc(A->a, room + 16);
+    out = jj_alloc(A->a, room + 32);
     if (out == NULL)
         return 0;
     for (i = p = rd = wr = 0; i < A->fix.n || p < A->pads.n;) {
         if (p < A->pads.n && (i == A->fix.n || A->pads.v[p].at < f[i].at)) {
             uint32_t at = A->pads.v[p].at;
 
-            memcpy(out + wr, A->buf + rd, at - rd);
+            copy_code(A, out + wr, rd, at - rd);
             wr += at - rd;
             wr = fill(out, wr, (0u - wr) & 15);
             rd = at + A->pads.v[p++].by;
         } else {
             uint32_t is = jump_size(A->buf[f[i].at - 1]), at = f[i].at + 4 - is;
 
-            memcpy(out + wr, A->buf + rd, at - f[i].cmp - rd);
+            copy_code(A, out + wr, rd, at - f[i].cmp - rd);
             wr = fill(out, wr + at - f[i].cmp - rd, f[i].fill);
-            memcpy(out + wr, A->buf + at - f[i].cmp, f[i].cmp + is);
+            copy_code(A, out + wr, at - f[i].cmp, f[i].cmp + is);
             wr += f[i].cmp;
             if (f[i].kind != 0) {
                 out[wr] = is == 5 ? 0xeb : 0x70 | (A->buf[f[i].at - 1] & 15);

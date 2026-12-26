@@ -755,6 +755,16 @@ static JSValue jh_rest_param(JSContext *ctx, uint64_t first, JSValue callee)
 }
 
 /* `callee` called with what the function compiled was passed. */
+static JSValue jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JSValue *w, uint64_t n);
+
+/* What `constructor(...args) { super(...args) }` does, the constructor of a class that has none written. */
+static JSValue jh_construct_passed(JSContext *ctx, JSValue callee, JSValue nt)
+{
+    const JSJitAct *a = ctx->rt->jit_act;
+
+    return jh_construct(ctx, callee, nt, a->argv, (uint64_t)a->argc);
+}
+
 static JSValue jh_call_passed(JSContext *ctx, JSValue callee, JSValue this_obj)
 {
     const JSJitAct *a = ctx->rt->jit_act;
@@ -1121,7 +1131,7 @@ static JSValue jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JSValue 
         JSObject *co = JS_VALUE_GET_OBJ(callee);
         JSFunctionBytecode *b = co->u.func.function_bytecode;
 
-        if (!b->is_derived_class_constructor && b->aot_fn == NULL && b->regvm_light && b->realm == ctx) {
+        if ((b->is_derived_class_constructor || b->regvm_light) && b->aot_fn == NULL && b->realm == ctx) {
             if (unlikely(--ctx->interrupt_counter <= 0)) {
                 if (unlikely(__js_poll_interrupts(ctx))) {
                     JIT_LEAVE(ctx);
@@ -1132,7 +1142,12 @@ static JSValue jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JSValue 
             if (unlikely(b->jit_first))
                 js_jit_first(ctx, b);
             if (b->jit_opt != NULL && !js_jit_deep(rt)) {
-                r = js_jit_construct(ctx, co, nt, w, (int)n);
+                if (b->is_derived_class_constructor)
+                    r = js_dup(js_jit_construct_derived(ctx, co, nt, w, (int)n));
+                else
+                    r = js_jit_construct(ctx, co, nt, w, (int)n);
+            } else if (b->is_derived_class_constructor) {
+                /* the general way */
             } else if (b->regvm_code != NULL && !b->is_lazy) {
                 JSFunctionBytecode *nb = jit_bc_of(nt);
                 JSValue obj = js_create_from_ctor_cap_y(ctx, nt, JS_CLASS_OBJECT, nb->inst_inline_cap, 1);
@@ -1145,7 +1160,7 @@ static JSValue jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JSValue 
                         JS_FreeValueRT(rt, r);
                         r = js_dup(obj);
                     }
-                    if (JS_VALUE_GET_TAG(r) == JS_TAG_OBJECT)
+                    if (JS_VALUE_GET_TAG(r) == JS_TAG_OBJECT && nb == b)
                         js_learn_instance_cap(nb, r);
                     REG_ADOPT(rt, obj);
                 }
@@ -1169,7 +1184,11 @@ static JSValue jh_new_array(JSContext *ctx, JSValue callee, JSValue v)
 
     if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_INT && JS_VALUE_GET_INT(v) >= 0)) {
 #if !QJS_PACKED_ARRAYS
-        r = js_new_array_room(ctx, (uint32_t)JS_VALUE_GET_INT(v));
+        uint32_t n = (uint32_t)JS_VALUE_GET_INT(v), room = n + (n == 0);
+        JSObject *p = room <= JS_YARR_MAX && JS_RELAXED_LOAD(y_interp_on) && !y_formless && y_mine(ctx) ?
+                      js_young_array_cell(ctx, 4 + room, &js_young_arr_bsi[room], ctx->array_shape, 1, (int)room, 0) : NULL;
+
+        r = p != NULL ? js_young_result(JIT_OBJVAL(p)) : js_new_array_room(ctx, n);
         if (likely(!JS_IsException(r)))
             JS_VALUE_GET_OBJ(r)->prop[0].u.value = v;       /* its length is its first property */
 #else
@@ -2789,7 +2808,7 @@ static inline __attribute__((always_inline)) int jit_gen_next(JSContext *ctx, JS
         p->u.cfunc.magic != GEN_MAGIC_NEXT || JS_VALUE_GET_OBJ(it)->class_id != JS_CLASS_GENERATOR)
         return 0;
     s = JS_VALUE_GET_OBJ(it)->u.generator_data;
-    if (s == NULL || s->state != JS_GENERATOR_STATE_SUSPENDED_YIELD)
+    if (s == NULL || (s->state != JS_GENERATOR_STATE_SUSPENDED_YIELD && s->state != JS_GENERATOR_STATE_SUSPENDED_START))
         return 0;
     k = js_jit_gen_step(ctx, s, JS_UNDEFINED, pv);
     if (likely(k <= 1))
@@ -2838,6 +2857,21 @@ static int jit_gen_stars(JSRuntime *rt, JSFunctionBytecode *b)
     return jf->stars == 2;
 }
 
+/* The same for the iterators of Map (`set` 0) and Set (1). */
+static JSValue jh_mapit_next(JSContext *ctx, JSValue it, uint64_t set)
+{
+    JSJit *J = ctx->rt->jit;
+    JSValue v;
+    int done;
+
+    J->step_out[0] = JS_UNINITIALIZED;
+    if (JS_VALUE_GET_TAG(it) != JS_TAG_OBJECT || JS_VALUE_GET_OBJ(it)->class_id != JS_CLASS_MAP_ITERATOR + (int)set)
+        return JS_UNDEFINED;
+    v = js_map_iterator_next(ctx, it, 0, NULL, &done, (int)set);
+    J->step_out[0] = js_bool(done);
+    return jit_out(ctx, v);
+}
+
 /* `next` of a generator. The result is the value; whether that was the end is the second result. That one is uninitialized when nothing was done,
    for what comes could be more than a value. */
 static JSValue jh_gen_next(JSContext *ctx, JSValue it, JSValue sent)
@@ -2856,7 +2890,7 @@ static JSValue jh_gen_next(JSContext *ctx, JSValue it, JSValue sent)
 
         if (JS_VALUE_GET_TAG(fn) != JS_TAG_OBJECT || jit_gen_stars(ctx->rt, JS_VALUE_GET_OBJ(fn)->u.func.function_bytecode))
             return JS_UNDEFINED;
-        if (likely(s->state == JS_GENERATOR_STATE_SUSPENDED_YIELD) && (k = js_jit_gen_step(ctx, s, sent, &v)) != 0) {
+        if ((k = js_jit_gen_step(ctx, s, sent, &v)) != 0) {
             J->step_out[0] = js_bool(k - 1);
             return v;
         }
@@ -3785,8 +3819,8 @@ static void js_jit_fill_helpers(JSJitHelper *h)
     H(K_TRUTHY, jit_k_truthy); H(K_TYPEOF, jit_k_typeof); H(K_TYPEOF_IS, jit_k_typeof_is); H(K_FLAT, jit_k_flat); H(K_GROW, jit_k_grow); H(K_ELEM_OR, jit_k_elem_or);
     H(K_SLOT_OR, jit_k_slot_or); H(K_NOTE, jit_k_note); H(K_WHOLE, jit_k_whole); H(K_WIDE, jit_k_wide);
     H(NEW_CELL, jh_new_cell); H(CLOSURE, jh_closure); H(LOOSE, jh_loose);
-    H(ITER_CURSOR, jh_iter_cursor); H(LEAVE, jh_leave); H(PARK, jh_park); H(LEAVE_ARG, jh_leave_arg); H(GROW, jh_grow); H(ELEM_OR, jh_elem_or); H(SLOT_OR, jh_slot_or); H(TYPEOF_IS, jh_typeof_is); H(APPLY, jh_apply); H(APPEND, jh_append); H(SPREAD, jh_spread); H(ITER_PLAIN, jh_iter_plain); H(RE_MATCH, jh_re_match); H(RE_LIT, jh_re_lit); H(FLAT, jh_flat); H(SLICE, jh_slice); H(SPLICE, jh_splice); H(CONCAT, jh_concat); H(INDEX_OF, jh_index_of); H(SHIFT, jh_shift); H(SUBSTR, jh_substr); H(STR_HAS, jh_str_has); H(STR_CURSOR, jh_str_cursor); H(PARSE_INT, jh_parse_int); H(REST_PARAM, jh_rest_param); H(ARGS_FROM, jh_args_from); H(DELEGATE, jh_delegate); H(SORT_TAKE, jh_sort_take); H(RE_RUN, jh_re_run); H(ITER_OPEN, jh_iter_open); H(ITER_STEP, jh_iter_step); H(ITER_CLOSE, jh_iter_close); H(CALL_PASSED, jh_call_passed);
-    H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAP_GET, jh_map_get); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IN, jh_in);
+    H(ITER_CURSOR, jh_iter_cursor); H(LEAVE, jh_leave); H(PARK, jh_park); H(LEAVE_ARG, jh_leave_arg); H(GROW, jh_grow); H(ELEM_OR, jh_elem_or); H(SLOT_OR, jh_slot_or); H(TYPEOF_IS, jh_typeof_is); H(APPLY, jh_apply); H(APPEND, jh_append); H(SPREAD, jh_spread); H(ITER_PLAIN, jh_iter_plain); H(RE_MATCH, jh_re_match); H(RE_LIT, jh_re_lit); H(FLAT, jh_flat); H(SLICE, jh_slice); H(SPLICE, jh_splice); H(CONCAT, jh_concat); H(INDEX_OF, jh_index_of); H(SHIFT, jh_shift); H(SUBSTR, jh_substr); H(STR_HAS, jh_str_has); H(STR_CURSOR, jh_str_cursor); H(PARSE_INT, jh_parse_int); H(REST_PARAM, jh_rest_param); H(ARGS_FROM, jh_args_from); H(DELEGATE, jh_delegate); H(SORT_TAKE, jh_sort_take); H(RE_RUN, jh_re_run); H(ITER_OPEN, jh_iter_open); H(ITER_STEP, jh_iter_step); H(ITER_CLOSE, jh_iter_close); H(CALL_PASSED, jh_call_passed); H(CONSTRUCT_PASSED, jh_construct_passed);
+    H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAPIT_NEXT, jh_mapit_next); H(MAP_GET, jh_map_get); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IN, jh_in);
     H(GET_PRIVATE, jh_get_private); H(PUT_PRIVATE, jh_put_private); H(CHECK_BRAND, jh_check_brand);
     H(DEFINE_PRIVATE, jh_define_private); H(INIT_FIELDS, jh_init_fields);
     H(PUSH, jh_push); H(POP, jh_pop); H(CHAR_AT, jh_char_at); H(FROM_CHAR, jh_from_char); H(ARR_PRISTINE, jh_arr_pristine);

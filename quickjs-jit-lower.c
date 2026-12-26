@@ -44,6 +44,7 @@ void ja_bind(JAsm *A, uint32_t label)
 {
     pad(A);
     A->zat = 0;
+    A->sat = 0;
     A->stop = JN_NONE;              /* a jump arrives here */
     if (!A->failed)
         A->pos.v[label] = A->len;
@@ -68,6 +69,11 @@ uint32_t ja_moved(const JAsm *A, uint32_t at)
 {
     uint32_t lo = 0, hi = A->moves.n;
 
+    if (A->movedix != NULL && at >> 6 < A->nmovedix) {
+        for (lo = A->movedix[at >> 6]; lo < hi && A->moves.v[lo].at <= at; lo++)
+            ;
+        return lo == 0 ? at : at - A->moves.v[lo - 1].by;
+    }
     while (lo < hi) {
         uint32_t m = (lo + hi) / 2;
 
@@ -263,7 +269,10 @@ static int gp(L *l, uint32_t n, int scratch)
         lfail(l);
         return scratch;
     }
-    ja_ld(&l->A, JSZ_64, scratch, JR_SLOT, slot_off(l, o->slot));
+    if (l->A.sat == l->A.len && l->A.sat != 0 && l->A.sslot == o->slot)
+        ja_mov(&l->A, scratch, (int)l->A.sr);           /* it was stored by the instruction before, which every way here has run */
+    else
+        ja_ld(&l->A, JSZ_64, scratch, JR_SLOT, slot_off(l, o->slot));
     return scratch;
 }
 
@@ -321,8 +330,12 @@ static void gput(L *l, uint32_t n, int r)
 
     if (o->reg != JJ_NOREG)
         ja_mov(&l->A, o->reg, r);
-    if (o->slot_live)
+    if (o->slot_live) {
         ja_st(&l->A, JSZ_64, r, JR_SLOT, slot_off(l, o->slot));
+        l->A.sat = l->A.len;
+        l->A.sr = (uint32_t)r;
+        l->A.sslot = o->slot;
+    }
 }
 static void fput(L *l, uint32_t n, int r)
 {
@@ -537,17 +550,13 @@ static uint32_t new_site(L *l, uint32_t n, uint32_t gsaved)
             continue;
         if (o->end <= l->pos || !jj_counted(jj_at(l->g, v)))
             continue;
+        if (o->slot_live ? o->slot < 0 : o->reg == JJ_NOREG || !(gsaved >> o->reg & 1))
+            continue;                       /* below 0 it is an argument in the caller's frame, and those are looked at anyway */
         /* the block order may put a block between a value's definition and its uses that is reached another way: nothing was written there */
         if (jj_at(l->g, v)->block != jj_at(l->g, n)->block && !jj_dominates(l->g, jj_at(l->g, v)->block, jj_at(l->g, n)->block))
             continue;
-        if (o->slot_live) {
-            /* below 0 it is an argument in the caller's frame, and those are looked at anyway */
-            if (o->slot >= 0 && !jj_push(l->g->a, &l->maps, (uint32_t)o->slot))
-                lfail(l);
-        } else if (o->reg != JJ_NOREG && (gsaved >> o->reg & 1)) {
-            if (!jj_push(l->g->a, &l->maps, save_g(l, o->reg)))
-                lfail(l);
-        }
+        if (!jj_push(l->g->a, &l->maps, o->slot_live ? (uint32_t)o->slot : save_g(l, o->reg)))
+            lfail(l);
     }
     s.nmap = l->maps.n - s.map;
     s.bt = encode_snap(l, jj_at(l->g, n)->snap, gsaved && jj_at(l->g, n)->op == J_POLL ? SNAP_SAVED : SNAP_BT);
@@ -1724,6 +1733,73 @@ static int keep_call(L *l, int helper, const uint32_t *in, uint32_t n, uint32_t 
     ja_call_keep(&l->A, helper);
     return 1;
 }
+/* The property has been read of an object with this shape before, wherever: js_look, as far as it finds a value. Goes on behind this when not. */
+static void slot_looked(L *l, LCold *c, const JNode *x)
+{
+    const JJLayout *lay = l->lay;
+    JAsm *A = &l->A;
+    uint32_t slow = ja_label(A), plain = ja_label(A), own = ja_label(A);
+    uint32_t atom = (uint32_t)l->g->consts.v[jj_at(l->g, x->in[1])->aux];
+    int a;
+
+    a = gp(l, x->in[0], JR_S1);
+    ja_ld(A, JSZ_64, JR_S0, a, lay->off_shape);
+    if (A->link) {
+        ja_ld(A, JSZ_32, JR_S0, JR_S0, lay->off_shape_hash);
+        a = gp(l, x->in[1], JR_S1);
+        ja_opi(A, JA_MUL, 0, JR_S1, a, (int32_t)2654435761u);
+        ja_op(A, JA_XOR, 0, JR_S1, JR_S1, JR_S0);
+    } else {
+        ja_ld(A, JSZ_32, JR_S1, JR_S0, lay->off_shape_hash);
+        ja_opi(A, JA_XOR, 0, JR_S1, JR_S1, (int32_t)(atom * 2654435761u & ((1u << JJ_LOOK_BITS) - 1)));
+    }
+    ja_opi(A, JA_AND, 0, JR_S1, JR_S1, (1 << JJ_LOOK_BITS) - 1);
+    ja_opi(A, JA_SHL, 0, JR_S1, JR_S1, 5);
+    ja_ld(A, JSZ_64, JR_S0, JR_CTX, lay->off_ctx_rt);
+    ja_ld(A, JSZ_64, JR_S0, JR_S0, lay->off_rt_look);
+    ja_cmpi(A, 1, JR_S0, 0);
+    ja_jcc(A, JCC_EQ, slow);
+    ja_op(A, JA_ADD, 1, JR_S1, JR_S1, JR_S0);
+    a = gp(l, x->in[0], JR_S0);
+    ja_ld(A, JSZ_64, JR_S0, a, lay->off_shape);
+    ja_cmpm64(A, JR_S0, JR_S1, 0);
+    ja_jcc(A, JCC_NE, slow);
+    a = gp(l, x->in[1], JR_S0);
+    ja_cmpm32(A, a, JR_S1, 16);
+    ja_jcc(A, JCC_NE, slow);
+    ja_ld(A, JSZ_64, JR_S0, JR_CTX, lay->off_ctx_rt);
+    ja_ld(A, JSZ_32, JR_S0, JR_S0, lay->off_rt_chain);
+    ja_cmpm32(A, JR_S0, JR_S1, 20);
+    ja_jcc(A, JCC_NE, slow);
+    a = gp(l, x->in[0], JR_S0);
+    ja_ld(A, JSZ_16, JR_S0, a, lay->off_class);
+    ja_cmpi(A, 0, JR_S0, lay->cls_array);
+    ja_jcc(A, JCC_EQ, plain);
+    a = gp(l, x->in[0], JR_S0);
+    ja_testi(A, JSZ_16, a, lay->off_flags, JJ_FLAG_EXOTIC);
+    ja_jcc(A, JCC_NE, slow);
+    ja_bind(A, plain);
+    ja_ld(A, JSZ_32, JR_S0, JR_S1, 28);
+    ja_cmpi(A, 0, JR_S0, 0);
+    ja_jcc(A, JCC_NE, slow);
+    ja_ld(A, JSZ_64, JR_S0, JR_S1, 8);
+    ja_ld(A, JSZ_32, JR_S1, JR_S1, 24);
+    ja_cmpi(A, 1, JR_S0, 0);
+    ja_jcc(A, JCC_NE, own);
+    a = gp(l, x->in[0], JR_S0);
+    if (a != JR_S0)
+        ja_mov(A, JR_S0, a);
+    ja_bind(A, own);
+    ja_ld(A, JSZ_64, JR_S0, JR_S0, lay->off_prop);
+    ja_ldx(A, JSZ_64, JR_S1, JR_S0, JR_S1);
+    tag_of(l, JR_S0, JR_S1);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_UNINIT);
+    ja_jcc(A, JCC_EQ, slow);
+    ja_mov(A, c->dst, JR_S1);
+    ja_jmp(A, c->back);
+    ja_bind(A, slow);
+}
+
 /* The array has no element there. It reads as undefined when nothing on the way up has one either: the array's prototype is the realm's
    Array.prototype, which is still an array without elements. Goes on behind this when that is not so. */
 static void elem_absent(L *l, LCold *c, const JNode *x)
@@ -1864,6 +1940,8 @@ static int keep_cold(L *l, LCold *c, const JNode *x, int here)
     case J_GROW: case J_ELEM_OR: case J_SLOT_OR:
         if (x->op == J_ELEM_OR && c->asked)
             elem_absent(l, c, x);
+        if (x->op == J_SLOT_OR && !here && c->dst >= 0 && !l->few && !l->g->cabi && jj_is_const(jj_at(l->g, x->in[1])))
+            slot_looked(l, c, x);
         if (!keep_call(l, x->op == J_GROW ? JH_K_GROW : x->op == J_ELEM_OR ? JH_K_ELEM_OR : JH_K_SLOT_OR, x->in, 2, x->op == J_GROW ? x->aux : 0, f))
             return 0;
         leave = c->exit;
@@ -2115,6 +2193,40 @@ static void emit_cold(L *l, LCold *c)
         else
             ja_mov32(A, c->dst, JR_RET);
         break;
+    }
+    case J_TO_NUM: {
+        uint32_t other = ja_label(A), nan = ja_label(A);
+        int a = gp(l, x->in[0], JR_S1);
+
+        ja_cmpi(A, 0, JR_S0, JJ_TAG_DOUBLE);
+        ja_jcc(A, JCC_B, other);
+        ja_mov(A, JR_S1, a);
+        save_regs(l, g, f, 0);
+        ja_mov(A, arg_regs[0], JR_S1);
+        ja_call_helper(A, JH_UNBOX_F64);
+        ja_fmov(A, c->dst, 0);
+        save_regs(l, g, f, 1);
+        ja_jmp(A, c->back);
+        ja_bind(A, other);
+        ja_cmpi(A, 0, JR_S0, JJ_TAG_UNDEFINED);
+        ja_jcc(A, JCC_EQ, nan);
+        if (x->aux) {
+            ja_cmpi(A, 0, JR_S0, JJ_TAG_NULL);
+            ja_jcc(A, JCC_EQ, nan);
+            ja_cmpi(A, 0, JR_S0, JJ_TAG_BOOL);
+            ja_jcc(A, JCC_NE, c->exit);
+        } else {
+            ja_opi(A, JA_SUB, 0, JR_S0, JR_S0, JJ_TAG_BOOL);
+            ja_cmpi(A, 0, JR_S0, JJ_TAG_NULL - JJ_TAG_BOOL);
+            ja_jcc(A, JCC_A, c->exit);
+        }
+        ja_i2f(A, 0, c->dst, a);        /* false and null have 0 in the low half, true has 1 */
+        ja_jmp(A, c->back);
+        ja_bind(A, nan);
+        load_const(l, JR_S0, 0x7ff8000000000000ull, 0);
+        ja_g2f(A, c->dst, JR_S0);
+        ja_jmp(A, c->back);
+        return;
     }
     case J_TO_BITS: {
         uint32_t other = ja_label(A);
@@ -3590,13 +3702,14 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         gput(l, n, d);
         break;
     }
-    case J_UNBOX_F64: {
+    case J_UNBOX_F64: case J_TO_NUM: {
         uint32_t dbl = ja_label(A), in, back;
 
         d = fdst(l, n, JF_S0);
         c = cold(l, n, d, 1);
         if (c == NULL)
             break;
+        c->exit = ex;
         in = c->in;
         back = c->back;
         ok = ja_label(A);
@@ -3605,7 +3718,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         ja_cmpi(A, 0, JR_S0, JJ_TAG_DOUBLE);
         ja_jcc(A, JCC_AE, dbl);
         ja_cmpi(A, 0, JR_S0, JJ_TAG_INT);
-        ja_jcc(A, JCC_NE, ex);
+        ja_jcc(A, JCC_NE, x->op == J_TO_NUM ? in : ex);
         ja_i2f(A, 0, d, a);
         ja_jmp(A, ok);
         ja_bind(A, dbl);
@@ -4522,6 +4635,15 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         gput(l, n, d);
         break;
     }
+    case J_ACCESSOR:
+        a = gp(l, x->in[0], JR_S0);
+        d = gdst(l, n, JR_S1);
+        ja_ld(A, JSZ_64, JR_S1, a, (int32_t)(x->aux & ~1u));
+        ja_ld(A, JSZ_64, d, JR_S1, (x->aux & 1) != 0 ? 8 : 0);
+        ja_cmpi(A, 1, d, 0);
+        ja_jcc(A, JCC_EQ, ex);
+        gput(l, n, d);
+        break;
     case J_PROTO:
         a = gp(l, x->in[0], JR_S0);
         d = gdst(l, n, JR_S1);
@@ -4548,9 +4670,11 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         }
         gp(l, x->in[1], b);
         a = gp(l, x->in[0], JR_S0);
-        tag_of(l, JR_S1, a);
-        ja_cmpi(A, 0, JR_S1, JJ_TAG_OBJECT);
-        ja_jcc(A, JCC_NE, no);
+        if (x->aux == 0) {                  /* else it is known to be an object */
+            tag_of(l, JR_S1, a);
+            ja_cmpi(A, 0, JR_S1, JJ_TAG_OBJECT);
+            ja_jcc(A, JCC_NE, no);
+        }
         ja_mov(A, JR_S0, a);
         ja_bind(A, loop);
         ja_ld(A, JSZ_64, JR_S1, JR_S0, lay->off_shape);

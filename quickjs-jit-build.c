@@ -678,6 +678,80 @@ static int args_read_from(const JIns *s)
     }
 }
 
+/* The live registers before each instruction, `w` words for each. One pass from the end is enough when nothing goes back, else passes until nothing
+   changes: two for a function without nested loops. 0: they did not settle. */
+static inline __attribute__((always_inline)) int live_regs(const JJFn *fn, JJScan *sc, uint32_t w)
+{
+    uint32_t n = sc->nins, i, j, t, top = n, back = 0;
+    int changed = 1, once = sc->hlive == NULL, pass, k;
+
+    for (i = 0; once && i < n; i++) {
+        once = sc->ins[i].op != ROP_finally_leave;
+        if (sc->rw[i].ok && sc->rw[i].tgt >= 0 && (uint32_t)sc->rw[i].tgt <= sc->ins[i].pc)
+            back = i + 1;
+    }
+    for (pass = 0; changed && pass < (sc->ord != NULL ? 64 : 2 + 2 * JJ_MAX_LOOP_DEPTH); pass++) {
+        changed = 0;
+        for (i = top; i-- > 0;) {
+            const JJScanRW *u = &sc->rw[i];
+            const uint16_t *x = sc->rwx.v + u->at;
+            uint64_t *cur = &sc->live[i * w], tmp[64], diff = 0;
+
+            for (j = 0; j < w; j++)
+                tmp[j] = u->ok && u->fall && i + 1 < n ? cur[w + j] : 0;
+            if (!u->ok) {
+                /* never executed by optimized code, but an exit in front of it must keep everything */
+                for (j = 0; j <= fn->nenv; j++)
+                    tmp[j >> 6] |= (uint64_t)1 << (j & 63);
+            } else {
+                if (u->tgt >= 0)
+                    for (j = 0; j < w; j++)
+                        tmp[j] |= sc->live[sc->idx[u->tgt] * w + j];
+                if (sc->ins[i].op == ROP_finally_leave)
+                    /* it goes back to any place that enters a finally block */
+                    for (t = 0; t < n; t++)
+                        if (sc->ins[t].op == ROP_finally_enter && t + 1 < n)
+                            for (j = 0; j < w; j++)
+                                tmp[j] |= sc->live[(t + 1) * w + j];
+                for (k = u->nr; k < u->nr + u->nw; k++)
+                    tmp[x[k] >> 6] &= ~((uint64_t)1 << (x[k] & 63));
+                if (u->handler >= 0)
+                    for (j = 0; j < w; j++) {
+                        uint64_t h = sc->live[sc->idx[u->handler] * w + j];
+
+                        if ((uint32_t)u->hreg >> 6 == j)
+                            h &= ~((uint64_t)1 << (u->hreg & 63));
+                        if (h & ~sc->hlive[j]) {
+                            sc->hlive[j] |= h;
+                            changed = 1;
+                        }
+                    }
+                /* any instruction may throw, and which handler is open is not followed */
+                if (sc->hlive != NULL)
+                    for (j = 0; j < w; j++)
+                        tmp[j] |= sc->hlive[j];
+                for (k = 0; k < u->nr; k++)
+                    tmp[x[k] >> 6] |= (uint64_t)1 << (x[k] & 63);
+                /* these read parameters without naming them */
+                if (fn->argmem && (k = args_read_from(&sc->ins[i])) >= 0)
+                    for (j = fn->nregs + fn->nvars + (uint32_t)k; j < fn->nregs + fn->nvars + fn->nargs; j++)
+                        tmp[j >> 6] |= (uint64_t)1 << (j & 63);
+            }
+            for (j = 0; j < w; j++) {
+                diff |= tmp[j] ^ cur[j];
+                cur[j] = tmp[j];
+            }
+            changed |= diff != 0;
+        }
+        if (once) {
+            top = back;             /* what lies behind the last jump back does not change any more */
+            if (top == 0)
+                changed = 0;
+        }
+    }
+    return !changed;
+}
+
 JJScan *jb_scan(JGraph *g, JJFn *fn)
 {
     JJArena *a = g->a;
@@ -686,7 +760,7 @@ JJScan *jb_scan(JGraph *g, JJFn *fn)
     RW q;
     const JJScanRW *u;
     uint32_t pc, i, n = 0, w, *jump, njump = 0;
-    int k, changed, pass, root = fn == &g->in->fns[0] && g->in->osr_pc != JJ_NO_OSR;     /* it runs on a frame */
+    int k, root = fn == &g->in->fns[0] && g->in->osr_pc != JJ_NO_OSR;     /* it runs on a frame */
 
     if (fn->scan != NULL)
         return fn->scan;
@@ -694,15 +768,21 @@ JJScan *jb_scan(JGraph *g, JJFn *fn)
     if (sc == NULL)
         return NULL;
     sc->bare = 1;
-    if (fn->ncells != 0 && fn->cellset == NULL && (fn->cellset = jj_alloc(a, fn->ncells)) == NULL)
-        return NULL;
-    sc->idx = jj_alloc(a, (fn->len + 1) * sizeof(uint16_t));
+    sc->idx = jj_alloc(a, (fn->len + 1) * sizeof(uint16_t));          /* a scan may outlive the compile: nothing of it is jj_alloc_raw memory */
     sc->mark = jj_alloc(a, fn->len + 1);
-    for (pc = 0; pc < fn->len; pc = s.next, n++) {
-        if (jj_decode(g->lay, fn->code, fn->len, pc, &s) < 0)
-            return NULL;
-        jj_args_kind(&s, fn->nargs);
-        switch (s.op) {
+    for (pc = 0; pc < fn->len; pc += g->lay->opsize[fn->code[pc]], n++) {
+        switch (fn->code[pc]) {
+        case ROP_special_object: case ROP_get_arg_el: case ROP_make_closure: case ROP_iter_start:
+            if (jj_decode(g->lay, fn->code, fn->len, pc, &s) < 0)
+                return NULL;
+            jj_args_kind(&s, fn->nargs);
+            break;
+        default:
+            if (g->lay->opsize[fn->code[pc]] == 0 || pc + g->lay->opsize[fn->code[pc]] > fn->len)
+                return NULL;
+            break;
+        }
+        switch (fn->code[pc]) {
         case ROP_put_arg: case ROP_put_arg_xfer: fn->argset = 1; break;
         case ROP_special_object:
             if (s.v[1] == JJ_MAPPED_ARGUMENTS) {
@@ -719,20 +799,7 @@ JJScan *jb_scan(JGraph *g, JJFn *fn)
             sc->argout |= (fn->fb[pc] & (JF_BOUNDS | JF_TYPE)) != 0;
             /* fall through */
         case ROP_apply_arguments: case ROP_rest: fn->argmem = 1; break;
-        case ROP_put_var_ref: case ROP_put_var_ref_check:
-            if ((uint32_t)s.v[0] < fn->ncells)
-                fn->cellset[s.v[0]] = 1;
-            break;
-        case ROP_make_closure: {
-            /* a function inside this one may assign to what it takes from here */
-            const JJClos *c = jb_clos(fn, s.v[1]);
-
-            for (i = 0; c != NULL && i < c->ncv; i++)
-                if (c->cv[i] < 0 && (uint32_t)~c->cv[i] < fn->ncells)
-                    fn->cellset[~c->cv[i]] = 1;
-            sc->bare &= c != NULL;
-            break;
-        }
+        case ROP_make_closure: sc->bare &= jb_clos(fn, s.v[1]) != NULL; break;
         case ROP_iter_start:
             if (root)
                 break;
@@ -749,20 +816,23 @@ JJScan *jb_scan(JGraph *g, JJFn *fn)
     sc->nins = n;
     sc->ins = jj_alloc(a, n * sizeof(JIns));
     sc->rw = jj_alloc(a, n * sizeof(JJScanRW));
-    jump = jj_alloc(a, n * 2 * sizeof(uint32_t) + 8);
+    jump = jj_alloc_raw(a, n * 2 * sizeof(uint32_t) + 8);
     sc->words = w = (fn->nenv + 1 + 63) / 64;       /* one more bit for `this` */
     sc->live = jj_alloc(a, (size_t)(n + 1) * w * 8);
     if (a->oom)
         return NULL;
     memset(sc->idx, 0xff, (fn->len + 1) * sizeof(uint16_t));
-    for (pc = 0, i = 0; pc < fn->len; pc = s.next, i++) {
-        jj_decode(g->lay, fn->code, fn->len, pc, &s);
-        jj_args_kind(&s, fn->nargs);
-        sc->ins[i] = s;
+    if (n > 8 && !jj_grow(a, &sc->rwx, sizeof(sc->rwx.v[0]), 3 * n))
+        return NULL;
+    for (pc = 0, i = 0; pc < fn->len; pc = sc->ins[i++].next) {
+        JIns *t = &sc->ins[i];
+
+        jj_decode(g->lay, fn->code, fn->len, pc, t);
+        jj_args_kind(t, fn->nargs);
         sc->idx[pc] = (uint16_t)i;
-        if (s.op == ROP_return || s.op == ROP_return_undefined || s.op == ROP_return_async || s.op == ROP_tail_call || s.op == ROP_tail_call_method)
+        if (t->op == ROP_return || t->op == ROP_return_undefined || t->op == ROP_return_async || t->op == ROP_tail_call || t->op == ROP_tail_call_method)
             sc->nret++;
-        if (!jj_rw(&s, &q)) {
+        if (!jj_rw(t, &q)) {
             sc->mark[pc] |= SM_UNSUP;
             sc->unsup = 1;
             sc->steps = 1;
@@ -773,24 +843,24 @@ JJScan *jb_scan(JGraph *g, JJFn *fn)
             return NULL;
         sc->steps |= (uint8_t)(q.step == 1);
         sc->argsteps |= (uint8_t)(q.step == 2);
-        if (q.step == 1 && !jf_bare(s.op))
+        if (q.step == 1 && !jf_bare(t->op))
             sc->bare = 0;
         if (q.step == 3)
             sc->steps = 1;              /* an inlined function has it at hand, the compiled one asks its frame */
-        if (s.op == ROP_iter_next && iter_number(sc, s.v[0]) < 0)
+        if (t->op == ROP_iter_next && iter_number(sc, t->v[0]) < 0)
             sc->bare = 0;
-        if (s.op == ROP_apply_arguments && (g->lay->fn_apply == NULL || (fn->fb != NULL && (fn->fb[pc] & JF_SHAPE))))
+        if (t->op == ROP_apply_arguments && (g->lay->fn_apply == NULL || (fn->fb != NULL && (fn->fb[pc] & JF_SHAPE))))
             sc->steps = 1, sc->bare = 0;        /* something else than the builtin `apply` was called: the frame runs it */
         if (!root) {
             /* it only ever runs built into another function, whose environment holds its iterators */
-        } else if (s.op == ROP_iter_start || s.op == ROP_iter_next || s.op == ROP_for_in_start || s.op == ROP_for_in_next) {
+        } else if (t->op == ROP_iter_start || t->op == ROP_iter_next || t->op == ROP_for_in_start || t->op == ROP_for_in_next) {
             if (sc->regmem == NULL)
                 sc->regmem = jj_alloc(a, fn->nregs + 2);
-            if (sc->regmem == NULL || (uint32_t)s.v[0] >= fn->nregs)
+            if (sc->regmem == NULL || (uint32_t)t->v[0] >= fn->nregs)
                 return NULL;
-            sc->regmem[s.v[0]] = 1;
-            if (s.op == ROP_iter_start || s.op == ROP_iter_next)
-                sc->regmem[s.v[0] + 1] = 1;
+            sc->regmem[t->v[0]] = 1;
+            if (t->op == ROP_iter_start || t->op == ROP_iter_next)
+                sc->regmem[t->v[0] + 1] = 1;
         }
         if (q.handler >= 0) {
             if ((uint32_t)q.handler >= fn->len)
@@ -809,7 +879,7 @@ JJScan *jb_scan(JGraph *g, JJFn *fn)
             if ((uint32_t)q.tgt <= pc)
                 sc->mark[q.tgt] |= SM_HEADER;
             if (q.fall)
-                sc->mark[s.next] |= SM_START;
+                sc->mark[t->next] |= SM_START;
         }
     }
     for (i = 0; i < n && sc->ins[i].op != ROP_finally_enter; i++)
@@ -881,69 +951,9 @@ JJScan *jb_scan(JGraph *g, JJFn *fn)
             }
         }
     }
-    /* live registers before each instruction, until nothing changes: two passes for a function without nested loops */
-    for (pass = 0, changed = 1; changed && pass < (sc->ord != NULL ? 64 : 2 + 2 * JJ_MAX_LOOP_DEPTH); pass++) {
-        changed = 0;
-        for (i = n; i-- > 0;) {
-            uint64_t *cur = &sc->live[i * w], tmp[64];
-            const uint16_t *x;
-            uint32_t j;
-
-            if (w > 64)
-                return NULL;
-            u = &sc->rw[i];
-            x = sc->rwx.v + u->at;
-            memset(tmp, 0, w * 8);
-            if (!u->ok) {
-                /* never executed by optimized code, but an exit in front of it must keep everything */
-                for (j = 0; j <= fn->nenv; j++)
-                    tmp[j >> 6] |= (uint64_t)1 << (j & 63);
-            } else {
-                if (u->fall && i + 1 < n)
-                    memcpy(tmp, &sc->live[(i + 1) * w], w * 8);
-                if (u->tgt >= 0)
-                    for (j = 0; j < w; j++)
-                        tmp[j] |= sc->live[sc->idx[u->tgt] * w + j];
-                if (sc->ins[i].op == ROP_finally_leave) {
-                    /* it goes back to any place that enters a finally block */
-                    uint32_t t;
-
-                    for (t = 0; t < n; t++)
-                        if (sc->ins[t].op == ROP_finally_enter && t + 1 < n)
-                            for (j = 0; j < w; j++)
-                                tmp[j] |= sc->live[(t + 1) * w + j];
-                }
-                for (k = u->nr; k < u->nr + u->nw; k++)
-                    tmp[x[k] >> 6] &= ~((uint64_t)1 << (x[k] & 63));
-                if (u->handler >= 0)
-                    for (j = 0; j < w; j++) {
-                        uint64_t h = sc->live[sc->idx[u->handler] * w + j];
-
-                        if ((uint32_t)u->hreg >> 6 == j)
-                            h &= ~((uint64_t)1 << (u->hreg & 63));
-                        if (h & ~sc->hlive[j]) {
-                            sc->hlive[j] |= h;
-                            changed = 1;
-                        }
-                    }
-                /* any instruction may throw, and which handler is open is not followed */
-                if (sc->hlive != NULL)
-                    for (j = 0; j < w; j++)
-                        tmp[j] |= sc->hlive[j];
-                for (k = 0; k < u->nr; k++)
-                    tmp[x[k] >> 6] |= (uint64_t)1 << (x[k] & 63);
-                /* these read parameters without naming them */
-                if (fn->argmem && (k = args_read_from(&sc->ins[i])) >= 0)
-                    for (j = fn->nregs + fn->nvars + (uint32_t)k; j < fn->nregs + fn->nvars + fn->nargs; j++)
-                        tmp[j >> 6] |= (uint64_t)1 << (j & 63);
-            }
-            if (memcmp(tmp, cur, w * 8) != 0) {
-                memcpy(cur, tmp, w * 8);
-                changed = 1;
-            }
-        }
-    }
-    if (changed || a->oom)
+    if (w > 64 || !(w == 1 ? live_regs(fn, sc, 1) : w == 2 ? live_regs(fn, sc, 2) : live_regs(fn, sc, w)))
+        return NULL;
+    if (a->oom)
         return NULL;
     /* an exit anywhere in the loop hands the iterator to the interpreter, and which loops are open is not followed here */
     for (i = 0; i <= n && sc->niter != 0; i++) {
@@ -1788,9 +1798,15 @@ static uint32_t snap_level(JB *jb, Inst *in, uint32_t pc, uint32_t cur_pc, int s
     s.flags = in->ctor ? JSF_CTOR : 0;
     for (i = 0; i < total; i++) {
         JSnapEnt e;
+        uint64_t m = live[i >> 6] >> (i & 63);
 
-        if (!(live[i >> 6] >> (i & 63) & 1))
+        if (m == 0) {
+            i |= 63;
             continue;
+        }
+        i += (uint32_t)__builtin_ctzll(m);
+        if (i >= total)
+            break;
         /* the call's result replaces it, unless the call throws and a handler looks at the old value */
         if ((int)i == skip && !(sc->hlive != NULL && (sc->hlive[i >> 6] >> (i & 63) & 1)))
             continue;
@@ -1818,7 +1834,7 @@ static uint32_t snap_level(JB *jb, Inst *in, uint32_t pc, uint32_t cur_pc, int s
             if (!env_is_undef(jb, e.node) && !jj_push(g->a, &g->ents, e))
                 return JN_NONE;
         }
-    if (in->ctor && in->parent != NULL && in->newt != in->callee && !(in->fn->flags & JFN_LIGHT)) {
+    if (in->ctor && (in->parent != NULL || in->bare) && in->newt != in->callee && !(in->fn->flags & JFN_LIGHT)) {
         JSnapEnt e = { JD_NT, jb_res(jb, in->newt) };
 
         if (!jj_push(g->a, &g->ents, e))
@@ -3534,6 +3550,29 @@ static uint32_t shr_result(JB *jb, uint32_t n, int fb)
     return jb_check(jb, J_CHECK_NONNEG, R_I32, JT_INT, n, JN_NONE, 0, JX_OVERFLOW);
 }
 
+/* Only numbers, null, undefined and booleans were operands here, at least one of them no number. */
+static int only_prims(JB *jb, int fb, uint32_t a, uint32_t b)
+{
+    enum { BITS = JT_NUM | JT_UNDEF | JT_NULL | JT_BOOL };
+
+    return (fb & (JF_NONNUM | JF_TYPE | JF_REFS)) == JF_NONNUM && !jb->effect && jj_at(jb->g, a)->rep != R_OBJ && jj_at(jb->g, b)->rep != R_OBJ &&
+           may_be(jb, a, BITS) && may_be(jb, b, BITS);
+}
+
+/* Such a value as a double. `loose`: for an == with a number, which null does not equal: it gives NaN as undefined does. */
+static uint32_t prim_num(JB *jb, uint32_t n, int loose)
+{
+    JNode *x = jj_at(jb->g, n);
+
+    if (x->rep != R_TAG || !(x->type & ~JT_NUM))
+        return jb_dbl(jb, n);
+    if (!(x->type & ~JT_NULLISH) && (loose || !(x->type & ~JT_UNDEF) || !(x->type & ~JT_NULL)))
+        return jb_f64(jb, loose || !(x->type & ~JT_UNDEF) ? NAN : 0.0);
+    if (x->op == J_CONST && !(x->type & ~JT_BOOL))
+        return jb_f64(jb, (double)(jb->g->consts.v[x->aux] & 1));
+    return jb_check(jb, J_TO_NUM, R_F64, JT_NUM, n, JN_NONE, (uint32_t)loose, JX_TYPE);
+}
+
 /* `first`: nothing of this instruction has run yet, so a check may leave the code. */
 static uint32_t arith(JB *jb, int sub, uint32_t a, uint32_t b)
 {
@@ -3553,6 +3592,11 @@ static uint32_t arith(JB *jb, int sub, uint32_t a, uint32_t b)
             a = jb_check(jb, J_TO_BITS, R_I32, JT_INT, a, JN_NONE, 0, JX_TYPE);
         if (rb == R_TAG)
             b = jb_check(jb, J_TO_BITS, R_I32, JT_INT, b, JN_NONE, 0, JX_TYPE);
+    } else if (!sure && (sub < REG_BIN_SHL || sub == REG_BIN_POW) && only_prims(jb, fb, a, b)) {
+        a = prim_num(jb, a, 0);
+        b = prim_num(jb, b, 0);
+        ra = rb = R_F64;
+        fb = JF_OVERFLOW;
     } else if (!sure && (jb->effect || (fb & (JF_NONNUM | JF_TYPE)) || !may_be(jb, a, JT_NUM) || !may_be(jb, b, JT_NUM))) {
         /* bit operations and - * / on a known null, undefined or bool take the helper too: rare in hot code */
         if (!(sub != REG_BIN_ADD && ra != R_TAG && rb != R_TAG && ra != R_OBJ && rb != R_OBJ) || jb->effect)
@@ -3799,6 +3843,12 @@ static uint32_t compare(JB *jb, int sub, uint32_t a, uint32_t b)
         /* without a known number on either side an equality that was never seen is most likely not about numbers */
         num = sure || (!jb->effect && !(fb & (JF_NONNUM | JF_TYPE)) && (ta & JT_NUM) && (tb & JT_NUM) &&
                        ra != R_BOOL && rb != R_BOOL && (!eq || ran || !(ta & ~JT_NUM) || !(tb & ~JT_NUM)));
+        if (!num && !strict && only_prims(jb, fb, a, b) && (!eq || !(ta & ~(JT_NUM | JT_BOOL)) || !(tb & ~(JT_NUM | JT_BOOL)))) {
+            a = prim_num(jb, a, eq);
+            b = prim_num(jb, b, eq);
+            ra = rb = R_F64;
+            num = 1;
+        }
         if (num) {
             int32_t x, y;
 
@@ -3855,6 +3905,8 @@ static uint32_t unary(JB *jb, int sub, uint32_t a)
             return a;
         if (num)
             return (fb & JF_FLOAT) ? jb_dbl(jb, a) : jb_int(jb, a);
+        if (only_prims(jb, fb, a, a))
+            return prim_num(jb, a, 0);
         break;
     case REG_UN_INC: case REG_UN_DEC:
         if (num || x->rep == R_I32 || x->rep == R_F64)
@@ -4048,6 +4100,7 @@ static const JJPicWay *way_at(JB *jb, const JJSite *s, int shape, uint32_t atom,
 }
 
 static void check_shapes(JB *jb, uint32_t o, const JJSite *s);
+static int own_accessors(const JJSite *s, int kind);
 static uint32_t shape_list(JB *jb, const JJSite *s);
 static uint32_t known_or(JB *jb, const JJSite *s, uint32_t o, uint32_t atom);
 static uint32_t ways_or(JB *jb, const JJSite *s, uint32_t o, uint32_t atom, int site, uint32_t v, int put);
@@ -4187,6 +4240,18 @@ uint32_t jb_get_field(JB *jb, uint32_t o, uint32_t atom, int site)
     }
     if (s->mega || (fb & (JF_SHAPE | JF_TYPE)) || !may_be(jb, o, JT_OBJ))
         return ways_or(jb, s, o, atom, site, JN_NONE, 0);
+    if (own_accessors(s, JP_GET_OWN)) {
+        o = jb_obj(jb, o);
+        if (jb->dead)
+            return o;
+        for (k = 0; k < s->n; k++)
+            JJ_USE(&s->w[k], JU_ANY);
+        if (s->n == 1)
+            check_shape(jb, o, s->w[0].shape);
+        else
+            check_shapes(jb, o, s);
+        return jb->dead ? o : jb_getter(jb, &s->w[0], o);
+    }
     for (k = 0; k < s->n && s->w[k].kind == JP_GETTER && (s->w[k].shape >= 0 || s->w[k].own) && s->w[k].val == s->w[0].val && (s->n == 1 || !s->w[k].own); k++)
         ;
     if (k == s->n) {
@@ -4352,6 +4417,16 @@ static uint32_t known_or(JB *jb, const JJSite *s, uint32_t o, uint32_t atom)
 }
 
 static int layout_free(JB *jb, int32_t shape);
+
+/* Do all ways lead to an accessor of the receiver at one place, of one code? */
+static int own_accessors(const JJSite *s, int kind)
+{
+    int k;
+
+    for (k = 0; k < s->n && s->w[k].kind == kind && s->w[k].off == s->w[0].off && s->w[k].valbc == s->w[0].valbc; k++)
+        ;
+    return k != 0 && k == s->n && s->nmore == 0;
+}
 
 /* A block for each shape that needs no further check, and the engine for everything else: at a place that has met other shapes than those it
    was compiled for, or behind something visible, where nothing can be left to the interpreter any more. put: `v` is stored. */
@@ -4621,6 +4696,21 @@ void jb_put_field(JB *jb, uint32_t o, uint32_t atom, int site, uint32_t v)
         else if (s->n == 1 && s->nmore == 0)
             check_shape(jb, o, s->w[0].shape);
         else if (known_shape(jb, o) < 0 || way_of(s, known_shape(jb, o)) == NULL)
+            check_shapes(jb, o, s);
+        if (!jb->dead)
+            jb_setter(jb, &s->w[0], o, v);
+        return;
+    }
+    if (own_accessors(s, JP_SET_OWN) && jb->acc == NULL && !s->mega && !s->open && !(fb & (JF_SHAPE | JF_TYPE)) && may_be(jb, o, JT_OBJ)) {
+        JJ_USE(s, JU_LIST);
+        o = jb_obj(jb, o);
+        if (jb->dead)
+            return;
+        for (k = 0; k < s->n; k++)
+            JJ_USE(&s->w[k], JU_ANY);
+        if (s->n == 1)
+            check_shape(jb, o, s->w[0].shape);
+        else
             check_shapes(jb, o, s);
         if (!jb->dead)
             jb_setter(jb, &s->w[0], o, v);
@@ -5201,6 +5291,92 @@ static void define_field(JB *jb, uint32_t o, uint32_t atom, uint32_t v)
     if (acc_begin(jb, JN_NONE))
         jb_put_field(jb, o, atom, SITE_DEFINE, v);
     jb->acc = NULL;
+}
+
+/* The object v[0], which is not in memory yet, takes the properties of others whose shapes are known: their fields are read, and all of the literal is
+   made at once. v[1] and on are the others, `rest`: x of `{...x}` and that whose names are left out. 0: nothing was done. */
+int jb_copy_props(JB *jb, const uint32_t *v, int n, int rest)
+{
+    JGraph *g = jb->g;
+    JJFn *fn = jb->inst->fn;
+    const JVObj *vo[4];
+    uint32_t f[JJ_MAX_VFIELDS], o[4], i;
+    JJAcc *a;
+    JVObj *to;
+    int k;
+
+    for (i = 0; i < fn->naccs && fn->accs[i].pc != jb->pc; i++)
+        ;
+    if (i == fn->naccs || (a = &fn->accs[i])->map == NULL || a->s.n != n || jb->effect || (fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE)) || a->nmap > JJ_MAX_VFIELDS ||
+        !layout_free(jb, a->s.w[0].hshape))
+        return 0;
+    for (k = 0; k < n; k++) {
+        o[k] = v[k];
+        vo[k] = jb_virt(jb, v[k]);
+        if (vo[k] != NULL ? (int32_t)vo[k]->shape != a->s.w[k].shape : k == 0 || (rest && k == 2) || !may_be(jb, v[k], JT_OBJ) || !layout_free(jb, a->s.w[k].shape))
+            return 0;
+    }
+    a->used = 1;
+    for (k = 0; k < n; k++)
+        JJ_USE(&a->s.w[k], JU_ANY);
+    for (k = 1; k < n; k++) {
+        if (vo[k] != NULL)
+            continue;
+        o[k] = jb_obj(jb, o[k]);
+        if (jb->dead)
+            return 1;
+        jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o[k], JN_NONE, g->lay->cls_object, JX_SHAPE);
+        check_shape(jb, o[k], a->s.w[k].shape);
+        if (jb->dead || g->failed)
+            return 1;
+    }
+    g->put_epoch_used |= !rest;
+    for (i = 0; i < a->nmap; i++) {
+        k = a->map[i] >> 8;
+        f[i] = vo[k] != NULL ? vo[k]->f[a->map[i] & 255] : load_slot(jb, o[k], (a->map[i] & 255) * 8u);
+    }
+    if (g->failed || (to = jb_vset(jb, v[0])) == NULL)
+        return 1;
+    to->shape = (uint32_t)a->s.w[0].hshape;
+    to->n = a->nmap;
+    memcpy(to->f, f, a->nmap * sizeof(f[0]));
+    return 1;
+}
+
+/* A field whose name is a value that is always the same one. 0: nothing was done. */
+int jb_define_known(JB *jb, uint32_t o, uint32_t key, uint32_t v)
+{
+    const JJFn *fn = jb->inst->fn;
+    uint32_t i;
+
+    for (i = 0; i < fn->naccs && fn->accs[i].pc != jb->pc; i++)
+        ;
+    if (i == fn->naccs || fn->accs[i].s.n == 0 || jb->effect || (fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE)))
+        return 0;
+    if (acc_begin(jb, key))
+        jb_put_field(jb, o, 0, SITE_DEFINE, v);
+    jb->acc = NULL;
+    return 1;
+}
+
+/* Is the `{}` made here filled soon, by definitions or a spread whose shapes are known? */
+static int filled_soon(JB *jb, Inst *in, const JIns *s)
+{
+    const JJFn *fn = in->fn;
+    uint32_t i;
+
+    for (i = 0; i < fn->naccs; i++) {
+        const JJAcc *a = &fn->accs[i];
+        const JIns *n;
+
+        if (a->pc <= s->pc || a->pc > s->pc + 100 || a->s.n == 0)
+            continue;
+        n = &fn->scan->ins[fn->scan->idx[a->pc]];
+        if ((n->op == ROP_define_field && a->s.w[0].shape == jb->g->in->object_shape && n->v[0] == s->v[0]) ||
+            (a->map != NULL && a->s.w[0].shape == jb->g->in->object_shape && (n->op != ROP_copy_props || n->v[0] == s->v[0])))
+            return 1;
+    }
+    return 0;
 }
 
 /* Private methods: the object has to come from the class of `func`, which its shape says once it was seen. */
@@ -5843,6 +6019,10 @@ static void translate(JB *jb, Inst *in, const JIns *s)
     case ROP_put_element: case ROP_put_element_xfer: put_element(jb, REG(v[0]), REG(v[1]), REG(v[2])); break;
 
     case ROP_new_object:
+        if (jb->g->in->object_shape >= 0 && filled_soon(jb, in, s) && (a = jb_vobj(jb, (uint32_t)jb->g->in->object_shape, 0)) != JN_NONE) {
+            SETR(v[0], a);
+            break;
+        }
         /* the argument tells the places apart that make one */
         args[0] = jb_num(jb, ((uint64_t)s->pc * 0x9e3779b1u ^ (uint32_t)in->fn->len * 0x85ebca6bu) >> 16 & 511);
         SETR(v[0], jb_call(jb, J_CALL_A, JH_NEW_OBJECT, R_OBJ, JT_OBJ, 1, args));
@@ -6299,7 +6479,13 @@ int jj_build(JGraph *g, JJInput *in)
     }
     root.callee = jb_node(jb, J_CALLEE, R_OBJ, JT_OBJ, JN_NONE, JN_NONE, JN_NONE, 0);
     root.newt = root.callee;
-    root.thisv = jb_node(jb, J_THIS, R_TAG, JT_ANY, JN_NONE, JN_NONE, JN_NONE, 0);
+    if (root.bare && (root.fn->flags & JFN_DERIVED)) {
+        /* it has no `this` until super() returns: what is passed in its place is new.target */
+        root.newt = jb_node(jb, J_THIS, R_TAG, JT_OBJ, JN_NONE, JN_NONE, JN_NONE, 0);
+        root.thisv = jb_undef(jb);
+    } else {
+        root.thisv = jb_node(jb, J_THIS, R_TAG, JT_ANY, JN_NONE, JN_NONE, JN_NONE, 0);
+    }
     for (i = 0; i < total; i++) {
         uint32_t a = i - (root.fn->nregs + root.fn->nvars);
 
@@ -6318,7 +6504,7 @@ int jj_build(JGraph *g, JJInput *in)
         i = jb_raw(jb, J_POLL, R_NONE, 0, JN_NONE, JN_NONE, JN_NONE, 1);
         jj_at(g, i)->snap = jb_snap_at(jb, 0);
         g->reason[i] = JX_POLL;
-        if (in->ntrans != 0 && in->this_shape >= 0 && layout_free(jb, in->this_shape) && !(root.fn->fb[0] & (JF_SHAPE | JF_TYPE))) {
+        if (in->ntrans != 0 && in->this_shape >= 0 && !(root.fn->flags & JFN_DERIVED) && layout_free(jb, in->this_shape) && !(root.fn->fb[0] & (JF_SHAPE | JF_TYPE))) {
             /* a constructor: with the shape of the new object known, so is what each of its stores makes of it */
             uint32_t o;
 
@@ -6332,6 +6518,12 @@ int jj_build(JGraph *g, JJInput *in)
             jb->inst = &root;
             jb->pc = 0;
             jb_self_check(jb, &root);
+        }
+        if (in->self_new.ishape >= 0 && !jb->dead && !(root.fn->fb[0] & (JF_SHAPE | JF_TYPE))) {
+            /* `new` of this class itself, not of one derived from it: super() makes an object of which all is known */
+            jb_check(jb, J_CHECK_IS, R_NONE, 0, jb_obj(jb, root.newt), JN_NONE, jb_const_index(jb, (uint64_t)(uintptr_t)in->self_obj), JX_SHAPE);
+            JJ_USE(&in->self_new, JU_ISHAPE);
+            root.ntc = &in->self_new;
         }
         jb_body(jb, &root, 0);
         if (jb->ncalls == 0 && !g->failed) {

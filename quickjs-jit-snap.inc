@@ -37,7 +37,7 @@ _Static_assert(JP_OWN == REG_PIC_OWN && JP_PROTO == REG_PIC_PROTO && JP_OWN_W ==
                JP_PROTO2 == REG_PIC_PROTO2 && JP_GLOBAL == REG_PIC_GLOBAL && REGVM_PIC_WAYS == 4, "inline cache kinds");
 _Static_assert(sizeof(JSProperty) == 8 && sizeof(JSRegCtl) == 32 && sizeof(JSValue) == 8, "sizes compiled code relies on");
 
-static int js_jit_layout(JSRuntime *rt, JJLayout *l)
+static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
 {
     JSObject o;
     uint8_t *raw = (uint8_t *)&o;
@@ -53,6 +53,8 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l)
         l->opsize[op] = n == 0xff ? 0 : (uint8_t)(n + 1);
         l->narrow[op] = ri->narrow;
     }
+    l->dec = dec;
+    jj_decode_init(l, dec);
     l->off_shape = offsetof(JSObject, shape);
     l->off_prop = offsetof(JSObject, prop);
     l->off_class = offsetof(JSObject, class_id);
@@ -131,6 +133,10 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l)
         if (raw[16] != l->holey_mask)
             return 0;
         o.holey = 0;
+        o.is_exotic = 1;
+        if (raw[16] != JJ_FLAG_EXOTIC)
+            return 0;
+        o.is_exotic = 0;
     }
     {
         /* a bit field as well */
@@ -160,6 +166,12 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l)
     l->off_ctx_ptr = offsetof(JSContext, jit_ptr);
     l->off_ctx_exc = offsetof(JSContext, jit_exc);
     l->off_ctx_rt = offsetof(JSContext, rt);
+    l->off_rt_look = offsetof(JSRuntime, look_cache);
+    l->off_rt_chain = offsetof(JSRuntime, chain_epoch);
+    l->off_shape_hash = offsetof(JSShape, hash);
+    _Static_assert(offsetof(JSLookEntry, shape) == 0 && offsetof(JSLookEntry, holder) == 8 && offsetof(JSLookEntry, atom) == 16 &&
+                   offsetof(JSLookEntry, epoch) == 20 && offsetof(JSLookEntry, idx) == 24 && offsetof(JSLookEntry, kind) == 28 &&
+                   sizeof(JSLookEntry) == 32 && JS_LOOK_BITS == JJ_LOOK_BITS && JS_LOOK_DATA == 0 && sizeof(JSProperty) == 8, "looked");
     l->off_rt_onechar = offsetof(JSRuntime, onechar);
     l->off_cfn = offsetof(JSObject, u.cfunc.c_function);
     l->off_cfn_magic = offsetof(JSObject, u.cfunc.magic);
@@ -309,12 +321,10 @@ static JSAotFact *watch_find(JSRuntime *rt, JSObject *p, JSAtom atom, JSValue v,
 {
     JSAotFacts *F = rt->aot_facts;
     uint32_t flags = JS_IsUninitialized(v) ? QJS_AOT_FACT_PROTO : 0;
-    int i;
+    JSAotFact *g;
 
-    for (i = F ? F->n : 0; i-- > 0;) {
-        JSAotFact *g = F->g[i];
-
-        if (g->by_jit && g->obj == p && g->state == QJS_AOT_FACT_VALID && g->nprops == 1 && g->flags == flags && g->props[0].atom == atom &&
+    for (g = F ? *js_aot_facts_of(F, p, atom) : NULL; g != NULL; g = g->same) {
+        if (g->obj == p && g->state == QJS_AOT_FACT_VALID && g->nprops == 1 && g->flags == flags && g->props[0].atom == atom &&
             g->props[0].getter == getter && js_aot_fact_same(g->props[0].val, v))
             return g;
     }
@@ -338,6 +348,7 @@ static int watch_value(JSContext *ctx, JSJitCode *co, JSObject *p, JSAtom atom, 
             qjs_aot_fact_break(ctx, g);
             return 0;
         }
+        js_aot_facts_list(ctx->rt->aot_facts, g);
     }
     return watch_dep(g, co);
 }
@@ -355,6 +366,7 @@ static int watch_accessor(JSContext *ctx, JSJitCode *co, JSObject *p, JSAtom ato
         if (g == NULL)
             return 0;
         g->by_jit = 1;
+        js_aot_facts_list(ctx->rt->aot_facts, g);
     }
     return watch_dep(g, co);
 }
@@ -377,6 +389,7 @@ static int watch_link(JSContext *ctx, JSJitCode *co, JSObject *p, JSAtom atom)
             qjs_aot_fact_break(ctx, g);
             return 0;
         }
+        js_aot_facts_list(ctx->rt->aot_facts, g);
     }
     return watch_dep(g, co);
 }
@@ -501,7 +514,7 @@ static int jit_reads_args(const JSFunctionBytecode *b)
     const uint8_t *p = b->regvm_code, *end = p + b->regvm_len;
 
     for (; p < end; p += 1 + regvm_rop_wsize(info, *p))
-        if (*p == ROP_rest || *p == ROP_get_arg_el || *p == ROP_apply_arguments ||
+        if (*p == ROP_rest || *p == ROP_get_arg_el || *p == ROP_apply_arguments || *p == ROP_init_ctor ||
             (*p == ROP_special_object && (p[3] == JJ_ARGUMENTS || p[3] == JJ_MAPPED_ARGUMENTS || p[3] == JJ_ARG_COUNT)))
             return 1;
     return 0;
@@ -514,7 +527,8 @@ static int jit_counts_args(const JSFunctionBytecode *b)
 
     return regvm_code_has_op(info, b->regvm_code, b->regvm_len, ROP_special_object) || regvm_code_has_op(info, b->regvm_code, b->regvm_len, ROP_rest) ||
            regvm_code_has_op(info, b->regvm_code, b->regvm_len, ROP_get_arg_el) ||
-           regvm_code_has_op(info, b->regvm_code, b->regvm_len, ROP_apply_arguments);
+           regvm_code_has_op(info, b->regvm_code, b->regvm_len, ROP_apply_arguments) ||
+           regvm_code_has_op(info, b->regvm_code, b->regvm_len, ROP_init_ctor);
 }
 
 /* `match` and `replace` with /g start at 0 and leave 0. */
@@ -572,7 +586,8 @@ static int intrin_of(const JSObject *p)
                f == (const void *)js_math_round ? JI_ROUND : f == (const void *)js_math_fabs ? JI_ABS : f == (const void *)js_math_sqrt ? JI_SQRT :
                JI_F1;
     case JS_CFUNC_iterator_next:
-        return f == (const void *)js_generator_next && p->u.cfunc.magic == GEN_MAGIC_NEXT ? JI_GENNEXT : JI_NONE;
+        return f == (const void *)js_generator_next && p->u.cfunc.magic == GEN_MAGIC_NEXT ? JI_GENNEXT :
+               f == (const void *)js_map_iterator_next ? (p->u.cfunc.magic == 0 ? JI_MAPNEXT : JI_SETNEXT) : JI_NONE;
     case JS_CFUNC_f_f_f:
         return f == (const void *)js_math_pow ? JI_POW : JI_F2;
     case JS_CFUNC_generic:
@@ -580,7 +595,7 @@ static int intrin_of(const JSObject *p)
                f == (const void *)js_string_codePointAt ? JI_CODEPOINTAT : f == (const void *)js_string_charAt ? JI_CHARAT :
                f == (const void *)js_string_substring || f == (const void *)js_string_slice || f == (const void *)js_string_substr ? JI_SUBSTR :
                f == (const void *)js_string_fromCharCode ? JI_FROMCHARCODE : f == (const void *)js_math_clz32 ? JI_CLZ32 :
-               f == (const void *)js_array_isArray ? JI_ISARRAY : f == (const void *)js_object_is ? JI_OBJIS : f == (const void *)js_parseInt ? JI_PARSEINT :
+               f == (const void *)js_array_isArray ? JI_ISARRAY : f == (const void *)js_object_is ? JI_OBJIS : f == (const void *)js_object_assign ? JI_ASSIGN : f == (const void *)js_parseInt ? JI_PARSEINT :
                f == (const void *)js_function_call ? JI_FNCALL : f == (const void *)js_array_concat ? JI_CONCAT : f == (const void *)js_array_indexOf || f == (const void *)js_array_includes ? JI_INDEXOF :
                f == (const void *)js_number_isInteger ? JI_ISINT : f == (const void *)js_number_isSafeInteger ? JI_ISSAFE :
                f == (const void *)js_number_isNaN ? JI_ISNAN : f == (const void *)js_number_isFinite ? JI_ISFINITE :
@@ -878,7 +893,8 @@ static int32_t take_fn(JSContext *ctx, JSJitJob *job, JSFunctionBytecode *b, int
     /* nothing was recorded, or code made on the assumption failed too often: what is not known then does not mean that it never ran */
     if ((b->jit != NULL && b->jit->ninval >= JIT_WARY) || b->jit == NULL || !b->jit->watched || (in->nfns != 0 && b->jit->seen < b->jit->nins && JIT_IS_PROF(b->jit->state) && b->jit->ninval == 0 && b->jit->ncold == 0)) {
         fn->flags |= JFN_AOT;
-        if (!self && (b->jit == NULL || b->jit->ninval < JIT_WARY))
+        /* a getter that only reads is not called by the interpreter: watching it never ends, and what it reads is noted where it is asked for */
+        if (!self && (b->jit == NULL || b->jit->ninval < JIT_WARY) && !regvm_trivial_getter(ctx->rt, b))
             job->co->early = 1;
     }
     return (int32_t)in->nfns++;
@@ -1059,6 +1075,21 @@ static int take_get(JSContext *ctx, JSJitJob *job, const JSJitGet *g, JJPicWay *
     w->shape = take_shape(ctx, job, g->shape);
     if (w->shape < 0)
         return 0;
+    if (g->own == 2) {
+        const JSShapeProperty *prs = get_shape_prop(g->shape);
+        JSFunctionBytecode *fb = jit_bc_of(JIT_OBJVAL(g->getter));
+        uint32_t i;
+
+        for (i = 0; i < (uint32_t)g->shape->prop_count && prs[i].atom != g->atom; i++)
+            ;
+        if (fb == NULL || i == (uint32_t)g->shape->prop_count || (prs[i].flags & JS_PROP_TMASK) != JS_PROP_GETSET || !jit_ref(ctx->rt, &job->co->refs, JIT_BCVAL(fb)))
+            return 0;
+        w->kind = g->put ? JP_SET_OWN : JP_GET_OWN;
+        w->off = i * (uint32_t)sizeof(JSProperty);
+        w->valbc = fb;
+        take_fn(ctx, job, fb, 0);
+        return 1;
+    }
     w->own = g->own;
     if (g->value == 2) {
         const JSShapeProperty *prs = get_shape_prop(g->shape);
@@ -1309,9 +1340,41 @@ static int jit_global_const(JSContext *ctx, JSJitJob *job, JSAtom atom, const JS
 }
 
 /* What the profiler kept about accesses without an inline cache. */
+/* Which field of which object each field of an object that took those of others is. */
+static int take_copy(JSJitJob *job, const JSJitAcc *a, JJAcc *o)
+{
+    const JSShape *t = a->w[0].sh, *to = a->w[0].to;
+    int i, k, f, last = a->kind == ACC_COPY ? 1 : a->n - 1;
+    uint16_t *m;
+
+    if (to->prop_count > 100 || t->prop_count > to->prop_count || (m = jj_alloc_raw(&job->in.arena, ((size_t)to->prop_count + 1) * sizeof(*m))) == NULL)
+        return 0;
+    for (i = 0; i < to->prop_count; i++) {
+        JSAtom atom = get_shape_prop(to)[i].atom;
+
+        if (i < t->prop_count && get_shape_prop(t)[i].atom != atom)
+            return 0;
+        for (k = last, f = -1; k > 0 && f < 0; k--) {
+            f = shape_index(a->w[k].sh, atom);
+            if (f >= 0 && (!(get_shape_prop(a->w[k].sh)[f].flags & JS_PROP_ENUMERABLE) ||
+                           (a->kind == ACC_COPY && a->n == 3 && shape_index(a->w[2].sh, atom) >= 0)))
+                f = -1;
+            if (f >= 0)
+                m[i] = (uint16_t)(k << 8 | f);
+        }
+        if (f > 255 || (f < 0 && i >= t->prop_count))
+            return 0;
+        if (f < 0)
+            m[i] = (uint16_t)i;
+    }
+    o->map = m;
+    o->nmap = (uint8_t)to->prop_count;
+    return 1;
+}
+
 static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf)
 {
-    static const uint8_t way[7] = { [ACC_INSTOF] = JP_OWN, [ACC_GET] = JP_OWN, [ACC_PUT] = JP_OWN_W, [ACC_DEFINE] = JP_ADD_W, [ACC_BRAND] = JP_OWN, [ACC_MARK] = JP_ADD_W };
+    static const uint8_t way[9] = { [ACC_COPY] = JP_OWN, [ACC_ASSIGN] = JP_OWN, [ACC_INSTOF] = JP_OWN, [ACC_GET] = JP_OWN, [ACC_PUT] = JP_OWN_W, [ACC_DEFINE] = JP_ADD_W, [ACC_BRAND] = JP_OWN, [ACC_MARK] = JP_ADD_W };
     uint32_t i;
     int k;
 
@@ -1352,6 +1415,8 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
         const JSJitAcc *a = &jf->accs[i];
         JJAcc *o = &fn->accs[fn->naccs];
 
+        if (a->kind == ACC_ASSIGN && a->w[0].epoch != (uint16_t)ctx->rt->ic_put_epoch)
+            continue;
         if (a->kind == ACC_STORE || a->n == 0 || (!JS_IsUndefined(a->key) && !jit_ref(ctx->rt, &job->co->refs, a->key)))
             continue;
         o->pc = a->pc;
@@ -1362,8 +1427,8 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
             if (a->kind == ACC_INSTOF)          /* the function, then what it inherits from */
                 w->holder = k == 0 ? (const void *)JS_VALUE_GET_OBJ(a->key) : (const void *)a->w[k - 1].sh->proto;
 
-            w->kind = way[a->kind];
-            w->watched = a->kind == ACC_DEFINE || a->kind == ACC_MARK;
+            w->kind = a->kind == ACC_DEFINE && a->w[k].to == NULL ? JP_OWN_W : way[a->kind];
+            w->watched = w->kind == JP_ADD_W;
             w->off = a->w[k].off * (uint32_t)sizeof(JSProperty);
             w->mshape = w->hshape = -1;
             w->shape = take_shape(ctx, job, a->w[k].sh);
@@ -1372,7 +1437,7 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
             if (w->shape >= 0 && (a->w[k].to == NULL || w->hshape >= 0))
                 o->s.n++;
         }
-        if (o->s.n == a->n)
+        if (o->s.n == a->n && ((a->kind != ACC_COPY && a->kind != ACC_ASSIGN) || take_copy(job, a, o)))
             fn->naccs++;
         else
             memset(o, 0, sizeof(*o));
@@ -1466,7 +1531,7 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
     if ((c->intrin == JI_ARRAY || c->intrin == JI_MAPGET || c->intrin == JI_MAPHAS) && t->fobj->u.cfunc.realm != ctx)
         c->intrin = JI_NONE;                /* its results and errors belong to another realm */
     c->cfn = &t->fobj->u.cfunc.c_function;
-    if (c->intrin == JI_GENNEXT && (t->fobj->u.cfunc.realm != ctx || ctx->iter_result_shape == NULL ||
+    if (c->intrin >= JI_GENNEXT && c->intrin <= JI_SETNEXT && (t->fobj->u.cfunc.realm != ctx || ctx->iter_result_shape == NULL ||
                                     (job->in.result_shape < 0 && (job->in.result_shape = take_shape(ctx, job, ctx->iter_result_shape)) < 0)))
         c->intrin = JI_NONE;
     if (t->extra != NULL && jit_ref(ctx->rt, &job->co->refs, JIT_BCVAL(t->extra))) {
@@ -1917,12 +1982,14 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     in->osr_pc = framed ? pc : JJ_NO_OSR;
     in->global_obj = JS_VALUE_GET_OBJ(ctx->global_obj);
     in->array_shape = take_shape(ctx, job, ctx->array_shape);
+    in->object_shape = take_shape(ctx, job, ctx->object_shape);
     in->regexp_shape = take_shape(ctx, job, ctx->regexp_shape);
     in->result_shape = -1;
     in->inline_total = J->inl != 0 ? J->inl : JJ_INL_TOTAL;
     in->inline_floor = -in->inline_total;
     in->count = J->count;
     in->hot = J->hot;
+    in->copies = J->copies;
     in->small = J->small;
     in->few = J->few;
     in->some = J->some;
@@ -1950,6 +2017,15 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     take_trans(ctx, job);
     if (b->jit_self != NULL && jit_ref(rt, &co->refs, JIT_OBJVAL(b->jit_self)))
         in->self_obj = b->jit_self;
+    memset(&in->self_new, 0, sizeof(in->self_new));
+    in->self_new.fn = in->self_new.selffn = in->self_new.ishape = -1;
+    if (in->self_obj != NULL && b->is_derived_class_constructor && !framed) {
+        in->self_new.kind = JC_JS;
+        in->self_new.obj = b;
+        in->self_new.fobj = in->self_obj;
+        in->self_new.ishape = take_instance(ctx, job, b->jit_self);
+        in->self_new.icap = b->inst_inline_cap;
+    }
     take_fobjs(ctx, job);
     if (f != NULL && framed) {
         uint32_t nr = in->fns[0].nregs, nv = in->fns[0].nvars, have = f->sf != NULL ? nv : jit_frame_vars(b);
@@ -2116,7 +2192,7 @@ static void jit_log_open(JSJit *J, JSJitJob *job, JSJitCode *co)
             fputc('\n', to);
         }
         for (pc = 0; pc < job->in.fns[i].nsites; pc++) {
-            static const char *const kind[] = { "empty", "own", "proto", "own_w", "add_w", "proto2", "global", "getter", "absent", "str", "obj", "num", "setter" };
+            static const char *const kind[] = { "empty", "own", "proto", "own_w", "add_w", "proto2", "global", "getter", "absent", "str", "obj", "num", "setter", "getter of its own", "setter of its own" };
             const JJSite *s = &job->in.fns[i].sites[pc];
             int k;
 
@@ -2334,6 +2410,8 @@ static void js_jit_finish(JSRuntime *rt, JSJitJob *job)
 #endif
     J->st_opt++;
     J->st_bytes += co->len;
+    b->jit->code_made += co->len;
+    jit_form(rt, b)->made = b->jit->code_made;
     if (!co->framed) {
         b->jit_opt = co;
         b->jit_nat = co->code;

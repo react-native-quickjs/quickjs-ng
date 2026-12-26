@@ -1067,7 +1067,8 @@ static void small_products(JGraph *g)
 
 /* ---- dead nodes and uses ---- */
 
-typedef struct Mark { JGraph *g; uint32_t *stack; uint32_t n; } Mark;
+typedef struct MarkSnap { uint32_t full, pos; uint8_t seen; } MarkSnap;     /* how often all of a snapshot is needed, and how often only its functions; what was marked of it */
+typedef struct Mark { JGraph *g; uint32_t *stack; uint32_t n; MarkSnap *snap; } Mark;
 
 static void mark(Mark *m, uint32_t n)
 {
@@ -1076,7 +1077,6 @@ static void mark(Mark *m, uint32_t n)
     if (n == JN_NONE)
         return;
     x = jj_at(m->g, n);
-    m->g->uses[n]++;
     if (!(x->flags & NF_USED)) {
         x->flags |= NF_USED;
         m->stack[m->n++] = n;
@@ -1106,15 +1106,21 @@ static int is_root(const JNode *n)
     }
 }
 
-/* Every node a snapshot chain names. A call only needs the functions, for a backtrace. */
+/* Every node a snapshot chain names. A call only needs the functions, for a backtrace. Many checks share a snapshot, and more share its callers':
+   each is gone through once, and count_snaps notes the uses. */
 static void mark_snap(Mark *m, uint32_t s, int full)
 {
     JGraph *g = m->g;
     uint32_t i, k;
 
-    for (; s != JN_NONE; s = g->snaps.v[s].parent) {
+    if (full)
+        m->snap[s].full++;
+    else
+        m->snap[s].pos++;
+    for (; s != JN_NONE && m->snap[s].seen < 1 + full; s = g->snaps.v[s].parent) {
         JSnap *q = &g->snaps.v[s];
 
+        m->snap[s].seen = (uint8_t)(1 + full);
         mark(m, q->callee);
         if (!full)
             continue;
@@ -1129,6 +1135,42 @@ static void mark_snap(Mark *m, uint32_t s, int full)
     }
 }
 
+static inline void add_uses(JGraph *g, uint32_t n, uint32_t by)
+{
+    if (n != JN_NONE)
+        g->uses[n] += by;
+}
+
+/* The uses in snapshots, one for each time a snapshot is needed. A caller's is made before those of the functions called from there. */
+static void count_snaps(Mark *m)
+{
+    JGraph *g = m->g;
+    uint32_t s, i, k;
+
+    for (s = g->snaps.n; s-- > 0;) {
+        const JSnap *q = &g->snaps.v[s];
+        uint32_t f = m->snap[s].full, p = m->snap[s].pos;
+
+        if ((f | p) == 0)
+            continue;
+        if (q->parent != JN_NONE) {
+            m->snap[q->parent].full += f;
+            m->snap[q->parent].pos += p;
+        }
+        add_uses(g, q->callee, f + p);
+        if (f == 0)
+            continue;
+        add_uses(g, q->thisv, f);
+        for (i = 0; i < q->n; i++)
+            add_uses(g, g->ents.v[q->first + i].node, f);
+        for (i = 0; i < q->nv; i++) {
+            const JSnapV *v = &g->vsnaps.v[q->vfirst + i];
+            for (k = 0; k < v->n; k++)
+                add_uses(g, g->pool.v[v->first + k], f);
+        }
+    }
+}
+
 static void mark_all(JGraph *g)
 {
     Mark m;
@@ -1137,7 +1179,8 @@ static void mark_all(JGraph *g)
 
     m.g = g;
     m.n = 0;
-    m.stack = jj_alloc(g->a, (g->n.n + 1) * sizeof(uint32_t));
+    m.stack = jj_alloc_raw(g->a, (g->n.n + 1) * sizeof(uint32_t));
+    m.snap = jj_alloc(g->a, (g->snaps.n + 1) * sizeof(MarkSnap));
     g->uses = jj_alloc(g->a, (g->n.n + 1) * sizeof(uint32_t));
     if (g->a->oom)
         return;
@@ -1155,11 +1198,14 @@ static void mark_all(JGraph *g)
         const JJOpInfo *oi = &jj_ops[n->op];
 
         in = jj_inputs(g, n);
-        for (k = 0, nin = jj_ninputs(n); k < nin; k++)
+        for (k = 0, nin = jj_ninputs(n); k < nin; k++) {
+            add_uses(g, in[k], 1);
             mark(&m, in[k]);
+        }
         if (n->snap != JN_NONE)
             mark_snap(&m, n->snap, ((oi->flags & OF_CHECK) && !(n->flags & NF_KNOWN)) || g->reason[id] == JX_CATCH);
     }
+    count_snaps(&m);
 }
 
 /* Unlink what nothing needs. */
@@ -2905,9 +2951,9 @@ static uint32_t shape_owner(JGraph *g, uint32_t n)
     return n;
 }
 
-enum { SHAPE_FACTS = 12 };
+enum { SHAPE_FACTS = 12, OBJ_FACTS = 16 };
 typedef struct ShapeFact { uint32_t n, op, aux; } ShapeFact;
-typedef struct ShapeFacts { ShapeFact v[SHAPE_FACTS]; uint32_t n, done; } ShapeFacts;
+typedef struct ShapeFacts { ShapeFact v[SHAPE_FACTS]; uint32_t n, done, nobj, obj[OBJ_FACTS]; } ShapeFacts;  /* obj: values that are objects */
 
 static int shape_fact(const ShapeFacts *s, uint32_t n, uint32_t op, uint32_t aux)
 {
@@ -2932,11 +2978,34 @@ static void shape_learn(ShapeFacts *s, uint32_t n, uint32_t op, uint32_t aux)
     s->v[s->n++].aux = aux;
 }
 
+static int obj_fact(JGraph *g, const ShapeFacts *s, uint32_t n)
+{
+    uint32_t i;
+
+    if (jj_at(g, n)->rep == R_OBJ || jj_at(g, n)->type == JT_OBJ)
+        return 1;
+    for (i = 0; i < s->nobj; i++)
+        if (s->obj[i] == n)
+            return 1;
+    return 0;
+}
+
+static void obj_learn(JGraph *g, ShapeFacts *s, uint32_t n)
+{
+    if (obj_fact(g, s, n))
+        return;
+    if (s->nobj == OBJ_FACTS) {
+        memmove(s->obj, s->obj + 1, (OBJ_FACTS - 1) * sizeof(s->obj[0]));
+        s->nobj--;
+    }
+    s->obj[s->nobj++] = n;
+}
+
 /*
  * The builder finds a check again when the one before it dominates this one. Here also those are found that every way to the block has made,
  * each for itself: above all at the start of a loop that makes a call, where the check in front of the loop and the one behind the call
  * leave nothing to be tested. The first walk takes nothing for granted at the start of a loop, the second what the first found at its end.
- * Returns how many checks went.
+ * That a value is an object stays true whatever runs; a branch on `instanceof` or on the tag says it too. Returns how many checks went.
  */
 static uint32_t shape_checks(JGraph *g)
 {
@@ -2945,7 +3014,8 @@ static uint32_t shape_checks(JGraph *g)
 
     for (i = 0; i < g->order.n && any < 2; i++)
         for (c = g->b.v[g->order.v[i]].first; c != JN_NONE; c = jj_at(g, c)->next)
-            any += jj_at(g, c)->op == J_CHECK_SHAPE || jj_at(g, c)->op == J_CHECK_SHAPES || jj_at(g, c)->op == J_SHAPE_IS;
+            any += jj_at(g, c)->op == J_CHECK_SHAPE || jj_at(g, c)->op == J_CHECK_SHAPES || jj_at(g, c)->op == J_SHAPE_IS ||
+                   (jj_at(g, c)->op == J_CHECK_OBJ && !(jj_at(g, c)->flags & NF_KNOWN)) || jj_at(g, c)->op == J_INSTOF;
     if (any < 2 || (out = jj_alloc(g->a, (g->b.n + 1) * sizeof(*out))) == NULL)
         return 0;
     for (turn = 0; turn < 2; turn++) {
@@ -2955,6 +3025,7 @@ static uint32_t shape_checks(JGraph *g)
             ShapeFacts s;
 
             s.n = 0;
+            s.nobj = 0;
             s.done = 1;
             for (k = 0; k < bl->npreds && out[g->pool.v[bl->preds + k]].done; k++)
                 ;
@@ -2967,7 +3038,32 @@ static uint32_t shape_checks(JGraph *g)
                     if (br->op == J_BRANCH && g->b.v[p0].succ[0] == b && g->b.v[p0].succ[1] != b && jj_at(g, br->in[0])->op == J_SHAPE_IS &&
                         jj_at(g, br->in[0])->block == p0)
                         shape_learn(&s, shape_owner(g, jj_at(g, br->in[0])->in[0]), J_CHECK_SHAPE, jj_at(g, br->in[0])->aux);
+                    if (br->op == J_BRANCH && g->b.v[p0].succ[0] != g->b.v[p0].succ[1]) {
+                        const JNode *t = jj_at(g, br->in[0]);
+                        int yes = g->b.v[p0].succ[0] == b;
+
+                        if ((t->op == J_INSTOF && yes) || (t->op == J_TAGCMP && t->aux == (JJ_TAG_OBJECT | (uint32_t)!yes << 8)))
+                            obj_learn(g, &s, shape_owner(g, t->in[0]));
+                    }
                 } else {
+                    for (j = 0; j < out[p0].nobj; j++) {
+                        for (k = 1; k < bl->npreds && obj_fact(g, &out[g->pool.v[bl->preds + k]], out[p0].obj[j]); k++)
+                            ;
+                        if (k == bl->npreds)
+                            obj_learn(g, &s, out[p0].obj[j]);
+                    }
+                    for (c = bl->first; c != JN_NONE && jj_at(g, c)->op == J_PHI; c = jj_at(g, c)->next) {
+                        if (jj_at(g, c)->rep != R_TAG || jj_at(g, c)->in[1] != bl->npreds)
+                            continue;
+                        for (k = 0; k < bl->npreds; k++) {
+                            uint32_t v = shape_owner(g, g->pool.v[jj_at(g, c)->in[0] + k]);
+
+                            if (v != c && !obj_fact(g, &out[g->pool.v[bl->preds + k]], v))
+                                break;
+                        }
+                        if (k == bl->npreds)
+                            obj_learn(g, &s, c);
+                    }
                     for (j = 0; j < out[p0].n; j++) {
                         const ShapeFact *f = &out[p0].v[j];
 
@@ -3003,6 +3099,18 @@ static uint32_t shape_checks(JGraph *g)
                         n->in[0] = JN_NONE;
                         gone++;
                     }
+                } else if (n->op == J_CHECK_OBJ && !(n->flags & NF_KNOWN) && n->aux == 0) {
+                    uint32_t o = shape_owner(g, n->in[0]);
+
+                    if (!obj_fact(g, &s, o)) {
+                        obj_learn(g, &s, o);
+                    } else if (turn == 1) {
+                        n->flags |= NF_KNOWN;
+                        n->snap = JN_NONE;
+                        gone++;
+                    }
+                } else if (n->op == J_INSTOF && turn == 1 && n->aux == 0 && obj_fact(g, &s, shape_owner(g, n->in[0]))) {
+                    n->aux = 1;             /* it needs no test of the tag */
                 } else if (jj_ops[n->op].wr & E_SHAPE) {
                     s.n = 0;
                 }
@@ -3707,10 +3815,12 @@ int jj_compile(JJInput *in, JJOutput *out)
     JAlloc al;
     int k, i, total = in->inline_total;
     size_t mark0, top0;
+    const uint8_t **argcap;
 
     memset(out, 0, sizeof(*out));
     in->widen = jj_alloc(a, sizeof(*in->widen));
-    /* the pre-scans outlive one try, so they are made before the arena is marked */
+    /* the pre-scan of the function itself outlives one try, so it is made before the arena is marked. The others are looked at when a call of
+       them comes up, which for many never happens, and again in each try */
     g = jj_alloc(a, sizeof(*g));
     if (g == NULL) {
         out->why = "memory";
@@ -3719,15 +3829,13 @@ int jj_compile(JJInput *in, JJOutput *out)
     g->in = in;
     g->a = a;
     g->lay = in->lay;
+    if (jb_scan(g, &in->fns[0]) == NULL || (argcap = jj_alloc_raw(a, in->nfns * sizeof(*argcap))) == NULL) {
+        out->why = "pre-scan";
+        return 0;
+    }
+    jb_cap_scan(g, &in->fns[0]);
     for (i = 0; i < (int)in->nfns; i++)
-        if (jb_scan(g, &in->fns[i]) == NULL) {
-            if (i == 0) {
-                out->why = "pre-scan";
-                return 0;
-            }
-        } else {
-            jb_cap_scan(g, &in->fns[i]);
-        }
+        argcap[i] = in->fns[i].argcap;
     mark0 = a->used;
     top0 = a->top;
     in->novec = 0;
@@ -3738,6 +3846,10 @@ again:
         a->used = mark0;
         a->top = top0;
         a->oom = 0;
+        for (i = 1; i < (int)in->nfns; i++) {
+            in->fns[i].scan = NULL;
+            in->fns[i].argcap = argcap[i];
+        }
         in->widen->again = 0;
         memset(g, 0, sizeof(*g));
         g->in = in;

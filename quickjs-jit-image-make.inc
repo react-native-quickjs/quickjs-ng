@@ -33,6 +33,7 @@ typedef struct JSImShared {
 
 /* The part of all instructions that ran which a call has to be to be worth inlining, for each byte of the function's bytecode. */
 #define IM_HOT 4e-8
+#define IM_COPIES 10
 #define IM_OPEN_SHAPES 4
 #define IM_SMALL 0.001      /* the instructions that together are this part of all that ran are made small, not fast */
 #define IM_FEW 0.02         /* and in this part long sequences are calls of routines the whole file shares */
@@ -633,6 +634,8 @@ static int im_way(JSImSave *K, const JJPicWay *w)
 
         return w->watched || im_fact3(K, IF_TRANS, sh, im_atomref(K, get_shape_prop((JSShape *)to)[to->prop_count - 1].atom), im_shape_no(K, w->hshape));
     }
+    case JP_GET_OWN: case JP_SET_OWN:
+        return im_ent(K, w->valbc) != 0;
     case JP_PROTO: case JP_PROTO2: case JP_GETTER: case JP_SETTER: case JP_ABSENT: {
         const JSObject *q = w->own ? w->holder : ((const JSShape *)in->shapes[w->shape].sh)->proto;
         int n = 0;
@@ -783,6 +786,8 @@ static int im_prune(JSImSave *K)
 
     if ((e = im_shape_no(K, in->array_shape)) == 0 || !im_fact(K, IF_ARRSH, e, 0, 0))
         in->array_shape = -1;
+    if (im_shape_no(K, in->object_shape) == 0)
+        in->object_shape = -1;
     if ((e = im_shape_no(K, in->regexp_shape)) == 0 || !im_fact(K, IF_RESH, e, 0, 0))
         in->regexp_shape = -1;
     if ((e = im_shape_no(K, in->result_shape)) == 0 || !im_fact(K, IF_ITSH, e, 0, 0))
@@ -791,6 +796,10 @@ static int im_prune(JSImSave *K)
         in->this_shape = -1;
     if (in->self_obj != NULL && im_ent(K, in->self_obj) == 0)
         in->self_obj = NULL;
+    if (in->self_new.ishape >= 0 && (in->self_obj == NULL || !(in->self_new.used & JU_ISHAPE) || im_shape_no(K, in->self_new.ishape) == 0 ||
+        !im_fact_bc(K, JIT_OBJVAL(in->self_obj), in->self_new.obj) ||
+        !im_fact(K, IF_INST, im_ent(K, in->self_obj), im_shape_no(K, in->self_new.ishape), in->self_new.icap)))
+        in->self_new.ishape = -1;
     for (i = 0; i < in->nfns; i++) {
         JJFn *f = &in->fns[i];
         const JSFunctionBytecode *b = f->b;
@@ -1652,6 +1661,7 @@ static void im_counts(JSImSave *K)
     K->all = all;
     K->J->count = 2;
     K->J->hot = all * (s != NULL ? atof(s) : IM_HOT);
+    K->J->copies = (s = getenv("QJS_JIT_COPIES")) != NULL ? atof(s) : IM_COPIES;
     K->J->small = im_below(few, all * (s1 != NULL ? atof(s1) : IM_SMALL));
     K->J->few = im_below(few, all * (s2 != NULL ? atof(s2) : IM_FEW));
     K->J->some = im_below(few, all * (s3 != NULL ? atof(s3) : IM_SOME));
