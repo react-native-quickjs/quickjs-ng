@@ -59,6 +59,7 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     l->off_shape = offsetof(JSObject, shape);
     l->off_prop = offsetof(JSObject, prop);
     l->off_class = offsetof(JSObject, class_id);
+    l->off_opaque = offsetof(JSObject, u.opaque);
     /* the flags are bit fields: find their word by setting them */
     l->off_flags = 16;
     l->off_fast_byte = 16;
@@ -549,10 +550,14 @@ static uint32_t native_of(JSContext *ctx, JSObject *p)
     static const uint8_t kinds[] = { [JS_CFUNC_generic] = NK_GENERIC, [JS_CFUNC_generic_magic] = NK_GENERIC_MAGIC, [JS_CFUNC_constructor_or_func] = NK_FUNC,
         [JS_CFUNC_constructor_or_func_magic] = NK_FUNC_MAGIC, [JS_CFUNC_getter] = NK_GETTER, [JS_CFUNC_getter_magic] = NK_GETTER_MAGIC,
         [JS_CFUNC_setter] = NK_SETTER, [JS_CFUNC_setter_magic] = NK_SETTER_MAGIC };
+    static const uint8_t fields[] = { [JS_FIELD_BOOL] = TA_NONE, [JS_FIELD_INT8] = TA_I8, [JS_FIELD_UINT8] = TA_U8, [JS_FIELD_INT16] = TA_I16,
+        [JS_FIELD_UINT16] = TA_U16, [JS_FIELD_INT32] = TA_I32, [JS_FIELD_UINT32] = TA_U32, [JS_FIELD_FLOAT32] = TA_F32, [JS_FIELD_FLOAT64] = TA_F64 };
     int k;
 
     if (p->class_id != JS_CLASS_C_FUNCTION)
         return NK_CLASS | (uint32_t)p->class_id << 16;
+    if (p->u.cfunc.realm == ctx && p->u.cfunc.cproto == JS_CFUNC_field)
+        return NK_FIELD | (uint32_t)fields[p->u.cfunc.magic] << 8;
     if (p->u.cfunc.realm != ctx || p->u.cfunc.cproto >= countof(kinds) || (k = kinds[p->u.cfunc.cproto]) == NK_NONE)
         return 0;
     switch (p->u.cfunc.lean_i != 0 ? p->u.cfunc.lean_i : js_lean_kind_interp(p)) {
@@ -996,7 +1001,7 @@ static void take_getter(JSContext *ctx, JSJitJob *job, JSObject *f, JJPicWay *w)
     if (fb != NULL)
         take_fn(ctx, job, fb, 0);
     else if ((w->kind == JP_GETTER || w->kind == JP_SETTER) && f->class_id == JS_CLASS_C_FUNCTION)
-        w->nat = native_of(ctx, f);
+        w->nat = native_of(ctx, f), w->field = f->u.cfunc.cproto == JS_CFUNC_field ? (uint32_t)(uintptr_t)f->u.cfunc.c_function.generic : 0;
 }
 
 /* `super.name` asked of the object `g->holder`: what that or one of its prototypes has. */

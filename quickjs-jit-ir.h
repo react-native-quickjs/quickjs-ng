@@ -151,6 +151,7 @@ typedef struct JJPicWay {
     uint8_t used;
     uint32_t atom;                  /* the property, where the way is not about the receiver alone */
     uint32_t nat;                   /* a getter that is a C function: how it is called, NK_* */
+    uint32_t field;                 /* of NK_FIELD: the class, and in the lower 16 bits the offset in what an object of it stands for */
 } JJPicWay;
 /* The builder marks what it takes from its input. Code for another process is built from such things only as that process can make sure of,
    and those nobody looked at need not be. */
@@ -201,7 +202,9 @@ enum {
    16 the class whose function is called, for NK_CLASS. 0: only the engine knows. */
 #define JJ_DST_NONE 0xffffu          /* JJSnap.dst: nobody wants the result, as that of a setter */
 enum { NK_NONE, NK_GENERIC, NK_GENERIC_MAGIC, NK_FUNC, NK_FUNC_MAGIC, NK_GETTER, NK_GETTER_MAGIC, NK_CLASS,
-       NK_SETTER, NK_SETTER_MAGIC, NK_NEW, NK_NEW_MAGIC };       /* the last two: called by `new`, with the function as new.target */
+       NK_SETTER, NK_SETTER_MAGIC, NK_NEW, NK_NEW_MAGIC,          /* the last two: called by `new`, with the function as new.target */
+       NK_FIELD };                   /* not called: it reads a field, JJPicWay.field. Bits 8 to 15: what the field holds, TA_*, or TA_NONE for a byte that
+                                        is a boolean */
 
 typedef struct JJCallee {
     const void *obj;                /* the bytecode of a JS function, the function object of a native one */
@@ -329,7 +332,7 @@ typedef struct JJLayout {
     int32_t off_shape, off_prop, off_class, off_flags, off_rc, off_parked, parked_bit, off_fast_byte;
     int32_t rc_noted;                           /* from this count on a value may gain one in place: a nursery cell with fewer has to be noted */
     uint8_t fast_mask;
-    int32_t off_arr_values, off_arr_count, off_arr_kind, off_arr_size;
+    int32_t off_arr_values, off_arr_count, off_arr_kind, off_arr_size, off_opaque;
     int32_t off_home;
     int32_t off_ctx_array_shape, off_ctx_std;    /* the second: the byte that says that Array.prototype has no elements */
     uint8_t std_mask, holey_mask;
@@ -618,6 +621,7 @@ enum {
     X(LOAD_SLOT, R_TAG, E_SLOT, 0, OF_PURE) \
     X(LOAD_ELEMS, R_PTR, E_COUNT, 0, OF_PURE) \
     X(LOAD_COUNT, R_I32, E_COUNT, 0, OF_PURE) \
+    X(LOAD_OPAQUE, R_PTR, E_ELEMS, 0, OF_PURE | OF_CHECK) /* the C structure behind an object of an embedder's class; none leaves the code */ \
     X(LOAD_CLASS, R_I32, 0, 0, OF_PURE) /* the object's class, which never changes */ \
     X(LOAD_ELEM, R_TAG, E_ELEMS, 0, OF_PURE | OF_CHECK) /* a hole leaves the code */ \
     X(LOAD_TA, R_I32, E_ELEMS, 0, OF_PURE) /* aux: TA_*; float kinds give R_F64 */ \

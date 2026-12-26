@@ -583,7 +583,7 @@ static int im_holds(JSJitImage *M, const uint32_t *f)
                watch_accessor(ctx, job->co, p, a, q, f[0] == IF_SETTER ? 2 : 1);
     case IF_NATIVE:
         p = im_obj(M, f[1]);
-        return p != NULL && im_native(ctx, p) == f[2];
+        return p != NULL && im_native(ctx, p) == f[2] && im_field(p) == f[3];
     case IF_INST: {
         int32_t s;
 

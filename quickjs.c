@@ -33042,6 +33042,37 @@ static void close_lexical_var(JSContext *ctx, JSFunctionBytecode *b,
 /* js_call_baseline has counted the call: the function runs the program it has */
 #define JS_CALL_FLAG_BASELINE    (1 << 5)
 
+/* The value of the field that the getter `p` (JS_CFUNC_field) stands for. Its function pointer holds the class and the offset, its magic the type.
+   Nothing of the program runs. */
+static JSValue js_field_get(JSObject *p, JSValueConst this_val)
+{
+    uintptr_t w = (uintptr_t)p->u.cfunc.c_function.generic;
+    const uint8_t *d = JS_GetOpaque2(p->u.cfunc.realm, this_val, (JSClassID)(w >> 16));
+    union { int8_t i8; uint8_t u8; int16_t i16; uint16_t u16; int32_t i32; uint32_t u32; float f32; double f64; } u;
+
+    if (unlikely(d == NULL))
+        return JS_EXCEPTION;
+    d += w & 0xffff;
+    switch (p->u.cfunc.magic) {
+    case JS_FIELD_BOOL: return js_bool(*d != 0);
+    case JS_FIELD_INT8: memcpy(&u, d, 1); return js_int32(u.i8);
+    case JS_FIELD_UINT8: return js_int32(*d);
+    case JS_FIELD_INT16: memcpy(&u, d, 2); return js_int32(u.i16);
+    case JS_FIELD_UINT16: memcpy(&u, d, 2); return js_int32(u.u16);
+    case JS_FIELD_INT32: memcpy(&u, d, 4); return js_int32(u.i32);
+    case JS_FIELD_UINT32: memcpy(&u, d, 4); return js_uint32(u.u32);
+    case JS_FIELD_FLOAT32: memcpy(&u, d, 4); return js_number(u.f32);
+    default: memcpy(&u, d, 8); return js_number(u.f64);
+    }
+}
+
+JSValue JS_NewFieldGetter(JSContext *ctx, const char *name, JSClassID class_id, size_t offset, JSFieldType type)
+{
+    if (class_id == 0 || class_id > 0xffff || offset > 0xffff || (unsigned)type > JS_FIELD_FLOAT64)
+        return JS_ThrowRangeError(ctx, "invalid field");
+    return JS_NewCFunction2(ctx, (JSCFunction *)((uintptr_t)class_id << 16 | offset), name, 0, JS_CFUNC_field, type);
+}
+
 static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
                                   JSValueConst this_obj,
                                   int argc, JSValueConst *argv, int flags)
@@ -33057,6 +33088,8 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
 
     p = JS_VALUE_GET_OBJ(func_obj);
     cproto = p->u.cfunc.cproto;
+    if (cproto == JS_CFUNC_field)
+        return js_field_get(p, this_obj);
     arg_count = p->u.cfunc.length;
 
     /* better to always check stack overflow */
@@ -40133,8 +40166,12 @@ static JSRegRun *regvm_getter_call(JSContext *ctx, JSRegRun *f, JSValue recv, JS
     JSRegRecordLayout lay;
     int slots;
 
-    if (g->class_id != JS_CLASS_BYTECODE_FUNCTION)
-        return NULL;
+    if (g->class_id != JS_CLASS_BYTECODE_FUNCTION) {
+        if (g->class_id != JS_CLASS_C_FUNCTION || g->u.cfunc.cproto != JS_CFUNC_field)
+            return NULL;
+        *pv = js_field_get(g, recv);
+        return JS_IsException(*pv) ? (JSRegRun *)-1 : (JSRegRun *)-2;
+    }
     cb = g->u.func.function_bytecode;
     /* asked first, of a baseline program too: a getter that is never called keeps that one */
     if (regvm_trivial_getter(ctx->rt, cb) && regvm_trivial_getter_read(ctx, JS_VALUE_GET_OBJ(recv), g, cb, pv))
@@ -104107,6 +104144,24 @@ static int JS_InstantiateFunctionListItem(JSContext *ctx, JSValueConst obj,
     JSValue val;
     int prop_flags = e->prop_flags;
 
+    if (e->def_type >= JS_DEF_FIELD) {
+        JSValue getter, setter = JS_UNDEFINED;
+        char buf[64];
+
+        snprintf(buf, sizeof(buf), "get %s", e->name);
+        getter = JS_NewFieldGetter(ctx, buf, *e->u.field.class_id, (uint16_t)e->magic, (JSFieldType)(e->def_type - JS_DEF_FIELD));
+        if (JS_IsException(getter))
+            return -1;
+        if (e->u.field.set.generic) {
+            snprintf(buf, sizeof(buf), "set %s", e->name);
+            setter = JS_NewCFunction2(ctx, e->u.field.set.generic, buf, 1, JS_CFUNC_setter, 0);
+            if (JS_IsException(setter)) {
+                JS_FreeValue(ctx, getter);
+                return -1;
+            }
+        }
+        return JS_DefinePropertyGetSet(ctx, obj, atom, getter, setter, prop_flags) < 0 ? -1 : 0;
+    }
     switch(e->def_type) {
     case JS_DEF_ALIAS: /* using autoinit for aliases is not safe */
         {

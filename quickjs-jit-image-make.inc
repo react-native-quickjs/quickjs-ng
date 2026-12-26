@@ -652,7 +652,7 @@ static int im_way(JSImSave *K, const JJPicWay *w)
         return w->kind == JP_ABSENT ||
                (im_fact3(K, w->kind == JP_GETTER ? IF_GETTER : w->kind == JP_SETTER ? IF_SETTER : IF_VALUE, im_ent(K, w->holder), atom, im_value(K, im_bits(w->val))) &&
                 im_fact_bc(K, im_bits(w->val), w->valbc) &&
-                (w->nat == 0 || im_fact(K, IF_NATIVE, im_ent(K, JS_VALUE_GET_OBJ(im_bits(w->val))), im_native(K->ctx, JS_VALUE_GET_OBJ(im_bits(w->val))), 0)));
+                (w->nat == 0 || im_fact(K, IF_NATIVE, im_ent(K, JS_VALUE_GET_OBJ(im_bits(w->val))), im_native(K->ctx, JS_VALUE_GET_OBJ(im_bits(w->val))), im_field(JS_VALUE_GET_OBJ(im_bits(w->val))))));
     }
     default:
         return 0;
@@ -677,7 +677,7 @@ static int im_super(JSImSave *K, const JJPicWay *w)
             return 0;
     return im_fact3(K, w->kind == JP_GETTER ? IF_GETTER : IF_VALUE, im_ent(K, q), atom, im_value(K, im_bits(w->val))) &&
            im_fact_bc(K, im_bits(w->val), w->valbc) &&
-           (w->nat == 0 || im_fact(K, IF_NATIVE, im_ent(K, JS_VALUE_GET_OBJ(im_bits(w->val))), im_native(K->ctx, JS_VALUE_GET_OBJ(im_bits(w->val))), 0));
+           (w->nat == 0 || im_fact(K, IF_NATIVE, im_ent(K, JS_VALUE_GET_OBJ(im_bits(w->val))), im_native(K->ctx, JS_VALUE_GET_OBJ(im_bits(w->val))), im_field(JS_VALUE_GET_OBJ(im_bits(w->val)))));
 }
 
 /* ---- the input without what cannot be promised ---- */
@@ -740,7 +740,7 @@ static int im_prune_callee(JSImSave *K, JJCallee *t)
             t->extra = NULL;
         if (t->extra == NULL || t->selfobj == NULL || im_ent(K, t->selfobj) == 0)
             t->selffn = -1;
-        return im_fact(K, IF_NATIVE, e, im_native(ctx, p), 0);
+        return im_fact(K, IF_NATIVE, e, im_native(ctx, p), im_field(p));
     }
     if (t->direct && (t->used & JU_DIRECT) && !im_fact(K, IF_DIRECT, e, t->nargs + 1u, 0))
         return 0;

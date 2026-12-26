@@ -151,6 +151,8 @@ static JSValue jit_call(JSContext *ctx, JSValue callee, JSValue this_obj, JSValu
     } else if (p->class_id == JS_CLASS_C_FUNCTION && p->u.cfunc.realm == ctx) {
         uint8_t k = p->u.cfunc.lean_i;
 
+        if (p->u.cfunc.cproto == JS_CFUNC_field)
+            return js_field_get(p, this_obj);
         if (p->u.cfunc.cproto >= JS_CFUNC_getter && p->u.cfunc.cproto <= JS_CFUNC_setter_magic && argc <= 1)
             return jit_call_accessor(ctx, p, this_obj, argv, argc);
         if (unlikely(k == 0))

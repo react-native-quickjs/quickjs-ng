@@ -86,6 +86,25 @@ is used to define a prototype for a given class in a given `JSContext`.
 
 Examples are available in `quickjs-libc.c`.
 
+A property that is just a field of the C structure behind the object
+needs no getter function. `JS_FIELD_DEF()` in the property list says
+where the field is and what it holds:
+
+```c
+static const JSCFunctionListEntry box_props[] = {
+    JS_FIELD_DEF("width", js_box_class_id, offsetof(Box, width), JS_FIELD_FLOAT64),
+    JS_FIELD_DEF("visible", js_box_class_id, offsetof(Box, visible), JS_FIELD_BOOL),
+};
+```
+
+`JS_FIELD_DEF2()` takes a setter function as well, and
+`JS_NewFieldGetter()` makes the getter alone. For scripts it is an
+accessor like any other. The interpreter reads the field without a
+function call, and code compiled by the JIT reads it with a few
+instructions. In return, the opaque pointer has to be valid or `NULL`
+for as long as the object exists (`NULL` gives a `TypeError`), and only
+the runtime's thread may change the field.
+
 ## C Modules
 
 Native ES6 modules are supported and can be dynamically or statically
