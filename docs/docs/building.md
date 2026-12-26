@@ -64,6 +64,42 @@ Take `-Os` where the download counts more than a tenth of the speed. Another 8% 
 `-DCMAKE_C_FLAGS="-fno-asynchronous-unwind-tables -fno-unwind-tables"`: the tables are only for debuggers, for crash reports that show the
 engine's own C functions, and for C++ exceptions that pass through the engine, which an embedder's functions must not throw anyway.
 
+## Builds guided by a profile
+
+Clang can be told which of the engine's code is hot. It then keeps that code together and inlines there, and compiles the rest smaller. Record a
+profile with programs like the ones the engine will run:
+
+```bash
+cmake -B build-rec -DQJS_PROFILE_RECORD=ON -DCMAKE_C_COMPILER=clang && cmake --build build-rec
+LLVM_PROFILE_FILE=$PWD/rec/%p.profraw ./build-rec/qjs program.js        # as many as you like
+llvm-profdata merge -text -o engine.proftext rec/*.profraw
+```
+
+and build with it, with the same options otherwise:
+
+```bash
+cmake -B build -DQJS_PROFILE=$PWD/engine.proftext && cmake --build build
+```
+
+What it gives on x86-64 Linux, with the JIT, WebAssembly and the register VM built in (size of the stripped `qjs`; cycles over nine programs of the
+JetStream kind, most of which are not in the profile):
+
+| Build | Size | gzip | Cycles |
+|---|---|---|---|
+| default (`-O2`) | 4.4 MB | | |
+| `-DQJS_SMALL=ON` | 3.05 MB | 1.48 MB | +5% |
+| `-DQJS_SMALL=ON -DQJS_PROFILE=...` | 3.25 MB | 1.59 MB | -0.5% |
+
+`QJS_SMALL` compiles for size, leaves out functions that nothing calls and, on Linux and Android, the tables for walking the C stack: a crash report
+then shows addresses without the callers inside the engine. Together with a profile it costs no speed with the JIT, and about 2% where
+only the interpreter runs, as on iOS, which makes the two the best choice for apps.
+
+- The text form can be read by other versions of Clang than the one that recorded it, for other processors and in other directories. The build
+  converts it with the `llvm-profdata` next to the compiler, and goes on without a profile, with a warning, when there is none.
+- Record each program three ways: as it is, with the JIT turned off, and compiled to bytecode first. Each uses other parts of the engine.
+- Functions that have changed since are compiled as if there were no profile. Record it again now and then, at best for each release.
+- A profile changes only how fast the engine is, never what it does.
+
 ## Debug builds
 
 ```bash

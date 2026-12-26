@@ -142,7 +142,7 @@ static void hoist(JGraph *g, uint32_t loop)
 {
     JLoop *L = &g->loops.v[loop];
     uint32_t moved[MAX_MOVED], nmoved = 0, *to = NULL, nto = g->n.n;
-    uint32_t guard[MAX_GUARDS], ng = 0, i, k, blame, sure[MAX_SURE], nsure = sure_blocks(g, loop, sure);
+    uint32_t guard[MAX_GUARDS], ng = 0, i, k, blame, sure[MAX_SURE], nsure = sure_blocks(g, loop, sure), chars[4][2], nchars = 0;
     int started = 0, must;
 
     blame = g->snaps.v[L->snap].fn << 16 | g->snaps.v[L->snap].pc;
@@ -162,6 +162,22 @@ static void hoist(JGraph *g, uint32_t loop)
             uint32_t *in = jj_inputs(g, n);
 
             next = n->next;
+            if (n->op == J_CHARCODE && in[2] == JN_NONE && !g->b.v[b].cold) {
+                /* the string is known to be flat before the loop: so is where its characters are */
+                uint32_t s = in[0], data = JN_NONE;
+
+                if (jj_at(g, s)->op == J_CHECK_FLAT && !(jj_at(g, s)->flags & NF_KNOWN) && invariant(g, s, loop)) {
+                    for (k = 0; k < nchars && chars[k][0] != s; k++)
+                        ;
+                    if (k < nchars)
+                        data = chars[k][1];
+                    else if (nchars < 4 && (data = new_node(g, L->preheader, J_STR_DATA, R_PTR, s, JN_NONE, 0, JN_NONE, 0, 0)) != JN_NONE)
+                        chars[nchars][0] = s, chars[nchars++][1] = data;
+                    jj_at(g, c)->in[2] = data;
+                }
+                p = c;
+                continue;
+            }
             load = oi->rd != 0 || n->op == J_STR_LEN;
             /* the same was moved already: it is known here, whichever branch this is behind */
             if (nmoved != 0 && nin > 0 && (oi->flags & OF_PURE) && !jj_is_const(n) && !(oi->flags & OF_POOL) && !(oi->rd & L->writes) &&
@@ -195,7 +211,8 @@ static void hoist(JGraph *g, uint32_t loop)
                 check = 2;
             /* an element may be read before the loop only where the first turn reads it, behind the test of its index */
             ok = (oi->flags & OF_PURE) && !jj_is_const(n) && !g->b.v[b].cold && !(oi->rd & L->writes) && !(check && L->nohoist && !must) &&
-                 check != 2 && ((n->op != J_LOAD_TA && n->op != J_LOAD_ELEM) || must) && n->op != J_CHARCODE;
+                 check != 2 && ((n->op != J_LOAD_TA && n->op != J_LOAD_ELEM) || must) && n->op != J_CHARCODE &&
+                 (n->op != J_STR_DATA || jj_at(g, in[0])->op == J_CHECK_FLAT);
             for (k = 0; ok && k < (uint32_t)nin; k++)
                 ok = invariant(g, in[k], loop);
             if (ok && load) {
@@ -1311,6 +1328,52 @@ static int joined(JGraph *g, uint32_t n)
     return 2;
 }
 
+/* The value it was given, looked at. */
+static int is_same(const JNode *x) { return x->op == J_CHECK_PRIM || x->op == J_CHECK_TEXT; }
+
+/*
+ * `v += x` where `v` is a variable of an outer function and a string: one helper makes the string and stores it. The variable takes the only
+ * count of the new string, so that it is not parked in between, and the old one is let go without a call of its own.
+ */
+static void add_to_vars(JGraph *g)
+{
+    uint32_t i, c, s, a, at, *in;
+    int k;
+
+    for (i = 0; i < g->order.n; i++)
+        for (c = g->b.v[g->order.v[i]].first; c != JN_NONE; c = jj_at(g, c)->next) {
+            const JNode *st, *ld;
+
+            if (joined(g, c) != 2)
+                continue;
+            for (s = jj_at(g, c)->next, k = 0; s != JN_NONE && k < 8; s = jj_at(g, s)->next, k++)
+                if (jj_ops[jj_at(g, s)->op].rd != 0 || jj_ops[jj_at(g, s)->op].wr != 0 || !(jj_ops[jj_at(g, s)->op].flags & OF_PURE) || jj_at(g, s)->snap != JN_NONE)
+                    break;
+            if (s == JN_NONE || jj_at(g, s)->op != J_STORE_VAR || jj_at(g, s)->in[1] != c)
+                continue;
+            st = jj_at(g, s);
+            for (a = jj_inputs(g, jj_at(g, c))[0]; is_same(jj_at(g, a)); a = jj_inputs(g, jj_at(g, a))[0])
+                ;
+            ld = jj_at(g, a);
+            if (ld->op != J_LOAD_VAR || ld->in[0] != st->in[0] || ld->aux != st->aux || jj_at(g, st->in[0])->rep != R_PTR ||
+                (st->aux != 0 && st->aux != (uint32_t)g->lay->off_varref_value))
+                continue;
+            at = g->pool.n;
+            for (k = 0; k < 2; k++) {
+                in = jj_inputs(g, jj_at(g, c));
+                if (!jj_push(g->a, &g->pool, in[k]))
+                    return;
+            }
+            if (!jj_push(g->a, &g->pool, jj_at(g, s)->in[0]))
+                return;
+            jj_at(g, c)->op = J_CALL_V;
+            jj_at(g, c)->in[0] = at;
+            jj_at(g, c)->in[1] = 3;
+            jj_at(g, c)->aux = jj_at(g, s)->aux == 0 ? JH_ADD_VAR : JH_ADD_CELL;
+            jj_at(g, s)->op = J_NOP;
+        }
+}
+
 /* a + b + c with strings: the string in the middle is not made when nothing else needs it. */
 static void join_strings(JGraph *g)
 {
@@ -1391,9 +1454,21 @@ static int grow_at(const Grow *w, uint32_t n)
     return -1;
 }
 
+/* The sum `n` appends part of a string that was cut out just before it and that nothing else uses: the part need not become a string. */
+static void short_cut(JGraph *g, uint32_t n)
+{
+    uint32_t cut = jj_inputs(g, jj_at(g, n))[1], c;
+    JNode *x = jj_at(g, cut);
+
+    if (x->op != J_CALL_W || x->aux != JH_SUBSTR || g->uses[cut] != 1 || x->block != jj_at(g, n)->block)
+        return;
+    for (c = x->next; c != n; c = jj_at(g, c)->next)
+        if (c == JN_NONE || !(jj_ops[jj_at(g, c)->op].flags & OF_PURE) || (jj_ops[jj_at(g, c)->op].flags & OF_CALL))
+            return;
+    x->aux = JH_SUBSTR_HERE;
+}
+
 static int is_append(JGraph *g, uint32_t n) { return joined(g, n) == 2 && jj_at(g, n)->aux == JH_BINARY; }
-/* The value it was given, looked at. */
-static int is_same(const JNode *x) { return x->op == J_CHECK_PRIM || x->op == J_CHECK_TEXT; }
 
 /* Whether value `k` is still what it was at a place: `at` in block `b` (the end of the block: JN_NONE). */
 static int grow_holds(const Grow *w, uint32_t k, uint32_t b, uint32_t at)
@@ -1553,8 +1628,10 @@ static int grow_one(JGraph *g, uint32_t loop, uint32_t phi, Grow *w, uint32_t *s
         jj_inputs(g, jj_at(g, phi))[pre] = id;
     }
     for (i = 0; i < w->n; i++)
-        if (jj_at(g, w->v[i])->op == J_CALL_P)
+        if (jj_at(g, w->v[i])->op == J_CALL_P) {
             jj_at(g, w->v[i])->aux = JH_STR_ADD;
+            short_cut(g, w->v[i]);
+        }
     return 1;
 }
 
@@ -3263,6 +3340,7 @@ void jj_passes(JGraph *g)
     if (g->feats & GF_JOIN) {
         if (g->loops.n != 0 && !g->cabi)
             grow_strings(g);
+        add_to_vars(g);
         join_strings(g);
         mark_all(g);
         if (g->a->oom)
@@ -3908,6 +3986,8 @@ again:
         typed_loads(g);
         number_stores(g);
         quiet_polls(g);
+        if (!g->failed && !g->a->oom)
+            jj_join_selects(g);
         if (g->loops.n != 0 && !in->novec)
             jj_vectorize(g);
         polls_by_counter(g);
@@ -3921,6 +4001,8 @@ again:
         return 0;
     }
     memset(&al, 0, sizeof(al));
+    if (!g->failed && !a->oom)
+        jj_join_selects(g);
     if (g->failed || a->oom || !jj_regalloc(g, &al)) {
         if (g->nvec != 0) {
             /* once more without vectors */

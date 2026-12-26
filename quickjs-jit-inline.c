@@ -363,7 +363,7 @@ static uint32_t view_access(JB *jb, int id, uint32_t thisv, const uint32_t *args
     JGraph *g = jb->g;
     int put = id >= JI_DVSET, kind = id - (put ? JI_DVSET : JI_DVGET) + TA_I8, fb = jb->inst->fn->fb[jb->pc];
     int size = kind == TA_F64 ? 8 : kind >= TA_I32 ? 4 : kind >= TA_I16 ? 2 : 1, swap = size > 1;
-    uint32_t o, k, n, e, v = JN_NONE, r;
+    uint32_t o, k, n, e, v = JN_NONE, r, little = JN_NONE;
 
     if (argc < 1 + put || jb->effect || (fb & (JF_NONNUM | JF_TYPE | JF_SHAPE | JF_BOUNDS)) || !(jj_at(g, thisv)->type & JT_OBJ) || !(jj_at(g, args[0])->type & JT_NUM) ||
         (put && (!(jj_at(g, args[1])->type & JT_NUM) || g->lay->ta_frozen)))
@@ -375,12 +375,18 @@ static uint32_t view_access(JB *jb, int id, uint32_t thisv, const uint32_t *args
             swap = x->aux == 0;
         else if (x->op == J_CONST && (g->consts.v[x->aux] == JJ_TRUE || g->consts.v[x->aux] == JJ_FALSE || g->consts.v[x->aux] == JJ_UNDEFINED))
             swap = g->consts.v[x->aux] != JJ_TRUE;
+        else if (!(put && kind >= TA_F32))
+            little = args[1 + put];             /* known when it runs: both orders are made and one is taken */
         else
             return JN_NONE;
     }
     o = jb_obj(jb, thisv);
     if (jb->dead)
         return o;
+    if (little != JN_NONE && jj_at(g, little = jb_truth(jb, little))->op == J_CONST_BOOL) {
+        swap = jj_at(g, little)->aux == 0;
+        little = JN_NONE;
+    }
     jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o, JN_NONE, g->lay->cls_dataview, JX_SHAPE);
     k = jb_int(jb, args[0]);
     if (put && !jb->dead)
@@ -396,10 +402,17 @@ static uint32_t view_access(JB *jb, int id, uint32_t thisv, const uint32_t *args
     }
     e = jb_node(jb, J_LOAD_ELEMS, R_PTR, 0, o, JN_NONE, JN_NONE, 0);
     if (!put) {
-        r = jb_node(jb, J_DV_LD, kind >= TA_F32 ? R_F64 : R_I32, kind >= TA_F32 ? JT_DBL : JT_INT, e, k, o, (uint32_t)(kind | swap << 8));
+        r = jb_node(jb, J_DV_LD, kind >= TA_F32 ? R_F64 : R_I32, kind >= TA_F32 ? JT_DBL : JT_INT, e, k, o, (uint32_t)(kind | (swap && little == JN_NONE) << 8));
+        if (little != JN_NONE)
+            r = kind >= TA_F32 ? jb_node(jb, J_LSEL, R_F64, JT_DBL, little, r, jb_node(jb, J_DV_LD, R_F64, JT_DBL, e, k, o, (uint32_t)(kind | 1 << 8)), 0) :
+                jb_node(jb, J_LSEL, R_I32, JT_INT, little, r, jb_node(jb, J_DV_SWAP, R_I32, JT_INT, r, JN_NONE, JN_NONE, (uint32_t)kind), 0);
         if (kind == TA_U32)
             r = jb_node(jb, J_U32_TO_F64, R_F64, JT_NUM, r, JN_NONE, JN_NONE, 0);
         return r;
+    }
+    if (little != JN_NONE) {
+        v = jb_node(jb, J_LSEL, R_I32, JT_INT, little, v, jb_node(jb, J_DV_SWAP, R_I32, JT_INT, v, JN_NONE, JN_NONE, (uint32_t)kind), 0);
+        swap = 0;
     }
     jb_node(jb, J_DV_ST, R_NONE, 0, e, k, v, (uint32_t)(kind | swap << 8));
     if (!g->failed) {
@@ -411,6 +424,42 @@ static uint32_t view_access(JB *jb, int id, uint32_t thisv, const uint32_t *args
 }
 
 /* A native function with a graph fragment. The callee was checked. JN_NONE: no fragment for these operands. */
+/* The character of the flat string `s` at `i`, which is in it, as charAt(), charCodeAt() or codePointAt() gives it. */
+static uint32_t char_at(JB *jb, int id, uint32_t s, uint32_t i, uint32_t fb)
+{
+    JGraph *g = jb->g;
+    uint32_t b, c[2], t, f, dom, vals[2];
+    PEdge e[2] = { { 0 } };
+
+    if (id == JI_CODEPOINTAT && (fb & JF_OVERFLOW)) {
+        c[0] = s;
+        c[1] = i;
+        return jb_call(jb, J_CALL_P, JH_CODE_POINT, R_TAG, JT_INT, 2, c);
+    }
+    b = jb_node(jb, J_CHARCODE, R_I32, JT_INT, s, i, JN_NONE, 0);
+    jj_at(g, b)->flags |= NF_NONNEG;
+    if (id == JI_CHARCODEAT)
+        return b;
+    if (id != JI_CODEPOINTAT)
+        return jb_call(jb, J_CALL_P, JH_FROM_CHAR, R_TAG, JT_STR, 1, &b);
+    /* half of a pair, or above them all: a helper looks at the next one */
+    dom = jb->cur;
+    f = jb_split(jb, jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, b, jb_i32(jb, 0xd800), JN_NONE, JCC_LT), &t);
+    if (g->failed)
+        return 0;
+    jb_enter(jb, t);
+    vals[0] = b;
+    jb_end_block(jb);
+    e[0].from = jb->cur;
+    jb_enter(jb, f);
+    c[0] = s;
+    c[1] = i;
+    vals[1] = jb_int(jb, jb_call(jb, J_CALL_P, JH_CODE_POINT, R_TAG, JT_INT, 2, c));
+    jb_end_block(jb);
+    e[1].from = jb->cur;
+    return jb_join(jb, dom, e, 2, vals);
+}
+
 static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint32_t thisv, const uint32_t *args, int argc)
 {
     JGraph *g = jb->g;
@@ -523,8 +572,9 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
         return argc != 1 ? JN_NONE : window_call(jb, id == JI_REMATCH ? JH_RE_MATCH : JH_RE_RUN, callee, thisv, args, 1);
     if (fb & (JF_NONNUM | JF_TYPE))
         return JN_NONE;
-    if (id == JI_CHARCODEAT || id == JI_CODEPOINTAT || id == JI_CHARAT) {
-        uint32_t s, i, c[2];
+    if (id == JI_CHARCODEAT || id == JI_CODEPOINTAT || id == JI_CHARAT || id == JI_STRAT) {
+        uint32_t s, i, n, vals[2], t, f, dom;
+        PEdge e[2] = { { 0 } };
 
         if (argc < 1 || !(jj_at(g, thisv)->type & JT_STR) || !(jj_at(g, args[0])->type & JT_NUM))
             return JN_NONE;
@@ -532,41 +582,28 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
         i = jb_int(jb, args[0]);
         if (jb->dead)
             return s;
-        /* out of range is NaN: left to the call the interpreter makes */
-        jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, i, jb_node(jb, J_STR_LEN, R_I32, JT_INT, s, JN_NONE, JN_NONE, 0), 0, JX_TYPE);
-        if (id == JI_CHARAT) {
-            c[0] = jb_node(jb, J_CHARCODE, R_I32, JT_INT, s, i, JN_NONE, 0);
-            jj_at(g, c[0])->flags |= NF_NONNEG;
-            return jb_call(jb, J_CALL_P, JH_FROM_CHAR, R_TAG, JT_STR, 1, c);
+        n = jb_node(jb, J_STR_LEN, R_I32, JT_INT, s, JN_NONE, JN_NONE, 0);
+        if (id == JI_STRAT && !(jj_at(g, i)->flags & NF_NONNEG) && !(jj_at(g, i)->op == J_CONST_I32 && (int32_t)jj_at(g, i)->aux >= 0))
+            i = jb_node(jb, J_LSEL, R_I32, JT_INT, jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, i, jb_i32(jb, 0), JN_NONE, JCC_LT),
+                        jb_node(jb, J_IADDW, R_I32, JT_INT, i, n, JN_NONE, 0), i, 0);
+        if (!(fb & JF_BOUNDS)) {
+            jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, i, n, 0, JX_BOUNDS);
+            return char_at(jb, id, s, i, fb);
         }
-        if (id == JI_CODEPOINTAT && (fb & JF_OVERFLOW)) {
-            c[0] = s;
-            c[1] = i;
-            return jb_call(jb, J_CALL_P, JH_CODE_POINT, R_TAG, JT_INT, 2, c);
-        }
-        b = jb_node(jb, J_CHARCODE, R_I32, JT_INT, s, i, JN_NONE, 0);
-        jj_at(g, b)->flags |= NF_NONNEG;
-        if (id == JI_CODEPOINTAT) {
-            /* half of a pair, or above them all: a helper looks at the next one */
-            uint32_t t, f, dom = jb->cur, vals[2];
-            PEdge e[2] = { { 0 } };
-
-            f = jb_split(jb, jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, b, jb_i32(jb, 0xd800), JN_NONE, JCC_LT), &t);
-            if (g->failed)
-                return 0;
-            jb_enter(jb, t);
-            vals[0] = b;
-            jb_end_block(jb);
-            e[0].from = jb->cur;
-            jb_enter(jb, f);
-            c[0] = s;
-            c[1] = i;
-            vals[1] = jb_int(jb, jb_call(jb, J_CALL_P, JH_CODE_POINT, R_TAG, JT_INT, 2, c));
-            jb_end_block(jb);
-            e[1].from = jb->cur;
-            return jb_join(jb, dom, e, 2, vals);
-        }
-        return b;
+        /* it has been outside the string */
+        dom = jb->cur;
+        f = jb_split(jb, jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, i, n, JN_NONE, JCC_B), &t);
+        if (g->failed)
+            return 0;
+        jb_enter(jb, t);
+        vals[0] = jb_tag(jb, char_at(jb, id, s, i, fb));
+        jb_end_block(jb);
+        e[0].from = jb->cur;
+        jb_enter(jb, f);
+        vals[1] = id == JI_CHARAT ? jb_call(jb, J_CALL_P, JH_EMPTY_STR, R_TAG, JT_STR, 1, &s) : jb_tag(jb, id == JI_CHARCODEAT ? jb_f64(jb, NAN) : jb_undef(jb));
+        jb_end_block(jb);
+        e[1].from = jb->cur;
+        return jb_join(jb, dom, e, 2, vals);
     }
     if (id == JI_ISARRAY) {
         if (argc < 1)
@@ -618,6 +655,32 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
             return jb_join(jb, dom, e, 2, vals);
         }
         return jb_call(jb, J_CALL_P, JH_NUM_IS, R_TAG, JT_BOOL, 2, c);
+    }
+    if (id == JI_AT) {
+        const JNode *x;
+        uint32_t o, i, n;
+
+        if (argc < 1 || jb->effect || (fb & (JF_BOUNDS | JF_SHAPE | JF_TYPE | JF_NONNUM)) || !(jj_at(g, thisv)->type & JT_OBJ) || !(jj_at(g, args[0])->type & JT_NUM) ||
+            jb_virt(jb, thisv) != NULL)
+            return JN_NONE;
+        o = jb_obj(jb, thisv);
+        if (jb->dead)
+            return o;
+        jb_check(jb, J_CHECK_ARR, R_NONE, 0, o, JN_NONE, 0, JX_SHAPE);
+        i = jb_int(jb, args[0]);
+        if (jb->dead)
+            return o;
+        x = jj_at(g, i);
+        if (x->op == J_CONST_I32 && (int32_t)x->aux < 0) {
+            /* from the end, which is that of the elements */
+            jb_check(jb, J_CHECK_END, R_NONE, 0, o, JN_NONE, 0, JX_BOUNDS);
+            n = jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0);
+            i = jb_node(jb, J_IADDW, R_I32, JT_INT, n, i, JN_NONE, 0);
+        } else {
+            n = jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0);
+        }
+        jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, i, n, 0, JX_BOUNDS);
+        return jb_check3(jb, J_LOAD_ELEM, R_TAG, JT_ANY, jb_node(jb, J_LOAD_ELEMS, R_PTR, 0, o, JN_NONE, JN_NONE, 0), i, o, 0, JX_BOUNDS);
     }
     if (id == JI_PUSH || id == JI_POP) {
         uint32_t c[2];
@@ -748,7 +811,7 @@ static uint32_t native_call(JB *jb, uint32_t nat, uint32_t callee, uint32_t this
 
     if (n < argc)
         n = argc;
-    if (kind == NK_NONE || kind == NK_FIELD || n > JJ_MAX_CALL_ARGS)
+    if (kind == NK_NONE || kind == NK_FIELD || kind == NK_VIEWLEN || n > JJ_MAX_CALL_ARGS)
         return JN_NONE;
     a[0] = callee;
     a[1] = kind == NK_FUNC || kind == NK_FUNC_MAGIC ? jb_undef(jb) : kind == NK_NEW || kind == NK_NEW_MAGIC ? callee : thisv;     /* one that may be called with `new` is not given `this` */
@@ -893,6 +956,13 @@ uint32_t jb_getter(JB *jb, const JJPicWay *w, uint32_t o)
         return f;
     if ((r = field_load(jb, w, o)) != JN_NONE)
         return r;
+    if (w->nat == NK_VIEWLEN && !jb->effect && !(jb->inst->fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE | JF_BOUNDS))) {
+        /* 0 can be the length of a view that has lost its buffer, for which the getter throws */
+        jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o, JN_NONE, jb->g->lay->cls_dataview, JX_SHAPE);
+        r = jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0);
+        jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, jb_i32(jb, 0), r, 0, JX_BOUNDS);
+        return jb->dead ? o : r;
+    }
 
     /* an instruction that does more than this read cannot be gone on with behind the getter's own exits */
     if (bc != NULL && callee_of(jb, bc, &t) && jb->nextra == 0 &&
@@ -933,7 +1003,7 @@ static uint32_t self_hosted(JB *jb, const JJCallee *t, uint32_t thisv, uint32_t 
     JJCallee self;
     int k;
 
-    if (t->selffn < 0 || t->extra == NULL || (t->selfargs == 1 ? argc != 1 : argc != 2 && (argc != 1 || (jb->inst->fn->fb[jb->pc] & JF_BOUNDS))) || jb->effect || (jb->inst->fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE)) ||
+    if (t->selffn < 0 || t->extra == NULL || (t->selfargs == 1 ? argc != 1 && !(argc == 2 && t->selfplain) : argc != 2 && (argc != 1 || (jb->inst->fn->fb[jb->pc] & JF_BOUNDS))) || jb->effect || (jb->inst->fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE)) ||
         !(jj_at(g, thisv)->type & JT_OBJ) || !(jj_at(g, args[0])->type & JT_OBJ) ||
         (jb_virt(jb, args[0]) != NULL && jb_vfunc_of(jb, args[0]) == NULL))
         return JN_NONE;
@@ -958,6 +1028,8 @@ static uint32_t self_hosted(JB *jb, const JJCallee *t, uint32_t thisv, uint32_t 
         jb_know_fn(jb, cb, t->extra);
     }
     a[0] = cb;
+    if (t->selfargs == 1)
+        argc = 1;
     for (k = 1; k < argc; k++)
         a[k] = args[k];
     if (t->selfargs > 1) {

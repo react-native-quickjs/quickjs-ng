@@ -40,10 +40,20 @@
 #include <mimalloc.h>
 #endif
 
+#if QJS_REGVM
+/* gen/repl.c and gen/standalone.c have the bytecode of the stack VM */
+#include "gen/repl.regvm.h"
+#include "gen/standalone.regvm.h"
+#define qjsc_repl qjsc_repl_regvm
+#define qjsc_repl_size qjsc_repl_regvm_size
+#define qjsc_standalone qjsc_standalone_regvm
+#define qjsc_standalone_size qjsc_standalone_regvm_size
+#else
 extern const uint8_t qjsc_repl[];
 extern const uint32_t qjsc_repl_size;
 extern const uint8_t qjsc_standalone[];
 extern const uint32_t qjsc_standalone_size;
+#endif
 
 #if defined(EMSCRIPTEN) || defined(__wasi__)
 // Standalone executables (the --compile option and detecting/running an
@@ -123,6 +133,10 @@ static int eval_buf(JSContext *ctx, const void *buf, int buf_len,
            import.meta */
         val = JS_Eval(ctx, buf, buf_len, filename,
                       eval_flags | JS_EVAL_FLAG_COMPILE_ONLY);
+        if (JS_IsUndefined(val)) { /* JS_EVAL_FLAG_TRY_MODULE */
+            eval_flags = JS_EVAL_TYPE_GLOBAL;
+            goto script;
+        }
         if (!JS_IsException(val)) {
             // ex. "<cmdline>" pr "/dev/stdin"
             use_realpath =
@@ -136,6 +150,7 @@ static int eval_buf(JSContext *ctx, const void *buf, int buf_len,
         }
         val = js_std_await(ctx, val);
     } else {
+    script:
         val = JS_Eval(ctx, buf, buf_len, filename, eval_flags);
     }
     if (JS_IsException(val)) {
@@ -175,11 +190,9 @@ static int eval_file(JSContext *ctx, const char *filename, int module)
         exit(1);
     }
 
-    if (module < 0) {
-        module = (js__has_suffix(filename, ".mjs") ||
-                  JS_DetectModule((const char *)buf, buf_len));
-    }
-    if (module)
+    if (module < 0 && !js__has_suffix(filename, ".mjs"))
+        eval_flags = JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_TRY_MODULE;
+    else if (module)
         eval_flags = JS_EVAL_TYPE_MODULE;
     else
         eval_flags = JS_EVAL_TYPE_GLOBAL;

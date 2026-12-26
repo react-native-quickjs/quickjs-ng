@@ -61,6 +61,7 @@ enum {
     IF_MAKES, IF_DIRECT,            /* see jit_makes, jit_direct */
     IF_TRANS,                       /* storing property b in an object of shape a adds it and gives shape c */
     IF_ARRSH, IF_RESH, IF_ITSH,     /* a is the shape of new arrays, of new regexps, of { value, done } */
+    IF_TALEN,                       /* a is the shape of typed arrays of the class b, whose length is the engine's; it is reported when that ends */
     IF_GWRITE,                      /* the global a may be written in place */
     IF_COUNT
 };
@@ -503,7 +504,7 @@ static void im_plain_layout(JJLayout *o, const JJLayout *l)
     o->regexp_keeps = NULL;
     o->iter_plain = 0;              /* code that relies on it says so */
     o->fn_apply = NULL;
-    o->ctx = o->step_out = o->p_stack_limit = o->p_zct_len = o->p_zct_nobj = o->p_zct_limit = o->p_global_obj = NULL;
+    o->ctx = o->step_out = o->p_stack_limit = o->p_zct_len = o->p_zct_nobj = o->p_zct_limit = o->p_global_obj = o->no_text = NULL;
     o->y_cls = o->y_cls != NULL ? (const void *)1 : NULL;
     o->y_site = o->y_epoch = NULL;
 }
@@ -518,6 +519,7 @@ static void im_layout(JSContext *ctx, JSJitJob *job)
     job->lay.ctx = ctx;
     take_nursery(ctx, &job->lay);
     job->lay.p_global_obj = &ctx->global_obj;
+    job->lay.no_text = ctx->rt->atom_array[JS_ATOM_empty_string];
     qs = find_own_property(&q, JS_VALUE_GET_OBJ(ctx->function_proto), JS_ATOM_apply);
     job->lay.fn_apply = qs != NULL && !(qs->flags & JS_PROP_TMASK) && js_args_apply_is_builtin(q->u.value) != NULL ? JS_VALUE_GET_OBJ(q->u.value) : NULL;
 }

@@ -150,6 +150,7 @@ typedef struct JSJitFn {
     JSFunctionBytecode *b;
     uint8_t state, sup;             /* sup: what jj_supported said, 3 before it was asked */
     uint8_t bare;                   /* sup is 2, but code from the function's start needs no frame */
+    uint8_t wants_nt;               /* it asks for new.target */
     uint8_t ctor;                   /* a class constructor */
     uint8_t in_loop;                /* the last tick came from a back edge */
     uint8_t njobs;
@@ -171,6 +172,7 @@ typedef struct JSJitFn {
     uint8_t own_loop;               /* a loop of it was entered on its own */
     uint8_t mixed;                  /* it met several shapes or functions at one place */
     uint8_t waits;                  /* it is in JSJit.want */
+    uint16_t ta_len;                /* the typed array classes, from the first one, whose length it reads */
     uint8_t stars;                  /* a generator: 1, it has no `yield*`; 2, it has */
     struct list_head wlink;
     uint8_t no_entry;               /* the optimizer gave up on the whole function */
@@ -236,6 +238,7 @@ typedef const void *JSJitHelper;
 #define JIT_FLIPS_MAX 3
 typedef struct JSJit {
     JSRuntime *rt;
+    JSString *cut;                  /* stands for a part of a string that is only appended to another (jh_substr_here), or NULL */
     uint32_t ncollect;              /* counts the runs of the engine's collector */
     uint32_t gv_gen;                /* counts the times every place of a global was given up */
     /* Globals, by their atoms: the value when a snapshot named it last, and the number of that snapshot; and whether it is known to be written. The
@@ -263,7 +266,7 @@ typedef struct JSJit {
     JSStackFrame none_sf;
     uint32_t polls, rnd;
     JSJitForm forms[1024];          /* of the functions polls saw */
-    uint8_t selfs_tried;
+    uint8_t selfs_tried, selfs_made;
     /* the profiler's last conditional branch: which way it goes is seen at the next instruction */
     JSRegRun *br_f;
     JSJitFn *br_fn;
@@ -274,9 +277,13 @@ typedef struct JSJit {
     uint8_t lits_busy;
     JSVarRef **cells;               /* homes of captured variables that compiled code made and may still name: a count is held for each */
     uint32_t ncells, ccells, nseen;
-    JSValue forin_spare;            /* the iterator of a for-in that has ended, for the next one; or undefined */
+    JSValue mapit_spare[2];         /* the iterator of a for-of over a Map and over a Set that has ended, or undefined: it holds nothing */
     uint16_t objsite[512];          /* nursery records of the places that make an empty object, by a hash of the place */
     JSValue step_out[JJ_STEP_REGS]; /* results of a helper that has more than one; read at once */
+    JSValue forin_spare[JIT_FORIN_SPARES]; /* iterators of for-in loops that have ended, for the next ones, or undefined: loops inside each other
+                                       take one each. Behind step_out, by whose address compiled code finds the first. One keeps its last object until
+                                       it is used again or the next reconcile */
+    void *map_next;                 /* js_map_iterator_next, right behind them for the same reason */
     struct JSJitTpls *tpls;
     /* the compiler's thread */
     struct JSJitJob *jobs, *todo, *done, *free;
@@ -888,6 +895,7 @@ static JSValue jit_make_closure(JSContext *ctx, JSValue maker, JSFunctionBytecod
     memset(&sf, 0, sizeof(sf));
     sf.cur_func = maker;
     sf.var_refs = refs;
+    sf.arg_buf = sf.var_buf = (JSValue *)cells;     /* never read: every variable has its cell */
     for (pass = 0; pass < 2; pass++)
         for (i = 0; i < c->closure_var_count; i++) {
             const JSClosureVar *v = &c->closure_var[i];
@@ -965,6 +973,8 @@ static inline JSFunctionBytecode *jit_bc_of(JSValue v)
     return JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_BYTECODE_FUNCTION ?
            JS_VALUE_GET_OBJ(v)->u.func.function_bytecode : NULL;
 }
+
+_Static_assert(offsetof(JSJit, map_next) == offsetof(JSJit, step_out) + 8 * (JJ_STEP_REGS + JIT_FORIN_SPARES), "map_step looks for it there");
 
 /* Is `t` an iterator over the pairs of a Map or Set, and `f` the engine's `next` of it? */
 static int jit_map_pairs(const JSObject *t, const JSObject *f)
@@ -1682,7 +1692,7 @@ static JSValue js_jit_reflect_construct(JSContext *ctx, JSValueConst func, JSVal
         return JS_UNINITIALIZED;
     b = co->u.func.function_bytecode;
     p = JS_VALUE_GET_OBJ(args);
-    if (b->is_derived_class_constructor || b->aot_fn != NULL || !b->regvm_light || b->realm != ctx || b->jit_opt == NULL || js_jit_deep(ctx->rt) ||
+    if (b->is_derived_class_constructor || b->aot_fn != NULL || !js_jit_new_enters(b) || b->realm != ctx || b->jit_opt == NULL || js_jit_deep(ctx->rt) ||
         !(p->class_id == JS_CLASS_ARRAY || p->class_id == JS_CLASS_ARGUMENTS) || !p->fast_array || p->holey || !JS_ARR_GENERIC(p) ||
         (n = p->u.array.count) > countof(v) || p->shape->prop_count == 0 || get_shape_prop(p->shape)[0].atom != JS_ATOM_length ||
         (get_shape_prop(p->shape)[0].flags & JS_PROP_TMASK) != 0 || JS_VALUE_GET_TAG(p->prop[0].u.value) != JS_TAG_INT ||
@@ -1984,7 +1994,7 @@ static int jit_framable(const JSFunctionBytecode *b)
 {
     if (b->regvm_code == NULL || !b->regvm_compiled || b->is_lazy || b->aot_fn != NULL || (!b->regvm_all_threaded && !jit_gen_plain(b)) ||
         (b->func_kind != JS_FUNC_NORMAL && !jit_gen_plain(b)) || b->realm == NULL || b->regvm_ctl_count > 255 ||
-        b->var_count > 0xfff || b->arg_count > JJ_MAX_CALL_ARGS || b->regvm_len >= 0x3fff)
+        b->var_count > 0xfff || b->arg_count > JJ_MAX_CALL_ARGS || b->regvm_len > JJ_OPT_MAX_LEN)
         return 0;
     return 1;
 }
@@ -2500,13 +2510,39 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_to_opt(REGVM_ARGS)
 
 /* ---- ticks ---- */
 
+static int jit_wants_new_target(const JSRegRopInfo *ri, const uint8_t *p, const uint8_t *end)
+{
+    int sz;
+
+    for (; p < end; p += 1 + sz) {
+        if (*p >= ROP_COUNT || regvm_rop_fmt[*p] == NULL || (sz = regvm_rop_wsize(ri, *p)) < 0)
+            return 1;
+        if (*p == ROP_special_object && p[3] == OP_SPECIAL_OBJECT_NEW_TARGET)
+            return 1;
+    }
+    return 0;
+}
+
+/* May `new` enter the code the function has of its own? Its entry does not say what new.target is. */
+static bool js_jit_new_enters(const JSFunctionBytecode *b)
+{
+    return b->regvm_light || (b->jit != NULL && b->jit->bare && !b->jit->wants_nt);
+}
+
 /* Which kind of code can the function have? */
 static void jit_ask(JSRuntime *rt, JSJitFn *jf)
 {
     const JSFunctionBytecode *b = jf->b;
 
+    int i, argset = 0;
+
+    /* a closure's store to a parameter changes the `arguments` of a sloppy function */
+    for (i = 0; i < b->arg_count && !b->is_strict_mode; i++)
+        argset |= b->vardefs[i].is_captured;
     jf->sup = (uint8_t)jj_supported(&rt->jit->lay, b->regvm_code, (uint32_t)b->regvm_len);
-    jf->bare = jf->sup == 2 && jit_framable(b) && jj_bare(&rt->jit->lay, b->regvm_code, (uint32_t)b->regvm_len, b->arg_count);
+    jf->wants_nt = (uint8_t)jit_wants_new_target(rt->regvm_rop_info, b->regvm_code, b->regvm_code + b->regvm_len);
+    jf->bare = jf->sup == 2 && jit_framable(b) && 
+               jj_bare(&rt->jit->lay, b->regvm_code, (uint32_t)b->regvm_len, b->arg_count, argset, jf->ctor);
 }
 
 /* Only `new` may enter a class constructor. The check for that comes behind the loads of the arguments and of `this`. */

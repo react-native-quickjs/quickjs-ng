@@ -3469,8 +3469,11 @@ static uint8_t *REGVM_CC regvm_s_ROP_iterator_next(uint8_t *ip, JSValue *fr, JSR
                     /* the operand's body has run (see regvm_delegate_call) */
                     ctx->delegate_result = NULL;
                     ret_val = js_dup(regs[ob]);
+                    js_generator_inner(rf->sf, b, JS_UNDEFINED, JS_UNDEFINED);
                 } else {
                     ret_val = JS_Call(ctx, regs[nx], regs[ob], 1, args);
+                    if (!JS_IsException(ret_val))
+                        js_generator_inner(rf->sf, b, regs[ob], regs[nx]);
                 }
                 if (JS_IsException(ret_val))
                     goto exception;

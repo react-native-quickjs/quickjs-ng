@@ -196,7 +196,7 @@ static int tpl_put(JSJit *J, struct JSJitBase *base, const JitTpl *t, const uint
         const JitTplRel *r = &jit_tpl_rels[t->rel + i];
         uint64_t to;
 
-        switch (r->kind) {
+        switch (TPL_KIND(r)) {
         case TK_NEXT:
             if (base->map[next] == JIT_BASE_NONE)
                 return 0;
@@ -215,7 +215,7 @@ static int tpl_put(JSJit *J, struct JSJitBase *base, const JitTpl *t, const uint
         case TK_S32: to = get_u32(ip + r->add); break;
         default: return 0;
         }
-        if (!tpl_fill(J, p + r->at, r->how, to))
+        if (!tpl_fill(J, p + r->at, TPL_HOW(r), to))
             return 0;
     }
     return 1;

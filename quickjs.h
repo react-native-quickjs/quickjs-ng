@@ -686,6 +686,10 @@ static inline bool JS_VALUE_IS_NAN(JSValue v)
    time than to compile the source now and what waited of it at the write. Without it the functions wait for their first call or for the
    write, for a result that is run in this process. */
 #define JS_EVAL_FLAG_FOR_WRITE (1 << 10)
+/* With JS_EVAL_TYPE_MODULE: a source that does not parse as a module is no error, JS_Eval returns undefined and leaves no exception. The
+   source can then be compiled as a script. A module that parses but cannot be linked, as one that it imports is missing or has an error, still
+   throws. For a file that can be either, in place of JS_DetectModule, which compiles the source only to find out. */
+#define JS_EVAL_FLAG_TRY_MODULE (1 << 11)
 
 typedef JSValue JSCFunction(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 typedef JSValue JSCFunctionMagic(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
@@ -757,6 +761,9 @@ JS_EXTERN void JS_SetMaxStackSize(JSRuntime *rt, size_t stack_size);
    compiled later; optimized code is thrown away when the optimizer is switched off. */
 enum { JS_JIT_OFF = 0, JS_JIT_BASELINE = 1, JS_JIT_FULL = 2, JS_JIT_AHEAD = 3 /* only code compiled ahead of time, see JSJITUnit */ };
 JS_EXTERN void JS_SetJITMode(JSRuntime *rt, int mode);
+#if defined(QJS_JIT_DEBUG) && QJS_JIT_DEBUG
+JS_EXTERN int JS_JITTestFunction(JSContext *ctx, JSValueConst func, int what); /* see quickjs-jit-api.inc */
+#endif
 /* Code that was compiled ahead of time and is part of the program: jit/unit.mjs makes an assembler file of this from what a run with
    QJS_JIT_KEEP and QJS_JIT_UNIT set left behind. A program linked with one uses it in every runtime, without the compiler: JS_SetJITMode asks for
    that as well. */

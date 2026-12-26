@@ -99,15 +99,6 @@ static void js_jit_gone(JSRuntime *rt, JSFunctionBytecode *b)
 
 /* ---- entities ---- */
 
-/* A function that was not called yet gets its instructions now. */
-static int im_whole_fn(JSContext *ctx, JSFunctionBytecode *b)
-{
-    if (!b->is_lazy || (regvm_materialize_callee(b) && !b->is_lazy))
-        return 1;
-    JS_FreeValue(ctx, JS_GetException(ctx));
-    return 0;
-}
-
 /* The function in which function `no` is written is there without its instructions, so `no` is not. Code that the first is built into passes the check
    for it from its first call on and makes `no` then, so nothing may stand in for `no`. */
 static void im_whole_maker(JSJitImage *M, uint32_t no)
@@ -117,7 +108,7 @@ static void im_whole_maker(JSJitImage *M, uint32_t no)
     for (i = 0; i < M->h->nnode; i++)
         if (no - M->node[i].first < M->node[i].n) {
             if (M->fn[i] != NULL && M->fn[i]->is_lazy)
-                im_whole_fn(M->ctx, M->fn[i]);
+                jit_whole_fn(M->ctx, M->fn[i]);
             return;
         }
 }
@@ -540,7 +531,7 @@ static int im_holds(JSJitImage *M, const uint32_t *f)
         no = M->ent[f[1]].a;
         if (M->node[no].sig == 0 || M->node[no].sig > M->h->nsig)
             return 0;
-        if (!im_whole_fn(ctx, b))
+        if (!jit_whole_fn(ctx, b))
             return 0;
         js_fnbc_gc_force_trace(rt, b);
         if (M->ok[no] == 0 && b->regvm_code != NULL) {
@@ -596,9 +587,9 @@ static int im_holds(JSJitImage *M, const uint32_t *f)
         return s >= 0 && job->in.shapes[s].sh == sh;
     }
     case IF_MAKES:
-        return (b = im_get_bc(M, f[1])) != NULL && im_whole_fn(ctx, b) && (uint32_t)jit_makes(rt->jit, b, ctx) == f[2];
+        return (b = im_get_bc(M, f[1])) != NULL && jit_whole_fn(ctx, b) && (uint32_t)jit_makes(rt->jit, b, ctx) == f[2];
     case IF_DIRECT:
-        return (b = im_get_bc(M, f[1])) != NULL && im_whole_fn(ctx, b) && jit_direct(rt->jit, b, ctx) && b->arg_count + 1u == f[2];
+        return (b = im_get_bc(M, f[1])) != NULL && jit_whole_fn(ctx, b) && jit_direct(rt->jit, b, ctx) && b->arg_count + 1u == f[2];
     case IF_TRANS:
         sh = im_get_shape(M, f[1]);
         a = im_atom(M, f[2]);
@@ -606,6 +597,11 @@ static int im_holds(JSJitImage *M, const uint32_t *f)
                find_hashed_shape_prop(rt, sh, a, JS_PROP_C_W_E) == im_get_shape(M, f[3]);
     case IF_ARRSH: return im_get_shape(M, f[1]) == ctx->array_shape;
     case IF_RESH: return im_get_shape(M, f[1]) == ctx->regexp_shape;
+    case IF_TALEN: {
+        int32_t s = (sh = im_get_shape(M, f[1])) != NULL ? take_ta_length(ctx, job, f[2]) : -1;
+
+        return s >= 0 && job->in.shapes[s].sh == sh;
+    }
     case IF_ITSH: return ctx->iter_result_shape != NULL && im_get_shape(M, f[1]) == ctx->iter_result_shape;
     case IF_GWRITE:
         a = im_atom(M, f[1]);

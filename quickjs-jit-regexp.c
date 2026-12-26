@@ -1715,7 +1715,7 @@ static uint32_t rx_word_end(RX *x, RxWords *ws, const int *end, int n)
     }
     for (i = 0; i < n; i++)
         v.len[i] = ws->w.v[o[i]].len;
-    for (w = ws->ends.v; w < ws->ends.v + ws->ends.n; w++)
+    for (w = ws->ends.v, i = 0; i < (int)ws->ends.n; w++, i++)
         if (w->n == (uint32_t)n && memcmp(w->len, v.len, (uint32_t)n * sizeof(*v.len)) == 0)
             return w->label;
     v.n = (uint32_t)n;

@@ -100,7 +100,7 @@ static int late_inputs(JGraph *g, const JNode *n, int k)
     if (n->op == J_LSEL && k == 2)
         return 0;
     switch (n->op) {
-    case J_LOAD_TA: case J_STORE_TA: case J_DV_LD: case J_DV_ST: case J_CLZ: case J_CHARCODE: case J_F64_WRAP: case J_FCMP: case J_NULLISH: case J_ICLAMP8: case J_CELL_PTR: case J_BC_IS:
+    case J_LOAD_TA: case J_STORE_TA: case J_DV_LD: case J_DV_ST: case J_DV_SWAP: case J_CLZ: case J_CHARCODE: case J_F64_WRAP: case J_FCMP: case J_NULLISH: case J_ICLAMP8: case J_CELL_PTR: case J_BC_IS:
     case J_U32_TO_F64: case J_LSEL: case J_LBIN:
         return 1;
     default:
@@ -274,7 +274,7 @@ static int allocate(JGraph *g, JAlloc *al)
             }
             if (!(f & OF_POOL) && nin > 0 && ra.hint[c] == JN_NONE && !late)
                 ra.hint[c] = in[0];
-            if (n->op == J_LSEL && (n->flags & NF_FUSED)) {
+            if (n->op == J_LSEL && n->aux == JJ_SEL_FUSED) {
                 /* the comparison is made here; a value may have been loaded in between */
                 use(&ra, jj_at(g, n->in[0])->in[0], p, b);
                 use(&ra, jj_at(g, n->in[0])->in[1], p, b);

@@ -7,6 +7,7 @@ import fs from "node:fs";
 let seed = +process.argv[2] * 2654435761 >>> 0 || 1;
 const rnd = () => { seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0; return seed; };
 const ri = n => rnd() % n, pick = a => a[ri(a.length)], chance = p => ri(1000) < p * 1000;
+const RICH = process.argv[2] % 2 === 1;    // half of the programs also use the built-in objects and the newer syntax
 let uid = 0;
 const id = p => p + uid++;
 
@@ -18,7 +19,46 @@ const child = s => ({ ...s, num: [...s.num], obj: [...s.obj], arr: [...s.arr], s
 
 function lit() { return pick(["0", "1", "2", "3", "7", "-1", "-5", "0.5", "1.25", "255", "65535", "2147483647", "-2147483648", "4294967295", "1e10", "-0", "1e-3", "100"]); }
 
+/* A number out of built-in objects and the forms of calls. What they work on is made by the prelude below. */
+function rich(s, d) {
+    const n = () => num(s, d + 2), at = () => pick([() => ri(9) * 8, () => s.idx.length ? `(${pick(s.idx)} & 7) * 8` : ri(60), () => `(${n()} & 63)`, () => ri(70)])();
+    const order = () => pick(["true", "false", "ord", "ord", "!ord", ""]), kind = () => pick(["Int8", "Uint8", "Int16", "Uint16", "Int32", "Uint32", "Float32", "Float64"]);
+    const list = () => s.arr.length && chance(.7) ? pick(s.arr) : `[${n()}, , ${n()}]`, fn = () => pick([`(x) => x + ${n()}`, `(x, i) => i & 1 ? x : ${n()}`, "inc", "dbl", `function (x) { return x > ${n()} ? 1 : 2; }`]);
+    const key = () => pick(['"a"', '"b"', '"zz"', "nm", "nm", s.str.length ? pick(s.str) : "nm"]), o = () => s.obj.length ? pick(s.obj) : "bag";
+    switch (ri(34)) {
+    case 0: case 1: case 2: return `dv.get${kind()}(${at()}, ${order() || "0"})`;
+    case 3: case 4: case 5: return `(dv.set${kind()}(${at()}, ${n()}, ${order() || "0"}), 1)`;
+    case 6: return `(map.set(${pick([n(), key()])}, ${n()}).size)`;
+    case 7: return `(map.get(${pick([n(), key()])}) || 0)`;
+    case 8: return `(set.${pick(["add", "has", "delete"])}(${n()}) ? 3 : 4)`;
+    case 9: return `sumOf(gen(${ri(12)}, ${n()}))`;
+    case 10: return `rest(${n()}, ...${list()}${chance(.4) ? `, ...${list()}` : ""}${chance(.4) ? `, ${n()}` : ""})`;
+    case 11: return `new ${pick(["Nt", "Nu", "Nt"])}(...${list()}).total(${n()})`;
+    case 12: return `Reflect.construct(Nt, ${list()}, ${pick(["Nt", "Nu"])}).total(1)`;
+    case 13: return `rest.${pick([`apply(null, ${list()})`, `call(null, ${n()}, ${n()})`, `bind(null, ${n()})(${n()})`])}`;
+    case 14: case 15: return `${o()}[${key()}]`;
+    case 16: return `(${o()}[${key()}] = ${n()})`;
+    case 17: return `(${key()} in ${o()} ? 1 : 0)`;
+    case 18: return `(${index(s, d)} in ${pick([list(), s.ta.length ? pick(s.ta) : "[1, , 2]"])} ? 1 : 0)`;
+    case 19: return `Object.${pick(["keys", "values", "entries"])}(${o()}).length`;
+    case 20: return `${list()}.map(${fn()}).length`;
+    case 21: return `(${list()}.reduce((a, x) => a + (x | 0), ${n()}))`;
+    case 22: return `twiceBy(${fn()}, ${n()})`;
+    case 23: return `(${list()}.filter(${fn()}).length + ${list()}.some((x) => x > ${n()}))`;
+    case 24: return `${list()}.${pick(["indexOf", "lastIndexOf", "includes"])}(${n()})`.replace(/^(.*includes.*)$/, "+$1");
+    case 25: return `(text.match(${pick(["/a+/g", "/(b)|(c)/", "/[x-z]/"])}) || []).length`;
+    case 26: return `(text = text.replace(${pick(["/a/g", "/b(.)/", '"c"'])}, ${pick(['"$&a"', '"b"', `() => "${pick(["x", "ac", ""])}"`])}).slice(0, 40) + "abc").length`;
+    case 27: return `text.split(${pick(['""', '"a"', "/b/"])}).length`;
+    case 28: return `text.${pick(["charCodeAt", "codePointAt", "indexOf"])}(${pick([n(), '"b"'])})`;
+    case 29: return "`${" + n() + "} and ${" + key() + "}`.length";
+    case 30: return `(${o()}?.${pick(FIELDS)} ?? ${n()})`;
+    case 31: return `Number(BigInt(${n()} | 0) ${pick(["+", "*", "-", "&"])} ${pick(["3n", "-7n", "big"])})`;
+    case 32: return `args(${n()}, ${n()})`;
+    default: return `Math.${pick(["min", "max"])}(${n()}, ${n()}, ${n()})`;
+    }
+}
 function num(s, d = 0) {
+    if (RICH && d < 4 && chance(.13)) return rich(s, d);
     const lv = d > 3 ? ri(4) : ri(30);
     switch (lv) {
     case 0: case 1: case 2: return pick([...s.num, ...s.idx, lit()]);
@@ -110,6 +150,17 @@ let src = `${chance(.5) ? '"use strict";\n' : ""}var h = 0, kept = [];
 function mix(h, v) { if (typeof v === "number") { if (v !== (v | 0)) v = v !== v ? 77 : Math.floor(v * 64) % 1000003 | 0; } else { const t = String(v); v = t.length * 31 + (t.charCodeAt(t.length >> 1) | 0); } return (h * 31 + v) | 0; }
 function escape(o) { kept.push(o); if (kept.length > 9) kept.shift(); if (kept[0] && typeof kept[0] === "object" && kept[0].a !== undefined) kept[0].b = kept.length; }
 `;
+if (RICH)
+    src += `var dv = new DataView(new ArrayBuffer(72)), ord = false, map = new Map, set = new Set, nm = "a", text = "abcabc", big = 12345678901234567890n, bag = { a: 1 };
+function* gen(n, v) { for (let i = 0; i < n; i++) { const got = yield v + i; if (got) v += got; } return v; }
+function sumOf(it) { let s = 0; for (const x of it) { s += x; if (s > 1e6) break; } return s; }
+function rest(first, ...more) { let s = +first; for (let i = 0; i < more.length; i++) s += more[i] | 0; return s + more.length; }
+class Nt { constructor(...a) { this.own = new.target === Nt ? 1 : 2; this.n = a.length; this.first = a[0]; } total(x) { return this.own * 100 + this.n + x + (this.first | 0); } }
+class Nu extends Nt { constructor(...a) { super(...a, 5); this.u = 1; } }
+function inc(x) { return x + 1; } function dbl(x) { return x * 2; }
+function twiceBy(f, x) { return +f(f(x, 0), 1); }
+function args(a, b) { arguments[0] = b; return arguments.length + a + (arguments[1] | 0); }
+`;
 const nf = 1 + ri(5), nc = ri(3);
 for (let i = 0; i < nc; i++) {
     const n = id("K"), base = i && chance(.6) ? classes[i - 1] : null, s = empty();
@@ -134,6 +185,6 @@ for (let i = 0; i < 3; i++) {
     src += `function ${m}(${c}, ar, ob) {\nlet m0 = ${lit()}, m1 = ${c}; const ${ta} = new ${pick(["Int32Array", "Float64Array", "Uint8Array", "Uint32Array", "Int8Array", "Uint8ClampedArray", "Float32Array", "Int16Array"])}(8);\n`
         + Array.from({ length: 4 + ri(6) }, () => stmt(s, 0)).join("\n") + `\nreturn m0 + m1;\n}
 { const ar = [1, 2, 3, 4], ob = { a: 1, b: 2, c: 3, d: 4 };
-for (let i = 0; i < 24; i++) { try { h = mix(h, ${m}(i, ${chance(.5) ? "ar" : "[i, 2, 3]"}, ${chance(.5) ? "ob" : "{ a: i, b: 1, c: 2, d: 3 }"})); } catch (e) { h = mix(h, e.name); } if (i % 4 === 3) { print(i, h); if (ar.length > 60) ar.length = 3; } } }\n`;
+for (let i = 0; i < 24; i++) { ${RICH ? 'ord = i % 8 > 3; if (i === 13) nm = "b";' : ""} try { h = mix(h, ${m}(i, ${chance(.5) ? "ar" : "[i, 2, 3]"}, ${chance(.5) ? "ob" : "{ a: i, b: 1, c: 2, d: 3 }"})); } catch (e) { h = mix(h, e.name); } if (i % 4 === 3) { print(i, h); if (ar.length > 60) ar.length = 3; } } }\n`;
 }
 fs.writeFileSync(process.argv[3], src);

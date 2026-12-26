@@ -889,6 +889,8 @@ struct JSRuntime {
        use. */
 #define JS_STRPROTO_HINTS 32
     struct { JSAtom atom; uint32_t idx; } strproto_hint[JS_STRPROTO_HINTS];
+    /* a name this String.prototype does not have, as long as no prototype changes */
+    struct { JSAtom atom; uint32_t epoch; JSObject *proto; } strproto_none[JS_STRPROTO_HINTS];
 #if QJS_DRC
     /* Detached cells whose closure is still in flight (a
        `var loop = function() { ... loop() ... }` self-cycle), collected by
@@ -1150,6 +1152,8 @@ struct JSRuntime {
 #endif
     JSMegaEntry *mega_cache;
     JSPutAddEntry *put_add_cache;
+    struct JSEvalKept *evals;       /* programs of `eval` and `new Function` that were asked for more than once, or NULL */
+    struct JSEvalKept *eval_keep;   /* the entry the next compilation is for, or NULL */
     struct JSLookEntry *look_cache; /* named reads by receiver shape and atom (see js_look) */
     /* Moves when the set of properties of any object used as a prototype changes, or its prototype does: a cached walk of a
        prototype chain holds while it is unchanged. Overwriting a prototype's data property does not move it. */
@@ -1493,6 +1497,7 @@ typedef void (*JSRegRootFn)(void *opaque, JSValue *regs, uint32_t nregs);
 /* Walk one light chain (innermost first). Defined after JSRegRun. */
 #if QJS_REGVM
 static void regvm_light_walk(struct JSRegRun *lf, JSRegRootFn fn, void *opaque);
+static void regvm_record_this(struct JSRegRun *rec, JSRegRootFn fn, void *opaque);
 #endif
 #if QJS_AOT
 static int ss_src; static void regvm_fl_roots(JSRuntime *rt, JSRegRootFn fn, void *opaque);
@@ -1502,6 +1507,8 @@ static int ss_src; static void regvm_fl_roots(JSRuntime *rt, JSRegRootFn fn, voi
 /* The slots of optimized code's frames that hold values. */
 static void js_jit_roots(JSRuntime *rt, JSRegRootFn fn, void *opaque);
 static void js_jit_cells_look(JSRuntime *rt);
+static void js_jit_forin_rest(JSRuntime *rt);
+static JSValue js_jit_map_iterator(JSContext *ctx, int set);
 static void js_jit_cell_listed(JSRuntime *rt, JSVarRef *c);
 static void js_jit_cells_hold(JSRuntime *rt);
 static void js_jit_cells_sweep(JSRuntime *rt);
@@ -1525,6 +1532,8 @@ static void regvm_for_each_root_range(JSRuntime *rt, JSRegRootFn fn,
 #if QJS_REGVM
         if (sf->rv_regs && sf->rv_nregs)
             fn(opaque, sf->rv_regs, sf->rv_nregs);
+        if (sf->rv_rec != NULL)
+            regvm_record_this(sf->rv_rec, fn, opaque);
         regvm_light_walk(regvm_light_head(sf->rv_light), fn, opaque);
 #endif
     }
@@ -1751,7 +1760,8 @@ typedef struct JSGVCell {
 #define JS_RE_REQ_WAYS 4    /* entries a bytecode address can take: its set */
 
 /* what libregexp's analysis found for a compiled pattern, by bytecode string */
-enum { RE_QUICK_STICKY = 1 /* the one at lastIndex */, RE_QUICK_START = 2 /* the first of the text; lastIndex is not looked at */ };
+enum { RE_QUICK_STICKY = 1 /* the one at lastIndex */, RE_QUICK_START = 2 /* the first of the text; lastIndex is not looked at */,
+       RE_QUICK_SCAN = 3 /* any one of the text: the set of `meta` has the characters a match starts with */ };
 typedef struct JSReReq {
     JSString *bc;          /* holds a reference; NULL if the slot is empty */
     uint8_t *unit_sets;    /* lre_unit_sets' table of 256, or NULL */
@@ -2402,6 +2412,7 @@ typedef struct JSFunctionBytecode {
     uint16_t var_count;
     uint16_t closure_var_count;
     uint16_t var_ref_count; /* number of local variable references */
+    uint16_t defined_arg_count; /* for length function property */
     uint8_t *byte_code_buf; /* (self pointer) */
     /* The constant fields a class field initializer defines (see regvm_field_tpl_build): NULL until built. */
     struct JSFieldTpl *field_tpl;
@@ -2414,27 +2425,38 @@ typedef struct JSFunctionBytecode {
     JSAtom acc_atom; /* of the getter or the setter: no body is both */
     struct JSFnCtor *ctor; /* what `new` learned about the function, or NULL */
     int byte_code_len;
-    /* Runtime-only unified IC storage. It is allocated on first successful fill. */
+#if !QJS_REGVM
+#if !QJS_REGVM
+    /* Runtime-only unified IC storage, JS_IC_ENTRIES for each site. It is allocated on first successful fill. */
     JSICEntry *ic_table;
     uint32_t ic_count;
-    uint8_t ic_entries;
+#endif
+#endif
     JSAtom func_name;
     JSVarDef *vardefs; /* arguments + local variables (arg_count + var_count) (self pointer) */
     JSClosureVar *closure_var; /* list of variables in the closure (self pointer) */
-    uint16_t defined_arg_count; /* for length function property */
     uint16_t stack_size; /* maximum stack size */
+    uint16_t objlit_count; /* of objlit_tab */
     uint32_t local_count; /* serialized vardef count, validated against args + vars */
     int cpool_count;
+#if QJS_REGVM
+    uint16_t regvm_pic_count;
+    uint16_t regvm_fill_count; /* of regvm_fill */
+#endif
     JSValue *cpool; /* constant pool (self pointer) */
     JSAtom filename;
     int line_num;
     int col_num;
     int source_len;
     int pc2line_len;
+    uint32_t lazy_off; /* of the body in lazy_src */
+    uint32_t lazy_len;
+#if QJS_REGVM
+    uint32_t lazy_atom; /* the number of the first atom a packed body introduces */
+#endif
     uint8_t *pc2line_buf;
     char *source;
     JSObjLitTemplate *objlit_tab;
-    uint16_t objlit_count;
     /* Where the undeserialized body lives, while is_lazy. Dropped (and the
        source unref'd) on materialization, unless names_borrowed. */
     union {
@@ -2444,20 +2466,19 @@ typedef struct JSFunctionBytecode {
         void *late_block;        /* is_late and not is_lazy */
 #endif
     };
-    uint32_t lazy_off;
-    uint32_t lazy_len;
 #if QJS_REGVM
-    uint32_t lazy_atom; /* the number of the first atom a packed body introduces */
     /* The constants, variables and code of a function read lazily from a packed file: allocated when its body is read, as most functions of
        a bundle never are. Until then `cpool`, `vardefs` and `regvm_code` are NULL whatever the counts say. NULL if they are in the function's
        own allocation. */
     void *body_block;
+#if QJS_JIT
+    struct JSJitFn *jit;    /* what the JIT knows about the function: counters, feedback, all of its code; NULL until it is warm */
+#endif
     /* Register bytecode for this function: a self pointer into the function's
        allocation, or NULL when the register backend could not lower it. */
     int regvm_len;
     int regvm_reg_count;
     int regvm_ctl_count;   /* entries the frame's control stack needs */
-    uint16_t regvm_pic_count;
     /* A refused function is serialized with no register program, an empty one
        with a one-instruction program, so "compiled" needs its own flag. */
     uint8_t regvm_compiled;
@@ -2466,6 +2487,11 @@ typedef struct JSFunctionBytecode {
     uint8_t regvm_all_threaded;
     /* The atoms in regvm_code are owned references: set once the program is in place with them. */
     uint8_t regvm_owns_atoms;
+    /* How many variable (var_buf) slots the frame fills and releases: the
+       highest unpromoted slot plus one. A captured local is never promoted, so
+       it is always covered. Blob functions (the promotion map is compile-time
+       only) and functions with more than 255 slots use `var_count`. */
+    uint8_t regvm_var_count;
     /* Runtime-only property cache owned by the register VM. Its entries hold
        counted shape references; stack-VM inline caches remain in ic_table. */
     /* The cold half of the register PIC, indexed by site:
@@ -2473,24 +2499,16 @@ typedef struct JSFunctionBytecode {
        REG_PIC_PROTO entry, kept out of the 16-byte hot entry. Allocated and
        freed with regvm_pic; holds counted shape references. */
     JSShape **regvm_pic_holder;
-    /* The ownership side table, debug builds only. Owned by the bytecode. */
-    JSRegRCC *regvm_rcc;
     /* The frame-entry fill list: the physical registers set to `undefined`
        before the program runs. Registers proven written before any read are
        omitted; scratch, window and handshake are always listed. NULL with a
        zero count means "fill every register", which every function read from a
        blob gets (the field is never serialized). */
     uint16_t *regvm_fill;
-    uint16_t regvm_fill_count;
     /* Precomputed call descriptor, set by regvm_set_call_desc() whenever its
        inputs change (compile, deserialize, lazy materialization).
        `regvm_call_ready` is `regvm_record_eligible`'s conjunction as one byte;
        `regvm_frame_need` is the borrow-case (arg_slots == 0) arena size. */
-    /* How many variable (var_buf) slots the frame fills and releases: the
-       highest unpromoted slot plus one. A captured local is never promoted, so
-       it is always covered. Blob functions (the promotion map is compile-time
-       only) and functions with more than 255 slots use `var_count`. */
-    uint8_t regvm_var_count;
     /* Light-frame eligibility, set by regvm_set_call_desc() when the function
        is call_ready, owns no captured locals or arguments, has no control
        records, and uses only light-safe opcodes. `regvm_light_need` is a light
@@ -2511,15 +2529,6 @@ typedef struct JSFunctionBytecode {
        end. */
     uint32_t regvm_light_scan;
     uint32_t regvm_frame_need;
-#endif
-#if QJS_JIT
-    struct JSJitFn *jit;    /* what the JIT knows about the function: counters, feedback, all of its code; NULL until it is warm */
-#endif
-#if QJS_REGVM
-    /* The stack pc of the instruction at each register-bytecode offset (-1 off
-       instruction starts), for building the register-keyed pc2line table. Freed
-       once that is built; a profile build keeps it. */
-    int32_t *regvm_src_pc;
 #endif
 #if QJS_AOT
     /* AOT runtime: the generated entry bound to this function, or NULL, and
@@ -3675,6 +3684,13 @@ static bool js_drc_zct_grow(JSRuntime *rt);
 #endif
 static void js_free_shape(JSRuntime *rt, JSShape *sh);
 static void js_putadd_release(JSRuntime *rt);
+static void js_release_context(JSContext *ctx);
+static void js_generator_inner(JSStackFrame *sf, JSFunctionBytecode *b, JSValueConst it, JSValueConst next);
+static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
+static void js_eval_forget(JSRuntime *rt);
+#ifndef QJS_DISABLE_PARSER
+static void js_eval_keep(struct JSEvalKept *e, JSValueConst fn);
+#endif
 #if QJS_REGVM
 static bool js_look_release(JSRuntime *rt);
 #else
@@ -5170,7 +5186,7 @@ void js_free_rt(JSRuntime *rt, void *ptr)
             }
             s->malloc_count--;
             s->malloc_size -= sz;
-            if (likely(rt->arena_state.cache_n[block_size_idx] < JS_BLK_CACHE_MAX / 16)) {
+            if (likely(rt->arena_state.cache_n[block_size_idx] < JS_BLK_CACHE_MAX / 4)) {       /* a parked batch is freed at once */
                 js_blk_push(&rt->arena_state, block_size_idx, ptr);
                 return;
             }
@@ -6890,26 +6906,29 @@ static void y_promote_now(JSObject *p)
 /* A store into a slot inside the nursery region promotes the cell that owns the slot. Every cell of a chunk has the chunk's stride, so the
    owner is computed from the slot's address; a backwards search for something that looks like a cell can match bytes inside another cell's
    slots (a stored value that happens to look like a cell header) and promote that. */
+static __attribute__((noinline, cold, preserve_all)) void y_slot_promote(uintptr_t p) { y_promote_kept((void *)p); }
+/* Calls nothing but the above, so that it saves only the registers it uses. */
 static __attribute__((noinline, preserve_all)) void y_slot_touch_slow(JSValue *pval) {
     YChunk *ch = Y_CHUNK_OF(pval);
-    uintptr_t off, idx, p;
+    uintptr_t p;
+    uint32_t off, idx;
     if (!ch->stride || (uintptr_t)pval < (uintptr_t)ch + 64)
         return;
-    off = (uintptr_t)pval - ((uintptr_t)ch + 64);
-    idx = off / ch->stride;
+    off = (uint32_t)((uintptr_t)pval - ((uintptr_t)ch + 64));
+    idx = (uint32_t)((uint64_t)off * ch->inv >> 32);      /* off / stride, both below 2^16 */
     if ((idx + 1) * ch->stride > y_chunk_sz - 64)
         return;
     p = (uintptr_t)ch + 64 + idx * ch->stride + 8;
     if (JS_GC_TYPE((void *)p) == JS_GC_OBJ_TYPE_VAR_REF) {
         if (Y_IS((void *)p))
-            y_promote_kept((void *)p);
+            y_slot_promote(p);
         return;
     }
     if ((uintptr_t)pval < p + offsetof(JSObject, u))
         return;
     if ((*(JSProperty **)(p + offsetof(JSObject, prop)) == (JSProperty *)(p + offsetof(JSObject, u)) ||
          ((JSObject *)p)->class_id == JS_CLASS_BYTECODE_FUNCTION || ((JSObject *)p)->class_id == JS_CLASS_BOUND_FUNCTION) && Y_IS((void *)p))
-        y_promote_kept((void *)p);
+        y_slot_promote(p);
 }
 static inline void y_slot_touch(JSValue *pval) { if (unlikely(Y_REG(pval))) y_slot_touch_slow(pval); }
 static size_t js_drc_slack_min = (size_t)4 << 20;
@@ -7016,6 +7035,9 @@ static void js_free_names(JSRuntime *rt);
 static void js_texts_free(JSRuntime *rt);
 void JS_FreeRuntime(JSRuntime *rt)
 {
+    js_eval_forget(rt);
+    js_free_rt(rt, rt->evals);
+    rt->evals = NULL;
 #if QJS_JIT
     js_jit_stop(rt);
 #endif
@@ -7541,7 +7563,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
 
     if (JS_AddIntrinsicBasicObjects(ctx)) {
         JS_FreeValue(ctx, JS_GetException(ctx)); /* nobody can ask for it */
-        JS_FreeContext(ctx);
+        js_release_context(ctx);
         JS_RunGC(rt);           /* its objects refer to one another, and memory is short */
         return NULL;
     }
@@ -7571,7 +7593,7 @@ JSContext *JS_NewContext(JSRuntime *rt)
 #endif
         JS_AddPerformance(ctx)) {
         JS_FreeValue(ctx, JS_GetException(ctx)); /* nobody can ask for it */
-        JS_FreeContext(ctx);
+        js_release_context(ctx);
         JS_RunGC(rt);           /* its objects refer to one another, and memory is short */
         return NULL;
     }
@@ -7656,27 +7678,6 @@ static int regvm_light_var_bound(JSFunctionBytecode *b)
 #else
 #define regvm_light_var_bound(b) ((int)(b)->var_count)
 #endif
-
-/* The pc to look a register offset up by. A build whose pc2line stays keyed by the
-   stack program (the compiled-code builds keep it, with `regvm_src_pc`) names the
-   instruction by its stack pc; the offset may point inside an instruction. */
-static uint32_t regvm_line_key(JSFunctionBytecode *b, uint32_t rpc)
-{
-#if !QJS_REGVM
-    (void)b;
-    return rpc;
-#else
-    int32_t j = (int32_t)rpc;
-
-    if (!b->regvm_src_pc || b->regvm_len <= 0)
-        return rpc;
-    if (j >= b->regvm_len)
-        j = b->regvm_len - 1;
-    while (j >= 0 && b->regvm_src_pc[j] < 0)
-        j--;
-    return j < 0 ? 0 : (uint32_t)b->regvm_src_pc[j];
-#endif
-}
 
 #if JS_ENABLE_DEBUGGER
 
@@ -8114,7 +8115,7 @@ int JS_GetFrameInfoAtLevel(JSContext *ctx, int level, JSDebugFrameInfo *info)
         b = regvm_sf_program(sf, b);
         rpc = regvm_debug_frame_pc(ctx->rt, sf, b, fr.callee_ret);
         if (rpc >= 0)
-            info->line = find_line_num(ctx, b, regvm_line_key(b, (uint32_t)rpc), &info->col);
+            info->line = find_line_num(ctx, b, (uint32_t)rpc, &info->col);
     }
     return 0;
 }
@@ -8283,7 +8284,7 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
 }
 
 static void js_gv_cell_invalidate(JSRuntime *rt);
-void JS_FreeContext(JSContext *ctx)
+static void js_release_context(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
     int i;
@@ -11640,9 +11641,11 @@ static int fnbc_is_acyclic(JSFunctionBytecode *b)
        materialization failed is excluded: its pool was filled before
        byte_code_buf was set. */
     return (b->cpool_count == 0 || (b->is_lazy && !js_is_late(b))) &&
-           b->objlit_tab == NULL && b->ic_table == NULL &&
+           b->objlit_tab == NULL &&
            b->ctor == NULL
-#if QJS_REGVM
+#if !QJS_REGVM
+           && b->ic_table == NULL
+#else
            /* The register PIC holds counted shape references; an untraced
               bytecode must still mark them. */
            && b->regvm_pic == NULL
@@ -11699,18 +11702,20 @@ static void js_gc_promote_all_code(JSRuntime *rt)
 }
 /* ----------------------------------------------------------------------- */
 
+#if !QJS_REGVM
 /* Free the whole IC table of a function bytecode (finalizer path; RT-only). */
 static void js_free_ic_table(JSRuntime *rt, JSFunctionBytecode *b)
 {
     uint32_t i, n;
     if (!b->ic_table)
         return;
-    n = b->ic_count * b->ic_entries;
+    n = b->ic_count * JS_IC_ENTRIES;
     for (i = 0; i < n; i++)
         ic_entry_reset(rt, &b->ic_table[i]);
     js_free_rt(rt, b->ic_table);
     b->ic_table = NULL;
 }
+#endif
 
 #if QJS_REGVM
 /* ---- register-VM property cache ownership ------------------------------ */
@@ -11865,6 +11870,7 @@ static JSRegPIC *regvm_pic_ensure(JSRuntime *rt, JSFunctionBytecode *b)
 #endif /* QJS_REGVM */
 
 #if JS_ENABLE_IC
+#if !QJS_REGVM
 /* Lazy allocation of the IC table (docs/gc-pass-decomposition.md §7).
 
    The table used to be js_mallocz'd eagerly at compile time and again at
@@ -11881,13 +11887,6 @@ static JSRegPIC *regvm_pic_ensure(JSRuntime *rt, JSFunctionBytecode *b)
    Allocation failure is not an error: the site simply does not cache. This must
    stay silent (no exception) because the callers are mid-opcode fast paths that
    have already produced the correct value the slow way. */
-/*
- * `b->ic_entries` is written once, to JS_IC_ENTRIES, when the table is
- * created, and never changes, so the hot handlers use the constant rather than
- * loading the field: the site address is then one multiply. The field stays
- * because the serialized form and the size accounting describe the layout
- * with it.
- */
 static JSICEntry *ic_table_ensure(JSRuntime *rt, JSFunctionBytecode *b)
 {
     JSICEntry *t = b->ic_table;
@@ -11895,10 +11894,8 @@ static JSICEntry *ic_table_ensure(JSRuntime *rt, JSFunctionBytecode *b)
         return t;
     if (b->ic_count == 0)
         return NULL;
-    if (b->ic_entries == 0)
-        b->ic_entries = JS_IC_ENTRIES;
     t = js_mallocz_rt(rt, sizeof(*t) *
-                      (size_t)b->ic_count * b->ic_entries);
+                      (size_t)b->ic_count * JS_IC_ENTRIES);
     b->ic_table = t;   /* NULL on OOM: retried on the next fill, never throws */
     if (t)
         js_fnbc_gc_force_trace(rt, b); /* before the caller stores a JSShape */
@@ -11928,25 +11925,25 @@ static void ic_read_update(JSRuntime *rt, JSFunctionBytecode *b, uint32_t ic_idx
     if (!rsh->is_hashed)
         return; /* uncacheable shape — not counted as a polymorphism miss */
 
-    for (k = 0; k < b->ic_entries; k++) {
+    for (k = 0; k < JS_IC_ENTRIES; k++) {
         if (ic[k].shape == rsh && !(ic[k].flags & JS_IC_FLAG_TRANSITION))
             return; /* a stale lookup must not promote a resident shape */
     }
-    for (k = 0; k < b->ic_entries; k++) {
+    for (k = 0; k < JS_IC_ENTRIES; k++) {
         if (ic[k].shape == NULL)
             break;
     }
-    if (k == b->ic_entries) {
+    if (k == JS_IC_ENTRIES) {
         uint32_t miss = (ic[0].flags & JS_IC_MISS_MASK) + 1;
         if (miss >= JS_IC_MEGAMORPHIC_MISSES) {
-            for (k = 0; k < b->ic_entries; k++)
+            for (k = 0; k < JS_IC_ENTRIES; k++)
                 ic_entry_reset(rt, &ic[k]);
             ic[0].flags = JS_IC_FLAG_MEGAMORPHIC;
             QJS_ICSTAT_INC(qjs_ic_promotions);
             return;
         }
         ic[0].flags = (ic[0].flags & ~JS_IC_MISS_MASK) | miss;
-        k = b->ic_entries - 1; /* evict the last entry */
+        k = JS_IC_ENTRIES - 1; /* evict the last entry */
     }
     ic_entry_reset(rt, &ic[k]);
     ic[k].shape = js_dup_shape(rsh);
@@ -11971,21 +11968,21 @@ static void ic_read_update2(JSRuntime *rt, JSFunctionBytecode *b,
     ic = &t[(size_t)ic_idx * JS_IC_ENTRIES];
     if (ic[0].flags & JS_IC_FLAG_MEGAMORPHIC)
         return;
-    for (k = 0; k < b->ic_entries; k++) {
+    for (k = 0; k < JS_IC_ENTRIES; k++) {
         if (ic[k].shape == NULL)
             break;
     }
-    if (k == b->ic_entries) {
+    if (k == JS_IC_ENTRIES) {
         uint32_t miss = (ic[0].flags & JS_IC_MISS_MASK) + 1;
         if (miss >= JS_IC_MEGAMORPHIC_MISSES) {
-            for (k = 0; k < b->ic_entries; k++)
+            for (k = 0; k < JS_IC_ENTRIES; k++)
                 ic_entry_reset(rt, &ic[k]);
             ic[0].flags = JS_IC_FLAG_MEGAMORPHIC;
             QJS_ICSTAT_INC(qjs_ic_promotions);
             return;
         }
         ic[0].flags = (ic[0].flags & ~JS_IC_MISS_MASK) | miss;
-        k = b->ic_entries - 1;
+        k = JS_IC_ENTRIES - 1;
     }
     ic_entry_reset(rt, &ic[k]);
     ic[k].shape = js_dup_shape(recv->shape);
@@ -12004,6 +12001,7 @@ static inline void ic_read_update2_guarded(JSRuntime *rt, JSFunctionBytecode *b,
         return;
     ic_read_update2(rt, b, ic_idx, recv, mid_sh, offset);
 }
+#endif
 
 #if !JS_MEGA_DISABLE
 /* The slot of a stub cache entry comes from the shape's content hash, not its address: an address-derived slot gives a different set of
@@ -12244,6 +12242,7 @@ static void js_icstat_dump(void)
 }
 #endif
 
+#if !QJS_REGVM
 /* Skip the call entirely when the site is already megamorphic.
    A megamorphic site is permanently dead -- ic_read_update's first act is to
    test that flag and return -- but reaching that test costs an out-of-line
@@ -12267,6 +12266,7 @@ static inline void ic_read_update_guarded(JSRuntime *rt, JSFunctionBytecode *b,
         return;
     ic_read_update(rt, b, ic_idx, recv, offset, is_proto);
 }
+#endif
 
 /* Prototype watchpoint (doc/ic-design.md Task 2.4): bump when an interceptor
    (getset / non-writable) is introduced on a prototype, a prototype is deleted from,
@@ -12317,6 +12317,7 @@ static bool ic_store_is_plain_add(JSShape *pre_sh, JSAtom atom)
     return true;
 }
 
+#if !QJS_REGVM
 static void ic_add_transition_update(JSRuntime *rt, JSFunctionBytecode *b,
                                      uint32_t ic_idx, JSShape *from_sh,
                                      JSShape *to_sh, uint32_t offset)
@@ -12336,24 +12337,24 @@ static void ic_add_transition_update(JSRuntime *rt, JSFunctionBytecode *b,
     if (rt->ic_watchpoint_epoch >= JS_IC_EPOCH_MAX)
         return; /* watchpoint saturated: stop caching transitions (keeps epoch wrap-free) */
 
-    for (k = 0; k < b->ic_entries; k++) {
+    for (k = 0; k < JS_IC_ENTRIES; k++) {
         if (ic[k].shape == from_sh && (ic[k].flags & JS_IC_FLAG_TRANSITION))
             return;
     }
-    for (k = 0; k < b->ic_entries; k++) {
+    for (k = 0; k < JS_IC_ENTRIES; k++) {
         if (ic[k].shape == NULL)
             break;
     }
-    if (k == b->ic_entries) {
+    if (k == JS_IC_ENTRIES) {
         uint32_t miss = (ic[0].flags & JS_IC_MISS_MASK) + 1;
         if (miss >= JS_IC_MEGAMORPHIC_MISSES) {
-            for (k = 0; k < b->ic_entries; k++)
+            for (k = 0; k < JS_IC_ENTRIES; k++)
                 ic_entry_reset(rt, &ic[k]);
             ic[0].flags = JS_IC_FLAG_MEGAMORPHIC;
             return;
         }
         ic[0].flags = (ic[0].flags & ~JS_IC_MISS_MASK) | miss;
-        k = b->ic_entries - 1;
+        k = JS_IC_ENTRIES - 1;
     }
     ic_entry_reset(rt, &ic[k]);
     ic[k].shape = js_dup_shape(from_sh);
@@ -12363,6 +12364,7 @@ static void ic_add_transition_update(JSRuntime *rt, JSFunctionBytecode *b,
                    | JS_IC_FLAG_TRANSITION
                    | ((rt->ic_watchpoint_epoch << JS_IC_EPOCH_SHIFT) & JS_IC_EPOCH_MASK);
 }
+#endif
 
 #ifdef IC_VERIFY
 /* Differential check: recompute the property location the generic way and abort
@@ -13029,18 +13031,7 @@ static JSValue JS_NewObjectFromShapeCapExtra(JSContext *ctx, JSShape *sh,
 
     js_trigger_gc(ctx->rt, sizeof(JSObject) + sizeof(JSProperty) * sh->prop_size);
     {
-        uint32_t inline_cap = ((class_id == JS_CLASS_OBJECT ||
-                                class_id == JS_CLASS_BYTECODE_FUNCTION ||
-                                class_id == JS_CLASS_BOUND_FUNCTION ||
-                                class_id == JS_CLASS_FOR_IN_ITERATOR ||
-                                class_id == JS_CLASS_PROMISE ||
-                                class_id == JS_CLASS_PROMISE_RESOLVE_FUNCTION ||
-                                class_id == JS_CLASS_PROMISE_REJECT_FUNCTION ||
-                                class_id == JS_CLASS_ARRAY ||
-                                class_id == JS_CLASS_ARGUMENTS ||
-                                class_id == JS_CLASS_MAPPED_ARGUMENTS) &&
-                               sh->prop_size <= JS_OBJ_INLINE_PROPS) ?
-                              sh->prop_size : 0;
+        uint32_t inline_cap = sh->prop_size <= JS_OBJ_INLINE_PROPS ? sh->prop_size : 0;
         if (req_cap > inline_cap && class_id == JS_CLASS_OBJECT) {
             if (req_cap > JS_OBJ_LEARNED_INLINE_MAX)
                 req_cap = JS_OBJ_LEARNED_INLINE_MAX;
@@ -13420,6 +13411,7 @@ exception:
 
 #if QJS_REGVM
 #define JS_YARR_MAX 8
+#define JS_YARR_EMPTY 4         /* the elements that `[]` has room for; compiled code knows it as JJ_ARRAY_EMPTY */
 #define JS_YARR_LONG 1024        /* the longest array the nursery has a size class for; between the two the elements are counted when it is promoted, as an old copy counts them when it is made */
 #endif
 #if QJS_REGVM && !QJS_PACKED_ARRAYS
@@ -13512,6 +13504,7 @@ static JSValue js_new_young_array_room(JSContext *ctx, const JSValue *src, int c
 
     if (!p)
         return JS_MKVAL(JS_TAG_UNINITIALIZED, 0);
+    if (count != 0)         /* `src` is NULL for none */
     memcpy(p->u.array.u.values, src, (size_t)count * sizeof(JSValue));
     return JS_MKPTR(JS_TAG_OBJECT, p);
 }
@@ -13550,8 +13543,9 @@ static JSValue regvm_array_from_regs(JSContext *ctx, const JSValue *src,
                                      int count)
 {
 #if !QJS_PACKED_ARRAYS
-    if (JS_RELAXED_LOAD(y_interp_on) && y_mine(ctx) && count > 0 && count <= JS_YARR_LONG) {
-        JSValue obj = js_new_young_array(ctx, src, count);
+    if (JS_RELAXED_LOAD(y_interp_on) && y_mine(ctx) && count <= JS_YARR_LONG) {
+        /* `[]` has room for the first elements put in */
+        JSValue obj = js_new_young_array_room(ctx, src, count, count != 0 ? count : JS_YARR_EMPTY);
         if (JS_VALUE_GET_TAG(obj) != JS_TAG_UNINITIALIZED)
             return obj;
     }
@@ -14098,7 +14092,7 @@ static void js_autoinit_free(JSRuntime *rt, JSProperty *pr)
     if ((pr->u.init & 3) != JS_AUTOINIT_ID_PROTOTYPE)
         js_free_rt(rt, (void *)(pr->u.init & ~(uintptr_t)3));
 #endif
-    JS_FreeContext(realm);
+    js_release_context(realm);
 }
 
 /* Room for the functions of an accessor property, both undefined; the caller sets `pr` to it with js_prop_set_getset. */
@@ -14406,7 +14400,7 @@ static void js_c_function_finalizer(JSRuntime *rt, JSValueConst val)
     JSObject *p = JS_VALUE_GET_OBJ(val);
 
     if (p->u.cfunc.realm)
-        JS_FreeContext(p->u.cfunc.realm);
+        js_release_context(p->u.cfunc.realm);
 }
 
 static void js_c_function_mark(JSRuntime *rt, JSValueConst val,
@@ -15094,7 +15088,9 @@ static void js_drc_zero_slow(JSRuntime *rt, JSValue v)
     if (tag == JS_TAG_STRING) {
         JSString *s = JS_VALUE_GET_STRING(v);
 
-        if (likely((uint32_t)(s->len << s->is_wide_char) < JS_DRC_LARGE_VALUE_MIN)) {
+        /* a slice of characters that something else keeps too is small, however long it is */
+        if (likely((uint32_t)(s->len << s->is_wide_char) < JS_DRC_LARGE_VALUE_MIN) ||
+            (s->kind == JS_STRING_KIND_SLICE && JS_REF_COUNT(((JSStringSlice *)&s[1])->parent) > 1)) {
             if (!JS_GC_IN_ZCT(s)) {
                 JS_GC_IN_ZCT(s) = 1;
                 if (likely(rt->zct_len < rt->zct_cap))
@@ -15812,6 +15808,7 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
     uint32_t i;
 
 #if QJS_JIT
+    js_jit_forin_rest(rt);
     js_jit_cells_look(rt);
 #endif
     rt->drc_in_reconcile = 1;
@@ -15848,8 +15845,10 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
         if (JS_REF_COUNT(s) != 0)
             continue;
 #ifndef ENABLE_DUMPS
-        /* a string that holds its characters and is no atom is one block */
-        if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_STRING && s->kind == JS_STRING_KIND_NORMAL && s->atom_type == 0)) {
+        /* a string that holds its characters and is no atom is one block; a slice is one, and a count of the string that has its characters */
+        if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_STRING && s->kind <= JS_STRING_KIND_SLICE && s->atom_type == 0)) {
+            if (s->kind == JS_STRING_KIND_SLICE)
+                js_free_string(rt, ((JSStringSlice *)&s[1])->parent);
             js_free_block_acc(rt, s, &sacc);
             continue;
         }
@@ -16180,7 +16179,8 @@ static void js_free_value_rt_slow(JSRuntime *rt, JSValue v)
     }
 }
 
-void JS_FreeValueRT(JSRuntime *rt, JSValue v)
+/* Called from more than a thousand places, most of which run rarely: a call is as fast there, and a copy at each took 70 KB. */
+no_inline void JS_FreeValueRT(JSRuntime *rt, JSValue v)
 {
 #if QJS_NAN_BOXING64 && !defined(NDEBUG)
     /* See JS_DupValueRT: a counted tag with a NULL pointer is not a value the
@@ -16322,8 +16322,9 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
             /* IC entries hold one shape ref each; the proto holder is reached via
                shape->proto's own mark. Marking must match exactly the refs held
                (doc/ic-design.md §5). */
+#if !QJS_REGVM
             if (b->ic_table) {
-                uint32_t j, n = b->ic_count * b->ic_entries;
+                uint32_t j, n = b->ic_count * JS_IC_ENTRIES;
                 for (j = 0; j < n; j++) {
                     JSICEntry *e = &b->ic_table[j];
                     if (e->shape)
@@ -16332,6 +16333,7 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
                         mark_func(rt, &e->to_shape->header);
                 }
             }
+#endif
             if (b->field_tpl)
                 js_field_tpl_mark(rt, b->field_tpl, mark_func);
             if (b->ctor) {
@@ -17294,6 +17296,9 @@ static void js_run_gc(JSRuntime *rt, bool young)
 {
     uint64_t t0 = 0;
     size_t sz0 = rt->malloc_state.malloc_size;
+
+    if (!young)
+        js_eval_forget(rt);
     gc_stat_init();
     if (unlikely(JS_RELAXED_LOAD(gc_stat_on)))
         t0 = js_cycles();
@@ -17627,11 +17632,12 @@ static void compute_bytecode_size(JSFunctionBytecode *b, JSMemoryUsage_helper *h
         memory_used_count++;
         js_func_size += sizeof(*b->ctor);
     }
+#if !QJS_REGVM
     if (b->ic_table) {
-        js_func_size += (size_t)b->ic_count * b->ic_entries * sizeof(JSICEntry);
+        js_func_size += (size_t)b->ic_count * JS_IC_ENTRIES * sizeof(JSICEntry);
         memory_used_count++;
     }
-#if QJS_REGVM
+#else
     if (b->regvm_pic) {
         js_func_size += REGVM_PIC_WAYS * (size_t)b->regvm_pic_count * sizeof(JSRegPIC);
         memory_used_count++;
@@ -18699,7 +18705,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                         : (uint32_t)rpc;
 
                     lzf->kind = 0;
-                    lzf->key = bt[bi].cur_pc ? pc : regvm_line_key(b, pc);
+                    lzf->key = pc;
                     if (js_has_baseline(b)) {
                         /* the table of positions goes with the program */
                         lzf->line_num = find_line_num(ctx, b, lzf->key, &lzf->col_num);
@@ -18749,7 +18755,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                     const char *atom_str;
                     int line_num1, col_num1;
 
-                    line_num1 = find_line_num(ctx, b, regvm_line_key(b, (uint32_t)rpc), &col_num1);
+                    line_num1 = find_line_num(ctx, b, (uint32_t)rpc, &col_num1);
                     atom_str = b->filename ? JS_AtomToCString(ctx, b->filename) : NULL;
                     dbuf_printf(&dbuf, " (%s", atom_str ? atom_str : "<null>");
                     JS_FreeCString(ctx, atom_str);
@@ -19172,6 +19178,40 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
     }
 }
 
+#if QJS_REGVM
+static void regvm_shape_hashify(JSRuntime *rt, JSShape *sh, bool copy);
+/*
+ * `p` has a shape of its own since its prototype was changed. Objects that are treated alike, such as those of one literal with `__proto__`,
+ * are to have one shape, by which the property caches know them: it takes that of an earlier object, or its own is entered for the next one.
+ */
+static void js_shape_share(JSRuntime *rt, JSObject *p)
+{
+    JSShape *sh = p->shape, *sh1;
+    JSShapeProperty *a = get_shape_prop(sh), *b;
+    uint32_t h, i, n = sh->prop_count;
+
+    if (sh->is_hashed || JS_REF_COUNT(sh) != 1 || sh->deleted_prop_count != 0 || n > 64 || Y_YOUNG(p))
+        return;
+    h = shape_initial_hash(sh->proto);
+    for (i = 0; i < n; i++)
+        h = shape_hash(shape_hash(h, a[i].atom), a[i].flags);
+    for (sh1 = rt->shape_hash[get_shape_hash(h, rt->shape_hash_bits)]; sh1 != NULL; sh1 = sh1->shape_hash_next) {
+        if (sh1->hash != h || sh1->proto != sh->proto || sh1->prop_count != n || sh1->prop_size != sh->prop_size || sh1->deleted_prop_count != 0)
+            continue;
+        b = get_shape_prop(sh1);
+        for (i = 0; i < n && a[i].atom == b[i].atom && a[i].flags == b[i].flags; i++)
+            ;
+        if (i == n) {
+            p->shape = js_dup_shape(sh1);
+            js_free_shape(rt, sh);
+            js_aot_content_enter(rt, p);
+            return;
+        }
+    }
+    regvm_shape_hashify(rt, sh, false);
+}
+#endif
+
 /* return -1 (exception) or true/false */
 static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
                                    JSValueConst proto_val, bool throw_flag)
@@ -19253,6 +19293,10 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
     sh->proto = proto;
     if (proto)
         js_aot_mark_prototype(ctx->rt, proto);
+#if QJS_REGVM
+    if (!p->is_prototype)
+        js_shape_share(ctx->rt, p);
+#endif
     if (p->is_prototype) {
         /* track modification of Array.prototype */
         if (unlikely(p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]))) {
@@ -19698,7 +19742,14 @@ static int JS_AutoInitProperty(JSContext *ctx, JSObject *p, JSAtom prop,
             return 0;
         }
     }
-    return js_autoinit_one(ctx, p, pr, prs);
+    if (js_autoinit_one(ctx, p, pr, prs))
+        return -1;
+#if QJS_REGVM
+    /* the functions whose `prototype` was made have the same properties: they get one shape, not a copy each */
+    if (p->class_id == JS_CLASS_BYTECODE_FUNCTION && !p->is_prototype)
+        js_shape_share(ctx->rt, p);
+#endif
+    return 0;
 }
 
 #if QJS_REGVM && QJS_REGVM_THREAD && QJS_REGVM_RECORD
@@ -20535,6 +20586,31 @@ static inline bool js_array_lacks(JSContext *ctx, const JSObject *p, uint32_t id
     return p->class_id == JS_CLASS_ARRAY && p->fast_array &&
            (idx >= p->u.array.count || (p->holey && js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]))) &&
            p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) && ctx->std_array_prototype;
+}
+
+/* `idx` is missing in `obj`: the first index behind it, below `len`, that may be there. The ones between are holes, in the prototypes too. */
+static int64_t js_behind_holes(JSContext *ctx, JSValueConst obj, int64_t idx, int64_t len)
+{
+    JSObject *p;
+    const JSValue *v;
+    int64_t end;
+
+    idx++;
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT || idx >= len || idx > INT32_MAX)
+        return idx;
+    p = JS_VALUE_GET_OBJ(obj);
+    if (!js_array_lacks(ctx, p, (uint32_t)idx))
+        return idx;
+    end = p->u.array.count;
+    if (end > len)
+        end = len;
+    if (idx >= end)
+        return len <= INT32_MAX ? len : idx;    /* there is nothing behind the elements */
+    v = JS_ARR_VALS_RD(p);
+    do
+        idx++;
+    while (idx < end && js_array_slot_is_hole(v[idx]));
+    return idx;
 }
 
 /* Has p or one of its prototypes the index? 1, 0, or -1 when that is not for this function to say. Runs nothing of the program's. */
@@ -21425,6 +21501,9 @@ static int add_fast_array_element(JSContext *ctx, JSObject *p,
 #define JS_ARRAY_HOLE_MAX_GAP     256
 #define JS_ARRAY_HOLE_DENSE_FLOOR 256
 #define JS_ARRAY_HOLE_MIN_DENSITY 4
+/* An array that was given this length or a smaller one before its elements, as by `new Array(n)`, keeps them in one block (of at most 1 MB)
+   however few there are. */
+#define JS_ARRAY_HOLE_DECLARED    (1 << 17)
 
 /* Whether a store at `idx`, which the array `p` does not have, adds an element and nothing else: its prototypes up to the realm's own
    unmodified Array.prototype are ordinary objects without that index (the prototypes of a class that extends Array). */
@@ -21992,30 +22071,32 @@ static int js_array_store_hole_gap(JSContext *ctx, JSObject *p, uint32_t idx,
                                    JSValue val)
 {
     uint32_t count, gap, new_count, elems, array_len, i;
+    bool declared;
 
     if (js_array_ensure_generic(ctx, p) < 0) {
         JS_FreeValue(ctx, val);
         return -1;
     }
+    if (unlikely(JS_VALUE_GET_TAG(p->prop[0].u.value) != JS_TAG_INT))
+        goto decline;
+    array_len = JS_VALUE_GET_INT(p->prop[0].u.value);
+    declared = idx < array_len && array_len <= JS_ARRAY_HOLE_DECLARED;
     count = p->u.array.count;
     gap = idx - count;
-    if (gap > JS_ARRAY_HOLE_MAX_GAP)
+    if (gap > JS_ARRAY_HOLE_MAX_GAP && !declared)
         goto decline;
     if (idx >= (uint32_t)INT32_MAX)
         goto decline;
     new_count = idx + 1;
     elems = new_count - ((p->holey ? p->u.array.hole_count : 0) + gap);
-    if (new_count > JS_ARRAY_HOLE_DENSE_FLOOR &&
+    if (new_count > JS_ARRAY_HOLE_DENSE_FLOOR && !declared &&
         elems * (uint64_t)JS_ARRAY_HOLE_MIN_DENSITY < new_count)
         goto decline;
-    if (unlikely(JS_VALUE_GET_TAG(p->prop[0].u.value) != JS_TAG_INT))
-        goto decline;
-    array_len = JS_VALUE_GET_INT(p->prop[0].u.value);
     if (new_count > array_len &&
         unlikely(!(get_shape_prop(p->shape)->flags & JS_PROP_WRITABLE)))
         goto decline;
     if (new_count > p->u.array.u1.size) {
-        if (expand_fast_array(ctx, p, new_count)) {
+        if (expand_fast_array(ctx, p, declared ? array_len : new_count)) {
             JS_FreeValue(ctx, val);
             return -1;
         }
@@ -22047,22 +22128,41 @@ static void js_array_fill_hole(JSObject *p, uint32_t idx, JSValue val)
 
 static bool js_array_try_repack(JSObject *p)
 {
-    uint32_t i, count, holes;
+    uint32_t i, count;
 
     if (p->u.array.hole_count == 0) {   /* kept exact; this is the usual exit */
         p->holey = 0;
         return true;
     }
     count = p->u.array.count;
-    holes = 0;
     for (i = 0; i < count; i++)
-        holes += js_array_slot_is_hole(JS_ARR_VALS(p)[i]);
-    p->u.array.hole_count = holes;
-    if (holes == 0) {
-        p->holey = 0;
-        return true;
+        if (js_array_slot_is_hole(JS_ARR_VALS(p)[i]))
+            return false;
+    p->u.array.hole_count = 0;
+    p->holey = 0;
+    return true;
+}
+
+/* How many of the `n` elements at `v` are holes. */
+static uint32_t js_count_holes(const JSValue *v, uint32_t n)
+{
+    uint32_t i = 0, holes = 0;
+
+#if defined(JS_SIMD) && QJS_NAN_BOXING64
+    const uint64_t h = (uint64_t)JS_UNINITIALIZED;
+    js_u64x2 hole = { h, h }, a = { 0, 0 }, b = { 0, 0 };
+
+    for (; i + 4 <= n; i += 4) {
+        /* a lane that is equal is -1 */
+        a -= (js_u64x2)(js_u64x2_load(v + i) == hole);
+        b -= (js_u64x2)(js_u64x2_load(v + i + 2) == hole);
     }
-    return false;
+    a += b;
+    holes = (uint32_t)(a[0] + a[1]);
+#endif
+    for (; i < n; i++)
+        holes += js_array_slot_is_hole(v[i]);
+    return holes;
 }
 
 /* Allocate a new fast array initialized to JS_UNDEFINED. Its maximum
@@ -31111,6 +31211,34 @@ static JSValue js_index_to_string(JSContext *ctx, uint32_t idx)
     return JS_AtomToValue(ctx, __JS_AtomFromUInt32(idx));
 }
 
+/* Is the name of a for-in still there? A proxy in the prototype chain is asked for the property too: its `has` can deny one that it lists. */
+static int js_for_in_has(JSContext *ctx, JSValueConst obj, JSAtom prop)
+{
+    JSObject *p;
+    JSValue o;
+    int ret = JS_HasProperty(ctx, obj, prop);
+
+    if (ret != 0 || JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return ret;
+    for (p = JS_VALUE_GET_OBJ(obj); p != NULL && p->class_id != JS_CLASS_PROXY; p = p->shape->proto)
+        ;
+    if (p == NULL)
+        return 0;
+    for (o = js_dup(JS_MKPTR(JS_TAG_OBJECT, p)); !JS_IsNull(o);) {
+        ret = JS_GetOwnPropertyInternal(ctx, NULL, JS_VALUE_GET_OBJ(o), prop);
+        if (ret == 0)
+            ret = js_poll_interrupts(ctx);
+        if (ret != 0) {
+            JS_FreeValue(ctx, o);
+            return ret;
+        }
+        o = JS_GetPrototypeFree(ctx, o);
+        if (JS_IsException(o))
+            return -1;
+    }
+    return 0;
+}
+
 /* enum_obj -> enum_obj value done */
 static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
 {
@@ -31144,7 +31272,7 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
                 continue;
             if (shape_live)
                 break;
-            ret = JS_HasProperty(ctx, it->obj, prop);
+            ret = js_for_in_has(ctx, it->obj, prop);
             if (ret < 0)
                 return ret;
             if (ret)
@@ -31206,7 +31334,7 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
             if (p->class_id == JS_CLASS_PROXY)
                 break;
         }
-        ret = JS_HasProperty(ctx, obj, prop);
+        ret = js_for_in_has(ctx, obj, prop);
         if (ret < 0)
             return ret;
         if (ret)
@@ -31640,6 +31768,9 @@ static int regvm_cursor_realize(JSContext *ctx, JSValue *iter, JSValue *next)
 
 static JSObject *js_gen_iter_next_pristine(JSContext *ctx);
 
+static JSValue regvm_map_iterator(JSContext *ctx, JSValue v);
+static JSValue regvm_iterator_next(JSContext *ctx, JSValue it);
+
 static __exception int regvm_for_of_start(JSContext *ctx, JSValue *regs_sp,
                                           bool is_async)
 {
@@ -31713,12 +31844,14 @@ static __exception int regvm_for_of_start(JSContext *ctx, JSValue *regs_sp,
             return 0;
         }
     }
-    obj = JS_GetIterator(ctx, regs_sp[-1], is_async);
+    obj = !is_async && JS_VALUE_GET_TAG(regs_sp[-1]) == JS_TAG_OBJECT ? regvm_map_iterator(ctx, regs_sp[-1]) : JS_UNINITIALIZED;
+    if (JS_IsUninitialized(obj))
+        obj = JS_GetIterator(ctx, regs_sp[-1], is_async);
     if (JS_IsException(obj))
         return -1;
     regs_sp[-1] = obj;
     REG_ADOPT(ctx->rt, obj);
-    method = JS_GetProperty(ctx, obj, JS_ATOM_next);
+    method = regvm_iterator_next(ctx, obj);
     if (JS_IsException(method))
         return -1;
     regs_sp[0] = method;
@@ -31729,8 +31862,6 @@ static __exception int regvm_for_of_start(JSContext *ctx, JSValue *regs_sp,
 #endif
 }
 
-static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val, int argc,
-                                 JSValueConst *argv, int *pdone, int magic);
 
 static __exception int regvm_for_of_next(JSContext *ctx, JSValue *regs_sp,
                                          int offset, JSRegCtl *ctl, int nctl)
@@ -31777,6 +31908,9 @@ static __exception int regvm_for_of_next(JSContext *ctx, JSValue *regs_sp,
                 value = js_dup(JS_ARR_VALS(ap)[idx]);
 #endif
                 e->pc = idx + 1;
+                done = 0;
+            } else if (ap->fast_array && idx < ap->u.array.count && js_array_lacks(ctx, ap, idx)) {
+                e->pc = idx + 1;    /* undefined */
                 done = 0;
             } else if (js_get_length32(ctx, &len, regs_sp[offset])) {
                 value = JS_EXCEPTION;
@@ -32161,7 +32295,7 @@ static bool js_array_iteration_plain(JSContext *ctx, JSObject *arr, uint32_t *pl
         return false;
     *plen = len = (uint32_t)JS_VALUE_GET_INT(arr->prop[0].u.value);
     if ((arr->holey || len != arr->u.array.count) &&
-        (!ctx->std_array_prototype || len < arr->u.array.count || len - arr->u.array.count > JS_ARRAY_HOLE_MAX_GAP))
+        (!ctx->std_array_prototype || len < arr->u.array.count || (len - arr->u.array.count > JS_ARRAY_HOLE_MAX_GAP && len > JS_ARRAY_HOLE_DECLARED)))
         return false;
     return js_array_iter_protos_pristine(ctx);
 }
@@ -34865,9 +34999,10 @@ typedef struct JSLookEntry {
 #define JS_LOOK_BITS 11
 #define JS_LOOK_MAX_DEPTH 32
 
+/* Both are products, whose upper bits depend on all of what went in; the lower ones are the same for many shapes. */
 static inline uint32_t js_look_slot(JSShape *sh, JSAtom atom)
 {
-    return (sh->hash ^ (uint32_t)atom * 2654435761u) & ((1u << JS_LOOK_BITS) - 1);
+    return (sh->hash ^ (uint32_t)atom * 2654435761u) >> (32 - JS_LOOK_BITS);
 }
 
 static __attribute__((noinline)) JSLookEntry *js_look_fill(JSRuntime *rt, JSObject *p, JSAtom atom)
@@ -34897,6 +35032,9 @@ static __attribute__((noinline)) JSLookEntry *js_look_fill(JSRuntime *rt, JSObje
         kind = JS_LOOK_GETTER;
     else
         return NULL;
+    /* shapes that are alike have one hash and would drive each other's entries out: the object takes the one that is there already */
+    if (!p->is_prototype)
+        js_shape_share(rt, p);
     regvm_shape_hashify(rt, p->shape, !p->is_prototype);
     sh = p->shape;
     if (unlikely(!rt->look_cache)) {
@@ -35211,7 +35349,9 @@ regvm_pic_install(rt, &pic[s2], &b->regvm_pic_holder[s2],
  * A property read on a string primitive, such as `"abc".charCodeAt`. The
  * receiver has no shape for the per-site cache to key on. A string's own
  * properties are `length` and its indices, both excluded here; this answers
- * the case of an own plain data slot of String.prototype.
+ * the case of an own plain data slot of String.prototype, and that of a name
+ * which String.prototype does not have and Object.prototype has as a plain
+ * data slot or not at all, as `$$typeof` of a text.
  *
  * The runtime keeps one hint per atom bucket: the slot index the atom had last
  * time, re-proved against the prototype's current shape on every use, so a
@@ -35220,11 +35360,27 @@ regvm_pic_install(rt, &pic[s2], &b->regvm_pic_holder[s2],
 static __attribute__((noinline)) int
 regvm_string_proto_fill(JSContext *ctx, JSObject *p, JSAtom atom, JSValue *out)
 {
+    JSRuntime *rt = ctx->rt;
     JSProperty *pr;
-    JSShapeProperty *prs = find_own_property(&pr, p, atom);
     unsigned h = atom & (JS_STRPROTO_HINTS - 1);
+    int none = rt->strproto_none[h].atom == atom && rt->strproto_none[h].proto == p && rt->strproto_none[h].epoch == rt->chain_epoch;
+    JSShapeProperty *prs = none ? NULL : find_own_property(&pr, p, atom);
 
-    if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
+    if (!prs) {
+        JSObject *o = p->shape->proto;
+        JSLookEntry *e = o != NULL ? js_look(rt, o, atom) : NULL;
+
+        if (p->is_prototype) {
+            rt->strproto_none[h].atom = atom;
+            rt->strproto_none[h].proto = p;
+            rt->strproto_none[h].epoch = rt->chain_epoch;
+        }
+        if (e == NULL || e->kind == JS_LOOK_GETTER)
+            return 0;
+        *out = e->kind == JS_LOOK_DATA ? js_dup(js_look_prop(e, o)->u.value) : JS_UNDEFINED;
+        return 1;
+    }
+    if ((prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
         return 0;
     ctx->rt->strproto_hint[h].atom = atom;
     ctx->rt->strproto_hint[h].idx = (uint32_t)(pr - p->prop);
@@ -37373,6 +37529,11 @@ static int regvm_debug_eval_light(JSContext *ctx, JSRegRun *lf,
 }
 #endif
 
+/* A light frame entered by `new`: it owns its `this_obj`, and its return
+   applies the this-unless-an-object-was-returned rule. Never set with
+   TRIVIAL_RET. */
+#define REGVM_FLAG_LIGHT_CTOR (1 << 11)
+
 #if QJS_REGVM && (QJS_DRC || QJS_DRC_VALIDATE)
 /* Walk one light chain, innermost first, publishing each frame's register
    window as a root range (registers borrow under DRC). The chain ends at the
@@ -37398,7 +37559,17 @@ static void regvm_light_walk(struct JSRegRun *lf, JSRegRootFn fn, void *opaque)
             n = (uint32_t)b->regvm_reg_count;
         if (lf->fr && n)
             fn(opaque, lf->fr, n);
+        if (lf->flags & REGVM_FLAG_LIGHT_CTOR)
+            fn(opaque, &lf->this_obj, 1);
     }
+}
+
+/* The object that `new` made for the function of this frame. The frame owns it with the count it was made with, which does not keep a nursery object:
+   where the function has no use for `this`, no register names it, and only this shows it to the collector. */
+static void regvm_record_this(struct JSRegRun *rec, JSRegRootFn fn, void *opaque)
+{
+    if (rec->flags & JS_CALL_FLAG_CONSTRUCTOR)
+        fn(opaque, &rec->this_obj, 1);
 }
 #endif
 
@@ -37801,10 +37972,6 @@ static JSValueConst regvm_cur_func(JSRuntime *rt)
 /* The callee's realm is the caller's, so a return can keep `ctx` instead of
    loading `c->b->realm`. */
 #define REGVM_FLAG_SAME_REALM (1 << 10)
-/* A light frame entered by `new`: it owns its `this_obj`, and its return
-   applies the this-unless-an-object-was-returned rule. Never set with
-   TRIVIAL_RET. */
-#define REGVM_FLAG_LIGHT_CTOR (1 << 11)
 /* A light frame entered from compiled code, which is a C caller rather than a
    threaded handler: its `return` hands the value back to that C frame instead
    of tail-calling into a caller's dispatch. */
@@ -38131,6 +38298,8 @@ static uint8_t *REGVM_CC regvm_t_tail_call_light(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_tick(REGVM_ARGS);
 static bool js_jit_room(JSRuntime *rt);
 static JSValue js_jit_construct_derived(JSContext *ctx, JSObject *co, JSValue nt, JSValue *argv, int argc);
+static JSValue js_jit_construct(JSContext *ctx, JSObject *co, JSValue nt, JSValue *argv, int argc);
+static bool js_jit_new_enters(const JSFunctionBytecode *b);
 static int js_jit_gen_ready(JSContext *ctx, JSFunctionBytecode *b);
 static JSValue js_jit_call(JSContext *ctx, JSObject *fn, JSValue this_obj, JSValue *argv, int argc, int js);
 static JSValue js_jit_reflect_construct(JSContext *ctx, JSValueConst func, JSValueConst new_target, JSValueConst args);
@@ -49499,8 +49668,11 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                     /* the operand's body has run (see regvm_delegate_call) */
                     ctx->delegate_result = NULL;
                     ret_val = js_dup(regs[ob]);
+                    js_generator_inner(sf, b, JS_UNDEFINED, JS_UNDEFINED);
                 } else {
                     ret_val = JS_Call(ctx, regs[nx], regs[ob], 1, args);
+                    if (!JS_IsException(ret_val))
+                        js_generator_inner(sf, b, regs[ob], regs[nx]);
                 }
                 if (JS_IsException(ret_val))
                     goto exception;
@@ -51170,7 +51342,16 @@ static JSContext *regvm_caller_realm(JSRegRun *f, JSContext *ctx)
 /* The step engine: the monolith's `L_ROP_*` bodies recompiled with
    `REGVM_NEXT()` = `return rpc`, so each runs one instruction. Included here,
    while the RD_* and SET_REG_* macros and the frame layout are in scope. */
+/* Compiled code comes to these functions for what it does not do itself: numbers take the general way here, which gives the same results. */
+#define regvm_num_fast(...) 0
+#define regvm_num_fast_at(...) 0
+#define regvm_num_fast_imm(...) 0
+#define regvm_bitwise_fast(...) 0
 #include "quickjs-regvm-step.inc"
+#undef regvm_num_fast
+#undef regvm_num_fast_at
+#undef regvm_num_fast_imm
+#undef regvm_bitwise_fast
 
 #if QJS_REGVM_THREAD
 /*
@@ -52146,8 +52327,11 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                     /* the operand's body has run (see regvm_delegate_call) */
                     ctx->delegate_result = NULL;
                     ret_val = js_dup(regs[ob]);
+                    js_generator_inner(f->sf, b, JS_UNDEFINED, JS_UNDEFINED);
                 } else {
                     ret_val = JS_Call(ctx, regs[nx], regs[ob], 1, args);
+                    if (!JS_IsException(ret_val))
+                        js_generator_inner(f->sf, b, regs[ob], regs[nx]);
                 }
                     if (JS_IsException(ret_val))
                         goto exception;
@@ -54440,7 +54624,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                          : NULL;
                     /* Megamorphic sites are handled by the fallback probe in
                        the chain-walk block below. */
-                        for (k = 0; k < b->ic_entries; k++) {
+                        for (k = 0; k < JS_IC_ENTRIES; k++) {
                             if (!ic)
                                 break;  /* no table yet: nothing is cached */
                             if (ic[k].shape == p->shape &&
@@ -55033,6 +55217,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 ret = JS_Call(ctx, sp[-3], sp[-4], 1, vc(sp - 1));
                 if (JS_IsException(ret))
                     goto exception;
+                js_generator_inner(sf, b, sp[-4], sp[-3]);
                 JS_FreeValue(ctx, sp[-1]);
                 sp[-1] = ret;
             }
@@ -55179,7 +55364,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                      : NULL;
                     /* Megamorphic sites are handled by the fallback probe in
                        the chain-walk block below. */
-                    for (k = 0; k < b->ic_entries; k++) {
+                    for (k = 0; k < JS_IC_ENTRIES; k++) {
                         if (!ic)
                             break;      /* no table yet: nothing is cached */
                         if (ic[k].shape == p->shape &&
@@ -55317,7 +55502,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                      : NULL;
                     /* Megamorphic sites are handled by the fallback probe in
                        the chain-walk block below. */
-                    for (k = 0; k < b->ic_entries; k++) {
+                    for (k = 0; k < JS_IC_ENTRIES; k++) {
                         if (!ic)
                             break;      /* no table yet: nothing is cached */
                         if (ic[k].shape == p->shape &&
@@ -55454,7 +55639,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                      : NULL;
                     if (ic && (ic[0].flags & JS_IC_FLAG_MEGAMORPHIC))
                         goto put_field_ic_slow;
-                    for (k = 0; k < b->ic_entries; k++) {
+                    for (k = 0; k < JS_IC_ENTRIES; k++) {
                         if (!ic)
                             break;      /* no table yet: nothing is cached */
                         if (ic[k].shape != p->shape)
@@ -57182,7 +57367,7 @@ static __attribute__((noinline)) JSValue js_create_from_ctor_cap_slow(JSContext 
         if (JS_VALUE_GET_TAG(ctor) == JS_TAG_OBJECT) {
             cp = JS_VALUE_GET_OBJ(ctor);
 
-            if (cp->class_id == JS_CLASS_BYTECODE_FUNCTION) {
+            if (cp->class_id == JS_CLASS_BYTECODE_FUNCTION || cp->class_id == JS_CLASS_GENERATOR_FUNCTION) {
                 JSShapeProperty *prs;
                 JSValue pv;
 
@@ -57203,7 +57388,8 @@ static __attribute__((noinline)) JSValue js_create_from_ctor_cap_slow(JSContext 
                 }
                 if (ppr) {
                     pv = ppr->u.value;
-                    if (class_id == JS_CLASS_OBJECT &&
+                    /* generators have no properties at first either, and their function makes nothing else */
+                    if ((class_id == JS_CLASS_OBJECT || class_id == JS_CLASS_GENERATOR) &&
                         JS_VALUE_GET_TAG(pv) == JS_TAG_OBJECT) {
                         JSObject *po = JS_VALUE_GET_OBJ(pv);
                         int k;
@@ -57234,7 +57420,7 @@ static __attribute__((noinline)) JSValue js_create_from_ctor_cap_slow(JSContext 
         }
     }
     obj = JS_NewObjectProtoClassCap(ctx, proto, class_id, req_cap);
-    if (ppr && class_id == JS_CLASS_OBJECT && !JS_IsException(obj)) {
+    if (ppr && (class_id == JS_CLASS_OBJECT || class_id == JS_CLASS_GENERATOR) && !JS_IsException(obj)) {
         JSShape *ish = JS_VALUE_GET_OBJ(obj)->shape;
 
         if (ish->is_hashed && ish->prop_count == 0 &&
@@ -57396,6 +57582,13 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
     } else {
         JSValue obj, ret;
         JSFunctionBytecode *nb = js_new_target_bytecode(new_target);
+
+#if QJS_JIT
+        /* not one that asks for new.target: the entry does not say what that is */
+        if (b->jit_opt != NULL && js_jit_new_enters(b) && b->aot_fn == NULL && !b->jit_first && b->realm == ctx && nb != NULL && js_jit_room(ctx->rt) &&
+            (flags & ~(JS_CALL_FLAG_COPY_ARGV | JS_CALL_FLAG_CONSTRUCTOR)) == 0)
+            return js_jit_construct(ctx, p, (JSValue)new_target, (JSValue *)argv, argc);
+#endif
         /* legacy constructor behavior */
         obj = js_create_from_ctor_cap(ctx, new_target, JS_CLASS_OBJECT,
                                       nb ? nb->inst_inline_cap : 0);
@@ -57644,7 +57837,8 @@ static void async_func_free(JSRuntime *rt, JSAsyncFunctionState *s)
         {
             JSValue *end = sf->rv_owns_regs ? sf->cur_sp : sf->rv_regs;
             for(sp = sf->arg_buf; sp < end; sp++) {
-                JS_FreeValueRT(rt, *sp);
+                if (JS_VALUE_HAS_REF_COUNT(*sp))        /* few registers hold one */
+                    JS_FreeValueRT(rt, *sp);
             }
         }
 #else
@@ -57990,6 +58184,9 @@ typedef enum JSGeneratorStateEnum {
 typedef struct JSGeneratorData {
     JSGeneratorStateEnum state;
     JSAsyncFunctionState func_state;
+    /* At a `yield*`: the iterator it hands on, when that is one of the engine's own, and its `next` method. The frame holds both. */
+    JSObject *inner, *inner_next;
+    JSValue final;                  /* what a generator returned to a `yield*` that is about to ask for it, else undefined */
 } JSGeneratorData;
 
 static void free_generator_stack_rt(JSRuntime *rt, JSGeneratorData *s)
@@ -58068,10 +58265,89 @@ static JSValue js_generator_ran(JSContext *ctx, JSGeneratorData *s, JSValue func
     return ret;
 }
 
+static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
+static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
+
+/* The generator with frame `sf` called `next` of the iterator `it` for a `yield*`. */
+static void js_generator_inner(JSStackFrame *sf, JSFunctionBytecode *b, JSValueConst it, JSValueConst next)
+{
+    JSGeneratorData *s;
+    JSObject *p;
+
+    if (b->func_kind != JS_FUNC_GENERATOR)
+        return;
+    s = container_of(sf, JSGeneratorData, func_state.frame);
+    s->inner = NULL;
+    if (JS_VALUE_GET_TAG(it) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(next) != JS_TAG_OBJECT)
+        return;
+    p = JS_VALUE_GET_OBJ(next);
+    if (p->class_id != JS_CLASS_C_FUNCTION || p->u.cfunc.cproto != JS_CFUNC_iterator_next)
+        return;
+    /* Iterators that can be asked once more after their end. The generator that is asked must be one, for its end is kept in it. */
+    if (p->u.cfunc.c_function.iterator_next == js_generator_next
+            ? p->u.cfunc.magic != GEN_MAGIC_NEXT || JS_VALUE_GET_OBJ(it)->class_id != JS_CLASS_GENERATOR
+            : p->u.cfunc.c_function.iterator_next != js_array_iterator_next && p->u.cfunc.c_function.iterator_next != js_map_iterator_next)
+        return;
+    s->inner = JS_VALUE_GET_OBJ(it);
+    s->inner_next = p;
+}
+
+/*
+ * `next` of a generator that waits at a `yield*`: asks the inner iterator while this one goes on waiting. 1: *pret and *pdone are the result.
+ * 0: this one has to run. The inner iterator is at its end then, and if it is a generator, *pend is it, holding a reference, and what it returned is
+ * kept for the call that this one makes now; or it threw, which the flag of the frame says.
+ */
+static int js_generator_pass(JSContext *ctx, JSGeneratorData *s, JSValueConst *argv, JSValue *pret, int *pdone, JSObject **pend)
+{
+    JSRuntime *rt = ctx->rt;
+    JSStackFrame *sf = &s->func_state.frame, nf;
+    JSObject *it = s->inner, *np = s->inner_next;
+    JSValue v;
+    int done = true;
+
+    *pend = NULL;
+    if (js_check_stack_overflow(rt, 0))
+        return 0;
+    s->state = JS_GENERATOR_STATE_EXECUTING;
+    /* a stack trace shows this generator and the method */
+    sf->prev_frame = rt->current_stack_frame;
+    REGVM_ENTER_FRAME(rt, sf);
+    memset(&nf, 0, sizeof(nf));
+    nf.prev_frame = sf;
+    REGVM_ENTER_FRAME(rt, &nf);
+    nf.cur_func = JS_MKPTR(JS_TAG_OBJECT, np);
+    nf.arg_count = 1;
+    nf.arg_buf = (JSValue *)argv;
+    rt->current_stack_frame = &nf;
+    v = np->u.cfunc.c_function.iterator_next(np->u.cfunc.realm, JS_MKPTR(JS_TAG_OBJECT, it), 1, argv, &done, np->u.cfunc.magic);
+    REGVM_LEAVE_FRAME(rt, &nf);
+    REGVM_LEAVE_FRAME(rt, sf);
+    rt->current_stack_frame = sf->prev_frame;
+    s->state = JS_GENERATOR_STATE_SUSPENDED_YIELD_STAR;
+    if (JS_IsException(v)) {
+        s->func_state.throw_flag = true;
+        return 0;
+    }
+    if (done != true) {
+        *pret = v;
+        *pdone = done;
+        return 1;
+    }
+    if (it->class_id == JS_CLASS_GENERATOR) {
+        JS_REF_COUNT(it)++;
+        it->u.generator_data->final = v;
+        *pend = it;
+    } else {
+        JS_FreeValue(ctx, v);
+    }
+    return 0;
+}
+
 static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val,
                                  int argc, JSValueConst *argv,
                                  int *pdone, int magic)
 {
+    JSObject *ended = NULL;
     JSGeneratorData *s = JS_GetOpaque(this_val, JS_CLASS_GENERATOR);
     JSStackFrame *sf;
     JSValue ret;
@@ -58101,6 +58377,14 @@ static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val,
         }
         break;
     case JS_GENERATOR_STATE_SUSPENDED_YIELD_STAR:
+        if (magic == GEN_MAGIC_NEXT && s->inner != NULL) {
+            s->func_state.throw_flag = false;
+            if (js_generator_pass(ctx, s, argv, &ret, pdone, &ended))
+                return ret;
+            if (s->func_state.throw_flag)
+                goto exec;
+        }
+        /* fall thru */
     case JS_GENERATOR_STATE_SUSPENDED_YIELD:
 #if QJS_JIT
         if (magic == GEN_MAGIC_NEXT && s->state == JS_GENERATOR_STATE_SUSPENDED_YIELD && ctx->rt->jit != NULL) {
@@ -58125,8 +58409,16 @@ static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val,
         exec_no_arg:
             s->func_state.throw_flag = false;
         }
+    exec:
         s->state = JS_GENERATOR_STATE_EXECUTING;
         ret = js_generator_ran(ctx, s, async_func_resume(ctx, &s->func_state), pdone);
+        if (ended != NULL) {
+            JSValue v = ended->u.generator_data->final;     /* not asked for when this one was stopped before */
+
+            ended->u.generator_data->final = JS_UNDEFINED;
+            JS_FreeValue(ctx, v);
+            JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, ended));
+        }
         break;
     case JS_GENERATOR_STATE_COMPLETED:
     done:
@@ -58134,7 +58426,8 @@ static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val,
         switch(magic) {
         default:
         case GEN_MAGIC_NEXT:
-            ret = JS_UNDEFINED;
+            ret = s->final;
+            s->final = JS_UNDEFINED;
             break;
         case GEN_MAGIC_RETURN:
             ret = js_dup(argv[0]);
@@ -58227,6 +58520,7 @@ static JSValue js_call_generator_function(JSContext *ctx, JSValueConst func_obj,
         return JS_EXCEPTION;
     memset(s, 0, sizeof(*s));
     s->state = JS_GENERATOR_STATE_SUSPENDED_START;
+    s->final = JS_UNDEFINED;
     if (async_func_init(ctx, &s->func_state, func_obj, this_obj, argc, argv, room != 0 ? s + 1 : NULL)) {
         s->state = JS_GENERATOR_STATE_COMPLETED;
         goto fail;
@@ -76246,8 +76540,7 @@ static void resolve_emit_field(JSFunctionDef *s, DynBuf *bc_out,
     dbuf_put_u32(bc_out, atom);
 }
 
-/* The table of a register program is made from the positions of the stack program when the program is written (regvm_write_pc2line). A profiling
-   build keeps the stack table and src_pc, which maps a register offset to its stack pc (regvm_line_key). */
+/* The table of a register program is made from the positions of the stack program when the program is written (regvm_write_pc2line). */
 #if QJS_REGVM
 #define QJS_REGVM_PC2LINE 1
 #else
@@ -79502,7 +79795,7 @@ static __attribute__((noinline)) void *lower_malloc_large(JSContext *ctx, size_t
     return p;
 }
 
-static inline void *lower_malloc(JSContext *ctx, size_t size)
+static no_inline void *lower_malloc(JSContext *ctx, size_t size)
 {
     JSRuntime *rt = ctx->rt;
     uint8_t *p;
@@ -79543,7 +79836,7 @@ static void *lower_calloc(JSContext *ctx, size_t size)
     return p;
 }
 
-static inline void lower_free(JSContext *ctx, void *p)
+static no_inline void lower_free(JSContext *ctx, void *p)
 {
     if (!p)
         return;
@@ -95232,15 +95525,11 @@ static void js_set_program(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode
         ? 255 : (uint8_t)fd->regvm_var_count;
     b->regvm_ctl_count = fd->regvm_ctl_count;
     b->regvm_pic_count = fd->regvm_pic_count;
-    b->regvm_rcc = fd->regvm_rcc;
-    fd->regvm_rcc = NULL;
     b->regvm_fill = fd->regvm_fill;
     b->regvm_fill_count = fd->regvm_fill_count;
     fd->regvm_fill = NULL;
     fd->regvm_fill_count = 0;
     b->regvm_compiled = 1;
-    b->regvm_src_pc = fd->regvm_src_pc;
-    fd->regvm_src_pc = NULL;
     memcpy(b->regvm_code, fd->regvm_code, fd->regvm_len);
     js_free(ctx, fd->regvm_code);
     fd->regvm_code = NULL;
@@ -96116,7 +96405,6 @@ static void js_late_install(JSContext *ctx, JSFunctionBytecode *b, JSLateLowered
         b->cpool = (JSValue *)r->block;
         b->cpool_count = fd->cpool_count;
     }
-    b->ic_count = fd->ic_count;
     b->stack_size = r->stack_size;
     b->var_ref_count = fd->var_ref_count;
     js_set_program(ctx, fd, b, r->block + r->pool_size);
@@ -96130,8 +96418,6 @@ static void js_late_install(JSContext *ctx, JSFunctionBytecode *b, JSLateLowered
 static void js_late_free_program(JSRuntime *rt, JSFunctionBytecode *b)
 {
     js_free_rt(rt, b->regvm_fill);
-    js_free_rt(rt, b->regvm_rcc);
-    js_free_rt(rt, b->regvm_src_pc);
     js_free_rt(rt, b->pc2line_buf);
     regvm_free_program_atoms(rt, b->regvm_code, b->regvm_len);
     js_free_objlit_tab(rt, b->objlit_tab, b->objlit_count);
@@ -96515,12 +96801,9 @@ static void js_late_split(JSContext *ctx, JSFunctionBytecode *b)
     b->regvm_pic = NULL;
     b->regvm_pic_holder = NULL;
     b->regvm_fill = NULL;
-    b->regvm_rcc = NULL;
-    b->regvm_src_pc = NULL;
     b->pc2line_buf = NULL;
     b->objlit_tab = NULL;
     b->objlit_count = 0;
-    b->ic_table = NULL;
     b->args_captured = 0;
     b->late = NULL;
     js_late_commit(ctx, b, &r);
@@ -96533,12 +96816,14 @@ static void js_late_free_split(JSRuntime *rt, JSFunctionBytecode *old)
 
     JS_LATE_ASSERT(JS_REF_COUNT(old) == 1);
     remove_gc_object(&old->header);
+#if !QJS_REGVM
     js_free_ic_table(rt, old);
+#endif
     js_free_late_body(rt, base->late);
     js_retire_program(rt, old, base);
     for (i = 0; i < old->cpool_count; i++)
         JS_FreeValueRT(rt, old->cpool[i]);
-    JS_FreeContext(old->realm);
+    js_release_context(old->realm);
     js_free_rt(rt, old);
 }
 #endif
@@ -97121,9 +97406,9 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 
     /* IC site count is serialized; read and transition tables are runtime-only
        and allocated independently on their first fill. */
-    if (!late)
-        b->ic_count = fd->ic_count;
-    b->ic_entries = JS_IC_ENTRIES;
+#if !QJS_REGVM
+    b->ic_count = fd->ic_count;
+#endif
 
 #if QJS_REGVM
     /* No stack bytecode: byte_code_buf stays NULL and byte_code_len 0.
@@ -97300,7 +97585,9 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     }
 #endif
     /* release IC-held shape refs and free the table */
+#if !QJS_REGVM
     js_free_ic_table(rt, b);
+#endif
     if (b->ctor) {
         JSFnCtor *fc = b->ctor;
 
@@ -97367,7 +97654,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
         JS_FreeAtomRT(rt, cv->var_name);
     }
     if (b->realm)
-        JS_FreeContext(b->realm);
+        js_release_context(b->realm);
 
     js_free_objlit_tab(rt, b->objlit_tab, b->objlit_count);
     JS_FreeAtomRT(rt, b->func_name);
@@ -98954,6 +99241,9 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     int lift_phase = 0;
     bool parse_again = false, scan_all = false, skim_again = false, in_build_stack_trace = ctx->rt->in_build_stack_trace;
     JSValue pending;
+    struct JSEvalKept *keep = ctx->rt->eval_keep;
+
+    ctx->rt->eval_keep = NULL;
 
     js_parse_init(ctx, s, input, input_len, filename, line);
     skip_shebang(&s->buf_ptr, s->buf_end);
@@ -99151,6 +99441,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     /* Could add a flag to avoid resolution if necessary */
     if (m) {
         m->func_obj = fun_obj;
+        flags &= ~JS_EVAL_FLAG_TRY_MODULE; /* it is a module */
         if (js_resolve_module(ctx, m) < 0)
             goto fail1;
         fun_obj = JS_NewModuleValue(ctx, m);
@@ -99158,6 +99449,8 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     if (flags & JS_EVAL_FLAG_COMPILE_ONLY) {
         ret_val = fun_obj;
     } else {
+        if (keep)
+            js_eval_keep(keep, fun_obj);
         ret_val = JS_EvalFunctionInternal(ctx, fun_obj, this_obj, var_refs, sf);
     }
     return ret_val;
@@ -99169,6 +99462,10 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     /* XXX: should free all the unresolved dependencies */
     if (m)
         js_free_module_def(ctx, m);
+    if (eval_type == JS_EVAL_TYPE_MODULE && (flags & JS_EVAL_FLAG_TRY_MODULE)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return JS_UNDEFINED;
+    }
     return JS_EXCEPTION;
 }
 
@@ -99231,24 +99528,138 @@ static JSValue js_eval_json_literal(JSContext *ctx, const char *str, size_t len)
     return JS_UNINITIALIZED;
 }
 
+/*
+ * Programs of indirect `eval` and of the Function constructor. A text that comes a second time is compiled for good: the third time its program only runs.
+ * Templates are left out, because each evaluation makes its own template objects. A full collection forgets all of them.
+ */
+#define JS_EVALS 16
+#define JS_EVAL_KEPT_MAX 16384      /* characters */
+typedef struct JSEvalKept {
+    uint32_t hash, len;             /* of the text last seen here */
+    uint32_t wide;
+    uint8_t fast;                   /* how the runtime compiled then */
+    JSContext *ctx;                 /* where `fn` was compiled; not counted, since `fn` counts it */
+    JSValue text;                   /* or undefined */
+    JSValue fn;                     /* the program, or undefined */
+} JSEvalKept;
+
+static void js_eval_forget(JSRuntime *rt)
+{
+    int i;
+
+    if (rt->evals == NULL)
+        return;
+    for (i = 0; i < JS_EVALS; i++) {
+        JSEvalKept *e = &rt->evals[i];
+        JSValue text = e->text, fn = e->fn;
+
+        e->len = 0;
+        e->text = e->fn = JS_UNDEFINED;
+        JS_FreeValueRT(rt, text);
+        JS_FreeValueRT(rt, fn);
+    }
+}
+
+#ifndef QJS_DISABLE_PARSER
+/* The program of the entry's text. A collection may have forgotten the text while it was compiled. */
+static void js_eval_keep(JSEvalKept *e, JSValueConst fn)
+{
+    if (!JS_IsUndefined(e->text) && JS_IsUndefined(e->fn))
+        e->fn = js_dup(fn);
+}
+#endif
+
+void JS_FreeContext(JSContext *ctx)
+{
+    js_eval_forget(ctx->rt); /* the programs hold their context */
+    js_release_context(ctx);
+}
+
+/* The entry for a text, with *phit set when its program is there. NULL: not a text to remember. */
+static JSEvalKept *js_eval_look(JSContext *ctx, JSValueConst val, bool *phit)
+{
+    JSRuntime *rt = ctx->rt;
+    JSEvalKept *e;
+    JSString *p;
+    uint32_t h, len;
+    int i;
+
+    *phit = false;
+    if (JS_VALUE_GET_TAG(val) != JS_TAG_STRING)
+        return NULL;
+    p = JS_VALUE_GET_STRING(val);
+    len = p->len;
+    if (len == 0 || len > JS_EVAL_KEPT_MAX || p->kind != JS_STRING_KIND_NORMAL)
+        return NULL;
+    if (rt->evals == NULL) {
+        rt->evals = js_calloc_rt(rt, JS_EVALS, sizeof(*rt->evals));
+        if (rt->evals == NULL)
+            return NULL;
+        for (i = 0; i < JS_EVALS; i++)
+            rt->evals[i].text = rt->evals[i].fn = JS_UNDEFINED;
+    }
+    h = hash_string(p, 1);
+    e = &rt->evals[(h ^ h >> 16) & (JS_EVALS - 1)];
+    if (e->hash == h && e->len == len && e->wide == p->is_wide_char) {
+        if (e->ctx == ctx && e->fast == rt->compile_mode && !JS_IsUndefined(e->fn)) {
+            JSString *t = JS_VALUE_GET_STRING(e->text);     /* of an earlier text, until the program of this one is there */
+
+            *phit = t->len == len && t->is_wide_char == p->is_wide_char && memcmp(strv(t), strv(p), (size_t)len << p->is_wide_char) == 0;
+        }
+        return e;
+    }
+    e->hash = h;
+    e->len = len;
+    e->wide = p->is_wide_char;
+    return NULL;
+}
+
+/* A debugger wants to hear of every compilation. */
+static bool js_eval_debugged(JSContext *ctx)
+{
+#if JS_ENABLE_DEBUGGER
+    return ctx->debug_trace != NULL;
+#else
+    return false;
+#endif
+}
+
 static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
                              JSValueConst val, int flags, int scope_idx)
 {
+    JSEvalKept *e = NULL;
     JSValue ret;
     const char *str;
     size_t len;
+    bool hit;
 
     if (!JS_IsString(val))
         return js_dup(val);
+    if (flags == JS_EVAL_TYPE_INDIRECT && ctx->eval_internal && !js_eval_debugged(ctx)) {
+        e = js_eval_look(ctx, val, &hit);
+        if (hit)
+            return JS_EvalFunctionInternal(ctx, js_dup(e->fn), this_obj, NULL, NULL);
+    }
     str = JS_ToCStringLen(ctx, &len, val);
     if (!str)
         return JS_EXCEPTION;
     ret = ctx->eval_internal ? js_eval_json_literal(ctx, str, len) : JS_UNINITIALIZED;
-    if (JS_IsUninitialized(ret))
+    if (JS_IsUninitialized(ret)) {
+        if (e != NULL && !memchr(str, '`', len)) {
+            JSValue text = e->text, fn = e->fn;
+
+            e->text = js_dup(val);
+            e->fn = JS_UNDEFINED;
+            e->ctx = ctx;
+            e->fast = ctx->rt->compile_mode;
+            ctx->rt->eval_keep = e;
+            JS_FreeValue(ctx, text);
+            JS_FreeValue(ctx, fn);
+        }
         ret = JS_EvalInternal(ctx, this_obj, str, len, "<input>", 1, flags, scope_idx);
+    }
     JS_FreeCString(ctx, str);
     return ret;
-
 }
 
 JSValue JS_EvalThis(JSContext *ctx, JSValueConst this_obj,
@@ -102407,6 +102818,7 @@ static int BC_add_object_ref(BCReaderState *s, JSValue obj)
     return BC_add_object_ref1(s, JS_VALUE_GET_OBJ(obj));
 }
 
+#if !QJS_REGVM
 static int js_validate_ic_bytecode(JSContext *ctx, JSFunctionBytecode *b)
 {
     const uint8_t *buf = b->byte_code_buf;
@@ -102505,6 +102917,7 @@ fail:
         js_free(ctx, ic_seen);
     return -1;
 }
+#endif
 
 #if QJS_REGVM
 #if QJS_AOT
@@ -103016,7 +103429,9 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
             JS_ThrowSyntaxError(ctx, "invalid inline-cache metadata: too many sites");
             goto fail;
         }
+#if !QJS_REGVM
         bc.ic_count = ic_count;
+#endif
     }
     if (bc_get_leb128_int(s, &local_count))
         goto fail;
@@ -103096,7 +103511,6 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
 
     memcpy(b, &bc, sizeof(*b));
     bc.func_name = JS_ATOM_NULL;
-    b->ic_entries = JS_IC_ENTRIES;
     JS_REF_COUNT(b) = 1;
     if (b->local_count != 0) {
         b->vardefs = (void *)((uint8_t*)b + layout.vardefs_offset);
@@ -105638,9 +106052,33 @@ static JSValue js_own_list(JSContext *ctx, JSObject *p, int kind)
 
 #if !QJS_PACKED_ARRAYS
     if (p->class_id == JS_CLASS_ARRAY) {
-        if (!p->fast_array || p->holey || sh->prop_count != 1 || p->u.array.count > countof(t))
+        if (!p->fast_array || p->holey || sh->prop_count != 1)
             return JS_UNINITIALIZED;
         n = p->u.array.count;
+        if (n > countof(t)) {
+            JSObject *q;
+
+            if (kind != JS_ITERATOR_KIND_KEY)
+                return JS_UNINITIALIZED;
+            r = JS_NewArray(ctx);
+            if (JS_IsException(r))
+                return r;
+            q = JS_VALUE_GET_OBJ(r);
+            if (expand_fast_array(ctx, q, n))
+                goto fail_keys;
+            for (i = 0; i < n; i++) {
+                pair[0] = js_index_to_string(ctx, i);
+                if (JS_IsException(pair[0]))
+                    goto fail_keys;
+                JS_ARR_VALS(q)[i] = pair[0];
+                q->u.array.count = i + 1;
+            }
+            q->prop[0].u.value = js_int32(n);
+            return r;
+        fail_keys:
+            JS_FreeValue(ctx, r);
+            return JS_EXCEPTION;
+        }
         if (n == 0)
             return js_empty_result(ctx);
         for (i = 0; i < n; i++)
@@ -105852,14 +106290,60 @@ static JSValue js_object_preventExtensions(JSContext *ctx, JSValueConst this_val
 /* hasOwnProperty of an ordinary object and a key that is an atom's own string (no conversion, nothing that runs JavaScript): its
    own properties are its shape's, one lookup with no reference taken; the atom lives as long as the key does. 1 or 0, or -1 when
    the operands are not of this kind. */
+/* The atom of a property key that is a string or an index, without making one: JS_ATOM_NULL when no property anywhere has that name. False: it
+   is another kind of key. The atom is borrowed. */
+static inline bool js_key_atom_known(JSRuntime *rt, JSValueConst key, JSAtom *patom)
+{
+    JSString *str;
+    JSAtomStruct *p;
+    uint32_t h, i, n;
+
+    if (JS_VALUE_GET_TAG(key) == JS_TAG_INT && JS_VALUE_GET_INT(key) >= 0) {
+        *patom = __JS_AtomFromUInt32((uint32_t)JS_VALUE_GET_INT(key));
+        return true;
+    }
+    if (JS_VALUE_GET_TAG(key) != JS_TAG_STRING)
+        return false;
+    str = JS_VALUE_GET_STRING(key);
+    if (likely(str->atom_type == JS_ATOM_TYPE_STRING)) {
+        *patom = js_get_atom_index(rt, str);
+        return true;
+    }
+    if (is_num_string(&n, str) && n <= JS_ATOM_MAX_INT) {
+        *patom = __JS_AtomFromUInt32(n);
+        return true;
+    }
+    h = hash_string(str, JS_ATOM_TYPE_STRING) & JS_ATOM_HASH_MASK;
+    for (i = rt->atom_hash[h & (rt->atom_hash_size - 1)]; i != 0; i = p->hash_next) {
+        p = rt->atom_array[i];
+        if (p->hash == h && p->atom_type == JS_ATOM_TYPE_STRING && p->len == str->len && js_string_memcmp(p, str, str->len) == 0)
+            break;
+    }
+    *patom = i;
+    return true;
+}
+
+/* Has the object a property of its own with that name? -1: only the engine's long way knows. */
 static inline int js_has_own_atom_key(JSContext *ctx, JSValueConst obj, JSValueConst key)
 {
     JSProperty *pr;
+    JSObject *p;
+    JSAtom atom;
 
-    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT || JS_VALUE_GET_OBJ(obj)->is_exotic ||
-        JS_VALUE_GET_TAG(key) != JS_TAG_STRING || JS_VALUE_GET_STRING(key)->atom_type != JS_ATOM_TYPE_STRING)
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
         return -1;
-    return find_own_property(&pr, JS_VALUE_GET_OBJ(obj), js_get_atom_index(ctx->rt, JS_VALUE_GET_STRING(key))) != NULL;
+    p = JS_VALUE_GET_OBJ(obj);
+    if ((p->is_exotic && !(p->class_id == JS_CLASS_ARRAY && p->fast_array)) || !js_key_atom_known(ctx->rt, key, &atom))
+        return -1;
+    if (atom == JS_ATOM_NULL)
+        return 0;
+    if (p->is_exotic && __JS_AtomIsTaggedInt(atom)) {
+        uint32_t idx = __JS_AtomToUInt32(atom);
+
+        /* no other place has the indexes of such an array */
+        return idx < p->u.array.count && !(p->holey && js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]));
+    }
+    return find_own_property(&pr, p, atom) != NULL;
 }
 
 static JSValue js_object_hasOwnProperty(JSContext *ctx, JSValueConst this_val,
@@ -106599,10 +107083,12 @@ static inline bool js_fast_array_length(JSValueConst obj, uint32_t *pres)
     return true;
 }
 
+/* The length of an array-like: 0 when it is negative, UINT32_MAX when it is greater. */
 static __exception int js_get_length32(JSContext *ctx, uint32_t *pres,
                                        JSValueConst obj)
 {
     JSValue len_val;
+    int64_t len;
     if (js_fast_array_length(obj, pres))
         return 0;
     len_val = JS_GetProperty(ctx, obj, JS_ATOM_length);
@@ -106610,7 +107096,16 @@ static __exception int js_get_length32(JSContext *ctx, uint32_t *pres,
         *pres = 0;
         return -1;
     }
-    return JS_ToUint32Free(ctx, pres, len_val);
+    if (likely(JS_VALUE_GET_TAG(len_val) == JS_TAG_INT)) {
+        *pres = max_int(JS_VALUE_GET_INT(len_val), 0);
+        return 0;
+    }
+    if (JS_ToLengthFree(ctx, &len, len_val)) {
+        *pres = 0;
+        return -1;
+    }
+    *pres = min_int64(len, UINT32_MAX);
+    return 0;
 }
 
 static __exception int js_get_length64(JSContext *ctx, int64_t *pres,
@@ -107532,6 +108027,23 @@ static JSValue js_aggregate_error_constructor(JSContext *ctx,
 
 /* Array */
 
+/* Move n values within an array when none of those copied or overwritten has a count. */
+static bool js_copy_plain(JSValue *to, const JSValue *from, int64_t n)
+{
+    int64_t i, k;
+
+    for (i = 0; i < n; i = k) {
+        unsigned counted = 0;
+
+        for (k = i; k < min_int64(i + 64, n); k++)
+            counted |= JS_VALUE_HAS_REF_COUNT(to[k]) | JS_VALUE_HAS_REF_COUNT(from[k]);
+        if (counted)
+            return false;
+    }
+    memmove(to, from, n * sizeof(*to));
+    return true;
+}
+
 static int JS_CopySubArray(JSContext *ctx,
                            JSValue obj, int64_t to_pos,
                            int64_t from_pos, int64_t count, int dir)
@@ -107568,6 +108080,10 @@ static int JS_CopySubArray(JSContext *ctx,
             if (dir < 0) {
                 l = min_int64(l, from + 1);
                 l = min_int64(l, to + 1);
+                if (js_copy_plain(&JS_ARR_VALS(p)[to - l + 1], &JS_ARR_VALS(p)[from - l + 1], l)) {
+                    i += l;
+                    continue;
+                }
                 for(j = 0; j < l; j++) {
                     set_value(ctx, &JS_ARR_VALS(p)[to - j],
                               js_dup(JS_ARR_VALS(p)[from - j]));
@@ -107575,6 +108091,10 @@ static int JS_CopySubArray(JSContext *ctx,
             } else {
                 l = min_int64(l, len - from);
                 l = min_int64(l, len - to);
+                if (js_copy_plain(&JS_ARR_VALS(p)[to], &JS_ARR_VALS(p)[from], l)) {
+                    i += l;
+                    continue;
+                }
                 for(j = 0; j < l; j++) {
                     set_value(ctx, &JS_ARR_VALS(p)[to + j],
                               js_dup(JS_ARR_VALS(p)[from + j]));
@@ -107881,6 +108401,20 @@ static bool js_array_species_is_default(JSContext *ctx, JSValueConst obj)
     ac = JS_VALUE_GET_OBJ(ctx->array_ctor);
     proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]);
 
+#if QJS_REGVM
+    if (likely(p->shape == ctx->array_shape)) {
+        /* it has nothing but a length: the two places are where the last lookups found them */
+        JSLookEntry *e = js_look(ctx->rt, p, JS_ATOM_constructor);
+
+        if (likely(e != NULL && e->kind == JS_LOOK_DATA && e->holder == proto) && JS_IsObject(js_look_prop(e, p)->u.value) &&
+            JS_VALUE_GET_OBJ(js_look_prop(e, p)->u.value) == ac &&
+            (e = js_look(ctx->rt, ac, JS_ATOM_Symbol_species)) != NULL && e->kind == JS_LOOK_GETTER && e->holder == NULL &&
+            (getter = JS_PR_GS(js_look_prop(e, ac)).getter) != NULL && getter->class_id == JS_CLASS_C_FUNCTION &&
+            getter->u.cfunc.cproto == JS_CFUNC_getter && getter->u.cfunc.c_function.getter == js_get_this)
+            return true;
+    }
+#endif
+
     /* (1) */
     if (p->shape->proto != proto)
         return false;
@@ -108088,7 +108622,7 @@ static int js_concat_room(JSContext *ctx, JSObject *p, int64_t n, int64_t more)
 {
     uint32_t count = p->u.array.count, gap, i;
 
-    if (!JS_ARR_GENERIC(p) || count > n || n - count > JS_ARRAY_HOLE_MAX_GAP || n + more > INT32_MAX)
+    if (!JS_ARR_GENERIC(p) || count > n || (n - count > JS_ARRAY_HOLE_MAX_GAP && n > JS_ARRAY_HOLE_DECLARED) || n + more > INT32_MAX)
         return 0;
     if (p->u.array.u1.size < (uint32_t)(n + more) && expand_fast_array(ctx, p, (uint32_t)(n + more)) < 0)
         return -1;
@@ -108527,6 +109061,10 @@ static JSValue js_array_every_loop(JSContext *ctx, JSValue obj, JSValueConst fun
             present = JS_TryGetPropertyInt64(ctx, obj, k, &val);
             if (present < 0)
                 goto exception;
+            if (!present) {
+                k = js_behind_holes(ctx, obj, k, len) - 1;
+                continue;
+            }
         }
         if (present) {
             index_val = js_int64(k);
@@ -108672,6 +109210,8 @@ static JSValue js_array_reduce_begin(JSContext *ctx, JSValueConst this_val,
                     goto exception;
                 if (present)
                     break;
+                if (!(special & special_reduceRight))
+                    k = js_behind_holes(ctx, obj, k1, len);
             }
         }
     }
@@ -108709,6 +109249,11 @@ static JSValue js_array_reduce_loop(JSContext *ctx, JSValue obj, JSValueConst fu
             present = JS_TryGetPropertyInt64(ctx, obj, k1, &val);
             if (present < 0)
                 goto exception;
+            if (!present) {
+                if (!(special & special_reduceRight))
+                    k = js_behind_holes(ctx, obj, k1, len) - 1;
+                continue;
+            }
         }
         if (present) {
             index_val = js_int64(k1);
@@ -109206,6 +109751,19 @@ static JSValue js_array_toString(JSContext *ctx, JSValueConst this_val,
     return ret;
 }
 
+/* The characters `join` writes for a value that is no string, without calling anything of the program: how many, or -1 when the value is another one. */
+static int js_join_short(JSValueConst v, char *buf)
+{
+    switch (JS_VALUE_GET_TAG(v)) {
+    case JS_TAG_INT: return (int)i32toa(buf, JS_VALUE_GET_INT(v));
+    case JS_TAG_UNDEFINED: case JS_TAG_NULL: return 0;
+    case JS_TAG_BOOL:
+        memcpy(buf, JS_VALUE_GET_BOOL(v) ? "true" : "false", 5);
+        return JS_VALUE_GET_BOOL(v) ? 4 : 5;
+    default: return -1;
+    }
+}
+
 /* The join of a dense array that holds only strings: no element read or conversion runs user code, so the result is allocated once at its final
    size. 'sep' is the separator, NULL for the one 8-bit character 'c'. JS_UNDEFINED when the array is another kind, or the result is empty or
    too long: nothing was done. */
@@ -109215,6 +109773,7 @@ static JSValue js_array_join_strings(JSContext *ctx, JSObject *ap, int64_t n, JS
     const JSValue *tab;
     int64_t i, len;
     int wide, k, pos;
+    char num[16];
 
     if (ap->class_id != JS_CLASS_ARRAY || !ap->fast_array || n <= 0 || ap->u.array.count != n)
         return JS_UNDEFINED;
@@ -109226,11 +109785,15 @@ static JSValue js_array_join_strings(JSContext *ctx, JSObject *ap, int64_t n, JS
     wide = n > 1 && sep && sep->is_wide_char;
     len = (n - 1) * (sep ? (int64_t)sep->len : 1);
     for (i = 0; i < n; i++) {
-        if (JS_VALUE_GET_TAG(tab[i]) != JS_TAG_STRING)
+        if (likely(JS_VALUE_GET_TAG(tab[i]) == JS_TAG_STRING)) {
+            p = JS_VALUE_GET_STRING(tab[i]);
+            len += p->len;
+            wide |= p->is_wide_char;
+        } else if ((k = js_join_short(tab[i], num)) < 0) {
             return JS_UNDEFINED;
-        p = JS_VALUE_GET_STRING(tab[i]);
-        len += p->len;
-        wide |= p->is_wide_char;
+        } else {
+            len += k;
+        }
     }
     if (len <= 0 || len > JS_STRING_LEN_MAX)
         return JS_UNDEFINED;
@@ -109239,6 +109802,18 @@ static JSValue js_array_join_strings(JSContext *ctx, JSObject *ap, int64_t n, JS
         return JS_EXCEPTION;
     pos = 0;
     for (i = 0; i < 2 * n - 1; i++) {
+        if (!(i & 1) && unlikely(JS_VALUE_GET_TAG(tab[i >> 1]) != JS_TAG_STRING)) {
+            int m = js_join_short(tab[i >> 1], num);
+
+            for (k = 0; k < m; k++) {
+                if (wide)
+                    str16(str)[pos + k] = (uint8_t)num[k];
+                else
+                    str8(str)[pos + k] = (uint8_t)num[k];
+            }
+            pos += m;
+            continue;
+        }
         p = i & 1 ? sep : JS_VALUE_GET_STRING(tab[i >> 1]);
         if (!p) {
             if (wide)
@@ -109730,8 +110305,7 @@ static int js_slice_with_holes(JSContext *ctx, JSObject *p, JSObject *ap, int64_
         src = JS_ARR_VALS(p) + start;
         js_dup_values(dst, src, (uint32_t)have);
         if (p->class_id == JS_CLASS_ARRAY && p->holey)
-            for (i = 0; i < have; i++)
-                holes += js_array_slot_is_hole(src[i]);
+            holes = js_count_holes(src, (uint32_t)have);
     }
     ap->u.array.count = (uint32_t)have;
     if (holes != 0) {
@@ -114662,7 +115236,34 @@ static JSValue js_string_split_body(JSContext *ctx, JSValueConst this_val,
         }
         if (expand_fast_array(ctx, JS_VALUE_GET_OBJ(A), n))
             goto exception;
-        for (i = 0; i < n; i++) {
+        i = 0;
+#if !QJS_PACKED_ARRAYS
+        {
+            JSObject *ap = JS_VALUE_GET_OBJ(A);
+            JSValue *av = JS_ARR_VALS(ap);
+            JSString **one = ctx->rt->onechar;
+
+            /* the array has its room, and most characters have a string that is kept: only counts change */
+            for (; i < n; i++) {
+                uint32_t c = sp->is_wide_char ? str16(sp)[i] : str8(sp)[i];
+
+                if (c < 0x100 && likely(one[c] != NULL)) {
+                    JS_REF_COUNT(one[c])++;
+                    T = JS_MKPTR(JS_TAG_STRING, one[c]);
+                } else {
+                    T = js_new_string_char(ctx, c);
+                    if (JS_IsException(T))
+                        break;
+                }
+                av[i] = T;
+            }
+            ap->u.array.count = i;
+            ap->prop[0].u.value = js_int32(i);
+            if (i < n)
+                goto exception;
+        }
+#endif
+        for (; i < n; i++) {
             T = js_new_string_char(ctx, string_get(sp, i));
             if (JS_IsException(T) || add_fast_array_element(ctx, JS_VALUE_GET_OBJ(A), T, 0) < 0)
                 goto exception;
@@ -117264,6 +117865,78 @@ static int js_regexp_first_set_scan8(JSContext *ctx, const uint8_t *bitmap,
     }
     return len;
 }
+
+#if JS_REGEXP_FIRST_SET_SIMD
+/* Whether none of the n bytes at s is in the set. Two loads that overlap read what is less than a vector. */
+static bool js_regexp_none_of(const uint8_t *bitmap, const uint8_t *s, uint32_t n)
+{
+    const uint8x16x2_t set = {{ vld1q_u8(bitmap), vld1q_u8(bitmap + 16) }};
+    const uint8x16_t ones = vdupq_n_u8(1), seven = vdupq_n_u8(7);
+    uint32_t i;
+
+#define JS_NONE_OF(v) (vmaxvq_u8(vtstq_u8(vqtbl2q_u8(set, vshrq_n_u8(v, 3)), vshlq_u8(ones, vreinterpretq_s8_u8(vandq_u8(v, seven))))) == 0)
+    if (n >= 16) {
+        uint8x16_t v;
+
+        for (i = 0; i + 16 < n; i += 16) {
+            v = vld1q_u8(s + i);
+            if (!JS_NONE_OF(v))
+                return false;
+        }
+        v = vld1q_u8(s + n - 16);
+        return JS_NONE_OF(v);
+    }
+    if (n >= 8) {
+        uint8x16_t v = vcombine_u8(vld1_u8(s), vld1_u8(s + n - 8));
+        return JS_NONE_OF(v);
+    }
+#undef JS_NONE_OF
+    for (i = 0; i < n; i++)
+        if (bitmap[s[i] >> 3] >> (s[i] & 7) & 1)
+            return false;
+    return true;
+}
+#else
+#ifdef JS_REGEXP_FIRST_SET_SSSE3
+static __attribute__((target("ssse3"))) bool js_regexp_none_of_ssse3(const uint8_t *bitmap, const uint8_t *s, uint32_t n)
+{
+    const __m128i lo = _mm_loadu_si128((const __m128i *)bitmap), hi = _mm_loadu_si128((const __m128i *)(bitmap + 16));
+    const __m128i bits = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+    __m128i v, idx, set, bit;
+    uint32_t i = 0;
+
+    for (;;) {
+        /* two loads that overlap read what is less than a vector, and the last vector overlaps the one before it */
+        if (n < 16)
+            v = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)s), _mm_loadl_epi64((const __m128i *)(s + n - 8)));
+        else
+            v = _mm_loadu_si128((const __m128i *)(s + (i + 16 < n ? i : n - 16)));
+        idx = _mm_and_si128(_mm_srli_epi16(v, 3), _mm_set1_epi8(31));
+        set = _mm_or_si128(_mm_shuffle_epi8(lo, _mm_add_epi8(idx, _mm_set1_epi8(0x70))), _mm_shuffle_epi8(hi, _mm_sub_epi8(idx, _mm_set1_epi8(16))));
+        bit = _mm_shuffle_epi8(bits, _mm_and_si128(v, _mm_set1_epi8(7)));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(set, bit), bit)))
+            return false;
+        i += 16;
+        if (i >= n)
+            return true;
+    }
+}
+#endif
+/* Whether none of the n bytes at s is in the set. */
+static bool js_regexp_none_of(const uint8_t *bitmap, const uint8_t *s, uint32_t n)
+{
+    uint32_t i;
+
+#ifdef JS_REGEXP_FIRST_SET_SSSE3
+    if (n >= 8 && __builtin_cpu_supports("ssse3"))
+        return js_regexp_none_of_ssse3(bitmap, s, n);
+#endif
+    for (i = 0; i < n; i++)
+        if (bitmap[s[i] >> 3] >> (s[i] & 7) & 1)
+            return false;
+    return true;
+}
+#endif
 
 /* The same for a 16-bit string, whose units above 255 are looked for in n ranges. */
 static int js_regexp_first_set_scan16(JSContext *ctx, const uint8_t *bitmap, const uint16_t (*r)[2], int n,
@@ -124151,6 +124824,49 @@ static __attribute__((noinline)) int map_table_grow(JSContext *ctx, JSMapState *
     return 0;
 }
 
+static JSValue js_map_set(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
+
+/* Fill the new collection `obj` from an array when nothing of the program can run on the way: `adder` is the engine's own, the array iterates as
+   arrays do, and each entry of a Map is an array that has both elements. 0: not such a case, and nothing was added; -1: exception. */
+static int js_map_fill(JSContext *ctx, JSValueConst obj, JSValueConst adder, JSValueConst arr, int magic)
+{
+    JSObject *f, *a, *q;
+    JSValueConst *v, *w;
+    JSValue r;
+    uint32_t i, n;
+
+    if (JS_VALUE_GET_TAG(arr) != JS_TAG_OBJECT)
+        return 0;
+    f = JS_VALUE_GET_OBJ(adder);
+    a = JS_VALUE_GET_OBJ(arr);
+    if (f->class_id != JS_CLASS_C_FUNCTION || f->u.cfunc.cproto != JS_CFUNC_generic_magic || f->u.cfunc.c_function.generic_magic != js_map_set ||
+        f->u.cfunc.magic != magic || a->class_id != JS_CLASS_ARRAY || !a->fast_array || !JS_ARR_GENERIC(a) || !js_array_iteration_pristine(ctx, a))
+        return 0;
+    n = a->u.array.count;
+    v = vc(JS_ARR_VALS(a));
+    for (i = 0; i < n; i++) {
+        if (!(magic & MAGIC_SET)) {
+            if (JS_VALUE_GET_TAG(v[i]) != JS_TAG_OBJECT)
+                return 0;
+            q = JS_VALUE_GET_OBJ(v[i]);
+            if (q->class_id != JS_CLASS_ARRAY || !q->fast_array || q->holey || !JS_ARR_GENERIC(q) || q->u.array.count < 2)
+                return 0;
+            if ((magic & MAGIC_WEAK) && !is_valid_weakref_target(JS_ARR_VALS(q)[0]))
+                return 0;
+        } else if ((magic & MAGIC_WEAK) && !is_valid_weakref_target(v[i])) {
+            return 0;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        w = magic & MAGIC_SET ? &v[i] : vc(JS_ARR_VALS(JS_VALUE_GET_OBJ(v[i])));
+        r = js_map_set(ctx, obj, magic & MAGIC_SET ? 1 : 2, w, magic);
+        if (JS_IsException(r))
+            return -1;
+        JS_FreeValue(ctx, r);
+    }
+    return 1;
+}
+
 static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
                                   int argc, JSValueConst *argv, int magic)
 {
@@ -124187,6 +124903,13 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
             goto fail;
         }
 
+        done = js_map_fill(ctx, obj, adder, arr, magic);
+        if (done < 0)
+            goto fail;
+        if (done > 0) {
+            JS_FreeValue(ctx, adder);
+            return obj;
+        }
         iter = JS_GetIterator(ctx, arr, false);
         if (JS_IsException(iter))
             goto fail;
@@ -125049,8 +125772,74 @@ static void js_map_mark(JSRuntime *rt, JSValueConst val,
 typedef struct JSMapIteratorData {
     JSValue obj;
     JSIteratorKindEnum kind;
+    bool unseen;                    /* made by a for-of itself: the program has no way to it while the loop runs to its end */
     JSMapRecord *cur_record;
 } JSMapIteratorData;
+
+#if QJS_REGVM
+static JSValue js_create_map_iterator(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
+
+/* The iterator of a for-of over a Map or a Set. */
+static JSValue js_map_iterator_open(JSContext *ctx, JSValueConst map, int magic)
+{
+    JSMapIteratorData *it;
+    JSValue r;
+
+#if QJS_JIT
+    r = js_jit_map_iterator(ctx, magic & 3);
+    if (JS_VALUE_GET_TAG(r) == JS_TAG_OBJECT) {
+        it = JS_VALUE_GET_OBJ(r)->u.map_iterator_data;
+        it->obj = js_dup(map);
+        it->kind = magic >> 2;
+        return r;
+    }
+#endif
+    r = js_create_map_iterator(ctx, map, 0, NULL, magic);
+    if (JS_VALUE_GET_TAG(r) == JS_TAG_OBJECT) {
+        it = JS_VALUE_GET_OBJ(r)->u.map_iterator_data;
+        it->unseen = true;
+    }
+    return r;
+}
+
+/* A Map, a Set or an iterator of one, walked by the engine's own functions: its iterator, without a call. JS_UNINITIALIZED when it is another object,
+   or the program put functions of its own there. */
+static JSValue regvm_map_iterator(JSContext *ctx, JSValue v)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(v), *f;
+    JSLookEntry *e;
+    int own = p->class_id == JS_CLASS_MAP_ITERATOR || p->class_id == JS_CLASS_SET_ITERATOR;
+
+    if (!own && p->class_id != JS_CLASS_MAP && p->class_id != JS_CLASS_SET)
+        return JS_UNINITIALIZED;
+    e = js_look(ctx->rt, p, JS_ATOM_Symbol_iterator);
+    if (e == NULL || e->kind != JS_LOOK_DATA || JS_VALUE_GET_TAG(js_look_prop(e, p)->u.value) != JS_TAG_OBJECT)
+        return JS_UNINITIALIZED;
+    f = JS_VALUE_GET_OBJ(js_look_prop(e, p)->u.value);
+    if (f->class_id != JS_CLASS_C_FUNCTION || f->u.cfunc.realm != ctx)
+        return JS_UNINITIALIZED;
+    if (own) {
+        p->u.map_iterator_data->unseen = false;
+        return f->u.cfunc.c_function.generic == js_iterator_proto_iterator ? js_dup(v) : JS_UNINITIALIZED;
+    }
+    if (f->u.cfunc.c_function.generic_magic != js_create_map_iterator || (f->u.cfunc.magic & 3) != p->class_id - JS_CLASS_MAP)
+        return JS_UNINITIALIZED;
+    return js_map_iterator_open(ctx, v, f->u.cfunc.magic);
+}
+
+/* The property `next` of an iterator that a for-of starts with. */
+static JSValue regvm_iterator_next(JSContext *ctx, JSValue it)
+{
+    if (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && !JS_VALUE_GET_OBJ(it)->is_exotic) {
+        JSObject *p = JS_VALUE_GET_OBJ(it);
+        JSLookEntry *e = js_look(ctx->rt, p, JS_ATOM_next);
+
+        if (e != NULL && e->kind == JS_LOOK_DATA)
+            return js_dup(js_look_prop(e, p)->u.value);
+    }
+    return JS_GetProperty(ctx, it, JS_ATOM_next);
+}
+#endif
 
 static void js_map_iterator_finalizer(JSRuntime *rt, JSValueConst val)
 {
@@ -125066,7 +125855,7 @@ static void js_map_iterator_finalizer(JSRuntime *rt, JSValueConst val)
             map_decref_record(rt, it->cur_record);
         }
         JS_FreeValueRT(rt, it->obj);
-        js_free_rt(rt, it);
+        /* it lives in the object's own block (js_create_map_iterator) */
     }
 }
 
@@ -125089,27 +125878,31 @@ static JSValue js_create_map_iterator(JSContext *ctx, JSValueConst this_val,
     JSMapState *s;
     JSMapIteratorData *it;
     JSValue enum_obj;
+    JSObject *proto, *p;
+    JSShape *sh;
 
     kind = magic >> 2;
     magic &= 3;
     s = JS_GetOpaque2(ctx, this_val, JS_CLASS_MAP + magic);
     if (!s)
         return JS_EXCEPTION;
-    enum_obj = JS_NewObjectClass(ctx, JS_CLASS_MAP_ITERATOR + magic);
+    proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_MAP_ITERATOR + magic]);
+    sh = find_hashed_shape_proto(ctx->rt, proto);
+    sh = likely(sh != NULL) ? js_dup_shape(sh) : js_new_shape(ctx, proto);
+    if (!sh)
+        return JS_EXCEPTION;
+    enum_obj = JS_NewObjectFromShapeCapExtra(ctx, sh, JS_CLASS_MAP_ITERATOR + magic, NULL, 0,
+                                             (sizeof(*it) + sizeof(JSValue) - 1) / sizeof(JSValue));
     if (JS_IsException(enum_obj))
-        goto fail;
-    it = js_malloc(ctx, sizeof(*it));
-    if (!it) {
-        JS_FreeValue(ctx, enum_obj);
-        goto fail;
-    }
+        return enum_obj;
+    p = JS_VALUE_GET_OBJ(enum_obj);
+    it = (JSMapIteratorData *)((JSProperty *)((uint8_t *)p + js_object_body_size(p->class_id)) + p->prop_inline_cap);
     it->obj = js_dup(this_val);
     it->kind = kind;
+    it->unseen = false;
     it->cur_record = NULL;
-    JS_SetOpaqueInternal(enum_obj, it);
+    p->u.map_iterator_data = it;
     return enum_obj;
- fail:
-    return JS_EXCEPTION;
 }
 
 /* The next record, which the iterator keeps in memory until it moves on, or NULL at the end. */
@@ -130073,6 +130866,18 @@ static JSValue js_bigint_asUintN(JSContext *ctx,
     uint64_t bits;
     JSValue res, a;
 
+#if JS_LIMB_BITS == 64
+    /* up to 64 bits are all in the lowest limb */
+    if (likely(JS_VALUE_GET_TAG(argv[0]) == JS_TAG_INT && (uint32_t)JS_VALUE_GET_INT(argv[0]) - 1 < 64 &&
+               (JS_VALUE_GET_TAG(argv[1]) == JS_TAG_SHORT_BIG_INT || JS_VALUE_GET_TAG(argv[1]) == JS_TAG_BIG_INT))) {
+        int shift = 64 - JS_VALUE_GET_INT(argv[0]);
+        uint64_t v = JS_VALUE_GET_TAG(argv[1]) == JS_TAG_SHORT_BIG_INT ? (uint64_t)(int64_t)JS_VALUE_GET_SHORT_BIG_INT(argv[1]) :
+                     ((const JSBigInt *)JS_VALUE_GET_PTR(argv[1]))->tab[0];
+
+        v <<= shift;
+        return asIntN ? JS_NewBigInt64(ctx, (int64_t)v >> shift) : JS_NewBigUint64(ctx, v >> shift);
+    }
+#endif
     if (JS_ToIndex(ctx, &bits, argv[0]))
         return JS_EXCEPTION;
     a = JS_ToBigInt(ctx, argv[1]);
@@ -130785,7 +131590,7 @@ static JSValue js_array_buffer_constructor0(JSContext *ctx, JSValueConst new_tar
 {
     uint64_t len, max_len, *pmax_len = NULL;
     JSValue obj, val;
-    int64_t i;
+    int ret;
 
     if (JS_ToIndex(ctx, &len, argv[0]))
         return JS_EXCEPTION;
@@ -130802,12 +131607,12 @@ static JSValue js_array_buffer_constructor0(JSContext *ctx, JSValueConst new_tar
         return JS_EXCEPTION;
     if (JS_IsUndefined(val))
         goto next;
-    if (JS_ToInt64Free(ctx, &i, val))
+    ret = JS_ToIndex(ctx, &max_len, val);
+    JS_FreeValue(ctx, val);
+    if (ret)
         return JS_EXCEPTION;
-    // don't have to check i < 0 because len >= 0
-    if (len > i || i > MAX_SAFE_INTEGER)
+    if (len > max_len)
         return JS_ThrowRangeError(ctx, "invalid array buffer max length");
-    max_len = i;
     pmax_len = &max_len;
 next:
     return js_array_buffer_constructor2(ctx, new_target, len, pmax_len,
@@ -131184,6 +131989,7 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
 {
     JSArrayBuffer *abuf;
     uint8_t *data;
+    uint64_t new_len;
     int64_t len;
 
     abuf = JS_GetOpaque2(ctx, this_val, class_id);
@@ -131191,13 +131997,14 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
         return JS_EXCEPTION;
     if (abuf->immutable)
         return JS_ThrowTypeErrorImmutableArrayBuffer(ctx);
-    if (JS_ToInt64(ctx, &len, argv[0]))
+    if (JS_ToIndex(ctx, &new_len, argv[0]))
         return JS_EXCEPTION;
     if (abuf->detached)
         return JS_ThrowTypeErrorDetachedArrayBuffer(ctx);
     if (!array_buffer_is_resizable(abuf))
         return JS_ThrowTypeError(ctx, "array buffer is not resizable");
-    if (len < 0 || len > abuf->max_byte_length) {
+    len = new_len;
+    if (len > abuf->max_byte_length) {
     bad_length:
         return JS_ThrowRangeError(ctx, "invalid array buffer length");
     }
@@ -134908,7 +135715,7 @@ static void js_finrec_free(JSRuntime *rt, JSFinRecEntry *fre)
     JS_FreeValueRT(rt, fre->held_val);
     JS_FreeValueRT(rt, fre->token);
     JS_FreeValueRT(rt, fre->cb);
-    JS_FreeContext(fre->ctx);
+    js_release_context(fre->ctx);
     js_free_rt(rt, fre);
 }
 
@@ -135288,7 +136095,7 @@ static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, const JSRe
     if (fr->cur_pc)
         csd->line_num = find_line_num(ctx, b, fr->cur_pc - b->byte_code_buf - 1, &csd->col_num);
     else if (fr->rpc >= 0)
-        csd->line_num = find_line_num(ctx, b, regvm_line_key(b, (uint32_t)fr->rpc), &csd->col_num);
+        csd->line_num = find_line_num(ctx, b, (uint32_t)fr->rpc, &csd->col_num);
     csd->filename = JS_AtomToString(ctx, b->filename);
     if (JS_IsException(csd->filename)) {
         csd->filename = JS_NULL;
@@ -136629,7 +137436,7 @@ bool JS_DetectModule(const char *input, size_t input_len)
         JS_FreeCString(ctx, msg);
     }
     JS_FreeValue(ctx, val);
-    JS_FreeContext(ctx);
+    js_release_context(ctx);
     JS_FreeRuntime(rt);
     return is_module;
 #else
