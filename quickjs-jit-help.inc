@@ -3455,7 +3455,7 @@ static int32_t jh_f64_wrap(double d)
     return (int32_t)(uint32_t)(u >> 63 ? 0 - m : m);
 }
 
-static double jh_fmod(double a, double b) { return fmod(a, b); }
+static double jh_fmod(double a, double b) { return js_fmod(a, b); }
 static double jh_pow(double a, double b) { return js_math_pow(a, b); }
 static double jh_floor(double a) { return floor(a); }
 static double jh_ceil(double a) { return ceil(a); }

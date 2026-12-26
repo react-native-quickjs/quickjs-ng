@@ -3742,6 +3742,21 @@ static const JSClassExoticMethods js_string_exotic_methods;
 static const JSClassExoticMethods js_proxy_exotic_methods;
 static const JSClassExoticMethods js_module_ns_exotic_methods;
 
+/* fmod; of whole numbers below 2^53 as integers, which is several times faster */
+static inline double js_fmod(double a, double b)
+{
+    if (likely(fabs(a) < 9007199254740992.0 && fabs(b) < 9007199254740992.0)) {
+        int64_t x = (int64_t)a, y = (int64_t)b;
+
+        if ((double)x == a && (double)y == b && y != 0) {
+            int64_t r = ((uint64_t)x | (uint64_t)y) >> 32 ? x % y : (int64_t)((uint32_t)x % (uint32_t)y);
+
+            return r == 0 ? copysign(0.0, a) : (double)r;
+        }
+    }
+    return fmod(a, b);
+}
+
 static inline bool double_is_int32(double d)
 {
     uint64_t u, e;
@@ -28689,7 +28704,7 @@ sp[-1] = JS_UNDEFINED;
         case OP_mod:
             if (v1 < 0 || v2 <= 0) {
                 JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
-                sp[-2] = js_number(fmod(v1, v2));
+                sp[-2] = js_number(js_fmod(v1, v2));
                 JS_X87_FPCW_RESTORE(fpcw);
                 return 0;
             } else {
@@ -28772,7 +28787,7 @@ sp[-1] = JS_UNDEFINED;
             dr = d1 / d2;
             break;
         case OP_mod:
-            dr = fmod(d1, d2);
+            dr = js_fmod(d1, d2);
             break;
         case OP_pow:
             dr = js_math_pow(d1, d2);
@@ -34054,7 +34069,7 @@ static inline __attribute__((always_inline)) int regvm_num_fast(int sub, JSValue
         case REG_BIN_SUB: *out = __JS_NewFloat64Arith(d1 - d2); return 1;
         case REG_BIN_MUL: *out = __JS_NewFloat64Arith(d1 * d2); return 1;
         case REG_BIN_DIV: *out = __JS_NewFloat64Arith(d1 / d2); return 1;
-        case REG_BIN_MOD: *out = js_float64(fmod(d1, d2)); return 1;
+        case REG_BIN_MOD: *out = js_float64(js_fmod(d1, d2)); return 1;
         case REG_BIN_LT: *out = js_bool(d1 < d2); return 1;
         case REG_BIN_LTE: *out = js_bool(d1 <= d2); return 1;
         case REG_BIN_GT: *out = js_bool(d1 > d2); return 1;
@@ -34091,7 +34106,7 @@ static inline __attribute__((always_inline)) int regvm_num_fast(int sub, JSValue
                 *out = js_int32(v1 % v2);
                 return 1;
             }
-            *out = js_number(fmod(v1, v2));
+            *out = js_number(js_fmod(v1, v2));
             return 1;
         case REG_BIN_LT: *out = js_bool(v1 < v2); return 1;
         case REG_BIN_LTE: *out = js_bool(v1 <= v2); return 1;
@@ -34119,7 +34134,7 @@ static inline __attribute__((always_inline)) int regvm_num_fast(int sub, JSValue
         case REG_BIN_SUB: *out = __JS_NewFloat64Arith(d1 - d2); return 1;
         case REG_BIN_MUL: *out = __JS_NewFloat64Arith(d1 * d2); return 1;
         case REG_BIN_DIV: *out = __JS_NewFloat64Arith(d1 / d2); return 1;
-        case REG_BIN_MOD: *out = js_float64(fmod(d1, d2)); return 1;
+        case REG_BIN_MOD: *out = js_float64(js_fmod(d1, d2)); return 1;
         case REG_BIN_LT: *out = js_bool(d1 < d2); return 1;
         case REG_BIN_LTE: *out = js_bool(d1 <= d2); return 1;
         case REG_BIN_GT: *out = js_bool(d1 > d2); return 1;
