@@ -606,6 +606,7 @@ static int intrin_of(const JSObject *p)
                f == (const void *)js_number_isInteger ? JI_ISINT : f == (const void *)js_number_isSafeInteger ? JI_ISSAFE :
                f == (const void *)js_number_isNaN ? JI_ISNAN : f == (const void *)js_number_isFinite ? JI_ISFINITE :
                f == (const void *)js_global_isNaN ? JI_GISNAN : f == (const void *)js_global_isFinite ? JI_GISFINITE :
+               f == (const void *)js_object_hasOwnProperty ? JI_HASOWN : f == (const void *)js_object_hasOwn ? JI_HASOWNOF :
                f == (const void *)js_regexp_test || f == (const void *)js_regexp_exec ? JI_RERUN : JI_NONE;
     case JS_CFUNC_generic_magic:
         if (f == (const void *)js_math_min_max)
@@ -1537,6 +1538,7 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
     if ((c->intrin == JI_ARRAY || c->intrin == JI_MAPGET || c->intrin == JI_MAPHAS) && t->fobj->u.cfunc.realm != ctx)
         c->intrin = JI_NONE;                /* its results and errors belong to another realm */
     c->cfn = &t->fobj->u.cfunc.c_function;
+    c->own = t->own;
     if (c->intrin >= JI_GENNEXT && c->intrin <= JI_SETNEXT && (t->fobj->u.cfunc.realm != ctx || ctx->iter_result_shape == NULL ||
                                     (job->in.result_shape < 0 && (job->in.result_shape = take_shape(ctx, job, ctx->iter_result_shape)) < 0)))
         c->intrin = JI_NONE;

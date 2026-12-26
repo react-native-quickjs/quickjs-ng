@@ -429,6 +429,17 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
         c[2] = callee;
         return jb_call(jb, J_CALL_H, id == JI_MAPGET ? JH_MAP_GET : JH_MAP_HAS, R_TAG, id == JI_MAPGET ? JT_ANY : JT_BOOL, 3, c);
     }
+    if (id == JI_HASOWN || id == JI_HASOWNOF) {
+        uint32_t c[3];
+        int of = id == JI_HASOWNOF;
+
+        if (argc < 1 + of)
+            return JN_NONE;
+        c[0] = of ? args[0] : thisv;
+        c[1] = args[of];
+        c[2] = callee;
+        return jb_call(jb, J_CALL_H, of ? JH_HAS_OWN_OF : JH_HAS_OWN, R_TAG, JT_BOOL, 3, c);
+    }
     if (id >= JI_GENNEXT && id <= JI_SETNEXT) {
         uint32_t c[2], r, done;
         JVObj *o;
@@ -999,6 +1010,12 @@ static uint32_t function_call(JB *jb, const JJCallee *t, uint32_t callee, uint32
             return f;
         jb_check(jb, J_CHECK_BC, R_NONE, 0, f, JN_NONE, jb_const_index(jb, (uint64_t)(uintptr_t)t->extra), JX_TARGET);
         return call_target(jb, &k, f, th, args, argc, dst, 0);
+    }
+    if (t->own && argc == 1) {
+        /* f was that function so far: the helper looks, and calls any other */
+        uint32_t c[3] = { th, args[0], f };
+
+        return jb_call(jb, J_CALL_H, JH_HAS_OWN, R_TAG, JT_ANY, 3, c);
     }
     return window_call(jb, JH_CALL, f, th, args, argc);
 }

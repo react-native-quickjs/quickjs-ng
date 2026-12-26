@@ -1010,7 +1010,7 @@ static int prof_call(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee, J
     JSJitCall *c = jit_find_call(jf, pc);
     JSFunctionBytecode *bc = jit_bc_of(callee), *extra = NULL;
     JSObject *p = JS_VALUE_GET_TAG(callee) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(callee) : NULL;
-    int k, news = 0;
+    int k, news = 0, own = 0;
 
     if (c == NULL) {
         if (!jit_room(rt, &jf->calls, sizeof(jf->calls[0]), &jf->ccalls, jf->ncalls + 1))
@@ -1027,9 +1027,10 @@ static int prof_call(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee, J
                        (p->class_id != JS_CLASS_C_FUNCTION_DATA && p->class_id != JS_CLASS_C_CLOSURE && p->class_id < JS_CLASS_INIT_COUNT))))
         goto many;
     if (bc == NULL && p->class_id == JS_CLASS_C_FUNCTION) {
-        if (p->u.cfunc.c_function.generic == js_function_call)
+        if (p->u.cfunc.c_function.generic == js_function_call) {
             extra = jit_bc_of(this_obj);
-        else if (argc > 0)
+            own = jit_is_has_own(this_obj);
+        } else if (argc > 0)
             extra = jit_bc_of(argv[0]);
     }
     for (k = 0; k < c->n; k++) {
@@ -1055,6 +1056,7 @@ static int prof_call(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee, J
     c->t[c->n].bc = bc ? (js_dup(JIT_BCVAL(bc)), bc) : NULL;
     c->t[c->n].fobj = bc == NULL || ctor ? JS_VALUE_GET_OBJ(jit_keep(rt, callee)) : NULL;
     c->t[c->n].extra = extra ? (js_dup(JIT_BCVAL(extra)), extra) : NULL;
+    c->t[c->n].own = (uint8_t)own;
     c->n++;
     if (bc != NULL && bc->field_tpl == NULL)
         prof_watch(ctx, bc);            /* one with a template of its constants does not run */
