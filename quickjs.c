@@ -6808,7 +6808,7 @@ static __attribute__((noinline, preserve_all)) void y_slot_touch_slow(JSValue *p
     if (!ch->stride || (uintptr_t)pval < (uintptr_t)ch + 64)
         return;
     off = (uint32_t)((uintptr_t)pval - ((uintptr_t)ch + 64));
-    idx = off / (uint32_t)ch->stride;
+    idx = (uint32_t)((uint64_t)off * ch->inv >> 32);      /* off / stride, both below 2^16 */
     if ((idx + 1) * ch->stride > y_chunk_sz - 64)
         return;
     p = (uintptr_t)ch + 64 + idx * ch->stride + 8;
