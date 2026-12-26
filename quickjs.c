@@ -133869,6 +133869,9 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
             memset(abuf->data, 0, sab_alloc_len);
         } else {
             /* the allocation must be done after the object creation */
+            bool collected = false;
+
+        again:
 #if QJS_EMBED
             QJSStore *s = js_store_alloc(rt, len, max_len, class_id == JS_CLASS_SHARED_ARRAY_BUFFER);
 
@@ -133878,8 +133881,14 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
 #else
             abuf->data = js_mallocz_rt(rt, max_int(len, 1));
 #endif
-            if (!abuf->data)
-                goto no_memory;
+            if (unlikely(!abuf->data)) {
+                /* buffers that nothing refers to any more can still have their memory */
+                if (collected)
+                    goto no_memory;
+                collected = true;
+                JS_RunGC(rt);
+                goto again;
+            }
         }
     } else {
         if (class_id == JS_CLASS_SHARED_ARRAY_BUFFER &&
