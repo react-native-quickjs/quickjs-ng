@@ -5811,6 +5811,14 @@ static int method_calls(JB *jb, Inst *in, const JIns *s, uint32_t o, int32_t sit
     return 1;
 }
 
+/* Is `idx`, where a list in brackets goes on, right behind the elements that the array `a`, not in memory, has? Holes come between otherwise. */
+static int list_goes_on(JB *jb, uint32_t a, uint32_t idx)
+{
+    const JNode *x = jj_at(jb->g, idx);
+
+    return x->op == J_CONST_I32 && (uint32_t)x->aux == jb_virt(jb, a)->n;
+}
+
 /* How many single elements a list in brackets goes on with after the spread at `s`, as far as the code runs straight. Another list's may be
    counted, too: it is only the room to begin with. */
 static uint32_t singles_after(const Inst *in, const JIns *s)
@@ -6224,7 +6232,7 @@ static void translate(JB *jb, Inst *in, const JIns *s)
         a = jb_res(jb, REG(v[0]));
         b = jb_res(jb, REG(v[0] + 2));
         if (jb->g->lay->iter_plain && a != b && jb_virt(jb, a) != NULL && jb_virt(jb, b) != NULL && jb_virt(jb, a)->shape == JV_ARRAY &&
-            jb_virt(jb, b)->shape == JV_ARRAY && jb_virt(jb, a)->n + jb_virt(jb, b)->n <= JJ_MAX_VFIELDS) {
+            jb_virt(jb, b)->shape == JV_ARRAY && jb_virt(jb, a)->n + jb_virt(jb, b)->n <= JJ_MAX_VFIELDS && list_goes_on(jb, a, jb_res(jb, REG(v[0] + 1)))) {
             /* neither is in memory: what is appended has names */
             JVObj *vo = jb_vset(jb, a);
             const JVObj *from = jb_virt(jb, b);
@@ -6240,7 +6248,8 @@ static void translate(JB *jb, Inst *in, const JIns *s)
         }
         if (jb->g->lay->iter_plain && jb_virt(jb, a) != NULL && jb_virt(jb, a)->shape == JV_ARRAY && jb_virt(jb, b) == NULL &&
             (jj_at(jb->g, b)->type & JT_OBJ) && !jb->effect && !(in->fn->fb[jb->pc] & (JF_SHAPE | JF_BOUNDS)) && in->fn->fb[jb->pc + 1] != 0 &&
-            in->fn->fb[jb->pc + 1] != 255 && jb_virt(jb, a)->n + in->fn->fb[jb->pc + 1] - 1 <= JJ_MAX_VFIELDS) {
+            in->fn->fb[jb->pc + 1] != 255 && jb_virt(jb, a)->n + in->fn->fb[jb->pc + 1] - 1 <= JJ_MAX_VFIELDS &&
+            list_goes_on(jb, a, jb_res(jb, REG(v[0] + 1)))) {
             /* an array that always had so many elements: they are read here */
             uint32_t n = in->fn->fb[jb->pc + 1] - 1u, i, c, el;
             JVObj *vo;
@@ -6266,7 +6275,8 @@ static void translate(JB *jb, Inst *in, const JIns *s)
             SETR(v[0] + 1, jb_i32(jb, (int32_t)vo->n));
             break;
         }
-        if (jb_virt(jb, a) != NULL && jb_virt(jb, a)->shape == JV_ARRAY && jb_virt(jb, a)->n == 0 && a != b) {
+        if (jb_virt(jb, a) != NULL && jb_virt(jb, a)->shape == JV_ARRAY && jb_virt(jb, a)->n == 0 && a != b &&
+            list_goes_on(jb, a, jb_res(jb, REG(v[0] + 1)))) {
             b = jb_res(jb, REG(v[0] + 2));
             if (jb->g->lay->iter_plain && in->fn->fb[jb->pc + 1] != 0 && !(in->fn->fb[jb->pc] & (JF_SHAPE | JF_BOUNDS)) && !jb->effect &&
                 (jj_at(jb->g, b)->type & JT_OBJ) && jb_virt(jb, b) == NULL && spread_is_all(in, s)) {
