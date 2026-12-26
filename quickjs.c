@@ -113156,6 +113156,9 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
     return ret;
 }
 
+static JSRegExp *js_regexp_fast(JSContext *ctx, JSValueConst v);
+static JSValue js_regexp_replace_fast(JSContext *ctx, JSObject *rxo, JSValueConst S, JSValueConst rep, bool functional);
+
 static JSValue js_string_replace_body(JSContext *ctx, JSValueConst this_val,
                                  int argc, JSValueConst *argv,
                                  int is_replaceAll)
@@ -113181,6 +113184,13 @@ static JSValue js_string_replace_body(JSContext *ctx, JSValueConst this_val,
         if (is_replaceAll) {
             if (check_regexp_g_flag(ctx, searchValue) < 0)
                 return JS_EXCEPTION;
+        }
+        if (JS_VALUE_GET_TAG(O) == JS_TAG_STRING && JS_VALUE_GET_TAG(replaceValue) == JS_TAG_STRING && !re_st_on &&
+            js_regexp_fast(ctx, searchValue)) {
+            /* the builtin it would find, with nothing left to convert */
+            str = js_regexp_replace_fast(ctx, JS_VALUE_GET_OBJ(searchValue), O, replaceValue, false);
+            if (!JS_IsUninitialized(str))
+                return str;
         }
         replacer = JS_GetProperty(ctx, searchValue, JS_ATOM_Symbol_replace);
         if (JS_IsException(replacer))
@@ -117027,6 +117037,60 @@ static int js_re_matches_push(JSReMatches *m, uint8_t **capture,
     return 0;
 }
 
+/* Every occurrence of a pattern that is a plain 8-bit text in an 8-bit subject. The subject is short enough to need no look at the clock.
+   Returns -1 on out of memory, 1 when the pattern or the subject is another. */
+static int js_regexp_match_all_atom(JSContext *ctx, const JSRegExpExecData *d, JSRegExp *re, JSString *sp, JSReMatches *out)
+{
+    const uint8_t *pat, *s = str8(sp), *p = s, *end;
+    uint32_t len;
+
+    if (sp->is_wide_char || sp->len > JS_REGEXP_SCAN_CHUNK_SIZE)
+        return 1;
+    if (d->metadata[LRE_META_FLAGS_OFFSET] & LRE_META_FLAG_SOURCE) {
+        if (re->pattern->is_wide_char)
+            return 1;
+        pat = str8(re->pattern);
+        len = re->pattern->len;
+    } else {
+        if (d->metadata[LRE_META_ENCODING_OFFSET])
+            return 1;
+        pat = d->metadata + LRE_META_HEADER_LEN;
+        len = get_u32(d->metadata + LRE_META_LENGTH_OFFSET);
+    }
+    if (len == 0)
+        return 1;
+    if (len > sp->len)
+        return 0;
+    end = s + sp->len - len + 1;        /* behind the last place it can start at */
+    while (p < end && (p = memchr(p, pat[0], end - p)) != NULL) {
+        uint32_t k = 1;
+
+        while (k < len && p[k] == pat[k])
+            k++;
+        if (k < len) {
+            p++;
+        } else {
+            uint8_t *cap[2] = { (uint8_t *)p, (uint8_t *)p + len };
+
+            if (js_re_matches_push(out, cap, s, 0))
+                return -1;
+            p += len;
+        }
+    }
+    return 0;
+}
+
+/* The legacy statics after a loop of matches: they are of the last one. */
+static void js_regexp_legacy_last(JSContext *ctx, uint8_t **capture, const JSRegExpExecData *d, JSRegExp *re, JSString *sp, const JSReMatches *m)
+{
+    const int32_t *e = m->v + (m->n - 1) * m->stride;
+    int i;
+
+    for (i = 0; i < m->stride; i++)
+        capture[i] = e[i] < 0 ? NULL : str8(sp) + ((size_t)e[i] << sp->is_wide_char);
+    js_regexp_legacy_update(ctx, capture, d, re, sp);
+}
+
 /* Run the matcher from the start of 'sp' the way the global loops of match
    and replace do (an empty match advances by one character, two for a
    surrogate pair under /u). Returns 0, or -1 with an exception pending. */
@@ -117042,10 +117106,18 @@ static int js_regexp_match_loop(JSContext *ctx, JSRegExp *re, JSString *sp,
 
     if (!js_regexp_exec_prepare(ctx, re, capture_stack, &capture, &ed))
         return -1;
+    if (global && ed.strategy == JS_REGEXP_MATCH_ATOM && !re_st_on) {
+        rc = js_regexp_match_all_atom(ctx, &ed, re, sp, out);
+        if (rc <= 0) {
+            ret = rc;
+            goto done;
+        }
+    }
     for (;;) {
         if (last > sp->len)
             break;
-        rc = js_regexp_match(ctx, capture, &ed, re, sp, (int)last);
+        rc = unlikely(re_st_on) ? js_regexp_match_counted(ctx, capture, &ed, re, sp, (int)last)
+                                : js_regexp_match_raw(ctx, capture, &ed, re, sp, (int)last);
         if (rc == 0)
             break;
         if (rc < 0) {
@@ -117065,6 +117137,8 @@ static int js_regexp_match_loop(JSContext *ctx, JSRegExp *re, JSString *sp,
     }
     ret = 0;
 done:
+    if (out->n != 0)
+        js_regexp_legacy_last(ctx, capture, &ed, re, sp, out);
     if (capture != capture_stack)
         js_free(ctx, capture);
     return ret;
@@ -117225,6 +117299,15 @@ static JSValue js_regexp_replace_fast(JSContext *ctx, JSObject *rxo,
         return js_dup(S);
     }
     has_dollar = !functional && string_indexof_char(rp, '$', 0) >= 0;
+    if (has_dollar && m.n == 1 && rp->len == 2 && string_get(rp, 0) == '$' && m.v[0] == 0 && m.v[1] == (int32_t)sp->len) {
+        /* all of the subject is replaced by one group, as in a trim */
+        k = (int)string_get(rp, 1) - '0';
+        if (k >= 1 && k <= 9 && k < ncap) {
+            res = m.v[2 * k] < 0 ? js_empty_string(ctx->rt) : js_sub_string(ctx, sp, m.v[2 * k], m.v[2 * k + 1]);
+            js_re_matches_free(&m);
+            return res;
+        }
+    }
     if (!functional && !has_dollar && !sp->is_wide_char && !rp->is_wide_char) {
         /* 8-bit subject and replacement without `$`: the result length is known from the match vector, so the string is allocated once at its
            size and filled by copying the spans (no growing buffer, no trimming realloc) */
@@ -117242,6 +117325,11 @@ static JSValue js_regexp_replace_fast(JSContext *ctx, JSObject *rxo,
         if (total == 0) {
             js_re_matches_free(&m);
             return js_empty_string(ctx->rt);
+        }
+        if (rp->len == 0 && total == sp->len) {
+            /* only empty matches were taken out */
+            js_re_matches_free(&m);
+            return js_dup(S);
         }
         if (total > JS_STRING_LEN_MAX) {
             js_re_matches_free(&m);
