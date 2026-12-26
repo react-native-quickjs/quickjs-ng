@@ -3865,6 +3865,74 @@ static void resolve_out_of_memory(void)
 }
 
 /* Compiled code that relies on the array iterator hears of a change to it, also after another context was freed. */
+static size_t gc_peak;
+
+static JSValue note_memory(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    size_t size = JS_GetMallocSize(JS_GetRuntime(ctx));
+
+    if (size > gc_peak)
+        gc_peak = size;
+    return JS_UNDEFINED;
+}
+
+/* A program that replaces the objects of a doubly linked list, whose garbage only a collection of cycles can free */
+static JSContext *new_list_program(void)
+{
+    static const char code[] =
+        "let head = null, tail = null;\n"
+        "function add(i) { const o = { a: i, prev: tail, next: null }; if (tail) tail.next = o; else head = o; tail = o }\n"
+        "function drop() { const o = head; head = o.next; head.prev = null; const x = { o }; o.self = x }\n"
+        "function run(n) { for (let i = 0; i < n; i++) { add(i); drop(); if ((i & 1023) === 0) note() } }\n"
+        "for (let i = 0; i < 20000; i++) add(i);\n";
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue global = JS_GetGlobalObject(ctx), ret;
+
+    JS_SetPropertyStr(ctx, global, "note", JS_NewCFunction(ctx, note_memory, "note", 0));
+    JS_FreeValue(ctx, global);
+    ret = eval(ctx, code);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    return ctx;
+}
+
+/* A collection that falls due while the program runs waits until the embedder calls for it, or until the memory in use reaches the ceiling. */
+static void deferred_collection(void)
+{
+    JSContext *ctx = new_list_program();
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    size_t live, full;
+    JSValue ret;
+
+    JS_RunGC(rt);
+    live = JS_GetMallocSize(rt);
+    assert(!JS_HasPendingGC(rt));
+    JS_RunPendingGC(rt);                /* nothing to do */
+    JS_SetGCDeferred(rt, true, (size_t)1 << 30);
+    ret = eval(ctx, "run(200000)");
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    full = JS_GetMallocSize(rt);
+    assert(JS_HasPendingGC(rt));
+    assert(full > live + ((size_t)16 << 20));
+    JS_RunPendingGC(rt);
+    assert(!JS_HasPendingGC(rt));
+    assert(JS_GetMallocSize(rt) < full / 2);
+
+    JS_SetGCDeferred(rt, true, live + ((size_t)24 << 20));
+    gc_peak = 0;
+    ret = eval(ctx, "run(600000)");
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    assert(gc_peak < live * 3 + ((size_t)64 << 20));
+
+    JS_SetGCDeferred(rt, false, 0);     /* runs what is pending */
+    assert(!JS_HasPendingGC(rt));
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 static void array_iterator_two_contexts(void)
 {
     static const char code[] =
@@ -3970,5 +4038,6 @@ int main(void)
     collect_on_threads();
 #endif
     array_iterator_two_contexts();
+    deferred_collection();
     return 0;
 }

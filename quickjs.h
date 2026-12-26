@@ -842,12 +842,29 @@ JS_EXTERN void JS_MarkValue(JSRuntime *rt, JSValueConst val,
                             JS_MarkFunc *mark_func);
 JS_EXTERN void JS_RunGC(JSRuntime *rt);
 JS_EXTERN size_t JS_GetMallocSize(JSRuntime *rt);
-/* Defer collections triggered while JS is running; JS_RunPendingGC then runs
-   them at a safepoint. `limit` bytes is a hard ceiling past which the engine
-   collects anyway; 0 derives one from the current threshold. */
+/* A collection of cycles stops the program, the longer the more objects there
+   are. An embedder that knows when its program is idle (between two frames,
+   after a request, while it waits for events) can have collections run then:
+
+       JS_SetGCDeferred(rt, true, 0);
+       for (;;) {
+           run_a_task(ctx);             // JS_Call, JS_ExecutePendingJob, ...
+           if (nothing_to_do_now() && JS_HasPendingGC(rt))
+               JS_RunPendingGC(rt);
+       }
+
+   While deferred, a collection that falls due while JS is running is only
+   noted. `limit` bytes in use is a hard ceiling past which the engine collects
+   anyway; 0 derives one, four times the threshold that is set at the time of
+   the call. The ceiling does not move by itself: after a collection, call this
+   again with what fits the memory now in use (JS_GetMallocSize). Turning
+   deferral off runs a pending collection at once, so do that with an empty JS
+   stack too. Reference counting is not affected: what is in no cycle is freed
+   as before. */
 JS_EXTERN void JS_SetGCDeferred(JSRuntime *rt, bool deferred, size_t limit);
 JS_EXTERN bool JS_HasPendingGC(JSRuntime *rt);
-/* Must be called with an empty JS stack. */
+/* Runs the collection that was noted, if there is one. Must be called with an
+   empty JS stack: not from a function that JS called. */
 JS_EXTERN void JS_RunPendingGC(JSRuntime *rt);
 JS_EXTERN bool JS_IsLiveObject(JSRuntime *rt, JSValueConst obj);
 

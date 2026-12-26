@@ -3529,6 +3529,7 @@ static JSValue js_regexp_constructor_internal(JSContext *ctx, JSValueConst ctor,
                                               JSValue pattern, JSValue bc);
 static void gc_decref(JSRuntime *rt, bool pure);
 static void js_gc_auto(JSRuntime *rt);
+static bool js_gc_full_due(JSRuntime *rt);
 static int JS_NewClass1(JSRuntime *rt, JSClassID class_id,
                         const JSClassDef *class_def, JSAtom name);
 static JSValue js_array_push(JSContext *ctx, JSValueConst this_val,
@@ -17059,6 +17060,9 @@ void JS_RunPendingGC(JSRuntime *rt)
     assert(rt->current_stack_frame == NULL
            && regvm_light_head(rt->regvm_cur) == NULL);
     rt->gc_pending = false;
+    /* The heap grew since the collection was noted: a young one would leave what older garbage refers to, and the idle moment would be spent. */
+    if (js_gc_full_due(rt))
+        rt->gc_need_full = true;
     js_gc_auto(rt);
     rt->malloc_gc_threshold = rt->malloc_state.malloc_size +
         (rt->malloc_state.malloc_size >> 1);
