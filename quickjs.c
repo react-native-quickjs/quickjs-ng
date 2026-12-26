@@ -104705,9 +104705,96 @@ static JSValue js_object_keys(JSContext *ctx, JSValueConst this_val,
 
                 for (j = 0; j < n; j++)
                     t[j] = JS_MKPTR(JS_TAG_STRING, sh->ekeys[j]);
+/* The keys of an array, and the values or pairs of an array or a plain object, read where they are: at most 32 of them, all enumerable
+   data under string names. JS_UNINITIALIZED: the general way must do it. Nothing here runs JavaScript. */
+static JSValue js_own_list(JSContext *ctx, JSObject *p, int kind)
+{
+    JSValue t[32], r, pair[2];
+    JSShapeProperty *prs;
+    JSShape *sh = p->shape;
+    uint32_t n = 0, i, num_key;
+    bool named;
+
+#if !QJS_PACKED_ARRAYS
+    if (p->class_id == JS_CLASS_ARRAY) {
+        if (!p->fast_array || p->holey || sh->prop_count != 1 || p->u.array.count > countof(t))
+            return JS_UNINITIALIZED;
+        n = p->u.array.count;
+        if (n == 0)
+            return js_allocate_fast_array(ctx, 0);
+        for (i = 0; i < n; i++)
+            t[i] = JS_ARR_VALS_RD(p)[i];
+        if (kind == JS_ITERATOR_KIND_VALUE)
+            return js_create_array(ctx, n, vc(t));
+        for (i = 0; i < n; i++) {
+            pair[0] = JS_AtomToValue(ctx, __JS_AtomFromUInt32(i));
+            pair[1] = t[i];
+            if (JS_IsException(pair[0]))
+                goto fail;
+            if (kind == JS_ITERATOR_KIND_KEY) {
+                t[i] = pair[0];
+                continue;
+            }
+            t[i] = js_create_array(ctx, 2, vc(pair));
+            JS_FreeValue(ctx, pair[0]);
+            if (JS_IsException(t[i]))
+                goto fail;
+        }
+        goto made;
+    }
+#endif
+    if (p->is_exotic || kind == JS_ITERATOR_KIND_KEY)
+        return JS_UNINITIALIZED;
+    /* the shape was found to have no names that are array indexes */
+    named = sh->ekeys_count == sh->prop_count && sh->ekeys_gen == ctx->rt->noenum_gen + 1;
+    for (i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
+        if (prs->atom == JS_ATOM_NULL || !(prs->flags & JS_PROP_ENUMERABLE) || JS_AtomGetKind(ctx, prs->atom) != JS_ATOM_KIND_STRING)
+            continue;
+        if ((prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL || n == countof(t) || (!named && JS_AtomIsArrayIndex(ctx, &num_key, prs->atom)))
+            return JS_UNINITIALIZED;
+        if (kind == JS_ITERATOR_KIND_VALUE)
+            t[n++] = p->prop[i].u.value;
+        else
+            t[n++] = js_int32(i);
+    }
+    if (n == 0)
+        return js_allocate_fast_array(ctx, 0);
+    if (kind == JS_ITERATOR_KIND_VALUE)
+        return js_create_array(ctx, n, vc(t));
+    for (i = 0; i < n; i++) {
+        uint32_t k = JS_VALUE_GET_INT(t[i]);
+
+        pair[0] = JS_AtomToValue(ctx, get_shape_prop(sh)[k].atom);
+        if (JS_IsException(pair[0]))
+            goto fail;
+        pair[1] = p->prop[k].u.value;
+        t[i] = js_create_array(ctx, 2, vc(pair));
+        JS_FreeValue(ctx, pair[0]);
+        if (JS_IsException(t[i]))
+            goto fail;
+    }
+#if !QJS_PACKED_ARRAYS
+ made:
+#endif
+    r = js_create_array(ctx, n, vc(t));
+    while (n > 0)
+        JS_FreeValue(ctx, t[--n]);
+    return r;
+ fail:
+    while (i > 0)
+        JS_FreeValue(ctx, t[--i]);
+    return JS_EXCEPTION;
+}
+
                 r = js_young_list(ctx, (int)n, t);
                 if (JS_VALUE_GET_TAG(r) != JS_TAG_UNINITIALIZED)
                     return r;
+    if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_OBJECT && (kind != JS_ITERATOR_KIND_KEY || JS_VALUE_GET_OBJ(argv[0])->class_id == JS_CLASS_ARRAY)) {
+        JSValue r = js_own_list(ctx, JS_VALUE_GET_OBJ(argv[0]), kind);
+
+        if (JS_VALUE_GET_TAG(r) != JS_TAG_UNINITIALIZED)
+            return r;
+    }
             }
 #endif
             r = js_allocate_fast_array(ctx, n);
