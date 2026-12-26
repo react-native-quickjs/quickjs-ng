@@ -489,7 +489,7 @@ int main(int argc, char **argv)
         goto start;
     }
 
-    dump_flags_str = getenv("QJS_DUMP_FLAGS");
+    dump_flags_str = js_env("QJS_DUMP_FLAGS");
     dump_flags = dump_flags_str ? strtol(dump_flags_str, NULL, 16) : 0;
 
     /* cannot use getopt because we want to pass the command line to

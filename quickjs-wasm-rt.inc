@@ -1551,7 +1551,7 @@ static void *jw_thread(void *arg)
 static int jw_test_mode(void)
 {
 #if JW_TEST_ENV
-    const char *e = getenv("QJS_WASM_LAZY");
+    const char *e = js_env("QJS_WASM_LAZY");
 
     if (e != NULL && *e >= '1' && *e <= '3')
         return *e - '0';
@@ -4475,8 +4475,8 @@ static int jw_store_new(JSRuntime *rt)
     init_list_head(&st->dead);
     rt->wasm = st;                  /* js_wasm_free takes it away, also when a class is missing */
 #if JW_TEST_ENV && JW_COMPILER
-    if (getenv("QJS_WASM_CACHE") != NULL)
-        JS_SetWasmCacheDir(rt, getenv("QJS_WASM_CACHE"));
+    if (js_env("QJS_WASM_CACHE") != NULL)
+        JS_SetWasmCacheDir(rt, js_env("QJS_WASM_CACHE"));
 #endif
 classes:
     for (i = 0; i < JO_COUNT; i++) {

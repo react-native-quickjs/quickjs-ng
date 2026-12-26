@@ -118,7 +118,7 @@ static __attribute__((naked, noinline)) void jit_ctor_stub(void) { JIT_STUB(jh_c
 
 static int jit_env(const char *name)
 {
-    const char *s = getenv(name);
+    const char *s = js_env(name);
 
     return s != NULL ? atoi(s) : 0;
 }
@@ -179,11 +179,11 @@ static void js_jit_new(JSRuntime *rt)
 #endif
     J->stats = jit_env("QJS_JIT_STATS");
 #if QJS_JIT_DEBUG
-    if (getenv("QJS_JIT_SYNC") != NULL)
+    if (js_env("QJS_JIT_SYNC") != NULL)
         J->sync = jit_env("QJS_JIT_SYNC") != 0;
     J->verify = jit_env("QJS_JIT_VERIFY");
     J->dump = jit_env("QJS_JIT_DUMP");
-    J->log_dir = getenv("QJS_JIT_LOG");
+    J->log_dir = js_env("QJS_JIT_LOG");
     if (J->log_dir != NULL) {
         char name[512];
 
@@ -191,7 +191,7 @@ static void js_jit_new(JSRuntime *rt)
         J->log = fopen(name, "w");
         if (J->log != NULL) {
             setvbuf(J->log, NULL, _IOLBF, 0);       /* it matters most when the program does not get to its end */
-            J->sync = getenv("QJS_JIT_SYNC") == NULL || atoi(getenv("QJS_JIT_SYNC")) != 0;     /* one compile at a time, in an order that repeats */
+            J->sync = js_env("QJS_JIT_SYNC") == NULL || atoi(js_env("QJS_JIT_SYNC")) != 0;     /* one compile at a time, in an order that repeats */
             J->dump = J->sync;
         }
     }
@@ -200,17 +200,17 @@ static void js_jit_new(JSRuntime *rt)
     if (J->tick > 0 && J->tick < 4)
         J->tick = 4;                              /* parts of it are counted too */
     J->where = jit_env("QJS_JIT_WHERE");           /* the interpreter's frames, printed at every so many polls */
-    J->only = getenv("QJS_JIT_ONLY");
+    J->only = js_env("QJS_JIT_ONLY");
     {
-        const char *m = getenv("QJS_JIT_MODE");
+        const char *m = js_env("QJS_JIT_MODE");
 
         if (m != NULL)
             J->mode = !strcmp(m, "off") ? JS_JIT_OFF : !strcmp(m, "base") ? JS_JIT_BASELINE : JS_JIT_FULL;
     }
-    J->max = getenv("QJS_JIT_MAX") ? jit_env("QJS_JIT_MAX") : -1;
+    J->max = js_env("QJS_JIT_MAX") ? jit_env("QJS_JIT_MAX") : -1;
 #endif
     {
-        const char *dir = getenv("QJS_JIT_PERFMAP");    /* the directory perf looks in */
+        const char *dir = js_env("QJS_JIT_PERFMAP");    /* the directory perf looks in */
 
         if (dir != NULL && *dir == '/') {
             char name[512];
@@ -344,14 +344,14 @@ static void js_jit_free(JSRuntime *rt)
                 if (jit_nats[i].t > q->t)
                     q = &jit_nats[i];
             if (q->t != 0)
-                fprintf(stderr, "native %-24s %10llu calls %8.1f M cycles\n", q->name, (unsigned long long)q->n, q->t / 1e6);
+                JIT_SAY("native %-24s %10llu calls %8.1f M cycles\n", q->name, (unsigned long long)q->n, q->t / 1e6);
             q->t = 0;
         }
 #endif
     if (J->stats && J->selfs_made != 0)
-        fprintf(stderr, "jit: %u array methods in JavaScript\n", J->selfs_made);
+        JIT_SAY("jit: %u array methods in JavaScript\n", J->selfs_made);
     if (J->stats)
-        fprintf(stderr, "jit: %llu baseline, %llu optimized (%llu bytes, %.1f ms), %llu refused, %llu exits, %llu thrown away, %llu regexps, %llu from a profile\n",
+        JIT_SAY("jit: %llu baseline, %llu optimized (%llu bytes, %.1f ms), %llu refused, %llu exits, %llu thrown away, %llu regexps, %llu from a profile\n",
                 (unsigned long long)J->st_base, (unsigned long long)J->st_opt, (unsigned long long)J->st_bytes, (double)J->st_ns / 1e6,
                 (unsigned long long)J->st_fail, (unsigned long long)J->st_exit, (unsigned long long)J->st_inval,
                 (unsigned long long)J->st_rx, (unsigned long long)J->st_seed);

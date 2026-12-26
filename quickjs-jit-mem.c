@@ -5,6 +5,7 @@
  * list for baseline code and one for optimized code, in blocks of 32 bytes with free lists by size. No page is writable and executable at
  * the same time: a write goes between js_jit_mem_begin and js_jit_mem_end, which switch the pages it touches.
  */
+#include "cutils.h"
 #include "quickjs-jit.h"
 
 #if QJS_JIT
@@ -86,7 +87,7 @@ JSJitMem *js_jit_mem_new(size_t limit, const void *near_addr)
         return NULL;
     m->page = (size_t)sysconf(_SC_PAGESIZE);
 #if QJS_JIT_DEBUG
-    if (getenv("QJS_JIT_FAR") != NULL)      /* as in a process with no room near the engine: every helper is called through the table */
+    if (js_env("QJS_JIT_FAR") != NULL)      /* as in a process with no room near the engine: every helper is called through the table */
         near_addr = (const void *)((uintptr_t)near_addr + ((uintptr_t)4 << 30));
 #endif
     m->reserve = MEM_RESERVE;
