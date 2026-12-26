@@ -378,3 +378,192 @@ int JS_DetachWithKey(JSContext *ctx, JSValueConst buffer, JSValueConst key)
     JS_DetachArrayBuffer(ctx, buffer);
     return 0;
 }
+
+/* ---- the process ---- */
+
+void JS_KeepSignalHandlers(void)
+{
+#if JS_MEM_WASM && QJS_WASM_GUARD
+    __atomic_store_n(&jw_keep_handlers, 1, __ATOMIC_RELEASE);
+#endif
+}
+
+bool JS_JITIsRunning(JSRuntime *rt, const char **reason)
+{
+    const char *why = NULL;
+
+#if QJS_JIT
+    switch (JS_GetJITMode(rt)) {
+    case JS_JIT_FULL: case JS_JIT_BASELINE: break;
+    case JS_JIT_AHEAD: why = "only code that was compiled before runs"; break;
+    case JS_JIT_NO_MEMORY: why = "there was no memory for it"; break;
+    case JS_JIT_NO_EXEC: why = "the system gives no memory for code"; break;
+    case JS_JIT_NO_LAYOUT: why = "it does not know this build of the engine"; break;
+    default: why = "it is switched off"; break;
+    }
+#else
+    (void)rt;
+    why = "the engine was built without it";
+#endif
+    if (reason != NULL)
+        *reason = why;
+    return why == NULL;
+}
+
+/* ---- WebAssembly ---- */
+
+/* What modules of several runtimes have in common: the bytes. Each runtime compiles them for itself. */
+struct QJSWasmModule {
+    uint32_t refs; /* atomic */
+#if JS_MEM_WASM
+    JWModule *m;   /* the module it came from, which belongs to that one's runtime */
+    JSRuntime *rt; /* atomic: that runtime, NULL when the module is gone */
+#endif
+    uint8_t *bytes;
+    size_t len;
+};
+
+QJSWasmModule *JS_WasmModuleRef(QJSWasmModule *m)
+{
+    __atomic_fetch_add(&m->refs, 1, __ATOMIC_RELAXED);
+    return m;
+}
+
+void JS_WasmModuleUnref(QJSWasmModule *m)
+{
+    if (m == NULL || __atomic_fetch_sub(&m->refs, 1, __ATOMIC_ACQ_REL) != 1)
+        return;
+    free(m->bytes);
+    free(m);
+}
+
+const uint8_t *JS_WasmModuleBytes(QJSWasmModule *m, size_t *len)
+{
+    *len = m->len;
+    return m->bytes;
+}
+
+void JS_SetWasmCodegenHook(JSRuntime *rt, int (*hook)(JSContext *ctx, void *opaque), void *opaque)
+{
+    rt->embed.wasm_codegen_hook = hook;
+    rt->embed.wasm_codegen_opaque = opaque;
+}
+
+#if JS_MEM_WASM
+/* 1 allowed, 0 refused, -1 with an exception */
+static int js_embed_wasm_codegen(JSContext *ctx)
+{
+    JSEmbedRT *e = &ctx->rt->embed;
+    JSHostSaved saved;
+    int r;
+
+    js_host_enter(ctx, &saved);
+    r = e->wasm_codegen_hook(ctx, e->wasm_codegen_opaque);
+    js_host_leave(ctx, &saved);
+    if (r >= 0)
+        return r > 0;
+    if (!js_host_failed(ctx))
+        JS_ThrowTypeError(ctx, "Wasm code generation disallowed by embedder");
+    return -1;
+}
+
+/* The last one in the runtime who had the module lets go of it. */
+static void js_wasm_module_gone(JWModule *m)
+{
+    QJSWasmModule *s = m->shared;
+
+    __atomic_store_n(&s->rt, NULL, __ATOMIC_RELEASE);
+    s->m = NULL;
+    m->shared = NULL;
+    m->bytes = NULL; /* they are those of `s` */
+    JS_WasmModuleUnref(s);
+}
+#endif
+
+QJSWasmModule *JS_GetWasmModule(JSContext *ctx, JSValueConst obj)
+{
+#if JS_MEM_WASM
+    JWStore *st = ctx->rt->wasm;
+    JWModule *m = st != NULL ? JS_GetOpaque(obj, st->cls[JO_MODULE]) : NULL;
+    QJSWasmModule *s;
+
+    if (m == NULL)
+        return NULL;
+    if (m->shared == NULL) {
+        s = calloc(1, sizeof(*s));
+        if (s == NULL)
+            return NULL;
+        s->refs = 1;
+        s->m = m;
+        s->rt = ctx->rt;
+        s->bytes = m->bytes;
+        s->len = m->len;
+        m->shared = s;
+    }
+    return m->shared;
+#else
+    (void)ctx;
+    (void)obj;
+    return NULL;
+#endif
+}
+
+JSValue JS_NewWasmModuleObject(JSContext *ctx, QJSWasmModule *s)
+{
+#if JS_MEM_WASM
+    JWStore *st = ctx->rt->wasm;
+    JWModule *m;
+    JSValue v;
+
+    if (st == NULL)
+        return JS_ThrowTypeError(ctx, "the context has no WebAssembly");
+    if (__atomic_load_n(&s->rt, __ATOMIC_ACQUIRE) == ctx->rt) {
+        m = s->m;
+        m->refs++;
+    } else {
+        uint8_t *p = malloc(s->len != 0 ? s->len : 1);
+
+        if (p == NULL)
+            return JS_ThrowOutOfMemory(ctx);
+        memcpy(p, s->bytes, s->len);
+        m = jw_module_new(ctx, p, (uint32_t)s->len, "WebAssembly.Module()");
+        if (m == NULL)
+            return JS_EXCEPTION;
+    }
+    v = jw_object(ctx, JS_UNDEFINED, JO_MODULE, m);
+    if (JS_IsException(v))
+        jw_module_put(ctx->rt, m);
+    return v;
+#else
+    (void)s;
+    return JS_ThrowTypeError(ctx, "the engine was built without WebAssembly");
+#endif
+}
+
+/* Only a shared WebAssembly.Memory makes a store that may become one again, and the engine has none. Guard pages are behind the memory of the
+   engine only: with another store compiled code could leave it. */
+JSValue JS_NewWasmMemoryObject(JSContext *ctx, QJSStore *s, int64_t maximum_pages, bool memory64)
+{
+    (void)s;
+    (void)maximum_pages;
+    (void)memory64;
+    return JS_ThrowTypeError(ctx, "the store is not that of a shared WebAssembly.Memory");
+}
+
+bool JS_GetWasmMemoryInfo(JSValueConst memory, int64_t *maximum_pages, bool *memory64)
+{
+#if JS_MEM_WASM
+    const JWMemory *m = JS_GetOpaque(memory, JS_CLASS_WASM_MEMORY);
+
+    if (m != NULL) {
+        *maximum_pages = m->has_max ? (int64_t)m->max : -1;
+        *memory64 = m->wide;
+        return true;
+    }
+#else
+    (void)memory;
+    (void)maximum_pages;
+    (void)memory64;
+#endif
+    return false;
+}

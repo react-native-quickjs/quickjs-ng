@@ -444,6 +444,7 @@ enum {
     JS_CLASS_HOST_FUNCTION,     /* u.host_fn */
     JS_CLASS_HOST_CALLABLE,
     JS_CLASS_HOST_CALLABLE_EXOTIC,
+    JS_CLASS_WASM_MEMORY,       /* WebAssembly.Memory, the same number in every runtime */
 #endif
 
     JS_CLASS_INIT_COUNT, /* last entry for predefined classes */

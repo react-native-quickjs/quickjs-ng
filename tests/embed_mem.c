@@ -1,4 +1,4 @@
-// Memory that buffers share, through quickjs-embed.h. Returns 1 when something is wrong.
+// Memory that buffers share and modules of WebAssembly, through quickjs-embed.h. Returns 1 when something is wrong.
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -243,10 +243,98 @@ static void no_memory(void)
     JS_FreeRuntime(rt);
 }
 
+// ---- WebAssembly
+
+static int allow = 1, nasked;
+static int may_compile(JSContext *ctx, void *opaque)
+{
+    CHECK(opaque == &allow);
+    nasked++;
+    if (allow < 0)
+        JS_ThrowRangeError(ctx, "from the hook");
+    return allow;
+}
+
+static void wasm(void)
+{
+    // (module (func (export "f") (result i32) i32.const 42))
+    static const char bytes[] = "globalThis.bytes = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,7,5,1,1,102,0,0,10,6,1,4,0,65,42,11]); 0";
+    JSRuntime *rt = JS_NewRuntime(), *rt2 = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt), *ctx2 = JS_NewContext(rt2);
+    QJSWasmModule *m;
+    QJSBufferInfo bi;
+    QJSStore *s;
+    int64_t max = 0;
+    bool wide = true;
+    size_t len = 0;
+    JSValue v, w;
+
+    JS_FreeValue(ctx, run(ctx, bytes));
+    if (num(ctx, "typeof WebAssembly === 'object' ? 1 : 0") == 1) {
+        v = run(ctx, "globalThis.m = new WebAssembly.Module(bytes)");
+        m = JS_GetWasmModule(ctx, v);
+        CHECK(m != NULL && JS_GetWasmModule(ctx, v) == m && JS_GetWasmModule(ctx, JS_NULL) == NULL);
+        JS_WasmModuleRef(m);
+        CHECK(JS_WasmModuleBytes(m, &len) != NULL && len == 34);
+        // the same runtime, and another one, also when the first is gone
+        global(ctx, "m2", w = JS_NewWasmModuleObject(ctx, m));
+        CHECK(JS_GetWasmModule(ctx, w) == m);
+        JS_FreeValue(ctx, w);
+        JS_FreeValue(ctx, v);
+        CHECK(num(ctx, "m2 instanceof WebAssembly.Module ? new WebAssembly.Instance(m2).exports.f() : 0") == 42);
+
+        JS_SetWasmCodegenHook(rt, may_compile, &allow);
+        CHECK(num(ctx, "new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.f()") == 42 && nasked == 1);
+        allow = 0;
+        CHECK(num(ctx, "try { new WebAssembly.Module(bytes); 0 } catch (e) { e instanceof WebAssembly.CompileError && /disallowed/.test(e.message) ? 1 : 0 }") == 1);
+        CHECK(num(ctx, "WebAssembly.validate(bytes) ? 1 : 0") == 1);
+        JS_FreeValue(ctx, run(ctx, "globalThis.r = 0; WebAssembly.instantiate(bytes).catch(e => { r = e instanceof WebAssembly.CompileError ? 1 : 2 }); 0"));
+        for (JSContext *c; JS_ExecutePendingJob(rt, &c) > 0;)
+            ;
+        CHECK(num(ctx, "r") == 1);
+        allow = -1;
+        CHECK(num(ctx, "try { new WebAssembly.Module(bytes); 0 } catch (e) { e instanceof RangeError ? 1 : 0 }") == 1);
+
+        // memories
+        v = run(ctx, "globalThis.mem = new WebAssembly.Memory({ initial: 1, maximum: 3 })");
+        CHECK(JS_GetWasmMemoryInfo(v, &max, &wide) && max == 3 && !wide);
+        JS_FreeValue(ctx, v);
+        v = run(ctx, "new WebAssembly.Memory({ initial: 1 })");
+        CHECK(JS_GetWasmMemoryInfo(v, &max, &wide) && max == -1 && !JS_GetWasmMemoryInfo(JS_TRUE, &max, &wide));
+        JS_FreeValue(ctx, v);
+        v = run(ctx, "globalThis.old = mem.buffer; new Uint8Array(old)[9] = 9; old");
+        JS_GetBufferInfo(v, &bi);
+        CHECK(bi.length == 65536 && !bi.detachable && JS_DetachWithKey(ctx, v, JS_UNDEFINED) < 0 && threw(ctx, "TypeError"));
+        s = JS_GetArrayBufferStore(ctx, v);
+        CHECK(s != NULL && JS_StoreData(s) == bi.data && JS_StoreLength(s) == 65536);
+        w = JS_NewWasmMemoryObject(ctx, s, 3, false);
+        CHECK(JS_IsException(w) && threw(ctx, "TypeError"));
+        CHECK(num(ctx, "mem.grow(1); old.detached && mem.buffer.byteLength === 131072 ? new Uint8Array(mem.buffer)[9] : 0") == 9);
+        JS_FreeValue(ctx, v);
+
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        // the memory and the module live on
+        CHECK(((uint8_t *)JS_StoreData(s))[9] == 9);
+        JS_StoreUnref(s);
+        global(ctx2, "m", v = JS_NewWasmModuleObject(ctx2, m));
+        JS_FreeValue(ctx2, v);
+        JS_WasmModuleUnref(m);
+        CHECK(num(ctx2, "new WebAssembly.Instance(m).exports.f()") == 42);
+    } else {
+        CHECK(JS_GetWasmModule(ctx, JS_NULL) == NULL);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+    JS_FreeContext(ctx2);
+    JS_FreeRuntime(rt2);
+}
+
 int main(void)
 {
     buffers();
     no_memory();
+    wasm();
     puts(failed ? "embed_mem: FAILED" : "embed_mem: ok");
     return failed;
 }
