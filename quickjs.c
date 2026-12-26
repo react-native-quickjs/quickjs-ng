@@ -36679,7 +36679,8 @@ typedef struct JSRegRun {
        regvm_t_free_slow so a cold path can be a tail call. */
     JSValue set_v;
     /* A light call places its frame at the caller's `top` and its return goes on with `caller_fr`, one load each instead of a chain through
-       the bytecode or the caller. `top` is the end of a frame in the arena; `caller_fr` is set in light frames only. */
+       the bytecode or the caller. `top` is the end of a frame in the arena; in an entry record it is where its light callees start (see
+       regvm_light_alloc). `caller_fr` is set in light frames only. */
     uint8_t *top;
     JSValue *caller_fr;
     /* This activation's number, once REGVM_FLAG_ACCUM is set (regvm_accum_made). The light prefix stays a whole number of registers. */
@@ -38641,7 +38642,7 @@ static uint8_t *regvm_run_prologue_rec(JSFunctionBytecode *cb, JSValue *regs, co
 static __attribute__((always_inline)) inline JSRegRun *
 regvm_light_open(JSContext *ctx, JSRegRun *f, JSObject *co, JSFunctionBytecode *cb,
                  int d, uint8_t *ret_ip, JSValue *oargv, int na, JSValue this_obj, uint64_t xflags, uint32_t clr_flags,
-                 uint8_t **entry, JSValue **out_regs);
+                 uint8_t **entry, JSValue **out_regs, bool own);
 static __attribute__((always_inline)) inline void
 regvm_light_fill(JSContext *ctx, JSRegRun *nf, JSObject *co,
                  JSFunctionBytecode *cb, JSRegRun *f, int d, uint8_t *ret_ip,
@@ -39800,7 +39801,7 @@ static uint8_t *REGVM_CC regvm_t_call(REGVM_ARGS)
                 JSValue *regs;
                 uint8_t *entry;
                 JSRegRun *nf = regvm_light_open(ctx, f, co, cb, T_REG(1), ip + 8, FRP(ab), na,
-                                                JS_UNDEFINED, 0, 0, &entry, &regs);
+                                                JS_UNDEFINED, 0, 0, &entry, &regs, true);
                 if (unlikely(nf == NULL))
                     __attribute__((musttail))
                         return regvm_t_call_record(REGVM_PASS);
@@ -39848,7 +39849,7 @@ static uint8_t *REGVM_CC regvm_t_call_method(REGVM_ARGS)
                 JSValue *regs;
                 uint8_t *entry;
                 JSRegRun *nf = regvm_light_open(ctx, f, co, cb, T_REG(1), ip + 10, FRP(ab), na,
-                                                regvm_load_value(&FR(T_REG(5))), 0, 0, &entry, &regs);
+                                                regvm_load_value(&FR(T_REG(5))), 0, 0, &entry, &regs, true);
                 if (unlikely(nf == NULL))
                     __attribute__((musttail))
                         return regvm_t_call_method_record(REGVM_PASS);
@@ -40323,7 +40324,7 @@ static JSRegRun *regvm_getter_call(JSContext *ctx, JSRegRun *f, JSValue recv, JS
  * caller's fill needs past it.
  */
 static __attribute__((always_inline)) inline JSRegRun *
-regvm_light_alloc(JSRuntime *rt, JSRegRun *f, JSFunctionBytecode *cb, size_t pad, size_t slack)
+regvm_light_alloc(JSRuntime *rt, JSRegRun *f, JSFunctionBytecode *cb, size_t pad, size_t slack, bool own)
 {
     JSRegRun *nf;
 
@@ -40335,7 +40336,17 @@ regvm_light_alloc(JSRuntime *rt, JSRegRun *f, JSFunctionBytecode *cb, size_t pad
 
         if (unlikely(rt->regvm_frames == NULL))
             return NULL;
-        top = (rt->regvm_frames_top + 15) & ~(size_t)15;
+        /* The callees of an entry record all start at the same place: when it makes a call the ones before are gone, and a light
+           return leaves the arena top where it is. Kept as an offset plus one, because an empty arena can move. Only for a call
+           instruction of the record itself (`own`): compiled code without a frame names the record as its caller too, and other
+           activations can be alive then. */
+        if (own && f->caller == NULL && f->sf != NULL && f->top != NULL) {
+            top = (size_t)(uintptr_t)f->top - 1;
+        } else {
+            top = (rt->regvm_frames_top + 15) & ~(size_t)15;
+            if (own && f->caller == NULL && f->sf != NULL)
+                f->top = (uint8_t *)(uintptr_t)(top + 1);
+        }
         nf = (JSRegRun *)(rt->regvm_frames + top + pad);
         if (unlikely((uint8_t *)nf + cb->regvm_light_need + slack
                      > rt->regvm_chunk_end))
@@ -40393,7 +40404,7 @@ regvm_light_enter(JSContext *ctx, JSObject *co, JSFunctionBytecode *cb,
                   JSRegRun *f, int d, uint8_t *ret_ip,
                   JSValue *oargv, int na, JSValue **out_regs)
 {
-    JSRegRun *nf = regvm_light_alloc(ctx->rt, f, cb, 0, 0);
+    JSRegRun *nf = regvm_light_alloc(ctx->rt, f, cb, 0, 0, true);
 
     if (unlikely(nf == NULL))
         return NULL;
@@ -40545,7 +40556,7 @@ static uint8_t *regvm_run_prologue_rec(JSFunctionBytecode *cb, JSValue *regs, co
 static __attribute__((always_inline)) inline JSRegRun *
 regvm_light_open(JSContext *ctx, JSRegRun *f, JSObject *co, JSFunctionBytecode *cb,
                  int d, uint8_t *ret_ip, JSValue *oargv, int na, JSValue this_obj, uint64_t xflags, uint32_t clr_flags,
-                 uint8_t **entry, JSValue **out_regs)
+                 uint8_t **entry, JSValue **out_regs, bool own)
 {
     JS_LATE_ASSERT(!cb->is_lazy);
     JSRuntime *rt = ctx->rt;
@@ -40557,7 +40568,7 @@ regvm_light_open(JSContext *ctx, JSRegRun *f, JSObject *co, JSFunctionBytecode *
     if (unlikely(--ctx->interrupt_counter <= 0) || unlikely(cb->realm != ctx))
         return NULL;
     if (likely(na >= cb->arg_count)) {
-        nf = regvm_light_alloc(rt, f, cb, 0, 3 * sizeof(JSValue));
+        nf = regvm_light_alloc(rt, f, cb, 0, 3 * sizeof(JSValue), own);
         if (unlikely(nf == NULL))
             return NULL;
     } else {
@@ -40566,7 +40577,7 @@ regvm_light_open(JSContext *ctx, JSRegRun *f, JSObject *co, JSFunctionBytecode *
         size_t pad = cb->arg_count * sizeof(JSValue);
         JSValue *a;
 
-        nf = regvm_light_alloc(rt, f, cb, pad, 3 * sizeof(JSValue));
+        nf = regvm_light_alloc(rt, f, cb, pad, 3 * sizeof(JSValue), own);
         if (unlikely(nf == NULL))
             return NULL;
         a = (JSValue *)((uint8_t *)nf - pad);
@@ -41247,7 +41258,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_method_native(RE
                 JSValue *regs;
                 uint8_t *entry;
                 JSRegRun *nf = regvm_light_open(ctx, f, co, cb, d, ip + 10, oargv + (na > 0), na - (na > 0),
-                                                na > 0 ? regvm_load_value(oargv) : JS_UNDEFINED, 0, 0, &entry, &regs);
+                                                na > 0 ? regvm_load_value(oargv) : JS_UNDEFINED, 0, 0, &entry, &regs, true);
 
                 if (likely(nf != NULL))
                     __attribute__((musttail)) return REGVM_GO(entry, regs, nf, ctx, nf->jk);
@@ -43231,7 +43242,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_construct_light(REGVM
     if (JS_IsException(obj))
         T_FAIL();
     nf = regvm_light_open(ctx, f, co, cb, T_REG(1), ip + 10, FRP(ab), na, obj, REGVM_FLAG_LIGHT_CTOR,
-                          REGVM_FLAG_TRIVIAL_RET /* the frame owns `this` */, &entry, &regs);
+                          REGVM_FLAG_TRIVIAL_RET /* the frame owns `this` */, &entry, &regs, true);
     if (unlikely(nf == NULL)) {
         /* no room or an interrupt is due: the nested construct, object made */
         JSValue ret = JS_CallInternal(ctx, cf, obj, cf, na, vc(FRP(ab)),
@@ -47187,6 +47198,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
            frame. */
         run.caller = NULL;
         run.ret_ip = NULL;
+        run.top = NULL;             /* see regvm_light_alloc */
 #if QJS_JIT
         run.jk = b->jit_tab;
         run.anchor = 0;
@@ -57562,6 +57574,7 @@ static JSValue js_aot_run_coroutine(JSContext *ctx, JSAsyncFunctionState *s,
     run.ret = JS_UNDEFINED;
     run.flags = JS_CALL_FLAG_GENERATOR;
     run.caller = NULL;
+    run.top = NULL;
     run.ret_ip = NULL;
 #if QJS_JIT
     run.jk = b->jit_tab;
@@ -57661,6 +57674,7 @@ static JSValue js_regvm_run_generator(JSContext *caller_ctx, JSAsyncFunctionStat
     run.ret = JS_UNDEFINED;
     run.flags = JS_CALL_FLAG_GENERATOR;
     run.caller = NULL;
+    run.top = NULL;
     run.ret_ip = NULL;
 #if QJS_JIT
     run.jk = b->jit_tab;
@@ -82132,7 +82146,7 @@ aot_call_light_impl(JSContext *ctx, JSRegRun *caller_f, int na,
             return 0;
         rt->regvm_frames_top = 0;
     }
-    nf = regvm_light_alloc(rt, caller_f, cb, 0, 0);
+    nf = regvm_light_alloc(rt, caller_f, cb, 0, 0, false);
     if (nf == NULL)
         return 0;
     regvm_light_fill(ctx, nf, co, cb, caller_f, 0, NULL, argv, na, this_obj,
