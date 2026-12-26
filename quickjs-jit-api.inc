@@ -586,7 +586,7 @@ static int jit_rx_place(JSJit *J, JSJitRx *r, int k, const JJRxOut *o)
     }
     memcpy(code, o->code, o->len);
     for (i = 0; i < o->nrelocs && ok; i++)
-        ok = js_jit_link_call(J->mem, code + o->relocs[i].pos, J->helper[o->relocs[i].helper]) == 0;
+        ok = js_jit_link_helper(J->mem, code + o->relocs[i].pos, J->helper[o->relocs[i].helper], 0) == 0;
     js_jit_mem_end(J->mem);
     if (!ok) {
         js_jit_mem_free(J->mem, code, o->len);

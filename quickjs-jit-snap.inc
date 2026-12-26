@@ -2322,8 +2322,7 @@ static int jit_place(JSRuntime *rt, JSJitJob *job)
         memcpy(o->code + o->self_pos, &co, 8);
     memcpy(code, o->code, o->code_len);
     for (i = 0; i < o->nrelocs && ok; i++)
-        ok = (o->relocs[i].helper & JRL_TAIL ? js_jit_link_jump(J->mem, code + o->relocs[i].pos, J->helper[o->relocs[i].helper & ~JRL_TAIL]) :
-                                               js_jit_link_call(J->mem, code + o->relocs[i].pos, J->helper[o->relocs[i].helper])) == 0;
+        ok = js_jit_link_helper(J->mem, code + o->relocs[i].pos, J->helper[o->relocs[i].helper & ~JRL_TAIL], (o->relocs[i].helper & JRL_TAIL) != 0) == 0;
     js_jit_mem_end(J->mem);
     if (!ok) {
         js_jit_mem_free(J->mem, code, o->code_len);
