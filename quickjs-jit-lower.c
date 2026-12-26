@@ -4319,7 +4319,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         break;
     }
     case J_LEQ: {
-        uint32_t in, back;
+        uint32_t in, back, differ;
 
         d = gdst(l, n, JR_S0);
         c = cold(l, n, d, 0);
@@ -4346,11 +4346,20 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         ja_movi(A, d, x->aux ? 0 : 1);
         ja_jmp(A, back);
         ja_bind(A, ok);
-        /* two objects that are not the same one */
+        /* two objects that are not the same one, or true and false */
+        differ = ja_label(A);
         ja_op(A, JA_OR, 1, JR_S1, b, a);
         ja_opi(A, JA_SHR, 1, JR_S1, JR_S1, 48);
         ja_cmpi(A, 0, JR_S1, JJ_TAG_OBJECT);
+        ja_jcc(A, JCC_EQ, differ);
+        ja_op(A, JA_XOR, 1, JR_S1, b, a);
+        ja_opi(A, JA_SHR, 1, JR_S1, JR_S1, 48);
+        ja_cmpi(A, 0, JR_S1, 0);
         ja_jcc(A, JCC_NE, in);
+        tag_of(l, JR_S1, a);
+        ja_cmpi(A, 0, JR_S1, JJ_TAG_BOOL);
+        ja_jcc(A, JCC_NE, in);
+        ja_bind(A, differ);
         ja_movi(A, d, x->aux ? 1 : 0);
         ja_bind(A, back);
         gput(l, n, d);
