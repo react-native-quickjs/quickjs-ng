@@ -3566,6 +3566,7 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
                                              JSValueConst src_obj,
                                              int classid, uint32_t len);
 static bool is_typed_array(JSClassID class_id);
+static bool js_typed_array_convert(JSContext *ctx, JSObject *p, uint8_t *d, JSObject *src_p, const uint8_t *s, uint32_t n);
 static bool typed_array_is_immutable(JSObject *p);
 static bool typed_array_is_oob(JSObject *p);
 static uint32_t typed_array_length(JSObject *p);
@@ -130552,18 +130553,52 @@ static JSValue js_typed_array_get_toStringTag(JSContext *ctx,
     case JS_CLASS_UINT32_ARRAY: TA_FROM_INTS(D, d, uint32_t, s, n); return true; \
     default: return false; \
     }
-/* A float array takes the elements of an int array in memory of its own. */
-static bool js_typed_array_set_ints(JSObject *p, uint8_t *d, JSObject *src_p, const uint8_t *s, uint32_t n)
+/* ToInt32 of a number from a float array */
+static inline int32_t js_ta_wrap(JSContext *ctx, double v)
 {
-    size_t dn = (size_t)n << typed_array_size_log2(p->class_id), sn = (size_t)n << typed_array_size_log2(src_p->class_id);
+    int32_t r;
+
+    if (likely(v > -9e18 && v < 9e18))
+        return (int32_t)(int64_t)v;
+    JS_ToInt32Free(ctx, &r, __JS_NewFloat64(v));
+    return r;
+}
+
+/* The elements of one typed array for another, in memory of its own: numbers only, no BigInts. False, with nothing stored, when the two overlap or a
+   kind is not covered. */
+static bool js_typed_array_convert(JSContext *ctx, JSObject *p, uint8_t *d, JSObject *src_p, const uint8_t *s, uint32_t n)
+{
+    int dc = p->class_id, sc = src_p->class_id;
+    uint32_t i;
+
+    size_t dn = (size_t)n << typed_array_size_log2(dc), sn = (size_t)n << typed_array_size_log2(sc);
 
     if ((uintptr_t)d < (uintptr_t)s + sn && (uintptr_t)s < (uintptr_t)d + dn)
         return false;
-    if (p->class_id == JS_CLASS_FLOAT64_ARRAY)
-        TA_FROM_INT_ARRAY(double, d, s, n, src_p->class_id)
-    if (p->class_id == JS_CLASS_FLOAT32_ARRAY)
-        TA_FROM_INT_ARRAY(float, d, s, n, src_p->class_id)
-    return false;
+    if (sc == JS_CLASS_FLOAT32_ARRAY || sc == JS_CLASS_FLOAT64_ARRAY) {
+#define TA_WRAP(D) do { \
+        D *restrict d_ = (D *)d; \
+        if (sc == JS_CLASS_FLOAT64_ARRAY) for (i = 0; i < n; i++) d_[i] = (D)js_ta_wrap(ctx, ((const double *)s)[i]); \
+        else for (i = 0; i < n; i++) d_[i] = (D)js_ta_wrap(ctx, ((const float *)s)[i]); \
+    } while (0)
+        switch (dc) {
+        case JS_CLASS_FLOAT64_ARRAY: TA_FROM_INTS(double, d, float, s, n); return true;
+        case JS_CLASS_FLOAT32_ARRAY: TA_FROM_INTS(float, d, double, s, n); return true;
+        case JS_CLASS_INT8_ARRAY: case JS_CLASS_UINT8_ARRAY: TA_WRAP(uint8_t); return true;
+        case JS_CLASS_INT16_ARRAY: case JS_CLASS_UINT16_ARRAY: TA_WRAP(uint16_t); return true;
+        case JS_CLASS_INT32_ARRAY: case JS_CLASS_UINT32_ARRAY: TA_WRAP(uint32_t); return true;
+        default: return false;
+        }
+#undef TA_WRAP
+    }
+    switch (dc) {
+    case JS_CLASS_FLOAT64_ARRAY: TA_FROM_INT_ARRAY(double, d, s, n, sc)
+    case JS_CLASS_FLOAT32_ARRAY: TA_FROM_INT_ARRAY(float, d, s, n, sc)
+    case JS_CLASS_INT8_ARRAY: case JS_CLASS_UINT8_ARRAY: TA_FROM_INT_ARRAY(uint8_t, d, s, n, sc)
+    case JS_CLASS_INT16_ARRAY: case JS_CLASS_UINT16_ARRAY: TA_FROM_INT_ARRAY(uint16_t, d, s, n, sc)
+    case JS_CLASS_INT32_ARRAY: case JS_CLASS_UINT32_ARRAY: TA_FROM_INT_ARRAY(uint32_t, d, s, n, sc)
+    default: return false;
+    }
 }
 
 /* Stores the elements of the fast array `obj`, `len` numbers, from `offset` on: false, with nothing stored, when the array is not that
@@ -130660,7 +130695,7 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
                     src_abuf->data + src_ta->offset, src_len << shift);
             goto done;
         }
-        if (js_typed_array_set_ints(p, dest_abuf->data + dest_ta->offset + (offset << shift), src_p,
+        if (js_typed_array_convert(ctx, p, dest_abuf->data + dest_ta->offset + (offset << shift), src_p,
                                     src_abuf->data + src_ta->offset, src_len))
             goto done;
         if (dest_abuf->data == src_abuf->data) {
@@ -132497,7 +132532,7 @@ static JSValue js_typed_array_constructor(JSContext *ctx,
         if (JS_IsException(buffer))
             return JS_EXCEPTION;
         offset = 0;
-    } else {
+    } else if (!js_typed_array_convert(ctx, JS_VALUE_GET_OBJ(obj), abuf->data, p, src_abuf->data + ta->offset, len)) {
         JSObject *p = JS_VALUE_GET_OBJ(argv[0]);
         if (p->class_id == JS_CLASS_ARRAY_BUFFER ||
             p->class_id == JS_CLASS_SHARED_ARRAY_BUFFER) {
