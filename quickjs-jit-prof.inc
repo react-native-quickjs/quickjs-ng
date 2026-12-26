@@ -549,10 +549,10 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
             JSProperty *q;
             JSShapeProperty *prs = find_own_property(&q, p, atom);
 
-            /* what is there already is written over */
-            if (prs == NULL || prs->flags != JS_PROP_C_W_E)
+            /* what is there already is written over; else where the shape led last time */
+            if (prs != NULL ? prs->flags != JS_PROP_C_W_E : (to = find_hashed_shape_prop(rt, sh, atom, JS_PROP_C_W_E)) == NULL)
                 return 0;
-            off = (uint32_t)(q - p->prop);
+            off = prs != NULL ? (uint32_t)(q - p->prop) : (uint32_t)sh->prop_count;
         }
     } else {
         JSProperty *q;
@@ -1300,9 +1300,15 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
         FB_OR(pc, JF_RAN);
         news += prof_acc(ctx, jf, pc, ACC_MARK, PREG(v[0]), PREG(v[1]), JS_ATOM_NULL); break;
     case ROP_iter_start:
-        FB_OR(pc, jit_iter_cursor(ctx, PREG(v[0])) ? JF_RAN :
+        FB_OR(pc, jit_iter_cursor(ctx, PREG(v[0])) ? JF_RAN | (JS_VALUE_GET_OBJ(PREG(v[0]))->shape != ctx->array_shape ? JF_OVERFLOW : 0) :
               JS_VALUE_GET_TAG(PREG(v[0])) == JS_TAG_STRING && js_string_iteration_pristine(ctx) ? JF_RAN | JF_TYPE : JF_RAN | JF_SHAPE); break;
-    case ROP_iter_next: FB_OR(pc, JF_RAN); break;
+    case ROP_iter_next: {
+        JSValue it = PREG(v[0]), nx = PREG(v[0] + 1);
+
+        FB_OR(pc, JF_RAN | (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(nx) == JS_TAG_OBJECT &&
+                            jit_map_pairs(JS_VALUE_GET_OBJ(it), JS_VALUE_GET_OBJ(nx)) ? JF_NONNUM : JF_FLOAT));
+        break;
+    }
     case ROP_to_propkey2: {
         int t = JS_VALUE_GET_TAG(PREG(v[1]));
 

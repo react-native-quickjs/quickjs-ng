@@ -36,6 +36,8 @@ build() { # CONFIGURATION
         stack-asan) flags="-O1 -g1"; set -- $asan;;
         register) set --;;
         register-asan) flags="$regvm -O1 -g1"; set -- $asan;;
+        # the compilers and their code over checked memory; the locals are left out, clang cannot do that for the threaded interpreter
+        jit-asan) flags="$regvm -O1 -g1 -Xclang -mllvm -Xclang -asan-stack=0"; set -- -DCMAKE_C_FLAGS_RELEASE= -DQJS_ENABLE_ASAN=ON -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON;;
         # values of two words, with the debugger
         register-plain) flags=-DQJS_REGVM=1; set --;;
         jit) set -- -DQJS_JIT=ON -DQJS_WASM=ON;;
@@ -57,7 +59,7 @@ if [ "$1" = --build ]; then
 fi
 if [ $# = 0 ]; then
     case $sys-$(uname -m) in
-        Linux-x86_64) set -- stack stack-asan register-asan jit jit-checks ahead android;;
+        Linux-x86_64) set -- stack stack-asan register-asan jit jit-asan jit-checks ahead android;;
         Linux-*) set -- stack-options register register-plain jit jit-checks jit-minimal;;
         Darwin-*) set -- stack register jit jit-checks ios;;
         *) set -- stack register;;
@@ -71,6 +73,9 @@ for name in "$@"; do
     echo "  $(cat "$b/built")"
     case $name in
         android|ios) ;;
+        jit-asan)
+            run "API" "$b/api-test$exe"
+            run "JIT, in every mode" env ASAN_OPTIONS=detect_leaks=0 FEW=1 JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes";;
         jit-checks)
             run "JIT, in every mode" env JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes"
             run "saved code" saved
