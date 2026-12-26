@@ -482,7 +482,8 @@ static inline int __dbuf_put_u16(DynBuf *s, uint16_t val);
 static inline int __dbuf_put_u32(DynBuf *s, uint32_t val);
 static inline int __dbuf_put_u64(DynBuf *s, uint64_t val);
 static inline int dbuf_putstr(DynBuf *s, const char *str);
-static inline int dbuf_putc(DynBuf *s, uint8_t val)
+/* Compilers write their code byte by byte in hundreds of places, so this is one function in each file. */
+static inline no_inline int dbuf_putc(DynBuf *s, uint8_t val)
 {
     if (unlikely((s->allocated_size - s->size) < 1))
         return __dbuf_putc(s, val);
