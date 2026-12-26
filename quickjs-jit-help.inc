@@ -500,7 +500,7 @@ static uint64_t jh_flat(JSContext *ctx, JSValue v, uint64_t cheap)
     uint64_t u;
 
     /* an element read does not flatten a rope in the interpreter: a loop that appends and looks at the end must not copy it every time */
-    if (cheap && r->len > 512 && !(JS_VALUE_GET_TAG(r->right) == JS_TAG_STRING && JS_VALUE_GET_STRING(r->right)->len == 0))
+    if (cheap && r->len > 512 && r->depth != 0)
         return 0;
     s = js_linearize_string_rope(ctx, v);
     if (JS_IsException(s)) {

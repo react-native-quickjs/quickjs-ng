@@ -377,6 +377,7 @@ typedef struct JJLayout {
     uint32_t iter_plain;                        /* walking an array runs nothing but the engine's own iterator */
     const void *fn_apply;                       /* the context's Function.prototype.apply, or NULL when it was replaced */
     const void *p_stack_limit, *p_zct_len, *p_zct_nobj, *p_zct_limit, *p_global_obj;
+    int32_t off_rope_left, off_rope_depth;      /* of a rope of depth 0, which was made flat, the string on the left is all */
     const void *no_text;                        /* the empty string constants have */
     const void *ctx;
     /* the nursery, when this runtime has it: per class of plain objects where the next cell is, its size and the word in front of it */

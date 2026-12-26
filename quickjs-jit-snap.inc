@@ -175,6 +175,8 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
                    offsetof(JSLookEntry, epoch) == 20 && offsetof(JSLookEntry, idx) == 24 && offsetof(JSLookEntry, kind) == 28 &&
                    sizeof(JSLookEntry) == 32 && JS_LOOK_BITS == JJ_LOOK_BITS && JS_LOOK_DATA == 0 && sizeof(JSProperty) == 8, "looked");
     l->off_rt_onechar = offsetof(JSRuntime, onechar);
+    l->off_rope_left = offsetof(JSStringRope, left);
+    l->off_rope_depth = offsetof(JSStringRope, depth);
     l->off_cfn = offsetof(JSObject, u.cfunc.c_function);
     l->off_cfn_magic = offsetof(JSObject, u.cfunc.magic);
     l->off_rt_classes = offsetof(JSRuntime, class_array);

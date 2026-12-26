@@ -1987,6 +1987,21 @@ static void elem_absent(L *l, LCold *c, const JNode *x)
     ja_bind(A, slow);
 }
 
+/* The characters of a joined string `v` that was made flat before are read from it; its tag was tested. Any other one goes on below. */
+static void rope_made_flat(L *l, const LCold *c, uint32_t v)
+{
+    JAsm *A = &l->A;
+    uint32_t other = ja_label(A);
+
+    untag(l, JR_S1, gp(l, v, JR_S1), NULL);
+    ja_ld(A, JSZ_8, JR_S0, JR_S1, l->lay->off_rope_depth);
+    ja_cmpi(A, 0, JR_S0, 0);
+    ja_jcc(A, JCC_NE, other);
+    ja_ld(A, JSZ_64, c->dst, JR_S1, l->lay->off_rope_left);
+    ja_jmp(A, c->back);
+    ja_bind(A, other);
+}
+
 /* The seldom taken part of an operation through such a helper. */
 static int keep_cold(L *l, LCold *c, const JNode *x, int here)
 {
@@ -2094,6 +2109,7 @@ static int keep_cold(L *l, LCold *c, const JNode *x, int here)
             return 0;
         ja_cmpi(A, 0, JR_S0, JJ_TAG_ROPE);
         ja_jcc(A, JCC_NE, c->exit);
+        rope_made_flat(l, c, x->in[0]);
         keep_call(l, JH_K_FLAT, x->in, 1, x->aux, f);
         leave = c->exit;
         break;
@@ -2215,6 +2231,8 @@ static void emit_cold(L *l, LCold *c)
 
         ja_cmpi(A, 0, JR_S0, JJ_TAG_ROPE);
         ja_jcc(A, JCC_NE, c->exit);
+        if (!l->g->cabi)
+            rope_made_flat(l, c, x->in[0]);
         a = gp(l, x->in[0], JR_S1);
         save_regs(l, g, f, 0);
         ja_mov(A, arg_regs[1], a);

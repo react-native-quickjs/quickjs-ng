@@ -2056,7 +2056,7 @@ typedef struct JSStringSlice {
 struct JSStringRope {
     uint32_t len;
     uint8_t is_wide_char; /* 0 = 8 bits, 1 = 16 bits characters */
-    uint8_t depth;        /* max depth of the rope tree */
+    uint8_t depth;        /* max depth of the rope tree; 0: it was made flat, and its characters are all on the left */
     JSValue left;
     JSValue right;        /* might be the empty string */
 };
@@ -11218,6 +11218,7 @@ static JSValue js_linearize_string_rope(JSContext *ctx, JSValueConst rope)
         JS_FreeValue(ctx, r->right);
         r->left = js_dup(ret);
         r->right = JS_AtomToString(ctx, JS_ATOM_empty_string);
+        r->depth = 0;
     }
     return ret;
  fail:
