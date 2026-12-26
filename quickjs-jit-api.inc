@@ -140,6 +140,7 @@ static void js_jit_new(JSRuntime *rt)
         J->forin_spare[i] = JS_UNDEFINED;
     J->mapit_spare[0] = J->mapit_spare[1] = JS_UNDEFINED;
     J->map_next = (void *)js_map_iterator_next;
+    J->has_own = (void *)js_object_hasOwnProperty;
     J->step_gen = 1;
     J->mem_limit = JIT_MEM_LIMIT;
     J->rnd = 1;

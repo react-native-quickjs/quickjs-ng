@@ -295,6 +295,7 @@ typedef struct JSJit {
                                        take one each. Behind step_out, by whose address compiled code finds the first. One keeps its last object until
                                        it is used again or the next reconcile */
     void *map_next;                 /* js_map_iterator_next, right behind them for the same reason */
+    void *has_own;                  /* and js_object_hasOwnProperty */
     struct JSJitTpls *tpls;
     /* the compiler's thread */
     struct JSJitJob *jobs, *todo, *done, *free;
@@ -983,6 +984,7 @@ static inline JSFunctionBytecode *jit_bc_of(JSValue v)
 }
 
 _Static_assert(offsetof(JSJit, map_next) == offsetof(JSJit, step_out) + 8 * (JJ_STEP_REGS + JIT_FORIN_SPARES), "map_step looks for it there");
+_Static_assert(offsetof(JSJit, has_own) == offsetof(JSJit, map_next) + 8, "and emit_call");
 
 /* Is `t` an iterator over the pairs of a Map or Set, and `f` the engine's `next` of it? */
 static int jit_map_pairs(const JSObject *t, const JSObject *f)

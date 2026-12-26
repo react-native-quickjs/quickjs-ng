@@ -1624,7 +1624,7 @@ static void emit_call(L *l, uint32_t n)
     if (site >= JSK_CALL_SITES || cnt >= 256)
         own = 0;
     shared = own != 0 || (l->few && x->op != J_CALL_JIT && site < JSK_CALL_SITES && cnt < 256);
-    if (!shared || (!l->small && !own && ((x->op == J_CALL_H && (x->aux == JH_FOR_IN_NEXT || x->aux == JH_GET_NAMED || x->aux == JH_MAP_PAIR || x->aux == JH_MAP_STEP)) || x->op == J_CALL_D || plus)))
+    if (!shared || (!l->small && !own && ((x->op == J_CALL_H && (x->aux == JH_FOR_IN_NEXT || x->aux == JH_GET_NAMED || x->aux == JH_HAS_OWN || x->aux == JH_MAP_PAIR || x->aux == JH_MAP_STEP)) || x->op == J_CALL_D || plus)))
         publish(l, site);
     if (x->op == J_CALL_H && x->aux == JH_FOR_IN_NEXT && !l->small) {
         uint32_t slow = ja_label(A);
@@ -1653,17 +1653,33 @@ static void emit_call(L *l, uint32_t n)
         ja_jmp(A, done);
         ja_bind(A, slow);
     }
-    if (x->op == J_CALL_H && x->aux == JH_GET_NAMED && !l->small) {
-        /* `o[k]` in a for-in loop: `k` is the name that the loop is at, and `o` has the shape of the object the loop is over */
+    if (x->op == J_CALL_H && (x->aux == JH_GET_NAMED || x->aux == JH_HAS_OWN) && !l->small) {
+        /* `o[k]` and `has.call(o, k)` in a for-in loop: `k` is the name that the loop is at, and `o` has the shape of the object the loop is over */
         const JJLayout *lay = l->lay;
         uint32_t slow = ja_label(A);
-        int o = arg_regs[1], a = arg_regs[3], b = arg_regs[4];
+        int o = arg_regs[1], has = x->aux == JH_HAS_OWN, a = arg_regs[has ? 5 : 3], b = arg_regs[4], f = arg_regs[3];
 
         done = ja_label(A);
         if (jj_at(l->g, in[0])->type & ~JT_OBJ) {
             ja_mov(A, JR_S0, o);
             ja_opi(A, JA_SHR, 1, JR_S0, JR_S0, 48);
             ja_cmpi(A, 0, JR_S0, JJ_TAG_OBJECT);
+            ja_jcc(A, JCC_NE, slow);
+        }
+        if (has) {
+            if (jj_at(l->g, in[2])->type & ~JT_OBJ) {
+                ja_mov(A, JR_S0, f);
+                ja_opi(A, JA_SHR, 1, JR_S0, JR_S0, 48);
+                ja_cmpi(A, 0, JR_S0, JJ_TAG_OBJECT);
+                ja_jcc(A, JCC_NE, slow);
+            }
+            ja_ld(A, JSZ_16, JR_S0, f, lay->off_class);
+            ja_cmpi(A, 0, JR_S0, lay->cls_c_fn);
+            ja_jcc(A, JCC_NE, slow);
+            load_addr(l, b, lay->step_out);
+            ja_ld(A, JSZ_64, b, b, 8 * (JJ_STEP_REGS + JIT_FORIN_SPARES + 1));
+            ja_ld(A, JSZ_64, JR_S0, f, lay->off_cfn);
+            ja_cmp(A, 1, JR_S0, b);
             ja_jcc(A, JCC_NE, slow);
         }
         ja_ld(A, JSZ_64, a, JR_CTX, lay->off_ctx_rt);
@@ -1676,9 +1692,13 @@ static void emit_call(L *l, uint32_t n)
         ja_op(A, JA_OR, 1, b, b, JR_S0);
         ja_cmp(A, 1, b, arg_regs[2]);
         ja_jcc(A, JCC_NE, slow);
-        ja_ld(A, JSZ_32, b, a, lay->off_rt_forin_idx);
-        ja_ld(A, JSZ_64, JR_S0, o, lay->off_prop);
-        ja_ldx(A, JSZ_64, JR_RET, JR_S0, b);
+        if (has) {
+            ja_movi(A, JR_RET, JJ_TRUE);
+        } else {
+            ja_ld(A, JSZ_32, b, a, lay->off_rt_forin_idx);
+            ja_ld(A, JSZ_64, JR_S0, o, lay->off_prop);
+            ja_ldx(A, JSZ_64, JR_RET, JR_S0, b);
+        }
         ja_jmp(A, done);
         ja_bind(A, slow);
     }
