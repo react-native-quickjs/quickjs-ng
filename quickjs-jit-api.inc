@@ -380,6 +380,8 @@ static void js_jit_free(JSRuntime *rt)
     js_jit_tpls_free(J);
     if (!QJS_JIT_AHEAD)
         js_jit_speed_free(J);
+    while (J->nco_spare != 0)
+        js_free_rt(rt, J->co_spare[--J->nco_spare]);
     js_jit_mem_free_all(J->mem);
     pthread_mutex_destroy(&J->lock);
     pthread_cond_destroy(&J->wake);

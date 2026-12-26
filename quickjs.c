@@ -1444,6 +1444,8 @@ static void js_jit_const_lost(JSRuntime *rt, JSAtom atom);
 static void js_jit_credit(JSContext *ctx, struct JSFunctionBytecode *b);
 static void js_jit_stop(JSRuntime *rt);
 static void js_jit_free(JSRuntime *rt);
+struct JSJitCo;
+static void js_jit_co_free(JSRuntime *rt, struct JSJitCo *r);
 static void js_jit_none(JSRuntime *rt);
 static void js_jit_free_context(JSContext *ctx);
 static void js_jit_no_ta_stores(JSRuntime *rt);
@@ -2811,8 +2813,7 @@ typedef struct JSAsyncFunctionState {
     int regvm_ctl_cap;
 #endif
 #if QJS_JIT
-    uint8_t jit_steps;          /* how often compiled code parked a generator, up to JIT_CO_STEPS */
-    struct JSJitCo *jit_co;     /* then: what its next step in compiled code starts from */
+    struct JSJitCo *jit_co;     /* a generator that compiled code ran: what its next step there starts from */
 #endif
     JSStackFrame frame;
 } JSAsyncFunctionState;
@@ -57904,7 +57905,6 @@ static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
     sf->rv_rec = NULL;
 #endif
 #if QJS_JIT
-    s->jit_steps = 0;
     s->jit_co = NULL;
 #endif
     p = JS_VALUE_GET_OBJ(func_obj);
@@ -58010,7 +58010,7 @@ static void async_func_free(JSRuntime *rt, JSAsyncFunctionState *s)
 
 #if QJS_JIT
     if (s->jit_co != NULL) {
-        js_free_rt(rt, s->jit_co);
+        js_jit_co_free(rt, s->jit_co);
         s->jit_co = NULL;
     }
 #endif

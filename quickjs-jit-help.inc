@@ -3264,10 +3264,20 @@ static int jit_name_fn(JSContext *ctx, JSValue v, JSAtom name)
     return 1;
 }
 
+/* The instruction that is about to run may write to any register of the frame, which can be that of a generator. */
+static inline void jit_co_wrote(JSContext *ctx, JSRegRun *f)
+{
+    JSJitAct *a = ctx->rt->jit_act;
+
+    if (a->gen == 3 && a->f == f)
+        ((JSJitCo *)f)->held = ((uint64_t)1 << regvm_frame_regs(f->b)) - 1;
+}
+
 static JSValue jh_step(JSContext *ctx, JSRegRun *f, uint64_t pc)
 {
     const uint8_t *ip = f->b->regvm_code + pc;
 
+    jit_co_wrote(ctx, f);
     if (*ip == ROP_catch_enter && f->nctl < f->b->regvm_ctl_count) {
         JSRegCtl *c = &f->ctl[f->nctl++];
 
@@ -3450,7 +3460,10 @@ static JSValue jh_gen_next(JSContext *ctx, JSValue it, JSValue sent)
 static JSValue jh_iter_next(JSContext *ctx, JSRegRun *f, uint64_t w)
 {
     JSValue *r = &f->fr[w], v;
-    int k = jit_gen_next(ctx, r[0], r[1], &v, 1);
+    int k;
+
+    jit_co_wrote(ctx, f);
+    k = jit_gen_next(ctx, r[0], r[1], &v, 1);
 
     if (likely(k == 1)) {
         r[2] = JS_UNDEFINED;
@@ -3890,7 +3903,18 @@ static JSValue jh_park(JSContext *ctx, uint64_t pc, uint64_t live)
         return JS_UNDEFINED;
     n = (uint32_t)regvm_frame_regs(f->b) + REGVM_HS;
     a->val = *(JSValue *)((uint8_t *)fr + regvm_ld_u16(ip + 1));
-    if (n > 24 && __builtin_popcountll(live) <= (int)countof(t)) {
+    if (a->gen == 3) {
+        /* the last step left the other registers undefined, and nothing wrote to them since but to the one with the value */
+        for (m = (((JSJitCo *)f)->held | (uint64_t)1 << (regvm_ld_u16(ip + 1) / sizeof(JSValue))) & ~live; m != 0; m &= m - 1)
+            fr[ctz64(m)] = JS_UNDEFINED;
+        for (m = live; m != 0; m &= m - 1)
+            js_dup(fr[ctz64(m)]);
+#if QJS_JIT_DEBUG
+        for (i = 0; rt->jit->verify && i < n - REGVM_HS; i++)
+            if (!(live >> i & 1) && !JS_IsUndefined(fr[i]))
+                abort();
+#endif
+    } else if (n > 24 && __builtin_popcountll(live) <= (int)countof(t)) {
         for (k = 0, m = live; m != 0; m &= m - 1)
             t[k++] = js_dup(fr[ctz64(m)]);
         for (i = 0; i < n; i++)
