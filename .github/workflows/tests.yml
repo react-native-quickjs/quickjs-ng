@@ -28,17 +28,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: Linux x64 and Android, runner: ubuntu-24.04 }
-          - { name: Linux arm64, runner: ubuntu-24.04-arm }
-          - { name: macOS and iOS, runner: macos-15 }
-          - { name: Windows x64, runner: windows-latest }
+          - { name: Linux x64 and Android, runner: ubuntu-24.04, cc: clang-19 }
+          - { name: Linux arm64, runner: ubuntu-24.04-arm, cc: clang-19 }
+          - { name: macOS and iOS, runner: macos-15, cc: clang }
+          - { name: Windows x64, runner: windows-latest, cc: clang }
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_NOHASHDIR: 'true'
       CCACHE_MAXSIZE: 400M
       # the register VM needs preserve_none, which Clang has from version 19 on
-      CC: ${{ runner.os == 'Linux' && 'clang-19' || 'clang' }}
+      CC: ${{ matrix.cc }}
     defaults:
       run:
         shell: bash
