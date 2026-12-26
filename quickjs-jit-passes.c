@@ -231,7 +231,9 @@ static void hoist(JGraph *g, uint32_t loop)
                     jj_at(g, p)->next = next;
                 if (check && !(n->flags & NF_KNOWN)) {
                     n->snap = L->snap;
-                    if (!must) {            /* the first turn would fail there anyway: that is about the access, not about the loop */
+                    /* The first turn would fail there anyway: that is about the access, not about the loop. So is which function it is, of
+                       those made in one place: the call is then built to test for its code. */
+                    if (!must && n->op != J_CHECK_IS) {
                         g->reason[c] = JX_HOIST;
                         g->blame[c] = blame;
                     }
