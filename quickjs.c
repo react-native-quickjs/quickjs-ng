@@ -132843,6 +132843,12 @@ static uint8_t const typed_array_size_log2[JS_TYPED_ARRAY_COUNT] = {
     1, 2, 3                 // Float16Array, Float32Array, Float64Array
 };
 
+/* Only the memory of one buffer is missing: a program can catch that and go on. */
+static JSValue js_throw_no_buffer_memory(JSContext *ctx)
+{
+    return JS_ThrowRangeError(ctx, "Array buffer allocation failed");
+}
+
 static JSValue js_array_buffer_constructor3(JSContext *ctx,
                                             JSValueConst new_target,
                                             uint64_t len, uint64_t *max_len,
@@ -132899,13 +132905,13 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
             abuf->data = rt->sab_funcs.sab_alloc(rt->sab_funcs.sab_opaque,
                                                  max_int(sab_alloc_len, 1));
             if (!abuf->data)
-                goto fail;
+                goto no_memory;
             memset(abuf->data, 0, sab_alloc_len);
         } else {
             /* the allocation must be done after the object creation */
-            abuf->data = js_mallocz(ctx, max_int(len, 1));
+            abuf->data = js_mallocz_rt(rt, max_int(len, 1));
             if (!abuf->data)
-                goto fail;
+                goto no_memory;
         }
     } else {
         if (class_id == JS_CLASS_SHARED_ARRAY_BUFFER &&
@@ -132931,6 +132937,8 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
         memcpy(abuf->data, buf, len);
     JS_SetOpaqueInternal(obj, abuf);
     return obj;
+ no_memory:
+    js_throw_no_buffer_memory(ctx);
  fail:
     JS_FreeValue(ctx, obj);
     js_free(ctx, abuf);
@@ -133364,7 +133372,7 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
             return JS_ThrowRangeError(ctx, "invalid array buffer length");
         new_bs = realloc_func(ctx->rt, opaque, bs, new_len);
         if (!new_bs)
-            return JS_ThrowOutOfMemory(ctx);
+            return js_throw_no_buffer_memory(ctx);
         bs = new_bs;
         if (new_len > old_len)
             memset(bs + old_len, 0, new_len - old_len);
@@ -133440,7 +133448,7 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
         data = abuf->realloc_func(ctx->rt, abuf->opaque, abuf->data,
                                   max_int(len, 1));
         if (!data)
-            return JS_ThrowOutOfMemory(ctx);
+            return js_throw_no_buffer_memory(ctx);
         if (len > abuf->byte_length)
             memset(&data[abuf->byte_length], 0, len - abuf->byte_length);
         abuf->byte_length = len;

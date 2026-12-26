@@ -1089,21 +1089,28 @@ static void large_allocation_accounting(void)
     assert(after.malloc_size - before.malloc_size >= (int64_t)block_size);
 
     JS_ComputeMemoryUsage(rt, &before);
-    JS_SetMemoryLimit(rt, (size_t)before.malloc_size + 4 * block_size);
+    JS_SetMemoryLimit(rt, (size_t)before.malloc_size + 4 * block_size + block_size / 2);
+    // only the memory of a buffer is missing: the program can catch that and goes on
     ret = eval(ctx, "globalThis.a = [];\n"
+                    "globalThis.missing = 0;\n"
                     "for (let i = 0; i < 64; i++) {\n"
-                    "    // OOM exception should be uncatchable\n"
                     "    try {\n"
-                    "        a.push(new Uint8Array(1024 * 1024));"
+                    "        a.push(new Uint8Array(1024 * 1024));\n"
                     "    } catch (e) {\n"
-                    "        throw 'unexpected exception';\n"
+                    "        if (!(e instanceof RangeError)) throw e;\n"
+                    "        missing++;\n"
                     "    }\n"
-                    "}");
-    assert(JS_IsException(ret));
-    JS_SetMemoryLimit(rt, 0);
+                    "}\n"
+                    "a.length > 0 && a.length < 8 && a.length + missing === 64");
+    assert(!JS_IsException(ret));
+    assert(JS_IsBool(ret) && JS_VALUE_GET_BOOL(ret));
     JS_ComputeMemoryUsage(rt, &after);
     assert(after.malloc_size - before.malloc_size < (int64_t)(8 * block_size));
 
+    // other memory is not a program's to catch
+    ret = eval(ctx, "try { 'x'.repeat(16 * 1024 * 1024) } catch (e) { throw 'unexpected exception' }");
+    assert(JS_IsException(ret));
+    JS_SetMemoryLimit(rt, 0);
     exception = JS_GetException(ctx);
     assert(JS_IsError(exception));
     str = JS_ToCString(ctx, exception);
@@ -1796,7 +1803,7 @@ static void transfer_external_array_buffer(void)
         assert(JS_IsError(exc));
         s = JS_ToCString(ctx, exc);
         assert(s);
-        assert(strstr(s, "out of memory"));
+        assert(strstr(s, "RangeError: Array buffer allocation failed"));
         JS_FreeCString(ctx, s);
         JS_FreeValue(ctx, exc);
 
