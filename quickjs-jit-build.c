@@ -3933,8 +3933,10 @@ static uint32_t compare(JB *jb, int sub, uint32_t a, uint32_t b)
             return jb_node(jb, J_FCMP, R_BOOL, JT_BOOL, jb_dbl(jb, a), jb_dbl(jb, b), JN_NONE, (uint32_t)cc);
         }
     }
-    if (eq && (strict || (ta == JT_STR && tb == JT_STR)))
+    if (eq && (strict || (ta == JT_STR && tb == JT_STR))) {
+        jb->g->feats |= GF_SEQ;
         return jb_node(jb, J_SEQ, R_BOOL, JT_BOOL, jb_tag(jb, a), jb_tag(jb, b), JN_NONE, cc == JCC_NE);
+    }
     if (eq && !jb->effect && !(fb & JF_TYPE)) {
         a = jb_tag(jb, a);
         b = jb_tag(jb, b);

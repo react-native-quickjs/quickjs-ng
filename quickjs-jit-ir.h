@@ -608,6 +608,8 @@ enum {
     X(SHAPE_IS, R_BOOL, E_SHAPE, 0, OF_PURE) \
     X(BC_IS, R_BOOL, 0, 0, OF_PURE) /* a function object with this bytecode */ \
     X(SEQ, R_BOOL, 0, 0, OF_PURE | OF_COLD) /* strict equality of any two values; aux: invert */ \
+    X(NAME, R_PTR, 0, 0, OF_PURE | OF_COLD) /* a value that is only compared with names known now: the one string of its text that names of properties\
+       have, or something that is none of those; not counted */ \
     X(HOME, R_TAG, 0, 0, OF_PURE) /* function: the object its `super` starts from, or undefined; it gets that when it is made */ \
     X(ACCESSOR, R_OBJ, E_SLOT, 0, OF_PURE | OF_CHECK) /* property array, object: the getter of the accessor at offset aux & ~1, or its setter (aux & 1); none leaves the code */ \
     X(PROTO, R_OBJ, E_SHAPE, 0, OF_PURE | OF_CHECK) /* object: its prototype; one without leaves the code */ \
@@ -881,7 +883,7 @@ static inline int jj_dominates(JGraph *g, uint32_t a, uint32_t b)
     return a == b;
 }
 
-enum { GF_SUM = 1, GF_BITOP = 2, GF_CALL = 4, GF_MUL = 8, GF_JOIN = 16, GF_WRAP = 32, GF_ROT = 64 };
+enum { GF_SUM = 1, GF_BITOP = 2, GF_CALL = 4, GF_MUL = 8, GF_JOIN = 16, GF_WRAP = 32, GF_ROT = 64, GF_SEQ = 128 };
 
 /* ---- allocation result ---- */
 #define JJ_NOREG 0xff
@@ -1070,6 +1072,7 @@ enum { JSK_STORE_SLOT, JSK_STORE_ELEM, JSK_GROW, JSK_TRUTHY, JSK_SEQ, JSK_NOTE, 
 #define JSK_CALL_SITES  (1 << 24)       /* the first scratch register has the call's number, and the count of the arguments from here on */
 #define JK_LAST             (1u << 18)      /* in the number of a store: the new value is counted already, and the old one may have its last count */
 #define JK_HOLE             1               /* in the number of JH_K_STORE_ELEM: the result says whether there is a hole, and then nothing was done */
+#define JK_NAME             2               /* the number of JH_K_FLAT for J_NAME */
 #define JK_TICK             (1u << 30)      /* JH_K_POLL, whose number is the site: the loop counts in jit_tick */
 #define JK_SITE_MAX         0x3fffffff
 enum { JIT_POLL_EVERY = 256 };

@@ -3476,11 +3476,101 @@ static void split_joins(JGraph *g)
     g->order.n = k;
 }
 
+/* Is `n` a constant string that names properties? */
+static int is_name(JGraph *g, uint32_t n)
+{
+    const JNode *x = jj_at(g, n);
+    uint64_t v;
+
+    if (x->op != J_CONST || x->rep == R_PTR || g->consts.v[x->aux] >> 48 != JJ_TAG_STRING)
+        return 0;
+    memcpy(&v, (const uint8_t *)(uintptr_t)(g->consts.v[x->aux] & 0xffffffffffffull) + g->lay->off_str_len, 8);
+    return v >> 62 == 1;
+}
+
+/*
+ * A value compared with several constant strings, as a `switch` does. Strings that name properties are the same object when they have the same
+ * text, so the value is made such a string first, which most often it is, and each comparison is one of two pointers.
+ */
+static void compare_names(JGraph *g)
+{
+    enum { MOST = 8, FROM = 3 };
+    struct { uint32_t v, at, b, name, n; } t[MOST];
+    uint32_t i, c, p, n = 0, k;
+    int side, pass;
+
+    for (pass = 0; pass < 2; pass++) {
+        for (i = 0; i < g->order.n; i++) {
+            uint32_t b = g->order.v[i];
+
+            for (p = JN_NONE, c = g->b.v[b].first; c != JN_NONE; p = c, c = jj_at(g, c)->next) {
+                JNode *x = jj_at(g, c);
+
+                if (x->op != J_SEQ)
+                    continue;
+                side = is_name(g, x->in[1]) ? 0 : is_name(g, x->in[0]) ? 1 : 2;
+                if (side == 2 || jj_is_const(jj_at(g, x->in[side])) || jj_at(g, x->in[side])->rep != R_TAG)
+                    continue;
+                for (k = 0; k < n && t[k].v != x->in[side]; k++)
+                    ;
+                if (pass == 0) {
+                    if (k == n && n < MOST) {
+                        t[n].v = x->in[side];
+                        t[n].at = c;
+                        t[n].b = b;
+                        t[n].name = JN_NONE;
+                        t[n++].n = 1;
+                    } else if (k < n) {
+                        t[k].n += t[k].b == b || jj_dominates(g, t[k].b, b);
+                    }
+                    continue;
+                }
+                if (k == n || t[k].n < FROM || !(t[k].b == b || jj_dominates(g, t[k].b, b)))
+                    continue;
+                if (c == t[k].at) {
+                    JNode m;
+
+                    memset(&m, 0, sizeof(m));
+                    m.op = J_NAME;
+                    m.rep = R_PTR;
+                    m.in[0] = t[k].v;
+                    m.in[1] = m.in[2] = JN_NONE;
+                    m.next = c;
+                    m.block = (uint16_t)b;
+                    m.snap = JN_NONE;
+                    t[k].name = g->n.n;
+                    if (g->n.n >= JJ_MAX_NODES || !jj_push(g->a, &g->n, m)) {
+                        t[k].name = JN_NONE;
+                        continue;
+                    }
+                    if (p == JN_NONE)
+                        g->b.v[b].first = t[k].name;
+                    else
+                        jj_at(g, p)->next = t[k].name;
+                    x = jj_at(g, c);
+                }
+                if (t[k].name == JN_NONE)
+                    continue;
+                x->op = J_VCMP;
+                x->in[1] = x->in[1 - side];
+                x->in[0] = t[k].name;
+                x->aux = x->aux ? JCC_NE : JCC_EQ;
+            }
+        }
+        for (k = 0; k < n && t[k].n < FROM; k++)
+            ;
+        if (k == n)
+            return;
+    }
+}
+
 void jj_passes(JGraph *g)
 {
     uint32_t k, checks = 0;
     int more;
 
+    if ((g->feats & GF_SEQ) && !g->cabi && !g->in->link)
+        compare_names(g);
     mark_all(g);
     if (g->a->oom)
         return;

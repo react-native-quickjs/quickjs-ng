@@ -4492,7 +4492,18 @@ JK_HELPER(jk_leq) { int r = jh_leq(ctx, JK(0), JK(1), JK_NUM); (void)fp; return 
 JK_HELPER(jk_truthy) { (void)fp; return (uint32_t)jh_truthy(ctx, JK(0)); }
 JK_HELPER(jk_typeof) { (void)fp; return jh_typeof(ctx, JK(0)); }
 JK_HELPER(jk_typeof_is) { (void)fp; return (uint32_t)jh_typeof_is(ctx, JK(0), JK_NUM); }
-JK_HELPER(jk_flat) { (void)fp; return jh_flat(ctx, JK(0), JK_NUM); }
+/* The string that names of properties with the text of `v` have; anything that is no such string when there is none. */
+static uint64_t jh_name(JSContext *ctx, JSValue v)
+{
+    JSAtom atom;
+
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING_ROPE && (v = (JSValue)jh_flat(ctx, v, 0)) == 0)
+        return 0;
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_STRING || !js_key_atom_known(ctx->rt, v, &atom) || atom == JS_ATOM_NULL || __JS_AtomIsTaggedInt(atom))
+        return 0;
+    return JS_MKPTR(JS_TAG_STRING, ctx->rt->atom_array[atom]);
+}
+JK_HELPER(jk_flat) { (void)fp; return JK_NUM == JK_NAME ? jh_name(ctx, JK(0)) : jh_flat(ctx, JK(0), JK_NUM); }
 JK_HELPER(jk_grow) { (void)fp; return jh_grow(ctx, JK(0), JK(1), JK_NUM); }
 JK_HELPER(jk_elem_or) { JSValue v = jh_elem_or(ctx, JK(0), JK(1)); (void)fp; return v == JJ_UNINIT ? 0 : v; }
 JK_HELPER(jk_slot_or) { JSValue v = jh_slot_or(ctx, JK(0), JK(1)); (void)fp; return v == JJ_UNINIT ? 0 : v; }
