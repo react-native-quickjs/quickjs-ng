@@ -304,6 +304,7 @@ typedef struct JSJit {
     struct JSJitSpeed *speed;       /* what an earlier run learned (quickjs-jit-speed.inc) */
     struct JSImSave *save;          /* code compiled for later runs, and from an earlier one (quickjs-jit-image.inc); NULL: none */
     struct JSJitImage *image;
+    uint8_t ahead;                  /* the host wants saved code only, and no compiler */
     uint8_t count;                  /* JJInput.count */
     double hot, copies, small, few, some;
     int inl;                        /* how much code for a file may take in from other functions; 0: as much as other code */
