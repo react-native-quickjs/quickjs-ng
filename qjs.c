@@ -426,10 +426,27 @@ void help(int exit_status)
         printf("-c  --compile FILE compile the given JS file as a standalone executable\n"
                "-o  --out FILE     output file for standalone executables\n"
                "    --exe          select the executable to use as the base, defaults to the current one\n");
-    printf("    --memory-limit n       limit the memory usage to 'n' Kbytes\n"
+    printf("    --seed n               the engine's random bytes are the same in every run with 'n'\n"
+           "    --memory-limit n       limit the memory usage to 'n' Kbytes\n"
            "    --stack-size n         limit the stack size to 'n' Kbytes\n"
            "-q  --quit         just instantiate the interpreter and quit\n");
     exit(exit_status);
+}
+
+/* splitmix64 */
+static void seeded_bytes(void *opaque, void *buf, size_t len)
+{
+    uint64_t *state = opaque, x;
+    size_t n, k;
+
+    for (n = 0; n < len; n += k) {
+        x = *state += 0x9e3779b97f4a7c15;
+        x = (x ^ x >> 30) * 0xbf58476d1ce4e5b9;
+        x = (x ^ x >> 27) * 0x94d049bb133111eb;
+        x ^= x >> 31;
+        k = len - n < sizeof(x) ? len - n : sizeof(x);
+        memcpy((uint8_t *)buf + n, &x, k);
+    }
 }
 
 int main(int argc, char **argv)
@@ -457,6 +474,7 @@ int main(int argc, char **argv)
     int load_std = 0;
     char *include_list[32];
     int i, include_count = 0;
+    uint64_t seed;
     int64_t memory_limit = -1;
     int64_t stack_size = -1;
 
@@ -572,6 +590,18 @@ int main(int argc, char **argv)
                     optarg = argv[optind++];
                 }
                 memory_limit = parse_limit(optarg);
+                break;
+            }
+            if (!strcmp(longopt, "seed")) {
+                if (!optarg) {
+                    if (optind >= argc) {
+                        fprintf(stderr, "expecting a number\n");
+                        exit(1);
+                    }
+                    optarg = argv[optind++];
+                }
+                seed = strtoull(optarg, NULL, 0);
+                JS_SetRandomSource(seeded_bytes, &seed);
                 break;
             }
             if (!strcmp(longopt, "stack-size")) {

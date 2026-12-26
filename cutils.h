@@ -69,6 +69,12 @@ extern "C" {
 #include <limits.h>
 #include <unistd.h>
 #endif
+#if defined(__linux__)
+#include <errno.h>
+#include <sys/syscall.h>
+#elif defined(__APPLE__)
+#include <sys/random.h>
+#endif
 
 #if defined(__sun)
 #undef __maybe_unused
@@ -1826,6 +1832,67 @@ static inline int64_t js__gettimeofday_us(void) {
     gettimeofday(&tv, NULL);
 #endif
     return ((int64_t)tv.tv_sec * 1000000) + tv.tv_usec;
+}
+
+#if defined(_WIN32)
+extern int __cdecl rand_s(unsigned int *);
+#endif
+
+/* Random bytes from the system. If it has none, which is not expected, bytes made of the time and of addresses. */
+static inline void js__random_bytes(void *buf, size_t len)
+{
+    uint8_t *p = (uint8_t *)buf;
+    size_t n = 0;
+
+#if defined(_WIN32)
+    while (n < len) {
+        unsigned int x;
+        size_t k = len - n < sizeof(x) ? len - n : sizeof(x);
+
+        if (rand_s(&x) != 0)
+            break;
+        memcpy(p + n, &x, k);
+        n += k;
+    }
+#else
+#if defined(__linux__) && defined(SYS_getrandom)
+    while (n < len) {
+        long k = syscall(SYS_getrandom, p + n, len - n, 0);
+
+        if (k > 0)
+            n += (size_t)k;
+        else if (k == 0 || errno != EINTR)
+            break;
+    }
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__wasi__) || defined(EMSCRIPTEN)
+    while (n < len) {
+        size_t k = len - n < 256 ? len - n : 256;       /* it gives no more at once */
+
+        if (getentropy(p + n, k) != 0)
+            break;
+        n += k;
+    }
+#endif
+    if (n < len) {
+        FILE *f = fopen("/dev/urandom", "rb");
+
+        if (f != NULL) {
+            setvbuf(f, NULL, _IONBF, 0);
+            n += fread(p + n, 1, len - n, f);
+            fclose(f);
+        }
+    }
+#endif
+    if (n < len) {
+        uint64_t x = (uint64_t)js__gettimeofday_us() ^ (uint64_t)(uintptr_t)&x << 20 ^ (uint64_t)(uintptr_t)&js__random_bytes;
+
+        for (; n < len; n++) {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            p[n] = (uint8_t)(x * 0x2545F4914F6CDD1D >> 56);
+        }
+    }
 }
 
 #if defined(_WIN32)
