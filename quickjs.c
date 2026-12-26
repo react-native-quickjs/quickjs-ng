@@ -1196,6 +1196,7 @@ struct JSRuntime {
 #endif
     /* JS_COMPILE_FAST or JS_COMPILE_OPTIMIZE: see JS_SetCompileMode. */
     uint8_t compile_mode;
+    bool writes_object; /* JS_WriteObject needs the program of every function that it comes to */
     /* Used only during a collection, so at the end, away from the fields the program uses. */
     struct list_head tmp_pure_list; /* the garbage a full collection found that is gc_pure */
     struct list_head gc_shape_list; /* the garbage shapes of a cycle removal, freed after every object that uses them */
@@ -98246,7 +98247,10 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
     __typeof__(ctx->debug_trace) debug_trace = ctx->debug_trace;
 #endif
 
+    bool whole; /* the functions in it are parsed and lowered too */
+
     memcpy(&at, l->data, sizeof(at));
+    whole = at.regvm_fast && ctx->rt->writes_object;
     filename = JS_AtomToCString(ctx, b->filename);
     if (!filename)
         return -1;
@@ -98255,7 +98259,7 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
 #endif
     pending = JS_GetException(ctx);
     js_fnbc_gc_force_trace(ctx->rt, b);
-    skim = js_skim_new(ctx);
+    skim = whole ? NULL : js_skim_new(ctx);
     if (text)
         text->ref_count++; /* js_unshare_source_texts can take it from the function */
  again:
@@ -98268,7 +98272,7 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
     s->skim = skim;
     if (skim)
         js_skim_use_inner(skim, at.inner, (const uint8_t *)b->source);
-    s->tdz = &tdz;
+    s->tdz = whole ? NULL : &tdz;
     tdz.pack = true;
     tdz.names_only = at.regvm_fast;
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_PASS1
@@ -98286,7 +98290,8 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
     fd = js_late_function_def(ctx, s, b, &at);
     if (!fd)
         goto done;
-    err = !skim || js_memory_failed(ctx) || js_parse_seek_token(s, &pos) || js_parse_function_body(s, fd, NULL, &at);
+    fd->lower_late = !whole;
+    err = (!skim && !whole) || js_memory_failed(ctx) || js_parse_seek_token(s, &pos) || js_parse_function_body(s, fd, NULL, &at);
     ctx->rt->in_build_stack_trace = in_build_stack_trace;
     js_free(ctx, s->paren_memo);
     free_token(s, &s->token);
@@ -98294,7 +98299,7 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
         js_throw_code_failed(ctx);
         err = -1;
     }
-    if (err || js_tdz_prove(ctx, fd, &tdz)) {
+    if (err || js_tdz_prove(ctx, fd, s->tdz)) {
         js_tdz_free(&tdz);
         if (err && s->scan_guessed && !js_memory_failed(ctx)) {
             at.scan_all = true;
@@ -100553,8 +100558,16 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
             goto fail;
     }
 #endif
-    if (JS_WriteObjectRec(s, obj))
-        goto fail;
+    {
+        const bool outer = ctx->rt->writes_object;
+        int ret;
+
+        ctx->rt->writes_object = true;
+        ret = JS_WriteObjectRec(s, obj);
+        ctx->rt->writes_object = outer;
+        if (ret)
+            goto fail;
+    }
 #if QJS_REGVM
     /* an object without any function has nothing to pack */
     if (s->pack && s->pack_done) {
