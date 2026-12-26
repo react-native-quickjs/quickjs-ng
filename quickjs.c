@@ -26,12 +26,17 @@
  */
 #include <stdlib.h>
 #include <stdio.h>
-#include <sys/mman.h>
 #include <stdarg.h>
 #include <inttypes.h>
 #include <string.h>
 #include <assert.h>
 #include <float.h>
+#if !defined(_WIN32) && !defined(__wasi__)
+#define JS_HAVE_MMAP 1
+#include <sys/mman.h>
+#else
+#define JS_HAVE_MMAP 0      /* there is no nursery then: its cells need an address range of their own */
+#endif
 #if defined(__SSE2__)
 /* Before the malloc/free poison: gcc's copy includes mm_malloc.h. */
 #include <emmintrin.h>
@@ -6337,10 +6342,15 @@ static int qjs_y_region(void)
 
     if (state != 0)
         return state == 1;
+#if JS_HAVE_MMAP
     r = mmap((void *)Y_BASE, Y_REGION_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
     if (r != (void *)Y_BASE) {
         if (r != MAP_FAILED)
             munmap(r, Y_REGION_SZ);
+#else
+    r = NULL;
+    {
+#endif
         state = 2;
         JS_RELAXED_STORE(y_interp_on, 0);
         return 0;
@@ -8205,13 +8215,25 @@ JSRuntime *JS_GetRuntime(JSContext *ctx)
 
 static size_t js_auto_stack_size(uintptr_t sp)
 {
-#if defined(__linux__) && !defined(__wasi__)
+#if (defined(__linux__) && !defined(__wasi__)) || defined(__APPLE__) || defined(_WIN32)
     /* The lowest address of the thread's stack never changes; reading it costs a
        look at /proc on the main thread, so it is read once per thread. */
     static _Thread_local uintptr_t low;
     static _Thread_local bool low_known;
 
     if (!low_known) {
+#if defined(__APPLE__)
+        /* a thread other than the main one has 512 KB unless it asks for more */
+        low = (uintptr_t)pthread_get_stackaddr_np(pthread_self()) - pthread_get_stacksize_np(pthread_self());
+        low_known = true;
+#elif defined(_WIN32)
+        MEMORY_BASIC_INFORMATION mi;
+
+        low_known = true;
+        /* the whole range a stack may grow in is one allocation */
+        if (VirtualQuery((void *)sp, &mi, sizeof(mi)) == sizeof(mi))
+            low = (uintptr_t)mi.AllocationBase;
+#else
         pthread_attr_t attr;
         void *addr;
         size_t size;
