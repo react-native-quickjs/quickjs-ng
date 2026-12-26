@@ -417,10 +417,13 @@ static int jt_is(const JT *w, uint32_t op) { return w->c[w->last].u == JW_OPC(op
 enum { TW, TU, TF, TD };
 static int jt_long(int t) { return t == TU || t == TD; }
 
-/* The two operands of the next instruction: how they are found (in the order SS, RS, SR, SI, RI), and the slots. */
-static uint32_t jt_pair(JT *w, int t, const JTVal *a, const JTVal *b, uint16_t *sa, uint16_t *sb)
+/* Whether two instructions are done by the same code: then the second one stands for one that is not there. */
+static int jt_same(uint32_t a, uint32_t b) { return JW_OPC(a).u == JW_OPC(b).u; }
+
+/* The two operands of the next instruction: how they are found (in the order SS, RS, SR, SI, RI), and the slots. `slots`: not in the register. */
+static uint32_t jt_pair(JT *w, int t, int slots, const JTVal *a, const JTVal *b, uint16_t *sa, uint16_t *sb)
 {
-    int ra = jt_inreg(w, a), rb = !ra && jt_inreg(w, b), imm = b->kind == VS_CONST && t >= 0;
+    int ra = !slots && jt_inreg(w, a), rb = !slots && !ra && jt_inreg(w, b), imm = b->kind == VS_CONST && t >= 0;
 
     *sa = *sb = 0;
     if (ra)
@@ -513,7 +516,7 @@ static void jt_binary(JT *w, uint32_t base, int t, int type, int swaps)
         return;
     if (t >= TF && jt_fresh(w, &b) && jt_load_op(w, base, &a, &b))
         return;
-    form = jt_pair(w, t, &a, &b, &sa, &sb);
+    form = jt_pair(w, t, jt_same(base + 1, base + 3), &a, &b, &sa, &sb);
     jt_mark(w, type);
     at = jt_op(w, base + 2 * form + 1, form >= 3 && jt_long(t) ? 3 : 2);
     jt_put(w, at, 0, sa);
@@ -528,7 +531,7 @@ static void jt_binary(JT *w, uint32_t base, int t, int type, int swaps)
 static void jt_unary(JT *w, uint32_t base, int type)
 {
     JTVal a = jt_pop_low(w);
-    int in = jt_inreg(w, &a) && JW_OPC(base + 3).u != JW_OPC(base + 1).u;
+    int in = jt_inreg(w, &a) && !jt_same(base + 1, base + 3);
     uint16_t s = 0;
     uint32_t at;
 
@@ -578,7 +581,7 @@ static void jt_compare(JT *w, int t, uint32_t k)
     }
     if (swap)
         x = a, a = b, b = x;
-    form = jt_pair(w, t, &a, &b, &sa, &sb);
+    form = jt_pair(w, t, 0, &a, &b, &sa, &sb);
     jt_mark(w, JWT_I32);
     at = jt_op(w, jt_cmpv[t] + 5 * op + form, form >= 3 && jt_long(t) ? 3 : 2);
     jt_put(w, at, 0, sa);
@@ -1532,7 +1535,7 @@ static void jt_load(JT *w, uint32_t base, int type)
                 return;
             }
     }
-    s = jt_addr(w, &a, &in, 3);
+    s = jt_addr(w, &a, &in, jt_same(base + 1, base + 6) ? 2 : 3);
     base += 2 * (uint32_t)in + 1;
     jt_mark(w, type);
     at = jt_op(w, base, in >= 2 ? 3 : 2);
@@ -1839,7 +1842,7 @@ static void jt_simd(JT *w)
         i = 0;
         if (base < JI_VB14) {
             /* either may be in the register */
-            i = jt_pair(w, -1, &a, &b, &sa, &sb);
+            i = jt_pair(w, -1, 0, &a, &b, &sa, &sb);
             at = jt_op(w, base + 2 * i + 1, 2);
             jt_put(w, at, 0, sa);
             jt_put(w, at, 1, sb);
