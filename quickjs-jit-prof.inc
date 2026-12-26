@@ -508,9 +508,12 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
             return 0;
         atom = js_symbol_to_atom(ctx, q->u.value);
     } else if (kind != ACC_DEFINE || !JS_IsUndefined(key)) {
-        if (JS_VALUE_GET_TAG(key) != JS_TAG_SYMBOL)
+        if (JS_VALUE_GET_TAG(key) == JS_TAG_SYMBOL)
+            atom = js_symbol_to_atom(ctx, key);
+        else if (kind == ACC_DEFINE && JS_VALUE_GET_TAG(key) == JS_TAG_STRING && JS_VALUE_GET_STRING(key)->atom_type == JS_ATOM_TYPE_STRING)
+            atom = js_get_atom_index(rt, JS_VALUE_GET_STRING(key));
+        else
             return 0;
-        atom = js_symbol_to_atom(ctx, key);
     }
     for (i = 0; i < jf->naccs && jf->accs[i].pc != pc; i++)
         ;
@@ -787,41 +790,76 @@ static int shape_index(const JSShape *sh, JSAtom atom)
     return -1;
 }
 
-/* `{...x}` puts the properties of `x` into `t`, those of `ex` left out: which shape does `t` have after it? The transitions are there once it ran. */
-static int prof_copy(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue t, JSValue x, JSValue ex)
+/* `sh` with the properties that a copy from an object of shape `xs` adds, those of `es` left out; NULL when it was not made yet. */
+static JSShape *prof_filled(JSRuntime *rt, JSShape *sh, JSShape *xs, const JSShape *es)
+{
+    const JSShapeProperty *prs = get_shape_prop(xs);
+    int i, same = es == NULL && sh->prop_count == 0 && xs->prop_count > 0 && sh->proto == xs->proto;
+
+    for (i = 0; i < xs->prop_count; i++)
+        same &= prs[i].flags == JS_PROP_C_W_E;
+    if (same)
+        return xs;
+    for (i = 0; i < xs->prop_count && sh != NULL; i++)
+        if ((prs[i].flags & JS_PROP_ENUMERABLE) && (es == NULL || shape_index(es, prs[i].atom) < 0) && shape_index(sh, prs[i].atom) < 0)
+            sh = find_hashed_shape_prop(rt, sh, prs[i].atom, JS_PROP_C_W_E);
+    return sh;
+}
+
+/* An object takes the properties of others: `v` are the object, and the ones it takes from; of `{...x}` (`rest`) x, and that whose names are left out. */
+static int prof_copy(JSContext *ctx, JSJitFn *jf, uint32_t pc, const JSValue *v, int n, int rest)
 {
     JSRuntime *rt = ctx->rt;
-    JSShape *ts = prof_spreads(t), *xs = prof_spreads(x), *es = NULL, *to;
-    JSJitAcc *a = NULL;
+    JSShape *sh[countof(jf->accs->w)], *to;
     const JSShapeProperty *prs;
-    int i, n = 2, same;
+    const JSObject *q;
+    JSJitAcc *a = NULL;
+    int i, k, known = 0;
 
-    if (JS_VALUE_GET_TAG(ex) == JS_TAG_OBJECT) {
-        es = prof_spreads(ex);
-        n = 3;
-    }
+    if (n > (int)countof(sh))
+        return 0;
     for (i = 0; i < (int)jf->naccs; i++)
         if (jf->accs[i].pc == pc)
             a = &jf->accs[i];
     if (a != NULL && a->many)
         return 0;
-    if (ts == NULL || xs == NULL || (n == 3 && es == NULL) || !JS_VALUE_GET_OBJ(t)->extensible)
-        return 0;
-    if (a != NULL && a->n == n && a->w[0].sh == xs && a->w[1].sh == ts && (n == 2 || a->w[2].sh == es))
-        return 0;
-    prs = get_shape_prop(xs);
-    for (i = 0, same = es == NULL && ts->prop_count == 0 && xs->prop_count > 0 && ts->proto == xs->proto; i < xs->prop_count; i++) {
-        if (prs[i].atom == JS_ATOM_NULL || (prs[i].flags & JS_PROP_TMASK))
+    for (k = 0; k < n; k++)
+        if ((sh[k] = prof_spreads(v[k])) == NULL)
             return 0;
-        same &= prs[i].flags == JS_PROP_C_W_E;
+    if (!JS_VALUE_GET_OBJ(v[0])->extensible)
+        return 0;
+    if (a != NULL && a->n == n) {
+        for (k = 0; k < n && a->w[k].sh == sh[k]; k++)
+            ;
+        known = k == n;
+        if (known && (rest || a->w[0].epoch == (uint16_t)rt->ic_put_epoch))
+            return 0;
     }
-    for (i = 0; i < ts->prop_count; i++)
-        if (get_shape_prop(ts)[i].flags != JS_PROP_C_W_E)
-            return 0;
-    for (i = 0, to = same ? xs : ts; i < xs->prop_count && !same; i++)
-        if ((prs[i].flags & JS_PROP_ENUMERABLE) && (es == NULL || shape_index(es, prs[i].atom) < 0) && shape_index(to, prs[i].atom) < 0 &&
-            (to = find_hashed_shape_prop(rt, to, prs[i].atom, JS_PROP_C_W_E)) == NULL)
-            return 0;
+    for (k = 0; k < n; k++)
+        for (i = 0, prs = get_shape_prop(sh[k]); i < sh[k]->prop_count; i++, prs++) {
+            if (prs->atom == JS_ATOM_NULL || (prs->flags & JS_PROP_TMASK) || (k == 0 && prs->flags != JS_PROP_C_W_E))
+                return 0;
+            if (rest || k == 0)
+                continue;
+            /* these are stores: nothing on the way up may have the name */
+            if (__JS_AtomIsTaggedInt(prs->atom) || JS_AtomGetKind(ctx, prs->atom) == JS_ATOM_KIND_PRIVATE)
+                return 0;
+            for (q = sh[0]->proto; q != NULL; q = q->shape->proto)
+                if (q->class_id != JS_CLASS_OBJECT || q->is_exotic || q->fast_array || shape_index(q->shape, prs->atom) >= 0)
+                    return 0;
+        }
+    to = sh[0];
+    if (rest)
+        to = prof_filled(rt, to, sh[1], n == 3 ? sh[2] : NULL);
+    else
+        for (k = 1; k < n && to != NULL; k++)
+            to = prof_filled(rt, to, sh[k], NULL);
+    if (to == NULL)
+        return 0;
+    if (known) {        /* something changed what stores do, but not these */
+        a->w[0].epoch = (uint16_t)rt->ic_put_epoch;
+        return 1;
+    }
     js_fnbc_gc_force_trace(rt, jf->b);
     if (a == NULL) {
         if (!jit_room(rt, &jf->accs, sizeof(jf->accs[0]), &jf->caccs, jf->naccs + 1))
@@ -829,7 +867,7 @@ static int prof_copy(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue t, JSValu
         a = &jf->accs[jf->naccs++];
         memset(a, 0, sizeof(*a));
         a->pc = pc;
-        a->kind = ACC_COPY;
+        a->kind = rest ? ACC_COPY : ACC_ASSIGN;
         a->key = JS_UNDEFINED;
     } else {
         for (i = 0; i < a->n; i++) {
@@ -842,13 +880,20 @@ static int prof_copy(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue t, JSValu
         return 1;
     }
     memset(a->w, 0, sizeof(a->w));
-    a->w[0].sh = js_dup_shape(xs);
+    for (k = 0; k < n; k++)
+        a->w[k].sh = js_dup_shape(sh[k]);
     a->w[0].to = js_dup_shape(to);
-    a->w[1].sh = js_dup_shape(ts);
-    if (n == 3)
-        a->w[2].sh = js_dup_shape(es);
+    a->w[0].epoch = (uint16_t)rt->ic_put_epoch;
     a->n = (uint8_t)n;
     return 1;
+}
+
+static int prof_assign(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee, const JSValue *argv, int argc)
+{
+    const JSObject *p = JS_VALUE_GET_TAG(callee) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(callee) : NULL;
+
+    return p != NULL && argc >= 2 && p->class_id == JS_CLASS_C_FUNCTION && p->u.cfunc.c_function.generic == js_object_assign ?
+           prof_copy(ctx, jf, pc, argv, argc, 0) : 0;
 }
 
 /* The setter that a store of `atom` to `p` calls; no inline cache holds it. */
@@ -1181,10 +1226,10 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
     }
     case ROP_call:
         FB_OR(pc, JF_RAN);
-        news += prof_call(ctx, jf, pc, PREG(v[1]), JS_UNDEFINED, &PREG(v[2]), v[3], 0); break;
+        news += prof_call(ctx, jf, pc, PREG(v[1]), JS_UNDEFINED, &PREG(v[2]), v[3], 0) + prof_assign(ctx, jf, pc, PREG(v[1]), &PREG(v[2]), v[3]); break;
     case ROP_call_method:
         FB_OR(pc, JF_RAN);
-        news += prof_call(ctx, jf, pc, PREG(v[1]), PREG(v[2]), &PREG(v[3]), v[4], 0); break;
+        news += prof_call(ctx, jf, pc, PREG(v[1]), PREG(v[2]), &PREG(v[3]), v[4], 0) + prof_assign(ctx, jf, pc, PREG(v[1]), &PREG(v[3]), v[4]); break;
     case ROP_construct:
         FB_OR(pc, JF_RAN);
         news += prof_call(ctx, jf, pc, PREG(v[1]), JS_UNDEFINED, &PREG(v[3]), v[4], 1); break;
@@ -1195,10 +1240,10 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
         break;
     case ROP_tail_call:
         FB_OR(pc, JF_RAN);
-        news += prof_call(ctx, jf, pc, PREG(v[0]), JS_UNDEFINED, &PREG(v[1]), v[2], 0); break;
+        news += prof_call(ctx, jf, pc, PREG(v[0]), JS_UNDEFINED, &PREG(v[1]), v[2], 0) + prof_assign(ctx, jf, pc, PREG(v[0]), &PREG(v[1]), v[2]); break;
     case ROP_tail_call_method:
         FB_OR(pc, JF_RAN);
-        news += prof_call(ctx, jf, pc, PREG(v[0]), PREG(v[1]), &PREG(v[2]), v[3], 0); break;
+        news += prof_call(ctx, jf, pc, PREG(v[0]), PREG(v[1]), &PREG(v[2]), v[3], 0) + prof_assign(ctx, jf, pc, PREG(v[0]), &PREG(v[2]), v[3]); break;
     case ROP_apply: {
         JSObject *w = JS_VALUE_GET_TAG(PREG(v[1] + 2)) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(PREG(v[1] + 2)) : NULL;
         int n = w != NULL && w->class_id == JS_CLASS_ARRAY && w->fast_array && JS_ARR_GENERIC(w) ? (int)min_uint32(w->u.array.count, 255) : 0;
@@ -1239,7 +1284,15 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
         news += prof_acc(ctx, jf, pc, ACC_DEFINE, PREG(v[0]), JS_UNDEFINED, (JSAtom)v[1]); break;
     case ROP_copy_props:
         FB_OR(pc, JF_RAN);
-        news += prof_copy(ctx, jf, pc, PREG(v[0]), PREG(v[1]), PREG(v[2])); break;
+        {
+            JSValue c[3] = { PREG(v[0]), PREG(v[1]), PREG(v[2]) };
+
+            news += prof_copy(ctx, jf, pc, c, JS_VALUE_GET_TAG(c[2]) == JS_TAG_OBJECT ? 3 : 2, 1);
+            break;
+        }
+    case ROP_define_element:
+        FB_OR(pc, JF_RAN);
+        news += prof_acc(ctx, jf, pc, ACC_DEFINE, PREG(v[0]), PREG(v[1]), JS_ATOM_NULL); break;
     case ROP_check_brand:
         FB_OR(pc, JF_RAN);
         news += prof_acc(ctx, jf, pc, ACC_BRAND, PREG(v[0]), PREG(v[1]), JS_ATOM_NULL); break;

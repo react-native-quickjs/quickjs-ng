@@ -455,6 +455,8 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
         o->f[1] = done;
         return b;
     }
+    if (id == JI_ASSIGN)
+        return argc >= 2 && argc <= 4 && jb_copy_props(jb, args, argc, 0) ? jb->dead ? jb_undef(jb) : args[0] : JN_NONE;
     if (id == JI_OBJIS) {
         uint32_t c[2], vals[2], t, f, dom;
         PEdge e[2] = { { 0 } };

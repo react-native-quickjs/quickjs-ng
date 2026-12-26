@@ -5293,46 +5293,69 @@ static void define_field(JB *jb, uint32_t o, uint32_t atom, uint32_t v)
     jb->acc = NULL;
 }
 
-/* `{...x}` in an object that is not in memory yet, of shapes that are known: its fields are read, and all of the literal is made at once. */
-int jb_copy_props(JB *jb, uint32_t t, uint32_t x, uint32_t ex)
+/* The object v[0], which is not in memory yet, takes the properties of others whose shapes are known: their fields are read, and all of the literal is
+   made at once. v[1] and on are the others, `rest`: x of `{...x}` and that whose names are left out. 0: nothing was done. */
+int jb_copy_props(JB *jb, const uint32_t *v, int n, int rest)
 {
     JGraph *g = jb->g;
     JJFn *fn = jb->inst->fn;
-    const JVObj *tv = jb_virt(jb, t), *xv = jb_virt(jb, x), *ev = jb_virt(jb, ex);
-    uint32_t f[JJ_MAX_VFIELDS], i;
+    const JVObj *vo[4];
+    uint32_t f[JJ_MAX_VFIELDS], o[4], i;
     JJAcc *a;
-    JVObj *v;
+    JVObj *to;
+    int k;
 
     for (i = 0; i < fn->naccs && fn->accs[i].pc != jb->pc; i++)
         ;
-    if (i == fn->naccs || (a = &fn->accs[i])->map == NULL || jb->effect || (fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE)) || tv == NULL ||
-        (int32_t)tv->shape != a->s.w[1].shape || a->nmap > JJ_MAX_VFIELDS || !layout_free(jb, a->s.w[0].shape) || !layout_free(jb, a->s.w[0].hshape))
+    if (i == fn->naccs || (a = &fn->accs[i])->map == NULL || a->s.n != n || jb->effect || (fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE)) || a->nmap > JJ_MAX_VFIELDS ||
+        !layout_free(jb, a->s.w[0].hshape))
         return 0;
-    if (a->s.n == 3 ? ev == NULL || (int32_t)ev->shape != a->s.w[2].shape : (jj_at(g, ex)->type & JT_OBJ) != 0)
-        return 0;
-    if (xv != NULL && (int32_t)xv->shape != a->s.w[0].shape)
-        return 0;
-    if (xv == NULL && !may_be(jb, x, JT_OBJ))
-        return 0;
+    for (k = 0; k < n; k++) {
+        o[k] = v[k];
+        vo[k] = jb_virt(jb, v[k]);
+        if (vo[k] != NULL ? (int32_t)vo[k]->shape != a->s.w[k].shape : k == 0 || (rest && k == 2) || !may_be(jb, v[k], JT_OBJ) || !layout_free(jb, a->s.w[k].shape))
+            return 0;
+    }
     a->used = 1;
-    for (i = 0; i < a->s.n; i++)
-        JJ_USE(&a->s.w[i], JU_ANY);
-    if (xv == NULL) {
-        x = jb_obj(jb, x);
+    for (k = 0; k < n; k++)
+        JJ_USE(&a->s.w[k], JU_ANY);
+    for (k = 1; k < n; k++) {
+        if (vo[k] != NULL)
+            continue;
+        o[k] = jb_obj(jb, o[k]);
         if (jb->dead)
             return 1;
-        jb_check(jb, J_CHECK_CLASS, R_NONE, 0, x, JN_NONE, g->lay->cls_object, JX_SHAPE);
-        check_shape(jb, x, a->s.w[0].shape);
+        jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o[k], JN_NONE, g->lay->cls_object, JX_SHAPE);
+        check_shape(jb, o[k], a->s.w[k].shape);
         if (jb->dead || g->failed)
             return 1;
     }
-    for (i = 0; i < a->nmap; i++)
-        f[i] = a->map[i] & 128 ? tv->f[a->map[i] & 127] : xv != NULL ? xv->f[a->map[i]] : load_slot(jb, x, a->map[i] * 8u);
-    if (g->failed || (v = jb_vset(jb, t)) == NULL)
+    g->put_epoch_used |= !rest;
+    for (i = 0; i < a->nmap; i++) {
+        k = a->map[i] >> 8;
+        f[i] = vo[k] != NULL ? vo[k]->f[a->map[i] & 255] : load_slot(jb, o[k], (a->map[i] & 255) * 8u);
+    }
+    if (g->failed || (to = jb_vset(jb, v[0])) == NULL)
         return 1;
-    v->shape = (uint32_t)a->s.w[0].hshape;
-    v->n = a->nmap;
-    memcpy(v->f, f, a->nmap * sizeof(f[0]));
+    to->shape = (uint32_t)a->s.w[0].hshape;
+    to->n = a->nmap;
+    memcpy(to->f, f, a->nmap * sizeof(f[0]));
+    return 1;
+}
+
+/* A field whose name is a value that is always the same one. 0: nothing was done. */
+int jb_define_known(JB *jb, uint32_t o, uint32_t key, uint32_t v)
+{
+    const JJFn *fn = jb->inst->fn;
+    uint32_t i;
+
+    for (i = 0; i < fn->naccs && fn->accs[i].pc != jb->pc; i++)
+        ;
+    if (i == fn->naccs || fn->accs[i].s.n == 0 || jb->effect || (fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE)))
+        return 0;
+    if (acc_begin(jb, key))
+        jb_put_field(jb, o, 0, SITE_DEFINE, v);
+    jb->acc = NULL;
     return 1;
 }
 
@@ -5350,7 +5373,7 @@ static int filled_soon(JB *jb, Inst *in, const JIns *s)
             continue;
         n = &fn->scan->ins[fn->scan->idx[a->pc]];
         if ((n->op == ROP_define_field && a->s.w[0].shape == jb->g->in->object_shape && n->v[0] == s->v[0]) ||
-            (n->op == ROP_copy_props && a->map != NULL && a->s.w[1].shape == jb->g->in->object_shape && n->v[0] == s->v[0]))
+            (a->map != NULL && a->s.w[0].shape == jb->g->in->object_shape && (n->op != ROP_copy_props || n->v[0] == s->v[0])))
             return 1;
     }
     return 0;
