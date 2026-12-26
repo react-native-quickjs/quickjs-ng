@@ -34749,6 +34749,11 @@ static inline __attribute__((always_inline)) int regvm_num_fast_imm(int sub, con
 #endif
     return regvm_num_fast(sub, *pa, js_int32(imm), out);
 }
+/* regvm_num_fast for an operator read from the instruction: nothing folds, so the instructions of that kind share it. */
+static no_inline int regvm_num_any(int sub, JSValue a, JSValue b, JSValue *out)
+{
+    return regvm_num_fast(sub, a, b, out);
+}
 
 /*
  * Inline numeric unary (neg, plus, inc, dec, not) for an int or a double, as
@@ -36083,6 +36088,19 @@ static inline int regvm_binary_in(JSContext *ctx, struct JSRegRun *f, int sub, J
     return r;
 }
 
+/* js_regvm_binary where the operator is not a constant or the operands are rarely what it takes: one function for all of these. */
+static no_inline __exception int regvm_binary_any(JSContext *ctx, int sub, JSValue a, JSValue b, JSValue *out)
+{
+    return js_regvm_binary(ctx, sub, a, b, out);
+}
+/* The same with the numbers in front. */
+static no_inline __exception int regvm_arith_any(JSContext *ctx, int sub, JSValue a, JSValue b, JSValue *out)
+{
+    if (regvm_num_fast(sub, a, b, out))
+        return 0;
+    return js_regvm_binary(ctx, sub, a, b, out);
+}
+
 /*
  * The in-place string accumulator: `s += x`, where the add's destination is
  * also its left operand. Appends in place when the register provably holds
@@ -36435,10 +36453,6 @@ static int regvm_pair_index(int sub)
     return -1;
 }
 
-static no_inline __exception int regvm_binary_any(JSContext *ctx, int sub, JSValue a, JSValue b, JSValue *out)
-{
-    return js_regvm_binary(ctx, sub, a, b, out);
-}
 
 /* The fused pair at `ip` in the general way: the first operation, then the second on its owned result. */
 static no_inline int regvm_pair_slow(JSContext *ctx, const uint8_t *ip, JSValue *fr, JSValue *pout)
@@ -36733,8 +36747,7 @@ static __exception int regvm_cmp_take(JSContext *ctx, int sub, JSValue a,
         if (likely(e >= 0))
             return e ^ inv;
     }
-    if (!regvm_num_fast(sub, a, b, &out) &&
-        js_regvm_binary(ctx, sub, a, b, &out))
+    if (regvm_arith_any(ctx, sub, a, b, &out))
         return -1;
     inv = regvm_to_bool(ctx, out) ^ inv;
     JS_FreeValue(ctx, out);
@@ -38572,7 +38585,7 @@ extern uint8_t *REGVM_CC J_TARGET(REGVM_ARGS) __attribute__((visibility("hidden"
 #define T_FAST_SHAPE(SUB_, SZ_, SLOW_) do { \
         int _d = T_REG(1); \
         JSValue _out; \
-        if (likely(regvm_num_fast_at(SUB_, &FR(T_REG(4)), &FR(T_REG(6)), &_out))) { \
+        if (likely(regvm_num_any(SUB_, FR(T_REG(4)), FR(T_REG(6)), &_out))) { \
             T_SET_NEXT_B(_d, _out, SZ_); \
         } \
         __attribute__((musttail)) return SLOW_(REGVM_PASS); \
@@ -41648,7 +41661,7 @@ static uint8_t *REGVM_CC regvm_t_binary_loc_reg(REGVM_ARGS)
     int rc = T_REG(6);
     JSValue out;
 
-    if (likely(regvm_num_fast(sub, f->var_buf[ls], FR(rc), &out))) {
+    if (likely(regvm_num_any(sub, f->var_buf[ls], FR(rc), &out))) {
         T_SET_NEXT_B(d, out, T_SZ_RBUR);
     }
     __attribute__((musttail)) return regvm_t_binary_loc_reg_slow(REGVM_PASS);
@@ -41664,7 +41677,7 @@ static uint8_t *REGVM_CC regvm_t_binary_reg_loc(REGVM_ARGS)
     int rs = T_REG(6);
     JSValue out;
 
-    if (likely(regvm_num_fast(sub, FR(rc), f->var_buf[rs], &out))) {
+    if (likely(regvm_num_any(sub, FR(rc), f->var_buf[rs], &out))) {
         T_SET_NEXT_B(d, out, T_SZ_RBRU);
     }
     __attribute__((musttail)) return regvm_t_binary_reg_loc_slow(REGVM_PASS);
@@ -41680,7 +41693,7 @@ static uint8_t *REGVM_CC regvm_t_binary_loc_loc(REGVM_ARGS)
     int rs = T_REG(6);
     JSValue out;
 
-    if (likely(regvm_num_fast(sub, f->var_buf[ls], f->var_buf[rs], &out))) {
+    if (likely(regvm_num_any(sub, f->var_buf[ls], f->var_buf[rs], &out))) {
         T_SET_NEXT_B(d, out, T_SZ_RBUU);
     }
     __attribute__((musttail)) return regvm_t_binary_loc_loc_slow(REGVM_PASS);
@@ -43423,7 +43436,7 @@ static uint8_t *REGVM_CC regvm_t_binary_cpool(REGVM_ARGS)
     /* the engine call can coerce with valueOf/toString */
     REGVM_CAPTURE_IP();
     if (kind == REG_CONST_CPOOL) {
-        if (!regvm_num_fast(sub, FR(a), f->b->cpool[idx], &out)) {
+        if (!regvm_num_any(sub, FR(a), f->b->cpool[idx], &out)) {
             if (sub == REG_BIN_ADD) {
                 int ar = regvm_accum_append(ctx, f, f->b, fr, f->arg_buf, f->argc,
                                             (int)(d / (int)sizeof(JSValue)),
@@ -43453,7 +43466,7 @@ static uint8_t *REGVM_CC regvm_t_binary_cpool(REGVM_ARGS)
             }
         }
         REGVM_CAPTURE_IP();
-        if (!regvm_num_fast(sub, FR(a), cst, &out) &&
+        if (!regvm_num_any(sub, FR(a), cst, &out) &&
             regvm_binary_in(ctx, f, sub, FR(a), cst, &out)) {
             JS_FreeValue(ctx, cst);
             T_FAIL();
@@ -44422,17 +44435,14 @@ static inline void regvm_store_intermediate_f64(JSRuntime *rt, JSValue *slot, do
         int da = T_REG(7); \
         int c = T_REG(9); \
         JSValue t, r; \
-        if (!regvm_num_fast(REG_BIN_MUL, FR(x), FR(y), &t) && \
-            js_regvm_binary(ctx, REG_BIN_MUL, FR(x), FR(y), &t)) \
+        if (regvm_arith_any(ctx, REG_BIN_MUL, FR(x), FR(y), &t)) \
             T_FAIL(); \
         regvm_store_owned(ctx->rt, &FR(dm), t); \
         if (rev) { \
-            if (!regvm_num_fast(sub2, FR(c), FR(dm), &r) && \
-                js_regvm_binary(ctx, sub2, FR(c), FR(dm), &r)) \
+            if (regvm_arith_any(ctx, sub2, FR(c), FR(dm), &r)) \
                 T_FAIL(); \
         } else { \
-            if (!regvm_num_fast(sub2, FR(dm), FR(c), &r) && \
-                js_regvm_binary(ctx, sub2, FR(dm), FR(c), &r)) \
+            if (regvm_arith_any(ctx, sub2, FR(dm), FR(c), &r)) \
                 T_FAIL(); \
         } \
         T_SET_NEXT_P(da, r, T_SZ_RRRRR); \
@@ -46047,9 +46057,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_local_rmw_branch_slow
         if (js_regvm_unary(ctx, sub & ~REG_RMW_UNARY, f->var_buf[slot], &out))
             T_FAIL();
     REGVM_CAPTURE_IP();
-    } else if (!regvm_num_fast(sub, f->var_buf[slot], js_int32(imm), &out) &&
-               js_regvm_binary(ctx, sub, f->var_buf[slot], js_int32(imm),
-                               &out)) {
+    } else if (regvm_arith_any(ctx, sub, f->var_buf[slot], js_int32(imm), &out)) {
         T_FAIL();
     }
     set_value(ctx, &f->var_buf[slot], out);
@@ -62537,7 +62545,7 @@ static void emit_source_loc_debug(JSParseState *s)
 #endif
 }
 
-static void emit_op(JSParseState *s, uint8_t val)
+static no_inline void emit_op(JSParseState *s, uint8_t val)
 {
     JSFunctionDef *fd = s->cur_func;
     DynBuf *bc = &fd->byte_code;
