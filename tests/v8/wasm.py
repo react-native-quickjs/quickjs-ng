@@ -3,7 +3,7 @@
 
     wasm.py SHELL V8 [--spec DIR] [--js DIR] [--wasmc CMD] [--dir DIR] [--jobs N] [--only TEXT] [--modes a,b] [--limit SECONDS] [--part I/N] [--under CMD]
 
-SHELL is shell.c linked with an engine built with QJS_WASM and QJS_JIT_DEBUG, and with -Wl,-z,dynamic-undefined-weak, so that a library loaded before
+SHELL is shell.c linked with an engine built with QJS_WASM, QJS_JIT_DEBUG and QJS_ENV_VARS (without that all ways are the same one), and with -Wl,-z,dynamic-undefined-weak, so that a library loaded before
 it can bring code compiled ahead of time. V8 is a checkout with test/mjsunit; --spec and --js are the folders `tests` of its two archives
 wasm-spec-tests and wasm-js, unpacked. --wasmc is jit/wasmc.c, with --guard for an engine with guard pages. All programs are data here: nothing is run
 from inside their folders. Without --wasmc nothing is compiled ahead of time.

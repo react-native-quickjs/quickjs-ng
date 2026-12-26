@@ -2,3 +2,4 @@
 spec/return_call*.js                        # a tail call from an interpreted function to a compiled one, or back, keeps its frame: with half of the functions interpreted for good, a million of them are too many
 mjsunit/regress/wasm/regress-9017.js        # a function too large to be compiled: qjswasmc refuses the module, the engine interprets the function
 mjsunit/wasm/array-copy-benchmark.js        # it prints how long it took
+mjsunit/wasm/load-immutable.js              # it prints how long it took
