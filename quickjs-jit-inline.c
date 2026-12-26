@@ -64,6 +64,23 @@ static double worth(JB *jb, const JJFn *fn)
     return n + run * JJ_INL_AROUND + (all == 0 ? 0 : fn->weight * (n < all ? n / all : 1)) * JJ_INL_WITHIN + jb->g->in->within * JJ_INL_WHOLE;
 }
 
+/* What a byte of a copy costs: a function that is called from one place has no code but the copy there, and one of which a tenth of the runs come from here
+   will be there about ten times. One that gives an object its fields is worth more than its runs: built in, the object is made with room for them, and
+   what reads them later is faster. */
+static double copies(const JB *jb, const JJFn *fn, int ctor)
+{
+    double n = jb->inst->fn->cnt[jb->pc] * jb->inst->share, all = fn->cnt != NULL ? fn->cnt[0] : 0;
+    int i, k;
+
+    if (ctor)
+        return 1;
+    for (i = 0; i < (int)fn->nsites; i++)
+        for (k = 0; k < fn->sites[i].n; k++)
+            if (fn->sites[i].w[k].kind == JP_ADD_W)
+                return 1;
+    return n >= all ? 1 : n * jb->g->in->copies <= all ? jb->g->in->copies : all / n;
+}
+
 /* Whether the feedback says that the instruction never ran. The code made for one is an exit. */
 static int cold_ins(const JJFn *fn, const JIns *s)
 {
@@ -161,8 +178,11 @@ static int may_inline(JB *jb, const JJCallee *t, int ctor)
         return 0;
     if (!(fn->flags & JFN_SELF) && (g->in->inline_total <= JJ_INL_ALWAYS || jb->budget <= g->in->inline_floor) && size > JJ_INL_ALWAYS / 2)
         return 0;
-    if (g->in->count == 2 && size > JJ_INL_TINY && !(fn->flags & JFN_SELF) && jb->inst->fn->cnt != NULL && worth(jb, fn) < g->in->hot * size)
+    if (g->in->count == 2 && size > JJ_INL_TINY && !(fn->flags & JFN_SELF) && jb->inst->fn->cnt != NULL && worth(jb, fn) < g->in->hot * size * copies(jb, fn, ctor)) {
+        if (g->in->dump)
+            fprintf(stderr, "not built in at %u: %u bytes, worth %.0f, needed %.0f for each of %.1f copies\n", jb->pc, size, worth(jb, fn), g->in->hot * size, copies(jb, fn, ctor));
         return 0;
+    }
     for (in = jb->inst; in != NULL; in = in->parent)
         same += in->fn == fn;
     if (same > 1)
