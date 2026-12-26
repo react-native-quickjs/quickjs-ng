@@ -6198,7 +6198,7 @@ typedef struct YNursery {
     uint32_t wait;              /* how many cells are still refused, see y_wait_init */
     /* the young collection's work lists: the cells to scan and the marked ones */
     JSObject **stk, **mk;
-    uint32_t stk_cap, mk_n, mk_cap;
+    uint32_t stk_cap, mk_cap;
     JSObject **dold;            /* the old objects whose count reached zero during it */
     uint32_t dold_n, dold_cap;
     uint64_t budget, abytes, livecells, livepeak;
@@ -15530,11 +15530,6 @@ static void js_drc_pend_flush(JSRuntime *rt)
 
 /* the dead old objects whose holds on young cells are dropped */
 /* the thread's list goes back with each runtime it frees (no collection is running then) */
-static inline void y_mk_push(YNursery *yn, JSObject *p)
-{
-    assert(yn->mk_n < yn->mk_cap); /* y_nurs_room */
-    yn->mk[yn->mk_n++] = p;
-}
 /* The young values an old plain object or generic array holds: their slots, for adjusting or clearing. */
 #define Y_OLD_SLOTS(o, v_, BODY) do { \
     if ((o)->class_id == JS_CLASS_OBJECT) { \
@@ -15568,15 +15563,15 @@ static void y_dold_clear(JSObject *o)
 {
     Y_OLD_SLOTS(o, v, *v = JS_UNDEFINED);
 }
-static inline uint32_t y_stk_push(YNursery *yn, JSObject *c, uint32_t sp)
+static inline uint32_t y_stk_push(YNursery *yn, JSObject **stk, JSObject *c, uint32_t sp)
 {
     assert(sp < yn->stk_cap); /* y_nurs_room: a cell is pushed once */
-    js_rc(c)->mark = 1; yn->stk[sp++] = c;
+    js_rc(c)->mark = 1; stk[sp++] = c;
     return sp;
 }
 /* One slot of a marked cell: a young referent is marked; a dead old referent is resurrected (its holds on young cells come back,
    and those cells are marked). */
-static inline uint32_t y_visit(YNursery *yn, JSValue v, uint32_t sp)
+static inline uint32_t y_visit(YNursery *yn, JSObject **stk, JSValue v, uint32_t sp)
 {
     JSObject *o;
     if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
@@ -15589,20 +15584,20 @@ static inline uint32_t y_visit(YNursery *yn, JSValue v, uint32_t sp)
             o = JS_VALUE_GET_OBJ(vr->value);
             vr->is_lexical = 0;
             JS_REF_COUNT(o)++;
-            return js_rc(o)->mark ? sp : y_stk_push(yn, o, sp);
+            return js_rc(o)->mark ? sp : y_stk_push(yn, stk, o, sp);
         }
         assert(!Y_REG(vr) || Y_KIND(vr) != 0x20);       /* freed before */
-        return Y_IS(vr) && !js_rc(vr)->mark ? y_stk_push(yn, o, sp) : sp;
+        return Y_IS(vr) && !js_rc(vr)->mark ? y_stk_push(yn, stk, o, sp) : sp;
     }
     if (Y_IS(o)) {
         if (!js_rc(o)->mark)
-            sp = y_stk_push(yn, o, sp);
+            sp = y_stk_push(yn, stk, o, sp);
         return sp;
     }
     if (unlikely(js_rc(o)->mark) && JS_REF_COUNT(o) == 0) {
         js_rc(o)->mark = 0;
         y_dold_hold(yn, o, +1);
-        Y_OLD_SLOTS(o, w, { JSObject *c_ = JS_VALUE_GET_OBJ(*w); if (!js_rc(c_)->mark) sp = y_stk_push(yn, c_, sp); });
+        Y_OLD_SLOTS(o, w, { JSObject *c_ = JS_VALUE_GET_OBJ(*w); if (!js_rc(c_)->mark) sp = y_stk_push(yn, stk, c_, sp); });
     }
     return sp;
 }
@@ -15611,13 +15606,13 @@ static inline uint32_t y_visit(YNursery *yn, JSValue v, uint32_t sp)
 typedef struct YSlotQueue { JSValue v[Y_PFQ]; uint32_t head, n; } YSlotQueue;
 /* `v`, a counted value in a slot of a marked cell: visited, then counted for the slot (the cell is promoted, so its slots are counted).
    The count comes second: a visit tells a dead old object by its count of zero. */
-static inline uint32_t y_visit_count(YNursery *yn, JSValue v, uint32_t sp)
+static inline uint32_t y_visit_count(YNursery *yn, JSObject **stk, JSValue v, uint32_t sp)
 {
-    sp = y_visit(yn, v, sp);
+    sp = y_visit(yn, stk, v, sp);
     JS_REF_COUNT(JS_VALUE_GET_PTR(v))++;
     return sp;
 }
-static inline uint32_t y_slot_queue(YNursery *yn, YSlotQueue *q, JSValue v, uint32_t sp)
+static inline uint32_t y_slot_queue(YNursery *yn, JSObject **stk, YSlotQueue *q, JSValue v, uint32_t sp)
 {
     JSValue w;
 
@@ -15631,11 +15626,14 @@ static inline uint32_t y_slot_queue(YNursery *yn, YSlotQueue *q, JSValue v, uint
     w = q->v[q->head];
     q->v[q->head] = v;
     q->head = (q->head + 1) % Y_PFQ;
-    return y_visit_count(yn, w, sp);
+    return y_visit_count(yn, stk, w, sp);
 }
 static void y_collect(JSRuntime *rt)
 {
     YNursery *yn = rt->nursery;
+    /* Every cell is on each of these lists at most once, and y_nurs_room has made the room: they stay where they are. */
+    JSObject **stk = yn->stk, **mk = yn->mk, **roots;
+    uint32_t mk_n = 0, nroots;
     YSlotQueue q;
     uint32_t i, j, sp = 0, ns = 0, cells = 0, kb;
     int full;
@@ -15660,12 +15658,14 @@ static void y_collect(JSRuntime *rt)
                 y_dold_hold(yn, (JSObject *)g, -1);
         }
     }
-    for (i = 0; i < yn->roots_n; i++) {
-        JSObject *p = yn->roots[i];
-        if (i + 12 < yn->roots_n) __builtin_prefetch(js_rc(yn->roots[i + 12]), 1, 3);
-        if (Y_IS(p) && Y_RCN(JS_REF_COUNT(p)) > 0 && !js_rc(p)->mark) sp = y_stk_push(yn, p, sp);
+    roots = yn->roots;
+    nroots = yn->roots_n;
+    for (i = 0; i < nroots; i++) {
+        JSObject *p = roots[i];
+        if (i + 12 < nroots) __builtin_prefetch(js_rc(roots[i + 12]), 1, 3);
+        if (Y_IS(p) && Y_RCN(JS_REF_COUNT(p)) > 0 && !js_rc(p)->mark) sp = y_stk_push(yn, stk, p, sp);
     }
-    yn->cnt[14] += yn->roots_n; yn->cnt[15] += sp;
+    yn->cnt[14] += nroots; yn->cnt[15] += sp;
     if (y_check_on) {
         for (i = 0; i < yn->nurs_n; i++) {
             YChunk *c = yn->nurs[i];
@@ -15706,7 +15706,6 @@ static void y_collect(JSRuntime *rt)
     }
     /* Mark: every young cell reachable from the roots through young slots. A marked cell that names a dead old object resurrects
        it: its holds come back and the young cells it holds are marked. What a marked cell's slots name is counted. */
-    yn->mk_n = 0;
     q.head = q.n = 0;
     while (sp || q.n) {
         JSObject *p;
@@ -15716,36 +15715,36 @@ static void y_collect(JSRuntime *rt)
             JSValue v = q.v[q.head];
             q.head = (q.head + 1) % Y_PFQ;
             q.n--;
-            sp = y_visit_count(yn, v, sp);
+            sp = y_visit_count(yn, stk, v, sp);
             continue;
         }
-        p = yn->stk[--sp];
+        p = stk[--sp];
         if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_VAR_REF) {
-            y_mk_push(yn, p);
-            sp = y_slot_queue(yn, &q, ((JSVarRef *)p)->value, sp);
+            mk[mk_n++] = p;
+            sp = y_slot_queue(yn, stk, &q, ((JSVarRef *)p)->value, sp);
             continue;
         }
         sh = p->shape;
         pr = get_shape_prop(sh);
-        y_mk_push(yn, p);
+        mk[mk_n++] = p;
         for (j = 0; j < (uint32_t)sh->prop_count; j++, pr++) {
             if (pr->flags & JS_PROP_TMASK) continue;
-            sp = y_slot_queue(yn, &q, p->prop[j].u.value, sp);
+            sp = y_slot_queue(yn, stk, &q, p->prop[j].u.value, sp);
         }
         if (unlikely(p->class_id == JS_CLASS_ARRAY)) {
             JSValue *e = JS_ARR_REFS_RD(p);
             uint32_t n = e != NULL ? p->u.array.count : 0;
-            JS_EACH_COUNTED(e, n, v, sp = y_slot_queue(yn, &q, v, sp););
+            JS_EACH_COUNTED(e, n, v, sp = y_slot_queue(yn, stk, &q, v, sp););
         } else if (p->class_id == JS_CLASS_BYTECODE_FUNCTION) {
             /* the captured variables wait in the queue with the slots, under the tag of an object */
-            Y_FUNC_HOLDS(p, vr, sp = y_slot_queue(yn, &q, JS_MKPTR(JS_TAG_OBJECT, vr), sp));
+            Y_FUNC_HOLDS(p, vr, sp = y_slot_queue(yn, stk, &q, JS_MKPTR(JS_TAG_OBJECT, vr), sp));
         } else if (p->class_id == JS_CLASS_BOUND_FUNCTION) {
             JSBoundFunction *bf = p->u.bound_function;
 
-            sp = y_slot_queue(yn, &q, bf->func_obj, sp);
-            sp = y_slot_queue(yn, &q, bf->this_val, sp);
+            sp = y_slot_queue(yn, stk, &q, bf->func_obj, sp);
+            sp = y_slot_queue(yn, stk, &q, bf->this_val, sp);
             for (j = 0; j < (uint32_t)bf->argc; j++)
-                sp = y_slot_queue(yn, &q, bf->argv[j], sp);
+                sp = y_slot_queue(yn, stk, &q, bf->argv[j], sp);
         }
     }
     /* The dead old objects left are freed by the reconcile; their holds on young cells are already dropped, so their young slots
@@ -15758,16 +15757,18 @@ static void y_collect(JSRuntime *rt)
         }
     }
     /* Promote the marked cells in place: each joins the object list and takes its shape reference; its slots are counted already. */
-    for (i = 0; i < yn->mk_n; i++) {
-        JSObject *p = yn->mk[i];
-        ns++;
+    assert(mk_n <= yn->mk_cap);
+    ns = mk_n;
+    yn->livecells += ns;
+    for (i = 0; i < mk_n; i++) {
+        JSObject *p = mk[i];
         y_site_promoted(yn, *(uint32_t *)p);
         if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT)
             JS_REF_COUNT(p->shape)++;
         JS_REF_COUNT(p) = Y_RCN(JS_REF_COUNT(p));
         js_rc(p)->mark = 0;
         list_add_tail(&p->header.link, &rt->gc_obj_list);
-        Y_CHUNK_OF(p)->live++; yn->livecells++;
+        Y_CHUNK_OF(p)->live++;
         y_occ_set(Y_CHUNK_OF(p), p);
         Y_CHUNK_OF(p)->ymode = 2;
         Y_KIND(p) = 0x40;
