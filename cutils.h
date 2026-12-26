@@ -71,6 +71,7 @@ extern "C" {
 #endif
 #if defined(__linux__)
 #include <errno.h>
+#include <sys/auxv.h>
 #include <sys/syscall.h>
 #elif defined(__APPLE__)
 #include <sys/random.h>
@@ -1823,6 +1824,34 @@ static inline uint64_t js__hrtime_ns(void) {
 #endif
 }
 #endif
+
+/* The variables of the environment that change what the engine does (QJS_...): knobs for tests and measurements, one of which names a file with
+   machine code. Only builds that ask for them have them, by default those with the JIT's checks and the ones that force collections. Such a build
+   does not listen either when the program has more rights than the one who started it. */
+#ifndef QJS_ENV_VARS
+#if (defined(QJS_JIT_DEBUG) && QJS_JIT_DEBUG) || defined(QJS_DRC_STRESS) || defined(QJS_GC_STRESS)
+#define QJS_ENV_VARS 1
+#else
+#define QJS_ENV_VARS 0
+#endif
+#endif
+
+static inline const char *js_env(const char *name)
+{
+#if QJS_ENV_VARS
+#if defined(__linux__)
+    if (getauxval(AT_SECURE) != 0)
+        return NULL;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    if (issetugid())
+        return NULL;
+#endif
+    return getenv(name);
+#else
+    (void)name;
+    return NULL;
+#endif
+}
 
 static inline int64_t js__gettimeofday_us(void) {
     struct timeval tv;

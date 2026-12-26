@@ -710,7 +710,7 @@ static void im_prune_site(JSImSave *K, JJSite *s)
             if (K->J->stats > 2) {
                 char name[64];
 
-                fprintf(stderr, "jit: lost a cache entry: kind %d of %s, name of the shape %u, the holder %u, its shape %u, the value %u, the code %u, watched %d\n", w->kind,
+                JIT_SAY("jit: lost a cache entry: kind %d of %s, name of the shape %u, the holder %u, its shape %u, the value %u, the code %u, watched %d\n", w->kind,
                         w->atom != 0 ? JS_AtomGetStrRT(K->ctx->rt, name, sizeof(name), w->atom) : "?", w->shape >= 0 ? im_shape_no(K, w->shape) : 0, w->holder != NULL ? im_ent(K, w->holder) : 0,
                         w->hshape >= 0 ? im_shape_no(K, w->hshape) : 0, w->watched ? im_value(K, im_bits(w->val)) : 0, w->valbc != NULL ? im_ent(K, w->valbc) : 0, w->watched);
             }
@@ -849,7 +849,7 @@ static int im_prune(JSImSave *K)
             } else {
                 K->ndrop += a->used;
                 if (K->J->stats > 2 && a->used)
-                    fprintf(stderr, "jit: lost a private access at %u of node %u, %d shapes, the key %u\n", a->pc, no, a->s.n,
+                    JIT_SAY("jit: lost a private access at %u of node %u, %d shapes, the key %u\n", a->pc, no, a->s.n,
                             a->key != 0 && JS_VALUE_HAS_REF_COUNT(im_bits(a->key)) ? im_value(K, im_bits(a->key)) : 1);
             }
         }
@@ -1106,7 +1106,7 @@ static int im_make(JSImSave *K, JSFunctionBytecode *b, uint32_t pc, int framed, 
 #endif
             K->nunnamed++;
             if (K->J->stats > 1)
-                fprintf(stderr, "jit: no name for address %llx kind %u\n", (unsigned long long)o->links[i].v, o->links[i].kind);
+                JIT_SAY("jit: no name for address %llx kind %u\n", (unsigned long long)o->links[i].v, o->links[i].kind);
         }
     ok = ok && im_u(&K->rec, o->nconsts);
     for (i = 0; i < o->nconsts && ok; i++)
@@ -1115,7 +1115,7 @@ static int im_make(JSImSave *K, JSFunctionBytecode *b, uint32_t pc, int framed, 
             ok = 0;
             K->nunnamed++;
             if (K->J->stats > 1)
-                fprintf(stderr, "jit: no name for constant %llx\n", (unsigned long long)o->consts[i]);
+                JIT_SAY("jit: no name for constant %llx\n", (unsigned long long)o->consts[i]);
         }
     code = K->code.n;
     ok = ok && !K->oom && im_lz(&z, K->rec.p + rec, (uint32_t)(K->rec.n - rec)) && im_grow(K, &K->made, sizeof(K->made[0]), &K->cmade, K->nmade + 1) && im_put(&K->code, o->code, o->code_len);
@@ -1160,7 +1160,7 @@ done:
         K->nfail++;
     }
     if (K->J->stats > 1)
-        fprintf(stderr, "jit: %s %s@%u%s: %s%u bytes of code (%u seldom, %u to leave it by %u ways), of %u bytes of bytecode with %u functions inlined, %u facts, %u bytes beside it\n", ok ? "made" : "not made",
+        JIT_SAY("jit: %s %s@%u%s: %s%u bytes of code (%u seldom, %u to leave it by %u ways), of %u bytes of bytecode with %u functions inlined, %u facts, %u bytes beside it\n", ok ? "made" : "not made",
                 JS_AtomGetStrRT(rt, name, sizeof(name), b->func_name), pc, framed ? " (framed)" : "", ok ? "" : why != NULL ? why : "?", ok ? o->code_len : 0,
                 ok ? o->at_exits - o->at_cold : 0, ok ? o->code_len - o->at_exits : 0, o->nexits, (uint32_t)b->regvm_len, job->in.nfns - 1, K->nfact, ok ? (uint32_t)(K->rec.n - rec) : 0);
     job->co = NULL;
@@ -1283,7 +1283,7 @@ static void im_matchers(JSImSave *K)
                 m->lrel = malloc((o.nlrelocs + 1) * sizeof(*m->lrel));
                 m->code = K->code.n;
                 if (J->stats > 3)
-                    fprintf(stderr, "jit: matcher of %u bytes of bytecode: %u bytes\n", r->bc_len, o.len);
+                    JIT_SAY("jit: matcher of %u bytes of bytecode: %u bytes\n", r->bc_len, o.len);
                 ok = ok && m->lrel != NULL && im_put(&K->code, o.code, o.len) && im_lz(&K->rec, raw.p, (uint32_t)raw.n);
                 free(raw.p);
                 if (!ok) {
@@ -1498,15 +1498,15 @@ static int im_write(JSImSave *K)
             ok = close(fd) == 0 && ok && rename(tmp, K->out) == 0;
         if (!ok && fd >= 0)
             unlink(tmp);
-        if (ok && (K->links || getenv("QJS_JIT_UNIT") != NULL))
+        if (ok && (K->links || js_env("QJS_JIT_UNIT") != NULL))
             ok = im_write_links(K, (uint32_t)w.n, tmp, slen);
         for (i = 0; i < K->nshared; i++)
             shared += K->shared[i].len;
         if (K->J->stats > 3)
             for (i = 0; i < K->nshared; i++)
-                fprintf(stderr, "jit: routine %08x: %u bytes, %u calls\n", K->shared[i].key, K->shared[i].len, K->shared[i].calls);
+                JIT_SAY("jit: routine %08x: %u bytes, %u calls\n", K->shared[i].key, K->shared[i].len, K->shared[i].calls);
         if (K->J->stats)
-            fprintf(stderr, "jit: wrote %u pieces and %u matchers: code %zu (%u routines %zu), tables %zu, records %zu, %u entities %zu, %u nodes %zu, names %zu; %u not made (%u unnamed), %u things dropped\n",
+            JIT_SAY("jit: wrote %u pieces and %u matchers: code %zu (%u routines %zu), tables %zu, records %zu, %u entities %zu, %u nodes %zu, names %zu; %u not made (%u unnamed), %u things dropped\n",
                     K->nmade, K->nrx, c, K->nshared, shared, t, recs, K->nent, K->nent * sizeof(K->ent[0]), nnode, nnode * sizeof(*node) + K->nsig * sizeof(K->sig[0]), blob.n + 4 * K->natom,
                     K->nfail, K->nunnamed, K->ndrop);
     }
@@ -1545,7 +1545,7 @@ static void im_made(JSRuntime *rt, JSJitFn *jf, const JSJitJob *job)
 /* What runs with earlier files wrote down goes into the feedback of the functions, as if it had happened here. */
 static void im_lessons_in(JSImSave *K)
 {
-    const char *name = K->lessons != NULL ? K->lessons : getenv("QJS_JIT_LESSONS");
+    const char *name = K->lessons != NULL ? K->lessons : js_env("QJS_JIT_LESSONS");
     FILE *f = name != NULL ? fopen(name, "r") : NULL;
     struct list_head *el;
     JSImLesson *v = NULL;
@@ -1619,7 +1619,7 @@ static void im_counts(JSImSave *K)
 {
     struct list_head *el;
     double all = 0, few[33 * 8] = { 0 };     /* by how often one ran, eight steps for each doubling: how much that was */
-    const char *s = getenv("QJS_JIT_HOT"), *s1 = getenv("QJS_JIT_SMALL"), *s2 = getenv("QJS_JIT_FEW"), *s3 = getenv("QJS_JIT_SOME");
+    const char *s = js_env("QJS_JIT_HOT"), *s1 = js_env("QJS_JIT_SMALL"), *s2 = js_env("QJS_JIT_FEW"), *s3 = js_env("QJS_JIT_SOME");
     int i;
 
     list_for_each(el, &K->J->fns) {
@@ -1661,7 +1661,7 @@ static void im_counts(JSImSave *K)
     K->all = all;
     K->J->count = 2;
     K->J->hot = all * (s != NULL ? atof(s) : IM_HOT);
-    K->J->copies = (s = getenv("QJS_JIT_COPIES")) != NULL ? atof(s) : IM_COPIES;
+    K->J->copies = (s = js_env("QJS_JIT_COPIES")) != NULL ? atof(s) : IM_COPIES;
     K->J->small = im_below(few, all * (s1 != NULL ? atof(s1) : IM_SMALL));
     K->J->few = im_below(few, all * (s2 != NULL ? atof(s2) : IM_FEW));
     K->J->some = im_below(few, all * (s3 != NULL ? atof(s3) : IM_SOME));
@@ -1711,8 +1711,8 @@ static int im_build_file(JSRuntime *rt)
     if (K->job == NULL || jj_arena_init_cap(&K->job->in.arena, IM_ARENA) != 0)
         return -1;
     J->mode = JS_JIT_FULL;
-    if (getenv("QJS_JIT_INL") != NULL)
-        J->inl = atoi(getenv("QJS_JIT_INL"));
+    if (js_env("QJS_JIT_INL") != NULL)
+        J->inl = atoi(js_env("QJS_JIT_INL"));
     im_layout(K->ctx, K->job);
     im_scan(K);
     im_lessons_in(K);
@@ -1744,13 +1744,13 @@ static int im_build_file(JSRuntime *rt)
 
         if (jf->dropped != 0 && jf->weight - jf->inside > IM_ALONE * jf->weight && jf->weight - jf->inside > IM_ALONE_ALL * K->all) {
             if (J->stats > 1)
-                fprintf(stderr, "jit: made after all, %.0f%% of its runs are not built in:\n", 100 * (1 - jf->inside / jf->weight));
+                JIT_SAY("jit: made after all, %.0f%% of its runs are not built in:\n", 100 * (1 - jf->inside / jf->weight));
             im_make(K, jf->b, 0, jf->dropped - 1, NULL);
         }
     }
     im_matchers(K);
     if (!im_write(K)) {
-        fprintf(stderr, "jit: cannot write %s\n", K->out);
+        JIT_SAY("jit: cannot write %s\n", K->out);
         return -1;
     }
     return 0;

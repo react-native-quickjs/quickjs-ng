@@ -231,7 +231,7 @@ static uint32_t js_drc_stress_every = 1;
 static uint32_t js_drc_stress_ctr;
 __attribute__((constructor)) static void js_drc_stress_init(void)
 {
-    if (getenv("QJS_DRC_STRESS_EVERY")) js_drc_stress_every = (uint32_t)atoi(getenv("QJS_DRC_STRESS_EVERY"));
+    if (js_env("QJS_DRC_STRESS_EVERY")) js_drc_stress_every = (uint32_t)atoi(js_env("QJS_DRC_STRESS_EVERY"));
     if (js_drc_stress_every == 0) js_drc_stress_every = 1;
 }
 #define JS_DRC_STRESS_POINT(rt_) do { if (!(rt_)->drc_in_reconcile && !(rt_)->aot_gc_hold && (rt_)->gc_phase == JS_GC_PHASE_NONE && ++js_drc_stress_ctr >= js_drc_stress_every) { js_drc_stress_ctr = 0; js_drc_reconcile(rt_); } } while (0)
@@ -241,7 +241,7 @@ __attribute__((constructor)) static void js_drc_stress_init(void)
 static int js_gc_stress_poll;
 __attribute__((constructor)) static void js_gc_stress_init(void)
 {
-    js_gc_stress_poll = getenv("QJS_GC_STRESS_POLL") != NULL;
+    js_gc_stress_poll = js_env("QJS_GC_STRESS_POLL") != NULL;
 }
 #endif
 #if QJS_DRC
@@ -3269,7 +3269,7 @@ static bool js_packed_test_mode(void)
 {
     static int mode = -1;
     if (mode < 0) {
-        const char *e = getenv("QJS_PACKED_TEST");
+        const char *e = js_env("QJS_PACKED_TEST");
         mode = e != NULL && e[0] != '\0' && e[0] != '0';
         if (mode && e[0] == '2')
             atexit(js_packed_report);   /* QJS_PACKED_TEST=2 also prints the counts at exit */
@@ -4036,7 +4036,7 @@ static int y_formless;
 static unsigned y_pre_on = 98, y_pre_off = 95;
 __attribute__((constructor)) static void y_pre_init(void)
 {
-    const char *e = getenv("QJS_Y_PRE");
+    const char *e = js_env("QJS_Y_PRE");
     unsigned a, b;
     if (e && sscanf(e, "%u,%u", &a, &b) == 2 && b <= a && a <= 1000) { y_pre_on = a; y_pre_off = b; }
 }
@@ -6172,7 +6172,7 @@ static int js_blk_cache_on = 1;
 #ifdef QJS_DEBUG_TPL_COUNTS
 #define JS_DBG_COUNT(x) ((x)++)
 static unsigned long js_dbg_tpl_calls, js_dbg_note[8];
-__attribute__((destructor)) static void js_dbg_tpl_dump(void) { if (getenv("QJS_DEBUG_TPL")) fprintf(stderr, "engine template allocations: %lu; inline declines bsi=%lu empty=%lu limit=%lu shape/cap/proto=%lu hit=%lu; engine new_fused calls=%lu ok=%lu\n", js_dbg_tpl_calls, js_dbg_note[0], js_dbg_note[1], js_dbg_note[2], js_dbg_note[3], js_dbg_note[4], js_dbg_note[5], js_dbg_note[6]); }
+__attribute__((destructor)) static void js_dbg_tpl_dump(void) { if (js_env("QJS_DEBUG_TPL")) fprintf(stderr, "engine template allocations: %lu; inline declines bsi=%lu empty=%lu limit=%lu shape/cap/proto=%lu hit=%lu; engine new_fused calls=%lu ok=%lu\n", js_dbg_tpl_calls, js_dbg_note[0], js_dbg_note[1], js_dbg_note[2], js_dbg_note[3], js_dbg_note[4], js_dbg_note[5], js_dbg_note[6]); }
 #else
 #define JS_DBG_COUNT(x) ((void)0)
 #endif
@@ -6279,7 +6279,7 @@ static uint64_t y_budget, y_abytes, y_livecells, y_livepeak; static uint32_t y_c
 /* y_roots_sz entries are allocated; y_roots_cap is where a note leaves the inline path, 0 while the sites that note are counted (QJS_Y_SITES) */
 JSObject **y_roots; uint32_t y_roots_n, y_roots_cap; static uint32_t y_roots_sz;
 static int y_sites = -1; static struct { uintptr_t ra; uint64_t n; } y_site[256];
-static bool y_sites_on(void) { if (unlikely(y_sites < 0)) y_sites = getenv("QJS_Y_SITES") != NULL; return y_sites; }
+static bool y_sites_on(void) { if (unlikely(y_sites < 0)) y_sites = js_env("QJS_Y_SITES") != NULL; return y_sites; }
 static bool y_table_room(void *table, uint32_t *cap, uint32_t need, uint32_t first);
 static void y_roots_compact(void);
 void qjs_y_note_slow(void *p) {
@@ -6386,7 +6386,7 @@ static inline JSValue js_young_result(JSValue v)
         } } while (0)
 #define Y_VAL(v) (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && Y_IS(JS_VALUE_GET_PTR(v)))
 static int y_tsc_on = -1;
-static inline uint64_t y_tsc(void) { int on = JS_RELAXED_LOAD(y_tsc_on); if (unlikely(on < 0)) JS_RELAXED_STORE(y_tsc_on, on = getenv("QJS_Y_STATS") != NULL); return on ? js_cycles() : 0; }
+static inline uint64_t y_tsc(void) { int on = JS_RELAXED_LOAD(y_tsc_on); if (unlikely(on < 0)) JS_RELAXED_STORE(y_tsc_on, on = js_env("QJS_Y_STATS") != NULL); return on ? js_cycles() : 0; }
 #define Y_CHUNK_OF(p) ((YChunk *)((uintptr_t)(p) & ~((uintptr_t)y_chunk_sz - 1)))
 #define Y_OCC_OF(c) (((YOcc *)(uintptr_t)(Y_BASE + Y_REGION_SZ))[((uintptr_t)(c) - (uintptr_t)Y_BASE) / 65536])
 /* The number of the cell with the object `p`. `inv` is 2^32 / stride rounded up, which divides every offset within a chunk exactly. */
@@ -6547,11 +6547,11 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
         k->stride = idx < Y_CLS_LONG ? arena_block_sizes[bsi] : 8 + sizeof(JSObject) + sizeof(JSProperty) + y_long_room[idx - Y_CLS_LONG] * sizeof(JSValue);
         assert(k->stride >= Y_CELL_MIN);
         k->hdrw = (uint64_t)Y_CHUNK_IDX | ((uint64_t)bsi << 16) | (gcw << 24) | ((uint64_t)Y_RCB + 1ull) << 32; k->ready = 1;
-        if (getenv("QJS_Y_NCH")) y_nursery_fixed = 1, y_nursery_max = (uint32_t)atoi(getenv("QJS_Y_NCH"));
+        if (js_env("QJS_Y_NCH")) y_nursery_fixed = 1, y_nursery_max = (uint32_t)atoi(js_env("QJS_Y_NCH"));
     }
     if (k->cur) { k->cur->bump = k->bump; y_abytes += (uint64_t)(k->bump - k->run0) / k->stride; if (k->cur->rec == 2) k->cur->scan = k->end; }
     { static int stopn_init; static uint64_t stopn; static int norec;
-      if (!stopn_init) { const char *e = getenv("QJS_Y_STOPN"); stopn = e ? strtoull(e, NULL, 10) : 0; norec = getenv("QJS_Y_NOREC") != NULL; JS_RELAXED_STORE(y_norec_g, norec); stopn_init = 1; }
+      if (!stopn_init) { const char *e = js_env("QJS_Y_STOPN"); stopn = e ? strtoull(e, NULL, 10) : 0; norec = js_env("QJS_Y_NOREC") != NULL; JS_RELAXED_STORE(y_norec_g, norec); stopn_init = 1; }
       if (norec) { rt->drc_malloc_mark = (size_t)-1; rt->zct_limit = 0x7fffffff; rt->malloc_gc_threshold = (size_t)1 << 62; }
       if (stopn && y_abytes >= stopn) { fprintf(stderr, "stopn: %lu young cells allocated\n", (unsigned long)y_abytes); fflush(stderr); _exit(0); } }
     for (;;) {
@@ -6611,10 +6611,10 @@ void qjs_y_adopt(JSContext *ctx, JSValue r) { (void)ctx; (void)r; }
 void qjs_y_dump_sites(void) { for (int i = 0; i < 256; i++) if (y_site[i].n > 100000) fprintf(stderr, "ysite %p %llu\n", (void *)y_site[i].ra, (unsigned long long)y_site[i].n); fprintf(stderr, "ysite-anchor %p\n", (void *)&qjs_y_dump_sites); }
 static __attribute__((destructor)) void y_dump(void) {
     uint32_t i, ret = 0, retlive = 0;
-    if (!getenv("QJS_Y_STATS")) return;
+    if (!js_env("QJS_Y_STATS")) return;
     { unsigned q; for (q = 1; q < y_site_n; q++) if (qjs_ysite[q].am + qjs_ysite[q].made > 0) fprintf(stderr, "ysite %u pre=%u am=%u as=%u\n", q, qjs_ysite[q].pre, qjs_ysite[q].am, qjs_ysite[q].as); }
     for (i = 0; i < y_region_next; i++) if (((YChunk *)(Y_BASE + (uint64_t)i * y_chunk_sz))->live) { ret++; retlive += ((YChunk *)(Y_BASE + (uint64_t)i * y_chunk_sz))->live; }
-    if (getenv("QJS_Y_LEAK")) {
+    if (js_env("QJS_Y_LEAK")) {
         int shown = 0;
         for (i = 0; i < y_region_next && shown < 12; i++) {
             YChunk *c = ((YChunk *)(Y_BASE + (uint64_t)i * y_chunk_sz)); uint8_t *blk = (uint8_t *)c + 64;
@@ -6628,7 +6628,7 @@ static __attribute__((destructor)) void y_dump(void) {
             }
         }
     }
-    if (getenv("QJS_Y_LEAK2")) {
+    if (js_env("QJS_Y_LEAK2")) {
         /* heldby among live cells */
         uint32_t n = 0, cap = 0, k, m, intern = 0, ext = 0, under = 0; JSObject **L = NULL; 
         for (i = 0; i < y_region_next; i++) {
@@ -6648,7 +6648,7 @@ static __attribute__((destructor)) void y_dump(void) {
         }
         fprintf(stderr, "leakset n=%u rc==held(internal) %u rc>held(external ref) %u rc<held(undercounted) %u\n", n, intern, ext, under);
     }
-    if (getenv("QJS_Y_LEAK3") && y_rt) {
+    if (js_env("QJS_Y_LEAK3") && y_rt) {
         struct list_head *el_; int hist[64][2]; memset(hist, 0, sizeof hist);
         list_for_each(el_, &y_rt->gc_obj_list) {
             JSGCObjectHeader *g_ = list_entry(el_, JSGCObjectHeader, link);
@@ -6882,12 +6882,12 @@ static int js_neverfree; /* throw-away measurement knob: a reconcile frees no pa
 static int js_free_stack_on = 1;
 __attribute__((constructor)) static void js_drc_repark_init(void)
 {
-    if (getenv("QJS_DRC_NOREPARK")) js_drc_repark_skip = js_drc_zarray = 0;
-    if (getenv("QJS_DRC_NOZARRAY")) js_drc_zarray = 0;
-    if (getenv("QJS_NOBLKCACHE")) js_blk_cache_on = 0;
-    if (getenv("QJS_BLKCACHE_MAX")) js_blk_cache_max = (uint32_t)atoi(getenv("QJS_BLKCACHE_MAX"));
-    if (getenv("QJS_NOFREESTACK")) js_free_stack_on = 0;
-    if (getenv("QJS_NEVERFREE")) js_neverfree = 1;
+    if (js_env("QJS_DRC_NOREPARK")) js_drc_repark_skip = js_drc_zarray = 0;
+    if (js_env("QJS_DRC_NOZARRAY")) js_drc_zarray = 0;
+    if (js_env("QJS_NOBLKCACHE")) js_blk_cache_on = 0;
+    if (js_env("QJS_BLKCACHE_MAX")) js_blk_cache_max = (uint32_t)atoi(js_env("QJS_BLKCACHE_MAX"));
+    if (js_env("QJS_NOFREESTACK")) js_free_stack_on = 0;
+    if (js_env("QJS_NEVERFREE")) js_neverfree = 1;
 #if QJS_AOT
     {
         extern const uint32_t qjs_aot_count __attribute__((weak));
@@ -6895,11 +6895,11 @@ __attribute__((constructor)) static void js_drc_repark_init(void)
             qjs_y_gate = y_gate_want = 1;
     }
 #endif
-    if (getenv("QJS_NONURSERY")) JS_RELAXED_STORE(y_interp_on, 0);
-    if (getenv("QJS_FORMLESS")) y_formless = 1;
-    if (getenv("QJS_Y_GATE")) { qjs_y_gate = atoi(getenv("QJS_Y_GATE")); y_gate_fixed = 1; }
-    if (getenv("QJS_DRC_MINLIM")) drc_pace.lim = js_drc_minlim = (uint32_t)atoi(getenv("QJS_DRC_MINLIM"));
-    if (getenv("QJS_DRC_SLACK_MB")) js_drc_slack_min = (size_t)atoi(getenv("QJS_DRC_SLACK_MB")) << 20;
+    if (js_env("QJS_NONURSERY")) JS_RELAXED_STORE(y_interp_on, 0);
+    if (js_env("QJS_FORMLESS")) y_formless = 1;
+    if (js_env("QJS_Y_GATE")) { qjs_y_gate = atoi(js_env("QJS_Y_GATE")); y_gate_fixed = 1; }
+    if (js_env("QJS_DRC_MINLIM")) drc_pace.lim = js_drc_minlim = (uint32_t)atoi(js_env("QJS_DRC_MINLIM"));
+    if (js_env("QJS_DRC_SLACK_MB")) js_drc_slack_min = (size_t)atoi(js_env("QJS_DRC_SLACK_MB")) << 20;
 }
 #ifdef QJS_DRC_STATS
 static uint64_t drc_st_alloc, drc_st_freeobj, drc_st_repark, drc_st_park_obj, drc_st_park_other, drc_st_resurrect, drc_st_freed, drc_st_reconciles;
@@ -6999,11 +6999,11 @@ void JS_FreeRuntime(JSRuntime *rt)
     drc_st_site_dump();
 #endif
 #ifdef QJS_REGVM_COUNT
-    if (getenv("QJS_REGVM_COUNTS"))
+    if (js_env("QJS_REGVM_COUNTS"))
         js_regvm_count_dump();
 #endif
 #if QJS_AOT
-    if (getenv("QJS_AOT_STATS")) {
+    if (js_env("QJS_AOT_STATS")) {
         js_aot_stats_dump(rt);
 #ifdef QJS_AOT_ACCUMSTATS
         js_accum_stats_dump();
@@ -7181,7 +7181,7 @@ void JS_FreeRuntime(JSRuntime *rt)
        freed at once rather than parked. */
     rt->drc_in_reconcile = 1;
 #endif
-    if (getenv("QJS_DEBUG_LEAK") && !list_empty(&rt->gc_obj_list)) {
+    if (js_env("QJS_DEBUG_LEAK") && !list_empty(&rt->gc_obj_list)) {
         struct list_head *el_;
         int n_ = 0;
         list_for_each(el_, &rt->gc_obj_list) {
@@ -7192,7 +7192,7 @@ void JS_FreeRuntime(JSRuntime *rt)
         }
         fprintf(stderr, "leak: %d objects left\n", n_);
     }
-    if (getenv("QJS_DEBUG_LEAK2")) {
+    if (js_env("QJS_DEBUG_LEAK2")) {
         struct list_head *a_, *b_; int heads = 0;
         list_for_each(a_, &rt->gc_obj_list) {
             JSObject *A = (JSObject *)list_entry(a_, JSGCObjectHeader, link); int held = 0, j;
@@ -14757,7 +14757,7 @@ static __attribute__((noinline, cold)) void y_unpromoted_child(void *c)
     static int strict = -1;
 
     if (strict < 0)
-        strict = getenv("QJS_Y_STRICT") != NULL;
+        strict = js_env("QJS_Y_STRICT") != NULL;
     if (strict) {
         fprintf(stderr, "QJS_Y_STRICT: a freed plain object held the unpromoted nursery cell %p (kind %x)\n", c, ((uint8_t *)c)[21]);
         abort();
@@ -15543,7 +15543,7 @@ static bool js_drc_pin(JSRuntime *rt)
     ss_failed = false;
     js_drc_pend_flush(rt);
     regvm_for_each_root_range(rt, js_drc_pin_range, NULL);
-    { static int envss_g = -1; int envss = JS_RELAXED_LOAD(envss_g); if (envss < 0) JS_RELAXED_STORE(envss_g, envss = getenv("QJS_STACKSCAN") != NULL); ss_on = ((qjs_aot_form_v & 1) || envss) ? 1 : (JS_RELAXED_LOAD(y_interp_on) && __atomic_load_n(&y_rt, __ATOMIC_ACQUIRE) == rt) ? 2 : 0; }
+    { static int envss_g = -1; int envss = JS_RELAXED_LOAD(envss_g); if (envss < 0) JS_RELAXED_STORE(envss_g, envss = js_env("QJS_STACKSCAN") != NULL); ss_on = ((qjs_aot_form_v & 1) || envss) ? 1 : (JS_RELAXED_LOAD(y_interp_on) && __atomic_load_n(&y_rt, __ATOMIC_ACQUIRE) == rt) ? 2 : 0; }
     if (ss_on && !rt->ss_final) ss_scan(rt); else if (__atomic_load_n(&y_rt, __ATOMIC_ACQUIRE) == rt) ss_n = 0;
     if (unlikely(ss_failed)) {
         js_drc_unpin(rt);
@@ -15733,7 +15733,7 @@ static void y_collect(JSRuntime *rt)
 #ifdef QJS_GC_STRESS
     if (y_check_on < 0) y_check_on = 1;
 #endif
-    if (y_check_on < 0) y_check_on = getenv("QJS_Y_CHECK") != NULL;
+    if (y_check_on < 0) y_check_on = js_env("QJS_Y_CHECK") != NULL;
     full = y_budget >= (uint64_t)y_nursery_max * (y_chunk_sz - 64);
     /* The dead old objects (parked at zero, named by no register or stack word: the reconcile frees them next) drop their counted
        holds on young cells first, so a cell only they held is no root. Each is flagged (mark) while its holds are dropped. */
@@ -15871,7 +15871,7 @@ static void y_collect(JSRuntime *rt)
         if (c->live == 0) { y_cnt[5]++; y_chunk_release(c); }
         else {
             y_cnt[6]++;
-            if (y_recfrac < 0) { const char *e = getenv("QJS_Y_RECFRAC"); y_recfrac = e ? atoi(e) : 40; }
+            if (y_recfrac < 0) { const char *e = js_env("QJS_Y_RECFRAC"); y_recfrac = e ? atoi(e) : 40; }
             if ((uint64_t)c->live * 100 <= (uint64_t)y_recfrac * ((y_chunk_sz - 64) / c->stride)) {
                 YCls *k = &qjs_ycls[c->bsi];
                 /* without room on the list its free cells stay unused until the chunk is empty */
@@ -17305,7 +17305,7 @@ static void gc_stat_report(void);
 static void gc_stat_init(void)
 {
     if (unlikely(JS_RELAXED_LOAD(gc_stat_on) < 0)) {
-        JS_RELAXED_STORE(gc_stat_on, getenv("QJS_GC_STATS") != NULL);
+        JS_RELAXED_STORE(gc_stat_on, js_env("QJS_GC_STATS") != NULL);
         if (gc_stat_on)
             atexit(gc_stat_report);
     }
@@ -17427,7 +17427,7 @@ static void js_run_gc(JSRuntime *rt, bool young)
    and not where each block is an allocation of its own. */
 static bool js_gc_sweep_ok(JSRuntime *rt)
 {
-    return !JS_ARENA_LARGE_BLOCKS_ONLY && rt->dump_flags == 0 && getenv("QJS_DEBUG_LEAK") == NULL && getenv("QJS_DEBUG_LEAK2") == NULL;
+    return !JS_ARENA_LARGE_BLOCKS_ONLY && rt->dump_flags == 0 && js_env("QJS_DEBUG_LEAK") == NULL && js_env("QJS_DEBUG_LEAK2") == NULL;
 }
 
 /* The collection proper, with the registers pinned and the parked values drained by the caller. */
@@ -17571,7 +17571,7 @@ static bool js_gc_admit(JSRuntime *rt)
     if (rt->gc_yield_ok)
         return true;
     if (off < 0)
-        off = getenv("QJS_GC_NOADMIT") != NULL;
+        off = js_env("QJS_GC_NOADMIT") != NULL;
     if (off)
         return true;
     if ((size > (rt->gc_after_last << 3) && size > GC_ADMIT_HEAP_FLOOR) ||
@@ -17607,7 +17607,7 @@ void JS_SetGCBound(JSRuntime *rt, bool bounded)
 static bool js_gc_pick_young(JSRuntime *rt)
 {
     if (js_gc_young_on < 0)
-        js_gc_young_on = getenv("QJS_NOYOUNGGC") == NULL;
+        js_gc_young_on = js_env("QJS_NOYOUNGGC") == NULL;
     return js_gc_young_on && !rt->gc_young_off && !rt->gc_need_full && rt->gc_young_streak < 7 && rt->gc_full_after != 0;
 }
 
@@ -19817,7 +19817,7 @@ static int JS_AutoInitProperty(JSContext *ctx, JSObject *p, JSAtom prop,
 #ifdef QJS_KIT_TEST_KNOBS
         settle_off = JS_RELAXED_LOAD(js_builtin_settle_off);
         if (settle_off < 0)
-            JS_RELAXED_STORE(js_builtin_settle_off, settle_off = getenv("QJS_NO_BUILTIN_SETTLE") != NULL);
+            JS_RELAXED_STORE(js_builtin_settle_off, settle_off = js_env("QJS_NO_BUILTIN_SETTLE") != NULL);
 #endif
         if (!settle_off) {
             uint32_t i, n = p->shape->prop_count;
@@ -23019,7 +23019,7 @@ static void js_aot_layout_break(JSRuntime *rt, uint32_t layout_id)
     rt->aot_layout_broken |= bit;
     js_aot_layout_facts_break(rt, layout_id);
 #ifdef QJS_KIT_TEST_KNOBS
-    if (getenv("QJS_AOT_NOEPOCHBUMP"))
+    if (js_env("QJS_AOT_NOEPOCHBUMP"))
         return;
 #endif
     rt->aot_epoch_bumps++;
@@ -23113,7 +23113,7 @@ static bool js_aot_claim_hooks_off(void)
 {
     static int off = -1;
     if (off < 0)
-        off = getenv("QJS_AOT_NOCLAIMHOOK") != NULL;
+        off = js_env("QJS_AOT_NOCLAIMHOOK") != NULL;
     return off;
 }
 #else
@@ -23123,7 +23123,7 @@ static bool js_aot_claim_hooks_off(void)
 #ifdef QJS_KIT_TEST_KNOBS
 static void js_aot_claim_trace(const char *what, uint32_t id, uint32_t slot, JSValue v, uint8_t claim)
 {
-    if (getenv("QJS_AOT_CLAIMTRACE"))
+    if (js_env("QJS_AOT_CLAIMTRACE"))
         fprintf(stderr, "claim broken by %s: layout %u slot %u claim 0x%x tag %d\n", what, id, slot, claim,
                 (int)JS_VALUE_GET_TAG(v));
 }
@@ -23356,7 +23356,7 @@ static uint32_t js_aot_facts_off_mask(void)
     static int init;
     static uint32_t m;
     if (!init) {
-        const char *s = getenv("QJS_AOT_FACTS_OFF");
+        const char *s = js_env("QJS_AOT_FACTS_OFF");
         init = 1;
         if (s != NULL) {
             if (strstr(s, "all")) m = ~0u;
@@ -37251,7 +37251,7 @@ static int fn_sample_start(JSRuntime *rt)
     struct itimerspec its;
     struct sigevent sev;
 
-    if (getenv("QJS_FNSAMPLE_OUT") == NULL || getenv("QJS_FNSAMPLE_OUT")[0] == '\0')
+    if (js_env("QJS_FNSAMPLE_OUT") == NULL || js_env("QJS_FNSAMPLE_OUT")[0] == '\0')
         return 0;
     fn_sample_rt = rt;
     gettimeofday(&fn_sample_t0, NULL);
@@ -37324,7 +37324,7 @@ static void fn_sample_stop(JSRuntime *rt)
     timer_delete(fn_sample_timer);
     setitimer(ITIMER_PROF, &it, NULL);
     {
-        const char *out = getenv("QJS_FNSAMPLE_OUT");
+        const char *out = js_env("QJS_FNSAMPLE_OUT");
         FILE *f = out != NULL ? fopen(out, "w") : NULL;
 
         if (f != NULL) {
@@ -37755,7 +37755,7 @@ static int regvm_merge_fl_records(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *an
 
     if (qjs_aot_form_v & 4)
         return regvm_merge_rat_frames(rt, bt, anc, nb, max);
-    if (rec_scan < 0) rec_scan = (qjs_aot_form_v & 2) || getenv("QJS_RECSCAN") != NULL;
+    if (rec_scan < 0) rec_scan = (qjs_aot_form_v & 2) || js_env("QJS_RECSCAN") != NULL;
     if (rec_scan) {
         uintptr_t *w;
         __builtin_unwind_init();
@@ -37916,7 +37916,7 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
     /* rec_scan is decided once (the form bits are set by the units' constructors, before any code runs): an unset QJS_RECSCAN was
        looked up again on every backtrace. */
     if (rec_scan < 0)
-        rec_scan = (qjs_aot_form_v & 2) || getenv("QJS_RECSCAN") != NULL;
+        rec_scan = (qjs_aot_form_v & 2) || js_env("QJS_RECSCAN") != NULL;
     if ((qjs_aot_form_v & 4) || rt->aot_fl_top != NULL || rec_scan > 0)
         nb = regvm_merge_fl_records(rt, bt, anc, run, nb, max);
 #endif
@@ -63340,7 +63340,7 @@ static void lift_plan_free(JSContext *ctx, LiftPlan *p)
 static bool lift_stats_on(void)
 {
     static int v = -1;
-    if (v < 0) { const char *e = getenv("QJS_LIFT_STATS"); v = e && *e && *e != '0'; }
+    if (v < 0) { const char *e = js_env("QJS_LIFT_STATS"); v = e && *e && *e != '0'; }
     return v;
 }
 
@@ -63348,7 +63348,7 @@ static bool lift_enabled(void)
 {
     static int v_g = -1;
     int v = JS_RELAXED_LOAD(v_g);
-    if (v < 0) { const char *e = getenv("QJS_LIFT"); JS_RELAXED_STORE(v_g, v = e && *e && *e != '0'); }
+    if (v < 0) { const char *e = js_env("QJS_LIFT"); JS_RELAXED_STORE(v_g, v = e && *e && *e != '0'); }
     return v;
 }
 
@@ -76874,7 +76874,7 @@ static inline bool js_tdz_elim_on(void)
 #ifdef QJS_REGVM_KNOBS
     static int js_tdz_keep_v = -1;
     if (unlikely(js_tdz_keep_v < 0)) {
-        const char *e = getenv("QJS_TDZ_KEEP_CHECKS");
+        const char *e = js_env("QJS_TDZ_KEEP_CHECKS");
         js_tdz_keep_v = (e != NULL && e[0] == '1');
     }
     return !js_tdz_keep_v;
@@ -79105,7 +79105,7 @@ static __exception int compute_stack_size(JSContext *ctx,
  * builds of the same source disagree.
  */
 #ifdef QJS_REGVM_KNOBS
-#define REGVM_KNOB(name) getenv(name)
+#define REGVM_KNOB(name) js_env(name)
 #else
 #define REGVM_KNOB(name) ((const char *)0)
 #endif
@@ -81793,7 +81793,7 @@ static bool js_aot_unit_claim(JSRuntime *rt)
 {
     JSRuntime *expected = NULL;
 #ifdef QJS_KIT_TEST_KNOBS
-    if (getenv("QJS_AOT_UNIT_SHARED") != NULL)
+    if (js_env("QJS_AOT_UNIT_SHARED") != NULL)
         return true;
 #endif
     if (__atomic_compare_exchange_n(&js_aot_unit_owner, &expected, rt, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -81834,7 +81834,7 @@ static void js_aot_bind(JSFunctionBytecode *b)
     if (!aot_unit_present())
         return;
 #if defined(QJS_AOT_ICOUNT) && QJS_AOT
-    if (js_aot_icount == NULL && getenv("QJS_AOT_STATS") != NULL) {
+    if (js_aot_icount == NULL && js_env("QJS_AOT_STATS") != NULL) {
         js_aot_icount_n = qjs_aot_count ? (uint32_t)qjs_aot_count : 1;
         js_aot_icount = calloc(2 * (size_t)js_aot_icount_n, sizeof(uint64_t));
     }
@@ -81875,7 +81875,7 @@ static void js_aot_bind(JSFunctionBytecode *b)
                 return;
             /* A second live bytecode with the same register program (two methods with identical bodies, or the same function
                evaluated twice) runs the same entry: the bound count keeps the index held until the last one goes. */
-            if (b->realm->rt->aot_bound[mid] && (getenv("QJS_AOT_NOTWINS") != NULL || b->realm->rt->aot_bound[mid] == 255))
+            if (b->realm->rt->aot_bound[mid] && (js_env("QJS_AOT_NOTWINS") != NULL || b->realm->rt->aot_bound[mid] == 255))
                 return;         /* another live bytecode holds this function */
             b->realm->rt->aot_bound[mid]++;
             b->aot_fn = (void *)qjs_aot_table[mid].fn;
@@ -97999,7 +97999,7 @@ static __exception int js_parse_function_params(JSParseState *s, JSFunctionDef *
 static bool js_skim_wanted(void)
 {
 #ifdef QJS_LATE_CHECK
-    return !getenv("QJS_NO_SKIM");
+    return !js_env("QJS_NO_SKIM");
 #else
     return true;
 #endif
@@ -114448,7 +114448,7 @@ static inline uint64_t re_st_tsc(void)
 
 static __attribute__((constructor)) void re_st_init(void)
 {
-    const char *e = getenv("QJS_RE_STATS");
+    const char *e = js_env("QJS_RE_STATS");
     if (!e || !*e || (e[0] == '0' && !e[1]))
         return;
     re_st_on = 1;

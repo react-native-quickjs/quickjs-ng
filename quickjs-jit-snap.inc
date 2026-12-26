@@ -2188,7 +2188,7 @@ __attribute__((used, noinline)) void js_jit_where(JSRuntime *rt, JSRegRun *f)
         const JSJitFn *jf = b->jit;
 
         jit_log_name(rt->jit, stderr, b);
-        fprintf(stderr, " at %d, flags %x, entry %d, table %s, light %d, state %d, invalidated %d, failed %d, no entry %d, first %d\n", (int)(f->cap_ip - b->regvm_code), (unsigned)f->flags,
+        JIT_SAY(" at %d, flags %x, entry %d, table %s, light %d, state %d, invalidated %d, failed %d, no entry %d, first %d\n", (int)(f->cap_ip - b->regvm_code), (unsigned)f->flags,
                 b->jit_opt != NULL, f->jk == (const void *)regvm_threaded ? "plain" : f->jk == (const void *)regvm_base_table ? "base" : f->jk == (const void *)regvm_opt_table ? "opt" : f->jk == (const void *)regvm_prof_table ? "watch" : "other",
                 b->regvm_light, jf ? (int)jf->state : -1, jf ? (int)jf->ninval : 0, jf ? (int)jf->nfailed : 0, jf ? (int)jf->no_entry : 0, b->jit_first);
     }
@@ -2397,7 +2397,7 @@ static void jit_failed(JSRuntime *rt, JSJitCode *co, const char *why)
     if (J->stats > 1) {
         char name[64];
 
-        fprintf(stderr, "jit: no code for %s@%u%s: %s\n", JS_AtomGetStrRT(rt, name, sizeof(name), co->b->func_name), co->pc,
+        JIT_SAY("jit: no code for %s@%u%s: %s\n", JS_AtomGetStrRT(rt, name, sizeof(name), co->b->func_name), co->pc,
                 co->framed ? " (framed)" : "", why ? why : "?");
     }
     if (co->pc == 0 && !co->framed && jf->bare)
@@ -2464,7 +2464,7 @@ static void js_jit_finish(JSRuntime *rt, JSJitJob *job)
 
         for (i = 0; i < job->in.nfns; i++)
             blind += (job->in.fns[i].flags & (JFN_AOT | JFN_SELF)) == JFN_AOT;
-        fprintf(stderr, "jit: %s@%u%s: %d bytes of bytecode, %u functions (%u of %u taken along without a profile), %u bytes of code, %.2f ms, thrown away %u + %u times\n",
+        JIT_SAY("jit: %s@%u%s: %d bytes of bytecode, %u functions (%u of %u taken along without a profile), %u bytes of code, %.2f ms, thrown away %u + %u times\n",
                 JS_AtomGetStrRT(rt, name, sizeof(name), b->func_name), co->pc, co->framed ? " (framed)" : "", b->regvm_len, co->nfns, blind, job->in.nfns, co->len,
                 (double)job->ns / 1e6, b->jit->ninval, b->jit->ncold);
     }

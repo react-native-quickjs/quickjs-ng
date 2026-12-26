@@ -354,17 +354,17 @@ uint8_t *JS_WriteJITProfile(JSRuntime *rt, size_t *psize)
 /* For tools: the files the environment names. */
 static void js_jit_speed_open(JSRuntime *rt)
 {
-    const char *name = getenv("QJS_JIT_PROFILE");
+    const char *name = js_env("QJS_JIT_PROFILE");
     uint8_t *buf;
     long size;
     FILE *f;
 
-    rt->jit->record = getenv("QJS_JIT_RECORD");
+    rt->jit->record = js_env("QJS_JIT_RECORD");
     if (name == NULL || (f = fopen(name, "rb")) == NULL)
         return;
     if (fseek(f, 0, SEEK_END) == 0 && (size = ftell(f)) > 0 && fseek(f, 0, SEEK_SET) == 0 && (buf = malloc((size_t)size)) != NULL) {
         if (fread(buf, 1, (size_t)size, f) != (size_t)size || JS_SetJITProfile(rt, buf, (size_t)size) != 0)
-            fprintf(stderr, "jit: %s is no profile\n", name);
+            JIT_SAY("jit: %s is no profile\n", name);
         free(buf);
     }
     fclose(f);
@@ -381,7 +381,7 @@ static void js_jit_speed_close(JSRuntime *rt)
     buf = JS_WriteJITProfile(rt, &size);
     if (buf != NULL && (f = fopen(rt->jit->record, "wb")) != NULL) {
         if (fwrite(buf, 1, size, f) != size)
-            fprintf(stderr, "jit: cannot write %s\n", rt->jit->record);
+            JIT_SAY("jit: cannot write %s\n", rt->jit->record);
         fclose(f);
     }
     js_free_rt(rt, buf);

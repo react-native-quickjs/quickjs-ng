@@ -16,6 +16,8 @@
  *   machine code without optimization  quickjs-jit-base.inc
  */
 #include <pthread.h>
+/* Messages for the developer: a program that ships has none. */
+#define JIT_SAY(...) do { if (QJS_ENV_VARS) fprintf(stderr, __VA_ARGS__); } while (0)
 #include "quickjs-jit-ir.h"
 #include "quickjs-jit-rx.h"
 #if QJS_JIT_AHEAD
@@ -2825,7 +2827,7 @@ static int js_jit_on_poll(JSContext *ctx)
     if (J->tick != 0)
         tick = J->tick;
     if (J->where != 0 && J->polls % J->where == 0) {
-        fprintf(stderr, "-- where\n");
+        JIT_SAY("-- where\n");
         js_jit_where(ctx->rt, ctx->rt->regvm_cur);
     }
 #endif
