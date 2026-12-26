@@ -4490,7 +4490,7 @@ static_assert(sizeof(JSBigBlock) == 16, "a large block is as aligned as one of m
 
 static inline JSBigBlock *big_at(void *b, size_t off)
 {
-    return (JSBigBlock *)((uint8_t *)b + off);
+    return (JSBigBlock *)((uintptr_t)b + off);  /* off may be a distance back, which wraps */
 }
 
 /* The class that a free block of `size` bytes is in: all in a higher one are larger. */
