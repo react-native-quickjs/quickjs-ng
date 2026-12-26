@@ -786,6 +786,8 @@ static int im_prune(JSImSave *K)
 
     if ((e = im_shape_no(K, in->array_shape)) == 0 || !im_fact(K, IF_ARRSH, e, 0, 0))
         in->array_shape = -1;
+    if (im_shape_no(K, in->object_shape) == 0)
+        in->object_shape = -1;
     if ((e = im_shape_no(K, in->regexp_shape)) == 0 || !im_fact(K, IF_RESH, e, 0, 0))
         in->regexp_shape = -1;
     if ((e = im_shape_no(K, in->result_shape)) == 0 || !im_fact(K, IF_ITSH, e, 0, 0))

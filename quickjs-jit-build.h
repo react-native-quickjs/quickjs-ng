@@ -228,6 +228,7 @@ static inline uint32_t jb_res(JB *jb, uint32_t n)
 }
 int jb_cap_scan(JGraph *g, JJFn *fn);
 static inline int is_cell(JB *jb, uint32_t n) { return (jj_at(jb->g, n)->type & JT_CELL) != 0; }
+int jb_copy_props(JB *jb, uint32_t t, uint32_t x, uint32_t ex);
 void jf_translate(JB *jb, Inst *in, const JIns *s);
 void jf_hand_over(JB *jb);
 void jf_frame_arg(JB *jb, Inst *in, const JIns *s);

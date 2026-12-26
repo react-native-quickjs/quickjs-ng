@@ -5293,6 +5293,69 @@ static void define_field(JB *jb, uint32_t o, uint32_t atom, uint32_t v)
     jb->acc = NULL;
 }
 
+/* `{...x}` in an object that is not in memory yet, of shapes that are known: its fields are read, and all of the literal is made at once. */
+int jb_copy_props(JB *jb, uint32_t t, uint32_t x, uint32_t ex)
+{
+    JGraph *g = jb->g;
+    JJFn *fn = jb->inst->fn;
+    const JVObj *tv = jb_virt(jb, t), *xv = jb_virt(jb, x), *ev = jb_virt(jb, ex);
+    uint32_t f[JJ_MAX_VFIELDS], i;
+    JJAcc *a;
+    JVObj *v;
+
+    for (i = 0; i < fn->naccs && fn->accs[i].pc != jb->pc; i++)
+        ;
+    if (i == fn->naccs || (a = &fn->accs[i])->map == NULL || jb->effect || (fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE)) || tv == NULL ||
+        (int32_t)tv->shape != a->s.w[1].shape || a->nmap > JJ_MAX_VFIELDS || !layout_free(jb, a->s.w[0].shape) || !layout_free(jb, a->s.w[0].hshape))
+        return 0;
+    if (a->s.n == 3 ? ev == NULL || (int32_t)ev->shape != a->s.w[2].shape : (jj_at(g, ex)->type & JT_OBJ) != 0)
+        return 0;
+    if (xv != NULL && (int32_t)xv->shape != a->s.w[0].shape)
+        return 0;
+    if (xv == NULL && !may_be(jb, x, JT_OBJ))
+        return 0;
+    a->used = 1;
+    for (i = 0; i < a->s.n; i++)
+        JJ_USE(&a->s.w[i], JU_ANY);
+    if (xv == NULL) {
+        x = jb_obj(jb, x);
+        if (jb->dead)
+            return 1;
+        jb_check(jb, J_CHECK_CLASS, R_NONE, 0, x, JN_NONE, g->lay->cls_object, JX_SHAPE);
+        check_shape(jb, x, a->s.w[0].shape);
+        if (jb->dead || g->failed)
+            return 1;
+    }
+    for (i = 0; i < a->nmap; i++)
+        f[i] = a->map[i] & 128 ? tv->f[a->map[i] & 127] : xv != NULL ? xv->f[a->map[i]] : load_slot(jb, x, a->map[i] * 8u);
+    if (g->failed || (v = jb_vset(jb, t)) == NULL)
+        return 1;
+    v->shape = (uint32_t)a->s.w[0].hshape;
+    v->n = a->nmap;
+    memcpy(v->f, f, a->nmap * sizeof(f[0]));
+    return 1;
+}
+
+/* Is the `{}` made here filled soon, by definitions or a spread whose shapes are known? */
+static int filled_soon(JB *jb, Inst *in, const JIns *s)
+{
+    const JJFn *fn = in->fn;
+    uint32_t i;
+
+    for (i = 0; i < fn->naccs; i++) {
+        const JJAcc *a = &fn->accs[i];
+        const JIns *n;
+
+        if (a->pc <= s->pc || a->pc > s->pc + 100 || a->s.n == 0)
+            continue;
+        n = &fn->scan->ins[fn->scan->idx[a->pc]];
+        if ((n->op == ROP_define_field && a->s.w[0].shape == jb->g->in->object_shape && n->v[0] == s->v[0]) ||
+            (n->op == ROP_copy_props && a->map != NULL && a->s.w[1].shape == jb->g->in->object_shape && n->v[0] == s->v[0]))
+            return 1;
+    }
+    return 0;
+}
+
 /* Private methods: the object has to come from the class of `func`, which its shape says once it was seen. */
 void jb_check_brand(JB *jb, uint32_t o, uint32_t func)
 {
@@ -5933,6 +5996,10 @@ static void translate(JB *jb, Inst *in, const JIns *s)
     case ROP_put_element: case ROP_put_element_xfer: put_element(jb, REG(v[0]), REG(v[1]), REG(v[2])); break;
 
     case ROP_new_object:
+        if (jb->g->in->object_shape >= 0 && filled_soon(jb, in, s) && (a = jb_vobj(jb, (uint32_t)jb->g->in->object_shape, 0)) != JN_NONE) {
+            SETR(v[0], a);
+            break;
+        }
         /* the argument tells the places apart that make one */
         args[0] = jb_num(jb, ((uint64_t)s->pc * 0x9e3779b1u ^ (uint32_t)in->fn->len * 0x85ebca6bu) >> 16 & 511);
         SETR(v[0], jb_call(jb, J_CALL_A, JH_NEW_OBJECT, R_OBJ, JT_OBJ, 1, args));

@@ -175,6 +175,9 @@ typedef struct JJAcc {
                                        address of its value */
     JJSite s;
     uint8_t used;
+    uint8_t nmap;                   /* of `{...x}`: the fields of the object after it, and where each comes from: the field of that number of x, */
+    const uint8_t *map;             /* with 128 added of the object itself. s.w[0]: x's shape and the one after it; [1]: the one before; [2]: that
+                                       of the object whose names are left out */
 } JJAcc;
 
 /* The constant fields a class's field initializer defines: from[k] is the shape before, to[k] the one after. */
@@ -419,6 +422,7 @@ typedef struct JJInput {
     uint32_t nfobjs;
     int32_t array_shape;            /* a new array's; -1: unknown */
     int32_t regexp_shape;           /* a new regexp's; -1: unknown */
+    int32_t object_shape;           /* that of `{}`; -1: unknown */
     int32_t result_shape;           /* that of the { value, done } the engine makes; -1: unknown */
     struct JBWidenTab *widen;       /* loop variables that needed a wider form in an earlier try */
     int inline_total;               /* budget; cut when a first compile was too large */

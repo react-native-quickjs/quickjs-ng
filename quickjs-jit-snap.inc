@@ -1340,9 +1340,35 @@ static int jit_global_const(JSContext *ctx, JSJitJob *job, JSAtom atom, const JS
 }
 
 /* What the profiler kept about accesses without an inline cache. */
+/* Which field of which object each field of the result of `{...x}` is. */
+static int take_copy(JSJitJob *job, const JSJitAcc *a, JJAcc *o)
+{
+    const JSShape *x = a->w[0].sh, *to = a->w[0].to, *t = a->w[1].sh, *ex = a->n == 3 ? a->w[2].sh : NULL;
+    uint8_t *m;
+    int i, k;
+
+    if (to->prop_count > 100 || x->prop_count > 127 || t->prop_count > to->prop_count || (m = jj_alloc_raw(&job->in.arena, (size_t)to->prop_count + 1)) == NULL)
+        return 0;
+    for (i = 0; i < to->prop_count; i++) {
+        JSAtom atom = get_shape_prop(to)[i].atom;
+
+        if (i < t->prop_count && get_shape_prop(t)[i].atom != atom)
+            return 0;
+        k = ex != NULL && shape_index(ex, atom) >= 0 ? -1 : shape_index(x, atom);
+        if (k >= 0 && !(get_shape_prop(x)[k].flags & JS_PROP_ENUMERABLE))
+            k = -1;
+        if (k < 0 && i >= t->prop_count)
+            return 0;
+        m[i] = (uint8_t)(k >= 0 ? k : 128 | i);
+    }
+    o->map = m;
+    o->nmap = (uint8_t)to->prop_count;
+    return 1;
+}
+
 static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf)
 {
-    static const uint8_t way[7] = { [ACC_INSTOF] = JP_OWN, [ACC_GET] = JP_OWN, [ACC_PUT] = JP_OWN_W, [ACC_DEFINE] = JP_ADD_W, [ACC_BRAND] = JP_OWN, [ACC_MARK] = JP_ADD_W };
+    static const uint8_t way[8] = { [ACC_COPY] = JP_OWN, [ACC_INSTOF] = JP_OWN, [ACC_GET] = JP_OWN, [ACC_PUT] = JP_OWN_W, [ACC_DEFINE] = JP_ADD_W, [ACC_BRAND] = JP_OWN, [ACC_MARK] = JP_ADD_W };
     uint32_t i;
     int k;
 
@@ -1393,8 +1419,8 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
             if (a->kind == ACC_INSTOF)          /* the function, then what it inherits from */
                 w->holder = k == 0 ? (const void *)JS_VALUE_GET_OBJ(a->key) : (const void *)a->w[k - 1].sh->proto;
 
-            w->kind = way[a->kind];
-            w->watched = a->kind == ACC_DEFINE || a->kind == ACC_MARK;
+            w->kind = a->kind == ACC_DEFINE && a->w[k].to == NULL ? JP_OWN_W : way[a->kind];
+            w->watched = w->kind == JP_ADD_W;
             w->off = a->w[k].off * (uint32_t)sizeof(JSProperty);
             w->mshape = w->hshape = -1;
             w->shape = take_shape(ctx, job, a->w[k].sh);
@@ -1403,7 +1429,7 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
             if (w->shape >= 0 && (a->w[k].to == NULL || w->hshape >= 0))
                 o->s.n++;
         }
-        if (o->s.n == a->n)
+        if (o->s.n == a->n && (a->kind != ACC_COPY || take_copy(job, a, o)))
             fn->naccs++;
         else
             memset(o, 0, sizeof(*o));
@@ -1948,6 +1974,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     in->osr_pc = framed ? pc : JJ_NO_OSR;
     in->global_obj = JS_VALUE_GET_OBJ(ctx->global_obj);
     in->array_shape = take_shape(ctx, job, ctx->array_shape);
+    in->object_shape = take_shape(ctx, job, ctx->object_shape);
     in->regexp_shape = take_shape(ctx, job, ctx->regexp_shape);
     in->result_shape = -1;
     in->inline_total = J->inl != 0 ? J->inl : JJ_INL_TOTAL;
