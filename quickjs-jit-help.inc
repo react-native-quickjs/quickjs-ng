@@ -3422,7 +3422,7 @@ static JSValue jh_park(JSContext *ctx, uint64_t pc, uint64_t live)
         return JS_UNDEFINED;
     n = (uint32_t)regvm_frame_regs(f->b) + REGVM_HS;
     a->val = *(JSValue *)((uint8_t *)fr + regvm_ld_u16(ip + 1));
-    if (__builtin_popcountll(live) <= (int)countof(t)) {
+    if (n > 24 && __builtin_popcountll(live) <= (int)countof(t)) {
         for (k = 0, m = live; m != 0; m &= m - 1)
             t[k++] = js_dup(fr[ctz64(m)]);
         for (i = 0; i < n; i++)
@@ -3430,11 +3430,14 @@ static JSValue jh_park(JSContext *ctx, uint64_t pc, uint64_t live)
         for (k = 0, m = live; m != 0; m &= m - 1)
             fr[ctz64(m)] = t[k++];
     } else {
-        for (i = 0; i < n; i++)
-            if (i < 64 && live >> i & 1)
-                js_dup(fr[i]);
-            else
+        /* what is between two that live, and behind the last */
+        for (i = 0, m = live; m != 0; m &= m - 1, i++) {
+            for (k = (uint32_t)ctz64(m); i < k; i++)
                 fr[i] = JS_UNDEFINED;
+            js_dup(fr[k]);
+        }
+        for (; i < n; i++)
+            fr[i] = JS_UNDEFINED;
     }
     a->gen = 2;
     f->sf->rv_owns_regs = 1;
