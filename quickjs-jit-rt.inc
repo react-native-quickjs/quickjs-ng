@@ -884,6 +884,7 @@ static JSValue jit_make_closure(JSContext *ctx, JSValue maker, JSFunctionBytecod
     memset(&sf, 0, sizeof(sf));
     sf.cur_func = maker;
     sf.var_refs = refs;
+    sf.arg_buf = sf.var_buf = (JSValue *)cells;     /* never read: every variable has its cell */
     for (pass = 0; pass < 2; pass++)
         for (i = 0; i < c->closure_var_count; i++) {
             const JSClosureVar *v = &c->closure_var[i];

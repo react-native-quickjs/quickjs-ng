@@ -198,7 +198,8 @@ static inline __attribute__((always_inline)) JSValue jit_apply_list(JSContext *c
     JSValue r;
     JIT_ENTER_W(ctx, buf, n, 3, f, this_obj, JIT_OBJVAL(p));
 
-    memcpy(buf, JS_ARR_VALS_RD(p), n * sizeof(buf[0]));
+    if (n != 0)
+        memcpy(buf, JS_ARR_VALS_RD(p), n * sizeof(buf[0]));
     r = make ? js_dup(jh_construct(ctx, f, this_obj, buf, n)) : jit_call(ctx, f, this_obj, buf, (int)n);
     JIT_LEAVE(ctx);
     return r;
@@ -919,7 +920,9 @@ static JSValue jh_slice(JSContext *ctx, JSValue callee, JSValue this_obj, JSValu
     e = n = p->u.array.count;
     if ((argc > 0 && !JS_IsUndefined(w[0]) && !jit_rel_index(w[0], n, &a)) || (argc > 1 && !JS_IsUndefined(w[1]) && !jit_rel_index(w[1], n, &e)))
         return jh_call_native(ctx, callee, this_obj, w, argc);
-    return jit_out(ctx, regvm_array_from_regs(ctx, JS_ARR_VALS_RD(p) + a, e > a ? (int)(e - a) : 0));
+    if (e <= a)
+        return jit_out(ctx, regvm_array_from_regs(ctx, NULL, 0));
+    return jit_out(ctx, regvm_array_from_regs(ctx, JS_ARR_VALS_RD(p) + a, (int)(e - a)));
 }
 
 /* indexOf(x) and includes(x) of an array: nearly all strings of another length or another first character are not looked at further. */
@@ -1148,9 +1151,11 @@ static JSValue jh_splice(JSContext *ctx, JSValue callee, JSValue this_obj, JSVal
     d = JS_VALUE_GET_INT(w[1]) < 0 ? 0 : (uint32_t)JS_VALUE_GET_INT(w[1]);
     if (d > n - a)
         d = n - a;
+    if (d == 0)
+        return jit_out(ctx, regvm_array_from_regs(ctx, NULL, 0));
     v = JS_ARR_VALS(p);
     r = regvm_array_from_regs(ctx, v + a, (int)d);
-    if (JS_IsException(r) || d == 0)
+    if (JS_IsException(r))
         return jit_out(ctx, r);
     for (k = a; k < a + d; k++)
         JS_FreeValue(ctx, v[k]);
