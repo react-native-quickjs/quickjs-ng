@@ -51,6 +51,12 @@ static void cclosure_opaque_finalize(void *opaque)
         closure_finalized = true;
 }
 
+#ifdef QJS_EMBED // as V8 writes it, with the error in front
+#define NATIVE_STACK(name) "TypeError: from " name "\n    at " name " (<anonymous>)\n    at <input>:1:1"
+#else
+#define NATIVE_STACK(name) "    at " name " (native)\n    at <eval> (<input>:1:1)\n"
+#endif
+
 static void cfunctions(void)
 {
     uint32_t length;
@@ -123,7 +129,7 @@ static void cfunctions(void)
     s = JS_ToCString(ctx, stack);
     JS_FreeValue(ctx, stack);
     assert(s);
-    assert(!strcmp(s, "    at cfunc (native)\n    at <eval> (<input>:1:1)\n"));
+    assert(!strcmp(s, NATIVE_STACK("cfunc")));
     JS_FreeCString(ctx, s);
     s = JS_ToCString(ctx, ret);
     JS_FreeValue(ctx, ret);
@@ -140,7 +146,7 @@ static void cfunctions(void)
     s = JS_ToCString(ctx, stack);
     JS_FreeValue(ctx, stack);
     assert(s);
-    assert(!strcmp(s, "    at cfuncdata (native)\n    at <eval> (<input>:1:1)\n"));
+    assert(!strcmp(s, NATIVE_STACK("cfuncdata")));
     JS_FreeCString(ctx, s);
     s = JS_ToCString(ctx, ret);
     JS_FreeValue(ctx, ret);
@@ -157,7 +163,7 @@ static void cfunctions(void)
     s = JS_ToCString(ctx, stack);
     JS_FreeValue(ctx, stack);
     assert(s);
-    assert(!strcmp(s, "    at cclosure (native)\n    at <eval> (<input>:1:1)\n"));
+    assert(!strcmp(s, NATIVE_STACK("cclosure")));
     JS_FreeCString(ctx, s);
     s = JS_ToCString(ctx, ret);
     JS_FreeValue(ctx, ret);

@@ -15,15 +15,15 @@ run() { # WHAT COMMAND...: one test; the end of its output is shown when it fail
     local what=$1 t=$SECONDS; shift
     if "$@" > "$b/test.log" 2>&1; then echo "  ok    $what ($((SECONDS - t)) s)"; else fail "$what"; tail -40 "$b/test.log"; fi
 }
-basic() {
-    run "engine tests" "$b/run-test262$exe" -c tests.conf
+basic() { # with arguments for the engine tests: for a build whose error texts are others
+    run "engine tests" "$b/run-test262$exe" -c tests.conf "$@"
     run "API" "$b/api-test$exe"
     # the runtimes of all threads get few chunks for their nurseries, and from their first object on
     run "API, no room for nurseries" env QJS_Y_RANGE=6 QJS_Y_AFTER=0 "$b/api-test$exe"
     # every runtime's table of roots has cells of its own only, and none is missing
     run "API, roots of the nurseries" env QJS_Y_CHECK=1 QJS_Y_AFTER=0 "$b/api-test$exe"
     run "regular expressions" "$b/lre-test$exe"
-    run "console" env TMPDIR="$b" sh tests/console.sh "$b/qjs$exe"
+    [ $# != 0 ] || run "console" env TMPDIR="$b" sh tests/console.sh "$b/qjs$exe"
 }
 saved() { TMPDIR=$b JOBS=$jobs bash tests/jit/saved.sh "$b/qjs" > "$b/saved.log" 2>&1; cat "$b/saved.log"; grep -q "^saved code" "$b/saved.log" && ! grep -q "^FAIL" "$b/saved.log"; }
 linked() {
@@ -49,6 +49,9 @@ build() { # CONFIGURATION
         # assertions, the verifier, forced exits and all of WebAssembly
         jit-checks) set -- -DCMAKE_C_FLAGS_RELEASE=-O2 -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON -DQJS_WASM_GC=ON;;
         jit-minimal) set -- -DQJS_JIT=ON -DQJS_JIT_BASELINE=OFF -DQJS_WASM=ON -DQJS_WASM_SIMD=OFF -DQJS_WASM_GUARD=OFF;;
+        # with the interface for hosts such as a browser or a server (quickjs-embed.h)
+        embed) set -- -DQJS_EMBED=ON -DQJS_JIT=ON -DQJS_WASM=ON;;
+        embed-asan) flags="$regvm -O1 -g1"; set -- $asan -DQJS_EMBED=ON;;
         # only code compiled beforehand, as an app has it where the system allows no other
         ahead) set -- -DQJS_JIT=ON -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON;;
         android) target=qjs; set -- "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DQJS_JIT=ON -DQJS_WASM=ON;;
@@ -64,7 +67,7 @@ if [ "$1" = --build ]; then
 fi
 if [ $# = 0 ]; then
     case $sys-$(uname -m) in
-        Linux-x86_64) set -- stack stack-asan register-asan jit jit-asan jit-checks ahead android;;
+        Linux-x86_64) set -- stack stack-asan register-asan jit jit-asan jit-checks ahead embed embed-asan android;;
         Linux-*) set -- stack-options register register-plain jit jit-checks jit-minimal;;
         Darwin-*) set -- stack register jit jit-checks ios;;
         *) set -- stack register;;
@@ -86,6 +89,9 @@ for name in "$@"; do
             run "saved code" saved
             run "WebAssembly" env TMPDIR="$b" sh tests/wasm/run.sh "$b/qjs"
             [ "$sys" != Linux ] || run "code linked into a program" linked;;
+        embed*)
+            basic -x tests/embed-excluded.txt
+            run "interface for hosts" "$b/embed-host-test$exe";;
         *) basic;;
     esac
     if [ "$name" = jit ] && [ -d test262/test ]; then run "test262" "$b/run-test262" -m -c test262.conf -a -t "$jobs"; fi
