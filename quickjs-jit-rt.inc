@@ -263,7 +263,7 @@ typedef struct JSJit {
     JSStackFrame none_sf;
     uint32_t polls, rnd;
     JSJitForm forms[1024];          /* of the functions polls saw */
-    uint8_t selfs_tried;
+    uint8_t selfs_tried, selfs_made;
     /* the profiler's last conditional branch: which way it goes is seen at the next instruction */
     JSRegRun *br_f;
     JSJitFn *br_fn;

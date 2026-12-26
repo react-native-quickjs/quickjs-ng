@@ -423,6 +423,17 @@ enum { SELF_FOREACH, SELF_SOME, SELF_EVERY, SELF_FIND, SELF_FINDINDEX, SELF_REDU
 
 _Static_assert(SELF_COUNT == countof(((JSJit *)0)->selfs), "JSJit.selfs has a place for each");
 
+/* A function that was not called yet, or was called a few times only, gets its instructions now. 0: it cannot. */
+static int jit_whole_fn(JSContext *ctx, JSFunctionBytecode *b)
+{
+    if (b->is_late && js_has_baseline(b) && ((JSBaselineBlock *)b->late_block)->active != 0)
+        return 0;                       /* a call of it runs the program that would be replaced */
+    if (b->is_lazy &&
+        (b->is_late ? js_lower_late_function(ctx, b, js_has_baseline(b) ? JS_LATE_REPLACE : JS_LATE_OPTIMIZE) : js_materialize_function_body(ctx, b)))
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    return !b->is_lazy;
+}
+
 static void js_jit_selfs_init(JSJit *J, JSContext *ctx)
 {
     JSValue arr;
@@ -433,6 +444,7 @@ static void js_jit_selfs_init(JSJit *J, JSContext *ctx)
     if (J->ctx == ctx || J->selfs_tried >= JIT_MAX_SELFS || ctx->rt->current_exception != JS_UNINITIALIZED)
         return;
     J->selfs_tried++;
+    J->selfs_made = 0;
     J->ctx = NULL;
     for (k = 0; k < SELF_COUNT; k++) {
         JS_FreeValueRT(ctx->rt, J->selfs[k]);
@@ -453,13 +465,12 @@ static void js_jit_selfs_init(JSJit *J, JSContext *ctx)
         JSFunctionBytecode *b = jit_bc_of(v);
         JSJitFn *jf;
 
-        if (b != NULL && b->is_lazy && !regvm_materialize_callee(b))
-            JS_FreeValue(ctx, JS_GetException(ctx));
-        if (b != NULL && b->regvm_light && !b->is_lazy && b->regvm_code != NULL && (jf = jit_fn(ctx->rt, b)) != NULL) {
+        if (b != NULL && jit_whole_fn(ctx, b) && b->regvm_light && b->regvm_code != NULL && (jf = jit_fn(ctx->rt, b)) != NULL) {
             /* never compiled by itself; `sup` 4 tells a backtrace that there is no line to show */
             jf->state = JIT_REFUSED;
             jf->sup = 4;
             J->selfs[k] = jit_keep(ctx->rt, v);
+            J->selfs_made++;
         }
         JS_FreeValue(ctx, v);
     }
