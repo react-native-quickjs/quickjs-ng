@@ -1184,7 +1184,11 @@ static JSValue jh_new_array(JSContext *ctx, JSValue callee, JSValue v)
 
     if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_INT && JS_VALUE_GET_INT(v) >= 0)) {
 #if !QJS_PACKED_ARRAYS
-        r = js_new_array_room(ctx, (uint32_t)JS_VALUE_GET_INT(v));
+        uint32_t n = (uint32_t)JS_VALUE_GET_INT(v), room = n + (n == 0);
+        JSObject *p = room <= JS_YARR_MAX && JS_RELAXED_LOAD(y_interp_on) && !y_formless && y_mine(ctx) ?
+                      js_young_array_cell(ctx, 4 + room, &js_young_arr_bsi[room], ctx->array_shape, 1, (int)room, 0) : NULL;
+
+        r = p != NULL ? js_young_result(JIT_OBJVAL(p)) : js_new_array_room(ctx, n);
         if (likely(!JS_IsException(r)))
             JS_VALUE_GET_OBJ(r)->prop[0].u.value = v;       /* its length is its first property */
 #else
