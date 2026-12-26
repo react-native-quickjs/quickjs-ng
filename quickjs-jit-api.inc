@@ -448,6 +448,48 @@ void JS_SetJITMode(JSRuntime *rt, int mode)
     J->mode = mode;
 }
 
+#if QJS_JIT_DEBUG
+/* For tests that say when a function is compiled: 1 watches it from now on, 2 compiles it with what was seen, however little that is.
+   Returns the state it is in: 0 not compiled, 1 watched, 2 with optimized code, 3 refused, -1 not a function of the program. */
+int JS_JITTestFunction(JSContext *ctx, JSValueConst func, int what)
+{
+    JSRuntime *rt = ctx->rt;
+    JSJit *J = rt->jit;
+    JSFunctionBytecode *b;
+    JSJitFn *jf;
+
+    if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT || !js_class_has_bytecode(JS_VALUE_GET_OBJ(func)->class_id))
+        return -1;
+    b = JS_VALUE_GET_OBJ(func)->u.func.function_bytecode;
+    if (J == NULL || J->mode == JS_JIT_OFF || J->image != NULL)
+        return 0;
+    if (what != 0) {
+        if (b->is_lazy) {
+            if (!js_is_late(b) && js_materialize_function_body(ctx, b))
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            if (b->is_lazy)
+                js_late_expect_calls(b);
+            if (b->is_lazy && js_has_baseline(b))
+                js_late_expect_calls(b);
+        }
+        if (b->is_lazy || (jf = jit_fn(rt, b)) == NULL)
+            return 0;
+        if (jf->state == JIT_COLD) {
+            jf->ticks = jf->wait + 1;               /* as hot as it takes */
+            jit_heat(ctx, b, NULL);
+        }
+        if (what == 2 && JIT_IS_PROF(jf->state)) {
+            jf->state = JIT_READY;
+            js_jit_set_tab(rt, b);
+        }
+        if (what == 2 && jf->state == JIT_READY && !jf->no_entry)
+            js_jit_request(ctx, b, 0, !jit_unframed(b), NULL);
+    }
+    jf = b->jit;
+    return jf == NULL || jf->state == JIT_COLD ? 0 : jf->state == JIT_REFUSED ? 3 : b->jit_opt != NULL ? 2 : 1;
+}
+#endif
+
 /* What is over the limit is not freed at once: optimized code goes when nothing runs in it, baseline code with its function. */
 void JS_SetJITMemoryLimit(JSRuntime *rt, size_t bytes)
 {

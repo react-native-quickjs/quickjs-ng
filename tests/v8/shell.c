@@ -1,0 +1,389 @@
+/* A shell that runs test programs written for V8's d8 (tests/v8/run.py). The programs come from elsewhere, so they get no way to write a file,
+   start a process or open a connection.
+       shell ROOT D8.JS FILE...
+   FILEs are run in order in one realm; a path in a program that is not there as it is written is looked for in ROOT, too. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "quickjs.h"
+
+#ifndef countof
+#define countof(x) (sizeof(x) / sizeof((x)[0]))
+#endif
+#define MAX_REALMS 256
+
+static const char *root, *prelude;
+static JSContext *realms[MAX_REALMS];
+static int nrealms;
+static JSValue rejected[256];
+static int nrejected, failed;
+
+static char *load(const char *name, size_t *plen)
+{
+    char path[4096];
+    FILE *f = fopen(name, "rb");
+    char *buf;
+    size_t n = 0, cap = 65536, k;
+
+    if (f == NULL) {
+        snprintf(path, sizeof(path), "%s/%s", root, name);
+        f = fopen(path, "rb");
+    }
+    if (f == NULL)
+        return NULL;
+    buf = malloc(cap + 1);
+    while ((k = fread(buf + n, 1, cap - n, f)) > 0) {
+        n += k;
+        if (n == cap)
+            buf = realloc(buf, (cap *= 2) + 1);
+    }
+    fclose(f);
+    buf[n] = 0;
+    *plen = n;
+    return buf;
+}
+
+static int word(int c)
+{
+    return c == '_' || c == '$' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+/* %Name( calls a function of V8's runtime: it becomes $Name(, which is as long, so that lines and columns stay. */
+static void natives(char *s, size_t n)
+{
+    size_t i, j;
+
+    for (i = 0; i + 1 < n; i++) {
+        if (s[i] != '%' || !((s[i + 1] >= 'A' && s[i + 1] <= 'Z') || (s[i + 1] == '_' && s[i + 2] >= 'A' && s[i + 2] <= 'Z')) || (i > 0 && (word(s[i - 1]) || s[i - 1] == ')' || s[i - 1] == ']')))
+            continue;
+        for (j = i + 1; j < n && word(s[j]); j++)
+            ;
+        if (s[j] == '(')
+            s[i] = '$';
+    }
+}
+
+static void report(JSContext *ctx, JSValue e)
+{
+    const char *s = JS_ToCString(ctx, e), *t;
+
+    failed = 1;
+    printf("Uncaught %s\n", s ? s : "(no text)");
+    if (s == NULL)
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeCString(ctx, s);
+    if (JS_IsError(e)) {
+        JSValue v = JS_GetPropertyStr(ctx, e, "stack");
+
+        if (JS_IsString(v) && (t = JS_ToCString(ctx, v)) != NULL) {
+            printf("%s\n", t);
+            JS_FreeCString(ctx, t);
+        }
+        JS_FreeValue(ctx, v);
+    }
+    JS_FreeValue(ctx, e);
+}
+
+static JSValue run_file(JSContext *ctx, const char *name)
+{
+    size_t n;
+    char *s = load(name, &n);
+    JSValue v;
+    int module;
+
+    if (s == NULL)
+        return JS_ThrowReferenceError(ctx, "no file %s", name);
+    natives(s, n);
+    module = strstr(name, ".mjs") != NULL || strncmp(s, "// MODULE", 9) == 0 || strstr(s, "\n// MODULE") != NULL;
+    v = JS_Eval(ctx, s, n, name, module ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL);
+    free(s);
+    return v;
+}
+
+static JSValue sh_print(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    int i;
+
+    for (i = 0; i < argc; i++) {
+        const char *s = JS_ToCString(ctx, argv[i]);
+
+        if (s == NULL)
+            return JS_EXCEPTION;
+        printf("%s%s", i ? " " : "", s);
+        JS_FreeCString(ctx, s);
+    }
+    printf("\n");
+    return JS_UNDEFINED;
+}
+
+static JSValue sh_gc(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JS_RunGC(JS_GetRuntime(ctx));
+    return JS_UNDEFINED;
+}
+
+static JSValue sh_quit(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    int rc = 0;
+
+    if (argc > 0)
+        JS_ToInt32(ctx, &rc, argv[0]);
+    fflush(stdout);
+    _Exit(rc);
+}
+
+static JSValue sh_hot(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    int what = 0;
+
+    JS_ToInt32(ctx, &what, argv[1]);
+    return JS_NewInt32(ctx, JS_JITTestFunction(ctx, argv[0], what));
+}
+
+static JSValue sh_detach(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JS_DetachArrayBuffer(ctx, argv[0]);
+    return JS_UNDEFINED;
+}
+
+static JSValue sh_jobs(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSContext *c;
+    int r;
+
+    while ((r = JS_ExecutePendingJob(JS_GetRuntime(ctx), &c)) != 0)
+        if (r < 0)
+            report(c, JS_GetException(c));
+    return JS_UNDEFINED;
+}
+
+/* read(name, 1): the bytes, and not the text */
+static JSValue sh_read(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    const char *name = JS_ToCString(ctx, argv[0]);
+    size_t n;
+    char *s;
+    JSValue v;
+
+    if (name == NULL)
+        return JS_EXCEPTION;
+    s = load(name, &n);
+    if (s == NULL)
+        v = JS_ThrowReferenceError(ctx, "no file %s", name);
+    else if (argc > 1 && JS_ToBool(ctx, argv[1]))
+        v = JS_NewArrayBufferCopy(ctx, (uint8_t *)s, n), free(s);
+    else
+        v = JS_NewStringLen(ctx, s, n), free(s);
+    JS_FreeCString(ctx, name);
+    return v;
+}
+
+static JSValue sh_run(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    const char *name = JS_ToCString(ctx, argv[0]);
+    JSValue v;
+
+    if (name == NULL)
+        return JS_EXCEPTION;
+    v = run_file(ctx, name);
+    JS_FreeCString(ctx, name);
+    return v;
+}
+
+static JSContext *new_realm(JSRuntime *rt);
+
+static JSValue sh_realm_new(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (nrealms == MAX_REALMS || new_realm(JS_GetRuntime(ctx)) == NULL)
+        return JS_ThrowRangeError(ctx, "too many realms");
+    return JS_NewInt32(ctx, nrealms - 1);
+}
+
+static JSContext *realm_of(JSContext *ctx, JSValueConst v)
+{
+    int i = -1;
+
+    if (JS_ToInt32(ctx, &i, v) == 0 && i >= 0 && i < nrealms)
+        return realms[i];
+    JS_ThrowTypeError(ctx, "Invalid realm index");
+    return NULL;
+}
+
+static JSValue sh_realm_eval(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSContext *c = realm_of(ctx, argv[0]);
+    size_t n;
+    const char *s = c ? JS_ToCStringLen(ctx, &n, argv[1]) : NULL;
+    JSValue v;
+    char *t;
+
+    if (s == NULL)
+        return JS_EXCEPTION;
+    t = malloc(n + 1);
+    memcpy(t, s, n + 1);
+    JS_FreeCString(ctx, s);
+    natives(t, n);
+    v = JS_Eval(c, t, n, "(d8)", JS_EVAL_TYPE_GLOBAL);
+    free(t);
+    return v;
+}
+
+static JSValue sh_realm_global(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSContext *c = realm_of(ctx, argv[0]);
+
+    return c ? JS_GetGlobalObject(c) : JS_EXCEPTION;
+}
+
+static JSValue sh_realm_current(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    int i;
+
+    for (i = 0; i < nrealms && realms[i] != ctx; i++)
+        ;
+    return JS_NewInt32(ctx, i);
+}
+
+static const JSCFunctionListEntry funcs[] = {
+    JS_CFUNC_DEF("print", 1, sh_print),
+    JS_CFUNC_DEF("gc", 0, sh_gc),
+    JS_CFUNC_DEF("quit", 1, sh_quit),
+    JS_CFUNC_DEF("hot", 2, sh_hot),
+    JS_CFUNC_DEF("detach", 1, sh_detach),
+    JS_CFUNC_DEF("jobs", 0, sh_jobs),
+    JS_CFUNC_DEF("read", 2, sh_read),
+    JS_CFUNC_DEF("run", 1, sh_run),
+    JS_CFUNC_DEF("realmNew", 0, sh_realm_new),
+    JS_CFUNC_DEF("realmEval", 2, sh_realm_eval),
+    JS_CFUNC_DEF("realmGlobal", 1, sh_realm_global),
+    JS_CFUNC_DEF("realmCurrent", 0, sh_realm_current),
+};
+
+static JSContext *new_realm(JSRuntime *rt)
+{
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue g, o, v;
+
+    if (ctx == NULL)
+        return NULL;
+    realms[nrealms++] = ctx;
+    g = JS_GetGlobalObject(ctx);
+    o = JS_NewObject(ctx);
+    JS_SetPropertyFunctionList(ctx, o, funcs, countof(funcs));
+    JS_SetPropertyStr(ctx, g, "$sh", o);
+    JS_FreeValue(ctx, g);
+    v = run_file(ctx, prelude);
+    if (JS_IsException(v))
+        report(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, v);
+    return ctx;
+}
+
+static JSModuleDef *load_module(JSContext *ctx, const char *name, void *opaque, JSValueConst attributes)
+{
+    size_t n, k = strlen(name);
+    char *s = load(name, &n);
+    JSModuleDef *m;
+    JSValue v;
+
+    if (s == NULL) {
+        JS_ThrowReferenceError(ctx, "could not load module '%s'", name);
+        return NULL;
+    }
+    if (k > 5 && !strcmp(name + k - 5, ".json")) {
+        free(s);
+        JS_ThrowTypeError(ctx, "no JSON modules here");
+        return NULL;
+    }
+    natives(s, n);
+    v = JS_Eval(ctx, s, n, name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    free(s);
+    if (JS_IsException(v))
+        return NULL;
+    m = JS_VALUE_GET_PTR(v);
+    JS_FreeValue(ctx, v);
+    return m;
+}
+
+static void on_reject(JSContext *ctx, JSValueConst promise, JSValueConst reason, bool handled, void *opaque)
+{
+    int i;
+
+    if (!handled && nrejected < (int)countof(rejected)) {
+        rejected[nrejected++] = JS_DupValue(ctx, promise);
+        return;
+    }
+    for (i = 0; i < nrejected; i++) {
+        if (JS_VALUE_GET_PTR(rejected[i]) == JS_VALUE_GET_PTR(promise)) {
+            JS_FreeValue(ctx, rejected[i]);
+            rejected[i] = rejected[--nrejected];
+            return;
+        }
+    }
+}
+
+static void turn(JSContext *ctx)
+{
+    JS_FreeValue(ctx, sh_jobs(ctx, JS_UNDEFINED, 0, NULL));
+    while (nrejected > 0) {
+        JSValue p = rejected[--nrejected];
+
+        report(ctx, JS_PromiseResult(ctx, p));
+        JS_FreeValue(ctx, p);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx;
+    JSValue g, sh, v;
+    int i;
+
+    if (argc < 4)
+        return 2;
+    root = argv[1];
+    prelude = argv[2];
+    setvbuf(stdout, NULL, _IOLBF, 1 << 16);
+    JS_SetMemoryLimit(rt, (size_t)1200 << 20);
+    JS_SetMaxStackSize(rt, 6 << 20);
+    JS_SetCanBlock(rt, true);
+    JS_SetModuleLoaderFunc2(rt, NULL, load_module, NULL, NULL);
+    JS_SetHostPromiseRejectionTracker(rt, on_reject, NULL);
+    ctx = new_realm(rt);
+    for (i = 3; i < argc && !failed; i++) {
+        v = run_file(ctx, argv[i]);
+        if (JS_IsException(v))
+            report(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, v);
+        turn(ctx);
+    }
+    /* timers: one at a time, in the order of their times, without waiting */
+    g = JS_GetGlobalObject(ctx);
+    sh = JS_GetPropertyStr(ctx, g, "$sh");
+    for (;;) {
+        JSValue f = JS_GetPropertyStr(ctx, sh, "timer");
+        int more;
+
+        v = JS_Call(ctx, f, JS_UNDEFINED, 0, NULL);
+        JS_FreeValue(ctx, f);
+        more = JS_IsException(v) ? !failed++ : JS_ToBool(ctx, v); /* a second error ends it */
+        if (JS_IsException(v))
+            report(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, v);
+        turn(ctx);
+        if (!more)
+            break;
+    }
+    JS_FreeValue(ctx, sh);
+    JS_FreeValue(ctx, g);
+    JS_RunGC(rt);
+    fflush(stdout);
+    if (getenv("SHELL_LEAKS") == NULL)
+        _Exit(failed);
+    for (i = 0; i < nrealms; i++)
+        JS_FreeContext(realms[i]);
+    JS_FreeRuntime(rt);
+    return failed;
+}
