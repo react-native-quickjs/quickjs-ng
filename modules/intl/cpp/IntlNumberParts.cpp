@@ -54,7 +54,7 @@
 
 #include "IntlPlatform.h"
 
-namespace rnqjs::intl {
+namespace qjs::intl {
 
 namespace {
 
@@ -249,4 +249,4 @@ void numberFormatToParts(
   flushLiteral(text.size());
 }
 
-}  // namespace rnqjs::intl
+}  // namespace qjs::intl

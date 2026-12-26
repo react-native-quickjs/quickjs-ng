@@ -403,7 +403,7 @@
    *     `toString` must not read an Object.prototype member back as a hit.
    *     Unlike that memo the strings here are *unvalidated user input*, so
    *     these are not merely theoretical.
-   *   - It rides `memoEnabled`, so `Intl.__rnqjsPerf.setEnabled(false)` builds
+   *   - It rides `memoEnabled`, so `Intl.__qjsPerf.setEnabled(false)` builds
    *     a control binary with this and the formatter memo both off, and the
    *     same one-token flip reconstructs a "before" build.
    *
@@ -1230,7 +1230,7 @@
    * THE STALE-DEFAULT-LOCALE TRADE, stated rather than hidden: with
    * `locales === undefined` the entry is keyed on nothing, so if the operating
    * system's current locale changes inside a running process the memo keeps
-   * answering with the old one. Node does the same. `Intl.__rnqjsPerf.reset()`
+   * answering with the old one. Node does the same. `Intl.__qjsPerf.reset()`
    * exists for an embedder that wants to invalidate on a locale-change
    * notification.
    */
@@ -1239,7 +1239,7 @@
 
   /*
    * Counters, not a policy. This project has shipped a fast path with zero hits
-   * before, so no timing here is believed without `Intl.__rnqjsPerf.stats()`
+   * before, so no timing here is believed without `Intl.__qjsPerf.stats()`
    * showing the path was reached. They are plain integer increments on a
    * monomorphic object and are always on; the alternative — a build flag —
    * would mean the shipping build is the one nobody can check.
@@ -1248,7 +1248,7 @@
   /*
    * Counters for the other measured fast paths in this file. Same rule as the
    * memo's: a fast path whose hit rate nobody can read is a fast path nobody
-   * can trust. Read them with `Intl.__rnqjsPerf.stats()`.
+   * can trust. Read them with `Intl.__qjsPerf.stats()`.
    */
   var perfStats = { fastRoundHits: 0, fastRoundMisses: 0,
                     pluralFastHits: 0, pluralFastMisses: 0,
@@ -1269,7 +1269,7 @@
    * corpora can then be scored on both.
    *
    * It is also the supported way for an embedder to opt out, via
-   * `Intl.__rnqjsPerf.setEnabled(false)`.
+   * `Intl.__qjsPerf.setEnabled(false)`.
    */
   var memoEnabled = true;
 
@@ -2249,7 +2249,7 @@
    * zero, whose sign `String` does not preserve. Every decline falls into the
    * unchanged general path, so a bug here is a slowdown and not wrong output.
    *
-   * PROVE IT IS REACHED. `Intl.__rnqjsPerf.stats()` reports
+   * PROVE IT IS REACHED. `Intl.__qjsPerf.stats()` reports
    * `fastRoundHits` / `fastRoundMisses`. This project has shipped a fast path
    * with zero hits that survived a spike, an audit and a relay; no timing in
    * docs/intl-vs-node.md is quoted without the counter beside it.
@@ -2293,7 +2293,7 @@
    * the digit string, for a formatter whose maximumFractionDigits is `maxF`.
    * Returns 0 to mean "never".
    *
-   * WHY THIS EXISTS. MEASURED, bench/spikes/intl/apple-numberformatter-probe.m,
+   * WHY THIS EXISTS. MEASURED, apple-numberformatter-probe.m,
    * one en_US decimal formatter reused across iterations, three whole-program
    * runs agreeing to +/-3%:
    *
@@ -3252,7 +3252,7 @@
    *
    * THE RETENTION TRADE, stated rather than hidden: the Segmenter now holds
    * the last text and its boundary array until it is segmented again or
-   * collected. For a paragraph that is a few kilobytes. `Intl.__rnqjsPerf.
+   * collected. For a paragraph that is a few kilobytes. `Intl.__qjsPerf.
    * reset()` does not clear it — it is keyed on data, not on locale, and
    * cannot go stale.
    */
@@ -4491,7 +4491,7 @@
    * Fast-path counters, the memo's reset, and the memo's kill switch.
    *
    * Diagnostics, not API, and in the same non-enumerable prefixed style as
-   * `__rnqjsBackend` below. It exists because this project has shipped a fast
+   * `__qjsBackend` below. It exists because this project has shipped a fast
    * path with **zero hits** that survived a spike, an audit and a relay, and
    * the only defence that has ever worked is a counter on the path itself.
    * `modules/intl/bench/workloads/06-ecmascript-methods.js` reads it and
@@ -4499,13 +4499,13 @@
    * silently stops taking the memo fails a test rather than merely getting
    * slower.
    *
-   *   Intl.__rnqjsPerf.stats() -> { hits, misses, bypasses }
-   *   Intl.__rnqjsPerf.reset() -> drops every cached formatter and zeroes the
+   *   Intl.__qjsPerf.stats() -> { hits, misses, bypasses }
+   *   Intl.__qjsPerf.reset() -> drops every cached formatter and zeroes the
    *                                counters. An embedder that is notified of an
    *                                OS locale change should call it; see the
    *                                stale-default-locale note on the memo.
    */
-  ObjectDefineProperty(Intl, '__rnqjsPerf', {
+  ObjectDefineProperty(Intl, '__qjsPerf', {
     value: {
       stats: function () {
         return { hits: memoStats.hits, misses: memoStats.misses,
@@ -4548,7 +4548,7 @@
     writable: false, enumerable: false, configurable: true
   });
 
-  ObjectDefineProperty(Intl, '__rnqjsBackend', {
+  ObjectDefineProperty(Intl, '__qjsBackend', {
     value: function (dtf) {
       if (dtf === undefined) return native.backendName();
       var s = dtfState.get(dtf);

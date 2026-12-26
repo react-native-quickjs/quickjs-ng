@@ -78,7 +78,7 @@ static double run_iteration(enum Mode mode, long long *sink) {
   JSRuntime *rt = JS_NewRuntime();
   JSContext *ctx = JS_NewContext(rt);
 
-  if (mode != CONTROL) rnqjs_intl_install(ctx);
+  if (mode != CONTROL) qjs_intl_install(ctx);
 
   if (mode >= TOUCHED) {
     JSValue g = JS_GetGlobalObject(ctx);
@@ -166,9 +166,9 @@ int main(int argc, char **argv) {
       sinks[CONTROL], sinks[INSTALL_ONLY], sinks[TOUCHED], sinks[FORMAT],
       ok ? "ok" : "BROKEN");
   /* Count, do not infer: which load path the module actually took is printed,
-     not assumed. Empty unless built with -DRNQJS_INTL_COUNTERS=1. */
+     not assumed. Empty unless built with -DQJS_INTL_COUNTERS=1. */
   printf("\n");
-  rnqjs_intl_dump_counters();
+  qjs_intl_dump_counters();
   free(s);
   return ok ? 0 : 1;
 }

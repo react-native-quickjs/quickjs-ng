@@ -109,7 +109,7 @@ looking at.
 
 ## Counters: proving a fast path is reached
 
-`Intl.__rnqjsPerf.stats()` reports the hit and miss counts for every fast path
+`Intl.__qjsPerf.stats()` reports the hit and miss counts for every fast path
 in `js/intl.js` — the implicit-formatter memo, the NumberFormat pre-rounding
 fast path, the PluralRules operand fast path, the BCP-47 canonicalization memo
 (`canonHits` / `canonMisses`), the Segmenter boundary memo (`segmentHits` /
@@ -117,8 +117,8 @@ fast path, the PluralRules operand fast path, the BCP-47 canonicalization memo
 `exactDoubleMisses`). It is always on and costs an integer increment.
 
 For **native** fast paths there is a second instrument, off by default:
-`-DRNQJS_INTL_ABLATION` compiles in runtime-switched arms selected by
-`RNQJS_INTL_ABL`, so a layer's cost can be measured by removing it rather than
+`-DQJS_INTL_ABLATION` compiles in runtime-switched arms selected by
+`QJS_INTL_ABL`, so a layer's cost can be measured by removing it rather than
 inferred by subtracting other numbers. The contract is in
 `cpp/IntlPlatform.h`; the arms are documented at their `if`s; and the first use
 of it replaced a subtracted 303 ns with a measured 20-35 ns
@@ -131,7 +131,7 @@ spike, an audit and a relay. `modules/intl/test/invariants.js` asserts the hit
 counts, so a change that silently stops taking a fast path fails a test rather
 than merely getting slower.
 
-`Intl.__rnqjsPerf.setEnabled(false)` turns the memo off. That is how a control
+`Intl.__qjsPerf.setEnabled(false)` turns the memo off. That is how a control
 binary is built: flip the initializer of `memoEnabled` in `js/intl.js`, rebuild,
 and score both — a binary that differs from the shipping one by exactly one
 token. `modules/intl/` is not under version control in its own right, so

@@ -83,7 +83,7 @@ platform seam (`cpp/IntlPlatform.h`).
 
 ```sh
 # The engine and module, plus the host CLI shells.
-cmake -B build-rel -DCMAKE_BUILD_TYPE=Release -DRNQJS_INTL_BUILD_CLI=ON
+cmake -B build-rel -DCMAKE_BUILD_TYPE=Release -DQJS_INTL_BUILD_CLI=ON
 cmake --build build-rel --target intl_tests intl-cli intl-bench -j8
 
 # Host tests: the module's own backend-agnostic self-checks (test/invariants.js)

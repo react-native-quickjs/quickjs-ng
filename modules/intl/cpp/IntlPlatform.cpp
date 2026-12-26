@@ -26,12 +26,14 @@
  *
  * WHAT THE STUB DOES
  *   Formats dates in the root locale — en-US conventions, proleptic Gregorian,
- *   UTC — and reports exactly one available locale and exactly one timezone.
+ *   in UTC or in the machine's own time zone — and reports exactly one
+ *   available locale.
  *
  * WHAT IT DELIBERATELY DOES NOT DO
  *   - No timezone database. Implementing one would mean shipping the data this
- *     whole design exists to avoid, so any zone other than UTC is *rejected*
- *     rather than accepted-and-ignored. Deviation D7. Accepting
+ *     whole design exists to avoid, so any zone other than UTC and the
+ *     machine's own, whose offsets the C library knows, is *rejected* rather
+ *     than accepted-and-ignored. Deviation D7. Accepting
  *     "America/New_York" and then formatting in UTC would make host test output
  *     silently wrong in a way a differential run would blame on the JavaScript.
  *   - No non-Gregorian calendars, no non-Latin numbering systems.
@@ -48,23 +50,29 @@
 #include "IntlPlatform.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 
-namespace rnqjs::intl {
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
-#ifdef RNQJS_INTL_ABLATION
+namespace qjs::intl {
+
+#ifdef QJS_INTL_ABLATION
 /*
  * The single definition of the ablation arm, for every backend. Read once from
- * RNQJS_INTL_ABL; see the contract in IntlPlatform.h. Compiled in only under
- * -DRNQJS_INTL_ABLATION, so a shipping build contains neither this function
+ * QJS_INTL_ABL; see the contract in IntlPlatform.h. Compiled in only under
+ * -DQJS_INTL_ABLATION, so a shipping build contains neither this function
  * nor the guard variable its function-local static would need.
  */
 int intlAblation() {
   static const int arm = [] {
-    const char *e = std::getenv("RNQJS_INTL_ABL");
+    const char *e = std::getenv("QJS_INTL_ABL");
     return e != nullptr ? std::atoi(e) : 0;
   }();
   return arm;
@@ -131,6 +139,76 @@ Civil civilFromEpochMs(double epochMs) {
   c.weekday = static_cast<int>(floorMod(days + 4, 7));
   return c;
 }
+
+/*
+ * The time zone of the machine. Without ICU there are no names of zones to look
+ * up, but the C library knows the offset of the local one at any time, so
+ * dates come out in local time. The name is the one the system goes by.
+ */
+struct LocalZone {
+  /* Minutes east of UTC. */
+  static int offsetAt(double epochMs) {
+    const auto t =
+        static_cast<std::time_t>(floorDiv(static_cast<int64_t>(epochMs), 1000));
+    std::tm local{}, utc{};
+#ifdef _WIN32
+    if (localtime_s(&local, &t) != 0 || gmtime_s(&utc, &t) != 0) return 0;
+#else
+    if (localtime_r(&t, &local) == nullptr || gmtime_r(&t, &utc) == nullptr)
+      return 0;
+#endif
+    int days = local.tm_yday - utc.tm_yday;
+    if (local.tm_year != utc.tm_year) days = local.tm_year > utc.tm_year ? 1 : -1;
+    return (days * 24 + local.tm_hour - utc.tm_hour) * 60 + local.tm_min -
+           utc.tm_min;
+  }
+
+  static std::string offsetText(int minutes) {
+    char text[8];
+    const int m = minutes < 0 ? -minutes : minutes;
+    std::snprintf(
+        text, sizeof(text), "%c%02d:%02d", minutes < 0 ? '-' : '+',
+        (m / 60) % 100, m % 60);
+    return text;
+  }
+
+  static std::string name() {
+    /* the offsets of January and July 2026: a zone that is always at 0 is UTC */
+    const int winter = offsetAt(1767225600000.0),
+              summer = offsetAt(1782864000000.0);
+    if (winter == 0 && summer == 0) return "UTC";
+    std::string found;
+    if (const char *tz = std::getenv("TZ")) {
+      if (*tz == ':') tz++;
+      found = tz;
+    }
+#ifndef _WIN32
+    if (found.empty()) {
+      char target[512];
+      const ssize_t n = readlink("/etc/localtime", target, sizeof(target));
+      if (n > 0) found.assign(target, static_cast<size_t>(n));
+    }
+    if (found.empty()) {
+      if (std::FILE *f = std::fopen("/etc/timezone", "r")) {
+        char line[128];
+        if (std::fgets(line, sizeof(line), f) != nullptr)
+          found.assign(line, std::strcspn(line, " \t\r\n"));
+        std::fclose(f);
+      }
+    }
+#endif
+    const size_t at = found.find("zoneinfo/");
+    if (at != std::string::npos) found.erase(0, at + 9);
+    if (found.find('/') != std::string::npos && found[0] != '/') return found;
+    /* only the rule is known, not whose it is: ECMA-402 has offsets as names of zones */
+    return offsetText(winter);
+  }
+
+  static const std::string &cached() {
+    static const std::string zone = name();
+    return zone;
+  }
+};
 
 const char *const kMonthWide[] = {
     "January", "February", "March",     "April",   "May",      "June",
@@ -311,6 +389,7 @@ std::string patternFromStyles(const std::string &ds, const std::string &ts) {
 
 class Renderer {
  public:
+  std::string zone = "UTC"; /* the name to write */
   void run(const std::string &pattern, const Civil &c);
   const std::u16string &text() const {
     return text_;
@@ -472,7 +551,7 @@ void Renderer::run(const std::string &pat, const Civil &c) {
       case 'X':
       case 'x':
         open(PartType::TimeZoneName);
-        put("UTC");
+        put(zone.c_str(), zone.size());
         break;
       default:
         // An unknown pattern letter is a bug in the pattern, not in the data.
@@ -526,7 +605,7 @@ class StubFormatter final : public DateTimeFormatter {
   bool format(double epochMs, std::u16string &out) override {
     if (!std::isfinite(epochMs)) return false;
     Renderer r;
-    r.run(pattern_, civilFromEpochMs(epochMs));
+    render(r, epochMs);
     out = r.text();
     return true;
   }
@@ -534,7 +613,7 @@ class StubFormatter final : public DateTimeFormatter {
   bool formatToParts(double epochMs, FormattedParts &out) override {
     if (!std::isfinite(epochMs)) return false;
     Renderer r;
-    r.run(pattern_, civilFromEpochMs(epochMs));
+    render(r, epochMs);
     out.text = r.text();
     out.parts = r.parts();
     return true;
@@ -551,6 +630,15 @@ class StubFormatter final : public DateTimeFormatter {
   }
 
  private:
+  void render(Renderer &r, double epochMs) {
+    int minutes = 0;
+    if (timeZone_ != "UTC") {
+      minutes = LocalZone::offsetAt(epochMs);
+      if (minutes != 0) r.zone = "GMT" + LocalZone::offsetText(minutes);
+    }
+    r.run(pattern_, civilFromEpochMs(epochMs + minutes * 60000.0));
+  }
+
   std::string pattern_;
   std::string timeZone_;
   std::string hourCycle_;
@@ -995,7 +1083,7 @@ class StubPlatform final : public PlatformDefaults {
     return "en-US";
   }
   std::string defaultTimeZone() override {
-    return "UTC";
+    return LocalZone::cached();
   }
 
   std::string maximize(const std::string &) override {
@@ -1009,18 +1097,28 @@ class StubPlatform final : public PlatformDefaults {
   }
 
   std::string normalizeTimeZone(const std::string &tz) override {
-    // Exactly one zone is known. Rejecting the rest is the honest answer;
-    // accepting "America/New_York" and formatting in UTC would make host test
-    // output silently wrong.
+    // UTC and the machine's own zone are known. Rejecting the rest is the honest
+    // answer; accepting "America/New_York" and formatting in UTC would be
+    // silently wrong.
     if (tz == "UTC" || tz == "utc" || tz == "GMT" || tz == "gmt" ||
         tz == "Etc/UTC" || tz == "Etc/GMT" || tz == "Z") {
       return "UTC";
+    }
+    const std::string &local = LocalZone::cached();
+    if (tz.size() == local.size() &&
+        std::equal(tz.begin(), tz.end(), local.begin(), [](char a, char b) {
+          return std::tolower(static_cast<unsigned char>(a)) ==
+                 std::tolower(static_cast<unsigned char>(b));
+        })) {
+      return local;
     }
     return {};
   }
 
   std::vector<std::string> timeZones() override {
-    return {"UTC"};
+    const std::string &local = LocalZone::cached();
+    if (local.find('/') == std::string::npos) return {"UTC"};
+    return {local, "UTC"};
   }
   std::vector<std::string> calendars() override {
     return {"gregory"};
@@ -1200,4 +1298,4 @@ Platform *platform() {
   return g_platform != nullptr ? g_platform : &g_stub;
 }
 
-}  // namespace rnqjs::intl
+}  // namespace qjs::intl

@@ -5,8 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#ifndef RNQJS_JNI_H
-#define RNQJS_JNI_H
+#ifndef QJS_JNI_H
+#define QJS_JNI_H
 
 /*
  * A minimal hand-written JNI helper.
@@ -21,7 +21,7 @@
  *   what the `tools/intl-cli` and test262 host builds exist to avoid.
  *
  * WHY IT LIVES HERE FOR NOW
- *   It is deliberately named `rnqjs::jni` rather than `intl::jni`, and has no
+ *   It is deliberately named `qjs::jni` rather than `intl::jni`, and has no
  *   Intl-specific content, so it can move to `common/` unchanged the first time
  *   a second module needs it. It ships inside this module until that happens,
  *   because a shared helper with one user is a shared helper nobody has
@@ -80,7 +80,7 @@
 #include <string>
 #include <vector>
 
-namespace rnqjs::jni {
+namespace qjs::jni {
 
 /**
  * Holds the JavaVM. Call once from JNI_OnLoad.
@@ -241,6 +241,6 @@ std::string callStaticStringString(
 std::vector<std::string> callStaticStringArray(
     const Env &env, ClassRef &cls, jmethodID method);
 
-}  // namespace rnqjs::jni
+}  // namespace qjs::jni
 
-#endif  // RNQJS_JNI_H
+#endif  // QJS_JNI_H

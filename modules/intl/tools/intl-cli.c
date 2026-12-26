@@ -45,10 +45,10 @@
 #include "IntlModuleC.h"
 #include "quickjs.h"
 
-#ifdef RNQJS_INTL_DESKTOP_ICU
+#ifdef QJS_INTL_DESKTOP_ICU
 /* desktop/IntlPlatformICU.cpp: installs the system-ICU backend, or nothing
    when no ICU loads. */
-void rnqjs_intl_install_desktop_platform(void);
+void qjs_intl_install_desktop_platform(void);
 #endif
 
 static JSValue js_print(
@@ -140,16 +140,16 @@ int main(int argc, char **argv) {
   JS_SetPropertyStr(ctx, global, "console", console);
   JS_FreeValue(ctx, global);
 
-#ifdef RNQJS_INTL_DESKTOP_ICU
-  rnqjs_intl_install_desktop_platform();
+#ifdef QJS_INTL_DESKTOP_ICU
+  qjs_intl_install_desktop_platform();
 #endif
-  rnqjs_intl_install(ctx);
+  qjs_intl_install(ctx);
 
   if (eager || print_backend) {
     JSValue g = JS_GetGlobalObject(ctx);
     JSValue intl = JS_GetPropertyStr(ctx, g, "Intl");
     if (print_backend) {
-      JSValue fn = JS_GetPropertyStr(ctx, intl, "__rnqjsBackend");
+      JSValue fn = JS_GetPropertyStr(ctx, intl, "__qjsBackend");
       JSValue name = JS_Call(ctx, fn, intl, 0, NULL);
       const char *s = JS_ToCString(ctx, name);
       printf("backend=%s\n", s ? s : "?");

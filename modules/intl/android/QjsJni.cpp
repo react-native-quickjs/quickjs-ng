@@ -5,9 +5,9 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include "RnqjsJni.h"
+#include "QjsJni.h"
 
-namespace rnqjs::jni {
+namespace qjs::jni {
 
 namespace {
 
@@ -195,4 +195,4 @@ std::vector<std::string> callStaticStringArray(
   return out;
 }
 
-}  // namespace rnqjs::jni
+}  // namespace qjs::jni

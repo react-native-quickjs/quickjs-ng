@@ -27,9 +27,10 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
-namespace rnqjs::intl::icu {
+namespace qjs::intl::icu {
 
 using UChar = char16_t;
 using UBool = int8_t;
@@ -205,7 +206,7 @@ constexpr int32_t UBRK_WORD_NONE_LIMIT = 100;
  * X(name, return type, parameter list). REQUIRED entries exist in every ICU
  * from 64 on; the table is handed out only when all of them resolved.
  */
-#define RNQJS_ICU_REQUIRED(X)                                                \
+#define QJS_ICU_REQUIRED(X)                                                \
   X(u_getVersion, void, (uint8_t *))                                         \
   X(u_strToUpper, int32_t,                                                   \
     (UChar *, int32_t, const UChar *, int32_t, const char *, UErrorCode *))  \
@@ -351,15 +352,15 @@ constexpr int32_t UBRK_WORD_NONE_LIMIT = 100;
   X(ubrk_getRuleStatus, int32_t, (UBreakIterator *))
 
 /* Entry points newer than ICU 64. Null when the system ICU predates them. */
-#define RNQJS_ICU_OPTIONAL(X)                                               \
+#define QJS_ICU_OPTIONAL(X)                                               \
   X(ulistfmt_openForType, UListFormatter *,                                 \
     (const char *, int32_t, int32_t, UErrorCode *))
 
 struct Functions {
-#define RNQJS_ICU_MEMBER(name, ret, params) ret(*name) params;
-  RNQJS_ICU_REQUIRED(RNQJS_ICU_MEMBER)
-  RNQJS_ICU_OPTIONAL(RNQJS_ICU_MEMBER)
-#undef RNQJS_ICU_MEMBER
+#define QJS_ICU_MEMBER(name, ret, params) ret(*name) params;
+  QJS_ICU_REQUIRED(QJS_ICU_MEMBER)
+  QJS_ICU_OPTIONAL(QJS_ICU_MEMBER)
+#undef QJS_ICU_MEMBER
   int majorVersion;
 };
 
@@ -368,9 +369,12 @@ struct Functions {
  * every required entry point could be loaded. The search runs once, on first
  * call; the result is never unloaded.
  *
- * The environment variable RNQJS_ICU_VERSION forces one Linux major version,
+ * The environment variable QJS_ICU_VERSION forces one Linux major version,
  * and 0 disables loading on every platform, so the no-ICU path can be tested.
  */
 const Functions *load();
 
-}  // namespace rnqjs::intl::icu
+/// The bundled flavors: the data to use instead of what is linked in. False if it is too late for that, or if it is not a pack.
+bool setPack(const void *data, size_t size);
+
+}  // namespace qjs::intl::icu

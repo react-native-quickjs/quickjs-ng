@@ -31,7 +31,7 @@
 //
 // MEMORY
 //   `@_cdecl` cannot return a Swift String, so each function returns a
-//   `strdup`'d C string that the caller frees with `rnqjs_intl_free_swift`.
+//   `strdup`'d C string that the caller frees with `qjs_intl_free_swift`.
 //   `strdup`/`free` rather than an autoreleased NSString because there is no
 //   autorelease pool guarantee on the JS thread.
 //
@@ -44,8 +44,8 @@
 
 import Foundation
 
-@_cdecl("rnqjs_intl_maximize_swift")
-public func rnqjsIntlMaximizeSwift(_ tag: UnsafePointer<CChar>?) -> UnsafePointer<CChar>? {
+@_cdecl("qjs_intl_maximize_swift")
+public func qjsIntlMaximizeSwift(_ tag: UnsafePointer<CChar>?) -> UnsafePointer<CChar>? {
   guard let tag = tag else { return nil }
   let input = String(cString: tag)
   if #available(iOS 16.0, macOS 13.0, tvOS 16.0, watchOS 9.0, *) {
@@ -60,8 +60,8 @@ public func rnqjsIntlMaximizeSwift(_ tag: UnsafePointer<CChar>?) -> UnsafePointe
   return nil
 }
 
-@_cdecl("rnqjs_intl_minimize_swift")
-public func rnqjsIntlMinimizeSwift(_ tag: UnsafePointer<CChar>?) -> UnsafePointer<CChar>? {
+@_cdecl("qjs_intl_minimize_swift")
+public func qjsIntlMinimizeSwift(_ tag: UnsafePointer<CChar>?) -> UnsafePointer<CChar>? {
   guard let tag = tag else { return nil }
   let input = String(cString: tag)
   if #available(iOS 16.0, macOS 13.0, tvOS 16.0, watchOS 9.0, *) {
@@ -73,8 +73,8 @@ public func rnqjsIntlMinimizeSwift(_ tag: UnsafePointer<CChar>?) -> UnsafePointe
   return nil
 }
 
-@_cdecl("rnqjs_intl_free_swift")
-public func rnqjsIntlFreeSwift(_ s: UnsafePointer<CChar>?) {
+@_cdecl("qjs_intl_free_swift")
+public func qjsIntlFreeSwift(_ s: UnsafePointer<CChar>?) {
   guard let s = s else { return }
   free(UnsafeMutableRawPointer(mutating: s))
 }
@@ -98,7 +98,7 @@ public func rnqjsIntlFreeSwift(_ s: UnsafePointer<CChar>?) {
 // (falling back to conjunction/long), and reports no collations. Each of those
 // degradations is enumerated as deviation D20 rather than being silent.
 //
-// bench/spikes/intl/apple-numberformat-probe.m is the measurement that decided
+// apple-numberformat-probe.m is the measurement that decided
 // which of NumberFormat's options needed to be here: roundingMode,
 // roundingIncrement, significant digits and signDisplay all turned out to be
 // reachable from NSNumberFormatter, so they are NOT here.
@@ -106,8 +106,8 @@ public func rnqjsIntlFreeSwift(_ s: UnsafePointer<CChar>?) {
 
 /// Compact notation. `.number.notation(.compactName)`, which has no
 /// NSNumberFormatter equivalent — NSNumberFormatterStyle has no compact member.
-@_cdecl("rnqjs_intl_compact_swift")
-public func rnqjsIntlCompactSwift(
+@_cdecl("qjs_intl_compact_swift")
+public func qjsIntlCompactSwift(
   _ localeId: UnsafePointer<CChar>?,
   _ value: Double,
   _ longStyle: Int32,
@@ -153,8 +153,8 @@ public func rnqjsIntlCompactSwift(
 /// because `@_cdecl` cannot take a Swift array and marshalling an
 /// NSArray across the boundary would mean the Objective-C side building one
 /// only for this call.
-@_cdecl("rnqjs_intl_list_swift")
-public func rnqjsIntlListSwift(
+@_cdecl("qjs_intl_list_swift")
+public func qjsIntlListSwift(
   _ localeId: UnsafePointer<CChar>?,
   _ type: UnsafePointer<CChar>?,
   _ width: UnsafePointer<CChar>?,
@@ -188,8 +188,8 @@ public func rnqjsIntlListSwift(
 /// equivalent of `Locale.Collation.availableCollations`.
 ///
 /// Returned U+001F-joined for the same reason as above.
-@_cdecl("rnqjs_intl_collations_swift")
-public func rnqjsIntlCollationsSwift() -> UnsafePointer<CChar>? {
+@_cdecl("qjs_intl_collations_swift")
+public func qjsIntlCollationsSwift() -> UnsafePointer<CChar>? {
   if #available(iOS 16.0, macOS 13.0, tvOS 16.0, watchOS 9.0, *) {
     let ids = Locale.Collation.availableCollations.map { $0.identifier }
     if ids.isEmpty { return nil }

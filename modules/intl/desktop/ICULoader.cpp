@@ -29,7 +29,7 @@
 #include <cstdlib>
 #include <string>
 
-namespace rnqjs::intl::icu {
+namespace qjs::intl::icu {
 
 namespace {
 
@@ -85,15 +85,15 @@ Functions gTable;
 bool fill(Library i18n, Library uc, int version) {
   Functions t{};
   bool complete = true;
-#define RNQJS_ICU_FILL_REQUIRED(name, ret, params)                           \
+#define QJS_ICU_FILL_REQUIRED(name, ret, params)                           \
   t.name = reinterpret_cast<decltype(t.name)>(resolve(i18n, uc, #name, version)); \
   complete = complete && t.name != nullptr;
-#define RNQJS_ICU_FILL_OPTIONAL(name, ret, params) \
+#define QJS_ICU_FILL_OPTIONAL(name, ret, params) \
   t.name = reinterpret_cast<decltype(t.name)>(resolve(i18n, uc, #name, version));
-  RNQJS_ICU_REQUIRED(RNQJS_ICU_FILL_REQUIRED)
-  RNQJS_ICU_OPTIONAL(RNQJS_ICU_FILL_OPTIONAL)
-#undef RNQJS_ICU_FILL_REQUIRED
-#undef RNQJS_ICU_FILL_OPTIONAL
+  QJS_ICU_REQUIRED(QJS_ICU_FILL_REQUIRED)
+  QJS_ICU_OPTIONAL(QJS_ICU_FILL_OPTIONAL)
+#undef QJS_ICU_FILL_REQUIRED
+#undef QJS_ICU_FILL_OPTIONAL
   if (!complete) return false;
   uint8_t v[4] = {0, 0, 0, 0};
   t.u_getVersion(v);
@@ -103,10 +103,10 @@ bool fill(Library i18n, Library uc, int version) {
   return true;
 }
 
-/// RNQJS_ICU_VERSION: -1 when unset (search), 0 to disable loading, else the
+/// QJS_ICU_VERSION: -1 when unset (search), 0 to disable loading, else the
 /// one Linux major version to try.
 int requestedVersion() {
-  const char *value = std::getenv("RNQJS_ICU_VERSION");
+  const char *value = std::getenv("QJS_ICU_VERSION");
   if (value == nullptr || *value == '\0') return -1;
   char *end = nullptr;
   const long v = std::strtol(value, &end, 10);
@@ -184,4 +184,4 @@ const Functions *load() {
   return table;
 }
 
-}  // namespace rnqjs::intl::icu
+}  // namespace qjs::intl::icu

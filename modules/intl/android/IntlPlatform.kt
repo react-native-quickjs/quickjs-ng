@@ -1,7 +1,6 @@
 package com.intl
 
 import android.content.Context
-import com.facebook.soloader.SoLoader
 import android.icu.lang.UCharacter
 import android.icu.text.BreakIterator
 import android.icu.text.CompactDecimalFormat
@@ -78,14 +77,17 @@ import java.util.concurrent.atomic.AtomicLong
 object IntlPlatform {
   private var appContext: Context? = null
 
-  init {
-    // The native half of this module lives in the engine's .so.
-    SoLoader.loadLibrary("quickjsinstancejni")
-  }
+  /**
+   * Loads the library that has the native half of this module. Set it before [attach] in an app that loads its libraries in a way of its own, or give
+   * [libraryName] alone, which System.loadLibrary() is called with.
+   */
+  @JvmField var loader: ((String) -> Unit) = { System.loadLibrary(it) }
+  @JvmField var libraryName: String = "qjs"
 
   @JvmStatic
   fun attach(context: Context) {
     appContext = context
+    loader(libraryName)
     nativeAttach()
   }
 

@@ -5,16 +5,15 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#ifndef RNQJS_INTL_MODULE_C_H
-#define RNQJS_INTL_MODULE_C_H
+#ifndef QJS_INTL_MODULE_C_H
+#define QJS_INTL_MODULE_C_H
 
 /*
- * The C entry point, for embedders that have a JSContext and no JSI.
- *
- * `tools/intl-cli`, the test262 runner and the differential harness all build
- * the module without React Native in the link. `IntlModule.h` is the C++/JSI
- * face of the same thing and is what an app uses.
+ * Intl for a program that has a JSContext.
  */
+
+#include <stdbool.h>
+#include <stddef.h>
 
 struct JSContext;
 
@@ -29,43 +28,64 @@ extern "C" {
  * property; the ECMA-402 implementation is not loaded until `Intl` is first
  * read. Safe to call with NULL (does nothing).
  */
-void rnqjs_intl_install(struct JSContext *ctx);
+void qjs_intl_install(struct JSContext *ctx);
+
+/**
+ * Where the languages come from, on a system that is neither Apple's nor
+ * Android: the ICU of the system (`system`), or the one in the program (`mini`
+ * and `compressed`). Call it once, before the first use of Intl. Without it,
+ * or when there is no ICU, Intl speaks US English.
+ */
+void qjs_intl_install_desktop_platform(void);
+
+/**
+ * `mini` and `compressed`: other language data than what is linked in, written
+ * by icu/pack.mjs, for example a file with all languages for a program built
+ * with a few. `data` stays with the caller and must live as long as the process,
+ * at an address that is a multiple of 16. To be called before the first use of
+ * Intl; false if it is too late or `data` is no such file.
+ */
+bool qjs_intl_set_data(const void *data, size_t size);
+
+/** `mini` and `compressed`: how many bytes of language data are unpacked. */
+size_t qjs_intl_unpacked_size(void);
+
+/** `compressed`: the old text encodings, for qjs_text_encoding_set_decoders()
+ *  of modules/text-encoding. */
+struct QJSTextDecoders;
+const struct QJSTextDecoders *qjs_intl_text_decoders(void);
 
 /**
  * Writes the instrumentation counters to stdout, or does nothing when the
- * module was built without -DRNQJS_INTL_COUNTERS=1.
+ * module was built without -DQJS_INTL_COUNTERS=1.
  *
- * The counter that matters is `intl.sourceLoads`. It must be **zero** in any
- * build that quotes the precompiled-bytecode startup number; non-zero means the
- * build-time compile step did not run and the number is fiction. This project
- * has shipped a fast path with zero hits before, so "the blob is being used" is
- * a counted fact here rather than an assumption.
+ * `intl.sourceLoads` must be zero in a build that is said to load Intl from
+ * bytecode: otherwise the compile step of the build did not run, and Intl was
+ * compiled from its source.
  */
-void rnqjs_intl_dump_counters(void);
+void qjs_intl_dump_counters(void);
+
+/* The names these had in react-native-quickjs. */
+#define rnqjs_intl_install qjs_intl_install
+#define rnqjs_intl_install_desktop_platform qjs_intl_install_desktop_platform
+#define rnqjs_intl_dump_counters qjs_intl_dump_counters
 
 #ifdef __cplusplus
 } /* extern "C" */
 
 #include <cstdio>
 
-namespace rnqjs::intl {
+namespace qjs::intl {
 
-/** The same as rnqjs_intl_install, in the module's namespace. */
+/** The same as qjs_intl_install, in the module's namespace. */
 void installInto(JSContext *ctx);
 
-#if defined(RNQJS_INTL_COUNTERS) && RNQJS_INTL_COUNTERS
-/**
- * Writes the instrumentation counters.
- *
- * Compiled only under -DRNQJS_INTL_COUNTERS=1 and costs nothing when off. The
- * counter that matters is `intl.sourceLoads`: it must be zero in any build that
- * quotes the precompiled-bytecode startup number, and non-zero means the
- * build-time compile step did not run and the number is fiction.
- */
+#if defined(QJS_INTL_COUNTERS) && QJS_INTL_COUNTERS
+/** Writes the instrumentation counters. */
 void dumpCounters(std::FILE *out);
 #endif
 
-}  // namespace rnqjs::intl
+}  // namespace qjs::intl
 #endif
 
-#endif /* RNQJS_INTL_MODULE_C_H */
+#endif /* QJS_INTL_MODULE_C_H */

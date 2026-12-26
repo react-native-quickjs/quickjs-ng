@@ -8,7 +8,7 @@
 /*
  * Apple platform layer for react-native-quickjs-intl.
  *
- * Implements rnqjs::intl::Platform using Foundation. Nothing links ICU:
+ * Implements qjs::intl::Platform using Foundation. Nothing links ICU:
  * NSLocale, NSDateFormatter and NSTimeZone already carry the entire CLDR
  * database, which is the whole premise — docs/intl-platform-backed.md measures
  * the alternative at 8.28 MB of bundle and 415 ms of startup for 15 locales.
@@ -73,9 +73,9 @@
  * CocoaPods and the CMake paths.
  */
 extern "C" {
-__attribute__((weak)) const char *rnqjs_intl_maximize_swift(const char *tag);
-__attribute__((weak)) const char *rnqjs_intl_minimize_swift(const char *tag);
-__attribute__((weak)) void rnqjs_intl_free_swift(const char *s);
+__attribute__((weak)) const char *qjs_intl_maximize_swift(const char *tag);
+__attribute__((weak)) const char *qjs_intl_minimize_swift(const char *tag);
+__attribute__((weak)) void qjs_intl_free_swift(const char *s);
 }
 
 /* ==========================================================================
@@ -86,7 +86,7 @@ __attribute__((weak)) void rnqjs_intl_free_swift(const char *s);
  *   docs/intl-completeness-map.md recorded "signDisplay, roundingMode,
  *   roundingIncrement: Swift FormatStyle only", derived from a probe that
  *   printed "NO Objective-C API" without having tried the NSNumberFormatter
- *   *properties* of those names. bench/spikes/intl/apple-numberformat-probe.m
+ *   *properties* of those names. apple-numberformat-probe.m
  *   tried them. MEASURED on macOS 26.5:
  *
  *     roundingMode        NSNumberFormatter.roundingMode covers seven of
@@ -113,16 +113,16 @@ __attribute__((weak)) void rnqjs_intl_free_swift(const char *s);
 /* Implemented in ios/IntlLikelySubtags.swift; weak, so a build without Swift
    still links and degrades in a documented way. */
 extern "C" {
-__attribute__((weak)) const char *rnqjs_intl_compact_swift(
+__attribute__((weak)) const char *qjs_intl_compact_swift(
     const char *localeId, double value, int longStyle, int minFrac, int maxFrac,
     int minSig, int maxSig);
-__attribute__((weak)) const char *rnqjs_intl_list_swift(
+__attribute__((weak)) const char *qjs_intl_list_swift(
     const char *localeId, const char *type, const char *width,
     const char *itemsUnitSeparated);
-__attribute__((weak)) const char *rnqjs_intl_collations_swift(void);
+__attribute__((weak)) const char *qjs_intl_collations_swift(void);
 }
 
-namespace rnqjs::intl {
+namespace qjs::intl {
 namespace {
 
 std::string toStd(NSString *s) {
@@ -651,7 +651,7 @@ NSDateFormatterStyle styleFor(const std::string &s) {
 std::string swiftString(const char *r) {
   if (r == nullptr) return {};
   std::string out(r);
-  if (rnqjs_intl_free_swift != nullptr) rnqjs_intl_free_swift(r);
+  if (qjs_intl_free_swift != nullptr) qjs_intl_free_swift(r);
   return out;
 }
 
@@ -779,7 +779,7 @@ class AppleNumberFormatter final : public NumberFormatter {
       std::u16string &out) {
     NSNumber *number;
     const bool withinLimits = (hints & kHintDigitsWithinLimits) != 0;
-    const bool exactDouble = (hints & kHintExactDouble) != 0 && !RNQJS_ABL(6);
+    const bool exactDouble = (hints & kHintExactDouble) != 0 && !QJS_INTL_ABL(6);
     if (exactDouble && !decimalString.empty()) {
       /*
        * THE DOUBLE ROUTE. Taken only when js/intl.js has proved the double
@@ -787,7 +787,7 @@ class AppleNumberFormatter final : public NumberFormatter {
        * NumberFormatter::format in cpp/IntlPlatform.h and its derivation at
        * `exactDoubleBound` in js/intl.js.
        *
-       * MEASURED, bench/spikes/intl/apple-numberformatter-probe.m, one en_US
+       * MEASURED, apple-numberformatter-probe.m, one en_US
        * decimal formatter, three whole-program runs to +-3%:
        *
        *   stringFromNumber: given an NSNumber double            492 ns
@@ -1182,13 +1182,13 @@ class AppleNumberFormatter final : public NumberFormatter {
    * "polyfill" to "not needed".
    */
   std::string compactViaSwift(double value) {
-    if (rnqjs_intl_compact_swift == nullptr) return {};
+    if (qjs_intl_compact_swift == nullptr) return {};
     const bool both = (o_.roundingType == "morePrecision" ||
                        o_.roundingType == "lessPrecision") &&
                       o_.maximumSignificantDigits > 0 &&
                       o_.maximumFractionDigits >= 0;
     auto render = [&](int minFrac, int maxFrac, int minSig, int maxSig) {
-      return swiftString(rnqjs_intl_compact_swift(
+      return swiftString(qjs_intl_compact_swift(
           baseLocale_.c_str(), value, o_.compactDisplay == "long" ? 1 : 0,
           minFrac, maxFrac, minSig, maxSig));
     };
@@ -1371,7 +1371,7 @@ class AppleNumberFormatter final : public NumberFormatter {
    * counters. `-1` is "nothing applied yet" for both and is not a reachable
    * value of either key, so the first call always applies.
    *
-   * The counters are read through `Intl.__rnqjsBackend` diagnostics in
+   * The counters are read through `Intl.__qjsBackend` diagnostics in
    * modules/intl/bench and exist because this project has shipped a fast path
    * with zero hits. A memo whose hit rate nobody can read is a memo nobody can
    * trust.
@@ -1398,7 +1398,7 @@ class AppleNumberFormatter final : public NumberFormatter {
  * -[NSString compare:options:range:locale:] with the levers Foundation has, and
  * `-u-` keywords on the locale identifier for the levers it does not.
  *
- * MEASURED (bench/spikes/intl/apple-surface-probe.m): `caseFirst` and
+ * MEASURED: `caseFirst` and
  * `ignorePunctuation` have NO NSStringCompareOptions equivalent. They are
  * therefore expressed as ICU keywords — `colcasefirst=` and `colalternate=` —
  * which is a *different mechanism* from Android's
@@ -1419,7 +1419,7 @@ class AppleCollator final : public Collator {
    * either direction costs 25-40%.
    *
    * WHAT A STANDALONE PROBE SAID, AND WHY IT WAS INCOMPLETE.
-   * bench/spikes/intl/apple-collator-probe.m measured, on two **18-character**
+   * apple-collator-probe.m measured, on two **18-character**
    * ASCII strings: `[NSString stringWithCharacters:length:]` x2 at 166.4 ns
    * against `CFStringCreateWithCharactersNoCopy` x2 at 105.9 ns, and concluded
    * the no-copy CFString was worth 77 ns unconditionally. Substituting it here
@@ -1434,7 +1434,7 @@ class AppleCollator final : public Collator {
    * CFString object to hold the borrowed pointer. So the copy the "no-copy"
    * call avoids is smaller than the allocation it forces.
    *
-   * MEASURED, build-intl-abl (-DRNQJS_INTL_ABLATION), `Intl.Collator("de")`
+   * MEASURED, build-intl-abl (-DQJS_INTL_ABLATION), `Intl.Collator("de")`
    * with the accessor hoisted, min of 5 blocks of 100,000, 64 distinct strings
    * per length. Full numbers and the sweep script are in
    * docs/intl-string-seam.md.
@@ -1497,7 +1497,7 @@ class AppleCollator final : public Collator {
   int32_t compare(std::u16string_view a, std::u16string_view b) override {
     // Ablation arm 1: return before the @autoreleasepool, so arm 1 minus arm 4
     // is the virtual dispatch and the pool alone.
-    if (RNQJS_ABL(1)) {
+    if (QJS_INTL_ABL(1)) {
       return static_cast<int32_t>(a.size()) - static_cast<int32_t>(b.size());
     }
     @autoreleasepool {
@@ -1510,7 +1510,7 @@ class AppleCollator final : public Collator {
         // Allocation failure. Fall back to code-unit order rather than
         // returning an arbitrary answer; ECMA-402 needs -1/0/1 either way.
         out = a < b ? -1 : a > b ? 1 : 0;
-      } else if (RNQJS_ABL(2)) {
+      } else if (QJS_INTL_ABL(2)) {
         // Ablation arm 2: both wrappers built and released, no comparison.
         // Arm 2 minus arm 1 is the wrapper cost; the full run minus arm 2 is
         // Foundation collation and nothing else.
@@ -1645,7 +1645,7 @@ class AppleListFormatter final : public ListFormatter {
         return true;
       }
       if (o_.type != "conjunction" || o_.style != "long") {
-        if (rnqjs_intl_list_swift != nullptr) {
+        if (qjs_intl_list_swift != nullptr) {
           // U+001F UNIT SEPARATOR: a control character that cannot occur in a
           // list element that came from JavaScript source in practice, and one
           // the Swift side splits on rather than parsing.
@@ -1654,7 +1654,7 @@ class AppleListFormatter final : public ListFormatter {
             if (i) joined += '\x1f';
             joined += toUtf8(items[i]);
           }
-          const std::string s = swiftString(rnqjs_intl_list_swift(
+          const std::string s = swiftString(qjs_intl_list_swift(
               baseLocale_.c_str(), o_.type.c_str(), o_.style.c_str(),
               joined.c_str()));
           if (!s.empty()) {
@@ -1724,10 +1724,10 @@ class ApplePlatform final : public PlatformDefaults {
   }
 
   std::string maximize(const std::string &tag) override {
-    return viaSwift(rnqjs_intl_maximize_swift, tag);
+    return viaSwift(qjs_intl_maximize_swift, tag);
   }
   std::string minimize(const std::string &tag) override {
-    return viaSwift(rnqjs_intl_minimize_swift, tag);
+    return viaSwift(qjs_intl_minimize_swift, tag);
   }
 
   std::string canonicalize(const std::string &tag) override {
@@ -2171,7 +2171,7 @@ class ApplePlatform final : public PlatformDefaults {
    * DisplayNames.
    *
    * All five of the types Foundation can answer were MEASURED working in
-   * bench/spikes/intl/apple-surface-probe.m. `dateTimeField` has no
+   * apple-surface-probe.m. `dateTimeField` has no
    * Objective-C API at all — android.icu has
    * DateTimePatternGenerator.getAppendItemName — so it returns empty and the
    * JavaScript layer applies the requested `fallback`. Deviation D21.
@@ -2339,8 +2339,8 @@ class ApplePlatform final : public PlatformDefaults {
   }
 
   std::vector<std::string> collations() override {
-    if (rnqjs_intl_collations_swift == nullptr) return {};
-    const std::string joined = swiftString(rnqjs_intl_collations_swift());
+    if (qjs_intl_collations_swift == nullptr) return {};
+    const std::string joined = swiftString(qjs_intl_collations_swift());
     std::vector<std::string> out;
     std::string cur;
     auto flush = [&]() {
@@ -2526,7 +2526,7 @@ class ApplePlatform final : public PlatformDefaults {
     const char *r = fn(tag.c_str());
     if (r == nullptr) return {};
     std::string out(r);
-    if (rnqjs_intl_free_swift != nullptr) rnqjs_intl_free_swift(r);
+    if (qjs_intl_free_swift != nullptr) qjs_intl_free_swift(r);
     return out;
   }
 };
@@ -2534,7 +2534,7 @@ class ApplePlatform final : public PlatformDefaults {
 ApplePlatform gPlatform;
 
 }  // namespace
-}  // namespace rnqjs::intl
+}  // namespace qjs::intl
 
 /*
  * Registered at image load, which is earlier than any React Native lifecycle
@@ -2543,11 +2543,11 @@ ApplePlatform gPlatform;
  * accessor is first *read*, not by the time it is installed — but +load is
  * earlier than both and needs no ordering argument.
  */
-@interface RNQJSIntlPlatformRegistrar : NSObject
+@interface QJSIntlPlatformRegistrar : NSObject
 @end
 
-@implementation RNQJSIntlPlatformRegistrar
+@implementation QJSIntlPlatformRegistrar
 + (void)load {
-  rnqjs::intl::setPlatform(&rnqjs::intl::gPlatform);
+  qjs::intl::setPlatform(&qjs::intl::gPlatform);
 }
 @end

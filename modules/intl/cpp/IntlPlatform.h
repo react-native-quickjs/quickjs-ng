@@ -85,7 +85,7 @@
 #include <string_view>
 #include <vector>
 
-namespace rnqjs::intl {
+namespace qjs::intl {
 
 /* ==========================================================================
  * Ablation instrumentation
@@ -93,7 +93,7 @@ namespace rnqjs::intl {
 
 /**
  * Runtime-switched ablation arms, compiled in only under
- * `-DRNQJS_INTL_ABLATION`.
+ * `-DQJS_INTL_ABLATION`.
  *
  * PURPOSE
  *   Replace a subtraction with a measurement. `docs/intl-native-placement.md`
@@ -107,14 +107,14 @@ namespace rnqjs::intl {
  *   `docs/intl-string-seam.md` for the arms, the numbers and the correction.
  *
  * CONTRACT
- *   - `RNQJS_INTL_ABLATION` is **off by default**, and when it is off
+ *   - `QJS_INTL_ABLATION` is **off by default**, and when it is off
  *     `intlAblation()` does not exist and no call site is compiled. There is
  *     no branch, no function-local static and no guard variable on any hot
  *     path in a shipping build. This matters: the first version of this
  *     facility was an always-on `static const char *e = getenv(...)` inside
  *     `AppleCollator::compare`, which puts a thread-safe-initialization guard
  *     check on the single hottest instruction sequence in the module.
- *   - The arm is read from `RNQJS_INTL_ABL` once, on first call.
+ *   - The arm is read from `QJS_INTL_ABL` once, on first call.
  *   - Arm 0 (and an unset variable) is the unmodified engine. Every other arm
  *     produces DELIBERATELY WRONG ANSWERS and exists only to be timed. An
  *     ablation build must never be scored for correctness and must never be
@@ -128,16 +128,16 @@ namespace rnqjs::intl {
  *   would be one more thing to keep in sync with the measurement.
  *
  * USAGE
- *   cmake -B build-intl-abl -DCMAKE_BUILD_TYPE=Release -DRNQJS_BUILD_INTL=ON \
- *         -DRNQJS_INTL_BUILD_CLI=ON -DRNQJS_INTL_QJSC=$PWD/build-rel/qjsc-ng \
- *         -DCMAKE_CXX_FLAGS=-DRNQJS_INTL_ABLATION
- *   RNQJS_INTL_ABL=2 build-intl-abl/modules/intl/intl-cli-apple probe.js
+ *   cmake -B build-intl-abl -DCMAKE_BUILD_TYPE=Release -DQJS_BUILD_INTL=ON \
+ *         -DQJS_INTL_BUILD_CLI=ON -DQJS_INTL_QJSC=$PWD/build-rel/qjsc-ng \
+ *         -DCMAKE_CXX_FLAGS=-DQJS_INTL_ABLATION
+ *   QJS_INTL_ABL=2 build-intl-abl/modules/intl/intl-cli-apple probe.js
  */
-#ifdef RNQJS_INTL_ABLATION
+#ifdef QJS_INTL_ABLATION
 int intlAblation();
-#define RNQJS_ABL(n) (::rnqjs::intl::intlAblation() == (n))
+#define QJS_INTL_ABL(n) (::qjs::intl::intlAblation() == (n))
 #else
-#define RNQJS_ABL(n) (false)
+#define QJS_INTL_ABL(n) (false)
 #endif
 
 /**
@@ -438,7 +438,7 @@ class NumberFormatter {
    *       digits reproduce `decimalString` rather than its trailing garbage.
    *       The derivation is at `exactDoubleBound` in js/intl.js.
    *
-   *   MEASURED motivation (bench/spikes/intl/apple-numberformatter-probe.m):
+   *   MEASURED motivation:
    *   `-[NSNumberFormatter stringFromNumber:]` costs 2,041 ns given an
    *   NSDecimalNumber and 492 ns given an NSNumber double — 4.1x — and the
    *   NSDecimalNumber has to be built from a string first, at another 519 ns.
@@ -872,4 +872,4 @@ void setPlatform(Platform *platform);
  */
 Platform *platform();
 
-}  // namespace rnqjs::intl
+}  // namespace qjs::intl

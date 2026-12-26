@@ -52,7 +52,7 @@
  *
  * REGENERATING
  *   node modules/intl/scripts/gen-plural-data.js \
- *       --input bench/spikes/intl/node_modules/make-plural
+ *       --input <folder>/node_modules/make-plural
  *   The output is committed. It is not regenerated during the build, because a
  *   build that reaches into node_modules for locale data is a build that can
  *   silently change its answers when a lockfile moves.
@@ -68,9 +68,11 @@ function arg(name, fallback) {
   return i >= 0 && i + 1 < process.argv.length ? process.argv[i + 1] : fallback;
 }
 
-const input = arg(
-  '--input',
-  path.join(__dirname, '../../../bench/spikes/intl/node_modules/make-plural'));
+const input = arg('--input');
+if (!input) {
+  process.stderr.write('usage: gen-plural-data.js --input <folder>/node_modules/make-plural [--out FILE]\n');
+  process.exit(2);
+}
 const output = arg('--out', path.join(__dirname, '../js/plural-data.js'));
 
 /**

@@ -24,7 +24,7 @@
  *   was bumped and the blob is stale" from a broken app into a slower startup.
  *
  *   Which path a build actually takes is a *counted* fact, not an assumed one:
- *   build with -DRNQJS_INTL_COUNTERS=1 and read `intl.sourceLoads`. It must be
+ *   build with -DQJS_INTL_COUNTERS=1 and read `intl.sourceLoads`. It must be
  *   zero in any build that quotes the precompiled startup number.
  *
  * THE SIZE GATE
@@ -70,6 +70,7 @@ function parseArgs(argv) {
   const out = {
     outDir: path.join(HERE, 'cpp', 'generated'),
     qjsc: null,
+    engineQjsc: null,
     /*
      * The source budget. 184 KB of assembled JavaScript source.
      *
@@ -158,6 +159,7 @@ function parseArgs(argv) {
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === '--out') out.outDir = path.resolve(argv[++i]);
     else if (argv[i] === '--qjsc') out.qjsc = path.resolve(argv[++i]);
+    else if (argv[i] === '--engine-qjsc') out.engineQjsc = path.resolve(argv[++i]);
     else if (argv[i] === '--max-source-bytes') out.max = parseInt(argv[++i], 10);
     else if (argv[i] === '--max-blob-bytes') out.maxBlob = parseInt(argv[++i], 10);
     else if (argv[i] === '--no-source') out.embedSource = false;
@@ -277,7 +279,7 @@ function main() {
    * the source is the fallback when JS_ReadObject rejects the blob's
    * BC_VERSION, so a --no-source build whose engine revision moves has no Intl
    * at all instead of a slower one. What it buys is the assembled source's
-   * bytes out of every app binary. -DRNQJS_INTL_COUNTERS=1 and `intl.sourceLoads`
+   * bytes out of every app binary. -DQJS_INTL_COUNTERS=1 and `intl.sourceLoads`
    * is how to find out whether a build was ever using the fallback before
    * turning it off.
    */
@@ -291,8 +293,8 @@ function main() {
 
   let haveBlob = 0;
   let blobBytes = 0;
-  if (args.qjsc) {
-    const tmp = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rnqjs-intl-')), 'intl.bc');
+  if (args.qjsc || args.engineQjsc) {
+    const tmp = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'qjs-intl-')), 'intl.bc');
     /*
      * --strip-source removes each function's embedded source text. It is safe
      * here for the same reason it is safe for a bundle: line numbers, column
@@ -302,8 +304,13 @@ function main() {
      * caller can reach — every function this file exposes is reached through
      * the Intl namespace, and the spec does not define their source text.
      */
-    execFileSync(args.qjsc, ['--strip-source', assembledPath, tmp], { stdio: 'inherit' });
-    const raw = fs.readFileSync(tmp);
+    if (args.engineQjsc) // the engine's own compiler writes the bytecode without a container
+      execFileSync(args.engineQjsc, ['-b', '-s', '-C', '-n', 'qjs:intl', '-o', tmp, assembledPath], { stdio: 'inherit' });
+    else
+      execFileSync(args.qjsc, ['--strip-source', assembledPath, tmp], { stdio: 'inherit' });
+    const raw = args.engineQjsc
+      ? Buffer.concat([Buffer.from(NSBC_MAGIC, 'binary'), Buffer.alloc(4), fs.readFileSync(tmp)])
+      : fs.readFileSync(tmp);
     if (raw.length < NSBC_HEADER_SIZE || raw.slice(0, 8).toString('binary') !== NSBC_MAGIC) {
       process.stderr.write('embed-js: qjsc-ng output is not an NSBCNGS container\n');
       process.exit(1);
@@ -352,7 +359,7 @@ function main() {
 
   fs.writeFileSync(
     path.join(args.outDir, 'IntlBuildConfig.h'),
-    header('IntlBuildConfig', `#define RNQJS_INTL_HAVE_BLOB ${haveBlob}\n`));
+    header('IntlBuildConfig', `#define QJS_INTL_HAVE_BLOB ${haveBlob}\n`));
 
   process.stdout.write(
     `embed-js: source ${sourceBytes} B (budget ${args.max} B, ` +

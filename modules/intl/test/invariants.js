@@ -337,8 +337,8 @@ function ok(label, cond, detail) {
  * project before — and (b) invisible.
  */
 (function implicitFormatterMemo() {
-  var perf = Intl.__rnqjsPerf;
-  ok('Intl.__rnqjsPerf exists', perf && typeof perf.stats === 'function');
+  var perf = Intl.__qjsPerf;
+  ok('Intl.__qjsPerf exists', perf && typeof perf.stats === 'function');
   if (!perf) return;
   perf.reset();
   for (var i = 0; i < 20; i++) (i).toLocaleString('de-DE');
@@ -449,7 +449,7 @@ function ok(label, cond, detail) {
        fast + ' vs ' + slow);
   }
 
-  var perf = Intl.__rnqjsPerf;
+  var perf = Intl.__qjsPerf;
   if (perf) {
     perf.reset();
     var nf = new Intl.NumberFormat('en-US');
@@ -475,7 +475,7 @@ function ok(label, cond, detail) {
  * should fail a test here, not merely get slower somewhere nobody is looking.
  */
 (function newFastPathsAreReached() {
-  var perf = Intl.__rnqjsPerf;
+  var perf = Intl.__qjsPerf;
   if (!perf) return;
 
   /* The exact-double route into the backend. 20 small values with two fraction

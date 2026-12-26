@@ -10,7 +10,7 @@
  *
  * Hand-written JNI between the shared C++ in cpp/ and the Kotlin in
  * src/main/java/com/intl/IntlPlatform.kt, using the small helper in
- * RnqjsJni.h. No fbjni: what this needs from JNI is an env, a cached class
+ * QjsJni.h. No fbjni: what this needs from JNI is an env, a cached class
  * reference, static method calls and string conversion, and that is 200 lines
  * rather than a dependency on React Native's C++ artefacts.
  *
@@ -53,12 +53,12 @@
 #include <string>
 #include <vector>
 
-#include "RnqjsJni.h"
+#include "QjsJni.h"
 
-namespace rnqjs::intl {
+namespace qjs::intl {
 namespace {
 
-namespace jni = rnqjs::jni;
+namespace jni = qjs::jni;
 
 /*
  * The cached class reference and every method id, resolved once at attach.
@@ -474,7 +474,7 @@ class AndroidNumberFormatter final : public NumberFormatter {
    * The measurement that would settle it: one Intl.NumberFormat and 100,000
    * format() calls on a physical mid-range device, timed with
    * `nfFormat(handle, v, decimalString)` against a variant that passes the
-   * double, with Intl.__rnqjsPerf.stats() read at the end to confirm
+   * double, with Intl.__qjsPerf.stats() read at the end to confirm
    * `exactDoubleHits` is non-zero there too.
    */
   bool format(
@@ -1001,7 +1001,7 @@ class AndroidPlatform final : public PlatformDefaults {
 AndroidPlatform g_platform;
 
 }  // namespace
-}  // namespace rnqjs::intl
+}  // namespace qjs::intl
 
 // Folded into the engine .so, so no JNI_OnLoad (only one per library); the
 // JavaVM comes from the JNIEnv of this attach call instead.
@@ -1009,9 +1009,9 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_intl_IntlPlatform_nativeAttach(JNIEnv *e, jobject) {
   JavaVM *vm = nullptr;
   if (e->GetJavaVM(&vm) == JNI_OK) {
-    rnqjs::jni::setVM(vm);
+    qjs::jni::setVM(vm);
   }
-  rnqjs::jni::Env env;
+  qjs::jni::Env env;
   if (!env.valid()) return;
   /*
    * FindClass from *this* call resolves against the app's classloader, because
@@ -1024,11 +1024,11 @@ Java_com_intl_IntlPlatform_nativeAttach(JNIEnv *e, jobject) {
     e->ExceptionClear();
     return;
   }
-  rnqjs::intl::g_m.cls.adopt(env, local);
+  qjs::intl::g_m.cls.adopt(env, local);
   e->DeleteLocalRef(local);
-  rnqjs::intl::resolveMethods(env);
-  if (rnqjs::intl::g_m.ready) {
-    rnqjs::intl::setPlatform(&rnqjs::intl::g_platform);
+  qjs::intl::resolveMethods(env);
+  if (qjs::intl::g_m.ready) {
+    qjs::intl::setPlatform(&qjs::intl::g_platform);
   }
   /*
    * If resolution failed, the platform is deliberately NOT installed and the

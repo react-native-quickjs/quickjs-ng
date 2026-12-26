@@ -111,7 +111,7 @@ if (!fs.existsSync(QJS)) {
   console.error(
     `[intl-bench] engine not found: ${QJS}\n` +
       `Build it with:\n` +
-      `  cmake -B build-rel -DCMAKE_BUILD_TYPE=Release -DRNQJS_INTL_BUILD_CLI=ON \\\n` +
+      `  cmake -B build-rel -DCMAKE_BUILD_TYPE=Release -DQJS_INTL_BUILD_CLI=ON \\\n` +
       `        -DREACT_NATIVE_QUICKJS_DIR=$PWD\n` +
       `  cmake --build build-rel -j8 --target intl-cli-apple`
   );

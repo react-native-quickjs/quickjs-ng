@@ -20,7 +20,7 @@
  * skeletons express all of them directly; the text is what the same ICU
  * renders for the same options.
  *
- * rnqjs_intl_install_desktop_platform() installs it. When no ICU loads it
+ * qjs_intl_install_desktop_platform() installs it. When no ICU loads it
  * installs nothing and the default backend stays in place.
  */
 
@@ -36,7 +36,7 @@
 #include "ICULoader.h"
 #include "IntlPlatform.h"
 
-namespace rnqjs::intl {
+namespace qjs::intl {
 
 namespace {
 
@@ -1393,10 +1393,10 @@ class ICUPlatform final : public PlatformDefaults {
 
 }  // namespace
 
-}  // namespace rnqjs::intl
+}  // namespace qjs::intl
 
-extern "C" void rnqjs_intl_install_desktop_platform() {
-  using namespace rnqjs::intl;
+extern "C" void qjs_intl_install_desktop_platform() {
+  using namespace qjs::intl;
   static ICUPlatform *const platform = []() -> ICUPlatform * {
     F = icu::load();
     return F != nullptr ? new ICUPlatform() : nullptr;

@@ -1,0 +1,32 @@
+/* The language data in the program, as it lies in the file. `@QJS_ICU_DATA_SYMBOL@` is the name under which ICU's own code looks for its data. */
+#if defined(__APPLE__)
+#define SECTION ".const_data\n"
+#define NAME(n) "_" #n
+#define HIDE ".private_extern "
+#elif defined(_WIN32)
+#define SECTION ".section .rdata,\"dr\"\n"
+#if defined(__i386__) || defined(_M_IX86)
+#define NAME(n) "_" #n
+#else
+#define NAME(n) #n
+#endif
+#define HIDE "# "
+#else
+#define SECTION ".section .rodata\n"
+#define NAME(n) #n
+#define HIDE ".hidden "
+#endif
+
+__asm__(SECTION
+        ".globl " NAME(qjs_intl_pack) "\n"
+        HIDE NAME(qjs_intl_pack) "\n"
+        ".globl " NAME(@QJS_ICU_DATA_SYMBOL@) "\n"
+        HIDE NAME(@QJS_ICU_DATA_SYMBOL@) "\n"
+        ".balign 16\n"
+        NAME(qjs_intl_pack) ":\n"
+        NAME(@QJS_ICU_DATA_SYMBOL@) ":\n"
+        ".incbin \"@QJS_INTL_PACK@\"\n"
+        ".byte 0\n"
+        ".text\n");
+
+const unsigned int qjs_intl_pack_size = @QJS_INTL_PACK_SIZE@;

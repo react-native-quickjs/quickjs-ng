@@ -92,7 +92,7 @@ for (var i = 0; i < LOCALES.length; i++) {
   }
 }
 
-print('backend             ' + Intl.__rnqjsBackend());
+print('backend             ' + Intl.__qjsBackend());
 print('cases               ' + total);
 print('round-trip failures ' + roundTripFailures);
 print('coarse fallbacks    ' + coarse + '  (' +
