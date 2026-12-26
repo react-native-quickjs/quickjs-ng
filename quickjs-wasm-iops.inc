@@ -296,6 +296,8 @@ OP(OTHER, jw_other(in, &fp[pc[1].x], pc[1].y, pc[2].x, pc[2].y); FRESH(); GO(3))
 COLD(GCOP, jw_gc_op(in, fp, pc); FRESH(); GO(3))
 #endif
 OP(MEMSIZE, r = size / JW_PAGE; PUT_u(b); GO(2))
+/* a 64-bit address, index or size that needs more than 32 bits traps, or becomes the largest number of 32 bits */
+OP(INDEX, if (unlikely(SL(u, a) >> 32 != 0)) { if (pc[1].k != 0) TRAP(pc[1].k); SL(u, a) = UINT32_MAX; } GO(2))
 /* the next instruction is for the memory whose JWMemRef is at this place in the instance; behind it stands one for the first memory, which is at 0 */
 OP(MEMORY, const JWMemRef *mr = (const JWMemRef *)(const void *)((const uint8_t *)in + pc[1].k); mem = mr->base; size = mr->size; GO(2))
 

@@ -937,6 +937,46 @@ static void check_bound(W *w, uint32_t addr, uint32_t end)
         w->ctab[h] = w->checks.n;
 }
 
+/* The lower half of an i64. */
+static uint32_t narrow(W *w, uint32_t a)
+{
+    uint64_t v;
+
+    if (is64(w, a, &v))
+        return c32(w, (uint32_t)v);
+    if (LIVE(w) && a != JN_NONE && at(w, a)->rep != R_I32 && at(w, a)->rep != R_BOOL)
+        return pure(w, J_LEXT, R_I32, a, JN_NONE, JN_NONE, 0, 0);
+    return a;
+}
+
+/* An address, an index or a size for what `l` describes, as 32 bits. One that needs more is outside every memory and table: it traps, or with
+   `trap` < 0 it becomes the largest number, which nothing can grow by. */
+static uint32_t pop_index(W *w, const JWLimits *l, int trap)
+{
+    uint32_t a, low, high;
+
+    if (!l->wide)
+        return pop(w, JWT_I32);
+    a = pop(w, JWT_I64);
+    low = narrow(w, a);
+    if (!LIVE(w) || a == JN_NONE || low == a)
+        return low;
+    high = bin64(w, JA_SHR, a, c64(w, 32));
+    if (trap < 0)
+        return select_op(w, JWT_I32, narrow(w, high), c32(w, UINT32_MAX), low);
+    if (high != c64(w, 0))
+        trap_if(w, JCC_NE, 1, high, c64(w, 0), trap);
+    return low;
+}
+/* The number of pages or entries, or with `sign` what growing gives. */
+static void numeric(W *w, uint32_t op);
+static void put_size(W *w, const JWLimits *l, uint32_t n, int sign)
+{
+    put(w, JWT_I32, n);
+    if (l->wide)
+        numeric(w, sign ? 0xac : 0xad);
+}
+
 /* The access itself traps, or a check in front of it. */
 static void in_bounds(W *w, uint32_t addr, uint32_t end)
 {
@@ -987,12 +1027,14 @@ static uint32_t memarg(W *w, uint32_t max_align)
 
     w->mem = al & 0x40 ? jw_u32(&w->r) : 0;
     al &= ~0x40u;
-    off = jw_u32(&w->r);
+    if (!stopped(w) && w->mem >= w->m->nmems)
+        bad(w, "unknown memory");
     if (stopped(w))
         return 0;
-    if (w->mem >= w->m->nmems)
-        bad(w, "unknown memory");
-    else if (al >= 32)
+    off = w->m->mems[w->mem].wide ? jw_clamp(jw_u64(&w->r)) : jw_u32(&w->r);
+    if (stopped(w))
+        return 0;
+    if (al >= 32)
         bad(w, "malformed memop flags");
     else if (al > max_align)
         bad(w, "alignment must not be larger than natural");
@@ -1012,8 +1054,11 @@ static uint32_t load_at(W *w, uint32_t a, uint32_t off, int rep, int kind, int l
 }
 static void load(W *w, int t, int kind, int log)
 {
-    uint32_t off = memarg(w, (uint32_t)log), a = pop(w, JWT_I32);
+    uint32_t off = memarg(w, (uint32_t)log), a;
 
+    if (stopped(w))
+        return;
+    a = pop_index(w, &w->m->mems[w->mem], JWTR_MEMORY);
     if (!stopped(w))
         put(w, t, load_at(w, a, off, rep_of(t), kind, log));
 }
@@ -1031,7 +1076,12 @@ static void store_at(W *w, uint32_t a, uint32_t off, uint32_t v, int kind, int l
 }
 static void store(W *w, int t, int kind, int log)
 {
-    uint32_t off = memarg(w, (uint32_t)log), v = pop(w, t), a = pop(w, JWT_I32);
+    uint32_t off = memarg(w, (uint32_t)log), v, a;
+
+    if (stopped(w))
+        return;
+    v = pop(w, t);
+    a = pop_index(w, &w->m->mems[w->mem], JWTR_MEMORY);
 
     store_at(w, a, off, v, kind, log);
 }
@@ -1330,7 +1380,7 @@ static void call_indirect(W *w, int tail)
         return;
     }
     t = &w->m->types[ty];
-    i = pop(w, JWT_I32);
+    i = pop_index(w, &w->m->tables[tab].lim, JWTR_TABLE);
     args = arguments(w, t, &ns);
     if (tail)
         check_tail(w, t);
@@ -2306,11 +2356,7 @@ static void numeric(W *w, uint32_t op)
         switch (op) {
         case 0xa7:                              /* i32.wrap_i64 */
             a = pop(w, JWT_I64);
-            if (is64(w, a, &v64))
-                a = c32(w, (uint32_t)v64);
-            else if (LIVE(w) && a != JN_NONE && at(w, a)->rep != R_I32 && at(w, a)->rep != R_BOOL)
-                a = pure(w, J_LEXT, R_I32, a, JN_NONE, JN_NONE, 0, 0);
-            put(w, JWT_I32, a);
+            put(w, JWT_I32, narrow(w, a));
             break;
         case 0xa8: case 0xa9: case 0xaa: case 0xab: case 0xae: case 0xaf: case 0xb0: case 0xb1: {       /* trunc */
             int wide = op >= 0xae, u;
@@ -2387,9 +2433,18 @@ static int memory_arg(W *w)
     return !stopped(w);
 }
 
+/* The number to copy has 64 bits only when both sides have. */
+static void copy_args(W *w, const JWLimits *to, const JWLimits *from, int trap, uint32_t *a, uint32_t *b, uint32_t *c)
+{
+    *c = pop_index(w, to->wide ? from : to, trap);
+    *b = pop_index(w, from, trap);
+    *a = pop_index(w, to, trap);
+}
+
 static void prefixed(W *w)
 {
     uint32_t op = jw_u32(&w->r), a, b, c, i, j;
+    const JWLimits *l;
     JWVal t;
 
     if (stopped(w))
@@ -2406,7 +2461,7 @@ static void prefixed(W *w)
         i = jw_u32(&w->r);
         if (!memory_arg(w) || !data_arg(w, i))
             return;
-        c = pop(w, JWT_I32), b = pop(w, JWT_I32), a = pop(w, JWT_I32);
+        c = pop(w, JWT_I32), b = pop(w, JWT_I32), a = pop_index(w, &w->m->mems[w->mem], JWTR_MEMORY);
         helper(w, JWH_MEM_INIT, R_NONE, 4, c64(w, (uint64_t)w->mem << 32 | i), a, b, c);
         break;
     case 9:
@@ -2420,13 +2475,14 @@ static void prefixed(W *w)
         i = w->mem;
         if (!memory_arg(w))
             return;
-        c = pop(w, JWT_I32), b = pop(w, JWT_I32), a = pop(w, JWT_I32);
+        copy_args(w, &w->m->mems[i], &w->m->mems[w->mem], JWTR_MEMORY, &a, &b, &c);
         helper(w, JWH_MEM_COPY, R_NONE, 4, a, b, c, c32(w, i << 16 | w->mem));
         break;
     case 11:                                    /* memory.fill */
         if (!memory_arg(w))
             return;
-        c = pop(w, JWT_I32), b = pop(w, JWT_I32), a = pop(w, JWT_I32);
+        l = &w->m->mems[w->mem];
+        c = pop_index(w, l, JWTR_MEMORY), b = pop(w, JWT_I32), a = pop_index(w, l, JWTR_MEMORY);
         helper(w, JWH_MEM_FILL, R_NONE, 4, a, b, c, c32(w, w->mem));
         break;
     case 12:                                    /* table.init */
@@ -2438,7 +2494,7 @@ static void prefixed(W *w)
             bad(w, "type mismatch between a table and its elements");
             return;
         }
-        c = pop(w, JWT_I32), b = pop(w, JWT_I32), a = pop(w, JWT_I32);
+        c = pop(w, JWT_I32), b = pop(w, JWT_I32), a = pop_index(w, &w->m->tables[j].lim, JWTR_TABLE_ACCESS);
         changes(w, j);
         changes(w, i);
         helper(w, JWH_TAB_INIT, R_NONE, 4, c64(w, (uint64_t)i << 32 | j), a, b, c);
@@ -2457,7 +2513,7 @@ static void prefixed(W *w)
             bad(w, "type mismatch between two tables");
             return;
         }
-        c = pop(w, JWT_I32), b = pop(w, JWT_I32), a = pop(w, JWT_I32);
+        copy_args(w, &w->m->tables[i].lim, &w->m->tables[j].lim, JWTR_TABLE_ACCESS, &a, &b, &c);
         changes(w, j);
         changes(w, i);
         helper(w, JWH_TAB_COPY, R_NONE, 4, c64(w, (uint64_t)j << 32 | i), a, b, c);
@@ -2466,21 +2522,23 @@ static void prefixed(W *w)
         i = jw_u32(&w->r);
         if (!table_arg(w, i))
             return;
-        b = pop(w, JWT_I32), a = pop(w, w->m->tables[i].type);
+        l = &w->m->tables[i].lim;
+        b = pop_index(w, l, -1), a = pop(w, w->m->tables[i].type);
         changes(w, i);
-        put(w, JWT_I32, helper(w, JWH_TAB_GROW, R_I32, 3, c32(w, i), a, b, 0));
+        put_size(w, l, helper(w, JWH_TAB_GROW, R_I32, 3, c32(w, i), a, b, 0), 1);
         break;
     case 16:
         i = jw_u32(&w->r);
         if (table_arg(w, i))
-            put(w, JWT_I32, table_size(w, i));
+            put_size(w, &w->m->tables[i].lim, table_size(w, i), 0);
         break;
     case 17:                                    /* table.fill */
         i = jw_u32(&w->r);
         if (!table_arg(w, i))
             return;
         t = w->m->tables[i].type;
-        c = pop(w, JWT_I32), b = pop(w, t), a = pop(w, JWT_I32);
+        l = &w->m->tables[i].lim;
+        c = pop_index(w, l, JWTR_TABLE_ACCESS), b = pop(w, t), a = pop_index(w, l, JWTR_TABLE_ACCESS);
         changes(w, i);
         helper(w, JWH_TAB_FILL, R_NONE, 4, c32(w, i), a, b, c);
         break;
@@ -2815,27 +2873,27 @@ static void body(W *w)
             i = jw_u32(&w->r);
             if (!table_arg(w, i))
                 return;
-            a = pop(w, JWT_I32);
+            a = pop_index(w, &w->m->tables[i].lim, JWTR_TABLE);
             put(w, w->m->tables[i].type, entry(w, i, a, JWTR_TABLE));
             break;
         case 0x26:
             i = jw_u32(&w->r);
             if (!table_arg(w, i))
                 return;
-            b = pop(w, w->m->tables[i].type), a = pop(w, JWT_I32);
+            b = pop(w, w->m->tables[i].type), a = pop_index(w, &w->m->tables[i].lim, JWTR_TABLE);
             changes(w, i);
             helper(w, JWH_TAB_SET, R_NONE, 3, c32(w, i), a, b, 0);
             break;
         case 0x3f:
             if (!memory_arg(w))
                 return;
-            put(w, JWT_I32, bin64(w, JA_SHR, field(w, jw_off_mem(w->m, w->mem) + offsetof(JWMemRef, size), JWM_64, R_PTR), c64(w, 16)));
+            put_size(w, &w->m->mems[w->mem], bin64(w, JA_SHR, field(w, jw_off_mem(w->m, w->mem) + offsetof(JWMemRef, size), JWM_64, R_PTR), c64(w, 16)), 0);
             break;
         case 0x40:
             if (!memory_arg(w))
                 return;
-            a = pop(w, JWT_I32);
-            put(w, JWT_I32, helper(w, JWH_MEM_GROW, R_I32, 2, a, c32(w, w->mem), 0, 0));
+            a = pop_index(w, &w->m->mems[w->mem], -1);
+            put_size(w, &w->m->mems[w->mem], helper(w, JWH_MEM_GROW, R_I32, 2, a, c32(w, w->mem), 0, 0), 1);
             break;
         case 0x41: put(w, JWT_I32, c32(w, (uint32_t)jw_s32(&w->r))); break;
         case 0x42: put(w, JWT_I64, c64(w, (uint64_t)jw_s64(&w->r))); break;

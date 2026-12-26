@@ -81,7 +81,7 @@ typedef struct JWMemory {
     uint8_t *base;
     size_t reserved, size;
     uint32_t max;                   /* pages */
-    uint8_t has_max;
+    uint8_t has_max, wide;
     struct list_head users;         /* JWMemUser */
     JSValue buffer;                 /* of the object */
 } JWMemory;
@@ -89,7 +89,7 @@ typedef struct JWMemory {
 typedef struct JWTable {
     uint32_t refs;                  /* the object, the instances */
     JWVal type;
-    uint8_t has_max;
+    uint8_t has_max, wide;
     uint32_t n, cap, max;
     uint64_t *v;
     uint32_t pairs;                 /* so many JWPairs are behind the entries */
@@ -3012,6 +3012,8 @@ static int jw_check_import(JSContext *ctx, const JWModule *m, uint32_t i, JSValu
 
         if (t == NULL)
             bad = "table import requires a WebAssembly.Table";
+        else if (t->wide != w->lim.wide)
+            bad = "imported table has another type of index";
         else if (t->type != jw_rtype(m, w->type))
             bad = "imported table does not match the expected type";
         else if (t->n < w->lim.min)
@@ -3026,6 +3028,8 @@ static int jw_check_import(JSContext *ctx, const JWModule *m, uint32_t i, JSValu
 
         if (t == NULL)
             bad = "memory import must be a WebAssembly.Memory object";
+        else if (t->wide != w->wide)
+            bad = "memory import has another type of address";
         else if (t->size / JW_PAGE < w->min)
             bad = "memory import has fewer pages than the initial size";
         else if (w->has_max && (!t->has_max || t->max > w->max))
@@ -3164,6 +3168,7 @@ static int jw_make_parts(JSContext *ctx, JWInstance *in)
             mem = jw_memory_new(ctx, m->mems[i].min, m->mems[i].max, m->mems[i].has_max);
             if (mem == NULL)
                 return -1;
+            mem->wide = m->mems[i].wide;
             own->mems[i] = jw_object(ctx, JS_UNDEFINED, JO_MEMORY, mem);
             if (JS_IsException(own->mems[i])) {
                 own->mems[i] = JS_UNDEFINED;
@@ -3191,6 +3196,7 @@ static int jw_make_parts(JSContext *ctx, JWInstance *in)
             t = jw_table_new(ctx, jw_rtype(m, w->type), w->lim.min, w->lim.max, w->lim.has_max, jw_top(w->type) == JWT_EXTERNREF ? (uint64_t)JS_NULL : 0);
             if (t == NULL)
                 return -1;
+            t->wide = w->lim.wide;
             if (jw_top(w->type) == JWT_FUNCREF && !w->shared && !jw_table_pairs(ctx, t, m->nfuncs)) {
                 jw_table_put(ctx->rt, t);
                 return -1;
@@ -3302,6 +3308,14 @@ static int jw_make_exports(JSContext *ctx, JWInstance *in)
     return JS_PreventExtensions(ctx, own->exports) < 0 ? -1 : 0;
 }
 
+/* Where a segment goes. */
+static uint32_t jw_offset(JWInstance *in, JWExpr x, int wide)
+{
+    uint64_t v = jw_const(in, x, NULL);
+
+    return wide ? jw_clamp(v) : (uint32_t)v;
+}
+
 /* Fill tables and memory, and run the start function. */
 static int jw_start(JSContext *ctx, JWInstance *in)
 {
@@ -3313,7 +3327,7 @@ static int jw_start(JSContext *ctx, JWInstance *in)
         const JWElem *e = &m->elems[i];
 
         if (e->mode == JWS_ACTIVE) {
-            at = (uint32_t)jw_const(in, e->at, NULL);
+            at = jw_offset(in, e->at, m->tables[e->table].lim.wide);
             if (!jw_table_init(in, i, e->table, at, 0, e->n)) {
                 jw_throw(ctx, JO_RUNTIME_ERROR, "WebAssembly.Instance(): table initializer %u is out of bounds", i);
                 return -1;
@@ -3326,7 +3340,7 @@ static int jw_start(JSContext *ctx, JWInstance *in)
         const JWMemRef *to;
 
         if (d->mode == JWS_ACTIVE) {
-            at = (uint32_t)jw_const(in, d->at, NULL);
+            at = jw_offset(in, d->at, m->mems[d->mem].wide);
             to = jw_memref(in, d->mem);
             if ((uint64_t)at + d->len > to->size) {
                 jw_throw(ctx, JO_RUNTIME_ERROR, "WebAssembly.Instance(): data segment %u is out of bounds", i);
@@ -3641,11 +3655,25 @@ static JSValue js_wasm_instance_exports(JSContext *ctx, JSValueConst this_val)
     return own != NULL ? js_dup(own->exports) : jw_not_a(ctx, "Instance");
 }
 
-/* A number that has to be a whole one of 32 bits. */
-static int jw_to_u32(JSContext *ctx, JSValueConst v, const char *what, uint32_t *out)
+/* A size or an index as JavaScript has it: a BigInt where the type is i64. */
+static JSValue jw_size(JSContext *ctx, int wide, uint32_t n) { return wide ? JS_NewBigInt64(ctx, n) : js_uint32(n); }
+
+/* A number that has to be a whole one of 32 bits, or with `wide` a BigInt that is not negative. */
+static int jw_to_u32(JSContext *ctx, JSValueConst v, const char *what, int wide, uint32_t *out)
 {
     double d;
+    int64_t i;
 
+    if (wide) {
+        if (JS_ToBigInt64(ctx, &i, v))
+            return -1;
+        if (i < 0) {
+            JS_ThrowTypeError(ctx, "%s must not be negative", what);
+            return -1;
+        }
+        *out = jw_clamp((uint64_t)i);
+        return 0;
+    }
     if (JS_ToFloat64(ctx, &d, v))
         return -1;
     d = isfinite(d) ? trunc(d) : -1;
@@ -3657,13 +3685,30 @@ static int jw_to_u32(JSContext *ctx, JSValueConst v, const char *what, uint32_t 
     return 0;
 }
 
-/* `initial` and `maximum` of a descriptor. */
+/* `address`, `initial` and `maximum` of a descriptor. */
 static int jw_limits(JSContext *ctx, JSValueConst desc, const char *what, uint32_t top, JWLimits *l)
 {
     static const char *const names[2] = { "initial", "maximum" };
     int i;
+    JSValue a = JS_GetPropertyStr(ctx, desc, "address");
 
     memset(l, 0, sizeof(*l));
+    if (JS_IsException(a))
+        return -1;
+    if (!JS_IsUndefined(a)) {
+        const char *s = JS_ToCString(ctx, a);
+
+        JS_FreeValue(ctx, a);
+        if (s == NULL)
+            return -1;
+        l->wide = !strcmp(s, "i64");
+        i = l->wide || !strcmp(s, "i32");
+        JS_FreeCString(ctx, s);
+        if (!i) {
+            JS_ThrowTypeError(ctx, "%s: Property 'address' must be 'i32' or 'i64'", what);
+            return -1;
+        }
+    }
     for (i = 0; i < 2; i++) {
         JSValue v = JS_GetPropertyStr(ctx, desc, names[i]);
         char buf[64];
@@ -3679,14 +3724,14 @@ static int jw_limits(JSContext *ctx, JSValueConst desc, const char *what, uint32
             continue;
         }
         snprintf(buf, sizeof(buf), "%s: Property '%s'", what, names[i]);
-        r = jw_to_u32(ctx, v, buf, i == 0 ? &l->min : &l->max);
+        r = jw_to_u32(ctx, v, buf, l->wide, i == 0 ? &l->min : &l->max);
         JS_FreeValue(ctx, v);
         if (r)
             return -1;
         if (i == 1)
             l->has_max = 1;
     }
-    if (l->min > top || (l->has_max && (l->min > l->max || (top == JW_MAX_PAGES_DECL && l->max > top)))) {
+    if (l->min > top || (l->has_max && (l->min > l->max || (top == JW_MAX_PAGES_DECL && !l->wide && l->max > top)))) {
         JS_ThrowRangeError(ctx, "%s: Property 'initial' or 'maximum' is out of range", what);
         return -1;
     }
@@ -3715,6 +3760,7 @@ static JSValue js_wasm_memory_ctor(JSContext *ctx, JSValueConst new_target, int 
     m = jw_memory_new(ctx, l.min, l.max, l.has_max);
     if (m == NULL)
         return JS_EXCEPTION;
+    m->wide = l.wide;
     v = jw_object(ctx, new_target, JO_MEMORY, m);
     if (JS_IsException(v))
         jw_memory_put(ctx->rt, m);
@@ -3730,12 +3776,12 @@ static JSValue js_wasm_memory_grow(JSContext *ctx, JSValueConst this_val, int ar
     (void)argc;
     if (m == NULL)
         return jw_not_a(ctx, "Memory");
-    if (jw_to_u32(ctx, argv[0], "WebAssembly.Memory.grow(): Argument 0", &n))
+    if (jw_to_u32(ctx, argv[0], "WebAssembly.Memory.grow(): Argument 0", m->wide, &n))
         return JS_EXCEPTION;
     r = jw_memory_grow(ctx, m, n);
     if (r < 0)
         return JS_ThrowRangeError(ctx, "WebAssembly.Memory.grow(): Maximum memory size exceeded");
-    return js_uint32((uint32_t)r);
+    return jw_size(ctx, m->wide, (uint32_t)r);
 }
 
 static JSValue js_wasm_memory_buffer(JSContext *ctx, JSValueConst this_val)
@@ -3792,6 +3838,7 @@ static JSValue js_wasm_table_ctor(JSContext *ctx, JSValueConst new_target, int a
     t = jw_table_new(ctx, type, l.min, l.max, l.has_max, fill);
     if (t == NULL)
         return JS_EXCEPTION;
+    t->wide = l.wide;
     v = jw_object(ctx, new_target, JO_TABLE, t);
     if (JS_IsException(v)) {
         uint32_t i;
@@ -3807,7 +3854,7 @@ static JSValue js_wasm_table_length(JSContext *ctx, JSValueConst this_val)
 {
     JWTable *t = JS_GetOpaque(this_val, ctx->rt->wasm->cls[JO_TABLE]);
 
-    return t != NULL ? js_uint32(t->n) : jw_not_a(ctx, "Table");
+    return t != NULL ? jw_size(ctx, t->wide, t->n) : jw_not_a(ctx, "Table");
 }
 
 enum { JWA_GET, JWA_SET, JWA_GROW };
@@ -3821,7 +3868,7 @@ static JSValue js_wasm_table_op(JSContext *ctx, JSValueConst this_val, int argc,
 
     if (t == NULL)
         return jw_not_a(ctx, "Table");
-    if (jw_to_u32(ctx, argv[0], "WebAssembly.Table: Argument 0", &i))
+    if (jw_to_u32(ctx, argv[0], "WebAssembly.Table: Argument 0", t->wide, &i))
         return JS_EXCEPTION;
     if (magic != JWA_GET && jw_arg(ctx, t->type, argc, argv, 1, &v))
         return JS_EXCEPTION;
@@ -3829,7 +3876,7 @@ static JSValue js_wasm_table_op(JSContext *ctx, JSValueConst this_val, int argc,
         r = jw_table_grow(ctx->rt, t, i, v);
         if (r < 0)
             return JS_ThrowRangeError(ctx, "WebAssembly.Table.grow(): failed to grow table by %u", i);
-        return js_uint32((uint32_t)r);
+        return jw_size(ctx, t->wide, (uint32_t)r);
     }
     if (i >= t->n)
         return JS_ThrowRangeError(ctx, "WebAssembly.Table.%s(): invalid address %u in a table of size %u", magic == JWA_GET ? "get" : "set", i, t->n);
@@ -4323,7 +4370,7 @@ static JSValue js_wasm_exception_get_arg(JSContext *ctx, JSValueConst this_val, 
         return jw_not_a(ctx, "Exception");
     if (t == NULL)
         return JS_ThrowTypeError(ctx, "WebAssembly.Exception.getArg(): Argument 0 must be a WebAssembly tag");
-    if (jw_to_u32(ctx, argv[1], "WebAssembly.Exception.getArg(): Argument 1", &i))
+    if (jw_to_u32(ctx, argv[1], "WebAssembly.Exception.getArg(): Argument 1", 0, &i))
         return JS_EXCEPTION;
     if (x->tag != t)
         return JS_ThrowTypeError(ctx, "WebAssembly.Exception.getArg(): First argument does not match the exception tag");
