@@ -1343,6 +1343,10 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
 
         FB_OR(pc, JF_RAN | (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(nx) == JS_TAG_OBJECT &&
                             jit_map_pairs(JS_VALUE_GET_OBJ(it), JS_VALUE_GET_OBJ(nx)) ? JF_NONNUM : JF_FLOAT));
+        /* the keys or the values of a Map or Set */
+        if (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && (JS_VALUE_GET_OBJ(it)->class_id == JS_CLASS_MAP_ITERATOR || JS_VALUE_GET_OBJ(it)->class_id == JS_CLASS_SET_ITERATOR) &&
+            JS_VALUE_GET_OBJ(it)->u.map_iterator_data->kind != JS_ITERATOR_KIND_KEY_AND_VALUE)
+            FB_OR(pc, JF_BOUNDS);
         break;
     }
     case ROP_to_propkey2: {

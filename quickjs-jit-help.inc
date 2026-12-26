@@ -1878,7 +1878,6 @@ static int jit_instance_of(JSContext *ctx, JSValue a, JSValue b)
 /* k in o for a name and objects without anything special: 0 or 1; -1: not such a case. */
 static int jit_has_name(JSContext *ctx, JSValue k, JSValue o)
 {
-    JSString *s;
     JSObject *p;
     JSProperty *pr;
     JSAtom atom;
@@ -3289,6 +3288,31 @@ static JSValue jh_mapit_next(JSContext *ctx, JSValue it, uint64_t set)
     return jit_out(ctx, v);
 }
 
+/* The iterator `it` of a for-of has come to its end; one that the program never saw is kept for the next loop. */
+static inline void jit_mapit_keep(JSRuntime *rt, JSObject *it)
+{
+    JSValue *spare = &rt->jit->mapit_spare[it->class_id - JS_CLASS_MAP_ITERATOR];
+
+    if (it->u.map_iterator_data->unseen && JS_VALUE_GET_TAG(*spare) == JS_TAG_UNDEFINED)
+        *spare = js_dup(JS_MKPTR(JS_TAG_OBJECT, it));
+}
+
+/* A kept iterator nobody else refers to, or undefined. */
+static JSValue js_jit_map_iterator(JSContext *ctx, int set)
+{
+    JSValue r, *spare;
+
+    if (ctx->rt->jit == NULL)
+        return JS_UNDEFINED;
+    spare = &ctx->rt->jit->mapit_spare[set];
+    r = *spare;
+    if (JS_VALUE_GET_TAG(r) != JS_TAG_OBJECT || JS_REF_COUNT(JS_VALUE_GET_OBJ(r)) != 1 ||
+        JS_VALUE_GET_OBJ(r)->shape->proto != JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_MAP_ITERATOR + set]) || JS_VALUE_GET_OBJ(r)->shape->prop_count != 0)
+        return JS_UNDEFINED;
+    *spare = JS_UNDEFINED;
+    return r;
+}
+
 /* The next key and value of a for-of over a Map's or Set's pairs, whose array is not made. The value is the second result, and the third says
    that something was done. The key is uninitialized at the end. Nothing of the program runs. */
 static JSValue jh_map_pair(JSContext *ctx, JSValue it, JSValue next)
@@ -3306,8 +3330,10 @@ static JSValue jh_map_pair(JSContext *ctx, JSValue it, JSValue next)
         return JS_UNDEFINED;
     mr = js_map_iterator_move(ctx, t->u.map_iterator_data, f->u.cfunc.magic);
     J->step_out[1] = JS_TRUE;
-    if (mr == NULL)
+    if (mr == NULL) {
+        jit_mapit_keep(ctx->rt, t);
         return JS_UNINITIALIZED;
+    }
     J->step_out[0] = f->u.cfunc.magic ? mr->key : mr->value;
     return mr->key;
 }
@@ -3443,6 +3469,13 @@ static void js_jit_forin_rest(JSRuntime *rt)
     for (i = 0; rt->jit != NULL && i < JIT_FORIN_SPARES; i++)
         if (JS_VALUE_GET_TAG(rt->jit->forin_spare[i]) == JS_TAG_OBJECT)
             jit_forin_let_go(rt, JS_VALUE_GET_OBJ(rt->jit->forin_spare[i])->u.for_in_iterator);
+    /* an iterator's prototype would keep its realm */
+    for (i = 0; rt->jit != NULL && i < 2; i++) {
+        JSValue v = rt->jit->mapit_spare[i];
+
+        rt->jit->mapit_spare[i] = JS_UNDEFINED;
+        JS_FreeValueRT(rt, v);
+    }
 }
 
 /* The next name of a for-in over an object that still has the shape the walk began with, as the instruction itself does it. 0: not such a case. */
@@ -3885,6 +3918,8 @@ static JSValue jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue in
 
             J->step_out[0] = index;
             J->step_out[1] = mr == NULL ? JS_UNDEFINED : it;
+            if (mr == NULL)
+                jit_mapit_keep(ctx->rt, t);
             return mr == NULL ? JS_UNINITIALIZED : t->u.map_iterator_data->kind == JS_ITERATOR_KIND_KEY || f->u.cfunc.magic ? mr->key : mr->value;
         }
     }
@@ -4524,7 +4559,7 @@ static void js_jit_fill_helpers(JSJitHelper *h)
     H(K_SLOT_OR, jit_k_slot_or); H(K_NOTE, jit_k_note); H(K_WHOLE, jit_k_whole); H(K_WIDE, jit_k_wide);
     H(NEW_CELL, jh_new_cell); H(CLOSURE, jh_closure); H(LOOSE, jh_loose);
     H(ITER_CURSOR, jh_iter_cursor); H(LEAVE, jh_leave); H(PARK, jh_park); H(LEAVE_ARG, jh_leave_arg); H(GROW, jh_grow); H(ELEM_OR, jh_elem_or); H(HAS_ELEM, jh_has_elem); H(SLOT_OR, jh_slot_or); H(TYPEOF_IS, jh_typeof_is); H(APPLY, jh_apply); H(APPEND, jh_append); H(SPREAD, jh_spread); H(LIST_ADD, jh_list_add); H(ITER_PLAIN, jh_iter_plain); H(RE_MATCH, jh_re_match); H(RE_LIT, jh_re_lit); H(FLAT, jh_flat); H(SLICE, jh_slice); H(SPLICE, jh_splice); H(CONCAT, jh_concat); H(INDEX_OF, jh_index_of); H(SHIFT, jh_shift); H(SUBSTR, jh_substr); H(SUBSTR_HERE, jh_substr_here); H(EVAL_NAME, jh_eval_name); H(STR_HAS, jh_str_has); H(STR_CURSOR, jh_str_cursor); H(PARSE_INT, jh_parse_int); H(REST_PARAM, jh_rest_param); H(ARGS_FROM, jh_args_from); H(DELEGATE, jh_delegate); H(SORT_TAKE, jh_sort_take); H(RE_RUN, jh_re_run); H(ITER_OPEN, jh_iter_open); H(ITER_STEP, jh_iter_step); H(ITER_CLOSE, jh_iter_close); H(CALL_PASSED, jh_call_passed); H(CONSTRUCT_PASSED, jh_construct_passed);
-    H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAPIT_NEXT, jh_mapit_next); H(MAP_PAIR, jh_map_pair); H(MAP_GET, jh_map_get); H(HAS_OWN, jh_has_own); H(HAS_OWN_OF, jh_has_own_of); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IN, jh_in);
+    H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAPIT_NEXT, jh_mapit_next); H(MAP_PAIR, jh_map_pair); H(MAP_STEP, jh_iter_step); H(MAP_GET, jh_map_get); H(HAS_OWN, jh_has_own); H(HAS_OWN_OF, jh_has_own_of); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IN, jh_in);
     H(GET_PRIVATE, jh_get_private); H(PUT_PRIVATE, jh_put_private); H(CHECK_BRAND, jh_check_brand);
     H(DEFINE_PRIVATE, jh_define_private); H(INIT_FIELDS, jh_init_fields);
     H(PUSH, jh_push); H(POP, jh_pop); H(CHAR_AT, jh_char_at); H(FROM_CHAR, jh_from_char); H(EMPTY_STR, jh_empty_str); H(ARR_PRISTINE, jh_arr_pristine);

@@ -1497,6 +1497,7 @@ static int ss_src; static void regvm_fl_roots(JSRuntime *rt, JSRegRootFn fn, voi
 static void js_jit_roots(JSRuntime *rt, JSRegRootFn fn, void *opaque);
 static void js_jit_cells_look(JSRuntime *rt);
 static void js_jit_forin_rest(JSRuntime *rt);
+static JSValue js_jit_map_iterator(JSContext *ctx, int set);
 static void js_jit_cell_listed(JSRuntime *rt, JSVarRef *c);
 static void js_jit_cells_hold(JSRuntime *rt);
 static void js_jit_cells_sweep(JSRuntime *rt);
@@ -31656,6 +31657,9 @@ static int regvm_cursor_realize(JSContext *ctx, JSValue *iter, JSValue *next)
 
 static JSObject *js_gen_iter_next_pristine(JSContext *ctx);
 
+static JSValue regvm_map_iterator(JSContext *ctx, JSValue v);
+static JSValue regvm_iterator_next(JSContext *ctx, JSValue it);
+
 static __exception int regvm_for_of_start(JSContext *ctx, JSValue *regs_sp,
                                           bool is_async)
 {
@@ -31729,12 +31733,14 @@ static __exception int regvm_for_of_start(JSContext *ctx, JSValue *regs_sp,
             return 0;
         }
     }
-    obj = JS_GetIterator(ctx, regs_sp[-1], is_async);
+    obj = !is_async && JS_VALUE_GET_TAG(regs_sp[-1]) == JS_TAG_OBJECT ? regvm_map_iterator(ctx, regs_sp[-1]) : JS_UNINITIALIZED;
+    if (JS_IsUninitialized(obj))
+        obj = JS_GetIterator(ctx, regs_sp[-1], is_async);
     if (JS_IsException(obj))
         return -1;
     regs_sp[-1] = obj;
     REG_ADOPT(ctx->rt, obj);
-    method = JS_GetProperty(ctx, obj, JS_ATOM_next);
+    method = regvm_iterator_next(ctx, obj);
     if (JS_IsException(method))
         return -1;
     regs_sp[0] = method;
@@ -125714,8 +125720,74 @@ static void js_map_mark(JSRuntime *rt, JSValueConst val,
 typedef struct JSMapIteratorData {
     JSValue obj;
     JSIteratorKindEnum kind;
+    bool unseen;                    /* made by a for-of itself: the program has no way to it while the loop runs to its end */
     JSMapRecord *cur_record;
 } JSMapIteratorData;
+
+#if QJS_REGVM
+static JSValue js_create_map_iterator(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
+
+/* The iterator of a for-of over a Map or a Set. */
+static JSValue js_map_iterator_open(JSContext *ctx, JSValueConst map, int magic)
+{
+    JSMapIteratorData *it;
+    JSValue r;
+
+#if QJS_JIT
+    r = js_jit_map_iterator(ctx, magic & 3);
+    if (JS_VALUE_GET_TAG(r) == JS_TAG_OBJECT) {
+        it = JS_VALUE_GET_OBJ(r)->u.map_iterator_data;
+        it->obj = js_dup(map);
+        it->kind = magic >> 2;
+        return r;
+    }
+#endif
+    r = js_create_map_iterator(ctx, map, 0, NULL, magic);
+    if (JS_VALUE_GET_TAG(r) == JS_TAG_OBJECT) {
+        it = JS_VALUE_GET_OBJ(r)->u.map_iterator_data;
+        it->unseen = true;
+    }
+    return r;
+}
+
+/* A Map, a Set or an iterator of one, walked by the engine's own functions: its iterator, without a call. JS_UNINITIALIZED when it is another object,
+   or the program put functions of its own there. */
+static JSValue regvm_map_iterator(JSContext *ctx, JSValue v)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(v), *f;
+    JSLookEntry *e;
+    int own = p->class_id == JS_CLASS_MAP_ITERATOR || p->class_id == JS_CLASS_SET_ITERATOR;
+
+    if (!own && p->class_id != JS_CLASS_MAP && p->class_id != JS_CLASS_SET)
+        return JS_UNINITIALIZED;
+    e = js_look(ctx->rt, p, JS_ATOM_Symbol_iterator);
+    if (e == NULL || e->kind != JS_LOOK_DATA || JS_VALUE_GET_TAG(js_look_prop(e, p)->u.value) != JS_TAG_OBJECT)
+        return JS_UNINITIALIZED;
+    f = JS_VALUE_GET_OBJ(js_look_prop(e, p)->u.value);
+    if (f->class_id != JS_CLASS_C_FUNCTION || f->u.cfunc.realm != ctx)
+        return JS_UNINITIALIZED;
+    if (own) {
+        p->u.map_iterator_data->unseen = false;
+        return f->u.cfunc.c_function.generic == js_iterator_proto_iterator ? js_dup(v) : JS_UNINITIALIZED;
+    }
+    if (f->u.cfunc.c_function.generic_magic != js_create_map_iterator || (f->u.cfunc.magic & 3) != p->class_id - JS_CLASS_MAP)
+        return JS_UNINITIALIZED;
+    return js_map_iterator_open(ctx, v, f->u.cfunc.magic);
+}
+
+/* The property `next` of an iterator that a for-of starts with. */
+static JSValue regvm_iterator_next(JSContext *ctx, JSValue it)
+{
+    if (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && !JS_VALUE_GET_OBJ(it)->is_exotic) {
+        JSObject *p = JS_VALUE_GET_OBJ(it);
+        JSLookEntry *e = js_look(ctx->rt, p, JS_ATOM_next);
+
+        if (e != NULL && e->kind == JS_LOOK_DATA)
+            return js_dup(js_look_prop(e, p)->u.value);
+    }
+    return JS_GetProperty(ctx, it, JS_ATOM_next);
+}
+#endif
 
 static void js_map_iterator_finalizer(JSRuntime *rt, JSValueConst val)
 {
@@ -125775,6 +125847,7 @@ static JSValue js_create_map_iterator(JSContext *ctx, JSValueConst this_val,
     it = (JSMapIteratorData *)((JSProperty *)((uint8_t *)p + js_object_body_size(p->class_id)) + p->prop_inline_cap);
     it->obj = js_dup(this_val);
     it->kind = kind;
+    it->unseen = false;
     it->cur_record = NULL;
     p->u.map_iterator_data = it;
     return enum_obj;
