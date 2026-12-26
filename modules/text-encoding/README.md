@@ -1,24 +1,18 @@
-# @react-native-quickjs/text-encoding
+# text-encoding
 
-[![npm](https://img.shields.io/npm/v/@react-native-quickjs/text-encoding?color=cb3837)](https://www.npmjs.com/package/@react-native-quickjs/text-encoding)
+`TextEncoder` and `TextDecoder` of [WHATWG Encoding](https://encoding.spec.whatwg.org/), over `quickjs.h` alone.
 
-`TextEncoder` and `TextDecoder`, per [WHATWG Encoding][spec], as direct QuickJS bindings.
+```c
+#include "quickjs-text-encoding.h"
+qjs_text_encoding_install(ctx);
+```
 
-Hermes provides both, so an app moving to QuickJS expects them. Without them a
-bundle either carries a JavaScript polyfill -- the encoder is a per-character
-loop over a growing array -- or fails outright: Expo's development client reads
-`TextEncoder` while loading, before any app code runs.
+Build it with `-DQJS_BUILD_TEXT_ENCODING=ON` and link `qjs_text_encoding`.
 
-`@react-native-quickjs/quickjs` depends on this package, so an app gets it
-without asking.
+- `TextDecoder` knows UTF-8, UTF-16 (both byte orders) and windows-1252, which is what the labels `latin1` and `ascii` mean, each with `fatal`,
+  `ignoreBOM` and `stream`. Any other label is a `RangeError`, unless the host adds decoders (`qjs_text_encoding_set_decoders`). `modules/intl` has
+  them in the flavor `compressed`.
+- An unpaired surrogate is encoded as U+FFFD; it is no error.
+- `encodeInto` stops in front of a character for which there is no room.
 
-## Behaviour worth knowing
-
-- An unpaired surrogate encodes as U+FFFD; it is not an error.
-- A leading byte order mark is stripped unless `ignoreBOM` is set.
-- `fatal: true` throws a `TypeError` on ill-formed input; otherwise ill-formed
-  sequences decode to U+FFFD.
-- `encodeInto` stops on a character boundary, so a destination too small for the
-  next character consumes nothing rather than writing a partial sequence.
-
-[spec]: https://encoding.spec.whatwg.org/
+In React Native this is the package `@react-native-quickjs/text-encoding`.

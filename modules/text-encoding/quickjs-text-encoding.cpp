@@ -5,19 +5,18 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include "TextEncodingModule.h"
+#include "quickjs-text-encoding.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include "QuickJSModuleNative.h"
+#include <new>
 
-namespace rnqjs::textencoding {
-
-namespace jsi = facebook::jsi;
+namespace qjs::textencoding {
 
 namespace {
 
@@ -151,24 +150,22 @@ void utf8EncodeInto(
 }
 
 /*
- * Decodes UTF-8 to UTF-16 following the WHATWG Encoding error handling: every
- * maximal subpart of an ill-formed sequence produces one U+FFFD, overlong forms
- * and surrogate code points are errors, and the maximum is U+10FFFF.
+ * Decodes UTF-8 to UTF-16 with the error handling of WHATWG Encoding: every maximal part of an ill-formed sequence that could begin a character
+ * gives one U+FFFD. What the second byte may be depends on the first: that is what keeps out overlong forms, surrogates and everything above
+ * U+10FFFF, and it decides where the next character begins.
  *
- * Getting this exactly right matters more than it looks. A decoder that emits
- * one U+FFFD per bad *byte* rather than per maximal subpart passes casual
- * testing and fails the Web Platform Tests, and worse, silently disagrees with
- * every other implementation on network data.
+ * An incomplete character at the end is left alone if `more` input can follow: *used says how many bytes were decoded.
  *
- * Returns false if `fatal` and the input is ill-formed.
+ * False: `fatal`, and the input is ill-formed.
  */
 bool utf8Decode(
-    const uint8_t *in, size_t len, bool fatal, std::u16string &out) {
+    const uint8_t *in, size_t len, bool fatal, bool more, std::u16string &out,
+    size_t *used) {
   size_t i = 0;
   out.reserve(len);
 
   while (i < len) {
-    uint8_t b0 = in[i];
+    const uint8_t b0 = in[i];
 
     if (b0 < 0x80) {
       out.push_back(static_cast<char16_t>(b0));
@@ -176,53 +173,37 @@ bool utf8Decode(
       continue;
     }
 
-    // Determine the sequence length and the code point's lower bound, which is
-    // what makes overlong encodings detectable.
-    int extra;
-    uint32_t cp;
-    uint32_t lowerBound;
-    if ((b0 & 0xE0) == 0xC0) {
+    int extra = 0;
+    uint32_t cp = 0;
+    uint8_t low = 0x80, high = 0xBF; /* of the second byte */
+    if (b0 >= 0xC2 && b0 <= 0xDF) {
       extra = 1;
       cp = b0 & 0x1F;
-      lowerBound = 0x80;
-    } else if ((b0 & 0xF0) == 0xE0) {
+    } else if (b0 >= 0xE0 && b0 <= 0xEF) {
       extra = 2;
       cp = b0 & 0x0F;
-      lowerBound = 0x800;
-    } else if ((b0 & 0xF8) == 0xF0) {
+      if (b0 == 0xE0) low = 0xA0;
+      if (b0 == 0xED) high = 0x9F;
+    } else if (b0 >= 0xF0 && b0 <= 0xF4) {
       extra = 3;
       cp = b0 & 0x07;
-      lowerBound = 0x10000;
-    } else {
-      // Continuation byte or 0xF8..0xFF: never a valid leader.
-      if (fatal) return false;
-      out.push_back(static_cast<char16_t>(kReplacementChar));
-      i++;
-      continue;
+      if (b0 == 0xF0) low = 0x90;
+      if (b0 == 0xF4) high = 0x8F;
     }
 
-    // Consume continuation bytes, stopping at the first byte that is not one.
-    // Stopping rather than skipping is what makes this "maximal subpart":
-    // the offending byte gets re-examined as a potential leader.
-    int consumed = 0;
-    bool bad = false;
-    for (int k = 1; k <= extra; k++) {
-      if (i + k >= len || (in[i + k] & 0xC0) != 0x80) {
-        bad = true;
-        break;
-      }
-      cp = (cp << 6) | (in[i + k] & 0x3F);
-      consumed++;
+    int k = 0;
+    while (k < extra && i + 1 + k < len && in[i + 1 + k] >= low &&
+           in[i + 1 + k] <= high) {
+      cp = (cp << 6) | (in[i + 1 + k] & 0x3F);
+      low = 0x80;
+      high = 0xBF;
+      k++;
     }
-
-    if (bad || cp < lowerBound || cp > 0x10FFFF ||
-        (cp >= 0xD800 && cp <= 0xDFFF)) {
+    if (extra != 0 && k < extra && i + 1 + k == len && more) break;
+    if (extra == 0 || k < extra) {
       if (fatal) return false;
       out.push_back(static_cast<char16_t>(kReplacementChar));
-      // Advance past the leader plus whatever continuation bytes we did
-      // consume, so the next iteration resumes at the first byte that broke
-      // the sequence.
-      i += 1 + static_cast<size_t>(consumed);
+      i += 1 + static_cast<size_t>(k);
       continue;
     }
 
@@ -235,8 +216,109 @@ bool utf8Decode(
     }
     i += 1 + static_cast<size_t>(extra);
   }
+  *used = i;
   return true;
 }
+
+/* The same for UTF-16. */
+bool utf16Decode(
+    const uint8_t *in, size_t len, bool big, bool fatal, bool more,
+    std::u16string &out, size_t *used) {
+  size_t i = 0;
+  auto unit = [&](size_t at) -> uint32_t {
+    return big ? (in[at] << 8) | in[at + 1] : in[at] | (in[at + 1] << 8);
+  };
+
+  out.reserve(len / 2 + 1);
+  while (i + 1 < len) {
+    const uint32_t c = unit(i);
+    if (c < 0xD800 || c > 0xDFFF) {
+      out.push_back(static_cast<char16_t>(c));
+      i += 2;
+      continue;
+    }
+    if (c < 0xDC00) {
+      if (i + 3 >= len) {
+        if (more) break;
+        /* half a pair, with or without the odd byte behind it, is one error */
+        if (fatal) return false;
+        out.push_back(static_cast<char16_t>(kReplacementChar));
+        *used = len;
+        return true;
+      }
+      const uint32_t d = unit(i + 2);
+      if (d >= 0xDC00 && d <= 0xDFFF) {
+        out.push_back(static_cast<char16_t>(c));
+        out.push_back(static_cast<char16_t>(d));
+        i += 4;
+        continue;
+      }
+    }
+    if (fatal) return false;
+    out.push_back(static_cast<char16_t>(kReplacementChar));
+    i += 2;
+  }
+  if (i < len && !more) {
+    if (fatal) return false;
+    out.push_back(static_cast<char16_t>(kReplacementChar));
+    i = len;
+  }
+  *used = i;
+  return true;
+}
+
+/* windows-1252, which the labels of Latin-1 and ASCII mean too: 0x80 to 0x9F, the others are their own code points. */
+const uint16_t kWindows1252[32] = {
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+};
+
+// --- encodings -------------------------------------------------------------
+
+enum class Encoding : uint8_t { Utf8, Utf16le, Utf16be, Windows1252, Other };
+
+struct Label {
+  const char *label;
+  Encoding encoding;
+};
+const Label kLabels[] = {
+    {"utf-8", Encoding::Utf8},
+    {"utf8", Encoding::Utf8},
+    {"unicode-1-1-utf-8", Encoding::Utf8},
+    {"unicode11utf8", Encoding::Utf8},
+    {"unicode20utf8", Encoding::Utf8},
+    {"x-unicode20utf8", Encoding::Utf8},
+    {"utf-16le", Encoding::Utf16le},
+    {"utf-16", Encoding::Utf16le},
+    {"csunicode", Encoding::Utf16le},
+    {"iso-10646-ucs-2", Encoding::Utf16le},
+    {"ucs-2", Encoding::Utf16le},
+    {"unicode", Encoding::Utf16le},
+    {"unicodefeff", Encoding::Utf16le},
+    {"utf-16be", Encoding::Utf16be},
+    {"unicodefffe", Encoding::Utf16be},
+    {"windows-1252", Encoding::Windows1252},
+    {"ansi_x3.4-1968", Encoding::Windows1252},
+    {"ascii", Encoding::Windows1252},
+    {"cp1252", Encoding::Windows1252},
+    {"cp819", Encoding::Windows1252},
+    {"csisolatin1", Encoding::Windows1252},
+    {"ibm819", Encoding::Windows1252},
+    {"iso-8859-1", Encoding::Windows1252},
+    {"iso-ir-100", Encoding::Windows1252},
+    {"iso8859-1", Encoding::Windows1252},
+    {"iso88591", Encoding::Windows1252},
+    {"iso_8859-1", Encoding::Windows1252},
+    {"iso_8859-1:1987", Encoding::Windows1252},
+    {"l1", Encoding::Windows1252},
+    {"latin1", Encoding::Windows1252},
+    {"us-ascii", Encoding::Windows1252},
+    {"x-cp1252", Encoding::Windows1252},
+};
+
+const QJSTextDecoders *g_decoders;
 
 // --- reading arguments -----------------------------------------------------
 
@@ -323,14 +405,24 @@ const uint16_t *readUtf16(JSContext *ctx, JSValueConst value, size_t &count) {
 JSClassID encoderClassId;
 JSClassID decoderClassId;
 
-/// TextDecoder is the one with state: the two flags fixed at construction.
+/// What a TextDecoder is made with, and what a call with `stream` leaves for the next.
 struct DecoderState {
   bool fatal;
   bool ignoreBOM;
+  Encoding encoding;
+  bool bomSeen;     /* the beginning of the stream has been looked at */
+  uint8_t nPending; /* the bytes of an incomplete character or byte order mark */
+  uint8_t pending[4];
+  char name[24];
+  void *other; /* the host's decoder, for Encoding::Other */
 };
 
 void decoderFinalizer(JSRuntime *rt, JSValue value) {
-  js_free_rt(rt, JS_GetOpaque(value, decoderClassId));
+  auto *state =
+      static_cast<DecoderState *>(JS_GetOpaque(value, decoderClassId));
+  if (state != nullptr && state->other != nullptr)
+    g_decoders->close(state->other);
+  js_free_rt(rt, state);
 }
 
 JSClassDef encoderClass = {"TextEncoder", nullptr, nullptr, nullptr, nullptr};
@@ -427,25 +519,59 @@ JSValue encoderEncodeInto(
 
 JSValue decoderConstruct(
     JSContext *ctx, JSValueConst newTarget, int argc, JSValueConst *argv) {
-  // Only UTF-8 is supported, so an unknown label is a RangeError rather than a
-  // silent mis-decode. The spec's own label table is far larger; every entry
-  // this refuses is one this module could not have decoded anyway.
+  Encoding encoding = Encoding::Utf8;
+  char name[24] = "utf-8";
+  void *other = nullptr;
+
   if (argc > 0 && !JS_IsUndefined(argv[0])) {
-    const char *label = JS_ToCString(ctx, argv[0]);
-    if (label == nullptr) {
+    size_t n = 0;
+    const char *text = JS_ToCStringLen(ctx, &n, argv[0]);
+    if (text == nullptr) {
       return JS_EXCEPTION;
     }
-    const bool utf8 = strcmp(label, "utf-8") == 0 ||
-                      strcmp(label, "utf8") == 0 ||
-                      strcmp(label, "unicode-1-1-utf-8") == 0;
-    if (!utf8) {
-      JSValue error = JS_ThrowRangeError(
-          ctx, "TextDecoder only supports utf-8, got '%s'", label);
-      JS_FreeCString(ctx, label);
-      return error;
+    auto space = [](char c) {
+      return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r';
+    };
+    size_t from = 0;
+    while (from < n && space(text[from])) from++;
+    while (n > from && space(text[n - 1])) n--;
+    std::string label(text + from, n - from);
+    for (char &c : label)
+      if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    JS_FreeCString(ctx, text);
+
+    bool known = false;
+    for (const Label &l : kLabels) {
+      if (label != l.label) continue;
+      known = true;
+      encoding = l.encoding;
+      strcpy(
+          name, encoding == Encoding::Utf8      ? "utf-8"
+                : encoding == Encoding::Utf16le ? "utf-16le"
+                : encoding == Encoding::Utf16be ? "utf-16be"
+                                                : "windows-1252");
     }
-    JS_FreeCString(ctx, label);
+    if (!known && g_decoders != nullptr) {
+      const char *proper = nullptr;
+      other = g_decoders->open(label.c_str(), &proper);
+      if (other != nullptr) {
+        known = true;
+        encoding = Encoding::Other;
+        snprintf(name, sizeof(name), "%s", proper);
+      }
+    }
+    if (!known) {
+      return JS_ThrowRangeError(
+          ctx, "The encoding label provided ('%s') is invalid", label.c_str());
+    }
   }
+  /* closes the host's decoder on every way out but the last */
+  struct Close {
+    void *d;
+    ~Close() {
+      if (d != nullptr) g_decoders->close(d);
+    }
+  } close{other};
 
   bool fatal = false;
   bool ignoreBOM = false;
@@ -481,17 +607,21 @@ JSValue decoderConstruct(
     JS_FreeValue(ctx, self);
     return JS_EXCEPTION;
   }
+  memset(state, 0, sizeof(*state));
   state->fatal = fatal;
   state->ignoreBOM = ignoreBOM;
+  state->encoding = encoding;
+  memcpy(state->name, name, sizeof(name));
+  state->other = other;
+  close.d = nullptr;
   JS_SetOpaque(self, state);
   return self;
 }
 
 JSValue decoderEncoding(JSContext *ctx, JSValueConst thisVal) {
-  if (JS_GetOpaque2(ctx, thisVal, decoderClassId) == nullptr) {
-    return JS_EXCEPTION;
-  }
-  return JS_NewString(ctx, "utf-8");
+  auto *state =
+      static_cast<DecoderState *>(JS_GetOpaque2(ctx, thisVal, decoderClassId));
+  return state == nullptr ? JS_EXCEPTION : JS_NewString(ctx, state->name);
 }
 
 JSValue decoderFatal(JSContext *ctx, JSValueConst thisVal) {
@@ -513,49 +643,107 @@ JSValue decoderDecode(
   if (state == nullptr) {
     return JS_EXCEPTION;
   }
-  if (argc == 0 || JS_IsUndefined(argv[0])) {
-    return JS_NewString(ctx, "");
+
+  bool stream = false;
+  if (argc > 1 && JS_IsObject(argv[1])) {
+    JSValue value = JS_GetPropertyStr(ctx, argv[1], "stream");
+    if (JS_IsException(value)) {
+      return value;
+    }
+    stream = JS_ToBool(ctx, value) > 0;
+    JS_FreeValue(ctx, value);
   }
 
   const uint8_t *bytes = nullptr;
   size_t len = 0;
-  if (!readBytes(ctx, argv[0], bytes, len)) {
+  if (argc > 0 && !JS_IsUndefined(argv[0]) &&
+      !readBytes(ctx, argv[0], bytes, len)) {
     return JS_ThrowTypeError(
         ctx, "TextDecoder.decode expects an ArrayBuffer or a view");
   }
 
-  // A leading byte order mark is stripped unless ignoreBOM was requested.
-  if (!state->ignoreBOM && len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB &&
-      bytes[2] == 0xBF) {
-    bytes += 3;
-    len -= 3;
+  /* What the last call left comes first. */
+  std::vector<uint8_t> joined;
+  if (state->nPending != 0) {
+    joined.reserve(state->nPending + len);
+    joined.assign(state->pending, state->pending + state->nPending);
+    if (len != 0) joined.insert(joined.end(), bytes, bytes + len);
+    bytes = joined.data();
+    len = joined.size();
+    state->nPending = 0;
   }
 
-  /*
-   * Pure ASCII needs no decoding: the bytes are already the string, and
-   * JS_NewStringLen picks the narrowest representation the engine has.
-   *
-   * The UTF-16 path below cannot do that. JS_NewStringUTF16 calls
-   * js_alloc_string(ctx, len, 1) unconditionally, so it hands back a wide
-   * string even for text that is entirely ASCII -- twice the memory, and every
-   * later operation on that string works on the wide form. Worth a scan to
-   * avoid, since app strings and JSON are overwhelmingly this case.
-   */
-  bool ascii = true;
-  for (size_t i = 0; i < len; i++) {
-    if (bytes[i] >= 0x80) {
-      ascii = false;
-      break;
+  /* A byte order mark at the start of the stream is left out unless ignoreBOM was asked for. */
+  if (!state->bomSeen && state->encoding != Encoding::Windows1252 &&
+      state->encoding != Encoding::Other) {
+    static const uint8_t marks[3][3] = {
+        {0xEF, 0xBB, 0xBF}, {0xFF, 0xFE, 0}, {0xFE, 0xFF, 0}};
+    const uint8_t *mark = marks[static_cast<int>(state->encoding)];
+    const size_t n = state->encoding == Encoding::Utf8 ? 3 : 2;
+    if (len < n && stream && (len == 0 || memcmp(bytes, mark, len) == 0)) {
+      /* may still become one */
+      if (len != 0) memcpy(state->pending, bytes, len);
+      state->nPending = static_cast<uint8_t>(len);
+      return JS_NewString(ctx, "");
+    }
+    if (len >= n && memcmp(bytes, mark, n) == 0 && !state->ignoreBOM) {
+      bytes += n;
+      len -= n;
     }
   }
-  if (ascii) {
-    return JS_NewStringLen(ctx, reinterpret_cast<const char *>(bytes), len);
+  state->bomSeen = stream;
+
+  /*
+   * ASCII needs no decoding: the bytes are the string, and it is stored in 8 bits for each character. JS_NewStringUTF16 always makes one of 16 bits.
+   * Most text and JSON of an app is this case.
+   */
+  if (state->encoding == Encoding::Utf8 ||
+      state->encoding == Encoding::Windows1252) {
+    size_t i = 0;
+    while (i < len && bytes[i] < 0x80) i++;
+    if (i == len) {
+      return JS_NewStringLen(ctx, reinterpret_cast<const char *>(bytes), len);
+    }
   }
 
   std::u16string out;
-  if (!utf8Decode(bytes, len, state->fatal, out)) {
+  size_t used = len;
+  bool ok = true;
+  switch (state->encoding) {
+    case Encoding::Utf8:
+      ok = utf8Decode(bytes, len, state->fatal, stream, out, &used);
+      break;
+    case Encoding::Utf16le:
+    case Encoding::Utf16be:
+      ok = utf16Decode(
+          bytes, len, state->encoding == Encoding::Utf16be, state->fatal,
+          stream, out, &used);
+      break;
+    case Encoding::Windows1252:
+      out.resize(len);
+      for (size_t i = 0; i < len; i++)
+        out[i] = static_cast<char16_t>(
+            (bytes[i] & 0xE0) == 0x80 ? kWindows1252[bytes[i] & 0x1F]
+                                      : bytes[i]);
+      break;
+    case Encoding::Other:
+      ok = g_decoders->decode(
+          state->other, bytes, len, state->fatal, !stream,
+          [](void *to, const uint16_t *units, size_t n) {
+            static_cast<std::u16string *>(to)->append(
+                reinterpret_cast<const char16_t *>(units), n);
+          },
+          &out);
+      break;
+  }
+  if (!ok) {
+    state->bomSeen = false;
     return JS_ThrowTypeError(
-        ctx, "The encoded data was not valid for encoding utf-8");
+        ctx, "The encoded data was not valid for encoding %s", state->name);
+  }
+  if (used < len) {
+    state->nPending = static_cast<uint8_t>(len - used);
+    memcpy(state->pending, bytes + used, len - used);
   }
   return JS_NewStringUTF16(
       ctx, reinterpret_cast<const uint16_t *>(out.data()), out.size());
@@ -580,69 +768,57 @@ const JSCFunctionListEntry decoderProto[] = {
         "[Symbol.toStringTag]", "TextDecoder", JS_PROP_CONFIGURABLE),
 };
 
-/// Registers one class and puts its constructor on the global object.
-void defineClass(
+/// Registers one class and puts its constructor on the global object, where it is not enumerable. False: an exception is pending.
+bool defineClass(
     JSContext *ctx, JSValueConst global, JSClassID classId,
     const JSClassDef &def, JSCFunction *construct, const char *name,
-    int argLength, const JSCFunctionListEntry *proto, size_t protoCount) {
-  JS_NewClass(JS_GetRuntime(ctx), classId, &def);
+    const JSCFunctionListEntry *proto, size_t protoCount) {
+  JSRuntime *rt = JS_GetRuntime(ctx);
 
+  if (!JS_IsRegisteredClass(rt, classId) && JS_NewClass(rt, classId, &def) < 0)
+    return false;
   JSValue prototype = JS_NewObject(ctx);
-  JS_SetPropertyFunctionList(
-      ctx, prototype, proto, static_cast<int>(protoCount));
-
-  JSValue constructor = JS_NewCFunction2(
-      ctx, construct, name, argLength, JS_CFUNC_constructor, 0);
+  if (JS_IsException(prototype)) return false;
+  JSValue constructor =
+      JS_NewCFunction2(ctx, construct, name, 0, JS_CFUNC_constructor, 0);
+  if (JS_IsException(constructor) ||
+      JS_SetPropertyFunctionList(
+          ctx, prototype, proto, static_cast<int>(protoCount)) < 0) {
+    JS_FreeValue(ctx, constructor);
+    JS_FreeValue(ctx, prototype);
+    return false;
+  }
   JS_SetConstructor(ctx, constructor, prototype);
   JS_SetClassProto(ctx, classId, prototype);
-
-  JS_SetPropertyStr(ctx, global, name, constructor);
+  return JS_DefinePropertyValueStr(
+             ctx, global, name, constructor,
+             JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) >= 0;
 }
 
 }  // namespace
 
-void install(jsi::Runtime &rt) {
-  // The one place this module touches JSI: the runtime is how the installer
-  // reaches the engine. Everything past this line is the engine's own API.
-  //
-  // On a runtime that is not ours there is no context to bind to, so nothing
-  // is installed and whatever polyfill the bundle carries stays in place --
-  // better than replacing it with something slower.
-  JSContext *ctx = qjs::contextFromRuntime(rt);
-  if (ctx == nullptr) {
-    return;
-  }
+}  // namespace qjs::textencoding
+
+extern "C" int qjs_text_encoding_install(JSContext *ctx) {
+  using namespace qjs::textencoding;
 
   JS_NewClassID(JS_GetRuntime(ctx), &encoderClassId);
   JS_NewClassID(JS_GetRuntime(ctx), &decoderClassId);
 
   JSValue global = JS_GetGlobalObject(ctx);
-  defineClass(
-      ctx, global, encoderClassId, encoderClass, encoderConstruct,
-      "TextEncoder", 0, encoderProto,
-      sizeof(encoderProto) / sizeof(encoderProto[0]));
-  defineClass(
-      ctx, global, decoderClassId, decoderClass, decoderConstruct,
-      "TextDecoder", 0, decoderProto,
-      sizeof(decoderProto) / sizeof(decoderProto[0]));
+  const bool ok =
+      defineClass(
+          ctx, global, encoderClassId, encoderClass, encoderConstruct,
+          "TextEncoder", encoderProto,
+          sizeof(encoderProto) / sizeof(encoderProto[0])) &&
+      defineClass(
+          ctx, global, decoderClassId, decoderClass, decoderConstruct,
+          "TextDecoder", decoderProto,
+          sizeof(decoderProto) / sizeof(decoderProto[0]));
   JS_FreeValue(ctx, global);
+  return ok ? 0 : -1;
 }
 
-}  // namespace rnqjs::textencoding
-
-/*
- * The symbol the generated module registry calls by name.
- *
- * Both registration routes exist on purpose. The static initializer below is
- * convenient and works for a shared library; this explicit entry point is what
- * survives a static-library link, where the linker is entitled to drop an
- * object file nothing references -- leaving the module compiled, linked, and
- * silently installing nothing. Registration is deduplicated by name, so a
- * module reached by both routes installs exactly once.
- */
-extern "C" void textEncoding_install(facebook::jsi::Runtime &runtime) {
-  rnqjs::textencoding::install(runtime);
+extern "C" void qjs_text_encoding_set_decoders(const QJSTextDecoders *d) {
+  qjs::textencoding::g_decoders = d;
 }
-
-QJS_REGISTER_MODULE(
-    "react-native-quickjs-text-encoding", rnqjs::textencoding::install)
