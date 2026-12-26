@@ -32032,7 +32032,7 @@ static __exception int regvm_for_of_start(JSContext *ctx, JSValue *regs_sp,
     /* a pristine Array with no `return` anywhere on its iterator chain: a cursor, no iterator object */
     if (!is_async && JS_VALUE_GET_TAG(regs_sp[-1]) == JS_TAG_OBJECT &&
         JS_VALUE_GET_OBJ(regs_sp[-1])->class_id == JS_CLASS_ARRAY &&
-        JS_VALUE_GET_OBJ(regs_sp[-1])->fast_array &&
+        (JS_VALUE_GET_OBJ(regs_sp[-1])->fast_array || js_array_is_frozen(JS_VALUE_GET_OBJ(regs_sp[-1]))) &&
         js_array_iteration_plain(ctx, JS_VALUE_GET_OBJ(regs_sp[-1]), &alen) &&
         !js_array_iter_return_possible(ctx)) {
         obj = js_dup(regs_sp[-1]);
@@ -32149,6 +32149,10 @@ static __exception int regvm_for_of_next(JSContext *ctx, JSValue *regs_sp,
                 done = 0;
             } else if (ap->fast_array && idx < ap->u.array.count && js_array_lacks(ctx, ap, idx)) {
                 e->pc = idx + 1;    /* undefined */
+                done = 0;
+            } else if (js_array_is_frozen(ap) && idx < js_array_held(ap)) {
+                value = js_dup(JS_ARR_VALS_RD(ap)[idx]);
+                e->pc = idx + 1;
                 done = 0;
             } else if (js_get_length32(ctx, &len, regs_sp[offset])) {
                 value = JS_EXCEPTION;
@@ -32538,13 +32542,13 @@ static bool js_array_iteration_pristine(JSContext *ctx, JSObject *arr)
 static bool js_array_iteration_plain(JSContext *ctx, JSObject *arr, uint32_t *plen)
 {
     JSObject *ap = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]);
-    uint32_t len;
+    uint32_t len, held = js_array_held(arr);
 
     if (arr->shape->proto != ap || arr->shape->prop_count != 1 || JS_VALUE_GET_TAG(arr->prop[0].u.value) != JS_TAG_INT)
         return false;
     *plen = len = (uint32_t)JS_VALUE_GET_INT(arr->prop[0].u.value);
-    if ((arr->holey || len != arr->u.array.count) &&
-        (!ctx->std_array_prototype || len < arr->u.array.count || (len - arr->u.array.count > JS_ARRAY_HOLE_MAX_GAP && len > JS_ARRAY_HOLE_DECLARED)))
+    if (((arr->holey && arr->fast_array) || len != held) &&
+        (!ctx->std_array_prototype || len < held || (len - held > JS_ARRAY_HOLE_MAX_GAP && len > JS_ARRAY_HOLE_DECLARED)))
         return false;
     return js_array_iter_protos_pristine(ctx);
 }
@@ -32578,13 +32582,13 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
         JS_VALUE_GET_TAG(sp[-3]) == JS_TAG_OBJECT) {
         JSObject *src = JS_VALUE_GET_OBJ(sp[-1]);
         JSObject *dst = JS_VALUE_GET_OBJ(sp[-3]);
-        if (src->class_id == JS_CLASS_ARRAY && src->fast_array &&
+        if (src->class_id == JS_CLASS_ARRAY && (src->fast_array || js_array_is_frozen(src)) &&
             dst->class_id == JS_CLASS_ARRAY && dst->fast_array &&
             dst->u.array.count == pos && src != dst &&
             JS_VALUE_GET_TAG(dst->prop[0].u.value) == JS_TAG_INT &&
             (get_shape_prop(dst->shape)->flags & JS_PROP_WRITABLE) &&
             js_array_iteration_plain(ctx, src, &count32)) {
-            uint32_t k, src_count = src->u.array.count;
+            uint32_t k, src_count = js_array_held(src);
             uint32_t new_count = pos + count32;
             if (new_count >= pos && new_count <= INT32_MAX) {
                 if (js_array_ensure_generic(ctx, dst) < 0)

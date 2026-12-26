@@ -2675,6 +2675,8 @@ static JSValue jh_get_elem(JSContext *ctx, JSValue o, JSValue k)
             if (p->class_id == JS_CLASS_ARRAY) {
                 if (i < p->u.array.count && JS_ARR_GENERIC(p) && !js_array_slot_is_hole(JS_ARR_VALS_RD(p)[i]))
                     return JS_ARR_VALS_RD(p)[i];
+                if (js_array_is_frozen(p) && i < js_array_held(p))
+                    return JS_ARR_VALS_RD(p)[i];
                 if ((JS_ARR_GENERIC(p) || i >= p->u.array.count) && jit_array_absent(ctx, p, i))
                     return JS_UNDEFINED;
             } else if (regvm_get_elem_typed(p, i, &r)) {
@@ -4009,6 +4011,17 @@ static JSValue jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue in
     JSRegCtl c;
     int e, done;
 
+    if (JS_VALUE_GET_TAG(next) == JS_TAG_CATCH_OFFSET && JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && js_array_is_frozen(JS_VALUE_GET_OBJ(it))) {
+        /* the loop goes by the index alone, and the compiled code reads other arrays itself */
+        JSObject *p = JS_VALUE_GET_OBJ(it);
+        uint32_t i = (uint32_t)JS_VALUE_GET_INT(index);
+
+        if (i < js_array_held(p)) {
+            J->step_out[0] = js_int32((int32_t)i + 1);
+            J->step_out[1] = it;
+            return JS_ARR_VALS_RD(p)[i];
+        }
+    }
     if (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(next) == JS_TAG_OBJECT) {
         JSObject *t = JS_VALUE_GET_OBJ(it), *f = JS_VALUE_GET_OBJ(next);
 
