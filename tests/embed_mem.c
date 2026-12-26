@@ -1,4 +1,4 @@
-// Memory that buffers share and modules of WebAssembly, through quickjs-embed.h. Returns 1 when something is wrong.
+// Memory that buffers share, fast entries of host functions and modules of WebAssembly, through quickjs-embed.h. Returns 1 when something is wrong.
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -243,6 +243,194 @@ static void no_memory(void)
     JS_FreeRuntime(rt);
 }
 
+// ---- fast entries
+
+typedef struct Str { const char *data; uint32_t length; } Str;
+static uint32_t nslow, nfast;
+static QJSHostState state;
+static JSValue slots[4096];
+static JSContext *cur;
+static const void *the_data;
+
+static double arg(const QJSHostCall *c, unsigned i)
+{
+    double d = 0;
+
+    if (i < c->argc)
+        JS_ToFloat64(cur, &d, c->argv[i]);
+    return d;
+}
+
+static void slow_sum(const QJSHostCall *c)
+{
+    nslow++;
+    CHECK(c->data == the_data);
+    c->implicit[0] = JS_NewFloat64(cur, arg(c, 0) + arg(c, 1) + arg(c, 2) + arg(c, 3) + arg(c, 4));
+}
+static double fast_sum(JSValue *self, int32_t a, uint32_t b, double d, float f, int64_t l, QJSFastOptions *o)
+{
+    nfast++;
+    if (!JS_IsObject(*self) || o->host_state != &state || o->data != the_data || state.ctx != cur)
+        failed = 1;
+    return a + (double)b + d + f + l;
+}
+static double fast_sum2(JSValue *self, double a, double b) { nfast++; return a + b; }
+
+static void slow_kind(const QJSHostCall *c)
+{
+    size_t n = 0;
+    const char *s = JS_ToCStringLen(cur, &n, c->argv[0]);
+
+    nslow++;
+    c->implicit[0] = JS_NewInt32(cur, (int)n * 1000 + (n ? (unsigned char)s[n - 1] : 0) + (JS_ToBool(cur, c->argv[1]) ? 500 : 0));
+    JS_FreeCString(cur, s);
+}
+static int32_t fast_kind(JSValue *self, const Str *s, bool b)
+{
+    nfast++;
+    return (int)s->length * 1000 + (s->length ? (unsigned char)s->data[s->length - 1] : 0) + (b ? 500 : 0);
+}
+
+static int payload = 77;
+static void slow_ptr(const QJSHostCall *c) { nslow++; c->implicit[0] = JS_NewInt32(cur, JS_IsObject(c->argv[0]) ? payload : -1); }
+static uint32_t fast_ptr(JSValue *self, int *p) { nfast++; return (uint32_t)*p; }
+
+// the results that do not fit an int, and the smallest type
+static void slow_u32(const QJSHostCall *c) { nslow++; c->implicit[0] = JS_NewFloat64(cur, arg(c, 0) + 4294967000.0); }
+static uint32_t fast_u32(JSValue *self, uint8_t a) { nfast++; return a + 4294967000u; }
+static void slow_u64(const QJSHostCall *c) { nslow++; c->implicit[0] = JS_NewFloat64(cur, arg(c, 0) + 18446744073709549568.0); }
+static uint64_t fast_u64(JSValue *self, uint64_t a) { nfast++; return a + 18446744073709549568ull; }
+static void slow_i64(const QJSHostCall *c) { nslow++; c->implicit[0] = JS_NewFloat64(cur, 0 - arg(c, 0)); }
+static int64_t fast_i64(JSValue *self, int64_t a) { nfast++; return -a; }
+static void slow_f32(const QJSHostCall *c) { nslow++; c->implicit[0] = JS_NewFloat64(cur, (float)arg(c, 0)); }
+static float fast_f32(JSValue *self, float a) { nfast++; return a; }
+static void slow_not(const QJSHostCall *c) { nslow++; c->implicit[0] = JS_NewBool(cur, !JS_ToBool(cur, c->argv[0])); }
+static bool fast_not(JSValue *self, bool a) { nfast++; return !a; }
+static void slow_nothing(const QJSHostCall *c) { nslow++; }
+static void fast_nothing(JSValue *self) { nfast++; }
+
+#define T(...) (const uint8_t[]){ QJS_FAST_VALUE, ##__VA_ARGS__ }
+#define ENTRY(f, r, ...) { (const void *)f, QJS_FAST_##r, sizeof(T(__VA_ARGS__)), false, T(__VA_ARGS__) }
+
+static const QJSHostTemplate base_t, derived_t, other_t;
+static const QJSHostTemplate *const base_chain[] = { &base_t }, *const derived_chain[] = { &base_t, &derived_t }, *const other_chain[] = { &other_t };
+static const QJSHostTemplate base_t = { 0, 1, base_chain }, derived_t = { 1, 5, derived_chain }, other_t = { 0, 1, other_chain };
+
+static void def(JSContext *ctx, const char *name, QJSHostFn *fn)
+{
+    JSValue owner = JS_NewHostData(ctx, fn, JS_NULL), f;
+    JSAtom a = JS_NewAtom(ctx, name);
+
+    fn->data = JS_UNDEFINED;
+    f = JS_NewHostFunction(ctx, fn, owner, a, 0);
+    CHECK(!JS_IsException(f));
+    global(ctx, name, f);
+    JS_FreeValue(ctx, f);
+    JS_FreeValue(ctx, owner);
+    JS_FreeAtom(ctx, a);
+}
+
+// Runs `body` as a hot function until compiled code has taken the fast entry, and compares what it gives with `want` each time.
+static void hot(JSContext *ctx, const char *body, double want, bool compiled)
+{
+    char src[1024];
+    int i;
+
+    nslow = nfast = 0;
+    snprintf(src, sizeof(src), "globalThis.h = function (n) { let r = 0; for (let i = 0; i < n; i++) r = %s; return r; }; 0", body);
+    JS_FreeValue(ctx, run(ctx, src));
+    for (i = 0; i < 400 && !(nfast > 0 && i > 20); i++) {
+        double d = num(ctx, "h(3000)");
+
+        if (d != want && !(isnan(d) && isnan(want))) {
+            fprintf(stderr, "%s: %.17g, not %.17g (%u slow, %u fast)\n", body, d, want, nslow, nfast);
+            failed = 1;
+            return;
+        }
+    }
+    if (compiled && nfast == 0) {
+        fprintf(stderr, "%s: the fast entry was never taken\n", body);
+        failed = 1;
+    }
+}
+
+static void fast(void)
+{
+    const QJSFastFn sum[] = {
+        ENTRY(fast_sum, FLOAT64, QJS_FAST_INT32, QJS_FAST_UINT32, QJS_FAST_FLOAT64, QJS_FAST_FLOAT32, QJS_FAST_INT64, QJS_FAST_OPTIONS),
+        ENTRY(fast_sum2, FLOAT64, QJS_FAST_FLOAT64, QJS_FAST_FLOAT64),
+    }, kind[] = { ENTRY(fast_kind, INT32, QJS_FAST_ONE_BYTE_STRING, QJS_FAST_BOOL) }, ptr[] = { ENTRY(fast_ptr, UINT32, QJS_FAST_POINTER) },
+        u32[] = { ENTRY(fast_u32, UINT32, QJS_FAST_UINT8) }, u64[] = { ENTRY(fast_u64, UINT64, QJS_FAST_UINT64) }, i64[] = { ENTRY(fast_i64, INT64, QJS_FAST_INT64) },
+        f32[] = { ENTRY(fast_f32, FLOAT32, QJS_FAST_FLOAT32) }, not[] = { ENTRY(fast_not, BOOL, QJS_FAST_BOOL) }, nothing[] = { ENTRY(fast_nothing, VOID) };
+    QJSHostFn fns[] = {
+        { slow_sum, 0, sum, 2 }, { slow_kind, 0, kind, 1 }, { slow_ptr, 0, ptr, 1 }, { slow_u32, 0, u32, 1 }, { slow_u64, 0, u64, 1 }, { slow_i64, 0, i64, 1 },
+        { slow_f32, 0, f32, 1 }, { slow_not, 0, not, 1 }, { slow_nothing, 0, nothing, 1 }, { slow_i64, 0, i64, 1, &base_t },
+    };
+    static const char *const names[] = { "sum", "kind", "ptr", "u32", "u64", "i64", "f32", "not", "nothing", "method" };
+    JSRuntime *rt = JS_NewRuntime();
+    const char *why = NULL;
+    JSContext *ctx;
+    JSValue v;
+    bool jit;
+    size_t i;
+
+    state.top = state.base = slots + 2;
+    state.limit = slots + 4096;
+    JS_SetHostState(rt, &state);
+    cur = ctx = JS_NewContext(rt);
+    the_data = &fns[0].data;
+    jit = JS_JITIsRunning(rt, &why);
+    CHECK(jit ? why == NULL : why != NULL);
+    for (i = 0; i < sizeof(fns) / sizeof(fns[0]); i++)
+        def(ctx, names[i], &fns[i]);
+    global(ctx, "ext", v = JS_NewHostData(ctx, &payload, JS_NULL));
+    JS_FreeValue(ctx, v);
+    global(ctx, "o1", v = JS_NewHostObject(ctx, &base_t, JS_NULL));
+    JS_FreeValue(ctx, v);
+    global(ctx, "o5", v = JS_NewHostObject(ctx, &derived_t, JS_NULL));
+    JS_FreeValue(ctx, v);
+    global(ctx, "bad", v = JS_NewHostObject(ctx, &other_t, JS_NULL));
+    JS_FreeValue(ctx, v);
+
+    hot(ctx, "sum(-1, 4000000000, 0.5, 0.25, 9007199254740000 - 1)", 9007203254739998.75, jit);
+    hot(ctx, "sum(1, 2, 3, 4, 5)", 15, jit);
+    hot(ctx, "sum(1.5, 2)", 3.5, jit);
+    hot(ctx, "sum(NaN, i)", NAN, jit);
+    // values without the type go the ordinary way, in the same code
+    hot(ctx, "i === n - 1 ? sum('10', 2.5, 3, 4, 5) : sum(1, 2, 3, 4, 5)", 24.5, jit);
+    hot(ctx, "i === n - 1 ? sum(2 ** 31, -1, 3, 4, 5.5) : sum(1, 2, 3, 4, 5)", 2147483659.5, jit);
+    hot(ctx, "sum(1)", 1, false);
+    CHECK(nfast == 0);
+    hot(ctx, "sum(4e-320, 0)", 4e-320, false);
+    hot(ctx, "kind('abc', true)", 3599, jit);
+    hot(ctx, "kind('', false)", 0, jit);
+    hot(ctx, "kind(['x\\u20ac', 'caf\\u00e9'.slice(0, 3), 'abcdefghijklmnopqrstuvwxyz'.slice(1, 20), 'ab' + 'c'][i & 3], false)", 3099, jit);
+    hot(ctx, "ptr(ext)", 77, jit);
+    hot(ctx, "ptr(i === n - 1 ? null : ext)", -1, jit);
+    hot(ctx, "ptr(i === n - 1 ? {} : ext)", 77, jit);
+    hot(ctx, "u32(255)", 4294967255.0, jit);
+    hot(ctx, "u32(i === n - 1 ? 256 : 1)", 4294967256.0, jit);
+    hot(ctx, "u64(0)", 18446744073709549568.0, jit);
+    hot(ctx, "u64(i === n - 1 ? 2 ** 60 : 0) > 0 ? 1 : 0", 1, jit);
+    hot(ctx, "i64(5)", -5, jit);
+    hot(ctx, "i64(1e15)", -1e15, jit);
+    hot(ctx, "1 / i64(0)", INFINITY, jit && false);
+    hot(ctx, "f32(0.1)", (float)0.1, jit);
+    hot(ctx, "f32(NaN)", NAN, jit);
+    hot(ctx, "f32(0)", 0, jit);
+    hot(ctx, "not(i < n) ? 1 : 2", 2, jit);
+    hot(ctx, "nothing() === undefined ? 1 : 0", 1, jit);
+    JS_FreeValue(ctx, run(ctx, "for (const o of [o1, o5, bad]) o.m = method"));
+    hot(ctx, "o1.m(3)", -3, jit);
+    hot(ctx, "o5.m(3)", -3, jit);
+    hot(ctx, "(() => { try { return (i === n - 1 ? bad : o5).m(3) } catch (e) { return e instanceof TypeError ? 9 : 8 } })()", 9, false);
+    hot(ctx, "(() => { try { return method(3) } catch (e) { return e instanceof TypeError ? 9 : 8 } })()", 9, false);
+    CHECK(nfast == 0 && state.top == state.base);
+
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 // ---- WebAssembly
 
 static int allow = 1, nasked;
@@ -334,6 +522,7 @@ int main(void)
 {
     buffers();
     no_memory();
+    fast();
     wasm();
     puts(failed ? "embed_mem: FAILED" : "embed_mem: ok");
     return failed;

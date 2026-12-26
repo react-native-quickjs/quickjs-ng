@@ -1043,6 +1043,9 @@ static int prof_call(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee, J
         return 0;
     /* besides the functions of the engine those a host makes: of its own classes, or with data of their own */
     if (p == NULL || (bc == NULL && p->class_id != JS_CLASS_C_FUNCTION &&
+#if QJS_EMBED
+                      (p->class_id != JS_CLASS_HOST_FUNCTION || ctor) &&
+#endif
                       (rt->class_array[p->class_id].call == NULL || ctor ||
                        (p->class_id != JS_CLASS_C_FUNCTION_DATA && p->class_id != JS_CLASS_C_CLOSURE && p->class_id < JS_CLASS_INIT_COUNT))))
         goto many;

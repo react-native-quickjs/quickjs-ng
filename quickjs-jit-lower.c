@@ -1378,6 +1378,320 @@ static void native_result(L *l, uint32_t end)
     ja_mov(A, arg_regs[0], JR_CTX);
 }
 
+#if QJS_EMBED
+/* `d` = the number at the stack pointer + `off` as a double; to `slow` when it is none. */
+static void fast_double(L *l, int d, int32_t off, uint32_t slow)
+{
+    JAsm *A = &l->A;
+    uint32_t whole = ja_label(A), done = ja_label(A);
+
+    ja_ld(A, JSZ_64, JR_S1, JR_SP, off);
+    ja_opi(A, JA_SHR, 1, JR_S0, JR_S1, 48);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_INT);
+    ja_jcc(A, JCC_EQ, whole);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_DOUBLE);
+    ja_jcc(A, JCC_B, slow);
+    ja_g2f(A, d, JR_S1);
+    ja_fjcc(A, JCC_EQ, d, d, done);
+    /* NaN, or one of the few numbers that are not stored as they are */
+    ja_movi(A, JR_S0, l->lay->canon_nan);
+    ja_cmp(A, 1, JR_S0, JR_S1);
+    ja_jcc(A, JCC_NE, slow);
+    ja_jmp(A, done);
+    ja_bind(A, whole);
+    ja_i2f(A, 0, d, JR_S1);
+    ja_bind(A, done);
+}
+
+/* `r` = the number there as the integer type `t`; to `slow` when it is not exactly one of its values. */
+static void fast_int(L *l, int t, int r, int32_t off, uint32_t slow)
+{
+    JAsm *A = &l->A;
+    uint32_t real = ja_label(A), done = ja_label(A);
+
+    ja_ld(A, JSZ_64, r, JR_SP, off);
+    ja_opi(A, JA_SHR, 1, JR_S0, r, 48);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_INT);
+    ja_jcc(A, JCC_NE, real);
+    ja_sxt(A, r, r);
+    if (t != JFT_I32 && t != JFT_I64) {
+        ja_cmpi(A, 1, r, 0);
+        ja_jcc(A, JCC_LT, slow);
+    }
+    ja_jmp(A, done);
+    ja_bind(A, real);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_DOUBLE);
+    ja_jcc(A, JCC_B, slow);
+    ja_g2f(A, JF_S0, r);
+    ja_f2i(A, 1, r, JF_S0);
+    ja_i2f(A, 1, JF_S1, r);
+    ja_fjcc(A, JCC_NE, JF_S0, JF_S1, slow);
+    ja_cmpi(A, 1, r, 0);
+    ja_jcc(A, t == JFT_I32 || t == JFT_I64 ? JCC_EQ : JCC_LE, slow);        /* -0 is no integer */
+    if (t == JFT_I32) {
+        ja_sxt(A, JR_S0, r);
+        ja_cmp(A, 1, JR_S0, r);
+        ja_jcc(A, JCC_NE, slow);
+    } else if (t == JFT_I64 || t == JFT_U64) {
+        /* up to 2 to the 53rd, where a double is one integer only */
+        ja_opi(A, JA_SAR, 1, JR_S0, r, 53);
+        ja_opi(A, JA_ADD, 1, JR_S0, JR_S0, 1);
+        ja_cmpi(A, 1, JR_S0, 1);
+        ja_jcc(A, JCC_A, slow);
+    } else {
+        ja_opi(A, JA_SHR, 1, JR_S0, r, 32);
+        ja_cmpi(A, 1, JR_S0, 0);
+        ja_jcc(A, JCC_NE, slow);
+    }
+    ja_bind(A, done);
+    if (t == JFT_U8) {
+        ja_cmpi(A, 1, r, 255);
+        ja_jcc(A, JCC_A, slow);
+    }
+}
+
+/* The object at `off`, which becomes the global object if there is no `this`, comes from the template the function wants. */
+static void fast_this(L *l, const JJFast *f, int32_t off, uint32_t slow)
+{
+    const JJLayout *lay = l->lay;
+    JAsm *A = &l->A;
+    uint32_t object = ja_label(A), none = ja_label(A), few = ja_label(A);
+
+    ja_ld(A, JSZ_64, JR_S0, JR_SP, off);
+    ja_opi(A, JA_SHR, 1, JR_S1, JR_S0, 48);
+    ja_cmpi(A, 0, JR_S1, JJ_TAG_OBJECT);
+    ja_jcc(A, JCC_EQ, object);
+    ja_cmpi(A, 0, JR_S1, JJ_TAG_UNDEFINED);
+    ja_jcc(A, JCC_EQ, none);
+    ja_cmpi(A, 0, JR_S1, JJ_TAG_NULL);
+    ja_jcc(A, JCC_NE, slow);
+    ja_bind(A, none);
+    load_addr(l, JR_S0, lay->p_global_obj);
+    ja_ld(A, JSZ_64, JR_S0, JR_S0, 0);
+    ja_st(A, JSZ_64, JR_S0, JR_SP, off);
+    ja_bind(A, object);
+    if (f->receiver == NULL)
+        return;
+    /* the four classes with fields: 0, 1, 4 and 5 from the first one on */
+    ja_ld(A, JSZ_16, JR_S1, JR_S0, lay->off_class);
+    ja_opi(A, JA_SUB, 0, JR_S1, JR_S1, lay->cls_host);
+    ja_opi(A, JA_AND, 0, JR_S1, JR_S1, ~5);
+    ja_cmpi(A, 0, JR_S1, 0);
+    ja_jcc(A, JCC_NE, slow);
+    /* the template is behind the fields, of which there is room for two at least */
+    ja_ld(A, JSZ_8, JR_S1, JR_S0, lay->off_host_data);
+    ja_opi(A, JA_SUB, 0, JR_S1, JR_S1, 2);
+    ja_cmpi(A, 0, JR_S1, 0);
+    ja_jcc(A, JCC_GE, few);
+    ja_movi(A, JR_S1, 0);
+    ja_bind(A, few);
+    ja_lea(A, JR_S0, JR_S0, JR_S1, 3, lay->off_host_data + 24);
+    ja_ld(A, JSZ_64, JR_S0, JR_S0, 0);
+    ja_ld(A, JSZ_32, JR_S1, JR_S0, lay->off_tpl_depth);
+    ja_cmpi(A, 0, JR_S1, (int32_t)f->depth);
+    ja_jcc(A, JCC_B, slow);
+    ja_ld(A, JSZ_64, JR_S0, JR_S0, lay->off_tpl_chain);
+    ja_cmpi(A, 1, JR_S0, 0);
+    ja_jcc(A, JCC_EQ, slow);
+    ja_ld(A, JSZ_64, JR_S0, JR_S0, 8 * (int32_t)f->depth);
+    load_addr(l, JR_S1, f->receiver);
+    ja_cmp(A, 1, JR_S0, JR_S1);
+    ja_jcc(A, JCC_NE, slow);
+}
+
+/* The result of such an entry, in the register C returns it in, as a value there. */
+static void fast_result(L *l, int t)
+{
+    JAsm *A = &l->A;
+    uint32_t done = ja_label(A), real = ja_label(A), number = ja_label(A);
+
+    switch (t) {
+    case JFT_VOID:
+        load_const(l, JR_RET, JJ_UNDEFINED, 0);
+        break;
+    case JFT_BOOL: case JFT_U8: case JFT_I32:
+        if (t == JFT_I32)
+            ja_mov32(A, JR_RET, JR_RET);
+        else
+            ja_opi(A, JA_AND, 0, JR_RET, JR_RET, 255);
+        ja_movi(A, JR_S0, (uint64_t)(t == JFT_BOOL ? JJ_TAG_BOOL : JJ_TAG_INT) << 48);
+        ja_op(A, JA_OR, 1, JR_RET, JR_S0, JR_RET);
+        break;
+    case JFT_U32: case JFT_I64: case JFT_U64:
+        if (t == JFT_U32)
+            ja_mov32(A, JR_RET, JR_RET);
+        ja_sxt(A, JR_S0, JR_RET);
+        ja_cmp(A, 1, JR_S0, JR_RET);
+        ja_jcc(A, JCC_NE, real);
+        if (t == JFT_U64) {
+            ja_cmpi(A, 1, JR_RET, 0);
+            ja_jcc(A, JCC_LT, real);
+        }
+        ja_mov32(A, JR_RET, JR_RET);
+        ja_movi(A, JR_S0, (uint64_t)JJ_TAG_INT << 48);
+        ja_op(A, JA_OR, 1, JR_RET, JR_S0, JR_RET);
+        ja_jmp(A, done);
+        ja_bind(A, real);
+        if (t == JFT_U64) {
+            uint32_t low = ja_label(A);
+
+            ja_cmpi(A, 1, JR_RET, 0);
+            ja_jcc(A, JCC_GE, low);
+            /* half of it, with the lost bit kept for the rounding, and then twice that */
+            ja_opi(A, JA_SHR, 1, JR_S0, JR_RET, 1);
+            ja_opi(A, JA_AND, 1, JR_RET, JR_RET, 1);
+            ja_op(A, JA_OR, 1, JR_S0, JR_S0, JR_RET);
+            ja_i2f(A, 1, 0, JR_S0);
+            ja_fop(A, JFO_ADD, 0, 0, 0);
+            ja_jmp(A, number);
+            ja_bind(A, low);
+        }
+        ja_i2f(A, 1, 0, JR_RET);
+        ja_bind(A, number);
+        ja_f2g(A, JR_RET, 0);           /* no integer that large is among the doubles stored in another way */
+        ja_bind(A, done);
+        break;
+    default:
+        if (t == JFT_F32) {
+            ja_f2g(A, JR_S1, 0);
+            ja_single(A, 0, JR_S1, 0);
+        }
+        ja_fjcc(A, JCC_NE, 0, 0, real);
+        ja_f2g(A, JR_RET, 0);
+        ja_opi(A, JA_SHR, 1, JR_S0, JR_RET, 48);
+        ja_cmpi(A, 0, JR_S0, JJ_TAG_DOUBLE);
+        ja_jcc(A, JCC_AE, done);
+        ja_bind(A, real);
+        ja_call_helper(A, JH_BOX_F64);
+        ja_bind(A, done);
+        break;
+    }
+}
+
+/*
+ * A call of a host function through its entry with C types. All values are put where the ordinary call wants them; if one of them does not have its
+ * type, that call is made. Behind the arguments are `this`, the function, what the host's state had (four words), the options (two words), and the
+ * strings (two words each). The entry neither runs JS nor throws, so nothing says where this frame is.
+ */
+static void emit_fast(L *l, uint32_t n)
+{
+    static const uint8_t regs[] = JJ_ARG_REGS;
+    const JJLayout *lay = l->lay;
+    JNode *x = jj_at(l->g, n);
+    JAsm *A = &l->A;
+    uint32_t *in = jj_inputs(l->g, x), room = x->in[1] - 2, k, g = 0, fp = 0;
+    const JJFast *f = &l->g->in->fasts[x->aux >> 16];
+    int32_t at = 8 * (int32_t)room, str = at + JJ_FAST_AREA;
+    const int32_t state[4] = { lay->off_hs_ctx, lay->off_hs_slot, lay->off_hs_top, lay->off_hs_native };
+    uint32_t slow = ja_label(A), done = ja_label(A), zero = ja_label(A), site;
+
+    for (k = 0; k < room; k++)
+        ja_st(A, JSZ_64, gp(l, in[2 + k], JR_S1), JR_SP, 8 * (int32_t)k);
+    ja_st(A, JSZ_64, gp(l, in[1], JR_S1), JR_SP, at);
+    ja_st(A, JSZ_64, gp(l, in[0], JR_S1), JR_SP, at + 8);
+
+    fast_this(l, f, at, slow);
+    for (k = 0; k < f->n; k++) {
+        int t = f->args[k], r = t == JFT_F32 || t == JFT_F64 ? (int)fp++ : regs[g++];
+        int32_t off = k == 0 ? at : 8 * (int32_t)(k - 1);
+
+        switch (t) {
+        case JFT_VALUE:             /* a handle is the address of a value */
+            ja_mov(A, r, JR_SP);
+            if (off != 0)
+                ja_opi(A, JA_ADD, 1, r, r, off);
+            break;
+        case JFT_BOOL:
+            ja_ld(A, JSZ_64, r, JR_SP, off);
+            ja_opi(A, JA_SHR, 1, JR_S0, r, 48);
+            ja_cmpi(A, 0, JR_S0, JJ_TAG_BOOL);
+            ja_jcc(A, JCC_NE, slow);
+            ja_mov32(A, r, r);
+            break;
+        case JFT_F64: case JFT_F32:
+            fast_double(l, r, off, slow);
+            if (t == JFT_F32) {
+                ja_single(A, 1, JR_S0, r);
+                ja_g2f(A, r, JR_S0);
+            }
+            break;
+        case JFT_PTR:
+            ja_ld(A, JSZ_64, r, JR_SP, off);
+            ja_opi(A, JA_SHR, 1, JR_S0, r, 48);
+            ja_cmpi(A, 0, JR_S0, JJ_TAG_OBJECT);
+            ja_jcc(A, JCC_NE, slow);
+            ja_ld(A, JSZ_16, JR_S0, r, lay->off_class);
+            ja_cmpi(A, 0, JR_S0, lay->cls_host_data);
+            ja_jcc(A, JCC_NE, slow);
+            ja_ld(A, JSZ_64, r, r, lay->off_host_data);
+            break;
+        case JFT_STRING:
+            ja_ld(A, JSZ_64, r, JR_SP, off);
+            ja_opi(A, JA_SHR, 1, JR_S0, r, 48);
+            ja_cmpi(A, 0, JR_S0, JJ_TAG_STRING);
+            ja_jcc(A, JCC_NE, slow);
+            untag(l, JR_S0, r, NULL);
+            ja_testi(A, JSZ_16, JR_S0, lay->off_str_kind, lay->str_other);
+            ja_jcc(A, JCC_NE, slow);
+            ja_ld(A, JSZ_32, JR_S1, JR_S0, lay->off_str_len);
+            ja_cmpi(A, 0, JR_S1, 0);
+            ja_jcc(A, JCC_LT, slow);        /* characters of 16 bits */
+            ja_opi(A, JA_ADD, 1, JR_S0, JR_S0, lay->str_header);
+            ja_st(A, JSZ_64, JR_S0, JR_SP, str);
+            ja_st(A, JSZ_64, JR_S1, JR_SP, str + 8);
+            ja_mov(A, r, JR_SP);
+            ja_opi(A, JA_ADD, 1, r, r, str);
+            str += 16;
+            break;
+        case JFT_OPTIONS:
+            load_addr(l, JR_S0, lay->host_state);
+            ja_st(A, JSZ_64, JR_S0, JR_SP, at + 48);
+            load_addr(l, JR_S0, f->data);
+            ja_st(A, JSZ_64, JR_S0, JR_SP, at + 56);
+            ja_mov(A, r, JR_SP);
+            ja_opi(A, JA_ADD, 1, r, r, at + 48);
+            break;
+        default:
+            fast_int(l, t, r, off, slow);
+            break;
+        }
+    }
+    load_addr(l, JR_S0, lay->host_state);
+    for (k = 0; k < 4; k++) {
+        ja_ld(A, JSZ_64, JR_S1, JR_S0, state[k]);
+        ja_st(A, JSZ_64, JR_S1, JR_SP, at + 16 + 8 * (int32_t)k);
+    }
+    ja_st(A, JSZ_64, JR_CTX, JR_S0, lay->off_hs_ctx);
+    ja_mov(A, JR_S1, JR_CTX);
+    ja_opi(A, JA_ADD, 1, JR_S1, JR_S1, lay->off_ctx_host);
+    ja_st(A, JSZ_64, JR_S1, JR_S0, lay->off_hs_slot);
+    ja_mov(A, JR_S1, JR_SP);
+    ja_st(A, JSZ_64, JR_S1, JR_S0, lay->off_hs_native);
+    load_addr(l, JR_S0, f->address);
+    ja_call_mem(A, JR_S0, 0);
+    load_addr(l, JR_S0, lay->host_state);
+    for (k = 0; k < 4; k++) {
+        ja_ld(A, JSZ_64, JR_S1, JR_SP, at + 16 + 8 * (int32_t)k);
+        ja_st(A, JSZ_64, JR_S1, JR_S0, state[k]);
+    }
+    fast_result(l, f->result);
+    ja_jmp(A, done);
+
+    ja_bind(A, slow);
+    site = new_site(l, n, 0);
+    ja_ld(A, JSZ_64, regs[1], JR_SP, at + 8);
+    ja_ld(A, JSZ_64, regs[2], JR_SP, at);
+    publish(l, site);
+    native_body(l, NK_CLASS, (int)room, room, lay->cls_host_fn * lay->class_size + lay->off_class_call, 0);
+    check_exception(l);
+    native_result(l, zero);
+    ja_call_helper(A, JH_ADOPT);
+    ja_bind(A, zero);
+    ja_bind(A, done);
+    gput(l, n, JR_RET);
+}
+#endif
+
 static void emit_native(L *l, uint32_t n)
 {
     const JJLayout *lay = l->lay;
@@ -5491,7 +5805,15 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         if (x->aux != JH_FROM_CHAR || !emit_alloc(l, n))
             emit_call(l, n);
         break;
-    case J_CALL_N: emit_native(l, n); break;
+    case J_CALL_N:
+#if QJS_EMBED
+        if ((x->aux & 0xff) == NK_FAST) {
+            emit_fast(l, n);
+            break;
+        }
+#endif
+        emit_native(l, n);
+        break;
     case J_CALL_W:
         if (x->aux != JH_ADD_RUN || !emit_alloc(l, n))
             emit_call(l, n);

@@ -182,6 +182,19 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     l->off_rt_classes = offsetof(JSRuntime, class_array);
     l->class_size = sizeof(JSClass);
     l->off_class_call = offsetof(JSClass, call);
+#if QJS_EMBED
+    l->off_hs_ctx = offsetof(QJSHostState, ctx);
+    l->off_hs_slot = offsetof(QJSHostState, ctx_slot);
+    l->off_hs_top = offsetof(QJSHostState, top);
+    l->off_hs_native = offsetof(QJSHostState, native_frame);
+    l->off_ctx_host = offsetof(JSContext, host_value);
+    l->off_host_data = offsetof(JSObject, u.host_data);
+    l->off_tpl_depth = offsetof(QJSHostTemplate, depth);
+    l->off_tpl_chain = offsetof(QJSHostTemplate, chain);
+    l->cls_host = JS_CLASS_HOST;
+    l->cls_host_data = JS_CLASS_HOST_DATA;
+    l->cls_host_fn = JS_CLASS_HOST_FUNCTION;
+#endif
     l->off_rt_frame = offsetof(JSRuntime, current_stack_frame);
     l->off_rt_cur = offsetof(JSRuntime, regvm_cur);
     l->off_rt_forin_shape = offsetof(JSRuntime, forin_shape);
@@ -1552,6 +1565,55 @@ static bool jit_looks_at_this(const JSFunctionBytecode *b)
         regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_get_this_field2);
 }
 
+#if QJS_EMBED
+/* What compiled code needs for the entries with C types that the host function `p` has: those whose arguments all go into registers. */
+static void take_fast(JSContext *ctx, JSJitJob *job, const JSObject *p, JJCallee *c)
+{
+    const QJSHostFn *fn = p->u.host_fn.fn;
+    JJInput *in = &job->in;
+    uint32_t i, k;
+
+    _Static_assert((int)QJS_FAST_VOID == (int)JFT_VOID && (int)QJS_FAST_FLOAT32 == (int)JFT_F32 && (int)QJS_FAST_VALUE == (int)JFT_VALUE &&
+                   (int)QJS_FAST_OPTIONS == (int)JFT_OPTIONS, "the types have the same numbers");
+    if (fn == NULL || fn->n_fast == 0 || p->u.host_fn.realm != ctx || in->link)
+        return;
+    if (in->fasts == NULL && (in->fasts = jj_alloc(&in->arena, JJ_MAX_FAST * sizeof(JJFast))) == NULL)
+        return;
+    c->fast = (uint16_t)in->nfasts;
+    for (i = 0; i < fn->n_fast && in->nfasts < JJ_MAX_FAST; i++) {
+        const QJSFastFn *q = &fn->fast[i];
+        JJFast *f = &in->fasts[in->nfasts];
+        uint32_t ng = 0, nf = 0, ns = 0;
+        bool ok = q->address != NULL && q->n_args >= 1 && q->n_args <= countof(f->args) && q->args[0] == QJS_FAST_VALUE && q->result < QJS_FAST_POINTER &&
+            !(q->int64_as_bigint && (q->result == QJS_FAST_INT64 || q->result == QJS_FAST_UINT64));
+
+        for (k = 0; ok && k < q->n_args; k++) {
+            int t = q->args[k];
+
+            if (t == QJS_FAST_FLOAT32 || t == QJS_FAST_FLOAT64)
+                nf++;
+            else
+                ng++;
+            ns += t == QJS_FAST_ONE_BYTE_STRING;
+            ok = t > QJS_FAST_VOID && t <= QJS_FAST_OPTIONS && (t != QJS_FAST_OPTIONS || k + 1u == q->n_args) &&
+                !(q->int64_as_bigint && (t == QJS_FAST_INT64 || t == QJS_FAST_UINT64));
+            f->args[k] = (uint8_t)t;
+        }
+        if (!ok || ng > (JJ_X64 ? 6 : 8) || nf > 8 || JJ_FAST_AREA + 16 * ns > sizeof(JSStackFrame))
+            continue;
+        f->address = &q->address;
+        f->data = &fn->data;
+        f->receiver = fn->receiver;
+        f->depth = fn->receiver != NULL ? fn->receiver->depth : 0;
+        f->result = q->result;
+        f->n = q->n_args;
+        f->nvalues = (uint8_t)(q->n_args - 1 - (q->args[q->n_args - 1] == QJS_FAST_OPTIONS));
+        in->nfasts++;
+        c->nfast++;
+    }
+}
+#endif
+
 static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int ctor, JJCallee *c)
 {
     JSJit *J = ctx->rt->jit;
@@ -1587,6 +1649,10 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
     c->obj = t->fobj;
     c->nat = native_of(ctx, t->fobj);
     c->natnew = native_new_of(ctx, t->fobj);
+#if QJS_EMBED
+    if (!ctor && t->fobj->class_id == JS_CLASS_HOST_FUNCTION)
+        take_fast(ctx, job, t->fobj, c);
+#endif
     if (t->fobj->class_id != JS_CLASS_C_FUNCTION)
         return 1;
     c->intrin = (uint8_t)intrin_of(t->fobj);
@@ -2066,6 +2132,9 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     job->lay.ctx = ctx;
     take_nursery(ctx, &job->lay);
     job->lay.p_global_obj = &ctx->global_obj;
+#if QJS_EMBED
+    job->lay.host_state = ctx->rt->embed.hs;
+#endif
     job->lay.no_text = ctx->rt->atom_array[JS_ATOM_empty_string];
     job->bytes = 0;
     job->globals = 0;

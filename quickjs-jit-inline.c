@@ -829,12 +829,36 @@ static uint32_t native_call(JB *jb, uint32_t nat, uint32_t callee, uint32_t this
     return jb_call(jb, J_CALL_N, (int)((uint32_t)kind | (uint32_t)argc << 8 | nat >> 16 << 16), R_TAG, JT_ANY, n + 2, a);
 }
 
+#if QJS_EMBED
+/* A call of a host function that has an entry with C types for so many arguments. JN_NONE when it has none. */
+static uint32_t fast_call(JB *jb, const JJCallee *t, uint32_t callee, uint32_t thisv, const uint32_t *args, int argc)
+{
+    uint32_t a[JJ_MAX_CALL_ARGS + 2];
+    int i, k;
+
+    for (i = t->fast; i < t->fast + t->nfast && !jb->g->in->link; i++) {
+        if (jb->g->in->fasts[i].nvalues != argc)
+            continue;
+        a[0] = callee;
+        a[1] = thisv;
+        for (k = 0; k < argc; k++)
+            a[2 + k] = args[k];
+        return jb_call(jb, J_CALL_N, (int)(NK_FAST | (uint32_t)argc << 8 | (uint32_t)i << 16), R_TAG, JT_ANY, argc + 2, a);
+    }
+    return JN_NONE;
+}
+#endif
+
 /* The call of one target whose identity is established. */
 static uint32_t call_target(JB *jb, const JJCallee *t, uint32_t callee, uint32_t thisv, uint32_t *args, int argc, int dst, int ctor)
 {
     uint32_t obj = JN_NONE, r;
     int k;
 
+#if QJS_EMBED
+    if (!ctor && t->nfast != 0 && (r = fast_call(jb, t, callee, thisv, args, argc)) != JN_NONE)
+        return r;
+#endif
     if (t->kind != JC_JS && (r = native_call(jb, ctor ? t->natnew : t->nat, callee, thisv, args, argc)) != JN_NONE)
         return r;
     if (t->kind != JC_JS)
