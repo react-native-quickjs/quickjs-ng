@@ -99380,7 +99380,7 @@ static JSValue js_eval_json_literal(JSContext *ctx, const char *str, size_t len)
  * Templates are left out, because each evaluation makes its own template objects. A full collection forgets all of them.
  */
 #define JS_EVALS 16
-#define JS_EVAL_KEPT_MAX 4096       /* characters */
+#define JS_EVAL_KEPT_MAX 16384      /* characters */
 typedef struct JSEvalKept {
     uint32_t hash, len;             /* of the text last seen here */
     uint32_t wide;
