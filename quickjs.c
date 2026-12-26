@@ -63953,12 +63953,21 @@ static int shared_param_or(JSContext *ctx, JSFunctionDef *fd, int idx)
     return v >= 0 ? v : idx;
 }
 
+/* The variable or argument `name`. The name of a function expression is none: it has a place among the variables, but is outside of the function
+   and of what eval makes there. */
+static int find_own_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
+{
+    int idx = find_var(ctx, fd, name);
+
+    return idx == fd->func_var_idx ? -1 : idx;
+}
+
 /* The variable that a name of the body stands for when no scope of the body has it. */
 static int find_body_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
 {
     int idx = find_shared_param(ctx, fd, name);
 
-    return idx >= 0 ? idx : find_var(ctx, fd, name);
+    return idx >= 0 ? idx : find_own_var(ctx, fd, name);
 }
 
 /* find a variable declaration in a given scope */
@@ -75876,7 +75885,7 @@ static int scope_find(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope_
             ;
     }
     *pin_scope = idx >= 0;
-    return idx >= 0 ? idx : find_var(ctx, fd, name);
+    return idx >= 0 ? idx : find_own_var(ctx, fd, name);
 }
 
 /* A function with a variable table and no `with` holder names every variable it has in the table, so a name the table lacks cannot be
@@ -75982,6 +75991,17 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
             var_idx = add_arguments_var(ctx, s);
         }
         if (var_idx < 0 && s->is_func_expr && var_name == s->func_name) {
+            /* the name is outside of the function: a variable that eval made there comes first */
+            if (!is_arg_scope && s->var_object_idx >= 0) {
+                dbuf_putc(bc, OP_get_loc);
+                dbuf_put_u16(bc, s->var_object_idx);
+                var_object_test(ctx, s, var_name, op, bc, &label_done, 0);
+            }
+            if (s->arg_var_object_idx >= 0) {
+                dbuf_putc(bc, OP_get_loc);
+                dbuf_put_u16(bc, s->arg_var_object_idx);
+                var_object_test(ctx, s, var_name, op, bc, &label_done, 0);
+            }
             /* add a new variable with the function name */
             var_idx = add_func_var(ctx, s, var_name);
         }
@@ -76170,12 +76190,6 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
             var_idx = add_arguments_var(ctx, fd);
             break;
         }
-        if (fd->is_func_expr && fd->func_name == var_name) {
-            /* add a new variable with the function name */
-            var_idx = add_func_var(ctx, fd, var_name);
-            break;
-        }
-
         /* check eval object */
         if (!is_arg_scope && fd->var_object_idx >= 0 && !is_pseudo_var) {
             vd = &fd->vars[fd->var_object_idx];
@@ -76198,6 +76212,13 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
             dbuf_putc(bc, OP_get_var_ref);
             dbuf_put_u16(bc, idx);
             var_object_test(ctx, s, var_name, op, bc, &label_done, 0);
+        }
+
+        /* the name of the function is outside of what eval made in it */
+        if (fd->is_func_expr && fd->func_name == var_name) {
+            /* add a new variable with the function name */
+            var_idx = add_func_var(ctx, fd, var_name);
+            break;
         }
 
         if (fd->is_eval)
@@ -76715,7 +76736,6 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
         is_arg_scope = (scope_idx == ARG_SCOPE_END);
         if (!is_arg_scope) {
             /* add unscoped variables */
-            /* XXX: propagate is_const and var_kind too ? */
             for(i = 0; i < fd->arg_count; i++) {
                 vd = &fd->args[i];
                 if (vd->var_name != JS_ATOM_NULL) {
@@ -76744,8 +76764,8 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
                     vd = &fd->vars[v];
                     capture_var(fd, vd);
                     get_closure_var(ctx, s, fd,
-                                    JS_CLOSURE_LOCAL, v, vd->var_name, false,
-                                    vd->is_lexical, JS_VAR_NORMAL);
+                                    JS_CLOSURE_LOCAL, v, vd->var_name, vd->is_const,
+                                    vd->is_lexical, vd->var_kind);
                 }
             }
         } else {
@@ -76755,8 +76775,8 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
                 if (vd->scope_level == 0 && is_var_in_arg_scope(vd)) {
                     capture_var(fd, vd);
                     get_closure_var(ctx, s, fd,
-                                    JS_CLOSURE_LOCAL, i, vd->var_name, false,
-                                    vd->is_lexical, JS_VAR_NORMAL);
+                                    JS_CLOSURE_LOCAL, i, vd->var_name, vd->is_const,
+                                    vd->is_lexical, vd->var_kind);
                 }
             }
         }
