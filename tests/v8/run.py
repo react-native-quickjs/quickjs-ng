@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Runs V8's mjsunit tests with the JIT off and in several of its modes. What counts is a difference between the modes or a crash.
+"""Runs the tests in V8's repository with the JIT off and in several of its modes. What counts is a difference between the modes or a crash.
 
     run.py SHELL V8 [--dir DIR] [--jobs N] [--only TEXT] [--modes a,b] [--list FILE] [--limit SECONDS] [--part I/N] [--under CMD]
+                 [--suite mjsunit|webkit|mozilla] [--data DIR]
 
-SHELL is shell.c linked with an engine built with QJS_JIT_DEBUG, V8 a checkout of github.com/v8/v8 that has test/mjsunit (its programs are data here:
+SHELL is shell.c linked with an engine built with QJS_JIT_DEBUG, V8 a checkout of github.com/v8/v8 that has test/SUITE (its programs are data here:
 nothing is run from inside it). DIR gets results.json and the outputs of what differs. known.txt names tests that differ for a reason that is no fault,
-skip.txt those that cannot say anything about this engine. Ends with 1 if a test differs that known.txt does not name."""
+skip.txt those that cannot say anything about this engine. Ends with 1 if a test differs that known.txt does not name.
+In known.txt and skip.txt a test of another suite than mjsunit has the suite's name in front.
+webkit: DIR also gets expected.txt, the tests whose output without the JIT is not the one V8 expects, by reason.
+mozilla: --data is the directory with the tests, which V8's repository does not hold; expected.txt names the tests that say FAILED."""
 import argparse, collections, fnmatch, json, os, re, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -63,17 +67,61 @@ def cause(r):
     m = re.search(rb"Uncaught (.*)", r[1])
     return re.sub(r"\s+", " ", m.group(1).decode("latin1"))[:110] if m else f"exit {r[0]}"
 
+MOZILLA_DIRS = ["ecma", "ecma_2", "ecma_3", "js1_1", "js1_2", "js1_3", "js1_4", "js1_5"]       # the ones V8 runs
+MOZILLA_FRAME = {"browser.js", "shell.js", "jsref.js", "template.js"}
+
+def command(a, name):
+    path = os.path.join(a.root, name)
+    m = re.findall(r"^//\s+Files: (.*)$", open(path, encoding="latin1").read(), re.M)
+    more = [os.path.join(a.v8, f) for l in m for f in l.split()]
+    if a.suite == "webkit":
+        lib = os.path.join(a.root, "resources")
+        files = [*more, os.path.join(lib, "standalone-pre.js"), path, os.path.join(lib, "standalone-post.js")]
+    elif a.suite == "mozilla":
+        parts = name.split("/")
+        shells = [os.path.join(a.root, *parts[:i], "shell.js") for i in range(len(parts))]
+        files = [os.path.join(a.v8, "test/mozilla/mozilla-shell-emulation.js"), *filter(os.path.exists, shells), path]
+    else:
+        files = [os.path.join(a.root, "mjsunit.js"), os.path.join(HERE, "after.js"), *more, path]
+    return [a.shell, a.v8, os.path.join(HERE, "d8.js"), *files]
+
+def lines(b):
+    return [l.rstrip() for l in b.decode("utf-8", "replace").split("\n") if l.strip()]
+
+def unexpected(a, name, off):
+    """Why the output without the JIT is not the expected one, or None."""
+    if a.suite == "mozilla":
+        if name.endswith("-n.js"):      # it has to fail
+            return "no error" if off[0] == 0 and b"FAILED!" not in off[1] else None
+        return cause(off) if off[0] != 0 else "FAILED" if b"FAILED!" in off[1] else None
+    file = os.path.join(a.root, os.path.splitext(name)[0] + "-expected.txt")
+    if a.suite != "webkit" or not os.path.exists(file):
+        return None
+    want = [l for l in lines(open(file, "rb").read()) if not l.startswith("#")]
+    got = lines(off[1])
+    if got == want:
+        return None
+    if off[0] != 0:
+        return cause(off)
+    if len(got) != len(want):
+        return "other number of lines"
+    pairs = [(g, w) for g, w in zip(got, want) if g != w]
+    text = re.compile(r"\b(\w*Error)\b.*")
+    if all(text.sub(r"\1", g) == text.sub(r"\1", w) for g, w in pairs):
+        return "only the text of errors"
+    if any(g.startswith("FAIL") and not w.startswith("FAIL") for g, w in pairs):
+        return "fails where V8 passes"
+    return "passes where V8 fails" if any(w.startswith("FAIL") and not g.startswith("FAIL") for g, w in pairs) else "other text"
+
 def one(a, name):
-    root = os.path.join(a.v8, "test/mjsunit")
-    path = os.path.join(root, name)
-    text = open(path, encoding="latin1").read()
-    files = [path]
-    m = re.search(r"^// Files: (.*)$", text, re.M)
-    if m:
-        files = [os.path.join(a.v8, f) for f in m.group(1).split()] + files
-    cmd = [a.shell, a.v8, os.path.join(HERE, "d8.js"), os.path.join(root, "mjsunit.js"), os.path.join(HERE, "after.js"), *files]
+    cmd = command(a, name)
     off = run(cmd, NO_JIT, a.limit)
     res = {"off": "ok" if off[0] == 0 else cause(off), "bad": {}}
+    if off[0] != "time" and not too_big(off) and not crashed(off):
+        why = unexpected(a, name, off)
+        if why:
+            res["unexpected"] = why
+            open(os.path.join(a.dir, name.replace("/", "_") + ".off"), "wb").write(off[1])
     if off[0] == "time" or too_big(off):
         return name, res
     if crashed(off):
@@ -97,31 +145,49 @@ def main():
     p.add_argument("shell"); p.add_argument("v8"); p.add_argument("--dir", default="v8-out"); p.add_argument("--jobs", type=int, default=3)
     p.add_argument("--under", help="a command that runs another one with a limit on its memory; it is given the test's command line")
     p.add_argument("--only", default=""); p.add_argument("--modes", default="sync,exits,base"); p.add_argument("--list"); p.add_argument("--part", default="0/1", help="I/N: every Nth test, from the Ith"); p.add_argument("--limit", type=float, default=10)
+    p.add_argument("--suite", default="mjsunit", choices=["mjsunit", "webkit", "mozilla"]); p.add_argument("--data")
     a = p.parse_args()
     LIMIT[:] = [a.under] if a.under else []
     a.modes = a.modes.split(","); a.v8 = os.path.abspath(a.v8); a.shell = os.path.abspath(a.shell)
     os.makedirs(a.dir, exist_ok=True)
-    root = os.path.join(a.v8, "test/mjsunit")
+    if a.suite == "mozilla" and not a.data:
+        p.error("mozilla needs --data")
+    root = a.root = os.path.abspath(a.data) if a.suite == "mozilla" else os.path.join(a.v8, "test", a.suite)
+    full = lambda t: t if a.suite == "mjsunit" else f"{a.suite}/{t}"
     if a.list:
         tests = [l.split()[0] for l in open(a.list) if l.strip()]
     else:
         tests = sorted(os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(root) for f in fs if f.endswith((".js", ".mjs")))
+    if a.suite == "webkit":
+        tests = [t for t in tests if not t.startswith("resources/")]
+    elif a.suite == "mozilla":
+        tests = [t for t in tests if t.split("/")[0] in MOZILLA_DIRS and os.path.basename(t) not in MOZILLA_FRAME]
     skip, known = names("skip.txt"), names("known.txt")
-    left_out = [t for t in tests if matches(t, skip)]
-    tests = [t for t in tests if a.only in t and not matches(t, skip)]
+    left_out = [t for t in tests if matches(full(t), skip)]
+    tests = [t for t in tests if a.only in t and not matches(full(t), skip)]
     i, n = map(int, a.part.split("/"))
     tests = tests[i::n]
     t0 = time.time(); results = {}
     with ThreadPoolExecutor(a.jobs) as ex:
         for name, res in ex.map(lambda t: one(a, t), tests):
             results[name] = res
-            if res["bad"] and not matches(name, known):
+            if res["bad"] and not matches(full(name), known):
                 print(f"DIFFERS {name}  off: {res['off']}  {res['bad']}", flush=True)
     json.dump(results, open(os.path.join(a.dir, "results.json"), "w"), indent=1)
-    new = [n for n, r in results.items() if r["bad"] and not matches(n, known)]
+    new = [n for n, r in results.items() if r["bad"] and not matches(full(n), known)]
     count = collections.Counter(r["off"] for r in results.values())
     print(f"{len(results)} run in {time.time() - t0:.0f} s, {len(left_out)} left out, {len(new)} differ, {count['ok']} pass without the JIT")
     open(os.path.join(a.dir, "fails.txt"), "w").write("".join(f"{n:6} {c}\n" for c, n in count.most_common() if c != "ok"))
+    if a.suite != "mjsunit":
+        other = collections.defaultdict(list)
+        for n, r in results.items():
+            if "unexpected" in r:
+                other[r["unexpected"]].append(n)
+        other = sorted(other.items(), key=lambda x: -len(x[1]))
+        with open(os.path.join(a.dir, "expected.txt"), "w") as f:
+            for why, l in other:
+                f.write(f"{len(l)} {why}\n" + "".join(f"    {n}\n" for n in l))
+        print("without the JIT not as expected:", ", ".join(f"{len(l)} {why}" for why, l in other) or "none")
     return len(new) != 0
 
 if __name__ == "__main__":
