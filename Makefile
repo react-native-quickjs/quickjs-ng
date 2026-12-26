@@ -129,6 +129,7 @@ cxxtest: CXXFLAGS=-std=c++11 -fsyntax-only -Wall -Wextra -Werror -pedantic
 cxxtest: cxxtest.cc quickjs.h
 	$(CXX) $(CXXFLAGS) -DJS_NAN_BOXING=0 $<
 	$(CXX) $(CXXFLAGS) -DJS_NAN_BOXING=1 $<
+	$(CXX) $(CXXFLAGS) -DJS_CHECK_JSVALUE $<
 
 test: $(QJS)
 	$(RUN262) -c tests.conf

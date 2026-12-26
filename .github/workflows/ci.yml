@@ -202,6 +202,7 @@ jobs:
         run: |
           cl.exe /DJS_NAN_BOXING=0 /Zs cxxtest.cc
           cl.exe /DJS_NAN_BOXING=1 /Zs cxxtest.cc
+          cl.exe /DJS_CHECK_JSVALUE /Zs cxxtest.cc
 
   windows-clang:
     runs-on: windows-latest
@@ -227,6 +228,7 @@ jobs:
         run: |
           clang.exe -D JS_NAN_BOXING=0 -fsyntax-only cxxtest.cc
           clang.exe -D JS_NAN_BOXING=1 -fsyntax-only cxxtest.cc
+          clang.exe -D JS_CHECK_JSVALUE -fsyntax-only cxxtest.cc
       - name: test
         run: |
           cp build\fib.dll examples\
@@ -256,6 +258,7 @@ jobs:
         run: |
           clang-cl.exe /DJS_NAN_BOXING=0 /Zs cxxtest.cc
           clang-cl.exe /DJS_NAN_BOXING=1 /Zs cxxtest.cc
+          clang-cl.exe /DJS_CHECK_JSVALUE /Zs cxxtest.cc
       - name: test
         run: |
           cp build\${{matrix.buildType}}\fib.dll examples\
