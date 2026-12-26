@@ -3886,7 +3886,11 @@ static JSValue js_wasm_memory_buffer(JSContext *ctx, JSValueConst this_val)
 static int jw_arg(JSContext *ctx, JWVal type, int argc, JSValueConst *argv, int i, uint64_t *out)
 {
     if (i >= argc) {
-        *out = jw_top(type) == JWT_FUNCREF ? 0 : jw_top(type) == JWT_EXTERNREF ? (uint64_t)JS_UNDEFINED : 0;
+        if (jw_is_ref(type) && (type & JWR_NONNULL)) {
+            JS_ThrowTypeError(ctx, "Argument %d must be specified for a type without null", i);
+            return -1;
+        }
+        *out = jw_top(type) != JWT_EXTERNREF ? 0 : jw_kind(type) == JWT_NOEXTERN ? (uint64_t)JS_NULL : (uint64_t)JS_UNDEFINED;
         return 0;
     }
     return jw_from_js(ctx, type, argv[i], out);

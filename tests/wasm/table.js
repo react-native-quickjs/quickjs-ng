@@ -136,4 +136,18 @@ const BAD = 'null function or function signature mismatch', OUT = 'table index i
   tab.grow(1, tab.get(1));
   eq(a.call(2), 2);
 }
+// a value that is left out: the default of the type, if it has one
+{
+  const NOEXTERN = 0x72, m = new Mod();
+  m.table(EXTERNREF, 0, 9, 'any');
+  m.table([0x63, NOEXTERN], 0, 9, 'none');
+  m.func([], [I32], [], [i32(0), tget(1), refIsNull], 'isNull');
+  const e = new WebAssembly.Instance(new WebAssembly.Module(m.bytes())).exports;
+  e.any.grow(1);
+  eq(e.any.get(0), undefined);
+  e.none.grow(1);
+  eq(e.none.get(0), null);
+  eq(e.isNull(), 1);
+}
+
 done('table');
