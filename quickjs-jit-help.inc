@@ -3968,7 +3968,9 @@ static JSValue jh_park(JSContext *ctx, uint64_t pc, uint64_t live)
             js_dup(fr[ctz64(m)]);
 #if QJS_JIT_DEBUG
         for (i = 0; rt->jit->verify && i < n - REGVM_HS; i++)
-            if (!(live >> i & 1) && !JS_IsUndefined(fr[i]))
+            if (!(live >> i & 1) && !JS_IsUndefined(fr[i])) {
+                fprintf(stderr, "jit: register %u of %u was written in a step of a generator and is not in the mask %llx, pc %u, value %llx\n", i, n,
+                        (unsigned long long)((JSJitCo *)f)->held, (unsigned)pc, (unsigned long long)fr[i]);
                 abort();
 #endif
     } else if (n > 24 && __builtin_popcountll(live) <= (int)countof(t)) {

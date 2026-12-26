@@ -1420,7 +1420,8 @@ static inline __attribute__((always_inline)) int jit_co_again(JSContext *ctx, JS
     f = &r->run;
     b = f->b;
     co = b->jit->gen[r->k];
-    if (unlikely(co == NULL || co->pc != r->pc || co->dead || ctx->interrupt_counter <= 1 || b->regvm_pic != f->pic || !sf->rv_owns_regs ||
+    /* without rv_live the interpreter parked it, at the same `yield`: the frame owns every register then, and any can hold something */
+    if (unlikely(co == NULL || co->pc != r->pc || co->dead || ctx->interrupt_counter <= 1 || b->regvm_pic != f->pic || !sf->rv_owns_regs || sf->rv_live == 0 ||
                  s->throw_flag || js_check_stack_overflow(rt, 0) || js_jit_deep(rt)))
         return 0;
     ctx->interrupt_counter--;
