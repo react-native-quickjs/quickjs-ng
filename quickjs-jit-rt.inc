@@ -30,6 +30,7 @@
 #define js_jit_mem_end(m) ((void)0)
 #define js_jit_link_call(m, at, to) (-1)
 #define js_jit_link_jump(m, at, to) (-1)
+#define js_jit_link_helper(m, at, to, tail) (-1)
 #define jj_compile(in, out) 0
 #define jj_rx_compile(a, bc, len, width, link, out) 0
 #endif
