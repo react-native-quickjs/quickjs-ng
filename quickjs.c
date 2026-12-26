@@ -99474,8 +99474,11 @@ static JSEvalKept *js_eval_look(JSContext *ctx, JSValueConst val, bool *phit)
     h = hash_string(p, 1);
     e = &rt->evals[(h ^ h >> 16) & (JS_EVALS - 1)];
     if (e->hash == h && e->len == len && e->wide == p->is_wide_char) {
-        if (e->ctx == ctx && e->fast == rt->compile_mode && !JS_IsUndefined(e->fn))
-            *phit = memcmp(strv(JS_VALUE_GET_STRING(e->text)), strv(p), (size_t)len << p->is_wide_char) == 0;
+        if (e->ctx == ctx && e->fast == rt->compile_mode && !JS_IsUndefined(e->fn)) {
+            JSString *t = JS_VALUE_GET_STRING(e->text);     /* of an earlier text, until the program of this one is there */
+
+            *phit = t->len == len && t->is_wide_char == p->is_wide_char && memcmp(strv(t), strv(p), (size_t)len << p->is_wide_char) == 0;
+        }
         return e;
     }
     e->hash = h;
