@@ -15,7 +15,11 @@
 #include <pthread.h>
 #include <strings.h>
 #include <signal.h>
+#ifdef __APPLE__
+#include <sys/ucontext.h> /* <ucontext.h> wants _XOPEN_SOURCE there, which hides other things */
+#else
 #include <ucontext.h>
+#endif
 #include "quickjs-wasm.h"
 #include "quickjs-jit-ir.h"
 

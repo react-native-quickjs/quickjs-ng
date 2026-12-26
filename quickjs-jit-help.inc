@@ -3728,7 +3728,8 @@ JK_HELPER(jk_slot_or) { JSValue v = jh_slot_or(ctx, JK(0), JK(1)); (void)fp; ret
         "ldp x10, x9, [x0, #-80]\n\tldp x12, x11, [x0, #-96]\n\tldur x13, [x0, #-104]\n\tldr x0, [x0]\n\t" \
         "cmp x17, #0\n\tldr x30, [sp], #32\n\tret" :: "S"(helper), "i"(offsetof(JSJitCode, save_at)), "S"(jit_throw_stub)); \
 }
-#define JIT_KEEP_THROWS "cmp w0, #2\n\tb.eq %2\n\t"
+/* around a plain branch: Mach-O has no conditional one to another function */
+#define JIT_KEEP_THROWS "cmp w0, #2\n\tb.ne 3f\n\tb %2\n3:\n\t"
 #endif
 JIT_KEEP_STUB(jit_k_poll, jk_poll, JIT_KEEP_THROWS)
 
