@@ -530,6 +530,8 @@ add_executable(lre-test
 )
 target_compile_definitions(lre-test PRIVATE ${qjs_defines})
 
+include(modules/modules.cmake)
+
 # Unicode generator
 #
 

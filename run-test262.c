@@ -46,6 +46,9 @@
 #include "quickjs.h"
 #include "quickjs-c-atomics.h"
 #include "quickjs-libc.h"
+#ifdef QJS_HAVE_INTL
+#include "IntlModuleC.h"
+#endif
 
 #define CMD_NAME "run-test262"
 
@@ -924,6 +927,9 @@ static JSValue add_helpers1(JSContext *ctx)
 {
     JSValue global_obj, obj262, is_html_dda;
 
+#ifdef QJS_HAVE_INTL
+    qjs_intl_install(ctx);
+#endif
     global_obj = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, global_obj, "print",
                       JS_NewCFunction(ctx, js_print_262, "print", 1));
@@ -2182,6 +2188,9 @@ int main(int argc, char **argv)
     bool can_block = true;
     bool enable_progress = true;
 
+#ifdef QJS_INTL_DESKTOP_PLATFORM
+    qjs_intl_install_desktop_platform();
+#endif
     js_std_set_worker_new_context_func(JS_NewCustomContext);
 
     init_thread_local_storage(tls);
