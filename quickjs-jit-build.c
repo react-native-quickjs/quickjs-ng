@@ -4055,7 +4055,7 @@ static uint32_t helper_get(JB *jb, uint32_t o, uint32_t atom, int site)
     if (jb->acc != NULL) {
         uint32_t a[2] = { o, jb->akey };
 
-        return jb_call(jb, J_CALL_H, JH_GET_PRIVATE, R_TAG, JT_ANY, 2, a);
+        return jb_call(jb, J_CALL_H, jj_at(jb->g, jb->akey)->type == JT_STR ? JH_GET_NAMED : JH_GET_PRIVATE, R_TAG, JT_ANY, 2, a);
     }
     {
     uint32_t args[4] = { o, jb_atom(jb, atom), jb_ptr(jb, jb->inst->fn->b), jb_site(jb, (uint32_t)site) };
@@ -4378,8 +4378,14 @@ static void helper_put(JB *jb, uint32_t o, uint32_t atom, int site, uint32_t v)
     if (jb->acc != NULL) {
         uint32_t a[3] = { o, v, jb->akey };
 
-        if (jb->akey == JN_NONE)
+        if (jb->akey == JN_NONE) {
             a[2] = jb_atom(jb, atom);
+        } else if (site != SITE_DEFINE && jj_at(jb->g, jb->akey)->type == JT_STR) {
+            a[1] = jb->akey;
+            a[2] = v;
+            jb_call(jb, J_CALL_H, JH_PUT_NAMED, R_NONE, 0, 3, a);
+            return;
+        }
         jb_call(jb, J_CALL_H, jb->akey == JN_NONE ? JH_DEFINE_FIELD : site == SITE_DEFINE ? JH_DEFINE_PRIVATE : JH_PUT_PRIVATE, R_NONE, 0, 3, a);
         return;
     }
@@ -4863,6 +4869,25 @@ static uint32_t elem_both(JB *jb, uint32_t o, uint32_t k, uint32_t v, int cls, i
 }
 
 /* The class of the receiver at an element site: 0 an array, 255 several kinds, else a typed array's number. */
+/* `o[key]` where the key is a string known here and was that when it was seen: the site for the access to the field of that name. */
+static int named_element(JB *jb, uint32_t key)
+{
+    const JJFn *fn = jb->inst->fn;
+    const JNode *x = jj_at(jb->g, key);
+    uint32_t i;
+
+    if (x->op != J_CONST || x->type != JT_STR)
+        return 0;
+    for (i = 0; i < fn->naccs && fn->accs[i].pc != jb->pc; i++)
+        ;
+    if (i == fn->naccs || fn->accs[i].s.n == 0 || jb_const_index(jb, fn->accs[i].key) != x->aux)
+        return 0;
+    JJ_USE(&fn->accs[i], JU_ANY);
+    jb->akey = key;
+    jb->acc = &fn->accs[i].s;
+    return 1;
+}
+
 uint32_t jb_get_element(JB *jb, uint32_t o, uint32_t k)
 {
     JJFn *fn = jb->inst->fn;
@@ -4884,6 +4909,12 @@ uint32_t jb_get_element(JB *jb, uint32_t o, uint32_t k)
         args[0] = jb_node(jb, J_CHARCODE, R_I32, JT_INT, o, k, JN_NONE, 0);
         jj_at(jb->g, args[0])->flags |= NF_NONNEG;
         return jb_call(jb, J_CALL_P, JH_FROM_CHAR, R_TAG, JT_STR, 1, args);
+    }
+    if (named_element(jb, k)) {
+        uint32_t r = jb_get_field(jb, o, 0, REG_IC_NONE);
+
+        jb->acc = NULL;
+        return r;
     }
     if (both)
         cls -= JJ_FB_BOTH;
@@ -4937,6 +4968,11 @@ static void put_element(JB *jb, uint32_t o, uint32_t k, uint32_t v)
                 vo->f[at] = v;
             return;
         }
+    }
+    if (named_element(jb, k)) {
+        jb_put_field(jb, o, 0, REG_IC_NONE, v);
+        jb->acc = NULL;
+        return;
     }
     if (both)
         cls -= JJ_FB_BOTH;
