@@ -227,6 +227,7 @@ typedef struct JJCallee {
     const void *only;               /* the only function object made of the JS function, or NULL */
     int32_t selffn;                 /* -1: none */
     uint8_t own;                    /* Function.prototype.call: of Object.prototype.hasOwnProperty, so far */
+    uint8_t selfplain;              /* the function it was given does not look at `this`: a second argument of an iterating method says nothing */
     uint8_t selfargs, selfchk;      /* arguments the JS version is for, 2 and 3: reduce and reduceRight; it fills an array made before it starts (JH_ARR_PRISTINE) */
     const void *cfn;
     const JJTpl *tpl;               /* a field initializer that only defines constants; or NULL */

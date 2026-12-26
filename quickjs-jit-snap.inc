@@ -1507,6 +1507,14 @@ static int32_t take_instance(JSContext *ctx, JSJitJob *job, JSObject *co)
     return sh;
 }
 
+static bool jit_looks_at_this(const JSFunctionBytecode *b)
+{
+    const JSRegRopInfo *ri = b->realm->rt->regvm_rop_info;
+
+    return regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_load_this) || regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_get_this_field) ||
+        regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_get_this_field2);
+}
+
 static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int ctor, JJCallee *c)
 {
     JSJit *J = ctx->rt->jit;
@@ -1567,6 +1575,7 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
             c->selfobj = s;
             jit_self_name(ctx, t->fobj);
             c->selfargs = k == SELF_REDUCE ? 2 : k == SELF_REDUCERIGHT ? 3 : 1;
+            c->selfplain = c->selfargs == 1 && k != SELF_SORT && !t->extra->is_lazy && !jit_looks_at_this(t->extra);
             c->selfchk = k == SELF_MAP || k == SELF_FILTER ? JH_ARR_PRISTINE : k == SELF_SORT ? JH_SORT_TAKE : 0;
         }
     }

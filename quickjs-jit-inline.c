@@ -951,7 +951,7 @@ static uint32_t self_hosted(JB *jb, const JJCallee *t, uint32_t thisv, uint32_t 
     JJCallee self;
     int k;
 
-    if (t->selffn < 0 || t->extra == NULL || (t->selfargs == 1 ? argc != 1 : argc != 2 && (argc != 1 || (jb->inst->fn->fb[jb->pc] & JF_BOUNDS))) || jb->effect || (jb->inst->fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE)) ||
+    if (t->selffn < 0 || t->extra == NULL || (t->selfargs == 1 ? argc != 1 && !(argc == 2 && t->selfplain) : argc != 2 && (argc != 1 || (jb->inst->fn->fb[jb->pc] & JF_BOUNDS))) || jb->effect || (jb->inst->fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE)) ||
         !(jj_at(g, thisv)->type & JT_OBJ) || !(jj_at(g, args[0])->type & JT_OBJ) ||
         (jb_virt(jb, args[0]) != NULL && jb_vfunc_of(jb, args[0]) == NULL))
         return JN_NONE;
@@ -976,6 +976,8 @@ static uint32_t self_hosted(JB *jb, const JJCallee *t, uint32_t thisv, uint32_t 
         jb_know_fn(jb, cb, t->extra);
     }
     a[0] = cb;
+    if (t->selfargs == 1)
+        argc = 1;
     for (k = 1; k < argc; k++)
         a[k] = args[k];
     if (t->selfargs > 1) {
