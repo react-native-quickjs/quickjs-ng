@@ -1009,6 +1009,14 @@ void jf_translate(JB *jb, Inst *in, const JIns *s)
         if (jb_define_known(jb, jb_res(jb, jf_load_reg(jb, in, (uint32_t)v[0])), jb_res(jb, jf_load_reg(jb, in, (uint32_t)v[1])),
                             jb_res(jb, jf_load_reg(jb, in, (uint32_t)v[2]))))
             return;
+        for (k = 0; k < 3; k++)
+            a[k] = jb_res(jb, jf_load_reg(jb, in, (uint32_t)v[k]));
+        if (jj_at(jb->g, a[0])->type == JT_OBJ && jb_virt(jb, a[0]) == NULL && jj_at(jb->g, a[1])->type == JT_INT) {
+            for (k = 0; k < 3; k++)
+                a[k] = jb_tag(jb, a[k]);
+            jb_call(jb, J_CALL_H, JH_LIST_ADD, R_TAG, JT_UNDEF, 3, a);
+            return;
+        }
         break;
     case ROP_get_super:
         a[0] = jb_res(jb, jf_load_reg(jb, in, (uint32_t)v[1]));

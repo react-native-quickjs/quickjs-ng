@@ -13321,7 +13321,8 @@ static inline JSObject *js_young_array_cell(JSContext *ctx, unsigned cls, uint8_
 }
 
 static uint8_t js_young_arr_bsi[JS_YARR_MAX + 1];
-static JSObject *js_young_long_array(JSContext *ctx, int count)
+/* `room`: of how many elements it is meant to be soon; it has some more */
+static JSObject *js_young_long_array(JSContext *ctx, int count, int room)
 {
     static uint8_t bsi[Y_NCLS - Y_CLS_LONG];
     static uint16_t site[Y_NCLS - Y_CLS_LONG];
@@ -13329,7 +13330,7 @@ static JSObject *js_young_long_array(JSContext *ctx, int count)
     YSite *ys;
     JSObject *p;
 
-    while (y_long_room[k] < count)
+    while (y_long_room[k] < room)
         k++;
     if (unlikely(site[k] == 0)) {
         if (y_site_n >= 4096)
@@ -13348,16 +13349,18 @@ static JSObject *js_young_long_array(JSContext *ctx, int count)
 }
 /* A nursery array of `count` elements (1..JS_YARR_LONG), the elements and the shape uncounted. Any access that is not the interpreter's own
    young-aware read or in-bounds store goes through JS_ARR_VALS and promotes it. JS_UNINITIALIZED when the nursery declines. */
-static JSValue js_new_young_array(JSContext *ctx, const JSValue *src, int count)
+static JSValue js_new_young_array_room(JSContext *ctx, const JSValue *src, int count, int room)
 {
-    JSObject *p = count <= JS_YARR_MAX ? js_young_array_cell(ctx, 4 + count, &js_young_arr_bsi[count], ctx->array_shape, 1, count, count)
-                                       : js_young_long_array(ctx, count);
+    JSObject *p = room <= JS_YARR_MAX ? js_young_array_cell(ctx, 4 + room, &js_young_arr_bsi[room], ctx->array_shape, 1, room, count)
+                                      : js_young_long_array(ctx, count, room);
 
     if (!p)
         return JS_MKVAL(JS_TAG_UNINITIALIZED, 0);
     memcpy(p->u.array.u.values, src, (size_t)count * sizeof(JSValue));
     return JS_MKPTR(JS_TAG_OBJECT, p);
 }
+
+static JSValue js_new_young_array(JSContext *ctx, const JSValue *src, int count) { return js_new_young_array_room(ctx, src, count, count); }
 
 /* The result of a match with up to JS_YARR_MAX captures, most often read once and dropped, as a nursery cell. It takes the references to `input` and
    to the captures `vals`: the cell counts none of its values, so they are released, and a collection that reaches the cell keeps them
