@@ -64,6 +64,8 @@ with another machine. The first calls of functions are not in them: they take lo
 | typescript | 8.7 MB | 113 | 506 | 29.1 MB | 13 | 2.1 |
 | Babylon.js | 8.4 MB | 167 | 844 | 46.0 MB | 31 | 4.0 |
 
+Read without a copy, 1.5 to 4% of the time stays on the thread that runs the script.
+
 Compiling elsewhere takes four to eight times as long as compiling where the script runs, because there functions wait for their first call. So this
 pays when the text is there well before the thread is free, or when the bytes are kept for the next start. When the script is wanted at once,
 compile it where it runs.
