@@ -57989,7 +57989,7 @@ static uint8_t *regvm_yield_star_next(uint8_t *p, int d)
     return NULL;
 }
 
-/* What the body of the generator function `b` is, see gen_yields. It can run like the body of an ordinary function when its parameters run no
+/* What the body of the generator or async function `b` is, see gen_yields. It can run like the body of an ordinary function when its parameters run no
    code before `initial_yield`, so that all it does happens in the first `next`, and the threaded chain has all its instructions. */
 static __attribute__((noinline)) int regvm_gen_kind_find(JSFunctionBytecode *b)
 {
@@ -58000,8 +58000,8 @@ static __attribute__((noinline)) int regvm_gen_kind_find(JSFunctionBytecode *b)
         return 0;
     ri = b->realm->rt->regvm_rop_info;
     b->gen_yields = 1;
-    if (b->func_kind != JS_FUNC_GENERATOR || regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_yield) ||
-        regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_yield_star))
+    if ((b->func_kind != JS_FUNC_GENERATOR && b->func_kind != JS_FUNC_ASYNC) || regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_yield) ||
+        regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_yield_star) || regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_await))
         return 1;
     b->gen_yields = 2;
 #if QJS_JIT
@@ -58012,7 +58012,7 @@ static __attribute__((noinline)) int regvm_gen_kind_find(JSFunctionBytecode *b)
         p += (*p >= ROP_put_local_s0 && *p <= ROP_put_local_s3) || (*p >= ROP_put_local_xfer_s0 && *p <= ROP_put_local_xfer_s3) ? 3 :
              *p == ROP_put_local || *p == ROP_put_local_xfer ? 5 : 0;
     }
-    if (*p != ROP_initial_yield)
+    if (*p != ROP_initial_yield && b->func_kind == JS_FUNC_GENERATOR)
         return 2;
     while (p < end) {
         if (!regvm_is_threaded[*p] && *p != ROP_initial_yield && *p != ROP_return_async)
@@ -58302,6 +58302,63 @@ static bool js_async_function_continue(JSContext *ctx, JSJobEntry *e)
     return ok;
 }
 
+#ifdef REGVM_DELEGATE_CALL
+/* A call of an async function without an `await`: nothing can see it unfinished, so its body runs like that of an ordinary function and its
+   promise is made when the outcome is known. */
+static __attribute__((noinline)) JSValue js_async_function_call_plain(JSContext *ctx, JSValueConst func_obj, JSValueConst this_obj,
+                                                                      int argc, JSValueConst *argv)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(func_obj);
+    JSFunctionBytecode *b = p->u.func.function_bytecode;
+    JSRuntime *rt = ctx->rt;
+    JSValue ret, promise, error;
+    int code = 0;
+
+#if QJS_JIT
+    code = b->gen_yields == 3 && rt->jit != NULL ? js_jit_gen_ready(ctx, b) : 0;
+    if (code < 0)
+        return JS_EXCEPTION;
+    if (code)
+        ret = js_dup(js_jit_call(ctx, p, (JSValue)this_obj, (JSValue *)argv, argc, 0));
+#endif
+    if (!code) {
+        JSAsyncFunctionState fs;
+        JSValue room[48];
+        int k = 0;
+
+        memset(&fs, 0, sizeof(fs));
+        if (async_func_init(ctx, &fs, func_obj, this_obj, argc, argv, async_func_size(b, argc) <= sizeof(room) ? room : NULL))
+            return JS_EXCEPTION;
+#if QJS_JIT
+        if (rt->jit != NULL)
+            k = js_jit_async_step(ctx, &fs, &ret);
+#endif
+        if (k == 0)
+            ret = async_func_resume(ctx, &fs);
+        if (!JS_IsException(ret)) {
+            ret = fs.frame.cur_sp[-1];
+            fs.frame.cur_sp[-1] = JS_UNDEFINED;
+        }
+        async_func_free(rt, &fs);
+    }
+    if (unlikely(JS_IsException(ret))) {
+        if (JS_IsUncatchableError(rt->current_exception))
+            return JS_EXCEPTION;
+        error = JS_GetException(ctx);
+        promise = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
+        if (!JS_IsException(promise))
+            js_promise_settle(ctx, promise, error, true);
+        JS_FreeValue(ctx, error);
+        return promise;
+    }
+    promise = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
+    if (!JS_IsException(promise))
+        js_promise_settle(ctx, promise, ret, false);
+    JS_FreeValue(ctx, ret);
+    return promise;
+}
+#endif
+
 static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
                                       JSValueConst this_obj,
                                       int argc, JSValueConst *argv, int flags)
@@ -58313,6 +58370,11 @@ static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
 
     if (unlikely(b->is_lazy) && async_func_body(ctx, b))
         return JS_EXCEPTION;
+#ifdef REGVM_DELEGATE_CALL
+    /* a promise hook is told of the promise before the body runs */
+    if (regvm_gen_kind(b) >= 2 && ctx->rt->promise_hook == NULL)
+        return js_async_function_call_plain(ctx, func_obj, this_obj, argc, argv);
+#endif
     room = async_func_size(b, argc);
     if (room > 4096)
         room = 0;                       /* a promise can keep the block for long after the function ended */

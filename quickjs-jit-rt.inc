@@ -1829,11 +1829,12 @@ static int js_jit_light(JSFunctionBytecode *b)
     return b->jit_light > 1;
 }
 
-/* A generator without a yield whose body compiled code may run like that of an ordinary function: for a `yield*`, see regvm_delegate_call. */
+/* A generator without a yield, or an async function without an `await`, whose body compiled code may run like that of an ordinary function: see
+   regvm_delegate_call and js_async_function_call_plain. */
 static int jit_gen_plain(const JSFunctionBytecode *b)
 {
 #ifdef REGVM_DELEGATE_CALL
-    return b->func_kind == JS_FUNC_GENERATOR && regvm_gen_kind((JSFunctionBytecode *)b) == 3;
+    return (b->func_kind == JS_FUNC_GENERATOR || b->func_kind == JS_FUNC_ASYNC) && regvm_gen_kind((JSFunctionBytecode *)b) == 3;
 #else
     return 0;
 #endif

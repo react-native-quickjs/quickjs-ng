@@ -146,6 +146,8 @@ static JSValue jit_call(JSContext *ctx, JSValue callee, JSValue this_obj, JSValu
             if (!JS_IsUninitialized(rv))
                 return rv;
         }
+    } else if (p->class_id == JS_CLASS_ASYNC_FUNCTION && p->u.func.function_bytecode->realm == ctx) {
+        return js_async_function_call(ctx, callee, this_obj, argc, vc(argv), 0);
     } else if (p->class_id == JS_CLASS_C_FUNCTION && p->u.cfunc.realm == ctx) {
         uint8_t k = p->u.cfunc.lean_i;
 
