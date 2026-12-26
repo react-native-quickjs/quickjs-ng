@@ -55,10 +55,10 @@ jobs:
             Windows) choco install -y --no-progress ccache ninja ;;
           esac
       - name: compiler cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: .ccache
-          key: ccache-${{ matrix.name }}-${{ github.sha }}
+          key: ccache-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ccache-${{ matrix.name }}-
       - name: test262
         if: runner.os == 'Linux'
@@ -66,5 +66,12 @@ jobs:
       - name: build and test
         run: bash .github/ci/check.sh
       - name: cache statistics
-        if: ${{ !cancelled() }}
+        if: always()
         run: ccache -s
+      # also after a failed or cancelled run, which actions/cache by itself does not do: what was compiled need not be compiled again
+      - name: keep the compiler cache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
