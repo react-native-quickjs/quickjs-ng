@@ -147,6 +147,9 @@ typedef struct JSRegRopInfo {
 #define REGVM_INFO_ARGS     2 /* it can write an argument or make a reference to one (regvm_argv_safe_op) */
 #define REGVM_INFO_THREADED 4 /* it has a threaded handler */
 #define REGVM_INFO_UNOBSERVED 8 /* regvm_rop_unobserved */
+#define REGVM_INFO_SITE    16 /* regvm_slots_and_sites changes it */
+#define REGVM_INFO_SELECT  64 /* the encoder may choose another form for it */
+#define REGVM_INFO_WINDOW  32 /* it needs registers of the call window (regvm_win_size) */
 /* An instruction's operand bytes in the wide register form, or -1 when the
    opcode has no format. */
 static inline int regvm_rop_wsize(const JSRegRopInfo *ri, int op)
@@ -79864,6 +79867,20 @@ static int regvm_own_second_dest_index(uint16_t rop);
 static bool regvm_op_writes_args(int op);
 
 static bool regvm_rop_unobserved(int op);
+/* Whether regvm_win_size counts the instruction. */
+static bool regvm_rop_window(int op)
+{
+    switch (op) {
+    case ROP_call: case ROP_call_method: case ROP_init_fields: case ROP_construct: case ROP_tail_call: case ROP_tail_call_method:
+    case ROP_array_from: case ROP_object_fill: case ROP_define_class: case ROP_define_class_computed: case ROP_for_in_start:
+    case ROP_for_in_next: case ROP_append: case ROP_apply_arguments: case ROP_iter_start: case ROP_for_await_of_start: case ROP_iter_next:
+    case ROP_iter_value_done: case ROP_iterator_call: case ROP_apply: case ROP_apply_eval: case ROP_eval:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static void js_regvm_rop_info_init(JSRegRopInfo *ri)
 {
     int op, k, n, at;
@@ -79904,6 +79921,13 @@ static void js_regvm_rop_info_init(JSRegRopInfo *ri)
         if (ri[op].dst2 >= 0)
             ri[op].rd_arg &= (uint8_t)~(1u << ri[op].dst2);
         ri[op].flags = regvm_rop_unobserved(op) ? REGVM_INFO_UNOBSERVED : 0;
+        if ((fmt && strchr(fmt, 's')) || op == ROP_get_local || op == ROP_put_local || op == ROP_put_local_xfer)
+            ri[op].flags |= REGVM_INFO_SITE;
+        if (op == ROP_binary || op == ROP_unary || op == ROP_branch_cmp_reg_reg || op == ROP_binary_imm || op == ROP_branch || op == ROP_load_i8 ||
+            op == ROP_move || op == ROP_add_imm_self_branch || op == ROP_inc_branch_lt)
+            ri[op].flags |= REGVM_INFO_SELECT;
+        if (regvm_rop_window(op))
+            ri[op].flags |= REGVM_INFO_WINDOW;
         memset(ri[op].atoms, 0, sizeof(ri[op].atoms));
         for (k = n = 0, at = 1; fmt && fmt[k]; k++) {
             char one[2] = { fmt[k], 0 };
@@ -82321,14 +82345,16 @@ static void regvm_arg_index_sync(JSRegIR *ir)
     for (i = ir->aw_scanned; i < ir->n_insns; i++) {
         const JSRegInsn *in = &ir->insns[i];
         const JSRegRopInfo *oi = &ir->ri[in->rop];
-        int k, nk = in->n_ops < oi->flen ? in->n_ops : oi->flen;
-        unsigned m;
-        if (!regvm_rop_fmt[in->rop])
-            continue;
-        for (m = oi->rd_arg & ((1u << nk) - 1); m; m &= m - 1) {
-            int r = in->ops[__builtin_ctz(m)];
-            if (r >= 0 && r < ir->aw_n)
-                ir->aw_reads[r]++;
+        int k, nk = in->n_ops < oi->flen ? in->n_ops : oi->flen; /* flen is 0 without a format */
+        unsigned m = oi->rd_arg;
+
+        for (k = 0; k < nk; k++, m >>= 1) {
+            int r = in->ops[k];
+
+            if ((unsigned)r < (unsigned)ir->aw_n)
+                ir->aw_reads[r] += m & 1;
+            else if (r <= REGVM_WIN(0))
+                ir->aw_last_win = i;
         }
         /* A placeholder (a `move` with no operands) has no destination. */
         if (oi->dst >= 0 && oi->dst < nk) {
@@ -82336,9 +82362,6 @@ static void regvm_arg_index_sync(JSRegIR *ir)
             if (d >= 0 && d < ir->aw_n)
                 ir->aw_def[d] = i;
         }
-        for (k = 0; k < nk; k++)
-            if (in->ops[k] <= REGVM_WIN(0))
-                ir->aw_last_win = i;
     }
     ir->aw_scanned = ir->n_insns;
 }
@@ -84065,7 +84088,9 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
         JSRegInsn *in = &ir->insns[i];
         int a, b;
 
-        if (in->rop == ROP_binary) {
+        if (!(ir->ri[in->rop].flags & REGVM_INFO_SELECT)) {
+            ;
+        } else if (in->rop == ROP_binary) {
             /* The kind moves into the opcode, dropping its operand: dst, lhs,
                rhs. Idempotent across relaxation passes. */
             int dop = in->n_ops == 4 ? regvm_bin_opcode(in->ops[1]) : -1;
@@ -84151,18 +84176,15 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
             goto done;
         }
         insn_size[i] = 1 + ir->ri[in->rop].size[wide != 0];
+        insn_pc[i] = code_len;
+        code_len += insn_size[i];
         if (ir->ri[in->rop].narrow && ir->ri[in->rop].tidx >= 0)
             branches[n_branches++] = i;
     }
-    for (;;) {
+    /* in less code every branch fits; the emission checks the targets */
+    while (code_len > 127) {
         int changed = 0, j;
 
-        for (i = code_len = 0; i < ir->n_insns; i++) {
-            insn_pc[i] = code_len;
-            code_len += insn_size[i];
-        }
-        if (code_len <= 127)
-            break; /* every branch fits; the emission checks the targets */
         for (j = 0; j < n_branches; j++) {
             JSRegInsn *in;
 
@@ -84203,6 +84225,10 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
         }
         if (!changed)
             break;
+        for (i = code_len = 0; i < ir->n_insns; i++) {
+            insn_pc[i] = code_len;
+            code_len += insn_size[i];
+        }
     }
 #ifdef QJS_REGVM_COUNT
     if (REGVM_KNOB("REGVM_DUMP")) {
@@ -84241,7 +84267,7 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
             int32_t v = in->ops[k];
             switch (fmt[k]) {
             case 'r': {
-                int r = regvm_reg_of(in, k, ireg, n_values, scratch_reg, win_base, cycle_reg);
+                int r = v >= 0 && v < n_values ? ireg[v] : regvm_reg_of(in, k, ireg, n_values, scratch_reg, win_base, cycle_reg);
                 if (r < 0) {
                     /* A value the allocator never saw: a modelling gap, so
                        refuse. */
@@ -84253,7 +84279,7 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
                 /* The narrow form holds offsets 0..255, i.e. registers below
                    REGVM_NARROW_REG_MAX. */
                 r *= (int)sizeof(JSValue);
-                if (wide && !nar) { code[p++] = (uint8_t)r; code[p++] = (uint8_t)(r >> 8); }
+                if (wide && !nar) { put_u16(code + p, r); p += 2; }
                 else code[p++] = (uint8_t)r;
                 break;
             }
@@ -84261,12 +84287,12 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
                 code[p++] = (uint8_t)v;
                 break;
             case 'u': case 's':
-                code[p++] = (uint8_t)v; code[p++] = (uint8_t)((uint32_t)v >> 8);
+                put_u16(code + p, v);
+                p += 2;
                 break;
             case 'I': case 'c': case 'a':
-                code[p++] = (uint8_t)v; code[p++] = (uint8_t)((uint32_t)v >> 8);
-                code[p++] = (uint8_t)((uint32_t)v >> 16);
-                code[p++] = (uint8_t)((uint32_t)v >> 24);
+                put_u32(code + p, v);
+                p += 4;
                 break;
             case 't': {
                 int ti = (v >= 0 && v < n_pcs) ? pc_to_insn[v] : -1;
@@ -87971,6 +87997,9 @@ static int regvm_win_size(const JSRegIR *ir)
 
     for (i = 0; i < ir->n_insns; i++) {
         int rop = ir->insns[i].rop;
+
+        if (!(ir->ri[rop].flags & REGVM_INFO_WINDOW))
+            continue;
         if (rop == ROP_call || rop == ROP_call_method || rop == ROP_init_fields ||
             rop == ROP_construct || rop == ROP_tail_call ||
             rop == ROP_tail_call_method || rop == ROP_array_from) {
@@ -88054,6 +88083,8 @@ static int regvm_slots_and_sites(JSFunctionDef *fd, JSRegIR *ir)
         const char *fmt, *sp;
         int slot;
 
+        if (!(ir->ri[in->rop].flags & REGVM_INFO_SITE))
+            continue;
         /* The operand that names the slot is dropped, and the ones behind it move down. */
         switch (in->rop) {
         case ROP_get_local_field:
