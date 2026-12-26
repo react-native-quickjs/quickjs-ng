@@ -326,7 +326,7 @@ static void iter_step(JB *jb, Inst *in, const JIns *s)
     pair = fused && !jb->effect && (fb & JF_NONNUM) && !(fb & (JF_FLOAT | JF_TYPE)) && jj_at(g, a[1])->op != J_CONST;
     arr = fused && !jb->effect && !(fb & (JF_SHAPE | JF_BOUNDS | JF_TYPE)) && jj_at(g, a[0])->rep == R_OBJ && jj_at(g, a[2])->rep == R_I32 &&
           jj_at(g, a[1])->op == J_CONST && g->consts.v[jj_at(g, a[1])->aux] == JJ_VAL(JJ_TAG_CURSOR, 0);
-    str = !arr && fused && !jb->effect && !(fb & (JF_OVERFLOW | JF_SHAPE)) && (jj_at(g, a[0])->type & JT_STR) && jj_at(g, a[0])->rep == R_TAG && jj_at(g, a[2])->rep == R_I32 &&
+    str = !arr && fused && !jb->effect && !(fb & JF_SHAPE) && (jj_at(g, a[0])->type & JT_STR) && jj_at(g, a[0])->rep == R_TAG && jj_at(g, a[2])->rep == R_I32 &&
           jj_at(g, a[1])->op == J_CONST && g->consts.v[jj_at(g, a[1])->aux] == JJ_VAL(JJ_TAG_CURSOR, 0);
     if (str) {
         a[0] = jb_check(jb, J_CHECK_FLAT, R_TAG, JT_STR, a[0], JN_NONE, 0, JX_SHAPE);
@@ -398,6 +398,15 @@ static void iter_step(JB *jb, Inst *in, const JIns *s)
 
         r = jb_check3(jb, J_LOAD_ELEM, R_TAG, JT_ANY, e, a[2], a[0], 0, JX_BOUNDS);
         idx = jb_node(jb, J_IADDW, R_I32, JT_INT, a[2], jb_i32(jb, 1), JN_NONE, 0);
+        jj_at(g, idx)->flags |= NF_NONNEG;
+    } else if (str && (fb & JF_OVERFLOW)) {
+        /* some characters are two units */
+        uint32_t c[2] = { a[0], jb_tag(jb, a[2]) };
+
+        r = jb_call(jb, J_CALL_A, JH_STR_STEP, R_TAG, JT_STR, 2, c);
+        idx = jb_node(jb, J_IADDW, R_I32, JT_INT, a[2], jb_node(jb, J_STR_LEN, R_I32, JT_INT, r, JN_NONE, JN_NONE, 0), JN_NONE, 0);
+        if (g->failed)
+            return;
         jj_at(g, idx)->flags |= NF_NONNEG;
     } else if (str) {
         uint32_t u = jb_node(jb, J_CHARCODE, R_I32, JT_INT, a[0], a[2], JN_NONE, 0);
