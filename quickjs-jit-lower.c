@@ -1724,6 +1724,73 @@ static int keep_call(L *l, int helper, const uint32_t *in, uint32_t n, uint32_t 
     ja_call_keep(&l->A, helper);
     return 1;
 }
+/* The property has been read of an object with this shape before, wherever: js_look, as far as it finds a value. Goes on behind this when not. */
+static void slot_looked(L *l, LCold *c, const JNode *x)
+{
+    const JJLayout *lay = l->lay;
+    JAsm *A = &l->A;
+    uint32_t slow = ja_label(A), plain = ja_label(A), own = ja_label(A);
+    uint32_t atom = (uint32_t)l->g->consts.v[jj_at(l->g, x->in[1])->aux];
+    int a;
+
+    a = gp(l, x->in[0], JR_S1);
+    ja_ld(A, JSZ_64, JR_S0, a, lay->off_shape);
+    if (A->link) {
+        ja_ld(A, JSZ_32, JR_S0, JR_S0, lay->off_shape_hash);
+        a = gp(l, x->in[1], JR_S1);
+        ja_opi(A, JA_MUL, 0, JR_S1, a, (int32_t)2654435761u);
+        ja_op(A, JA_XOR, 0, JR_S1, JR_S1, JR_S0);
+    } else {
+        ja_ld(A, JSZ_32, JR_S1, JR_S0, lay->off_shape_hash);
+        ja_opi(A, JA_XOR, 0, JR_S1, JR_S1, (int32_t)(atom * 2654435761u & ((1u << JJ_LOOK_BITS) - 1)));
+    }
+    ja_opi(A, JA_AND, 0, JR_S1, JR_S1, (1 << JJ_LOOK_BITS) - 1);
+    ja_opi(A, JA_SHL, 0, JR_S1, JR_S1, 5);
+    ja_ld(A, JSZ_64, JR_S0, JR_CTX, lay->off_ctx_rt);
+    ja_ld(A, JSZ_64, JR_S0, JR_S0, lay->off_rt_look);
+    ja_cmpi(A, 1, JR_S0, 0);
+    ja_jcc(A, JCC_EQ, slow);
+    ja_op(A, JA_ADD, 1, JR_S1, JR_S1, JR_S0);
+    a = gp(l, x->in[0], JR_S0);
+    ja_ld(A, JSZ_64, JR_S0, a, lay->off_shape);
+    ja_cmpm64(A, JR_S0, JR_S1, 0);
+    ja_jcc(A, JCC_NE, slow);
+    a = gp(l, x->in[1], JR_S0);
+    ja_cmpm32(A, a, JR_S1, 16);
+    ja_jcc(A, JCC_NE, slow);
+    ja_ld(A, JSZ_64, JR_S0, JR_CTX, lay->off_ctx_rt);
+    ja_ld(A, JSZ_32, JR_S0, JR_S0, lay->off_rt_chain);
+    ja_cmpm32(A, JR_S0, JR_S1, 20);
+    ja_jcc(A, JCC_NE, slow);
+    a = gp(l, x->in[0], JR_S0);
+    ja_ld(A, JSZ_16, JR_S0, a, lay->off_class);
+    ja_cmpi(A, 0, JR_S0, lay->cls_array);
+    ja_jcc(A, JCC_EQ, plain);
+    a = gp(l, x->in[0], JR_S0);
+    ja_testi(A, JSZ_16, a, lay->off_flags, JJ_FLAG_EXOTIC);
+    ja_jcc(A, JCC_NE, slow);
+    ja_bind(A, plain);
+    ja_ld(A, JSZ_32, JR_S0, JR_S1, 28);
+    ja_cmpi(A, 0, JR_S0, 0);
+    ja_jcc(A, JCC_NE, slow);
+    ja_ld(A, JSZ_64, JR_S0, JR_S1, 8);
+    ja_ld(A, JSZ_32, JR_S1, JR_S1, 24);
+    ja_cmpi(A, 1, JR_S0, 0);
+    ja_jcc(A, JCC_NE, own);
+    a = gp(l, x->in[0], JR_S0);
+    if (a != JR_S0)
+        ja_mov(A, JR_S0, a);
+    ja_bind(A, own);
+    ja_ld(A, JSZ_64, JR_S0, JR_S0, lay->off_prop);
+    ja_ldx(A, JSZ_64, JR_S1, JR_S0, JR_S1);
+    tag_of(l, JR_S0, JR_S1);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_UNINIT);
+    ja_jcc(A, JCC_EQ, slow);
+    ja_mov(A, c->dst, JR_S1);
+    ja_jmp(A, c->back);
+    ja_bind(A, slow);
+}
+
 /* The array has no element there. It reads as undefined when nothing on the way up has one either: the array's prototype is the realm's
    Array.prototype, which is still an array without elements. Goes on behind this when that is not so. */
 static void elem_absent(L *l, LCold *c, const JNode *x)
@@ -1864,6 +1931,8 @@ static int keep_cold(L *l, LCold *c, const JNode *x, int here)
     case J_GROW: case J_ELEM_OR: case J_SLOT_OR:
         if (x->op == J_ELEM_OR && c->asked)
             elem_absent(l, c, x);
+        if (x->op == J_SLOT_OR && !here && c->dst >= 0 && !l->few && !l->g->cabi && jj_is_const(jj_at(l->g, x->in[1])))
+            slot_looked(l, c, x);
         if (!keep_call(l, x->op == J_GROW ? JH_K_GROW : x->op == J_ELEM_OR ? JH_K_ELEM_OR : JH_K_SLOT_OR, x->in, 2, x->op == J_GROW ? x->aux : 0, f))
             return 0;
         leave = c->exit;

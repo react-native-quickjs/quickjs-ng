@@ -133,6 +133,10 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
         if (raw[16] != l->holey_mask)
             return 0;
         o.holey = 0;
+        o.is_exotic = 1;
+        if (raw[16] != JJ_FLAG_EXOTIC)
+            return 0;
+        o.is_exotic = 0;
     }
     {
         /* a bit field as well */
@@ -162,6 +166,12 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     l->off_ctx_ptr = offsetof(JSContext, jit_ptr);
     l->off_ctx_exc = offsetof(JSContext, jit_exc);
     l->off_ctx_rt = offsetof(JSContext, rt);
+    l->off_rt_look = offsetof(JSRuntime, look_cache);
+    l->off_rt_chain = offsetof(JSRuntime, chain_epoch);
+    l->off_shape_hash = offsetof(JSShape, hash);
+    _Static_assert(offsetof(JSLookEntry, shape) == 0 && offsetof(JSLookEntry, holder) == 8 && offsetof(JSLookEntry, atom) == 16 &&
+                   offsetof(JSLookEntry, epoch) == 20 && offsetof(JSLookEntry, idx) == 24 && offsetof(JSLookEntry, kind) == 28 &&
+                   sizeof(JSLookEntry) == 32 && JS_LOOK_BITS == JJ_LOOK_BITS && JS_LOOK_DATA == 0 && sizeof(JSProperty) == 8, "looked");
     l->off_rt_onechar = offsetof(JSRuntime, onechar);
     l->off_cfn = offsetof(JSObject, u.cfunc.c_function);
     l->off_cfn_magic = offsetof(JSObject, u.cfunc.magic);
