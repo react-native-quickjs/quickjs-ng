@@ -107120,7 +107120,8 @@ static __exception int JS_ObjectDefineProperties(JSContext *ctx,
     JSValue props, desc;
     JSObject *p;
     JSPropertyEnum *atoms;
-    uint32_t len, i;
+    JSPropertyDescriptor few[8], *descs = few;
+    uint32_t len, i, count = 0;
     int ret = -1;
 
     if (!JS_IsObject(obj)) {
@@ -107134,24 +107135,36 @@ static __exception int JS_ObjectDefineProperties(JSContext *ctx,
     p = JS_VALUE_GET_OBJ(props);
     if (JS_GetOwnPropertyNamesInternal(ctx, &atoms, &len, p, JS_GPN_ENUM_ONLY | JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK) < 0)
         goto exception;
-    // XXX: ECMA specifies that all descriptions should be validated before
-    //      modifying the object. This would require allocating an array
-    //      JSPropertyDescriptor and use 2 separate loops.
-    for(i = 0; i < len; i++) {
-        JS_FreeValue(ctx, desc);
-        desc = JS_GetProperty(ctx, props, atoms[i].atom);
+    if (len > countof(few)) {
+        descs = js_malloc(ctx, sizeof(descs[0]) * len);
+        if (!descs)
+            goto exception;
+    }
+    /* the object is changed after all descriptors were read */
+    for(; count < len; count++) {
+        desc = JS_GetProperty(ctx, props, atoms[count].atom);
         if (JS_IsException(desc))
             goto exception;
-        if (JS_DefinePropertyDesc(ctx, obj, atoms[i].atom, desc,
-                                  JS_PROP_THROW | JS_PROP_DEFINE_PROPERTY) < 0)
+        i = js_obj_to_desc(ctx, &descs[count], desc) < 0;
+        JS_FreeValue(ctx, desc);
+        if (i)
+            goto exception;
+    }
+    for(i = 0; i < len; i++) {
+        const JSPropertyDescriptor *d = &descs[i];
+        if (JS_DefineProperty(ctx, obj, atoms[i].atom, d->value, d->getter, d->setter,
+                              d->flags | JS_PROP_THROW | JS_PROP_DEFINE_PROPERTY) < 0)
             goto exception;
     }
     ret = 0;
 
 exception:
+    for(i = 0; i < count; i++)
+        js_free_desc(ctx, &descs[i]);
+    if (descs != few)
+        js_free(ctx, descs);
     js_free_prop_enum(ctx, atoms, len);
     JS_FreeValue(ctx, props);
-    JS_FreeValue(ctx, desc);
     return ret;
 }
 
