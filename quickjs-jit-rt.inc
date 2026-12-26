@@ -1182,6 +1182,66 @@ static inline __attribute__((always_inline)) JSJitCode *jit_co_code(JSContext *c
     return js_check_stack_overflow(rt, 0) || js_jit_deep(rt) ? NULL : co;
 }
 
+/* What a generator that stands at a `yield` of compiled code is resumed with, once it has been a few times: the same record each time, and
+   where to go on. */
+#define JIT_CO_STEPS 4
+typedef struct JSJitCo {
+    JSRegRun run;
+    const uint8_t *ip;          /* the `yield` the rest belongs to; NULL: none of it is valid */
+    JSValue *hs;
+    uint32_t pc;                /* the place behind it */
+    uint16_t sent_at, magic_at; /* byte offsets of the registers it sets */
+    uint8_t k;                  /* the place's entry in JSJitFn.gen */
+} JSJitCo;
+
+static void jit_co_note(JSAsyncFunctionState *s, const uint8_t *ip)
+{
+    JSJitCo *r = s->jit_co;
+
+    r->ip = NULL;
+    if (*ip != ROP_yield)
+        return;
+    r->pc = (uint32_t)(ip - r->run.b->regvm_code) + 7;
+    r->k = (uint8_t)(r->pc * 0x9e3779b1u >> 28);
+    r->sent_at = regvm_ld_u16(ip + 3);
+    r->magic_at = regvm_ld_u16(ip + 5);
+    r->ip = ip;
+}
+
+/* The generator was parked with that record. */
+static __attribute__((noinline)) void jit_co_keep(JSRuntime *rt, JSAsyncFunctionState *s, const JSRegRun *run)
+{
+    if (s->jit_co == NULL && (s->jit_co = js_malloc_rt(rt, sizeof(JSJitCo))) == NULL)
+        return;
+    s->jit_co->run = *run;
+    s->jit_co->hs = run->fr + regvm_frame_regs(run->b);
+    s->frame.rv_rec = &s->jit_co->run;
+    jit_co_note(s, s->frame.cur_pc);
+}
+
+/* Compiled code gave up a coroutine it was in, or came to its end or to an exception: the interpreter goes on. */
+static __attribute__((noinline)) JSValue jit_co_end(JSContext *ctx, JSAsyncFunctionState *s, JSRegRun *f, const JSJitAct *a, JSValue rv)
+{
+    JSFunctionBytecode *b = f->b;
+    uint8_t *ip;
+
+    f->jk = JIT_IS_PROF(b->jit->state) ? (const void *)regvm_prof_table : js_jit_plain_tab(b);
+    if (a->how == ACT_THROW) {
+        f->cap_ip = b->regvm_code + a->pc;
+        ip = NULL;
+    } else {
+        if (a->how == ACT_CONT) {
+            ip = jit_code_at(b, a->pc);
+        } else {
+            f->fr[0] = rv;
+            ip = (uint8_t *)jit_return_code;
+        }
+        if (regvm_is_threaded[*ip])
+            ip = REGVM_GO(ip, f->fr, f, b->realm, f->jk);
+    }
+    return js_regvm_generator_end(ctx, s, &s->frame, b, ip, f);
+}
+
 /*
  * Run a coroutine in that code, without the interpreter; `sent` is what it was resumed with. 1: it is parked again, with only the registers
  * kept that the code behind that place needs, and *pv is the value it handed over, which is borrowed. 0: *pv is what the interpreter's resume
@@ -1274,35 +1334,100 @@ static inline __attribute__((always_inline)) int jit_co_run(JSContext *ctx, JSAs
         rt->regvm_cur = sf->rv_light;
         rt->current_stack_frame = sf->prev_frame;
         *pv = a.val;
+        if (*sf->cur_pc == ROP_yield && b->func_kind == JS_FUNC_GENERATOR) {
+            if (s->jit_steps < JIT_CO_STEPS)
+                s->jit_steps++;
+            else
+                jit_co_keep(rt, s, &run);
+        }
         return 1;
     }
-    run.jk = JIT_IS_PROF(b->jit->state) ? (const void *)regvm_prof_table : js_jit_plain_tab(b);
-    if (a.how == ACT_THROW) {
-        run.cap_ip = b->regvm_code + a.pc;
-        ip = NULL;
-    } else {
-        if (a.how == ACT_CONT) {
-            ip = jit_code_at(b, a.pc);
-        } else {
-            regs[0] = rv;
-            ip = (uint8_t *)jit_return_code;
-        }
-        if (regvm_is_threaded[*ip])
-            ip = REGVM_GO(ip, regs, &run, b->realm, run.jk);
-    }
-    *pv = js_regvm_generator_end(ctx, s, sf, b, ip, &run);
+    *pv = jit_co_end(ctx, s, &run, &a, rv);
     return 0;
+}
+
+/* A step of a generator whose last one parked it in compiled code: what jit_co_run would set up is there from then. 0: something is
+   different this time, and nothing was done. Else what js_jit_gen_step gives back. */
+static inline __attribute__((always_inline)) int jit_co_again(JSContext *ctx, JSAsyncFunctionState *s, JSValue sent, JSValue *pv)
+{
+    JSJitCo *r = s->jit_co;
+    JSRuntime *rt = ctx->rt;
+    JSStackFrame *sf = &s->frame;
+    JSFunctionBytecode *b;
+    JSRegRun *f;
+    JSJitCode *co;
+    JSValue *regs, rv;
+    uint64_t live;
+    JSJitAct a;
+
+    if (r == NULL || r->ip != sf->cur_pc)
+        return 0;
+    f = &r->run;
+    b = f->b;
+    co = b->jit->gen[r->k];
+    if (unlikely(co == NULL || co->pc != r->pc || co->dead || ctx->interrupt_counter <= 1 || b->regvm_pic != f->pic || !sf->rv_owns_regs ||
+                 s->throw_flag || js_check_stack_overflow(rt, 0) || js_jit_deep(rt)))
+        return 0;
+    ctx->interrupt_counter--;
+    regs = f->fr;
+    sf->cur_sp = NULL;
+    sf->cur_pc = NULL;
+    sf->prev_frame = rt->current_stack_frame;
+    regvm_light_seal(rt, rt->regvm_cur);
+    sf->rv_light = rt->regvm_cur;
+    rt->regvm_cur = NULL;
+    rt->current_stack_frame = sf;
+    sf->rv_rec = f;
+    live = sf->rv_live & ~((uint64_t)1 << 63);
+    sf->rv_live = 0;
+    sf->rv_owns_regs = 0;
+    for (; live != 0; live &= live - 1)
+        REG_ADOPT(rt, regs[ctz64(live)]);
+    *(JSValue *)((uint8_t *)regs + r->sent_at) = sent;
+    *(JSValue *)((uint8_t *)regs + r->magic_at) = js_int32(0);      /* GEN_MAGIC_NEXT */
+    f->cap_ip = NULL;
+    f->caller_ctx = ctx;
+    f->set_v = JS_UNDEFINED;
+    co->pins++;
+    rv = jit_enter_as(b->realm, co, f->func, f->this_obj, f->arg_buf, f, &a, 0, 1);
+    co->pins--;
+    if (likely(a.gen == 2)) {
+        uint8_t *ip = b->regvm_code + a.pc;
+
+        sf->cur_pc = ip;
+        sf->cur_sp = r->hs + REGVM_HS - 1;
+        r->hs[0] = js_int32(f->nctl);
+        rt->regvm_cur = sf->rv_light;
+        rt->current_stack_frame = sf->prev_frame;
+        if (unlikely(ip != r->ip))
+            jit_co_note(s, ip);
+        *pv = a.val;
+        return 1;
+    }
+    r->ip = NULL;                       /* the interpreter changes the record */
+    *pv = jit_co_end(ctx, s, f, &a, rv);
+    return 2;
 }
 
 /* Resume a generator that waits at a `yield`. 0: it has no code, and nothing was done. Else what js_generator_ran says about the end, plus
    one, and the value, which is borrowed. */
 static int js_jit_gen_step(JSContext *ctx, JSGeneratorData *s, JSValueConst sent, JSValue *pv)
 {
-    int start = s->state == JS_GENERATOR_STATE_SUSPENDED_START;
-    JSJitCode *co = s->func_state.frame.cur_pc != NULL && (start || *s->func_state.frame.cur_pc == ROP_yield) ? jit_co_code(ctx, &s->func_state.frame, start) : NULL;
+    int start = s->state == JS_GENERATOR_STATE_SUSPENDED_START, k;
+    JSJitCode *co;
     JSValue rv;
     int done;
 
+    if (!start) {
+        s->state = JS_GENERATOR_STATE_EXECUTING;
+        k = jit_co_again(ctx, &s->func_state, (JSValue)sent, pv);
+        s->state = JS_GENERATOR_STATE_SUSPENDED_YIELD;
+        if (likely(k == 1))
+            return 1;
+        if (k == 2)
+            goto ended;
+    }
+    co = s->func_state.frame.cur_pc != NULL && (start || *s->func_state.frame.cur_pc == ROP_yield) ? jit_co_code(ctx, &s->func_state.frame, start) : NULL;
     if (co == NULL || co->pc == 0)
         return 0;
     s->state = JS_GENERATOR_STATE_EXECUTING;
@@ -1310,6 +1435,7 @@ static int js_jit_gen_step(JSContext *ctx, JSGeneratorData *s, JSValueConst sent
         s->state = JS_GENERATOR_STATE_SUSPENDED_YIELD;
         return 1;
     }
+ended:
     rv = js_generator_ran(ctx, s, *pv, &done);
     REG_ADOPT(ctx->rt, rv);
     *pv = rv;

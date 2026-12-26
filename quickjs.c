@@ -2805,6 +2805,10 @@ typedef struct JSAsyncFunctionState {
     JSValue *regvm_depth_slot;
     int regvm_ctl_cap;
 #endif
+#if QJS_JIT
+    uint8_t jit_steps;          /* how often compiled code parked a generator, up to JIT_CO_STEPS */
+    struct JSJitCo *jit_co;     /* then: what its next step in compiled code starts from */
+#endif
     JSStackFrame frame;
 } JSAsyncFunctionState;
 
@@ -57187,6 +57191,10 @@ static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
 
     sf = &s->frame;
     sf->rv_rec = NULL;
+#if QJS_JIT
+    s->jit_steps = 0;
+    s->jit_co = NULL;
+#endif
     p = JS_VALUE_GET_OBJ(func_obj);
     b = p->u.func.function_bytecode;
     if (unlikely(b->is_lazy) && async_func_body(ctx, b))
@@ -57288,6 +57296,12 @@ static void async_func_free(JSRuntime *rt, JSAsyncFunctionState *s)
 
     sf = &s->frame;
 
+#if QJS_JIT
+    if (s->jit_co != NULL) {
+        js_free_rt(rt, s->jit_co);
+        s->jit_co = NULL;
+    }
+#endif
 #if QJS_REGVM
     /*
      * The register frame's control stack sits after the variable references and
