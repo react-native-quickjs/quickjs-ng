@@ -150,7 +150,10 @@ invalid(raw(sec(2, 1, str('a'), 1, 0xff, 0, 0)), 'UTF-8');
 invalid(raw(sec(2, 1, str('a'), str('b'), 5, 0)), 'malformed import kind');
 invalid(raw(sec(2, 1, str('a'), str('b'), 3, I32, 2)), 'malformed mutability');
 invalid(raw(sec(5, 1, 3, 1, 2)), 'shared memory');
-invalid(raw(sec(5, 1, 4, 1)), '64-bit memory');
+invalid(raw(sec(5, 1, 7, 1, 2)), 'shared memory');
+invalid(raw(sec(5, 1, 8, 1)), 'limits flags');
+invalid(raw(sec(5, 1, 4, 0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x40)), 'pages');
+invalid(raw(sec(5, 1, 5, 2, 1)), 'maximum');
 invalid(raw(sec(1, vec([[0x60, 0, 0]])), sec(3, 1, 0), sec(10, 1, u32(7654322))), 'too large');
 eq(WebAssembly.validate(raw(sec(0, str('x')), sec(1, 0), sec(0, str('x'), 1, 2), sec(3, 0))), true);
 // a number may take more bytes than it needs

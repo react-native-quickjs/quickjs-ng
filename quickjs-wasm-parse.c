@@ -63,6 +63,27 @@ uint32_t jw_u32(JWRd *r)
     return v;
 }
 
+uint64_t jw_u64(JWRd *r)
+{
+    uint64_t v = 0;
+    uint32_t b;
+    int s;
+
+    for (s = 0; s < 70; s += 7) {
+        b = jw_u8(r);
+        if (r->err != NULL)
+            return 0;
+        if (s == 63 && b > 1) {
+            jw_fail(r, b & 0x80 ? "integer representation too long" : "integer too large");
+            return 0;
+        }
+        v |= (uint64_t)(b & 0x7f) << s;
+        if (!(b & 0x80))
+            break;
+    }
+    return v;
+}
+
 /* A signed number of `bits` bits. */
 static int64_t signed_leb(JWRd *r, int bits)
 {
@@ -532,23 +553,27 @@ int jw_defaults(const JWType *t)
 
 static JWLimits limits(JWRd *r, uint32_t cap, const char *too_large)
 {
-    JWLimits l = { 0, 0, 0 };
+    JWLimits l = { 0, 0, 0, 0 };
     uint32_t f = jw_u8(r);
+    uint64_t min, max, top = f & 4 ? 1ull << 48 : cap;
 
-    if (r->err == NULL && f > 1) {
+    if (r->err == NULL && (f > 7 || (f & 2))) {
         r->p--;
-        jw_fail(r, f <= 3 ? "shared memory is not supported" : f <= 7 ? "64-bit memory is not supported" : "malformed limits flags");
+        jw_fail(r, f <= 7 ? "shared memory is not supported" : "malformed limits flags");
         return l;
     }
-    l.min = jw_u32(r);
-    l.has_max = (uint8_t)f;
-    l.max = f ? jw_u32(r) : 0;
+    l.has_max = f & 1;
+    l.wide = f >> 2 & 1;
+    min = l.wide ? jw_u64(r) : jw_u32(r);
+    max = !l.has_max ? 0 : l.wide ? jw_u64(r) : jw_u32(r);
     if (r->err != NULL)
         return l;
-    if (cap != 0 && (l.min > cap || (f && l.max > cap)))
-        jw_fail(r, too_large);
-    else if (f && l.max < l.min)
+    if (cap != 0 && (min > top || max > top))
+        jw_fail(r, l.wide ? "memory size must be at most 2 ** 48 pages" : too_large);
+    else if (l.has_max && max < min)
         jw_fail(r, "size minimum must not be greater than maximum");
+    l.min = jw_clamp(min);
+    l.max = jw_clamp(max);
     return l;
 }
 
@@ -1042,7 +1067,7 @@ static void sec_elems(JWModule *m, JWRd *r)
                 jw_fail(r, "unknown table");
                 return;
             }
-            e->at = expr(m, r, JWT_I32, m->nglobals);
+            e->at = expr(m, r, m->tables[e->table].lim.wide ? JWT_I64 : JWT_I32, m->nglobals);
         }
         if (f & 3) {
             if (f & 4) {
@@ -1168,7 +1193,7 @@ static void sec_data(JWModule *m, JWRd *r)
                 return;
             }
             d->mem = mem;
-            d->at = expr(m, r, JWT_I32, m->nglobals);
+            d->at = expr(m, r, m->mems[mem].wide ? JWT_I64 : JWT_I32, m->nglobals);
         }
         d->len = jw_u32(r);
         p = jw_take(r, d->len);

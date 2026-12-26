@@ -1221,9 +1221,12 @@ static void jt_function(JT *w, uint32_t ji, uint32_t op, uint32_t n, uint32_t i,
 }
 static void jt_other(JT *w, uint32_t op, uint32_t n, uint32_t i, uint32_t j, int type) { jt_function(w, JI_OTHER, op, n, i, j, type); }
 
+static void jt_index(JT *w, const JWLimits *l, uint32_t depth, uint32_t trap);
+static void jt_numeric(JT *w, uint32_t op);
 static void jt_prefixed(JT *w)
 {
-    uint32_t op = jt_leb(w), i = 0, j = 0;
+    uint32_t op = jt_leb(w), i = 0, j = 0, trap = op < 12 ? JWTR_MEMORY : JWTR_TABLE_ACCESS;
+    const JWLimits *l = NULL;
 
     if (op < 8) {
         jt_unary(w, (op & 2 ? JI_D_SAT_I32_S : JI_F_SAT_I32_S) + 4 * ((op & 1) | (op >> 1 & 2)), op >= 4 ? JWT_I64 : JWT_I32);
@@ -1232,7 +1235,25 @@ static void jt_prefixed(JT *w)
     i = jt_leb(w);
     if (op == 8 || op == 10 || op == 12 || op == 14)
         j = jt_leb(w);
+    if (op >= 14)
+        l = &w->m->tables[i].lim;
+    else if (op == 10 || op == 11)
+        l = &w->m->mems[i];
+    else if (op == 8 || op == 12)
+        l = op == 8 ? &w->m->mems[j] : &w->m->tables[j].lim;
+    if (op == 10 || op == 14) {
+        const JWLimits *from = op == 10 ? &w->m->mems[j] : &w->m->tables[j].lim;
+
+        jt_index(w, l->wide ? from : l, 0, trap);
+        jt_index(w, from, 1, trap);
+    } else if (op == 11 || op == 15 || op == 17) {
+        jt_index(w, l, 0, op == 15 ? 0 : trap);
+    }
+    if (l != NULL && op != 15 && op != 16)
+        jt_index(w, l, 2, trap);
     jt_other(w, op, op == 9 || op == 13 || op == 16 ? 0 : op == 15 ? 2 : 3, i, j, op == 15 || op == 16 ? JWT_I32 : 0);
+    if ((op == 15 || op == 16) && l->wide)
+        jt_numeric(w, op == 15 ? 0xac : 0xad);
 }
 
 #if QJS_WASM_GC
@@ -1396,9 +1417,16 @@ static void jt_select(JT *w)
 /* What stands behind an access: how it is aligned, maybe the memory, and the offset, which is returned. */
 static uint32_t jt_memarg(JT *w)
 {
-    if (jt_leb(w) & 0x40)
-        jt_leb(w);
-    return jt_leb(w);
+    uint64_t v = 0;
+    int s = 0;
+
+    if (!w->m->mems[jt_leb(w) & 0x40 ? jt_leb(w) : 0].wide)
+        return jt_leb(w);
+    do {
+        v |= (uint64_t)(*w->p & 0x7f) << s;
+        s += 7;
+    } while (*w->p++ & 0x80);
+    return jw_clamp(v);
 }
 /* The memory the access at `p` names. */
 static uint32_t jt_memory(JT *w, const uint8_t *p)
@@ -1416,6 +1444,33 @@ static void jt_use_memory(JT *w, uint32_t i)
     uint32_t at = jt_op(w, JI_MEMORY, 2);
 
     w->c[at + 1].k = jw_off_mem(w->m, i);
+}
+
+/* The entry `depth` below the highest one is an address, an index or a size for what `l` describes. It has 32 bits from here on, or traps; with
+   `trap` 0 a larger one becomes the largest number, which nothing can grow by. */
+static void jt_index(JT *w, const JWLimits *l, uint32_t depth, uint32_t trap)
+{
+    uint32_t i = w->sp - 1 - depth, at;
+    JTVal *e = &w->st[i];
+    JTReg *g = &w->reg[CL_R];
+    uint16_t s;
+
+    if (!l->wide)
+        return;
+    if (e->kind != VS_CONST || e->v >> 32 != 0) {
+        if (trap == 0 || e->kind == VS_CONST)
+            jt_settle_entry(w, i);
+        if (g->home == e->home) {               /* the slot is read here, so it has to be written */
+            g->at = NOWHERE;
+            if (trap == 0)
+                g->home = NOWHERE;
+        }
+        s = jt_src(w, e->kind == VS_LOCAL ? w->lslot[e->loc] : e->home, 0);
+        at = jt_op(w, JI_INDEX, 2);
+        w->c[at + 1].a = s;
+        w->c[at + 1].k = trap;
+    }
+    e->type = JWT_I32;
 }
 
 /* The address of an access is popped: its slot, and whether it is in the register (1), or the sum in the next cell (2: with a number, 3: with
@@ -1970,6 +2025,7 @@ static void jt_body(JT *w)
         }
         if (op >= 0x28 && op <= 0x3e) {
             i = jt_memory(w, w->p);
+            jt_index(w, &w->m->mems[i], op >= 0x36, JWTR_MEMORY);
             if (i != 0)
                 jt_use_memory(w, i);
             if (op <= 0x35)
@@ -2022,7 +2078,12 @@ static void jt_body(JT *w)
         case 0x0e: jt_table(w); break;
         case 0x0f: jt_return(w); w->dead = 1; break;
         case 0x10: case 0x12: jt_call(w, op & 2, jt_leb(w), 0); break;
-        case 0x11: case 0x13: i = jt_leb(w); jt_call(w, 1 | (op & 2), i, jt_leb(w)); break;
+        case 0x11: case 0x13:
+            i = jt_leb(w);
+            at = jt_leb(w);
+            jt_index(w, &w->m->tables[at].lim, 0, JWTR_TABLE);
+            jt_call(w, 1 | (op & 2), i, at);
+            break;
         case 0x1a: {
             JTVal e = jt_pop_low(w);
 
@@ -2035,8 +2096,8 @@ static void jt_body(JT *w)
         case 0x20: jt_get_local(w, jt_leb(w)); break;
         case 0x21: case 0x22: jt_set_local(w, jt_leb(w), op == 0x22); break;
         case 0x23: case 0x24: jt_global(w, jt_leb(w), op == 0x24); break;
-        case 0x25: i = jt_leb(w); jt_other(w, JWOT_TABGET, 1, i, 0, w->m->tables[i].type); break;
-        case 0x26: jt_other(w, JWOT_TABSET, 2, jt_leb(w), 0, 0); break;
+        case 0x25: i = jt_leb(w); jt_index(w, &w->m->tables[i].lim, 0, JWTR_TABLE); jt_other(w, JWOT_TABGET, 1, i, 0, w->m->tables[i].type); break;
+        case 0x26: i = jt_leb(w); jt_index(w, &w->m->tables[i].lim, 1, JWTR_TABLE); jt_other(w, JWOT_TABSET, 2, i, 0, 0); break;
         case 0x3f:
             i = jt_leb(w);
             if (i != 0)
@@ -2045,8 +2106,16 @@ static void jt_body(JT *w)
             jt_out(w, at, 1, JWT_I32, 0);
             if (i != 0)
                 jt_use_memory(w, 0);
+            if (w->m->mems[i].wide)
+                jt_numeric(w, 0xad);
             break;
-        case 0x40: jt_other(w, JWOT_MEMGROW, 1, jt_leb(w), 0, JWT_I32); break;
+        case 0x40:
+            i = jt_leb(w);
+            jt_index(w, &w->m->mems[i], 0, 0);
+            jt_other(w, JWOT_MEMGROW, 1, i, 0, JWT_I32);
+            if (w->m->mems[i].wide)
+                jt_numeric(w, 0xac);
+            break;
         case 0x41: jt_pushc(w, JWT_I32, (uint32_t)jt_sleb(w)); break;
         case 0x42: jt_pushc(w, JWT_I64, jt_sleb(w)); break;
         case 0x43: case 0x44:
@@ -2071,7 +2140,11 @@ static void jt_body(JT *w)
             const uint8_t *p = w->p;
 
             at = jt_leb(w);
-            i = at <= 11 || (at >= 84 && at <= 93) ? jt_memory(w, w->p) : 0;
+            i = 0;
+            if (at <= 11 || (at >= 84 && at <= 93)) {
+                i = jt_memory(w, w->p);
+                jt_index(w, &w->m->mems[i], at == 11 || (at >= 84 && at <= 91), JWTR_MEMORY);
+            }
             w->p = p;
             if (i != 0)
                 jt_use_memory(w, i);

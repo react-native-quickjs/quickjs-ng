@@ -257,7 +257,9 @@ static void simd_mem(W *w, int op)
     }
     if (op == 11 || (op >= 84 && op <= 91))
         v = pop(w, JWT_V128);
-    a = pop(w, JWT_I32);
+    if (stopped(w))
+        return;
+    a = pop_index(w, &w->m->mems[w->mem], JWTR_MEMORY);
     if (stopped(w))
         return;
     if (op == 11) {

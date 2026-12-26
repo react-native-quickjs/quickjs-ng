@@ -31,6 +31,11 @@ export function s64(v) {
     r.push(b | 0x80);
   }
 }
+export const u64 = v => {
+  const r = [];
+  for (v = BigInt(v); v > 127n; v >>= 7n) r.push(Number(v & 0x7fn) | 0x80);
+  return [...r, Number(v)];
+};
 export const s32 = v => s64(v | 0);
 const text = s => {
   const r = [];
@@ -122,7 +127,7 @@ export const rethrow = l => [0x09, u32(l)];
 export const selectT = t => [0x1c, 1, t];
 export const memSize = [0x3f, 0], memGrow = [0x40, 0];
 // the same for memory `m`: an access is the instruction, how it is aligned and the offset
-export const inMem = (m, op, align = 0, off = 0) => [op, 0x40 | align, u32(m), u32(off)], sizeOf = m => [0x3f, u32(m)], growOf = m => [0x40, u32(m)];
+export const inMem = (m, op, align = 0, off = 0) => [op, 0x40 | align, u32(m), u64(off)], sizeOf = m => [0x3f, u32(m)], growOf = m => [0x40, u32(m)];
 export const initOf = (m, seg) => [0xfc, 8, u32(seg), u32(m)], copyOf = (to, from) => [0xfc, 10, u32(to), u32(from)], fillOf = m => [0xfc, 11, u32(m)];
 export const memInit = seg => [0xfc, 8, u32(seg), 0], dataDrop = seg => [0xfc, 9, u32(seg)];
 export const memCopy = [0xfc, 10, 0, 0], memFill = [0xfc, 11, 0];
@@ -153,7 +158,8 @@ export const refNull = t => [0xd0, t], refIsNull = 0xd1, refFunc = i => [0xd2, u
 
 // ---- modules ----
 
-const limits = (min, max) => (max === undefined ? [0, u32(min)] : [1, u32(min), u32(max)]);
+// `wide`: the addresses are i64
+const limits = (min, max, wide) => [(max === undefined ? 0 : 1) | (wide ? 4 : 0), u64(min), max === undefined ? [] : u64(max)];
 
 export class Mod {
   constructor() {
@@ -198,8 +204,8 @@ export class Mod {
     return this.n[kind]++;
   }
   importFunc(mod, name, params, results) { return this.import(mod, name, FUNC, u32(this.type(params, results))); }
-  importTable(mod, name, type, min, max) { return this.import(mod, name, TABLE, [type, limits(min, max)]); }
-  importMemory(mod, name, min, max) { return this.import(mod, name, MEMORY, limits(min, max)); }
+  importTable(mod, name, type, min, max, wide) { return this.import(mod, name, TABLE, [type, limits(min, max, wide)]); }
+  importMemory(mod, name, min, max, wide) { return this.import(mod, name, MEMORY, limits(min, max, wide)); }
   importGlobal(mod, name, type, mut) { return this.import(mod, name, GLOBAL, [type, mut ? 1 : 0]); }
   importTag(mod, name, params) { return this.import(mod, name, TAG, [0, u32(this.type(params, []))]); }
   // `locals`: a list of types. The code may use the function's own number, which is what is returned.
@@ -213,13 +219,13 @@ export class Mod {
     if (name !== undefined) this.export(name, FUNC, i);
     return i;
   }
-  table(type, min, max, name) {
-    this.tables.push([type, limits(min, max)]);
+  table(type, min, max, name, wide) {
+    this.tables.push([type, limits(min, max, wide)]);
     if (name !== undefined) this.export(name, TABLE, this.n[TABLE]);
     return this.n[TABLE]++;
   }
-  memory(min, max, name) {
-    this.mems.push(limits(min, max));
+  memory(min, max, name, wide) {
+    this.mems.push(limits(min, max, wide));
     if (name !== undefined) this.export(name, MEMORY, this.n[MEMORY]);
     return this.n[MEMORY]++;
   }
