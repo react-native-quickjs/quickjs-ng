@@ -31900,6 +31900,7 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
         }
     }
 
+#if QJS_REGVM
     /* a primitive string iterated by the original string iterator: its characters, without the iterator */
     if (JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_STRING && JS_VALUE_GET_TAG(sp[-3]) == JS_TAG_OBJECT) {
         JSString *s = JS_VALUE_GET_STRING(sp[-1]);
@@ -31926,6 +31927,7 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
             return 0;
         }
     }
+#endif
 
     /* XXX: further optimisations:
        - use ctx->array_proto_values?
