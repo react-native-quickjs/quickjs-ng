@@ -83682,14 +83682,49 @@ static bool regvm_loop_const_kept(const JSRegIR *ir, const int *pc_to_insn, int 
     return true;
 }
 
-static void regvm_hoist_loop_const(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
-                                   int n_pcs, int stub_pc, int n_values, const int *ireg)
+/* Where a call that goes on in a loop enters the program: the target of the program's first branch, or what the stub leads to that makes
+   the moves of that edge. -1: not found. */
+static int regvm_loop_entry_insn(const JSRegIR *ir, const int *pc_to_insn, int n_pcs, int stub_pc)
 {
-    int n = ir->insns ? ir->n_insns : 0, i, p;
+    int i, k, t;
+
+    for (i = 0; i < ir->n_insns; i++) {
+        const char *fmt = regvm_rop_fmt[ir->insns[i].rop];
+        const char *at = fmt ? strchr(fmt, 't') : NULL;
+
+        if (!at)
+            continue;
+        t = ir->insns[i].ops[at - fmt];
+        if (t < 0 || t >= n_pcs)
+            return -1;
+        k = pc_to_insn[t];
+        if (t < stub_pc)
+            return k;
+        while (k >= 0 && k < ir->n_insns && ir->insns[k].rop != ROP_branch)
+            k++;
+        if (k < 0 || k >= ir->n_insns)
+            return -1;
+        t = ir->insns[k].ops[0];
+        return t >= 0 && t < n_pcs ? pc_to_insn[t] : -1;
+    }
+    return -1;
+}
+
+/* `loop_entry`: a call can enter the program at the head of a loop. The loops around that one are entered behind their constant, which
+   then has to be loaded at each turn. */
+static void regvm_hoist_loop_const(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
+                                   int n_pcs, int stub_pc, int n_values, const int *ireg, bool loop_entry)
+{
+    int n = ir->insns ? ir->n_insns : 0, i, p, entry = -1;
     int *defs = NULL, *insn_pc = NULL;
 
     if (n < 3 || n_values <= 0 || !ireg || !regvm_ir_has_back_branch(ir, n_pcs))
         return;
+    if (loop_entry) {
+        entry = regvm_loop_entry_insn(ir, pc_to_insn, n_pcs, stub_pc);
+        if (entry < 0)
+            return;
+    }
     defs = lower_malloc(ctx, (size_t)n_values * sizeof(int));
     insn_pc = lower_malloc(ctx, (size_t)n * sizeof(int));
     if (!defs || !insn_pc)
@@ -83735,6 +83770,8 @@ static void regvm_hoist_loop_const(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
         ti = pc_to_insn[br->ops[0]];
         if (ti < 0 || ti >= n)
             continue;
+        if (entry > ti && entry <= i)
+            continue;                       /* a call can come in behind the load */
         switch (ir->insns[ti].rop) {
         case ROP_load_i8: case ROP_load_i8_s: case ROP_load_i32:
         case ROP_load_const: case ROP_load_undefined: case ROP_load_null:
@@ -88812,7 +88849,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                            n_values, ireg);
     if (!fd->regvm_conservative)
         regvm_hoist_loop_const(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
-                           bc_len, n_values, ireg);
+                           bc_len, n_values, ireg, fd->loop_entry);
     regvm_rotate_loop_test(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                            n_values);
     regvm_fuse_inc_branch(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
