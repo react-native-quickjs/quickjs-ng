@@ -15564,6 +15564,7 @@ static inline uint32_t y_slot_queue(YSlotQueue *q, JSValue v, uint32_t sp)
     q->head = (q->head + 1) % Y_PFQ;
     return y_visit_count(w, sp);
 }
+#define Y_AHEAD 32      /* how far ahead the loops that only look at a count fetch: a few cycles an entry, against some hundred for memory */
 static void y_collect(JSRuntime *rt)
 {
     YSlotQueue q;
@@ -15583,7 +15584,7 @@ static void y_collect(JSRuntime *rt)
     y_dold_n = 0;
     for (i = 0; i < rt->zpark_len; i++) {
         JSObject *o = (JSObject *)rt->zpark[i];
-        if (i + 12 < rt->zpark_len) __builtin_prefetch(js_rc(rt->zpark[i + 12]), 1, 3);
+        if (i + Y_AHEAD < rt->zpark_len) __builtin_prefetch(js_rc(rt->zpark[i + Y_AHEAD]), 1, 3);
         if (JS_REF_COUNT(o) == 0 && !js_rc(o)->mark)
             y_dold_hold(o, -1);
     }
@@ -15597,8 +15598,9 @@ static void y_collect(JSRuntime *rt)
     }
     for (i = 0; i < y_roots_n; i++) {
         JSObject *p = y_roots[i];
-        if (i + 12 < y_roots_n) __builtin_prefetch(js_rc(y_roots[i + 12]), 1, 3);
-        if (Y_IS(p) && Y_RCN(JS_REF_COUNT(p)) > 0 && !js_rc(p)->mark) sp = y_stk_push(p, sp);
+        if (i + Y_AHEAD < y_roots_n) __builtin_prefetch(js_rc(y_roots[i + Y_AHEAD]), 1, 3);
+        /* the count first: most cells have none left, and what kind of cell it is may be in the next cache line */
+        if (Y_RCN(JS_REF_COUNT(p)) > 0 && !js_rc(p)->mark && Y_IS(p)) sp = y_stk_push(p, sp);
     }
     y_cnt[14] += y_roots_n; y_cnt[15] += sp;
     if (y_check_on) {
