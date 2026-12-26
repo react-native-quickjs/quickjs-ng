@@ -2987,6 +2987,8 @@ struct JSShape {
     /* An entry of the global stub cache names this shape by its address, without a reference: an edit in place moves shape_free_epoch
        (js_shape_edit_in_place). A shape that none names is edited without retiring the others' entries. */
     uint8_t stub_named;
+    /* An array index was once added to its names. When not, it need not be searched for one. */
+    uint8_t has_index;
     /* The contracted layout this shape ends, 1..N, or 0 for a shape no layout
        owns. A shape with an id is also held by the AOT unit, so its reference
        count stays above one and every in-place mutation path clones instead of
@@ -11079,6 +11081,7 @@ static inline JSShape *js_new_shape_nohash(JSContext *ctx, JSObject *proto,
     sh->layout_id = 0;
     sh->aot_observed = 0;
     sh->aot_held = 0;
+    sh->has_index = 0;
     sh->stub_named = 0;
     sh->y_site = 0;
     sh->noenum_gen = 0;
@@ -12378,6 +12381,8 @@ static int add_shape_property(JSContext *ctx, JSShape **psh,
        The object property at p->prop[sh->prop_count] is uninitialized */
     prop = get_shape_prop(sh);
     pr = &prop[sh->prop_count++];
+    if (unlikely(__JS_AtomIsTaggedInt(atom)))
+        sh->has_index = 1;
     pr->atom = JS_DupAtom(ctx, atom);
     pr->flags = prop_flags;
     /* add in hash table */
@@ -21087,7 +21092,8 @@ static bool js_array_append_is_plain(JSContext *ctx, JSObject *p, uint32_t idx)
     if (!ctx->std_array_prototype || idx > JS_ATOM_MAX_INT)
         return false;
     for (; po != ap; po = po->shape->proto) {
-        if (po == NULL || po->class_id != JS_CLASS_OBJECT || po->is_exotic || find_own_property(&pr, po, __JS_AtomFromUInt32(idx)))
+        if (po == NULL || po->class_id != JS_CLASS_OBJECT || po->is_exotic ||
+            (unlikely(po->shape->has_index) && find_own_property(&pr, po, __JS_AtomFromUInt32(idx))))
             return false;
     }
     return true;
