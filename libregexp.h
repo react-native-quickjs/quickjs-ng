@@ -160,17 +160,6 @@ int lre_analyze2(const uint8_t *bc_buf, size_t bc_buf_len, LRERequired *out);
    that every match has and that are known, 0 to 8. `entry` is the offset of the anchored entry; not for Unicode mode. */
 int lre_unit_sets(const uint8_t *bc_buf, uint32_t entry, uint8_t tab[256]);
 #define LRE_WIDE_RANGES 4
-/* What a match can begin with, in units of a 16-bit text. */
-typedef struct LREFirst {
-    uint8_t first[32];          /* units below 256, a bit each */
-    uint8_t alone[32];          /* those that can be all of a match, or whose next character is not known */
-    uint8_t second[32];         /* characters below 256 that can come after one that is not in `alone` */
-    bool second_wide;           /* so can some above 255 */
-    int nwide;
-    uint16_t wide[LRE_WIDE_RANGES][2];  /* ranges that hold the units above 255; a character of two units counts with its first one */
-} LREFirst;
-/* Fills *o for a pattern that is not sticky, in Unicode mode too, and returns the offset matches are entered at. 0 when nothing is known. */
-uint32_t lre_first_units(const uint8_t *bc_buf, LREFirst *o);
 int lre_first_wide(const uint8_t *bc_buf, uint32_t entry, uint16_t r[LRE_WIDE_RANGES][2]);
 
 int lre_parse_escape(const uint8_t **pp, int allow_utf16);

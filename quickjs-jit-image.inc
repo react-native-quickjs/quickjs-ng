@@ -61,6 +61,7 @@ enum {
     IF_MAKES, IF_DIRECT,            /* see jit_makes, jit_direct */
     IF_TRANS,                       /* storing property b in an object of shape a adds it and gives shape c */
     IF_ARRSH, IF_RESH, IF_ITSH,     /* a is the shape of new arrays, of new regexps, of { value, done } */
+    IF_TALEN,                       /* a is the shape of typed arrays of the class b, whose length is the engine's; it is reported when that ends */
     IF_GWRITE,                      /* the global a may be written in place */
     IF_COUNT
 };

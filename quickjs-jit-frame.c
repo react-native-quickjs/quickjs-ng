@@ -357,7 +357,7 @@ static void iter_step(JB *jb, Inst *in, const JIns *s)
         /* an iterator that throws is not closed: for the time of the call the entry is empty, as the engine leaves it then */
         in->env[at] = und;
         jb->snap_pre = jb->snap_pos = JN_NONE;
-        r = jb_call(jb, J_CALL_H, JH_ITER_STEP, R_TAG, JT_ALL, 4, a);
+        r = jb_call(jb, J_CALL_H, fb & JF_BOUNDS ? JH_MAP_STEP : JH_ITER_STEP, R_TAG, JT_ALL, 4, a);
         if (g->failed)
             return;
         idx = step_out(jb, 0, JT_INT);

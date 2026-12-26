@@ -177,6 +177,14 @@ static int prof_length(JSJitFn *jf, uint32_t pc, JSValue v)
     return 1;
 }
 
+/* A typed array with nothing of its own, whose length the engine's getter gives. */
+static int jit_ta_plain(JSContext *ctx, const JSObject *p)
+{
+    return p->class_id >= JS_CLASS_UINT8C_ARRAY && p->class_id <= JS_CLASS_FLOAT64_ARRAY && p->shape->is_hashed && p->shape->prop_count == 0 &&
+           p->shape->proto == JS_VALUE_GET_PTR(ctx->class_proto[p->class_id]) &&
+           (ctx->regvm_ta_len_epoch == ctx->rt->ic_watchpoint_epoch || regvm_ta_len_validate(ctx));
+}
+
 static int prof_class(JSJitFn *jf, uint32_t pc, int cls)
 {
     uint8_t *q = &jf->fb[pc];
@@ -1243,7 +1251,10 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
             news += prof_class(jf, pc, 1);
         else if (JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(o)->class_id == JS_CLASS_ARRAY)
             news += prof_class(jf, pc, 0);
-        else
+        else if (JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT && jit_ta_plain(ctx, JS_VALUE_GET_OBJ(o))) {
+            jf->ta_len |= (uint16_t)(1 << (JS_VALUE_GET_OBJ(o)->class_id - JS_CLASS_UINT8C_ARRAY));
+            news += prof_class(jf, pc, JJ_LEN_TA + (JS_VALUE_GET_OBJ(o)->class_id - JS_CLASS_UINT8C_ARRAY));
+        } else
             FB_OR(pc, JF_RAN | JF_SHAPE);
         if (jf->fb[pc + 1] == 255)
             FB_OR(pc, JF_SHAPE);
@@ -1332,6 +1343,10 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
 
         FB_OR(pc, JF_RAN | (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(nx) == JS_TAG_OBJECT &&
                             jit_map_pairs(JS_VALUE_GET_OBJ(it), JS_VALUE_GET_OBJ(nx)) ? JF_NONNUM : JF_FLOAT));
+        /* the keys or the values of a Map or Set */
+        if (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && (JS_VALUE_GET_OBJ(it)->class_id == JS_CLASS_MAP_ITERATOR || JS_VALUE_GET_OBJ(it)->class_id == JS_CLASS_SET_ITERATOR) &&
+            JS_VALUE_GET_OBJ(it)->u.map_iterator_data->kind != JS_ITERATOR_KIND_KEY_AND_VALUE)
+            FB_OR(pc, JF_BOUNDS);
         break;
     }
     case ROP_to_propkey2: {

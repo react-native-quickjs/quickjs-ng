@@ -1488,6 +1488,88 @@ static void forin_step(L *l, uint32_t slow, uint32_t done)
     ja_jmp(A, done);
 }
 
+/* One step of a for-of over a Map or a Set, from the record the iterator is at to the next one: jh_map_pair with `pair`, else jh_iter_step. Goes to
+   `slow` with the arguments in place for the first and the last step, for records that were deleted, and when it is something else. */
+static void map_step(L *l, uint32_t slow, uint32_t done, int pair)
+{
+    const JJLayout *lay = l->lay;
+    JAsm *A = &l->A;
+    int it = arg_regs[1], nx = arg_regs[2], data = arg_regs[JJ_NARG_REGS > 6 ? 6 : 0], out = arg_regs[5];
+    uint32_t key = ja_label(A);
+
+    ja_opi(A, JA_SHR, 1, JR_S0, it, 48);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_OBJECT);
+    ja_jcc(A, JCC_NE, slow);
+    ja_opi(A, JA_SHR, 1, JR_S0, nx, 48);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_OBJECT);
+    ja_jcc(A, JCC_NE, slow);
+    ja_ld(A, JSZ_16, JR_S0, it, lay->off_class);
+    ja_opi(A, JA_SUB, 0, JR_S0, JR_S0, lay->cls_mapit);
+    ja_cmpi(A, 0, JR_S0, 1);
+    ja_jcc(A, JCC_A, slow);
+    ja_ld(A, JSZ_16, JR_S1, nx, lay->off_class);
+    ja_cmpi(A, 0, JR_S1, lay->cls_c_fn);
+    ja_jcc(A, JCC_NE, slow);
+    ja_ld(A, JSZ_16, JR_S1, nx, lay->off_cfn_magic);
+    ja_cmp(A, 0, JR_S1, JR_S0);
+    ja_jcc(A, JCC_NE, slow);
+    load_addr(l, out, lay->step_out);
+    ja_ld(A, JSZ_64, JR_S0, nx, lay->off_cfn);
+    ja_ld(A, JSZ_64, JR_S1, out, 8 * (JJ_STEP_REGS + JIT_FORIN_SPARES));
+    ja_cmp(A, 1, JR_S0, JR_S1);
+    ja_jcc(A, JCC_NE, slow);
+    ja_ld(A, JSZ_64, data, it, lay->off_mapit);
+    ja_ld(A, JSZ_32, JR_S1, data, lay->off_mapit_kind);
+    ja_cmpi(A, 0, JR_S1, 2);
+    ja_jcc(A, pair ? JCC_NE : JCC_AE, slow);
+    ja_ld(A, JSZ_64, JR_RET, data, lay->off_mapit_cur);
+    ja_cmpi(A, 1, JR_RET, 0);
+    ja_jcc(A, JCC_EQ, slow);
+    ja_ld(A, JSZ_64, JR_S1, JR_RET, lay->off_rec_map);
+    ja_ld(A, JSZ_64, JR_S0, JR_RET, lay->off_rec_next);
+    ja_opi(A, JA_ADD, 1, JR_S1, JR_S1, lay->off_map_records);
+    ja_cmp(A, 1, JR_S0, JR_S1);
+    ja_jcc(A, JCC_EQ, slow);
+    ja_opi(A, JA_SUB, 1, JR_S0, JR_S0, lay->off_rec_link);
+    ja_ld(A, JSZ_8, JR_S1, JR_S0, lay->off_rec_empty);
+    ja_cmpi(A, 0, JR_S1, 0);
+    ja_jcc(A, JCC_NE, slow);
+    /* a deleted record is freed by the last one that leaves it */
+    ja_ld(A, JSZ_32, JR_S1, JR_RET, lay->off_rec_count);
+    ja_cmpi(A, 0, JR_S1, 1);
+    ja_jcc(A, JCC_LE, slow);
+    ja_opi(A, JA_SUB, 0, JR_S1, JR_S1, 1);
+    ja_st(A, JSZ_32, JR_S1, JR_RET, lay->off_rec_count);
+    ja_ld(A, JSZ_32, JR_S1, JR_S0, lay->off_rec_count);
+    ja_opi(A, JA_ADD, 0, JR_S1, JR_S1, 1);
+    ja_st(A, JSZ_32, JR_S1, JR_S0, lay->off_rec_count);
+    ja_st(A, JSZ_64, JR_S0, data, lay->off_mapit_cur);
+    ja_ld(A, JSZ_64, JR_RET, JR_S0, lay->off_rec_key);
+    if (pair) {
+        ja_mov(A, JR_S1, JR_RET);
+        ja_ld(A, JSZ_16, data, nx, lay->off_cfn_magic);
+        ja_cmpi(A, 0, data, 0);
+        ja_jcc(A, JCC_NE, key);
+        ja_ld(A, JSZ_64, JR_S1, JR_S0, lay->off_rec_value);
+        ja_bind(A, key);
+        ja_st(A, JSZ_64, JR_S1, out, 0);
+        ja_movi(A, JR_S1, JJ_TRUE);
+        ja_st(A, JSZ_64, JR_S1, out, 8);
+    } else {
+        ja_ld(A, JSZ_32, JR_S1, data, lay->off_mapit_kind);
+        ja_cmpi(A, 0, JR_S1, 1);
+        ja_jcc(A, JCC_NE, key);
+        ja_ld(A, JSZ_16, JR_S1, nx, lay->off_cfn_magic);
+        ja_cmpi(A, 0, JR_S1, 0);
+        ja_jcc(A, JCC_NE, key);
+        ja_ld(A, JSZ_64, JR_RET, JR_S0, lay->off_rec_value);
+        ja_bind(A, key);
+        ja_st(A, JSZ_64, arg_regs[3], out, 0);
+        ja_st(A, JSZ_64, it, out, 8);
+    }
+    ja_jmp(A, done);
+}
+
 static void emit_call(L *l, uint32_t n)
 {
     JNode *x = jj_at(l->g, n);
@@ -1519,13 +1601,20 @@ static void emit_call(L *l, uint32_t n)
     if (site >= JSK_CALL_SITES || cnt >= 256)
         own = 0;
     shared = own != 0 || (l->few && x->op != J_CALL_JIT && site < JSK_CALL_SITES && cnt < 256);
-    if (!shared || (!l->small && !own && ((x->op == J_CALL_H && (x->aux == JH_FOR_IN_NEXT || x->aux == JH_GET_NAMED)) || x->op == J_CALL_D || plus)))
+    if (!shared || (!l->small && !own && ((x->op == J_CALL_H && (x->aux == JH_FOR_IN_NEXT || x->aux == JH_GET_NAMED || x->aux == JH_MAP_PAIR || x->aux == JH_MAP_STEP)) || x->op == J_CALL_D || plus)))
         publish(l, site);
     if (x->op == J_CALL_H && x->aux == JH_FOR_IN_NEXT && !l->small) {
         uint32_t slow = ja_label(A);
 
         done = ja_label(A);
         forin_step(l, slow, done);
+        ja_bind(A, slow);
+    }
+    if (x->op == J_CALL_H && (x->aux == JH_MAP_PAIR || x->aux == JH_MAP_STEP) && !l->small) {
+        uint32_t slow = ja_label(A);
+
+        done = ja_label(A);
+        map_step(l, slow, done, x->aux == JH_MAP_PAIR);
         ja_bind(A, slow);
     }
     if (plus) {

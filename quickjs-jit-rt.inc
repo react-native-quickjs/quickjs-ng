@@ -51,7 +51,6 @@
 #define JIT_BASE_WORK       150000  /* bytes of register code begun by calls, after which a function in baseline code is hot whether or not a poll met it */
 #define JIT_EARLY_POLLS     24      /* polls after which code made too early is made again, */
 #define JIT_MAX_EARLY       3       /* and how often */
-#define JIT_FORIN_SPARES 4
 #define JIT_LITS            64      /* regexp literals whose object is shared */
 #define JIT_SELF_EXITS      40      /* exits in them before a function calls the builtins instead */
 #define JIT_MAX_SELFS       8       /* times the JS versions of array builtins are made, each time for another realm */
@@ -173,6 +172,7 @@ typedef struct JSJitFn {
     uint8_t own_loop;               /* a loop of it was entered on its own */
     uint8_t mixed;                  /* it met several shapes or functions at one place */
     uint8_t waits;                  /* it is in JSJit.want */
+    uint16_t ta_len;                /* the typed array classes, from the first one, whose length it reads */
     uint8_t stars;                  /* a generator: 1, it has no `yield*`; 2, it has */
     struct list_head wlink;
     uint8_t no_entry;               /* the optimizer gave up on the whole function */
@@ -277,11 +277,13 @@ typedef struct JSJit {
     uint8_t lits_busy;
     JSVarRef **cells;               /* homes of captured variables that compiled code made and may still name: a count is held for each */
     uint32_t ncells, ccells, nseen;
+    JSValue mapit_spare[2];         /* the iterator of a for-of over a Map and over a Set that has ended, or undefined: it holds nothing */
     uint16_t objsite[512];          /* nursery records of the places that make an empty object, by a hash of the place */
     JSValue step_out[JJ_STEP_REGS]; /* results of a helper that has more than one; read at once */
     JSValue forin_spare[JIT_FORIN_SPARES]; /* iterators of for-in loops that have ended, for the next ones, or undefined: loops inside each other
                                        take one each. Behind step_out, by whose address compiled code finds the first. One keeps its last object until
                                        it is used again or the next reconcile */
+    void *map_next;                 /* js_map_iterator_next, right behind them for the same reason */
     struct JSJitTpls *tpls;
     /* the compiler's thread */
     struct JSJitJob *jobs, *todo, *done, *free;
@@ -966,6 +968,8 @@ static inline JSFunctionBytecode *jit_bc_of(JSValue v)
     return JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_BYTECODE_FUNCTION ?
            JS_VALUE_GET_OBJ(v)->u.func.function_bytecode : NULL;
 }
+
+_Static_assert(offsetof(JSJit, map_next) == offsetof(JSJit, step_out) + 8 * (JJ_STEP_REGS + JIT_FORIN_SPARES), "map_step looks for it there");
 
 /* Is `t` an iterator over the pairs of a Map or Set, and `f` the engine's `next` of it? */
 static int jit_map_pairs(const JSObject *t, const JSObject *f)

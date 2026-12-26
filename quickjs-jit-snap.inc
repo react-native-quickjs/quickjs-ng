@@ -191,6 +191,18 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     l->off_forin_obj = offsetof(JSForInIterator, obj);
     l->off_forin_idx = offsetof(JSForInIterator, idx);
     l->off_forin_pin = offsetof(JSForInIterator, pin_shape);
+    l->cls_mapit = JS_CLASS_MAP_ITERATOR;
+    l->off_mapit = offsetof(JSObject, u.map_iterator_data);
+    l->off_mapit_kind = offsetof(JSMapIteratorData, kind);
+    l->off_mapit_cur = offsetof(JSMapIteratorData, cur_record);
+    l->off_rec_count = offsetof(JSMapRecord, ref_count);
+    l->off_rec_empty = offsetof(JSMapRecord, empty);
+    l->off_rec_map = offsetof(JSMapRecord, map);
+    l->off_rec_link = offsetof(JSMapRecord, link);
+    l->off_rec_next = offsetof(JSMapRecord, link.next);
+    l->off_rec_key = offsetof(JSMapRecord, key);
+    l->off_rec_value = offsetof(JSMapRecord, value);
+    l->off_map_records = offsetof(JSMapState, records);
     l->off_shape_table = offsetof(JSShape, hash_table);
     l->off_shape_mask = offsetof(JSShape, prop_hash_mask);
     l->off_shape_count = offsetof(JSShape, prop_count);
@@ -1840,6 +1852,29 @@ static void take_trans(JSContext *ctx, JSJitJob *job)
     }
 }
 
+/* The shape of typed arrays of the class `k` whose length nobody changed the meaning of, and a watch on that. -1: there is none. */
+static int32_t take_ta_length(JSContext *ctx, JSJitJob *job, uint32_t k)
+{
+    JSObject *proto, *base;
+    JSProperty *pr;
+    int32_t s;
+
+    if (k > JS_CLASS_FLOAT64_ARRAY - JS_CLASS_UINT8C_ARRAY || k >= countof(job->in.ta_shape))
+        return -1;
+    if (job->in.ta_shape[k] >= 0)
+        return job->in.ta_shape[k];
+    if (ctx->regvm_ta_len_epoch != ctx->rt->ic_watchpoint_epoch && !regvm_ta_len_validate(ctx))
+        return -1;
+    proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_UINT8C_ARRAY + k]);
+    base = proto->shape->proto;
+    s = take_shape(ctx, job, find_hashed_shape_proto(ctx->rt, proto));
+    if (s < 0 || find_own_property(&pr, base, JS_ATOM_length) == NULL || !jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(proto)) ||
+        !jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(base)) || !watch_link(ctx, job->co, proto, JS_ATOM_length) ||
+        !watch_accessor(ctx, job->co, base, JS_ATOM_length, JS_PR_GS(pr).getter, 1))
+        return -1;
+    return job->in.ta_shape[k] = s;
+}
+
 static void take_rest(JSContext *ctx, JSJitJob *job, uint32_t i)
 {
     JJArena *a = &job->in.arena;
@@ -1871,6 +1906,9 @@ static void take_rest(JSContext *ctx, JSJitJob *job, uint32_t i)
             fb[fn->len + 2 + k] |= (q & 2 ? 4 : 0) | (q & 4 ? 3 : 0);
         }
     }
+    for (k = 0; b->jit != NULL && b->jit->ta_len >> k != 0; k++)
+        if (b->jit->ta_len >> k & 1)
+            take_ta_length(ctx, job, k);
     take_sites(ctx, job, fn, b);
     take_accs(ctx, job, fn, b->jit);
     take_calls(ctx, job, fn, b->jit);
@@ -2029,6 +2067,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     in->array_shape = take_shape(ctx, job, ctx->array_shape);
     in->object_shape = take_shape(ctx, job, ctx->object_shape);
     in->regexp_shape = take_shape(ctx, job, ctx->regexp_shape);
+    memset(in->ta_shape, 0xff, sizeof(in->ta_shape));
     in->result_shape = -1;
     in->inline_total = J->inl != 0 ? J->inl : JJ_INL_TOTAL;
     in->inline_floor = -in->inline_total;
@@ -2055,7 +2094,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     }
     if (take_fn(ctx, job, b, 0) != 0)
         return 0;
-    in->this_shape = b->ctor != NULL && b->ctor->inst_shape[0] != NULL && b->ctor->inst_shape[1] == NULL && b->ctor->inst_shape[0]->prop_count == 0 ?
+    in->this_shape = b->func_kind == JS_FUNC_NORMAL && b->ctor != NULL && b->ctor->inst_shape[0] != NULL && b->ctor->inst_shape[1] == NULL && b->ctor->inst_shape[0]->prop_count == 0 ?
                      take_shape(ctx, job, b->ctor->inst_shape[0]) : -1;
     for (i = 0; i < in->nfns; i++)
         take_rest(ctx, job, i);
