@@ -2,7 +2,7 @@
 // crashes, it aborts when a search disagrees with a scan of sticky matches: exec without `y` must report the first
 // position (a code point boundary under `u`/`v`) where the sticky match succeeds, with the same match. The subject is
 // tried as given and, with bit 6, widened to 16 bits by a trailing U+0100. Bit 7 also runs replace/split/matchAll.
-//   clang -g -O1 -fsanitize=address,undefined,fuzzer -I../../engine/quickjs-ng [-DQJS_REGVM=1] -o fuzz-regexp fuzz-regexp.c
+//   clang -g -O1 -fsanitize=address,undefined,fuzzer -I../.. [-DQJS_REGVM=1] -o fuzz-regexp fuzz-regexp.c
 #define _GNU_SOURCE  // before any system header: the engine uses pthread_getattr_np
 #include <stdint.h>
 #include <stdlib.h>

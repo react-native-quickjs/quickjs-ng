@@ -1,10 +1,10 @@
 #!/bin/bash
-# compile-pass.sh QJSC [QJSC...] : compile every JS file of the JetStream 3 submodule and the differential corpus with each
-# qjsc (one per VM build), without running them. A file that one build compiles and another rejects, or that a build
+# compile-pass.sh QJS-PACK [QJS-PACK...] : compile every JS file of the JetStream 3 submodule and the differential corpus with each
+# qjs-pack (one per VM build), without running them. A file that one build compiles and another rejects, or that a build
 # rejects with an InternalError or crashes on, is listed. Exit 0 = none.
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-W=$ROOT/.local/scratch/compile-pass; rm -rf "$W"; mkdir -p "$W"
-mapfile -t files < <(find "$ROOT/tools/benchmark/jetstream3/JetStream" "$ROOT/tests/differential/corpus" -name '*.js' -size -40M \
+W=$ROOT/build-fuzz/compile-pass; rm -rf "$W"; mkdir -p "$W"
+mapfile -t files < <(find "$ROOT/bench/jetstream3/JetStream" "$ROOT/tests/differential/corpus" -name '*.js' -size -40M \
   -not -path '*/node_modules/*' | sort)
 bad=0; n=0
 for f in "${files[@]}"; do

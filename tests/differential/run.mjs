@@ -14,13 +14,13 @@
  *
  *   node tests/differential/run.mjs                        # all files
  *   node tests/differential/run.mjs for-in                 # one file, by prefix
- *   node tests/differential/run.mjs --qjs build/tests/qjs-run
- *   node tests/differential/run.mjs --via-bytecode         # through qjsc-ng
+ *   node tests/differential/run.mjs --qjs build/qjs-run
+ *   node tests/differential/run.mjs --via-bytecode         # through qjs-pack
  *   node tests/differential/run.mjs --corpus pending       # a sibling directory
  *   node tests/differential/run.mjs --leak-check           # also fail a file whose run leaves objects at teardown
  *   node tests/differential/run.mjs --qjs-arg --optimize-compile  # pass an argument to the engine (repeatable)
  *
- * `--via-bytecode` compiles each file with qjsc-ng and runs the container
+ * `--via-bytecode` compiles each file with qjs-pack and runs the container
  * instead of the source. That is the path React Native actually ships, and it
  * is not the same path: anything the compiler derives from source that the
  * serializer drops is present in one run and absent in the other, so a corpus
@@ -79,28 +79,28 @@ const newestOf = (cands) => {
 };
 
 if (!qjs) {
-  qjs = newestOf(['build-release/tests/qjs-run', 'build/tests/qjs-run']);
+  qjs = newestOf(['build-release/qjs-run', 'build/qjs-run']);
   if (qjs) console.error(`[diff] qjs (auto, newest): ${qjs}`);
 }
 if (!qjs || !existsSync(qjs)) {
   console.error('no engine binary found; build one with:\n' +
-    '  cmake --build build -j8 --target qjs-run\n' +
+    '  cmake -B build -DQJS_BUILD_TOOLS=ON && cmake --build build -j8 --target qjs-run\n' +
     'or pass --qjs <path>');
   process.exit(2);
 }
 
 if (viaBytecode && !qjsc) {
-  qjsc = newestOf(['build-release/qjsc-ng', 'build/qjsc-ng']);
+  qjsc = newestOf(['build-release/qjs-pack', 'build/qjs-pack']);
   if (qjsc) console.error(`[diff] qjsc (auto, newest): ${qjsc}`);
 }
 if (viaBytecode && (!qjsc || !existsSync(qjsc))) {
-  console.error('--via-bytecode needs qjsc-ng; build it with\n' +
-    '  cmake --build build -j8 --target qjsc-ng\n' +
+  console.error('--via-bytecode needs qjs-pack; build it with\n' +
+    '  cmake --build build -j8 --target qjs-pack\n' +
     'or pass --qjsc <path>');
   process.exit(2);
 }
 
-const tmp = mkdtempSync(join(tmpdir(), 'rnqjs-diff-'));
+const tmp = mkdtempSync(join(tmpdir(), 'qjs-diff-'));
 const files = readdirSync(CORPUS)
   .filter((f) => f.endsWith('.js'))
   .filter((f) => filters.length === 0 || filters.some((p) => f.startsWith(p)))

@@ -67,8 +67,8 @@ def is_engine_source(path):
     units or headers. Header and `.inc` instructions are real work (inlined
     helpers); the old filter kept `quickjs.c` alone and dropped about 16% of
     them, which is why the totals were not comparable across builds."""
-    p = path.replace('\\', '/')
-    return '/engine/quickjs-' in p or p.startswith('engine/quickjs-')
+    return re.match(r'(quickjs|libregexp|libunicode|dtoa|cutils|list|builtin-)',
+                    os.path.basename(path.replace('\\', '/'))) is not None
 
 
 SYM = re.compile(r'^([0-9a-f]+) <(.+)>:')
@@ -165,14 +165,14 @@ def build_plain(repo, out_bin, regvm):
     """The ordinary -O3 build. Counting no longer needs an instrumented binary:
     sanitizer coverage put its guards on a subset of blocks, which is what made
     the totals a coverage-dependent subset."""
-    src = os.path.join(repo, 'engine', 'quickjs-ng')
+    src = repo
     cc = os.environ.get('CC', 'clang')
     # -gdwarf-4: valgrind 3.19 cannot read clang 14's DWARF 5. It changes
     # nothing about the code, only the debug info.
     cmd = [cc, '-O3', '-g', '-gdwarf-4', '-DNDEBUG', '-std=gnu11',
            f'-DQJS_REGVM={1 if regvm else 0}', '-D_GNU_SOURCE', f'-I{src}',
            '-o', out_bin,
-           os.path.join(repo, 'tools', 'benchmark', 'qjs-bench.c'),
+           os.path.join(repo, 'bench', 'qjs-bench.c'),
            *[os.path.join(src, f) for f in
              ('quickjs.c', 'libregexp.c', 'libunicode.c', 'dtoa.c')],
            '-lm']
@@ -478,7 +478,7 @@ def main():
     ap.add_argument('--workdir', default='/tmp/native-ledger')
     args = ap.parse_args()
 
-    src_path = os.path.join(args.repo, 'engine', 'quickjs-ng', 'quickjs.c')
+    src_path = os.path.join(args.repo, 'quickjs.c')
     src = Source(src_path)
     os.makedirs(args.workdir, exist_ok=True)
     results, lines, breakdowns = [], {}, {}

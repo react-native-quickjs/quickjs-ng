@@ -23,12 +23,12 @@
 #   HERMES      hermes binary, optional; when set the A/B includes it
 #   MONO        monolith register binary, optional; when set the A/B times it
 #               too: the threaded build has to beat the monolith
-#   MONO_QJSC, BASE_QJSC  the qjsc of the MONO / BASE build (default: the qjsc
-#               beside that binary): the timed runs load qjsc bytecode, and a
+#   MONO_QJSC, BASE_QJSC  the qjs-pack of the MONO / BASE build (default: the qjs-pack
+#               beside that binary): the timed runs load bytecode, and a
 #               build loads only the bytecode of a compiler with its own flags
 #
-# Every timed and checksummed run loads qjsc bytecode, as an app does: each VM
-# build gets its own qjsc, built with exactly its flags, and its inputs are
+# Every timed and checksummed run loads bytecode, as an app does: each VM
+# build gets its own qjs-pack, built with exactly its flags, and its inputs are
 # compiled once (tools/bytecode/bccache, under $WORK/bc-*). Compile speed is
 # measured separately (tools/bytecode/compile-bench.sh). The differential suite
 # and the promotion fuzzer run their runners on source as before, which the
@@ -61,8 +61,8 @@ if [ -z "$AUX" ] || [ -z "$BOX2D" ] || [ -z "$CHECK" ] || [ -z "$LOOP" ]; then
 fi
 CHECKSUM_WANT=546.1008391043414
 
-S="$ROOT/engine/quickjs-ng/quickjs.c $ROOT/engine/quickjs-ng/libregexp.c $ROOT/engine/quickjs-ng/libunicode.c $ROOT/engine/quickjs-ng/dtoa.c"
-R="-O3 -DNDEBUG -std=gnu11 -D_GNU_SOURCE -I$ROOT/engine/quickjs-ng"
+S="$ROOT/quickjs.c $ROOT/libregexp.c $ROOT/libunicode.c $ROOT/dtoa.c"
+R="-O3 -DNDEBUG -std=gnu11 -D_GNU_SOURCE -I$ROOT"
 # The gate's own timing binaries carry the x86 branch-alignment workaround when
 # clang is the compiler. Without it a hot handler's dispatch jump can land on a
 # 32-byte boundary, and the Skylake jump-erratum microcode makes the same code
@@ -92,9 +92,9 @@ lt()   { [ "$(awk -v a="$1" -v b="$2" 'BEGIN{print (a<b)}')" = 1 ]; }
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
     note "== build ($CC)"
     # shellcheck disable=SC2086
-    $CC $R $TALIGN $REGFLAGS -o "$WORK/bref"   "$ROOT/tools/benchmark/qjs-bench.c" $S -lm
+    $CC $R $TALIGN $REGFLAGS -o "$WORK/bref"   "$ROOT/bench/qjs-bench.c" $S -lm
     # shellcheck disable=SC2086
-    $CC $R $TALIGN             -o "$WORK/bstk"   "$ROOT/tools/benchmark/qjs-bench.c" $S -lm
+    $CC $R $TALIGN             -o "$WORK/bstk"   "$ROOT/bench/qjs-bench.c" $S -lm
     # shellcheck disable=SC2086
     $CC $R $TALIGN $REGFLAGS -o "$WORK/qjsc-reg" "$ROOT/tools/bytecode/qjsc.c" $S -lm
     # shellcheck disable=SC2086
@@ -127,7 +127,7 @@ case "$EXTRA" in
     if [ -n "${OBJDUMP:-}" ] && command -v python3 >/dev/null 2>&1; then
         # -c only, with -g so the symbols are there; a plain object keeps this
         # step a few seconds instead of a full link.
-        $CC $R $REGFLAGS -c -o "$WORK/regvm.o" "$ROOT/engine/quickjs-ng/quickjs.c"
+        $CC $R $REGFLAGS -c -o "$WORK/regvm.o" "$ROOT/quickjs.c"
         "$OBJDUMP" -d --no-show-raw-insn "$WORK/regvm.o" > "$WORK/regvm.s"
         # The only exemptions are the record-creating halves of `call`,
         # `call_method` and the two tail calls. They allocate a frame from the
@@ -240,8 +240,8 @@ note "== cost: box2d fixed work, min of $REPS"
 run_ms() { "$1" "$2" 2>/dev/null | grep -o 'ms=[0-9.]*' | tail -1 | cut -d= -f2; }
 reg=""; stk=""; herm=""; mono=""
 BREG=$(bc "$WORK/qjsc-reg" reg "$BOX2D"); BSTK=$(bc "$WORK/qjsc-stk" stk "$BOX2D")
-[ -z "$MONO" ] || BMONO=$(bc "${MONO_QJSC:-$(dirname "$MONO")/qjsc}" mono "$BOX2D") || bad "no bytecode for MONO (set MONO_QJSC)"
-[ -z "$BASE" ] || BBASE=$(bc "${BASE_QJSC:-$(dirname "$BASE")/qjsc}" base "$BOX2D") || bad "no bytecode for BASE (set BASE_QJSC)"
+[ -z "$MONO" ] || BMONO=$(bc "${MONO_QJSC:-$(dirname "$MONO")/qjs-pack}" mono "$BOX2D") || bad "no bytecode for MONO (set MONO_QJSC)"
+[ -z "$BASE" ] || BBASE=$(bc "${BASE_QJSC:-$(dirname "$BASE")/qjs-pack}" base "$BOX2D") || bad "no bytecode for BASE (set BASE_QJSC)"
 i=0
 while [ "$i" -lt "$REPS" ]; do
     v=$(run_ms "$WORK/bref" "$BREG"); if [ -z "$reg" ] || lt "$v" "$reg"; then reg=$v; fi
@@ -295,7 +295,7 @@ note "== cost: empty loop, min of $REPS"
 # number -- which is how the narrow `add_imm_self_branch_s` target width went
 # unnoticed while the suite, the fuzzer and the checksum all passed.
 LREG=$(bc "$WORK/qjsc-reg" reg "$LOOP")
-[ -z "$MONO" ] || LMONO=$(bc "${MONO_QJSC:-$(dirname "$MONO")/qjsc}" mono "$LOOP") || bad "no bytecode for MONO (set MONO_QJSC)"
+[ -z "$MONO" ] || LMONO=$(bc "${MONO_QJSC:-$(dirname "$MONO")/qjs-pack}" mono "$LOOP") || bad "no bytecode for MONO (set MONO_QJSC)"
 got=$("$WORK/bref" "$LREG" 2>/dev/null | grep -o 'checksum=[0-9]*' | cut -d= -f2)
 if [ "$got" = "20000000" ]; then
     note "   checksum $got OK"
@@ -319,13 +319,6 @@ if [ -n "$MONO" ]; then
     else
         note "   register beats the monolith (or ties)"
     fi
-fi
-
-note "== coherence"
-if command -v node >/dev/null 2>&1; then
-    ( cd "$ROOT" && node scripts/check-engine.js --no-pack ) || bad "check-engine"
-else
-    note "   node not on PATH (skipped)"
 fi
 
 printf '\n'

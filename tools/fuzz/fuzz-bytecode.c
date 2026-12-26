@@ -2,8 +2,8 @@
 // keeps the container checksum valid so that mutations reach the loader instead of being rejected up front;
 // a container the loader accepts is also executed (bounded), because the loader must never hand the
 // interpreter something it can crash on.
-//   clang -g -O1 -fsanitize=address,undefined,fuzzer -I../../engine/quickjs-ng [-DQJS_REGVM=1] -o fuzz-bytecode fuzz-bytecode.c
-// Seeds: tools/fuzz/seed-bytecode.sh compiles JS files with qjsc into a corpus directory.
+//   clang -g -O1 -fsanitize=address,undefined,fuzzer -I../.. [-DQJS_REGVM=1] -o fuzz-bytecode fuzz-bytecode.c
+// Seeds: tools/fuzz/seed-bytecode.sh compiles JS files with qjs-pack into a corpus directory.
 #ifdef FUZZ_LOAD_ONLY
 #define FUZZ_EXECUTE 0
 #else
