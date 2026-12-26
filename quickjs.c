@@ -93809,8 +93809,9 @@ typedef struct JSTDZFunc {
     JSTDZState *st;
     JSFunctionDef *fd;
     JSFunctionDef **child;  /* by constant */
-    uint32_t *run;          /* by constant: the last event that made the function runnable */
+    uint32_t *run;          /* by constant: the event at which the function was last looked through */
     uint32_t event;
+    uint32_t since;         /* the event at which a variable was last uninitialized again */
     uint32_t *init, *bad;
 } JSTDZFunc;
 
@@ -93998,7 +93999,10 @@ static void js_tdz_runnable(JSTDZFunc *f, int cpool_idx)
     int i;
 
     /* It is -1 when there was no memory for the constant: the parse goes on, and fails at its end. */
-    if (cpool_idx < 0 || cpool_idx >= f->fd->cpool_count || (c = f->child[cpool_idx]) == NULL || f->run[cpool_idx] == f->event)
+    if (cpool_idx < 0 || cpool_idx >= f->fd->cpool_count || (c = f->child[cpool_idx]) == NULL)
+        return;
+    /* what was not initialized when it was here is noted, and since then there is only less of that */
+    if (f->run[cpool_idx] >= f->since)
         return;
     f->run[cpool_idx] = f->event;
     for (i = 0; i < c->tdz_name_count; i++)
@@ -94242,6 +94246,7 @@ static bool js_tdz_pass(JSTDZFunc *f, uint32_t *lin, int nwords, uint8_t *seen, 
     int k, pos, op, i, label;
 
     memset(f->init, 0, sizeof(f->init[0]) * nwords);
+    f->since = ++f->event;
     for (k = 0; k < n_events; k++) {
         pos = f->st->events[k];
         op = buf[pos];
@@ -94252,6 +94257,8 @@ static bool js_tdz_pass(JSTDZFunc *f, uint32_t *lin, int nwords, uint8_t *seen, 
             l = lin + (size_t)label * nwords;
             if (reach)
                 js_tdz_meet(l, f->init, nwords);
+            if (js_tdz_meet(f->init, l, nwords))
+                f->since = ++f->event;
             memcpy(f->init, l, sizeof(f->init[0]) * nwords);
             reach = true;
             continue;
@@ -94261,8 +94268,12 @@ static bool js_tdz_pass(JSTDZFunc *f, uint32_t *lin, int nwords, uint8_t *seen, 
         if (op == OP_enter_scope) {
             int scope = get_u32(buf + pos + 1);
             for (i = fd->scopes[scope].first; i >= 0 && fd->vars[i].scope_level == scope; i = fd->vars[i].scope_next) {
-                if (f->st->bit[i] >= 0)
-                    f->init[f->st->bit[i] >> 5] &= ~(1u << (f->st->bit[i] & 31));
+                int bit = f->st->bit[i];
+
+                if (bit >= 0 && (f->init[bit >> 5] & (1u << (bit & 31)))) {
+                    f->init[bit >> 5] &= ~(1u << (bit & 31));
+                    f->since = ++f->event;
+                }
             }
         } else if (js_tdz_is_access(op)) {
             int scope = get_u32(buf + pos + (op == OP_scope_make_ref ? 9 : 5));
@@ -94350,7 +94361,7 @@ static int js_tdz_prove_one(JSTDZState *st, JSFunctionDef *fd, int nbits, int n_
             f.child[c->parent_cpool_idx] = c;
     }
     /* functions that are visible without their name: through `arguments`, or as globals */
-    f.event++;
+    f.since = ++f.event;
     for (i = 0; i < fd->arg_count; i++) {
         if (fd->args[i].func_pool_idx >= 0)
             js_tdz_runnable(&f, fd->args[i].func_pool_idx);
