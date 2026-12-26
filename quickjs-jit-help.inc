@@ -551,14 +551,14 @@ static __attribute__((noinline)) void jit_re_know(JSReReq *e, JSRegExp *re)
     e->known = 1;
 }
 
-/* `exec` and `test` of a pattern that has code, for strings of that width: the matcher is entered from here, without the call of a builtin
+/* `exec` and `test` of a pattern that has code, for strings of that width, or that is a plain text: the matcher is entered from here, without the call of a builtin
    around it. Uninitialized says that the ordinary call has to do it; nothing has changed then. */
 static JSValue jit_re_direct(JSContext *ctx, JSValue callee, JSValue rv, JSValue text, int test)
 {
     const JSValue no = JS_MKVAL(JS_TAG_UNINITIALIZED, 0);
     uint8_t *capture[JS_REGEXP_CAPTURE_STACK_SIZE], *s;
     JSRegExpExecData d;
-    JSValue *li, vals[JS_YARR_MAX], r;
+    JSValue *li, vals[JS_ARRAY_INLINE_MAX], r;
     JSRegExp *re;
     JSString *bc, *str;
     JSReReq *e;
@@ -571,8 +571,12 @@ static JSValue jit_re_direct(JSContext *ctx, JSValue callee, JSValue rv, JSValue
     bc = re->bytecode;
     str = JS_VALUE_GET_STRING(text);
     e = js_regexp_req_set(ctx, bc);
-    if (e->bc != bc && (++e)->bc != bc)
-        return no;
+    if (e->bc != bc && (++e)->bc != bc) {
+        /* a plain text is searched for without any of this: it is noted here the first time */
+        if (bc->is_wide_char || re->meta_off == 0 || str8(bc)[re->meta_off + LRE_META_KIND_OFFSET] != LRE_META_LITERAL ||
+            (e = js_regexp_req(ctx, re, str, 0)) == NULL)
+            return no;
+    }
     if (unlikely(e->known != 1)) {
         if (e->known == 2)
             return no;
@@ -595,7 +599,7 @@ static JSValue jit_re_direct(JSContext *ctx, JSValue callee, JSValue rv, JSValue
                 return test ? JS_FALSE : JS_NULL;
         }
     }
-    if (e->aot == NULL || (wide ? e->aot->fn16 == NULL : e->aot->fn8 == NULL))
+    if (e->strategy != JS_REGEXP_MATCH_ATOM && (e->aot == NULL || (wide ? e->aot->fn16 == NULL : e->aot->fn8 == NULL)))
         return no;
     if (JS_VALUE_GET_OBJ(callee)->u.cfunc.realm != ctx || (test && (!ctx->re_snap_n || !js_regexp_proto_pristine(ctx))))
         return no;
@@ -610,7 +614,7 @@ static JSValue jit_re_direct(JSContext *ctx, JSValue callee, JSValue rv, JSValue
         }
     }
     n = e->ncap;
-    if (!test && (n > JS_YARR_MAX || (flags & (LRE_FLAG_INDICES | LRE_FLAG_NAMED_GROUPS)) || !JS_RELAXED_LOAD(y_interp_on) || !y_mine(ctx) ||
+    if (!test && (n > JS_ARRAY_INLINE_MAX || (flags & (LRE_FLAG_INDICES | LRE_FLAG_NAMED_GROUPS)) || !JS_RELAXED_LOAD(y_interp_on) || !y_mine(ctx) ||
                   ctx->regexp_result_shape->prop_size > 4))
         return no;
     d.bytecode = e->code;
@@ -645,6 +649,21 @@ static JSValue jit_re_direct(JSContext *ctx, JSValue callee, JSValue rv, JSValue
             if (unlikely(JS_IsException(vals[i])))
                 goto fail;
         }
+    }
+    if (n > JS_YARR_MAX) {
+        /* the nursery has no cells of that size: an ordinary array, which takes the strings over */
+        JSProperty props[4];
+
+        props[0].u.value = js_int32(n);
+        props[1].u.value = js_int32((int)((capture[0] - s) >> wide));
+        props[2].u.value = js_dup(text);
+        props[3].u.value = JS_UNDEFINED;
+        r = JS_NewObjectFromShapeCapExtra(ctx, js_dup_shape(ctx->regexp_result_shape), JS_CLASS_ARRAY, props, 0, n);
+        if (JS_IsException(r))
+            goto fail_free;
+        memcpy(JS_ARR_VALS(JS_VALUE_GET_OBJ(r)), vals, n * sizeof(vals[0]));
+        JS_VALUE_GET_OBJ(r)->u.array.count = n;
+        return jit_out(ctx, r);
     }
     r = js_new_young_match(ctx, vals, n, (int)((capture[0] - s) >> wide), js_dup(text));
     if (likely(JS_VALUE_GET_TAG(r) != JS_TAG_UNINITIALIZED))
