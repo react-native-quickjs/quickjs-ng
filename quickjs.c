@@ -51136,7 +51136,16 @@ static JSContext *regvm_caller_realm(JSRegRun *f, JSContext *ctx)
 /* The step engine: the monolith's `L_ROP_*` bodies recompiled with
    `REGVM_NEXT()` = `return rpc`, so each runs one instruction. Included here,
    while the RD_* and SET_REG_* macros and the frame layout are in scope. */
+/* Compiled code comes to these functions for what it does not do itself: numbers take the general way here, which gives the same results. */
+#define regvm_num_fast(...) 0
+#define regvm_num_fast_at(...) 0
+#define regvm_num_fast_imm(...) 0
+#define regvm_bitwise_fast(...) 0
 #include "quickjs-regvm-step.inc"
+#undef regvm_num_fast
+#undef regvm_num_fast_at
+#undef regvm_num_fast_imm
+#undef regvm_bitwise_fast
 
 #if QJS_REGVM_THREAD
 /*
