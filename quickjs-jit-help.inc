@@ -53,7 +53,7 @@ static JSValue jit_call_light(JSContext *ctx, JSObject *co, JSValue this_obj, JS
     regvm_light_seal(rt, prev);
     if (unlikely(!jit_light_room(rt, b->regvm_light_need + 64)))
         return JS_ThrowStackOverflow(ctx);
-    nf = regvm_light_alloc(rt, &rt->jit->none, b, 0, 0);
+    nf = regvm_light_alloc(rt, &rt->jit->none, b, 0, 0, false);
     if (unlikely(nf == NULL))
         return JS_ThrowStackOverflow(ctx);
     up = regvm_light_head(prev);
@@ -1838,6 +1838,13 @@ static JSValue jh_compare(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
 {
     int r, op = (int)(sub & ~(uint64_t)REG_CMP_INVERT);
 
+    if (likely(JS_VALUE_GET_TAG(a) == JS_TAG_STRING && JS_VALUE_GET_TAG(b) == JS_TAG_STRING && op >= REG_BIN_LT && op <= REG_BIN_GTE)) {
+        /* for each operator the answers to less, the same and more */
+        static const uint8_t yes[] = { [REG_BIN_LT - REG_BIN_LT] = 1, [REG_BIN_LTE - REG_BIN_LT] = 3, [REG_BIN_GT - REG_BIN_LT] = 4, [REG_BIN_GTE - REG_BIN_LT] = 6 };
+
+        r = js_string_compare(JS_VALUE_GET_STRING(a), JS_VALUE_GET_STRING(b));
+        return js_bool((yes[op - REG_BIN_LT] >> (r > 0 ? 2 : r == 0) & 1) ^ ((sub & REG_CMP_INVERT) != 0));
+    }
     if (op == REG_BIN_EQ || op == REG_BIN_NEQ) {
         r = jh_leq(ctx, a, b, (op == REG_BIN_NEQ) ^ ((sub & REG_CMP_INVERT) != 0));
         if (r != 2)

@@ -1311,6 +1311,7 @@ static inline __attribute__((always_inline)) int jit_co_run(JSContext *ctx, JSAs
     }
     run.cap_ip = NULL;
     run.caller = NULL;
+    run.top = NULL;
     run.ret_ip = NULL;
     run.anchor = 0;
     run.ret_dst = 0;
@@ -1518,7 +1519,7 @@ static JSRegRun *jit_open_light(JSContext *ctx, JSRegRun *f, JSObject *co, int d
 
     if (!b->regvm_light || (b->regvm_pic == NULL && b->regvm_pic_count != 0))
         return NULL;
-    nf = regvm_light_open(ctx, f, co, b, d, ret, argv, argc, this_obj, 0, 0, &entry, &regs);
+    nf = regvm_light_open(ctx, f, co, b, d, ret, argv, argc, this_obj, 0, 0, &entry, &regs, false);
     if (nf != NULL)
         nf->ret_ip = ret;
     return nf;
@@ -2063,7 +2064,7 @@ static JSValue jit_run_levels(JSContext *ctx, JitState *x, int n, JSValue *args,
         JSObject *fn = JS_VALUE_GET_OBJ(ST_VAL(x, s->callee));
         JSValue thisv = ST_VAL(x, s->thisv), *av;
         uint32_t argc = k == n - 1 && arg0 != NULL ? (uint32_t)x->argc : s->argc, na = argc > b->arg_count ? argc : b->arg_count, i;
-        JSRegRun *nf = regvm_light_alloc(rt, f ? f : &J->none, b, 0, 3 * sizeof(JSValue));
+        JSRegRun *nf = regvm_light_alloc(rt, f ? f : &J->none, b, 0, 3 * sizeof(JSValue), false);
 
         if (nf == NULL)
             goto oom;           /* not reached: the room was asked for */
