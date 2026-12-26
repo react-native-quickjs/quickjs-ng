@@ -246,6 +246,19 @@ static void js_jit_start(JSJit *J)
     pthread_attr_destroy(&a);
 }
 
+/* For a runtime that only parses: it compiles nothing, and the file with saved code is for the program's own. Before there is any function. */
+static void js_jit_none(JSRuntime *rt)
+{
+    JSJit *J = rt->jit;
+
+    if (J == NULL)
+        return;
+    J->mode = JS_JIT_OFF;
+    im_unmap(J);
+    if (!QJS_JIT_AHEAD)
+        im_save_free(J);
+}
+
 /* The runtime is about to be freed: nothing is compiled from now on, and nothing is kept for it. */
 static void js_jit_stop(JSRuntime *rt)
 {

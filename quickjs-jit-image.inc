@@ -24,7 +24,7 @@
 #include <unistd.h>
 #include "quickjs-jit-rx.h"
 
-#define IM_MAGIC "QJSAOTI2"
+#define IM_MAGIC "QJSAOTI2"           /* jit/unit.mjs asks for the same */
 #define IM_PAGE ((size_t)16384)     /* no page of the systems this runs on is larger; where one is, code is copied */
 
 /* What an entity is. `a` is another one unless it says otherwise, `x` the tag a value must have. */
