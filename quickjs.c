@@ -16615,14 +16615,15 @@ static void gc_free_cycles(JSRuntime *rt)
    S is the tail of gc_obj_list up to the first run of objects flagged gc_old (survivors of an earlier collection). A member has gc_young set while S is processed.
    The edges considered are the data properties and, for an Array, its elements, that hold a member. Pass 1 takes them out of the counts; the members still counted
    are held from outside and are searched from (pass 2); the search puts back the edges of the live members (pass 3), flagging what it reaches gc_live; the rest is
-   garbage, and its edges into S stay out of the counts, so freeing it only releases what it holds outside S (pass 4). */
+   garbage. Its edges to live members are put back as well, which makes the count of every live object right again, and S shrinks to the garbage; freeing
+   that releases what it holds outside S as any object does (pass 4). */
 static uint64_t gc_ph[6];
 #define GC_PH(i) do { if (unlikely(JS_RELAXED_LOAD(gc_stat_on) > 0)) { uint64_t t_ = js_cycles(); if (i) gc_ph[i - 1] += t_ - gc_ph_t; gc_ph_t = t_; } } while (0)
 static uint64_t gc_ph_t;
 #define GC_YOUNG_OLD_RUN 256
 
 /* The values an S member holds: mode 0 takes the member-to-member edges out of the counts, 1 puts them back and extends the live set with the members they
-   reach, 2 releases everything the member holds except those edges. */
+   reach, 2 releases everything the member holds except those edges, 3 puts back the edges to live members only. */
 static inline __attribute__((always_inline)) void
 gc_young_edges(JSRuntime *rt, JSObject *o, int mode, size_t *sp)
 {
@@ -16674,12 +16675,22 @@ gc_young_edges(JSRuntime *rt, JSObject *o, int mode, size_t *sp)
                     c->gc_old = 1;
                     rt->young.stk[(*sp)++] = c;
                 }
+            } else if (mode == 3 && c->gc_live) {
+                JS_REF_COUNT(c)++;
             }
             continue;
         }
         if (mode == 2 && --JS_REF_COUNT(JS_VALUE_GET_PTR(v)) <= 0) {
             if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && Y_IS(JS_VALUE_GET_PTR(v)))
                 continue;
+#if QJS_DRC
+            if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT) {
+                /* No garbage of this collection but of the counting: it is parked like any object that loses its last reference, and what it
+                   takes along is not put down to the collection, whose pace depends on what it found. */
+                js_drc_zero(rt, v);
+                continue;
+            }
+#endif
             js_free_value_rt(rt, v);
         }
     }
@@ -16708,7 +16719,7 @@ static bool gc_young_room(JSObject ***t, size_t *cap, size_t need)
 static void gc_young(JSRuntime *rt)
 {
     struct list_head *el;
-    size_t i, sp = 0, run = 0;
+    size_t i, sp = 0, run = 0, live = 0;
 
     init_list_head(&rt->tmp_obj_list);
     rt->young.n = 0;
@@ -16761,26 +16772,43 @@ static void gc_young(JSRuntime *rt)
     }
     GC_PH(3);
     /* 3: put back the edges of the live members, finding the rest of the live set */
-    while (sp)
+    while (sp) {
+        live++;
         gc_young_edges(rt, rt->young.stk[--sp], 1, &sp);
+    }
     GC_PH(4);
-    /* 4: free the garbage: release what it holds outside S, then the cells. Releasing can free an object outside S that was the only owner of a live member:
-       the live members hold one extra count meanwhile, given back (parking the member if it was the last) after the release. */
-    sp = 0;
-    for (i = 0; i < rt->young.n; i++)
-        if (rt->young.set[i]->gc_live)
-            JS_REF_COUNT(rt->young.set[i])++;
-    rt->gc_phase = JS_GC_PHASE_DECREF;
+    /* 4: the garbage goes on the stack, and the live members leave S with their counts as they were */
+    if (live != rt->young.n) {
+        for (i = 0; i < rt->young.n; i++) {
+            if (i + GC_YOUNG_PF < rt->young.n)
+                __builtin_prefetch(rt->young.set[i + GC_YOUNG_PF], 1, 3);
+            if (!rt->young.set[i]->gc_live)
+                rt->young.stk[sp++] = rt->young.set[i];
+        }
+        for (i = 0; i < sp; i++)
+            gc_young_edges(rt, rt->young.stk[i], 3, NULL);
+    }
     for (i = 0; i < rt->young.n; i++) {
         JSObject *o = rt->young.set[i];
 
         if (i + GC_YOUNG_PF < rt->young.n)
             __builtin_prefetch(rt->young.set[i + GC_YOUNG_PF], 1, 3);
-        if (i + GC_YOUNG_PF / 2 < rt->young.n)
-            __builtin_prefetch(rt->young.set[i + GC_YOUNG_PF / 2]->prop, 0, 3);
-        if (o->gc_live)
-            continue;
-        rt->young.garbage++;
+        if (o->gc_live) {
+            o->gc_young = 0;
+            o->gc_live = 0;
+        }
+    }
+    GC_PH(5);
+    /* release what the garbage holds outside itself, then the cells */
+    rt->young.garbage = sp;
+    rt->gc_phase = JS_GC_PHASE_DECREF;
+    for (i = 0; i < sp; i++) {
+        JSObject *o = rt->young.stk[i];
+
+        if (i + GC_YOUNG_PF < sp)
+            __builtin_prefetch(rt->young.stk[i + GC_YOUNG_PF], 1, 3);
+        if (i + GC_YOUNG_PF / 2 < sp)
+            __builtin_prefetch(rt->young.stk[i + GC_YOUNG_PF / 2]->prop, 0, 3);
         gc_young_edges(rt, o, 2, NULL);
         if (o->prop_inline_cap == 0)
             js_free_rt(rt, o->prop);
@@ -16793,26 +16821,15 @@ static void gc_young(JSRuntime *rt)
             js_free_rt(rt, JS_ARR_VALS(o));
 #endif
     }
-    GC_PH(5);
-    for (i = 0; i < rt->young.n; i++) {
-        JSObject *o = rt->young.set[i];
+    for (i = 0; i < sp; i++) {
+        JSObject *o = rt->young.stk[i];
 
-        if (o->gc_live) {
-            o->gc_young = 0;
-            o->gc_live = 0;
-            rt->young.stk[sp++] = o;
-        } else {
-            remove_gc_object(&o->header);
-            js_free_rt(rt, o);
-        }
+        remove_gc_object(&o->header);
+        js_free_rt(rt, o);
     }
-    /* objects outside S that the release took to zero wait on the zero list */
+    /* objects that the release took to zero wait on the zero list */
     if (!list_empty(&rt->gc_zero_ref_count_list))
         free_zero_refcount(rt);
-    for (i = 0; i < sp; i++) {
-        if (--JS_REF_COUNT(rt->young.stk[i]) <= 0)
-            js_drc_zero(rt, JS_MKPTR(JS_TAG_OBJECT, rt->young.stk[i]));
-    }
 
     GC_PH(6);
     rt->gc_phase = JS_GC_PHASE_NONE;

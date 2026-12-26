@@ -57,6 +57,8 @@
 #define JIT_MAX_INVAL       60      /* times a function's code may be thrown away for its own exits */
 #define JIT_MAX_BREAK       40      /* ... and because something it relied on changed */
 #define JIT_MAX_FAILED      8       /* loops of one function that were not compiled */
+#define JIT_WAIT_FIRST      4       /* polls that have to see the second function of one form before it is compiled, */
+#define JIT_WAIT_MAX        32      /* and at most, after twice as many for each further one */
 #define JIT_JOBS            12      /* compiles waiting or running: with a profile, */
 #define JIT_JOBS_ALONE      3       /* and without one */
 #define JIT_SPEED_TICK      250     /* the distance of polls while functions a profile knows are being compiled, or recorded */
@@ -177,6 +179,7 @@ typedef struct JSJitFn {
     uint32_t nins;
     uint32_t *cnt;                  /* for a file: how often each block ran, by its first instruction; ~0 elsewhere (JJFn.cnt) */
     double weight, inside;          /* of all of them; of those in the copies built into other functions */
+    uint8_t wait;                   /* polls that see it before it is compiled (jit_wait) */
     uint8_t dropped;                /* its code was not used by an earlier run and is left out: 1, 2 for the one with a frame */
     uint8_t *fb, *fb2;              /* the feedback; reasons that led to an exit in code already thrown away */
     JSJitCall *calls;
@@ -189,6 +192,9 @@ typedef struct JSJitFn {
     JSJitCode *gen[16];             /* the code a generator was last resumed in, by its place */
     struct JSJitBase *base;
 } JSJitFn;
+
+/* What a function looks like, and how long the next like it has to wait for code. */
+typedef struct JSJitForm { uint32_t key; uint8_t wait; } JSJitForm;
 
 /* An entry from C into compiled code. */
 typedef struct JSJitAct {
@@ -250,6 +256,7 @@ typedef struct JSJit {
     JSRegRun none;                  /* stands for the caller of a light frame that has no light caller */
     JSStackFrame none_sf;
     uint32_t polls, rnd;
+    JSJitForm forms[1024];          /* of the functions polls saw */
     uint8_t selfs_tried;
     /* the profiler's last conditional branch: which way it goes is seen at the next instruction */
     JSRegRun *br_f;
@@ -2360,6 +2367,29 @@ static int jit_eligible(const JSFunctionBytecode *b)
            b->regvm_len <= JJ_OPT_MAX_LEN && b->arg_count <= JJ_MAX_CALL_ARGS;
 }
 
+/* A program that is loaded again and again brings the same functions each time, as new ones that each live a short while. How often a poll
+   has to see this one before it is compiled: nothing for the first of its form, and more for each that came before it. A wrong match only
+   delays code. */
+static uint8_t jit_wait(JSRuntime *rt, const JSFunctionBytecode *b)
+{
+    uint32_t h = (uint32_t)b->regvm_len * 31 + (uint32_t)b->line_num;
+    JSJitForm *q;
+    uint8_t wait;
+
+    h = h * 31 + (uint32_t)b->col_num;
+    h = h * 31 + b->arg_count;
+    h = h * 31 + b->var_count;
+    h = (h * 31 + (uint32_t)b->cpool_count) * 2654435761u;
+    q = &rt->jit->forms[h >> 22];
+    if (q->key != h) {
+        q->key = h;
+        q->wait = 0;
+    }
+    wait = q->wait;
+    q->wait = wait == 0 ? JIT_WAIT_FIRST : wait < JIT_WAIT_MAX ? wait * 2 : JIT_WAIT_MAX;
+    return wait;
+}
+
 /* The function was seen running: in a loop at `f`, or by a call. */
 #if QJS_JIT_DEBUG
 static void jit_log_name(JSJit *J, FILE *f, const JSFunctionBytecode *b);
@@ -2396,7 +2426,10 @@ static void jit_heat(JSContext *ctx, JSFunctionBytecode *b, JSRegRun *f)
     jf = jit_fn(rt, b);
     if (jf == NULL || jf->state == JIT_REFUSED)
         return;
-    jf->ticks++;
+    if (jf->ticks++ == 0 && rt->jit->record == NULL && rt->jit->speed == NULL)
+        jf->wait = jit_wait(rt, b);
+    if (jf->state == JIT_COLD && jf->ticks <= jf->wait)
+        return;
     jf->in_loop = f != NULL;
     if (jf->state == JIT_COLD) {
         if (!jf->base_tried) {
