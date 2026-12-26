@@ -978,18 +978,25 @@ static int jit_iter_cursor(JSContext *ctx, JSValue v)
            !js_array_iter_return_possible(ctx);
 }
 
-/* Does walking an array run nothing but the engine's own iterator? If so, code may rely on it till a change of the two prototypes is reported. */
+/* Does walking an array, all of it or a part, run nothing but the engine's own iterator? If so, code may rely on it till a change is reported: of
+   the two prototypes, or that an object of the iterator's chain gets a `return`. */
 static int jit_iter_plain(JSContext *ctx)
 {
-    JSObject *ap = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]), *ip = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY_ITERATOR]);
+    JSObject *ap = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]), *ip = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY_ITERATOR]), *q;
 
     if (ctx->iter_same[0] != NULL)
         return 1;
-    if (!js_array_iter_protos_pristine(ctx))
+    if (!js_array_iter_protos_pristine(ctx) || js_array_iter_return_possible(ctx))
         return 0;
-    ap->gv_watched = ip->gv_watched = 1;
+    /* the engine's chain has two objects behind the prototype of the iterators */
+    q = ip->shape->proto;
+    if (q == NULL || q->shape->proto == NULL || q->shape->proto->shape->proto != NULL)
+        return 0;
+    ap->gv_watched = ip->gv_watched = q->gv_watched = q->shape->proto->gv_watched = 1;
     ctx->iter_same[0] = ap;
     ctx->iter_same[1] = ip;
+    ctx->iter_same[2] = q;
+    ctx->iter_same[3] = q->shape->proto;
     return 1;
 }
 

@@ -1807,7 +1807,9 @@ struct JSContext {
     JSShape *object_shape;
     JSShape *closure_shape[8];
 #if QJS_JIT
-    JSObject *iter_same[2];      /* Array.prototype and the prototype of its iterators while both are as the engine made them: code relies on it */
+    /* Array.prototype and the prototype of its iterators while both are as the engine made them, and the two objects behind the latter while no
+       object of that chain has a `return`: code relies on it */
+    JSObject *iter_same[4];
 #endif
 
     JSValue *class_proto;
@@ -23125,8 +23127,8 @@ static void js_aot_fact_break_now(JSAotFacts *F, JSAotFact *g)
 }
 
 #if QJS_JIT
-/* A watched object changes: forget that it is as the engine made it. */
-static inline void js_jit_same_lost(JSRuntime *rt, JSObject *p)
+/* A watched object changes: its property `atom`, or JS_ATOM_NULL for more than that. Forget that it is as the engine made it. */
+static inline void js_jit_same_lost(JSRuntime *rt, JSObject *p, JSAtom atom)
 {
     struct list_head *el;
 
@@ -23135,8 +23137,9 @@ static inline void js_jit_same_lost(JSRuntime *rt, JSObject *p)
     list_for_each(el, &rt->context_list) {
         JSContext *ctx = list_entry(el, JSContext, link);
 
-        if (unlikely(p == ctx->iter_same[0] || p == ctx->iter_same[1]) && p != NULL) {
-            ctx->iter_same[0] = ctx->iter_same[1] = NULL;
+        if (unlikely(p == ctx->iter_same[0] || p == ctx->iter_same[1] ||
+                     ((p == ctx->iter_same[2] || p == ctx->iter_same[3]) && (atom == JS_ATOM_return || atom == JS_ATOM_NULL))) && p != NULL) {
+            memset(ctx->iter_same, 0, sizeof(ctx->iter_same));
             js_jit_invalidate_kind(rt, JIT_USES_ITER);
         }
     }
@@ -23150,7 +23153,7 @@ static void js_aot_obj_event(JSRuntime *rt, JSObject *p, int ev, JSAtom atom, JS
     JSAotFacts *F = rt->aot_facts;
     int i;
 #if QJS_JIT
-    js_jit_same_lost(rt, p);
+    js_jit_same_lost(rt, p, atom);
 #endif
     if (F == NULL || (js_aot_facts_off_mask() & (1u << ev)))
         return;
@@ -23461,7 +23464,7 @@ static inline void js_aot_content_store(JSRuntime *rt, JSObject *p, uint32_t slo
     if (unlikely(p->gv_watched)) {
         js_aot_gwrite_slot(rt, p, slot);
 #if QJS_JIT
-        js_jit_same_lost(rt, p);
+        js_jit_same_lost(rt, p, slot < (uint32_t)p->shape->prop_count ? get_shape_prop(p->shape)[slot].atom : JS_ATOM_NULL);
 #endif
         if (unlikely(rt->aot_facts != NULL) && slot < (uint32_t)p->shape->prop_count)
             js_aot_obj_event(rt, p, JS_AOT_EV_STORE, get_shape_prop(p->shape)[slot].atom, v);
