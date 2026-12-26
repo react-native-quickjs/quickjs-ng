@@ -2674,7 +2674,7 @@ static void write_object_oom(void)
 
 /* The functions of a source that is only compiled wait for their first call. Written while they do, a second time, or after some
    have run, the program loads and runs. */
-static void write_waiting_functions(void)
+static void write_waiting_functions(int mode)
 {
     static const char src[] =
         "var log = []; function tag(s) { return s.raw.length; }"
@@ -2695,7 +2695,7 @@ static void write_waiting_functions(void)
         for (k = 0; k < 3; k++) { /* written at once, after a run, after a run that calls every function */
             JSRuntime *rt = JS_NewRuntime();
             JSContext *ctx = JS_NewContext(rt), *ctx1;
-            JSValue v = JS_Eval(ctx, src, strlen(src), "a", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY), r, global;
+            JSValue v = JS_Eval(ctx, src, strlen(src), "a", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY | mode), r, global;
             const char *str;
 
             assert(!JS_IsException(v));
@@ -3947,7 +3947,8 @@ int main(void)
     new_context_low_memory();
     json_stringify_oom();
     write_object_oom();
-    write_waiting_functions();
+    write_waiting_functions(0);
+    write_waiting_functions(JS_EVAL_FLAG_FOR_WRITE);
     module_from_bytecode();
     lazy_function_bodies();
     owned_source();

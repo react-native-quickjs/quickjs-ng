@@ -98483,9 +98483,8 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fd->is_strict_mode = is_strict_mode;
 #if QJS_REGVM
     fd->regvm_fast = js_compile_fast(ctx->rt, flags);
-    /* The optimized program of a file is made at once. With the fast mode it is the same whenever it is made: JS_WriteObject or the first
-       call does. */
-    fd->lower_late = !(flags & JS_EVAL_FLAG_COMPILE_ONLY) || fd->regvm_fast;
+    /* The optimized program of a file is made at once. In the fast mode JS_WriteObject or the first call can make it. */
+    fd->lower_late = !(flags & JS_EVAL_FLAG_COMPILE_ONLY) || (fd->regvm_fast && !(flags & JS_EVAL_FLAG_FOR_WRITE));
     s->compile_only = (flags & JS_EVAL_FLAG_COMPILE_ONLY) != 0;
 #endif
     fd->func_name = JS_DupAtom(ctx, JS_ATOM__eval_);

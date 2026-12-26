@@ -682,6 +682,10 @@ static inline bool JS_VALUE_IS_NAN(JSValue v)
    format. The stack VM ignores both. */
 #define JS_EVAL_FLAG_OPTIMIZE (1 << 8)
 #define JS_EVAL_FLAG_FAST_COMPILE (1 << 9)
+/* With JS_EVAL_FLAG_COMPILE_ONLY: the result is going to be written with JS_WriteObject. Every function is compiled at once, which takes less
+   time than to compile the source now and what waited of it at the write. Without it the functions wait for their first call or for the
+   write, for a result that is run in this process. */
+#define JS_EVAL_FLAG_FOR_WRITE (1 << 10)
 
 typedef JSValue JSCFunction(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 typedef JSValue JSCFunctionMagic(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
