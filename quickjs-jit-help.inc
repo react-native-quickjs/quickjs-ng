@@ -3802,6 +3802,26 @@ static void jh_set_var(JSContext *ctx, JSValue *var_buf, JSValue v, uint64_t off
     set_value(ctx, (JSValue *)((uint8_t *)var_buf + off), js_dup(v));
 }
 
+/* `v += b`, where `a` is what the variable at `slot` held when it was read. */
+static JSValue jh_add_var(JSContext *ctx, JSValue a, JSValue b, JSValue *slot)
+{
+    JSValue r;
+
+    if (likely(JS_VALUE_GET_TAG(a) == JS_TAG_STRING && JS_VALUE_GET_STRING(a)->len >= JIT_GROW_MIN)) {
+        r = jit_str_append(ctx, JS_VALUE_GET_STRING(a), b);
+        if (likely(!JS_IsUninitialized(r))) {
+            if (likely(!JS_IsException(r)))
+                set_value(ctx, slot, r);
+            return r;
+        }
+    }
+    r = jh_binary(ctx, a, b, REG_BIN_ADD);
+    if (likely(!JS_IsException(r)))
+        jh_set_var(ctx, slot, r, 0);
+    return r;
+}
+static JSValue jh_add_cell(JSContext *ctx, JSValue a, JSValue b, JSVarRef *cell) { return jh_add_var(ctx, a, b, &cell->value); }
+
 static JSValue jh_box_f64(double d) { return js_number(d); }
 static double jh_unbox_f64(JSValue v) { return JS_VALUE_GET_TAG(v) == JS_TAG_INT ? JS_VALUE_GET_INT(v) : JS_VALUE_GET_FLOAT64(v); }
 
@@ -4117,7 +4137,7 @@ static __attribute__((naked, noinline)) void jit_k_wide(void)
 static void js_jit_fill_helpers(JSJitHelper *h)
 {
 #define H(n, f) h[JH_##n] = (const void *)(f)
-    H(JOIN3, jh_join3); H(JOIN4, jh_join4); H(JOIN5, jh_join5); H(JOINN, jh_joinn); H(BINARY, jh_binary); H(STR_ADD, jh_str_add); H(STR_KEEP, jh_str_keep); H(UNARY, jh_unary); H(COMPARE, jh_compare); H(TRUTHY, jh_truthy);
+    H(JOIN3, jh_join3); H(JOIN4, jh_join4); H(JOIN5, jh_join5); H(JOINN, jh_joinn); H(BINARY, jh_binary); H(STR_ADD, jh_str_add); H(STR_KEEP, jh_str_keep); H(ADD_VAR, jh_add_var); H(ADD_CELL, jh_add_cell); H(UNARY, jh_unary); H(COMPARE, jh_compare); H(TRUTHY, jh_truthy);
     H(GET_FIELD, jh_get_field); H(PUT_FIELD, jh_put_field); H(GET_ELEM, jh_get_elem); H(PUT_ELEM, jh_put_elem); H(GET_NAMED, jh_get_named); H(PUT_NAMED, jh_put_named);
     H(GET_GLOBAL, jh_get_global); H(PUT_GLOBAL, jh_put_global); H(GET_LENGTH, jh_get_length);
     H(CALL, jh_call); H(CALL_NATIVE, jh_call_native); H(ADOPT, jh_adopt); H(SAME_VALUE, jh_same_value); H(SUPER_GET, jh_super_get); H(GET_SUPER, jh_get_super); H(FOR_IN_NEXT, jh_for_in_next); H(FOR_IN_START, jh_for_in_start); H(CONSTRUCT, jh_construct); H(CALL_STUB, jh_call_stub); H(CTOR_STUB, jh_ctor_stub);

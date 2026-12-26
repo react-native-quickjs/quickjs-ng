@@ -1311,6 +1311,52 @@ static int joined(JGraph *g, uint32_t n)
     return 2;
 }
 
+/* The value it was given, looked at. */
+static int is_same(const JNode *x) { return x->op == J_CHECK_PRIM || x->op == J_CHECK_TEXT; }
+
+/*
+ * `v += x` where `v` is a variable of an outer function and a string: one helper makes the string and stores it. The variable takes the only
+ * count of the new string, so that it is not parked in between, and the old one is let go without a call of its own.
+ */
+static void add_to_vars(JGraph *g)
+{
+    uint32_t i, c, s, a, at, *in;
+    int k;
+
+    for (i = 0; i < g->order.n; i++)
+        for (c = g->b.v[g->order.v[i]].first; c != JN_NONE; c = jj_at(g, c)->next) {
+            const JNode *st, *ld;
+
+            if (joined(g, c) != 2)
+                continue;
+            for (s = jj_at(g, c)->next, k = 0; s != JN_NONE && k < 8; s = jj_at(g, s)->next, k++)
+                if (jj_ops[jj_at(g, s)->op].rd != 0 || jj_ops[jj_at(g, s)->op].wr != 0 || !(jj_ops[jj_at(g, s)->op].flags & OF_PURE) || jj_at(g, s)->snap != JN_NONE)
+                    break;
+            if (s == JN_NONE || jj_at(g, s)->op != J_STORE_VAR || jj_at(g, s)->in[1] != c)
+                continue;
+            st = jj_at(g, s);
+            for (a = jj_inputs(g, jj_at(g, c))[0]; is_same(jj_at(g, a)); a = jj_inputs(g, jj_at(g, a))[0])
+                ;
+            ld = jj_at(g, a);
+            if (ld->op != J_LOAD_VAR || ld->in[0] != st->in[0] || ld->aux != st->aux || jj_at(g, st->in[0])->rep != R_PTR ||
+                (st->aux != 0 && st->aux != (uint32_t)g->lay->off_varref_value))
+                continue;
+            at = g->pool.n;
+            for (k = 0; k < 2; k++) {
+                in = jj_inputs(g, jj_at(g, c));
+                if (!jj_push(g->a, &g->pool, in[k]))
+                    return;
+            }
+            if (!jj_push(g->a, &g->pool, jj_at(g, s)->in[0]))
+                return;
+            jj_at(g, c)->op = J_CALL_V;
+            jj_at(g, c)->in[0] = at;
+            jj_at(g, c)->in[1] = 3;
+            jj_at(g, c)->aux = jj_at(g, s)->aux == 0 ? JH_ADD_VAR : JH_ADD_CELL;
+            jj_at(g, s)->op = J_NOP;
+        }
+}
+
 /* a + b + c with strings: the string in the middle is not made when nothing else needs it. */
 static void join_strings(JGraph *g)
 {
@@ -1392,8 +1438,6 @@ static int grow_at(const Grow *w, uint32_t n)
 }
 
 static int is_append(JGraph *g, uint32_t n) { return joined(g, n) == 2 && jj_at(g, n)->aux == JH_BINARY; }
-/* The value it was given, looked at. */
-static int is_same(const JNode *x) { return x->op == J_CHECK_PRIM || x->op == J_CHECK_TEXT; }
 
 /* Whether value `k` is still what it was at a place: `at` in block `b` (the end of the block: JN_NONE). */
 static int grow_holds(const Grow *w, uint32_t k, uint32_t b, uint32_t at)
@@ -3263,6 +3307,7 @@ void jj_passes(JGraph *g)
     if (g->feats & GF_JOIN) {
         if (g->loops.n != 0 && !g->cabi)
             grow_strings(g);
+        add_to_vars(g);
         join_strings(g);
         mark_all(g);
         if (g->a->oom)
