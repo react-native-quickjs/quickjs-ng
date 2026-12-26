@@ -3559,6 +3559,10 @@ static uint32_t arith(JB *jb, int sub, uint32_t a, uint32_t b)
             return helper_binary(jb, sub, a, b);
     }
     ints = ra != R_F64 && rb != R_F64 && !(fb & JF_OVERFLOW) && (!(fb & JF_FLOAT) || (ra != R_TAG && rb != R_TAG));
+    if (!ints && !(fb & (JF_OVERFLOW | JF_FLOAT | JF_NONNUM | JF_TYPE)) && (sub == REG_BIN_ADD || sub == REG_BIN_SUB || sub == REG_BIN_MUL))
+        /* Only ints were seen here, and what is a raw double in this code (Math.floor's result, say) may be a whole
+           number: the interpreter has it as an int. A sum kept as a double would teach that to all who read it. */
+        ints = (ra != R_F64 || (jj_at(jb->g, a)->type & JT_INT)) && (rb != R_F64 || (jj_at(jb->g, b)->type & JT_INT));
     if (jb->effect) {
         /* no check may follow: as doubles these need none */
         ints = 0;
