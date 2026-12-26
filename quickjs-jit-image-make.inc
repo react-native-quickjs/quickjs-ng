@@ -33,6 +33,7 @@ typedef struct JSImShared {
 
 /* The part of all instructions that ran which a call has to be to be worth inlining, for each byte of the function's bytecode. */
 #define IM_HOT 4e-8
+#define IM_COPIES 10
 #define IM_OPEN_SHAPES 4
 #define IM_SMALL 0.001      /* the instructions that together are this part of all that ran are made small, not fast */
 #define IM_FEW 0.02         /* and in this part long sequences are calls of routines the whole file shares */
@@ -1652,6 +1653,7 @@ static void im_counts(JSImSave *K)
     K->all = all;
     K->J->count = 2;
     K->J->hot = all * (s != NULL ? atof(s) : IM_HOT);
+    K->J->copies = (s = getenv("QJS_JIT_COPIES")) != NULL ? atof(s) : IM_COPIES;
     K->J->small = im_below(few, all * (s1 != NULL ? atof(s1) : IM_SMALL));
     K->J->few = im_below(few, all * (s2 != NULL ? atof(s2) : IM_FEW));
     K->J->some = im_below(few, all * (s3 != NULL ? atof(s3) : IM_SOME));

@@ -1937,6 +1937,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     in->inline_floor = -in->inline_total;
     in->count = J->count;
     in->hot = J->hot;
+    in->copies = J->copies;
     in->small = J->small;
     in->few = J->few;
     in->some = J->some;

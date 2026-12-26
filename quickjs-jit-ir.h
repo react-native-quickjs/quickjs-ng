@@ -422,6 +422,7 @@ typedef struct JJInput {
     int inline_total;               /* budget; cut when a first compile was too large */
     uint8_t count;                  /* 1: the code counts how often its blocks run; 2: that is known */
     double hot;                     /* with 2: how often a call has to run, for each byte of the function, to be worth its code */
+    double copies;                  /* and at most so many times as often when the function runs from other places, too */
     double some;                    /* what runs less often calls routines where the instructions for it are many and the call is no great part of its cost */
     double small;                   /* with 2: what runs less often is made small */
     double few;                     /* and in what runs less often than this, long sequences are calls of routines that all code of the file shares */
