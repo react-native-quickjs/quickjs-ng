@@ -107413,6 +107413,23 @@ static JSValue js_aggregate_error_constructor(JSContext *ctx,
 
 /* Array */
 
+/* Move n values within an array when none of those copied or overwritten has a count. */
+static bool js_copy_plain(JSValue *to, const JSValue *from, int64_t n)
+{
+    int64_t i, k;
+
+    for (i = 0; i < n; i = k) {
+        unsigned counted = 0;
+
+        for (k = i; k < min_int64(i + 64, n); k++)
+            counted |= JS_VALUE_HAS_REF_COUNT(to[k]) | JS_VALUE_HAS_REF_COUNT(from[k]);
+        if (counted)
+            return false;
+    }
+    memmove(to, from, n * sizeof(*to));
+    return true;
+}
+
 static int JS_CopySubArray(JSContext *ctx,
                            JSValue obj, int64_t to_pos,
                            int64_t from_pos, int64_t count, int dir)
@@ -107449,6 +107466,10 @@ static int JS_CopySubArray(JSContext *ctx,
             if (dir < 0) {
                 l = min_int64(l, from + 1);
                 l = min_int64(l, to + 1);
+                if (js_copy_plain(&JS_ARR_VALS(p)[to - l + 1], &JS_ARR_VALS(p)[from - l + 1], l)) {
+                    i += l;
+                    continue;
+                }
                 for(j = 0; j < l; j++) {
                     set_value(ctx, &JS_ARR_VALS(p)[to - j],
                               js_dup(JS_ARR_VALS(p)[from - j]));
@@ -107456,6 +107477,10 @@ static int JS_CopySubArray(JSContext *ctx,
             } else {
                 l = min_int64(l, len - from);
                 l = min_int64(l, len - to);
+                if (js_copy_plain(&JS_ARR_VALS(p)[to], &JS_ARR_VALS(p)[from], l)) {
+                    i += l;
+                    continue;
+                }
                 for(j = 0; j < l; j++) {
                     set_value(ctx, &JS_ARR_VALS(p)[to + j],
                               js_dup(JS_ARR_VALS(p)[from + j]));
