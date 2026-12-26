@@ -1883,21 +1883,16 @@ static int jit_has_name(JSContext *ctx, JSValue k, JSValue o)
     JSProperty *pr;
     JSAtom atom;
 
-    if (JS_VALUE_GET_TAG(k) == JS_TAG_INT && JS_VALUE_GET_INT(k) >= 0 && JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT)
-        return js_index_present(ctx, JS_VALUE_GET_OBJ(o), (uint32_t)JS_VALUE_GET_INT(k));
-    if (JS_VALUE_GET_TAG(k) != JS_TAG_STRING || JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT)
+    if (JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT || !js_key_atom_known(ctx->rt, k, &atom))
         return -1;
-    s = JS_VALUE_GET_STRING(k);
-    if (s->atom_type != JS_ATOM_TYPE_STRING)
-        return -1;
-    atom = js_get_atom_index(ctx->rt, s);
-    for (p = JS_VALUE_GET_OBJ(o); p != NULL; p = p->shape->proto) {
+    p = JS_VALUE_GET_OBJ(o);
+    if (__JS_AtomIsTaggedInt(atom))
+        return js_index_present(ctx, p, __JS_AtomToUInt32(atom));
+    for (; p != NULL; p = p->shape->proto) {
         if (p->is_exotic && !(p->class_id == JS_CLASS_ARRAY && p->fast_array))
             return -1;
-        if (find_own_property(&pr, p, atom) != NULL)
+        if (atom != JS_ATOM_NULL && find_own_property(&pr, p, atom) != NULL)
             return 1;
-        if (p->class_id == JS_CLASS_ARRAY || p->class_id == JS_CLASS_PROXY)
-            return -1;                      /* the name may be an index */
     }
     return 0;
 }
