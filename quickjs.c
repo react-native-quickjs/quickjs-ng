@@ -37780,6 +37780,7 @@ static uint8_t *REGVM_CC regvm_t_call_first(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_tail_call_light(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_tick(REGVM_ARGS);
 static bool js_jit_room(JSRuntime *rt);
+static JSValue js_jit_construct_derived(JSContext *ctx, JSObject *co, JSValue nt, JSValue *argv, int argc);
 static int js_jit_gen_ready(JSContext *ctx, JSFunctionBytecode *b);
 static JSValue js_jit_call(JSContext *ctx, JSObject *fn, JSValue this_obj, JSValue *argv, int argc, int js);
 static JSValue js_jit_reflect_construct(JSContext *ctx, JSValueConst func, JSValueConst new_target, JSValueConst args);
@@ -39358,12 +39359,12 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_return_nested(REGVM_A
         JSFunctionBytecode *nb = js_new_target_bytecode(f->new_target);
 
         if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT) {
-            if (nb)
+            if (nb == f->b)
                 js_learn_instance_cap(nb, v);
         } else {
             JSValue obj = js_dup(f->this_obj);
 
-            if (nb)
+            if (nb == f->b)
                 js_learn_instance_cap(nb, obj);
             JS_FreeValueRT(ctx->rt, v);
             v = obj;
@@ -57007,7 +57008,16 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
 
     b = p->u.func.function_bytecode;
     if (b->is_derived_class_constructor) {
-        return JS_CallInternal(ctx, func_obj, JS_UNDEFINED, new_target, argc, argv, flags);
+#if QJS_JIT
+        if (b->jit_opt != NULL && !b->jit_first && b->realm == ctx && (flags & ~(JS_CALL_FLAG_COPY_ARGV | JS_CALL_FLAG_CONSTRUCTOR)) == 0 &&
+            js_new_target_bytecode(new_target) != NULL && js_jit_room(ctx->rt))
+            return js_dup(js_jit_construct_derived(ctx, p, (JSValue)new_target, (JSValue *)argv, argc));
+#endif
+        JSValue ret = JS_CallInternal(ctx, func_obj, JS_UNDEFINED, new_target, argc, argv, flags);
+
+        if (js_new_target_bytecode(new_target) == b)
+            js_learn_instance_cap(b, ret);      /* its own fields came after those super() saw */
+        return ret;
     } else {
         JSValue obj, ret;
         JSFunctionBytecode *nb = js_new_target_bytecode(new_target);
@@ -57019,12 +57029,12 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
         ret = JS_CallInternal(ctx, func_obj, obj, new_target, argc, argv, flags);
         if (JS_VALUE_GET_TAG(ret) == JS_TAG_OBJECT ||
             JS_IsException(ret)) {
-            if (nb)
+            if (nb == b)
                 js_learn_instance_cap(nb, ret);
             JS_FreeValue(ctx, obj);
             return ret;
         } else {
-            if (nb)
+            if (nb == b)
                 js_learn_instance_cap(nb, obj);
             JS_FreeValue(ctx, ret);
             return obj;

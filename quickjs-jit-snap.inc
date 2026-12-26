@@ -514,7 +514,7 @@ static int jit_reads_args(const JSFunctionBytecode *b)
     const uint8_t *p = b->regvm_code, *end = p + b->regvm_len;
 
     for (; p < end; p += 1 + regvm_rop_wsize(info, *p))
-        if (*p == ROP_rest || *p == ROP_get_arg_el || *p == ROP_apply_arguments ||
+        if (*p == ROP_rest || *p == ROP_get_arg_el || *p == ROP_apply_arguments || *p == ROP_init_ctor ||
             (*p == ROP_special_object && (p[3] == JJ_ARGUMENTS || p[3] == JJ_MAPPED_ARGUMENTS || p[3] == JJ_ARG_COUNT)))
             return 1;
     return 0;
@@ -527,7 +527,8 @@ static int jit_counts_args(const JSFunctionBytecode *b)
 
     return regvm_code_has_op(info, b->regvm_code, b->regvm_len, ROP_special_object) || regvm_code_has_op(info, b->regvm_code, b->regvm_len, ROP_rest) ||
            regvm_code_has_op(info, b->regvm_code, b->regvm_len, ROP_get_arg_el) ||
-           regvm_code_has_op(info, b->regvm_code, b->regvm_len, ROP_apply_arguments);
+           regvm_code_has_op(info, b->regvm_code, b->regvm_len, ROP_apply_arguments) ||
+           regvm_code_has_op(info, b->regvm_code, b->regvm_len, ROP_init_ctor);
 }
 
 /* `match` and `replace` with /g start at 0 and leave 0. */
@@ -1966,6 +1967,15 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     take_trans(ctx, job);
     if (b->jit_self != NULL && jit_ref(rt, &co->refs, JIT_OBJVAL(b->jit_self)))
         in->self_obj = b->jit_self;
+    memset(&in->self_new, 0, sizeof(in->self_new));
+    in->self_new.fn = in->self_new.selffn = in->self_new.ishape = -1;
+    if (in->self_obj != NULL && b->is_derived_class_constructor && !framed) {
+        in->self_new.kind = JC_JS;
+        in->self_new.obj = b;
+        in->self_new.fobj = in->self_obj;
+        in->self_new.ishape = take_instance(ctx, job, b->jit_self);
+        in->self_new.icap = b->inst_inline_cap;
+    }
     take_fobjs(ctx, job);
     if (f != NULL && framed) {
         uint32_t nr = in->fns[0].nregs, nv = in->fns[0].nvars, have = f->sf != NULL ? nv : jit_frame_vars(b);

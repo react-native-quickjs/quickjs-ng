@@ -792,6 +792,10 @@ static int im_prune(JSImSave *K)
         in->this_shape = -1;
     if (in->self_obj != NULL && im_ent(K, in->self_obj) == 0)
         in->self_obj = NULL;
+    if (in->self_new.ishape >= 0 && (in->self_obj == NULL || !(in->self_new.used & JU_ISHAPE) || im_shape_no(K, in->self_new.ishape) == 0 ||
+        !im_fact_bc(K, JIT_OBJVAL(in->self_obj), in->self_new.obj) ||
+        !im_fact(K, IF_INST, im_ent(K, in->self_obj), im_shape_no(K, in->self_new.ishape), in->self_new.icap)))
+        in->self_new.ishape = -1;
     for (i = 0; i < in->nfns; i++) {
         JJFn *f = &in->fns[i];
         const JSFunctionBytecode *b = f->b;

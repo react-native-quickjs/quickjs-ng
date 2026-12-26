@@ -1008,6 +1008,14 @@ void jf_translate(JB *jb, Inst *in, const JIns *s)
         jf_store_reg(jb, in, (uint32_t)v[0] + 2, (uint32_t)k);
         return;
     case ROP_init_ctor:
+        if (from_entry(in) && (in->fn->flags & JFN_DERIVED)) {
+            a[0] = jb_tag(jb, jb_check(jb, J_PROTO, R_OBJ, JT_OBJ, jb_obj(jb, in->callee), JN_NONE, 0, JX_SHAPE));
+            a[1] = jb_tag(jb, in->newt);
+            r = jb_call(jb, J_CALL_H, JH_CONSTRUCT_PASSED, R_TAG, JT_OBJ, 2, a);
+            if (!jb->g->failed)
+                jf_store_reg(jb, in, (uint32_t)v[0], r);
+            return;
+        }
         if (in->xargs == NULL)
             break;
         r = jb_check(jb, J_PROTO, R_OBJ, JT_OBJ, jb_obj(jb, in->callee), JN_NONE, 0, JX_SHAPE);

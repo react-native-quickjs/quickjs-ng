@@ -1826,7 +1826,7 @@ static uint32_t snap_level(JB *jb, Inst *in, uint32_t pc, uint32_t cur_pc, int s
             if (!env_is_undef(jb, e.node) && !jj_push(g->a, &g->ents, e))
                 return JN_NONE;
         }
-    if (in->ctor && in->parent != NULL && in->newt != in->callee && !(in->fn->flags & JFN_LIGHT)) {
+    if (in->ctor && (in->parent != NULL || in->bare) && in->newt != in->callee && !(in->fn->flags & JFN_LIGHT)) {
         JSnapEnt e = { JD_NT, jb_res(jb, in->newt) };
 
         if (!jj_push(g->a, &g->ents, e))
@@ -6343,7 +6343,13 @@ int jj_build(JGraph *g, JJInput *in)
     }
     root.callee = jb_node(jb, J_CALLEE, R_OBJ, JT_OBJ, JN_NONE, JN_NONE, JN_NONE, 0);
     root.newt = root.callee;
-    root.thisv = jb_node(jb, J_THIS, R_TAG, JT_ANY, JN_NONE, JN_NONE, JN_NONE, 0);
+    if (root.bare && (root.fn->flags & JFN_DERIVED)) {
+        /* it has no `this` until super() returns: what is passed in its place is new.target */
+        root.newt = jb_node(jb, J_THIS, R_TAG, JT_OBJ, JN_NONE, JN_NONE, JN_NONE, 0);
+        root.thisv = jb_undef(jb);
+    } else {
+        root.thisv = jb_node(jb, J_THIS, R_TAG, JT_ANY, JN_NONE, JN_NONE, JN_NONE, 0);
+    }
     for (i = 0; i < total; i++) {
         uint32_t a = i - (root.fn->nregs + root.fn->nvars);
 
@@ -6362,7 +6368,7 @@ int jj_build(JGraph *g, JJInput *in)
         i = jb_raw(jb, J_POLL, R_NONE, 0, JN_NONE, JN_NONE, JN_NONE, 1);
         jj_at(g, i)->snap = jb_snap_at(jb, 0);
         g->reason[i] = JX_POLL;
-        if (in->ntrans != 0 && in->this_shape >= 0 && layout_free(jb, in->this_shape) && !(root.fn->fb[0] & (JF_SHAPE | JF_TYPE))) {
+        if (in->ntrans != 0 && in->this_shape >= 0 && !(root.fn->flags & JFN_DERIVED) && layout_free(jb, in->this_shape) && !(root.fn->fb[0] & (JF_SHAPE | JF_TYPE))) {
             /* a constructor: with the shape of the new object known, so is what each of its stores makes of it */
             uint32_t o;
 
@@ -6376,6 +6382,12 @@ int jj_build(JGraph *g, JJInput *in)
             jb->inst = &root;
             jb->pc = 0;
             jb_self_check(jb, &root);
+        }
+        if (in->self_new.ishape >= 0 && !jb->dead && !(root.fn->fb[0] & (JF_SHAPE | JF_TYPE))) {
+            /* `new` of this class itself, not of one derived from it: super() makes an object of which all is known */
+            jb_check(jb, J_CHECK_IS, R_NONE, 0, jb_obj(jb, root.newt), JN_NONE, jb_const_index(jb, (uint64_t)(uintptr_t)in->self_obj), JX_SHAPE);
+            JJ_USE(&in->self_new, JU_ISHAPE);
+            root.ntc = &in->self_new;
         }
         jb_body(jb, &root, 0);
         if (jb->ncalls == 0 && !g->failed) {

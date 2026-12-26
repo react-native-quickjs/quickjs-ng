@@ -1460,6 +1460,16 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_method_jit(REGVM
 }
 
 /* `new` of a function with code, or super() to one; nt: new.target, a function with bytecode. The object, the call, and `this` unless the body returned an object. Owned, or an exception. */
+/* The constructor of a derived class makes no object, super() does: its code gets new.target in the place of `this`. The result is not owned. */
+static JSValue js_jit_construct_derived(JSContext *ctx, JSObject *co, JSValue nt, JSValue *argv, int argc)
+{
+    JSValue r = js_jit_call(ctx, co, nt, argv, argc, 1);
+
+    if (nt == JIT_OBJVAL(co))
+        js_learn_instance_cap(co->u.func.function_bytecode, r);     /* its own fields came after those super() saw */
+    return r;
+}
+
 static JSValue js_jit_construct(JSContext *ctx, JSObject *co, JSValue nt, JSValue *argv, int argc)
 {
     JSFunctionBytecode *b = JS_VALUE_GET_OBJ(nt)->u.func.function_bytecode;
@@ -1477,7 +1487,8 @@ static JSValue js_jit_construct(JSContext *ctx, JSObject *co, JSValue nt, JSValu
         REG_ADOPT(ctx->rt, obj);
         obj = rv;
     }
-    js_learn_instance_cap(b, obj);
+    if (nt == JIT_OBJVAL(co))
+        js_learn_instance_cap(b, obj);
     return obj;
 }
 
@@ -2318,7 +2329,7 @@ static void jit_ask(JSRuntime *rt, JSJitFn *jf)
     const JSFunctionBytecode *b = jf->b;
 
     jf->sup = (uint8_t)jj_supported(&rt->jit->lay, b->regvm_code, (uint32_t)b->regvm_len);
-    jf->bare = jf->sup == 2 && !b->is_derived_class_constructor && jit_framable(b) && jj_bare(&rt->jit->lay, b->regvm_code, (uint32_t)b->regvm_len, b->arg_count);
+    jf->bare = jf->sup == 2 && jit_framable(b) && jj_bare(&rt->jit->lay, b->regvm_code, (uint32_t)b->regvm_len, b->arg_count);
 }
 
 /* Only `new` may enter a class constructor. The check for that comes behind the loads of the arguments and of `this`. */
@@ -2473,7 +2484,7 @@ static int jit_unframed(const JSFunctionBytecode *b)
 {
     if (b->func_kind != JS_FUNC_NORMAL)
         return b->jit->bare && jit_gen_plain(b);
-    return (b->jit->sup == 1 || b->jit->bare) && !b->is_derived_class_constructor && (b->regvm_light || b->regvm_all_threaded);
+    return (b->jit->sup == 1 || b->jit->bare) && (b->regvm_light || b->regvm_all_threaded);
 }
 
 static void js_jit_credit(JSContext *ctx, JSFunctionBytecode *b)

@@ -289,10 +289,10 @@ int jj_bare(const JJLayout *lay, const uint8_t *code, uint32_t len, uint32_t nar
         if (jj_decode(lay, code, len, pc, &s) < 0)
             return 0;
         jj_args_kind(&s, nargs);
-        if (!jj_rw(&s, &q) || (q.step == 1 && !jf_bare(s.op)) || s.op == ROP_init_ctor)
+        if (!jj_rw(&s, &q) || (q.step == 1 && !jf_bare(s.op)))
             return 0;
         set |= s.op == ROP_put_arg || s.op == ROP_put_arg_xfer;
-        el |= s.op == ROP_get_arg_el || s.op == ROP_apply_arguments;
+        el |= s.op == ROP_get_arg_el || s.op == ROP_apply_arguments || s.op == ROP_init_ctor;
     }
     return !(set && el);
 }
