@@ -442,6 +442,20 @@ static uint32_t encode_snap(L *l, uint32_t s, int mode)
                 lfail(l);
         }
     }
+#if QJS_EMBED
+    if (mode == SNAP_BT && JLOC_KIND(o.thisv) == JL_VOBJ) {     /* its shape tells a backtrace the receiver's class */
+        for (i = 0; i < q->nv && l->g->vsnaps.v[q->vfirst + i].node != q->thisv; i++)
+            ;
+        if (i < q->nv) {
+            JSJitVObj vo = { .shape = l->g->vsnaps.v[q->vfirst + i].shape, .id = q->thisv, .n = 0, .first = l->words.n };
+
+            o.vfirst = l->vobjs.n;
+            o.nv = 1;
+            if (!jj_push(l->g->a, &l->vobjs, vo))
+                lfail(l);
+        }
+    }
+#endif
     if (!jj_push(l->g->a, &l->snaps, o))
         lfail(l);
     l->memo[mode][s] = l->snaps.n;

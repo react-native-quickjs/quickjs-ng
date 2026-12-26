@@ -222,6 +222,15 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
         count++;
         s->func = js_dup(bt[i].func);
         s->receiver = js_dup(bt[i].receiver);
+        if (bt[i].receiver_shape) {
+            JSObject *proto = bt[i].receiver_shape->proto;
+
+            s->receiver = JS_NewObjectProto(ctx, proto ? JS_MKPTR(JS_TAG_OBJECT, proto) : JS_NULL);
+            if (JS_IsException(s->receiver)) {
+                js_drop_exception(ctx);
+                s->receiver = JS_UNINITIALIZED;
+            }
+        }
         s->constructor = bt[i].is_constructor;
         s->promise_index = -1;
         b = js_frame_code(&bt[i], &pc);

@@ -19118,6 +19118,7 @@ typedef struct JSRegBtFrame {
     bool is_constructor; /* the frame was made by `new` */
 #if QJS_EMBED
     JSValueConst receiver; /* `this`, or uninitialized when it is not known */
+    JSShape *receiver_shape; /* not NULL: `this` is an object with this shape that compiled code has not made; `receiver` is uninitialized */
 #endif
 } JSRegBtFrame;
 
@@ -38714,6 +38715,7 @@ static int regvm_merge_rat_frames(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *an
             tmp[n].sf = NULL;
 #if QJS_EMBED
             tmp[n].receiver = JS_UNINITIALIZED;
+            tmp[n].receiver_shape = NULL;
 #endif
             n++; ri++;
         } else if (i < nb) {
@@ -38770,6 +38772,7 @@ static int regvm_merge_fl_records(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *an
                 tmp[n].sf = NULL;
 #if QJS_EMBED
                 tmp[n].receiver = JS_UNINITIALIZED;
+                tmp[n].receiver_shape = NULL;
 #endif
                 n++;
                 if (n >= max || n >= 128)
@@ -38784,6 +38787,7 @@ static int regvm_merge_fl_records(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *an
             tmp[n].sf = NULL;
 #if QJS_EMBED
             tmp[n].receiver = JS_UNINITIALIZED;
+            tmp[n].receiver_shape = NULL;
 #endif
             n++;
             assert(regvm_on_c_stack(rt, (uintptr_t)r));
@@ -38852,6 +38856,7 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
             bt[nb].is_constructor = regvm_light_is_construct(lf);
 #if QJS_EMBED
             bt[nb].receiver = lf->this_obj;
+            bt[nb].receiver_shape = NULL;
 #endif
 #if QJS_JIT
             /* a frame in the arena has no place on the C stack, but the call from C that made it does */
@@ -38887,6 +38892,7 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
                 run[nb] = rec ? rec : sf->rv_rec;
 #if QJS_EMBED
                 bt[nb].receiver = fb && run[nb] ? run[nb]->this_obj : JS_UNINITIALIZED;
+                bt[nb].receiver_shape = NULL;
 #endif
             }
             anc[nb] = regvm_on_c_stack(rt, (uintptr_t)sf) ? (uintptr_t)sf : 0;

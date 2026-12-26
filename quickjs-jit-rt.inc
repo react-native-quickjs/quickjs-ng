@@ -1119,7 +1119,9 @@ static int js_jit_bt_frames(JSRuntime *rt, JSJitAct *act, JSRegBtFrame *bt, uint
                 bt[nb].bc = b;              /* a closure that is not in memory has no value here */
             bt[nb].is_constructor = (s->flags & JSF_CTOR) != 0;
 #if QJS_EMBED
-            /* an object that has not been made is not known */
+            /* an object that has not been made: one of the same class stands for it */
+            if (JLOC_KIND(s->thisv) == JL_VOBJ && s->nv != 0 && JV_PLAIN(co->vobjs[s->vfirst].shape))
+                bt[nb].receiver_shape = co->refs.sh[co->vobjs[s->vfirst].shape];
             bt[nb].receiver = JLOC_KIND(s->thisv) == JL_VOBJ ? JS_UNINITIALIZED : jit_loc(co, s->thisv, fp, NULL, NULL, NULL, 0);
 #endif
             bt[nb].rpc = b->jit != NULL && b->jit->state == JIT_REFUSED && b->jit->sup == 4 ? -1 : (int)s->cur_pc;
