@@ -698,11 +698,19 @@ JJScan *jb_scan(JGraph *g, JJFn *fn)
         return NULL;
     sc->idx = jj_alloc(a, (fn->len + 1) * sizeof(uint16_t));
     sc->mark = jj_alloc(a, fn->len + 1);
-    for (pc = 0; pc < fn->len; pc = s.next, n++) {
-        if (jj_decode(g->lay, fn->code, fn->len, pc, &s) < 0)
-            return NULL;
-        jj_args_kind(&s, fn->nargs);
-        switch (s.op) {
+    for (pc = 0; pc < fn->len; pc += g->lay->opsize[fn->code[pc]], n++) {
+        switch (fn->code[pc]) {
+        case ROP_special_object: case ROP_get_arg_el: case ROP_put_var_ref: case ROP_put_var_ref_check: case ROP_make_closure: case ROP_iter_start:
+            if (jj_decode(g->lay, fn->code, fn->len, pc, &s) < 0)
+                return NULL;
+            jj_args_kind(&s, fn->nargs);
+            break;
+        default:
+            if (g->lay->opsize[fn->code[pc]] == 0 || pc + g->lay->opsize[fn->code[pc]] > fn->len)
+                return NULL;
+            break;
+        }
+        switch (fn->code[pc]) {
         case ROP_put_arg: case ROP_put_arg_xfer: fn->argset = 1; break;
         case ROP_special_object:
             if (s.v[1] == JJ_MAPPED_ARGUMENTS) {

@@ -151,7 +151,7 @@ static void js_jit_new(JSRuntime *rt)
     js_jit_fill_helpers(J->helper);
     jj_rx_helpers(J->helper);
     J->mem = js_jit_mem_new(J->mem_limit, (const void *)regvm_t_dispatch);
-    if (jobs == NULL || (!QJS_JIT_AHEAD && J->mem == NULL) || !js_jit_layout(rt, &J->lay)) {
+    if (jobs == NULL || (!QJS_JIT_AHEAD && J->mem == NULL) || !js_jit_layout(rt, &J->lay, J->dec)) {
         js_jit_mem_free_all(J->mem);
         js_free_rt(rt, jobs);
         js_free_rt(rt, J);

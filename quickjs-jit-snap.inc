@@ -37,7 +37,7 @@ _Static_assert(JP_OWN == REG_PIC_OWN && JP_PROTO == REG_PIC_PROTO && JP_OWN_W ==
                JP_PROTO2 == REG_PIC_PROTO2 && JP_GLOBAL == REG_PIC_GLOBAL && REGVM_PIC_WAYS == 4, "inline cache kinds");
 _Static_assert(sizeof(JSProperty) == 8 && sizeof(JSRegCtl) == 32 && sizeof(JSValue) == 8, "sizes compiled code relies on");
 
-static int js_jit_layout(JSRuntime *rt, JJLayout *l)
+static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
 {
     JSObject o;
     uint8_t *raw = (uint8_t *)&o;
@@ -53,6 +53,8 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l)
         l->opsize[op] = n == 0xff ? 0 : (uint8_t)(n + 1);
         l->narrow[op] = ri->narrow;
     }
+    l->dec = dec;
+    jj_decode_init(l, dec);
     l->off_shape = offsetof(JSObject, shape);
     l->off_prop = offsetof(JSObject, prop);
     l->off_class = offsetof(JSObject, class_id);
@@ -336,9 +338,9 @@ static int watch_value(JSContext *ctx, JSJitCode *co, JSObject *p, JSAtom atom, 
             qjs_aot_fact_break(ctx, g);
             return 0;
         }
+        js_aot_facts_list(ctx->rt->aot_facts, g);
     }
     return watch_dep(g, co);
-        js_aot_facts_list(ctx->rt->aot_facts, g);
 }
 
 /* ... when `fn` stops being its getter (which 1) or setter (2). */
@@ -354,9 +356,9 @@ static int watch_accessor(JSContext *ctx, JSJitCode *co, JSObject *p, JSAtom ato
         if (g == NULL)
             return 0;
         g->by_jit = 1;
+        js_aot_facts_list(ctx->rt->aot_facts, g);
     }
     return watch_dep(g, co);
-        js_aot_facts_list(ctx->rt->aot_facts, g);
 }
 
 /* ... when `p` gains a property `atom`, or gets another prototype. */
@@ -377,9 +379,9 @@ static int watch_link(JSContext *ctx, JSJitCode *co, JSObject *p, JSAtom atom)
             qjs_aot_fact_break(ctx, g);
             return 0;
         }
+        js_aot_facts_list(ctx->rt->aot_facts, g);
     }
     return watch_dep(g, co);
-        js_aot_facts_list(ctx->rt->aot_facts, g);
 }
 
 /* ---- the engine's JS versions of array builtins ---- */

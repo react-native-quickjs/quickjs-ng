@@ -14,7 +14,69 @@
 static inline uint32_t rd16(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8; }
 static inline uint32_t rd32(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 
+/* How an operand is taken from the four bytes at its place: which bits, the sign, how far down, and whether the address of the next
+   instruction is added. */
+enum { OK_WORD, OK_REG, OK_REG8, OK_U16, OK_S8, OK_U8, OK_TGT, OK_TGT8 };
+static const struct { uint32_t mask, sign, next; uint32_t down; } opnd_kind[] = {
+    [OK_WORD] = { 0xffffffff, 0, 0, 0 }, [OK_REG] = { 0xffff, 0, 0, 3 }, [OK_REG8] = { 0xff, 0, 0, 3 }, [OK_U16] = { 0xffff, 0, 0, 0 },
+    [OK_S8] = { 0xff, 0x80, 0, 0 }, [OK_U8] = { 0xff, 0, 0, 0 }, [OK_TGT] = { 0xffffffff, 0, 0xffffffff, 0 }, [OK_TGT8] = { 0xff, 0x80, 0xffffffff, 0 },
+};
+
+/* The places and kinds of the operands of each opcode, from the formats. `n` stays 0xff where there is no format. */
+void jj_decode_init(JJLayout *lay, JJDec *d)
+{
+    static const uint8_t bytes[] = { [OK_WORD] = 4, [OK_REG] = 2, [OK_REG8] = 1, [OK_U16] = 2, [OK_S8] = 1, [OK_U8] = 1, [OK_TGT] = 4, [OK_TGT8] = 1 };
+    int op;
+
+    for (op = 0; op < 256; op++, d++) {
+        const char *f = lay->fmt[op];
+        int n = 0, at = 1, w = lay->narrow[op];
+
+        d->n = 0xff;
+        for (; f != NULL && *f != 0 && n < JJ_MAX_OPERANDS; f++, n++) {
+            int k = *f == 'r' ? (w ? OK_REG8 : OK_REG) : *f == 'u' || *f == 's' ? OK_U16 : *f == 'i' ? OK_S8 : *f == 'b' ? OK_U8 :
+                    *f == 't' ? (w ? OK_TGT8 : OK_TGT) : OK_WORD;
+
+            d->kind[n] = (uint8_t)k;
+            d->at[n] = (uint8_t)at;
+            at += bytes[k];
+        }
+        if (f != NULL && *f == 0) {
+            d->n = (uint8_t)n;
+            d->size = (uint8_t)at;
+        }
+    }
+}
+
+/* The same one by one, without a look at what lies behind the last operand. */
+static int decode_last(const JJLayout *lay, const uint8_t *code, uint32_t len, uint32_t pc, JIns *ins);
+
 int jj_decode(const JJLayout *lay, const uint8_t *code, uint32_t len, uint32_t pc, JIns *ins)
+{
+    const JJDec *d;
+    uint32_t w, next;
+    int k, n;
+
+    if (pc >= len)
+        return -1;
+    d = &lay->dec[code[pc]];
+    n = d->n;
+    next = pc + d->size;
+    if (unlikely(n == 0xff || next + 4 > len))
+        return decode_last(lay, code, len, pc, ins);
+    for (k = 0; k < n; k++) {
+        memcpy(&w, code + pc + d->at[k], 4);
+        w = (((w & opnd_kind[d->kind[k]].mask) ^ opnd_kind[d->kind[k]].sign) - opnd_kind[d->kind[k]].sign) >> opnd_kind[d->kind[k]].down;
+        ins->v[k] = (int32_t)(w + (next & opnd_kind[d->kind[k]].next));
+    }
+    ins->op = code[pc];
+    ins->nv = (uint8_t)n;
+    ins->pc = pc;
+    ins->next = next;
+    return 0;
+}
+
+static int decode_last(const JJLayout *lay, const uint8_t *code, uint32_t len, uint32_t pc, JIns *ins)
 {
     uint8_t op;
     const char *f;

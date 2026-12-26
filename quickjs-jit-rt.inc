@@ -249,6 +249,7 @@ typedef struct JSJit {
     const void *call_stub, *ctor_stub;
     JSJitHelper helper[JH_COUNT];
     JJLayout lay;
+    JJDec dec[256];
     uintptr_t stack_limit;          /* no compiled code is entered with the stack pointer below this */
     struct list_head fns, codes, dead;
     uint32_t ndead;

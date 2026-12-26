@@ -309,9 +309,14 @@ typedef struct JJFn {
 #define JJ_CLS_CELL 28              /* the class of captured variables' cells */
 #define JJ_NURSERY_CLASSES 41       /* as many as the engine has */
 
+#define JJ_MAX_OPERANDS 10
+/* How the operands of an opcode are read: how many, the size of the instruction, and for each its place and kind (jj_decode_init). */
+typedef struct JJDec { uint8_t n, size, at[JJ_MAX_OPERANDS], kind[JJ_MAX_OPERANDS]; } JJDec;
+
 /* Struct offsets, class numbers and addresses. */
 typedef struct JJLayout {
     const char *const *fmt;                     /* operand format of each opcode */
+    const struct JJDec *dec;                    /* the same for quick reading */
     uint8_t opsize[256];                        /* 0: no format */
     uint8_t narrow[256];
     uint32_t atom_length, atom_done, atom_value;    /* the names `length`, `done` and `value` */
@@ -1045,8 +1050,9 @@ _Static_assert(JH_COUNT <= 160, "helper table size");
 typedef struct JIns {
     uint8_t op, nv;
     uint32_t pc, next;
-    int32_t v[10];                  /* operands; registers as numbers, branch targets as addresses */
+    int32_t v[JJ_MAX_OPERANDS];     /* operands; registers as numbers, branch targets as addresses */
 } JIns;
+void jj_decode_init(JJLayout *lay, JJDec *d);
 int jj_decode(const JJLayout *lay, const uint8_t *code, uint32_t len, uint32_t pc, JIns *ins);
 
 #define JJ_JOIN_MAX 16              /* pieces of a string made at once */
