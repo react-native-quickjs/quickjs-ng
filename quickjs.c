@@ -6784,26 +6784,29 @@ static void y_promote_now(JSObject *p)
 /* A store into a slot inside the nursery region promotes the cell that owns the slot. Every cell of a chunk has the chunk's stride, so the
    owner is computed from the slot's address; a backwards search for something that looks like a cell can match bytes inside another cell's
    slots (a stored value that happens to look like a cell header) and promote that. */
+static __attribute__((noinline, cold, preserve_all)) void y_slot_promote(uintptr_t p) { y_promote_kept((void *)p); }
+/* Calls nothing but the above, so that it saves only the registers it uses. */
 static __attribute__((noinline, preserve_all)) void y_slot_touch_slow(JSValue *pval) {
     YChunk *ch = Y_CHUNK_OF(pval);
-    uintptr_t off, idx, p;
+    uintptr_t p;
+    uint32_t off, idx;
     if (!ch->stride || (uintptr_t)pval < (uintptr_t)ch + 64)
         return;
-    off = (uintptr_t)pval - ((uintptr_t)ch + 64);
-    idx = off / ch->stride;
+    off = (uint32_t)((uintptr_t)pval - ((uintptr_t)ch + 64));
+    idx = off / (uint32_t)ch->stride;
     if ((idx + 1) * ch->stride > y_chunk_sz - 64)
         return;
     p = (uintptr_t)ch + 64 + idx * ch->stride + 8;
     if (JS_GC_TYPE((void *)p) == JS_GC_OBJ_TYPE_VAR_REF) {
         if (Y_IS((void *)p))
-            y_promote_kept((void *)p);
+            y_slot_promote(p);
         return;
     }
     if ((uintptr_t)pval < p + offsetof(JSObject, u))
         return;
     if ((*(JSProperty **)(p + offsetof(JSObject, prop)) == (JSProperty *)(p + offsetof(JSObject, u)) ||
          ((JSObject *)p)->class_id == JS_CLASS_BYTECODE_FUNCTION || ((JSObject *)p)->class_id == JS_CLASS_BOUND_FUNCTION) && Y_IS((void *)p))
-        y_promote_kept((void *)p);
+        y_slot_promote(p);
 }
 static inline void y_slot_touch(JSValue *pval) { if (unlikely(Y_REG(pval))) y_slot_touch_slow(pval); }
 static size_t js_drc_slack_min = (size_t)4 << 20;
