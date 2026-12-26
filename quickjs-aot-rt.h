@@ -154,7 +154,7 @@ typedef struct JSAotGenLayout {
     /* What a direct call to a compiled leaf checks on its callee: the function
        object's bytecode, that bytecode's compiled entry, and its caches. */
     uint32_t off_object_func_bytecode, class_bytecode_function;
-    uint32_t off_fnbc_aot_fn, off_fnbc_regvm_pic, off_fnbc_aot_ident;
+    uint32_t off_fnbc_aot_fn, off_fnbc_regvm_pic;
     /* The array element read: a fast array's length and element vector, and
        the class id of an ordinary array. Read inline so a compiled `a[i]` is
        a class check, a bounds check and a load. */
@@ -173,9 +173,6 @@ typedef struct JSAotGenLayout {
     uint32_t shape_prop_tmask;
     /* The runtime's table of one-character strings (code units below 256). */
     uint32_t off_rt_onechar;
-    /* The per-site polymorphic property cache: where the bytecode's allocation
-       is, the stride between sites, and the ways per site. */
-    uint32_t off_fnbc_aot_poly, off_fnbc_aot_poly_sites, aot_poly_ways;
     /* The byte and mask of `holey`: an inline array access refuses a holey
        array, as the engine's own fast store does, since filling a hole has
        bookkeeping the inline path does not do. */
@@ -224,7 +221,7 @@ typedef struct JSAotGenLayout {
     uint32_t off_rt_blkcache, off_rt_blkcache_n, off_rt_malloc_count, off_rt_malloc_size, off_rt_malloc_limit, off_rt_gc_obj_list;
     uint32_t off_fnbc_objlit_tab, sizeof_objlit_tpl, off_tpl_shape, off_tpl_prop_count, off_object_u, plain_gcbyte, js_obj_inline_props;
     uint32_t plain_bsi[32], plain_acct[32], plain_hdr_lo[32], plain_hdr_hi[32];   /* inline capacities 0..31 (prop_inline_cap is 5 bits): the block cache or the nursery */
-    uint32_t off_fnbc_ctor_final_shape, off_fnbc_ctor_fn_shape, off_fnbc_ctor_proto_slot, off_fnbc_ctor_fused_ok, off_fnbc_inst_inline_cap, object_ctor_mask;
+    uint32_t off_fnbc_inst_inline_cap, object_ctor_mask;
     uint32_t off_object_func_var_refs;
     uint32_t light_prefix_slots;
     /* The frame flags a generated native entry composes, from REGVM_FLAG_*. */
