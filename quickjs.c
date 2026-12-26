@@ -42958,6 +42958,7 @@ regvm_get_elem_typed(JSObject *p, uint32_t idx, JSValue *out)
     case JS_CLASS_UINT16_ARRAY: *out = js_int32(p->u.array.u.uint16_ptr[idx]); return 1;
     case JS_CLASS_INT32_ARRAY: *out = js_int32(p->u.array.u.int32_ptr[idx]); return 1;
     case JS_CLASS_UINT32_ARRAY: *out = js_uint32(p->u.array.u.uint32_ptr[idx]); return 1;
+    case JS_CLASS_FLOAT16_ARRAY: *out = js_float64(fromfp16(p->u.array.u.fp16_ptr[idx])); return 1;
     case JS_CLASS_FLOAT32_ARRAY: *out = js_float64(p->u.array.u.float_ptr[idx]); return 1;
     case JS_CLASS_FLOAT64_ARRAY: *out = js_float64(p->u.array.u.double_ptr[idx]); return 1;
     default: return 0;

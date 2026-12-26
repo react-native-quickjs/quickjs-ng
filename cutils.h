@@ -392,71 +392,44 @@ static inline uint64_t bswap64(uint64_t v)
 }
 #endif
 
+/* The half-precision number with the bits `v`. */
 static inline double fromfp16(uint16_t v) {
-    double d, s;
-    int e;
-    if ((v & 0x7C00) == 0x7C00) {
-        d = (v & 0x3FF) ? NAN : INFINITY;
+    uint64_t s = (uint64_t)(v & 0x8000) << 48, f = v & 0x3FF;
+    int e = v >> 10 & 31;
+    union { uint64_t u; double d; } r;
+
+    if (e == 0) {
+        r.d = (double)(int)f * (1.0 / (1 << 24));       /* the smallest ones have no leading 1 */
+        r.u |= s;
     } else {
-        d = (v & 0x3FF) / 1024.;
-        e = (v & 0x7C00) >> 10;
-        if (e == 0) {
-            e = -14;
-        } else {
-            d += 1;
-            e -= 15;
-        }
-        d = scalbn(d, e);
+        r.u = s | (uint64_t)(e == 31 ? 0x7FF : e - 15 + 1023) << 52 | f << 42;
     }
-    s = (v & 0x8000) ? -1.0 : 1.0;
-    return d * s;
+    return r.d;
 }
 
+/* The bits of the half-precision number nearest to `d`, of two the even one. */
 static inline uint16_t tofp16(double d) {
-    uint16_t f, s;
-    double t;
-    int e;
-    s = 0;
-    if (copysign(1, d) < 0) { // preserve sign when |d| is negative zero
-        d = -d;
-        s = 0x8000;
-    }
-    if (isinf(d))
-        return s | 0x7C00;
-    if (isnan(d))
-        return s | 0x7C01;
-    if (d == 0)
-        return s | 0;
-    d = 2 * frexp(d, &e);
-    e--;
-    if (e > 15)
-        return s | 0x7C00; // out of range, return +/-infinity
-    if (e < -25) {
-        d = 0;
+    union { double d; uint64_t u; } r;
+    uint64_t f, half;
+    uint16_t s;
+    int e, cut = 42;
+
+    r.d = d;
+    s = r.u >> 48 & 0x8000;
+    e = (int)(r.u >> 52 & 0x7FF) - 1023 + 15;
+    f = r.u & (((uint64_t)1 << 52) - 1);
+    if (e >= 31)
+        return s | 0x7C00 | (e == 0x7FF - 1023 + 15 && f != 0);
+    if (e <= 0) {
+        if (e < -10)
+            return s;                   /* less than half of the smallest */
+        f |= (uint64_t)1 << 52;
+        cut += 1 - e;
         e = 0;
-    } else if (e < -14) {
-        d = scalbn(d, e + 14);
-        e = 0;
-    } else {
-        d -= 1;
-        e += 15;
     }
-    d *= 1024.;
-    f = (uint16_t)d;
-    t = d - f;
-    if (t < 0.5)
-        goto done;
-    if (t == 0.5)
-        if ((f & 1) == 0)
-            goto done;
-    // adjust for rounding
-    if (++f == 1024) {
-        f = 0;
-        if (++e == 31)
-            return s | 0x7C00; // out of range, return +/-infinity
-    }
-done:
-    return s | (e << 10) | f;
+    half = (uint64_t)1 << (cut - 1);
+    /* a carry goes on into the exponent, and from the largest number to infinity */
+    return s | (uint16_t)(((uint32_t)e << 10) + (uint32_t)((f + half - 1 + (f >> cut & 1)) >> cut));
 }
 
 static inline int isfp16nan(uint16_t v) {
