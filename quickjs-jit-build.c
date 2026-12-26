@@ -5863,7 +5863,7 @@ static int spread_is_all(const Inst *in, const JIns *s)
             continue;
         if (q->op == ROP_apply)
             return k < n;
-        if (k < n && n < countof(has))
+        if (k < n && n < 8)
             has[n++] = q->v[0];
         else if (k == n)
             for (k = 0; k < n; k++)
