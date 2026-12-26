@@ -20833,7 +20833,7 @@ static int js_index_present(JSContext *ctx, JSObject *p, uint32_t idx)
                     return 1;
                 if (js_array_lacks(ctx, p, idx))
                     return 0;
-                continue;               /* no other place has its indexes */
+                goto up;                /* no other place has its indexes */
             }
             if (js_array_is_frozen(p) && idx < js_array_held(p))
                 return 1;
@@ -20852,8 +20852,11 @@ static int js_index_present(JSContext *ctx, JSObject *p, uint32_t idx)
         }
         if (find_own_property(&pr, p, __JS_AtomFromUInt32(idx)))
             return 1;
-    } while ((p = p->shape->proto) != NULL);
-    return 0;
+    up:
+        p = p->shape->proto;
+        if (p == NULL || (p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT]) && ctx->std_array_prototype))
+            return 0;                   /* the flag says that it has none */
+    } while (1);
 }
 
 int JS_HasProperty(JSContext *ctx, JSValueConst obj, JSAtom prop)
