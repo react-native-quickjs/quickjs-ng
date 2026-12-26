@@ -109988,6 +109988,21 @@ static bool js_array_sort_texts(JSContext *ctx, JSValueConst obj, int64_t len)
     return true;
 }
 
+static void js_array_sort_direct(struct array_sort_context *asc)
+{
+#if QJS_AOT && QJS_REGVM && QJS_DRC
+    if (JS_VALUE_GET_TAG(asc->method) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_OBJ(asc->method)->class_id == JS_CLASS_BYTECODE_FUNCTION) {
+        JSFunctionBytecode *b = JS_VALUE_GET_OBJ(asc->method)->u.func.function_bytecode;
+
+        /* the conditions under which JS_Call makes the same call (the entry's realm and stack
+           check are as described there) */
+        if (b->aot_direct && b->argv_safe && !b->args_captured && 2 >= b->arg_count && !b->is_lazy)
+            asc->nb = b;
+    }
+#endif
+}
+
 static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv)
 {
@@ -110005,17 +110020,7 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
         if (check_function(ctx, asc.method))
             goto exception;
         asc.has_method = 1;
-#if QJS_AOT && QJS_REGVM && QJS_DRC
-        if (JS_VALUE_GET_TAG(asc.method) == JS_TAG_OBJECT &&
-            JS_VALUE_GET_OBJ(asc.method)->class_id == JS_CLASS_BYTECODE_FUNCTION) {
-            JSFunctionBytecode *b = JS_VALUE_GET_OBJ(asc.method)->u.func.function_bytecode;
-
-            /* the conditions under which JS_Call makes the same call (the entry's realm and stack
-               check are as described there) */
-            if (b->aot_direct && b->argv_safe && !b->args_captured && 2 >= b->arg_count && !b->is_lazy)
-                asc.nb = b;
-        }
-#endif
+        js_array_sort_direct(&asc);
     }
     obj = JS_ToObject(ctx, this_val);
     if (js_get_length64(ctx, &len, obj))
@@ -132165,55 +132170,86 @@ struct TA_sort_context {
     int elt_size;
 };
 
-static int js_TA_cmp_generic(const void *a, const void *b, void *opaque) {
-    struct TA_sort_context *psc = opaque;
-    JSContext *ctx = psc->ctx;
-    uint32_t a_idx, b_idx;
-    JSValue argv[2];
-    JSValue res;
-    JSObject *p;
-    int cmp;
+/* Sort numbers by their bytes, the lowest first. `sign`: the sign bit of the type, or 0; `exp`: the exponent's bits of a float, or 0. The keys are kept
+   apart from the array, which another thread may write to. Returns 0 when there is no memory for that. */
+#define TA_RADIX(T, name)                                                       \
+static int name(JSRuntime *rt, T *a, size_t n, T sign, T exp)                   \
+{                                                                               \
+    uint32_t hist[sizeof(T)][256];                                              \
+    T *k = js_malloc_rt(rt, 2 * n * sizeof(T)), *to, *from, last = 0;           \
+    int sorted = 1;                                                             \
+    size_t i, b;                                                                \
+                                                                                \
+    if (k == NULL)                                                              \
+        return 0;                                                               \
+    memset(hist, 0, sizeof(hist));                                              \
+    for (i = 0; i < n; i++) {                                                   \
+        T x = a[i];                                                             \
+                                                                                \
+        if (exp != 0)       /* what is not a number goes last */                \
+            x = (T)(x & (T)~sign) > exp ? (T)~(T)0 : x & sign ? (T)~x : (T)(x ^ sign); \
+        else                                                                    \
+            x ^= sign;                                                          \
+        sorted &= x >= last;                                                    \
+        last = k[i] = x;                                                        \
+        for (b = 0; b < sizeof(T); b++)                                         \
+            hist[b][(x >> 8 * b) & 255]++;                                      \
+    }                                                                           \
+    for (b = 0, from = k, to = k + n; b < sizeof(T) && !sorted; b++) {          \
+        uint32_t *h = hist[b], at = 0, c;                                       \
+        T *t;                                                                   \
+                                                                                \
+        if (h[(from[0] >> 8 * b) & 255] == n)                                   \
+            continue;                                                           \
+        for (i = 0; i < 256; i++) {                                             \
+            c = h[i];                                                           \
+            h[i] = at;                                                          \
+            at += c;                                                            \
+        }                                                                       \
+        for (i = 0; i < n; i++)                                                 \
+            to[h[(from[i] >> 8 * b) & 255]++] = from[i];                        \
+        t = from; from = to; to = t;                                            \
+    }                                                                           \
+    for (i = 0; i < n && !sorted; i++)                                          \
+        a[i] = exp != 0 && !(from[i] & sign) ? (T)~from[i] : (T)(from[i] ^ sign); \
+    js_free_rt(rt, k);                                                          \
+    return 1;                                                                   \
+}
+TA_RADIX(uint8_t, js_ta_radix8)
+TA_RADIX(uint16_t, js_ta_radix16)
+TA_RADIX(uint32_t, js_ta_radix32)
+TA_RADIX(uint64_t, js_ta_radix64)
 
-    p = JS_VALUE_GET_OBJ(psc->arr);
-    if (typed_array_is_oob(p))
-        return 0;
+static void js_array_reverse_raw(uint8_t *a, size_t n, size_t size)
+{
+    size_t i, j, k;
 
-    cmp = 0;
-    if (!psc->exception) {
-        a_idx = *(uint32_t *)a;
-        b_idx = *(uint32_t *)b;
-        if (a_idx >= p->u.array.count || b_idx >= p->u.array.count)
-            return 0;
-        argv[0] = psc->getfun(ctx, (char *)p->u.array.u.ptr +
-                              a_idx * (size_t)psc->elt_size);
-        argv[1] = psc->getfun(ctx, (char *)p->u.array.u.ptr +
-                              b_idx * (size_t)(psc->elt_size));
-        res = JS_Call(ctx, psc->cmp, JS_UNDEFINED, 2, vc(argv));
-        if (JS_IsException(res)) {
-            psc->exception = 1;
-            goto done;
+    for (i = 0, j = n - 1; i < j; i++, j--)
+        for (k = 0; k < size; k++) {
+            uint8_t t = a[i * size + k];
+
+            a[i * size + k] = a[j * size + k];
+            a[j * size + k] = t;
         }
-        if (JS_VALUE_GET_TAG(res) == JS_TAG_INT) {
-            int val = JS_VALUE_GET_INT(res);
-            cmp = (val > 0) - (val < 0);
-        } else {
-            double val;
-            if (JS_ToFloat64Free(ctx, &val, res) < 0) {
-                psc->exception = 1;
-                goto done;
-            } else {
-                cmp = (val > 0) - (val < 0);
-            }
-        }
-        if (cmp == 0) {
-            /* make sort stable: compare array offsets */
-            cmp = (a_idx > b_idx) - (a_idx < b_idx);
-        }
-    done:
-        JS_FreeValue(ctx, argv[0]);
-        JS_FreeValue(ctx, argv[1]);
+}
+
+static int js_ta_radix(JSRuntime *rt, JSObject *p, size_t n)
+{
+    void *a = p->u.array.u.ptr;
+
+    switch (p->class_id) {
+    case JS_CLASS_INT8_ARRAY: return n >= 40 && js_ta_radix8(rt, a, n, 0x80, 0);
+    case JS_CLASS_UINT8C_ARRAY: case JS_CLASS_UINT8_ARRAY: return n >= 40 && js_ta_radix8(rt, a, n, 0, 0);
+    case JS_CLASS_INT16_ARRAY: return n >= 60 && js_ta_radix16(rt, a, n, 0x8000, 0);
+    case JS_CLASS_UINT16_ARRAY: return n >= 60 && js_ta_radix16(rt, a, n, 0, 0);
+    case JS_CLASS_FLOAT16_ARRAY: return n >= 60 && js_ta_radix16(rt, a, n, 0x8000, 0x7c00);
+    case JS_CLASS_INT32_ARRAY: return n >= 80 && js_ta_radix32(rt, a, n, (uint32_t)1 << 31, 0);
+    case JS_CLASS_UINT32_ARRAY: return n >= 80 && js_ta_radix32(rt, a, n, 0, 0);
+    case JS_CLASS_FLOAT32_ARRAY: return n >= 80 && js_ta_radix32(rt, a, n, (uint32_t)1 << 31, 0x7f800000);
+    case JS_CLASS_BIG_INT64_ARRAY: return n >= 200 && js_ta_radix64(rt, a, n, (uint64_t)1 << 63, 0);
+    case JS_CLASS_BIG_UINT64_ARRAY: return n >= 200 && js_ta_radix64(rt, a, n, 0, 0);
+    default: return n >= 200 && js_ta_radix64(rt, a, n, (uint64_t)1 << 63, (uint64_t)0x7ff << 52);
     }
-    return cmp;
 }
 
 static JSValue js_typed_array_sort(JSContext *ctx, JSValueConst this_val,
@@ -132224,6 +132260,7 @@ static JSValue js_typed_array_sort(JSContext *ctx, JSValueConst this_val,
     size_t elt_size;
     struct TA_sort_context tsc;
     int (*cmpfun)(const void *a, const void *b, void *opaque);
+    int order = 0;
 
     p = get_typed_array(ctx, this_val);
     if (!p)
@@ -132293,71 +132330,52 @@ static JSValue js_typed_array_sort(JSContext *ctx, JSValueConst this_val,
             abort();
         }
         elt_size = 1 << typed_array_size_log2(p->class_id);
-        if (!JS_IsUndefined(tsc.cmp)) {
-            uint32_t *array_idx;
-            void *array_tmp;
-            size_t i, j;
+        if (JS_VALUE_GET_TAG(tsc.cmp) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(tsc.cmp)->class_id == JS_CLASS_BYTECODE_FUNCTION &&
+            p->class_id >= JS_CLASS_UINT8C_ARRAY && p->class_id <= JS_CLASS_UINT32_ARRAY &&
+            !JS_VALUE_GET_OBJ(tsc.cmp)->u.func.function_bytecode->is_lazy)
+            order = js_array_cmp_numeric_shape(JS_VALUE_GET_OBJ(tsc.cmp)->u.func.function_bytecode);
+        /* `a - b` of integers is the order they have without a comparator, `b - a` the same backwards */
+        if (order != 0 && js_ta_radix(ctx->rt, p, len)) {
+            if (order < 0)
+                js_array_reverse_raw(p->u.array.u.ptr, len, elt_size);
+        } else if (!JS_IsUndefined(tsc.cmp)) {
+            /* the elements are read before anything is compared, and written when all of it is done */
+            struct array_sort_context asc = { .ctx = ctx, .method = tsc.cmp, .has_method = 1 };
+            size_t raw = (len * elt_size + sizeof(JSValue) - 1) & ~(sizeof(JSValue) - 1), i, n = len;
+            uint8_t *mem = js_malloc(ctx, raw + n * sizeof(ValueSlot)), *to;
+            ValueSlot *a = (ValueSlot *)(void *)(mem + raw);
 
-            /* XXX: a stable sort would use less memory */
-            array_idx = js_calloc(ctx, len, sizeof(array_idx[0]));
-            if (!array_idx)
+            if (!mem)
                 return JS_EXCEPTION;
-            for(i = 0; i < len; i++)
-                array_idx[i] = i;
-            tsc.elt_size = elt_size;
-            rqsort(array_idx, len, sizeof(array_idx[0]),
-                   js_TA_cmp_generic, &tsc);
-            if (tsc.exception)
-                goto fail;
-            // per spec: typed array can be detached mid-iteration
-            if (typed_array_is_oob(p))
-                goto done;
-            len = min_int(len, p->u.array.count);
-            if (len == 0)
-                goto done;
-            array_tmp = js_malloc(ctx, len * elt_size);
-            if (!array_tmp) {
-            fail:
-                js_free(ctx, array_idx);
+            js_array_sort_direct(&asc);
+            memcpy(mem, p->u.array.u.ptr, n * elt_size);
+            for (i = 0; i < n; i++) {
+                a[i].val = tsc.getfun(ctx, mem + i * elt_size);
+                a[i].str = NULL;
+                a[i].pos = i;
+                asc.exception |= JS_IsException(a[i].val);
+            }
+            if (!asc.exception)
+                js_array_sort_runs(a, n, &asc);
+            /* the comparator may have shrunk the array or taken its memory away */
+            len = typed_array_is_oob(p) ? 0 : min_int(len, p->u.array.count);
+            to = p->u.array.u.ptr;
+            for (i = 0; i < n; i++) {
+                if (JS_VALUE_HAS_REF_COUNT(a[i].val))
+                    JS_FreeValue(ctx, a[i].val);
+                if (i >= len || asc.exception)
+                    continue;
+                switch (elt_size) {
+                case 1: to[i] = mem[a[i].pos]; break;
+                case 2: ((uint16_t *)to)[i] = ((uint16_t *)mem)[a[i].pos]; break;
+                case 4: ((uint32_t *)to)[i] = ((uint32_t *)mem)[a[i].pos]; break;
+                default: ((uint64_t *)to)[i] = ((uint64_t *)mem)[a[i].pos]; break;
+                }
+            }
+            js_free(ctx, mem);
+            if (asc.exception)
                 return JS_EXCEPTION;
-            }
-            memcpy(array_tmp, p->u.array.u.ptr, len * elt_size);
-            switch(elt_size) {
-            case 1:
-                for(i = 0; i < len; i++) {
-                    j = array_idx[i];
-                    if (j < len)
-                        p->u.array.u.uint8_ptr[i] = ((uint8_t *)array_tmp)[j];
-                }
-                break;
-            case 2:
-                for(i = 0; i < len; i++) {
-                    j = array_idx[i];
-                    if (j < len)
-                        p->u.array.u.uint16_ptr[i] = ((uint16_t *)array_tmp)[j];
-                }
-                break;
-            case 4:
-                for(i = 0; i < len; i++) {
-                    j = array_idx[i];
-                    if (j < len)
-                        p->u.array.u.uint32_ptr[i] = ((uint32_t *)array_tmp)[j];
-                }
-                break;
-            case 8:
-                for(i = 0; i < len; i++) {
-                    j = array_idx[i];
-                    if (j < len)
-                        p->u.array.u.uint64_ptr[i] = ((uint64_t *)array_tmp)[j];
-                }
-                break;
-            default:
-                abort();
-            }
-            js_free(ctx, array_tmp);
-        done:
-            js_free(ctx, array_idx);
-        } else {
+        } else if (!js_ta_radix(ctx->rt, p, len)) {
             rqsort(p->u.array.u.ptr, len, elt_size, cmpfun, &tsc);
             if (tsc.exception)
                 return JS_EXCEPTION;
