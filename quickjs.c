@@ -1759,6 +1759,9 @@ typedef struct JSReReq {
     bool lit8_ok;          /* every unit of r.lit fits in 8 bits */
     uint8_t lit8[LRE_REQ_MAX];
     const LreAotEntry *aot; /* the matcher this program carries for the bytecode, or NULL */
+    LREFirst *first;       /* lre_first_units' answer; NULL: nothing is known, or not asked yet */
+    uint32_t first_entry;
+    bool first_done;       /* it was asked */
     bool sets_done;        /* unit_sets and nsets are computed */
     int8_t nwide;          /* lre_first_wide's answer; -2: not asked yet */
     uint16_t wide[LRE_WIDE_RANGES][2];
@@ -8315,6 +8318,7 @@ static void js_release_context(JSContext *ctx)
             if (ctx->re_req[i].bc) {
                 JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, ctx->re_req[i].bc));
                 js_free_rt(ctx->rt, ctx->re_req[i].unit_sets);
+                js_free_rt(ctx->rt, ctx->re_req[i].first);
 #if QJS_JIT
                 if (ctx->re_req[i].jit_rx)
                     js_jit_regexp_free(ctx->rt, ctx->re_req[i].jit_rx);
@@ -117979,6 +117983,87 @@ static int js_regexp_match_unit_sets(JSContext *ctx, uint8_t **capture, const JS
     return 0;
 }
 
+static __attribute__((noinline)) void js_regexp_first_units_find(JSContext *ctx, JSReReq *e, const uint8_t *re_bytecode)
+{
+    LREFirst f;
+
+    e->first_done = true;
+    e->first_entry = lre_first_units(re_bytecode, &f);
+    if (e->first_entry != 0 && (e->first = js_malloc_rt(ctx->rt, sizeof(f))) != NULL)
+        *e->first = f;
+}
+
+/* On a short text the matcher is called once and looks for the start itself: a call for every place that could be one costs more there. */
+#define JS_REGEXP_FIRST_UNITS_MIN 64
+
+static inline const LREFirst *js_regexp_first_units(JSContext *ctx, JSReReq *e, const uint8_t *re_bytecode, const JSString *str, int start)
+{
+    if ((int)str->len - start < JS_REGEXP_FIRST_UNITS_MIN)
+        return NULL;
+    if (!e->first_done)
+        js_regexp_first_units_find(ctx, e, re_bytecode);
+    return e->first;
+}
+
+/* Matches on a 16-bit string from `i` on, entering the matcher only where the first unit is one that a match can start with and, after a unit
+   below 256, the next character is one that can follow. */
+static __attribute__((noinline)) int js_regexp_match_first_units(JSContext *ctx, uint8_t **capture, const JSReReq *e, const LREFirst *f, const uint8_t *re_bytecode,
+                                       JSString *str, int i)
+{
+    const uint16_t *s = str16(str);
+    bool unicode = (lre_get_flags(re_bytecode) & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0, low = false;
+    int len = str->len, k, ret, budget = JS_REGEXP_SCAN_CHUNK_SIZE;
+    uint32_t c;
+
+#define UNIT_IN(set, c) ((set)[(c) >> 3] >> ((c) & 7) & 1)
+    for (k = 0; k < 32; k++)
+        low |= f->first[k] != 0;
+    if (unicode && i > 0 && i < len && is_lo_surrogate(s[i]) && is_hi_surrogate(s[i - 1]))
+        i--;                    /* no match starts within a character */
+    for (; i < len; i++) {
+        c = s[i];
+        if (c < 256 && low) {
+            if (--budget == 0) {
+                if (lre_check_timeout(ctx))
+                    return LRE_RET_TIMEOUT;
+                budget = JS_REGEXP_SCAN_CHUNK_SIZE;
+            }
+            if (!UNIT_IN(f->first, c))
+                continue;
+            if (!UNIT_IN(f->alone, c)) {
+                if (i + 1 >= len)
+                    continue;
+                c = s[i + 1];
+                if (c < 256 ? !UNIT_IN(f->second, c) : !f->second_wide)
+                    continue;
+            }
+        } else {
+            for (k = 0; k < f->nwide && c - f->wide[k][0] > (uint32_t)(f->wide[k][1] - f->wide[k][0]); k++)
+                ;
+            if (k == f->nwide) {
+                /* several units at a time over text that has none */
+                k = js_regexp_first_set_scan16(ctx, f->first, f->wide, f->nwide, s, i + 1, len);
+                if (k == LRE_RET_TIMEOUT)
+                    return LRE_RET_TIMEOUT;
+                i = k - 1;
+                continue;
+            }
+            if (unicode && i > 0 && is_lo_surrogate(c) && is_hi_surrogate(s[i - 1]))
+                continue;
+            if (--budget == 0) {
+                if (lre_check_timeout(ctx))
+                    return LRE_RET_TIMEOUT;
+                budget = JS_REGEXP_SCAN_CHUNK_SIZE;
+            }
+        }
+        ret = lre_exec_at_ex(e->aot, capture, re_bytecode, e->first_entry, str8(str), i, len, 1, ctx);
+        if (ret != 0)
+            return ret;
+    }
+#undef UNIT_IN
+    return 0;
+}
+
 /* Match a pattern with a known mandatory first-character set: scan the input
    for a character in the set (a cheap 256-bit bitmap test, SIMD-accelerated
    for 8-bit strings), then run the interpreter anchored there. Handles
@@ -118018,6 +118103,8 @@ static int js_regexp_match_first_set(JSContext *ctx, uint8_t **capture,
         }
         return 0;
     }
+    if (e != NULL && js_regexp_first_units(ctx, e, re_bytecode, str, start_index) != NULL)
+        return js_regexp_match_first_units(ctx, capture, e, e->first, re_bytecode, str, start_index);
     if (e != NULL && e->nwide == -2)
         e->nwide = has_wide ? (int8_t)lre_first_wide(re_bytecode, entry, e->wide) : 0;
     if (e != NULL && e->nwide >= 0) {
@@ -118146,6 +118233,7 @@ static JSReReq *js_regexp_req(JSContext *ctx, JSRegExp *re, const JSString *str,
     if (e[JS_RE_REQ_WAYS - 1].bc) {
         JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, e[JS_RE_REQ_WAYS - 1].bc));
         js_free(ctx, e[JS_RE_REQ_WAYS - 1].unit_sets);
+        js_free(ctx, e[JS_RE_REQ_WAYS - 1].first);
 #if QJS_JIT
         if (e[JS_RE_REQ_WAYS - 1].jit_rx)
             js_jit_regexp_free(ctx->rt, e[JS_RE_REQ_WAYS - 1].jit_rx);
@@ -118332,7 +118420,7 @@ static int js_regexp_match_generic(JSContext *ctx, uint8_t **capture,
                                    const JSRegExpExecData *d, JSRegExp *re,
                                    JSString *str, int start_index)
 {
-    const JSReReq *e = js_regexp_req(ctx, re, str, start_index);
+    JSReReq *e = js_regexp_req(ctx, re, str, start_index);
 
     if (e && e->r.anchored) {
         int k;
@@ -118361,6 +118449,8 @@ static int js_regexp_match_generic(JSContext *ctx, uint8_t **capture,
     }
     if (!js_regexp_req_start(e, str, &start_index))
         return 0;
+    if (e && str->is_wide_char && js_regexp_first_units(ctx, e, d->bytecode, str, start_index) != NULL)
+        return js_regexp_match_first_units(ctx, capture, e, e->first, d->bytecode, str, start_index);
     return lre_exec_ex(e ? e->aot : NULL, capture, d->bytecode, str8(str), start_index,
                        str->len, str->is_wide_char, ctx);
 }
