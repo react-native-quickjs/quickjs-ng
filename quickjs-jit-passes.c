@@ -1371,7 +1371,153 @@ static void add_to_vars(JGraph *g)
             jj_at(g, c)->in[1] = 3;
             jj_at(g, c)->aux = jj_at(g, s)->aux == 0 ? JH_ADD_VAR : JH_ADD_CELL;
             jj_at(g, s)->op = J_NOP;
+            jj_at(g, s)->in[0] = jj_at(g, s)->in[1] = JN_NONE;
         }
+}
+
+/* Does the state `s` or one around it name `n`? */
+static int snap_names(JGraph *g, uint32_t s, uint32_t n)
+{
+    uint32_t i, k;
+
+    for (; s != JN_NONE; s = g->snaps.v[s].parent) {
+        const JSnap *q = &g->snaps.v[s];
+
+        if (q->callee == n || q->thisv == n)
+            return 1;
+        for (i = 0; i < q->n; i++)
+            if (g->ents.v[q->first + i].node == n)
+                return 1;
+        for (i = 0; i < q->nv; i++) {
+            const JSnapV *v = &g->vsnaps.v[q->vfirst + i];
+
+            if (v->node == n)
+                return 1;
+            for (k = 0; k < v->n; k++)
+                if (g->pool.v[v->first + k] == n)
+                    return 1;
+        }
+    }
+    return 0;
+}
+
+/* Is `c`, a sum of add_to_vars, the only one that ever sees what the variable held before, and does nobody look at what it makes? */
+static int own_sum(JGraph *g, uint32_t c)
+{
+    enum { MOST = 4 };
+    uint32_t v[MOST], n = 0, a = jj_inputs(g, jj_at(g, c))[0], i, x, b = jj_at(g, c)->block;
+    int j, k, behind;
+
+    for (;; a = jj_inputs(g, jj_at(g, a))[0]) {
+        if (n == MOST || jj_at(g, a)->block != b)
+            return 0;
+        v[n++] = a;
+        if (!is_same(jj_at(g, a)))
+            break;
+    }
+    for (i = 0; i < g->order.n; i++)
+        for (behind = 1, x = g->b.v[g->order.v[i]].first; x != JN_NONE; x = jj_at(g, x)->next) {
+            const JNode *y = jj_at(g, x);
+            uint32_t *in = jj_inputs(g, jj_at(g, x));
+            int nin = jj_ninputs(jj_at(g, x)), mine = x == c;
+
+            for (k = 0; k < (int)n; k++)
+                mine |= x == v[k];
+            if (x == v[n - 1])
+                behind = 0;                 /* from the load to the sum an exit may take the old string along: it is not changed any more then */
+            for (j = 0; j < nin; j++) {
+                if (in[j] == c)
+                    return 0;
+                for (k = 0; k < (int)n; k++)
+                    if (in[j] == v[k] && (!mine || j != 0))
+                        return 0;
+            }
+            if (y->snap != JN_NONE) {
+                if (snap_names(g, y->snap, c))
+                    return 0;
+                for (k = 0; behind && k < (int)n; k++)
+                    if (snap_names(g, y->snap, v[k]))
+                        return 0;
+            }
+            if (x == c)
+                behind = 1;
+        }
+    return 1;
+}
+
+/* A variable read in a loop: the value is an object or a number, which a test in the same block says before a sum can run. */
+static int no_string(JGraph *g, uint32_t n)
+{
+    uint32_t c;
+
+    if (!(jj_at(g, n)->type & JT_STR))
+        return 1;
+    for (c = jj_at(g, n)->next; c != JN_NONE; c = jj_at(g, c)->next) {
+        const JNode *x = jj_at(g, c);
+
+        if ((x->op == J_CHECK_OBJ || x->op == J_UNBOX_I32 || x->op == J_UNBOX_F64) && x->in[0] == n)
+            return 1;
+        if (jj_ops[x->op].flags & (OF_CALL | OF_JCALL))
+            return 0;
+    }
+    return 0;
+}
+
+/*
+ * `v += x` in a loop that runs no code but its own and reads `v` for the sums only: the string a turn made is made longer in the next one.
+ * It cannot be known here what `v` holds when the loop begins, so the first turn makes a string.
+ */
+static void own_strings(JGraph *g)
+{
+    enum { MOST = 8 };
+    uint32_t k, i, c, v[MOST], n, j;
+
+    for (k = 0; k < g->loops.n; k++) {
+        JLoop *L = &g->loops.v[k];
+
+        if (L->latch == JN_NONE || L->preheader == JN_NONE)
+            continue;
+        for (i = 0, n = 0; i < g->order.n && n <= MOST; i++) {
+            if (!in_loop(g, g->order.v[i], k))
+                continue;
+            for (c = g->b.v[g->order.v[i]].first; c != JN_NONE; c = jj_at(g, c)->next) {
+                const JNode *x = jj_at(g, c);
+
+                if (x->op == J_CALL_V && (x->aux == JH_ADD_VAR || x->aux == JH_ADD_CELL) && n < MOST)
+                    v[n++] = c;
+                else if ((jj_ops[x->op].flags & (OF_CALL | OF_JCALL)) && (x->op != J_CALL_P || x->aux == JH_PARK || x->aux == JH_LEAVE))
+                    n = MOST + 1;
+                if (n > MOST)
+                    break;
+            }
+        }
+        if (n == 0 || n > MOST)
+            continue;
+        for (j = 0; j < n && own_sum(g, v[j]); j++)
+            ;
+        for (i = 0; j == n && i < g->order.n; i++) {
+            if (!in_loop(g, g->order.v[i], k))
+                continue;
+            for (c = g->b.v[g->order.v[i]].first; c != JN_NONE && j == n; c = jj_at(g, c)->next) {
+                uint32_t q, a;
+
+                if (jj_at(g, c)->op != J_LOAD_VAR && jj_at(g, c)->op != J_FR_LD)
+                    continue;
+                for (q = 0; q < n; q++) {
+                    for (a = jj_inputs(g, jj_at(g, v[q]))[0]; is_same(jj_at(g, a)); a = jj_inputs(g, jj_at(g, a))[0])
+                        ;
+                    if (a == c)
+                        break;
+                }
+                if (q == n && !no_string(g, c))
+                    j = 0;
+            }
+        }
+        if (j != n || new_node(g, L->preheader, J_CALL_V, R_TAG, g->pool.n, 0, JH_OWN_NONE, JN_NONE, JX_TYPE, 0) == JN_NONE)
+            continue;
+        for (j = 0; j < n; j++)
+            jj_at(g, v[j])->aux = jj_at(g, v[j])->aux == JH_ADD_VAR ? JH_OWN_VAR : JH_OWN_CELL;
+    }
 }
 
 /* a + b + c with strings: the string in the middle is not made when nothing else needs it. */
@@ -3341,6 +3487,8 @@ void jj_passes(JGraph *g)
         if (g->loops.n != 0 && !g->cabi)
             grow_strings(g);
         add_to_vars(g);
+        if (g->loops.n != 0 && !g->cabi)
+            own_strings(g);
         join_strings(g);
         mark_all(g);
         if (g->a->oom)

@@ -4016,6 +4016,7 @@ static int jh_poll(JSContext *ctx)
     JSJitCode *co = (JSJitCode *)fp[-1];
 
     if (ctx->interrupt_counter <= 0) {
+        ctx->rt->jit->own = NULL;           /* the handler may run code that reads the variable */
         if (unlikely(__js_poll_interrupts(ctx)))
             return 2;
         if (unlikely(co->early) && ++co->polls == JIT_EARLY_POLLS && !co->dead && co->b->jit->nearly < JIT_MAX_EARLY) {
@@ -4264,6 +4265,46 @@ static JSValue jit_add_var_slow(JSContext *ctx, JSValue a, JSValue b, JSValue *s
     return r;
 }
 static JSValue jh_add_cell(JSContext *ctx, JSValue a, JSValue b, JSVarRef *cell) { return jh_add_var(ctx, a, b, &cell->value); }
+
+/*
+ * `v += b` in a loop where nothing but the next turn reads `v` (own_strings): when `a` is the string this made in the turn before, only the
+ * variable has it, and it is made longer where it is. jh_own_none is called before the loop, which knows nothing of the string there is then.
+ */
+static JSValue jh_own_var(JSContext *ctx, JSValue a, JSValue b, JSValue *slot)
+{
+    JSJit *j = ctx->rt->jit;
+    JSString *q, *buf;
+    JSValue r;
+
+    if (likely(JS_VALUE_GET_TAG(a) == JS_TAG_STRING && JS_VALUE_GET_STRING(a) == j->own && JS_VALUE_GET_TAG(b) == JS_TAG_STRING)) {
+        const JSString *t = JS_VALUE_GET_STRING(b);
+        uint32_t n = t->len, len, wide;
+
+        q = j->own;
+        buf = ((JSStringSlice *)&q[1])->parent;
+        len = q->len;
+        wide = q->is_wide_char;
+        if (likely(t->is_wide_char == wide && buf->len == len && n <= buf->hash_next - len)) {
+            js_copy_short((uint8_t *)&buf[1] + ((size_t)len << wide), strv((JSString *)t), (size_t)n << wide);
+            buf->len = q->len = len + n;
+            return a;
+        }
+    }
+    r = jh_add_var(ctx, a, b, slot);
+    j->own = NULL;
+    if (JS_VALUE_GET_TAG(r) == JS_TAG_STRING && JS_VALUE_GET_TAG(*slot) == JS_TAG_STRING && JS_VALUE_GET_PTR(*slot) == JS_VALUE_GET_PTR(r)) {
+        q = JS_VALUE_GET_STRING(r);
+        if (q->kind == JS_STRING_KIND_SLICE && q->atom_type == 0 && JS_REF_COUNT(q) == 1 && !JS_GC_IN_ZCT(q)) {
+            const JSStringSlice *sl = (const JSStringSlice *)&q[1];
+
+            if (sl->start == 0 && sl->parent->hash == JIT_GROW_MARK && sl->parent->atom_type == 0 && sl->parent->len == q->len && q->hash == 0)
+                j->own = q;
+        }
+    }
+    return r;
+}
+static JSValue jh_own_cell(JSContext *ctx, JSValue a, JSValue b, JSVarRef *cell) { return jh_own_var(ctx, a, b, &cell->value); }
+static JSValue jh_own_none(JSContext *ctx) { ctx->rt->jit->own = NULL; return JS_UNDEFINED; }
 
 static JSValue jh_box_f64(double d) { return js_number(d); }
 static double jh_unbox_f64(JSValue v) { return JS_VALUE_GET_TAG(v) == JS_TAG_INT ? JS_VALUE_GET_INT(v) : JS_VALUE_GET_FLOAT64(v); }
@@ -4584,7 +4625,7 @@ static __attribute__((naked, noinline)) void jit_k_wide(void)
 static void js_jit_fill_helpers(JSJitHelper *h)
 {
 #define H(n, f) h[JH_##n] = (const void *)(f)
-    H(JOIN3, jh_join3); H(JOIN4, jh_join4); H(JOIN5, jh_join5); H(JOINN, jh_joinn); H(BINARY, jh_binary); H(STR_ADD, jh_str_add); H(STR_KEEP, jh_str_keep); H(ADD_VAR, jh_add_var); H(ADD_CELL, jh_add_cell); H(UNARY, jh_unary); H(COMPARE, jh_compare); H(TRUTHY, jh_truthy);
+    H(JOIN3, jh_join3); H(JOIN4, jh_join4); H(JOIN5, jh_join5); H(JOINN, jh_joinn); H(BINARY, jh_binary); H(STR_ADD, jh_str_add); H(STR_KEEP, jh_str_keep); H(ADD_VAR, jh_add_var); H(ADD_CELL, jh_add_cell); H(OWN_VAR, jh_own_var); H(OWN_CELL, jh_own_cell); H(OWN_NONE, jh_own_none); H(UNARY, jh_unary); H(COMPARE, jh_compare); H(TRUTHY, jh_truthy);
     H(GET_FIELD, jh_get_field); H(PUT_FIELD, jh_put_field); H(GET_ELEM, jh_get_elem); H(PUT_ELEM, jh_put_elem); H(GET_NAMED, jh_get_named); H(PUT_NAMED, jh_put_named);
     H(GET_GLOBAL, jh_get_global); H(PUT_GLOBAL, jh_put_global); H(GET_LENGTH, jh_get_length);
     H(CALL, jh_call); H(CALL_NATIVE, jh_call_native); H(ADOPT, jh_adopt); H(SAME_VALUE, jh_same_value); H(SUPER_GET, jh_super_get); H(GET_SUPER, jh_get_super); H(FOR_IN_NEXT, jh_for_in_next); H(FOR_IN_START, jh_for_in_start); H(CONSTRUCT, jh_construct); H(CALL_STUB, jh_call_stub); H(CTOR_STUB, jh_ctor_stub);

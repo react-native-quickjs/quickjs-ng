@@ -264,6 +264,7 @@ typedef struct JSJit {
     JSValue (*thunk)(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *argv, uint64_t count, const void *entry);
     const void *call_stub, *ctor_stub;
     JSJitHelper helper[JH_COUNT];
+    JSString *own;                  /* a string that only a variable has, which a running loop may make longer: jh_own_var; not counted, compared only */
     JJLayout lay;
     JJDec dec[256];
     uintptr_t stack_limit;          /* no compiled code is entered with the stack pointer below this */
