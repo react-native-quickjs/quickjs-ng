@@ -892,7 +892,8 @@ static int32_t take_fn(JSContext *ctx, JSJitJob *job, JSFunctionBytecode *b, int
     /* nothing was recorded, or code made on the assumption failed too often: what is not known then does not mean that it never ran */
     if ((b->jit != NULL && b->jit->ninval >= JIT_WARY) || b->jit == NULL || !b->jit->watched || (in->nfns != 0 && b->jit->seen < b->jit->nins && JIT_IS_PROF(b->jit->state) && b->jit->ninval == 0 && b->jit->ncold == 0)) {
         fn->flags |= JFN_AOT;
-        if (!self && (b->jit == NULL || b->jit->ninval < JIT_WARY))
+        /* a getter that only reads is not called by the interpreter: watching it never ends, and what it reads is noted where it is asked for */
+        if (!self && (b->jit == NULL || b->jit->ninval < JIT_WARY) && !regvm_trivial_getter(ctx->rt, b))
             job->co->early = 1;
     }
     return (int32_t)in->nfns++;

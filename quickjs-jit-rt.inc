@@ -162,6 +162,7 @@ typedef struct JSJitFn {
     uint16_t *ltypes[8];            /* what the frame held then */
     uint8_t nlate;                  /* times it was watched once more for a loop it had not come to before */
     uint8_t nearly;                 /* code made again because it was early */
+    uint8_t met_loop;               /* calls met in a loop that had code while the start had none (it wraps around) */
     uint8_t watched;                /* its runs were recorded; else `fb`, if there is one, only holds what code it was built into ran into */
     uint8_t ncold;                  /* code thrown away because it reached a place for the first time */
     uint8_t seeded;                 /* its feedback came from a profile, which says: */
@@ -2520,8 +2521,16 @@ static JSJitCode *js_jit_tick(JSContext *ctx, JSRegRun *f, const uint8_t *ip)
     if (jf->state != JIT_READY)
         return NULL;
     co = jit_frame_code(f, pc);
-    if (co != NULL)
+    if (co != NULL) {
+        /* Each call gets into it only at a poll, and polls come from the loop, not from the calls: a second call met here asks for code for the
+           function's start itself. */
+        if (!(f->flags & JIT_FLAG_TICKED)) {
+            f->flags |= JIT_FLAG_TICKED;
+            if (b->jit_opt == NULL && !jf->no_entry && ++jf->met_loop >= 2)
+                js_jit_request(ctx, b, 0, !jit_unframed(b), NULL);
+        }
         return co;
+    }
     if (!jf->seeded && jf->sup != 4 && jf->fb != NULL && jf->nlate < JIT_LATE && !(jf->fb[(uint32_t)b->regvm_len + 2 + pc] & 8)) {
         /* nothing is known about this loop: it was not reached while the function was watched */
         jf->nlate++;
