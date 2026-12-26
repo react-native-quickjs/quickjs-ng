@@ -53,7 +53,7 @@ static JSValue jit_call_light(JSContext *ctx, JSObject *co, JSValue this_obj, JS
     regvm_light_seal(rt, prev);
     if (unlikely(!jit_light_room(rt, b->regvm_light_need + 64)))
         return JS_ThrowStackOverflow(ctx);
-    nf = regvm_light_alloc(rt, &rt->jit->none, b, 0, 0);
+    nf = regvm_light_alloc(rt, &rt->jit->none, b, 0, 0, false);
     if (unlikely(nf == NULL))
         return JS_ThrowStackOverflow(ctx);
     up = regvm_light_head(prev);
