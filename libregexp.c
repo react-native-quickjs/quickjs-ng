@@ -2482,6 +2482,21 @@ static int re_parse_class_set_operand(REParseState *s, REStringList *cr, const u
     return 0;
 }
 
+/* Adds what get_class_atom gave, `c` or the set `cr1`, which is freed. */
+static int re_class_add_atom(REParseState *s, REStringList *cr, REStringList *cr1, uint32_t c)
+{
+    int ret;
+
+    if (c >= CLASS_RANGE_BASE) {
+        ret = re_string_list_op(cr, cr1, CR_OP_UNION);
+        re_string_list_free(cr1);
+        return ret;
+    }
+    if (s->ignore_case)
+        c = lre_canonicalize(c, s->is_unicode);
+    return cr_union_interval(&cr->cr, c, c);
+}
+
 static int re_parse_nested_class(REParseState *s, REStringList *cr, const uint8_t **pp)
 {
     const uint8_t *p;
@@ -2525,8 +2540,7 @@ static int re_parse_nested_class(REParseState *s, REStringList *cr, const uint8_
                         re_string_list_free(cr1);
                         goto invalid_class_range;
                     }
-                    /* Annex B: match '-' character */
-                    goto class_atom;
+                    goto class_dash;
                 }
                 c2 = get_class_atom(s, cr1, &p0, true);
                 if ((int)c2 < 0)
@@ -2536,8 +2550,18 @@ static int re_parse_nested_class(REParseState *s, REStringList *cr, const uint8_
                     if (s->is_unicode) {
                         goto invalid_class_range;
                     }
-                    /* Annex B: match '-' character */
-                    goto class_atom;
+                class_dash:
+                    /* Annex B: a set at either end of a range stands for itself, the '-' and the other end */
+                    if (re_class_add_atom(s, cr, cr1, c1) || cr_union_interval(&cr->cr, '-', '-'))
+                        goto memory_error;
+                    p++;
+                    c2 = get_class_atom(s, cr1, &p, true);
+                    if ((int)c2 < 0)
+                        goto fail;
+                    if (re_class_add_atom(s, cr, cr1, c2))
+                        goto memory_error;
+                    is_first = false;
+                    continue;
                 }
                 p = p0;
                 if (c2 < c1) {
