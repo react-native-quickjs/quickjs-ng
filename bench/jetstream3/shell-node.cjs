@@ -7,7 +7,7 @@
 
 /* JetStream's cli.js on node and bun. Run from the JetStream directory:
  *
- *   cd tools/benchmark/jetstream3/JetStream
+ *   cd bench/jetstream3/JetStream
  *   node ../shell-node.cjs -- --js3-assets=<dir> --no-prefetch --test=Air
  *
  * Gives the driver the shell it expects (print, printErr, readFile, read,

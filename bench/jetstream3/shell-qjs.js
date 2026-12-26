@@ -7,7 +7,7 @@
 
 /* JetStream's cli.js on qjs-bench --shell. Run from the JetStream directory:
  *
- *   cd tools/benchmark/jetstream3/JetStream
+ *   cd bench/jetstream3/JetStream
  *   qjs-bench --shell ../shell-qjs.js -- --js3-assets=<dir> --no-prefetch --test=Air
  *
  * qjs-bench --shell provides print, printErr, readFile, read, loadString,

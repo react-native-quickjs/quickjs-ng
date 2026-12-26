@@ -13,7 +13,7 @@
  *   native-call-bench <shape> <iterations>
  *
  * Runs exactly `iterations` calls of `shape` inside one hoisted-local loop and
- * exits. The caller (tools/benchmark) runs each shape at two iteration counts
+ * exits. The caller (bench/bench.mjs) runs each shape at two iteration counts
  * N1 < N2 and takes the SLOPE
  *
  *     instructions_per_iteration = (I(N2) - I(N1)) / (N2 - N1)

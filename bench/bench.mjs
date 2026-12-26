@@ -18,13 +18,11 @@ import {
   statSync,
 } from "node:fs";
 import { join, dirname, resolve, relative, basename } from "node:path";
-import { fileURLToPath } from "node:url";
-import * as device from "./lib/device.mjs";
-import * as hermes from "./lib/hermes.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import * as js3 from "./jetstream3/jetstream3.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const ROOT = resolve(HERE, "..", "..");
+const ROOT = resolve(HERE, "..");
 const WORKLOADS = join(HERE, "workloads");
 const OCTANE = join(HERE, "octane");
 const KERNELS = join(HERE, "kernels");
@@ -43,17 +41,17 @@ function scratchFile(stem, ext) {
   );
 }
 
-/* Every qjs row runs qjsc bytecode, the program an app ships: the file is
-   compiled once by the qjsc of the engine's own build (beside its qjs-bench,
-   or the host qjsc built with a device's flags) and cached by
+/* Every qjs row runs bytecode, the program an app ships: the file is
+   compiled once by the qjs-pack of the engine's own build (beside its
+   qjs-bench, or the one an engine of --extra names) and cached by
    tools/bytecode/bccache. Code a workload compiles at run time (eval, new
    Function) still compiles there, with the runtime's fast mode. Other engines
    take the source. */
 function qjscFor(engine) {
-  if (engine.device) return engine.device.qjsc;
-  const p = join(dirname(engine.bin), "qjsc");
+  if (engine.qjsc) return engine.qjsc;
+  const p = join(dirname(engine.bin), "qjs-pack");
   if (!existsSync(p))
-    fail(`no qjsc beside ${engine.bin}: build the qjsc target of that build`);
+    fail(`no qjs-pack beside ${engine.bin}: build the qjs-pack target of that build`);
   return p;
 }
 function toBytecode(engine, file) {
@@ -91,6 +89,7 @@ function parseArgs(argv) {
     n: null,
     ab_label: null,
     device: false,
+    extra: null,
     startup_source: false,
     ab_only: false,
     ab_baseline: null,
@@ -115,6 +114,7 @@ function parseArgs(argv) {
     else if (a === "--mem") out.mem = true;
     else if (a === "--no-mem") out.no_mem = true;
     else if (a === "--device") out.device = true;
+    else if (a === "--extra") out.extra = argv[++i];
     else if (a === "--startup-source") out.startup_source = true;
     else if (a === "--reps") out.reps = Math.max(1, Number(argv[++i]));
     else if (a === "--min-ms") {
@@ -141,16 +141,16 @@ function usage() {
   console.log(`usage: bench.mjs [suites...] [options]
 
 suites:
-  react minireact rn primitives data strings surface suspense modern arrayholes jsonparse
-  octane jetstream3 compiler jit calls startup
+  react minireact ic primitives data strings surface suspense modern arrayholes jsonparse
+  prosemirror octane jetstream3 compiler jit calls startup
 
 options:
   --rows a,b,c         only run rows matching (substring)
   --skip a,b,c         exclude rows matching
   --all                include the octane rows held back by default, and the
                        jetstream3 workloads outside JetStream's default set
-  --engine E           add an engine (qjs always added): hermes, or for
-                       jetstream3 only: regvm (build-regvm/qjs-bench), node
+  --engine E           add an engine (qjs always added): one of --extra, or
+                       for jetstream3 only: regvm (build-regvm/qjs-bench), node
                        (the generated per-workload entry, main context),
                        node-shell (cli.js in node:vm contexts),
                        bun, bun-aot (bun build --compile --bytecode shell),
@@ -162,7 +162,7 @@ options:
   --reps N             process reps (default 1)
   --min-ms N           workload calibration floor (default 100)
   --scale N            multiply every workload's n (default 1)
-  --n N                one-shot for startup: bundle path (timed as its qjsc
+  --n N                one-shot for startup: bundle path (timed as its
                        bytecode; --startup-source times the source instead)
   --mem / --no-mem     capture/don't capture engine memory per row
   --save [file]        record to baseline
@@ -173,7 +173,8 @@ options:
   --partial FILE       append each finished row/engine result to FILE as one JSON line
                        (default with --json and stdout redirected to X.json: X.partial.jsonl)
   --list               list rows and exit
-  --device             run on a connected Android device
+  --extra FILE         a module with more suites and engines (see README.md)
+  --device             run on the device that the module of --extra knows
   -h, --help           this help
 
 octane rows reported by default exclude splay, gbemu, regexp and pdfjs, which
@@ -185,7 +186,6 @@ const SUITES = [
   { kind: "workload", name: "react", file: "10-react.js" },
   { kind: "workload", name: "minireact", file: "11-minireact.js" },
   { kind: "workload", name: "ic", file: "15-inline-caches.js" },
-  { kind: "workload", name: "rn", file: "20-rn-props.js" },
   { kind: "workload", name: "arrayholes", file: "25-array-holes.js" },
   { kind: "workload", name: "primitives", file: "30-primitives.js" },
   { kind: "workload", name: "data", file: "40-data.js" },
@@ -203,6 +203,20 @@ const SUITES = [
   { kind: "startup", name: "startup" },
 ];
 
+/* What --extra adds: suites, engines by name, and a device; README.md has the
+   interface. */
+let extra = {};
+async function loadExtra(args) {
+  if (args.extra) {
+    extra = (await import(pathToFileURL(resolve(args.extra)).href)).default;
+    for (const s of extra.suites || []) {
+      if (SUITES.some((x) => x.name === s.name))
+        fail(`--extra: there is a suite ${s.name} already`);
+      SUITES.push({ kind: "workload", ...s, file: resolve(dirname(args.extra), s.file) });
+    }
+  }
+}
+
 function selectedSuites(args) {
   const reqs = (args.suites.length ? args.suites : []).concat(args._);
   if (reqs.length === 0) return SUITES.slice();
@@ -219,7 +233,7 @@ function allRows(suites) {
   const out = [];
   for (const s of suites) {
     if (s.kind === "workload") {
-      const text = readFileSync(join(WORKLOADS, s.file), "utf8");
+      const text = readFileSync(resolve(WORKLOADS, s.file), "utf8");
       for (const m of text.matchAll(
         /bench\(\{[\s\S]{0,120}?name:\s*['"]([^'"]+)['"]/g,
       ))
@@ -329,12 +343,12 @@ function binPath(name) {
   );
   execFileSync(
     "cmake",
-    ["-B", join(ROOT, "build-release"), "-DCMAKE_BUILD_TYPE=Release"],
+    ["-S", ROOT, "-B", join(ROOT, "build-release"), "-DCMAKE_BUILD_TYPE=Release", "-DQJS_BUILD_TOOLS=ON"],
     { stdio: "inherit" },
   );
   execFileSync(
     "cmake",
-    ["--build", join(ROOT, "build-release"), "-j8", "--target", name],
+    ["--build", join(ROOT, "build-release"), "-j8", "--target", name, "qjs-pack"],
     { stdio: "inherit" },
   );
   const p = join(ROOT, "build-release", name);
@@ -344,9 +358,7 @@ function binPath(name) {
 
 const MB = 64 * 1024 * 1024;
 function launch(engine, argv, opts = {}) {
-  if (engine.device && engine.kind === "hermes")
-    return device.deviceHermesRun(engine.device.hermes, argv);
-  if (engine.device) return device.deviceRun(engine.device.qjs, argv);
+  if (engine.launch) return engine.launch(argv);
   return spawnSync(engine.bin, argv, {
     encoding: "utf8",
     maxBuffer: MB,
@@ -354,7 +366,7 @@ function launch(engine, argv, opts = {}) {
   });
 }
 
-function enginesFromArgs(args, hermesHost) {
+async function enginesFromArgs(args) {
   const out = [];
   const hasAb = args.ab.length > 0;
   if (!hasAb)
@@ -365,14 +377,12 @@ function enginesFromArgs(args, hermesHost) {
     out.push({ id: m[1], bin: resolve(m[2]), kind: "qjs", extra: [] });
   }
   for (const e of args.engines) {
-    if (e === "hermes") {
-      const h =
-        process.env.HERMES_BIN ||
-        hermesHost?.hermes ||
-        "/Users/ammarahmed/Work/hermes/hermes/build_release/bin/hermes";
-      if (h && existsSync(h))
-        out.push({ id: "hermes", bin: h, kind: "hermes", extra: ["-O"] });
-      else console.error(`bench: hermes not found at ${h}, skipping`);
+    if (extra.engines?.[e]) {
+      try {
+        out.push({ id: e, kind: "source", extra: [], ...(await extra.engines[e](args)) });
+      } catch (err) {
+        console.error(`bench: ${e} is left out: ${err.message}`);
+      }
     } else if (e === "qjs") {
       /* already handled */
     } else if (e === "regvm") {
@@ -380,7 +390,7 @@ function enginesFromArgs(args, hermesHost) {
         process.env.QJS_REGVM_BENCH || join(ROOT, "build-regvm", "qjs-bench");
       if (!existsSync(p))
         fail(
-          `regvm engine not built: cmake -B build-regvm -DQJS_REGVM=ON && cmake --build build-regvm --target qjs-bench`,
+          `regvm engine not built: cmake -B build-regvm -DCMAKE_BUILD_TYPE=Release -DQJS_BUILD_TOOLS=ON -DCMAKE_C_COMPILER=clang "-DCMAKE_C_FLAGS=-DQJS_REGVM=1 -DQJS_NAN_BOXING64=1" && cmake --build build-regvm --target qjs-bench qjs-pack`,
         );
       out.push({ id: "regvm", bin: p, kind: "qjs", extra: [] });
     } else if (e === "node") {
@@ -441,7 +451,7 @@ function geomean(xs) {
 }
 
 function runWorkload(suite, row, engine, args, baselineIters) {
-  const src = readFileSync(join(WORKLOADS, suite.file), "utf8");
+  const src = readFileSync(resolve(WORKLOADS, suite.file), "utf8");
   const harness = readFileSync(HARNESS, "utf8");
   const tail = "__BENCH_REPORT__();";
   const pinnedMap = baselineIters || {};
@@ -461,7 +471,7 @@ function runWorkload(suite, row, engine, args, baselineIters) {
     input = toBytecode(engine, tmp);
   } catch (e) {
     spawnSync("rm", [tmp], { stdio: "ignore" });
-    return { error: `qjsc: ${String(e.message || e).slice(0, 200)}` };
+    return { error: `qjs-pack: ${String(e.message || e).slice(0, 200)}` };
   }
   const argv = engine.extra.concat(wantMem ? ["--mem"] : [], [input]);
   const p = launch(engine, argv);
@@ -516,7 +526,7 @@ function runOctane(suite, row, engine, args) {
   try {
     input = toBytecode(engine, file);
   } catch (e) {
-    return { error: `qjsc: ${String(e.message || e).slice(0, 200)}` };
+    return { error: `qjs-pack: ${String(e.message || e).slice(0, 200)}` };
   }
   const argv = engine.extra.concat(["--stats"], wantMem ? ["--mem"] : [], [
     input,
@@ -561,8 +571,8 @@ function runJetStream3(suite, row, engine, args) {
   let mf = null;
   let mem = null;
   const wantMem = engine.kind === "qjs" && !args.no_mem;
-  if (engine.kind === "qjs" && !engine.device) {
-    /* The workload's scripts run from qjsc bytecode: each is compiled from
+  if (engine.kind === "qjs" && !engine.launch) {
+    /* The workload's scripts run from bytecode: each is compiled from
        the JetStream directory under the name the driver loads it by (so the
        bytecode carries the same file names), and the shim's load() reads
        the manifest. */
@@ -584,7 +594,7 @@ function runJetStream3(suite, row, engine, args) {
         ).trim();
       }
     } catch (e) {
-      return { error: `qjsc: ${String(e.message || e).slice(0, 200)}` };
+      return { error: `qjs-pack: ${String(e.message || e).slice(0, 200)}` };
     }
     mf = scratchFile(`js3-${row}`, ".json");
     writeFileSync(mf, JSON.stringify(manifest));
@@ -677,7 +687,7 @@ function runKernels(suite, row, engine, args) {
     input = toBytecode(engine, tmp);
   } catch (e) {
     spawnSync("rm", [tmp], { stdio: "ignore" });
-    return { error: `qjsc: ${String(e.message || e).slice(0, 200)}` };
+    return { error: `qjs-pack: ${String(e.message || e).slice(0, 200)}` };
   }
   const argv = engine.extra.concat(wantMem ? ["--mem"] : [], [input]);
   const p = launch(engine, argv, { timeout: 300000 });
@@ -723,14 +733,12 @@ function runKernels(suite, row, engine, args) {
 }
 
 function runCalls(suite, row, engine, args) {
-  const bench = engine.device
-    ? engine.device.calls
-    : binPath("native-call-bench");
+  const bench = engine.launchCalls ? null : binPath("native-call-bench");
   const N1 = 100000,
     N2 = 1000000;
   function timeAt(n) {
-    const p = engine.device
-      ? device.deviceCallRun(bench, [row, String(n)])
+    const p = engine.launchCalls
+      ? engine.launchCalls([row, String(n)])
       : spawnSync(bench, [row, String(n)], {
           encoding: "utf8",
           maxBuffer: 64 * 1024 * 1024,
@@ -757,7 +765,7 @@ function runStartup(suite, row, engine, args, baselineIters) {
     try {
       input = toBytecode(engine, args.n);
     } catch (e) {
-      return { error: `qjsc: ${String(e.message || e).slice(0, 200)}` };
+      return { error: `qjs-pack: ${String(e.message || e).slice(0, 200)}` };
     }
   }
   for (let i = 0; i < (args.reps > 1 ? args.reps : 5); i++) {
@@ -794,6 +802,7 @@ async function main() {
     usage();
     return;
   }
+  await loadExtra(args);
   if (args.list) {
     const suites = selectedSuites(args);
     const rows = allRows(suites);
@@ -807,24 +816,12 @@ async function main() {
     return;
   }
 
-  let hermesHost = null;
-  if (args.engines.includes("hermes") && !process.env.HERMES_BIN) {
-    try {
-      hermesHost = await hermes.ensureHostHermes();
-    } catch (err) {
-      console.error(`bench: hermes unavailable: ${err.message}`);
-    }
-  }
-  const engines = enginesFromArgs(args, hermesHost);
+  const engines = await enginesFromArgs(args);
   if (args.device) {
+    if (!extra.device) fail("--device needs a module that knows one (--extra)");
     try {
-      const built = device.crossBuild(join(ROOT, "engine", "quickjs-ng"));
-      for (const e of engines) if (e.kind === "qjs") e.device = built;
-      if (args.engines.includes("hermes")) {
-        const androidHermes = await hermes.ensureAndroidHermes();
-        const he = engines.find((e) => e.kind === "hermes");
-        if (he) he.device = { hermes: androidHermes };
-      }
+      const built = await extra.device(ROOT);
+      for (const e of engines) if (e.kind === "qjs") Object.assign(e, built);
     } catch (err) {
       fail(`device: ${err.message}`);
     }
@@ -895,7 +892,7 @@ async function main() {
           `\r[${++counter}/${total}] ${s.name} on ${e.id}   `,
         );
         const r0 =
-          e.kind !== "qjs" && e.kind !== "hermes"
+          e.kind !== "qjs" && e.kind !== "source"
             ? { error: `${e.id} runs the jetstream3 suite only` }
             : run(suite, null, e, args, pinned);
         if (r0.error) {
@@ -921,7 +918,7 @@ async function main() {
             `\r[${++counter}/${total}] ${r.id} on ${e.id}   `,
           );
           perEngine[e.id][r.id] =
-            suite.kind !== "jetstream3" && e.kind !== "qjs" && e.kind !== "hermes"
+            suite.kind !== "jetstream3" && e.kind !== "qjs" && e.kind !== "source"
               ? { error: `${e.id} runs the jetstream3 suite only` }
               : run(suite, r.name, e, args, pinned);
           notePartial(r.id, e.id, perEngine[e.id][r.id]);

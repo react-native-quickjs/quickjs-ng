@@ -20,7 +20,7 @@
  * re-serialized JSON) so a wrong result is an error, not a number.
  *
  * This file is concatenated after the vendored module loader by build.mjs and
- * becomes tools/benchmark/workloads/95-prosemirror.js.  Globals provided by
+ * becomes bench/workloads/95-prosemirror.js.  Globals provided by
  * the loader: OrderedMap, PM (prosemirror-model), schemaBasic.
  */
 
