@@ -924,7 +924,7 @@ typedef struct JReloc { uint32_t pos; uint32_t helper; } JReloc;
 /* An atom among the operands of a helper is marked, so that code for another process can tell it from a number. */
 #define JJ_ATOM(a) ((uint64_t)1 << 62 | (uint32_t)(a))
 #define NF_BITS 0x40                /* of J_ICMP, J_LCMP in WebAssembly code: `in[0] & in[1]` is compared with 0 */
-#define NF_FUSED 0x80               /* of a select: the comparison before it is only made to set the flags */
+#define JJ_SEL_FUSED 1              /* aux of a select: the comparison before it is only made to set the flags */
 #define JJ_IS_ATOM(v) ((uint64_t)(v) >> 62 == 1)
 /* The same for a number that may need more than 32 bits, which without the mark is an address. */
 #define JJ_NUM(v) ((uint64_t)1 << 63 | (uint64_t)(v))
@@ -1102,6 +1102,7 @@ static inline int jj_counted(const JNode *n)
 /* ---- entry points of the parts ---- */
 int jj_build(JGraph *g, JJInput *in);
 void jj_passes(JGraph *g);
+void jj_join_selects(JGraph *g);
 int jj_regalloc(JGraph *g, JAlloc *al);
 int jj_vectorize(JGraph *g);         /* loops over arrays (quickjs-jit-vec.c) */
 int jj_lower(JGraph *g, JAlloc *al, JJOutput *out);

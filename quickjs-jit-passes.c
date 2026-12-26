@@ -3970,6 +3970,8 @@ again:
         typed_loads(g);
         number_stores(g);
         quiet_polls(g);
+        if (!g->failed && !g->a->oom)
+            jj_join_selects(g);
         if (g->loops.n != 0 && !in->novec)
             jj_vectorize(g);
         polls_by_counter(g);
@@ -3983,6 +3985,8 @@ again:
         return 0;
     }
     memset(&al, 0, sizeof(al));
+    if (!g->failed && !a->oom)
+        jj_join_selects(g);
     if (g->failed || a->oom || !jj_regalloc(g, &al)) {
         if (g->nvec != 0) {
             /* once more without vectors */

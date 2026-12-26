@@ -4073,7 +4073,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
             for (s = cmp; s != last; s = jj_at(l->g, s)->next)
                 part |= s == n;
         if (x->next != JN_NONE && jj_at(l->g, x->next)->op == J_LSEL && jj_at(l->g, x->next)->in[0] == n)
-            part |= jj_at(l->g, x->next)->flags & NF_FUSED;
+            part |= jj_at(l->g, x->next)->aux == JJ_SEL_FUSED;
         if (part)
             break;
         if (x->op == J_FCMP) {
@@ -5076,7 +5076,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         JNode *cn = jj_at(l->g, x->in[0]);
         uint32_t end;
 
-        if (x->flags & NF_FUSED) {
+        if (x->aux == JJ_SEL_FUSED) {
             if (cn->op == J_FCMP && x->rep == R_F64 && (cn->aux == JCC_LT || cn->aux == JCC_GT) && cn->in[0] == x->in[1] && cn->in[1] == x->in[2]) {
                 d = fdst(l, n, JF_S0);
                 ja_fpick(A, cn->aux == JCC_GT, d, fpr(l, x->in[1], JF_S0), fpr(l, x->in[2], JF_S1));
