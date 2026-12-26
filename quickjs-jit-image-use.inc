@@ -717,8 +717,10 @@ static int im_place(JSJitImage *M, JSContext *ctx, JSFunctionBytecode *b, uint32
     uint32_t n, i, k, f[4];
     int ok = 1;
 
+#if QJS_JIT_DEBUG
     if (J->max >= 0 && M->ninst >= (uint32_t)J->max)      /* QJS_JIT_MAX: to find the piece that does something wrong */
         return 0;
+#endif
     if (M->whole[no] == 0)
         M->whole[no] = im_hash(im_hash(1, code, e->code_len), M->rec + e->rec_at, e->rec_len) == e->sum ? 1 : 2;
     if (M->whole[no] == 2) {

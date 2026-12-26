@@ -33,7 +33,7 @@ linked() {
     TMPDIR=$b bash tests/jit/linked.sh "$b/qjs" "$objs" && TMPDIR=$b GUARD=--guard sh tests/wasm/linked.sh "$b/qjs" "$b/qjswasmc-$cpu" "$objs"
 }
 build() { # CONFIGURATION
-    local flags="$regvm" target= asan="-DCMAKE_C_FLAGS_RELEASE= -DQJS_ENABLE_ASAN=ON -DQJS_ENABLE_UBSAN=ON"
+    local flags="$regvm" target= asan="-DQJS_ENV_VARS=ON -DCMAKE_C_FLAGS_RELEASE= -DQJS_ENABLE_ASAN=ON -DQJS_ENABLE_UBSAN=ON"
     local extras="-DQJS_INTL=system -DQJS_BUILD_TEXT_ENCODING=ON -DQJS_BUILD_CDP=ON -DQJS_BUILD_NAPI=ON -DQJS_BUILD_TOOLS=ON -DQJS_BUILD_MODULE_TESTS=ON"
     case $1 in
         stack) flags=; set --;;
@@ -47,12 +47,13 @@ build() { # CONFIGURATION
         jit-asan) flags="$regvm -O1 -g1 -Xclang -mllvm -Xclang -asan-stack=0"; set -- -DCMAKE_C_FLAGS_RELEASE= -DQJS_ENABLE_ASAN=ON -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON;;
         # values of two words, with the debugger
         register-plain) flags=-DQJS_REGVM=1; set --;;
-        jit) set -- -DQJS_JIT=ON -DQJS_WASM=ON;;
+        # the compilers as a program ships them; the variables of the environment are for the tests
+        jit) set -- -DQJS_JIT=ON -DQJS_WASM=ON -DQJS_ENV_VARS=ON;;
         # assertions, the verifier, forced exits and all of WebAssembly
         jit-checks) set -- -DCMAKE_C_FLAGS_RELEASE=-O2 -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON -DQJS_WASM_GC=ON;;
         jit-minimal) set -- -DQJS_JIT=ON -DQJS_JIT_BASELINE=OFF -DQJS_WASM=ON -DQJS_WASM_SIMD=OFF -DQJS_WASM_GUARD=OFF;;
         # with the interface for hosts such as a browser or a server (quickjs-embed.h)
-        embed) set -- -DQJS_EMBED=ON -DQJS_JIT=ON -DQJS_WASM=ON;;
+        embed) set -- -DQJS_ENV_VARS=ON -DQJS_EMBED=ON -DQJS_JIT=ON -DQJS_WASM=ON;;
         embed-asan) flags="$regvm -O1 -g1"; set -- $asan -DQJS_EMBED=ON;;
         # only code compiled beforehand, as an app has it where the system allows no other
         ahead) set -- -DQJS_JIT=ON -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON;;
@@ -106,6 +107,7 @@ for name in "$@"; do
             run "interface for hosts" "$b/embed-host-test$exe";;
         *) basic;;
     esac
+    if [ "$name-$sys" = jit-Linux ]; then run "code linked into a program" linked; fi
     if [ "$name" = jit ] && [ -d test262/test ]; then run "test262" "$b/run-test262" -m -c test262.conf -a -t "$jobs"; fi
 done
 [ $bad = 0 ] && echo "all passed in $SECONDS s"
