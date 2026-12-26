@@ -9,13 +9,13 @@ let s = 0;
 for (let i = 0; i < 300; i++) s = (s + sum(list)) % 1000003;
 out.push(s, reads, writes);
 /* one of them gets other code, one loses its getter, one throws, one is a plain value now */
-Object.defineProperty(list[7], 'a', { get: () => 1000, configurable: true });
+Object.defineProperty(list[7], 'a', { get: () => 1000, set() {}, configurable: true });
 s = 0; for (let i = 0; i < 50; i++) s = (s + sum(list)) % 1000003; out.push(s);
 Object.defineProperty(list[9], 'a', { get: undefined, set() {}, configurable: true });
 out.push(String(sum(list)));
 Object.defineProperty(list[9], 'a', { value: 5, writable: true });
 out.push(sum(list));
-Object.defineProperty(list[11], 'b', { get() { throw new Error('b' + this.id); } });
+Object.defineProperty(list[11], 'b', { get() { throw new Error('b' + this.id); }, set() {} });
 try { sum(list); } catch (e) { out.push(e.message); }
 /* a literal with accessors, made again and again */
 function lit(i) { let v = i; return { get p() { return v; }, set p(x) { v = x + this.k; }, k: i & 3 }; }
@@ -28,7 +28,7 @@ function q(l) { let s = 0; for (const o of l) s += o.q; return s; }
 for (let i = 0; i < 300; i++) s = (s + q(same)) % 1000003; out.push(s);
 let threw = 0;
 function strict(o) { 'use strict'; try { o.q = 1; } catch (e) { threw++; } }
-function sloppy(o) { o.q = 1; }
+const sloppy = new Function('o', 'o.q = 1');
 for (let i = 0; i < 20000; i++) { strict(same[i % 100]); sloppy(same[i % 100]); } out.push(threw);
 const size = Object.getOwnPropertyDescriptor(Map.prototype, 'size').get;
 const maps = Array.from({ length: 50 }, (_, i) => Object.defineProperty(new Map([[i, i]]), 'n', { get: size, configurable: true }));
