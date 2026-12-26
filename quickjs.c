@@ -74473,8 +74473,9 @@ static int resolve_scope_private_field1(JSContext *ctx,
             var_kind = fd->vars[idx].var_kind;
             if (is_ref) {
                 capture_var(fd, &fd->vars[idx]);
+                /* a function that is parsed later, and code of eval, have to know what the name is */
                 idx = get_closure_var(ctx, s, fd, JS_CLOSURE_LOCAL, idx, var_name,
-                                      true, true, JS_VAR_NORMAL);
+                                      true, true, var_kind);
                 if (idx < 0)
                     return -1;
             }
