@@ -3810,6 +3810,8 @@ static uint32_t compare(JB *jb, int sub, uint32_t a, uint32_t b)
         /* a virtual object equals only itself */
         a = jb_res(jb, a);
         b = jb_res(jb, b);
+        if (a == b && (jj_at(g, a)->rep == R_I32 || (jj_at(g, a)->rep != R_F64 && !(ta & JT_NUM))))
+            return jb_bool(jb, cc == JCC_EQ);       /* NaN is a number */
         if (jj_at(g, a)->op == J_VOBJ || jj_at(g, b)->op == J_VOBJ) {
             if (a == b)
                 return jb_bool(jb, cc == JCC_EQ);
@@ -3831,6 +3833,8 @@ static uint32_t compare(JB *jb, int sub, uint32_t a, uint32_t b)
             int never = 0;
             uint32_t x = one_char(jb, a, &never), y = one_char(jb, b, &never);
 
+            if (x != JN_NONE && x == y)
+                return jb_bool(jb, cc == JCC_EQ);
             if (x != JN_NONE && y != JN_NONE)
                 return jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, jj_is_const(jj_at(g, x)) ? y : x, jj_is_const(jj_at(g, x)) ? x : y, JN_NONE, (uint32_t)cc);
             if (never && (x != JN_NONE || y != JN_NONE))
