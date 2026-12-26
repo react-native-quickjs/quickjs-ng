@@ -109546,6 +109546,19 @@ static JSValue js_array_toString(JSContext *ctx, JSValueConst this_val,
     return ret;
 }
 
+/* The characters `join` writes for a value that is no string, without calling anything of the program: how many, or -1 when the value is another one. */
+static int js_join_short(JSValueConst v, char *buf)
+{
+    switch (JS_VALUE_GET_TAG(v)) {
+    case JS_TAG_INT: return (int)i32toa(buf, JS_VALUE_GET_INT(v));
+    case JS_TAG_UNDEFINED: case JS_TAG_NULL: return 0;
+    case JS_TAG_BOOL:
+        memcpy(buf, JS_VALUE_GET_BOOL(v) ? "true" : "false", 5);
+        return JS_VALUE_GET_BOOL(v) ? 4 : 5;
+    default: return -1;
+    }
+}
+
 /* The join of a dense array that holds only strings: no element read or conversion runs user code, so the result is allocated once at its final
    size. 'sep' is the separator, NULL for the one 8-bit character 'c'. JS_UNDEFINED when the array is another kind, or the result is empty or
    too long: nothing was done. */
@@ -109555,6 +109568,7 @@ static JSValue js_array_join_strings(JSContext *ctx, JSObject *ap, int64_t n, JS
     const JSValue *tab;
     int64_t i, len;
     int wide, k, pos;
+    char num[16];
 
     if (ap->class_id != JS_CLASS_ARRAY || !ap->fast_array || n <= 0 || ap->u.array.count != n)
         return JS_UNDEFINED;
@@ -109566,11 +109580,15 @@ static JSValue js_array_join_strings(JSContext *ctx, JSObject *ap, int64_t n, JS
     wide = n > 1 && sep && sep->is_wide_char;
     len = (n - 1) * (sep ? (int64_t)sep->len : 1);
     for (i = 0; i < n; i++) {
-        if (JS_VALUE_GET_TAG(tab[i]) != JS_TAG_STRING)
+        if (likely(JS_VALUE_GET_TAG(tab[i]) == JS_TAG_STRING)) {
+            p = JS_VALUE_GET_STRING(tab[i]);
+            len += p->len;
+            wide |= p->is_wide_char;
+        } else if ((k = js_join_short(tab[i], num)) < 0) {
             return JS_UNDEFINED;
-        p = JS_VALUE_GET_STRING(tab[i]);
-        len += p->len;
-        wide |= p->is_wide_char;
+        } else {
+            len += k;
+        }
     }
     if (len <= 0 || len > JS_STRING_LEN_MAX)
         return JS_UNDEFINED;
@@ -109579,6 +109597,18 @@ static JSValue js_array_join_strings(JSContext *ctx, JSObject *ap, int64_t n, JS
         return JS_EXCEPTION;
     pos = 0;
     for (i = 0; i < 2 * n - 1; i++) {
+        if (!(i & 1) && unlikely(JS_VALUE_GET_TAG(tab[i >> 1]) != JS_TAG_STRING)) {
+            int m = js_join_short(tab[i >> 1], num);
+
+            for (k = 0; k < m; k++) {
+                if (wide)
+                    str16(str)[pos + k] = (uint8_t)num[k];
+                else
+                    str8(str)[pos + k] = (uint8_t)num[k];
+            }
+            pos += m;
+            continue;
+        }
         p = i & 1 ? sep : JS_VALUE_GET_STRING(tab[i >> 1]);
         if (!p) {
             if (wide)
