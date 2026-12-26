@@ -76,7 +76,7 @@ struct ExternalInfo;
 /*
  * RNQJS-FIX(ref-finalizer-link): `finalizerInfo` and `ExternalInfo::owningRef`
  * are a MUTUAL, nullable pair. See the long comment above
- * rnqjs_run_finalizer_once. `linked` records whether this ref is currently on
+ * qjs_run_finalizer_once. `linked` records whether this ref is currently on
  * env->referencesList, so that removal is idempotent rather than corrupting
  * the list on a second delete.
  */
@@ -168,7 +168,7 @@ typedef struct napi_env__ {
      * already been destroyed by the collector and whose user callback has NOT
      * been run yet, because running it inside quickjs's class finalizer is a
      * use-after-free. Owned outright by the env: drained and freed at the next
-     * safe point. See the comment above rnqjs_defer_finalizer. */
+     * safe point. See the comment above qjs_defer_finalizer. */
     LIST_HEAD(, ExternalInfo)
             deferredFinalizers;
     /* RNQJS-FIX(finalizer-off-gc): the same queue for external ARRAYBUFFER and
@@ -184,7 +184,7 @@ typedef struct napi_env__ {
     ExternalInfo *gcAfter;
     int64_t usedMemory;
     /* node_api.h state: host, cleanup hooks, thread-safe functions
-     * (rnqjs_node_api.inc). */
+     * (qjs_node_api.inc). */
     void *nodeApi;
 } napi_env__;
 
@@ -207,79 +207,79 @@ typedef struct napi_runtime__ {
  */
 #include "cutils.h"
 
-#define RNQJS_ENV_SLOTS 64
+#define QJS_ENV_SLOTS 64
 typedef struct RnqjsEnvSlot {
     JSRuntime *rt;
     JSContext *ctx;
     napi_env env;
 } RnqjsEnvSlot;
-static RnqjsEnvSlot rnqjs_env_slots[RNQJS_ENV_SLOTS];
-static js_once_t rnqjs_env_once = JS_ONCE_INIT;
-static js_mutex_t rnqjs_env_lock;
+static RnqjsEnvSlot qjs_env_slots[QJS_ENV_SLOTS];
+static js_once_t qjs_env_once = JS_ONCE_INIT;
+static js_mutex_t qjs_env_lock;
 #if defined(_MSC_VER) && !defined(__clang__)
-#define RNQJS_THREAD_LOCAL __declspec(thread)
+#define QJS_THREAD_LOCAL __declspec(thread)
 #else
-#define RNQJS_THREAD_LOCAL _Thread_local
+#define QJS_THREAD_LOCAL _Thread_local
 #endif
-static RNQJS_THREAD_LOCAL JSContext *rnqjs_env_last_ctx;
-static RNQJS_THREAD_LOCAL napi_env rnqjs_env_last;
-static volatile int rnqjs_env_generation;
-static RNQJS_THREAD_LOCAL int rnqjs_env_last_generation;
+static QJS_THREAD_LOCAL JSContext *qjs_env_last_ctx;
+static QJS_THREAD_LOCAL napi_env qjs_env_last;
+static volatile int qjs_env_generation;
+static QJS_THREAD_LOCAL int qjs_env_last_generation;
 
-static void rnqjs_env_lock_init(void) {
-    js_mutex_init(&rnqjs_env_lock);
+static void qjs_env_lock_init(void) {
+    js_mutex_init(&qjs_env_lock);
 }
 
-static void rnqjs_env_register(JSRuntime *rt, JSContext *ctx, napi_env env) {
+static void qjs_env_register(JSRuntime *rt, JSContext *ctx, napi_env env) {
     int i, free_slot = -1;
-    js_once(&rnqjs_env_once, rnqjs_env_lock_init);
-    js_mutex_lock(&rnqjs_env_lock);
-    for (i = 0; i < RNQJS_ENV_SLOTS; i++) {
-        if (rnqjs_env_slots[i].rt == rt) { free_slot = i; break; }
-        if (free_slot < 0 && rnqjs_env_slots[i].rt == NULL) free_slot = i;
+    js_once(&qjs_env_once, qjs_env_lock_init);
+    js_mutex_lock(&qjs_env_lock);
+    for (i = 0; i < QJS_ENV_SLOTS; i++) {
+        if (qjs_env_slots[i].rt == rt) { free_slot = i; break; }
+        if (free_slot < 0 && qjs_env_slots[i].rt == NULL) free_slot = i;
     }
     assert(free_slot >= 0 && "too many live node-api environments");
     if (free_slot >= 0) {
-        rnqjs_env_slots[free_slot].rt = rt;
-        rnqjs_env_slots[free_slot].ctx = ctx;
-        rnqjs_env_slots[free_slot].env = env;
+        qjs_env_slots[free_slot].rt = rt;
+        qjs_env_slots[free_slot].ctx = ctx;
+        qjs_env_slots[free_slot].env = env;
     }
-    rnqjs_env_generation++;
-    js_mutex_unlock(&rnqjs_env_lock);
+    qjs_env_generation++;
+    js_mutex_unlock(&qjs_env_lock);
 }
 
-static void rnqjs_env_unregister(JSRuntime *rt) {
+static void qjs_env_unregister(JSRuntime *rt) {
     int i;
-    js_once(&rnqjs_env_once, rnqjs_env_lock_init);
-    js_mutex_lock(&rnqjs_env_lock);
-    for (i = 0; i < RNQJS_ENV_SLOTS; i++)
-        if (rnqjs_env_slots[i].rt == rt) {
-            rnqjs_env_slots[i].rt = NULL;
-            rnqjs_env_slots[i].ctx = NULL;
-            rnqjs_env_slots[i].env = NULL;
+    js_once(&qjs_env_once, qjs_env_lock_init);
+    js_mutex_lock(&qjs_env_lock);
+    for (i = 0; i < QJS_ENV_SLOTS; i++)
+        if (qjs_env_slots[i].rt == rt) {
+            qjs_env_slots[i].rt = NULL;
+            qjs_env_slots[i].ctx = NULL;
+            qjs_env_slots[i].env = NULL;
         }
-    rnqjs_env_generation++;
-    js_mutex_unlock(&rnqjs_env_lock);
+    qjs_env_generation++;
+    js_mutex_unlock(&qjs_env_lock);
 }
 
-static napi_env rnqjs_env_of_rt(JSRuntime *rt) {
+static napi_env qjs_env_of_rt(JSRuntime *rt) {
     int i;
     napi_env env = NULL;
-    js_once(&rnqjs_env_once, rnqjs_env_lock_init);
-    js_mutex_lock(&rnqjs_env_lock);
-    for (i = 0; i < RNQJS_ENV_SLOTS; i++)
-        if (rnqjs_env_slots[i].rt == rt) { env = rnqjs_env_slots[i].env; break; }
-    js_mutex_unlock(&rnqjs_env_lock);
+    js_once(&qjs_env_once, qjs_env_lock_init);
+    js_mutex_lock(&qjs_env_lock);
+    for (i = 0; i < QJS_ENV_SLOTS; i++)
+        if (qjs_env_slots[i].rt == rt) { env = qjs_env_slots[i].env; break; }
+    js_mutex_unlock(&qjs_env_lock);
     return env;
 }
 
-static napi_env rnqjs_env_of_ctx(JSContext *ctx) {
-    if (ctx == rnqjs_env_last_ctx && rnqjs_env_last_generation == rnqjs_env_generation)
-        return rnqjs_env_last;
-    rnqjs_env_last_generation = rnqjs_env_generation;
-    rnqjs_env_last = rnqjs_env_of_rt(JS_GetRuntime(ctx));
-    rnqjs_env_last_ctx = ctx;
-    return rnqjs_env_last;
+static napi_env qjs_env_of_ctx(JSContext *ctx) {
+    if (ctx == qjs_env_last_ctx && qjs_env_last_generation == qjs_env_generation)
+        return qjs_env_last;
+    qjs_env_last_generation = qjs_env_generation;
+    qjs_env_last = qjs_env_of_rt(JS_GetRuntime(ctx));
+    qjs_env_last_ctx = ctx;
+    return qjs_env_last;
 }
 
 typedef struct napi_callback_info__ {
@@ -367,7 +367,7 @@ static void function_finalizer(JSRuntime *rt, JSValue val) {
  * js_finrec_job, then external_finalizer re-entering with the freed pointer).
  *
  * The fix is a run-once latch: whichever path fires first takes the callback
- * out of the struct, so the other finds NULL and only frees. rnqjs_run_once
+ * out of the struct, so the other finds NULL and only frees. qjs_run_once
  * is the single place that decision is made -- see also
  * JSFinalizeValueCallback.
  */
@@ -388,7 +388,7 @@ static void function_finalizer(JSRuntime *rt, JSValue val) {
  * and ExternalInfo::owningRef. Exactly two events break the link, and both are
  * idempotent:
  *
- *   - the finalizer runs  -> rnqjs_run_finalizer_once unlinks BEFORE calling
+ *   - the finalizer runs  -> qjs_run_finalizer_once unlinks BEFORE calling
  *     out, so a callback that deletes its own ref (which nested_wrap does)
  *     finds nothing to cancel and merely frees the ref;
  *   - the ref is deleted  -> napi_delete_reference clears the callback out of
@@ -401,7 +401,7 @@ static void function_finalizer(JSRuntime *rt, JSValue val) {
  * definition sits further down with the rest of the error plumbing. */
 static inline napi_status napi_clear_last_error(napi_env env);
 
-static void rnqjs_unlink_finalizer_ref(ExternalInfo *info) {
+static void qjs_unlink_finalizer_ref(ExternalInfo *info) {
     if (info == NULL) return;
     if (info->owningRef != NULL) {
         info->owningRef->finalizerInfo = NULL;
@@ -423,14 +423,14 @@ static void rnqjs_unlink_finalizer_ref(ExternalInfo *info) {
  * Untracking is idempotent and must happen before the info is freed or its
  * callback is taken away.
  */
-static void rnqjs_track_finalizer(napi_env env, ExternalInfo *info) {
+static void qjs_track_finalizer(napi_env env, ExternalInfo *info) {
     if (info == NULL || env == NULL || info->tracked) return;
     if (info->finalizeCallback == NULL) return;
     LIST_INSERT_HEAD(&env->pendingFinalizers, info, node);
     info->tracked = true;
 }
 
-static void rnqjs_untrack_finalizer(ExternalInfo *info) {
+static void qjs_untrack_finalizer(ExternalInfo *info) {
     if (info == NULL || !info->tracked) return;
     LIST_REMOVE(info, node);
     info->tracked = false;
@@ -454,7 +454,7 @@ static void rnqjs_untrack_finalizer(ExternalInfo *info) {
  * exception is left pending exactly as before -- this never silently discards
  * an error.
  */
-static void rnqjs_report_finalizer_exception(napi_env env) {
+static void qjs_report_finalizer_exception(napi_env env) {
     if (env == NULL || env->context == NULL) return;
     if (!JS_HasException(env->context)) return;
 
@@ -474,17 +474,17 @@ static void rnqjs_report_finalizer_exception(napi_env env) {
     JS_FreeValue(env->context, global);
 }
 
-static void rnqjs_run_finalizer_once(napi_env env, ExternalInfo *info) {
+static void qjs_run_finalizer_once(napi_env env, ExternalInfo *info) {
     if (info == NULL) return;
     napi_finalize cb = info->finalizeCallback;
     info->finalizeCallback = NULL;  /* latch BEFORE calling: a re-entrant
                                      * finalizer must not see it set. */
-    rnqjs_untrack_finalizer(info);
-    rnqjs_unlink_finalizer_ref(info);
+    qjs_untrack_finalizer(info);
+    qjs_unlink_finalizer_ref(info);
     if (cb == NULL) return;
     napi_clear_last_error(env);   /* RNQJS-FIX(clear-error-on-entry) */
     cb(env, info->data, info->finalizeHint);
-    rnqjs_report_finalizer_exception(env);
+    qjs_report_finalizer_exception(env);
 }
 
 /*
@@ -527,7 +527,7 @@ static void rnqjs_run_finalizer_once(napi_env env, ExternalInfo *info) {
  * The fix is the same one Node uses (node_napi_env__::InvokeFinalizerFromGC ->
  * EnqueueFinalizer, drained outside the GC): the class finalizer runs NO user
  * code. It detaches the ExternalInfo from the dying object, hands ownership to
- * env->deferredFinalizers, and returns. rnqjs_drain_deferred_finalizers runs
+ * env->deferredFinalizers, and returns. qjs_drain_deferred_finalizers runs
  * the callbacks at a safe point where gc_phase is JS_GC_PHASE_NONE and calling
  * into JS is ordinary.
  *
@@ -542,18 +542,18 @@ static void rnqjs_run_finalizer_once(napi_env env, ExternalInfo *info) {
  * only path that called user code from inside the collector, which is why
  * test_reference/test_finalizer.js was the only driver of 60 that crashed.
  */
-static void rnqjs_defer_finalizer(napi_env env, ExternalInfo *info) {
+static void qjs_defer_finalizer(napi_env env, ExternalInfo *info) {
     /* Must be off pendingFinalizers before it goes on deferredFinalizers: the
      * two lists share the `node` member. */
-    rnqjs_untrack_finalizer(info);
+    qjs_untrack_finalizer(info);
     LIST_INSERT_HEAD(&env->deferredFinalizers, info, node);
 }
 
 /* Defined below, with the handle-scope machinery it needs. */
-static void rnqjs_drain_deferred_finalizers(napi_env env);
+static void qjs_drain_deferred_finalizers(napi_env env);
 
 static void external_finalizer(JSRuntime *rt, JSValue val) {
-    napi_env env = rnqjs_env_of_rt(rt);
+    napi_env env = qjs_env_of_rt(rt);
     ExternalInfo *externalInfo;
     if (env == NULL) return;
     externalInfo = JS_GetOpaque(val, env->runtime->externalClassId);
@@ -561,15 +561,15 @@ static void external_finalizer(JSRuntime *rt, JSValue val) {
 
     /* RNQJS-FIX(finalizer-off-gc): user code cannot run here. Defer it. */
     if (externalInfo->finalizeCallback != NULL && env->context != NULL) {
-        rnqjs_defer_finalizer(env, externalInfo);
+        qjs_defer_finalizer(env, externalInfo);
         return;
     }
 
     /* Nothing to run -- the callback was already latched away by the other
      * finalization path, cancelled by napi_delete_reference, or drained at env
      * teardown. Freeing here allocates nothing and calls nothing. */
-    rnqjs_untrack_finalizer(externalInfo);
-    rnqjs_unlink_finalizer_ref(externalInfo);
+    qjs_untrack_finalizer(externalInfo);
+    qjs_unlink_finalizer_ref(externalInfo);
     free(externalInfo);
 }
 
@@ -582,7 +582,7 @@ static void external_finalizer(JSRuntime *rt, JSValue val) {
  * back into JavaScript, that allocates, the allocation can trip
  * js_trigger_gc (which has no re-entrancy guard), and the nested collection
  * frees the object free_object is in the middle of. See the long comment above
- * rnqjs_defer_finalizer for the traced mechanism.
+ * qjs_defer_finalizer for the traced mechanism.
  *
  * MEASURED before this change: a probe addon that is Node's
  * test_reference/test_finalizer.c with napi_create_external swapped for
@@ -609,7 +609,7 @@ static void *buffer_realloc(JSRuntime *rt, void *opaque, void *ptr, size_t size)
 }
 
 static void buffer_finalizer(JSRuntime *rt, void *opaque, void *data) {
-    napi_env env = rnqjs_env_of_rt(rt);
+    napi_env env = qjs_env_of_rt(rt);
     ExternalBufferInfo *external_buffer_info = opaque;
     if (external_buffer_info == NULL) return;
 
@@ -640,7 +640,7 @@ static inline napi_status napi_set_last_error(napi_env env,
      * segfaulted instead of returning napi_invalid_arg. Node's
      * test/js-native-api test_null.c files exercises exactly this and it was
      * responsible for a cluster of SIGSEGVs in the first harness run.
-     * Discovered by running Node's suite; see docs/napi-port.md. */
+     * Discovered by running Node's suite. */
     if (env == NULL)
         return error_code;
     if (error_code == napi_ok && env->last_error.error_code == napi_ok)
@@ -793,7 +793,7 @@ static inline napi_status CreateScopedResult(napi_env env, JSValue value, napi_v
  *     returns), qjs_execute_pending_jobs (the microtask checkpoint) and
  *     qjs_free_napi_env.
  *   - Runs each pending callback exactly once, via the existing
- *     rnqjs_run_finalizer_once latch, and frees the ExternalInfo afterwards.
+ *     qjs_run_finalizer_once latch, and frees the ExternalInfo afterwards.
  *     Ownership of the struct passed to the env when the JSObject died.
  *   - An exception thrown by a callback is routed to the uncaught-exception
  *     policy, exactly as before this fix; nothing is swallowed silently.
@@ -806,7 +806,7 @@ static inline napi_status CreateScopedResult(napi_env env, JSValue value, napi_v
  * the very thing that caused the crash, so the drain points are embedder
  * safe points chosen by name.
  */
-static void rnqjs_drain_deferred_finalizers(napi_env env) {
+static void qjs_drain_deferred_finalizers(napi_env env) {
     if (env == NULL || env->context == NULL) return;
     if (LIST_EMPTY(&env->deferredFinalizers) &&
         LIST_EMPTY(&env->deferredBufferFinalizers)) {
@@ -829,8 +829,8 @@ static void rnqjs_drain_deferred_finalizers(napi_env env) {
     while (!LIST_EMPTY(&batch)) {
         ExternalInfo *info = LIST_FIRST(&batch);
         LIST_REMOVE(info, node);
-        rnqjs_run_finalizer_once(env, info);
-        rnqjs_unlink_finalizer_ref(info);
+        qjs_run_finalizer_once(env, info);
+        qjs_unlink_finalizer_ref(info);
         free(info);
     }
 
@@ -852,10 +852,10 @@ static void rnqjs_drain_deferred_finalizers(napi_env env) {
         if (info->finalize_cb != NULL) {
             napi_finalize cb = info->finalize_cb;
             /* Latched before the call so a re-entrant drain cannot run it
-             * twice, mirroring rnqjs_run_finalizer_once. */
+             * twice, mirroring qjs_run_finalizer_once. */
             info->finalize_cb = NULL;
             cb(env, info->data, info->hint);
-            rnqjs_report_finalizer_exception(env);
+            qjs_report_finalizer_exception(env);
         }
         free(info);
     }
@@ -1023,7 +1023,7 @@ napi_status napi_throw(napi_env env, napi_value error) {
  *
  * `ctorName == NULL` means a plain Error and takes the direct path.
  */
-static JSValue rnqjs_new_error_of_type(napi_env env, const char *ctorName) {
+static JSValue qjs_new_error_of_type(napi_env env, const char *ctorName) {
     if (ctorName == NULL)
         return JS_NewError(env->context);
 
@@ -1052,7 +1052,7 @@ napi_status napi_throw_error(napi_env env, const char *code, const char *msg) {
         return napi_pending_exception;
     }
 
-    JSValue error = rnqjs_new_error_of_type(env, NULL);
+    JSValue error = qjs_new_error_of_type(env, NULL);
     if (JS_IsException(error))
         return napi_set_last_error(env, napi_pending_exception, NULL, 0, NULL);
     JS_SetPropertyStr(env->context, error, "message", JS_NewString(env->context, msg));
@@ -1075,7 +1075,7 @@ napi_status napi_throw_range_error(napi_env env, const char *code, const char *m
     }
 
     /* RNQJS-FIX(real-error-constructors) */
-    JSValue error = rnqjs_new_error_of_type(env, "RangeError");
+    JSValue error = qjs_new_error_of_type(env, "RangeError");
     if (JS_IsException(error))
         return napi_set_last_error(env, napi_pending_exception, NULL, 0, NULL);
     JS_SetPropertyStr(env->context, error, "message", JS_NewString(env->context, msg));
@@ -1099,7 +1099,7 @@ napi_status napi_throw_type_error(napi_env env, const char *code, const char *ms
     }
 
     /* RNQJS-FIX(real-error-constructors) */
-    JSValue error = rnqjs_new_error_of_type(env, "TypeError");
+    JSValue error = qjs_new_error_of_type(env, "TypeError");
     if (JS_IsException(error))
         return napi_set_last_error(env, napi_pending_exception, NULL, 0, NULL);
     JS_SetPropertyStr(env->context, error, "message", JS_NewString(env->context, msg));
@@ -1141,7 +1141,7 @@ napi_status napi_get_and_clear_last_exception(napi_env env, napi_value *result) 
 /* RNQJS-FIX(last-error-info): copied verbatim from Node's
  * src/js_native_api_v8.cc, which requires it be kept in sync with the
  * napi_status enum. Indexed by napi_status. */
-static const char *const rnqjs_error_messages[] = {
+static const char *const qjs_error_messages[] = {
         NULL,                                          /* napi_ok */
         "Invalid argument",
         "An object was expected",
@@ -1196,12 +1196,12 @@ napi_status napi_get_last_error_info(napi_env env, const napi_extended_error_inf
     /* The table must cover every napi_status this build knows about; if the
      * enum grows and the table does not, fall back rather than read past it. */
     const size_t table_len =
-            sizeof(rnqjs_error_messages) / sizeof(rnqjs_error_messages[0]);
+            sizeof(qjs_error_messages) / sizeof(qjs_error_messages[0]);
     if (env->last_error.error_code != napi_ok &&
         env->last_error.error_message == NULL) {
         size_t idx = (size_t) env->last_error.error_code;
         env->last_error.error_message =
-                idx < table_len ? rnqjs_error_messages[idx] : "Unknown failure";
+                idx < table_len ? qjs_error_messages[idx] : "Unknown failure";
     }
 
     *result = &env->last_error;
@@ -1216,7 +1216,7 @@ napi_status napi_get_last_error_info(napi_env env, const napi_extended_error_inf
  * which Node's test_error/test.js asserts on directly. The four bodies were
  * identical apart from the `name` they stamp, so they now share one helper
  * rather than repeating the same three bugs four times. */
-static napi_status rnqjs_create_error_named(napi_env env,
+static napi_status qjs_create_error_named(napi_env env,
                                             const char *name,
                                             napi_value code,
                                             napi_value msg,
@@ -1239,7 +1239,7 @@ static napi_status rnqjs_create_error_named(napi_env env,
      * overwritten, so `instanceof` answers correctly. `name` is deliberately
      * NOT set as an own property afterwards -- it comes from the prototype,
      * which is what V8 produces. */
-    JSValue error = rnqjs_new_error_of_type(env, name);
+    JSValue error = qjs_new_error_of_type(env, name);
     if (JS_IsException(error))
         return napi_set_last_error(env, napi_pending_exception, NULL, 0, NULL);
 
@@ -1253,22 +1253,22 @@ static napi_status rnqjs_create_error_named(napi_env env,
 }
 
 napi_status napi_create_error(napi_env env, napi_value code, napi_value msg, napi_value *result) {
-    return rnqjs_create_error_named(env, NULL, code, msg, result);
+    return qjs_create_error_named(env, NULL, code, msg, result);
 }
 
 napi_status
 napi_create_type_error(napi_env env, napi_value code, napi_value msg, napi_value *result) {
-    return rnqjs_create_error_named(env, "TypeError", code, msg, result);
+    return qjs_create_error_named(env, "TypeError", code, msg, result);
 }
 
 napi_status
 napi_create_range_error(napi_env env, napi_value code, napi_value msg, napi_value *result) {
-    return rnqjs_create_error_named(env, "RangeError", code, msg, result);
+    return qjs_create_error_named(env, "RangeError", code, msg, result);
 }
 
 napi_status
 jsr_create_syntax_error(napi_env env, napi_value code, napi_value msg, napi_value *result) {
-    return rnqjs_create_error_named(env, "SyntaxError", code, msg, result);
+    return qjs_create_error_named(env, "SyntaxError", code, msg, result);
 }
 
 
@@ -1410,7 +1410,7 @@ napi_status napi_delete_reference(napi_env env, napi_ref ref) {
     if (ref->finalizerInfo != NULL) {
         ExternalInfo *info = ref->finalizerInfo;
         info->finalizeCallback = NULL;
-        rnqjs_untrack_finalizer(info);
+        qjs_untrack_finalizer(info);
         info->owningRef = NULL;
         ref->finalizerInfo = NULL;
     }
@@ -1913,7 +1913,7 @@ napi_create_external(napi_env env, void *data, napi_finalize finalize_cb, void *
     CHECK_NAPI(CreateScopedResult(env, object, result));
 
     externalInfo->finalizeCallback = finalize_cb;
-    rnqjs_track_finalizer(env, externalInfo);   /* RNQJS-FIX(finalize-at-env-teardown) */
+    qjs_track_finalizer(env, externalInfo);   /* RNQJS-FIX(finalize-at-env-teardown) */
 
     return napi_clear_last_error(env);
 }
@@ -4189,7 +4189,7 @@ napi_status napi_call_function(napi_env env, napi_value thisValue, napi_value fu
 static JSValue
 CallCFunction(JSContext *context, JSValueConst thisVal, int argc, JSValueConst *argv, int magic,
               JSValue *funcData) {
-    napi_env env = rnqjs_env_of_ctx(context);
+    napi_env env = qjs_env_of_ctx(context);
 
     FunctionInfo *functionInfo = (FunctionInfo *) JS_GetOpaque(funcData[0],
                                                                env->runtime->functionClassId);
@@ -4364,7 +4364,7 @@ CallCFunction(JSContext *context, JSValueConst thisVal, int argc, JSValueConst *
  *
  * (MEASURED: both were the whole failure of those two drivers.)
  */
-static void rnqjs_set_function_name(napi_env env, JSValue fn,
+static void qjs_set_function_name(napi_env env, JSValue fn,
                                     const char *utf8name, size_t length) {
     if (utf8name == NULL) return;
     size_t n = (length == NAPI_AUTO_LENGTH) ? strlen(utf8name) : length;
@@ -4431,7 +4431,7 @@ napi_create_function(napi_env env, const char *utf8name, size_t length, napi_cal
 
     RETURN_STATUS_IF_FALSE(!JS_IsException(functionValue), napi_pending_exception)
 
-    rnqjs_set_function_name(env, functionValue, utf8name, length);
+    qjs_set_function_name(env, functionValue, utf8name, length);
 
     return CreateScopedResult(env, functionValue, result);
 }
@@ -4546,7 +4546,7 @@ static JSValue
 CallConstructor(JSContext *context, JSValueConst newTarget, int argc, JSValueConst *argv, int magic,
                 JSValue *data) {
 
-    napi_env env = rnqjs_env_of_ctx(context);
+    napi_env env = qjs_env_of_ctx(context);
 
     FunctionInfo *constructorInfo = (FunctionInfo *) JS_GetOpaque(*data,
                                                                   env->runtime->constructorClassId);
@@ -4653,7 +4653,7 @@ napi_status napi_define_class(napi_env env,
     JSValue cls = JS_NewCFunctionData(env->context, CallConstructor, 0, 0, 1, &external);
     JS_SetConstructorBit(env->context, cls, true);
 
-    rnqjs_set_function_name(env, cls, utf8name, length);  /* RNQJS-FIX(name-length) */
+    qjs_set_function_name(env, cls, utf8name, length);  /* RNQJS-FIX(name-length) */
 
     JSValue prototype = JS_NewObject(env->context);
 
@@ -4719,7 +4719,7 @@ napi_wrap(napi_env env, napi_value jsObject, void *nativeObject, napi_finalize f
         return napi_set_last_error(env, napi_pending_exception, NULL, 0, NULL);
     }
 
-    rnqjs_track_finalizer(env, externalInfo);   /* RNQJS-FIX(finalize-at-env-teardown) */
+    qjs_track_finalizer(env, externalInfo);   /* RNQJS-FIX(finalize-at-env-teardown) */
 
     JS_SetOpaque(jsValue, externalInfo);
     JS_SetOpaque(external, externalInfo);
@@ -4827,8 +4827,8 @@ napi_status napi_remove_wrap(napi_env env, napi_value jsObject, void **result) {
                  * must break the mutual pointer before the info is freed,
                  * otherwise the napi_ref keeps a dangling finalizerInfo. */
                 externalInfo->finalizeCallback = NULL;
-                rnqjs_untrack_finalizer(externalInfo);
-                rnqjs_unlink_finalizer_ref(externalInfo);
+                qjs_untrack_finalizer(externalInfo);
+                qjs_unlink_finalizer_ref(externalInfo);
             }
             free(externalInfo);
             JS_SetOpaque(external, NULL);
@@ -4869,7 +4869,7 @@ napi_add_finalizer(napi_env env, napi_value jsObject, void *nativeObject, napi_f
     info->data = nativeObject;
     info->finalizeCallback = finalize_cb;
     info->finalizeHint = finalize_hint;
-    rnqjs_track_finalizer(env, info);           /* RNQJS-FIX(finalize-at-env-teardown) */
+    qjs_track_finalizer(env, info);           /* RNQJS-FIX(finalize-at-env-teardown) */
     JS_SetOpaque(heldValue, info);
 
     /*
@@ -4990,7 +4990,7 @@ void deferred_finalize(napi_env env, void *finalizeData, void *finalizeHint) {
     deferred->reject = JSUndefined;
     /* RNQJS-FIX(deferred-struct-leak): the napi_deferred__ itself was never
      * freed by anyone. This is the right place: the finalizer runs exactly once
-     * per promise (rnqjs_run_finalizer_once latches it) and always runs, both
+     * per promise (qjs_run_finalizer_once latches it) and always runs, both
      * for settled and for abandoned promises, whereas resolve/reject cannot
      * free it without leaving this callback a dangling pointer. */
     free(deferred);
@@ -5031,7 +5031,7 @@ napi_status napi_create_promise(napi_env env, napi_deferred *deferred, napi_valu
     info->data = *deferred;
     info->finalizeHint = NULL;
     info->finalizeCallback = deferred_finalize;
-    rnqjs_track_finalizer(env, info);           /* RNQJS-FIX(finalize-at-env-teardown) */
+    qjs_track_finalizer(env, info);           /* RNQJS-FIX(finalize-at-env-teardown) */
     JS_SetOpaque(heldValue, info);
 
     JSValue params[] = {
@@ -5298,7 +5298,7 @@ napi_status napi_run_script(napi_env env,
     } while (0)
 
 void host_object_finalizer(JSRuntime *rt, JSValue value) {
-    napi_env env = rnqjs_env_of_rt(rt);
+    napi_env env = qjs_env_of_rt(rt);
     NapiHostObjectInfo *info;
     if (env == NULL) return;
     info = (NapiHostObjectInfo *) JS_GetOpaque(value, env->runtime->napiHostObjectClassId);
@@ -5311,7 +5311,7 @@ void host_object_finalizer(JSRuntime *rt, JSValue value) {
 
 int host_object_set(JSContext *ctx, JSValue obj, JSAtom atom,
                     JSValue value, JSValue receiver, int flags) {
-    napi_env env = rnqjs_env_of_ctx(ctx);
+    napi_env env = qjs_env_of_ctx(ctx);
     NapiHostObjectInfo *info = (NapiHostObjectInfo *) JS_GetOpaque(
             obj, env->runtime->napiHostObjectClassId);
     if (info == NULL || info->methods.set == NULL) return true;
@@ -5329,7 +5329,7 @@ int host_object_set(JSContext *ctx, JSValue obj, JSAtom atom,
 }
 
 JSValue host_object_get(JSContext *ctx, JSValue obj, JSAtom atom, JSValue receiver) {
-    napi_env env = rnqjs_env_of_ctx(ctx);
+    napi_env env = qjs_env_of_ctx(ctx);
     NapiHostObjectInfo *info = (NapiHostObjectInfo *) JS_GetOpaque(
             obj, env->runtime->napiHostObjectClassId);
     if (info == NULL || info->methods.get == NULL) return JS_UNDEFINED;
@@ -5354,7 +5354,7 @@ JSValue host_object_get(JSContext *ctx, JSValue obj, JSAtom atom, JSValue receiv
 }
 
 int host_object_has(JSContext *ctx, JSValue obj, JSAtom atom) {
-    napi_env env = rnqjs_env_of_ctx(ctx);
+    napi_env env = qjs_env_of_ctx(ctx);
     NapiHostObjectInfo *info = (NapiHostObjectInfo *) JS_GetOpaque(
             obj, env->runtime->napiHostObjectClassId);
     if (info == NULL || info->methods.has == NULL) return false;
@@ -5371,7 +5371,7 @@ int host_object_has(JSContext *ctx, JSValue obj, JSAtom atom) {
 }
 
 static int host_object_delete(JSContext *ctx, JSValue obj, JSAtom atom) {
-    napi_env env = rnqjs_env_of_ctx(ctx);
+    napi_env env = qjs_env_of_ctx(ctx);
     NapiHostObjectInfo *info = (NapiHostObjectInfo *) JS_GetOpaque(
             obj, env->runtime->napiHostObjectClassId);
     if (info == NULL || info->methods.delete_property == NULL) return true;
@@ -5469,12 +5469,12 @@ napi_status napi_is_host_object(napi_env env, napi_value object, bool *result) {
 
 
 
-static void rnqjs_register_classes(napi_runtime runtime);
-static JSContext *rnqjs_attach_context;
-static qjs_napi_host *rnqjs_attach_host;
-static bool rnqjs_node_api_attach(napi_env env, qjs_napi_host *host);
-static void rnqjs_node_api_teardown(napi_env env);
-static void rnqjs_node_api_free(napi_env env);
+static void qjs_register_classes(napi_runtime runtime);
+static JSContext *qjs_attach_context;
+static qjs_napi_host *qjs_attach_host;
+static bool qjs_node_api_attach(napi_env env, qjs_napi_host *host);
+static void qjs_node_api_teardown(napi_env env);
+static void qjs_node_api_free(napi_env env);
 
 napi_status qjs_create_runtime(napi_runtime *runtime) {
     assert(runtime);
@@ -5494,12 +5494,12 @@ napi_status qjs_create_runtime(napi_runtime *runtime) {
     (*runtime)->externalClassId = 0;
     (*runtime)->napiHostObjectClassId = 0;
     (*runtime)->attached = false;
-    rnqjs_register_classes(*runtime);
+    qjs_register_classes(*runtime);
 
     return napi_ok;
 }
 
-static void rnqjs_register_classes(napi_runtime runtime) {
+static void qjs_register_classes(napi_runtime runtime) {
     JSClassDef ExternalClassDef = {"ExternalInfo", external_finalizer, NULL, NULL, NULL};
     JSClassDef FunctionClassDef = {"FunctionInfo", function_finalizer, NULL, NULL, NULL};
     JSClassDef ConstructorClassDef = {"ConstructorInfo", function_finalizer, NULL, NULL, NULL};
@@ -5530,7 +5530,7 @@ this_val,
 
 static JSValue
 JSFinalizeValueCallback(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    napi_env env = rnqjs_env_of_ctx(ctx);
+    napi_env env = qjs_env_of_ctx(ctx);
 
     JSValue heldValue = argv[0];
     if (!JS_IsUndefined(heldValue)) {
@@ -5539,7 +5539,7 @@ JSFinalizeValueCallback(JSContext *ctx, JSValueConst this_val, int argc, JSValue
         /* RNQJS-FIX(double-finalize): was an unconditional call, and also an
          * unchecked one -- info->finalizeCallback may legitimately be NULL.
          * The external object is freed by external_finalizer, not here. */
-        rnqjs_run_finalizer_once(env, info);
+        qjs_run_finalizer_once(env, info);
     }
     return JS_UNDEFINED;
 }
@@ -5573,11 +5573,11 @@ napi_status qjs_create_napi_env(napi_env *env, napi_runtime runtime) {
     (*env)->runtime = runtime;
 
 
-    JSContext *context = runtime->attached ? rnqjs_attach_context : JS_NewContext(runtime->runtime);
+    JSContext *context = runtime->attached ? qjs_attach_context : JS_NewContext(runtime->runtime);
 
     (*env)->context = context;
 
-    rnqjs_env_register(runtime->runtime, context, *env);
+    qjs_env_register(runtime->runtime, context, *env);
 
     // Create runtime atoms
     (*env)->atoms.napi_external = JS_NewAtom(context, "napi_external");
@@ -5629,7 +5629,7 @@ napi_status qjs_create_napi_env(napi_env *env, napi_runtime runtime) {
     // freeing it at env teardown dereferences a bogus refcount pointer (SIGSEGV).
     (*env)->referenceSymbolValue = JS_UNDEFINED;
     (*env)->nodeApi = NULL;
-    if (!rnqjs_node_api_attach(*env, rnqjs_attach_host)) return napi_generic_failure;
+    if (!qjs_node_api_attach(*env, qjs_attach_host)) return napi_generic_failure;
     (*env)->instanceData = NULL;
     (*env)->isThrowNull = false;
     (*env)->gcBefore = NULL;
@@ -5688,7 +5688,7 @@ napi_status qjs_create_napi_env(napi_env *env, napi_runtime runtime) {
 napi_status qjs_free_napi_env(napi_env env) {
     CHECK_ARG(env)
 
-    rnqjs_node_api_teardown(env);
+    qjs_node_api_teardown(env);
 
     // Free all handle scopes
     napi_handle_scope handleScope, tempHandleScope;
@@ -5715,19 +5715,19 @@ napi_status qjs_free_napi_env(napi_env env) {
      * and every napi_ref have been freed.
      *
      * Drained by popping the head: a finalizer is user code and may create or
-     * cancel further finalizers. rnqjs_run_finalizer_once untracks before it
+     * cancel further finalizers. qjs_run_finalizer_once untracks before it
      * calls out, so this terminates. */
     /* RNQJS-FIX(finalizer-off-gc): anything the collector deferred and no
      * safe point has drained yet. Runs first so that the loop below sees the
      * same world an ordinary drain would have left behind. */
-    rnqjs_drain_deferred_finalizers(env);
+    qjs_drain_deferred_finalizers(env);
 
     while (!LIST_EMPTY(&env->pendingFinalizers)) {
         ExternalInfo *info = LIST_FIRST(&env->pendingFinalizers);
-        rnqjs_run_finalizer_once(env, info);
-        /* Defensive: rnqjs_run_finalizer_once always untracks, but if a future
+        qjs_run_finalizer_once(env, info);
+        /* Defensive: qjs_run_finalizer_once always untracks, but if a future
          * change made that conditional this loop must still terminate. */
-        rnqjs_untrack_finalizer(info);
+        qjs_untrack_finalizer(info);
     }
 
     /* Free all references.
@@ -5753,7 +5753,7 @@ napi_status qjs_free_napi_env(napi_env env) {
         /* RNQJS-FIX(ref-finalizer-link): break the mutual pointer, otherwise
          * an ExternalInfo that outlives env teardown (its external JSObject is
          * freed later, when the runtime is torn down) holds a dangling
-         * owningRef and rnqjs_unlink_finalizer_ref writes through it. */
+         * owningRef and qjs_unlink_finalizer_ref writes through it. */
         if (ref->finalizerInfo != NULL) {
             ref->finalizerInfo->owningRef = NULL;
             ref->finalizerInfo = NULL;
@@ -5768,7 +5768,7 @@ napi_status qjs_free_napi_env(napi_env env) {
     /* RNQJS-FIX(finalizer-off-gc): releasing the references above can drop the
      * last handle on an external object, which defers its finalizer. This is
      * the last point at which the context is still alive to run one. */
-    rnqjs_drain_deferred_finalizers(env);
+    qjs_drain_deferred_finalizers(env);
 
     // Free Reference Symbol
     JS_FreeValue(env->context, env->referenceSymbolValue);
@@ -5815,7 +5815,7 @@ napi_status qjs_free_napi_env(napi_env env) {
     if (env->runtime->attached) {
         /* The embedder frees the context and the runtime. Objects that outlive
          * the env find it torn down (context NULL) and run no callbacks; the env
-         * itself is freed with the runtime (rnqjs_attached_runtime_freed). */
+         * itself is freed with the runtime (qjs_attached_runtime_freed). */
         env->context = NULL;
         return napi_ok;
     }
@@ -5830,7 +5830,7 @@ napi_status qjs_free_napi_env(napi_env env) {
 napi_status qjs_free_runtime(napi_runtime runtime) {
     assert(runtime);
 
-    napi_env env = rnqjs_env_of_rt(runtime->runtime);
+    napi_env env = qjs_env_of_rt(runtime->runtime);
 
     JS_FreeRuntime(runtime->runtime);
 
@@ -5844,19 +5844,19 @@ napi_status qjs_free_runtime(napi_runtime runtime) {
      * released it, so every runtime leaked its own handle. Neither shows up in
      * quickjs's JS_DUMP_LEAKS report, because both are plain malloc rather than
      * js_malloc_rt -- `leaks --atExit` is the instrument that sees them. */
-    rnqjs_env_unregister(runtime->runtime);
-    rnqjs_node_api_free(env);
+    qjs_env_unregister(runtime->runtime);
+    qjs_node_api_free(env);
     free(env);
     free(runtime);
 
     return napi_ok;
 }
 
-static void rnqjs_attached_runtime_freed(JSRuntime *rt, void *arg) {
+static void qjs_attached_runtime_freed(JSRuntime *rt, void *arg) {
     napi_env env = (napi_env) arg;
     napi_runtime runtime = env->runtime;
-    rnqjs_env_unregister(rt);
-    rnqjs_node_api_free(env);
+    qjs_env_unregister(rt);
+    qjs_node_api_free(env);
     free(env);
     free(runtime);
 }
@@ -5868,23 +5868,23 @@ napi_status qjs_create_napi_env_for_context(napi_env *env, JSContext *context,
     JSRuntime *rt;
     if (env == NULL || context == NULL) return napi_invalid_arg;
     rt = JS_GetRuntime(context);
-    if (rnqjs_env_of_rt(rt) != NULL) return napi_generic_failure;
+    if (qjs_env_of_rt(rt) != NULL) return napi_generic_failure;
     runtime = calloc(1, sizeof(napi_runtime__));
     if (runtime == NULL) return napi_generic_failure;
     runtime->runtime = rt;
     runtime->attached = true;
-    rnqjs_register_classes(runtime);
-    rnqjs_attach_context = context;
-    rnqjs_attach_host = host;
+    qjs_register_classes(runtime);
+    qjs_attach_context = context;
+    qjs_attach_host = host;
     status = qjs_create_napi_env(env, runtime);
-    rnqjs_attach_context = NULL;
-    rnqjs_attach_host = NULL;
+    qjs_attach_context = NULL;
+    qjs_attach_host = NULL;
     if (status != napi_ok) {
-        rnqjs_env_unregister(rt);
+        qjs_env_unregister(rt);
         free(runtime);
         return status;
     }
-    JS_AddRuntimeFinalizer(rt, rnqjs_attached_runtime_freed, *env);
+    JS_AddRuntimeFinalizer(rt, qjs_attached_runtime_freed, *env);
     return napi_ok;
 }
 
@@ -6012,7 +6012,7 @@ napi_status qjs_execute_pending_jobs(napi_env env) {
             LIST_EMPTY(&env->deferredBufferFinalizers)) {
             break;
         }
-        rnqjs_drain_deferred_finalizers(env);
+        qjs_drain_deferred_finalizers(env);
     }
 
     return napi_clear_last_error(env);
@@ -6026,6 +6026,6 @@ napi_status qjs_update_stack_top(napi_env env) {
 /* RNQJS-FIX(ext-include): the ONLY edit to this vendored file besides the
  * NAPI_VERSION guard in the headers. Everything rnqjs adds lives in the file
  * below, so `git diff` against the origin stays one line. See
- * modules/napi/cpp/rnqjs_napi_ext.inc and docs/napi-parity.md. */
-#include "rnqjs_napi_ext.inc"
-#include "rnqjs_node_api.inc"
+ * modules/napi/cpp/qjs_napi_ext.inc and docs/napi-parity.md. */
+#include "qjs_napi_ext.inc"
+#include "qjs_node_api.inc"

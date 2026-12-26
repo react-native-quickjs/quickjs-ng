@@ -23,7 +23,7 @@
  * it is behind the same guard here.
  */
 
-#include "rnqjs_napi.h"
+#include "qjs_napi.h"
 
 /* ------------------------------------------------------------------------ */
 /* version management                                                       */
@@ -36,7 +36,7 @@
  *
  * We report NAPI_VERSION -- the level the binding was compiled to claim --
  * rather than a hardcoded number, so the claim and the compiled surface can
- * never disagree. See docs/napi-parity.md for what that level actually
+ * never disagree. The tests say what that level actually
  * delivers.
  */
 napi_status NAPI_CDECL napi_get_version(node_api_basic_env env,
@@ -44,9 +44,9 @@ napi_status NAPI_CDECL napi_get_version(node_api_basic_env env,
     CHECK_ARG(env)
     /* Node returns NODE_API_SUPPORTED_VERSION_MAX (10 as of Node 27.0), not
      * the compile-time NAPI_VERSION of the addon. We do the same, and the
-     * constant is declared in rnqjs_napi.h so the claim has exactly one home.
-     * See docs/napi-parity.md for what level 10 actually delivers here. */
-    *result = RNQJS_NODE_API_SUPPORTED_VERSION_MAX;
+     * constant is declared in qjs_napi.h so the claim has exactly one home.
+     * The tests say what level 10 actually delivers here. */
+    *result = QJS_NODE_API_SUPPORTED_VERSION_MAX;
     return napi_clear_last_error((napi_env)env);
 }
 
@@ -64,10 +64,10 @@ napi_status NAPI_CDECL napi_get_version(node_api_basic_env env,
  * That was recorded as an accepted deviation on the belief that Node's test
  * only checks `.name` -- which is wrong: test_error/test.js:113 does
  * `assert.ok(err instanceof SyntaxError)`. Both now go through
- * rnqjs_new_error_of_type (quickjs-api.c), which calls the real global
+ * qjs_new_error_of_type (quickjs-api.c), which calls the real global
  * constructor, and the deviation is withdrawn.
  */
-static napi_status rnqjs_make_named_error(napi_env env,
+static napi_status qjs_make_named_error(napi_env env,
                                           const char *name,
                                           napi_value code,
                                           napi_value msg,
@@ -79,7 +79,7 @@ static napi_status rnqjs_make_named_error(napi_env env,
     JSValue msgv = *(JSValue *)msg;
     RETURN_STATUS_IF_FALSE(JS_IsString(msgv), napi_string_expected)
 
-    JSValue error = rnqjs_new_error_of_type(env, name);
+    JSValue error = qjs_new_error_of_type(env, name);
     if (JS_IsException(error)) return napi_set_last_error(env, napi_generic_failure, NULL, 0, NULL);
 
     JS_SetPropertyStr(env->context, error, "message", JS_DupValue(env->context, msgv));
@@ -95,7 +95,7 @@ napi_status NAPI_CDECL node_api_create_syntax_error(napi_env env,
                                                     napi_value code,
                                                     napi_value msg,
                                                     napi_value *result) {
-    return rnqjs_make_named_error(env, "SyntaxError", code, msg, result);
+    return qjs_make_named_error(env, "SyntaxError", code, msg, result);
 }
 
 napi_status NAPI_CDECL node_api_throw_syntax_error(napi_env env,
@@ -106,7 +106,7 @@ napi_status NAPI_CDECL node_api_throw_syntax_error(napi_env env,
 
     if (JS_HasException(env->context)) return napi_pending_exception;
 
-    JSValue error = rnqjs_new_error_of_type(env, "SyntaxError");
+    JSValue error = qjs_new_error_of_type(env, "SyntaxError");
     if (JS_IsException(error))
         return napi_set_last_error(env, napi_pending_exception, NULL, 0, NULL);
     JS_SetPropertyStr(env->context, error, "message", JS_NewString(env->context, msg));
@@ -376,7 +376,7 @@ napi_status NAPI_CDECL node_api_create_sharedarraybuffer(napi_env env,
 #endif /* NAPI_EXPERIMENTAL */
 
 /* ------------------------------------------------------------------------ */
-/* embedder API (rnqjs_napi.h, not part of node-api)                        */
+/* embedder API (qjs_napi.h, not part of node-api)                        */
 /* ------------------------------------------------------------------------ */
 
 /*
@@ -396,7 +396,7 @@ napi_status NAPI_CDECL qjs_collect_garbage(napi_env env) {
      * them here keeps the observable behaviour of an explicit collection what
      * it has always been: when global.gc() returns, the finalizers for what it
      * collected have run. */
-    rnqjs_drain_deferred_finalizers(env);
+    qjs_drain_deferred_finalizers(env);
     return napi_clear_last_error(env);
 }
 
@@ -417,7 +417,7 @@ napi_status NAPI_CDECL qjs_collect_garbage(napi_env env) {
  *
  * JS_EnqueueJob passes JSValues, not pointers, so the payload is carried on a
  * per-env list and the job drains it. The list is intrusive and unlocked: a
- * napi_env is single-threaded by contract (see rnqjs_napi.h), and Node's own
+ * napi_env is single-threaded by contract (see qjs_napi.h), and Node's own
  * rule is that node_api_post_finalizer is called from the env's thread.
  *
  * Ordering: FIFO, matching Node. Draining takes the whole list first and then
@@ -433,14 +433,14 @@ typedef struct RnqjsPostedFinalizer {
     struct RnqjsPostedFinalizer *next;
 } RnqjsPostedFinalizer;
 
-static RnqjsPostedFinalizer *rnqjs_posted_head = NULL;
-static RnqjsPostedFinalizer *rnqjs_posted_tail = NULL;
+static RnqjsPostedFinalizer *qjs_posted_head = NULL;
+static RnqjsPostedFinalizer *qjs_posted_tail = NULL;
 
-static JSValue rnqjs_drain_posted_finalizers(JSContext *ctx, int argc,
+static JSValue qjs_drain_posted_finalizers(JSContext *ctx, int argc,
                                              JSValueConst *argv) {
     (void)ctx; (void)argc; (void)argv;
-    RnqjsPostedFinalizer *list = rnqjs_posted_head;
-    rnqjs_posted_head = rnqjs_posted_tail = NULL;
+    RnqjsPostedFinalizer *list = qjs_posted_head;
+    qjs_posted_head = qjs_posted_tail = NULL;
     while (list) {
         RnqjsPostedFinalizer *n = list->next;
         if (list->cb) list->cb(list->env, list->data, list->hint);
@@ -467,15 +467,15 @@ napi_status NAPI_CDECL node_api_post_finalizer(node_api_basic_env basic_env,
     e->hint = finalize_hint;
     e->next = NULL;
 
-    bool was_empty = (rnqjs_posted_head == NULL);
-    if (rnqjs_posted_tail) rnqjs_posted_tail->next = e;
-    else rnqjs_posted_head = e;
-    rnqjs_posted_tail = e;
+    bool was_empty = (qjs_posted_head == NULL);
+    if (qjs_posted_tail) qjs_posted_tail->next = e;
+    else qjs_posted_head = e;
+    qjs_posted_tail = e;
 
     /* One job per batch, not per entry: a job already in flight will pick up
      * everything appended before it runs. */
     if (was_empty)
-        JS_EnqueueJob(env->context, rnqjs_drain_posted_finalizers, 0, NULL);
+        JS_EnqueueJob(env->context, qjs_drain_posted_finalizers, 0, NULL);
     return napi_clear_last_error(env);
 }
 
@@ -521,7 +521,7 @@ napi_status NAPI_CDECL node_api_post_finalizer(node_api_basic_env basic_env,
  * that needs a deprecation window; this commit only makes the correct name
  * available and the incorrect one noisy.
  *
- * The canonical declarations are in include/rnqjs_napi.h. Note that before this
+ * The canonical declarations are in include/qjs_napi.h. Note that before this
  * change NONE of the four was declared in any installed header at all, so a
  * consumer could only reach them with a hand-written extern -- which is a large
  * part of why the rename is safe to make now rather than later.

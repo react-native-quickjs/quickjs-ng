@@ -18,7 +18,7 @@
 #include <string.h>
 
 #include <node_api.h>
-#include <rnqjs_napi.h>
+#include <qjs_napi.h>
 
 /* Provided by example_addon.c via NAPI_MODULE(). */
 extern napi_value napi_register_module_v1(napi_env env, napi_value exports);
@@ -75,8 +75,8 @@ int main(void) {
     REQUIRE(out == 42.0, "addon.add(40,2) != 42 from JS");
 
     REQUIRE(napi_get_version(env, &version) == napi_ok, "napi_get_version");
-    REQUIRE(version == RNQJS_NODE_API_SUPPORTED_VERSION_MAX,
-            "napi_get_version disagrees with RNQJS_NODE_API_SUPPORTED_VERSION_MAX");
+    REQUIRE(version == QJS_NODE_API_SUPPORTED_VERSION_MAX,
+            "napi_get_version disagrees with QJS_NODE_API_SUPPORTED_VERSION_MAX");
   }
 
   napi_close_handle_scope(env, scope);

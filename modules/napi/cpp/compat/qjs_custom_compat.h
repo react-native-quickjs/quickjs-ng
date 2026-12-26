@@ -9,13 +9,13 @@
  * marked "CUSTOM" at the bottom of quickjs.c. Our vendor/quickjs-ng is
  * the same upstream release (0.15.1) but WITHOUT that block. Rather than land
  * an engine patch for four functions, we re-express three of them (the fourth
- * is unused) in terms of the public API. See docs/napi-port.md.
+ * is unused) in terms of the public API.
  *
  * This header is force-included into quickjs-api.c by the build (-include), so
  * the vendored source itself stays byte-identical to its origin.
  */
-#ifndef RNQJS_QJS_CUSTOM_COMPAT_H
-#define RNQJS_QJS_CUSTOM_COMPAT_H
+#ifndef QJS_QJS_CUSTOM_COMPAT_H
+#define QJS_QJS_CUSTOM_COMPAT_H
 
 #include <quickjs.h>
 
@@ -53,7 +53,7 @@ extern "C" {
  * identical for every runtime in the process, so a process-wide cache is
  * correct; a benign race can only compute the same value twice.
  */
-static inline JSClassID rnqjs_shared_arraybuffer_class_id(JSContext *ctx) {
+static inline JSClassID qjs_shared_arraybuffer_class_id(JSContext *ctx) {
     static JSClassID cached = 0;
     if (cached != 0)
         return cached;
@@ -85,7 +85,7 @@ static inline JSClassID rnqjs_shared_arraybuffer_class_id(JSContext *ctx) {
 static inline int JS_IsSharedArrayBuffer2(JSContext *ctx, JSValueConst val) {
     if (!JS_IsObject(val))
         return 0;
-    JSClassID sab = rnqjs_shared_arraybuffer_class_id(ctx);
+    JSClassID sab = qjs_shared_arraybuffer_class_id(ctx);
     return sab != 0 && JS_GetClassID(val) == sab;
 }
 
@@ -134,4 +134,4 @@ static inline JSValue JS_WeakRef_Deref(JSContext *ctx, JSValueConst this_val) {
 }
 #endif
 
-#endif /* RNQJS_QJS_CUSTOM_COMPAT_H */
+#endif /* QJS_QJS_CUSTOM_COMPAT_H */

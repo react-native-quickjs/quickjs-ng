@@ -7,9 +7,9 @@
  * Its whole point is what it does NOT do:
  *
  *   - it includes <node_api.h> and nothing else -- no quickjs.h, no
- *     rnqjs_napi.h, no header from cpp/vendor/;
+ *     qjs_napi.h, no header from cpp/vendor/;
  *   - it is compiled by consumer-test/CMakeLists.txt with the single line
- *     `target_link_libraries(rnqjs_napi_consumer PRIVATE rnqjs_napi)` and no
+ *     `target_link_libraries(qjs_napi_consumer PRIVATE qjs_napi)` and no
  *     manual include paths at all;
  *   - it is byte-for-byte the source you would write for Node.
  *

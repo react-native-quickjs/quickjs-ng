@@ -22,10 +22,10 @@ include/                  THE CONTRACT. Public.
   js_native_api_types.h    |  Node 27.0's own files, copied verbatim.
   node_api.h               |  Do not edit: the parity diff depends on them
   node_api_types.h        /   staying byte-comparable with Node.
-  rnqjs_napi.h            Our embedder API (runtime/env lifecycle). Not Node's.
+  qjs_napi.h            Our embedder API (runtime/env lifecycle). Not Node's.
 cpp/
   vendor/quickjs-api.c    The implementation. A FORK, not a vendored copy.
-  rnqjs_napi_ext.inc      Everything this repo adds, in one file.
+  qjs_napi_ext.inc      Everything this repo adds, in one file.
   compat/                 Engine-drift shims, force-included.
 consumer-test/            A second consumer that proves the contract compiles.
 android/                  CMake + Gradle + the (empty) Kotlin package.
@@ -41,13 +41,13 @@ contract, not extended it.
 ### CMake (host, and Android)
 
 ```cmake
-add_subdirectory("${REACT_NATIVE_QUICKJS_DIR}/modules/napi" rnqjs_napi_build)
+add_subdirectory("${REACT_NATIVE_QUICKJS_DIR}/modules/napi" qjs_napi_build)
 
 add_library(my_addon STATIC my_addon.c)
-target_link_libraries(my_addon PRIVATE rnqjs_napi)
+target_link_libraries(my_addon PRIVATE qjs_napi)
 ```
 
-That is the whole declaration. `rnqjs_napi` carries its public include
+That is the whole declaration. `qjs_napi` carries its public include
 directory, so `my_addon.c` needs no `-I` of its own and never sees `quickjs.h`.
 
 This is not a claim, it is a test: `consumer-test/` is built by default and run
@@ -56,8 +56,8 @@ no `target_include_directories`. If someone makes this module depend on a header
 it does not export, that target stops compiling.
 
 ```bash
-cmake --build build --target rnqjs_napi_consumer && \
-  ./build/modules/napi/rnqjs_napi_consumer_test/rnqjs_napi_consumer
+cmake --build build --target qjs_napi_consumer && \
+  ./build/modules/napi/qjs_napi_consumer_test/qjs_napi_consumer
 # consumer-test OK
 ```
 
@@ -75,10 +75,10 @@ header search path. `#include <node_api.h>` then resolves.
 ### The minimum dependency surface
 
 An addon needs: `modules/napi/include` on its include path, and the
-`rnqjs_napi` target on its link line. It does **not** need React Native, JSI,
+`qjs_napi` target on its link line. It does **not** need React Native, JSI,
 libuv, or the engine headers.
 
-`rnqjs_napi` itself links `quickjs`. So consuming node-api does drag in the
+`qjs_napi` itself links `quickjs`. So consuming node-api does drag in the
 engine — which is unavoidable and correct: the addon's `napi_*` calls resolve to
 code that manipulates `JSValue`s. What it does *not* drag in is
 `QuickJSRuntime`, JSI, or anything React-Native-shaped. **This module compiles
@@ -132,7 +132,7 @@ rough edge** and is not solved here.
 
 ## Versioning
 
-- `napi_get_version` reports `RNQJS_NODE_API_SUPPORTED_VERSION_MAX` = **10**,
+- `napi_get_version` reports `QJS_NODE_API_SUPPORTED_VERSION_MAX` = **10**,
   matching Node 27.0's `NODE_API_SUPPORTED_VERSION_MAX`.
 - An addon that sets nothing compiles at `NAPI_VERSION` **8**, Node's
   `NODE_API_DEFAULT_MODULE_API_VERSION`.

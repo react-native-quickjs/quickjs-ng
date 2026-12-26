@@ -2,8 +2,8 @@
  * The BSD <sys/queue.h> list macros the Node-API layer uses, for Windows,
  * which has no such header. Same semantics as the BSD originals.
  */
-#ifndef RNQJS_COMPAT_SYS_QUEUE_H
-#define RNQJS_COMPAT_SYS_QUEUE_H
+#ifndef QJS_COMPAT_SYS_QUEUE_H
+#define QJS_COMPAT_SYS_QUEUE_H
 
 #include <stddef.h>
 
