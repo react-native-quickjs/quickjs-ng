@@ -682,14 +682,15 @@ static int intrin_of(const JSObject *p)
 /* What compiled code needs to make a plain object the way js_new_plain_object_ex does. */
 static void take_nursery(JSContext *ctx, JJLayout *l)
 {
+    YNursery *yn = ctx->rt->nursery;
     int i;
 
     l->y_cls = NULL;
     if (!JS_RELAXED_LOAD(y_interp_on) || !y_mine(ctx) || !qjs_y_region())
         return;                     /* it keeps the nursery to its end; whether there is one is the same from the first compile on */
-    l->y_cls = qjs_ycls;
-    l->y_site = qjs_ysite;
-    l->y_epoch = &qjs_y_ep48;
+    l->y_cls = yn->cls;
+    l->y_site = yn->site;
+    l->y_epoch = &yn->ep48;
     l->y_cls_size = sizeof(YCls);
     l->y_site_size = sizeof(YSite);
     l->off_y_bump = offsetof(YCls, bump);
@@ -702,13 +703,13 @@ static void take_nursery(JSContext *ctx, JJLayout *l)
     static_assert(Y_CLS_CELL == JJ_CLS_CELL, "the cells of captured variables");
     static_assert(Y_NCLS == JJ_NURSERY_CLASSES, "the compiler knows every size class of the nursery");
     for (i = 0; i < Y_NCLS; i++) {
-        l->y_stride[i] = qjs_ycls[i].ready ? qjs_ycls[i].stride : 0;
-        l->y_head[i] = qjs_ycls[i].hdrw - ((uint64_t)1 << 32);     /* nobody owns it: a register names it */
+        l->y_stride[i] = yn->cls[i].ready ? yn->cls[i].stride : 0;
+        l->y_head[i] = yn->cls[i].hdrw - ((uint64_t)1 << 32);     /* nobody owns it: a register names it */
     }
     for (i = 0; i < 4; i++) {
         uint32_t c = i < 3 ? 13 + (uint32_t)i : Y_CLS_CELL, bsi;
 
-        if (qjs_ycls[c].ready)
+        if (yn->cls[c].ready)
             continue;
         bsi = (uint32_t)arena_get_size_index(sizeof(JSMallocBlockHeader) + (i < 3 ? sizeof(JSObject) + (4 + 4 * i) * 8 : sizeof(JSVarRef)));
         l->y_stride[c] = arena_block_sizes[bsi];
@@ -724,7 +725,7 @@ static void take_nursery(JSContext *ctx, JJLayout *l)
     for (i = 1; i <= JJ_PLAIN_ROOM_MAX; i++) {
         uint32_t c = y_plain_cls(i), bsi = JS_RELAXED_LOAD(js_plain_obj_bsi[y_plain_cap(i)]);
 
-        if (qjs_ycls[c].ready || bsi >= JS_ARENA_BLOCK_SIZE_COUNT)
+        if (yn->cls[c].ready || bsi >= JS_ARENA_BLOCK_SIZE_COUNT)
             continue;
         l->y_stride[c] = arena_block_sizes[bsi];
         l->y_head[c] = (uint64_t)Y_CHUNK_IDX | (uint64_t)bsi << 16 | (uint64_t)JS_PLAIN_GCBYTE() << 24 | (uint64_t)Y_RCB << 32;
@@ -733,7 +734,7 @@ static void take_nursery(JSContext *ctx, JJLayout *l)
     for (i = 1; i <= JS_YARR_MAX; i++) {
         uint32_t c = 4 + (uint32_t)i, bsi;
 
-        if (qjs_ycls[c].ready)
+        if (yn->cls[c].ready)
             continue;
         bsi = (uint32_t)arena_get_size_index(sizeof(JSMallocBlockHeader) + ((sizeof(JSObject) + (1 + (size_t)i) * sizeof(JSValue) + JS_ARENA_ALIGN - 1) & ~(size_t)(JS_ARENA_ALIGN - 1)));
         l->y_stride[c] = arena_block_sizes[bsi];
@@ -798,7 +799,7 @@ static int32_t take_shape(JSContext *ctx, JSJitJob *job, JSShape *sh)
     s->nprops = (uint32_t)sh->prop_count;
     s->layout = (uint16_t)(sh->layout_id != 0 ? 1 : 0);
     s->psize = (uint32_t)sh->prop_size;
-    s->ysite = (uint16_t)qjs_y_site_assign(sh);
+    s->ysite = (uint16_t)qjs_y_site_assign(ctx->rt->nursery, sh);
     return (int32_t)in->nshapes++;
 }
 
@@ -1669,6 +1670,7 @@ static void take_calls(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *j
 /* What jit_young_function writes for a function object of `c`, for compiled code to do it in place. */
 static void young_clos(JJClos *o, JSContext *ctx, JSFunctionBytecode *c)
 {
+    YNursery *yn = ctx->rt->nursery;
     JSShape *sh = ctx->closure_shape[JS_FUNC_NORMAL * 2 + c->has_prototype];
     uint32_t cls = sh != NULL ? jit_young_class(ctx, c, sh) : 0;
     JSObject p;
@@ -1678,10 +1680,10 @@ static void young_clos(JJClos *o, JSContext *ctx, JSFunctionBytecode *c)
         return;                     /* a compiled unit may have its body */
 #endif
     if (cls == 0 || c->func_kind != JS_FUNC_NORMAL || sh->proto != object_or_null(ctx->class_proto[JS_CLASS_BYTECODE_FUNCTION]) ||
-        (c->y_site == 0 && y_site_n >= countof(qjs_ysite)))
+        (c->y_site == 0 && yn->site_n >= countof(yn->site)))
         return;
     if (c->y_site == 0)
-        c->y_site = (uint16_t)y_site_n++;
+        c->y_site = (uint16_t)yn->site_n++;
     memset(&p, 0, sizeof(p));
     p.extensible = true;
     p.is_constructor = c->has_prototype;

@@ -916,6 +916,7 @@ enum { IV_ENT, IV_RAW, IV_NUM, IV_HELPER };
 
 static int im_put_value(JSImSave *K, uint64_t v, uint32_t kind)
 {
+    const YNursery *yn = K->ctx->rt->nursery;
     uint32_t e = 0;
 
     if (kind == JLK_HELPER)
@@ -928,8 +929,8 @@ static int im_put_value(JSImSave *K, uint64_t v, uint32_t kind)
         /* the number of an atom: as an entity that is one */
         return ref != 0 && (e = im_entity(K, IE_ATOMV, 1, 0, 0, ref)) != 0 && im_u(&K->rec, (uint64_t)e << 2 | IV_ENT);
     }
-    if (kind == JLK_SITE || (kind == JLK_RAW && v >= (uint64_t)(uintptr_t)qjs_ysite && v < (uint64_t)(uintptr_t)(qjs_ysite + countof(qjs_ysite)))) {
-        uint32_t i, y = (uint32_t)((const YSite *)(uintptr_t)v - qjs_ysite);
+    if (kind == JLK_SITE || (kind == JLK_RAW && yn != NULL && v >= (uint64_t)(uintptr_t)yn->site && v < (uint64_t)(uintptr_t)(yn->site + countof(yn->site)))) {
+        uint32_t i, y = (uint32_t)((const YSite *)(uintptr_t)v - yn->site);
 
         for (i = 0; i < K->job->in.nshapes && K->job->in.shapes[i].ysite != y; i++)
             ;
@@ -970,10 +971,10 @@ static void im_more_names(JSImSave *K)
 
 #if QJS_JIT_DEBUG
 /* Is it in one of the engine's tables that code uses? */
-static int im_own_data(const void *p)
+static int im_own_data(const YNursery *yn, const void *p)
 {
-    return ((const char *)p >= (const char *)qjs_ycls && (const char *)p < (const char *)(qjs_ycls + countof(qjs_ycls))) ||
-           ((const char *)p >= (const char *)qjs_ysite && (const char *)p < (const char *)(qjs_ysite + countof(qjs_ysite)));
+    return yn == NULL ? 0 : ((const char *)p >= (const char *)yn->cls && (const char *)p < (const char *)(yn->cls + countof(yn->cls))) ||
+           ((const char *)p >= (const char *)yn->site && (const char *)p < (const char *)(yn->site + countof(yn->site)));
 }
 #endif
 
@@ -1104,7 +1105,7 @@ static int im_make(JSImSave *K, JSFunctionBytecode *b, uint32_t pc, int framed, 
             why = "an address without a name";
             ok = 0;
 #if QJS_JIT_DEBUG
-            if (K->J->verify && o->links[i].kind == JLK_RAW && im_own_data((const void *)(uintptr_t)o->links[i].v))
+            if (K->J->verify && o->links[i].kind == JLK_RAW && im_own_data(K->ctx->rt->nursery, (const void *)(uintptr_t)o->links[i].v))
                 abort();                /* the engine's own: im_lay does not know it */
 #endif
             K->nunnamed++;

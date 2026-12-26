@@ -18,6 +18,10 @@ run() { # WHAT COMMAND...: one test; the end of its output is shown when it fail
 basic() {
     run "engine tests" "$b/run-test262$exe" -c tests.conf
     run "API" "$b/api-test$exe"
+    # the runtimes of all threads get few chunks for their nurseries, and from their first object on
+    run "API, no room for nurseries" env QJS_Y_RANGE=6 QJS_Y_AFTER=0 "$b/api-test$exe"
+    # every runtime's table of roots has cells of its own only, and none is missing
+    run "API, roots of the nurseries" env QJS_Y_CHECK=1 QJS_Y_AFTER=0 "$b/api-test$exe"
     run "regular expressions" "$b/lre-test$exe"
     run "console" env TMPDIR="$b" sh tests/console.sh "$b/qjs$exe"
 }

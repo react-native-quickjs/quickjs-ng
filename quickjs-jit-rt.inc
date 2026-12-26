@@ -626,12 +626,14 @@ static inline unsigned long long jit_cell_gcbyte(void)
 static JSVarRef *jit_cell_new(JSContext *ctx, JSValue v)
 {
     JSJit *J = ctx->rt->jit;
-    YCls *yk = &qjs_ycls[Y_CLS_CELL];
+    YNursery *yn = ctx->rt->nursery;
+    YCls *yk;
     JSVarRef *c;
 
     /* A nursery cell counts neither its value nor the compiled code that names it. A compiled unit's own stores to captured variables know
        no such cells. */
     if (likely(JS_RELAXED_LOAD(y_interp_on)) && y_mine(ctx) && likely(!y_gate_want && qjs_aot_form_v == 0)) {
+        yk = &yn->cls[Y_CLS_CELL];
         if (likely((uintptr_t)yk->bump + yk->stride <= (uintptr_t)yk->end) ||
             qjs_y_refill(ctx, Y_CLS_CELL, (unsigned)arena_get_size_index(sizeof(JSMallocBlockHeader) + sizeof(JSVarRef)), jit_cell_gcbyte())) {
             uint64_t *cell = (uint64_t *)yk->bump;
@@ -640,7 +642,7 @@ static JSVarRef *jit_cell_new(JSContext *ctx, JSValue v)
             cell[0] = yk->hdrw - ((uint64_t)1 << 32);
             cell[1] = 0;
             c = (JSVarRef *)(cell + 1);
-            cell[3] = (uint64_t)1 | (uint64_t)0x80 << 40 | qjs_y_ep48;        /* is_detached, in the nursery, since when */
+            cell[3] = (uint64_t)1 | (uint64_t)0x80 << 40 | yn->ep48;        /* is_detached, in the nursery, since when */
             c->pvalue = &c->value;
             c->value = v;
             return c;
@@ -723,7 +725,7 @@ static inline __attribute__((always_inline)) JSObject *jit_fill_function(JSConte
     p->class_id = JS_CLASS_BYTECODE_FUNCTION;
     p->values_inline = c->closure_var_count != 0;
     p->arr_kind = 0x80;
-    *(uint16_t *)((uint8_t *)p + 22) = (uint16_t)(qjs_y_ep48 >> 48);
+    *(uint16_t *)((uint8_t *)p + 22) = (uint16_t)(ctx->rt->nursery->ep48 >> 48);
     p->shape = sh;
     p->prop = (JSProperty *)(p + 1);
     p->prop[0].u.value = js_int32(c->defined_arg_count);
@@ -743,16 +745,18 @@ static inline JSObject *jit_young_function(JSContext *ctx, JSFunctionBytecode *c
 {
     static uint8_t bsis[3];
     uint32_t cls = jit_young_class(ctx, c, sh), si;
-    YCls *yk = &qjs_ycls[cls];
+    YNursery *yn = ctx->rt->nursery;
+    YCls *yk;
     YSite *ys;
     uint8_t *cell;
 
     if (cls == 0)
         return NULL;
+    yk = &yn->cls[cls];
     si = c->y_site;
-    if (unlikely(si == 0) && y_site_n < countof(qjs_ysite))
-        si = c->y_site = (uint16_t)y_site_n++;
-    ys = &qjs_ysite[si];
+    if (unlikely(si == 0) && yn->site_n < countof(yn->site))
+        si = c->y_site = (uint16_t)yn->site_n++;
+    ys = &yn->site[si];
     if (unlikely(ys->pre) && (++ys->tick & 63))
         return NULL;
     if (unlikely((uintptr_t)yk->bump + yk->stride > (uintptr_t)yk->end)) {
@@ -789,17 +793,18 @@ static inline __attribute__((always_inline)) JSObject *jit_quick_closure(JSConte
     JSShape *sh = realm->closure_shape[JS_FUNC_NORMAL * 2 + c->has_prototype];
     const JSClosureVar *v = c->closure_var;
     JSVarRef **from = m->u.func.var_refs, **to;
+    YNursery *yn = ctx->rt->nursery;
     YCls *yk;
     uint8_t *cell;
 
     /* it has a number once jit_young_class said yes, for reasons that stay, apart from these */
-    if (unlikely(si == 0 || qjs_ysite[si].pre || sh->prop_size > JS_OBJ_INLINE_PROPS || !JS_RELAXED_LOAD(y_interp_on) || !y_mine(ctx) ||
+    if (unlikely(si == 0 || yn == NULL || yn->site[si].pre || sh->prop_size > JS_OBJ_INLINE_PROPS || !JS_RELAXED_LOAD(y_interp_on) ||
                  sh->proto != object_or_null(realm->class_proto[JS_CLASS_BYTECODE_FUNCTION]) || ctx->rt->class_array[JS_CLASS_BYTECODE_FUNCTION].exotic))
         return NULL;
     room = (uint32_t)sh->prop_size + nref;
     if (unlikely(nref > JS_CLOSURE_INLINE_REFS || room > JIT_FN_ROOM_MAX))
         return NULL;
-    yk = &qjs_ycls[jit_room_class(room)];
+    yk = &yn->cls[jit_room_class(room)];
     cell = yk->bump;
     if (unlikely((uintptr_t)cell + yk->stride > (uintptr_t)yk->end))
         return NULL;
@@ -814,7 +819,7 @@ static inline __attribute__((always_inline)) JSObject *jit_quick_closure(JSConte
     }
     if (unlikely(k != n))
         return NULL;
-    qjs_ysite[si].made++;
+    yn->site[si].made++;
     yk->bump = cell + yk->stride;
     return jit_fill_function(realm, c, sh, cell, yk->hdrw - ((uint64_t)1 << 32), si);
 }

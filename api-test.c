@@ -3657,25 +3657,225 @@ for (let i = 0; i < 400000; i++) { \
 } \
 keep.every(o => o.b === undefined || o.b.a === o)";
     JSRuntime *rt = new_runtime();
-    JSContext *ctx = JS_NewContext(rt);
-    JSValue ret = eval(ctx, code);
+    JSContext *ctx;
+    JSValue ret;
 
+    assert(JS_SetNursery(rt, opaque != NULL) == 0);
+    ctx = JS_NewContext(rt);
+    ret = eval(ctx, code);
     assert(JS_IsBool(ret));
     assert(JS_VALUE_GET_BOOL(ret));
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
 }
 
-/* One runtime owns the nursery; the others keep their young objects in the heap, so it takes three to have two that collect them. */
+/* One of them has a nursery; the other two keep their young objects in the heap. */
 static void collect_on_threads(void)
 {
     js_thread_t threads[3];
     size_t i;
 
     for (i = 0; i < countof(threads); i++)
-        assert(js_thread_create(&threads[i], collect_young_objects, NULL, 0) == 0);
+        assert(js_thread_create(&threads[i], collect_young_objects, i == 0 ? threads : NULL, 0) == 0);
     for (i = 0; i < countof(threads); i++)
         assert(js_thread_join(threads[i]) == 0);
+}
+#endif
+
+/* Makes `n` rounds of small objects of every kind that has a place in the nursery. Some of each round stay, and all that is kept is looked at. */
+static const char nursery_code[] =
+"const kept = []; \
+class P { constructor(a, b) { this.a = a; this.b = b } sum() { return this.a + this.b } } \
+function bump() { this.a++ } \
+function make(i) { \
+    let count = i; \
+    const o = { i, p: new P(i, 1), list: [i, i + 1, i + 2], next: () => ++count }; \
+    o.bound = bump.bind(o.p); \
+    o.long = Array.from({ length: 20 }, (_, k) => ({ k })); \
+    o.m = /(\\d+)-(\\d+)/.exec(i + '-' + (i + 1)); \
+    o.grown = {}; \
+    for (let k = 0; k < i % 7; k++) \
+        o.grown['x' + k] = [k]; \
+    return o; \
+} \
+function good(o) { \
+    const i = o.i, a = o.p.a, c = o.next(); \
+    o.bound(); \
+    let g = 0; \
+    for (const k in o.grown) \
+        g += o.grown[k][0]; \
+    return o.p.sum() === a + 2 && c > i && o.next() === c + 1 && o.list[2] === i + 2 && o.long[19].k === 19 && \
+        o.m[1] === String(i) && o.m[2] === String(i + 1) && g === (i % 7) * (i % 7 - 1) / 2; \
+} \
+function rounds(n) { \
+    let ok = true; \
+    for (let i = 0; i < n; i++) { \
+        const o = make(i); \
+        ok = ok && good(o); \
+        if (i % 16 === 0) \
+            kept[(i >> 4) % 300] = o; \
+    } \
+    return ok && kept.every(good); \
+}";
+
+static void nursery_rounds(JSContext *ctx, int n)
+{
+    char call[64];
+    JSValue ret;
+
+    snprintf(call, sizeof(call), "rounds(%d)", n);
+    ret = eval(ctx, call);
+    assert(JS_IsBool(ret));
+    assert(JS_VALUE_GET_BOOL(ret));
+}
+
+static JSContext *new_nursery_program(int nursery)
+{
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx;
+    JSValue ret;
+
+    if (nursery >= 0)
+        assert(JS_SetNursery(rt, nursery) == 0);
+    ctx = JS_NewContext(rt);
+    ret = eval(ctx, nursery_code);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    return ctx;
+}
+
+static void free_nursery_program(JSContext *ctx)
+{
+    JSRuntime *rt = JS_GetRuntime(ctx);
+
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+/* A runtime does without a nursery when told so before its first context, and does the same then. */
+static void nursery_switch(void)
+{
+    JSContext *a = new_nursery_program(0), *b = new_nursery_program(1);
+    JSRuntime *rt;
+
+    assert(JS_SetNursery(JS_GetRuntime(a), true) == -1);
+    assert(JS_SetNursery(JS_GetRuntime(b), false) == -1);
+    nursery_rounds(a, 3000);
+    nursery_rounds(b, 3000);
+    free_nursery_program(a);
+    nursery_rounds(b, 3000);
+    free_nursery_program(b);
+
+    rt = JS_NewRuntime();
+    assert(JS_SetNursery(rt, false) == 0);
+    assert(JS_SetNursery(rt, false) == 0);
+    assert(JS_SetNursery(rt, true) == 0);
+    a = JS_NewContext(rt);
+    b = JS_NewContext(rt);
+    JS_FreeContext(b);
+    JS_FreeContext(a);
+    JS_FreeRuntime(rt);
+}
+
+/* Two runtimes in turn on one thread: each has its own cells, and the one that ends takes none of the other's. */
+static void nursery_in_turn(void)
+{
+    JSContext *a = new_nursery_program(-1), *b;
+    int i;
+
+    for (i = 0; i < 6; i++) {
+        b = new_nursery_program(-1);
+        nursery_rounds(a, 700);
+        nursery_rounds(b, 1500);
+        nursery_rounds(a, 700);
+        if (i & 1)
+            JS_RunGC(JS_GetRuntime(a));
+        free_nursery_program(b);
+        nursery_rounds(a, 700);
+    }
+    free_nursery_program(a);
+}
+
+/* The runtime that was there first ends, and a new one takes the chunks it gave back, while the second one goes on. */
+static void nursery_first_ends(void)
+{
+    JSContext *a = new_nursery_program(-1), *b;
+    int i;
+
+    for (i = 0; i < 6; i++) {
+        b = new_nursery_program(-1);
+        nursery_rounds(a, 900);
+        nursery_rounds(b, 900);
+        free_nursery_program(a);
+        nursery_rounds(b, 900);
+        a = b;
+    }
+    free_nursery_program(a);
+}
+
+#if JS_HAVE_THREADS
+/* runtimes that begin and end while those of the other threads work */
+static void nursery_thread(void *opaque)
+{
+    int k = *(int *)opaque, i;
+
+    for (i = 0; i < 6; i++) {
+        JSContext *ctx = new_nursery_program(-1);
+
+        nursery_rounds(ctx, 300 + 900 * ((i + k) % 4));
+        free_nursery_program(ctx);
+    }
+}
+
+static void nursery_moved_thread(void *opaque)
+{
+    JSContext *ctx = opaque;
+
+    JS_UpdateStackTop(JS_GetRuntime(ctx));
+    nursery_rounds(ctx, 2000);
+}
+
+/* two threads: the first runtime ends while the second one makes objects */
+static void nursery_first_ends_on_threads(void)
+{
+    js_thread_t other;
+    int i;
+
+    for (i = 0; i < 6; i++) {
+        JSContext *a = new_nursery_program(-1), *b = new_nursery_program(-1);
+
+        nursery_rounds(a, 900);
+        assert(js_thread_create(&other, nursery_moved_thread, b, 0) == 0);
+        nursery_rounds(a, 300 * i);
+        free_nursery_program(a);
+        assert(js_thread_join(other) == 0);
+        JS_UpdateStackTop(JS_GetRuntime(b));
+        nursery_rounds(b, 900);
+        free_nursery_program(b);
+    }
+}
+
+static void nursery_on_threads(void)
+{
+    js_thread_t threads[4], other;
+    int k[4], i;
+    JSContext *ctx = new_nursery_program(-1);
+
+    for (i = 0; i < 4; i++) {
+        k[i] = i;
+        assert(js_thread_create(&threads[i], nursery_thread, &k[i], 0) == 0);
+    }
+    /* this one goes from thread to thread meanwhile */
+    for (i = 0; i < 3; i++) {
+        nursery_rounds(ctx, 1000);
+        assert(js_thread_create(&other, nursery_moved_thread, ctx, 0) == 0);
+        assert(js_thread_join(other) == 0);
+        JS_UpdateStackTop(JS_GetRuntime(ctx));
+    }
+    for (i = 0; i < 4; i++)
+        assert(js_thread_join(threads[i]) == 0);
+    nursery_rounds(ctx, 1000);
+    free_nursery_program(ctx);
 }
 #endif
 
@@ -4229,8 +4429,13 @@ int main(void)
     compiled_program_memory();
     fused_product_release();
     loop_constant_kept();
+    nursery_switch();
+    nursery_in_turn();
+    nursery_first_ends();
 #if JS_HAVE_THREADS
     collect_on_threads();
+    nursery_first_ends_on_threads();
+    nursery_on_threads();
 #endif
     array_iterator_two_contexts();
     collection_bound();
