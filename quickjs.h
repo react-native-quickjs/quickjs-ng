@@ -686,6 +686,10 @@ static inline bool JS_VALUE_IS_NAN(JSValue v)
    time than to compile the source now and what waited of it at the write. Without it the functions wait for their first call or for the
    write, for a result that is run in this process. */
 #define JS_EVAL_FLAG_FOR_WRITE (1 << 10)
+/* With JS_EVAL_TYPE_MODULE: a source that does not parse as a module is no error, JS_Eval returns undefined and leaves no exception. The
+   source can then be compiled as a script. A module that parses but cannot be linked, as one that it imports is missing or has an error, still
+   throws. For a file that can be either, in place of JS_DetectModule, which compiles the source only to find out. */
+#define JS_EVAL_FLAG_TRY_MODULE (1 << 11)
 
 typedef JSValue JSCFunction(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 typedef JSValue JSCFunctionMagic(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);

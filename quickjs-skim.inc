@@ -556,6 +556,82 @@ static int skim_object(JSParseState *s, JSSkim *k)
     return 0;
 }
 
+/* The end of an element of an array literal that is a plain value, a decimal number, a string without escapes, null, true, false, !0 or !1, if a
+   ',' or a ']' follows it; else NULL or anything that neither follows. */
+static const uint8_t *skim_plain_value(const uint8_t *p, const uint8_t *end)
+{
+    if (*p == '"' || *p == '\'') {
+        const uint8_t *q = js_scan_plain(p + 1, end, *p);
+        return q < end && *q == *p ? q + 1 : NULL;
+    }
+    if (*p == '-')
+        p++;
+    else if (*p == '!')
+        return p[1] == '0' || p[1] == '1' ? p + 2 : NULL;
+    else if (*p == 'n' && end - p > 4 && !memcmp(p, "null", 4))
+        return p + 4;
+    else if (*p == 't' && end - p > 4 && !memcmp(p, "true", 4))
+        return p + 4;
+    else if (*p == 'f' && end - p > 5 && !memcmp(p, "false", 5))
+        return p + 5;
+    if (is_digit(*p)) {
+        if (*p == '0' && is_digit(p[1])) /* 010 */
+            return NULL;
+        while (is_digit(*p))
+            p++;
+        if (*p == '.')
+            p++;
+    } else if (*p == '.' && is_digit(p[1])) {
+        p++;
+    } else {
+        return NULL;
+    }
+    while (is_digit(*p))
+        p++;
+    if (*p == 'e' || *p == 'E') {
+        p += p[1] == '-' || p[1] == '+' ? 2 : 1;
+        if (!is_digit(*p))
+            return NULL;
+        while (is_digit(*p))
+            p++;
+    }
+    return p;
+}
+
+/* Goes over the plain values that follow the token, the '[' of an array literal or a ',' in it, to the ',' or the ']' after the last of them. With
+   none the token stays. */
+static int skim_plain_elements(JSParseState *s)
+{
+    const uint8_t *p = s->buf_ptr, *q, *last = NULL;
+    int line_num = s->line_num;
+    const uint8_t *line_start = s->line_start, *eol = s->eol, *mark = s->mark;
+
+    for (;;) {
+        q = skim_plain_value(js_skip_plain_space(s, p), s->buf_end);
+        if (!q)
+            break;
+        q = js_skip_plain_space(s, q);
+        if (*q != ',' && *q != ']')
+            break;
+        last = q;
+        line_num = s->line_num;
+        line_start = s->line_start;
+        eol = s->eol;
+        mark = s->mark;
+        if (*q == ']')
+            break;
+        p = q + 1;
+    }
+    s->line_num = line_num;
+    s->line_start = line_start;
+    s->eol = eol;
+    s->mark = mark;
+    if (!last)
+        return 0;
+    s->buf_ptr = last;
+    return next_token(s) ? -1 : 0;
+}
+
 static int skim_arguments(JSParseState *s, JSSkim *k)
 {
     int n = 0;
@@ -686,18 +762,20 @@ static int skim_postfix(JSParseState *s, JSSkim *k, bool call)
         SKIM_TRY(skim_object(s, k));
         break;
     case '[':
-        SKIM_NEXT();
-        while (s->token.val != ']') {
-            if (s->token.val == ',') {
-                SKIM_NEXT();
+        for (;;) { /* the token is the '[' or a ',' */
+            SKIM_TRY(skim_plain_elements(s));
+            if (s->token.val == ']')
+                break;
+            SKIM_NEXT();
+            if (s->token.val == ',')
                 continue;
-            }
+            if (s->token.val == ']')
+                break;
             if (s->token.val == TOK_ELLIPSIS)
                 SKIM_NEXT();
             SKIM_TRY(skim_assign(s, k, PF_IN_ACCEPTED));
             if (s->token.val != ',')
                 break;
-            SKIM_NEXT();
         }
         SKIM_EXPECT(']');
         break;

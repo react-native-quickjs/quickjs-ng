@@ -1754,6 +1754,9 @@ typedef struct JSReReq {
     bool lit8_ok;          /* every unit of r.lit fits in 8 bits */
     uint8_t lit8[LRE_REQ_MAX];
     const LreAotEntry *aot; /* the matcher this program carries for the bytecode, or NULL */
+    LREFirst *first;       /* lre_first_units' answer; NULL: nothing is known, or not asked yet */
+    uint32_t first_entry;
+    bool first_done;       /* it was asked */
     bool sets_done;        /* unit_sets and nsets are computed */
     int8_t nwide;          /* lre_first_wide's answer; -2: not asked yet */
     uint16_t wide[LRE_WIDE_RANGES][2];
@@ -8290,6 +8293,7 @@ static void js_release_context(JSContext *ctx)
             if (ctx->re_req[i].bc) {
                 JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, ctx->re_req[i].bc));
                 js_free_rt(ctx->rt, ctx->re_req[i].unit_sets);
+                js_free_rt(ctx->rt, ctx->re_req[i].first);
 #if QJS_JIT
                 if (ctx->re_req[i].jit_rx)
                     js_jit_regexp_free(ctx->rt, ctx->re_req[i].jit_rx);
@@ -12912,18 +12916,7 @@ static JSValue JS_NewObjectFromShapeCapExtra(JSContext *ctx, JSShape *sh,
 
     js_trigger_gc(ctx->rt, sizeof(JSObject) + sizeof(JSProperty) * sh->prop_size);
     {
-        uint32_t inline_cap = ((class_id == JS_CLASS_OBJECT ||
-                                class_id == JS_CLASS_BYTECODE_FUNCTION ||
-                                class_id == JS_CLASS_BOUND_FUNCTION ||
-                                class_id == JS_CLASS_FOR_IN_ITERATOR ||
-                                class_id == JS_CLASS_PROMISE ||
-                                class_id == JS_CLASS_PROMISE_RESOLVE_FUNCTION ||
-                                class_id == JS_CLASS_PROMISE_REJECT_FUNCTION ||
-                                class_id == JS_CLASS_ARRAY ||
-                                class_id == JS_CLASS_ARGUMENTS ||
-                                class_id == JS_CLASS_MAPPED_ARGUMENTS) &&
-                               sh->prop_size <= JS_OBJ_INLINE_PROPS) ?
-                              sh->prop_size : 0;
+        uint32_t inline_cap = sh->prop_size <= JS_OBJ_INLINE_PROPS ? sh->prop_size : 0;
         if (req_cap > inline_cap && class_id == JS_CLASS_OBJECT) {
             if (req_cap > JS_OBJ_LEARNED_INLINE_MAX)
                 req_cap = JS_OBJ_LEARNED_INLINE_MAX;
@@ -31092,6 +31085,34 @@ static JSValue js_index_to_string(JSContext *ctx, uint32_t idx)
     return JS_AtomToValue(ctx, __JS_AtomFromUInt32(idx));
 }
 
+/* Is the name of a for-in still there? A proxy in the prototype chain is asked for the property too: its `has` can deny one that it lists. */
+static int js_for_in_has(JSContext *ctx, JSValueConst obj, JSAtom prop)
+{
+    JSObject *p;
+    JSValue o;
+    int ret = JS_HasProperty(ctx, obj, prop);
+
+    if (ret != 0 || JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return ret;
+    for (p = JS_VALUE_GET_OBJ(obj); p != NULL && p->class_id != JS_CLASS_PROXY; p = p->shape->proto)
+        ;
+    if (p == NULL)
+        return 0;
+    for (o = js_dup(JS_MKPTR(JS_TAG_OBJECT, p)); !JS_IsNull(o);) {
+        ret = JS_GetOwnPropertyInternal(ctx, NULL, JS_VALUE_GET_OBJ(o), prop);
+        if (ret == 0)
+            ret = js_poll_interrupts(ctx);
+        if (ret != 0) {
+            JS_FreeValue(ctx, o);
+            return ret;
+        }
+        o = JS_GetPrototypeFree(ctx, o);
+        if (JS_IsException(o))
+            return -1;
+    }
+    return 0;
+}
+
 /* enum_obj -> enum_obj value done */
 static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
 {
@@ -31125,7 +31146,7 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
                 continue;
             if (shape_live)
                 break;
-            ret = JS_HasProperty(ctx, it->obj, prop);
+            ret = js_for_in_has(ctx, it->obj, prop);
             if (ret < 0)
                 return ret;
             if (ret)
@@ -31187,7 +31208,7 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
             if (p->class_id == JS_CLASS_PROXY)
                 break;
         }
-        ret = JS_HasProperty(ctx, obj, prop);
+        ret = js_for_in_has(ctx, obj, prop);
         if (ret < 0)
             return ret;
         if (ret)
@@ -99265,6 +99286,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     /* Could add a flag to avoid resolution if necessary */
     if (m) {
         m->func_obj = fun_obj;
+        flags &= ~JS_EVAL_FLAG_TRY_MODULE; /* it is a module */
         if (js_resolve_module(ctx, m) < 0)
             goto fail1;
         fun_obj = JS_NewModuleValue(ctx, m);
@@ -99285,6 +99307,10 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     /* XXX: should free all the unresolved dependencies */
     if (m)
         js_free_module_def(ctx, m);
+    if (eval_type == JS_EVAL_TYPE_MODULE && (flags & JS_EVAL_FLAG_TRY_MODULE)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return JS_UNDEFINED;
+    }
     return JS_EXCEPTION;
 }
 
@@ -105868,9 +105894,33 @@ static JSValue js_own_list(JSContext *ctx, JSObject *p, int kind)
 
 #if !QJS_PACKED_ARRAYS
     if (p->class_id == JS_CLASS_ARRAY) {
-        if (!p->fast_array || p->holey || sh->prop_count != 1 || p->u.array.count > countof(t))
+        if (!p->fast_array || p->holey || sh->prop_count != 1)
             return JS_UNINITIALIZED;
         n = p->u.array.count;
+        if (n > countof(t)) {
+            JSObject *q;
+
+            if (kind != JS_ITERATOR_KIND_KEY)
+                return JS_UNINITIALIZED;
+            r = JS_NewArray(ctx);
+            if (JS_IsException(r))
+                return r;
+            q = JS_VALUE_GET_OBJ(r);
+            if (expand_fast_array(ctx, q, n))
+                goto fail_keys;
+            for (i = 0; i < n; i++) {
+                pair[0] = js_index_to_string(ctx, i);
+                if (JS_IsException(pair[0]))
+                    goto fail_keys;
+                JS_ARR_VALS(q)[i] = pair[0];
+                q->u.array.count = i + 1;
+            }
+            q->prop[0].u.value = js_int32(n);
+            return r;
+        fail_keys:
+            JS_FreeValue(ctx, r);
+            return JS_EXCEPTION;
+        }
         if (n == 0)
             return js_empty_result(ctx);
         for (i = 0; i < n; i++)
@@ -107771,6 +107821,23 @@ static JSValue js_aggregate_error_constructor(JSContext *ctx,
 
 /* Array */
 
+/* Move n values within an array when none of those copied or overwritten has a count. */
+static bool js_copy_plain(JSValue *to, const JSValue *from, int64_t n)
+{
+    int64_t i, k;
+
+    for (i = 0; i < n; i = k) {
+        unsigned counted = 0;
+
+        for (k = i; k < min_int64(i + 64, n); k++)
+            counted |= JS_VALUE_HAS_REF_COUNT(to[k]) | JS_VALUE_HAS_REF_COUNT(from[k]);
+        if (counted)
+            return false;
+    }
+    memmove(to, from, n * sizeof(*to));
+    return true;
+}
+
 static int JS_CopySubArray(JSContext *ctx,
                            JSValue obj, int64_t to_pos,
                            int64_t from_pos, int64_t count, int dir)
@@ -107807,6 +107874,10 @@ static int JS_CopySubArray(JSContext *ctx,
             if (dir < 0) {
                 l = min_int64(l, from + 1);
                 l = min_int64(l, to + 1);
+                if (js_copy_plain(&JS_ARR_VALS(p)[to - l + 1], &JS_ARR_VALS(p)[from - l + 1], l)) {
+                    i += l;
+                    continue;
+                }
                 for(j = 0; j < l; j++) {
                     set_value(ctx, &JS_ARR_VALS(p)[to - j],
                               js_dup(JS_ARR_VALS(p)[from - j]));
@@ -107814,6 +107885,10 @@ static int JS_CopySubArray(JSContext *ctx,
             } else {
                 l = min_int64(l, len - from);
                 l = min_int64(l, len - to);
+                if (js_copy_plain(&JS_ARR_VALS(p)[to], &JS_ARR_VALS(p)[from], l)) {
+                    i += l;
+                    continue;
+                }
                 for(j = 0; j < l; j++) {
                     set_value(ctx, &JS_ARR_VALS(p)[to + j],
                               js_dup(JS_ARR_VALS(p)[from + j]));
@@ -114911,7 +114986,34 @@ static JSValue js_string_split_body(JSContext *ctx, JSValueConst this_val,
         }
         if (expand_fast_array(ctx, JS_VALUE_GET_OBJ(A), n))
             goto exception;
-        for (i = 0; i < n; i++) {
+        i = 0;
+#if !QJS_PACKED_ARRAYS
+        {
+            JSObject *ap = JS_VALUE_GET_OBJ(A);
+            JSValue *av = JS_ARR_VALS(ap);
+            JSString **one = ctx->rt->onechar;
+
+            /* the array has its room, and most characters have a string that is kept: only counts change */
+            for (; i < n; i++) {
+                uint32_t c = sp->is_wide_char ? str16(sp)[i] : str8(sp)[i];
+
+                if (c < 0x100 && likely(one[c] != NULL)) {
+                    JS_REF_COUNT(one[c])++;
+                    T = JS_MKPTR(JS_TAG_STRING, one[c]);
+                } else {
+                    T = js_new_string_char(ctx, c);
+                    if (JS_IsException(T))
+                        break;
+                }
+                av[i] = T;
+            }
+            ap->u.array.count = i;
+            ap->prop[0].u.value = js_int32(i);
+            if (i < n)
+                goto exception;
+        }
+#endif
+        for (; i < n; i++) {
             T = js_new_string_char(ctx, string_get(sp, i));
             if (JS_IsException(T) || add_fast_array_element(ctx, JS_VALUE_GET_OBJ(A), T, 0) < 0)
                 goto exception;
@@ -117634,6 +117736,78 @@ static int js_regexp_match_unit_sets(JSContext *ctx, uint8_t **capture, const JS
     return 0;
 }
 
+static const LREFirst *js_regexp_first_units(JSContext *ctx, JSReReq *e, const uint8_t *re_bytecode)
+{
+    if (!e->first_done) {
+        LREFirst f;
+
+        e->first_done = true;
+        e->first_entry = lre_first_units(re_bytecode, &f);
+        if (e->first_entry != 0 && (e->first = js_malloc_rt(ctx->rt, sizeof(f))) != NULL)
+            *e->first = f;
+    }
+    return e->first;
+}
+
+/* Matches on a 16-bit string from `i` on, entering the matcher only where the first unit is one that a match can start with and, after a unit
+   below 256, the next character is one that can follow. */
+static int js_regexp_match_first_units(JSContext *ctx, uint8_t **capture, const JSReReq *e, const LREFirst *f, const uint8_t *re_bytecode,
+                                       JSString *str, int i)
+{
+    const uint16_t *s = str16(str);
+    bool unicode = (lre_get_flags(re_bytecode) & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0, low = false;
+    int len = str->len, k, ret, budget = JS_REGEXP_SCAN_CHUNK_SIZE;
+    uint32_t c;
+
+#define UNIT_IN(set, c) ((set)[(c) >> 3] >> ((c) & 7) & 1)
+    for (k = 0; k < 32; k++)
+        low |= f->first[k] != 0;
+    if (unicode && i > 0 && i < len && is_lo_surrogate(s[i]) && is_hi_surrogate(s[i - 1]))
+        i--;                    /* no match starts within a character */
+    for (; i < len; i++) {
+        c = s[i];
+        if (c < 256 && low) {
+            if (--budget == 0) {
+                if (lre_check_timeout(ctx))
+                    return LRE_RET_TIMEOUT;
+                budget = JS_REGEXP_SCAN_CHUNK_SIZE;
+            }
+            if (!UNIT_IN(f->first, c))
+                continue;
+            if (!UNIT_IN(f->alone, c)) {
+                if (i + 1 >= len)
+                    continue;
+                c = s[i + 1];
+                if (c < 256 ? !UNIT_IN(f->second, c) : !f->second_wide)
+                    continue;
+            }
+        } else {
+            for (k = 0; k < f->nwide && c - f->wide[k][0] > (uint32_t)(f->wide[k][1] - f->wide[k][0]); k++)
+                ;
+            if (k == f->nwide) {
+                /* several units at a time over text that has none */
+                k = js_regexp_first_set_scan16(ctx, f->first, f->wide, f->nwide, s, i + 1, len);
+                if (k == LRE_RET_TIMEOUT)
+                    return LRE_RET_TIMEOUT;
+                i = k - 1;
+                continue;
+            }
+            if (unicode && i > 0 && is_lo_surrogate(c) && is_hi_surrogate(s[i - 1]))
+                continue;
+            if (--budget == 0) {
+                if (lre_check_timeout(ctx))
+                    return LRE_RET_TIMEOUT;
+                budget = JS_REGEXP_SCAN_CHUNK_SIZE;
+            }
+        }
+        ret = lre_exec_at_ex(e->aot, capture, re_bytecode, e->first_entry, str8(str), i, len, 1, ctx);
+        if (ret != 0)
+            return ret;
+    }
+#undef UNIT_IN
+    return 0;
+}
+
 /* Match a pattern with a known mandatory first-character set: scan the input
    for a character in the set (a cheap 256-bit bitmap test, SIMD-accelerated
    for 8-bit strings), then run the interpreter anchored there. Handles
@@ -117673,6 +117847,8 @@ static int js_regexp_match_first_set(JSContext *ctx, uint8_t **capture,
         }
         return 0;
     }
+    if (e != NULL && js_regexp_first_units(ctx, e, re_bytecode) != NULL)
+        return js_regexp_match_first_units(ctx, capture, e, e->first, re_bytecode, str, start_index);
     if (e != NULL && e->nwide == -2)
         e->nwide = has_wide ? (int8_t)lre_first_wide(re_bytecode, entry, e->wide) : 0;
     if (e != NULL && e->nwide >= 0) {
@@ -117801,6 +117977,7 @@ static JSReReq *js_regexp_req(JSContext *ctx, JSRegExp *re, const JSString *str,
     if (e[JS_RE_REQ_WAYS - 1].bc) {
         JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, e[JS_RE_REQ_WAYS - 1].bc));
         js_free(ctx, e[JS_RE_REQ_WAYS - 1].unit_sets);
+        js_free(ctx, e[JS_RE_REQ_WAYS - 1].first);
 #if QJS_JIT
         if (e[JS_RE_REQ_WAYS - 1].jit_rx)
             js_jit_regexp_free(ctx->rt, e[JS_RE_REQ_WAYS - 1].jit_rx);
@@ -117987,7 +118164,7 @@ static int js_regexp_match_generic(JSContext *ctx, uint8_t **capture,
                                    const JSRegExpExecData *d, JSRegExp *re,
                                    JSString *str, int start_index)
 {
-    const JSReReq *e = js_regexp_req(ctx, re, str, start_index);
+    JSReReq *e = js_regexp_req(ctx, re, str, start_index);
 
     if (e && e->r.anchored) {
         int k;
@@ -118016,6 +118193,8 @@ static int js_regexp_match_generic(JSContext *ctx, uint8_t **capture,
     }
     if (!js_regexp_req_start(e, str, &start_index))
         return 0;
+    if (e && str->is_wide_char && js_regexp_first_units(ctx, e, d->bytecode) != NULL)
+        return js_regexp_match_first_units(ctx, capture, e, e->first, d->bytecode, str, start_index);
     return lre_exec_ex(e ? e->aot : NULL, capture, d->bytecode, str8(str), start_index,
                        str->len, str->is_wide_char, ctx);
 }
@@ -124400,6 +124579,49 @@ static __attribute__((noinline)) int map_table_grow(JSContext *ctx, JSMapState *
     return 0;
 }
 
+static JSValue js_map_set(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
+
+/* Fill the new collection `obj` from an array when nothing of the program can run on the way: `adder` is the engine's own, the array iterates as
+   arrays do, and each entry of a Map is an array that has both elements. 0: not such a case, and nothing was added; -1: exception. */
+static int js_map_fill(JSContext *ctx, JSValueConst obj, JSValueConst adder, JSValueConst arr, int magic)
+{
+    JSObject *f, *a, *q;
+    JSValueConst *v, *w;
+    JSValue r;
+    uint32_t i, n;
+
+    if (JS_VALUE_GET_TAG(arr) != JS_TAG_OBJECT)
+        return 0;
+    f = JS_VALUE_GET_OBJ(adder);
+    a = JS_VALUE_GET_OBJ(arr);
+    if (f->class_id != JS_CLASS_C_FUNCTION || f->u.cfunc.cproto != JS_CFUNC_generic_magic || f->u.cfunc.c_function.generic_magic != js_map_set ||
+        f->u.cfunc.magic != magic || a->class_id != JS_CLASS_ARRAY || !a->fast_array || !JS_ARR_GENERIC(a) || !js_array_iteration_pristine(ctx, a))
+        return 0;
+    n = a->u.array.count;
+    v = vc(JS_ARR_VALS(a));
+    for (i = 0; i < n; i++) {
+        if (!(magic & MAGIC_SET)) {
+            if (JS_VALUE_GET_TAG(v[i]) != JS_TAG_OBJECT)
+                return 0;
+            q = JS_VALUE_GET_OBJ(v[i]);
+            if (q->class_id != JS_CLASS_ARRAY || !q->fast_array || q->holey || !JS_ARR_GENERIC(q) || q->u.array.count < 2)
+                return 0;
+            if ((magic & MAGIC_WEAK) && !is_valid_weakref_target(JS_ARR_VALS(q)[0]))
+                return 0;
+        } else if ((magic & MAGIC_WEAK) && !is_valid_weakref_target(v[i])) {
+            return 0;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        w = magic & MAGIC_SET ? &v[i] : vc(JS_ARR_VALS(JS_VALUE_GET_OBJ(v[i])));
+        r = js_map_set(ctx, obj, magic & MAGIC_SET ? 1 : 2, w, magic);
+        if (JS_IsException(r))
+            return -1;
+        JS_FreeValue(ctx, r);
+    }
+    return 1;
+}
+
 static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
                                   int argc, JSValueConst *argv, int magic)
 {
@@ -124436,6 +124658,13 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
             goto fail;
         }
 
+        done = js_map_fill(ctx, obj, adder, arr, magic);
+        if (done < 0)
+            goto fail;
+        if (done > 0) {
+            JS_FreeValue(ctx, adder);
+            return obj;
+        }
         iter = JS_GetIterator(ctx, arr, false);
         if (JS_IsException(iter))
             goto fail;
@@ -125315,7 +125544,7 @@ static void js_map_iterator_finalizer(JSRuntime *rt, JSValueConst val)
             map_decref_record(rt, it->cur_record);
         }
         JS_FreeValueRT(rt, it->obj);
-        js_free_rt(rt, it);
+        /* it lives in the object's own block (js_create_map_iterator) */
     }
 }
 
@@ -125338,27 +125567,30 @@ static JSValue js_create_map_iterator(JSContext *ctx, JSValueConst this_val,
     JSMapState *s;
     JSMapIteratorData *it;
     JSValue enum_obj;
+    JSObject *proto, *p;
+    JSShape *sh;
 
     kind = magic >> 2;
     magic &= 3;
     s = JS_GetOpaque2(ctx, this_val, JS_CLASS_MAP + magic);
     if (!s)
         return JS_EXCEPTION;
-    enum_obj = JS_NewObjectClass(ctx, JS_CLASS_MAP_ITERATOR + magic);
+    proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_MAP_ITERATOR + magic]);
+    sh = find_hashed_shape_proto(ctx->rt, proto);
+    sh = likely(sh != NULL) ? js_dup_shape(sh) : js_new_shape(ctx, proto);
+    if (!sh)
+        return JS_EXCEPTION;
+    enum_obj = JS_NewObjectFromShapeCapExtra(ctx, sh, JS_CLASS_MAP_ITERATOR + magic, NULL, 0,
+                                             (sizeof(*it) + sizeof(JSValue) - 1) / sizeof(JSValue));
     if (JS_IsException(enum_obj))
-        goto fail;
-    it = js_malloc(ctx, sizeof(*it));
-    if (!it) {
-        JS_FreeValue(ctx, enum_obj);
-        goto fail;
-    }
+        return enum_obj;
+    p = JS_VALUE_GET_OBJ(enum_obj);
+    it = (JSMapIteratorData *)((JSProperty *)((uint8_t *)p + js_object_body_size(p->class_id)) + p->prop_inline_cap);
     it->obj = js_dup(this_val);
     it->kind = kind;
     it->cur_record = NULL;
-    JS_SetOpaqueInternal(enum_obj, it);
+    p->u.map_iterator_data = it;
     return enum_obj;
- fail:
-    return JS_EXCEPTION;
 }
 
 /* The next record, which the iterator keeps in memory until it moves on, or NULL at the end. */

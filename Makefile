@@ -84,6 +84,14 @@ codegen: $(QJSC)
 	$(QJSC) -C -ss -o builtin-iterator-zip.h builtin-iterator-zip.js
 	$(QJSC) -C -ss -o builtin-iterator-zip-keyed.h builtin-iterator-zip-keyed.js
 
+# the same for the register VM, with a qjsc that has it
+codegen-regvm: $(QJSC)
+	$(QJSC) -ss -N qjsc_repl_regvm -o gen/repl.regvm.h -m repl.js
+	$(QJSC) -ss -N qjsc_standalone_regvm -o gen/standalone.regvm.h -m standalone.js
+	$(QJSC) -C -ss -o builtin-array-fromasync.regvm.h builtin-array-fromasync.js
+	$(QJSC) -C -ss -o builtin-iterator-zip.regvm.h builtin-iterator-zip.js
+	$(QJSC) -C -ss -o builtin-iterator-zip-keyed.regvm.h builtin-iterator-zip-keyed.js
+
 debug:
 	BUILD_TYPE=Debug $(MAKE)
 
@@ -146,4 +154,4 @@ unicode_gen: $(BUILD_DIR)
 libunicode-table.h: unicode_gen
 	$(BUILD_DIR)/unicode_gen unicode $@
 
-.PHONY: all amalgam ctest cxxtest debug fuzz jscheck install clean codegen distclean stats test test262 test262-update test262-check microbench unicode_gen $(QJS) $(QJSC)
+.PHONY: codegen-regvm all amalgam ctest cxxtest debug fuzz jscheck install clean codegen distclean stats test test262 test262-update test262-check microbench unicode_gen $(QJS) $(QJSC)
