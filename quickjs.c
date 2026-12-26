@@ -56674,13 +56674,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         if (unlikely(sf->var_ref_count != 0)) {
             /* variable references reference the stack: must close them */
             close_var_refs(rt, sf);
-        }
-        /* free the local variables and stack */
-        for(pval = local_buf; pval < sp; pval++) {
-            JS_FreeValue(ctx, *pval);
-        }
-        if (unlikely(sf->var_ref_count != 0))
+            for(pval = local_buf; pval < sp; pval++)
+                JS_FreeValue(ctx, *pval);
             js_closcyc_frame(rt, sf, false);
+        } else {
+            for(pval = local_buf; pval < sp; pval++)
+                JS_FreeValue(ctx, *pval);
+        }
     }
     REGVM_LEAVE_FRAME(rt, sf);
     rt->current_stack_frame = sf->prev_frame;
