@@ -4140,6 +4140,75 @@ static void waiting_functions_from_bytecode(void)
     free(copy);
 }
 
+static void free_overwritten(JSRuntime *rt, void *opaque, const uint8_t *buf)
+{
+    size_t *len = opaque;
+
+    memset((void *)buf, 0x55, *len);
+    *len = 0;
+}
+
+/* The text of a function that waits is in the buffer of the file: that is given back after the last function that needs it, not before. */
+static void waiting_functions_keep_buffer(void)
+{
+    /* one function around the others: they share the text of the file */
+    static const char src[] = "!function () { globalThis.f = function (a) { return (function g(b) { return b + 1; })(a) + String(f).length; };"
+        " globalThis.h = (a) => { return a * 2; };", tail[] = " }(); 0";
+    static const char fill[] = " function unused(a) { return a + 'a long text that nobody needs'; }";
+    char *big = malloc(sizeof(src) + sizeof(tail) + 400 * sizeof(fill));
+    int i, k;
+
+    for (i = 0; i < 2; i++) { /* 1: f and h are a small part of the text, and the register VM gives them copies */
+        JSRuntime *rt = new_runtime();
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue v, global;
+        size_t len, left;
+        uint8_t *buf, *own;
+        int32_t n;
+
+        strcpy(big, src);
+        for (k = 0; k < (i ? 400 : 0); k++)
+            strcat(big, fill);
+        strcat(big, tail);
+        v = JS_Eval(ctx, big, strlen(big), "a", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+        assert(!JS_IsException(v));
+        buf = JS_WriteObject(ctx, &len, v, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_WAITING);
+        assert(buf);
+        own = malloc(len);
+        memcpy(own, buf, len);
+        js_free(ctx, buf);
+        JS_FreeValue(ctx, v);
+        left = len;
+        v = JS_ReadObjectOwned(ctx, own, len, JS_READ_OBJ_BYTECODE | JS_READ_OBJ_LAZY, free_overwritten, &left);
+        assert(!JS_IsException(v));
+        v = JS_EvalFunction(ctx, v);
+        assert(!JS_IsException(v));
+        JS_FreeValue(ctx, v);
+        global = JS_GetGlobalObject(ctx);
+        JS_RunGC(rt);
+        JS_RunGC(rt);
+        if (i == 0)
+            assert(left == len);
+        /* the first call, which compiles the function */
+        v = eval(ctx, "f(1)");
+        assert(!JS_ToInt32(ctx, &n, v) && n == 2 + 80);
+        JS_FreeValue(ctx, v);
+        v = eval(ctx, "h(4) + String(h).length");
+        assert(!JS_ToInt32(ctx, &n, v) && n == 8 + 24);
+        JS_FreeValue(ctx, v);
+        JS_SetPropertyStr(ctx, global, "f", JS_UNDEFINED);
+        JS_SetPropertyStr(ctx, global, "h", JS_UNDEFINED);
+        JS_FreeValue(ctx, global);
+        JS_RunGC(rt);
+        JS_RunGC(rt);
+        assert(left == 0); /* and it does not stay until the runtime goes */
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        free(own);
+    }
+    free(big);
+}
+
 int main(void)
 {
     native_fields();
@@ -4197,6 +4266,7 @@ int main(void)
     write_waiting_functions(0);
     write_waiting_functions(JS_EVAL_FLAG_FOR_WRITE);
     waiting_functions_from_bytecode();
+    waiting_functions_keep_buffer();
     module_from_bytecode();
     lazy_function_bodies();
     owned_source();
