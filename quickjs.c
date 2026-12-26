@@ -8223,6 +8223,11 @@ void JS_SetDebugTraceHandler(JSContext *ctx, JSDebugTraceFunc *cb, void *opaque)
     (void)ctx; (void)cb; (void)opaque;
 }
 
+void JS_SetDebugTraceArmed(JSContext *ctx, bool armed)
+{
+    (void)ctx; (void)armed;
+}
+
 int JS_GetStackDepth(JSContext *ctx)
 {
     (void)ctx;
