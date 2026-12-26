@@ -22818,10 +22818,16 @@ struct JSAotFact {
     struct JSAotFactProp *props;
     int ndep, depcap;
     struct JSAotFactDep *dep;
+#if QJS_JIT
+    JSAotFact *same;        /* the next one in its list of JSAotFacts.of */
+#endif
 };
 typedef struct JSAotFacts {
     JSAotFact **g;
     int n, cap;
+#if QJS_JIT
+    JSAotFact *of[256];     /* those of the JIT, by their object and name */
+#endif
     uint32_t breaks;
     uint32_t fresh_pending; /* FRESH groups still PENDING: only they care about a construct */
     uint32_t sweep_pending; /* a group broke since the last sweep: it may still hold values (the sweep is a walk of every group) */
@@ -22831,6 +22837,21 @@ typedef struct JSAotFacts {
        the event scan is skipped for it. Without this every direct store to a watched global walked every group of the runtime. */
     uint64_t listed_bloom[4];
 } JSAotFacts;
+
+#if QJS_JIT
+static inline JSAotFact **js_aot_facts_of(JSAotFacts *F, const JSObject *p, JSAtom atom)
+{
+    return &F->of[(((uint32_t)((uintptr_t)p >> 4) ^ atom * 31) * 2654435761u) >> 24];
+}
+/* The JIT looks for `g`, which has one name, when more code relies on the same thing. */
+static void js_aot_facts_list(JSAotFacts *F, JSAotFact *g)
+{
+    JSAotFact **q = js_aot_facts_of(F, g->obj, g->props[0].atom);
+
+    g->same = *q;
+    *q = g;
+}
+#endif
 
 static inline void js_aot_facts_note_listed(JSAotFacts *F, JSAtom atom)
 {
@@ -23081,7 +23102,8 @@ static void js_aot_facts_sweep(JSRuntime *rt)
         g->obj = NULL;
     }
 #if QJS_JIT
-    /* nothing but the list names a group of the JIT */
+    /* nothing but the lists names a group of the JIT */
+    memset(F->of, 0, sizeof(F->of));
     for (i = j = 0; i < F->n; i++) {
         JSAotFact *g = F->g[i];
 
@@ -23091,6 +23113,8 @@ static void js_aot_facts_sweep(JSRuntime *rt)
             js_free_rt(rt, g);
         } else {
             F->g[j++] = g;
+            if (g->by_jit && g->nprops == 1)
+                js_aot_facts_list(F, g);
         }
     }
     F->n = j;

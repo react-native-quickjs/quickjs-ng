@@ -309,12 +309,10 @@ static JSAotFact *watch_find(JSRuntime *rt, JSObject *p, JSAtom atom, JSValue v,
 {
     JSAotFacts *F = rt->aot_facts;
     uint32_t flags = JS_IsUninitialized(v) ? QJS_AOT_FACT_PROTO : 0;
-    int i;
+    JSAotFact *g;
 
-    for (i = F ? F->n : 0; i-- > 0;) {
-        JSAotFact *g = F->g[i];
-
-        if (g->by_jit && g->obj == p && g->state == QJS_AOT_FACT_VALID && g->nprops == 1 && g->flags == flags && g->props[0].atom == atom &&
+    for (g = F ? *js_aot_facts_of(F, p, atom) : NULL; g != NULL; g = g->same) {
+        if (g->obj == p && g->state == QJS_AOT_FACT_VALID && g->nprops == 1 && g->flags == flags && g->props[0].atom == atom &&
             g->props[0].getter == getter && js_aot_fact_same(g->props[0].val, v))
             return g;
     }
@@ -340,6 +338,7 @@ static int watch_value(JSContext *ctx, JSJitCode *co, JSObject *p, JSAtom atom, 
         }
     }
     return watch_dep(g, co);
+        js_aot_facts_list(ctx->rt->aot_facts, g);
 }
 
 /* ... when `fn` stops being its getter (which 1) or setter (2). */
@@ -357,6 +356,7 @@ static int watch_accessor(JSContext *ctx, JSJitCode *co, JSObject *p, JSAtom ato
         g->by_jit = 1;
     }
     return watch_dep(g, co);
+        js_aot_facts_list(ctx->rt->aot_facts, g);
 }
 
 /* ... when `p` gains a property `atom`, or gets another prototype. */
@@ -379,6 +379,7 @@ static int watch_link(JSContext *ctx, JSJitCode *co, JSObject *p, JSAtom atom)
         }
     }
     return watch_dep(g, co);
+        js_aot_facts_list(ctx->rt->aot_facts, g);
 }
 
 /* ---- the engine's JS versions of array builtins ---- */
