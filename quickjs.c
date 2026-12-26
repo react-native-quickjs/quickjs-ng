@@ -106535,10 +106535,12 @@ static inline bool js_fast_array_length(JSValueConst obj, uint32_t *pres)
     return true;
 }
 
+/* The length of an array-like: 0 when it is negative, UINT32_MAX when it is greater. */
 static __exception int js_get_length32(JSContext *ctx, uint32_t *pres,
                                        JSValueConst obj)
 {
     JSValue len_val;
+    int64_t len;
     if (js_fast_array_length(obj, pres))
         return 0;
     len_val = JS_GetProperty(ctx, obj, JS_ATOM_length);
@@ -106546,7 +106548,16 @@ static __exception int js_get_length32(JSContext *ctx, uint32_t *pres,
         *pres = 0;
         return -1;
     }
-    return JS_ToUint32Free(ctx, pres, len_val);
+    if (likely(JS_VALUE_GET_TAG(len_val) == JS_TAG_INT)) {
+        *pres = max_int(JS_VALUE_GET_INT(len_val), 0);
+        return 0;
+    }
+    if (JS_ToLengthFree(ctx, &len, len_val)) {
+        *pres = 0;
+        return -1;
+    }
+    *pres = min_int64(len, UINT32_MAX);
+    return 0;
 }
 
 static __exception int js_get_length64(JSContext *ctx, int64_t *pres,
