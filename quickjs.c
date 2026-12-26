@@ -1745,7 +1745,8 @@ typedef struct JSGVCell {
 #define JS_RE_REQ_WAYS 4    /* entries a bytecode address can take: its set */
 
 /* what libregexp's analysis found for a compiled pattern, by bytecode string */
-enum { RE_QUICK_STICKY = 1 /* the one at lastIndex */, RE_QUICK_START = 2 /* the first of the text; lastIndex is not looked at */ };
+enum { RE_QUICK_STICKY = 1 /* the one at lastIndex */, RE_QUICK_START = 2 /* the first of the text; lastIndex is not looked at */,
+       RE_QUICK_SCAN = 3 /* any one of the text: the set of `meta` has the characters a match starts with */ };
 typedef struct JSReReq {
     JSString *bc;          /* holds a reference; NULL if the slot is empty */
     uint8_t *unit_sets;    /* lre_unit_sets' table of 256, or NULL */
@@ -117679,6 +117680,78 @@ static int js_regexp_first_set_scan8(JSContext *ctx, const uint8_t *bitmap,
     }
     return len;
 }
+
+#if JS_REGEXP_FIRST_SET_SIMD
+/* Whether none of the n bytes at s is in the set. Two loads that overlap read what is less than a vector. */
+static bool js_regexp_none_of(const uint8_t *bitmap, const uint8_t *s, uint32_t n)
+{
+    const uint8x16x2_t set = {{ vld1q_u8(bitmap), vld1q_u8(bitmap + 16) }};
+    const uint8x16_t ones = vdupq_n_u8(1), seven = vdupq_n_u8(7);
+    uint32_t i;
+
+#define JS_NONE_OF(v) (vmaxvq_u8(vtstq_u8(vqtbl2q_u8(set, vshrq_n_u8(v, 3)), vshlq_u8(ones, vreinterpretq_s8_u8(vandq_u8(v, seven))))) == 0)
+    if (n >= 16) {
+        uint8x16_t v;
+
+        for (i = 0; i + 16 < n; i += 16) {
+            v = vld1q_u8(s + i);
+            if (!JS_NONE_OF(v))
+                return false;
+        }
+        v = vld1q_u8(s + n - 16);
+        return JS_NONE_OF(v);
+    }
+    if (n >= 8) {
+        uint8x16_t v = vcombine_u8(vld1_u8(s), vld1_u8(s + n - 8));
+        return JS_NONE_OF(v);
+    }
+#undef JS_NONE_OF
+    for (i = 0; i < n; i++)
+        if (bitmap[s[i] >> 3] >> (s[i] & 7) & 1)
+            return false;
+    return true;
+}
+#else
+#ifdef JS_REGEXP_FIRST_SET_SSSE3
+static __attribute__((target("ssse3"))) bool js_regexp_none_of_ssse3(const uint8_t *bitmap, const uint8_t *s, uint32_t n)
+{
+    const __m128i lo = _mm_loadu_si128((const __m128i *)bitmap), hi = _mm_loadu_si128((const __m128i *)(bitmap + 16));
+    const __m128i bits = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+    __m128i v, idx, set, bit;
+    uint32_t i = 0;
+
+    for (;;) {
+        /* two loads that overlap read what is less than a vector, and the last vector overlaps the one before it */
+        if (n < 16)
+            v = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)s), _mm_loadl_epi64((const __m128i *)(s + n - 8)));
+        else
+            v = _mm_loadu_si128((const __m128i *)(s + (i + 16 < n ? i : n - 16)));
+        idx = _mm_and_si128(_mm_srli_epi16(v, 3), _mm_set1_epi8(31));
+        set = _mm_or_si128(_mm_shuffle_epi8(lo, _mm_add_epi8(idx, _mm_set1_epi8(0x70))), _mm_shuffle_epi8(hi, _mm_sub_epi8(idx, _mm_set1_epi8(16))));
+        bit = _mm_shuffle_epi8(bits, _mm_and_si128(v, _mm_set1_epi8(7)));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(set, bit), bit)))
+            return false;
+        i += 16;
+        if (i >= n)
+            return true;
+    }
+}
+#endif
+/* Whether none of the n bytes at s is in the set. */
+static bool js_regexp_none_of(const uint8_t *bitmap, const uint8_t *s, uint32_t n)
+{
+    uint32_t i;
+
+#ifdef JS_REGEXP_FIRST_SET_SSSE3
+    if (n >= 8 && __builtin_cpu_supports("ssse3"))
+        return js_regexp_none_of_ssse3(bitmap, s, n);
+#endif
+    for (i = 0; i < n; i++)
+        if (bitmap[s[i] >> 3] >> (s[i] & 7) & 1)
+            return false;
+    return true;
+}
+#endif
 
 /* The same for a 16-bit string, whose units above 255 are looked for in n ranges. */
 static int js_regexp_first_set_scan16(JSContext *ctx, const uint8_t *bitmap, const uint16_t (*r)[2], int n,

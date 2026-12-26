@@ -681,6 +681,8 @@ static JSValue jit_re_direct(JSContext *ctx, JSValue callee, JSValue rv, JSValue
                 return test ? JS_FALSE : JS_NULL;
         }
     }
+    if (e->strategy == JS_REGEXP_MATCH_FIRST_SET && !e->r.anchored && !(flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY)))
+        e->quick = RE_QUICK_SCAN;
     if (e->strategy != JS_REGEXP_MATCH_ATOM && (e->aot == NULL || (wide ? e->aot->fn16 == NULL : e->aot->fn8 == NULL)))
         return no;
     if (JS_VALUE_GET_OBJ(callee)->u.cfunc.realm != ctx || (test && (!ctx->re_snap_n || !js_regexp_proto_pristine(ctx))))
@@ -791,7 +793,11 @@ static JSValue jh_re_run(JSContext *ctx, JSValue callee, JSValue this_obj, JSVal
             int test = (const void *)JS_VALUE_GET_OBJ(callee)->u.cfunc.c_function.generic == (const void *)js_regexp_test;
 
             /* a negative index is read as 0 by the general way. `test` calls the `exec` a program may have replaced */
-            if (at <= (uint32_t)INT32_MAX && (at >= str->len || !(e->unit_sets[str8((JSString *)str)[at]] & 1)) &&
+            if (e->quick == RE_QUICK_SCAN) {
+                if (str->len <= 4096 && js_regexp_none_of(e->meta + LRE_META_HEADER_LEN + 1, str8((JSString *)str), str->len) &&
+                    (!test || (ctx->re_snap_n && JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_REGEXP]) == ctx->rt->re_same)))
+                    return test ? JS_FALSE : JS_NULL;
+            } else if (at <= (uint32_t)INT32_MAX && (at >= str->len || !(e->unit_sets[str8((JSString *)str)[at]] & 1)) &&
                 (!test || (ctx->re_snap_n && JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_REGEXP]) == ctx->rt->re_same))) {
                 if (e->quick == RE_QUICK_STICKY)
                     *li = js_int32(0);
