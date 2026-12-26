@@ -1454,6 +1454,20 @@ static int grow_at(const Grow *w, uint32_t n)
     return -1;
 }
 
+/* The sum `n` appends part of a string that was cut out just before it and that nothing else uses: the part need not become a string. */
+static void short_cut(JGraph *g, uint32_t n)
+{
+    uint32_t cut = jj_inputs(g, jj_at(g, n))[1], c;
+    JNode *x = jj_at(g, cut);
+
+    if (x->op != J_CALL_W || x->aux != JH_SUBSTR || g->uses[cut] != 1 || x->block != jj_at(g, n)->block)
+        return;
+    for (c = x->next; c != n; c = jj_at(g, c)->next)
+        if (c == JN_NONE || !(jj_ops[jj_at(g, c)->op].flags & OF_PURE) || (jj_ops[jj_at(g, c)->op].flags & OF_CALL))
+            return;
+    x->aux = JH_SUBSTR_HERE;
+}
+
 static int is_append(JGraph *g, uint32_t n) { return joined(g, n) == 2 && jj_at(g, n)->aux == JH_BINARY; }
 
 /* Whether value `k` is still what it was at a place: `at` in block `b` (the end of the block: JN_NONE). */
@@ -1614,8 +1628,10 @@ static int grow_one(JGraph *g, uint32_t loop, uint32_t phi, Grow *w, uint32_t *s
         jj_inputs(g, jj_at(g, phi))[pre] = id;
     }
     for (i = 0; i < w->n; i++)
-        if (jj_at(g, w->v[i])->op == J_CALL_P)
+        if (jj_at(g, w->v[i])->op == J_CALL_P) {
             jj_at(g, w->v[i])->aux = JH_STR_ADD;
+            short_cut(g, w->v[i]);
+        }
     return 1;
 }
 

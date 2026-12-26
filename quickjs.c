@@ -1150,6 +1150,8 @@ struct JSRuntime {
 #endif
     JSMegaEntry *mega_cache;
     JSPutAddEntry *put_add_cache;
+    struct JSEvalKept *evals;       /* programs of `eval` and `new Function` that were asked for more than once, or NULL */
+    struct JSEvalKept *eval_keep;   /* the entry the next compilation is for, or NULL */
     struct JSLookEntry *look_cache; /* named reads by receiver shape and atom (see js_look) */
     /* Moves when the set of properties of any object used as a prototype changes, or its prototype does: a cached walk of a
        prototype chain holds while it is unchanged. Overwriting a prototype's data property does not move it. */
@@ -3662,6 +3664,11 @@ static bool js_drc_zct_grow(JSRuntime *rt);
 #endif
 static void js_free_shape(JSRuntime *rt, JSShape *sh);
 static void js_putadd_release(JSRuntime *rt);
+static void js_release_context(JSContext *ctx);
+static void js_eval_forget(JSRuntime *rt);
+#ifndef QJS_DISABLE_PARSER
+static void js_eval_keep(struct JSEvalKept *e, JSValueConst fn);
+#endif
 #if QJS_REGVM
 static bool js_look_release(JSRuntime *rt);
 #else
@@ -6908,6 +6915,9 @@ static void js_free_names(JSRuntime *rt);
 static void js_texts_free(JSRuntime *rt);
 void JS_FreeRuntime(JSRuntime *rt)
 {
+    js_eval_forget(rt);
+    js_free_rt(rt, rt->evals);
+    rt->evals = NULL;
 #if QJS_JIT
     js_jit_stop(rt);
 #endif
@@ -7433,7 +7443,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
 
     if (JS_AddIntrinsicBasicObjects(ctx)) {
         JS_FreeValue(ctx, JS_GetException(ctx)); /* nobody can ask for it */
-        JS_FreeContext(ctx);
+        js_release_context(ctx);
         JS_RunGC(rt);           /* its objects refer to one another, and memory is short */
         return NULL;
     }
@@ -7463,7 +7473,7 @@ JSContext *JS_NewContext(JSRuntime *rt)
 #endif
         JS_AddPerformance(ctx)) {
         JS_FreeValue(ctx, JS_GetException(ctx)); /* nobody can ask for it */
-        JS_FreeContext(ctx);
+        js_release_context(ctx);
         JS_RunGC(rt);           /* its objects refer to one another, and memory is short */
         return NULL;
     }
@@ -8154,7 +8164,7 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
 }
 
 static void js_gv_cell_invalidate(JSRuntime *rt);
-void JS_FreeContext(JSContext *ctx)
+static void js_release_context(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
     int i;
@@ -13967,7 +13977,7 @@ static void js_autoinit_free(JSRuntime *rt, JSProperty *pr)
     if ((pr->u.init & 3) != JS_AUTOINIT_ID_PROTOTYPE)
         js_free_rt(rt, (void *)(pr->u.init & ~(uintptr_t)3));
 #endif
-    JS_FreeContext(realm);
+    js_release_context(realm);
 }
 
 /* Room for the functions of an accessor property, both undefined; the caller sets `pr` to it with js_prop_set_getset. */
@@ -14275,7 +14285,7 @@ static void js_c_function_finalizer(JSRuntime *rt, JSValueConst val)
     JSObject *p = JS_VALUE_GET_OBJ(val);
 
     if (p->u.cfunc.realm)
-        JS_FreeContext(p->u.cfunc.realm);
+        js_release_context(p->u.cfunc.realm);
 }
 
 static void js_c_function_mark(JSRuntime *rt, JSValueConst val,
@@ -16055,7 +16065,8 @@ static void js_free_value_rt_slow(JSRuntime *rt, JSValue v)
     }
 }
 
-void JS_FreeValueRT(JSRuntime *rt, JSValue v)
+/* Called from more than a thousand places, most of which run rarely: a call is as fast there, and a copy at each took 70 KB. */
+no_inline void JS_FreeValueRT(JSRuntime *rt, JSValue v)
 {
 #if QJS_NAN_BOXING64 && !defined(NDEBUG)
     /* See JS_DupValueRT: a counted tag with a NULL pointer is not a value the
@@ -17171,6 +17182,9 @@ static void js_run_gc(JSRuntime *rt, bool young)
 {
     uint64_t t0 = 0;
     size_t sz0 = rt->malloc_state.malloc_size;
+
+    if (!young)
+        js_eval_forget(rt);
     gc_stat_init();
     if (unlikely(JS_RELAXED_LOAD(gc_stat_on)))
         t0 = js_cycles();
@@ -21968,22 +21982,41 @@ static void js_array_fill_hole(JSObject *p, uint32_t idx, JSValue val)
 
 static bool js_array_try_repack(JSObject *p)
 {
-    uint32_t i, count, holes;
+    uint32_t i, count;
 
     if (p->u.array.hole_count == 0) {   /* kept exact; this is the usual exit */
         p->holey = 0;
         return true;
     }
     count = p->u.array.count;
-    holes = 0;
     for (i = 0; i < count; i++)
-        holes += js_array_slot_is_hole(JS_ARR_VALS(p)[i]);
-    p->u.array.hole_count = holes;
-    if (holes == 0) {
-        p->holey = 0;
-        return true;
+        if (js_array_slot_is_hole(JS_ARR_VALS(p)[i]))
+            return false;
+    p->u.array.hole_count = 0;
+    p->holey = 0;
+    return true;
+}
+
+/* How many of the `n` elements at `v` are holes. */
+static uint32_t js_count_holes(const JSValue *v, uint32_t n)
+{
+    uint32_t i = 0, holes = 0;
+
+#if defined(JS_SIMD) && QJS_NAN_BOXING64
+    const uint64_t h = (uint64_t)JS_UNINITIALIZED;
+    js_u64x2 hole = { h, h }, a = { 0, 0 }, b = { 0, 0 };
+
+    for (; i + 4 <= n; i += 4) {
+        /* a lane that is equal is -1 */
+        a -= (js_u64x2)(js_u64x2_load(v + i) == hole);
+        b -= (js_u64x2)(js_u64x2_load(v + i + 2) == hole);
     }
-    return false;
+    a += b;
+    holes = (uint32_t)(a[0] + a[1]);
+#endif
+    for (; i < n; i++)
+        holes += js_array_slot_is_hole(v[i]);
+    return holes;
 }
 
 /* Allocate a new fast array initialized to JS_UNDEFINED. Its maximum
@@ -51103,7 +51136,16 @@ static JSContext *regvm_caller_realm(JSRegRun *f, JSContext *ctx)
 /* The step engine: the monolith's `L_ROP_*` bodies recompiled with
    `REGVM_NEXT()` = `return rpc`, so each runs one instruction. Included here,
    while the RD_* and SET_REG_* macros and the frame layout are in scope. */
+/* Compiled code comes to these functions for what it does not do itself: numbers take the general way here, which gives the same results. */
+#define regvm_num_fast(...) 0
+#define regvm_num_fast_at(...) 0
+#define regvm_num_fast_imm(...) 0
+#define regvm_bitwise_fast(...) 0
 #include "quickjs-regvm-step.inc"
+#undef regvm_num_fast
+#undef regvm_num_fast_at
+#undef regvm_num_fast_imm
+#undef regvm_bitwise_fast
 
 #if QJS_REGVM_THREAD
 /*
@@ -79441,7 +79483,7 @@ static __attribute__((noinline)) void *lower_malloc_large(JSContext *ctx, size_t
     return p;
 }
 
-static inline void *lower_malloc(JSContext *ctx, size_t size)
+static no_inline void *lower_malloc(JSContext *ctx, size_t size)
 {
     JSRuntime *rt = ctx->rt;
     uint8_t *p;
@@ -79482,7 +79524,7 @@ static void *lower_calloc(JSContext *ctx, size_t size)
     return p;
 }
 
-static inline void lower_free(JSContext *ctx, void *p)
+static no_inline void lower_free(JSContext *ctx, void *p)
 {
     if (!p)
         return;
@@ -96469,7 +96511,7 @@ static void js_late_free_split(JSRuntime *rt, JSFunctionBytecode *old)
     js_retire_program(rt, old, base);
     for (i = 0; i < old->cpool_count; i++)
         JS_FreeValueRT(rt, old->cpool[i]);
-    JS_FreeContext(old->realm);
+    js_release_context(old->realm);
     js_free_rt(rt, old);
 }
 #endif
@@ -97300,7 +97342,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
         JS_FreeAtomRT(rt, cv->var_name);
     }
     if (b->realm)
-        JS_FreeContext(b->realm);
+        js_release_context(b->realm);
 
     js_free_objlit_tab(rt, b->objlit_tab, b->objlit_count);
     JS_FreeAtomRT(rt, b->func_name);
@@ -98887,6 +98929,9 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     int lift_phase = 0;
     bool parse_again = false, scan_all = false, skim_again = false, in_build_stack_trace = ctx->rt->in_build_stack_trace;
     JSValue pending;
+    struct JSEvalKept *keep = ctx->rt->eval_keep;
+
+    ctx->rt->eval_keep = NULL;
 
     js_parse_init(ctx, s, input, input_len, filename, line);
     skip_shebang(&s->buf_ptr, s->buf_end);
@@ -99092,6 +99137,8 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     if (flags & JS_EVAL_FLAG_COMPILE_ONLY) {
         ret_val = fun_obj;
     } else {
+        if (keep)
+            js_eval_keep(keep, fun_obj);
         ret_val = JS_EvalFunctionInternal(ctx, fun_obj, this_obj, var_refs, sf);
     }
     return ret_val;
@@ -99169,24 +99216,135 @@ static JSValue js_eval_json_literal(JSContext *ctx, const char *str, size_t len)
     return JS_UNINITIALIZED;
 }
 
+/*
+ * Programs of indirect `eval` and of the Function constructor. A text that comes a second time is compiled for good: the third time its program only runs.
+ * Templates are left out, because each evaluation makes its own template objects. A full collection forgets all of them.
+ */
+#define JS_EVALS 16
+#define JS_EVAL_KEPT_MAX 4096       /* characters */
+typedef struct JSEvalKept {
+    uint32_t hash, len;             /* of the text last seen here */
+    uint32_t wide;
+    uint8_t fast;                   /* how the runtime compiled then */
+    JSContext *ctx;                 /* where `fn` was compiled; not counted, since `fn` counts it */
+    JSValue text;                   /* or undefined */
+    JSValue fn;                     /* the program, or undefined */
+} JSEvalKept;
+
+static void js_eval_forget(JSRuntime *rt)
+{
+    int i;
+
+    if (rt->evals == NULL)
+        return;
+    for (i = 0; i < JS_EVALS; i++) {
+        JSEvalKept *e = &rt->evals[i];
+        JSValue text = e->text, fn = e->fn;
+
+        e->len = 0;
+        e->text = e->fn = JS_UNDEFINED;
+        JS_FreeValueRT(rt, text);
+        JS_FreeValueRT(rt, fn);
+    }
+}
+
+#ifndef QJS_DISABLE_PARSER
+/* The program of the entry's text. A collection may have forgotten the text while it was compiled. */
+static void js_eval_keep(JSEvalKept *e, JSValueConst fn)
+{
+    if (!JS_IsUndefined(e->text) && JS_IsUndefined(e->fn))
+        e->fn = js_dup(fn);
+}
+#endif
+
+void JS_FreeContext(JSContext *ctx)
+{
+    js_eval_forget(ctx->rt); /* the programs hold their context */
+    js_release_context(ctx);
+}
+
+/* The entry for a text, with *phit set when its program is there. NULL: not a text to remember. */
+static JSEvalKept *js_eval_look(JSContext *ctx, JSValueConst val, bool *phit)
+{
+    JSRuntime *rt = ctx->rt;
+    JSEvalKept *e;
+    JSString *p;
+    uint32_t h, len;
+    int i;
+
+    *phit = false;
+    if (JS_VALUE_GET_TAG(val) != JS_TAG_STRING)
+        return NULL;
+    p = JS_VALUE_GET_STRING(val);
+    len = p->len;
+    if (len == 0 || len > JS_EVAL_KEPT_MAX || p->kind != JS_STRING_KIND_NORMAL)
+        return NULL;
+    if (rt->evals == NULL) {
+        rt->evals = js_calloc_rt(rt, JS_EVALS, sizeof(*rt->evals));
+        if (rt->evals == NULL)
+            return NULL;
+        for (i = 0; i < JS_EVALS; i++)
+            rt->evals[i].text = rt->evals[i].fn = JS_UNDEFINED;
+    }
+    h = hash_string(p, 1);
+    e = &rt->evals[(h ^ h >> 16) & (JS_EVALS - 1)];
+    if (e->hash == h && e->len == len && e->wide == p->is_wide_char) {
+        if (e->ctx == ctx && e->fast == rt->compile_mode && !JS_IsUndefined(e->fn))
+            *phit = memcmp(strv(JS_VALUE_GET_STRING(e->text)), strv(p), (size_t)len << p->is_wide_char) == 0;
+        return e;
+    }
+    e->hash = h;
+    e->len = len;
+    e->wide = p->is_wide_char;
+    return NULL;
+}
+
+/* A debugger wants to hear of every compilation. */
+static bool js_eval_debugged(JSContext *ctx)
+{
+#if JS_ENABLE_DEBUGGER
+    return ctx->debug_trace != NULL;
+#else
+    return false;
+#endif
+}
+
 static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
                              JSValueConst val, int flags, int scope_idx)
 {
+    JSEvalKept *e = NULL;
     JSValue ret;
     const char *str;
     size_t len;
+    bool hit;
 
     if (!JS_IsString(val))
         return js_dup(val);
+    if (flags == JS_EVAL_TYPE_INDIRECT && ctx->eval_internal && !js_eval_debugged(ctx)) {
+        e = js_eval_look(ctx, val, &hit);
+        if (hit)
+            return JS_EvalFunctionInternal(ctx, js_dup(e->fn), this_obj, NULL, NULL);
+    }
     str = JS_ToCStringLen(ctx, &len, val);
     if (!str)
         return JS_EXCEPTION;
     ret = ctx->eval_internal ? js_eval_json_literal(ctx, str, len) : JS_UNINITIALIZED;
-    if (JS_IsUninitialized(ret))
+    if (JS_IsUninitialized(ret)) {
+        if (e != NULL && !memchr(str, '`', len)) {
+            JSValue text = e->text, fn = e->fn;
+
+            e->text = js_dup(val);
+            e->fn = JS_UNDEFINED;
+            e->ctx = ctx;
+            e->fast = ctx->rt->compile_mode;
+            ctx->rt->eval_keep = e;
+            JS_FreeValue(ctx, text);
+            JS_FreeValue(ctx, fn);
+        }
         ret = JS_EvalInternal(ctx, this_obj, str, len, "<input>", 1, flags, scope_idx);
+    }
     JS_FreeCString(ctx, str);
     return ret;
-
 }
 
 JSValue JS_EvalThis(JSContext *ctx, JSValueConst this_obj,
@@ -109680,8 +109838,7 @@ static int js_slice_with_holes(JSContext *ctx, JSObject *p, JSObject *ap, int64_
         src = JS_ARR_VALS(p) + start;
         js_dup_values(dst, src, (uint32_t)have);
         if (p->class_id == JS_CLASS_ARRAY && p->holey)
-            for (i = 0; i < have; i++)
-                holes += js_array_slot_is_hole(src[i]);
+            holes = js_count_holes(src, (uint32_t)have);
     }
     ap->u.array.count = (uint32_t)have;
     if (holes != 0) {
@@ -130735,7 +130892,7 @@ static JSValue js_array_buffer_constructor0(JSContext *ctx, JSValueConst new_tar
 {
     uint64_t len, max_len, *pmax_len = NULL;
     JSValue obj, val;
-    int64_t i;
+    int ret;
 
     if (JS_ToIndex(ctx, &len, argv[0]))
         return JS_EXCEPTION;
@@ -130752,12 +130909,12 @@ static JSValue js_array_buffer_constructor0(JSContext *ctx, JSValueConst new_tar
         return JS_EXCEPTION;
     if (JS_IsUndefined(val))
         goto next;
-    if (JS_ToInt64Free(ctx, &i, val))
+    ret = JS_ToIndex(ctx, &max_len, val);
+    JS_FreeValue(ctx, val);
+    if (ret)
         return JS_EXCEPTION;
-    // don't have to check i < 0 because len >= 0
-    if (len > i || i > MAX_SAFE_INTEGER)
+    if (len > max_len)
         return JS_ThrowRangeError(ctx, "invalid array buffer max length");
-    max_len = i;
     pmax_len = &max_len;
 next:
     return js_array_buffer_constructor2(ctx, new_target, len, pmax_len,
@@ -131134,6 +131291,7 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
 {
     JSArrayBuffer *abuf;
     uint8_t *data;
+    uint64_t new_len;
     int64_t len;
 
     abuf = JS_GetOpaque2(ctx, this_val, class_id);
@@ -131141,13 +131299,14 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
         return JS_EXCEPTION;
     if (abuf->immutable)
         return JS_ThrowTypeErrorImmutableArrayBuffer(ctx);
-    if (JS_ToInt64(ctx, &len, argv[0]))
+    if (JS_ToIndex(ctx, &new_len, argv[0]))
         return JS_EXCEPTION;
     if (abuf->detached)
         return JS_ThrowTypeErrorDetachedArrayBuffer(ctx);
     if (!array_buffer_is_resizable(abuf))
         return JS_ThrowTypeError(ctx, "array buffer is not resizable");
-    if (len < 0 || len > abuf->max_byte_length) {
+    len = new_len;
+    if (len > abuf->max_byte_length) {
     bad_length:
         return JS_ThrowRangeError(ctx, "invalid array buffer length");
     }
@@ -134858,7 +135017,7 @@ static void js_finrec_free(JSRuntime *rt, JSFinRecEntry *fre)
     JS_FreeValueRT(rt, fre->held_val);
     JS_FreeValueRT(rt, fre->token);
     JS_FreeValueRT(rt, fre->cb);
-    JS_FreeContext(fre->ctx);
+    js_release_context(fre->ctx);
     js_free_rt(rt, fre);
 }
 
@@ -136579,7 +136738,7 @@ bool JS_DetectModule(const char *input, size_t input_len)
         JS_FreeCString(ctx, msg);
     }
     JS_FreeValue(ctx, val);
-    JS_FreeContext(ctx);
+    js_release_context(ctx);
     JS_FreeRuntime(rt);
     return is_module;
 #else

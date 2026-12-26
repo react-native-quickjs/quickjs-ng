@@ -218,6 +218,14 @@ int jj_rw(const JIns *s, RW *q)
         RD(v[0]); RD(v[1]); q->tgt = v[2]; break;
     case ROP_inc_branch_lt: case ROP_inc_branch_lt_s: RD(v[0]); RD(v[1]); WR(v[0]); q->tgt = v[2]; break;
     case ROP_add_imm_self_branch: case ROP_add_imm_self_branch_s: RD(v[0]); WR(v[0]); q->tgt = v[2]; q->fall = 0; break;
+    case ROP_with_get:                                  /* writes only where it jumps */
+        if (v[3] != 0)
+            return 0;
+        RD(v[0]); RD(v[1]); WR(v[0]); q->tgt = v[4]; break;
+    case ROP_with_get_ref: case ROP_with_get_ref_undef:
+        if (v[4] != 0)
+            return 0;
+        RD(v[0]); RD(v[1]); RD(v[2]); WR(v[0]); WR(v[1]); q->tgt = v[5]; break;
     case ROP_local_rmw_branch: RD(VARB + v[1]); WR(VARB + v[1]); q->tgt = v[3]; q->fall = 0; break;
     default:
         return jf_rw(s, q);

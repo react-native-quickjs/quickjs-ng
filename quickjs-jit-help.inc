@@ -198,7 +198,8 @@ static inline __attribute__((always_inline)) JSValue jit_apply_list(JSContext *c
     JSValue r;
     JIT_ENTER_W(ctx, buf, n, 3, f, this_obj, JIT_OBJVAL(p));
 
-    memcpy(buf, JS_ARR_VALS_RD(p), n * sizeof(buf[0]));
+    if (n != 0)
+        memcpy(buf, JS_ARR_VALS_RD(p), n * sizeof(buf[0]));
     r = make ? js_dup(jh_construct(ctx, f, this_obj, buf, n)) : jit_call(ctx, f, this_obj, buf, (int)n);
     JIT_LEAVE(ctx);
     return r;
@@ -919,7 +920,9 @@ static JSValue jh_slice(JSContext *ctx, JSValue callee, JSValue this_obj, JSValu
     e = n = p->u.array.count;
     if ((argc > 0 && !JS_IsUndefined(w[0]) && !jit_rel_index(w[0], n, &a)) || (argc > 1 && !JS_IsUndefined(w[1]) && !jit_rel_index(w[1], n, &e)))
         return jh_call_native(ctx, callee, this_obj, w, argc);
-    return jit_out(ctx, regvm_array_from_regs(ctx, JS_ARR_VALS_RD(p) + a, e > a ? (int)(e - a) : 0));
+    if (e <= a)
+        return jit_out(ctx, regvm_array_from_regs(ctx, NULL, 0));
+    return jit_out(ctx, regvm_array_from_regs(ctx, JS_ARR_VALS_RD(p) + a, (int)(e - a)));
 }
 
 /* indexOf(x) and includes(x) of an array: nearly all strings of another length or another first character are not looked at further. */
@@ -961,8 +964,8 @@ static JSValue jh_index_of(JSContext *ctx, JSValue callee, JSValue this_obj, JSV
     return jh_call_native(ctx, callee, this_obj, w, argc);
 }
 
-/* slice, substring and substr of a string with the numbers most calls have */
-static JSValue jh_substr(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
+/* The characters slice, substring or substr take from a string, with the numbers most calls have: from *pa to before *pb. 0: another kind of call. */
+static int jit_cut(JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc, int *pa, int *pb)
 {
     const void *f = (const void *)JS_VALUE_GET_OBJ(callee)->u.cfunc.c_function.generic;
     JSString *p;
@@ -970,7 +973,7 @@ static JSValue jh_substr(JSContext *ctx, JSValue callee, JSValue this_obj, JSVal
 
     if (JS_VALUE_GET_TAG(this_obj) != JS_TAG_STRING || JS_VALUE_GET_TAG(w[0]) != JS_TAG_INT ||
         (argc > 1 && JS_VALUE_GET_TAG(w[1]) != JS_TAG_INT && !JS_IsUndefined(w[1])))
-        return jh_call_native(ctx, callee, this_obj, w, argc);
+        return 0;
     p = JS_VALUE_GET_STRING(this_obj);
     n = (int)p->len;
     a = JS_VALUE_GET_INT(w[0]);
@@ -989,14 +992,64 @@ static JSValue jh_substr(JSContext *ctx, JSValue callee, JSValue this_obj, JSVal
             if (b < a) {
                 int t = a;
 
-                if (f != (const void *)js_string_substring)
-                    return jit_out(ctx, js_empty_string(ctx->rt));
-                a = b;
-                b = t;
+                if (f == (const void *)js_string_substring) {
+                    a = b;
+                    b = t;
+                } else {
+                    b = a;
+                }
             }
         }
     }
-    return jit_out(ctx, js_sub_string(ctx, p, a, b));
+    *pa = a;
+    *pb = b;
+    return 1;
+}
+
+static JSValue jh_substr(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
+{
+    int a, b;
+
+    if (unlikely(!jit_cut(callee, this_obj, w, argc, &a, &b)))
+        return jh_call_native(ctx, callee, this_obj, w, argc);
+    return jit_out(ctx, js_sub_string(ctx, JS_VALUE_GET_STRING(this_obj), a, b));
+}
+
+/* The same for a result that is only appended to a string, by the very next thing that runs (short_cuts): no string is made. The slice that stands for
+   it belongs to the runtime and does not count the string it lies in. */
+static JSValue jh_substr_here(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
+{
+    JSJit *J = ctx->rt->jit;
+    JSString *p, *q = J->cut;
+    JSStringSlice *sl;
+    int a, b;
+
+    if (unlikely(!jit_cut(callee, this_obj, w, argc, &a, &b)))
+        return jh_call_native(ctx, callee, this_obj, w, argc);
+    p = JS_VALUE_GET_STRING(this_obj);
+    if (a == b || b - a == (int)p->len)
+        return jit_out(ctx, js_sub_string(ctx, p, a, b));
+    if (unlikely(q == NULL)) {
+        q = js_alloc_string(ctx, sizeof(*sl) / 2, 1);
+        if (q == NULL)
+            return JS_EXCEPTION;
+        q->kind = JS_STRING_KIND_SLICE;
+        J->cut = q;
+    }
+    sl = (JSStringSlice *)&q[1];
+    if (p->kind == JS_STRING_KIND_SLICE) {
+        const JSStringSlice *of = (const JSStringSlice *)&p[1];
+
+        sl->parent = of->parent;
+        sl->start = of->start;
+    } else {
+        sl->parent = p;
+        sl->start = 0;
+    }
+    q->is_wide_char = p->is_wide_char;
+    sl->start += (uint32_t)a << p->is_wide_char;
+    q->len = (uint32_t)(b - a);
+    return JS_MKPTR(JS_TAG_STRING, q);
 }
 
 /* includes, startsWith, endsWith and the two searches for a place: one string in another, both of one block */
@@ -1098,9 +1151,11 @@ static JSValue jh_splice(JSContext *ctx, JSValue callee, JSValue this_obj, JSVal
     d = JS_VALUE_GET_INT(w[1]) < 0 ? 0 : (uint32_t)JS_VALUE_GET_INT(w[1]);
     if (d > n - a)
         d = n - a;
+    if (d == 0)
+        return jit_out(ctx, regvm_array_from_regs(ctx, NULL, 0));
     v = JS_ARR_VALS(p);
     r = regvm_array_from_regs(ctx, v + a, (int)d);
-    if (JS_IsException(r) || d == 0)
+    if (JS_IsException(r))
         return jit_out(ctx, r);
     for (k = a; k < a + d; k++)
         JS_FreeValue(ctx, v[k]);
@@ -1653,25 +1708,50 @@ static JSValue jh_in(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
 }
 
 #define JIT_OWN_MARK 4              /* JSString.hash of a slice only the loop that builds it up can name */
+#define JIT_OWN_FLAT 8              /* the same of a string with its characters behind it; hash_next is the number it has room for */
 
 /*
- * a + b in a loop where nothing else can name the string `a` (grow_strings). The slice made in the last turn is made longer when it still ends
- * where its buffer does, there is room, and no object holds it. `sub` is REG_BIN_ADD.
+ * a + b in a loop where nothing else can name the string `a` (grow_strings). The string made in the last turn is made longer when there is room behind
+ * its characters and no object holds it: a short one has them in itself, a longer one is a slice that ends where its buffer does. `sub` is REG_BIN_ADD.
  */
 static JSValue jh_str_add(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
 {
+    JSString *cut = ctx->rt->jit->cut;
     JSValue r;
 
-    if (likely(JS_VALUE_GET_TAG(a) == JS_TAG_STRING && JS_VALUE_GET_TAG(b) == JS_TAG_STRING)) {
-        JSString *s = JS_VALUE_GET_STRING(a), *t = JS_VALUE_GET_STRING(b);
+    if (likely(JS_VALUE_GET_TAG(a) == JS_TAG_STRING)) {
+        JSString *s = JS_VALUE_GET_STRING(a), *q;
+        uint32_t len = s->len, i;
+        const uint8_t *c = NULL;
+        uint8_t tmp[32];
+        size_t n = 0;
 
-        if (s->hash == JIT_OWN_MARK && s->kind == JS_STRING_KIND_SLICE && s->atom_type == 0 && JS_REF_COUNT(s) == 0 && !t->is_wide_char) {
+        if (likely(JS_VALUE_GET_TAG(b) == JS_TAG_STRING)) {
+            JSString *t = JS_VALUE_GET_STRING(b);
+
+            if (!t->is_wide_char) {
+                c = str8(t);
+                n = t->len;
+            }
+        } else if (!js_prim_short_text(b, tmp, &c, &n)) {
+            c = NULL;
+        }
+        if (c != NULL && s->hash == JIT_OWN_FLAT && s->atom_type == 0 && s->kind == JS_STRING_KIND_NORMAL && JS_REF_COUNT(s) == 0 &&
+            n <= s->hash_next - len) {
+            uint8_t *d = (uint8_t *)&s[1] + len;
+
+            if (n == 1)
+                *d = *c;
+            else
+                memcpy(d, c, n);
+            d[n] = 0;
+            s->len = len + (uint32_t)n;
+            return a;
+        }
+        if (c != NULL && s->hash == JIT_OWN_MARK && s->kind == JS_STRING_KIND_SLICE && s->atom_type == 0 && JS_REF_COUNT(s) == 0) {
             JSString *buf = ((JSStringSlice *)&s[1])->parent;
-            uint32_t len = s->len, n = t->len, i;
 
             if (buf->hash == JIT_GROW_MARK && buf->atom_type == 0 && buf->len == len && n <= buf->hash_next - len && len + n <= JS_STRING_LEN_MAX / 2) {
-                const uint8_t *c = str8(t);
-
                 if (s->is_wide_char) {
                     for (i = 0; i < n; i++)
                         ((uint16_t *)&buf[1])[len + i] = c[i];
@@ -1680,12 +1760,47 @@ static JSValue jh_str_add(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
                 } else {
                     memcpy((uint8_t *)&buf[1] + len, c, n);
                 }
-                buf->len = s->len = len + n;
+                buf->len = s->len = len + (uint32_t)n;
                 return a;
             }
         }
+        if (c != NULL && !s->is_wide_char && n != 0 && len + n < JIT_GROW_MIN) {
+            /* a string of its own, with room for as many again */
+            uint32_t to = len + (uint32_t)n, cap = (uint32_t)(((sizeof(*q) + 2 * to + 1 + 15) & ~(size_t)15) - sizeof(*q) - 1);
+            uint8_t *d;
+
+            q = js_alloc_string(ctx, (int)cap, 0);
+            if (unlikely(q == NULL))
+                return JS_EXCEPTION;
+            d = (uint8_t *)&q[1];
+            memcpy(d, str8(s), len);
+            memcpy(d + len, c, n);
+            d[to] = 0;
+            q->len = to;
+            q->hash = JIT_OWN_FLAT;
+            q->hash_next = cap;
+            return jit_out(ctx, JS_MKPTR(JS_TAG_STRING, q));
+        }
+    }
+    if (JS_VALUE_GET_TAG(a) == JS_TAG_STRING && JS_VALUE_GET_STRING(a)->len >= JIT_GROW_MIN) {
+        r = jit_str_append(ctx, JS_VALUE_GET_STRING(a), b);
+        if (!JS_IsUninitialized(r)) {
+            r = jit_out(ctx, r);
+            goto made;
+        }
+    }
+    if (JS_VALUE_GET_TAG(b) == JS_TAG_STRING && JS_VALUE_GET_STRING(b) == cut && cut != NULL) {
+        const JSStringSlice *sl = (const JSStringSlice *)&cut[1];
+        int from = (int)(sl->start >> cut->is_wide_char);
+
+        /* what is done now may keep it */
+        b = js_sub_string(ctx, sl->parent, from, from + (int)cut->len);
+        if (JS_IsException(b))
+            return b;
+        b = jit_out(ctx, b);
     }
     r = jh_binary(ctx, a, b, sub);
+ made:
     if (JS_VALUE_GET_TAG(r) == JS_TAG_STRING && JS_VALUE_GET_PTR(r) != JS_VALUE_GET_PTR(a) &&
         (JS_VALUE_GET_TAG(b) != JS_TAG_STRING || JS_VALUE_GET_PTR(r) != JS_VALUE_GET_PTR(b))) {
         JSString *q = JS_VALUE_GET_STRING(r);
@@ -1705,7 +1820,7 @@ static JSValue jh_str_keep(JSContext *ctx, JSValue v)
     if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING) {
         JSString *s = JS_VALUE_GET_STRING(v);
 
-        if (s->kind == JS_STRING_KIND_SLICE && s->atom_type == 0 && s->hash == JIT_OWN_MARK)
+        if (s->atom_type == 0 && s->hash == (s->kind == JS_STRING_KIND_SLICE ? JIT_OWN_MARK : JIT_OWN_FLAT))
             s->hash = 0;
     }
     return v;
@@ -3365,6 +3480,23 @@ static bool jit_for_in_again(JSContext *ctx, JSValue o, JSValue s)
     return true;
 }
 
+/* The variable `atom` of an object that holds what direct evals declared, or JS_UNINITIALIZED. It has no prototype. */
+static JSValue jh_eval_name(JSContext *ctx, JSValue o, uint64_t atom)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(o);
+    JSProperty *pr;
+    JSShapeProperty *prs;
+
+    if (p->shape->prop_count == 0)
+        return JS_UNINITIALIZED;
+    prs = find_own_property(&pr, p, (JSAtom)atom);
+    if (prs == NULL)
+        return JS_UNINITIALIZED;
+    if (likely((prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL && !JS_IsUninitialized(pr->u.value)))
+        return pr->u.value;
+    return jit_out(ctx, JS_GetProperty(ctx, o, (JSAtom)atom));
+}
+
 static JSValue jh_for_in_start(JSContext *ctx, JSValue o)
 {
     JSValue r = ctx->rt->jit->forin_spare;
@@ -4294,7 +4426,7 @@ static void js_jit_fill_helpers(JSJitHelper *h)
     H(K_TRUTHY, jit_k_truthy); H(K_TYPEOF, jit_k_typeof); H(K_TYPEOF_IS, jit_k_typeof_is); H(K_FLAT, jit_k_flat); H(K_GROW, jit_k_grow); H(K_ELEM_OR, jit_k_elem_or);
     H(K_SLOT_OR, jit_k_slot_or); H(K_NOTE, jit_k_note); H(K_WHOLE, jit_k_whole); H(K_WIDE, jit_k_wide);
     H(NEW_CELL, jh_new_cell); H(CLOSURE, jh_closure); H(LOOSE, jh_loose);
-    H(ITER_CURSOR, jh_iter_cursor); H(LEAVE, jh_leave); H(PARK, jh_park); H(LEAVE_ARG, jh_leave_arg); H(GROW, jh_grow); H(ELEM_OR, jh_elem_or); H(HAS_ELEM, jh_has_elem); H(SLOT_OR, jh_slot_or); H(TYPEOF_IS, jh_typeof_is); H(APPLY, jh_apply); H(APPEND, jh_append); H(SPREAD, jh_spread); H(LIST_ADD, jh_list_add); H(ITER_PLAIN, jh_iter_plain); H(RE_MATCH, jh_re_match); H(RE_LIT, jh_re_lit); H(FLAT, jh_flat); H(SLICE, jh_slice); H(SPLICE, jh_splice); H(CONCAT, jh_concat); H(INDEX_OF, jh_index_of); H(SHIFT, jh_shift); H(SUBSTR, jh_substr); H(STR_HAS, jh_str_has); H(STR_CURSOR, jh_str_cursor); H(PARSE_INT, jh_parse_int); H(REST_PARAM, jh_rest_param); H(ARGS_FROM, jh_args_from); H(DELEGATE, jh_delegate); H(SORT_TAKE, jh_sort_take); H(RE_RUN, jh_re_run); H(ITER_OPEN, jh_iter_open); H(ITER_STEP, jh_iter_step); H(ITER_CLOSE, jh_iter_close); H(CALL_PASSED, jh_call_passed); H(CONSTRUCT_PASSED, jh_construct_passed);
+    H(ITER_CURSOR, jh_iter_cursor); H(LEAVE, jh_leave); H(PARK, jh_park); H(LEAVE_ARG, jh_leave_arg); H(GROW, jh_grow); H(ELEM_OR, jh_elem_or); H(HAS_ELEM, jh_has_elem); H(SLOT_OR, jh_slot_or); H(TYPEOF_IS, jh_typeof_is); H(APPLY, jh_apply); H(APPEND, jh_append); H(SPREAD, jh_spread); H(LIST_ADD, jh_list_add); H(ITER_PLAIN, jh_iter_plain); H(RE_MATCH, jh_re_match); H(RE_LIT, jh_re_lit); H(FLAT, jh_flat); H(SLICE, jh_slice); H(SPLICE, jh_splice); H(CONCAT, jh_concat); H(INDEX_OF, jh_index_of); H(SHIFT, jh_shift); H(SUBSTR, jh_substr); H(SUBSTR_HERE, jh_substr_here); H(EVAL_NAME, jh_eval_name); H(STR_HAS, jh_str_has); H(STR_CURSOR, jh_str_cursor); H(PARSE_INT, jh_parse_int); H(REST_PARAM, jh_rest_param); H(ARGS_FROM, jh_args_from); H(DELEGATE, jh_delegate); H(SORT_TAKE, jh_sort_take); H(RE_RUN, jh_re_run); H(ITER_OPEN, jh_iter_open); H(ITER_STEP, jh_iter_step); H(ITER_CLOSE, jh_iter_close); H(CALL_PASSED, jh_call_passed); H(CONSTRUCT_PASSED, jh_construct_passed);
     H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAPIT_NEXT, jh_mapit_next); H(MAP_PAIR, jh_map_pair); H(MAP_GET, jh_map_get); H(HAS_OWN, jh_has_own); H(HAS_OWN_OF, jh_has_own_of); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IN, jh_in);
     H(GET_PRIVATE, jh_get_private); H(PUT_PRIVATE, jh_put_private); H(CHECK_BRAND, jh_check_brand);
     H(DEFINE_PRIVATE, jh_define_private); H(INIT_FIELDS, jh_init_fields);

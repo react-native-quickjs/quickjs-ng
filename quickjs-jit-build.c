@@ -3438,6 +3438,43 @@ static void branch(JB *jb, uint32_t cond, uint32_t tgt)
     /* falls through in block f */
 }
 
+/* A name below a direct `eval`: when the object of the variables that evals declared has it, its value goes to `d` and control to `tgt`. The object
+   that is `this` of a call goes to `self`, or -1. Otherwise nothing changes. */
+static void eval_name(JB *jb, int d, int self, int obj, uint32_t atom, uint32_t tgt)
+{
+    Inst *in = jb->inst;
+    uint32_t a[2], r, miss, hit, *env, total = in->fn->nenv, o;
+    int dirty;
+
+    a[0] = o = jf_load_reg(jb, in, (uint32_t)obj);
+    a[1] = jb_num(jb, atom);
+    r = jb_call(jb, J_CALL_H, JH_EVAL_NAME, R_TAG, JT_ALL, 2, a);
+    if (jb->g->failed || jb->dead)
+        return;
+    jb->effect = 1;
+    env = jj_alloc_raw(jb->g->a, total * sizeof(uint32_t) + 4);
+    if (env == NULL) {
+        jb_fail(jb, "memory");
+        return;
+    }
+    hit = jb_split(jb, jb_node(jb, J_TAGCMP, R_BOOL, JT_BOOL, r, JN_NONE, JN_NONE, JJ_TAG_UNINIT), &miss);
+    if (jb->g->failed)
+        return;
+    memcpy(env, in->env, total * sizeof(uint32_t));
+    jb->cur = hit;
+    jb->g->b.v[hit].cold = 1;
+    dirty = jb->dirty;
+    if (self >= 0)
+        jf_store_reg(jb, in, (uint32_t)self, jb->ins->op == ROP_with_get_ref ? o : jb_undef(jb));
+    jf_store_reg(jb, in, (uint32_t)d, jb_node(jb, J_UNHOLE, R_TAG, JT_ANY, r, JN_NONE, JN_NONE, 0));
+    edge_to(jb, tgt, jb->pc);
+    jb->dirty = dirty;
+    if (jb->g->failed)
+        return;
+    memcpy(in->env, env, total * sizeof(uint32_t));
+    jb_enter(jb, miss);
+}
+
 /* ---- operators ---- */
 
 static uint32_t helper_binary(JB *jb, int sub, uint32_t a, uint32_t b)
@@ -6426,6 +6463,8 @@ static void translate(JB *jb, Inst *in, const JIns *s)
     case ROP_branch_null: branch(jb, compare(jb, REG_BIN_STRICT_EQ, REG(v[0]), jb_const(jb, JJ_NULL)), (uint32_t)v[1]); break;
     case ROP_branch_not_null: branch(jb, compare(jb, REG_BIN_STRICT_NEQ, REG(v[0]), jb_const(jb, JJ_NULL)), (uint32_t)v[1]); break;
     case ROP_branch_nullish: branch(jb, compare(jb, REG_BIN_EQ, REG(v[0]), jb_const(jb, JJ_NULL)), (uint32_t)v[1]); break;
+    case ROP_with_get: eval_name(jb, v[0], -1, v[1], (uint32_t)v[2], (uint32_t)v[4]); break;
+    case ROP_with_get_ref: case ROP_with_get_ref_undef: eval_name(jb, v[1], v[0], v[2], (uint32_t)v[3], (uint32_t)v[5]); break;
     case ROP_branch_not_nullish: branch(jb, compare(jb, REG_BIN_NEQ, REG(v[0]), jb_const(jb, JJ_NULL)), (uint32_t)v[1]); break;
     case ROP_branch_cmp_reg_reg: case ROP_branch_cmp_reg_reg_s: branch(jb, compare(jb, v[0], REG(v[1]), REG(v[2])), (uint32_t)v[3]); break;
     case ROP_branch_cmp_loc_loc: branch(jb, compare(jb, v[0], VAR(v[1]), VAR(v[2])), (uint32_t)v[3]); break;

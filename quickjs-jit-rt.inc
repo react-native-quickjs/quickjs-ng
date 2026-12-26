@@ -236,6 +236,7 @@ typedef const void *JSJitHelper;
 #define JIT_FLIPS_MAX 3
 typedef struct JSJit {
     JSRuntime *rt;
+    JSString *cut;                  /* stands for a part of a string that is only appended to another (jh_substr_here), or NULL */
     uint32_t ncollect;              /* counts the runs of the engine's collector */
     uint32_t gv_gen;                /* counts the times every place of a global was given up */
     /* Globals, by their atoms: the value when a snapshot named it last, and the number of that snapshot; and whether it is known to be written. The
@@ -883,6 +884,7 @@ static JSValue jit_make_closure(JSContext *ctx, JSValue maker, JSFunctionBytecod
     memset(&sf, 0, sizeof(sf));
     sf.cur_func = maker;
     sf.var_refs = refs;
+    sf.arg_buf = sf.var_buf = (JSValue *)cells;     /* never read: every variable has its cell */
     for (pass = 0; pass < 2; pass++)
         for (i = 0; i < c->closure_var_count; i++) {
             const JSClosureVar *v = &c->closure_var[i];

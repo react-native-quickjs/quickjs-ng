@@ -368,6 +368,10 @@ static void js_jit_free(JSRuntime *rt)
     im_unmap(J);
     if (!QJS_JIT_AHEAD)
         im_save_free(J);
+    if (J->cut != NULL) {
+        J->cut->kind = JS_STRING_KIND_NORMAL;       /* it counts no other string */
+        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, J->cut));
+    }
     js_free_rt(rt, J->cells);
     js_free_rt(rt, J->jobs);
     js_free_rt(rt, J);
