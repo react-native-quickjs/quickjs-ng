@@ -23,7 +23,7 @@ typedef struct JSSkimName {
 typedef struct JSSkimDecl {
     int name;
     int prev;      /* the outer one of the same name, or -1 */
-    uint32_t last; /* var: the place of its last declaration */
+    uint32_t last; /* var: the place of its last declaration; a private name: SKIM_GETTER and so on */
     bool sloppy;   /* lex: a function that can be declared again */
 } JSSkimDecl;
 
@@ -43,7 +43,7 @@ typedef struct JSSkimFunc {
     struct JSSkimFunc *prev;
     int lex, var, ref; /* what there was when it was opened */
     int body_ref;      /* the names of the body begin here, those of the parameters before */
-    bool arrow, simple, new_target_allowed, super_allowed;
+    bool arrow, simple, new_target_allowed, super_allowed, super_call_allowed, arguments_allowed;
     int loops, switches;
     JSSkimLabel *labels;
     uint32_t place;
@@ -65,6 +65,8 @@ typedef struct JSSkim {
     JSSkimFunc *func;
     const uint8_t *body[32]; /* of the functions that are open: the first is that of the one inside the function that is skimmed */
     int level;
+    bool cover; /* there was a `{a = 1}` that has to become a pattern */
+    int private_uses;
     /* functions inside one that was given up, which hold the place where that happened: the skim would give up there again */
     const uint8_t *refused[32];
     int refused_count;
@@ -80,13 +82,22 @@ typedef struct JSSkim {
     /* what an earlier skim found out about the functions of the text that is parsed, which begins at inner_base; or NULL */
     const JSSkimInner *inner;
     const uint8_t *inner_base;
-    const JSSkimRec *found; /* the function that js_skim_body took from there */
+    /* What the last skim that was given up found out about the functions that it had completed: they are parsed next. From s->buf_start. */
+    JSSkimInner *old;
+    const JSSkimRec *found; /* the function that js_skim_body took from one of the two, and which */
+    const JSSkimInner *found_in;
+    const uint8_t *found_base;
 } JSSkim;
 
-#define JS_SKIM_MAX_TEXT 65000 /* a longer body can exceed what the lowering of a waiting function takes */
+#ifndef JS_SKIM_MAX_TEXT
+#define JS_SKIM_MAX_TEXT 1000000
+#endif
 #define JS_SKIM_MAX_VARS 1500
 #define JS_SKIM_MAX_DEPTH 400
 #define JS_SKIM_REC_MIN 160 /* a shorter body is as well read again */
+
+/* what a private name is: a pair of accessors can share one */
+enum { SKIM_GETTER = 1, SKIM_SETTER = 2, SKIM_MEMBER = 4, SKIM_STATIC = 8 };
 
 /* what an expression can be used as */
 enum { SKIM_VALUE, SKIM_NAME, SKIM_PLACE };
@@ -101,6 +112,7 @@ static int skim_expr(JSParseState *s, JSSkim *k, int flags);
 static int skim_statement(JSParseState *s, JSSkim *k, int decl_mask);
 static int skim_function(JSParseState *s, JSSkim *k, JSParseFunctionEnum type, JSFunctionKindEnum kind);
 static int skim_postfix(JSParseState *s, JSSkim *k, bool call);
+static int skim_class(JSParseState *s, JSSkim *k, bool expr);
 
 static int skim_name(JSParseState *s, JSSkim *k, JSAtom atom)
 {
@@ -203,6 +215,7 @@ static bool skim_can_bind(const JSParseState *s)
 }
 
 #define SKIM_PARAM (-1)
+#define SKIM_TARGET 0 /* nothing is declared: the pattern assigns */
 
 /* The current token is a name that is declared: by `tok`, or as a parameter. */
 static int skim_declare(JSParseState *s, JSSkim *k, int tok)
@@ -285,7 +298,8 @@ static bool skim_close_function(JSSkim *k, JSSkimFunc *f, JSAtom self)
 
         if (e->seen == k->pass || e->atom == self)
             continue;
-        if (!f->arrow && (e->atom == JS_ATOM_this || e->atom == JS_ATOM_arguments || e->atom == JS_ATOM_new_target || e->atom == JS_ATOM_home_object)) {
+        if (!f->arrow && (e->atom == JS_ATOM_this || e->atom == JS_ATOM_arguments || e->atom == JS_ATOM_new_target || e->atom == JS_ATOM_home_object ||
+                          e->atom == JS_ATOM_this_active_func)) {
             home |= e->atom == JS_ATOM_home_object;
             continue;
         }
@@ -306,7 +320,25 @@ static int skim_enter(JSParseState *s, JSSkim *k)
     return ++k->depth > JS_SKIM_MAX_DEPTH || s->token.ptr > k->limit || js_check_stack_overflow(s->ctx->rt, 0) ? -1 : 0;
 }
 
-/* `tok`: how the names are declared */
+static int skim_pattern(JSParseState *s, JSSkim *k, int tok);
+
+/* What gets a value in a pattern. */
+static int skim_element(JSParseState *s, JSSkim *k, int tok)
+{
+    if (s->token.val == '{' || s->token.val == '[') {
+        int bits, next = tok == SKIM_TARGET ? js_parse_skip_parens_token(s, &bits, false) : '=';
+
+        if (next == '=' || next == ',' || next == '}' || next == ']')
+            return skim_pattern(s, k, tok);
+    }
+    if (tok == SKIM_TARGET)
+        return skim_postfix(s, k, true) <= SKIM_VALUE ? -1 : 0;
+    SKIM_TRY(skim_declare(s, k, tok));
+    SKIM_NEXT();
+    return 0;
+}
+
+/* `tok`: how the names are declared, or SKIM_TARGET */
 static int skim_pattern(JSParseState *s, JSSkim *k, int tok)
 {
     SKIM_TRY(skim_enter(s, k));
@@ -317,14 +349,18 @@ static int skim_pattern(JSParseState *s, JSSkim *k, int tok)
 
             if (s->token.val == TOK_ELLIPSIS) {
                 SKIM_NEXT();
-                SKIM_TRY(skim_declare(s, k, tok));
-                SKIM_NEXT();
+                if (s->token.val == '{' || s->token.val == '[')
+                    return -1;
+                SKIM_TRY(skim_element(s, k, tok));
                 if (s->token.val != '}')
                     return -1;
                 break;
             }
             if (s->token.val == TOK_IDENT && peek_token(s, false) != ':') {
-                SKIM_TRY(skim_declare(s, k, tok));
+                if (tok != SKIM_TARGET)
+                    SKIM_TRY(skim_declare(s, k, tok));
+                else if (!skim_can_bind(s) || skim_ref(s, k, s->token.u.ident.atom))
+                    return -1;
                 SKIM_NEXT();
                 named = true;
             } else if (s->token.val == '[') {
@@ -338,12 +374,7 @@ static int skim_pattern(JSParseState *s, JSSkim *k, int tok)
             }
             if (!named) {
                 SKIM_EXPECT(':');
-                if (s->token.val == '{' || s->token.val == '[') {
-                    SKIM_TRY(skim_pattern(s, k, tok));
-                } else {
-                    SKIM_TRY(skim_declare(s, k, tok));
-                    SKIM_NEXT();
-                }
+                SKIM_TRY(skim_element(s, k, tok));
             }
             if (s->token.val == '=') {
                 SKIM_NEXT();
@@ -367,12 +398,7 @@ static int skim_pattern(JSParseState *s, JSSkim *k, int tok)
                 SKIM_NEXT();
                 rest = true;
             }
-            if (s->token.val == '{' || s->token.val == '[') {
-                SKIM_TRY(skim_pattern(s, k, tok));
-            } else {
-                SKIM_TRY(skim_declare(s, k, tok));
-                SKIM_NEXT();
-            }
+            SKIM_TRY(skim_element(s, k, tok));
             if (rest) {
                 if (s->token.val != ']')
                     return -1;
@@ -422,6 +448,17 @@ static int skim_template(JSParseState *s, JSSkim *k, bool tagged)
     return -1;
 }
 
+/* Whether the string is `name`, or may be: if it has another form. */
+static bool skim_string_is(const JSParseState *s, const char *name)
+{
+    const JSString *p;
+
+    if (JS_VALUE_GET_TAG(s->token.u.str.str) != JS_TAG_STRING)
+        return true;
+    p = JS_VALUE_GET_STRING(s->token.u.str.str);
+    return p->len == strlen(name) && (p->is_wide_char || !memcmp(str8(p), name, p->len));
+}
+
 static int skim_object(JSParseState *s, JSSkim *k)
 {
     bool has_proto = false;
@@ -467,18 +504,25 @@ static int skim_object(JSParseState *s, JSSkim *k)
             if (shorthand && peek_token(s, false) != ':') {
                 /* it is counted before its token goes */
                 int c = peek_token(s, false);
-                if (c == ',' || c == '}') {
-                    if (atom == JS_ATOM_eval || atom == JS_ATOM_await || atom == JS_ATOM_yield)
+                if (c == ',' || c == '}' || c == '=') {
+                    if ((atom == JS_ATOM_arguments && (c == '=' || !k->func->arguments_allowed)) || atom == JS_ATOM_let || atom == JS_ATOM_eval || atom == JS_ATOM_await || atom == JS_ATOM_yield)
                         return -1;
                     SKIM_TRY(skim_ref(s, k, atom));
                     SKIM_NEXT();
+                    if (s->token.val == '=') { /* only a pattern can have it */
+                        SKIM_NEXT();
+                        SKIM_TRY(skim_assign(s, k, PF_IN_ACCEPTED));
+                        k->cover = true;
+                    } else if (c == '=') {
+                        return -1;
+                    }
                     goto next;
                 }
             }
             SKIM_NEXT();
         } else if (s->token.val == TOK_STRING) {
-            if (JS_VALUE_GET_TAG(s->token.u.str.str) == JS_TAG_STRING && JS_VALUE_GET_STRING(s->token.u.str.str)->len == 9)
-                return -1; /* it can be __proto__ */
+            if (skim_string_is(s, "__proto__"))
+                return -1;
             SKIM_NEXT();
         } else if (s->token.val == TOK_NUMBER) {
             SKIM_NEXT();
@@ -533,7 +577,7 @@ static int skim_arguments(JSParseState *s, JSSkim *k)
 static int skim_postfix(JSParseState *s, JSSkim *k, bool call)
 {
     int kind = SKIM_VALUE;
-    bool chain = false;
+    bool chain = false, super = false;
 
     switch (s->token.val) {
     case TOK_NUMBER: case TOK_STRING: case TOK_NULL: case TOK_TRUE: case TOK_FALSE:
@@ -573,12 +617,22 @@ static int skim_postfix(JSParseState *s, JSSkim *k, bool call)
         SKIM_NEXT();
         break;
     case TOK_SUPER:
-        if (!k->func->super_allowed)
-            return -1;
         s->home_uses++;
         SKIM_NEXT();
-        if (s->token.val != '.' && s->token.val != '[')
+        if (s->token.val == '(') {
+            if (!call || !k->func->super_call_allowed)
+                return -1;
+            if (k->func->arrow) {
+                SKIM_TRY(skim_ref(s, k, JS_ATOM_this_active_func));
+                SKIM_TRY(skim_ref(s, k, JS_ATOM_new_target));
+                SKIM_TRY(skim_ref(s, k, JS_ATOM_this));
+            }
+            SKIM_TRY(skim_ref(s, k, JS_ATOM_class_fields_init));
+            break;
+        }
+        if (!k->func->super_allowed || (s->token.val != '.' && s->token.val != '['))
             return -1;
+        super = true;
         if (k->func->arrow) {
             SKIM_TRY(skim_ref(s, k, JS_ATOM_this));
             SKIM_TRY(skim_ref(s, k, JS_ATOM_home_object));
@@ -586,10 +640,37 @@ static int skim_postfix(JSParseState *s, JSSkim *k, bool call)
             s->cur_func->need_home_object = true;
         }
         break;
+    case TOK_CLASS:
+        SKIM_TRY(skim_class(s, k, true));
+        break;
+    case TOK_IMPORT:
+        SKIM_NEXT();
+        if (s->token.val == '.') {
+            SKIM_NEXT();
+            if (!s->is_module || !token_is_pseudo_keyword(s, JS_ATOM_meta))
+                return -1;
+            SKIM_NEXT();
+            break;
+        }
+        if (!call)
+            return -1;
+        SKIM_EXPECT('(');
+        SKIM_TRY(skim_assign(s, k, PF_IN_ACCEPTED));
+        if (s->token.val == ',') {
+            SKIM_NEXT();
+            if (s->token.val != ')') {
+                SKIM_TRY(skim_assign(s, k, PF_IN_ACCEPTED));
+                if (s->token.val == ',')
+                    SKIM_NEXT();
+            }
+        }
+        SKIM_EXPECT(')');
+        break;
     case TOK_IDENT: {
         JSAtom atom = s->token.u.ident.atom;
 
-        if (s->token.u.ident.is_reserved || atom == JS_ATOM_eval || atom == JS_ATOM_let || atom == JS_ATOM_await || atom == JS_ATOM_yield)
+        if (s->token.u.ident.is_reserved || atom == JS_ATOM_eval || atom == JS_ATOM_let || atom == JS_ATOM_await || atom == JS_ATOM_yield ||
+            (atom == JS_ATOM_arguments && !k->func->arguments_allowed))
             return -1;
         if (token_is_pseudo_keyword(s, JS_ATOM_async) && peek_token(s, true) == TOK_FUNCTION) {
             SKIM_TRY(skim_function(s, k, JS_PARSE_FUNC_EXPR, JS_FUNC_NORMAL));
@@ -654,8 +735,15 @@ static int skim_postfix(JSParseState *s, JSSkim *k, bool call)
         case '.':
             SKIM_NEXT();
         property:
-            if (!token_is_ident(s->token.val))
+            if (s->token.val == TOK_PRIVATE_NAME) {
+                if (super)
+                    return -1;
+                SKIM_TRY(skim_ref(s, k, s->token.u.ident.atom));
+                k->private_uses++;
+            } else if (!token_is_ident(s->token.val)) {
                 return -1;
+            }
+            super = false;
             SKIM_NEXT();
             kind = SKIM_PLACE;
             break;
@@ -664,6 +752,7 @@ static int skim_postfix(JSParseState *s, JSSkim *k, bool call)
             SKIM_NEXT();
             SKIM_TRY(skim_expr(s, k, PF_IN_ACCEPTED));
             SKIM_EXPECT(']');
+            super = false;
             kind = SKIM_PLACE;
             break;
         case '(':
@@ -694,15 +783,18 @@ static int skim_unary(JSParseState *s, JSSkim *k)
         if (!(s->cur_func->func_kind & JS_FUNC_ASYNC) || !s->cur_func->in_function_body)
             return -1;
         /* fall thru */
-    case '+': case '-': case '!': case '~': case TOK_VOID: case TOK_TYPEOF: case TOK_DELETE:
+    case '+': case '-': case '!': case '~': case TOK_VOID: case TOK_TYPEOF: case TOK_DELETE: {
+        const int private_uses = k->private_uses;
+
         SKIM_TRY(skim_enter(s, k));
         SKIM_NEXT();
         kind = skim_unary(s, k);
         SKIM_TRY(kind);
         k->depth--;
-        if (s->token.val == TOK_POW || (tok == TOK_DELETE && kind == SKIM_NAME))
+        if (s->token.val == TOK_POW || (tok == TOK_DELETE && (kind == SKIM_NAME || k->private_uses != private_uses)))
             return -1;
         return SKIM_VALUE;
+    }
     case TOK_INC: case TOK_DEC:
         SKIM_NEXT();
         kind = skim_unary(s, k);
@@ -731,10 +823,35 @@ static int skim_unary(JSParseState *s, JSSkim *k)
     return kind;
 }
 
-static int skim_binary(JSParseState *s, JSSkim *k, int flags)
+/* `#x in a` and the operators after it; the token is that name. */
+static no_inline int skim_private_in(JSParseState *s, JSSkim *k, int flags)
 {
-    int opcode, kind = skim_unary(s, k);
+    int opcode, prec;
+    bool alone = true; /* `#x in a < b` is not an expression */
 
+    if (!(flags & PF_IN_ACCEPTED) || peek_token(s, false) != TOK_IN)
+        return -1;
+    SKIM_TRY(skim_ref(s, k, s->token.u.ident.atom));
+    SKIM_NEXT();
+    SKIM_EXPECT(TOK_IN);
+    SKIM_TRY(skim_unary(s, k));
+    while ((prec = js_binary_operator(s->token.val, flags, &opcode)) != 0) {
+        if (alone && prec == 4)
+            return -1;
+        alone &= prec < 4;
+        SKIM_NEXT();
+        SKIM_TRY(skim_unary(s, k));
+    }
+    return SKIM_VALUE;
+}
+
+static inline int skim_binary(JSParseState *s, JSSkim *k, int flags)
+{
+    int opcode, kind;
+
+    if (unlikely(s->token.val == TOK_PRIVATE_NAME))
+        return skim_private_in(s, k, flags);
+    kind = skim_unary(s, k);
     SKIM_TRY(kind);
     while (js_binary_operator(s->token.val, flags, &opcode)) {
         SKIM_NEXT();
@@ -746,9 +863,17 @@ static int skim_binary(JSParseState *s, JSSkim *k, int flags)
 
 static int skim_assign(JSParseState *s, JSSkim *k, int flags)
 {
-    int kind, tok = s->token.val;
+    int kind, tok = s->token.val, refs = 0, recs = 0, rec_names = 0;
+    const bool literal = tok == '{' || tok == '[', cover = k->cover;
+    JSParsePos start;
 
     SKIM_TRY(skim_enter(s, k));
+    if (literal) {
+        js_parse_get_pos(s, &start);
+        refs = k->ref_count;
+        recs = k->rec_count;
+        rec_names = k->rec_name_count;
+    }
     if (tok == TOK_YIELD) {
         if (!(s->cur_func->func_kind & JS_FUNC_GENERATOR) || !s->cur_func->in_function_body)
             return -1;
@@ -821,8 +946,18 @@ static int skim_assign(JSParseState *s, JSSkim *k, int flags)
     }
     tok = s->token.val;
     if (tok == '=' || (tok >= TOK_MUL_ASSIGN && tok <= TOK_POW_ASSIGN) || (tok >= TOK_LAND_ASSIGN && tok <= TOK_DOUBLE_QUESTION_MARK_ASSIGN)) {
-        if (kind == SKIM_VALUE)
-            return -1;
+        if (kind == SKIM_VALUE) {
+            if (tok != '=' || !literal || js_parse_seek_token(s, &start))
+                return -1;
+            /* it was a pattern */
+            k->ref_count = refs;
+            k->rec_count = recs;
+            k->rec_name_count = rec_names;
+            k->cover = cover;
+            SKIM_TRY(skim_pattern(s, k, SKIM_TARGET));
+            if (s->token.val != '=')
+                return -1;
+        }
         SKIM_NEXT();
         SKIM_TRY(skim_assign(s, k, flags));
         kind = SKIM_VALUE;
@@ -1072,6 +1207,8 @@ static int skim_statement(JSParseState *s, JSSkim *k, int decl_mask)
         SKIM_NEXT();
         break;
     case TOK_RETURN:
+        if (s->cur_func->func_type == JS_PARSE_FUNC_CLASS_STATIC_INIT)
+            return -1;
         SKIM_NEXT();
         if (s->token.val != ';' && s->token.val != '}' && !s->got_lf)
             SKIM_TRY(skim_expr(s, k, PF_IN_ACCEPTED));
@@ -1189,7 +1326,12 @@ static int skim_statement(JSParseState *s, JSSkim *k, int decl_mask)
                 return -1;
         }
         goto expression;
-    case TOK_CLASS: case TOK_WITH: case TOK_IMPORT: case TOK_EXPORT: case TOK_ENUM: case TOK_SUPER:
+    case TOK_CLASS:
+        if (!(decl_mask & DECL_MASK_OTHER))
+            return -1;
+        SKIM_TRY(skim_class(s, k, false));
+        break;
+    case TOK_WITH: case TOK_EXPORT: case TOK_ENUM:
         return -1;
     case TOK_DEBUGGER:
         SKIM_NEXT();
@@ -1248,6 +1390,46 @@ static int skim_record(JSParseState *s, JSSkim *k, JSSkimRec *r, const JSSkimFun
     return 0;
 }
 
+/* The parameters of the function that was opened; the last token stays, a ')' or the only name of an arrow function. */
+static int skim_params(JSParseState *s, JSSkim *k, JSSkimFunc *f, JSParseFunctionEnum type)
+{
+    int params = 0;
+    bool rest = false;
+
+    if (f->arrow && s->token.val == TOK_IDENT)
+        return skim_declare(s, k, SKIM_PARAM);
+    SKIM_EXPECT('(');
+    while (s->token.val != ')') {
+        if (s->token.val == TOK_ELLIPSIS) {
+            SKIM_NEXT();
+            rest = true;
+            f->simple = false;
+        }
+        if (s->token.val == '{' || s->token.val == '[')
+            f->simple = false;
+        SKIM_TRY(skim_element(s, k, SKIM_PARAM));
+        params++;
+        if (s->token.val == '=') {
+            if (rest)
+                return -1;
+            f->simple = false;
+            SKIM_NEXT();
+            SKIM_TRY(skim_assign(s, k, PF_IN_ACCEPTED));
+        }
+        if (s->token.val == ')')
+            break;
+        if (rest)
+            return -1;
+        SKIM_EXPECT(',');
+    }
+    if ((type == JS_PARSE_FUNC_GETTER && params != 0) || (type == JS_PARSE_FUNC_SETTER && (params != 1 || rest)))
+        return -1;
+    /* the parameters see each other, but no variable of the body */
+    skim_drop_vars(k, f, f->ref);
+    f->body_ref = k->ref_count;
+    return 0;
+}
+
 /* A function inside the one that is skimmed; the token is where js_parse_function_decl2 begins. */
 static int skim_function(JSParseState *s, JSSkim *k, JSParseFunctionEnum type, JSFunctionKindEnum kind)
 {
@@ -1258,8 +1440,9 @@ static int skim_function(JSParseState *s, JSSkim *k, JSParseFunctionEnum type, J
     JSAtom self = JS_ATOM_NULL;
     JSSkimFunc f;
     JSParsePos end;
-    int params = 0, rec, rec_name;
-    bool rest = false, home;
+    int rec, rec_name;
+    const bool cover = k->cover;
+    bool home;
 
     SKIM_TRY(skim_enter(s, k));
     if (type == JS_PARSE_FUNC_STATEMENT || type == JS_PARSE_FUNC_VAR || type == JS_PARSE_FUNC_EXPR) {
@@ -1293,49 +1476,18 @@ static int skim_function(JSParseState *s, JSSkim *k, JSParseFunctionEnum type, J
     }
     skim_open_function(k, &f, arrow);
     f.new_target_allowed = !arrow || f.prev->new_target_allowed;
-    f.super_allowed = arrow ? f.prev->super_allowed : type == JS_PARSE_FUNC_METHOD || type == JS_PARSE_FUNC_GETTER || type == JS_PARSE_FUNC_SETTER;
+    f.super_allowed = arrow ? f.prev->super_allowed : type == JS_PARSE_FUNC_METHOD || type == JS_PARSE_FUNC_GETTER || type == JS_PARSE_FUNC_SETTER ||
+        type == JS_PARSE_FUNC_CLASS_CONSTRUCTOR || type == JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR;
+    f.super_call_allowed = arrow ? f.prev->super_call_allowed : type == JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR;
+    f.arguments_allowed = !arrow || f.prev->arguments_allowed;
+    k->cover = false;
+    if (type == JS_PARSE_FUNC_CLASS_CONSTRUCTOR)
+        SKIM_TRY(skim_ref(s, k, JS_ATOM_class_fields_init));
     /* what the tokens depend on: `yield` and `await` stay reserved in the parameters of an arrow function */
     fd->in_function_body = false;
     fd->func_kind = arrow ? kind | func_kind : kind;
     fd->func_type = type;
-    if (arrow && s->token.val == TOK_IDENT) {
-        SKIM_TRY(skim_declare(s, k, SKIM_PARAM));
-        params = 1;
-    } else {
-        SKIM_EXPECT('(');
-        while (s->token.val != ')') {
-            if (s->token.val == TOK_ELLIPSIS) {
-                SKIM_NEXT();
-                rest = true;
-                f.simple = false;
-            }
-            if (s->token.val == '{' || s->token.val == '[') {
-                f.simple = false;
-                SKIM_TRY(skim_pattern(s, k, SKIM_PARAM));
-            } else {
-                SKIM_TRY(skim_declare(s, k, SKIM_PARAM));
-                SKIM_NEXT();
-            }
-            params++;
-            if (s->token.val == '=') {
-                if (rest)
-                    return -1;
-                f.simple = false;
-                SKIM_NEXT();
-                SKIM_TRY(skim_assign(s, k, PF_IN_ACCEPTED));
-            }
-            if (s->token.val == ')')
-                break;
-            if (rest)
-                return -1;
-            SKIM_EXPECT(',');
-        }
-        if ((type == JS_PARSE_FUNC_GETTER && params != 0) || (type == JS_PARSE_FUNC_SETTER && (params != 1 || rest)))
-            return -1;
-        /* the parameters see each other, but no variable of the body */
-        skim_drop_vars(k, &f, f.ref);
-        f.body_ref = k->ref_count;
-    }
+    SKIM_TRY(skim_params(s, k, &f, type));
     if (next_token(s))
         return -1;
     fd->in_function_body = true;
@@ -1364,6 +1516,7 @@ static int skim_function(JSParseState *s, JSSkim *k, JSParseFunctionEnum type, J
     rec = k->rec_count++;
     rec_name = k->rec_name_count;
     k->rec[rec].start = s->token.ptr - s->buf_start;
+    k->rec[rec].end = 0; /* not complete */
     SKIM_TRY(skim_body(s, k));
     k->level--;
     js_parse_get_pos(s, &end);
@@ -1378,10 +1531,211 @@ static int skim_function(JSParseState *s, JSSkim *k, JSParseFunctionEnum type, J
  done:
     skim_close_function(k, &f, self);
  closed:
+    if (k->cover)
+        return -1;
+    k->cover = cover;
     fd->in_function_body = in_body;
     fd->func_kind = func_kind;
     fd->func_type = func_type;
     reparse_ident_token(s);
+    k->depth--;
+    return 0;
+}
+
+/* What a class declares under a private name; the token is that name. */
+static int skim_private(JSParseState *s, JSSkim *k, const JSSkimScope *names, JSAtom atom, int what)
+{
+    int n = skim_name(s, k, atom), v;
+
+    SKIM_TRY(n);
+    v = k->name[n].lex;
+    if (v >= names->lex) {
+        /* the other half of a pair */
+        if ((what & SKIM_MEMBER) || (k->lex[v].last ^ what) != (SKIM_GETTER | SKIM_SETTER))
+            return -1;
+        k->lex[v].last |= what;
+        return 0;
+    }
+    v = skim_add_decl(s, &k->lex, &k->lex_count, &k->lex_size, n, v, what, false);
+    SKIM_TRY(v);
+    k->name[n].lex = v;
+    return 0;
+}
+
+/* The value of a field, after the '=', or a static block, after the '{': code of a function of its own. */
+static int skim_class_code(JSParseState *s, JSSkim *k, bool block)
+{
+    JSFunctionDef *fd = s->cur_func;
+    const bool in_body = fd->in_function_body, cover = k->cover;
+    const uint8_t func_kind = fd->func_kind, func_type = fd->func_type;
+    JSSkimFunc f;
+
+    skim_open_function(k, &f, false);
+    f.new_target_allowed = f.super_allowed = true;
+    fd->in_function_body = false;
+    fd->func_kind = JS_FUNC_NORMAL;
+    fd->func_type = block ? JS_PARSE_FUNC_CLASS_STATIC_INIT : JS_PARSE_FUNC_METHOD;
+    k->cover = false;
+    SKIM_NEXT();
+    if (block) {
+        fd->in_function_body = true;
+        SKIM_TRY(skim_body(s, k));
+        SKIM_NEXT();
+    } else {
+        SKIM_TRY(skim_assign(s, k, PF_IN_ACCEPTED));
+    }
+    if (k->cover)
+        return -1;
+    k->cover = cover;
+    skim_close_function(k, &f, JS_ATOM_NULL);
+    fd->in_function_body = in_body;
+    fd->func_kind = func_kind;
+    fd->func_type = func_type;
+    if (block)
+        reparse_ident_token(s);
+    return 0;
+}
+
+/* One member of a class; the token is the first one of it. */
+static int skim_member(JSParseState *s, JSSkim *k, const JSSkimScope *names, bool derived, bool *has_ctor)
+{
+    JSParseFunctionEnum type = JS_PARSE_FUNC_METHOD;
+    JSFunctionKindEnum kind = JS_FUNC_NORMAL;
+    bool is_static = false, marked = false, named = false, private = false;
+    JSAtom atom = JS_ATOM_NULL;
+
+    if (s->token.val == TOK_STATIC) {
+        int next = peek_token(s, true);
+        is_static = next != ';' && next != '}' && next != '(' && next != '=';
+    }
+    if (is_static) {
+        SKIM_NEXT();
+        if (s->token.val == '{')
+            return skim_class_code(s, k, true);
+        if (s->token.val == ';' || s->token.val == '=') { /* a field of this name */
+            is_static = false;
+            named = true;
+        }
+    }
+    if (!named) {
+        if (token_is_pseudo_keyword(s, JS_ATOM_get) || token_is_pseudo_keyword(s, JS_ATOM_set) ||
+            (token_is_pseudo_keyword(s, JS_ATOM_async) && peek_token(s, true) != '\n')) {
+            atom = s->token.u.ident.atom; /* one that is always there */
+            SKIM_NEXT();
+            named = s->token.val == ':' || s->token.val == ',' || s->token.val == '}' || s->token.val == '(' || s->token.val == '=' || s->token.val == ';';
+            if (!named) {
+                marked = true;
+                if (atom == JS_ATOM_get) {
+                    type = JS_PARSE_FUNC_GETTER;
+                } else if (atom == JS_ATOM_set) {
+                    type = JS_PARSE_FUNC_SETTER;
+                } else {
+                    kind = JS_FUNC_ASYNC;
+                    if (s->token.val == '*') {
+                        kind = JS_FUNC_ASYNC_GENERATOR;
+                        SKIM_NEXT();
+                    }
+                }
+                atom = JS_ATOM_NULL;
+            }
+        } else if (s->token.val == '*') {
+            kind = JS_FUNC_GENERATOR;
+            marked = true;
+            SKIM_NEXT();
+        }
+    }
+    if (!named) {
+        if (token_is_ident(s->token.val) || s->token.val == TOK_PRIVATE_NAME) {
+            int n = skim_name(s, k, s->token.u.ident.atom); /* which keeps it */
+
+            SKIM_TRY(n);
+            atom = k->name[n].atom;
+            private = s->token.val == TOK_PRIVATE_NAME;
+            SKIM_NEXT();
+        } else if (s->token.val == TOK_STRING) {
+            if (skim_string_is(s, "constructor") || skim_string_is(s, "prototype"))
+                return -1;
+            SKIM_NEXT();
+        } else if (s->token.val == TOK_NUMBER) {
+            SKIM_NEXT();
+        } else if (s->token.val == '[') {
+            SKIM_NEXT();
+            SKIM_TRY(skim_expr(s, k, PF_IN_ACCEPTED));
+            SKIM_EXPECT(']');
+        } else {
+            return -1;
+        }
+    }
+    if ((marked && s->token.val != '(') || (atom == JS_ATOM_constructor && !is_static && marked) || (atom == JS_ATOM_prototype && is_static) ||
+        atom == JS_ATOM_hash_constructor)
+        return -1;
+    if (private) {
+        int what = s->token.val != '(' || type == JS_PARSE_FUNC_METHOD ? SKIM_MEMBER : type == JS_PARSE_FUNC_GETTER ? SKIM_GETTER : SKIM_SETTER;
+        SKIM_TRY(skim_private(s, k, names, atom, what | (is_static ? SKIM_STATIC : 0)));
+    }
+    if (s->token.val == '(') {
+        if (atom == JS_ATOM_constructor && !is_static) {
+            if (*has_ctor)
+                return -1;
+            *has_ctor = true;
+            type = derived ? JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR : JS_PARSE_FUNC_CLASS_CONSTRUCTOR;
+        }
+        return skim_function(s, k, type, kind);
+    }
+    if (atom == JS_ATOM_constructor || atom == JS_ATOM_prototype)
+        return -1;
+    if (s->token.val == '=')
+        SKIM_TRY(skim_class_code(s, k, false));
+    return skim_semi(s);
+}
+
+/* A class; the token is `class`. The names of its members are read as js_parse_class does. */
+static int skim_class(JSParseState *s, JSSkim *k, bool expr)
+{
+    JSFunctionDef *fd = s->cur_func;
+    const bool strict = fd->is_strict_mode;
+    bool derived = false, has_ctor = false;
+    JSSkimScope outer, names;
+    JSAtom atom = JS_ATOM_NULL;
+
+    SKIM_TRY(skim_enter(s, k));
+    fd->is_strict_mode = true;
+    SKIM_NEXT();
+    if (s->token.val == TOK_IDENT) {
+        int n;
+
+        if (!skim_can_bind(s))
+            return -1;
+        n = skim_name(s, k, s->token.u.ident.atom);
+        SKIM_TRY(n);
+        atom = k->name[n].atom;
+        SKIM_NEXT();
+    } else if (!expr) {
+        return -1;
+    }
+    skim_open(k, &outer);
+    if (s->token.val == TOK_EXTENDS) {
+        derived = true;
+        SKIM_NEXT();
+        SKIM_TRY(skim_postfix(s, k, true));
+    }
+    if (atom != JS_ATOM_NULL)
+        SKIM_TRY(skim_declare_lex(s, k, atom, false));
+    SKIM_EXPECT('{');
+    skim_open(k, &names);
+    SKIM_TRY(skim_declare_lex(s, k, JS_ATOM_class_fields_init, false));
+    while (s->token.val != '}') {
+        if (s->token.val == ';')
+            SKIM_NEXT();
+        else
+            SKIM_TRY(skim_member(s, k, &names, derived, &has_ctor));
+    }
+    skim_close(k, &names);
+    SKIM_NEXT();
+    skim_close(k, &outer);
+    if (!expr)
+        SKIM_TRY(skim_declare_lex(s, k, atom, false));
+    fd->is_strict_mode = strict;
     k->depth--;
     return 0;
 }
@@ -1392,6 +1746,7 @@ static void js_skim_free(JSContext *ctx, JSSkim *k)
 
     if (!k)
         return;
+    js_free_skim_inner(ctx->rt, k->old);
     for (i = 0; i < k->name_count; i++)
         JS_FreeAtom(ctx, k->name[i].atom);
     js_free(ctx, k->name);
@@ -1416,27 +1771,31 @@ static void js_skim_use_inner(JSSkim *k, const JSSkimInner *in, const uint8_t *b
 }
 
 /* The record of the body that begins at `start`, or NULL. */
-static const JSSkimRec *skim_find_inner(const JSSkim *k, const uint8_t *start)
+static const JSSkimRec *skim_find_inner(JSSkim *k, const JSSkimInner *in, const uint8_t *base, const uint8_t *start)
 {
-    uint32_t at = start - k->inner_base, lo = 0, hi, mid;
+    uint32_t at = start - base, lo = 0, hi, mid;
 
-    if (!k->inner)
+    if (!in)
         return NULL;
-    hi = k->inner->count;
+    hi = in->count;
     while (lo < hi) {
         mid = (lo + hi) >> 1;
-        if (k->inner->rec[mid].start < at)
+        if (in->rec[mid].start < at)
             lo = mid + 1;
         else
             hi = mid;
     }
-    return lo < k->inner->count && k->inner->rec[lo].start == at ? &k->inner->rec[lo] : NULL;
+    if (lo == in->count || in->rec[lo].start != at || in->rec[lo].end == 0)
+        return NULL;
+    k->found_in = in;
+    k->found_base = base;
+    return &in->rec[lo];
 }
 
 /* The function `fd` was skimmed before: goes to its last '}'. */
 static __exception int skim_take_inner(JSParseState *s, JSFunctionDef *fd, const JSSkimRec *r)
 {
-    const JSAtom *names = js_skim_inner_names(s->skim->inner);
+    const JSAtom *names = js_skim_inner_names(s->skim->found_in);
     JSParsePos pos;
     uint32_t i;
 
@@ -1446,7 +1805,7 @@ static __exception int skim_take_inner(JSParseState *s, JSFunctionDef *fd, const
     }
     if (r->home)
         fd->need_home_object = true;
-    pos.ptr = s->skim->inner_base + r->end;
+    pos.ptr = s->skim->found_base + r->end;
     pos.line_num = r->line;
     pos.col_num = r->col;
     pos.last_line_num = r->last_line;
@@ -1458,28 +1817,17 @@ static __exception int skim_take_inner(JSParseState *s, JSFunctionDef *fd, const
     return js_parse_seek_token(s, &pos);
 }
 
-/* Gives the function that js_skim_body skimmed, whose text begins at `ptr`, the records of those inside it. */
-static __exception int js_skim_keep_inner(JSParseState *s, JSSkimPos *at, const uint8_t *ptr)
+/* A copy of records, with the numbers in them counted from the first one. `from`: what their names are in, or NULL for those of the skim. */
+static JSSkimInner *js_skim_copy_records(JSParseState *s, const JSSkimInner *from, const JSSkimRec *r, uint32_t first, uint32_t count, uint32_t name_first,
+                                         uint32_t name_count, uint32_t base)
 {
-    JSSkim *k = s->skim;
-    const JSSkimRec *r = k->rec;
-    uint32_t count = k->rec_count, name_count = k->rec_name_count, first = 0, name_first = 0, i, base = ptr - s->buf_start;
-    JSSkimInner *in;
+    const JSSkim *k = s->skim;
+    JSSkimInner *in = js_malloc(s->ctx, sizeof(*in) + count * sizeof(in->rec[0]) + name_count * sizeof(JSAtom));
     JSAtom *names;
+    uint32_t i;
 
-    if (k->found) {
-        r = k->found + 1;
-        first = r - k->inner->rec;
-        count = k->found->next - first;
-        name_first = k->found->name_first;
-        name_count = k->found->name - name_first;
-        base = ptr - k->inner_base;
-    }
-    if (count == 0)
-        return 0;
-    in = js_malloc(s->ctx, sizeof(*in) + count * sizeof(in->rec[0]) + name_count * sizeof(JSAtom));
     if (!in)
-        return -1;
+        return NULL;
     in->count = count;
     in->name_count = name_count;
     for (i = 0; i < count; i++) {
@@ -1487,6 +1835,8 @@ static __exception int js_skim_keep_inner(JSParseState *s, JSSkimPos *at, const 
 
         *d = r[i];
         d->start -= base;
+        if (d->end == 0)
+            continue;
         d->end -= base;
         d->next -= first;
         d->name_first -= name_first;
@@ -1495,9 +1845,27 @@ static __exception int js_skim_keep_inner(JSParseState *s, JSSkimPos *at, const 
     }
     names = js_skim_inner_names(in);
     for (i = 0; i < name_count; i++)
-        names[i] = JS_DupAtom(s->ctx, k->found ? js_skim_inner_names(k->inner)[name_first + i] : k->name[k->rec_name[i]].atom);
-    at->inner = in;
-    return 0;
+        names[i] = JS_DupAtom(s->ctx, from ? js_skim_inner_names(from)[name_first + i] : k->name[k->rec_name[i]].atom);
+    return in;
+}
+
+/* Gives the function that js_skim_body skimmed, whose text begins at `ptr`, the records of those inside it. */
+static __exception int js_skim_keep_inner(JSParseState *s, JSSkimPos *at, const uint8_t *ptr)
+{
+    const JSSkim *k = s->skim;
+    const JSSkimRec *r = k->found;
+
+    if (r) {
+        const uint32_t first = r + 1 - k->found_in->rec;
+
+        if (r->next > first)
+            at->inner = js_skim_copy_records(s, k->found_in, r + 1, first, r->next - first, r->name_first, r->name - r->name_first, ptr - k->found_base);
+        return r->next > first && !at->inner ? -1 : 0;
+    }
+    if (k->rec_count == 0)
+        return 0;
+    at->inner = js_skim_copy_records(s, NULL, k->rec, 0, k->rec_count, 0, k->rec_name_count, ptr - s->buf_start);
+    return at->inner ? 0 : -1;
 }
 
 #ifdef QJS_LATE_CHECK
@@ -1505,10 +1873,10 @@ static __exception int js_skim_keep_inner(JSParseState *s, JSSkimPos *at, const 
 static void skim_check_inner(const JSParseState *s, const JSFunctionDef *fd, const JSSkimRec *r)
 {
     const JSSkim *k = s->skim;
-    const JSAtom *names = js_skim_inner_names(k->inner);
+    const JSAtom *names = js_skim_inner_names(k->found_in);
     uint32_t i;
 
-    JS_LATE_ASSERT(s->token.val == '}' && s->token.ptr == k->inner_base + r->end && s->token.line_num == r->line && s->token.col_num == r->col &&
+    JS_LATE_ASSERT(s->token.val == '}' && s->token.ptr == k->found_base + r->end && s->token.line_num == r->line && s->token.col_num == r->col &&
                    s->last_line_num == r->last_line && s->last_col_num == r->last_col && s->got_lf == r->got_lf && s->token.ptr - s->eol == r->eol &&
                    s->token.ptr - s->mark == r->mark && s->token.ptr - s->line_start == r->line_start && k->ref_count == (int)(r->name_end - r->name) &&
                    fd->need_home_object >= r->home);
@@ -1517,9 +1885,9 @@ static void skim_check_inner(const JSParseState *s, const JSFunctionDef *fd, con
 }
 #endif
 
-/* Skims the body of the function; the token is the first one in it. Returns 1 with the token at its last '}' and the names in fd->tdz_names, 0 with
+/* Skims the body of the function; the token is the first one in it. With `params`, the place of a '(', the parameters come first. Returns 1 with the token at its last '}' and the names in fd->tdz_names, 0 with
    the token as it was if the parser has to read it, or -1 on error. */
-static int js_skim_body(JSParseState *s, JSFunctionDef *fd)
+static int js_skim_body(JSParseState *s, JSFunctionDef *fd, const JSParsePos *params)
 {
     JSContext *ctx = s->ctx;
     JSSkim *k = s->skim;
@@ -1538,7 +1906,9 @@ static int js_skim_body(JSParseState *s, JSFunctionDef *fd)
         if (start >= k->whole[i].start && start < k->whole[i].end)
             return 0;
     }
-    k->found = skim_find_inner(k, start);
+    k->found = params ? NULL : skim_find_inner(k, k->old, s->buf_start, start);
+    if (!k->found && !params)
+        k->found = skim_find_inner(k, k->inner, k->inner_base, start);
 #ifndef QJS_LATE_CHECK
     if (k->found)
         return skim_take_inner(s, fd, k->found) ? -1 : 1;
@@ -1559,11 +1929,25 @@ static int js_skim_body(JSParseState *s, JSFunctionDef *fd)
     skim_open_function(k, &f, func_type == JS_PARSE_FUNC_ARROW);
     f.new_target_allowed = fd->new_target_allowed;
     f.super_allowed = fd->super_allowed;
-    r = 0;
-    for (i = 0; i < fd->arg_count && r == 0; i++)
+    f.super_call_allowed = fd->super_call_allowed;
+    f.arguments_allowed = fd->arguments_allowed;
+    k->cover = false;
+    r = fd->func_type == JS_PARSE_FUNC_CLASS_CONSTRUCTOR ? skim_ref(s, k, JS_ATOM_class_fields_init) : 0;
+    if (params && r == 0) {
+        fd->in_function_body = false;
+        r = js_parse_seek_token(s, params) || skim_params(s, k, &f, func_type) || next_token(s) ? -1 : 0;
+        fd->in_function_body = true;
+        if (r == 0 && s->token.val == TOK_ARROW)
+            r = next_token(s) ? -1 : 0;
+        if (r == 0)
+            r = s->token.val != '{' || next_token(s) ? -1 : 0;
+    }
+    for (i = 0; i < fd->arg_count && r == 0 && !params; i++)
         r = skim_declare_var(s, k, fd->args[i].var_name);
     if (r == 0)
         r = skim_body(s, k);
+    if (k->cover)
+        r = -1;
     if (r == 0) {
         if (skim_close_function(k, &f, fd->is_func_expr ? fd->func_name : JS_ATOM_NULL))
             fd->need_home_object = true;
@@ -1577,9 +1961,15 @@ static int js_skim_body(JSParseState *s, JSFunctionDef *fd)
         return 1;
     }
     JS_LATE_ASSERT(!k->found || js_memory_failed(ctx));
-    if (s->token.ptr <= k->limit) {
-        k->refused_count = min_int(k->level, countof(k->body));
-        memcpy(k->refused, k->body, k->refused_count * sizeof(k->body[0]));
+    /* The bodies that were open cannot be skimmed either. If this one was too long, that is only likely, and only for those that are long already. */
+    k->refused_count = 0;
+    for (i = 0; i < min_int(k->level, countof(k->body)); i++) {
+        if (s->token.ptr <= k->limit || k->limit - k->body[i] > JS_SKIM_MAX_TEXT / 4)
+            k->refused[k->refused_count++] = k->body[i];
+    }
+    if (k->rec_count > 0 && !k->found && !js_memory_failed(ctx)) {
+        js_free_skim_inner(ctx->rt, k->old);
+        k->old = js_skim_copy_records(s, NULL, k->rec, 0, k->rec_count, 0, k->rec_name_count, 0);
     }
     /* the names have no bindings between two skims */
     for (i = 0; i < k->lex_count; i++)
