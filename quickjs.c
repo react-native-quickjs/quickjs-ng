@@ -62284,7 +62284,7 @@ static void emit_source_loc_debug(JSParseState *s)
 #endif
 }
 
-static void emit_op(JSParseState *s, uint8_t val)
+static no_inline void emit_op(JSParseState *s, uint8_t val)
 {
     JSFunctionDef *fd = s->cur_func;
     DynBuf *bc = &fd->byte_code;
