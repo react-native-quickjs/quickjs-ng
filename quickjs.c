@@ -4398,7 +4398,7 @@ static __attribute__((noinline)) void js_trigger_gc_slow(JSRuntime *rt, size_t s
                                 || rt->jit_act != NULL
 #endif
                                 || regvm_light_head(rt->regvm_cur) != NULL) &&
-            (rt->malloc_state.malloc_size + size) < rt->gc_deferred_limit) {
+            (rt->malloc_state.malloc_size + size) < (rt->gc_deferred_limit != 0 ? rt->gc_deferred_limit : rt->malloc_gc_threshold * 4)) {
             rt->gc_pending = true;
             rt->malloc_gc_threshold = rt->malloc_state.malloc_size +
                 (rt->malloc_state.malloc_size >> 1);
@@ -17673,8 +17673,7 @@ static int js_gc_young_on = -1;
 void JS_SetGCDeferred(JSRuntime *rt, bool deferred, size_t limit)
 {
     rt->gc_deferred = deferred;
-    /* 0: derive a ceiling from the current threshold */
-    rt->gc_deferred_limit = limit != 0 ? limit : rt->malloc_gc_threshold * 4;
+    rt->gc_deferred_limit = limit; /* 0: four times the threshold, which follows the heap */
     if (!deferred && rt->gc_pending) {
         {
             size_t before = rt->malloc_state.malloc_size;

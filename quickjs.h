@@ -895,9 +895,8 @@ JS_EXTERN void JS_SetGCBound(JSRuntime *rt, bool bounded);
 
    While deferred, a collection that falls due while JS is running is only
    noted. `limit` bytes in use is a hard ceiling past which the engine collects
-   anyway; 0 derives one, four times the threshold that is set at the time of
-   the call. The ceiling does not move by itself: after a collection, call this
-   again with what fits the memory now in use (JS_GetMallocSize). Turning
+   anyway; 0 derives one, four times the threshold that each collection sets
+   anew, so that it follows the memory in use. Turning
    deferral off runs a pending collection at once, so do that with an empty JS
    stack too. Reference counting is not affected: what is in no cycle is freed
    as before. */
