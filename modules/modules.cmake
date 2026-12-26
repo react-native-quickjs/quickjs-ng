@@ -27,8 +27,6 @@ endif()
 if(QJS_BUILD_MODULE_TESTS)
     enable_testing()
     set(QJS_NAPI_TEST ON)
-else()
-    set(QJS_NAPI_TEST OFF)
 endif()
 
 if(QJS_BUILD_CDP)
