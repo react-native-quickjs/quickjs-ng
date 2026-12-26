@@ -95720,8 +95720,45 @@ static void js_late_restore_exception(JSContext *ctx, JSValue pending)
     ctx->rt->current_exception = pending;
 }
 
-/* Resolves the names of a function for which that waited, and saves it as js_create_function would have. Without memory the function stays as it
-   is, and a later call can succeed. */
+/* Lowers `fd`, the definition of a waiting function whose names are resolved, with the fast mode: what js_save_late_function and js_late_prepare
+   would do by way of a packed program. The function has not changed if this fails. Else js_late_install_fast follows. */
+static __exception int js_late_lower_fast(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode *b, JSLateLowered *r)
+{
+    JS_LATE_ASSERT(fd->regvm_fast && b->objlit_tab == NULL);
+    r->how = JS_LATE_OPTIMIZE;
+    r->pool_size = 0;
+    r->block = NULL;
+    if (!js_lower_function(ctx, fd, &r->stack_size) && !js_set_objlits(ctx, fd, b))
+        r->block = js_malloc(ctx, fd->regvm_len);
+    r->objlit_tab = b->objlit_tab;
+    r->objlit_count = b->objlit_count;
+    b->objlit_tab = NULL;
+    b->objlit_count = 0;
+    if (!r->block) {
+        js_free_objlit_tab(ctx->rt, r->objlit_tab, r->objlit_count);
+        return -1;
+    }
+    return 0;
+}
+
+/* The constants and variables of the function are those of `fd`. */
+static void js_late_install_fast(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode *b, JSLateLowered *r)
+{
+    JS_LATE_ASSERT(fd->loop_count == 0);
+    r->fd = *fd;
+    r->fd.cpool = NULL;
+    r->fd.cpool_count = b->cpool_count;
+    memset(&fd->byte_code, 0, sizeof(fd->byte_code));
+    memset(&fd->pc2line, 0, sizeof(fd->pc2line));
+    fd->regvm_code = NULL;
+    fd->regvm_src_pc = NULL;
+    fd->loop_labels = NULL;
+    b->late_names = 0;
+    js_late_commit(ctx, b, r);
+}
+
+/* Resolves the names of a function for which that waited, and saves it as js_create_function would have. With the fast mode it gets
+   its program at once, and waits no more. Without memory the function stays as it is, and a later call can succeed. */
 static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b);
 static __exception int js_late_resolve(JSContext *ctx, JSFunctionBytecode *b)
 {
@@ -95731,7 +95768,9 @@ static __exception int js_late_resolve(JSContext *ctx, JSFunctionBytecode *b)
     const uint16_t *specials = js_late_specials(l);
     int nvars = b->arg_count + b->var_count, i, k, ret = -1;
     JSFunctionDef def, *fd = &def;
+    JSLateLowered r;
     JSValue pending;
+    const bool fast = l->regvm_fast;
 
     if (js_check_stack_overflow(ctx->rt, JS_LATE_STACK)) {
         JS_ThrowStackOverflow(ctx);
@@ -95746,6 +95785,7 @@ static __exception int js_late_resolve(JSContext *ctx, JSFunctionBytecode *b)
     fd->ctx = ctx;
     init_list_head(&fd->child_list);
     js_dbuf_init(ctx, &fd->byte_code);
+    js_dbuf_init(ctx, &fd->pc2line);
     fd->scopes = js_mallocz(ctx, sizeof(fd->scopes[0]) * nm->scope_count);
     fd->label_slots = js_malloc(ctx, sizeof(fd->label_slots[0]) * max_int(l->label_count, 1));
     fd->args = js_malloc(ctx, sizeof(fd->args[0]) * max_int(b->arg_count, 1));
@@ -95807,9 +95847,17 @@ static __exception int js_late_resolve(JSContext *ctx, JSFunctionBytecode *b)
         goto done;
     /* js_resolve_outer_names found every variable, and only this keeps the counts below what the call allocates */
     JS_LATE_ASSERT(fd->var_count == b->var_count && fd->closure_var_count == b->closure_var_count);
-    if (js_save_late_function(ctx, fd, b, false))
-        goto done;
-    js_free_late_body(ctx->rt, l);
+    if (fast) {
+        fd->line_num = b->line_num;
+        fd->col_num = b->col_num;
+        fd->filename = b->filename;
+        if (js_late_lower_fast(ctx, fd, b, &r))
+            goto done;
+    } else {
+        if (js_save_late_function(ctx, fd, b, false))
+            goto done;
+        js_free_late_body(ctx->rt, l);
+    }
     b->var_ref_count = fd->var_ref_count;
     for (i = 0; i < b->arg_count; i++) {
         b->vardefs[i] = fd->args[i];
@@ -95817,11 +95865,18 @@ static __exception int js_late_resolve(JSContext *ctx, JSFunctionBytecode *b)
     }
     for (i = 0; i < b->var_count; i++)
         b->vardefs[b->arg_count + i] = fd->vars[i];
+    if (fast)
+        js_late_install_fast(ctx, fd, b, &r);
     ret = 0;
  done:
     if (fd->byte_code.buf)
-        free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->byte_code.size, false);
+        free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->byte_code.size, fd->use_short_opcodes);
     dbuf_free(&fd->byte_code);
+    dbuf_free(&fd->pc2line);
+    js_free(ctx, fd->regvm_code);
+    js_free(ctx, fd->regvm_nip_pop);
+    js_free(ctx, fd->jump_slots);
+    js_free(ctx, fd->source_loc_slots);
     free_objlit_sites(ctx, fd);
     js_free(ctx, fd->scopes);
     js_free(ctx, fd->label_slots);
@@ -95857,6 +95912,8 @@ static __exception int js_lower_late_function(JSContext *ctx, JSFunctionBytecode
     }
     if (b->late_names && js_late_resolve(ctx, b))
         return -1;
+    if (!b->is_lazy)
+        return 0;
     /* a caller can have one that it went on without; it stays what it is unless this call fails */
     pending = JS_GetException(ctx);
     ret = js_late_prepare(ctx, b, how, -1, 0, &r);
@@ -95986,6 +96043,8 @@ static __exception int js_late_call(JSContext *ctx, JSFunctionBytecode *b)
 
     if (b->late_names && js_late_resolve(ctx, b))
         return -1;
+    if (!b->is_lazy)
+        return 0;
     if (!js_has_baseline(b))
         return js_lower_late_function(ctx, b, b->late->baseline_first ? JS_LATE_BASELINE : JS_LATE_OPTIMIZE);
     base = b->late_block;
@@ -98172,6 +98231,7 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
     JSSourceText *text = b->source_text;
     JSFunctionDef *fd;
     JSTDZState tdz;
+    JSLateLowered r;
     JSSkim *skim;
     JSParsePos pos;
     JSValue pending;
@@ -98269,9 +98329,10 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
     JS_LATE_ASSERT(fd->closure_var == b->closure_var && fd->closure_var_count == b->closure_var_count && !fd->has_eval_call);
     vardefs = fd->cpool_count * sizeof(b->cpool[0]);
     block = js_malloc(ctx, vardefs + (fd->arg_count + fd->var_count) * sizeof(b->vardefs[0]) + 1);
-    if (!block || js_save_late_function(ctx, fd, b, false))
+    if (!block || (at.regvm_fast ? js_late_lower_fast(ctx, fd, b, &r) : js_save_late_function(ctx, fd, b, false)))
         goto done;
-    js_free_late_body(ctx->rt, l);
+    if (!at.regvm_fast)
+        js_free_late_body(ctx->rt, l);
     for (i = 0; i < b->arg_count; i++) {
         JS_FreeAtom(ctx, b->vardefs[i].var_name);
         b->args_captured |= fd->args[i].is_captured;
@@ -98289,6 +98350,8 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
     b->var_ref_count = fd->var_ref_count;
     b->body_block = block;
     block = NULL;
+    if (at.regvm_fast)
+        js_late_install_fast(ctx, fd, b, &r);
     fd->cpool_count = fd->arg_count = fd->var_count = 0;
     ret = 0;
  done:
