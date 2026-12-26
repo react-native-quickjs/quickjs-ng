@@ -1592,6 +1592,8 @@ static JSValue jh_in(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
         JSObject *p = JS_VALUE_GET_OBJ(b);
         uint32_t i = (uint32_t)JS_VALUE_GET_INT(a);
 
+        if (is_typed_array(p->class_id))
+            return js_bool(i < p->u.array.count);       /* no prototype is asked for an index */
         if (js_array_lacks(ctx, p, i))
             return JS_FALSE;
         e = js_index_present(ctx, p, i);
