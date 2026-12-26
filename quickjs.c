@@ -59247,6 +59247,8 @@ typedef struct JSSkimPos {
     uint8_t has_own_name : 1; /* that nothing around it sees */
     uint8_t is_module : 1;
     uint8_t scan_all : 1;
+    uint8_t compile_only : 1;
+    uint8_t regvm_fast : 1;
 } JSSkimPos;
 
 typedef struct JSToken {
@@ -93798,6 +93800,7 @@ typedef struct JSTDZState {
     size_t work_size;
     DynBuf spare; /* the buffer of a program that was packed, for the next function */
     bool pack; /* the functions of this source may wait for their first call */
+    bool names_only; /* there is no proof */
     JSTDZEntry first_entries[32];
 } JSTDZState;
 
@@ -94442,7 +94445,7 @@ static int js_tdz_function(JSTDZState *st, JSFunctionDef *fd)
 
     if (js_tdz_index(st, fd))
         return -1;
-    nbits = js_tdz_candidates(st, fd);
+    nbits = st->names_only ? 0 : js_tdz_candidates(st, fd);
     /* the end that js_tdz_walk stops at */
     if (dbuf_putc(code, OP_source_loc)) {
         js_throw_code_failed(st->ctx);
@@ -97119,6 +97122,7 @@ static __exception int js_try_skim(JSParseState *s, JSFunctionDef *fd, const uin
         .offset = pos.ptr - ptr, .line = pos.line_num, .col = pos.col_num, .last_line = pos.last_line_num, .last_col = pos.last_col_num,
         .eol = pos.ptr - pos.eol, .mark = pos.ptr - pos.mark, .line_start = pos.ptr - pos.line_start, .func_type = fd->func_type,
         .has_own_name = fd->is_func_expr && fd->func_name != JS_ATOM_NULL, .is_module = s->is_module, .scan_all = s->scan_all,
+        .compile_only = s->compile_only, .regvm_fast = fd->regvm_fast,
     };
     if (js_skim_keep_inner(s, fd->skim, ptr))
         return -1;
@@ -98132,6 +98136,7 @@ static JSFunctionDef *js_late_function_def(JSContext *ctx, JSParseState *s, JSFu
     fd->outer_resolved = true;
     fd->func_name = JS_DupAtom(ctx, b->func_name);
     fd->lower_late = true;
+    fd->regvm_fast = at->regvm_fast;
     fd->is_strict_mode = b->is_strict_mode;
     fd->has_prototype = b->has_prototype;
     fd->has_simple_parameter_list = true;
@@ -98199,11 +98204,13 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
     s->scan_all = at.scan_all;
     s->is_module = at.is_module;
     s->allow_html_comments = !at.is_module;
+    s->compile_only = at.compile_only;
     s->skim = skim;
     if (skim)
         js_skim_use_inner(skim, at.inner, (const uint8_t *)b->source);
     s->tdz = &tdz;
     tdz.pack = true;
+    tdz.names_only = at.regvm_fast;
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_PASS1
     tdz.pack &= !check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_PASS1);
 #endif
@@ -98407,9 +98414,11 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         if (add_closure_variables(ctx, fd, b, scope_idx))
             goto fail;
     }
-    if (lift_phase == 0 && !(flags & JS_EVAL_FLAG_COMPILE_ONLY) && js_tdz_wanted(fd))
-        s->tdz = &tdz;
 #if QJS_REGVM
+    /* the walk finds the names that wait; the proof is for optimized programs */
+    if (lift_phase == 0 && fd->lower_late && (fd->regvm_fast || js_tdz_wanted(fd)))
+        s->tdz = &tdz;
+    tdz.names_only = fd->regvm_fast;
     if (s->tdz && !skim && fd->lower_late && eval_type != JS_EVAL_TYPE_DIRECT && js_skim_wanted())
         skim = js_skim_new(ctx); /* without memory for it everything is parsed */
     s->skim = skim;
@@ -98417,6 +98426,9 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_PASS1
     tdz.pack &= !check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_PASS1);
 #endif
+#else
+    if (lift_phase == 0 && !(flags & JS_EVAL_FLAG_COMPILE_ONLY) && js_tdz_wanted(fd))
+        s->tdz = &tdz;
 #endif
     fd->module = m;
     if (m != NULL || (flags & JS_EVAL_FLAG_ASYNC)) {
