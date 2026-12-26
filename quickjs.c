@@ -889,8 +889,8 @@ struct JSRuntime {
        use. */
 #define JS_STRPROTO_HINTS 32
     struct { JSAtom atom; uint32_t idx; } strproto_hint[JS_STRPROTO_HINTS];
-    /* a name this String.prototype does not have, as long as no prototype changes */
-    struct { JSAtom atom; uint32_t epoch; JSObject *proto; } strproto_none[JS_STRPROTO_HINTS];
+    /* a name this String.prototype does not have, as long as no prototype changes; `absent`: nor has an object behind it */
+    struct { JSAtom atom; uint32_t epoch; JSObject *proto; bool absent; } strproto_none[JS_STRPROTO_HINTS];
 #if QJS_DRC
     /* Detached cells whose closure is still in flight (a
        `var loop = function() { ... loop() ... }` self-cycle), collected by
@@ -35325,6 +35325,7 @@ regvm_string_proto_fill(JSContext *ctx, JSObject *p, JSAtom atom, JSValue *out)
             rt->strproto_none[h].atom = atom;
             rt->strproto_none[h].proto = p;
             rt->strproto_none[h].epoch = rt->chain_epoch;
+            rt->strproto_none[h].absent = o == NULL || (o->is_prototype && e != NULL && e->kind == JS_LOOK_ABSENT);
         }
         if (e == NULL || e->kind == JS_LOOK_GETTER)
             return 0;
@@ -35369,6 +35370,10 @@ regvm_string_proto_get(JSContext *ctx, JSValue recv, JSAtom atom, JSValue *out)
             *out = js_dup(p->prop[idx].u.value);
             return 1;
         }
+    }
+    if (rt->strproto_none[h].atom == atom && rt->strproto_none[h].absent && rt->strproto_none[h].proto == p && rt->strproto_none[h].epoch == rt->chain_epoch) {
+        *out = JS_UNDEFINED;
+        return 1;
     }
     return regvm_string_proto_fill(ctx, p, atom, out);
 }
