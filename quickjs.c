@@ -1810,7 +1810,9 @@ struct JSContext {
     JSShape *object_shape;
     JSShape *closure_shape[8];
 #if QJS_JIT
-    JSObject *iter_same[2];      /* Array.prototype and the prototype of its iterators while both are as the engine made them: code relies on it */
+    /* Array.prototype and the prototype of its iterators while both are as the engine made them, and the two objects behind the latter while no
+       object of that chain has a `return`: code relies on it */
+    JSObject *iter_same[4];
 #endif
 
     JSValue *class_proto;
@@ -2809,6 +2811,10 @@ typedef struct JSAsyncFunctionState {
      */
     JSValue *regvm_depth_slot;
     int regvm_ctl_cap;
+#endif
+#if QJS_JIT
+    uint8_t jit_steps;          /* how often compiled code parked a generator, up to JIT_CO_STEPS */
+    struct JSJitCo *jit_co;     /* then: what its next step in compiled code starts from */
 #endif
     JSStackFrame frame;
 } JSAsyncFunctionState;
@@ -6196,7 +6202,7 @@ static JSObject **y_stk, **y_mk; static uint32_t y_stk_cap, y_mk_n, y_mk_cap;
 /* the runtime that owns the nursery, NULL when none does; exported so a compiled unit's inline allocation tests it before taking a cell */
 JSRuntime *qjs_y_rt;
 #define y_rt qjs_y_rt
-#define Y_NURSERY_LIMIT 384     /* chunks: 24 MB */
+#define Y_NURSERY_LIMIT 256     /* chunks: 16 MB */
 static int y_nursery_fixed;     /* the size was given */
 static uint64_t y_budget, y_abytes, y_livecells, y_livepeak; static uint32_t y_chpeak; static int y_recfrac = -1;
 /* y_roots_sz entries are allocated; y_roots_cap is where a note leaves the inline path, 0 while the sites that note are counted (QJS_Y_SITES) */
@@ -6422,13 +6428,13 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
         if (c && c->rec == 2) {
             uint8_t *p = c->scan, *e = (uint8_t *)c + y_chunk_sz;
             while (p + k->stride <= e && *(uint16_t *)p == Y_CHUNK_IDX && Y_KIND(p + 8) == 0x40) {
-                __builtin_prefetch(p + 8 * (size_t)k->stride);
+                __builtin_prefetch(p + 24 * (size_t)k->stride);
                 p += k->stride;
             }
             if (p + k->stride <= e) {
                 uint8_t *q = p + k->stride;
                 while (q + k->stride <= e && !(*(uint16_t *)q == Y_CHUNK_IDX && Y_KIND(q + 8) == 0x40)) {
-                    __builtin_prefetch(q + 8 * (size_t)k->stride, 1);
+                    __builtin_prefetch(q + 24 * (size_t)k->stride, 1);
                     q += k->stride;
                 }
                 k->bump = k->run0 = p; k->end = q; c->scan = q; y_budget += (uint64_t)(q - p); y_cnt[7]++;
@@ -15373,6 +15379,18 @@ static inline uint32_t y_visit(JSValue v, uint32_t sp)
     if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return sp;
     o = JS_VALUE_GET_OBJ(v);
+    if (JS_GC_TYPE(o) == JS_GC_OBJ_TYPE_VAR_REF) {      /* a function's, see y_collect */
+        JSVarRef *vr = (JSVarRef *)o;
+
+        if (unlikely(vr->is_lexical == Y_CELL_HELD)) {
+            o = JS_VALUE_GET_OBJ(vr->value);
+            vr->is_lexical = 0;
+            JS_REF_COUNT(o)++;
+            return js_rc(o)->mark ? sp : y_stk_push(o, sp);
+        }
+        assert(!Y_REG(vr) || Y_KIND(vr) != 0x20);       /* freed before */
+        return Y_IS(vr) && !js_rc(vr)->mark ? y_stk_push(o, sp) : sp;
+    }
     if (Y_IS(o)) {
         if (!js_rc(o)->mark)
             sp = y_stk_push(o, sp);
@@ -15431,6 +15449,7 @@ static void y_collect(JSRuntime *rt)
     y_dold_n = 0;
     for (i = 0; i < rt->zpark_len; i++) {
         JSObject *o = (JSObject *)rt->zpark[i];
+        if (i + 12 < rt->zpark_len) __builtin_prefetch(js_rc(rt->zpark[i + 12]), 1, 3);
         if (JS_REF_COUNT(o) == 0 && !js_rc(o)->mark)
             y_dold_hold(o, -1);
     }
@@ -15519,16 +15538,8 @@ static void y_collect(JSRuntime *rt)
             uint32_t n = e != NULL ? p->u.array.count : 0;
             JS_EACH_COUNTED(e, n, v, sp = y_slot_queue(&q, v, sp););
         } else if (p->class_id == JS_CLASS_BYTECODE_FUNCTION) {
-            Y_FUNC_HOLDS(p, vr, if (vr->is_lexical == Y_CELL_HELD) {
-                JSObject *o = JS_VALUE_GET_OBJ(vr->value);
-                vr->is_lexical = 0;
-                JS_REF_COUNT(o)++;
-                if (!js_rc(o)->mark) sp = y_stk_push(o, sp);
-            } else if (Y_IS(vr) && !js_rc(vr)->mark) {
-                sp = y_stk_push((JSObject *)vr, sp);
-            }
-            assert(!Y_REG(vr) || Y_KIND(vr) != 0x20);       /* freed before */
-            JS_REF_COUNT(vr)++);
+            /* the captured variables wait in the queue with the slots, under the tag of an object */
+            Y_FUNC_HOLDS(p, vr, sp = y_slot_queue(&q, JS_MKPTR(JS_TAG_OBJECT, vr), sp));
         } else if (p->class_id == JS_CLASS_BOUND_FUNCTION) {
             JSBoundFunction *bf = p->u.bound_function;
 
@@ -15580,7 +15591,7 @@ static void y_collect(JSRuntime *rt)
     /* It was full and an eighth of it was still in use: the program's objects live longer than it takes to fill, and with more room more of them
        die before they are made old, counted and freed one by one. */
     if (full && ns >= cells / 8 && y_nursery_max < Y_NURSERY_LIMIT && !y_nursery_fixed)
-        y_nursery_max = y_nursery_max * 2 < Y_NURSERY_LIMIT ? y_nursery_max * 2 : Y_NURSERY_LIMIT;
+        y_nursery_max *= 2;
     if (y_livecells > y_livepeak) y_livepeak = y_livecells;
     y_acc_trip = 0;
     y_acc_cost = 0;
@@ -23119,8 +23130,8 @@ static void js_aot_fact_break_now(JSAotFacts *F, JSAotFact *g)
 }
 
 #if QJS_JIT
-/* A watched object changes: forget that it is as the engine made it. */
-static inline void js_jit_same_lost(JSRuntime *rt, JSObject *p)
+/* A watched object changes: its property `atom`, or JS_ATOM_NULL for more than that. Forget that it is as the engine made it. */
+static inline void js_jit_same_lost(JSRuntime *rt, JSObject *p, JSAtom atom)
 {
     struct list_head *el;
 
@@ -23129,8 +23140,9 @@ static inline void js_jit_same_lost(JSRuntime *rt, JSObject *p)
     list_for_each(el, &rt->context_list) {
         JSContext *ctx = list_entry(el, JSContext, link);
 
-        if (unlikely(p == ctx->iter_same[0] || p == ctx->iter_same[1]) && p != NULL) {
-            ctx->iter_same[0] = ctx->iter_same[1] = NULL;
+        if (unlikely(p == ctx->iter_same[0] || p == ctx->iter_same[1] ||
+                     ((p == ctx->iter_same[2] || p == ctx->iter_same[3]) && (atom == JS_ATOM_return || atom == JS_ATOM_NULL))) && p != NULL) {
+            memset(ctx->iter_same, 0, sizeof(ctx->iter_same));
             js_jit_invalidate_kind(rt, JIT_USES_ITER);
         }
     }
@@ -23144,7 +23156,7 @@ static void js_aot_obj_event(JSRuntime *rt, JSObject *p, int ev, JSAtom atom, JS
     JSAotFacts *F = rt->aot_facts;
     int i;
 #if QJS_JIT
-    js_jit_same_lost(rt, p);
+    js_jit_same_lost(rt, p, atom);
 #endif
     if (F == NULL || (js_aot_facts_off_mask() & (1u << ev)))
         return;
@@ -23455,7 +23467,7 @@ static inline void js_aot_content_store(JSRuntime *rt, JSObject *p, uint32_t slo
     if (unlikely(p->gv_watched)) {
         js_aot_gwrite_slot(rt, p, slot);
 #if QJS_JIT
-        js_jit_same_lost(rt, p);
+        js_jit_same_lost(rt, p, slot < (uint32_t)p->shape->prop_count ? get_shape_prop(p->shape)[slot].atom : JS_ATOM_NULL);
 #endif
         if (unlikely(rt->aot_facts != NULL) && slot < (uint32_t)p->shape->prop_count)
             js_aot_obj_event(rt, p, JS_AOT_EV_STORE, get_shape_prop(p->shape)[slot].atom, v);
@@ -57192,6 +57204,10 @@ static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
 
     sf = &s->frame;
     sf->rv_rec = NULL;
+#if QJS_JIT
+    s->jit_steps = 0;
+    s->jit_co = NULL;
+#endif
     p = JS_VALUE_GET_OBJ(func_obj);
     b = p->u.func.function_bytecode;
     if (unlikely(b->is_lazy) && async_func_body(ctx, b))
@@ -57293,6 +57309,12 @@ static void async_func_free(JSRuntime *rt, JSAsyncFunctionState *s)
 
     sf = &s->frame;
 
+#if QJS_JIT
+    if (s->jit_co != NULL) {
+        js_free_rt(rt, s->jit_co);
+        s->jit_co = NULL;
+    }
+#endif
 #if QJS_REGVM
     /*
      * The register frame's control stack sits after the variable references and
@@ -57994,7 +58016,7 @@ static uint8_t *regvm_yield_star_next(uint8_t *p, int d)
     return NULL;
 }
 
-/* What the body of the generator function `b` is, see gen_yields. It can run like the body of an ordinary function when its parameters run no
+/* What the body of the generator or async function `b` is, see gen_yields. It can run like the body of an ordinary function when its parameters run no
    code before `initial_yield`, so that all it does happens in the first `next`, and the threaded chain has all its instructions. */
 static __attribute__((noinline)) int regvm_gen_kind_find(JSFunctionBytecode *b)
 {
@@ -58005,8 +58027,8 @@ static __attribute__((noinline)) int regvm_gen_kind_find(JSFunctionBytecode *b)
         return 0;
     ri = b->realm->rt->regvm_rop_info;
     b->gen_yields = 1;
-    if (b->func_kind != JS_FUNC_GENERATOR || regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_yield) ||
-        regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_yield_star))
+    if ((b->func_kind != JS_FUNC_GENERATOR && b->func_kind != JS_FUNC_ASYNC) || regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_yield) ||
+        regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_yield_star) || regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_await))
         return 1;
     b->gen_yields = 2;
 #if QJS_JIT
@@ -58017,7 +58039,7 @@ static __attribute__((noinline)) int regvm_gen_kind_find(JSFunctionBytecode *b)
         p += (*p >= ROP_put_local_s0 && *p <= ROP_put_local_s3) || (*p >= ROP_put_local_xfer_s0 && *p <= ROP_put_local_xfer_s3) ? 3 :
              *p == ROP_put_local || *p == ROP_put_local_xfer ? 5 : 0;
     }
-    if (*p != ROP_initial_yield)
+    if (*p != ROP_initial_yield && b->func_kind == JS_FUNC_GENERATOR)
         return 2;
     while (p < end) {
         if (!regvm_is_threaded[*p] && *p != ROP_initial_yield && *p != ROP_return_async)
@@ -58307,6 +58329,63 @@ static bool js_async_function_continue(JSContext *ctx, JSJobEntry *e)
     return ok;
 }
 
+#ifdef REGVM_DELEGATE_CALL
+/* A call of an async function without an `await`: nothing can see it unfinished, so its body runs like that of an ordinary function and its
+   promise is made when the outcome is known. */
+static __attribute__((noinline)) JSValue js_async_function_call_plain(JSContext *ctx, JSValueConst func_obj, JSValueConst this_obj,
+                                                                      int argc, JSValueConst *argv)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(func_obj);
+    JSFunctionBytecode *b = p->u.func.function_bytecode;
+    JSRuntime *rt = ctx->rt;
+    JSValue ret, promise, error;
+    int code = 0;
+
+#if QJS_JIT
+    code = b->gen_yields == 3 && rt->jit != NULL ? js_jit_gen_ready(ctx, b) : 0;
+    if (code < 0)
+        return JS_EXCEPTION;
+    if (code)
+        ret = js_dup(js_jit_call(ctx, p, (JSValue)this_obj, (JSValue *)argv, argc, 0));
+#endif
+    if (!code) {
+        JSAsyncFunctionState fs;
+        JSValue room[48];
+        int k = 0;
+
+        memset(&fs, 0, sizeof(fs));
+        if (async_func_init(ctx, &fs, func_obj, this_obj, argc, argv, async_func_size(b, argc) <= sizeof(room) ? room : NULL))
+            return JS_EXCEPTION;
+#if QJS_JIT
+        if (rt->jit != NULL)
+            k = js_jit_async_step(ctx, &fs, &ret);
+#endif
+        if (k == 0)
+            ret = async_func_resume(ctx, &fs);
+        if (!JS_IsException(ret)) {
+            ret = fs.frame.cur_sp[-1];
+            fs.frame.cur_sp[-1] = JS_UNDEFINED;
+        }
+        async_func_free(rt, &fs);
+    }
+    if (unlikely(JS_IsException(ret))) {
+        if (JS_IsUncatchableError(rt->current_exception))
+            return JS_EXCEPTION;
+        error = JS_GetException(ctx);
+        promise = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
+        if (!JS_IsException(promise))
+            js_promise_settle(ctx, promise, error, true);
+        JS_FreeValue(ctx, error);
+        return promise;
+    }
+    promise = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
+    if (!JS_IsException(promise))
+        js_promise_settle(ctx, promise, ret, false);
+    JS_FreeValue(ctx, ret);
+    return promise;
+}
+#endif
+
 static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
                                       JSValueConst this_obj,
                                       int argc, JSValueConst *argv, int flags)
@@ -58318,6 +58397,11 @@ static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
 
     if (unlikely(b->is_lazy) && async_func_body(ctx, b))
         return JS_EXCEPTION;
+#ifdef REGVM_DELEGATE_CALL
+    /* a promise hook is told of the promise before the body runs */
+    if (regvm_gen_kind(b) >= 2 && ctx->rt->promise_hook == NULL)
+        return js_async_function_call_plain(ctx, func_obj, this_obj, argc, argv);
+#endif
     room = async_func_size(b, argc);
     if (room > 4096)
         room = 0;                       /* a promise can keep the block for long after the function ended */
@@ -122161,6 +122245,40 @@ static JSValue js_reflect_deleteProperty(JSContext *ctx, JSValueConst this_val,
         return js_bool(ret);
 }
 
+#if QJS_REGVM
+/* The name `prop` is, without a reference to it, when `obj` is an object whose properties can be looked up in the table all reads share. */
+static inline JSAtom js_reflect_name(JSContext *ctx, JSValueConst obj, JSValueConst prop)
+{
+    uint32_t t = JS_VALUE_GET_TAG(prop);
+
+    if (JS_VALUE_GET_OBJ(obj)->is_exotic)
+        return JS_ATOM_NULL;
+    if (t == JS_TAG_SYMBOL || (t == JS_TAG_STRING && JS_VALUE_GET_STRING(prop)->atom_type == JS_ATOM_TYPE_STRING))
+        return js_get_atom_index(ctx->rt, JS_VALUE_GET_PTR(prop));
+    return JS_ATOM_NULL;
+}
+
+/* Whether a store with the proxy `receiver` as its receiver, to a property `obj` has, ends as a store to `obj`: the proxy is one of `obj`, and nothing
+   of its handler hears of it. */
+static bool js_reflect_set_direct(JSContext *ctx, JSValueConst obj, JSValueConst receiver, JSAtom atom)
+{
+    JSProxyData *s = JS_GetOpaque(receiver, JS_CLASS_PROXY);
+    JSShapeProperty *prs;
+    JSLookEntry *e;
+    JSProperty *pr;
+    JSObject *h;
+
+    if (s == NULL || s->is_revoked || JS_VALUE_GET_OBJ(s->target) != JS_VALUE_GET_OBJ(obj))
+        return false;
+    prs = find_own_property(&pr, JS_VALUE_GET_OBJ(obj), atom);
+    if (prs == NULL || (prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) != JS_PROP_WRITABLE)
+        return false;
+    h = JS_VALUE_GET_OBJ(s->handler);
+    return !h->is_exotic && (e = js_look(ctx->rt, h, JS_ATOM_getOwnPropertyDescriptor)) != NULL && e->kind == JS_LOOK_ABSENT &&
+           (e = js_look(ctx->rt, h, JS_ATOM_defineProperty)) != NULL && e->kind == JS_LOOK_ABSENT;
+}
+#endif
+
 static JSValue js_reflect_get(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv)
 {
@@ -122176,6 +122294,14 @@ static JSValue js_reflect_get(JSContext *ctx, JSValueConst this_val,
         receiver = argv[2];
     else
         receiver = obj;
+#if QJS_REGVM
+    if ((atom = js_reflect_name(ctx, obj, prop)) != JS_ATOM_NULL) {
+        JSLookEntry *e = js_look(ctx->rt, JS_VALUE_GET_OBJ(obj), atom);
+
+        if (likely(e != NULL && e->kind != JS_LOOK_GETTER))
+            return e->kind == JS_LOOK_DATA ? js_dup(js_look_prop(e, JS_VALUE_GET_OBJ(obj))->u.value) : JS_UNDEFINED;
+    }
+#endif
     atom = JS_ValueToAtom(ctx, prop);
     if (unlikely(atom == JS_ATOM_NULL))
         return JS_EXCEPTION;
@@ -122195,6 +122321,14 @@ static JSValue js_reflect_has(JSContext *ctx, JSValueConst this_val,
     prop = argv[1];
     if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
         return JS_ThrowTypeErrorNotAnObject(ctx);
+#if QJS_REGVM
+    if ((atom = js_reflect_name(ctx, obj, prop)) != JS_ATOM_NULL) {
+        JSLookEntry *e = js_look(ctx->rt, JS_VALUE_GET_OBJ(obj), atom);
+
+        if (likely(e != NULL))
+            return js_bool(e->kind != JS_LOOK_ABSENT);
+    }
+#endif
     atom = JS_ValueToAtom(ctx, prop);
     if (unlikely(atom == JS_ATOM_NULL))
         return JS_EXCEPTION;
@@ -122222,6 +122356,10 @@ static JSValue js_reflect_set(JSContext *ctx, JSValueConst this_val,
         receiver = obj;
     if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
         return JS_ThrowTypeErrorNotAnObject(ctx);
+#if QJS_REGVM
+    if ((atom = js_reflect_name(ctx, obj, prop)) != JS_ATOM_NULL && js_reflect_set_direct(ctx, obj, receiver, atom))
+        receiver = obj;
+#endif
     atom = JS_ValueToAtom(ctx, prop);
     if (unlikely(atom == JS_ATOM_NULL))
         return JS_EXCEPTION;
@@ -122342,8 +122480,8 @@ have:
     return s;
 }
 
-/* Whether any answer of a trap about `atom` will do: the target is an object that keeps its properties itself, and it has no such property, or one
-   that can be deleted. */
+/* Whether any answer of a `get` or `set` trap about `atom` will do: the target is an object that keeps its properties itself, and it has no such
+   property, or one that can be deleted, or a value that can be written, such as the length of an array. */
 static inline bool js_proxy_target_open(JSValueConst target, JSAtom atom)
 {
     JSObject *p = JS_VALUE_GET_OBJ(target);
@@ -122357,7 +122495,7 @@ static inline bool js_proxy_target_open(JSValueConst target, JSAtom atom)
         return false;
     }
     prs = find_own_property(&pr, p, atom);
-    return prs == NULL || (prs->flags & JS_PROP_CONFIGURABLE);
+    return prs == NULL || (prs->flags & JS_PROP_CONFIGURABLE) || (prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE)) == JS_PROP_WRITABLE;
 }
 
 static JSValue js_proxy_getPrototypeOf(JSContext *ctx, JSValueConst obj)
@@ -122500,14 +122638,14 @@ static int js_proxy_preventExtensions(JSContext *ctx, JSValueConst obj)
     return res;
 }
 
+static int js_proxy_has_answer(JSContext *ctx, JSValueConst target, JSAtom atom, JSValue ret1);
+static JSValue js_proxy_get_answer(JSContext *ctx, JSValueConst target, JSAtom atom, JSValue ret);
+static int js_proxy_set_answer(JSContext *ctx, JSValueConst target, JSAtom atom, JSValueConst value, JSValue ret1, int flags);
 static int js_proxy_has(JSContext *ctx, JSValueConst obj, JSAtom atom)
 {
     JSProxyData *s;
     JSValue method, ret1, atom_val;
-    int res;
-    JSObject *p;
     JSValueConst args[2];
-    bool ret;
 
     s = get_proxy_method(ctx, &method, obj, JS_ATOM_has);
     if (!s)
@@ -122525,10 +122663,19 @@ static int js_proxy_has(JSContext *ctx, JSValueConst obj, JSAtom atom)
     JS_FreeValue(ctx, atom_val);
     if (JS_IsException(ret1))
         return -1;
-    ret = JS_ToBoolFree(ctx, ret1);
+    return js_proxy_has_answer(ctx, s->target, atom, ret1);
+}
+
+/* What the `has` trap said, unless the target does not allow it; the answer is freed. */
+static int js_proxy_has_answer(JSContext *ctx, JSValueConst target, JSAtom atom, JSValue ret1)
+{
+    bool ret = JS_ToBoolFree(ctx, ret1);
+    int res;
+
     if (!ret) {
+        JSObject *p = JS_VALUE_GET_OBJ(target);
         int desc_flags;
-        p = JS_VALUE_GET_OBJ(s->target);
+
         res = JS_GetOwnPropertyFlagsInternal(ctx, &desc_flags, p, atom);
         if (res < 0)
             return -1;
@@ -122537,7 +122684,7 @@ static int js_proxy_has(JSContext *ctx, JSValueConst obj, JSAtom atom)
                 goto inconsistent;
             /* must go through IsExtensible(): the target can be a proxy
                itself, whose isExtensible trap is observable */
-            res = JS_IsExtensible(ctx, s->target);
+            res = JS_IsExtensible(ctx, target);
             if (res < 0)
                 return -1;
             if (!res) {
@@ -122555,9 +122702,7 @@ static JSValue js_proxy_get(JSContext *ctx, JSValueConst obj, JSAtom atom,
 {
     JSProxyData *s;
     JSValue method, ret, atom_val;
-    int res;
     JSValueConst args[3];
-    JSPropertyDescriptor desc;
 
     s = get_proxy_method(ctx, &method, obj, JS_ATOM_get);
     if (!s)
@@ -122577,9 +122722,18 @@ static JSValue js_proxy_get(JSContext *ctx, JSValueConst obj, JSAtom atom,
     JS_FreeValue(ctx, atom_val);
     if (JS_IsException(ret))
         return JS_EXCEPTION;
-    if (likely(js_proxy_target_open(s->target, atom)))
+    return js_proxy_get_answer(ctx, s->target, atom, ret);
+}
+
+/* What the `get` trap said, unless the target does not allow it. */
+static JSValue js_proxy_get_answer(JSContext *ctx, JSValueConst target, JSAtom atom, JSValue ret)
+{
+    JSPropertyDescriptor desc;
+    int res;
+
+    if (likely(js_proxy_target_open(target, atom)))
         return ret;
-    res = JS_GetOwnPropertyInternal(ctx, &desc, JS_VALUE_GET_OBJ(s->target), atom);
+    res = JS_GetOwnPropertyInternal(ctx, &desc, JS_VALUE_GET_OBJ(target), atom);
     if (res < 0) {
         JS_FreeValue(ctx, ret);
         return JS_EXCEPTION;
@@ -122607,8 +122761,6 @@ static int js_proxy_set(JSContext *ctx, JSValueConst obj, JSAtom atom,
 {
     JSProxyData *s;
     JSValue method, ret1, atom_val;
-    bool ret;
-    int res;
     JSValueConst args[4];
 
     s = get_proxy_method(ctx, &method, obj, JS_ATOM_set);
@@ -122631,13 +122783,21 @@ static int js_proxy_set(JSContext *ctx, JSValueConst obj, JSAtom atom,
     JS_FreeValue(ctx, atom_val);
     if (JS_IsException(ret1))
         return -1;
-    ret = JS_ToBoolFree(ctx, ret1);
+    return js_proxy_set_answer(ctx, s->target, atom, value, ret1, flags);
+}
+
+/* What the `set` trap said, unless the target does not allow it; the answer is freed. */
+static int js_proxy_set_answer(JSContext *ctx, JSValueConst target, JSAtom atom, JSValueConst value, JSValue ret1, int flags)
+{
+    bool ret = JS_ToBoolFree(ctx, ret1);
+    int res;
+
     if (ret) {
         JSPropertyDescriptor desc;
 
-        if (likely(js_proxy_target_open(s->target, atom)))
+        if (likely(js_proxy_target_open(target, atom)))
             return ret;
-        res = JS_GetOwnPropertyInternal(ctx, &desc, JS_VALUE_GET_OBJ(s->target), atom);
+        res = JS_GetOwnPropertyInternal(ctx, &desc, JS_VALUE_GET_OBJ(target), atom);
         if (res < 0)
             return -1;
         if (res) {
@@ -124609,23 +124769,16 @@ static JSValue js_create_map_iterator(JSContext *ctx, JSValueConst this_val,
     return JS_EXCEPTION;
 }
 
-static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
-                                    int argc, JSValueConst *argv,
-                                    int *pdone, int magic)
+/* The next record, which the iterator keeps in memory until it moves on, or NULL at the end. */
+static JSMapRecord *js_map_iterator_move(JSContext *ctx, JSMapIteratorData *it, int magic)
 {
-    JSMapIteratorData *it;
     JSMapState *s;
     JSMapRecord *mr;
     struct list_head *el;
     bool fresh;
 
-    it = JS_GetOpaque2(ctx, this_val, JS_CLASS_MAP_ITERATOR + magic);
-    if (!it) {
-        *pdone = false;
-        return JS_EXCEPTION;
-    }
     if (JS_IsUndefined(it->obj))
-        goto done;
+        return NULL;
     s = JS_GetOpaque(it->obj, JS_CLASS_MAP + magic);
     assert(s != NULL);
     fresh = !it->cur_record;
@@ -124642,10 +124795,7 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
             it->cur_record = NULL;
             JS_FreeValue(ctx, it->obj);
             it->obj = JS_UNDEFINED;
-        done:
-            /* end of enumeration */
-            *pdone = true;
-            return JS_UNDEFINED;
+            return NULL;
         }
         mr = list_entry(el, JSMapRecord, link);
         if (!mr->empty)
@@ -124660,8 +124810,25 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
     /* lock the record so that it won't be freed */
     mr->ref_count++;
     it->cur_record = mr;
-    *pdone = false;
+    return mr;
+}
 
+static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
+                                    int argc, JSValueConst *argv,
+                                    int *pdone, int magic)
+{
+    JSMapIteratorData *it;
+    JSMapRecord *mr;
+
+    it = JS_GetOpaque2(ctx, this_val, JS_CLASS_MAP_ITERATOR + magic);
+    if (!it) {
+        *pdone = false;
+        return JS_EXCEPTION;
+    }
+    mr = js_map_iterator_move(ctx, it, magic);
+    *pdone = mr == NULL;
+    if (mr == NULL)
+        return JS_UNDEFINED;
     if (it->kind == JS_ITERATOR_KIND_KEY) {
         return js_dup(mr->key);
     } else {

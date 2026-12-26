@@ -212,12 +212,15 @@ static void iter_open(JB *jb, Inst *in, const JIns *s)
         jb_exit(jb, JX_COLD);
         return;
     }
-    if (fb != 0 && !(fb & (JF_SHAPE | JF_TYPE)) && !jb->effect && (jj_at(jb->g, o)->type & JT_OBJ)) {
+    if (jb_virt(jb, o) != NULL && jb_virt(jb, o)->shape == JV_ARRAY && jb_iter_plain(jb)) {
+        r = o;
+        next = jb_const(jb, JJ_VAL(JJ_TAG_CURSOR, 0));
+        in->env[at + 2] = jb_i32(jb, 0);
+    } else if (fb != 0 && !(fb & (JF_SHAPE | JF_TYPE)) && !jb->effect && (jj_at(jb->g, o)->type & JT_OBJ)) {
         o = jb_obj(jb, jb_tag(jb, o));
         if (jb->dead || jb->g->failed)
             return;
-        r = jb_call(jb, J_CALL_P, JH_ITER_CURSOR, R_TAG, JT_BOOL, 1, &o);
-        jb_check(jb, J_CHECK_VAL, R_NONE, 0, r, JN_NONE, jb_const_index(jb, JJ_TRUE), JX_SHAPE);
+        jb_iterable(jb, o);
         next = jb_const(jb, JJ_VAL(JJ_TAG_CURSOR, 0));
         r = o;
         in->env[at + 2] = jb_i32(jb, 0);
@@ -289,7 +292,7 @@ static void iter_step(JB *jb, Inst *in, const JIns *s)
     JGraph *g = jb->g;
     uint32_t w = (uint32_t)s->v[0], at, a[4], r, body = 0, done = 0, idx, n = in->fn->nenv, *keep, more, yes, no, und = jb_undef(jb);
     const JCtl *c = top_iter(in);
-    int fb = in->fn->fb[s->pc], fused = iter_branch(in, s, &body, &done), arr, str, dirty;
+    int fb = in->fn->fb[s->pc], fused = iter_branch(in, s, &body, &done), arr, str, pair, dirty;
 
     if (c == NULL) {
         jb_fail(jb, "no iterator");
@@ -300,6 +303,27 @@ static void iter_step(JB *jb, Inst *in, const JIns *s)
     a[1] = in->env[at + 1];
     a[2] = in->env[at + 2];
     a[3] = in->env[w + 2];              /* says when nobody wants the value */
+    if (jb_virt(jb, a[0]) != NULL) {
+        /* an array that is not in memory: the elements have names as long as the index is known */
+        const JVObj *vo = jb_virt(jb, a[0]);
+
+        if (jj_at(g, a[2])->op == J_CONST_I32) {
+            uint32_t i = jj_at(g, a[2])->aux;
+
+            if (i < vo->n) {
+                in->env[w + 2] = vo->f[i];
+                in->env[at + 2] = jb_i32(jb, (int32_t)i + 1);
+            } else {
+                in->env[w] = in->env[at] = in->env[w + 2] = und;
+            }
+            in->env[w + 3] = jb_bool(jb, i >= vo->n);
+            return;
+        }
+        in->env[w] = in->env[at] = a[0] = jb_materialise(jb, a[0]);
+        if (g->failed)
+            return;
+    }
+    pair = fused && !jb->effect && (fb & JF_NONNUM) && !(fb & (JF_FLOAT | JF_TYPE)) && jj_at(g, a[1])->op != J_CONST;
     arr = fused && !jb->effect && !(fb & (JF_SHAPE | JF_BOUNDS | JF_TYPE)) && jj_at(g, a[0])->rep == R_OBJ && jj_at(g, a[2])->rep == R_I32 &&
           jj_at(g, a[1])->op == J_CONST && g->consts.v[jj_at(g, a[1])->aux] == JJ_VAL(JJ_TAG_CURSOR, 0);
     str = !arr && fused && !jb->effect && !(fb & (JF_OVERFLOW | JF_SHAPE)) && (jj_at(g, a[0])->type & JT_STR) && jj_at(g, a[0])->rep == R_TAG && jj_at(g, a[2])->rep == R_I32 &&
@@ -314,6 +338,21 @@ static void iter_step(JB *jb, Inst *in, const JIns *s)
         jb_check(jb, J_CHECK_ARR, R_NONE, 0, a[0], JN_NONE, 0, JX_SHAPE);
         more = jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, a[2], jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, a[0], JN_NONE, JN_NONE, 0), JN_NONE, JCC_LT);
         r = idx = und;
+    } else if (pair) {
+        uint32_t did;
+
+        r = jb_call(jb, J_CALL_H, JH_MAP_PAIR, R_TAG, JT_ALL, 2, a);
+        if (g->failed)
+            return;
+        a[3] = step_out(jb, 0, JT_ANY);
+        did = step_out(jb, 1, JT_ALL);
+        idx = a[2];
+        /* when the helper did nothing the step has still to be made */
+        jb->effect = 0;
+        jb_check(jb, J_CHECK_NOTUNINIT, R_TAG, JT_BOOL, did, JN_NONE, 1, JX_TYPE);
+        jb->effect = 1;
+        jb->snap_pre = jb->snap_pos = JN_NONE;
+        more = jb_node(jb, J_TAGCMP, R_BOOL, JT_BOOL, r, JN_NONE, JN_NONE, JJ_TAG_UNINIT | 1 << 8);
     } else {
         /* an iterator that throws is not closed: for the time of the call the entry is empty, as the engine leaves it then */
         in->env[at] = und;
@@ -369,6 +408,16 @@ static void iter_step(JB *jb, Inst *in, const JIns *s)
         idx = jb_node(jb, J_IADDW, R_I32, JT_INT, a[2], jb_i32(jb, 1), JN_NONE, 0);
         jj_at(g, idx)->flags |= NF_NONNEG;
         r = jb_call(jb, J_CALL_P, JH_FROM_CHAR, R_TAG, JT_STR, 1, &u);
+    } else if (pair) {
+        a[0] = jb_node(jb, J_UNHOLE, R_TAG, JT_ANY, r, JN_NONE, JN_NONE, 0);
+        a[1] = a[3];
+        r = jb_varray(jb, 2, a);
+        if (r == JN_NONE) {
+            a[2] = a[0];
+            a[3] = a[1];
+            a[0] = a[1] = jb_num(jb, 0);
+            r = jb_call(jb, J_CALL_A, JH_ARRAY_FROM, R_OBJ, JT_OBJ, 4, a);
+        }
     } else {
         r = jb_node(jb, J_UNHOLE, R_TAG, JT_ANY, r, JN_NONE, JN_NONE, 0);
     }
@@ -392,7 +441,9 @@ static void iter_shut(JB *jb, Inst *in)
     in->ctl = ctl_without(jb, in, in->ctl, c);
     in->env[c->at] = in->env[c->at + 1] = jb_undef(jb);
     jb->snap_pre = jb->snap_pos = JN_NONE;
-    if (jj_at(jb->g, a[0])->type != JT_UNDEF)
+    /* the engine's array iterator has no `return` */
+    if (jj_at(jb->g, a[0])->type != JT_UNDEF && !(jj_at(jb->g, a[1])->op == J_CONST && jb->g->consts.v[jj_at(jb->g, a[1])->aux] == JJ_VAL(JJ_TAG_CURSOR, 0) &&
+                                                  (jj_at(jb->g, a[0])->type & JT_STR) == 0 && jb_iter_plain(jb)))
         jb_call(jb, J_CALL_H, JH_ITER_CLOSE, R_NONE, 0, 3, a);
 }
 

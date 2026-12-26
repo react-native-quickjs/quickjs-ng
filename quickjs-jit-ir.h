@@ -246,6 +246,7 @@ enum {
     JFN_DIRECT = 64,                /* may be called through its native entry */
     JFN_DERIVED = 256,              /* the constructor of a derived class: super() makes the object */
     JFN_MADE = 512,                 /* the code runs it on function objects it makes itself, without a look at what they are */
+    JFN_GEN = 1024,                 /* a generator: what a `yield*` steps may stand where an iterable does */
     JFN_FRAME = 128,                /* can run on a frame with a control stack and captured variables: so can an exit rebuild it */
 };
 
@@ -320,6 +321,7 @@ typedef struct JJDec { uint8_t n, size, at[JJ_MAX_OPERANDS], kind[JJ_MAX_OPERAND
 /* Struct offsets, class numbers and addresses. */
 typedef struct JJLayout {
     const char *const *fmt;                     /* operand format of each opcode */
+    uint32_t nfmt;                              /* how many opcodes it has */
     const struct JJDec *dec;                    /* the same for quick reading */
     uint8_t opsize[256];                        /* 0: no format */
     uint8_t narrow[256];
@@ -1020,7 +1022,7 @@ enum {
     JH_CONST_ARRAY, JH_REGEXP, JH_DEFINE_PRIVATE, JH_INIT_FIELDS,
     /* the frame of a function that has none, because it is built into its caller */
     JH_NEW_CELL, JH_CLOSURE, JH_LOOSE, JH_LEAVE, JH_PARK, JH_LEAVE_ARG, JH_GROW, JH_ELEM_OR, JH_SLOT_OR, JH_TYPEOF_IS, JH_APPLY, JH_APPEND, JH_SPREAD, JH_ITER_CURSOR, JH_ITER_OPEN, JH_ITER_STEP, JH_ITER_CLOSE,
-    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_GEN_NEXT, JH_MAPIT_NEXT, JH_CODE_POINT, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED, JH_CONSTRUCT_PASSED,
+    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_GEN_NEXT, JH_MAPIT_NEXT, JH_MAP_PAIR, JH_CODE_POINT, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED, JH_CONSTRUCT_PASSED,
     /* double functions */
     JH_FMOD, JH_POW, JH_FLOOR, JH_CEIL, JH_TRUNC, JH_RINT, JH_JSROUND, JH_FMIN, JH_FMAX,
     /* regexp matchers */
