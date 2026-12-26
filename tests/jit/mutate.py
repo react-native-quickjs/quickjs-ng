@@ -391,8 +391,9 @@ def mutate(t, other, r):
 MODES = [{"QJS_JIT_VERIFY": "1", "QJS_JIT_TICK": "5"}, {"QJS_JIT_TICK": "7", "QJS_JIT_EXIT_EVERY": "3"}, {"QJS_JIT_TICK": "3", "QJS_JIT_EXIT_EVERY": "11"},
          {"QJS_JIT_VERIFY": "1", "QJS_JIT_EXIT_EVERY": "3", "QJS_JIT_TICK": "1"}, {"QJS_JIT_TICK": "20", "QJS_JIT_VERIFY": "1"}, {"QJS_JIT_TICK": "2", "QJS_JIT_MODE": "base"}]
 # what depends on the size of a frame, on time or on how much memory there is
-UNSURE = re.compile(rb"call stack|stack overflow|out of memory|InternalError")
-SKIP = re.compile(r"WeakRef|FinalizationRegistry|setTimeout|Atomics\.wait|new Worker|Realm|import\(|^\s*(import|export) |performance|getTime|\.stack\b|d8\.file|WebAssembly|os\.|std\.|(?i:stack_?(limit|overflow|size)|recurs)", re.M)
+UNSURE = re.compile(rb"call stack|stack overflow|out of memory|InternalError|allocation failed")
+DEPTH = re.compile(rb"^(.*\n)\1{1000,}", re.M)       # a line from each level of a recursion that ends when the stack is full
+SKIP = re.compile(r"WeakRef|FinalizationRegistry|setTimeout|Atomics\.wait|new Worker|Realm|import\(|^\s*(import|export) |performance|getTime|\.stack\b|d8\.file|WebAssembly|os\.|std\.|allocation failed|0x(?:7ff|fff)[0-9a-fA-F]{5}|(?i:stack_?(limit|overflow|size)|recurs)", re.M)
 
 def limits():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -453,7 +454,7 @@ class Rig:
                 continue
             if on[0] not in (0, 1):
                 return "crash", m, off, on
-            if on[0] != off[0] or on[1] != off[1]:
+            if on[0] != off[0] or on[1] != off[1] and DEPTH.sub(rb"\1", on[1]) != DEPTH.sub(rb"\1", off[1]):
                 return "difference", m, off, on
         return None
 

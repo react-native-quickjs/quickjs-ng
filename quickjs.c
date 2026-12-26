@@ -38924,7 +38924,7 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
         nb++;
     }
 #if QJS_JIT
-    for (; act != NULL; act = js_jit_act_prev(act))
+    for (; act != NULL && nb < min_int(max, countof(anc)); act = js_jit_act_prev(act))
         nb = js_jit_bt_frames(rt, act, bt, anc, nb, min_int(max, countof(anc)));
 #endif
 #if QJS_AOT
