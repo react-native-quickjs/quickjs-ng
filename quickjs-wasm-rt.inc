@@ -80,6 +80,11 @@ typedef struct JWStore {
 } JWStore;
 
 
+#if QJS_EMBED
+static int js_embed_wasm_codegen(JSContext *ctx);
+static void js_wasm_module_gone(JWModule *m);
+#endif
+
 typedef struct JWMemory {
     uint32_t refs;                  /* the object, the ArrayBuffer over it, the instances */
     uint8_t *base;
@@ -88,6 +93,9 @@ typedef struct JWMemory {
     uint8_t has_max, wide;
     struct list_head users;         /* JWMemUser */
     JSValue buffer;                 /* of the object */
+#if QJS_EMBED
+    QJSStore *map, *view;           /* NULL until the host asks for the buffer's store: who has the addresses then, and that store */
+#endif
 } JWMemory;
 
 typedef struct JWTable {
@@ -655,6 +663,10 @@ static JWOld *jw_with(JWOld *list, const struct sigaction *now)
     return r;
 }
 
+#if QJS_EMBED
+static int jw_keep_handlers;        /* the program has handlers of its own, which call JS_HandleWasmSignal */
+#endif
+
 /* Called for each new memory: whoever came after us asks for the signals first, and may not pass them on. */
 static void jw_guard(void)
 {
@@ -665,6 +677,10 @@ static void jw_guard(void)
 
     pthread_mutex_lock(&lock);
     for (i = 0; i < 2; i++) {
+#if QJS_EMBED
+        if (__atomic_load_n(&jw_keep_handlers, __ATOMIC_ACQUIRE))
+            break;
+#endif
         if (sigaction(sigs[i], NULL, &now) != 0 || ((now.sa_flags & SA_SIGINFO) && now.sa_sigaction == jw_fault))
             continue;
         memset(&ours, 0, sizeof(ours));
@@ -677,8 +693,10 @@ static void jw_guard(void)
     if (!jw_guarded && jw_unit_state() == JS_WASM_UNIT_USED) {
         uint64_t k;
 
+        /* a module without functions has no code, and the next module's starts at the same address */
         for (k = 0; k < qjs_wasm_unit.n; k++)
-            jw_span_add((uintptr_t)qjs_wasm_unit.v[k].code, (uintptr_t)qjs_wasm_unit.v[k].code + qjs_wasm_unit.v[k].size);
+            if (qjs_wasm_unit.v[k].size != 0)
+                jw_span_add((uintptr_t)qjs_wasm_unit.v[k].code, (uintptr_t)qjs_wasm_unit.v[k].code + qjs_wasm_unit.v[k].size);
     }
     __atomic_store_n(&jw_guarded, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&lock);
@@ -1813,6 +1831,10 @@ static void jw_module_put(JSRuntime *rt, JWModule *m)
         free(c);
         m->code = NULL;
     }
+#if QJS_EMBED
+    if (m->refs == 1 && m->shared != NULL)
+        js_wasm_module_gone(m);
+#endif
     jw_module_free(m);
 }
 
@@ -1853,6 +1875,22 @@ static const void *jw_lazy(JWFunc *f)
         }
     }
     return p;
+}
+
+/* Whether the host lets bytes become code; if not there is an exception. */
+static int jw_may_compile(JSContext *ctx, const char *what)
+{
+#if QJS_EMBED
+    int r = ctx->rt->embed.wasm_codegen_hook != NULL ? js_embed_wasm_codegen(ctx) : 1;
+
+    if (r == 0)
+        jw_throw(ctx, JO_COMPILE_ERROR, "%s: Wasm code generation disallowed by embedder", what);
+    return r > 0;
+#else
+    (void)ctx;
+    (void)what;
+    return 1;
+#endif
 }
 
 /* The bytes become the module's. NULL with an exception, or a module that can run. `what` names the function of the interface for the message. */
@@ -1937,6 +1975,12 @@ static void jw_memory_put(JSRuntime *rt, JWMemory *m)
     if (--m->refs != 0)
         return;
     rt->wasm->nmems--;
+#if QJS_EMBED
+    JS_StoreUnref(m->view);
+    if (m->map != NULL)
+        JS_StoreUnref(m->map);
+    else
+#endif
     munmap(m->base - JW_FRONT, m->reserved + JW_FRONT);
     js_free_rt(rt, m);
 }
@@ -2020,6 +2064,10 @@ static void jw_memory_detach(JSContext *ctx, JWMemory *m)
     JSValue b = m->buffer;
 
     m->buffer = JS_UNDEFINED;
+#if QJS_EMBED
+    JS_StoreUnref(m->view);         /* it has the old length */
+    m->view = NULL;
+#endif
     if (!JS_IsUndefined(b)) {
         JS_DetachArrayBuffer(ctx, b);
         JS_FreeValue(ctx, b);
@@ -2840,7 +2888,7 @@ static JSValue jw_object(JSContext *ctx, JSValueConst new_target, int cls, void 
     JSValue v = JS_IsUndefined(new_target) ? JS_NewObjectClass(ctx, id) : js_create_from_ctor(ctx, new_target, id);
 
     if (!JS_IsException(v))
-        JS_SetOpaque(v, opaque);
+        JS_VALUE_GET_OBJ(v)->u.opaque = opaque;
     return v;
 }
 
@@ -3536,7 +3584,7 @@ static JSValue js_wasm_module_ctor(JSContext *ctx, JSValueConst new_target, int 
     JSValue v;
 
     (void)argc;
-    if (jw_bytes(ctx, argv[0], &p, &n, "WebAssembly.Module()") || (m = jw_module_new(ctx, p, n, "WebAssembly.Module()")) == NULL)
+    if (!jw_may_compile(ctx, "WebAssembly.Module()") || jw_bytes(ctx, argv[0], &p, &n, "WebAssembly.Module()") || (m = jw_module_new(ctx, p, n, "WebAssembly.Module()")) == NULL)
         return JS_EXCEPTION;
     v = jw_object(ctx, new_target, JO_MODULE, m);
     if (JS_IsException(v))
@@ -4011,7 +4059,7 @@ static JSValue jw_job_result(JSContext *ctx, int kind, JSValueConst src, JSValue
 
     if (m != NULL && kind == JWJ_INSTANTIATE)
         return jw_instantiate(ctx, m, imports, JS_UNDEFINED);
-    if (jw_bytes(ctx, src, &p, &n, what) || (m = jw_module_new(ctx, p, n, what)) == NULL)
+    if (!jw_may_compile(ctx, what) || jw_bytes(ctx, src, &p, &n, what) || (m = jw_module_new(ctx, p, n, what)) == NULL)
         return JS_EXCEPTION;
     mod = jw_object(ctx, JS_UNDEFINED, JO_MODULE, m);
     if (JS_IsException(mod)) {
@@ -4471,6 +4519,9 @@ static int jw_store_new(JSRuntime *rt)
     st->limkeep = JW_KEEP_MIN;
     st->gc_mems = 32;
     st->cache_dir = -1;
+#if QJS_EMBED
+    st->cls[JO_MEMORY] = JS_CLASS_WASM_MEMORY;
+#endif
     init_list_head(&st->owners);
     init_list_head(&st->dead);
     rt->wasm = st;                  /* js_wasm_free takes it away, also when a class is missing */
@@ -4486,6 +4537,19 @@ classes:
     }
     return 0;
 }
+
+#if QJS_EMBED
+/* What JS_GetKind says of an object of one of these classes */
+static QJSKind js_wasm_kind(JSRuntime *rt, unsigned class_id)
+{
+    const JWStore *st = rt->wasm;
+
+    if (st == NULL)
+        return QJS_KIND_OBJECT;
+    return class_id == st->cls[JO_MODULE] ? QJS_KIND_WASM_MODULE : class_id == st->cls[JO_INSTANCE] ? QJS_KIND_WASM_INSTANCE :
+        class_id == st->cls[JO_MEMORY] ? QJS_KIND_WASM_MEMORY : QJS_KIND_OBJECT;
+}
+#endif
 
 /* The runtime goes away; it has no objects any more. */
 static void js_wasm_free(JSRuntime *rt)

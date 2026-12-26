@@ -1,0 +1,24 @@
+# Tests of the engine's own error texts, stacks and columns. A build with QJS_EMBED has V8's, which tests/embed-host.c tests.
+bug1498.js
+bug1735.js
+bug904.js
+call-has-no-frame.js
+callsite-isconstructor.js
+callsite-native-position.js
+callsite-positions.js
+class-field-positions.js
+error-position.js
+error-read-after-replaced.js
+function-replaced-while-running.js
+fused-access-position.js
+large-function-first-call.js
+literal-lookahead.js
+lookahead-error-dropped.js
+many-block-variables.js
+names-resolved-late.js
+null_or_undefined.js
+parse-error-column.js
+recursion-replaces-program.js
+statement-column.js
+test_builtin.js
+token-runs.js

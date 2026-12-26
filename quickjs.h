@@ -858,6 +858,12 @@ JS_EXTERN void JS_MarkValue(JSRuntime *rt, JSValueConst val,
                             JS_MarkFunc *mark_func);
 JS_EXTERN void JS_RunGC(JSRuntime *rt);
 JS_EXTERN size_t JS_GetMallocSize(JSRuntime *rt);
+/* Each runtime makes small new objects in a nursery of its own, where those that
+   die young cost next to nothing. A runtime that should use as little memory as
+   possible can do without; its objects are then counted from the start. To be
+   called before the first context is made: returns -1 and changes nothing
+   after that, 0 otherwise. */
+JS_EXTERN int JS_SetNursery(JSRuntime *rt, bool on);
 /* Bound the garbage in cycles that waits for a collection: a full collection
    runs when the memory in use passes twice what the last one left, and 16 MB
    more. Off by default: the engine then lets garbage wait while collections
@@ -889,9 +895,8 @@ JS_EXTERN void JS_SetGCBound(JSRuntime *rt, bool bounded);
 
    While deferred, a collection that falls due while JS is running is only
    noted. `limit` bytes in use is a hard ceiling past which the engine collects
-   anyway; 0 derives one, four times the threshold that is set at the time of
-   the call. The ceiling does not move by itself: after a collection, call this
-   again with what fits the memory now in use (JS_GetMallocSize). Turning
+   anyway; 0 derives one, four times the threshold that each collection sets
+   anew, so that it follows the memory in use. Turning
    deferral off runs a pending collection at once, so do that with an empty JS
    stack too. Reference counting is not affected: what is in no cycle is freed
    as before. */
@@ -927,6 +932,12 @@ JS_EXTERN JSValue JS_GetFunctionProto(JSContext *ctx);
    has been called will be instrumented; previously compiled bytecode
    will not invoke the callback.  In practice, install the handler before
    evaluating any application code.
+
+   The JIT and code compiled ahead of time leave functions parsed with a
+   handler installed to the interpreter, which stops in them; all others run
+   as fast as without a debugger.  A `debugger` statement of a function that
+   was parsed before is met as long as the function had not been compiled
+   when the handler was installed.
 
    'filename' and 'funcname' are JSAtom values identifying the source file
    and enclosing function name.  They are valid only for the duration of
@@ -965,6 +976,19 @@ JS_EXTERN void JS_SetDebugTraceHandler(JSContext *ctx,
                                        JSDebugTraceFunc *cb,
                                        void *opaque);
 
+/* Called where a program throws, before anything is unwound: the functions below show the stack as it is there. `uncaught` says that no `catch` on
+   the stack takes the exception; one that ends in a promise counts as uncaught, and what native code does with it is not known. The value is
+   borrowed. The handler can run code; an exception it leaves behind is dropped, and the program goes on with its own.
+
+   An exception is reported once on its way out, where it is first seen in JavaScript, and again when the program throws the same value again.
+   Errors that no `catch` can take (interrupts, lack of memory) are not reported. It works for all code, whenever that was parsed or compiled, and
+   costs nothing but where an exception is thrown. One handler for each context; NULL removes it. */
+typedef void JSDebugExceptionFunc(JSContext *ctx, JSValueConst exception,
+                                  bool uncaught, void *opaque);
+JS_EXTERN void JS_SetDebugExceptionHandler(JSContext *ctx,
+                                           JSDebugExceptionFunc *cb,
+                                           void *opaque);
+
 /* Debug API: Get local variables in stack frames */
 typedef struct JSDebugLocalVar {
     const char *name;
@@ -984,7 +1008,8 @@ JS_EXTERN int JS_GetStackDepth(JSContext *ctx);
    *pcount is set to 0.  Returns -1 on exception.
 
    The returned array contains arguments first, then locals, then any closure
-   variables captured from enclosing scopes (with `is_closure = true`). */
+   variables captured from enclosing scopes (with `is_closure = true`).
+   A variable that optimized code keeps no value of is `undefined`. */
 JS_EXTERN int JS_GetLocalVariablesAtLevel(JSContext *ctx, int level,
                                           JSDebugLocalVar **pvars,
                                           int *pcount);
@@ -994,7 +1019,8 @@ JS_EXTERN void JS_FreeLocalVariables(JSContext *ctx, JSDebugLocalVar *vars, int 
 
 /* Set a local or closure variable in a stack frame by name.
    Returns 0 on success, -1 if the variable is not found, -2 if it is a const
-   binding (read-only), or -3 on type/argument errors. */
+   binding (read-only), or -3 on type/argument errors. The own variables of a
+   function that runs in optimized code cannot be set (-1). */
 JS_EXTERN int JS_SetVariableAtLevel(JSContext *ctx, int level,
                                     const char *name, JSValue value);
 
@@ -1022,6 +1048,8 @@ typedef struct JSDebugFrameInfo {
     int line;          /* 1-based, or -1 */
     int col;           /* 1-based, or -1 */
     bool is_native;    /* true for a C function frame */
+    JSContext *realm;  /* borrowed: the context of the function, which is the
+                          one to evaluate in this frame with; NULL if native */
 } JSDebugFrameInfo;
 
 /* Fill *info for the frame at `level` (0 = the innermost frame, 1 = its

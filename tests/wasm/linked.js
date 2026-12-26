@@ -27,7 +27,7 @@ function large() {
 const answer = n => { const m = new Mod(); m.func([], [I32], [], [i32(n)], 'answer'); return m; };
 
 if (what === 'write') {
-  for (const [name, m] of [['large', large()], ['one', answer(1)], ['two', answer(2)]]) std.writeFile(`${dir}/${name}.wasm`, new Uint8Array(m.bytes()).buffer);
+  for (const [name, m] of [['none', new Mod()], ['large', large()], ['one', answer(1)], ['two', answer(2)]]) std.writeFile(`${dir}/${name}.wasm`, new Uint8Array(m.bytes()).buffer);
 } else {
   const load = name => new WebAssembly.Module(new Uint8Array(std.loadFile(`${dir}/${name}.wasm`, { binary: true }))), out = [];
   const e = new WebAssembly.Instance(load('large'), { e: { f: x => x * 3 } }).exports;

@@ -366,7 +366,9 @@ int jf_rw(const JIns *s, RW *q)
     case ROP_yield: case ROP_yield_star: case ROP_await: case ROP_initial_yield:
         q->step = 1;
         for (k = 0; k < s->nv; k++) {
-            q->r[q->nr++] = v[k];
+            /* only the first is read: the others get what the function is resumed with, and how */
+            if (k == 0 || s->op == ROP_yield_star)
+                q->r[q->nr++] = v[k];
             q->w[q->nw++] = v[k];
         }
         return 1;

@@ -140,6 +140,7 @@ static void js_jit_new(JSRuntime *rt)
         J->forin_spare[i] = JS_UNDEFINED;
     J->mapit_spare[0] = J->mapit_spare[1] = JS_UNDEFINED;
     J->map_next = (void *)js_map_iterator_next;
+    J->has_own = (void *)js_object_hasOwnProperty;
     J->step_gen = 1;
     J->mem_limit = JIT_MEM_LIMIT;
     J->rnd = 1;
@@ -307,6 +308,8 @@ static void js_jit_stop(JSRuntime *rt)
         JS_FreeValueRT(rt, J->mapit_spare[i]);
         J->mapit_spare[i] = JS_UNDEFINED;
     }
+    for (i = 0; i < JIT_PAIRS; i++)
+        jit_pair_drop(rt, &J->pair[i]);
     if (J->held_at == J->ncollect)
         js_drc_reconcile(rt);           /* objects of the nursery have shapes that only the table holds */
     jit_drop_held(rt);
@@ -377,6 +380,8 @@ static void js_jit_free(JSRuntime *rt)
     js_jit_tpls_free(J);
     if (!QJS_JIT_AHEAD)
         js_jit_speed_free(J);
+    while (J->nco_spare != 0)
+        js_free_rt(rt, J->co_spare[--J->nco_spare]);
     js_jit_mem_free_all(J->mem);
     pthread_mutex_destroy(&J->lock);
     pthread_cond_destroy(&J->wake);
@@ -429,7 +434,7 @@ static void js_jit_context_init(JSContext *ctx)
     ctx->jit_keep[JSK_TRUTHY] = (const void *)jit_k_truthy;
     ctx->jit_keep[JSK_SEQ] = (const void *)jit_k_seq;
     ctx->jit_keep[JSK_NOTE] = (const void *)jit_k_note;
-    ctx->jit_keep[JSK_YOUNG] = qjs_ycls;
+    ctx->jit_keep[JSK_YOUNG] = ctx->rt->nursery != NULL ? ctx->rt->nursery->cls : NULL;
     ctx->jit_keep[JSK_HELPERS] = ctx->rt->jit->helper;
     ctx->jit_ptr = 0xffffffffffffu;
     ctx->jit_exc = JJ_EXCEPTION;

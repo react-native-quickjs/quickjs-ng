@@ -400,8 +400,8 @@ static uint64_t im_find_ent(JSJitImage *M, uint32_t no)
     case IE_YSITE:
         if (e->a >= no || !im_is_shape(M, e->a) || (v = im_get(M, e->a)) == IM_NONE)
             return IM_NONE;
-        s = (uint16_t)qjs_y_site_assign((JSShape *)(uintptr_t)v);
-        return s == 0 ? IM_NONE : e->x ? (uint64_t)(uintptr_t)&qjs_ysite[s] : (uint64_t)s;
+        s = (uint16_t)qjs_y_site_assign(ctx->rt->nursery, (JSShape *)(uintptr_t)v);
+        return s == 0 ? IM_NONE : e->x ? (uint64_t)(uintptr_t)&ctx->rt->nursery->site[s] : (uint64_t)s;
     default:
         return IM_NONE;
     }
@@ -717,8 +717,10 @@ static int im_place(JSJitImage *M, JSContext *ctx, JSFunctionBytecode *b, uint32
     uint32_t n, i, k, f[4];
     int ok = 1;
 
+#if QJS_JIT_DEBUG
     if (J->max >= 0 && M->ninst >= (uint32_t)J->max)      /* QJS_JIT_MAX: to find the piece that does something wrong */
         return 0;
+#endif
     if (M->whole[no] == 0)
         M->whole[no] = im_hash(im_hash(1, code, e->code_len), M->rec + e->rec_at, e->rec_len) == e->sum ? 1 : 2;
     if (M->whole[no] == 2) {

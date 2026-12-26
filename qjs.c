@@ -35,6 +35,12 @@
 #include "cutils.h"
 #include "quickjs.h"
 #include "quickjs-libc.h"
+#ifdef QJS_HAVE_INTL
+#include "IntlModuleC.h"
+#endif
+#ifdef QJS_HAVE_TEXT_ENCODING
+#include "quickjs-text-encoding.h"
+#endif
 
 #ifdef QJS_USE_MIMALLOC
 #include <mimalloc.h>
@@ -264,6 +270,15 @@ static JSContext *JS_NewCustomContext(JSRuntime *rt)
     js_init_module_std(ctx, "qjs:std");
     js_init_module_os(ctx, "qjs:os");
     js_init_module_bjson(ctx, "qjs:bjson");
+#ifdef QJS_HAVE_INTL
+    qjs_intl_install(ctx);
+#endif
+#ifdef QJS_HAVE_TEXT_ENCODING
+    if (qjs_text_encoding_install(ctx) < 0) {
+        JS_FreeContext(ctx);
+        return NULL;
+    }
+#endif
 
     JSValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyFunctionList(ctx, global, global_obj, countof(global_obj));
@@ -683,6 +698,12 @@ start:
         JS_SetMaxStackSize(rt, (size_t)stack_size);
     if (dump_flags != 0)
         JS_SetDumpFlags(rt, dump_flags);
+#ifdef QJS_INTL_DESKTOP_PLATFORM
+    qjs_intl_install_desktop_platform();
+#endif
+#if defined(QJS_INTL_TEXT_DECODERS) && defined(QJS_HAVE_TEXT_ENCODING)
+    qjs_text_encoding_set_decoders(qjs_intl_text_decoders());
+#endif
     js_std_set_worker_new_context_func(JS_NewCustomContext);
     js_std_init_handlers(rt);
     ctx = JS_NewCustomContext(rt);

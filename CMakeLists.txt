@@ -311,6 +311,14 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "WASI")
 endif()
 
 add_library(qjs ${qjs_sources})
+xoption(QJS_EMBED "The interface of quickjs-embed.h, for programs that build on the engine as they would on V8 (Clang, 64 bits)" OFF)
+if(QJS_EMBED)
+    if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+        message(FATAL_ERROR "QJS_EMBED needs Clang and a 64-bit system")
+    endif()
+    # the register VM and values of one word, which quickjs-embed.h describes
+    target_compile_definitions(qjs PUBLIC QJS_EMBED=1 QJS_REGVM=1 QJS_NAN_BOXING64=1)
+endif()
 target_compile_definitions(qjs PRIVATE ${qjs_defines})
 if(QJS_SMALL)
     if(MSVC)
@@ -523,12 +531,22 @@ add_executable(embed-test
 target_compile_definitions(embed-test PRIVATE ${qjs_defines})
 target_link_libraries(embed-test PRIVATE qjs)
 
+if(QJS_EMBED)
+    foreach(name embed-host embed-mem)
+        add_executable(${name}-test tests/${name}.c)
+        target_compile_definitions(${name}-test PRIVATE ${qjs_defines})
+        target_link_libraries(${name}-test PRIVATE qjs Threads::Threads)
+    endforeach()
+endif()
+
 add_executable(lre-test
     lre-test.c
     libregexp.c
     libunicode.c
 )
 target_compile_definitions(lre-test PRIVATE ${qjs_defines})
+
+include(modules/modules.cmake)
 
 # Unicode generator
 #
@@ -622,6 +640,9 @@ if (QJS_ENABLE_INSTALL)
         SOVERSION ${QJS_VERSION_MAJOR}
     )
     install(FILES quickjs.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    if(QJS_EMBED)
+        install(FILES quickjs-embed.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    endif()
     if(QJS_BUILD_LIBC)
         install(FILES quickjs-libc.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
     endif()

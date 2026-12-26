@@ -156,10 +156,15 @@ int main(void)
     // the keys of the hashes come from the source as well, before the first name is made
     JS_SetRandomSource(fill, &byte);
     rt = JS_NewRuntime();
-    assert(rt != NULL && asked == 1);
+#ifdef QJS_EMBED
+    enum { KEYS = 2 }; // the identity hashes of a host's objects have a key too
+#else
+    enum { KEYS = 1 };
+#endif
+    assert(rt != NULL && asked == KEYS);
     a = number(rt, "Math.random()");
     b = number(rt, "Math.random()");
-    assert(asked == 3 && a == b && a >= 0 && a < 1);
+    assert(asked == KEYS + 2 && a == b && a >= 0 && a < 1);
     byte = 8;
     assert(number(rt, "Math.random()") != a);
     // even with keys that are all zero every name is found, slowly
@@ -168,7 +173,7 @@ int main(void)
     JS_SetRandomSource(NULL, NULL);
     a = number(rt, "Math.random()");
     b = number(rt, "Math.random()");
-    assert(asked == 5 && a != b);
+    assert(asked == KEYS + 4 && a != b);
     maps(rt);
     held(rt);
 
