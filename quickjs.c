@@ -28138,9 +28138,7 @@ static JSValue JS_ToNumberHintFree(JSContext *ctx, JSValue val,
         if (flag != TON_FLAG_NUMERIC) {
             JS_FreeValue(ctx, val);
 #if QJS_EMBED
-            /* a builtin converts its argument; elsewhere it is mostly the operand of an operator */
-            return JS_ThrowTypeError(ctx, ctx->rt->current_stack_frame && JS_GetFunctionBytecode(ctx->rt->current_stack_frame->cur_func) ?
-                                     "Cannot mix BigInt and other types, use explicit conversions" : "Cannot convert a BigInt value to a number");
+            return JS_ThrowTypeError(ctx, "Cannot convert a BigInt value to a number");
 #endif
             return JS_ThrowTypeError(ctx, "cannot convert BigInt to number");
         }
@@ -29736,6 +29734,15 @@ static JSValue JS_ToBigIntFree(JSContext *ctx, JSValue val)
         goto redo;
     default:
     fail:
+#if QJS_EMBED
+        {
+            char buf[64];
+            JSValue ret = JS_ThrowTypeError(ctx, "Cannot convert %s to a BigInt", js_brief_value(ctx, val, buf, sizeof(buf)));
+
+            JS_FreeValue(ctx, val);
+            return ret;
+        }
+#endif
         JS_FreeValue(ctx, val);
         return JS_ThrowTypeError(ctx, "cannot convert to bigint");
     }
@@ -29782,6 +29789,26 @@ int JS_ToBigUint64(JSContext *ctx, uint64_t *pres, JSValueConst val)
 {
     return JS_ToBigInt64Free(ctx, (int64_t *)pres, js_dup(val));
 }
+
+#if QJS_EMBED
+#define JS_BIGINT_PLUS_TEXT "Cannot convert a BigInt value to a number"
+#define JS_BIGINT_SHR_TEXT  "BigInts have no unsigned right shift, use >> instead"
+
+/* Is one of two numeric operands a BigInt? Then the TypeError is thrown and both are released. */
+static bool js_mixed_operands(JSContext *ctx, JSValue op1, JSValue op2)
+{
+    if (!JS_IsBigInt(op1) && !JS_IsBigInt(op2))
+        return false;
+    JS_FreeValue(ctx, op1);
+    JS_FreeValue(ctx, op2);
+    JS_ThrowTypeError(ctx, "Cannot mix BigInt and other types, use explicit conversions");
+    return true;
+}
+#else
+#define JS_BIGINT_PLUS_TEXT "bigint argument with unary +"
+#define JS_BIGINT_SHR_TEXT  "BigInt operands are forbidden for >>>"
+#define js_mixed_operands(ctx, op1, op2) false /* the conversion of the BigInt throws */
+#endif
 
 static no_inline __exception int js_unary_arith_slow(JSContext *ctx,
                                                      JSValue *sp,
@@ -29836,7 +29863,7 @@ sp[-1] = JS_UNDEFINED;
             v = JS_VALUE_GET_SHORT_BIG_INT(op1);
             switch(op) {
             case OP_plus:
-                JS_ThrowTypeError(ctx, "bigint argument with unary +");
+                JS_ThrowTypeError(ctx, JS_BIGINT_PLUS_TEXT);
                 goto exception;
             case OP_inc:
                 if (v == JS_SHORT_BIG_INT_MAX)
@@ -29869,7 +29896,7 @@ sp[-1] = JS_UNDEFINED;
         bigint_slow_case1:
             switch(op) {
             case OP_plus:
-                JS_ThrowTypeError(ctx, "bigint argument with unary +");
+                JS_ThrowTypeError(ctx, JS_BIGINT_PLUS_TEXT);
                 JS_FreeValue(ctx, op1);
                 goto exception;
             case OP_inc:
@@ -30145,6 +30172,8 @@ sp[-1] = JS_UNDEFINED;
     } else {
         double dr;
         /* float64 result */
+        if (js_mixed_operands(ctx, op1, op2))
+            goto exception;
         if (JS_ToFloat64Free(ctx, &d1, op1)) {
             JS_FreeValue(ctx, op2);
             goto exception;
@@ -30516,6 +30545,8 @@ sp[-1] = JS_UNDEFINED;
     } else {
         double d1, d2;
         /* float64 result */
+        if (js_mixed_operands(ctx, op1, op2))
+            goto exception;
         if (JS_ToFloat64Free(ctx, &d1, op1)) {
             JS_FreeValue(ctx, op2);
             goto exception;
@@ -30668,6 +30699,8 @@ sp[-1] = JS_UNDEFINED;
             goto exception;
         sp[-2] = JS_CompactBigInt(ctx, r);
     } else {
+        if (js_mixed_operands(ctx, op1, op2))
+            goto exception;
         if (unlikely(JS_ToInt32Free(ctx, (int32_t *)&v1, op1))) {
             JS_FreeValue(ctx, op2);
             goto exception;
@@ -31116,7 +31149,7 @@ sp[-1] = JS_UNDEFINED;
         JS_VALUE_GET_TAG(op1) == JS_TAG_SHORT_BIG_INT ||
         JS_VALUE_GET_TAG(op2) == JS_TAG_BIG_INT ||
         JS_VALUE_GET_TAG(op2) == JS_TAG_SHORT_BIG_INT) {
-        JS_ThrowTypeError(ctx, "BigInt operands are forbidden for >>>");
+        JS_ThrowTypeError(ctx, JS_BIGINT_SHR_TEXT);
         JS_FreeValue(ctx, op1);
         JS_FreeValue(ctx, op2);
         goto exception;

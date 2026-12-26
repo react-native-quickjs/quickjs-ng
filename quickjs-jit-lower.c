@@ -410,7 +410,7 @@ static uint32_t encode_snap(L *l, uint32_t s, int mode)
     o.dst = q->dst;
     o.flags = q->flags;
     o.callee = loc_of(l, q->callee, mode);
-    o.thisv = mode == SNAP_BT ? 0 : loc_of(l, q->thisv, mode);
+    o.thisv = mode == SNAP_BT && !QJS_EMBED ? 0 : loc_of(l, q->thisv, mode);
     o.first = l->words.n;
     if (mode != SNAP_BT) {
         for (i = 0; i < q->n; i++) {

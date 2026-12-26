@@ -244,7 +244,9 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
         if (b && b->backtrace_barrier)
             break;
     }
-    if (async && nb > 0 && nb < (int)countof(bt) && bt[nb - 1].sf && bt[nb - 1].sf->cur_gc_obj &&
+    /* only the frame of an async function names its object; that of a builtin leaves the field as it was */
+    b = async && nb > 0 && nb < (int)countof(bt) && bt[nb - 1].sf ? js_frame_code(&bt[nb - 1], &pc) : NULL;
+    if (b && b->func_kind == JS_FUNC_ASYNC && bt[nb - 1].sf->cur_gc_obj &&
         JS_GC_TYPE(bt[nb - 1].sf->cur_gc_obj) == JS_GC_OBJ_TYPE_ASYNC_FUNCTION)
         promise = js_promise_of(((JSAsyncFunctionData *)bt[nb - 1].sf->cur_gc_obj)->resolving_funcs[0]);
     for (i = 0; promise != NULL && count < limit && i < 16; i++) {
