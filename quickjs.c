@@ -6049,6 +6049,46 @@ static inline JSShapeProperty *get_shape_prop(JSShape *sh);
 /* The fewest parked values that make the next safepoint reconcile. Each reconcile also runs a nursery collection, which promotes whatever is still reachable; a render that
    builds and drops a tree wants the collection to come after the tree died, not in the middle of building it. */
 static uint32_t js_drc_minlim = 4096;
+/* How many dead old objects start a reconcile, which collects the nursery first. When most young objects survive that, the program may only have
+   had no time to drop them: a count that lets the nursery fill up is tried, and kept when clearly fewer survive then. Waiting longer costs
+   cache misses, so without that effect the count goes back. */
+#define JS_DRC_LIM_LONG 65536
+#define JS_DRC_LIM_LOOK 8       /* collections that are looked at together */
+static struct {
+    uint32_t lim, made, surv, seen, base, wait, next_wait;
+    uint8_t trial;
+} drc_pace = { 4096, 0, 0, 0, 0, 0, 16, 0 };
+static void drc_pace_look(uint32_t made, uint32_t surv)
+{
+    uint32_t rate;
+
+    drc_pace.made += made;
+    drc_pace.surv += surv;
+    if (++drc_pace.seen < JS_DRC_LIM_LOOK || drc_pace.made < 1024)
+        return;
+    rate = (uint32_t)((uint64_t)drc_pace.surv * 1000 / drc_pace.made);
+    drc_pace.made = drc_pace.surv = drc_pace.seen = 0;
+    if (drc_pace.trial) {
+        drc_pace.trial = 0;
+        if (rate * 5 <= drc_pace.base * 3) {
+            drc_pace.base = rate;
+            drc_pace.next_wait = 16;
+            return;
+        }
+        drc_pace.lim = js_drc_minlim;
+        drc_pace.wait = drc_pace.next_wait;
+        if (drc_pace.next_wait < 1024)
+            drc_pace.next_wait *= 2;
+    } else if (drc_pace.lim > js_drc_minlim && rate * 3 > drc_pace.base * 4) {
+        drc_pace.lim = js_drc_minlim;   /* the program does something else now */
+    } else if (drc_pace.wait != 0) {
+        drc_pace.wait--;
+    } else if (rate >= 500 && drc_pace.lim < JS_DRC_LIM_LONG) {
+        drc_pace.base = rate;
+        drc_pace.trial = 1;
+        drc_pace.lim = JS_DRC_LIM_LONG;
+    }
+}
 /* ---- Stage 0 nursery (scratch): chunked bump allocator for ctor-built Pairs ---- */
 uint64_t qjs_y_oldcap[16]; int y_norec_g;
 typedef struct YChunk { uint8_t *bump; uint32_t live; uint8_t ymode; uint8_t rec; uint8_t pad[2]; uint8_t *scan; uint32_t stride, bsi; } YChunk; /* rec: 0 none, 1 on the recycle list, 2 reused as a nursery chunk */ /* ymode: 0 old or pooled, 1 young, 2 young with promoted-in-place cells */
@@ -6627,7 +6667,7 @@ __attribute__((constructor)) static void js_drc_repark_init(void)
     if (getenv("QJS_NONURSERY")) JS_RELAXED_STORE(y_interp_on, 0);
     if (getenv("QJS_FORMLESS")) y_formless = 1;
     if (getenv("QJS_Y_GATE")) { qjs_y_gate = atoi(getenv("QJS_Y_GATE")); y_gate_fixed = 1; }
-    if (getenv("QJS_DRC_MINLIM")) js_drc_minlim = (uint32_t)atoi(getenv("QJS_DRC_MINLIM"));
+    if (getenv("QJS_DRC_MINLIM")) drc_pace.lim = js_drc_minlim = (uint32_t)atoi(getenv("QJS_DRC_MINLIM"));
     if (getenv("QJS_DRC_SLACK_MB")) js_drc_slack_min = (size_t)atoi(getenv("QJS_DRC_SLACK_MB")) << 20;
 }
 #ifdef QJS_DRC_STATS
@@ -15432,6 +15472,7 @@ static void y_collect(JSRuntime *rt)
     if (y_livecells > y_livepeak) y_livepeak = y_livecells;
     y_acc_trip = 0;
     y_acc_cost = 0;
+    drc_pace_look(cells, ns);
     y_nurs_n = 0; y_nurs_cells = 0; for (kb = 0; kb < Y_NCLS; kb++) { qjs_ycls[kb].cur = NULL; qjs_ycls[kb].bump = (uint8_t *)1; qjs_ycls[kb].end = NULL; } y_roots_n = 0; if (y_sites > 0) y_roots_cap = 0;
     y_cnt[1] += cells; y_cnt[2] += ns; y_cnt[3] += cells - ns;
     y_site_eval();
@@ -15570,7 +15611,7 @@ static void js_gc_auto_pinned(JSRuntime *rt);
 /* There was no memory to look for what is in use: the next attempt comes after some more values, or some more memory. */
 static void js_drc_put_off(JSRuntime *rt)
 {
-    rt->zct_limit = rt->zct_len + rt->zct_nobj + js_drc_minlim;
+    rt->zct_limit = rt->zct_len + rt->zct_nobj + drc_pace.lim;
     js_drc_rearm_malloc_mark(rt);
 }
 
@@ -15602,8 +15643,8 @@ static void js_drc_reconcile(JSRuntime *rt)
     if (q0) { y_cyc[3] += q1 - q0; y_cyc[4] += q2 - q1; y_cyc[5] += q3 - q2; y_cnt[8]++; }
 
     rt->zct_limit = (rt->zct_len + rt->zct_nobj) * 2;
-    if (rt->zct_limit < js_drc_minlim)
-        rt->zct_limit = js_drc_minlim;
+    if (rt->zct_limit < drc_pace.lim)
+        rt->zct_limit = drc_pace.lim;
     if (qjs_y_gate) rt->zct_limit = 0x7fffffff;
 #ifdef QJS_DRC_STRESS
     rt->zct_limit = 0;
@@ -16932,8 +16973,8 @@ static void js_run_gc(JSRuntime *rt, bool young)
 #if QJS_DRC
     js_drc_unpin(rt);
     rt->zct_limit = (rt->zct_len + rt->zct_nobj) * 2;
-    if (rt->zct_limit < js_drc_minlim)
-        rt->zct_limit = js_drc_minlim;
+    if (rt->zct_limit < drc_pace.lim)
+        rt->zct_limit = drc_pace.lim;
 #ifdef QJS_DRC_STRESS
     rt->zct_limit = 0;
 #endif
@@ -132495,7 +132536,7 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
     if (p->class_id == classid) {
         /* same type: copy the content */
         memcpy(abuf->data, src_abuf->data + ta->offset, abuf->byte_length);
-    } else {
+    } else if (!js_typed_array_convert(ctx, JS_VALUE_GET_OBJ(obj), abuf->data, p, src_abuf->data + ta->offset, len)) {
         for(i = 0; i < len; i++) {
             JSValue val;
             val = JS_GetPropertyUint32(ctx, src_obj, i);
@@ -132532,7 +132573,7 @@ static JSValue js_typed_array_constructor(JSContext *ctx,
         if (JS_IsException(buffer))
             return JS_EXCEPTION;
         offset = 0;
-    } else if (!js_typed_array_convert(ctx, JS_VALUE_GET_OBJ(obj), abuf->data, p, src_abuf->data + ta->offset, len)) {
+    } else {
         JSObject *p = JS_VALUE_GET_OBJ(argv[0]);
         if (p->class_id == JS_CLASS_ARRAY_BUFFER ||
             p->class_id == JS_CLASS_SHARED_ARRAY_BUFFER) {
