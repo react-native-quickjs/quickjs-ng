@@ -35,6 +35,12 @@
 #include "cutils.h"
 #include "quickjs.h"
 #include "quickjs-libc.h"
+#ifdef QJS_HAVE_INTL
+#include "IntlModuleC.h"
+#endif
+#ifdef QJS_HAVE_TEXT_ENCODING
+#include "quickjs-text-encoding.h"
+#endif
 
 #ifdef QJS_USE_MIMALLOC
 #include <mimalloc.h>
@@ -264,6 +270,15 @@ static JSContext *JS_NewCustomContext(JSRuntime *rt)
     js_init_module_std(ctx, "qjs:std");
     js_init_module_os(ctx, "qjs:os");
     js_init_module_bjson(ctx, "qjs:bjson");
+#ifdef QJS_HAVE_INTL
+    qjs_intl_install(ctx);
+#endif
+#ifdef QJS_HAVE_TEXT_ENCODING
+    if (qjs_text_encoding_install(ctx) < 0) {
+        JS_FreeContext(ctx);
+        return NULL;
+    }
+#endif
 
     JSValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyFunctionList(ctx, global, global_obj, countof(global_obj));
@@ -426,10 +441,27 @@ void help(int exit_status)
         printf("-c  --compile FILE compile the given JS file as a standalone executable\n"
                "-o  --out FILE     output file for standalone executables\n"
                "    --exe          select the executable to use as the base, defaults to the current one\n");
-    printf("    --memory-limit n       limit the memory usage to 'n' Kbytes\n"
+    printf("    --seed n               the engine's random bytes are the same in every run with 'n'\n"
+           "    --memory-limit n       limit the memory usage to 'n' Kbytes\n"
            "    --stack-size n         limit the stack size to 'n' Kbytes\n"
            "-q  --quit         just instantiate the interpreter and quit\n");
     exit(exit_status);
+}
+
+/* splitmix64 */
+static void seeded_bytes(void *opaque, void *buf, size_t len)
+{
+    uint64_t *state = opaque, x;
+    size_t n, k;
+
+    for (n = 0; n < len; n += k) {
+        x = *state += 0x9e3779b97f4a7c15;
+        x = (x ^ x >> 30) * 0xbf58476d1ce4e5b9;
+        x = (x ^ x >> 27) * 0x94d049bb133111eb;
+        x ^= x >> 31;
+        k = len - n < sizeof(x) ? len - n : sizeof(x);
+        memcpy((uint8_t *)buf + n, &x, k);
+    }
 }
 
 int main(int argc, char **argv)
@@ -457,6 +489,7 @@ int main(int argc, char **argv)
     int load_std = 0;
     char *include_list[32];
     int i, include_count = 0;
+    uint64_t seed;
     int64_t memory_limit = -1;
     int64_t stack_size = -1;
 
@@ -471,7 +504,7 @@ int main(int argc, char **argv)
         goto start;
     }
 
-    dump_flags_str = getenv("QJS_DUMP_FLAGS");
+    dump_flags_str = js_env("QJS_DUMP_FLAGS");
     dump_flags = dump_flags_str ? strtol(dump_flags_str, NULL, 16) : 0;
 
     /* cannot use getopt because we want to pass the command line to
@@ -574,6 +607,18 @@ int main(int argc, char **argv)
                 memory_limit = parse_limit(optarg);
                 break;
             }
+            if (!strcmp(longopt, "seed")) {
+                if (!optarg) {
+                    if (optind >= argc) {
+                        fprintf(stderr, "expecting a number\n");
+                        exit(1);
+                    }
+                    optarg = argv[optind++];
+                }
+                seed = strtoull(optarg, NULL, 0);
+                JS_SetRandomSource(seeded_bytes, &seed);
+                break;
+            }
             if (!strcmp(longopt, "stack-size")) {
                 if (!optarg) {
                     if (optind >= argc) {
@@ -653,6 +698,12 @@ start:
         JS_SetMaxStackSize(rt, (size_t)stack_size);
     if (dump_flags != 0)
         JS_SetDumpFlags(rt, dump_flags);
+#ifdef QJS_INTL_DESKTOP_PLATFORM
+    qjs_intl_install_desktop_platform();
+#endif
+#if defined(QJS_INTL_TEXT_DECODERS) && defined(QJS_HAVE_TEXT_ENCODING)
+    qjs_text_encoding_set_decoders(qjs_intl_text_decoders());
+#endif
     js_std_set_worker_new_context_func(JS_NewCustomContext);
     js_std_init_handlers(rt);
     ctx = JS_NewCustomContext(rt);

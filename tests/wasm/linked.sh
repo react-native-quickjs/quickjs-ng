@@ -19,7 +19,8 @@ one=$(hash "$work/one.S") two=$(hash "$work/two.S")
 [ -n "$one" ] && [ -n "$two" ] && [ "$one" != "$two" ] || fail "the assembler file has another form"
 
 # the code of two.wasm says it is that of one.wasm, so the answer tells whether it is entered
-"$wasmc" $GUARD -o "$work/all.S" "$work/large.wasm" "$work/two.wasm" 2>/dev/null || fail "large.wasm is not compiled"
+# none.wasm has no functions: what is in front of large.wasm then takes no room
+"$wasmc" $GUARD -o "$work/all.S" "$work/none.wasm" "$work/large.wasm" "$work/two.wasm" 2>/dev/null || fail "large.wasm is not compiled"
 sed "s/$two/$one/" "$work/all.S" >"$work/unit.S"
 link new || fail "no program"
 "$work/new" --std "$here/linked.js" run "$work" >"$work/got" || fail "exit code"

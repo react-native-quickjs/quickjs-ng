@@ -405,7 +405,8 @@ static int prof_get2(JSContext *ctx, JSJitFn *jf, JSValue recv, JSAtom atom, int
         JSProperty *pr;
         JSShapeProperty *prs;
 
-        if (q->is_exotic || i > JIT_CHAIN)
+        /* a typed array answers for names that can be numbers, and an ordinary object can have its shape */
+        if ((q->is_exotic && !(q == p && is_typed_array(q->class_id))) || i > JIT_CHAIN || (i != 0 && js_atom_like_number(rt, atom)))
             return 0;
         prs = find_own_property(&pr, q, atom);
         if (prs != NULL) {
@@ -1042,6 +1043,9 @@ static int prof_call(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee, J
         return 0;
     /* besides the functions of the engine those a host makes: of its own classes, or with data of their own */
     if (p == NULL || (bc == NULL && p->class_id != JS_CLASS_C_FUNCTION &&
+#if QJS_EMBED
+                      (p->class_id != JS_CLASS_HOST_FUNCTION || ctor) &&
+#endif
                       (rt->class_array[p->class_id].call == NULL || ctor ||
                        (p->class_id != JS_CLASS_C_FUNCTION_DATA && p->class_id != JS_CLASS_C_CLOSURE && p->class_id < JS_CLASS_INIT_COUNT))))
         goto many;
@@ -1342,7 +1346,7 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
         JSValue it = PREG(v[0]), nx = PREG(v[0] + 1);
 
         FB_OR(pc, JF_RAN | (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(nx) == JS_TAG_OBJECT &&
-                            jit_map_pairs(JS_VALUE_GET_OBJ(it), JS_VALUE_GET_OBJ(nx)) ? JF_NONNUM : JF_FLOAT));
+                            (jit_map_pairs(JS_VALUE_GET_OBJ(it), JS_VALUE_GET_OBJ(nx)) || jit_array_steps(JS_VALUE_GET_OBJ(it), JS_VALUE_GET_OBJ(nx)) == 2) ? JF_NONNUM : JF_FLOAT));
         /* the keys or the values of a Map or Set */
         if (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && (JS_VALUE_GET_OBJ(it)->class_id == JS_CLASS_MAP_ITERATOR || JS_VALUE_GET_OBJ(it)->class_id == JS_CLASS_SET_ITERATOR) &&
             JS_VALUE_GET_OBJ(it)->u.map_iterator_data->kind != JS_ITERATOR_KIND_KEY_AND_VALUE)

@@ -69,6 +69,13 @@ extern "C" {
 #include <limits.h>
 #include <unistd.h>
 #endif
+#if defined(__linux__)
+#include <errno.h>
+#include <sys/auxv.h>
+#include <sys/syscall.h>
+#elif defined(__APPLE__)
+#include <sys/random.h>
+#endif
 
 #if defined(__sun)
 #undef __maybe_unused
@@ -385,71 +392,44 @@ static inline uint64_t bswap64(uint64_t v)
 }
 #endif
 
+/* The half-precision number with the bits `v`. */
 static inline double fromfp16(uint16_t v) {
-    double d, s;
-    int e;
-    if ((v & 0x7C00) == 0x7C00) {
-        d = (v & 0x3FF) ? NAN : INFINITY;
+    uint64_t s = (uint64_t)(v & 0x8000) << 48, f = v & 0x3FF;
+    int e = v >> 10 & 31;
+    union { uint64_t u; double d; } r;
+
+    if (e == 0) {
+        r.d = (double)(int)f * (1.0 / (1 << 24));       /* the smallest ones have no leading 1 */
+        r.u |= s;
     } else {
-        d = (v & 0x3FF) / 1024.;
-        e = (v & 0x7C00) >> 10;
-        if (e == 0) {
-            e = -14;
-        } else {
-            d += 1;
-            e -= 15;
-        }
-        d = scalbn(d, e);
+        r.u = s | (uint64_t)(e == 31 ? 0x7FF : e - 15 + 1023) << 52 | f << 42;
     }
-    s = (v & 0x8000) ? -1.0 : 1.0;
-    return d * s;
+    return r.d;
 }
 
+/* The bits of the half-precision number nearest to `d`, of two the even one. */
 static inline uint16_t tofp16(double d) {
-    uint16_t f, s;
-    double t;
-    int e;
-    s = 0;
-    if (copysign(1, d) < 0) { // preserve sign when |d| is negative zero
-        d = -d;
-        s = 0x8000;
-    }
-    if (isinf(d))
-        return s | 0x7C00;
-    if (isnan(d))
-        return s | 0x7C01;
-    if (d == 0)
-        return s | 0;
-    d = 2 * frexp(d, &e);
-    e--;
-    if (e > 15)
-        return s | 0x7C00; // out of range, return +/-infinity
-    if (e < -25) {
-        d = 0;
+    union { double d; uint64_t u; } r;
+    uint64_t f, half;
+    uint16_t s;
+    int e, cut = 42;
+
+    r.d = d;
+    s = r.u >> 48 & 0x8000;
+    e = (int)(r.u >> 52 & 0x7FF) - 1023 + 15;
+    f = r.u & (((uint64_t)1 << 52) - 1);
+    if (e >= 31)
+        return s | 0x7C00 | (e == 0x7FF - 1023 + 15 && f != 0);
+    if (e <= 0) {
+        if (e < -10)
+            return s;                   /* less than half of the smallest */
+        f |= (uint64_t)1 << 52;
+        cut += 1 - e;
         e = 0;
-    } else if (e < -14) {
-        d = scalbn(d, e + 14);
-        e = 0;
-    } else {
-        d -= 1;
-        e += 15;
     }
-    d *= 1024.;
-    f = (uint16_t)d;
-    t = d - f;
-    if (t < 0.5)
-        goto done;
-    if (t == 0.5)
-        if ((f & 1) == 0)
-            goto done;
-    // adjust for rounding
-    if (++f == 1024) {
-        f = 0;
-        if (++e == 31)
-            return s | 0x7C00; // out of range, return +/-infinity
-    }
-done:
-    return s | (e << 10) | f;
+    half = (uint64_t)1 << (cut - 1);
+    /* a carry goes on into the exponent, and from the largest number to infinity */
+    return s | (uint16_t)(((uint32_t)e << 10) + (uint32_t)((f + half - 1 + (f >> cut & 1)) >> cut));
 }
 
 static inline int isfp16nan(uint16_t v) {
@@ -1847,6 +1827,34 @@ static inline uint64_t js__hrtime_ns(void) {
 }
 #endif
 
+/* The variables of the environment that change what the engine does (QJS_...): knobs for tests and measurements, one of which names a file with
+   machine code. Only builds that ask for them have them, by default those with the JIT's checks and the ones that force collections. Such a build
+   does not listen either when the program has more rights than the one who started it. */
+#ifndef QJS_ENV_VARS
+#if (defined(QJS_JIT_DEBUG) && QJS_JIT_DEBUG) || defined(QJS_DRC_STRESS) || defined(QJS_GC_STRESS)
+#define QJS_ENV_VARS 1
+#else
+#define QJS_ENV_VARS 0
+#endif
+#endif
+
+static inline const char *js_env(const char *name)
+{
+#if QJS_ENV_VARS
+#if defined(__linux__)
+    if (getauxval(AT_SECURE) != 0)
+        return NULL;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    if (issetugid())
+        return NULL;
+#endif
+    return getenv(name);
+#else
+    (void)name;
+    return NULL;
+#endif
+}
+
 static inline int64_t js__gettimeofday_us(void) {
     struct timeval tv;
 #ifdef _WIN32
@@ -1855,6 +1863,67 @@ static inline int64_t js__gettimeofday_us(void) {
     gettimeofday(&tv, NULL);
 #endif
     return ((int64_t)tv.tv_sec * 1000000) + tv.tv_usec;
+}
+
+#if defined(_WIN32)
+extern int __cdecl rand_s(unsigned int *);
+#endif
+
+/* Random bytes from the system. If it has none, which is not expected, bytes made of the time and of addresses. */
+static inline void js__random_bytes(void *buf, size_t len)
+{
+    uint8_t *p = (uint8_t *)buf;
+    size_t n = 0;
+
+#if defined(_WIN32)
+    while (n < len) {
+        unsigned int x;
+        size_t k = len - n < sizeof(x) ? len - n : sizeof(x);
+
+        if (rand_s(&x) != 0)
+            break;
+        memcpy(p + n, &x, k);
+        n += k;
+    }
+#else
+#if defined(__linux__) && defined(SYS_getrandom)
+    while (n < len) {
+        long k = syscall(SYS_getrandom, p + n, len - n, 0);
+
+        if (k > 0)
+            n += (size_t)k;
+        else if (k == 0 || errno != EINTR)
+            break;
+    }
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__wasi__) || defined(EMSCRIPTEN)
+    while (n < len) {
+        size_t k = len - n < 256 ? len - n : 256;       /* it gives no more at once */
+
+        if (getentropy(p + n, k) != 0)
+            break;
+        n += k;
+    }
+#endif
+    if (n < len) {
+        FILE *f = fopen("/dev/urandom", "rb");
+
+        if (f != NULL) {
+            setvbuf(f, NULL, _IONBF, 0);
+            n += fread(p + n, 1, len - n, f);
+            fclose(f);
+        }
+    }
+#endif
+    if (n < len) {
+        uint64_t x = (uint64_t)js__gettimeofday_us() ^ (uint64_t)(uintptr_t)&x << 20 ^ (uint64_t)(uintptr_t)&js__random_bytes;
+
+        for (; n < len; n++) {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            p[n] = (uint8_t)(x * 0x2545F4914F6CDD1D >> 56);
+        }
+    }
 }
 
 #if defined(_WIN32)

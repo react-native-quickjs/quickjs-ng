@@ -195,7 +195,7 @@ enum { TA_U8C, TA_I8, TA_U8, TA_I16, TA_U16, TA_I32, TA_U32, TA_F32, TA_F64, TA_
 enum { JC_NONE, JC_JS, JC_NATIVE };
 enum {
     JI_NONE, JI_FLOOR, JI_CEIL, JI_TRUNC, JI_ROUND, JI_ABS, JI_SQRT, JI_MIN, JI_MAX, JI_IMUL, JI_POW, JI_CHARCODEAT, JI_ISARRAY,
-    JI_CODEPOINTAT, JI_CHARAT, JI_STRAT, JI_AT, JI_FROMCHARCODE, JI_CLZ32, JI_OBJIS, JI_ASSIGN, JI_PARSEINT, JI_PUSH, JI_POP, JI_FNCALL, JI_ARRAY, JI_MAPGET, JI_MAPHAS, JI_HASOWN, JI_HASOWNOF, JI_GENNEXT, JI_MAPNEXT, JI_SETNEXT, JI_REMATCH, JI_RERUN, JI_REPLACE, JI_SLICE, JI_SPLICE, JI_CONCAT, JI_INDEXOF, JI_SHIFT, JI_SUBSTR, JI_STRHAS, JI_ISINT, JI_ISSAFE, JI_ISNAN, JI_ISFINITE, JI_GISNAN, JI_GISFINITE,
+    JI_CODEPOINTAT, JI_CHARAT, JI_STRAT, JI_AT, JI_FROMCHARCODE, JI_CLZ32, JI_OBJIS, JI_ASSIGN, JI_PARSEINT, JI_PUSH, JI_POP, JI_FNCALL, JI_ARRAY, JI_MAPGET, JI_MAPHAS, JI_HASOWN, JI_HASOWNOF, JI_GENNEXT, JI_MAPNEXT, JI_SETNEXT, JI_REMATCH, JI_RERUN, JI_REPLACE, JI_SLICE, JI_SPLICE, JI_CONCAT, JI_INDEXOF, JI_SHIFT, JI_SUBSTR, JI_STRHAS, JI_ISINT, JI_ISSAFE, JI_ISNAN, JI_ISFINITE, JI_GISNAN, JI_GISFINITE, JI_BIGUINT, JI_BIGINT,
     JI_DVGET, JI_DVGET_END = JI_DVGET + TA_F64 - TA_I8, JI_DVSET, JI_DVSET_END = JI_DVSET + TA_F64 - TA_I8,     /* of a DataView, by the kind of number */
     JI_F1, JI_F2,                   /* any other builtin on one or two doubles, called through its function object */
 };
@@ -206,8 +206,24 @@ enum {
 enum { NK_NONE, NK_GENERIC, NK_GENERIC_MAGIC, NK_FUNC, NK_FUNC_MAGIC, NK_GETTER, NK_GETTER_MAGIC, NK_CLASS,
        NK_SETTER, NK_SETTER_MAGIC, NK_NEW, NK_NEW_MAGIC,          /* the last two: called by `new`, with the function as new.target */
        NK_VIEWLEN, /* of a getter: the bytes of a DataView that has some */
+       NK_FAST,    /* a host function, through an entry with C types if the values have them; from bit 16 its number in JJInput.fasts */
        NK_FIELD };                   /* not called: it reads a field, JJPicWay.field. Bits 8 to 15: what the field holds, TA_*, or TA_NONE for a byte that
                                         is a boolean */
+
+#if QJS_EMBED
+/* An entry with C types that a host function has (QJSFastFn of quickjs-embed.h, whose types have the same numbers). */
+enum { JFT_VOID, JFT_BOOL, JFT_U8, JFT_I32, JFT_U32, JFT_I64, JFT_U64, JFT_F32, JFT_F64, JFT_PTR, JFT_VALUE, JFT_STRING, JFT_OPTIONS };
+typedef struct JJFast {
+    const void *address;            /* where its address is kept */
+    const void *data;               /* the value the host gave the function */
+    const void *receiver;           /* the template `this` has to come from, or NULL */
+    uint32_t depth;                 /* of that */
+    uint8_t result, n, nvalues;     /* JFT_*; the C arguments; those of the call in JS, which come after `this` */
+    uint8_t args[14];
+} JJFast;
+#define JJ_MAX_FAST     256
+#define JJ_FAST_AREA    64          /* what such a call needs behind its arguments, without the strings */
+#endif
 
 typedef struct JJCallee {
     const void *obj;                /* the bytecode of a JS function, the function object of a native one */
@@ -233,6 +249,9 @@ typedef struct JJCallee {
     uint8_t selfargs, selfchk;      /* arguments the JS version is for, 2 and 3: reduce and reduceRight; it fills an array made before it starts (JH_ARR_PRISTINE) */
     const void *cfn;
     const JJTpl *tpl;               /* a field initializer that only defines constants; or NULL */
+#if QJS_EMBED
+    uint16_t fast, nfast;           /* a host function's entries with C types, in JJInput.fasts */
+#endif
     uint8_t used;
 } JJCallee;
 
@@ -377,13 +396,16 @@ typedef struct JJLayout {
     uint32_t iter_plain;                        /* walking an array runs nothing but the engine's own iterator */
     const void *fn_apply;                       /* the context's Function.prototype.apply, or NULL when it was replaced */
     const void *p_stack_limit, *p_zct_len, *p_zct_nobj, *p_zct_limit, *p_global_obj;
+    int32_t off_rope_left, off_rope_depth;      /* of a rope of depth 0, which was made flat, the string on the left is all */
     const void *no_text;                        /* the empty string constants have */
     const void *ctx;
     /* the nursery, when this runtime has it: per class of plain objects where the next cell is, its size and the word in front of it */
     const void *y_cls;                          /* NULL: none */
     const void *y_site, *y_epoch;
     uint32_t y_region;                          /* what bits 30 and up of an address in the nursery are */
-    uint32_t y_cls_size, y_site_size, off_y_bump, off_y_end, off_y_pre, off_y_made;
+    uint32_t y_cls_size, y_site_size, off_y_bump, off_y_end, off_y_pre, off_y_made, off_y_pad;
+    const uint16_t *objsite;                    /* the records of the places that make an empty object, by the number of the place */
+    uint32_t nobjsite;
     uint32_t y_stride[JJ_NURSERY_CLASSES];      /* 0: the class was not used yet */
     uint64_t y_head[JJ_NURSERY_CLASSES];
     uint64_t y_arr_word;                        /* the same word of an array of up to 8 elements that is not longer than its room */
@@ -391,6 +413,11 @@ typedef struct JJLayout {
     uint64_t y_word;                            /* the flags, class and kind of a plain object, without its room and the epoch */
     int32_t y_room_shift, off_flagword, off_fields;
     uint64_t canon_nan;
+#if QJS_EMBED
+    const void *host_state;
+    int32_t off_hs_ctx, off_hs_slot, off_hs_top, off_hs_native, off_ctx_host, off_host_data, off_tpl_depth, off_tpl_chain;
+    uint16_t cls_host, cls_host_data, cls_host_fn;
+#endif
     uint8_t has_sse41;
     uint8_t slow_jumps;             /* a processor that decodes the 32 bytes around a jump at their end anew each time */
     uint8_t ta_frozen;                          /* a buffer that cannot be written exists: stores into typed arrays ask the engine */
@@ -439,6 +466,10 @@ typedef struct JJInput {
     int32_t object_shape;           /* that of `{}`; -1: unknown */
     int32_t result_shape;           /* that of the { value, done } the engine makes; -1: unknown */
     struct JBWidenTab *widen;       /* loop variables that needed a wider form in an earlier try */
+#if QJS_EMBED
+    JJFast *fasts;                  /* room for JJ_MAX_FAST; NULL: there are none */
+    uint32_t nfasts;
+#endif
     int inline_total;               /* budget; cut when a first compile was too large */
     uint8_t count;                  /* 1: the code counts how often its blocks run; 2: that is known */
     double hot;                     /* with 2: how often a call has to run, for each byte of the function, to be worth its code */
@@ -1040,7 +1071,7 @@ enum {
     JH_CONST_ARRAY, JH_REGEXP, JH_DEFINE_PRIVATE, JH_INIT_FIELDS,
     /* the frame of a function that has none, because it is built into its caller */
     JH_NEW_CELL, JH_CLOSURE, JH_LOOSE, JH_LEAVE, JH_PARK, JH_LEAVE_ARG, JH_GROW, JH_ELEM_OR, JH_HAS_ELEM, JH_SLOT_OR, JH_TYPEOF_IS, JH_APPLY, JH_APPEND, JH_SPREAD, JH_LIST_ADD, JH_ITER_CURSOR, JH_ITER_OPEN, JH_ITER_STEP, JH_ITER_CLOSE,
-    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_HAS_OWN, JH_HAS_OWN_OF, JH_GEN_NEXT, JH_MAPIT_NEXT, JH_MAP_PAIR, JH_MAP_STEP, JH_CODE_POINT, JH_EMPTY_STR, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_ADD_VAR, JH_ADD_CELL, JH_OWN_VAR, JH_OWN_CELL, JH_OWN_NONE, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_SUBSTR_HERE, JH_EVAL_NAME, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED, JH_CONSTRUCT_PASSED,
+    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_HAS_OWN, JH_HAS_OWN_OF, JH_GEN_NEXT, JH_MAPIT_NEXT, JH_MAP_PAIR, JH_MAP_STEP, JH_CODE_POINT, JH_EMPTY_STR, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_ADD_VAR, JH_ADD_CELL, JH_OWN_VAR, JH_OWN_CELL, JH_OWN_NONE, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_SUBSTR_HERE, JH_EVAL_NAME, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED, JH_CONSTRUCT_PASSED, JH_STR_STEP, JH_BIG_AS,
     /* double functions */
     JH_FMOD, JH_POW, JH_FLOOR, JH_CEIL, JH_TRUNC, JH_RINT, JH_JSROUND, JH_FMIN, JH_FMAX,
     /* regexp matchers */

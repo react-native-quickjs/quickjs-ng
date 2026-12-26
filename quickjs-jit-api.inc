@@ -118,7 +118,7 @@ static __attribute__((naked, noinline)) void jit_ctor_stub(void) { JIT_STUB(jh_c
 
 static int jit_env(const char *name)
 {
-    const char *s = getenv(name);
+    const char *s = js_env(name);
 
     return s != NULL ? atoi(s) : 0;
 }
@@ -130,6 +130,7 @@ static void js_jit_new(JSRuntime *rt)
     JSJitJob *jobs;
     int i;
 
+    rt->jit_none = JS_JIT_NO_MEMORY;
     if (J == NULL)
         return;
     jobs = js_mallocz_rt(rt, JIT_JOBS * sizeof(*jobs));
@@ -139,6 +140,7 @@ static void js_jit_new(JSRuntime *rt)
         J->forin_spare[i] = JS_UNDEFINED;
     J->mapit_spare[0] = J->mapit_spare[1] = JS_UNDEFINED;
     J->map_next = (void *)js_map_iterator_next;
+    J->has_own = (void *)js_object_hasOwnProperty;
     J->step_gen = 1;
     J->mem_limit = JIT_MEM_LIMIT;
     J->rnd = 1;
@@ -154,7 +156,16 @@ static void js_jit_new(JSRuntime *rt)
     js_jit_fill_helpers(J->helper);
     jj_rx_helpers(J->helper);
     J->mem = js_jit_mem_new(J->mem_limit, (const void *)regvm_t_dispatch);
-    if (jobs == NULL || (!QJS_JIT_AHEAD && J->mem == NULL) || !js_jit_layout(rt, &J->lay, J->dec)) {
+    if (!js_jit_layout(rt, &J->lay, J->dec)) {
+        rt->jit_none = JS_JIT_NO_LAYOUT;
+#if QJS_JIT_DEBUG
+        fprintf(stderr, "jit: a flag or field is not where js_jit_layout expects it\n");
+        abort();
+#endif
+    } else if (jobs != NULL && !QJS_JIT_AHEAD && J->mem == NULL) {
+        rt->jit_none = JS_JIT_NO_EXEC;
+    }
+    if (rt->jit_none == JS_JIT_NO_LAYOUT || jobs == NULL || (!QJS_JIT_AHEAD && J->mem == NULL)) {
         js_jit_mem_free_all(J->mem);
         js_free_rt(rt, jobs);
         js_free_rt(rt, J);
@@ -179,11 +190,11 @@ static void js_jit_new(JSRuntime *rt)
 #endif
     J->stats = jit_env("QJS_JIT_STATS");
 #if QJS_JIT_DEBUG
-    if (getenv("QJS_JIT_SYNC") != NULL)
+    if (js_env("QJS_JIT_SYNC") != NULL)
         J->sync = jit_env("QJS_JIT_SYNC") != 0;
     J->verify = jit_env("QJS_JIT_VERIFY");
     J->dump = jit_env("QJS_JIT_DUMP");
-    J->log_dir = getenv("QJS_JIT_LOG");
+    J->log_dir = js_env("QJS_JIT_LOG");
     if (J->log_dir != NULL) {
         char name[512];
 
@@ -191,7 +202,7 @@ static void js_jit_new(JSRuntime *rt)
         J->log = fopen(name, "w");
         if (J->log != NULL) {
             setvbuf(J->log, NULL, _IOLBF, 0);       /* it matters most when the program does not get to its end */
-            J->sync = getenv("QJS_JIT_SYNC") == NULL || atoi(getenv("QJS_JIT_SYNC")) != 0;     /* one compile at a time, in an order that repeats */
+            J->sync = js_env("QJS_JIT_SYNC") == NULL || atoi(js_env("QJS_JIT_SYNC")) != 0;     /* one compile at a time, in an order that repeats */
             J->dump = J->sync;
         }
     }
@@ -200,17 +211,17 @@ static void js_jit_new(JSRuntime *rt)
     if (J->tick > 0 && J->tick < 4)
         J->tick = 4;                              /* parts of it are counted too */
     J->where = jit_env("QJS_JIT_WHERE");           /* the interpreter's frames, printed at every so many polls */
-    J->only = getenv("QJS_JIT_ONLY");
+    J->only = js_env("QJS_JIT_ONLY");
     {
-        const char *m = getenv("QJS_JIT_MODE");
+        const char *m = js_env("QJS_JIT_MODE");
 
         if (m != NULL)
             J->mode = !strcmp(m, "off") ? JS_JIT_OFF : !strcmp(m, "base") ? JS_JIT_BASELINE : JS_JIT_FULL;
     }
-    J->max = getenv("QJS_JIT_MAX") ? jit_env("QJS_JIT_MAX") : -1;
+    J->max = js_env("QJS_JIT_MAX") ? jit_env("QJS_JIT_MAX") : -1;
 #endif
     {
-        const char *dir = getenv("QJS_JIT_PERFMAP");    /* the directory perf looks in */
+        const char *dir = js_env("QJS_JIT_PERFMAP");    /* the directory perf looks in */
 
         if (dir != NULL && *dir == '/') {
             char name[512];
@@ -344,14 +355,14 @@ static void js_jit_free(JSRuntime *rt)
                 if (jit_nats[i].t > q->t)
                     q = &jit_nats[i];
             if (q->t != 0)
-                fprintf(stderr, "native %-24s %10llu calls %8.1f M cycles\n", q->name, (unsigned long long)q->n, q->t / 1e6);
+                JIT_SAY("native %-24s %10llu calls %8.1f M cycles\n", q->name, (unsigned long long)q->n, q->t / 1e6);
             q->t = 0;
         }
 #endif
     if (J->stats && J->selfs_made != 0)
-        fprintf(stderr, "jit: %u array methods in JavaScript\n", J->selfs_made);
+        JIT_SAY("jit: %u array methods in JavaScript\n", J->selfs_made);
     if (J->stats)
-        fprintf(stderr, "jit: %llu baseline, %llu optimized (%llu bytes, %.1f ms), %llu refused, %llu exits, %llu thrown away, %llu regexps, %llu from a profile\n",
+        JIT_SAY("jit: %llu baseline, %llu optimized (%llu bytes, %.1f ms), %llu refused, %llu exits, %llu thrown away, %llu regexps, %llu from a profile\n",
                 (unsigned long long)J->st_base, (unsigned long long)J->st_opt, (unsigned long long)J->st_bytes, (double)J->st_ns / 1e6,
                 (unsigned long long)J->st_fail, (unsigned long long)J->st_exit, (unsigned long long)J->st_inval,
                 (unsigned long long)J->st_rx, (unsigned long long)J->st_seed);
@@ -369,6 +380,8 @@ static void js_jit_free(JSRuntime *rt)
     js_jit_tpls_free(J);
     if (!QJS_JIT_AHEAD)
         js_jit_speed_free(J);
+    while (J->nco_spare != 0)
+        js_free_rt(rt, J->co_spare[--J->nco_spare]);
     js_jit_mem_free_all(J->mem);
     pthread_mutex_destroy(&J->lock);
     pthread_cond_destroy(&J->wake);
@@ -421,12 +434,36 @@ static void js_jit_context_init(JSContext *ctx)
     ctx->jit_keep[JSK_TRUTHY] = (const void *)jit_k_truthy;
     ctx->jit_keep[JSK_SEQ] = (const void *)jit_k_seq;
     ctx->jit_keep[JSK_NOTE] = (const void *)jit_k_note;
-    ctx->jit_keep[JSK_YOUNG] = qjs_ycls;
+    ctx->jit_keep[JSK_YOUNG] = ctx->rt->nursery != NULL ? ctx->rt->nursery->cls : NULL;
     ctx->jit_keep[JSK_HELPERS] = ctx->rt->jit->helper;
     ctx->jit_ptr = 0xffffffffffffu;
     ctx->jit_exc = JJ_EXCEPTION;
     ctx->jit_undef = JJ_UNDEFINED;
     ctx->jit_false = JJ_FALSE;
+}
+
+/* What has no saved code is not left to the interpreter any more. */
+static void jit_compile_all(JSJit *J)
+{
+    struct list_head *el;
+
+    if (J->image != NULL)
+        J->image->only = 0;
+    list_for_each(el, &J->fns) {
+        JSJitFn *jf = list_entry(el, JSJitFn, link);
+
+        if (jf->state == JIT_READY && !jf->watched)
+            jf->state = JIT_COLD;               /* from now on it can be watched and compiled */
+    }
+}
+
+int JS_GetJITMode(JSRuntime *rt)
+{
+    const JSJit *J = rt->jit;
+
+    if (J == NULL)
+        return rt->jit_none;
+    return J->mode == JS_JIT_FULL && im_only(J) ? JS_JIT_AHEAD : J->mode;
 }
 
 void JS_SetJITMode(JSRuntime *rt, int mode)
@@ -436,18 +473,13 @@ void JS_SetJITMode(JSRuntime *rt, int mode)
 
     if (J == NULL || J->quit || mode < JS_JIT_OFF || mode > JS_JIT_AHEAD)
         return;
+    J->ahead = mode == JS_JIT_AHEAD;
     if (mode == JS_JIT_AHEAD) {
         mode = J->image != NULL ? JS_JIT_FULL : JS_JIT_OFF;
         if (J->image != NULL)
             J->image->only = 1;
     } else if (mode == JS_JIT_FULL && im_only(J)) {
-        J->image->only = 0;
-        list_for_each(el, &J->fns) {
-            JSJitFn *jf = list_entry(el, JSJitFn, link);
-
-            if (jf->state == JIT_READY && !jf->watched)
-                jf->state = JIT_COLD;               /* from now on it can be watched and compiled */
-        }
+        jit_compile_all(J);
     }
     if (mode == J->mode)
         return;
@@ -466,7 +498,8 @@ void JS_SetJITMode(JSRuntime *rt, int mode)
 }
 
 #if QJS_JIT_DEBUG
-/* For tests that say when a function is compiled: 1 watches it from now on, 2 compiles it with what was seen, however little that is.
+/* For tests that say when a function is compiled: 1 watches it from now on, 2 compiles it with what was seen, however little that is,
+   and 2 + 4 * n makes that code leave at every nth check.
    Returns the state it is in: 0 not compiled, 1 watched, 2 with optimized code, 3 refused, -1 not a function of the program. */
 int JS_JITTestFunction(JSContext *ctx, JSValueConst func, int what)
 {
@@ -474,7 +507,9 @@ int JS_JITTestFunction(JSContext *ctx, JSValueConst func, int what)
     JSJit *J = rt->jit;
     JSFunctionBytecode *b;
     JSJitFn *jf;
+    int exits = what >> 2;
 
+    what &= 3;
     if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT || !js_class_has_bytecode(JS_VALUE_GET_OBJ(func)->class_id))
         return -1;
     b = JS_VALUE_GET_OBJ(func)->u.func.function_bytecode;
@@ -499,8 +534,14 @@ int JS_JITTestFunction(JSContext *ctx, JSValueConst func, int what)
             jf->state = JIT_READY;
             js_jit_set_tab(rt, b);
         }
-        if (what == 2 && jf->state == JIT_READY && !jf->no_entry)
+        if (what == 2 && jf->state == JIT_READY && !jf->no_entry) {
+            int before = J->exit_every;
+
+            if (exits > 0)
+                J->exit_every = exits;
             js_jit_request(ctx, b, 0, !jit_unframed(b), NULL);
+            J->exit_every = before;
+        }
     }
     jf = b->jit;
     return jf == NULL || jf->state == JIT_COLD ? 0 : jf->state == JIT_REFUSED ? 3 : b->jit_opt != NULL ? 2 : 1;

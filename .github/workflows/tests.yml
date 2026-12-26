@@ -62,7 +62,7 @@ jobs:
           restore-keys: ccache-${{ matrix.name }}-
       - name: test262
         if: runner.os == 'Linux'
-        run: git submodule update --init --checkout --depth 1
+        run: git submodule update --init --checkout --depth 1 test262
       - name: build and test
         run: bash .github/ci/check.sh
       - name: cache statistics

@@ -69,9 +69,15 @@ static void use_snap(RA *ra, uint32_t s, uint32_t p, uint32_t b, int full)
             ra->seen[s] = at + (uint32_t)full;
         }
         use(ra, q->callee, p, b);
+#if !QJS_EMBED      /* there a backtrace tells the receivers too */
         if (!full)
             continue;
+#endif
         use(ra, q->thisv, p, b);
+#if QJS_EMBED
+        if (!full)
+            continue;
+#endif
         for (i = 0; i < q->n; i++)
             use(ra, g->ents.v[q->first + i].node, p, b);
         for (i = 0; i < q->nv; i++) {

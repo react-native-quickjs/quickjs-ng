@@ -5,9 +5,9 @@ cd "$(dirname "$0")/../.." || exit 2
 out=${BUILD_DIR:-$PWD/build-ci}; bad=0; sys=$(uname -s); ulimit -c 0 2>/dev/null
 jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 more="-ferror-limit=0"      # every error of a file, for systems that are only seen here
-regvm="-DQJS_REGVM=1 -DQJS_NAN_BOXING64=1 -DQJS_AOT=1 -DJS_ENABLE_DEBUGGER=0"
+regvm="-DQJS_REGVM=1 -DQJS_NAN_BOXING64=1 -DQJS_AOT=1"
 case $sys in MINGW*|MSYS*) exe=.exe;; *) exe=;; esac
-command -v ccache > /dev/null && export CMAKE_C_COMPILER_LAUNCHER=ccache
+command -v ccache > /dev/null && export CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache
 command -v ninja > /dev/null && export CMAKE_GENERATOR=Ninja
 
 fail() { echo "  FAIL  $1"; [ -z "$GITHUB_ACTIONS" ] || echo "::error::$name: $1"; bad=1; }
@@ -15,12 +15,17 @@ run() { # WHAT COMMAND...: one test; the end of its output is shown when it fail
     local what=$1 t=$SECONDS; shift
     if "$@" > "$b/test.log" 2>&1; then echo "  ok    $what ($((SECONDS - t)) s)"; else fail "$what"; tail -40 "$b/test.log"; fi
 }
-basic() {
-    run "engine tests" "$b/run-test262$exe" -c tests.conf
+basic() { # with arguments for the engine tests: for a build whose error texts are others
+    run "engine tests" "$b/run-test262$exe" -c tests.conf "$@"
     run "API" "$b/api-test$exe"
+    # the runtimes of all threads get few chunks for their nurseries, and from their first object on
+    run "API, no room for nurseries" env QJS_Y_RANGE=6 QJS_Y_AFTER=0 "$b/api-test$exe"
+    # every runtime's table of roots has cells of its own only, and none is missing
+    run "API, roots of the nurseries" env QJS_Y_CHECK=1 QJS_Y_AFTER=0 "$b/api-test$exe"
     run "regular expressions" "$b/lre-test$exe"
-    run "console" env TMPDIR="$b" sh tests/console.sh "$b/qjs$exe"
+    [ $# != 0 ] || run "console" env TMPDIR="$b" sh tests/console.sh "$b/qjs$exe"
 }
+modules() { ctest --test-dir "$b" --output-on-failure -j "$jobs" --timeout 600; }
 saved() { TMPDIR=$b JOBS=$jobs bash tests/jit/saved.sh "$b/qjs" > "$b/saved.log" 2>&1; cat "$b/saved.log"; grep -q "^saved code" "$b/saved.log" && ! grep -q "^FAIL" "$b/saved.log"; }
 linked() {
     local objs cpu=x64; case $(uname -m) in aarch64|arm64) cpu=arm64;; esac
@@ -28,7 +33,8 @@ linked() {
     TMPDIR=$b bash tests/jit/linked.sh "$b/qjs" "$objs" && TMPDIR=$b GUARD=--guard sh tests/wasm/linked.sh "$b/qjs" "$b/qjswasmc-$cpu" "$objs"
 }
 build() { # CONFIGURATION
-    local flags="$regvm" target= asan="-DCMAKE_C_FLAGS_RELEASE= -DQJS_ENABLE_ASAN=ON -DQJS_ENABLE_UBSAN=ON"
+    local flags="$regvm" target= asan="-DQJS_ENV_VARS=ON -DCMAKE_C_FLAGS_RELEASE= -DQJS_ENABLE_ASAN=ON -DQJS_ENABLE_UBSAN=ON"
+    local extras="-DQJS_INTL=system -DQJS_BUILD_TEXT_ENCODING=ON -DQJS_BUILD_CDP=ON -DQJS_BUILD_NAPI=ON -DQJS_BUILD_TOOLS=ON -DQJS_BUILD_MODULE_TESTS=ON"
     case $1 in
         stack) flags=; set --;;
         # values of one word, no debugger, no inline caches, the library with the standard modules in it
@@ -41,13 +47,26 @@ build() { # CONFIGURATION
         jit-asan) flags="$regvm -O1 -g1 -Xclang -mllvm -Xclang -asan-stack=0"; set -- -DCMAKE_C_FLAGS_RELEASE= -DQJS_ENABLE_ASAN=ON -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON;;
         # values of two words, with the debugger
         register-plain) flags=-DQJS_REGVM=1; set --;;
-        jit) set -- -DQJS_JIT=ON -DQJS_WASM=ON;;
+        # the compilers as a program ships them; the variables of the environment are for the tests
+        jit) set -- -DQJS_JIT=ON -DQJS_WASM=ON -DQJS_ENV_VARS=ON;;
         # assertions, the verifier, forced exits and all of WebAssembly
         jit-checks) set -- -DCMAKE_C_FLAGS_RELEASE=-O2 -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON -DQJS_WASM_GC=ON;;
         jit-minimal) set -- -DQJS_JIT=ON -DQJS_JIT_BASELINE=OFF -DQJS_WASM=ON -DQJS_WASM_SIMD=OFF -DQJS_WASM_GUARD=OFF;;
+        # with the interface for hosts such as a browser or a server (quickjs-embed.h)
+        embed) set -- -DQJS_ENV_VARS=ON -DQJS_EMBED=ON -DQJS_JIT=ON -DQJS_WASM=ON;;
+        embed-asan) flags="$regvm -O1 -g1"; set -- $asan -DQJS_EMBED=ON;;
         # only code compiled beforehand, as an app has it where the system allows no other
         ahead) set -- -DQJS_JIT=ON -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON;;
         android) target=qjs; set -- "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DQJS_JIT=ON -DQJS_WASM=ON;;
+        # the 32-bit phones: the stack VM
+        android-32) target=qjs; flags=; set -- "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=armeabi-v7a -DANDROID_PLATFORM=android-24;;
+        # Intl, the text encodings, the debugger protocol, Node-API, the programs of bench/ and tools/, and their tests
+        modules) flags=; set -- $extras;;
+        modules-asan) flags="-O1 -g1"; set -- $extras $asan;;
+        # with all languages in the program: ICU's source comes from QJS_INTL_ICU_DIR (modules/intl/icu/get-icu.sh)
+        intl-compressed) flags=; set -- $extras -DQJS_INTL=compressed "-DQJS_INTL_ICU_DIR=$QJS_INTL_ICU_DIR";;
+        # is only compiled: the Kotlin half and the app are not here
+        modules-android) target="qjs_intl qjs_text_encoding qjs_cdp qjs_napi"; flags=; set -- $extras -DQJS_BUILD_MODULE_TESTS=OFF "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24;;
         ios) target=qjs; set -- -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DQJS_JIT=ON -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON;;
         *) echo "no configuration $1"; return 1;;
     esac
@@ -60,9 +79,9 @@ if [ "$1" = --build ]; then
 fi
 if [ $# = 0 ]; then
     case $sys-$(uname -m) in
-        Linux-x86_64) set -- stack stack-asan register-asan jit jit-asan jit-checks ahead android;;
-        Linux-*) set -- stack-options register register-plain jit jit-checks jit-minimal;;
-        Darwin-*) set -- stack register jit jit-checks ios;;
+        Linux-x86_64) set -- stack stack-asan register-asan jit jit-asan jit-checks ahead embed embed-asan android android-32 modules modules-asan modules-android;;
+        Linux-*) set -- stack-options register register-plain jit jit-checks jit-minimal modules;;
+        Darwin-*) set -- stack register jit jit-checks ios modules;;
         *) set -- stack register;;
     esac
 fi
@@ -73,7 +92,8 @@ for name in "$@"; do
     [ -f "$b/built" ] || { fail build; grep -E "error:|undefined symbol|unresolved|Error at" "$b/build.log" | sort -u | head -60; tail -25 "$b/build.log"; continue; }
     echo "  $(cat "$b/built")"
     case $name in
-        android|ios) ;;
+        android|android-32|ios|modules-android) ;;
+        modules*|intl-*) run "modules" modules;;
         jit-asan)
             run "API" "$b/api-test$exe"
             run "JIT, in every mode" env ASAN_OPTIONS=detect_leaks=0 FEW=1 JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes";;
@@ -82,8 +102,14 @@ for name in "$@"; do
             run "saved code" saved
             run "WebAssembly" env TMPDIR="$b" sh tests/wasm/run.sh "$b/qjs"
             [ "$sys" != Linux ] || run "code linked into a program" linked;;
+        embed*)
+            basic -x tests/embed-excluded.txt
+            run "interface for hosts" "$b/embed-host-test$exe"
+            run "memory, calls and WebAssembly of hosts" "$b/embed-mem-test$exe"
+            [ "$name" != embed ] || run "JIT, in every mode" env FEW=1 JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes";;
         *) basic;;
     esac
+    if [ "$name-$sys" = jit-Linux ]; then run "code linked into a program" linked; fi
     if [ "$name" = jit ] && [ -d test262/test ]; then run "test262" "$b/run-test262" -m -c test262.conf -a -t "$jobs"; fi
 done
 [ $bad = 0 ] && echo "all passed in $SECONDS s"

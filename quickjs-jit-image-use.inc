@@ -5,6 +5,7 @@
 static uint8_t *REGVM_CC regvm_t_image(REGVM_ARGS);
 static const regvm_handler regvm_image_table[256] = { JT64(regvm_t_image), JT64(regvm_t_image), JT64(regvm_t_image), JT64(regvm_t_image) };
 
+static void jit_compile_all(JSJit *J);
 static int im_only(const JSJit *J) { return QJS_JIT_AHEAD || (J->image != NULL && J->image->only); }
 
 /* ---- the functions of the program ---- */
@@ -233,7 +234,7 @@ static JSShape *im_next_shape(JSContext *ctx, JSShape *sh, JSAtom atom, int flag
 static JSShape *im_sized_shape(JSContext *ctx, JSShape *sh, JSAtom atom, int flags, uint32_t size)
 {
     JSRuntime *rt = ctx->rt;
-    uint32_t h = shape_hash(shape_hash(sh->hash, atom), flags), n = (uint32_t)sh->prop_count, i, hash = JS_PROP_INITIAL_HASH_SIZE;
+    uint32_t h = shape_hash(sh->hash, atom, flags), n = (uint32_t)sh->prop_count, i, hash = JS_PROP_INITIAL_HASH_SIZE;
     JSShape *s;
 
     for (s = rt->shape_hash[get_shape_hash(h, rt->shape_hash_bits)]; s != NULL; s = s->shape_hash_next) {
@@ -298,7 +299,7 @@ static uint64_t im_find_ent(JSJitImage *M, uint32_t no)
         b = (const JSFunctionBytecode *)(uintptr_t)v;
         if (rt->jit->stats > 3 && (b->jit_clos != 1 || b->jit_self == NULL)) {
             char name[64];
-            fprintf(stderr, "jit: only: %s has %d function objects, known %d\n", JS_AtomGetStrRT(rt, name, 64, b->func_name), b->jit_clos, b->jit_self != NULL);
+            JIT_SAY("jit: only: %s has %d function objects, known %d\n", JS_AtomGetStrRT(rt, name, 64, b->func_name), b->jit_clos, b->jit_self != NULL);
         }
         return b->jit_clos == 1 && b->jit_self != NULL ? im_hold(M, JIT_OBJVAL(b->jit_self), JS_TAG_OBJECT) : IM_NONE;
     }
@@ -399,8 +400,8 @@ static uint64_t im_find_ent(JSJitImage *M, uint32_t no)
     case IE_YSITE:
         if (e->a >= no || !im_is_shape(M, e->a) || (v = im_get(M, e->a)) == IM_NONE)
             return IM_NONE;
-        s = (uint16_t)qjs_y_site_assign((JSShape *)(uintptr_t)v);
-        return s == 0 ? IM_NONE : e->x ? (uint64_t)(uintptr_t)&qjs_ysite[s] : (uint64_t)s;
+        s = (uint16_t)qjs_y_site_assign(ctx->rt->nursery, (JSShape *)(uintptr_t)v);
+        return s == 0 ? IM_NONE : e->x ? (uint64_t)(uintptr_t)&ctx->rt->nursery->site[s] : (uint64_t)s;
     default:
         return IM_NONE;
     }
@@ -480,7 +481,7 @@ static uint64_t im_get(JSJitImage *M, uint32_t e)
             char name[2][64];
             JSAtom a = M->ent[e].op == IE_PROP || M->ent[e].op == IE_GETTER || M->ent[e].op == IE_SETTER || M->ent[e].op == IE_SHADD ? im_atom(M, M->ent[e].b) : JS_ATOM_NULL;
 
-            fprintf(stderr, "jit: %s: entity %u, kind %u (%u, %u) %s is not there\n", JS_AtomGetStrRT(M->ctx->rt, name[0], 64, M->job->co->b->func_name), e,
+            JIT_SAY("jit: %s: entity %u, kind %u (%u, %u) %s is not there\n", JS_AtomGetStrRT(M->ctx->rt, name[0], 64, M->job->co->b->func_name), e,
                     M->ent[e].op, M->ent[e].a, M->ent[e].b, JS_AtomGetStrRT(M->ctx->rt, name[1], 64, a));
         }
     }
@@ -541,7 +542,7 @@ static int im_holds(JSJitImage *M, const uint32_t *f)
             if (M->ok[no] == 2 && rt->jit->stats > 2) {
                 char name[64];
 
-                fprintf(stderr, "jit: %s is another: code %d, constants %d, flags %x %x, arguments %u %u\n", JS_AtomGetStrRT(rt, name, sizeof(name), b->func_name),
+                JIT_SAY("jit: %s is another: code %d, constants %d, flags %x %x, arguments %u %u\n", JS_AtomGetStrRT(rt, name, sizeof(name), b->func_name),
                         s.d[0] == t->d[0], s.d[1] == t->d[1], s.flags, t->flags, s.nargs, t->nargs);
             }
         }
@@ -561,7 +562,7 @@ static int im_holds(JSJitImage *M, const uint32_t *f)
         a = im_atom(M, f[2]);
         q = f[3] != 0 ? im_obj(M, f[3]) : NULL;
         if (rt->jit->stats > 3 && p != NULL)
-            fprintf(stderr, "jit: link: entity %u op %u (%u, %u), class %u, prototype as wanted %d, own property %d\n", f[1], M->ent[f[1]].op, M->ent[f[1]].a, M->ent[f[1]].b, p->class_id,
+            JIT_SAY("jit: link: entity %u op %u (%u, %u), class %u, prototype as wanted %d, own property %d\n", f[1], M->ent[f[1]].op, M->ent[f[1]].a, M->ent[f[1]].b, p->class_id,
                     p->shape->proto == q, find_own_property(&pr, p, a) != NULL);
         return p != NULL && a != JS_ATOM_NULL && (f[3] == 0 || q != NULL) && p->shape->proto == q && find_own_property(&pr, p, a) == NULL &&
                watch_link(ctx, job->co, p, a);
@@ -716,8 +717,10 @@ static int im_place(JSJitImage *M, JSContext *ctx, JSFunctionBytecode *b, uint32
     uint32_t n, i, k, f[4];
     int ok = 1;
 
+#if QJS_JIT_DEBUG
     if (J->max >= 0 && M->ninst >= (uint32_t)J->max)      /* QJS_JIT_MAX: to find the piece that does something wrong */
         return 0;
+#endif
     if (M->whole[no] == 0)
         M->whole[no] = im_hash(im_hash(1, code, e->code_len), M->rec + e->rec_at, e->rec_len) == e->sum ? 1 : 2;
     if (M->whole[no] == 2) {
@@ -780,7 +783,7 @@ static int im_place(JSJitImage *M, JSContext *ctx, JSFunctionBytecode *b, uint32
                 char name[64], who[64];
                 JSAtom at = f[0] == IF_VALUE || f[0] == IF_LINK || f[0] == IF_GETTER || f[0] == IF_SETTER || f[0] == IF_TRANS ? im_atom(M, f[2]) : JS_ATOM_NULL;
 
-                fprintf(stderr, "jit: %s: fact %u about %u (kind %u), %u (%s), %u does not hold\n", JS_AtomGetStrRT(rt, who, sizeof(who), b->func_name), f[0], f[1],
+                JIT_SAY("jit: %s: fact %u about %u (kind %u), %u (%s), %u does not hold\n", JS_AtomGetStrRT(rt, who, sizeof(who), b->func_name), f[0], f[1],
                         f[1] < M->h->nent ? M->ent[f[1]].op : 0, f[2], at != JS_ATOM_NULL ? JS_AtomGetStrRT(rt, name, sizeof(name), at) : "", f[3]);
             }
         }
@@ -824,7 +827,7 @@ static int im_place(JSJitImage *M, JSContext *ctx, JSFunctionBytecode *b, uint32
     if (ok) {
         o->table = M->exec ? M->tab + e->tab_at / 8 : NULL;
 #if QJS_JIT_DEBUG
-        if (getenv("QJS_JIT_KEPT_COPY") != NULL)     /* as for the second instance of a function */
+        if (js_env("QJS_JIT_KEPT_COPY") != NULL)     /* as for the second instance of a function */
             o->table = NULL;
 #endif
         if (o->table != NULL && o->table[JJ_LINK_SELF] == 0) {
@@ -989,11 +992,11 @@ static void im_unmap(JSJit *J)
     if (M == NULL)
         return;
     if (J->stats && M->h != NULL) {
-        fprintf(stderr, "jit: %u pieces put in place, %u of them where they are mapped, %u attempts failed%s;", M->ninst, M->ninplace, M->nmiss,
+        JIT_SAY("jit: %u pieces put in place, %u of them where they are mapped, %u attempts failed%s;", M->ninst, M->ninplace, M->nmiss,
                 M->nbroken ? ", DAMAGED" : "");
         for (i = 0; i < countof(M->why); i++)
             if (M->why[i] != 0)
-                fprintf(stderr, i < IF_COUNT ? " fact %u: %u" : " entity %u: %u", i < IF_COUNT ? i : i - IF_COUNT, M->why[i]);
+                JIT_SAY(i < IF_COUNT ? " fact %u: %u" : " entity %u: %u", i < IF_COUNT ? i : i - IF_COUNT, M->why[i]);
         fputc('\n', stderr);
     }
     im_lessons_out(M);
@@ -1138,21 +1141,19 @@ static int im_map(JSJit *J, JSJitImage *M, int fd)
 }
 
 /* The first function of a context is there: the names of the file can be made atoms, and the layout compared. */
-static int im_ready(JSJit *J, JSContext *ctx)
+static int im_check(JSJit *J, JSContext *ctx)
 {
     JSJitImage *M = J->image;
     JJLayout lay;
     uint32_t i;
 
-    if (M->ready)
-        return M->ready == 1;
     M->ready = 2;
     im_layout(ctx, M->job);
     im_plain_layout(&lay, &M->job->lay);
     if (memcmp(&lay, &M->h->lay, sizeof(lay)) != 0) {
         for (i = 0; i < sizeof(lay) && ((uint8_t *)&lay)[i] == ((const uint8_t *)&M->h->lay)[i]; i++)
             ;
-        fprintf(stderr, "jit: the saved code was made for another engine or processor (%u)\n", i);
+        JIT_SAY("jit: the saved code was made for another engine or processor (%u)\n", i);
         return 0;
     }
     for (i = 0; i < M->h->natom; i++) {
@@ -1172,6 +1173,20 @@ static int im_ready(JSJit *J, JSContext *ctx)
     }
     M->ready = 1;
     return 1;
+}
+
+/* A file or unit that does not fit is as good as none: the compiler does the work, unless the host wants none. */
+static int im_ready(JSJit *J, JSContext *ctx)
+{
+    JSJitImage *M = J->image;
+
+    if (likely(M->ready))
+        return M->ready == 1;
+    if (im_check(J, ctx))
+        return 1;
+    if (!QJS_JIT_AHEAD && !J->ahead)
+        jit_compile_all(J);
+    return 0;
 }
 
 static void im_note_lesson(JSJitImage *M, uint64_t fn, uint32_t pc, uint32_t reason);
@@ -1342,7 +1357,7 @@ static void js_jit_image_fn(JSJit *J, JSFunctionBytecode *b)
 static void js_jit_image_open(JSRuntime *rt)
 {
     JSJit *J = rt->jit;
-    const char *in = QJS_JIT_AHEAD ? NULL : getenv("QJS_JIT_KEPT"), *out = QJS_JIT_AHEAD ? NULL : getenv("QJS_JIT_KEEP");
+    const char *in = QJS_JIT_AHEAD ? NULL : js_env("QJS_JIT_KEPT"), *out = QJS_JIT_AHEAD ? NULL : js_env("QJS_JIT_KEEP");
     int fd = -1;
 
     if (out != NULL) {
@@ -1363,7 +1378,7 @@ static void js_jit_image_open(JSRuntime *rt)
     if (J->image != NULL)
         J->image->rt = rt;
     if (J->image != NULL && !(in != NULL ? im_map(J, J->image, fd) : im_link_unit(J->image, &qjs_jit_unit))) {
-        fprintf(stderr, "jit: %s holds no code for this engine\n", in != NULL ? in : "the unit");
+        JIT_SAY("jit: %s holds no code for this engine\n", in != NULL ? in : "the unit");
         J->image->h = J->image->file != NULL ? J->image->h : NULL;
         if (J->image->h == NULL)
             J->image->code = NULL;
@@ -1372,8 +1387,10 @@ static void js_jit_image_open(JSRuntime *rt)
         im_unmap(J);
     }
     if (J->image != NULL)
-        J->image->only = getenv("QJS_JIT_KEPT_ONLY") != NULL || in == NULL;
-    if (J->image != NULL && J->image->only && (J->image->les_out = getenv("QJS_JIT_LESSONS")) != NULL)
+        J->image->only = js_env("QJS_JIT_KEPT_ONLY") != NULL || in == NULL;
+    if (js_env("QJS_JIT_KEPT_ONLY") != NULL)
+        J->ahead = 1;
+    if (J->image != NULL && J->image->only && (J->image->les_out = js_env("QJS_JIT_LESSONS")) != NULL)
         J->image->les = calloc(IM_LESSONS, sizeof(JSImLesson));
     if (fd >= 0)
         close(fd);

@@ -175,11 +175,26 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
                    offsetof(JSLookEntry, epoch) == 20 && offsetof(JSLookEntry, idx) == 24 && offsetof(JSLookEntry, kind) == 28 &&
                    sizeof(JSLookEntry) == 32 && JS_LOOK_BITS == JJ_LOOK_BITS && JS_LOOK_DATA == 0 && sizeof(JSProperty) == 8, "looked");
     l->off_rt_onechar = offsetof(JSRuntime, onechar);
+    l->off_rope_left = offsetof(JSStringRope, left);
+    l->off_rope_depth = offsetof(JSStringRope, depth);
     l->off_cfn = offsetof(JSObject, u.cfunc.c_function);
     l->off_cfn_magic = offsetof(JSObject, u.cfunc.magic);
     l->off_rt_classes = offsetof(JSRuntime, class_array);
     l->class_size = sizeof(JSClass);
     l->off_class_call = offsetof(JSClass, call);
+#if QJS_EMBED
+    l->off_hs_ctx = offsetof(QJSHostState, ctx);
+    l->off_hs_slot = offsetof(QJSHostState, ctx_slot);
+    l->off_hs_top = offsetof(QJSHostState, top);
+    l->off_hs_native = offsetof(QJSHostState, native_frame);
+    l->off_ctx_host = offsetof(JSContext, host_value);
+    l->off_host_data = offsetof(JSObject, u.host_data);
+    l->off_tpl_depth = offsetof(QJSHostTemplate, depth);
+    l->off_tpl_chain = offsetof(QJSHostTemplate, chain);
+    l->cls_host = JS_CLASS_HOST;
+    l->cls_host_data = JS_CLASS_HOST_DATA;
+    l->cls_host_fn = JS_CLASS_HOST_FUNCTION;
+#endif
     l->off_rt_frame = offsetof(JSRuntime, current_stack_frame);
     l->off_rt_cur = offsetof(JSRuntime, regvm_cur);
     l->off_rt_forin_shape = offsetof(JSRuntime, forin_shape);
@@ -467,7 +482,18 @@ static void js_jit_selfs_init(JSJit *J, JSContext *ctx)
         JS_FreeValueRT(ctx->rt, J->selfb[k]);
         J->selfb[k] = JS_UNDEFINED;
     }
-    arr = JS_Eval(ctx, js_jit_self_src, sizeof(js_jit_self_src) - 1, "<builtin>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT);
+    {
+#if JS_ENABLE_DEBUGGER
+        /* no debugger stops in the engine's own functions */
+        JSDebugTraceFunc *trace = ctx->debug_trace;
+
+        ctx->debug_trace = NULL;
+#endif
+        arr = JS_Eval(ctx, js_jit_self_src, sizeof(js_jit_self_src) - 1, "<builtin>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT);
+#if JS_ENABLE_DEBUGGER
+        ctx->debug_trace = trace;
+#endif
+    }
     if (JS_IsException(arr)) {
         JS_FreeValue(ctx, JS_GetException(ctx));
         return;
@@ -634,6 +660,8 @@ static int intrin_of(const JSObject *p)
     case JS_CFUNC_generic_magic:
         if (f == (const void *)js_math_min_max)
             return p->u.cfunc.magic ? JI_MAX : JI_MIN;
+        if (f == (const void *)js_bigint_asUintN)
+            return p->u.cfunc.magic ? JI_BIGINT : JI_BIGUINT;
         if (f == (const void *)js_array_push && p->u.cfunc.magic == 0)
             return JI_PUSH;
         if (f == (const void *)js_array_pop && p->u.cfunc.magic == 0)
@@ -678,30 +706,34 @@ static int intrin_of(const JSObject *p)
 /* What compiled code needs to make a plain object the way js_new_plain_object_ex does. */
 static void take_nursery(JSContext *ctx, JJLayout *l)
 {
+    YNursery *yn = ctx->rt->nursery;
     int i;
 
     l->y_cls = NULL;
     if (!JS_RELAXED_LOAD(y_interp_on) || !y_mine(ctx) || !qjs_y_region())
         return;                     /* it keeps the nursery to its end; whether there is one is the same from the first compile on */
-    l->y_cls = qjs_ycls;
-    l->y_site = qjs_ysite;
-    l->y_epoch = &qjs_y_ep48;
+    l->y_cls = yn->cls;
+    l->y_site = yn->site;
+    l->y_epoch = &yn->ep48;
     l->y_cls_size = sizeof(YCls);
     l->y_site_size = sizeof(YSite);
     l->off_y_bump = offsetof(YCls, bump);
     l->off_y_end = offsetof(YCls, end);
     l->off_y_pre = offsetof(YSite, pre);
     l->off_y_made = offsetof(YSite, made);
+    l->off_y_pad = offsetof(YSite, pad);
+    l->objsite = ctx->rt->jit->objsite;
+    l->nobjsite = countof(ctx->rt->jit->objsite);
     static_assert(Y_CLS_CELL == JJ_CLS_CELL, "the cells of captured variables");
     static_assert(Y_NCLS == JJ_NURSERY_CLASSES, "the compiler knows every size class of the nursery");
     for (i = 0; i < Y_NCLS; i++) {
-        l->y_stride[i] = qjs_ycls[i].ready ? qjs_ycls[i].stride : 0;
-        l->y_head[i] = qjs_ycls[i].hdrw - ((uint64_t)1 << 32);     /* nobody owns it: a register names it */
+        l->y_stride[i] = yn->cls[i].ready ? yn->cls[i].stride : 0;
+        l->y_head[i] = yn->cls[i].hdrw - ((uint64_t)1 << 32);     /* nobody owns it: a register names it */
     }
     for (i = 0; i < 4; i++) {
         uint32_t c = i < 3 ? 13 + (uint32_t)i : Y_CLS_CELL, bsi;
 
-        if (qjs_ycls[c].ready)
+        if (yn->cls[c].ready)
             continue;
         bsi = (uint32_t)arena_get_size_index(sizeof(JSMallocBlockHeader) + (i < 3 ? sizeof(JSObject) + (4 + 4 * i) * 8 : sizeof(JSVarRef)));
         l->y_stride[c] = arena_block_sizes[bsi];
@@ -717,7 +749,7 @@ static void take_nursery(JSContext *ctx, JJLayout *l)
     for (i = 1; i <= JJ_PLAIN_ROOM_MAX; i++) {
         uint32_t c = y_plain_cls(i), bsi = JS_RELAXED_LOAD(js_plain_obj_bsi[y_plain_cap(i)]);
 
-        if (qjs_ycls[c].ready || bsi >= JS_ARENA_BLOCK_SIZE_COUNT)
+        if (yn->cls[c].ready || bsi >= JS_ARENA_BLOCK_SIZE_COUNT)
             continue;
         l->y_stride[c] = arena_block_sizes[bsi];
         l->y_head[c] = (uint64_t)Y_CHUNK_IDX | (uint64_t)bsi << 16 | (uint64_t)JS_PLAIN_GCBYTE() << 24 | (uint64_t)Y_RCB << 32;
@@ -726,7 +758,7 @@ static void take_nursery(JSContext *ctx, JJLayout *l)
     for (i = 1; i <= JS_YARR_MAX; i++) {
         uint32_t c = 4 + (uint32_t)i, bsi;
 
-        if (qjs_ycls[c].ready)
+        if (yn->cls[c].ready)
             continue;
         bsi = (uint32_t)arena_get_size_index(sizeof(JSMallocBlockHeader) + ((sizeof(JSObject) + (1 + (size_t)i) * sizeof(JSValue) + JS_ARENA_ALIGN - 1) & ~(size_t)(JS_ARENA_ALIGN - 1)));
         l->y_stride[c] = arena_block_sizes[bsi];
@@ -791,7 +823,7 @@ static int32_t take_shape(JSContext *ctx, JSJitJob *job, JSShape *sh)
     s->nprops = (uint32_t)sh->prop_count;
     s->layout = (uint16_t)(sh->layout_id != 0 ? 1 : 0);
     s->psize = (uint32_t)sh->prop_size;
-    s->ysite = (uint16_t)qjs_y_site_assign(sh);
+    s->ysite = (uint16_t)qjs_y_site_assign(ctx->rt->nursery, sh);
     return (int32_t)in->nshapes++;
 }
 
@@ -897,7 +929,7 @@ static int32_t take_fn(JSContext *ctx, JSJitJob *job, JSFunctionBytecode *b, int
     if (in->nfns == JJ_MAX_FNS)
         return -1;
     if (in->nfns != 0) {
-        if (b->realm != ctx || b->is_lazy || b->regvm_code == NULL || b->regvm_len > (self == 1 ? JJ_INL_SELF : b->jit != NULL && b->jit->watched ? JJ_INL_WATCHED : self == 2 ? JJ_INL_CTOR : JJ_INL_MAX) || (!js_jit_light(b) && !jit_framable(b)) ||
+        if (b->has_stops || b->realm != ctx || b->is_lazy || b->regvm_code == NULL || b->regvm_len > (self == 1 ? JJ_INL_SELF : b->jit != NULL && b->jit->watched ? JJ_INL_WATCHED : self == 2 ? JJ_INL_CTOR : JJ_INL_MAX) || (!js_jit_light(b) && !jit_framable(b)) ||
             b->func_kind != JS_FUNC_NORMAL || b->arg_count > JJ_MAX_CALL_ARGS ||
             job->bytes > 10 * JJ_INL_TOTAL)
             return -1;
@@ -1034,7 +1066,7 @@ static void take_getter(JSContext *ctx, JSJitJob *job, JSObject *f, JJPicWay *w)
 
         if (c == (const void *)js_dataview_get_byteLength)
             w->nat = NK_VIEWLEN;
-        else if (c == (const void *)js_array_buffer_get_byteLength)     /* a detached buffer has the length 0 */
+        else if (c == (const void *)js_array_buffer_get_byteLength && !(QJS_EMBED && f->u.cfunc.magic == JS_CLASS_SHARED_ARRAY_BUFFER))     /* a detached buffer has the length 0 */
             w->nat = NK_FIELD | TA_I32 << 8, w->field = (uint32_t)f->u.cfunc.magic << 16 | (uint32_t)offsetof(JSArrayBuffer, byte_length);
     }
 }
@@ -1320,7 +1352,7 @@ static JSProperty *jit_global_slot(JSContext *ctx, JSJitJob *job, JSAtom atom, i
 
         if (prs == NULL)
             continue;
-        if ((prs->flags & JS_PROP_TMASK) || JS_IsUninitialized(pr->u.value) || !p->gv_watched)
+        if ((prs->flags & JS_PROP_TMASK) || JS_IsUninitialized(pr->u.value) || !p->gv_watched || p->is_exotic)
             return NULL;
         if (write)
             ctx->rt->jit->gvar[atom % JIT_GSEEN] = 1;
@@ -1544,6 +1576,55 @@ static bool jit_looks_at_this(const JSFunctionBytecode *b)
         regvm_code_has_op(ri, b->regvm_code, b->regvm_len, ROP_get_this_field2);
 }
 
+#if QJS_EMBED
+/* What compiled code needs for the entries with C types that the host function `p` has: those whose arguments all go into registers. */
+static void take_fast(JSContext *ctx, JSJitJob *job, const JSObject *p, JJCallee *c)
+{
+    const QJSHostFn *fn = p->u.host_fn.fn;
+    JJInput *in = &job->in;
+    uint32_t i, k;
+
+    _Static_assert((int)QJS_FAST_VOID == (int)JFT_VOID && (int)QJS_FAST_FLOAT32 == (int)JFT_F32 && (int)QJS_FAST_VALUE == (int)JFT_VALUE &&
+                   (int)QJS_FAST_OPTIONS == (int)JFT_OPTIONS, "the types have the same numbers");
+    if (fn == NULL || fn->n_fast == 0 || p->u.host_fn.realm != ctx || in->link)
+        return;
+    if (in->fasts == NULL && (in->fasts = jj_alloc(&in->arena, JJ_MAX_FAST * sizeof(JJFast))) == NULL)
+        return;
+    c->fast = (uint16_t)in->nfasts;
+    for (i = 0; i < fn->n_fast && in->nfasts < JJ_MAX_FAST; i++) {
+        const QJSFastFn *q = &fn->fast[i];
+        JJFast *f = &in->fasts[in->nfasts];
+        uint32_t ng = 0, nf = 0, ns = 0;
+        bool ok = q->address != NULL && q->n_args >= 1 && q->n_args <= countof(f->args) && q->args[0] == QJS_FAST_VALUE && q->result < QJS_FAST_POINTER &&
+            !(q->int64_as_bigint && (q->result == QJS_FAST_INT64 || q->result == QJS_FAST_UINT64));
+
+        for (k = 0; ok && k < q->n_args; k++) {
+            int t = q->args[k];
+
+            if (t == QJS_FAST_FLOAT32 || t == QJS_FAST_FLOAT64)
+                nf++;
+            else
+                ng++;
+            ns += t == QJS_FAST_ONE_BYTE_STRING;
+            ok = t > QJS_FAST_VOID && t <= QJS_FAST_OPTIONS && (t != QJS_FAST_OPTIONS || k + 1u == q->n_args) &&
+                !(q->int64_as_bigint && (t == QJS_FAST_INT64 || t == QJS_FAST_UINT64));
+            f->args[k] = (uint8_t)t;
+        }
+        if (!ok || ng > (JJ_X64 ? 6 : 8) || nf > 8 || JJ_FAST_AREA + 16 * ns > sizeof(JSStackFrame))
+            continue;
+        f->address = &q->address;
+        f->data = &fn->data;
+        f->receiver = fn->receiver;
+        f->depth = fn->receiver != NULL ? fn->receiver->depth : 0;
+        f->result = q->result;
+        f->n = q->n_args;
+        f->nvalues = (uint8_t)(q->n_args - 1 - (q->args[q->n_args - 1] == QJS_FAST_OPTIONS));
+        in->nfasts++;
+        c->nfast++;
+    }
+}
+#endif
+
 static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int ctor, JJCallee *c)
 {
     JSJit *J = ctx->rt->jit;
@@ -1579,6 +1660,10 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
     c->obj = t->fobj;
     c->nat = native_of(ctx, t->fobj);
     c->natnew = native_new_of(ctx, t->fobj);
+#if QJS_EMBED
+    if (!ctor && t->fobj->class_id == JS_CLASS_HOST_FUNCTION)
+        take_fast(ctx, job, t->fobj, c);
+#endif
     if (t->fobj->class_id != JS_CLASS_C_FUNCTION)
         return 1;
     c->intrin = (uint8_t)intrin_of(t->fobj);
@@ -1662,6 +1747,7 @@ static void take_calls(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *j
 /* What jit_young_function writes for a function object of `c`, for compiled code to do it in place. */
 static void young_clos(JJClos *o, JSContext *ctx, JSFunctionBytecode *c)
 {
+    YNursery *yn = ctx->rt->nursery;
     JSShape *sh = ctx->closure_shape[JS_FUNC_NORMAL * 2 + c->has_prototype];
     uint32_t cls = sh != NULL ? jit_young_class(ctx, c, sh) : 0;
     JSObject p;
@@ -1671,10 +1757,10 @@ static void young_clos(JJClos *o, JSContext *ctx, JSFunctionBytecode *c)
         return;                     /* a compiled unit may have its body */
 #endif
     if (cls == 0 || c->func_kind != JS_FUNC_NORMAL || sh->proto != object_or_null(ctx->class_proto[JS_CLASS_BYTECODE_FUNCTION]) ||
-        (c->y_site == 0 && y_site_n >= countof(qjs_ysite)))
+        (c->y_site == 0 && yn->site_n >= countof(yn->site)))
         return;
     if (c->y_site == 0)
-        c->y_site = (uint16_t)y_site_n++;
+        c->y_site = (uint16_t)yn->site_n++;
     memset(&p, 0, sizeof(p));
     p.extensible = true;
     p.is_constructor = c->has_prototype;
@@ -2057,6 +2143,9 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     job->lay.ctx = ctx;
     take_nursery(ctx, &job->lay);
     job->lay.p_global_obj = &ctx->global_obj;
+#if QJS_EMBED
+    job->lay.host_state = ctx->rt->embed.hs;
+#endif
     job->lay.no_text = ctx->rt->atom_array[JS_ATOM_empty_string];
     job->bytes = 0;
     job->globals = 0;
@@ -2234,7 +2323,7 @@ __attribute__((used, noinline)) void js_jit_where(JSRuntime *rt, JSRegRun *f)
         const JSJitFn *jf = b->jit;
 
         jit_log_name(rt->jit, stderr, b);
-        fprintf(stderr, " at %d, flags %x, entry %d, table %s, light %d, state %d, invalidated %d, failed %d, no entry %d, first %d\n", (int)(f->cap_ip - b->regvm_code), (unsigned)f->flags,
+        JIT_SAY(" at %d, flags %x, entry %d, table %s, light %d, state %d, invalidated %d, failed %d, no entry %d, first %d\n", (int)(f->cap_ip - b->regvm_code), (unsigned)f->flags,
                 b->jit_opt != NULL, f->jk == (const void *)regvm_threaded ? "plain" : f->jk == (const void *)regvm_base_table ? "base" : f->jk == (const void *)regvm_opt_table ? "opt" : f->jk == (const void *)regvm_prof_table ? "watch" : "other",
                 b->regvm_light, jf ? (int)jf->state : -1, jf ? (int)jf->ninval : 0, jf ? (int)jf->nfailed : 0, jf ? (int)jf->no_entry : 0, b->jit_first);
     }
@@ -2443,7 +2532,7 @@ static void jit_failed(JSRuntime *rt, JSJitCode *co, const char *why)
     if (J->stats > 1) {
         char name[64];
 
-        fprintf(stderr, "jit: no code for %s@%u%s: %s\n", JS_AtomGetStrRT(rt, name, sizeof(name), co->b->func_name), co->pc,
+        JIT_SAY("jit: no code for %s@%u%s: %s\n", JS_AtomGetStrRT(rt, name, sizeof(name), co->b->func_name), co->pc,
                 co->framed ? " (framed)" : "", why ? why : "?");
     }
     if (co->pc == 0 && !co->framed && jf->bare)
@@ -2510,7 +2599,7 @@ static void js_jit_finish(JSRuntime *rt, JSJitJob *job)
 
         for (i = 0; i < job->in.nfns; i++)
             blind += (job->in.fns[i].flags & (JFN_AOT | JFN_SELF)) == JFN_AOT;
-        fprintf(stderr, "jit: %s@%u%s: %d bytes of bytecode, %u functions (%u of %u taken along without a profile), %u bytes of code, %.2f ms, thrown away %u + %u times\n",
+        JIT_SAY("jit: %s@%u%s: %d bytes of bytecode, %u functions (%u of %u taken along without a profile), %u bytes of code, %.2f ms, thrown away %u + %u times\n",
                 JS_AtomGetStrRT(rt, name, sizeof(name), b->func_name), co->pc, co->framed ? " (framed)" : "", b->regvm_len, co->nfns, blind, job->in.nfns, co->len,
                 (double)job->ns / 1e6, b->jit->ninval, b->jit->ncold);
     }
