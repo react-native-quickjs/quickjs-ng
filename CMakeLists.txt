@@ -256,6 +256,7 @@ endif()
 #
 
 xoption(QJS_PROFILE_RECORD "Build an engine that records a profile of itself for QJS_PROFILE (Clang)" OFF)
+xoption(QJS_PROFILE_REQUIRED "Stop when QJS_PROFILE cannot be used" OFF)
 set(QJS_PROFILE "" CACHE FILEPATH "Recorded profile that guides the build of the engine (Clang)")
 xoption(QJS_ENV_VARS "Let variables of the environment (QJS_...) change the engine, for tests and measurements. One runs machine code from a file" OFF)
 if(QJS_ENV_VARS)
