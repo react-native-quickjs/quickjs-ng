@@ -104,7 +104,8 @@ for name in "$@"; do
             [ "$sys" != Linux ] || run "code linked into a program" linked;;
         embed*)
             basic -x tests/embed-excluded.txt
-            run "interface for hosts" "$b/embed-host-test$exe";;
+            run "interface for hosts" "$b/embed-host-test$exe"
+            run "memory, calls and WebAssembly of hosts" "$b/embed-mem-test$exe";;
         *) basic;;
     esac
     if [ "$name-$sys" = jit-Linux ]; then run "code linked into a program" linked; fi

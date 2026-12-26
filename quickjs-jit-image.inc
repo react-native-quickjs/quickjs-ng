@@ -505,6 +505,9 @@ static void im_plain_layout(JJLayout *o, const JJLayout *l)
     o->iter_plain = 0;              /* code that relies on it says so */
     o->fn_apply = NULL;
     o->slow_jumps = 0;              /* it makes code faster on some processors, and is right on all */
+#if QJS_EMBED
+    o->host_state = NULL;
+#endif
     o->ctx = o->step_out = o->p_stack_limit = o->p_zct_len = o->p_zct_nobj = o->p_zct_limit = o->p_global_obj = o->no_text = NULL;
     o->y_cls = o->y_cls != NULL ? (const void *)1 : NULL;
     o->y_site = o->y_epoch = NULL;

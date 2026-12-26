@@ -206,8 +206,24 @@ enum {
 enum { NK_NONE, NK_GENERIC, NK_GENERIC_MAGIC, NK_FUNC, NK_FUNC_MAGIC, NK_GETTER, NK_GETTER_MAGIC, NK_CLASS,
        NK_SETTER, NK_SETTER_MAGIC, NK_NEW, NK_NEW_MAGIC,          /* the last two: called by `new`, with the function as new.target */
        NK_VIEWLEN, /* of a getter: the bytes of a DataView that has some */
+       NK_FAST,    /* a host function, through an entry with C types if the values have them; from bit 16 its number in JJInput.fasts */
        NK_FIELD };                   /* not called: it reads a field, JJPicWay.field. Bits 8 to 15: what the field holds, TA_*, or TA_NONE for a byte that
                                         is a boolean */
+
+#if QJS_EMBED
+/* An entry with C types that a host function has (QJSFastFn of quickjs-embed.h, whose types have the same numbers). */
+enum { JFT_VOID, JFT_BOOL, JFT_U8, JFT_I32, JFT_U32, JFT_I64, JFT_U64, JFT_F32, JFT_F64, JFT_PTR, JFT_VALUE, JFT_STRING, JFT_OPTIONS };
+typedef struct JJFast {
+    const void *address;            /* where its address is kept */
+    const void *data;               /* the value the host gave the function */
+    const void *receiver;           /* the template `this` has to come from, or NULL */
+    uint32_t depth;                 /* of that */
+    uint8_t result, n, nvalues;     /* JFT_*; the C arguments; those of the call in JS, which come after `this` */
+    uint8_t args[14];
+} JJFast;
+#define JJ_MAX_FAST     256
+#define JJ_FAST_AREA    64          /* what such a call needs behind its arguments, without the strings */
+#endif
 
 typedef struct JJCallee {
     const void *obj;                /* the bytecode of a JS function, the function object of a native one */
@@ -233,6 +249,9 @@ typedef struct JJCallee {
     uint8_t selfargs, selfchk;      /* arguments the JS version is for, 2 and 3: reduce and reduceRight; it fills an array made before it starts (JH_ARR_PRISTINE) */
     const void *cfn;
     const JJTpl *tpl;               /* a field initializer that only defines constants; or NULL */
+#if QJS_EMBED
+    uint16_t fast, nfast;           /* a host function's entries with C types, in JJInput.fasts */
+#endif
     uint8_t used;
 } JJCallee;
 
@@ -394,6 +413,11 @@ typedef struct JJLayout {
     uint64_t y_word;                            /* the flags, class and kind of a plain object, without its room and the epoch */
     int32_t y_room_shift, off_flagword, off_fields;
     uint64_t canon_nan;
+#if QJS_EMBED
+    const void *host_state;
+    int32_t off_hs_ctx, off_hs_slot, off_hs_top, off_hs_native, off_ctx_host, off_host_data, off_tpl_depth, off_tpl_chain;
+    uint16_t cls_host, cls_host_data, cls_host_fn;
+#endif
     uint8_t has_sse41;
     uint8_t slow_jumps;             /* a processor that decodes the 32 bytes around a jump at their end anew each time */
     uint8_t ta_frozen;                          /* a buffer that cannot be written exists: stores into typed arrays ask the engine */
@@ -442,6 +466,10 @@ typedef struct JJInput {
     int32_t object_shape;           /* that of `{}`; -1: unknown */
     int32_t result_shape;           /* that of the { value, done } the engine makes; -1: unknown */
     struct JBWidenTab *widen;       /* loop variables that needed a wider form in an earlier try */
+#if QJS_EMBED
+    JJFast *fasts;                  /* room for JJ_MAX_FAST; NULL: there are none */
+    uint32_t nfasts;
+#endif
     int inline_total;               /* budget; cut when a first compile was too large */
     uint8_t count;                  /* 1: the code counts how often its blocks run; 2: that is known */
     double hot;                     /* with 2: how often a call has to run, for each byte of the function, to be worth its code */

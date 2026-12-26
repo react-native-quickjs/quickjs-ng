@@ -151,6 +151,7 @@ typedef struct JWModule {
     uint8_t seen;                                       /* all functions have been checked */
     uint32_t *sigs;                                     /* the run time's: the number of each type there, or NULL */
     void *code;                                         /* the run time's: the code there is for its functions */
+    void *shared;                                       /* the embedding interface's: who has the bytes instead, or NULL */
 } JWModule;
 
 /* ---- what code sees at run time ---- */

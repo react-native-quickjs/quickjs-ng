@@ -440,6 +440,7 @@ enum {
     JS_CLASS_HOST_FUNCTION,     /* u.host_fn */
     JS_CLASS_HOST_CALLABLE,
     JS_CLASS_HOST_CALLABLE_EXOTIC,
+    JS_CLASS_WASM_MEMORY,       /* WebAssembly.Memory, the same number in every runtime */
 #endif
 
     JS_CLASS_INIT_COUNT, /* last entry for predefined classes */
@@ -2840,6 +2841,10 @@ typedef struct JSArrayBuffer {
     struct list_head array_list;
     void *opaque;
     JSReallocArrayBufferDataFunc *realloc_func;
+#if QJS_EMBED
+    JSValue detach_key; /* who detaches it has to know this value */
+    bool counted; /* its bytes are part of malloc_size */
+#endif
 } JSArrayBuffer;
 
 typedef struct JSTypedArray {
@@ -3585,6 +3590,11 @@ static void js_for_in_iterator_mark(JSRuntime *rt, JSValueConst val,
                                 JS_MarkFunc *mark_func);
 static void js_regexp_finalizer(JSRuntime *rt, JSValueConst val);
 static void js_array_buffer_finalizer(JSRuntime *rt, JSValueConst val);
+#if QJS_EMBED
+static void js_array_buffer_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func);
+#else
+#define js_array_buffer_mark NULL
+#endif
 static void js_typed_array_finalizer(JSRuntime *rt, JSValueConst val);
 static void js_typed_array_mark(JSRuntime *rt, JSValueConst val,
                                 JS_MarkFunc *mark_func);
@@ -5606,7 +5616,7 @@ static JSClassShortDef const js_std_class_def[] = {
     { JS_ATOM_GeneratorFunction, js_bytecode_function_finalizer, js_bytecode_function_mark },  /* JS_CLASS_GENERATOR_FUNCTION */
     { JS_ATOM_ForInIterator, js_for_in_iterator_finalizer, js_for_in_iterator_mark },      /* JS_CLASS_FOR_IN_ITERATOR */
     { JS_ATOM_RegExp, js_regexp_finalizer, NULL },                              /* JS_CLASS_REGEXP */
-    { JS_ATOM_ArrayBuffer, js_array_buffer_finalizer, NULL },                   /* JS_CLASS_ARRAY_BUFFER */
+    { JS_ATOM_ArrayBuffer, js_array_buffer_finalizer, js_array_buffer_mark },   /* JS_CLASS_ARRAY_BUFFER */
     { JS_ATOM_SharedArrayBuffer, js_array_buffer_finalizer, NULL },             /* JS_CLASS_SHARED_ARRAY_BUFFER */
     { JS_ATOM_Uint8ClampedArray, js_typed_array_finalizer, js_typed_array_mark }, /* JS_CLASS_UINT8C_ARRAY */
     { JS_ATOM_Int8Array, js_typed_array_finalizer, js_typed_array_mark },       /* JS_CLASS_INT8_ARRAY */
@@ -133316,6 +133326,26 @@ static uint8_t const typed_array_size_log2[JS_TYPED_ARRAY_COUNT] = {
     1, 2, 3                 // Float16Array, Float32Array, Float64Array
 };
 
+/* Only the memory of one buffer is missing: a program can catch that and go on. */
+static JSValue js_throw_no_buffer_memory(JSContext *ctx)
+{
+    return JS_ThrowRangeError(ctx, "Array buffer allocation failed");
+}
+
+#if QJS_EMBED
+/* The memory of a buffer is a store (quickjs-embed-mem.inc), except where the program gave it with functions of its own. */
+static QJSStore *js_store_alloc(JSRuntime *rt, size_t len, const uint64_t *max_len, bool shared);
+static void *js_store_realloc(JSRuntime *rt, void *opaque, void *ptr, size_t size);
+static bool js_store_set_length(QJSStore *s, size_t len);
+static void js_buffer_count(JSRuntime *rt, int64_t change);
+static void js_buffer_sync(JSRuntime *rt, JSArrayBuffer *abuf);
+
+static inline QJSStore *js_buffer_store(const JSArrayBuffer *abuf)
+{
+    return abuf->realloc_func == js_store_realloc ? abuf->opaque : NULL;
+}
+#endif
+
 static JSValue js_array_buffer_constructor3(JSContext *ctx,
                                             JSValueConst new_target,
                                             uint64_t len, uint64_t *max_len,
@@ -133351,7 +133381,7 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
         JS_ThrowRangeError(ctx, "invalid max array buffer length");
         goto fail;
     }
-    if (alloc_flag && class_id == JS_CLASS_SHARED_ARRAY_BUFFER && max_len &&
+    if (!QJS_EMBED && alloc_flag && class_id == JS_CLASS_SHARED_ARRAY_BUFFER && max_len &&
         *max_len > len && !rt->sab_funcs.sab_alloc) {
         JS_ThrowTypeError(ctx,
                           "growable SharedArrayBuffer requires "
@@ -133372,16 +133402,27 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
             abuf->data = rt->sab_funcs.sab_alloc(rt->sab_funcs.sab_opaque,
                                                  max_int(sab_alloc_len, 1));
             if (!abuf->data)
-                goto fail;
+                goto no_memory;
             memset(abuf->data, 0, sab_alloc_len);
         } else {
             /* the allocation must be done after the object creation */
-            abuf->data = js_mallocz(ctx, max_int(len, 1));
+#if QJS_EMBED
+            QJSStore *s = js_store_alloc(rt, len, max_len, class_id == JS_CLASS_SHARED_ARRAY_BUFFER);
+
+            abuf->data = s ? JS_StoreData(s) : NULL;
+            realloc_func = js_store_realloc;
+            opaque = s;
+#else
+            abuf->data = js_mallocz_rt(rt, max_int(len, 1));
+#endif
             if (!abuf->data)
-                goto fail;
+                goto no_memory;
         }
     } else {
         if (class_id == JS_CLASS_SHARED_ARRAY_BUFFER &&
+#if QJS_EMBED
+            realloc_func != js_store_realloc &&
+#endif
             rt->sab_funcs.sab_dup) {
             rt->sab_funcs.sab_dup(rt->sab_funcs.sab_opaque, buf);
         }
@@ -133400,10 +133441,18 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
     abuf->shared = (class_id == JS_CLASS_SHARED_ARRAY_BUFFER);
     abuf->opaque = opaque;
     abuf->realloc_func = realloc_func;
+#if QJS_EMBED
+    abuf->detach_key = JS_UNDEFINED;
+    abuf->counted = alloc_flag && js_buffer_store(abuf) != NULL;
+    if (abuf->counted)
+        js_buffer_count(rt, len);
+#endif
     if (alloc_flag && buf)
         memcpy(abuf->data, buf, len);
     JS_SetOpaqueInternal(obj, abuf);
     return obj;
+ no_memory:
+    js_throw_no_buffer_memory(ctx);
  fail:
     JS_FreeValue(ctx, obj);
     js_free(ctx, abuf);
@@ -133541,6 +133590,14 @@ static void js_array_buffer_finalizer(JSRuntime *rt, JSValueConst val)
             p1->u.array.count = 0;
             p1->u.array.u.ptr = NULL;
         }
+#if QJS_EMBED
+        if (abuf->counted)
+            js_buffer_count(rt, -(int64_t)abuf->byte_length);
+        JS_FreeValueRT(rt, abuf->detach_key);
+        if (js_buffer_store(abuf)) {
+            JS_StoreUnref(abuf->opaque);
+        } else
+#endif
         if (abuf->shared && rt->sab_funcs.sab_free) {
             rt->sab_funcs.sab_free(rt->sab_funcs.sab_opaque, abuf->data);
         } else {
@@ -133613,6 +133670,9 @@ static JSValue js_array_buffer_get_byteLength(JSContext *ctx,
     JSArrayBuffer *abuf = JS_GetOpaque2(ctx, this_val, class_id);
     if (!abuf)
         return JS_EXCEPTION;
+#if QJS_EMBED
+    js_buffer_sync(ctx->rt, abuf);
+#endif
     /* return 0 if detached */
     return js_uint32(abuf->byte_length);
 }
@@ -133646,6 +133706,11 @@ void JS_DetachArrayBuffer(JSContext *ctx, JSValueConst obj)
 
     if (!abuf || abuf->detached)
         return;
+#if QJS_EMBED
+    if (abuf->counted)
+        js_buffer_count(ctx->rt, -(int64_t)abuf->byte_length);
+    abuf->counted = false;
+#endif
     if (abuf->realloc_func) {
         abuf->realloc_func(ctx->rt, abuf->opaque, abuf->data, 0);
         /* The backing data has been released. Do not release it again when
@@ -133807,6 +133872,10 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
     if (abuf->realloc_func == jw_buffer_release)
         return JS_ThrowTypeError(ctx, "cannot transfer the ArrayBuffer of a WebAssembly.Memory");
 #endif
+#if QJS_EMBED
+    if (!JS_IsUndefined(abuf->detach_key))
+        return JS_ThrowTypeError(ctx, "ArrayBuffer has a detach key");
+#endif
     pmax_len = NULL;
     if (magic == JS_ARRAY_BUFFER_TRANSFER) {
         if (array_buffer_is_resizable(abuf)) { // carry over maxByteLength
@@ -133825,6 +133894,17 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
     }
     bs = abuf->data;
     old_len = abuf->byte_length;
+#if QJS_EMBED
+    if (js_buffer_store(abuf) && (new_len != old_len || (!pmax_len && array_buffer_is_resizable(abuf)))) {
+        /* somebody else may have the store: it stays as it is */
+        ret = js_array_buffer_constructor2(ctx, JS_UNDEFINED, new_len, pmax_len, JS_CLASS_ARRAY_BUFFER);
+        if (JS_IsException(ret))
+            return ret;
+        memcpy(JS_VALUE_GET_OBJ(ret)->u.array_buffer->data, bs, min_int64(new_len, old_len));
+        JS_DetachArrayBuffer(ctx, this_val);
+        goto fini;
+    }
+#endif
     realloc_func = abuf->realloc_func;
     opaque = abuf->opaque;
     /* if length mismatch, realloc. Otherwise, use the same backing buffer. */
@@ -133837,7 +133917,7 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
             return JS_ThrowRangeError(ctx, "invalid array buffer length");
         new_bs = realloc_func(ctx->rt, opaque, bs, new_len);
         if (!new_bs)
-            return JS_ThrowOutOfMemory(ctx);
+            return js_throw_no_buffer_memory(ctx);
         bs = new_bs;
         if (new_len > old_len)
             memset(bs + old_len, 0, new_len - old_len);
@@ -133853,6 +133933,11 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
                                        JS_CLASS_ARRAY_BUFFER, bs,
                                        realloc_func, opaque,
                                        /*alloc_flag*/false);
+#if QJS_EMBED
+    if (!JS_IsException(ret))
+        JS_VALUE_GET_OBJ(ret)->u.array_buffer->counted = abuf->counted;
+    abuf->counted = false;
+#endif
 fini:
     if (magic == JS_ARRAY_BUFFER_TRANSFER_TO_IMMUTABLE) {
         if (JS_IsException(ret))
@@ -133887,6 +133972,9 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
         return JS_ThrowTypeErrorDetachedArrayBuffer(ctx);
     if (!array_buffer_is_resizable(abuf))
         return JS_ThrowTypeError(ctx, "array buffer is not resizable");
+#if QJS_EMBED
+    js_buffer_sync(ctx->rt, abuf);
+#endif
     len = new_len;
     if (len > abuf->max_byte_length) {
     bad_length:
@@ -133905,6 +133993,13 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
         // throw a TypeError in thread B as the spec says we should,
         // instead both threads get their own view of the backing memory,
         // 2 bytes big in A, and 1 byte big in B
+#if QJS_EMBED
+        // a store has the one length that all of its buffers follow
+        if (js_buffer_store(abuf) && !js_store_set_length(abuf->opaque, len))
+            goto bad_length;
+        if (abuf->counted)
+            js_buffer_count(ctx->rt, len - abuf->byte_length);
+#endif
         abuf->byte_length = len;
     } else {
         // the ArrayBuffer cannot be resizable without a way to resize it,
@@ -133913,9 +134008,15 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
         data = abuf->realloc_func(ctx->rt, abuf->opaque, abuf->data,
                                   max_int(len, 1));
         if (!data)
-            return JS_ThrowOutOfMemory(ctx);
+            return js_throw_no_buffer_memory(ctx);
         if (len > abuf->byte_length)
             memset(&data[abuf->byte_length], 0, len - abuf->byte_length);
+#if QJS_EMBED
+        if (js_buffer_store(abuf))
+            js_store_set_length(abuf->opaque, len);
+        if (abuf->counted)
+            js_buffer_count(ctx->rt, len - abuf->byte_length);
+#endif
         abuf->byte_length = len;
         abuf->data = data;
     }
@@ -139813,6 +139914,7 @@ static no_inline void js_debug_exception(JSContext *ctx)
 #include "quickjs-embed-code.inc"
 #include "quickjs-embed-errors.inc"
 #include "quickjs-embed-value.inc"
+#include "quickjs-embed-mem.inc"
 #endif
 #if QJS_JIT_TPL
 #pragma clang attribute pop
