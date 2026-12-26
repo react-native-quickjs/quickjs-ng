@@ -68,8 +68,8 @@
 #include <time.h>
 #include <math.h>
 
-#if defined(__linux__) && !defined(__wasi__)
-#include <pthread.h> /* pthread_getattr_np, for the default stack limit */
+#if (defined(__linux__) && !defined(__wasi__)) || defined(__APPLE__)
+#include <pthread.h> /* pthread_getattr_np and its like, for the default stack limit */
 #endif
 
 #include "cutils.h"
@@ -697,8 +697,9 @@ static inline __attribute__((always_inline)) void js_blk_take(JSArenaState *s, u
 
     s->cache[bsi] = next;
     s->cache_n[bsi]--;
-    __builtin_prefetch(next - 8, 1, 3);
-    __builtin_prefetch(next + 48, 1, 3);
+    /* a null pointer when it was the last; offsets are for numbers then, not for pointers */
+    __builtin_prefetch((void *)((uintptr_t)next - 8), 1, 3);
+    __builtin_prefetch((void *)((uintptr_t)next + 48), 1, 3);
 }
 
 /* Forward: the light-frame header prefix (defined near the register handlers). */
@@ -8244,6 +8245,7 @@ static size_t js_auto_stack_size(uintptr_t sp)
                 low = (uintptr_t)addr;
             pthread_attr_destroy(&attr);
         }
+#endif
     }
     if (low != 0 && sp > low) {
         size_t avail = sp - low, n;
@@ -9796,7 +9798,7 @@ static no_inline int string_buffer_realloc(StringBuffer *s, int new_len, int c)
         JS_ThrowRangeError(s->ctx, "invalid string length");
         return string_buffer_set_error(s);
     }
-    new_size = min_int(max_int(new_len, s->size * 3 / 2), JS_STRING_LEN_MAX);
+    new_size = min_int(max_int(new_len, s->size + s->size / 2), JS_STRING_LEN_MAX);
     if (!s->is_wide_char && c >= 0x100) {
         return string_buffer_widen(s, new_size);
     }
@@ -130217,6 +130219,10 @@ static void js_array_buffer_update_typed_arrays(JSArrayBuffer *abuf)
         if (p->class_id == JS_CLASS_DATAVIEW) {
             if (ta->track_rab && ta->offset < len)
                 ta->length = len - ta->offset;
+            if (abuf->detached) { /* the bytes are another buffer's now: compiled code finds none */
+                p->u.array.count = 0;
+                p->u.array.u.ptr = NULL;
+            }
             continue;
         }
         p->u.array.count = 0;
