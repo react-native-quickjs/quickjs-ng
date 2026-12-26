@@ -1328,7 +1328,7 @@ static JSProperty *jit_global_slot(JSContext *ctx, JSJitJob *job, JSAtom atom, i
 
         if (prs == NULL)
             continue;
-        if ((prs->flags & JS_PROP_TMASK) || JS_IsUninitialized(pr->u.value) || !p->gv_watched)
+        if ((prs->flags & JS_PROP_TMASK) || JS_IsUninitialized(pr->u.value) || !p->gv_watched || p->is_exotic)
             return NULL;
         if (write)
             ctx->rt->jit->gvar[atom % JIT_GSEEN] = 1;

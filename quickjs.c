@@ -293,6 +293,10 @@ static void js_closcyc_resolve(JSRuntime *rt);
 #endif
 
 /* Compile in the debugger trap, frame inspection and statement instrumentation. */
+#ifndef QJS_EMBED
+#define QJS_EMBED 0 /* the interface of quickjs-embed.h */
+#endif
+
 #ifndef JS_ENABLE_DEBUGGER
 #if QJS_AOT
 #define JS_ENABLE_DEBUGGER 0 /* the two cannot be combined */
@@ -430,6 +434,17 @@ enum {
     JS_CLASS_CALL_SITE,
     JS_CLASS_RAWJSON,
     JS_CLASS_ERROR_STACK,   /* u.opaque: JSErrorStackData, internal, never reaches JS */
+
+#if QJS_EMBED
+    /* of quickjs-embed.h, which says the numbers */
+    JS_CLASS_SCRIPT = 95,       /* u.opaque: JSScript, internal, never reaches JS */
+    JS_CLASS_HOST,
+    JS_CLASS_HOST_EXOTIC,
+    JS_CLASS_HOST_DATA,
+    JS_CLASS_HOST_FUNCTION,     /* u.host_fn */
+    JS_CLASS_HOST_CALLABLE,
+    JS_CLASS_HOST_CALLABLE_EXOTIC,
+#endif
 
     JS_CLASS_INIT_COUNT, /* last entry for predefined classes */
 };
@@ -812,6 +827,13 @@ typedef struct QJSAotSwitchTab {
     int32_t n, ok;
     struct { const void *key; int32_t idx; } e[];
 } QJSAotSwitchTab;
+
+#if QJS_EMBED
+#include "quickjs-embed-types.h"
+_Static_assert(JS_CLASS_ERROR_STACK < JS_CLASS_SCRIPT && JS_CLASS_HOST == QJS_CLASS_HOST && JS_CLASS_HOST_EXOTIC == QJS_CLASS_HOST_EXOTIC &&
+               JS_CLASS_HOST_DATA == QJS_CLASS_HOST_DATA && JS_CLASS_HOST_FUNCTION == QJS_CLASS_HOST_FUNCTION &&
+               JS_CLASS_HOST_CALLABLE == QJS_CLASS_HOST_CALLABLE && JS_CLASS_HOST_CALLABLE_EXOTIC == QJS_CLASS_HOST_CALLABLE_EXOTIC, "the classes have fixed numbers");
+#endif
 
 struct JSRuntime {
     JSWeakTab weak_tab;
@@ -1239,6 +1261,9 @@ struct JSRuntime {
 #if QJS_REGVM
     struct JSBaselineCall *baseline_call; /* the innermost call of js_call_baseline */
 #endif
+#if QJS_EMBED
+    JSEmbedRT embed;
+#endif
 };
 
 #if QJS_REGVM_RECORD
@@ -1518,6 +1543,10 @@ static void regvm_for_each_root_range(JSRuntime *rt, JSRegRootFn fn,
 {
     JSStackFrame *sf;
 
+#if QJS_EMBED
+    if (rt->embed.hs->top > rt->embed.hs->base)
+        fn(opaque, rt->embed.hs->base, (uint32_t)(rt->embed.hs->top - rt->embed.hs->base));
+#endif
 #if QJS_REGVM
     regvm_light_walk(regvm_light_head(rt->regvm_cur), fn, opaque);
 #endif
@@ -1953,6 +1982,14 @@ struct JSContext {
        counted reference, NULL: none yet): the next bind makes its object from it, with no shape lookup and no property adds. */
     JSShape *bind_shape;
     JSShape *settle_shape;  /* of the two functions a promise is settled with ({length, name}), made on first use */
+#if QJS_EMBED
+    JSValue host_value;         /* JS_SetContextHostValue */
+    JSValue old_globals;        /* an array of those it had: compiled code still names them */
+    JSValue promise_hooks[4];   /* JS_SetContextPromiseHooks */
+    struct QJSJobQueue *job_queue; /* NULL: the runtime's */
+    bool has_promise_hooks;
+    bool global_has_hooks;      /* no global variable of this context is cached */
+#endif
 
     /* LAST FIELD ON PURPOSE: 8 KB, allocated once per context. */
     JSGVCell gv_cells[JS_GV_CELL_SETS][JS_GV_CELL_WAYS]; /* zeroed */
@@ -1968,6 +2005,7 @@ typedef enum {
     JS_WEAK_REF_KIND_MAP,
     JS_WEAK_REF_KIND_WEAK_REF,
     JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY,
+    JS_WEAK_REF_KIND_CELL, /* of quickjs-embed.h */
 } JSWeakRefKindEnum;
 
 typedef struct JSWeakRefRecord {
@@ -1977,6 +2015,9 @@ typedef struct JSWeakRefRecord {
         struct JSMapRecord *map_record;
         struct JSWeakRefData *weak_ref_data;
         struct JSFinRecEntry *fin_rec_entry;
+#if QJS_EMBED
+        struct QJSWeakCell *cell;
+#endif
     } u;
 } JSWeakRefRecord;
 
@@ -2560,6 +2601,10 @@ typedef struct JSFunctionBytecode {
     uint8_t aot_layout_tries;   /* attempts the layout hook has made for this bytecode while rows of its digest were still unbuilt (see js_aot_layout_fn_hook) */
 #endif
     struct JSSourceText *source_text; /* what `source` points into (counted), or NULL: `source` is an allocation of its own */
+#if QJS_EMBED
+    struct JSObject *script; /* the object of the script it belongs to (counted), or NULL */
+    int script_pos;          /* where `source` starts in the script's text, in bytes */
+#endif
 } JSFunctionBytecode;
 
 /* The text of a source that was compiled, from its first function to the end of its last one. A function has the text of those inside it too, so
@@ -2567,6 +2612,9 @@ typedef struct JSFunctionBytecode {
 typedef struct JSSourceText {
     int ref_count;
     bool sparse; /* copies would take less: js_unshare_source_texts makes them */
+#if QJS_EMBED
+    bool kept; /* a script has it, whatever its functions need */
+#endif
     size_t len;
     size_t used; /* what the copies would take: the lengths of the functions that point here */
     const char *buf; /* and a 0: behind this structure, or the caller's (JS_EvalOwned) */
@@ -2664,6 +2712,9 @@ extern uint32_t js_aot_icount_n;
  * freed) releases the blob. */
 typedef struct JSLazySource {
     int ref_count;
+#if QJS_EMBED
+    struct JSSourceText *text; /* what the functions' positions in the script are positions in (counted), or NULL: the payload has the texts */
+#endif
     int unread; /* those that still have something to read: at 0 the payload and its tables go, and the atoms stay for the others */
     const uint8_t *buf; /* the payload; owned unless borrow_buf */
     size_t buf_len;
@@ -2836,6 +2887,12 @@ typedef struct JSAsyncFunctionData {
 } JSAsyncFunctionData;
 
 typedef struct JSReqModuleEntry {
+#if QJS_EMBED
+    int position, line, column; /* of the specifier; line and column start at 1, and a line of 0 says that it is not known */
+    JSValue specifier;          /* for the host: strings, made when the module is compiled */
+    JSValue *attribute_list;    /* key, value, ... */
+    int attribute_count;
+#endif
     JSAtom module_name;
     JSModuleDef *module; /* used using resolution */
     JSValue attributes; /* JS_UNDEFINED or an object containing the attributes as key/value */
@@ -2930,6 +2987,14 @@ struct JSModuleDef {
     bool eval_has_exception;
     JSValue eval_exception;
     JSValue meta_obj; /* for import.meta */
+#if QJS_EMBED
+    struct JSObject *script;       /* counted, or NULL */
+    JSAsyncFunctionData *running;  /* the body, once it was started with an `await` in it (counted) */
+    QJSSyntheticSteps *steps;      /* of a synthetic module */
+    void *steps_opaque;
+    JSContext *steps_context;      /* the one it is in, not counted */
+    JSValue steps_result;
+#endif
     JSValue private_value; /* private value for C modules */
 };
 
@@ -2939,6 +3004,9 @@ enum {
     JS_JOB_FOLLOW,              /* promise, thenable, its `then`: the promise takes on the outcome of the thenable. Has room for a reaction */
     JS_JOB_AWAIT,               /* a reaction, too: an async function goes on. It is what js_job_waiter gives, counted here, and argv[1] the outcome,
                                    which is there once the promise is settled. argc is 0 */
+#if QJS_EMBED
+    JS_JOB_HOST,                /* a function of the host. argc is 0, and argv holds the addresses of the function and of its data */
+#endif
 };
 
 typedef struct JSJobEntry {
@@ -2947,8 +3015,25 @@ typedef struct JSJobEntry {
     int argc;
     uint8_t kind;
     uint8_t is_reject;          /* of a reaction which is queued */
+#if QJS_EMBED
+    JSValue continuation;       /* what JS_GetContinuationData gives while it runs */
+#endif
     JSValue argv[];
 } JSJobEntry;
+
+#if QJS_EMBED
+#define JS_JOB_KEEPS_DATA(rt, e) ((e)->continuation = js_dup((rt)->embed.continuation))
+#define JS_JOB_DATA_FREE(rt, e) JS_FreeValueRT(rt, (e)->continuation)
+#define JS_PROMISES_WATCHED(rt) ((rt)->promise_hook != NULL || (rt)->embed.context_hooks != 0)
+#define JS_CONTEXT_PROMISE_EVENT(ctx, event, promise, parent) \
+    do { if (unlikely((ctx)->has_promise_hooks)) js_context_promise_event(ctx, event, promise, parent); } while (0)
+static __attribute__((noinline)) void js_context_promise_event(JSContext *ctx, int event, JSValueConst promise, JSValueConst parent);
+#else
+#define JS_JOB_KEEPS_DATA(rt, e) ((void)0)
+#define JS_JOB_DATA_FREE(rt, e) ((void)0)
+#define JS_PROMISES_WATCHED(rt) ((rt)->promise_hook != NULL)
+#define JS_CONTEXT_PROMISE_EVENT(ctx, event, promise, parent) ((void)0)
+#endif
 
 static inline JSAsyncFunctionData *js_job_waiter(const JSJobEntry *e)
 {
@@ -3127,6 +3212,14 @@ struct JSObject {
     union {
         void *opaque;
         struct JSBoundFunction *bound_function; /* JS_CLASS_BOUND_FUNCTION */
+#if QJS_EMBED
+        struct {                /* JS_CLASS_HOST_FUNCTION */
+            JSContext *realm;
+            const QJSHostFn *fn;
+            JSObject *owner;
+        } host_fn;
+        uint64_t host_data[3];  /* the other classes of quickjs-embed.h */
+#endif
         struct JSCFunctionDataRecord *c_function_data_record; /* JS_CLASS_C_FUNCTION_DATA */
         struct JSCClosureRecord *c_closure_record; /* JS_CLASS_C_CLOSURE */
         struct JSForInIterator *for_in_iterator; /* JS_CLASS_FOR_IN_ITERATOR */
@@ -3148,6 +3241,9 @@ struct JSObject {
             } u;
             uint8_t state;                      /* JSPromiseStateEnum */
             uint8_t is_handled;
+#if QJS_EMBED
+            uint8_t is_following;               /* it was resolved with a thenable */
+#endif
         } promise;
         struct JSPromiseFunctionData *promise_function_data; /* JS_CLASS_PROMISE_RESOLVE_FUNCTION, JS_CLASS_PROMISE_REJECT_FUNCTION */
         struct JSAsyncFromSyncIteratorData *async_from_sync_iterator_data; /* JS_CLASS_ASYNC_FROM_SYNC_ITERATOR */
@@ -4208,6 +4304,14 @@ JSValue JS_DupValueRT(JSRuntime *rt, JSValueConst v)
     return js_dup(v);
 }
 
+#if QJS_EMBED
+/* Asks the host for a higher memory limit when `size` more bytes pass it. */
+static __attribute__((noinline)) bool js_limit_moves(JSRuntime *rt, size_t size);
+#define JS_LIMIT_MOVES(rt, size) js_limit_moves(rt, size)
+#else
+#define JS_LIMIT_MOVES(rt, size) false
+#endif
+
 /* The rearm policy, shared by both collection sites. A collection costs live
    objects but only frees cyclic garbage, so one that reclaimed nothing can be
    delayed without retaining anything it would have freed; garbage produced
@@ -5155,7 +5259,7 @@ void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
 
     s = &rt->malloc_state;
     /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
-    if (unlikely(s->malloc_size + (count * size) > s->malloc_limit - 1))
+    if (unlikely(s->malloc_size + (count * size) > s->malloc_limit - 1) && !JS_LIMIT_MOVES(rt, count * size))
         return NULL;
 
     ptr = js_arena_calloc(rt, count, size);
@@ -5195,7 +5299,7 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
 
     s = &rt->malloc_state;
     /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
-    if (unlikely(s->malloc_size + size > s->malloc_limit - 1))
+    if (unlikely(s->malloc_size + size > s->malloc_limit - 1) && !JS_LIMIT_MOVES(rt, size))
         return NULL;
 
     if (!JS_ARENA_LARGE_BLOCKS_ONLY &&
@@ -5308,7 +5412,7 @@ void *js_realloc_rt(JSRuntime *rt, void *ptr, size_t size)
     old_size = js_arena_usable_size(rt, ptr);
     s = &rt->malloc_state;
     /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
-    if (s->malloc_size + size - old_size > s->malloc_limit - 1)
+    if (s->malloc_size + size - old_size > s->malloc_limit - 1 && !JS_LIMIT_MOVES(rt, size))
         return NULL;
 
     ptr = js_arena_realloc(rt, ptr, size);
@@ -5462,6 +5566,17 @@ static inline int is_digit(int c) {
 static inline int string_get(JSString *p, int idx) {
     return p->is_wide_char ? str16(p)[idx] : str8(p)[idx];
 }
+
+#if QJS_EMBED
+static void js_embed_init(JSRuntime *rt);
+static int js_embed_classes(JSRuntime *rt);
+static void js_embed_release(JSRuntime *rt);
+static void js_embed_context_gone(JSContext *ctx);
+static int js_embed_attention(JSContext *ctx);
+static bool js_embed_gc_begin(JSRuntime *rt);
+static void js_embed_gc_end(JSRuntime *rt);
+static void js_cell_dies(QJSWeakCell *cell);
+#endif
 
 typedef struct JSClassShortDef {
     JSAtom class_name;
@@ -5629,6 +5744,9 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     ms.malloc_size += rt->mf.js_malloc_usable_size(rt) + MALLOC_OVERHEAD;
     rt->malloc_state = ms;
     rt->current_exception = JS_UNINITIALIZED;
+#if QJS_EMBED
+    js_embed_init(rt);
+#endif
     js_arena_init(rt);
     rt->malloc_gc_threshold = GC_MIN_STEP;
     rt->gc_pace_streak_cap = JS_GC_PACE_STREAK_DEFAULT;
@@ -5710,6 +5828,10 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     rt->class_array[JS_CLASS_C_CLOSURE].call = js_call_c_closure;
     rt->class_array[JS_CLASS_BOUND_FUNCTION].call = js_call_bound_function;
     rt->class_array[JS_CLASS_GENERATOR_FUNCTION].call = js_call_generator_function;
+#if QJS_EMBED
+    if (js_embed_classes(rt))
+        goto fail;
+#endif
     if (init_shape_hash(rt))
         goto fail;
 #if QJS_DRC
@@ -5879,10 +6001,28 @@ static __attribute__((noinline)) void js_job_grow(JSRuntime *rt)
     rt->job_tail = n;
 }
 
+#if QJS_EMBED
+static inline void js_job_put(QJSJobQueue *q, JSJobEntry *e)
+{
+    e->next = NULL;
+    if (q->first == NULL)
+        q->first = e;
+    else
+        q->last->next = e;
+    q->last = e;
+}
+#endif
+
 static inline void js_job_queue(JSRuntime *rt, JSJobEntry *e)
 {
     assert(!rt->in_free);
     e->next = NULL;
+#if QJS_EMBED
+    if (unlikely(e->ctx->job_queue != NULL)) {
+        js_job_put(e->ctx->job_queue, e);
+        return;
+    }
+#endif
     if (rt->job_first == NULL)
         rt->job_first = e;
     else
@@ -5906,6 +6046,7 @@ static JSJobEntry *js_job_new(JSContext *ctx, int kind, int room, int argc, JSVa
     e->argc = argc;
     e->kind = kind;
     e->is_reject = 0;
+    JS_JOB_KEEPS_DATA(ctx->rt, e);
     for (i = 0; i < argc; i++)
         e->argv[i] = js_dup(argv[i]);
     return e;
@@ -6032,13 +6173,76 @@ static inline void js_jobs_ahead(JSRuntime *rt)
     }
 }
 
-int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
+#if QJS_EMBED
+static JSValue js_host_job(JSContext *ctx, JSJobEntry *e);
+#endif
+
+/* Runs a job that was taken off its queue, and frees it. */
+static int js_run_job(JSRuntime *rt, JSJobEntry *e, JSContext **pctx)
 {
-    JSContext *ctx;
-    JSJobEntry *e = rt->job_first;
+    JSContext *ctx = e->ctx;
     JSValue res;
     int i, ret;
     bool kept = false;
+#if QJS_EMBED
+    JSValue data = rt->embed.continuation;
+
+    rt->embed.continuation = js_dup(e->continuation);
+#endif
+
+    rt->job_depth++;
+    if (e->kind == JS_JOB_REACTION) {
+        res = js_promise_reaction_run(ctx, e);
+    } else if (e->kind == JS_JOB_AWAIT) {
+#if QJS_EMBED
+        JSValue promise = JS_UNDEFINED;
+
+        if (unlikely(ctx->has_promise_hooks)) {
+            promise = js_dup(js_job_waiter(e)->resolving_funcs[0]);
+            JS_CONTEXT_PROMISE_EVENT(ctx, JS_PROMISE_HOOK_BEFORE, promise, JS_UNDEFINED);
+        }
+#endif
+        res = js_async_function_continue(ctx, e) ? JS_UNDEFINED : JS_EXCEPTION;
+        kept = true;
+#if QJS_EMBED
+        if (unlikely(!JS_IsUndefined(promise))) {
+            JS_CONTEXT_PROMISE_EVENT(ctx, JS_PROMISE_HOOK_AFTER, promise, JS_UNDEFINED);
+            JS_FreeValue(ctx, promise);
+        }
+#endif
+    } else if (e->kind == JS_JOB_FOLLOW) {
+        res = js_promise_follow(ctx, e, &kept);
+#if QJS_EMBED
+    } else if (e->kind == JS_JOB_HOST) {
+        res = js_host_job(ctx, e);
+#endif
+    } else {
+        JSJobFunc *f;
+
+        memcpy(&f, &e->argv[e->argc], sizeof(f));
+        res = f(ctx, e->argc, vc(e->argv));
+    }
+    rt->job_depth--;
+    if (!kept) {
+        for (i = 0; i < e->argc; i++)
+            JS_FreeValue(ctx, e->argv[i]);
+        JS_JOB_DATA_FREE(rt, e);
+        js_free(ctx, e);
+    }
+#if QJS_EMBED
+    JS_FreeValueRT(rt, rt->embed.continuation);
+    rt->embed.continuation = data;
+#endif
+    ret = JS_IsException(res) ? -1 : 1;
+    JS_FreeValue(ctx, res);
+    js_end_job(rt);
+    *pctx = ctx;
+    return ret;
+}
+
+int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
+{
+    JSJobEntry *e = rt->job_first;
 
     if (e == NULL) {
         *pctx = NULL;
@@ -6063,32 +6267,7 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
         rt->job_head++;
         js_jobs_ahead(rt);
     }
-    ctx = e->ctx;
-    rt->job_depth++;
-    if (e->kind == JS_JOB_REACTION) {
-        res = js_promise_reaction_run(ctx, e);
-    } else if (e->kind == JS_JOB_AWAIT) {
-        res = js_async_function_continue(ctx, e) ? JS_UNDEFINED : JS_EXCEPTION;
-        kept = true;
-    } else if (e->kind == JS_JOB_FOLLOW) {
-        res = js_promise_follow(ctx, e, &kept);
-    } else {
-        JSJobFunc *f;
-
-        memcpy(&f, &e->argv[e->argc], sizeof(f));
-        res = f(ctx, e->argc, vc(e->argv));
-    }
-    rt->job_depth--;
-    if (!kept) {
-        for (i = 0; i < e->argc; i++)
-            JS_FreeValue(ctx, e->argv[i]);
-        js_free(ctx, e);
-    }
-    ret = JS_IsException(res) ? -1 : 1;
-    JS_FreeValue(ctx, res);
-    js_end_job(rt);
-    *pctx = ctx;
-    return ret;
+    return js_run_job(rt, e, pctx);
 }
 
 static inline uint32_t atom_get_free(const JSAtomStruct *p)
@@ -7213,12 +7392,16 @@ void JS_FreeRuntime(JSRuntime *rt)
         }
         for (i = 0; i < e->argc; i++)
             JS_FreeValueRT(rt, e->argv[i]);
+        JS_JOB_DATA_FREE(rt, e);
         js_free_rt(rt, e);
     }
     js_free_rt(rt, rt->job_tab);
     rt->job_tab = NULL;
     rt->job_cap = 0;
     js_release_targets(rt);
+#if QJS_EMBED
+    js_embed_release(rt);
+#endif
 
 #if QJS_AOT
     /* The unit's own caches hold counted references: its site callees and the
@@ -7649,6 +7832,12 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->error_back_trace = JS_UNDEFINED;
     ctx->error_prepare_stack = JS_UNDEFINED;
     ctx->error_stack_trace_limit = js_int32(10);
+#if QJS_EMBED
+    ctx->host_value = JS_UNDEFINED;
+    ctx->old_globals = JS_UNDEFINED;
+    for (i = 0; i < 4; i++)
+        ctx->promise_hooks[i] = JS_UNDEFINED;
+#endif
     init_list_head(&ctx->loaded_modules);
     js_random_bytes(&ctx->random_state, sizeof(ctx->random_state));
     // the state must be non zero
@@ -8307,8 +8496,8 @@ JSContext *JS_DupContext(JSContext *ctx)
 }
 
 /* used by the GC */
-static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
-                           JS_MarkFunc *mark_func)
+static void js_context_mark(JSRuntime *rt, JSContext *ctx,
+                            JS_MarkFunc *mark_func)
 {
     int i;
     struct list_head *el;
@@ -8322,6 +8511,12 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
 
     JS_MarkValue(rt, ctx->global_obj, mark_func);
     JS_MarkValue(rt, ctx->global_var_obj, mark_func);
+#if QJS_EMBED
+    JS_MarkValue(rt, ctx->host_value, mark_func);
+    JS_MarkValue(rt, ctx->old_globals, mark_func);
+    for (i = 0; i < 4; i++)
+        JS_MarkValue(rt, ctx->promise_hooks[i], mark_func);
+#endif
 
     JS_MarkValue(rt, ctx->throw_type_error, mark_func);
     JS_MarkValue(rt, ctx->eval_obj, mark_func);
@@ -8434,6 +8629,9 @@ static void js_release_context(JSContext *ctx)
 #endif
 
     js_free_modules(ctx, JS_FREE_MODULE_ALL);
+#if QJS_EMBED
+    js_embed_context_gone(ctx);
+#endif
 
     JS_FreeValue(ctx, ctx->global_obj);
     JS_FreeValue(ctx, ctx->global_var_obj);
@@ -11894,6 +12092,32 @@ static inline bool js_has_baseline(const JSFunctionBytecode *b)
    that is garbage only through a cycle is handled by
    js_gc_promote_all_code(). The default is traced: a missed demote costs
    speed, a missed promote would retain memory. */
+#if QJS_EMBED
+static inline JSScript *js_script_of(JSObject *p)
+{
+    return p->u.opaque;
+}
+#endif
+#if QJS_EMBED
+/* Whether the script can be a part of a cycle: then the collector has to see who holds it. Its values never change. */
+static bool js_script_has_refs(JSObject *script)
+{
+    JSScript *s = script ? js_script_of(script) : NULL;
+
+    return s != NULL && (JS_VALUE_GET_TAG(s->host_data) == JS_TAG_OBJECT || JS_VALUE_GET_TAG(s->name) == JS_TAG_OBJECT ||
+                         JS_VALUE_GET_TAG(s->source_map_url) == JS_TAG_OBJECT);
+}
+#endif
+#if QJS_EMBED
+/* `b`, which is just being made, belongs to the script whose functions are made now. */
+static inline void js_set_function_script(JSContext *ctx, JSFunctionBytecode *b)
+{
+    b->script = ctx->rt->embed.cur_script;
+    if (b->script)
+        js_dup(JS_MKPTR(JS_TAG_OBJECT, b->script));
+}
+#endif
+
 static int fnbc_is_acyclic(JSFunctionBytecode *b)
 {
     /* A lazily read body's inline constant pool stays zeroed (JS_TAG_INT 0)
@@ -11903,6 +12127,9 @@ static int fnbc_is_acyclic(JSFunctionBytecode *b)
     return (b->cpool_count == 0 || (b->is_lazy && !js_is_late(b))) &&
            b->objlit_tab == NULL &&
            b->ctor == NULL
+#if QJS_EMBED
+           && !js_script_has_refs(b->script)
+#endif
 #if !QJS_REGVM
            && b->ic_table == NULL
 #else
@@ -16589,6 +16816,10 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
             }
             if (b->realm)
                 mark_func(rt, &b->realm->header);
+#if QJS_EMBED
+            if (b->script)
+                mark_func(rt, &b->script->header);
+#endif
             if (b->objlit_tab) {
                 uint32_t oi;
                 for (oi = 0; oi < b->objlit_count; oi++) {
@@ -16688,7 +16919,7 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
     case JS_GC_OBJ_TYPE_JS_CONTEXT:
         {
             JSContext *ctx = (JSContext *)gp;
-            JS_MarkContext(rt, ctx, mark_func);
+            js_context_mark(rt, ctx, mark_func);
         }
         break;
     default:
@@ -17569,7 +17800,21 @@ static void js_unshare_source_texts(JSRuntime *rt)
     }
 }
 
+static void js_run_gc1(JSRuntime *rt, bool young);
 static void js_run_gc(JSRuntime *rt, bool young)
+{
+#if QJS_EMBED
+    bool told = !young && js_embed_gc_begin(rt);
+
+    js_run_gc1(rt, young);
+    if (told)
+        js_embed_gc_end(rt);
+#else
+    js_run_gc1(rt, young);
+#endif
+}
+
+static void js_run_gc1(JSRuntime *rt, bool young)
 {
     uint64_t t0 = 0;
     size_t sz0 = rt->malloc_state.malloc_size;
@@ -19335,6 +19580,10 @@ JSValue JS_ThrowOutOfMemory(JSContext *ctx)
         rt->in_out_of_memory = true;
         rt->malloc_state.malloc_limit = 0;
         JS_ThrowInternalError(ctx, "out of memory");
+#if QJS_EMBED
+        if (rt->embed.has_gc_hooks && rt->embed.gc.out_of_memory)
+            rt->embed.gc.out_of_memory(rt, rt->embed.gc.opaque);
+#endif
         rt->malloc_state.malloc_limit = limit;
         rt->in_out_of_memory = false;
     }
@@ -19432,6 +19681,10 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
     ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
+#if QJS_EMBED
+    if (unlikely(JS_RELAXED_LOAD(rt->embed.attention) != 0) && js_embed_attention(ctx))
+        return -1;
+#endif
 #if QJS_JIT
     if (rt->jit != NULL && js_jit_on_poll(ctx))
         return 0;               /* a poll of the compiler's, more often than the embedder's handler is asked */
@@ -20034,6 +20287,35 @@ static int JS_AutoInitProperty(JSContext *ctx, JSObject *p, JSAtom prop,
     return 0;
 }
 
+#if QJS_EMBED
+/* Does the host want to be asked about the properties of `p`? An operation on the real properties of one object says no once (JSEmbedRT.real), and
+   while a context is set up its global object says no. */
+static inline bool js_hooks_on(JSRuntime *rt, JSObject *p)
+{
+    if (rt->embed.setup == p)
+        return false;
+    if (rt->embed.real == p) {
+        rt->embed.real = NULL;
+        return false;
+    }
+    return true;
+}
+#define JS_HOOKED(rt, p) (unlikely((p)->class_id == JS_CLASS_HOST_EXOTIC || (p)->class_id == JS_CLASS_HOST_CALLABLE_EXOTIC) && js_hooks_on(rt, p))
+#define JS_GLOBAL_HOOKED(ctx) unlikely((ctx)->global_has_hooks)
+/* The answer of the host: 0 none, 1, -1 with an exception, 2 where that is a refusal */
+static int js_hook_get(JSContext *ctx, JSObject *p, JSAtom prop, JSValueConst receiver, JSValue *out);
+static int js_hook_set(JSContext *ctx, JSObject *p, JSAtom prop, JSValueConst val, JSValueConst receiver, bool strict);
+static int js_hook_own(JSContext *ctx, JSObject *p, JSAtom prop, JSPropertyDescriptor *desc, int *pflags);
+static int js_hook_define(JSContext *ctx, JSObject *p, JSAtom prop, JSValueConst val, JSValueConst getter, JSValueConst setter, int flags);
+static int js_hook_delete(JSContext *ctx, JSObject *p, JSAtom prop);
+static int js_hook_names(JSContext *ctx, JSObject *p, int flags, JSPropertyEnum **tab, uint32_t *n);
+static JSValue js_embed_new_global(JSContext *ctx);
+static int js_embed_set_global(JSContext *ctx, JSAtom prop, JSValue val, int strict);
+#else
+#define JS_HOOKED(rt, p) 0
+#define JS_GLOBAL_HOOKED(ctx) 0
+#endif
+
 #if QJS_REGVM && QJS_REGVM_THREAD && QJS_REGVM_RECORD
 static bool regvm_trivial_getter(JSRuntime *rt, JSFunctionBytecode *cb);
 static inline int regvm_trivial_getter_read(JSContext *ctx, JSObject *ro, JSObject *g, JSFunctionBytecode *cb, JSValue *pv);
@@ -20099,6 +20381,16 @@ static JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
     }
 
     for(;;) {
+#if QJS_EMBED
+        if (JS_HOOKED(ctx->rt, p)) {
+            JSValue v;
+            int r = js_hook_get(ctx, p, prop, this_obj, &v);
+
+            if (r != 0)
+                return r < 0 ? JS_EXCEPTION : v;
+        }
+#endif
+    real:
         prs = find_own_property(&pr, p, prop);
         if (prs) {
             /* found */
@@ -20135,7 +20427,7 @@ static JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
                     /* Instantiate property and retry */
                     if (JS_AutoInitProperty(ctx, p, prop, pr, prs))
                         return JS_EXCEPTION;
-                    continue;
+                    goto real;
                 }
             } else {
                 return js_dup(pr->u.value);
@@ -20500,6 +20792,11 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
     exotic_keys_count = 0;
     exotic_count = 0;
     tab_exotic = NULL;
+#if QJS_EMBED
+    if (JS_HOOKED(ctx->rt, p) && js_hook_names(ctx, p, flags, &tab_exotic, &exotic_count) < 0)
+        return -1;
+    exotic_keys_count = exotic_count;
+#endif
     sh = p->shape;
     for(i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
         atom = prs->atom;
@@ -20707,6 +21004,14 @@ static int JS_GetOwnPropertyInternal2(JSContext *ctx, JSPropertyDescriptor *desc
     JSProperty *pr;
     int flags_only = (desc == NULL && pflags != NULL);
 
+#if QJS_EMBED
+    if (JS_HOOKED(ctx->rt, p)) {
+        int r = js_hook_own(ctx, p, prop, desc, pflags);
+
+        if (r != 0)
+            return r;
+    }
+#endif
 retry:
     prs = find_own_property(&pr, p, prop);
     if (prs) {
@@ -21481,6 +21786,14 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
     uint32_t lpr_idx;
     intptr_t h, h1;
 
+#if QJS_EMBED
+    if (JS_HOOKED(ctx->rt, p)) {
+        int r = js_hook_delete(ctx, p, atom);
+
+        if (r != 0)
+            return r == 2 ? false : r;
+    }
+#endif
  redo:
     sh = p->shape;
     h1 = hash_atom(atom, sh->prop_hash_mask);
@@ -22525,6 +22838,13 @@ static void js_free_desc(JSContext *ctx, JSPropertyDescriptor *desc)
    the new property is not added and an error is raised.
    'obj' must be an object when obj != this_obj.
    */
+#if QJS_EMBED
+static inline bool js_throws_refusal(JSContext *ctx, int flags)
+{
+    return (flags & JS_PROP_THROW) || ((flags & JS_PROP_THROW_STRICT) && is_strict_mode(ctx));
+}
+#endif
+
 static int JS_SetPropertyInternal2(JSContext *ctx, JSValueConst obj, JSAtom prop,
                                    JSValue val, JSValueConst this_obj, int flags)
 {
@@ -22553,7 +22873,7 @@ static int JS_SetPropertyInternal2(JSContext *ctx, JSValueConst obj, JSAtom prop
         p1 = JS_VALUE_GET_OBJ(obj);
         if (p == p1)
             break;
-        goto retry2;
+        goto prototype_lookup;
     default:
         if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
             obj = JS_GetPrototypePrimitive(ctx, obj);
@@ -22564,6 +22884,17 @@ static int JS_SetPropertyInternal2(JSContext *ctx, JSValueConst obj, JSAtom prop
         goto prototype_lookup;
     }
 
+#if QJS_EMBED
+    if (JS_HOOKED(ctx->rt, p1)) {
+        ret = js_hook_set(ctx, p1, prop, val, this_obj, js_throws_refusal(ctx, flags));
+        if (ret == 2) {
+            ret = JS_ThrowTypeErrorReadOnly(ctx, flags, prop);
+            goto done;
+        }
+        if (ret != 0)
+            goto done;
+    }
+#endif
 retry:
     prs = find_own_property(&pr, p1, prop);
     if (prs) {
@@ -22713,6 +23044,19 @@ retry:
     prototype_lookup:
         if (!p1)
             break;
+#if QJS_EMBED
+        if (JS_HOOKED(ctx->rt, p1)) {
+            /* it is not the object that is written to: what counts is whether the property is there and can be written */
+            ret = js_hook_own(ctx, p1, prop, NULL, &desc_flags);
+            if (ret < 0)
+                goto fail;
+            if (ret) {
+                if (!(desc_flags & (JS_PROP_WRITABLE | JS_PROP_GETSET)))
+                    goto read_only_prop;
+                break;
+            }
+        }
+#endif
 
     retry2:
         prs = find_own_property(&pr, p1, prop);
@@ -24293,6 +24637,15 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
         return -1;
     }
     p = JS_VALUE_GET_OBJ(this_obj);
+#if QJS_EMBED
+    if (JS_HOOKED(ctx->rt, p)) {
+        res = js_hook_define(ctx, p, prop, val, getter, setter, flags | (js_throws_refusal(ctx, flags) ? JS_PROP_THROW : 0));
+        if (res == 2)
+            return JS_ThrowTypeErrorOrFalse(ctx, flags, "cannot define property");
+        if (res != 0)
+            return res;
+    }
+#endif
 
  redo_prop_update:
     prs = find_own_property(&pr, p, prop);
@@ -25027,6 +25380,8 @@ static JSValue JS_GetGlobalVar(JSContext *ctx, JSAtom prop,
         }
     }
 
+    if (JS_GLOBAL_HOOKED(ctx))
+        goto slow;
     /* fast path */
     p = JS_VALUE_GET_OBJ(ctx->global_obj);
     prs = find_own_property(&pr, p, prop);
@@ -25037,6 +25392,7 @@ static JSValue JS_GetGlobalVar(JSContext *ctx, JSAtom prop,
             return js_dup(pr->u.value);
         }
     }
+ slow:
     return JS_GetPropertyInternal(ctx, ctx->global_obj, prop,
                                  ctx->global_obj, throw_ref_error);
 }
@@ -25127,6 +25483,10 @@ static inline int JS_SetGlobalVarS(JSContext *ctx, JSAtom prop, JSValue val,
         }
     }
 
+#if QJS_EMBED
+    if (JS_GLOBAL_HOOKED(ctx))
+        return js_embed_set_global(ctx, prop, val, strict);
+#endif
     p = JS_VALUE_GET_OBJ(ctx->global_obj);
     prs = find_own_property(&pr, p, prop);
     if (prs) {
@@ -57596,6 +57956,10 @@ JSValue JS_Call(JSContext *ctx, JSValueConst func_obj, JSValueConst this_obj,
                 int argc, JSValueConst *argv)
 {
     JSValue res;
+#if QJS_EMBED
+    if (unlikely(JS_RELAXED_LOAD(ctx->rt->embed.attention) != 0) && js_embed_attention(ctx))
+        return JS_EXCEPTION;
+#endif
 #if QJS_JIT
     res = js_call_code(ctx, func_obj, this_obj, argc, argv);
     if (likely(!JS_IsUninitialized(res))) {
@@ -57705,6 +58069,11 @@ static JSContext *JS_GetFunctionRealm(JSContext *ctx, JSValueConst func_obj)
     case JS_CLASS_C_FUNCTION:
         realm = p->u.cfunc.realm;
         break;
+#if QJS_EMBED
+    case JS_CLASS_HOST_FUNCTION:
+        realm = p->u.host_fn.realm;
+        break;
+#endif
     case JS_CLASS_BYTECODE_FUNCTION:
     case JS_CLASS_GENERATOR_FUNCTION:
     case JS_CLASS_ASYNC_FUNCTION:
@@ -59219,6 +59588,9 @@ static JSJobEntry *js_async_function_wait(JSContext *ctx, JSAsyncFunctionData *s
         e = *s->job;
         *s->job = NULL;
         s->job = NULL;
+#if QJS_EMBED
+        set_value(ctx, &e->continuation, js_dup(ctx->rt->embed.continuation));
+#endif
         return e;
     }
     e = js_malloc(ctx, sizeof(*e) + 2 * sizeof(JSValue));
@@ -59228,6 +59600,7 @@ static JSJobEntry *js_async_function_wait(JSContext *ctx, JSAsyncFunctionData *s
     e->argc = 0;
     e->kind = JS_JOB_AWAIT;
     e->is_reject = 0;
+    JS_JOB_KEEPS_DATA(ctx->rt, e);
     memcpy(&e->argv[0], &s, sizeof(s));
     JS_REF_COUNT(s)++;
     return e;
@@ -59279,7 +59652,7 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
 
             /* await */
             JS_FreeValue(ctx, func_ret); /* not used */
-            if (!JS_IsObject(value) && ctx->rt->promise_hook == NULL) {
+            if (!JS_IsObject(value) && !JS_PROMISES_WATCHED(ctx->rt)) {
                 /* nobody sees the settled promise this would make: the function goes on in a job as if there were one */
                 e = js_async_function_wait(ctx, s);
                 if (e == NULL) {
@@ -59332,6 +59705,7 @@ static bool js_async_function_continue(JSContext *ctx, JSJobEntry *e)
     ok = js_async_function_resume(ctx, s);
     if (e != NULL) {
         s->job = NULL;
+        JS_JOB_DATA_FREE(ctx->rt, e);
         js_free(ctx, e);
         js_async_function_free(ctx->rt, s);
     }
@@ -59408,7 +59782,7 @@ static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
         return JS_EXCEPTION;
 #ifdef REGVM_DELEGATE_CALL
     /* a promise hook is told of the promise before the body runs */
-    if (regvm_gen_kind(b) >= 2 && ctx->rt->promise_hook == NULL)
+    if (regvm_gen_kind(b) >= 2 && !JS_PROMISES_WATCHED(ctx->rt))
         return js_async_function_call_plain(ctx, func_obj, this_obj, argc, argv);
 #endif
     room = async_func_size(b, argc);
@@ -59438,6 +59812,17 @@ static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
         return JS_EXCEPTION;
     }
     s->is_active = true;
+#if QJS_EMBED
+    if (unlikely(ctx->rt->embed.module_starts != NULL)) {
+        JSModuleDef *m = ctx->rt->embed.module_starts;
+
+        ctx->rt->embed.module_starts = NULL;
+        if (m->running == NULL) {
+            m->running = s;
+            JS_REF_COUNT(s)++;
+        }
+    }
+#endif
     /* the body runs immediately (up to the first await), so the frame must
        already know its owning coroutine to root captured locals */
     s->func_state.frame.cur_gc_obj = &s->header;
@@ -60283,6 +60668,9 @@ typedef struct JSFunctionDef {
     DynBuf pc2line;
 
     JSSourceText *source_text; /* the copy that the functions keep, and what of the parsed text it starts with. Set when they are made. */
+#if QJS_EMBED
+    const char *script_start; /* where the script's text would start, if the text that is parsed is a part of it */
+#endif
     const char *source_start;
 
     JSModuleDef *module; /* != NULL when parsing a module */
@@ -70966,9 +71354,16 @@ static JSModuleDef *js_new_module_def(JSContext *ctx, JSAtom name)
     m->resolving_funcs[1] = JS_UNDEFINED;
     m->private_value = JS_UNDEFINED;
     m->attributes = JS_UNDEFINED;
+#if QJS_EMBED
+    m->steps_result = JS_UNDEFINED;
+#endif
     list_add_tail(&m->link, &ctx->loaded_modules);
     return m;
 }
+
+#if QJS_EMBED
+static void js_embed_module_gone(JSContext *ctx, JSModuleDef *m);
+#endif
 
 static void js_mark_module_def(JSRuntime *rt, JSModuleDef *m,
                                JS_MarkFunc *mark_func)
@@ -70997,6 +71392,13 @@ static void js_mark_module_def(JSRuntime *rt, JSModuleDef *m,
     JS_MarkValue(rt, m->resolving_funcs[1], mark_func);
     JS_MarkValue(rt, m->private_value, mark_func);
     JS_MarkValue(rt, m->attributes, mark_func);
+#if QJS_EMBED
+    if (m->script)
+        mark_func(rt, &m->script->header);
+    if (m->running)
+        mark_func(rt, &m->running->header);
+    JS_MarkValue(rt, m->steps_result, mark_func);
+#endif
 }
 
 static void js_free_module_def(JSContext *ctx, JSModuleDef *m)
@@ -71009,8 +71411,17 @@ static void js_free_module_def(JSContext *ctx, JSModuleDef *m)
         JSReqModuleEntry *rme = &m->req_module_entries[i];
         JS_FreeAtom(ctx, rme->module_name);
         JS_FreeValue(ctx, rme->attributes);
+#if QJS_EMBED
+        JS_FreeValue(ctx, rme->specifier);
+        while (rme->attribute_count > 0)
+            JS_FreeValue(ctx, rme->attribute_list[--rme->attribute_count]);
+        js_free(ctx, rme->attribute_list);
+#endif
     }
     js_free(ctx, m->req_module_entries);
+#if QJS_EMBED
+    js_embed_module_gone(ctx, m);
+#endif
 
     for(i = 0; i < m->export_entries_count; i++) {
         JSExportEntry *me = &m->export_entries[i];
@@ -71073,6 +71484,12 @@ static int add_req_module_entry(JSContext *ctx, JSModuleDef *m,
     rme->module_name = JS_DupAtom(ctx, module_name);
     rme->module = NULL;
     rme->attributes = js_dup(attributes);
+#if QJS_EMBED
+    rme->position = rme->line = rme->column = 0;
+    rme->specifier = JS_UNDEFINED;
+    rme->attribute_list = NULL;
+    rme->attribute_count = 0;
+#endif
     return i;
 }
 
@@ -72483,6 +72900,11 @@ JSAtom JS_GetModuleName(JSContext *ctx, JSModuleDef *m)
     return JS_DupAtom(ctx, m->module_name);
 }
 
+#if QJS_EMBED
+static int js_embed_import_meta(JSContext *ctx, JSModuleDef *m, JSValueConst meta);
+static JSModuleDef *js_embed_running_module(JSContext *ctx);
+#endif
+
 JSValue JS_GetImportMeta(JSContext *ctx, JSModuleDef *m)
 {
     JSValue obj;
@@ -72493,6 +72915,10 @@ JSValue JS_GetImportMeta(JSContext *ctx, JSModuleDef *m)
         if (JS_IsException(obj))
             return JS_EXCEPTION;
         m->meta_obj = obj;
+#if QJS_EMBED
+        if (ctx->rt->embed.meta_hook && js_embed_import_meta(ctx, m, obj))
+            return JS_EXCEPTION;
+#endif
     }
     return js_dup(obj);
 }
@@ -72502,6 +72928,11 @@ static JSValue js_import_meta(JSContext *ctx)
     JSAtom filename;
     JSModuleDef *m;
 
+#if QJS_EMBED
+    m = js_embed_running_module(ctx);
+    if (m)
+        return JS_GetImportMeta(ctx, m);
+#endif
     filename = JS_GetScriptOrModuleName(ctx, 0);
     if (filename == JS_ATOM_NULL)
         goto fail;
@@ -72683,6 +73114,10 @@ static JSValue js_dynamic_import_job(JSContext *ctx,
     return JS_UNDEFINED;
 }
 
+#if QJS_EMBED
+static JSValue js_embed_import(JSContext *ctx, JSValueConst specifier, JSValueConst attributes);
+#endif
+
 static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
                                  JSValueConst options)
 {
@@ -72765,6 +73200,16 @@ static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
     args[0] = resolving_funcs[0];
     args[1] = resolving_funcs[1];
     args[2] = basename_val;
+#if QJS_EMBED
+    if (ctx->rt->embed.import_hook) {
+        ret = js_embed_import(ctx, specifier_str, attributes);
+        if (JS_IsException(ret))
+            goto exception;
+        JS_FreeValue(ctx, promise);
+        promise = ret;
+        goto done;
+    }
+#endif
     args[3] = specifier_str;
     args[4] = attributes;
 
@@ -73027,7 +73472,13 @@ static int js_execute_async_module(JSContext *ctx, JSModuleDef *m)
     resolve_funcs[1] = JS_NewCFunctionData(ctx, js_async_module_execution_rejected, 0, 0, 1, vc(&m_obj));
     JS_FreeValue(ctx, m_obj);
     if (!JS_IsException(resolve_funcs[0]) && !JS_IsException(resolve_funcs[1])) {
+#if QJS_EMBED
+        ctx->rt->embed.module_starts = m;
+#endif
         promise = js_async_function_call(ctx, m->func_obj, JS_UNDEFINED, 0, NULL, 0);
+#if QJS_EMBED
+        ctx->rt->embed.module_starts = NULL;
+#endif
         if (!JS_IsException(promise))
             ret_val = js_promise_then(ctx, promise, 2, vc(resolve_funcs));
         JS_FreeValue(ctx, promise);
@@ -73339,6 +73790,31 @@ static __exception int js_parse_with_clause(JSParseState *s, JSValue *pattribute
     return js_parse_expect(s, '}');
 }
 
+#if QJS_EMBED
+typedef struct JSRequestPos {
+    int position, line, column;
+} JSRequestPos;
+
+/* Where the specifier is, the string that the parser is at */
+static JSRequestPos js_request_pos(JSParseState *s)
+{
+    return (JSRequestPos){ (int)(s->token.ptr - s->buf_start), s->token.line_num, s->token.col_num };
+}
+
+/* The same module can be asked for more than once: the first place counts. */
+static void js_set_request_pos(JSModuleDef *m, int idx, const JSRequestPos *pos)
+{
+    JSReqModuleEntry *rme;
+
+    if (idx < 0 || m->req_module_entries[idx].line != 0)
+        return;
+    rme = &m->req_module_entries[idx];
+    rme->position = pos->position;
+    rme->line = pos->line;
+    rme->column = pos->column;
+}
+#endif
+
 /* return the module index in m->req_module_entries[] or < 0 if error */
 static __exception int js_parse_from_clause(JSParseState *s, JSModuleDef *m)
 {
@@ -73359,6 +73835,9 @@ static __exception int js_parse_from_clause(JSParseState *s, JSModuleDef *m)
     module_name = JS_ValueToAtom(s->ctx, s->token.u.str.str);
     if (module_name == JS_ATOM_NULL)
         return -1;
+#if QJS_EMBED
+    const JSRequestPos pos = js_request_pos(s);
+#endif
     if (next_token(s)) {
         JS_FreeAtom(s->ctx, module_name);
         return -1;
@@ -73370,6 +73849,9 @@ static __exception int js_parse_from_clause(JSParseState *s, JSModuleDef *m)
         return -1;
     }
     idx = add_req_module_entry(s->ctx, m, module_name, attributes);
+#if QJS_EMBED
+    js_set_request_pos(m, idx, &pos);
+#endif
     JS_FreeValue(s->ctx, attributes);
     JS_FreeAtom(s->ctx, module_name);
     return idx;
@@ -73632,6 +74114,9 @@ static __exception int js_parse_import(JSParseState *s)
         module_name = JS_ValueToAtom(ctx, s->token.u.str.str);
         if (module_name == JS_ATOM_NULL)
             return -1;
+#if QJS_EMBED
+        const JSRequestPos pos = js_request_pos(s);
+#endif
         if (next_token(s)) {
             JS_FreeAtom(ctx, module_name);
             return -1;
@@ -73642,6 +74127,9 @@ static __exception int js_parse_import(JSParseState *s)
             return -1;
         }
         idx = add_req_module_entry(ctx, m, module_name, attributes);
+#if QJS_EMBED
+        js_set_request_pos(m, idx, &pos);
+#endif
         JS_FreeValue(ctx, attributes);
         JS_FreeAtom(ctx, module_name);
         if (idx < 0)
@@ -97627,6 +98115,18 @@ static __exception int js_new_source_text(JSContext *ctx, JSParseState *s, JSFun
     size_t len = s->fn_end - s->fn_start;
     JSSourceText *t;
 
+#if QJS_EMBED
+    fd->script_start = (const char *)s->buf_start;
+    t = rt->embed.text;
+    if (t && (const uint8_t *)t->buf == s->buf_start) {
+        if (s->fn_total != 0) {
+            t->ref_count++;
+            fd->source_text = t;
+            fd->source_start = t->buf;
+        }
+        return 0;
+    }
+#endif
     if (owned ? s->fn_total == 0 : s->fn_total <= len)
         return 0;
     t = js_malloc(ctx, sizeof(*t) + (owned ? 0 : len + 1));
@@ -97727,6 +98227,9 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
         cpool_idx = fd1->parent_cpool_idx;
         fd1->source_text = fd->source_text;
         fd1->source_start = fd->source_start;
+#if QJS_EMBED
+        fd1->script_start = fd->script_start;
+#endif
         func_obj = js_create_function(ctx, fd1);
         if (JS_IsException(func_obj))
             goto fail;
@@ -97933,6 +98436,11 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     b->arguments_allowed = fd->arguments_allowed;
     b->backtrace_barrier = fd->backtrace_barrier;
     b->realm = JS_DupContext(ctx);
+#if QJS_EMBED
+    js_set_function_script(ctx, b);
+    if (fd->source && fd->script_start)
+        b->script_pos = (int)(fd->source - fd->script_start);
+#endif
 
 #if QJS_REGVM_RECORD
     /* The frame kind is derived from the program alone, as the reader derives
@@ -98076,6 +98584,10 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     }
     if (b->realm)
         js_release_context(b->realm);
+#if QJS_EMBED
+    if (b->script)
+        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, b->script));
+#endif
 
     js_free_objlit_tab(rt, b->objlit_tab, b->objlit_count);
     JS_FreeAtomRT(rt, b->func_name);
@@ -98085,7 +98597,11 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
         JSSourceText *t = b->source_text;
 
         t->used -= b->source_len;
-        if (t->used < t->len / 2)
+        if (t->used < t->len / 2
+#if QJS_EMBED
+            && !t->kept
+#endif
+            )
             t->sparse = rt->source_text_sparse = true;
         js_free_source_text(rt, t);
     } else
@@ -99512,6 +100028,11 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
 #if JS_ENABLE_DEBUGGER
     ctx->debug_trace = NULL;
 #endif
+#if QJS_EMBED
+    JSObject *cur_script = ctx->rt->embed.cur_script;
+
+    ctx->rt->embed.cur_script = b->script;
+#endif
     pending = JS_GetException(ctx);
     js_fnbc_gc_force_trace(ctx->rt, b);
     skim = whole ? NULL : js_skim_new(ctx);
@@ -99579,6 +100100,9 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
         idx = fd1->parent_cpool_idx;
         fd1->source_text = text;
         fd1->source_start = text ? text->buf : NULL;
+#if QJS_EMBED
+        fd1->script_start = b->source - b->script_pos;
+#endif
         func = js_create_function(ctx, fd1);
         if (JS_IsException(func))
             goto done;
@@ -99628,6 +100152,9 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
 #if JS_ENABLE_DEBUGGER
     ctx->debug_trace = debug_trace;
 #endif
+#if QJS_EMBED
+    ctx->rt->embed.cur_script = cur_script;
+#endif
     js_fnbc_gc_update(ctx->rt, b);
     if (ret) {
         JS_FreeValue(ctx, pending);
@@ -99663,10 +100190,21 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     bool parse_again = false, scan_all = false, skim_again = false, in_build_stack_trace = ctx->rt->in_build_stack_trace;
     JSValue pending;
     struct JSEvalKept *keep = ctx->rt->eval_keep;
+#if QJS_EMBED
+    JSObject *script = ctx->rt->embed.next_script, *cur_script = ctx->rt->embed.cur_script;
+    const int column = ctx->rt->embed.column;
+
+    /* the functions belong to it. The code can run others that are compiled before this returns. */
+    ctx->rt->embed.next_script = NULL;
+    ctx->rt->embed.column = 0;
+#endif
 
     ctx->rt->eval_keep = NULL;
 
     js_parse_init(ctx, s, input, input_len, filename, line);
+#if QJS_EMBED
+    s->eol -= column;
+#endif
     skip_shebang(&s->buf_ptr, s->buf_end);
     js_tdz_init(ctx, &tdz);
 
@@ -99704,6 +100242,9 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
  retry_parse:
     if (parse_again) {
         js_parse_init(ctx, s, input, input_len, filename, line);
+#if QJS_EMBED
+        s->eol -= column;
+#endif
         skip_shebang(&s->buf_ptr, s->buf_end);
         parse_again = false;
     }
@@ -99848,7 +100389,13 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         goto fail1;
     }
     source_text = fd->source_text;
+#if QJS_EMBED
+    ctx->rt->embed.cur_script = script;
     fun_obj = js_create_function(ctx, fd);
+    ctx->rt->embed.cur_script = cur_script;
+#else
+    fun_obj = js_create_function(ctx, fd);
+#endif
     js_free_source_text(ctx->rt, source_text); /* the functions have it */
 #if QJS_REGVM
     js_skim_free(ctx, skim);
@@ -99863,6 +100410,14 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     if (m) {
         m->func_obj = fun_obj;
         flags &= ~JS_EVAL_FLAG_TRY_MODULE; /* it is a module */
+#if QJS_EMBED
+        if (script) {
+            /* JS_LinkModule finds what it imports, and until then the host has it */
+            m->script = script;
+            js_dup(JS_MKPTR(JS_TAG_OBJECT, script));
+            m->resolve_tried = true;
+        } else
+#endif
         if (js_resolve_module(ctx, m) < 0)
             goto fail1;
         fun_obj = JS_NewModuleValue(ctx, m);
@@ -100045,6 +100600,14 @@ static bool js_eval_debugged(JSContext *ctx)
 #endif
 }
 
+#if QJS_EMBED
+/* Asks the host whether `source` may become code: 1 with another source in *replacement or undefined there, 0: it is a value like any other,
+   -1 with an exception */
+static int js_embed_codegen(JSContext *ctx, JSValueConst source, JSValue *replacement);
+/* What the code of an `eval` belongs to, if the code that runs belongs to a script of the host; else NULL */
+static JSObject *js_embed_eval_script(JSContext *ctx, const char *text, size_t len);
+#endif
+
 static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
                              JSValueConst val, int flags, int scope_idx)
 {
@@ -100054,14 +100617,33 @@ static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
     size_t len;
     bool hit;
 
+#if QJS_EMBED
+    JSValue replaced = JS_UNDEFINED;
+
+    if (ctx->rt->embed.codegen_hook) {
+        int r = js_embed_codegen(ctx, val, &replaced);
+
+        if (r <= 0)
+            return r < 0 ? JS_EXCEPTION : js_dup(val);
+        if (!JS_IsUndefined(replaced))
+            val = replaced;
+    }
+#endif
     if (!JS_IsString(val))
         return js_dup(val);
     if (flags == JS_EVAL_TYPE_INDIRECT && ctx->eval_internal && !js_eval_debugged(ctx)) {
         e = js_eval_look(ctx, val, &hit);
-        if (hit)
+        if (hit) {
+#if QJS_EMBED
+            JS_FreeValue(ctx, replaced);
+#endif
             return JS_EvalFunctionInternal(ctx, js_dup(e->fn), this_obj, NULL, NULL);
+        }
     }
     str = JS_ToCStringLen(ctx, &len, val);
+#if QJS_EMBED
+    JS_FreeValue(ctx, replaced);
+#endif
     if (!str)
         return JS_EXCEPTION;
     ret = ctx->eval_internal ? js_eval_json_literal(ctx, str, len) : JS_UNINITIALIZED;
@@ -100077,7 +100659,16 @@ static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
             JS_FreeValue(ctx, text);
             JS_FreeValue(ctx, fn);
         }
+#if QJS_EMBED
+        JSObject *script = js_embed_eval_script(ctx, str, len);
+
+        ctx->rt->embed.next_script = script;
+#endif
         ret = JS_EvalInternal(ctx, this_obj, str, len, "<input>", 1, flags, scope_idx);
+#if QJS_EMBED
+        if (script)
+            JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, script));
+#endif
     }
     JS_FreeCString(ctx, str);
     return ret;
@@ -101451,6 +102042,13 @@ static int js_write_function(BCWriterState *s, const JSFunctionBytecode *b)
         bc_put_leb128(s, b->col_num);
         bc_put_leb128(s, b->pc2line_len);
         dbuf_put(&s->dbuf, b->pc2line_buf, b->pc2line_len);
+#if QJS_EMBED
+        if (s->ctx->rt->embed.writes_code) {
+            /* the source is there when the code is read: its place in it is enough */
+            bc_put_leb128(s, b->source ? b->source_len : 0);
+            bc_put_leb128(s, b->script_pos);
+        } else
+#endif
         if (s->allow_source && b->source) {
             bc_put_leb128(s, b->source_len);
             dbuf_put(&s->dbuf, b->source, b->source_len);
@@ -102018,6 +102616,9 @@ uint8_t *JS_WriteObject(JSContext *ctx, size_t *psize, JSValueConst obj,
 typedef struct BCReaderState BCReaderState;
 struct BCReaderState {
     JSContext *ctx;
+#if QJS_EMBED
+    JSSourceText *text; /* as in JSLazySource */
+#endif
     const uint8_t *buf_start, *ptr, *buf_end;
     uint32_t first_atom;
     uint32_t idx_to_atom_count;
@@ -103727,6 +104328,34 @@ objlit_done:
     }
     if (bc_get_leb128_int(s, &b->source_len))
         return -1;
+#if QJS_EMBED
+    if (s->text) {
+        int len = b->source_len, pos;
+
+        b->source_len = 0;
+        if (bc_get_leb128_int(s, &pos))
+            return -1;
+        if (len < 0 || pos < 0 || (size_t)len > s->text->len || (size_t)pos > s->text->len - len) {
+            JS_ThrowInternalError(ctx, "a function is not in its source");
+            return -1;
+        }
+        b->script_pos = pos;
+        if (len) {
+            b->source_len = len;
+            b->source_text = s->text;
+            b->source_text->ref_count++;
+            b->source_text->used += len;
+            b->source = (char *)b->source_text->buf + pos;
+        }
+        if (ctx->rt->embed.cur_script) {
+            /* the name can be another one than the code was made with */
+            JS_FreeAtom(ctx, b->filename);
+            b->filename = JS_DupAtom(ctx, js_script_of(ctx->rt->embed.cur_script)->filename);
+        }
+        bc_read_trace(s, "}\n");
+        return 0;
+    }
+#endif
     if (b->source_len) {
         bc_read_trace(s, "source: %d bytes\n", b->source_len);
         if (s->ptr_last)
@@ -103956,6 +104585,9 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
 #endif
 
     add_gc_object(ctx->rt, &b->header, JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
+#if QJS_EMBED
+    js_set_function_script(ctx, b);
+#endif
 
     obj = JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b);
 
@@ -104118,14 +104750,22 @@ static JSValue JS_ReadModule(BCReaderState *s)
         if (!m->req_module_entries)
             goto fail;
         /* a rejected module releases every entry, read or not: zeroed memory is no value */
-        for(i = 0; i < rd_cnt; i++)
+        for(i = 0; i < rd_cnt; i++) {
             m->req_module_entries[i].attributes = JS_UNDEFINED;
+#if QJS_EMBED
+            m->req_module_entries[i].specifier = JS_UNDEFINED;
+#endif
+        }
         m->req_module_entries_count = rd_cnt;
         for(i = 0; i < m->req_module_entries_count; i++) {
             JSReqModuleEntry *rme = &m->req_module_entries[i];
             JSModuleDef **pm = &rme->module;
             if (bc_get_name_atom(s, &rme->module_name))
                 goto fail;
+#if QJS_EMBED
+            if (ctx->rt->embed.reads_code)
+                continue; /* JS_LinkModule asks for it */
+#endif
             // Resolves a module either from the cache or by requesting
             // it from the module loader. From cache is not ideal because
             // the module may not be the one it was a time of serialization
@@ -104882,6 +105522,9 @@ static void js_lazy_source_free(JSRuntime *rt, JSLazySource *src, bool unread)
             JS_FreeAtomRT(rt, src->idx_to_atom[i]);
         js_free_rt(rt, src->idx_to_atom);
     }
+#if QJS_EMBED
+    js_free_source_text(rt, src->text);
+#endif
     js_free_rt(rt, src);
 }
 
@@ -105049,6 +105692,12 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
     s->file_start = s->buf_start;
     s->file_end = s->buf_end;
 #endif
+#if QJS_EMBED
+    JSObject *cur_script = ctx->rt->embed.cur_script;
+
+    s->text = src->text;
+    ctx->rt->embed.cur_script = b->script;
+#endif
 
     /* Clear the flag first: JS_ReadFunctionBody can run arbitrary allocation
        and hence GC, and a half-filled function must not look lazy again. */
@@ -105067,6 +105716,9 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
                                      layout.byte_code_offset,
                                      b->lazy_has_debug);
 
+#if QJS_EMBED
+    ctx->rt->embed.cur_script = cur_script;
+#endif
     s->idx_to_atom = NULL;
     s->atom_offset = NULL;
 #if QJS_REGVM
@@ -105141,6 +105793,9 @@ static JSValue js_read_object(JSContext *ctx, const uint8_t *buf, size_t buf_len
 
     memset(s, 0, sizeof(*s));
     s->ctx = ctx;
+#if QJS_EMBED
+    s->text = ctx->rt->embed.reads_code ? ctx->rt->embed.text : NULL;
+#endif
     s->buf_start = buf;
     s->buf_end = buf + buf_len;
     s->ptr = buf;
@@ -105224,6 +105879,11 @@ static JSValue js_read_object(JSContext *ctx, const uint8_t *buf, size_t buf_len
         }
 #endif
         src->ref_count = src->unread = 1;
+#if QJS_EMBED
+        src->text = s->text;
+        if (src->text)
+            src->text->ref_count++;
+#endif
         src->first_atom = s->first_atom;
         /* The source retains the atom table shared by lazy functions. */
         src->idx_to_atom = s->idx_to_atom;
@@ -128262,6 +128922,10 @@ JSValue JS_PromiseResult(JSContext *ctx, JSValueConst promise)
     return p != NULL && p->u.promise.state != JS_PROMISE_PENDING ? js_dup(p->u.promise.u.result) : JS_UNDEFINED;
 }
 
+#if QJS_EMBED
+static void js_reject_event(JSContext *ctx, JSValueConst promise, QJSPromiseEvent event, JSValueConst value);
+#endif
+
 // Notify the host tracker of an unreported rejection's state
 static void call_promise_rejection_tracker(JSContext *ctx, JSValueConst promise,
                                          bool is_handled)
@@ -128273,6 +128937,10 @@ static void call_promise_rejection_tracker(JSContext *ctx, JSValueConst promise,
         rt->host_promise_rejection_tracker(ctx, promise, p->u.promise.u.result,
                                            is_handled, rt->host_promise_rejection_tracker_opaque);
     }
+#if QJS_EMBED
+    if (rt->embed.reject_hook && p && p->u.promise.state == JS_PROMISE_REJECTED && !p->u.promise.is_handled)
+        js_reject_event(ctx, promise, is_handled ? QJS_HANDLER_ADDED_AFTER_REJECT : QJS_REJECT_WITH_NO_HANDLER, p->u.promise.u.result);
+#endif
 }
 
 // Mark rejected promise as handled by the engine itself and let the host know that the promise is handled
@@ -128333,6 +129001,8 @@ static JSValue js_promise_reaction_run(JSContext *ctx, JSJobEntry *e)
             res = js_dup(arg);
         }
     } else {
+        if (js_promise_of(e->argv[JR_RESOLVE]) != NULL)
+            JS_CONTEXT_PROMISE_EVENT(ctx, JS_PROMISE_HOOK_BEFORE, e->argv[JR_RESOLVE], JS_UNDEFINED);
         res = JS_Call(ctx, handler, JS_UNDEFINED, 1, &arg);
     }
     is_reject = JS_IsException(res);
@@ -128346,6 +129016,8 @@ static JSValue js_promise_reaction_run(JSContext *ctx, JSJobEntry *e)
         /* the derived promise of a then() on an intrinsic promise: settled here, with no resolving functions */
         if (p->u.promise.state == JS_PROMISE_PENDING)
             js_promise_settle(ctx, e->argv[JR_RESOLVE], res, is_reject);
+        if (!JS_IsUndefined(handler))
+            JS_CONTEXT_PROMISE_EVENT(ctx, JS_PROMISE_HOOK_AFTER, e->argv[JR_RESOLVE], JS_UNDEFINED);
         JS_FreeValue(ctx, res);
         return JS_UNDEFINED;
     }
@@ -128426,6 +129098,7 @@ static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
 
     if (!p || p->u.promise.state != JS_PROMISE_PENDING)
         return; /* should never happen */
+    JS_CONTEXT_PROMISE_EVENT(ctx, JS_PROMISE_HOOK_RESOLVE, promise, JS_UNDEFINED);
     last = p->u.promise.u.reactions;
     p->u.promise.u.result = JS_UNDEFINED;
     p->u.promise.state = JS_PROMISE_FULFILLED + is_reject;
@@ -128482,7 +129155,7 @@ static JSValue js_promise_follow(JSContext *ctx, JSJobEntry *e, bool *pkept)
         JS_FreeValue(ctx, follow);
         return JS_UNDEFINED;
     }
-    if (!rt->promise_hook && JS_IsCFunction(ctx, then, js_promise_then, 0) &&
+    if (!JS_PROMISES_WATCHED(rt) && JS_IsCFunction(ctx, then, js_promise_then, 0) &&
         JS_VALUE_GET_OBJ(then)->u.cfunc.realm == ctx &&
         js_promise_of(thenable) != NULL) {
         /* following an intrinsic promise through the intrinsic then(): the derived promise and the resolving functions would only be
@@ -128520,12 +129193,14 @@ static JSValue js_promise_follow(JSContext *ctx, JSJobEntry *e, bool *pkept)
         rt->promise_hook(ctx, JS_PROMISE_HOOK_BEFORE, promise, JS_UNDEFINED,
                          rt->promise_hook_opaque);
     }
+    JS_CONTEXT_PROMISE_EVENT(ctx, JS_PROMISE_HOOK_BEFORE, promise, JS_UNDEFINED);
     res = JS_Call(ctx, then, thenable, 2, vc(args));
 then_done:
     if (rt->promise_hook) {
         rt->promise_hook(ctx, JS_PROMISE_HOOK_AFTER, promise, JS_UNDEFINED,
                          rt->promise_hook_opaque);
     }
+    JS_CONTEXT_PROMISE_EVENT(ctx, JS_PROMISE_HOOK_AFTER, promise, JS_UNDEFINED);
     if (JS_IsException(res)) {
         JSValue error = JS_GetException(ctx);
         res = JS_Call(ctx, args[1], JS_UNDEFINED, 1, vc(&error));
@@ -128622,6 +129297,11 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
     bool is_reject;
 
     s = p->u.promise_function_data;
+#if QJS_EMBED
+    if (s && s->already_resolved && ctx->rt->embed.reject_hook)
+        js_reject_event(ctx, s->promise, p->class_id == JS_CLASS_PROMISE_REJECT_FUNCTION ? QJS_REJECT_AFTER_RESOLVED : QJS_RESOLVE_AFTER_RESOLVED,
+                        argc > 0 ? argv[0] : JS_UNDEFINED);
+#endif
     if (!s || s->already_resolved)
         return JS_UNDEFINED;
     s->already_resolved = true;
@@ -128685,6 +129365,9 @@ static void js_promise_settle(JSContext *ctx, JSValueConst promise, JSValueConst
             JS_FreeValue(ctx, then);
             goto fail_reject;
         }
+#if QJS_EMBED
+        JS_VALUE_GET_OBJ(promise)->u.promise.is_following = true;
+#endif
         js_job_queue(ctx->rt, e);
         JS_FreeValue(ctx, then);
     }
@@ -128712,6 +129395,7 @@ static void js_promise_finalizer(JSRuntime *rt, JSValueConst val)
         else
             for (i = 0; i < JR_COUNT; i++)
                 JS_FreeValueRT(rt, e->argv[i]);
+        JS_JOB_DATA_FREE(rt, e);
         js_free_rt(rt, e);
     } while (e != last);
 }
@@ -128732,6 +129416,9 @@ static void js_promise_mark(JSRuntime *rt, JSValueConst val,
         return;
     do {
         e = e->next;
+#if QJS_EMBED
+        JS_MarkValue(rt, e->continuation, mark_func);
+#endif
         if (e->kind == JS_JOB_AWAIT)
             mark_func(rt, &js_job_waiter(e)->header);
         else
@@ -128761,6 +129448,9 @@ static JSValue js_promise_new1(JSContext *ctx, JSValueConst new_target,
     p = JS_VALUE_GET_OBJ(obj);
     p->u.promise.state = JS_PROMISE_PENDING;
     p->u.promise.is_handled = false;
+#if QJS_EMBED
+    p->u.promise.is_following = false;
+#endif
     p->u.promise.u.reactions = NULL;
     if (make_funcs && js_create_resolving_functions(ctx, resolving_funcs, obj)) {
         JS_FreeValue(ctx, obj);
@@ -128774,6 +129464,7 @@ static JSValue js_promise_new1(JSContext *ctx, JSValueConst new_target,
         rt->promise_hook(ctx, JS_PROMISE_HOOK_INIT, obj, parent_promise,
                          rt->promise_hook_opaque);
     }
+    JS_CONTEXT_PROMISE_EVENT(ctx, JS_PROMISE_HOOK_INIT, obj, rt->parent_promise ? rt->parent_promise->value : JS_UNDEFINED);
     return obj;
 }
 
@@ -128894,7 +129585,7 @@ JSValue JS_PromiseThen(JSContext *ctx, JSValueConst promise,
 
     /* Match the embedding API: create an intrinsic promise and do not consult
        Promise.prototype.then or Symbol.species. */
-    have_promise_hook = (rt->promise_hook != NULL);
+    have_promise_hook = JS_PROMISES_WATCHED(rt);
     if (have_promise_hook) {
         link = (JSValueLink){rt->parent_promise, promise};
         rt->parent_promise = &link;
@@ -129458,7 +130149,7 @@ static JSValue js_promise_then_ctor(JSContext *ctx, JSValueConst this_val, JSVal
 
     rt = ctx->rt;
     // always restore, even if js_new_promise_capability callee removes hook
-    have_promise_hook = (rt->promise_hook != NULL);
+    have_promise_hook = JS_PROMISES_WATCHED(rt);
     if (have_promise_hook) {
         link = (JSValueLink){rt->parent_promise, this_val};
         rt->parent_promise = &link;
@@ -131749,6 +132440,11 @@ static int JS_AddIntrinsicBasicObjects(JSContext *ctx)
         return -1;
     ctx->class_proto[JS_CLASS_BYTECODE_FUNCTION] = js_dup(ctx->function_proto);
 
+#if QJS_EMBED
+    if (ctx->rt->embed.new_global != NULL)
+        ctx->global_obj = js_embed_new_global(ctx);
+    else
+#endif
     ctx->global_obj = JS_NewObjectProtoClassAlloc(ctx, ctx->class_proto[JS_CLASS_OBJECT],
                                                   JS_CLASS_OBJECT, 64);
     if (JS_IsException(ctx->global_obj))
@@ -135955,6 +136651,48 @@ static JSValue js_atomics_pause(JSContext *ctx, JSValueConst this_obj,
     return JS_UNDEFINED;
 }
 
+#if QJS_EMBED
+/* Sleeps like js_cond_timedwait, but calls what other threads ask for (JS_RequestInterrupt). -1: timed out. -2: there is an exception, and the
+   waiter and the lock are gone. */
+static int js_embed_wait(JSContext *ctx, JSAtomicsWaiter *waiter, int64_t timeout)
+{
+    JSRuntime *rt = ctx->rt;
+    int64_t end = timeout < INT64_MAX / 1000000 ? (int64_t)js__hrtime_ns() + timeout * 1000000 : INT64_MAX, left;
+    int ret = 0;
+
+    rt->embed.waiter = waiter;
+    while (waiter->linked) {
+        if (JS_RELAXED_LOAD(rt->embed.attention) != 0) {
+            rt->embed.waiter = NULL;
+            js_mutex_unlock(&js_atomics_mutex);
+            ret = js_embed_attention(ctx);
+            js_mutex_lock(&js_atomics_mutex);
+            if (ret) {
+                if (waiter->linked)
+                    list_del(&waiter->link);
+                js_mutex_unlock(&js_atomics_mutex);
+                js_cond_destroy(&waiter->cond);
+                return -2;
+            }
+            rt->embed.waiter = waiter;
+            continue;
+        }
+        if (end == INT64_MAX) {
+            js_cond_wait(&waiter->cond, &js_atomics_mutex);
+            continue;
+        }
+        left = end - (int64_t)js__hrtime_ns();
+        if (left <= 0) {
+            ret = -1;
+            break;
+        }
+        js_cond_timedwait(&waiter->cond, &js_atomics_mutex, left);
+    }
+    rt->embed.waiter = NULL;
+    return ret;
+}
+#endif
+
 static JSValue js_atomics_wait(JSContext *ctx,
                                JSValueConst this_obj,
                                int argc, JSValueConst *argv)
@@ -136017,12 +136755,18 @@ static JSValue js_atomics_wait(JSContext *ctx,
     waiter->linked = true;
     list_add_tail(&waiter->link, &js_atomics_waiter_list);
 
+#if QJS_EMBED
+    ret = js_embed_wait(ctx, waiter, timeout);
+    if (ret == -2)
+        return JS_EXCEPTION;
+#else
     if (timeout == INT64_MAX) {
         js_cond_wait(&waiter->cond, &js_atomics_mutex);
         ret = 0;
     } else {
         ret = js_cond_timedwait(&waiter->cond, &js_atomics_mutex, timeout * 1e6 /* to ns */);
     }
+#endif
     if (waiter->linked)
         list_del(&waiter->link);
     js_mutex_unlock(&js_atomics_mutex);
@@ -136646,6 +137390,11 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord *first_weak_ref)
             fre = wr->u.fin_rec_entry;
             list_del(&fre->link);
             break;
+#if QJS_EMBED
+        case JS_WEAK_REF_KIND_CELL:
+            js_cell_dies(wr->u.cell);
+            break;
+#endif
         default:
             abort();
         }
@@ -136696,6 +137445,12 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord *first_weak_ref)
             js_finrec_free(rt, fre);
             break;
         }
+#if QJS_EMBED
+        case JS_WEAK_REF_KIND_CELL:
+            if (rt->embed.death)
+                rt->embed.death(rt, wr->u.cell);
+            break;
+#endif
         default:
             abort();
         }
@@ -138219,6 +138974,10 @@ uintptr_t js_std_cmd(int cmd, ...) {
 #endif
 #if QJS_WASM && !QJS_JIT_TPL
 #include "quickjs-wasm-rt.inc"
+#endif
+#if QJS_EMBED
+#include "quickjs-embed.inc"
+#include "quickjs-embed-code.inc"
 #endif
 #if QJS_JIT_TPL
 #pragma clang attribute pop

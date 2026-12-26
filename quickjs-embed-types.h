@@ -1,0 +1,94 @@
+/*
+ * What the engine keeps for the embedding interface (quickjs-embed.h). Included by quickjs.c only, in builds with QJS_EMBED.
+ */
+#include "quickjs-embed.h"
+
+#if !QJS_REGVM || !QJS_NAN_BOXING64
+#error QJS_EMBED needs the register VM and NaN boxed values
+#endif
+
+/* A script or module that was compiled for the host. It belongs to an object of the class JS_CLASS_SCRIPT, which each of its functions holds a
+   count of, so that the collector sees what the host's data refers to. */
+typedef struct JSScript {
+    struct list_head link; /* JSEmbedRT.scripts */
+    struct JSObject *obj;
+    int id;
+    JSValue name, source_url, source_map_url, host_data;
+    int line_offset, column_offset;
+    uint32_t host_hash;
+    bool is_module, is_eval;
+    JSAtom filename; /* the name as the functions have it */
+    struct JSSourceText *text; /* counted. NULL: not known, as for the code of an `eval` */
+    int skip, skip_end; /* what was put before and after the host's text */
+    struct JSModuleDef *module; /* not counted; NULL once it is gone */
+    uint8_t *code; /* saved, from which other contexts than the one it was compiled in get functions of their own */
+    size_t code_len;
+} JSScript;
+
+typedef struct JSInterruptRequest {
+    struct JSInterruptRequest *next;
+    void (*fn)(JSContext *ctx, void *opaque);
+    void *opaque;
+} JSInterruptRequest;
+
+/* A queue of jobs that a context has instead of the runtime's. */
+struct QJSJobQueue {
+    struct list_head link;
+    struct JSJobEntry *first, *last;
+    int users; /* the contexts that have it */
+    bool running, freed;
+};
+
+/* JSEmbedRT.attention */
+#define JS_ATT_REQUESTS    1 /* functions wait to be called */
+#define JS_ATT_TERMINATE   2 /* a termination was asked for */
+#define JS_ATT_TERMINATING 4 /* it was raised, and has not ended */
+
+typedef struct JSEmbedRT {
+    QJSHostState *hs; /* never NULL: `own` when the host has given none */
+    QJSHostState own;
+    const QJSHostHooks *hooks;
+    struct JSObject *real;  /* the next operation on it does not ask its hooks */
+    struct JSObject *setup; /* no operation on it does: the global object of a context that is being made */
+    const struct JSNewGlobal *new_global; /* what the context that is being made gets as its global object */
+    QJSDeathHook *death;
+
+    struct list_head scripts;
+    int last_script_id;
+    struct JSObject *cur_script;  /* what functions that are made now belong to */
+    struct JSObject *next_script; /* what those of the next evaluation belong to */
+    int column;                   /* before the first character of that */
+    struct JSSourceText *text;    /* what is compiled or read, when a script has it */
+    bool writes_code, reads_code; /* functions have their place in the script instead of a text */
+    struct JSModuleDef *module_starts; /* its body is called next */
+    QJSImportHook *import_hook;
+    QJSImportMetaHook *meta_hook;
+    void *import_opaque;
+    QJSCodegenHook *codegen_hook;
+    void *codegen_opaque;
+    int (*wasm_codegen_hook)(JSContext *ctx, void *opaque);
+    void *wasm_codegen_opaque;
+
+    struct list_head queues;
+    JSValue continuation;
+    QJSRejectHook *reject_hook;
+    void *reject_opaque;
+    uint32_t context_hooks; /* contexts that have promise hooks */
+
+    QJSPrepareStackHook *prepare_hook;
+    void *prepare_opaque;
+    /* the last value thrown that is no error object, and where that was */
+    JSValue thrown;
+    struct JSObject *thrown_script;
+    int thrown_line, thrown_col;
+
+    uint32_t attention; /* JS_ATT_x; any thread writes it */
+    JSInterruptRequest *requests, **requests_end; /* under js_embed_mutex */
+    struct JSAtomicsWaiter *waiter; /* the runtime sleeps in Atomics.wait; under js_atomics_mutex */
+
+    QJSGCHooks gc;
+    bool has_gc_hooks, in_gc_hook, in_limit_hook;
+    int64_t external;
+    uint32_t hash_seed;
+    const void *owner; /* the thread that may use the runtime: the address of its js_thread_mark */
+} JSEmbedRT;
