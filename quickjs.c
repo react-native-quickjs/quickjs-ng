@@ -6218,7 +6218,7 @@ static int y_nursery_fixed;     /* the size was given */
 static uint32_t y_nursery_max_init = 32;
 #define Y_FEW_CHUNKS 4
 /* A runtime that makes few objects needs no chunks: the first cells it asks for are refused, and the objects are counted ones. QJS_Y_AFTER sets how many. */
-static uint32_t y_wait_init = 0;
+static uint32_t y_wait_init = 2000;
 static void y_nursery_stats(YNursery *yn);
 static int y_recfrac = 40;      /* percent of a chunk's cells in use up to which it is used again */
 static int y_sites = -1; static struct { uintptr_t ra; uint64_t n; } y_site[256];
