@@ -44,6 +44,7 @@ void ja_bind(JAsm *A, uint32_t label)
 {
     pad(A);
     A->zat = 0;
+    A->sat = 0;
     A->stop = JN_NONE;              /* a jump arrives here */
     if (!A->failed)
         A->pos.v[label] = A->len;
@@ -263,7 +264,10 @@ static int gp(L *l, uint32_t n, int scratch)
         lfail(l);
         return scratch;
     }
-    ja_ld(&l->A, JSZ_64, scratch, JR_SLOT, slot_off(l, o->slot));
+    if (l->A.sat == l->A.len && l->A.sat != 0 && l->A.sslot == o->slot)
+        ja_mov(&l->A, scratch, (int)l->A.sr);           /* it was stored by the instruction before, which every way here has run */
+    else
+        ja_ld(&l->A, JSZ_64, scratch, JR_SLOT, slot_off(l, o->slot));
     return scratch;
 }
 
@@ -321,8 +325,12 @@ static void gput(L *l, uint32_t n, int r)
 
     if (o->reg != JJ_NOREG)
         ja_mov(&l->A, o->reg, r);
-    if (o->slot_live)
+    if (o->slot_live) {
         ja_st(&l->A, JSZ_64, r, JR_SLOT, slot_off(l, o->slot));
+        l->A.sat = l->A.len;
+        l->A.sr = (uint32_t)r;
+        l->A.sslot = o->slot;
+    }
 }
 static void fput(L *l, uint32_t n, int r)
 {
