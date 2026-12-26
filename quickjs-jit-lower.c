@@ -2116,6 +2116,40 @@ static void emit_cold(L *l, LCold *c)
             ja_mov32(A, c->dst, JR_RET);
         break;
     }
+    case J_TO_NUM: {
+        uint32_t other = ja_label(A), nan = ja_label(A);
+        int a = gp(l, x->in[0], JR_S1);
+
+        ja_cmpi(A, 0, JR_S0, JJ_TAG_DOUBLE);
+        ja_jcc(A, JCC_B, other);
+        ja_mov(A, JR_S1, a);
+        save_regs(l, g, f, 0);
+        ja_mov(A, arg_regs[0], JR_S1);
+        ja_call_helper(A, JH_UNBOX_F64);
+        ja_fmov(A, c->dst, 0);
+        save_regs(l, g, f, 1);
+        ja_jmp(A, c->back);
+        ja_bind(A, other);
+        ja_cmpi(A, 0, JR_S0, JJ_TAG_UNDEFINED);
+        ja_jcc(A, JCC_EQ, nan);
+        if (x->aux) {
+            ja_cmpi(A, 0, JR_S0, JJ_TAG_NULL);
+            ja_jcc(A, JCC_EQ, nan);
+            ja_cmpi(A, 0, JR_S0, JJ_TAG_BOOL);
+            ja_jcc(A, JCC_NE, c->exit);
+        } else {
+            ja_opi(A, JA_SUB, 0, JR_S0, JR_S0, JJ_TAG_BOOL);
+            ja_cmpi(A, 0, JR_S0, JJ_TAG_NULL - JJ_TAG_BOOL);
+            ja_jcc(A, JCC_A, c->exit);
+        }
+        ja_i2f(A, 0, c->dst, a);        /* false and null have 0 in the low half, true has 1 */
+        ja_jmp(A, c->back);
+        ja_bind(A, nan);
+        load_const(l, JR_S0, 0x7ff8000000000000ull, 0);
+        ja_g2f(A, c->dst, JR_S0);
+        ja_jmp(A, c->back);
+        return;
+    }
     case J_TO_BITS: {
         uint32_t other = ja_label(A);
         int a = gp(l, x->in[0], JR_S1);
@@ -3590,13 +3624,14 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         gput(l, n, d);
         break;
     }
-    case J_UNBOX_F64: {
+    case J_UNBOX_F64: case J_TO_NUM: {
         uint32_t dbl = ja_label(A), in, back;
 
         d = fdst(l, n, JF_S0);
         c = cold(l, n, d, 1);
         if (c == NULL)
             break;
+        c->exit = ex;
         in = c->in;
         back = c->back;
         ok = ja_label(A);
@@ -3605,7 +3640,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         ja_cmpi(A, 0, JR_S0, JJ_TAG_DOUBLE);
         ja_jcc(A, JCC_AE, dbl);
         ja_cmpi(A, 0, JR_S0, JJ_TAG_INT);
-        ja_jcc(A, JCC_NE, ex);
+        ja_jcc(A, JCC_NE, x->op == J_TO_NUM ? in : ex);
         ja_i2f(A, 0, d, a);
         ja_jmp(A, ok);
         ja_bind(A, dbl);

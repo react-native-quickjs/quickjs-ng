@@ -41,7 +41,12 @@ static int prof_bin(int sub, JSValue a, JSValue b)
     sub &= ~REG_CMP_INVERT;
     if (k == JF_NONNUM && sub >= REG_BIN_SHL && sub <= REG_BIN_OR && !(prof_bits(a) && prof_bits(b)))
         return k | JF_TYPE;             /* bit operations are quick for all but objects, strings and bigints */
-    if (k == JF_NONNUM && (sub == REG_BIN_EQ || sub == REG_BIN_NEQ) && regvm_loose_eq(REG_BIN_EQ, a, b) < 0 && !(jit_is_text(a) && jit_is_text(b)))
+    if (k == JF_NONNUM) {
+        if (prof_bits(a) && prof_bits(b))
+            return k;
+        k |= JF_REFS;
+    }
+    if ((k & JF_NONNUM) && (sub == REG_BIN_EQ || sub == REG_BIN_NEQ) && regvm_loose_eq(REG_BIN_EQ, a, b) < 0 && !(jit_is_text(a) && jit_is_text(b)))
         return k | JF_TYPE;             /* this one converts something */
     if (k != 0)
         return k;
@@ -83,7 +88,7 @@ static int prof_un(int sub, JSValue a)
     switch (sub) {
     case REG_UN_NEG: case REG_UN_INC: case REG_UN_DEC: case REG_UN_NOT: case REG_UN_PLUS: case REG_UN_TO_NUMERIC:
         if (t != JS_TAG_INT)
-            return JS_TAG_IS_FLOAT64(t) ? JF_FLOAT : JF_NONNUM;
+            return JS_TAG_IS_FLOAT64(t) ? JF_FLOAT : prof_bits(a) ? JF_NONNUM : JF_NONNUM | JF_REFS;
         v = JS_VALUE_GET_INT(a);
         if ((sub == REG_UN_NEG && (v == 0 || v == INT32_MIN)) || (sub == REG_UN_INC && v == INT32_MAX) || (sub == REG_UN_DEC && v == INT32_MIN))
             return JF_OVERFLOW;
@@ -101,10 +106,10 @@ static int prof_pair(int o1, int o2, JSValue a, JSValue b, JSValue c, int rev)
     int k;
 
     if (o1 > 8 || o2 > 8)
-        return JF_NONNUM;
+        return JF_NONNUM | JF_REFS;
     k = prof_bin(op[o1], a, b);
     if ((k & JF_NONNUM) || !regvm_num_fast(op[o1], a, b, &t))
-        return k | JF_NONNUM;
+        return k | JF_NONNUM | JF_REFS;
     return k | (rev ? prof_bin(op[o2], c, t) : prof_bin(op[o2], t, c));
 }
 
@@ -926,7 +931,7 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
         if (v[3] == REG_CONST_CPOOL)
             BIN(v[1], PREG(v[2]), b->cpool[v[4]]);
         else
-            FB_OR(pc, JF_NONNUM);
+            FB_OR(pc, JF_NONNUM | JF_REFS);
         break;
     case ROP_instanceof: BIN(REG_BIN_INSTANCEOF, PREG(v[1]), PREG(v[2])); break;
     case ROP_mul: BIN(REG_BIN_MUL, PREG(v[1]), PREG(v[2])); break;

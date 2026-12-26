@@ -94,6 +94,7 @@ enum {
     JF_RAN = 8,         /* the out-of-line path ran */
     JF_SHAPE = 16,      /* a shape, class or callee check failed */
     JF_BOUNDS = 32,     /* an index was out of range, or a hole was read */
+    JF_REFS = 32,       /* of an operator: an operand was an object, a string or a BigInt, or it is not known what it was */
     JF_HOIST = 64,      /* a check moved out of this loop failed */
     JF_TYPE = 128,      /* a value had another type than expected */
 };
@@ -549,6 +550,7 @@ enum {
     X(F64_TO_I32, R_I32, 0, 0, OF_PURE | OF_CHECK) \
     X(F64_WRAP, R_I32, 0, 0, OF_PURE | OF_COLD) \
     X(TO_BITS, R_I32, 0, 0, OF_PURE | OF_CHECK | OF_COLD) /* ToInt32 of a number, undefined, null or a boolean */ \
+    X(TO_NUM, R_F64, 0, 0, OF_PURE | OF_CHECK | OF_COLD) /* ToNumber of a number, undefined, null or a boolean; aux: null gives NaN as well */ \
     X(BOOL_TO_I32, R_I32, 0, 0, OF_PURE) \
     X(IADD, R_I32, 0, 0, OF_PURE | OF_CHECK) \
     X(ISUB, R_I32, 0, 0, OF_PURE | OF_CHECK) \

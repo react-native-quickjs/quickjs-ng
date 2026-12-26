@@ -3534,6 +3534,29 @@ static uint32_t shr_result(JB *jb, uint32_t n, int fb)
     return jb_check(jb, J_CHECK_NONNEG, R_I32, JT_INT, n, JN_NONE, 0, JX_OVERFLOW);
 }
 
+/* Only numbers, null, undefined and booleans were operands here, at least one of them no number. */
+static int only_prims(JB *jb, int fb, uint32_t a, uint32_t b)
+{
+    enum { BITS = JT_NUM | JT_UNDEF | JT_NULL | JT_BOOL };
+
+    return (fb & (JF_NONNUM | JF_TYPE | JF_REFS)) == JF_NONNUM && !jb->effect && jj_at(jb->g, a)->rep != R_OBJ && jj_at(jb->g, b)->rep != R_OBJ &&
+           may_be(jb, a, BITS) && may_be(jb, b, BITS);
+}
+
+/* Such a value as a double. `loose`: for an == with a number, which null does not equal: it gives NaN as undefined does. */
+static uint32_t prim_num(JB *jb, uint32_t n, int loose)
+{
+    JNode *x = jj_at(jb->g, n);
+
+    if (x->rep != R_TAG || !(x->type & ~JT_NUM))
+        return jb_dbl(jb, n);
+    if (!(x->type & ~JT_NULLISH) && (loose || !(x->type & ~JT_UNDEF) || !(x->type & ~JT_NULL)))
+        return jb_f64(jb, loose || !(x->type & ~JT_UNDEF) ? NAN : 0.0);
+    if (x->op == J_CONST && !(x->type & ~JT_BOOL))
+        return jb_f64(jb, (double)(jb->g->consts.v[x->aux] & 1));
+    return jb_check(jb, J_TO_NUM, R_F64, JT_NUM, n, JN_NONE, (uint32_t)loose, JX_TYPE);
+}
+
 /* `first`: nothing of this instruction has run yet, so a check may leave the code. */
 static uint32_t arith(JB *jb, int sub, uint32_t a, uint32_t b)
 {
@@ -3553,6 +3576,11 @@ static uint32_t arith(JB *jb, int sub, uint32_t a, uint32_t b)
             a = jb_check(jb, J_TO_BITS, R_I32, JT_INT, a, JN_NONE, 0, JX_TYPE);
         if (rb == R_TAG)
             b = jb_check(jb, J_TO_BITS, R_I32, JT_INT, b, JN_NONE, 0, JX_TYPE);
+    } else if (!sure && (sub < REG_BIN_SHL || sub == REG_BIN_POW) && only_prims(jb, fb, a, b)) {
+        a = prim_num(jb, a, 0);
+        b = prim_num(jb, b, 0);
+        ra = rb = R_F64;
+        fb = JF_OVERFLOW;
     } else if (!sure && (jb->effect || (fb & (JF_NONNUM | JF_TYPE)) || !may_be(jb, a, JT_NUM) || !may_be(jb, b, JT_NUM))) {
         /* bit operations and - * / on a known null, undefined or bool take the helper too: rare in hot code */
         if (!(sub != REG_BIN_ADD && ra != R_TAG && rb != R_TAG && ra != R_OBJ && rb != R_OBJ) || jb->effect)
@@ -3799,6 +3827,12 @@ static uint32_t compare(JB *jb, int sub, uint32_t a, uint32_t b)
         /* without a known number on either side an equality that was never seen is most likely not about numbers */
         num = sure || (!jb->effect && !(fb & (JF_NONNUM | JF_TYPE)) && (ta & JT_NUM) && (tb & JT_NUM) &&
                        ra != R_BOOL && rb != R_BOOL && (!eq || ran || !(ta & ~JT_NUM) || !(tb & ~JT_NUM)));
+        if (!num && !strict && only_prims(jb, fb, a, b) && (!eq || !(ta & ~(JT_NUM | JT_BOOL)) || !(tb & ~(JT_NUM | JT_BOOL)))) {
+            a = prim_num(jb, a, eq);
+            b = prim_num(jb, b, eq);
+            ra = rb = R_F64;
+            num = 1;
+        }
         if (num) {
             int32_t x, y;
 
@@ -3855,6 +3889,8 @@ static uint32_t unary(JB *jb, int sub, uint32_t a)
             return a;
         if (num)
             return (fb & JF_FLOAT) ? jb_dbl(jb, a) : jb_int(jb, a);
+        if (only_prims(jb, fb, a, a))
+            return prim_num(jb, a, 0);
         break;
     case REG_UN_INC: case REG_UN_DEC:
         if (num || x->rep == R_I32 || x->rep == R_F64)
