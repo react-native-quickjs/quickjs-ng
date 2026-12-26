@@ -842,6 +842,12 @@ JS_EXTERN void JS_MarkValue(JSRuntime *rt, JSValueConst val,
                             JS_MarkFunc *mark_func);
 JS_EXTERN void JS_RunGC(JSRuntime *rt);
 JS_EXTERN size_t JS_GetMallocSize(JSRuntime *rt);
+/* Each runtime makes small new objects in a nursery of its own, where those that
+   die young cost next to nothing. A runtime that should use as little memory as
+   possible can do without; its objects are then counted from the start. To be
+   called before the first context is made: returns -1 and changes nothing
+   after that, 0 otherwise. */
+JS_EXTERN int JS_SetNursery(JSRuntime *rt, bool on);
 /* Bound the garbage in cycles that waits for a collection: a full collection
    runs when the memory in use passes twice what the last one left, and 16 MB
    more. Off by default: the engine then lets garbage wait while collections

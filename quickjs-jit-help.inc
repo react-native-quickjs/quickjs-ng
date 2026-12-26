@@ -2134,7 +2134,7 @@ static JSObject *jit_setter(JSObject *p, JSAtom atom)
 static inline void jit_outgrown(JSObject *p, JSShape *nsh)
 {
     if (Y_YOUNG(p) && p->class_id == JS_CLASS_OBJECT && (uint32_t)nsh->prop_size > p->prop_inline_cap) {
-        YSite *ys = &qjs_ysite[*(uint32_t *)p];
+        YSite *ys = &Y_NUR_OF(p)->site[*(uint32_t *)p];
 
         if (nsh->prop_size > ys->pad && nsh->prop_size <= JS_OBJ_LEARNED_INLINE_MAX)
             ys->pad = (uint16_t)nsh->prop_size;
@@ -2779,20 +2779,23 @@ static JSValue jh_check_brand(JSContext *ctx, JSValue o, JSValue func)
 static JSValue jh_new_object(JSContext *ctx, uint64_t place)
 {
     uint16_t *slot = &ctx->rt->jit->objsite[place % countof(ctx->rt->jit->objsite)];
+    YNursery *yn = ctx->rt->nursery;
     YSite *ys;
     JSValue r;
     int young = 1;
 
-    if (unlikely(*slot == 0) && y_site_n < countof(qjs_ysite))
-        *slot = (uint16_t)y_site_n++;
-    ys = &qjs_ysite[*slot];
+    if (unlikely(yn == NULL))
+        return js_new_plain_object_ex(ctx, js_dup_shape(ctx->object_shape), 0, 0);
+    if (unlikely(*slot == 0) && yn->site_n < countof(yn->site))
+        *slot = (uint16_t)yn->site_n++;
+    ys = &yn->site[*slot];
     if (unlikely(ys->pre) && *slot != 0 && (++ys->tick & 63))
         young = 0;
     r = js_new_plain_object_ex(ctx, js_dup_shape(ctx->object_shape), *slot != 0 ? ys->pad : 0, young);
     if (likely(JS_VALUE_GET_TAG(r) == JS_TAG_OBJECT) && Y_YOUNG(JS_VALUE_GET_OBJ(r)) && *slot != 0) {
         uint32_t *si = (uint32_t *)JS_VALUE_GET_OBJ(r);
 
-        qjs_ysite[*si].made--;
+        yn->site[*si].made--;
         ys->made++;
         *si = *slot;
     }
@@ -2821,7 +2824,8 @@ static JSValue jh_new_filled(JSContext *ctx, JSShape *sh, uint64_t cap, JSValue 
     if (cap > room)
         room = cap > JS_OBJ_LEARNED_INLINE_MAX ? JS_OBJ_LEARNED_INLINE_MAX : (uint32_t)cap;
     if (room != 0 && sh->y_site != 0 && JS_RELAXED_LOAD(y_interp_on) && y_mine(ctx)) {
-        YSite *ys = &qjs_ysite[sh->y_site];
+        YNursery *yn = rt->nursery;
+        YSite *ys = &yn->site[sh->y_site];
 
         room = y_plain_cap(room);
         if (ys->pre && (ys->tick + 1) & 63 && (p = js_plain_block_cached(rt, room)) != NULL) {
@@ -4045,10 +4049,12 @@ JIT_KEEP_STUB(jit_k_poll, jk_poll, JIT_KEEP_THROWS)
 static __attribute__((noinline, preserve_all)) void jit_note_full(void *p) { qjs_y_note_slow(p); }
 static __attribute__((noinline, preserve_all)) void jit_note(void *p)
 {
-    if (unlikely(y_roots_n >= y_roots_cap))
+    YNursery *yn = Y_NUR_OF(p);
+
+    if (unlikely(yn->roots_n >= yn->roots_cap))
         jit_note_full(p);
     else
-        y_roots[y_roots_n++] = p;
+        yn->roots[yn->roots_n++] = p;
 }
 static __attribute__((naked, noinline)) void jit_k_note(void)
 {
