@@ -51,6 +51,7 @@
 #define JIT_BASE_WORK       150000  /* bytes of register code begun by calls, after which a function in baseline code is hot whether or not a poll met it */
 #define JIT_EARLY_POLLS     24      /* polls after which code made too early is made again, */
 #define JIT_MAX_EARLY       3       /* and how often */
+#define JIT_FORIN_SPARES 4
 #define JIT_LITS            64      /* regexp literals whose object is shared */
 #define JIT_SELF_EXITS      40      /* exits in them before a function calls the builtins instead */
 #define JIT_MAX_SELFS       8       /* times the JS versions of array builtins are made, each time for another realm */
@@ -150,6 +151,7 @@ typedef struct JSJitFn {
     JSFunctionBytecode *b;
     uint8_t state, sup;             /* sup: what jj_supported said, 3 before it was asked */
     uint8_t bare;                   /* sup is 2, but code from the function's start needs no frame */
+    uint8_t wants_nt;               /* it asks for new.target */
     uint8_t ctor;                   /* a class constructor */
     uint8_t in_loop;                /* the last tick came from a back edge */
     uint8_t njobs;
@@ -275,9 +277,11 @@ typedef struct JSJit {
     uint8_t lits_busy;
     JSVarRef **cells;               /* homes of captured variables that compiled code made and may still name: a count is held for each */
     uint32_t ncells, ccells, nseen;
-    JSValue forin_spare;            /* the iterator of a for-in that has ended, for the next one; or undefined */
     uint16_t objsite[512];          /* nursery records of the places that make an empty object, by a hash of the place */
     JSValue step_out[JJ_STEP_REGS]; /* results of a helper that has more than one; read at once */
+    JSValue forin_spare[JIT_FORIN_SPARES]; /* iterators of for-in loops that have ended, for the next ones, or undefined: loops inside each other
+                                       take one each. Behind step_out, by whose address compiled code finds the first. One keeps its last object until
+                                       it is used again or the next reconcile */
     struct JSJitTpls *tpls;
     /* the compiler's thread */
     struct JSJitJob *jobs, *todo, *done, *free;
@@ -1679,7 +1683,7 @@ static JSValue js_jit_reflect_construct(JSContext *ctx, JSValueConst func, JSVal
         return JS_UNINITIALIZED;
     b = co->u.func.function_bytecode;
     p = JS_VALUE_GET_OBJ(args);
-    if (b->is_derived_class_constructor || b->aot_fn != NULL || !b->regvm_light || b->realm != ctx || b->jit_opt == NULL || js_jit_deep(ctx->rt) ||
+    if (b->is_derived_class_constructor || b->aot_fn != NULL || !js_jit_new_enters(b) || b->realm != ctx || b->jit_opt == NULL || js_jit_deep(ctx->rt) ||
         !(p->class_id == JS_CLASS_ARRAY || p->class_id == JS_CLASS_ARGUMENTS) || !p->fast_array || p->holey || !JS_ARR_GENERIC(p) ||
         (n = p->u.array.count) > countof(v) || p->shape->prop_count == 0 || get_shape_prop(p->shape)[0].atom != JS_ATOM_length ||
         (get_shape_prop(p->shape)[0].flags & JS_PROP_TMASK) != 0 || JS_VALUE_GET_TAG(p->prop[0].u.value) != JS_TAG_INT ||
@@ -2497,6 +2501,25 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_to_opt(REGVM_ARGS)
 
 /* ---- ticks ---- */
 
+static int jit_wants_new_target(const JSRegRopInfo *ri, const uint8_t *p, const uint8_t *end)
+{
+    int sz;
+
+    for (; p < end; p += 1 + sz) {
+        if (*p >= ROP_COUNT || regvm_rop_fmt[*p] == NULL || (sz = regvm_rop_wsize(ri, *p)) < 0)
+            return 1;
+        if (*p == ROP_special_object && p[3] == OP_SPECIAL_OBJECT_NEW_TARGET)
+            return 1;
+    }
+    return 0;
+}
+
+/* May `new` enter the code the function has of its own? Its entry does not say what new.target is. */
+static bool js_jit_new_enters(const JSFunctionBytecode *b)
+{
+    return b->regvm_light || (b->jit != NULL && b->jit->bare && !b->jit->wants_nt);
+}
+
 /* Which kind of code can the function have? */
 static void jit_ask(JSRuntime *rt, JSJitFn *jf)
 {
@@ -2508,6 +2531,7 @@ static void jit_ask(JSRuntime *rt, JSJitFn *jf)
     for (i = 0; i < b->arg_count && !b->is_strict_mode; i++)
         argset |= b->vardefs[i].is_captured;
     jf->sup = (uint8_t)jj_supported(&rt->jit->lay, b->regvm_code, (uint32_t)b->regvm_len);
+    jf->wants_nt = (uint8_t)jit_wants_new_target(rt->regvm_rop_info, b->regvm_code, b->regvm_code + b->regvm_len);
     jf->bare = jf->sup == 2 && jit_framable(b) && 
                jj_bare(&rt->jit->lay, b->regvm_code, (uint32_t)b->regvm_len, b->arg_count, argset, jf->ctor);
 }

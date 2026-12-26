@@ -699,6 +699,9 @@ static void take_nursery(JSContext *ctx, JJLayout *l)
         l->y_stride[Y_CLS_CELL] = 0;
     /* what a class not used yet will have, so that code does not depend on what ran before */
     static_assert(JJ_PLAIN_ROOM_MAX == JS_OBJ_LEARNED_INLINE_MAX, "the room an object is given at most");
+#if !QJS_PACKED_ARRAYS
+    static_assert(JJ_ARRAY_EMPTY == JS_YARR_EMPTY, "the room of an empty array");
+#endif
     for (i = 1; i <= JJ_PLAIN_ROOM_MAX; i++) {
         uint32_t c = y_plain_cls(i), bsi = JS_RELAXED_LOAD(js_plain_obj_bsi[y_plain_cap(i)]);
 
@@ -2016,6 +2019,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     job->lay.ctx = ctx;
     take_nursery(ctx, &job->lay);
     job->lay.p_global_obj = &ctx->global_obj;
+    job->lay.no_text = ctx->rt->atom_array[JS_ATOM_empty_string];
     job->bytes = 0;
     job->globals = 0;
     in->lay = &job->lay;

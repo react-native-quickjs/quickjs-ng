@@ -60,6 +60,7 @@
 #define JJ_TAG_SYMBOL       5
 #define JJ_TAG_BIGINT       6
 #define JJ_TAG_COUNTED_END  7       /* tags below this one are reference counted */
+#define JJ_ARRAY_EMPTY 4            /* elements that `[]` has room for */
 #define JJ_PLAIN_ROOM_MAX 31        /* fields an object made here has room for at most */
 #define JJ_TAG_INT          7
 #define JJ_TAG_BOOL         8
@@ -374,6 +375,7 @@ typedef struct JJLayout {
     uint32_t iter_plain;                        /* walking an array runs nothing but the engine's own iterator */
     const void *fn_apply;                       /* the context's Function.prototype.apply, or NULL when it was replaced */
     const void *p_stack_limit, *p_zct_len, *p_zct_nobj, *p_zct_limit, *p_global_obj;
+    const void *no_text;                        /* the empty string constants have */
     const void *ctx;
     /* the nursery, when this runtime has it: per class of plain objects where the next cell is, its size and the word in front of it */
     const void *y_cls;                          /* NULL: none */

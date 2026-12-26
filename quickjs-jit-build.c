@@ -3508,6 +3508,19 @@ static uint32_t helper_binary(JB *jb, int sub, uint32_t a, uint32_t b)
     args[0] = a;
     args[1] = b;
     args[2] = jb_num(jb, (uint32_t)sub);
+    if (sub == REG_BIN_ADD && sa && sb && jb->g->lay->no_text != NULL) {
+        /* a string and the empty one */
+        int k;
+
+        for (k = 0; k < 2; k++) {
+            const JNode *c = jj_at(jb->g, args[k]);
+
+            if (c->op == J_CONST && c->rep == R_TAG &&
+                jb->g->consts.v[c->aux] == ((uint64_t)JJ_TAG_STRING << 48 | (uint64_t)(uintptr_t)jb->g->lay->no_text) &&
+                jj_at(jb->g, args[!k])->rep == R_TAG)
+                return args[!k];
+        }
+    }
     return jb_call(jb, how, JH_BINARY, R_TAG, type, 3, args);
 }
 
@@ -5041,6 +5054,8 @@ static void put_in(JB *jb, uint32_t o, uint32_t k, uint32_t v, int cls, int fb)
         jb_check(jb, J_CHECK_ARR, R_NONE, 0, o, JN_NONE, never_ran(jb, fb), JX_SHAPE);
     else
         jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o, JN_NONE, (uint32_t)(jb->g->lay->cls_ta_first + cls - 1), JX_SHAPE);
+    if (cls == 0)
+        v = jb_tag(jb, v);              /* nothing comes between making room and the store, so that they can be one */
     if (cls == 0 && (fb & JF_BOUNDS)) {
         /* anywhere: over a hole or past the end, too */
         jb_check(jb, J_GROW, R_NONE, 0, o, k, 2, JX_SHAPE);
@@ -5051,7 +5066,6 @@ static void put_in(JB *jb, uint32_t o, uint32_t k, uint32_t v, int cls, int fb)
         jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, k, n, 0, JX_BOUNDS);
     }
     if (cls == 0) {
-        v = jb_tag(jb, v);
         jb_check3(jb, J_STORE_ELEM, R_NONE, 0, o, k, v, 0, JX_BOUNDS);
         jb->effect = 1;
         return;

@@ -135,7 +135,8 @@ static void js_jit_new(JSRuntime *rt)
     jobs = js_mallocz_rt(rt, JIT_JOBS * sizeof(*jobs));
     J->rt = rt;
     J->mode = JS_JIT_FULL;
-    J->forin_spare = JS_UNDEFINED;
+    for (i = 0; i < JIT_FORIN_SPARES; i++)
+        J->forin_spare[i] = JS_UNDEFINED;
     J->step_gen = 1;
     J->mem_limit = JIT_MEM_LIMIT;
     J->rnd = 1;
@@ -286,8 +287,10 @@ static void js_jit_stop(JSRuntime *rt)
         js_drc_reconcile(rt);           /* function objects in the nursery name cells without counting them; after it they do */
     while (J->ncells != 0)
         free_var_ref(rt, J->cells[--J->ncells]);
-    JS_FreeValueRT(rt, J->forin_spare);
-    J->forin_spare = JS_UNDEFINED;
+    for (i = 0; i < JIT_FORIN_SPARES; i++) {
+        JS_FreeValueRT(rt, J->forin_spare[i]);
+        J->forin_spare[i] = JS_UNDEFINED;
+    }
     if (J->held_at == J->ncollect)
         js_drc_reconcile(rt);           /* objects of the nursery have shapes that only the table holds */
     jit_drop_held(rt);

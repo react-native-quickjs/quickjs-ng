@@ -681,6 +681,8 @@ static JSValue jit_re_direct(JSContext *ctx, JSValue callee, JSValue rv, JSValue
                 return test ? JS_FALSE : JS_NULL;
         }
     }
+    if (e->strategy == JS_REGEXP_MATCH_FIRST_SET && !e->r.anchored && !(flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY)))
+        e->quick = RE_QUICK_SCAN;
     if (e->strategy != JS_REGEXP_MATCH_ATOM && (e->aot == NULL || (wide ? e->aot->fn16 == NULL : e->aot->fn8 == NULL)))
         return no;
     if (JS_VALUE_GET_OBJ(callee)->u.cfunc.realm != ctx || (test && (!ctx->re_snap_n || !js_regexp_proto_pristine(ctx))))
@@ -791,7 +793,11 @@ static JSValue jh_re_run(JSContext *ctx, JSValue callee, JSValue this_obj, JSVal
             int test = (const void *)JS_VALUE_GET_OBJ(callee)->u.cfunc.c_function.generic == (const void *)js_regexp_test;
 
             /* a negative index is read as 0 by the general way. `test` calls the `exec` a program may have replaced */
-            if (at <= (uint32_t)INT32_MAX && (at >= str->len || !(e->unit_sets[str8((JSString *)str)[at]] & 1)) &&
+            if (e->quick == RE_QUICK_SCAN) {
+                if (str->len <= 4096 && js_regexp_none_of(e->meta + LRE_META_HEADER_LEN + 1, str8((JSString *)str), str->len) &&
+                    (!test || (ctx->re_snap_n && JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_REGEXP]) == ctx->rt->re_same)))
+                    return test ? JS_FALSE : JS_NULL;
+            } else if (at <= (uint32_t)INT32_MAX && (at >= str->len || !(e->unit_sets[str8((JSString *)str)[at]] & 1)) &&
                 (!test || (ctx->re_snap_n && JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_REGEXP]) == ctx->rt->re_same))) {
                 if (e->quick == RE_QUICK_STICKY)
                     *li = js_int32(0);
@@ -1267,7 +1273,7 @@ static JSValue jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JSValue 
         JSObject *co = JS_VALUE_GET_OBJ(callee);
         JSFunctionBytecode *b = co->u.func.function_bytecode;
 
-        if ((b->is_derived_class_constructor || b->regvm_light) && b->aot_fn == NULL && b->realm == ctx) {
+        if ((b->is_derived_class_constructor || js_jit_new_enters(b)) && b->aot_fn == NULL && b->realm == ctx) {
             if (unlikely(--ctx->interrupt_counter <= 0)) {
                 if (unlikely(__js_poll_interrupts(ctx))) {
                     JIT_LEAVE(ctx);
@@ -1284,7 +1290,7 @@ static JSValue jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JSValue 
                     r = js_jit_construct(ctx, co, nt, w, (int)n);
             } else if (b->is_derived_class_constructor) {
                 /* the general way */
-            } else if (b->regvm_code != NULL && !b->is_lazy) {
+            } else if (b->regvm_code != NULL && !b->is_lazy && b->regvm_light) {
                 JSFunctionBytecode *nb = jit_bc_of(nt);
                 JSValue obj = js_create_from_ctor_cap_y(ctx, nt, JS_CLASS_OBJECT, nb->inst_inline_cap, 1);
 
@@ -1321,8 +1327,9 @@ static JSValue jh_new_array(JSContext *ctx, JSValue callee, JSValue v)
     if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_INT && JS_VALUE_GET_INT(v) >= 0)) {
 #if !QJS_PACKED_ARRAYS
         uint32_t n = (uint32_t)JS_VALUE_GET_INT(v), room = n + (n == 0);
-        JSObject *p = room <= JS_YARR_MAX && JS_RELAXED_LOAD(y_interp_on) && !y_formless && y_mine(ctx) ?
-                      js_young_array_cell(ctx, 4 + room, &js_young_arr_bsi[room], ctx->array_shape, 1, (int)room, 0) : NULL;
+        JSObject *p = room > JS_YARR_LONG || !JS_RELAXED_LOAD(y_interp_on) || y_formless || !y_mine(ctx) ? NULL :
+                      room > JS_YARR_MAX ? js_young_long_array(ctx, 0, (int)room) :
+                      js_young_array_cell(ctx, 4 + room, &js_young_arr_bsi[room], ctx->array_shape, 1, (int)room, 0);
 
         r = p != NULL ? js_young_result(JIT_OBJVAL(p)) : js_new_array_room(ctx, n);
         if (likely(!JS_IsException(r)))
@@ -1385,7 +1392,13 @@ static JSValue jh_has_own(JSContext *ctx, JSValue o, JSValue key, JSValue f)
     JSValue r;
 
     if (likely(jit_is_has_own(f))) {
-        int k = js_has_own_atom_key(ctx, o, key);
+        int k;
+
+        /* the name a for-in over an object of this shape is at */
+        if (JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(key) == JS_TAG_STRING && JS_VALUE_GET_OBJ(o)->shape == ctx->rt->forin_shape &&
+            JS_VALUE_GET_STRING(key) == (JSString *)ctx->rt->forin_key)
+            return JS_TRUE;
+        k = js_has_own_atom_key(ctx, o, key);
 
         if (likely(k >= 0))
             return js_bool(k);
@@ -1658,6 +1671,12 @@ static JSValue jh_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
             return r;
     }
 
+    if (sub == REG_BIN_ADD && JS_VALUE_GET_TAG(a) == JS_TAG_STRING && JS_VALUE_GET_TAG(b) == JS_TAG_STRING) {
+        if (JS_VALUE_GET_STRING(a)->len == 0)
+            return b;
+        if (JS_VALUE_GET_STRING(b)->len == 0)
+            return a;
+    }
     if (sub == REG_BIN_ADD && JS_VALUE_GET_TAG(a) == JS_TAG_STRING && JS_VALUE_GET_STRING(a)->len >= JIT_GROW_MIN) {
         r = jit_str_append(ctx, JS_VALUE_GET_STRING(a), b);
         if (!JS_IsUninitialized(r))
@@ -3396,6 +3415,41 @@ static JSValue jh_closure(JSContext *ctx, JSValue maker, JSFunctionBytecode *c, 
     return likely(p != NULL) ? JIT_OBJVAL(p) : jit_closure_slow(ctx, maker, c, w, n);
 }
 
+/* The loop of the iterator `ev` is over and nothing asks it again: it is kept for the next one. What it holds goes when that begins, or with the next
+   reconcile. */
+static inline void jit_forin_keep(JSRuntime *rt, JSValue ev)
+{
+    JSJit *J = rt->jit;
+    int i;
+
+    for (i = 0; i < JIT_FORIN_SPARES; i++)
+        if (JS_VALUE_GET_TAG(J->forin_spare[i]) == JS_TAG_UNDEFINED) {
+            J->forin_spare[i] = js_dup(ev);
+            return;
+        }
+}
+
+static void jit_forin_let_go(JSRuntime *rt, JSForInIterator *it)
+{
+    JSValue v = it->obj;
+
+    if (it->pin_shape != NULL)
+        js_free_shape(rt, it->pin_shape);
+    it->pin_shape = NULL;
+    it->obj = JS_UNDEFINED;
+    JS_FreeValueRT(rt, v);
+}
+
+/* What the kept iterators still hold is given back. */
+static void js_jit_forin_rest(JSRuntime *rt)
+{
+    int i;
+
+    for (i = 0; rt->jit != NULL && i < JIT_FORIN_SPARES; i++)
+        if (JS_VALUE_GET_TAG(rt->jit->forin_spare[i]) == JS_TAG_OBJECT)
+            jit_forin_let_go(rt, JS_VALUE_GET_OBJ(rt->jit->forin_spare[i])->u.for_in_iterator);
+}
+
 /* The next name of a for-in over an object that still has the shape the walk began with, as the instruction itself does it. 0: not such a case. */
 static int jit_for_in_next(JSContext *ctx, JSValue ev, JSValue *name, JSValue *done)
 {
@@ -3410,6 +3464,30 @@ static int jit_for_in_next(JSContext *ctx, JSValue ev, JSValue *name, JSValue *d
         return 0;
     it = JS_VALUE_GET_OBJ(ev)->u.for_in_iterator;
     pin = it->pin_shape;
+    if (it->is_array && JS_VALUE_GET_TAG(it->obj) == JS_TAG_OBJECT) {
+        /* the elements of an array: the present ones need no look-up */
+        JSObject *p = JS_VALUE_GET_OBJ(it->obj);
+        JSValue v;
+
+        i = it->idx;
+        if (i >= it->array_length) {
+            jit_forin_keep(rt, ev);
+            *name = JS_UNDEFINED;
+            *done = JS_TRUE;
+            return 1;
+        }
+        if (p->class_id != JS_CLASS_ARRAY || !p->fast_array || i >= p->u.array.count || !JS_ARR_GENERIC(p) || js_array_slot_is_hole(JS_ARR_VALS(p)[i]))
+            return 0;
+        v = js_index_to_string(ctx, i);
+        if (JS_IsException(v)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            return 0;
+        }
+        it->idx = i + 1;
+        *name = jit_out(ctx, v);
+        *done = JS_FALSE;
+        return 1;
+    }
     if (pin == NULL || JS_VALUE_GET_OBJ(it->obj)->shape != pin)
         return 0;
     prs = get_shape_prop(pin);
@@ -3419,16 +3497,7 @@ static int jit_for_in_next(JSContext *ctx, JSValue ev, JSValue *name, JSValue *d
     if (i >= n) {
         if (it->idx < i)
             it->idx = i;
-        if (JS_VALUE_GET_TAG(rt->jit->forin_spare) == JS_TAG_UNDEFINED) {
-            /* the loop is over and nothing asks its iterator again */
-            JSValue obj = it->obj;
-
-            it->obj = JS_UNDEFINED;
-            it->pin_shape = NULL;
-            js_free_shape(rt, pin);
-            JS_FreeValueRT(rt, obj);
-            rt->jit->forin_spare = js_dup(ev);
-        }
+        jit_forin_keep(rt, ev);
         *name = JS_UNDEFINED;
         *done = JS_TRUE;
         return 1;
@@ -3460,23 +3529,52 @@ static bool jit_for_in_again(JSContext *ctx, JSValue o, JSValue s)
     JSObject *p, *t;
     JSForInIterator *it;
     JSShape *sh;
+    JSValue old;
     int slot;
 
     if (JS_VALUE_GET_TAG(s) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT || JS_REF_COUNT(JS_VALUE_GET_OBJ(s)) != 1)
         return false;
     p = JS_VALUE_GET_OBJ(o);
     sh = p->shape;
+    it = JS_VALUE_GET_OBJ(s)->u.for_in_iterator;
+    if (p->class_id == JS_CLASS_ARRAY) {
+        /* with nothing but its length beside the elements, and no names in its prototypes */
+        if (!p->fast_array || sh->prop_count != 1)
+            return false;
+        for (t = sh->proto; t != NULL; t = t->shape->proto)
+            if (t->class_id == JS_CLASS_PROXY || js_proto_has_enum_string_prop(ctx, t) != 0)
+                return false;
+        jit_forin_let_go(rt, it);
+        it->obj = js_dup(o);
+        it->idx = 0;
+        it->is_array = true;
+        it->array_length = p->u.array.count;
+        return true;
+    }
     slot = (int)(((uintptr_t)sh >> 5) & (JS_PIN_MEMO_SIZE - 1));
     if (p->class_id != JS_CLASS_OBJECT || p->fast_array || p->is_exotic || !sh->is_hashed || rt->pin_memo_shape[slot] != sh || !rt->pin_memo_ok[slot])
         return false;
     for (t = sh->proto; t != NULL; t = t->shape->proto)
         if (t->is_exotic || t->shape->noenum_gen != rt->noenum_gen + 1 || t->shape->noenum_count != t->shape->prop_count)
             return false;
-    it = JS_VALUE_GET_OBJ(s)->u.for_in_iterator;
+    old = it->obj;
     it->obj = js_dup(o);
-    it->pin_shape = js_dup_shape(sh);
+    JS_FreeValueRT(rt, old);
+    if (it->pin_shape != sh) {
+        if (it->pin_shape != NULL)
+            js_free_shape(rt, it->pin_shape);
+        it->pin_shape = js_dup_shape(sh);
+    }
     it->idx = 0;
     it->is_array = false;
+    if (rt->forin_shape != sh) {
+        /* the first step finds the shape noted, and no name with it */
+        if (rt->forin_shape)
+            js_free_shape(rt, rt->forin_shape);
+        rt->forin_shape = js_dup_shape(sh);
+        rt->forin_atom = JS_ATOM_NULL;
+        rt->forin_key = NULL;
+    }
     return true;
 }
 
@@ -3499,10 +3597,14 @@ static JSValue jh_eval_name(JSContext *ctx, JSValue o, uint64_t atom)
 
 static JSValue jh_for_in_start(JSContext *ctx, JSValue o)
 {
-    JSValue r = ctx->rt->jit->forin_spare;
+    JSValue *spare = ctx->rt->jit->forin_spare, r;
+    int i;
 
+    for (i = 0; i < JIT_FORIN_SPARES - 1 && JS_VALUE_GET_TAG(spare[i]) == JS_TAG_UNDEFINED; i++)
+        ;
+    r = spare[i];
     if (likely(jit_for_in_again(ctx, o, r))) {
-        ctx->rt->jit->forin_spare = JS_UNDEFINED;
+        spare[i] = JS_UNDEFINED;
         return jit_out(ctx, r);
     }
     {
@@ -3783,12 +3885,12 @@ static JSValue jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue in
         if ((t->class_id == JS_CLASS_MAP_ITERATOR || t->class_id == JS_CLASS_SET_ITERATOR) && f->class_id == JS_CLASS_C_FUNCTION &&
             f->u.cfunc.cproto == JS_CFUNC_iterator_next && f->u.cfunc.c_function.iterator_next == js_map_iterator_next &&
             t->class_id == JS_CLASS_MAP_ITERATOR + f->u.cfunc.magic && t->u.map_iterator_data->kind != JS_ITERATOR_KIND_KEY_AND_VALUE) {
-            /* the next key or value: nothing is made, and nothing of the program runs */
-            JSValue v = js_map_iterator_next(ctx, it, 0, NULL, &done, f->u.cfunc.magic);
+            /* the next key or value: nothing is made, and nothing of the program runs. The record keeps the value */
+            JSMapRecord *mr = js_map_iterator_move(ctx, t->u.map_iterator_data, f->u.cfunc.magic);
 
             J->step_out[0] = index;
-            J->step_out[1] = done ? JS_UNDEFINED : it;
-            return done ? JS_UNINITIALIZED : jit_out(ctx, v);
+            J->step_out[1] = mr == NULL ? JS_UNDEFINED : it;
+            return mr == NULL ? JS_UNINITIALIZED : t->u.map_iterator_data->kind == JS_ITERATOR_KIND_KEY || f->u.cfunc.magic ? mr->key : mr->value;
         }
     }
     c.kind = REG_CTL_ITER;
