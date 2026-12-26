@@ -4081,13 +4081,11 @@ enum { JWJ_COMPILE, JWJ_INSTANTIATE };
 static JSValue jw_job_result(JSContext *ctx, int kind, JSValueConst src, JSValueConst imports)
 {
     const char *what = kind == JWJ_COMPILE ? "WebAssembly.compile()" : "WebAssembly.instantiate()";
-    JWModule *m = JS_GetOpaque(src, ctx->rt->wasm->cls[JO_MODULE]);
+    JWModule *m;
     JSValue mod, inst, o;
     uint8_t *p;
     uint32_t n;
 
-    if (m != NULL && kind == JWJ_INSTANTIATE)
-        return jw_instantiate(ctx, m, imports, JS_UNDEFINED);
     if (!jw_may_compile(ctx, what) || jw_bytes(ctx, src, &p, &n, what) || (m = jw_module_new(ctx, p, n, what)) == NULL)
         return JS_EXCEPTION;
     mod = jw_object(ctx, JS_UNDEFINED, JO_MODULE, m);
@@ -4116,7 +4114,7 @@ static JSValue jw_job_result(JSContext *ctx, int kind, JSValueConst src, JSValue
     return JS_EXCEPTION;
 }
 
-/* argv: resolve, reject, the bytes or the module, the imports, the kind */
+/* argv: resolve, reject, the bytes, the imports, the kind */
 static JSValue jw_job(JSContext *ctx, int argc, JSValueConst *argv)
 {
     JSValue v = jw_job_result(ctx, JS_VALUE_GET_INT(argv[4]), argv[2], argv[3]), r;
@@ -4146,8 +4144,24 @@ static JSValue js_wasm_async(JSContext *ctx, JSValueConst this_val, int argc, JS
     if (magic == JWJ_INSTANTIATE && !JS_IsUndefined(imports) && !JS_IsObject(imports)) {
         JS_ThrowTypeError(ctx, "WebAssembly.instantiate(): Argument 1 must be an object");
     } else if (magic == JWJ_INSTANTIATE && JS_GetOpaque(argv[0], ctx->rt->wasm->cls[JO_MODULE]) != NULL) {
-        src = js_dup(argv[0]);
-        ok = 1;
+        /* the imports are read before the call returns, and there is nothing to wait for behind that */
+        JSValue in = jw_instantiate(ctx, JS_GetOpaque(argv[0], ctx->rt->wasm->cls[JO_MODULE]), imports, JS_UNDEFINED);
+
+        if (JS_IsException(in) && JS_IsUncatchableError(ctx->rt->current_exception)) {
+            /* the embedder's interrupt: no program handles it */
+            JS_FreeValue(ctx, funcs[0]);
+            JS_FreeValue(ctx, funcs[1]);
+            JS_FreeValue(ctx, promise);
+            return in;
+        }
+        if (!JS_IsException(in)) {
+            r = JS_Call(ctx, funcs[0], JS_UNDEFINED, 1, vc(&in));
+            JS_FreeValue(ctx, in);
+            JS_FreeValue(ctx, r);
+            JS_FreeValue(ctx, funcs[0]);
+            JS_FreeValue(ctx, funcs[1]);
+            return promise;
+        }
     } else {
         uint8_t *p;
         uint32_t n;

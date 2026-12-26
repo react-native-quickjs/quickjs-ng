@@ -203,4 +203,22 @@ const empty = new Mod().bytes();
   }
 }
 
+// the imports of a module are read before `instantiate` returns, those of bytes later
+{
+  const m = new Mod();
+  m.importFunc('m', 'f', [], []);
+  const seen = [], imports = { get m() { seen.push('m'); return { get f() { seen.push('f'); return () => {}; } }; } };
+  const p = W.instantiate(new Module(m.bytes()), imports);
+  same(seen, ['m', 'f']);
+  ok(await p instanceof Instance);
+  const q = W.instantiate(m.bytes(), imports);
+  eq(seen.length, 2);
+  await q;
+  eq(seen.length, 4);
+  const r = W.instantiate(new Module(m.bytes()), { get m() { throw new RangeError('no'); } });
+  let e;
+  await r.catch(x => { e = x; });
+  ok(e instanceof RangeError);
+}
+
 done('api');
