@@ -11,7 +11,7 @@ out.push(s, reads, writes);
 /* one of them gets other code, one loses its getter, one throws, one is a plain value now */
 Object.defineProperty(list[7], 'a', { get: () => 1000, configurable: true });
 s = 0; for (let i = 0; i < 50; i++) s = (s + sum(list)) % 1000003; out.push(s);
-Object.defineProperty(list[9], 'a', { get: undefined, set: undefined, configurable: true });
+Object.defineProperty(list[9], 'a', { get: undefined, set() {}, configurable: true });
 out.push(String(sum(list)));
 Object.defineProperty(list[9], 'a', { value: 5, writable: true });
 out.push(sum(list));
