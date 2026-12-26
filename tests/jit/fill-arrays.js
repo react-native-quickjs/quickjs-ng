@@ -12,7 +12,7 @@ function gaps(n) { var a = new Array(n); for (let i = 0; i < n; i += 3) a[i] = i
 function count(a, n) { var c = 0; for (var i = -2; i < n; i++) if (i in a) c++; else c += 1000; return c; }
 function not(a, n) { var c = 0; for (var i = 0; i < n; i++) if (!(i in a)) c++; return c; }
 function val(a, n) { var c = []; for (var i = 0; i < n; i++) c.push(i in a); return c; }
-function grow(a, v, k) { for (var i = 0; i < k; i++) a[i] = v; return a.length; }
+function grow(a, v, k) { try { for (var i = 0; i < k; i++) a[i] = v; } catch (e) { return e.name; } return a.length; }
 var ta = new Int16Array(20), holes = [1, , 3, , , 6], sum = (a) => a.length + ":" + a.reduce((x, y) => x + (y && y.i !== undefined ? y.i : Number(y) || 0), 0);
 for (i = 0; i < 400; i++) {
     var r = [ints(40), dbls(30), bools(25), objs(20), mixed(23), past(9), down(12), gaps(22), fill(17, undefined), fill(9, null), fill(9, 1.5), fill(9, "x"), fill(0, 1), fill(33, -0)].map(sum);

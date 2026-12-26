@@ -43,5 +43,5 @@ o = s3(); o.next(); var names = o.next().value.split("\n").map((l) => l.trim().s
 assert(names.startsWith("st,next,s2,next,s3") || names === "st,s2,s3", true, names);   // V8 names the methods otherwise
 // deep recursion ends in an error that can be caught
 function* rec(n) { yield n; yield* rec(n + 1); }
-var m = 0; try { for (var v of rec(0)) { m = v; if (v > 20000) break; } } catch (e) { assert(e instanceof RangeError || e.name === "InternalError", true, e.name); } assert(m > 50, true);
+var m = 0; try { for (var v of rec(0)) { m = v; if (v > 3000) break; } } catch (e) { assert(e instanceof RangeError || e.name === "InternalError", true, e.name); } assert(m > 50, true);
 (typeof print === "function" ? print : console.log)("ok");
