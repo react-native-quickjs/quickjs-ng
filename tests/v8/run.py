@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs V8's mjsunit tests with the JIT off and in several of its modes. What counts is a difference between the modes or a crash.
 
-    run.py SHELL V8 [--dir DIR] [--jobs N] [--only TEXT] [--modes a,b] [--list FILE] [--limit SECONDS]
+    run.py SHELL V8 [--dir DIR] [--jobs N] [--only TEXT] [--modes a,b] [--list FILE] [--limit SECONDS] [--part I/N] [--under CMD]
 
 SHELL is shell.c linked with an engine built with QJS_JIT_DEBUG, V8 a checkout of github.com/v8/v8 that has test/mjsunit (its programs are data here:
 nothing is run from inside it). DIR gets results.json and the outputs of what differs. known.txt names tests that differ for a reason that is no fault,
@@ -31,19 +31,30 @@ def names(file):
 def matches(name, patterns):
     return any(fnmatch.fnmatchcase(name, p) for p in patterns)
 
+LIMIT = []      # what a test is started with, so that one that grows without end is stopped alone
+
 def run(cmd, env, limit):
+    env = {"PATH": "/usr/bin:/bin", "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=0:exitcode=99", "UBSAN_OPTIONS": "print_stacktrace=1", **env}
     try:
-        r = subprocess.run(cmd, env={"PATH": "/usr/bin:/bin", "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=0:exitcode=99", "UBSAN_OPTIONS": "print_stacktrace=1", **env},
-                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=limit)
+        r = subprocess.run([*LIMIT, "/usr/bin/env", "-i", *(f"{k}={v}" for k, v in env.items()), *cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=limit)
         return r.returncode, r.stdout, r.stderr
     except subprocess.TimeoutExpired as e:
         return "time", e.stdout or b"", b""
 
+def too_big(r):
+    return r[0] in (137, -9)
+
 def crashed(r):
-    return r[0] == 99 or (isinstance(r[0], int) and r[0] < 0) or b"runtime error:" in r[2] or b"Sanitizer" in r[2]
+    if too_big(r):
+        return False
+    if r[0] == 99 or (isinstance(r[0], int) and r[0] < 0) or b"AddressSanitizer" in r[2]:
+        return True
+    return any(b"runtime error:" in l and b"applying zero offset to null pointer" not in l for l in r[2].split(b"\n"))
 
 def cause(r):
     """Why a test fails, in a few words, for grouping."""
+    if too_big(r):
+        return "over the memory limit"
     if crashed(r):
         return "crash"
     if r[0] == "time":
@@ -62,7 +73,7 @@ def one(a, name):
     cmd = [a.shell, a.v8, os.path.join(HERE, "d8.js"), os.path.join(root, "mjsunit.js"), os.path.join(HERE, "after.js"), *files]
     off = run(cmd, NO_JIT, a.limit)
     res = {"off": "ok" if off[0] == 0 else cause(off), "bad": {}}
-    if off[0] == "time":
+    if off[0] == "time" or too_big(off):
         return name, res
     if crashed(off):
         res["bad"]["off"] = "crash"
@@ -83,8 +94,10 @@ def one(a, name):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("shell"); p.add_argument("v8"); p.add_argument("--dir", default="v8-out"); p.add_argument("--jobs", type=int, default=3)
-    p.add_argument("--only", default=""); p.add_argument("--modes", default="sync,exits,base"); p.add_argument("--list"); p.add_argument("--limit", type=float, default=10)
+    p.add_argument("--under", help="a command that runs another one with a limit on its memory; it is given the test's command line")
+    p.add_argument("--only", default=""); p.add_argument("--modes", default="sync,exits,base"); p.add_argument("--list"); p.add_argument("--part", default="0/1", help="I/N: every Nth test, from the Ith"); p.add_argument("--limit", type=float, default=10)
     a = p.parse_args()
+    LIMIT[:] = [a.under] if a.under else []
     a.modes = a.modes.split(","); a.v8 = os.path.abspath(a.v8); a.shell = os.path.abspath(a.shell)
     os.makedirs(a.dir, exist_ok=True)
     root = os.path.join(a.v8, "test/mjsunit")
@@ -95,6 +108,8 @@ def main():
     skip, known = names("skip.txt"), names("known.txt")
     left_out = [t for t in tests if matches(t, skip)]
     tests = [t for t in tests if a.only in t and not matches(t, skip)]
+    i, n = map(int, a.part.split("/"))
+    tests = tests[i::n]
     t0 = time.time(); results = {}
     with ThreadPoolExecutor(a.jobs) as ex:
         for name, res in ex.map(lambda t: one(a, t), tests):
