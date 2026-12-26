@@ -853,10 +853,6 @@ struct JSRuntime {
     /* list of JSGCObjectHeader.link. List of allocated GC objects (used
        by the garbage collector) */
     struct list_head gc_obj_list;
-#if QJS_AOT
-    /* the bytecodes that hold a polymorphic property cache (JSFunctionBytecode.aot_poly), for its release at teardown */
-    struct list_head aot_poly_list;
-#endif
     struct list_head gc_notrace_list; /* acyclic JSFunctionBytecode */
     int gc_notrace_ok;   /* 0 once a 2nd JSContext exists */
     /* list of JSGCObjectHeader.link. Used during JS_FreeValueRT() */
@@ -2265,19 +2261,18 @@ struct JSPutAddEntry {
 void js_aot_gen_layout(JSAotGenLayout *out);
 #endif
 
-/* One polymorphic property cache entry: the receiver shape, the property's
-   byte offset in its object, and whether it may be written (kind 1 = readable
-   own data, 2 = writable own data on a non-prototype). */
-typedef struct JSAotPolyEntry {
-    JSShape *shape;
-    uint32_t off;
-    uint16_t kind;
-    uint16_t fill;
-} JSAotPolyEntry;
-
-#define AOT_POLY_WAYS 4
-
 #define REGVM_PRO_NONE 0xffff
+
+/* What is known about the instances of a function: made when the first one is. The shapes are counted. */
+typedef struct JSFnCtor {
+    JSShape *fn_shape;      /* of the function object, which has its `prototype` in slot proto_slot; or NULL */
+    JSShape *inst_shape[4]; /* of new instances, for the prototypes seen last */
+    uint16_t proto_slot;
+    /* the next entry of inst_shape to fill, and whether the functions of shape fn_shape are known to have no own
+       Symbol.hasInstance (JS_CTOR_NO_HASINSTANCE): cleared whenever the shape changes */
+    uint8_t inst_next;
+#define JS_CTOR_NO_HASINSTANCE 0x80
+} JSFnCtor;
 
 typedef struct JSFunctionBytecode {
     JSGCObjectHeader header; /* must come first */
@@ -2384,24 +2379,12 @@ typedef struct JSFunctionBytecode {
     struct JSFieldTpl *field_tpl;
     uint8_t field_tpl_state; /* 0 unknown, 1 none, 2 built */
     /* A getter whose whole body is `return this.NAME`: 0 unknown, 1 no, 2 yes (acc_atom). */
-    uint8_t set_state; /* a setter whose body is `this.NAME = arg0` (2) or `this.#NAME = arg0` (3, the symbol in closure variable set_atom): 0 unknown, 1 no */
-    JSAtom set_atom;
+    uint8_t set_state; /* a setter whose body is `this.NAME = arg0` (2) or `this.#NAME = arg0` (3, the symbol in closure variable acc_atom): 0 unknown, 1 no */
     uint8_t acc_state; /* 3: `return this.#NAME`, the private symbol in closure variable acc_atom */
     uint8_t gen_yields;     /* a generator's body: 0 unknown, 1 contains a yield, 2 contains none, 3 none and it can run like the body of an
                                ordinary function (see regvm_gen_kind) */
-    JSAtom acc_atom;
-    JSShape *ctor_fn_shape;
-    JSShape *ctor_inst_shape[4];
-    /* The finished instance of a constructor that only stores arguments into fields (qjs_aot_new_fused). */
-    JSShape *ctor_final_shape;
-    uint8_t ctor_fused_ok;  /* ctor_final_shape is set and the constructor is neither derived nor a layout constructor: compiled code may allocate the instance inline */
-    uint8_t ctor_final_tries;
-    uint16_t ctor_proto_slot;
-    /* the next entry of ctor_inst_shape to fill, and whether the functions of shape ctor_fn_shape are known to have no own
-       Symbol.hasInstance (JS_CTOR_NO_HASINSTANCE): cleared whenever the shape changes */
-    uint8_t ctor_inst_next;
-#define JS_CTOR_NO_HASINSTANCE 0x80
-    uint32_t ctor_fused_ep; /* aot_pic_epoch when the field names were last checked against the prototype chain (see qjs_aot_new_fused) */
+    JSAtom acc_atom; /* of the getter or the setter: no body is both */
+    struct JSFnCtor *ctor; /* what `new` learned about the function, or NULL */
     int byte_code_len;
     /* Runtime-only unified IC storage. It is allocated on first successful fill. */
     JSICEntry *ic_table;
@@ -2520,18 +2503,6 @@ typedef struct JSFunctionBytecode {
     /* The unit's native entry for this function (JSAotNFn), or NULL. */
     void *aot_nfn;
     uint32_t aot_index;
-    /* The unit entry of this function's code, set for every live bytecode whose digest the unit holds -- a gated one (aot_fn dropped), a twin
-       of the bound bytecode (aot_fn never set) and the bound one alike. A compiled caller that pins a method cell to a callee compares this: the
-       code is the same, and it calls the entry only when `aot_fn` says this bytecode runs it. */
-    void *aot_ident;
-    /* The per-site polymorphic property cache a specialised body fills: four
-       entries of (shape, offset, kind) per site, allocated on demand and freed
-       with the bytecode. The entries hold counted shape references, so a shape
-       cannot be freed and its address reused while the cache names it. */
-    struct JSAotPolyEntry *aot_poly;
-    struct list_head aot_poly_link; /* in rt->aot_poly_list while aot_poly is set */
-    uint32_t aot_poly_sites;
-    uint32_t aot_poly_stride; /* the allocation's slot stride, for realloc-free fill */
     /* The record and light eligibility a bound function had before binding:
        js_aot_unbind restores them, so a disabled function runs the interpreter
        through its normal call path. The light path's own flag is not saved;
@@ -2562,10 +2533,6 @@ typedef struct JSSourceText {
     JSFreeBytecodeFunc *free_buf;
     void *free_buf_opaque;
 } JSSourceText;
-
-#if QJS_AOT
-void js_aot_poly_free_all(JSRuntime *rt);
-#endif
 
 /* Only register code expands these, so a stack-only build never needs them. */
 #if QJS_REGVM
@@ -5544,7 +5511,6 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     init_list_head(&rt->context_list);
     init_list_head(&rt->gc_obj_list);
 #if QJS_AOT
-    init_list_head(&rt->aot_poly_list);
 #endif
 #if QJS_REGVM
     js_regvm_rop_info_init(rt->regvm_rop_info);
@@ -6958,13 +6924,6 @@ void JS_FreeRuntime(JSRuntime *rt)
         rt->aot_site_count = 0;
     }
     aot_run_free(rt);
-#endif
-#if QJS_AOT
-    /* Release the polymorphic caches' shape references before the final
-       collection, like the site callee references above: a bytecode that is
-       collected below cannot release them itself, and a counted shape would
-       keep its whole object graph reachable. */
-    js_aot_poly_free_all(rt);
 #endif
 
     /* The final collection must break ctx -> global -> closure -> fnbc -> ctx,
@@ -11414,8 +11373,7 @@ static int fnbc_is_acyclic(JSFunctionBytecode *b)
        byte_code_buf was set. */
     return (b->cpool_count == 0 || (b->is_lazy && !js_is_late(b))) &&
            b->objlit_tab == NULL && b->ic_table == NULL &&
-           b->ctor_fn_shape == NULL && b->ctor_inst_shape[0] == NULL &&
-           b->ctor_final_shape == NULL
+           b->ctor == NULL
 #if QJS_REGVM
            /* The register PIC holds counted shape references; an untraced
               bytecode must still mark them. */
@@ -11561,31 +11519,6 @@ static void regvm_pic_entry_reset(JSRuntime *rt, JSRegPIC *e, JSShape **pholder)
 
 /* Free the whole register PIC of a function bytecode (finalizer path; RT-only).
    Mirrors js_free_ic_table and is called from the same place. */
-#if QJS_AOT
-/* Release every polymorphic property cache still attached to a live bytecode,
-   at runtime teardown. A bytecode can outlive the objects whose shapes its
-   cache pinned, so those references must go before the runtime checks that
-   nothing is left; the caches are never used again. */
-void js_aot_poly_free_all(JSRuntime *rt)
-{
-    /* Each bytecode leaves the list before its shapes are released: releasing a shape can drop the last reference to an object
-       that owns another listed bytecode, whose finalizer then takes it off the list itself. */
-    while (!list_empty(&rt->aot_poly_list)) {
-        JSFunctionBytecode *b = list_entry(rt->aot_poly_list.next, JSFunctionBytecode, aot_poly_link);
-        JSAotPolyEntry *pe = b->aot_poly;
-        uint32_t i, n = b->aot_poly_sites * AOT_POLY_WAYS;
-
-        list_del(&b->aot_poly_link);
-        b->aot_poly = NULL;
-        b->aot_poly_sites = 0;
-        for (i = 0; i < n; i++)
-            if (pe[i].shape != NULL)
-                js_free_shape(rt, pe[i].shape);
-        js_free_rt(rt, pe);
-    }
-}
-#endif
-
 static void js_free_pic_holders(JSRuntime *rt, JSShape **holders, uint32_t count)
 {
     uint32_t i;
@@ -16134,13 +16067,13 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
             }
             if (b->field_tpl)
                 js_field_tpl_mark(rt, b->field_tpl, mark_func);
-            if (b->ctor_fn_shape)
-                mark_func(rt, &b->ctor_fn_shape->header);
-            if (b->ctor_final_shape)
-                mark_func(rt, &b->ctor_final_shape->header);
-            for (i = 0; i < 4; i++) {
-                if (b->ctor_inst_shape[i])
-                    mark_func(rt, &b->ctor_inst_shape[i]->header);
+            if (b->ctor) {
+                if (b->ctor->fn_shape)
+                    mark_func(rt, &b->ctor->fn_shape->header);
+                for (i = 0; i < 4; i++) {
+                    if (b->ctor->inst_shape[i])
+                        mark_func(rt, &b->ctor->inst_shape[i]->header);
+                }
             }
 #if QJS_REGVM
             /* The register PIC holds counted shape references per site; mark
@@ -17399,6 +17332,10 @@ static void compute_bytecode_size(JSFunctionBytecode *b, JSMemoryUsage_helper *h
         memory_used_count++;
     }
 #endif
+    if (b->ctor) {
+        memory_used_count++;
+        js_func_size += sizeof(*b->ctor);
+    }
     if (b->ic_table) {
         js_func_size += (size_t)b->ic_count * b->ic_entries * sizeof(JSICEntry);
         memory_used_count++;
@@ -36279,8 +36216,8 @@ static inline int regvm_instanceof_fast(JSContext *ctx, JSValue a, JSValue b)
         JSProperty *pr;
         JSFunctionBytecode *fb = p->class_id == JS_CLASS_BYTECODE_FUNCTION ? p->u.func.function_bytecode : NULL;
 
-        if (likely(fb != NULL && fb->ctor_fn_shape == p->shape && (fb->ctor_inst_next & JS_CTOR_NO_HASINSTANCE))) {
-            pr = &p->prop[fb->ctor_proto_slot];
+        if (likely(fb != NULL && fb->ctor != NULL && fb->ctor->fn_shape == p->shape && (fb->ctor->inst_next & JS_CTOR_NO_HASINSTANCE))) {
+            pr = &p->prop[fb->ctor->proto_slot];
         } else {
             JSShapeProperty *prs;
 
@@ -36289,8 +36226,8 @@ static inline int regvm_instanceof_fast(JSContext *ctx, JSValue a, JSValue b)
             prs = find_own_property(&pr, p, JS_ATOM_prototype);
             if (!prs || (prs->flags & JS_PROP_TMASK))
                 return JS_OrdinaryIsInstanceOf(ctx, a, b);
-            if (fb != NULL && fb->ctor_fn_shape == p->shape)
-                fb->ctor_inst_next |= JS_CTOR_NO_HASINSTANCE;
+            if (fb != NULL && fb->ctor != NULL && fb->ctor->fn_shape == p->shape)
+                fb->ctor->inst_next |= JS_CTOR_NO_HASINSTANCE;
         }
         if (JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT &&
             JS_VALUE_GET_TAG(a) == JS_TAG_OBJECT) {
@@ -40029,7 +39966,7 @@ static bool regvm_trivial_setter(JSFunctionBytecode *cb)
         c[0] == ROP_get_arg && c[3] == 0 && c[4] == 0 && c[5] == ROP_load_this && c[8] == ROP_put_field &&
         c[19] == ROP_return_undefined && c[9] == c[6] && c[10] == c[7] && c[17] == c[1] && c[18] == c[2]) {
         /* get_arg d, 0; load_this t; put_field t, atom, site, d; return_undefined */
-        memcpy(&cb->set_atom, c + 11, 4);
+        memcpy(&cb->acc_atom, c + 11, 4);
         cb->set_state = 2;
         return true;
     }
@@ -40041,7 +39978,7 @@ static bool regvm_trivial_setter(JSFunctionBytecode *cb)
         /* load_this t; put_local_s0 t; get_arg d, 0; get_var_ref k, slot; put_private t, d, k; return_undefined */
         uint16_t slot;
         memcpy(&slot, c + 14, 2);
-        cb->set_atom = slot;
+        cb->acc_atom = slot;
         cb->set_state = 3;
         return true;
     }
@@ -40061,7 +39998,7 @@ static int regvm_trivial_setter_store(JSContext *ctx, JSObject *setter, JSValueC
     ro = JS_VALUE_GET_OBJ(this_obj);
     if (ro->is_exotic || ro->is_prototype || ro->gv_watched || Y_IS(ro))
         return 0;
-    atom = cb->set_atom;
+    atom = cb->acc_atom;
     if (cb->set_state == 3) {
         JSValue sym = *setter->u.func.var_refs[atom]->pvalue;
         if (JS_VALUE_GET_TAG(sym) != JS_TAG_SYMBOL)
@@ -56908,8 +56845,8 @@ static __attribute__((noinline)) JSValue js_create_from_ctor_cap_slow(JSContext 
                    loaded; clear for every other function and, once tried, for this one. */
                 if (unlikely(JS_AOT_LAYOUT_CTOR(fb)))
                     js_aot_layout_fn_hook(ctx, ctor);
-                if (fb->ctor_fn_shape == cp->shape) {
-                    ppr = &cp->prop[fb->ctor_proto_slot];
+                if (fb->ctor != NULL && fb->ctor->fn_shape == cp->shape) {
+                    ppr = &cp->prop[fb->ctor->proto_slot];
                 } else {
                     prs = find_own_property(&ppr, cp, JS_ATOM_prototype);
                     if (prs == NULL ||
@@ -56922,8 +56859,8 @@ static __attribute__((noinline)) JSValue js_create_from_ctor_cap_slow(JSContext 
                         JS_VALUE_GET_TAG(pv) == JS_TAG_OBJECT) {
                         JSObject *po = JS_VALUE_GET_OBJ(pv);
                         int k;
-                        for (k = 0; k < 4; k++) {
-                            JSShape *ish = fb->ctor_inst_shape[k];
+                        for (k = 0; k < 4 && fb->ctor != NULL; k++) {
+                            JSShape *ish = fb->ctor->inst_shape[k];
                             if (ish && ish->proto == po)
                                 return JS_NewObjectFromShapeCap(ctx,
                                            js_dup_shape(ish), class_id, NULL,
@@ -56958,22 +56895,27 @@ static __attribute__((noinline)) JSValue js_create_from_ctor_cap_slow(JSContext 
             uint32_t slot = (uint32_t)(ppr - cp->prop);
             int k;
 
+            JSFnCtor *fc = fb->ctor;
+
             js_fnbc_gc_force_trace(rt, fb);
+            if (fc == NULL && (fc = fb->ctor = js_mallocz_rt(rt, sizeof(*fc))) == NULL)
+                goto done; /* nothing is remembered */
             if ((cp->shape->is_hashed || js_shape_try_hash(ctx, cp->shape)) && slot <= UINT16_MAX &&
-                fb->ctor_fn_shape != cp->shape) {
-                if (fb->ctor_fn_shape)
-                    js_free_shape(rt, fb->ctor_fn_shape);
-                fb->ctor_fn_shape = js_dup_shape(cp->shape);
-                fb->ctor_inst_next &= 3;
-                fb->ctor_proto_slot = (uint16_t)slot;
+                fc->fn_shape != cp->shape) {
+                if (fc->fn_shape)
+                    js_free_shape(rt, fc->fn_shape);
+                fc->fn_shape = js_dup_shape(cp->shape);
+                fc->inst_next &= 3;
+                fc->proto_slot = (uint16_t)slot;
             }
-            k = fb->ctor_inst_next & 3;
-            if (fb->ctor_inst_shape[k])
-                js_free_shape(rt, fb->ctor_inst_shape[k]);
-            fb->ctor_inst_shape[k] = js_dup_shape(ish);
-            fb->ctor_inst_next = (uint8_t)(k + 1);
+            k = fc->inst_next & 3;
+            if (fc->inst_shape[k])
+                js_free_shape(rt, fc->inst_shape[k]);
+            fc->inst_shape[k] = js_dup_shape(ish);
+            fc->inst_next = (uint8_t)(k + 1);
         }
     }
+ done:
     JS_FreeValue(ctx, proto);
     return obj;
 }
@@ -56992,15 +56934,17 @@ static JSValue js_create_from_ctor_cap_y(JSContext *ctx, JSValueConst ctor,
             !(unlikely(rt->aot_facts != NULL) && rt->aot_facts->fresh_pending != 0 && cp->gv_watched)) {
             JSFunctionBytecode *fb = cp->u.func.function_bytecode;
 
-            if (likely(!JS_AOT_LAYOUT_CTOR(fb) && fb->ctor_fn_shape == cp->shape)) {
-                JSValue pv = cp->prop[fb->ctor_proto_slot].u.value;
+            const JSFnCtor *fc = fb->ctor;
+
+            if (likely(!JS_AOT_LAYOUT_CTOR(fb) && fc != NULL && fc->fn_shape == cp->shape)) {
+                JSValue pv = cp->prop[fc->proto_slot].u.value;
 
                 if (likely(JS_VALUE_GET_TAG(pv) == JS_TAG_OBJECT)) {
                     JSObject *po = JS_VALUE_GET_OBJ(pv);
                     int k;
 
                     for (k = 0; k < 4; k++) {
-                        JSShape *ish = fb->ctor_inst_shape[k];
+                        JSShape *ish = fc->inst_shape[k];
                         if (ish && ish->proto == po)
                             return js_new_plain_object_ex(ctx, js_dup_shape(ish), req_cap, yok);
                     }
@@ -80533,10 +80477,6 @@ void js_aot_gen_layout(JSAotGenLayout *out)
         (uint32_t)offsetof(JSObject, u.func.function_bytecode);
     out->class_bytecode_function = JS_CLASS_BYTECODE_FUNCTION;
 #if QJS_AOT
-    out->off_fnbc_aot_poly = (uint32_t)offsetof(JSFunctionBytecode, aot_poly);
-    out->off_fnbc_aot_poly_sites =
-        (uint32_t)offsetof(JSFunctionBytecode, aot_poly_sites);
-    out->aot_poly_ways = AOT_POLY_WAYS;
     out->off_object_array_count = (uint32_t)offsetof(JSObject, u.array.count);
     out->off_object_array_values = (uint32_t)offsetof(JSObject, JS_ARR_RAW_MEMBER);
     out->class_array = JS_CLASS_ARRAY;
@@ -80577,7 +80517,6 @@ void js_aot_gen_layout(JSAotGenLayout *out)
     out->off_rt_onechar = (uint32_t)offsetof(JSRuntime, onechar);
     out->class_string = JS_CLASS_STRING;
     out->off_fnbc_aot_fn = (uint32_t)offsetof(JSFunctionBytecode, aot_fn);
-    out->off_fnbc_aot_ident = (uint32_t)offsetof(JSFunctionBytecode, aot_ident);
 #endif
     out->off_fnbc_regvm_pic = (uint32_t)offsetof(JSFunctionBytecode, regvm_pic);
     {
@@ -80735,10 +80674,6 @@ void js_aot_gen_layout(JSAotGenLayout *out)
     out->off_tpl_prop_count = (uint32_t)offsetof(JSObjLitTemplate, prop_count);
     out->off_object_u = (uint32_t)offsetof(JSObject, u);
     out->js_obj_inline_props = JS_OBJ_INLINE_PROPS;
-    out->off_fnbc_ctor_final_shape = (uint32_t)offsetof(JSFunctionBytecode, ctor_final_shape);
-    out->off_fnbc_ctor_fn_shape = (uint32_t)offsetof(JSFunctionBytecode, ctor_fn_shape);
-    out->off_fnbc_ctor_proto_slot = (uint32_t)offsetof(JSFunctionBytecode, ctor_proto_slot);
-    out->off_fnbc_ctor_fused_ok = (uint32_t)offsetof(JSFunctionBytecode, ctor_fused_ok);
     out->off_fnbc_inst_inline_cap = (uint32_t)offsetof(JSFunctionBytecode, inst_inline_cap);
     {
         JSObject o;
@@ -81386,7 +81321,6 @@ static void js_aot_bind(JSFunctionBytecode *b)
     b->aot_fn = NULL;
     b->aot_nfn = NULL;
     b->aot_direct = 0;
-    b->aot_ident = NULL;
     b->aot_index = UINT32_MAX;
     b->aot_state = 2;           /* known-absent until a match is found */
     b->aot_layout_ctor = 0;
@@ -81431,7 +81365,6 @@ static void js_aot_bind(JSFunctionBytecode *b)
                 b->realm->rt->aot_bound = js_mallocz_rt(b->realm->rt, qjs_aot_count);
             if (!js_aot_unit_claim(b->realm->rt))
                 return;         /* the unit is bound in another runtime: this one interprets */
-            b->aot_ident = (void *)qjs_aot_table[mid].fn;
             if (b->realm->rt->aot_bound == NULL)
                 return;
             /* A second live bytecode with the same register program (two methods with identical bodies, or the same function
@@ -81461,21 +81394,6 @@ static void js_aot_bind(JSFunctionBytecode *b)
             /* The frame is sized from `regvm_light_scan`, so redo the shape. The
                bind runs from regvm_set_call_desc, before the first call. */
             regvm_set_frame_shape(b);
-            /* Allocate the polymorphic cache now, so filling a site from
-               compiled code never allocates: an allocation there would be a
-               safepoint, and the compiled body's frame is not prepared for
-               one mid-instruction. One site per instruction is the upper
-               bound, since a site number is an operand copied from the
-               bytecode. */
-            if (b->aot_poly == NULL && b->regvm_len > 0) {
-                uint32_t n = (uint32_t)b->regvm_len + 8;
-                b->aot_poly = js_mallocz_rt(
-                    b->realm->rt, sizeof(JSAotPolyEntry) * n * AOT_POLY_WAYS);
-                if (b->aot_poly != NULL) {
-                    b->aot_poly_sites = n;
-                    list_add_tail(&b->aot_poly_link, &b->realm->rt->aot_poly_list);
-                }
-            }
             /* The unit's contracted layouts are built HERE, on the first bind,
                before any compiled body runs: laying out a chain allocates, and
                an allocation inside a compiled frame is a safepoint the frame is
@@ -96182,9 +96100,7 @@ static void js_late_split(JSContext *ctx, JSFunctionBytecode *b)
     old->source_text = NULL;
     old->field_tpl = NULL;
     old->field_tpl_state = 1;
-    old->ctor_fn_shape = NULL;
-    old->ctor_final_shape = NULL;
-    memset(old->ctor_inst_shape, 0, sizeof(old->ctor_inst_shape));
+    old->ctor = NULL;
     for (call = base->call; call; call = call->prev) {
         call->b = old;
         if (call->sf && call->sf->rv_rec)
@@ -96971,18 +96887,6 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
 #if QJS_AOT
     if (rt->aot_dg_b == b)
         rt->aot_dg_b = NULL;
-    /* Release the polymorphic cache's shape references; it is allocated at bind
-       time and is independent of the register PIC. */
-    if (b->aot_poly != NULL) {
-        uint32_t pi, pn = b->aot_poly_sites * AOT_POLY_WAYS;
-        list_del(&b->aot_poly_link);
-        for (pi = 0; pi < pn; pi++)
-            if (b->aot_poly[pi].shape != NULL)
-                js_free_shape(rt, b->aot_poly[pi].shape);
-        js_free_rt(rt, b->aot_poly);
-        b->aot_poly = NULL;
-        b->aot_poly_sites = 0;
-    }
 #endif
 
 #if QJS_REGVM_RECORD
@@ -96993,19 +96897,17 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
 #endif
     /* release IC-held shape refs and free the table */
     js_free_ic_table(rt, b);
-    if (b->ctor_fn_shape) {
-        js_free_shape(rt, b->ctor_fn_shape);
-        b->ctor_fn_shape = NULL;
-    }
-    if (b->ctor_final_shape) {
-        js_free_shape(rt, b->ctor_final_shape);
-        b->ctor_final_shape = NULL;
-    }
-    for (i = 0; i < 4; i++) {
-        if (b->ctor_inst_shape[i]) {
-            js_free_shape(rt, b->ctor_inst_shape[i]);
-            b->ctor_inst_shape[i] = NULL;
+    if (b->ctor) {
+        JSFnCtor *fc = b->ctor;
+
+        b->ctor = NULL;
+        if (fc->fn_shape)
+            js_free_shape(rt, fc->fn_shape);
+        for (i = 0; i < 4; i++) {
+            if (fc->inst_shape[i])
+                js_free_shape(rt, fc->inst_shape[i]);
         }
+        js_free_rt(rt, fc);
     }
 
 #if QJS_REGVM
@@ -97024,18 +96926,6 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     if (b->aot_fn != NULL && b->aot_index != UINT32_MAX && rt->aot_bound != NULL) {
         if (rt->aot_bound[b->aot_index] > 0) rt->aot_bound[b->aot_index]--;
         if (aot_bc_tab && aot_bc_tab[b->aot_index] == b) aot_bc_tab[b->aot_index] = NULL;
-    }
-    /* The polymorphic property cache is independent of the register PIC, so it
-       is released here rather than in js_free_regvm_pic, which returns early
-       when a function has no PIC at all. */
-    if (b->aot_poly != NULL) {
-        /* The entries hold weak shape pointers: each hit is revalidated by the
-           compiled body's shape compare against a live object, so there is no
-           reference to release here. */
-        list_del(&b->aot_poly_link);
-        js_free_rt(rt, b->aot_poly);
-        b->aot_poly = NULL;
-        b->aot_poly_sites = 0;
     }
 #endif
     js_free_rt(rt, b->regvm_fill);
