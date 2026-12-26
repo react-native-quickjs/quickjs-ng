@@ -69,6 +69,11 @@ uint32_t ja_moved(const JAsm *A, uint32_t at)
 {
     uint32_t lo = 0, hi = A->moves.n;
 
+    if (A->movedix != NULL && at >> 6 < A->nmovedix) {
+        for (lo = A->movedix[at >> 6]; lo < hi && A->moves.v[lo].at <= at; lo++)
+            ;
+        return lo == 0 ? at : at - A->moves.v[lo - 1].by;
+    }
     while (lo < hi) {
         uint32_t m = (lo + hi) / 2;
 
@@ -545,17 +550,13 @@ static uint32_t new_site(L *l, uint32_t n, uint32_t gsaved)
             continue;
         if (o->end <= l->pos || !jj_counted(jj_at(l->g, v)))
             continue;
+        if (o->slot_live ? o->slot < 0 : o->reg == JJ_NOREG || !(gsaved >> o->reg & 1))
+            continue;                       /* below 0 it is an argument in the caller's frame, and those are looked at anyway */
         /* the block order may put a block between a value's definition and its uses that is reached another way: nothing was written there */
         if (jj_at(l->g, v)->block != jj_at(l->g, n)->block && !jj_dominates(l->g, jj_at(l->g, v)->block, jj_at(l->g, n)->block))
             continue;
-        if (o->slot_live) {
-            /* below 0 it is an argument in the caller's frame, and those are looked at anyway */
-            if (o->slot >= 0 && !jj_push(l->g->a, &l->maps, (uint32_t)o->slot))
-                lfail(l);
-        } else if (o->reg != JJ_NOREG && (gsaved >> o->reg & 1)) {
-            if (!jj_push(l->g->a, &l->maps, save_g(l, o->reg)))
-                lfail(l);
-        }
+        if (!jj_push(l->g->a, &l->maps, o->slot_live ? (uint32_t)o->slot : save_g(l, o->reg)))
+            lfail(l);
     }
     s.nmap = l->maps.n - s.map;
     s.bt = encode_snap(l, jj_at(l->g, n)->snap, gsaved && jj_at(l->g, n)->op == J_POLL ? SNAP_SAVED : SNAP_BT);

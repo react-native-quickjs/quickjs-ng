@@ -82,6 +82,7 @@ typedef struct JAsm {
     JJ_VEC(JAMove) pads;            /* where filling was put in: position and bytes */
     JJ_VEC(uint32_t) keep;          /* JJ_PATCH_BYTES from each of these positions on are written over some time, and must stay as long as they are */
     JJ_VEC(JAMove) moves;           /* what ja_fixup moved: whatever is at `at` or behind it went down by `by` bytes in all */
+    uint32_t *movedix, nmovedix;    /* where to look for a position in there: per 64 bytes of code the moves in front of them; or NULL */
 #if QJS_WASM
     int scale;                      /* the index of the next access of a WebAssembly memory is shifted left by this */
     int cross;                      /* of a store: read its last byte first */
