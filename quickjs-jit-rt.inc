@@ -1979,7 +1979,7 @@ static int jit_framable(const JSFunctionBytecode *b)
 {
     if (b->regvm_code == NULL || !b->regvm_compiled || b->is_lazy || b->aot_fn != NULL || (!b->regvm_all_threaded && !jit_gen_plain(b)) ||
         (b->func_kind != JS_FUNC_NORMAL && !jit_gen_plain(b)) || b->realm == NULL || b->regvm_ctl_count > 255 ||
-        b->var_count > 0xfff || b->arg_count > JJ_MAX_CALL_ARGS || b->regvm_len >= 0x3fff)
+        b->var_count > 0xfff || b->arg_count > JJ_MAX_CALL_ARGS || b->regvm_len > JJ_OPT_MAX_LEN)
         return 0;
     return 1;
 }

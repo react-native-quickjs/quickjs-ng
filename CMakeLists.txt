@@ -255,6 +255,8 @@ endif()
 # QuickJS library
 #
 
+xoption(QJS_PROFILE_RECORD "Build an engine that records a profile of itself for QJS_PROFILE (Clang)" OFF)
+set(QJS_PROFILE "" CACHE FILEPATH "Recorded profile that guides the build of the engine (Clang)")
 xoption(QJS_BUILD_LIBC "Build standard library modules as part of the library" OFF)
 macro(add_qjs_libc_if_needed target)
     if(NOT QJS_BUILD_LIBC)
@@ -304,6 +306,12 @@ endif()
 
 add_library(qjs ${qjs_sources})
 target_compile_definitions(qjs PRIVATE ${qjs_defines})
+include("${CMAKE_CURRENT_SOURCE_DIR}/profile.cmake")
+if(QJS_PROFILE_RECORD)
+    qjs_record_profile(qjs)
+elseif(QJS_PROFILE)
+    qjs_use_profile(qjs "${QJS_PROFILE}")
+endif()
 target_include_directories(qjs PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>

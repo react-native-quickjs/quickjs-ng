@@ -675,6 +675,7 @@ enum {
     X(CALL_H, R_TAG, E_ANY, E_ANY | E_KEEP, OF_CALL | OF_SITE | OF_POOL) /* aux: helper */ \
     X(CALL_S, R_TAG, E_ANY, E_SHAPE | E_SLOT | E_KEEP, OF_CALL | OF_SITE | OF_POOL) /* a helper that only stores a property */ \
     X(CALL_P, R_TAG, E_ANY, 0, OF_CALL | OF_SITE | OF_POOL) /* a helper that changes nothing JS can see */ \
+    X(CALL_V, R_TAG, E_ANY, E_CELL | E_KEEP, OF_CALL | OF_SITE | OF_POOL) /* a helper that only stores to a variable */ \
     X(CALL_N, R_TAG, E_ANY, E_ANY | E_KEEP, OF_CALL | OF_SITE | OF_POOL) /* aux: NK_*, from bit 8 the arguments given, from bit 16 the class; callee, this, the arguments and `undefined` for those missing */ \
     X(CALL_W, R_TAG, E_ANY, E_ANY | E_KEEP, OF_CALL | OF_SITE | OF_POOL) /* helper(ctx, in0, in1, window, count) */ \
     X(CALL_A, R_OBJ, 0, E_KEEP, OF_CALL | OF_SITE | OF_POOL) /* the same for an allocation */ \
@@ -757,10 +758,10 @@ typedef struct JLoop {
 #define JD_IDX2(d) ((d) & 0x0fff)
 enum { JDC_ITER, JDC_NEXT, JDC_INDEX, JDC_WHAT };       /* the last: JJ_CTL(kind, register, address) */
 enum { JCK_CATCH, JCK_GOSUB, JCK_ITER };
-#define JJ_CTL(kind, reg, pc) ((int32_t)((pc) | (uint32_t)(kind) << 14 | (uint32_t)(reg) << 16))
-#define JJ_CTL_PC(v)   ((uint32_t)(v) & 0x3fff)
-#define JJ_CTL_KIND(v) ((int)((uint32_t)(v) >> 14 & 3))
-#define JJ_CTL_REG(v)  ((int)((uint32_t)(v) >> 16))
+#define JJ_CTL(kind, reg, pc) ((int32_t)((pc) | (uint32_t)(kind) << 16 | (uint32_t)(reg) << 18))     /* a register is below JD_VAR */
+#define JJ_CTL_PC(v)   ((uint32_t)(v) & 0xffff)
+#define JJ_CTL_KIND(v) ((int)((uint32_t)(v) >> 16 & 3))
+#define JJ_CTL_REG(v)  ((int)((uint32_t)(v) >> 18))
 
 typedef struct JSnapEnt { uint32_t dst, node; } JSnapEnt;
 typedef struct JSnapV { uint32_t node, shape, first, n; } JSnapV;      /* a virtual object and its fields (in the pool) */
@@ -1027,7 +1028,7 @@ enum {
     JH_CONST_ARRAY, JH_REGEXP, JH_DEFINE_PRIVATE, JH_INIT_FIELDS,
     /* the frame of a function that has none, because it is built into its caller */
     JH_NEW_CELL, JH_CLOSURE, JH_LOOSE, JH_LEAVE, JH_PARK, JH_LEAVE_ARG, JH_GROW, JH_ELEM_OR, JH_SLOT_OR, JH_TYPEOF_IS, JH_APPLY, JH_APPEND, JH_SPREAD, JH_LIST_ADD, JH_ITER_CURSOR, JH_ITER_OPEN, JH_ITER_STEP, JH_ITER_CLOSE,
-    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_HAS_OWN, JH_HAS_OWN_OF, JH_GEN_NEXT, JH_MAPIT_NEXT, JH_MAP_PAIR, JH_CODE_POINT, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED, JH_CONSTRUCT_PASSED,
+    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_HAS_OWN, JH_HAS_OWN_OF, JH_GEN_NEXT, JH_MAPIT_NEXT, JH_MAP_PAIR, JH_CODE_POINT, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_ADD_VAR, JH_ADD_CELL, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED, JH_CONSTRUCT_PASSED,
     /* double functions */
     JH_FMOD, JH_POW, JH_FLOOR, JH_CEIL, JH_TRUNC, JH_RINT, JH_JSROUND, JH_FMIN, JH_FMAX,
     /* regexp matchers */

@@ -5109,7 +5109,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         if (x->aux != JH_ADD_RUN || !emit_alloc(l, n))
             emit_call(l, n);
         break;
-    case J_CALL_H: case J_CALL_D: case J_CALL_JIT: emit_call(l, n); break;
+    case J_CALL_H: case J_CALL_V: case J_CALL_D: case J_CALL_JIT: emit_call(l, n); break;
     case J_CALL_A:
         if (!emit_alloc(l, n))
             emit_call(l, n);

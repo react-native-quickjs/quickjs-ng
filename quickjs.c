@@ -5172,7 +5172,7 @@ void js_free_rt(JSRuntime *rt, void *ptr)
             }
             s->malloc_count--;
             s->malloc_size -= sz;
-            if (likely(rt->arena_state.cache_n[block_size_idx] < JS_BLK_CACHE_MAX / 16)) {
+            if (likely(rt->arena_state.cache_n[block_size_idx] < JS_BLK_CACHE_MAX / 4)) {       /* a parked batch is freed at once */
                 js_blk_push(&rt->arena_state, block_size_idx, ptr);
                 return;
             }
@@ -6787,26 +6787,29 @@ static void y_promote_now(JSObject *p)
 /* A store into a slot inside the nursery region promotes the cell that owns the slot. Every cell of a chunk has the chunk's stride, so the
    owner is computed from the slot's address; a backwards search for something that looks like a cell can match bytes inside another cell's
    slots (a stored value that happens to look like a cell header) and promote that. */
+static __attribute__((noinline, cold, preserve_all)) void y_slot_promote(uintptr_t p) { y_promote_kept((void *)p); }
+/* Calls nothing but the above, so that it saves only the registers it uses. */
 static __attribute__((noinline, preserve_all)) void y_slot_touch_slow(JSValue *pval) {
     YChunk *ch = Y_CHUNK_OF(pval);
-    uintptr_t off, idx, p;
+    uintptr_t p;
+    uint32_t off, idx;
     if (!ch->stride || (uintptr_t)pval < (uintptr_t)ch + 64)
         return;
-    off = (uintptr_t)pval - ((uintptr_t)ch + 64);
-    idx = off / ch->stride;
+    off = (uint32_t)((uintptr_t)pval - ((uintptr_t)ch + 64));
+    idx = off / (uint32_t)ch->stride;
     if ((idx + 1) * ch->stride > y_chunk_sz - 64)
         return;
     p = (uintptr_t)ch + 64 + idx * ch->stride + 8;
     if (JS_GC_TYPE((void *)p) == JS_GC_OBJ_TYPE_VAR_REF) {
         if (Y_IS((void *)p))
-            y_promote_kept((void *)p);
+            y_slot_promote(p);
         return;
     }
     if ((uintptr_t)pval < p + offsetof(JSObject, u))
         return;
     if ((*(JSProperty **)(p + offsetof(JSObject, prop)) == (JSProperty *)(p + offsetof(JSObject, u)) ||
          ((JSObject *)p)->class_id == JS_CLASS_BYTECODE_FUNCTION || ((JSObject *)p)->class_id == JS_CLASS_BOUND_FUNCTION) && Y_IS((void *)p))
-        y_promote_kept((void *)p);
+        y_slot_promote(p);
 }
 static inline void y_slot_touch(JSValue *pval) { if (unlikely(Y_REG(pval))) y_slot_touch_slow(pval); }
 static size_t js_drc_slack_min = (size_t)4 << 20;
@@ -14963,7 +14966,9 @@ static void js_drc_zero_slow(JSRuntime *rt, JSValue v)
     if (tag == JS_TAG_STRING) {
         JSString *s = JS_VALUE_GET_STRING(v);
 
-        if (likely((uint32_t)(s->len << s->is_wide_char) < JS_DRC_LARGE_VALUE_MIN)) {
+        /* a slice of characters that something else keeps too is small, however long it is */
+        if (likely((uint32_t)(s->len << s->is_wide_char) < JS_DRC_LARGE_VALUE_MIN) ||
+            (s->kind == JS_STRING_KIND_SLICE && JS_REF_COUNT(((JSStringSlice *)&s[1])->parent) > 1)) {
             if (!JS_GC_IN_ZCT(s)) {
                 JS_GC_IN_ZCT(s) = 1;
                 if (likely(rt->zct_len < rt->zct_cap))
@@ -15719,8 +15724,10 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
         if (JS_REF_COUNT(s) != 0)
             continue;
 #ifndef ENABLE_DUMPS
-        /* a string that holds its characters and is no atom is one block */
-        if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_STRING && s->kind == JS_STRING_KIND_NORMAL && s->atom_type == 0)) {
+        /* a string that holds its characters and is no atom is one block; a slice is one, and a count of the string that has its characters */
+        if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_STRING && s->kind <= JS_STRING_KIND_SLICE && s->atom_type == 0)) {
+            if (s->kind == JS_STRING_KIND_SLICE)
+                js_free_string(rt, ((JSStringSlice *)&s[1])->parent);
             js_free_block_acc(rt, s, &sacc);
             continue;
         }
@@ -34739,9 +34746,10 @@ typedef struct JSLookEntry {
 #define JS_LOOK_BITS 11
 #define JS_LOOK_MAX_DEPTH 32
 
+/* Both are products, whose upper bits depend on all of what went in; the lower ones are the same for many shapes. */
 static inline uint32_t js_look_slot(JSShape *sh, JSAtom atom)
 {
-    return (sh->hash ^ (uint32_t)atom * 2654435761u) & ((1u << JS_LOOK_BITS) - 1);
+    return (sh->hash ^ (uint32_t)atom * 2654435761u) >> (32 - JS_LOOK_BITS);
 }
 
 static __attribute__((noinline)) JSLookEntry *js_look_fill(JSRuntime *rt, JSObject *p, JSAtom atom)
@@ -35085,7 +35093,9 @@ regvm_pic_install(rt, &pic[s2], &b->regvm_pic_holder[s2],
  * A property read on a string primitive, such as `"abc".charCodeAt`. The
  * receiver has no shape for the per-site cache to key on. A string's own
  * properties are `length` and its indices, both excluded here; this answers
- * the case of an own plain data slot of String.prototype.
+ * the case of an own plain data slot of String.prototype, and that of a name
+ * which String.prototype does not have and Object.prototype has as a plain
+ * data slot or not at all, as `$$typeof` of a text.
  *
  * The runtime keeps one hint per atom bucket: the slot index the atom had last
  * time, re-proved against the prototype's current shape on every use, so a
@@ -35098,7 +35108,16 @@ regvm_string_proto_fill(JSContext *ctx, JSObject *p, JSAtom atom, JSValue *out)
     JSShapeProperty *prs = find_own_property(&pr, p, atom);
     unsigned h = atom & (JS_STRPROTO_HINTS - 1);
 
-    if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
+    if (!prs) {
+        JSObject *o = p->shape->proto;
+        JSLookEntry *e = o != NULL ? js_look(ctx->rt, o, atom) : NULL;
+
+        if (e == NULL || e->kind == JS_LOOK_GETTER)
+            return 0;
+        *out = e->kind == JS_LOOK_DATA ? js_dup(js_look_prop(e, o)->u.value) : JS_UNDEFINED;
+        return 1;
+    }
+    if ((prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
         return 0;
     ctx->rt->strproto_hint[h].atom = atom;
     ctx->rt->strproto_hint[h].idx = (uint32_t)(pr - p->prop);
