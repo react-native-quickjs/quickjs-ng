@@ -3549,6 +3549,7 @@ static JSValue js_regexp_constructor_internal(JSContext *ctx, JSValueConst ctor,
                                               JSValue pattern, JSValue bc);
 static void gc_decref(JSRuntime *rt, bool pure);
 static void js_gc_auto(JSRuntime *rt);
+static bool js_gc_full_due(JSRuntime *rt);
 static int JS_NewClass1(JSRuntime *rt, JSClassID class_id,
                         const JSClassDef *class_def, JSAtom name);
 static JSValue js_array_push(JSContext *ctx, JSValueConst this_val,
@@ -6187,8 +6188,14 @@ static void drc_pace_look(uint32_t made, uint32_t surv)
 }
 /* ---- Stage 0 nursery (scratch): chunked bump allocator for ctor-built Pairs ---- */
 uint64_t qjs_y_oldcap[16]; int y_norec_g;
-typedef struct YChunk { uint8_t *bump; uint32_t live; uint8_t ymode; uint8_t rec; uint8_t pad[2]; uint8_t *scan; uint32_t stride, bsi; } YChunk; /* rec: 0 none, 1 on the recycle list, 2 reused as a nursery chunk */ /* ymode: 0 old or pooled, 1 young, 2 young with promoted-in-place cells */
+typedef struct YChunk { uint8_t *bump; uint32_t live; uint8_t ymode; uint8_t rec; uint8_t pad[2]; uint8_t *scan; uint32_t stride, bsi, inv; } YChunk; /* rec: 0 none, 1 on the recycle list, 2 reused as a nursery chunk */ /* ymode: 0 old or pooled, 1 young, 2 young with promoted-in-place cells */
 #define Y_REGION_SZ (1ull << 30)
+/* The cells of a chunk that hold an old object, one bit each, in the mapping behind the last chunk: a chunk that is used again finds its free cells without reading any.
+   A bit is set when a cell is made old and cleared when that object is freed; a chunk in the pool has none. */
+#define Y_CELL_MIN 48           /* the smallest cell */
+#define Y_OCC_WORDS ((65536 / Y_CELL_MIN + 63) / 64)
+typedef uint64_t YOcc[Y_OCC_WORDS];
+#define Y_OCC_SZ (Y_REGION_SZ / 65536 * sizeof(YOcc))
 static uint32_t y_region_next; /* at the chunk start; cells from +64 */
 typedef struct YCls { uint8_t *bump, *end; uint64_t hdrw; uint32_t stride, ready; uint8_t *run0; YChunk *cur; YChunk **rec; uint32_t rec_n, rec_cap; } YCls;
 _Static_assert(sizeof(YCls) == 64, "YCls size matches the prelude");
@@ -6347,6 +6354,65 @@ static inline JSValue js_young_result(JSValue v)
 static int y_tsc_on = -1;
 static inline uint64_t y_tsc(void) { int on = JS_RELAXED_LOAD(y_tsc_on); if (unlikely(on < 0)) JS_RELAXED_STORE(y_tsc_on, on = getenv("QJS_Y_STATS") != NULL); return on ? js_cycles() : 0; }
 #define Y_CHUNK_OF(p) ((YChunk *)((uintptr_t)(p) & ~((uintptr_t)y_chunk_sz - 1)))
+#define Y_OCC_OF(c) (((YOcc *)(uintptr_t)(Y_BASE + Y_REGION_SZ))[((uintptr_t)(c) - (uintptr_t)Y_BASE) / 65536])
+/* The number of the cell with the object `p`. `inv` is 2^32 / stride rounded up, which divides every offset within a chunk exactly. */
+static inline uint32_t y_cell_index(const YChunk *c, const void *p)
+{
+    return (uint32_t)(((uint64_t)((uintptr_t)p - 8 - 64 - (uintptr_t)c) * c->inv) >> 32);
+}
+static inline void y_occ_set(YChunk *c, const void *p)
+{
+    uint32_t i = y_cell_index(c, p);
+
+    Y_OCC_OF(c)[i / 64] |= (uint64_t)1 << (i % 64);
+}
+static inline void y_occ_clear(YChunk *c, const void *p)
+{
+    uint32_t i = y_cell_index(c, p);
+
+    Y_OCC_OF(c)[i / 64] &= ~((uint64_t)1 << (i % 64));
+}
+#ifdef QJS_GC_STRESS
+/* Every old object of the chunk has its bit: there are as many as live objects, and each is at one. A free cell can hold anything, also bytes that
+   look like an old object's, from a time when the chunk had cells of another size. */
+static void y_occ_check(YChunk *c)
+{
+    uint32_t i, set = 0, n = (65536 - 64) / c->stride;
+
+    for (i = 0; i < Y_OCC_WORDS * 64; i++) {
+        uint8_t *b = (uint8_t *)c + 64 + (size_t)i * c->stride;
+
+        if (!(Y_OCC_OF(c)[i / 64] >> (i % 64) & 1))
+            continue;
+        set++;
+        if (i >= n || *(uint16_t *)b != Y_CHUNK_IDX || Y_KIND(b + 8) != 0x40) {
+            fprintf(stderr, "QJS_GC_STRESS: cell %u of the nursery chunk %p is marked as used and holds no old object\n", i, (void *)c);
+            abort();
+        }
+    }
+    if (set != c->live) {
+        fprintf(stderr, "QJS_GC_STRESS: the nursery chunk %p has %u old objects and %u cells marked as used\n", (void *)c, c->live, set);
+        abort();
+    }
+}
+#endif
+/* The first cell from `i` on that is in use (`inv` 0) or free (`inv` all ones), `n` when there is none below it. */
+static inline uint32_t y_occ_next(const uint64_t *w, uint32_t i, uint32_t n, uint64_t inv)
+{
+    uint64_t v;
+    uint32_t k = i / 64;
+
+    if (i >= n)
+        return n;
+    v = (w[k] ^ inv) & (~(uint64_t)0 << (i % 64));
+    while (v == 0) {
+        if (++k * 64 >= n)
+            return n;
+        v = w[k] ^ inv;
+    }
+    i = k * 64 + ctz64(v);
+    return i < n ? i : n;
+}
 void qjs_y_trip(JSContext *ctx) { ctx->rt->zct_limit = 0; ctx->rt->zct_nobj += 1; }
 /* Makes room for `need` entries. Without memory the table stays as it is and the result is false. */
 static bool y_table_room(void *table, uint32_t *cap, uint32_t need, uint32_t first)
@@ -6405,10 +6471,10 @@ static int qjs_y_region(void)
     if (state != 0)
         return state == 1;
 #if JS_HAVE_MMAP
-    r = mmap((void *)Y_BASE, Y_REGION_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    r = mmap((void *)Y_BASE, Y_REGION_SZ + Y_OCC_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
     if (r != (void *)Y_BASE) {
         if (r != MAP_FAILED)
-            munmap(r, Y_REGION_SZ);
+            munmap(r, Y_REGION_SZ + Y_OCC_SZ);
 #else
     r = NULL;
     {
@@ -6445,6 +6511,7 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
     }
     if (!k->ready) {
         k->stride = idx < Y_CLS_LONG ? arena_block_sizes[bsi] : 8 + sizeof(JSObject) + sizeof(JSProperty) + y_long_room[idx - Y_CLS_LONG] * sizeof(JSValue);
+        assert(k->stride >= Y_CELL_MIN);
         k->hdrw = (uint64_t)Y_CHUNK_IDX | ((uint64_t)bsi << 16) | (gcw << 24) | ((uint64_t)Y_RCB + 1ull) << 32; k->ready = 1;
         if (getenv("QJS_Y_NCH")) y_nursery_fixed = 1, y_nursery_max = (uint32_t)atoi(getenv("QJS_Y_NCH"));
     }
@@ -6456,17 +6523,16 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
     for (;;) {
         c = k->cur;
         if (c && c->rec == 2) {
-            uint8_t *p = c->scan, *e = (uint8_t *)c + y_chunk_sz;
-            while (p + k->stride <= e && *(uint16_t *)p == Y_CHUNK_IDX && Y_KIND(p + 8) == 0x40) {
-                __builtin_prefetch(p + 24 * (size_t)k->stride);
-                p += k->stride;
-            }
-            if (p + k->stride <= e) {
-                uint8_t *q = p + k->stride;
-                while (q + k->stride <= e && !(*(uint16_t *)q == Y_CHUNK_IDX && Y_KIND(q + 8) == 0x40)) {
-                    __builtin_prefetch(q + 24 * (size_t)k->stride, 1);
-                    q += k->stride;
-                }
+            const uint64_t *occ = Y_OCC_OF(c);
+            uint32_t n = (y_chunk_sz - 64) / k->stride, i = y_occ_next(occ, y_cell_index(c, c->scan + 8), n, ~(uint64_t)0);
+
+            if (i < n) {
+                uint32_t j = y_occ_next(occ, i + 1, n, 0), t;
+                uint8_t *p = (uint8_t *)c + 64 + (size_t)i * k->stride, *q = (uint8_t *)c + 64 + (size_t)j * k->stride;
+
+                /* the cells are written soon, and nothing has read them */
+                for (t = 0; t < j - i && t < 8; t++)
+                    __builtin_prefetch(p + (size_t)t * k->stride, 1);
                 k->bump = k->run0 = p; k->end = q; c->scan = q; y_budget += (uint64_t)(q - p); y_cnt[7]++;
                 goto claimed;
             }
@@ -6475,6 +6541,9 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
         if (k->rec_n) {
             if (!y_nurs_room(k->stride)) { k->cur = NULL; return 0; }
             c = k->rec[--k->rec_n]; c->rec = 2; c->ymode = 2; c->scan = (uint8_t *)c + 64; c->bump = c->scan;
+#ifdef QJS_GC_STRESS
+            y_occ_check(c);
+#endif
             y_nurs_add(c); k->cur = c; continue;
         }
         break;
@@ -6491,7 +6560,7 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
         c = (YChunk *)(Y_BASE + (uint64_t)y_region_next++ * y_chunk_sz);
         y_cnt[12]++;
     }
-    c->live = 0; c->ymode = 1; c->rec = 0; c->bump = (uint8_t *)c + 64; c->stride = k->stride; c->bsi = idx;
+    c->live = 0; c->ymode = 1; c->rec = 0; c->bump = (uint8_t *)c + 64; c->stride = k->stride; c->bsi = idx; c->inv = UINT32_MAX / k->stride + 1;
     y_nurs_add(c);
     k->cur = c;
     k->bump = k->run0 = (uint8_t *)c + 64; k->end = (uint8_t *)c + y_chunk_sz;
@@ -6587,6 +6656,8 @@ static void y_runtime_free(JSRuntime *rt)
     y_pool_n = 0;
     for (i = 0; i < y_region_next; i++) {
         YChunk *c = (YChunk *)(Y_BASE + (uint64_t)i * y_chunk_sz);
+        if (c->live)
+            memset(Y_OCC_OF(c), 0, sizeof(YOcc));
         c->live = 0; c->ymode = 0; c->rec = 0;
         y_pool[y_pool_n++] = c;
     }
@@ -6601,6 +6672,7 @@ static void y_chunk_free_cell(void *ptr) {
     YChunk *c = Y_CHUNK_OF(ptr);
     y_cnt[4]++;
     Y_KIND(ptr) = 0x20; y_livecells--;
+    y_occ_clear(c, ptr);
     if (--c->live == 0 && !c->ymode) y_chunk_release(c);
 }
 /* Pretenuring. Each shape that nursery cells are made with owns a site record: how many young cells were made with it and how many were promoted. A
@@ -6694,6 +6766,7 @@ static __attribute__((noinline)) void y_promote_var(JSVarRef *c)
     js_dup(c->value);
     list_add_tail(&p->header.link, &y_rt->gc_obj_list);
     Y_CHUNK_OF(p)->live++; y_livecells++;
+    y_occ_set(Y_CHUNK_OF(p), p);
 }
 static inline void y_promote_cell(JSObject *p) {
     JSShape *sh = p->shape;
@@ -6732,6 +6805,7 @@ static inline void y_promote_cell(JSObject *p) {
     JS_REF_COUNT(sh)++;
     list_add_tail(&p->header.link, &y_rt->gc_obj_list);
     Y_CHUNK_OF(p)->live++; y_livecells++;
+    y_occ_set(Y_CHUNK_OF(p), p);
 }
 /* A cell promoted while only a register names it has no counted reference: it is parked like any object whose count reached zero. */
 static void y_promote_now(JSObject *p)
@@ -15649,6 +15723,7 @@ static void y_collect(JSRuntime *rt)
         js_rc(p)->mark = 0;
         list_add_tail(&p->header.link, &rt->gc_obj_list);
         Y_CHUNK_OF(p)->live++; y_livecells++;
+        y_occ_set(Y_CHUNK_OF(p), p);
         Y_CHUNK_OF(p)->ymode = 2;
         Y_KIND(p) = 0x40;
     }
@@ -17068,6 +17143,9 @@ void JS_RunPendingGC(JSRuntime *rt)
     assert(rt->current_stack_frame == NULL
            && regvm_light_head(rt->regvm_cur) == NULL);
     rt->gc_pending = false;
+    /* The heap grew since the collection was noted: a young one would leave what older garbage refers to, and the idle moment would be spent. */
+    if (js_gc_full_due(rt))
+        rt->gc_need_full = true;
     js_gc_auto(rt);
     rt->malloc_gc_threshold = rt->malloc_state.malloc_size +
         (rt->malloc_state.malloc_size >> 1);
