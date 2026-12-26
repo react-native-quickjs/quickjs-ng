@@ -4,7 +4,7 @@
 //   - stringify(parse(stringify(v))) == stringify(v), also with an indent and with an identity reviver;
 //   - a parse failure is a SyntaxError (or a stack/memory error).
 // Bit 0 wraps the text as `[<text>,"\u0100"]` so the parser reads a 16-bit string.
-//   clang -g -O1 -fsanitize=address,undefined,fuzzer -I../../engine/quickjs-ng [-DQJS_REGVM=1] -o fuzz-json fuzz-json.c
+//   clang -g -O1 -fsanitize=address,undefined,fuzzer -I../.. [-DQJS_REGVM=1] -o fuzz-json fuzz-json.c
 #define _GNU_SOURCE  // before any system header: the engine uses pthread_getattr_np
 #include <stdint.h>
 #include <stdlib.h>

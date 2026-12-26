@@ -163,9 +163,8 @@ napi_status NAPI_CDECL node_api_set_prototype(napi_env env,
  * interns strings used as property keys at the point of use (JS_ValueToAtom),
  * and exposes no way to pre-intern a JSValue that stays a JSValue. So these
  * are exact aliases of the corresponding napi_create_string_* functions:
- * semantically identical, without the performance benefit. Recorded as a
- * deviation in docs/napi-parity.md -- observable only as a missed
- * optimisation, never as a wrong answer.
+ * semantically identical, without the performance benefit. The
+ * difference is a missed optimisation, never a wrong answer.
  */
 napi_status NAPI_CDECL node_api_create_property_key_latin1(napi_env env,
                                                            const char *str,
@@ -210,7 +209,7 @@ napi_status NAPI_CDECL node_api_create_property_key_utf16(napi_env env,
  * which is precisely what the finalizer is told.
  *
  * This is a real semantic difference from Node (the finalizer runs at copy
- * time, not at collection time) and is recorded in docs/napi-parity.md. It is
+ * time, not at collection time). It is
  * the behaviour Node's own test expects when copied === true.
  */
 napi_status NAPI_CDECL
@@ -320,7 +319,7 @@ node_api_create_object_with_properties(napi_env env,
  * fresh SAB and costs one property lookup plus one construct.
  *
  * NOTE: the runtime must have the SharedArrayBuffer intrinsic. It does by
- * default in vendor/quickjs-ng. Without it, `new SharedArrayBuffer` throws and
+ * default in the engine. Without it, `new SharedArrayBuffer` throws and
  * we surface napi_pending_exception rather than pretending to succeed.
  */
 napi_status NAPI_CDECL node_api_is_sharedarraybuffer(napi_env env,

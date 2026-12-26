@@ -12,7 +12,7 @@
  *   Three consumers, all of which need an engine with Intl and none of which
  *   can have React Native in the build:
  *
- *     - `tools/test262/run.py`, which needs a binary that runs a file and exits
+ *     - a test runner, which needs a binary that runs a file and exits
  *       non-zero on an uncaught exception;
  *     - the differential corpus, which runs the same script here and under
  *       node and diffs stdout byte for byte;
@@ -44,12 +44,6 @@
 
 #include "IntlModuleC.h"
 #include "quickjs.h"
-
-#ifdef QJS_INTL_DESKTOP_ICU
-/* desktop/IntlPlatformICU.cpp: installs the system-ICU backend, or nothing
-   when no ICU loads. */
-void qjs_intl_install_desktop_platform(void);
-#endif
 
 static JSValue js_print(
     JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
@@ -140,7 +134,7 @@ int main(int argc, char **argv) {
   JS_SetPropertyStr(ctx, global, "console", console);
   JS_FreeValue(ctx, global);
 
-#ifdef QJS_INTL_DESKTOP_ICU
+#ifdef QJS_INTL_DESKTOP_PLATFORM
   qjs_intl_install_desktop_platform();
 #endif
   qjs_intl_install(ctx);

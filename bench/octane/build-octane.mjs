@@ -12,7 +12,6 @@ import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const ROOT = resolve(HERE, '..', '..', '..');
 const FIXTURES = join(HERE, 'fixtures');
 
 const argv = process.argv.slice(2);

@@ -110,8 +110,8 @@ paused in add(2, 3), set y = 40, resume  ->  result is 42
 text is the contract and a test that reached inside the agent could pass while
 the wire format was wrong.
 
-The real measure is somebody else's suite. `test/rn-inspector/` builds React
-Native's own `JsiIntegrationTest.cpp` out of `node_modules`, unmodified, and
+The real measure is somebody else's suite. In react-native-quickjs,
+`modules/cdp/test/rn-inspector/` builds React Native's own `JsiIntegrationTest.cpp` out of `node_modules`, unmodified, and
 points its engine list at this one; `generate-suite.mjs` redirects the three
 lines that name an engine adapter and changes nothing else. A failing-test list
 from a suite we did not write is a work plan in a way our own assertions are

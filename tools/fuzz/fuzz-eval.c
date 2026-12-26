@@ -1,6 +1,6 @@
 // Compile + evaluate fuzzer (libFuzzer). The input is JS source; the first byte picks script or module mode and
 // the strictness. The engine translation units are included so that the engine itself is instrumented.
-//   clang -g -O1 -fsanitize=address,undefined,fuzzer -I../../engine/quickjs-ng [-DQJS_REGVM=1] -o fuzz-eval fuzz-eval.c
+//   clang -g -O1 -fsanitize=address,undefined,fuzzer -I../.. [-DQJS_REGVM=1] -o fuzz-eval fuzz-eval.c
 #define _GNU_SOURCE  // before any system header: the engine uses pthread_getattr_np
 #include <stdint.h>
 #include <stdlib.h>

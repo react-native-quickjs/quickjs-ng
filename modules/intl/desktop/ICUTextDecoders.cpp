@@ -14,6 +14,7 @@
 #include <new>
 
 #include "unicode/ucnv.h"
+#include "unicode/ucnv_cb.h"
 #include "unicode/ucnv_err.h"
 
 #include "ICULoader.h"
@@ -86,6 +87,16 @@ const Encoding *lookUp(const char *label) {
   return nullptr;
 }
 
+/* ICU's own substitution writes U+001A for a single byte in some encodings; WHATWG wants U+FFFD for whatever is not valid. */
+void U_CALLCONV replaceInvalid(
+    const void *, UConverterToUnicodeArgs *args, const char *, int32_t,
+    UConverterCallbackReason reason, UErrorCode *status) {
+  if (reason > UCNV_IRREGULAR) return; /* the converter is reset, closed or copied */
+  static const UChar replacement = 0xFFFD;
+  *status = U_ZERO_ERROR;
+  ucnv_cbToUWriteUChars(args, &replacement, 1, 0, status);
+}
+
 struct Decoder {
   UConverter *converter;
   bool fatal;
@@ -96,6 +107,8 @@ void *openDecoder(const char *label, const char **name) {
   if (e == nullptr || qjs::intl::icu::load() == nullptr) return nullptr;
   UErrorCode status = U_ZERO_ERROR;
   UConverter *converter = ucnv_open(e->converter, &status);
+  ucnv_setToUCallBack(
+      converter, replaceInvalid, nullptr, nullptr, nullptr, &status);
   if (U_FAILURE(status)) return nullptr; /* the pack has no encodings */
   auto *d = new (std::nothrow) Decoder{converter, false};
   if (d == nullptr) {
@@ -114,7 +127,7 @@ bool decode(
   if (fatal != d->fatal) {
     ucnv_setToUCallBack(
         d->converter,
-        fatal ? UCNV_TO_U_CALLBACK_STOP : UCNV_TO_U_CALLBACK_SUBSTITUTE,
+        fatal ? UCNV_TO_U_CALLBACK_STOP : replaceInvalid,
         nullptr, nullptr, nullptr, &status);
     d->fatal = fatal;
   }

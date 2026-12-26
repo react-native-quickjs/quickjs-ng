@@ -3440,7 +3440,7 @@ napi_status napi_is_detached_arraybuffer(napi_env env, napi_value arraybuffer, b
     /* RNQJS-FIX(detached-predicate-throws): quickjs-ng has no non-throwing
      * "is detached" query -- JS_GetArrayBuffer calls
      * JS_ThrowTypeErrorDetachedArrayBuffer and returns NULL
-     * (vendor/quickjs-ng/quickjs.c:63846). So the only way to ask the question
+     * (quickjs.c). So the only way to ask the question
      * leaves a pending TypeError behind, and this predicate reported the right
      * answer while poisoning the context: Node's test_typedarray/test.js:84
      * failed with "TypeError: ArrayBuffer is detached" thrown out of
@@ -6024,8 +6024,8 @@ napi_status qjs_update_stack_top(napi_env env) {
     return napi_clear_last_error(env);
 }
 /* RNQJS-FIX(ext-include): the ONLY edit to this vendored file besides the
- * NAPI_VERSION guard in the headers. Everything rnqjs adds lives in the file
+ * NAPI_VERSION guard in the headers. Everything we add lives in the file
  * below, so `git diff` against the origin stays one line. See
- * modules/napi/cpp/qjs_napi_ext.inc and docs/napi-parity.md. */
+ * modules/napi/cpp/qjs_napi_ext.inc. */
 #include "qjs_napi_ext.inc"
 #include "qjs_node_api.inc"

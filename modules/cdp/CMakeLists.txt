@@ -6,7 +6,9 @@
 # The Chrome DevTools Protocol. It needs the engine and nothing else, with the debugger interface compiled in.
 
 cmake_minimum_required(VERSION 3.10)
-include("${CMAKE_CURRENT_LIST_DIR}/../engine-target.cmake")
+if(NOT QJS_ENGINE_TARGET)
+  include("${CMAKE_CURRENT_LIST_DIR}/../engine-target.cmake")
+endif()
 
 add_library(qjs_cdp STATIC "${CMAKE_CURRENT_LIST_DIR}/quickjs-cdp.c")
 # the name the target had in react-native-quickjs

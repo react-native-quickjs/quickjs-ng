@@ -32,8 +32,8 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-HEADER = os.path.join(REPO, "engine", "quickjs-ng", "quickjs-regvm.h")
-QUICKJS = os.path.join(REPO, "engine", "quickjs-ng", "quickjs.c")
+HEADER = os.path.join(REPO, "quickjs-regvm.h")
+QUICKJS = os.path.join(REPO, "quickjs.c")
 
 sys.path.insert(0, HERE)
 from ropcounts import parse_enum, ROP_RE  # noqa: E402

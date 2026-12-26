@@ -28,8 +28,8 @@ import sys
 # for a checkout elsewhere.
 ROOT = os.environ.get('QJS_ROOT') or os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-REGVM_H = f'{ROOT}/engine/quickjs-ng/quickjs-regvm.h'
-QUICKJS_C = f'{ROOT}/engine/quickjs-ng/quickjs.c'
+REGVM_H = f'{ROOT}/quickjs-regvm.h'
+QUICKJS_C = f'{ROOT}/quickjs.c'
 
 OPERAND_NAME = {'r': 'reg', 'u': 'slot', 'a': 'atom', 's': 'site', 'b': 'subop',
                 'i': 'imm', 'I': 'imm', 'c': 'const', 't': 'target'}

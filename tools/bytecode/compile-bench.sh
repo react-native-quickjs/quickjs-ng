@@ -14,11 +14,11 @@
 # included). Prints one row per file and a total per mode. The bytecode is
 # written under build-bench/compile-bench and deleted afterwards.
 #
-#   --qjsc PATH   the compiler (default: $QJSC, else build-regvm/qjsc)
+#   --qjsc PATH   the compiler (default: $QJSC, else build-regvm/qjs-pack)
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-QJSC=${QJSC:-$ROOT/build-regvm/qjsc}
+QJSC=${QJSC:-$ROOT/build-regvm/qjs-pack}
 while [ $# -gt 0 ]; do
   case $1 in
     --qjsc) QJSC=$2; shift 2 ;;
@@ -31,8 +31,8 @@ done
 command -v perf >/dev/null || { echo "compile-bench: perf not found" >&2; exit 2; }
 
 if [ $# -eq 0 ]; then
-  set -- "$ROOT/tools/benchmark/jetstream3/JetStream/workloads/babylonjs/dist/bundle.es6.min.js" \
-         "$ROOT"/tools/benchmark/octane/corpus/*.js
+  set -- "$ROOT/bench/jetstream3/JetStream/workloads/babylonjs/dist/bundle.es6.min.js" \
+         "$ROOT"/bench/octane/corpus/*.js
 fi
 
 OUT=$ROOT/build-bench/compile-bench

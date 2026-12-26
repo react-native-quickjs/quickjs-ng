@@ -97,7 +97,7 @@ const JSON_OUT = opt("json", null);
 const BASELINE = opt("baseline", null);
 const QJS = path.resolve(
   ROOT,
-  opt("qjs", "build-rel/modules/intl/intl-cli-apple")
+  opt("qjs", "build-rel/modules/intl/intl-cli")
 );
 const NODE = opt("node", process.execPath);
 const ONLY_ENGINE = opt("engine", null); // qjs | node
@@ -111,9 +111,8 @@ if (!fs.existsSync(QJS)) {
   console.error(
     `[intl-bench] engine not found: ${QJS}\n` +
       `Build it with:\n` +
-      `  cmake -B build-rel -DCMAKE_BUILD_TYPE=Release -DQJS_INTL_BUILD_CLI=ON \\\n` +
-      `        -DREACT_NATIVE_QUICKJS_DIR=$PWD\n` +
-      `  cmake --build build-rel -j8 --target intl-cli-apple`
+      `  cmake -B build-rel -DCMAKE_BUILD_TYPE=Release -DQJS_INTL=system -DQJS_INTL_BUILD_TOOLS=ON\n` +
+      `  cmake --build build-rel -j8 --target intl-cli`
   );
   process.exit(2);
 }

@@ -20,7 +20,7 @@
  * CONTRACT
  *   Run with any binary that has the module installed:
  *
- *     build-rel/intl-cli modules/intl/test/invariants.js
+ *     build/modules/intl/intl-cli modules/intl/test/invariants.js
  *
  *   Prints one line per check and exits non-zero if any failed. It is
  *   deliberately backend-agnostic: it asserts *invariants*, never specific

@@ -7,7 +7,7 @@
 The interpreter prints `##ROP## <opcode> <count>` once per executed register
 instruction and a handful of named counter lines (`##GETFIELDIC##`, `##PUTIC##`,
 `##MOVES##`, `##GETFIELD##`, `##SLOT##`). The opcode is the numeric value of the
-`JSRegOpcode` enum in `engine/quickjs-ng/quickjs-regvm.h`, so the names are read
+`JSRegOpcode` enum in `quickjs-regvm.h`, so the names are read
 out of that header rather than duplicated here -- renumbering the enum changes
 this script's output and nothing else.
 
@@ -25,7 +25,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-HEADER = os.path.join(REPO, "engine", "quickjs-ng", "quickjs-regvm.h")
+HEADER = os.path.join(REPO, "quickjs-regvm.h")
 
 ROP_RE = re.compile(r"^##ROP##\s+(\d+)\s+(\d+)\s*$")
 NAMED_RE = re.compile(r"^##([A-Z]+)##\s*(.*)$")

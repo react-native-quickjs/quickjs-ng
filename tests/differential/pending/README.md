@@ -25,4 +25,4 @@ that already carries it.
 
 To run one anyway:
 
-    node tests/differential/run.mjs --corpus pending --qjs build/tests/qjs-run <name>
+    node tests/differential/run.mjs --corpus pending --qjs build/qjs-run <name>

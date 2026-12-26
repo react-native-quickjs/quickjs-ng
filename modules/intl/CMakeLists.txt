@@ -24,7 +24,9 @@
 # builds (tools/bytecode/qjsc.c); in this repository the target qjsc is used. Without one the source is compiled when Intl is first used.
 
 cmake_minimum_required(VERSION 3.13)
-include("${CMAKE_CURRENT_LIST_DIR}/../engine-target.cmake")
+if(NOT QJS_ENGINE_TARGET)
+  include("${CMAKE_CURRENT_LIST_DIR}/../engine-target.cmake")
+endif()
 enable_language(CXX)
 
 set(root "${CMAKE_CURRENT_LIST_DIR}")
@@ -36,7 +38,9 @@ endif()
 # --- the JavaScript layer --------------------------------------------------
 
 find_program(QJS_NODE NAMES node REQUIRED)
-set(QJS_INTL_QJSC "" CACHE FILEPATH "A bytecode compiler of this engine that runs on this machine")
+if(NOT DEFINED QJS_INTL_QJSC)
+  set(QJS_INTL_QJSC "" CACHE FILEPATH "A bytecode compiler of this engine that runs on this machine")
+endif()
 set(embed --out "${generated}")
 set(compiler)
 if(QJS_INTL_QJSC)
@@ -65,7 +69,7 @@ add_library(qjs_intl STATIC
 add_dependencies(qjs_intl qjs_intl_generate)
 target_include_directories(qjs_intl
   PUBLIC "$<BUILD_INTERFACE:${root}/cpp>"
-  PRIVATE "${generated}" "${root}/desktop" "${root}/icu" "${root}/../text-encoding")
+  PRIVATE "${generated}" "${root}/.." "${root}" "${root}/desktop" "${root}/icu" "${root}/../text-encoding")
 target_link_libraries(qjs_intl PUBLIC ${QJS_ENGINE_TARGET})
 target_compile_features(qjs_intl PUBLIC cxx_std_20)
 set_target_properties(qjs_intl PROPERTIES POSITION_INDEPENDENT_CODE ON)

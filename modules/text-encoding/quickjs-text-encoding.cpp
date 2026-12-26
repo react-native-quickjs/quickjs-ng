@@ -11,10 +11,11 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
-#include <new>
+#include "runtime-classes.h"
 
 namespace qjs::textencoding {
 
@@ -398,36 +399,41 @@ const uint16_t *readUtf16(JSContext *ctx, JSValueConst value, size_t &count) {
  * method reached with the wrong receiver has to be a TypeError, not a read of
  * whatever that receiver happened to hold.
  *
- * The ids are file-static and allocated once; JS_NewClassID returns the
- * existing id when it already has one, while JS_NewClass registers the class
- * with each runtime that installs the module.
+ * Each runtime has ids of its own for them (runtime-classes.h).
  */
-JSClassID encoderClassId;
-JSClassID decoderClassId;
+struct TextEncodingModule;
+using Classes = RuntimeClasses<TextEncodingModule, 2>;
+JSClassID encoderClassId(JSContext *ctx) {
+  return Classes::id(JS_GetRuntime(ctx), 0);
+}
+JSClassID decoderClassId(JSContext *ctx) {
+  return Classes::id(JS_GetRuntime(ctx), 1);
+}
 
 /// What a TextDecoder is made with, and what a call with `stream` leaves for the next.
 struct DecoderState {
   bool fatal;
   bool ignoreBOM;
   Encoding encoding;
-  bool bomSeen;     /* the beginning of the stream has been looked at */
-  uint8_t nPending; /* the bytes of an incomplete character or byte order mark */
+  bool bomSeen; /* the beginning of the stream has been looked at */
+  uint8_t
+      nPending; /* the bytes of an incomplete character or byte order mark */
   uint8_t pending[4];
   char name[24];
   void *other; /* the host's decoder, for Encoding::Other */
 };
 
 void decoderFinalizer(JSRuntime *rt, JSValue value) {
-  auto *state =
-      static_cast<DecoderState *>(JS_GetOpaque(value, decoderClassId));
+  JSClassID id;
+  auto *state = static_cast<DecoderState *>(JS_GetAnyOpaque(value, &id));
   if (state != nullptr && state->other != nullptr)
     g_decoders->close(state->other);
   js_free_rt(rt, state);
 }
 
-JSClassDef encoderClass = {"TextEncoder", nullptr, nullptr, nullptr, nullptr};
-JSClassDef decoderClass = {
-    "TextDecoder", decoderFinalizer, nullptr, nullptr, nullptr};
+const JSClassDef classes[2] = {
+    {"TextEncoder", nullptr, nullptr, nullptr, nullptr},
+    {"TextDecoder", decoderFinalizer, nullptr, nullptr, nullptr}};
 
 // --- TextEncoder -----------------------------------------------------------
 
@@ -439,13 +445,13 @@ JSValue encoderConstruct(
   if (JS_IsException(proto)) {
     return proto;
   }
-  JSValue self = JS_NewObjectProtoClass(ctx, proto, encoderClassId);
+  JSValue self = JS_NewObjectProtoClass(ctx, proto, encoderClassId(ctx));
   JS_FreeValue(ctx, proto);
   return self;
 }
 
 JSValue encoderEncoding(JSContext *ctx, JSValueConst thisVal) {
-  if (JS_GetClassID(thisVal) != encoderClassId) {
+  if (JS_GetClassID(thisVal) != encoderClassId(ctx)) {
     return JS_ThrowTypeError(ctx, "not a TextEncoder");
   }
   return JS_NewString(ctx, "utf-8");
@@ -453,7 +459,7 @@ JSValue encoderEncoding(JSContext *ctx, JSValueConst thisVal) {
 
 JSValue encoderEncode(
     JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
-  if (JS_GetClassID(thisVal) != encoderClassId) {
+  if (JS_GetClassID(thisVal) != encoderClassId(ctx)) {
     return JS_ThrowTypeError(ctx, "not a TextEncoder");
   }
   if (argc == 0 || JS_IsUndefined(argv[0])) {
@@ -477,7 +483,7 @@ JSValue encoderEncode(
 
 JSValue encoderEncodeInto(
     JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
-  if (JS_GetClassID(thisVal) != encoderClassId) {
+  if (JS_GetClassID(thisVal) != encoderClassId(ctx)) {
     return JS_ThrowTypeError(ctx, "not a TextEncoder");
   }
   if (argc < 2) {
@@ -595,7 +601,7 @@ JSValue decoderConstruct(
   if (JS_IsException(proto)) {
     return proto;
   }
-  JSValue self = JS_NewObjectProtoClass(ctx, proto, decoderClassId);
+  JSValue self = JS_NewObjectProtoClass(ctx, proto, decoderClassId(ctx));
   JS_FreeValue(ctx, proto);
   if (JS_IsException(self)) {
     return self;
@@ -619,27 +625,27 @@ JSValue decoderConstruct(
 }
 
 JSValue decoderEncoding(JSContext *ctx, JSValueConst thisVal) {
-  auto *state =
-      static_cast<DecoderState *>(JS_GetOpaque2(ctx, thisVal, decoderClassId));
+  auto *state = static_cast<DecoderState *>(
+      JS_GetOpaque2(ctx, thisVal, decoderClassId(ctx)));
   return state == nullptr ? JS_EXCEPTION : JS_NewString(ctx, state->name);
 }
 
 JSValue decoderFatal(JSContext *ctx, JSValueConst thisVal) {
-  auto *state =
-      static_cast<DecoderState *>(JS_GetOpaque2(ctx, thisVal, decoderClassId));
+  auto *state = static_cast<DecoderState *>(
+      JS_GetOpaque2(ctx, thisVal, decoderClassId(ctx)));
   return state == nullptr ? JS_EXCEPTION : JS_NewBool(ctx, state->fatal);
 }
 
 JSValue decoderIgnoreBOM(JSContext *ctx, JSValueConst thisVal) {
-  auto *state =
-      static_cast<DecoderState *>(JS_GetOpaque2(ctx, thisVal, decoderClassId));
+  auto *state = static_cast<DecoderState *>(
+      JS_GetOpaque2(ctx, thisVal, decoderClassId(ctx)));
   return state == nullptr ? JS_EXCEPTION : JS_NewBool(ctx, state->ignoreBOM);
 }
 
 JSValue decoderDecode(
     JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
-  auto *state =
-      static_cast<DecoderState *>(JS_GetOpaque2(ctx, thisVal, decoderClassId));
+  auto *state = static_cast<DecoderState *>(
+      JS_GetOpaque2(ctx, thisVal, decoderClassId(ctx)));
   if (state == nullptr) {
     return JS_EXCEPTION;
   }
@@ -768,15 +774,11 @@ const JSCFunctionListEntry decoderProto[] = {
         "[Symbol.toStringTag]", "TextDecoder", JS_PROP_CONFIGURABLE),
 };
 
-/// Registers one class and puts its constructor on the global object, where it is not enumerable. False: an exception is pending.
+/// Puts the constructor of a class on the global object, where it is not enumerable. False: an exception is pending.
 bool defineClass(
     JSContext *ctx, JSValueConst global, JSClassID classId,
-    const JSClassDef &def, JSCFunction *construct, const char *name,
-    const JSCFunctionListEntry *proto, size_t protoCount) {
-  JSRuntime *rt = JS_GetRuntime(ctx);
-
-  if (!JS_IsRegisteredClass(rt, classId) && JS_NewClass(rt, classId, &def) < 0)
-    return false;
+    JSCFunction *construct, const char *name, const JSCFunctionListEntry *proto,
+    size_t protoCount) {
   JSValue prototype = JS_NewObject(ctx);
   if (JS_IsException(prototype)) return false;
   JSValue constructor =
@@ -802,19 +804,19 @@ bool defineClass(
 extern "C" int qjs_text_encoding_install(JSContext *ctx) {
   using namespace qjs::textencoding;
 
-  JS_NewClassID(JS_GetRuntime(ctx), &encoderClassId);
-  JS_NewClassID(JS_GetRuntime(ctx), &decoderClassId);
+  if (!Classes::install(JS_GetRuntime(ctx), classes)) {
+    JS_ThrowOutOfMemory(ctx);
+    return -1;
+  }
 
   JSValue global = JS_GetGlobalObject(ctx);
   const bool ok =
       defineClass(
-          ctx, global, encoderClassId, encoderClass, encoderConstruct,
-          "TextEncoder", encoderProto,
-          sizeof(encoderProto) / sizeof(encoderProto[0])) &&
+          ctx, global, encoderClassId(ctx), encoderConstruct, "TextEncoder",
+          encoderProto, sizeof(encoderProto) / sizeof(encoderProto[0])) &&
       defineClass(
-          ctx, global, decoderClassId, decoderClass, decoderConstruct,
-          "TextDecoder", decoderProto,
-          sizeof(decoderProto) / sizeof(decoderProto[0]));
+          ctx, global, decoderClassId(ctx), decoderConstruct, "TextDecoder",
+          decoderProto, sizeof(decoderProto) / sizeof(decoderProto[0]));
   JS_FreeValue(ctx, global);
   return ok ? 0 : -1;
 }

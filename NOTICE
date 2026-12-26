@@ -1,0 +1,59 @@
+This repository is a fork of QuickJS-NG (https://github.com/quickjs-ng/quickjs). The licence of the engine and of everything not listed here is in
+LICENSE. These parts come from others and have licences of their own.
+
+--------------------------------------------------------------------------------
+Zstandard 1.5.7, https://github.com/facebook/zstd
+modules/intl/third_party/zstd: the decompressor, unmodified. It is in programs built with QJS_INTL=mini or compressed.
+
+  Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+BSD License; the text is in modules/intl/third_party/zstd/LICENSE.
+
+--------------------------------------------------------------------------------
+ICU 78, https://github.com/unicode-org/icu, and the CLDR data in it
+Not in this repository: a build with QJS_INTL=mini or compressed takes its source and data from a folder and puts both into the program.
+modules/intl/icu/ucmndata.cpp takes the place of the file of that name in ICU and keeps its interface.
+
+  Copyright (C) 2016 and later: Unicode, Inc. and others.
+
+Unicode License v3, https://www.unicode.org/license.txt. A program with that data has to carry its text.
+
+--------------------------------------------------------------------------------
+make-plural 8.1.0, https://github.com/eemeli/make-plural
+modules/intl/js/plural-data.js: the plural rules of CLDR, as functions made by make-plural.
+
+  Copyright (c) 1991-2016 Unicode, Inc. All rights reserved.
+
+Unicode License (Unicode-DFS-2016), https://www.unicode.org/license.txt.
+
+--------------------------------------------------------------------------------
+Node.js, https://github.com/nodejs/node
+modules/napi/include: js_native_api.h, js_native_api_types.h, node_api.h and node_api_types.h, unmodified.
+
+  Copyright Node.js contributors. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to
+deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
+
+--------------------------------------------------------------------------------
+Benchmarks. Nothing of them is in a program.
+
+  bench/octane/fixtures       Octane 2.0, Copyright the V8 project authors. BSD License, at the top of its files.
+  bench/jetstream3/JetStream  JetStream 3, https://github.com/WebKit/JetStream. A submodule that is fetched on request; its licence is in it.
+  bench/workloads/prosemirror/vendor  orderedmap, prosemirror-model and prosemirror-schema-basic. MIT License, the text is beside them.
+  bench/workloads/11-minireact.js     MiniReact, Copyright (c) Meta Platforms, Inc. and affiliates. MIT License.

@@ -7,20 +7,11 @@ differs from upstream Octane, that is a defect.
 
 ## Why it is vendored
 
-Every Octane number in `docs/` was produced by
-[`bench/spikes/octane-flatten.mjs`](../../spikes/octane-flatten.mjs), which used
-to read the corpus from a sibling project on one machine. That made every one of
-those pages **unreproducible from this repository alone** — and the sibling tree
-is one this project is not permitted to read. The defect was found on
-2026-07-30 during the inline-cache investigation and is recorded in
-`docs/octane-property-access-and-inline-caches.md`.
-
-Vendoring is 10 MB, which is a real cost, paid because a benchmark whose corpus
-cannot be reproduced cannot be used to defend a performance claim.
+10 MB, so that a number can be reproduced from this repository alone.
 
 ## What is here
 
-The 20 raw source files, in the load order `octane-flatten.mjs` expects:
+The 20 raw source files, in the order in which they are loaded:
 
 | group | files |
 | --- | --- |
@@ -42,16 +33,8 @@ The 20 raw source files, in the load order `octane-flatten.mjs` expects:
 | typescript | `typescript.js`, `typescript-input.js`, `typescript-compiler.js` |
 
 These are the **raw** sources. They are not runnable on `qjs-bench` as they
-stand, because the stock drivers call `load()`. Generate self-contained,
-byte-identical-across-engines files instead:
-
-```sh
-node bench/spikes/octane-flatten.mjs /tmp/octane            # all groups
-node bench/spikes/octane-flatten.mjs /tmp/octane crypto     # one group
-```
-
-`OCTANE_DIR` overrides this directory, for comparing against a differently
-patched corpus.
+stand, because the stock drivers call `load()`. `../build-octane.mjs` writes
+files that run by themselves; `bench.mjs octane` does that and runs them.
 
 ## Two things to know before quoting a number from this corpus
 
@@ -65,4 +48,4 @@ read a small crypto delta as signal.
 `codeload` is deliberately excluded from this project's Octane geomean: it
 measures parse-and-compile throughput, and React Native ships precompiled
 lazily-loaded bytecode, so the row does not correspond to anything the product
-pays. See `docs/octane-rescore.md`.
+pays.

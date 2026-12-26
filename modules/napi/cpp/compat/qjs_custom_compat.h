@@ -6,7 +6,7 @@
  *
  * The vendored node-api layer (cpp/vendor/quickjs-api.c) was written against a
  * private fork of quickjs-ng carrying four extra public functions in a block
- * marked "CUSTOM" at the bottom of quickjs.c. Our vendor/quickjs-ng is
+ * marked "CUSTOM" at the bottom of quickjs.c. This engine is
  * the same upstream release (0.15.1) but WITHOUT that block. Rather than land
  * an engine patch for four functions, we re-express three of them (the fourth
  * is unused) in terms of the public API.

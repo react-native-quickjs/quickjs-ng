@@ -1,9 +1,9 @@
-// An InternalError is uncatchable: the try/catch around it does not run.
+// A string that gets too long throws a RangeError, which is caught like any other, also by a function that ran often before.
 function f(n) {
   try {
     if (n < 3000) throw new Error("plain");
     var s = "x".repeat(1 << 29);
-    s = s + s + s + s;          // string too long: InternalError
+    s = s + s + s + s;
     return "no error";
   } catch (e) {
     return "caught " + (e && e.name);

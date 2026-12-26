@@ -128,10 +128,10 @@ namespace qjs::intl {
  *   would be one more thing to keep in sync with the measurement.
  *
  * USAGE
- *   cmake -B build-intl-abl -DCMAKE_BUILD_TYPE=Release -DQJS_BUILD_INTL=ON \
- *         -DQJS_INTL_BUILD_CLI=ON -DQJS_INTL_QJSC=$PWD/build-rel/qjsc-ng \
+ *   cmake -B build-intl-abl -DCMAKE_BUILD_TYPE=Release -DQJS_INTL=system \
+ *         -DQJS_INTL_BUILD_TOOLS=ON \
  *         -DCMAKE_CXX_FLAGS=-DQJS_INTL_ABLATION
- *   QJS_INTL_ABL=2 build-intl-abl/modules/intl/intl-cli-apple probe.js
+ *   QJS_INTL_ABL=2 build-intl-abl/modules/intl/intl-cli probe.js
  */
 #ifdef QJS_INTL_ABLATION
 int intlAblation();

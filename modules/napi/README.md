@@ -1,16 +1,10 @@
-# react-native-quickjs-napi
+# Node-API
 
 Node-API (node-api / N-API) implemented over QuickJS.
 
-Unlike the other modules in this repository this one is **a base layer, not a
-leaf**. It installs no JavaScript global and has no `reactNativeQuickJSModule`
-key for `scripts/generate-module-registry.js` to autolink. What it exports is a
-**C ABI plus headers**, consumed by other native modules and by third-party
-node-api addons.
-
-For the port history, the test results and the parity map see
-[`docs/napi-port.md`](../../docs/napi-port.md) and
-[`docs/napi-parity.md`](../../docs/napi-parity.md).
+Unlike the other modules this one is **a base layer, not a leaf**. It installs
+no JavaScript global. What it exports is a **C ABI plus headers**, consumed by
+other native code and by third-party node-api addons.
 
 ---
 
@@ -20,15 +14,14 @@ For the port history, the test results and the parity map see
 include/                  THE CONTRACT. Public.
   js_native_api.h         \
   js_native_api_types.h    |  Node 27.0's own files, copied verbatim.
-  node_api.h               |  Do not edit: the parity diff depends on them
+  node_api.h               |  Do not edit: a comparison with Node depends on them
   node_api_types.h        /   staying byte-comparable with Node.
-  qjs_napi.h            Our embedder API (runtime/env lifecycle). Not Node's.
+  qjs_napi.h              Our embedder API (runtime/env lifecycle). Not Node's.
 cpp/
   vendor/quickjs-api.c    The implementation. A FORK, not a vendored copy.
-  qjs_napi_ext.inc      Everything this repo adds, in one file.
+  qjs_napi_ext.inc        Everything this repo adds, in one file.
   compat/                 Engine-drift shims, force-included.
 consumer-test/            A second consumer that proves the contract compiles.
-android/                  CMake + Gradle + the (empty) Kotlin package.
 ```
 
 `cpp/` is **private**. A consumer that includes anything from it has broken the
@@ -38,10 +31,10 @@ contract, not extended it.
 
 ## Consuming this from another module
 
-### CMake (host, and Android)
+### CMake
 
 ```cmake
-add_subdirectory("${REACT_NATIVE_QUICKJS_DIR}/modules/napi" qjs_napi_build)
+add_subdirectory("${QUICKJS_DIR}/modules/napi" qjs_napi_build)
 
 add_library(my_addon STATIC my_addon.c)
 target_link_libraries(my_addon PRIVATE qjs_napi)
@@ -50,27 +43,15 @@ target_link_libraries(my_addon PRIVATE qjs_napi)
 That is the whole declaration. `qjs_napi` carries its public include
 directory, so `my_addon.c` needs no `-I` of its own and never sees `quickjs.h`.
 
-This is not a claim, it is a test: `consumer-test/` is built by default and run
-by ctest as `napi_consumer_contract`. Its `CMakeLists.txt` deliberately contains
+This is not a claim, it is a test: `consumer-test/` is built with
+`QJS_BUILD_MODULE_TESTS` and run by ctest as `napi_consumer_contract`. Its `CMakeLists.txt` deliberately contains
 no `target_include_directories`. If someone makes this module depend on a header
 it does not export, that target stops compiling.
 
 ```bash
-cmake --build build --target qjs_napi_consumer && \
-  ./build/modules/napi/qjs_napi_consumer_test/qjs_napi_consumer
-# consumer-test OK
+cmake -B build -DQJS_BUILD_NAPI=ON -DQJS_BUILD_MODULE_TESTS=ON
+cmake --build build && ctest --test-dir build -R napi
 ```
-
-### CocoaPods
-
-```ruby
-s.dependency "react-native-quickjs-napi"
-```
-
-The podspec sets `public_header_files = "include/*.h"` and
-`header_mappings_dir = "include"`, and exports a `user_target_xcconfig` adding
-`$(PODS_ROOT)/Headers/Public/react-native-quickjs-napi` to the consumer's
-header search path. `#include <node_api.h>` then resolves.
 
 ### The minimum dependency surface
 
@@ -78,12 +59,10 @@ An addon needs: `modules/napi/include` on its include path, and the
 `qjs_napi` target on its link line. It does **not** need React Native, JSI,
 libuv, or the engine headers.
 
-`qjs_napi` itself links `quickjs`. So consuming node-api does drag in the
+`qjs_napi` itself links the engine. So consuming node-api does drag in the
 engine — which is unavoidable and correct: the addon's `napi_*` calls resolve to
 code that manipulates `JSValue`s. What it does *not* drag in is
-`QuickJSRuntime`, JSI, or anything React-Native-shaped. **This module compiles
-and its tests run with no React Native in the build at all**, which is what
-makes the host test harness possible.
+JSI or anything React-Native-shaped.
 
 ---
 
@@ -105,10 +84,6 @@ discovered:
 **So an addon is compiled from source and linked statically into the app.** Its
 `napi_register_module_v1` is called directly by name; nothing is `dlopen`ed.
 `consumer-test/main.c` shows exactly this shape.
-
-The one place dynamic loading is used is the test harness
-(`tests/napi/host/napi_test_host.c`), which `dlopen`s each compiled test addon —
-because that is what Node does, and the harness's job is to be faithful to Node.
 
 ### How `napi_register_module_v1` gets called
 
@@ -143,8 +118,7 @@ rough edge** and is not solved here.
 **What that version number means here is narrower than it sounds.** As of
 2026-07-26, 13 of 52 runnable drivers from Node's own `test/js-native-api` pass.
 The version constant reports the surface the headers declare; it is not a
-conformance claim. See [`docs/napi-parity.md`](../../docs/napi-parity.md) for the
-function-by-function map, the deviation list, and the extension inventory.
+conformance claim.
 
 - `node_api_get_module_file_name` is **not provided** — there is no `.node`
   file to name.

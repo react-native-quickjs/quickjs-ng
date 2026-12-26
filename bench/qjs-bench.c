@@ -25,8 +25,8 @@
  * JetStream's cli.js; without it the global object is as described above.
  *
  * --intl (with --shell) installs `Intl` (modules/intl) in the main realm and in every realm runString
- * makes. A host build links the module's en-US/UTC stub backend, so Intl output is the stub's: JetStream's
- * intl rows run, but they do not measure a real locale backend. Only in builds with QJS_BENCH_INTL.
+ * makes. Its languages are those of the build: the system's ICU or the one in the program (QJS_INTL). Only in
+ * builds with QJS_BENCH_INTL.
  *
  * Bytecode modes: eager, lazy-copy, lazy-borrow. Borrowed mode is safe here
  * because the input buffer remains allocated until the runtime is destroyed.
@@ -314,7 +314,7 @@ static int bench_compile_mode = JS_COMPILE_FAST;
 
 static void shell_install(JSContext *ctx, JSValueConst g) {
 #if defined(QJS_BENCH_INTL) && QJS_BENCH_INTL
-  if (shell_intl) rnqjs_intl_install(ctx);
+  if (shell_intl) qjs_intl_install(ctx);
 #endif
   JS_SetPropertyStr(ctx, g, "print", JS_NewCFunction(ctx, js_print, "print", 1));
   JS_SetPropertyStr(ctx, g, "printErr", JS_NewCFunction(ctx, js_print_err, "printErr", 1));
@@ -440,7 +440,7 @@ static JSValue js_new_realm(
   return g;
 }
 
-/* ---- the verification kit's host hooks (.local/kit/vkit.sh) ---------------------------------
+/* ---- the verification kit's host hooks ---------------------------------
    Writes through the C API (a native module changing the heap), fact groups for the watchpoint cases, and a second runtime. */
 static JSValue js_host_set(
     JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {

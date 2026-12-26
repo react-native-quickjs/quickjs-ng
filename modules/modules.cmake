@@ -4,6 +4,7 @@
 #   QJS_BUILD_TEXT_ENCODING                TextEncoder and TextDecoder
 #   QJS_BUILD_CDP                          the Chrome DevTools Protocol
 #   QJS_BUILD_NAPI                         Node-API
+#   QJS_BUILD_TOOLS                        the programs of bench/ and tools/, see tools/tools.cmake
 #   QJS_BUILD_MODULE_TESTS                 their tests, and those of the engine that are written in C++; run them with ctest
 #
 # Intl and the text encodings are then in qjs and run-test262 too.
@@ -27,8 +28,6 @@ endif()
 if(QJS_BUILD_MODULE_TESTS)
     enable_testing()
     set(QJS_NAPI_TEST ON)
-else()
-    set(QJS_NAPI_TEST OFF)
 endif()
 
 if(QJS_BUILD_CDP)
@@ -55,6 +54,8 @@ foreach(program qjs_exe run-test262)
         endif()
     endif()
 endforeach()
+
+include("${qjs_modules_dir}/../tools/tools.cmake")
 
 if(QJS_BUILD_MODULE_TESTS)
     # NAME SOURCE [LIBRARY...]
@@ -87,6 +88,7 @@ if(QJS_BUILD_MODULE_TESTS)
         qjs_module_test(cdp-test modules/cdp/test/cdp_test.cpp qjs_cdp)
     endif()
     if(QJS_BUILD_TEXT_ENCODING)
+        qjs_module_test(two-runtimes modules/text-encoding/two-runtimes-test.cpp qjs_text_encoding)
         qjs_module_script(text-encoding "${qjs_modules_dir}/text-encoding/test.js")
         if(QJS_INTL STREQUAL "compressed")
             qjs_module_script(text-encoding-old "${qjs_modules_dir}/text-encoding/test-old.js")

@@ -6,7 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  *
  * Turns run-test262 output into the markdown that goes in the report, and
- * compares it against tests/test262/baseline.json.
+ * compares it against tests/test262-baseline.json.
  *
  *   node scripts/ci-test262.js <run-test262 output> <baseline.json> <out.md>
  *
@@ -54,7 +54,7 @@ if (total !== baseline.total) {
 } else if (delta < 0) {
   lines.push(
     `**${errors} failures of ${total}, ${-delta} fewer than the baseline.** ` +
-      `Update tests/test262/baseline.json to keep the gate tight.`,
+      `Update tests/test262-baseline.json to keep the gate tight.`,
     ''
   );
 } else {

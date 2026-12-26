@@ -2,7 +2,7 @@
  * ProseMirror Node.fromJSON workload -- GENERATED FILE, DO NOT EDIT.
  *
  * Regenerate with:
- *   node tools/benchmark/workloads/prosemirror/build.mjs
+ *   node bench/workloads/prosemirror/build.mjs
  *
  * Sources: ./app.js plus the vendored packages in ./vendor (see
  * ./README.md for versions and provenance).
@@ -3353,7 +3353,7 @@ var schemaBasic = __pmRequire('prosemirror-schema-basic');
  * re-serialized JSON) so a wrong result is an error, not a number.
  *
  * This file is concatenated after the vendored module loader by build.mjs and
- * becomes tools/benchmark/workloads/95-prosemirror.js.  Globals provided by
+ * becomes bench/workloads/95-prosemirror.js.  Globals provided by
  * the loader: OrderedMap, PM (prosemirror-model), schemaBasic.
  */
 

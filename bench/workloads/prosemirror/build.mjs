@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /*
- * Build tools/benchmark/workloads/95-prosemirror.js from the vendored
+ * Build bench/workloads/95-prosemirror.js from the vendored
  * ProseMirror CommonJS bundles in ./vendor plus the workload logic in ./app.js.
  *
  * The benchmark harness (qjs-bench / Hermes) evaluates a workload file as a
  * single global script with no module loader, so the three CJS packages are
  * wrapped in a tiny `__pmRequire` shim and concatenated ahead of app.js.
  *
- * Regenerate with:  node tools/benchmark/workloads/prosemirror/build.mjs
+ * Regenerate with:  node bench/workloads/prosemirror/build.mjs
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -31,7 +31,7 @@ out.push("/*");
 out.push(" * ProseMirror Node.fromJSON workload -- GENERATED FILE, DO NOT EDIT.");
 out.push(" *");
 out.push(" * Regenerate with:");
-out.push(" *   node tools/benchmark/workloads/prosemirror/build.mjs");
+out.push(" *   node bench/workloads/prosemirror/build.mjs");
 out.push(" *");
 out.push(" * Sources: ./app.js plus the vendored packages in ./vendor (see");
 out.push(" * ./README.md for versions and provenance).");

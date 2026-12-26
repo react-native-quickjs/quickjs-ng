@@ -1,4 +1,4 @@
-// An uncatchable error does not close an open for-of iterator.
+// The error of a string that gets too long closes the iterator of the for-of loop that it leaves.
 var closed_on = false;
 function it() {
   return { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { if (closed_on) print("iterator closed"); return {}; } }; } };
@@ -10,5 +10,8 @@ function f(n) {
     s = s + s + s + s;
   }
 }
-for (var i = 0; i < 3001; i++) { closed_on = i >= 3000; f(i); }
-print("reached the end");
+try {
+  for (var i = 0; i < 3001; i++) { closed_on = i >= 3000; f(i); }
+} catch (e) {
+  print("then " + e.name);
+}

@@ -6,7 +6,7 @@
  *   B. push_this put_loc(this) get_loc(this) -> push_this set_loc(this)
  *
  * WHAT EACH CASE IS FOR. The two failure patterns recorded in
- * .claude/skills/rnqjs-patch/SKILL.md are (i) a corpus that reproduces the
+ * the checklist for such a change are (i) a corpus that reproduces the
  * assumption it exists to test and (ii) a corpus that never reaches the code.
  * Both are guarded against here deliberately:
  *

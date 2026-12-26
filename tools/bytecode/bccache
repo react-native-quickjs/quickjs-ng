@@ -15,7 +15,7 @@
 # binary embeds the engine and its build flags and VM, so a changed engine,
 # define set or VM is a different key, uncommitted edits included.
 #
-#   --qjsc PATH   the compiler (default: $QJSC, else build-regvm/qjsc). Use the
+#   --qjsc PATH   the compiler (default: $QJSC, else build-regvm/qjs-pack). Use the
 #                 qjsc linked with the same engine objects as the binary that
 #                 will load the bytecode: register code depends on the build.
 #   --dir DIR     the cache (default: bc-cache next to the compiler). Never /tmp.
@@ -23,7 +23,7 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-QJSC=${QJSC:-$ROOT/build-regvm/qjsc}
+QJSC=${QJSC:-$ROOT/build-regvm/qjs-pack}
 DIR=
 FLAGS=()
 die() { printf 'bccache: %s\n' "$*" >&2; exit 2; }

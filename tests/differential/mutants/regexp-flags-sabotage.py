@@ -9,17 +9,16 @@ check is not covered by a test.
   python3 tests/differential/mutants/regexp-flags-sabotage.py [--scratch DIR] [--only NAME] [--keep]
 
 Needs node, the engine's other objects (libregexp.o libunicode.o dtoa.o and
-qjs-run.o built the way tests/differential/README.md builds qjs-run) in
+qjs-run.o built for the register VM without the debugger) in
 --objs, and clang (or CC). One mutant takes one compile of
 quickjs.c.
 """
 import argparse, os, shutil, subprocess, sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
-SRC = os.path.join(ROOT, 'engine', 'quickjs-ng')
+SRC = ROOT
 FILES = [
     os.path.join(ROOT, 'tests', 'differential', 'corpus', 'regexp-flags-derivation.js'),
-    os.path.join(ROOT, '.local', 'kit', 'regexp-proto-mutation.js'),
 ]
 
 MUTANTS = {
@@ -98,8 +97,8 @@ def main():
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
-    ap.add_argument('--scratch', default=os.path.join(ROOT, '.local', 'scratch', 'mutants'))
-    ap.add_argument('--objs', default=os.path.join(ROOT, '.local', 'scratch', 'wt-R', 'scr', 'dt'))
+    ap.add_argument('--scratch', default=os.path.join(ROOT, 'build-mutants'))
+    ap.add_argument('--objs', required=True)
     ap.add_argument('--only')
     ap.add_argument('--keep', action='store_true')
     args = ap.parse_args()

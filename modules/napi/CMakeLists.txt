@@ -9,7 +9,9 @@
 # Needs the engine's target: `qjs` of this repository, or `quickjs` of a project that builds the engine itself (or QJS_ENGINE_TARGET).
 
 cmake_minimum_required(VERSION 3.10)
-include("${CMAKE_CURRENT_LIST_DIR}/../engine-target.cmake")
+if(NOT QJS_ENGINE_TARGET)
+  include("${CMAKE_CURRENT_LIST_DIR}/../engine-target.cmake")
+endif()
 
 add_library(qjs_napi STATIC "${CMAKE_CURRENT_LIST_DIR}/cpp/vendor/quickjs-api.c")
 # the name the target had in react-native-quickjs
@@ -42,7 +44,9 @@ target_link_libraries(qjs_napi PUBLIC ${QJS_ENGINE_TARGET})
 set_target_properties(qjs_napi PROPERTIES C_STANDARD 11 POSITION_INDEPENDENT_CODE ON)
 
 # An addon and a host that include only the public headers and link only this target.
-option(QJS_NAPI_TEST "Build the test of the Node-API headers" ON)
+if(NOT DEFINED QJS_NAPI_TEST)
+  set(QJS_NAPI_TEST OFF)
+endif()
 if(QJS_NAPI_TEST AND NOT CMAKE_CROSSCOMPILING)
   add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/consumer-test" qjs_napi_consumer_test)
 endif()
