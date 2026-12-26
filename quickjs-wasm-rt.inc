@@ -4487,6 +4487,19 @@ classes:
     return 0;
 }
 
+#if QJS_EMBED
+/* What JS_GetKind says of an object of one of these classes */
+static QJSKind js_wasm_kind(JSRuntime *rt, unsigned class_id)
+{
+    const JWStore *st = rt->wasm;
+
+    if (st == NULL)
+        return QJS_KIND_OBJECT;
+    return class_id == st->cls[JO_MODULE] ? QJS_KIND_WASM_MODULE : class_id == st->cls[JO_INSTANCE] ? QJS_KIND_WASM_INSTANCE :
+        class_id == st->cls[JO_MEMORY] ? QJS_KIND_WASM_MEMORY : QJS_KIND_OBJECT;
+}
+#endif
+
 /* The runtime goes away; it has no objects any more. */
 static void js_wasm_free(JSRuntime *rt)
 {

@@ -14530,6 +14530,22 @@ JSValue JS_NewCFunctionData(JSContext *ctx, JSCFunctionData *func,
     return JS_NewCFunctionData2(ctx, func, NULL, length, magic, data_len, data);
 }
 
+#if QJS_EMBED
+/* A property that JS_DefineLazyProperty made and nobody has read. It is the opaque of a JS_AUTOINIT_ID_BYTECODE, whose others are small numbers. */
+typedef struct JSLazyHost {
+    JSValue data;
+    QJSLazyFunc *make;
+    void *opaque;
+    JSContext *realm; /* the property holds it */
+    bool busy;
+} JSLazyHost;
+static JSLazyHost *js_lazy_host(JSProperty *pr);
+static int js_make_lazy_host(JSContext *ctx, JSObject *p, JSAtom prop, JSLazyHost *l);
+static int js_native_data_flags(JSObject *getter);
+/* in JSObject.arr_kind, which only arrays use */
+#define JS_OBJ_IMMUTABLE_PROTO 0x80
+#endif
+
 static JSContext *js_autoinit_get_realm(JSProperty *pr)
 {
 #if QJS_NAN_BOXING64
@@ -14592,6 +14608,14 @@ static void js_autoinit_free(JSRuntime *rt, JSProperty *pr)
 {
     JSContext *realm = js_autoinit_get_realm(pr);
 
+#if QJS_EMBED
+    JSLazyHost *l = js_lazy_host(pr);
+
+    if (l) {
+        JS_FreeValueRT(rt, l->data);
+        js_free_rt(rt, l);
+    }
+#endif
 #if QJS_NAN_BOXING64
     if ((pr->u.init & 3) != JS_AUTOINIT_ID_PROTOTYPE)
         js_free_rt(rt, (void *)(pr->u.init & ~(uintptr_t)3));
@@ -14632,6 +14656,12 @@ static void js_autoinit_mark(JSRuntime *rt, JSProperty *pr,
                              JS_MarkFunc *mark_func)
 {
     mark_func(rt, &js_autoinit_get_realm(pr)->header);
+#if QJS_EMBED
+    JSLazyHost *l = js_lazy_host(pr);
+
+    if (l)
+        JS_MarkValue(rt, l->data, mark_func);
+#endif
 }
 
 typedef struct JSCClosureRecord {
@@ -19834,6 +19864,15 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
     sh = p->shape;
     if (sh->proto == proto)
         return true;
+#if QJS_EMBED
+    if (unlikely((p->arr_kind & JS_OBJ_IMMUTABLE_PROTO) && p->class_id != JS_CLASS_ARRAY)) {
+        if (throw_flag) {
+            JS_ThrowTypeError(ctx, "Immutable prototype object cannot have its prototype set");
+            return -1;
+        }
+        return false;
+    }
+#endif
     if (p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT])) {
         if (throw_flag) {
             JS_ThrowTypeError(ctx, "'Immutable prototype object \'Object.prototype\' cannot have their prototype set'");
@@ -20272,6 +20311,12 @@ static int js_autoinit_one(JSContext *ctx, JSObject *p, JSProperty *pr, JSShapeP
     JSAutoInitFunc *func;
     JSAtom prop;
 
+#if QJS_EMBED
+    JSLazyHost *l = js_lazy_host(pr);
+
+    if (l)
+        return js_make_lazy_host(ctx, p, prs->atom, l);
+#endif
     if (js_shape_prepare_update(ctx, p, &prs))
         return -1;
 
@@ -21074,6 +21119,18 @@ retry:
             desc->value = JS_UNDEFINED;
             if (unlikely(prs->flags & JS_PROP_TMASK)) {
                 if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
+#if QJS_EMBED
+                    const int native = js_native_data_flags(JS_PR_GS(pr).getter);
+
+                    if (native >= 0) {
+                        JSValue getter = js_dup(JS_MKPTR(JS_TAG_OBJECT, JS_PR_GS(pr).getter));
+
+                        desc->flags |= native & JS_PROP_WRITABLE;
+                        desc->value = JS_Call(ctx, getter, JS_MKPTR(JS_TAG_OBJECT, p), 0, NULL);
+                        JS_FreeValue(ctx, getter);
+                        return JS_IsException(desc->value) ? -1 : true;
+                    }
+#endif
                     desc->flags |= JS_PROP_GETSET;
                     if (JS_PR_GS(pr).getter)
                         desc->getter = js_dup(JS_MKPTR(JS_TAG_OBJECT, JS_PR_GS(pr).getter));
@@ -21100,6 +21157,10 @@ retry:
                 *pflags = prs->flags & JS_PROP_C_W_E;
                 if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET)
                     *pflags |= JS_PROP_GETSET;
+#if QJS_EMBED
+                if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && js_native_data_flags(JS_PR_GS(pr).getter) >= 0)
+                    *pflags = (*pflags & ~JS_PROP_GETSET) | (js_native_data_flags(JS_PR_GS(pr).getter) & JS_PROP_WRITABLE);
+#endif
             }
             /* for consistency, send the exception even if desc is NULL */
             if (unlikely((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF)) {
@@ -139225,6 +139286,8 @@ uintptr_t js_std_cmd(int cmd, ...) {
 #if QJS_EMBED
 #include "quickjs-embed.inc"
 #include "quickjs-embed-code.inc"
+#include "quickjs-embed-errors.inc"
+#include "quickjs-embed-value.inc"
 #endif
 #if QJS_JIT_TPL
 #pragma clang attribute pop
