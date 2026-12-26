@@ -759,7 +759,7 @@ static uint32_t native_call(JB *jb, uint32_t nat, uint32_t callee, uint32_t this
 
     if (n < argc)
         n = argc;
-    if (kind == NK_NONE || kind == NK_FIELD || n > JJ_MAX_CALL_ARGS)
+    if (kind == NK_NONE || kind == NK_FIELD || kind == NK_VIEWLEN || n > JJ_MAX_CALL_ARGS)
         return JN_NONE;
     a[0] = callee;
     a[1] = kind == NK_FUNC || kind == NK_FUNC_MAGIC ? jb_undef(jb) : kind == NK_NEW || kind == NK_NEW_MAGIC ? callee : thisv;     /* one that may be called with `new` is not given `this` */
@@ -904,6 +904,13 @@ uint32_t jb_getter(JB *jb, const JJPicWay *w, uint32_t o)
         return f;
     if ((r = field_load(jb, w, o)) != JN_NONE)
         return r;
+    if (w->nat == NK_VIEWLEN && !jb->effect && !(jb->inst->fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE | JF_BOUNDS))) {
+        /* 0 can be the length of a view that has lost its buffer, for which the getter throws */
+        jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o, JN_NONE, jb->g->lay->cls_dataview, JX_SHAPE);
+        r = jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0);
+        jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, jb_i32(jb, 0), r, 0, JX_BOUNDS);
+        return jb->dead ? o : r;
+    }
 
     /* an instruction that does more than this read cannot be gone on with behind the getter's own exits */
     if (bc != NULL && callee_of(jb, bc, &t) && jb->nextra == 0 &&

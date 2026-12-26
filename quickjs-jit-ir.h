@@ -203,6 +203,7 @@ enum {
 #define JJ_DST_NONE 0xffffu          /* JJSnap.dst: nobody wants the result, as that of a setter */
 enum { NK_NONE, NK_GENERIC, NK_GENERIC_MAGIC, NK_FUNC, NK_FUNC_MAGIC, NK_GETTER, NK_GETTER_MAGIC, NK_CLASS,
        NK_SETTER, NK_SETTER_MAGIC, NK_NEW, NK_NEW_MAGIC,          /* the last two: called by `new`, with the function as new.target */
+       NK_VIEWLEN, /* of a getter: the bytes of a DataView that has some */
        NK_FIELD };                   /* not called: it reads a field, JJPicWay.field. Bits 8 to 15: what the field holds, TA_*, or TA_NONE for a byte that
                                         is a boolean */
 

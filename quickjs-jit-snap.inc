@@ -1003,6 +1003,14 @@ static void take_getter(JSContext *ctx, JSJitJob *job, JSObject *f, JJPicWay *w)
         take_fn(ctx, job, fb, 0);
     else if ((w->kind == JP_GETTER || w->kind == JP_SETTER) && f->class_id == JS_CLASS_C_FUNCTION)
         w->nat = native_of(ctx, f), w->field = f->u.cfunc.cproto == JS_CFUNC_field ? (uint32_t)(uintptr_t)f->u.cfunc.c_function.generic : 0;
+    if (w->kind == JP_GETTER && fb == NULL && f->class_id == JS_CLASS_C_FUNCTION && f->u.cfunc.realm == ctx) {
+        const void *c = (const void *)f->u.cfunc.c_function.generic;
+
+        if (c == (const void *)js_dataview_get_byteLength)
+            w->nat = NK_VIEWLEN;
+        else if (c == (const void *)js_array_buffer_get_byteLength)     /* a detached buffer has the length 0 */
+            w->nat = NK_FIELD | TA_I32 << 8, w->field = (uint32_t)f->u.cfunc.magic << 16 | (uint32_t)offsetof(JSArrayBuffer, byte_length);
+    }
 }
 
 /* `super.name` asked of the object `g->holder`: what that or one of its prototypes has. */
