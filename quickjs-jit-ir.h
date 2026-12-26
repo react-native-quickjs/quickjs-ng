@@ -1120,6 +1120,7 @@ int js_jit_mem_begin(JSJitMem *m, void *p, size_t size);
 void js_jit_mem_end(JSJitMem *m);
 int js_jit_link_call(JSJitMem *m, uint8_t *at, const void *target);
 int js_jit_link_jump(JSJitMem *m, uint8_t *at, const void *target);
+int js_jit_link_helper(JSJitMem *m, uint8_t *at, const void *target, int tail);       /* a call, or a jump, that the optimizer wrote */
 
 
 #endif /* QUICKJS_JIT_IR_H */

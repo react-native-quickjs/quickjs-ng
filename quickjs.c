@@ -280,7 +280,11 @@ static void js_closcyc_resolve(JSRuntime *rt);
 
 /* Compile in the debugger trap, frame inspection and statement instrumentation. */
 #ifndef JS_ENABLE_DEBUGGER
+#if QJS_AOT
+#define JS_ENABLE_DEBUGGER 0 /* the two cannot be combined */
+#else
 #define JS_ENABLE_DEBUGGER 1
+#endif
 #endif
 
 #ifndef __GNUC__
@@ -3933,7 +3937,9 @@ __attribute__((destructor)) static void spl_cnt_dump(void){ static const char *n
 #define SPL_K(k) ((void)0)
 #endif
 /* Where the nursery lies. A compiled unit tests for the same range (Q2_YREG in the generator's prelude). */
-#if defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
+#define Y_BASE 0x8000000000ull      /* Apple's systems keep 0x1000000000 to 0x7000000000 for themselves */
+#elif defined(__aarch64__)
 #define Y_BASE 0x4000000000ull      /* many arm64 kernels, those of most Android phones among them, give a process addresses of 39 bits */
 #else
 #define Y_BASE 0x400000000000ull
@@ -6317,6 +6323,10 @@ static void y_nurs_add(YChunk *c)
    count-paced again. A refused request costs the caller one old-form allocation; the next window is measured afresh. */
 static int y_gate_want;
 static uint32_t y_pre_n; /* sites whose cells are made old */
+/* Without the flag the address is a hint: a system that has the range free gives it, and the check after mmap sees when it did not. */
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0
+#endif
 /* Take the nursery's address range, once. The nursery's cells are recognised by their address, so the region has to sit at Y_BASE. Where the range is
    taken (a sanitizer's shadow memory, another mapping, a kernel that reads MAP_FIXED_NOREPLACE as a hint) or does not exist (a processor set up for
    39-bit addresses) there is no nursery: every cell is old-form. 0: that is so. Asked for by the first refill, or before, by whoever has to know. */
@@ -32412,6 +32422,8 @@ static JSVarRef *js_create_var_ref(JSContext *ctx, bool is_gc_object)
         return NULL;
     JS_REF_COUNT(var_ref) = 1;
     var_ref->is_detached = true;
+    var_ref->is_lexical = false;
+    var_ref->is_const = false;
     var_ref->is_coro = false;
     var_ref->value = JS_UNDEFINED;
     var_ref->pvalue = &var_ref->value;
@@ -32486,6 +32498,8 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
             return NULL;
         JS_REF_COUNT(var_ref) = 1;
         var_ref->is_detached = true;
+        var_ref->is_lexical = false;
+        var_ref->is_const = false;
         var_ref->is_coro = false;
         var_ref->value = js_dup(*pvalue);
         var_ref->pvalue = &var_ref->value;
@@ -70913,6 +70927,8 @@ static JSVarRef *js_create_module_var(JSContext *ctx, bool is_lexical)
         var_ref->value = JS_UNDEFINED;
     var_ref->pvalue = &var_ref->value;
     var_ref->is_detached = true;
+    var_ref->is_lexical = false;
+    var_ref->is_const = false;
     var_ref->is_coro = false;
     add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
     return var_ref;

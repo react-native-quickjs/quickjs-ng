@@ -41,6 +41,7 @@ struct JSJitMem {
     uint8_t kind[MEM_RESERVE / MEM_REGION];   /* the list each region belongs to */
     uint32_t nveneers;
     const void *veneer[MEM_VENEERS];
+    uint8_t veneer_reg[MEM_VENEERS];
 };
 
 static void *mem_map(void *hint, size_t size)
@@ -77,6 +78,10 @@ JSJitMem *js_jit_mem_new(size_t limit, const void *near_addr)
     if (m == NULL)
         return NULL;
     m->page = (size_t)sysconf(_SC_PAGESIZE);
+#if QJS_JIT_DEBUG
+    if (getenv("QJS_JIT_FAR") != NULL)      /* as in a process with no room near the engine: every helper is called through the table */
+        near_addr = (const void *)((uintptr_t)near_addr + ((uintptr_t)4 << 30));
+#endif
     m->reserve = MEM_RESERVE;
     /* hints on both sides of the engine; the system may ignore them, and then calls go through the table of jumps */
     for (k = 1; k <= 24 && m->base == NULL; k++) {
@@ -329,18 +334,23 @@ void js_jit_mem_end(JSJitMem *m)
     m->wr_len = 0;
 }
 
+/* The register of arm64 that a jump of the table loses. Code of the C compiler expects that of x16 and x17 only. The optimizer's calls have
+   operands in both (ja_call_keep), and nothing in x15, its JR_S2. */
+enum { VENEER_C = 16, VENEER_OPT = 15 };
+
 /* The jump to `target` in the table at the start of the range. The caller has the memory open for writing. */
-static uint8_t *mem_veneer(JSJitMem *m, const void *target)
+static uint8_t *mem_veneer(JSJitMem *m, const void *target, int reg)
 {
     uint32_t i;
     uint8_t *v;
 
     for (i = 0; i < m->nveneers; i++)
-        if (m->veneer[i] == target)
+        if (m->veneer[i] == target && m->veneer_reg[i] == reg)
             return m->base + i * VENEER_SIZE;
     if (m->nveneers == MEM_VENEERS)
         return NULL;
     v = m->base + m->nveneers * VENEER_SIZE;
+    m->veneer_reg[m->nveneers] = (uint8_t)reg;
     m->veneer[m->nveneers++] = target;
 #if defined(__x86_64__)
     v[0] = 0xff; v[1] = 0x25;                       /* jmp [rip + 0] */
@@ -348,7 +358,7 @@ static uint8_t *mem_veneer(JSJitMem *m, const void *target)
     memcpy(v + 6, &target, 8);
 #else
     {
-        uint32_t code[2] = { 0x58000050u, 0xd61f0200u };  /* ldr x16, #8 ; br x16 */
+        uint32_t code[2] = { 0x58000040u | (uint32_t)reg, 0xd61f0000u | (uint32_t)reg << 5 };  /* ldr reg, #8 ; br reg */
 
         memcpy(v, code, 8);
         memcpy(v + 8, &target, 8);
@@ -357,7 +367,7 @@ static uint8_t *mem_veneer(JSJitMem *m, const void *target)
     return v;
 }
 
-static int mem_link(JSJitMem *m, uint8_t *at, const void *target, int call)
+static int mem_link(JSJitMem *m, uint8_t *at, const void *target, int call, int reg)
 {
     int tries;
 
@@ -383,15 +393,16 @@ static int mem_link(JSJitMem *m, uint8_t *at, const void *target, int call)
             return 0;
         }
 #endif
-        target = mem_veneer(m, target);
+        target = mem_veneer(m, target, reg);
         if (target == NULL)
             return -1;
     }
     return -1;
 }
 
-int js_jit_link_call(JSJitMem *m, uint8_t *at, const void *target) { return mem_link(m, at, target, 1); }
-int js_jit_link_jump(JSJitMem *m, uint8_t *at, const void *target) { return mem_link(m, at, target, 0); }
+int js_jit_link_call(JSJitMem *m, uint8_t *at, const void *target) { return mem_link(m, at, target, 1, VENEER_C); }
+int js_jit_link_jump(JSJitMem *m, uint8_t *at, const void *target) { return mem_link(m, at, target, 0, VENEER_C); }
+int js_jit_link_helper(JSJitMem *m, uint8_t *at, const void *target, int tail) { return mem_link(m, at, target, !tail, VENEER_OPT); }
 
 /* ---- the optimizer's memory ---- */
 
