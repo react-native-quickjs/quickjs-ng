@@ -198,7 +198,8 @@ JS_EXTERN void JS_SetHostHooks(JSRuntime *rt, const QJSHostHooks *hooks);
    1 = handled; -1 = exception; for set and define also 2 = handled and refused,
    with the effect of a refused write or definition on an ordinary object: a
    TypeError in strict code or Object.defineProperty, false from Reflect. These
-   run user code. */
+   run user code. The value in *out of `get`, and the values in *out of
+   `descriptor`, are new references that the engine frees. */
 typedef struct QJSInterceptors {
     int (*get)(JSContext *ctx, JSValueConst holder, JSAtom name,
                JSValueConst receiver, JSValue *out);
@@ -437,7 +438,8 @@ typedef struct QJSSource {
    the engine, else `rejected` is set and the source is compiled. */
 typedef struct QJSCode { const uint8_t *data; size_t len; bool rejected; } QJSCode;
 
-/* Results are JS_TAG_FUNCTION_BYTECODE, tied to no context. */
+/* Results are JS_TAG_FUNCTION_BYTECODE, tied to no context: JS_RunScript runs one
+   in every context of the runtime, as often as the host wants. */
 JS_EXTERN JSValue JS_CompileScript(JSContext *ctx, const QJSSource *src,
                                    QJSCode *code, int eval_flags);
 /* Instantiates in ctx and runs. Runs user code. */
