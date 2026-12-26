@@ -383,8 +383,10 @@ static uint32_t view_access(JB *jb, int id, uint32_t thisv, const uint32_t *args
     o = jb_obj(jb, thisv);
     if (jb->dead)
         return o;
-    if (little != JN_NONE)
-        little = jb_truth(jb, little);
+    if (little != JN_NONE && jj_at(g, little = jb_truth(jb, little))->op == J_CONST_BOOL) {
+        swap = jj_at(g, little)->aux == 0;
+        little = JN_NONE;
+    }
     jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o, JN_NONE, g->lay->cls_dataview, JX_SHAPE);
     k = jb_int(jb, args[0]);
     if (put && !jb->dead)
