@@ -4,6 +4,7 @@
 #   QJS_BUILD_TEXT_ENCODING                TextEncoder and TextDecoder
 #   QJS_BUILD_CDP                          the Chrome DevTools Protocol
 #   QJS_BUILD_NAPI                         Node-API
+#   QJS_BUILD_TOOLS                        the programs of bench/ and tools/, see tools/tools.cmake
 #   QJS_BUILD_MODULE_TESTS                 their tests, and those of the engine that are written in C++; run them with ctest
 #
 # Intl and the text encodings are then in qjs and run-test262 too.
@@ -53,6 +54,8 @@ foreach(program qjs_exe run-test262)
         endif()
     endif()
 endforeach()
+
+include("${qjs_modules_dir}/../tools/tools.cmake")
 
 if(QJS_BUILD_MODULE_TESTS)
     # NAME SOURCE [LIBRARY...]
