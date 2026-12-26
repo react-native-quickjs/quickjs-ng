@@ -2789,7 +2789,7 @@ static inline __attribute__((always_inline)) int jit_gen_next(JSContext *ctx, JS
         p->u.cfunc.magic != GEN_MAGIC_NEXT || JS_VALUE_GET_OBJ(it)->class_id != JS_CLASS_GENERATOR)
         return 0;
     s = JS_VALUE_GET_OBJ(it)->u.generator_data;
-    if (s == NULL || s->state != JS_GENERATOR_STATE_SUSPENDED_YIELD)
+    if (s == NULL || (s->state != JS_GENERATOR_STATE_SUSPENDED_YIELD && s->state != JS_GENERATOR_STATE_SUSPENDED_START))
         return 0;
     k = js_jit_gen_step(ctx, s, JS_UNDEFINED, pv);
     if (likely(k <= 1))
@@ -2856,7 +2856,7 @@ static JSValue jh_gen_next(JSContext *ctx, JSValue it, JSValue sent)
 
         if (JS_VALUE_GET_TAG(fn) != JS_TAG_OBJECT || jit_gen_stars(ctx->rt, JS_VALUE_GET_OBJ(fn)->u.func.function_bytecode))
             return JS_UNDEFINED;
-        if (likely(s->state == JS_GENERATOR_STATE_SUSPENDED_YIELD) && (k = js_jit_gen_step(ctx, s, sent, &v)) != 0) {
+        if ((k = js_jit_gen_step(ctx, s, sent, &v)) != 0) {
             J->step_out[0] = js_bool(k - 1);
             return v;
         }

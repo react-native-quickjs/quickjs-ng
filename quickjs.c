@@ -57549,6 +57549,16 @@ static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val,
     default:
     case JS_GENERATOR_STATE_SUSPENDED_START:
         if (magic == GEN_MAGIC_NEXT) {
+#if QJS_JIT
+            if (ctx->rt->jit != NULL) {
+                int k = js_jit_gen_step(ctx, s, JS_UNDEFINED, &ret);
+
+                if (k != 0) {
+                    *pdone = k - 1;
+                    return js_dup(ret);
+                }
+            }
+#endif
             goto exec_no_arg;
         } else {
             free_generator_stack(ctx, s);
@@ -57669,12 +57679,20 @@ static JSValue js_call_generator_function(JSContext *ctx, JSValueConst func_obj,
 {
     JSValue obj, func_ret;
     JSGeneratorData *s;
+    JSFunctionBytecode *b = JS_VALUE_GET_OBJ(func_obj)->u.func.function_bytecode;
+    size_t room;
 
-    s = js_mallocz(ctx, sizeof(*s));
+    if (unlikely(b->is_lazy) && async_func_body(ctx, b))
+        return JS_EXCEPTION;
+    room = async_func_size(b, argc);
+    if (room > 4096)
+        room = 0;                       /* the block stays as long as the generator object */
+    s = js_malloc(ctx, sizeof(*s) + room);
     if (!s)
         return JS_EXCEPTION;
+    memset(s, 0, sizeof(*s));
     s->state = JS_GENERATOR_STATE_SUSPENDED_START;
-    if (async_func_init(ctx, &s->func_state, func_obj, this_obj, argc, argv, NULL)) {
+    if (async_func_init(ctx, &s->func_state, func_obj, this_obj, argc, argv, room != 0 ? s + 1 : NULL)) {
         s->state = JS_GENERATOR_STATE_COMPLETED;
         goto fail;
     }

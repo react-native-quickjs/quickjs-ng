@@ -1102,7 +1102,7 @@ static inline uint8_t *jit_code_at(const JSFunctionBytecode *b, uint32_t pc);
  * The code a parked coroutine goes on in: behind its `yield` or `await`, or at the start of a function that has not run yet. NULL: the
  * interpreter takes it.
  */
-static inline __attribute__((always_inline)) JSJitCode *jit_co_code(JSContext *ctx, const JSStackFrame *sf)
+static inline __attribute__((always_inline)) JSJitCode *jit_co_code(JSContext *ctx, const JSStackFrame *sf, int start)
 {
     JSRuntime *rt = ctx->rt;
     JSFunctionBytecode *b = JS_VALUE_GET_OBJ(sf->cur_func)->u.func.function_bytecode;
@@ -1113,7 +1113,9 @@ static inline __attribute__((always_inline)) JSJitCode *jit_co_code(JSContext *c
     if (b->jit == NULL || b->jit->code == NULL || b->aot_fn != NULL || ctx->interrupt_counter <= 1 ||
         (b->regvm_pic == NULL && b->regvm_pic_count != 0))
         return NULL;
-    if (sf->cur_sp == sf->var_buf + b->var_count)
+    if (start)
+        pc = (uint32_t)(ip - b->regvm_code);        /* a generator that has not run yet stands behind its `initial_yield` */
+    else if (sf->cur_sp == sf->var_buf + b->var_count)
         pc = 0;
     else if (ip != NULL && (*ip == ROP_yield || *ip == ROP_await))
         pc = (uint32_t)(ip - b->regvm_code) + (*ip == ROP_yield ? 7 : 5);
@@ -1137,7 +1139,7 @@ static inline __attribute__((always_inline)) JSJitCode *jit_co_code(JSContext *c
  * kept that the code behind that place needs, and *pv is the value it handed over, which is borrowed. 0: *pv is what the interpreter's resume
  * returns.
  */
-static inline __attribute__((always_inline)) int jit_co_run(JSContext *ctx, JSAsyncFunctionState *s, JSJitCode *co, JSValue sent, JSValue *pv)
+static inline __attribute__((always_inline)) int jit_co_run(JSContext *ctx, JSAsyncFunctionState *s, JSJitCode *co, JSValue sent, JSValue *pv, int start)
 {
     JSRuntime *rt = ctx->rt;
     JSStackFrame *sf = &s->frame;
@@ -1181,9 +1183,11 @@ static inline __attribute__((always_inline)) int jit_co_run(JSContext *ctx, JSAs
                 for (i = 0; i <= n; i++)
                     REG_ADOPT(rt, regs[i]);
         }
-        *(JSValue *)((uint8_t *)regs + regvm_ld_u16(ip + 3)) = sent;
-        if (*ip == ROP_yield)
-            *(JSValue *)((uint8_t *)regs + regvm_ld_u16(ip + 5)) = js_int32(0);     /* GEN_MAGIC_NEXT */
+        if (!start) {
+            *(JSValue *)((uint8_t *)regs + regvm_ld_u16(ip + 3)) = sent;
+            if (*ip == ROP_yield)
+                *(JSValue *)((uint8_t *)regs + regvm_ld_u16(ip + 5)) = js_int32(0);     /* GEN_MAGIC_NEXT */
+        }
     }
     run.cap_ip = NULL;
     run.caller = NULL;
@@ -1246,14 +1250,15 @@ static inline __attribute__((always_inline)) int jit_co_run(JSContext *ctx, JSAs
    one, and the value, which is borrowed. */
 static int js_jit_gen_step(JSContext *ctx, JSGeneratorData *s, JSValueConst sent, JSValue *pv)
 {
-    JSJitCode *co = s->func_state.frame.cur_pc != NULL && *s->func_state.frame.cur_pc == ROP_yield ? jit_co_code(ctx, &s->func_state.frame) : NULL;
+    int start = s->state == JS_GENERATOR_STATE_SUSPENDED_START;
+    JSJitCode *co = s->func_state.frame.cur_pc != NULL && (start || *s->func_state.frame.cur_pc == ROP_yield) ? jit_co_code(ctx, &s->func_state.frame, start) : NULL;
     JSValue rv;
     int done;
 
     if (co == NULL || co->pc == 0)
         return 0;
     s->state = JS_GENERATOR_STATE_EXECUTING;
-    if (likely(jit_co_run(ctx, &s->func_state, co, (JSValue)sent, pv))) {
+    if (likely(jit_co_run(ctx, &s->func_state, co, (JSValue)sent, pv, start))) {
         s->state = JS_GENERATOR_STATE_SUSPENDED_YIELD;
         return 1;
     }
@@ -1268,7 +1273,7 @@ static int js_jit_gen_step(JSContext *ctx, JSGeneratorData *s, JSValueConst sent
 static int js_jit_async_step(JSContext *ctx, JSAsyncFunctionState *s, JSValue *pv)
 {
     JSStackFrame *sf = &s->frame;
-    JSJitCode *co = jit_co_code(ctx, sf);
+    JSJitCode *co = jit_co_code(ctx, sf, 0);
     JSValue sent = JS_UNDEFINED;
 
     if (co == NULL || (co->pc != 0 && *sf->cur_pc != ROP_await))
@@ -1278,7 +1283,7 @@ static int js_jit_async_step(JSContext *ctx, JSAsyncFunctionState *s, JSValue *p
         sf->cur_sp[-1] = JS_UNDEFINED;
         REG_ADOPT(ctx->rt, sent);
     }
-    return jit_co_run(ctx, s, co, sent, pv) ? 1 : 2;
+    return jit_co_run(ctx, s, co, sent, pv, 0) ? 1 : 2;
 }
 
 /* Call a function that has code of its own for any caller; `js`: a JS function makes the call. The result is borrowed. */
