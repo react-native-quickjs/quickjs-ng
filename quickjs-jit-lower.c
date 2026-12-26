@@ -2232,6 +2232,15 @@ static void emit_cold(L *l, LCold *c)
         uint32_t other = ja_label(A);
         int a = gp(l, x->in[0], JR_S1);
 
+        if (x->aux == 1) {
+            /* as a number: true, false and null only */
+            ja_opi(A, JA_SUB, 0, JR_S0, JR_S0, JJ_TAG_BOOL);
+            ja_cmpi(A, 0, JR_S0, JJ_TAG_NULL - JJ_TAG_BOOL);
+            ja_jcc(A, JCC_A, c->exit);
+            ja_mov32(A, c->dst, a);
+            ja_jmp(A, c->back);
+            return;
+        }
         ja_cmpi(A, 0, JR_S0, JJ_TAG_DOUBLE);
         ja_jcc(A, JCC_B, other);
         ja_mov(A, JR_S1, a);

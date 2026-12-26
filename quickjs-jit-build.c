@@ -3592,6 +3592,14 @@ static uint32_t arith(JB *jb, int sub, uint32_t a, uint32_t b)
             a = jb_check(jb, J_TO_BITS, R_I32, JT_INT, a, JN_NONE, 0, JX_TYPE);
         if (rb == R_TAG)
             b = jb_check(jb, J_TO_BITS, R_I32, JT_INT, b, JN_NONE, 0, JX_TYPE);
+    } else if (!sure && (sub == REG_BIN_ADD || sub == REG_BIN_SUB || sub == REG_BIN_MUL) && !(fb & (JF_OVERFLOW | JF_FLOAT)) && ra != R_F64 && rb != R_F64 &&
+               only_prims(jb, fb, a, b)) {
+        /* a count of what is true: ints, unless undefined or a fraction turns up, after which the doubles below are used */
+        if (ra == R_TAG)
+            a = jb_check(jb, J_TO_BITS, R_I32, JT_INT, a, JN_NONE, 1, JX_OVERFLOW);
+        if (rb == R_TAG)
+            b = jb_check(jb, J_TO_BITS, R_I32, JT_INT, b, JN_NONE, 1, JX_OVERFLOW);
+        return jb->dead ? a : int_arith(jb, sub, jb_int(jb, a), jb_int(jb, b));
     } else if (!sure && (sub < REG_BIN_SHL || sub == REG_BIN_POW) && only_prims(jb, fb, a, b)) {
         a = prim_num(jb, a, 0);
         b = prim_num(jb, b, 0);
