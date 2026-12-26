@@ -5169,7 +5169,7 @@ void js_free_rt(JSRuntime *rt, void *ptr)
             }
             s->malloc_count--;
             s->malloc_size -= sz;
-            if (likely(rt->arena_state.cache_n[block_size_idx] < JS_BLK_CACHE_MAX / 16)) {
+            if (likely(rt->arena_state.cache_n[block_size_idx] < JS_BLK_CACHE_MAX / 4)) {       /* a parked batch is freed at once */
                 js_blk_push(&rt->arena_state, block_size_idx, ptr);
                 return;
             }
@@ -14963,7 +14963,9 @@ static void js_drc_zero_slow(JSRuntime *rt, JSValue v)
     if (tag == JS_TAG_STRING) {
         JSString *s = JS_VALUE_GET_STRING(v);
 
-        if (likely((uint32_t)(s->len << s->is_wide_char) < JS_DRC_LARGE_VALUE_MIN)) {
+        /* a slice of characters that something else keeps too is small, however long it is */
+        if (likely((uint32_t)(s->len << s->is_wide_char) < JS_DRC_LARGE_VALUE_MIN) ||
+            (s->kind == JS_STRING_KIND_SLICE && JS_REF_COUNT(((JSStringSlice *)&s[1])->parent) > 1)) {
             if (!JS_GC_IN_ZCT(s)) {
                 JS_GC_IN_ZCT(s) = 1;
                 if (likely(rt->zct_len < rt->zct_cap))
@@ -15719,8 +15721,10 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
         if (JS_REF_COUNT(s) != 0)
             continue;
 #ifndef ENABLE_DUMPS
-        /* a string that holds its characters and is no atom is one block */
-        if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_STRING && s->kind == JS_STRING_KIND_NORMAL && s->atom_type == 0)) {
+        /* a string that holds its characters and is no atom is one block; a slice is one, and a count of the string that has its characters */
+        if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_STRING && s->kind <= JS_STRING_KIND_SLICE && s->atom_type == 0)) {
+            if (s->kind == JS_STRING_KIND_SLICE)
+                js_free_string(rt, ((JSStringSlice *)&s[1])->parent);
             js_free_block_acc(rt, s, &sacc);
             continue;
         }
