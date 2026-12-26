@@ -28,7 +28,7 @@ struct JWComp {
 #define JW_MAX_BLOCKS   65000
 #define JW_MAX_NODES    1500000
 #define JW_INL_BODY     80
-#define JW_INL_DEPTH    3
+#define JW_INL_DEPTH    2           /* a third level makes much more code of large programs, and none faster */
 #define JW_INL_TOTAL    4000
 #define JW_INL_AGAIN    2           /* how often a function is taken into itself, */
 #define JW_INL_SELF     60          /* if it is no larger than this, */
