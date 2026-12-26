@@ -3888,6 +3888,131 @@ static void resolve_out_of_memory(void)
 }
 
 /* Compiled code that relies on the array iterator hears of a change to it, also after another context was freed. */
+static size_t gc_peak;
+
+static JSValue note_memory(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    size_t size = JS_GetMallocSize(JS_GetRuntime(ctx));
+
+    if (size > gc_peak)
+        gc_peak = size;
+    return JS_UNDEFINED;
+}
+
+/* A program that replaces the objects of a doubly linked list, whose garbage only a collection of cycles can free */
+static JSContext *new_list_program(void)
+{
+    static const char code[] =
+        "let head = null, tail = null;\n"
+        "function add(i) { const o = { a: i, prev: tail, next: null }; if (tail) tail.next = o; else head = o; tail = o }\n"
+        "function drop() { const o = head; head = o.next; head.prev = null; const x = { o }; o.self = x }\n"
+        "function run(n) { for (let i = 0; i < n; i++) { add(i); drop(); if ((i & 1023) === 0) note() } }\n"
+        "for (let i = 0; i < 20000; i++) add(i);\n";
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue global = JS_GetGlobalObject(ctx), ret;
+
+    JS_SetPropertyStr(ctx, global, "note", JS_NewCFunction(ctx, note_memory, "note", 0));
+    JS_FreeValue(ctx, global);
+    ret = eval(ctx, code);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    return ctx;
+}
+
+static JSValue set_bound(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JS_SetGCBound(JS_GetRuntime(ctx), JS_ToBool(ctx, argv[0]));
+    return JS_UNDEFINED;
+}
+
+static JSValue forget_peak(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    gc_peak = 0;
+    return JS_UNDEFINED;
+}
+
+/* With a bound, what waits for a collection stays in proportion to what lives, from the start or from when it is switched on. The program does the
+   same with either setting. Without a bound the memory in use depends on the time that passes, so nothing is asserted about it. */
+static void collection_bound(void)
+{
+    /* the list is walked at the end: it has its 20000 objects, and they are the last ones made */
+    static const char check[] =
+        "(() => { let n = 0; for (let o = head; o; o = o.next) { if (o.next && o.next.prev !== o) return -1; n++ } return n === 20000 && tail.a })()";
+    static const char *const programs[] = {
+        "run(600000)",                                              /* off */
+        "bound(true); run(600000)",
+        "run(200000); bound(true); run(1000); forget(); run(399000)",
+        "bound(true); run(300000); bound(false); run(100000); bound(true); run(1000); forget(); run(199000)",
+    };
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        JSContext *ctx = new_list_program();
+        JSRuntime *rt = JS_GetRuntime(ctx);
+        JSValue global = JS_GetGlobalObject(ctx), ret;
+        size_t live;
+        int32_t last;
+
+        JS_SetPropertyStr(ctx, global, "bound", JS_NewCFunction(ctx, set_bound, "bound", 1));
+        JS_SetPropertyStr(ctx, global, "forget", JS_NewCFunction(ctx, forget_peak, "forget", 0));
+        JS_FreeValue(ctx, global);
+        JS_RunGC(rt);
+        live = JS_GetMallocSize(rt);
+        gc_peak = 0;
+        ret = eval(ctx, programs[i]);
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        /* all of the garbage is more than 90 MB; the nursery is part of the memory in use */
+        if (i > 0) {
+            assert(gc_peak > live);
+            assert(gc_peak < live * 3 + ((size_t)40 << 20));
+        }
+        ret = eval(ctx, check);
+        assert(!JS_ToInt32(ctx, &last, ret));
+        assert(last == (i < 2 ? 599999 : i == 2 ? 398999 : 198999));
+        JS_FreeValue(ctx, ret);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
+/* A collection that falls due while the program runs waits until the embedder calls for it, or until the memory in use reaches the ceiling. */
+static void deferred_collection(void)
+{
+    JSContext *ctx = new_list_program();
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    size_t live, full;
+    JSValue ret;
+
+    JS_RunGC(rt);
+    live = JS_GetMallocSize(rt);
+    assert(!JS_HasPendingGC(rt));
+    JS_RunPendingGC(rt);                /* nothing to do */
+    JS_SetGCDeferred(rt, true, (size_t)1 << 30);
+    ret = eval(ctx, "run(200000)");
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    full = JS_GetMallocSize(rt);
+    assert(JS_HasPendingGC(rt));
+    assert(full > live + ((size_t)16 << 20));
+    JS_RunPendingGC(rt);
+    assert(!JS_HasPendingGC(rt));
+    assert(JS_GetMallocSize(rt) < full / 2);
+
+    JS_SetGCDeferred(rt, true, live + ((size_t)24 << 20));
+    gc_peak = 0;
+    ret = eval(ctx, "run(600000)");
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    assert(gc_peak < live * 3 + ((size_t)64 << 20));
+
+    JS_SetGCDeferred(rt, false, 0);     /* runs what is pending */
+    assert(!JS_HasPendingGC(rt));
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 static void array_iterator_two_contexts(void)
 {
     static const char code[] =
@@ -4289,5 +4414,7 @@ int main(void)
     collect_on_threads();
 #endif
     array_iterator_two_contexts();
+    collection_bound();
+    deferred_collection();
     return 0;
 }
