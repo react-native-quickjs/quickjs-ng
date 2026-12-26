@@ -79473,7 +79473,7 @@ static __attribute__((noinline)) void *lower_malloc_large(JSContext *ctx, size_t
     return p;
 }
 
-static inline void *lower_malloc(JSContext *ctx, size_t size)
+static no_inline void *lower_malloc(JSContext *ctx, size_t size)
 {
     JSRuntime *rt = ctx->rt;
     uint8_t *p;
@@ -79514,7 +79514,7 @@ static void *lower_calloc(JSContext *ctx, size_t size)
     return p;
 }
 
-static inline void lower_free(JSContext *ctx, void *p)
+static no_inline void lower_free(JSContext *ctx, void *p)
 {
     if (!p)
         return;
