@@ -236,6 +236,7 @@ typedef const void *JSJitHelper;
 #define JIT_FLIPS_MAX 3
 typedef struct JSJit {
     JSRuntime *rt;
+    JSString *cut;                  /* stands for a part of a string that is only appended to another (jh_substr_here), or NULL */
     uint32_t ncollect;              /* counts the runs of the engine's collector */
     uint32_t gv_gen;                /* counts the times every place of a global was given up */
     /* Globals, by their atoms: the value when a snapshot named it last, and the number of that snapshot; and whether it is known to be written. The
