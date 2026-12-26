@@ -1,4 +1,5 @@
-// Keys that somebody chose so that they would share a hash take no longer than others: at most three times the time of random ones.
+// Keys that somebody chose so that they would share a hash take about the time of random ones. With a shared hash 20,000 of them take a hundred
+// times as long and more, so the limit leaves room for what memory and the collector do to a time in a build with sanitizers.
 import { assert } from "./assert.js";
 
 const N = 20000;
@@ -19,9 +20,9 @@ function compare(name, f, chosen, others) {
     const t0 = best(f, others);
     // a set that collides takes seconds: a sixteenth of it is tried first
     const few = chosen.slice(0, chosen.length / 16), t1 = best(f, few);
-    assert(t1 <= 3 * t0 + 2, true, `${name}: ${few.length} chosen keys took ${t1.toFixed(1)} ms, ${others.length} random ones ${t0.toFixed(1)} ms`);
+    assert(t1 <= 6 * t0 + 20, true, `${name}: ${few.length} chosen keys took ${t1.toFixed(1)} ms, ${others.length} random ones ${t0.toFixed(1)} ms`);
     const t2 = best(f, chosen);
-    assert(t2 <= 3 * t0 + 2, true, `${name}: chosen keys took ${t2.toFixed(1)} ms, random ones ${t0.toFixed(1)} ms`);
+    assert(t2 <= 6 * t0 + 20, true, `${name}: chosen keys took ${t2.toFixed(1)} ms, random ones ${t0.toFixed(1)} ms`);
 }
 const fill = (keys) => { const o = {}; for (let i = 0; i < keys.length; i++) o[keys[i]] = i; return o; };
 const set = (keys) => { const s = new Set(keys); for (const k of keys) if (!s.has(k)) throw new Error("lost"); };
