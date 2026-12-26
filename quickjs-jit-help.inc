@@ -3403,6 +3403,48 @@ static JSValue js_jit_map_iterator(JSContext *ctx, int set)
     return r;
 }
 
+/* The next element of an iterator over an array or a typed array, when nothing of the program's has to run for it: 1 with its index and, for an
+   iterator that gives values, the value, which is borrowed. 0: that was the end. -1: the engine's `next` has to be asked, and nothing was done. */
+static int jit_array_step(JSContext *ctx, JSObject *t, uint32_t *pi, JSValue *pv)
+{
+    JSArrayIteratorData *d = &t->u.array_iterator_data;
+    uint32_t i = d->idx, n;
+    JSObject *p;
+
+    if (JS_VALUE_GET_TAG(d->obj) != JS_TAG_OBJECT)
+        return JS_IsUndefined(d->obj) ? 0 : -1;
+    p = JS_VALUE_GET_OBJ(d->obj);
+    if (p->class_id == JS_CLASS_ARRAY) {
+        n = js_array_held(p);
+        if (likely(i < n)) {
+            if (!JS_ARR_GENERIC(p))
+                return -1;
+            *pv = JS_ARR_VALS_RD(p)[i];
+            if (p->fast_array && unlikely(p->holey) && js_array_slot_is_hole(*pv)) {
+                if (!js_array_lacks(ctx, p, i))
+                    return -1;
+                *pv = JS_UNDEFINED;
+            }
+        } else if (JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT && i >= (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value)) {
+            goto end;
+        } else {
+            return -1;
+        }
+    } else if (d->kind == JS_ITERATOR_KIND_VALUE && is_typed_array(p->class_id)) {
+        if (!regvm_get_elem_typed(p, i, pv))
+            return -1;
+    } else {
+        return -1;
+    }
+    *pi = i;
+    d->idx = i + 1;
+    return 1;
+end:
+    d->obj = JS_UNDEFINED;
+    JS_FreeValue(ctx, JIT_OBJVAL(p));
+    return 0;
+}
+
 /* The next key and value of a for-of over a Map's or Set's pairs, whose array is not made. The value is the second result, and the third says
    that something was done. The key is uninitialized at the end. Nothing of the program runs. */
 static JSValue jh_map_pair(JSContext *ctx, JSValue it, JSValue next)
@@ -3416,6 +3458,19 @@ static JSValue jh_map_pair(JSContext *ctx, JSValue it, JSValue next)
         return JS_UNDEFINED;
     t = JS_VALUE_GET_OBJ(it);
     f = JS_VALUE_GET_OBJ(next);
+    if (jit_array_steps(t, f) == 2) {
+        uint32_t i;
+        JSValue v;
+        int r = jit_array_step(ctx, t, &i, &v);
+
+        if (unlikely(r < 0))
+            return JS_UNDEFINED;
+        J->step_out[1] = JS_TRUE;
+        if (r == 0)
+            return JS_UNINITIALIZED;
+        J->step_out[0] = v;
+        return js_uint32(i);
+    }
     if (!jit_map_pairs(t, f))
         return JS_UNDEFINED;
     mr = js_map_iterator_move(ctx, t->u.map_iterator_data, f->u.cfunc.magic);
@@ -4036,6 +4091,16 @@ static JSValue jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue in
             if (mr == NULL)
                 jit_mapit_keep(ctx->rt, t);
             return mr == NULL ? JS_UNINITIALIZED : t->u.map_iterator_data->kind == JS_ITERATOR_KIND_KEY || f->u.cfunc.magic ? mr->key : mr->value;
+        }
+        if (jit_array_steps(t, f) == 1) {
+            uint32_t i;
+
+            done = jit_array_step(ctx, t, &i, &r[3]);
+            if (likely(done >= 0)) {
+                J->step_out[0] = index;
+                J->step_out[1] = done ? it : JS_UNDEFINED;
+                return !done ? JS_UNINITIALIZED : t->u.array_iterator_data.kind == JS_ITERATOR_KIND_KEY ? js_uint32(i) : r[3];
+            }
         }
     }
     c.kind = REG_CTL_ITER;

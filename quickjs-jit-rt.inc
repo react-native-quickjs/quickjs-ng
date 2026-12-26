@@ -996,6 +996,15 @@ static int jit_map_pairs(const JSObject *t, const JSObject *f)
            t->class_id == JS_CLASS_MAP_ITERATOR + f->u.cfunc.magic && t->u.map_iterator_data->kind == JS_ITERATOR_KIND_KEY_AND_VALUE;
 }
 
+/* Is `t` an iterator over an array, and `f` the engine's `next` of it? 2: it gives pairs. */
+static int jit_array_steps(const JSObject *t, const JSObject *f)
+{
+    if (t->class_id != JS_CLASS_ARRAY_ITERATOR || f->class_id != JS_CLASS_C_FUNCTION || f->u.cfunc.cproto != JS_CFUNC_iterator_next ||
+        f->u.cfunc.c_function.iterator_next != js_array_iterator_next)
+        return 0;
+    return t->u.array_iterator_data.kind == JS_ITERATOR_KIND_KEY_AND_VALUE ? 2 : 1;
+}
+
 /* Does a for-of over `v` go by the index alone? */
 static int jit_iter_cursor(JSContext *ctx, JSValue v)
 {
