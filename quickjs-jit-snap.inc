@@ -2334,6 +2334,8 @@ static void js_jit_finish(JSRuntime *rt, JSJitJob *job)
 #endif
     J->st_opt++;
     J->st_bytes += co->len;
+    b->jit->code_made += co->len;
+    jit_form(rt, b)->made = b->jit->code_made;
     if (!co->framed) {
         b->jit_opt = co;
         b->jit_nat = co->code;

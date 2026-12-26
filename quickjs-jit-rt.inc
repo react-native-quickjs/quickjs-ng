@@ -57,8 +57,9 @@
 #define JIT_MAX_INVAL       60      /* times a function's code may be thrown away for its own exits */
 #define JIT_MAX_BREAK       40      /* ... and because something it relied on changed */
 #define JIT_MAX_FAILED      8       /* loops of one function that were not compiled */
-#define JIT_WAIT_FIRST      4       /* polls that have to see the second function of one form before it is compiled, */
-#define JIT_WAIT_MAX        32      /* and at most, after twice as many for each further one */
+#define JIT_WAIT_BYTES      3000    /* so many bytes of code take about as long to make as a poll is apart from the next, */
+#define JIT_WAIT_MAX        64      /* polls a function waits for its code at most, */
+#define JIT_WAIT_FREE       8       /* and those of its form that do not wait after one that was still hot then */
 #define JIT_JOBS            12      /* compiles waiting or running: with a profile, */
 #define JIT_JOBS_ALONE      3       /* and without one */
 #define JIT_SPEED_TICK      250     /* the distance of polls while functions a profile knows are being compiled, or recorded */
@@ -180,6 +181,7 @@ typedef struct JSJitFn {
     uint32_t *cnt;                  /* for a file: how often each block ran, by its first instruction; ~0 elsewhere (JJFn.cnt) */
     double weight, inside;          /* of all of them; of those in the copies built into other functions */
     uint8_t wait;                   /* polls that see it before it is compiled (jit_wait) */
+    uint32_t code_made;             /* bytes, with those thrown away */
     uint8_t dropped;                /* its code was not used by an earlier run and is left out: 1, 2 for the one with a frame */
     uint8_t *fb, *fb2;              /* the feedback; reasons that led to an exit in code already thrown away */
     JSJitCall *calls;
@@ -193,8 +195,8 @@ typedef struct JSJitFn {
     struct JSJitBase *base;
 } JSJitFn;
 
-/* What a function looks like, and how long the next like it has to wait for code. */
-typedef struct JSJitForm { uint32_t key; uint8_t wait; } JSJitForm;
+/* What a function looks like, the bytes of code made for the last one like it, and how many more need not wait. */
+typedef struct JSJitForm { uint32_t key, made, free; } JSJitForm;
 
 /* An entry from C into compiled code. */
 typedef struct JSJitAct {
@@ -2362,14 +2364,13 @@ static int jit_eligible(const JSFunctionBytecode *b)
            b->regvm_len <= JJ_OPT_MAX_LEN && b->arg_count <= JJ_MAX_CALL_ARGS;
 }
 
-/* A program that is loaded again and again brings the same functions each time, as new ones that each live a short while. How often a poll
-   has to see this one before it is compiled: nothing for the first of its form, and more for each that came before it. A wrong match only
-   delays code. */
-static uint8_t jit_wait(JSRuntime *rt, const JSFunctionBytecode *b)
+/* A program that is loaded again and again brings the same functions each time, as new ones that may live too short for their code to pay. So the
+   first function of a form is compiled as soon as it is hot, and one that comes after it has to be hot for about as long as making the code of
+   the one before took. A wrong match only delays code. */
+static JSJitForm *jit_form(JSRuntime *rt, const JSFunctionBytecode *b)
 {
     uint32_t h = (uint32_t)b->regvm_len * 31 + (uint32_t)b->line_num;
     JSJitForm *q;
-    uint8_t wait;
 
     h = h * 31 + (uint32_t)b->col_num;
     h = h * 31 + b->arg_count;
@@ -2378,11 +2379,22 @@ static uint8_t jit_wait(JSRuntime *rt, const JSFunctionBytecode *b)
     q = &rt->jit->forms[h >> 22];
     if (q->key != h) {
         q->key = h;
-        q->wait = 0;
+        q->made = q->free = 0;
     }
-    wait = q->wait;
-    q->wait = wait == 0 ? JIT_WAIT_FIRST : wait < JIT_WAIT_MAX ? wait * 2 : JIT_WAIT_MAX;
-    return wait;
+    return q;
+}
+
+/* The polls that have to see a function before it is compiled. */
+static uint8_t jit_wait(JSRuntime *rt, const JSFunctionBytecode *b)
+{
+    JSJitForm *q = jit_form(rt, b);
+    uint32_t n = q->made / JIT_WAIT_BYTES;
+
+    if (q->free != 0) {
+        q->free--;
+        return 0;
+    }
+    return n < JIT_WAIT_MAX ? (uint8_t)n : JIT_WAIT_MAX;
 }
 
 /* The function was seen running: in a loop at `f`, or by a call. */
@@ -2425,6 +2437,8 @@ static void jit_heat(JSContext *ctx, JSFunctionBytecode *b, JSRegRun *f)
         jf->wait = jit_wait(rt, b);
     if (jf->state == JIT_COLD && jf->ticks <= jf->wait)
         return;
+    if (jf->state == JIT_COLD && jf->wait != 0)
+        jit_form(rt, b)->free = JIT_WAIT_FREE;      /* it stayed hot: those of its form are worth their code */
     jf->in_loop = f != NULL;
     if (jf->state == JIT_COLD) {
         if (!jf->base_tried) {
