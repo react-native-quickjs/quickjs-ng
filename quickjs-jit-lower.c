@@ -167,6 +167,7 @@ typedef struct L {
     JJ_VEC(LWTable) wtables;
 #endif
     uint32_t plain_obj;             /* the object a store was made into last in this block: known to be no prototype, and watched by nobody */
+    uint32_t grown_at, grown;       /* the store of an element that has been made by the node that made room for it, and the label behind it */
 } L;
 
 static void lfail(L *l) { l->A.failed = 1; }
@@ -916,12 +917,12 @@ static int emit_new_array(L *l, uint32_t n, uint32_t slow)
     JNode *x = jj_at(l->g, n);
     const JJLayout *lay = l->lay;
     JAsm *A = &l->A;
-    uint32_t *in = jj_inputs(l->g, x), cnt = x->in[1], cls = 4 + cnt - 2, k;
+    uint32_t *in = jj_inputs(l->g, x), cnt = x->in[1], room = cnt == 2 ? JJ_ARRAY_EMPTY : cnt - 2, cls = 4 + room, k;
     int64_t ep = (const char *)lay->y_epoch - ((const char *)lay->y_cls + cls * lay->y_cls_size);
     int32_t body = 8 + lay->off_arr_body;
     int t[2];
 
-    if (lay->y_cls == NULL || cnt < 3 || cnt > 10 || lay->y_stride[cls] == 0 || ep != (int32_t)ep || !young_regs(l, in, 2, cnt, t))
+    if (lay->y_cls == NULL || cnt > 10 || lay->y_stride[cls] == 0 || ep != (int32_t)ep || !young_regs(l, in, 2, cnt, t))
         return 0;
     young_cell(l, cls, t, slow);
     ja_movi(A, JR_S1, lay->y_head[cls]);
@@ -940,8 +941,10 @@ static int emit_new_array(L *l, uint32_t n, uint32_t slow)
     ja_st(A, JSZ_64, JR_S1, t[1], 8 + lay->off_arr_values);
     ja_movi(A, JR_S1, (uint64_t)JJ_TAG_INT << 48 | (cnt - 2));
     ja_st(A, JSZ_64, JR_S1, t[1], body);
-    ja_st(A, JSZ_32, JR_S1, t[1], 8 + lay->off_arr_size);
     ja_st(A, JSZ_32, JR_S1, t[1], 8 + lay->off_arr_count);
+    if (cnt == 2)
+        ja_movi(A, JR_S1, room);
+    ja_st(A, JSZ_32, JR_S1, t[1], 8 + lay->off_arr_size);
     ja_movi(A, JR_S1, 0);
     ja_st(A, JSZ_32, JR_S1, t[1], 8 + lay->off_arr_holes);
     for (k = 2; k < cnt; k++)
@@ -1391,11 +1394,29 @@ static void emit_native(L *l, uint32_t n)
 
 /* The usual step of a for-in: the object still has the shape the walk began with, the step before was one of the same loop, and the next field has
    a name and is enumerable. The iterator is the first argument, which stays as it is, like those behind it, for the helper. */
+/* An addition of the empty string that a constant holds: which of its other operands is the value, counted from 1, or 0. */
+static int adds_nothing(L *l, const JNode *x)
+{
+    const uint32_t *in = jj_inputs(l->g, (JNode *)x);
+    const JNode *c;
+    int k;
+
+    if (x->aux != JH_BINARY || l->small || l->lay->no_text == NULL || (c = jj_at(l->g, in[2]))->op != J_CONST || l->g->consts.v[c->aux] != REG_BIN_ADD)
+        return 0;
+    for (k = 0; k < 2; k++) {
+        c = jj_at(l->g, in[k]);
+        if (c->op == J_CONST && c->rep == R_TAG && l->g->consts.v[c->aux] == ((uint64_t)JJ_TAG_STRING << 48 | (uint64_t)(uintptr_t)l->lay->no_text))
+            return 2 - k;
+    }
+    return 0;
+}
+
 static void forin_step(L *l, uint32_t slow, uint32_t done)
 {
     const JJLayout *lay = l->lay;
     JAsm *A = &l->A;
     int ev = arg_regs[1], it = arg_regs[4], pin = arg_regs[5], rt = JR_RET, i = arg_regs[JJ_NARG_REGS > 6 ? 6 : 0];
+    uint32_t over = ja_label(A);
 
     ja_mov(A, JR_S0, ev);
     ja_opi(A, JA_SHR, 1, JR_S0, JR_S0, 48);
@@ -1419,7 +1440,7 @@ static void forin_step(L *l, uint32_t slow, uint32_t done)
     ja_ld(A, JSZ_32, i, it, lay->off_forin_idx);
     ja_ld(A, JSZ_32, JR_S0, pin, lay->off_shape_count);
     ja_cmp(A, 0, i, JR_S0);
-    ja_jcc(A, JCC_AE, slow);
+    ja_jcc(A, JCC_AE, over);
     /* the fields follow the hash table */
     ja_ld(A, JSZ_32, JR_S0, pin, lay->off_shape_mask);
     ja_lea(A, JR_S1, pin, JR_S0, 2, lay->off_shape_table + 4);
@@ -1451,6 +1472,102 @@ static void forin_step(L *l, uint32_t slow, uint32_t done)
     ja_movi(A, i, (uint64_t)JJ_TAG_STRING << 48);
     ja_op(A, JA_OR, 1, JR_RET, it, i);
     ja_jmp(A, done);
+    /* no field is left: the iterator is kept for the next loop, unless there is one already */
+    ja_bind(A, over);
+    load_addr(l, pin, lay->step_out);
+    ja_movi(A, JR_RET, JJ_UNDEFINED);
+    ja_ld(A, JSZ_64, JR_S0, pin, 8 * JJ_STEP_REGS);
+    ja_cmp(A, 1, JR_S0, JR_RET);
+    ja_jcc(A, JCC_NE, slow);
+    ja_st(A, JSZ_64, ev, pin, 8 * JJ_STEP_REGS);
+    ja_ld(A, JSZ_32, i, ev, -4);
+    ja_opi(A, JA_ADD, 0, i, i, 1);
+    ja_st(A, JSZ_32, i, ev, -4);
+    ja_movi(A, i, JJ_TRUE);
+    ja_st(A, JSZ_64, i, pin, 0);
+    ja_jmp(A, done);
+}
+
+/* One step of a for-of over a Map or a Set, from the record the iterator is at to the next one: jh_map_pair with `pair`, else jh_iter_step. Goes to
+   `slow` with the arguments in place for the first and the last step, for records that were deleted, and when it is something else. */
+static void map_step(L *l, uint32_t slow, uint32_t done, int pair)
+{
+    const JJLayout *lay = l->lay;
+    JAsm *A = &l->A;
+    int it = arg_regs[1], nx = arg_regs[2], data = arg_regs[JJ_NARG_REGS > 6 ? 6 : 0], out = arg_regs[5];
+    uint32_t key = ja_label(A);
+
+    ja_opi(A, JA_SHR, 1, JR_S0, it, 48);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_OBJECT);
+    ja_jcc(A, JCC_NE, slow);
+    ja_opi(A, JA_SHR, 1, JR_S0, nx, 48);
+    ja_cmpi(A, 0, JR_S0, JJ_TAG_OBJECT);
+    ja_jcc(A, JCC_NE, slow);
+    ja_ld(A, JSZ_16, JR_S0, it, lay->off_class);
+    ja_opi(A, JA_SUB, 0, JR_S0, JR_S0, lay->cls_mapit);
+    ja_cmpi(A, 0, JR_S0, 1);
+    ja_jcc(A, JCC_A, slow);
+    ja_ld(A, JSZ_16, JR_S1, nx, lay->off_class);
+    ja_cmpi(A, 0, JR_S1, lay->cls_c_fn);
+    ja_jcc(A, JCC_NE, slow);
+    ja_ld(A, JSZ_16, JR_S1, nx, lay->off_cfn_magic);
+    ja_cmp(A, 0, JR_S1, JR_S0);
+    ja_jcc(A, JCC_NE, slow);
+    load_addr(l, out, lay->step_out);
+    ja_ld(A, JSZ_64, JR_S0, nx, lay->off_cfn);
+    ja_ld(A, JSZ_64, JR_S1, out, 8 * (JJ_STEP_REGS + JIT_FORIN_SPARES));
+    ja_cmp(A, 1, JR_S0, JR_S1);
+    ja_jcc(A, JCC_NE, slow);
+    ja_ld(A, JSZ_64, data, it, lay->off_mapit);
+    ja_ld(A, JSZ_32, JR_S1, data, lay->off_mapit_kind);
+    ja_cmpi(A, 0, JR_S1, 2);
+    ja_jcc(A, pair ? JCC_NE : JCC_AE, slow);
+    ja_ld(A, JSZ_64, JR_RET, data, lay->off_mapit_cur);
+    ja_cmpi(A, 1, JR_RET, 0);
+    ja_jcc(A, JCC_EQ, slow);
+    ja_ld(A, JSZ_64, JR_S1, JR_RET, lay->off_rec_map);
+    ja_ld(A, JSZ_64, JR_S0, JR_RET, lay->off_rec_next);
+    ja_opi(A, JA_ADD, 1, JR_S1, JR_S1, lay->off_map_records);
+    ja_cmp(A, 1, JR_S0, JR_S1);
+    ja_jcc(A, JCC_EQ, slow);
+    ja_opi(A, JA_SUB, 1, JR_S0, JR_S0, lay->off_rec_link);
+    ja_ld(A, JSZ_8, JR_S1, JR_S0, lay->off_rec_empty);
+    ja_cmpi(A, 0, JR_S1, 0);
+    ja_jcc(A, JCC_NE, slow);
+    /* a deleted record is freed by the last one that leaves it */
+    ja_ld(A, JSZ_32, JR_S1, JR_RET, lay->off_rec_count);
+    ja_cmpi(A, 0, JR_S1, 1);
+    ja_jcc(A, JCC_LE, slow);
+    ja_opi(A, JA_SUB, 0, JR_S1, JR_S1, 1);
+    ja_st(A, JSZ_32, JR_S1, JR_RET, lay->off_rec_count);
+    ja_ld(A, JSZ_32, JR_S1, JR_S0, lay->off_rec_count);
+    ja_opi(A, JA_ADD, 0, JR_S1, JR_S1, 1);
+    ja_st(A, JSZ_32, JR_S1, JR_S0, lay->off_rec_count);
+    ja_st(A, JSZ_64, JR_S0, data, lay->off_mapit_cur);
+    ja_ld(A, JSZ_64, JR_RET, JR_S0, lay->off_rec_key);
+    if (pair) {
+        ja_mov(A, JR_S1, JR_RET);
+        ja_ld(A, JSZ_16, data, nx, lay->off_cfn_magic);
+        ja_cmpi(A, 0, data, 0);
+        ja_jcc(A, JCC_NE, key);
+        ja_ld(A, JSZ_64, JR_S1, JR_S0, lay->off_rec_value);
+        ja_bind(A, key);
+        ja_st(A, JSZ_64, JR_S1, out, 0);
+        ja_movi(A, JR_S1, JJ_TRUE);
+        ja_st(A, JSZ_64, JR_S1, out, 8);
+    } else {
+        ja_ld(A, JSZ_32, JR_S1, data, lay->off_mapit_kind);
+        ja_cmpi(A, 0, JR_S1, 1);
+        ja_jcc(A, JCC_NE, key);
+        ja_ld(A, JSZ_16, JR_S1, nx, lay->off_cfn_magic);
+        ja_cmpi(A, 0, JR_S1, 0);
+        ja_jcc(A, JCC_NE, key);
+        ja_ld(A, JSZ_64, JR_RET, JR_S0, lay->off_rec_value);
+        ja_bind(A, key);
+        ja_st(A, JSZ_64, arg_regs[3], out, 0);
+        ja_st(A, JSZ_64, it, out, 8);
+    }
+    ja_jmp(A, done);
 }
 
 static void emit_call(L *l, uint32_t n)
@@ -1459,7 +1576,7 @@ static void emit_call(L *l, uint32_t n)
     JAsm *A = &l->A;
     uint32_t *in = jj_inputs(l->g, x), cnt = x->in[1], k, site, inregs = cnt, done = JN_NONE;
     PMove m[8];
-    int window = jj_windowed(x), shared;
+    int window = jj_windowed(x), shared, plus = x->op == J_CALL_H || x->op == J_CALL_P ? adds_nothing(l, x) : 0;
     uint32_t own = l->some ? own_routine(l, n) : 0;
 
     if (window || x->op == J_CALL_JIT) {
@@ -1484,13 +1601,33 @@ static void emit_call(L *l, uint32_t n)
     if (site >= JSK_CALL_SITES || cnt >= 256)
         own = 0;
     shared = own != 0 || (l->few && x->op != J_CALL_JIT && site < JSK_CALL_SITES && cnt < 256);
-    if (!shared || (!l->small && !own && ((x->op == J_CALL_H && (x->aux == JH_FOR_IN_NEXT || x->aux == JH_GET_NAMED)) || x->op == J_CALL_D)))
+    if (!shared || (!l->small && !own && ((x->op == J_CALL_H && (x->aux == JH_FOR_IN_NEXT || x->aux == JH_GET_NAMED || x->aux == JH_MAP_PAIR || x->aux == JH_MAP_STEP)) || x->op == J_CALL_D || plus)))
         publish(l, site);
     if (x->op == J_CALL_H && x->aux == JH_FOR_IN_NEXT && !l->small) {
         uint32_t slow = ja_label(A);
 
         done = ja_label(A);
         forin_step(l, slow, done);
+        ja_bind(A, slow);
+    }
+    if (x->op == J_CALL_H && (x->aux == JH_MAP_PAIR || x->aux == JH_MAP_STEP) && !l->small) {
+        uint32_t slow = ja_label(A);
+
+        done = ja_label(A);
+        map_step(l, slow, done, x->aux == JH_MAP_PAIR);
+        ja_bind(A, slow);
+    }
+    if (plus) {
+        /* `"" + v` of a string is that string */
+        uint32_t slow = ja_label(A);
+
+        done = ja_label(A);
+        ja_mov(A, JR_S0, arg_regs[plus]);
+        ja_opi(A, JA_SHR, 1, JR_S0, JR_S0, 48);
+        ja_cmpi(A, 0, JR_S0, JJ_TAG_STRING);
+        ja_jcc(A, JCC_NE, slow);
+        ja_mov(A, JR_RET, arg_regs[plus]);
+        ja_jmp(A, done);
         ja_bind(A, slow);
     }
     if (x->op == J_CALL_H && x->aux == JH_GET_NAMED && !l->small) {
@@ -2857,11 +2994,13 @@ static void emit_store(L *l, uint32_t n)
 }
 
 /* Room for one more element of the array `a` at its end, `b`; `t` is free. To `ex` when the element is there already, to `ok` when that is for the
-   engine to do; goes on at `ex`. `how`: 1, the array's length is its number of elements; 2, an element that is a hole goes to the engine. */
-static void append_fast(L *l, int a, int b, int t, uint32_t how, uint32_t ok, uint32_t ex)
+   engine to do; goes on at `ex`. `how`: 1, the array's length is its number of elements; 2, an element that is a hole goes to the engine.
+   With `val`, a value without a count, that one is stored, and it goes on at `end` behind the store. */
+static void append_fast(L *l, int a, int b, int t, uint32_t how, uint32_t ok, uint32_t ex, uint32_t val, uint32_t end)
 {
     JAsm *A = &l->A;
     const JJLayout *lay = l->lay;
+    uint32_t bad = val != JN_NONE ? lay->flags_event : 0;
 
     ja_ld(A, JSZ_32, JR_S0, a, lay->off_arr_count);
     ja_cmp(A, 0, b, JR_S0);
@@ -2888,7 +3027,7 @@ static void append_fast(L *l, int a, int b, int t, uint32_t how, uint32_t ok, ui
     ja_cmp(A, 1, JR_S1, t);
     ja_jcc(A, JCC_NE, ok);
     ja_ld(A, JSZ_16, JR_S1, a, lay->off_flags);
-    ja_opi(A, JA_AND, 0, JR_S1, JR_S1, (int32_t)(lay->flags_plain | lay->fast_mask));
+    ja_opi(A, JA_AND, 0, JR_S1, JR_S1, (int32_t)(lay->flags_plain | lay->fast_mask | bad));
     ja_cmpi(A, 0, JR_S1, (int32_t)(lay->flags_arr | lay->fast_mask));
     ja_jcc(A, JCC_NE, ok);
     ja_testi(A, JSZ_8, JR_CTX, lay->off_ctx_std, lay->std_mask);
@@ -2913,9 +3052,35 @@ static void append_fast(L *l, int a, int b, int t, uint32_t how, uint32_t ok, ui
     }
     ja_st(A, JSZ_32, JR_S1, a, lay->off_arr_count);
     ja_ld(A, JSZ_64, t, a, lay->off_arr_values);
-    load_const(l, JR_S1, (uint64_t)JJ_TAG_UNDEFINED << 48, 0);
-    ja_stx(A, JSZ_64, JR_S1, t, b);
+    if (val != JN_NONE) {
+        ja_stx(A, JSZ_64, gp(l, val, JR_S1), t, b);
+        ja_jmp(A, end);
+    } else {
+        load_const(l, JR_S1, (uint64_t)JJ_TAG_UNDEFINED << 48, 0);
+        ja_stx(A, JSZ_64, JR_S1, t, b);
+    }
     ja_bind(A, ex);
+}
+
+/* The value the store behind the node `n` puts into the element that `n` makes room for, when nothing comes between the two and the value has no
+   count. JN_NONE: that store is made by itself. */
+static uint32_t grown_value(L *l, uint32_t n)
+{
+    JGraph *g = l->g;
+    JNode *x = jj_at(g, n), *y;
+    uint32_t s = x->next;
+
+    while (s != JN_NONE && jj_is_const(jj_at(g, s)))
+        s = jj_at(g, s)->next;
+    if (s == JN_NONE)
+        return JN_NONE;
+    y = jj_at(g, s);
+    if (y->op != J_STORE_ELEM || y->in[0] != x->in[0] || y->in[1] != x->in[1] ||
+        ((jj_at(g, y->in[2])->type & JT_COUNTED) && jj_at(g, y->in[2])->op != J_CONST_I32))
+        return JN_NONE;
+    l->grown_at = s;
+    l->grown = ja_label(&l->A);
+    return y->in[2];
 }
 
 /* The string in S0 is a slice of another one, or its characters are somewhere else: put into S0 what lies as far in front of its characters
@@ -3996,7 +4161,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         ja_i2f(A, 0, JF_S1, b);
         ja_i2f(A, 0, JF_S0, gp(l, x->in[0], JR_S0));
         ja_fop(A, JFO_DIV, JF_S0, JF_S0, JF_S1);
-        ja_f2i(A, 0, JR_S0, JF_S0);
+        ja_f2i(A, 1, JR_S0, JF_S0);             /* the smallest integer by -1 is one more than fits in 32 bits, and arm64 would give the largest */
         ja_op(A, JA_MUL, 0, JR_S0, JR_S0, b);
         ja_neg(A, JR_S0, JR_S0);
         a = gp(l, x->in[0], JR_S1);
@@ -4073,7 +4238,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
             for (s = cmp; s != last; s = jj_at(l->g, s)->next)
                 part |= s == n;
         if (x->next != JN_NONE && jj_at(l->g, x->next)->op == J_LSEL && jj_at(l->g, x->next)->in[0] == n)
-            part |= jj_at(l->g, x->next)->flags & NF_FUSED;
+            part |= jj_at(l->g, x->next)->aux == JJ_SEL_FUSED;
         if (part)
             break;
         if (x->op == J_FCMP) {
@@ -4099,6 +4264,20 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         d = gdst(l, n, JR_S0);
         if (fusable_test(l, n, &tt, &tf, &br))
             l->skipto = br;
+        if (jj_at(l->g, x->in[0])->type == JT_BOOL) {
+            ja_cmpi(A, 0, gp(l, x->in[0], JR_S1), 0);
+            if (tt == JN_NONE) {
+                ja_setcc(A, JCC_NE, d);
+                gput(l, n, d);
+            } else if (tt == l->nextlab) {
+                ja_jcc(A, JCC_EQ, tf);
+            } else {
+                ja_jcc(A, JCC_NE, tt);
+                if (tf != l->nextlab)
+                    ja_jmp(A, tf);
+            }
+            break;
+        }
         if ((l->small || l->few) && keep_here(l, n, d, tt, tf, JN_NONE)) {
             if (tt == JN_NONE)
                 gput(l, n, d);
@@ -4272,6 +4451,24 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
             ja_jcc(A, JCC_EQ, no);
             ja_cmpi(A, 0, JR_S1, JJ_TAG_SYMBOL);
             ja_jcc(A, JCC_EQ, no);
+            if (jj_at(l->g, x->in[1])->type == JT_INT) {
+                /* another integer, or a string */
+                ja_cmpi(A, 0, JR_S1, JJ_TAG_INT);
+                ja_jcc(A, JCC_EQ, no);
+                ja_cmpi(A, 0, JR_S1, JJ_TAG_STRING);
+                ja_jcc(A, JCC_EQ, no);
+            } else if (b != JR_S1 && jj_at(l->g, x->in[0])->type & jj_at(l->g, x->in[1])->type & JT_INT) {
+                uint32_t rest = ja_label(A);
+
+                /* two integers that are not the same one */
+                ja_cmpi(A, 0, JR_S1, JJ_TAG_INT);
+                ja_jcc(A, JCC_NE, rest);
+                tag_of(l, JR_S1, b);
+                ja_cmpi(A, 0, JR_S1, JJ_TAG_INT);
+                ja_jcc(A, JCC_NE, in);
+                ja_jmp(A, no);
+                ja_bind(A, rest);
+            }
             ja_opi(A, JA_SUB, 0, JR_S1, JR_S1, JJ_TAG_BOOL);
             ja_cmpi(A, 0, JR_S1, JJ_TAG_UNDEFINED - JJ_TAG_BOOL);
             ja_jcc(A, JCC_A, in);
@@ -4314,6 +4511,22 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
                 ja_movi(A, d, x->aux ? 1 : 0);
                 ja_jcc(A, JCC_NE, back);
                 both_names(l);
+                ja_jcc(A, JCC_EQ, back);
+                ja_jmp(A, in);
+                ja_bind(A, rest);
+            }
+            if (jj_at(l->g, x->in[1])->type == JT_INT) {
+                ja_cmpi(A, 0, JR_S1, JJ_TAG_INT);
+                ja_jcc(A, JCC_EQ, back);
+                ja_cmpi(A, 0, JR_S1, JJ_TAG_STRING);
+                ja_jcc(A, JCC_EQ, back);
+            } else if (b != JR_S1 && jj_at(l->g, x->in[0])->type & jj_at(l->g, x->in[1])->type & JT_INT) {
+                uint32_t rest = ja_label(A);
+
+                ja_cmpi(A, 0, JR_S1, JJ_TAG_INT);
+                ja_jcc(A, JCC_NE, rest);
+                tag_of(l, JR_S1, b);
+                ja_cmpi(A, 0, JR_S1, JJ_TAG_INT);
                 ja_jcc(A, JCC_EQ, back);
                 ja_jmp(A, in);
                 ja_bind(A, rest);
@@ -4636,7 +4849,13 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
             }
         }
         break;
-    case J_STORE_SLOT: case J_STORE_ELEM: emit_store(l, n); break;
+    case J_STORE_SLOT: case J_STORE_ELEM:
+        emit_store(l, n);
+        if (l->grown_at == n) {
+            ja_bind(A, l->grown);
+            l->grown_at = JN_NONE;
+        }
+        break;
     case J_SLOT_OR:
         d = gdst(l, n, JR_S1);
         c = cold(l, n, d, 0);
@@ -4905,6 +5124,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
     case J_GROW: {
         JLoc *p = &l->al->loc[x->in[0]], *q = &l->al->loc[x->in[1]];
         int kc = jj_is_const(jj_at(l->g, x->in[1])), t;
+        uint32_t v;
 
         if (l->few && keep_here(l, n, -1, JN_NONE, JN_NONE, ex))
             break;
@@ -4924,7 +5144,8 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         }
         gp(l, x->in[0], a);
         gp(l, x->in[1], b);
-        append_fast(l, a, b, t, x->aux, ok, ex);
+        v = x->aux != 1 ? grown_value(l, n) : JN_NONE;
+        append_fast(l, a, b, t, x->aux, ok, ex, v, l->grown);
         break;
     }
     case J_CHECK_END:
@@ -5076,7 +5297,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         JNode *cn = jj_at(l->g, x->in[0]);
         uint32_t end;
 
-        if (x->flags & NF_FUSED) {
+        if (x->aux == JJ_SEL_FUSED) {
             if (cn->op == J_FCMP && x->rep == R_F64 && (cn->aux == JCC_LT || cn->aux == JCC_GT) && cn->in[0] == x->in[1] && cn->in[1] == x->in[2]) {
                 d = fdst(l, n, JF_S0);
                 ja_fpick(A, cn->aux == JCC_GT, d, fpr(l, x->in[1], JF_S0), fpr(l, x->in[2], JF_S1));
@@ -5520,6 +5741,7 @@ body:
         l->nextlab = i + 1 < ne ? l->blabel[emit[i + 1]] : JN_NONE;
         l->skipto = JN_NONE;
         l->plain_obj = JN_NONE;
+        l->grown_at = JN_NONE;
         /* the first block of a loop that is entered by a jump: the filling is never run */
         if (lp != 0 && !g->b.v[emit[i]].cold && i > 0 && g->b.v[emit[i - 1]].loop != lp && !g->loops.v[lp - 1].has_call) {
             pad(A);
@@ -5844,7 +6066,7 @@ static void shared_grow(LShared *h, int a, int b, uint32_t how, uint32_t word)
     uint32_t slow = ja_label(A), done = ja_label(A);
 
     shared_enter(h);
-    append_fast(h->l, a, b, h->t0, how, slow, done);
+    append_fast(h->l, a, b, h->t0, how, slow, done, JN_NONE, 0);
     shared_leave(h, 0);
     ja_movi(A, JR_S1, 1);
     ja_cmpi(A, 0, JR_S1, 0);

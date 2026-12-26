@@ -177,6 +177,14 @@ static int prof_length(JSJitFn *jf, uint32_t pc, JSValue v)
     return 1;
 }
 
+/* A typed array with nothing of its own, whose length the engine's getter gives. */
+static int jit_ta_plain(JSContext *ctx, const JSObject *p)
+{
+    return p->class_id >= JS_CLASS_UINT8C_ARRAY && p->class_id <= JS_CLASS_FLOAT64_ARRAY && p->shape->is_hashed && p->shape->prop_count == 0 &&
+           p->shape->proto == JS_VALUE_GET_PTR(ctx->class_proto[p->class_id]) &&
+           (ctx->regvm_ta_len_epoch == ctx->rt->ic_watchpoint_epoch || regvm_ta_len_validate(ctx));
+}
+
 static int prof_class(JSJitFn *jf, uint32_t pc, int cls)
 {
     uint8_t *q = &jf->fb[pc];
@@ -510,7 +518,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
     } else if (kind != ACC_DEFINE || !JS_IsUndefined(key)) {
         if (JS_VALUE_GET_TAG(key) == JS_TAG_SYMBOL)
             atom = js_symbol_to_atom(ctx, key);
-        else if (kind == ACC_DEFINE && JS_VALUE_GET_TAG(key) == JS_TAG_STRING && JS_VALUE_GET_STRING(key)->atom_type == JS_ATOM_TYPE_STRING)
+        else if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING && (kind == ACC_DEFINE || !p->is_exotic) && JS_VALUE_GET_STRING(key)->atom_type == JS_ATOM_TYPE_STRING)
             atom = js_get_atom_index(rt, JS_VALUE_GET_STRING(key));
         else
             return 0;
@@ -558,9 +566,19 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
         JSProperty *q;
         JSShapeProperty *prs = find_own_property(&q, p, atom);
 
-        if (prs == NULL || (prs->flags & JS_PROP_TMASK) || (kind == ACC_PUT && !(prs->flags & JS_PROP_WRITABLE)))
-            return 0;
-        off = (uint32_t)(q - p->prop);
+        if (prs == NULL && kind == ACC_PUT && JS_VALUE_GET_TAG(key) == JS_TAG_STRING && p->extensible) {
+            /* a new property: where the shape led last time, when nothing it inherits from was in the way */
+            JSPutAddEntry *e = js_putadd_probe(rt, sh, atom);
+
+            if (e == NULL)
+                return 0;
+            to = e->to_shape;
+            off = e->off;
+        } else {
+            if (prs == NULL || (prs->flags & JS_PROP_TMASK) || (kind == ACC_PUT && !(prs->flags & JS_PROP_WRITABLE)))
+                return 0;
+            off = (uint32_t)(q - p->prop);
+        }
     }
     js_fnbc_gc_force_trace(rt, jf->b);
     if (a == NULL) {
@@ -582,6 +600,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
     }
     a->w[a->n].sh = js_dup_shape(sh);
     a->w[a->n].to = to != NULL ? js_dup_shape(to) : NULL;
+    a->w[a->n].epoch = (uint16_t)rt->ic_put_epoch;
     a->w[a->n++].off = off;
     return 1;
 }
@@ -1212,11 +1231,17 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
         break;
     case ROP_get_global:
         PUT(); break;
-    case ROP_get_element: ELEM(PREG(v[1]), PREG(v[2]), NULL); break;
+    case ROP_get_element:
+        ELEM(PREG(v[1]), PREG(v[2]), NULL);
+        if (JS_VALUE_GET_TAG(PREG(v[2])) == JS_TAG_STRING)
+            news += prof_acc(ctx, jf, pc, ACC_GET, PREG(v[1]), PREG(v[2]), JS_ATOM_NULL);
+        break;
     case ROP_put_element: case ROP_put_element_xfer: {
         JSValue val = PREG(v[2]);
 
         ELEM(PREG(v[0]), PREG(v[1]), &val);
+        if (JS_VALUE_GET_TAG(PREG(v[1])) == JS_TAG_STRING)
+            news += prof_acc(ctx, jf, pc, ACC_PUT, PREG(v[0]), PREG(v[1]), JS_ATOM_NULL);
         break;
     }
     case ROP_get_length: {
@@ -1226,7 +1251,10 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
             news += prof_class(jf, pc, 1);
         else if (JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(o)->class_id == JS_CLASS_ARRAY)
             news += prof_class(jf, pc, 0);
-        else
+        else if (JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT && jit_ta_plain(ctx, JS_VALUE_GET_OBJ(o))) {
+            jf->ta_len |= (uint16_t)(1 << (JS_VALUE_GET_OBJ(o)->class_id - JS_CLASS_UINT8C_ARRAY));
+            news += prof_class(jf, pc, JJ_LEN_TA + (JS_VALUE_GET_OBJ(o)->class_id - JS_CLASS_UINT8C_ARRAY));
+        } else
             FB_OR(pc, JF_RAN | JF_SHAPE);
         if (jf->fb[pc + 1] == 255)
             FB_OR(pc, JF_SHAPE);
@@ -1315,6 +1343,10 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
 
         FB_OR(pc, JF_RAN | (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(nx) == JS_TAG_OBJECT &&
                             jit_map_pairs(JS_VALUE_GET_OBJ(it), JS_VALUE_GET_OBJ(nx)) ? JF_NONNUM : JF_FLOAT));
+        /* the keys or the values of a Map or Set */
+        if (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && (JS_VALUE_GET_OBJ(it)->class_id == JS_CLASS_MAP_ITERATOR || JS_VALUE_GET_OBJ(it)->class_id == JS_CLASS_SET_ITERATOR) &&
+            JS_VALUE_GET_OBJ(it)->u.map_iterator_data->kind != JS_ITERATOR_KIND_KEY_AND_VALUE)
+            FB_OR(pc, JF_BOUNDS);
         break;
     }
     case ROP_to_propkey2: {

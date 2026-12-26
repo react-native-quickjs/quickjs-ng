@@ -406,6 +406,40 @@ static int counts_up(JGraph *g, uint32_t v, uint32_t at)
     return (int)ok;
 }
 
+/* The comparison that only the select `c` wants goes directly in front of it, behind `prev`, and is made there to set the flags. */
+static void join_select(JGraph *g, uint32_t b, uint32_t prev, uint32_t c)
+{
+    JNode *n = jj_at(g, c), *x;
+    uint32_t cmp = n->in[0], q;
+
+    if (n->op != J_LSEL || g->uses[cmp] != 1 || (x = jj_at(g, cmp))->block != b || prev == JN_NONE)
+        return;
+    if (x->op != J_ICMP && x->op != J_LCMP &&
+        !(x->op == J_FCMP && n->rep == R_F64 && (x->aux == JCC_LT || x->aux == JCC_GT) && x->in[0] == n->in[1] && x->in[1] == n->in[2]))
+        return;
+    if (prev != cmp) {
+        if (g->b.v[b].first == cmp) {
+            g->b.v[b].first = x->next;
+        } else {
+            for (q = g->b.v[b].first; jj_at(g, q)->next != cmp; q = jj_at(g, q)->next)
+                ;
+            jj_at(g, q)->next = x->next;
+        }
+        jj_at(g, prev)->next = cmp;
+        x->next = c;
+    }
+    n->aux = JJ_SEL_FUSED;
+}
+
+void jj_join_selects(JGraph *g)
+{
+    uint32_t b, c, prev;
+
+    for (b = 0; b < g->b.n; b++)
+        for (prev = JN_NONE, c = g->b.v[b].first; c != JN_NONE; prev = c, c = jj_at(g, c)->next)
+            join_select(g, b, prev, c);
+}
+
 /* Addresses into the loads and stores, comparisons in front of the selects that use them, and what nobody uses any more goes. */
 static void tidy(JGraph *g)
 {
@@ -465,26 +499,7 @@ static void tidy(JGraph *g)
                     jj_at(g, prev)->next = next;
                 continue;
             }
-            if (n->op == J_LSEL && g->uses[n->in[0]] == 1 && jj_at(g, n->in[0])->block == b && prev != JN_NONE) {
-                uint32_t cmp = n->in[0], q;
-                JNode *x = jj_at(g, cmp);
-
-                if (x->op == J_ICMP || x->op == J_LCMP ||
-                    (x->op == J_FCMP && n->rep == R_F64 && (x->aux == JCC_LT || x->aux == JCC_GT) && x->in[0] == n->in[1] && x->in[1] == n->in[2])) {
-                    if (prev != cmp) {
-                        if (g->b.v[b].first == cmp) {
-                            g->b.v[b].first = x->next;
-                        } else {
-                            for (q = g->b.v[b].first; jj_at(g, q)->next != cmp; q = jj_at(g, q)->next)
-                                ;
-                            jj_at(g, q)->next = x->next;
-                        }
-                        jj_at(g, prev)->next = cmp;
-                        x->next = c;
-                    }
-                    n->flags |= NF_FUSED;
-                }
-            }
+            join_select(g, b, prev, c);
             prev = c;
         }
 }

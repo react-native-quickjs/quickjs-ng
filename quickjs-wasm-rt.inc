@@ -2646,7 +2646,7 @@ static void js_wasm_instance_finalizer(JSRuntime *rt, JSValueConst val)
     js_free_rt(rt, own->tags);
     js_free_rt(rt, own->dropped);
     jw_module_put(rt, m);
-    JS_FreeContext(own->ctx);
+    js_release_context(own->ctx);
     own->obj = NULL;
     jw_owner_put(rt, own);
 }

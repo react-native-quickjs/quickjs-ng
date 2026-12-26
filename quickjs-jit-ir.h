@@ -60,6 +60,7 @@
 #define JJ_TAG_SYMBOL       5
 #define JJ_TAG_BIGINT       6
 #define JJ_TAG_COUNTED_END  7       /* tags below this one are reference counted */
+#define JJ_ARRAY_EMPTY 4            /* elements that `[]` has room for */
 #define JJ_PLAIN_ROOM_MAX 31        /* fields an object made here has room for at most */
 #define JJ_TAG_INT          7
 #define JJ_TAG_BOOL         8
@@ -99,6 +100,7 @@ enum {
     JF_TYPE = 128,      /* a value had another type than expected */
 };
 /* At a conditional branch the byte at its address (JF_RAN) and the next one say which way it went. */
+#define JJ_LEN_TA 2                  /* the kinds of get_length: 0 an array, 1 a string, from 2 on the typed array classes */
 #define JF_BR_TAKEN(fb, pc)  ((fb)[pc] & JF_RAN)       /* a compare keeps the kinds of its operands in the other bits */
 #define JF_BR_NEXT(fb, pc)   ((fb)[(pc) + 1])
 
@@ -350,7 +352,8 @@ typedef struct JJLayout {
     int32_t off_ctx_counted, off_ctx_ptr, off_ctx_counter, off_ctx_tick, off_ctx_jitfp, off_ctx_exc, off_ctx_undef, off_ctx_false, off_ctx_osr;    /* the last: the interpreter frame code is entered with */
     /* a C function, and the frame the engine wants to find while it runs */
     int32_t off_cfn, off_cfn_magic, off_rt_classes, class_size, off_class_call, off_rt_frame, off_rt_cur, off_rt_forin_shape, off_rt_forin_key, off_rt_forin_idx,
-            off_rt_forin_atom, off_rt_atoms, off_forin, off_forin_obj, off_forin_idx, off_forin_pin, off_shape_table, off_shape_mask, off_shape_count, off_shape_ysite,
+            off_rt_forin_atom, off_rt_atoms, off_forin, off_forin_obj, off_forin_idx, off_forin_pin, off_mapit, off_mapit_kind, off_mapit_cur, off_rec_count,
+            off_rec_empty, off_rec_map, off_rec_link, off_rec_next, off_rec_key, off_rec_value, off_map_records, off_shape_table, off_shape_mask, off_shape_count, off_shape_ysite,
             off_str_kind;
     int32_t frame_size, off_frame_prev, off_frame_func, off_frame_argv, off_frame_counts, off_frame_regs, off_frame_light, off_frame_rec;
     int32_t off_ctx_rt, off_rt_onechar;         /* the strings of one character below 256, where they were asked for before */
@@ -367,13 +370,14 @@ typedef struct JJLayout {
     int32_t off_bc_jitnat, off_bc_jitany, off_bc_nargs, off_bc_realm;
     int32_t off_shape_proto;
     uint16_t cls_proxy;
-    uint16_t cls_forin, cls_object, cls_array, cls_bytecode_fn, cls_c_fn, cls_ta_first, cls_ta_last, cls_dataview;
+    uint16_t cls_forin, cls_mapit, cls_object, cls_array, cls_bytecode_fn, cls_c_fn, cls_ta_first, cls_ta_last, cls_dataview;
     uint8_t ta_kind[16];                        /* element kind per typed array class, from cls_ta_first */
     const void *step_out;                       /* where a helper leaves its second result and the ones after it */
     int (*regexp_keeps)(uint64_t bc);           /* what calls with a regexp of that bytecode leave in its lastIndex: 0 nothing, 1 only `test` and `exec`, 2 all */
     uint32_t iter_plain;                        /* walking an array runs nothing but the engine's own iterator */
     const void *fn_apply;                       /* the context's Function.prototype.apply, or NULL when it was replaced */
     const void *p_stack_limit, *p_zct_len, *p_zct_nobj, *p_zct_limit, *p_global_obj;
+    const void *no_text;                        /* the empty string constants have */
     const void *ctx;
     /* the nursery, when this runtime has it: per class of plain objects where the next cell is, its size and the word in front of it */
     const void *y_cls;                          /* NULL: none */
@@ -430,6 +434,8 @@ typedef struct JJInput {
     uint32_t nfobjs;
     int32_t array_shape;            /* a new array's; -1: unknown */
     int32_t regexp_shape;           /* a new regexp's; -1: unknown */
+    int32_t ta_shape[16];           /* that of a typed array with nothing of its own, by class from cls_ta_first, whose length is what the engine
+                                       says: the code is thrown away when that ends. -1: unknown */
     int32_t object_shape;           /* that of `{}`; -1: unknown */
     int32_t result_shape;           /* that of the { value, done } the engine makes; -1: unknown */
     struct JBWidenTab *widen;       /* loop variables that needed a wider form in an earlier try */
@@ -924,7 +930,7 @@ typedef struct JReloc { uint32_t pos; uint32_t helper; } JReloc;
 /* An atom among the operands of a helper is marked, so that code for another process can tell it from a number. */
 #define JJ_ATOM(a) ((uint64_t)1 << 62 | (uint32_t)(a))
 #define NF_BITS 0x40                /* of J_ICMP, J_LCMP in WebAssembly code: `in[0] & in[1]` is compared with 0 */
-#define NF_FUSED 0x80               /* of a select: the comparison before it is only made to set the flags */
+#define JJ_SEL_FUSED 1              /* aux of a select: the comparison before it is only made to set the flags */
 #define JJ_IS_ATOM(v) ((uint64_t)(v) >> 62 == 1)
 /* The same for a number that may need more than 32 bits, which without the mark is an address. */
 #define JJ_NUM(v) ((uint64_t)1 << 63 | (uint64_t)(v))
@@ -1032,7 +1038,7 @@ enum {
     JH_CONST_ARRAY, JH_REGEXP, JH_DEFINE_PRIVATE, JH_INIT_FIELDS,
     /* the frame of a function that has none, because it is built into its caller */
     JH_NEW_CELL, JH_CLOSURE, JH_LOOSE, JH_LEAVE, JH_PARK, JH_LEAVE_ARG, JH_GROW, JH_ELEM_OR, JH_HAS_ELEM, JH_SLOT_OR, JH_TYPEOF_IS, JH_APPLY, JH_APPEND, JH_SPREAD, JH_LIST_ADD, JH_ITER_CURSOR, JH_ITER_OPEN, JH_ITER_STEP, JH_ITER_CLOSE,
-    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_HAS_OWN, JH_HAS_OWN_OF, JH_GEN_NEXT, JH_MAPIT_NEXT, JH_MAP_PAIR, JH_CODE_POINT, JH_EMPTY_STR, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_ADD_VAR, JH_ADD_CELL, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED, JH_CONSTRUCT_PASSED,
+    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_HAS_OWN, JH_HAS_OWN_OF, JH_GEN_NEXT, JH_MAPIT_NEXT, JH_MAP_PAIR, JH_MAP_STEP, JH_CODE_POINT, JH_EMPTY_STR, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_ADD_VAR, JH_ADD_CELL, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_SUBSTR_HERE, JH_EVAL_NAME, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED, JH_CONSTRUCT_PASSED,
     /* double functions */
     JH_FMOD, JH_POW, JH_FLOOR, JH_CEIL, JH_TRUNC, JH_RINT, JH_JSROUND, JH_FMIN, JH_FMAX,
     /* regexp matchers */
@@ -1102,6 +1108,7 @@ static inline int jj_counted(const JNode *n)
 /* ---- entry points of the parts ---- */
 int jj_build(JGraph *g, JJInput *in);
 void jj_passes(JGraph *g);
+void jj_join_selects(JGraph *g);
 int jj_regalloc(JGraph *g, JAlloc *al);
 int jj_vectorize(JGraph *g);         /* loops over arrays (quickjs-jit-vec.c) */
 int jj_lower(JGraph *g, JAlloc *al, JJOutput *out);
@@ -1118,6 +1125,7 @@ int jj_flow(const JIns *s, int32_t *tgt, int32_t *handler);
 /* The registers the instruction at `pc` reads and writes when it runs without a frame (JH_LOOSE), in the order of its operands there. */
 int jj_step_regs(const JJLayout *lay, const uint8_t *code, uint32_t len, uint32_t pc, int *r, int *nr, int *w, int *nw);
 #define JJ_STEP_REGS 16
+#define JIT_FORIN_SPARES 4
 
 /* ---- code memory (quickjs-jit-mem.c) ---- */
 typedef struct JSJitMem JSJitMem;

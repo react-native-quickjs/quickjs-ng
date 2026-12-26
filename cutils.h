@@ -489,14 +489,15 @@ static inline int __dbuf_put_u16(DynBuf *s, uint16_t val);
 static inline int __dbuf_put_u32(DynBuf *s, uint32_t val);
 static inline int __dbuf_put_u64(DynBuf *s, uint64_t val);
 static inline int dbuf_putstr(DynBuf *s, const char *str);
-static inline int dbuf_putc(DynBuf *s, uint8_t val)
+/* Compilers write their code byte by byte in hundreds of places, so each of these is one function in each file. */
+static inline no_inline int dbuf_putc(DynBuf *s, uint8_t val)
 {
     if (unlikely((s->allocated_size - s->size) < 1))
         return __dbuf_putc(s, val);
     s->buf[s->size++] = val;
     return 0;
 }
-static inline int dbuf_put_u16(DynBuf *s, uint16_t val)
+static inline no_inline int dbuf_put_u16(DynBuf *s, uint16_t val)
 {
     if (unlikely((s->allocated_size - s->size) < 2))
         return __dbuf_put_u16(s, val);
@@ -504,7 +505,7 @@ static inline int dbuf_put_u16(DynBuf *s, uint16_t val)
     s->size += 2;
     return 0;
 }
-static inline int dbuf_put_u32(DynBuf *s, uint32_t val)
+static inline no_inline int dbuf_put_u32(DynBuf *s, uint32_t val)
 {
     if (unlikely((s->allocated_size - s->size) < 4))
         return __dbuf_put_u32(s, val);
@@ -512,7 +513,7 @@ static inline int dbuf_put_u32(DynBuf *s, uint32_t val)
     s->size += 4;
     return 0;
 }
-static inline int dbuf_put_u64(DynBuf *s, uint64_t val)
+static inline no_inline int dbuf_put_u64(DynBuf *s, uint64_t val)
 {
     if (unlikely((s->allocated_size - s->size) < 8))
         return __dbuf_put_u64(s, val);
@@ -793,7 +794,7 @@ static inline void dbuf_init(DynBuf *s)
 }
 
 /* Try to allocate 'len' more bytes. return < 0 if error */
-static inline int dbuf_claim(DynBuf *s, size_t len)
+static inline no_inline int dbuf_claim(DynBuf *s, size_t len)
 {
     size_t new_size, size, new_allocated_size;
     uint8_t *new_buf;

@@ -136,7 +136,10 @@ static void js_jit_new(JSRuntime *rt)
     jobs = js_mallocz_rt(rt, JIT_JOBS * sizeof(*jobs));
     J->rt = rt;
     J->mode = JS_JIT_FULL;
-    J->forin_spare = JS_UNDEFINED;
+    for (i = 0; i < JIT_FORIN_SPARES; i++)
+        J->forin_spare[i] = JS_UNDEFINED;
+    J->mapit_spare[0] = J->mapit_spare[1] = JS_UNDEFINED;
+    J->map_next = (void *)js_map_iterator_next;
     J->step_gen = 1;
     J->mem_limit = JIT_MEM_LIMIT;
     J->rnd = 1;
@@ -296,8 +299,14 @@ static void js_jit_stop(JSRuntime *rt)
         js_drc_reconcile(rt);           /* function objects in the nursery name cells without counting them; after it they do */
     while (J->ncells != 0)
         free_var_ref(rt, J->cells[--J->ncells]);
-    JS_FreeValueRT(rt, J->forin_spare);
-    J->forin_spare = JS_UNDEFINED;
+    for (i = 0; i < JIT_FORIN_SPARES; i++) {
+        JS_FreeValueRT(rt, J->forin_spare[i]);
+        J->forin_spare[i] = JS_UNDEFINED;
+    }
+    for (i = 0; i < 2; i++) {
+        JS_FreeValueRT(rt, J->mapit_spare[i]);
+        J->mapit_spare[i] = JS_UNDEFINED;
+    }
     if (J->held_at == J->ncollect)
         js_drc_reconcile(rt);           /* objects of the nursery have shapes that only the table holds */
     jit_drop_held(rt);
@@ -378,6 +387,10 @@ static void js_jit_free(JSRuntime *rt)
     im_unmap(J);
     if (!QJS_JIT_AHEAD)
         im_save_free(J);
+    if (J->cut != NULL) {
+        J->cut->kind = JS_STRING_KIND_NORMAL;       /* it counts no other string */
+        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, J->cut));
+    }
     js_free_rt(rt, J->cells);
     js_free_rt(rt, J->jobs);
     js_free_rt(rt, J);

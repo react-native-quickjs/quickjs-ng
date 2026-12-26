@@ -13,6 +13,10 @@ set(QJS_PROFILE_FLAGS "SHELL:-mllvm -static-func-full-module-prefix=false")
 # Not every Clang has all of them: each is tried.
 set(QJS_PROFILE_TUNING inline-savings-multiplier=1 inline-savings-profitable-multiplier=1 pgo-cold-func-opt=optsize pgso-lwss-only=false
     pgso-cutoff-instr-prof=999900)
+if(QJS_SMALL)
+    # a function marked `inline` gets no more room than any other: those that write one byte were copied to hundreds of places
+    list(APPEND QJS_PROFILE_TUNING inlinehint-threshold=75)
+endif()
 
 function(qjs_record_profile target)
     if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")

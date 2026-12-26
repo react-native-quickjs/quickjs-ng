@@ -191,6 +191,18 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     l->off_forin_obj = offsetof(JSForInIterator, obj);
     l->off_forin_idx = offsetof(JSForInIterator, idx);
     l->off_forin_pin = offsetof(JSForInIterator, pin_shape);
+    l->cls_mapit = JS_CLASS_MAP_ITERATOR;
+    l->off_mapit = offsetof(JSObject, u.map_iterator_data);
+    l->off_mapit_kind = offsetof(JSMapIteratorData, kind);
+    l->off_mapit_cur = offsetof(JSMapIteratorData, cur_record);
+    l->off_rec_count = offsetof(JSMapRecord, ref_count);
+    l->off_rec_empty = offsetof(JSMapRecord, empty);
+    l->off_rec_map = offsetof(JSMapRecord, map);
+    l->off_rec_link = offsetof(JSMapRecord, link);
+    l->off_rec_next = offsetof(JSMapRecord, link.next);
+    l->off_rec_key = offsetof(JSMapRecord, key);
+    l->off_rec_value = offsetof(JSMapRecord, value);
+    l->off_map_records = offsetof(JSMapState, records);
     l->off_shape_table = offsetof(JSShape, hash_table);
     l->off_shape_mask = offsetof(JSShape, prop_hash_mask);
     l->off_shape_count = offsetof(JSShape, prop_count);
@@ -699,6 +711,9 @@ static void take_nursery(JSContext *ctx, JJLayout *l)
         l->y_stride[Y_CLS_CELL] = 0;
     /* what a class not used yet will have, so that code does not depend on what ran before */
     static_assert(JJ_PLAIN_ROOM_MAX == JS_OBJ_LEARNED_INLINE_MAX, "the room an object is given at most");
+#if !QJS_PACKED_ARRAYS
+    static_assert(JJ_ARRAY_EMPTY == JS_YARR_EMPTY, "the room of an empty array");
+#endif
     for (i = 1; i <= JJ_PLAIN_ROOM_MAX; i++) {
         uint32_t c = y_plain_cls(i), bsi = JS_RELAXED_LOAD(js_plain_obj_bsi[y_plain_cap(i)]);
 
@@ -1446,6 +1461,7 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
         if (a->kind == ACC_STORE || a->n == 0 || (!JS_IsUndefined(a->key) && !jit_ref(ctx->rt, &job->co->refs, a->key)))
             continue;
         o->pc = a->pc;
+        o->s.open = JS_VALUE_GET_TAG(a->key) == JS_TAG_STRING && (a->kind == ACC_GET || a->kind == ACC_PUT);
         memcpy(&o->key, &a->key, 8);
         for (k = 0; k < a->n; k++) {
             JJPicWay *w = &o->s.w[o->s.n];
@@ -1453,8 +1469,10 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
             if (a->kind == ACC_INSTOF)          /* the function, then what it inherits from */
                 w->holder = k == 0 ? (const void *)JS_VALUE_GET_OBJ(a->key) : (const void *)a->w[k - 1].sh->proto;
 
-            w->kind = a->kind == ACC_DEFINE && a->w[k].to == NULL ? JP_OWN_W : way[a->kind];
-            w->watched = w->kind == JP_ADD_W;
+            w->kind = a->kind == ACC_DEFINE && a->w[k].to == NULL ? JP_OWN_W : a->kind == ACC_PUT && a->w[k].to != NULL ? JP_ADD_W : way[a->kind];
+            if (a->kind == ACC_PUT && a->w[k].to != NULL && a->w[k].epoch != (uint16_t)ctx->rt->ic_put_epoch)
+                break;
+            w->watched = w->kind == JP_ADD_W && a->kind != ACC_PUT;     /* a store looks at what the object inherits from, a definition does not */
             w->off = a->w[k].off * (uint32_t)sizeof(JSProperty);
             w->mshape = w->hshape = -1;
             w->shape = take_shape(ctx, job, a->w[k].sh);
@@ -1834,6 +1852,29 @@ static void take_trans(JSContext *ctx, JSJitJob *job)
     }
 }
 
+/* The shape of typed arrays of the class `k` whose length nobody changed the meaning of, and a watch on that. -1: there is none. */
+static int32_t take_ta_length(JSContext *ctx, JSJitJob *job, uint32_t k)
+{
+    JSObject *proto, *base;
+    JSProperty *pr;
+    int32_t s;
+
+    if (k > JS_CLASS_FLOAT64_ARRAY - JS_CLASS_UINT8C_ARRAY || k >= countof(job->in.ta_shape))
+        return -1;
+    if (job->in.ta_shape[k] >= 0)
+        return job->in.ta_shape[k];
+    if (ctx->regvm_ta_len_epoch != ctx->rt->ic_watchpoint_epoch && !regvm_ta_len_validate(ctx))
+        return -1;
+    proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_UINT8C_ARRAY + k]);
+    base = proto->shape->proto;
+    s = take_shape(ctx, job, find_hashed_shape_proto(ctx->rt, proto));
+    if (s < 0 || find_own_property(&pr, base, JS_ATOM_length) == NULL || !jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(proto)) ||
+        !jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(base)) || !watch_link(ctx, job->co, proto, JS_ATOM_length) ||
+        !watch_accessor(ctx, job->co, base, JS_ATOM_length, JS_PR_GS(pr).getter, 1))
+        return -1;
+    return job->in.ta_shape[k] = s;
+}
+
 static void take_rest(JSContext *ctx, JSJitJob *job, uint32_t i)
 {
     JJArena *a = &job->in.arena;
@@ -1865,6 +1906,9 @@ static void take_rest(JSContext *ctx, JSJitJob *job, uint32_t i)
             fb[fn->len + 2 + k] |= (q & 2 ? 4 : 0) | (q & 4 ? 3 : 0);
         }
     }
+    for (k = 0; b->jit != NULL && b->jit->ta_len >> k != 0; k++)
+        if (b->jit->ta_len >> k & 1)
+            take_ta_length(ctx, job, k);
     take_sites(ctx, job, fn, b);
     take_accs(ctx, job, fn, b->jit);
     take_calls(ctx, job, fn, b->jit);
@@ -2013,6 +2057,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     job->lay.ctx = ctx;
     take_nursery(ctx, &job->lay);
     job->lay.p_global_obj = &ctx->global_obj;
+    job->lay.no_text = ctx->rt->atom_array[JS_ATOM_empty_string];
     job->bytes = 0;
     job->globals = 0;
     in->lay = &job->lay;
@@ -2022,6 +2067,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     in->array_shape = take_shape(ctx, job, ctx->array_shape);
     in->object_shape = take_shape(ctx, job, ctx->object_shape);
     in->regexp_shape = take_shape(ctx, job, ctx->regexp_shape);
+    memset(in->ta_shape, 0xff, sizeof(in->ta_shape));
     in->result_shape = -1;
     in->inline_total = J->inl != 0 ? J->inl : JJ_INL_TOTAL;
     in->inline_floor = -in->inline_total;
@@ -2048,7 +2094,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     }
     if (take_fn(ctx, job, b, 0) != 0)
         return 0;
-    in->this_shape = b->ctor != NULL && b->ctor->inst_shape[0] != NULL && b->ctor->inst_shape[1] == NULL && b->ctor->inst_shape[0]->prop_count == 0 ?
+    in->this_shape = b->func_kind == JS_FUNC_NORMAL && b->ctor != NULL && b->ctor->inst_shape[0] != NULL && b->ctor->inst_shape[1] == NULL && b->ctor->inst_shape[0]->prop_count == 0 ?
                      take_shape(ctx, job, b->ctor->inst_shape[0]) : -1;
     for (i = 0; i < in->nfns; i++)
         take_rest(ctx, job, i);
