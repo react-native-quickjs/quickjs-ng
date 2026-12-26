@@ -21341,6 +21341,9 @@ static int add_fast_array_element(JSContext *ctx, JSObject *p,
 #define JS_ARRAY_HOLE_MAX_GAP     256
 #define JS_ARRAY_HOLE_DENSE_FLOOR 256
 #define JS_ARRAY_HOLE_MIN_DENSITY 4
+/* An array that was given this length or a smaller one before its elements, as by `new Array(n)`, keeps them in one block (of at most 1 MB)
+   however few there are. */
+#define JS_ARRAY_HOLE_DECLARED    (1 << 17)
 
 /* Whether a store at `idx`, which the array `p` does not have, adds an element and nothing else: its prototypes up to the realm's own
    unmodified Array.prototype are ordinary objects without that index (the prototypes of a class that extends Array). */
@@ -21908,30 +21911,32 @@ static int js_array_store_hole_gap(JSContext *ctx, JSObject *p, uint32_t idx,
                                    JSValue val)
 {
     uint32_t count, gap, new_count, elems, array_len, i;
+    bool declared;
 
     if (js_array_ensure_generic(ctx, p) < 0) {
         JS_FreeValue(ctx, val);
         return -1;
     }
+    if (unlikely(JS_VALUE_GET_TAG(p->prop[0].u.value) != JS_TAG_INT))
+        goto decline;
+    array_len = JS_VALUE_GET_INT(p->prop[0].u.value);
+    declared = idx < array_len && array_len <= JS_ARRAY_HOLE_DECLARED;
     count = p->u.array.count;
     gap = idx - count;
-    if (gap > JS_ARRAY_HOLE_MAX_GAP)
+    if (gap > JS_ARRAY_HOLE_MAX_GAP && !declared)
         goto decline;
     if (idx >= (uint32_t)INT32_MAX)
         goto decline;
     new_count = idx + 1;
     elems = new_count - ((p->holey ? p->u.array.hole_count : 0) + gap);
-    if (new_count > JS_ARRAY_HOLE_DENSE_FLOOR &&
+    if (new_count > JS_ARRAY_HOLE_DENSE_FLOOR && !declared &&
         elems * (uint64_t)JS_ARRAY_HOLE_MIN_DENSITY < new_count)
         goto decline;
-    if (unlikely(JS_VALUE_GET_TAG(p->prop[0].u.value) != JS_TAG_INT))
-        goto decline;
-    array_len = JS_VALUE_GET_INT(p->prop[0].u.value);
     if (new_count > array_len &&
         unlikely(!(get_shape_prop(p->shape)->flags & JS_PROP_WRITABLE)))
         goto decline;
     if (new_count > p->u.array.u1.size) {
-        if (expand_fast_array(ctx, p, new_count)) {
+        if (expand_fast_array(ctx, p, declared ? array_len : new_count)) {
             JS_FreeValue(ctx, val);
             return -1;
         }
@@ -32077,7 +32082,7 @@ static bool js_array_iteration_plain(JSContext *ctx, JSObject *arr, uint32_t *pl
         return false;
     *plen = len = (uint32_t)JS_VALUE_GET_INT(arr->prop[0].u.value);
     if ((arr->holey || len != arr->u.array.count) &&
-        (!ctx->std_array_prototype || len < arr->u.array.count || len - arr->u.array.count > JS_ARRAY_HOLE_MAX_GAP))
+        (!ctx->std_array_prototype || len < arr->u.array.count || (len - arr->u.array.count > JS_ARRAY_HOLE_MAX_GAP && len > JS_ARRAY_HOLE_DECLARED)))
         return false;
     return js_array_iter_protos_pristine(ctx);
 }
@@ -108009,7 +108014,7 @@ static int js_concat_room(JSContext *ctx, JSObject *p, int64_t n, int64_t more)
 {
     uint32_t count = p->u.array.count, gap, i;
 
-    if (!JS_ARR_GENERIC(p) || count > n || n - count > JS_ARRAY_HOLE_MAX_GAP || n + more > INT32_MAX)
+    if (!JS_ARR_GENERIC(p) || count > n || (n - count > JS_ARRAY_HOLE_MAX_GAP && n > JS_ARRAY_HOLE_DECLARED) || n + more > INT32_MAX)
         return 0;
     if (p->u.array.u1.size < (uint32_t)(n + more) && expand_fast_array(ctx, p, (uint32_t)(n + more)) < 0)
         return -1;
