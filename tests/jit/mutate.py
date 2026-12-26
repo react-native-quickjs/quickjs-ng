@@ -391,7 +391,7 @@ def mutate(t, other, r):
 MODES = [{"QJS_JIT_VERIFY": "1", "QJS_JIT_TICK": "5"}, {"QJS_JIT_TICK": "7", "QJS_JIT_EXIT_EVERY": "3"}, {"QJS_JIT_TICK": "3", "QJS_JIT_EXIT_EVERY": "11"},
          {"QJS_JIT_VERIFY": "1", "QJS_JIT_EXIT_EVERY": "3", "QJS_JIT_TICK": "1"}, {"QJS_JIT_TICK": "20", "QJS_JIT_VERIFY": "1"}, {"QJS_JIT_TICK": "2", "QJS_JIT_MODE": "base"}]
 # what depends on the size of a frame, on time or on how much memory there is
-UNSURE = re.compile(rb"call stack|stack overflow|out of memory|InternalError")
+UNSURE = re.compile(rb"call stack|stack overflow|out of memory|InternalError|allocation failed")
 DEPTH = re.compile(rb"^(.*\n)\1{1000,}", re.M)       # a line from each level of a recursion that ends when the stack is full
 SKIP = re.compile(r"WeakRef|FinalizationRegistry|setTimeout|Atomics\.wait|new Worker|Realm|import\(|^\s*(import|export) |performance|getTime|\.stack\b|d8\.file|WebAssembly|os\.|std\.|allocation failed|(?i:stack_?(limit|overflow|size)|recurs)", re.M)
 
