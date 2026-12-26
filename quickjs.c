@@ -19050,6 +19050,40 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
     }
 }
 
+#if QJS_REGVM
+static void regvm_shape_hashify(JSRuntime *rt, JSShape *sh, bool copy);
+/*
+ * `p` has a shape of its own since its prototype was changed. Objects that are treated alike, such as those of one literal with `__proto__`,
+ * are to have one shape, by which the property caches know them: it takes that of an earlier object, or its own is entered for the next one.
+ */
+static void js_shape_share(JSRuntime *rt, JSObject *p)
+{
+    JSShape *sh = p->shape, *sh1;
+    JSShapeProperty *a = get_shape_prop(sh), *b;
+    uint32_t h, i, n = sh->prop_count;
+
+    if (sh->is_hashed || JS_REF_COUNT(sh) != 1 || sh->deleted_prop_count != 0 || n > 64)
+        return;
+    h = shape_initial_hash(sh->proto);
+    for (i = 0; i < n; i++)
+        h = shape_hash(shape_hash(h, a[i].atom), a[i].flags);
+    for (sh1 = rt->shape_hash[get_shape_hash(h, rt->shape_hash_bits)]; sh1 != NULL; sh1 = sh1->shape_hash_next) {
+        if (sh1->hash != h || sh1->proto != sh->proto || sh1->prop_count != n || sh1->prop_size != sh->prop_size || sh1->deleted_prop_count != 0)
+            continue;
+        b = get_shape_prop(sh1);
+        for (i = 0; i < n && a[i].atom == b[i].atom && a[i].flags == b[i].flags; i++)
+            ;
+        if (i == n) {
+            p->shape = js_dup_shape(sh1);
+            js_free_shape(rt, sh);
+            js_aot_content_enter(rt, p);
+            return;
+        }
+    }
+    regvm_shape_hashify(rt, sh, false);
+}
+#endif
+
 /* return -1 (exception) or true/false */
 static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
                                    JSValueConst proto_val, bool throw_flag)
@@ -19131,6 +19165,10 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
     sh->proto = proto;
     if (proto)
         js_aot_mark_prototype(ctx->rt, proto);
+#if QJS_REGVM
+    if (!p->is_prototype)
+        js_shape_share(ctx->rt, p);
+#endif
     if (p->is_prototype) {
         /* track modification of Array.prototype */
         if (unlikely(p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]))) {
