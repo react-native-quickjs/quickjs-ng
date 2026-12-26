@@ -3706,6 +3706,7 @@ static JSValue js_create_array(JSContext *ctx, int len, JSValueConst *tab);
 #if QJS_REGVM && !QJS_PACKED_ARRAYS
 static inline JSValue js_young_list(JSContext *ctx, int len, const JSValue *tab);
 #endif
+static JSValue js_empty_result(JSContext *ctx);
 static JSValue js_new_array_room(JSContext *ctx, uint32_t n);
 static bool js_get_fast_array(JSContext *ctx, JSValue obj,
                               JSValue **arrpp, uint32_t *countp);
@@ -104876,7 +104877,7 @@ static JSValue js_own_list(JSContext *ctx, JSObject *p, int kind)
             return JS_UNINITIALIZED;
         n = p->u.array.count;
         if (n == 0)
-            return js_allocate_fast_array(ctx, 0);
+            return js_empty_result(ctx);
         for (i = 0; i < n; i++)
             t[i] = JS_ARR_VALS_RD(p)[i];
         if (kind == JS_ITERATOR_KIND_VALUE)
@@ -104913,7 +104914,7 @@ static JSValue js_own_list(JSContext *ctx, JSObject *p, int kind)
             t[n++] = js_int32(i);
     }
     if (n == 0)
-        return js_allocate_fast_array(ctx, 0);
+        return js_empty_result(ctx);
     if (kind == JS_ITERATOR_KIND_VALUE)
         return js_create_array(ctx, n, vc(t));
     for (i = 0; i < n; i++) {
@@ -104990,7 +104991,7 @@ static JSValue js_object_keys(JSContext *ctx, JSValueConst this_val,
             return r;
         }
         if (cap == 0)
-            return js_allocate_fast_array(ctx, 0);
+            return js_empty_result(ctx);
         r = js_allocate_fast_array(ctx, cap);
         if (JS_IsException(r))
             return r;
@@ -110220,8 +110221,9 @@ static void js_array_iterator_mark(JSRuntime *rt, JSValueConst val,
    the nursery declines. */
 static inline JSValue js_young_list(JSContext *ctx, int len, const JSValue *tab)
 {
-    if (JS_RELAXED_LOAD(y_interp_on) && !y_formless && y_mine(ctx) && len > 0 && len <= JS_YARR_LONG) {
-        JSValue r = js_new_young_array(ctx, tab, len);
+    if (JS_RELAXED_LOAD(y_interp_on) && !y_formless && y_mine(ctx) && len <= JS_YARR_LONG) {
+        JSObject *p = len != 0 ? NULL : js_young_array_cell(ctx, 4 + 1, &js_young_arr_bsi[1], ctx->array_shape, 1, 1, 0);  /* room for one, which it has not */
+        JSValue r = p != NULL ? JS_MKPTR(JS_TAG_OBJECT, p) : len != 0 ? js_new_young_array(ctx, tab, len) : JS_UNINITIALIZED;
 
         if (JS_VALUE_GET_TAG(r) != JS_TAG_UNINITIALIZED)
             return js_young_result(r);
@@ -110229,6 +110231,18 @@ static inline JSValue js_young_list(JSContext *ctx, int len, const JSValue *tab)
     return JS_UNINITIALIZED;
 }
 #endif
+
+/* [], for a builtin to return. */
+static JSValue js_empty_result(JSContext *ctx)
+{
+#if QJS_REGVM && !QJS_PACKED_ARRAYS
+    JSValue r = js_young_list(ctx, 0, NULL);
+
+    if (JS_VALUE_GET_TAG(r) != JS_TAG_UNINITIALIZED)
+        return r;
+#endif
+    return JS_NewArray(ctx);
+}
 
 static JSValue js_create_array(JSContext *ctx, int len, JSValueConst *tab)
 {
