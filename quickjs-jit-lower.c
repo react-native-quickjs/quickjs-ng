@@ -1822,7 +1822,7 @@ static void elem_absent(L *l, LCold *c, const JNode *x)
     ja_cmpmi32(A, JR_S0, lay->off_arr_count, 0);
     ja_jcc(A, JCC_NE, slow);
     if (c->dst >= 0)
-        ja_movi(A, c->dst, JJ_UNDEFINED);
+        ja_movi(A, c->dst, x->aux ? JJ_FALSE : JJ_UNDEFINED);
     ja_jmp(A, c->back);
     ja_bind(A, slow);
 }
@@ -1940,6 +1940,8 @@ static int keep_cold(L *l, LCold *c, const JNode *x, int here)
     case J_GROW: case J_ELEM_OR: case J_SLOT_OR:
         if (x->op == J_ELEM_OR && c->asked)
             elem_absent(l, c, x);
+        if (x->op == J_ELEM_OR && x->aux != 0)
+            return 0;
         if (x->op == J_SLOT_OR && !here && c->dst >= 0 && !l->few && !l->g->cabi && jj_is_const(jj_at(l->g, x->in[1])))
             slot_looked(l, c, x);
         if (!keep_call(l, x->op == J_GROW ? JH_K_GROW : x->op == J_ELEM_OR ? JH_K_ELEM_OR : JH_K_SLOT_OR, x->in, 2, x->op == J_GROW ? x->aux : 0, f))
@@ -2141,7 +2143,7 @@ static void emit_cold(L *l, LCold *c)
         }
         parallel(l, m, 2);
         ja_mov(A, arg_regs[0], JR_CTX);
-        ja_call_helper(A, x->op == J_ELEM_OR ? JH_ELEM_OR : JH_SLOT_OR);
+        ja_call_helper(A, x->op != J_ELEM_OR ? JH_SLOT_OR : x->aux ? JH_HAS_ELEM : JH_ELEM_OR);
         ja_mov(A, JR_S1, JR_RET);
         save_regs(l, g, f, 1);
         tag_of(l, JR_S0, JR_S1);
@@ -4692,7 +4694,10 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
             tag_of(l, JR_S0, t);
             ja_cmpi(A, 0, JR_S0, JJ_TAG_UNINIT);
             ja_jcc(A, JCC_EQ, ok);
-            ja_mov(A, d, t);
+            if (x->aux)
+                ja_movi(A, d, JJ_TRUE);
+            else
+                ja_mov(A, d, t);
         }
         ja_bind(A, ex);
         gput(l, n, d);

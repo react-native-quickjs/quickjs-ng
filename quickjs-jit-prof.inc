@@ -1130,9 +1130,11 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
         JSValue key = s->op == ROP_in ? PREG(v[1]) : PREG(v[2]), o = s->op == ROP_in ? PREG(v[2]) : PREG(v[3]);
 
         k = prof_elem(ctx, o, key, NULL, &cls);
-        if (cls != 0)
+        if (cls == JJ_FB_STRING)
             k |= JF_SHAPE;
         FB_OR(pc, k);
+        if (!(k & JF_SHAPE))
+            news += prof_kind(jf, pc, cls);
         break;
     }
     case ROP_add_imm_s: FB_OR(pc, prof_step(REG_BIN_ADD, PREG(v[1]), v[2])); break;

@@ -3995,6 +3995,9 @@ static uint32_t instance_of(JB *jb, uint32_t a, uint32_t b)
     return jb_check(jb, J_INSTOF, R_BOOL, JT_BOOL, jb_tag(jb, a), q, 0, JX_SHAPE);
 }
 
+static int ta_kind(JB *jb, int cls);
+static uint32_t elem_index(JB *jb, uint32_t k, int fb);
+
 static uint32_t binary(JB *jb, int sub, uint32_t a, uint32_t b)
 {
     uint32_t r;
@@ -4013,6 +4016,26 @@ static uint32_t binary(JB *jb, int sub, uint32_t a, uint32_t b)
             jb->inst->fn->fb[jb->pc + 1] == 0 && jb_virt(jb, b) == NULL) {
             jb_get_element(jb, b, a);
             return jb->dead ? a : jb_bool(jb, 1);
+        }
+        if (sub == REG_BIN_IN && !jb->effect && !(jj_at(jb->g, a)->type & ~JT_NUM) && may_be(jb, b, JT_OBJ) && jb_virt(jb, b) == NULL) {
+            int fb = jb->inst->fn->fb[jb->pc], cls = jb->inst->fn->fb[jb->pc + 1];
+
+            if (!(fb & (JF_SHAPE | JF_TYPE | JF_NONNUM)) &&
+                (cls == 0 || (cls < JJ_FB_BOTH && ta_kind(jb, jb->g->lay->cls_ta_first + cls - 1) != TA_NONE))) {
+                b = jb_obj(jb, b);
+                if (!jb->dead)
+                    a = elem_index(jb, a, fb);
+                if (jb->dead)
+                    return a;
+                if (cls == 0) {
+                    /* holes, or past the end */
+                    jb_check(jb, J_CHECK_ARR, R_NONE, 0, b, JN_NONE, 0, JX_SHAPE);
+                    return jb_check(jb, J_ELEM_OR, R_TAG, JT_BOOL, b, a, 1, JX_SHAPE);
+                }
+                /* a typed array has its elements and never looks further for a number */
+                jb_check(jb, J_CHECK_CLASS, R_NONE, 0, b, JN_NONE, (uint32_t)(jb->g->lay->cls_ta_first + cls - 1), JX_SHAPE);
+                return jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, a, jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, b, JN_NONE, JN_NONE, 0), JN_NONE, JCC_B);
+            }
         }
         args[0] = a;
         args[1] = b;
