@@ -1398,7 +1398,7 @@ static JSValue jh_ctor_done(JSContext *ctx, JSValue obj, JSValue ret)
  * string is a slice of it, so what is appended next only has to be written behind the others. A slice keeps its characters: one that does not
  * end where the buffer does, because something was appended to it before, is copied to a buffer of its own. UNINIT: nothing was done.
  */
-static JSValue jit_str_append(JSContext *ctx, JSString *a, JSValue b)
+static __attribute__((noinline)) JSValue jit_str_append(JSContext *ctx, JSString *a, JSValue b)
 {
     uint8_t tmp[32];
     const uint8_t *s8 = NULL;
@@ -3802,8 +3802,108 @@ static void jh_set_var(JSContext *ctx, JSValue *var_buf, JSValue v, uint64_t off
     set_value(ctx, (JSValue *)((uint8_t *)var_buf + off), js_dup(v));
 }
 
+/* `n` bytes, at least 1, seldom many. */
+static inline __attribute__((always_inline)) void jit_copy_few(uint8_t *d, const uint8_t *s, size_t n)
+{
+    uint64_t x, y;
+    uint32_t u, v;
+
+    if (n > 16) {
+        memcpy(d, s, n);
+    } else if (n >= 8) {
+        memcpy(&x, s, 8);
+        memcpy(&y, s + n - 8, 8);
+        memcpy(d, &x, 8);
+        memcpy(d + n - 8, &y, 8);
+    } else if (n >= 4) {
+        memcpy(&u, s, 4);
+        memcpy(&v, s + n - 4, 4);
+        memcpy(d, &u, 4);
+        memcpy(d + n - 4, &v, 4);
+    } else {
+        d[0] = s[0];
+        d[n >> 1] = s[n >> 1];
+        d[n - 1] = s[n - 1];
+    }
+}
+
+#if !defined(ENABLE_DUMPS)
+/*
+ * The usual case of the function below, without a call: `a` is what the variable holds, a slice that ends where its buffer does; there is room
+ * for `b`, which is as wide; a block for the new slice is free; and the old one only has to be parked. UNINIT: it is another case.
+ */
+static inline __attribute__((always_inline)) JSValue jit_add_quick(JSContext *ctx, JSString *a, JSValue b, JSValue *slot)
+{
+    JSRuntime *rt = ctx->rt;
+    JSMallocState *ms = &rt->malloc_state;
+    JSString *t, *buf, *q;
+    JSStringSlice *sl;
+    JSMallocBlockHeader *h;
+    size_t size = sizeof(JSString) + sizeof(JSStringSlice);
+    uint32_t len = a->len, wide = a->is_wide_char, n, bsi;
+    JSValue r;
+
+    if (JS_VALUE_GET_TAG(b) != JS_TAG_STRING || a->kind != JS_STRING_KIND_SLICE || JS_ARENA_LARGE_BLOCKS_ONLY)
+        return JS_UNINITIALIZED;
+    t = JS_VALUE_GET_STRING(b);
+    n = t->len;
+    sl = (JSStringSlice *)&a[1];
+    buf = sl->parent;
+    if (n == 0 || t->is_wide_char != wide || buf->hash != JIT_GROW_MARK || buf->atom_type != 0 || sl->start != 0 || buf->len != len ||
+        (uint64_t)len + n > buf->hash_next || JS_VALUE_GET_TAG(*slot) != JS_TAG_STRING || JS_VALUE_GET_STRING(*slot) != a ||
+        rt->zct_len >= rt->zct_cap || rt->drc_in_reconcile || rt->gc_phase != JS_GC_PHASE_NONE)
+        return JS_UNINITIALIZED;
+    bsi = arena_size_index_tab[(size + JS_ARENA_ALIGN - 1) / JS_ARENA_ALIGN];
+    q = (JSString *)rt->arena_state.cache[bsi];
+    if (unlikely(q == NULL || ms->malloc_size + size > ms->malloc_limit - 1))
+        return JS_UNINITIALIZED;
+    js_blk_take(&rt->arena_state, bsi, q);
+    h = container_of((void *)q, JSMallocBlockHeader, user_data);
+    h->gc_notrace = 0;
+    h->in_zct = 0;
+    ms->malloc_count++;
+    ms->malloc_size += arena_block_sizes[bsi] - sizeof(JSMallocBlockHeader) + MALLOC_OVERHEAD;
+    js_drc_malloc_pressure(rt);
+
+    jit_copy_few((uint8_t *)&buf[1] + ((size_t)len << wide), strv(t), (size_t)n << wide);
+    buf->len = len + n;
+    JS_REF_COUNT(buf)++;
+    JS_REF_COUNT(q) = 1;
+    q->len = len + n;
+    q->is_wide_char = wide;
+    q->hash = 0;
+    q->kind = JS_STRING_KIND_SLICE;
+    q->atom_type = 0;
+    q->hash_next = 0;
+    ((JSStringSlice *)&q[1])->parent = buf;
+    ((JSStringSlice *)&q[1])->start = 0;
+    r = JS_MKPTR(JS_TAG_STRING, q);
+    y_slot_touch(slot);
+    if (--JS_REF_COUNT(a) == 0 && !JS_GC_IN_ZCT(a)) {
+        JS_GC_IN_ZCT(a) = 1;
+        rt->zct[rt->zct_len++] = *slot;
+    }
+    *slot = r;
+    return r;
+}
+#endif
+
+static __attribute__((noinline)) JSValue jit_add_var_slow(JSContext *ctx, JSValue a, JSValue b, JSValue *slot);
 /* `v += b`, where `a` is what the variable at `slot` held when it was read. */
 static JSValue jh_add_var(JSContext *ctx, JSValue a, JSValue b, JSValue *slot)
+{
+#if !defined(ENABLE_DUMPS)
+    if (likely(JS_VALUE_GET_TAG(a) == JS_TAG_STRING)) {
+        JSValue r = jit_add_quick(ctx, JS_VALUE_GET_STRING(a), b, slot);
+
+        if (likely(!JS_IsUninitialized(r)))
+            return r;
+    }
+#endif
+    return jit_add_var_slow(ctx, a, b, slot);
+}
+
+static JSValue jit_add_var_slow(JSContext *ctx, JSValue a, JSValue b, JSValue *slot)
 {
     JSValue r;
 

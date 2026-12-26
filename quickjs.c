@@ -34743,9 +34743,10 @@ typedef struct JSLookEntry {
 #define JS_LOOK_BITS 11
 #define JS_LOOK_MAX_DEPTH 32
 
+/* Both are products, whose upper bits depend on all of what went in; the lower ones are the same for many shapes. */
 static inline uint32_t js_look_slot(JSShape *sh, JSAtom atom)
 {
-    return (sh->hash ^ (uint32_t)atom * 2654435761u) & ((1u << JS_LOOK_BITS) - 1);
+    return (sh->hash ^ (uint32_t)atom * 2654435761u) >> (32 - JS_LOOK_BITS);
 }
 
 static __attribute__((noinline)) JSLookEntry *js_look_fill(JSRuntime *rt, JSObject *p, JSAtom atom)
@@ -35089,7 +35090,9 @@ regvm_pic_install(rt, &pic[s2], &b->regvm_pic_holder[s2],
  * A property read on a string primitive, such as `"abc".charCodeAt`. The
  * receiver has no shape for the per-site cache to key on. A string's own
  * properties are `length` and its indices, both excluded here; this answers
- * the case of an own plain data slot of String.prototype.
+ * the case of an own plain data slot of String.prototype, and that of a name
+ * which String.prototype does not have and Object.prototype has as a plain
+ * data slot or not at all, as `$$typeof` of a text.
  *
  * The runtime keeps one hint per atom bucket: the slot index the atom had last
  * time, re-proved against the prototype's current shape on every use, so a
@@ -35102,7 +35105,16 @@ regvm_string_proto_fill(JSContext *ctx, JSObject *p, JSAtom atom, JSValue *out)
     JSShapeProperty *prs = find_own_property(&pr, p, atom);
     unsigned h = atom & (JS_STRPROTO_HINTS - 1);
 
-    if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
+    if (!prs) {
+        JSObject *o = p->shape->proto;
+        JSLookEntry *e = o != NULL ? js_look(ctx->rt, o, atom) : NULL;
+
+        if (e == NULL || e->kind == JS_LOOK_GETTER)
+            return 0;
+        *out = e->kind == JS_LOOK_DATA ? js_dup(js_look_prop(e, o)->u.value) : JS_UNDEFINED;
+        return 1;
+    }
+    if ((prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
         return 0;
     ctx->rt->strproto_hint[h].atom = atom;
     ctx->rt->strproto_hint[h].idx = (uint32_t)(pr - p->prop);
