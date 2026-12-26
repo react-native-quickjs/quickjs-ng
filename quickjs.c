@@ -1860,7 +1860,6 @@ struct JSContext {
     double time_origin;
 
     uint64_t random_state;
-    uint32_t hash_seed;
 
     /* when the counter reaches zero, JSRutime.interrupt_handler is called */
     int interrupt_counter;
@@ -3539,6 +3538,33 @@ static JSValue js_object_defineProperty(JSContext *ctx, JSValueConst this_val,
                                         int argc, JSValueConst *argv, int magic);
 static uint64_t xorshift64star(uint64_t *pstate);
 
+/* The keys of the hashes, for all runtimes: without them, names and numbers that share a hash could be worked out and sent to a program. */
+static struct {
+    uint64_t odd;               /* times a number */
+    uint64_t add[2], mul[4];    /* the ends of texts; the factors are odd */
+    uint64_t point, point2;     /* and what is before: where the polynomial is evaluated, and its square modulo 2^61 - 1 */
+} js_hash_key;
+#if JS_HAVE_THREADS
+static js_once_t js_hash_once = JS_ONCE_INIT;
+#endif
+
+/* The lower half of the product, the upper one in *hi. */
+static inline uint64_t js_mul128(uint64_t a, uint64_t b, uint64_t *hi)
+{
+#if defined(__SIZEOF_INT128__)
+    unsigned __int128 x = (unsigned __int128)a * b;
+
+    *hi = (uint64_t)(x >> 64);
+    return (uint64_t)x;
+#else
+    uint64_t a0 = (uint32_t)a, a1 = a >> 32, b0 = (uint32_t)b, b1 = b >> 32;
+    uint64_t x = a0 * b0, y = a1 * b0 + (x >> 32), z = a0 * b1 + (uint32_t)y;
+
+    *hi = a1 * b1 + (y >> 32) + (z >> 32);
+    return z << 32 | (uint32_t)x;
+#endif
+}
+
 static void (*js_random_source)(void *opaque, void *buf, size_t len);
 static void *js_random_opaque;
 
@@ -3554,6 +3580,22 @@ static void js_random_bytes(void *buf, size_t len)
         js_random_source(js_random_opaque, buf, len);
     else
         js__random_bytes(buf, len);
+}
+
+static void js_hash_init(void)
+{
+    const uint64_t m61 = ((uint64_t)1 << 61) - 1;
+    uint64_t lo, hi, x;
+    int i;
+
+    js_random_bytes(&js_hash_key, sizeof(js_hash_key));
+    js_hash_key.odd |= 1;
+    for (i = 0; i < 4; i++)
+        js_hash_key.mul[i] |= 1;
+    js_hash_key.point = js_hash_key.point % (m61 - 2) + 2;
+    lo = js_mul128(js_hash_key.point, js_hash_key.point, &hi);
+    x = (lo & m61) + (hi << 3 | lo >> 61);
+    js_hash_key.point2 = x >= m61 ? x - m61 : x;
 }
 
 typedef enum JSStrictEqModeEnum {
@@ -5607,6 +5649,12 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     init_list_head(&rt->string_list);
 #endif
 
+#if JS_HAVE_THREADS
+    js_once(&js_hash_once, js_hash_init);
+#else
+    if (js_hash_key.odd == 0)
+        js_hash_init();
+#endif
     if (JS_InitAtoms(rt))
         goto fail;
 
@@ -7448,7 +7496,6 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     // the state must be non zero
     if (ctx->random_state == 0)
         ctx->random_state = 1;
-    ctx->hash_seed = xorshift64star(&ctx->random_state);
 
     if (JS_AddIntrinsicBasicObjects(ctx)) {
         JS_FreeValue(ctx, JS_GetException(ctx)); /* nobody can ask for it */
@@ -8509,53 +8556,200 @@ static inline bool is_num_string(uint32_t *pval, JSString *p)
     }
 }
 
-/* XXX: could use faster version ? */
-static inline uint32_t hash_string8(const uint8_t *str, size_t len, uint32_t h)
+/* Reads 1 to 8 characters of one byte, from text that is kept in one or in two bytes for each. */
+static inline __attribute__((always_inline)) uint32_t js_text4(const void *p, size_t i, bool wide)
 {
-    size_t i;
+    uint64_t x;
 
-    for(i = 0; i < len; i++)
-        h = h * 263 + str[i];
-    return h ^ hash32(len);
+    if (!wide)
+        return get_u32((const uint8_t *)p + i);
+    x = get_u64((const uint8_t *)p + 2 * i);
+    x = (x | x >> 8) & 0x0000ffff0000ffff;
+    return (uint32_t)(x | x >> 16);
 }
 
-static inline uint32_t hash_string16(const uint16_t *str,
-                                     size_t len, uint32_t h)
+static inline __attribute__((always_inline)) uint64_t js_text8(const void *p, size_t i, bool wide)
 {
+    if (!wide)
+        return get_u64((const uint8_t *)p + i);
+    if (is_be())
+        return (uint64_t)js_text4(p, i, wide) << 32 | js_text4(p, i + 4, wide);
+    return js_text4(p, i, wide) | (uint64_t)js_text4(p, i + 4, wide) << 32;
+}
+
+static inline __attribute__((always_inline)) uint32_t js_text1(const void *p, size_t i, bool wide)
+{
+    return wide ? ((const uint16_t *)p)[i] : ((const uint8_t *)p)[i];
+}
+
+/*
+ * The hash of a text. Without the keys nobody can work out texts that share one:
+ *   - 14 bytes at a time are two terms of a polynomial modulo 2^61 - 1 at a secret point, for which two texts of n bytes agree in at most n / 7
+ *     of the 2^61 points;
+ *   - the last 16 bytes, or all of a short text, are multiplied with one another after a key was added to each half (NH);
+ *   - and what came out is added up, each part times a key of its own.
+ */
+static inline __attribute__((always_inline)) uint64_t js_hash_step(uint64_t s, const void *p, size_t i, bool wide)
+{
+    const uint64_t m = ((uint64_t)1 << 56) - 1, m61 = ((uint64_t)1 << 61) - 1;
+    uint64_t a, b, lo, hi, lo1, hi1;
+
+    a = js_text8(p, i, wide);
+    b = js_text8(p, i + 7, wide);
+    if (is_be())
+        a >>= 8, b >>= 8;
+    lo = js_mul128(s + (a & m), js_hash_key.point2, &hi);
+    lo1 = js_mul128(b & m, js_hash_key.point, &hi1);
+    lo += lo1;
+    hi += hi1 + (lo < lo1);
+    s = (lo & m61) + (hi << 3 | lo >> 61);
+    return (s & m61) + (s >> 61);
+}
+
+static inline __attribute__((always_inline)) uint32_t js_hash_end(uint64_t s, const void *p, size_t len, uint64_t what, bool wide)
+{
+    uint64_t a, b, lo, hi;
+
+    if (len >= 8)
+        a = js_text8(p, 0, wide), b = js_text8(p, len - 8, wide);
+    else if (len >= 4)
+        a = js_text4(p, 0, wide), b = js_text4(p, len - 4, wide);
+    else if (len > 0)
+        a = js_text1(p, 0, wide) | js_text1(p, len >> 1, wide) << 8 | js_text1(p, len - 1, wide) << 16, b = 0;
+    else
+        a = b = 0;
+    lo = js_mul128(a + js_hash_key.add[0], b + js_hash_key.add[1], &hi);
+    return (uint32_t)((lo * js_hash_key.mul[0] + hi * js_hash_key.mul[1] + s * js_hash_key.mul[2] + what * js_hash_key.mul[3]) >> 32);
+}
+
+static inline __attribute__((always_inline)) uint32_t js_hash_text(const void *p, size_t len, uint64_t what, bool wide)
+{
+    uint64_t s = 0;
     size_t i;
 
-    for(i = 0; i < len; i++)
-        h = h * 263 + str[i];
-    return h ^ hash32(len);
+    if (likely(len <= 16))
+        return js_hash_end(0, p, len, what, wide);
+    for (i = 0; len - i > 16; i += 14)
+        s = js_hash_step(s, p, i, wide);
+    return js_hash_end(s, (const uint8_t *)p + ((len - 16) << wide), 16, what, wide);
+}
+
+/* What tells texts of other lengths apart, those with characters above 0xff, and the kinds of atoms. */
+static inline uint64_t js_hash_what(size_t len, bool high, uint32_t h)
+{
+    return (uint64_t)len | (uint64_t)high << 40 | (uint64_t)h << 41;
+}
+
+static inline uint32_t hash_string8(const uint8_t *str, size_t len, uint32_t h)
+{
+    return js_hash_text(str, len, js_hash_what(len, false, h), false);
+}
+
+static bool js_all_low(const uint16_t *str, size_t len)
+{
+    size_t i;
+    uint32_t c = 0;
+
+    for (i = 0; i < len && c < 0x100; i++)
+        c |= str[i];
+    return c < 0x100;
+}
+
+/* the same as for a string of 8 bit characters when it has no others */
+static no_inline uint32_t hash_string16(const uint16_t *str, size_t len, uint32_t h)
+{
+    if (js_all_low(str, len))
+        return js_hash_text(str, len, js_hash_what(len, false, h), true);
+    return js_hash_text(str, len * 2, js_hash_what(len, true, h), false);
 }
 
 static uint32_t hash_string(JSString *str, uint32_t h)
 {
-    if (str->is_wide_char)
-        h = hash_string16(str16(str), str->len, h);
-    else
-        h = hash_string8(str8(str), str->len, h);
-    return h;
+    if (unlikely(str->is_wide_char))
+        return hash_string16(str16(str), str->len, h);
+    return hash_string8(str8(str), str->len, h);
 }
 
-static uint32_t hash_string_rope_chars(JSValueConst val, uint32_t h)
+typedef struct JSRopeHash {
+    uint64_t s;
+    size_t len;         /* bytes of the text */
+    size_t at;          /* where the next step begins */
+    uint32_t from;      /* what the buffer begins with */
+    uint32_t n;         /* bytes in the buffer */
+    bool high;
+    uint8_t buf[1024];
+} JSRopeHash;
+
+static bool js_rope_all_low(JSValueConst val)
 {
     if (JS_VALUE_GET_TAG(val) == JS_TAG_STRING) {
         JSString *p = JS_VALUE_GET_STRING(val);
-
-        /* without the length of the piece, which hash_string mixes in at the end */
-        return hash_string(p, h) ^ hash32(p->len);
+        return !p->is_wide_char || js_all_low(str16(p), p->len);
     } else {
         JSStringRope *r = JS_VALUE_GET_STRING_ROPE(val);
-        h = hash_string_rope_chars(r->left, h);
-        return hash_string_rope_chars(r->right, h);
+        return js_rope_all_low(r->left) && js_rope_all_low(r->right);
+    }
+}
+
+/* The steps for which the buffer has the bytes. The 16 bytes before the next one stay, for the end of the text. */
+static void js_rope_hash_steps(JSRopeHash *t)
+{
+    uint32_t i = (uint32_t)(t->at - t->from), k;
+
+    for (; t->len - t->at > 16 && i + 16 <= t->n; i += 14, t->at += 14)
+        t->s = js_hash_step(t->s, t->buf, i, false);
+    if (i > 16) {
+        k = i - 16;
+        memmove(t->buf, t->buf + k, t->n - k);
+        t->from += k;
+        t->n -= k;
+    }
+}
+
+static void js_rope_hash_add(JSRopeHash *t, JSValueConst val)
+{
+    if (JS_VALUE_GET_TAG(val) == JS_TAG_STRING) {
+        JSString *p = JS_VALUE_GET_STRING(val);
+        uint32_t i, k, n;
+
+        for (i = 0; i < p->len; i += n) {
+            if (t->n + 2 > sizeof(t->buf))
+                js_rope_hash_steps(t);
+            n = min_uint32(p->len - i, (uint32_t)(sizeof(t->buf) - t->n) >> t->high);
+            if (t->high && p->is_wide_char) {
+                memcpy(t->buf + t->n, str16(p) + i, n * 2);
+            } else if (t->high) {
+                for (k = 0; k < n; k++)
+                    put_u16(t->buf + t->n + 2 * k, str8(p)[i + k]);
+            } else if (p->is_wide_char) {
+                for (k = 0; k < n; k++)
+                    t->buf[t->n + k] = (uint8_t)str16(p)[i + k];
+            } else {
+                memcpy(t->buf + t->n, str8(p) + i, n);
+            }
+            t->n += n << t->high;
+        }
+    } else {
+        JSStringRope *r = JS_VALUE_GET_STRING_ROPE(val);
+        js_rope_hash_add(t, r->left);
+        js_rope_hash_add(t, r->right);
     }
 }
 
 /* the hash_string of the rope's text */
 static uint32_t hash_string_rope(JSValueConst val, uint32_t h)
 {
-    return hash_string_rope_chars(val, h) ^ hash32(JS_VALUE_GET_STRING_ROPE(val)->len);
+    uint32_t len = JS_VALUE_GET_STRING_ROPE(val)->len;
+    JSRopeHash t;
+
+    t.high = !js_rope_all_low(val);
+    t.len = (size_t)len << t.high;
+    t.s = t.at = 0;
+    t.from = t.n = 0;
+    js_rope_hash_add(&t, val);
+    js_rope_hash_steps(&t);
+    len = t.len < 16 ? (uint32_t)t.len : 16;
+    return js_hash_end(t.s, t.buf + t.n - len, len, js_hash_what(t.len >> t.high, t.high, h), false);
 }
 
 static __maybe_unused void JS_DumpString(JSRuntime *rt, JSString *p)
@@ -8930,7 +9124,6 @@ static JSAtom __JS_NewAtomInit(JSRuntime *rt, const char *str, int len,
 }
 
 // XXX: `str` must be raw 8-bit contents. No UTF-8 encoded strings
-/* `h` is hash_string8 of the characters, from JS_ATOM_TYPE_STRING. */
 /* memcmp(a, b, len) == 0, for names: most are short */
 static inline bool js_same_bytes(const uint8_t *a, const uint8_t *b, size_t len)
 {
@@ -8945,6 +9138,24 @@ static inline bool js_same_bytes(const uint8_t *a, const uint8_t *b, size_t len)
     return len == 0 || *a == *b;
 }
 
+/* No byte is 0x80 or more. */
+static inline bool js_all_ascii(const uint8_t *p, size_t len)
+{
+    uint64_t x = 0;
+    size_t i;
+
+    if (len >= 8) {
+        for (i = 0; i + 8 < len; i += 8)
+            x |= get_u64(p + i);
+        x |= get_u64(p + len - 8);
+    } else {
+        for (i = 0; i < len; i++)
+            x |= p[i];
+    }
+    return (x & 0x8080808080808080) == 0;
+}
+
+/* `h` is hash_string8 of the characters, from JS_ATOM_TYPE_STRING. */
 static inline JSAtom js_find_atom_hashed(JSRuntime *rt, const char *str, size_t len, uint32_t h)
 {
     uint32_t h1, i;
@@ -9089,17 +9300,9 @@ JSAtom JS_NewAtomLen(JSContext *ctx, const char *str, size_t len)
     JSValue val;
 
     if (len == 0 || !is_digit(*str)) {
-        uint32_t h = JS_ATOM_TYPE_STRING;
-        uint8_t all = 0;
-        size_t i;
-
-        /* the hash of hash_string8. Only the bytes of an ASCII name are its characters. */
-        for (i = 0; i < len; i++) {
-            h = h * 263 + (uint8_t)str[i];
-            all |= (uint8_t)str[i];
-        }
-        if (likely(all < 0x80)) {
-            JSAtom atom = js_find_atom_hashed(ctx->rt, str, len, h ^ hash32(len));
+        /* Only the bytes of an ASCII name are its characters. */
+        if (likely(js_all_ascii((const uint8_t *)str, len))) {
+            JSAtom atom = __JS_FindAtom(ctx->rt, str, len, JS_ATOM_TYPE_STRING);
             if (atom)
                 return atom;
         }
@@ -11196,18 +11399,20 @@ static int init_shape_hash(JSRuntime *rt)
 /* The shape property hash bucket of an atom. A string or symbol atom is a
    sequential table index and spreads over the buckets as it is; only an
    integer atom, whose payload is the number itself, can collide on its low
-   bits (multiples of a power of two), so only it is multiplied. This keeps
-   the common lookup to a mask. */
+   bits (multiples of a power of two), so only it is multiplied, by a secret
+   number: which others share its bucket cannot be worked out. This keeps the
+   common lookup to a mask. */
 static inline __attribute__((always_inline)) uintptr_t hash_atom(JSAtom atom, uintptr_t mask)
 {
     if (likely(!(atom & JS_ATOM_TAG_INT)))
         return (uintptr_t)atom & mask;
-    return hash_uintptr(atom) >> (1 + clz_uintptr(mask + 1));
+    return (uintptr_t)((uint64_t)atom * js_hash_key.odd >> (1 + clz64((uint64_t)mask + 1)));
 }
 
-static uint32_t shape_hash(uint32_t h, uint32_t val)
+/* The hash of a shape with the hash `h` and one more property. The keys keep anybody from working out names that lead to the same one. */
+static inline uint32_t shape_hash(uint32_t h, JSAtom atom, uint32_t flags)
 {
-    return hash32(h + val);
+    return (uint32_t)((((uint64_t)h << 32 | atom) + js_hash_key.add[0]) * (js_hash_key.odd + ((uint64_t)flags << 1)) >> 32);
 }
 
 /* truncate the shape hash to 'hash_bits' bits */
@@ -11218,11 +11423,7 @@ static uint32_t get_shape_hash(uint32_t h, int hash_bits)
 
 static uint32_t shape_initial_hash(JSObject *proto)
 {
-    uint32_t h;
-    h = shape_hash(1, (uintptr_t)proto);
-    if (sizeof(proto) > 4)
-        h = shape_hash(h, (uint64_t)(uintptr_t)proto >> 32);
-    return h;
+    return shape_hash((uint32_t)(uintptr_t)proto, (uint32_t)((uint64_t)(uintptr_t)proto >> 32), 0);
 }
 
 static int resize_shape_hash(JSRuntime *rt, int new_shape_hash_bits)
@@ -12563,7 +12764,7 @@ static int add_shape_property(JSContext *ctx, JSShape **psh,
     /* update the shape hash */
     if (sh->is_hashed) {
         js_shape_hash_unlink(rt, sh);
-        new_shape_hash = shape_hash(shape_hash(sh->hash, atom), prop_flags);
+        new_shape_hash = shape_hash(sh->hash, atom, prop_flags);
     }
 
     if (unlikely(sh->prop_count >= sh->prop_size)) {
@@ -12624,8 +12825,7 @@ static JSShape *find_hashed_shape_prop(JSRuntime *rt, JSShape *sh,
     uint32_t h, h1, i, n;
 
     h = sh->hash;
-    h = shape_hash(h, atom);
-    h = shape_hash(h, prop_flags);
+    h = shape_hash(h, atom, prop_flags);
     h1 = get_shape_hash(h, rt->shape_hash_bits);
     for(sh1 = rt->shape_hash[h1]; sh1 != NULL; sh1 = sh1->shape_hash_next) {
         /* we test the hash first so that the rest is done only if the
@@ -19085,7 +19285,7 @@ static void js_shape_share(JSRuntime *rt, JSObject *p)
         return;
     h = shape_initial_hash(sh->proto);
     for (i = 0; i < n; i++)
-        h = shape_hash(shape_hash(h, a[i].atom), a[i].flags);
+        h = shape_hash(h, a[i].atom, a[i].flags);
     for (sh1 = rt->shape_hash[get_shape_hash(h, rt->shape_hash_bits)]; sh1 != NULL; sh1 = sh1->shape_hash_next) {
         if (sh1->hash != h || sh1->proto != sh->proto || sh1->prop_count != n || sh1->prop_size != sh->prop_size || sh1->deleted_prop_count != 0)
             continue;
@@ -34775,7 +34975,7 @@ static void regvm_shape_hashify(JSRuntime *rt, JSShape *sh, bool copy)
     h = shape_initial_hash(sh->proto);
     for (i = 0; i < sh->prop_count; i++) {
         JSShapeProperty *pr = get_shape_prop(sh) + i;
-        h = shape_hash(shape_hash(h, pr->atom), pr->flags);
+        h = shape_hash(h, pr->atom, pr->flags);
     }
     sh->hash = h;
     sh->is_hashed = true;
@@ -57103,7 +57303,7 @@ static bool js_shape_try_hash(JSContext *ctx, JSShape *sh)
     pr = get_shape_prop(sh);
     h = shape_initial_hash(sh->proto);
     for (i = 0; i < sh->prop_count; i++)
-        h = shape_hash(shape_hash(h, pr[i].atom), pr[i].flags);
+        h = shape_hash(h, pr[i].atom, pr[i].flags);
     if (2 * (rt->shape_hash_count + 1) > rt->shape_hash_size)
         resize_shape_hash(rt, rt->shape_hash_bits + 1);
     sh->hash = h;
@@ -60958,7 +61158,6 @@ static __exception int next_token(JSParseState *s)
         {
             /* one of ASCII characters only is looked up in place */
             const uint8_t *q = p;
-            uint32_t h = JS_ATOM_TYPE_STRING;
 
 #ifdef JS_SIMD
             atom = js_parse_name(s, p, &q);
@@ -60968,10 +61167,10 @@ static __exception int next_token(JSParseState *s)
             }
 #endif
             do {
-                h = h * 263 + *q++;
+                q++;
             } while (lre_is_id_continue_byte(*q));
             if (likely(*q < 0x80 && *q != '\\')) {
-                atom = js_find_atom_hashed(s->ctx->rt, (const char *)p, q - p, h ^ hash32(q - p));
+                atom = __JS_FindAtom(s->ctx->rt, (const char *)p, q - p, JS_ATOM_TYPE_STRING);
                 if (unlikely(atom == JS_ATOM_NULL))
                     atom = JS_NewAtomLen(s->ctx, (const char *)p, q - p);
                 p = q;
@@ -106385,7 +106584,7 @@ static int js_object_seal_shape(JSContext *ctx, JSObject *p, int freeze_flag)
             JS_AtomGetKind(ctx, pr[i].atom) == JS_ATOM_KIND_PRIVATE)
             return 0;
         change |= pr[i].flags ^ SEAL_FLAGS(pr[i].flags);
-        h = shape_hash(shape_hash(h, pr[i].atom), SEAL_FLAGS(pr[i].flags));
+        h = shape_hash(h, pr[i].atom, SEAL_FLAGS(pr[i].flags));
     }
     if (!change)
         return 1;
@@ -120826,7 +121025,7 @@ static int json_parse_record_resize_hash(JSContext *ctx, JSONParseRecordObject *
     }
     for(i = 0; i < po->count; i++) {
         e = &po->entries[i];
-        h = e->atom & (po->hash_size - 1);
+        h = hash_atom(e->atom, po->hash_size - 1);
         e->hash_next = po->hash_table[h];
         po->hash_table[h] = i;
     }
@@ -120856,7 +121055,7 @@ static JSONParseRecord *json_parse_record_add(JSContext *ctx, JSONParseRecord *p
     pr1 = &e->parse_record;
     pr1->value = JS_UNDEFINED;
     if (po->hash_size != 0) {
-        h = key & (po->hash_size - 1);
+        h = hash_atom(key, po->hash_size - 1);
         e->hash_next = po->hash_table[h];
         po->hash_table[h] = po->count - 1;
     }
@@ -120875,7 +121074,7 @@ static JSONParseRecord *json_parse_record_find(JSONParseRecord *pr, JSAtom key)
                 return &po->entries[i].parse_record;
         }
     } else {
-        h = key & (po->hash_size - 1);
+        h = hash_atom(key, po->hash_size - 1);
         i = po->hash_table[h];
         while (i != -1) {
             e = &po->entries[i];
@@ -124623,17 +124822,14 @@ static JSValueConst map_normalize_key_const(JSContext *ctx, JSValueConst key)
     return safe_const(map_normalize_key(ctx, unsafe_unconst(key)));
 }
 
-/* splitmix64 finalizer. Bucket selection is `h & (size-1)`, so every input
-   bit must reach the low bits: small integers as doubles and aligned heap
-   pointers are dominated by trailing zeros. */
-static inline uint64_t map_hash_mix64(uint64_t x)
+/* The hash of the bits of a double. Both halves of the product are used: numbers that end in zeros differ in the upper one only, neighbours in
+   the lower one. */
+static inline uint32_t map_hash_bits(uint64_t x)
 {
-    x ^= x >> 30;
-    x *= UINT64_C(0xbf58476d1ce4e5b9);
-    x ^= x >> 27;
-    x *= UINT64_C(0x94d049bb133111eb);
-    x ^= x >> 31;
-    return x;
+    uint64_t lo, hi;
+
+    lo = js_mul128(x + js_hash_key.add[0], js_hash_key.odd, &hi);
+    return (uint32_t)(lo >> 32) ^ (uint32_t)hi;
 }
 
 /* The hash of an object or symbol, which is its address: the upper half of the product depends on all bits that tell addresses apart. */
@@ -124642,11 +124838,11 @@ static inline uint32_t map_hash_ptr(const void *p)
     return (uint32_t)(((uint64_t)(uintptr_t)p * UINT64_C(0x9e3779b97f4a7c15)) >> 32);
 }
 
-/* The hash of an int32 key, and of a double with the value of one. The product by an odd number
-   spreads neighbours over the low bits, the shift brings down the bits of keys with a common power of two. */
+/* The hash of an int32 key, and of a double with the value of one: the upper half of the product by a secret odd number. The lower half would not
+   do, numbers that end in the same bits do so in it as well, whatever the number is. */
 static inline uint32_t map_hash_int(int32_t v)
 {
-    uint32_t h = (uint32_t)v * 0x9e3779b1u;
+    uint32_t h = (uint32_t)((uint64_t)(uint32_t)v * js_hash_key.odd >> 32);
     return h ^ (h >> 15);
 }
 
@@ -124715,14 +124911,14 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
         if (d >= INT32_MIN && d <= INT32_MAX && (double)(int32_t)d == d)
             h = map_hash_int((int32_t)d);
         else
-            h = (uint32_t)map_hash_mix64(u.u64);
+            h = map_hash_bits(u.u64);
         tag = JS_TAG_FLOAT64;
         break;
     default:
         h = 0;
         break;
     }
-    return h ^ ctx->hash_seed ^ hash32(tag);
+    return h ^ hash32(tag);
 }
 
 /* A key that is no int, and an int that a double may stand for. */
@@ -124739,7 +124935,7 @@ static __attribute__((noinline)) JSMapRecord *map_find_same(JSContext *ctx, JSMa
 static inline __attribute__((always_inline)) JSMapRecord *map_find_int(JSContext *ctx, JSMapState *s, JSValueConst key)
 {
     int32_t v = JS_VALUE_GET_INT(key);
-    uint32_t h = map_hash_int(v) ^ ctx->hash_seed ^ hash32(JS_TAG_FLOAT64);     /* map_hash_key of an int */
+    uint32_t h = map_hash_int(v) ^ hash32(JS_TAG_FLOAT64);     /* map_hash_key of an int */
 
     MAP_EACH(s, h, mr, {
         if (unlikely(JS_VALUE_GET_TAG(mr->key) != JS_TAG_INT))
@@ -124753,7 +124949,7 @@ static inline __attribute__((always_inline)) JSMapRecord *map_find_int(JSContext
 /* map_find_record of an object: the same one and nothing else. */
 static inline __attribute__((always_inline)) JSMapRecord *map_find_object(JSContext *ctx, JSMapState *s, JSValueConst key)
 {
-    uint32_t h = map_hash_ptr(JS_VALUE_GET_PTR(key)) ^ ctx->hash_seed ^ hash32(JS_TAG_OBJECT);     /* map_hash_key of an object */
+    uint32_t h = map_hash_ptr(JS_VALUE_GET_PTR(key)) ^ hash32(JS_TAG_OBJECT);     /* map_hash_key of an object */
 
     MAP_EACH(s, h, mr, {
 #if QJS_NAN_BOXING64
@@ -124771,7 +124967,7 @@ static inline __attribute__((always_inline)) JSMapRecord *map_find_object(JSCont
 static __attribute__((noinline)) JSMapRecord *map_find_string(JSContext *ctx, JSMapState *s, JSValueConst key)
 {
     JSString *p = JS_VALUE_GET_STRING(key);
-    uint32_t h = map_hash_string(p) ^ ctx->hash_seed ^ hash32(JS_TAG_STRING);       /* map_hash_key of a string */
+    uint32_t h = map_hash_string(p) ^ hash32(JS_TAG_STRING);       /* map_hash_key of a string */
 
     MAP_EACH(s, h, mr, {
         if (likely(JS_VALUE_GET_TAG(mr->key) == JS_TAG_STRING)) {
