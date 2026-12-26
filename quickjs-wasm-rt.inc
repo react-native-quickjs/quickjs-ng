@@ -116,6 +116,7 @@ typedef struct JWGlobal { uint64_t v, high /* of a vector */; JSValue hold; JWVa
 typedef struct JWTag {
     uint32_t refs;                  /* its object, the instances, the exceptions */
     uint32_t np, words;             /* a vector has two */
+    uint32_t sig;                   /* its type, as the runtime knows it */
     void *link;                     /* its object, not counted */
     JWVal v[];                      /* the types of its values */
 } JWTag;
@@ -2365,7 +2366,7 @@ static void jwh_GLOBAL_SET(JWInstance *in, uint32_t i, uint64_t v)
 
 /* ---- exceptions ---- */
 
-static JWTag *jw_tag_new(JSContext *ctx, const JWVal *v, uint32_t n)
+static JWTag *jw_tag_new(JSContext *ctx, const JWVal *v, uint32_t n, uint32_t sig)
 {
     JWTag *t = js_malloc(ctx, sizeof(*t) + n * sizeof(*v));
     uint32_t i;
@@ -2382,6 +2383,7 @@ static JWTag *jw_tag_new(JSContext *ctx, const JWVal *v, uint32_t n)
     return t;
 }
 static void jw_tag_put(JSRuntime *rt, JWTag *t)
+    t->sig = sig;
 {
     if (t != NULL && --t->refs == 0)
         js_free_rt(rt, t);
@@ -2645,6 +2647,25 @@ static void jw_owner_put(JSRuntime *rt, JWOwner *own)
         return;
     js_free_rt(rt, own->in);
     js_free_rt(rt, own);
+}
+
+/* The tag that JavaScript makes: its type is a function type that was defined on its own. */
+static JWTag *jw_tag_of(JSContext *ctx, JWVal *v, uint32_t n)
+{
+    JWType type = { .np = n, .v = v, .ngroup = 1, .kind = JWT_FUNCREF };
+    JWModule m;
+    JWTag *t;
+
+    memset(&m, 0, sizeof(m));
+    m.types = &type;
+    m.ntypes = 1;
+    if (jw_sigs(ctx->rt, &m)) {
+        JS_ThrowOutOfMemory(ctx);
+        return NULL;
+    }
+    t = jw_tag_new(ctx, v, n, m.sigs[0]);
+    free(m.sigs);
+    return t;
 }
 
 static void js_wasm_instance_finalizer(JSRuntime *rt, JSValueConst val)
@@ -3090,11 +3111,10 @@ static int jw_check_import(JSContext *ctx, const JWModule *m, uint32_t i, JSValu
     }
     case JWK_TAG: {
         const JWTag *g = JS_GetOpaque(v, st->cls[JO_TAG]);
-        const JWType *w = st->sigs[m->sigs[m->tags[im->idx]]];
 
         if (g == NULL)
             bad = "tag import requires a WebAssembly.Tag";
-        else if (g->np != w->np || (w->np != 0 && memcmp(g->v, w->v, w->np * sizeof(JWVal)) != 0))
+        else if (g->sig != m->sigs[m->tags[im->idx]])
             bad = "imported tag does not match the expected type";
         break;
     }
@@ -3547,9 +3567,10 @@ static JSValue jw_instantiate(JSContext *ctx, JWModule *m, JSValueConst imports,
             goto fail;
     }
     for (i = m->nimptags; i < m->ntags; i++) {
-        const JWType *t = rt->wasm->sigs[m->sigs[m->tags[i]]];
+        uint32_t sig = m->sigs[m->tags[i]];
+        const JWType *t = rt->wasm->sigs[sig];
 
-        if ((own->tags[i] = jw_tag_new(ctx, t->v, t->np)) == NULL)
+        if ((own->tags[i] = jw_tag_new(ctx, t->v, t->np, sig)) == NULL)
             goto fail;
     }
     /* what constant expressions make is kept until the end, as in a call */
@@ -4335,7 +4356,7 @@ static JSValue js_wasm_tag_ctor(JSContext *ctx, JSValueConst new_target, int arg
         types[i] = (JWVal)type;
     }
     if (types != NULL && i == n)
-        t = jw_tag_new(ctx, types, n);
+        t = jw_tag_of(ctx, types, n);
     js_free(ctx, types);
     JS_FreeValue(ctx, a);
     if (t == NULL)
@@ -4640,7 +4661,7 @@ int JS_AddIntrinsicWebAssembly(JSContext *ctx)
             JS_DefinePropertyValueStr(ctx, ns, errors[i].name, v, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0)
             goto fail;
     }
-    if (rt->wasm->jstag == NULL && (rt->wasm->jstag = jw_tag_new(ctx, &(JWVal){ JWT_EXTERNREF }, 1)) == NULL)
+    if (rt->wasm->jstag == NULL && (rt->wasm->jstag = jw_tag_of(ctx, &(JWVal){ JWT_EXTERNREF }, 1)) == NULL)
         goto fail;
     v = jw_tag_object(ctx, rt->wasm->jstag);
     if (JS_IsException(v) || JS_DefinePropertyValueStr(ctx, ns, "JSTag", v, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0)
