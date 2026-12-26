@@ -2392,6 +2392,7 @@ typedef struct JSFunctionBytecode {
     uint16_t var_count;
     uint16_t closure_var_count;
     uint16_t var_ref_count; /* number of local variable references */
+    uint16_t defined_arg_count; /* for length function property */
     uint8_t *byte_code_buf; /* (self pointer) */
     /* The constant fields a class field initializer defines (see regvm_field_tpl_build): NULL until built. */
     struct JSFieldTpl *field_tpl;
@@ -2404,27 +2405,38 @@ typedef struct JSFunctionBytecode {
     JSAtom acc_atom; /* of the getter or the setter: no body is both */
     struct JSFnCtor *ctor; /* what `new` learned about the function, or NULL */
     int byte_code_len;
-    /* Runtime-only unified IC storage. It is allocated on first successful fill. */
+#if !QJS_REGVM
+#if !QJS_REGVM
+    /* Runtime-only unified IC storage, JS_IC_ENTRIES for each site. It is allocated on first successful fill. */
     JSICEntry *ic_table;
     uint32_t ic_count;
-    uint8_t ic_entries;
+#endif
+#endif
     JSAtom func_name;
     JSVarDef *vardefs; /* arguments + local variables (arg_count + var_count) (self pointer) */
     JSClosureVar *closure_var; /* list of variables in the closure (self pointer) */
-    uint16_t defined_arg_count; /* for length function property */
     uint16_t stack_size; /* maximum stack size */
+    uint16_t objlit_count; /* of objlit_tab */
     uint32_t local_count; /* serialized vardef count, validated against args + vars */
     int cpool_count;
+#if QJS_REGVM
+    uint16_t regvm_pic_count;
+    uint16_t regvm_fill_count; /* of regvm_fill */
+#endif
     JSValue *cpool; /* constant pool (self pointer) */
     JSAtom filename;
     int line_num;
     int col_num;
     int source_len;
     int pc2line_len;
+    uint32_t lazy_off; /* of the body in lazy_src */
+    uint32_t lazy_len;
+#if QJS_REGVM
+    uint32_t lazy_atom; /* the number of the first atom a packed body introduces */
+#endif
     uint8_t *pc2line_buf;
     char *source;
     JSObjLitTemplate *objlit_tab;
-    uint16_t objlit_count;
     /* Where the undeserialized body lives, while is_lazy. Dropped (and the
        source unref'd) on materialization, unless names_borrowed. */
     union {
@@ -2434,20 +2446,19 @@ typedef struct JSFunctionBytecode {
         void *late_block;        /* is_late and not is_lazy */
 #endif
     };
-    uint32_t lazy_off;
-    uint32_t lazy_len;
 #if QJS_REGVM
-    uint32_t lazy_atom; /* the number of the first atom a packed body introduces */
     /* The constants, variables and code of a function read lazily from a packed file: allocated when its body is read, as most functions of
        a bundle never are. Until then `cpool`, `vardefs` and `regvm_code` are NULL whatever the counts say. NULL if they are in the function's
        own allocation. */
     void *body_block;
+#if QJS_JIT
+    struct JSJitFn *jit;    /* what the JIT knows about the function: counters, feedback, all of its code; NULL until it is warm */
+#endif
     /* Register bytecode for this function: a self pointer into the function's
        allocation, or NULL when the register backend could not lower it. */
     int regvm_len;
     int regvm_reg_count;
     int regvm_ctl_count;   /* entries the frame's control stack needs */
-    uint16_t regvm_pic_count;
     /* A refused function is serialized with no register program, an empty one
        with a one-instruction program, so "compiled" needs its own flag. */
     uint8_t regvm_compiled;
@@ -2456,6 +2467,11 @@ typedef struct JSFunctionBytecode {
     uint8_t regvm_all_threaded;
     /* The atoms in regvm_code are owned references: set once the program is in place with them. */
     uint8_t regvm_owns_atoms;
+    /* How many variable (var_buf) slots the frame fills and releases: the
+       highest unpromoted slot plus one. A captured local is never promoted, so
+       it is always covered. Blob functions (the promotion map is compile-time
+       only) and functions with more than 255 slots use `var_count`. */
+    uint8_t regvm_var_count;
     /* Runtime-only property cache owned by the register VM. Its entries hold
        counted shape references; stack-VM inline caches remain in ic_table. */
     /* The cold half of the register PIC, indexed by site:
@@ -2463,24 +2479,16 @@ typedef struct JSFunctionBytecode {
        REG_PIC_PROTO entry, kept out of the 16-byte hot entry. Allocated and
        freed with regvm_pic; holds counted shape references. */
     JSShape **regvm_pic_holder;
-    /* The ownership side table, debug builds only. Owned by the bytecode. */
-    JSRegRCC *regvm_rcc;
     /* The frame-entry fill list: the physical registers set to `undefined`
        before the program runs. Registers proven written before any read are
        omitted; scratch, window and handshake are always listed. NULL with a
        zero count means "fill every register", which every function read from a
        blob gets (the field is never serialized). */
     uint16_t *regvm_fill;
-    uint16_t regvm_fill_count;
     /* Precomputed call descriptor, set by regvm_set_call_desc() whenever its
        inputs change (compile, deserialize, lazy materialization).
        `regvm_call_ready` is `regvm_record_eligible`'s conjunction as one byte;
        `regvm_frame_need` is the borrow-case (arg_slots == 0) arena size. */
-    /* How many variable (var_buf) slots the frame fills and releases: the
-       highest unpromoted slot plus one. A captured local is never promoted, so
-       it is always covered. Blob functions (the promotion map is compile-time
-       only) and functions with more than 255 slots use `var_count`. */
-    uint8_t regvm_var_count;
     /* Light-frame eligibility, set by regvm_set_call_desc() when the function
        is call_ready, owns no captured locals or arguments, has no control
        records, and uses only light-safe opcodes. `regvm_light_need` is a light
@@ -2501,15 +2509,6 @@ typedef struct JSFunctionBytecode {
        end. */
     uint32_t regvm_light_scan;
     uint32_t regvm_frame_need;
-#endif
-#if QJS_JIT
-    struct JSJitFn *jit;    /* what the JIT knows about the function: counters, feedback, all of its code; NULL until it is warm */
-#endif
-#if QJS_REGVM
-    /* The stack pc of the instruction at each register-bytecode offset (-1 off
-       instruction starts), for building the register-keyed pc2line table. Freed
-       once that is built; a profile build keeps it. */
-    int32_t *regvm_src_pc;
 #endif
 #if QJS_AOT
     /* AOT runtime: the generated entry bound to this function, or NULL, and
@@ -7547,27 +7546,6 @@ static int regvm_light_var_bound(JSFunctionBytecode *b)
 #define regvm_light_var_bound(b) ((int)(b)->var_count)
 #endif
 
-/* The pc to look a register offset up by. A build whose pc2line stays keyed by the
-   stack program (the compiled-code builds keep it, with `regvm_src_pc`) names the
-   instruction by its stack pc; the offset may point inside an instruction. */
-static uint32_t regvm_line_key(JSFunctionBytecode *b, uint32_t rpc)
-{
-#if !QJS_REGVM
-    (void)b;
-    return rpc;
-#else
-    int32_t j = (int32_t)rpc;
-
-    if (!b->regvm_src_pc || b->regvm_len <= 0)
-        return rpc;
-    if (j >= b->regvm_len)
-        j = b->regvm_len - 1;
-    while (j >= 0 && b->regvm_src_pc[j] < 0)
-        j--;
-    return j < 0 ? 0 : (uint32_t)b->regvm_src_pc[j];
-#endif
-}
-
 #if JS_ENABLE_DEBUGGER
 
 void JS_SetDebugTraceHandler(JSContext *ctx, JSDebugTraceFunc *cb, void *opaque)
@@ -8004,7 +7982,7 @@ int JS_GetFrameInfoAtLevel(JSContext *ctx, int level, JSDebugFrameInfo *info)
         b = regvm_sf_program(sf, b);
         rpc = regvm_debug_frame_pc(ctx->rt, sf, b, fr.callee_ret);
         if (rpc >= 0)
-            info->line = find_line_num(ctx, b, regvm_line_key(b, (uint32_t)rpc), &info->col);
+            info->line = find_line_num(ctx, b, (uint32_t)rpc, &info->col);
     }
     return 0;
 }
@@ -11530,9 +11508,11 @@ static int fnbc_is_acyclic(JSFunctionBytecode *b)
        materialization failed is excluded: its pool was filled before
        byte_code_buf was set. */
     return (b->cpool_count == 0 || (b->is_lazy && !js_is_late(b))) &&
-           b->objlit_tab == NULL && b->ic_table == NULL &&
+           b->objlit_tab == NULL &&
            b->ctor == NULL
-#if QJS_REGVM
+#if !QJS_REGVM
+           && b->ic_table == NULL
+#else
            /* The register PIC holds counted shape references; an untraced
               bytecode must still mark them. */
            && b->regvm_pic == NULL
@@ -11589,18 +11569,20 @@ static void js_gc_promote_all_code(JSRuntime *rt)
 }
 /* ----------------------------------------------------------------------- */
 
+#if !QJS_REGVM
 /* Free the whole IC table of a function bytecode (finalizer path; RT-only). */
 static void js_free_ic_table(JSRuntime *rt, JSFunctionBytecode *b)
 {
     uint32_t i, n;
     if (!b->ic_table)
         return;
-    n = b->ic_count * b->ic_entries;
+    n = b->ic_count * JS_IC_ENTRIES;
     for (i = 0; i < n; i++)
         ic_entry_reset(rt, &b->ic_table[i]);
     js_free_rt(rt, b->ic_table);
     b->ic_table = NULL;
 }
+#endif
 
 #if QJS_REGVM
 /* ---- register-VM property cache ownership ------------------------------ */
@@ -11755,6 +11737,7 @@ static JSRegPIC *regvm_pic_ensure(JSRuntime *rt, JSFunctionBytecode *b)
 #endif /* QJS_REGVM */
 
 #if JS_ENABLE_IC
+#if !QJS_REGVM
 /* Lazy allocation of the IC table (docs/gc-pass-decomposition.md §7).
 
    The table used to be js_mallocz'd eagerly at compile time and again at
@@ -11771,13 +11754,6 @@ static JSRegPIC *regvm_pic_ensure(JSRuntime *rt, JSFunctionBytecode *b)
    Allocation failure is not an error: the site simply does not cache. This must
    stay silent (no exception) because the callers are mid-opcode fast paths that
    have already produced the correct value the slow way. */
-/*
- * `b->ic_entries` is written once, to JS_IC_ENTRIES, when the table is
- * created, and never changes, so the hot handlers use the constant rather than
- * loading the field: the site address is then one multiply. The field stays
- * because the serialized form and the size accounting describe the layout
- * with it.
- */
 static JSICEntry *ic_table_ensure(JSRuntime *rt, JSFunctionBytecode *b)
 {
     JSICEntry *t = b->ic_table;
@@ -11785,10 +11761,8 @@ static JSICEntry *ic_table_ensure(JSRuntime *rt, JSFunctionBytecode *b)
         return t;
     if (b->ic_count == 0)
         return NULL;
-    if (b->ic_entries == 0)
-        b->ic_entries = JS_IC_ENTRIES;
     t = js_mallocz_rt(rt, sizeof(*t) *
-                      (size_t)b->ic_count * b->ic_entries);
+                      (size_t)b->ic_count * JS_IC_ENTRIES);
     b->ic_table = t;   /* NULL on OOM: retried on the next fill, never throws */
     if (t)
         js_fnbc_gc_force_trace(rt, b); /* before the caller stores a JSShape */
@@ -11818,25 +11792,25 @@ static void ic_read_update(JSRuntime *rt, JSFunctionBytecode *b, uint32_t ic_idx
     if (!rsh->is_hashed)
         return; /* uncacheable shape — not counted as a polymorphism miss */
 
-    for (k = 0; k < b->ic_entries; k++) {
+    for (k = 0; k < JS_IC_ENTRIES; k++) {
         if (ic[k].shape == rsh && !(ic[k].flags & JS_IC_FLAG_TRANSITION))
             return; /* a stale lookup must not promote a resident shape */
     }
-    for (k = 0; k < b->ic_entries; k++) {
+    for (k = 0; k < JS_IC_ENTRIES; k++) {
         if (ic[k].shape == NULL)
             break;
     }
-    if (k == b->ic_entries) {
+    if (k == JS_IC_ENTRIES) {
         uint32_t miss = (ic[0].flags & JS_IC_MISS_MASK) + 1;
         if (miss >= JS_IC_MEGAMORPHIC_MISSES) {
-            for (k = 0; k < b->ic_entries; k++)
+            for (k = 0; k < JS_IC_ENTRIES; k++)
                 ic_entry_reset(rt, &ic[k]);
             ic[0].flags = JS_IC_FLAG_MEGAMORPHIC;
             QJS_ICSTAT_INC(qjs_ic_promotions);
             return;
         }
         ic[0].flags = (ic[0].flags & ~JS_IC_MISS_MASK) | miss;
-        k = b->ic_entries - 1; /* evict the last entry */
+        k = JS_IC_ENTRIES - 1; /* evict the last entry */
     }
     ic_entry_reset(rt, &ic[k]);
     ic[k].shape = js_dup_shape(rsh);
@@ -11861,21 +11835,21 @@ static void ic_read_update2(JSRuntime *rt, JSFunctionBytecode *b,
     ic = &t[(size_t)ic_idx * JS_IC_ENTRIES];
     if (ic[0].flags & JS_IC_FLAG_MEGAMORPHIC)
         return;
-    for (k = 0; k < b->ic_entries; k++) {
+    for (k = 0; k < JS_IC_ENTRIES; k++) {
         if (ic[k].shape == NULL)
             break;
     }
-    if (k == b->ic_entries) {
+    if (k == JS_IC_ENTRIES) {
         uint32_t miss = (ic[0].flags & JS_IC_MISS_MASK) + 1;
         if (miss >= JS_IC_MEGAMORPHIC_MISSES) {
-            for (k = 0; k < b->ic_entries; k++)
+            for (k = 0; k < JS_IC_ENTRIES; k++)
                 ic_entry_reset(rt, &ic[k]);
             ic[0].flags = JS_IC_FLAG_MEGAMORPHIC;
             QJS_ICSTAT_INC(qjs_ic_promotions);
             return;
         }
         ic[0].flags = (ic[0].flags & ~JS_IC_MISS_MASK) | miss;
-        k = b->ic_entries - 1;
+        k = JS_IC_ENTRIES - 1;
     }
     ic_entry_reset(rt, &ic[k]);
     ic[k].shape = js_dup_shape(recv->shape);
@@ -11894,6 +11868,7 @@ static inline void ic_read_update2_guarded(JSRuntime *rt, JSFunctionBytecode *b,
         return;
     ic_read_update2(rt, b, ic_idx, recv, mid_sh, offset);
 }
+#endif
 
 #if !JS_MEGA_DISABLE
 /* The slot of a stub cache entry comes from the shape's content hash, not its address: an address-derived slot gives a different set of
@@ -12134,6 +12109,7 @@ static void js_icstat_dump(void)
 }
 #endif
 
+#if !QJS_REGVM
 /* Skip the call entirely when the site is already megamorphic.
    A megamorphic site is permanently dead -- ic_read_update's first act is to
    test that flag and return -- but reaching that test costs an out-of-line
@@ -12157,6 +12133,7 @@ static inline void ic_read_update_guarded(JSRuntime *rt, JSFunctionBytecode *b,
         return;
     ic_read_update(rt, b, ic_idx, recv, offset, is_proto);
 }
+#endif
 
 /* Prototype watchpoint (doc/ic-design.md Task 2.4): bump when an interceptor
    (getset / non-writable) is introduced on a prototype, a prototype is deleted from,
@@ -12207,6 +12184,7 @@ static bool ic_store_is_plain_add(JSShape *pre_sh, JSAtom atom)
     return true;
 }
 
+#if !QJS_REGVM
 static void ic_add_transition_update(JSRuntime *rt, JSFunctionBytecode *b,
                                      uint32_t ic_idx, JSShape *from_sh,
                                      JSShape *to_sh, uint32_t offset)
@@ -12226,24 +12204,24 @@ static void ic_add_transition_update(JSRuntime *rt, JSFunctionBytecode *b,
     if (rt->ic_watchpoint_epoch >= JS_IC_EPOCH_MAX)
         return; /* watchpoint saturated: stop caching transitions (keeps epoch wrap-free) */
 
-    for (k = 0; k < b->ic_entries; k++) {
+    for (k = 0; k < JS_IC_ENTRIES; k++) {
         if (ic[k].shape == from_sh && (ic[k].flags & JS_IC_FLAG_TRANSITION))
             return;
     }
-    for (k = 0; k < b->ic_entries; k++) {
+    for (k = 0; k < JS_IC_ENTRIES; k++) {
         if (ic[k].shape == NULL)
             break;
     }
-    if (k == b->ic_entries) {
+    if (k == JS_IC_ENTRIES) {
         uint32_t miss = (ic[0].flags & JS_IC_MISS_MASK) + 1;
         if (miss >= JS_IC_MEGAMORPHIC_MISSES) {
-            for (k = 0; k < b->ic_entries; k++)
+            for (k = 0; k < JS_IC_ENTRIES; k++)
                 ic_entry_reset(rt, &ic[k]);
             ic[0].flags = JS_IC_FLAG_MEGAMORPHIC;
             return;
         }
         ic[0].flags = (ic[0].flags & ~JS_IC_MISS_MASK) | miss;
-        k = b->ic_entries - 1;
+        k = JS_IC_ENTRIES - 1;
     }
     ic_entry_reset(rt, &ic[k]);
     ic[k].shape = js_dup_shape(from_sh);
@@ -12253,6 +12231,7 @@ static void ic_add_transition_update(JSRuntime *rt, JSFunctionBytecode *b,
                    | JS_IC_FLAG_TRANSITION
                    | ((rt->ic_watchpoint_epoch << JS_IC_EPOCH_SHIFT) & JS_IC_EPOCH_MASK);
 }
+#endif
 
 #ifdef IC_VERIFY
 /* Differential check: recompute the property location the generic way and abort
@@ -16211,8 +16190,9 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
             /* IC entries hold one shape ref each; the proto holder is reached via
                shape->proto's own mark. Marking must match exactly the refs held
                (doc/ic-design.md §5). */
+#if !QJS_REGVM
             if (b->ic_table) {
-                uint32_t j, n = b->ic_count * b->ic_entries;
+                uint32_t j, n = b->ic_count * JS_IC_ENTRIES;
                 for (j = 0; j < n; j++) {
                     JSICEntry *e = &b->ic_table[j];
                     if (e->shape)
@@ -16221,6 +16201,7 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
                         mark_func(rt, &e->to_shape->header);
                 }
             }
+#endif
             if (b->field_tpl)
                 js_field_tpl_mark(rt, b->field_tpl, mark_func);
             if (b->ctor) {
@@ -17516,11 +17497,12 @@ static void compute_bytecode_size(JSFunctionBytecode *b, JSMemoryUsage_helper *h
         memory_used_count++;
         js_func_size += sizeof(*b->ctor);
     }
+#if !QJS_REGVM
     if (b->ic_table) {
-        js_func_size += (size_t)b->ic_count * b->ic_entries * sizeof(JSICEntry);
+        js_func_size += (size_t)b->ic_count * JS_IC_ENTRIES * sizeof(JSICEntry);
         memory_used_count++;
     }
-#if QJS_REGVM
+#else
     if (b->regvm_pic) {
         js_func_size += REGVM_PIC_WAYS * (size_t)b->regvm_pic_count * sizeof(JSRegPIC);
         memory_used_count++;
@@ -18588,7 +18570,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                         : (uint32_t)rpc;
 
                     lzf->kind = 0;
-                    lzf->key = bt[bi].cur_pc ? pc : regvm_line_key(b, pc);
+                    lzf->key = pc;
                     if (js_has_baseline(b)) {
                         /* the table of positions goes with the program */
                         lzf->line_num = find_line_num(ctx, b, lzf->key, &lzf->col_num);
@@ -18638,7 +18620,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                     const char *atom_str;
                     int line_num1, col_num1;
 
-                    line_num1 = find_line_num(ctx, b, regvm_line_key(b, (uint32_t)rpc), &col_num1);
+                    line_num1 = find_line_num(ctx, b, (uint32_t)rpc, &col_num1);
                     atom_str = b->filename ? JS_AtomToCString(ctx, b->filename) : NULL;
                     dbuf_printf(&dbuf, " (%s", atom_str ? atom_str : "<null>");
                     JS_FreeCString(ctx, atom_str);
@@ -54328,7 +54310,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                          : NULL;
                     /* Megamorphic sites are handled by the fallback probe in
                        the chain-walk block below. */
-                        for (k = 0; k < b->ic_entries; k++) {
+                        for (k = 0; k < JS_IC_ENTRIES; k++) {
                             if (!ic)
                                 break;  /* no table yet: nothing is cached */
                             if (ic[k].shape == p->shape &&
@@ -55067,7 +55049,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                      : NULL;
                     /* Megamorphic sites are handled by the fallback probe in
                        the chain-walk block below. */
-                    for (k = 0; k < b->ic_entries; k++) {
+                    for (k = 0; k < JS_IC_ENTRIES; k++) {
                         if (!ic)
                             break;      /* no table yet: nothing is cached */
                         if (ic[k].shape == p->shape &&
@@ -55205,7 +55187,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                      : NULL;
                     /* Megamorphic sites are handled by the fallback probe in
                        the chain-walk block below. */
-                    for (k = 0; k < b->ic_entries; k++) {
+                    for (k = 0; k < JS_IC_ENTRIES; k++) {
                         if (!ic)
                             break;      /* no table yet: nothing is cached */
                         if (ic[k].shape == p->shape &&
@@ -55342,7 +55324,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                      : NULL;
                     if (ic && (ic[0].flags & JS_IC_FLAG_MEGAMORPHIC))
                         goto put_field_ic_slow;
-                    for (k = 0; k < b->ic_entries; k++) {
+                    for (k = 0; k < JS_IC_ENTRIES; k++) {
                         if (!ic)
                             break;      /* no table yet: nothing is cached */
                         if (ic[k].shape != p->shape)
@@ -76134,8 +76116,7 @@ static void resolve_emit_field(JSFunctionDef *s, DynBuf *bc_out,
     dbuf_put_u32(bc_out, atom);
 }
 
-/* The table of a register program is made from the positions of the stack program when the program is written (regvm_write_pc2line). A profiling
-   build keeps the stack table and src_pc, which maps a register offset to its stack pc (regvm_line_key). */
+/* The table of a register program is made from the positions of the stack program when the program is written (regvm_write_pc2line). */
 #if QJS_REGVM
 #define QJS_REGVM_PC2LINE 1
 #else
@@ -95120,15 +95101,11 @@ static void js_set_program(JSContext *ctx, JSFunctionDef *fd, JSFunctionBytecode
         ? 255 : (uint8_t)fd->regvm_var_count;
     b->regvm_ctl_count = fd->regvm_ctl_count;
     b->regvm_pic_count = fd->regvm_pic_count;
-    b->regvm_rcc = fd->regvm_rcc;
-    fd->regvm_rcc = NULL;
     b->regvm_fill = fd->regvm_fill;
     b->regvm_fill_count = fd->regvm_fill_count;
     fd->regvm_fill = NULL;
     fd->regvm_fill_count = 0;
     b->regvm_compiled = 1;
-    b->regvm_src_pc = fd->regvm_src_pc;
-    fd->regvm_src_pc = NULL;
     memcpy(b->regvm_code, fd->regvm_code, fd->regvm_len);
     js_free(ctx, fd->regvm_code);
     fd->regvm_code = NULL;
@@ -96004,7 +95981,6 @@ static void js_late_install(JSContext *ctx, JSFunctionBytecode *b, JSLateLowered
         b->cpool = (JSValue *)r->block;
         b->cpool_count = fd->cpool_count;
     }
-    b->ic_count = fd->ic_count;
     b->stack_size = r->stack_size;
     b->var_ref_count = fd->var_ref_count;
     js_set_program(ctx, fd, b, r->block + r->pool_size);
@@ -96018,8 +95994,6 @@ static void js_late_install(JSContext *ctx, JSFunctionBytecode *b, JSLateLowered
 static void js_late_free_program(JSRuntime *rt, JSFunctionBytecode *b)
 {
     js_free_rt(rt, b->regvm_fill);
-    js_free_rt(rt, b->regvm_rcc);
-    js_free_rt(rt, b->regvm_src_pc);
     js_free_rt(rt, b->pc2line_buf);
     regvm_free_program_atoms(rt, b->regvm_code, b->regvm_len);
     js_free_objlit_tab(rt, b->objlit_tab, b->objlit_count);
@@ -96403,12 +96377,9 @@ static void js_late_split(JSContext *ctx, JSFunctionBytecode *b)
     b->regvm_pic = NULL;
     b->regvm_pic_holder = NULL;
     b->regvm_fill = NULL;
-    b->regvm_rcc = NULL;
-    b->regvm_src_pc = NULL;
     b->pc2line_buf = NULL;
     b->objlit_tab = NULL;
     b->objlit_count = 0;
-    b->ic_table = NULL;
     b->args_captured = 0;
     b->late = NULL;
     js_late_commit(ctx, b, &r);
@@ -96421,7 +96392,9 @@ static void js_late_free_split(JSRuntime *rt, JSFunctionBytecode *old)
 
     JS_LATE_ASSERT(JS_REF_COUNT(old) == 1);
     remove_gc_object(&old->header);
+#if !QJS_REGVM
     js_free_ic_table(rt, old);
+#endif
     js_free_late_body(rt, base->late);
     js_retire_program(rt, old, base);
     for (i = 0; i < old->cpool_count; i++)
@@ -97009,9 +96982,9 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 
     /* IC site count is serialized; read and transition tables are runtime-only
        and allocated independently on their first fill. */
-    if (!late)
-        b->ic_count = fd->ic_count;
-    b->ic_entries = JS_IC_ENTRIES;
+#if !QJS_REGVM
+    b->ic_count = fd->ic_count;
+#endif
 
 #if QJS_REGVM
     /* No stack bytecode: byte_code_buf stays NULL and byte_code_len 0.
@@ -97188,7 +97161,9 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     }
 #endif
     /* release IC-held shape refs and free the table */
+#if !QJS_REGVM
     js_free_ic_table(rt, b);
+#endif
     if (b->ctor) {
         JSFnCtor *fc = b->ctor;
 
@@ -102295,6 +102270,7 @@ static int BC_add_object_ref(BCReaderState *s, JSValue obj)
     return BC_add_object_ref1(s, JS_VALUE_GET_OBJ(obj));
 }
 
+#if !QJS_REGVM
 static int js_validate_ic_bytecode(JSContext *ctx, JSFunctionBytecode *b)
 {
     const uint8_t *buf = b->byte_code_buf;
@@ -102393,6 +102369,7 @@ fail:
         js_free(ctx, ic_seen);
     return -1;
 }
+#endif
 
 #if QJS_REGVM
 #if QJS_AOT
@@ -102904,7 +102881,9 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
             JS_ThrowSyntaxError(ctx, "invalid inline-cache metadata: too many sites");
             goto fail;
         }
+#if !QJS_REGVM
         bc.ic_count = ic_count;
+#endif
     }
     if (bc_get_leb128_int(s, &local_count))
         goto fail;
@@ -102984,7 +102963,6 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
 
     memcpy(b, &bc, sizeof(*b));
     bc.func_name = JS_ATOM_NULL;
-    b->ic_entries = JS_IC_ENTRIES;
     JS_REF_COUNT(b) = 1;
     if (b->local_count != 0) {
         b->vardefs = (void *)((uint8_t*)b + layout.vardefs_offset);
@@ -135174,7 +135152,7 @@ static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, const JSRe
     if (fr->cur_pc)
         csd->line_num = find_line_num(ctx, b, fr->cur_pc - b->byte_code_buf - 1, &csd->col_num);
     else if (fr->rpc >= 0)
-        csd->line_num = find_line_num(ctx, b, regvm_line_key(b, (uint32_t)fr->rpc), &csd->col_num);
+        csd->line_num = find_line_num(ctx, b, (uint32_t)fr->rpc, &csd->col_num);
     csd->filename = JS_AtomToString(ctx, b->filename);
     if (JS_IsException(csd->filename)) {
         csd->filename = JS_NULL;

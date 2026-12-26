@@ -4219,7 +4219,6 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
         goto fail;
     JS_REF_COUNT(b) = 1;
     b->names_borrowed = borrow;
-    b->ic_entries = JS_IC_ENTRIES;
     flags = v[PK_H_FLAGS];
     b->has_prototype = bc_get_flags(flags, &idx, 1);
     b->has_simple_parameter_list = bc_get_flags(flags, &idx, 1);
