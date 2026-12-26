@@ -233,7 +233,7 @@ static JSShape *im_next_shape(JSContext *ctx, JSShape *sh, JSAtom atom, int flag
 static JSShape *im_sized_shape(JSContext *ctx, JSShape *sh, JSAtom atom, int flags, uint32_t size)
 {
     JSRuntime *rt = ctx->rt;
-    uint32_t h = shape_hash(shape_hash(sh->hash, atom), flags), n = (uint32_t)sh->prop_count, i, hash = JS_PROP_INITIAL_HASH_SIZE;
+    uint32_t h = shape_hash(sh->hash, atom, flags), n = (uint32_t)sh->prop_count, i, hash = JS_PROP_INITIAL_HASH_SIZE;
     JSShape *s;
 
     for (s = rt->shape_hash[get_shape_hash(h, rt->shape_hash_bits)]; s != NULL; s = s->shape_hash_next) {
