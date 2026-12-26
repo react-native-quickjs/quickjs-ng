@@ -322,6 +322,7 @@ static JSValue jh_list_add(JSContext *ctx, JSValue arr, JSValue pos, JSValue v)
     return unlikely(r < 0) ? JS_EXCEPTION : JS_UNDEFINED;
 }
 
+#define JIT_SPREAD_MAP 32            /* the most elements of a map or set that an array is made of at once */
 /* `[...it`: the array the list starts with. `more`: how many single elements the list goes on with. */
 static JSValue jh_spread(JSContext *ctx, JSValue it, uint64_t more)
 {
@@ -340,6 +341,19 @@ static JSValue jh_spread(JSContext *ctx, JSValue it, uint64_t more)
         }
 #endif
         return jit_out(ctx, regvm_array_from_regs(ctx, JS_ARR_VALS_RD(p), (int)p->u.array.count));
+    }
+    if (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT) {
+        JSValue buf[JIT_SPREAD_MAP], arr;
+
+        r = js_map_take(ctx, it, buf, countof(buf));
+        if (r >= 0) {
+            JIT_ENTER(ctx, 1, it);
+            arr = regvm_array_from_regs(ctx, buf, r);
+            if (likely(!JS_IsException(arr)))
+                js_map_taken(ctx, it);
+            JIT_LEAVE(ctx);
+            return jit_out(ctx, arr);
+        }
     }
     sp[0] = JS_NewArray(ctx);
     if (JS_IsException(sp[0]))

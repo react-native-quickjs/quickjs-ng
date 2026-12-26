@@ -32464,6 +32464,10 @@ static bool js_array_iteration_plain(JSContext *ctx, JSObject *arr, uint32_t *pl
 }
 
 static int js_append_map_iterator(JSContext *ctx, JSObject *dst, uint32_t *ppos, JSValueConst iter, JSValueConst method);
+#if QJS_REGVM
+static JSValue regvm_map_iterator(JSContext *ctx, JSValue v);
+static JSValue regvm_iterator_next(JSContext *ctx, JSValue it);
+#endif
 
 static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
 {
@@ -32554,6 +32558,28 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
             }
             sp[-2] = js_int32(pos);
             return 0;
+        }
+    }
+    /* a Map, a Set or an iterator of one that the engine's own functions walk: no property is looked up and no function called */
+    if (JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(sp[-3]) == JS_TAG_OBJECT) {
+        enumobj = regvm_map_iterator(ctx, sp[-1]);
+        if (!JS_IsUninitialized(enumobj)) {
+            int done;
+
+            if (JS_IsException(enumobj))
+                return -1;
+            method = regvm_iterator_next(ctx, enumobj);
+            if (JS_IsException(method)) {
+                JS_FreeValue(ctx, enumobj);
+                return -1;
+            }
+            done = js_append_map_iterator(ctx, JS_VALUE_GET_OBJ(sp[-3]), &pos, enumobj, method);
+            if (done == 0)
+                goto general_case;
+            JS_FreeValue(ctx, enumobj);
+            JS_FreeValue(ctx, method);
+            sp[-2] = js_int32(pos);
+            return done < 0 ? -1 : 0;
         }
     }
 #endif
@@ -126178,6 +126204,77 @@ static JSValue regvm_map_iterator(JSContext *ctx, JSValue v)
     if (f->u.cfunc.c_function.generic_magic != js_create_map_iterator || (f->u.cfunc.magic & 3) != p->class_id - JS_CLASS_MAP)
         return JS_UNINITIALIZED;
     return js_map_iterator_open(ctx, v, f->u.cfunc.magic);
+}
+
+/* The elements of a Set, or what is left in an iterator over the keys or the values of a Map or a Set, when the engine's own functions walk it and
+   there are at most `max`: their number, with them in `out`, borrowed. -1: not such a case. js_map_taken ends the iterator. */
+static int js_map_take(JSContext *ctx, JSValue v, JSValue *out, uint32_t max)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(v), *f, *q = p;
+    int magic, own = p->class_id == JS_CLASS_MAP_ITERATOR || p->class_id == JS_CLASS_SET_ITERATOR;
+    JSMapIteratorData *it = own ? p->u.map_iterator_data : NULL;
+    const JSMapState *ms;
+    struct list_head *el;
+    JSLookEntry *e;
+    uint32_t n = 0;
+    bool value;
+
+    if (!own && p->class_id != JS_CLASS_SET)
+        return -1;
+    magic = own ? p->class_id - JS_CLASS_MAP_ITERATOR : MAGIC_SET;
+    e = js_look(ctx->rt, p, JS_ATOM_Symbol_iterator);
+    if (e == NULL || e->kind != JS_LOOK_DATA || JS_VALUE_GET_TAG(js_look_prop(e, p)->u.value) != JS_TAG_OBJECT)
+        return -1;
+    f = JS_VALUE_GET_OBJ(js_look_prop(e, p)->u.value);
+    if (f->class_id != JS_CLASS_C_FUNCTION || f->u.cfunc.realm != ctx ||
+        (own ? f->u.cfunc.c_function.generic != js_iterator_proto_iterator :
+         f->u.cfunc.c_function.generic_magic != js_create_map_iterator || (f->u.cfunc.magic & 3) != MAGIC_SET || f->u.cfunc.magic >> 2 == JS_ITERATOR_KIND_KEY_AND_VALUE))
+        return -1;
+    if (!own) {
+        if (JS_VALUE_GET_TAG(ctx->class_proto[JS_CLASS_SET_ITERATOR]) != JS_TAG_OBJECT)
+            return -1;
+        q = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_SET_ITERATOR]);
+    }
+    e = js_look(ctx->rt, q, JS_ATOM_next);
+    if (e == NULL || e->kind != JS_LOOK_DATA || JS_VALUE_GET_TAG(js_look_prop(e, q)->u.value) != JS_TAG_OBJECT)
+        return -1;
+    f = JS_VALUE_GET_OBJ(js_look_prop(e, q)->u.value);
+    if (f->class_id != JS_CLASS_C_FUNCTION || f->u.cfunc.cproto != JS_CFUNC_iterator_next ||
+        f->u.cfunc.c_function.iterator_next != js_map_iterator_next || f->u.cfunc.magic != magic)
+        return -1;
+    if (own) {
+        if (it == NULL || it->kind == JS_ITERATOR_KIND_KEY_AND_VALUE)
+            return -1;
+        if (JS_IsUndefined(it->obj))
+            return 0;
+        ms = JS_VALUE_GET_OBJ(it->obj)->u.map_state;
+        value = it->kind == JS_ITERATOR_KIND_VALUE && magic == 0;
+    } else {
+        ms = p->u.map_state;
+        value = false;
+    }
+    if (ms == NULL || ms->record_count > max)
+        return -1;
+    el = own && it->cur_record ? it->cur_record->link.next : ms->scan_start ? ms->scan_start : ms->records.next;
+    for (; el != &ms->records; el = el->next) {
+        const JSMapRecord *mr = list_entry(el, JSMapRecord, link);
+
+        if (!mr->empty)
+            out[n++] = value ? mr->value : mr->key;
+    }
+    return (int)n;
+}
+
+static JSMapRecord *js_map_iterator_move(JSContext *ctx, JSMapIteratorData *it, int magic);
+
+/* The iterator js_map_take took everything from is at its end. */
+static void js_map_taken(JSContext *ctx, JSValue v)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(v);
+
+    if (p->class_id == JS_CLASS_MAP_ITERATOR || p->class_id == JS_CLASS_SET_ITERATOR)
+        while (js_map_iterator_move(ctx, p->u.map_iterator_data, p->class_id - JS_CLASS_MAP_ITERATOR) != NULL)
+            ;
 }
 
 /* The property `next` of an iterator that a for-of starts with. */
