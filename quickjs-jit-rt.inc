@@ -263,7 +263,7 @@ typedef struct JSJit {
     JSStackFrame none_sf;
     uint32_t polls, rnd;
     JSJitForm forms[1024];          /* of the functions polls saw */
-    uint8_t selfs_tried;
+    uint8_t selfs_tried, selfs_made;
     /* the profiler's last conditional branch: which way it goes is seen at the next instruction */
     JSRegRun *br_f;
     JSJitFn *br_fn;
@@ -2500,8 +2500,14 @@ static void jit_ask(JSRuntime *rt, JSJitFn *jf)
 {
     const JSFunctionBytecode *b = jf->b;
 
+    int i, argset = 0;
+
+    /* a closure's store to a parameter changes the `arguments` of a sloppy function */
+    for (i = 0; i < b->arg_count && !b->is_strict_mode; i++)
+        argset |= b->vardefs[i].is_captured;
     jf->sup = (uint8_t)jj_supported(&rt->jit->lay, b->regvm_code, (uint32_t)b->regvm_len);
-    jf->bare = jf->sup == 2 && jit_framable(b) && jj_bare(&rt->jit->lay, b->regvm_code, (uint32_t)b->regvm_len, b->arg_count);
+    jf->bare = jf->sup == 2 && jit_framable(b) && 
+               jj_bare(&rt->jit->lay, b->regvm_code, (uint32_t)b->regvm_len, b->arg_count, argset, jf->ctor);
 }
 
 /* Only `new` may enter a class constructor. The check for that comes behind the loads of the arguments and of `this`. */

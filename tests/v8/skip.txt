@@ -1,0 +1,11 @@
+# Patterns of tests that are left out, and why.
+mjsunit.js                      # the library
+bugs/*                          # expected to fail in V8
+*skip*                          # parts of other tests
+d8/*                            # about V8's shell
+tools/*                         # about V8's tools
+sandbox/*                       # needs V8's pointer cage and its helper that damages memory
+wasm/*                          # a build with WebAssembly
+regress/wasm/*                  # a build with WebAssembly
+async-hooks/*                   # d8.promise
+code-coverage*                  # V8's coverage

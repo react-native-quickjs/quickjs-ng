@@ -1032,6 +1032,10 @@ static int prof_call(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee, J
             own = jit_is_has_own(this_obj);
         } else if (argc > 0)
             extra = jit_bc_of(argv[0]);
+    } else if (bc != NULL) {
+        /* a function it is given may be built into it where it calls that */
+        for (k = 0; k < argc && k < 4 && extra == NULL; k++)
+            extra = jit_bc_of(argv[k]);
     }
     for (k = 0; k < c->n; k++) {
         JSJitTarget *t = &c->t[k];
@@ -1126,9 +1130,11 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
         JSValue key = s->op == ROP_in ? PREG(v[1]) : PREG(v[2]), o = s->op == ROP_in ? PREG(v[2]) : PREG(v[3]);
 
         k = prof_elem(ctx, o, key, NULL, &cls);
-        if (cls != 0)
+        if (cls == JJ_FB_STRING)
             k |= JF_SHAPE;
         FB_OR(pc, k);
+        if (!(k & JF_SHAPE))
+            news += prof_kind(jf, pc, cls);
         break;
     }
     case ROP_add_imm_s: FB_OR(pc, prof_step(REG_BIN_ADD, PREG(v[1]), v[2])); break;

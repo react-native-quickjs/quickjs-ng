@@ -694,7 +694,7 @@ static inline __attribute__((always_inline)) int live_regs(const JJFn *fn, JJSca
         changed = 0;
         for (i = top; i-- > 0;) {
             const JJScanRW *u = &sc->rw[i];
-            const uint16_t *x = sc->rwx.v + u->at;
+            const uint16_t *x = sc->rwx.v != NULL ? sc->rwx.v + u->at : NULL;
             uint64_t *cur = &sc->live[i * w], tmp[64], diff = 0;
 
             for (j = 0; j < w; j++)
@@ -1476,10 +1476,12 @@ uint32_t jb_int(JB *jb, uint32_t n)
     case R_I32: return n;
     case R_BOOL: return jb_node(jb, J_BOOL_TO_I32, R_I32, JT_INT, n, JN_NONE, JN_NONE, 0);
     case R_F64:
-        if (is_f64c(jb, n, &d) && d == (int32_t)d && !(d == 0 && signbit(d)))
+        if (is_f64c(jb, n, &d) && d >= INT32_MIN && d <= INT32_MAX && d == (int32_t)d && !(d == 0 && signbit(d)))
             return jb_i32(jb, (int32_t)d);
         return jb_check(jb, J_F64_TO_I32, R_I32, JT_INT, n, JN_NONE, 0, JX_TYPE);
     case R_TAG:
+        if (x->op == J_BOX && jj_at(jb->g, x->in[0])->rep == R_I32)
+            return x->in[0];
         if (x->type & JT_INT)
             return jb_check(jb, J_UNBOX_I32, R_I32, JT_INT, n, JN_NONE, 0, JX_TYPE);        /* takes a whole double, too */
         if (x->type & JT_NUM)
@@ -3592,6 +3594,14 @@ static uint32_t arith(JB *jb, int sub, uint32_t a, uint32_t b)
             a = jb_check(jb, J_TO_BITS, R_I32, JT_INT, a, JN_NONE, 0, JX_TYPE);
         if (rb == R_TAG)
             b = jb_check(jb, J_TO_BITS, R_I32, JT_INT, b, JN_NONE, 0, JX_TYPE);
+    } else if (!sure && (sub == REG_BIN_ADD || sub == REG_BIN_SUB || sub == REG_BIN_MUL) && !(fb & (JF_OVERFLOW | JF_FLOAT)) && ra != R_F64 && rb != R_F64 &&
+               only_prims(jb, fb, a, b)) {
+        /* a count of what is true: ints, unless undefined or a fraction turns up, after which the doubles below are used */
+        if (ra == R_TAG)
+            a = jb_check(jb, J_TO_BITS, R_I32, JT_INT, a, JN_NONE, 1, JX_OVERFLOW);
+        if (rb == R_TAG)
+            b = jb_check(jb, J_TO_BITS, R_I32, JT_INT, b, JN_NONE, 1, JX_OVERFLOW);
+        return jb->dead ? a : int_arith(jb, sub, jb_int(jb, a), jb_int(jb, b));
     } else if (!sure && (sub < REG_BIN_SHL || sub == REG_BIN_POW) && only_prims(jb, fb, a, b)) {
         a = prim_num(jb, a, 0);
         b = prim_num(jb, b, 0);
@@ -3802,6 +3812,8 @@ static uint32_t compare(JB *jb, int sub, uint32_t a, uint32_t b)
         /* a virtual object equals only itself */
         a = jb_res(jb, a);
         b = jb_res(jb, b);
+        if (a == b && (jj_at(g, a)->rep == R_I32 || (jj_at(g, a)->rep != R_F64 && !(ta & JT_NUM))))
+            return jb_bool(jb, cc == JCC_EQ);       /* NaN is a number */
         if (jj_at(g, a)->op == J_VOBJ || jj_at(g, b)->op == J_VOBJ) {
             if (a == b)
                 return jb_bool(jb, cc == JCC_EQ);
@@ -3823,6 +3835,8 @@ static uint32_t compare(JB *jb, int sub, uint32_t a, uint32_t b)
             int never = 0;
             uint32_t x = one_char(jb, a, &never), y = one_char(jb, b, &never);
 
+            if (x != JN_NONE && x == y)
+                return jb_bool(jb, cc == JCC_EQ);
             if (x != JN_NONE && y != JN_NONE)
                 return jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, jj_is_const(jj_at(g, x)) ? y : x, jj_is_const(jj_at(g, x)) ? x : y, JN_NONE, (uint32_t)cc);
             if (never && (x != JN_NONE || y != JN_NONE))
@@ -3981,6 +3995,9 @@ static uint32_t instance_of(JB *jb, uint32_t a, uint32_t b)
     return jb_check(jb, J_INSTOF, R_BOOL, JT_BOOL, jb_tag(jb, a), q, 0, JX_SHAPE);
 }
 
+static int ta_kind(JB *jb, int cls);
+static uint32_t elem_index(JB *jb, uint32_t k, int fb);
+
 static uint32_t binary(JB *jb, int sub, uint32_t a, uint32_t b)
 {
     uint32_t r;
@@ -3999,6 +4016,26 @@ static uint32_t binary(JB *jb, int sub, uint32_t a, uint32_t b)
             jb->inst->fn->fb[jb->pc + 1] == 0 && jb_virt(jb, b) == NULL) {
             jb_get_element(jb, b, a);
             return jb->dead ? a : jb_bool(jb, 1);
+        }
+        if (sub == REG_BIN_IN && !jb->effect && !(jj_at(jb->g, a)->type & ~JT_NUM) && may_be(jb, b, JT_OBJ) && jb_virt(jb, b) == NULL) {
+            int fb = jb->inst->fn->fb[jb->pc], cls = jb->inst->fn->fb[jb->pc + 1];
+
+            if (!(fb & (JF_SHAPE | JF_TYPE | JF_NONNUM)) &&
+                (cls == 0 || (cls < JJ_FB_BOTH && ta_kind(jb, jb->g->lay->cls_ta_first + cls - 1) != TA_NONE))) {
+                b = jb_obj(jb, b);
+                if (!jb->dead)
+                    a = elem_index(jb, a, fb);
+                if (jb->dead)
+                    return a;
+                if (cls == 0) {
+                    /* holes, or past the end */
+                    jb_check(jb, J_CHECK_ARR, R_NONE, 0, b, JN_NONE, 0, JX_SHAPE);
+                    return jb_check(jb, J_ELEM_OR, R_TAG, JT_BOOL, b, a, 1, JX_SHAPE);
+                }
+                /* a typed array has its elements and never looks further for a number */
+                jb_check(jb, J_CHECK_CLASS, R_NONE, 0, b, JN_NONE, (uint32_t)(jb->g->lay->cls_ta_first + cls - 1), JX_SHAPE);
+                return jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, a, jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, b, JN_NONE, JN_NONE, 0), JN_NONE, JCC_B);
+            }
         }
         args[0] = a;
         args[1] = b;
@@ -5799,6 +5836,14 @@ static int method_calls(JB *jb, Inst *in, const JIns *s, uint32_t o, int32_t sit
     return 1;
 }
 
+/* Is `idx`, where a list in brackets goes on, right behind the elements that the array `a`, not in memory, has? Holes come between otherwise. */
+static int list_goes_on(JB *jb, uint32_t a, uint32_t idx)
+{
+    const JNode *x = jj_at(jb->g, idx);
+
+    return x->op == J_CONST_I32 && (uint32_t)x->aux == jb_virt(jb, a)->n;
+}
+
 /* How many single elements a list in brackets goes on with after the spread at `s`, as far as the code runs straight. Another list's may be
    counted, too: it is only the room to begin with. */
 static uint32_t singles_after(const Inst *in, const JIns *s)
@@ -5811,10 +5856,46 @@ static uint32_t singles_after(const Inst *in, const JIns *s)
 
         if (q->op == ROP_define_element)
             n++;
-        else if (q->op == ROP_append || sc->rw[i].tgt >= 0 || !sc->rw[i].fall)
+        else if (q->op == ROP_append)
+            return n + (q->v[0] == s->v[0] ? 8 : 0);        /* another spread: some room for that, too */
+        else if (sc->rw[i].tgt >= 0 || !sc->rw[i].fall)
             break;
     }
     return n;
+}
+
+/* The list that the spread at `s` starts is the arguments of the call that comes next, `f(...a)`. */
+static int spread_is_all(const Inst *in, const JIns *s)
+{
+    const JJScan *sc = in->fn->scan;
+    uint32_t i = sc->idx[s->pc] + 1u, end = i + 8, n = 1, k;
+    int32_t has[8];
+
+    has[0] = s->v[0];
+    for (; i < sc->nins && i < end; i++) {
+        const JIns *q = &sc->ins[i];
+        int32_t from = -1;
+
+        if (sc->rw[i].tgt >= 0)
+            return 0;
+        if (q->op == ROP_move || q->op == ROP_move_s || q->op == ROP_move_xfer)
+            from = q->v[1];
+        else if (q->op == ROP_apply && (q->v[2] == 0 || q->v[2] == 1))
+            from = q->v[1] + 2;
+        else if (q->op != ROP_load_undefined && q->op != ROP_load_null)
+            return 0;
+        for (k = 0; k < n && has[k] != from; k++)
+            continue;
+        if (q->op == ROP_apply)
+            return k < n;
+        if (k < n && n < 8)
+            has[n++] = q->v[0];
+        else if (k == n)
+            for (k = 0; k < n; k++)
+                if (has[k] == q->v[0])
+                    has[k--] = has[--n];
+    }
+    return 0;
 }
 
 static void translate(JB *jb, Inst *in, const JIns *s)
@@ -6176,7 +6257,7 @@ static void translate(JB *jb, Inst *in, const JIns *s)
         a = jb_res(jb, REG(v[0]));
         b = jb_res(jb, REG(v[0] + 2));
         if (jb->g->lay->iter_plain && a != b && jb_virt(jb, a) != NULL && jb_virt(jb, b) != NULL && jb_virt(jb, a)->shape == JV_ARRAY &&
-            jb_virt(jb, b)->shape == JV_ARRAY && jb_virt(jb, a)->n + jb_virt(jb, b)->n <= JJ_MAX_VFIELDS) {
+            jb_virt(jb, b)->shape == JV_ARRAY && jb_virt(jb, a)->n + jb_virt(jb, b)->n <= JJ_MAX_VFIELDS && list_goes_on(jb, a, jb_res(jb, REG(v[0] + 1)))) {
             /* neither is in memory: what is appended has names */
             JVObj *vo = jb_vset(jb, a);
             const JVObj *from = jb_virt(jb, b);
@@ -6192,7 +6273,8 @@ static void translate(JB *jb, Inst *in, const JIns *s)
         }
         if (jb->g->lay->iter_plain && jb_virt(jb, a) != NULL && jb_virt(jb, a)->shape == JV_ARRAY && jb_virt(jb, b) == NULL &&
             (jj_at(jb->g, b)->type & JT_OBJ) && !jb->effect && !(in->fn->fb[jb->pc] & (JF_SHAPE | JF_BOUNDS)) && in->fn->fb[jb->pc + 1] != 0 &&
-            in->fn->fb[jb->pc + 1] != 255 && jb_virt(jb, a)->n + in->fn->fb[jb->pc + 1] - 1 <= JJ_MAX_VFIELDS) {
+            in->fn->fb[jb->pc + 1] != 255 && jb_virt(jb, a)->n + in->fn->fb[jb->pc + 1] - 1 <= JJ_MAX_VFIELDS &&
+            list_goes_on(jb, a, jb_res(jb, REG(v[0] + 1)))) {
             /* an array that always had so many elements: they are read here */
             uint32_t n = in->fn->fb[jb->pc + 1] - 1u, i, c, el;
             JVObj *vo;
@@ -6218,7 +6300,22 @@ static void translate(JB *jb, Inst *in, const JIns *s)
             SETR(v[0] + 1, jb_i32(jb, (int32_t)vo->n));
             break;
         }
-        if (jb_virt(jb, a) != NULL && jb_virt(jb, a)->shape == JV_ARRAY && jb_virt(jb, a)->n == 0 && a != b) {
+        if (jb_virt(jb, a) != NULL && jb_virt(jb, a)->shape == JV_ARRAY && jb_virt(jb, a)->n == 0 && a != b &&
+            list_goes_on(jb, a, jb_res(jb, REG(v[0] + 1)))) {
+            b = jb_res(jb, REG(v[0] + 2));
+            if (jb->g->lay->iter_plain && in->fn->fb[jb->pc + 1] != 0 && !(in->fn->fb[jb->pc] & (JF_SHAPE | JF_BOUNDS)) && !jb->effect &&
+                (jj_at(jb->g, b)->type & JT_OBJ) && jb_virt(jb, b) == NULL && spread_is_all(in, s)) {
+                /* the call reads the elements before it runs anything: no copy */
+                b = jb_obj(jb, jb_tag(jb, b));
+                if (jb->dead || jb->g->failed)
+                    break;
+                jb->g->iter_used = 1;
+                jb_check(jb, J_CHECK_ARR, R_NONE, 0, b, JN_NONE, 0, JX_SHAPE);
+                jb_check(jb, J_CHECK_END, R_NONE, 0, b, JN_NONE, 0, JX_SHAPE);
+                SETR(v[0], b);
+                SETR(v[0] + 1, jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, b, JN_NONE, JN_NONE, 0));
+                break;
+            }
             /* nothing in the list yet: it starts as a copy */
             args[0] = REG(v[0] + 2);
             args[1] = jb_num(jb, singles_after(in, s));

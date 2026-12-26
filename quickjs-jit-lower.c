@@ -1822,7 +1822,7 @@ static void elem_absent(L *l, LCold *c, const JNode *x)
     ja_cmpmi32(A, JR_S0, lay->off_arr_count, 0);
     ja_jcc(A, JCC_NE, slow);
     if (c->dst >= 0)
-        ja_movi(A, c->dst, JJ_UNDEFINED);
+        ja_movi(A, c->dst, x->aux ? JJ_FALSE : JJ_UNDEFINED);
     ja_jmp(A, c->back);
     ja_bind(A, slow);
 }
@@ -1940,6 +1940,8 @@ static int keep_cold(L *l, LCold *c, const JNode *x, int here)
     case J_GROW: case J_ELEM_OR: case J_SLOT_OR:
         if (x->op == J_ELEM_OR && c->asked)
             elem_absent(l, c, x);
+        if (x->op == J_ELEM_OR && x->aux != 0)
+            return 0;
         if (x->op == J_SLOT_OR && !here && c->dst >= 0 && !l->few && !l->g->cabi && jj_is_const(jj_at(l->g, x->in[1])))
             slot_looked(l, c, x);
         if (!keep_call(l, x->op == J_GROW ? JH_K_GROW : x->op == J_ELEM_OR ? JH_K_ELEM_OR : JH_K_SLOT_OR, x->in, 2, x->op == J_GROW ? x->aux : 0, f))
@@ -2141,7 +2143,7 @@ static void emit_cold(L *l, LCold *c)
         }
         parallel(l, m, 2);
         ja_mov(A, arg_regs[0], JR_CTX);
-        ja_call_helper(A, x->op == J_ELEM_OR ? JH_ELEM_OR : JH_SLOT_OR);
+        ja_call_helper(A, x->op != J_ELEM_OR ? JH_SLOT_OR : x->aux ? JH_HAS_ELEM : JH_ELEM_OR);
         ja_mov(A, JR_S1, JR_RET);
         save_regs(l, g, f, 1);
         tag_of(l, JR_S0, JR_S1);
@@ -2232,6 +2234,15 @@ static void emit_cold(L *l, LCold *c)
         uint32_t other = ja_label(A);
         int a = gp(l, x->in[0], JR_S1);
 
+        if (x->aux == 1) {
+            /* as a number: true, false and null only */
+            ja_opi(A, JA_SUB, 0, JR_S0, JR_S0, JJ_TAG_BOOL);
+            ja_cmpi(A, 0, JR_S0, JJ_TAG_NULL - JJ_TAG_BOOL);
+            ja_jcc(A, JCC_A, c->exit);
+            ja_mov32(A, c->dst, a);
+            ja_jmp(A, c->back);
+            return;
+        }
         ja_cmpi(A, 0, JR_S0, JJ_TAG_DOUBLE);
         ja_jcc(A, JCC_B, other);
         ja_mov(A, JR_S1, a);
@@ -4319,7 +4330,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         break;
     }
     case J_LEQ: {
-        uint32_t in, back;
+        uint32_t in, back, differ;
 
         d = gdst(l, n, JR_S0);
         c = cold(l, n, d, 0);
@@ -4346,19 +4357,71 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         ja_movi(A, d, x->aux ? 0 : 1);
         ja_jmp(A, back);
         ja_bind(A, ok);
-        /* two objects that are not the same one */
+        /* two objects that are not the same one, or true and false */
+        differ = ja_label(A);
         ja_op(A, JA_OR, 1, JR_S1, b, a);
         ja_opi(A, JA_SHR, 1, JR_S1, JR_S1, 48);
         ja_cmpi(A, 0, JR_S1, JJ_TAG_OBJECT);
+        ja_jcc(A, JCC_EQ, differ);
+        ja_op(A, JA_XOR, 1, JR_S1, b, a);
+        ja_opi(A, JA_SHR, 1, JR_S1, JR_S1, 48);
+        ja_cmpi(A, 0, JR_S1, 0);
         ja_jcc(A, JCC_NE, in);
+        tag_of(l, JR_S1, a);
+        ja_cmpi(A, 0, JR_S1, JJ_TAG_BOOL);
+        ja_jcc(A, JCC_NE, in);
+        ja_bind(A, differ);
         ja_movi(A, d, x->aux ? 1 : 0);
         ja_bind(A, back);
         gput(l, n, d);
         break;
     }
+    case J_STR_DATA: {
+        uint32_t wide = ja_label(A), end = ja_label(A);
+
+        untag(l, JR_S0, gp(l, x->in[0], JR_S0), NULL);
+        ja_ld(A, JSZ_32, JR_S1, JR_S0, lay->off_str_len);
+        ja_cmpi(A, 0, JR_S1, 0);
+        ja_jcc(A, JCC_LT, wide);
+        for (k = 0; k < 2; k++) {
+            uint32_t here = ja_label(A);
+
+            if (k == 1)
+                ja_bind(A, wide);
+            ja_testi(A, JSZ_16, JR_S0, lay->off_str_kind, lay->str_other);
+            ja_jcc(A, JCC_EQ, here);
+            string_base(l);
+            ja_bind(A, here);
+            ja_opi(A, JA_ADD, 1, JR_S0, JR_S0, lay->str_header);
+            if (k == 0)
+                ja_jmp(A, end);
+        }
+        ja_opi(A, JA_XOR, 1, JR_S0, JR_S0, -1);
+        ja_bind(A, end);
+        gput(l, n, JR_S0);
+        break;
+    }
     case J_CHARCODE: {
         uint32_t wide, end, far[2], back[2], w, away;
 
+        if (x->in[2] != JN_NONE) {
+            /* the characters were found before the loop */
+            a = gp(l, x->in[2], JR_S0);
+            b = gp(l, x->in[1], JR_S1);
+            d = gdst(l, n, JR_S1);
+            wide = ja_label(A);
+            end = ja_label(A);
+            ja_cmpi(A, 1, a, 0);
+            ja_jcc(A, JCC_LT, wide);
+            ja_ldx(A, JSZ_8, d, a, b);
+            ja_jmp(A, end);
+            ja_bind(A, wide);
+            ja_opi(A, JA_XOR, 1, JR_S0, a, -1);
+            ja_ldx(A, JSZ_16, d, JR_S0, b);
+            ja_bind(A, end);
+            gput(l, n, d);
+            break;
+        }
         if (l->few && keep_word(l, x->in, 2, 0, &w, &away)) {
             if (away != JN_NONE)
                 ja_mov(A, JR_S1, gp(l, away, JR_S1));
@@ -4489,6 +4552,13 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         gput(l, n, d);
         break;
     }
+    case J_DV_SWAP:
+        d = gdst(l, n, JR_S0);
+        ja_bits(A, JB_SWAP, 0, d, gp(l, x->in[0], JR_S0));
+        if (x->aux <= TA_U16)
+            ja_opi(A, x->aux == TA_I16 ? JA_SAR : JA_SHR, 0, d, d, 16);
+        gput(l, n, d);
+        break;
     case J_DV_ST: {
         int kind = (int)(x->aux & 255), swap = (int)(x->aux >> 8), v;
 
@@ -4624,7 +4694,10 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
             tag_of(l, JR_S0, t);
             ja_cmpi(A, 0, JR_S0, JJ_TAG_UNINIT);
             ja_jcc(A, JCC_EQ, ok);
-            ja_mov(A, d, t);
+            if (x->aux)
+                ja_movi(A, d, JJ_TRUE);
+            else
+                ja_mov(A, d, t);
         }
         ja_bind(A, ex);
         gput(l, n, d);

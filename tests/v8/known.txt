@@ -1,0 +1,10 @@
+# Tests whose output differs with the JIT for a reason that is no fault.
+compiler/string-add-try-catch.js                # out of memory: strings of 2^29 characters are allowed here, and where the limit is met depends on what is held
+turbolev/string-concat-throw.js                 # the same
+regress/regress-5404.js                         # the same
+maglev/initialize-fixed-double-array-nan.js     # which of the bit patterns of NaN is stored
+regress/regress-4578.js                         # code holds the function it was compiled for, so a WeakRef sees it longer
+regress/regress-4578-deopt.js                   # the same
+regress/regress-1110001.js                      # prints a line per frame until the stack is full
+harmony/regress/regress-369652654.js            # recursion until the stack is full
+maglev/maglev-508811474.js                      # prints a random number

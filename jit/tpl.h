@@ -22,8 +22,11 @@ enum {
     TR_GOT12,       /* arm64: a load from the GOT, which becomes an addition */
     TR_G0, TR_G1,   /* arm64: 16 bits of the value */
 };
-typedef struct JitTplRel { uint32_t at; uint8_t kind, how; uint16_t pad; uint32_t sym; int32_t add; } JitTplRel;
+/* small, as there are thousands: a handler with a value that does not fit gets no template */
+typedef struct JitTplRel { uint16_t at, sym; uint8_t kind_how; int8_t add; } JitTplRel;
+#define TPL_KIND(r) ((r)->kind_how & 15)
+#define TPL_HOW(r) ((r)->kind_how >> 4)
 /* code == ~0: no template, the handler is jumped to */
-typedef struct JitTpl { const void *handler; uint32_t code, len, rel, nrel; uint8_t falls; } JitTpl;
+typedef struct JitTpl { const void *handler; uint32_t code; uint16_t len, rel, nrel; uint8_t falls; } JitTpl;
 
 #endif /* QUICKJS_JIT_TPL_DEF_H */
