@@ -118963,20 +118963,102 @@ done:
     return ret;
 }
 
+/* How often the unit `c` is among the `n` at `s`. */
+static uint32_t js_count_byte(const uint8_t *s, uint32_t n, uint8_t c)
+{
+    uint32_t i = 0, j, sum = 0;
+
+    for (; i + 192 <= n; i += 192) {
+        uint8_t k = 0;
+
+        for (j = 0; j < 192; j++)
+            k += s[i + j] == c;
+        sum += k;
+    }
+    for (; i < n; i++)
+        sum += s[i] == c;
+    return sum;
+}
+
+#define JS_ARRAY_ALL_MAX 1024      /* as many as an array of the nursery can have */
+/* The array of all matches of a global pattern that is one 8-bit character: they are only counted. JS_UNINITIALIZED: it is another pattern or
+   text. */
+static JSValue js_regexp_match_all_char(JSContext *ctx, JSRegExp *re, JSString *sp)
+{
+    uint8_t *capture[JS_REGEXP_CAPTURE_STACK_SIZE], **cap = capture;
+    JSRegExpExecData ed;
+    JSValue tab[JS_ARRAY_ALL_MAX], v, r;
+    const uint8_t *s;
+    uint32_t i, n;
+    int c;
+
+    if (sp->is_wide_char || unlikely(re_st_on) ||
+        lre_get_alloc_count(str8(re->bytecode)) > JS_REGEXP_CAPTURE_STACK_SIZE)
+        return JS_UNINITIALIZED;
+    js_regexp_exec_data_init(&ed, re, 1);
+    if (ed.strategy != JS_REGEXP_MATCH_ATOM)
+        return JS_UNINITIALIZED;
+    if (ed.metadata[LRE_META_FLAGS_OFFSET] & LRE_META_FLAG_SOURCE) {
+        if (re->pattern->len != 1)
+            return JS_UNINITIALIZED;
+        c = string_get(re->pattern, 0);
+    } else {
+        if (ed.metadata[LRE_META_ENCODING_OFFSET] || get_u32(ed.metadata + LRE_META_LENGTH_OFFSET) != 1)
+            return JS_UNINITIALIZED;
+        c = ed.metadata[LRE_META_HEADER_LEN];
+    }
+    if (c > 0xff)
+        return JS_NULL;
+    s = str8(sp);
+    n = js_count_byte(s, sp->len, (uint8_t)c);
+    if (n == 0)
+        return JS_NULL;
+    for (i = sp->len; s[--i] != c;)
+        ;
+    cap[0] = (uint8_t *)s + i;
+    cap[1] = (uint8_t *)s + i + 1;
+    js_regexp_legacy_update(ctx, cap, &ed, re, sp);
+    v = js_new_string_char(ctx, c);
+    if (JS_IsException(v))
+        return v;
+    if (n <= countof(tab)) {
+        for (i = 0; i < n; i++)
+            tab[i] = v;
+        r = js_create_array(ctx, (int)n, vc(tab));
+    } else {
+        r = js_allocate_fast_array(ctx, n);
+        if (!JS_IsException(r)) {
+            JSValue *d = JS_ARR_VALS(JS_VALUE_GET_OBJ(r));
+
+            for (i = 0; i < n; i++)
+                d[i] = v;
+            JS_REF_COUNT(JS_VALUE_GET_PTR(v)) += (int)n;
+        }
+    }
+    JS_FreeValue(ctx, v);
+    return r;
+}
+
 /* RegExp.prototype[Symbol.match] of a pristine global RegExp */
 static JSValue js_regexp_match_global_fast(JSContext *ctx, JSObject *rxo,
                                            JSValueConst S)
 {
     JSRegExp *re = &rxo->u.regexp;
     const uint8_t *bc = str8(re->bytecode);
-    int flags = lre_get_flags(bc);
+    int flags = lre_get_flags(bc), ncap = lre_get_capture_count(bc);
     JSString *sp = JS_VALUE_GET_STRING(S);
     JSReMatches m;
-    JSValue A = JS_EXCEPTION, sub;
-    size_t i;
+    JSValue A = JS_EXCEPTION, tab[64], *v = tab;
+    size_t i = 0;
 
-    js_re_matches_init(&m, ctx, lre_get_capture_count(bc));
     rxo->prop[0].u.value = js_int32(0);
+    if (ncap == 1 && !(flags & LRE_FLAG_STICKY)) {
+        A = js_regexp_match_all_char(ctx, re, sp);
+        if (!JS_IsUninitialized(A))
+            return A;
+        A = JS_EXCEPTION;
+    }
+    js_re_matches_init(&m, ctx, ncap);
     if (js_regexp_match_loop(ctx, re, sp, true,
                              (flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0,
                              &m))
@@ -118985,21 +119067,22 @@ static JSValue js_regexp_match_global_fast(JSContext *ctx, JSObject *rxo,
         A = JS_NULL;
         goto done;
     }
-    A = JS_NewArray(ctx);
-    if (JS_IsException(A))
+    if (m.n > countof(tab) && !(v = js_malloc(ctx, m.n * sizeof(*v)))) {
+        v = tab;
         goto done;
-    for (i = 0; i < m.n; i++) {
-        const int32_t *e = m.v + i * m.stride;
-        sub = js_sub_string(ctx, sp, e[0], e[1]);
-        if (JS_IsException(sub) ||
-            JS_DefinePropertyValueInt64(ctx, A, i, sub,
-                                        JS_PROP_C_W_E | JS_PROP_THROW) < 0) {
-            JS_FreeValue(ctx, A);
-            A = JS_EXCEPTION;
-            goto done;
-        }
     }
+    for (; i < m.n; i++) {
+        const int32_t *e = m.v + i * m.stride;
+        v[i] = js_sub_string(ctx, sp, e[0], e[1]);
+        if (JS_IsException(v[i]))
+            goto done;
+    }
+    A = js_create_array(ctx, (int)m.n, vc(v));
 done:
+    while (i > 0)
+        JS_FreeValue(ctx, v[--i]);
+    if (v != tab)
+        js_free(ctx, v);
     js_re_matches_free(&m);
     return A;
 }
