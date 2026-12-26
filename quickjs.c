@@ -6197,7 +6197,7 @@ static JSObject **y_stk, **y_mk; static uint32_t y_stk_cap, y_mk_n, y_mk_cap;
 /* the runtime that owns the nursery, NULL when none does; exported so a compiled unit's inline allocation tests it before taking a cell */
 JSRuntime *qjs_y_rt;
 #define y_rt qjs_y_rt
-#define Y_NURSERY_LIMIT 384     /* chunks: 24 MB */
+#define Y_NURSERY_LIMIT 256     /* chunks: 16 MB */
 static int y_nursery_fixed;     /* the size was given */
 static uint64_t y_budget, y_abytes, y_livecells, y_livepeak; static uint32_t y_chpeak; static int y_recfrac = -1;
 /* y_roots_sz entries are allocated; y_roots_cap is where a note leaves the inline path, 0 while the sites that note are counted (QJS_Y_SITES) */
@@ -15586,7 +15586,7 @@ static void y_collect(JSRuntime *rt)
     /* It was full and an eighth of it was still in use: the program's objects live longer than it takes to fill, and with more room more of them
        die before they are made old, counted and freed one by one. */
     if (full && ns >= cells / 8 && y_nursery_max < Y_NURSERY_LIMIT && !y_nursery_fixed)
-        y_nursery_max = y_nursery_max * 2 < Y_NURSERY_LIMIT ? y_nursery_max * 2 : Y_NURSERY_LIMIT;
+        y_nursery_max *= 2;
     if (y_livecells > y_livepeak) y_livepeak = y_livecells;
     y_acc_trip = 0;
     y_acc_cost = 0;
