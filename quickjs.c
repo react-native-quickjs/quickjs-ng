@@ -1487,6 +1487,7 @@ typedef void (*JSRegRootFn)(void *opaque, JSValue *regs, uint32_t nregs);
 /* Walk one light chain (innermost first). Defined after JSRegRun. */
 #if QJS_REGVM
 static void regvm_light_walk(struct JSRegRun *lf, JSRegRootFn fn, void *opaque);
+static void regvm_record_this(struct JSRegRun *rec, JSRegRootFn fn, void *opaque);
 #endif
 #if QJS_AOT
 static int ss_src; static void regvm_fl_roots(JSRuntime *rt, JSRegRootFn fn, void *opaque);
@@ -1521,6 +1522,8 @@ static void regvm_for_each_root_range(JSRuntime *rt, JSRegRootFn fn,
 #if QJS_REGVM
         if (sf->rv_regs && sf->rv_nregs)
             fn(opaque, sf->rv_regs, sf->rv_nregs);
+        if (sf->rv_rec != NULL)
+            regvm_record_this(sf->rv_rec, fn, opaque);
         regvm_light_walk(regvm_light_head(sf->rv_light), fn, opaque);
 #endif
     }
@@ -13428,6 +13431,7 @@ static JSValue js_new_young_array_room(JSContext *ctx, const JSValue *src, int c
 
     if (!p)
         return JS_MKVAL(JS_TAG_UNINITIALIZED, 0);
+    if (count != 0)         /* `src` is NULL for none */
     memcpy(p->u.array.u.values, src, (size_t)count * sizeof(JSValue));
     return JS_MKPTR(JS_TAG_OBJECT, p);
 }
@@ -37463,6 +37467,11 @@ static int regvm_debug_eval_light(JSContext *ctx, JSRegRun *lf,
 }
 #endif
 
+/* A light frame entered by `new`: it owns its `this_obj`, and its return
+   applies the this-unless-an-object-was-returned rule. Never set with
+   TRIVIAL_RET. */
+#define REGVM_FLAG_LIGHT_CTOR (1 << 11)
+
 #if QJS_REGVM && (QJS_DRC || QJS_DRC_VALIDATE)
 /* Walk one light chain, innermost first, publishing each frame's register
    window as a root range (registers borrow under DRC). The chain ends at the
@@ -37488,7 +37497,17 @@ static void regvm_light_walk(struct JSRegRun *lf, JSRegRootFn fn, void *opaque)
             n = (uint32_t)b->regvm_reg_count;
         if (lf->fr && n)
             fn(opaque, lf->fr, n);
+        if (lf->flags & REGVM_FLAG_LIGHT_CTOR)
+            fn(opaque, &lf->this_obj, 1);
     }
+}
+
+/* The object that `new` made for the function of this frame. The frame owns it with the count it was made with, which does not keep a nursery object:
+   where the function has no use for `this`, no register names it, and only this shows it to the collector. */
+static void regvm_record_this(struct JSRegRun *rec, JSRegRootFn fn, void *opaque)
+{
+    if (rec->flags & JS_CALL_FLAG_CONSTRUCTOR)
+        fn(opaque, &rec->this_obj, 1);
 }
 #endif
 
@@ -37891,10 +37910,6 @@ static JSValueConst regvm_cur_func(JSRuntime *rt)
 /* The callee's realm is the caller's, so a return can keep `ctx` instead of
    loading `c->b->realm`. */
 #define REGVM_FLAG_SAME_REALM (1 << 10)
-/* A light frame entered by `new`: it owns its `this_obj`, and its return
-   applies the this-unless-an-object-was-returned rule. Never set with
-   TRIVIAL_RET. */
-#define REGVM_FLAG_LIGHT_CTOR (1 << 11)
 /* A light frame entered from compiled code, which is a C caller rather than a
    threaded handler: its `return` hands the value back to that C frame instead
    of tail-calling into a caller's dispatch. */
@@ -99524,8 +99539,11 @@ static JSEvalKept *js_eval_look(JSContext *ctx, JSValueConst val, bool *phit)
     h = hash_string(p, 1);
     e = &rt->evals[(h ^ h >> 16) & (JS_EVALS - 1)];
     if (e->hash == h && e->len == len && e->wide == p->is_wide_char) {
-        if (e->ctx == ctx && e->fast == rt->compile_mode && !JS_IsUndefined(e->fn))
-            *phit = memcmp(strv(JS_VALUE_GET_STRING(e->text)), strv(p), (size_t)len << p->is_wide_char) == 0;
+        if (e->ctx == ctx && e->fast == rt->compile_mode && !JS_IsUndefined(e->fn)) {
+            JSString *t = JS_VALUE_GET_STRING(e->text);     /* of an earlier text, until the program of this one is there */
+
+            *phit = t->len == len && t->is_wide_char == p->is_wide_char && memcmp(strv(t), strv(p), (size_t)len << p->is_wide_char) == 0;
+        }
         return e;
     }
     e->hash = h;
@@ -108324,7 +108342,8 @@ static bool js_array_species_is_default(JSContext *ctx, JSValueConst obj)
         /* it has nothing but a length: the two places are where the last lookups found them */
         JSLookEntry *e = js_look(ctx->rt, p, JS_ATOM_constructor);
 
-        if (likely(e != NULL && e->kind == JS_LOOK_DATA && e->holder == proto) && js_look_prop(e, p)->u.value == JS_MKPTR(JS_TAG_OBJECT, ac) &&
+        if (likely(e != NULL && e->kind == JS_LOOK_DATA && e->holder == proto) && JS_IsObject(js_look_prop(e, p)->u.value) &&
+            JS_VALUE_GET_OBJ(js_look_prop(e, p)->u.value) == ac &&
             (e = js_look(ctx->rt, ac, JS_ATOM_Symbol_species)) != NULL && e->kind == JS_LOOK_GETTER && e->holder == NULL &&
             (getter = JS_PR_GS(js_look_prop(e, ac)).getter) != NULL && getter->class_id == JS_CLASS_C_FUNCTION &&
             getter->u.cfunc.cproto == JS_CFUNC_getter && getter->u.cfunc.c_function.getter == js_get_this)
