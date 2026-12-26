@@ -668,11 +668,11 @@ int JS_SetImmutablePrototype(JSContext *ctx, JSValueConst obj)
 {
     JSObject *p = JS_IsObject(obj) ? JS_VALUE_GET_OBJ(obj) : NULL;
 
-    if (!p || p->class_id == JS_CLASS_ARRAY || p->class_id == JS_CLASS_PROXY) {
+    if (!p || p->class_id == JS_CLASS_ERROR || p->class_id == JS_CLASS_PROXY) {
         JS_ThrowTypeError(ctx, "the prototype of this value cannot be made immutable");
         return -1;
     }
-    p->arr_kind |= JS_OBJ_IMMUTABLE_PROTO;
+    p->is_uncatchable_error = 1;
     return 0;
 }
 

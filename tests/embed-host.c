@@ -750,6 +750,10 @@ static void values(void)
     CHECK(JS_SetImmutablePrototype(ctx, o) == 0);
     RUN("[Reflect.setPrototypeOf(lazy, {}), Reflect.setPrototypeOf(lazy, Object.prototype)].join()", "false,true");
     RUN("try { Object.setPrototypeOf(lazy, null) } catch (e) { e.name }", "TypeError");
+    /* only that object is fixed, and it stays so when memory is collected */
+    RUN("var refused = 0; for (let i = 0; i < 5000; i++) if (!Reflect.setPrototypeOf({ a: i }, { b: i })) refused++; refused", "0");
+    JS_RunGC(rt);
+    RUN("Reflect.setPrototypeOf(lazy, {})", "false");
     JS_FreeValue(ctx, o);
 
     a = JS_NewStringLatin1(ctx, (const uint8_t *)"caf\xe9", 4);

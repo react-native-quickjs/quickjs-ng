@@ -3183,7 +3183,7 @@ struct JSObject {
     uint8_t fast_array : 1; /* true if u.array is used for get/put (for JS_CLASS_ARRAY, JS_CLASS_ARGUMENTS, JS_CLASS_MAPPED_ARGUMENTS and typed arrays) */
     uint8_t holey : 1;
     uint8_t is_constructor : 1; /* true if object is a constructor function */
-    uint8_t is_uncatchable_error : 1; /* if true, error is not catchable */
+    uint8_t is_uncatchable_error : 1; /* if true, error is not catchable; of an object that is no error: its prototype is fixed (JS_SetImmutablePrototype) */
     uint8_t tmp_mark : 1; /* used in JS_WriteObjectRec() */
     uint8_t is_HTMLDDA : 1; /* specific annex B IsHtmlDDA behavior */
     /* This object's property layout invalidates the OP_get_var cell cache. */
@@ -19915,7 +19915,7 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
     if (sh->proto == proto)
         return true;
 #if QJS_EMBED
-    if (unlikely((p->arr_kind & JS_OBJ_IMMUTABLE_PROTO) && p->class_id != JS_CLASS_ARRAY)) {
+    if (unlikely(p->is_uncatchable_error && p->class_id != JS_CLASS_ERROR)) {
         if (throw_flag) {
             JS_ThrowTypeError(ctx, "Immutable prototype object cannot have its prototype set");
             return -1;

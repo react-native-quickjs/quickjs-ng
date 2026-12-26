@@ -760,7 +760,7 @@ JS_EXTERN void JS_SetWasmCodegenHook(JSRuntime *rt,
 /* ---- Small questions ------------------------------------------------------- */
 
 /* Afterwards a change of the prototype fails as for an immutable prototype
-   exotic object. */
+   exotic object. TypeError for an error object or a proxy. */
 JS_EXTERN int JS_SetImmutablePrototype(JSContext *ctx, JSValueConst obj);
 /* As the revoke function of Proxy.revocable. TypeError if it is no proxy. */
 JS_EXTERN int JS_RevokeProxy(JSContext *ctx, JSValueConst proxy);
