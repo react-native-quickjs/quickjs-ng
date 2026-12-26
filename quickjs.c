@@ -1416,6 +1416,7 @@ static void js_jit_const_lost(JSRuntime *rt, JSAtom atom);
 static void js_jit_credit(JSContext *ctx, struct JSFunctionBytecode *b);
 static void js_jit_stop(JSRuntime *rt);
 static void js_jit_free(JSRuntime *rt);
+static void js_jit_none(JSRuntime *rt);
 static void js_jit_free_context(JSContext *ctx);
 static void js_jit_no_ta_stores(JSRuntime *rt);
 static void js_jit_here(JSRuntime *rt);
@@ -135636,6 +135637,9 @@ bool JS_DetectModule(const char *input, size_t input_len)
         JS_FreeRuntime(rt);
         return false;
     }
+#if QJS_JIT
+    js_jit_none(rt);
+#endif
     JS_AddIntrinsicRegExpCompiler(ctx); // otherwise regexp literals don't parse
     val = __JS_EvalInternal(ctx, JS_UNDEFINED, input, input_len, "<unnamed>", 1,
                             JS_EVAL_TYPE_MODULE|JS_EVAL_FLAG_COMPILE_ONLY, -1);
