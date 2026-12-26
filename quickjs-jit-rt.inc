@@ -231,6 +231,14 @@ typedef struct JSJitVals { struct JSJitVals *prev; JSValue *v; uint32_t n; } JSJ
 typedef struct JSJitStep { const uint8_t *ip; uint32_t gen; int nregs, nr, no; uint16_t r[JJ_STEP_REGS], o[JJ_STEP_REGS]; } JSJitStep;
 #define JIT_STEPS 128
 
+/* A name that was made of two: `"visit" + node.type`. The names are atoms' strings, so that the addresses tell them apart. The pair holds a count of
+   all three; one that was seen once has no `r` and holds nothing. */
+#define JIT_PAIRS 128
+typedef struct JSJitPair {
+    JSString *a, *b, *r;
+    uint32_t hits;
+} JSJitPair;
+
 typedef const void *JSJitHelper;
 #define JIT_HELD 64
 #define JIT_GSEEN 1024
@@ -331,6 +339,7 @@ typedef struct JSJit {
     int max;
     pthread_t owner;                /* the thread that runs it */
     struct JSJit *next_all;
+    JSJitPair pair[JIT_PAIRS];      /* names made of two others, by a hash of the two */
 } JSJit;
 
 static void js_jit_set_tab(JSRuntime *rt, JSFunctionBytecode *b);

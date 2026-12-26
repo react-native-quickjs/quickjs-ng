@@ -1641,12 +1641,87 @@ static inline int jit_prim_num(JSValue v, double *d)
     return 1;
 }
 
+static JSAtom jit_find_atom(JSRuntime *rt, JSString *s);
+
+static void jit_pair_drop(JSRuntime *rt, JSJitPair *e)
+{
+    JSString *a = e->a, *b = e->b, *r = e->r;
+
+    e->a = e->b = e->r = NULL;
+    if (r != NULL) {
+        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, a));
+        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, b));
+        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, r));
+    }
+}
+
+/* Two names joined, which most often names a property: a name that is made again is there already, as the atom's string when there is such an atom, and
+   the lookup that comes next need not hash it. Uninitialized: they are joined in the ordinary way, and *pe is where jit_pair_note is told, or NULL. */
+static inline JSValue jit_pair_find(JSRuntime *rt, JSString *a, JSString *b, JSJitPair **pe)
+{
+    JSJitPair *e = &rt->jit->pair[(((uintptr_t)a >> 4) * 5 ^ (uintptr_t)b >> 4) & (JIT_PAIRS - 1)];
+
+    *pe = NULL;
+    if (e->a == a && e->b == b) {
+        if (likely(e->r != NULL)) {
+            if (unlikely((++e->hits & 63) == 0) && e->r->atom_type == 0) {
+                JSAtom atom = jit_find_atom(rt, e->r);      /* there may be a property of that name by now */
+
+                if (atom != JS_ATOM_NULL) {
+                    JSString *old = e->r;
+
+                    e->r = rt->atom_array[atom];
+                    JS_REF_COUNT(e->r)++;
+                    JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, old));
+                }
+            }
+            return JS_MKPTR(JS_TAG_STRING, e->r);
+        }
+        *pe = e;
+        return JS_UNINITIALIZED;
+    }
+    jit_pair_drop(rt, e);
+    e->a = a;
+    e->b = b;
+    e->hits = 0;
+    return JS_UNINITIALIZED;
+}
+
+/* `r`, owned, is what the pair makes. Gives back what is used of the two strings of that text. */
+static JSValue jit_pair_note(JSRuntime *rt, JSJitPair *e, JSString *a, JSString *b, JSValue r)
+{
+    JSString *s = JS_VALUE_GET_STRING(r);
+    JSAtom atom;
+
+    if (s->len > 64 || s->len < 2 || e->a != a || e->b != b)
+        return r;
+    atom = jit_find_atom(rt, s);
+    if (atom != JS_ATOM_NULL) {
+        s = rt->atom_array[atom];
+        JS_REF_COUNT(s)++;
+        JS_FreeValueRT(rt, r);
+        r = JS_MKPTR(JS_TAG_STRING, s);
+    }
+    JS_REF_COUNT(a)++;
+    JS_REF_COUNT(b)++;
+    JS_REF_COUNT(s)++;
+    e->r = s;
+    return r;
+}
+
 static JSValue jh_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
 {
     JSValue r;
     double x, y;
     int e;
+    JSJitPair *pair = NULL;
 
+    if (sub == REG_BIN_ADD && JS_VALUE_GET_TAG(a) == JS_TAG_STRING && JS_VALUE_GET_TAG(b) == JS_TAG_STRING &&
+        JS_VALUE_GET_STRING(a)->atom_type == JS_ATOM_TYPE_STRING && JS_VALUE_GET_STRING(b)->atom_type == JS_ATOM_TYPE_STRING) {
+        r = jit_pair_find(ctx->rt, JS_VALUE_GET_STRING(a), JS_VALUE_GET_STRING(b), &pair);
+        if (likely(!JS_IsUninitialized(r)))
+            return r;
+    }
     if ((sub == REG_BIN_ADD || sub == REG_BIN_SUB || sub == REG_BIN_MUL || sub == REG_BIN_DIV) && jit_prim_num(a, &x) && jit_prim_num(b, &y))
         return js_number(sub == REG_BIN_ADD ? x + y : sub == REG_BIN_SUB ? x - y : sub == REG_BIN_MUL ? x * y : x / y);
 
@@ -1675,6 +1750,8 @@ static JSValue jh_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
     JIT_ENTER(ctx, 2, a, b);
 
     if (sub == REG_BIN_ADD && (e = js_concat_short_cap(ctx, a, b, &r, 0)) != 0) {
+        if (pair != NULL && e > 0)
+            r = jit_pair_note(ctx->rt, pair, JS_VALUE_GET_STRING(a), JS_VALUE_GET_STRING(b), r);
         JIT_LEAVE(ctx);
         return unlikely(e < 0) ? JS_EXCEPTION : jit_out(ctx, r);
     }
