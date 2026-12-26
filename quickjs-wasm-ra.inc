@@ -184,7 +184,7 @@ static int wa_operands(JGraph *g, uint32_t c)
 {
     const JNode *n = jj_at(g, c);
 
-    return n->op == J_PHI ? 0 : jj_ninputs(n) + (n->op == J_LSEL && (n->flags & NF_FUSED) ? 2 : 0);
+    return n->op == J_PHI ? 0 : jj_ninputs(n) + (n->op == J_LSEL && (n->aux == JJ_SEL_FUSED) ? 2 : 0);
 }
 static uint32_t wa_operand(JGraph *g, uint32_t c, int k, uint32_t *late)
 {

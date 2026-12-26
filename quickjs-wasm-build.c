@@ -845,7 +845,7 @@ static uint32_t select_op(W *w, int t, uint32_t cond, uint32_t a, uint32_t b)
     cond = condition(w, cond);
     n = emit(w, J_LSEL, rep_of(t), cond, a, b, 0, 0);
     if (n != JN_NONE && cond != JN_NONE && (at(w, cond)->op == J_ICMP || at(w, cond)->op == J_LCMP) && at(w, cond)->next == n)
-        at(w, n)->flags |= NF_FUSED;
+        at(w, n)->aux = JJ_SEL_FUSED;
     return n;
 }
 
