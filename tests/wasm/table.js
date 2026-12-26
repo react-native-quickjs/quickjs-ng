@@ -150,4 +150,13 @@ const BAD = 'null function or function signature mismatch', OUT = 'table index i
   eq(e.isNull(), 1);
 }
 
+// more elements than there can be: a good module, of which there is no instance
+{
+  const m = new Mod();
+  m.table(FUNCREF, 0xffffffff);
+  m.func([I32], [], [], [get(0), callInd(m.type([], []))], 'f');
+  const mod = new WebAssembly.Module(m.bytes());
+  throws(() => new WebAssembly.Instance(mod), RangeError);
+}
+
 done('table');
