@@ -1067,7 +1067,8 @@ static void small_products(JGraph *g)
 
 /* ---- dead nodes and uses ---- */
 
-typedef struct Mark { JGraph *g; uint32_t *stack; uint32_t n; } Mark;
+typedef struct MarkSnap { uint32_t full, pos; uint8_t seen; } MarkSnap;     /* how often all of a snapshot is needed, and how often only its functions; what was marked of it */
+typedef struct Mark { JGraph *g; uint32_t *stack; uint32_t n; MarkSnap *snap; } Mark;
 
 static void mark(Mark *m, uint32_t n)
 {
@@ -1076,7 +1077,6 @@ static void mark(Mark *m, uint32_t n)
     if (n == JN_NONE)
         return;
     x = jj_at(m->g, n);
-    m->g->uses[n]++;
     if (!(x->flags & NF_USED)) {
         x->flags |= NF_USED;
         m->stack[m->n++] = n;
@@ -1106,15 +1106,21 @@ static int is_root(const JNode *n)
     }
 }
 
-/* Every node a snapshot chain names. A call only needs the functions, for a backtrace. */
+/* Every node a snapshot chain names. A call only needs the functions, for a backtrace. Many checks share a snapshot, and more share its callers':
+   each is gone through once, and count_snaps notes the uses. */
 static void mark_snap(Mark *m, uint32_t s, int full)
 {
     JGraph *g = m->g;
     uint32_t i, k;
 
-    for (; s != JN_NONE; s = g->snaps.v[s].parent) {
+    if (full)
+        m->snap[s].full++;
+    else
+        m->snap[s].pos++;
+    for (; s != JN_NONE && m->snap[s].seen < 1 + full; s = g->snaps.v[s].parent) {
         JSnap *q = &g->snaps.v[s];
 
+        m->snap[s].seen = (uint8_t)(1 + full);
         mark(m, q->callee);
         if (!full)
             continue;
@@ -1129,6 +1135,42 @@ static void mark_snap(Mark *m, uint32_t s, int full)
     }
 }
 
+static inline void add_uses(JGraph *g, uint32_t n, uint32_t by)
+{
+    if (n != JN_NONE)
+        g->uses[n] += by;
+}
+
+/* The uses in snapshots, one for each time a snapshot is needed. A caller's is made before those of the functions called from there. */
+static void count_snaps(Mark *m)
+{
+    JGraph *g = m->g;
+    uint32_t s, i, k;
+
+    for (s = g->snaps.n; s-- > 0;) {
+        const JSnap *q = &g->snaps.v[s];
+        uint32_t f = m->snap[s].full, p = m->snap[s].pos;
+
+        if ((f | p) == 0)
+            continue;
+        if (q->parent != JN_NONE) {
+            m->snap[q->parent].full += f;
+            m->snap[q->parent].pos += p;
+        }
+        add_uses(g, q->callee, f + p);
+        if (f == 0)
+            continue;
+        add_uses(g, q->thisv, f);
+        for (i = 0; i < q->n; i++)
+            add_uses(g, g->ents.v[q->first + i].node, f);
+        for (i = 0; i < q->nv; i++) {
+            const JSnapV *v = &g->vsnaps.v[q->vfirst + i];
+            for (k = 0; k < v->n; k++)
+                add_uses(g, g->pool.v[v->first + k], f);
+        }
+    }
+}
+
 static void mark_all(JGraph *g)
 {
     Mark m;
@@ -1137,7 +1179,8 @@ static void mark_all(JGraph *g)
 
     m.g = g;
     m.n = 0;
-    m.stack = jj_alloc(g->a, (g->n.n + 1) * sizeof(uint32_t));
+    m.stack = jj_alloc_raw(g->a, (g->n.n + 1) * sizeof(uint32_t));
+    m.snap = jj_alloc(g->a, (g->snaps.n + 1) * sizeof(MarkSnap));
     g->uses = jj_alloc(g->a, (g->n.n + 1) * sizeof(uint32_t));
     if (g->a->oom)
         return;
@@ -1155,11 +1198,14 @@ static void mark_all(JGraph *g)
         const JJOpInfo *oi = &jj_ops[n->op];
 
         in = jj_inputs(g, n);
-        for (k = 0, nin = jj_ninputs(n); k < nin; k++)
+        for (k = 0, nin = jj_ninputs(n); k < nin; k++) {
+            add_uses(g, in[k], 1);
             mark(&m, in[k]);
+        }
         if (n->snap != JN_NONE)
             mark_snap(&m, n->snap, ((oi->flags & OF_CHECK) && !(n->flags & NF_KNOWN)) || g->reason[id] == JX_CATCH);
     }
+    count_snaps(&m);
 }
 
 /* Unlink what nothing needs. */
@@ -3769,10 +3815,12 @@ int jj_compile(JJInput *in, JJOutput *out)
     JAlloc al;
     int k, i, total = in->inline_total;
     size_t mark0, top0;
+    const uint8_t **argcap;
 
     memset(out, 0, sizeof(*out));
     in->widen = jj_alloc(a, sizeof(*in->widen));
-    /* the pre-scans outlive one try, so they are made before the arena is marked */
+    /* the pre-scan of the function itself outlives one try, so it is made before the arena is marked. The others are looked at when a call of
+       them comes up, which for many never happens, and again in each try */
     g = jj_alloc(a, sizeof(*g));
     if (g == NULL) {
         out->why = "memory";
@@ -3781,15 +3829,13 @@ int jj_compile(JJInput *in, JJOutput *out)
     g->in = in;
     g->a = a;
     g->lay = in->lay;
+    if (jb_scan(g, &in->fns[0]) == NULL || (argcap = jj_alloc_raw(a, in->nfns * sizeof(*argcap))) == NULL) {
+        out->why = "pre-scan";
+        return 0;
+    }
+    jb_cap_scan(g, &in->fns[0]);
     for (i = 0; i < (int)in->nfns; i++)
-        if (jb_scan(g, &in->fns[i]) == NULL) {
-            if (i == 0) {
-                out->why = "pre-scan";
-                return 0;
-            }
-        } else {
-            jb_cap_scan(g, &in->fns[i]);
-        }
+        argcap[i] = in->fns[i].argcap;
     mark0 = a->used;
     top0 = a->top;
     in->novec = 0;
@@ -3800,6 +3846,10 @@ again:
         a->used = mark0;
         a->top = top0;
         a->oom = 0;
+        for (i = 1; i < (int)in->nfns; i++) {
+            in->fns[i].scan = NULL;
+            in->fns[i].argcap = argcap[i];
+        }
         in->widen->again = 0;
         memset(g, 0, sizeof(*g));
         g->in = in;

@@ -463,6 +463,15 @@ int jj_grow(JJArena *a, void *vec, size_t elem, uint32_t need)
 
     if (cap < need)
         cap = need;
+    if (w->cap != 0) {
+        /* what was handed out last goes on where it is */
+        size_t was = ((size_t)w->cap * elem + 15) & ~(size_t)15;
+
+        if ((uint8_t *)w->v + was == a->base + a->used && jj_alloc(a, (((size_t)cap * elem + 15) & ~(size_t)15) - was) != NULL) {
+            w->cap = cap;
+            return 1;
+        }
+    }
     p = jj_alloc(a, (size_t)cap * elem);
     if (p == NULL)
         return 0;
