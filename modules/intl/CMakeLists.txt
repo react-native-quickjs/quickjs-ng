@@ -69,7 +69,7 @@ add_library(qjs_intl STATIC
 add_dependencies(qjs_intl qjs_intl_generate)
 target_include_directories(qjs_intl
   PUBLIC "$<BUILD_INTERFACE:${root}/cpp>"
-  PRIVATE "${generated}" "${root}/desktop" "${root}/icu" "${root}/../text-encoding")
+  PRIVATE "${generated}" "${root}/.." "${root}" "${root}/desktop" "${root}/icu" "${root}/../text-encoding")
 target_link_libraries(qjs_intl PUBLIC ${QJS_ENGINE_TARGET})
 target_compile_features(qjs_intl PUBLIC cxx_std_20)
 set_target_properties(qjs_intl PROPERTIES POSITION_INDEPENDENT_CODE ON)
