@@ -30982,6 +30982,34 @@ static JSValue js_index_to_string(JSContext *ctx, uint32_t idx)
     return JS_AtomToValue(ctx, __JS_AtomFromUInt32(idx));
 }
 
+/* Is the name of a for-in still there? A proxy in the prototype chain is asked for the property too: its `has` can deny one that it lists. */
+static int js_for_in_has(JSContext *ctx, JSValueConst obj, JSAtom prop)
+{
+    JSObject *p;
+    JSValue o;
+    int ret = JS_HasProperty(ctx, obj, prop);
+
+    if (ret != 0 || JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return ret;
+    for (p = JS_VALUE_GET_OBJ(obj); p != NULL && p->class_id != JS_CLASS_PROXY; p = p->shape->proto)
+        ;
+    if (p == NULL)
+        return 0;
+    for (o = js_dup(JS_MKPTR(JS_TAG_OBJECT, p)); !JS_IsNull(o);) {
+        ret = JS_GetOwnPropertyInternal(ctx, NULL, JS_VALUE_GET_OBJ(o), prop);
+        if (ret == 0)
+            ret = js_poll_interrupts(ctx);
+        if (ret != 0) {
+            JS_FreeValue(ctx, o);
+            return ret;
+        }
+        o = JS_GetPrototypeFree(ctx, o);
+        if (JS_IsException(o))
+            return -1;
+    }
+    return 0;
+}
+
 /* enum_obj -> enum_obj value done */
 static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
 {
@@ -31015,7 +31043,7 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
                 continue;
             if (shape_live)
                 break;
-            ret = JS_HasProperty(ctx, it->obj, prop);
+            ret = js_for_in_has(ctx, it->obj, prop);
             if (ret < 0)
                 return ret;
             if (ret)
@@ -31077,7 +31105,7 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
             if (p->class_id == JS_CLASS_PROXY)
                 break;
         }
-        ret = JS_HasProperty(ctx, obj, prop);
+        ret = js_for_in_has(ctx, obj, prop);
         if (ret < 0)
             return ret;
         if (ret)
