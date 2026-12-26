@@ -917,12 +917,12 @@ static int emit_new_array(L *l, uint32_t n, uint32_t slow)
     JNode *x = jj_at(l->g, n);
     const JJLayout *lay = l->lay;
     JAsm *A = &l->A;
-    uint32_t *in = jj_inputs(l->g, x), cnt = x->in[1], cls = 4 + cnt - 2, k;
+    uint32_t *in = jj_inputs(l->g, x), cnt = x->in[1], room = cnt == 2 ? JJ_ARRAY_EMPTY : cnt - 2, cls = 4 + room, k;
     int64_t ep = (const char *)lay->y_epoch - ((const char *)lay->y_cls + cls * lay->y_cls_size);
     int32_t body = 8 + lay->off_arr_body;
     int t[2];
 
-    if (lay->y_cls == NULL || cnt < 3 || cnt > 10 || lay->y_stride[cls] == 0 || ep != (int32_t)ep || !young_regs(l, in, 2, cnt, t))
+    if (lay->y_cls == NULL || cnt > 10 || lay->y_stride[cls] == 0 || ep != (int32_t)ep || !young_regs(l, in, 2, cnt, t))
         return 0;
     young_cell(l, cls, t, slow);
     ja_movi(A, JR_S1, lay->y_head[cls]);
@@ -941,8 +941,10 @@ static int emit_new_array(L *l, uint32_t n, uint32_t slow)
     ja_st(A, JSZ_64, JR_S1, t[1], 8 + lay->off_arr_values);
     ja_movi(A, JR_S1, (uint64_t)JJ_TAG_INT << 48 | (cnt - 2));
     ja_st(A, JSZ_64, JR_S1, t[1], body);
-    ja_st(A, JSZ_32, JR_S1, t[1], 8 + lay->off_arr_size);
     ja_st(A, JSZ_32, JR_S1, t[1], 8 + lay->off_arr_count);
+    if (cnt == 2)
+        ja_movi(A, JR_S1, room);
+    ja_st(A, JSZ_32, JR_S1, t[1], 8 + lay->off_arr_size);
     ja_movi(A, JR_S1, 0);
     ja_st(A, JSZ_32, JR_S1, t[1], 8 + lay->off_arr_holes);
     for (k = 2; k < cnt; k++)
@@ -2858,8 +2860,9 @@ static void emit_store(L *l, uint32_t n)
 }
 
 /* Room for one more element of the array `a` at its end, `b`; `t` is free. To `ex` when the element is there already, to `ok` when that is for the
-   engine to do; goes on at `ex`. `how`: 1, the array's length is its number of elements; 2, an element that is a hole goes to the engine. */
-static void append_fast(L *l, int a, int b, int t, uint32_t how, uint32_t ok, uint32_t ex)
+   engine to do; goes on at `ex`. `how`: 1, the array's length is its number of elements; 2, an element that is a hole goes to the engine.
+   With `val`, a value without a count, that one is stored, and it goes on at `end` behind the store. */
+static void append_fast(L *l, int a, int b, int t, uint32_t how, uint32_t ok, uint32_t ex, uint32_t val, uint32_t end)
 {
     JAsm *A = &l->A;
     const JJLayout *lay = l->lay;
@@ -4987,6 +4990,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
     case J_GROW: {
         JLoc *p = &l->al->loc[x->in[0]], *q = &l->al->loc[x->in[1]];
         int kc = jj_is_const(jj_at(l->g, x->in[1])), t;
+        uint32_t v;
 
         if (l->few && keep_here(l, n, -1, JN_NONE, JN_NONE, ex))
             break;

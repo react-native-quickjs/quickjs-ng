@@ -13296,6 +13296,7 @@ exception:
 
 #if QJS_REGVM
 #define JS_YARR_MAX 8
+#define JS_YARR_EMPTY 4         /* the elements that `[]` has room for; compiled code knows it as JJ_ARRAY_EMPTY */
 #define JS_YARR_LONG 1024        /* the longest array the nursery has a size class for; between the two the elements are counted when it is promoted, as an old copy counts them when it is made */
 #endif
 #if QJS_REGVM && !QJS_PACKED_ARRAYS
@@ -13424,8 +13425,9 @@ static JSValue regvm_array_from_regs(JSContext *ctx, const JSValue *src,
                                      int count)
 {
 #if !QJS_PACKED_ARRAYS
-    if (JS_RELAXED_LOAD(y_interp_on) && y_mine(ctx) && count > 0 && count <= JS_YARR_LONG) {
-        JSValue obj = js_new_young_array(ctx, src, count);
+    if (JS_RELAXED_LOAD(y_interp_on) && y_mine(ctx) && count <= JS_YARR_LONG) {
+        /* `[]` has room for the first elements put in */
+        JSValue obj = js_new_young_array_room(ctx, src, count, count != 0 ? count : JS_YARR_EMPTY);
         if (JS_VALUE_GET_TAG(obj) != JS_TAG_UNINITIALIZED)
             return obj;
     }

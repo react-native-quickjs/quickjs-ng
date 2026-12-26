@@ -60,6 +60,7 @@
 #define JJ_TAG_SYMBOL       5
 #define JJ_TAG_BIGINT       6
 #define JJ_TAG_COUNTED_END  7       /* tags below this one are reference counted */
+#define JJ_ARRAY_EMPTY 4            /* elements that `[]` has room for */
 #define JJ_PLAIN_ROOM_MAX 31        /* fields an object made here has room for at most */
 #define JJ_TAG_INT          7
 #define JJ_TAG_BOOL         8

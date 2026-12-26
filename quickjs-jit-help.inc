@@ -1321,8 +1321,9 @@ static JSValue jh_new_array(JSContext *ctx, JSValue callee, JSValue v)
     if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_INT && JS_VALUE_GET_INT(v) >= 0)) {
 #if !QJS_PACKED_ARRAYS
         uint32_t n = (uint32_t)JS_VALUE_GET_INT(v), room = n + (n == 0);
-        JSObject *p = room <= JS_YARR_MAX && JS_RELAXED_LOAD(y_interp_on) && !y_formless && y_mine(ctx) ?
-                      js_young_array_cell(ctx, 4 + room, &js_young_arr_bsi[room], ctx->array_shape, 1, (int)room, 0) : NULL;
+        JSObject *p = room > JS_YARR_LONG || !JS_RELAXED_LOAD(y_interp_on) || y_formless || !y_mine(ctx) ? NULL :
+                      room > JS_YARR_MAX ? js_young_long_array(ctx, 0, (int)room) :
+                      js_young_array_cell(ctx, 4 + room, &js_young_arr_bsi[room], ctx->array_shape, 1, (int)room, 0);
 
         r = p != NULL ? js_young_result(JIT_OBJVAL(p)) : js_new_array_room(ctx, n);
         if (likely(!JS_IsException(r)))
