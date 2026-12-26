@@ -5041,6 +5041,8 @@ static void put_in(JB *jb, uint32_t o, uint32_t k, uint32_t v, int cls, int fb)
         jb_check(jb, J_CHECK_ARR, R_NONE, 0, o, JN_NONE, never_ran(jb, fb), JX_SHAPE);
     else
         jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o, JN_NONE, (uint32_t)(jb->g->lay->cls_ta_first + cls - 1), JX_SHAPE);
+    if (cls == 0)
+        v = jb_tag(jb, v);              /* nothing comes between making room and the store, so that they can be one */
     if (cls == 0 && (fb & JF_BOUNDS)) {
         /* anywhere: over a hole or past the end, too */
         jb_check(jb, J_GROW, R_NONE, 0, o, k, 2, JX_SHAPE);
@@ -5051,7 +5053,6 @@ static void put_in(JB *jb, uint32_t o, uint32_t k, uint32_t v, int cls, int fb)
         jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, k, n, 0, JX_BOUNDS);
     }
     if (cls == 0) {
-        v = jb_tag(jb, v);
         jb_check3(jb, J_STORE_ELEM, R_NONE, 0, o, k, v, 0, JX_BOUNDS);
         jb->effect = 1;
         return;

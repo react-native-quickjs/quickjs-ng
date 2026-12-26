@@ -167,6 +167,7 @@ typedef struct L {
     JJ_VEC(LWTable) wtables;
 #endif
     uint32_t plain_obj;             /* the object a store was made into last in this block: known to be no prototype, and watched by nobody */
+    uint32_t grown_at, grown;       /* the store of an element that has been made by the node that made room for it, and the label behind it */
 } L;
 
 static void lfail(L *l) { l->A.failed = 1; }
@@ -2862,6 +2863,7 @@ static void append_fast(L *l, int a, int b, int t, uint32_t how, uint32_t ok, ui
 {
     JAsm *A = &l->A;
     const JJLayout *lay = l->lay;
+    uint32_t bad = val != JN_NONE ? lay->flags_event : 0;
 
     ja_ld(A, JSZ_32, JR_S0, a, lay->off_arr_count);
     ja_cmp(A, 0, b, JR_S0);
@@ -2888,7 +2890,7 @@ static void append_fast(L *l, int a, int b, int t, uint32_t how, uint32_t ok, ui
     ja_cmp(A, 1, JR_S1, t);
     ja_jcc(A, JCC_NE, ok);
     ja_ld(A, JSZ_16, JR_S1, a, lay->off_flags);
-    ja_opi(A, JA_AND, 0, JR_S1, JR_S1, (int32_t)(lay->flags_plain | lay->fast_mask));
+    ja_opi(A, JA_AND, 0, JR_S1, JR_S1, (int32_t)(lay->flags_plain | lay->fast_mask | bad));
     ja_cmpi(A, 0, JR_S1, (int32_t)(lay->flags_arr | lay->fast_mask));
     ja_jcc(A, JCC_NE, ok);
     ja_testi(A, JSZ_8, JR_CTX, lay->off_ctx_std, lay->std_mask);
@@ -2913,9 +2915,35 @@ static void append_fast(L *l, int a, int b, int t, uint32_t how, uint32_t ok, ui
     }
     ja_st(A, JSZ_32, JR_S1, a, lay->off_arr_count);
     ja_ld(A, JSZ_64, t, a, lay->off_arr_values);
-    load_const(l, JR_S1, (uint64_t)JJ_TAG_UNDEFINED << 48, 0);
-    ja_stx(A, JSZ_64, JR_S1, t, b);
+    if (val != JN_NONE) {
+        ja_stx(A, JSZ_64, gp(l, val, JR_S1), t, b);
+        ja_jmp(A, end);
+    } else {
+        load_const(l, JR_S1, (uint64_t)JJ_TAG_UNDEFINED << 48, 0);
+        ja_stx(A, JSZ_64, JR_S1, t, b);
+    }
     ja_bind(A, ex);
+}
+
+/* The value the store behind the node `n` puts into the element that `n` makes room for, when nothing comes between the two and the value has no
+   count. JN_NONE: that store is made by itself. */
+static uint32_t grown_value(L *l, uint32_t n)
+{
+    JGraph *g = l->g;
+    JNode *x = jj_at(g, n), *y;
+    uint32_t s = x->next;
+
+    while (s != JN_NONE && jj_is_const(jj_at(g, s)))
+        s = jj_at(g, s)->next;
+    if (s == JN_NONE)
+        return JN_NONE;
+    y = jj_at(g, s);
+    if (y->op != J_STORE_ELEM || y->in[0] != x->in[0] || y->in[1] != x->in[1] ||
+        ((jj_at(g, y->in[2])->type & JT_COUNTED) && jj_at(g, y->in[2])->op != J_CONST_I32))
+        return JN_NONE;
+    l->grown_at = s;
+    l->grown = ja_label(&l->A);
+    return y->in[2];
 }
 
 /* The string in S0 is a slice of another one, or its characters are somewhere else: put into S0 what lies as far in front of its characters
@@ -4670,7 +4698,13 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
             }
         }
         break;
-    case J_STORE_SLOT: case J_STORE_ELEM: emit_store(l, n); break;
+    case J_STORE_SLOT: case J_STORE_ELEM:
+        emit_store(l, n);
+        if (l->grown_at == n) {
+            ja_bind(A, l->grown);
+            l->grown_at = JN_NONE;
+        }
+        break;
     case J_SLOT_OR:
         d = gdst(l, n, JR_S1);
         c = cold(l, n, d, 0);
@@ -4958,7 +4992,8 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         }
         gp(l, x->in[0], a);
         gp(l, x->in[1], b);
-        append_fast(l, a, b, t, x->aux, ok, ex);
+        v = x->aux != 1 ? grown_value(l, n) : JN_NONE;
+        append_fast(l, a, b, t, x->aux, ok, ex, v, l->grown);
         break;
     }
     case J_CHECK_END:
@@ -5554,6 +5589,7 @@ body:
         l->nextlab = i + 1 < ne ? l->blabel[emit[i + 1]] : JN_NONE;
         l->skipto = JN_NONE;
         l->plain_obj = JN_NONE;
+        l->grown_at = JN_NONE;
         /* the first block of a loop that is entered by a jump: the filling is never run */
         if (lp != 0 && !g->b.v[emit[i]].cold && i > 0 && g->b.v[emit[i - 1]].loop != lp && !g->loops.v[lp - 1].has_call) {
             pad(A);
@@ -5878,7 +5914,7 @@ static void shared_grow(LShared *h, int a, int b, uint32_t how, uint32_t word)
     uint32_t slow = ja_label(A), done = ja_label(A);
 
     shared_enter(h);
-    append_fast(h->l, a, b, h->t0, how, slow, done);
+    append_fast(h->l, a, b, h->t0, how, slow, done, JN_NONE, 0);
     shared_leave(h, 0);
     ja_movi(A, JR_S1, 1);
     ja_cmpi(A, 0, JR_S1, 0);
