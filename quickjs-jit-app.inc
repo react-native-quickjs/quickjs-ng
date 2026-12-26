@@ -58,6 +58,7 @@ int JS_LoadJITCode(JSRuntime *rt, const char *path)
         J->image->rt = rt;
         if (im_map(J, J->image, fd)) {
             J->image->only = 1;
+            J->ahead = 1;
             J->image->les = calloc(IM_LESSONS, sizeof(JSImLesson));
         } else {
             J->image->h = NULL;

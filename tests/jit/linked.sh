@@ -15,6 +15,15 @@ for f in "$@"; do
     timeout 60 "$n.run" "$f" > "$n.got" 2>&1
     cmp -s "$n.want" "$n.got" || { echo "FAIL $(basename "$f"): other output"; diff "$n.want" "$n.got" | head -5; bad=1; }
     QJS_JIT_STATS=2 timeout 60 "$n.run" "$f" 2>&1 | grep -q "jit: .*@[0-9]" || { echo "FAIL $(basename "$f"): none of its code is entered"; bad=1; }
+    # a unit that was made for another engine (a byte of the numbers in its head is changed): the compiler does the work
+    if [ "$f" = "$1" ]; then
+        node -e 'const fs = require("fs"), f = process.argv[1], b = fs.readFileSync(f); b[88] ^= 1; fs.writeFileSync(f, b)' "$n.c"
+        node "$here/../../jit/unit.mjs" "$n.c" --out "$d" --name "$(basename "$n")" > "$n.log" 2>&1 && ${CC:-clang} -c "$n.S" -o "$n.o" >> "$n.log" 2>&1 &&
+            ${CC:-clang} -rdynamic $objs "$d/data.o" "$n.o" -o "$n.run" -lm -lpthread -ldl >> "$n.log" 2>&1 || { echo "FAIL $(basename "$f"): no program with another head"; bad=1; }
+        QJS_JIT_SYNC=1 QJS_JIT_STATS=1 timeout 60 "$n.run" "$f" > "$n.got" 2> "$n.err"
+        cmp -s "$n.want" "$n.got" || { echo "FAIL $(basename "$f"): other output with a refused unit"; bad=1; }
+        grep -q "jit: .* [1-9][0-9]* optimized" "$n.err" || { echo "FAIL $(basename "$f"): nothing is compiled when the unit is refused"; head -5 "$n.err"; bad=1; }
+    fi
     rm -f "$n".*
 done
 echo "linked code: $# tests"

@@ -5,6 +5,7 @@
 static uint8_t *REGVM_CC regvm_t_image(REGVM_ARGS);
 static const regvm_handler regvm_image_table[256] = { JT64(regvm_t_image), JT64(regvm_t_image), JT64(regvm_t_image), JT64(regvm_t_image) };
 
+static void jit_compile_all(JSJit *J);
 static int im_only(const JSJit *J) { return QJS_JIT_AHEAD || (J->image != NULL && J->image->only); }
 
 /* ---- the functions of the program ---- */
@@ -1133,14 +1134,12 @@ static int im_map(JSJit *J, JSJitImage *M, int fd)
 }
 
 /* The first function of a context is there: the names of the file can be made atoms, and the layout compared. */
-static int im_ready(JSJit *J, JSContext *ctx)
+static int im_check(JSJit *J, JSContext *ctx)
 {
     JSJitImage *M = J->image;
     JJLayout lay;
     uint32_t i;
 
-    if (M->ready)
-        return M->ready == 1;
     M->ready = 2;
     im_layout(ctx, M->job);
     im_plain_layout(&lay, &M->job->lay);
@@ -1167,6 +1166,20 @@ static int im_ready(JSJit *J, JSContext *ctx)
     }
     M->ready = 1;
     return 1;
+}
+
+/* A file or unit that does not fit is as good as none: the compiler does the work, unless the host wants none. */
+static int im_ready(JSJit *J, JSContext *ctx)
+{
+    JSJitImage *M = J->image;
+
+    if (likely(M->ready))
+        return M->ready == 1;
+    if (im_check(J, ctx))
+        return 1;
+    if (!QJS_JIT_AHEAD && !J->ahead)
+        jit_compile_all(J);
+    return 0;
 }
 
 static void im_note_lesson(JSJitImage *M, uint64_t fn, uint32_t pc, uint32_t reason);
@@ -1367,8 +1380,10 @@ static void js_jit_image_open(JSRuntime *rt)
         im_unmap(J);
     }
     if (J->image != NULL)
-        J->image->only = getenv("QJS_JIT_KEPT_ONLY") != NULL || in == NULL;
-    if (J->image != NULL && J->image->only && (J->image->les_out = getenv("QJS_JIT_LESSONS")) != NULL)
+        J->image->only = js_env("QJS_JIT_KEPT_ONLY") != NULL || in == NULL;
+    if (js_env("QJS_JIT_KEPT_ONLY") != NULL)
+        J->ahead = 1;
+    if (J->image != NULL && J->image->only && (J->image->les_out = js_env("QJS_JIT_LESSONS")) != NULL)
         J->image->les = calloc(IM_LESSONS, sizeof(JSImLesson));
     if (fd >= 0)
         close(fd);

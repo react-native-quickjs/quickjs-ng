@@ -414,6 +414,21 @@ static void js_jit_context_init(JSContext *ctx)
     ctx->jit_false = JJ_FALSE;
 }
 
+/* What has no saved code is not left to the interpreter any more. */
+static void jit_compile_all(JSJit *J)
+{
+    struct list_head *el;
+
+    if (J->image != NULL)
+        J->image->only = 0;
+    list_for_each(el, &J->fns) {
+        JSJitFn *jf = list_entry(el, JSJitFn, link);
+
+        if (jf->state == JIT_READY && !jf->watched)
+            jf->state = JIT_COLD;               /* from now on it can be watched and compiled */
+    }
+}
+
 void JS_SetJITMode(JSRuntime *rt, int mode)
 {
     JSJit *J = rt->jit;
@@ -421,18 +436,13 @@ void JS_SetJITMode(JSRuntime *rt, int mode)
 
     if (J == NULL || J->quit || mode < JS_JIT_OFF || mode > JS_JIT_AHEAD)
         return;
+    J->ahead = mode == JS_JIT_AHEAD;
     if (mode == JS_JIT_AHEAD) {
         mode = J->image != NULL ? JS_JIT_FULL : JS_JIT_OFF;
         if (J->image != NULL)
             J->image->only = 1;
     } else if (mode == JS_JIT_FULL && im_only(J)) {
-        J->image->only = 0;
-        list_for_each(el, &J->fns) {
-            JSJitFn *jf = list_entry(el, JSJitFn, link);
-
-            if (jf->state == JIT_READY && !jf->watched)
-                jf->state = JIT_COLD;               /* from now on it can be watched and compiled */
-        }
+        jit_compile_all(J);
     }
     if (mode == J->mode)
         return;
