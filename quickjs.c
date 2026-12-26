@@ -1252,6 +1252,7 @@ typedef struct JSStackFrame {
        the coroutine's locals keep the (suspended) coroutine reachable by
        the cycle collector. */
     struct JSGCObjectHeader *cur_gc_obj;
+#if QJS_REGVM
     /* The register window this frame owns, or NULL when it does not run
        register code. `rv_regs[0..rv_nregs)` are roots for the deferred-RC
        collector. */
@@ -1278,6 +1279,7 @@ typedef struct JSStackFrame {
     struct JSRegRun *rv_rec;
 #if QJS_JIT
     uint64_t rv_live;           /* parked by compiled code: bit 63, and the registers that hold something; 0: not known */
+#endif
 #endif
 } JSStackFrame;
 
@@ -1508,9 +1510,9 @@ static void regvm_for_each_root_range(JSRuntime *rt, JSRegRootFn fn,
         js_jit_roots(rt, fn, opaque);
 #endif
     for (sf = rt->current_stack_frame; sf != NULL; sf = sf->prev_frame) {
+#if QJS_REGVM
         if (sf->rv_regs && sf->rv_nregs)
             fn(opaque, sf->rv_regs, sf->rv_nregs);
-#if QJS_REGVM
         regvm_light_walk(regvm_light_head(sf->rv_light), fn, opaque);
 #endif
     }
@@ -1519,10 +1521,25 @@ static void regvm_for_each_root_range(JSRuntime *rt, JSRegRootFn fn,
 
 /* Publish a frame's live register window as a GC root range. A no-op without
    the deferred-RC collector. */
-#if QJS_DRC || QJS_DRC_VALIDATE
+#if QJS_REGVM && (QJS_DRC || QJS_DRC_VALIDATE)
 #define REGVM_SET_ROOT(sf_, r_, n_) do { (sf_)->rv_regs = (r_); (sf_)->rv_nregs = (n_); } while (0)
 #else
 #define REGVM_SET_ROOT(sf_, r_, n_) ((void)0)
+#endif
+
+/* A frame that has no record of its own goes on the chain, or leaves it: it keeps the current record and there is none while it runs. The stack
+   VM has no records. */
+#if QJS_REGVM
+#define REGVM_ENTER_FRAME(rt_, sf_) do { \
+        regvm_light_seal(rt_, (rt_)->regvm_cur); \
+        (sf_)->rv_light = (rt_)->regvm_cur; \
+        (sf_)->rv_rec = NULL; \
+        (rt_)->regvm_cur = NULL; \
+    } while (0)
+#define REGVM_LEAVE_FRAME(rt_, sf_) ((void)((rt_)->regvm_cur = (sf_)->rv_light))
+#else
+#define REGVM_ENTER_FRAME(rt_, sf_) ((void)0)
+#define REGVM_LEAVE_FRAME(rt_, sf_) ((void)0)
 #endif
 
 typedef enum {
@@ -7828,11 +7845,14 @@ JSValue JS_EvalInStackFrame(JSContext *ctx, int level,
 
     JSRuntime *rt = ctx->rt;
     JSStackFrame *saved = rt->current_stack_frame;
+#if QJS_REGVM
     struct JSRegRun *saved_light = rt->regvm_cur;
     struct JSRegRun *target_light = target->rv_light, *target_rec = target->rv_rec;
+#endif
     JSValue *eval_vars = NULL;
     JSValue ret;
 
+#if QJS_REGVM
     regvm_light_seal(rt, rt->regvm_cur);
     if (fr.light != NULL) {
         /* the scratch stands in for the target's missing JSStackFrame */
@@ -7843,16 +7863,19 @@ JSValue JS_EvalInStackFrame(JSContext *ctx, int level,
         target->rv_rec = NULL;
     }
     rt->regvm_cur = NULL;
+#endif
     rt->current_stack_frame = target;
 
     ret = JS_EvalInternal(ctx, JS_UNDEFINED, input, input_len,
                           filename ? filename : "<debugger-eval>",
                           1, JS_EVAL_TYPE_DIRECT, scope_idx);
 
+#if QJS_REGVM
     /* the frame goes on: when it returns, `rv_light` becomes the current record again */
     target->rv_light = target_light;
     target->rv_rec = target_rec;
     rt->regvm_cur = saved_light;
+#endif
     rt->current_stack_frame = saved;
     js_free(ctx, eval_vars);
     return ret;
@@ -13737,10 +13760,7 @@ static JSValue js_call_c_function_data(JSContext *ctx, JSValueConst func_obj,
     }
     prev_sf = rt->current_stack_frame;
     sf->prev_frame = prev_sf;
-    regvm_light_seal(rt, rt->regvm_cur);
-    sf->rv_light = rt->regvm_cur;
-    sf->rv_rec = NULL;
-    rt->regvm_cur = NULL;
+    REGVM_ENTER_FRAME(rt, sf);
     REGVM_SET_ROOT(sf, NULL, 0);
     rt->current_stack_frame = sf;
     // TODO(bnoordhuis) switch realms like js_call_c_function does
@@ -13749,7 +13769,7 @@ static JSValue js_call_c_function_data(JSContext *ctx, JSValueConst func_obj,
     sf->cur_func = unsafe_unconst(func_obj);
     sf->arg_count = argc;
     ret = s->func(ctx, this_val, argc, arg_buf, s->magic, vc(s->data));
-    rt->regvm_cur = sf->rv_light;
+    REGVM_LEAVE_FRAME(rt, sf);
     rt->current_stack_frame = sf->prev_frame;
     return ret;
 }
@@ -13966,10 +13986,7 @@ static JSValue js_call_c_closure(JSContext *ctx, JSValueConst func_obj,
 
     prev_sf = rt->current_stack_frame;
     sf->prev_frame = prev_sf;
-    regvm_light_seal(rt, rt->regvm_cur);
-    sf->rv_light = rt->regvm_cur;
-    sf->rv_rec = NULL;
-    rt->regvm_cur = NULL;
+    REGVM_ENTER_FRAME(rt, sf);
     REGVM_SET_ROOT(sf, NULL, 0);
     rt->current_stack_frame = sf;
     // TODO(bnoordhuis) switch realms like js_call_c_function does
@@ -13978,7 +13995,7 @@ static JSValue js_call_c_closure(JSContext *ctx, JSValueConst func_obj,
     sf->cur_func = unsafe_unconst(func_obj);
     sf->arg_count = argc;
     ret = s->func(ctx, this_val, argc, arg_buf, s->magic, s->opaque);
-    rt->regvm_cur = sf->rv_light;
+    REGVM_LEAVE_FRAME(rt, sf);
     rt->current_stack_frame = sf->prev_frame;
 
     return ret;
@@ -33048,10 +33065,7 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
 
     prev_sf = rt->current_stack_frame;
     sf->prev_frame = prev_sf;
-    regvm_light_seal(rt, rt->regvm_cur);
-    sf->rv_light = rt->regvm_cur;
-    sf->rv_rec = NULL;
-    rt->regvm_cur = NULL;
+    REGVM_ENTER_FRAME(rt, sf);
     REGVM_SET_ROOT(sf, NULL, 0);
     rt->current_stack_frame = sf;
     ctx = p->u.cfunc.realm; /* change the current realm */
@@ -33157,7 +33171,7 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
         abort();
     }
 
-    rt->regvm_cur = sf->rv_light;
+    REGVM_LEAVE_FRAME(rt, sf);
     rt->current_stack_frame = sf->prev_frame;
     return ret_val;
 }
@@ -41038,10 +41052,7 @@ static int regvm_call_native(JSContext *ctx, JSValueConst cf, JSValueConst this_
         return 1;
     }
     sf->prev_frame = rt->current_stack_frame;
-    regvm_light_seal(rt, rt->regvm_cur);
-    sf->rv_light = rt->regvm_cur;
-    sf->rv_rec = NULL;
-    rt->regvm_cur = NULL;
+    REGVM_ENTER_FRAME(rt, sf);
     REGVM_SET_ROOT(sf, NULL, 0);
     rt->current_stack_frame = sf;
     sf->is_strict_mode = false;
@@ -41053,7 +41064,7 @@ static int regvm_call_native(JSContext *ctx, JSValueConst cf, JSValueConst this_
         *pret = p->u.cfunc.c_function.generic(p->u.cfunc.realm, this_obj, na, av);
     else
         *pret = p->u.cfunc.c_function.generic_magic(p->u.cfunc.realm, this_obj, na, av, p->u.cfunc.magic);
-    rt->regvm_cur = sf->rv_light;
+    REGVM_LEAVE_FRAME(rt, sf);
     rt->current_stack_frame = sf->prev_frame;
     return 1;
 }
@@ -50794,7 +50805,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
         sf->cur_pc = pc;
         sf->cur_sp = sp;
         regs[regvm_frame_regs(b)] = js_int32(regvm_nctl);
-        rt->regvm_cur = sf->rv_light;
+        REGVM_LEAVE_FRAME(rt, sf);
         rt->current_stack_frame = sf->prev_frame;
         return ret_val;
 
@@ -50827,7 +50838,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
         }
         if (unlikely(sf->var_ref_count != 0))
             js_closcyc_frame(rt, sf, true);
-        rt->regvm_cur = sf->rv_light;
+        REGVM_LEAVE_FRAME(rt, sf);
         rt->current_stack_frame = sf->prev_frame;
         if (unlikely(y_formless) && JS_VALUE_GET_TAG(ret_val) == JS_TAG_OBJECT && Y_IS(JS_VALUE_GET_PTR(ret_val)) && Y_YOUNG(JS_VALUE_GET_PTR(ret_val)))
             y_promote_now(JS_VALUE_GET_OBJ(ret_val));
@@ -52978,10 +52989,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             sf->cur_sp = NULL; /* cur_sp is NULL if the function is running */
             pc = sf->cur_pc;
             sf->prev_frame = rt->current_stack_frame;
-            regvm_light_seal(rt, rt->regvm_cur);
-            sf->rv_light = rt->regvm_cur;
-            sf->rv_rec = NULL;
-            rt->regvm_cur = NULL;
+            REGVM_ENTER_FRAME(rt, sf);
             rt->current_stack_frame = sf;
             if (s->throw_flag) {
 #if QJS_REGVM
@@ -53191,10 +53199,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     /* sf->cur_pc must we set to pc before any recursive calls to JS_CallInternal. */
     sf->cur_pc = NULL;
     sf->prev_frame = rt->current_stack_frame;
-    regvm_light_seal(rt, rt->regvm_cur);
-    sf->rv_light = rt->regvm_cur;
-    sf->rv_rec = NULL;
-    rt->regvm_cur = NULL;
+    REGVM_ENTER_FRAME(rt, sf);
     rt->current_stack_frame = sf;
     ctx = b->realm; /* set the current realm */
 
@@ -56658,7 +56663,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         if (unlikely(sf->var_ref_count != 0))
             js_closcyc_frame(rt, sf, false);
     }
-    rt->regvm_cur = sf->rv_light;
+    REGVM_LEAVE_FRAME(rt, sf);
     rt->current_stack_frame = sf->prev_frame;
     return ret_val;
 }
@@ -57183,7 +57188,9 @@ static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
     int i, arg_buf_len, n;
 
     sf = &s->frame;
+#if QJS_REGVM
     sf->rv_rec = NULL;
+#endif
     p = JS_VALUE_GET_OBJ(func_obj);
     b = p->u.func.function_bytecode;
     if (unlikely(b->is_lazy) && async_func_body(ctx, b))
@@ -57417,7 +57424,7 @@ static JSValue js_aot_run_coroutine(JSContext *ctx, JSAsyncFunctionState *s,
     /* as js_regvm_execute: a throw leaves the frame at its resting pointer, not NULL */
     sf->cur_sp = JS_IsException(ret_val) ? regs + regvm_frame_regs(b) + REGVM_HS - 1 : run.sf->cur_sp;
     regs[regvm_frame_regs(b)] = js_int32(run.nctl);
-    rt->regvm_cur = sf->rv_light;
+    REGVM_LEAVE_FRAME(rt, sf);
     rt->current_stack_frame = sf->prev_frame;
     return ret_val;
 }
@@ -57548,7 +57555,7 @@ static JSValue js_regvm_generator_end(JSContext *caller_ctx, JSAsyncFunctionStat
             sf->cur_pc = ip;
             sf->cur_sp = hs + REGVM_HS - 1;
             hs[0] = js_int32(run->nctl);
-            rt->regvm_cur = sf->rv_light;
+            REGVM_LEAVE_FRAME(rt, sf);
             rt->current_stack_frame = sf->prev_frame;
             return code;
         }
@@ -58085,10 +58092,7 @@ static __attribute__((noinline)) int regvm_delegate_call(JSContext *ctx, JSRegRu
     /* the body runs in the first `next`, which a backtrace shows */
     f->cap_ip = next;
     next_sf.prev_frame = rt->current_stack_frame;
-    regvm_light_seal(rt, rt->regvm_cur);
-    next_sf.rv_light = rt->regvm_cur;
-    next_sf.rv_rec = NULL;
-    rt->regvm_cur = NULL;
+    REGVM_ENTER_FRAME(rt, &next_sf);
     REGVM_SET_ROOT(&next_sf, NULL, 0);
     next_sf.is_strict_mode = false;
     next_sf.is_constructor = false;
@@ -81988,7 +81992,7 @@ aot_call_record(JSContext *caller_ctx, JSObject *co, JSFunctionBytecode *cb,
         sf->cur_pc = NULL;
         build_backtrace(cb->realm, rt->current_exception, JS_UNDEFINED, NULL, 0, 0, 0);
     }
-    rt->regvm_cur = sf->rv_light;
+    REGVM_LEAVE_FRAME(rt, sf);
     rt->current_stack_frame = sf->prev_frame;
     regvm_record_release(rt, rec);
     *out = ret;
