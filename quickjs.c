@@ -16065,7 +16065,8 @@ static void js_free_value_rt_slow(JSRuntime *rt, JSValue v)
     }
 }
 
-void JS_FreeValueRT(JSRuntime *rt, JSValue v)
+/* Called from more than a thousand places, most of which run rarely: a call is as fast there, and a copy at each took 70 KB. */
+no_inline void JS_FreeValueRT(JSRuntime *rt, JSValue v)
 {
 #if QJS_NAN_BOXING64 && !defined(NDEBUG)
     /* See JS_DupValueRT: a counted tag with a NULL pointer is not a value the
