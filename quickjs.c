@@ -59264,7 +59264,8 @@ static void js_free_skim_inner(JSRuntime *rt, JSSkimInner *in);
 /* Where the body of a function begins that was skimmed (quickjs-skim.inc), and what else its parse needs. The positions are relative to it. */
 typedef struct JSSkimPos {
     JSSkimInner *inner; /* or NULL */
-    uint32_t offset; /* of the body in the text of the function */
+    uint32_t base;   /* of the function in its source text: that of a constructor is the text of its class */
+    uint32_t offset; /* of the body in the text of the function; with `params`, of the '(' */
     int line, col, last_line, last_col;
     int eol, mark, line_start;
     int end_line, end_col; /* of the token after the function: the return at its end has that position */
@@ -59274,6 +59275,7 @@ typedef struct JSSkimPos {
     uint8_t scan_all : 1;
     uint8_t compile_only : 1;
     uint8_t regvm_fast : 1;
+    uint8_t params : 1; /* the parameters have code: they are parsed again too */
 } JSSkimPos;
 
 typedef struct JSToken {
@@ -65153,6 +65155,10 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
     put_u32(fd->byte_code.buf + ctor_cpool_offset, ctor_fd->parent_cpool_idx);
 
     /* store the class source code in the constructor. */
+#if QJS_REGVM
+    if (ctor_fd->skim)
+        ctor_fd->skim->base = (const uint8_t *)ctor_fd->source - class_start_ptr;
+#endif
     js_parse_set_source(s, ctor_fd, class_start_ptr, s->buf_ptr);
 
     /* consume the '}' */
@@ -74483,8 +74489,8 @@ static int resolve_scope_private_field1(JSContext *ctx,
         }
         scope_level = fd->parent_scope_level;
         if (!fd->parent) {
-            if (fd->is_eval) {
-                /* closure of the eval function (top level) */
+            if (fd->is_eval || fd->outer_resolved) {
+                /* closure of the eval function (top level), or of one that waited */
                 for (idx = 0; idx < fd->closure_var_count; idx++) {
                     JSClosureVar *cv = &fd->closure_var[idx];
                     if (cv->var_name == var_name) {
@@ -95325,6 +95331,35 @@ static bool js_names_can_wait(const JSFunctionDef *fd)
     return true;
 }
 
+static bool js_is_private_name(JSRuntime *rt, JSAtom atom)
+{
+    const JSString *p;
+
+    if (__JS_AtomIsTaggedInt(atom))
+        return false;
+    p = rt->atom_array[atom];
+    return p->len > 0 && (p->is_wide_char ? str16(p)[0] : str8(p)[0]) == '#';
+}
+
+/* The function takes the private name from a class around it. A setter has a variable of its own. */
+static __exception int js_resolve_outer_private_name(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope)
+{
+    bool is_ref;
+    int kind, ret = 0;
+    JSAtom setter;
+
+    if (resolve_scope_private_field1(ctx, &is_ref, &kind, fd, name, scope) < 0)
+        return -1;
+    if (kind == JS_VAR_PRIVATE_SETTER || kind == JS_VAR_PRIVATE_GETTER_SETTER) {
+        setter = get_private_setter_name(ctx, name);
+        if (setter == JS_ATOM_NULL)
+            return -1;
+        ret = resolve_scope_private_field1(ctx, &is_ref, &kind, fd, setter, scope);
+        JS_FreeAtom(ctx, setter);
+    }
+    return ret < 0 ? -1 : 0;
+}
+
 /* Does what the resolution of the function's names does to the functions around it and to its lists of variables, in the same order. Returns 1, or 0
    if a name has a rule that depends on how it is used at each place: then resolve_variables has to follow now, which finds done what was done. */
 static __exception int js_resolve_outer_names(JSContext *ctx, JSFunctionDef *fd)
@@ -95336,6 +95371,11 @@ static __exception int js_resolve_outer_names(JSContext *ctx, JSFunctionDef *fd)
     for (i = 0; i < fd->tdz_own_count && ret > 0; i++) {
         const JSTDZName *n = &fd->tdz_names[i];
 
+        if (js_is_private_name(ctx->rt, n->name)) {
+            if (js_resolve_outer_private_name(ctx, fd, n->name, n->scope))
+                ret = -1;
+            continue;
+        }
         code.size = 0;
         resolve_scope_var(ctx, fd, n->name, n->scope, n->put ? OP_scope_put_var : OP_scope_get_var, &code, NULL, NULL, 0);
         if (dbuf_error(&code) || JS_HasException(ctx)) {
@@ -97176,6 +97216,251 @@ static JSFunctionDef *js_parse_function_class_fields_init(JSParseState *s, int l
     return fd;
 }
 
+/* What a class constructor does before its parameters. */
+static void js_parse_constructor_start(JSParseState *s, JSFunctionDef *fd)
+{
+    if (fd->func_type == JS_PARSE_FUNC_CLASS_CONSTRUCTOR || fd->func_type == JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR) {
+        /* error if not invoked as a constructor */
+        emit_op(s, OP_check_ctor);
+    }
+    if (fd->func_type == JS_PARSE_FUNC_CLASS_CONSTRUCTOR)
+        emit_class_field_init(s);
+}
+
+/* The parameters of the function, up to the token after them, and the scope of its body. */
+static __exception int js_parse_function_params(JSParseState *s, JSFunctionDef *fd, const LiftPlanFn *lift)
+{
+    JSContext *ctx = s->ctx;
+    const JSParseFunctionEnum func_type = fd->func_type;
+    const JSFunctionKindEnum func_kind = fd->func_kind;
+    bool has_opt_arg;
+
+    /* parse arguments */
+    fd->has_simple_parameter_list = true;
+    fd->has_parameter_expressions = false;
+    has_opt_arg = false;
+    if (func_type == JS_PARSE_FUNC_ARROW && s->token.val == TOK_IDENT) {
+        JSAtom name;
+        if (s->token.u.ident.is_reserved) {
+            js_parse_error_reserved_identifier(s);
+            return -1;
+        }
+        name = s->token.u.ident.atom;
+        if (add_arg(ctx, fd, name) < 0)
+            return -1;
+        fd->defined_arg_count = 1;
+    } else if (func_type != JS_PARSE_FUNC_CLASS_STATIC_INIT) {
+        if (s->token.val == '(') {
+            int skip_bits;
+            /* if there is an '=' inside the parameter list, we
+               consider there is a parameter expression inside */
+            js_parse_skip_parens_token(s, &skip_bits, false);
+            if (skip_bits & SKIP_HAS_ASSIGNMENT)
+                fd->has_parameter_expressions = true;
+            if (next_token(s))
+                return -1;
+        } else {
+            if (js_parse_expect(s, '('))
+                return -1;
+        }
+
+        if (fd->has_parameter_expressions) {
+            fd->scope_level = -1; /* force no parent scope */
+            if (push_scope(s) < 0)
+                return -1;
+        }
+
+        while (s->token.val != ')') {
+            JSAtom name;
+            bool rest = false;
+            int idx, has_initializer;
+
+            if (s->token.val == TOK_ELLIPSIS) {
+                if (func_type == JS_PARSE_FUNC_SETTER) {
+                    js_parse_error(s, "a setter cannot have a rest parameter");
+                    return -1;
+                }
+                fd->has_simple_parameter_list = false;
+                rest = true;
+                if (next_token(s))
+                    return -1;
+            }
+            if (s->token.val == '[' || s->token.val == '{') {
+                fd->has_simple_parameter_list = false;
+                if (rest) {
+                    emit_op(s, OP_rest);
+                    emit_u16(s, fd->arg_count);
+                } else {
+                    /* unnamed arg for destructuring */
+                    idx = add_arg(ctx, fd, JS_ATOM_NULL);
+                    emit_op(s, OP_get_arg);
+                    emit_u16(s, idx);
+                }
+                has_initializer = js_parse_destructuring_element(s, fd->has_parameter_expressions ? TOK_LET : TOK_VAR, true, true, -1, true, false);
+                if (has_initializer < 0)
+                    return -1;
+                if (has_initializer || rest) /* a rest parameter does not count for `length` */
+                    has_opt_arg = true;
+                if (!has_opt_arg)
+                    fd->defined_arg_count++;
+            } else if (s->token.val == TOK_IDENT) {
+                if (s->token.u.ident.is_reserved) {
+                    js_parse_error_reserved_identifier(s);
+                    return -1;
+                }
+                name = s->token.u.ident.atom;
+                if (name == JS_ATOM_yield && fd->func_kind == JS_FUNC_GENERATOR) {
+                    js_parse_error_reserved_identifier(s);
+                    return -1;
+                }
+                if (fd->has_parameter_expressions) {
+                    if (js_parse_check_duplicate_parameter(s, name))
+                        return -1;
+                    if (define_var(s, fd, name, JS_VAR_DEF_LET) < 0)
+                        return -1;
+                }
+                /* XXX: could avoid allocating an argument if rest is true */
+                idx = add_arg(ctx, fd, name);
+                if (idx < 0)
+                    return -1;
+                if (next_token(s))
+                    return -1;
+                if (rest) {
+                    emit_op(s, OP_rest);
+                    emit_u16(s, idx);
+                    if (fd->has_parameter_expressions) {
+                        emit_op(s, OP_dup);
+                        emit_op(s, OP_scope_put_var_init);
+                        emit_atom(s, name);
+                        emit_scope(s, fd->scope_level);
+                    }
+                    emit_op(s, OP_put_arg);
+                    emit_u16(s, idx);
+                    fd->has_simple_parameter_list = false;
+                    has_opt_arg = true;
+                } else if (s->token.val == '=') {
+                    int label;
+
+                    fd->has_simple_parameter_list = false;
+                    has_opt_arg = true;
+
+                    if (next_token(s))
+                        return -1;
+
+                    label = new_label(s);
+                    emit_op(s, OP_get_arg);
+                    emit_u16(s, idx);
+                    emit_op(s, OP_dup);
+                    emit_op(s, OP_undefined);
+                    emit_op(s, OP_strict_eq);
+                    emit_goto(s, OP_if_false, label);
+                    emit_op(s, OP_drop);
+                    if (js_parse_assign_expr(s))
+                        return -1;
+                    set_object_name(s, name);
+                    emit_op(s, OP_dup);
+                    emit_op(s, OP_put_arg);
+                    emit_u16(s, idx);
+                    emit_label(s, label);
+                    emit_op(s, OP_scope_put_var_init);
+                    emit_atom(s, name);
+                    emit_scope(s, fd->scope_level);
+                } else {
+                    if (!has_opt_arg) {
+                        fd->defined_arg_count++;
+                    }
+                    if (fd->has_parameter_expressions) {
+                        /* copy the argument to the argument scope */
+                        emit_op(s, OP_get_arg);
+                        emit_u16(s, idx);
+                        emit_op(s, OP_scope_put_var_init);
+                        emit_atom(s, name);
+                        emit_scope(s, fd->scope_level);
+                    }
+                }
+            } else {
+                /* A pending exception (stack overflow, interrupt, OOM) set while
+                   reading this token is the real error; reporting a syntax error
+                   here would replace it and hide what actually happened. */
+                if (JS_HasException(s->ctx))
+                    return -1;
+                js_parse_error(s, "missing formal parameter");
+                return -1;
+            }
+            if (rest && s->token.val != ')') {
+                js_parse_expect(s, ')');
+                return -1;
+            }
+            if (s->token.val == ')')
+                break;
+            if (js_parse_expect(s, ','))
+                return -1;
+        }
+        if ((func_type == JS_PARSE_FUNC_GETTER && fd->arg_count != 0) ||
+            (func_type == JS_PARSE_FUNC_SETTER && fd->arg_count != 1)) {
+            js_parse_error(s, "invalid number of arguments for getter or setter");
+            return -1;
+        }
+    }
+
+    if (lift) {
+        int k;
+        for (k = 0; k < lift->nextra; k++)
+            if (add_arg(ctx, fd, lift->extra[k]) < 0)
+                return -1;
+    }
+
+    if (fd->has_parameter_expressions) {
+        int idx;
+
+        /* Copy the variables in the argument scope to the variable
+           scope (see FunctionDeclarationInstantiation() in spec). The
+           copy is dropped for a variable that the body shares
+           (find_shared_param). */
+        idx = fd->scopes[fd->scope_level].first;
+        while (idx >= 0) {
+            JSVarDef *vd = &fd->vars[idx];
+            if (vd->scope_level != fd->scope_level)
+                break;
+            if (find_var(ctx, fd, vd->var_name) < 0) {
+                if (add_var(ctx, fd, vd->var_name) < 0)
+                    return -1;
+                vd = &fd->vars[idx]; /* fd->vars may have been reallocated */
+            }
+            emit_op(s, OP_scope_get_var);
+            emit_atom(s, vd->var_name);
+            emit_scope(s, fd->scope_level);
+            emit_op(s, OP_scope_put_var);
+            emit_atom(s, vd->var_name);
+            emit_scope(s, 0);
+            idx = vd->scope_next;
+        }
+
+        /* the argument scope has no parent, hence we don't use pop_scope(s) */
+        emit_op(s, OP_leave_scope);
+        emit_scope(s, fd->scope_level);
+
+        /* set the variable scope as the current scope */
+        fd->scope_level = 0;
+        fd->scope_first = fd->scopes[fd->scope_level].first;
+    }
+
+    if (next_token(s))
+        return -1;
+
+    /* generator function: yield after the parameters are evaluated */
+    if (func_kind == JS_FUNC_GENERATOR ||
+        func_kind == JS_FUNC_ASYNC_GENERATOR)
+        emit_op(s, OP_initial_yield);
+
+    /* in generators, yield expression is forbidden during the parsing
+       of the arguments */
+    fd->in_function_body = true;
+    push_scope(s);  /* enter body scope */
+    fd->body_scope = fd->scope_level;
+    return 0;
+}
+
 /* func_name must be JS_ATOM_NULL for JS_PARSE_FUNC_STATEMENT and
    JS_PARSE_FUNC_EXPR, JS_PARSE_FUNC_ARROW and JS_PARSE_FUNC_VAR */
 #if QJS_REGVM && !defined(QJS_DISABLE_PARSER)
@@ -97204,9 +97489,37 @@ static bool js_parse_debugged(const JSParseState *s)
 /* Whether the body of the function can wait; its parameters are read. */
 static bool js_can_skim(const JSParseState *s, const JSFunctionDef *fd)
 {
-    return s->skim && !s->lift_mode && !js_parse_debugged(s) && fd->lower_late && fd->has_simple_parameter_list && fd->arguments_allowed &&
-        fd->func_type != JS_PARSE_FUNC_CLASS_STATIC_INIT && fd->func_type != JS_PARSE_FUNC_CLASS_CONSTRUCTOR &&
-        fd->func_type != JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR;
+    return s->skim && !s->lift_mode && !js_parse_debugged(s) && fd->lower_late && fd->func_type != JS_PARSE_FUNC_CLASS_STATIC_INIT &&
+        (fd->has_simple_parameter_list || (list_empty(&fd->child_list) && !fd->has_eval_call));
+}
+
+/* The parameters of the function have code and variables, which are made again with the body: takes them away. */
+static void js_drop_params_code(JSContext *ctx, JSFunctionDef *fd)
+{
+    int i;
+
+    free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->byte_code.size, false);
+    fd->byte_code.size = 0;
+    fd->last_opcode_pos = -1;
+    for (i = 0; i < fd->cpool_count; i++)
+        JS_FreeValue(ctx, fd->cpool[i]);
+    fd->cpool_count = 0;
+    for (i = 0; i < fd->var_count; i++)
+        JS_FreeAtom(ctx, fd->vars[i].var_name);
+    fd->var_count = 0;
+    js_free(ctx, fd->vars_htab);
+    fd->vars_htab = NULL;
+    free_objlit_sites(ctx, fd);
+    fd->objlit_sites = NULL;
+    fd->objlit_count = 0;
+    fd->label_count = fd->jump_size = fd->source_loc_count = fd->source_loc_size = 0;
+    fd->scope_count = 1;
+    fd->scopes[0].first = -1;
+    fd->scope_level = fd->body_scope = 0;
+    fd->scope_first = -1;
+    fd->has_parameter_expressions = false;
+    for (i = 0; i < fd->tdz_name_count; i++)
+        fd->tdz_names[i].scope = 0; /* none is of the function itself */
 }
 
 /* A function that is called where it stands, `(function () {...})()` or `!function () {...}()`, is parsed at once. */
@@ -97228,17 +97541,22 @@ static bool js_called_at_once(const JSParseState *s, const uint8_t *p)
 }
 
 /* Skims the function if it can wait: returns 1 with the token at its last '}', 0 if it has to be parsed. */
-static __exception int js_try_skim(JSParseState *s, JSFunctionDef *fd, const uint8_t *ptr)
+static __exception int js_try_skim(JSParseState *s, JSFunctionDef *fd, const uint8_t *ptr, const JSParsePos *params)
 {
+    const bool with_params = !fd->has_simple_parameter_list;
     JSParsePos pos;
     int r;
 
     if (!js_can_skim(s, fd) || js_called_at_once(s, ptr))
         return 0;
     js_parse_get_pos(s, &pos);
-    r = js_skim_body(s, fd);
+    r = js_skim_body(s, fd, with_params ? params : NULL);
     if (r <= 0)
         return r;
+    if (with_params) {
+        pos = *params;
+        js_drop_params_code(s->ctx, fd);
+    }
     fd->skim = js_malloc(s->ctx, sizeof(*fd->skim));
     if (!fd->skim)
         return -1;
@@ -97246,7 +97564,7 @@ static __exception int js_try_skim(JSParseState *s, JSFunctionDef *fd, const uin
         .offset = pos.ptr - ptr, .line = pos.line_num, .col = pos.col_num, .last_line = pos.last_line_num, .last_col = pos.last_col_num,
         .eol = pos.ptr - pos.eol, .mark = pos.ptr - pos.mark, .line_start = pos.ptr - pos.line_start, .func_type = fd->func_type,
         .has_own_name = fd->is_func_expr && fd->func_name != JS_ATOM_NULL, .is_module = s->is_module, .scan_all = s->scan_all,
-        .compile_only = s->compile_only, .regvm_fast = fd->regvm_fast,
+        .compile_only = s->compile_only, .regvm_fast = fd->regvm_fast, .params = with_params,
     };
     if (js_skim_keep_inner(s, fd->skim, ptr))
         return -1;
@@ -97378,10 +97696,9 @@ static __exception int js_parse_function_decl2(JSParseState *s,
     int lift_fi = -1;
     bool is_expr;
     int func_idx, lexical_func_idx = -1;
-    bool has_opt_arg;
     bool create_func_var = false;
 #if QJS_REGVM
-    JSParsePos start;
+    JSParsePos start, params;
     bool whole = false; /* nothing in it is skimmed */
 #endif
 
@@ -97560,240 +97877,12 @@ static __exception int js_parse_function_decl2(JSParseState *s,
     fd->func_kind = func_kind;
     fd->func_type = func_type;
 
-    if (func_type == JS_PARSE_FUNC_CLASS_CONSTRUCTOR ||
-        func_type == JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR) {
-        /* error if not invoked as a constructor */
-        emit_op(s, OP_check_ctor);
-    }
-
-    if (func_type == JS_PARSE_FUNC_CLASS_CONSTRUCTOR) {
-        emit_class_field_init(s);
-    }
-
-    /* parse arguments */
-    fd->has_simple_parameter_list = true;
-    fd->has_parameter_expressions = false;
-    has_opt_arg = false;
-    if (func_type == JS_PARSE_FUNC_ARROW && s->token.val == TOK_IDENT) {
-        JSAtom name;
-        if (s->token.u.ident.is_reserved) {
-            js_parse_error_reserved_identifier(s);
-            goto fail;
-        }
-        name = s->token.u.ident.atom;
-        if (add_arg(ctx, fd, name) < 0)
-            goto fail;
-        fd->defined_arg_count = 1;
-    } else if (func_type != JS_PARSE_FUNC_CLASS_STATIC_INIT) {
-        if (s->token.val == '(') {
-            int skip_bits;
-            /* if there is an '=' inside the parameter list, we
-               consider there is a parameter expression inside */
-            js_parse_skip_parens_token(s, &skip_bits, false);
-            if (skip_bits & SKIP_HAS_ASSIGNMENT)
-                fd->has_parameter_expressions = true;
-            if (next_token(s))
-                goto fail;
-        } else {
-            if (js_parse_expect(s, '('))
-                goto fail;
-        }
-
-        if (fd->has_parameter_expressions) {
-            fd->scope_level = -1; /* force no parent scope */
-            if (push_scope(s) < 0)
-                return -1;
-        }
-
-        while (s->token.val != ')') {
-            JSAtom name;
-            bool rest = false;
-            int idx, has_initializer;
-
-            if (s->token.val == TOK_ELLIPSIS) {
-                if (func_type == JS_PARSE_FUNC_SETTER) {
-                    js_parse_error(s, "a setter cannot have a rest parameter");
-                    goto fail;
-                }
-                fd->has_simple_parameter_list = false;
-                rest = true;
-                if (next_token(s))
-                    goto fail;
-            }
-            if (s->token.val == '[' || s->token.val == '{') {
-                fd->has_simple_parameter_list = false;
-                if (rest) {
-                    emit_op(s, OP_rest);
-                    emit_u16(s, fd->arg_count);
-                } else {
-                    /* unnamed arg for destructuring */
-                    idx = add_arg(ctx, fd, JS_ATOM_NULL);
-                    emit_op(s, OP_get_arg);
-                    emit_u16(s, idx);
-                }
-                has_initializer = js_parse_destructuring_element(s, fd->has_parameter_expressions ? TOK_LET : TOK_VAR, true, true, -1, true, false);
-                if (has_initializer < 0)
-                    goto fail;
-                if (has_initializer || rest) /* a rest parameter does not count for `length` */
-                    has_opt_arg = true;
-                if (!has_opt_arg)
-                    fd->defined_arg_count++;
-            } else if (s->token.val == TOK_IDENT) {
-                if (s->token.u.ident.is_reserved) {
-                    js_parse_error_reserved_identifier(s);
-                    goto fail;
-                }
-                name = s->token.u.ident.atom;
-                if (name == JS_ATOM_yield && fd->func_kind == JS_FUNC_GENERATOR) {
-                    js_parse_error_reserved_identifier(s);
-                    goto fail;
-                }
-                if (fd->has_parameter_expressions) {
-                    if (js_parse_check_duplicate_parameter(s, name))
-                        goto fail;
-                    if (define_var(s, fd, name, JS_VAR_DEF_LET) < 0)
-                        goto fail;
-                }
-                /* XXX: could avoid allocating an argument if rest is true */
-                idx = add_arg(ctx, fd, name);
-                if (idx < 0)
-                    goto fail;
-                if (next_token(s))
-                    goto fail;
-                if (rest) {
-                    emit_op(s, OP_rest);
-                    emit_u16(s, idx);
-                    if (fd->has_parameter_expressions) {
-                        emit_op(s, OP_dup);
-                        emit_op(s, OP_scope_put_var_init);
-                        emit_atom(s, name);
-                        emit_scope(s, fd->scope_level);
-                    }
-                    emit_op(s, OP_put_arg);
-                    emit_u16(s, idx);
-                    fd->has_simple_parameter_list = false;
-                    has_opt_arg = true;
-                } else if (s->token.val == '=') {
-                    int label;
-
-                    fd->has_simple_parameter_list = false;
-                    has_opt_arg = true;
-
-                    if (next_token(s))
-                        goto fail;
-
-                    label = new_label(s);
-                    emit_op(s, OP_get_arg);
-                    emit_u16(s, idx);
-                    emit_op(s, OP_dup);
-                    emit_op(s, OP_undefined);
-                    emit_op(s, OP_strict_eq);
-                    emit_goto(s, OP_if_false, label);
-                    emit_op(s, OP_drop);
-                    if (js_parse_assign_expr(s))
-                        goto fail;
-                    set_object_name(s, name);
-                    emit_op(s, OP_dup);
-                    emit_op(s, OP_put_arg);
-                    emit_u16(s, idx);
-                    emit_label(s, label);
-                    emit_op(s, OP_scope_put_var_init);
-                    emit_atom(s, name);
-                    emit_scope(s, fd->scope_level);
-                } else {
-                    if (!has_opt_arg) {
-                        fd->defined_arg_count++;
-                    }
-                    if (fd->has_parameter_expressions) {
-                        /* copy the argument to the argument scope */
-                        emit_op(s, OP_get_arg);
-                        emit_u16(s, idx);
-                        emit_op(s, OP_scope_put_var_init);
-                        emit_atom(s, name);
-                        emit_scope(s, fd->scope_level);
-                    }
-                }
-            } else {
-                /* A pending exception (stack overflow, interrupt, OOM) set while
-                   reading this token is the real error; reporting a syntax error
-                   here would replace it and hide what actually happened. */
-                if (JS_HasException(s->ctx))
-                    goto fail;
-                js_parse_error(s, "missing formal parameter");
-                goto fail;
-            }
-            if (rest && s->token.val != ')') {
-                js_parse_expect(s, ')');
-                goto fail;
-            }
-            if (s->token.val == ')')
-                break;
-            if (js_parse_expect(s, ','))
-                goto fail;
-        }
-        if ((func_type == JS_PARSE_FUNC_GETTER && fd->arg_count != 0) ||
-            (func_type == JS_PARSE_FUNC_SETTER && fd->arg_count != 1)) {
-            js_parse_error(s, "invalid number of arguments for getter or setter");
-            goto fail;
-        }
-    }
-
-    if (lift_fi >= 0) {
-        LiftPlanFn *pf = &s->lift_plan->fn[lift_fi];
-        int k;
-        for (k = 0; k < pf->nextra; k++)
-            if (add_arg(ctx, fd, pf->extra[k]) < 0)
-                goto fail;
-    }
-
-    if (fd->has_parameter_expressions) {
-        int idx;
-
-        /* Copy the variables in the argument scope to the variable
-           scope (see FunctionDeclarationInstantiation() in spec). The
-           copy is dropped for a variable that the body shares
-           (find_shared_param). */
-        idx = fd->scopes[fd->scope_level].first;
-        while (idx >= 0) {
-            JSVarDef *vd = &fd->vars[idx];
-            if (vd->scope_level != fd->scope_level)
-                break;
-            if (find_var(ctx, fd, vd->var_name) < 0) {
-                if (add_var(ctx, fd, vd->var_name) < 0)
-                    goto fail;
-                vd = &fd->vars[idx]; /* fd->vars may have been reallocated */
-            }
-            emit_op(s, OP_scope_get_var);
-            emit_atom(s, vd->var_name);
-            emit_scope(s, fd->scope_level);
-            emit_op(s, OP_scope_put_var);
-            emit_atom(s, vd->var_name);
-            emit_scope(s, 0);
-            idx = vd->scope_next;
-        }
-
-        /* the argument scope has no parent, hence we don't use pop_scope(s) */
-        emit_op(s, OP_leave_scope);
-        emit_scope(s, fd->scope_level);
-
-        /* set the variable scope as the current scope */
-        fd->scope_level = 0;
-        fd->scope_first = fd->scopes[fd->scope_level].first;
-    }
-
-    if (next_token(s))
+    js_parse_constructor_start(s, fd);
+#if QJS_REGVM
+    js_parse_get_pos(s, &params);
+#endif
+    if (js_parse_function_params(s, fd, lift_fi >= 0 ? &s->lift_plan->fn[lift_fi] : NULL))
         goto fail;
-
-    /* generator function: yield after the parameters are evaluated */
-    if (func_kind == JS_FUNC_GENERATOR ||
-        func_kind == JS_FUNC_ASYNC_GENERATOR)
-        emit_op(s, OP_initial_yield);
-
-    /* in generators, yield expression is forbidden during the parsing
-       of the arguments */
-    fd->in_function_body = true;
-    push_scope(s);  /* enter body scope */
-    fd->body_scope = fd->scope_level;
 
     if (s->token.val == TOK_ARROW) {
         if (next_token(s))
@@ -97834,7 +97923,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
 
 #if QJS_REGVM
     {
-        int r = js_try_skim(s, fd, ptr);
+        int r = js_try_skim(s, fd, ptr, &params);
 
         if (r < 0)
             goto fail;
@@ -98267,13 +98356,18 @@ static JSFunctionDef *js_late_function_def(JSContext *ctx, JSParseState *s, JSFu
     fd->func_type = at->func_type;
     fd->func_kind = b->func_kind;
     fd->has_this_binding = fd->has_arguments_binding = at->func_type != JS_PARSE_FUNC_ARROW;
-    fd->has_home_object = at->func_type == JS_PARSE_FUNC_METHOD || at->func_type == JS_PARSE_FUNC_GETTER || at->func_type == JS_PARSE_FUNC_SETTER;
+    fd->has_home_object = at->func_type == JS_PARSE_FUNC_METHOD || at->func_type == JS_PARSE_FUNC_GETTER || at->func_type == JS_PARSE_FUNC_SETTER ||
+        at->func_type == JS_PARSE_FUNC_CLASS_CONSTRUCTOR || at->func_type == JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR;
+    fd->is_derived_class_constructor = b->is_derived_class_constructor;
     fd->new_target_allowed = b->new_target_allowed;
     fd->super_call_allowed = b->super_call_allowed;
     fd->super_allowed = b->super_allowed;
     fd->arguments_allowed = b->arguments_allowed;
     fd->closure_var = b->closure_var;
     fd->closure_var_count = b->closure_var_count;
+    js_parse_constructor_start(s, fd);
+    if (at->params)
+        return fd;
     for (i = 0; i < b->arg_count; i++) {
         if (add_arg(ctx, fd, b->vardefs[i].var_name) < 0)
             return fd;
@@ -98285,6 +98379,17 @@ static JSFunctionDef *js_late_function_def(JSContext *ctx, JSParseState *s, JSFu
     push_scope(s);
     fd->body_scope = fd->scope_level;
     return fd;
+}
+
+/* From the '(' to the first token of the body. */
+static __exception int js_late_parse_params(JSParseState *s, JSFunctionDef *fd)
+{
+    fd->scope_level = 0;
+    if (js_parse_function_params(s, fd, NULL))
+        return -1;
+    if (s->token.val == TOK_ARROW && next_token(s))
+        return -1;
+    return js_parse_expect(s, '{') || js_parse_directives(s) ? -1 : 0;
 }
 
 /* The program of a function whose body was skimmed, for its first call: what js_late_resolve makes for the others. */
@@ -98335,14 +98440,14 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
     s->compile_only = at.compile_only;
     s->skim = skim;
     if (skim)
-        js_skim_use_inner(skim, at.inner, (const uint8_t *)b->source);
+        js_skim_use_inner(skim, at.inner, (const uint8_t *)b->source + at.base);
     s->tdz = whole ? NULL : &tdz;
     tdz.pack = true;
     tdz.names_only = at.regvm_fast;
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_PASS1
     tdz.pack &= !check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_PASS1);
 #endif
-    pos.ptr = (const uint8_t *)b->source + at.offset;
+    pos.ptr = (const uint8_t *)b->source + at.base + at.offset;
     pos.line_num = at.line;
     pos.col_num = at.col;
     pos.last_line_num = at.last_line;
@@ -98355,7 +98460,8 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
     if (!fd)
         goto done;
     fd->lower_late = !whole;
-    err = (!skim && !whole) || js_memory_failed(ctx) || js_parse_seek_token(s, &pos) || js_parse_function_body(s, fd, NULL, &at);
+    err = (!skim && !whole) || js_memory_failed(ctx) || js_parse_seek_token(s, &pos) || (at.params && js_late_parse_params(s, fd)) ||
+        js_parse_function_body(s, fd, NULL, &at);
     ctx->rt->in_build_stack_trace = in_build_stack_trace;
     js_free(ctx, s->paren_memo);
     free_token(s, &s->token);
