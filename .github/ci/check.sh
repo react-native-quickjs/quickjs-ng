@@ -7,7 +7,7 @@ jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 more="-ferror-limit=0"      # every error of a file, for systems that are only seen here
 regvm="-DQJS_REGVM=1 -DQJS_NAN_BOXING64=1 -DQJS_AOT=1 -DJS_ENABLE_DEBUGGER=0"
 case $sys in MINGW*|MSYS*) exe=.exe;; *) exe=;; esac
-command -v ccache > /dev/null && export CMAKE_C_COMPILER_LAUNCHER=ccache
+command -v ccache > /dev/null && export CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache
 command -v ninja > /dev/null && export CMAKE_GENERATOR=Ninja
 
 fail() { echo "  FAIL  $1"; [ -z "$GITHUB_ACTIONS" ] || echo "::error::$name: $1"; bad=1; }
@@ -25,6 +25,7 @@ basic() {
     run "regular expressions" "$b/lre-test$exe"
     run "console" env TMPDIR="$b" sh tests/console.sh "$b/qjs$exe"
 }
+modules() { ctest --test-dir "$b" --output-on-failure -j "$jobs" --timeout 600; }
 saved() { TMPDIR=$b JOBS=$jobs bash tests/jit/saved.sh "$b/qjs" > "$b/saved.log" 2>&1; cat "$b/saved.log"; grep -q "^saved code" "$b/saved.log" && ! grep -q "^FAIL" "$b/saved.log"; }
 linked() {
     local objs cpu=x64; case $(uname -m) in aarch64|arm64) cpu=arm64;; esac
@@ -33,6 +34,7 @@ linked() {
 }
 build() { # CONFIGURATION
     local flags="$regvm" target= asan="-DCMAKE_C_FLAGS_RELEASE= -DQJS_ENABLE_ASAN=ON -DQJS_ENABLE_UBSAN=ON"
+    local extras="-DQJS_INTL=system -DQJS_BUILD_TEXT_ENCODING=ON -DQJS_BUILD_CDP=ON -DQJS_BUILD_NAPI=ON -DQJS_BUILD_TOOLS=ON -DQJS_BUILD_MODULE_TESTS=ON"
     case $1 in
         stack) flags=; set --;;
         # values of one word, no debugger, no inline caches, the library with the standard modules in it
@@ -52,6 +54,13 @@ build() { # CONFIGURATION
         # only code compiled beforehand, as an app has it where the system allows no other
         ahead) set -- -DQJS_JIT=ON -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON;;
         android) target=qjs; set -- "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DQJS_JIT=ON -DQJS_WASM=ON;;
+        # Intl, the text encodings, the debugger protocol, Node-API, the programs of bench/ and tools/, and their tests
+        modules) flags=; set -- $extras;;
+        modules-asan) flags="-O1 -g1"; set -- $extras $asan;;
+        # with all languages in the program: ICU's source comes from QJS_INTL_ICU_DIR (modules/intl/icu/get-icu.sh)
+        intl-compressed) flags=; set -- $extras -DQJS_INTL=compressed "-DQJS_INTL_ICU_DIR=$QJS_INTL_ICU_DIR";;
+        # is only compiled: the Kotlin half and the app are not here
+        modules-android) target="qjs_intl qjs_text_encoding qjs_cdp qjs_napi"; flags=; set -- $extras -DQJS_BUILD_MODULE_TESTS=OFF "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24;;
         ios) target=qjs; set -- -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DQJS_JIT=ON -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON;;
         *) echo "no configuration $1"; return 1;;
     esac
@@ -64,9 +73,9 @@ if [ "$1" = --build ]; then
 fi
 if [ $# = 0 ]; then
     case $sys-$(uname -m) in
-        Linux-x86_64) set -- stack stack-asan register-asan jit jit-asan jit-checks ahead android;;
-        Linux-*) set -- stack-options register register-plain jit jit-checks jit-minimal;;
-        Darwin-*) set -- stack register jit jit-checks ios;;
+        Linux-x86_64) set -- stack stack-asan register-asan jit jit-asan jit-checks ahead android modules modules-asan modules-android;;
+        Linux-*) set -- stack-options register register-plain jit jit-checks jit-minimal modules;;
+        Darwin-*) set -- stack register jit jit-checks ios modules;;
         *) set -- stack register;;
     esac
 fi
@@ -77,7 +86,8 @@ for name in "$@"; do
     [ -f "$b/built" ] || { fail build; grep -E "error:|undefined symbol|unresolved|Error at" "$b/build.log" | sort -u | head -60; tail -25 "$b/build.log"; continue; }
     echo "  $(cat "$b/built")"
     case $name in
-        android|ios) ;;
+        android|ios|modules-android) ;;
+        modules*|intl-*) run "modules" modules;;
         jit-asan)
             run "API" "$b/api-test$exe"
             run "JIT, in every mode" env ASAN_OPTIONS=detect_leaks=0 FEW=1 JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes";;
