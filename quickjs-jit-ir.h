@@ -757,10 +757,10 @@ typedef struct JLoop {
 #define JD_IDX2(d) ((d) & 0x0fff)
 enum { JDC_ITER, JDC_NEXT, JDC_INDEX, JDC_WHAT };       /* the last: JJ_CTL(kind, register, address) */
 enum { JCK_CATCH, JCK_GOSUB, JCK_ITER };
-#define JJ_CTL(kind, reg, pc) ((int32_t)((pc) | (uint32_t)(kind) << 14 | (uint32_t)(reg) << 16))
-#define JJ_CTL_PC(v)   ((uint32_t)(v) & 0x3fff)
-#define JJ_CTL_KIND(v) ((int)((uint32_t)(v) >> 14 & 3))
-#define JJ_CTL_REG(v)  ((int)((uint32_t)(v) >> 16))
+#define JJ_CTL(kind, reg, pc) ((int32_t)((pc) | (uint32_t)(kind) << 16 | (uint32_t)(reg) << 18))     /* a register is below JD_VAR */
+#define JJ_CTL_PC(v)   ((uint32_t)(v) & 0xffff)
+#define JJ_CTL_KIND(v) ((int)((uint32_t)(v) >> 16 & 3))
+#define JJ_CTL_REG(v)  ((int)((uint32_t)(v) >> 18))
 
 typedef struct JSnapEnt { uint32_t dst, node; } JSnapEnt;
 typedef struct JSnapV { uint32_t node, shape, first, n; } JSnapV;      /* a virtual object and its fields (in the pool) */
