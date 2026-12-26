@@ -124307,23 +124307,16 @@ static JSValue js_create_map_iterator(JSContext *ctx, JSValueConst this_val,
     return JS_EXCEPTION;
 }
 
-static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
-                                    int argc, JSValueConst *argv,
-                                    int *pdone, int magic)
+/* The next record, which the iterator keeps in memory until it moves on, or NULL at the end. */
+static JSMapRecord *js_map_iterator_move(JSContext *ctx, JSMapIteratorData *it, int magic)
 {
-    JSMapIteratorData *it;
     JSMapState *s;
     JSMapRecord *mr;
     struct list_head *el;
     bool fresh;
 
-    it = JS_GetOpaque2(ctx, this_val, JS_CLASS_MAP_ITERATOR + magic);
-    if (!it) {
-        *pdone = false;
-        return JS_EXCEPTION;
-    }
     if (JS_IsUndefined(it->obj))
-        goto done;
+        return NULL;
     s = JS_GetOpaque(it->obj, JS_CLASS_MAP + magic);
     assert(s != NULL);
     fresh = !it->cur_record;
@@ -124340,10 +124333,7 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
             it->cur_record = NULL;
             JS_FreeValue(ctx, it->obj);
             it->obj = JS_UNDEFINED;
-        done:
-            /* end of enumeration */
-            *pdone = true;
-            return JS_UNDEFINED;
+            return NULL;
         }
         mr = list_entry(el, JSMapRecord, link);
         if (!mr->empty)
@@ -124358,8 +124348,25 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
     /* lock the record so that it won't be freed */
     mr->ref_count++;
     it->cur_record = mr;
-    *pdone = false;
+    return mr;
+}
 
+static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
+                                    int argc, JSValueConst *argv,
+                                    int *pdone, int magic)
+{
+    JSMapIteratorData *it;
+    JSMapRecord *mr;
+
+    it = JS_GetOpaque2(ctx, this_val, JS_CLASS_MAP_ITERATOR + magic);
+    if (!it) {
+        *pdone = false;
+        return JS_EXCEPTION;
+    }
+    mr = js_map_iterator_move(ctx, it, magic);
+    *pdone = mr == NULL;
+    if (mr == NULL)
+        return JS_UNDEFINED;
     if (it->kind == JS_ITERATOR_KIND_KEY) {
         return js_dup(mr->key);
     } else {

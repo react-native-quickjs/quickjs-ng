@@ -2872,6 +2872,29 @@ static JSValue jh_mapit_next(JSContext *ctx, JSValue it, uint64_t set)
     return jit_out(ctx, v);
 }
 
+/* The next key and value of a for-of over a Map's or Set's pairs, whose array is not made. The value is the second result, and the third says
+   that something was done. The key is uninitialized at the end. Nothing of the program runs. */
+static JSValue jh_map_pair(JSContext *ctx, JSValue it, JSValue next)
+{
+    JSJit *J = ctx->rt->jit;
+    JSObject *t, *f;
+    JSMapRecord *mr;
+
+    J->step_out[1] = JS_UNINITIALIZED;
+    if (JS_VALUE_GET_TAG(it) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(next) != JS_TAG_OBJECT)
+        return JS_UNDEFINED;
+    t = JS_VALUE_GET_OBJ(it);
+    f = JS_VALUE_GET_OBJ(next);
+    if (!jit_map_pairs(t, f))
+        return JS_UNDEFINED;
+    mr = js_map_iterator_move(ctx, t->u.map_iterator_data, f->u.cfunc.magic);
+    J->step_out[1] = JS_TRUE;
+    if (mr == NULL)
+        return JS_UNINITIALIZED;
+    J->step_out[0] = f->u.cfunc.magic ? mr->key : mr->value;
+    return mr->key;
+}
+
 /* `next` of a generator. The result is the value; whether that was the end is the second result. That one is uninitialized when nothing was done,
    for what comes could be more than a value. */
 static JSValue jh_gen_next(JSContext *ctx, JSValue it, JSValue sent)
@@ -3821,7 +3844,7 @@ static void js_jit_fill_helpers(JSJitHelper *h)
     H(K_SLOT_OR, jit_k_slot_or); H(K_NOTE, jit_k_note); H(K_WHOLE, jit_k_whole); H(K_WIDE, jit_k_wide);
     H(NEW_CELL, jh_new_cell); H(CLOSURE, jh_closure); H(LOOSE, jh_loose);
     H(ITER_CURSOR, jh_iter_cursor); H(LEAVE, jh_leave); H(PARK, jh_park); H(LEAVE_ARG, jh_leave_arg); H(GROW, jh_grow); H(ELEM_OR, jh_elem_or); H(SLOT_OR, jh_slot_or); H(TYPEOF_IS, jh_typeof_is); H(APPLY, jh_apply); H(APPEND, jh_append); H(SPREAD, jh_spread); H(ITER_PLAIN, jh_iter_plain); H(RE_MATCH, jh_re_match); H(RE_LIT, jh_re_lit); H(FLAT, jh_flat); H(SLICE, jh_slice); H(SPLICE, jh_splice); H(CONCAT, jh_concat); H(INDEX_OF, jh_index_of); H(SHIFT, jh_shift); H(SUBSTR, jh_substr); H(STR_HAS, jh_str_has); H(STR_CURSOR, jh_str_cursor); H(PARSE_INT, jh_parse_int); H(REST_PARAM, jh_rest_param); H(ARGS_FROM, jh_args_from); H(DELEGATE, jh_delegate); H(SORT_TAKE, jh_sort_take); H(RE_RUN, jh_re_run); H(ITER_OPEN, jh_iter_open); H(ITER_STEP, jh_iter_step); H(ITER_CLOSE, jh_iter_close); H(CALL_PASSED, jh_call_passed); H(CONSTRUCT_PASSED, jh_construct_passed);
-    H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAPIT_NEXT, jh_mapit_next); H(MAP_GET, jh_map_get); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IN, jh_in);
+    H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAPIT_NEXT, jh_mapit_next); H(MAP_PAIR, jh_map_pair); H(MAP_GET, jh_map_get); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IN, jh_in);
     H(GET_PRIVATE, jh_get_private); H(PUT_PRIVATE, jh_put_private); H(CHECK_BRAND, jh_check_brand);
     H(DEFINE_PRIVATE, jh_define_private); H(INIT_FIELDS, jh_init_fields);
     H(PUSH, jh_push); H(POP, jh_pop); H(CHAR_AT, jh_char_at); H(FROM_CHAR, jh_from_char); H(ARR_PRISTINE, jh_arr_pristine);

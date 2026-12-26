@@ -961,6 +961,14 @@ static inline JSFunctionBytecode *jit_bc_of(JSValue v)
            JS_VALUE_GET_OBJ(v)->u.func.function_bytecode : NULL;
 }
 
+/* Is `t` an iterator over the pairs of a Map or Set, and `f` the engine's `next` of it? */
+static int jit_map_pairs(const JSObject *t, const JSObject *f)
+{
+    return (t->class_id == JS_CLASS_MAP_ITERATOR || t->class_id == JS_CLASS_SET_ITERATOR) && f->class_id == JS_CLASS_C_FUNCTION &&
+           f->u.cfunc.cproto == JS_CFUNC_iterator_next && f->u.cfunc.c_function.iterator_next == js_map_iterator_next &&
+           t->class_id == JS_CLASS_MAP_ITERATOR + f->u.cfunc.magic && t->u.map_iterator_data->kind == JS_ITERATOR_KIND_KEY_AND_VALUE;
+}
+
 /* Does a for-of over `v` go by the index alone? */
 static int jit_iter_cursor(JSContext *ctx, JSValue v)
 {

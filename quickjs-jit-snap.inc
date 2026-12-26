@@ -846,7 +846,7 @@ static void take_atoms(JSRuntime *rt, JSJitJob *job, JJFn *fn)
 static uint32_t jit_fn_flags(JSContext *ctx, JSFunctionBytecode *b, int self)
 {
     return (b->is_strict_mode ? JFN_STRICT : 0) | (jit_class_ctor(ctx->rt, b) ? JFN_CTOR : 0) | (b->is_derived_class_constructor ? JFN_DERIVED : 0) |
-           (js_jit_light(b) ? JFN_LIGHT : 0) | (jit_framable(b) ? JFN_FRAME : 0) | (self ? JFN_SELF : 0) | (jit_direct(ctx->rt->jit, b, ctx) ? JFN_DIRECT : 0);
+           (js_jit_light(b) ? JFN_LIGHT : 0) | (jit_framable(b) ? JFN_FRAME : 0) | (self ? JFN_SELF : 0) | (b->func_kind != JS_FUNC_NORMAL ? JFN_GEN : 0) | (jit_direct(ctx->rt->jit, b, ctx) ? JFN_DIRECT : 0);
 }
 
 /* The number of a function in the snapshot, entering it if it may be built into its caller; -1 when not. */

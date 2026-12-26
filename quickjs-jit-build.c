@@ -5343,6 +5343,34 @@ int jb_copy_props(JB *jb, const uint32_t *v, int n, int rest)
     return 1;
 }
 
+/* Walking an array runs nothing but the engine's own iterator, and the code relies on it from here on. */
+int jb_iter_plain(JB *jb)
+{
+    const JJFn *fn = jb->inst->fn;
+
+    if (!jb->g->lay->iter_plain || (fn->flags & JFN_GEN))
+        return 0;
+    jb->g->iter_used = 1;
+    return 1;
+}
+
+/* Is the object `o` an array that a for-of walks by its index? Its shape says so when it is that of the arrays literals make. */
+void jb_iterable(JB *jb, uint32_t o)
+{
+    int32_t sh = jb->g->in->array_shape;
+    uint32_t c;
+
+    if (sh >= 0 && layout_free(jb, sh) && !(jb->inst->fn->fb[jb->pc] & JF_OVERFLOW) && jb_iter_plain(jb)) {
+        if (known_shape(jb, o) != sh) {
+            jb_check(jb, J_CHECK_SHAPE, R_NONE, 0, o, JN_NONE, (uint32_t)sh, JX_OVERFLOW);
+            jb_know_shape(jb, o, (uint32_t)sh);
+        }
+        return;
+    }
+    c = jb_call(jb, J_CALL_P, JH_ITER_CURSOR, R_TAG, JT_BOOL, 1, &o);
+    jb_check(jb, J_CHECK_VAL, R_NONE, 0, c, JN_NONE, jb_const_index(jb, JJ_TRUE), JX_SHAPE);
+}
+
 /* A field whose name is a value that is always the same one. 0: nothing was done. */
 int jb_define_known(JB *jb, uint32_t o, uint32_t key, uint32_t v)
 {
@@ -6078,9 +6106,11 @@ static void translate(JB *jb, Inst *in, const JIns *s)
 
             if (n <= JJ_MAX_VFIELDS && n <= JJ_MAX_CALL_ARGS) {
                 if (jb_virt(jb, src) != NULL && jb_virt(jb, src)->shape == JV_ARRAY) {
-                    c = jb_num(jb, 0);
-                    c = jb_call(jb, J_CALL_P, JH_ITER_PLAIN, R_TAG, JT_BOOL, 1, &c);
-                    jb_check(jb, J_CHECK_VAL, R_NONE, 0, c, JN_NONE, jb_const_index(jb, JJ_TRUE), JX_SHAPE);
+                    if (!jb_iter_plain(jb)) {
+                        c = jb_num(jb, 0);
+                        c = jb_call(jb, J_CALL_P, JH_ITER_PLAIN, R_TAG, JT_BOOL, 1, &c);
+                        jb_check(jb, J_CHECK_VAL, R_NONE, 0, c, JN_NONE, jb_const_index(jb, JJ_TRUE), JX_SHAPE);
+                    }
                     if (jb->dead || jb->g->failed)
                         break;
                     for (i = 0; i < n; i++)
@@ -6089,8 +6119,7 @@ static void translate(JB *jb, Inst *in, const JIns *s)
                     src = jb_obj(jb, jb_tag(jb, src));
                     if (jb->dead || jb->g->failed)
                         break;
-                    c = jb_call(jb, J_CALL_P, JH_ITER_CURSOR, R_TAG, JT_BOOL, 1, &src);
-                    jb_check(jb, J_CHECK_VAL, R_NONE, 0, c, JN_NONE, jb_const_index(jb, JJ_TRUE), JX_SHAPE);
+                    jb_iterable(jb, src);
                     jb_check(jb, J_CHECK_ARR, R_NONE, 0, src, JN_NONE, 0, JX_BOUNDS);
                     if (n != 0)
                         jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, jb_i32(jb, (int32_t)n - 1),
