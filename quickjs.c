@@ -71471,6 +71471,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 push_break_entry(s->cur_func, &block_env, JS_ATOM_NULL,
                                  -1, -1, 1);
                 block_env.label_finally = label_finally;
+                set_eval_ret_undefined(s); /* what the try block came to does not count */
 
                 if (js_parse_block(s))
                     goto fail;
