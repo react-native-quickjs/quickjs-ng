@@ -117697,7 +117697,7 @@ static const JSCFunctionListEntry js_string_funcs[] = {
 };
 
 static const JSCFunctionListEntry js_string_proto_funcs[] = {
-    JS_PROP_INT32_DEF("length", 0, JS_PROP_CONFIGURABLE ),
+    JS_PROP_INT32_DEF("length", 0, 0 ),
     JS_CFUNC_DEF("at", 1, js_string_at ),
     JS_CFUNC_DEF("charCodeAt", 1, js_string_charCodeAt ),
     JS_CFUNC_DEF("charAt", 1, js_string_charAt ),
