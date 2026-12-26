@@ -6,17 +6,17 @@ const rest = (...a) => `${a.length}:${a[a.length - 1]}`;
 const args = function () { return `${arguments.length}:${arguments[arguments.length - 1]}`; };
 class Rest { constructor(...a) { this.n = a.length; } }
 class Derived extends Rest {}
-const attempt = (f) => { try { return f(); } catch (e) { return e.name; } };
+const kind = (e) => /call stack/.test(e.message) ? "stack" : e.name;
+const attempt = (f) => { try { return f(); } catch (e) { return kind(e); } };
 
-// Where a value has 16 bytes, as many arguments as a call can have may be too much for the default stack: then a RangeError is right too.
-const small = attempt(() => args(...list(65535))) === "RangeError";
-const check = (got, want, n) => { if (!(small && n === 65535 && got === "RangeError")) assert(got, want); };
+// Where a value has 16 bytes, as many arguments as a call can have may be too much for the default stack: that is another error, and right too.
+const check = (got, want, n) => { if (!(n === 65535 && got === "stack")) assert(got, want); };
 
 for (const [n, want] of [[300, "300:299"], [65535, "65535:65534"], [65536, "RangeError"], [66000, "RangeError"], [131073, "RangeError"]]) {
     const a = list(n), some = list(n - 200);
     for (const f of [rest, args]) {
-        check((() => { try { return f(...a); } catch (e) { return e.name; } })(), want, n);
-        check((() => { try { return f(...a.slice(0, 1), ...a.slice(1)); } catch (e) { return e.name; } })(), want, n);
+        check((() => { try { return f(...a); } catch (e) { return kind(e); } })(), want, n);
+        check((() => { try { return f(...a.slice(0, 1), ...a.slice(1)); } catch (e) { return kind(e); } })(), want, n);
         check(attempt(() => f(...a)), want, n);
         check(attempt(() => f.apply(null, a)), want, n);
         check(attempt(() => Reflect.apply(f, null, a)), want, n);
