@@ -113,6 +113,8 @@ if(QJS_JIT)
                     QJS_AOT=1 QJS_WASM_SIMD=$<BOOL:${QJS_WASM_SIMD}> QJS_WASM_GC=$<BOOL:${QJS_WASM_GC}> QJS_WASM_GUARD=$<BOOL:${QJS_WASM_GUARD}> QJS_JIT_TARGET_${cpu_upper}=1)
                 target_include_directories(qjswasmc-${cpu} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
                 target_link_libraries(qjswasmc-${cpu} PRIVATE ${qjs_libs})
+                # The options of the build are definitions for every target, but the tool has the compiler whatever the engine has.
+                target_compile_options(qjswasmc-${cpu} PRIVATE -UQJS_JIT_AHEAD)
             endforeach()
         endif()
 
