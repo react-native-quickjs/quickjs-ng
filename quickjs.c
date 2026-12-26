@@ -132388,10 +132388,11 @@ static JSValue js_typed_array_sort(JSContext *ctx, JSValueConst this_val,
             struct array_sort_context asc = { .ctx = ctx, .method = tsc.cmp, .has_method = 1 };
             size_t raw = (len * elt_size + sizeof(JSValue) - 1) & ~(sizeof(JSValue) - 1), i, n = len;
             uint8_t *mem = js_malloc(ctx, raw + n * sizeof(ValueSlot)), *to;
-            ValueSlot *a = (ValueSlot *)(void *)(mem + raw);
+            ValueSlot *a;
 
             if (!mem)
                 return JS_EXCEPTION;
+            a = (ValueSlot *)(void *)(mem + raw);
             js_array_sort_direct(&asc);
             memcpy(mem, p->u.array.u.ptr, n * elt_size);
             for (i = 0; i < n; i++) {
