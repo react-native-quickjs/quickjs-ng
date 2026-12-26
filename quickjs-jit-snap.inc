@@ -636,6 +636,8 @@ static int intrin_of(const JSObject *p)
     case JS_CFUNC_generic_magic:
         if (f == (const void *)js_math_min_max)
             return p->u.cfunc.magic ? JI_MAX : JI_MIN;
+        if (f == (const void *)js_bigint_asUintN)
+            return p->u.cfunc.magic ? JI_BIGINT : JI_BIGUINT;
         if (f == (const void *)js_array_push && p->u.cfunc.magic == 0)
             return JI_PUSH;
         if (f == (const void *)js_array_pop && p->u.cfunc.magic == 0)

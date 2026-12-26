@@ -515,6 +515,15 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
         o->f[1] = done;
         return b;
     }
+    if (id == JI_BIGUINT || id == JI_BIGINT) {
+        uint32_t c[2];
+
+        if (argc < 2 || jj_at(g, args[0])->op != J_CONST_I32 || jj_at(g, args[0])->aux - 1u >= 64)
+            return JN_NONE;
+        c[0] = args[1];
+        c[1] = jb_num(jb, jj_at(g, args[0])->aux | (id == JI_BIGINT) << 8);
+        return jb_call(jb, J_CALL_H, JH_BIG_AS, R_TAG, JT_ANY, 2, c);
+    }
     if (id == JI_ASSIGN)
         return argc >= 2 && argc <= 4 && jb_copy_props(jb, args, argc, 0) ? jb->dead ? jb_undef(jb) : args[0] : JN_NONE;
     if (id == JI_OBJIS) {
