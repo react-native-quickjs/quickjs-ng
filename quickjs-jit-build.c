@@ -3508,6 +3508,19 @@ static uint32_t helper_binary(JB *jb, int sub, uint32_t a, uint32_t b)
     args[0] = a;
     args[1] = b;
     args[2] = jb_num(jb, (uint32_t)sub);
+    if (sub == REG_BIN_ADD && sa && sb && jb->g->lay->no_text != NULL) {
+        /* a string and the empty one */
+        int k;
+
+        for (k = 0; k < 2; k++) {
+            const JNode *c = jj_at(jb->g, args[k]);
+
+            if (c->op == J_CONST && c->rep == R_TAG &&
+                jb->g->consts.v[c->aux] == ((uint64_t)JJ_TAG_STRING << 48 | (uint64_t)(uintptr_t)jb->g->lay->no_text) &&
+                jj_at(jb->g, args[!k])->rep == R_TAG)
+                return args[!k];
+        }
+    }
     return jb_call(jb, how, JH_BINARY, R_TAG, type, 3, args);
 }
 

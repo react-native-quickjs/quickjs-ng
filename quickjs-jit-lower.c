@@ -1394,6 +1394,23 @@ static void emit_native(L *l, uint32_t n)
 
 /* The usual step of a for-in: the object still has the shape the walk began with, the step before was one of the same loop, and the next field has
    a name and is enumerable. The iterator is the first argument, which stays as it is, like those behind it, for the helper. */
+/* An addition of the empty string that a constant holds: which of its other operands is the value, counted from 1, or 0. */
+static int adds_nothing(L *l, const JNode *x)
+{
+    const uint32_t *in = jj_inputs(l->g, (JNode *)x);
+    const JNode *c;
+    int k;
+
+    if (x->aux != JH_BINARY || l->small || l->lay->no_text == NULL || (c = jj_at(l->g, in[2]))->op != J_CONST || l->g->consts.v[c->aux] != REG_BIN_ADD)
+        return 0;
+    for (k = 0; k < 2; k++) {
+        c = jj_at(l->g, in[k]);
+        if (c->op == J_CONST && c->rep == R_TAG && l->g->consts.v[c->aux] == ((uint64_t)JJ_TAG_STRING << 48 | (uint64_t)(uintptr_t)l->lay->no_text))
+            return 2 - k;
+    }
+    return 0;
+}
+
 static void forin_step(L *l, uint32_t slow, uint32_t done)
 {
     const JJLayout *lay = l->lay;
@@ -1462,7 +1479,7 @@ static void emit_call(L *l, uint32_t n)
     JAsm *A = &l->A;
     uint32_t *in = jj_inputs(l->g, x), cnt = x->in[1], k, site, inregs = cnt, done = JN_NONE;
     PMove m[8];
-    int window = jj_windowed(x), shared;
+    int window = jj_windowed(x), shared, plus = x->op == J_CALL_H || x->op == J_CALL_P ? adds_nothing(l, x) : 0;
     uint32_t own = l->some ? own_routine(l, n) : 0;
 
     if (window || x->op == J_CALL_JIT) {
@@ -1487,13 +1504,26 @@ static void emit_call(L *l, uint32_t n)
     if (site >= JSK_CALL_SITES || cnt >= 256)
         own = 0;
     shared = own != 0 || (l->few && x->op != J_CALL_JIT && site < JSK_CALL_SITES && cnt < 256);
-    if (!shared || (!l->small && !own && ((x->op == J_CALL_H && (x->aux == JH_FOR_IN_NEXT || x->aux == JH_GET_NAMED)) || x->op == J_CALL_D)))
+    if (!shared || (!l->small && !own && ((x->op == J_CALL_H && (x->aux == JH_FOR_IN_NEXT || x->aux == JH_GET_NAMED)) || x->op == J_CALL_D || plus)))
         publish(l, site);
     if (x->op == J_CALL_H && x->aux == JH_FOR_IN_NEXT && !l->small) {
         uint32_t slow = ja_label(A);
 
         done = ja_label(A);
         forin_step(l, slow, done);
+        ja_bind(A, slow);
+    }
+    if (plus) {
+        /* `"" + v` of a string is that string */
+        uint32_t slow = ja_label(A);
+
+        done = ja_label(A);
+        ja_mov(A, JR_S0, arg_regs[plus]);
+        ja_opi(A, JA_SHR, 1, JR_S0, JR_S0, 48);
+        ja_cmpi(A, 0, JR_S0, JJ_TAG_STRING);
+        ja_jcc(A, JCC_NE, slow);
+        ja_mov(A, JR_RET, arg_regs[plus]);
+        ja_jmp(A, done);
         ja_bind(A, slow);
     }
     if (x->op == J_CALL_H && x->aux == JH_GET_NAMED && !l->small) {

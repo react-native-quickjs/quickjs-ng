@@ -2019,6 +2019,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     job->lay.ctx = ctx;
     take_nursery(ctx, &job->lay);
     job->lay.p_global_obj = &ctx->global_obj;
+    job->lay.no_text = ctx->rt->atom_array[JS_ATOM_empty_string];
     job->bytes = 0;
     job->globals = 0;
     in->lay = &job->lay;

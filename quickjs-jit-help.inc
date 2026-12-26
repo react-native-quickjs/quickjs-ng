@@ -1665,6 +1665,12 @@ static JSValue jh_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
             return r;
     }
 
+    if (sub == REG_BIN_ADD && JS_VALUE_GET_TAG(a) == JS_TAG_STRING && JS_VALUE_GET_TAG(b) == JS_TAG_STRING) {
+        if (JS_VALUE_GET_STRING(a)->len == 0)
+            return b;
+        if (JS_VALUE_GET_STRING(b)->len == 0)
+            return a;
+    }
     if (sub == REG_BIN_ADD && JS_VALUE_GET_TAG(a) == JS_TAG_STRING && JS_VALUE_GET_STRING(a)->len >= JIT_GROW_MIN) {
         r = jit_str_append(ctx, JS_VALUE_GET_STRING(a), b);
         if (!JS_IsUninitialized(r))
