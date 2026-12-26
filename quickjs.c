@@ -99021,6 +99021,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     /* Could add a flag to avoid resolution if necessary */
     if (m) {
         m->func_obj = fun_obj;
+        flags &= ~JS_EVAL_FLAG_TRY_MODULE; /* it is a module */
         if (js_resolve_module(ctx, m) < 0)
             goto fail1;
         fun_obj = JS_NewModuleValue(ctx, m);
@@ -99039,6 +99040,10 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     /* XXX: should free all the unresolved dependencies */
     if (m)
         js_free_module_def(ctx, m);
+    if (eval_type == JS_EVAL_TYPE_MODULE && (flags & JS_EVAL_FLAG_TRY_MODULE)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return JS_UNDEFINED;
+    }
     return JS_EXCEPTION;
 }
 

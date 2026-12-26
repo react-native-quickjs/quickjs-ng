@@ -133,6 +133,10 @@ static int eval_buf(JSContext *ctx, const void *buf, int buf_len,
            import.meta */
         val = JS_Eval(ctx, buf, buf_len, filename,
                       eval_flags | JS_EVAL_FLAG_COMPILE_ONLY);
+        if (JS_IsUndefined(val)) { /* JS_EVAL_FLAG_TRY_MODULE */
+            eval_flags = JS_EVAL_TYPE_GLOBAL;
+            goto script;
+        }
         if (!JS_IsException(val)) {
             // ex. "<cmdline>" pr "/dev/stdin"
             use_realpath =
@@ -146,6 +150,7 @@ static int eval_buf(JSContext *ctx, const void *buf, int buf_len,
         }
         val = js_std_await(ctx, val);
     } else {
+    script:
         val = JS_Eval(ctx, buf, buf_len, filename, eval_flags);
     }
     if (JS_IsException(val)) {
@@ -185,11 +190,9 @@ static int eval_file(JSContext *ctx, const char *filename, int module)
         exit(1);
     }
 
-    if (module < 0) {
-        module = (js__has_suffix(filename, ".mjs") ||
-                  JS_DetectModule((const char *)buf, buf_len));
-    }
-    if (module)
+    if (module < 0 && !js__has_suffix(filename, ".mjs"))
+        eval_flags = JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_TRY_MODULE;
+    else if (module)
         eval_flags = JS_EVAL_TYPE_MODULE;
     else
         eval_flags = JS_EVAL_TYPE_GLOBAL;

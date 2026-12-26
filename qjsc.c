@@ -284,15 +284,17 @@ static void compile_file(JSContext *ctx, FILE *fo,
     }
     /* written bytecode ships: the register VM lowers it optimised */
     eval_flags = JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_FOR_WRITE | JS_EVAL_FLAG_OPTIMIZE;
-    if (module < 0) {
-        module = (js__has_suffix(filename, ".mjs") ||
-                  JS_DetectModule((const char *)buf, buf_len));
-    }
     if (module)
         eval_flags |= JS_EVAL_TYPE_MODULE;
     else
         eval_flags |= JS_EVAL_TYPE_GLOBAL;
-    obj = JS_Eval(ctx, (const char *)buf, buf_len, script_name ? script_name : filename, eval_flags);
+    if (module < 0 && !js__has_suffix(filename, ".mjs"))
+        eval_flags |= JS_EVAL_FLAG_TRY_MODULE;
+    if (!script_name)
+        script_name = filename;
+    obj = JS_Eval(ctx, (const char *)buf, buf_len, script_name, eval_flags);
+    if (JS_IsUndefined(obj)) /* it is a script */
+        obj = JS_Eval(ctx, (const char *)buf, buf_len, script_name, eval_flags & ~(JS_EVAL_TYPE_MASK | JS_EVAL_FLAG_TRY_MODULE));
     if (JS_IsException(obj)) {
         js_std_dump_error(ctx);
         exit(1);
