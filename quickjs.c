@@ -2773,6 +2773,7 @@ typedef struct JSAsyncFunctionState {
     JSValue this_val; /* 'this' generator argument */
     int argc; /* number of function arguments */
     bool throw_flag; /* used to throw an exception in JS_CallInternal() */
+    bool one_block; /* the values of the frame are in the block of what holds this, and go with it */
 #if QJS_REGVM
     /*
      * What freeing or marking a suspended register frame needs, recorded when
@@ -5842,6 +5843,14 @@ static inline void js_jobs_ahead(JSRuntime *rt)
         JSObject *p;
 
         e = rt->job_ahead[(rt->job_at + 2) & 7];
+        if (e->argc > 2 && JS_VALUE_GET_TAG(e->argv[2]) == JS_TAG_OBJECT &&
+            ((p = JS_VALUE_GET_OBJ(e->argv[2]))->class_id == JS_CLASS_ASYNC_FUNCTION_RESOLVE || p->class_id == JS_CLASS_ASYNC_FUNCTION_REJECT)) {
+            /* an async function goes on: what it keeps, and its values behind that */
+            const char *q = (const char *)p->u.async_function_data;
+
+            for (k = 0; k < 6; k++)
+                __builtin_prefetch(q + 64 * k, 1, 3);
+        }
         if (e->argc > 2 && (p = js_promise_of(e->argv[0])) != NULL && p->u.promise.state == JS_PROMISE_PENDING && p->u.promise.u.reactions != NULL)
             __builtin_prefetch(p->u.promise.u.reactions, 1, 3);
     }
@@ -7914,6 +7923,8 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
 
     if (ctx->regexp_result_shape)
         mark_func(rt, &ctx->regexp_result_shape->header);
+    if (ctx->desc_shape)
+        mark_func(rt, &ctx->desc_shape->header);
     if (ctx->iter_result_shape)
         mark_func(rt, &ctx->iter_result_shape->header);
     for (i = 0; i < ctx->re_snap_n; i++)
@@ -7923,8 +7934,6 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
     for (i = 0; i < (int)countof(ctx->closure_shape); i++)
         if (ctx->closure_shape[i])
             mark_func(rt, &ctx->closure_shape[i]->header);
-    if (ctx->desc_shape)
-        mark_func(rt, &ctx->desc_shape->header);
 }
 
 static void js_gv_cell_invalidate(JSRuntime *rt);
@@ -8027,6 +8036,7 @@ void JS_FreeContext(JSContext *ctx)
     js_free_shape_null(ctx->rt, ctx->mapped_arguments_shape);
     js_free_shape_null(ctx->rt, ctx->regexp_shape);
     js_free_shape_null(ctx->rt, ctx->regexp_result_shape);
+    js_free_shape_null(ctx->rt, ctx->desc_shape);
     js_free_shape_null(ctx->rt, ctx->iter_result_shape);
     for (i = 0; i < ctx->re_snap_n; i++) {
         JS_FreeValue(ctx, ctx->re_snap[i]);
@@ -8036,7 +8046,6 @@ void JS_FreeContext(JSContext *ctx)
         JS_FreeValue(ctx, ctx->re_species);
 #if QJS_JIT
     if (ctx->re_text) {
-    js_free_shape_null(ctx->rt, ctx->desc_shape);
         for (i = 0; i < JS_RE_TEXT_SLOTS; i++) {
             JS_FreeValue(ctx, ctx->re_text[i].pattern);
             JS_FreeValue(ctx, ctx->re_text[i].flags);
@@ -56894,34 +56903,20 @@ static JSValue JS_InvokeFree(JSContext *ctx, JSValue this_val, JSAtom atom,
 }
 
 /* JSAsyncFunctionState (used by generator and async functions) */
-static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
-                                       JSValueConst func_obj,
-                                       JSValueConst this_obj,
-                                       int argc, JSValueConst *argv)
+/* Async and generator functions set up their frame here and then enter JS_CallInternal through the JS_CALL_FLAG_GENERATOR path, which resumes
+   from sf->cur_pc and never reaches the materialization check there. So this is their first-call point, and skipping it would seed the frame
+   with a NULL pc. */
+static __exception int async_func_body(JSContext *ctx, JSFunctionBytecode *b)
 {
-    JSObject *p;
-    JSFunctionBytecode *b;
-    JSStackFrame *sf;
-    int local_count, i, arg_buf_len, n;
+    return b->is_lazy && js_materialize_function_body(b->realm, b) ? -1 : 0;
+}
+
+/* The bytes the values of a frame of `b` take; its body is there. */
+static size_t async_func_size(JSFunctionBytecode *b, int argc)
+{
+    int local_count, arg_buf_len = max_int(b->arg_count, argc);
     size_t alloc_size;
 
-    sf = &s->frame;
-    sf->rv_rec = NULL;
-    p = JS_VALUE_GET_OBJ(func_obj);
-    b = p->u.func.function_bytecode;
-    /* Async and generator functions set up their frame here and then enter
-       JS_CallInternal through the JS_CALL_FLAG_GENERATOR path, which resumes
-       from sf->cur_pc and never reaches the materialization check there. So
-       this is their first-call point, and skipping it would seed the frame
-       with a NULL pc. */
-    if (unlikely(b->is_lazy)) {
-        if (js_materialize_function_body(b->realm, b))
-            return -1;
-    }
-    sf->is_strict_mode = b->is_strict_mode;
-    sf->is_constructor = false;
-    sf->cur_pc = b->byte_code_buf;
-    arg_buf_len = max_int(b->arg_count, argc);
 #if QJS_REGVM
     /* the register file and its handshake slots, not the stack VM's depth */
     local_count = arg_buf_len + b->var_count + regvm_frame_regs(b) + REGVM_HS;
@@ -56933,8 +56928,33 @@ static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
     alloc_size = sizeof(JSValue) * max_int(local_count, 1) +
         sizeof(JSVarRef *) * b->var_ref_count;
 #endif
-    sf->arg_buf = js_malloc(ctx, alloc_size);
-    if (!sf->arg_buf)
+    return alloc_size;
+}
+
+/* `room`: async_func_size bytes behind `s` in its own block, or NULL for a block of the frame's own. */
+static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
+                                       JSValueConst func_obj,
+                                       JSValueConst this_obj,
+                                       int argc, JSValueConst *argv, void *room)
+{
+    JSObject *p;
+    JSFunctionBytecode *b;
+    JSStackFrame *sf;
+    int i, arg_buf_len, n;
+
+    sf = &s->frame;
+    sf->rv_rec = NULL;
+    p = JS_VALUE_GET_OBJ(func_obj);
+    b = p->u.func.function_bytecode;
+    if (unlikely(b->is_lazy) && async_func_body(ctx, b))
+        return -1;
+    sf->is_strict_mode = b->is_strict_mode;
+    sf->is_constructor = false;
+    sf->cur_pc = b->byte_code_buf;
+    arg_buf_len = max_int(b->arg_count, argc);
+    s->one_block = room != NULL;
+    sf->arg_buf = room;
+    if (room == NULL && (sf->arg_buf = js_malloc(ctx, async_func_size(b, argc))) == NULL)
         return -1;
     sf->cur_func = js_dup(func_obj);
     s->this_val = js_dup(this_obj);
@@ -57068,7 +57088,8 @@ static void async_func_free(JSRuntime *rt, JSAsyncFunctionState *s)
             JS_FreeValueRT(rt, *sp);
         }
 #endif
-        js_free_rt(rt, sf->arg_buf);
+        if (!s->one_block)
+            js_free_rt(rt, sf->arg_buf);
     }
     JS_FreeValueRT(rt, sf->cur_func);
     JS_FreeValueRT(rt, s->this_val);
@@ -57622,7 +57643,7 @@ static JSValue js_call_generator_function(JSContext *ctx, JSValueConst func_obj,
     if (!s)
         return JS_EXCEPTION;
     s->state = JS_GENERATOR_STATE_SUSPENDED_START;
-    if (async_func_init(ctx, &s->func_state, func_obj, this_obj, argc, argv)) {
+    if (async_func_init(ctx, &s->func_state, func_obj, this_obj, argc, argv, NULL)) {
         s->state = JS_GENERATOR_STATE_COMPLETED;
         goto fail;
     }
@@ -57793,7 +57814,7 @@ static __attribute__((noinline)) int regvm_delegate_call(JSContext *ctx, JSRegRu
 #endif
     if (!code) {
         memset(&fs, 0, sizeof(fs));
-        if (async_func_init(ctx, &fs, func, this_obj, argc, argv))
+        if (async_func_init(ctx, &fs, func, this_obj, argc, argv, NULL))
             return -1;
         /* the parameters are evaluated in the call */
         if (!regvm_park_generator_start(&fs.frame, this_obj)) {
@@ -58066,10 +58087,18 @@ static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
 {
     JSValue promise;
     JSAsyncFunctionData *s;
+    JSFunctionBytecode *b = JS_VALUE_GET_OBJ(func_obj)->u.func.function_bytecode;
+    size_t room;
 
-    s = js_mallocz(ctx, sizeof(*s));
+    if (unlikely(b->is_lazy) && async_func_body(ctx, b))
+        return JS_EXCEPTION;
+    room = async_func_size(b, argc);
+    if (room > 4096)
+        room = 0;                       /* a promise can keep the block for long after the function ended */
+    s = js_malloc(ctx, sizeof(*s) + room);
     if (!s)
         return JS_EXCEPTION;
+    memset(s, 0, sizeof(*s));
     JS_REF_COUNT(s) = 1;
     add_gc_object(ctx->rt, &s->header, JS_GC_OBJ_TYPE_ASYNC_FUNCTION);
     s->is_active = false;
@@ -58083,7 +58112,7 @@ static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
         goto fail;
     s->resolving_funcs[0] = js_dup(promise);
 
-    if (async_func_init(ctx, &s->func_state, func_obj, this_obj, argc, argv)) {
+    if (async_func_init(ctx, &s->func_state, func_obj, this_obj, argc, argv, room != 0 ? s + 1 : NULL)) {
     fail:
         JS_FreeValue(ctx, promise);
         js_async_function_free(ctx->rt, s);
@@ -58549,7 +58578,7 @@ static JSValue js_async_generator_function_call(JSContext *ctx,
         return JS_EXCEPTION;
     s->state = JS_ASYNC_GENERATOR_STATE_SUSPENDED_START;
     init_list_head(&s->queue);
-    if (async_func_init(ctx, &s->func_state, func_obj, this_obj, argc, argv)) {
+    if (async_func_init(ctx, &s->func_state, func_obj, this_obj, argc, argv, NULL)) {
         s->state = JS_ASYNC_GENERATOR_STATE_COMPLETED;
         goto fail;
     }
@@ -104391,6 +104420,18 @@ static JSValue js_object_getOwnPropertyDescriptor(JSContext *ctx, JSValueConst t
         res = JS_GetOwnPropertyInternal(ctx, &desc, JS_VALUE_GET_OBJ(obj), atom);
         if (res < 0)
             goto exception;
+        if (res && !(desc.flags & JS_PROP_GETSET) && ctx->desc_shape != NULL) {
+            JSProperty props[4];
+
+            props[0].u.value = desc.value;
+            props[1].u.value = js_bool(desc.flags & JS_PROP_WRITABLE);
+            props[2].u.value = js_bool(desc.flags & JS_PROP_ENUMERABLE);
+            props[3].u.value = js_bool(desc.flags & JS_PROP_CONFIGURABLE);
+            JS_FreeAtom(ctx, atom);
+            JS_FreeValue(ctx, obj);
+            /* a failed allocation frees the shape reference and the values itself */
+            return JS_NewObjectFromShape(ctx, js_dup_shape(ctx->desc_shape), JS_CLASS_OBJECT, props);
+        }
         if (res) {
             ret = JS_NewObject(ctx);
             if (JS_IsException(ret))
@@ -104414,24 +104455,14 @@ static JSValue js_object_getOwnPropertyDescriptor(JSContext *ctx, JSValueConst t
                                        js_bool(desc.flags & JS_PROP_CONFIGURABLE),
                                        flags) < 0)
                 goto exception1;
+            if (!(desc.flags & JS_PROP_GETSET) && JS_VALUE_GET_OBJ(ret)->shape->is_hashed)
+                ctx->desc_shape = js_dup_shape(JS_VALUE_GET_OBJ(ret)->shape);
             js_free_desc(ctx, &desc);
         }
     }
     JS_FreeAtom(ctx, atom);
     JS_FreeValue(ctx, obj);
     return ret;
-        if (res && !(desc.flags & JS_PROP_GETSET) && ctx->desc_shape != NULL) {
-            JSProperty props[4];
-
-            props[0].u.value = desc.value;
-            props[1].u.value = js_bool(desc.flags & JS_PROP_WRITABLE);
-            props[2].u.value = js_bool(desc.flags & JS_PROP_ENUMERABLE);
-            props[3].u.value = js_bool(desc.flags & JS_PROP_CONFIGURABLE);
-            JS_FreeAtom(ctx, atom);
-            JS_FreeValue(ctx, obj);
-            /* a failed allocation frees the shape reference and the values itself */
-            return JS_NewObjectFromShape(ctx, js_dup_shape(ctx->desc_shape), JS_CLASS_OBJECT, props);
-        }
 
 exception1:
     js_free_desc(ctx, &desc);
@@ -104455,8 +104486,6 @@ static JSValue js_object_getOwnPropertyDescriptors(JSContext *ctx, JSValueConst 
     obj = JS_ToObject(ctx, argv[0]);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
-            if (!(desc.flags & JS_PROP_GETSET) && JS_VALUE_GET_OBJ(ret)->shape->is_hashed)
-                ctx->desc_shape = js_dup_shape(JS_VALUE_GET_OBJ(ret)->shape);
 
     p = JS_VALUE_GET_OBJ(obj);
     if (JS_GetOwnPropertyNamesInternal(ctx, &props, &len, p,
@@ -104676,35 +104705,6 @@ exception:
     return JS_EXCEPTION;
 }
 
-static JSValue js_object_keys(JSContext *ctx, JSValueConst this_val,
-                              int argc, JSValueConst *argv, int kind)
-{
-    /* The keys of an object with no exotic handlers whose own string keys are none of them
-       array indexes: the enumerable ones in the shape's (insertion) order, which is the
-       order the general path sorts them into. Read from the shape into an array of the
-       exact length, with no property list built and no flags looked up again. */
-    if (kind == JS_ITERATOR_KIND_KEY && JS_VALUE_GET_TAG(argv[0]) == JS_TAG_OBJECT &&
-        !JS_VALUE_GET_OBJ(argv[0])->is_exotic) {
-        JSObject *p = JS_VALUE_GET_OBJ(argv[0]);
-        JSShape *sh = p->shape;
-        JSShapeProperty *prs;
-        uint32_t num_key, j = 0, cap = (uint32_t)(sh->prop_count - sh->deleted_prop_count);
-        JSValue r;
-        JSObject *rp;
-        int i;
-
-        /* one walk of the shape into an array sized for every live property; the length is then
-           cut to the keys that qualified. Allocation runs no JavaScript: the shape is still
-           the one walked. */
-        if (sh->ekeys_count == sh->prop_count && sh->ekeys_gen == ctx->rt->noenum_gen + 1) {
-            /* the shape's cached keys: copy them, nothing to look up */
-            uint32_t n = (uint32_t)sh->ekeys_n;
-#if QJS_REGVM && !QJS_PACKED_ARRAYS
-            if (n <= 32) {
-                JSValue t[32];
-
-                for (j = 0; j < n; j++)
-                    t[j] = JS_MKPTR(JS_TAG_STRING, sh->ekeys[j]);
 /* The keys of an array, and the values or pairs of an array or a plain object, read where they are: at most 32 of them, all enumerable
    data under string names. JS_UNINITIALIZED: the general way must do it. Nothing here runs JavaScript. */
 static JSValue js_own_list(JSContext *ctx, JSObject *p, int kind)
@@ -104786,15 +104786,44 @@ static JSValue js_own_list(JSContext *ctx, JSObject *p, int kind)
     return JS_EXCEPTION;
 }
 
-                r = js_young_list(ctx, (int)n, t);
-                if (JS_VALUE_GET_TAG(r) != JS_TAG_UNINITIALIZED)
-                    return r;
+static JSValue js_object_keys(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv, int kind)
+{
     if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_OBJECT && (kind != JS_ITERATOR_KIND_KEY || JS_VALUE_GET_OBJ(argv[0])->class_id == JS_CLASS_ARRAY)) {
         JSValue r = js_own_list(ctx, JS_VALUE_GET_OBJ(argv[0]), kind);
 
         if (JS_VALUE_GET_TAG(r) != JS_TAG_UNINITIALIZED)
             return r;
     }
+    /* The keys of an object with no exotic handlers whose own string keys are none of them
+       array indexes: the enumerable ones in the shape's (insertion) order, which is the
+       order the general path sorts them into. Read from the shape into an array of the
+       exact length, with no property list built and no flags looked up again. */
+    if (kind == JS_ITERATOR_KIND_KEY && JS_VALUE_GET_TAG(argv[0]) == JS_TAG_OBJECT &&
+        !JS_VALUE_GET_OBJ(argv[0])->is_exotic) {
+        JSObject *p = JS_VALUE_GET_OBJ(argv[0]);
+        JSShape *sh = p->shape;
+        JSShapeProperty *prs;
+        uint32_t num_key, j = 0, cap = (uint32_t)(sh->prop_count - sh->deleted_prop_count);
+        JSValue r;
+        JSObject *rp;
+        int i;
+
+        /* one walk of the shape into an array sized for every live property; the length is then
+           cut to the keys that qualified. Allocation runs no JavaScript: the shape is still
+           the one walked. */
+        if (sh->ekeys_count == sh->prop_count && sh->ekeys_gen == ctx->rt->noenum_gen + 1) {
+            /* the shape's cached keys: copy them, nothing to look up */
+            uint32_t n = (uint32_t)sh->ekeys_n;
+#if QJS_REGVM && !QJS_PACKED_ARRAYS
+            if (n <= 32) {
+                JSValue t[32];
+
+                for (j = 0; j < n; j++)
+                    t[j] = JS_MKPTR(JS_TAG_STRING, sh->ekeys[j]);
+                r = js_young_list(ctx, (int)n, t);
+                if (JS_VALUE_GET_TAG(r) != JS_TAG_UNINITIALIZED)
+                    return r;
             }
 #endif
             r = js_allocate_fast_array(ctx, n);
