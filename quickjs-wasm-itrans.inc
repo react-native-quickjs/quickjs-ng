@@ -334,7 +334,7 @@ static JTVal jt_pop(JT *w)
     return jt_pop_low(w);
 }
 /* Its value is not needed again after this. */
-static void jt_gone(JT *w, const JTVal *e)
+static __attribute__((noinline)) void jt_gone(JT *w, const JTVal *e)
 {
     int i;
 
@@ -345,7 +345,7 @@ static void jt_gone(JT *w, const JTVal *e)
 }
 
 /* The slot a popped value is in; a constant gets its own. */
-static uint32_t jt_slot(JT *w, const JTVal *e)
+static __attribute__((noinline)) uint32_t jt_slot(JT *w, const JTVal *e)
 {
     if (e->kind == VS_CONST)
         jt_const(w, e->v, e->home);

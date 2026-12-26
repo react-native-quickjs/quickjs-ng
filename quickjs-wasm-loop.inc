@@ -174,7 +174,7 @@ static int vl_lin(Z *z, uint32_t n, uint32_t mul, VLin *l, int depth)
     l->mul[i] += mul;
     return 1;
 }
-static int vl_sum(Z *z, uint32_t n, VLin *l)
+static __attribute__((noinline)) int vl_sum(Z *z, uint32_t n, VLin *l)
 {
     memset(l, 0, sizeof(*l));
     return vl_lin(z, n, 1, l, 0);
