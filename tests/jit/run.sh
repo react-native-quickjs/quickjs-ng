@@ -1,16 +1,13 @@
 #!/bin/sh
 # Compare the JIT's modes: every program has to print the same in all of them.
 #     tests/jit/run.sh <qjs of a build with QJS_JIT_DEBUG> [scratch directory]
-# The first run, with the JIT off, is the reference. programs/ holds scripts, not modules.
-qjs=${1:?usage: run.sh qjs [scratch directory]}
-dir=${2:-$(dirname "$qjs")/jit-test}
-here=$(cd "$(dirname "$0")" && pwd)
-mkdir -p "$dir" || exit 1
-bad=0
-for js in "$here"/*.js "$here"/programs/*.js; do
+# The first run, with the JIT off, is the reference. programs/ holds scripts, not modules. JOBS: so many programs at a time (4).
+if [ "$1" = --one ]; then
+    qjs=$2 dir=$3 js=$4
     case $js in */programs/*) as=--script;; *) as=;; esac
     name=$(basename "$js" .js)
-    QJS_JIT_MODE=off "$qjs" $as "$js" > "$dir/$name.off" 2>&1 || { echo "FAIL $name: the interpreter itself"; bad=1; continue; }
+    QJS_JIT_MODE=off "$qjs" $as "$js" > "$dir/$name.off" 2>&1 || { echo "FAIL $name: the interpreter itself"; exit 1; }
+    bad=0
     for mode in "QJS_JIT_MODE=base" "QJS_JIT_SYNC=1 QJS_JIT_VERIFY=1" "QJS_JIT_SYNC=0" "QJS_JIT_SYNC=1 QJS_JIT_EXIT_EVERY=7" "QJS_JIT_SYNC=1 QJS_JIT_EXIT_EVERY=101" "QJS_JIT_SYNC=1 QJS_JIT_EXIT_EVERY=6 QJS_JIT_TICK=1" \
         "QJS_JIT_SYNC=1 QJS_JIT_TICK=5" "QJS_JIT_SYNC=1 QJS_JIT_TICK=17"; do
         env $mode "$qjs" $as "$js" > "$dir/$name.out" 2>&1
@@ -21,7 +18,14 @@ for js in "$here"/*.js "$here"/programs/*.js; do
             bad=1
         fi
     done
-done
+    exit $bad
+fi
+qjs=${1:?usage: run.sh qjs [scratch directory]}
+dir=${2:-$(dirname "$qjs")/jit-test}
+here=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$dir" || exit 1
+bad=0
+printf '%s\n' "$here"/*.js "$here"/programs/*.js | xargs -P "${JOBS:-4}" -I{} sh "$0" --one "$qjs" "$dir" {} || bad=1
 # a run in which nothing was compiled proves nothing
 QJS_JIT_SYNC=1 QJS_JIT_STATS=1 "$qjs" "$here/hot.js" 2>&1 >/dev/null | grep -q "jit: .* [1-9][0-9]* optimized" || { echo "FAIL: no optimized code was made"; bad=1; }
 [ $bad = 0 ] && echo "jit tests: ok"

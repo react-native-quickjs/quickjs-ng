@@ -1,7 +1,8 @@
 // Elements added to the end of an array of a subclass: a prototype on the way that has the index decides, whenever it got it.
 class M extends Array {}
 class N extends M {}
-function fill(C, n) { const a = new C(); for (let i = 0; i < n; i++) a[i] = i; return a; }
+// sloppy, however the file is run: a store that a prototype forbids does nothing
+const fill = new Function("C", "n", "const a = new C(); for (let i = 0; i < n; i++) a[i] = i; return a;");
 let s = 0;
 for (let i = 0; i < 300; i++) s += fill(N, 20).length + fill(M, 20)[19];
 print(s);

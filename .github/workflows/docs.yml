@@ -1,12 +1,8 @@
 name: Docs
 
 on:
-  push:
-    branches:
-      - master
-    paths:
-      - 'docs/**'
-      - '.github/workflows/*docs.yml'
+  # by hand only: tests.yml has the checks of this fork
+  workflow_dispatch:
 
 jobs:
   build:
