@@ -1840,6 +1840,29 @@ static void take_trans(JSContext *ctx, JSJitJob *job)
     }
 }
 
+/* The shape of typed arrays of the class `k` whose length nobody changed the meaning of, and a watch on that. -1: there is none. */
+static int32_t take_ta_length(JSContext *ctx, JSJitJob *job, uint32_t k)
+{
+    JSObject *proto, *base;
+    JSProperty *pr;
+    int32_t s;
+
+    if (k > JS_CLASS_FLOAT64_ARRAY - JS_CLASS_UINT8C_ARRAY || k >= countof(job->in.ta_shape))
+        return -1;
+    if (job->in.ta_shape[k] >= 0)
+        return job->in.ta_shape[k];
+    if (ctx->regvm_ta_len_epoch != ctx->rt->ic_watchpoint_epoch && !regvm_ta_len_validate(ctx))
+        return -1;
+    proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_UINT8C_ARRAY + k]);
+    base = proto->shape->proto;
+    s = take_shape(ctx, job, find_hashed_shape_proto(ctx->rt, proto));
+    if (s < 0 || find_own_property(&pr, base, JS_ATOM_length) == NULL || !jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(proto)) ||
+        !jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(base)) || !watch_link(ctx, job->co, proto, JS_ATOM_length) ||
+        !watch_accessor(ctx, job->co, base, JS_ATOM_length, JS_PR_GS(pr).getter, 1))
+        return -1;
+    return job->in.ta_shape[k] = s;
+}
+
 static void take_rest(JSContext *ctx, JSJitJob *job, uint32_t i)
 {
     JJArena *a = &job->in.arena;
@@ -1871,6 +1894,9 @@ static void take_rest(JSContext *ctx, JSJitJob *job, uint32_t i)
             fb[fn->len + 2 + k] |= (q & 2 ? 4 : 0) | (q & 4 ? 3 : 0);
         }
     }
+    for (k = 0; b->jit != NULL && b->jit->ta_len >> k != 0; k++)
+        if (b->jit->ta_len >> k & 1)
+            take_ta_length(ctx, job, k);
     take_sites(ctx, job, fn, b);
     take_accs(ctx, job, fn, b->jit);
     take_calls(ctx, job, fn, b->jit);
@@ -2029,6 +2055,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     in->array_shape = take_shape(ctx, job, ctx->array_shape);
     in->object_shape = take_shape(ctx, job, ctx->object_shape);
     in->regexp_shape = take_shape(ctx, job, ctx->regexp_shape);
+    memset(in->ta_shape, 0xff, sizeof(in->ta_shape));
     in->result_shape = -1;
     in->inline_total = J->inl != 0 ? J->inl : JJ_INL_TOTAL;
     in->inline_floor = -in->inline_total;

@@ -5116,6 +5116,14 @@ static uint32_t get_length(JB *jb, uint32_t o, int site)
             jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o, JN_NONE, jb->g->lay->cls_array, JX_SHAPE);
             return jb_int(jb, load_slot(jb, o, 0));
         }
+        if (kind >= JJ_LEN_TA && kind < JJ_LEN_TA + 16 && jb->g->in->ta_shape[kind - JJ_LEN_TA] >= 0 && (t & JT_OBJ) && jb_virt(jb, o) == NULL) {
+            /* objects of another class can have the same shape */
+            o = jb_obj(jb, o);
+            if (jb->dead) return o;
+            jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o, JN_NONE, (uint32_t)(jb->g->lay->cls_ta_first + kind - JJ_LEN_TA), JX_SHAPE);
+            check_shape(jb, o, jb->g->in->ta_shape[kind - JJ_LEN_TA]);
+            return jb->dead ? o : jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0);
+        }
     }
     {
         uint32_t args[1] = { o };

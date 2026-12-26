@@ -597,6 +597,11 @@ static int im_holds(JSJitImage *M, const uint32_t *f)
                find_hashed_shape_prop(rt, sh, a, JS_PROP_C_W_E) == im_get_shape(M, f[3]);
     case IF_ARRSH: return im_get_shape(M, f[1]) == ctx->array_shape;
     case IF_RESH: return im_get_shape(M, f[1]) == ctx->regexp_shape;
+    case IF_TALEN: {
+        int32_t s = (sh = im_get_shape(M, f[1])) != NULL ? take_ta_length(ctx, job, f[2]) : -1;
+
+        return s >= 0 && job->in.shapes[s].sh == sh;
+    }
     case IF_ITSH: return ctx->iter_result_shape != NULL && im_get_shape(M, f[1]) == ctx->iter_result_shape;
     case IF_GWRITE:
         a = im_atom(M, f[1]);

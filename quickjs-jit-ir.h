@@ -100,6 +100,7 @@ enum {
     JF_TYPE = 128,      /* a value had another type than expected */
 };
 /* At a conditional branch the byte at its address (JF_RAN) and the next one say which way it went. */
+#define JJ_LEN_TA 2                  /* the kinds of get_length: 0 an array, 1 a string, from 2 on the typed array classes */
 #define JF_BR_TAKEN(fb, pc)  ((fb)[pc] & JF_RAN)       /* a compare keeps the kinds of its operands in the other bits */
 #define JF_BR_NEXT(fb, pc)   ((fb)[(pc) + 1])
 
@@ -432,6 +433,8 @@ typedef struct JJInput {
     uint32_t nfobjs;
     int32_t array_shape;            /* a new array's; -1: unknown */
     int32_t regexp_shape;           /* a new regexp's; -1: unknown */
+    int32_t ta_shape[16];           /* that of a typed array with nothing of its own, by class from cls_ta_first, whose length is what the engine
+                                       says: the code is thrown away when that ends. -1: unknown */
     int32_t object_shape;           /* that of `{}`; -1: unknown */
     int32_t result_shape;           /* that of the { value, done } the engine makes; -1: unknown */
     struct JBWidenTab *widen;       /* loop variables that needed a wider form in an earlier try */

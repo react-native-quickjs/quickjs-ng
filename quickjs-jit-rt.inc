@@ -173,6 +173,7 @@ typedef struct JSJitFn {
     uint8_t own_loop;               /* a loop of it was entered on its own */
     uint8_t mixed;                  /* it met several shapes or functions at one place */
     uint8_t waits;                  /* it is in JSJit.want */
+    uint16_t ta_len;                /* the typed array classes, from the first one, whose length it reads */
     uint8_t stars;                  /* a generator: 1, it has no `yield*`; 2, it has */
     struct list_head wlink;
     uint8_t no_entry;               /* the optimizer gave up on the whole function */

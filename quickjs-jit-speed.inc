@@ -128,6 +128,8 @@ static void js_jit_speed_seed(JSJit *J, JSJitFn *jf)
     for (pc = 0; pc < len && J->lay.opsize[b->regvm_code[pc]] != 0; pc += J->lay.opsize[b->regvm_code[pc]])
         if (sp_needs_more(b->regvm_code[pc]))
             jf->fb[pc] &= (uint8_t)~JF_RAN;
+        else if (b->regvm_code[pc] == ROP_get_length && jf->fb[pc + 1] >= JJ_LEN_TA && jf->fb[pc + 1] < JJ_LEN_TA + 16)
+            jf->ta_len |= (uint16_t)(1 << (jf->fb[pc + 1] - JJ_LEN_TA));
     jf->seeded = 1;
     jf->own_loop = e->flags & 1;
     jf->mixed = e->flags >> 1 & 1;
