@@ -48,15 +48,19 @@
 #define BINR(N, F, P, e) \
     BINR1(N##_SS, F, SL(F, a), SL(F, b), P, e, 2, c) BINR1(N##_RS, F, ACC_##F, SL(F, b), P, e, 2, c) BINR1(N##_SR, F, SL(F, a), ACC_##F, P, e, 2, c) \
     BINR1(N##_SI, F, SL(F, a), IM_##F, P, e, LEN_##F, b) BINR1(N##_RI, F, ACC_##F, IM_##F, P, e, LEN_##F, b)
+/* and never from the register, for what is slow enough: the translator sees it by RSD being SSD */
+#define BINS(N, F, P, e) \
+    BINR1(N##_SS, F, SL(F, a), SL(F, b), P, e, 2, c) SAME(N##_RS, N##_SSD) SAME(N##_RSD, N##_SSD) SAME(N##_SR, N##_SSD) SAME(N##_SRD, N##_SSD) \
+    BINR1(N##_SI, F, SL(F, a), IM_##F, P, e, LEN_##F, b) SAME(N##_RI, N##_SID) SAME(N##_RID, N##_SID)
 #define ZERO_T(k) if (unlikely(y == 0)) TRAP(k);
-#define INTS(N, F, S, W) \
+#define INTS(N, F, S, W, DIVIDE) \
     BIN(N##_ADD, F, x + y) \
     BIN(N##_SUB, F, x - y) \
     BIN(N##_MUL, F, x * y) \
-    BINR(N##_DIVS, F, ZERO_T(JWTR_DIV_ZERO) if (unlikely(y == (T_##F)-1 && x == (T_##F)1 << (W - 1))) TRAP(JWTR_DIV_OVER);, (S)x / (S)y) \
-    BINR(N##_DIVU, F, ZERO_T(JWTR_DIV_ZERO), x / y) \
-    BINR(N##_REMS, F, ZERO_T(JWTR_REM_ZERO), y == (T_##F)-1 ? 0 : (T_##F)((S)x % (S)y)) \
-    BINR(N##_REMU, F, ZERO_T(JWTR_REM_ZERO), x % y) \
+    DIVIDE(N##_DIVS, F, ZERO_T(JWTR_DIV_ZERO) if (unlikely(y == (T_##F)-1 && x == (T_##F)1 << (W - 1))) TRAP(JWTR_DIV_OVER);, (S)x / (S)y) \
+    DIVIDE(N##_DIVU, F, ZERO_T(JWTR_DIV_ZERO), x / y) \
+    DIVIDE(N##_REMS, F, ZERO_T(JWTR_REM_ZERO), y == (T_##F)-1 ? 0 : (T_##F)((S)x % (S)y)) \
+    DIVIDE(N##_REMU, F, ZERO_T(JWTR_REM_ZERO), x % y) \
     BIN(N##_AND, F, x & y) \
     BIN(N##_OR, F, x | y) \
     BIN(N##_XOR, F, x ^ y) \
@@ -65,7 +69,7 @@
     BIN(N##_SHRU, F, x >> (y & (W - 1))) \
     BIN(N##_ROTL, F, x << (y & (W - 1)) | x >> (-y & (W - 1))) \
     BINR(N##_ROTR, F, , x >> (y & (W - 1)) | x << (-y & (W - 1)))
-INTS(W, w, int32_t, 32)
+INTS(W, w, int32_t, 32, BINR)
 /* two at once: b, or the register, with the number d, then with a; to c */
 #define TWO1(N, X, e1, e2) \
     OP(N, uint32_t x = X; uint32_t y = (uint32_t)(int32_t)(int16_t)pc[1].d; x = (e1); y = SL(w, a); r = (e2); GO(2)) \
@@ -76,12 +80,12 @@ TWOS(W_AND, x & y)
 TWOS(W_SHL, x << (y & 31))
 TWOS(W_SHRU, x >> (y & 31))
 TWOS(W_ROTL, x << (y & 31) | x >> (-y & 31))
-INTS(U, u, int64_t, 64)
+INTS(U, u, int64_t, 64, BINS)
 #define FLOATS(N, F) \
     BIN(N##_ADD, F, x + y) \
     BIN(N##_SUB, F, x - y) \
     BIN(N##_MUL, F, x * y) \
-    BIN(N##_DIV, F, x / y) \
+    BINR(N##_DIV, F, , x / y) \
     BINR(N##_MIN, F, , jw_minmax(x, y, 0)) \
     BINR(N##_MAX, F, , jw_minmax(x, y, 1))
 FLOATS(F, f)
@@ -97,6 +101,8 @@ CPYS(D_COPYSIGN, d, u, (uint64_t)1 << 63)
 /* always from a slot and with a store */
 #define UNRP(N, F, G, P, e) SAME(N##_S, N##_SD) OP(N##_SD, T_##F x = SL(F, a); P SET_##G(e); PUT_##G(c); GO(2)) SAME(N##_R, N##_SD) SAME(N##_RD, N##_SD)
 #define UNR(N, F, G, e) UNRP(N, F, G, , e)
+/* always with a store */
+#define UNS(N, F, G, e) SAME(N##_S, N##_SD) OP(N##_SD, T_##F x = SL(F, a); SET_##G(e); PUT_##G(c); GO(2)) SAME(N##_R, N##_RD) OP(N##_RD, T_##F x = ACC_##F; SET_##G(e); PUT_##G(c); GO(2))
 UN(W_CLZ, w, w, x == 0 ? 32 : __builtin_clz(x))
 UNR(W_CTZ, w, w, x == 0 ? 32 : __builtin_ctz(x))
 UNR(W_POP, w, w, __builtin_popcount(x))
@@ -118,11 +124,11 @@ UNR(ISNULL, u, w, x == 0 || x == (uint64_t)JS_NULL)
 UN(F_ABS, f, f, jw_f32(jw_w32(x) & 0x7fffffffu))
 UN(F_NEG, f, f, jw_f32(jw_w32(x) ^ 0x80000000u))
 ROUND(F, f)
-UN(F_SQRT, f, f, jw_sqrtf(x))
+UNS(F_SQRT, f, f, jw_sqrtf(x))
 UN(D_ABS, d, d, jw_f64(jw_w64(x) & ~((uint64_t)1 << 63)))
 UN(D_NEG, d, d, jw_f64(jw_w64(x) ^ (uint64_t)1 << 63))
 ROUND(D, d)
-UN(D_SQRT, d, d, jw_sqrt(x))
+UNS(D_SQRT, d, d, jw_sqrt(x))
 /* to integers; both ends are outside, and a NaN is as well */
 #define F2I(N, F, G, lo, hi, e) UNRP(N, F, G, if (unlikely(!(x > (lo) && x < (hi)))) TRAP(JWTR_FLOAT);, e)
 #define F2IS(N, F) \
@@ -203,17 +209,21 @@ CMPI(CSEL, U, u, int64_t)
 #define SUM_X           (SL(w, a) + (fp[pc[2].a].w << pc[2].b))
 #define LD(N, T, F, to) \
     LD2(N##_S, T, F, SL(w, a), 2, to) LD2(N##_R, T, F, ACC_w, 2, to) LD2(N##_I, T, F, SUM_I, 3, to) LD2(N##_X, T, F, SUM_X, 3, to)
+/* those that extend a sign are rare: always with a store, and without a sum of two slots */
+#define LDS2(N, T, F, X, L, to) SAME(N, N##D) OP(N##D, T y; ADDR(X, sizeof(T)); memcpy(&y, mem + at, sizeof(T)); SET_##F((to)y); PUT_##F(b); GO(L))
+#define LDS(N, T, F, to) \
+    LDS2(N##_S, T, F, SL(w, a), 2, to) LDS2(N##_R, T, F, ACC_w, 2, to) LDS2(N##_I, T, F, SUM_I, 3, to) SAME(N##_X, N##_SD) SAME(N##_XD, N##_SD)
 LD(LD32, uint32_t, w, uint32_t)
 LD(LD64, uint64_t, u, uint64_t)
 LD(LDF, float, f, float)
 LD(LDD, double, d, double)
-LD(LD8S, int8_t, w, int32_t)
+LDS(LD8S, int8_t, w, int32_t)
 LD(LD8U, uint8_t, w, uint32_t)
-LD(LD16S, int16_t, w, int32_t)
+LDS(LD16S, int16_t, w, int32_t)
 LD(LD16U, uint16_t, w, uint32_t)
-LD(LD8L, int8_t, u, int64_t)
-LD(LD16L, int16_t, u, int64_t)
-LD(LD32L, int32_t, u, int64_t)
+LDS(LD8L, int8_t, u, int64_t)
+LDS(LD16L, int16_t, u, int64_t)
+LDS(LD32L, int32_t, u, int64_t)
 /* the address is a slot or the register moved to the left */
 #define LDY(N, T, F) LD2(N##_S, T, F, (SL(w, a) << pc[2].x), 3, T) LD2(N##_R, T, F, (ACC_w << pc[2].x), 3, T)
 LDY(LDY32, uint32_t, w)

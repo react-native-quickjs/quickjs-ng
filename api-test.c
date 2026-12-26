@@ -2575,6 +2575,29 @@ static void fused_product_release(void)
     JS_FreeRuntime(rt);
 }
 
+// a loop compares with its constant again after a call went on in a loop inside it, or behind a finally body whose edge writes the register
+static void loop_constant_kept(void)
+{
+    static const char *const sources[] = {
+        "var s = 0; function f(n) { for (var r = 0; r < 5; r++) for (var i = 0; i < n; i++) s = r; } f(4000); s === 4",
+        "var g = 0; function f() { var b = 1; try { b = 2 } finally { g = 1 } for (let i = 0; i < 700; i++); var k = 0; do { k++; var j = 0; "
+        "while (j != 2) { j++; if (j > 9) return false; try { b = 70000 } finally { g = 0.5 } } } while (k != 30); return true } f()",
+    };
+    int i, mode;
+
+    for (i = 0; i < countof(sources); i++) {
+        for (mode = 0; mode < 2; mode++) {
+            JSRuntime *rt = JS_NewRuntime();
+            JS_SetCompileMode(rt, mode ? JS_COMPILE_OPTIMIZE : JS_COMPILE_FAST);
+            JSContext *ctx = JS_NewContext(rt);
+            JSValue ret = eval(ctx, sources[i]);
+            assert(JS_IsBool(ret) && JS_VALUE_GET_BOOL(ret));
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+        }
+    }
+}
+
 static int allocs_left = -1; /* allocations until one fails, negative: none fails */
 static int allocs_failed;
 
@@ -4080,6 +4103,7 @@ int main(void)
     compiled_program_atoms();
     compiled_program_memory();
     fused_product_release();
+    loop_constant_kept();
 #if JS_HAVE_THREADS
     collect_on_threads();
 #endif
