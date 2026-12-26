@@ -21,7 +21,7 @@ if (!file || !['elf', 'macho'].includes(opt.format)) {
   process.exit(2);
 }
 const bytes = fs.readFileSync(file);
-if (bytes.length < 80 || bytes.toString('latin1', 0, 8) !== 'QJSAOTI1') throw new Error(`${file} holds no compiled code`);
+if (bytes.length < 80 || bytes.toString('latin1', 0, 8) !== 'QJSAOTI2') throw new Error(`${file} holds no compiled code`);
 const u64 = at => Number(bytes.readBigUInt64LE(at));
 const [codeAt, codeSize, tableSize] = [u64(24), u64(32), u64(40)];
 if (codeAt + codeSize !== bytes.length) throw new Error(`${file} is not complete`);
