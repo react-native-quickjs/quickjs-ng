@@ -108926,7 +108926,8 @@ static void js_bound_function_fill(JSContext *ctx, JSObject *p, JSValueConst thi
 static JSObject *js_young_bound(JSContext *ctx, JSShape *sh, uint32_t words)
 {
     static uint8_t bsis[3];
-    uint32_t room = sh->prop_size + words, cls = room <= 4 ? 0 : room <= 8 ? 1 : 2, si;
+    /* the cells are measured in words of 8 bytes, and a value may take two of them */
+    uint32_t room = (uint32_t)((sh->prop_size * sizeof(JSProperty) + words * sizeof(JSValue)) / 8), cls = room <= 4 ? 0 : room <= 8 ? 1 : 2, si;
     YNursery *yn = ctx->rt->nursery;
     YCls *yk;
     JSObject *p;
