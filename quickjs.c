@@ -6158,8 +6158,25 @@ _Static_assert(sizeof(YCls) == 64, "YCls size matches the prelude");
 #define Y_CLS_CELL 28          /* the cells of captured variables that compiled code makes */
 #define Y_CLS_LONG 29          /* arrays of up to 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512 and 1024 elements (y_long_room): larger than the blocks of the arena */
 static const uint16_t y_long_room[Y_NCLS - Y_CLS_LONG] = { 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 1024 };
-YCls qjs_ycls[Y_NCLS];
-__attribute__((constructor)) static void y_cls_init(void) { int b; for (b = 0; b < Y_NCLS; b++) qjs_ycls[b].bump = (uint8_t *)1; }
+typedef struct YSite { uint8_t pre, tick; uint16_t pad; uint32_t made, surv, am, as, sp[3]; } YSite; /* made/surv: this collection epoch; am/as: accumulated */
+/* What compiled code reads and writes to make a cell. It reaches all of it from the address of one class, and the distances are a part of the code, also of
+   code that is saved and linked into another program: separate variables could be at other distances there. */
+struct YShared {
+    YCls cls[Y_NCLS];
+    uint64_t ep48;              /* the epoch, as the top 16 bits of a cell's flags have it */
+    YSite site[4096];
+} qjs_young;
+#define qjs_ycls qjs_young.cls
+#define qjs_ysite qjs_young.site
+#define qjs_y_ep48 qjs_young.ep48
+__attribute__((constructor)) static void y_cls_init(void)
+{
+    int b;
+
+    for (b = 0; b < Y_NCLS; b++)
+        qjs_ycls[b].bump = (uint8_t *)1;
+    qjs_y_ep48 = (uint64_t)1 << 48;     /* y_epoch; set here, for an initial value would put all of the struct into the file */
+}
 static const uint32_t y_chunk_sz = 65536; static uint32_t y_nursery_max = 32 /* grows to Y_NURSERY_LIMIT */, y_nurs_n, y_nurs_cap, y_all_n, y_all_cap;
 /* Set when an append refused for the nursery asked for a collection; cleared by the collection, so one fill asks once. */
 static uint8_t y_acc_trip;
@@ -6227,11 +6244,9 @@ static inline unsigned long long JS_PLAIN_GCBYTE(void)
     }
     return js_plain_gcbyte_v;
 }
-typedef struct YSite { uint8_t pre, tick; uint16_t pad; uint32_t made, surv, am, as, sp[3]; } YSite; /* made/surv: this collection epoch; am/as: accumulated */
-YSite qjs_ysite[4096];
 static uint32_t y_site_n = 1;
 static uint64_t y_cyc[8], y_cnt[16], y_pinr, y_pinv;
-uint64_t qjs_y_ep48 = (uint64_t)1 << 48; static uint32_t y_epoch = 1;
+static uint32_t y_epoch = 1;
 /* the scan's counters (printed for a debug run): per thread, as the scan's state is */
 static _Thread_local uint64_t ss_stat[8];
 static_assert(offsetof(JSObject, arr_kind) == 21, "young flag byte");
