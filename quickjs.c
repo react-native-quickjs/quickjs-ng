@@ -77711,6 +77711,13 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
         }
     }
 
+#if JS_ENABLE_DEBUGGER
+    /* what a debugger evaluates in a function that does not have its `this` any more */
+    if (is_pseudo_var && (op == OP_scope_get_var || op == OP_scope_get_var_undef)) {
+        dbuf_putc(bc, OP_undefined);
+        goto done;
+    }
+#endif
     /* global variable access */
 
     switch (op) {
