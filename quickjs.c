@@ -73996,6 +73996,7 @@ static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
             JSPropertyEnum *atoms;
             uint32_t atoms_len, i;
             JSValue val;
+            bool no_string = false;
 
             if (!JS_IsObject(attributes_obj)) {
                 JS_ThrowTypeError(ctx, "options.with must be an object");
@@ -74012,11 +74013,9 @@ static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
                 val = JS_GetProperty(ctx, attributes_obj, atoms[i].atom);
                 if (JS_IsException(val))
                     goto exception1;
-                if (!JS_IsString(val)) {
-                    JS_FreeValue(ctx, val);
-                    JS_ThrowTypeError(ctx, "module attribute values must be strings");
-                    goto exception1;
-                }
+                /* all are read before one is refused */
+                if (!JS_IsString(val))
+                    no_string = true;
                 if (JS_DefinePropertyValue(ctx, attributes, atoms[i].atom, val,
                                            JS_PROP_C_W_E) < 0) {
                 exception1:
@@ -74025,6 +74024,10 @@ static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
                 }
             }
             JS_FreePropertyEnum(ctx, atoms, atoms_len);
+            if (no_string) {
+                JS_ThrowTypeError(ctx, "module attribute values must be strings");
+                goto exception;
+            }
             if (ctx->rt->module_check_attrs &&
                 ctx->rt->module_check_attrs(ctx, ctx->rt->module_loader_opaque, attributes) < 0) {
                 goto exception;
