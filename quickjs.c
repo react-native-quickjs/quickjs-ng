@@ -65425,6 +65425,18 @@ typedef enum {
     JS_VAR_DEF_USING,
 } JSVarDefEnum;
 
+/* Whether a pattern among the parameters declares the name. */
+static bool is_pattern_param(const JSFunctionDef *fd, JSAtom name)
+{
+    int i;
+
+    for (i = 0; i < fd->param_var_count; i++) {
+        if (fd->vars[i].var_name == name && fd->vars[i].scope_level <= ARG_SCOPE_INDEX && name != JS_ATOM_arguments)
+            return true;
+    }
+    return false;
+}
+
 static int define_var(JSParseState *s, JSFunctionDef *fd, JSAtom name,
                       JSVarDefEnum var_def_type)
 {
@@ -65467,7 +65479,7 @@ static int define_var(JSParseState *s, JSFunctionDef *fd, JSAtom name,
         if (var_def_type != JS_VAR_DEF_FUNCTION_DECL &&
             var_def_type != JS_VAR_DEF_NEW_FUNCTION_DECL &&
             fd->scope_level == fd->body_scope &&
-            find_arg(ctx, fd, name) >= 0) {
+            (find_arg(ctx, fd, name) >= 0 || is_pattern_param(fd, name))) {
             /* lexical variable redefines a parameter name */
             return JS_REDEFINED(s, name, "invalid redefinition of parameter name");
         }
