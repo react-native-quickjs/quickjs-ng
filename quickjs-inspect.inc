@@ -2126,7 +2126,54 @@ JSValue JS_GetDebugFunctionText(JSContext *ctx, JSValueConst f)
     return out;
 }
 
+JSValue JS_ConvertDebugFormat(JSContext *ctx, JSValueConst v, char specifier)
+{
+    if (specifier == 's')
+        return js_string_constructor(ctx, JS_UNDEFINED, 1, &v);
+    if (JS_IsSymbol(v))
+        return JS_NAN;
+    if (specifier == 'f')
+        return js_parseFloat(ctx, JS_UNDEFINED, 1, &v);
+    {
+        JSValueConst args[2] = { v, js_int32(10) };
+
+        return js_parseInt(ctx, JS_UNDEFINED, 2, args);
+    }
+}
+
 JSValue JS_GetDebugDateText(JSContext *ctx, JSValueConst date) { return get_date_string(ctx, date, 0, NULL, 0x13); }
+JSValue JS_GetDebugDateISO(JSContext *ctx, JSValueConst date) { return get_date_string(ctx, date, 0, NULL, 0x23); }
+
+JSValue JS_GetDebugRegExpText(JSContext *ctx, JSValueConst re)
+{
+    JSRegExp *r = js_get_regexp(ctx, re, true);
+    JSValue source, out;
+    const char *s;
+    char flags[countof(js_re_flag_tab) + 1];
+    size_t i, k = 0, len;
+    DynBuf d;
+
+    if (r == NULL)
+        return JS_EXCEPTION;
+    for (i = 0; i < countof(js_re_flag_tab); i++)
+        if (lre_get_flags(str8(r->bytecode)) & js_re_flag_tab[i].mask)
+            flags[k++] = js_re_flag_tab[i].ch;
+    flags[k] = '\0';
+    source = js_regexp_get_source(ctx, re);
+    s = JS_ToCStringLen(ctx, &len, source);
+    JS_FreeValue(ctx, source);
+    if (s == NULL)
+        return JS_EXCEPTION;
+    js_dbuf_init(ctx, &d);
+    dbuf_putc(&d, '/');
+    dbuf_put(&d, s, len);
+    dbuf_putc(&d, '/');
+    dbuf_putstr(&d, flags);
+    JS_FreeCString(ctx, s);
+    out = dbuf_error(&d) ? JS_ThrowOutOfMemory(ctx) : JS_NewStringLen(ctx, (char *)d.buf, d.size);
+    dbuf_free(&d);
+    return out;
+}
 
 bool JS_IsDebugBuiltin(JSValueConst f)
 {

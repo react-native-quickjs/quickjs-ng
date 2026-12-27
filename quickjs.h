@@ -1225,6 +1225,10 @@ JS_EXTERN JSDebugKind JS_GetDebugKind(JSValueConst v);
 JS_EXTERN JSValue JS_GetDebugClassName(JSContext *ctx, JSValueConst v);
 JS_EXTERN JSValue JS_GetDebugFunctionText(JSContext *ctx, JSValueConst f);
 JS_EXTERN JSValue JS_GetDebugDateText(JSContext *ctx, JSValueConst date);
+JS_EXTERN JSValue JS_GetDebugDateISO(JSContext *ctx, JSValueConst date);
+/* What the format specifier %d, %i, %f or %s of the console makes of a value. */
+JS_EXTERN JSValue JS_ConvertDebugFormat(JSContext *ctx, JSValueConst v, char specifier);
+JS_EXTERN JSValue JS_GetDebugRegExpText(JSContext *ctx, JSValueConst re); /* "/source/flags" */
 JS_EXTERN bool JS_IsDebugBuiltin(JSValueConst f);
 /* Where a function is written, or where a generator waits. 1-based. False: it is not from a script. */
 JS_EXTERN bool JS_GetDebugLocation(JSContext *ctx, JSValueConst v, uint32_t *script, int *line, int *col);
