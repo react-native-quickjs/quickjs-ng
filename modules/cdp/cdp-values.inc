@@ -1595,7 +1595,6 @@ static Json *wrap_nested(
     *error = ENDED;
     return NULL;
   }
-  if (bind) bind_object(s, ctx, o, v, group);
   if (budget) {
     static const char *const texts[] = {"className", "description", "unserializableValue"};
     int64_t n = 0;
@@ -1633,6 +1632,8 @@ static Json *wrap_nested(
       return NULL;
     }
   }
+  /* last: what is given up keeps no object */
+  if (bind) bind_object(s, ctx, o, v, group);
   return o;
 }
 
