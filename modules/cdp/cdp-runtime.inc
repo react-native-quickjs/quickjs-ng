@@ -2288,7 +2288,7 @@ static void runtime_call_function_on(Session *s, int id, const Json *params) {
         "exclude each other");
     return;
   }
-  if (named < 1 && !s->shared) {
+  if (named < 1) {
     send_invalid(
         s, id,
         "Either objectId or executionContextId or uniqueContextId must be "
