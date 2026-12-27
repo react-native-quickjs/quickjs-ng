@@ -113405,8 +113405,9 @@ static JSValue js_iterator_wrap_next(JSContext *ctx, JSValueConst this_val,
     it = JS_GetOpaque2(ctx, this_val, JS_CLASS_ITERATOR_WRAP);
     if (!it)
         return JS_EXCEPTION;
+    /* the result object, if there is one, is given on as it is */
     if (magic == GEN_MAGIC_NEXT)
-        return JS_IteratorNext(ctx, it->wrapped_iter, it->wrapped_next, argc, argv, pdone);
+        return JS_IteratorNext2(ctx, it->wrapped_iter, it->wrapped_next, 0, NULL, pdone);
     method = JS_GetProperty(ctx, it->wrapped_iter, JS_ATOM_return);
     if (JS_IsException(method))
         return JS_EXCEPTION;
@@ -113414,7 +113415,7 @@ static JSValue js_iterator_wrap_next(JSContext *ctx, JSValueConst this_val,
         *pdone = true;
         return JS_UNDEFINED;
     }
-    ret = JS_IteratorNext2(ctx, it->wrapped_iter, method, argc, argv, pdone);
+    ret = JS_IteratorNext2(ctx, it->wrapped_iter, method, 0, NULL, pdone);
     JS_FreeValue(ctx, method);
     return ret;
 }
