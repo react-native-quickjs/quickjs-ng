@@ -812,6 +812,36 @@ static int emit_wasm(L *l, uint32_t n)
         break;
     }
     case J_WLD: case J_WST: wasm_mem(l, n); break;
+    case J_WAT: {
+        int op = x->type & 15, log = x->type >> 4, v = -1, v2 = -1, d;
+
+        if (x->in[0] != JN_NONE)
+            ja_mov(A, JR_S0, gp(l, x->in[0], JR_S0));
+#if JJ_X64
+        if (op == JWAT_CMPXCHG) {
+            ja_mov(A, JR_S1, gp(l, x->in[2], JR_S1));
+            ja_wkeep(A, 0, 0);
+            ja_mov(A, 0, gp(l, x->in[1], 0));
+            ja_wat(A, op, log, JR_S1, 0, JR_S1);
+            ja_wkeep(A, 0, 1);
+            d = gdst(l, n, JR_S1);
+            ja_mov(A, d, JR_S1);
+            gput(l, n, d);
+            break;
+        }
+#endif
+        if (x->in[1] != JN_NONE)
+            v = gp(l, x->in[1], JR_S1);
+#if !JJ_X64
+        if (x->in[2] != JN_NONE)
+            v2 = gp(l, x->in[2], JR_S3);        /* nothing comes in between that would change it */
+#endif
+        d = x->rep != R_NONE ? gdst(l, n, JR_S0) : JR_S0;
+        ja_wat(A, op, log, d, v, v2);
+        if (x->rep != R_NONE)
+            gput(l, n, d);
+        break;
+    }
     case J_WLEA: {
         int d = gdst(l, n, JR_S0);
 
