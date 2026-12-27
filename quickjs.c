@@ -3681,6 +3681,9 @@ static bool gcp_dead_add(JSRuntime *rt, JSValue v);
 struct JSFreeNode;
 static bool gcp_tree_wait(JSRuntime *rt, const struct JSFreeNode *stk, int n, JSObject *p, uint32_t k);
 static int gcp_check_on;
+static int gcr_grow;
+static void gcr_env(void);
+static void gcr_round(JSRuntime *rt);
 static void gcl_suspect(JSRuntime *rt, JSObject *p, int way);
 static void gcl_drop_var(JSRuntime *rt, struct JSVarRef *vr);
 static bool gcl_shell(JSRuntime *rt, JSObject *p);
@@ -5986,6 +5989,7 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     rt->gcp.young_max = 1000;
     if (js_env("QJS_GC_PIECES_CHECK"))
         gcp_check_on = 1;
+    gcr_env();
     if (js_env("QJS_GC_PIECES"))
         JS_SetGCPieces(rt, atoi(js_env("QJS_GC_PIECES")));
     if (js_env("QJS_GC_LOCAL"))
@@ -18033,6 +18037,7 @@ static void gc_free_cycles(JSRuntime *rt)
 
 #include "quickjs-gcpiece.inc"
 #include "quickjs-gclocal.inc"
+#include "quickjs-gcread.inc"
 
 /* ---- young collection ------------------------------------------------------
    A trial deletion over the objects created since the previous collection instead of the whole heap: the algorithm of gc_decref / gc_scan / gc_free_cycles run on a

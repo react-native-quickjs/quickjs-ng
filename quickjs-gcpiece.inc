@@ -774,6 +774,8 @@ static void gcp_in_reconcile(JSRuntime *rt)
     rt->drc_in_reconcile = 0;
     if (rt->malloc_state.malloc_size > rt->gcl.st_peak)
         rt->gcl.st_peak = rt->malloc_state.malloc_size;
+    if (unlikely(gcr_grow != 0))
+        gcr_round(rt);
     t = js_cycles();
     /* by turns: neither search waits for the other to end */
     if (rt->gcp.phase >= GCP_FREE && (rt->gcl.st_n & 1))
