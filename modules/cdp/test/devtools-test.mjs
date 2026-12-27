@@ -10,7 +10,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import parts from "./devtools-parts.mjs";
+import parts, { compared } from "./devtools-parts.mjs";
 
 const options = { out: "", chrome: "", server: "" }, wanted = [];
 for (let i = 2; i < process.argv.length; i++) {
@@ -200,11 +200,15 @@ for (const which of ["node", "ours"]) {
         await d.close();
         results[which][name] = lines.join("\n");
         fs.writeFileSync(path.join(out, `${which}-${name}.txt`), results[which][name]);
-        if (which === "ours" && results.node[name] !== results.ours[name]) failed.push(name);
+        const same = compared[name] ?? (t => t);
+        if (which === "ours" && (same(results.node[name]) !== same(results.ours[name]) || /^(FAILED|TOO SLOW)/m.test(results.ours[name]))) {
+            failed.push(name);
+            for (const w of ["node", "ours"]) fs.writeFileSync(path.join(out, `${w}-${name}.compared`), same(results[w][name]));
+        }
         console.log(which, name, lines.some(l => /^(FAILED|TOO SLOW)/.test(l)) ? "FAILED" : "done");
     }
 }
 const refused = new Set([...fs.readFileSync(path.join(out, "messages.log"), "utf8").matchAll(/^< .*"code":-32601,"message":"'([^']*)'/gm)].map(m => m[1]));
 console.log("methods that we do not have:", [...refused].join(" ") || "none");
-console.log(failed.length ? "different: " + failed.join(" ") : "the same everywhere");
+console.log(failed.length ? "different: " + failed.join(" ") : "nothing new is different");
 process.exit(failed.length ? 1 : 0);

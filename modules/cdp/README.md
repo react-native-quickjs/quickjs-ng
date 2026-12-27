@@ -192,7 +192,7 @@ drives DevTools with it and with node, and compares what the panels show:
 node modules/cdp/test/devtools-test.mjs --chrome CHROME --server BUILD/devtools-server --out DIR
 ```
 
-These differences are on purpose:
+It fails when something differs that is not in this list:
 
 | | |
 |---|---|

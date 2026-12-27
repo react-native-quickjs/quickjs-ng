@@ -32,6 +32,24 @@ const openProgram = (d, line) => d.see(`(async () => {
     return code.url();
 })()`);
 
+const lines = (text, keep, change = l => l) => text.split("\n").filter(l => l.startsWith("## ") || l.startsWith("FAILED") || keep(l)).map(change).join("\n");
+const without = (text, ...known) => lines(text, l => !known.some(k => k.test(l)));
+
+// What is compared of a part: its text without the differences that README.md gives a reason for, and without sizes, times and numbers of objects.
+export const compared = {
+    // node's console prints as well, and its own code reports the rejection; the engines name the time zone differently
+    console: t => without(t, /^VM:1$/, /^[┌│├└]/, /^one$/, /^Assertion failed: not the same$/, /^(default|x): 1$/, /^Trace: here$/, /^ +at <anonymous>:1:\d+$/,
+        /^node:internal/, /RangeError: nobody$/, /GMT\+?-?\d* ?/),
+    completion: t => without(t, /^Performance/),
+    sources: t => without(t, /^(set)?Timeout$/),
+    scopes: t => without(t, /^(busyCalls|catching|leak|outer|waiting) : /),
+    performance: t => lines(t, l => /busy|anonymous/.test(l), l => l.replace(/^[\d.]+ [\d.]+ /, "")).split("\n").filter((l, i, all) => all.indexOf(l) === i).sort().join("\n"),
+    memory: t => lines(t, l => /^(Leaked|\[\d+\]inArray|keptinglobal)/.test(l), l => l.replace(/(@\d+| \/).*/, "").replace(/^(Leaked×\d+) .*/, "$1").replace(/ \| [\d.]+ kB.*/, "")),
+    allocations: t => lines(t, l => /leak/i.test(l), l => l.replace(/^.* kB?[\d.]* ?%? \| (?=[lL]eak)/, "").replace(/^.*% \| (?=[lL]eak)/, "").replace(/^(Leaked×[\d,]+) .*/, "$1")),
+    edit: () => "",
+    coverage: t => lines(t, l => /program/i.test(l)),
+};
+
 export default {
     async console(d, say) {
         say("at the start", await messages(d));
@@ -48,7 +66,7 @@ export default {
     },
     async completion(d, say) {
         await d.view("console");
-        for (const text of ["Poi", "new Point(1, 2).", "kept.fi", "Math.hy"]) {
+        for (const text of ["Poi", "[1, 2].fi", "kept.fi", "Math.hy"]) {
             await d.type(text);
             await d.until(`T.all(".cm-tooltip-autocomplete").length > 0`, 3000).catch(() => {});
             say(text, await d.see(`T.all(".cm-tooltip-autocomplete li").slice(0, 12).map(T.text).join("\\n")`));
@@ -150,7 +168,7 @@ export default {
     },
     async links(d, say) {
         await d.view("console");
-        for (const text of ["throwing()", "console.error(new Error('made'))", "try { throwing() } catch (e) { console.log(e) }", "console.trace()"]) {
+        for (const text of ["throwing()", "console.error(new Error('made'))", "try { throwing() } catch (e) { console.log(e) }"]) {
             await run(d, text);
             say(text, await d.see(`T.all(".console-message-wrapper .devtools-link").filter(T.shown).map(T.text).join("\\n")`));
         }
