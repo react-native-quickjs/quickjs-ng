@@ -2,7 +2,9 @@
    previews, properties. Part of quickjs-cdp.c.
 
    Describing a value runs as little of the program as can be: getters of the
-   engine only, never those of the program, and nothing of a proxy. */
+   engine, and nothing of a proxy. What an error inherits is read as the program
+   would, and its formatters run. The program can be ended there: then nothing
+   more of it runs, see is_ending(). */
 
 enum {
   MAX_VALUES = 10000000,
@@ -34,6 +36,22 @@ typedef enum {
 static void drop_exception(JSContext *ctx) {
   JS_FreeValue(ctx, JS_GetException(ctx));
 }
+
+/* The program was told to end, and the end has not been reported yet. */
+static bool is_ending(const QJSCDPAgent *agent) {
+  return agent->cut_short || agent->terminating || agent->timed_out;
+}
+
+/* A function of the agent that saw the end hands it on to the program. */
+static JSValue throw_ending(JSContext *ctx) {
+  if (JS_HasException(ctx)) drop_exception(ctx);
+  JS_ThrowInternalError(ctx, "interrupted");
+  JSValue e = JS_GetException(ctx);
+  JS_SetUncatchableError(ctx, e);
+  return JS_Throw(ctx, e);
+}
+
+static Json *exception_text(QJSCDPAgent *agent, JSContext *ctx, JSValueConst exception);
 
 static void mark_kind(
     QJSCDPAgent *agent, JSContext *ctx, JSValueConst obj, InternalKind kind) {
@@ -677,7 +695,7 @@ static bool walk_properties(
     at = plain_property(ctx, object, "object", false);
   }
   JSValue receiver = JS_DupValue(ctx, at);
-  while (going && JS_IsObject(at)) {
+  while (going && JS_IsObject(at) && !is_ending(agent)) {
     JSPropertyEnum *names = NULL;
     uint32_t n = 0;
 
@@ -755,8 +773,9 @@ static bool walk_properties(
           JS_FreeValue(ctx, d.setter);
         }
       }
-      if (!accessors_only || p.synthetic || !JS_IsUninitialized(p.getter) ||
-          !JS_IsUninitialized(p.setter))
+      if (is_ending(agent)) going = false;
+      else if (!accessors_only || p.synthetic || !JS_IsUninitialized(p.getter) ||
+               !JS_IsUninitialized(p.setter))
         going = each(opaque, ctx, &p);
       free_property(ctx, &p);
     }
@@ -1030,6 +1049,7 @@ static bool preview_property(void *opaque, JSContext *ctx, Property *p) {
   const char *name = json_text_of(p->name);
   int *limit;
 
+  if (is_ending(w->agent)) return false;
   if (p->thrown) return true;
   if (JS_IsUninitialized(p->value) && !JS_IsFunction(ctx, p->getter))
     return true;
@@ -1159,6 +1179,7 @@ static Json *object_preview(
         entries = json_array();
         int count = 0;
         for (int64_t i = 0; i < n; i += pairs ? 2 : 1) {
+          if (is_ending(agent)) break;
           if (count++ == 5) {
             w.overflow = true;
             break;
@@ -1515,7 +1536,7 @@ static Json *wrap_table(
   int64_t n = 0;
   if (JS_IsArray(columns)) JS_GetLength(ctx, columns, &n);
   Json *wanted = json_array();
-  for (int64_t i = 0; i < n; i++) {
+  for (int64_t i = 0; i < n && !is_ending(s->agent); i++) {
     JSValue c = JS_GetPropertyInt64(ctx, columns, i);
     if (JS_IsString(c)) {
       Json *name = text_of(ctx, c);
@@ -1551,6 +1572,10 @@ static Json *wrap_table(
   }
   json_free(wanted);
   json_set(o, "preview", preview);
+  if (is_ending(s->agent)) {
+    json_free(o);
+    return NULL;
+  }
   return o;
 }
 

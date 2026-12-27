@@ -1618,7 +1618,7 @@ static JSValue run_command(
         JS_FreeValue(ctx, list);
         return JS_EXCEPTION;
       }
-      for (uint32_t i = 0; i < n; i++) {
+      for (uint32_t i = 0; i < n && !is_ending(agent); i++) {
         JSValue e = which == CMD_KEYS ? JS_AtomToString(ctx, names[i].atom)
                                       : JS_GetProperty(ctx, v, names[i].atom);
         if (JS_IsException(e)) {
@@ -1665,7 +1665,10 @@ static JSValue run_command(
         JSValue focus = JS_GetPropertyStr(ctx, argv[1], "focus");
         if (JS_IsBool(focus) && !JS_ToBool(ctx, focus))
           json_set_bool(hints, "omitFocus", true);
-        if (JS_IsException(focus)) drop_exception(ctx);
+        if (JS_IsException(focus)) {
+          json_free(hints);
+          return focus;
+        }
         JS_FreeValue(ctx, focus);
       }
       if (s->dead || context_of(agent, ctx) != c) {
@@ -1710,6 +1713,10 @@ static JSValue command_call(
   if (!c) return JS_UNDEFINED;
   enter(agent); /* what the command asks the program can end the session */
   JSValue r = run_command(s, c, ctx, argc, argv, which);
+  if (is_ending(agent)) {
+    JS_FreeValue(ctx, r);
+    r = throw_ending(ctx);
+  }
   leave(agent);
   return r;
 }
@@ -1953,6 +1960,9 @@ static void runtime_evaluate(Session *s, int id, const Json *params) {
       wait_for(s, id, ctx, v, group, &opt, repl);
       run_jobs(agent);
     }
+  } else if (JS_IsException(v) && repl && agent->timed_out) {
+    was_terminated(agent, ctx);
+    send_error_code(s, id, -32603, "Internal error", NULL);
   } else {
     send_evaluation(s, id, ctx, v, group, &opt);
   }
@@ -2085,6 +2095,7 @@ typedef struct {
 
 static bool list_property(void *opaque, JSContext *ctx, Property *p) {
   PropertyList *l = opaque;
+  if (is_ending(l->s->agent)) return false;
   Json *d = json_object();
   json_set(d, "name", p->name);
   p->name = NULL;
@@ -2145,7 +2156,7 @@ static void runtime_get_properties(Session *s, int id, const Json *params) {
       int64_t n = 0;
       if (JS_IsArray(list)) JS_GetLength(ctx, list, &n);
       if (JS_IsException(list)) drop_exception(ctx);
-      for (int64_t i = 0; i < n; i += part ? 4 : 2) {
+      for (int64_t i = 0; i < n && !is_ending(agent); i += part ? 4 : 2) {
         const int kind = part ? int_property(ctx, list, i + 1) : 0;
         if (kind == 1 || (part && accessors && kind != 2)) continue;
         JSValue e = JS_GetPropertyInt64(ctx, list, i + (part ? 2 : 1));
