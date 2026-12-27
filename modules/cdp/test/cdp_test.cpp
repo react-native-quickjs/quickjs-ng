@@ -483,6 +483,51 @@ TEST_F(CDPWaitTest, TheStatementDebuggerIsABreakpointToo) {
   EXPECT_EQ(pauses(), 1);
 }
 
+// The agent evaluates `this` for each frame of a pause: the next script does
+// not get the places of that code.
+TEST_F(CDPWaitTest, ABreakpointInTheScriptAfterAPause) {
+  send(R"J({"id":3,"method":"Debugger.setBreakpointByUrl","params":{"url":"next.js","lineNumber":0}})J");
+  run("debugger; 7", "first.js");
+  EXPECT_EQ(pauses(), 1);
+  EXPECT_EQ(run("let q = 7; q", "next.js"), 7);
+  EXPECT_EQ(pauses(), 2);
+}
+
+// A compiled script stops once where a breakpoint is on the statement.
+TEST_F(CDPWaitTest, ABreakpointOnTheStatementDebuggerOfACompiledScript) {
+  QJSCDPSession *s = qjs_cdp_connect(agent_, 0, this, nullptr, true);
+  ASSERT_NE(s, nullptr);
+  const auto tell = [&](const std::string &m) {
+    qjs_cdp_dispatch(s, m.c_str(), m.size());
+  };
+  tell(R"J({"id":3,"method":"Runtime.enable"})J");
+  send(R"J({"id":4,"method":"Debugger.setBreakpointByUrl","params":{"url":"stop.js","lineNumber":0}})J");
+  tell(R"J({"id":5,"method":"Runtime.compileScript","params":{"expression":"debugger;","sourceURL":"stop.js","persistScript":true}})J");
+  const std::string id = scriptId(find(R"J("id":5)J"));
+  ASSERT_NE(id, "");
+  tell(
+      R"J({"id":6,"method":"Runtime.runScript","params":{"scriptId":")J" + id +
+      R"J("}})J");
+  EXPECT_EQ(pauses(), 1);
+}
+
+TEST_F(CDPWaitTest, AStatementThatStartsWithABracketHasItsColumn) {
+  send(R"J({"id":3,"method":"Debugger.setBreakpointByUrl","params":{"url":"list.js","lineNumber":1}})J");
+  run("var a = 1;\n  [a].length; 3", "list.js");
+  EXPECT_NE(
+      find("Debugger.paused").find(R"J("lineNumber":1,"columnNumber":2})J"),
+      std::string::npos);
+}
+
+TEST_F(CDPWaitTest, AStaticBlockIsOneFrame) {
+  run("new class { static a = 1; static { debugger; } }; 7", "block.js");
+  const std::string paused = find("Debugger.paused");
+  const std::string name = R"J("functionName":"<static_initializer>")J";
+  const size_t at = paused.find(name);
+  ASSERT_NE(at, std::string::npos);
+  EXPECT_EQ(paused.find(name, at + 1), std::string::npos);
+}
+
 // The step out of an async function ends where the one that awaits it goes on.
 TEST_F(CDPWaitTest, AStepOutOfAnAsyncFunctionEndsInTheOneThatAwaitsIt) {
   answers_ = {R"J({"id":5,"method":"Debugger.stepOut"})J"};

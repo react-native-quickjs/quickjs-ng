@@ -864,7 +864,12 @@ struct ThrowCase {
 const ThrowCase kThrows[] = {
     {"throw 1", "1 uncaught"},
     {"try { throw 1 } catch (e) {}", "1 caught"},
+#if QJS_EMBED
+    {"null.x",
+     "TypeError: Cannot read properties of null (reading 'x') uncaught"},
+#else
     {"null.x", "TypeError: cannot read property 'x' of null uncaught"},
+#endif
     {"try { try { throw 2 } finally { 1 } } catch (e) {}", "2 caught"},
     {"try { try { throw 2 } finally { } } catch { }", "2 caught"},
     {"try { throw 'x' } finally { 1 }", "x uncaught"},
@@ -1219,6 +1224,53 @@ TEST_F(DebuggerTest, AFunctionMadeByAnEvaluationOutlivesIt) {
       "2");
   JS_RunGC(rt_);
   EXPECT_EQ(evalToString("f(5); keep(); keep() + ',' + keep()"), "7,8");
+}
+
+// The scopes around code of eval say which text they are in.
+TEST_F(DebuggerTest, TheScopesOfEvaluatedCodeNameTheirScripts) {
+  TraceState st;
+  JS_SetDebugTraceHandler(ctx_, traceCb, &st);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_,
+      global,
+      "scripts",
+      JS_NewCFunction(
+          ctx_,
+          [](JSContext *ctx, JSValueConst, int, JSValueConst *) {
+            JSDebugScope *scopes;
+            std::string out;
+            uint32_t last = 0;
+            const int n = JS_GetDebugScopes(ctx, 1, JS_UNDEFINED, &scopes);
+            for (int i = 0; i < n; i++) {
+              if (!scopes[i].end_line) continue;
+              out += scopes[i].script == last ? "same " : "other ";
+              last = scopes[i].script;
+            }
+            JS_FreeDebugScopes(ctx, scopes, n);
+            return JS_NewString(ctx, out.c_str());
+          },
+          "scripts",
+          0));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(
+      evalToString(
+          "function f(a) { return eval('let e = a; (function g() { return "
+          "scripts() + e })()') }\n"
+          "f(1)"),
+      "other same other 1");
+}
+
+TEST_F(DebuggerTest, AnAsyncGeneratorShowsItsState) {
+  JSValue g = eval("(async function* () { yield 1 })()");
+  JSValue slots = JS_GetDebugInternals(ctx_, g);
+  JSValue text = JS_JSONStringify(ctx_, slots, JS_UNDEFINED, JS_UNDEFINED);
+  const char *s = JS_ToCString(ctx_, text);
+  EXPECT_NE(std::string(s ? s : "").find("suspended"), std::string::npos);
+  JS_FreeCString(ctx_, s);
+  JS_FreeValue(ctx_, text);
+  JS_FreeValue(ctx_, slots);
+  JS_FreeValue(ctx_, g);
 }
 
 // Both an evaluation and one inside of it change the same variable: neither
