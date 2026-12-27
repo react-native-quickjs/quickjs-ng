@@ -110290,20 +110290,29 @@ static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(iter))
         goto exception;
     if (!JS_IsUndefined(iter) && !JS_IsNull(iter)) {
-        JS_FreeValue(ctx, iter);
+        if (check_function(ctx, iter)) {
+            JS_FreeValue(ctx, iter);
+            goto exception;
+        }
         if (JS_IsConstructor(ctx, this_val)) {
             r = JS_CallConstructor(ctx, this_val, 0, NULL);
         } else {
             r = JS_NewArray(ctx);
         }
-        if (JS_IsException(r))
+        if (JS_IsException(r)) {
+            JS_FreeValue(ctx, iter);
             goto exception;
+        }
 #if QJS_PACKED_ARRAYS
         if (!JS_IsConstructor(ctx, this_val) && JS_VALUE_GET_OBJ(r)->fast_array)
             JS_VALUE_GET_OBJ(r)->arr_kind = JS_ARR_KIND_INT32;
 #endif
-        stack[0] = js_dup(items);
-        if (js_for_of_start(ctx, &stack[1], false))
+        stack[0] = JS_GetIterator2(ctx, items, iter);
+        JS_FreeValue(ctx, iter);
+        if (JS_IsException(stack[0]))
+            goto exception;
+        stack[1] = JS_GetProperty(ctx, stack[0], JS_ATOM_next);
+        if (JS_IsException(stack[1]))
             goto exception;
         k = 0;
         if (!mapping && JS_VALUE_GET_TAG(r) == JS_TAG_OBJECT) {
