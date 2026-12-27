@@ -60119,6 +60119,8 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
             /* function returned */
             js_promise_settle(ctx, s->resolving_funcs[0], value, false);
             JS_FreeValue(ctx, value);
+            /* a closure that is still used holds the frame while its variables are in there, and with it every other local */
+            js_async_function_terminate(ctx->rt, s);
         } else {
             JSValue promise;
             JSJobEntry *e;
