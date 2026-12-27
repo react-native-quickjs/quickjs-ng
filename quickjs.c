@@ -66210,6 +66210,10 @@ static __exception int js_parse_object_literal(JSParseState *s)
 
         if (prop_type == PROP_TYPE_VAR) {
             /* shortcut for x: x */
+            if (name == JS_ATOM_arguments && !s->cur_func->arguments_allowed) {
+                js_parse_error(s, "'arguments' identifier is not allowed in class field initializer");
+                goto fail;
+            }
             if (objlit_add(s, lit_idx, name) < 0)
                 goto fail;
             emit_op(s, OP_scope_get_var);
