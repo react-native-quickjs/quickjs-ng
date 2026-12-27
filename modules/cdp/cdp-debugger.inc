@@ -1484,7 +1484,7 @@ static int on_statement(
   bool arrived = false;
   if (agent->to_place.script == f.script_id && agent->to_place.line == line &&
       agent->to_place.col == col && !again)
-    arrived = agent->to_depth == 0 || agent->to_depth == depth;
+    arrived = agent->to_run ? agent->to_run == f.activation : agent->to_depth == 0 || agent->to_depth == depth;
 
   js_mutex_lock(&agent->lock);
   if (agent->pause_pending) why |= WHY_ASKED;
@@ -2260,6 +2260,9 @@ static void debugger_continue_to(Session *s, int id, const Json *params) {
   agent->to_place.col = col + 1;
   agent->to_depth = frames && strcmp(frames, "current") == 0 && agent->paused_ctx
                         ? JS_GetStackDepth(agent->paused_ctx) : 0;
+  /* an async function goes on at another depth */
+  JSDebugFrameInfo f;
+  agent->to_run = agent->to_depth && JS_GetFrameInfoAtLevel(agent->paused_ctx, 0, &f) == 0 ? f.activation : NULL;
   go_on(s, id, STEP_NONE);
 }
 

@@ -296,6 +296,7 @@ struct QJSCDPAgent {
   int ignore_line, ignore_col;
   bool pause_next, pause_async, task_runs;
   const void *pause_task, *waits_for;
+  const void *to_run; /* the run of a function that to_place is for, or NULL */
   int pause_depth;
   uint32_t muted_script, seen_script;
   int muted_line, muted_func, seen_line, seen_col, seen_depth;
