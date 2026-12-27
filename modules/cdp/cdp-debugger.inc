@@ -24,6 +24,7 @@ static void update_armed(QJSCDPAgent *agent) {
   bool armed = false;
   for (const Session *s = agent->sessions; s; s = s->next)
     if (!s->dead && s->debugger_enabled) armed = true;
+  JS_SetDebugWasm(agent->rt, armed);
   armed = armed && (agent->nplaces || agent->step != STEP_NONE ||
                     agent->pause_next || agent->pause_task || agent->waits_for ||
                     agent->ninstrumented || agent->restarting || agent->pause_async || agent->to_place.script);
@@ -227,8 +228,11 @@ static void need_stops(QJSCDPAgent *agent, Script *k) {
   for (int i = 0; i < agent->ncontexts; i++)
     if (agent->contexts[i]->id == k->context) ctx = agent->contexts[i]->ctx;
   if (!ctx) return;
+  if (k->wasm) {
+    if (k->wasm_stops) wasm_stops(k);
+    return;
+  }
   k->have_stops = true;
-  if (k->wasm) return;
   if (!k->fresh && !k->module && k->source) {
     /* an exception of the program's can be on its way */
     const bool had = JS_HasException(ctx);
@@ -281,6 +285,8 @@ static bool resolve_place(QJSCDPAgent *agent, Script *k, int *line, int *col) {
   for (int i = 0; i < k->nstops; i++) {
     const JSDebugStop *t = &k->stops[i];
     if (t->line - 1 > *line || (t->line - 1 == *line && t->col - 1 >= *col)) {
+      /* what is between the functions of a module is no code */
+      if (k->wasm && t->func_col - 1 > *col) return false;
       *line = t->line - 1;
       *col = t->col - 1;
       return true;
@@ -589,6 +595,7 @@ static bool on_known_wasm(QJSCDPAgent *agent, const Context *c, const JSDebugScr
         memcmp(k->wasm, info->wasm, k->wasm_len) != 0)
       continue;
     *info->known_as = k->id;
+    k->wasm_stops |= info->wasm_stops;
     enter(agent);
     EACH_SESSION(s, agent, c->group)
       if (s->debugger_enabled) announce_script(s, k, info->ctx);
