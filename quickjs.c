@@ -4543,6 +4543,8 @@ static __attribute__((noinline)) bool js_limit_moves(JSRuntime *rt, size_t size)
 #define JS_RELAXED_STORE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELAXED)
 /* Where collections were asked for (QJS_GC_STATS): the allocation threshold path (calls, reconcile that was enough, collection run) and the safepoint path. */
 static uint64_t gc_trig[4], gc_rec_n, gc_rec_peak, gc_rec_thr, gc_admit_refused;
+static uint64_t gc_ys[4];           /* the nursery's collections, the cells in them, those that outlived them, its size now: for gc_stat_report */
+static void gc_stat_init(void);
 static int gc_stat_on = -1;
 /* counted only while the statistics are on: the counters are process-wide and runtimes on other threads count too */
 #define GC_STAT_COUNT(x) do { if (unlikely(JS_RELAXED_LOAD(gc_stat_on) > 0)) (x)++; } while (0)
@@ -17082,6 +17084,12 @@ static void y_collect(JSRuntime *rt)
     yn->nurs_n = 0; yn->nurs_cells = 0; for (kb = 0; kb < Y_NCLS; kb++) { yn->cls[kb].cur = NULL; yn->cls[kb].bump = (uint8_t *)1; yn->cls[kb].end = NULL; } yn->roots_n = 0; if (y_sites > 0) yn->roots_cap = 0;
     GC_TRACE_LOOKED(ns);
     yn->cnt[1] += cells; yn->cnt[2] += ns; yn->cnt[3] += cells - ns;
+    if (unlikely(JS_RELAXED_LOAD(gc_stat_on) > 0)) {
+        gc_ys[0]++;
+        gc_ys[1] += cells;
+        gc_ys[2] += ns;
+        gc_ys[3] = yn->max;
+    }
     y_site_eval(yn);
     t2 = y_tsc();
     yn->cyc[0] += t1 - t0; yn->cyc[2] += t2 - t1;
@@ -18595,6 +18603,7 @@ static void gc_stat_report(void)
             (unsigned long)gc_rec_thr);
     fprintf(stderr, "gc trigger: allocation threshold calls=%lu reconcile_enough=%lu collections=%lu; safepoint collections=%lu; refused=%lu\n", (unsigned long)gc_trig[0],
             (unsigned long)gc_trig[1], (unsigned long)gc_trig[2], (unsigned long)gc_trig[3], (unsigned long)gc_admit_refused);
+    fprintf(stderr, "gc nursery collections=%lu cells=%lu survivors=%lu chunks=%lu\n", (unsigned long)gc_ys[0], (unsigned long)gc_ys[1], (unsigned long)gc_ys[2], (unsigned long)gc_ys[3]);
     static const char *nm[2] = { "full", "young" };
     int k;
 

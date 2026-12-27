@@ -79,7 +79,7 @@ struct JSGCReader {
     uintptr_t *res; uint32_t *start; uint32_t groups;
     uint64_t cycles;                            /* of the reader; atomic */
     uint64_t walk_most, walk_all;
-    struct { uint64_t table_most, learned_new, forgotten, learned; } told, tell;    /* for gcw_stats: `tell` is the reader's, `told` what it was after the last walk */
+    struct { uint64_t table_most, learned_new, forgotten, learned, suspects; } told, tell;    /* for gcw_stats: `tell` is the reader's, `told` what it was after the last walk */
     /* of the JS thread alone */
     void *kept; size_t kept_n, kept_now, kept_most;     /* memory that goes when the walk has ended, linked through its first word */
     size_t base, size0, spec_at; uint32_t group_at;     /* in use after the last walk, and when this one began */
@@ -912,6 +912,7 @@ static bool gcw_suspects(JSGCReader *w)
         r->nsusp = n;
         n += __builtin_popcountll(r->susp);
     }
+    w->tell.suspects += n;
     w->walk_all = w->seen + n;
     if (n == 0)
         return true;
@@ -1594,8 +1595,8 @@ static void gcw_stats(JSRuntime *rt)
     JSGCReader *w = rt->gcw;
 
     fprintf(stderr, "gc thread: walks %" PRIu64 " looked %" PRIu64 " garbage %" PRIu64 " suggested %" PRIu64 " refused %" PRIu64 "/%" PRIu64 " copied %" PRIu64
-            " longest walk %.1f ms kept %zu KB, reader Mcycles %.0f, learned %zu (+%" PRIu64 " -%" PRIu64 ") given up %" PRIu64 " tables %zu KB\n",
-            w->walks, w->looked, w->found, w->suggested, w->refused, w->refused_n, w->copied, (double)w->walk_most / 3e6, w->kept_most >> 10, (double)__atomic_load_n(&w->cycles, __ATOMIC_RELAXED) / 1e6, (size_t)w->told.learned, w->told.learned_new, w->told.forgotten, w->given_up, (size_t)w->told.table_most >> 10);
+            " longest walk %.1f ms kept %zu KB, reader Mcycles %.0f, learned %zu (+%" PRIu64 " -%" PRIu64 ") given up %" PRIu64 " tables %zu KB, suspects %" PRIu64 "\n",
+            w->walks, w->looked, w->found, w->suggested, w->refused, w->refused_n, w->copied, (double)w->walk_most / 3e6, w->kept_most >> 10, (double)__atomic_load_n(&w->cycles, __ATOMIC_RELAXED) / 1e6, (size_t)w->told.learned, w->told.learned_new, w->told.forgotten, w->given_up, (size_t)w->told.table_most >> 10, w->told.suspects);
     if (w->walks != 0)
         fprintf(stderr, "gc thread ms a walk: walk %.1f unseen %.1f copy %.1f rest %.1f unseen %.1f free %.1f\n", w->took[0] / 3e6 / w->walks, w->took[1] / 3e6 / w->walks,
                 w->took[2] / 3e6 / w->walks, w->took[3] / 3e6 / w->walks, w->took[4] / 3e6 / w->walks, w->took[5] / 3e6 / w->walks);
@@ -1638,6 +1639,7 @@ int JS_SetGCReader(JSRuntime *rt, int grow)
     }
 #ifdef QJS_GC_TRACE
     if (js_env("QJS_GC_STATS")) {
+        gc_stat_init();
         gcw_last = rt;
         atexit(gcw_at_exit);
     }

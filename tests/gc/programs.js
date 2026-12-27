@@ -9,8 +9,12 @@ const [name, mbs, nf, mode] = args, MB = +mbs, FRAMES = +(nf || 300), fast = mod
 const now = node ? () => performance.now() : () => os.now() / 1000;
 const mark = !node && std.gcMark || function () {};
 const later = node ? setTimeout : os.setTimeout;
+// nodes that keep what they hold in the engine, where a collector can read it without asking the host
+const inEngine = {
+    create() { return { v: [] }; }, add(n, x) { n.v.push(x); }, set(n, i, x) { n.v[i] = x; }, at(n, i) { return n.v[i]; }, held: null, hold(x) { this.held = x; }
+};
 const D = node ? {
-    create() { return { v: [] }; }, add(n, x) { n.v.push(x); }, set(n, i, x) { n.v[i] = x; }, at(n, i) { return n.v[i]; }, held: null, hold(x) { this.held = x; },
+    __proto__: inEngine,
     peakKB() { return process.resourceUsage().maxRSS; }, heap() { return process.memoryUsage().heapUsed; }
 } : dom;
 
@@ -70,7 +74,8 @@ const programs = {
         return step;
     },
     // 4. Nodes of the host: native code holds nodes, nodes hold listeners, listeners hold nodes.
-    dom() {
+    dom(D_ = D) {
+        const D = D_;
         const n = count(600), rows = count(600 * 8), root = D.create();
         function row(i) {
             const r = D.create();
@@ -87,6 +92,8 @@ const programs = {
         D.hold(root);
         return f => { for (let k = 0; k < 300; k++) { const i = rnd(rows); D.at(D.at(D.at(root, i), rnd(7)), 0)(1); D.set(root, i, row(i)); } };
     },
+    // The same with nodes that keep their children and listeners in an array of the engine.
+    domvals() { return programs.dom(inEngine); },
     // Short-lived cycles all the time beside a heap that stays: every one outlives the nursery, waits in a ring for a while and is dropped.
     churn() {
         const n = count(110), keep = new Array(n), ring = new Array(20000);
