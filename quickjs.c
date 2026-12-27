@@ -3665,6 +3665,12 @@ static inline void gcp_reorder(JSRuntime *rt, void *p)
     if (unlikely(rt->gcp.big_i != 0))
         gcp_big_leave(rt, p);
 }
+/* The generator or async function `p` is about to run: until it stops again nobody can see what its frame holds, so a search looks at that now. */
+static inline void gcp_runs(JSRuntime *rt, void *p)
+{
+    if (unlikely(rt->gcp.more) && p != NULL)
+        gcp_leave(rt, p);
+}
 static bool gcp_dead_add(JSRuntime *rt, JSValue v);
 struct JSFreeNode;
 static bool gcp_tree_wait(JSRuntime *rt, const struct JSFreeNode *stk, int n, JSObject *p, uint32_t k);
@@ -55049,6 +55055,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             var_buf = sf->var_buf;
             stack_buf = sf->var_buf + b->var_count;
             sp = sf->cur_sp;
+            gcp_runs(rt, sf->cur_gc_obj);
             sf->cur_sp = NULL; /* cur_sp is NULL if the function is running */
             pc = sf->cur_pc;
             sf->prev_frame = rt->current_stack_frame;
@@ -59707,6 +59714,7 @@ static JSValue js_regvm_resume_coroutine(JSContext *ctx, JSAsyncFunctionState *s
     var_buf = sf->var_buf;
     stack_buf = sf->var_buf + b->var_count;
     sp = sf->cur_sp;
+    gcp_runs(rt, sf->cur_gc_obj);
     sf->cur_sp = NULL; /* cur_sp is NULL if the function is running */
     pc = sf->cur_pc;
     sf->prev_frame = rt->current_stack_frame;
