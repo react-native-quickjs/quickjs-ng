@@ -1036,6 +1036,7 @@ static void free_message(QJSCDPAgent *agent, Message *m) {
   json_free(m->text);
   json_free(m->url);
   json_free(m->details);
+  json_free(m->console);
   free(m);
 }
 
@@ -1052,6 +1053,7 @@ static void report_message(Session *s, Message *m, bool preview) {
   if (m->kind == MESSAGE_CONSOLE) {
     Json *args = json_array();
     Context *c = context_of(agent, m->ctx);
+    bool whole = true; /* else its text stands for the arguments */
     json_set_string(p, "type", m->type);
     if (c && m->nargs) {
       JSContext *ctx = m->ctx;
@@ -1064,16 +1066,27 @@ static void report_message(Session *s, Message *m, bool preview) {
           columns = JS_NewArray(ctx);
           JS_SetPropertyInt64(ctx, columns, 0, JS_DupValue(ctx, m->args[1]));
         }
-        json_push(args, wrap_table(s, ctx, m->args[0], columns));
+        Json *table = wrap_table(s, ctx, m->args[0], columns);
+        if (table) json_push(args, table);
+        else whole = false;
         JS_FreeValue(ctx, columns);
       } else {
-        for (int i = 0; i < m->nargs; i++)
-          json_push(
-              args, wrap(
-                        s, ctx, m->args[i], "console",
-                        preview ? WRAP_PREVIEW : WRAP_ID));
+        for (int i = 0; i < m->nargs && whole; i++) {
+          Json *arg = wrap(
+              s, ctx, m->args[i], "console", preview ? WRAP_PREVIEW : WRAP_ID);
+          if (arg) json_push(args, arg);
+          else whole = false;
+        }
       }
-    } else if (m->text && m->text->len) {
+      if (!whole || !context_of(agent, m->ctx)) {
+        whole = false;
+        json_free(args);
+        args = json_array();
+      }
+    } else {
+      whole = false;
+    }
+    if (!whole && m->text && m->text->len) {
       Json *o = json_object();
       json_set_string(o, "type", "string");
       json_set(o, "value", json_copy(m->text));
@@ -1087,6 +1100,7 @@ static void report_message(Session *s, Message *m, bool preview) {
       if (!keeps_async(m->type)) json_remove(t, "parent");
       json_set(p, "stackTrace", t);
     }
+    json_set(p, "context", json_copy(m->console));
     send_event(s, "Runtime.consoleAPICalled", p);
   } else if (m->kind == MESSAGE_EXCEPTION) {
     Json *d = json_object();
@@ -1291,7 +1305,7 @@ static Json *exception_text(
 /* `trace` is taken. `console`: the name of the console it was, or NULL. */
 static void console_message(
     QJSCDPAgent *agent, JSContext *ctx, const char *type, int argc,
-    JSValueConst *argv, Json *trace) {
+    JSValueConst *argv, Json *trace, const char *console) {
   Context *c = context_of(agent, ctx);
   Message *m = c ? calloc(1, sizeof(*m)) : NULL;
   DynBuf b;
@@ -1308,6 +1322,7 @@ static void console_message(
   m->group = c->group;
   m->context = c->id;
   m->ctx = JS_DupContext(ctx);
+  if (console) m->console = json_string(console);
   m->trace = trace;
   const Json *frames = json_get(trace, "callFrames");
   if (frames && frames->first) {
@@ -1316,7 +1331,8 @@ static void console_message(
     m->col = json_get_int(frames->first, "columnNumber", 0) + 1;
   }
   bool wanted = agent->client.console_message != NULL || agent->keep_messages;
-  EACH_SESSION(s, agent, m->group) wanted |= s->console_enabled;
+  /* the text asks the program for the names of its errors: it is made as V8 does */
+  EACH_SESSION(s, agent, m->group) wanted |= s->console_enabled || s->runtime_enabled;
   dbuf_init(&b);
   for (int i = 0; i < argc && m->args; i++) {
     m->args[m->nargs++] = JS_DupValue(ctx, argv[i]);
@@ -1396,9 +1412,57 @@ static Json *console_trace(QJSCDPAgent *agent, JSContext *ctx, bool full) {
   return stack_trace(agent, ctx, 0, max, true);
 }
 
-static JSValue console_call(
-    JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv,
-    int which) {
+/* Replaces the arguments that the specifiers in the first one name by what they make of them. The first one stays as it is, and so do the arguments
+   of the specifiers that only the frontend knows. A text put in with %s can have specifiers itself. False: an exception is pending. */
+static bool convert_arguments(JSContext *ctx, int argc, JSValue *args) {
+  struct Format {
+    const char *text;
+    size_t at;
+  } *open = malloc(sizeof(*open) * (size_t)argc);
+  int n = 0, next = 1;
+  bool ok = open != NULL;
+
+  if (ok) {
+    open[0] = (struct Format){JS_ToCString(ctx, args[0]), 0};
+    ok = open[0].text != NULL;
+    n = ok;
+  }
+  while (ok && n > 0 && next < argc) {
+    struct Format *f = &open[n - 1];
+    const char *found = strchr(f->text + f->at, '%');
+    if (!found || !found[1]) {
+      JS_FreeCString(ctx, f->text);
+      n--;
+      continue;
+    }
+    const char what = found[1];
+    f->at = (size_t)(found - f->text) + 1;
+    if (!strchr("dfiscoO_%", what)) continue;
+    f->at++;
+    if (what == '%') continue;
+    if (strchr("dfis", what)) {
+      JSValue made = JS_ConvertDebugFormat(ctx, args[next], what);
+      ok = !JS_IsException(made);
+      if (!ok) break;
+      JS_FreeValue(ctx, args[next]);
+      args[next] = made;
+      if (what == 's') {
+        const char *text = JS_ToCString(ctx, made);
+        ok = text != NULL;
+        if (ok) open[n++] = (struct Format){text, 0};
+      }
+    }
+    next++;
+  }
+  while (n > 0) JS_FreeCString(ctx, open[--n].text);
+  free(open);
+  return ok;
+}
+
+/* `number`: that of the console, 0 for the one the program has. `console`: what the messages call it. */
+static JSValue run_console(
+    JSContext *ctx, int argc, JSValueConst *argv, int which, int number,
+    const char *console) {
   QJSCDPAgent *agent = agent_of(ctx);
   Context *c = agent ? context_of(agent, ctx) : NULL;
   JSValue made = JS_UNDEFINED, out = JS_UNDEFINED;
@@ -1406,7 +1470,8 @@ static JSValue console_call(
   const char *type = kConsole[which].type;
   Json *label = NULL;
   char *text = NULL;
-  (void)this_val;
+  JSValue *converted = NULL;
+  int nconverted = 0;
 
   if (!c) return JS_UNDEFINED;
   enter(agent);
@@ -1420,6 +1485,9 @@ static JSValue console_call(
     case CON_TIME:
     case CON_TIME_LOG:
     case CON_TIME_END:
+    case CON_PROFILE:
+    case CON_PROFILE_END:
+    case CON_TIME_STAMP:
       if (argc > 0 && !JS_IsUndefined(argv[0])) {
         JSValue shown = JS_ToString(ctx, argv[0]);
         if (JS_IsException(shown)) {
@@ -1434,19 +1502,35 @@ static JSValue console_call(
         label = json_string("default");
       }
       break;
-    case CON_PROFILE:
-    case CON_PROFILE_END:
-      label = argc > 0 && !JS_IsUndefined(argv[0]) ? text_of(ctx, argv[0])
-                                                   : NULL;
-      console_profile(
-          agent, ctx, which == CON_PROFILE, json_text_of(label));
-      goto done;
-    case CON_TIME_STAMP: goto done;
     default: break;
   }
+  if ((which <= CON_WARN || which == CON_TRACE || which == CON_GROUP || which == CON_GROUP_COLLAPSED || which == CON_ASSERT) &&
+      argc > 1 && JS_IsString(argv[0]) && (converted = malloc(sizeof(JSValue) * (size_t)argc))) {
+    while (nconverted < argc) {
+      converted[nconverted] = JS_DupValue(ctx, argv[nconverted]);
+      nconverted++;
+    }
+    argv = vc(converted);
+    if (!convert_arguments(ctx, argc, converted)) {
+      out = JS_EXCEPTION;
+      goto done;
+    }
+    c = context_of(agent, ctx);
+    if (!c) goto done;
+  }
+  if (which == CON_PROFILE || which == CON_PROFILE_END) {
+    Json *here = stack_trace(agent, ctx, 0, 1, false); /* a profile belongs to a place */
+    if (here)
+      console_profile(
+          agent, ctx, which == CON_PROFILE,
+          argc > 0 && !JS_IsUndefined(argv[0]) ? json_text_of(label) : "");
+    json_free(here);
+    goto done;
+  }
+  if (which == CON_TIME_STAMP) goto done;
   if (label) {
     const bool counts = which == CON_COUNT || which == CON_COUNT_RESET;
-    char *key = text_format("%c%s", counts ? 'c' : 't', json_text_of(label));
+    char *key = text_format("%c%d:%s", counts ? 'c' : 't', number, json_text_of(label));
     const Json *old = json_get(c->counters, key);
     if (which == CON_COUNT) {
       const int n = old ? atoi(old->text) + 1 : 1;
@@ -1489,7 +1573,8 @@ static JSValue console_call(
         all[0] = made;
         for (int i = 1; i < argc; i++) all[i] = argv[i];
         console_message(
-            agent, ctx, type, argc, all, console_trace(agent, ctx, false));
+            agent, ctx, type, argc, all, console_trace(agent, ctx, false),
+            console);
       }
       free(all);
       goto done;
@@ -1507,14 +1592,41 @@ static JSValue console_call(
   console_message(
       agent, ctx, type, argc, argv,
       which == CON_TIME_END ? stack_trace(agent, ctx, 0, 1, false)
-                            : console_trace(agent, ctx, which == CON_TRACE));
-  if (which == CON_ASSERT) assert_failed(agent, ctx);
+                            : console_trace(agent, ctx, which == CON_TRACE),
+      console);
+  if (which == CON_ASSERT && !is_ending(agent)) assert_failed(agent, ctx);
 done:
+  while (nconverted > 0) JS_FreeValue(ctx, converted[--nconverted]);
+  free(converted);
   free(text);
   json_free(label);
   JS_FreeValue(ctx, made);
+  if (is_ending(agent)) {
+    JS_FreeValue(ctx, out);
+    out = throw_ending(ctx);
+  }
   leave(agent);
   return out;
+}
+
+static JSValue console_call(
+    JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv,
+    int which) {
+  (void)this_val;
+  return run_console(ctx, argc, argv, which, 0, NULL);
+}
+
+/* The functions of a console that console.context() made. data: [number, name] */
+static JSValue named_console_call(
+    JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv,
+    int which, JSValueConst *data) {
+  int32_t number = 0;
+  (void)this_val;
+  JS_ToInt32(ctx, &number, data[0]);
+  Json *name = text_of(ctx, data[1]);
+  JSValue r = run_console(ctx, argc, argv, which, number, json_text_of(name));
+  json_free(name);
+  return r;
 }
 
 static JSValue memory_get(
@@ -1586,24 +1698,78 @@ static JSValue create_task(
   return o;
 }
 
+static const uint8_t kConsoleOrder[] = {
+    CON_DEBUG, CON_ERROR, CON_INFO, CON_LOG, CON_WARN, CON_DIR, CON_DIRXML,
+    CON_TABLE, CON_TRACE, CON_GROUP, CON_GROUP_COLLAPSED, CON_GROUP_END,
+    CON_CLEAR, CON_COUNT, CON_COUNT_RESET, CON_ASSERT, CON_PROFILE,
+    CON_PROFILE_END, CON_TIME, CON_TIME_LOG, CON_TIME_END, CON_TIME_STAMP};
+
+/* An object that is no plain one: its prototype is empty, and belongs to it alone. */
+static JSValue console_object(JSContext *ctx) {
+  JSValue proto = JS_NewObject(ctx);
+  JSValue console = JS_IsException(proto) ? JS_EXCEPTION : JS_NewObjectProto(ctx, proto);
+  JS_FreeValue(ctx, proto);
+  return console;
+}
+
+static JSValue console_context(
+    JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+  QJSCDPAgent *agent = agent_of(ctx);
+  JSValue shown = argc > 0 && !JS_IsUndefined(argv[0]) ? JS_ToString(ctx, argv[0])
+                                                       : JS_NewString(ctx, "anonymous");
+  (void)this_val;
+  if (JS_IsException(shown) || !agent) return shown;
+  Json *name = text_of_free(ctx, shown);
+  const int number = ++agent->last_console;
+  char *text = text_format("%s#%d", json_text_of(name), number);
+  JSValue data[2] = {JS_NewInt32(ctx, number), JS_NewString(ctx, text ? text : "")};
+  JSValue console = console_object(ctx);
+  bool ok = !JS_IsException(console);
+  free(text);
+  json_free(name);
+  for (size_t i = 0; ok && i < countof(kConsoleOrder); i++) {
+    const int k = kConsoleOrder[i];
+    JSValue f = JS_NewCFunctionData(ctx, named_console_call, 0, k, 2, vc(data));
+    ok = !JS_IsException(f) &&
+         JS_DefinePropertyValueStr(ctx, f, "name", JS_NewString(ctx, kConsole[k].name), JS_PROP_CONFIGURABLE) >= 0;
+    if (ok) ok = JS_DefinePropertyValueStr(ctx, console, kConsole[k].name, f, JS_PROP_C_W_E) >= 0;
+    else JS_FreeValue(ctx, f);
+  }
+  JS_FreeValue(ctx, data[0]);
+  JS_FreeValue(ctx, data[1]);
+  if (ok) return console;
+  JS_FreeValue(ctx, console);
+  return JS_EXCEPTION;
+}
+
 bool qjs_cdp_add_console(QJSCDPAgent *agent, JSContext *ctx) {
   JSValue global = JS_GetGlobalObject(ctx);
-  JSValue console = JS_NewObject(ctx);
+  JSValue console = console_object(ctx);
   bool ok = !JS_IsException(console) && context_of(agent, ctx);
-  static const uint8_t order[] = {
-      CON_DEBUG, CON_ERROR, CON_INFO, CON_LOG, CON_WARN, CON_DIR, CON_DIRXML,
-      CON_TABLE, CON_TRACE, CON_GROUP, CON_GROUP_COLLAPSED, CON_GROUP_END,
-      CON_CLEAR, CON_COUNT, CON_COUNT_RESET, CON_ASSERT, CON_PROFILE,
-      CON_PROFILE_END, CON_TIME, CON_TIME_LOG, CON_TIME_END, CON_TIME_STAMP};
 
-  for (size_t i = 0; ok && i < countof(order); i++) {
-    const int k = order[i];
+  for (size_t i = 0; ok && i < countof(kConsoleOrder); i++) {
+    const int k = kConsoleOrder[i];
     ok = JS_DefinePropertyValueStr(
              ctx, console, kConsole[k].name,
              JS_NewCFunctionMagic(
                  ctx, console_call, kConsole[k].name, 0,
                  JS_CFUNC_generic_magic, k),
              JS_PROP_C_W_E) >= 0;
+  }
+  if (ok)
+    ok = JS_DefinePropertyValueStr(
+             ctx, console, "context",
+             JS_NewCFunction(ctx, console_context, "context", 1),
+             JS_PROP_C_W_E) >= 0;
+  if (ok) {
+    JSValue symbols = JS_GetPropertyStr(ctx, global, "Symbol");
+    JSValue tag = JS_GetPropertyStr(ctx, symbols, "toStringTag");
+    JSAtom atom = JS_ValueToAtom(ctx, tag);
+    if (JS_IsSymbol(tag))
+      ok = JS_DefinePropertyValue(ctx, console, atom, JS_NewString(ctx, "console"), JS_PROP_CONFIGURABLE) >= 0;
+    JS_FreeAtom(ctx, atom);
+    JS_FreeValue(ctx, tag);
+    JS_FreeValue(ctx, symbols);
   }
   if (ok) {
     JSAtom memory = JS_NewAtom(ctx, "memory");

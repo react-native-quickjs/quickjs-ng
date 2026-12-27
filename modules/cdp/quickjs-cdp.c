@@ -158,7 +158,8 @@ typedef struct {
   double time;
   JSValue *args;
   int nargs;
-  Json *trace, *text, *url, *details;
+  Json *trace, *text, *url, *details, *console;
+  uint32_t behind; /* the stack that led to the one in `trace` */
   int line, col, script_id, exception_id;
 } Message;
 
@@ -1400,7 +1401,7 @@ void qjs_cdp_console_message_in(
   if (s) s->runtime_enabled = true;
   console_message(
       agent, ctx, type ? type : "log", count, (JSValueConst *)args,
-      s ? NULL : stack_trace(agent, ctx, 0, trace_limit(agent), true));
+      s ? NULL : stack_trace(agent, ctx, 0, trace_limit(agent), true), NULL);
   if (s) s->runtime_enabled = on;
   leave(agent);
 }
