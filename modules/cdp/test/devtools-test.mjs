@@ -82,12 +82,12 @@ const inPage = `globalThis.T = {
 };`;
 
 class DevTools {
-    async open(which) {
+    async open(which, name) {
         this.which = which;
         this.problems = [];
         const port = which === "node" ? 9341 : 9342;
         this.program = which === "node" ? start(process.execPath, ["--inspect=127.0.0.1:" + port, program], "ignore")
-            : start(options.server, ["--port", port, "--log", path.join(out, "messages.log"), program], "ignore");
+            : start(options.server, ["--port", port, "--log", path.join(out, `messages-${name}.log`), program], "ignore");
         let target;
         for (let i = 0; i < 100 && !target; i++) {
             await sleep(50);
@@ -188,7 +188,7 @@ for (const which of ["node", "ours"]) {
         const say = (title, text) => lines.push("## " + title, String(text).replaceAll(/(?:file:\/\/)?\/[^\s"']*\/devtools-program\.mjs/g, "PROGRAM").replaceAll(/\bVM\d+/g, "VM"), "");
         const timer = setTimeout(() => { lines.push("TOO SLOW"); d.chrome?.kill("SIGKILL"); d.program?.kill("SIGKILL"); d.page?.waits.forEach(w => w({ error: { message: "too slow" } })); }, 90000);
         try {
-            await d.open(which);
+            await d.open(which, name);
             await part(d, say);
             await d.shoot(name);
         } catch (e) {
@@ -208,7 +208,8 @@ for (const which of ["node", "ours"]) {
         console.log(which, name, lines.some(l => /^(FAILED|TOO SLOW)/.test(l)) ? "FAILED" : "done");
     }
 }
-const refused = new Set([...fs.readFileSync(path.join(out, "messages.log"), "utf8").matchAll(/^< .*"code":-32601,"message":"'([^']*)'/gm)].map(m => m[1]));
+const refused = new Set(Object.keys(results.ours).flatMap(name =>
+    [...fs.readFileSync(path.join(out, `messages-${name}.log`), "utf8").matchAll(/^< .*"code":-32601,"message":"'([^']*)'/gm)].map(m => m[1])));
 console.log("methods that we do not have:", [...refused].join(" ") || "none");
 console.log(failed.length ? "different: " + failed.join(" ") : "nothing new is different");
 process.exit(failed.length ? 1 : 0);
