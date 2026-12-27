@@ -17376,8 +17376,6 @@ static void js_drc_rearm_malloc_mark(JSRuntime *rt)
     size_t slack = m >> 2;
     if (slack < js_drc_slack_min)
         slack = js_drc_slack_min;
-    if (rt->gcp.on && (gcp_busy(rt) || (rt->gcp.phase >= GCP_FREE && !gcw_frees(rt))) && slack > (size_t)1 << 20)
-        slack = (size_t)1 << 20;                /* only a reconcile frees what waits */
     rt->drc_malloc_mark = m + slack;
     if (JS_RELAXED_LOAD(y_norec_g)) rt->drc_malloc_mark = (size_t)-1;
 }
