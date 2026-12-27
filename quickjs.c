@@ -926,6 +926,10 @@ struct JSRuntime {
         struct GCMember **seg;          /* the table, in blocks */
         uint32_t nseg, cseg, n, at, pending;
         uint32_t found, found0;         /* members that turned out to be live, and how many there were when this pass of SCAN began */
+        uint8_t passes;                 /* so many passes of SCAN found something */
+        bool whole;                     /* this one is done in one stop */
+        uint64_t whole_t, whole_end;    /* when that stop began, and `deadline` before it */
+        uint64_t whole_n, whole_most;   /* for gcp_stats: how many there were, and the longest */
         uint32_t young_max;             /* so many objects does a young collection look at */
         struct list_head todo, garbage, shapes, shells, dying;
         JSValue *dead;                  /* and dying: nothing refers to them, they wait to be freed */
@@ -18693,6 +18697,8 @@ static void js_run_gc1(JSRuntime *rt, bool young)
 
     if (!young) {
         js_eval_forget(rt);
+        if (rt->gcp.on && js_env("QJS_GC_STATS"))
+            gcp_stats(rt);
         if (rt->gcl.on && js_env("QJS_GC_STATS"))
             gcl_stats(rt);
 #if JS_GC_READER

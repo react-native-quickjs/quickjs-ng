@@ -7,13 +7,16 @@
       free then and say where in the table it is.
    2. EDGES: for each member of the table, what it holds is taken out of the table's counts of the members it names.
    3. T0, a reconcile, with the registers pinned.
-   4. SCAN: a member whose table count is not used up is held from outside, one whose own count is not 0 was used: it is live, and what it reaches.
+   4. SCAN: a member whose table count is not used up is held from outside, one whose own count is not 0 was used: it is live, and what it reaches. It is
+      repeated until it finds nothing, the last time in one stop.
    5. RESTORE and FREE: what is left is garbage and gets freed.
    A count that changes shows. One less is a count of 0 or -1, which goes to a slow function everywhere; that finds the member's mark (JS_GC_ENROLLED) and
    takes the object out of the table, as live (gcp_touch). One more stays to be seen in step 4, and taking it back is one less. An edge between members
    changes only with a count of its old or its new target, so members nobody touched have at T0 the edges they were read with: the pieces prove as much as one
    stop at T0 would. What was garbage at T0 stays garbage, and the rest may take its time.
    Whoever moves a reference out of an object without counting has to take the object out of the table first (gcp_leave).
+   Every reference that is given up has to be counted at once. If a list kept some to be counted later, SCAN could end with a member taken for dead that one
+   of them still belongs to.
    A shape can be found again by its hash and an object through a weak reference: gcp_gone says that it is too late for that. */
 
 /* All of `from` goes to the end of `to`. */
@@ -355,6 +358,11 @@ static void gcp_tell(JSRuntime *rt, const char *what)
                 rt->malloc_state.malloc_size >> 20, rt->gcp.n, (double)rt->gcp.spent / 3e6);
 }
 
+static void gcp_stats(JSRuntime *rt)
+{
+    fprintf(stderr, "gc pieces: scans that ended in one stop %" PRIu64 ", the longest %.2f ms\n", rt->gcp.whole_n, (double)rt->gcp.whole_most / 3e6);
+}
+
 /* Another object for the table. */
 static bool gcp_enrol(JSRuntime *rt, JSGCObjectHeader *p)
 {
@@ -595,10 +603,28 @@ static void gcp_step1(JSRuntime *rt)
                 /* A member that was passed as dead can have got two references since and have lost its old one, all from something that was found to be live only after that.
                    Its count never fell to zero, so nobody noticed. But it has a count now, so the pass is repeated until one has found nothing. Then nothing that lives is
                    left: when that pass began, the first such member on the way from outside had a count, or references from outside, and the pass would have found it. */
-                if (rt->gcp.found != rt->gcp.found0) {
+                if (rt->gcp.found != rt->gcp.found0 && !rt->gcp.whole) {
                     rt->gcp.found0 = rt->gcp.found;
                     rt->gcp.at = 0;
+                    /* A program that takes one dead object after another back through weak references would have it repeated for as long as there are any. So after
+                       three passes the next one is done in one stop, with all that it finds, and is the last: the program does not run meanwhile, so whatever got a
+                       reference before still has a count when the pass comes to it. */
+                    if (++rt->gcp.passes == 3) {
+                        rt->gcp.whole = true;
+                        rt->gcp.whole_t = js_cycles();
+                        rt->gcp.whole_end = rt->gcp.deadline;
+                        rt->gcp.deadline = UINT64_MAX;
+                    }
                     break;
+                }
+                if (rt->gcp.whole) {
+                    uint64_t t = js_cycles() - rt->gcp.whole_t;
+
+                    rt->gcp.whole = false;
+                    rt->gcp.deadline = rt->gcp.whole_end;
+                    rt->gcp.whole_n++;
+                    if (t > rt->gcp.whole_most)
+                        rt->gcp.whole_most = t;
                 }
                 if (unlikely(gcp_check_on > 0))
                     gcp_check(rt);
@@ -790,6 +816,7 @@ static void gcp_in_reconcile(JSRuntime *rt)
     if (rt->gcp.phase == GCP_T0) {
         rt->gcp.phase = GCP_SCAN;
         rt->gcp.found0 = rt->gcp.found;
+        rt->gcp.passes = 0;
         rt->gcp.at = 0;
     }
     rt->drc_in_reconcile = 0;
