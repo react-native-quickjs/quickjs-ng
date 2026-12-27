@@ -112491,7 +112491,7 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
         JSObject *p = JS_VALUE_GET_OBJ(obj);
         if (p->class_id == JS_CLASS_ARRAY && p->fast_array && !p->holey &&
             !JS_ARR_GENERIC(p) && p->u.array.count == len && start >= 0 &&
-            JS_VALUE_GET_TAG(arr) == JS_TAG_OBJECT) {
+            JS_VALUE_GET_TAG(arr) == JS_TAG_OBJECT && (get_shape_prop(p->shape)[0].flags & JS_PROP_WRITABLE)) {
             JSObject *ap = JS_VALUE_GET_OBJ(arr);
             bool default_species = js_array_species_is_default(ctx, obj);
             /* the deleted run is already in arr (packed, count elements), so the move below
@@ -112572,6 +112572,7 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
            released, and the inserted values are stored into the slots the move left stale. */
         if (item_count != del_count && js_get_fast_array(ctx, obj, &sp_vals, &sp_count) && sp_count == len &&
             JS_VALUE_GET_OBJ(obj)->extensible && new_len <= INT32_MAX && start + del_count <= len &&
+            (get_shape_prop(JS_VALUE_GET_OBJ(obj)->shape)[0].flags & JS_PROP_WRITABLE) &&
             (new_len <= (int64_t)JS_VALUE_GET_OBJ(obj)->u.array.u1.size ||
              expand_fast_array(ctx, JS_VALUE_GET_OBJ(obj), (uint32_t)new_len) == 0)) {
             JSObject *sp = JS_VALUE_GET_OBJ(obj);
