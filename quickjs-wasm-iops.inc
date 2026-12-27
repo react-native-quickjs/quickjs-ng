@@ -488,6 +488,11 @@ COLD(RAISED,
 /* the call from C is over */
 OP(EXIT, return)
 COLD(TRAPPED, jw_trap(in, (uint32_t)r))
+#if JS_ENABLE_DEBUGGER
+/* in front of the instruction at byte x of the module; the operands end at slot y */
+OP(STOP, if (unlikely(js_atomic_load_relaxed(&in->own->ctx->debug_trace_armed) || JW_TEST_ENV)) TAIL(STOPPED); GO(2))
+COLD(STOPPED, jw_stop(in, fp, pc); FRESH(); GO(2))
+#endif
 
 #if QJS_WASM_SIMD
 /* ---- vectors ---- */

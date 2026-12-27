@@ -1566,13 +1566,14 @@ static void *jw_thread(void *arg)
     return NULL;
 }
 
-/* What a test asks for: 1: compile each function when it is called, 2: interpret everything, 3: like 1, but every other function is interpreted. */
+/* What a test asks for: 1: compile each function when it is called, 2: interpret everything, 3: like 1, but every other function is interpreted,
+   4: interpret everything by the code for a debugger, 5: and collect garbage at each instruction. */
 static int jw_test_mode(void)
 {
 #if JW_TEST_ENV
     const char *e = js_env("QJS_WASM_LAZY");
 
-    if (e != NULL && *e >= '1' && *e <= '3')
+    if (e != NULL && *e >= '1' && *e <= '5')
         return *e - '0';
 #endif
     return 0;
@@ -1738,7 +1739,10 @@ static int jw_prepare(JSRuntime *rt, JWModule *m, int only_check)
     c = m->code = calloc(1, sizeof(*c));
     if (c == NULL)
         goto oom;
-    s = jw_cpu() ? jw_saved(m) : NULL;
+#if JS_ENABLE_DEBUGGER
+    m->stops = jw_test_mode() >= 4;
+#endif
+    s = jw_cpu() && !m->stops ? jw_saved(m) : NULL;
     if (s != NULL) {
         c->base = s->code;
         c->offs = s->offs;
@@ -1750,7 +1754,7 @@ static int jw_prepare(JSRuntime *rt, JWModule *m, int only_check)
     if (n == 0)
         return 1;
 #if JW_COMPILER
-    if (!only_check && jw_cpu() && jw_test_mode() != 2 && jw_code_memory(rt->wasm) != NULL) {
+    if (!only_check && jw_cpu() && jw_test_mode() != 2 && !m->stops && jw_code_memory(rt->wasm) != NULL) {
         int later = jw_one_by_one(m);
         uint8_t sum[32], *key = NULL;
         size_t size = 0;

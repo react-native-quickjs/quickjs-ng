@@ -10,6 +10,9 @@
  * local, or when a comparison becomes part of a jump.
  *
  * Code that is not reached is skipped.
+ *
+ * For a debugger there is a second kind of code: a STOP in front of each instruction, where every value is in its own slot and no register is known,
+ * so that a value can be read and changed there. Nothing is joined across it. Without `stops` in the module the code is as if that did not exist.
  */
 
 enum { VS_HOME, VS_LOCAL, VS_CONST };
@@ -2013,6 +2016,26 @@ static void jt_skip(JT *w)
     }
 }
 
+#if JS_ENABLE_DEBUGGER
+/* The program can stop here, unless the instruction only opens or divides a block. */
+static void jt_stop(JT *w)
+{
+    uint32_t i, at;
+
+    switch (*w->p) {
+    case 0x02: case 0x05: case 0x06: case 0x07: case 0x18: case 0x19: case 0x1f: return;
+    }
+    for (i = w->sp; i > 0; i--)
+        jt_settle_entry(w, i - 1);
+    w->clean = w->sp;
+    at = jt_op(w, JI_STOP, 2);
+    w->c[at + 1].x = (uint32_t)(w->p - w->m->bytes);
+    w->c[at + 1].y = w->top;
+    jt_forget(w);
+    w->undo = w->cmpat = NOWHERE;
+}
+#endif
+
 static void jt_body(JT *w)
 {
     static const struct { uint16_t op; uint8_t type; } load[] = {
@@ -2027,6 +2050,10 @@ static void jt_body(JT *w)
     while (!w->oom && !w->again) {
         if (w->dead)
             jt_skip(w);
+#if JS_ENABLE_DEBUGGER
+        if (unlikely(w->m->stops) && !w->dead)
+            jt_stop(w);
+#endif
         op = *w->p++;
         if (op >= 0x45 && op <= 0xc4) {
             jt_numeric(w, op);

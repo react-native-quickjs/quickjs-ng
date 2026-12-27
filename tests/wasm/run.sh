@@ -2,7 +2,8 @@
 # Run the WebAssembly tests: tests/wasm/run.sh QJS [spec test directory]
 #
 # QJS is an engine built with -DQJS_JIT=ON -DQJS_WASM=ON. With QJS_JIT_DEBUG as well, the environment says how functions run: QJS_WASM_LAZY=1
-# compiles each at its first call, =2 interprets all of them; and QJS_WASM_CACHE names the folder for code that is kept. The directory has the
+# compiles each at its first call, =2 interprets all of them, =4 does that with the code for a debugger, =5 also
+# collects garbage at each instruction; and QJS_WASM_CACHE names the folder for code that is kept. The directory has the
 # official suite as wast2json converts it.
 qjs=${1:?usage: run.sh QJS [spec test directory]}
 dir=$(dirname "$0")
@@ -27,9 +28,22 @@ cmp "$work/exn0" "$work/exn1" || fail "exn-fuzz: compiled as a whole, and one by
 cmp "$work/exn0" "$work/exn2" || fail "exn-fuzz: compiled and interpreted"
 cmp "$work/type0" "$work/type1" || fail "type-fuzz: compiled as a whole, and one by one"
 cmp "$work/type0" "$work/type2" || fail "type-fuzz: compiled and interpreted"
+# the code for a debugger, which keeps every value in its slot, gives them too
+for t in int float convert control interp simd tail exceptions memory memories memory64 bulk table globals calls refs frame places api invalid typed; do
+    QJS_WASM_LAZY=4 "$qjs" "$dir/$t.js" || fail "$t (QJS_WASM_LAZY=4)"
+done
+debugged() { how=$1 as=$2 t=$3; shift 3; QJS_WASM_LAZY=$how "$qjs" "$dir/$t.js" "$@" >>"$work/$as" || fail "$t $* (QJS_WASM_LAZY=$how)"; }
+debugged 4 fuzz4 fuzz 1 500
+debugged 4 fuzz4 fuzz 608 1
+debugged 4 exn4 exn-fuzz 1 300
+debugged 4 type4 type-fuzz 1 100
+for t in fuzz exn type; do cmp "$work/${t}0" "$work/${t}4" || fail "$t: compiled, and by the code for a debugger"; done
+debugged 2 few2 exn-fuzz 1 20
+debugged 5 few5 exn-fuzz 1 20
+cmp "$work/few2" "$work/few5" || fail "exn-fuzz: a collection at each instruction"
 # structs and arrays, if the engine has them
 if [ "$("$qjs" -e 'console.log(WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 3, 1, 0x5f, 0])))')" = true ]; then
-    for how in 0 1 2; do
+    for how in 0 1 2 4; do
         QJS_WASM_LAZY=$how "$qjs" --std "$dir/gc.js" || fail "gc (QJS_WASM_LAZY=$how)"
         QJS_WASM_LAZY=$how "$qjs" --std "$dir/gc-fuzz.js" 1 300 >"$work/gc$how" || fail "gc-fuzz (QJS_WASM_LAZY=$how)"
         cmp "$work/gc0" "$work/gc$how" || fail "gc-fuzz: QJS_WASM_LAZY=0 and $how"
@@ -70,7 +84,7 @@ if [ -d "$work/code" ]; then
 fi
 
 if [ -n "$2" ]; then
-    for how in 0 2; do
+    for how in 0 2 4; do
         QJS_WASM_LAZY=$how "$qjs" --std "$dir/spec.js" "$2"/*.json || fail "the official suite (QJS_WASM_LAZY=$how)"
     done
 fi

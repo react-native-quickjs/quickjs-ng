@@ -273,6 +273,16 @@ static __attribute__((noinline)) void jw_poll_loop(JWInstance *in, JWSlot *fp, c
     jw_poll_at(in, fp + jw_ifn_at(in, pc)->frame);
 }
 
+#if JS_ENABLE_DEBUGGER
+/* The program is at a STOP. */
+static __attribute__((noinline)) void jw_stop(JWInstance *in, JWSlot *fp, const JWCell *pc)
+{
+    in->own->ctx->rt->wasm->ftop = fp + jw_ifn_at(in, pc)->frame;
+    if (jw_test_mode() == 5)
+        JS_RunGC(in->own->ctx->rt);
+}
+#endif
+
 static __attribute__((noinline)) const JWCell *jw_catch(JWInstance *in, JWSlot *fp, const JWCell *pc);
 /* What jw_reach returns when the call has thrown. */
 static const JWCell jw_thrown[1];
