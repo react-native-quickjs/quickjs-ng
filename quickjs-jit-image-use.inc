@@ -712,7 +712,7 @@ static int im_place(JSJitImage *M, JSContext *ctx, JSFunctionBytecode *b, uint32
     JJOutput *o = &job->out;
     JSJitCode *co;
     JJArena arena;
-    JSImIn r = { M->raw, M->raw + e->raw_len, 0 };
+    JSImIn r = { NULL, NULL, 0 };
     const uint8_t *code = M->code + e->code_at;
     uint32_t n, i, k, f[4];
     int ok = 1;
@@ -738,9 +738,9 @@ static int im_place(JSJitImage *M, JSContext *ctx, JSFunctionBytecode *b, uint32
             M->craw = M->raw != NULL ? M->craw : 0;
             return 0;
         }
-        r.p = M->raw;
-        r.end = M->raw + e->raw_len;
     }
+    r.p = M->raw;
+    r.end = M->raw + e->raw_len;
     if (job->in.arena.base == NULL && jj_arena_init(&job->in.arena) != 0)
         return 0;
     if ((co = js_mallocz_rt(rt, sizeof(*co))) == NULL)

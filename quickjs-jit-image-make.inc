@@ -1130,11 +1130,13 @@ static int im_make(JSImSave *K, JSFunctionBytecode *b, uint32_t pc, int framed, 
         if (m->lrel == NULL) {
             ok = 0;
         } else {
-            memcpy(m->lrel, o->lrelocs, o->nlrelocs * sizeof(JReloc));
+            if (o->nlrelocs != 0)
+                memcpy(m->lrel, o->lrelocs, o->nlrelocs * sizeof(JReloc));
             m->nlrel = o->nlrelocs;
             m->shared = m->lrel + o->nlrelocs;
             m->nshared = o->nshared;
-            memcpy(m->shared, o->shared, o->nshared * sizeof(JReloc));
+            if (o->nshared != 0)
+                memcpy(m->shared, o->shared, o->nshared * sizeof(JReloc));
             m->code = code;
             m->rec = rec;
             m->h.node = b->jit_no - 1;
