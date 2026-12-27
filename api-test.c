@@ -4411,10 +4411,30 @@ static void optimized_loops(void)
     }
 }
 
+/* A buffer gets the memory of those that only garbage in cycles refers to before the program is told that there is none. */
+static void buffers_after_garbage(void)
+{
+    static const char src[] = "let n = 0; for (let i = 0; i < 40; i++) { const o = { b: new ArrayBuffer(3 << 20) }; o.o = o; n += o.b.byteLength >> 20; } n";
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    int32_t n;
+    JSValue v;
+
+    JS_SetMemoryLimit(rt, 8 << 20);
+    JS_SetGCThreshold(rt, 64 << 20);
+    v = JS_Eval(ctx, src, strlen(src), "<buffers>", 0);
+    assert(!JS_IsException(v));
+    assert(!JS_ToInt32(ctx, &n, v) && n == 120);
+    JS_FreeValue(ctx, v);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     native_fields();
     optimized_loops();
+    buffers_after_garbage();
     cfunctions();
     sync_call();
 #if JS_ENABLE_DEBUGGER

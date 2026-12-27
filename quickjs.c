@@ -1211,6 +1211,7 @@ struct JSRuntime {
     /* Set by JS_FreeRuntime for its final collection: this runtime scans no native stack (every word on it is stale). A field of the runtime, not a
        process-wide variable: two threads tearing down their runtimes at once must not see each other's flag. */
     bool ss_final;
+    struct JSJoining *joining; /* the arrays that Array.prototype.join is at work on, the last one first */
 #if QJS_REGVM
     JSRegRopInfo regvm_rop_info[ROP_COUNT];
 #endif
@@ -3411,6 +3412,16 @@ static void js_array_pack_test(JSContext *ctx, JSObject *p)
 #define JS_ARR_GENERIC(p) 1
 #define JS_ARR_PACK_TEST(ctx, p) ((void)0)
 #endif
+
+/* Are the elements that `p` holds side by side all that it has as an array-like: is `length` their number? An array has its length first. An
+   `arguments` has it there while it has the shape that it was made with; the program can change, redefine and delete it. */
+static inline bool js_is_plain_list(const JSContext *ctx, const JSObject *p)
+{
+    return (p->class_id == JS_CLASS_ARRAY ||
+            (p->class_id == JS_CLASS_ARGUMENTS && (p->shape == ctx->mapped_arguments_shape || p->shape == ctx->arguments_shape))) &&
+        p->fast_array && !p->holey && JS_ARR_GENERIC(p) &&
+        JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT && (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) == p->u.array.count;
+}
 
 /* An array that Object.freeze was given keeps its elements in their block, without holes and as JSValues: fast_array is off, `count` is 0, as in
    every array whose elements are properties, and hole_count is the number of elements. Whatever goes by fast_array or `count` thus finds nothing
@@ -38942,7 +38953,7 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
         nb++;
     }
 #if QJS_JIT
-    for (; act != NULL; act = js_jit_act_prev(act))
+    for (; act != NULL && nb < min_int(max, countof(anc)); act = js_jit_act_prev(act))
         nb = js_jit_bt_frames(rt, act, bt, anc, nb, min_int(max, countof(anc)));
 #endif
 #if QJS_AOT
@@ -43949,12 +43960,8 @@ static uint8_t *REGVM_CC regvm_t_apply(REGVM_ARGS)
         JSObject *co = JS_VALUE_GET_OBJ(sp[-3]);
         JSObject *ap = JS_VALUE_GET_OBJ(sp[-1]);
         if (likely(co->class_id == JS_CLASS_BYTECODE_FUNCTION) &&
-            (ap->class_id == JS_CLASS_ARRAY || ap->class_id == JS_CLASS_ARGUMENTS) &&
-            ap->fast_array && !ap->holey && JS_ARR_GENERIC(ap) &&
-            ap->u.array.count <= JS_MAX_LOCAL_VARS && /* more is the error of build_arg_list; a record counts in 16 bits */
-            (ap->class_id != JS_CLASS_ARRAY ||
-             (JS_VALUE_GET_TAG(ap->prop[0].u.value) == JS_TAG_INT &&
-              (uint32_t)JS_VALUE_GET_INT(ap->prop[0].u.value) == ap->u.array.count))) {
+            js_is_plain_list(ctx, ap) &&
+            ap->u.array.count <= JS_MAX_LOCAL_VARS) { /* more is the error of build_arg_list; a record counts in 16 bits */
             JSFunctionBytecode *cb = co->u.func.function_bytecode;
             if (likely(regvm_record_eligible(cb))) {
                 JSValue cf = sp[-3], tv = sp[-2];
@@ -60678,6 +60685,7 @@ typedef struct BlockEnv {
     uint8_t has_iterator : 1;
     uint8_t is_async_iterator : 1;
     uint8_t is_regular_stmt : 1; // i.e. not a loop statement
+    uint8_t before_label : 1; /* a label right before another one: `continue` to it goes on with the loop that they both name */
     uint8_t has_using : 1; /* scope has using declarations needing disposal */
     int using_scope_level; /* scope level for OP_dispose_scope (-1 if none) */
 } BlockEnv;
@@ -63979,12 +63987,21 @@ static int shared_param_or(JSContext *ctx, JSFunctionDef *fd, int idx)
     return v >= 0 ? v : idx;
 }
 
+/* The variable or argument `name`. The name of a function expression is none: it has a place among the variables, but is outside of the function
+   and of what eval makes there. */
+static int find_own_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
+{
+    int idx = find_var(ctx, fd, name);
+
+    return idx == fd->func_var_idx ? -1 : idx;
+}
+
 /* The variable that a name of the body stands for when no scope of the body has it. */
 static int find_body_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
 {
     int idx = find_shared_param(ctx, fd, name);
 
-    return idx >= 0 ? idx : find_var(ctx, fd, name);
+    return idx >= 0 ? idx : find_own_var(ctx, fd, name);
 }
 
 /* find a variable declaration in a given scope */
@@ -69832,6 +69849,7 @@ static void push_break_entry(JSFunctionDef *fd, BlockEnv *be,
     be->has_iterator = false;
     be->is_async_iterator = false;
     be->is_regular_stmt = false;
+    be->before_label = false;
     be->has_using = false;
     be->using_scope_level = -1;
 }
@@ -69883,6 +69901,18 @@ static void emit_iterator_close(JSParseState *s, bool is_async,
     emit_op(s, OP_drop);
 }
 
+/* Is `name` a label of the loop `top`, the last one before it or one before that? */
+static bool js_loop_has_label(const BlockEnv *top, JSAtom name)
+{
+    if (top->label_name == name)
+        return true;
+    while ((top = top->prev) != NULL && top->before_label) {
+        if (top->label_name == name)
+            return true;
+    }
+    return false;
+}
+
 static __exception int emit_break(JSParseState *s, JSAtom name, int is_cont)
 {
     BlockEnv *top;
@@ -69895,7 +69925,7 @@ static __exception int emit_break(JSParseState *s, JSAtom name, int is_cont)
         scope_level = top->scope_level;
         if (is_cont &&
             top->label_cont != -1 &&
-            (name == JS_ATOM_NULL || top->label_name == name)) {
+            (name == JS_ATOM_NULL || js_loop_has_label(top, name))) {
             /* continue stays inside the same block */
             emit_goto(s, OP_goto, top->label_cont);
             return 0;
@@ -70794,7 +70824,6 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
     int tok;
 
     /* specific label handling */
-    /* XXX: support multiple labels on loop statements */
     label_name = JS_ATOM_NULL;
     if (is_label(s)) {
         BlockEnv *be;
@@ -70829,6 +70858,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             label_break = new_label(s);
             push_break_entry(fd, &break_entry, label_name, label_break, -1, 0);
             fd->top_break->is_regular_stmt = 1;
+            fd->top_break->before_label = is_label(s);
             if (!fd->is_strict_mode &&
                 (decl_mask & DECL_MASK_FUNC_WITH_LABEL)) {
                 mask = DECL_MASK_FUNC | DECL_MASK_FUNC_WITH_LABEL;
@@ -71494,6 +71524,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 push_break_entry(s->cur_func, &block_env, JS_ATOM_NULL,
                                  -1, -1, 1);
                 block_env.label_finally = label_finally;
+                set_eval_ret_undefined(s); /* what the try block came to does not count */
 
                 if (js_parse_block(s))
                     goto fail;
@@ -75908,7 +75939,7 @@ static int scope_find(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope_
             ;
     }
     *pin_scope = idx >= 0;
-    return idx >= 0 ? idx : find_var(ctx, fd, name);
+    return idx >= 0 ? idx : find_own_var(ctx, fd, name);
 }
 
 /* A function with a variable table and no `with` holder names every variable it has in the table, so a name the table lacks cannot be
@@ -76014,6 +76045,17 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
             var_idx = add_arguments_var(ctx, s);
         }
         if (var_idx < 0 && s->is_func_expr && var_name == s->func_name) {
+            /* the name is outside of the function: a variable that eval made there comes first */
+            if (!is_arg_scope && s->var_object_idx >= 0) {
+                dbuf_putc(bc, OP_get_loc);
+                dbuf_put_u16(bc, s->var_object_idx);
+                var_object_test(ctx, s, var_name, op, bc, &label_done, 0);
+            }
+            if (s->arg_var_object_idx >= 0) {
+                dbuf_putc(bc, OP_get_loc);
+                dbuf_put_u16(bc, s->arg_var_object_idx);
+                var_object_test(ctx, s, var_name, op, bc, &label_done, 0);
+            }
             /* add a new variable with the function name */
             var_idx = add_func_var(ctx, s, var_name);
         }
@@ -76202,12 +76244,6 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
             var_idx = add_arguments_var(ctx, fd);
             break;
         }
-        if (fd->is_func_expr && fd->func_name == var_name) {
-            /* add a new variable with the function name */
-            var_idx = add_func_var(ctx, fd, var_name);
-            break;
-        }
-
         /* check eval object */
         if (!is_arg_scope && fd->var_object_idx >= 0 && !is_pseudo_var) {
             vd = &fd->vars[fd->var_object_idx];
@@ -76230,6 +76266,13 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
             dbuf_putc(bc, OP_get_var_ref);
             dbuf_put_u16(bc, idx);
             var_object_test(ctx, s, var_name, op, bc, &label_done, 0);
+        }
+
+        /* the name of the function is outside of what eval made in it */
+        if (fd->is_func_expr && fd->func_name == var_name) {
+            /* add a new variable with the function name */
+            var_idx = add_func_var(ctx, fd, var_name);
+            break;
         }
 
         if (fd->is_eval)
@@ -76747,7 +76790,6 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
         is_arg_scope = (scope_idx == ARG_SCOPE_END);
         if (!is_arg_scope) {
             /* add unscoped variables */
-            /* XXX: propagate is_const and var_kind too ? */
             for(i = 0; i < fd->arg_count; i++) {
                 vd = &fd->args[i];
                 if (vd->var_name != JS_ATOM_NULL) {
@@ -76776,8 +76818,8 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
                     vd = &fd->vars[v];
                     capture_var(fd, vd);
                     get_closure_var(ctx, s, fd,
-                                    JS_CLOSURE_LOCAL, v, vd->var_name, false,
-                                    vd->is_lexical, JS_VAR_NORMAL);
+                                    JS_CLOSURE_LOCAL, v, vd->var_name, vd->is_const,
+                                    vd->is_lexical, vd->var_kind);
                 }
             }
         } else {
@@ -76787,8 +76829,8 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
                 if (vd->scope_level == 0 && is_var_in_arg_scope(vd)) {
                     capture_var(fd, vd);
                     get_closure_var(ctx, s, fd,
-                                    JS_CLOSURE_LOCAL, i, vd->var_name, false,
-                                    vd->is_lexical, JS_VAR_NORMAL);
+                                    JS_CLOSURE_LOCAL, i, vd->var_name, vd->is_const,
+                                    vd->is_lexical, vd->var_kind);
                 }
             }
         }
@@ -107171,7 +107213,8 @@ static __exception int JS_ObjectDefineProperties(JSContext *ctx,
     JSValue props, desc;
     JSObject *p;
     JSPropertyEnum *atoms;
-    uint32_t len, i;
+    JSPropertyDescriptor few[8], *descs = few;
+    uint32_t len, i, count = 0;
     int ret = -1;
 
     if (!JS_IsObject(obj)) {
@@ -107185,24 +107228,36 @@ static __exception int JS_ObjectDefineProperties(JSContext *ctx,
     p = JS_VALUE_GET_OBJ(props);
     if (JS_GetOwnPropertyNamesInternal(ctx, &atoms, &len, p, JS_GPN_ENUM_ONLY | JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK) < 0)
         goto exception;
-    // XXX: ECMA specifies that all descriptions should be validated before
-    //      modifying the object. This would require allocating an array
-    //      JSPropertyDescriptor and use 2 separate loops.
-    for(i = 0; i < len; i++) {
-        JS_FreeValue(ctx, desc);
-        desc = JS_GetProperty(ctx, props, atoms[i].atom);
+    if (len > countof(few)) {
+        descs = js_malloc(ctx, sizeof(descs[0]) * len);
+        if (!descs)
+            goto exception;
+    }
+    /* the object is changed after all descriptors were read */
+    for(; count < len; count++) {
+        desc = JS_GetProperty(ctx, props, atoms[count].atom);
         if (JS_IsException(desc))
             goto exception;
-        if (JS_DefinePropertyDesc(ctx, obj, atoms[i].atom, desc,
-                                  JS_PROP_THROW | JS_PROP_DEFINE_PROPERTY) < 0)
+        i = js_obj_to_desc(ctx, &descs[count], desc) < 0;
+        JS_FreeValue(ctx, desc);
+        if (i)
+            goto exception;
+    }
+    for(i = 0; i < len; i++) {
+        const JSPropertyDescriptor *d = &descs[i];
+        if (JS_DefineProperty(ctx, obj, atoms[i].atom, d->value, d->getter, d->setter,
+                              d->flags | JS_PROP_THROW | JS_PROP_DEFINE_PROPERTY) < 0)
             goto exception;
     }
     ret = 0;
 
 exception:
+    for(i = 0; i < count; i++)
+        js_free_desc(ctx, &descs[i]);
+    if (descs != few)
+        js_free(ctx, descs);
     js_free_prop_enum(ctx, atoms, len);
     JS_FreeValue(ctx, props);
-    JS_FreeValue(ctx, desc);
     return ret;
 }
 
@@ -108975,12 +109030,7 @@ static JSValue js_function_apply(JSContext *ctx, JSValueConst this_val,
         /* A dense array of at most 16 elements is read straight into a local
            argument list. */
         JSObject *ap = JS_VALUE_GET_OBJ(array_arg);
-        if ((ap->class_id == JS_CLASS_ARRAY || ap->class_id == JS_CLASS_ARGUMENTS) &&
-            ap->fast_array && !ap->holey && JS_ARR_GENERIC(ap) &&
-            ap->u.array.count <= 16 &&
-            (ap->class_id != JS_CLASS_ARRAY ||
-             (JS_VALUE_GET_TAG(ap->prop[0].u.value) == JS_TAG_INT &&
-              (uint32_t)JS_VALUE_GET_INT(ap->prop[0].u.value) == ap->u.array.count))) {
+        if (js_is_plain_list(ctx, ap) && ap->u.array.count <= 16) {
             JSValue buf[16];
             uint32_t i;
             len = ap->u.array.count;
@@ -111543,12 +111593,18 @@ static JSValue js_array_join_strings(JSContext *ctx, JSObject *ap, int64_t n, JS
     return JS_MKPTR(JS_TAG_STRING, str);
 }
 
+typedef struct JSJoining {
+    struct JSJoining *prev;
+    JSObject *obj;
+} JSJoining;
+
 static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv, int toLocaleString)
 {
     JSValue obj, sep = JS_UNDEFINED, el;
     StringBuffer b_s, *b = &b_s;
     JSString *p = NULL;
+    JSJoining self, *j;
     int64_t i, n;
     int c;
 
@@ -111602,6 +111658,14 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
     }
 #endif
 
+    /* an array that is reached again while its own elements are written gives nothing there */
+    self.obj = JS_VALUE_GET_OBJ(obj);
+    for (j = ctx->rt->joining; j; j = j->prev) {
+        if (j->obj == self.obj)
+            n = 0;
+    }
+    self.prev = ctx->rt->joining;
+    ctx->rt->joining = &self;
     for(i = 0; i < n; i++) {
         if (i > 0) {
             if (c >= 0) {
@@ -111612,19 +111676,22 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
         }
         el = JS_GetPropertyUint32(ctx, obj, i);
         if (JS_IsException(el))
-            goto fail;
+            goto fail_joining;
         if (!JS_IsNull(el) && !JS_IsUndefined(el)) {
             if (toLocaleString) {
                 el = JS_ToLocaleStringFree(ctx, el);
             }
             if (string_buffer_concat_value_free(b, el))
-                goto fail;
+                goto fail_joining;
         }
     }
+    ctx->rt->joining = self.prev;
     JS_FreeValue(ctx, sep);
     JS_FreeValue(ctx, obj);
     return string_buffer_end(b);
 
+fail_joining:
+    ctx->rt->joining = self.prev;
 fail:
     string_buffer_free(b);
     JS_FreeValue(ctx, sep);
@@ -117759,7 +117826,7 @@ static const JSCFunctionListEntry js_string_funcs[] = {
 };
 
 static const JSCFunctionListEntry js_string_proto_funcs[] = {
-    JS_PROP_INT32_DEF("length", 0, JS_PROP_CONFIGURABLE ),
+    JS_PROP_INT32_DEF("length", 0, 0 ),
     JS_CFUNC_DEF("at", 1, js_string_at ),
     JS_CFUNC_DEF("charCodeAt", 1, js_string_charCodeAt ),
     JS_CFUNC_DEF("charAt", 1, js_string_charAt ),
@@ -133448,6 +133515,9 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
             memset(abuf->data, 0, sab_alloc_len);
         } else {
             /* the allocation must be done after the object creation */
+            bool collected = false;
+
+        again:
 #if QJS_EMBED
             QJSStore *s = js_store_alloc(rt, len, max_len, class_id == JS_CLASS_SHARED_ARRAY_BUFFER);
 
@@ -133457,8 +133527,14 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
 #else
             abuf->data = js_mallocz_rt(rt, max_int(len, 1));
 #endif
-            if (!abuf->data)
-                goto no_memory;
+            if (unlikely(!abuf->data)) {
+                /* buffers that nothing refers to any more can still have their memory */
+                if (collected)
+                    goto no_memory;
+                collected = true;
+                JS_RunGC(rt);
+                goto again;
+            }
         }
     } else {
         if (class_id == JS_CLASS_SHARED_ARRAY_BUFFER &&

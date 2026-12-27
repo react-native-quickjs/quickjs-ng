@@ -36,7 +36,8 @@ typedef struct JSSkimScope {
 typedef struct JSSkimLabel {
     struct JSSkimLabel *prev;
     int name;
-    bool loop;
+    bool loop;         /* of a loop */
+    bool before_label; /* another label follows it */
 } JSSkimLabel;
 
 typedef struct JSSkimFunc {
@@ -1361,7 +1362,7 @@ static int skim_statement(JSParseState *s, JSSkim *k, int decl_mask)
             return -1;
         if (peek_token(s, false) == ':') {
             JSSkimLabel l;
-            const JSSkimLabel *o;
+            JSSkimLabel *o;
 
             l.name = skim_name(s, k, s->token.u.ident.atom);
             SKIM_TRY(l.name);
@@ -1374,7 +1375,10 @@ static int skim_statement(JSParseState *s, JSSkim *k, int decl_mask)
             if (s->token.val == TOK_FUNCTION)
                 return -1;
             l.loop = s->token.val == TOK_FOR || s->token.val == TOK_DO || s->token.val == TOK_WHILE;
+            l.before_label = s->token.val == TOK_IDENT && !s->token.u.ident.is_reserved && peek_token(s, false) == ':';
             l.prev = k->func->labels;
+            for (o = l.prev; l.loop && o && o->before_label; o = o->prev)
+                o->loop = true;
             k->func->labels = &l;
             SKIM_TRY(skim_statement(s, k, 0));
             k->func->labels = l.prev;
