@@ -2024,6 +2024,13 @@ static void debugger_possible_breakpoints(Session *s, int id, const Json *params
     if (t->line - 1 < line || (t->line - 1 == line && t->col - 1 < col)) continue;
     if (t->line - 1 > end_line || (t->line - 1 == end_line && t->col - 1 >= end_col)) break;
     if (only && (t->func_line != only->func_line || t->func_col != only->func_col)) continue;
+    /* one for each place: the first of those that are more than a statement */
+    bool told = false;
+    for (int j = i - 1; j >= 0 && k->stops[j].line == t->line && k->stops[j].col == t->col && !told; j--)
+      told = t->kind == 0 || k->stops[j].kind != 0;
+    for (int j = i + 1; t->kind == 0 && j < k->nstops && k->stops[j].line == t->line && k->stops[j].col == t->col && !told; j++)
+      told = k->stops[j].kind != 0;
+    if (told) continue;
     Json *e = location((int)k->id, t->line, t->col);
     if (t->kind == JS_DEBUG_TRACE_CALL) json_set_string(e, "type", "call");
     if (t->kind == JS_DEBUG_TRACE_RETURN) json_set_string(e, "type", "return");

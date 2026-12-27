@@ -66600,8 +66600,10 @@ static int __exception js_parse_property_name(JSParseState *s,
     } else if (s->token.val == '[') {
         if (next_token(s))
             goto fail;
+        const int stop = allow_private ? JS_STOP_HERE(s) : -1; /* in a class each one is a step */
         if (js_parse_expr(s))
             goto fail;
+        JS_STOP_AT_EXPR(s, stop);
         if (js_parse_expect(s, ']'))
             goto fail;
         name = JS_ATOM_NULL;
@@ -68905,6 +68907,15 @@ static int js_parse_simple_array_pattern(JSParseState *s)
     return ok ? n : 0;
 }
 
+#if JS_ENABLE_DEBUGGER
+/* The place of an element of a pattern, and what reads the element is there. */
+#define JS_PATTERN_ELEMENT(s) ((void)(el_line = (s)->token.line_num, el_col = (s)->token.col_num))
+#define JS_PATTERN_AT(s) (likely((s)->ctx->debug_trace == NULL) ? (void)0 : emit_source_loc_at(s, el_line, el_col))
+#else
+#define JS_PATTERN_ELEMENT(s) ((void)0)
+#define JS_PATTERN_AT(s) ((void)0)
+#endif
+
 static int js_parse_destructuring_element(JSParseState *s, int tok,
                                           bool is_arg, bool hasval,
                                           int has_ellipsis, // tri-state
@@ -68920,6 +68931,8 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
     label_lvalue = -1;
 #if JS_ENABLE_DEBUGGER
     const bool stops = s->pattern_stops;
+    const bool nested = hasval && !stops;
+    int el_line = s->token.line_num, el_col = s->token.col_num, start_at = -1;
 
     s->pattern_stops = false;
 #endif
@@ -68967,6 +68980,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
                 }
                 if (next_token(s))
                     return -1;
+                JS_PATTERN_ELEMENT(s);
                 if (tok) {
                     var_name = js_parse_destructuring_var(s, tok, is_arg);
                     if (var_name == JS_ATOM_NULL)
@@ -68988,10 +69002,12 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
                     goto var_error;
                 }
                 emit_op(s, OP_object);  /* target */
+                JS_PATTERN_AT(s);
                 emit_op(s, OP_copy_data_properties);
                 emit_u8(s, 0 | ((depth_lvalue + 1) << 2) | ((depth_lvalue + 2) << 5));
                 goto set_val;
             }
+            JS_PATTERN_ELEMENT(s);
             prop_type = js_parse_property_name(s, &prop_name, false, true, false);
             if (prop_type < 0)
                 return -1;
@@ -69003,6 +69019,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
             if (prop_type == PROP_TYPE_IDENT) {
                 if (next_token(s))
                     goto prop_error;
+                JS_PATTERN_ELEMENT(s);
                 if ((s->token.val == '[' || s->token.val == '{')
                     &&  ((tok1 = js_parse_skip_parens_token(s, &skip_bits, false)) == ',' ||
                          tok1 == '=' || tok1 == '}')) {
@@ -69017,6 +69034,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
                             emit_op(s, OP_perm3); /* TOS: excludeList src prop */
                         }
                         /* get the computed property from the source object */
+                        JS_PATTERN_AT(s);
                         emit_op(s, OP_get_array_el2);
                     } else {
                         /* named property */
@@ -69029,6 +69047,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
                             emit_op(s, OP_swap); /* TOS: excludeList src */
                         }
                         /* get the named property from the source object */
+                        JS_PATTERN_AT(s);
                         emit_op(s, OP_get_field2);
                         emit_own_atom(s, prop_name);
                     }
@@ -69121,11 +69140,13 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
                     /* computed property name on stack */
                     /* XXX: should have OP_get_array_el2x with depth */
                     /* source prop -- val */
+                    JS_PATTERN_AT(s);
                     emit_op(s, OP_get_array_el);
                 } else {
                     /* named property */
                     /* XXX: should have OP_get_field2x with depth */
                     /* source -- val */
+                    JS_PATTERN_AT(s);
                     emit_op(s, OP_get_field);
                     emit_own_atom(s, prop_name);
                 }
@@ -69157,6 +69178,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
                 }
                 var_name = JS_DupAtom(s->ctx, prop_name);
                 /* source -- source val */
+                JS_PATTERN_AT(s);
                 emit_op(s, OP_get_field2);
                 emit_own_atom(s, prop_name);
             }
@@ -69203,7 +69225,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
         }
         if (next_token(s))
             return -1;
-    } else if (s->token.val == '[' && tok && !export_flag &&
+    } else if (s->token.val == '[' && tok && !export_flag && !JS_DEBUG_STOPS(s->ctx) &&
                (tok == TOK_LET || tok == TOK_CONST ||
                 (!s->cur_func->is_eval && !has_with_scope(s->cur_func, s->cur_func->scope_level))) &&
                js_parse_simple_array_pattern(s) > 0) {
@@ -69252,6 +69274,14 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
         push_break_entry(s->cur_func, &block_env,
                          JS_ATOM_NULL, -1, -1, 2);
         block_env.has_iterator = true;
+#if JS_ENABLE_DEBUGGER
+        if (unlikely(s->ctx->debug_trace != NULL)) {
+            /* the iterator is made at the pattern if it is one in another, else at its value */
+            s->cur_func->source_loc_pos = -1;
+            start_at = s->cur_func->byte_code.size;
+            emit_source_loc_at(s, el_line, el_col);
+        }
+#endif
         emit_op(s, OP_for_of_start);
         has_spread = false;
         while (s->token.val != ']') {
@@ -69263,6 +69293,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
                     return js_parse_error(s, "missing binding pattern...");
                 has_spread = true;
             }
+            JS_PATTERN_ELEMENT(s);
             if (s->token.val == ',') {
                 /* do nothing, skip the value, has_spread is false */
                 emit_op(s, OP_for_of_next);
@@ -69275,8 +69306,10 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
                 if (has_spread) {
                     if (tok1 == '=')
                         return js_parse_error(s, "rest element cannot have a default value");
+                    JS_PATTERN_AT(s);
                     js_emit_spread_code(s, 0);
                 } else {
+                    JS_PATTERN_AT(s);
                     emit_op(s, OP_for_of_next);
                     emit_u8(s, 0);
                     emit_op(s, OP_drop);
@@ -69307,6 +69340,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
                         return -1;
                     }
                 }
+                JS_PATTERN_AT(s);
                 if (has_spread) {
                     js_emit_spread_code(s, enum_depth);
                 } else {
@@ -69355,8 +69389,16 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
     }
     if (s->token.val == '=' && allow_initializer) {
         label_done = emit_goto(s, OP_goto, -1);
+#if JS_ENABLE_DEBUGGER
+        if (!nested && !tok)
+            move_stop(s, start_at, s->token.line_num, s->token.col_num);
+#endif
         if (next_token(s))
             return -1;
+#if JS_ENABLE_DEBUGGER
+        if (!nested && tok)
+            move_stop(s, start_at, s->token.line_num, s->token.col_num);
+#endif
         emit_label(s, label_parse);
         if (hasval)
             emit_op(s, OP_drop);
@@ -69623,6 +69665,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                                                source_line_num,
                                                source_col_num))
                         return -1;
+                    JS_EXPR_AT(s, at_line, at_col);
                 } else {
                     name = JS_DupAtom(s->ctx, JS_ATOM_async);
                     goto do_get_var;
@@ -70977,12 +71020,21 @@ static __exception int js_parse_assign_expr(JSParseState *s)
 static __exception int js_parse_expr2(JSParseState *s, int parse_flags)
 {
     bool comma = false;
+#if JS_ENABLE_DEBUGGER
+    int first_line = 0, first_col = 0;
+#endif
     for(;;) {
         const int stop = comma ? JS_STOP_HERE(s) : -1;
 
         if (js_parse_assign_expr2(s, parse_flags))
             return -1;
         JS_STOP_AT_EXPR(s, stop);
+#if JS_ENABLE_DEBUGGER
+        if (!comma) {
+            first_line = s->expr_line;
+            first_col = s->expr_col;
+        }
+#endif
         if (comma) {
             /* prevent get_lvalue from using the last expression
                as an lvalue. This also prevents the conversion of
@@ -70999,8 +71051,11 @@ static __exception int js_parse_expr2(JSParseState *s, int parse_flags)
         emit_op(s, OP_drop);
     }
 #if JS_ENABLE_DEBUGGER
-    if (comma)
+    if (comma) {
+        s->expr_line = first_line;
+        s->expr_col = first_col;
         s->expr_comma = true;
+    }
 #endif
     return 0;
 }
@@ -71346,6 +71401,9 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                 return js_parse_error_reserved_identifier(s);
             }
             name = JS_DupAtom(ctx, s->token.u.ident.atom);
+#if JS_ENABLE_DEBUGGER
+            const int name_line = s->token.line_num, name_col = s->token.col_num;
+#endif
             if (name == JS_ATOM_let &&
                 (tok == TOK_LET || tok == TOK_CONST || tok == TOK_USING)) {
                 js_parse_error(s, "'let' is not a valid lexical identifier");
@@ -71465,6 +71523,9 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                 }
                 if (tok == TOK_LET) {
                     /* initialize lexical variable upon entering its scope */
+#if JS_ENABLE_DEBUGGER
+                    emit_stop(s, 0, name_line, name_col);
+#endif
                     emit_op(s, OP_undefined);
                     emit_op(s, OP_scope_put_var_init);
                     emit_atom(s, name);
@@ -72983,7 +73044,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                     js_parse_error(s, "using declaration is not allowed at the top level of a script");
                     goto fail;
                 }
-                emit_source_loc_debug(s);
+                emit_source_loc(s);
                 if (next_token(s))
                     goto fail;
                 if (js_parse_var(s, PF_IN_ACCEPTED, TOK_USING, /*export_flag*/false))
@@ -100133,21 +100194,48 @@ static bool js_debug_takes_registers(const uint8_t *p, size_t at, size_t end)
     }
 }
 
+/* `a = 1; return a`: V8 has the value at hand and makes no code to load it. `last`: the instruction before the return. */
+static bool js_debug_at_hand(const JSFunctionDef *fd, size_t last, size_t at, size_t end)
+{
+    const uint8_t *p = fd->byte_code.buf;
+    bool arg;
+    int idx;
+
+    if (fd->func_kind != JS_FUNC_NORMAL)
+        return false;
+    while (at < end && p[at] == OP_source_loc)
+        at += 9;
+    if (at + 14 > end || (p[at] != OP_get_loc && p[at] != OP_get_loc_check && p[at] != OP_get_arg))
+        return false;
+    arg = p[at] == OP_get_arg;
+    idx = get_u16(p + at + 1);
+    if (arg ? p[last] != OP_put_arg : p[last] != OP_put_loc && p[last] != OP_put_loc_check && p[last] != OP_put_loc_check_init)
+        return false;
+    if (get_u16(p + last + 1) != idx || (arg ? fd->args[idx].is_captured : fd->vars[idx].is_captured))
+        return false;
+    for (at += 3; at < end && p[at] == OP_source_loc; )
+        at += 9;
+    return at + 2 <= end && p[at] == OP_debug_stmt && p[at + 1] == JS_DEBUG_TRACE_RETURN;
+}
+
 /* The load of a variable that V8 has in a register is no instruction there if the operation that follows can take it from the register. A
    statement that starts with such loads stops at the place of that operation. */
 static void js_debug_place_stops(JSFunctionDef *fd)
 {
     uint8_t *p = fd->byte_code.buf;
     const size_t end = fd->byte_code.size;
+    size_t last = 0;
 
     for (size_t pos = 0; pos < end; pos += opcode_info[p[pos]].size) {
         size_t at = pos + 9, place = 0, outer = 0;
         bool loads = false;
 
+        if (p[pos] != OP_source_loc && p[pos] != OP_nop && (pos == 0 || p[pos] != OP_debug_stmt))
+            last = pos;
         if (p[pos] != OP_source_loc || at + 2 > end || p[at] != OP_debug_stmt || p[at + 1] != 0)
             continue;
         at += 2;
-        if (js_debug_no_code(fd, at, end)) {
+        if (js_debug_no_code(fd, at, end) || js_debug_at_hand(fd, last, at, end)) {
             memset(p + pos, OP_nop, 11);
             continue;
         }
@@ -100990,8 +101078,13 @@ static void js_parse_constructor_start(JSParseState *s, JSFunctionDef *fd)
         /* error if not invoked as a constructor */
         emit_op(s, OP_check_ctor);
     }
-    if (fd->func_type == JS_PARSE_FUNC_CLASS_CONSTRUCTOR)
+    if (fd->func_type == JS_PARSE_FUNC_CLASS_CONSTRUCTOR) {
+#if JS_ENABLE_DEBUGGER
+        if (unlikely(s->ctx->debug_trace != NULL))
+            emit_source_loc(s);
+#endif
         emit_class_field_init(s);
+    }
 }
 
 /* The parameters of the function, up to the token after them, and the scope of its body. */
