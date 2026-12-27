@@ -8,17 +8,18 @@
    This is right for any set of members, for what is no member counts as a holder. It is one stop, so the program changes nothing meanwhile.
    Garbage that does not fit into the limit is left for the search of the whole heap (quickjs-gcpiece.inc).
    In a reconcile only: the nursery is empty, the registers are pinned and what was parked is freed, so counts are exact.
-   During a search two high bits of the count say member and live. The search of the whole heap may be open meanwhile: what is in its table is no
+   During a search the count of a member is in a table, and a high bit in its place says that it is one. The search of the whole heap may be open meanwhile: what is in its table is no
    member here, and holds from outside. */
 #define GCL_MEMBER (1 << 30)
-#define GCL_LIVE   (1 << 29)
 static int gcl_near_max = 24;   /* how far a search goes from one suspect, in objects (QJS_GC_NEAR) */
 static int gcl_hub = 8;         /* what has more references than this is hardly part of a small piece of garbage, and leads everywhere (QJS_GC_HUB) */
 #define GCL_WHERE_BITS 15
 
-#define GCL_BIG 200             /* a container that holds more is never a member: looking through it would take too long */
+#define GCL_HELD (1 << 29)      /* more references than members can hold: it lives, whatever they hold */
+#define GCL_BIG 200             /* a container that holds more counts as alive and is not looked through: that would take too long */
 
-static bool gcl_fits(const JSGCObjectHeader *gp)
+/* The kinds that can be members. Reads the first line of the object only. */
+static inline bool gcl_fits(const JSGCObjectHeader *gp)
 {
     const JSObject *p = (const JSObject *)gp;
 
@@ -27,27 +28,34 @@ static bool gcl_fits(const JSGCObjectHeader *gp)
     case JS_GC_OBJ_TYPE_ASYNC_FUNCTION:
         return true;
     case JS_GC_OBJ_TYPE_JS_OBJECT:
-        if (p->shape == NULL || p->shape->prop_count > GCL_BIG)
-            return false;
-        switch (p->class_id) {
-        case JS_CLASS_C_FUNCTION:
-        case JS_CLASS_FINALIZATION_REGISTRY:        /* may have any number of entries */
-            return false;
-        case JS_CLASS_ARRAY:
-            return !JS_ARR_GENERIC(p) || js_array_held(p) <= GCL_BIG;
-        case JS_CLASS_ARGUMENTS:
-        case JS_CLASS_MAPPED_ARGUMENTS:
-            return p->u.array.count <= GCL_BIG;
-        case JS_CLASS_MAP:
-        case JS_CLASS_SET:
-        case JS_CLASS_WEAKMAP:
-        case JS_CLASS_WEAKSET:
-            return p->u.map_state == NULL || p->u.map_state->record_count <= GCL_BIG;
-        default:
-            return true;
-        }
+        return p->shape != NULL && p->class_id != JS_CLASS_C_FUNCTION && p->class_id != JS_CLASS_FINALIZATION_REGISTRY; /* that has any number of entries */
     default:
         return false;
+    }
+}
+
+/* Whether what it holds is few enough to be looked at, and freed, in one go. */
+static bool gcl_is_small(const JSGCObjectHeader *gp)
+{
+    const JSObject *p = (const JSObject *)gp;
+
+    if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_JS_OBJECT)
+        return true;
+    if (p->shape->prop_count > GCL_BIG)
+        return false;
+    switch (p->class_id) {
+    case JS_CLASS_ARRAY:
+        return !JS_ARR_GENERIC(p) || js_array_held(p) <= GCL_BIG;
+    case JS_CLASS_ARGUMENTS:
+    case JS_CLASS_MAPPED_ARGUMENTS:
+        return p->u.array.count <= GCL_BIG;
+    case JS_CLASS_MAP:
+    case JS_CLASS_SET:
+    case JS_CLASS_WEAKMAP:
+    case JS_CLASS_WEAKSET:
+        return p->u.map_state == NULL || p->u.map_state->record_count <= GCL_BIG;
+    default:
+        return true;
     }
 }
 
@@ -122,81 +130,132 @@ static void gcl_forget(JSRuntime *rt)
         gcl_next(rt);
 }
 
+typedef struct GCLMember { JSGCObjectHeader *p; int32_t rc; uint32_t seed, first; } GCLMember;    /* its count; near which suspect; where what it holds begins */
+typedef struct GCLSeed { uint32_t way, near; } GCLSeed;                 /* how it was noticed; how many members are there because of it */
+typedef struct GCLWait { JSGCObjectHeader *p; uint32_t i; } GCLWait;
+#define GCL_REFS 32
+#define GCL_NONE UINT32_MAX
+#define GCL_MORE 4096           /* no suspect begins past the limit, but those that began are looked at to their end: else their garbage would be missed */
+
+static bool gcl_grow(void *pt, uint32_t n, size_t size)
+{
+    void *t = __builtin_realloc(*(void **)pt, n * size);
+
+    if (t != NULL)
+        *(void **)pt = t;
+    return t != NULL;
+}
+
 static bool gcl_room(JSRuntime *rt, uint32_t need)
 {
-    JSGCObjectHeader **t;
-
     if (need <= rt->gcl.cap)
         return true;
-    t = __builtin_realloc(rt->gcl.set, need * sizeof(*t));
-    if (t == NULL)
+    if (!gcl_grow(&rt->gcl.m, need + 1, sizeof(*rt->gcl.m)) || !gcl_grow(&rt->gcl.out, need, sizeof(*rt->gcl.out)) ||
+        !gcl_grow(&rt->gcl.stk, need, sizeof(*rt->gcl.stk)) || !gcl_grow(&rt->gcl.seed, need, sizeof(*rt->gcl.seed)) ||
+        (rt->gcl.ref == NULL && !gcl_grow(&rt->gcl.ref, GCL_REFS, sizeof(*rt->gcl.ref))))
         return false;
-    rt->gcl.set = t;
-    t = __builtin_realloc(rt->gcl.stk, need * sizeof(*t));
-    if (t == NULL)
-        return false;
-    rt->gcl.stk = t;
-    {
-        uintptr_t *u = __builtin_realloc(rt->gcl.seed, need * sizeof(*u));
-
-        if (u == NULL)
-            return false;
-        rt->gcl.seed = u;
-    }
-    {
-        uint32_t *u = __builtin_realloc(rt->gcl.seed_at, need * sizeof(*u));
-
-        if (u == NULL)
-            return false;
-        rt->gcl.seed_at = u;
-    }
     rt->gcl.cap = need;
     return true;
 }
 
 static inline bool gcl_is_member(const JSGCObjectHeader *p) { return JS_REF_COUNT(p) >= GCL_MEMBER; }
 
-static void gcl_member(JSRuntime *rt, JSGCObjectHeader *p)
+/* `p` joins, near the suspect `seed`. While it is a member its count is in the table, and in its place is where that is. */
+static inline void gcl_join(JSRuntime *rt, JSGCObjectHeader *p, uint32_t seed)
 {
-    if (gcl_is_member(p) || rt->gcl.n >= rt->gcl.limit || JS_REF_COUNT(p) <= 0 || JS_GC_MARK(p) || JS_GC_ENROLLED(p) || !gcl_fits(p))
-        return;
-    JS_REF_COUNT(p) |= GCL_MEMBER;
-    rt->gcl.set[rt->gcl.n++] = p;
+    GCLMember *m = &rt->gcl.m[rt->gcl.n];
+
+    m->p = p;
+    m->rc = JS_REF_COUNT(p);
+    m->seed = seed;
+    rt->gcl.out[rt->gcl.n] = m->rc;
+    JS_REF_COUNT(p) = GCL_MEMBER | (int32_t)rt->gcl.n++;
+    rt->gcl.seed[seed].near++;
+    __builtin_prefetch((uint8_t *)p + 56);
+    if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT)
+        __builtin_prefetch(((JSObject *)p)->prop);
 }
-static void gcl_near(JSRuntime *rt, JSGCObjectHeader *p)
+
+static inline bool gcl_can_join(const JSGCObjectHeader *p)
 {
-    if (JS_REF_COUNT(p) <= gcl_hub)
-        gcl_member(rt, p);
+    return JS_REF_COUNT(p) > 0 && !JS_GC_MARK(p) && !JS_GC_ENROLLED(p) && gcl_fits(p);
 }
-static void gcl_edge_out(JSRuntime *rt, JSGCObjectHeader *p)
+
+/* The member at `i` holds `p`. */
+static void gcl_edge(JSRuntime *rt, uint32_t i, JSGCObjectHeader *p)
 {
-    if (gcl_is_member(p))
-        JS_REF_COUNT(p)--;
+    uint32_t to, seed;
+
+    if (!gcl_is_member(p)) {
+        if (!gcl_can_join(p))
+            return;
+        seed = rt->gcl.m[i].seed;
+        if (JS_REF_COUNT(p) <= gcl_hub && rt->gcl.seed[seed].near < (uint32_t)gcl_near_max && rt->gcl.n < rt->gcl.cap)
+            gcl_join(rt, p, seed);
+    }
+    if (unlikely(rt->gcl.to_n == rt->gcl.to_cap)) {
+        uint32_t cap = rt->gcl.to_cap ? rt->gcl.to_cap * 2 : 16384;
+
+        if (!gcl_grow(&rt->gcl.to, cap, sizeof(*rt->gcl.to))) {
+            rt->gcl.failed = true;
+            return;
+        }
+        rt->gcl.to_cap = cap;
+    }
+    if (likely(gcl_is_member(p))) {
+        to = JS_REF_COUNT(p) & (GCL_MEMBER - 1);
+        rt->gcl.out[to]--;
+    } else {                                    /* it may join because of another one: see the end of gcl_gather */
+        if (unlikely(rt->gcl.wait_n == rt->gcl.wait_cap)) {
+            uint32_t cap = rt->gcl.wait_cap ? rt->gcl.wait_cap * 2 : 4096;
+
+            if (!gcl_grow(&rt->gcl.wait, cap, sizeof(*rt->gcl.wait))) {
+                rt->gcl.failed = true;
+                return;
+            }
+            rt->gcl.wait_cap = cap;
+        }
+        rt->gcl.wait[rt->gcl.wait_n].p = p;
+        rt->gcl.wait[rt->gcl.wait_n++].i = rt->gcl.to_n;
+        to = GCL_NONE;
+    }
+    rt->gcl.to[rt->gcl.to_n++] = to;
 }
-static void gcl_live(JSRuntime *rt, JSGCObjectHeader *p)
+
+/* What a member holds is on its way into the cache while GCL_REFS more references are found. The references of a member stay together and in order. */
+static void gcl_ref(JSRuntime *rt, JSGCObjectHeader *p)
 {
-    if (!(JS_REF_COUNT(p) & GCL_LIVE)) {
-        JS_REF_COUNT(p) |= GCL_LIVE;
-        rt->gcl.stk[rt->gcl.sp++] = p;
+    GCLWait *r = &rt->gcl.ref[rt->gcl.ref_n++ & (GCL_REFS - 1)], old = *r;
+
+    __builtin_prefetch(js_rc(p), 1);
+    r->p = p;
+    r->i = rt->gcl.at;
+    if (old.p != NULL) {
+        if (rt->gcl.m[old.i].first == GCL_NONE)         /* none of its references was looked at yet */
+            rt->gcl.m[old.i].first = rt->gcl.to_n;
+        gcl_edge(rt, old.i, old.p);
     }
 }
-static void gcl_edge_live(JSRuntime *rt, JSGCObjectHeader *p)
+static void gcl_refs_rest(JSRuntime *rt)
 {
-    if (!gcl_is_member(p))
-        return;
-    JS_REF_COUNT(p)++;
-    gcl_live(rt, p);
+    uint32_t k;
+
+    for (k = 0; k < GCL_REFS; k++) {
+        GCLWait *r = &rt->gcl.ref[(rt->gcl.ref_n + k) & (GCL_REFS - 1)], old = *r;
+
+        if (old.p == NULL)
+            continue;
+        r->p = NULL;
+        if (rt->gcl.m[old.i].first == GCL_NONE)
+            rt->gcl.m[old.i].first = rt->gcl.to_n;
+        gcl_edge(rt, old.i, old.p);
+    }
+    rt->gcl.ref_n = 0;
 }
-static void gcl_edge_back(JSRuntime *rt, JSGCObjectHeader *p)
-{
-    if (gcl_is_member(p))
-        JS_REF_COUNT(p)++;
-}
-#define GCL_EACH(rt, p, f) do { if (!mark_children_fast(rt, p, f)) mark_children(rt, p, f); } while (0)
 
 /* Frees the garbage on tmp_obj_list, as gc_free_cycles does. What it held that is no garbage of this search and has no reference left is parked or put
    aside for a later piece (js_free_value_rt_slow). */
-static void gcl_free(JSRuntime *rt)
+static no_inline void gcl_free(JSRuntime *rt)
 {
     struct list_head parked, shells, *el, *el1;
 
@@ -234,29 +293,16 @@ static void gcl_free(JSRuntime *rt)
     }
 }
 
-/* The counts of what `p`, a suspect whose turn comes soon, holds are on their way into the cache. */
-static void gcl_ahead(const JSObject *p)
-{
-    int i, n = p->shape->prop_count;
-
-    for (i = 0; i < n && i < 6; i++)
-        if (JS_VALUE_GET_TAG(p->prop[i].u.value) == JS_TAG_OBJECT)
-            __builtin_prefetch(js_rc(JS_VALUE_GET_PTR(p->prop[i].u.value)), 1);
-}
-
 /* What the search saw for each way of noticing suspects: of a way that brings little garbage for the objects looked at, fewer and fewer are looked at. */
 static void gcl_judge(JSRuntime *rt)
 {
-    uint32_t i, j;
+    uint32_t i;
 
-    for (i = 0; i < rt->gcl.seed_n; i++) {
-        uint32_t end = i + 1 < rt->gcl.seed_n ? rt->gcl.seed_at[i + 1] : rt->gcl.n, dead = 0;
-        int way = rt->gcl.seed[i] & 7;
+    for (i = 0; i < rt->gcl.n; i++) {
+        int way = rt->gcl.seed[rt->gcl.m[i].seed].way;
 
-        for (j = rt->gcl.seed_at[i]; j < end; j++)
-            dead += !(JS_REF_COUNT(rt->gcl.set[j]) & GCL_LIVE);
-        rt->gcl.way[way].seeds += end - rt->gcl.seed_at[i];
-        rt->gcl.way[way].dead += dead;
+        rt->gcl.way[way].seeds++;
+        rt->gcl.way[way].dead += rt->gcl.out[i] == 0;
     }
     for (i = 0; i < GCL_WAYS; i++) {
         uint32_t seen = rt->gcl.way[i].seeds, dead = rt->gcl.way[i].dead, skip = rt->gcl.way[i].skip;
@@ -314,32 +360,23 @@ static void gcl_rest(JSRuntime *rt)
     }
 }
 
-static void gcl_search(JSRuntime *rt)
+/* The next suspects join, a few at a time. False: there are none, or no room. */
+static bool gcl_take(JSRuntime *rt, uint32_t many)
 {
-    GC_TRACE(rt, GT_YOUNG);
-    uint64_t t = js_cycles();
-    uint32_t i, dead = 0, limit = rt->gcl.limit;
+    bool some = false;
 
-    if (!gcl_room(rt, limit + gcl_near_max))
-        return;
-    rt->gcl.n = rt->gcl.sp = rt->gcl.seed_n = 0;
-    while (rt->gcl.sus_n > rt->gcl.later_n && rt->gcl.n + gcl_near_max <= rt->gcl.cap) {
-        JSObject *p;
-        uint32_t from = rt->gcl.n;
-
+    while (many != 0 && rt->gcl.sus_n > rt->gcl.later_n && rt->gcl.n < rt->gcl.limit) {
         uintptr_t e = rt->gcl.sus[rt->gcl.sus_n - 1];
+        JSObject *p;
 
         if (rt->gcl.sus_n > 12) {
-            JSObject *a = GCL_OBJ(rt->gcl.sus[rt->gcl.sus_n - 12]), *b = GCL_OBJ(rt->gcl.sus[rt->gcl.sus_n - 6]);
+            JSObject *a = GCL_OBJ(rt->gcl.sus[rt->gcl.sus_n - 12]);
 
-            if (a != NULL) {
+            if (a != NULL)
                 __builtin_prefetch(js_rc(a), 1);
-                __builtin_prefetch((uint8_t *)a + 56);
-            }
-            if (b != NULL && b->shape != NULL)
-                gcl_ahead(b);
         }
         p = gcl_next(rt);
+        some = true;
         if (p == NULL || JS_GC_IN_ZCT(p))
             continue;
         if (JS_GC_ENROLLED(p) || JS_GC_MARK(p)) {   /* the search of the whole heap has it: its turn comes when that is over */
@@ -349,62 +386,115 @@ static void gcl_search(JSRuntime *rt)
             rt->gcl.sus_n++;
             continue;
         }
-        if (rt->gcl.seed_n < rt->gcl.cap && !gcl_is_member(&p->header))
-            rt->gcl.seed_at[rt->gcl.seed_n] = from, rt->gcl.seed[rt->gcl.seed_n++] = e;
-        rt->gcl.limit = from + gcl_near_max;
-        gcl_member(rt, &p->header);
-        rt->gcl.st_seeds += rt->gcl.n - from;
-        for (i = from; i < rt->gcl.n && rt->gcl.n < rt->gcl.limit; i++)
-            GCL_EACH(rt, rt->gcl.set[i], gcl_near);
-        rt->gcl.st_cut += rt->gcl.n == rt->gcl.limit;
-        if (rt->gcl.n >= limit)
-            break;
+        if (gcl_is_member(&p->header) || !gcl_can_join(&p->header))
+            continue;
+        rt->gcl.seed[rt->gcl.seed_n].way = e & 7;
+        rt->gcl.seed[rt->gcl.seed_n].near = 0;
+        gcl_join(rt, &p->header, rt->gcl.seed_n++);
+        many--;
     }
-    rt->gcl.limit = limit;
-    GC_TRACE_LOOKED(rt->gcl.n);
-    for (i = 0; i < rt->gcl.n; i++) {
-        if (i + 6 < rt->gcl.n)
-            __builtin_prefetch(rt->gcl.set[i + 6]);
-        GCL_EACH(rt, rt->gcl.set[i], gcl_edge_out);
-    }
-    for (i = 0; i < rt->gcl.n; i++) {
-        JSGCObjectHeader *p = rt->gcl.set[i];
+    return some;
+}
 
-        if ((JS_REF_COUNT(p) & (GCL_LIVE - 1)) != 0)
-            gcl_live(rt, p);
-    }
-    while (rt->gcl.sp != 0) {
-        JSGCObjectHeader *p = rt->gcl.stk[--rt->gcl.sp];
+/* Finds the members, breadth first from many suspects at a time, and writes down what they hold. */
+static no_inline void gcl_gather(JSRuntime *rt)
+{
+    uint32_t i = 0, k;
 
-        GCL_EACH(rt, p, gcl_edge_live);
-    }
-    gcl_judge(rt);
-    for (i = 0; i < rt->gcl.n; i++) {
-        JSGCObjectHeader *p = rt->gcl.set[i];
-
-        if (!(JS_REF_COUNT(p) & GCL_LIVE)) {
-            GCL_EACH(rt, p, gcl_edge_back);
-            rt->gcl.stk[dead++] = p;
+    for (;;) {
+        if (rt->gcl.n - i < 64)
+            gcl_take(rt, 32);
+        if (i == rt->gcl.n) {
+            gcl_refs_rest(rt);                  /* which may bring more */
+            if (i == rt->gcl.n && !gcl_take(rt, 32))
+                break;
+            continue;
         }
+        rt->gcl.at = i;
+        rt->gcl.m[i].first = GCL_NONE;
+        if (unlikely(!gcl_is_small(rt->gcl.m[i].p)))
+            rt->gcl.out[i] += GCL_HELD;         /* the search of the whole heap may find it */
+        else if (!mark_children_fast(rt, rt->gcl.m[i].p, gcl_ref))
+            mark_children(rt, rt->gcl.m[i].p, gcl_ref);
+        i++;
+    }
+    /* one that holds nothing begins where the next one does */
+    rt->gcl.m[rt->gcl.n].first = rt->gcl.to_n;
+    for (i = rt->gcl.n; i-- != 0;)
+        if (rt->gcl.m[i].first == GCL_NONE)
+            rt->gcl.m[i].first = rt->gcl.m[i + 1].first;
+    for (k = 0; k < rt->gcl.wait_n; k++) {
+        JSGCObjectHeader *p = rt->gcl.wait[k].p;
+
+        if (gcl_is_member(p)) {
+            uint32_t to = JS_REF_COUNT(p) & (GCL_MEMBER - 1);
+
+            rt->gcl.to[rt->gcl.wait[k].i] = to;
+            rt->gcl.out[to]--;
+        }
+    }
+}
+
+/* `out` becomes other than 0 for all that live: what is held from outside, and what that reaches. */
+static no_inline void gcl_spread(JSRuntime *rt)
+{
+    uint32_t i, k, sp = 0;
+
+    for (i = 0; i < rt->gcl.n; i++)
+        if (rt->gcl.out[i] != 0)
+            rt->gcl.stk[sp++] = i;
+    while (sp != 0) {
+        i = rt->gcl.stk[--sp];
+        for (k = rt->gcl.m[i].first; k < rt->gcl.m[i + 1].first; k++) {
+            uint32_t to = rt->gcl.to[k];
+
+            if (to != GCL_NONE && rt->gcl.out[to] == 0) {
+                rt->gcl.out[to] = 1;
+                rt->gcl.stk[sp++] = to;
+            }
+        }
+    }
+}
+
+static no_inline void gcl_search(JSRuntime *rt)
+{
+    GC_TRACE(rt, GT_YOUNG);
+    uint64_t t = js_cycles();
+    uint32_t i, dead = 0, limit = rt->gcl.limit;
+
+    if (!gcl_room(rt, limit + GCL_MORE))
+        return;
+    rt->gcl.n = rt->gcl.seed_n = rt->gcl.to_n = rt->gcl.wait_n = rt->gcl.ref_n = 0;
+    rt->gcl.failed = false;
+    memset(rt->gcl.ref, 0, GCL_REFS * sizeof(*rt->gcl.ref));
+    gcl_gather(rt);
+    GC_TRACE_LOOKED(rt->gcl.n);
+    if (likely(!rt->gcl.failed)) {
+        gcl_spread(rt);
+        gcl_judge(rt);
     }
     init_list_head(&rt->tmp_obj_list);
     for (i = 0; i < rt->gcl.n; i++) {
-        JSGCObjectHeader *p = rt->gcl.set[i];
-        bool live = (JS_REF_COUNT(p) & GCL_LIVE) != 0;
+        JSGCObjectHeader *p = rt->gcl.m[i].p;
 
-        JS_REF_COUNT(p) &= GCL_LIVE - 1;
-        list_del(&p->link);
-        if (live) {
-            list_add(&p->link, &rt->gc_obj_list);
+        if (i + 12 < rt->gcl.n)
+            __builtin_prefetch(js_rc(rt->gcl.m[i + 12].p), 1);
+        JS_REF_COUNT(p) = rt->gcl.m[i].rc;
+        if (rt->gcl.out[i] != 0 || unlikely(rt->gcl.failed))
             continue;
-        }
+        dead++;
         JS_GC_MARK(p) = 1;
         if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT)
             ((JSObject *)p)->gc_cut = 0;
+        list_del(&p->link);
         list_add_tail(&p->link, &rt->tmp_obj_list);
     }
     if (dead != 0)
         gcl_free(rt);
+    for (i = 0; i < rt->gcl.seed_n; i++) {
+        rt->gcl.st_seeds++;
+        rt->gcl.st_cut += rt->gcl.seed[i].near >= (uint32_t)gcl_near_max;
+    }
     rt->gcl.st_n++;
     rt->gcl.st_members += rt->gcl.n;
     rt->gcl.st_dead += dead;

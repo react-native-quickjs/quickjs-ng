@@ -938,13 +938,16 @@ struct JSRuntime {
         uint32_t seen, found;       /* since that began or was last judged: objects looked at, and how many of them were garbage */
         size_t slept;               /* in use when that ended */
         uint32_t rest, nap;         /* so many searches of the whole heap pass before suspects are noticed again; and the next time */
-        uint32_t *seed_at;          /* where the members near each begin */
-        uintptr_t *seed;            /* the suspects of this search */
-        uint32_t seed_n;
+        /* The tables of a search, for its members in the order they were found. What a member holds is read once, and is a list of places here after that. */
+        struct GCLMember *m;
+        int32_t *out;               /* its count without the references that members hold */
+        uint32_t *stk, *to;         /* live members whose references wait; what members hold, one after the other */
+        struct GCLSeed *seed;       /* the suspects of this search */
+        struct GCLWait *wait, *ref; /* references to what was no member yet when they were found; the last references found, see gcl_ref */
+        uint32_t n, cap, seed_n, to_n, to_cap, wait_n, wait_cap, ref_n, at, limit;
+        bool failed;                /* no memory */
         uint32_t sus_n, sus_cap;
         uint32_t later_n;           /* the first of them wait for the end of the search of the whole heap */
-        JSGCObjectHeader **set, **stk;
-        uint32_t n, sp, cap, limit;
         uint64_t st_sus, st_n, st_seeds, st_members, st_dead, st_full, st_cut, st_shells, st_way[4][2];
         uint32_t *where;            /* by a hash of its address: the place of a suspect on the list, if no later one took the entry */
         size_t st_peak;
@@ -7692,9 +7695,12 @@ void JS_FreeRuntime(JSRuntime *rt)
     __builtin_free(rt->gcl.sus);
     __builtin_free(rt->gcl.where);
     __builtin_free(rt->gcl.seed);
-    __builtin_free(rt->gcl.seed_at);
-    __builtin_free(rt->gcl.set);
+    __builtin_free(rt->gcl.m);
+    __builtin_free(rt->gcl.out);
     __builtin_free(rt->gcl.stk);
+    __builtin_free(rt->gcl.to);
+    __builtin_free(rt->gcl.wait);
+    __builtin_free(rt->gcl.ref);
     JS_RunGC(rt);
 
 #if QJS_DRC
