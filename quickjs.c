@@ -36254,10 +36254,13 @@ typedef struct JSLookEntry {
 #define JS_LOOK_BITS 11
 #define JS_LOOK_MAX_DEPTH 32
 
-/* Both are products, whose upper bits depend on all of what went in; the lower ones are the same for many shapes. */
+#define JS_LOOK_NAME 2654435761u
+
+/* Both are products, whose upper bits depend on all of what went in; the lower ones are the same for many shapes. Compiled code finds the entry
+   without a call and has to come to the same one (slot_looked). */
 static inline uint32_t js_look_slot(JSShape *sh, JSAtom atom)
 {
-    return (sh->hash ^ (uint32_t)atom * 2654435761u) >> (32 - JS_LOOK_BITS);
+    return (sh->hash ^ (uint32_t)atom * JS_LOOK_NAME) >> (32 - JS_LOOK_BITS);
 }
 
 /* Can the name be that of an element of a typed array, which answers for all numbers in their usual form? Never false for one that is. */
