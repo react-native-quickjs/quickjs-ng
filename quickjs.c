@@ -6724,6 +6724,8 @@ typedef struct YNursery {
 static int y_nursery_fixed;     /* the size was given */
 static uint32_t y_nursery_max_init = 32;
 #define Y_FEW_CHUNKS 4
+    uint32_t slow;              /* so many of its collections in a row took longer than a piece (JS_SetGCPieces) */
+    uint32_t much, much_for;    /* the size with which they did, which is not tried again for so many collections; 0: none */
 /* A runtime that makes few objects needs no chunks: the first cells it asks for are refused, and the objects are counted ones. QJS_Y_AFTER sets how many. */
 static uint32_t y_wait_init = 2000;
 static void y_nursery_stats(YNursery *yn);
@@ -7184,8 +7186,6 @@ static void y_nursery_new(JSRuntime *rt)
     yn->ep48 = (uint64_t)1 << 48;
     yn->site_n = 1;
     yn->max = y_nursery_max_init;
-    if (rt->gcp.on && !y_nursery_fixed)
-        yn->max = min_uint32(yn->max, 16);
     yn->pre_wait = 1;
     yn->wait = y_wait_init;
     yn->gate = y_gate_init;
@@ -16802,9 +16802,15 @@ static void y_collect(JSRuntime *rt)
        die before they are made old, counted and freed one by one. */
     if (rt->gcp.on)
         tg = js_cycles() - tg;
-    if (tg * 2 > rt->gcp.slice && !y_nursery_fixed)     /* it took too long: the next one is smaller, but one slow turn does not say much */
-        yn->max = max_uint32(8, tg > rt->gcp.slice ? yn->max / 2 : yn->max - yn->max / 4);
-    else if (full && ns >= cells / 8 && yn->max < Y_NURSERY_LIMIT && !y_nursery_fixed && tg * 4 <= rt->gcp.slice)
+    yn->slow = tg > rt->gcp.slice ? yn->slow + 1 : 0;
+    if (yn->much != 0 && --yn->much_for == 0)
+        yn->much = 0;
+    if (yn->slow >= 2 && !y_nursery_fixed) {    /* a smaller one is done sooner, but more objects outlive it: one slow turn is not enough */
+        yn->much = yn->max;
+        yn->much_for = 200;
+        yn->max = max_uint32(8, yn->max / 2);
+        yn->slow = 0;
+    } else if (full && (ns >= cells / 8 || yn->max < y_nursery_max_init) && yn->max < Y_NURSERY_LIMIT && !y_nursery_fixed && (yn->much == 0 || yn->max * 2 < yn->much))
         yn->max *= 2;
     if (yn->livecells > yn->livepeak) yn->livepeak = yn->livecells;
     yn->acc_trip = 0;

@@ -877,8 +877,6 @@ int JS_SetGCPieces(JSRuntime *rt, int us)
         gcp_finish(rt);
     rt->gcp.on = us != 0;
     rt->gcp.slice = (uint64_t)us * 3000;
-    if (us != 0 && rt->nursery != NULL && !y_nursery_fixed)
-        rt->nursery->max = min_uint32(rt->nursery->max, 16);
     return 0;
 #else
     return -1;
