@@ -91,7 +91,7 @@ static void js_wasm_module_gone(JWModule *m);
 typedef struct JWShared {
     uint32_t refs;                  /* under jw_shared_lock, as is the list of all */
     struct JWShared *next;
-    pthread_mutex_t lock;           /* for the size and the users */
+    js_mutex_t lock;                /* for the size and the users */
     uint8_t *base;
     size_t reserved, size /* atomic */;
     uint32_t max;                   /* pages */
@@ -2003,8 +2003,11 @@ copy:
 static JWShared *js_store_wasm(const QJSStore *s);
 #endif
 
-static pthread_mutex_t jw_shared_lock = PTHREAD_MUTEX_INITIALIZER;
+static js_once_t jw_shared_once = JS_ONCE_INIT;
+static js_mutex_t jw_shared_lock;   /* it is there once there was a shared memory */
 static JWShared *jw_shared_all;     /* read without the lock only to see that there is none */
+
+static void jw_shared_init(void) { js_mutex_init(&jw_shared_lock); }
 
 /* The shared memory that starts at `base`, with one more reference, or NULL. An address from anywhere will do. */
 static JWShared *jw_shared_find(const void *base)
@@ -2013,12 +2016,12 @@ static JWShared *jw_shared_find(const void *base)
 
     if (__atomic_load_n(&jw_shared_all, __ATOMIC_ACQUIRE) == NULL)
         return NULL;
-    pthread_mutex_lock(&jw_shared_lock);
+    js_mutex_lock(&jw_shared_lock);
     for (s = jw_shared_all; s != NULL && s->base != base; s = s->next)
         ;
     if (s != NULL)
         s->refs++;
-    pthread_mutex_unlock(&jw_shared_lock);
+    js_mutex_unlock(&jw_shared_lock);
     return s;
 }
 
@@ -2027,17 +2030,17 @@ static void jw_shared_put(JWShared *s)
     JWShared **p;
     int last;
 
-    pthread_mutex_lock(&jw_shared_lock);
+    js_mutex_lock(&jw_shared_lock);
     last = --s->refs == 0;
     for (p = &jw_shared_all; last && *p != s; p = &(*p)->next)
         ;
     if (last)
         __atomic_store_n(p, s->next, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&jw_shared_lock);
+    js_mutex_unlock(&jw_shared_lock);
     if (!last)
         return;
     munmap(s->base - JW_FRONT, s->reserved + JW_FRONT);
-    pthread_mutex_destroy(&s->lock);
+    js_mutex_destroy(&s->lock);
     free(s);
 }
 
@@ -2055,10 +2058,10 @@ static void jw_user_add(JWMemUser *u, JWMemory *m)
 {
     list_add_tail(&u->link, &m->users);
     if (m->sh != NULL) {
-        pthread_mutex_lock(&m->sh->lock);
+        js_mutex_lock(&m->sh->lock);
         list_add_tail(&u->threads, &m->sh->users);
         jw_user_size(u, m->sh->size);
-        pthread_mutex_unlock(&m->sh->lock);
+        js_mutex_unlock(&m->sh->lock);
     } else {
         jw_user_size(u, m->size);
     }
@@ -2068,9 +2071,9 @@ static void jw_user_remove(JWMemUser *u)
 {
     list_del(&u->link);
     if (u->m->sh != NULL) {
-        pthread_mutex_lock(&u->m->sh->lock);
+        js_mutex_lock(&u->m->sh->lock);
         list_del(&u->threads);
-        pthread_mutex_unlock(&u->m->sh->lock);
+        js_mutex_unlock(&u->m->sh->lock);
     }
 }
 
@@ -2213,13 +2216,14 @@ static JWMemory *jw_memory_make(JSContext *ctx, const JWLimits *l)
     m->wide = l->wide;
     if (!l->threads)
         return m;
+    js_once(&jw_shared_once, jw_shared_init);
     s = calloc(1, sizeof(*s));
-    if (s == NULL || pthread_mutex_init(&s->lock, NULL) != 0) {
-        free(s);
+    if (s == NULL) {
         jw_memory_put(ctx->rt, m);
         JS_ThrowOutOfMemory(ctx);
         return NULL;
     }
+    js_mutex_init(&s->lock);
     s->refs = 1;
     s->base = m->base;
     s->reserved = m->reserved;
@@ -2227,10 +2231,10 @@ static JWMemory *jw_memory_make(JSContext *ctx, const JWLimits *l)
     s->max = m->max;
     s->wide = m->wide;
     init_list_head(&s->users);
-    pthread_mutex_lock(&jw_shared_lock);
+    js_mutex_lock(&jw_shared_lock);
     s->next = jw_shared_all;
     __atomic_store_n(&jw_shared_all, s, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&jw_shared_lock);
+    js_mutex_unlock(&jw_shared_lock);
     m->sh = s;
     m->size = 0;                    /* that of `s` counts */
     return m;
@@ -2244,16 +2248,16 @@ static int64_t jw_shared_grow(JSContext *ctx, JWMemory *m, uint32_t pages)
     struct list_head *el;
 
     (void)ctx;
-    pthread_mutex_lock(&s->lock);
+    js_mutex_lock(&s->lock);
     old = (uint32_t)(s->size / JW_PAGE);
     if (pages > most - old || more > s->reserved - s->size || (more != 0 && mprotect(s->base + s->size, more, PROT_READ | PROT_WRITE) != 0)) {
-        pthread_mutex_unlock(&s->lock);
+        js_mutex_unlock(&s->lock);
         return -1;
     }
     __atomic_store_n(&s->size, s->size + more, __ATOMIC_RELEASE);
     list_for_each(el, &s->users)
         jw_user_size(list_entry(el, JWMemUser, threads), s->size);
-    pthread_mutex_unlock(&s->lock);
+    js_mutex_unlock(&s->lock);
     return old;                     /* the buffer keeps its length, and the next who asks for it gets another one */
 }
 
@@ -5077,6 +5081,7 @@ int JS_AddIntrinsicWebAssembly(JSContext *ctx)
 
     if ((rt->wasm == NULL || !JS_IsRegisteredClass(rt, rt->wasm->cls[JO_COUNT - 1])) && jw_store_new(rt))
         return -1;
+    js_once(&js_atomics_once, js__atomics_init);        /* a context without typed arrays can wait, too */
     ns = JS_NewObject(ctx);
     if (JS_IsException(ns))
         return -1;
