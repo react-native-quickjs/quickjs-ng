@@ -888,8 +888,12 @@ static bool gcp_due(JSRuntime *rt)
 {
     size_t size = rt->malloc_state.malloc_size, after = rt->gc_full_after, floor = (size_t)8 << 20;
 
-    if (rt->gcp.phase != GCP_IDLE || rt->gcp.ending || !gcp_able(rt) || rt->gc_deferred || rt->gcw != NULL)
+    if (rt->gcp.phase != GCP_IDLE || rt->gcp.ending || !gcp_able(rt) || rt->gc_deferred)
         return false;
+#if JS_GC_READER
+    if (rt->gcw != NULL && !gcw_late(rt))
+        return false;
+#endif
     if (unlikely(gcp_check_on > 0))
         return true;            /* a test wants one open at all times */
     if (rt->gcl.on) {           /* the small garbage is found without it, so what grows is alive or a large piece of garbage */

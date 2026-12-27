@@ -660,11 +660,6 @@ typedef struct JSMallocBlockHeader {
 #define JS_REGION_STRIDE ((size_t)JS_ARENA_SIZE + 64)
 #define JS_REGION_ARENAS ((JS_REGION_SIZE - 64) / JS_REGION_STRIDE)
 #define JS_REGION_AFTER  64
-#if JS_GC_READER
-#define JS_ALL_REGIONS(s) ((s)->all_regions)
-#else
-#define JS_ALL_REGIONS(s) false
-#endif
 
 typedef struct JSArenaRegion {
     struct list_head link;        /* in region_list while it has room */
@@ -705,10 +700,11 @@ typedef struct JSArenaState {
 #endif
 #if JS_GC_READER
     /* The memory that a reader may look at (quickjs-gcthread.inc): the regions, the lowest bit set for those of arenas, and the blocks too large for one. */
-    bool all_regions;             /* small and large blocks are never from the backing allocator from now on */
+    bool listed;                  /* a reader is wanted: smaller blocks of the backing allocator are written down too, and objects in large blocks */
     bool reg_lost;                /* there was no memory to write one down */
     uintptr_t *reg; uint32_t reg_n, reg_cap;
-    struct GCWHuge *huge; uint32_t huge_n, huge_cap;
+    struct GCWHuge *huge; uint32_t huge_n, huge_cap;    /* the lowest bit of the address: an arena */
+    uintptr_t *large; uint32_t large_n, large_cap;      /* the GC objects in large blocks, by a hash of the address */
 #endif
     /* A LIFO cache of blocks freed by the flat plain-object release, per size class, in front of the arenas: a push or a pop is a
        few instructions where the arena's own free and pop update its bookkeeping (first free block, used count, the free arena list).
@@ -949,6 +945,7 @@ struct JSRuntime {
         bool turn;                  /* whose the last piece was, when both searches have work */
     } gcp;
     struct JSGCReader *gcw;         /* quickjs-gcthread.inc */
+    bool gcw_frees;                 /* groups that it suggested are being freed */
     struct {                        /* quickjs-gclocal.inc */
         bool on, freeing;
         uintptr_t *sus;             /* the suspects, each with the way it was noticed; JSObject.gc_young is set in each */
@@ -3710,12 +3707,17 @@ struct JSGCReader;
 static void gcw_in_reconcile(JSRuntime *rt);
 static bool gcw_open(JSRuntime *rt);
 static bool gcw_copies(JSRuntime *rt);
+static bool gcw_late(JSRuntime *rt);
 static bool gcw_hurry(JSRuntime *rt);
 static inline bool gcw_wants(JSRuntime *rt);
 static void gcw_copy_some(JSRuntime *rt);
 static void gcw_stop(JSRuntime *rt);
 static void gcw_unref(struct JSGCReader *w);
 static void gcw_stats(JSRuntime *rt);
+#ifdef QJS_GC_TRACE
+static void gcw_settle(JSRuntime *rt);
+static void gcw_tell(JSRuntime *rt, bool after);
+#endif
 #else
 #define gcw_open(rt) false
 #define gcw_hurry(rt) false
@@ -4142,6 +4144,7 @@ static JSValue js_call_c_closure(JSContext *ctx, JSValueConst func_obj,
 static JSAtom JS_ValueToAtomInternal(JSContext *ctx, JSValueConst val,
                                      int flags);
 static JSAtom js_symbol_to_atom(JSContext *ctx, JSValueConst val);
+static inline void js_large_note(JSRuntime *rt, JSGCObjectHeader *h);
 static void add_gc_object(JSRuntime *rt, JSGCObjectHeader *h,
                           JSGCObjectTypeEnum type);
 static void remove_gc_object(JSGCObjectHeader *h);
@@ -4832,7 +4835,7 @@ static bool js_huge_drop(JSRuntime *rt, void *p)
     uint32_t i;
 
     for (i = 0; i < s->huge_n; i++)
-        if (s->huge[i].p == (uintptr_t)p) {
+        if ((s->huge[i].p & ~(uintptr_t)1) == (uintptr_t)p) {
             size_t size = s->huge[i].size;
 
             s->huge[i] = s->huge[--s->huge_n];
@@ -4840,7 +4843,65 @@ static bool js_huge_drop(JSRuntime *rt, void *p)
         }
     return false;
 }
+#define JS_LISTED(s, size) ((s)->listed || (size) > ((size_t)1 << 20))
+static inline uint32_t js_large_hash(uintptr_t p) { return (uint32_t)((p >> 4) * 0x9E3779B1u) ^ (uint32_t)(p >> 21); }
+static bool js_large_has(const JSArenaState *s, uintptr_t p)
+{
+    uint32_t i;
+
+    if (s->large_cap == 0)
+        return false;
+    for (i = js_large_hash(p) & (s->large_cap - 1); s->large[i] != 0; i = (i + 1) & (s->large_cap - 1))
+        if (s->large[i] == p)
+            return true;
+    return false;
+}
+static no_inline void js_large_add(JSArenaState *s, uintptr_t p)
+{
+    uint32_t i, k;
+
+    if (s->large_n * 2 >= s->large_cap) {
+        uint32_t cap = s->large_cap ? s->large_cap * 2 : 64;
+        uintptr_t *t = __builtin_calloc(cap, sizeof(*t));
+
+        if (t == NULL)
+            return;                             /* what it holds is taken to be held from outside then */
+        for (k = 0; k < s->large_cap; k++) {
+            if (s->large[k] == 0)
+                continue;
+            for (i = js_large_hash(s->large[k]) & (cap - 1); t[i] != 0; i = (i + 1) & (cap - 1));
+            t[i] = s->large[k];
+        }
+        __builtin_free(s->large);
+        s->large = t;
+        s->large_cap = cap;
+    }
+    for (i = js_large_hash(p) & (s->large_cap - 1); s->large[i] != 0; i = (i + 1) & (s->large_cap - 1))
+        if (s->large[i] == p)
+            return;
+    s->large[i] = p;
+    s->large_n++;
+}
+static no_inline void js_large_remove(JSArenaState *s, uintptr_t p)
+{
+    uint32_t m = s->large_cap - 1, i, k;
+
+    if (!js_large_has(s, p))
+        return;
+    for (i = js_large_hash(p) & m; s->large[i] != p; i = (i + 1) & m);
+    /* those behind it move up, unless that is before their place */
+    for (k = (i + 1) & m; s->large[k] != 0; k = (k + 1) & m)
+        if (((k - js_large_hash(s->large[k])) & m) >= ((k - i) & m)) {
+            s->large[i] = s->large[k];
+            i = k;
+        }
+    s->large[i] = 0;
+    s->large_n--;
+}
+#define js_large_gone(rt, b) do { if (unlikely((b)->gc_obj_type != JS_GC_OBJ_NONE) && (rt)->arena_state.listed) js_large_remove(&(rt)->arena_state, (uintptr_t)(b)->user_data); } while (0)
 #else
+#define JS_LISTED(s, size) false
+#define js_large_gone(rt, b) ((void)0)
 #define js_reg_add(s, base, arenas) ((void)0)
 #define js_reg_drop(rt, base) free(base)
 #define js_huge_add(s, p, size) ((void)0)
@@ -4901,7 +4962,7 @@ static JSArena *js_arena_mem_new(JSRuntime *rt, size_t size)
 #if JS_ARENA_REGIONS
     JSArenaState *s = &rt->arena_state;
 
-    if (s->regions_on && (s->n_plain >= JS_REGION_AFTER || JS_ALL_REGIONS(s))) {
+    if (s->regions_on && (s->n_plain >= JS_REGION_AFTER)) {
         ar = js_region_take(rt);
         if (ar) {
             ar->in_region = 1;
@@ -4913,6 +4974,10 @@ static JSArena *js_arena_mem_new(JSRuntime *rt, size_t size)
     if (ar) {
         ar->in_region = 0;
 #if JS_ARENA_REGIONS
+#if JS_GC_READER
+        if (s->listed)
+            js_huge_add(s, (uint8_t *)ar + 1, size);
+#endif
         s->n_plain++;
 #endif
     }
@@ -4929,7 +4994,8 @@ static void js_arena_mem_free(JSRuntime *rt, JSArena *ar)
     }
     rt->arena_state.n_plain--;
 #endif
-    rt->mf.js_free(rt->malloc_state.opaque, ar);
+    if (!js_huge_drop(rt, ar))
+        rt->mf.js_free(rt->malloc_state.opaque, ar);
 }
 
 static no_inline JSArena *arena_new(JSRuntime *rt, int block_size_idx)
@@ -5071,7 +5137,7 @@ static JSMallocBlockHeader *big_malloc(JSRuntime *rt, size_t size)
 
     if (size > JS_BIG_MAX || !s->regions_on)
         return NULL;
-    if (s->big_plain < JS_BIG_AFTER && !JS_ALL_REGIONS(s)) {
+    if (s->big_plain < JS_BIG_AFTER) {
         s->big_plain += size;
         return NULL;
     }
@@ -5227,7 +5293,7 @@ static no_inline void *arena_malloc_large(JSRuntime *rt, size_t size)
     if (!b)
         return NULL;
     js_heap_note(b, sizeof(JSMallocBlockHeader) + size);
-    if (size > ((size_t)1 << 20))
+    if (JS_LISTED(&rt->arena_state, size))
         js_huge_add(&rt->arena_state, b, sizeof(JSMallocBlockHeader) + size);
     b->u.block_idx = JS_ARENA_FREE_NIL;
     b->block_size_idx = idx;
@@ -5251,7 +5317,7 @@ static no_inline void *arena_calloc_large(JSRuntime *rt, size_t size)
     if (!b)
         return NULL;
     js_heap_note(b, sizeof(JSMallocBlockHeader) + size);
-    if (size > ((size_t)1 << 20))
+    if (JS_LISTED(&rt->arena_state, size))
         js_huge_add(&rt->arena_state, b, sizeof(JSMallocBlockHeader) + size);
     b->u.block_idx = JS_ARENA_FREE_NIL;
     b->block_size_idx = 0xff; /* fail safe */
@@ -5347,9 +5413,13 @@ static void js_arena_free(JSRuntime *rt, void *ptr)
             /* nothing to do */
 #if JS_ARENA_REGIONS
         } else if (b->block_size_idx == JS_BIG_IDX) {
+            js_large_gone(rt, b);
+            b->gc_obj_type = JS_GC_OBJ_NONE;
             big_free(rt, b);
 #endif
         } else {
+            js_large_gone(rt, b);
+            b->gc_obj_type = JS_GC_OBJ_NONE;
             GC_TRACE(rt, GT_SYSTEM);
             if (!js_huge_drop(rt, b))
                 rt->mf.js_free(rt->malloc_state.opaque, b);
@@ -5518,7 +5588,7 @@ static void *js_arena_realloc(JSRuntime *rt, void *ptr, size_t size)
                     return NULL;
                 js_huge_drop(rt, b);    /* only its entry: no walk is on */
             }
-            if (size > ((size_t)1 << 20))
+            if (JS_LISTED(&rt->arena_state, size))
                 js_huge_add(&rt->arena_state, nb, sizeof(JSMallocBlockHeader) + size);
             js_heap_note(nb, sizeof(JSMallocBlockHeader) + size);
             nb->u.block_idx = JS_ARENA_FREE_NIL;
@@ -8169,6 +8239,7 @@ void JS_FreeRuntime(JSRuntime *rt)
 #if JS_GC_READER
     __builtin_free(rt->arena_state.reg);
     __builtin_free(rt->arena_state.huge);
+    __builtin_free(rt->arena_state.large);
     if (rt->gcw != NULL)
         gcw_unref(rt->gcw);
 #endif
@@ -13532,6 +13603,7 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
            the memcpy above did not carry them: transfer them explicitly */
         JS_REF_COUNT(sh) = JS_REF_COUNT(old_sh);
         JS_GC_TYPE(sh) = JS_GC_TYPE(old_sh);
+        js_large_note(ctx->rt, &sh->header);
         JS_GC_MARK(sh) = JS_GC_MARK(old_sh);
         JS_GC_NOTRACE(sh) = 0; /* shapes are never untraced */
     sh->noenum_gen = 0;
@@ -13616,6 +13688,7 @@ static int compact_properties(JSContext *ctx, JSObject *p)
        memcpy above did not carry them: transfer them explicitly */
     JS_REF_COUNT(sh) = JS_REF_COUNT(old_sh);
     JS_GC_TYPE(sh) = JS_GC_TYPE(old_sh);
+    js_large_note(ctx->rt, &sh->header);
     JS_GC_MARK(sh) = JS_GC_MARK(old_sh);
     JS_GC_NOTRACE(sh) = 0; /* shapes are never untraced */
     sh->noenum_gen = 0;
@@ -17374,9 +17447,11 @@ static void js_free_value_rt_slow(JSRuntime *rt, JSValue v)
                 break;
             }
 #endif
-            if (rt->gc_phase != JS_GC_PHASE_REMOVE_CYCLES) {
+            /* A full collection has all garbage on its list, so what loses its last reference meanwhile is on it as well. A group that the reader suggested
+               may hold the last reference to something that the reader took to be in use. */
+            if (rt->gc_phase != JS_GC_PHASE_REMOVE_CYCLES || unlikely(rt->gcw_frees && !JS_GC_MARK(p))) {
                 list_del(&p->link);
-                if (rt->gcp.on && rt->drc_in_reconcile) {
+                if (rt->gcp.on && (rt->drc_in_reconcile || rt->gcw_frees)) {
                     /* it may wait for a later piece: no weak reference may find it then */
                     list_add(&p->link, &rt->gcp.dying);
                     if (tag == JS_TAG_OBJECT && unlikely(((JSObject *)p)->has_weak_ref))
@@ -17447,6 +17522,15 @@ void JS_FreeValue(JSContext *ctx, JSValue v)
 
 /* garbage collection */
 
+/* An object that has a type now: if it is in a large block it is written down for the reader, which finds the others by themselves. */
+static inline void js_large_note(JSRuntime *rt, JSGCObjectHeader *h)
+{
+#if JS_GC_READER
+    if (unlikely(js_rc(h)->block_size_idx >= JS_ARENA_BLOCK_SIZE_COUNT) && rt->arena_state.listed)
+        js_large_add(&rt->arena_state, (uintptr_t)h);
+#endif
+}
+
 static void add_gc_object(JSRuntime *rt, JSGCObjectHeader *h,
                           JSGCObjectTypeEnum type)
 {
@@ -17454,6 +17538,7 @@ static void add_gc_object(JSRuntime *rt, JSGCObjectHeader *h,
     JS_GC_TYPE(h) = type;
     JS_GC_NOTRACE(h) = 0;
     list_add_tail(&h->link, &rt->gc_obj_list);
+    js_large_note(rt, h);
 }
 
 static void remove_gc_object(JSGCObjectHeader *h)
@@ -18588,6 +18673,10 @@ static void js_run_gc1(JSRuntime *rt, bool young)
 #if JS_GC_READER
         if (rt->gcw != NULL && js_env("QJS_GC_STATS"))
             gcw_stats(rt);
+#ifdef QJS_GC_TRACE
+        if (rt->gcw != NULL && js_env("QJS_GC_READ_SETTLE"))
+            gcw_settle(rt);
+#endif
 #endif
         gcp_finish(rt);
     }
@@ -18616,6 +18705,10 @@ static void js_run_gc1(JSRuntime *rt, bool young)
         js_gc_drop_look(rt);
     if (!young || !gcp_busy(rt))
         js_gc_passes(rt, young, t0, sz0);
+#if JS_GC_READER && defined(QJS_GC_TRACE)
+    if (!young && rt->gcw != NULL && js_env("QJS_GC_READ_SETTLE"))
+        gcw_tell(rt, true);
+#endif
 #if QJS_DRC
     js_drc_unpin(rt);
     rt->zct_limit = (rt->zct_len + rt->zct_nobj) * 2;

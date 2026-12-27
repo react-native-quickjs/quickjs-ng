@@ -1,5 +1,5 @@
 // Programs that work in frames of 16.7 ms beside a heap of a given size, to see how long memory work stops them. They run in gc-run and in node:
-//   programs.js PROGRAM MB [FRAMES] [fast]       fast: no waiting for the next frame
+//   programs.js PROGRAM MB [FRAMES] [fast|paced] [bare]      fast: no waiting for the next frame; bare: without what is in use at the end, which takes two collections
 // Marks in the record of stops: 1 the heap is built, 2 a frame works, 3 it waits for the next one, 4 the end.
 "use strict";
 (function () {
@@ -248,7 +248,7 @@ function finish() {
         console.log(JSON.stringify({ program: name, mb: MB, frames, built: Math.round(built), median: +q(0.5), p99: +q(0.99), max: +q(1), missed: work.filter(t => t > 16.667).length,
                                      peakMB: Math.round(D.peakKB() / 1024), heapMB: Math.round(D.heap() / 1048576), gcs: g.length, gcmax: g.length ? +g[0].toFixed(2) : undefined,
                                      gctotal: g.length ? +g.reduce((x, y) => x + y).toFixed(1) : undefined }));
-        if (D.split) {
+        if (D.split && args[4] !== "bare") {
             globalThis.held = step;     // the program is alive while its heap is counted
             const v = D.split(), m = x => +(x / 1048576).toFixed(1);
             console.log(JSON.stringify({ split: name, inuse: m(v[0]), live: m(v[1]), dead: m(v[0] - v[1]), free: m(v[2] - v[0]), objects: m(v[3]), outside: m(v[4]), shapes: m(v[5]), strings: m(v[6]), code: m(v[7]), blocks: v[8] }));
