@@ -56,6 +56,11 @@ struct JSGCReader {
     uint8_t *special; uint32_t special_n;       /* by class: only a mark function knows what such an object holds */
     void **root; size_t root_n, root_cap;       /* what the registers held */
     void *nursery; uint32_t chunks;
+    /* What the reader writes all the time and the JS thread reads now and then: in a line of memory of its own, for `state` is read at every poll. */
+    uint8_t apart[64];
+    uint32_t beat;                              /* atomic: it counts on while it works */
+    uint64_t cycles;                            /* atomic: it has used so many */
+    uint8_t apart1[64];
     /* the reader's, for one walk */
     uint8_t *map; size_t map_size, map_at;      /* all tables by address: pages of zeros that the system gives when they are touched */
     GCWWin **top; GCWRec **recs; uintptr_t *rec_of; uint32_t rec_n;
@@ -77,13 +82,14 @@ struct JSGCReader {
     void **held; size_t held_n, held_cap;
     /* the suggestion */
     uintptr_t *res; uint32_t *start; uint32_t groups;
-    uint64_t cycles;                            /* of the reader; atomic */
     uint64_t walk_most, walk_all;
     struct { uint64_t table_most, learned_new, forgotten, learned, suspects; } told, tell;    /* for gcw_stats: `tell` is the reader's, `told` what it was after the last walk */
     /* of the JS thread alone */
     void *kept; size_t kept_n, kept_now, kept_most;     /* memory that goes when the walk has ended, linked through its first word */
     size_t base, size0, spec_at; uint32_t group_at;     /* what is taken to be alive after the last walk, and what was in use when this one began */
     size_t freed;                               /* bytes, of the garbage of this walk */
+    uint32_t beat_seen, given_row;              /* the reader's count when it was looked at; how many walks in a row were given up */
+    uint64_t beat_t, beat_look;                 /* when that count was last seen to change, and when it was last looked at */
     int32_t *rc, *out; uint32_t *of; size_t m_cap; uint32_t check_g;
     int grow, floor;                            /* a walk begins when the heap has grown by so many percent and MB */
     uint64_t t_done, t_seen, took[6];           /* when a part ended and the next began, and what each part of all walks took: see gcw_stats */
@@ -250,6 +256,7 @@ static inline GCWRec *gcw_rec(const JSGCReader *w, uintptr_t p)
 
 static inline bool gcw_cancelled(JSGCReader *w)
 {
+    __atomic_store_n(&w->beat, w->beat + 1, __ATOMIC_RELAXED);
     return w->failed || __atomic_load_n(&w->cancel, __ATOMIC_ACQUIRE) || __atomic_load_n(&w->quit, __ATOMIC_RELAXED);
 }
 
@@ -1405,7 +1412,8 @@ static no_inline void gcw_begin(JSRuntime *rt, JSGCReader *w)
     w->chunks = rt->nursery != NULL ? JS_RELAXED_LOAD(y_region_next) : 0;
     w->held_n = w->spec_at = w->freed = 0;
     w->group_at = 0;
-    w->t0 = js_cycles();
+    w->t0 = w->beat_t = w->beat_look = js_cycles();
+    w->beat_seen = __atomic_load_n(&w->beat, __ATOMIC_RELAXED);
     w->size0 = rt->malloc_state.malloc_size;
     w->walks++;
     s->walking = true;
@@ -1418,7 +1426,7 @@ static no_inline void gcw_begin(JSRuntime *rt, JSGCReader *w)
 static void gcw_end(JSRuntime *rt, JSGCReader *w)
 {
     rt->arena_state.walking = false;
-    w->kept_now = 0;
+    w->kept_now = w->given_row = 0;
     w->looked += w->walk_all;
     w->told = w->tell;
     size_t now = rt->malloc_state.malloc_size, live = w->size0 > w->freed ? w->size0 - w->freed : 0;
@@ -1446,12 +1454,26 @@ static inline size_t gcw_next(const JSGCReader *w)
     return w->again ? 0 : w->base + w->base / 100 * (size_t)w->grow + ((size_t)w->floor << 20);
 }
 
-/* The heap has doubled and the reader is not done: it may get no time of a processor. It is told to stop, which nobody waits for, and this thread looks for
-   garbage by itself, a piece at a time. */
+/* The heap has doubled and the reader is not done. If it has done nothing for a tenth of a second it gets no time of a processor: it is told to stop, which
+   nobody waits for, and this thread looks for garbage by itself, a piece at a time. That is slower than a reader that works, so one that does is never
+   given up. When nobody looked for a while, the whole process may have stood still: the time counts from now on. */
 static bool gcw_late(JSRuntime *rt) { return rt->gcw->late; }
-static bool gcw_overdue(JSRuntime *rt, const JSGCReader *w)
+static bool gcw_overdue(JSRuntime *rt, JSGCReader *w)
 {
-    return !w->late && rt->malloc_state.malloc_size > w->size0 * 2 + ((size_t)w->floor << 21);
+    size_t size = rt->malloc_state.malloc_size;
+    uint32_t beat;
+    uint64_t t;
+
+    if (w->late || size <= w->size0 * 2 + ((size_t)w->floor << 21))
+        return false;
+    beat = __atomic_load_n(&w->beat, __ATOMIC_RELAXED);
+    t = js_cycles();
+    if (beat != w->beat_seen || t - w->beat_look > 150000000) {
+        w->beat_seen = beat;
+        w->beat_t = t;
+    }
+    w->beat_look = t;
+    return t - w->beat_t > 300000000;
 }
 
 /* At a poll or when the program is idle: whether this thread has something to do now, for the reader has ended a part or the heap has grown enough for a walk. The
@@ -1523,6 +1545,10 @@ static void gcw_in_reconcile(JSRuntime *rt)
     state = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);       /* once: it changes at any time */
     switch (state) {
     case GCW_IDLE:
+        /* A reader that was given up and has answered has a processor again: the search on this thread is left. Not when that happens again and again, or
+           nothing would ever be found. */
+        if (w->late && w->started && w->given_row == 1)
+            gcp_give_up(rt);
         if (rt->gcp.phase != GCP_IDLE)
             break;
         w->late = !w->started && w->late;       /* the search on this thread has ended */
@@ -1593,6 +1619,7 @@ static void gcw_in_reconcile(JSRuntime *rt)
         } else if (gcw_overdue(rt, w)) {
             w->late = true;
             w->given_up++;
+            w->given_row++;
             __atomic_store_n(&w->cancel, 1, __ATOMIC_RELEASE);
             sem_post(&w->wake);
         }
