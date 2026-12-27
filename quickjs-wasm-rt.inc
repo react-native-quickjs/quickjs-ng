@@ -2546,7 +2546,21 @@ static uint64_t JJ_CC jwh_CAUGHT(JWInstance *in, uint32_t tag, uint32_t want)
     }
     return jw_take_exn(in, (int)want, tag != 0 ? in->results : NULL, 2);
 }
-static void JJ_CC jwh_RAISE(JWInstance *in) { jw_raise(in->own->ctx->rt, __builtin_frame_address(0)); }
+
+/* A helper that throws: `jwh_NAME` does what `at_NAME` does with `f`, the frame that is linked to the one of compiled code. That is the helper's own
+   frame. On Windows the frames of C functions are not linked, so one is made in front of it. */
+#if JJ_HOST_STUB
+#define JW_THROWS(name) \
+static __attribute__((naked, noinline)) void JJ_CC jwh_##name(JWInstance *in, uint64_t v) \
+{ \
+    __asm__ volatile("pushq %%rbp\n\tmovq %%rsp, %%rbp\n\tmovq %%rsp, %%rdx\n\tcallq %P0\n\tud2" :: "i"(at_##name)); \
+}
+#else
+#define JW_THROWS(name) static void JJ_CC jwh_##name(JWInstance *in, uint64_t v) { at_##name(in, v, __builtin_frame_address(0)); }
+#endif
+
+static void JJ_CC at_RAISE(JWInstance *in, uint64_t v, void **f) { jw_raise(in->own->ctx->rt, f); }
+JW_THROWS(RAISE)
 
 /* Set the exception of an exnref that is not null. */
 static void jw_throw_exn(JSContext *ctx, uint64_t v)
@@ -2572,18 +2586,20 @@ static void jw_throw_new(JWInstance *in, uint32_t i, const uint64_t *v, uint32_t
 }
 
 /* The values are where results are. */
-static void JJ_CC jwh_THROW(JWInstance *in, uint32_t i)
+static void JJ_CC at_THROW(JWInstance *in, uint64_t tag, void **f)
 {
-    jw_throw_new(in, i, in->results, 2);
-    jw_raise(in->own->ctx->rt, __builtin_frame_address(0));
+    jw_throw_new(in, (uint32_t)tag, in->results, 2);
+    jw_raise(in->own->ctx->rt, f);
 }
-static void JJ_CC jwh_THROW_REF(JWInstance *in, uint64_t v)
+JW_THROWS(THROW)
+static void JJ_CC at_THROW_REF(JWInstance *in, uint64_t v, void **f)
 {
     if (v == 0)
         jw_trap(in, JWTR_NULL);
     jw_throw_exn(in->own->ctx, v);
-    jw_raise(in->own->ctx->rt, __builtin_frame_address(0));
+    jw_raise(in->own->ctx->rt, f);
 }
+JW_THROWS(THROW_REF)
 
 /* A call through a table finds a function with another type than `type` of the module, which may have subtypes. */
 static void JJ_CC jwh_CHECK_SIG(JWInstance *in, JWFunc *f, uint32_t type)
