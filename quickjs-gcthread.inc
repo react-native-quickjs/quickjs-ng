@@ -1684,6 +1684,14 @@ static void gcw_arm(JSRuntime *rt, JSGCReader *w)
     __atomic_store_n(&w->state, GCW_ARMED, __ATOMIC_RELEASE);
 }
 
+/* Whether the member `t` was not used since it was armed. One that was may be gone, and its header be anything: only the table knows. */
+static inline bool gcw_untouched(JSGCReader *w, uintptr_t t)
+{
+    GCWRec *r = gcw_rec(w, t & ~(uintptr_t)7);
+
+    return !w->off[gcw_index(r, GCW_BIT(t & ~(uintptr_t)7))];
+}
+
 /* Whether a class has a mark function of the host. It may move a reference from one of its objects to another without telling anybody: all are copied in one stop. */
 static inline bool gcw_of_host(JSRuntime *rt, const GCWSpec *s)
 {
@@ -1699,17 +1707,15 @@ static void gcw_copy_members(JSRuntime *rt, JSGCReader *w)
     if (w->spec_at == 0) {
         w->held_n = 0;
         for (i = 0; i < w->spec_n; i++)
-            if (JS_GC_ENROLLED((void *)(w->spec[i].p & ~(uintptr_t)7)) && gcw_of_host(rt, &w->spec[i])) {
+            if (gcw_untouched(w, w->spec[i].p) && gcw_of_host(rt, &w->spec[i])) {
                 gcw_copy_object(rt, w, &w->spec[i]);
                 w->spec[i].p = 0;
             }
     }
     for (; w->spec_at < w->spec_n; w->spec_at++) {
-        void *p = (void *)(w->spec[w->spec_at].p & ~(uintptr_t)7);
-
         if ((w->spec_at & 15) == 15 && gcp_over(rt))
             return;
-        if (p != NULL && JS_GC_ENROLLED(p))
+        if (w->spec[w->spec_at].p != 0 && gcw_untouched(w, w->spec[w->spec_at].p))
             gcw_copy_object(rt, w, &w->spec[w->spec_at]);
     }
     w->copied += w->spec_n;
