@@ -3271,7 +3271,7 @@ struct JSObject {
     uint8_t free_mark : 1; /* only used when freeing objects with cycles */
     uint8_t is_exotic : 1; /* true if object has exotic property handlers */
     uint8_t fast_array : 1; /* true if u.array is used for get/put (for JS_CLASS_ARRAY, JS_CLASS_ARGUMENTS, JS_CLASS_MAPPED_ARGUMENTS and typed arrays) */
-    uint8_t holey : 1;
+    uint8_t holey : 1; /* of an array; of an error: WebAssembly does not catch it (js_wasm_set_trap) */
     uint8_t is_constructor : 1; /* true if object is a constructor function */
     uint8_t is_uncatchable_error : 1; /* if true, error is not catchable; of an object that is no error: its prototype is fixed (JS_SetImmutablePrototype) */
     uint8_t tmp_mark : 1; /* used in JS_WriteObjectRec() */

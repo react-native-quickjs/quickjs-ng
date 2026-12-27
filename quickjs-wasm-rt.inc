@@ -485,16 +485,16 @@ static __attribute__((noreturn)) void jw_unwind(JSRuntime *rt)
     js_wasm_unwind(rt->wasm->sp);
 }
 
-/* The error of a trap, or of a stack that is full: no code of WebAssembly catches it, also when it comes back through JavaScript. An error object
-   has a value that nothing else uses. */
+/* The error of a trap, or of a stack that is full: no code of WebAssembly catches it, also when it comes back through JavaScript. It is marked
+   by a flag that only arrays have a use for. */
 static void js_wasm_set_trap(JSValueConst err)
 {
     if (JS_GetClassID(err) == JS_CLASS_ERROR)
-        JS_VALUE_GET_OBJ(err)->u.object_data = JS_TRUE;
+        JS_VALUE_GET_OBJ(err)->holey = 1;
 }
 static int jw_never_caught(JSValueConst err)
 {
-    return JS_GetClassID(err) == JS_CLASS_ERROR && (JS_IsUncatchableError(err) || JS_IsBool(JS_VALUE_GET_OBJ(err)->u.object_data));
+    return JS_GetClassID(err) == JS_CLASS_ERROR && (JS_IsUncatchableError(err) || JS_VALUE_GET_OBJ(err)->holey);
 }
 
 /* Where an exception goes that a call throws which returns to `ret`: the call has an instruction behind it that says so (ja_wpad), or NULL. */
