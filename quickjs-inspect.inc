@@ -2211,10 +2211,16 @@ static bool insp_generator_started(const JSObject *p)
         p->u.async_generator_data->state != JS_ASYNC_GENERATOR_STATE_SUSPENDED_START;
 }
 
-static bool insp_generator_runs(const JSObject *p)
+/* An async one that waits is suspended, though its state says that it executes. */
+static bool insp_generator_runs(const JSRuntime *rt, const JSObject *p)
 {
-    return p->class_id == JS_CLASS_GENERATOR ? p->u.generator_data->state == JS_GENERATOR_STATE_EXECUTING :
-        p->u.async_generator_data->state == JS_ASYNC_GENERATOR_STATE_EXECUTING;
+    if (p->class_id == JS_CLASS_GENERATOR)
+        return p->u.generator_data->state == JS_GENERATOR_STATE_EXECUTING;
+    if (p->u.async_generator_data->state == JS_ASYNC_GENERATOR_STATE_EXECUTING)
+        for (const JSStackFrame *sf = rt->current_stack_frame; sf != NULL; sf = sf->prev_frame)
+            if (sf == &p->u.async_generator_data->func_state.frame)
+                return true;
+    return false;
 }
 
 bool JS_GetDebugLocation(JSContext *ctx, JSValueConst v, uint32_t *pscript, int *pline, int *pcol)
@@ -2342,7 +2348,7 @@ JSValue JS_GetDebugInternals(JSContext *ctx, JSValueConst v)
 
         if (p->class_id == JS_CLASS_GENERATOR ? p->u.generator_data == NULL : p->u.async_generator_data == NULL)
             break;
-        r |= insp_add2(ctx, list, &n, "[[GeneratorState]]", JS_NewString(ctx, s == NULL ? "closed" : insp_generator_runs(p) ? "running" : "suspended"));
+        r |= insp_add2(ctx, list, &n, "[[GeneratorState]]", JS_NewString(ctx, s == NULL ? "closed" : insp_generator_runs(ctx->rt, p) ? "running" : "suspended"));
         if (s != NULL) {
             /* the function takes the global object for a missing receiver when it asks for it */
             const JSFunctionBytecode *b = insp_code_of(JS_VALUE_GET_OBJ(s->frame.cur_func));
