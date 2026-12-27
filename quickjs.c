@@ -70119,11 +70119,21 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                 js_parse_error(s, "'let' is not a valid lexical identifier");
                 goto var_error;
             }
-            int using_method_idx = -1;
+            int using_method_idx = -1, using_value_idx = -1;
+            /* A variable of a module can be exported, so it is a variable of the module like the others, and what is disposed is a
+               hidden one with the same value. */
+            bool module_using = tok == TOK_USING && fd->module && fd->scope_level == fd->body_scope;
             if (next_token(s))
                 goto var_error;
-            if (js_define_var(s, name, tok))
+            if (js_define_var(s, name, module_using ? TOK_CONST : tok))
                 goto var_error;
+            if (module_using) {
+                using_value_idx = add_scope_var(ctx, fd, JS_ATOM__using_dispose_, JS_VAR_USING);
+                if (using_value_idx < 0)
+                    goto var_error;
+                fd->vars[using_value_idx].is_lexical = 1;
+                fd->vars[using_value_idx].is_const = 1;
+            }
             if (tok == TOK_USING) {
                 /* Allocate a paired hidden local for the cached dispose
                    method. Must be allocated immediately after the value
@@ -70202,6 +70212,11 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                            atom name don't collide. */
                         emit_op(s, OP_put_loc);
                         emit_u16(s, using_method_idx);
+                        if (module_using) {
+                            emit_op(s, OP_dup);
+                            emit_op(s, OP_put_loc);
+                            emit_u16(s, using_value_idx);
+                        }
                     }
 
                     init = (tok == TOK_CONST || tok == TOK_LET || tok == TOK_USING);
