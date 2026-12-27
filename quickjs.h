@@ -1081,6 +1081,8 @@ JS_EXTERN int JS_AddIntrinsicWeakRef(JSContext *ctx);
 JS_EXTERN int JS_AddPerformance(JSContext *ctx);
 JS_EXTERN int JS_AddIntrinsicDOMException(JSContext *ctx);
 JS_EXTERN int JS_AddIntrinsicAToB(JSContext *ctx);
+/* The function structuredClone. JS_NewContext adds it. */
+JS_EXTERN int JS_AddIntrinsicStructuredClone(JSContext *ctx);
 #if defined(QJS_WASM) && QJS_WASM
 /* The object WebAssembly. JS_NewContext adds it. */
 JS_EXTERN int JS_AddIntrinsicWebAssembly(JSContext *ctx);

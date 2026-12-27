@@ -532,7 +532,7 @@ target_compile_definitions(embed-test PRIVATE ${qjs_defines})
 target_link_libraries(embed-test PRIVATE qjs)
 
 if(QJS_EMBED)
-    foreach(name embed-host embed-mem)
+    foreach(name embed-host embed-mem embed-texts)
         add_executable(${name}-test tests/${name}.c)
         target_compile_definitions(${name}-test PRIVATE ${qjs_defines})
         target_link_libraries(${name}-test PRIVATE qjs Threads::Threads)

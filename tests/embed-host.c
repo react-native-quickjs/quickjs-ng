@@ -676,6 +676,7 @@ static void errors(void)
     JS_FreeValue(ctx, f);
     RUN("var u; try { u.a.b } catch (e) { e.message }", "Cannot read properties of undefined (reading 'a')");
     RUN("try { ({}).f() } catch (e) { e.message }", "(intermediate value).f is not a function");
+    RUN("globalThis.tag = () => 1; try { tag`x`() } catch (e) { e.message }", "tag(...) is not a function");
     RUN("var obj = {}; try { obj.a.b() } catch (e) { e.message }", "Cannot read properties of undefined (reading 'b')");
     RUN("try { missing } catch (e) { e.name + ': ' + e.message }", "ReferenceError: missing is not defined");
     RUN("Error.prepareStackTrace = (e, sites) => sites.map((c) => c.getFunctionName() + ':' + c.getLineNumber()).join(); (function here() { return new Error().stack })()", "here:1,null:1");

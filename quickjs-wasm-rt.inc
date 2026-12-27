@@ -3944,6 +3944,20 @@ static JSValue js_wasm_module_ctor(JSContext *ctx, JSValueConst new_target, int 
     return v;
 }
 
+/* Another object of the same module; undefined if `v` is none. */
+static JSValue js_wasm_clone_module(JSContext *ctx, JSValueConst v)
+{
+    JWModule *m = ctx->rt->wasm != NULL ? JS_GetOpaque(v, ctx->rt->wasm->cls[JO_MODULE]) : NULL;
+    JSValue to;
+
+    if (m == NULL)
+        return JS_UNDEFINED;
+    to = jw_object(ctx, JS_UNDEFINED, JO_MODULE, m);
+    if (!JS_IsException(to))
+        m->refs++;
+    return to;
+}
+
 static JSValue jw_name(JSContext *ctx, const JWModule *m, JWName n) { return JS_NewStringLen(ctx, (const char *)m->bytes + n.off, n.len); }
 
 /* Takes the value, also one that could not be made. */

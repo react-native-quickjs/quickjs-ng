@@ -112,6 +112,7 @@ for name in "$@"; do
             basic -x tests/embed-excluded.txt
             run "interface for hosts" "$b/embed-host-test$exe"
             run "memory, calls and WebAssembly of hosts" "$b/embed-mem-test$exe"
+            run "texts of errors" "$b/embed-texts-test$exe"
             [ "$name" != embed ] || run "JIT, in every mode" env FEW=1 JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes";;
         *) basic;;
     esac

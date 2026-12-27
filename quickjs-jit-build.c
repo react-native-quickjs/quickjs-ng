@@ -6137,6 +6137,9 @@ static void translate(JB *jb, Inst *in, const JIns *s)
     case ROP_to_propkey:
         if (!(jj_at(jb->g, REG(v[1]))->type & ~(JT_INT | JT_STR)) && jj_at(jb->g, REG(v[1]))->rep != R_F64) {
             SETR(v[0], REG(v[1]));
+        } else if (!jb->effect && !(jb->inst->fn->fb[jb->pc] & (JF_NONNUM | JF_SHAPE | JF_TYPE)) && may_be(jb, REG(v[1]), JT_STR)) {
+            /* mostly a string, which is a key as it is */
+            SETR(v[0], jb_check(jb, J_CHECK_TEXT, R_TAG, JT_STR, jb_tag(jb, REG(v[1])), JN_NONE, 0, JX_TYPE));
         } else {
             args[0] = REG(v[1]);
             SETR(v[0], jb_call(jb, J_CALL_H, JH_TO_PROPKEY, R_TAG, JT_ANY, 1, args));

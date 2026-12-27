@@ -2977,7 +2977,7 @@ static JSValue JJ_CC jh_delete(JSContext *ctx, JSValue o, JSValue k)
 
 static JSValue JJ_CC jh_to_object(JSContext *ctx, JSValue v)
 {
-    return JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT ? v : jit_out(ctx, JS_ToObject(ctx, v));
+    return JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT ? v : jit_out(ctx, js_pattern_object(ctx, v));
 }
 
 static JSValue JJ_CC jh_to_propkey(JSContext *ctx, JSValue v)
