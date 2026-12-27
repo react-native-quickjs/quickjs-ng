@@ -9,9 +9,12 @@ if [ "$1" = --one ]; then
     name=$(basename "$js" .js)
     QJS_JIT_MODE=off "$qjs" $as "$js" > "$dir/$name.off" 2>&1 || { echo "FAIL $name: the interpreter itself"; exit 1; }
     bad=0
+    rm -f "$dir/$name.code"           # what an earlier engine saved
     set -- "QJS_JIT_MODE=base" "QJS_JIT_SYNC=1 QJS_JIT_VERIFY=1" "QJS_JIT_SYNC=1 QJS_JIT_EXIT_EVERY=7"
     [ -n "$FEW" ] || set -- "QJS_JIT_MODE=base" "QJS_JIT_SYNC=1 QJS_JIT_VERIFY=1" "QJS_JIT_SYNC=0" "QJS_JIT_SYNC=1 QJS_JIT_EXIT_EVERY=7" "QJS_JIT_SYNC=1 QJS_JIT_EXIT_EVERY=101" "QJS_JIT_SYNC=1 QJS_JIT_EXIT_EVERY=6 QJS_JIT_TICK=1" \
-        "QJS_JIT_SYNC=1 QJS_JIT_VERIFY=1 QJS_JIT_SHOWN=1" "QJS_JIT_SYNC=1 QJS_JIT_TICK=5" "QJS_JIT_SYNC=1 QJS_JIT_TICK=17"
+        "QJS_JIT_SYNC=1 QJS_JIT_VERIFY=1 QJS_JIT_SHOWN=1" "QJS_JIT_SYNC=1 QJS_JIT_TICK=5" "QJS_JIT_SYNC=1 QJS_JIT_TICK=17" \
+        "QJS_JIT_SYNC=1 QJS_JIT_KEEP=$dir/$name.code" "QJS_JIT_SYNC=1 QJS_JIT_KEPT=$dir/$name.code" \
+        "QJS_JIT_SYNC=1 QJS_JIT_KEPT=$dir/$name.code QJS_JIT_KEPT_ONLY=1"
     for mode in "$@"; do
         env $mode "$qjs" $as "$js" > "$dir/$name.out" 2>&1
         rc=$?
