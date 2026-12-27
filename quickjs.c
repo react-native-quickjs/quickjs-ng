@@ -7066,10 +7066,12 @@ static void y_nursery_free(JSRuntime *rt)
         gone = (YChunk *)c->scan;
         if (c->live)
             memset(Y_OCC_OF(c), 0, sizeof(YOcc));
+        /* Nothing of the cells may be left: the next runtime counts its epochs from the start too, and would take an old cell for one of its own.
+           Linux gets the memory back and gives a zeroed page when the chunk is used again; another system may give the page with what was in it. */
 #if JS_HAVE_MMAP && defined(__linux__)
-        /* The system gets the memory back, and gives a zeroed page when the chunk is used again. Another system may keep what was in it: the
-           fields that count are cleared below in any case. */
         madvise(c, y_chunk_sz, MADV_DONTNEED);
+#else
+        memset((uint8_t *)c + 64, 0, y_chunk_sz - 64);
 #endif
         c->live = 0; c->ymode = 0; c->rec = 0;
         c->nur = NULL;
