@@ -925,6 +925,7 @@ struct JSRuntime {
         uint64_t spent;                 /* and what the searches took, wherever they ran */
         struct GCMember **seg;          /* the table, in blocks */
         uint32_t nseg, cseg, n, at, pending;
+        uint32_t found, found0;         /* members that turned out to be live, and how many there were when this pass of SCAN began */
         uint32_t young_max;             /* so many objects does a young collection look at */
         struct list_head todo, garbage, shapes, shells, dying;
         JSValue *dead;                  /* and dying: nothing refers to them, they wait to be freed */

@@ -48,6 +48,7 @@ static no_inline void gcp_touch(JSRuntime *rt, JSGCObjectHeader *p)
     JS_GC_MARK(p) = 1;
     m->rc = (int32_t)rt->gcp.pending;
     rt->gcp.pending = i + 1;
+    rt->gcp.found++;
 }
 
 /* `p`, which nothing may refer to any more, is about to be found by its hash or through a weak reference: true if it is too late for that. */
@@ -591,6 +592,14 @@ static void gcp_step1(JSRuntime *rt)
             GCMember *m;
 
             if (rt->gcp.at == rt->gcp.n) {
+                /* A member that was passed as dead can have got two references since and have lost its old one, all from something that was found to be live only after that.
+                   Its count never fell to zero, so nobody noticed. But it has a count now, so the pass is repeated until one has found nothing. Then nothing that lives is
+                   left: when that pass began, the first such member on the way from outside had a count, or references from outside, and the pass would have found it. */
+                if (rt->gcp.found != rt->gcp.found0) {
+                    rt->gcp.found0 = rt->gcp.found;
+                    rt->gcp.at = 0;
+                    break;
+                }
                 if (unlikely(gcp_check_on > 0))
                     gcp_check(rt);
                 rt->gcp.phase = GCP_RESTORE;
@@ -780,6 +789,7 @@ static void gcp_in_reconcile(JSRuntime *rt)
         gcp_dead_free(rt);
     if (rt->gcp.phase == GCP_T0) {
         rt->gcp.phase = GCP_SCAN;
+        rt->gcp.found0 = rt->gcp.found;
         rt->gcp.at = 0;
     }
     rt->drc_in_reconcile = 0;
