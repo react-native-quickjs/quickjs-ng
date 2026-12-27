@@ -319,7 +319,7 @@ typedef struct JSJit {
     pthread_mutex_t lock;
     pthread_cond_t wake;
     uint8_t threaded, quit, sync;
-    volatile int ndone;
+    int ndone;                  /* written with the lock held, and read without it to see whether a look is worth it */
     JJArena rx_arena;               /* regexps are compiled on the engine's thread */
     struct JSJitRx *rx_tab[JIT_RX_SLOTS], *rx_dead;
     JSShape *held[JIT_HELD];        /* shapes given to nursery objects, which do not count them, at the time held_at: see jit_hold_shape */
@@ -3240,7 +3240,7 @@ static int js_jit_on_poll(JSContext *ctx)
     }
 #endif
     ctx->interrupt_counter = tick - tick / 8 + (int)((J->rnd >> 16) % (tick / 4));
-    if (QJS_JIT_AHEAD ? J->ndead : J->ndone || J->ndead)
+    if (QJS_JIT_AHEAD ? J->ndead : JS_RELAXED_LOAD(J->ndone) != 0 || J->ndead)
         js_jit_job_poll(J);
 #ifdef QJS_GC_STRESS
     return 0;

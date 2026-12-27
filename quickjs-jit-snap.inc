@@ -2271,7 +2271,7 @@ static void *js_jit_thread(void *arg)
         for (p = &J->done; *p != NULL; p = &(*p)->next)
             ;
         *p = job;
-        J->ndone++;
+        JS_RELAXED_STORE(J->ndone, J->ndone + 1);
     }
     pthread_mutex_unlock(&J->lock);
     return NULL;
@@ -2611,13 +2611,13 @@ static void js_jit_finish(JSRuntime *rt, JSJitJob *job)
 /* At a poll: put finished code in place, free code nobody runs any more. */
 static void js_jit_job_poll(JSJit *J)
 {
-    if (J->ndone) {
+    if (JS_RELAXED_LOAD(J->ndone) != 0) {
         JSJitJob *l;
 
         pthread_mutex_lock(&J->lock);
         l = J->done;
         J->done = NULL;
-        J->ndone = 0;
+        JS_RELAXED_STORE(J->ndone, 0);
         pthread_mutex_unlock(&J->lock);
         while (l != NULL) {
             JSJitJob *next = l->next;
