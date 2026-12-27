@@ -4584,6 +4584,8 @@ static inline void *arena_get_block(JSArena *ar, unsigned int idx,
     return ar->blocks + (size_t)idx * block_size;
 }
 
+#include "quickjs-gctrace.inc"
+
 /* The span of addresses the allocator has ever returned a block from, so the native-stack scan can skip a word that cannot point into a heap block
    (a return address, a stack address, a small integer). A block only ever lies inside it. */
 static uintptr_t js_heap_lo = ~(uintptr_t)0, js_heap_hi;
@@ -4673,6 +4675,7 @@ static JSArena *js_arena_mem_new(JSRuntime *rt, size_t size)
 
 static void js_arena_mem_free(JSRuntime *rt, JSArena *ar)
 {
+    GC_TRACE(rt, GT_SYSTEM);
 #if JS_ARENA_REGIONS
     if (ar->in_region) {
         js_region_give(rt, ar);
@@ -5088,6 +5091,7 @@ static void js_arena_free(JSRuntime *rt, void *ptr)
             big_free(rt, b);
 #endif
         } else {
+            GC_TRACE(rt, GT_SYSTEM);
             rt->mf.js_free(rt->malloc_state.opaque, b);
         }
     } else {
@@ -5111,6 +5115,7 @@ static void js_arena_free(JSRuntime *rt, void *ptr)
 /* Give the cached blocks back to their arenas (their accounting was released when they were cached). */
 static void js_blk_cache_flush(JSRuntime *rt)
 {
+    GC_TRACE(rt, GT_SYSTEM);
     JSArenaState *s = &rt->arena_state;
     int i;
 
@@ -5486,6 +5491,12 @@ void *js_realloc_rt(JSRuntime *rt, void *ptr, size_t size)
     if (s->malloc_size + size - old_size > s->malloc_limit - 1 && !JS_LIMIT_MOVES(rt, size))
         return NULL;
 
+#if QJS_GC_TRACE
+    if (old_size >= 65536) {
+        GC_TRACE(rt, GT_COPY);
+        ptr = js_arena_realloc(rt, ptr, size);
+    } else
+#endif
     ptr = js_arena_realloc(rt, ptr, size);
     if (!ptr)
         return NULL;
@@ -9300,6 +9311,7 @@ static __maybe_unused void JS_DumpAtoms(JSRuntime *rt)
 
 static int JS_ResizeAtomHash(JSRuntime *rt, int new_hash_size)
 {
+    GC_TRACE(rt, GT_TABLE);
     JSAtomStruct *p;
     uint32_t new_hash_mask, h, i, hash_next1, j, *new_hash;
 
@@ -11914,6 +11926,7 @@ static uint32_t shape_initial_hash(JSObject *proto)
 
 static int resize_shape_hash(JSRuntime *rt, int new_shape_hash_bits)
 {
+    GC_TRACE(rt, GT_TABLE);
     int new_shape_hash_size, i;
     uint32_t h;
     JSShape **new_shape_hash, *sh, *sh_next;
@@ -15650,6 +15663,7 @@ static void free_gc_object(JSRuntime *rt, JSGCObjectHeader *gp)
 
 static void free_zero_refcount(JSRuntime *rt)
 {
+    GC_TRACE(rt, GT_ZERO);
     JSFreeAcc acc = { 0 };
     struct list_head *el;
     JSGCObjectHeader *p;
@@ -16226,6 +16240,7 @@ static void js_drc_unpin(JSRuntime *rt);
    must not free anything; the values that wait do so until the next time. */
 static bool js_drc_pin(JSRuntime *rt)
 {
+    GC_TRACE(rt, GT_PIN);
     ss_failed = false;
     ss_take_tables(rt);
     js_drc_pend_flush(rt);
@@ -16256,6 +16271,7 @@ static void js_drc_unpin_range(void *opaque, JSValue *regs, uint32_t nregs)
 
 static void js_drc_unpin(JSRuntime *rt)
 {
+    GC_TRACE(rt, GT_UNPIN);
     regvm_for_each_root_range(rt, js_drc_unpin_range, rt);
     if (ss_n && (ss_on == 1 || rt->nursery != NULL)) { uint32_t n = ss_n; ss_n = 0; js_drc_unpin_range(rt, ss_vec, n); }
     ss_leave_tables(rt);
@@ -16400,6 +16416,7 @@ static inline uint32_t y_slot_queue(YNursery *yn, JSObject **stk, YSlotQueue *q,
 #define Y_AHEAD 32      /* how far ahead the loops that only look at a count fetch: a few cycles an entry, against some hundred for memory */
 static void y_collect(JSRuntime *rt)
 {
+    GC_TRACE(rt, GT_NURSERY);
     YNursery *yn = rt->nursery;
     /* Every cell is on each of these lists at most once, and y_nurs_room has made the room: they stay where they are. */
     JSObject **stk = yn->stk, **mk = yn->mk, **roots;
@@ -16576,6 +16593,7 @@ static void y_collect(JSRuntime *rt)
     yn->acc_cost = 0;
     drc_pace_look(rt, cells, ns);
     yn->nurs_n = 0; yn->nurs_cells = 0; for (kb = 0; kb < Y_NCLS; kb++) { yn->cls[kb].cur = NULL; yn->cls[kb].bump = (uint8_t *)1; yn->cls[kb].end = NULL; } yn->roots_n = 0; if (y_sites > 0) yn->roots_cap = 0;
+    GC_TRACE_LOOKED(ns);
     yn->cnt[1] += cells; yn->cnt[2] += ns; yn->cnt[3] += cells - ns;
     y_site_eval(yn);
     t2 = y_tsc();
@@ -16585,6 +16603,7 @@ static void y_collect(JSRuntime *rt)
 
 static void js_drc_reconcile_locked(JSRuntime *rt)
 {
+    GC_TRACE(rt, GT_RECONCILE);
     struct list_head *el, *el1;
     JSGCObjectHeader *p;
     JSFreeAcc sacc = { 0 };
@@ -16646,6 +16665,7 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
     if (rt->zpark_len) {
         uint32_t n = rt->zpark_len;
         JSFreeAcc facc = { 0 };
+        uint64_t t0;
 
         rt->gc_phase = JS_GC_PHASE_DECREF;
         for (i = 0; i < n; i++) {
@@ -16668,12 +16688,14 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
             drc_fate[drc_fate_slot(drc_zra[i])].fre++;
 #endif
             DRC_ST(drc_st_freed);
+            t0 = GC_TRACE_NOW();
             if (likely(js_in_tree((JSObject *)p)))
                 free_tree(rt, (JSObject *)p, &facc);
             else if (((JSObject *)p)->class_id == JS_CLASS_BYTECODE_FUNCTION && !((JSObject *)p)->has_weak_ref)
                 free_function_object(rt, (JSObject *)p, &facc);
             else
                 free_gc_object(rt, p);
+            GC_TRACE_ONE(t0);
         }
         rt->malloc_state.malloc_count -= facc.count;
         rt->malloc_state.malloc_size -= facc.size;
@@ -16724,6 +16746,7 @@ static void js_drc_put_off(JSRuntime *rt)
 
 static void js_drc_reconcile(JSRuntime *rt)
 {
+    GC_TRACE(rt, GT_RECONCILE);
     uint64_t q0 = y_tsc(), q1, q2, q3;
     if (unlikely(!js_drc_pin(rt))) {
         js_drc_put_off(rt);
@@ -17352,6 +17375,7 @@ static void gc_decref_plain(JSRuntime *rt, JSObject *p)
 /* `pure`: plain objects may keep their shape counted (gc_decref_plain); the leak report at teardown wants every count taken out. */
 static void gc_decref(JSRuntime *rt, bool pure)
 {
+    GC_TRACE(rt, GT_COUNT);
     struct list_head *el, *el1;
     JSGCObjectHeader *p;
 
@@ -17365,6 +17389,7 @@ static void gc_decref(JSRuntime *rt, bool pure)
         /* the walk is a chain of loads through the heap: the next object's header starts loading while this one's children are visited */
         __builtin_prefetch(el1);
         p = list_entry(el, JSGCObjectHeader, link);
+        GC_TRACE_LOOKED(1);
         assert(JS_GC_MARK(p) == 0);
         if (gc_cycle_plain(p) && pure) {
             gc_decref_plain(rt, (JSObject *)p);
@@ -17496,6 +17521,7 @@ static void gc_free_cycle_plain(JSRuntime *rt, JSObject *p, bool pure)
 
 static void gc_scan(JSRuntime *rt)
 {
+    GC_TRACE(rt, GT_SCAN);
     struct list_head *el;
     JSGCObjectHeader *p;
 
@@ -17643,6 +17669,7 @@ static void gc_sweep_all(JSRuntime *rt)
 
 static void gc_free_cycles(JSRuntime *rt)
 {
+    GC_TRACE(rt, GT_FREE);
     struct list_head *el, *el1;
     JSGCObjectHeader *p;
 #ifdef ENABLE_DUMPS // JS_DUMP_GC_FREE
@@ -17832,6 +17859,7 @@ static bool gc_young_room(JSObject ***t, size_t *cap, size_t need)
 
 static void gc_young(JSRuntime *rt)
 {
+    GC_TRACE(rt, GT_YOUNG);
     struct list_head *el;
     size_t i, sp = 0, run = 0, live = 0;
 
@@ -17864,6 +17892,7 @@ static void gc_young(JSRuntime *rt)
         o->gc_live = 0;
         rt->young.set[rt->young.n++] = o;
     }
+    GC_TRACE_LOOKED(rt->young.n);
     GC_PH(1);
     /* 1: take the edges inside S out of the counts */
     for (i = 0; i < rt->young.n; i++) {
@@ -18096,6 +18125,7 @@ static void js_run_gc(JSRuntime *rt, bool young)
 
 static void js_run_gc1(JSRuntime *rt, bool young)
 {
+    GC_TRACE(rt, GT_FULL_REST);
     uint64_t t0 = 0;
     size_t sz0 = rt->malloc_state.malloc_size;
 
@@ -127004,6 +127034,7 @@ static int map_table_new(JSContext *ctx, JSMapState *s, uint32_t groups)
 /* Make room for one more record. */
 static __attribute__((noinline)) int map_table_grow(JSContext *ctx, JSMapState *s)
 {
+    GC_TRACE(ctx->rt, GT_TABLE);
     void *old = s->table_mem;
     struct list_head *el;
     uint32_t groups = s->group_mask + 1;
@@ -127895,6 +127926,7 @@ exception:
 
 static void js_map_finalizer(JSRuntime *rt, JSValueConst val)
 {
+    GC_TRACE(rt, GT_FINAL);
     JSObject *p;
     JSMapState *s;
     struct list_head *el, *el1;
@@ -138014,6 +138046,7 @@ static JSWeakRefData js_weakref_sentinel;
 
 static void js_weakref_finalizer(JSRuntime *rt, JSValueConst val)
 {
+    GC_TRACE(rt, GT_FINAL);
     JSWeakRefData *wrd = JS_GetOpaque(val, JS_CLASS_WEAK_REF);
     if (!wrd || wrd == &js_weakref_sentinel)
         return;
@@ -138156,6 +138189,7 @@ static void js_finrec_free(JSRuntime *rt, JSFinRecEntry *fre)
 
 static void js_finrec_finalizer(JSRuntime *rt, JSValueConst val)
 {
+    GC_TRACE(rt, GT_FINAL);
     JSFinalizationRegistryData *frd = JS_GetOpaque(val, JS_CLASS_FINALIZATION_REGISTRY);
     if (frd) {
         struct list_head *el, *el1;

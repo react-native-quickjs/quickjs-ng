@@ -1089,6 +1089,19 @@ static JSValue js_std_gc(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
+#if QJS_GC_TRACE
+void JS_GCTraceMark(int mark);
+static JSValue js_std_gc_mark(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    int32_t mark;
+
+    if (JS_ToInt32(ctx, &mark, argv[0]))
+        return JS_EXCEPTION;
+    JS_GCTraceMark(mark);
+    return JS_UNDEFINED;
+}
+#endif
+
 static int interrupt_handler(JSContext *ctx, void *opaque)
 {
     JSThreadState *ts = opaque;
@@ -1940,6 +1953,9 @@ static const JSCFunctionListEntry js_std_error_props[] = {
 static const JSCFunctionListEntry js_std_funcs[] = {
     JS_CFUNC_DEF("exit", 1, js_std_exit ),
     JS_CFUNC_DEF("gc", 0, js_std_gc ),
+#if QJS_GC_TRACE
+    JS_CFUNC_DEF("gcMark", 1, js_std_gc_mark ),
+#endif
     JS_CFUNC_DEF("evalScript", 1, js_evalScript ),
     JS_CFUNC_DEF("loadScript", 1, js_loadScript ),
     JS_CFUNC_DEF("getenv", 1, js_std_getenv ),
