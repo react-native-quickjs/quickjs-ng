@@ -166,6 +166,7 @@ static void gcp_start(JSRuntime *rt)
     list_splice_tail_init(&rt->gc_obj_list, &rt->gcp.todo);
     rt->gcp.n = rt->gcp.at = 0;
     rt->gcp.heap0 = rt->malloc_state.malloc_size;
+    rt->gcp.freed = 0;
     rt->gcp.phase = GCP_ENROL;
     rt->gcp.more = true;
 }
@@ -202,6 +203,18 @@ static void gcp_give_up(JSRuntime *rt)
         gcp_cancel(rt);
         gcp_note(rt);
     }
+}
+
+/* How the search gets on, for whoever tunes it (QJS_GC_PHASES). */
+static void gcp_tell(JSRuntime *rt, const char *what)
+{
+    static int on = -1;
+
+    if (on < 0)
+        on = js_env("QJS_GC_PHASES") != NULL;
+    if (on)
+        fprintf(stderr, "gc phase %-8s at %6.1f ms: heap %zu MB, members %u, spent %.1f ms\n", what, (double)(js_cycles() - rt->gc_t0) / 3e6,
+                rt->malloc_state.malloc_size >> 20, rt->gcp.n, (double)rt->gcp.spent / 3e6);
 }
 
 /* Another object for the table. */
@@ -380,6 +393,7 @@ static void gcp_step(JSRuntime *rt)
 
             if (el == &rt->gcp.todo) {
                 rt->gcp.phase = GCP_EDGES;
+                gcp_tell(rt, "edges");
                 rt->gcp.at = 0;
                 break;
             }
@@ -398,6 +412,7 @@ static void gcp_step(JSRuntime *rt)
 
             if (rt->gcp.at == rt->gcp.n) {
                 rt->gcp.phase = GCP_T0;
+                gcp_tell(rt, "t0");
                 break;
             }
             if (rt->gcp.at + 6 < rt->gcp.n && (m = gcp_member(rt, rt->gcp.at + 6))->p != NULL)
@@ -433,6 +448,7 @@ static void gcp_step(JSRuntime *rt)
 
             if (rt->gcp.at == rt->gcp.n) {
                 rt->gcp.phase = GCP_FREE;
+                gcp_tell(rt, "free");
                 gcp_table_free(rt);
                 rt->gcp.n = 0;
                 break;
@@ -448,11 +464,16 @@ static void gcp_step(JSRuntime *rt)
             list_add_tail(&m->p->link, &rt->gcp.garbage);
             break;
         }
-        default:
+        default: {
+            size_t had = rt->malloc_state.malloc_size;
+
             gcp_free(rt);
+            if (had > rt->malloc_state.malloc_size)
+                rt->gcp.freed += had - rt->malloc_state.malloc_size;
             if (rt->gcp.phase == GCP_IDLE) {
                 size_t freed;
 
+                gcp_tell(rt, "end");
                 rt->gcl.later_n = 0;
 
                 js_arena_trim(rt);
@@ -467,8 +488,12 @@ static void gcp_step(JSRuntime *rt)
                 rt->gc_need_full = false;
                 rt->gc_pending = false;
                 js_gc_rearm_pace(rt, rt->gcp.heap0, rt->malloc_state.malloc_size);
+                /* what was made meanwhile may be garbage already: the next search is due by what this one left of the heap it began with */
+                if (rt->gcl.on)
+                    rt->gc_full_after = rt->gcp.heap0 > rt->gcp.freed ? rt->gcp.heap0 - rt->gcp.freed : 0;
             }
             return;
+        }
         }
     }
 }
@@ -616,7 +641,9 @@ static no_inline void gcp_poll(JSRuntime *rt)
 {
     uint64_t t = js_cycles(), slice = rt->gcp.slice, gap = slice * 3;
 
-    if (rt->gcp.phase != GCP_IDLE && rt->malloc_state.malloc_size > rt->gcp.heap0 + (rt->gcp.heap0 >> 1))
+    if (rt->gcl.on && rt->gcp.phase != GCP_IDLE && rt->malloc_state.malloc_size > rt->gcp.heap0 + (rt->gcp.heap0 >> 4))
+        gap = rt->malloc_state.malloc_size > rt->gcp.heap0 + (rt->gcp.heap0 >> 2) ? slice / 4 : slice;
+    else if (rt->gcp.phase != GCP_IDLE && rt->malloc_state.malloc_size > rt->gcp.heap0 + (rt->gcp.heap0 >> 1))
         gap = rt->malloc_state.malloc_size > rt->gcp.heap0 * 2 ? slice / 2 : slice;
     else if (rt->gcp.dead_n - rt->gcp.dead_at > 200000 || rt->gcl.sus_n - rt->gcl.later_n > 20000)
         gap = rt->gcl.sus_n - rt->gcl.later_n > 100000 ? slice / 4 : slice;

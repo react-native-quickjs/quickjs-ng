@@ -12,8 +12,8 @@
    member here, and holds from outside. */
 #define GCL_MEMBER (1 << 30)
 #define GCL_LIVE   (1 << 29)
-#define GCL_NEAR   64           /* how far a search goes from one suspect, in objects */
-#define GCL_HUB    16           /* what has more references than this is hardly part of a small piece of garbage, and leads everywhere */
+static int gcl_near_max = 24;   /* how far a search goes from one suspect, in objects (QJS_GC_NEAR) */
+static int gcl_hub = 8;         /* what has more references than this is hardly part of a small piece of garbage, and leads everywhere (QJS_GC_HUB) */
 #define GCL_WHERE_BITS 15
 
 #define GCL_BIG 2000            /* a container that holds more is never a member: looking through it would take too long */
@@ -140,6 +140,13 @@ static bool gcl_room(JSRuntime *rt, uint32_t need)
             return false;
         rt->gcl.seed = u;
     }
+    {
+        uint32_t *u = __builtin_realloc(rt->gcl.seed_at, need * sizeof(*u));
+
+        if (u == NULL)
+            return false;
+        rt->gcl.seed_at = u;
+    }
     rt->gcl.cap = need;
     return true;
 }
@@ -155,7 +162,7 @@ static void gcl_member(JSRuntime *rt, JSGCObjectHeader *p)
 }
 static void gcl_near(JSRuntime *rt, JSGCObjectHeader *p)
 {
-    if (JS_REF_COUNT(p) <= GCL_HUB)
+    if (JS_REF_COUNT(p) <= gcl_hub)
         gcl_member(rt, p);
 }
 static void gcl_edge_out(JSRuntime *rt, JSGCObjectHeader *p)
@@ -224,23 +231,73 @@ static void gcl_free(JSRuntime *rt)
     }
 }
 
+/* The counts of what `p`, a suspect whose turn comes soon, holds are on their way into the cache. */
+static void gcl_ahead(const JSObject *p)
+{
+    int i, n = p->shape->prop_count;
+
+    for (i = 0; i < n && i < 6; i++)
+        if (JS_VALUE_GET_TAG(p->prop[i].u.value) == JS_TAG_OBJECT)
+            __builtin_prefetch(js_rc(JS_VALUE_GET_PTR(p->prop[i].u.value)), 1);
+}
+
+/* What the search saw for each way of noticing suspects: of a way that brings little garbage for the objects looked at, fewer and fewer are looked at. */
+static void gcl_judge(JSRuntime *rt)
+{
+    uint32_t i, j;
+
+    for (i = 0; i < rt->gcl.seed_n; i++) {
+        uint32_t end = i + 1 < rt->gcl.seed_n ? rt->gcl.seed_at[i + 1] : rt->gcl.n, dead = 0;
+        int way = rt->gcl.seed[i] & 7;
+
+        for (j = rt->gcl.seed_at[i]; j < end; j++)
+            dead += !(JS_REF_COUNT(rt->gcl.set[j]) & GCL_LIVE);
+        rt->gcl.way[way].seeds += end - rt->gcl.seed_at[i];
+        rt->gcl.way[way].dead += dead;
+    }
+    for (i = 0; i < GCL_WAYS; i++) {
+        uint32_t seen = rt->gcl.way[i].seeds, dead = rt->gcl.way[i].dead, skip = rt->gcl.way[i].skip;
+
+        if (seen < 2000)
+            continue;
+        if (dead * 10 >= seen)
+            skip = skip >> 3;
+        else if (dead * 32 < seen)
+            skip = skip * 4 + 3;
+        else
+            skip = skip < 15 ? 15 : skip;
+        rt->gcl.way[i].skip = skip > 1023 ? 1023 : skip;
+        rt->gcl.st_way[i][0] += seen;
+        rt->gcl.st_way[i][1] += dead;
+        rt->gcl.way[i].seeds = rt->gcl.way[i].dead = 0;
+    }
+}
+
 static void gcl_search(JSRuntime *rt)
 {
     GC_TRACE(rt, GT_YOUNG);
     uint64_t t = js_cycles();
     uint32_t i, dead = 0, limit = rt->gcl.limit;
 
-    if (!gcl_room(rt, limit + GCL_NEAR))
+    if (!gcl_room(rt, limit + gcl_near_max))
         return;
     rt->gcl.n = rt->gcl.sp = rt->gcl.seed_n = 0;
-    while (rt->gcl.sus_n > rt->gcl.later_n && rt->gcl.n + GCL_NEAR <= rt->gcl.cap) {
+    while (rt->gcl.sus_n > rt->gcl.later_n && rt->gcl.n + gcl_near_max <= rt->gcl.cap) {
         JSObject *p;
         uint32_t from = rt->gcl.n;
 
         uintptr_t e = rt->gcl.sus[rt->gcl.sus_n - 1];
 
-        if (rt->gcl.sus_n > 8 && rt->gcl.sus[rt->gcl.sus_n - 8] != 0)
-            __builtin_prefetch(js_rc(GCL_OBJ(rt->gcl.sus[rt->gcl.sus_n - 8])), 1);
+        if (rt->gcl.sus_n > 12) {
+            JSObject *a = GCL_OBJ(rt->gcl.sus[rt->gcl.sus_n - 12]), *b = GCL_OBJ(rt->gcl.sus[rt->gcl.sus_n - 6]);
+
+            if (a != NULL) {
+                __builtin_prefetch(js_rc(a), 1);
+                __builtin_prefetch((uint8_t *)a + 56);
+            }
+            if (b != NULL && b->shape != NULL)
+                gcl_ahead(b);
+        }
         p = gcl_next(rt);
         if (p == NULL || JS_GC_IN_ZCT(p))
             continue;
@@ -252,8 +309,8 @@ static void gcl_search(JSRuntime *rt)
             continue;
         }
         if (rt->gcl.seed_n < rt->gcl.cap && !gcl_is_member(&p->header))
-            rt->gcl.seed[rt->gcl.seed_n++] = e;
-        rt->gcl.limit = from + GCL_NEAR;
+            rt->gcl.seed_at[rt->gcl.seed_n] = from, rt->gcl.seed[rt->gcl.seed_n++] = e;
+        rt->gcl.limit = from + gcl_near_max;
         gcl_member(rt, &p->header);
         rt->gcl.st_seeds += rt->gcl.n - from;
         for (i = from; i < rt->gcl.n && rt->gcl.n < rt->gcl.limit; i++)
@@ -280,20 +337,7 @@ static void gcl_search(JSRuntime *rt)
 
         GCL_EACH(rt, p, gcl_edge_live);
     }
-    for (i = 0; i < rt->gcl.seed_n; i++) {
-        int way = rt->gcl.seed[i] & 7;
-
-        rt->gcl.way[way].seeds++;
-        rt->gcl.way[way].dead += !(JS_REF_COUNT(GCL_OBJ(rt->gcl.seed[i])) & GCL_LIVE);
-    }
-    for (i = 0; i < GCL_WAYS; i++) {
-        if (rt->gcl.way[i].seeds < 256)
-            continue;
-        rt->gcl.way[i].rare = rt->gcl.way[i].dead * 16 < rt->gcl.way[i].seeds;
-        rt->gcl.st_way[i][0] += rt->gcl.way[i].seeds;
-        rt->gcl.st_way[i][1] += rt->gcl.way[i].dead;
-        rt->gcl.way[i].seeds = rt->gcl.way[i].dead = 0;
-    }
+    gcl_judge(rt);
     for (i = 0; i < rt->gcl.n; i++) {
         JSGCObjectHeader *p = rt->gcl.set[i];
 
@@ -341,7 +385,7 @@ static void gcl_stats(JSRuntime *rt)
     int i;
 
     for (i = 0; i < GCL_WAYS; i++)
-        fprintf(stderr, "gc way %d: %" PRIu64 " of %" PRIu64 " were garbage, rare %d\n", i, rt->gcl.st_way[i][1], rt->gcl.st_way[i][0], rt->gcl.way[i].rare);
+        fprintf(stderr, "gc way %d: %" PRIu64 " of %" PRIu64 " were garbage, passed over %u of each\n", i, rt->gcl.st_way[i][1], rt->gcl.st_way[i][0], rt->gcl.way[i].skip);
     fprintf(stderr, "gc local: suspects %" PRIu64 " searches %" PRIu64 " seeds %" PRIu64 " members %" PRIu64 " garbage %" PRIu64 " whole-heap searches %" PRIu64
             " cut %" PRIu64 " shells %" PRIu64 " most in use %zu; now suspects %u later %u limit %u phase %d busy %d\n", rt->gcl.st_sus, rt->gcl.st_n, rt->gcl.st_seeds, rt->gcl.st_members, rt->gcl.st_dead, rt->gcl.st_full, rt->gcl.st_cut, rt->gcl.st_shells, rt->gcl.st_peak,
             rt->gcl.sus_n, rt->gcl.later_n, rt->gcl.limit, rt->gcp.phase, gcp_busy(rt));
@@ -351,8 +395,13 @@ int JS_SetGCLocal(JSRuntime *rt, bool on)
 {
     if (on && !rt->gcp.on)
         return -1;
-    if (on && !rt->gcl.on)
+    if (on && !rt->gcl.on) {
         rt->gcl.limit = 4000;
+        if (js_env("QJS_GC_NEAR"))
+            gcl_near_max = atoi(js_env("QJS_GC_NEAR"));
+        if (js_env("QJS_GC_HUB"))
+            gcl_hub = atoi(js_env("QJS_GC_HUB"));
+    }
     rt->gcl.on = on;
     if (!on) {
         gcp_finish(rt);

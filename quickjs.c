@@ -919,13 +919,15 @@ struct JSRuntime {
         struct JSFreeNode *part;        /* arrays whose first elements are freed already */
         uint32_t part_n, part_cap;
         size_t heap0;                   /* in use when the search began */
+        size_t freed;               /* by this search, of the garbage it found */
         bool ending;                /* gcp_finish: no search begins */
         bool turn;                  /* whose the last piece was, when both searches have work */
     } gcp;
     struct {                        /* quickjs-gclocal.inc */
         bool on, freeing;
         uintptr_t *sus;             /* the suspects, each with the way it was noticed; JSObject.gc_young is set in each */
-        struct { uint32_t seeds, dead, tick; bool rare; } way[4];   /* few of those noticed so were garbage: one in 16 is looked at */
+        struct { uint32_t seeds, dead, tick, skip; } way[4]; /* of those noticed so: how much was looked at and was garbage; one in skip + 1 is a suspect */
+        uint32_t *seed_at;          /* where the members near each begin */
         uintptr_t *seed;            /* the suspects of this search */
         uint32_t seed_n;
         uint32_t sus_n, sus_cap;
@@ -3664,7 +3666,7 @@ static inline void gcl_note(JSRuntime *rt, JSValueConst v, int way)
         return;
     p = JS_VALUE_GET_PTR(v);
     if (JS_REF_COUNT(p) > 0 && JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && !p->gc_young && !JS_GC_MARK(p) && p->class_id != JS_CLASS_C_FUNCTION) {
-        if (rt->gcl.way[way].rare && (++rt->gcl.way[way].tick & 15) != 0)
+        if (rt->gcl.way[way].skip != 0 && (++rt->gcl.way[way].tick & rt->gcl.way[way].skip) != 0)
             return;
         gcl_suspect(rt, p, way);
     }
@@ -7667,6 +7669,7 @@ void JS_FreeRuntime(JSRuntime *rt)
     __builtin_free(rt->gcl.sus);
     __builtin_free(rt->gcl.where);
     __builtin_free(rt->gcl.seed);
+    __builtin_free(rt->gcl.seed_at);
     __builtin_free(rt->gcl.set);
     __builtin_free(rt->gcl.stk);
     JS_RunGC(rt);
@@ -20341,8 +20344,11 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
     JS_GC_STRESS_FORCE(rt);
 #endif
     js_drc_safepoint(rt);
-    if (unlikely(rt->gcp.more))
+    if (unlikely(rt->gcp.more)) {
         gcp_poll(rt);
+        if (rt->gcl.on)
+            ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT / 10;    /* so that a search that falls behind can have more of the time */
+    }
     if (rt->interrupt_handler) {
         if (rt->interrupt_handler(ctx, rt->interrupt_opaque)) {
             JS_ThrowInterrupted(ctx);
