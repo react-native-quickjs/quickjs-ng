@@ -131692,6 +131692,7 @@ static JSValue set_date_field(JSContext *ctx, JSValueConst this_val,
     // _field(obj, first_field, end_field, args, is_local)
     double fields[9];
     int res, first_field, end_field, is_local, i, n;
+    bool finite = true;
     double d, a;
 
     d = NAN;
@@ -131709,14 +131710,15 @@ static JSValue set_date_field(JSContext *ctx, JSValueConst this_val,
         if (JS_ToFloat64(ctx, &a, argv[i]))
             return JS_EXCEPTION;
         if (!isfinite(a))
-            res = false;
+            finite = false;
         fields[first_field + i] = trunc(a);
     }
 
+    /* a date that was not valid stays as its arguments' conversion left it */
     if (!res)
         return JS_NAN;
 
-    if (argc > 0)
+    if (argc > 0 && finite)
         d = set_date_fields(ctx, fields, is_local);
 
     return JS_SetThisTimeValue(ctx, this_val, d);
@@ -132500,23 +132502,18 @@ static JSValue js_date_setYear(JSContext *ctx, JSValueConst this_val,
                                int argc, JSValueConst *argv)
 {
     // setYear(y)
-    double y;
-    JSValue d, ret;
+    double fields[9], y;
 
-    if (JS_ThisTimeValue(ctx, &y, this_val) || JS_ToFloat64(ctx, &y, argv[0]))
+    /* the time is read before the conversion of the argument, which may set it */
+    if (get_date_fields(ctx, this_val, fields, true, true) < 0 || JS_ToFloat64(ctx, &y, argv[0]))
         return JS_EXCEPTION;
-    y = +y;
-    if (isnan(y))
-        return JS_SetThisTimeValue(ctx, this_val, y);
-    if (isfinite(y)) {
-        y = trunc(y);
-        if (y >= 0 && y < 100)
-            y += 1900;
-    }
-    d = js_float64(y);
-    ret = set_date_field(ctx, this_val, 1, vc(&d), 0x011);
-    JS_FreeValue(ctx, d);
-    return ret;
+    if (!isfinite(y))
+        return JS_SetThisTimeValue(ctx, this_val, NAN);
+    y = trunc(y);
+    if (y >= 0 && y < 100)
+        y += 1900;
+    fields[0] = y;
+    return JS_SetThisTimeValue(ctx, this_val, set_date_fields(ctx, fields, true));
 }
 
 static JSValue js_date_toJSON(JSContext *ctx, JSValueConst this_val,
