@@ -236,6 +236,7 @@ function frame() {
         work.push(b - a);
         if (++f >= frames) return finish();
         due = Math.max(b, a + 16.667);
+        if (!fast && D.idle) D.idle(due - b - 1);     // the rest of the frame, but for a margin
         later(frame, fast ? 0 : Math.max(0, Math.floor(due - b)));
     });
 }

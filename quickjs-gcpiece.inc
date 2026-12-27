@@ -944,7 +944,7 @@ bool JS_RunGCPieces(JSRuntime *rt, int us)
 {
     uint64_t end = js_cycles() + (uint64_t)us * 3000;
 
-    while (rt->gcp.more && gcp_quiet(rt)) {
+    while ((rt->gcp.more || gcw_wants(rt)) && gcp_quiet(rt)) {
         uint64_t t = js_cycles();
 
         if (t >= end)

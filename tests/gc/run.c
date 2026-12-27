@@ -116,6 +116,16 @@ static JSValue gc_mode(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     return JS_NewInt32(ctx, JS_IsUndefined(argv[1]) ? 0 : JS_SetGCLocal(rt, JS_ToBool(ctx, argv[1])));
 }
 
+// idle(ms): the program has nothing to do for so long, and the collector may use it; as an embedder does between two frames
+static JSValue gc_idle(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    double ms;
+
+    if (JS_ToFloat64(ctx, &ms, argv[0]))
+        return JS_EXCEPTION;
+    return JS_NewBool(ctx, ms > 0 && JS_RunGCPieces(JS_GetRuntime(ctx), (int)(ms * 1000)));
+}
+
 /* What the memory of the process holds now, in bytes: [in use, of it live, resident, then live by kind: objects, properties outside of
    them, shapes, strings, functions, all blocks]. Runs a full collection, so it comes after everything that is measured. */
 static JSValue heap_split(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
@@ -154,6 +164,7 @@ static const JSCFunctionListEntry dom_funcs[] = {
     JS_CFUNC_DEF("hold", 1, dom_hold), JS_CFUNC_DEF("peakKB", 0, peak_kb), JS_CFUNC_DEF("heap", 0, heap_bytes),
     JS_CFUNC_DEF("split", 0, heap_split),
     JS_CFUNC_DEF("mode", 2, gc_mode),
+    JS_CFUNC_DEF("idle", 1, gc_idle),
 };
 
 static JSContext *new_context(JSRuntime *rt)

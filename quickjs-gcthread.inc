@@ -62,6 +62,7 @@ struct JSGCReader {
     size_t base, size0, spec_at; uint32_t group_at;     /* in use after the last walk, and when this one began */
     int32_t *rc, *out; uint32_t *of; size_t m_cap; uint32_t check_g;
     int grow, floor;                            /* a walk begins when the heap has grown by so many percent and MB */
+    uint64_t t_done, t_seen, took[6];           /* when a part ended and the next began, and what each part of all walks took: see gcw_stats */
     uint64_t t0, walks, looked, suggested, found, refused, refused_n, copied;
 };
 typedef struct JSGCReader JSGCReader;
@@ -782,6 +783,7 @@ static void gcw_thread(void *opaque)
             gcw_clear(w);
         }
         w->cycles += gcr_clock() - t;
+        w->t_done = js_cycles();
         __atomic_store_n(&w->state, s, __ATOMIC_RELEASE);
     }
     gcw_unref(w);
@@ -1057,11 +1059,19 @@ static bool gcw_open(JSRuntime *rt)
     return s == GCW_COPY || s == GCW_READY;
 }
 
+/* The size of the heap at which the next walk begins. */
+static inline size_t gcw_next(const JSGCReader *w) { return w->base + w->base / 100 * (size_t)w->grow + ((size_t)w->floor << 20); }
+
 /* A part of what the reader asked for. Every reference that an object holds is counted, so this can be done at any point where nothing else is under way. */
 static void gcw_copy_some(JSRuntime *rt)
 {
     JSGCReader *w = rt->gcw;
 
+    if (w->spec_at == 0) {
+        w->t_seen = js_cycles();
+        w->took[0] += w->t_done - w->t0;
+        w->took[1] += w->t_seen - w->t_done;
+    }
     for (; w->spec_at < w->spec_n; w->spec_at++) {
         void *p = w->spec[w->spec_at];
 
@@ -1073,10 +1083,27 @@ static void gcw_copy_some(JSRuntime *rt)
             gcw_copy_object(rt, w, p);
     }
     w->copied += w->held_n;
+    w->took[2] += js_cycles() - w->t_seen;
+    w->t_seen = js_cycles();
     if (w->failed)
         __atomic_store_n(&w->cancel, 1, __ATOMIC_RELAXED);
     __atomic_store_n(&w->state, GCW_REST, __ATOMIC_RELEASE);
     sem_post(&w->wake);
+}
+
+/* At a poll or when the program is idle: whether this thread has something to do now, for the reader has ended a part or the heap has grown enough for a walk. The
+   reader does not tell; this looks at one word of its state. */
+static inline bool gcw_wants(JSRuntime *rt)
+{
+    JSGCReader *w = rt->gcw;
+    int s;
+
+    if (likely(w == NULL))
+        return false;
+    s = __atomic_load_n(&w->state, __ATOMIC_RELAXED);
+    if (s != GCW_IDLE)
+        return s == GCW_COPY || s == GCW_READY;
+    return rt->malloc_state.malloc_size > gcw_next(w) && gcp_able(rt) && !rt->gc_deferred && !rt->arena_state.reg_lost;
 }
 
 static bool gcw_copies(JSRuntime *rt) { return rt->gcw != NULL && __atomic_load_n(&rt->gcw->state, __ATOMIC_ACQUIRE) == GCW_COPY; }
@@ -1095,7 +1122,7 @@ static void gcw_in_reconcile(JSRuntime *rt)
     case GCW_IDLE:
         if (size < w->base)
             w->base = size;
-        if (gcp_able(rt) && !rt->gc_deferred && (size > w->base + w->base / 100 * (size_t)w->grow + ((size_t)w->floor << 20) || gcp_check_on > 0))
+        if (gcp_able(rt) && !rt->gc_deferred && (size > gcw_next(w) || gcp_check_on > 0))
             gcw_begin(rt, w);
         break;
     case GCW_COPY:
@@ -1110,6 +1137,9 @@ static void gcw_in_reconcile(JSRuntime *rt)
             if (js_cycles() - w->t0 > w->walk_most)
                 w->walk_most = js_cycles() - w->t0;
             w->t0 = 0;
+            w->took[3] += w->t_done - w->t_seen;
+            w->t_seen = js_cycles();
+            w->took[4] += w->t_seen - w->t_done;
         }
         init_list_head(&parked);
         list_splice_tail_init(&rt->gc_zero_ref_count_list, &parked);
@@ -1129,6 +1159,7 @@ static void gcw_in_reconcile(JSRuntime *rt)
         list_splice_tail_init(&parked, &rt->gc_zero_ref_count_list);
         if (w->group_at >= w->groups) {
             js_arena_trim(rt);
+            w->took[5] += js_cycles() - w->t_seen;
             gcw_end(rt, w);
         }
         break;
@@ -1145,6 +1176,9 @@ static void gcw_stats(JSRuntime *rt)
     fprintf(stderr, "gc thread: walks %" PRIu64 " looked %" PRIu64 " garbage %" PRIu64 " suggested %" PRIu64 " refused %" PRIu64 "/%" PRIu64 " copied %" PRIu64
             " longest walk %.1f ms kept %zu KB, reader Mcycles %.0f\n",
             w->walks, w->looked, w->found, w->suggested, w->refused, w->refused_n, w->copied, (double)w->walk_most / 3e6, w->kept_most >> 10, (double)w->cycles / 1e6);
+    if (w->walks != 0)
+        fprintf(stderr, "gc thread ms a walk: walk %.1f unseen %.1f copy %.1f rest %.1f unseen %.1f free %.1f\n", w->took[0] / 3e6 / w->walks, w->took[1] / 3e6 / w->walks,
+                w->took[2] / 3e6 / w->walks, w->took[3] / 3e6 / w->walks, w->took[4] / 3e6 / w->walks, w->took[5] / 3e6 / w->walks);
 }
 
 int JS_SetGCReader(JSRuntime *rt, int grow)

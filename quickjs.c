@@ -3711,6 +3711,7 @@ static void gcw_in_reconcile(JSRuntime *rt);
 static bool gcw_open(JSRuntime *rt);
 static bool gcw_copies(JSRuntime *rt);
 static bool gcw_hurry(JSRuntime *rt);
+static inline bool gcw_wants(JSRuntime *rt);
 static void gcw_copy_some(JSRuntime *rt);
 static void gcw_stop(JSRuntime *rt);
 static void gcw_unref(struct JSGCReader *w);
@@ -3718,6 +3719,7 @@ static void gcw_stats(JSRuntime *rt);
 #else
 #define gcw_open(rt) false
 #define gcw_hurry(rt) false
+#define gcw_wants(rt) false
 #define gcw_stop(rt) ((void)0)
 #endif
 static void gcl_suspect(JSRuntime *rt, JSObject *p, int way);
@@ -20570,7 +20572,7 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
     JS_GC_STRESS_FORCE(rt);
 #endif
     js_drc_safepoint(rt);
-    if (unlikely(rt->gcp.more)) {
+    if (unlikely(rt->gcp.more || gcw_wants(rt))) {
         gcp_poll(rt);
         if (rt->gcl.on)
             ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT / 10;    /* so that a search that falls behind can have more of the time */
