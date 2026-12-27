@@ -10,6 +10,19 @@ QuickJS uses [CMake] as its main build system, with an additional helper [Makefi
 Windows users will need to run the CMake commands manually.
 :::
 
+### The JIT and WebAssembly on Windows
+
+`-DQJS_JIT=ON` and `-DQJS_WASM=ON` work on x86-64 Windows with Clang 19 or later and its own command line (`-DCMAKE_C_COMPILER=clang`), for the
+MSVC and the MinGW runtime. `clang-cl` and MSVC's compiler cannot build them. What differs from the other systems:
+
+- C functions of the program are called the ordinary way; the fast entries with C types of `quickjs-embed.h` are accepted and not used.
+- New objects have no nursery, as in every build for Windows, so programs that make many objects run slower than on Linux.
+- `JS_SetWasmCacheDir` returns -1. `JS_SetWasmCache`, with which the host keeps the bytes, works.
+- The pages of a thread's stack are taken from the system when a runtime starts to use it, as far down as the engine's stack limit allows.
+- An exception of C++ or of the system must not leave a C function that compiled code called: there is no unwind data for compiled code.
+
+`-DCMAKE_C_FLAGS=-DQJS_JIT_TEST_HOST=1` makes a build for x86-64 Linux whose compiled code calls C functions as it does on Windows, to test that part.
+
 ## Getting the source
 
 ```bash
