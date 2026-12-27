@@ -461,7 +461,7 @@ static void gcp_free(JSRuntime *rt)
         JSGCObjectHeader *p = list_entry(rt->tmp_obj_list.next, JSGCObjectHeader, link);
 
         __builtin_prefetch(p->link.next);
-        if ((++n & 15) == 0 && gcp_over(rt))
+        if ((++n & 15) == 0 && gcp_freed(rt, 0))
             break;
         switch (JS_GC_TYPE(p)) {
         case JS_GC_OBJ_TYPE_JS_OBJECT:
@@ -485,7 +485,7 @@ static void gcp_free(JSRuntime *rt)
         while (!list_empty(&rt->gcp.shapes)) {
             JSGCObjectHeader *p = list_entry(rt->gcp.shapes.next, JSGCObjectHeader, link);
 
-            if ((++n & 15) == 0 && gcp_over(rt))
+            if ((++n & 15) == 0 && gcp_freed(rt, 0))
                 break;
             if (JS_REF_COUNT(p) != 0) {
                 list_del(&p->link);
@@ -505,7 +505,7 @@ static void gcp_free(JSRuntime *rt)
         list_add_tail(el, JS_GC_IN_ZCT(p) ? &parked : &rt->gcp.shells);
     }
     list_splice_tail_init(&parked, &rt->gc_zero_ref_count_list);
-    while (rt->gcp.phase == GCP_SHELLS && !((++n & 15) == 0 && gcp_over(rt))) {
+    while (rt->gcp.phase == GCP_SHELLS && !((++n & 15) == 0 && gcp_freed(rt, 0))) {
         JSGCObjectHeader *p;
 
         if (list_empty(&rt->gcp.shells)) {
@@ -792,7 +792,7 @@ static void gcp_dead_free(JSRuntime *rt)
     uint32_t n = 0;
 
     rt->gc_phase = JS_GC_PHASE_DECREF;
-    while (!((++n & 15) == 0 && gcp_over(rt))) {
+    while (!((++n & 15) == 0 && gcp_freed(rt, acc.size))) {
         if (rt->gcp.part_n != 0) {
             JSFreeNode t = rt->gcp.part[--rt->gcp.part_n];
 
@@ -851,7 +851,7 @@ static void gcp_in_reconcile(JSRuntime *rt)
         rt->gcl.base = rt->malloc_state.malloc_size;
     js_gc_limit_alive(rt, rt->gcl.base);
     gcl_rest(rt);
-    while (rt->gcp.phase >= GCP_FREE && !gcw_frees(rt) && !gcp_over(rt))
+    while (rt->gcp.phase >= GCP_FREE && !gcw_frees(rt) && !gcp_freed(rt, 0))
         gcp_step(rt);
     rt->gcp.spent += js_cycles() - t;
     /* the heap grows although little was found: it is tried again, for the garbage may have come since */

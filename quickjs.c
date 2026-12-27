@@ -930,6 +930,8 @@ struct JSRuntime {
         bool whole;                     /* this one is done in one stop */
         uint64_t whole_t, whole_end;    /* when that stop began, and `deadline` before it */
         uint64_t whole_n, whole_most;   /* for gcp_stats: how many there were, and the longest */
+        size_t size_last, goal;         /* in use at the end of the last reconcile; what this one has to come down to before it leaves the rest (gcp_freed) */
+        uint64_t free_end;              /* but it ends at this time */
         uint32_t young_max;             /* so many objects does a young collection look at */
         struct list_head todo, garbage, shapes, shells, dying;
         JSValue *dead;                  /* and dying: nothing refers to them, they wait to be freed */
@@ -3802,6 +3804,22 @@ static inline bool gcl_want(JSRuntime *rt) { return rt->gcl.notes && rt->gcl.sus
 static void gcp_in_reconcile(JSRuntime *rt);
 static void gcp_table_free(JSRuntime *rt);
 static inline bool gcp_over(JSRuntime *rt) { return js_cycles() >= rt->gcp.deadline; }
+/* Whether a reconcile may leave the rest of what is dead for later ones: its time is over, and it has given back twice what the heap has grown by since the last one.
+   So the heap does not grow while anything waits, however fast the program makes garbage. `pending`: bytes that are freed and not counted yet. */
+static inline bool gcp_freed(JSRuntime *rt, size_t pending)
+{
+    uint64_t t = js_cycles();
+
+    return t >= rt->gcp.deadline && (rt->malloc_state.malloc_size - pending <= rt->gcp.goal || t >= rt->gcp.free_end);
+}
+/* When all that outlives the nursery is counted. The end is there because one large block that the program made and keeps is no reason for a long stop. */
+static void gcp_set_goal(JSRuntime *rt)
+{
+    size_t now = rt->malloc_state.malloc_size, more = now > rt->gcp.size_last ? now - rt->gcp.size_last : 0;
+
+    rt->gcp.goal = now > 2 * more ? now - 2 * more : 0;
+    rt->gcp.free_end = rt->gcp.deadline + 6000000;
+}
 static inline bool gcp_busy(JSRuntime *rt) { return rt->gcp.dead_at < rt->gcp.dead_n || rt->gcp.part_n != 0 || !list_empty(&rt->gcp.dying); }
 static inline void gcp_note(JSRuntime *rt) { rt->gcp.more = rt->gcp.phase != GCP_IDLE || gcp_busy(rt) || gcl_want(rt) || gcw_open(rt); }
 static inline void js_free_value_rt(JSRuntime *rt, JSValue v) { if (Y_NEGCHK(v)) return; js_free_value_rt_slow(rt, v); }
@@ -16064,7 +16082,7 @@ static inline __attribute__((always_inline)) void free_tree_as(JSRuntime *rt, JS
     for (;;) {
         if (pieces && unlikely(--left == 0)) {
             left = 64;
-            if (gcp_over(rt) && gcp_tree_wait(rt, stk, sp, p, k))
+            if (gcp_freed(rt, acc->size) && gcp_tree_wait(rt, stk, sp, p, k))
                 return;                     /* the rest in a later piece */
         }
         JSShape *sh = p->shape;
@@ -16108,7 +16126,7 @@ static inline __attribute__((always_inline)) void free_tree_as(JSRuntime *rt, JS
 #endif
                     if (unlikely(sp >= JS_TREE_PAUSE) && k != from)
                         break;              /* each visit gets on by one at least: all that wait may be such arrays */
-                    if (unlikely((k & 1023) == 0) && k != from && pieces && gcp_over(rt) && gcp_tree_wait(rt, stk, sp, p, k))
+                    if (unlikely((k & 1023) == 0) && k != from && pieces && gcp_freed(rt, acc->size) && gcp_tree_wait(rt, stk, sp, p, k))
                         return;
                     if (k + 6 < m && JS_VALUE_HAS_REF_COUNT(e[k + 6]))
                         __builtin_prefetch(js_rc(JS_VALUE_GET_PTR(e[k + 6])), 1, 3);
@@ -17166,6 +17184,7 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
 
         if (rt->gcp.deadline < t)
             rt->gcp.deadline = t;
+        gcp_set_goal(rt);
     }
 #if QJS_REGVM
     if (rt->retired_programs)
@@ -17196,7 +17215,7 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
         if (JS_REF_COUNT(s) != 0)
             continue;
         if (rt->gcp.on && (i & 63) == 63 && !over)
-            over = gcp_over(rt);
+            over = gcp_freed(rt, sacc.size);
         if (unlikely(over) && gcp_dead_add(rt, v))
             continue;
 #ifndef ENABLE_DUMPS
@@ -17238,7 +17257,7 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
                 continue;
             }
             if (rt->gcp.on && (i & 15) == 15 && !over)
-                over = gcp_over(rt);
+                over = gcp_freed(rt, facc.size);
             if (unlikely(over) && gcp_dead_add(rt, JS_MKPTR(JS_TAG_OBJECT, p)))
                 continue;
 #ifdef QJS_DRC_STATS
@@ -17341,8 +17360,10 @@ static void js_drc_reconcile(JSRuntime *rt)
     rt->zct_limit = 0;
 #endif
     js_drc_rearm_malloc_mark(rt);
-    if (rt->gcp.on)
+    if (rt->gcp.on) {
         rt->gcp.last = js_cycles();
+        rt->gcp.size_last = rt->malloc_state.malloc_size;
+    }
     if (unlikely(rt->gc_last || js_gc_last_chance(rt)) && !rt->gcp.ending)
         js_gc_in_one(rt);
 }
@@ -17356,6 +17377,8 @@ static void js_drc_rearm_malloc_mark(JSRuntime *rt)
     size_t slack = m >> 2;
     if (slack < js_drc_slack_min)
         slack = js_drc_slack_min;
+    if (rt->gcp.on && (gcp_busy(rt) || (rt->gcp.phase >= GCP_FREE && !gcw_frees(rt))) && slack > (size_t)1 << 20)
+        slack = (size_t)1 << 20;                /* only a reconcile frees what waits */
     rt->drc_malloc_mark = m + slack;
     if (JS_RELAXED_LOAD(y_norec_g)) rt->drc_malloc_mark = (size_t)-1;
 }
