@@ -110229,7 +110229,8 @@ static int js_concat_room(JSContext *ctx, JSObject *p, int64_t n, int64_t more)
 {
     uint32_t count = p->u.array.count, gap, i;
 
-    if (!JS_ARR_GENERIC(p) || count > n || (n - count > JS_ARRAY_HOLE_MAX_GAP && n > JS_ARRAY_HOLE_DECLARED) || n + more > INT32_MAX)
+    /* an element that was defined in the general way may have made it slow */
+    if (!p->fast_array || !JS_ARR_GENERIC(p) || count > n || (n - count > JS_ARRAY_HOLE_MAX_GAP && n > JS_ARRAY_HOLE_DECLARED) || n + more > INT32_MAX)
         return 0;
     if (p->u.array.u1.size < (uint32_t)(n + more) && expand_fast_array(ctx, p, (uint32_t)(n + more)) < 0)
         return -1;
