@@ -822,6 +822,15 @@ TEST_F(CDPWaitTest, ARefusedVariableIsAnErrorOfTheEvaluation) {
   EXPECT_NE(find(R"J("id":72)J").find("undefined"), std::string::npos) << find(R"J("id":72)J");
 }
 
+// What the end of a block calls for a `using` has the place of the value, and so has the check of the value.
+TEST_F(CDPWaitTest, AResourceHasThePlaceOfItsValue) {
+  send(R"J({"id":80,"method":"Debugger.enable"})J");
+  send(R"J({"id":81,"method":"Runtime.evaluate","params":{"expression":"(function closes() {\n  using   x = { [Symbol.dispose]() { throw new Error('d'); } };\n})()"}})J");
+  EXPECT_NE(find(R"J("id":81)J").find(":2:15)"), std::string::npos) << find(R"J("id":81)J");
+  send(R"J({"id":82,"method":"Runtime.evaluate","params":{"expression":"(function checks() {\n  using   x = 5;\n})()"}})J");
+  EXPECT_NE(find(R"J("id":82)J").find(":2:15)"), std::string::npos) << find(R"J("id":82)J");
+}
+
 // The variables that a function does not use are gone when its maker has returned, and a scope without any is none.
 TEST_F(CDPWaitTest, AFunctionListsOnlyTheVariablesItHolds) {
   run("function make() { let held = 1, lost = 2; { let gone = 3; return function f() { return held; }; } }\n"

@@ -72049,12 +72049,17 @@ static int is_let(JSParseState *s, int decl_mask)
         if (js_parse_seek_token(s, &pos)) {
             res = -1;
         }
+#if JS_POSITIONS
+                    const int init_line = s->token.line_num, init_col = s->token.col_num;
+#endif
     }
     return res;
 }
 
 /* Return 1 if the current token is `using` introducing a UsingDeclaration,
    0 if it is a plain identifier usage, or -1 on error.
+                        /* the check of the value, and what the end of the block calls if nothing with a place comes in between */
+                        JS_EMIT_AT(s, init_line, init_col);
    If `is_for_of` is true, `using of` is specifically treated as identifier
    per the for-of lookahead restriction. */
 static int is_using(JSParseState *s, bool is_for_of)
