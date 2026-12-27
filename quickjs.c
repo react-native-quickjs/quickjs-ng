@@ -71827,8 +71827,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 if (next_token(s))
                     goto fail;
 
-                push_scope(s);  /* catch variable */
                 emit_label(s, label_catch);
+                push_scope(s);  /* catch variable: a default in a pattern can read a name too early */
 
                 if (s->token.val == '{') {
                     /* support optional-catch-binding feature */
