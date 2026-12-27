@@ -216,6 +216,12 @@ static size_t insp_class_name(JSRuntime *rt, JSObject *p, char *buf, size_t max)
 {
     JSObject *o = p->shape->proto;
     int i;
+#if QJS_WASM && !QJS_JIT_TPL
+    const char *wasm = js_wasm_debug_class(rt, p);
+
+    if (wasm != NULL)
+        return (size_t)snprintf(buf, max, "%s", wasm);
+#endif
 
     /* the object of a generator is one of its function */
     if (p->class_id == JS_CLASS_GENERATOR || p->class_id == JS_CLASS_ASYNC_GENERATOR) {
@@ -2198,6 +2204,10 @@ static JSValue js_sub_native_text(JSContext *ctx, const char *s, size_t len)
     return v;
 }
 
+#if !QJS_WASM || QJS_JIT_TPL
+JSValue JS_GetDebugWasmType(JSContext *ctx, JSValueConst v) { (void)ctx; (void)v; return JS_UNDEFINED; }
+#endif
+
 JSValue JS_GetDebugFunctionText(JSContext *ctx, JSValueConst f)
 {
     static const char tail[] = "{\n    [native code]\n}";
@@ -2207,6 +2217,11 @@ JSValue JS_GetDebugFunctionText(JSContext *ctx, JSValueConst f)
 
     if (JS_IsObject(f) && JS_VALUE_GET_OBJ(f)->class_id == JS_CLASS_BOUND_FUNCTION)
         return JS_NewString(ctx, "function () { [native code] }");
+#if QJS_WASM && !QJS_JIT_TPL
+    v = js_wasm_debug_text(ctx, f);
+    if (!JS_IsUndefined(v))
+        return v;
+#endif
     v = js_function_toString(ctx, f, 0, NULL);
 
     if (!JS_IsString(v) || !JS_IsDebugBuiltin(f))
@@ -2531,6 +2546,9 @@ JSValue JS_GetDebugInternals(JSContext *ctx, JSValueConst v)
         break;
     }
     default:
+#if QJS_WASM && !QJS_JIT_TPL
+        r |= js_wasm_debug_internals(ctx, list, &n, v);
+#endif
         break;
     }
     return insp_list_done(ctx, list, r);
@@ -3606,7 +3624,7 @@ int JS_GetDebugStops(JSContext *ctx, uint32_t script, JSDebugStop **pstops)
                 insp_lines_step(&l);
             if (kind == JS_DEBUG_TRACE_SUSPEND)
                 continue; /* a step ends there, but no breakpoint can be set */
-            stops[n] = (JSDebugStop){ l.line, l.col, kind, f->start_line, f->start_col, true };
+            stops[n] = (JSDebugStop){ l.line, l.col, kind, f->start_line, f->start_col, true, f->end_line, f->end_col };
             /* the same place again: a call at the start of its statement, or code that is there twice */
             for (int i = n - 1; i >= from && i >= n - 64; i--)
                 if (stops[i].line == l.line && stops[i].col == l.col) {
@@ -4118,6 +4136,12 @@ int JS_GetDebugScopes(JSContext *ctx, int level, JSValueConst func, JSDebugScope
     InspScopes k = { ctx, NULL, 0, 0, -1, JS_ATOM_NULL, JS_UNDEFINED, -1 };
 
     *pscopes = NULL;
+#if QJS_WASM && !QJS_JIT_TPL
+    JSDebugFrame f;
+
+    if (level >= 0 && js_debug_find_frame(ctx->rt, level, &f) && f.wasm != NULL)
+        return js_wasm_debug_scopes(ctx, &f, level, pscopes);
+#endif
     if (js_debug_scopes(&k, level, func) < 0) {
         JS_FreeDebugScopes(ctx, k.list, k.n);
         return -1;

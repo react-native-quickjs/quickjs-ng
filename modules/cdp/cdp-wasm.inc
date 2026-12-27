@@ -332,49 +332,7 @@ static void wasm_stops(Script *k) {
         k->stops = p;
         cap = cap * 2 + 64;
       }
-      k->stops[k->nstops++] = (JSDebugStop){1, at, 0, 1, start, true};
+      k->stops[k->nstops++] = (JSDebugStop){1, at, 0, 1, start, true, 1, (int)(b.end - k->wasm)};
     }
   }
-}
-
-/* `$` and the name of the function whose body starts at the byte: what the
-   module calls it, else how it is exported, else its number. */
-static char *wasm_function_name(const Script *k, int start) {
-  Bytes b = wasm_section_of(k, 2), body, name = {NULL, NULL, true};
-  uint32_t index = 0;
-  if (b.p < b.end)
-    for (uint32_t n = wasm_number(&b); n-- && !b.bad;) {
-      wasm_part(&b);
-      wasm_part(&b);
-      const uint8_t kind = b.p < b.end ? *b.p : 0;
-      wasm_skip(&b, 1);
-      if (kind == 0) index++;
-      if (kind == 1 || kind == 3) wasm_skip_type(&b);
-      if (kind == 4) wasm_skip_number(&b);
-      if (kind == 1 || kind == 2) wasm_skip_numbers(&b, wasm_number(&b) & 1 ? 2 : 1);
-      else if (kind == 3) wasm_skip(&b, 1);
-      else wasm_skip_number(&b);
-    }
-  for (b = wasm_bodies(k); wasm_body(&b, &body) && body.p - k->wasm != start;) index++;
-
-  if (wasm_custom(k, "name", &b))
-    for (int id; name.bad && (id = wasm_section(&b, &body)) >= 0;)
-      if (id == 1)
-        for (uint32_t n = wasm_number(&body); n-- && !body.bad && name.bad;) {
-          const uint32_t i = wasm_number(&body);
-          const Bytes text = wasm_part(&body);
-          if (i == index) name = text;
-        }
-  b = wasm_section_of(k, 7);
-  if (name.bad && b.p < b.end)
-    for (uint32_t n = wasm_number(&b); n-- && !b.bad && name.bad;) {
-      const Bytes text = wasm_part(&b);
-      const uint8_t kind = b.p < b.end ? *b.p : 1;
-      wasm_skip(&b, 1);
-      if (wasm_number(&b) == index && kind == 0) name = text;
-    }
-  if (name.bad) return text_format("$func%u", (unsigned)index);
-  char *text = wasm_text(name), *r = text_format("$%s", text ? text : "");
-  free(text);
-  return r;
 }

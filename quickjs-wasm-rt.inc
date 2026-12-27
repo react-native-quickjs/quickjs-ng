@@ -84,6 +84,8 @@ typedef struct JWStore {
     union JWSlot *cfp;
 #if JS_ENABLE_DEBUGGER
     JWRun *run;                     /* the innermost one */
+    JSClassID value_cls, view_cls, names_cls;   /* of what a debugger shows; 0 before it has shown something */
+    struct JWEval *eval;            /* the evaluation that is about to start */
     JWOut *out;
     struct JWFound *found;          /* where addresses are, for profiles; NULL: not made yet */
 #endif
@@ -175,6 +177,9 @@ typedef struct JWOwner {
     uint8_t *dropped;               /* per segment: elements, then data */
     uint64_t *made;                 /* the values of JWModule.made, and */
     JSValue *madeh;                 /* what they need */
+#if JS_ENABLE_DEBUGGER
+    struct JWDebugNames *names;     /* of its parts, once a debugger has asked */
+#endif
 } JWOwner;
 
 typedef struct JWFuncObj { JWFunc *f; JWOwner *own; JSValue inst; } JWFuncObj;
@@ -278,8 +283,20 @@ static __attribute__((noinline)) void jw_prof_over(JSContext *ctx, JWFunc *f);
 #endif
 #if JW_TEST_ENV && JS_ENABLE_DEBUGGER
 static void jw_test_walk(JSRuntime *rt, const union JWSlot *fp);
-static int jw_test_mode(void);
 #endif
+/* What a test asks for: 1: compile each function when it is called, 2: interpret everything, 3: like 1, but every other function is interpreted,
+   4: interpret everything by the code for a debugger, 5: and collect garbage at each instruction, 6: by turns
+   a module with that code, one that is compiled and one that is interpreted. */
+static int jw_test_mode(void)
+{
+#if JW_TEST_ENV
+    const char *e = js_env("QJS_WASM_LAZY");
+
+    if (e != NULL && *e >= '1' && *e <= '6')
+        return *e - '0';
+#endif
+    return 0;
+}
 static __attribute__((used, noinline)) uint64_t jw_host(JWFunc *f, JWRegs *r, const uint64_t *stk);
 static __attribute__((used, noinline)) const void *jw_lazy(JWFunc *f);
 static __attribute__((used, noinline)) uint64_t jw_interp(JWFunc *f, JWRegs *r, const uint64_t *stk);
@@ -517,6 +534,12 @@ static __attribute__((noreturn)) SS_NO_ASAN void jw_raise(JSRuntime *rt, void **
     js_wasm_unwind(end);
 }
 
+#if JS_ENABLE_DEBUGGER
+static void jw_tell_thrown(JSContext *ctx);
+#else
+#define jw_tell_thrown(ctx) ((void)0)
+#endif
+
 static void jw_trap(JWInstance *in, uint32_t kind)
 {
     static const char *const text[JWTR_COUNT] = {
@@ -540,6 +563,7 @@ static void jw_trap(JWInstance *in, uint32_t kind)
     else
         jw_throw(ctx, JO_RUNTIME_ERROR, "%s", text[kind]);
     js_wasm_set_trap(ctx->rt->current_exception);
+    jw_tell_thrown(ctx);
     jw_unwind(ctx->rt);
 }
 
@@ -1672,19 +1696,6 @@ static void *jw_thread(void *arg)
     return NULL;
 }
 
-/* What a test asks for: 1: compile each function when it is called, 2: interpret everything, 3: like 1, but every other function is interpreted,
-   4: interpret everything by the code for a debugger, 5: and collect garbage at each instruction. */
-static int jw_test_mode(void)
-{
-#if JW_TEST_ENV
-    const char *e = js_env("QJS_WASM_LAZY");
-
-    if (e != NULL && *e >= '1' && *e <= '5')
-        return *e - '0';
-#endif
-    return 0;
-}
-
 /* Function `i` of a module that is compiled one by one; NULL: it is interpreted, with `*later` only for this call. */
 static const void *jw_code_of(JWInstance *in, uint32_t i, int *later)
 {
@@ -2701,6 +2712,7 @@ static const void *const jw_helpers[JWH_COUNT] = {
 
 #include "quickjs-wasm-interp.inc"
 #if JS_ENABLE_DEBUGGER
+static void js_wasm_debug_names_free(JSRuntime *rt, JWOwner *own);
 #include "quickjs-wasm-prof.inc"
 #endif
 
@@ -2871,6 +2883,9 @@ static void js_wasm_instance_finalizer(JSRuntime *rt, JSValueConst val)
         jw_tag_put(rt, own->tags[i]);
     js_free_rt(rt, own->tags);
     js_free_rt(rt, own->dropped);
+#if JS_ENABLE_DEBUGGER
+    js_wasm_debug_names_free(rt, own);
+#endif
     jw_module_put(rt, m);
     js_release_context(own->ctx);
     own->obj = NULL;
@@ -4861,3 +4876,5 @@ fail:
     JS_FreeValue(ctx, ns);
     return -1;
 }
+
+#include "quickjs-wasm-debug.inc"

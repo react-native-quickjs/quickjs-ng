@@ -225,7 +225,15 @@ static uint32_t jw_words(const JWFunc *f, int results)
     return k;
 }
 
-static JWIFn *jw_translate(const JWModule *m, uint32_t i);
+/* What a function has in its slots in front of the instruction at byte `at` of the module: its locals and then the operands, the lowest first. */
+typedef struct JWProbeVal { uint32_t slot; uint8_t type; } JWProbeVal;
+typedef struct JWProbe {
+    uint32_t at, nlocals, nstack;
+    uint8_t found;
+    JWProbeVal *v;                  /* from malloc */
+} JWProbe;
+
+static JWIFn *jw_translate(const JWModule *m, uint32_t i, JWProbe *probe);
 
 /* The code to interpret function `i`, without the imported ones. */
 static const JWIFn *jw_ifn(JWInstance *in, uint32_t i)
@@ -236,7 +244,7 @@ static const JWIFn *jw_ifn(JWInstance *in, uint32_t i)
     if (c->ifn == NULL)
         c->ifn = calloc(m->nfuncs - m->nimpf + 1, sizeof(*c->ifn));
     if (c->ifn != NULL && c->ifn[i] == NULL)
-        if ((c->ifn[i] = jw_translate(m, i)) != NULL) {
+        if ((c->ifn[i] = jw_translate(m, i, NULL)) != NULL) {
             c->ifn[i]->next = c->ifns;
             c->ifns = c->ifn[i];
 #if JS_ENABLE_DEBUGGER
@@ -383,6 +391,21 @@ static __attribute__((noinline)) int jw_stop(JWInstance *in, JWSlot *fp, const J
     if (ctx->debug_trace(ctx, JS_ATOM_NULL, JS_ATOM_NULL, 1, (int)pc[1].x + 1, 0, ctx->debug_trace_opaque) != 0 && !JS_HasException(ctx))
         JS_ThrowInternalError(ctx, "aborted by debugger");
     return JS_HasException(ctx);
+}
+
+/* An exception is thrown. The debugger is told while the frame of the instruction is there, if it is one of code with stops; else the function of
+   JavaScript that the exception comes to tells it. */
+static __attribute__((noinline)) void jw_tell_thrown(JSContext *ctx)
+{
+    JSRuntime *rt = ctx->rt;
+    JSDebugWalk w;
+    JSDebugFrame f;
+
+    if (likely(ctx->debug_exception == NULL) || JS_IsUncatchableError(rt->current_exception))
+        return;
+    js_debug_walk_init(rt, &w);
+    if (js_debug_walk_next(rt, &w, &f) && f.wasm != NULL)
+        js_debug_exception(ctx);
 }
 
 static bool js_wasm_prof_step(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out);
@@ -786,18 +809,32 @@ static const JWClause *jw_clause(JWInstance *in, const JWIFn *f, const JWCell *p
     return NULL;
 }
 
+#if JS_ENABLE_DEBUGGER
+/* Does the frame take the exception where it is? */
+static bool js_wasm_debug_catches(JSRuntime *rt, const JSDebugFrame *f, JSValueConst exc)
+{
+    JWInstance *in = (JWInstance *)f->wasm;
+    const JWCell *pc = f->wasm_pc;
+
+    return !jw_never_caught(exc) && jw_clause(in, jw_ifn_at(in, pc - 1), pc, JS_GetOpaque(exc, rt->wasm->cls[JO_EXCEPTION])) != NULL;
+}
+#endif
+
 /* An exception is set, thrown by the instruction in front of `pc` or by what that one called. Returns where it is caught, and leaves the
    instance and the frame there in the runtime; it does not come back when no function of this run of the machine catches it. */
 static const JWCell *jw_catch(JWInstance *in, JWSlot *fp, const JWCell *pc)
 {
     JSRuntime *rt = in->own->ctx->rt;
     JWStore *st = rt->wasm;
-    JSValue v = rt->current_exception;
+    JSValue v;
     uint64_t e;
-    JWExn *x = JS_GetOpaque(v, st->cls[JO_EXCEPTION]);
+    JWExn *x;
     const JWClause *c;
     const JWIFn *f;
 
+    jw_tell_thrown(in->own->ctx);
+    v = rt->current_exception;
+    x = JS_GetOpaque(v, st->cls[JO_EXCEPTION]);
     if (jw_never_caught(v))
         jw_unwind(rt);
     for (;;) {

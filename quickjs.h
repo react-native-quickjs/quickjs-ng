@@ -1013,6 +1013,11 @@ typedef struct JSDebugLocalVar {
     int scope_level;
 } JSDebugLocalVar;
 
+/* Between a call with `on` and one without, reading the frames of a deep stack one after the other costs the same for each: the engine
+   goes on from the frame it gave last. The function that runs at the first call must not return before the last one; code that runs in
+   between, as for an evaluation, is no problem. Calls can be nested. */
+JS_EXTERN void JS_HoldDebugStack(JSContext *ctx, bool on);
+
 /* Get the call stack depth (0 when no frames are active). */
 JS_EXTERN int JS_GetStackDepth(JSContext *ctx);
 
@@ -1162,6 +1167,7 @@ typedef struct JSDebugStop {
     int kind;                /* JS_DEBUG_TRACE_*, 0 for a statement */
     int func_line, func_col; /* of the function it is in, as in JSDebugFrameInfo */
     bool first;              /* the first of those at this place to be reached */
+    int func_end_line, func_end_col; /* the last `}` of the function; 0 if not known, as of a script */
 } JSDebugStop;
 JS_EXTERN int JS_GetDebugStops(JSContext *ctx, uint32_t script, JSDebugStop **stops);
 
@@ -1244,6 +1250,9 @@ typedef enum JSDebugKind {
 JS_EXTERN JSDebugKind JS_GetDebugKind(JSValueConst v);
 /* The name of the function that made the object, as far as its prototypes say. */
 JS_EXTERN JSValue JS_GetDebugClassName(JSContext *ctx, JSValueConst v);
+/* The scopes and evaluations at a frame of WebAssembly have objects with the properties `type` and `value` for its values. The type of such a
+   value, a string; undefined for all others. */
+JS_EXTERN JSValue JS_GetDebugWasmType(JSContext *ctx, JSValueConst v);
 JS_EXTERN JSValue JS_GetDebugFunctionText(JSContext *ctx, JSValueConst f);
 JS_EXTERN JSValue JS_GetDebugDateText(JSContext *ctx, JSValueConst date);
 JS_EXTERN JSValue JS_GetDebugDateISO(JSContext *ctx, JSValueConst date);

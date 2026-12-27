@@ -915,6 +915,7 @@ struct JSRuntime {
     bool debug_no_reject;           /* the engine itself calls a reject function */
     struct JSStackFrame *debug_eval_frame; /* the copy of a frame that JS_EvalInDebugScope() evaluates in, or NULL */
     struct JSDebugEval *debug_eval; /* what goes with it */
+    struct JSDebugHeld *debug_held; /* the place in the stack that JS_HoldDebugStack() keeps, or NULL */
     bool debug_redefines;           /* a declaration at the top level can be one of a name that has one */
     struct { struct JSDebugFnInfo **tab; uint32_t count, size; } debug_infos; /* by the address of the function's bytecode */
     struct JSDebugFnInfo *debug_gone; /* functions that are gone, whose counts nobody has read yet */
@@ -8769,7 +8770,10 @@ uint32_t JS_SetNextScriptId(JSRuntime *rt, uint32_t id)
     return old;
 }
 
-JSValue JS_GetDebugThis(JSContext *ctx, int level)
+#define JS_DEBUG_HIDDEN_SCRIPT (UINT32_MAX - 1) /* not a number that a script gets later: such code can outlive its call, and has stops */
+
+/* The debugger's own code, which it is not told of: at a frame, or with level -1 a program. */
+static JSValue js_debug_hidden_eval(JSContext *ctx, int level, const char *text, size_t len)
 {
     JSRuntime *rt = ctx->rt;
     JSDebugScriptFunc *const cb = rt->debug_script;
@@ -8777,11 +8781,24 @@ JSValue JS_GetDebugThis(JSContext *ctx, int level)
     JSValue v;
 
     rt->debug_script = NULL;
-    rt->next_script = UINT32_MAX - 1; /* not a number that a script gets later: this code can outlive the call, and has stops */
-    v = JS_EvalInDebugScope(ctx, level, 0, "this", 4, "");
+    rt->next_script = JS_DEBUG_HIDDEN_SCRIPT;
+    v = level < 0 ? JS_Eval(ctx, text, len, "", JS_EVAL_TYPE_GLOBAL) : JS_EvalInDebugScope(ctx, level, 0, text, len, "");
     rt->debug_script = cb;
     rt->next_script = last;
     return v;
+}
+
+#if QJS_WASM && !QJS_JIT_TPL
+static JSValue js_wasm_debug_eval(JSContext *ctx, const JSDebugFrame *f, int level, const char *input, size_t len, const char *filename);
+#endif
+
+JSValue JS_GetDebugThis(JSContext *ctx, int level)
+{
+    JSDebugFrame f;
+
+    if (js_debug_find_frame(ctx->rt, level, &f) && f.wasm != NULL)
+        return JS_UNDEFINED;
+    return js_debug_hidden_eval(ctx, level, "this", 4);
 }
 
 #if QJS_EMBED
@@ -8799,6 +8816,10 @@ JSValue JS_EvalInDebugScope(JSContext *ctx, int level, int scope, const char *in
     JSRuntime *rt = ctx->rt;
 
     sf = js_debug_open_frame(ctx, level, &scratch, &fr);
+#if QJS_WASM && !QJS_JIT_TPL
+    if (!sf && js_debug_find_frame(rt, level, &fr) && fr.wasm != NULL)
+        return js_wasm_debug_eval(ctx, &fr, level, input, input_len, filename);
+#endif
     if (!sf)
         return JS_ThrowReferenceError(ctx, "no stack frame at level %d", level);
     b = js_debug_frame_fn(&fr);
@@ -8951,6 +8972,10 @@ int JS_GetFrameInfoAtLevel(JSContext *ctx, int level, JSDebugFrameInfo *info)
     }
 #endif
     b = js_debug_frame_fn(&fr);
+    if (b != NULL && b->script_id == JS_DEBUG_HIDDEN_SCRIPT) {
+        info->is_native = true;
+        return 0;
+    }
     if (b == NULL) {
         info->is_native = true;
         if (fr.cb == NULL && fr.at.sf != NULL && JS_VALUE_GET_TAG(fr.at.sf->cur_func) == JS_TAG_OBJECT)
@@ -8996,11 +9021,12 @@ int JS_GetStackDepth(JSContext *ctx)
     return 0;
 }
 
+void JS_HoldDebugStack(JSContext *ctx, bool on) { (void)ctx; (void)on; }
 const void *JS_GetDebugAwaiter(JSContext *ctx, int level) { (void)ctx; (void)level; return NULL; }
 void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_SetNextScriptColumn(JSRuntime *rt, int col) { (void)rt; (void)col; }
-void JS_SetDebugRunEndHandler(JSRuntime *rt, JSDebugRunEndFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_SetDebugWasm(JSRuntime *rt, bool on) { (void)rt; (void)on; }
+void JS_SetDebugRunEndHandler(JSRuntime *rt, JSDebugRunEndFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_GetDebugStackPlace(JSRuntime *rt, uint32_t script_id, int *line, int *col) { (void)rt; (void)script_id; (void)line; (void)col; }
 void JS_FreeInspectText(char *text) { (void)text; }
 uint32_t JS_StartCPUProfile(JSContext *ctx, uint32_t interval_us) { (void)ctx; (void)interval_us; return 0; }
@@ -9051,6 +9077,7 @@ void JS_SetDebugInterruptHandler(JSRuntime *rt, JSDebugInterruptFunc *cb, void *
 void JS_RequestDebugInterrupt(JSRuntime *rt) { (void)rt; }
 JSDebugKind JS_GetDebugKind(JSValueConst v) { (void)v; return JS_DEBUG_KIND_NONE; }
 JSValue JS_GetDebugClassName(JSContext *ctx, JSValueConst v) { (void)v; return JS_NewString(ctx, "Object"); }
+JSValue JS_GetDebugWasmType(JSContext *ctx, JSValueConst v) { (void)ctx; (void)v; return JS_UNDEFINED; }
 JSValue JS_GetDebugFunctionText(JSContext *ctx, JSValueConst f) { return JS_ToString(ctx, f); }
 JSValue JS_GetDebugDateText(JSContext *ctx, JSValueConst date) { return JS_ToString(ctx, date); }
 bool JS_IsDebugBuiltin(JSValueConst f) { (void)f; return false; }
@@ -142327,6 +142354,13 @@ static bool js_jit_debug_step(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out);
 static const struct JWRun *js_wasm_debug_runs(JSRuntime *rt);
 static bool js_wasm_debug_step(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out);
 static bool js_wasm_debug_place(JSContext *ctx, JSValueConst v, uint32_t *script, int *line, int *col);
+static bool js_wasm_debug_catches(JSRuntime *rt, const JSDebugFrame *f, JSValueConst exc);
+static int js_wasm_debug_scopes(JSContext *ctx, const JSDebugFrame *f, int level, JSDebugScope **pscopes);
+static const char *js_wasm_debug_class(JSRuntime *rt, const JSObject *p);
+static JSValue js_wasm_debug_name(JSContext *ctx, const JSDebugFrame *f);
+static JSValue js_wasm_debug_text(JSContext *ctx, JSValueConst v);
+static int js_wasm_debug_internals(JSContext *ctx, JSValue list, uint32_t *pn, JSValueConst v);
+static JSValue js_wasm_debug_body(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 static const struct JWOut *js_wasm_prof_outs(JSRuntime *rt);
 static bool js_wasm_prof_info(const JSDebugFrame *f, char *name, size_t size, uint32_t *script, int *col);
 static bool js_wasm_is_func(JSRuntime *rt, const JSObject *p);
@@ -142395,15 +142429,103 @@ static bool js_debug_walk_next(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out)
     return false;
 }
 
-static bool js_debug_find_frame(JSRuntime *rt, int level, JSDebugFrame *out)
+/* The place that the last reader of a frame got to. The frames from `start` outwards stay as they are as long as it is kept. */
+typedef struct JSDebugHeld {
+    int count;                      /* of the calls that keep it */
+    const JSDebugEval *eval;        /* rt->debug_eval at that time: what it evaluates in is left out of the walk */
+    JSDebugWalk start, walk;
+    JSDebugFrame frame;             /* the one at `level`, which the walk gave last; -1: none yet */
+    int level;
+    bool normal;
+} JSDebugHeld;
+
+void JS_HoldDebugStack(JSContext *ctx, bool on)
+{
+    JSRuntime *rt = ctx->rt;
+    JSDebugHeld *h = rt->debug_held;
+
+    if (!on) {
+        if (h != NULL && --h->count == 0) {
+            rt->debug_held = NULL;
+            free(h);
+        }
+        return;
+    }
+    if (h != NULL) {
+        h->count++;
+        return;
+    }
+    h = malloc(sizeof(*h)); /* not the program's memory; without it each frame is looked for from the start */
+    if (h == NULL)
+        return;
+    js_debug_walk_init(rt, &h->start);
+    h->count = 1;
+    h->eval = rt->debug_eval;
+    h->level = -1;
+    rt->debug_held = h;
+}
+
+/* Is the stack that `h` was made for the one there is now? A frame that was entered since then would be the first of the walk. */
+static bool js_debug_is_held(JSRuntime *rt, const JSDebugHeld *h)
 {
     JSDebugWalk w;
 
     js_debug_walk_init(rt, &w);
-    while (js_debug_walk_next(rt, &w, out))
-        if (level-- == 0)
-            return true;
-    return false;
+    return h->eval == rt->debug_eval && h->start.it.sf == w.it.sf && h->start.it.light == w.it.light
+#if QJS_JIT
+        && h->start.act == w.act && h->start.run == w.run
+#endif
+        ;
+}
+
+static bool js_debug_is_normal(const JSDebugFrame *f)
+{
+    const JSFunctionBytecode *b = js_debug_frame_fn(f);
+
+    return b == NULL || b->func_kind == JS_FUNC_NORMAL;
+}
+
+/* `pnormal`: no function from the innermost to this one is async or a generator. */
+static bool js_debug_frame_at(JSRuntime *rt, int level, JSDebugFrame *out, bool *pnormal)
+{
+    JSDebugHeld *h = rt->debug_held;
+    JSDebugWalk w;
+
+    *pnormal = true;
+    if (level < 0)
+        return false;
+    if (h == NULL || !js_debug_is_held(rt, h)) {
+        js_debug_walk_init(rt, &w);
+        while (js_debug_walk_next(rt, &w, out)) {
+            *pnormal = *pnormal && js_debug_is_normal(out);
+            if (level-- == 0)
+                return true;
+        }
+        return false;
+    }
+    if (h->level < 0 || level < h->level) {
+        h->walk = h->start;
+        h->level = -1;
+        h->normal = true;
+    }
+    while (h->level < level) {
+        if (!js_debug_walk_next(rt, &h->walk, &h->frame)) {
+            h->level = -1;
+            return false;
+        }
+        h->normal = h->normal && js_debug_is_normal(&h->frame);
+        h->level++;
+    }
+    *out = h->frame;
+    *pnormal = h->normal;
+    return true;
+}
+
+static bool js_debug_find_frame(JSRuntime *rt, int level, JSDebugFrame *out)
+{
+    bool normal;
+
+    return js_debug_frame_at(rt, level, out, &normal);
 }
 
 /* The function of the frame with the program it runs, or NULL for a native one. */
@@ -142818,6 +142940,12 @@ static bool js_debug_caught(JSContext *ctx, JSObject *promise, bool *prejects)
         JSFunctionBytecode *b = js_debug_frame_fn(&f);
         bool async;
 
+#if QJS_WASM && QJS_JIT && !QJS_JIT_TPL
+        if (f.wasm != NULL && !rejection && js_wasm_debug_catches(rt, &f, rt->debug_thrown)) {
+            *prejects = false;
+            return true;
+        }
+#endif
         if (b == NULL) {
             /* what its function throws rejects the new promise */
             if (f.at.sf != NULL && (JS_IsCFunction(ctx, f.at.sf->cur_func, js_promise_constructor, 0) ||
@@ -142998,17 +143126,12 @@ static no_inline JSValue js_debug_call_again(JSContext *ctx)
 static void *js_debug_restartable(JSContext *ctx, int level)
 {
     JSRuntime *rt = ctx->rt;
-    JSDebugWalk w;
     JSDebugFrame f;
+    bool normal;
 
-    js_debug_walk_init(rt, &w);
-    for (int i = 0; js_debug_walk_next(rt, &w, &f); i++) {
+    if (js_debug_frame_at(rt, level, &f, &normal) && normal) {
         const JSFunctionBytecode *b = js_debug_frame_fn(&f);
 
-        if (b != NULL && b->func_kind != JS_FUNC_NORMAL)
-            return NULL;
-        if (i < level)
-            continue;
         if (b == NULL || !b->has_stops || f.cb != NULL || b->is_derived_class_constructor)
             return NULL;
 #if QJS_REGVM
@@ -143034,6 +143157,16 @@ JSValue JS_GetDebugFrameName(JSContext *ctx, int level)
     JSValue name = JS_UNDEFINED;
 
     sf = js_debug_open_frame(ctx, level, &scratch, &fr);
+#if QJS_WASM && !QJS_JIT_TPL
+    if (sf == NULL && js_debug_find_frame(ctx->rt, level, &fr) && fr.wasm != NULL) {
+        name = js_wasm_debug_name(ctx, &fr);
+        if (JS_IsException(name)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            name = JS_UNDEFINED;
+        }
+        return name;
+    }
+#endif
     if (sf == NULL)
         return name;
     b = js_debug_frame_fn(&fr);

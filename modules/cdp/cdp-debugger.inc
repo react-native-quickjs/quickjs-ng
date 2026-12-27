@@ -34,6 +34,10 @@ static void update_armed(QJSCDPAgent *agent) {
 
 /* ---- scripts ---- */
 
+static bool is_before(int line, int col, int line2, int col2) {
+  return line < line2 || (line == line2 && col < col2);
+}
+
 static Script *script_by_id(QJSCDPAgent *agent, uint32_t id) {
   int lo = 0, hi = agent->nscripts;
   while (lo < hi) {
@@ -278,21 +282,36 @@ static void need_stops(QJSCDPAgent *agent, Script *k) {
   JS_FreeValue(ctx, again);
 }
 
-/* The first place at or behind it where the program can stop. From 0. */
+/* The first place at or behind it where the program can stop, in the innermost
+   function around it; behind the last one there it is that one. From 0. */
 static bool resolve_place(QJSCDPAgent *agent, Script *k, int *line, int *col) {
   if (k->failed || *line > k->end_line) return false;
   need_stops(agent, k);
+  const JSDebugStop *in = NULL, *found = NULL;
   for (int i = 0; i < k->nstops; i++) {
     const JSDebugStop *t = &k->stops[i];
-    if (t->line - 1 > *line || (t->line - 1 == *line && t->col - 1 >= *col)) {
-      /* what is between the functions of a module is no code */
-      if (k->wasm && t->func_col - 1 > *col) return false;
-      *line = t->line - 1;
-      *col = t->col - 1;
-      return true;
+    if (is_before(*line, *col, t->func_line - 1, t->func_col - 1) ||
+        (t->func_end_line && !is_before(*line, *col, t->func_end_line - 1, t->func_end_col)))
+      continue;
+    if (!in || !is_before(t->func_line, t->func_col, in->func_line, in->func_col)) in = t;
+  }
+  /* no function has the place: what is between those of a module, or in front of a script */
+  if (!in && k->wasm) return false;
+  for (int i = 0; i < k->nstops; i++) {
+    const JSDebugStop *t = &k->stops[i];
+    if (!is_before(t->line - 1, t->col - 1, *line, *col)) {
+      if (!in || !in->func_end_line || is_before(t->line - 1, t->col - 1, in->func_end_line - 1, in->func_end_col)) found = t;
+      break;
     }
   }
-  return false;
+  for (int i = 0; in && !found && i < k->nstops; i++)
+    if (k->stops[i].func_line == in->func_line && k->stops[i].func_col == in->func_col)
+      in = &k->stops[i]; /* they are sorted */
+  if (!found) found = in;
+  if (!found) return false;
+  *line = found->line - 1;
+  *col = found->col - 1;
+  return true;
 }
 
 /* ---- regular expressions ---- */
@@ -587,6 +606,18 @@ static void describe_text(QJSCDPAgent *agent, Script *k, const JSDebugScript *in
   measure_script(k);
 }
 
+/* A new script stops before its first statement for a session that has asked for this, for all scripts or for those with a source map, unless
+   all of it is in a black box. */
+static void instrument(Session *s, Script *k) {
+  if (k->failed || k->instrumented || !s->instrumentation ||
+      !(s->instrumentation & 1 || *k->map_url) ||
+      script_in_box(s, k, 0, 0, k->end_line, k->end_col))
+    return;
+  k->instrumented = true;
+  s->agent->ninstrumented++;
+  update_armed(s->agent);
+}
+
 /* A module has the bytes of one that the frontend knows: V8 tells of that one again. */
 static bool on_known_wasm(QJSCDPAgent *agent, const Context *c, const JSDebugScript *info) {
   for (int i = 0; i < agent->nscripts; i++) {
@@ -598,7 +629,10 @@ static bool on_known_wasm(QJSCDPAgent *agent, const Context *c, const JSDebugScr
     k->wasm_stops |= info->wasm_stops;
     enter(agent);
     EACH_SESSION(s, agent, c->group)
-      if (s->debugger_enabled) announce_script(s, k, info->ctx);
+      if (s->debugger_enabled) {
+        announce_script(s, k, info->ctx);
+        instrument(s, k);
+      }
     leave(agent);
     return true;
   }
@@ -653,13 +687,7 @@ static void on_script(const JSDebugScript *info, void *opaque) {
   EACH_SESSION(s, agent, c->group) {
     if (!s->debugger_enabled) continue;
     announce_script(s, k, info->ctx);
-    if (!k->failed && s->instrumentation &&
-        (s->instrumentation & 1 || *k->map_url) &&
-        !script_in_box(s, k, 0, 0, k->end_line, k->end_col) && !k->instrumented) {
-      k->instrumented = true;
-      agent->ninstrumented++;
-      update_armed(agent);
-    }
+    instrument(s, k);
   }
   k->fresh = false;
   leave(agent);
@@ -735,11 +763,13 @@ static bool frame_in_box(QJSCDPAgent *agent, int group, const JSDebugFrameInfo *
 static bool stack_in_box(QJSCDPAgent *agent, JSContext *ctx, int group, bool all) {
   JSDebugFrameInfo f;
   bool boxed = false;
+  JS_HoldDebugStack(ctx, true);
   for (int level = 0; JS_GetFrameInfoAtLevel(ctx, level, &f) == 0; level++) {
     if (f.is_native) continue;
     boxed = frame_in_box(agent, group, &f);
     if (!all || !boxed) break;
   }
+  JS_HoldDebugStack(ctx, false);
   return boxed;
 }
 
@@ -1102,6 +1132,7 @@ static Json *call_frames(Session *s, JSContext *ctx, JSValueConst returned) {
   int r, ordinal = 0;
 
   agent->quiet++;
+  JS_HoldDebugStack(ctx, true);
   for (int level = 0; (r = read_frame(agent, ctx, level, &f)) >= 0; level++) {
     if (r == 0) continue;
     const Context *c = context_of(agent, f.ctx);
@@ -1148,6 +1179,7 @@ static Json *call_frames(Session *s, JSContext *ctx, JSValueConst returned) {
     ordinal++;
     release_frame(&f);
   }
+  JS_HoldDebugStack(ctx, false);
   agent->quiet--;
   return frames;
 }
@@ -1595,9 +1627,11 @@ static int on_statement(
   if (step_stops(agent, ctx, group, flags, depth, &f) ||
       (stepping && (hits || why)))
     why |= WHY_STEP;
-  if (places && !hits && !why) {
+  /* also where it stops for another reason */
+  if (places && !hits) {
     agent->muted_script = f.script_id;
     agent->muted_line = line;
+    agent->muted_col = k && k->wasm ? col : 0;
     agent->muted_func = f.func_line;
   }
   if (arrived) why |= WHY_ASKED;
@@ -1616,6 +1650,7 @@ static int on_statement(
     if (flags & JS_DEBUG_TRACE_DEBUGGER_STMT) {
       agent->muted_script = f.script_id;
       agent->muted_line = line;
+      agent->muted_col = 0;
       agent->muted_func = f.func_line;
     }
   }
@@ -1650,7 +1685,7 @@ static void on_exception(
   if (has && !agent->silent && may_pause(agent, c->group) &&
       (agent->exceptions & (uncaught ? EXC_UNCAUGHT : EXC_CAUGHT)) &&
       !(agent->muted_line == f.line && agent->muted_script == f.script_id &&
-        agent->muted_func == f.func_line) &&
+        agent->muted_func == f.func_line && (!agent->muted_col || agent->muted_col == f.col)) &&
       !stack_in_box(agent, ctx, c->group, uncaught)) {
     forget_step(agent);
     if (pause_here(agent, ctx, c->group, rejection || (how & JS_DEBUG_TO_PROMISE) ? WHY_REJECTION : WHY_EXCEPTION, exception, uncaught, false) && !agent->restarting) {
@@ -2400,7 +2435,8 @@ static int wanted_frame(Session *s, int id, const Json *params, JSContext **pctx
     return -1;
   }
   FrameInfo k;
-  int r;
+  int r, found = -1;
+  if (ctx) JS_HoldDebugStack(ctx, true);
   for (int level = 0; ctx && (r = read_frame(s->agent, ctx, level, &k)) >= 0; level++) {
     if (r == 0) continue;
     JSContext *of = k.ctx;
@@ -2409,8 +2445,11 @@ static int wanted_frame(Session *s, int id, const Json *params, JSContext **pctx
     if (ordinal-- > 0) continue;
     if (!c || c->id != context) break;
     *pctx = of;
-    return level;
+    found = level;
+    break;
   }
+  if (ctx) JS_HoldDebugStack(ctx, false);
+  if (found >= 0) return found;
   send_error(s, id, missing);
   return -1;
 }
