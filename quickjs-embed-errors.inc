@@ -220,6 +220,8 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
         if (bt[i].sf != NULL && bt[i].sf == rt->debug_eval_frame)
             continue;
 #endif
+        if (JS_IsObject(bt[i].func) && JS_VALUE_GET_OBJ(bt[i].func)->class_id == JS_CLASS_C_FUNCTION && JS_VALUE_GET_OBJ(bt[i].func)->u.cfunc.hidden)
+            continue;
         /* V8's constructor of arrays has no frame */
         if (JS_IsObject(bt[i].func) && JS_VALUE_GET_OBJ(bt[i].func)->class_id == JS_CLASS_C_FUNCTION &&
             JS_VALUE_GET_OBJ(bt[i].func)->u.cfunc.c_function.generic == js_array_constructor)

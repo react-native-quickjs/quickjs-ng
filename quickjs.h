@@ -2116,6 +2116,8 @@ JS_EXTERN JSValue JS_NewCFunction3(JSContext *ctx, JSCFunction *func,
                                    const char *name,
                                    int length, JSCFunctionEnum cproto, int magic,
                                    JSValueConst proto_val, int n_fields);
+/* Where stacks are written as V8 does they leave this native function out, as V8 does with a function of its API. */
+JS_EXTERN void JS_HideFromStacks(JSValueConst func);
 JS_EXTERN JSValue JS_NewCFunctionData(JSContext *ctx, JSCFunctionData *func,
                                       int length, int magic, int data_len,
                                       JSValueConst *data);

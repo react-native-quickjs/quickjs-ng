@@ -3338,6 +3338,7 @@ struct JSObject {
             uint8_t lean;
             /* the same for the interpreter (see js_lean_kind_interp) */
             uint8_t lean_i;
+            bool hidden; /* stacks do not show it (JS_HideFromStacks) */
         } cfunc;
         /* array part for fast arrays and typed arrays */
         struct { /* JS_CLASS_ARRAY, JS_CLASS_ARGUMENTS, JS_CLASS_MAPPED_ARGUMENTS, JS_CLASS_UINT8C_ARRAY..JS_CLASS_FLOAT64_ARRAY */
@@ -14875,6 +14876,7 @@ JSValue JS_NewCFunction3(JSContext *ctx, JSCFunction *func,
     p->u.cfunc.magic = magic;
     p->u.cfunc.lean = 0;
     p->u.cfunc.lean_i = 0;
+    p->u.cfunc.hidden = false;
     p->is_constructor = (cproto == JS_CFUNC_constructor ||
                          cproto == JS_CFUNC_constructor_magic ||
                          cproto == JS_CFUNC_constructor_or_func ||
@@ -14893,6 +14895,12 @@ JSValue JS_NewCFunction3(JSContext *ctx, JSCFunction *func,
     }
     JS_FreeAtom(ctx, name_atom);
     return func_obj;
+}
+
+void JS_HideFromStacks(JSValueConst func)
+{
+    if (JS_IsObject(func) && JS_VALUE_GET_OBJ(func)->class_id == JS_CLASS_C_FUNCTION)
+        JS_VALUE_GET_OBJ(func)->u.cfunc.hidden = true;
 }
 
 /* Note: at least 'length' arguments will be readable in 'argv' */
