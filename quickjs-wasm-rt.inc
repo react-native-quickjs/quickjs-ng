@@ -555,6 +555,9 @@ static void jw_trap(JWInstance *in, uint32_t kind)
         [JWTR_NULL] = "dereferencing a null pointer",
         [JWTR_ARRAY] = "array element access out of bounds",
         [JWTR_CAST] = "illegal cast",
+        [JWTR_DATA_SEG] = "data segment out of bounds",
+        [JWTR_ELEM_SEG] = "element segment out of bounds",
+        [JWTR_RETHROW] = "rethrowing null value",
     };
     JSContext *ctx = in->own->ctx;
 
@@ -2692,7 +2695,7 @@ static void jwh_THROW(JWInstance *in, uint32_t i)
 static void jwh_THROW_REF(JWInstance *in, uint64_t v)
 {
     if (v == 0)
-        jw_trap(in, JWTR_NULL);
+        jw_trap(in, JWTR_RETHROW);
     jw_throw_exn(in->own->ctx, v);
     jw_raise(in->own->ctx->rt, __builtin_frame_address(0));
 }

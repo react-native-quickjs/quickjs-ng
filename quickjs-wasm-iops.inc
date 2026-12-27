@@ -477,7 +477,7 @@ COLD(BACK,
 /* ---- exceptions ---- */
 /* a new one with tag y and the values from slot x on; the one in slot x */
 COLD(THROW, jw_throw_new(in, pc[1].y, &fp[pc[1].x].u, 1); pc += 2; TAIL(RAISED))
-COLD(THROWREF, r = JWTR_NULL; if (fp[pc[1].x].u == 0) TAIL(TRAPPED); jw_throw_exn(in->own->ctx, fp[pc[1].x].u); pc += 2; TAIL(RAISED))
+COLD(THROWREF, r = JWTR_RETHROW; if (fp[pc[1].x].u == 0) TAIL(TRAPPED); jw_throw_exn(in->own->ctx, fp[pc[1].x].u); pc += 2; TAIL(RAISED))
 /* one was thrown by the instruction in front of pc */
 COLD(RAISED,
     const JWCell *to = jw_catch(in, fp, pc);
