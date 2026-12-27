@@ -103345,7 +103345,13 @@ static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
 #endif
     if (!str)
         return JS_EXCEPTION;
-    ret = ctx->eval_internal ? js_eval_json_literal(ctx, str, len) : JS_UNINITIALIZED;
+    ret = JS_UNINITIALIZED;
+#if JS_ENABLE_DEBUGGER
+    /* a debugger is told of every script */
+    if (likely(ctx->rt->debug_script == NULL))
+#endif
+    if (ctx->eval_internal)
+        ret = js_eval_json_literal(ctx, str, len);
     if (JS_IsUninitialized(ret)) {
         if (e != NULL && !memchr(str, '`', len)) {
             JSValue text = e->text, fn = e->fn;
