@@ -137037,7 +137037,7 @@ typedef enum AtomicsOpEnum {
 static JSObject *js_atomics_get_buf(JSContext *ctx,
                                     JSValueConst obj, JSValueConst idx_val,
                                     JSArrayBuffer **pabuf,
-                                    uint64_t *pindex, int is_waitable)
+                                    uint64_t *pindex, int is_waitable, bool is_write)
 {
     JSObject *p;
     JSTypedArray *ta;
@@ -137071,6 +137071,10 @@ static JSObject *js_atomics_get_buf(JSContext *ctx,
             return NULL;
         }
     }
+    if (is_write && abuf->immutable) {
+        JS_ThrowTypeErrorImmutableArrayBuffer(ctx);
+        return NULL;
+    }
     if (JS_ToIndex(ctx, &idx, idx_val)) {
         return NULL;
     }
@@ -137095,7 +137099,7 @@ static JSValue js_atomics_op(JSContext *ctx,
     JSObject *p;
     JSValue ret;
 
-    p = js_atomics_get_buf(ctx, argv[0], argv[1], NULL, &idx, 0);
+    p = js_atomics_get_buf(ctx, argv[0], argv[1], NULL, &idx, 0, op != ATOMICS_OP_LOAD);
     if (!p)
         return JS_EXCEPTION;
     size_log2 = typed_array_size_log2(p->class_id);
@@ -137241,7 +137245,7 @@ static JSValue js_atomics_store(JSContext *ctx,
     JSObject *p;
     JSValue ret;
 
-    p = js_atomics_get_buf(ctx, argv[0], argv[1], NULL, &idx, 0);
+    p = js_atomics_get_buf(ctx, argv[0], argv[1], NULL, &idx, 0, true);
     if (!p)
         return JS_EXCEPTION;
     size_log2 = typed_array_size_log2(p->class_id);
@@ -137492,7 +137496,7 @@ static JSValue js_atomics_wait(JSContext *ctx,
     int size_log2;
     double d;
 
-    p = js_atomics_get_buf(ctx, argv[0], argv[1], NULL, &idx, 2);
+    p = js_atomics_get_buf(ctx, argv[0], argv[1], NULL, &idx, 2, false);
     if (!p)
         return JS_EXCEPTION;
     size_log2 = typed_array_size_log2(p->class_id);
@@ -137541,7 +137545,7 @@ static JSValue js_atomics_notify(JSContext *ctx,
     JSObject *p;
     JSArrayBuffer *abuf;
 
-    p = js_atomics_get_buf(ctx, argv[0], argv[1], &abuf, &idx, 1);
+    p = js_atomics_get_buf(ctx, argv[0], argv[1], &abuf, &idx, 1, false);
     if (!p)
         return JS_EXCEPTION;
     size_log2 = typed_array_size_log2(p->class_id);
