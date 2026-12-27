@@ -64215,9 +64215,20 @@ static int shared_param_or(JSContext *ctx, JSFunctionDef *fd, int idx)
    and of what eval makes there. */
 static int find_own_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
 {
-    int idx = find_var(ctx, fd, name);
+    int i, idx = find_var(ctx, fd, name);
 
-    return idx == fd->func_var_idx ? -1 : idx;
+    if (idx < 0 || idx != fd->func_var_idx)
+        return idx;
+    /* found first, as it was made last: is there one that it stands before? */
+    for (i = 0; i < fd->var_count; i++) {
+        if (i != idx && fd->vars[i].var_name == name && fd->vars[i].scope_level == 0)
+            return i;
+    }
+    for (i = fd->arg_count; i-- > 0;) {
+        if (fd->args[i].var_name == name)
+            return i | ARGUMENT_VAR_OFFSET;
+    }
+    return -1;
 }
 
 /* The variable that a name of the body stands for when no scope of the body has it. */
@@ -76915,6 +76926,24 @@ static bool is_var_in_arg_scope(const JSVarDef *vd)
             vd->var_kind == JS_VAR_FUNCTION_NAME);
 }
 
+/* The name of a function expression is outside of its parameters and variables: one of these with the same name hides it. */
+static bool js_func_name_hidden(const JSVarDef *args, int arg_count, const JSVarDef *vars, int var_count, const JSVarDef *name)
+{
+    int i;
+
+    if (name->var_kind != JS_VAR_FUNCTION_NAME)
+        return false;
+    for (i = 0; i < arg_count; i++) {
+        if (args[i].var_name == name->var_name)
+            return true;
+    }
+    for (i = 0; i < var_count; i++) {
+        if (&vars[i] != name && vars[i].scope_level == 0 && vars[i].var_name == name->var_name)
+            return true;
+    }
+    return false;
+}
+
 static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
 {
     JSFunctionDef *fd;
@@ -77035,7 +77064,8 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
                 /* do not close top level last result */
                 if (vd->scope_level == 0 &&
                     vd->var_name != JS_ATOM__ret_ &&
-                    vd->var_name != JS_ATOM_NULL) {
+                    vd->var_name != JS_ATOM_NULL &&
+                    !js_func_name_hidden(fd->args, fd->arg_count, fd->vars, fd->var_count, vd)) {
                     int v = find_shared_param(ctx, fd, vd->var_name);
                     if (v < 0)
                         v = i;
@@ -77127,7 +77157,7 @@ static __exception int add_closure_variables(JSContext *ctx, JSFunctionDef *s,
         /* Add local non lexical variables */
         for(i = 0; i < b->var_count; i++) {
             vd = &b->vardefs[b->arg_count + i];
-            if (vd->scope_level == 0 && vd->var_name != JS_ATOM__ret_) {
+            if (vd->scope_level == 0 && vd->var_name != JS_ATOM__ret_ && !js_func_name_hidden(b->vardefs, b->arg_count, b->vardefs + b->arg_count, b->var_count, vd)) {
                 JSClosureVar *cv = &s->closure_var[s->closure_var_count++];
                 set_closure_from_var(ctx, cv, vd, i);
             }
