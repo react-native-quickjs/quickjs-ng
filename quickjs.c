@@ -26089,7 +26089,22 @@ static int JS_CheckDefineGlobalVar(JSContext *ctx, JSAtom prop, int flags)
 #endif
     if (prs) {
     fail_redeclaration:
+#if QJS_EMBED
+        {
+            /* the script has not begun: its frame is not in the stack */
+            char buf[ATOM_GET_STR_BUF_SIZE], text[ATOM_GET_STR_BUF_SIZE + 64];
+            JSValue e;
+
+            snprintf(text, sizeof(text), "Identifier '%s' has already been declared", JS_AtomGetStr(ctx, buf, sizeof(buf), prop));
+            e = JS_MakeError2(ctx, JS_SYNTAX_ERROR, false, text);
+            if (JS_IsObject(e))
+                build_backtrace(ctx, e, JS_UNDEFINED, NULL, 0, 0, JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL);
+            if (!JS_IsException(e))
+                JS_Throw(ctx, e);
+        }
+#else
         JS_ThrowSyntaxErrorVarRedeclaration(ctx, prop);
+#endif
         return -1;
     }
     return 0;
