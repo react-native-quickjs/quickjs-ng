@@ -550,21 +550,39 @@ static bool exception_place(
 /* An ExceptionDetails for an exception that was caught. */
 static Json *exception_details(
     Session *s, JSContext *ctx, JSValueConst exc, const char *group,
-    const char *text, bool with_exception) {
+    const char *text, bool rejected, bool with_exception) {
   QJSCDPAgent *agent = s->agent;
   Json *d = json_object();
   int script = 0, line = 1, col = 1;
   Json *trace = NULL;
 
-  exception_place(
-      agent, ctx, exc, strncmp(text, "Uncaught (in promise)", 21) != 0, &script,
-      &line, &col, &trace);
+  exception_place(agent, ctx, exc, !rejected, &script, &line, &col, &trace);
+  if (rejected) {
+    /* only an Error says where it comes from, and V8 counts that place from 1 */
+    const Json *top = JS_IsError(exc) ? json_get(trace, "callFrames") : NULL;
+    if (top) top = top->first;
+    const char *id = top ? json_get_string(top, "scriptId") : NULL;
+    script = id ? atoi(id) : 0;
+    line = top ? json_get_int(top, "lineNumber", 0) + 2 : 1;
+    col = top ? json_get_int(top, "columnNumber", 0) + 2 : 1;
+    if (!top) {
+      json_free(trace);
+      trace = NULL;
+    }
+  }
+  /* the debugger made this one, at no place of the program */
+  const bool own = agent->effect_error && JS_IsError(exc) && JS_VALUE_GET_PTR(exc) == agent->effect_error;
+  if (own) {
+    line = col = 0;
+    json_free(trace);
+    trace = NULL;
+  }
   json_set_int(d, "exceptionId", ++agent->exception_id);
   json_set_string(d, "text", text);
   json_set_int(d, "lineNumber", line - 1);
   json_set_int(d, "columnNumber", col - 1);
   /* what an awaited promise was rejected with may come from no script */
-  if (script || strncmp(text, "Uncaught (in promise)", 21) != 0) json_set_id(d, "scriptId", script);
+  if (script || own || !rejected) json_set_id(d, "scriptId", script);
   json_set(d, "stackTrace", trace);
   if (with_exception)
     json_set(
@@ -630,7 +648,7 @@ static void send_evaluation(
         wrap(s, ctx, exc, group, JS_IsError(exc) ? WRAP_ID : WRAP_PREVIEW));
     json_set(
         r, "exceptionDetails",
-        exception_details(s, ctx, exc, group, "Uncaught", true));
+        exception_details(s, ctx, exc, group, "Uncaught", false, true));
     JS_FreeValue(ctx, exc);
     if (was_terminated(agent, ctx)) {
       json_free(r);
@@ -845,7 +863,7 @@ static JSValue on_settled(
   Session *s = w->session;
   JSValueConst v = argc > 0 ? argv[0] : JS_UNDEFINED;
   const int id = w->id;
-  const bool repl = w->repl;
+  const bool repl = w->repl, silent = w->silent;
   const WrapOptions opt = {w->mode, w->max_depth, NULL};
   char *group = copy_string(w->group ? w->group : "");
   void *asker = w->asker, *outer = s->asker;
@@ -885,7 +903,7 @@ static JSValue on_settled(
       json_set(r, "result", o);
       json_set(
           r, "exceptionDetails",
-          exception_details(s, ctx, v, group, text ? text : "", true));
+          exception_details(s, ctx, v, group, text ? text : "", !repl || silent, true));
       send_result(s, id, r);
     }
     free(text);
@@ -1980,6 +1998,7 @@ static void runtime_evaluate(Session *s, int id, const Json *params) {
       send_evaluation(s, id, ctx, v, group, &opt);
     } else {
       wait_for(s, id, ctx, v, group, &opt, repl);
+      if (agent->waiting && agent->waiting->id == id && agent->waiting->session == s) agent->waiting->silent = silent;
       run_jobs(agent);
     }
   } else if (JS_IsException(v) && repl && agent->timed_out) {
@@ -2167,7 +2186,7 @@ static void runtime_get_properties(Session *s, int id, const Json *params) {
     json_set(r, "result", json_array());
     json_set(
         r, "exceptionDetails",
-        exception_details(s, ctx, exc, group, "Uncaught", true));
+        exception_details(s, ctx, exc, group, "Uncaught", false, true));
     JS_FreeValue(ctx, exc);
   } else {
     json_set(r, "result", l.list);
@@ -2290,7 +2309,7 @@ static void runtime_compile_script(Session *s, int id, const Json *params) {
     JSValue exc = JS_GetException(ctx);
     json_set(
         r, "exceptionDetails",
-        exception_details(s, ctx, exc, "", "Uncaught", true));
+        exception_details(s, ctx, exc, "", "Uncaught", false, true));
     JS_FreeValue(ctx, exc);
   } else if (keep && grow(&s->compiled, s->ncompiled, sizeof(Compiled))) {
     Compiled *k = &s->compiled[s->ncompiled++];
@@ -2579,10 +2598,13 @@ static void runtime_exception_details(Session *s, int id, const Json *params) {
   char *stop = text ? strstr(text->text, "\n    at ") : NULL;
   if (stop) *stop = 0;
   /* where the error was made, not where it was thrown last */
-  forget_throw(s->agent);
-  json_set(
-      r, "exceptionDetails",
-      exception_details(s, ctx, v, group, text ? text->text : "", true));
+  forget_throw(agent);
+  Json *d = exception_details(s, ctx, v, group, text ? text->text : "", text && strncmp(text->text, "Uncaught (in promise)", 21) == 0, true);
+  if (!json_get(d, "stackTrace")) {
+    json_put(d, "lineNumber", json_text(J_RAW, "-1", 2));
+    json_put(d, "columnNumber", json_text(J_RAW, "-1", 2));
+  }
+  json_set(r, "exceptionDetails", d);
   send_result(s, id, r);
   json_free(text);
   free(group);

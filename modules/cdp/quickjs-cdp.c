@@ -142,7 +142,7 @@ typedef struct Waiting {
   void *asker;
   int id;
   int mode, max_depth;
-  bool repl;
+  bool repl, silent;
   char *group;
   bool lost; /* the promise is gone and never settled */
   bool gone; /* its context is, and the answer waits for the message at work */
