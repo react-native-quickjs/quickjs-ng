@@ -4314,7 +4314,7 @@ again:
     }
     if (!jj_lower(g, &al, out)) {
         if (out->why == NULL)
-            out->why = "code size or memory";
+            out->why = a->oom ? "memory" : "code size";
         return 0;
     }
     out->uses_put_epoch = g->put_epoch_used != 0;

@@ -2524,7 +2524,7 @@ static void jit_failed(JSRuntime *rt, JSJitCode *co, const char *why)
 
     J->st_fail++;
 #if QJS_JIT_DEBUG
-    if (J->verify && why != NULL && !strcmp(why, "code size or memory"))
+    if (J->verify && why != NULL && !strcmp(why, "code size"))
         abort();                        /* nothing in the program is a reason for that: it would only be slow, and nobody would know */
 #endif
     if (J->stats > 1) {
