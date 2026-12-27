@@ -42,11 +42,12 @@ export const compared = {
         /^node:internal/, /RangeError: nobody$/, /GMT\+?-?\d* ?/),
     completion: t => without(t, /^Performance/),
     sources: t => without(t, /^(set)?Timeout$/),
-    scopes: t => without(t, /^(busyCalls|catching|leak|outer|waiting) : /),
+    scopes: t => without(t, /^(Rich|busyCalls|catching|leak|loadWasm|outer|waiting|wasmCalls) : /),
     performance: t => lines(t, l => /busy|anonymous/.test(l), l => l.replace(/^[\d.]+ [\d.]+ /, "")).split("\n").filter((l, i, all) => all.indexOf(l) === i).sort().join("\n"),
     memory: t => lines(t, l => /^(Leaked|\[\d+\]inArray|keptinglobal)/.test(l), l => l.replace(/(@\d+| \/).*/, "").replace(/^(Leaked×\d+) .*/, "$1").replace(/ \| [\d.]+ kB.*/, "")),
     allocations: t => lines(t, l => /leak/i.test(l), l => l.replace(/^.* kB?[\d.]* ?%? \| (?=[lL]eak)/, "").replace(/^.*% \| (?=[lL]eak)/, "").replace(/^(Leaked×[\d,]+) .*/, "$1")),
-    edit: () => "",
+    // node 24 takes the edit and newer versions of V8 refuse it: the code that runs has to be the one that the answer speaks of
+    edit: t => /^status: Ok$/m.test(t) && /^'edited sum 6'$/m.test(t) || /^refused: ./m.test(t) && /^'sum 6'$/m.test(t) ? "" : t,
     // the names of node's own objects among the completions, and its frames above the program's
     frames: t => without(t, /^(set)?Timeout$/, /^    at (Timeout\._onTimeout \()?<anonymous>:1:18\)?$/, /^(ReadableStream|Performance)/).replace(/,\["listOnTimeout.*(?=\])/, "")
         .replace(" listOnTimeout processTimers", "").replace(/(?<=## completion in outer\nmoved\n)[^]*?(?=\n## )/, ""),
@@ -194,7 +195,8 @@ export default {
             const s = m.scripts().find(s => s.sourceURL.endsWith("devtools-program.mjs"));
             const { content } = await s.requestContentData().then(c => ({ content: c.text }));
             const text = content.replace("label + sum", "'edited ' + label + sum");
-            return JSON.stringify(await m.agent.invoke_setScriptSource({ scriptId: s.scriptId, scriptSource: text, allowTopFrameEditing: true }));
+            const r = await m.agent.invoke_setScriptSource({ scriptId: s.scriptId, scriptSource: text, allowTopFrameEditing: true });
+            return r.getError() ? "refused: " + r.getError() : "status: " + r.status;
         })()`));
         await d.view("console");
         say("result", await run(d, "outer(4).at(-1)"));
