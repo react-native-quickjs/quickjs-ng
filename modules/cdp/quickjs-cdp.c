@@ -261,6 +261,7 @@ struct QJSCDPAgent {
   unsigned next_hidden;
   uint32_t last_hidden, last_script, failed_script;
   int hidden_scripts;
+  uint32_t next_hidden_id, shown_id; /* of the engine, for scripts that are hidden and for the others */
   Message **messages;
   int nmessages;
   bool keep_messages;
@@ -318,6 +319,7 @@ struct QJSCDPAgent {
   int ignore_line, ignore_col;
   bool pause_next, pause_async, task_runs;
   const void *pause_task, *waits_for;
+  const void *to_run; /* the run of a function that to_place is for, or NULL */
   int pause_depth;
   uint32_t muted_script, seen_script;
   int muted_line, muted_func, seen_line, seen_col, seen_depth;
@@ -1153,7 +1155,7 @@ void qjs_cdp_break_program(QJSCDPSession *s, JSContext *ctx, const char *reason,
     if (others->first) ask_next_call(agent, s->group);
   }
   if (end) {
-    agent->terminating = true;
+    if (!agent->restarting) agent->terminating = true;
     JS_RequestDebugInterrupt(agent->rt);
   }
   leave(agent);

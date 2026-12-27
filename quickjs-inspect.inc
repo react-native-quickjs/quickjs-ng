@@ -2212,7 +2212,28 @@ static JSAsyncFunctionState *insp_generator(JSObject *p)
 {
     if (p->class_id == JS_CLASS_GENERATOR && p->u.generator_data != NULL && p->u.generator_data->state != JS_GENERATOR_STATE_COMPLETED)
         return &p->u.generator_data->func_state;
+    if (p->class_id == JS_CLASS_ASYNC_GENERATOR && p->u.async_generator_data != NULL &&
+        p->u.async_generator_data->state != JS_ASYNC_GENERATOR_STATE_COMPLETED && p->u.async_generator_data->state != JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN)
+        return &p->u.async_generator_data->func_state;
     return NULL;
+}
+
+static bool insp_generator_started(const JSObject *p)
+{
+    return p->class_id == JS_CLASS_GENERATOR ? p->u.generator_data->state != JS_GENERATOR_STATE_SUSPENDED_START :
+        p->u.async_generator_data->state != JS_ASYNC_GENERATOR_STATE_SUSPENDED_START;
+}
+
+/* An async one that waits is suspended, though its state says that it executes. */
+static bool insp_generator_runs(const JSRuntime *rt, const JSObject *p)
+{
+    if (p->class_id == JS_CLASS_GENERATOR)
+        return p->u.generator_data->state == JS_GENERATOR_STATE_EXECUTING;
+    if (p->u.async_generator_data->state == JS_ASYNC_GENERATOR_STATE_EXECUTING)
+        for (const JSStackFrame *sf = rt->current_stack_frame; sf != NULL; sf = sf->prev_frame)
+            if (sf == &p->u.async_generator_data->func_state.frame)
+                return true;
+    return false;
 }
 
 bool JS_GetDebugLocation(JSContext *ctx, JSValueConst v, uint32_t *pscript, int *pline, int *pcol)
@@ -2233,7 +2254,7 @@ bool JS_GetDebugLocation(JSContext *ctx, JSValueConst v, uint32_t *pscript, int 
         *pline = b->line_num;
         *pcol = b->col_num;
         js_debug_func_start(ctx->rt, b, pline, pcol);
-        if (p->u.generator_data->state != JS_GENERATOR_STATE_SUSPENDED_START && s->frame.cur_pc != NULL)
+        if (insp_generator_started(p) && s->frame.cur_pc != NULL)
 #if QJS_REGVM
             *pline = find_line_num(ctx, b, (uint32_t)(s->frame.cur_pc - b->regvm_code), pcol);
 #else
@@ -2334,13 +2355,13 @@ JSValue JS_GetDebugInternals(JSContext *ctx, JSValueConst v)
         r |= insp_add2(ctx, list, &n, "[[IteratorKind]]", JS_NewString(ctx, p->class_id == JS_CLASS_SET_ITERATOR && it->kind == JS_ITERATOR_KIND_KEY ? "values" : kinds[it->kind]));
         break;
     }
-    case JS_CLASS_GENERATOR: {
-        JSGeneratorData *g = p->u.generator_data;
+    case JS_CLASS_GENERATOR:
+    case JS_CLASS_ASYNC_GENERATOR: {
         JSAsyncFunctionState *s = insp_generator(p);
 
-        if (g == NULL)
+        if (p->class_id == JS_CLASS_GENERATOR ? p->u.generator_data == NULL : p->u.async_generator_data == NULL)
             break;
-        r |= insp_add2(ctx, list, &n, "[[GeneratorState]]", JS_NewString(ctx, s == NULL ? "closed" : g->state == JS_GENERATOR_STATE_EXECUTING ? "running" : "suspended"));
+        r |= insp_add2(ctx, list, &n, "[[GeneratorState]]", JS_NewString(ctx, s == NULL ? "closed" : insp_generator_runs(ctx->rt, p) ? "running" : "suspended"));
         if (s != NULL) {
             /* the function takes the global object for a missing receiver when it asks for it */
             const JSFunctionBytecode *b = insp_code_of(JS_VALUE_GET_OBJ(s->frame.cur_func));
@@ -2724,6 +2745,7 @@ typedef struct JSDebugFnInfo {
     int start_line, start_col;      /* of the parameters */
     uint8_t kind;                   /* INSP_FN_* */
     bool dynamic;                   /* of the Function constructor */
+    bool static_block;
     int body_scope;
     int split;                      /* the first variable that is of the body and not of the parameters, or -1: they are not told apart */
     int nscopes, nvars;
@@ -3189,6 +3211,29 @@ void JS_FreeDebugCoverage(JSContext *ctx, JSDebugCoverage *functions, int count)
     js_free(ctx, functions);
 }
 
+static bool js_debug_is_static_block(JSRuntime *rt, const JSFunctionBytecode *b)
+{
+    const JSDebugFnInfo *f = b != NULL ? insp_info(rt, b) : NULL;
+
+    return f != NULL && f->static_block;
+}
+
+/* The name of the class that `fd` is the constructor of: the only variable in the scope of the class. */
+static JSAtom insp_ctor_class_name(JSRuntime *rt, const JSFunctionDef *fd)
+{
+    const JSFunctionDef *p = fd->parent;
+    int scope = fd->parent_scope_level;
+
+    if (p == NULL || (fd->func_type != JS_PARSE_FUNC_CLASS_CONSTRUCTOR && fd->func_type != JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR))
+        return JS_ATOM_NULL;
+    while (scope > 0 && scope < p->scope_count && !p->scopes[scope].is_class)
+        scope = p->scopes[scope].parent;
+    for (int i = 0; scope > 0 && scope < p->scope_count && i < p->var_count; i++)
+        if (p->vars[i].scope_level == scope && !insp_hidden(rt, p->vars[i].var_name))
+            return p->vars[i].var_name;
+    return JS_ATOM_NULL;
+}
+
 static void js_debug_keep_scopes(JSContext *ctx, const JSFunctionDef *fd, JSFunctionBytecode *b)
 {
     JSDebugFnInfo *f = insp_calloc(1, sizeof(*f));
@@ -3223,7 +3268,7 @@ static void js_debug_keep_scopes(JSContext *ctx, const JSFunctionDef *fd, JSFunc
         memcpy(f->caught_calls, fd->caught_calls, fd->caught_count * sizeof(*f->caught_calls));
         f->caught_count = fd->caught_count;
     }
-    f->name = JS_DupAtom(ctx, b->func_name);
+    f->name = JS_DupAtom(ctx, b->func_name != JS_ATOM_NULL ? b->func_name : insp_ctor_class_name(ctx->rt, fd));
     f->nscopes = fd->scope_count;
     for (i = 0; i < fd->scope_count; i++)
         f->scopes[i] = (struct InspScope){ fd->scopes[i].parent, fd->scopes[i].line, fd->scopes[i].col, fd->scopes[i].end_line,
@@ -3237,6 +3282,7 @@ static void js_debug_keep_scopes(JSContext *ctx, const JSFunctionDef *fd, JSFunc
     }
     f->nargs = b->arg_count;
     f->dynamic = fd->is_dynamic;
+    f->static_block = fd->func_type == JS_PARSE_FUNC_CLASS_STATIC_INIT;
     if (fd->closure_var_count > 0 && (f->closures = insp_calloc(fd->closure_var_count, sizeof(*f->closures))) != NULL)
         for (i = 0; i < fd->closure_var_count; i++) {
             const JSClosureVar *cv = &fd->closure_var[i];
@@ -3508,7 +3554,7 @@ static JSDebugScope *insp_new_scope(InspScopes *k, const char *kind, JSAtom name
         k->cap += 8;
     }
     s = &k->list[k->n++];
-    *s = (JSDebugScope){ kind, JS_DupAtom(k->ctx, name), object, 0, 0, 0, 0,
+    *s = (JSDebugScope){ kind, JS_DupAtom(k->ctx, name), object, 0, 0, 0, 0, 0,
                          kind[0] == 'w' || kind[0] == 'g' ? JS_DEBUG_SCOPE_AVAILABLE : JS_DEBUG_SCOPE_EMPTY };
     return s;
 }
@@ -3591,6 +3637,7 @@ static void insp_put_place(InspScopes *k, const JSDebugFnInfo *f, int shown)
 {
     JSDebugScope *s = &k->list[k->n - 1];
 
+    s->script = f->script_id;
     if (shown == 0) {
         s->line = f->start_line;
         s->col = f->start_col;
@@ -3716,7 +3763,7 @@ static int insp_frame_scopes(InspScopes *k, const JSDebugFnInfo *f, const JSFunc
                         return -1;
                     continue;
                 }
-                if (insp_hidden(ctx->rt, f->vars[i].name) || b->vardefs[i].is_unmade)
+                if (insp_hidden(ctx->rt, f->vars[i].name) || f->vars[i].unmade)
                     continue;
                 made = true;
                 if (pass == 1 && insp_scope_var(k, f->vars[i].name, slot, b->vardefs[i].is_const) < 0)

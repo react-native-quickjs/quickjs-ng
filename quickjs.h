@@ -1184,6 +1184,7 @@ typedef struct JSDebugScope {
     JSAtom name;             /* of the function that the scope is part of */
     JSValue object;
     int line, col, end_line, end_col; /* of its text; 0 if not known */
+    uint32_t script;         /* that the text is part of: evaluated code is in the scopes of another one */
     enum { JS_DEBUG_SCOPE_EMPTY, JS_DEBUG_SCOPE_UNAVAILABLE, JS_DEBUG_SCOPE_AVAILABLE } variables; /* can any of its variables be read now? */
 } JSDebugScope;
 /* The `name` of the function at `level` if it has one that is a string, else what it was called in its text: a string, or undefined. */
@@ -1201,6 +1202,12 @@ JS_EXTERN void JS_FreeDebugScopes(JSContext *ctx, JSDebugScope *scopes, int coun
 JS_EXTERN int JS_SetDebugScopeVariable(JSContext *ctx, int level, JSValueConst func, int scope, const char *name, JSValue value);
 /* JS_EvalInStackFrame() with only the scopes from number `scope` on. */
 JS_EXTERN JSValue JS_EvalInDebugScope(JSContext *ctx, int level, int scope, const char *input, size_t input_len, const char *filename);
+/* The number of the script that is compiled next. Returns the one that it would have had. For a debugger that compiles something of its own: such
+   scripts have numbers from JS_DEBUG_OWN_SCRIPTS on, and JS_GetDebugStackPlace() knows nothing of them. */
+#define JS_DEBUG_OWN_SCRIPTS 0x80000000u
+JS_EXTERN uint32_t JS_SetNextScriptId(JSRuntime *rt, uint32_t id);
+/* `this` of the frame; no script gets a number for it. */
+JS_EXTERN JSValue JS_GetDebugThis(JSContext *ctx, int level);
 /* The names that `let`, `const` and `class` declared at the top level: an array. */
 JS_EXTERN JSValue JS_GetGlobalLexicalNames(JSContext *ctx);
 

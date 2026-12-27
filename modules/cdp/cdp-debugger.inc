@@ -26,7 +26,7 @@ static void update_armed(QJSCDPAgent *agent) {
     if (!s->dead && s->debugger_enabled) armed = true;
   armed = armed && (agent->nplaces || agent->step != STEP_NONE ||
                     agent->pause_next || agent->pause_task || agent->waits_for ||
-                    agent->ninstrumented || agent->pause_async || agent->to_place.script);
+                    agent->ninstrumented || agent->restarting || agent->pause_async || agent->to_place.script);
   for (int i = 0; i < agent->ncontexts; i++)
     JS_SetDebugTraceArmed(agent->contexts[i]->ctx, armed);
 }
@@ -236,7 +236,7 @@ static void need_stops(QJSCDPAgent *agent, Script *k) {
     opt.eval_flags = JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY;
     opt.filename = "";
     opt.line_num = k->line + 1;
-    agent->hidden_scripts++;
+    hide_scripts(agent);
     agent->quiet++;
     JS_SetNextScriptColumn(agent->rt, k->col + 1);
     again = JS_Eval2(ctx, k->source, k->len, &opt);
@@ -249,7 +249,7 @@ static void need_stops(QJSCDPAgent *agent, Script *k) {
       id = agent->last_hidden;
     }
     agent->quiet--;
-    agent->hidden_scripts--;
+    show_scripts(agent);
     if (had) JS_Throw(ctx, outer);
   }
   const int n = JS_GetDebugStops(ctx, id, &stops);
@@ -882,7 +882,8 @@ static void on_promise(
   if (id && JS_DefinePropertyValue(ctx, promise, key, JS_NewUint32(ctx, id), 0) < 0)
     drop_exception(ctx);
   JS_FreeAtom(ctx, key);
-  if (*what == 'P' && !stack_in_box(agent, ctx, 0, false))
+  const Context *c = context_of(agent, ctx);
+  if (*what == 'P' && c && !stack_in_box(agent, ctx, c->group, false))
     step_into_task(agent, task);
 }
 
@@ -1003,12 +1004,12 @@ static Json *scope_chain(Session *s, JSContext *ctx, int level, int script) {
     json_set_string(e, "type", k->kind);
     json_set(e, "object", wrap(s, ctx, k->object, "backtrace", WRAP_ID));
     const char *name = k->name != JS_ATOM_NULL ? JS_AtomToCString(ctx, k->name) : NULL;
-    if (name && *name && *name != '<' && strcmp(k->kind, "global") != 0)
+    if (name && *name && (*name != '<' || strstr(name, "_initializer>")) && strcmp(k->kind, "global") != 0)
       json_set_string(e, "name", name);
     JS_FreeCString(ctx, name);
     if (k->line > 0 && k->end_line > 0) {
-      json_set(e, "startLocation", location(script, k->line, k->col));
-      json_set(e, "endLocation", location(script, k->end_line, k->end_col));
+      json_set(e, "startLocation", location(k->script ? (int)k->script : script, k->line, k->col));
+      json_set(e, "endLocation", location(k->script ? (int)k->script : script, k->end_line, k->end_col));
     }
     if (!s->shared && k->variables != JS_DEBUG_SCOPE_AVAILABLE)
       json_set_string(e, "emptyReason", k->variables == JS_DEBUG_SCOPE_EMPTY ? "no-variables" : "all-unavailable");
@@ -1020,9 +1021,7 @@ static Json *scope_chain(Session *s, JSContext *ctx, int level, int script) {
 
 static JSValue frame_this(QJSCDPAgent *agent, JSContext *ctx, int level) {
   agent->quiet++;
-  agent->hidden_scripts++;
-  JSValue v = JS_EvalInDebugScope(ctx, level, 0, "this", 4, "");
-  agent->hidden_scripts--;
+  JSValue v = JS_GetDebugThis(ctx, level);
   agent->quiet--;
   if (JS_IsException(v)) {
     drop_exception(ctx);
@@ -1055,6 +1054,14 @@ static Json *call_frames(Session *s, JSContext *ctx, JSValueConst returned) {
     else
       snprintf(id, sizeof(id), "%lld.%d.%d", (long long)agent->isolate_id, c ? c->id : 0, ordinal);
     json_set_string(frame, "callFrameId", id);
+    const char *own = info.func_name != JS_ATOM_NULL ? JS_AtomToCString(ctx, info.func_name) : NULL;
+    const bool evaluated = own && strcmp(own, "<eval>") == 0;
+    JS_FreeCString(ctx, own);
+    if (evaluated) {
+      /* a trace has a name for it, a pause has none */
+      json_free(f.func);
+      f.func = json_string("");
+    }
     if (s->shared && f.func->len == 0 && level > 0 && info.func_line <= 1 && info.func_col <= 1)
       json_set_string(frame, "functionName", "global");
     else
@@ -1142,7 +1149,7 @@ static bool pause_here(
   agent->paused_ctx = ctx;
   agent->resumed = false;
   agent->instrumentation_pause = why == WHY_INSTRUMENTATION;
-  EACH_SESSION(s, agent, group) s->stays = agent->instrumentation_pause && can_pause(s);
+  EACH_SESSION(s, agent, group) s->stays = agent->instrumentation_pause && s->instrumentation && can_pause(s);
   agent->returning = returning && !JS_IsUninitialized(returned);
   js_mutex_lock(&agent->lock);
   agent->pause_pending = false;
@@ -1185,10 +1192,13 @@ static bool pause_here(
       if (b->type == BP_DEBUG) add_reason(reasons, "debugCommand", NULL);
       else other = true;
     }
-    for (Json *e = s->reasons ? s->reasons->first : NULL; e; e = e->next)
-      json_push(reasons, json_copy(e));
-    json_free(s->reasons);
-    s->reasons = NULL;
+    /* what was asked for is for the pause after the one before a script */
+    if (why != WHY_INSTRUMENTATION) {
+      for (Json *e = s->reasons ? s->reasons->first : NULL; e; e = e->next)
+        json_push(reasons, json_copy(e));
+      json_free(s->reasons);
+      s->reasons = NULL;
+    }
     for (const Json *e = reasons->first; e; e = e->next)
       if (strcmp(json_text_of(json_get(e, "reason")), "other") == 0 && !json_get(e, "auxData"))
         other = false;
@@ -1262,8 +1272,10 @@ static bool pause_here(
   if (!agent->dead)
     EACH_SESSION(s, agent, group) {
       if (!s->debugger_enabled) continue;
-      json_free(s->reasons);
-      s->reasons = NULL;
+      if (why != WHY_INSTRUMENTATION) {
+        json_free(s->reasons);
+        s->reasons = NULL;
+      }
       /* the ids of the frames and what they showed end with the pause */
       release_group(s, "backtrace");
       send_event(s, "Debugger.resumed", NULL);
@@ -1424,6 +1436,8 @@ static int on_statement(
   (void)filename, (void)funcname;
 
   if (agent->paused || agent->dead || agent->quiet) return 0;
+  /* the pause was in a function of the embedder, which could not end the frames itself */
+  if (agent->restarting) return throw_end(agent, ctx);
   if (JS_GetFrameInfoAtLevel(ctx, 0, &f) < 0) return 0;
   const Context *c = context_of(agent, ctx);
   const int group = c ? c->group : 0;
@@ -1500,7 +1514,7 @@ static int on_statement(
   bool arrived = false;
   if (agent->to_place.script == f.script_id && agent->to_place.line == line &&
       agent->to_place.col == col && !again)
-    arrived = agent->to_depth == 0 || agent->to_depth == depth;
+    arrived = agent->to_run ? agent->to_run == f.activation : agent->to_depth == 0 || agent->to_depth == depth;
 
   js_mutex_lock(&agent->lock);
   if (agent->pause_pending) why |= WHY_ASKED;
@@ -2279,6 +2293,9 @@ static void debugger_continue_to(Session *s, int id, const Json *params) {
   agent->to_place.col = col + 1;
   agent->to_depth = frames && strcmp(frames, "current") == 0 && agent->paused_ctx
                         ? JS_GetStackDepth(agent->paused_ctx) : 0;
+  /* an async function goes on at another depth */
+  JSDebugFrameInfo f;
+  agent->to_run = agent->to_depth && JS_GetFrameInfoAtLevel(agent->paused_ctx, 0, &f) == 0 ? f.activation : NULL;
   go_on(s, id, STEP_NONE);
 }
 

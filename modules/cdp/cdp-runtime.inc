@@ -268,6 +268,19 @@ static const char *script_url(QJSCDPAgent *agent, const Script *script) {
   return script && strncmp(script->url, "data:", 5) != 0 ? script->url : "";
 }
 
+/* What the agent compiles for itself is hidden from the sessions, and has numbers far from those of the program's scripts. */
+static void hide_scripts(QJSCDPAgent *agent) {
+  if (agent->hidden_scripts++) return;
+  if (agent->next_hidden_id < JS_DEBUG_OWN_SCRIPTS || agent->next_hidden_id > 0xf0000000u)
+    agent->next_hidden_id = JS_DEBUG_OWN_SCRIPTS;
+  agent->shown_id = JS_SetNextScriptId(agent->rt, agent->next_hidden_id);
+}
+
+static void show_scripts(QJSCDPAgent *agent) {
+  if (--agent->hidden_scripts) return;
+  agent->next_hidden_id = JS_SetNextScriptId(agent->rt, agent->shown_id);
+}
+
 /* 0: a frame that is not shown. -1: there are no more. */
 static int read_frame(
     QJSCDPAgent *agent, JSContext *ctx, int level, FrameInfo *f) {
@@ -766,9 +779,9 @@ static bool read_wrap_options(
 /* A script the agent runs for itself: nobody is told of it. */
 static JSValue run_internal(
     QJSCDPAgent *agent, JSContext *ctx, const char *text, size_t len) {
-  agent->hidden_scripts++;
+  hide_scripts(agent);
   JSValue v = JS_Eval(ctx, text, len, "", JS_EVAL_TYPE_GLOBAL);
-  agent->hidden_scripts--;
+  show_scripts(agent);
   return v;
 }
 
