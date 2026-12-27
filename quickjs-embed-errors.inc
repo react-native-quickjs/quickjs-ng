@@ -197,7 +197,6 @@ static JSObject *js_awaiting(JSObject *promise, JSAsyncFunctionData **waiter, in
     return js_promise_of(e->argv[JR_RESOLVE]);
 }
 
-/* The frames, innermost first. With `skip` the first one is left out; with `filter` all up to that function are. NULL: no memory */
 static bool js_is_text(JSContext *ctx, JSValueConst v, const char *text)
 {
     const char *s = JS_IsString(v) ? JS_ToCString(ctx, v) : NULL;
@@ -207,6 +206,7 @@ static bool js_is_text(JSContext *ctx, JSValueConst v, const char *text)
     return is;
 }
 
+/* The frames, innermost first. With `skip` the first one is left out; with `filter` all up to that function are. NULL: no memory */
 static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueConst filter, bool skip, bool async)
 {
     JSRuntime *rt = ctx->rt;
