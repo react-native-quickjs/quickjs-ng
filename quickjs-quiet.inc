@@ -82,7 +82,9 @@ static const char js_quiet_text[] =
     "add(it(it([].values())),'@iterator');"
     "const I=G.Intl;if(I){add(I,'getCanonicalLocales');for(const n of Object.getOwnPropertyNames(I)){const c=I[n];if(typeof c!='function'||!c.prototype)continue;"
     "add(I,n);add(c,'supportedLocalesOf');add(c.prototype,Object.getOwnPropertyNames(c.prototype).filter(n=>n!='constructor').join(' '))}}"
-    "const W=G.WebAssembly;if(W)add(W,'Exception Global Instance Memory Module Suspending Table Tag');"
+    "const W=G.WebAssembly;if(W){const p=n=>W[n]&&W[n].prototype;add(W,'Exception Global Instance Memory Module Suspending Table Tag validate');"
+    "add(p('Global'),'value valueOf');add(p('Instance'),'exports');add(p('Memory'),'buffer');add(W.Module,'customSections exports imports');"
+    "add(p('Table'),'get length');add(p('Exception'),'is getArg')}"
     "const t=G.Temporal;if(t)for(const n of Object.getOwnPropertyNames(t)){const c=t[n];const all=o=>add(o,Object.getOwnPropertyNames(o).filter(n=>n!='constructor').join(' '));"
     "if(typeof c=='function'){add(t,n);all(c);all(c.prototype)}else if(typeof c=='object')all(c)}"
     "return out})()";
