@@ -77402,6 +77402,8 @@ static void instantiate_hoisted_definitions(JSContext *ctx, JSFunctionDef *s, Dy
            create a property for the variable there */
         for(idx = 0; idx < s->closure_var_count; idx++) {
             JSClosureVar *cv = &s->closure_var[idx];
+            if (cv->var_kind == JS_VAR_CATCH)
+                continue;       /* the declaration is for the scope around the catch clause */
             if (cv->var_name == hf->var_name) {
                 has_closure = 2;
                 force_init = false;
@@ -77633,6 +77635,8 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
         /* check if global variable (XXX: simplify) */
         for(idx = 0; idx < s->closure_var_count; idx++) {
             JSClosureVar *cv = &s->closure_var[idx];
+            if (cv->var_kind == JS_VAR_CATCH)
+                continue;       /* the declaration is for the scope around the catch clause */
             if (cv->var_name == hf->var_name) {
                 if (s->eval_type == JS_EVAL_TYPE_DIRECT &&
                     cv->is_lexical) {
