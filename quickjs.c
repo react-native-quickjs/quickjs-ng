@@ -132546,8 +132546,6 @@ static bool string_get_milliseconds(const uint8_t *sp, int *pp, int *pval) {
             ms += (c - '0') * mul;
             mul /= 10;
             p++;
-            if (p - p_start == 9)
-                break;
         }
         if (p > p_start) {
             /* only consume the separator if digits are present */
