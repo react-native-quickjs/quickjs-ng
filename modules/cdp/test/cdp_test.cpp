@@ -466,6 +466,15 @@ TEST_F(CDPWaitTest, SkippingAllPausesSkipsThem) {
   EXPECT_EQ(pauses(), 10);
 }
 
+TEST_F(CDPWaitTest, TheStatementDebuggerIsABreakpointToo) {
+  send(R"J({"id":3,"method":"Debugger.setBreakpointsActive","params":{"active":false}})J");
+  EXPECT_EQ(run("debugger; 7", "stop.js"), 7);
+  EXPECT_EQ(pauses(), 0);
+  send(R"J({"id":4,"method":"Debugger.setBreakpointsActive","params":{"active":true}})J");
+  EXPECT_EQ(run("debugger; 7", "stop.js"), 7);
+  EXPECT_EQ(pauses(), 1);
+}
+
 // The step out of an async function ends where the one that awaits it goes on.
 TEST_F(CDPWaitTest, AStepOutOfAnAsyncFunctionEndsInTheOneThatAwaitsIt) {
   answers_ = {R"J({"id":5,"method":"Debugger.stepOut"})J"};

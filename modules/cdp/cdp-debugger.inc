@@ -12,6 +12,13 @@ static bool can_pause(const Session *s) {
   return s->debugger_enabled && !s->skip_pauses && !s->skip_by_host;
 }
 
+/* Has a session of the group its breakpoints, and the statement `debugger`, switched on? */
+static bool breakpoints_count(QJSCDPAgent *agent, int group) {
+  EACH_SESSION(s, agent, group)
+    if (can_pause(s) && s->breakpoints_active) return true;
+  return false;
+}
+
 /* Statements call the agent only while somebody waits for one. */
 static void update_armed(QJSCDPAgent *agent) {
   bool armed = false;
@@ -1473,7 +1480,7 @@ static int on_statement(
     }
   }
   if (agent->waits_for && agent->waits_for == f.activation && !boxed) why |= WHY_STEP;
-  if ((flags & JS_DEBUG_TRACE_DEBUGGER_STMT) && !boxed && !(places && !hits))
+  if ((flags & JS_DEBUG_TRACE_DEBUGGER_STMT) && !boxed && !(places && !hits) && breakpoints_count(agent, group))
     why |= WHY_STATEMENT;
   if (step_stops(agent, ctx, group, flags, depth, &f) ||
       (stepping && (hits || why)))
