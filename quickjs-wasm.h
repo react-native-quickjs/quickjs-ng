@@ -149,6 +149,8 @@ typedef struct JWModule {
     uint32_t off_sigs, off_globals, off_tabs, off_mems, inst_size;
     char err[160];
     uint8_t seen;                                       /* all functions have been checked */
+    uint8_t stops;                                      /* it is interpreted, by code that can stop in front of each instruction */
+    uint32_t script;                                    /* the number a debugger knows it by, or 0 */
     uint32_t *sigs;                                     /* the run time's: the number of each type there, or NULL */
     void *code;                                         /* the run time's: the code there is for its functions */
     void *shared;                                       /* the embedding interface's: who has the bytes instead, or NULL */

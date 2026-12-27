@@ -599,6 +599,85 @@ TEST_F(CDPWaitTest, ThePlaceOfACallOfAMember) {
   EXPECT_NE(find(R"J("lineNumber":1,"columnNumber":13})J"), "");
 }
 
+// A module is a script with bytes, and one with the same bytes is the same
+// script. A place in it cannot be stopped at yet, and does not look as if.
+TEST_F(CDPWaitTest, AModuleOfWebAssemblyIsAScript) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  // one function without a body, and a name section that calls the module "m"
+  run("var bytes = new Uint8Array([0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0,"
+      " 10,4,1,2,0,11, 0,9,4,110,97,109,101,0,2,1,109]);\n"
+      "new WebAssembly.Module(bytes); 1", "module.js");
+  const std::string parsed = find("\"WebAssembly\"");
+  ASSERT_NE(parsed, "");
+  EXPECT_NE(parsed.find("wasm://wasm/m-"), std::string::npos) << parsed;
+  EXPECT_NE(parsed.find(R"J("codeOffset":20)J"), std::string::npos) << parsed;
+  EXPECT_NE(parsed.find(R"J("endColumn":35)J"), std::string::npos) << parsed;
+  const size_t at = parsed.find(R"J("scriptId":")J") + 12;
+  const std::string id = parsed.substr(at, parsed.find('"', at) - at);
+  send(R"J({"id":31,"method":"Debugger.getScriptSource","params":{"scriptId":")J" + id + "\"}}");
+  EXPECT_NE(find(R"J("id":31)J").find("AGFzbQEAAAABBAFgAAADAgEACgQBAgALAAkEbmFtZQACAW0="),
+            std::string::npos) << find(R"J("id":31)J");
+  send(R"J({"id":32,"method":"Debugger.setBreakpoint","params":{"location":{"scriptId":")J" + id +
+       R"J(","lineNumber":0,"columnNumber":23}}})J");
+  EXPECT_NE(find(R"J("id":32)J").find(R"J("columnNumber":23)J"), std::string::npos) << find(R"J("id":32)J");
+  sent_.clear();
+  run("new WebAssembly.Module(bytes); 1", "again.js");
+  EXPECT_NE(find("\"WebAssembly\"").find(R"J("scriptId":")J" + id + "\""), std::string::npos);
+}
+
+// A module made before the debugger was enabled runs code that cannot stop: a breakpoint in it is refused, not shown as set.
+TEST_F(CDPTest, AModuleFromBeforeTheDebuggerTakesNoBreakpoints) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  run("var old = new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0,"
+      " 10,4,1,2,0,11])); 1", "module.js");
+  sent_.clear();
+  send(R"J({"id":31,"method":"Debugger.enable"})J");
+  const std::string parsed = find("\"WebAssembly\"");
+  ASSERT_NE(parsed, "");
+  const size_t at = parsed.find(R"J("scriptId":")J") + 12;
+  const std::string id = parsed.substr(at, parsed.find('"', at) - at);
+  send(R"J({"id":32,"method":"Debugger.setBreakpoint","params":{"location":{"scriptId":")J" + id +
+       R"J(","lineNumber":0,"columnNumber":23}}})J");
+  EXPECT_NE(find(R"J("id":32)J").find("Could not resolve breakpoint"), std::string::npos);
+}
+
+// Functions of WebAssembly are frames between those of JavaScript, also behind a call that returns for its function, and a breakpoint stops in one.
+TEST_F(CDPWaitTest, ABreakpointInWebAssemblyStopsWithItsFrames) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  // import m.f; $func1: nop, call 0; $func2 "tail": return_call 1; $func3 "main": call 2, nop
+  run("var bytes = new Uint8Array([0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 2,7,1,1,109,1,102,0,0, 3,4,3,0,0,0,"
+      " 7,8,1,4,109,97,105,110,0,3, 10,18,3, 5,0,1,16,0,11, 4,0,18,1,11, 5,0,16,2,1,11]);\n"
+      "var shown = 0, made = new WebAssembly.Instance(new WebAssembly.Module(bytes),"
+      " {m: {f: function inJS() { debugger; shown++; }}}); 1", "module.js");
+  const std::string parsed = find("\"WebAssembly\"");
+  ASSERT_NE(parsed, "");
+  const size_t at = parsed.find(R"J("scriptId":")J") + 12;
+  const std::string id = parsed.substr(at, parsed.find('"', at) - at);
+  // a place in front of the functions is no place in one
+  send(R"J({"id":33,"method":"Debugger.setBreakpoint","params":{"location":{"scriptId":")J" + id +
+       R"J(","lineNumber":0,"columnNumber":8}}})J");
+  EXPECT_NE(find(R"J("id":33)J").find("Could not resolve breakpoint"), std::string::npos);
+  // the byte of the first nop
+  send(R"J({"id":32,"method":"Debugger.setBreakpoint","params":{"location":{"scriptId":")J" + id +
+       R"J(","lineNumber":0,"columnNumber":44}}})J");
+  ASSERT_NE(find(R"J("id":32)J").find(R"J("columnNumber":44)J"), std::string::npos) << find(R"J("id":32)J");
+  sent_.clear();
+  EXPECT_EQ(run("made.exports.main(); shown", "call.js"), 1);
+  EXPECT_EQ(pauses(), 2);
+  const std::string first = find("Debugger.paused");
+  const size_t inner = first.find("\"$func1\""), outer = first.find("\"$main\"");
+  EXPECT_NE(inner, std::string::npos) << first;
+  EXPECT_NE(outer, std::string::npos);
+  EXPECT_LT(inner, outer);
+  EXPECT_EQ(first.find("$func2"), std::string::npos);
+  EXPECT_NE(first.find(R"J("lineNumber":0,"columnNumber":44)J"), std::string::npos) << first;
+  std::string second;
+  for (const std::string &m : sent_)
+    if (m.find("\"inJS\"") != std::string::npos) second = m;
+  EXPECT_LT(second.find("\"inJS\""), second.find("\"$func1\"")) << second;
+  EXPECT_LT(second.find("\"$func1\""), second.find("\"$main\""));
+}
+
 TEST_F(CDPWaitTest, AStaticBlockIsOneFrame) {
   run("new class { static a = 1; static { debugger; } }; 7", "block.js");
   const std::string paused = find("Debugger.paused");

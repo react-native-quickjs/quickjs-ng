@@ -100,6 +100,9 @@ typedef struct JWClause { uint32_t tag, to, vals, exn, next; } JWClause;
 #define JW_ANY_TAG  0xffffffffu
 #define JW_NO_SLOT  0xffffffffu
 
+/* Of code for a debugger: a STOP, and the byte in the module it stands in front of. */
+typedef struct JWMark { uint32_t cell, at; } JWMark;
+
 struct JWIFn {
     JWIFn *next;                    /* the functions of the module that have code for the interpreter */
     uint32_t len, frame;            /* cells and slots */
@@ -107,8 +110,21 @@ struct JWIFn {
     uint32_t hdr, ntries;           /* the slot with the place to return to */
     const JWTry *tries;
     const JWClause *clauses;
+#if JS_ENABLE_DEBUGGER
+    JWMark *marks;                  /* by the cell; from malloc */
+    uint32_t nmarks;
+#endif
     JWCell code[];                  /* and then the tries and clauses */
 };
+
+static void jw_ifn_free(JWIFn *f)
+{
+#if JS_ENABLE_DEBUGGER
+    if (f != NULL)
+        free(f->marks);
+#endif
+    free(f);
+}
 
 #define JW_FRAMES_MIN   ((size_t)1 << 20)
 #define JW_FRAMES_MAX   ((size_t)16 << 20)
@@ -272,6 +288,181 @@ static __attribute__((noinline)) void jw_poll_loop(JWInstance *in, JWSlot *fp, c
 {
     jw_poll_at(in, fp + jw_ifn_at(in, pc)->frame);
 }
+
+#if JS_ENABLE_DEBUGGER
+static const JWCell jw_back[2], jw_exit[2];
+static void js_wasm_debug_info(const JSDebugFrame *f, JSDebugFrameInfo *info);
+
+/* From a frame, which returns to `*pc`, to the one that called it, in the same run of the machine. False: there is none. */
+static bool jw_outer(JWInstance **in, JWSlot **fp, const JWCell **pc)
+{
+    if (*pc == &jw_back[1]) {
+        *fp -= 3;
+        *in = (*fp)[0].in;
+        *pc = (*fp)[1].p;
+    }
+    /* also behind the way back: the outermost function made a call to another instance that returns for it */
+    if (*pc == &jw_exit[1])
+        return false;
+    *fp -= (*pc)[-1].x;
+    return true;
+}
+
+/* A frame ends that returns to `pc`, and what runs next may not say where it is: the run's place becomes that of the next frame which does. */
+static __attribute__((noinline)) void jw_left(JWInstance *in, JWSlot *fp, const JWCell *pc)
+{
+    JWRun *q = in->own->ctx->rt->wasm->run;
+
+    q->in = NULL;
+    while (jw_outer(&in, &fp, &pc)) {
+        if (in->own->m->stops) {
+            q->in = in;
+            q->fp = fp;
+            q->pc = pc;
+            break;
+        }
+        pc = fp[jw_ifn_at(in, pc - 1)->hdr].p;
+    }
+}
+#define JW_LEFT(in, fp, pc) do { if (unlikely((in)->own->m->stops)) jw_left(in, fp, pc); } while (0)
+
+#if JW_TEST_ENV
+/* The frames as a debugger sees them: each has a place, and the innermost is that of `fp`, if it is not NULL. */
+static __attribute__((noinline)) void jw_test_walk(JSRuntime *rt, const JWSlot *fp)
+{
+    JSDebugWalk w;
+    JSDebugFrame f;
+    int i;
+
+    js_debug_walk_init(rt, &w);
+    for (i = 0; i < 64 && js_debug_walk_next(rt, &w, &f); i++) {
+        JSDebugFrameInfo info = { 0 };
+
+        if (f.wasm != NULL)
+            js_wasm_debug_info(&f, &info);
+        if ((f.wasm != NULL && info.func_col == 0) || (i == 0 && fp != NULL && f.wasm_fp != fp)) {
+            fprintf(stderr, "a frame of WebAssembly at level %d is not right\n", i);
+            abort();
+        }
+    }
+}
+#endif
+
+/* The program is at a STOP. 1: with an exception. */
+static __attribute__((noinline)) int jw_stop(JWInstance *in, JWSlot *fp, const JWCell *pc)
+{
+    JSContext *ctx = in->own->ctx;
+
+    ctx->rt->wasm->ftop = fp + jw_ifn_at(in, pc)->frame;
+#if JW_TEST_ENV
+    if (jw_test_mode() >= 4)
+        jw_test_walk(ctx->rt, fp);
+    if (jw_test_mode() == 5)
+        JS_RunGC(ctx->rt);
+#endif
+    if (ctx->debug_trace == NULL || !js_atomic_load_relaxed(&ctx->debug_trace_armed))
+        return 0;
+    if (ctx->debug_trace(ctx, JS_ATOM_NULL, JS_ATOM_NULL, 1, (int)pc[1].x + 1, 0, ctx->debug_trace_opaque) != 0 && !JS_HasException(ctx))
+        JS_ThrowInternalError(ctx, "aborted by debugger");
+    return JS_HasException(ctx);
+}
+
+static const JWRun *js_wasm_debug_runs(JSRuntime *rt) { return rt->wasm != NULL ? rt->wasm->run : NULL; }
+/* The next frame of WebAssembly, if it is further in than what the walk through the frames of the engine comes to next. */
+static bool js_wasm_debug_step(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out)
+{
+    for (;;) {
+        JWInstance *in;
+        JWSlot *fp;
+        const JWCell *pc;
+        bool found;
+
+        if (!w->in_run) {
+            const JWRun *q = w->run;
+
+            if (q == NULL || w->it.light != NULL || q->sf != w->it.sf)
+                return false;
+            w->run = q->prev;
+            w->wasm = q->in;
+            w->wasm_fp = q->fp;
+            w->wasm_pc = q->pc;
+            w->in_run = q->in != NULL;
+            continue;
+        }
+        in = (JWInstance *)w->wasm;
+        fp = w->wasm_fp;
+        pc = w->wasm_pc;
+        found = in->own->m->stops;
+        if (found) {
+            memset(out, 0, sizeof(*out));
+            out->pos = out->vals = UINT32_MAX;
+            out->wasm = in;
+            out->wasm_fp = fp;
+            out->wasm_pc = pc;
+        }
+        pc = fp[jw_ifn_at(in, pc - 1)->hdr].p;
+        w->in_run = jw_outer(&in, &fp, &pc);
+        w->wasm = in;
+        w->wasm_fp = fp;
+        w->wasm_pc = pc;
+        if (found)
+            return true;
+    }
+}
+
+/* Where the function of a function object starts, if the program can stop in it. */
+static bool js_wasm_debug_place(JSContext *ctx, JSValueConst v, uint32_t *script, int *line, int *col)
+{
+    JWFunc *f = ctx->rt->wasm != NULL ? jw_exported(ctx, v) : NULL;
+    const JWModule *m;
+
+    if (f == NULL || (f = jw_origin(f))->idx & JWF_HOST)
+        return false;
+    m = jw_home(f)->own->m;
+    if (!m->stops || m->script == 0)
+        return false;
+    *script = m->script;
+    *line = 1;
+    *col = (int)m->body[(f->idx & JWF_IDX) - m->nimpf].off + 1;
+    return true;
+}
+
+static void js_wasm_debug_info(const JSDebugFrame *f, JSDebugFrameInfo *info)
+{
+    JWInstance *in = (JWInstance *)f->wasm;
+    const JWModule *m = in->own->m;
+    const JWCell *pc = f->wasm_pc;
+    const JWIFn *fn = jw_ifn_at(in, pc - 1);
+    const uint32_t cell = (uint32_t)(pc - fn->code);
+    uint32_t lo = 0, hi = fn->nmarks, i;
+
+    /* the last one in front of `pc`, which is behind it */
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi) / 2;
+
+        if (fn->marks[mid].cell < cell)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    info->script_id = m->script;
+    info->realm = in->own->ctx;
+    info->is_strict = true;
+    info->activation = f->wasm_fp;
+    info->line = info->func_line = info->func_end_line = 1;
+    if (lo == 0)
+        return;
+    info->col = (int)fn->marks[lo - 1].at + 1;
+    for (i = 0; i < m->nfuncs - m->nimpf; i++)
+        if (fn->marks[lo - 1].at - m->body[i].off < m->body[i].len) {
+            info->func_col = (int)m->body[i].off + 1;
+            info->func_end_col = (int)(m->body[i].off + m->body[i].len);
+            break;
+        }
+}
+#else
+#define JW_LEFT(in, fp, pc) do { } while (0)
+#endif
 
 static __attribute__((noinline)) const JWCell *jw_catch(JWInstance *in, JWSlot *fp, const JWCell *pc);
 /* What jw_reach returns when the call has thrown. */
@@ -590,6 +781,9 @@ static const JWCell *jw_catch(JWInstance *in, JWSlot *fp, const JWCell *pc)
     for (;;) {
         if (pc == &jw_exit[1]) {
             st->ftop = fp;
+#if JS_ENABLE_DEBUGGER
+            st->run = st->run->prev;
+#endif
             jw_raise(rt, st->from);
         }
         if (pc == &jw_back[1]) {
@@ -604,6 +798,15 @@ static const JWCell *jw_catch(JWInstance *in, JWSlot *fp, const JWCell *pc)
         }
         fp -= pc[-1].x;
     }
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(st->run->in != NULL)) {
+        st->run->in = in;
+        st->run->fp = fp;
+        st->run->pc = pc;
+        if (!in->own->m->stops)
+            jw_left(in, fp, fp[f->hdr].p);
+    }
+#endif
     e = jw_take_exn(in, c->exn != JW_NO_SLOT, c->tag != JW_ANY_TAG ? &fp[c->vals].u : NULL, 1);
     if (c->exn != JW_NO_SLOT)
         fp[c->exn].u = e;
@@ -612,6 +815,12 @@ static const JWCell *jw_catch(JWInstance *in, JWSlot *fp, const JWCell *pc)
     return f->code + c->to;
 }
 
+/* A function for a debugger is left through JW_LEFT, also by a call that returns for it. */
+#if JS_ENABLE_DEBUGGER
+#define JW_STOPS(f) (jw_home(f)->own->m->stops)
+#else
+#define JW_STOPS(f) 0
+#endif
 static const JWCell *jw_reach(JWFunc *f, JWSlot *a, const JWCell *at)
 {
     const void *code = f->code;
@@ -630,7 +839,7 @@ static const JWCell *jw_reach(JWFunc *f, JWSlot *a, const JWCell *at)
         const JWIFn *fn = jw_ifn(jw_home(o), (o->idx & JWF_IDX) - jw_home(o)->own->m->nimpf);
 
         /* from now on it is always interpreted */
-        if (f == o && f->code == code && (at->u == JW_OPC(JI_CALL).u || at->u == JW_OPC(JI_TCALL).u)) {
+        if (f == o && f->code == code && (at->u == JW_OPC(JI_CALL).u || (at->u == JW_OPC(JI_TCALL).u && !JW_STOPS(o)))) {
             JWCell *c = (JWCell *)(uintptr_t)at;
 
             c[1].p = fn->code;
@@ -654,8 +863,14 @@ static const JWCell *jw_reach(JWFunc *f, JWSlot *a, const JWCell *at)
             ok = jw_host_call(f, &r, stk) != JW_FAILED;
         } else {
             void *prev = st->csp, **from = st->from;
+#if JS_ENABLE_DEBUGGER
+            JWRun *run = st->run;
+#endif
 
             ok = js_wasm_enter(f, &r, stk, n, &st->csp);
+#if JS_ENABLE_DEBUGGER
+            st->run = run;
+#endif
             st->csp = prev;
             st->from = from;
         }
@@ -689,6 +904,9 @@ static uint64_t jw_interp(JWFunc *f, JWRegs *r, const uint64_t *stk)
     uint32_t i, g = 0, x = 0, n = 0, k = 0;
     const JWIFn *fn;
     JWSlot *a;
+#if JS_ENABLE_DEBUGGER
+    JWRun run;
+#endif
 
     if ((uint64_t)(uintptr_t)__builtin_frame_address(0) < in->stack_limit + 512)
         jw_trap(in, JWTR_STACK);
@@ -709,6 +927,12 @@ static uint64_t jw_interp(JWFunc *f, JWRegs *r, const uint64_t *stk)
     a = st->ftop;
     if (st->flim - a < (ptrdiff_t)2 * (t->np + t->nr) + 8)
         jw_trap(in, JWTR_STACK);
+#if JS_ENABLE_DEBUGGER
+    run.prev = st->run;
+    run.sf = rt->current_stack_frame;
+    run.in = NULL;
+    st->run = &run;
+#endif
     for (i = 0; i < t->np; i++) {
         if (t->v[i] == JWT_V128) {
             memcpy(&a[k], x < 8 ? r->f[x] : &stk[n], 16);
@@ -730,6 +954,9 @@ static uint64_t jw_interp(JWFunc *f, JWRegs *r, const uint64_t *stk)
     jw_machine(in, st->flim, in->mem_base, in->mem_size, fn->code, a, (uintptr_t)&jw_exit[1], JW_POLL_EVERY, 0, 0);
 #endif
     st->ftop = a;
+#if JS_ENABLE_DEBUGGER
+    st->run = run.prev;
+#endif
     for (i = 0; i < t->nr; i++) {
         uint64_t *to = i != 0 ? &st->results[2 * i] : jw_is_fp(rt_[0]) ? r->f[0] : r->g;
         int two = rt_[i] == JWT_V128;

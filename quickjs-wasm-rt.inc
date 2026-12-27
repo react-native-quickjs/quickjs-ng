@@ -45,6 +45,18 @@ enum { JO_MODULE, JO_INSTANCE, JO_MEMORY, JO_TABLE, JO_GLOBAL, JO_TAG, JO_EXCEPT
 /* Where the code of one module is going to be kept. */
 typedef struct JWCacheJob { int dir; JSWasmCache cache; uint8_t key[32]; } JWCacheJob;
 
+#if JS_ENABLE_DEBUGGER
+/* One run of the interpreter's machine, for the frames a debugger shows. `in` to `pc`: the innermost function that still runs and has code with
+   stops, its frame, and a cell behind the STOP it is at; it is there as long as that frame is. `in` NULL: no function of the run has such code. */
+typedef struct JWRun {
+    struct JWRun *prev;
+    JSStackFrame *sf;               /* the engine's frame that is next further out */
+    struct JWInstance *in;
+    union JWSlot *fp;
+    const union JWCell *pc;
+} JWRun;
+#endif
+
 /* Of a runtime. */
 #define JW_GUARD_EVERY 1024         /* calls from C, a power of 2 */
 typedef struct JWStore {
@@ -56,6 +68,9 @@ typedef struct JWStore {
     union JWSlot *ftop;             /* of the frames below */
     struct JWInstance *cin;         /* jw_catch leaves them for its caller */
     union JWSlot *cfp;
+#if JS_ENABLE_DEBUGGER
+    JWRun *run;                     /* the innermost one */
+#endif
     struct JWTag *jstag;            /* of values JavaScript throws */
     uint8_t *top;                   /* where the outermost one is on the stack */
     uint32_t enters;                /* calls so far */
@@ -230,6 +245,10 @@ static JSValue __attribute__((format(printf, 3, 4))) jw_throw(JSContext *ctx, in
 
 static __attribute__((used, noinline, noreturn)) void jw_trap(JWInstance *in, uint32_t kind);
 static __attribute__((used, noinline)) void jw_poll(JWInstance *in);
+#if JW_TEST_ENV && JS_ENABLE_DEBUGGER
+static void jw_test_walk(JSRuntime *rt, const union JWSlot *fp);
+static int jw_test_mode(void);
+#endif
 static __attribute__((used, noinline)) uint64_t jw_host(JWFunc *f, JWRegs *r, const uint64_t *stk);
 static __attribute__((used, noinline)) const void *jw_lazy(JWFunc *f);
 static __attribute__((used, noinline)) uint64_t jw_interp(JWFunc *f, JWRegs *r, const uint64_t *stk);
@@ -925,6 +944,10 @@ static void jw_poll(JWInstance *in)
     JSRuntime *rt = ctx->rt;
 
     in->poll = in->poll_loops = JW_POLL_EVERY;
+#if JW_TEST_ENV && JS_ENABLE_DEBUGGER
+    if (jw_test_mode() >= 4)
+        jw_test_walk(rt, NULL);
+#endif
     if (__js_poll_interrupts(ctx))
         jw_unwind(rt);
     if (rt->wasm->nkeep > rt->wasm->limkeep)
@@ -1118,6 +1141,9 @@ static JSValue jw_call(JSContext *ctx, JWFunc *f, const uint64_t *a)
     uint64_t small[JW_ARGS], *stk = small;
     void *prev = st->sp, *cprev = st->csp, **from = st->from;
     union JWSlot *top = st->ftop;
+#if JS_ENABLE_DEBUGGER
+    JWRun *run = st->run;
+#endif
     JSValue ret = JS_EXCEPTION, h;
     uint32_t i, n = 0;
     JWRegs r;
@@ -1154,6 +1180,9 @@ static JSValue jw_call(JSContext *ctx, JWFunc *f, const uint64_t *a)
     st->csp = cprev;
     st->from = from;
     st->ftop = top != NULL ? top : st->frames;
+#if JS_ENABLE_DEBUGGER
+    st->run = run;
+#endif
     if (ok) {
         const JWVal *rt_ = t->v + t->np;
 
@@ -1269,6 +1298,10 @@ static uint64_t jw_host_call(JWFunc *f, JWRegs *r, const uint64_t *stk)
     uint32_t i, g = 0, d = 0, n = 0, room = t->np > t->nr ? t->np : t->nr, made = 0;
     int ok = 0;
 
+#if JW_TEST_ENV && JS_ENABLE_DEBUGGER
+    if (jw_test_mode() >= 4)
+        jw_test_walk(rt, NULL);
+#endif
     if (st->nkeep > st->limkeep)
         jw_sweep(rt);
     if (t->vec) {
@@ -1566,13 +1599,14 @@ static void *jw_thread(void *arg)
     return NULL;
 }
 
-/* What a test asks for: 1: compile each function when it is called, 2: interpret everything, 3: like 1, but every other function is interpreted. */
+/* What a test asks for: 1: compile each function when it is called, 2: interpret everything, 3: like 1, but every other function is interpreted,
+   4: interpret everything by the code for a debugger, 5: and collect garbage at each instruction. */
 static int jw_test_mode(void)
 {
 #if JW_TEST_ENV
     const char *e = js_env("QJS_WASM_LAZY");
 
-    if (e != NULL && *e >= '1' && *e <= '3')
+    if (e != NULL && *e >= '1' && *e <= '5')
         return *e - '0';
 #endif
     return 0;
@@ -1729,7 +1763,7 @@ static void jw_compile_later(const JWStore *st, JWModule *m, const uint8_t *key)
 /* Check a module and get what runs it. 0: it is not valid, `err` of the module says why. With `only_check` it is not going to run. */
 static int jw_prepare(JSRuntime *rt, JWModule *m, int only_check)
 {
-    uint32_t n = m->nfuncs - m->nimpf, i;
+    uint32_t n = m->nfuncs - m->nimpf, i, how = 0;
     const JWSaved *s;
     JWCodes *c;
 
@@ -1738,7 +1772,18 @@ static int jw_prepare(JSRuntime *rt, JWModule *m, int only_check)
     c = m->code = calloc(1, sizeof(*c));
     if (c == NULL)
         goto oom;
-    s = jw_cpu() ? jw_saved(m) : NULL;
+#if JS_ENABLE_DEBUGGER
+    m->stops = rt->debug_wasm || jw_test_mode() == 4 || jw_test_mode() == 5;
+#if JW_TEST_ENV
+    if (jw_test_mode() == 6) {
+        static uint32_t count;
+
+        how = count++ % 3;          /* one with stops, one compiled, one interpreted */
+        m->stops = how == 0;
+    }
+#endif
+#endif
+    s = jw_cpu() && !m->stops ? jw_saved(m) : NULL;
     if (s != NULL) {
         c->base = s->code;
         c->offs = s->offs;
@@ -1750,7 +1795,7 @@ static int jw_prepare(JSRuntime *rt, JWModule *m, int only_check)
     if (n == 0)
         return 1;
 #if JW_COMPILER
-    if (!only_check && jw_cpu() && jw_test_mode() != 2 && jw_code_memory(rt->wasm) != NULL) {
+    if (!only_check && jw_cpu() && jw_test_mode() != 2 && how != 2 && !m->stops && jw_code_memory(rt->wasm) != NULL) {
         int later = jw_one_by_one(m);
         uint8_t sum[32], *key = NULL;
         size_t size = 0;
@@ -1776,6 +1821,7 @@ static int jw_prepare(JSRuntime *rt, JWModule *m, int only_check)
 #endif
     (void)rt;
     (void)only_check;
+    (void)how;
     for (i = 0; i < n; i++)
         if (!jw_validate(c->comp, i, m->err, sizeof(m->err)))
             return 0;
@@ -1785,6 +1831,7 @@ oom:
     return 0;
 }
 
+static void jw_ifn_free(JWIFn *f);
 static void jw_module_put(JSRuntime *rt, JWModule *m)
 {
     JWCodes *c = m->code;
@@ -1825,7 +1872,7 @@ static void jw_module_put(JSRuntime *rt, JWModule *m)
         (void)rt;
 #endif
         for (i = 0; c->ifn != NULL && i < n; i++)
-            free(c->ifn[i]);
+            jw_ifn_free(c->ifn[i]);
         free(c->ifn);
         jw_comp_free(c->comp);
         free(c->offs_own);
@@ -1894,6 +1941,19 @@ static int jw_may_compile(JSContext *ctx, const char *what)
 #endif
 }
 
+#if JS_ENABLE_DEBUGGER
+/* Tells the debugger of a new module. */
+static void jw_tell_module(JSContext *ctx, JWModule *m)
+{
+    JSRuntime *rt = ctx->rt;
+    uint32_t known = 0;
+    const JSDebugScript info = { .id = ++rt->next_script, .ctx = ctx, .filename = "", .line = 1, .col = 1, .wasm = m->bytes, .wasm_len = m->len, .wasm_stops = m->stops, .known_as = &known };
+
+    rt->debug_script(&info, rt->debug_script_opaque);
+    m->script = known != 0 ? known : info.id;
+}
+#endif
+
 /* The bytes become the module's. NULL with an exception, or a module that can run. `what` names the function of the interface for the message. */
 static JWModule *jw_module_new(JSContext *ctx, uint8_t *bytes, uint32_t len, const char *what)
 {
@@ -1908,6 +1968,10 @@ static JWModule *jw_module_new(JSContext *ctx, uint8_t *bytes, uint32_t len, con
         jw_module_put(ctx->rt, m);
         return NULL;
     }
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(ctx->rt->debug_script != NULL))
+        jw_tell_module(ctx, m);
+#endif
     return m;
 }
 
