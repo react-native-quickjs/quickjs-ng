@@ -607,6 +607,16 @@ static void describe_text(QJSCDPAgent *agent, Script *k, const JSDebugScript *in
 }
 
 /* A module has the bytes of one that the frontend knows: V8 tells of that one again. */
+static void instrument(Session *s, Script *k) {
+  if (k->failed || k->instrumented || !s->instrumentation ||
+      !(s->instrumentation & 1 || *k->map_url) ||
+      script_in_box(s, k, 0, 0, k->end_line, k->end_col))
+    return;
+  k->instrumented = true;
+  s->agent->ninstrumented++;
+  update_armed(s->agent);
+}
+
 static bool on_known_wasm(QJSCDPAgent *agent, const Context *c, const JSDebugScript *info) {
   for (int i = 0; i < agent->nscripts; i++) {
     Script *k = agent->scripts[i];
@@ -617,7 +627,10 @@ static bool on_known_wasm(QJSCDPAgent *agent, const Context *c, const JSDebugScr
     k->wasm_stops |= info->wasm_stops;
     enter(agent);
     EACH_SESSION(s, agent, c->group)
-      if (s->debugger_enabled) announce_script(s, k, info->ctx);
+      if (s->debugger_enabled) {
+        announce_script(s, k, info->ctx);
+        instrument(s, k);
+      }
     leave(agent);
     return true;
   }
@@ -672,13 +685,7 @@ static void on_script(const JSDebugScript *info, void *opaque) {
   EACH_SESSION(s, agent, c->group) {
     if (!s->debugger_enabled) continue;
     announce_script(s, k, info->ctx);
-    if (!k->failed && s->instrumentation &&
-        (s->instrumentation & 1 || *k->map_url) &&
-        !script_in_box(s, k, 0, 0, k->end_line, k->end_col) && !k->instrumented) {
-      k->instrumented = true;
-      agent->ninstrumented++;
-      update_armed(agent);
-    }
+    instrument(s, k);
   }
   k->fresh = false;
   leave(agent);
