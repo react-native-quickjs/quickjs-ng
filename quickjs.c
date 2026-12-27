@@ -8400,7 +8400,7 @@ static int js_debug_make_arguments(JSContext *ctx, JSFunctionBytecode *b, JSStac
     int i;
 
     for (i = 0; i < nvars; i++) {
-        if (b->vardefs[b->arg_count + i].is_unmade && JS_VALUE_GET_TAG(sf->var_buf[i]) != JS_TAG_OBJECT) {
+        if (b->vardefs[b->arg_count + i].is_unmade && JS_IsUndefined(sf->var_buf[i])) {
             JSValue arguments = b->is_strict_mode || !b->has_simple_parameter_list ? js_build_arguments(ctx, sf->arg_count, sf->arg_buf) :
                 js_build_mapped_arguments(ctx, sf->arg_count, sf->arg_buf, sf, min_int(sf->arg_count, b->arg_count));
 
@@ -78576,6 +78576,9 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
     /* in non strict mode, variables are created in the caller's
        environment object */
     if (!s->is_eval && !s->is_strict_mode) {
+        /* `var arguments` in the evaluated code is this one and not a new one: it comes first */
+        if (s->has_arguments_binding)
+            add_arguments_var(ctx, s);
         s->var_object_idx = add_var(ctx, s, JS_ATOM__var_);
         if (s->has_parameter_expressions) {
             /* an additional variable object is needed for the
