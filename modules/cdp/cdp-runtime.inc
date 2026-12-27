@@ -1639,39 +1639,18 @@ enum {
 };
 
 static const struct {
-  const char *name, *text;
+  const char *name;
+  bool getter; /* the name stands for a value, not for a function */
 } kCommands[] = {
-    [CMD_KEYS] = {"keys", "function keys(object) { [Command Line API] }"},
-    [CMD_VALUES] =
-        {"values", "function values(object) { [Command Line API] }"},
-    [CMD_DEBUG] =
-        {"debug", "function debug(function, condition) { [Command Line API] }"},
-    [CMD_UNDEBUG] =
-        {"undebug", "function undebug(function) { [Command Line API] }"},
-    [CMD_MONITOR] =
-        {"monitor", "function monitor(function) { [Command Line API] }"},
-    [CMD_UNMONITOR] =
-        {"unmonitor", "function unmonitor(function) { [Command Line API] }"},
-    [CMD_INSPECT] =
-        {"inspect", "function inspect(object) { [Command Line API] }"},
-    [CMD_COPY] = {"copy", "function copy(value) { [Command Line API] }"},
-    [CMD_QUERY] = {"queryObjects",
-                   "function queryObjects(constructor) { [Command Line API] }"},
-    [CMD_LAST] = {"$_", NULL},
-    [CMD_NODE0] = {"$0", NULL},
-    [CMD_NODE1] = {"$1", NULL},
-    [CMD_NODE2] = {"$2", NULL},
-    [CMD_NODE3] = {"$3", NULL},
-    [CMD_NODE4] = {"$4", NULL},
+    [CMD_KEYS] = {"keys", false},       [CMD_VALUES] = {"values", false},
+    [CMD_DEBUG] = {"debug", false},     [CMD_UNDEBUG] = {"undebug", false},
+    [CMD_MONITOR] = {"monitor", false}, [CMD_UNMONITOR] = {"unmonitor", false},
+    [CMD_INSPECT] = {"inspect", false}, [CMD_COPY] = {"copy", false},
+    [CMD_QUERY] = {"queryObjects", false},
+    [CMD_LAST] = {"$_", true},          [CMD_NODE0] = {"$0", true},
+    [CMD_NODE1] = {"$1", true},         [CMD_NODE2] = {"$2", true},
+    [CMD_NODE3] = {"$3", true},         [CMD_NODE4] = {"$4", true},
 };
-
-/* data: [number of the session, text] */
-static JSValue command_text(
-    JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv,
-    int magic, JSValueConst *data) {
-  (void)this_val, (void)argc, (void)argv, (void)magic;
-  return JS_DupValue(ctx, data[1]);
-}
 
 static JSValue run_command(
     Session *s, Context *c, JSContext *ctx, int argc, JSValueConst *argv,
@@ -1795,11 +1774,33 @@ static JSValue command_call(
   return r;
 }
 
+/* Hands out a function of the command line. If that one does something (magic 0) this counts as doing it already. */
+static JSValue command_get(
+    JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv,
+    int magic, JSValueConst *data) {
+  (void)this_val, (void)argc, (void)argv, (void)magic;
+  return JS_DupValue(ctx, data[0]);
+}
+
+/* The program gives the name a value of its own, which stays. data: [name] */
+static JSValue command_set(
+    JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv,
+    int magic, JSValueConst *data) {
+  (void)this_val, (void)magic;
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSAtom name = JS_ValueToAtom(ctx, data[0]);
+  const int r = JS_DefinePropertyValue(
+      ctx, global, name, argc > 0 ? JS_DupValue(ctx, argv[0]) : JS_UNDEFINED, JS_PROP_C_W_E);
+  JS_FreeAtom(ctx, name);
+  JS_FreeValue(ctx, global);
+  return r < 0 ? JS_EXCEPTION : JS_UNDEFINED;
+}
+
 /* The functions of the command line that only show something. */
 static bool command_is_quiet(JSContext *ctx, JSValueConst func, void *native,
                              int magic, void *opaque) {
   (void)ctx, (void)func, (void)opaque;
-  return native == (void *)command_text ||
+  return (native == (void *)command_get && magic) ||
          (native == (void *)command_call &&
           (magic == CMD_KEYS || magic == CMD_VALUES || magic >= CMD_LAST));
 }
@@ -1827,60 +1828,59 @@ static JSValue end_quiet(QJSCDPAgent *agent, JSContext *ctx, JSValue v) {
   return JS_EXCEPTION;
 }
 
-/* Puts the functions on the global object, where the program has nothing of
-   that name. Returns what was put there. */
-static JSValue install_commands(Session *s, JSContext *ctx) {
+static bool command_acts(JSContext *ctx, JSAtom name) {
+  static const char *const quiet[] = {
+      "dir", "dirxml", "profile", "profileEnd", "clear", "table", "keys", "values"};
+  const char *text = JS_AtomToCString(ctx, name);
+  bool acts = true;
+  for (size_t i = 0; text && i < countof(quiet); i++) acts &= strcmp(quiet[i], text) != 0;
+  JS_FreeCString(ctx, text);
+  return acts;
+}
+
+#define NO_COMMANDS "Failed to install command line API"
+
+/* Puts the functions on the global object, where the program has nothing of that name. Returns what was put there: the getters by name.
+   `quiet`: for an evaluation that may change nothing. An exception, which is not pending: a function in strict mode is at work, and the
+   global object takes nothing. */
+static JSValue install_commands(Session *s, JSContext *ctx, bool quiet) {
   JSValue global = JS_GetGlobalObject(ctx);
-  JSValue added = JS_NewObjectProto(ctx, JS_NULL);
-  JSValue api = JS_NewObjectProto(ctx, JS_NULL);
+  JSValue added, api;
   JSPropertyEnum *names;
   uint32_t n = 0;
   static const uint8_t of_console[] = {CON_DIR,         CON_DIRXML, CON_PROFILE,
                                        CON_PROFILE_END, CON_CLEAR,  CON_TABLE};
 
+  if (JS_IsExtensible(ctx, global) == 0) {
+    JSDebugFrameInfo f;
+    int level = 0;
+    while (JS_GetFrameInfoAtLevel(ctx, level, &f) == 0 && f.is_native) level++;
+    JS_FreeValue(ctx, global);
+    return f.is_strict ? JS_EXCEPTION : JS_UNDEFINED;
+  }
+  added = JS_NewObjectProto(ctx, JS_NULL);
+  api = JS_NewObjectProto(ctx, JS_NULL);
   for (size_t i = 0; i < countof(of_console); i++) {
     const int k = of_console[i];
-    JSValue f = JS_NewCFunctionMagic(
-        ctx, console_call, kConsole[k].name, 0, JS_CFUNC_generic_magic, k);
-    char *text = text_format(
-        "function %s(%s) { [Command Line API] }", kConsole[k].name,
-        k == CON_DIR || k == CON_DIRXML ? "value"
-        : k == CON_CLEAR                ? ""
-        : k == CON_TABLE                ? "data, [columns]"
-                                        : "title");
-    JSValue data[2] = {JS_UNDEFINED, JS_NewString(ctx, text ? text : "")};
-    free(text);
     JS_DefinePropertyValueStr(
-        ctx, f, "toString",
-        JS_NewCFunctionData(ctx, command_text, 0, 0, 2, vc(data)),
+        ctx, api, kConsole[k].name,
+        JS_NewCFunctionMagic(ctx, console_call, kConsole[k].name, 0, JS_CFUNC_generic_magic, k),
         JS_PROP_C_W_E);
-    JS_FreeValue(ctx, data[1]);
-    JS_DefinePropertyValueStr(ctx, api, kConsole[k].name, f, JS_PROP_C_W_E);
   }
+  JSValue number = JS_NewInt32(ctx, s->number);
   for (size_t i = 0; i < countof(kCommands); i++) {
-    JSValue data[2] = {
-        JS_NewInt32(ctx, s->number),
-        kCommands[i].text ? JS_NewString(ctx, kCommands[i].text)
-                          : JS_UNDEFINED};
-    JSValue f =
-        JS_NewCFunctionData(ctx, command_call, 1, (int)i, 2, vc(data));
-    if (kCommands[i].text) {
+    JSValue f = JS_NewCFunctionData(ctx, command_call, 1, (int)i, 1, vc(&number));
+    if (!kCommands[i].getter) {
       JS_DefinePropertyValueStr(
           ctx, f, "name", JS_NewString(ctx, kCommands[i].name),
           JS_PROP_CONFIGURABLE);
-      JS_DefinePropertyValueStr(
-          ctx, f, "toString",
-          JS_NewCFunctionData(ctx, command_text, 0, 0, 2, vc(data)),
-          JS_PROP_C_W_E);
       JS_DefinePropertyValueStr(ctx, api, kCommands[i].name, f, JS_PROP_C_W_E);
     } else {
       JSAtom a = JS_NewAtom(ctx, kCommands[i].name);
       JS_DefinePropertyGetSet(
-          ctx, api, a, f, JS_DupValue(ctx, f),
-          JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+          ctx, api, a, f, JS_UNDEFINED, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
       JS_FreeAtom(ctx, a);
     }
-    JS_FreeValue(ctx, data[1]);
   }
   if (s->agent->client.command_line_api)
     s->agent->client.command_line_api(s->agent->client.opaque, ctx, api);
@@ -1888,23 +1888,22 @@ static JSValue install_commands(Session *s, JSContext *ctx) {
     for (uint32_t i = 0; i < n; i++) {
       JSPropertyDescriptor d;
       const JSAtom a = names[i].atom;
-      if (JS_HasProperty(ctx, global, a) != 0) continue;
+      /* the prototypes of the global object can be the program's */
+      if (JS_GetOwnProperty(ctx, NULL, global, a) != 0) continue;
       if (JS_GetOwnProperty(ctx, &d, api, a) <= 0) continue;
-      JSValueConst mark = d.flags & JS_PROP_GETSET ? d.getter : d.value;
-      JS_DefinePropertyValue(
-          ctx, added, a, JS_DupValue(ctx, mark), JS_PROP_C_W_E);
-      if (d.flags & JS_PROP_GETSET) {
-        JS_DefinePropertyGetSet(
-            ctx, global, a, JS_DupValue(ctx, d.getter),
-            JS_DupValue(ctx, d.setter), JS_PROP_CONFIGURABLE);
-      } else {
-        JS_DefinePropertyValue(
-            ctx, global, a, JS_DupValue(ctx, d.value),
-            JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
+      if (!(d.flags & JS_PROP_GETSET))
+        d.getter = JS_NewCFunctionData(
+            ctx, command_get, 0, !quiet || !command_acts(ctx, a), 1, vc(&d.value));
+      if (!JS_IsFunction(ctx, d.setter)) {
+        JSValue name = JS_AtomToString(ctx, a);
+        JS_FreeValue(ctx, d.setter);
+        d.setter = JS_NewCFunctionData(ctx, command_set, 1, 0, 1, vc(&name));
+        JS_FreeValue(ctx, name);
       }
+      JS_DefinePropertyValue(
+          ctx, added, a, JS_DupValue(ctx, d.getter), JS_PROP_C_W_E);
+      JS_DefinePropertyGetSet(ctx, global, a, d.getter, d.setter, JS_PROP_CONFIGURABLE);
       JS_FreeValue(ctx, d.value);
-      JS_FreeValue(ctx, d.getter);
-      JS_FreeValue(ctx, d.setter);
     }
     JS_FreePropertyEnum(ctx, names, n);
   }
@@ -1927,8 +1926,7 @@ static void remove_commands(JSContext *ctx, JSValue added) {
       JSValue mark = JS_GetProperty(ctx, added, names[i].atom);
       if (JS_GetOwnProperty(ctx, &d, global, names[i].atom) > 0) {
         /* the program may have put its own there meanwhile */
-        const bool same = JS_IsStrictEqual(
-            ctx, d.flags & JS_PROP_GETSET ? d.getter : d.value, mark);
+        const bool same = (d.flags & JS_PROP_GETSET) && JS_IsStrictEqual(ctx, d.getter, mark);
         JS_FreeValue(ctx, d.value);
         JS_FreeValue(ctx, d.getter);
         JS_FreeValue(ctx, d.setter);
@@ -1999,7 +1997,12 @@ static void runtime_evaluate(Session *s, int id, const Json *params) {
   JSValue commands = JS_UNDEFINED, v;
 
   if (json_is_true(params, "includeCommandLineAPI") && s->trusted)
-    commands = install_commands(s, ctx);
+    commands = install_commands(s, ctx, no_effect);
+  if (JS_IsException(commands)) {
+    JS_FreeContext(ctx);
+    send_error(s, id, NO_COMMANDS);
+    return;
+  }
   agent->quiet += quiet;
   agent->muted += silent;
   agent->silent += silent;
@@ -2394,7 +2397,7 @@ static void runtime_run_script(Session *s, int id, const Json *params) {
   const bool silent = json_is_true(params, "silent");
   JSValue commands = JS_UNDEFINED;
   if (json_is_true(params, "includeCommandLineAPI") && s->trusted)
-    commands = install_commands(s, ctx);
+    commands = install_commands(s, ctx, false);
   agent->muted += silent;
   agent->silent += silent;
   JSValue v = JS_EvalFunction(ctx, k.func);
