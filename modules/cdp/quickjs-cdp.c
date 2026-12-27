@@ -1097,10 +1097,21 @@ void qjs_cdp_break_program(QJSCDPSession *s, JSContext *ctx, const char *reason,
   if (s->dead || !c || !s->debugger_enabled || !can_pause(s) || !may_pause(agent, c->group)) return;
   if (JS_GetFrameInfoAtLevel(ctx, 0, &f) < 0 || stack_in_box(agent, ctx, c->group, true)) return;
   enter(agent);
-  if (!s->reasons) s->reasons = json_array();
+  /* what was asked for before is for a pause of its own, later */
+  Json *others = s->reasons;
+  s->reasons = json_array();
   add_reason(s->reasons, reason, parse_details(details));
   forget_step(agent);
-  if (pause_here(agent, ctx, c->group, 0, JS_UNDEFINED, false, false)) {
+  const bool end = pause_here(agent, ctx, c->group, 0, JS_UNDEFINED, false, false);
+  json_free(s->reasons);
+  s->reasons = NULL;
+  if (s->dead || !s->debugger_enabled) {
+    json_free(others);
+  } else if (others) {
+    s->reasons = others;
+    if (others->first) ask_next_call(agent, s->group);
+  }
+  if (end) {
     agent->terminating = true;
     JS_RequestDebugInterrupt(agent->rt);
   }
