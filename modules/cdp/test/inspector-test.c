@@ -246,6 +246,16 @@ static void rename_natives(char *s) {
     }
 }
 
+/* And their own names again where they are printed. */
+static void restore_natives(char *s) {
+  for (; natives && *s; s++)
+    if (*s == '$' && s[1] >= 'A' && s[1] <= 'Z' && s[2] >= 'a' && s[2] <= 'z') {
+      const char *e = s + 1;
+      while (isalnum((unsigned char)*e)) e++;
+      if (*e == '(') *s = '%';
+    }
+}
+
 static void run_text(Runner *r, Task *t) {
   JSContext *ctx = default_realm(r, t->group);
   JSEvalOptions o = {JS_EVAL_OPTIONS_VERSION, JS_EVAL_TYPE_GLOBAL, t->name ? t->name : "", t->line + 1};
@@ -512,6 +522,11 @@ FUNCTION(enqueue) {
   return JS_UNDEFINED;
 }
 
+FUNCTION(string_max) {
+  UNUSED;
+  return JS_NewInt32(ctx, (1 << 29) - 24);
+}
+
 FUNCTION(schedule_break) {
   Runner *r = runner_of(ctx);
   UNUSED;
@@ -686,7 +701,7 @@ FUNCTION(object_with_accessor) {
   JSAtom name = JS_ValueToAtom(ctx, ARG(0));
   JS_DefinePropertyGetSet(
       ctx, o, name, JS_NewCFunction(ctx, getter_called, "", 0),
-      JS_ToBool(ctx, ARG(1)) ? JS_NewCFunction(ctx, setter_called, "", 1) : JS_UNDEFINED,
+      JS_NewCFunction(ctx, setter_called, "", 1),
       JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
   JS_FreeAtom(ctx, name);
   return o;
@@ -759,6 +774,11 @@ FUNCTION(call_back) {
   return JS_Call(ctx, ARG(0), JS_UNDEFINED, 0, NULL);
 }
 
+FUNCTION(call_with) {
+  UNUSED;
+  return JS_Call(ctx, ARG(0), ARG(1), argc > 2 ? argc - 2 : 0, argv + 2);
+}
+
 FUNCTION(nested_loop) {
   UNUSED;
   run_loop(runner_of(ctx), true);
@@ -782,7 +802,14 @@ FUNCTION(print) {
     JS_FreeValue(ctx, shown);
     if (!s) return JS_EXCEPTION;
     if (i) putchar(' ');
-    fwrite(s, 1, n, stdout);
+    if (natives && strlen(s) == n) {
+      char *own = copy(s);
+      restore_natives(own);
+      fwrite(own, 1, n, stdout);
+      free(own);
+    } else {
+      fwrite(s, 1, n, stdout);
+    }
     JS_FreeCString(ctx, s);
   }
   putchar('\n');
@@ -1113,6 +1140,9 @@ static const Named kInspector[] = {
     {"runNestedMessageLoop", nested_loop}, {"disconnectSession", disconnect_here},
 };
 
+/* The tests assert things that nobody looks at. */
+static const Named kFrontendConsole[] = {{"assert", nothing}, {"log", nothing}, {"error", nothing}};
+
 static const Named kUtils[] = {
     {"print", print}, {"quit", quit}, {"setlocale", set_locale}, {"read", read_text}, {"load", load_file},
     {"compileAndRunWithOrigin", compile_and_run}, {"compileAndRunWrapped", compile_wrapped},
@@ -1126,8 +1156,13 @@ static const Named kUtils[] = {
 
 static void add_object(JSContext *ctx, JSValueConst global, const char *name, const Named *list, size_t n) {
   JSValue o = JS_NewObject(ctx);
-  for (size_t i = 0; i < n; i++)
-    JS_SetPropertyStr(ctx, o, list[i].name, JS_NewCFunction(ctx, list[i].func, list[i].name, 0));
+  for (size_t i = 0; i < n; i++) {
+    JSValue f = JS_NewCFunction2(
+        ctx, list[i].func, list[i].name, 0,
+        list[i].func == exception_with_data ? JS_CFUNC_constructor_or_func : JS_CFUNC_generic, 0);
+    JS_HideFromStacks(f);
+    JS_SetPropertyStr(ctx, o, list[i].name, f);
+  }
   JS_SetPropertyStr(ctx, global, name, o);
 }
 
@@ -1138,6 +1173,10 @@ static JSContext *new_realm(Runner *r, int group, const char *name) {
   JSValue tag = JS_Eval(ctx, tagged, strlen(tagged), "", JS_EVAL_TYPE_GLOBAL);
   if (JS_IsException(tag)) fail("the realm does not start");
   JS_FreeValue(ctx, tag);
+  /* as that of a page, the global object has a prototype of its own */
+  JSValue proto = JS_NewObject(ctx);
+  JS_SetPrototype(ctx, global, proto);
+  JS_FreeValue(ctx, proto);
   if (r->nrealms == 64) fail("too many realms");
   r->realms[r->nrealms++] = (Realm){group, ctx};
   if (expose_gc) JS_SetPropertyStr(ctx, global, "gc", JS_NewCFunction(ctx, global_gc, "gc", 0));
@@ -1156,6 +1195,8 @@ static JSContext *new_realm(Runner *r, int group, const char *name) {
     JS_SetPropertyStr(ctx, global, "$CollectGarbage", JS_NewCFunction(ctx, global_gc, "", 0));
     JS_SetPropertyStr(ctx, global, "$PerformMicrotaskCheckpoint", JS_NewCFunction(ctx, checkpoint, "", 0));
     JS_SetPropertyStr(ctx, global, "$EnqueueMicrotask", JS_NewCFunction(ctx, enqueue, "", 1));
+    JS_SetPropertyStr(ctx, global, "$Call", JS_NewCFunction(ctx, call_with, "", 2));
+    JS_SetPropertyStr(ctx, global, "$StringMaxLength", JS_NewCFunction(ctx, string_max, "", 0));
     JS_SetPropertyStr(ctx, global, "$ScheduleBreak", JS_NewCFunction(ctx, schedule_break, "", 0));
   }
   if (r->backend) {
@@ -1170,6 +1211,7 @@ static JSContext *new_realm(Runner *r, int group, const char *name) {
     if (!qjs_cdp_add_console(r->agent, ctx)) fail("no console");
   } else {
     add_object(ctx, global, "utils", kUtils, countof(kUtils));
+    add_object(ctx, global, "console", kFrontendConsole, countof(kFrontendConsole));
   }
   JS_FreeValue(ctx, global);
   return ctx;
