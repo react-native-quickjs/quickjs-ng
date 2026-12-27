@@ -275,6 +275,7 @@ struct QJSCDPAgent {
   int last_console;
   bool restarting; /* a frame is left to be run again */
   bool running_jobs, terminating, timed_out,
+      ended,     /* something that ran was ended, and `terminating` is for what it leaves behind */
       cut_short, /* the script was ended before it began, while this message is handled */
       in_interrupt, break_now;
   bool no_memory;  /* the limit was reached and the program has not stopped yet */
@@ -616,6 +617,9 @@ static bool check_params(Session *s, int id, const char *spec, const Json *param
 }
 
 static void dispatch(Session *s, const char *text, size_t len) {
+  QJSCDPAgent *agent = s->agent;
+  if (agent->ended && !agent->paused && agent->ncontexts > 0 && JS_GetStackDepth(agent->contexts[0]->ctx) == 0)
+    agent->terminating = agent->ended = false;
   Json *m = json_parse(text, len);
   if (!m || m->kind != J_OBJECT) {
     /* nobody can be told which request this was */

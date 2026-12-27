@@ -1096,6 +1096,12 @@ enum {
   WHY_MEMORY = 128
 };
 
+/* What runs is ended from outside: what waits for its turn never gets it. */
+static void end_run(QJSCDPAgent *agent) {
+  agent->ended = true;
+  JS_DropPendingJobs(agent->rt);
+}
+
 /* Stops here and answers the frontends from inside the engine until one of them
    lets the program go on. True: it is to end instead. */
 static bool pause_here(
@@ -1220,6 +1226,7 @@ static bool pause_here(
   if (waited && !agent->dead && agent->wait) agent->wait(agent->wait_opaque, false);
 
   agent->paused = agent->instrumentation_pause = agent->returning = false;
+  if (!agent->dead && agent->terminating) end_run(agent);
   agent->paused_ctx = NULL;
   agent->session = outer;
   if (!agent->dead)
@@ -1232,7 +1239,7 @@ static bool pause_here(
       send_event(s, "Debugger.resumed", NULL);
     }
   update_armed(agent);
-  const bool end = agent->end_program;
+  const bool end = agent->end_program || agent->terminating;
   agent->end_program = false;
   return end;
 }
@@ -1584,11 +1591,12 @@ static bool on_interrupt(JSContext *ctx, void *opaque) {
   if (agent->dead) return false;
   if (agent->terminating && !agent->paused) {
     if (JS_GetStackDepth(ctx) == 0) {
-      agent->terminating = false;
+      agent->terminating = agent->ended = false;
       agent->cut_short = true;
       return true;
     }
-    /* whatever runs before the end is reached is stopped too */
+    /* whatever runs before the end is reached is stopped too, and what waits for its turn never gets it */
+    end_run(agent);
     JS_RequestDebugInterrupt(agent->rt);
     return true;
   }
