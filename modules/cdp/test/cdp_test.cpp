@@ -710,6 +710,15 @@ TEST_F(CDPTest, AGroupThatIsResetForgetsItsObjects) {
   qjs_cdp_reset_group(agent_, 0);
 }
 
+// A place behind the last one of a function is that last one, not the next one in the script.
+TEST_F(CDPWaitTest, ABreakpointAtTheEndOfAFunctionStaysInIt) {
+  send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"end.js","lineNumber":2}})J");
+  run("function f(x) {\n  return x + 1;\n}\nvar a = 1;\nf(a)", "end.js");
+  EXPECT_EQ(pauses(), 1);
+  EXPECT_NE(find("Debugger.paused").find(R"J("lineNumber":1,"columnNumber":15)J"), std::string::npos)
+      << find("Debugger.paused");
+}
+
 // What the agent cannot do is refused, so that a frontend does not show it as done.
 TEST_F(CDPWaitTest, WhatIsNotSupportedIsRefused) {
   const char *const refused[] = {

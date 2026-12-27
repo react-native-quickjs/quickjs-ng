@@ -34,6 +34,10 @@ static void update_armed(QJSCDPAgent *agent) {
 
 /* ---- scripts ---- */
 
+static bool is_before(int line, int col, int line2, int col2) {
+  return line < line2 || (line == line2 && col < col2);
+}
+
 static Script *script_by_id(QJSCDPAgent *agent, uint32_t id) {
   int lo = 0, hi = agent->nscripts;
   while (lo < hi) {
@@ -278,21 +282,36 @@ static void need_stops(QJSCDPAgent *agent, Script *k) {
   JS_FreeValue(ctx, again);
 }
 
-/* The first place at or behind it where the program can stop. From 0. */
+/* The first place at or behind it where the program can stop, in the innermost
+   function around it; behind the last one there it is that one. From 0. */
 static bool resolve_place(QJSCDPAgent *agent, Script *k, int *line, int *col) {
   if (k->failed || *line > k->end_line) return false;
   need_stops(agent, k);
+  const JSDebugStop *in = NULL, *found = NULL;
   for (int i = 0; i < k->nstops; i++) {
     const JSDebugStop *t = &k->stops[i];
-    if (t->line - 1 > *line || (t->line - 1 == *line && t->col - 1 >= *col)) {
-      /* what is between the functions of a module is no code */
-      if (k->wasm && t->func_col - 1 > *col) return false;
-      *line = t->line - 1;
-      *col = t->col - 1;
-      return true;
+    if (is_before(*line, *col, t->func_line - 1, t->func_col - 1) ||
+        (t->func_end_line && !is_before(*line, *col, t->func_end_line - 1, t->func_end_col)))
+      continue;
+    if (!in || !is_before(t->func_line, t->func_col, in->func_line, in->func_col)) in = t;
+  }
+  /* no function has the place: what is between those of a module, or in front of a script */
+  if (!in && k->wasm) return false;
+  for (int i = 0; i < k->nstops; i++) {
+    const JSDebugStop *t = &k->stops[i];
+    if (!is_before(t->line - 1, t->col - 1, *line, *col)) {
+      if (!in || !in->func_end_line || is_before(t->line - 1, t->col - 1, in->func_end_line - 1, in->func_end_col)) found = t;
+      break;
     }
   }
-  return false;
+  for (int i = 0; in && !found && i < k->nstops; i++)
+    if (k->stops[i].func_line == in->func_line && k->stops[i].func_col == in->func_col)
+      in = &k->stops[i]; /* they are sorted */
+  if (!found) found = in;
+  if (!found) return false;
+  *line = found->line - 1;
+  *col = found->col - 1;
+  return true;
 }
 
 /* ---- regular expressions ---- */

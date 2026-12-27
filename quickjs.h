@@ -1162,6 +1162,7 @@ typedef struct JSDebugStop {
     int kind;                /* JS_DEBUG_TRACE_*, 0 for a statement */
     int func_line, func_col; /* of the function it is in, as in JSDebugFrameInfo */
     bool first;              /* the first of those at this place to be reached */
+    int func_end_line, func_end_col; /* the last `}` of the function; 0 if not known, as of a script */
 } JSDebugStop;
 JS_EXTERN int JS_GetDebugStops(JSContext *ctx, uint32_t script, JSDebugStop **stops);
 

@@ -332,7 +332,7 @@ static void wasm_stops(Script *k) {
         k->stops = p;
         cap = cap * 2 + 64;
       }
-      k->stops[k->nstops++] = (JSDebugStop){1, at, 0, 1, start, true};
+      k->stops[k->nstops++] = (JSDebugStop){1, at, 0, 1, start, true, 1, (int)(b.end - k->wasm)};
     }
   }
 }

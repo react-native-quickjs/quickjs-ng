@@ -3490,7 +3490,7 @@ int JS_GetDebugStops(JSContext *ctx, uint32_t script, JSDebugStop **pstops)
                 insp_lines_step(&l);
             if (kind == JS_DEBUG_TRACE_SUSPEND)
                 continue; /* a step ends there, but no breakpoint can be set */
-            stops[n] = (JSDebugStop){ l.line, l.col, kind, f->start_line, f->start_col, true };
+            stops[n] = (JSDebugStop){ l.line, l.col, kind, f->start_line, f->start_col, true, f->end_line, f->end_col };
             /* the same place again: a call at the start of its statement, or code that is there twice */
             for (int i = n - 1; i >= from && i >= n - 64; i--)
                 if (stops[i].line == l.line && stops[i].col == l.col) {
