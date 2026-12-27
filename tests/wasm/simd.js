@@ -285,7 +285,7 @@ const some = () => (rnd() % 3 ? special[rnd() % special.length] : make('b', () =
   throws(() => e.sum(), TypeError, 'v128');
   throws(() => e.g.value, TypeError, 'v128');
   throws(() => { e.g.value = 1; }, TypeError, 'v128');
-  eq(new WebAssembly.Global({ value: 'v128' }) instanceof WebAssembly.Global, true);
+  throws(() => new WebAssembly.Global({ value: 'v128' }), TypeError, 'v128');
   const h = new Mod(), f = h.importFunc('a', 'f', [V128], []), gi = h.importGlobal('a', 'g', V128, true);
   h.memory(1, 1, 'mem');
   h.func([], [], [], [i32(1), fill(), call(f)], 'call');

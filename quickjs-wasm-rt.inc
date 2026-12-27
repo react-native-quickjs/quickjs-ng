@@ -116,6 +116,7 @@ typedef struct JWGlobal { uint64_t v, high /* of a vector */; JSValue hold; JWVa
 typedef struct JWTag {
     uint32_t refs;                  /* its object, the instances, the exceptions */
     uint32_t np, words;             /* a vector has two */
+    uint32_t sig;                   /* its type, as the runtime knows it */
     void *link;                     /* its object, not counted */
     JWVal v[];                      /* the types of its values */
 } JWTag;
@@ -1916,8 +1917,14 @@ static int jw_bytes(JSContext *ctx, JSValueConst v, uint8_t **out, uint32_t *ple
     JSValue buf = JS_UNDEFINED;
     size_t n = 0, off = 0, len = 0;
     int cls = JS_GetClassID(v), whole = 0;
+    const JSObject *under = cls == JS_CLASS_ARRAY_BUFFER ? JS_VALUE_GET_OBJ(v) :
+                            cls == JS_CLASS_DATAVIEW || JS_GetTypedArrayType(v) >= 0 ? JS_VALUE_GET_OBJ(v)->u.typed_array->buffer : NULL;
     uint8_t *p;
 
+    if (under != NULL && under->u.array_buffer->detached) {
+        p = NULL;                   /* it has no bytes, which is not an error yet */
+        goto copy;
+    }
     if (cls == JS_CLASS_ARRAY_BUFFER || cls == JS_CLASS_SHARED_ARRAY_BUFFER) {
         buf = js_dup(v);
         whole = 1;
@@ -1942,16 +1949,18 @@ static int jw_bytes(JSContext *ctx, JSValueConst v, uint8_t **out, uint32_t *ple
     p = JS_GetArrayBuffer(ctx, &n, buf);
     if (p == NULL) {
         JS_FreeValue(ctx, buf);
-        if (whole && !JS_HasException(ctx))
-            JS_ThrowTypeError(ctx, "%s: BufferSource argument is empty", what);
-        return -1;
+        if (JS_HasException(ctx))
+            return -1;
+        buf = JS_UNDEFINED;
+        n = 0;
     }
     if (whole)
         len = n;
     if (off > n || len > n - off)
         len = 0;
+copy:
     *out = malloc(len != 0 ? len : 1);
-    if (*out != NULL)
+    if (*out != NULL && len != 0)
         memcpy(*out, p + off, len);
     JS_FreeValue(ctx, buf);
     if (*out == NULL) {
@@ -2365,7 +2374,7 @@ static void jwh_GLOBAL_SET(JWInstance *in, uint32_t i, uint64_t v)
 
 /* ---- exceptions ---- */
 
-static JWTag *jw_tag_new(JSContext *ctx, const JWVal *v, uint32_t n)
+static JWTag *jw_tag_new(JSContext *ctx, const JWVal *v, uint32_t n, uint32_t sig)
 {
     JWTag *t = js_malloc(ctx, sizeof(*t) + n * sizeof(*v));
     uint32_t i;
@@ -2374,6 +2383,7 @@ static JWTag *jw_tag_new(JSContext *ctx, const JWVal *v, uint32_t n)
         return NULL;
     t->refs = 1;
     t->np = t->words = n;
+    t->sig = sig;
     t->link = NULL;
     for (i = 0; i < n; i++) {
         t->v[i] = v[i];
@@ -2637,6 +2647,25 @@ fail:
     free(m->sigs);
     m->sigs = NULL;
     return -1;
+}
+
+/* The tag that JavaScript makes: its type is a function type that was defined on its own. */
+static JWTag *jw_tag_of(JSContext *ctx, JWVal *v, uint32_t n)
+{
+    JWType type = { .np = n, .v = v, .ngroup = 1, .kind = JWT_FUNCREF };
+    JWModule m;
+    JWTag *t;
+
+    memset(&m, 0, sizeof(m));
+    m.types = &type;
+    m.ntypes = 1;
+    if (jw_sigs(ctx->rt, &m)) {
+        JS_ThrowOutOfMemory(ctx);
+        return NULL;
+    }
+    t = jw_tag_new(ctx, v, n, m.sigs[0]);
+    free(m.sigs);
+    return t;
 }
 
 static void jw_owner_put(JSRuntime *rt, JWOwner *own)
@@ -3090,11 +3119,10 @@ static int jw_check_import(JSContext *ctx, const JWModule *m, uint32_t i, JSValu
     }
     case JWK_TAG: {
         const JWTag *g = JS_GetOpaque(v, st->cls[JO_TAG]);
-        const JWType *w = st->sigs[m->sigs[m->tags[im->idx]]];
 
         if (g == NULL)
             bad = "tag import requires a WebAssembly.Tag";
-        else if (g->np != w->np || (w->np != 0 && memcmp(g->v, w->v, w->np * sizeof(JWVal)) != 0))
+        else if (g->sig != m->sigs[m->tags[im->idx]])
             bad = "imported tag does not match the expected type";
         break;
     }
@@ -3547,9 +3575,10 @@ static JSValue jw_instantiate(JSContext *ctx, JWModule *m, JSValueConst imports,
             goto fail;
     }
     for (i = m->nimptags; i < m->ntags; i++) {
-        const JWType *t = rt->wasm->sigs[m->sigs[m->tags[i]]];
+        uint32_t sig = m->sigs[m->tags[i]];
+        const JWType *t = rt->wasm->sigs[sig];
 
-        if ((own->tags[i] = jw_tag_new(ctx, t->v, t->np)) == NULL)
+        if ((own->tags[i] = jw_tag_new(ctx, t->v, t->np, sig)) == NULL)
             goto fail;
     }
     /* what constant expressions make is kept until the end, as in a call */
@@ -3714,16 +3743,27 @@ static JSValue jw_size(JSContext *ctx, int wide, uint32_t n) { return wide ? JS_
 static int jw_to_u32(JSContext *ctx, JSValueConst v, const char *what, int wide, uint32_t *out)
 {
     double d;
-    int64_t i;
 
     if (wide) {
-        if (JS_ToBigInt64(ctx, &i, v))
+        JSValue b = JS_ToBigInt(ctx, v), u;
+        uint64_t i;
+        int same;
+
+        if (JS_IsException(b))
             return -1;
-        if (i < 0) {
-            JS_ThrowTypeError(ctx, "%s must not be negative", what);
+        /* it is taken modulo 2 ** 64: is it still the same number? */
+        if (JS_ToBigUint64(ctx, &i, b) || JS_IsException(u = JS_NewBigUint64(ctx, i))) {
+            JS_FreeValue(ctx, b);
             return -1;
         }
-        *out = jw_clamp((uint64_t)i);
+        same = js_strict_eq(ctx, b, u);
+        JS_FreeValue(ctx, b);
+        JS_FreeValue(ctx, u);
+        if (!same) {
+            JS_ThrowTypeError(ctx, "%s must be between 0 and 2 ** 64 - 1", what);
+            return -1;
+        }
+        *out = jw_clamp(i);
         return 0;
     }
     if (JS_ToFloat64(ctx, &d, v))
@@ -3857,15 +3897,20 @@ static JSValue js_wasm_memory_buffer(JSContext *ctx, JSValueConst this_val)
 static int jw_arg(JSContext *ctx, JWVal type, int argc, JSValueConst *argv, int i, uint64_t *out)
 {
     if (i >= argc) {
-        *out = jw_top(type) == JWT_FUNCREF ? 0 : jw_top(type) == JWT_EXTERNREF ? (uint64_t)JS_UNDEFINED : 0;
+        if (jw_is_ref(type) && (type & JWR_NONNULL)) {
+            JS_ThrowTypeError(ctx, "Argument %d must be specified for a type without null", i);
+            return -1;
+        }
+        *out = jw_top(type) != JWT_EXTERNREF ? 0 : jw_kind(type) == JWT_NOEXTERN ? (uint64_t)JS_NULL : (uint64_t)JS_UNDEFINED;
         return 0;
     }
     return jw_from_js(ctx, type, argv[i], out);
 }
 
+static int jw_type_named(JSContext *ctx, JSValueConst v);
+
 static JSValue js_wasm_table_ctor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv)
 {
-    const char *s;
     JWTable *t;
     JWLimits l;
     uint64_t fill;
@@ -3877,13 +3922,11 @@ static JSValue js_wasm_table_ctor(JSContext *ctx, JSValueConst new_target, int a
     v = JS_GetPropertyStr(ctx, argv[0], "element");
     if (JS_IsException(v))
         return v;
-    s = JS_ToCString(ctx, v);
+    type = jw_type_named(ctx, v);
     JS_FreeValue(ctx, v);
-    if (s == NULL)
+    if (type < 0)
         return JS_EXCEPTION;
-    type = !strcmp(s, "anyfunc") ? JWT_FUNCREF : !strcmp(s, "externref") ? JWT_EXTERNREF : 0;
-    JS_FreeCString(ctx, s);
-    if (type == 0)
+    if (type == 0 || !jw_is_ref((JWVal)type))
         return JS_ThrowTypeError(ctx, "WebAssembly.Table(): Descriptor property 'element' must be a WebAssembly reference type");
     if (jw_limits(ctx, argv[0], "WebAssembly.Table()", JW_MAX_TABLE, &l) || jw_arg(ctx, type, argc, argv, 1, &fill))
         return JS_EXCEPTION;
@@ -3951,14 +3994,14 @@ static int jw_type_named(JSContext *ctx, JSValueConst v)
         { "anyref", JWT_ANYREF }, { "eqref", JWT_EQREF }, { "i31ref", JWT_I31REF }, { "structref", JWT_STRUCT }, { "arrayref", JWT_ARRAY },
 #endif
     };
-    const char *s = JS_ToCString(ctx, v);
+    size_t len, i;
+    const char *s = JS_ToCStringLen(ctx, &len, v);
     int type = 0;
-    size_t i;
 
     if (s == NULL)
         return -1;
     for (i = 0; i < countof(types); i++)
-        if (!strcmp(s, types[i].name))
+        if (len == strlen(types[i].name) && !memcmp(s, types[i].name, len))
             type = types[i].type;
     JS_FreeCString(ctx, s);
     return type;
@@ -3986,6 +4029,8 @@ static JSValue js_wasm_global_ctor(JSContext *ctx, JSValueConst new_target, int 
         return JS_EXCEPTION;
     if (type == 0)
         return JS_ThrowTypeError(ctx, "WebAssembly.Global(): Descriptor property 'value' must be a WebAssembly type");
+    if (type == JWT_V128)
+        return JS_ThrowTypeError(ctx, "WebAssembly.Global(): JavaScript has no value for a global of type v128");
     /* undefined stands for the default as well, but as an external reference it is a value */
     if (argc > 1 && jw_top(type) != JWT_EXTERNREF && JS_IsUndefined(argv[1]))
         argc = 1;
@@ -4052,13 +4097,11 @@ enum { JWJ_COMPILE, JWJ_INSTANTIATE };
 static JSValue jw_job_result(JSContext *ctx, int kind, JSValueConst src, JSValueConst imports)
 {
     const char *what = kind == JWJ_COMPILE ? "WebAssembly.compile()" : "WebAssembly.instantiate()";
-    JWModule *m = JS_GetOpaque(src, ctx->rt->wasm->cls[JO_MODULE]);
+    JWModule *m;
     JSValue mod, inst, o;
     uint8_t *p;
     uint32_t n;
 
-    if (m != NULL && kind == JWJ_INSTANTIATE)
-        return jw_instantiate(ctx, m, imports, JS_UNDEFINED);
     if (!jw_may_compile(ctx, what) || jw_bytes(ctx, src, &p, &n, what) || (m = jw_module_new(ctx, p, n, what)) == NULL)
         return JS_EXCEPTION;
     mod = jw_object(ctx, JS_UNDEFINED, JO_MODULE, m);
@@ -4087,7 +4130,7 @@ static JSValue jw_job_result(JSContext *ctx, int kind, JSValueConst src, JSValue
     return JS_EXCEPTION;
 }
 
-/* argv: resolve, reject, the bytes or the module, the imports, the kind */
+/* argv: resolve, reject, the bytes, the imports, the kind */
 static JSValue jw_job(JSContext *ctx, int argc, JSValueConst *argv)
 {
     JSValue v = jw_job_result(ctx, JS_VALUE_GET_INT(argv[4]), argv[2], argv[3]), r;
@@ -4117,8 +4160,24 @@ static JSValue js_wasm_async(JSContext *ctx, JSValueConst this_val, int argc, JS
     if (magic == JWJ_INSTANTIATE && !JS_IsUndefined(imports) && !JS_IsObject(imports)) {
         JS_ThrowTypeError(ctx, "WebAssembly.instantiate(): Argument 1 must be an object");
     } else if (magic == JWJ_INSTANTIATE && JS_GetOpaque(argv[0], ctx->rt->wasm->cls[JO_MODULE]) != NULL) {
-        src = js_dup(argv[0]);
-        ok = 1;
+        /* the imports are read before the call returns, and there is nothing to wait for behind that */
+        JSValue in = jw_instantiate(ctx, JS_GetOpaque(argv[0], ctx->rt->wasm->cls[JO_MODULE]), imports, JS_UNDEFINED);
+
+        if (JS_IsException(in) && JS_IsUncatchableError(ctx->rt->current_exception)) {
+            /* the embedder's interrupt: no program handles it */
+            JS_FreeValue(ctx, funcs[0]);
+            JS_FreeValue(ctx, funcs[1]);
+            JS_FreeValue(ctx, promise);
+            return in;
+        }
+        if (!JS_IsException(in)) {
+            r = JS_Call(ctx, funcs[0], JS_UNDEFINED, 1, vc(&in));
+            JS_FreeValue(ctx, in);
+            JS_FreeValue(ctx, r);
+            JS_FreeValue(ctx, funcs[0]);
+            JS_FreeValue(ctx, funcs[1]);
+            return promise;
+        }
     } else {
         uint8_t *p;
         uint32_t n;
@@ -4335,7 +4394,7 @@ static JSValue js_wasm_tag_ctor(JSContext *ctx, JSValueConst new_target, int arg
         types[i] = (JWVal)type;
     }
     if (types != NULL && i == n)
-        t = jw_tag_new(ctx, types, n);
+        t = jw_tag_of(ctx, types, n);
     js_free(ctx, types);
     JS_FreeValue(ctx, a);
     if (t == NULL)
@@ -4493,7 +4552,7 @@ static int jw_store_new(JSRuntime *rt)
         [JO_TAG] = { "WebAssembly.Tag", .finalizer = js_wasm_tag_finalizer },
         [JO_EXCEPTION] = { "WebAssembly.Exception", .finalizer = js_wasm_exception_finalizer, .gc_mark = js_wasm_exception_mark },
 #if QJS_WASM_GC
-        [JO_OBJECT] = { "Object", .finalizer = js_wasm_object_finalizer, .gc_mark = js_wasm_object_mark },
+        [JO_OBJECT] = { "Object", .finalizer = js_wasm_object_finalizer, .gc_mark = js_wasm_object_mark, .exotic = &js_wasm_object_methods },
 #else
         [JO_OBJECT] = { "Object" },
 #endif
@@ -4640,7 +4699,7 @@ int JS_AddIntrinsicWebAssembly(JSContext *ctx)
             JS_DefinePropertyValueStr(ctx, ns, errors[i].name, v, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0)
             goto fail;
     }
-    if (rt->wasm->jstag == NULL && (rt->wasm->jstag = jw_tag_new(ctx, &(JWVal){ JWT_EXTERNREF }, 1)) == NULL)
+    if (rt->wasm->jstag == NULL && (rt->wasm->jstag = jw_tag_of(ctx, &(JWVal){ JWT_EXTERNREF }, 1)) == NULL)
         goto fail;
     v = jw_tag_object(ctx, rt->wasm->jstag);
     if (JS_IsException(v) || JS_DefinePropertyValueStr(ctx, ns, "JSTag", v, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0)

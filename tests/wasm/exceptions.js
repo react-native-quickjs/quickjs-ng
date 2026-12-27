@@ -319,4 +319,27 @@ for (const old of [false, true]) {
   invalid(n, 'tag attribute');
 }
 
+// a tag has a type, and not only parameters: types that were defined together are others than the same ones on their own
+{
+  const both = [{ params: [I32] }, { params: [I32] }];
+  const use = (group, type) => {
+    const m = new Mod();
+    if (group) m.rec(both);
+    else m.type([I32], []);
+    m.import('m', 't', TAG, [0, u32(type)]);
+    return m;
+  };
+  const load = (group, type, t) => new WebAssembly.Instance(new WebAssembly.Module(use(group, type).bytes()), { m: { t } });
+  const out = new Mod();
+  out.rec(both);
+  out.tags.push([0, u32(0)]);
+  out.exports.push([[1, 116], TAG, 0]);
+  const t = new WebAssembly.Instance(new WebAssembly.Module(out.bytes())).exports.t, own = new WebAssembly.Tag({ parameters: ['i32'] });
+  load(true, 0, t);
+  throws(() => load(true, 1, t), WebAssembly.LinkError, 'tag');
+  throws(() => load(false, 0, t), WebAssembly.LinkError, 'tag');
+  load(false, 0, own);
+  throws(() => load(true, 0, own), WebAssembly.LinkError, 'tag');
+  throws(() => new WebAssembly.Tag({ parameters: ['i32\0'] }), TypeError);
+}
 done('exceptions');

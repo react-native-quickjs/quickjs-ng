@@ -306,6 +306,25 @@ static void slow_f32(const QJSHostCall *c) { nslow++; c->implicit[0] = JS_NewFlo
 static float fast_f32(JSValue *self, float a) { nfast++; return a; }
 static void slow_not(const QJSHostCall *c) { nslow++; c->implicit[0] = JS_NewBool(cur, !JS_ToBool(cur, c->argv[0])); }
 static bool fast_not(JSValue *self, bool a) { nfast++; return !a; }
+// values of both kinds in another order than their registers
+static double mix(double a, int32_t b, double c, int64_t d, bool e, float f) { return a - 2.0 * b + c / 2 - 4.0 * d + (e ? 5 : 0) + 6 * f; }
+static void slow_mix(const QJSHostCall *c) { nslow++; c->implicit[0] = JS_NewFloat64(cur, mix(arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), JS_ToBool(cur, c->argv[4]), arg(c, 5))); }
+static double fast_mix(JSValue *self, double a, int32_t b, double c, int64_t d, bool e, float f)
+{
+    nfast++;
+    if (!JS_IsObject(*self) || state.ctx != cur || state.ctx_slot != JS_GetContextHostSlot(cur))
+        failed = 1;
+    return mix(a, b, c, d, e, f);
+}
+static void slow_inc(const QJSHostCall *c) { nslow++; c->implicit[0] = JS_NewInt32(cur, (int32_t)((uint32_t)arg(c, 0) + 1)); }
+static int32_t fast_inc(JSValue *self, int32_t a) { nfast++; return (int32_t)((uint32_t)a + 1); }
+// bytes that the program has in a buffer
+static uint8_t shared_bytes[8];
+static void slow_poke(const QJSHostCall *c) { nslow++; shared_bytes[0] = (uint8_t)arg(c, 0); }
+static void fast_poke(JSValue *self, int32_t a) { nfast++; shared_bytes[0] = (uint8_t)a; }
+// the value itself
+static void slow_is(const QJSHostCall *c) { nslow++; c->implicit[0] = JS_NewBool(cur, arg(c, 0) == 3 && JS_IsObject(c->argv[1])); }
+static bool fast_is(JSValue *self, int32_t a, JSValue *v) { nfast++; return a == 3 && JS_IsObject(*v); }
 static void slow_nothing(const QJSHostCall *c) { nslow++; }
 static void fast_nothing(JSValue *self) { nfast++; }
 
@@ -361,18 +380,23 @@ static void fast(void)
         ENTRY(fast_sum2, FLOAT64, QJS_FAST_FLOAT64, QJS_FAST_FLOAT64),
     }, kind[] = { ENTRY(fast_kind, INT32, QJS_FAST_ONE_BYTE_STRING, QJS_FAST_BOOL) }, ptr[] = { ENTRY(fast_ptr, UINT32, QJS_FAST_POINTER) },
         u32[] = { ENTRY(fast_u32, UINT32, QJS_FAST_UINT8) }, u64[] = { ENTRY(fast_u64, UINT64, QJS_FAST_UINT64) }, i64[] = { ENTRY(fast_i64, INT64, QJS_FAST_INT64) },
-        f32[] = { ENTRY(fast_f32, FLOAT32, QJS_FAST_FLOAT32) }, not[] = { ENTRY(fast_not, BOOL, QJS_FAST_BOOL) }, nothing[] = { ENTRY(fast_nothing, VOID) };
+        f32[] = { ENTRY(fast_f32, FLOAT32, QJS_FAST_FLOAT32) }, not[] = { ENTRY(fast_not, BOOL, QJS_FAST_BOOL) }, nothing[] = { ENTRY(fast_nothing, VOID) }, inc[] = { ENTRY(fast_inc, INT32, QJS_FAST_INT32) },
+        poke[] = { ENTRY(fast_poke, VOID, QJS_FAST_INT32) }, is[] = { ENTRY(fast_is, BOOL, QJS_FAST_INT32, QJS_FAST_VALUE) },
+        mixed[] = { ENTRY(fast_mix, FLOAT64, QJS_FAST_FLOAT64, QJS_FAST_INT32, QJS_FAST_FLOAT64, QJS_FAST_INT64, QJS_FAST_BOOL, QJS_FAST_FLOAT32) };
     QJSHostFn fns[] = {
         { slow_sum, 0, sum, 2 }, { slow_kind, 0, kind, 1 }, { slow_ptr, 0, ptr, 1 }, { slow_u32, 0, u32, 1 }, { slow_u64, 0, u64, 1 }, { slow_i64, 0, i64, 1 },
         { slow_f32, 0, f32, 1 }, { slow_not, 0, not, 1 }, { slow_nothing, 0, nothing, 1 }, { slow_i64, 0, i64, 1, &base_t },
+        { slow_mix, 0, mixed, 1 }, { slow_inc, 0, inc, 1 }, { slow_is, 0, is, 1 }, { slow_poke, 0, poke, 1 },
     };
-    static const char *const names[] = { "sum", "kind", "ptr", "u32", "u64", "i64", "f32", "not", "nothing", "method" };
+    static const char *const names[] = { "sum", "kind", "ptr", "u32", "u64", "i64", "f32", "not", "nothing", "method", "mix", "inc", "is", "poke" };
     JSRuntime *rt = JS_NewRuntime();
     const char *why = NULL;
     JSContext *ctx;
     JSValue v;
     bool jit;
+    double want = 0;
     size_t i;
+    int pass;
 
     state.top = state.base = slots + 2;
     state.limit = slots + 4096;
@@ -383,6 +407,8 @@ static void fast(void)
     CHECK(jit ? why == NULL : why != NULL);
     for (i = 0; i < sizeof(fns) / sizeof(fns[0]); i++)
         def(ctx, names[i], &fns[i]);
+    global(ctx, "bytes", v = JS_NewUint8Array(ctx, shared_bytes, sizeof(shared_bytes), NULL, NULL, false));
+    JS_FreeValue(ctx, v);
     global(ctx, "ext", v = JS_NewHostData(ctx, &payload, JS_NULL));
     JS_FreeValue(ctx, v);
     global(ctx, "o1", v = JS_NewHostObject(ctx, &base_t, JS_NULL));
@@ -392,40 +418,57 @@ static void fast(void)
     global(ctx, "bad", v = JS_NewHostObject(ctx, &other_t, JS_NULL));
     JS_FreeValue(ctx, v);
 
-    hot(ctx, "sum(-1, 4000000000, 0.5, 0.25, 9007199254740000 - 1)", 9007203254739998.75, jit);
-    hot(ctx, "sum(1, 2, 3, 4, 5)", 15, jit);
-    hot(ctx, "sum(1.5, 2)", 3.5, jit);
-    hot(ctx, "sum(NaN, i)", NAN, jit);
-    // values without the type go the ordinary way, in the same code
-    hot(ctx, "i === n - 1 ? sum('10', 2.5, 3, 4, 5) : sum(1, 2, 3, 4, 5)", 24.5, jit);
-    hot(ctx, "i === n - 1 ? sum(2 ** 31, -1, 3, 4, 5.5) : sum(1, 2, 3, 4, 5)", 2147483659.5, jit);
-    hot(ctx, "sum(1)", 1, false);
-    CHECK(nfast == 0);
-    hot(ctx, "sum(4e-320, 0)", 4e-320, false);
-    hot(ctx, "kind('abc', true)", 3599, jit);
-    hot(ctx, "kind('', false)", 0, jit);
-    hot(ctx, "kind(['x\\u20ac', 'caf\\u00e9'.slice(0, 3), 'abcdefghijklmnopqrstuvwxyz'.slice(1, 20), 'ab' + 'c'][i & 3], false)", 3099, jit);
-    hot(ctx, "ptr(ext)", 77, jit);
-    hot(ctx, "ptr(i === n - 1 ? null : ext)", -1, jit);
-    hot(ctx, "ptr(i === n - 1 ? {} : ext)", 77, jit);
-    hot(ctx, "u32(255)", 4294967255.0, jit);
-    hot(ctx, "u32(i === n - 1 ? 256 : 1)", 4294967256.0, jit);
-    hot(ctx, "u64(0)", 18446744073709549568.0, jit);
-    hot(ctx, "u64(i === n - 1 ? 2 ** 60 : 0) > 0 ? 1 : 0", 1, jit);
-    hot(ctx, "i64(5)", -5, jit);
-    hot(ctx, "i64(1e15)", -1e15, jit);
-    hot(ctx, "1 / i64(0)", INFINITY, jit && false);
-    hot(ctx, "f32(0.1)", (float)0.1, jit);
-    hot(ctx, "f32(NaN)", NAN, jit);
-    hot(ctx, "f32(0)", 0, jit);
-    hot(ctx, "not(i < n) ? 1 : 2", 2, jit);
-    hot(ctx, "nothing() === undefined ? 1 : 0", 1, jit);
-    JS_FreeValue(ctx, run(ctx, "for (const o of [o1, o5, bad]) o.m = method"));
-    hot(ctx, "o1.m(3)", -3, jit);
-    hot(ctx, "o5.m(3)", -3, jit);
-    hot(ctx, "(() => { try { return (i === n - 1 ? bad : o5).m(3) } catch (e) { return e instanceof TypeError ? 9 : 8 } })()", 9, false);
-    hot(ctx, "(() => { try { return method(3) } catch (e) { return e instanceof TypeError ? 9 : 8 } })()", 9, false);
-    CHECK(nfast == 0 && state.top == state.base);
+    for (i = 0; i < 3000; i++)
+        want = mix((double)i / 2, (int)i + 1, want, i, i > 5, 0.25f);
+    // a host that knows no context yet, and one that knows this one
+    for (pass = 0; pass < 2; pass++) {
+        state.ctx = pass ? ctx : NULL;
+        state.ctx_slot = pass ? JS_GetContextHostSlot(ctx) : NULL;
+        hot(ctx, "sum(-1, 4000000000, 0.5, 0.25, 9007199254740000 - 1)", 9007203254739998.75, jit);
+        hot(ctx, "sum(1, 2, 3, 4, 5)", 15, jit);
+        hot(ctx, "sum(1.5, 2)", 3.5, jit);
+        hot(ctx, "sum(NaN, i)", NAN, jit);
+        // values without the type go the ordinary way, in the same code
+        hot(ctx, "i === n - 1 ? sum('10', 2.5, 3, 4, 5) : sum(1, 2, 3, 4, 5)", 24.5, jit);
+        hot(ctx, "i === n - 1 ? sum(2 ** 31, -1, 3, 4, 5.5) : sum(1, 2, 3, 4, 5)", 2147483659.5, jit);
+        hot(ctx, "sum(1)", 1, false);
+        CHECK(nfast == 0);
+        hot(ctx, "sum(4e-320, 0)", 4e-320, false);
+        hot(ctx, "kind('abc', true)", 3599, jit);
+        hot(ctx, "kind('', false)", 0, jit);
+        hot(ctx, "kind(['x\\u20ac', 'caf\\u00e9'.slice(0, 3), 'abcdefghijklmnopqrstuvwxyz'.slice(1, 20), 'ab' + 'c'][i & 3], false)", 3099, jit);
+        hot(ctx, "ptr(ext)", 77, jit);
+        hot(ctx, "ptr(i === n - 1 ? null : ext)", -1, jit);
+        hot(ctx, "ptr(i === n - 1 ? {} : ext)", 77, jit);
+        hot(ctx, "u32(255)", 4294967255.0, jit);
+        hot(ctx, "u32(i === n - 1 ? 256 : 1)", 4294967256.0, jit);
+        hot(ctx, "u64(0)", 18446744073709549568.0, jit);
+        hot(ctx, "u64(i === n - 1 ? 2 ** 60 : 0) > 0 ? 1 : 0", 1, jit);
+        hot(ctx, "i64(5)", -5, jit);
+        hot(ctx, "i64(1e15)", -1e15, jit);
+        hot(ctx, "1 / i64(0)", INFINITY, jit && false);
+        hot(ctx, "f32(0.1)", (float)0.1, jit);
+        hot(ctx, "f32(NaN)", NAN, jit);
+        hot(ctx, "f32(0)", 0, jit);
+        hot(ctx, "not(i < n) ? 1 : 2", 2, jit);
+        hot(ctx, "nothing() === undefined ? 1 : 0", 1, jit);
+        JS_FreeValue(ctx, run(ctx, "for (const o of [o1, o5, bad]) o.m = method"));
+        hot(ctx, "o1.m(3)", -3, jit);
+        hot(ctx, "o5.m(3)", -3, jit);
+        hot(ctx, "(() => { try { return (i === n - 1 ? bad : o5).m(3) } catch (e) { return e instanceof TypeError ? 9 : 8 } })()", 9, false);
+        hot(ctx, "(() => { try { return method(3) } catch (e) { return e instanceof TypeError ? 9 : 8 } })()", 9, false);
+        CHECK(nfast == 0);
+        hot(ctx, "mix(i / 2, i + 1, r, i, i > 5, 0.25)", want, jit);
+        CHECK(state.top == state.base);
+        hot(ctx, "mix(i / 2, i + 1, r, i, i > 5, i === n - 1 ? '0.25' : 0.25)", want, jit);
+        hot(ctx, "inc(r)", 3000, jit);
+        hot(ctx, "inc(i === 2999 ? 2 ** 31 - 1 : i)", INT32_MIN, jit);
+        hot(ctx, "nothing.call(o1) === undefined && inc.call(null, i) > i ? 1 : 0", 1, false);
+        hot(ctx, "(bytes[0] = 1, bytes[0]) + (poke(i & 7), bytes[0])", 8, jit);
+        hot(ctx, "is(3, o1) && !is(3, i) && !is(i | 4, o1) ? 1 : 0", 1, jit);
+        CHECK(state.ctx == (pass ? ctx : NULL));
+    }
+    CHECK(state.top == state.base);
 
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);

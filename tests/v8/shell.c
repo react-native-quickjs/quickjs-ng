@@ -1,6 +1,8 @@
 /* A shell that runs test programs written for V8's d8 (tests/v8/run.py). The programs come from elsewhere, so they get no way to write a file,
    start a process or open a connection.
        shell ROOT D8.JS FILE...
+   SHELL_MODULES names a folder that gets the bytes of the WebAssembly modules of the program (tests/v8/wasm.py compiles them ahead of time); the
+   program chooses neither the folder nor the names, 0.wasm and so on.
    FILEs are run in order in one realm; a path in a program that is not there as it is written is looked for in ROOT, too. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -245,6 +247,30 @@ static JSValue sh_realm_current(JSContext *ctx, JSValueConst this_val, int argc,
     return JS_NewInt32(ctx, i);
 }
 
+/* the bytes of a module, for SHELL_MODULES */
+static JSValue sh_module(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    static int n;
+    static size_t total;
+    size_t size;
+    uint8_t *p = JS_GetArrayBuffer(ctx, &size, argv[0]);
+    char name[4096];
+    FILE *f;
+
+    if (p == NULL)
+        return JS_EXCEPTION;
+    if (n < 400 && total + size <= (size_t)64 << 20) {
+        snprintf(name, sizeof(name), "%s/%d.wasm", getenv("SHELL_MODULES"), n);
+        if ((f = fopen(name, "wb")) != NULL) {
+            fwrite(p, 1, size, f);
+            fclose(f);
+            n++;
+            total += size;
+        }
+    }
+    return JS_UNDEFINED;
+}
+
 static const JSCFunctionListEntry funcs[] = {
     JS_CFUNC_DEF("print", 1, sh_print),
     JS_CFUNC_DEF("gc", 0, sh_gc),
@@ -271,6 +297,8 @@ static JSContext *new_realm(JSRuntime *rt)
     g = JS_GetGlobalObject(ctx);
     o = JS_NewObject(ctx);
     JS_SetPropertyFunctionList(ctx, o, funcs, countof(funcs));
+    if (getenv("SHELL_MODULES") != NULL)
+        JS_SetPropertyStr(ctx, o, "module", JS_NewCFunction(ctx, sh_module, "module", 1));
     JS_SetPropertyStr(ctx, g, "$sh", o);
     JS_FreeValue(ctx, g);
     v = run_file(ctx, prelude);
@@ -334,11 +362,30 @@ static void turn(JSContext *ctx)
     }
 }
 
+/* Memory of buffers that are shared: the number of its holders is in front of it. There is one thread. */
+static void *shared_alloc(void *opaque, size_t size)
+{
+    size_t *p = calloc(1, size + 16);
+
+    if (p != NULL)
+        *p = 1;
+    return p != NULL ? (char *)p + 16 : NULL;
+}
+static void shared_free(void *opaque, void *ptr)
+{
+    size_t *p = (size_t *)((char *)ptr - 16);
+
+    if (--*p == 0)
+        free(p);
+}
+static void shared_dup(void *opaque, void *ptr) { ++*(size_t *)((char *)ptr - 16); }
+
 int main(int argc, char **argv)
 {
     JSRuntime *rt = JS_NewRuntime();
     JSContext *ctx;
     JSValue g, sh, v;
+    JSSharedArrayBufferFunctions shared = { .sab_alloc = shared_alloc, .sab_free = shared_free, .sab_dup = shared_dup };
     int i;
 
     if (argc < 4)
@@ -349,6 +396,7 @@ int main(int argc, char **argv)
     JS_SetMemoryLimit(rt, (size_t)1200 << 20);
     JS_SetMaxStackSize(rt, 6 << 20);
     JS_SetCanBlock(rt, true);
+    JS_SetSharedArrayBufferFunctions(rt, &shared);
     JS_SetModuleLoaderFunc2(rt, NULL, load_module, NULL, NULL);
     JS_SetHostPromiseRejectionTracker(rt, on_reject, NULL);
     ctx = new_realm(rt);
@@ -380,6 +428,10 @@ int main(int argc, char **argv)
     JS_FreeValue(ctx, g);
     JS_RunGC(rt);
     fflush(stdout);
+#if defined(QJS_WASM) && QJS_WASM
+    if (getenv("SHELL_UNIT") != NULL)
+        fprintf(stderr, "wasm unit %d\n", JS_GetWasmUnitState(rt));
+#endif
     if (getenv("SHELL_LEAKS") == NULL)
         _Exit(failed);
     for (i = 0; i < nrealms; i++)

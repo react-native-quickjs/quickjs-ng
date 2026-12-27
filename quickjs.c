@@ -1489,6 +1489,7 @@ static void js_wasm_obj_mark(JSRuntime *rt, JSGCObjectHeader *p, JS_MarkFunc *ma
 static void js_wasm_obj_free(JSRuntime *rt, JSGCObjectHeader *p);
 static void js_wasm_obj_zero(JSRuntime *rt, JSGCObjectHeader *p);
 static void js_wasm_gc_pin(JSRuntime *rt);
+static bool js_is_wasm_object(JSRuntime *rt, const JSObject *p);
 #endif
 static void js_wasm_free(JSRuntime *rt);
 static void js_wasm_set_limit(JSRuntime *rt);
@@ -21368,6 +21369,10 @@ int JS_PreventExtensions(JSContext *ctx, JSValueConst obj)
             return false;
         }
     }
+#if JS_WASM_OBJS && !QJS_JIT_TPL
+    if (unlikely(js_is_wasm_object(ctx->rt, p)))
+        return false;               /* although it is not extensible: nothing is done to it */
+#endif
     p->extensible = false;
     return true;
 }

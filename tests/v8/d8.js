@@ -28,6 +28,7 @@
     ArrayBufferMaxByteLength: () => 2 ** 32, IsSameHeapObject: (a, b) => Object.is(a, b), AbortJS(s) { throw new Error("abort: " + s); },
     NewRegExpWithBacktrackLimit: (s, f) => new RegExp(s, f), CreateAsyncFromSyncIterator(it) { throw new Error("no AsyncFromSyncIterator"); },
     IterableForEach: (it, f) => { for (const x of it) f(x); }, DoubleToStringWithRadix: (x, r) => x.toString(r), GetHoleNaN: () => NaN,
+    IsWasmPartialOOBWriteNoop: () => false,
   };
   const nothing = new Set(`DebugPrint HeapObjectVerify NeverOptimizeFunction DeoptimizeFunction DeoptimizeNow ClearFunctionFeedback OptimizeOsr BaselineOsr
     TurbofanStaticAssert AssertEscapeAnalysisElided AssertPeeled AssertNotPeeled DisableEagerInlining DisableOptimizationFinalization FinalizeOptimization
@@ -111,6 +112,19 @@
     navigate: no("Realm.navigate"), navigateSameOrigin: no("Realm.navigate"), switch: no("Realm.switch"),
     get shared() { const r = sh.realmGlobal(0); return r === global ? shared : r.Realm.shared; },
     set shared(v) { const r = sh.realmGlobal(0); if (r === global) shared = v; else r.Realm.shared = v; } };
+  if (sh.module && global.WebAssembly) {
+    // for tests/v8/wasm.py: note each good module's bytes, and go on as before
+    const W = global.WebAssembly, valid = W.validate, slice = Uint8Array.prototype.slice;
+    const note = (b) => {
+      try {
+        const u = ArrayBuffer.isView(b) ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength) : new Uint8Array(b);
+        if (valid(u)) sh.module(slice.call(u).buffer);
+      } catch { /* not bytes: the call itself says so */ }
+    };
+    W.Module = new Proxy(W.Module, { construct(t, a, n) { note(a[0]); return Reflect.construct(t, a, n); } });
+    for (const k of ["compile", "instantiate"])
+      W[k] = new Proxy(W[k], { apply(t, me, a) { if (!(a[0] instanceof W.Module)) note(a[0]); return Reflect.apply(t, me, a); } });
+  }
   global.testRunner = undefined;
   global.Worker = undefined;
 })(globalThis);

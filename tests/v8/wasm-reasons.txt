@@ -1,0 +1,87 @@
+# WebAssembly tests of V8 that fail for a reason somebody has read: the test, and why it is no fault.
+mjsunit/wasm/gc-experiments.js                              an instruction only V8 has
+mjsunit/regress/wasm/regress-377971725.js                   an instruction only V8 has
+mjsunit/regress/wasm/regress-586580682.js                   an instruction only V8 has
+mjsunit/regress/wasm/regress-513063392.js                   custom descriptors
+mjsunit/wasm/custom-descriptors-*                           custom descriptors
+mjsunit/wasm/legacy-eh-new-features-invalid.js              custom descriptors
+mjsunit/wasm/compact-imports.js                             compact import section
+mjsunit/wasm/mixed-eh-invalid.js                            V8 refuses both forms of exceptions in one module, the specification does not
+mjsunit/regress/wasm/regress-drumbrake-exnref.js            a flag of V8 switches a feature off
+mjsunit/wasm/max-module-size-flag.js                        a flag of V8 sets a lower limit
+mjsunit/wasm/table-limits.js                                a flag of V8 sets a lower limit
+mjsunit/regress/wasm/regress-392318896.js                   a flag of V8 sets a lower limit
+mjsunit/regress/wasm/regress-590583446.js                   a flag of V8 sets a lower limit
+mjsunit/regress/wasm/regress-1254675.js                     a flag of V8 switches vectors off
+mjsunit/wasm/max-wasm-functions.js                          a flag of V8 sets a higher limit
+mjsunit/wasm/exnref.js                                      V8 lets no WebAssembly catch an overflow of the stack in a function of JavaScript
+mjsunit/wasm/drumbrake/exnref.js                            how far `delegate` goes inside try_table: V8's interpreter only
+mjsunit/wasm/regress-535877252*                             there is room for the call where V8 has none
+mjsunit/wasm/regress-569014241.js                           there is room for the call where V8 has none
+mjsunit/regress/wasm/drumbrake/regress-stack-overflow.js    there is room for the call where V8 has none
+mjsunit/regress/wasm/regress-interpreter-failed-reentry.js  there is room for the call where V8 has none
+mjsunit/regress/wasm/regress-769846.js                      a getter without end: the stack is full, as it has to be
+mjsunit/regress/wasm/regress-597906360*                     the sign of a NaN, which the specification leaves open
+mjsunit/regress/wasm/regress-403364367.js                   the property `caller` of functions
+mjsunit/regress/wasm/regress-985154.js                      the property `caller` of functions
+mjsunit/regress/wasm/regress-593731968.js                   d8's realms: one object JSTag for all of them
+mjsunit/regress/wasm/regress-582220463-api.js               V8's form of stack traces
+mjsunit/wasm/exceptions-api.js                              V8 gives an Exception the property `stack`
+mjsunit/wasm/wasm-gc-inlining-stacktrace-api.js             V8's form of stack traces
+mjsunit/wasm/stack.js                                       V8's form of stack traces
+mjsunit/wasm/imported-dataview.js                           V8's form of stack traces
+mjsunit/regress/wasm/regress-366635354.js                   V8's form of stack traces
+mjsunit/wasm/*trap-location.js                              V8's form of stack traces
+mjsunit/wasm/drumbrake/trap-offsets.js                      V8's form of stack traces
+mjsunit/regress/wasm/regress-413633038.js                   V8's natives
+mjsunit/wasm/runtime-gc-objects.js                          V8's natives
+mjsunit/wasm/disallow-codegen.js                            V8's natives
+mjsunit/regress/wasm/regress-597947989.js                   V8's natives
+mjsunit/wasm/compilation-limits.js                          V8's natives
+mjsunit/wasm/wasm-code-coverage.js                          V8's natives
+mjsunit/regress/wasm/regress-578253065.js                   whether instantiate(bytes) looks at a property `then` that a program gives all modules
+mjsunit/regress/wasm/regress-463089250.js                   whether instantiate(bytes) looks at a property `then` that a program gives all modules
+mjsunit/regress/wasm/regress-837417.js                      whether instantiate(bytes) looks at a property `then` that a program gives all modules
+mjsunit/wasm/memory-huge-constant-index.js                  another message
+mjsunit/regress/wasm/regress-444049512.js                   another message
+mjsunit/regress/wasm/regress-346197738.js                   another message
+mjsunit/regress/wasm/regress-493197128.js                   another message
+mjsunit/regress/wasm/regress-514413955.js                   another message
+mjsunit/regress/wasm/regress-956771.js                      another message
+mjsunit/regress/wasm/regress-339984212.js                   another message
+mjsunit/regress/wasm/regress-403308742.js                   a rejection nobody handles, which d8 does not get to
+mjsunit/regress/wasm/regress-500890918.js                   a rejection nobody handles is what it is about
+mjsunit/wasm/huge-memory.js                                 more memory than a test gets, or than an ArrayBuffer can have
+mjsunit/wasm/huge-typedarray.js                             more memory than a test gets, or than an ArrayBuffer can have
+mjsunit/wasm/grow-huge-memory.js                            more memory than a test gets, or than an ArrayBuffer can have
+mjsunit/wasm/memory64.js                                    more memory than a test gets, or than an ArrayBuffer can have
+mjsunit/wasm/simd-lane-memory64.js                          more memory than a test gets, or than an ArrayBuffer can have
+mjsunit/wasm/imported-dataview-bytelength.js                more memory than a test gets, or than an ArrayBuffer can have
+mjsunit/regress/wasm/regress-873600.js                      more memory than a test gets, or than an ArrayBuffer can have
+mjsunit/wasm/bigint-opt.js                                  a BigInt larger than ours can be
+js/wpt/*/type.tentative.any.js                              type reflection
+js/wpt/*/constructor-types.tentative.any.js                 type reflection
+js/wpt/function/*                                           type reflection
+js/wpt/memory/to-*                                          resizable buffers of memories
+js/*js-string/*                                             string builtins
+js/*memory/constructor-shared*                              threads
+js/wpt/exception/getArg.tentative.any.js                    another error than in the official suite, which has the test too; V8 fails it
+js/table/grow-memory64.any.js                               the test uses a function it does not have; V8 fails it
+js/wpt/module/moduleSource.tentative.any.js                 import source
+js/memory/grow.any.js                                       threads
+js/wpt/memory/grow.any.js                                   threads
+mjsunit/regress/wasm/regress-1114005.js                     a table too large is an error of the instance, not of the module
+mjsunit/wasm/table64-limits.js                              a table too large is an error of the instance, not of the module
+mjsunit/regress/wasm/regress-377620832.js                   a global of type exnref made by JavaScript, which only V8 has
+mjsunit/regress/wasm/regress-579213819.js                   the order of options and values: V8 has another one than the specification
+mjsunit/regress/wasm/regress-456319253.js                   d8: its own objects
+mjsunit/regress/wasm/regress-572830550.js                   V8's form of stack traces
+mjsunit/regress/wasm/regress-582220463.js                   V8's form of stack traces
+mjsunit/regress/wasm/regress-578915350.js                   V8's form of stack traces
+mjsunit/regress/wasm/regress-8059.js                        d8: Worker
+mjsunit/wasm/ffi.js                                         V8's natives
+mjsunit/wasm/drumbrake/drumbrake.js                         streaming without a host
+mjsunit/regress/wasm/regress-crbug-408253898.js             string builtins
+mjsunit/wasm/compile-time-builtins.js                       string builtins
+mjsunit/wasm/import-wrapper-receiver.js                     string builtins
+mjsunit/wasm/imported-strings-constants.js                  string builtins

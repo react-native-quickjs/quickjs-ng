@@ -830,6 +830,44 @@ static uint32_t native_call(JB *jb, uint32_t nat, uint32_t callee, uint32_t this
 }
 
 #if QJS_EMBED
+/* Are the values known to have the types of the entry? `a` then gets them the way it wants them. */
+static int fast_sure(JB *jb, const JJFast *f, uint32_t thisv, const uint32_t *args, uint32_t *a)
+{
+    uint32_t t = jj_at(jb->g, thisv)->type;
+    int k;
+
+    if (f->receiver != NULL || t == 0 || ((t & ~(uint32_t)JT_NULLISH) && t != JT_OBJ))
+        return 0;
+    for (k = 0; k < f->nvalues; k++) {
+        const JNode *x = jj_at(jb->g, args[k]);
+
+        t = x->type;
+        switch (f->args[1 + k]) {
+        case JFT_VALUE: break;
+        case JFT_I32: case JFT_I64:
+            if (x->rep == R_F64 || t != JT_INT)
+                return 0;
+            break;
+        case JFT_F32: case JFT_F64:
+            if (x->rep != R_F64 && (t == 0 || (t & ~(uint32_t)JT_NUM)))
+                return 0;
+            break;
+        case JFT_BOOL:
+            if (t != JT_BOOL)
+                return 0;
+            break;
+        default: return 0;
+        }
+    }
+    for (k = 0; k < f->nvalues; k++)
+        switch (f->args[1 + k]) {
+        case JFT_I32: case JFT_I64: a[k] = JB_RAW | jb_int(jb, args[k]); break;
+        case JFT_F32: case JFT_F64: a[k] = JB_RAW | jb_dbl(jb, args[k]); break;
+        default: a[k] = args[k]; break;
+        }
+    return 1;
+}
+
 /* A call of a host function that has an entry with C types for so many arguments. JN_NONE when it has none. */
 static uint32_t fast_call(JB *jb, const JJCallee *t, uint32_t callee, uint32_t thisv, const uint32_t *args, int argc)
 {
@@ -841,6 +879,19 @@ static uint32_t fast_call(JB *jb, const JJCallee *t, uint32_t callee, uint32_t t
             continue;
         a[0] = callee;
         a[1] = thisv;
+        if (fast_sure(jb, &jb->g->in->fasts[i], thisv, args, a + 2)) {
+            int aux = (int)(NK_FAST | (uint32_t)argc << 8 | (uint32_t)i << 16);
+
+            switch (jb->g->in->fasts[i].result) {
+            case JFT_VOID:
+                jb_call(jb, J_CALL_F, aux, R_NONE, 0, argc + 2, a);
+                return jb_undef(jb);
+            case JFT_BOOL: return jb_call(jb, J_CALL_F, aux, R_BOOL, JT_BOOL, argc + 2, a);
+            case JFT_U8: case JFT_I32: return jb_call(jb, J_CALL_F, aux, R_I32, JT_INT, argc + 2, a);
+            case JFT_F32: case JFT_F64: return jb_call(jb, J_CALL_F, aux, R_F64, JT_NUM, argc + 2, a);
+            default: return jb_call(jb, J_CALL_F, aux, R_TAG, JT_NUM, argc + 2, a);
+            }
+        }
         for (k = 0; k < argc; k++)
             a[2 + k] = args[k];
         return jb_call(jb, J_CALL_N, (int)(NK_FAST | (uint32_t)argc << 8 | (uint32_t)i << 16), R_TAG, JT_ANY, argc + 2, a);

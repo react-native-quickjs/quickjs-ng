@@ -1808,6 +1808,15 @@ static void end_try(W *w, uint32_t to)
     }
 }
 
+/* What is on the stack at the end of a block has from here on the types the block says, which may be less exact, and no more any type at all. */
+static void declared(W *w, const Ctl *c)
+{
+    uint32_t i;
+
+    for (i = 0; i < c->nr; i++)
+        w->st.v[w->st.n - c->nr + i] = c->tr[i];
+}
+
 static void end_op(W *w)
 {
     Ctl *c = top(w), k;
@@ -1840,10 +1849,12 @@ static void end_op(W *w)
             w->depth--;
         }
         w->nenv = k.nenv;
+        declared(w, &k);
         return;                     /* its label is at its start: the results are what lies on the stack */
     }
     if (c->edges == 0 && LIVE(w)) {
         /* the only way here is from right in front */
+        declared(w, c);
         w->nenv = c->nenv;
         w->ctl.n--;
         return;

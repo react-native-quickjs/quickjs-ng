@@ -591,10 +591,6 @@ static void one_table(JWModule *m, JWRd *r, int own)
     }
     t.type = reftype(m, r);
     t.lim = limits(r, 0, NULL);
-    if (r->err == NULL && t.lim.min > JW_MAX_TABLE) {
-        jw_fail(r, "table is too large");
-        return;
-    }
     if (t.filled)
         t.init = expr(m, r, t.type, m->nglobals);
     else if (own && (t.type & JWR_NONNULL))
