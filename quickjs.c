@@ -66581,6 +66581,14 @@ static int objlit_add(JSParseState *s, int idx, JSAtom name)
     return 0;
 }
 
+/* The last instruction gives a value that is a key as it is. */
+static bool js_ends_with_key(JSFunctionDef *fd)
+{
+    int op = get_prev_opcode(fd);
+
+    return op == OP_push_i32 || op == OP_push_atom_value;
+}
+
 static __exception int js_parse_object_literal(JSParseState *s)
 {
     JSAtom name = JS_ATOM_NULL;
@@ -66687,6 +66695,9 @@ static __exception int js_parse_object_literal(JSParseState *s)
         } else {
             if (js_parse_expect(s, ':'))
                 goto fail;
+            /* a computed name becomes a key before the value is evaluated */
+            if (name == JS_ATOM_NULL && !js_ends_with_key(s->cur_func))
+                emit_op(s, OP_to_propkey);
             if (js_parse_assign_expr(s))
                 goto fail;
             if (name == JS_ATOM_NULL) {
