@@ -34006,6 +34006,7 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
     int ret, gpn_flags;
     int desc_flags;
     bool is_enumerable;
+    JSShape *seen = NULL;
 
     if (JS_VALUE_GET_TAG(source) != JS_TAG_OBJECT) {
         /* CopyDataProperties does ToObject(source), so `{...'ab'}` is
@@ -34035,21 +34036,20 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
 
     p = JS_VALUE_GET_OBJ(source);
 
-    gpn_flags = JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK | JS_GPN_ENUM_ONLY;
-    if (p->is_exotic) {
-        const JSClassExoticMethods *em = ctx->rt->class_array[p->class_id].exotic;
-        /* cannot use JS_GPN_ENUM_ONLY with e.g. proxies because it
-           introduces a visible change */
-        if (em && em->get_own_property_names) {
-            gpn_flags &= ~JS_GPN_ENUM_ONLY;
-        }
+    /* Whether a property is there and enumerable counts when its turn comes: a getter, a setter of the target or a proxy may have changed it by
+       then, and an export that has no value yet throws only then. */
+    gpn_flags = JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK;
+    /* as long as a plain object has the shape that it had, it need not be looked at again */
+    if (!p->is_exotic && p->shape->is_hashed) {
+        gpn_flags |= JS_GPN_SET_ENUM;
+        seen = js_dup_shape(p->shape);
     }
-    /* an export that has no value yet throws, after those before it were copied */
-    if (p->class_id == JS_CLASS_MODULE_NS)
-        gpn_flags &= ~JS_GPN_ENUM_ONLY;
     if (JS_GetOwnPropertyNamesInternal(ctx, &tab_atom, &tab_atom_count, p,
-                                       gpn_flags))
+                                       gpn_flags)) {
+        if (seen)
+            js_free_shape(ctx->rt, seen);
         return -1;
+    }
 
     for (i = 0; i < tab_atom_count; i++) {
         if (pexcl) {
@@ -34060,7 +34060,10 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
                 continue;
             }
         }
-        if (!(gpn_flags & JS_GPN_ENUM_ONLY)) {
+        if (seen && p->shape == seen) {
+            if (!tab_atom[i].is_enumerable)
+                continue;
+        } else {
             /* test if the property is enumerable */
             ret = JS_GetOwnPropertyFlagsInternal(ctx, &desc_flags, p, tab_atom[i].atom);
             if (ret < 0)
@@ -34082,11 +34085,15 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
         if (ret < 0)
             goto exception;
     }
+    ret = 0;
+ done:
     js_free_prop_enum(ctx, tab_atom, tab_atom_count);
-    return 0;
+    if (seen)
+        js_free_shape(ctx->rt, seen);
+    return ret;
  exception:
-    js_free_prop_enum(ctx, tab_atom, tab_atom_count);
-    return -1;
+    ret = -1;
+    goto done;
 }
 
 /* only valid inside C functions */
