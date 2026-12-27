@@ -18383,11 +18383,17 @@ static void js_run_gc1(JSRuntime *rt, bool young)
         js_drc_put_off(rt);
         return;
     }
+    if (!young) {               /* all that is parked is freed now and no search begins: the collection would free what waits for a later piece, too */
+        rt->gcp.ending = true;
+        rt->gcp.deadline = UINT64_MAX;
+    }
     js_drc_reconcile_locked(rt);
+    rt->gcp.ending = false;
 #endif
     if (!young)
         js_gc_drop_look(rt);
-    js_gc_passes(rt, young, t0, sz0);
+    if (!young || !gcp_busy(rt))
+        js_gc_passes(rt, young, t0, sz0);
 #if QJS_DRC
     js_drc_unpin(rt);
     rt->zct_limit = (rt->zct_len + rt->zct_nobj) * 2;
