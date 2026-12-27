@@ -116380,9 +116380,8 @@ static JSValue js_string_match_body(JSContext *ctx, JSValueConst this_val,
 {
     // match(rx), search(rx), matchAll(rx)
     // atom is JS_ATOM_Symbol_match, JS_ATOM_Symbol_search, or JS_ATOM_Symbol_matchAll
-    JSValueConst O = this_val, regexp = argv[0], args[2];
-    JSValue matcher, S, rx, result, str;
-    int args_len;
+    JSValueConst O = this_val, regexp = argv[0];
+    JSValue matcher, S, rx, result, pattern, bc;
 
     if (JS_IsUndefined(O) || JS_IsNull(O))
         return JS_ThrowTypeError(ctx, "cannot convert to object");
@@ -116413,17 +116412,23 @@ static JSValue js_string_match_body(JSContext *ctx, JSValueConst this_val,
     S = JS_ToString(ctx, O);
     if (JS_IsException(S))
         return JS_EXCEPTION;
-    args_len = 1;
-    args[0] = regexp;
-    str = JS_UNDEFINED;
+    /* RegExpCreate: the argument is not asked whether it is a regular expression */
+    pattern = JS_IsUndefined(regexp) ? js_empty_string(ctx->rt) : JS_ToString(ctx, regexp);
+    if (JS_IsException(pattern))
+        goto fail;
     if (atom == JS_ATOM_Symbol_matchAll) {
-        str = js_new_string8(ctx, "g");
-        if (JS_IsException(str))
-            goto fail;
-        args[args_len++] = str;
+        JSValue flags = js_new_string8(ctx, "g");
+
+        bc = JS_IsException(flags) ? JS_EXCEPTION : js_compile_regexp(ctx, pattern, flags);
+        JS_FreeValue(ctx, flags);
+    } else {
+        bc = js_compile_regexp(ctx, pattern, JS_UNDEFINED);
     }
-    rx = JS_CallConstructor(ctx, ctx->regexp_ctor, args_len, args);
-    JS_FreeValue(ctx, str);
+    if (JS_IsException(bc)) {
+        JS_FreeValue(ctx, pattern);
+        goto fail;
+    }
+    rx = js_regexp_constructor_internal(ctx, ctx->regexp_ctor, pattern, bc);
     if (JS_IsException(rx)) {
     fail:
         JS_FreeValue(ctx, S);
