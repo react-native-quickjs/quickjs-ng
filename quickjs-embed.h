@@ -728,6 +728,11 @@ JS_EXTERN void JS_WeakCellClear(JSRuntime *rt, QJSWeakCell *cell);
    cell; the engine does not know the cell any more afterwards. */
 typedef void QJSDeathHook(JSRuntime *rt, QJSWeakCell *cell);
 JS_EXTERN void JS_SetDeathHook(JSRuntime *rt, QJSDeathHook *hook);
+/* Called once, before the callback of the next host function runs, with that
+   function's frame in place. It may use the API but runs no script and leaves
+   no exception. May be set in a death hook. NULL takes it back. */
+typedef void QJSBeforeHostCall(JSRuntime *rt);
+JS_EXTERN void JS_SetBeforeHostCall(JSRuntime *rt, QJSBeforeHostCall *hook);
 
 /* ---- Memory ---------------------------------------------------------------- */
 

@@ -117,6 +117,7 @@ typedef struct JSEmbedRT {
     struct JSObject *unnamed; /* the error whose message still needs a name, not counted */
 
     uint32_t attention; /* JS_ATT_x; any thread writes it */
+    QJSBeforeHostCall *before_call; /* NULL while the host has nothing to do before a call */
     JSInterruptRequest *requests, **requests_end; /* under js_embed_mutex */
     struct JSAtomicsWaiter *waiter; /* the runtime sleeps in Atomics.wait; under js_atomics_mutex */
 

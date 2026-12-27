@@ -399,6 +399,12 @@ static JSValue js_host_call(JSContext *ctx, JSContext *realm, const QJSHostFn *f
             args[i] = unsafe_unconst(argv[i]);
         hs->top = args + argc;
     }
+    if (unlikely(rt->embed.before_call != NULL)) {
+        QJSBeforeHostCall *hook = rt->embed.before_call;
+
+        rt->embed.before_call = NULL;
+        hook(rt);
+    }
     ret = JS_UNDEFINED;
     if (is_new) {
         JSValue obj;
@@ -739,6 +745,11 @@ void JS_WeakCellClear(JSRuntime *rt, QJSWeakCell *cell)
 void JS_SetDeathHook(JSRuntime *rt, QJSDeathHook *hook)
 {
     rt->embed.death = hook;
+}
+
+void JS_SetBeforeHostCall(JSRuntime *rt, QJSBeforeHostCall *hook)
+{
+    rt->embed.before_call = hook;
 }
 
 /* ---- memory ---- */
