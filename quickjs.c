@@ -1489,6 +1489,7 @@ static void js_wasm_obj_mark(JSRuntime *rt, JSGCObjectHeader *p, JS_MarkFunc *ma
 static void js_wasm_obj_free(JSRuntime *rt, JSGCObjectHeader *p);
 static void js_wasm_obj_zero(JSRuntime *rt, JSGCObjectHeader *p);
 static void js_wasm_gc_pin(JSRuntime *rt);
+static bool js_is_wasm_object(JSRuntime *rt, const JSObject *p);
 #endif
 static void js_wasm_free(JSRuntime *rt);
 static void js_wasm_set_limit(JSRuntime *rt);
@@ -3145,6 +3146,8 @@ struct JSShape {
     uint8_t aot_observed;
     uint8_t aot_held; /* references compiled units hold on this shape as a class shape (qjs_aot_class_shape); 255 stays */
     uint16_t y_site; /* index of this shape's allocation-site record in yn->site (0: none yet) */
+    uint16_t y_let_go; /* the nursery's epoch when something that is no cell last gave up a reference: cells of that epoch may have the shape (js_shape_shared) */
+    struct JSShape *y_next; /* the next of those that wait for the nursery's collection to be freed (js_shape_wait) */
     uint32_t hash; /* current hash value */
     uint32_t prop_hash_mask;
     int prop_size; /* allocated properties */
@@ -6534,6 +6537,8 @@ typedef struct YNursery {
     uint16_t long_site[Y_NCLS - Y_CLS_LONG];    /* the allocation sites of long arrays */
     YChunk **nurs;              /* the chunks new cells come from */
     uint32_t nurs_n, nurs_cap, nurs_cells;
+    JSShape *shapes;            /* that wait for the nursery to be empty (js_shape_wait), and how many */
+    uint32_t shapes_n;
     uint32_t max;               /* how many before a collection; grows to Y_NURSERY_LIMIT */
     YChunk *pool;               /* empty chunks, linked by `scan` */
     uint32_t pool_n, owned;     /* how many those are, and all chunks of this nursery */
@@ -7023,6 +7028,7 @@ static void y_nursery_new(JSRuntime *rt)
     yn->wait = y_wait_init;
     yn->gate = y_gate_init;
 }
+static void js_shapes_waited(JSRuntime *rt, YNursery *yn);
 /* The runtime ends, or does without a nursery from now on: every cell that is left is garbage, and the chunks go back to the process. */
 static void y_nursery_free(JSRuntime *rt)
 {
@@ -7034,6 +7040,7 @@ static void y_nursery_free(JSRuntime *rt)
         return;
     y_nursery_stats(yn);
     rt->nursery = NULL;
+    js_shapes_waited(rt, yn);
     rt->malloc_state.malloc_count -= yn->owned - yn->pool_n;
     rt->malloc_state.malloc_size -= (size_t)(yn->owned - yn->pool_n) * y_chunk_sz;
     /* Its chunks are found in the range, whichever list they are on. Nobody else writes to them, and `nur` is written under the lock. */
@@ -11954,6 +11961,8 @@ static inline JSShape *js_new_shape_nohash(JSContext *ctx, JSObject *proto,
     sh->aot_held = 0;
     sh->has_index = 0;
     sh->stub_named = 0;
+    sh->y_let_go = 0;
+    sh->y_next = NULL;
     sh->y_site = 0;
     sh->noenum_gen = 0;
     sh->ekeys = NULL;
@@ -12047,6 +12056,9 @@ static JSShape *js_clone_shape(JSContext *ctx, JSShape *sh1)
     add_gc_object(ctx->rt, &sh->header, JS_GC_OBJ_TYPE_SHAPE);
     sh->is_hashed = false;
     sh->aot_held = 0;
+    sh->y_site = 0;
+    sh->y_let_go = 0;
+    sh->y_next = NULL;
     sh->stub_named = 0;
     sh->parent = NULL;
     sh->ekeys = NULL;
@@ -12070,12 +12082,125 @@ static JSShape *js_dup_shape(JSShape *sh)
 static uint64_t js_aot_shape_stat[8]; /* 0 frees, 1 frees of observed, 2 in-place edits, 3 in-place edits of observed,
                                           4 in-place extensions of observed, 5 edits of observed unshared shapes */
 #endif
+/* The nursery's cells do not count the shape they have: whatever made them, or added to them, holds it, such as a constructor's cache or an entry of an
+   inline cache. When that gives it up, the cells still have it, until the next collection has counted those that live. Till then it is not freed, and
+   not changed where it stands although only one object may count it. */
+static bool js_shape_wait(JSRuntime *rt, JSShape *sh)
+{
+    YNursery *yn = rt->nursery;
+
+    if (likely(yn == NULL || yn->nurs_n == 0))
+        return false;
+    JS_REF_COUNT(sh) = 1;
+    sh->y_next = yn->shapes;
+    yn->shapes = sh;
+    if (++yn->shapes_n == 4096) {
+        rt->zct_limit = 0;              /* enough of them: the next safepoint collects, also when nothing else waits for it */
+        rt->zct_nobj++;
+    }
+    return true;
+}
+
+/* The nursery is empty: the shapes that waited for that lose the reference that kept them. */
+static void js_shapes_waited(JSRuntime *rt, YNursery *yn)
+{
+    JSShape *sh = yn->shapes;
+
+    yn->shapes = NULL;
+    yn->shapes_n = 0;
+    while (sh != NULL) {
+        JSShape *next = sh->y_next;
+
+        sh->y_next = NULL;
+        js_free_shape(rt, sh);
+        sh = next;
+    }
+}
+
+#if QJS_ENV_VARS || defined(QJS_GC_STRESS)
+static int y_shape_cmp(const void *a, const void *b)
+{
+    uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b;
+
+    return x < y ? -1 : x > y;
+}
+
+/* QJS_Y_CHECK: the shape of each cell of the nursery is one that exists and has no more properties than the cell has room for; or, when `edit` is about
+   to be changed where it stands, or to be freed, no cell but `p` has it. */
+static no_inline void y_check_shapes(JSRuntime *rt, const JSShape *edit, const JSObject *p)
+{
+    YNursery *yn = rt->nursery;
+    uintptr_t *all = NULL;
+    size_t n = 0;
+    uint32_t i, kb;
+
+    if (yn == NULL || yn->nurs_n == 0)
+        return;
+    if (edit == NULL) {
+        struct list_head *el;
+
+        list_for_each(el, &rt->gc_obj_list)
+            n += JS_GC_TYPE(list_entry(el, JSGCObjectHeader, link)) == JS_GC_OBJ_TYPE_SHAPE;
+        all = __builtin_malloc((n + 1) * sizeof(*all));
+        if (all == NULL)
+            return;
+        n = 0;
+        list_for_each(el, &rt->gc_obj_list) {
+            JSGCObjectHeader *g = list_entry(el, JSGCObjectHeader, link);
+
+            if (JS_GC_TYPE(g) == JS_GC_OBJ_TYPE_SHAPE)
+                all[n++] = (uintptr_t)g;
+        }
+        qsort(all, n, sizeof(*all), y_shape_cmp);
+    }
+    for (i = 0; i < yn->nurs_n; i++) {
+        YChunk *c = yn->nurs[i];
+        uint8_t *at = (uint8_t *)c + 64, *end = c->bump;
+
+        for (kb = 0; kb < Y_NCLS; kb++)
+            if (yn->cls[kb].cur == c)
+                end = yn->cls[kb].bump;
+        if (c->rec)                     /* used again: the new cells are between old ones, and known by their epoch */
+            end = (uint8_t *)c + y_chunk_sz;
+        for (; at + c->stride <= end; at += c->stride) {
+            JSObject *o = (JSObject *)(at + 8);
+            uintptr_t sh;
+
+            if (!Y_IS(o) || JS_GC_TYPE(o) != JS_GC_OBJ_TYPE_JS_OBJECT || Y_KIND(o) != 0x80 ||
+                *(uint16_t *)((uint8_t *)o + 22) != (uint16_t)(yn->ep48 >> 48))
+                continue;
+            sh = (uintptr_t)o->shape;
+            if (edit != NULL ? o != p && o->shape == edit :
+                bsearch(&sh, all, n, sizeof(*all), y_shape_cmp) == NULL || o->shape->prop_count > o->prop_inline_cap) {
+                fprintf(stderr, "Y_CHECK: the shape %p of the cell %p %s\n", (void *)sh, (void *)o,
+                        edit == NULL ? "is freed or another one" : p != NULL ? "is changed for another object" : "is freed");
+                abort();
+            }
+        }
+    }
+    __builtin_free(all);
+}
+#define Y_CHECK_SHAPES(rt, edit, p) do { if (unlikely(y_check_on)) y_check_shapes(rt, edit, p); } while (0)
+#else
+#define Y_CHECK_SHAPES(rt, edit, p) do { } while (0)
+#endif
+
+/* Must an object clone its shape to change it? */
+static inline bool js_shape_shared(JSRuntime *rt, JSShape *sh)
+{
+    return JS_REF_COUNT(sh) != 1 ||
+           (unlikely(sh->y_let_go != 0) && rt->nursery != NULL && rt->nursery->nurs_n != 0 && sh->y_let_go == (uint16_t)rt->nursery->epoch);
+}
+
 static void js_free_shape0(JSRuntime *rt, JSShape *sh)
 {
     uint32_t i;
     JSShapeProperty *pr;
 
     assert(JS_REF_COUNT(sh) == 0);
+    if (unlikely(js_shape_wait(rt, sh)))
+        return;
+    Y_CHECK_SHAPES(rt, sh, NULL);
     rt->shape_free_epoch++;
     if (sh->aot_observed)
         rt->shape_obs_epoch++;
@@ -12113,6 +12238,8 @@ static void js_free_shape(JSRuntime *rt, JSShape *sh)
         if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_GC_MARK(sh))
             return;
         js_free_shape0(rt, sh);
+    } else if (rt->nursery != NULL) {
+        sh->y_let_go = (uint16_t)rt->nursery->epoch;
     }
 }
 
@@ -16273,6 +16400,7 @@ static void y_collect(JSRuntime *rt)
         if (Y_RCN(JS_REF_COUNT(p)) > 0 && !js_rc(p)->mark && Y_IS(p)) sp = y_stk_push(yn, stk, p, sp);
     }
     yn->cnt[14] += nroots; yn->cnt[15] += sp;
+    Y_CHECK_SHAPES(rt, NULL, NULL);
     if (y_check_on) {
         for (i = 0; i < nroots; i++) {
             if (Y_IS(roots[i]) && Y_NUR_OF(roots[i]) != yn) {
@@ -16534,6 +16662,8 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
 #ifdef QJS_DRC_STATS
     list_for_each(el, &rt->gc_zero_ref_count_list) drc_st_freed++;
 #endif
+    if (rt->nursery != NULL && rt->nursery->shapes != NULL)
+        js_shapes_waited(rt, rt->nursery);
     if (!list_empty(&rt->gc_zero_ref_count_list))
         free_zero_refcount(rt);
     /* Break the recorded closure -> cell self-cycles last: registers are still
@@ -21405,6 +21535,10 @@ int JS_PreventExtensions(JSContext *ctx, JSValueConst obj)
             return false;
         }
     }
+#if JS_WASM_OBJS && !QJS_JIT_TPL
+    if (unlikely(js_is_wasm_object(ctx->rt, p)))
+        return false;               /* although it is not extensible: nothing is done to it */
+#endif
     p->extensible = false;
     return true;
 }
@@ -21898,7 +22032,7 @@ static JSProperty *add_property(JSContext *ctx,
             js_free_shape(ctx->rt, sh);
             js_aot_content_enter(ctx->rt, p);
             return &p->prop[new_sh->prop_count - 1];
-        } else if (JS_REF_COUNT(sh) != 1) {
+        } else if (js_shape_shared(ctx->rt, sh)) {
             /* if the shape is shared, clone it */
             new_sh = js_clone_shape(ctx, sh);
             if (!new_sh)
@@ -21911,7 +22045,7 @@ static JSProperty *add_property(JSContext *ctx,
             js_free_shape(ctx->rt, p->shape);
             p->shape = new_sh;
         }
-    } else if (JS_REF_COUNT(sh) != 1) {
+    } else if (js_shape_shared(ctx->rt, sh)) {
         /* an object's own shape that a cache holds is cloned: the holder keeps the shape it recorded, unchanged */
         new_sh = js_clone_shape(ctx, sh);
         if (!new_sh)
@@ -21925,6 +22059,7 @@ static JSProperty *add_property(JSContext *ctx,
        object or cache references it, no transition exists) retires the address caches, and so does an object's own unshared
        shape (after a delete) that the stub cache names: the new property can hide an inherited one. An observed one, hashed or
        not, retires the compiled code's tables keyed by it, such as an absent-name verdict. See js_shape_prepare_update. */
+    Y_CHECK_SHAPES(ctx->rt, p->shape, p);
     js_shape_edit_in_place(ctx->rt, p->shape);
     if (p->shape->aot_observed) {
         ctx->rt->shape_obs_epoch++;
@@ -24784,8 +24919,8 @@ static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
     }
 
     sh = p->shape;
-    if (sh->is_hashed || JS_REF_COUNT(sh) != 1) {
-        if (JS_REF_COUNT(sh) != 1) {
+    if (sh->is_hashed || js_shape_shared(ctx->rt, sh)) {
+        if (js_shape_shared(ctx->rt, sh)) {
             if (pprs)
                 idx = *pprs - get_shape_prop(sh);
             /* clone the shape (the resulting one is no longer hashed); an object's own shape that a cache holds is cloned
@@ -24806,6 +24941,7 @@ static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
             /* The shape is about to be edited where it stands, at the same address. Every cache that names a shape by its
                address (the global stub cache, the compiled code's statics) validates with shape_free_epoch, so this move
                retires what they recorded about it. */
+            Y_CHECK_SHAPES(ctx->rt, sh, p);
             js_shape_edit_in_place(ctx->rt, sh);
             if (sh->aot_observed)
                 ctx->rt->shape_obs_epoch++;
@@ -24815,6 +24951,7 @@ static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
     } else {
         /* an unshared shape is edited where it stands too: the entries of the stub cache and the compiled code's tables keyed by its
            address retire */
+        Y_CHECK_SHAPES(ctx->rt, sh, p);
         js_shape_edit_in_place(ctx->rt, sh);
         if (sh->aot_observed) {
             ctx->rt->shape_obs_epoch++;

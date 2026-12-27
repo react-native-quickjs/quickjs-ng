@@ -415,7 +415,7 @@ typedef struct JJLayout {
     uint64_t canon_nan;
 #if QJS_EMBED
     const void *host_state;
-    int32_t off_hs_ctx, off_hs_slot, off_hs_top, off_hs_native, off_ctx_host, off_host_data, off_tpl_depth, off_tpl_chain;
+    int32_t off_hs_ctx, off_hs_slot, off_ctx_host, off_host_data, off_tpl_depth, off_tpl_chain;
     uint16_t cls_host, cls_host_data, cls_host_fn;
 #endif
     uint8_t has_sse41;
@@ -720,6 +720,7 @@ enum {
     X(CALL_P, R_TAG, E_ANY, 0, OF_CALL | OF_SITE | OF_POOL) /* a helper that changes nothing JS can see */ \
     X(CALL_V, R_TAG, E_ANY, E_CELL | E_KEEP, OF_CALL | OF_SITE | OF_POOL) /* a helper that only stores to a variable */ \
     X(CALL_N, R_TAG, E_ANY, E_ANY | E_KEEP, OF_CALL | OF_SITE | OF_POOL) /* aux: NK_*, from bit 8 the arguments given, from bit 16 the class; callee, this, the arguments and `undefined` for those missing */ \
+    X(CALL_F, R_TAG, E_ANY, E_ELEMS | E_KEEP, OF_CALL | OF_POOL) /* as CALL_N with NK_FAST, for values known to have the types of the entry; numbers and booleans are not wrapped. It runs no JS, so it changes bytes of buffers at most */ \
     X(CALL_W, R_TAG, E_ANY, E_ANY | E_KEEP, OF_CALL | OF_SITE | OF_POOL) /* helper(ctx, in0, in1, window, count) */ \
     X(CALL_A, R_OBJ, 0, E_KEEP, OF_CALL | OF_SITE | OF_POOL) /* the same for an allocation */ \
     X(CALL_D, R_TAG, E_ANY, E_ANY | E_KEEP, OF_JCALL | OF_SITE | OF_POOL) /* the same as CALL_W with JH_CALL, but a function with code is entered from here */ \

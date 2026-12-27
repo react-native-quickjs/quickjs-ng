@@ -193,4 +193,26 @@ eq(WebAssembly.validate(raw([1, 0x85, 0x80, 0x00, 1, 0x60, 0x80, 0, 0])), true);
     }
   ok(good > 0);
 }
+// what a block leaves has the type the block says, whatever is known about it inside
+{
+  const check = (yes, code, results = [I32]) => { const m = new Mod(); m.func([], results, [], code); eq(WebAssembly.validate(m.bytes()), yes, flat(code).join()); };
+  check(false, loop(I64, O.unreachable));
+  check(true, loop(I32, O.unreachable));
+  check(false, loop(I64, O.unreachable, O.unreachable, O.unreachable, O.select));
+  check(false, block(I64, O.unreachable));
+  check(false, [loop(F32, O.unreachable), O.i32_eqz]);
+  check(false, loop(FUNCREF, refNull(EXTERNREF)));
+  // a reference to one function type, which is less when it leaves the block
+  const FUNC = 0x70, first = [0xd2, 0];
+  for (const kind of [block, loop]) {
+    const m = new Mod();
+    const f = m.func([], [], [], []);
+    m.elemDeclared([f]);
+    m.func([], [[0x64, 0]], [], first);
+    m.func([], [[0x64, 0]], [], kind([0x64, 0], first));
+    eq(WebAssembly.validate(m.bytes()), true);
+    m.func([], [[0x64, 0]], [], kind(FUNC, first));
+    eq(WebAssembly.validate(m.bytes()), false);
+  }
+}
 done('invalid');

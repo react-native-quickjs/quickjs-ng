@@ -447,4 +447,37 @@ for (const [t, get1, a, b] of [[I8, arrayGetS, -3, 100], [I16, arrayGetS, -300, 
   constant(true, ANYREF, [i32(1), refI31, toExtern, toAny]);
 }
 
+// what JavaScript cannot do with an object, it is told; and tables it makes for them
+{
+  const m = new Mod(), t = m.rec([{ fields: [I32] }]);
+  m.func([], [ref(t)], [], structDefault(t), 'make');
+  const o = new WebAssembly.Instance(new WebAssembly.Module(m.bytes())).exports.make();
+  eq(o.x, undefined);
+  for (const f of [() => { o.x = 1; }, () => { o[0] = 1; }, () => delete o.x, () => delete o[0], () => { Object.create(o).x = 1; }, () => Object.defineProperty(o, 'x', { value: 1 })])
+    throws(f, TypeError);
+  for (const f of ['preventExtensions', 'seal', 'freeze']) throws(() => Object[f](o), TypeError);
+  eq(Reflect.preventExtensions(o), false);
+  eq(Object.isExtensible(o), false);
+  // the same without strict mode
+  throws(new Function('o', 'o.x = 1').bind(null, o), TypeError);
+  throws(new Function('o', 'delete o.x').bind(null, o), TypeError);
+  for (const element of ['anyref', 'eqref', 'structref']) {
+    const table = new WebAssembly.Table({ element, initial: 1 });
+    eq(table.get(0), null);
+    table.set(0, o);
+    eq(table.get(0), o);
+  }
+  throws(() => new WebAssembly.Table({ element: 'arrayref', initial: 1 }, o), TypeError);
+  const n = new Mod();
+  n.table(ref(0x6e), 1, 9, 't');
+  n.rec([{ fields: [] }]);
+  n.tables[0] = [0x40, 0, n.tables[0], i32(1), refI31, 0x0b];
+  const table = new WebAssembly.Instance(new WebAssembly.Module(n.bytes())).exports.t;
+  eq(table.get(0), 1);
+  throws(() => table.grow(1), TypeError);
+  throws(() => table.set(0), TypeError);
+  eq(table.grow(1, 7), 1);
+  eq(table.get(1), 7);
+}
+
 done('gc');

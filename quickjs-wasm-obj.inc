@@ -272,6 +272,25 @@ static JSValue jw_wrapped(JSContext *ctx, JWObj *o)
     return v;
 }
 
+/* Is `p` what JavaScript has for a struct or an array? */
+static bool js_is_wasm_object(JSRuntime *rt, const JSObject *p)
+{
+    return rt->wasm != NULL && p->class_id == rt->wasm->cls[JO_OBJECT];
+}
+
+/* JavaScript sees nothing of what is in the object, and says so also where it is silent about other objects that take no properties. */
+static int js_wasm_object_set(JSContext *ctx, JSValueConst obj, JSAtom atom, JSValueConst value, JSValueConst receiver, int flags)
+{
+    JS_ThrowTypeError(ctx, "WebAssembly objects are opaque");
+    return -1;
+}
+static int js_wasm_object_delete(JSContext *ctx, JSValueConst obj, JSAtom prop)
+{
+    JS_ThrowTypeError(ctx, "WebAssembly objects are opaque");
+    return -1;
+}
+static JSClassExoticMethods js_wasm_object_methods = { .delete_property = js_wasm_object_delete, .set_property = js_wasm_object_set };
+
 static void js_wasm_object_finalizer(JSRuntime *rt, JSValueConst val)
 {
     JWStore *st = rt->wasm;

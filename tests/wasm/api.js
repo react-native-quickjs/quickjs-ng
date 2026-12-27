@@ -190,4 +190,41 @@ const empty = new Mod().bytes();
     delete globalThis.Response;
   }
 }
+// a buffer without bytes, or that has lost them, is no module; it is no wrong argument
+{
+  const gone = () => { const b = new Uint8Array(empty).slice().buffer; b.transfer(); return b; };
+  const view = Type => { const b = new Uint8Array(empty).slice().buffer, v = new Type(b); b.transfer(); return v; };
+  for (const make of [() => new ArrayBuffer(0), () => new Uint8Array(0), gone, () => view(Uint8Array), () => view(DataView)]) {
+    eq(W.validate(make()), false);
+    throws(() => new Module(make()), CompileError);
+    let e;
+    await W.compile(make()).catch(x => { e = x; });
+    ok(e instanceof CompileError);
+  }
+}
+
+// the imports of a module are read before `instantiate` returns, those of bytes later
+{
+  const m = new Mod();
+  m.importFunc('m', 'f', [], []);
+  const seen = [], imports = { get m() { seen.push('m'); return { get f() { seen.push('f'); return () => {}; } }; } };
+  const p = W.instantiate(new Module(m.bytes()), imports);
+  same(seen, ['m', 'f']);
+  ok(await p instanceof Instance);
+  const q = W.instantiate(m.bytes(), imports);
+  eq(seen.length, 2);
+  await q;
+  eq(seen.length, 4);
+  const r = W.instantiate(new Module(m.bytes()), { get m() { throw new RangeError('no'); } });
+  let e;
+  await r.catch(x => { e = x; });
+  ok(e instanceof RangeError);
+}
+
+// names of types are whole strings
+throws(() => new Global({ value: 'i32\0' }), TypeError);
+throws(() => new Global({ value: 'v128' }), TypeError);
+throws(() => new Table({ element: 'i32', initial: 1 }), TypeError);
+throws(() => new Table({ element: 'externref\0', initial: 1 }), TypeError);
+
 done('api');

@@ -136,4 +136,37 @@ const BAD = 'null function or function signature mismatch', OUT = 'table index i
   tab.grow(1, tab.get(1));
   eq(a.call(2), 2);
 }
+// a value that is left out: the default of the type, if it has one
+{
+  const NOEXTERN = 0x72, m = new Mod();
+  m.table(EXTERNREF, 0, 9, 'any');
+  m.table([0x63, NOEXTERN], 0, 9, 'none');
+  m.func([], [I32], [], [i32(0), tget(1), refIsNull], 'isNull');
+  const e = new WebAssembly.Instance(new WebAssembly.Module(m.bytes())).exports;
+  e.any.grow(1);
+  eq(e.any.get(0), undefined);
+  e.none.grow(1);
+  eq(e.none.get(0), null);
+  eq(e.isNull(), 1);
+}
+
+// more elements than there can be: a good module, of which there is no instance
+{
+  const m = new Mod();
+  m.table(FUNCREF, 0xffffffff);
+  m.func([I32], [], [], [get(0), callInd(m.type([], []))], 'f');
+  const mod = new WebAssembly.Module(m.bytes());
+  throws(() => new WebAssembly.Instance(mod), RangeError);
+}
+
+// indices of 64 bits: all of them, and nothing that is only the same modulo 2 ** 64
+{
+  const t = new WebAssembly.Table({ element: 'anyfunc', address: 'i64', initial: 1n, maximum: 2n ** 64n - 1n });
+  eq(t.get(0n), null);
+  for (const i of [2n ** 64n, -1n, '0x10000000000000000', -(2n ** 64n)])
+    for (const f of [() => t.get(i), () => t.set(i, null), () => t.grow(i)]) throws(f, TypeError);
+  for (const i of [1n, 2n ** 63n, 2n ** 64n - 1n]) throws(() => t.get(i), RangeError);
+  throws(() => new WebAssembly.Memory({ address: 'i64', initial: 2n ** 64n }), TypeError);
+  throws(() => new WebAssembly.Memory({ address: 'i64', initial: 0n, maximum: 2n ** 64n }), TypeError);
+}
 done('table');

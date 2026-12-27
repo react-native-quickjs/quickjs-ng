@@ -272,11 +272,14 @@ typedef struct QJSFastOptions {
 } QJSFastOptions;
 
 /* A second way into a function, with C types. Compiled code takes it when the
-   arguments have the types without a conversion. It may not run JS, throw or
-   make objects. A QJS_FAST_VALUE is the address of the value, as a handle is; the
-   first argument is one, the receiver. Compiled code does not use an entry with
-   more arguments than there are registers for, with int64_as_bigint and 64-bit
-   integers, or with a pointer, value or string as the result. */
+   arguments have the types without a conversion. It may not run JS, throw, make
+   objects or change any; what it may change is bytes of buffers. A QJS_FAST_VALUE
+   is the address of the value, as a handle is; the first argument is one, the
+   receiver, and the entry does not write there. Of the QJSHostState, `ctx` and
+   `ctx_slot` are as for the callback; `native_frame` does not know of the call,
+   and the entry leaves `top` as it found it. Compiled code does not use an entry
+   with more arguments than there are registers for, with int64_as_bigint and
+   64-bit integers, or with a pointer, value or string as the result. */
 
 typedef struct QJSFastFn {
     const void *address;

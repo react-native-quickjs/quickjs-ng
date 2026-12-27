@@ -185,8 +185,6 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
 #if QJS_EMBED
     l->off_hs_ctx = offsetof(QJSHostState, ctx);
     l->off_hs_slot = offsetof(QJSHostState, ctx_slot);
-    l->off_hs_top = offsetof(QJSHostState, top);
-    l->off_hs_native = offsetof(QJSHostState, native_frame);
     l->off_ctx_host = offsetof(JSContext, host_value);
     l->off_host_data = offsetof(JSObject, u.host_data);
     l->off_tpl_depth = offsetof(QJSHostTemplate, depth);
