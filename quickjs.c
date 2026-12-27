@@ -7184,10 +7184,12 @@ static void y_nursery_free(JSRuntime *rt)
         gone = (YChunk *)c->scan;
         if (c->live)
             memset(Y_OCC_OF(c), 0, sizeof(YOcc));
+        /* Nothing of the cells may be left: the next runtime counts its epochs from the start too, and would take an old cell for one of its own.
+           Linux gets the memory back and gives a zeroed page when the chunk is used again; another system may give the page with what was in it. */
 #if JS_HAVE_MMAP && defined(__linux__)
-        /* The system gets the memory back, and gives a zeroed page when the chunk is used again. Another system may keep what was in it: the
-           fields that count are cleared below in any case. */
         madvise(c, y_chunk_sz, MADV_DONTNEED);
+#else
+        memset((uint8_t *)c + 64, 0, y_chunk_sz - 64);
 #endif
         c->live = 0; c->ymode = 0; c->rec = 0;
         c->nur = NULL;
@@ -36612,10 +36614,13 @@ typedef struct JSLookEntry {
 #define JS_LOOK_BITS 11
 #define JS_LOOK_MAX_DEPTH 32
 
-/* Both are products, whose upper bits depend on all of what went in; the lower ones are the same for many shapes. */
+#define JS_LOOK_NAME 2654435761u
+
+/* Both are products, whose upper bits depend on all of what went in; the lower ones are the same for many shapes. Compiled code finds the entry
+   without a call and has to come to the same one (slot_looked). */
 static inline uint32_t js_look_slot(JSShape *sh, JSAtom atom)
 {
-    return (sh->hash ^ (uint32_t)atom * 2654435761u) >> (32 - JS_LOOK_BITS);
+    return (sh->hash ^ (uint32_t)atom * JS_LOOK_NAME) >> (32 - JS_LOOK_BITS);
 }
 
 /* Can the name be that of an element of a typed array, which answers for all numbers in their usual form? Never false for one that is. */

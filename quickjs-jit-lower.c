@@ -2419,22 +2419,23 @@ static void slot_looked(L *l, LCold *c, const JNode *x)
 {
     const JJLayout *lay = l->lay;
     JAsm *A = &l->A;
-    uint32_t slow = ja_label(A), plain = ja_label(A), own = ja_label(A);
+    uint32_t slow = ja_label(A), plain = ja_label(A), own = ja_label(A), none = ja_label(A);
     uint32_t atom = (uint32_t)l->g->consts.v[jj_at(l->g, x->in[1])->aux];
     int a;
 
+    /* the entry js_look_slot names, 32 bytes each */
     a = gp(l, x->in[0], JR_S1);
     ja_ld(A, JSZ_64, JR_S0, a, lay->off_shape);
     if (A->link) {
         ja_ld(A, JSZ_32, JR_S0, JR_S0, lay->off_shape_hash);
         a = gp(l, x->in[1], JR_S1);
-        ja_opi(A, JA_MUL, 0, JR_S1, a, (int32_t)2654435761u);
+        ja_opi(A, JA_MUL, 0, JR_S1, a, (int32_t)JJ_LOOK_NAME);
         ja_op(A, JA_XOR, 0, JR_S1, JR_S1, JR_S0);
     } else {
         ja_ld(A, JSZ_32, JR_S1, JR_S0, lay->off_shape_hash);
-        ja_opi(A, JA_XOR, 0, JR_S1, JR_S1, (int32_t)(atom * 2654435761u & ((1u << JJ_LOOK_BITS) - 1)));
+        ja_opi(A, JA_XOR, 0, JR_S1, JR_S1, (int32_t)(atom * JJ_LOOK_NAME));
     }
-    ja_opi(A, JA_AND, 0, JR_S1, JR_S1, (1 << JJ_LOOK_BITS) - 1);
+    ja_opi(A, JA_SHR, 0, JR_S1, JR_S1, 32 - JJ_LOOK_BITS);
     ja_opi(A, JA_SHL, 0, JR_S1, JR_S1, 5);
     ja_ld(A, JSZ_64, JR_S0, JR_CTX, lay->off_ctx_rt);
     ja_ld(A, JSZ_64, JR_S0, JR_S0, lay->off_rt_look);
@@ -2461,8 +2462,9 @@ static void slot_looked(L *l, LCold *c, const JNode *x)
     ja_jcc(A, JCC_NE, slow);
     ja_bind(A, plain);
     ja_ld(A, JSZ_32, JR_S0, JR_S1, 28);
-    ja_cmpi(A, 0, JR_S0, 0);
-    ja_jcc(A, JCC_NE, slow);
+    ja_cmpi(A, 0, JR_S0, JJ_LOOK_GETTER);
+    ja_jcc(A, JCC_EQ, slow);
+    ja_jcc(A, JCC_A, none);
     ja_ld(A, JSZ_64, JR_S0, JR_S1, 8);
     ja_ld(A, JSZ_32, JR_S1, JR_S1, 24);
     ja_cmpi(A, 1, JR_S0, 0);
@@ -2477,6 +2479,9 @@ static void slot_looked(L *l, LCold *c, const JNode *x)
     ja_cmpi(A, 0, JR_S0, JJ_TAG_UNINIT);
     ja_jcc(A, JCC_EQ, slow);
     ja_mov(A, c->dst, JR_S1);
+    ja_jmp(A, c->back);
+    ja_bind(A, none);
+    ja_movi(A, c->dst, JJ_UNDEFINED);
     ja_jmp(A, c->back);
     ja_bind(A, slow);
 }
@@ -3448,7 +3453,8 @@ static int in_slot(L *l, uint32_t n, int32_t *off)
     return 1;
 }
 
-/* A store of a value that is not counted, with nothing but the scratch registers: the address is made in S1, and the value comes last. */
+/* A store of a value that is not counted, with nothing but the scratch registers: the address is made in S1, and the value comes last. One that can be
+   counted, too, is looked at first, and goes to the engine when it is. */
 static void spare_store(L *l, uint32_t n, uint32_t valn, int over, uint32_t slow, uint32_t hole)
 {
     JNode *x = jj_at(l->g, n);
@@ -3457,6 +3463,11 @@ static void spare_store(L *l, uint32_t n, uint32_t valn, int over, uint32_t slow
     int elem = x->op == J_STORE_ELEM, a;
     int32_t off = elem ? 0 : (int32_t)x->aux, v;
 
+    if (!jj_is_const(jj_at(l->g, valn)) && (jj_at(l->g, valn)->type & JT_COUNTED)) {
+        tag_of(l, JR_S0, gp(l, valn, JR_S0));
+        ja_cmpi(A, 0, JR_S0, JJ_TAG_COUNTED_END);
+        ja_jcc(A, JCC_B, slow);
+    }
     a = gp(l, x->in[0], JR_S1);
     ja_testi(A, JSZ_16, a, lay->off_flags, lay->flags_event);
     ja_jcc(A, JCC_NE, slow);
@@ -3529,7 +3540,7 @@ static void emit_store(L *l, uint32_t n)
     old = temp(l);
     if ((o < 0 || v < 0 || old < 0 || (elem && k < 0)) &&
         (jj_is_const(jj_at(l->g, valn)) ? jj_at(l->g, valn)->op != J_CONST || (l->g->consts.v[jj_at(l->g, valn)->aux] >> 48) >= JJ_TAG_COUNTED_END :
-         !(jj_at(l->g, valn)->type & JT_COUNTED))) {
+         (jj_at(l->g, valn)->rep != R_OBJ && (jj_at(l->g, valn)->type & ~JT_COUNTED)))) {
         spare_store(l, n, valn, over, in, hole);
         ja_bind(A, back);
         return;

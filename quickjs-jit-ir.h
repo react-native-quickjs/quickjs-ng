@@ -1103,6 +1103,8 @@ enum { JSK_STORE_SLOT, JSK_STORE_ELEM, JSK_GROW, JSK_TRUTHY, JSK_SEQ, JSK_NOTE, 
 #define JSK_KEY(kind, ranks, num, fp)   ((uint32_t)(kind) << 24 | (uint32_t)(ranks) | (uint32_t)(num) << 12 | (uint32_t)(fp) << 14)
 #define JJ_FLAG_EXOTIC  8               /* in the word at off_flags: an object that answers by itself, or an array */
 #define JJ_LOOK_BITS    11              /* js_look has 1 << this entries */
+#define JJ_LOOK_NAME    2654435761u     /* js_look_slot: the factor of the name */
+#define JJ_LOOK_GETTER  1               /* the kind between a value, 0, and no such property, 2 */
 #define JSK_CALL_SITES  (1 << 24)       /* the first scratch register has the call's number, and the count of the arguments from here on */
 #define JK_LAST             (1u << 18)      /* in the number of a store: the new value is counted already, and the old one may have its last count */
 #define JK_HOLE             1               /* in the number of JH_K_STORE_ELEM: the result says whether there is a hole, and then nothing was done */

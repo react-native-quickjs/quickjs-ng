@@ -900,6 +900,8 @@ static bool js_put_callee(DynBuf *d, const char *t, size_t len, size_t pos)
             j = js_skip_brackets(t, i, end);
             while (k < j - 1 && (js_is_name_byte(t[k]) || t[k] == '.'))
                 k++;
+            if (k == i + 1 && k + 1 >= j)
+                return false; /* (): there is no value in them */
             if (k == j - 1)
                 dbuf_put(d, (const uint8_t *)t + i + 1, j - i - 2);
             else
