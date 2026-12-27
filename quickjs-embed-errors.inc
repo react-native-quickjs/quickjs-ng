@@ -463,7 +463,7 @@ static JSValue js_tag_or_constructor(JSContext *ctx, JSObject *p)
 /* A builtin does not note its receiver: the class or object that has this function stands for it. */
 static JSValue js_builtin_type_name(JSContext *ctx, JSValueConst func)
 {
-    static const char *const spaces[] = { "JSON", "Math", "Reflect", "Atomics", "Intl", "WebAssembly" };
+    static const char *const spaces[] = { "JSON", "Math", "Reflect", "Atomics", "Intl", "WebAssembly", "console" };
     JSObject *f = JS_VALUE_GET_OBJ(func), *p;
     JSContext *realm = f->class_id == JS_CLASS_C_FUNCTION ? f->u.cfunc.realm : NULL;
     JSValue name = JS_UNDEFINED;
