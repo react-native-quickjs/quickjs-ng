@@ -23741,7 +23741,7 @@ int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
             }
             if (typed_array_is_immutable(p)) {
             ta_immutable:
-                return false;
+                return JS_ThrowTypeErrorOrFalse(ctx, flags, "array buffer is immutable");
             }
             if (unlikely(idx >= (uint32_t)p->u.array.count)) {
             ta_out_of_bound:
