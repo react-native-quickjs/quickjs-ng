@@ -130399,6 +130399,7 @@ static JSValue js_disposable_stack_move(JSContext *ctx, JSValueConst this_val,
         return JS_EXCEPTION;
     }
     JS_SetOpaqueInternal(new_obj, ns);
+    gcp_leave(ctx->rt, JS_VALUE_GET_OBJ(this_val));     /* what it holds goes to the new object without being counted */
     /* Transfer resources to new stack */
     ns->resources = s->resources;
     ns->resource_count = s->resource_count;
