@@ -53,6 +53,11 @@ if(QJS_JIT)
         quickjs-jit-core.c
     )
     endif()
+    # The compilers are half a megabyte of code, most of which runs on a thread of its own and little of it often: they are compiled for size. What
+    # runs with the program (-mem, -ins and -regexp) is not.
+    set(jit_small quickjs-jit-build.c quickjs-jit-inline.c quickjs-jit-frame.c quickjs-jit-passes.c quickjs-jit-vec.c quickjs-jit-ra.c quickjs-jit-lower.c
+        quickjs-jit-x64.c quickjs-jit-arm64.c quickjs-jit-core.c quickjs-wasm-build.c quickjs-wasm-opt.c)
+    set_property(SOURCE ${jit_small} APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
     # public: quickjs.h declares the JIT's functions only then
     target_compile_definitions(qjs PUBLIC QJS_JIT=1 QJS_REGVM=1 QJS_NAN_BOXING64=1 QJS_AOT=1)
     if(QJS_JIT_AHEAD)
@@ -94,7 +99,7 @@ if(QJS_JIT)
         # without the compiler, -build.c and -code.c are the validator
         target_sources(qjs PRIVATE quickjs-wasm-parse.c quickjs-wasm-build.c quickjs-wasm-code.c)
         # Nothing unwinds through these: only a debugger or a crash reporter reads their tables, so a build without debug information has none.
-        set_source_files_properties(quickjs-wasm-parse.c quickjs-wasm-build.c quickjs-wasm-opt.c PROPERTIES COMPILE_OPTIONS
+        set_property(SOURCE quickjs-wasm-parse.c quickjs-wasm-build.c quickjs-wasm-opt.c APPEND PROPERTY COMPILE_OPTIONS
             "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-fno-asynchronous-unwind-tables>;$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-fno-unwind-tables>")
         if(NOT QJS_JIT_AHEAD)
             target_sources(qjs PRIVATE quickjs-wasm-opt.c)
