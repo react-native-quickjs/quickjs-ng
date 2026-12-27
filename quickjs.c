@@ -909,7 +909,7 @@ struct JSRuntime {
         bool on, more;                  /* JS_SetGCPieces; something is open */
         uint8_t phase;
         uint64_t slice, last, deadline; /* in js_cycles: the longest piece, the end of the last stop, when to end this one */
-        uint64_t spent;                 /* and what all pieces took */
+        uint64_t spent;                 /* and what the searches took, wherever they ran */
         struct GCMember **seg;          /* the table, in blocks */
         uint32_t nseg, cseg, n, at, pending;
         uint32_t young_max;             /* so many objects does a young collection look at */
@@ -932,11 +932,12 @@ struct JSRuntime {
     struct {                        /* quickjs-gclocal.inc */
         bool on, freeing;
         uintptr_t *sus;             /* the suspects, each with the way it was noticed; JSObject.gc_young is set in each */
-        struct { uint32_t seeds, dead, tick, skip; } way[4]; /* of those noticed so: how much was looked at and was garbage; one in skip + 1 is a suspect */
+        struct { uint32_t seeds, dead, tick, skip; } way[2]; /* of those noticed so: how much was looked at and was garbage; one in skip + 1 is a suspect */
         bool notes;                 /* suspects are noticed and searched: only while that finds enough. Else the search of the whole heap is alone */
         bool fixed;                 /* ... and that is not to change */
         uint32_t seen, found;       /* since that began or was last judged: objects looked at, and how many of them were garbage */
         size_t slept;               /* in use when that ended */
+        size_t base;                /* in use when the suspects were last all looked at */
         uint32_t rest, nap;         /* so many searches of the whole heap pass before suspects are noticed again; and the next time */
         /* The tables of a search, for its members in the order they were found. What a member holds is read once, and is a list of places here after that. */
         struct GCLMember *m;
@@ -948,7 +949,7 @@ struct JSRuntime {
         bool failed;                /* no memory */
         uint32_t sus_n, sus_cap;
         uint32_t later_n;           /* the first of them wait for the end of the search of the whole heap */
-        uint64_t st_sus, st_n, st_seeds, st_members, st_dead, st_full, st_cut, st_shells, st_way[4][2];
+        uint64_t st_sus, st_n, st_seeds, st_members, st_dead, st_full, st_cut, st_shells, st_way[2][2];
         uint32_t *where;            /* by a hash of its address: the place of a suspect on the list, if no later one took the entry */
         size_t st_peak;
     } gcl;
@@ -3651,16 +3652,17 @@ static void gcp_poll(JSRuntime *rt);
 static void gcp_finish(JSRuntime *rt);
 static void gcp_give_up(JSRuntime *rt);
 /* `v` left an object with the reference that object had to it. */
-/* How a suspect was noticed: a store or native code gave a reference up, what held it was freed, a register names it, it was parked and is used again. */
-enum { GCL_BY_DROP, GCL_BY_FREE, GCL_BY_REG, GCL_BY_PARK, GCL_WAYS };
+/* How a suspect was noticed: a store or native code gave a reference up, or what held it was freed. What only a register gave up is not noticed: that is hardly ever garbage. */
+enum { GCL_BY_DROP, GCL_BY_FREE, GCL_WAYS };
 static inline void gcl_note(JSRuntime *rt, JSValueConst v, int way);
 static inline void gcl_drop(JSRuntime *rt, JSValueConst v);
 static inline void gcp_moved(JSRuntime *rt, JSValueConst v)
 {
-    if (unlikely(rt->gcp.more) && JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_GC_ENROLLED(JS_VALUE_GET_PTR(v)))
+    if (likely(!(rt->gcp.more | rt->gcl.notes)))
+        return;
+    if (rt->gcp.more && JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_GC_ENROLLED(JS_VALUE_GET_PTR(v)))
         gcp_touch(rt, JS_VALUE_GET_PTR(v));
-    if (unlikely(rt->gcl.notes))
-        gcl_drop(rt, v);
+    gcl_drop(rt, v);
 }
 static no_inline void gcp_big_leave(JSRuntime *rt, void *p);
 /* The elements of the array `p` are about to change places without being counted: a search that is among them looks at the rest now. */
@@ -3708,12 +3710,16 @@ static inline __attribute__((always_inline)) bool js_drop(JSRuntime *rt, JSValue
         gcl_drop(rt, v);
     return false;
 }
-static inline bool gcl_work(JSRuntime *rt) { return rt->gcl.notes && rt->gcl.sus_n - rt->gcl.later_n >= 500; }
+static no_inline bool gcl_allowed(JSRuntime *rt);
+static no_inline bool gcl_grown(JSRuntime *rt);
+/* Suspects are looked at in the reconciles that come anyway. They ask for one of their own only when memory has grown (gcl_want). */
+static inline bool gcl_work(JSRuntime *rt) { return rt->gcl.notes && rt->gcl.sus_n - rt->gcl.later_n >= 500 && gcl_allowed(rt); }
+static inline bool gcl_want(JSRuntime *rt) { return rt->gcl.notes && rt->gcl.sus_n - rt->gcl.later_n >= 500 && gcl_grown(rt) && gcl_allowed(rt); }
 static void gcp_in_reconcile(JSRuntime *rt);
 static void gcp_table_free(JSRuntime *rt);
 static inline bool gcp_over(JSRuntime *rt) { return js_cycles() >= rt->gcp.deadline; }
 static inline bool gcp_busy(JSRuntime *rt) { return rt->gcp.dead_at < rt->gcp.dead_n || rt->gcp.part_n != 0 || !list_empty(&rt->gcp.dying); }
-static inline void gcp_note(JSRuntime *rt) { rt->gcp.more = rt->gcp.phase != GCP_IDLE || gcp_busy(rt) || gcl_work(rt); }
+static inline void gcp_note(JSRuntime *rt) { rt->gcp.more = rt->gcp.phase != GCP_IDLE || gcp_busy(rt) || gcl_want(rt); }
 static inline void js_free_value_rt(JSRuntime *rt, JSValue v) { if (Y_NEGCHK(v)) return; js_free_value_rt_slow(rt, v); }
 static void js_array_finalizer(JSRuntime *rt, JSValueConst val);
 static void js_array_mark(JSRuntime *rt, JSValueConst val,
@@ -5978,12 +5984,12 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     init_list_head(&rt->gcp.shells);
     init_list_head(&rt->gcp.dying);
     rt->gcp.young_max = 1000;
+    if (js_env("QJS_GC_PIECES_CHECK"))
+        gcp_check_on = 1;
     if (js_env("QJS_GC_PIECES"))
         JS_SetGCPieces(rt, atoi(js_env("QJS_GC_PIECES")));
     if (js_env("QJS_GC_LOCAL"))
         JS_SetGCLocal(rt, atoi(js_env("QJS_GC_LOCAL")) != 0);
-    if (js_env("QJS_GC_PIECES_CHECK"))
-        gcp_check_on = 1;
 #if QJS_AOT
 #endif
 #if QJS_REGVM
@@ -6718,14 +6724,14 @@ typedef struct YNursery {
     uint32_t acc_cost;
     uint8_t acc_trip;
     uint64_t cyc[8], cnt[16];
+    uint32_t slow;              /* so many of its collections in a row took longer than a piece (JS_SetGCPieces) */
+    uint32_t much, much_for;    /* the size with which they did, which is not tried again for so many collections; 0: none */
 } YNursery;
 #define Y_ACC_CALL 256
 #define Y_ACC_MAX 32768
 static int y_nursery_fixed;     /* the size was given */
 static uint32_t y_nursery_max_init = 32;
 #define Y_FEW_CHUNKS 4
-    uint32_t slow;              /* so many of its collections in a row took longer than a piece (JS_SetGCPieces) */
-    uint32_t much, much_for;    /* the size with which they did, which is not tried again for so many collections; 0: none */
 /* A runtime that makes few objects needs no chunks: the first cells it asks for are refused, and the objects are counted ones. QJS_Y_AFTER sets how many. */
 static uint32_t y_wait_init = 2000;
 static void y_nursery_stats(YNursery *yn);
@@ -15669,7 +15675,7 @@ static inline __attribute__((always_inline)) void free_tree_ahead(const JSObject
 
 /* A reference is gone. A string of its own characters is one block and goes at once; a plain object or an array joins the stack, so a tree of them is
    released without a link and an unlink of every node; anything else takes the ordinary route. */
-static inline __attribute__((always_inline)) int free_tree_child(JSRuntime *rt, JSValue v, JSFreeNode *stk, int sp, JSFreeAcc *acc)
+static inline __attribute__((always_inline)) int free_tree_child(JSRuntime *rt, JSValue v, JSFreeNode *stk, int sp, JSFreeAcc *acc, const bool notes)
 {
     uint32_t tag;
     int rc;
@@ -15677,7 +15683,7 @@ static inline __attribute__((always_inline)) int free_tree_child(JSRuntime *rt, 
     if (!JS_VALUE_HAS_REF_COUNT(v))
         return sp;
     if ((rc = --JS_REF_COUNT(JS_VALUE_GET_PTR(v))) > 0) {
-        if (unlikely(rt->gcl.notes))
+        if (notes)
             gcl_note(rt, v, GCL_BY_FREE);
         return sp;
     }
@@ -15718,16 +15724,15 @@ static inline __attribute__((always_inline)) int free_tree_child(JSRuntime *rt, 
 
 /* free_object for plain objects and arrays without weak references, and for those only they hold (gc_phase DECREF): the properties, the elements, the
    blocks. The accounting of the blocks is left to the caller's accumulator. */
-static void free_tree_at(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc)
+static inline __attribute__((always_inline)) void free_tree_as(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc, const bool pieces, const bool notes)
 {
     JSFreeNode stk[JS_TREE_STACK];
-    const bool pieces = rt->gcp.on && rt->drc_in_reconcile;     /* else it is all freed now: nobody would come back for the rest */
     int sp = 0, left = 64;
 
     for (;;) {
-        if (unlikely(--left == 0)) {
+        if (pieces && unlikely(--left == 0)) {
             left = 64;
-            if (pieces && gcp_over(rt) && gcp_tree_wait(rt, stk, sp, p, k))
+            if (gcp_over(rt) && gcp_tree_wait(rt, stk, sp, p, k))
                 return;                     /* the rest in a later piece */
         }
         JSShape *sh = p->shape;
@@ -15746,7 +15751,7 @@ static void free_tree_at(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc)
             }
             for (; i < n; i++, pr++) {
                 if (likely(!(pr->flags & JS_PROP_TMASK)))
-                    sp = free_tree_child(rt, p->prop[i].u.value, stk, sp, acc);
+                    sp = free_tree_child(rt, p->prop[i].u.value, stk, sp, acc, notes);
                 else
                     free_property(rt, &p->prop[i], pr->flags);
             }
@@ -15775,7 +15780,7 @@ static void free_tree_at(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc)
                         return;
                     if (k + 6 < m && JS_VALUE_HAS_REF_COUNT(e[k + 6]))
                         __builtin_prefetch(js_rc(JS_VALUE_GET_PTR(e[k + 6])), 1, 3);
-                    sp = free_tree_child(rt, e[k], stk, sp, acc);
+                    sp = free_tree_child(rt, e[k], stk, sp, acc, notes);
                     k++;
                 }
                 if (unlikely(k < m)) {
@@ -15806,6 +15811,19 @@ static void free_tree_at(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc)
         p = stk[--sp].p;
         k = stk[sp].k;
     }
+}
+static no_inline void free_tree_whole(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc) { free_tree_as(rt, p, k, acc, false, false); }
+static no_inline void free_tree_pieces(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc) { free_tree_as(rt, p, k, acc, true, false); }
+static no_inline void free_tree_noting(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc) { free_tree_as(rt, p, k, acc, rt->drc_in_reconcile, true); }
+/* The tests that only a collection in pieces needs are in versions of their own. Outside a reconcile it is all freed now: nobody would come back for the rest. */
+static inline void free_tree_at(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc)
+{
+    if (unlikely(rt->gcl.notes))
+        free_tree_noting(rt, p, k, acc);
+    else if (rt->gcp.on && rt->drc_in_reconcile)
+        free_tree_pieces(rt, p, k, acc);
+    else
+        free_tree_whole(rt, p, k, acc);
 }
 static inline void free_tree(JSRuntime *rt, JSObject *p, JSFreeAcc *acc) { free_tree_at(rt, p, 0, acc); }
 
@@ -16473,8 +16491,6 @@ static void js_drc_unpin_range(void *opaque, JSValue *regs, uint32_t nregs)
             void *ptr = JS_VALUE_GET_PTR(v);
             if (--JS_REF_COUNT(ptr) <= 0)
                 js_drc_zero(rt, v);
-            else if (rt->gcl.notes)
-                gcl_note(rt, v, GCL_BY_REG);        /* it lived because of this register, whose end no count tells */
         }
     }
 }
@@ -16913,7 +16929,6 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
             p = rt->zpark[i];
             JS_GC_IN_ZCT(p) = 0;
             if (JS_REF_COUNT(p) > 0 || unlikely(js_neverfree)) {
-                gcl_note(rt, JS_MKPTR(JS_TAG_OBJECT, p), GCL_BY_PARK);
                 DRC_ST(drc_st_resurrect);
 #ifdef QJS_DRC_STATS
                 drc_fate[drc_fate_slot(drc_zra[i])].res++;
@@ -16950,8 +16965,6 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
             DRC_ST(drc_st_resurrect);
             list_del(&p->link);
             JS_GC_IN_ZCT(p) = 0;   /* resurrected: no longer parked */
-            if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT)
-                gcl_note(rt, JS_MKPTR(JS_TAG_OBJECT, p), GCL_BY_PARK);
             if (JS_GC_NOTRACE(p))
                 list_add_tail(&p->link, &rt->gc_notrace_list);
             else
@@ -17517,8 +17530,9 @@ static void mark_prop_special(JSRuntime *rt, JSProperty *pr, JSShapeProperty *pr
     }
 }
 
+/* `code`: also the shape and the bytecode, which a search near suspects has no use for */
 static inline __attribute__((always_inline)) int
-mark_children_fast(JSRuntime *rt, JSGCObjectHeader *gp, JS_MarkFunc *mark_func)
+mark_children_as(JSRuntime *rt, JSGCObjectHeader *gp, JS_MarkFunc *mark_func, const bool code)
 {
     JSObject *p;
     JSShape *sh;
@@ -17538,7 +17552,8 @@ mark_children_fast(JSRuntime *rt, JSGCObjectHeader *gp, JS_MarkFunc *mark_func)
                  (p->class_id != JS_CLASS_OBJECT && p->class_id != JS_CLASS_ARRAY && p->class_id != JS_CLASS_BYTECODE_FUNCTION)))
         return 0;
     sh = p->shape;
-    mark_func(rt, &sh->header);
+    if (code)
+        mark_func(rt, &sh->header);
     prs = get_shape_prop(sh);
     for(i = 0; i < sh->prop_count; i++) {
         if (prs->atom != JS_ATOM_NULL) {
@@ -17568,7 +17583,8 @@ mark_children_fast(JSRuntime *rt, JSGCObjectHeader *gp, JS_MarkFunc *mark_func)
                         mark_func(rt, &vr->header);
                 }
             }
-            mark_func(rt, &b->header);
+            if (code)
+                mark_func(rt, &b->header);
         }
     } else if (p->class_id == JS_CLASS_ARRAY && JS_ARR_GENERIC(p)) {
         uint32_t n = js_array_held(p);
@@ -17579,6 +17595,8 @@ mark_children_fast(JSRuntime *rt, JSGCObjectHeader *gp, JS_MarkFunc *mark_func)
     }
     return 1;
 }
+
+static inline __attribute__((always_inline)) int mark_children_fast(JSRuntime *rt, JSGCObjectHeader *gp, JS_MarkFunc *mark_func) { return mark_children_as(rt, gp, mark_func, true); }
 
 static inline bool gc_cycle_plain(JSGCObjectHeader *gp);
 

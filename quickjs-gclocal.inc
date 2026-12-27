@@ -1,8 +1,8 @@
 /* Garbage in cycles is looked for where it can be, not in the whole heap (JS_SetGCLocal, with JS_SetGCPieces).
 
-   An object becomes garbage when the last reference from outside its cycle goes. A counted one is seen when it goes (gcl_drop). Registers and the nursery
-   count nothing: what a register names when the registers are released after a stop is a suspect again and again, and so is a parked object that
-   turns out to have a reference. So everything that can have become garbage is, or is reached from, a suspect.
+   An object becomes garbage when the last reference from outside its cycle goes. One that the heap or native code gives up is seen (gcl_drop), and what it
+   named is a suspect. One that a register gives up is not: no count tells it, and looking at all of them found next to nothing. That garbage is
+   left to the search of the whole heap. Nothing is noticed while little memory is in use (gcl_wake_mb).
    One search takes some suspects and what is near them, up to a limit that fits into a piece, and does a trial deletion among these members alone: the
    references members hold on one another are taken out of the counts, and what still has one is held from outside and lives, with all it reaches.
    This is right for any set of members, for what is no member counts as a holder. It is one stop, so the program changes nothing meanwhile.
@@ -414,7 +414,7 @@ static no_inline void gcl_gather(JSRuntime *rt)
         rt->gcl.m[i].first = GCL_NONE;
         if (unlikely(!gcl_is_small(rt->gcl.m[i].p)))
             rt->gcl.out[i] += GCL_HELD;         /* the search of the whole heap may find it */
-        else if (!mark_children_fast(rt, rt->gcl.m[i].p, gcl_ref))
+        else if (!mark_children_as(rt, rt->gcl.m[i].p, gcl_ref, false))
             mark_children(rt, rt->gcl.m[i].p, gcl_ref);
         i++;
     }
@@ -516,7 +516,6 @@ static no_inline void gcl_search(JSRuntime *rt)
 static void gcl_stats(JSRuntime *rt)
 {
     int i;
-
     for (i = 0; i < GCL_WAYS; i++)
         fprintf(stderr, "gc way %d: %" PRIu64 " of %" PRIu64 " were garbage, passed over %u of each\n", i, rt->gcl.st_way[i][1], rt->gcl.st_way[i][0], rt->gcl.way[i].skip);
     fprintf(stderr, "gc local: suspects %" PRIu64 " searches %" PRIu64 " seeds %" PRIu64 " members %" PRIu64 " garbage %" PRIu64 " whole-heap searches %" PRIu64
@@ -540,6 +539,28 @@ int JS_SetGCLocal(JSRuntime *rt, bool on)
     rt->gcl.notes = on && (!rt->gcl.fixed || atoi(js_env("QJS_GC_NOTES")) != 0);
     if (js_env("QJS_GC_GROW"))
         gcp_grow = atoi(js_env("QJS_GC_GROW"));
+    if (js_env("QJS_GC_FLOOR"))
+        gcp_floor = atoi(js_env("QJS_GC_FLOOR"));
+    if (js_env("QJS_GC_BOUND"))
+        gcp_bound = atoi(js_env("QJS_GC_BOUND"));
+    if (js_env("QJS_GC_SHARE") && atoi(js_env("QJS_GC_SHARE")) > 0)
+        gcp_share = atoi(js_env("QJS_GC_SHARE"));
+    if (js_env("QJS_GC_LGROW"))
+        gcl_lgrow = atoi(js_env("QJS_GC_LGROW"));
+    if (js_env("QJS_GC_LFLOOR"))
+        gcl_lfloor = atoi(js_env("QJS_GC_LFLOOR"));
+    if (js_env("QJS_GC_WPCT"))
+        gcl_wake_pct = atoi(js_env("QJS_GC_WPCT"));
+    if (js_env("QJS_GC_WMB"))
+        gcl_wake_mb = atoi(js_env("QJS_GC_WMB"));
+    if (js_env("QJS_GC_START"))
+        gcl_start = atoi(js_env("QJS_GC_START"));
+    if (!rt->gcl.fixed && gcl_start == 0 && gcp_check_on <= 0)
+        rt->gcl.notes = false;
+    if (js_env("QJS_GC_IDLE"))
+        gcp_idle_max = atoi(js_env("QJS_GC_IDLE"));
+    if (js_env("QJS_GC_RUSH"))
+        gcp_rush = atoi(js_env("QJS_GC_RUSH"));
     if (!on) {
         gcp_finish(rt);
         gcl_forget(rt);

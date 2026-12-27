@@ -104,6 +104,18 @@ static JSValue heap_bytes(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     return JS_NewInt64(ctx, JS_GetMallocSize(JS_GetRuntime(ctx)));
 }
 
+// mode(us, local): collections in pieces of so many microseconds, 0 for none, and the search near suspects on or off, or as it is without `local`
+static JSValue gc_mode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    int32_t us;
+
+    if (JS_ToInt32(ctx, &us, argv[0]))
+        return JS_EXCEPTION;
+    JS_SetGCPieces(rt, us);
+    return JS_NewInt32(ctx, JS_IsUndefined(argv[1]) ? 0 : JS_SetGCLocal(rt, JS_ToBool(ctx, argv[1])));
+}
+
 /* What the memory of the process holds now, in bytes: [in use, of it live, resident, then live by kind: objects, properties outside of
    them, shapes, strings, functions, all blocks]. Runs a full collection, so it comes after everything that is measured. */
 static JSValue heap_split(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
@@ -141,6 +153,7 @@ static const JSCFunctionListEntry dom_funcs[] = {
     JS_CFUNC_DEF("create", 0, dom_create), JS_CFUNC_DEF("add", 2, dom_add), JS_CFUNC_DEF("set", 3, dom_set), JS_CFUNC_DEF("at", 2, dom_at),
     JS_CFUNC_DEF("hold", 1, dom_hold), JS_CFUNC_DEF("peakKB", 0, peak_kb), JS_CFUNC_DEF("heap", 0, heap_bytes),
     JS_CFUNC_DEF("split", 0, heap_split),
+    JS_CFUNC_DEF("mode", 2, gc_mode),
 };
 
 static JSContext *new_context(JSRuntime *rt)

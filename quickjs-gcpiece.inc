@@ -331,6 +331,17 @@ static void gcp_give_up(JSRuntime *rt)
     }
 }
 
+static int gcp_floor = 8;       /* in MB: what the heap has to grow by besides that */
+static int gcp_bound = 100;     /* in percent: a heap so much larger than what was in use after the last search is searched whatever time that takes */
+static int gcp_share = 16;      /* else the searches have one part in so many of the time */
+static int gcl_lgrow = 12;      /* in percent: the suspects ask for a reconcile when so much more is in use than after they were last looked at */
+static int gcl_lfloor = 4;      /* ... and so many MB */
+static int gcl_wake_pct = 25;   /* suspects are noticed again when so many percent more is in use than when that ended (QJS_GC_WPCT) */
+static int gcl_wake_mb = 32;    /* ... and so many MB (QJS_GC_WMB) */
+static int gcl_start = 0;       /* they are noticed from the start; 0: when the heap has grown like that (QJS_GC_START) */
+static int gcp_idle_max = 2;    /* so many times at most is that doubled, while searches find little */
+static int gcp_rush = 2;        /* a search has three quarters of the time or more once the heap has grown by 1/2^this since it began */
+
 /* How the search gets on, for whoever tunes it (QJS_GC_PHASES). */
 static void gcp_tell(JSRuntime *rt, const char *what)
 {
@@ -639,7 +650,7 @@ static void gcp_step1(JSRuntime *rt)
                 rt->gc_pending = false;
                 js_gc_rearm_pace(rt, rt->gcp.heap0, rt->malloc_state.malloc_size);
                 /* what was made meanwhile may be garbage already: the next search is due by what this one left of the heap it began with */
-                rt->gcp.idle = rt->gcp.freed >= rt->gcp.heap0 >> 4 ? 0 : rt->gcp.idle < 2 ? rt->gcp.idle + 1 : 2;
+                rt->gcp.idle = rt->gcp.freed >= rt->gcp.heap0 >> 4 ? 0 : rt->gcp.idle < gcp_idle_max ? rt->gcp.idle + 1 : gcp_idle_max;
                 gcl_consider(rt, rt->gcp.freed >= rt->gcp.heap0 >> 3);
                 if (rt->gcl.on)
                     rt->gc_full_after = rt->gcp.heap0 > rt->gcp.freed ? rt->gcp.heap0 - rt->gcp.freed : 0;
@@ -752,6 +763,8 @@ static void gcp_dead_free(JSRuntime *rt)
    nursery counts nothing of what it holds: so nothing is freed in pieces anywhere else. */
 static void gcp_in_reconcile(JSRuntime *rt)
 {
+    uint64_t t;
+
     if (gcp_busy(rt))
         gcp_dead_free(rt);
     if (rt->gcp.phase == GCP_T0) {
@@ -761,16 +774,20 @@ static void gcp_in_reconcile(JSRuntime *rt)
     rt->drc_in_reconcile = 0;
     if (rt->malloc_state.malloc_size > rt->gcl.st_peak)
         rt->gcl.st_peak = rt->malloc_state.malloc_size;
+    t = js_cycles();
     /* by turns: neither search waits for the other to end */
     if (rt->gcp.phase >= GCP_FREE && (rt->gcl.st_n & 1))
         gcp_step(rt);
     while (gcl_work(rt) && gcp_able(rt) && !gcp_over(rt))
         gcl_search(rt);
+    if (rt->gcl.sus_n - rt->gcl.later_n < 500 || rt->malloc_state.malloc_size < rt->gcl.base)
+        rt->gcl.base = rt->malloc_state.malloc_size;
     gcl_rest(rt);
     while (rt->gcp.phase >= GCP_FREE && !gcp_over(rt))
         gcp_step(rt);
+    rt->gcp.spent += js_cycles() - t;
     /* the heap grows although little was found: it is tried again, for the garbage may have come since */
-    if (rt->gcl.on && !rt->gcl.notes && !rt->gcl.fixed && rt->malloc_state.malloc_size > rt->gcl.slept + (rt->gcl.slept >> 2) + ((size_t)4 << 20))
+    if (rt->gcl.on && !rt->gcl.notes && !rt->gcl.fixed && rt->malloc_state.malloc_size > rt->gcl.slept + rt->gcl.slept / 100 * (size_t)gcl_wake_pct + ((size_t)gcl_wake_mb << 20))
         gcl_wake(rt);
     if (gcp_due(rt))
         gcp_start(rt);
@@ -788,19 +805,20 @@ static bool gcp_quiet(JSRuntime *rt)
 static no_inline void gcp_piece(JSRuntime *rt, uint64_t cycles)
 {
     GC_TRACE(rt, GT_PIECE);
-    uint64_t t = js_cycles();
+    uint64_t t;
 
     rt->gcp.deadline = js_cycles() + cycles;
     rt->gcp.turn = !rt->gcp.turn;
-    if (gcp_busy(rt) || rt->gcp.phase == GCP_T0 || rt->gcp.phase >= GCP_FREE || rt->gcp.phase == GCP_IDLE || (rt->gcp.turn && gcl_work(rt))) {
+    if (gcp_busy(rt) || rt->gcp.phase == GCP_T0 || rt->gcp.phase >= GCP_FREE || rt->gcp.phase == GCP_IDLE || (rt->gcp.turn && gcl_want(rt))) {
         js_drc_reconcile(rt);               /* and gcp_in_reconcile */
     } else if (likely(js_drc_pin(rt))) {
+        t = js_cycles();
         gcp_step(rt);
+        rt->gcp.spent += js_cycles() - t;
         js_drc_unpin(rt);
     }
     gcp_note(rt);
     rt->gcp.last = js_cycles();
-    rt->gcp.spent += rt->gcp.last - t;
 }
 
 /* At a poll: a piece, when the program has had its share of the time since the last stop. A heap that grows on takes some of the share away. */
@@ -808,8 +826,8 @@ static no_inline void gcp_poll(JSRuntime *rt)
 {
     uint64_t t = js_cycles(), slice = rt->gcp.slice, gap = slice * 3;
 
-    if (rt->gcl.on && rt->gcp.phase != GCP_IDLE && rt->malloc_state.malloc_size > rt->gcp.heap0 + (rt->gcp.heap0 >> 4))
-        gap = rt->malloc_state.malloc_size > rt->gcp.heap0 + (rt->gcp.heap0 >> 2) ? slice / 4 : slice;
+    if (rt->gcl.on && rt->gcp.phase != GCP_IDLE && rt->malloc_state.malloc_size > rt->gcp.heap0 + (rt->gcp.heap0 >> (2 + gcp_rush)))
+        gap = rt->malloc_state.malloc_size > rt->gcp.heap0 + (rt->gcp.heap0 >> gcp_rush) ? slice / 4 : slice;
     else if (rt->gcp.phase != GCP_IDLE && rt->malloc_state.malloc_size > rt->gcp.heap0 + (rt->gcp.heap0 >> 1))
         gap = rt->malloc_state.malloc_size > rt->gcp.heap0 * 2 ? slice / 2 : slice;
     else if (rt->gcp.dead_n - rt->gcp.dead_at > 200000 || rt->gcl.sus_n - rt->gcl.later_n > 20000)
@@ -832,6 +850,24 @@ static void gcp_full(JSRuntime *rt)
 
 /* Is it time for the next search? When the heap has grown by half since the end of the last one, and the searches have had less than a sixteenth of the
    time; or when it has doubled. */
+static inline bool gcp_has_time(JSRuntime *rt) { return rt->gcp.spent < (js_cycles() - rt->gc_t0) / gcp_share; }
+
+/* Whether there is time to look at suspects: the searches have not had their share, or the heap is far above what was in use after the last search of it. */
+static no_inline bool gcl_allowed(JSRuntime *rt)
+{
+    size_t after = rt->gc_full_after;
+
+    return gcp_check_on > 0 || rt->gcp.ending || gcp_has_time(rt) ||
+        rt->malloc_state.malloc_size >= after + after / 100 * (size_t)gcp_bound + ((size_t)gcp_floor << 20);
+}
+
+/* Whether so much more is in use than when the suspects were last all looked at that they are not to wait for the next reconcile. */
+static no_inline bool gcl_grown(JSRuntime *rt)
+{
+    return gcp_check_on > 0 || rt->gcp.ending ||
+        rt->malloc_state.malloc_size > rt->gcl.base + rt->gcl.base / 100 * (size_t)gcl_lgrow + ((size_t)gcl_lfloor << 20);
+}
+
 static bool gcp_due(JSRuntime *rt)
 {
     size_t size = rt->malloc_state.malloc_size, after = rt->gc_full_after, floor = (size_t)8 << 20;
@@ -841,11 +877,12 @@ static bool gcp_due(JSRuntime *rt)
     if (unlikely(gcp_check_on > 0))
         return true;            /* a test wants one open at all times */
     if (rt->gcl.on) {           /* the small garbage is found without it, so what grows is alive or a large piece of garbage */
-        size_t grow = after / 100 * (size_t)gcp_grow << rt->gcp.idle;
+        size_t grow = after / 100 * (size_t)gcp_grow << rt->gcp.idle, bound = after / 100 * (size_t)gcp_bound;
 
-        if (size < after + grow + floor)
+        floor = (size_t)gcp_floor << 20;
+        if (size < after + (grow < bound ? grow : bound) + floor)
             return false;
-        return size >= after + 2 * grow + floor || rt->gcp.spent < (js_cycles() - rt->gc_t0) / 16;
+        return size >= after + bound + floor || gcp_has_time(rt);
     }
     if (size < after + (after >> 1) + floor)
         return false;
@@ -873,8 +910,10 @@ int JS_SetGCPieces(JSRuntime *rt, int us)
     if (us < 0 || (us == 0 && !rt->gcp.on))
         return us < 0 ? -1 : 0;
 #if QJS_DRC
-    if (us == 0)
+    if (us == 0) {
+        JS_SetGCLocal(rt, false);           /* else suspects would be noticed that nobody looks at */
         gcp_finish(rt);
+    }
     rt->gcp.on = us != 0;
     rt->gcp.slice = (uint64_t)us * 3000;
     return 0;
