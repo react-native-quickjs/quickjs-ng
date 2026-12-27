@@ -347,6 +347,18 @@ if(QJS_PACKED_RELOCS)
     endif()
     target_link_options(qjs PUBLIC "LINKER:-z,pack-relative-relocs")
 endif()
+# A release build by Clang leaves out what nothing calls. The options for linking are for the engine's own programs, and for the engine as a shared
+# library: a program that links the static one chooses for itself (QJS_SMALL chooses for it).
+set(QJS_LINK_UNUSED "")
+if(CMAKE_C_COMPILER_ID MATCHES "Clang" AND NOT MSVC AND NOT QJS_SMALL AND CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android|Darwin|iOS)$")
+    target_compile_options(qjs PRIVATE "$<$<CONFIG:Release>:-ffunction-sections;-fdata-sections>")
+    if(APPLE)
+        set(QJS_LINK_UNUSED "$<$<CONFIG:Release>:LINKER:-dead_strip>")
+    else()
+        set(QJS_LINK_UNUSED "$<$<CONFIG:Release>:LINKER:--gc-sections>")
+    endif()
+    target_link_options(qjs PRIVATE "${QJS_LINK_UNUSED}")
+endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/profile.cmake")
 if(QJS_PROFILE_RECORD)
     qjs_record_profile(qjs)
@@ -549,6 +561,10 @@ add_executable(lre-test
     libunicode.c
 )
 target_compile_definitions(lre-test PRIVATE ${qjs_defines})
+
+foreach(program qjsc qjs_exe api-test embed-test)
+    target_link_options(${program} PRIVATE "${QJS_LINK_UNUSED}")
+endforeach()
 
 include(modules/modules.cmake)
 
