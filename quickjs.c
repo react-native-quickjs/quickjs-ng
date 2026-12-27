@@ -25576,6 +25576,21 @@ static JSValue JS_GetGlobalVar(JSContext *ctx, JSAtom prop,
         }
     }
  slow:
+    /* the get of a proxy does not say whether there is such a property */
+    for (p = JS_VALUE_GET_OBJ(ctx->global_obj)->shape->proto; p != NULL; p = p->shape->proto) {
+        if (unlikely(p->class_id == JS_CLASS_PROXY)) {
+            int i, ret;
+
+            for (i = 0; i < 2; i++) {   /* HasBinding and GetBindingValue */
+                ret = JS_HasProperty(ctx, ctx->global_obj, prop);
+                if (ret < 0)
+                    return JS_EXCEPTION;
+                if (!ret)
+                    return throw_ref_error ? JS_ThrowReferenceErrorNotDefined(ctx, prop) : JS_UNDEFINED;
+            }
+            break;
+        }
+    }
     return JS_GetPropertyInternal(ctx, ctx->global_obj, prop,
                                  ctx->global_obj, throw_ref_error);
 }
