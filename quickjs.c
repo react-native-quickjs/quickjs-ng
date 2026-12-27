@@ -64680,6 +64680,13 @@ static inline void emit_at(JSParseState *s, int line, int col)
 #define JS_EMIT_AT(s, line, col) ((void)0)
 #endif
 
+/* Is it a text that a debugger evaluates, where private names mean those of any object? (JS_SetDebugPrivateNames) */
+#if JS_ENABLE_DEBUGGER
+#define JS_DEBUG_TEXT(s) ((s)->ctx->rt->debug_names)
+#else
+#define JS_DEBUG_TEXT(s) false
+#endif
+
 static void emit_source_loc(JSParseState *s)
 {
     emit_source_loc_at(s, s->token.line_num, s->token.col_num);
@@ -69788,7 +69795,8 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
         JS_EXPR_AT(s, at_line, at_col);
         break;
     case TOK_NULL:
-        emit_source_loc(s);
+        if (!JS_DEBUG_TEXT(s)) /* a literal has no place in V8 */
+            emit_source_loc(s);
         if (next_token(s))
             return -1;
         emit_op(s, OP_null);
@@ -69859,7 +69867,8 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     s->await_end = s->last_ptr;
 #endif
             do_get_var:
-                emit_source_loc_at(s, identifier_line_num, identifier_col_num);
+                if (name != JS_ATOM_undefined || !JS_DEBUG_TEXT(s))
+                    emit_source_loc_at(s, identifier_line_num, identifier_col_num);
                 emit_op(s, OP_scope_get_var);
                 emit_own_atom(s, name);
                 emit_scope(s, s->cur_func->scope_level);
@@ -70578,6 +70587,10 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
             if (get_lvalue(s, &opcode, &scope, &name, &label, NULL, true, op))
                 return -1;
             emit_op(s, OP_dec + op - TOK_DEC);
+            if (JS_DEBUG_TEXT(s) && opcode == OP_scope_get_private_field) {
+                s->cur_func->source_loc_pos = -1; /* also when the read has the same place, which can be dropped */
+                emit_source_loc_at(s, s->last_line_num, s->last_col_num);
+            }
             put_lvalue(s, opcode, scope, name, label, PUT_LVALUE_KEEP_TOP,
                        false);
         }
@@ -78155,10 +78168,10 @@ static int resolve_scope_private_field1(JSContext *ctx,
     return idx;
 }
 
-/* return 0 if OK or -1 if the private field could not be resolved */
+/* return 0 if OK or -1 if the private field could not be resolved. `line_num` and `col_num`: the place that was noted last */
 static int resolve_scope_private_field(JSContext *ctx, JSFunctionDef *s,
                                        JSAtom var_name, int scope_level, int op,
-                                       DynBuf *bc)
+                                       DynBuf *bc, uint32_t line_num, uint32_t col_num)
 {
     int idx, var_kind;
     bool is_ref;
@@ -78170,6 +78183,10 @@ static int resolve_scope_private_field(JSContext *ctx, JSFunctionDef *s,
         JSValue f;
 
         JS_FreeValue(ctx, JS_GetException(ctx));
+        /* as in V8 a mistake of such a read has the place of what stands before it */
+        if ((op == OP_scope_get_private_field || op == OP_scope_get_private_field2) && bc->size >= 9 && bc->buf[bc->size - 9] == OP_source_loc &&
+            get_u32(bc->buf + bc->size - 8) == line_num && get_u32(bc->buf + bc->size - 4) == col_num)
+            bc->size -= 9;
         /* f(object, name), f(object, value, name) or f(name, object), the last for `#name in object` */
         f = JS_NewCFunctionMagic(ctx, js_debug_private, "", 3, JS_CFUNC_generic_magic, op == OP_scope_put_private_field ? 1 : op == OP_scope_in_private_field ? 2 : 0);
         if (JS_IsException(f))
@@ -79162,7 +79179,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
                 int ret;
                 var_name = get_u32(bc_buf + pos + 1);
                 scope = get_u32(bc_buf + pos + 5);
-                ret = resolve_scope_private_field(ctx, s, var_name, scope, op, &bc_out);
+                ret = resolve_scope_private_field(ctx, s, var_name, scope, op, &bc_out, line_num, col_num);
                 if (ret < 0)
                     goto fail;
                 JS_FreeAtom(ctx, var_name);
