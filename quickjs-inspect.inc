@@ -209,6 +209,7 @@ static size_t insp_fn_name(JSRuntime *rt, JSObject *p, char *buf, size_t max)
 }
 
 static JSAsyncFunctionState *insp_generator(JSObject *p);
+static void insp_code_place(JSRuntime *rt, const JSFunctionBytecode *b, int *line, int *col);
 
 /* What an object is an instance of, as far as it can be told without running code. */
 static size_t insp_class_name(JSRuntime *rt, JSObject *p, char *buf, size_t max)
@@ -388,7 +389,6 @@ static void prof_free_nodes(JSRuntime *rt, ProfNode *root)
 
 static uint32_t js_script_id(const JSFunctionBytecode *b) { return b->script_id; }
 
-/* The stack as it is, innermost first; at most `max` frames. */
 /* The stack, innermost first. Without `natives` only what is written in JavaScript. */
 static int prof_walk(JSContext *ctx, ProfFrame *out, int max, bool natives)
 {
@@ -422,13 +422,19 @@ static int prof_walk(JSContext *ctx, ProfFrame *out, int max, bool natives)
         } else {
             int col;
 
-            insp_atom(rt, f->name, sizeof(f->name), b->func_name);
+            /* a method, an accessor or a function in a variable is named by its closure */
+            JSAtom name = insp_code_name(rt, b);
+
+            if (name != JS_ATOM_NULL || fr.at.sf == NULL || JS_VALUE_GET_TAG(fr.at.sf->cur_func) != JS_TAG_OBJECT ||
+                insp_fn_name(rt, JS_VALUE_GET_OBJ(fr.at.sf->cur_func), f->name, sizeof(f->name)) == 0)
+                insp_atom(rt, f->name, sizeof(f->name), name);
             if (strcmp(f->name, "<eval>") == 0)
                 strcpy(f->name, "(anonymous)");
             f->file = b->filename;
             f->script = js_script_id(b);
             f->line = b->line_num;
             f->col = b->col_num;
+            insp_code_place(rt, b, &f->line, &f->col);
             f->at = js_debug_frame_line(ctx, &fr, &col);
         }
         n++;
@@ -2801,6 +2807,25 @@ static JSDebugFnInfo *insp_info(JSRuntime *rt, const JSFunctionBytecode *b)
     return rt->debug_infos.count ? rt->debug_infos.tab[insp_info_slot(rt, b)] : NULL;
 }
 
+/* The name of a function of which only the code is known, or JS_ATOM_NULL. */
+static JSAtom insp_code_name(JSRuntime *rt, const JSFunctionBytecode *b)
+{
+    const JSDebugFnInfo *f = b->func_name == JS_ATOM_NULL ? insp_info(rt, b) : NULL;
+
+    return f != NULL ? f->name : b->func_name;
+}
+
+/* Where V8 says that a function is, which is at its parameters. Unchanged if that is not known. */
+static void insp_code_place(JSRuntime *rt, const JSFunctionBytecode *b, int *line, int *col)
+{
+    const JSDebugFnInfo *f = insp_info(rt, b);
+
+    if (f != NULL && f->start_line != 0) {
+        *line = f->start_line;
+        *col = f->start_col;
+    }
+}
+
 static bool insp_info_add(JSRuntime *rt, JSDebugFnInfo *f)
 {
     if ((rt->debug_infos.count + 1) * 4 > rt->debug_infos.size * 3) {
@@ -3289,7 +3314,7 @@ static void js_debug_keep_scopes(JSContext *ctx, const JSFunctionDef *fd, JSFunc
         memcpy(f->caught_calls, fd->caught_calls, fd->caught_count * sizeof(*f->caught_calls));
         f->caught_count = fd->caught_count;
     }
-    f->name = JS_DupAtom(ctx, b->func_name != JS_ATOM_NULL ? b->func_name : insp_ctor_class_name(ctx->rt, fd));
+    f->name = JS_DupAtom(ctx, b->func_name != JS_ATOM_NULL ? b->func_name : fd->debug_name != JS_ATOM_NULL ? fd->debug_name : insp_ctor_class_name(ctx->rt, fd));
     f->nscopes = fd->scope_count;
     for (i = 0; i < fd->scope_count; i++)
         f->scopes[i] = (struct InspScope){ fd->scopes[i].parent, fd->scopes[i].line, fd->scopes[i].col, fd->scopes[i].end_line,

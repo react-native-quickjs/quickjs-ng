@@ -1368,3 +1368,17 @@ TEST_F(CDPHostTest, APrototypeIsNoInstanceOfItsClass) {
   const std::string m = ask(R"J({"id":1,"method":"Runtime.evaluate","params":{"expression":"class A {}; class B extends A {}; [A.prototype, B.prototype, new B, Map.prototype]","generatePreview":true}})J");
   EXPECT_NE(m.find(R"J("value":"Object"},{"name":"1","type":"object","value":"A"},{"name":"2","type":"object","value":"B"},{"name":"3","type":"object","value":"Map"})J"), std::string::npos) << m;
 }
+
+TEST_F(CDPHostTest, FunctionsWithoutANameInTheirCodeHaveOneInReports) {
+  ask(R"J({"id":1,"method":"Debugger.enable"})J");
+  ask(R"J({"id":2,"method":"Profiler.enable"})J");
+  ask(R"J({"id":3,"method":"Profiler.startPreciseCoverage","params":{"callCount":true}})J");
+  run("class K { method() {} get acc() { return 1 } set acc(v) {} static st() {} #priv() {} call() { this.#priv() } arrow = () => 1 }\n"
+      "const o = { lit() {}, prop: function () {}, arr: () => 1, get g() { return 1 } };\n"
+      "o.later = function () {}; o.deep = {}; o . deep.er = () => 1; function Foo() { this.x = function () {} } Foo.prototype.bar = function () {};\n"
+      "const k = new K; k.method(); k.acc; k.acc = 1; K.st(); k.call(); k.arrow(); o.lit(); o.prop(); o.arr(); o.g; o.later(); o.deep.er();\n"
+      "const f = new Foo; f.x(); f.bar(); [1].map(() => 2);");
+  const std::string m = ask(R"J({"id":4,"method":"Profiler.takePreciseCoverage"})J");
+  for (const char *name : {"method", "get acc", "set acc", "st", "#priv", "call", "arrow", "lit", "prop", "arr", "get g", "o.later", "o.deep.er", "Foo.x", "Foo.bar", ""})
+    EXPECT_NE(m.find(std::string("\"functionName\":\"") + name + "\""), std::string::npos) << name << "\n" << m;
+}
