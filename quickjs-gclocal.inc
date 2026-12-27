@@ -276,6 +276,38 @@ static void gcl_judge(JSRuntime *rt)
     }
 }
 
+/* A search of the whole heap is over, and found much garbage or not. If much, some of it can be found sooner and for less, near suspects. */
+static void gcl_consider(JSRuntime *rt, bool much)
+{
+    if (!rt->gcl.on || rt->gcl.notes || rt->gcl.fixed || !much)
+        return;
+    if (rt->gcl.rest != 0) {
+        rt->gcl.rest--;
+        return;
+    }
+    memset(rt->gcl.way, 0, sizeof(rt->gcl.way));
+    rt->gcl.seen = rt->gcl.found = 0;
+    rt->gcl.notes = true;
+}
+
+/* Of what was looked at near suspects less than an eighth was garbage: that costs more than it brings. */
+static void gcl_rest(JSRuntime *rt)
+{
+    if (!rt->gcl.notes || rt->gcl.fixed || rt->gcl.seen < 30000)
+        return;
+    if (rt->gcl.found < rt->gcl.seen / 8) {
+        rt->gcl.notes = false;
+        rt->gcl.rest = rt->gcl.nap;
+        rt->gcl.nap = rt->gcl.nap < 8 ? rt->gcl.nap * 2 + 1 : 15;
+        gcl_forget(rt);
+        return;
+    }
+    if (rt->gcl.seen >= 300000) {
+        rt->gcl.nap = 0;
+        rt->gcl.seen = rt->gcl.found = 0;
+    }
+}
+
 static void gcl_search(JSRuntime *rt)
 {
     GC_TRACE(rt, GT_YOUNG);
@@ -370,6 +402,8 @@ static void gcl_search(JSRuntime *rt)
     rt->gcl.st_n++;
     rt->gcl.st_members += rt->gcl.n;
     rt->gcl.st_dead += dead;
+    rt->gcl.seen += rt->gcl.n;
+    rt->gcl.found += dead;
     t = js_cycles() - t;
     /* half a piece is for the next search */
     if (rt->gcl.n >= limit || t > rt->gcp.slice) {
@@ -390,8 +424,8 @@ static void gcl_stats(JSRuntime *rt)
     for (i = 0; i < GCL_WAYS; i++)
         fprintf(stderr, "gc way %d: %" PRIu64 " of %" PRIu64 " were garbage, passed over %u of each\n", i, rt->gcl.st_way[i][1], rt->gcl.st_way[i][0], rt->gcl.way[i].skip);
     fprintf(stderr, "gc local: suspects %" PRIu64 " searches %" PRIu64 " seeds %" PRIu64 " members %" PRIu64 " garbage %" PRIu64 " whole-heap searches %" PRIu64
-            " cut %" PRIu64 " shells %" PRIu64 " most in use %zu; now suspects %u later %u limit %u phase %d busy %d\n", rt->gcl.st_sus, rt->gcl.st_n, rt->gcl.st_seeds, rt->gcl.st_members, rt->gcl.st_dead, rt->gcl.st_full, rt->gcl.st_cut, rt->gcl.st_shells, rt->gcl.st_peak,
-            rt->gcl.sus_n, rt->gcl.later_n, rt->gcl.limit, rt->gcp.phase, gcp_busy(rt));
+            " cut %" PRIu64 " shells %" PRIu64 " most in use %zu; now noticing %d suspects %u later %u limit %u phase %d busy %d\n", rt->gcl.st_sus, rt->gcl.st_n, rt->gcl.st_seeds, rt->gcl.st_members, rt->gcl.st_dead, rt->gcl.st_full, rt->gcl.st_cut, rt->gcl.st_shells, rt->gcl.st_peak,
+            rt->gcl.notes, rt->gcl.sus_n, rt->gcl.later_n, rt->gcl.limit, rt->gcp.phase, gcp_busy(rt));
 }
 
 int JS_SetGCLocal(JSRuntime *rt, bool on)
@@ -406,6 +440,10 @@ int JS_SetGCLocal(JSRuntime *rt, bool on)
             gcl_hub = atoi(js_env("QJS_GC_HUB"));
     }
     rt->gcl.on = on;
+    rt->gcl.fixed = js_env("QJS_GC_NOTES") != NULL;
+    rt->gcl.notes = on && (!rt->gcl.fixed || atoi(js_env("QJS_GC_NOTES")) != 0);
+    if (js_env("QJS_GC_GROW"))
+        gcp_grow = atoi(js_env("QJS_GC_GROW"));
     if (!on) {
         gcp_finish(rt);
         gcl_forget(rt);

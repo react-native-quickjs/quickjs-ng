@@ -58,10 +58,58 @@ static bool gcp_gone(JSRuntime *rt, const void *p)
     return rt->gcp.phase >= GCP_RESTORE && (JS_GC_ENROLLED(p) || JS_GC_MARK(p));
 }
 
-static void gcp_reach(JSRuntime *rt, JSGCObjectHeader *c)
+/* The target of a reference is in memory that is cold, and so is its place in the table, which only the target knows. So both are asked for ahead: a
+   reference is looked at when 32 more have been found, or at the end of the step (gcp_flush). Returns that one, or NULL. */
+static inline JSGCObjectHeader *gcp_ahead(JSRuntime *rt, JSGCObjectHeader *c)
+{
+    uint32_t n = rt->gcp.ahead_n++;
+    JSGCObjectHeader *a = rt->gcp.ahead[(n + 16) & 31], *old = rt->gcp.ahead[n & 31];
+
+    __builtin_prefetch(js_rc(c), 1);
+    rt->gcp.ahead[n & 31] = c;
+    if (a != NULL && JS_GC_ENROLLED(a))
+        __builtin_prefetch(gcp_member(rt, gcp_index(a)), 1);
+    return old;
+}
+
+static inline void gcp_reach_now(JSRuntime *rt, JSGCObjectHeader *c)
 {
     if (JS_GC_ENROLLED(c))
         gcp_touch(rt, c);
+}
+
+static inline void gcp_edge_now(JSRuntime *rt, JSGCObjectHeader *c)
+{
+    if (JS_GC_ENROLLED(c))
+        gcp_member(rt, gcp_index(c))->ext--;
+}
+
+/* Before the program goes on, before anything is freed, and when the search turns from one kind of reference to the other. */
+static void gcp_flush(JSRuntime *rt, bool edges)
+{
+    int i;
+
+    if (rt->gcp.ahead_n == 0)
+        return;
+    rt->gcp.ahead_n = 0;
+    for (i = 0; i < 32; i++) {
+        JSGCObjectHeader *c = rt->gcp.ahead[i];
+
+        if (c == NULL)
+            continue;
+        rt->gcp.ahead[i] = NULL;
+        if (edges)
+            gcp_edge_now(rt, c);
+        else
+            gcp_reach_now(rt, c);
+    }
+}
+
+static void gcp_reach(JSRuntime *rt, JSGCObjectHeader *c)
+{
+    c = gcp_ahead(rt, c);
+    if (c != NULL)
+        gcp_reach_now(rt, c);
 }
 
 /* Give a count of `p` back, whatever `p` is. */
@@ -71,6 +119,7 @@ static void gcp_unhold(JSRuntime *rt, JSGCObjectHeader *p)
         JS_REF_COUNT(p)--;
         return;
     }
+    gcp_flush(rt, false);
     switch (JS_GC_TYPE(p)) {
     case JS_GC_OBJ_TYPE_JS_OBJECT:
         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, p));
@@ -203,6 +252,7 @@ static no_inline void gcp_leave(JSRuntime *rt, void *obj)
     else if (!JS_GC_MARK(p))
         return;
     gcp_reach_all(rt, p);
+    gcp_flush(rt, false);
     gcp_back(rt, p);
 }
 
@@ -214,8 +264,9 @@ static no_inline void gcp_big_leave(JSRuntime *rt, void *p)
 
 static void gcp_edge_out(JSRuntime *rt, JSGCObjectHeader *c)
 {
-    if (JS_GC_ENROLLED(c))
-        gcp_member(rt, gcp_index(c))->ext--;
+    c = gcp_ahead(rt, c);
+    if (c != NULL)
+        gcp_edge_now(rt, c);
 }
 
 /* Whether the search for garbage in cycles can run in pieces here: not where the host or WebAssembly take part in a collection. */
@@ -350,6 +401,7 @@ static void gcp_check(JSRuntime *rt)
     for (i = 0; i < rt->gcp.n; i++)
         if (gcp_member(rt, i)->p != NULL)
             mark_children(rt, gcp_member(rt, i)->p, gcp_edge_out);
+    gcp_flush(rt, true);
     for (i = 0; i < rt->gcp.n; i++) {
         GCMember *m = gcp_member(rt, i);
 
@@ -445,12 +497,10 @@ static void gcp_table_free(JSRuntime *rt)
 }
 
 /* The search and the freeing go on until the time is over. */
-static void gcp_step(JSRuntime *rt)
+static void gcl_consider(JSRuntime *rt, bool much);
+static void gcp_step1(JSRuntime *rt)
 {
     uint32_t k = 0;
-
-    if (unlikely(!gcp_able(rt)))
-        gcp_give_up(rt);
     while (rt->gcp.phase != GCP_IDLE && rt->gcp.phase != GCP_T0) {
         if (rt->gcp.phase == GCP_FREE && k != 0)
             return;                         /* that is done by gcp_in_reconcile */
@@ -458,10 +508,22 @@ static void gcp_step(JSRuntime *rt)
             return;
         GC_TRACE_LOOKED(1);
         if (rt->gcp.big_i != 0) {
+            if (!rt->gcp.big_edges)
+                gcp_flush(rt, rt->gcp.edges);
+            rt->gcp.edges = rt->gcp.big_edges;
             gcp_big_next(rt);
             if (gcp_over(rt))
                 return;
             continue;
+        }
+        if (rt->gcp.edges) {
+            if (rt->gcp.pending != 0 || rt->gcp.phase != GCP_EDGES || rt->gcp.at == rt->gcp.n) {
+                gcp_flush(rt, true);
+                rt->gcp.edges = false;
+            }
+        } else if (rt->gcp.pending == 0) {
+            gcp_flush(rt, false);           /* which may find more */
+            rt->gcp.edges = rt->gcp.pending == 0 && rt->gcp.phase == GCP_EDGES && rt->gcp.at != rt->gcp.n;
         }
         if (rt->gcp.pending != 0) {
             gcp_reach_one(rt);
@@ -498,6 +560,10 @@ static void gcp_step(JSRuntime *rt)
             }
             if (rt->gcp.at + 6 < rt->gcp.n && (m = gcp_member(rt, rt->gcp.at + 6))->p != NULL)
                 __builtin_prefetch(m->p, 0);
+            if (rt->gcp.at + 3 < rt->gcp.n && (m = gcp_member(rt, rt->gcp.at + 3))->p != NULL && JS_GC_TYPE(m->p) == JS_GC_OBJ_TYPE_JS_OBJECT) {
+                __builtin_prefetch(((JSObject *)m->p)->prop, 0);
+                __builtin_prefetch(((JSObject *)m->p)->shape, 0);
+            }
             m = gcp_member(rt, rt->gcp.at++);
             if (m->p == NULL || !JS_GC_ENROLLED(m->p))
                 break;
@@ -572,6 +638,8 @@ static void gcp_step(JSRuntime *rt)
                 rt->gc_pending = false;
                 js_gc_rearm_pace(rt, rt->gcp.heap0, rt->malloc_state.malloc_size);
                 /* what was made meanwhile may be garbage already: the next search is due by what this one left of the heap it began with */
+                rt->gcp.idle = rt->gcp.freed >= rt->gcp.heap0 >> 4 ? 0 : rt->gcp.idle < 2 ? rt->gcp.idle + 1 : 2;
+                gcl_consider(rt, rt->gcp.freed >= rt->gcp.heap0 >> 3);
                 if (rt->gcl.on)
                     rt->gc_full_after = rt->gcp.heap0 > rt->gcp.freed ? rt->gcp.heap0 - rt->gcp.freed : 0;
             }
@@ -581,6 +649,17 @@ static void gcp_step(JSRuntime *rt)
     }
 }
 
+static void gcp_step(JSRuntime *rt)
+{
+    if (unlikely(!gcp_able(rt)))
+        gcp_give_up(rt);
+    gcp_step1(rt);
+    gcp_flush(rt, rt->gcp.edges);
+    rt->gcp.edges = false;
+}
+
+static void gcl_rest(JSRuntime *rt);
+static int gcp_grow = 25;       /* in percent: how much larger than what the last search left the heap is when the next one is due, if there was time for it */
 static bool gcp_due(JSRuntime *rt);
 
 /* ---- counted garbage in pieces ---- */
@@ -686,6 +765,7 @@ static void gcp_in_reconcile(JSRuntime *rt)
         gcp_step(rt);
     while (gcl_work(rt) && gcp_able(rt) && !gcp_over(rt))
         gcl_search(rt);
+    gcl_rest(rt);
     while (rt->gcp.phase >= GCP_FREE && !gcp_over(rt))
         gcp_step(rt);
     if (gcp_due(rt))
@@ -757,9 +837,11 @@ static bool gcp_due(JSRuntime *rt)
     if (unlikely(gcp_check_on > 0))
         return true;            /* a test wants one open at all times */
     if (rt->gcl.on) {           /* the small garbage is found without it, so what grows is alive or a large piece of garbage */
-        if (size < after + (after >> 2) + floor)
+        size_t grow = after / 100 * (size_t)gcp_grow << rt->gcp.idle;
+
+        if (size < after + grow + floor)
             return false;
-        return size >= after + (after >> 1) + floor || rt->gcp.spent < (js_cycles() - rt->gc_t0) / 16;
+        return size >= after + 2 * grow + floor || rt->gcp.spent < (js_cycles() - rt->gc_t0) / 16;
     }
     if (size < after + (after >> 1) + floor)
         return false;

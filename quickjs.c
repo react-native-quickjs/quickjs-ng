@@ -922,6 +922,10 @@ struct JSRuntime {
         bool big_edges;                 /* ... for EDGES; else because it is live */
         size_t heap0;                   /* in use when the search began */
         size_t freed;               /* by this search, of the garbage it found */
+        struct JSGCObjectHeader *ahead[32];     /* the last references found, whose targets are on their way into the cache: gcp_edge_out, gcp_reach */
+        uint32_t ahead_n;
+        bool edges;                 /* they are of EDGES, else of what is live */
+        uint8_t idle;               /* how many searches in a row found less than a sixteenth of the heap, up to 2 */
         bool ending;                /* gcp_finish: no search begins */
         bool turn;                  /* whose the last piece was, when both searches have work */
     } gcp;
@@ -929,6 +933,10 @@ struct JSRuntime {
         bool on, freeing;
         uintptr_t *sus;             /* the suspects, each with the way it was noticed; JSObject.gc_young is set in each */
         struct { uint32_t seeds, dead, tick, skip; } way[4]; /* of those noticed so: how much was looked at and was garbage; one in skip + 1 is a suspect */
+        bool notes;                 /* suspects are noticed and searched: only while that finds enough. Else the search of the whole heap is alone */
+        bool fixed;                 /* ... and that is not to change */
+        uint32_t seen, found;       /* since that began or was last judged: objects looked at, and how many of them were garbage */
+        uint32_t rest, nap;         /* so many searches of the whole heap pass before suspects are noticed again; and the next time */
         uint32_t *seed_at;          /* where the members near each begin */
         uintptr_t *seed;            /* the suspects of this search */
         uint32_t seed_n;
@@ -3647,7 +3655,7 @@ static inline void gcp_moved(JSRuntime *rt, JSValueConst v)
 {
     if (unlikely(rt->gcp.more) && JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_GC_ENROLLED(JS_VALUE_GET_PTR(v)))
         gcp_touch(rt, JS_VALUE_GET_PTR(v));
-    if (unlikely(rt->gcl.on))
+    if (unlikely(rt->gcl.notes))
         gcl_drop(rt, v);
 }
 static no_inline void gcp_big_leave(JSRuntime *rt, void *p);
@@ -3671,14 +3679,13 @@ static inline void gcl_note(JSRuntime *rt, JSValueConst v, int way)
 {
     JSObject *p;
 
-    if (likely(!rt->gcl.on) || JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
+    if (likely(!rt->gcl.notes) || JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return;
+    if (rt->gcl.way[way].skip != 0 && (++rt->gcl.way[way].tick & rt->gcl.way[way].skip) != 0)
+        return;                 /* before the object is read */
     p = JS_VALUE_GET_PTR(v);
-    if (JS_REF_COUNT(p) > 0 && JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && !p->gc_young && !JS_GC_MARK(p) && p->class_id != JS_CLASS_C_FUNCTION) {
-        if (rt->gcl.way[way].skip != 0 && (++rt->gcl.way[way].tick & rt->gcl.way[way].skip) != 0)
-            return;
+    if (JS_REF_COUNT(p) > 0 && JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && !p->gc_young && !JS_GC_MARK(p) && p->class_id != JS_CLASS_C_FUNCTION)
         gcl_suspect(rt, p, way);
-    }
 }
 /* `v` lost a reference that the heap or native code held and has others: what it is part of may be garbage now. */
 static inline void gcl_drop(JSRuntime *rt, JSValueConst v) { gcl_note(rt, v, GCL_BY_DROP); }
@@ -3687,11 +3694,11 @@ static inline __attribute__((always_inline)) bool js_drop(JSRuntime *rt, JSValue
 {
     if (--JS_REF_COUNT(JS_VALUE_GET_PTR(v)) <= 0)
         return true;
-    if (unlikely(rt->gcl.on))
+    if (unlikely(rt->gcl.notes))
         gcl_drop(rt, v);
     return false;
 }
-static inline bool gcl_work(JSRuntime *rt) { return rt->gcl.on && rt->gcl.sus_n - rt->gcl.later_n >= 500; }
+static inline bool gcl_work(JSRuntime *rt) { return rt->gcl.notes && rt->gcl.sus_n - rt->gcl.later_n >= 500; }
 static void gcp_in_reconcile(JSRuntime *rt);
 static void gcp_table_free(JSRuntime *rt);
 static inline bool gcp_over(JSRuntime *rt) { return js_cycles() >= rt->gcp.deadline; }
@@ -7671,7 +7678,7 @@ void JS_FreeRuntime(JSRuntime *rt)
     rt->ss_final = true;
     if (js_env("QJS_GC_STATS") && rt->gcl.on)
         gcl_stats(rt);
-    rt->gcl.on = false;
+    rt->gcl.on = rt->gcl.notes = false;
     gcp_finish(rt);
     gcl_forget(rt);         /* after it: an object it had yet to free may be a suspect */
     rt->gcp.on = false;
@@ -15279,7 +15286,7 @@ static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref)
                 }
             }
             js_free_rt(rt, var_ref);
-        } else if (unlikely(rt->gcl.on)) {
+        } else if (unlikely(rt->gcl.notes)) {
             gcl_drop_var(rt, var_ref);
         }
     }
@@ -15657,7 +15664,7 @@ static inline __attribute__((always_inline)) int free_tree_child(JSRuntime *rt, 
     if (!JS_VALUE_HAS_REF_COUNT(v))
         return sp;
     if ((rc = --JS_REF_COUNT(JS_VALUE_GET_PTR(v))) > 0) {
-        if (unlikely(rt->gcl.on))
+        if (unlikely(rt->gcl.notes))
             gcl_note(rt, v, GCL_BY_FREE);
         return sp;
     }
@@ -16452,7 +16459,7 @@ static void js_drc_unpin_range(void *opaque, JSValue *regs, uint32_t nregs)
             void *ptr = JS_VALUE_GET_PTR(v);
             if (--JS_REF_COUNT(ptr) <= 0)
                 js_drc_zero(rt, v);
-            else if (rt->gcl.on)
+            else if (rt->gcl.notes)
                 gcl_note(rt, v, GCL_BY_REG);        /* it lived because of this register, whose end no count tells */
         }
     }
@@ -17236,7 +17243,7 @@ no_inline void JS_FreeValueRT(JSRuntime *rt, JSValue v)
         SPL_K(6);
         if (--JS_REF_COUNT(p) <= 0) {
             js_free_value_rt(rt, v);
-        } else if (unlikely(rt->gcl.on)) {
+        } else if (unlikely(rt->gcl.notes)) {
             gcl_drop(rt, v);
         }
     }
