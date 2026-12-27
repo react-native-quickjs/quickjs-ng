@@ -67596,6 +67596,9 @@ static __exception int js_parse_class_default_ctor(JSParseState *s,
         fd->arguments_allowed = true;
         fd->has_arguments_binding = true;
         func_type = JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR;
+#if JS_ENABLE_DEBUGGER
+        emit_stop(s, 0, class_line, class_col);
+#endif
         emit_op(s, OP_init_ctor);
         // TODO(bnoordhuis) roll into OP_init_ctor
         emit_op(s, OP_scope_put_var_init);
