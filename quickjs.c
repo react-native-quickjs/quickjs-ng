@@ -61119,6 +61119,7 @@ typedef struct JSFunctionDef {
     int this_var_idx; /* variable containg the 'this' value, -1 if none */
     int new_target_var_idx; /* variable containg the 'new.target' value, -1 if none */
     int this_active_func_var_idx; /* variable containg the 'this.active_func' value, -1 if none */
+    bool is_function_text : 1; /* what a Function constructor evaluates: it holds one function */
     int param_var_count; /* the variables made before the body: the names in patterns among the parameters are some of them */
     int home_object_var_idx;
     LabelSlot *label_slots;
@@ -75108,7 +75109,8 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
     }
 
     fd->is_eval = is_eval;
-    fd->is_func_expr = is_func_expr;
+    /* the text that a Function constructor makes has a name that is no binding */
+    fd->is_func_expr = is_func_expr && !(fd->parent && fd->parent->is_function_text);
 #if JS_ENABLE_DEBUGGER
     fd->has_stops = ctx->debug_trace != NULL;
 #endif
@@ -101217,6 +101219,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     if (!fd)
         goto fail1;
     s->cur_func = fd;
+    fd->is_function_text = s->function_body != NULL;
     s->lift_mode = lift_phase;
     s->lift_plan = lift_plan;
     fd->eval_type = eval_type;
