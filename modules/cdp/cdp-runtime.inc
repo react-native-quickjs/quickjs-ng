@@ -620,7 +620,7 @@ static void send_evaluation(
 
   if (JS_IsException(v)) {
     if (was_terminated(agent, ctx)) {
-      send_error(s, id, "Execution was terminated");
+      send_error(s, id, ENDED);
       return;
     }
     JSValue exc = JS_GetException(ctx);
@@ -634,17 +634,17 @@ static void send_evaluation(
     JS_FreeValue(ctx, exc);
     if (was_terminated(agent, ctx)) {
       json_free(r);
-      send_error(s, id, "Execution was terminated");
+      send_error(s, id, ENDED);
     } else {
       send_result(s, id, r);
     }
     return;
   }
-  Json *o = wrap_with(s, ctx, v, group, opt, JS_UNDEFINED, 20, &error);
+  Json *o = wrap_with(s, ctx, v, group, opt, &error);
   /* the program can have been asked for the description, and have been stopped there */
   if (was_terminated(agent, ctx)) {
     json_free(o);
-    send_error(s, id, "Execution was terminated");
+    send_error(s, id, ENDED);
   } else if (error) {
     if (strcmp(error, "Internal error") == 0)
       send_error_code(s, id, -32603, error, NULL);
@@ -863,7 +863,7 @@ static JSValue on_settled(
   } else {
     Json *r = json_object(), *message = NULL;
     const char *error;
-    Json *o = wrap_with(s, ctx, v, group, &opt, JS_UNDEFINED, 20, &error);
+    Json *o = wrap_with(s, ctx, v, group, &opt, &error);
     if (JS_IsError(v)) {
       /* "Name: message", without the stack */
       Json *full = error_text(agent, ctx, v);
@@ -2209,7 +2209,7 @@ static void runtime_get_properties(Session *s, int id, const Json *params) {
   agent->silent--;
   if (was_terminated(agent, ctx)) {
     json_free(r);
-    send_error(s, id, "Execution was terminated");
+    send_error(s, id, ENDED);
   } else {
     send_result(s, id, r);
   }
