@@ -23770,6 +23770,13 @@ int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
             JS_FreeValue(ctx, prop);
             return ret;
         }
+        if (unlikely(JS_IsObject(prop) && (JS_IsNull(this_obj) || JS_IsUndefined(this_obj)))) {
+            /* the key is not converted */
+            JS_FreeValue(ctx, prop);
+            JS_FreeValue(ctx, val);
+            JS_ThrowTypeError(ctx, "cannot set property of %s", JS_IsNull(this_obj) ? "null" : "undefined");
+            return -1;
+        }
         atom = JS_ValueToAtom(ctx, prop);
         JS_FreeValue(ctx, prop);
         if (unlikely(atom == JS_ATOM_NULL)) {
