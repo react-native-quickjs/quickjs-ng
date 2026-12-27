@@ -61924,7 +61924,18 @@ static int js_parse_unexpected(JSParseState *s)
     if (s->token.val == TOK_ENUM || (s->token.val == TOK_IDENT && s->token.u.ident.is_reserved && s->token.u.ident.atom == JS_ATOM_enum))
         return js_parse_error(s, "Unexpected reserved word");
     if (s->token.val == TOK_IDENT && s->token.u.ident.is_reserved)
+        return js_parse_error(s, s->token.u.ident.has_escape ? "Keyword must not contain escaped characters" : "Unexpected strict mode reserved word");
+    if (s->cur_func && s->cur_func->is_strict_mode && (s->token.val == TOK_LET || s->token.val == TOK_STATIC || s->token.val == TOK_YIELD ||
+        (s->token.val >= TOK_IMPLEMENTS && s->token.val <= TOK_YIELD)))
         return js_parse_error(s, "Unexpected strict mode reserved word");
+    if (s->token.val == TOK_AWAIT && s->cur_func && (s->cur_func->func_kind & JS_FUNC_ASYNC))
+        return js_parse_error(s, "Unexpected reserved word");
+    if (s->token.val == TOK_YIELD)
+        return js_parse_error(s, "Unexpected identifier 'yield'");
+    if (s->token.val == TOK_PRIVATE_NAME)
+        return js_parse_error(s, "Unexpected identifier '%s'", JS_AtomGetStr(s->ctx, buf, sizeof(buf), s->token.u.ident.atom));
+    if (s->token.val == '\\' || s->token.val == '@')
+        return js_parse_error(s, "Invalid or unexpected token");
 #endif
     switch(s->token.val) {
     case TOK_EOF:
@@ -62173,7 +62184,7 @@ static __exception int js_parse_string(JSParseState *s, int sep,
                 if ((c >= '0' && c <= '9')
                 &&  (s->cur_func->is_strict_mode || sep == '`')) {
                     if (do_throw) {
-                        js_parse_error(s, "%s are not allowed in %s",
+                        js_parse_error(s, JS_TEXT_V8("%s are not allowed in %s", "%s are not allowed in %s."),
                                        (c >= '8') ? "\\8 and \\9" : "Octal escape sequences",
                                        (sep == '`') ? "template strings" : "strict mode");
                     }
@@ -62792,6 +62803,18 @@ static __exception int next_token(JSParseState *s)
     case '0':
         /* in strict mode, octal literals are not accepted */
         if (is_digit(p[1]) && (s->cur_func->is_strict_mode)) {
+#if QJS_EMBED
+            {
+                const uint8_t *q = p;
+
+                while (is_digit(*q) && *q < '8')
+                    q++;
+                if (is_digit(*q)) {
+                    js_parse_error(s, "Decimals with leading zeros are not allowed in strict mode.");
+                    goto fail;
+                }
+            }
+#endif
             js_parse_error(s, "Octal literals are not allowed in strict mode");
             goto fail;
         }
@@ -62846,6 +62869,14 @@ static __exception int next_token(JSParseState *s)
                 lre_js_is_ident_next(utf8_decode(p, &p1))) {
                 JS_FreeValue(s->ctx, ret);
                 s->col_num = max_int(1, s->mark - s->eol);
+#if QJS_EMBED
+                const char *what = js_wrong_separator((const char *)s->token.ptr, (const char *)s->buf_end);
+
+                if (what) {
+                    js_parse_error(s, "%s", what);
+                    goto fail;
+                }
+#endif
                 js_parse_error(s, "invalid number literal");
                 goto fail;
             }
@@ -66588,7 +66619,7 @@ static __exception int js_parse_object_literal(JSParseState *s)
         if (prop_type == PROP_TYPE_VAR) {
             /* shortcut for x: x */
             if (name == JS_ATOM_arguments && !s->cur_func->arguments_allowed) {
-                js_parse_error(s, "'arguments' identifier is not allowed in class field initializer");
+                js_parse_error(s, JS_TEXT_V8("'arguments' identifier is not allowed in class field initializer", "'arguments' is not allowed in class field initializer or static initialization block"));
                 goto fail;
             }
             if (objlit_add(s, lit_idx, name) < 0)
@@ -66684,6 +66715,12 @@ static __exception int js_parse_object_literal(JSParseState *s)
         if (next_token(s))
             goto fail;
     }
+#if QJS_EMBED
+    if (s->token.val == '=') {
+        js_parse_error(s, "Invalid shorthand property initializer");
+        goto fail;
+    }
+#endif
     if (js_parse_expect(s, '}'))
         goto fail;
     return 0;
@@ -67064,7 +67101,15 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
              prop_type != PROP_TYPE_IDENT) ||
             (name == JS_ATOM_prototype && is_static) ||
             name == JS_ATOM_hash_constructor) {
+#if QJS_EMBED
+            js_parse_error(s, name == JS_ATOM_prototype ? "Classes may not have a static property named 'prototype'" :
+                           name == JS_ATOM_hash_constructor ? "Classes may not have a field named 'constructor'" :
+                           prop_type == PROP_TYPE_GET || prop_type == PROP_TYPE_SET ? "Class constructor may not be an accessor" :
+                           prop_type == PROP_TYPE_STAR ? "Class constructor may not be a generator" :
+                           "Class constructor may not be an async method");
+#else
             js_parse_error(s, "invalid method name");
+#endif
             goto fail;
         }
         if (prop_type == PROP_TYPE_GET || prop_type == PROP_TYPE_SET) {
@@ -67140,7 +67185,11 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
 
             /* XXX: spec: not consistent with method name checks */
             if (name == JS_ATOM_constructor || name == JS_ATOM_prototype) {
+#if QJS_EMBED
+                js_parse_error(s, name == JS_ATOM_constructor ? "Classes may not have a field named 'constructor'" : "Classes may not have a static property named 'prototype'");
+#else
                 js_parse_error(s, "invalid field name");
+#endif
                 goto fail;
             }
 
@@ -67269,7 +67318,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                 if (find_private_class_field(ctx, fd, name,
                                              fd->scope_level) >= 0) {
                 private_field_already_defined:
-                    js_parse_error(s, "private class field is already defined");
+                    JS_REDEFINED(s, name, "private class field is already defined");
                     goto fail;
                 }
                 if (add_private_class_field(s, fd, name,
@@ -67810,6 +67859,10 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
             return js_parse_error(s, "invalid for in/of left hand-side");
         } else if (tok == TOK_INC || tok == TOK_DEC) {
             return js_parse_error(s, "invalid increment/decrement operand");
+#if QJS_EMBED
+        } else if (tok == '+') {
+            return js_parse_error(s, "Invalid left-hand side expression in prefix operation");
+#endif
         } else if (tok == '[' || tok == '{') {
             return js_parse_error(s, "invalid destructuring target");
         } else {
@@ -68805,6 +68858,10 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             if (js_parse_regexp(s))
                 return -1;
             ret = emit_push_const(s, s->token.u.regexp.body, 0);
+#if QJS_EMBED
+            if (!js_regexp_flags_are_good(s->token.u.regexp.flags))
+                return js_parse_error(s, "Invalid regular expression flags");
+#endif
             str = s->ctx->compile_regexp(s->ctx, s->token.u.regexp.body,
                                          s->token.u.regexp.flags);
             if (JS_IsException(str)) {
@@ -68905,7 +68962,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             } else {
                 if (s->token.u.ident.atom == JS_ATOM_arguments &&
                     !s->cur_func->arguments_allowed) {
-                    js_parse_error(s, "'arguments' identifier is not allowed in class field initializer");
+                    js_parse_error(s, JS_TEXT_V8("'arguments' identifier is not allowed in class field initializer", "'arguments' is not allowed in class field initializer or static initialization block"));
                     return -1;
                 }
                 name = JS_DupAtom(s->ctx, s->token.u.ident.atom);
@@ -69026,7 +69083,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             if (js_parse_expect(s, '('))
                 return -1;
             if (!accept_lparen)
-                return js_parse_error(s, "invalid use of 'import()'");
+                return js_parse_error(s, JS_TEXT_V8("invalid use of 'import()'", "Cannot use new with import"));
             if (js_parse_assign_expr(s))
                 return -1;
             if (s->token.val == ',') {
@@ -69248,6 +69305,10 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 if (s->token.val == ')')
                     break;
                 /* accept a trailing comma before the ')' */
+#if QJS_EMBED
+                if (s->token.val != ',')
+                    return js_parse_error(s, "missing ) after argument list");
+#endif
                 if (js_parse_expect(s, ','))
                     return -1;
             }
@@ -69283,6 +69344,10 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     if (s->token.val == ')')
                         break;
                     /* accept a trailing comma before the ')' */
+#if QJS_EMBED
+                    if (s->token.val != ',')
+                        return js_parse_error(s, "missing ) after argument list");
+#endif
                     if (js_parse_expect(s, ','))
                         return -1;
                 }
@@ -69628,7 +69693,7 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
                 return -1;
             if (js_parse_unary(s, 0))
                 return -1;
-            if (get_lvalue(s, &opcode, &scope, &name, &label, NULL, true, op))
+            if (get_lvalue(s, &opcode, &scope, &name, &label, NULL, true, JS_TEXT_V8(op, '+')))
                 return -1;
             emit_op(s, OP_dec + op - TOK_DEC);
             put_lvalue(s, opcode, scope, name, label, PUT_LVALUE_KEEP_TOP,
@@ -69899,7 +69964,7 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
         bool is_star = false, is_async;
 
         if (!(s->cur_func->func_kind & JS_FUNC_GENERATOR))
-            return js_parse_error(s, "unexpected 'yield' keyword");
+            return js_parse_error(s, JS_TEXT_V8("unexpected 'yield' keyword", "Unexpected strict mode reserved word"));
         if (!s->cur_func->in_function_body)
             return js_parse_error(s, "yield in default expression");
         if (next_token(s))
@@ -70367,6 +70432,9 @@ static __exception int emit_break(JSParseState *s, JSAtom name, int is_cont)
 #if QJS_EMBED
         char buf[ATOM_GET_STR_BUF_SIZE];
 
+        for (top = s->cur_func->top_break; is_cont && top != NULL; top = top->prev)
+            if (top->label_name == name)
+                return js_parse_error(s, "Illegal continue statement: '%s' does not denote an iteration statement", JS_AtomGetStr(s->ctx, buf, sizeof(buf), name));
         return js_parse_error(s, "Undefined label '%s'", JS_AtomGetStr(s->ctx, buf, sizeof(buf), name));
 #endif
         return js_parse_error(s, "break/continue label not found");
@@ -70656,6 +70724,12 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                 }
             } else {
                 if (tok == TOK_CONST || tok == TOK_USING) {
+#if QJS_EMBED
+                    if (tok == TOK_USING) {
+                        js_parse_error(s, "Missing initializer in using declaration");
+                        goto var_error;
+                    }
+#endif
                     js_parse_error(s, "missing initializer for variable");
                     goto var_error;
                 }
@@ -70998,7 +71072,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
             }
         }
     } else if (!is_async && token_is_pseudo_keyword(s, JS_ATOM_async) && peek_token(s, false) == TOK_OF) {
-        return js_parse_error(s, "'for of' expression cannot start with 'async'");
+        return js_parse_error(s, JS_TEXT_V8("'for of' expression cannot start with 'async'", "The left-hand side of a for-of loop may not be 'async'."));
     } else {
         int skip_bits;
         if ((s->token.val == '[' || s->token.val == '{')
@@ -71051,11 +71125,11 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
         if (is_async)
             return js_parse_error(s, "'for await' loop should be used with 'of'");
         if (tok == TOK_USING)
-            return js_parse_error(s, "using declaration not allowed in for-in");
+            return js_parse_error(s, JS_TEXT_V8("using declaration not allowed in for-in", "Invalid 'using' in for-in loop"));
         if (has_initializer &&
             (tok != TOK_VAR || fd->is_strict_mode || has_destructuring)) {
         initializer_error:
-            return js_parse_error(s, "a declaration in the head of a for-%s loop can't have an initializer",
+            return js_parse_error(s, JS_TEXT_V8("a declaration in the head of a for-%s loop can't have an initializer", "for-%s loop variable declaration may not have an initializer."),
                                   is_for_of ? "of" : "in");
         }
     } else {
@@ -71368,6 +71442,12 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
     case TOK_CONST:
     haslet:
         if (!(decl_mask & DECL_MASK_OTHER)) {
+#if QJS_EMBED
+            if (s->token.val == TOK_CONST) {
+                js_parse_unexpected(s);
+                goto fail;
+            }
+#endif
             js_parse_error(s, "lexical declarations can't appear in single-statement context");
             goto fail;
         }
@@ -72107,7 +72187,14 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             peek_token(s, true) == TOK_FUNCTION) {
             if (!(decl_mask & DECL_MASK_OTHER)) {
             func_decl_error:
+#if QJS_EMBED
+                js_parse_error(s, s->token.val != TOK_FUNCTION ? "Async functions can only be declared at the top level or inside a block." :
+                               peek_token(s, false) == '*' ? "Generators can only be declared at the top level or inside a block." :
+                               s->cur_func->is_strict_mode ? "In strict mode code, functions can only be declared at top level or inside a block." :
+                               "In non-strict mode code, functions can only be declared at top level, inside a block, or as the body of an if statement.");
+#else
                 js_parse_error(s, "function declarations can't appear in single-statement context");
+#endif
                 goto fail;
             }
         parse_func_var:
@@ -72123,7 +72210,11 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
 
     case TOK_CLASS:
         if (!(decl_mask & DECL_MASK_OTHER)) {
+#if QJS_EMBED
+            js_parse_unexpected(s);
+#else
             js_parse_error(s, "class declarations can't appear in single-statement context");
+#endif
             goto fail;
         }
         if (js_parse_class(s, false, JS_PARSE_EXPORT_NONE))
@@ -76956,7 +77047,7 @@ static int resolve_scope_private_field1(JSContext *ctx,
             }
             /* XXX: no line number info */
             // XXX: resolve_scope_private_field1() should take JSParseState *s and use js_parse_error_atom
-            JS_ThrowSyntaxErrorAtom(ctx, "undefined private field '%s'",
+            JS_ThrowSyntaxErrorAtom(ctx, JS_TEXT_V8("undefined private field '%s'", "Private field '%s' must be declared in an enclosing class"),
                                     var_name);
             return -1;
         } else {
@@ -99930,6 +100021,12 @@ static __exception int js_parse_function_params(JSParseState *s, JSFunctionDef *
                 return -1;
             }
             if (rest && s->token.val != ')') {
+#if QJS_EMBED
+                if (s->token.val == '=' || s->token.val == ',') {
+                    js_parse_error(s, s->token.val == '=' ? "Rest parameter may not have a default initializer" : "Rest parameter must be last formal parameter");
+                    return -1;
+                }
+#endif
                 js_parse_expect(s, ')');
                 return -1;
             }
@@ -100316,6 +100413,10 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         } else {
             if (func_type != JS_PARSE_FUNC_EXPR &&
                 export_flag != JS_PARSE_EXPORT_DEFAULT) {
+#if QJS_EMBED
+                if (s->token.val != '(')
+                    return js_parse_unexpected(s);
+#endif
                 return js_parse_error(s, "function name expected");
             }
         }
@@ -100481,7 +100582,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
 
     /* the parameters given to the Function constructor end where they were given */
     if (unlikely(s->function_body) && !fd->parent->parent && s->token.ptr != s->function_body) {
-        js_parse_error(s, "invalid parameters of a function");
+        js_parse_error(s, JS_TEXT_V8("invalid parameters of a function", "Unexpected end of arg string"));
         goto fail;
     }
 
@@ -100518,7 +100619,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
 done:
     /* and so does the body, before the last ')' */
     if (unlikely(s->function_body) && !fd->parent->parent && (const uint8_t *)fd->source + fd->source_len != s->buf_end - 1) {
-        js_parse_error(s, "invalid body of a function");
+        js_parse_error(s, JS_TEXT_V8("invalid body of a function", "Unexpected token '}'"));
         goto fail;
     }
     s->cur_func = lift_q;
