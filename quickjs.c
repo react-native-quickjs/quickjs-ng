@@ -995,6 +995,8 @@ struct JSRuntime {
 
     JSPromiseHook *promise_hook;
     void *promise_hook_opaque;
+    JSPromiseHook *debug_promise_hook;      /* JS_SetDebugPromiseHook */
+    void *debug_promise_opaque;
     // for smuggling the parent promise from js_promise_then
     // to js_promise_constructor
     JSValueLink *parent_promise;
@@ -1376,6 +1378,8 @@ typedef struct JSDebugFrame {
     uint32_t pos, vals;
     JSValue *copies;                /* made by js_debug_open_frame: arguments and variables, counted */
     int ncopies;
+    JSValue *args, *vars;           /* those of the interpreter's frame that compiled code runs on */
+    int nvars;
 } JSDebugFrame;
 typedef struct JSDebugWalk {
     JSRegDebugIter it;
@@ -3030,16 +3034,23 @@ typedef struct JSJobEntry {
 #if QJS_EMBED
 #define JS_JOB_KEEPS_DATA(rt, e) ((e)->continuation = js_dup((rt)->embed.continuation))
 #define JS_JOB_DATA_FREE(rt, e) JS_FreeValueRT(rt, (e)->continuation)
-#define JS_PROMISES_WATCHED(rt) ((rt)->promise_hook != NULL || (rt)->embed.context_hooks != 0)
-#define JS_CONTEXT_PROMISE_EVENT(ctx, event, promise, parent) \
-    do { if (unlikely((ctx)->has_promise_hooks)) js_context_promise_event(ctx, event, promise, parent); } while (0)
+#define JS_CONTEXT_HOOKS(ctx) ((ctx)->has_promise_hooks)
+#define JS_PROMISES_WATCHED(rt) ((rt)->promise_hook != NULL || (rt)->debug_promise_hook != NULL || (rt)->embed.context_hooks != 0)
 static __attribute__((noinline)) void js_context_promise_event(JSContext *ctx, int event, JSValueConst promise, JSValueConst parent);
 #else
 #define JS_JOB_KEEPS_DATA(rt, e) ((void)0)
 #define JS_JOB_DATA_FREE(rt, e) ((void)0)
-#define JS_PROMISES_WATCHED(rt) ((rt)->promise_hook != NULL)
-#define JS_CONTEXT_PROMISE_EVENT(ctx, event, promise, parent) ((void)0)
+#define JS_CONTEXT_HOOKS(ctx) 0
+#define js_context_promise_event(...) ((void)0)
+#define JS_PROMISES_WATCHED(rt) ((rt)->promise_hook != NULL || (rt)->debug_promise_hook != NULL)
 #endif
+/* What the hooks of a context and that of a debugger hear of: more than JS_SetPromiseHook's, which knows of no reaction that runs. */
+#define JS_CONTEXT_PROMISE_EVENT(ctx, event, promise, parent) do {                                                          \
+        if (unlikely(JS_CONTEXT_HOOKS(ctx)))                                                                                \
+            js_context_promise_event(ctx, event, promise, parent);                                                          \
+        if (unlikely((ctx)->rt->debug_promise_hook != NULL))                                                                \
+            (ctx)->rt->debug_promise_hook(ctx, event, promise, parent, (ctx)->rt->debug_promise_opaque);                    \
+    } while (0)
 
 static inline JSAsyncFunctionData *js_job_waiter(const JSJobEntry *e)
 {
@@ -3143,6 +3154,8 @@ struct JSShape {
     uint8_t aot_observed;
     uint8_t aot_held; /* references compiled units hold on this shape as a class shape (qjs_aot_class_shape); 255 stays */
     uint16_t y_site; /* index of this shape's allocation-site record in yn->site (0: none yet) */
+    uint16_t y_let_go; /* the nursery's epoch when something that is no cell last gave up a reference: cells of that epoch may have the shape (js_shape_shared) */
+    struct JSShape *y_next; /* the next of those that wait for the nursery's collection to be freed (js_shape_wait) */
     uint32_t hash; /* current hash value */
     uint32_t prop_hash_mask;
     int prop_size; /* allocated properties */
@@ -4722,6 +4735,7 @@ static no_inline JSArena *arena_new(JSRuntime *rt, int block_size_idx)
 #define JS_HUGE_MAX  ((size_t)16 << 20) /* a block up to this size that is too large for a region has whole huge pages of its own */
 #define JS_BIG_MIN   64           /* a smaller rest stays with its block */
 #define JS_BIG_IDX   0xfe         /* JSMallocBlockHeader.block_size_idx of a block of a region */
+#define JS_HUGE_IDX  0xe0         /* and of one of n huge pages: this and n, which are 1 to 9 */
 #define JS_BIG_USED  1u           /* in JSBigBlock.size, a multiple of 16 */
 
 typedef struct JSBigBlock {
@@ -4902,12 +4916,30 @@ static inline bool is_huge(JSRuntime *rt, size_t size)
     return size > JS_BIG_MAX && size <= JS_HUGE_MAX && rt->arena_state.regions_on;
 }
 
-/* A block that js_def_free and js_def_realloc can take, as one of js_def_malloc. */
+/* The huge pages that a block for `size` bytes has. */
+static inline unsigned int huge_pages(size_t size)
+{
+    return (size + sizeof(JSMallocBlockHeader) + JS_REGION_SIZE - 1) / JS_REGION_SIZE;
+}
+
+/* Those of a large block, 0: it is none of huge_malloc. */
+static inline unsigned int huge_have(const JSMallocBlockHeader *b)
+{
+    return b->block_size_idx > JS_HUGE_IDX && b->block_size_idx < JS_BIG_IDX ? b->block_size_idx - JS_HUGE_IDX : 0;
+}
+
+/* What the user has of them. The allocator would say more: what it could not use for the alignment is behind the block, and never touched. */
+static inline size_t huge_usable(unsigned int pages)
+{
+    return pages * JS_REGION_SIZE - sizeof(JSMallocBlockHeader);
+}
+
+/* A block that js_def_free and js_def_realloc can take, as one of js_def_malloc. The caller puts the pages in the header. */
 static no_inline JSMallocBlockHeader *huge_malloc(size_t size)
 {
     void *p;
 
-    size = (size + sizeof(JSMallocBlockHeader) + JS_REGION_SIZE - 1) & ~(JS_REGION_SIZE - 1);
+    size = huge_pages(size) * JS_REGION_SIZE;
     if (posix_memalign(&p, JS_REGION_SIZE, size))
         return NULL;
     madvise(p, size, MADV_HUGEPAGE);
@@ -4939,15 +4971,15 @@ static bool big_resize(JSRuntime *rt, JSMallocBlockHeader *h, size_t size)
 static no_inline void *arena_malloc_large(JSRuntime *rt, size_t size)
 {
     JSMallocBlockHeader *b;
+    uint8_t idx = 0xff; /* fail safe */
 #if JS_ARENA_REGIONS
     b = big_malloc(rt, size);
     if (b)
         return b->user_data;
-#endif
-#if JS_ARENA_REGIONS
-    if (is_huge(rt, size))
+    if (is_huge(rt, size)) {
         b = huge_malloc(size);
-    else
+        idx = JS_HUGE_IDX + huge_pages(size);
+    } else
 #endif
     b = rt->mf.js_malloc(rt->malloc_state.opaque,
                          sizeof(JSMallocBlockHeader) + size);
@@ -4955,7 +4987,7 @@ static no_inline void *arena_malloc_large(JSRuntime *rt, size_t size)
         return NULL;
     js_heap_note(b, sizeof(JSMallocBlockHeader) + size);
     b->u.block_idx = JS_ARENA_FREE_NIL;
-    b->block_size_idx = 0xff; /* fail safe */
+    b->block_size_idx = idx;
     b->gc_notrace = 0;
     b->in_zct = 0;
     return b->user_data;
@@ -5143,6 +5175,8 @@ static size_t js_arena_usable_size(JSRuntime *rt, const void *ptr)
 #if JS_ARENA_REGIONS
         } else if (b->block_size_idx == JS_BIG_IDX) {
             return big_usable(b);
+        } else if (huge_have(b)) {
+            return huge_usable(huge_have(b));
 #endif
         } else {
             size_t size = rt->mf.js_malloc_usable_size(b);
@@ -5186,16 +5220,29 @@ static void *js_arena_realloc(JSRuntime *rt, void *ptr, size_t size)
 #endif
         } else {
             JSMallocBlockHeader *nb;
+            uint8_t idx = 0xff;
 #if JS_ARENA_REGIONS
-            size_t have;
+            if (is_huge(rt, size)) {
+                size_t have = js_arena_usable_size(rt, ptr);
+                unsigned int pages = huge_pages(size);
 
-            if (is_huge(rt, size) && (have = js_arena_usable_size(rt, ptr)) < size) {
-                nb = huge_malloc(size);
-                if (!nb)
-                    return NULL;
-                memcpy(nb, b, sizeof(JSMallocBlockHeader) + have);
-                rt->mf.js_free(rt->malloc_state.opaque, b);
-            } else
+                if (huge_have(b) == pages)
+                    return ptr;
+                if (have < size) {
+                    nb = huge_malloc(size);
+                    if (!nb)
+                        return NULL;
+                    memcpy(nb, b, sizeof(JSMallocBlockHeader) + have);
+                    nb->block_size_idx = JS_HUGE_IDX + pages;
+                    js_heap_note(nb, pages * JS_REGION_SIZE);
+                    rt->mf.js_free(rt->malloc_state.opaque, b);
+                    return nb->user_data;
+                }
+                if (huge_have(b)) {     /* whole pages less */
+                    size = huge_usable(pages);
+                    idx = JS_HUGE_IDX + pages;
+                }
+            }
 #endif
             nb = rt->mf.js_realloc(rt->malloc_state.opaque, b,
                                    sizeof(JSMallocBlockHeader) + size);
@@ -5203,7 +5250,7 @@ static void *js_arena_realloc(JSRuntime *rt, void *ptr, size_t size)
                 return NULL;
             js_heap_note(nb, sizeof(JSMallocBlockHeader) + size);
             nb->u.block_idx = JS_ARENA_FREE_NIL;
-            nb->block_size_idx = 0xff;
+            nb->block_size_idx = idx;
             return nb->user_data;
         }
     } else {
@@ -6233,22 +6280,18 @@ static int js_run_job(JSRuntime *rt, JSJobEntry *e, JSContext **pctx)
     if (e->kind == JS_JOB_REACTION) {
         res = js_promise_reaction_run(ctx, e);
     } else if (e->kind == JS_JOB_AWAIT) {
-#if QJS_EMBED
         JSValue promise = JS_UNDEFINED;
 
-        if (unlikely(ctx->has_promise_hooks)) {
+        if (unlikely(JS_CONTEXT_HOOKS(ctx) || rt->debug_promise_hook != NULL)) {
             promise = js_dup(js_job_waiter(e)->resolving_funcs[0]);
             JS_CONTEXT_PROMISE_EVENT(ctx, JS_PROMISE_HOOK_BEFORE, promise, JS_UNDEFINED);
         }
-#endif
         res = js_async_function_continue(ctx, e) ? JS_UNDEFINED : JS_EXCEPTION;
         kept = true;
-#if QJS_EMBED
         if (unlikely(!JS_IsUndefined(promise))) {
             JS_CONTEXT_PROMISE_EVENT(ctx, JS_PROMISE_HOOK_AFTER, promise, JS_UNDEFINED);
             JS_FreeValue(ctx, promise);
         }
-#endif
     } else if (e->kind == JS_JOB_FOLLOW) {
         res = js_promise_follow(ctx, e, &kept);
 #if QJS_EMBED
@@ -6510,6 +6553,8 @@ typedef struct YNursery {
     uint16_t long_site[Y_NCLS - Y_CLS_LONG];    /* the allocation sites of long arrays */
     YChunk **nurs;              /* the chunks new cells come from */
     uint32_t nurs_n, nurs_cap, nurs_cells;
+    JSShape *shapes;            /* that wait for the nursery to be empty (js_shape_wait), and how many */
+    uint32_t shapes_n;
     uint32_t max;               /* how many before a collection; grows to Y_NURSERY_LIMIT */
     YChunk *pool;               /* empty chunks, linked by `scan` */
     uint32_t pool_n, owned;     /* how many those are, and all chunks of this nursery */
@@ -6999,6 +7044,7 @@ static void y_nursery_new(JSRuntime *rt)
     yn->wait = y_wait_init;
     yn->gate = y_gate_init;
 }
+static void js_shapes_waited(JSRuntime *rt, YNursery *yn);
 /* The runtime ends, or does without a nursery from now on: every cell that is left is garbage, and the chunks go back to the process. */
 static void y_nursery_free(JSRuntime *rt)
 {
@@ -7010,6 +7056,7 @@ static void y_nursery_free(JSRuntime *rt)
         return;
     y_nursery_stats(yn);
     rt->nursery = NULL;
+    js_shapes_waited(rt, yn);
     rt->malloc_state.malloc_count -= yn->owned - yn->pool_n;
     rt->malloc_state.malloc_size -= (size_t)(yn->owned - yn->pool_n) * y_chunk_sz;
     /* Its chunks are found in the range, whichever list they are on. Nobody else writes to them, and `nur` is written under the lock. */
@@ -8007,21 +8054,41 @@ static int regvm_light_var_bound(JSFunctionBytecode *b)
 
 #if JS_ENABLE_DEBUGGER
 
+#if QJS_JIT
+static void js_jit_debugger(JSContext *ctx);
+static bool js_jit_debug_write(JSContext *ctx, const JSDebugFrame *f, const JSFunctionBytecode *b, int is_arg, uint32_t i, JSValue *var, JSValueConst value);
+#endif
+
 void JS_SetDebugTraceHandler(JSContext *ctx, JSDebugTraceFunc *cb, void *opaque)
 {
+#if QJS_JIT
+    bool first = cb != NULL && ctx->debug_trace == NULL;
+#endif
+
     ctx->debug_trace = cb;
     ctx->debug_trace_opaque = opaque;
     /* Installing a handler arms it; clearing it disarms, so the flag is
        never armed with nothing to call. */
     js_atomic_store_relaxed(&ctx->debug_trace_armed, cb != NULL);
+#if QJS_JIT
+    if (first)
+        js_jit_debugger(ctx);
+#endif
 }
 
 void JS_SetDebugExceptionHandler(JSContext *ctx, JSDebugExceptionFunc *cb, void *opaque)
 {
     JSRuntime *rt = ctx->rt;
+#if QJS_JIT
+    bool first = cb != NULL && ctx->debug_exception == NULL && ctx->debug_trace == NULL;
+#endif
 
     ctx->debug_exception = cb;
     ctx->debug_exception_opaque = opaque;
+#if QJS_JIT
+    if (first)
+        js_jit_debugger(ctx);
+#endif
     if (cb == NULL) {
         JSValue v = rt->debug_thrown;
 
@@ -8241,10 +8308,9 @@ int JS_SetVariableAtLevel(JSContext *ctx, int level,
     }
     p = JS_VALUE_GET_OBJ(sf->cur_func);
     /* A promoted slot has no storage in a light frame, so it is not
-       addressable; do not search past the bound. What compiled code runs on
-       cannot be written: only what the function captured can. */
-    int arg_bound = fr.copies ? 0 : b->arg_count;
-    int var_bound = fr.copies ? 0 : fr.at.light ? regvm_light_var_bound(b) : b->var_count;
+       addressable; do not search past the bound. */
+    int arg_bound = b->arg_count;
+    int var_bound = fr.copies || !fr.at.light ? b->var_count : regvm_light_var_bound(b);
 
     JSAtom target_atom = JS_NewAtom(ctx, name);
     if (target_atom == JS_ATOM_NULL) {
@@ -8258,6 +8324,12 @@ int JS_SetVariableAtLevel(JSContext *ctx, int level,
     /* Search arguments. */
     for (int i = 0; i < arg_bound; i++) {
         if (b->vardefs[i].var_name == target_atom) {
+#if QJS_JIT
+            if (fr.copies) {
+                rc = js_jit_debug_write(ctx, &fr, b, 1, i, fr.args ? &fr.args[i] : NULL, value) ? 0 : -1;
+                goto done;
+            }
+#endif
             JSValue old = sf->arg_buf[i];
             sf->arg_buf[i] = js_dup(value);
             JS_FreeValue(ctx, old);
@@ -8274,6 +8346,12 @@ int JS_SetVariableAtLevel(JSContext *ctx, int level,
                 rc = -2;
                 goto done;
             }
+#if QJS_JIT
+            if (fr.copies) {
+                rc = js_jit_debug_write(ctx, &fr, b, 0, i, i < fr.nvars ? &fr.vars[i] : NULL, value) ? 0 : -1;
+                goto done;
+            }
+#endif
             JSValue old = sf->var_buf[i];
             sf->var_buf[i] = js_dup(value);
             JS_FreeValue(ctx, old);
@@ -11930,6 +12008,8 @@ static inline JSShape *js_new_shape_nohash(JSContext *ctx, JSObject *proto,
     sh->aot_held = 0;
     sh->has_index = 0;
     sh->stub_named = 0;
+    sh->y_let_go = 0;
+    sh->y_next = NULL;
     sh->y_site = 0;
     sh->noenum_gen = 0;
     sh->ekeys = NULL;
@@ -12023,6 +12103,9 @@ static JSShape *js_clone_shape(JSContext *ctx, JSShape *sh1)
     add_gc_object(ctx->rt, &sh->header, JS_GC_OBJ_TYPE_SHAPE);
     sh->is_hashed = false;
     sh->aot_held = 0;
+    sh->y_site = 0;
+    sh->y_let_go = 0;
+    sh->y_next = NULL;
     sh->stub_named = 0;
     sh->parent = NULL;
     sh->ekeys = NULL;
@@ -12046,12 +12129,125 @@ static JSShape *js_dup_shape(JSShape *sh)
 static uint64_t js_aot_shape_stat[8]; /* 0 frees, 1 frees of observed, 2 in-place edits, 3 in-place edits of observed,
                                           4 in-place extensions of observed, 5 edits of observed unshared shapes */
 #endif
+/* The nursery's cells do not count the shape they have: whatever made them, or added to them, holds it, such as a constructor's cache or an entry of an
+   inline cache. When that gives it up, the cells still have it, until the next collection has counted those that live. Till then it is not freed, and
+   not changed where it stands although only one object may count it. */
+static bool js_shape_wait(JSRuntime *rt, JSShape *sh)
+{
+    YNursery *yn = rt->nursery;
+
+    if (likely(yn == NULL || yn->nurs_n == 0))
+        return false;
+    JS_REF_COUNT(sh) = 1;
+    sh->y_next = yn->shapes;
+    yn->shapes = sh;
+    if (++yn->shapes_n == 4096) {
+        rt->zct_limit = 0;              /* enough of them: the next safepoint collects, also when nothing else waits for it */
+        rt->zct_nobj++;
+    }
+    return true;
+}
+
+/* The nursery is empty: the shapes that waited for that lose the reference that kept them. */
+static void js_shapes_waited(JSRuntime *rt, YNursery *yn)
+{
+    JSShape *sh = yn->shapes;
+
+    yn->shapes = NULL;
+    yn->shapes_n = 0;
+    while (sh != NULL) {
+        JSShape *next = sh->y_next;
+
+        sh->y_next = NULL;
+        js_free_shape(rt, sh);
+        sh = next;
+    }
+}
+
+#if QJS_ENV_VARS || defined(QJS_GC_STRESS)
+static int y_shape_cmp(const void *a, const void *b)
+{
+    uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b;
+
+    return x < y ? -1 : x > y;
+}
+
+/* QJS_Y_CHECK: the shape of each cell of the nursery is one that exists and has no more properties than the cell has room for; or, when `edit` is about
+   to be changed where it stands, or to be freed, no cell but `p` has it. */
+static no_inline void y_check_shapes(JSRuntime *rt, const JSShape *edit, const JSObject *p)
+{
+    YNursery *yn = rt->nursery;
+    uintptr_t *all = NULL;
+    size_t n = 0;
+    uint32_t i, kb;
+
+    if (yn == NULL || yn->nurs_n == 0)
+        return;
+    if (edit == NULL) {
+        struct list_head *el;
+
+        list_for_each(el, &rt->gc_obj_list)
+            n += JS_GC_TYPE(list_entry(el, JSGCObjectHeader, link)) == JS_GC_OBJ_TYPE_SHAPE;
+        all = __builtin_malloc((n + 1) * sizeof(*all));
+        if (all == NULL)
+            return;
+        n = 0;
+        list_for_each(el, &rt->gc_obj_list) {
+            JSGCObjectHeader *g = list_entry(el, JSGCObjectHeader, link);
+
+            if (JS_GC_TYPE(g) == JS_GC_OBJ_TYPE_SHAPE)
+                all[n++] = (uintptr_t)g;
+        }
+        qsort(all, n, sizeof(*all), y_shape_cmp);
+    }
+    for (i = 0; i < yn->nurs_n; i++) {
+        YChunk *c = yn->nurs[i];
+        uint8_t *at = (uint8_t *)c + 64, *end = c->bump;
+
+        for (kb = 0; kb < Y_NCLS; kb++)
+            if (yn->cls[kb].cur == c)
+                end = yn->cls[kb].bump;
+        if (c->rec)                     /* used again: the new cells are between old ones, and known by their epoch */
+            end = (uint8_t *)c + y_chunk_sz;
+        for (; at + c->stride <= end; at += c->stride) {
+            JSObject *o = (JSObject *)(at + 8);
+            uintptr_t sh;
+
+            if (!Y_IS(o) || JS_GC_TYPE(o) != JS_GC_OBJ_TYPE_JS_OBJECT || Y_KIND(o) != 0x80 ||
+                *(uint16_t *)((uint8_t *)o + 22) != (uint16_t)(yn->ep48 >> 48))
+                continue;
+            sh = (uintptr_t)o->shape;
+            if (edit != NULL ? o != p && o->shape == edit :
+                bsearch(&sh, all, n, sizeof(*all), y_shape_cmp) == NULL || o->shape->prop_count > o->prop_inline_cap) {
+                fprintf(stderr, "Y_CHECK: the shape %p of the cell %p %s\n", (void *)sh, (void *)o,
+                        edit == NULL ? "is freed or another one" : p != NULL ? "is changed for another object" : "is freed");
+                abort();
+            }
+        }
+    }
+    __builtin_free(all);
+}
+#define Y_CHECK_SHAPES(rt, edit, p) do { if (unlikely(y_check_on)) y_check_shapes(rt, edit, p); } while (0)
+#else
+#define Y_CHECK_SHAPES(rt, edit, p) do { } while (0)
+#endif
+
+/* Must an object clone its shape to change it? */
+static inline bool js_shape_shared(JSRuntime *rt, JSShape *sh)
+{
+    return JS_REF_COUNT(sh) != 1 ||
+           (unlikely(sh->y_let_go != 0) && rt->nursery != NULL && rt->nursery->nurs_n != 0 && sh->y_let_go == (uint16_t)rt->nursery->epoch);
+}
+
 static void js_free_shape0(JSRuntime *rt, JSShape *sh)
 {
     uint32_t i;
     JSShapeProperty *pr;
 
     assert(JS_REF_COUNT(sh) == 0);
+    if (unlikely(js_shape_wait(rt, sh)))
+        return;
+    Y_CHECK_SHAPES(rt, sh, NULL);
     rt->shape_free_epoch++;
     if (sh->aot_observed)
         rt->shape_obs_epoch++;
@@ -12089,6 +12285,8 @@ static void js_free_shape(JSRuntime *rt, JSShape *sh)
         if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_GC_MARK(sh))
             return;
         js_free_shape0(rt, sh);
+    } else if (rt->nursery != NULL) {
+        sh->y_let_go = (uint16_t)rt->nursery->epoch;
     }
 }
 
@@ -16249,6 +16447,7 @@ static void y_collect(JSRuntime *rt)
         if (Y_RCN(JS_REF_COUNT(p)) > 0 && !js_rc(p)->mark && Y_IS(p)) sp = y_stk_push(yn, stk, p, sp);
     }
     yn->cnt[14] += nroots; yn->cnt[15] += sp;
+    Y_CHECK_SHAPES(rt, NULL, NULL);
     if (y_check_on) {
         for (i = 0; i < nroots; i++) {
             if (Y_IS(roots[i]) && Y_NUR_OF(roots[i]) != yn) {
@@ -16510,6 +16709,8 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
 #ifdef QJS_DRC_STATS
     list_for_each(el, &rt->gc_zero_ref_count_list) drc_st_freed++;
 #endif
+    if (rt->nursery != NULL && rt->nursery->shapes != NULL)
+        js_shapes_waited(rt, rt->nursery);
     if (!list_empty(&rt->gc_zero_ref_count_list))
         free_zero_refcount(rt);
     /* Break the recorded closure -> cell self-cycles last: registers are still
@@ -21878,7 +22079,7 @@ static JSProperty *add_property(JSContext *ctx,
             js_free_shape(ctx->rt, sh);
             js_aot_content_enter(ctx->rt, p);
             return &p->prop[new_sh->prop_count - 1];
-        } else if (JS_REF_COUNT(sh) != 1) {
+        } else if (js_shape_shared(ctx->rt, sh)) {
             /* if the shape is shared, clone it */
             new_sh = js_clone_shape(ctx, sh);
             if (!new_sh)
@@ -21891,7 +22092,7 @@ static JSProperty *add_property(JSContext *ctx,
             js_free_shape(ctx->rt, p->shape);
             p->shape = new_sh;
         }
-    } else if (JS_REF_COUNT(sh) != 1) {
+    } else if (js_shape_shared(ctx->rt, sh)) {
         /* an object's own shape that a cache holds is cloned: the holder keeps the shape it recorded, unchanged */
         new_sh = js_clone_shape(ctx, sh);
         if (!new_sh)
@@ -21905,6 +22106,7 @@ static JSProperty *add_property(JSContext *ctx,
        object or cache references it, no transition exists) retires the address caches, and so does an object's own unshared
        shape (after a delete) that the stub cache names: the new property can hide an inherited one. An observed one, hashed or
        not, retires the compiled code's tables keyed by it, such as an absent-name verdict. See js_shape_prepare_update. */
+    Y_CHECK_SHAPES(ctx->rt, p->shape, p);
     js_shape_edit_in_place(ctx->rt, p->shape);
     if (p->shape->aot_observed) {
         ctx->rt->shape_obs_epoch++;
@@ -23172,6 +23374,12 @@ retry:
                            index is dropped (step ii) without evaluating the
                            value. p is the receiver object (NULL for a primitive
                            receiver), p1 is the typed array. */
+                        if (unlikely(flags & JS_PROP_NO_ADD)) {
+                            /* an assignment in strict code to a name that `with` found, and that is gone */
+                            JS_FreeValue(ctx, val);
+                            JS_ThrowReferenceErrorNotDefined(ctx, prop);
+                            return -1;
+                        }
                         if (p == p1) {
                             // evaluate value for side effects
                             if (p1->class_id == JS_CLASS_BIG_INT64_ARRAY ||
@@ -24764,8 +24972,8 @@ static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
     }
 
     sh = p->shape;
-    if (sh->is_hashed || JS_REF_COUNT(sh) != 1) {
-        if (JS_REF_COUNT(sh) != 1) {
+    if (sh->is_hashed || js_shape_shared(ctx->rt, sh)) {
+        if (js_shape_shared(ctx->rt, sh)) {
             if (pprs)
                 idx = *pprs - get_shape_prop(sh);
             /* clone the shape (the resulting one is no longer hashed); an object's own shape that a cache holds is cloned
@@ -24786,6 +24994,7 @@ static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
             /* The shape is about to be edited where it stands, at the same address. Every cache that names a shape by its
                address (the global stub cache, the compiled code's statics) validates with shape_free_epoch, so this move
                retires what they recorded about it. */
+            Y_CHECK_SHAPES(ctx->rt, sh, p);
             js_shape_edit_in_place(ctx->rt, sh);
             if (sh->aot_observed)
                 ctx->rt->shape_obs_epoch++;
@@ -24795,6 +25004,7 @@ static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
     } else {
         /* an unshared shape is edited where it stands too: the entries of the stub cache and the compiled code's tables keyed by its
            address retire */
+        Y_CHECK_SHAPES(ctx->rt, sh, p);
         js_shape_edit_in_place(ctx->rt, sh);
         if (sh->aot_observed) {
             ctx->rt->shape_obs_epoch++;
@@ -34678,8 +34888,10 @@ static inline void js_debug_throw(JSContext *ctx) { (void)ctx; }
 #endif
 #if JS_ENABLE_DEBUGGER
 #define JS_DEBUG_THROWS(ctx) ((ctx)->debug_exception != NULL)
+#define JS_DEBUG_STOPS(ctx) ((ctx)->debug_trace != NULL)
 #else
 #define JS_DEBUG_THROWS(ctx) false
+#define JS_DEBUG_STOPS(ctx) 0
 #endif
 
 static bool needs_backtrace(JSValue exc)
@@ -129639,8 +129851,11 @@ static JSValue js_promise_reaction_run(JSContext *ctx, JSJobEntry *e)
     }
     is_reject = JS_IsException(res);
     if (is_reject) {
-        if (unlikely(JS_IsUncatchableError(ctx->rt->current_exception)))
+        if (unlikely(JS_IsUncatchableError(ctx->rt->current_exception))) {
+            if (!JS_IsUndefined(handler) && js_promise_of(e->argv[JR_RESOLVE]) != NULL)
+                JS_CONTEXT_PROMISE_EVENT(ctx, JS_PROMISE_HOOK_AFTER, e->argv[JR_RESOLVE], JS_UNDEFINED);
             return JS_EXCEPTION;
+        }
         res = JS_GetException(ctx);
     }
     p = js_promise_of(e->argv[JR_RESOLVE]);
@@ -129671,6 +129886,12 @@ void JS_SetPromiseHook(JSRuntime *rt, JSPromiseHook promise_hook, void *opaque)
 {
     rt->promise_hook = promise_hook;
     rt->promise_hook_opaque = opaque;
+}
+
+void JS_SetDebugPromiseHook(JSRuntime *rt, JSPromiseHook promise_hook, void *opaque)
+{
+    rt->debug_promise_hook = promise_hook;
+    rt->debug_promise_opaque = opaque;
 }
 
 void JS_SetHostPromiseRejectionTracker(JSRuntime *rt,
@@ -130473,7 +130694,7 @@ static bool js_promise_then_is_plain(JSContext *ctx, JSValueConst v)
 {
     JSObject *p, *proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_PROMISE]);
 
-    if (ctx->rt->promise_hook || JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
+    if (ctx->rt->promise_hook || ctx->rt->debug_promise_hook || JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return false;
     p = JS_VALUE_GET_OBJ(v);
     if (p->class_id != JS_CLASS_PROMISE || p->shape->prop_count != 0 || p->shape->proto != proto)
@@ -133486,6 +133707,28 @@ static JSValue js_throw_no_buffer_memory(JSContext *ctx)
     return JS_ThrowRangeError(ctx, "Array buffer allocation failed");
 }
 
+/* There is no memory for a buffer. True, once: buffers that nothing refers to any more may have had it, so try again. */
+static bool js_buffer_collect(JSRuntime *rt, bool *collected)
+{
+    if (*collected)
+        return false;
+    *collected = true;
+    JS_RunGC(rt);
+    return true;
+}
+
+/* Gives a buffer's memory another size, which is not 0. NULL: it is as it was. */
+static uint8_t *js_buffer_realloc(JSRuntime *rt, JSReallocArrayBufferDataFunc *realloc_func, void *opaque, uint8_t *data, size_t size)
+{
+    bool collected = false;
+    uint8_t *p;
+
+    do {
+        p = realloc_func(rt, opaque, data, size);
+    } while (unlikely(!p) && js_buffer_collect(rt, &collected));
+    return p;
+}
+
 #if QJS_EMBED
 /* The memory of a buffer is a store (quickjs-embed-mem.inc), except where the program gave it with functions of its own. */
 static QJSStore *js_store_alloc(JSRuntime *rt, size_t len, const uint64_t *max_len, bool shared);
@@ -133548,6 +133791,9 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
     abuf->byte_length = len;
     abuf->max_byte_length = max_len ? *max_len : -1;
     if (alloc_flag) {
+        bool collected = false;
+
+    again:
         if (class_id == JS_CLASS_SHARED_ARRAY_BUFFER &&
             rt->sab_funcs.sab_alloc) {
             // TOOD(bnoordhuis) resizing backing memory for SABs atomically
@@ -133555,14 +133801,10 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
             sab_alloc_len = max_len ? *max_len : len;
             abuf->data = rt->sab_funcs.sab_alloc(rt->sab_funcs.sab_opaque,
                                                  max_int(sab_alloc_len, 1));
-            if (!abuf->data)
-                goto no_memory;
-            memset(abuf->data, 0, sab_alloc_len);
+            if (abuf->data)
+                memset(abuf->data, 0, sab_alloc_len);
         } else {
             /* the allocation must be done after the object creation */
-            bool collected = false;
-
-        again:
 #if QJS_EMBED
             QJSStore *s = js_store_alloc(rt, len, max_len, class_id == JS_CLASS_SHARED_ARRAY_BUFFER);
 
@@ -133572,14 +133814,11 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
 #else
             abuf->data = js_mallocz_rt(rt, max_int(len, 1));
 #endif
-            if (unlikely(!abuf->data)) {
-                /* buffers that nothing refers to any more can still have their memory */
-                if (collected)
-                    goto no_memory;
-                collected = true;
-                JS_RunGC(rt);
+        }
+        if (unlikely(!abuf->data)) {
+            if (js_buffer_collect(rt, &collected))
                 goto again;
-            }
+            goto no_memory;
         }
     } else {
         if (class_id == JS_CLASS_SHARED_ARRAY_BUFFER &&
@@ -134079,7 +134318,7 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
            new_len does not necessarily fit in a size_t */
         if (new_len > INT32_MAX)
             return JS_ThrowRangeError(ctx, "invalid array buffer length");
-        new_bs = realloc_func(ctx->rt, opaque, bs, new_len);
+        new_bs = js_buffer_realloc(ctx->rt, realloc_func, opaque, bs, new_len);
         if (!new_bs)
             return js_throw_no_buffer_memory(ctx);
         bs = new_bs;
@@ -134169,8 +134408,7 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
         // the ArrayBuffer cannot be resizable without a way to resize it,
         // js_array_buffer_constructor3 rejects that combination
         assert(abuf->realloc_func);
-        data = abuf->realloc_func(ctx->rt, abuf->opaque, abuf->data,
-                                  max_int(len, 1));
+        data = js_buffer_realloc(ctx->rt, abuf->realloc_func, abuf->opaque, abuf->data, max_int(len, 1));
         if (!data)
             return js_throw_no_buffer_memory(ctx);
         if (len > abuf->byte_length)
@@ -139922,6 +140160,9 @@ static JSStackFrame *js_debug_open_frame(JSContext *ctx, int level, JSStackFrame
             nvars = out->at.light != NULL ? regvm_light_var_bound(b) : b->var_count;
             if (sf != scratch)
                 *scratch = *sf;
+            out->args = scratch->arg_buf;
+            out->vars = scratch->var_buf;
+            out->nvars = nvars;
         }
         out->copies = js_malloc_rt(rt, sizeof(JSValue) * (n + 1));
         if (out->copies == NULL)

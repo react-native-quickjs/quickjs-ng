@@ -453,6 +453,7 @@ typedef struct JJInput {
     JJArena arena;
     const JJLayout *lay;
     void *ctx;
+    int debug;                      /* a debugger listens: every call says where the variables are */
     JJFn fns[JJ_MAX_FNS];
     uint32_t nfns;
     JJShape *shapes;
@@ -820,7 +821,8 @@ enum { JCK_CATCH, JCK_GOSUB, JCK_ITER };
 typedef struct JSnapEnt { uint32_t dst, node; } JSnapEnt;
 typedef struct JSnapV { uint32_t node, shape, first, n; } JSnapV;      /* a virtual object and its fields (in the pool) */
 
-enum { JSF_CTOR = 1 };              /* the level was entered by `new`: `this` is the result unless an object is returned */
+enum { JSF_CTOR = 1,                /* the level was entered by `new`: `this` is the result unless an object is returned */
+       JSF_SHOWN = 2 };             /* a snapshot of a call that is only there to be looked at: no handler is open in it */
 
 typedef struct JSnap {
     uint32_t parent;                /* the caller's snapshot, or JN_NONE */
@@ -890,7 +892,7 @@ typedef struct JGraph {
     uint32_t *blame;                /* fn << 16 | pc per node: where a failed check leaves feedback */
     uint32_t *uses;                 /* per node, counted by the passes */
     uint32_t nvec;                  /* loops that got one with vectors in front */
-    uint32_t put_epoch_used, iter_used;
+    uint32_t put_epoch_used, iter_used, ta_put_used;
     uint32_t feats;                 /* GF_*: what the graph contains, so that a pass with nothing to do is not run */
     int cabi;                       /* an ordinary C function: no JS frame, no exits */
 #if QJS_WASM
@@ -1045,7 +1047,7 @@ typedef struct JJOutput {
     JReloc *relocs;     uint32_t nrelocs;
     JReloc *marks;      uint32_t nmarks;        /* debug builds: where each node's code starts */
     uint32_t self_pos;              /* offset of the 8-byte JSJitCode address; JN_NONE: it is in the table */
-    uint8_t uses_put_epoch, uses_iter;
+    uint8_t uses_put_epoch, uses_iter, uses_ta_put;
     JLink *links;       uint32_t nlinks;
     JReloc *lrelocs;    uint32_t nlrelocs;      /* loads from that table: position, entry */
     JReloc *shared;     uint32_t nshared;       /* calls of shared routines: position, key */

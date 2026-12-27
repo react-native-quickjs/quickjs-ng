@@ -393,6 +393,105 @@ TEST_F(DebuggerTest, ClearingHandlerStopsTraps) {
   EXPECT_EQ(st.calls, 0);
 }
 
+// Compiled code is thrown away when a debugger comes: `debugger` stops in a
+// function that was hot before, also in one that was built into its caller.
+TEST_F(DebuggerTest, DebuggerStatementStopsInFunctionsThatWereCompiled) {
+  JSValue pre = eval(
+      "function deep(a) { debugger; return a + 1; }\n"
+      "function caller(n) { var s = 0; for (var i = 0; i < n; i++) s = deep(s); return s; }\n"
+      "for (var k = 0; k < 300; k++) caller(1000); caller(1000)");
+  JS_FreeValue(ctx_, pre);
+  TraceState st;
+  JS_SetDebugTraceHandler(ctx_, traceCb, &st);
+  EXPECT_EQ(evalToString("caller(3)"), "3");
+  EXPECT_EQ(st.debuggerStmts, 3);
+  JS_SetDebugTraceHandler(ctx_, nullptr, nullptr);
+}
+
+struct Probe {
+  int calls = 0;
+  int writeAt = 0;  // the call at which `name` is set to 100 in the caller
+  int level = 1;
+  const char *name = "a";
+  int result = -99;
+  std::string seen, after;
+};
+
+static std::string variableOf(JSContext *ctx, int level, const char *name) {
+  JSDebugLocalVar *vars = nullptr;
+  int count = 0;
+  std::string out = "none";
+  if (JS_GetLocalVariablesAtLevel(ctx, level, &vars, &count) < 0) return "bad";
+  for (int i = 0; i < count; i++)
+    if (strcmp(vars[i].name, name) == 0) {
+      const char *s = JS_ToCString(ctx, vars[i].value);
+      out = s ? s : "?";
+      JS_FreeCString(ctx, s);
+    }
+  JS_FreeLocalVariables(ctx, vars, count);
+  return out;
+}
+
+static JSValue probeCall(JSContext *ctx, JSValue, int, JSValue *) {
+  auto *p = static_cast<Probe *>(JS_GetContextOpaque(ctx));
+  if (++p->calls == p->writeAt) {
+    p->seen = variableOf(ctx, p->level, p->name);
+    p->result = JS_SetVariableAtLevel(
+        ctx, p->level, p->name, JS_NewInt32(ctx, 100));
+    p->after = variableOf(ctx, p->level, p->name);
+  }
+  return JS_NewInt32(ctx, 0);
+}
+
+// A variable of a function that runs in compiled code is written, and the
+// function goes on with it: an argument, one that is assigned to, one of a
+// function built into its caller, and one that a closure captures.
+TEST_F(DebuggerTest, VariablesOfCompiledFunctionsCanBeSet) {
+  struct Case {
+    const char *source, *call, *name, *seen, *want;
+    int level;
+  } cases[] = {
+      {"function f(a) { probe(); return a * 2; }", "f(7)", "a", "7", "200", 1},
+      {"function f(a) { a = a + 1; probe(); return a * 2; }", "f(7)", "a", "8", "200", 1},
+      {"function g(a) { return probe() + a * 2; }\n"
+       "function f(b) { return g(b) + b; }", "f(7)", "a", "7", "207", 1},
+      {"function g(x) { return probe() + x; }\n"
+       "function f(a) { return g(1) + a; }", "f(7)", "a", "7", "101", 2},
+      {"function f(b) { var a = b; var h = () => a; probe(); return h() + a; }",
+       "f(7)", "a", "7", "200", 1},
+      {"function f(b) { let a = b; try { probe(); } catch (e) { return -1 } return a * 2; }",
+       "f(7)", "a", "7", "200", 1},
+      {"function f(a) { var s = 0; for (var i = 0; i < 1; i++) { probe(); s += a; } return s; }",
+       "f(7)", "a", "7", "100", 1},
+  };
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "probe", JS_NewCFunction(ctx_, probeCall, "probe", 0));
+  JS_FreeValue(ctx_, global);
+  auto onThrow = [](JSContext *, JSValueConst, bool, void *) {};
+  for (const Case &c : cases) {
+    Probe p;
+    p.name = c.name;
+    p.level = c.level;
+    JS_SetContextOpaque(ctx_, &p);
+    JS_FreeValue(ctx_, eval(c.source));
+    JS_SetDebugExceptionHandler(ctx_, onThrow, nullptr);
+    const std::string warm = std::string("for (var k = 0; k < 60000; k++) ") + c.call;
+    const std::string before = evalToString(warm.c_str());
+    for (int again = 0; again < 3; again++) {
+      p.writeAt = p.calls + 1;
+      EXPECT_EQ(evalToString(c.call), c.want) << c.source;
+      EXPECT_EQ(p.result, 0) << c.source;
+      EXPECT_EQ(p.seen, c.seen) << c.source;
+      EXPECT_EQ(p.after, "100") << c.source;
+      p.writeAt = 0;
+      EXPECT_EQ(evalToString(warm.c_str()), before) << c.source;
+    }
+    JS_SetDebugExceptionHandler(ctx_, nullptr, nullptr);
+  }
+  JS_SetContextOpaque(ctx_, nullptr);
+}
+
 // Arming is a SEPARATE switch from handler installation, and it has to work in
 // both directions. The disarm direction is the optimization and gets exercised
 // by everything; the ARM direction is the one that silently breaks a debugger,
@@ -1049,6 +1148,54 @@ TEST_F(DebuggerTest, EvaluatingInAnOuterFrame) {
           "  t += callee({ v: i }); return t }\n"
           "hot(3000) + wrong"),
       "4498500");
+}
+
+// Nothing but the frame holds the object of a constructor that never reads
+// `this`: it is there after the collections of what is evaluated in a pause.
+TEST_F(DebuggerTest, AConstructorPausedKeepsItsObject) {
+  JS_SetDebugTraceHandler(
+      ctx_,
+      [](JSContext *ctx, JSAtom, JSAtom, int, int, int flags, void *) {
+        if (!(flags & JS_DEBUG_TRACE_DEBUGGER_STMT)) return 0;
+        static const char text[] =
+            "(function () { var keep = []; for (var i = 0; i < 20000; i++)"
+            " keep.push({ i, me: keep }); collect(); collect();"
+            " return keep.length })()";
+        for (int level = 0; level < 2; level++) {
+          JSValue v = JS_EvalInStackFrame(
+              ctx, level, text, sizeof(text) - 1, "<expr>");
+          EXPECT_EQ(valueToString(ctx, v), "20000");
+          JS_FreeValue(ctx, v);
+        }
+        return 0;
+      },
+      nullptr);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "collect",
+      JS_NewCFunction(
+          ctx_,
+          [](JSContext *ctx, JSValueConst, int, JSValueConst *) -> JSValue {
+            JS_RunGC(JS_GetRuntime(ctx));
+            return JS_UNDEFINED;
+          },
+          "collect", 0));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(
+      evalToString(
+          "function Plain() { debugger }\n"
+          "Plain.prototype.name = 'plain';\n"
+          "class Base { constructor() { debugger } get name() { return 'base' } }\n"
+          "class Derived extends Base { constructor() { super(); debugger } }\n"
+          "class Field { v = 7; constructor() { debugger } }\n"
+          "function make(C) { return new C() }\n"
+          "var out = [];\n"
+          "for (var i = 0; i < 3; i++) {\n"
+          "  var a = make(Plain), b = make(Base), c = make(Derived), d = make(Field);\n"
+          "  a.x = b.x = c.x = i;\n"
+          "  out.push(a.name, b.name, c.name, d.v, a.x + b.x + c.x) }\n"
+          "out.join()"),
+      "plain,base,base,7,0,plain,base,base,7,3,plain,base,base,7,6");
 }
 
 #endif  // JS_ENABLE_DEBUGGER

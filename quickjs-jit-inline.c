@@ -368,6 +368,8 @@ static uint32_t view_access(JB *jb, int id, uint32_t thisv, const uint32_t *args
     if (argc < 1 + put || jb->effect || (fb & (JF_NONNUM | JF_TYPE | JF_SHAPE | JF_BOUNDS)) || !(jj_at(g, thisv)->type & JT_OBJ) || !(jj_at(g, args[0])->type & JT_NUM) ||
         (put && (!(jj_at(g, args[1])->type & JT_NUM) || g->lay->ta_frozen)))
         return JN_NONE;
+    if (put)
+        g->ta_put_used = 1;
     if (size > 1 && argc > 1 + put) {
         const JNode *x = jj_at(g, jb_res(jb, args[1 + put]));
 

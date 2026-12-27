@@ -104,6 +104,13 @@ class CDPTest : public ::testing::Test {
     return ask(R"J("method":"Runtime.callFunctionOn","params":{)J" + params + "}");
   }
 
+  void drain() {
+    JSContext *ctx = nullptr;
+    while (JS_IsJobPending(rt_))
+      if (JS_ExecutePendingJob(rt_, &ctx) < 0)
+        JS_FreeValue(ctx, JS_GetException(ctx));
+  }
+
   /// The first message containing `needle`, or "" if none did.
   std::string find(const std::string &needle) {
     std::lock_guard<std::mutex> guard(lock_);
@@ -119,6 +126,8 @@ class CDPTest : public ::testing::Test {
     }
     return false;
   }
+
+  static QJSCDPAgent *agentOf(CDPTest *t) { return t->agent_; }
 
   JSRuntime *rt_ = nullptr;
   JSContext *ctx_ = nullptr;
@@ -456,12 +465,14 @@ TEST_F(CDPWaitTest, SkippingAllPausesSkipsThem) {
 TEST_F(CDPWaitTest, WhatIsNotSupportedIsRefused) {
   const char *const refused[] = {
       R"J("method":"Debugger.setPauseOnExceptions","params":{"state":"some"})J",
-      R"J("method":"Debugger.setAsyncCallStackDepth","params":{"maxDepth":32})J",
-      R"J("method":"Debugger.setBlackboxPatterns","params":{"patterns":["x"]})J"};
+      R"J("method":"Debugger.setBlackboxPatterns","params":{"patterns":["("]})J",
+      R"J("method":"Debugger.setBlackboxedRanges","params":{"scriptId":"77","positions":[]})J"};
   const char *const accepted[] = {
       R"J("method":"Debugger.setPauseOnExceptions","params":{"state":"none"})J",
       R"J("method":"Debugger.setPauseOnExceptions","params":{"state":"caught"})J",
+      R"J("method":"Debugger.setAsyncCallStackDepth","params":{"maxDepth":32})J",
       R"J("method":"Debugger.setAsyncCallStackDepth","params":{"maxDepth":0})J",
+      R"J("method":"Debugger.setBlackboxPatterns","params":{"patterns":["x"]})J",
       R"J("method":"Debugger.setBlackboxPatterns","params":{"patterns":[]})J"};
   for (const char *m : refused) {
     sent_.clear();
@@ -635,9 +646,190 @@ TEST_F(CDPTest, CallFunctionOnWithAPromise) {
   EXPECT_TRUE(has(
       call(R"J("functionDeclaration":"() => Promise.reject(4)")J" + end),
       R"J("exceptionDetails")J"));
-  EXPECT_TRUE(has(
-      call(R"J("functionDeclaration":"() => new Promise(() => {})")J" + end),
+}
+
+// A promise that is not settled yet is answered when it is.
+TEST_F(CDPTest, APromiseIsWaitedFor) {
+  const std::string end =
+      R"J(,"executionContextId":1,"awaitPromise":true)J";
+  auto pending = [&](const std::string &request) {
+    return ask(request).empty();
+  };
+  EXPECT_TRUE(pending(
+      R"J("method":"Runtime.callFunctionOn","params":{"functionDeclaration":"() => new Promise((a, b) => { yes = a; no = b })")J" +
+      end + "}"));
+  const std::string first = R"J("id":)J" + std::to_string(asked_) + ",";
+  EXPECT_EQ(run("yes(35); 1", "a.js"), 1);
+  EXPECT_TRUE(find(first).empty());
+  drain();
+  EXPECT_TRUE(has(find(first), R"J("value":35)J"));
+
+  EXPECT_TRUE(pending(
+      R"J("method":"Runtime.evaluate","params":{"expression":"new Promise((a, b) => { no = b })","awaitPromise":true})J"));
+  const std::string second = R"J("id":)J" + std::to_string(asked_) + ",";
+  EXPECT_EQ(run("no(new Error('later')); 1", "a.js"), 1);
+  drain();
+  EXPECT_TRUE(has(find(second), R"J("exceptionDetails")J"));
+  EXPECT_TRUE(has(find(second), "later"));
+
+  // nobody can settle this one
+  ask(R"J("method":"Runtime.evaluate","params":{"expression":"new Promise(() => {})","awaitPromise":true})J");
+  const std::string third = R"J("id":)J" + std::to_string(asked_) + ",";
+  JS_RunGC(rt_);
+  JS_RunGC(rt_);
+  qjs_cdp_poll(agent_);
+  EXPECT_TRUE(has(find(third), "collected"));
+}
+
+// The agent goes while a request waits, and the promise is settled afterwards.
+TEST_F(CDPTest, FreeingTheAgentWhileARequestWaits) {
+  ask(R"J("method":"Runtime.evaluate","params":{"expression":"new Promise((a) => { yes = a })","awaitPromise":true})J");
+  freeAgent(ctx_, JS_UNDEFINED, 0, nullptr);
+  const size_t before = sent_.size();
+  EXPECT_EQ(run("yes(1); 1", "a.js"), 1);
+  drain();
+  EXPECT_EQ(sent_.size(), before);
+}
+
+
+// --- stacks across time -----------------------------------------------------
+
+TEST_F(CDPWaitTest, APauseShowsWhereThePromiseCameFrom) {
+  send(R"J({"id":3,"method":"Debugger.setAsyncCallStackDepth","params":{"maxDepth":4}})J");
+  run("function asks() { return Promise.resolve(1).then(function late() { debugger }) }\n"
+      "function outer() { asks() }\nouter();\n",
+      "a.js");
+  drain();
+  const std::string m = find("Debugger.paused");
+  const size_t at = m.find(R"J("asyncStackTrace")J");
+  ASSERT_NE(at, std::string::npos) << m;
+  const std::string rest = m.substr(at);
+  EXPECT_TRUE(has(rest, R"J("description":"Promise.then")J")) << rest;
+  EXPECT_TRUE(has(rest, R"J("functionName":"asks")J")) << rest;
+  EXPECT_TRUE(has(rest, R"J("functionName":"outer")J")) << rest;
+  EXPECT_FALSE(has(rest, R"J("functionName":"late")J")) << rest;
+}
+
+TEST_F(CDPWaitTest, APauseBehindAnAwaitShowsWhoWaited) {
+  send(R"J({"id":3,"method":"Debugger.setAsyncCallStackDepth","params":{"maxDepth":4}})J");
+  run("async function waits() { await null; debugger }\n"
+      "function outer() { waits() }\nouter();\n",
+      "a.js");
+  drain();
+  const std::string m = find("Debugger.paused");
+  const size_t at = m.find(R"J("asyncStackTrace")J");
+  ASSERT_NE(at, std::string::npos) << m;
+  EXPECT_TRUE(has(m.substr(at), R"J("description":"await")J")) << m;
+  EXPECT_TRUE(has(m.substr(at), R"J("functionName":"outer")J")) << m;
+}
+
+TEST_F(CDPWaitTest, ATaskOfTheEmbeddersShowsWhereItWasAskedFor) {
+  static int task;
+  send(R"J({"id":3,"method":"Debugger.setAsyncCallStackDepth","params":{"maxDepth":2}})J");
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "later",
+      JS_NewCFunction(
+          ctx_,
+          [](JSContext *ctx, JSValue, int, JSValue *) {
+            auto *self = static_cast<CDPTest *>(JS_GetContextOpaque(ctx));
+            qjs_cdp_async_task_scheduled(
+                agentOf(self), ctx, "setTimeout", &task, false);
+            return JS_UNDEFINED;
+          },
+          "later", 0));
+  JS_FreeValue(ctx_, global);
+  run("function starts() { later() }\nstarts();\n", "a.js");
+  qjs_cdp_async_task_started(agent_, &task);
+  run("debugger;\n", "b.js");
+  qjs_cdp_async_task_finished(agent_, &task);
+  const std::string m = find("Debugger.paused");
+  EXPECT_TRUE(has(m, R"J("description":"setTimeout")J")) << m;
+  EXPECT_TRUE(has(m, R"J("functionName":"starts")J")) << m;
+  sent_.clear();
+  run("debugger;\n", "b.js");
+  EXPECT_FALSE(has(find("Debugger.paused"), "asyncStackTrace"));
+}
+
+// Many promises: the oldest stacks make room, and nothing is left behind.
+TEST_F(CDPWaitTest, ManyPromisesKeepTheirStacksInOrder) {
+  send(R"J({"id":3,"method":"Debugger.setAsyncCallStackDepth","params":{"maxDepth":3}})J");
+  EXPECT_EQ(
+      run("var n = 0; async function f() { for (let i = 0; i < 9000; i++) "
+          "await i; n = 1 } f(); 5",
+          "a.js"),
+      5);
+  drain();
+  EXPECT_EQ(run("n", "b.js"), 1);
+  send(R"J({"id":4,"method":"Debugger.setAsyncCallStackDepth","params":{"maxDepth":0}})J");
+  EXPECT_EQ(run("Promise.resolve().then(() => { n = 2 }); 6", "c.js"), 6);
+  drain();
+  EXPECT_EQ(run("n", "b.js"), 2);
+}
+
+// --- black boxes ------------------------------------------------------------
+
+TEST_F(CDPWaitTest, NothingStopsInABlackBox) {
+  static const char lib[] = "function lib(f) { debugger; return f() }\n";
+  qjs_cdp_script_loaded(agent_, "http://x/lib.js", lib);
+  run(lib, "http://x/lib.js");
+  static const char app[] = "lib(function mine() { debugger; return 1 });\n";
+  qjs_cdp_script_loaded(agent_, "http://x/app.js", app);
+  send(R"J({"id":3,"method":"Debugger.setBlackboxPatterns","params":{"patterns":["/lib\\.js$"]}})J");
+  run(app, "http://x/app.js");
+  EXPECT_EQ(pauses(), 1);
+  EXPECT_TRUE(has(find("Debugger.paused"), R"J("functionName":"mine")J"));
+
+  sent_.clear();
+  send(R"J({"id":4,"method":"Debugger.setBlackboxPatterns","params":{"patterns":[]}})J");
+  run(app, "http://x/app.js");
+  EXPECT_EQ(pauses(), 2);
+
+  // a breakpoint that somebody set there stops all the same
+  sent_.clear();
+  send(R"J({"id":5,"method":"Debugger.setBlackboxPatterns","params":{"patterns":["lib"]}})J");
+  send(R"J({"id":6,"method":"Debugger.setBreakpointByUrl","params":{"url":"http://x/lib.js","lineNumber":0}})J");
+  run(app, "http://x/app.js");
+  EXPECT_GE(pauses(), 2);
+}
+
+TEST_F(CDPWaitTest, PartOfAScriptIsABlackBox) {
+  static const char text[] =
+      "function a() { debugger }\nfunction b() { debugger }\n"
+      "function c() { debugger }\na(); b(); c();\n";
+  qjs_cdp_script_loaded(agent_, "parts.js", text);
+  const std::string id = [&] {
+    const std::string m = find("scriptParsed");
+    const size_t at = m.find(R"J("scriptId":")J") + 12;
+    return m.substr(at, m.find('"', at) - at);
+  }();
+  const std::string set =
+      R"J("method":"Debugger.setBlackboxedRanges","params":{"scriptId":")J" + id +
+      R"J(","positions":)J";
+  EXPECT_FALSE(has(
+      ask(set +
+          R"J([{"lineNumber":1,"columnNumber":0},{"lineNumber":2,"columnNumber":0}]})J"),
       R"J("error")J"));
+  run(text, "parts.js");
+  EXPECT_EQ(pauses(), 2);
+  for (const auto &m : sent_)
+    EXPECT_FALSE(has(m, R"J("callFrameId":"0","functionName":"b")J")) << m;
+  EXPECT_TRUE(has(
+      ask(set +
+          R"J([{"lineNumber":2,"columnNumber":0},{"lineNumber":1,"columnNumber":0}]})J"),
+      "not sorted"));
+}
+
+TEST_F(CDPWaitTest, AnExceptionInABlackBoxDoesNotStop) {
+  static const char lib[] = "function bad() { try { throw 1 } catch (e) { } }\n";
+  qjs_cdp_script_loaded(agent_, "lib.js", lib);
+  run(lib, "lib.js");
+  send(R"J({"id":3,"method":"Debugger.setPauseOnExceptions","params":{"state":"all"}})J");
+  run("bad();\n", "app.js");
+  EXPECT_EQ(pauses(), 1);
+  send(R"J({"id":4,"method":"Debugger.setBlackboxPatterns","params":{"patterns":["lib"]}})J");
+  run("bad();\n", "app.js");
+  EXPECT_EQ(pauses(), 1);
 }
 
 // --- stopping at exceptions -------------------------------------------------

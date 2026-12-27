@@ -4322,6 +4322,7 @@ again:
     }
     out->uses_put_epoch = g->put_epoch_used != 0;
     out->uses_iter = g->iter_used != 0;
+    out->uses_ta_put = g->ta_put_used != 0;
     out->ok = 1;
     return 1;
 }

@@ -462,6 +462,59 @@ static uint32_t encode_snap(L *l, uint32_t s, int mode)
     return l->snaps.n - 1;
 }
 
+/* For a debugger, the variables of the state of call `n` whose values are in memory while it runs. `gsaved`: see new_site. */
+static uint32_t encode_shown(L *l, uint32_t n, uint32_t s, uint32_t gsaved)
+{
+    const JSnap *q;
+    JSJitSnap o;
+    uint32_t i;
+
+    if (s == JN_NONE || l->A.failed)
+        return JN_NONE;
+    memset(&o, 0, sizeof(o));
+    o.parent = encode_shown(l, n, l->g->snaps.v[s].parent, gsaved);
+    q = &l->g->snaps.v[s];
+    o.fn = q->fn;
+    o.pc = q->pc;
+    o.cur_pc = q->cur_pc;
+    o.argc = q->argc;
+    o.dst = q->dst;
+    o.flags = q->flags | JSF_SHOWN;
+    o.callee = loc_of(l, q->callee, SNAP_BT);
+    o.first = l->words.n;
+    for (i = 0; i < q->n; i++) {
+        const JSnapEnt *e = &l->g->ents.v[q->first + i];
+        const JNode *x = jj_at(l->g, e->node);
+        const JLoc *a = &l->al->loc[e->node];
+        uint32_t w;
+
+        if (JD_KIND(e->dst) == JD_REG || x->op == J_VOBJ ||
+            (JD_KIND(e->dst) == JD_MORE && JD_KIND2(e->dst) != JD_CELLV && JD_KIND2(e->dst) != JD_CELLA))
+            continue;
+        if (jj_is_const(x) || a->slot < -1) {
+            w = loc_of(l, e->node, SNAP_BT);
+        } else {
+            /* a place may hold something else before and after the time the value needs it */
+            if (a->start >= l->pos || a->end <= l->pos ||
+                (x->block != jj_at(l->g, n)->block && !jj_dominates(l->g, x->block, jj_at(l->g, n)->block)))
+                continue;
+            if (a->slot >= 0 && a->slot_live)
+                w = loc_of(l, e->node, SNAP_BT);
+            else if (a->reg != JJ_NOREG && !a->fp && (gsaved >> a->reg & 1))
+                w = JLOC(JL_SLOT, x->rep, save_g(l, a->reg));
+            else
+                continue;
+        }
+        if (!jj_push(l->g->a, &l->words, e->dst) || !jj_push(l->g->a, &l->words, w))
+            lfail(l);
+        o.n++;
+    }
+    o.vfirst = l->vobjs.n;
+    if (!jj_push(l->g->a, &l->snaps, o))
+        lfail(l);
+    return l->snaps.n - 1;
+}
+
 /* The label of a stub that leaves the code for the reason and state of node `n`. */
 /* The label of a stub for exit `e`, which `lastexit` may know. */
 static uint32_t exit_for(L *l, LExit e)
@@ -581,6 +634,8 @@ static uint32_t new_site(L *l, uint32_t n, uint32_t gsaved)
     s.bt = encode_snap(l, jj_at(l->g, n)->snap, gsaved && jj_at(l->g, n)->op == J_POLL ? SNAP_SAVED : SNAP_BT);
     /* every value a handler reads has a slot (JLoc.in_slot) */
     s.snap = l->g->reason[n] == JX_CATCH ? encode_snap(l, jj_at(l->g, n)->snap, SNAP_SAVED) : JN_NONE;
+    if (s.snap == JN_NONE && l->g->in != NULL && l->g->in->debug)
+        s.snap = encode_shown(l, n, jj_at(l->g, n)->snap, gsaved);
     if (!jj_push(l->g->a, &l->sites, s))
         lfail(l);
     return l->sites.n - 1;

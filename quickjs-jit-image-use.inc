@@ -731,6 +731,8 @@ static int im_place(JSJitImage *M, JSContext *ctx, JSFunctionBytecode *b, uint32
     if (J->max >= 0 && M->ninst >= (uint32_t)J->max)      /* QJS_JIT_MAX: to find the piece that does something wrong */
         return 0;
 #endif
+    if ((e->flags & IM_TA_PUT) && J->lay.ta_frozen)
+        return 0;
     if (M->whole[no] == 0)
         M->whole[no] = im_hash(im_hash(1, code, e->code_len), M->rec + e->rec_at, e->rec_len) == e->sum ? 1 : 2;
     if (M->whole[no] == 2) {
@@ -869,6 +871,7 @@ static int im_place(JSJitImage *M, JSContext *ctx, JSFunctionBytecode *b, uint32
     o->self_pos = JN_NONE;
     o->uses_put_epoch = (e->flags & IM_PUT_EPOCH) != 0;
     o->uses_iter = (e->flags & IM_ITER) != 0;
+    o->uses_ta_put = (e->flags & IM_TA_PUT) != 0;
     o->ok = 1;
     job->epoch = rt->ic_put_epoch;
     job->gen = J->gv_gen;
@@ -1160,6 +1163,7 @@ static int im_check(JSJit *J, JSContext *ctx)
     M->ready = 2;
     im_layout(ctx, M->job);
     im_plain_layout(&lay, &M->job->lay);
+    lay.ta_frozen = M->h->lay.ta_frozen;        /* of the single piece, see IM_TA_PUT */
     if (memcmp(&lay, &M->h->lay, sizeof(lay)) != 0) {
         for (i = 0; i < sizeof(lay) && ((uint8_t *)&lay)[i] == ((const uint8_t *)&M->h->lay)[i]; i++)
             ;
