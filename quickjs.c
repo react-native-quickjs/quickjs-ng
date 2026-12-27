@@ -131207,6 +131207,7 @@ int JS_AddIntrinsicPromise(JSContext *ctx)
 }
 
 /* URI handling */
+JS_RARE_BEGIN
 
 static int string_get_hex(JSString *p, int k, int n) {
     int c = 0, h;
@@ -131507,7 +131508,10 @@ static const JSCFunctionListEntry js_global_funcs[] = {
     JS_CFUNC_DEF("eval", 1, js_global_eval ),
 };
 
+JS_RARE_END
+
 /* Date */
+JS_RARE_BEGIN
 
 static int64_t math_mod(int64_t a, int64_t b) {
     /* return positive modulo */
@@ -132720,6 +132724,8 @@ int JS_AddIntrinsicEval(JSContext *ctx)
 #endif // QJS_DISABLE_PARSER
     return 0;
 }
+
+JS_RARE_END
 
 /* BigInt */
 
@@ -136999,6 +137005,7 @@ int JS_GetTypedArrayType(JSValueConst obj)
 }
 
 /* Atomics */
+JS_RARE_BEGIN
 #ifdef CONFIG_ATOMICS
 
 typedef enum AtomicsOpEnum {
@@ -137639,6 +137646,8 @@ int JS_AddIntrinsicTypedArrays(JSContext *ctx)
     return 0;
 }
 
+JS_RARE_END
+
 /* Performance */
 
 static double js__now_ms(void)
@@ -138158,6 +138167,7 @@ static void insert_weakref_record(JSRuntime *rt, JSValueConst target,
 }
 
 /* CallSite */
+JS_RARE_BEGIN
 
 #if QJS_EMBED
 static void js_callsite_finalizer(JSRuntime *rt, JSValueConst val);
@@ -139065,6 +139075,8 @@ decode_partial:
     *p_read = src_len;
     return written;
 }
+
+JS_RARE_END
 
 /* Hex helpers */
 static const char u8a_hex_digits[] = "0123456789abcdef";
@@ -140007,8 +140019,10 @@ static no_inline void js_debug_exception(JSContext *ctx)
 #endif
 #if QJS_EMBED
 #include "quickjs-embed.inc"
+JS_RARE_BEGIN
 #include "quickjs-embed-code.inc"
 #include "quickjs-embed-errors.inc"
+JS_RARE_END
 #include "quickjs-embed-value.inc"
 #include "quickjs-embed-mem.inc"
 #endif
