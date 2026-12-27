@@ -137558,12 +137558,13 @@ static JSValue js_atomics_notify(JSContext *ctx,
             return JS_EXCEPTION;
     }
 
+    /* nobody waits there, even if the count's valueOf made it shorter or detached it */
+    if (!abuf->shared)
+        return js_int32(0);
     /* check if an evil .valueOf has resized or detached the array */
     if (idx >= p->u.array.count)
         return JS_ThrowRangeError(ctx, "out-of-bound access");
 
-    if (!abuf->shared)
-        return js_int32(0);
     return js_int32((int32_t)js_atomics_notify_at(p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2), count));
 }
 
