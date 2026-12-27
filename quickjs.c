@@ -23292,6 +23292,14 @@ static int JS_SetPropertyInternal2(JSContext *ctx, JSValueConst obj, JSAtom prop
         if (p == p1)
             break;
         goto prototype_lookup;
+    case JS_TAG_STRING:
+    case JS_TAG_STRING_ROPE:
+        /* its characters and its length are properties of its own, and read-only */
+        if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT &&
+            (prop == JS_ATOM_length ||
+             (__JS_AtomIsTaggedInt(prop) && __JS_AtomToUInt32(prop) < string_rope_get_len(obj))))
+            goto read_only_prop;
+        /* fall thru */
     default:
         if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
             obj = JS_GetPrototypePrimitive(ctx, obj);
