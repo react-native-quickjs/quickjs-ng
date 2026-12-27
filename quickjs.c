@@ -72170,6 +72170,11 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
     case TOK_CONST:
     haslet:
         if (!(decl_mask & DECL_MASK_OTHER)) {
+#if QJS_EMBED
+            if (s->token.val == TOK_CONST)
+                js_parse_error(s, "Unexpected token 'const'");
+            else
+#endif
             js_parse_error(s, "lexical declarations can't appear in single-statement context");
             goto fail;
         }
@@ -72992,7 +72997,11 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
 
     case TOK_CLASS:
         if (!(decl_mask & DECL_MASK_OTHER)) {
+#if QJS_EMBED
+            js_parse_error(s, "Unexpected token 'class'");
+#else
             js_parse_error(s, "class declarations can't appear in single-statement context");
+#endif
             goto fail;
         }
         if (js_parse_class(s, false, JS_PARSE_EXPORT_NONE))
