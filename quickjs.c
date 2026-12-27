@@ -137305,11 +137305,13 @@ static JSValue js_atomics_isLockFree(JSContext *ctx,
     return js_bool(ret);
 }
 
+/* One that waits at an address, for Atomics.notify or that of a WebAssembly memory over the same bytes. */
 typedef struct JSAtomicsWaiter {
     struct list_head link;
-    bool linked;
+    void (*wake)(struct JSAtomicsWaiter *waiter); /* it is notified and no longer in the list; the lock is held */
+    bool linked; /* it is in the list; whoever takes it out with the lock held was the first */
     js_cond_t cond;
-    int32_t *ptr;
+    void *ptr;
 } JSAtomicsWaiter;
 
 static js_once_t js_atomics_once = JS_ONCE_INIT;
@@ -137346,10 +137348,10 @@ static JSValue js_atomics_pause(JSContext *ctx, JSValueConst this_obj,
 #if QJS_EMBED
 /* Sleeps like js_cond_timedwait, but calls what other threads ask for (JS_RequestInterrupt). -1: timed out. -2: there is an exception, and the
    waiter and the lock are gone. */
-static int js_embed_wait(JSContext *ctx, JSAtomicsWaiter *waiter, int64_t timeout)
+static int js_embed_wait(JSContext *ctx, JSAtomicsWaiter *waiter, int64_t timeout_ns)
 {
     JSRuntime *rt = ctx->rt;
-    int64_t end = timeout < INT64_MAX / 1000000 ? (int64_t)js__hrtime_ns() + timeout * 1000000 : INT64_MAX, left;
+    int64_t now = (int64_t)js__hrtime_ns(), end = timeout_ns >= 0 && timeout_ns < INT64_MAX - now ? now + timeout_ns : INT64_MAX, left;
     int ret = 0;
 
     rt->embed.waiter = waiter;
@@ -137360,8 +137362,7 @@ static int js_embed_wait(JSContext *ctx, JSAtomicsWaiter *waiter, int64_t timeou
             ret = js_embed_attention(ctx);
             js_mutex_lock(&js_atomics_mutex);
             if (ret) {
-                if (waiter->linked)
-                    list_del(&waiter->link);
+                js_atomics_waiter_remove(waiter);
                 js_mutex_unlock(&js_atomics_mutex);
                 js_cond_destroy(&waiter->cond);
                 return -2;
@@ -137385,18 +137386,110 @@ static int js_embed_wait(JSContext *ctx, JSAtomicsWaiter *waiter, int64_t timeou
 }
 #endif
 
+/* The lock is held for these three. */
+static bool js_atomics_differs(const void *ptr, int size_log2, int64_t value)
+{
+    if (size_log2 == 3)
+        return __atomic_load_n((const int64_t *)ptr, __ATOMIC_SEQ_CST) != value;
+    return __atomic_load_n((const int32_t *)ptr, __ATOMIC_SEQ_CST) != (int32_t)value;
+}
+
+static void js_atomics_waiter_add(JSAtomicsWaiter *waiter, void *ptr)
+{
+    waiter->ptr = ptr;
+    waiter->linked = true;
+    list_add_tail(&waiter->link, &js_atomics_waiter_list);
+}
+
+static void js_atomics_waiter_remove(JSAtomicsWaiter *waiter)
+{
+    if (waiter->linked)
+        list_del(&waiter->link);
+    waiter->linked = false;
+}
+
+static void js_atomics_wake_thread(JSAtomicsWaiter *waiter)
+{
+    js_cond_signal(&waiter->cond);
+}
+
+enum { JS_WAIT_OK, JS_WAIT_NOT_EQUAL, JS_WAIT_TIMED_OUT };
+
+/* Sleeps until somebody notifies `ptr`, if the 4 or 8 bytes there are `value`. timeout_ns < 0: without end. -1 with an exception. */
+static int js_atomics_wait_at(JSContext *ctx, void *ptr, int size_log2, int64_t value, int64_t timeout_ns)
+{
+    JSAtomicsWaiter waiter;
+    int ret = 0;
+
+    /* XXX: inefficient if large number of waiters, should hash on
+       'ptr' value */
+    js_mutex_lock(&js_atomics_mutex);
+    if (js_atomics_differs(ptr, size_log2, value)) {
+        js_mutex_unlock(&js_atomics_mutex);
+        return JS_WAIT_NOT_EQUAL;
+    }
+    waiter.wake = js_atomics_wake_thread;
+    js_cond_init(&waiter.cond);
+    js_atomics_waiter_add(&waiter, ptr);
+#if QJS_EMBED
+    ret = js_embed_wait(ctx, &waiter, timeout_ns);
+    if (ret == -2)
+        return -1;
+#else
+    if (timeout_ns < 0) {
+        while (waiter.linked)
+            js_cond_wait(&waiter.cond, &js_atomics_mutex);
+    } else {
+        int64_t now = (int64_t)js__hrtime_ns(), end = timeout_ns < INT64_MAX - now ? now + timeout_ns : INT64_MAX;
+
+        while (waiter.linked && ret == 0) {
+            int64_t left = end - (int64_t)js__hrtime_ns();
+
+            ret = left <= 0 ? -1 : 0;
+            if (ret == 0)
+                js_cond_timedwait(&waiter.cond, &js_atomics_mutex, left);
+        }
+    }
+#endif
+    js_atomics_waiter_remove(&waiter);
+    js_mutex_unlock(&js_atomics_mutex);
+    js_cond_destroy(&waiter.cond);
+    return ret == -1 ? JS_WAIT_TIMED_OUT : JS_WAIT_OK;
+}
+
+/* Wakes at most `count` of those that wait at `ptr`, the first ones first, and returns how many. */
+static uint32_t js_atomics_notify_at(void *ptr, uint32_t count)
+{
+    struct list_head *el, *el1;
+    uint32_t n = 0;
+
+    if (count == 0)
+        return 0;
+    js_mutex_lock(&js_atomics_mutex);
+    list_for_each_safe(el, el1, &js_atomics_waiter_list) {
+        JSAtomicsWaiter *waiter = list_entry(el, JSAtomicsWaiter, link);
+
+        if (waiter->ptr != ptr)
+            continue;
+        js_atomics_waiter_remove(waiter);
+        waiter->wake(waiter); /* it may be gone or in another list afterwards */
+        if (++n == count)
+            break;
+    }
+    js_mutex_unlock(&js_atomics_mutex);
+    return n;
+}
+
 static JSValue js_atomics_wait(JSContext *ctx,
                                JSValueConst this_obj,
                                int argc, JSValueConst *argv)
 {
     int64_t v;
     int32_t v32;
-    void *ptr;
     int64_t timeout;
     uint64_t idx;
     JSObject *p;
-    JSAtomicsWaiter waiter_s, *waiter;
-    int ret, size_log2, res;
+    int size_log2;
     double d;
 
     p = js_atomics_get_buf(ctx, argv[0], argv[1], NULL, &idx, 2);
@@ -137413,12 +137506,12 @@ static JSValue js_atomics_wait(JSContext *ctx,
     }
     if (JS_ToFloat64(ctx, &d, argv[3]))
         return JS_EXCEPTION;
-    if (isnan(d) || d >= 0x1p63)
-        timeout = INT64_MAX;
+    if (isnan(d) || d * 1e6 >= 0x1p63)
+        timeout = -1;
     else if (d < 0)
         timeout = 0;
     else
-        timeout = (int64_t)d;
+        timeout = (int64_t)(d * 1e6); /* ns */
     if (!ctx->rt->can_block)
         return JS_ThrowTypeError(ctx, "cannot block in this thread");
 
@@ -137426,47 +137519,15 @@ static JSValue js_atomics_wait(JSContext *ctx,
     if (idx >= p->u.array.count)
         return JS_ThrowRangeError(ctx, "out-of-bound access");
 
-    ptr = p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2);
-
-    /* XXX: inefficient if large number of waiters, should hash on
-       'ptr' value */
-    js_mutex_lock(&js_atomics_mutex);
-    if (size_log2 == 3) {
-        res = *(int64_t *)ptr != v;
-    } else {
-        res = *(int32_t *)ptr != v;
-    }
-    if (res) {
-        js_mutex_unlock(&js_atomics_mutex);
-        return JS_AtomToString(ctx, JS_ATOM_not_equal);
-    }
-
-    waiter = &waiter_s;
-    waiter->ptr = ptr;
-    js_cond_init(&waiter->cond);
-    waiter->linked = true;
-    list_add_tail(&waiter->link, &js_atomics_waiter_list);
-
-#if QJS_EMBED
-    ret = js_embed_wait(ctx, waiter, timeout);
-    if (ret == -2)
-        return JS_EXCEPTION;
-#else
-    if (timeout == INT64_MAX) {
-        js_cond_wait(&waiter->cond, &js_atomics_mutex);
-        ret = 0;
-    } else {
-        ret = js_cond_timedwait(&waiter->cond, &js_atomics_mutex, timeout * 1e6 /* to ns */);
-    }
-#endif
-    if (waiter->linked)
-        list_del(&waiter->link);
-    js_mutex_unlock(&js_atomics_mutex);
-    js_cond_destroy(&waiter->cond);
-    if (ret == -1) {
-        return JS_AtomToString(ctx, JS_ATOM_timed_out);
-    } else {
+    switch (js_atomics_wait_at(ctx, p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2), size_log2, v, timeout)) {
+    case JS_WAIT_OK:
         return JS_AtomToString(ctx, JS_ATOM_ok);
+    case JS_WAIT_NOT_EQUAL:
+        return JS_AtomToString(ctx, JS_ATOM_not_equal);
+    case JS_WAIT_TIMED_OUT:
+        return JS_AtomToString(ctx, JS_ATOM_timed_out);
+    default:
+        return JS_EXCEPTION;
     }
 }
 
@@ -137474,15 +137535,11 @@ static JSValue js_atomics_notify(JSContext *ctx,
                                  JSValueConst this_obj,
                                  int argc, JSValueConst *argv)
 {
-    struct list_head *el, *el1, waiter_list;
     int size_log2;
     int count;
-    int32_t n;
-    void *ptr;
     uint64_t idx;
     JSObject *p;
     JSArrayBuffer *abuf;
-    JSAtomicsWaiter *waiter;
 
     p = js_atomics_get_buf(ctx, argv[0], argv[1], &abuf, &idx, 1);
     if (!p)
@@ -137500,30 +137557,9 @@ static JSValue js_atomics_notify(JSContext *ctx,
     if (idx >= p->u.array.count)
         return JS_ThrowRangeError(ctx, "out-of-bound access");
 
-    n = 0;
-    if (abuf->shared && count > 0) {
-        ptr = p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2);
-
-        js_mutex_lock(&js_atomics_mutex);
-        init_list_head(&waiter_list);
-        list_for_each_safe(el, el1, &js_atomics_waiter_list) {
-            waiter = list_entry(el, JSAtomicsWaiter, link);
-            if (waiter->ptr == ptr) {
-                list_del(&waiter->link);
-                waiter->linked = false;
-                list_add_tail(&waiter->link, &waiter_list);
-                n++;
-                if (n >= count)
-                    break;
-            }
-        }
-        list_for_each(el, &waiter_list) {
-            waiter = list_entry(el, JSAtomicsWaiter, link);
-            js_cond_signal(&waiter->cond);
-        }
-        js_mutex_unlock(&js_atomics_mutex);
-    }
-    return js_int32(n);
+    if (!abuf->shared)
+        return js_int32(0);
+    return js_int32((int32_t)js_atomics_notify_at(p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2), count));
 }
 
 static const JSCFunctionListEntry js_atomics_funcs[] = {
