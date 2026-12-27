@@ -4712,6 +4712,7 @@ static no_inline JSArena *arena_new(JSRuntime *rt, int block_size_idx)
 #define JS_HUGE_MAX  ((size_t)16 << 20) /* a block up to this size that is too large for a region has whole huge pages of its own */
 #define JS_BIG_MIN   64           /* a smaller rest stays with its block */
 #define JS_BIG_IDX   0xfe         /* JSMallocBlockHeader.block_size_idx of a block of a region */
+#define JS_HUGE_IDX  0xe0         /* and of one of n huge pages: this and n, which are 1 to 9 */
 #define JS_BIG_USED  1u           /* in JSBigBlock.size, a multiple of 16 */
 
 typedef struct JSBigBlock {
@@ -4892,12 +4893,30 @@ static inline bool is_huge(JSRuntime *rt, size_t size)
     return size > JS_BIG_MAX && size <= JS_HUGE_MAX && rt->arena_state.regions_on;
 }
 
-/* A block that js_def_free and js_def_realloc can take, as one of js_def_malloc. */
+/* The huge pages that a block for `size` bytes has. */
+static inline unsigned int huge_pages(size_t size)
+{
+    return (size + sizeof(JSMallocBlockHeader) + JS_REGION_SIZE - 1) / JS_REGION_SIZE;
+}
+
+/* Those of a large block, 0: it is none of huge_malloc. */
+static inline unsigned int huge_have(const JSMallocBlockHeader *b)
+{
+    return b->block_size_idx > JS_HUGE_IDX && b->block_size_idx < JS_BIG_IDX ? b->block_size_idx - JS_HUGE_IDX : 0;
+}
+
+/* What the user has of them. The allocator would say more: what it could not use for the alignment is behind the block, and never touched. */
+static inline size_t huge_usable(unsigned int pages)
+{
+    return pages * JS_REGION_SIZE - sizeof(JSMallocBlockHeader);
+}
+
+/* A block that js_def_free and js_def_realloc can take, as one of js_def_malloc. The caller puts the pages in the header. */
 static no_inline JSMallocBlockHeader *huge_malloc(size_t size)
 {
     void *p;
 
-    size = (size + sizeof(JSMallocBlockHeader) + JS_REGION_SIZE - 1) & ~(JS_REGION_SIZE - 1);
+    size = huge_pages(size) * JS_REGION_SIZE;
     if (posix_memalign(&p, JS_REGION_SIZE, size))
         return NULL;
     madvise(p, size, MADV_HUGEPAGE);
@@ -4929,15 +4948,15 @@ static bool big_resize(JSRuntime *rt, JSMallocBlockHeader *h, size_t size)
 static no_inline void *arena_malloc_large(JSRuntime *rt, size_t size)
 {
     JSMallocBlockHeader *b;
+    uint8_t idx = 0xff; /* fail safe */
 #if JS_ARENA_REGIONS
     b = big_malloc(rt, size);
     if (b)
         return b->user_data;
-#endif
-#if JS_ARENA_REGIONS
-    if (is_huge(rt, size))
+    if (is_huge(rt, size)) {
         b = huge_malloc(size);
-    else
+        idx = JS_HUGE_IDX + huge_pages(size);
+    } else
 #endif
     b = rt->mf.js_malloc(rt->malloc_state.opaque,
                          sizeof(JSMallocBlockHeader) + size);
@@ -4945,7 +4964,7 @@ static no_inline void *arena_malloc_large(JSRuntime *rt, size_t size)
         return NULL;
     js_heap_note(b, sizeof(JSMallocBlockHeader) + size);
     b->u.block_idx = JS_ARENA_FREE_NIL;
-    b->block_size_idx = 0xff; /* fail safe */
+    b->block_size_idx = idx;
     b->gc_notrace = 0;
     b->in_zct = 0;
     return b->user_data;
@@ -5133,6 +5152,8 @@ static size_t js_arena_usable_size(JSRuntime *rt, const void *ptr)
 #if JS_ARENA_REGIONS
         } else if (b->block_size_idx == JS_BIG_IDX) {
             return big_usable(b);
+        } else if (huge_have(b)) {
+            return huge_usable(huge_have(b));
 #endif
         } else {
             size_t size = rt->mf.js_malloc_usable_size(b);
@@ -5176,16 +5197,29 @@ static void *js_arena_realloc(JSRuntime *rt, void *ptr, size_t size)
 #endif
         } else {
             JSMallocBlockHeader *nb;
+            uint8_t idx = 0xff;
 #if JS_ARENA_REGIONS
-            size_t have;
+            if (is_huge(rt, size)) {
+                size_t have = js_arena_usable_size(rt, ptr);
+                unsigned int pages = huge_pages(size);
 
-            if (is_huge(rt, size) && (have = js_arena_usable_size(rt, ptr)) < size) {
-                nb = huge_malloc(size);
-                if (!nb)
-                    return NULL;
-                memcpy(nb, b, sizeof(JSMallocBlockHeader) + have);
-                rt->mf.js_free(rt->malloc_state.opaque, b);
-            } else
+                if (huge_have(b) == pages)
+                    return ptr;
+                if (have < size) {
+                    nb = huge_malloc(size);
+                    if (!nb)
+                        return NULL;
+                    memcpy(nb, b, sizeof(JSMallocBlockHeader) + have);
+                    nb->block_size_idx = JS_HUGE_IDX + pages;
+                    js_heap_note(nb, pages * JS_REGION_SIZE);
+                    rt->mf.js_free(rt->malloc_state.opaque, b);
+                    return nb->user_data;
+                }
+                if (huge_have(b)) {     /* whole pages less */
+                    size = huge_usable(pages);
+                    idx = JS_HUGE_IDX + pages;
+                }
+            }
 #endif
             nb = rt->mf.js_realloc(rt->malloc_state.opaque, b,
                                    sizeof(JSMallocBlockHeader) + size);
@@ -5193,7 +5227,7 @@ static void *js_arena_realloc(JSRuntime *rt, void *ptr, size_t size)
                 return NULL;
             js_heap_note(nb, sizeof(JSMallocBlockHeader) + size);
             nb->u.block_idx = JS_ARENA_FREE_NIL;
-            nb->block_size_idx = 0xff;
+            nb->block_size_idx = idx;
             return nb->user_data;
         }
     } else {
