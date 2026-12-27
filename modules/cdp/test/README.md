@@ -27,6 +27,9 @@ and fail show a fault or something that is missing.
 | `set-breakpoint-after-gc` | V8 finds no place as it has thrown the code of the script away. We still find it. |
 | `set-variable-value-unallocated` | V8 has not kept the variable and answers "Internal error". We change it. |
 | `set-breakpoint-ignore-hint-when-no-location` | V8 lists only one of two scripts, as the other one has no code at the line. A breakpoint by URL has to take hold in each script of that URL. |
+| `context-set-unassigned-optimized` | V8 lets `setVariableValue` change a `const`. We answer with an error. |
+| `stepping-with-skiplist` | V8 passes over `return x;` when its bytecode has no load for `x`, and stops only at the end. We stop at the statement each time. |
+| `es6/debug-scope-default-param-with-eval`, `for-let-hidden-scope-visibility` | They show scopes that V8 makes for itself: one around a parameter with `eval` in it, one for the home object of a method. |
 | `evaluate-on-call-frame-in-module` | V8 no longer has the values of some variables. We show them. |
 | `eval-without-codegen` | It needs an embedder that forbids `eval` for a context. |
 | `es6/debug-promises/reject-with-invalid-reject`, `reject-with-undefined-reject`, `reject-with-throw-in-reject` | V8 calls the constructor of the subclass once more than the specification says. Node 24 prints what we print. |
