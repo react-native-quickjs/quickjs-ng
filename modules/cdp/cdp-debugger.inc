@@ -610,9 +610,12 @@ static void on_script(const JSDebugScript *info, void *opaque) {
     free_script(k);
     return;
   }
-  agent->scripts[agent->nscripts++] = k;
+  /* by their ids: those that the embedder tells of have large ones, at any time */
+  int at = agent->nscripts++;
+  for (; at > 0 && agent->scripts[at - 1]->id > k->id; at--) agent->scripts[at] = agent->scripts[at - 1];
+  agent->scripts[at] = k;
   enter(agent);
-  k->fresh = true;
+  k->fresh = k->id < FIRST_TOLD_SCRIPT;
   EACH_SESSION(s, agent, c->group) {
     if (!s->debugger_enabled) continue;
     announce_script(s, k, info->ctx);
@@ -760,7 +763,7 @@ static void keep_stacks(QJSCDPAgent *agent, int n) {
 static uint32_t record_stack(
     QJSCDPAgent *agent, JSContext *ctx, const char *what, char *own, int skip) {
   const char *name = own ? own : what;
-  Json *frames = agent->stacks ? capture_frames(agent, ctx, skip, 200) : NULL;
+  Json *frames = agent->stacks ? capture_frames(agent, ctx, skip, trace_limit(agent)) : NULL;
   const AsyncStack *up = async_stack(agent, running_stack(agent));
   if (!frames || (!frames->first && !up)) {
     json_free(frames);
@@ -1026,6 +1029,10 @@ static JSValue frame_this(QJSCDPAgent *agent, JSContext *ctx, int level) {
     drop_exception(ctx);
     v = JS_UNDEFINED;
   }
+  /* a function that does not use its `this` has not kept it: one that is not strict has an object there */
+  JSDebugFrameInfo info;
+  if (JS_IsUndefined(v) && JS_GetFrameInfoAtLevel(ctx, level, &info) == 0 && !info.is_strict)
+    v = JS_GetGlobalObject(ctx);
   return v;
 }
 
@@ -1107,6 +1114,12 @@ enum {
   WHY_STATEMENT = 16, WHY_ASKED = 32, WHY_INSTRUMENTATION = 64,
   WHY_MEMORY = 128
 };
+
+/* What runs is ended from outside: what waits for its turn never gets it. */
+static void end_run(QJSCDPAgent *agent) {
+  agent->ended = true;
+  JS_DropPendingJobs(agent->rt);
+}
 
 /* Stops here and answers the frontends from inside the engine until one of them
    lets the program go on. True: it is to end instead. */
@@ -1238,6 +1251,7 @@ static bool pause_here(
   if (waited && !agent->dead && agent->wait) agent->wait(agent->wait_opaque, false);
 
   agent->paused = agent->instrumentation_pause = agent->returning = false;
+  if (!agent->dead && agent->terminating) end_run(agent);
   agent->paused_ctx = NULL;
   agent->session = outer;
   if (!agent->dead)
@@ -1252,7 +1266,7 @@ static bool pause_here(
       send_event(s, "Debugger.resumed", NULL);
     }
   update_armed(agent);
-  const bool end = agent->end_program;
+  const bool end = agent->end_program || agent->terminating;
   agent->end_program = false;
   return end;
 }
@@ -1618,11 +1632,12 @@ static bool on_interrupt(JSContext *ctx, void *opaque) {
   if (agent->dead) return false;
   if (agent->terminating && !agent->paused) {
     if (JS_GetStackDepth(ctx) == 0) {
-      agent->terminating = false;
+      agent->terminating = agent->ended = false;
       agent->cut_short = true;
       return true;
     }
-    /* whatever runs before the end is reached is stopped too */
+    /* whatever runs before the end is reached is stopped too, and what waits for its turn never gets it */
+    end_run(agent);
     JS_RequestDebugInterrupt(agent->rt);
     return true;
   }
@@ -2348,7 +2363,12 @@ static void debugger_evaluate(Session *s, int id, const Json *params) {
   JSValue commands = JS_UNDEFINED;
   JS_DupContext(ctx);
   if (json_is_true(params, "includeCommandLineAPI") && s->trusted)
-    commands = install_commands(s, ctx);
+    commands = install_commands(s, ctx, no_effect);
+  if (JS_IsException(commands)) {
+    JS_FreeContext(ctx);
+    send_error(s, id, NO_COMMANDS);
+    return;
+  }
   agent->muted += silent;
   agent->silent += silent;
   if (timeout >= 0) start_timeout(agent, timeout);
@@ -2363,6 +2383,7 @@ static void debugger_evaluate(Session *s, int id, const Json *params) {
   remove_commands(ctx, commands);
   const WrapOptions opt = {json_is_true(params, "returnByValue") ? WRAP_JSON
                            : json_is_true(params, "generatePreview") ? WRAP_PREVIEW : WRAP_ID, 0, NULL};
+  agent->answer_quietly = no_effect;
   send_evaluation(s, id, ctx, v, group, &opt);
   JS_FreeContext(ctx);
 }

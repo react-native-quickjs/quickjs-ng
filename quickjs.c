@@ -885,6 +885,8 @@ struct JSRuntime {
     bool prof_cpu, prof_alloc;      /* a CPU profile runs; allocations are sampled */
     bool prof_block;                /* the allocation that goes on is a sample */
     int prof_polls;                 /* since the embedder's handler was asked */
+    struct JSDebugStart { uint32_t id; int line, col; } *debug_starts; /* of the scripts that a sourceURL names and that do not start at 1:1 */
+    int debug_nstarts;
     int next_col;                   /* where the next text starts, 1-based; 0: at the start of a line */
     uint32_t next_script, cur_script;   /* the number of the last script, and of the one whose functions are made */
     JSDebugScriptFunc *debug_script;
@@ -3342,6 +3344,7 @@ struct JSObject {
             uint8_t lean;
             /* the same for the interpreter (see js_lean_kind_interp) */
             uint8_t lean_i;
+            bool hidden; /* stacks do not show it (JS_HideFromStacks) */
         } cfunc;
         /* array part for fast arrays and typed arrays */
         struct { /* JS_CLASS_ARRAY, JS_CLASS_ARGUMENTS, JS_CLASS_MAPPED_ARGUMENTS, JS_CLASS_UINT8C_ARRAY..JS_CLASS_FLOAT64_ARRAY */
@@ -7506,6 +7509,65 @@ static void js_free_names(JSRuntime *rt);
 #endif
 
 static void js_texts_free(JSRuntime *rt);
+#if JS_ENABLE_DEBUGGER
+static void js_debug_note_start(JSRuntime *rt, uint32_t id, int line, int col)
+{
+    struct JSDebugStart *t;
+
+    if (line <= 1 && col <= 1)
+        return;
+    t = js_realloc_rt(rt, rt->debug_starts, (rt->debug_nstarts + 1) * sizeof(*t));
+    if (t == NULL)
+        return;
+    rt->debug_starts = t;
+    t[rt->debug_nstarts++] = (struct JSDebugStart){ id, line, col };
+}
+
+void JS_GetDebugStackPlace(JSRuntime *rt, uint32_t script_id, int *line, int *col)
+{
+    int i;
+
+    for (i = rt->debug_nstarts - 1; i >= 0; i--) {
+        const struct JSDebugStart *t = &rt->debug_starts[i];
+
+        if (t->id == script_id) {
+            if (*line == t->line)
+                *col -= t->col - 1;
+            *line -= t->line - 1;
+            return;
+        }
+    }
+}
+#endif
+
+static void js_free_job_list(JSRuntime *rt, JSJobEntry *e)
+{
+    JSJobEntry *next;
+    int i;
+
+    for (; e != NULL; e = next) {
+        next = e->next;
+        if (e->kind == JS_JOB_AWAIT) {
+            js_async_function_free(rt, js_job_waiter(e));
+            JS_FreeValueRT(rt, e->argv[1]);
+        }
+        for (i = 0; i < e->argc; i++)
+            JS_FreeValueRT(rt, e->argv[i]);
+        JS_JOB_DATA_FREE(rt, e);
+        js_free_rt(rt, e);
+    }
+}
+
+void JS_DropPendingJobs(JSRuntime *rt)
+{
+    JSJobEntry *e = rt->job_first;
+
+    rt->job_first = NULL;
+    rt->job_head = rt->job_tail = 0;
+    rt->job_lost = false;
+    js_free_job_list(rt, e);
+}
+
 void JS_FreeRuntime(JSRuntime *rt)
 {
 #if JS_ENABLE_DEBUGGER
@@ -7587,21 +7649,13 @@ void JS_FreeRuntime(JSRuntime *rt)
 #if JS_ENABLE_DEBUGGER
     JS_FreeValueRT(rt, rt->debug_thrown);
     rt->debug_thrown = JS_UNINITIALIZED;
+    js_free_rt(rt, rt->debug_starts);
+    rt->debug_starts = NULL;
+    rt->debug_nstarts = 0;
 #endif
 
-    while (rt->job_first != NULL) {
-        JSJobEntry *e = rt->job_first;
-
-        rt->job_first = e->next;
-        if (e->kind == JS_JOB_AWAIT) {
-            js_async_function_free(rt, js_job_waiter(e));
-            JS_FreeValueRT(rt, e->argv[1]);
-        }
-        for (i = 0; i < e->argc; i++)
-            JS_FreeValueRT(rt, e->argv[i]);
-        JS_JOB_DATA_FREE(rt, e);
-        js_free_rt(rt, e);
-    }
+    while (rt->job_first != NULL)
+        JS_DropPendingJobs(rt);
     js_free_rt(rt, rt->job_tab);
     rt->job_tab = NULL;
     rt->job_cap = 0;
@@ -8822,6 +8876,7 @@ int JS_GetFrameInfoAtLevel(JSContext *ctx, int level, JSDebugFrameInfo *info)
     info->realm = b->realm;
     info->activation = fr.at.sf;
     info->script_id = b->script_id;
+    info->is_strict = b->is_strict_mode;
     info->func_line = b->line_num;
     info->func_col = b->col_num;
     js_debug_func_start(ctx->rt, b, &info->func_line, &info->func_col);
@@ -8858,6 +8913,7 @@ int JS_GetStackDepth(JSContext *ctx)
 const void *JS_GetDebugAwaiter(JSContext *ctx, int level) { (void)ctx; (void)level; return NULL; }
 void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_SetNextScriptColumn(JSRuntime *rt, int col) { (void)rt; (void)col; }
+void JS_GetDebugStackPlace(JSRuntime *rt, uint32_t script_id, int *line, int *col) { (void)rt; (void)script_id; (void)line; (void)col; }
 void JS_FreeInspectText(char *text) { (void)text; }
 uint32_t JS_StartCPUProfile(JSContext *ctx, uint32_t interval_us) { (void)ctx; (void)interval_us; return 0; }
 char *JS_StopCPUProfile(JSContext *ctx, uint32_t id, size_t *plen) { (void)ctx; (void)id; (void)plen; return NULL; }
@@ -14980,6 +15036,7 @@ JSValue JS_NewCFunction3(JSContext *ctx, JSCFunction *func,
     p->u.cfunc.magic = magic;
     p->u.cfunc.lean = 0;
     p->u.cfunc.lean_i = 0;
+    p->u.cfunc.hidden = false;
     p->is_constructor = (cproto == JS_CFUNC_constructor ||
                          cproto == JS_CFUNC_constructor_magic ||
                          cproto == JS_CFUNC_constructor_or_func ||
@@ -14998,6 +15055,12 @@ JSValue JS_NewCFunction3(JSContext *ctx, JSCFunction *func,
     }
     JS_FreeAtom(ctx, name_atom);
     return func_obj;
+}
+
+void JS_HideFromStacks(JSValueConst func)
+{
+    if (JS_IsObject(func) && JS_VALUE_GET_OBJ(func)->class_id == JS_CLASS_C_FUNCTION)
+        JS_VALUE_GET_OBJ(func)->u.cfunc.hidden = true;
 }
 
 /* Note: at least 'length' arguments will be readable in 'argv' */
@@ -21003,6 +21066,10 @@ static JSAutoInitFunc *const js_autoinit_func_table[] = {
     js_bytecode_autoinit, /* JS_AUTOINIT_ID_BYTECODE */
 };
 
+#if JS_ENABLE_DEBUGGER
+static void js_quiet_late(JSRuntime *rt, JSObject *of, JSValueConst v);
+#endif
+
 /* warning: 'prs' is reallocated after it */
 static int js_autoinit_one(JSContext *ctx, JSObject *p, JSProperty *pr, JSShapeProperty *prs)
 {
@@ -21032,6 +21099,10 @@ static int js_autoinit_one(JSContext *ctx, JSObject *p, JSProperty *pr, JSShapeP
     pr->u.value = JS_UNDEFINED;
     js_aot_content_store(ctx->rt, p, (uint32_t)(pr - p->prop), val);
     pr->u.value = val;
+#if JS_ENABLE_DEBUGGER
+    if (JS_QUIET(ctx->rt))
+        js_quiet_late(ctx->rt, p, val);
+#endif
     return 0;
 }
 
@@ -33952,6 +34023,7 @@ static JSValue regvm_iterator_next(JSContext *ctx, JSValue it);
 #if JS_ENABLE_DEBUGGER
 static bool js_quiet_may_write(JSContext *ctx, JSValueConst v);
 static bool js_quiet_stop(JSContext *ctx);
+static void js_quiet_refuse(JSRuntime *rt);
 #endif
 
 static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
@@ -35386,7 +35458,7 @@ static bool needs_backtrace(JSValue exc)
 
 #if JS_ENABLE_DEBUGGER
 #if QJS_REGVM
-static bool js_quiet_op(JSContext *ctx, JSRegRun *f, const uint8_t *ip, const JSValue *regs);
+static bool js_quiet_op(JSContext *ctx, struct JSRegRun *f, const uint8_t *ip, const JSValue *regs);
 #else
 static bool js_quiet_code(JSContext *ctx, const JSFunctionBytecode *b);
 #endif
@@ -61977,6 +62049,7 @@ typedef struct JSParseState {
     bool seen_eval; /* a direct eval or a `with` */
     uint32_t home_uses; /* `super` and direct eval calls read so far: a method whose text adds none needs no home object */
     bool is_module; /* parsing a module */
+    bool for_console; /* JS_EVAL_FLAG_REPL */
     bool allow_html_comments;
     bool compile_only; /* what is made can be written to a file */
     struct JSParenMemo *paren_memo; /* js_parse_skip_parens_token results, by the position of the '(', '[' or '{' */
@@ -64743,6 +64816,7 @@ static void drop_stop(JSParseState *s, int at, size_t from)
 /* before the expression that starts with the present token */
 #define JS_STOP_HERE(s) emit_stop(s, 0, (s)->token.line_num, (s)->token.col_num)
 #define JS_STOP_AT_EXPR(s, at) move_stop(s, at, (s)->expr_line, (s)->expr_col)
+#define JS_EMIT_AT_EXPR(s) JS_EMIT_AT(s, (s)->expr_line, (s)->expr_col)
 /* the expression that ends here has its place at its start, whatever was parsed inside */
 #define JS_EXPR_AT(s, line, col) ((void)((s)->expr_line = (line), (s)->expr_col = (col), (s)->expr_comma = false))
 #define JS_STOP_AT_END(s, at) move_stop(s, at, (s)->last_end_line, (s)->last_end_col)
@@ -64760,6 +64834,7 @@ static void drop_stop(JSParseState *s, int at, size_t from)
 #define JS_SCOPE_ENDS(s, scope) ((void)0)
 #define JS_STOP_HERE(s) (-1)
 #define JS_STOP_AT_EXPR(s, at) ((void)(at))
+#define JS_EMIT_AT_EXPR(s) ((void)0)
 #define JS_STOP_AT_END(s, at) ((void)(at))
 #define JS_EXPR_AT(s, line, col) ((void)0)
 #define JS_DROP_STOP(s, at, from) ((void)(at), (void)(from))
@@ -68498,7 +68573,7 @@ more:
                 return -1;
             if (js_parse_assign_expr(s))
                 return -1;
-            JS_EMIT_AT(s, s->expr_line, s->expr_col);
+            JS_EMIT_AT_EXPR(s);
             emit_op(s, OP_append);
         } else {
             need_length = true;
@@ -70621,6 +70696,7 @@ static __exception int js_parse_expr_binary(JSParseState *s, int level,
             JS_FreeAtom(s->ctx, atom);
             return -1;
         }
+        JS_EMIT_AT_EXPR(s);
         emit_op(s, OP_scope_in_private_field);
         emit_atom(s, atom);
         emit_scope(s, s->cur_func->scope_level);
@@ -72324,7 +72400,10 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 s->cur_func->has_await = true;
                 if (next_token(s)) /* skip 'using' */
                     goto fail;
-                if (js_parse_var(s, PF_IN_ACCEPTED | PF_AWAIT_USING, TOK_USING, /*export_flag*/false))
+                if (s->for_console && s->cur_func->is_eval && s->cur_func->scope_level == s->cur_func->body_scope) {
+                    if (js_parse_var(s, PF_IN_ACCEPTED, TOK_CONST, /*export_flag*/false))
+                        goto fail;
+                } else if (js_parse_var(s, PF_IN_ACCEPTED | PF_AWAIT_USING, TOK_USING, /*export_flag*/false))
                     goto fail;
                 if (js_parse_expect_semi(s))
                     goto fail;
@@ -72339,6 +72418,11 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
     case TOK_CONST:
     haslet:
         if (!(decl_mask & DECL_MASK_OTHER)) {
+#if QJS_EMBED
+            if (s->token.val == TOK_CONST)
+                js_parse_error(s, "Unexpected token 'const'");
+            else
+#endif
             js_parse_error(s, "lexical declarations can't appear in single-statement context");
             goto fail;
         }
@@ -73121,7 +73205,9 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                     js_parse_error(s, "lexical declarations can't appear in single-statement context");
                     goto fail;
                 }
-                if (fd->is_eval &&
+                /* a console has no end at which it could be disposed of */
+                const bool stays = s->for_console && fd->is_eval && fd->scope_level == fd->body_scope;
+                if (!stays && fd->is_eval &&
                     (fd->eval_type == JS_EVAL_TYPE_GLOBAL ||
                      fd->eval_type == JS_EVAL_TYPE_DIRECT ||
                      fd->eval_type == JS_EVAL_TYPE_INDIRECT) &&
@@ -73132,7 +73218,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 emit_source_loc(s);
                 if (next_token(s))
                     goto fail;
-                if (js_parse_var(s, PF_IN_ACCEPTED, TOK_USING, /*export_flag*/false))
+                if (js_parse_var(s, PF_IN_ACCEPTED, stays ? TOK_CONST : TOK_USING, /*export_flag*/false))
                     goto fail;
                 if (js_parse_expect_semi(s))
                     goto fail;
@@ -73159,7 +73245,11 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
 
     case TOK_CLASS:
         if (!(decl_mask & DECL_MASK_OTHER)) {
+#if QJS_EMBED
+            js_parse_error(s, "Unexpected token 'class'");
+#else
             js_parse_error(s, "class declarations can't appear in single-statement context");
+#endif
             goto fail;
         }
         if (js_parse_class(s, false, JS_PARSE_EXPORT_NONE))
@@ -77884,6 +77974,13 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
         }
     }
 
+#if JS_ENABLE_DEBUGGER
+    /* what a debugger evaluates in a function that does not have its `this` any more */
+    if (is_pseudo_var && (op == OP_scope_get_var || op == OP_scope_get_var_undef)) {
+        dbuf_putc(bc, OP_undefined);
+        goto done;
+    }
+#endif
     /* global variable access */
 
 #if JS_ENABLE_DEBUGGER
@@ -102187,6 +102284,23 @@ static __exception int js_parse_function_decl(JSParseState *s,
                                    JS_PARSE_EXPORT_NONE, NULL);
 }
 
+/* { value } of an asynchronous evaluation. That of the console has no prototype, whose `then` a promise would ask for. */
+static void emit_eval_result(JSParseState *s)
+{
+    emit_op(s, OP_object);
+#if JS_ENABLE_DEBUGGER
+    if (s->for_console) {
+        emit_op(s, OP_null);
+        emit_op(s, OP_set_proto);
+    }
+#endif
+    emit_op(s, OP_dup);
+    emit_op(s, OP_get_loc);
+    emit_u16(s, s->cur_func->eval_ret_idx);
+    emit_op(s, OP_put_field);
+    emit_atom(s, JS_ATOM_value);
+}
+
 static __exception int js_parse_program(JSParseState *s)
 {
     JSFunctionDef *fd = s->cur_func;
@@ -102242,12 +102356,7 @@ static __exception int js_parse_program(JSParseState *s)
 
         if (!s->is_module) {
             if (fd->func_kind == JS_FUNC_ASYNC) {
-                emit_op(s, OP_object);
-                emit_op(s, OP_dup);
-                emit_op(s, OP_get_loc);
-                emit_u16(s, fd->eval_ret_idx);
-                emit_op(s, OP_put_field);
-                emit_atom(s, JS_ATOM_value);
+                emit_eval_result(s);
             } else {
                 emit_op(s, OP_get_loc);
                 emit_u16(s, fd->eval_ret_idx);
@@ -102267,12 +102376,7 @@ static __exception int js_parse_program(JSParseState *s)
     } else {
         if (!s->is_module) {
             if (fd->func_kind == JS_FUNC_ASYNC) {
-                emit_op(s, OP_object);
-                emit_op(s, OP_dup);
-                emit_op(s, OP_get_loc);
-                emit_u16(s, fd->eval_ret_idx);
-                emit_op(s, OP_put_field);
-                emit_atom(s, JS_ATOM_value);
+                emit_eval_result(s);
             } else {
                 emit_op(s, OP_get_loc);
                 emit_u16(s, fd->eval_ret_idx);
@@ -102763,16 +102867,21 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         if (own_name != NULL) {
             info.filename = filename = own_name;
             info.named_by_source = true;
+#if QJS_EMBED
+            js_debug_note_start(rt, info.id, line, start_col + column + 1);
+#else
+            js_debug_note_start(rt, info.id, line, start_col + 1);
+#endif
         }
     }
 #endif
 
     js_parse_init(ctx, s, input, input_len, filename, line);
 #if JS_ENABLE_DEBUGGER
-    s->eol -= start_col;
+    s->eol -= start_col, s->line_start -= start_col;
 #endif
 #if QJS_EMBED
-    s->eol -= column;
+    s->eol -= column, s->line_start -= column;
 #endif
     skip_shebang(&s->buf_ptr, s->buf_end);
     js_tdz_init(ctx, &tdz);
@@ -102816,10 +102925,10 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     if (parse_again) {
         js_parse_init(ctx, s, input, input_len, filename, line);
 #if JS_ENABLE_DEBUGGER
-    s->eol -= start_col;
+    s->eol -= start_col, s->line_start -= start_col;
 #endif
 #if QJS_EMBED
-        s->eol -= column;
+        s->eol -= column, s->line_start -= column;
 #endif
         skip_shebang(&s->buf_ptr, s->buf_end);
         parse_again = false;
@@ -102886,6 +102995,9 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         fd->func_kind = JS_FUNC_ASYNC;
     }
     s->is_module = (m != NULL);
+#if JS_ENABLE_DEBUGGER
+    s->for_console = (flags & JS_EVAL_FLAG_REPL) != 0;
+#endif
     s->allow_html_comments = !s->is_module;
 
     push_scope(s); /* body scope */
@@ -111716,7 +111828,12 @@ static JSValue js_error_constructor(JSContext *ctx, JSValueConst new_target,
     }
 
     /* skip the Error() function in the backtrace */
+#if QJS_EMBED
+    /* and what is called for `new` of a class that extends this one, up to its constructor */
+    build_backtrace(ctx, obj, new_target, NULL, 0, 0, JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL);
+#else
     build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL);
+#endif
     return obj;
  exception:
     JS_FreeValue(ctx, obj);
@@ -131650,6 +131767,13 @@ static void call_promise_rejection_tracker(JSContext *ctx, JSValueConst promise,
 {
     JSObject *p = js_promise_of(promise);
     JSRuntime *rt = ctx->rt;
+#if JS_ENABLE_DEBUGGER
+    if (JS_QUIET(rt) && !is_handled) {
+        /* the host would hear of it */
+        js_quiet_refuse(rt);
+        return;
+    }
+#endif
     if (p && p->u.promise.state == JS_PROMISE_REJECTED && !p->u.promise.is_handled &&
         rt->host_promise_rejection_tracker) {
         rt->host_promise_rejection_tracker(ctx, promise, p->u.promise.u.result,

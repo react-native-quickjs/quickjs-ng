@@ -97,6 +97,13 @@ class CDPTest : public ::testing::Test {
     return message.substr(at + 12, message.find('"', at + 12) - at - 12);
   }
 
+  /// The first scriptId in a message, or "".
+  static std::string scriptId(const std::string &message) {
+    const size_t at = message.find(R"J("scriptId":")J");
+    if (at == std::string::npos) return "";
+    return message.substr(at + 12, message.find('"', at + 12) - at - 12);
+  }
+
   std::string hold(const char *expression) {
     return objectId(ask(
         std::string(R"J("method":"Runtime.evaluate","params":{"expression":")J") +
@@ -253,8 +260,9 @@ TEST_F(CDPTest, ScriptParsedIsAnnouncedAndTheSourceComesBack) {
       find("Debugger.scriptParsed").find(R"J("url":"app.js")J"),
       std::string::npos);
 
+  const std::string script = scriptId(find("Debugger.scriptParsed"));
   send(
-      R"J({"id":2,"method":"Debugger.getScriptSource","params":{"scriptId":"1"}})J");
+      R"J({"id":2,"method":"Debugger.getScriptSource","params":{"scriptId":")J" + script + "\"}}");
   EXPECT_NE(find(R"J("id":2)J").find("var x = 1"), std::string::npos);
 }
 
@@ -266,7 +274,7 @@ TEST_F(CDPTest, ABreakpointSetBeforeItsScriptResolvesWhenTheScriptArrives) {
 
   qjs_cdp_script_loaded(agent_, "http://localhost/late.js", "var x = 1;\n");
   EXPECT_NE(
-      find("Debugger.breakpointResolved").find(R"J("breakpointId":"1")J"),
+      find("Debugger.breakpointResolved").find(R"J("breakpointId":"1:0:0:late.js")J"),
       std::string::npos);
 }
 
@@ -334,7 +342,7 @@ TEST_F(CDPPauseTest, ABreakpointStopsTheProgramAndReportsTheStack) {
 
   const std::string paused = find("Debugger.paused");
   EXPECT_NE(paused.find(R"J("functionName":"add")J"), std::string::npos);
-  EXPECT_NE(paused.find(R"J("hitBreakpoints":["1"])J"), std::string::npos);
+  EXPECT_NE(paused.find(R"J("hitBreakpoints":["1:1:0:app.js"])J"), std::string::npos);
   // CDP counts from zero, so `var sum = ...` on source line 2 is lineNumber 1.
   EXPECT_NE(paused.find(R"J("lineNumber":1)J"), std::string::npos);
 
@@ -362,7 +370,7 @@ TEST_F(CDPPauseTest, SetVariableValueChangesWhatTheProgramComputes) {
   breakOnLineTwoAndRun();
 
   post(
-      R"J({"id":3,"method":"Debugger.setVariableValue","params":{"callFrameId":"0","variableName":"y","newValue":{"value":40}}})J");
+      R"J({"id":3,"method":"Debugger.setVariableValue","params":{"callFrameId":"0","scopeNumber":0,"variableName":"y","newValue":{"value":40}}})J");
   ASSERT_TRUE(waitFor(R"J("id":3)J"));
   EXPECT_TRUE(find(R"J("id":3)J").find(R"J("error")J") == std::string::npos);
 
@@ -647,7 +655,7 @@ TEST_F(CDPTest, CallFunctionOnReportsWhatGoesWrong) {
       call(R"J("functionDeclaration":"function () {}")J"), R"J("error")J"));
   EXPECT_TRUE(has(
       call(R"J("functionDeclaration":"function () {}","executionContextId":7)J"),
-      "-32600"));
+      "-32000"));
   EXPECT_TRUE(has(
       call(R"J("functionDeclaration":"function () {}","objectId":"12345")J"),
       R"J("error")J"));
@@ -677,11 +685,17 @@ TEST_F(CDPTest, CallFunctionOnReportsWhatGoesWrong) {
 TEST_F(CDPTest, CallFunctionOnWithAPromise) {
   const std::string end =
       R"J(,"executionContextId":1,"awaitPromise":true)J";
+  // the embedder runs the jobs, and the answer comes with them
+  auto answer = [&](const std::string &request) {
+    EXPECT_TRUE(call(request).empty());
+    drain();
+    return find(R"J({"id":)J" + std::to_string(asked_) + ",");
+  };
   EXPECT_TRUE(has(
-      call(R"J("functionDeclaration":"() => Promise.resolve(3)")J" + end),
+      answer(R"J("functionDeclaration":"() => Promise.resolve(3)")J" + end),
       R"J("value":3)J"));
   EXPECT_TRUE(has(
-      call(R"J("functionDeclaration":"() => Promise.reject(4)")J" + end),
+      answer(R"J("functionDeclaration":"() => Promise.reject(4)")J" + end),
       R"J("exceptionDetails")J"));
 }
 
@@ -709,13 +723,26 @@ TEST_F(CDPTest, APromiseIsWaitedFor) {
   EXPECT_TRUE(has(find(second), R"J("exceptionDetails")J"));
   EXPECT_TRUE(has(find(second), "later"));
 
-  // nobody can settle this one
-  ask(R"J("method":"Runtime.evaluate","params":{"expression":"new Promise(() => {})","awaitPromise":true})J");
+  // nobody can settle this one, and it is kept until its group is released
+  ask(R"J("method":"Runtime.evaluate","params":{"expression":"new Promise(() => {})","awaitPromise":true,"objectGroup":"waits"})J");
   const std::string third = R"J("id":)J" + std::to_string(asked_) + ",";
+  JS_RunGC(rt_);
+  qjs_cdp_poll(agent_);
+  EXPECT_TRUE(find(third).empty());
+  ask(R"J("method":"Runtime.releaseObjectGroup","params":{"objectGroup":"waits"})J");
   JS_RunGC(rt_);
   JS_RunGC(rt_);
   qjs_cdp_poll(agent_);
   EXPECT_TRUE(has(find(third), "collected"));
+}
+
+// What is ended takes the jobs with it that it left behind, and nothing after it.
+TEST_F(CDPWaitTest, EndingTheProgramDropsTheJobsThatWait) {
+  answers_ = {R"J({"id":70,"method":"Runtime.terminateExecution"})J",
+              R"J({"id":71,"method":"Debugger.resume"})J"};
+  EXPECT_EQ(run("var ran = 0; Promise.resolve().then(() => { ran = 1 }); debugger; for (;;) {}", "ends.js"), -1);
+  drain();
+  EXPECT_TRUE(has(ask(R"J("method":"Runtime.evaluate","params":{"expression":"ran"})J"), R"J("value":0)J"));
 }
 
 // The agent goes while a request waits, and the promise is settled afterwards.
@@ -834,12 +861,10 @@ TEST_F(CDPWaitTest, PartOfAScriptIsABlackBox) {
   static const char text[] =
       "function a() { debugger }\nfunction b() { debugger }\n"
       "function c() { debugger }\na(); b(); c();\n";
-  qjs_cdp_script_loaded(agent_, "parts.js", text);
-  const std::string id = [&] {
-    const std::string m = find("scriptParsed");
-    const size_t at = m.find(R"J("scriptId":")J") + 12;
-    return m.substr(at, m.find('"', at) - at);
-  }();
+  send(R"J({"id":3,"method":"Debugger.setSkipAllPauses","params":{"skip":true}})J");
+  run(text, "parts.js");
+  send(R"J({"id":4,"method":"Debugger.setSkipAllPauses","params":{"skip":false}})J");
+  const std::string id = scriptId(find("scriptParsed"));
   const std::string set =
       R"J("method":"Debugger.setBlackboxedRanges","params":{"scriptId":")J" + id +
       R"J(","positions":)J";
@@ -847,7 +872,7 @@ TEST_F(CDPWaitTest, PartOfAScriptIsABlackBox) {
       ask(set +
           R"J([{"lineNumber":1,"columnNumber":0},{"lineNumber":2,"columnNumber":0}]})J"),
       R"J("error")J"));
-  run(text, "parts.js");
+  run("a(); b(); c();", "calls.js");
   EXPECT_EQ(pauses(), 2);
   for (const auto &m : sent_)
     EXPECT_FALSE(has(m, R"J("callFrameId":"0","functionName":"b")J")) << m;
@@ -915,12 +940,14 @@ TEST_F(CDPWaitTest, FreeingTheAgentInAPauseAtAnException) {
   EXPECT_EQ(waits_, 1);
 }
 
-TEST_F(CDPWaitTest, SilentCallsDoNotStop) {
+// As in V8: at no exception, but at the statement debugger.
+TEST_F(CDPWaitTest, SilentCallsDoNotStopAtExceptions) {
   ask(R"J("method":"Debugger.setPauseOnExceptions","params":{"state":"all"})J");
   const std::string f =
-      R"J("functionDeclaration":"function () { debugger; throw 1 }","executionContextId":1)J";
+      R"J("functionDeclaration":"function () { debugger;\n throw 1 }","executionContextId":1)J";
   EXPECT_TRUE(has(call(f + R"J(,"silent":true)J"), "exceptionDetails"));
-  EXPECT_EQ(pauses(), 0);
+  EXPECT_EQ(pauses(), 1);
+  sent_.clear();
   EXPECT_TRUE(has(call(f), "exceptionDetails"));
   EXPECT_EQ(pauses(), 2);
 }
@@ -977,7 +1004,7 @@ TEST_F(CDPContextsTest, ARequestGoesToTheContextItNames) {
   EXPECT_TRUE(has(ask(e + "}"), "first"));
   EXPECT_TRUE(has(ask(e + R"J(,"contextId":1})J"), "first"));
   EXPECT_TRUE(has(ask(e + R"J(,"contextId":2})J"), "other"));
-  EXPECT_TRUE(has(ask(e + R"J(,"contextId":3})J"), "-32600"));
+  EXPECT_TRUE(has(ask(e + R"J(,"contextId":3})J"), "-32000"));
   EXPECT_TRUE(has(
       call(R"J("functionDeclaration":"() => where","executionContextId":2)J"),
       "other"));
@@ -994,19 +1021,21 @@ TEST_F(CDPContextsTest, ARequestGoesToTheContextItNames) {
 TEST_F(CDPContextsTest, EachContextStopsAndEvaluatesInItsOwnFrames) {
   qjs_cdp_script_loaded_in(agent_, ctx_, "same.js", "first");
   qjs_cdp_script_loaded_in(agent_, other_, "same.js", "other");
-  EXPECT_TRUE(has(find(R"J("executionContextId":2)J"), R"J("scriptId":"2")J"));
   const char *look =
       R"J({"id":5,"method":"Debugger.evaluateOnCallFrame","params":{"callFrameId":"0","expression":"where + 1"}})J";
+  sent_.clear();
   answers_ = {look};
   runIn(other_, "debugger", "same.js");
   EXPECT_EQ(pauses(), 1);
   EXPECT_TRUE(has(find(R"J("id":5)J"), "other1"));
-  EXPECT_TRUE(has(find("Debugger.paused"), R"J("scriptId":"2")J"));
+  EXPECT_TRUE(has(find("Debugger.scriptParsed"), R"J("executionContextId":2)J"));
+  EXPECT_EQ(scriptId(find("Debugger.paused")), scriptId(find("Debugger.scriptParsed")));
   sent_.clear();
   answers_ = {look};
   runIn(ctx_, "debugger", "same.js");
   EXPECT_TRUE(has(find(R"J("id":5)J"), "first1"));
-  EXPECT_TRUE(has(find("Debugger.paused"), R"J("scriptId":"1")J"));
+  EXPECT_TRUE(has(find("Debugger.scriptParsed"), R"J("executionContextId":1)J"));
+  EXPECT_EQ(scriptId(find("Debugger.paused")), scriptId(find("Debugger.scriptParsed")));
 
   ask(R"J("method":"Debugger.setPauseOnExceptions","params":{"state":"all"})J");
   sent_.clear();
@@ -1027,7 +1056,7 @@ TEST_F(CDPContextsTest, ARemovedContextIsForgotten) {
       R"J("error")J"));
   EXPECT_TRUE(has(
       ask(R"J("method":"Runtime.evaluate","params":{"expression":"1","contextId":2})J"),
-      "-32600"));
+      "-32000"));
   EXPECT_EQ(run("debugger; 3", "a.js"), 3);
   EXPECT_EQ(pauses(), 1);
 }

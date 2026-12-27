@@ -34,6 +34,9 @@
 typedef struct Json Json;
 typedef struct QJSCDPSession Session;
 
+/* The scripts that only the embedder tells of have ids from here on. */
+#define FIRST_TOLD_SCRIPT 0x40000000
+
 /* Something the engine compiled. Lines and columns from 0. */
 typedef struct {
   uint32_t id;
@@ -91,8 +94,11 @@ typedef struct Context {
   struct Context *next_gone;
   int id, group;
   char *name, *origin, *unique, *aux;
-  JSValue last; /* what the console of `last_session` showed last */
-  int last_session;
+  struct Shown {
+    int session;
+    JSValue value;
+  } *last; /* what the console of each session showed last */
+  int nlast;
   Json *counters; /* of console.count() and console.time() */
 } Context;
 
@@ -132,12 +138,14 @@ typedef struct Waiting {
   QJSCDPAgent *agent; /* NULL: answered, or nobody is left to answer */
   Session *session;
   JSContext *ctx; /* not counted: the functions keep it */
+  JSValue promise; /* kept until it is settled or its group is released */
   void *asker;
   int id;
   int mode, max_depth;
-  bool repl;
+  bool repl, silent;
   char *group;
   bool lost; /* the promise is gone and never settled */
+  bool gone; /* its context is, and the answer waits for the message at work */
 } Waiting;
 
 typedef enum { MESSAGE_CONSOLE, MESSAGE_EXCEPTION, MESSAGE_REVOKED } MessageKind;
@@ -150,7 +158,8 @@ typedef struct {
   double time;
   JSValue *args;
   int nargs;
-  Json *trace, *text, *url, *details;
+  Json *trace, *text, *url, *details, *console;
+  uint32_t behind; /* the stack that led to the one in `trace` */
   int line, col, script_id, exception_id;
 } Message;
 
@@ -175,6 +184,12 @@ typedef struct {
   Json *id, *title;
   uint32_t recording;
 } Profile;
+
+/* An entry of a collection whose text is being made, and the one it is in. */
+typedef struct Described {
+  struct Described *up;
+  const void *object;
+} Described;
 
 typedef enum { STEP_NONE, STEP_OVER, STEP_INTO, STEP_OUT } StepKind;
 
@@ -257,14 +272,20 @@ struct QJSCDPAgent {
   int quiet;  /* nothing stops the program */
   int muted;  /* messages are dropped */
   int silent; /* exceptions do not stop the program */
-  int describing;
+  Described *described; /* the entries whose text is being made */
+  bool no_effect;      /* what runs may change nothing */
+  bool answer_quietly; /* nor may the description of the next answer */
+  const void *effect_error; /* the error for a change that was tried. Only compared */
+  int last_console;
   bool restarting; /* a frame is left to be run again */
   bool running_jobs, terminating, timed_out,
+      ended,     /* something that ran was ended, and `terminating` is for what it leaves behind */
       cut_short, /* the script was ended before it began, while this message is handled */
       in_interrupt, break_now;
   bool no_memory;  /* the limit was reached and the program has not stopped yet */
   double deadline;
   Waiting *waiting;
+  int dispatching; /* messages of the sessions at work, one in another */
 
   /* Messages arrive on another thread and are handled on the JS thread. The
      condition variable is what lets the pause loop sleep rather than spin. */
@@ -384,6 +405,7 @@ static void *waiting_place_free(
 static void add_inspected(Session *s, JSContext *ctx, JSValueConst v);
 static bool atom_is_index(JSContext *ctx, uint32_t *index, JSAtom atom);
 static void forget_message_context(QJSCDPAgent *agent, Message *m);
+static long long id_prefix(const Session *s);
 
 #include "cdp-json.inc"
 #include "cdp-values.inc"
@@ -602,6 +624,9 @@ static bool check_params(Session *s, int id, const char *spec, const Json *param
 }
 
 static void dispatch(Session *s, const char *text, size_t len) {
+  QJSCDPAgent *agent = s->agent;
+  if (agent->ended && !agent->paused && agent->ncontexts > 0 && JS_GetStackDepth(agent->contexts[0]->ctx) == 0)
+    agent->terminating = agent->ended = false;
   Json *m = json_parse(text, len);
   if (!m || m->kind != J_OBJECT) {
     /* nobody can be told which request this was */
@@ -681,7 +706,8 @@ QJSCDPAgent *qjs_cdp_new_agent(JSRuntime *rt, const QJSCDPClient *client) {
 }
 
 static void free_context(QJSCDPAgent *agent, Context *c) {
-  JS_FreeValueRT(agent->rt, c->last);
+  for (int i = 0; i < c->nlast; i++) JS_FreeValueRT(agent->rt, c->last[i].value);
+  free(c->last);
   json_free(c->counters);
   free(c->name);
   free(c->origin);
@@ -716,7 +742,6 @@ int qjs_cdp_context_created(
   c->origin = copy_string(info->origin ? info->origin : "");
   c->aux = info->aux_data ? copy_string(info->aux_data) : NULL;
   c->unique = text_format("%lld.%lld", agent->isolate_id, ++last_unique);
-  c->last = JS_UNDEFINED;
   c->counters = json_object();
   if (JS_IsUndefined(agent->kind_key)) {
     agent->kind_key = JS_NewPrivateSymbol(ctx, "kind");
@@ -999,6 +1024,7 @@ static void close_session(Session *s) {
     if (w->session == s) waiting_done(w);
   }
   while (s->nobjs) forget_object(s, s->nobjs - 1);
+  forget_shown(s);
   forget_inspected(s);
   for (int i = 0; i < s->ncompiled; i++) {
     JS_FreeValueRT(agent->rt, s->compiled[i].func);
@@ -1055,7 +1081,9 @@ void qjs_cdp_dispatch(QJSCDPSession *s, const char *json, size_t len) {
   enter(agent);
   answer_lost(agent, NULL, false);
   agent->cut_short = false;
+  agent->dispatching++;
   dispatch(s, json, len);
+  if (--agent->dispatching == 0 && !agent->dead) answer_lost(agent, NULL, false);
   leave(agent);
 }
 
@@ -1141,25 +1169,11 @@ int qjs_cdp_exception_thrown(
   m->args = malloc(sizeof(JSValue));
   if (m->args) m->args[m->nargs++] = JS_DupValue(ctx, exception);
   const int id = m->exception_id = ++agent->exception_id;
-  if (JS_IsError(exception)) {
-    text = error_text(ctx, exception);
-    char *stop = text ? strstr(text->text, "\n    at ") : NULL;
-    if (stop) *stop = 0;
-  } else if (JS_IsObject(exception)) {
-    DynBuf b;
-    dbuf_init(&b);
-    put_value_text(ctx, &b, exception, 0, false);
-    text = json_text(J_STRING, b.buf ? (char *)b.buf : "", b.size);
-    dbuf_free(&b);
-    if (text && strncmp(text->text, "[object Object]", 15) == 0) {
-      char *shown = text_format("#<%s>", "Object");
-      json_free(text);
-      text = json_string(shown);
-      free(shown);
-    }
-  } else {
-    text = primitive_text(ctx, exception);
-  }
+  /* a promise is rejected where the program is now, if nothing was thrown for that */
+  if (!JS_IsError(exception) &&
+      (JS_IsUninitialized(agent->thrown.value) || !JS_IsSameValue(ctx, agent->thrown.value, exception)))
+    remember_throw(agent, ctx, exception, true);
+  text = exception_text(agent, ctx, exception);
   char *all = text_format(in_promise ? "Uncaught (in promise) %s" : "Uncaught %s", json_text_of(text));
   m->text = json_string(all);
   free(all);
@@ -1168,16 +1182,16 @@ int qjs_cdp_exception_thrown(
     const Json *frames = json_get(m->trace, "callFrames");
     if (frames && frames->first) {
       m->url = json_copy(json_get(frames->first, "url"));
-      m->script_id = 0; /* the stack says it */
+      if (json_get_int(frames->first, "scriptId", 0) == m->script_id) m->script_id = 0; /* the stack says it */
     } else {
       const Script *k = script_by_id(agent, (uint32_t)m->script_id);
-      if (k) m->url = json_string(k->url);
+      if (k) m->url = json_string(script_url(agent, k));
     }
   } else if (agent->failed_script) {
     const Script *k = script_by_id(agent, agent->failed_script);
     m->script_id = (int)agent->failed_script;
     m->line = m->col = 1;
-    if (k) m->url = json_string(k->url);
+    if (k) m->url = json_string(script_url(agent, k));
   }
   if (agent->client.exception_data) {
     char *data = agent->client.exception_data(agent->client.opaque, ctx, exception);
@@ -1403,7 +1417,7 @@ void qjs_cdp_console_message_in(
   if (s) s->runtime_enabled = true;
   console_message(
       agent, ctx, type ? type : "log", count, (JSValueConst *)args,
-      s ? NULL : stack_trace(agent, ctx, 0, trace_limit(agent), true));
+      s ? NULL : stack_trace(agent, ctx, 0, trace_limit(agent), true), NULL);
   if (s) s->runtime_enabled = on;
   leave(agent);
 }
@@ -1436,7 +1450,7 @@ void qjs_cdp_script_loaded_in(
     if (k->len == len && memcmp(k->source, text, len) == 0) return;
   }
   JSDebugScript info = {0};
-  static uint32_t number = 0x40000000;
+  static uint32_t number = FIRST_TOLD_SCRIPT;
   info.id = ++number;
   info.ctx = ctx;
   info.source = text;

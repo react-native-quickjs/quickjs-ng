@@ -1062,6 +1062,7 @@ typedef struct JSDebugFrameInfo {
     int line;          /* 1-based, or -1 */
     int col;           /* 1-based, or -1 */
     bool is_native;    /* true for a C function frame */
+    bool is_strict;    /* the function is in strict mode */
     JSContext *realm;  /* borrowed: the context of the function, which is the
                           one to evaluate in this frame with; NULL if native */
     uint32_t script_id; /* the script the function is part of (JSDebugScript), or 0 */
@@ -1097,6 +1098,8 @@ typedef void JSDebugScriptFunc(const JSDebugScript *script, void *opaque);
 JS_EXTERN void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque);
 /* The column that the next text to be compiled starts at, 1-based. */
 JS_EXTERN void JS_SetNextScriptColumn(JSRuntime *rt, int col);
+/* A place in a script as stacks name it: where a sourceURL names the text, its lines count from its own start. */
+JS_EXTERN void JS_GetDebugStackPlace(JSRuntime *rt, uint32_t script_id, int *line, int *col);
 
 /* ---- profiles ----
    They work for all code: interpreted, compiled by the JIT, or compiled ahead of time. While none runs they cost nothing. Without
@@ -1228,6 +1231,10 @@ JS_EXTERN JSDebugKind JS_GetDebugKind(JSValueConst v);
 JS_EXTERN JSValue JS_GetDebugClassName(JSContext *ctx, JSValueConst v);
 JS_EXTERN JSValue JS_GetDebugFunctionText(JSContext *ctx, JSValueConst f);
 JS_EXTERN JSValue JS_GetDebugDateText(JSContext *ctx, JSValueConst date);
+JS_EXTERN JSValue JS_GetDebugDateISO(JSContext *ctx, JSValueConst date);
+/* What the format specifier %d, %i, %f or %s of the console makes of a value. */
+JS_EXTERN JSValue JS_ConvertDebugFormat(JSContext *ctx, JSValueConst v, char specifier);
+JS_EXTERN JSValue JS_GetDebugRegExpText(JSContext *ctx, JSValueConst re); /* "/source/flags" */
 JS_EXTERN bool JS_IsDebugBuiltin(JSValueConst f);
 /* Where a function is written, or where a generator waits. 1-based. False: it is not from a script. */
 JS_EXTERN bool JS_GetDebugLocation(JSContext *ctx, JSValueConst v, uint32_t *script, int *line, int *col);
@@ -2015,6 +2022,8 @@ JS_EXTERN int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
 JS_EXTERN bool JS_IsJobPending(JSRuntime *rt);
 JS_EXTERN JSContext *JS_GetPendingJobContext(JSRuntime *rt);
 JS_EXTERN int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx);
+/* The jobs that wait never run, as when the program is ended from outside. */
+JS_EXTERN void JS_DropPendingJobs(JSRuntime *rt);
 
 /* Structure to retrieve (de)serialized SharedArrayBuffer objects. */
 typedef struct JSSABTab {
@@ -2120,6 +2129,8 @@ JS_EXTERN JSValue JS_NewCFunction3(JSContext *ctx, JSCFunction *func,
                                    const char *name,
                                    int length, JSCFunctionEnum cproto, int magic,
                                    JSValueConst proto_val, int n_fields);
+/* Where stacks are written as V8 does they leave this native function out, as V8 does with a function of its API. */
+JS_EXTERN void JS_HideFromStacks(JSValueConst func);
 JS_EXTERN JSValue JS_NewCFunctionData(JSContext *ctx, JSCFunctionData *func,
                                       int length, int magic, int data_len,
                                       JSValueConst *data);

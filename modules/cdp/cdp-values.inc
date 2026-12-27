@@ -2,7 +2,9 @@
    previews, properties. Part of quickjs-cdp.c.
 
    Describing a value runs as little of the program as can be: getters of the
-   engine only, never those of the program, and nothing of a proxy. */
+   engine, and nothing of a proxy. What an error inherits is read as the program
+   would, and its formatters run. The program can be ended there: then nothing
+   more of it runs, see is_ending(). */
 
 enum {
   MAX_VALUES = 10000000,
@@ -34,6 +36,22 @@ typedef enum {
 static void drop_exception(JSContext *ctx) {
   JS_FreeValue(ctx, JS_GetException(ctx));
 }
+
+/* The program was told to end, and the end has not been reported yet. */
+static bool is_ending(const QJSCDPAgent *agent) {
+  return agent->cut_short || agent->terminating || agent->timed_out;
+}
+
+/* A function of the agent that saw the end hands it on to the program. */
+static JSValue throw_ending(JSContext *ctx) {
+  if (JS_HasException(ctx)) drop_exception(ctx);
+  JS_ThrowInternalError(ctx, "interrupted");
+  JSValue e = JS_GetException(ctx);
+  JS_SetUncatchableError(ctx, e);
+  return JS_Throw(ctx, e);
+}
+
+static Json *exception_text(QJSCDPAgent *agent, JSContext *ctx, JSValueConst exception);
 
 static void mark_kind(
     QJSCDPAgent *agent, JSContext *ctx, JSValueConst obj, InternalKind kind) {
@@ -141,8 +159,17 @@ static Json *number_text(JSContext *ctx, JSValueConst v, bool *special) {
   return text_of(ctx, v);
 }
 
+/* At most 1000 characters. */
 static Json *class_name(JSContext *ctx, JSValueConst v) {
-  return text_of_free(ctx, JS_GetDebugClassName(ctx, v));
+  Json *j = text_of_free(ctx, JS_GetDebugClassName(ctx, v));
+  if (j && units_of(j->text, j->len) > 1000) {
+    const size_t at = unit_offset(j->text, j->len, 1000);
+    char *text = text_format("%.*s\xe2\x80\xa6", (int)at, j->text);
+    json_free(j);
+    j = json_string(text);
+    free(text);
+  }
+  return j;
 }
 
 /* A property the object has itself, read without running the program: undefined
@@ -176,7 +203,7 @@ static JSValue plain_property(
 }
 
 /* The same for one that may be inherited. */
-static JSValue error_property(
+static JSValue builtin_property(
     JSContext *ctx, JSValueConst obj, const char *name) {
   JSValue at = JS_DupValue(ctx, obj);
   JSAtom atom = JS_NewAtom(ctx, name);
@@ -213,12 +240,34 @@ static JSValue error_property(
   return v;
 }
 
+/* A property of an error. Its own ones as above, inherited ones as the program would read them. */
+static JSValue error_property(
+    QJSCDPAgent *agent, JSContext *ctx, JSValueConst obj, const char *name) {
+  if (is_ending(agent)) return JS_UNDEFINED;
+  JSAtom atom = JS_NewAtom(ctx, name);
+  const int has = JS_IsProxy(obj) ? 1 : JS_GetOwnProperty(ctx, NULL, obj, atom);
+  JSValue v = JS_UNDEFINED;
+  if (has < 0) {
+    drop_exception(ctx);
+  } else if (has > 0) {
+    if (!JS_IsProxy(obj)) v = plain_property(ctx, obj, name, !agent->no_effect);
+  } else {
+    v = JS_GetProperty(ctx, obj, atom);
+    if (JS_IsException(v)) {
+      drop_exception(ctx);
+      v = JS_UNDEFINED;
+    }
+  }
+  JS_FreeAtom(ctx, atom);
+  return v;
+}
+
 /* "Name: message" and the lines of the stack. */
-static Json *error_text(JSContext *ctx, JSValueConst v) {
+static Json *error_text(QJSCDPAgent *agent, JSContext *ctx, JSValueConst v) {
   DynBuf b;
   Json *name = NULL, *part, *out;
 
-  JSValue p = error_property(ctx, v, "name");
+  JSValue p = error_property(agent, ctx, v, "name");
   if (JS_IsString(p)) {
     name = text_of(ctx, p);
     if (name && (name->len == 0 || strcmp(name->text, "Error") == 0)) {
@@ -231,7 +280,7 @@ static Json *error_text(JSContext *ctx, JSValueConst v) {
   dbuf_init(&b);
   if (name) dbuf_put(&b, name->text, name->len);
   json_free(name);
-  p = error_property(ctx, v, "message");
+  p = error_property(agent, ctx, v, "message");
   if (JS_IsString(p) && (part = text_of(ctx, p))) {
     if (part->len) {
       dbuf_putstr(&b, ": ");
@@ -240,7 +289,7 @@ static Json *error_text(JSContext *ctx, JSValueConst v) {
     json_free(part);
   }
   JS_FreeValue(ctx, p);
-  p = error_property(ctx, v, "stack");
+  p = error_property(agent, ctx, v, "stack");
   if (JS_IsString(p) && (part = text_of(ctx, p))) {
     const char *at = strncmp(part->text, "    at ", 7) == 0
                          ? part->text
@@ -271,7 +320,7 @@ static Json *counted_text(JSContext *ctx, JSValueConst v, int64_t n) {
 static int64_t number_property(
     JSContext *ctx, JSValueConst v, const char *name) {
   int64_t n = 0;
-  JSValue p = error_property(ctx, v, name);
+  JSValue p = builtin_property(ctx, v, name);
   if (JS_IsNumber(p)) JS_ToInt64(ctx, &n, p);
   JS_FreeValue(ctx, p);
   return n;
@@ -306,7 +355,7 @@ static Json *describe_object(
     if (own) {
       *subtype = own;
       if (text) return json_string(text);
-      if (strcmp(own, "error") == 0) return error_text(ctx, v);
+      if (strcmp(own, "error") == 0) return error_text(agent, ctx, v);
       if (strcmp(own, "array") == 0)
         return counted_text(ctx, v, number_property(ctx, v, "length"));
       *subtype = NULL;
@@ -366,21 +415,7 @@ static Json *describe_object(
   }
   if (JS_IsRegExp(v)) {
     *subtype = "regexp";
-    Json *source = text_of_free(ctx, error_property(ctx, v, "source"));
-    Json *flags = text_of_free(ctx, error_property(ctx, v, "flags"));
-    static const char order[] = "dgilmsuvy";
-    char own[16];
-    int k = 0;
-    if (flags && strcmp(flags->text, "undefined") == 0) flags->text[0] = 0;
-    for (const char *p = order; *p; p++)
-      if (flags && strchr(flags->text, *p)) own[k++] = *p;
-    own[k] = 0;
-    char *text = text_format("/%s/%s", json_text_of(source), own);
-    Json *out = json_string(text);
-    free(text);
-    json_free(source);
-    json_free(flags);
-    return out;
+    return text_of_free(ctx, JS_GetDebugRegExpText(ctx, v));
   }
   if (JS_IsDate(v)) {
     *subtype = "date";
@@ -392,7 +427,7 @@ static Json *describe_object(
   }
   if (JS_IsError(v)) {
     *subtype = "error";
-    return error_text(ctx, v);
+    return error_text(agent, ctx, v);
   }
   if (JS_IsMap(v) || JS_IsSet(v)) {
     bool pairs;
@@ -434,7 +469,7 @@ static Json *describe_object(
   }
   Json *name = class_name(ctx, v);
   if (name && strcmp(name->text, "Memory") == 0) {
-    JSValue tag = error_property(ctx, v, "buffer");
+    JSValue tag = builtin_property(ctx, v, "buffer");
     if (JS_GetDebugKind(tag) == JS_DEBUG_KIND_ARRAY_BUFFER) {
       *subtype = "webassemblymemory";
       n = number_property(ctx, tag, "byteLength") / 65536;
@@ -548,6 +583,10 @@ static Json *value_as_json(
   if (JS_IsArray(v) && !JS_IsProxy(v)) {
     int64_t n = 0;
     JS_GetLength(ctx, v, &n);
+    if (n > MAX_DEEP_ARRAY) {
+      budget->error = "Array length exceeds maximum limit";
+      return NULL;
+    }
     if (!take(&budget->values, n, &budget->error)) return NULL;
     Json *list = json_array();
     for (int64_t i = 0; i < n; i++) {
@@ -663,6 +702,26 @@ static void enumerable_first(JSContext *ctx, JSPropertyEnum *names, uint32_t n) 
   free(rest);
 }
 
+/* The body of a request or of a response is gone once it was read. */
+static bool consumes_body(JSContext *ctx, JSValueConst v) {
+  static const char *const names[] = {"Request", "Response"};
+  JSValue global = JS_GetGlobalObject(ctx);
+  bool is = false;
+  for (size_t i = 0; i < countof(names) && !is; i++) {
+    JSValue c = JS_GetPropertyStr(ctx, global, names[i]);
+    if (JS_IsException(c)) {
+      drop_exception(ctx);
+    } else if (JS_IsObject(c)) {
+      const int r = JS_IsInstanceOf(ctx, v, c);
+      if (r < 0) drop_exception(ctx);
+      is = r > 0;
+    }
+    JS_FreeValue(ctx, c);
+  }
+  JS_FreeValue(ctx, global);
+  return is;
+}
+
 /* False: an exception is pending. */
 static bool walk_properties(
     QJSCDPAgent *agent, JSContext *ctx, JSValueConst object, bool own_only,
@@ -677,7 +736,7 @@ static bool walk_properties(
     at = plain_property(ctx, object, "object", false);
   }
   JSValue receiver = JS_DupValue(ctx, at);
-  while (going && JS_IsObject(at)) {
+  while (going && JS_IsObject(at) && !is_ending(agent)) {
     JSPropertyEnum *names = NULL;
     uint32_t n = 0;
 
@@ -688,7 +747,22 @@ static bool walk_properties(
       ok = false;
       break;
     }
-    if (JS_IsError(at)) stack_first(ctx, names, n);
+    JSValue inherited = JS_UNDEFINED; /* the stack of an error that has none of its own: V8 gives it to each */
+    if (own && JS_IsError(at)) {
+      const JSAtom stack = JS_NewAtom(ctx, "stack");
+      if (JS_GetOwnProperty(ctx, NULL, at, stack) == 0) {
+        inherited = JS_GetProperty(ctx, at, stack);
+        if (JS_IsException(inherited)) drop_exception(ctx);
+        JSPropertyEnum *more =
+            JS_IsString(inherited) ? js_realloc(ctx, names, (n + 1) * sizeof(*names)) : NULL;
+        if (more) {
+          names = more;
+          names[n++] = (JSPropertyEnum){.is_enumerable = false, .atom = JS_DupAtom(ctx, stack)};
+        }
+      }
+      JS_FreeAtom(ctx, stack);
+      stack_first(ctx, names, n);
+    }
     enumerable_first(ctx, names, n);
     for (uint32_t i = 0; i < n && going; i++) {
       const JSAtom atom = names[i].atom;
@@ -711,7 +785,7 @@ static bool walk_properties(
         p.name = text_of(ctx, name);
       }
       JS_FreeValue(ctx, name);
-      if ((kind == KIND_SCOPE_LIST || kind == KIND_ENTRY_LIST || kind == KIND_PRIVATE_METHODS) && p.name &&
+      if ((kind == KIND_SCOPE_LIST || kind == KIND_PRIVATE_METHODS) && p.name &&
           strcmp(p.name->text, "length") == 0) {
         free_property(ctx, &p);
         continue;
@@ -720,6 +794,9 @@ static bool walk_properties(
       if (r < 0) {
         p.value = JS_GetException(ctx);
         p.thrown = true;
+      } else if (r == 0 && JS_IsString(inherited) && p.name && strcmp(p.name->text, "stack") == 0) {
+        p.writable = p.configurable = true;
+        p.value = JS_DupValue(ctx, inherited);
       } else if (r == 0) {
         free_property(ctx, &p);
         continue;
@@ -734,10 +811,15 @@ static bool walk_properties(
             JS_FreeValue(ctx, d.getter);
             JS_FreeValue(ctx, d.setter);
             d.getter = d.setter = JS_UNINITIALIZED;
-          } else if (!is_proto && JS_IsDebugBuiltin(d.getter)) {
-            JSValue v = JS_GetProperty(ctx, receiver, atom);
+          } else if (!is_proto && JS_IsDebugBuiltin(d.getter) &&
+                     !(p.name && strcmp(p.name->text, "body") == 0 && consumes_body(ctx, receiver))) {
+            JSValue v = is_ending(agent) ? JS_UNDEFINED : JS_GetProperty(ctx, receiver, atom);
             if (JS_IsException(v)) {
               drop_exception(ctx);
+            } else if (JS_IsPromise(v) && JS_PromiseState(ctx, v) == JS_PROMISE_REJECTED) {
+              /* the program is not to hear of it */
+              JS_PromiseMarkAsHandled(ctx, v);
+              JS_FreeValue(ctx, v);
             } else {
               p.value = v;
               p.synthetic = true;
@@ -755,12 +837,14 @@ static bool walk_properties(
           JS_FreeValue(ctx, d.setter);
         }
       }
-      if (!accessors_only || p.synthetic || !JS_IsUninitialized(p.getter) ||
-          !JS_IsUninitialized(p.setter))
+      if (is_ending(agent)) going = false;
+      else if (!accessors_only || p.synthetic || !JS_IsUninitialized(p.getter) ||
+               !JS_IsUninitialized(p.setter))
         going = each(opaque, ctx, &p);
       free_property(ctx, &p);
     }
     JS_FreePropertyEnum(ctx, names, n);
+    JS_FreeValue(ctx, inherited);
     if (own_only) break;
     JSValue up = JS_GetPrototype(ctx, at);
     JS_FreeValue(ctx, at);
@@ -869,6 +953,10 @@ static JSValue internal_properties(
   JS_FreeValue(ctx, entries);
   if ((JS_IsFunction(ctx, v) && !JS_IsProxy(v)) || generator) {
     JSValue scopes = scopes_of(agent, ctx, v);
+    if (JS_IsUndefined(scopes) && JS_IsDebugBuiltin(v)) {
+      scopes = bare_array(ctx);
+      if (!JS_IsException(scopes)) mark_kind(agent, ctx, scopes, KIND_SCOPE_LIST);
+    }
     if (!JS_IsUndefined(scopes)) ADD("[[Scopes]]", scopes);
   }
   JSValue methods = JS_UNDEFINED, members = JS_GetDebugPrivates(ctx, v);
@@ -942,9 +1030,12 @@ static Json *entry_text(QJSCDPAgent *agent, JSContext *ctx, JSValueConst v) {
   Json *part[2] = {NULL, NULL};
   static const char *const names[2] = {"key", "value"};
 
-  /* the frontend can make an entry hold itself */
-  if (agent->describing > 8) return class_name(ctx, v);
-  agent->describing++;
+  /* the frontend can make an entry hold itself, or build long chains of them */
+  int n = 0;
+  for (const Described *d = agent->described; d; d = d->up, n++)
+    if (d->object == JS_VALUE_GET_PTR(v) || n >= 100) return class_name(ctx, v);
+  Described self = {agent->described, JS_VALUE_GET_PTR(v)};
+  agent->described = &self;
   for (int i = 0; i < 2; i++) {
     JSAtom atom = JS_NewAtom(ctx, names[i]);
     JSPropertyDescriptor d;
@@ -964,7 +1055,7 @@ static Json *entry_text(QJSCDPAgent *agent, JSContext *ctx, JSValueConst v) {
     JS_FreeValue(ctx, d.getter);
     JS_FreeValue(ctx, d.setter);
   }
-  agent->describing--;
+  agent->described = self.up;
   Json *out;
   if (part[0] && part[0]->len) {
     char *s =
@@ -1027,6 +1118,7 @@ static bool preview_property(void *opaque, JSContext *ctx, Property *p) {
   const char *name = json_text_of(p->name);
   int *limit;
 
+  if (is_ending(w->agent)) return false;
   if (p->thrown) return true;
   if (JS_IsUninitialized(p->value) && !JS_IsFunction(ctx, p->getter))
     return true;
@@ -1156,6 +1248,7 @@ static Json *object_preview(
         entries = json_array();
         int count = 0;
         for (int64_t i = 0; i < n; i += pairs ? 2 : 1) {
+          if (is_ending(agent)) break;
           if (count++ == 5) {
             w.overflow = true;
             break;
@@ -1195,13 +1288,53 @@ static Json *object_preview(
 typedef struct {
   JSValueConst *seen;
   Json **where;
-  int n, next_id;
+  int n, next_id, level;
   ValueBudget budget;
 } DeepState;
 
 static Json *deep_value(
     QJSCDPAgent *agent, JSContext *ctx, JSValueConst v, int depth,
     DeepState *s);
+
+/* The value has been described already: `out` names that place. */
+static bool deep_seen(DeepState *s, JSContext *ctx, JSValueConst v, Json *out) {
+  for (int i = 0; i < s->n; i++) {
+    if (!JS_IsStrictEqual(ctx, s->seen[i], v)) continue;
+    Json *first = s->where[i];
+    int id = json_get_int(first, "weakLocalObjectReference", 0);
+    if (id == 0) {
+      id = ++s->next_id;
+      json_set_int(first, "weakLocalObjectReference", id);
+    }
+    json_set(out, "type", json_copy(json_get(first, "type")));
+    json_set_int(out, "weakLocalObjectReference", id);
+    return true;
+  }
+  if (s->n % 64 == 0) {
+    void *a = realloc(s->seen, sizeof(*s->seen) * (size_t)(s->n + 64));
+    if (a) s->seen = a;
+    void *b = realloc(s->where, sizeof(*s->where) * (size_t)(s->n + 64));
+    if (b) s->where = b;
+    if (!a || !b) return true;
+  }
+  s->seen[s->n] = v;
+  s->where[s->n++] = out;
+  return false;
+}
+
+/* The same for what is inside of a value. */
+static Json *deep_inner(
+    QJSCDPAgent *agent, JSContext *ctx, JSValueConst v, int depth,
+    DeepState *s) {
+  if (s->level >= MAX_DEPTH || is_ending(agent)) {
+    s->budget.error = DEEP_THROW;
+    return json_object();
+  }
+  s->level++;
+  Json *j = deep_value(agent, ctx, v, depth, s);
+  s->level--;
+  return j;
+}
 
 static Json *deep_value(
     QJSCDPAgent *agent, JSContext *ctx, JSValueConst v, int depth,
@@ -1214,6 +1347,7 @@ static Json *deep_value(
   if (JS_IsNull(v)) {
     json_set_string(out, "type", "null");
   } else if (!JS_IsObject(v)) {
+    if (JS_IsSymbol(v) && deep_seen(s, ctx, v, out)) return out;
     json_set_string(out, "type", type_name(ctx, v));
     if (JS_IsNumber(v)) {
       Json *n = number_text(ctx, v, &special);
@@ -1230,27 +1364,7 @@ static Json *deep_value(
     const char *type = "object";
     int64_t n = 0;
 
-    for (int i = 0; i < s->n; i++) {
-      if (!JS_IsStrictEqual(ctx, s->seen[i], v)) continue;
-      Json *first = s->where[i];
-      int id = json_get_int(first, "weakLocalObjectReference", 0);
-      if (id == 0) {
-        id = ++s->next_id;
-        json_set_int(first, "weakLocalObjectReference", id);
-      }
-      json_set(out, "type", json_copy(json_get(first, "type")));
-      json_set_int(out, "weakLocalObjectReference", id);
-      return out;
-    }
-    if (s->n % 64 == 0) {
-      void *a = realloc(s->seen, sizeof(*s->seen) * (size_t)(s->n + 64));
-      if (a) s->seen = a;
-      void *b = realloc(s->where, sizeof(*s->where) * (size_t)(s->n + 64));
-      if (b) s->where = b;
-      if (!a || !b) return out;
-    }
-    s->seen[s->n] = v;
-    s->where[s->n++] = out;
+    if (deep_seen(s, ctx, v, out)) return out;
     json_free(describe_object(agent, ctx, v, &subtype));
     if (JS_IsFunction(ctx, v) && !JS_IsProxy(v))
       type = "function";
@@ -1275,25 +1389,23 @@ static Json *deep_value(
             *error = DEEP_THROW;
             break;
           }
-          json_push(list, deep_value(agent, ctx, e, depth - 1, s));
+          json_push(list, deep_inner(agent, ctx, e, depth - 1, s));
           JS_FreeValue(ctx, e);
         }
         json_set(out, "value", list);
       }
     } else if (strcmp(type, "date") == 0) {
-      JSValue f = JS_GetPropertyStr(ctx, v, "toISOString");
-      JSValue t = JS_Call(ctx, f, v, 0, NULL);
-      JS_FreeValue(ctx, f);
-      json_set(out, "value", text_of_free(ctx, t));
+      json_set(out, "value", text_of_free(ctx, JS_GetDebugDateISO(ctx, v)));
     } else if (strcmp(type, "regexp") == 0) {
-      Json *r = json_object();
-      Json *flags = text_of_free(ctx, error_property(ctx, v, "flags"));
-      json_set(
-          r, "pattern", text_of_free(ctx, error_property(ctx, v, "source")));
-      if (flags && flags->len)
-        json_set(r, "flags", flags);
-      else
-        json_free(flags);
+      Json *r = json_object(), *all = text_of_free(ctx, JS_GetDebugRegExpText(ctx, v));
+      const char *end = all ? strrchr(all->text, '/') : NULL;
+      if (end) {
+        const size_t len = (size_t)(end - all->text) - 1;
+        if (take(&s->budget.characters, (int64_t)units_of(all->text + 1, len), error))
+          json_set(r, "pattern", json_text(J_STRING, all->text + 1, len));
+        if (end[1]) json_set_string(r, "flags", end + 1);
+      }
+      json_free(all);
       json_set(out, "value", r);
     } else if (strcmp(type, "map") == 0 || strcmp(type, "set") == 0) {
       bool pairs;
@@ -1309,13 +1421,13 @@ static Json *deep_value(
             Json *pair = json_array();
             json_push(
                 pair, JS_IsString(key)
-                          ? text_of(ctx, key)
-                          : deep_value(agent, ctx, key, depth - 1, s));
-            json_push(pair, deep_value(agent, ctx, e, depth - 1, s));
+                          ? (take(&s->budget.characters, string_length(ctx, key), error) ? text_of(ctx, key) : NULL)
+                          : deep_inner(agent, ctx, key, depth - 1, s));
+            json_push(pair, deep_inner(agent, ctx, e, depth - 1, s));
             json_push(list, pair);
             JS_FreeValue(ctx, e);
           } else {
-            json_push(list, deep_value(agent, ctx, key, depth - 1, s));
+            json_push(list, deep_inner(agent, ctx, key, depth - 1, s));
           }
           JS_FreeValue(ctx, key);
         }
@@ -1347,7 +1459,7 @@ static Json *deep_value(
           if (!*error) {
             Json *pair = json_array();
             json_push(pair, text_of(ctx, name));
-            json_push(pair, deep_value(agent, ctx, e, depth - 1, s));
+            json_push(pair, deep_inner(agent, ctx, e, depth - 1, s));
             json_push(list, pair);
             JS_FreeValue(ctx, e);
           }
@@ -1383,20 +1495,29 @@ static void bind_object(
   if (s->shared)
     snprintf(id, sizeof(id), "%d", o->id);
   else
-    snprintf(id, sizeof(id), "%lld.%d.%d", (long long)s->agent->isolate_id,
-             c->id, o->id);
+    snprintf(id, sizeof(id), "%lld.%d.%d", id_prefix(s), c->id,
+             o->id);
   json_set_string(out, "objectId", id);
 }
 
-static bool custom_preview(
-    Session *s, JSContext *ctx, Json *out, JSValueConst v, const char *group,
-    JSValueConst config, int depth);
+/* What the program's formatters may make for one value, with all that is nested in it. */
+typedef struct {
+  int64_t values, characters;
+  bool exhausted;
+} CustomBudget;
+#define CUSTOM_BUDGET {100000, MAX_DEEP_ARRAY, false}
 
-/* The remote object of a value. NULL: `*error` says why. */
-static Json *wrap_with(
+static void custom_preview(
+    Session *s, JSContext *ctx, Json *out, JSValueConst v, const char *group,
+    JSValueConst config, int depth, CustomBudget *budget);
+
+#define ENDED "Execution was terminated"
+
+/* The remote object of a value. NULL: `*error` says why. `budget`: the value is part of what a formatter returned, which had `config` for it. */
+static Json *wrap_nested(
     Session *s, JSContext *ctx, JSValueConst v, const char *group,
     const WrapOptions *opt, JSValueConst config, int custom_depth,
-    const char **error) {
+    CustomBudget *budget, const char **error) {
   QJSCDPAgent *agent = s->agent;
   const char *type = type_name(ctx, v), *subtype = NULL;
   Json *o = json_object();
@@ -1442,6 +1563,8 @@ static Json *wrap_with(
     }
   } else if (opt->mode == WRAP_JSON) {
     ValueBudget b = FULL_BUDGET;
+    /* V8 asks for the description, which this answer does not have, too: where nothing may change that can be what ends it */
+    if (agent->no_effect && strcmp(type, "function") != 0) json_free(describe_object(agent, ctx, v, &subtype));
     Json *j = value_as_json(ctx, v, MAX_DEPTH, &b);
     if (b.error) {
       json_free(j);
@@ -1467,12 +1590,38 @@ static Json *wrap_with(
           object_preview(agent, ctx, v, false, false, &names, &indices));
     }
   }
+  if (is_ending(agent)) {
+    json_free(o);
+    *error = ENDED;
+    return NULL;
+  }
   if (bind) bind_object(s, ctx, o, v, group);
-  if (s->custom_formatters && JS_IsObject(v) && opt->mode != WRAP_JSON &&
-      (opt->mode == WRAP_PREVIEW || !JS_IsUndefined(config)))
-    custom_preview(s, ctx, o, v, group, config, custom_depth);
+  if (budget) {
+    static const char *const texts[] = {"className", "description", "unserializableValue"};
+    int64_t n = 0;
+    for (size_t i = 0; i < countof(texts); i++) {
+      const Json *text = json_get(o, texts[i]);
+      if (text) n += (int64_t)units_of(text->text, text->len);
+    }
+    if (n > budget->characters) {
+      budget->characters = 0;
+      budget->exhausted = true;
+      json_free(o);
+      *error = "Internal error";
+      return NULL;
+    }
+    budget->characters -= n;
+  }
+  if (s->custom_formatters && JS_IsObject(v) && (opt->mode == WRAP_PREVIEW || budget)) {
+    custom_preview(s, ctx, o, v, group, config, custom_depth, budget);
+    if (is_ending(agent) || (budget && budget->exhausted)) {
+      *error = is_ending(agent) ? ENDED : "Internal error";
+      json_free(o);
+      return NULL;
+    }
+  }
   if (opt->mode == WRAP_DEEP) {
-    DeepState d = {NULL, NULL, 0, 0, FULL_BUDGET};
+    DeepState d = {NULL, NULL, 0, 0, 0, FULL_BUDGET};
     json_set(
         o, "deepSerializedValue",
         deep_value(agent, ctx, v, opt->max_depth, &d));
@@ -1487,12 +1636,18 @@ static Json *wrap_with(
   return o;
 }
 
+static Json *wrap_with(
+    Session *s, JSContext *ctx, JSValueConst v, const char *group,
+    const WrapOptions *opt, const char **error) {
+  return wrap_nested(s, ctx, v, group, opt, JS_UNDEFINED, 20, NULL, error);
+}
+
 static Json *wrap(
     Session *s, JSContext *ctx, JSValueConst v, const char *group,
     WrapMode mode) {
   const WrapOptions opt = {mode, 0, NULL};
   const char *error;
-  return wrap_with(s, ctx, v, group, &opt, JS_UNDEFINED, 20, &error);
+  return wrap_with(s, ctx, v, group, &opt, &error);
 }
 
 /* The value of console.table(). `columns`: undefined, or an array. */
@@ -1506,14 +1661,18 @@ static Json *wrap_table(
     return text;
   }
   Json *o = wrap(s, ctx, v, "console", WRAP_ID);
-  if (!JS_IsObject(v)) return o;
+  if (!o || !JS_IsObject(v)) return o;
   Json *preview =
       object_preview(s->agent, ctx, v, false, true, &limit, &limit);
   int64_t n = 0;
   if (JS_IsArray(columns)) JS_GetLength(ctx, columns, &n);
   Json *wanted = json_array();
-  for (int64_t i = 0; i < n; i++) {
+  for (int64_t i = 0; i < n && !is_ending(s->agent); i++) {
     JSValue c = JS_GetPropertyInt64(ctx, columns, i);
+    if (JS_IsException(c)) {
+      drop_exception(ctx);
+      break;
+    }
     if (JS_IsString(c)) {
       Json *name = text_of(ctx, c);
       bool twice = false;
@@ -1548,93 +1707,265 @@ static Json *wrap_table(
   }
   json_free(wanted);
   json_set(o, "preview", preview);
+  if (is_ending(s->agent)) {
+    json_free(o);
+    return NULL;
+  }
   return o;
 }
 
 /* ---- the program's own formatters (window.devtoolsFormatters) ---- */
 
+enum { CUSTOM_DEPTH = 20 };
+
 typedef struct {
   Session *s;
   const char *group;
-  JSValueConst config;
   int depth;
+  CustomBudget *budget;
 } CustomState;
-
-/* ["object", {object, config}] in what a formatter returns becomes a remote
-   object. False: it has an exception, or is no JsonML. */
-static bool substitute_objects(
-    CustomState *cs, JSContext *ctx, JSValue *pv, int depth) {
-  int64_t n = 0;
-  if (depth <= 0) {
-    JS_ThrowInternalError(ctx, "Too deep hierarchy of inlined custom previews");
-    return false;
-  }
-  if (!JS_IsArray(*pv)) return true;
-  JS_GetLength(ctx, *pv, &n);
-  if (n == 0) return true;
-  JSValue first = JS_GetPropertyInt64(ctx, *pv, 0);
-  if (JS_IsException(first)) return false;
-  Json *tag = JS_IsString(first) ? text_of(ctx, first) : NULL;
-  const bool is_object = tag && strcmp(tag->text, "object") == 0;
-  json_free(tag);
-  JS_FreeValue(ctx, first);
-  if (n == 2 && is_object) {
-    JSValue attributes = JS_GetPropertyInt64(ctx, *pv, 1);
-    if (!JS_IsObject(attributes)) {
-      JS_FreeValue(ctx, attributes);
-      if (!JS_HasException(ctx)) JS_ThrowTypeError(ctx, "attributes should be an Object");
-      return false;
-    }
-    JSValue object = JS_GetPropertyStr(ctx, attributes, "object");
-    JSValue config = JS_GetPropertyStr(ctx, attributes, "config");
-    JS_FreeValue(ctx, attributes);
-    if (JS_IsException(object) || JS_IsException(config)) {
-      JS_FreeValue(ctx, object);
-      JS_FreeValue(ctx, config);
-      return false;
-    }
-    const WrapOptions opt = {WRAP_ID, 0, NULL};
-    const char *error;
-    Json *w = wrap_with(
-        cs->s, ctx, object, cs->group, &opt, config, cs->depth - 1, &error);
-    JS_FreeValue(ctx, object);
-    JS_FreeValue(ctx, config);
-    size_t len;
-    char *text = w ? json_print(w, &len) : NULL;
-    json_free(w);
-    if (!text) return JS_ThrowTypeError(ctx, "cannot wrap value"), false;
-    JSValue parsed = JS_ParseJSON(ctx, text, len, "<object>");
-    free(text);
-    if (JS_IsException(parsed)) return false;
-    return JS_SetPropertyInt64(ctx, *pv, 1, parsed) >= 0;
-  }
-  for (int64_t i = 0; i < n; i++) {
-    JSValue e = JS_GetPropertyInt64(ctx, *pv, i);
-    if (JS_IsException(e)) return false;
-    if (JS_IsArray(e) && JS_GetLength(ctx, e, &(int64_t){0}) >= 0) {
-      if (!substitute_objects(cs, ctx, &e, depth - 1)) {
-        JS_FreeValue(ctx, e);
-        return false;
-      }
-      if (JS_SetPropertyInt64(ctx, *pv, i, e) < 0) return false;
-    } else {
-      JS_FreeValue(ctx, e);
-    }
-  }
-  return true;
-}
 
 static void report_formatter_error(Session *s, JSContext *ctx, const char *text);
 
-static void formatter_failed(Session *s, JSContext *ctx) {
-  JSValue e = JS_GetException(ctx);
-  Json *text = text_of(ctx, e);
-  char *line =
-      text_format("Custom Formatter Failed: Uncaught %s", json_text_of(text));
-  JS_FreeValue(ctx, e);
+/* Tells the console what went wrong. NULL: the pending exception. A program that is being ended gets no report. */
+static void formatter_failed(Session *s, JSContext *ctx, const char *text) {
+  Json *own = NULL;
+  if (is_ending(s->agent)) return;
+  if (!text) {
+    JSValue e = JS_GetException(ctx);
+    own = exception_text(s->agent, ctx, e);
+    JS_FreeValue(ctx, e);
+  }
+  char *line = text_format("Custom Formatter Failed: Uncaught %s", own ? json_text_of(own) : text ? text : "");
+  if (line && units_of(line, strlen(line)) > MAX_CHARACTERS)
+    snprintf(line, 64, "Custom Formatter Failed: <message too long>");
   report_formatter_error(s, ctx, line);
   free(line);
-  json_free(text);
+  json_free(own);
+}
+
+#define TOO_LARGE "JSONML is too large"
+#define TOO_DEEP "Too deep hierarchy of inlined custom previews"
+#define NO_PROXY "Proxy values are not allowed in JSONML"
+
+static bool charge(int64_t *left, int64_t n, CustomBudget *budget) {
+  if (n <= *left) {
+    *left -= n;
+    return true;
+  }
+  *left = 0;
+  budget->exhausted = true;
+  return false;
+}
+
+static Json *jsonml_list(CustomState *cs, JSContext *ctx, JSValueConst v, int depth);
+
+/* What a formatter returned, as the frontend gets it. The program's objects stay as they are. NULL: the error was reported. */
+static Json *jsonml_value(CustomState *cs, JSContext *ctx, JSValueConst v, int depth) {
+  CustomBudget *budget = cs->budget;
+  const char *error = NULL;
+
+  if (JS_IsProxy(v)) {
+    error = NO_PROXY;
+  } else if (JS_IsNull(v) || JS_IsUndefined(v) || JS_IsFunction(ctx, v) || JS_IsSymbol(v)) {
+    return json_new(J_NULL);
+  } else if (JS_IsBool(v)) {
+    return json_new(JS_ToBool(ctx, v) ? J_TRUE : J_FALSE);
+  } else if (JS_IsNumber(v)) {
+    bool special;
+    Json *n = number_text(ctx, v, &special);
+    if (special) {
+      const bool zero = n && strcmp(n->text, "-0") == 0;
+      json_free(n);
+      return zero ? json_text(J_RAW, "0", 1) : json_new(J_NULL);
+    }
+    if (n) n->kind = J_RAW;
+    return n;
+  } else if (JS_IsString(v)) {
+    if (charge(&budget->characters, string_length(ctx, v), budget)) return text_of(ctx, v);
+    error = TOO_LARGE;
+  } else if (JS_IsArray(v)) {
+    return jsonml_list(cs, ctx, v, depth);
+  } else if (!JS_IsObject(v)) {
+    error = "Cannot serialize value in JSONML";
+  } else if (depth <= 0) {
+    error = TOO_DEEP;
+  } else {
+    JSPropertyEnum *names;
+    uint32_t n;
+    if (JS_GetOwnPropertyNames(ctx, &names, &n, v, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0) {
+      formatter_failed(cs->s, ctx, NULL);
+      return NULL;
+    }
+    Json *out = json_object();
+    bool ok = charge(&budget->values, n, budget);
+    if (!ok) formatter_failed(cs->s, ctx, TOO_LARGE);
+    for (uint32_t i = 0; ok && i < n; i++) {
+      const int has = JS_GetOwnProperty(ctx, NULL, v, names[i].atom);
+      if (has == 0) continue;
+      JSValue e = has < 0 ? JS_EXCEPTION : JS_GetProperty(ctx, v, names[i].atom);
+      if (JS_IsException(e) || is_ending(cs->s->agent)) {
+        formatter_failed(cs->s, ctx, NULL);
+        ok = false;
+      } else if (!JS_IsUndefined(e) && !JS_IsSymbol(e) && (JS_IsProxy(e) || !JS_IsFunction(ctx, e))) {
+        JSValue text = JS_AtomToString(ctx, names[i].atom);
+        if (!charge(&budget->characters, string_length(ctx, text), budget)) {
+          formatter_failed(cs->s, ctx, TOO_LARGE);
+          ok = false;
+        } else {
+          Json *name = text_of(ctx, text), *shown = jsonml_value(cs, ctx, e, depth - 1);
+          if (shown) json_set(out, json_text_of(name), shown);
+          else ok = false;
+          json_free(name);
+        }
+        JS_FreeValue(ctx, text);
+      }
+      JS_FreeValue(ctx, e);
+    }
+    JS_FreePropertyEnum(ctx, names, n);
+    if (ok) return out;
+    json_free(out);
+    return NULL;
+  }
+  formatter_failed(cs->s, ctx, error);
+  return NULL;
+}
+
+/* ["object", {object, config}] stands for the remote object of `object`. Takes nothing. */
+static Json *jsonml_object(CustomState *cs, JSContext *ctx, JSValueConst list, int depth) {
+  CustomBudget *budget = cs->budget;
+  QJSCDPAgent *agent = cs->s->agent;
+  const char *error = NULL;
+  JSValue attributes, object = JS_UNDEFINED, config = JS_UNDEFINED;
+  Json *out = NULL, *shown = NULL;
+
+  if (!charge(&budget->values, 1, budget)) {
+    formatter_failed(cs->s, ctx, TOO_LARGE);
+    return NULL;
+  }
+  attributes = JS_GetPropertyInt64(ctx, list, 1);
+  if (JS_IsException(attributes)) {
+    formatter_failed(cs->s, ctx, NULL);
+    return NULL;
+  }
+  if (!JS_IsObject(attributes)) {
+    error = "attributes should be an Object";
+  } else if (JS_IsProxy(attributes)) {
+    error = NO_PROXY;
+  } else {
+    object = JS_GetPropertyStr(ctx, attributes, "object");
+    if (JS_IsException(object)) goto thrown;
+    if (JS_IsUndefined(object)) {
+      error = "obligatory attribute \"object\" isn't specified";
+    } else if (JS_IsString(object) && !charge(&budget->characters, string_length(ctx, object), budget)) {
+      error = TOO_LARGE;
+    } else {
+      config = JS_GetPropertyStr(ctx, attributes, "config");
+      if (JS_IsException(config)) goto thrown;
+      if (cs->s->dead || !context_of(agent, ctx)) {
+        error = "cannot find context with specified id";
+      } else {
+        const WrapOptions opt = {WRAP_ID, 0, NULL};
+        const char *why;
+        shown = wrap_nested(cs->s, ctx, object, cs->group, &opt, config, depth - 1, budget, &why);
+        if (is_ending(agent)) goto done;
+        if (budget->exhausted) {
+          if (!shown) error = TOO_LARGE;
+          else goto done;
+        } else if (!shown) {
+          error = "cannot wrap value";
+        }
+      }
+    }
+  }
+  if (error) {
+    formatter_failed(cs->s, ctx, error);
+  } else {
+    out = json_array();
+    json_push(out, json_string("object"));
+    json_push(out, shown);
+    shown = NULL;
+  }
+  goto done;
+thrown:
+  formatter_failed(cs->s, ctx, NULL);
+done:
+  json_free(shown);
+  JS_FreeValue(ctx, object);
+  JS_FreeValue(ctx, config);
+  JS_FreeValue(ctx, attributes);
+  return out;
+}
+
+static Json *jsonml_list(CustomState *cs, JSContext *ctx, JSValueConst v, int depth) {
+  CustomBudget *budget = cs->budget;
+  int64_t n = 0;
+
+  JS_GetLength(ctx, v, &n);
+  if (n == 0) return json_array();
+  if (depth <= 0) {
+    formatter_failed(cs->s, ctx, TOO_DEEP);
+    return NULL;
+  }
+  JSValue tag = JS_GetPropertyInt64(ctx, v, 0);
+  if (!JS_IsString(tag)) {
+    formatter_failed(
+        cs->s, ctx, JS_IsException(tag) ? NULL : JS_IsProxy(tag) ? NO_PROXY : "tag name must be a string");
+    JS_FreeValue(ctx, tag);
+    return NULL;
+  }
+  const int64_t length = string_length(ctx, tag);
+  JS_GetLength(ctx, v, &n);
+  Json *first = NULL;
+  if (length == 6) {
+    first = text_of(ctx, tag);
+    if (first && strcmp(first->text, "object") == 0) {
+      json_free(first);
+      JS_FreeValue(ctx, tag);
+      if (n == 2) return jsonml_object(cs, ctx, v, depth);
+      formatter_failed(cs->s, ctx, "object tag should have 2 elements");
+      return NULL;
+    }
+  }
+  /* the elements are counted before any of them is read */
+  if (!charge(&budget->values, n > 0 ? n - 1 : 0, budget) || !charge(&budget->characters, length, budget)) {
+    formatter_failed(cs->s, ctx, TOO_LARGE);
+    json_free(first);
+    JS_FreeValue(ctx, tag);
+    return NULL;
+  }
+  Json *out = json_array();
+  json_push(out, first ? first : text_of(ctx, tag));
+  JS_FreeValue(ctx, tag);
+  for (int64_t i = 1; i < n; i++) {
+    JSValue e = JS_GetPropertyInt64(ctx, v, i);
+    Json *shown = NULL;
+    if (JS_IsException(e) || is_ending(cs->s->agent)) formatter_failed(cs->s, ctx, NULL);
+    else shown = jsonml_value(cs, ctx, e, depth - 1);
+    JS_FreeValue(ctx, e);
+    if (!shown) {
+      json_free(out);
+      return NULL;
+    }
+    json_push(out, shown);
+  }
+  return out;
+}
+
+/* The text of what a formatter returned. NULL: the error was reported. */
+static char *jsonml_text(CustomState *cs, JSContext *ctx, JSValueConst v, size_t *len) {
+  const int64_t before = cs->budget->characters;
+  Json *tree = jsonml_list(cs, ctx, v, cs->depth);
+  if (!tree) return NULL;
+  char *text = json_print(tree, len);
+  json_free(tree);
+  const int64_t charged = before - cs->budget->characters;
+  if (!text || ((int64_t)*len > charged && !charge(&cs->budget->characters, (int64_t)*len - charged, cs->budget))) {
+    free(text);
+    formatter_failed(cs->s, ctx, TOO_LARGE);
+    return NULL;
+  }
+  return text;
 }
 
 /* data: [session, object, formatter, config, group] */
@@ -1643,108 +1974,119 @@ static JSValue custom_body(
     int magic, JSValueConst *data) {
   QJSCDPAgent *agent = NULL;
   int32_t id = 0;
+  JSValue out = JS_UNDEFINED;
   (void)this_val, (void)argc, (void)argv, (void)magic;
   JS_ToInt32(ctx, &id, data[0]);
   Session *s = session_by_number(ctx, id, &agent);
   if (!s) return JS_NULL;
-  JSValue f = JS_GetPropertyStr(ctx, data[2], "body");
-  if (!JS_IsFunction(ctx, f)) {
-    if (!JS_IsException(f)) JS_ThrowTypeError(ctx, "body should be a Function");
-    JS_FreeValue(ctx, f);
-    formatter_failed(s, ctx);
-    return JS_NULL;
-  }
-  JSValueConst args[2] = {data[1], data[3]};
-  JSValue v = JS_Call(ctx, f, data[2], 2, args);
-  JS_FreeValue(ctx, f);
-  if (JS_IsException(v)) {
-    formatter_failed(s, ctx);
-    return JS_NULL;
-  }
-  if (!JS_IsArray(v)) {
-    if (!JS_IsNull(v)) {
-      JS_ThrowTypeError(ctx, "body should return an Array");
-      formatter_failed(s, ctx);
+  enter(agent);
+  JSValue f = JS_GetPropertyStr(ctx, data[2], "body"), v = JS_UNDEFINED;
+  if (JS_IsException(f)) {
+    formatter_failed(s, ctx, NULL);
+  } else if (!JS_IsFunction(ctx, f)) {
+    formatter_failed(s, ctx, "body should be a Function");
+  } else {
+    JSValueConst args[2] = {data[1], data[3]};
+    v = JS_Call(ctx, f, data[2], 2, args);
+    if (JS_IsException(v)) {
+      formatter_failed(s, ctx, NULL);
+    } else if (JS_IsNull(v)) {
+      out = JS_NULL;
+    } else if (!JS_IsArray(v) || JS_IsProxy(v)) {
+      formatter_failed(s, ctx, "body should return an Array");
+    } else {
+      Json *group = text_of(ctx, data[4]);
+      CustomBudget budget = CUSTOM_BUDGET;
+      CustomState cs = {s, json_text_of(group), CUSTOM_DEPTH, &budget};
+      size_t len;
+      char *text = jsonml_text(&cs, ctx, v, &len);
+      if (text) {
+        out = JS_ParseJSON(ctx, text, len, "<object>");
+        if (JS_IsException(out)) {
+          drop_exception(ctx);
+          formatter_failed(s, ctx, "cannot serialize body");
+          out = JS_UNDEFINED;
+        }
+      }
+      free(text);
+      json_free(group);
     }
-    JS_FreeValue(ctx, v);
-    return JS_NULL;
   }
-  Json *group = text_of(ctx, data[4]);
-  CustomState cs = {s, json_text_of(group), data[3], 20};
-  const bool ok = substitute_objects(&cs, ctx, &v, 20);
-  json_free(group);
-  if (!ok) {
-    formatter_failed(s, ctx);
-    JS_FreeValue(ctx, v);
-    return JS_NULL;
+  JS_FreeValue(ctx, v);
+  JS_FreeValue(ctx, f);
+  if (is_ending(agent)) {
+    JS_FreeValue(ctx, out);
+    out = throw_ending(ctx);
   }
-  return v;
+  leave(agent);
+  return out;
 }
 
-static bool custom_preview(
+static void custom_preview(
     Session *s, JSContext *ctx, Json *out, JSValueConst v, const char *group,
-    JSValueConst config, int depth) {
+    JSValueConst config, int depth, CustomBudget *budget) {
+  QJSCDPAgent *agent = s->agent;
+  CustomBudget own = CUSTOM_BUDGET;
   JSValue global = JS_GetGlobalObject(ctx);
   JSValue list = JS_GetPropertyStr(ctx, global, "devtoolsFormatters");
+  JSValueConst args[2] = {v, config};
   int64_t n = 0;
-  bool done = false;
+  bool going = true;
 
   JS_FreeValue(ctx, global);
+  if (!budget) budget = &own;
   if (JS_IsException(list)) {
-    formatter_failed(s, ctx);
-    return false;
+    formatter_failed(s, ctx, NULL);
+    return;
   }
-  if (JS_IsArray(list)) JS_GetLength(ctx, list, &n);
-  for (int64_t i = 0; i < n && !done; i++) {
-    JSValue f = JS_GetPropertyInt64(ctx, list, i);
-    JSValue header = JS_UNDEFINED, jsonml = JS_UNDEFINED, has = JS_UNDEFINED;
-    bool failed = true;
+  if (!JS_IsArray(list) || JS_IsProxy(list)) {
+    JS_FreeValue(ctx, list);
+    return;
+  }
+  for (int64_t i = 0; going && !is_ending(agent); i++) {
+    JS_GetLength(ctx, list, &n);
+    if (i >= n) break;
+    JSValue f = JS_GetPropertyInt64(ctx, list, i), header = JS_UNDEFINED;
+    JSValue jsonml = JS_UNDEFINED, has = JS_UNDEFINED;
+    const char *error = NULL;
+    bool thrown = true;
+    going = false;
     do {
       if (JS_IsException(f)) break;
+      thrown = false;
       if (!JS_IsObject(f)) {
-        JS_ThrowTypeError(ctx, "formatter should be an Object");
+        error = "formatter should be an Object";
         break;
       }
       header = JS_GetPropertyStr(ctx, f, "header");
-      if (JS_IsException(header)) break;
+      if ((thrown = JS_IsException(header))) break;
       if (!JS_IsFunction(ctx, header)) {
-        JS_ThrowTypeError(ctx, "header should be a Function");
+        error = "header should be a Function";
         break;
       }
-      JSValueConst args[2] = {v, config};
       jsonml = JS_Call(ctx, header, f, 2, args);
-      if (JS_IsException(jsonml)) break;
-      failed = false;
-      if (!JS_IsArray(jsonml)) break;
-      failed = true;
-      has = JS_GetPropertyStr(ctx, f, "hasBody");
-      if (JS_IsException(has)) break;
-      JS_FreeValue(ctx, has);
-      if (!JS_IsFunction(ctx, has)) {
-        has = JS_UNDEFINED;
-        JS_ThrowTypeError(ctx, "hasBody should be a Function");
+      if ((thrown = JS_IsException(jsonml))) break;
+      if (!JS_IsArray(jsonml) || JS_IsProxy(jsonml)) {
+        going = true;
         break;
       }
       has = JS_GetPropertyStr(ctx, f, "hasBody");
+      if ((thrown = JS_IsException(has))) break;
+      if (!JS_IsFunction(ctx, has)) {
+        going = true;
+        break;
+      }
       JSValue r = JS_Call(ctx, has, f, 2, args);
-      if (JS_IsException(r)) break;
+      if ((thrown = JS_IsException(r))) break;
       const bool body = JS_ToBool(ctx, r) > 0;
       JS_FreeValue(ctx, r);
-      if (body) {
-        JSValue b = JS_GetPropertyStr(ctx, f, "body");
-        const bool ok = JS_IsFunction(ctx, b);
-        JS_FreeValue(ctx, b);
-        if (!ok) {
-          JS_ThrowTypeError(ctx, "body should be a Function");
-          break;
-        }
-      }
-      CustomState cs = {s, group, config, depth};
-      if (!substitute_objects(&cs, ctx, &jsonml, depth)) break;
-      JSValue text = JS_JSONStringify(ctx, jsonml, JS_UNDEFINED, JS_UNDEFINED);
-      if (JS_IsException(text)) break;
+      CustomState cs = {s, group, depth, budget};
+      size_t len;
+      char *text = jsonml_text(&cs, ctx, jsonml, &len);
+      if (!text) break;
       Json *p = json_object();
-      json_set(p, "header", text_of_free(ctx, text));
+      json_set(p, "header", json_text(J_STRING, text, len));
+      free(text);
       if (body) {
         JSValue data[5] = {
             JS_NewInt32(ctx, s->number), JS_DupValue(ctx, v),
@@ -1761,16 +2103,12 @@ static bool custom_preview(
         JS_FreeValue(ctx, fn);
       }
       json_set(out, "customPreview", p);
-      failed = false;
-      done = true;
     } while (false);
-    if (failed) formatter_failed(s, ctx);
+    if (thrown || error) formatter_failed(s, ctx, error);
     JS_FreeValue(ctx, has);
     JS_FreeValue(ctx, jsonml);
     JS_FreeValue(ctx, header);
     JS_FreeValue(ctx, f);
-    if (failed) break;
   }
   JS_FreeValue(ctx, list);
-  return done;
 }
