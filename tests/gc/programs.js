@@ -87,6 +87,22 @@ const programs = {
         D.hold(root);
         return f => { for (let k = 0; k < 300; k++) { const i = rnd(rows); D.at(D.at(D.at(root, i), rnd(7)), 0)(1); D.set(root, i, row(i)); } };
     },
+    // Short-lived cycles all the time beside a heap that stays: every one outlives the nursery, waits in a ring for a while and is dropped.
+    churn() {
+        const n = count(110), keep = new Array(n), ring = new Array(20000);
+        for (let i = 0; i < n; i++) keep[i] = { id: i, a: { v: i }, b: [i, i + 1] };
+        let at = 0;
+        return f => {
+            for (let k = 0; k < 6000; k++) {
+                const a = { id: k, peer: null, load: [k, f, k + f], run: null }, b = { id: -k, peer: a, load: null, run: null };
+                a.peer = b;
+                b.run = () => a.id + f;
+                ring[at] = a;
+                at = (at + 1) % ring.length;
+            }
+            sink += keep[rnd(n)].a.v;
+        };
+    },
     // 5. A feed that only grows, and a cache that throws out what was not used for longest.
     feed() {
         const n = count(420), cache = new Map(), log = [];
@@ -231,6 +247,11 @@ function finish() {
         console.log(JSON.stringify({ program: name, mb: MB, frames, built: Math.round(built), median: +q(0.5), p99: +q(0.99), max: +q(1), missed: work.filter(t => t > 16.667).length,
                                      peakMB: Math.round(D.peakKB() / 1024), heapMB: Math.round(D.heap() / 1048576), gcs: g.length, gcmax: g.length ? +g[0].toFixed(2) : undefined,
                                      gctotal: g.length ? +g.reduce((x, y) => x + y).toFixed(1) : undefined }));
+        if (D.split) {
+            globalThis.held = step;     // the program is alive while its heap is counted
+            const v = D.split(), m = x => +(x / 1048576).toFixed(1);
+            console.log(JSON.stringify({ split: name, inuse: m(v[0]), live: m(v[1]), dead: m(v[0] - v[1]), free: m(v[2] - v[0]), objects: m(v[3]), outside: m(v[4]), shapes: m(v[5]), strings: m(v[6]), code: m(v[7]), blocks: v[8] }));
+        }
     }, 100);
 }
 later(frame, 50);

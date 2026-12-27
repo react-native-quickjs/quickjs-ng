@@ -104,9 +104,43 @@ static JSValue heap_bytes(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     return JS_NewInt64(ctx, JS_GetMallocSize(JS_GetRuntime(ctx)));
 }
 
+/* What the memory of the process holds now, in bytes: [in use, of it live, resident, then live by kind: objects, properties outside of
+   them, shapes, strings, functions, all blocks]. Runs a full collection, so it comes after everything that is measured. */
+static JSValue heap_split(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    JSValue a = JS_NewArray(ctx);
+    JSMemoryUsage u;
+    char line[256];
+    long kb = 0;
+    int64_t v[9];
+    FILE *f = fopen("/proc/self/status", "r");
+
+    while (f != NULL && fgets(line, sizeof(line), f))
+        sscanf(line, "VmRSS: %ld", &kb);
+    if (f != NULL)
+        fclose(f);
+    v[0] = JS_GetMallocSize(rt);
+    v[2] = (int64_t)kb * 1024;
+    JS_RunGC(rt);
+    JS_RunGC(rt);
+    v[1] = JS_GetMallocSize(rt);
+    JS_ComputeMemoryUsage(rt, &u);
+    v[3] = u.obj_size;
+    v[4] = u.prop_size;
+    v[5] = u.shape_size;
+    v[6] = u.str_size + u.atom_size;
+    v[7] = u.js_func_size + u.js_func_code_size + u.js_func_pc2line_size;
+    v[8] = u.malloc_count;
+    for (int i = 0; i < 9; i++)
+        JS_SetPropertyUint32(ctx, a, i, JS_NewInt64(ctx, v[i]));
+    return a;
+}
+
 static const JSCFunctionListEntry dom_funcs[] = {
     JS_CFUNC_DEF("create", 0, dom_create), JS_CFUNC_DEF("add", 2, dom_add), JS_CFUNC_DEF("set", 3, dom_set), JS_CFUNC_DEF("at", 2, dom_at),
     JS_CFUNC_DEF("hold", 1, dom_hold), JS_CFUNC_DEF("peakKB", 0, peak_kb), JS_CFUNC_DEF("heap", 0, heap_bytes),
+    JS_CFUNC_DEF("split", 0, heap_split),
 };
 
 static JSContext *new_context(JSRuntime *rt)
