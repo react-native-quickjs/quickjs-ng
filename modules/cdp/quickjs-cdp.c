@@ -662,10 +662,26 @@ static void dispatch(Session *s, const char *text, size_t len) {
     send_error_code(s, id, -32600, "Message must have string 'method' property", NULL);
   } else {
     const struct Method *found = NULL;
+    char *theirs = NULL;
     for (size_t i = 0; i < countof(kMethods); i++)
       if (strcmp(name, kMethods[i].name) == 0) found = &kMethods[i];
+    if (!found && s->agent->client.other_method) {
+      char *in = params ? json_print(params, NULL) : NULL;
+      QJSCDPAgent *agent = s->agent;
+      theirs = agent->client.other_method(agent->client.opaque, agent->shared ? agent->session : s->handle, name, in);
+      free(in);
+    }
     if (found && ((found->closed && !s->trusted) || (found->theirs && s->shared))) found = NULL;
-    if (!found) {
+    if (theirs) {
+      Json *r = json_parse(theirs, strlen(theirs));
+      free(theirs);
+      if (r && r->kind == J_OBJECT) {
+        send_result(s, id, r);
+      } else {
+        json_free(r);
+        send_error_code(s, id, -32603, "Internal error", NULL);
+      }
+    } else if (!found) {
       char *what = text_format("'%s' wasn't found", name);
       /* another agent of the shared frontends may know it */
       if (!s->shared || strchr(name, '.') == NULL)

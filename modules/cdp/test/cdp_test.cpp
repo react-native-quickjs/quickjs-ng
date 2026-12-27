@@ -1251,3 +1251,62 @@ TEST_F(CDPContextsTest, AContextOfAnotherRuntimeIsRefused) {
 }
 
 }  // namespace
+
+// --- the embedder's side ----------------------------------------------------
+
+class CDPHostTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    rt_ = JS_NewRuntime();
+    ctx_ = JS_NewContext(rt_);
+    QJSCDPClient client = {};
+    client.opaque = this;
+    client.send = [](void *opaque, void *, const char *json, size_t len) {
+      static_cast<CDPHostTest *>(opaque)->sent_.emplace_back(json, len);
+    };
+    client.other_method = [](void *opaque, void *session, const char *method, const char *params) -> char * {
+      EXPECT_EQ(session, opaque);
+      static_cast<CDPHostTest *>(opaque)->asked_ += std::string(method) + " " + (params ? params : "-") + "\n";
+      return strcmp(method, "Network.enable") == 0 ? strdup("{\"mine\":true}") : nullptr;
+    };
+    agent_ = qjs_cdp_new_agent(rt_, &client);
+    QJSCDPContextInfo info = {};
+    info.group = 1;
+    info.name = "test";
+    ASSERT_NE(qjs_cdp_context_created(agent_, ctx_, &info), 0);
+    session_ = qjs_cdp_connect(agent_, 1, this, nullptr, true);
+  }
+  void TearDown() override {
+    qjs_cdp_disconnect(session_);
+    qjs_cdp_remove_context(agent_, ctx_);
+    qjs_cdp_free(agent_);
+    JS_FreeContext(ctx_);
+    JS_FreeRuntime(rt_);
+  }
+  /// What a request makes the agent send.
+  std::string ask(const std::string &json) {
+    sent_.clear();
+    qjs_cdp_dispatch(session_, json.c_str(), json.size());
+    std::string all;
+    for (const auto &m : sent_) all += m + "\n";
+    return all;
+  }
+  void run(const std::string &source) {
+    JSValue v = JS_Eval(ctx_, source.c_str(), source.size(), "a.js", JS_EVAL_TYPE_GLOBAL);
+    ASSERT_FALSE(JS_IsException(v));
+    JS_FreeValue(ctx_, v);
+  }
+  JSRuntime *rt_ = nullptr;
+  JSContext *ctx_ = nullptr;
+  QJSCDPAgent *agent_ = nullptr;
+  QJSCDPSession *session_ = nullptr;
+  std::vector<std::string> sent_;
+  std::string asked_;
+};
+
+TEST_F(CDPHostTest, AnswersTheMethodsThatTheAgentDoesNotHave) {
+  EXPECT_EQ(ask(R"J({"id":1,"method":"Network.enable","params":{"a":[1]}})J"), "{\"id\":1,\"result\":{\"mine\":true}}\n");
+  EXPECT_NE(ask(R"J({"id":2,"method":"Network.other"})J").find("'Network.other' wasn't found"), std::string::npos);
+  EXPECT_NE(ask(R"J({"id":3,"method":"Runtime.enable"})J").find("\"id\":3,\"result\""), std::string::npos);
+  EXPECT_EQ(asked_, "Network.enable {\"a\":[1]}\nNetwork.other -\n");
+}
