@@ -1056,9 +1056,10 @@ static JSValue scopes_of(QJSCDPAgent *agent, JSContext *ctx, JSValueConst v) {
   if (n <= 0) return JS_UNDEFINED;
   JSValue list = bare_array(ctx);
   uint32_t k = 0;
+  const bool waits = JS_GetDebugKind(v) == JS_DEBUG_KIND_GENERATOR; /* it has a frame, with variables that have no value yet */
   for (int i = 0; i < n; i++) {
-    /* the frame of a generator is always there; the objects of the others are the program's own */
-    if (strcmp(scopes[i].kind, "local") != 0 && strcmp(scopes[i].kind, "global") != 0 &&
+    /* the objects of the others are the program's own */
+    if (!waits && strcmp(scopes[i].kind, "local") != 0 && strcmp(scopes[i].kind, "global") != 0 &&
         strcmp(scopes[i].kind, "with") != 0 && !has_variables(ctx, scopes[i].object))
       continue;
     static const struct { const char *kind, *shown; } names[] = {
