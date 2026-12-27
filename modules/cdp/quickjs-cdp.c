@@ -325,7 +325,7 @@ struct QJSCDPAgent {
   const void *to_run; /* the run of a function that to_place is for, or NULL */
   int pause_depth;
   uint32_t muted_script, seen_script;
-  int muted_line, muted_func, seen_line, seen_col, seen_depth;
+  int muted_line, muted_col, muted_func, seen_line, seen_col, seen_depth;
 
   AsyncStack *stacks;
   int max_stacks, nstacks;

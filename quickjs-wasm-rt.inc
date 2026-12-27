@@ -481,6 +481,12 @@ static __attribute__((noreturn)) SS_NO_ASAN void jw_raise(JSRuntime *rt, void **
     js_wasm_unwind(end);
 }
 
+#if JS_ENABLE_DEBUGGER
+static void jw_tell_thrown(JSContext *ctx);
+#else
+#define jw_tell_thrown(ctx) ((void)0)
+#endif
+
 static void jw_trap(JWInstance *in, uint32_t kind)
 {
     static const char *const text[JWTR_COUNT] = {
@@ -504,6 +510,7 @@ static void jw_trap(JWInstance *in, uint32_t kind)
     else
         jw_throw(ctx, JO_RUNTIME_ERROR, "%s", text[kind]);
     js_wasm_set_trap(ctx->rt->current_exception);
+    jw_tell_thrown(ctx);
     jw_unwind(ctx->rt);
 }
 

@@ -1599,9 +1599,11 @@ static int on_statement(
   if (step_stops(agent, ctx, group, flags, depth, &f) ||
       (stepping && (hits || why)))
     why |= WHY_STEP;
-  if (places && !hits && !why) {
+  /* also where it stops for another reason */
+  if (places && !hits) {
     agent->muted_script = f.script_id;
     agent->muted_line = line;
+    agent->muted_col = k && k->wasm ? col : 0;
     agent->muted_func = f.func_line;
   }
   if (arrived) why |= WHY_ASKED;
@@ -1620,6 +1622,7 @@ static int on_statement(
     if (flags & JS_DEBUG_TRACE_DEBUGGER_STMT) {
       agent->muted_script = f.script_id;
       agent->muted_line = line;
+      agent->muted_col = 0;
       agent->muted_func = f.func_line;
     }
   }
@@ -1654,7 +1657,7 @@ static void on_exception(
   if (has && !agent->silent && may_pause(agent, c->group) &&
       (agent->exceptions & (uncaught ? EXC_UNCAUGHT : EXC_CAUGHT)) &&
       !(agent->muted_line == f.line && agent->muted_script == f.script_id &&
-        agent->muted_func == f.func_line) &&
+        agent->muted_func == f.func_line && (!agent->muted_col || agent->muted_col == f.col)) &&
       !stack_in_box(agent, ctx, c->group, uncaught)) {
     forget_step(agent);
     if (pause_here(agent, ctx, c->group, rejection || (how & JS_DEBUG_TO_PROMISE) ? WHY_REJECTION : WHY_EXCEPTION, exception, uncaught, false) && !agent->restarting) {

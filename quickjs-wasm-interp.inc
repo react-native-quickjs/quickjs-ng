@@ -367,6 +367,21 @@ static __attribute__((noinline)) int jw_stop(JWInstance *in, JWSlot *fp, const J
     return JS_HasException(ctx);
 }
 
+/* An exception is thrown. The debugger is told while the frame of the instruction is there, if it is one of code with stops; else the function of
+   JavaScript that the exception comes to tells it. */
+static __attribute__((noinline)) void jw_tell_thrown(JSContext *ctx)
+{
+    JSRuntime *rt = ctx->rt;
+    JSDebugWalk w;
+    JSDebugFrame f;
+
+    if (likely(ctx->debug_exception == NULL) || JS_IsUncatchableError(rt->current_exception))
+        return;
+    js_debug_walk_init(rt, &w);
+    if (js_debug_walk_next(rt, &w, &f) && f.wasm != NULL)
+        js_debug_exception(ctx);
+}
+
 static const JWRun *js_wasm_debug_runs(JSRuntime *rt) { return rt->wasm != NULL ? rt->wasm->run : NULL; }
 /* The next frame of WebAssembly, if it is further in than what the walk through the frames of the engine comes to next. */
 static bool js_wasm_debug_step(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out)
@@ -764,18 +779,32 @@ static const JWClause *jw_clause(JWInstance *in, const JWIFn *f, const JWCell *p
     return NULL;
 }
 
+#if JS_ENABLE_DEBUGGER
+/* Does the frame take the exception where it is? */
+static bool js_wasm_debug_catches(JSRuntime *rt, const JSDebugFrame *f, JSValueConst exc)
+{
+    JWInstance *in = (JWInstance *)f->wasm;
+    const JWCell *pc = f->wasm_pc;
+
+    return !jw_never_caught(exc) && jw_clause(in, jw_ifn_at(in, pc - 1), pc, JS_GetOpaque(exc, rt->wasm->cls[JO_EXCEPTION])) != NULL;
+}
+#endif
+
 /* An exception is set, thrown by the instruction in front of `pc` or by what that one called. Returns where it is caught, and leaves the
    instance and the frame there in the runtime; it does not come back when no function of this run of the machine catches it. */
 static const JWCell *jw_catch(JWInstance *in, JWSlot *fp, const JWCell *pc)
 {
     JSRuntime *rt = in->own->ctx->rt;
     JWStore *st = rt->wasm;
-    JSValue v = rt->current_exception;
+    JSValue v;
     uint64_t e;
-    JWExn *x = JS_GetOpaque(v, st->cls[JO_EXCEPTION]);
+    JWExn *x;
     const JWClause *c;
     const JWIFn *f;
 
+    jw_tell_thrown(in->own->ctx);
+    v = rt->current_exception;
+    x = JS_GetOpaque(v, st->cls[JO_EXCEPTION]);
     if (jw_never_caught(v))
         jw_unwind(rt);
     for (;;) {

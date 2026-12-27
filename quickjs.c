@@ -142214,6 +142214,7 @@ static bool js_jit_debug_step(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out);
 static const struct JWRun *js_wasm_debug_runs(JSRuntime *rt);
 static bool js_wasm_debug_step(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out);
 static bool js_wasm_debug_place(JSContext *ctx, JSValueConst v, uint32_t *script, int *line, int *col);
+static bool js_wasm_debug_catches(JSRuntime *rt, const JSDebugFrame *f, JSValueConst exc);
 #endif
 static bool js_jit_debug_builtin(const JSFunctionBytecode *b);
 static void js_jit_debug_values(JSRuntime *rt, const JSDebugFrame *f, const JSFunctionBytecode *b, const JSValue *args, const JSValue *vars, int nvars, JSValue *out);
@@ -142790,6 +142791,12 @@ static bool js_debug_caught(JSContext *ctx, JSObject *promise, bool *prejects)
         JSFunctionBytecode *b = js_debug_frame_fn(&f);
         bool async;
 
+#if QJS_WASM && QJS_JIT && !QJS_JIT_TPL
+        if (f.wasm != NULL && !rejection && js_wasm_debug_catches(rt, &f, rt->debug_thrown)) {
+            *prejects = false;
+            return true;
+        }
+#endif
         if (b == NULL) {
             /* what its function throws rejects the new promise */
             if (f.at.sf != NULL && (JS_IsCFunction(ctx, f.at.sf->cur_func, js_promise_constructor, 0) ||

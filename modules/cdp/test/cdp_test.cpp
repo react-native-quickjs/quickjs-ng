@@ -641,6 +641,44 @@ TEST_F(CDPTest, AModuleFromBeforeTheDebuggerTakesNoBreakpoints) {
   EXPECT_NE(find(R"J("id":32)J").find("Could not resolve breakpoint"), std::string::npos);
 }
 
+// A trap, and an exception that the module catches, stop where they are thrown; "never pause here" is for that place alone.
+TEST_F(CDPWaitTest, AnExceptionInWebAssemblyStopsWhereItIsThrown) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  // export "a" of $0: nop, unreachable at 31
+  run("var trap = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,4,1,96,0,0,"
+      " 3,2,1,0, 7,5,1,1,97,0,0, 10,6,1,4,0,1,0,11]))).exports.a; 1", "trap.js");
+  const std::string parsed = find("\"WebAssembly\"");
+  ASSERT_NE(parsed, "");
+  const size_t at = parsed.find(R"J("scriptId":")J") + 12;
+  const std::string id = parsed.substr(at, parsed.find('"', at) - at);
+  send(R"J({"id":3,"method":"Debugger.setPauseOnExceptions","params":{"state":"all"}})J");
+  run("try { trap() } catch {} 1", "one.js");
+  EXPECT_EQ(pauses(), 1);
+  std::string paused = find("Debugger.paused");
+  EXPECT_NE(paused.find(R"J("columnNumber":31})J"), std::string::npos) << paused;
+  EXPECT_NE(paused.find(R"J("uncaught":false)J"), std::string::npos) << paused;
+  sent_.clear();
+  run("trap()", "two.js");
+  EXPECT_NE(find("Debugger.paused").find(R"J("uncaught":true)J"), std::string::npos);
+  const auto never = [&](const char *n, const char *col) {
+    send(std::string(R"J({"id":)J") + n + R"J(,"method":"Debugger.setBreakpoint","params":{"location":{"scriptId":")J" + id +
+         R"J(","lineNumber":0,"columnNumber":)J" + col + R"J(},"condition":"false"}})J");
+    sent_.clear();
+    run("try { trap() } catch {} 1", "three.js");
+    return find("Debugger.paused") != "";
+  };
+  EXPECT_TRUE(never("4", "30"));
+  EXPECT_FALSE(never("5", "31"));
+  // a tag, and a function that throws it inside of a try_table with catch_all
+  run("var caught = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,4,1,96,0,0,"
+      " 3,2,1,0, 13,3,1,0,0, 7,5,1,1,97,0,0, 10,15,1,13,0,2,64,31,64,1,2,0,8,0,11,11,11]))).exports.a; 1", "catch.js");
+  sent_.clear();
+  EXPECT_EQ(run("caught(); 7", "four.js"), 7);
+  paused = find("Debugger.paused");
+  EXPECT_NE(paused.find("\"exception\""), std::string::npos);
+  EXPECT_NE(paused.find(R"J("uncaught":false)J"), std::string::npos) << paused;
+}
+
 // Functions of WebAssembly are frames between those of JavaScript, also behind a call that returns for its function, and a breakpoint stops in one.
 TEST_F(CDPWaitTest, ABreakpointInWebAssemblyStopsWithItsFrames) {
   if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
