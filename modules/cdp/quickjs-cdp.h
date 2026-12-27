@@ -157,6 +157,19 @@ void qjs_cdp_set_debugger_enabled(QJSCDPAgent *agent, bool enabled);
    function leaves itself out of the trace it is capturing. JS thread only. */
 char *qjs_cdp_capture_stack_trace(QJSCDPAgent *agent, int frames_to_skip);
 
+/* What the embedder runs later because the program asked for it, such as a
+   timer, so that a pause in it shows where that was (asynchronous stacks). The
+   agent follows promises by itself. `task` is any address that stands for the
+   task; `name` is what the frontend shows, such as "setTimeout". A task that is
+   `recurring` stays known until it is canceled. Calls cost nothing while no
+   frontend asked for such stacks. JS thread only. */
+void qjs_cdp_async_task_scheduled(
+    QJSCDPAgent *agent, JSContext *ctx, const char *name, const void *task,
+    bool recurring);
+void qjs_cdp_async_task_canceled(QJSCDPAgent *agent, const void *task);
+void qjs_cdp_async_task_started(QJSCDPAgent *agent, const void *task);
+void qjs_cdp_async_task_finished(QJSCDPAgent *agent, const void *task);
+
 /* Asks the running program to stop at the next statement. Any thread. */
 void qjs_cdp_pause(QJSCDPAgent *agent);
 

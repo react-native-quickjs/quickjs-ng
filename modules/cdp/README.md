@@ -165,9 +165,8 @@ this layer reports.
 
 | | |
 |---|---|
-| `Debugger.setBlackboxPatterns`, `setBlackboxedRanges`, `setAsyncCallStackDepth` | refused, unless they switch it off |
+| asynchronous stacks | promises are followed by the agent. Timers and other tasks show up when the embedder calls `qjs_cdp_async_task_scheduled` and the three functions beside it. The last 8,192 stacks are kept |
 | `this` of a call frame | always `undefined` |
-| `awaitPromise` | a promise that is settled is answered with its result; one that is not is refused. `Runtime.evaluate` ignores it |
 | exceptions that native code swallows | reported as uncaught, for example one thrown in the function given to `new Promise` |
 | `Debugger.setBreakpoint`, `continueToLocation`, `getPossibleBreakpoints` | not implemented. Breakpoints are set by URL only |
 | `Runtime.compileScript`, `globalLexicalScopeNames`, `terminateExecution` | not implemented |
