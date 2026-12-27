@@ -1620,19 +1620,17 @@ typedef struct JSVarRef {
     uint8_t is_detached;
     uint8_t is_lexical; /* only used with global variables */
     uint8_t is_const; /* only used with global variables */
-    /* Set at creation for an open var_ref that captures a local of a
-       coroutine (async function / generator / async generator): such a
-       var_ref holds a counted reference to that coroutine's GC object and
-       is itself a GC object, so the cycle collector can see the closure ->
-       var_ref -> coroutine edge and keep the suspended coroutine (hence the
-       captured variable it points into) alive. The coroutine is recovered
-       as stack_frame->cur_gc_obj (valid while open). This is a *snapshot* of
-       cur_gc_obj != NULL taken at creation, NOT rederived at read time:
-       cur_gc_obj transitions NULL -> owner (it is set only after a
-       generator's initial resume), so var_refs created during the prologue
-       (e.g. mapped `arguments`) must stay non-coro even though cur_gc_obj is
-       later set. Cleared when the var_ref is detached; the ref is released on
-       detach/free. */
+    /* Set for an open var_ref that captures a local of a coroutine (async
+       function / generator / async generator): such a var_ref holds a counted
+       reference to that coroutine's GC object and is itself a GC object, so
+       the cycle collector can see the closure -> var_ref -> coroutine edge and
+       keep the suspended coroutine (hence the captured variable it points
+       into) alive. The coroutine is recovered as stack_frame->cur_gc_obj
+       (valid while open). Set at creation, or, for a variable that was
+       captured before the coroutine had an object (by an initializer of a
+       parameter or by a mapped `arguments`), when it gets one: see
+       js_frame_set_coro. Cleared when the var_ref is detached; the ref is
+       released on detach/free. */
     uint8_t is_coro;
     JSValue *pvalue; /* pointer to the value, either on the stack or
                         to 'value' */
@@ -34146,10 +34144,9 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
            async generator), keep the coroutine reachable for as long as a
            closure references the variable: make the open var_ref a GC object
            holding a counted reference to the coroutine (sf->cur_gc_obj).
-           Otherwise (ordinary C-stack frame, cur_gc_obj == NULL) the running
-           function is a GC root and no extra bookkeeping is needed. Snapshot
-           the decision in is_coro now (cur_gc_obj may become non-NULL later);
-           the coroutine itself is recovered via stack_frame->cur_gc_obj. */
+           Otherwise (cur_gc_obj == NULL: an ordinary C-stack frame, or a
+           generator whose parameters are being set) the running function is a
+           GC root and no extra bookkeeping is needed yet. */
         var_ref->is_coro = (sf->cur_gc_obj != NULL);
         if (sf->cur_gc_obj) {
             JS_REF_COUNT(sf->cur_gc_obj)++;
@@ -34171,6 +34168,25 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
         var_ref->pvalue = &var_ref->value;
         add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
         return var_ref;
+    }
+}
+
+/* The frame belongs to the coroutine `coro` from now on, and so do the
+   variables that were captured before there was one: initializers of
+   parameters and a mapped `arguments` do that. */
+static void js_frame_set_coro(JSRuntime *rt, JSStackFrame *sf, JSGCObjectHeader *coro)
+{
+    int i;
+
+    sf->cur_gc_obj = coro;
+    for (i = 0; i < sf->var_ref_count; i++) {
+        JSVarRef *var_ref = sf->var_refs[i];
+
+        if (var_ref == NULL || var_ref->is_detached)
+            continue;
+        var_ref->is_coro = true;
+        JS_REF_COUNT(coro)++;
+        add_gc_object(rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
     }
 }
 
@@ -59817,9 +59833,8 @@ static JSValue js_call_generator_function(JSContext *ctx, JSValueConst func_obj,
         goto fail;
     JS_SetOpaqueInternal(obj, s);
     /* the body only starts running on the first next(); root captured
-       locals against the generator object from now on (the initial resume
-       above only reaches OP_initial_yield, before any user code) */
-    s->func_state.frame.cur_gc_obj = &JS_VALUE_GET_OBJ(obj)->header;
+       locals against the generator object from now on */
+    js_frame_set_coro(ctx->rt, &s->func_state.frame, &JS_VALUE_GET_OBJ(obj)->header);
     return obj;
  fail:
     free_generator_stack_rt(ctx->rt, s);
@@ -60784,10 +60799,9 @@ static JSValue js_async_generator_function_call(JSContext *ctx,
     if (JS_IsException(obj))
         goto fail;
     s->generator = JS_VALUE_GET_OBJ(obj);
-    /* root captured locals against the async generator object (the initial
-       resume above only reaches OP_initial_yield, before any user code) */
-    s->func_state.frame.cur_gc_obj = &s->generator->header;
     JS_SetOpaqueInternal(obj, s);
+    /* root captured locals against the async generator object */
+    js_frame_set_coro(ctx->rt, &s->func_state.frame, &s->generator->header);
     return obj;
  fail:
     js_async_generator_free(ctx->rt, s);
