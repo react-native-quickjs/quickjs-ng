@@ -224,6 +224,7 @@ static void js_jit_new(JSRuntime *rt)
     if (js_env("QJS_JIT_SYNC") != NULL)
         J->sync = jit_env("QJS_JIT_SYNC") != 0;
     J->verify = jit_env("QJS_JIT_VERIFY");
+    J->shown = jit_env("QJS_JIT_SHOWN");
     J->dump = jit_env("QJS_JIT_DUMP");
     J->log_dir = js_env("QJS_JIT_LOG");
     if (J->log_dir != NULL) {

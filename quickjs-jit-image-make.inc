@@ -1140,7 +1140,7 @@ static int im_make(JSImSave *K, JSFunctionBytecode *b, uint32_t pc, int framed, 
             m->h.node = b->jit_no - 1;
             m->h.pc = pc;
             m->h.framed = (uint32_t)framed;
-            m->h.flags = (o->uses_put_epoch ? IM_PUT_EPOCH : 0) | (o->uses_iter ? IM_ITER : 0);
+            m->h.flags = (o->uses_put_epoch ? IM_PUT_EPOCH : 0) | (o->uses_iter ? IM_ITER : 0) | (o->uses_ta_put ? IM_TA_PUT : 0);
             m->h.code_len = o->code_len;
             m->h.frame_size = o->frame_size;
             m->h.exits_at = o->at_exits;

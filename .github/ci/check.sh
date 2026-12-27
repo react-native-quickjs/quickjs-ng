@@ -62,8 +62,8 @@ build() { # CONFIGURATION
         android) target=qjs; set -- "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DQJS_JIT=ON -DQJS_WASM=ON;;
         # the 32-bit phones: the stack VM
         android-32) target=qjs; flags=; set -- "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=armeabi-v7a -DANDROID_PLATFORM=android-24;;
-        # Intl, the text encodings, the debugger protocol, Node-API, the programs of bench/ and tools/, and their tests
-        modules) flags=; set -- $extras;;
+        # Intl, the text encodings, the debugger and its protocol, Node-API, the programs of bench/ and tools/, and their tests
+        modules) flags=; set -- $extras -DQJS_JIT=ON -DQJS_ENV_VARS=ON;;
         modules-asan) flags="-O1 -g1"; set -- $extras $asan;;
         # with all languages in the program: ICU's source comes from QJS_INTL_ICU_DIR (modules/intl/icu/get-icu.sh)
         intl-compressed) flags=; set -- $extras -DQJS_INTL=compressed "-DQJS_INTL_ICU_DIR=$QJS_INTL_ICU_DIR";;

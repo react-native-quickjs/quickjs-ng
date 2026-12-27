@@ -89,7 +89,8 @@ typedef struct JSImPiece {
     int32_t save_at;     /* raw_len: of the record when it is unpacked */
 } JSImPiece;
 #define IM_PUT_EPOCH 1              /* flags: the code relies on what stores do to shapes, */
-#define IM_ITER 2                   /* on the engine's array iterator */
+#define IM_ITER 2                   /* on the engine's array iterator, */
+#define IM_TA_PUT 4                 /* on there being no buffer that cannot be written */
 
 /* A regexp's matcher, for subjects of one kind. Its record, packed: what each entry of its table is, a helper or IM_RX_DATA; where each label is in the
    code; its data behind the addresses of the labels, with the program it was made from. */

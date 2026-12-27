@@ -2150,6 +2150,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     job->globals = 0;
     in->lay = &job->lay;
     in->ctx = ctx;
+    in->debug = J->shown || JS_DEBUG_THROWS(ctx) || JS_DEBUG_STOPS(ctx);
     in->osr_pc = framed ? pc : JJ_NO_OSR;
     in->global_obj = JS_VALUE_GET_OBJ(ctx->global_obj);
     in->array_shape = take_shape(ctx, job, ctx->array_shape);

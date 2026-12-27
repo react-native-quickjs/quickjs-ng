@@ -650,6 +650,9 @@ static int strides(JGraph *g, JLoop *L, uint32_t init, int32_t off, int32_t by, 
             c += v;
         else
             r = r == JN_NONE ? init : pre_sum(g, L, J_IADD, init, r, blame);
+        /* a start near the greatest int: the constant part alone may be more than one */
+        if (c + off > 1 << 30)
+            return 0;
         return r != JN_NONE && below_before(g, L, r, (int32_t)(c + off), cnt, blame);
     }
     /* turns * k <= init + off and init + off < cnt */
@@ -4319,6 +4322,7 @@ again:
     }
     out->uses_put_epoch = g->put_epoch_used != 0;
     out->uses_iter = g->iter_used != 0;
+    out->uses_ta_put = g->ta_put_used != 0;
     out->ok = 1;
     return 1;
 }

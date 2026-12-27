@@ -255,6 +255,10 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
     }
     /* only the frame of an async function names its object; that of a builtin leaves the field as it was */
     b = async && nb > 0 && nb < (int)countof(bt) && bt[nb - 1].sf ? js_frame_code(&bt[nb - 1], &pc) : NULL;
+#if QJS_REGVM_RECORD
+    if (b)
+        regvm_sf_materialize(rt, bt[nb - 1].sf);        /* a frame in the arena has the field only when asked for it */
+#endif
     if (b && b->func_kind == JS_FUNC_ASYNC && bt[nb - 1].sf->cur_gc_obj &&
         JS_GC_TYPE(bt[nb - 1].sf->cur_gc_obj) == JS_GC_OBJ_TYPE_ASYNC_FUNCTION)
         promise = js_promise_of(((JSAsyncFunctionData *)bt[nb - 1].sf->cur_gc_obj)->resolving_funcs[0]);
