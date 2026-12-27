@@ -2302,6 +2302,212 @@ static const char *js_wrong_separator(const char *t, const char *end)
     return NULL;
 }
 
+/* ---- RegExp ---- */
+
+static bool js_string_find_char(const JSString *p, int c)
+{
+    int i;
+
+    for (i = 0; i < p->len; i++)
+        if (string_get(p, i) == c)
+            return true;
+    return false;
+}
+
+static bool js_regexp_flags_are_good(JSValueConst flags)
+{
+    const JSString *p;
+    uint32_t seen = 0;
+    int i;
+
+    if (JS_VALUE_GET_TAG(flags) != JS_TAG_STRING)
+        return true;
+    p = JS_VALUE_GET_STRING(flags);
+    for (i = 0; i < p->len; i++) {
+        const int c = string_get(p, i);
+
+        if (c > 'y' || c < 'a' || !strchr("dgimsuvy", c) || (seen >> (c - 'a') & 1))
+            return false;
+        seen |= 1u << (c - 'a');
+    }
+    return !(seen >> ('u' - 'a') & 1) || !(seen >> ('v' - 'a') & 1);
+}
+
+/* The first escape that a pattern with the flag u or v cannot have */
+static const char *js_bad_escape(const char *t, size_t len)
+{
+    size_t i, k;
+    bool in_class = false;
+
+    for (i = 0; i < len; i++) {
+        if (t[i] == '[')
+            in_class = true;
+        else if (t[i] == ']')
+            in_class = false;
+        if (t[i] != '\\')
+            continue;
+        if (++i >= len)
+            break;
+        if (t[i] == 'u') {
+            if (i + 1 < len && t[i + 1] == '{') {
+                uint32_t v = 0;
+
+                for (k = i + 2; k < len && from_hex(t[k]) >= 0 && v <= 0x10FFFF; k++)
+                    v = v * 16 + from_hex(t[k]);
+                if (k == i + 2 || k >= len || t[k] != '}' || v > 0x10FFFF)
+                    return "Invalid Unicode escape";
+            } else {
+                for (k = 1; k <= 4; k++)
+                    if (i + k >= len || from_hex(t[i + k]) < 0)
+                        return "Invalid Unicode escape";
+            }
+        } else if (t[i] == 'c') {
+            if (i + 1 >= len || !((t[i + 1] | 32) >= 'a' && (t[i + 1] | 32) <= 'z'))
+                return "Invalid Unicode escape";
+        } else if (t[i] == 'x') {
+            if (i + 2 >= len || from_hex(t[i + 1]) < 0 || from_hex(t[i + 2]) < 0)
+                return "Invalid escape";
+        } else if (t[i] >= '0' && t[i] <= '9') {
+            if (in_class && (t[i] != '0' || (i + 1 < len && js_json_is_digit(t[i + 1]))))
+                return "Invalid decimal escape";
+        } else if (!strchr("dDwWsSbBfnrtvkpP^$\\.*+?()[]{}|/", t[i]) && !(in_class && t[i] == '-')) {
+            return "Invalid escape";
+        }
+    }
+    return "Invalid escape";
+}
+
+/* A quantifier in braces is where there is nothing to repeat. */
+static bool js_repeats_nothing(const char *t, size_t len)
+{
+    size_t i, k;
+
+    for (i = 0; i < len; i++) {
+        if (t[i] == '\\') {
+            i++;
+        } else if (t[i] == '{' && (i == 0 || strchr("}(|*+?", t[i - 1]))) {
+            for (k = i + 1; k < len && (js_json_is_digit(t[k]) || (t[k] == ',' && k > i + 1)); k++)
+                ;
+            if (k < len && k > i + 1 && t[k] == '}')
+                return true;
+        }
+    }
+    return false;
+}
+
+/* An assertion like (?=a) is followed by a quantifier. */
+static bool js_repeats_assertion(const char *t, size_t len)
+{
+    size_t i;
+
+    for (i = 1; i < len; i++) {
+        if (t[i - 1] == ')' && strchr("*+?{", t[i])) {
+            const int64_t open = js_open_bracket(t, i - 1);
+
+            if (open >= 0 && t[open + 1] == '?' && (t[open + 2] == '=' || t[open + 2] == '!' || t[open + 2] == '<') && (t[open + 2] != '<' || t[open + 3] == '=' || t[open + 3] == '!'))
+                return true;
+        }
+    }
+    return false;
+}
+
+/* The SyntaxError for a pattern that libregexp refused with `msg` */
+static void js_throw_v8_regexp(JSContext *ctx, JSValueConst pattern, JSValueConst flags, const char *msg)
+{
+    static const char *const texts[][2] = {
+        { "expecting ')'", "Unterminated group" },
+        { "expecting ':'", "Invalid group" },
+        { "invalid group", "Invalid group" },
+        { "extraneous characters at the end", "Unmatched ')'" },
+        { "duplicate group name", "Duplicate capture group name" },
+        { "invalid group name", "Invalid capture group name" },
+        { "expecting group name", "Invalid named reference" },
+        { "group name not defined", "Invalid named capture referenced" },
+        { "expecting '{' after \\p", "Invalid property name" },
+        { "unknown unicode property value", "Invalid property name" },
+        { "unknown unicode script", "Invalid property name" },
+        { "unknown unicode general category", "Invalid property name" },
+        { "unknown unicode property name", "Invalid property name" },
+        { "back reference out of range in regular expression", "Invalid escape" },
+        { "expecting '{' after \\q", "Invalid escape" },
+        { "invalid decimal escape in regular expression", "Invalid decimal escape" },
+        { "malformed unicode char", "Invalid Unicode escape" },
+        { "invalid character in class in regular expression", "Invalid character in character class" },
+        { "invalid operation in regular expression", "Invalid set operation in character class" },
+        { "negated character class with strings in regular expression", "Negated character class may contain strings" },
+        { "too many captures", "Too many captures" },
+        { "stack overflow", "Regular expression too large" },
+    };
+    const bool full = JS_VALUE_GET_TAG(flags) == JS_TAG_STRING && (js_string_find_char(JS_VALUE_GET_STRING(flags), 'u') || js_string_find_char(JS_VALUE_GET_STRING(flags), 'v'));
+    const char *t, *v8 = msg, *mark;
+    size_t len, i;
+    DynBuf d;
+    JSValue v;
+
+    t = JS_ToCStringLen(ctx, &len, pattern);
+    if (!t)
+        return;
+    for (i = 0; i < countof(texts); i++)
+        if (!strcmp(msg, texts[i][0]))
+            v8 = texts[i][1];
+    if (!strcmp(msg, "unexpected end")) {
+        for (i = len; i > 0 && t[i - 1] == '\\'; i--)
+            ;
+        v8 = (len - i) & 1 ? "\\ at end of pattern" : "Unterminated character class";
+    } else if (!strcmp(msg, "nothing to repeat")) {
+        v8 = js_repeats_assertion(t, len) ? "Invalid quantifier" : "Nothing to repeat";
+    } else if (!strcmp(msg, "syntax error")) {
+        v8 = js_repeats_nothing(t, len) ? "Nothing to repeat" : "Lone quantifier brackets";
+    } else if (!strcmp(msg, "invalid class range")) {
+        v8 = full && (strstr(t, "\\d") || strstr(t, "\\D") || strstr(t, "\\w") || strstr(t, "\\W") || strstr(t, "\\s") || strstr(t, "\\S") || strstr(t, "\\p") || strstr(t, "\\P")) ?
+            "Invalid character class" : "Range out of order in character class";
+    } else if (!strcmp(msg, "invalid repetition count")) {
+        v8 = "numbers out of order in {} quantifier";
+        for (mark = t; full && (mark = strchr(mark, '{')) != NULL; mark++) {
+            for (i = 1; js_json_is_digit(mark[i]) || (mark[i] == ',' && i > 1); i++)
+                ;
+            if ((i == 1 || mark[i] != '}') && !(mark > t && strchr("upPq", mark[-1])))
+                v8 = "Incomplete quantifier";
+        }
+    } else if (!strcmp(msg, "expecting '}'")) {
+        v8 = strstr(t, "\\p") || strstr(t, "\\P") ? "Invalid property name" : "Incomplete quantifier";
+    } else if (!strncmp(msg, "duplicate modifier", 18)) {
+        v8 = "Repeated flag in flag group";
+    } else if (!strcmp(msg, "invalid modifiers")) {
+        v8 = "Invalid group";
+        for (mark = t; (mark = strstr(mark, "(?")) != NULL; mark += 2) {
+            const size_t n = strspn(mark + 2, "ims-");
+
+            if (n > 0 && mark[2 + n] == ':' && memchr(mark + 2, '-', n))
+                v8 = n == 1 ? "Invalid flag group" : "Repeated flag in flag group";
+        }
+    } else if (!strcmp(msg, "invalid escape sequence in regular expression")) {
+        v8 = js_bad_escape(t, len);
+    } else if (!strcmp(msg, "invalid class set operation in regular expression")) {
+        v8 = strstr(t, "&&&") ? "Invalid character in character class" : "Invalid set operation in character class";
+    }
+    js_dbuf_init(ctx, &d);
+    dbuf_putstr(&d, "Invalid regular expression: /");
+    dbuf_put(&d, (const uint8_t *)t, len);
+    dbuf_putc(&d, '/');
+    JS_FreeCString(ctx, t);
+    if (!JS_IsUndefined(flags))
+        js_put_value(ctx, &d, flags);
+    dbuf_printf(&d, ": %s", v8);
+    v = js_dbuf_string(ctx, &d);
+    JS_ThrowSyntaxError(ctx, "%s", v8);
+    if (JS_IsObject(ctx->rt->current_exception) && !JS_IsException(v)) {
+        JSValue err = JS_GetException(ctx);
+
+        JS_DefinePropertyValue(ctx, err, JS_ATOM_message, v, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+        if (JS_HasException(ctx))
+            js_drop_exception(ctx);
+        ctx->rt->current_exception = err;
+    } else {
+        JS_FreeValue(ctx, v);
+    }
+}
+
 /* The text that V8 has in the place of this one; *unexpected: the parser names the token. */
 static const char *js_v8_text(const char *fmt, bool *unexpected)
 {

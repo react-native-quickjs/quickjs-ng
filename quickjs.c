@@ -119097,7 +119097,11 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
     if (!re_bytecode_buf) {
         if (re_bytecode_len < 0)
             return JS_ThrowOutOfMemory(ctx);
+#if QJS_EMBED
+        js_throw_v8_regexp(ctx, pattern, flags, error_msg);
+#else
         JS_ThrowSyntaxError(ctx, "%s", error_msg);
+#endif
         return JS_EXCEPTION;
     }
 
