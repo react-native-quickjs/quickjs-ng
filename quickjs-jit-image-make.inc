@@ -734,7 +734,7 @@ static int im_prune_callee(JSImSave *K, JJCallee *t)
     if (t->kind == JC_NATIVE) {
         const JSObject *p = t->obj;
 
-        if (p->class_id != JS_CLASS_C_FUNCTION)
+        if (p->class_id != JS_CLASS_C_FUNCTION && im_native(ctx, p) != ~1u)
             return 0;
         if (t->extra != NULL && im_ent(K, t->extra) == 0)
             t->extra = NULL;
@@ -966,6 +966,17 @@ static void im_more_names(JSImSave *K)
 
                 if (t->kind == JC_NATIVE && (no = im_find(K, (uint64_t)(uintptr_t)t->obj)) != 0)
                     im_name(K, t->cfn, IE_CFN, 0, no, 0, 1);
+#if QJS_EMBED
+                if (t->kind == JC_NATIVE && no != 0 && t->nfast != 0) {
+                    const JSObject *p = t->obj;
+                    const QJSHostFn *fn = p->u.host_fn.fn;
+                    uint32_t x;
+
+                    for (x = 0; x < 4 * fn->n_fast && x < 4 * JJ_FAST_EACH; x++)
+                        if ((x & 3) != 3)
+                            im_name(K, im_host(p, x), IE_HOST, (int)x, no, im_host_types(fn, x >> 2), 1);
+                }
+#endif
             }
 }
 

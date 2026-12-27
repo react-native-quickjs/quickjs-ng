@@ -45,6 +45,7 @@ enum {
     IE_SHOF,                        /* the shape of a, a function or a prototype, if it is like shape b; x 1: else shape b itself */
     IE_GSLOT,                       /* where the global `b` has its value */
     IE_CFN, IE_YSITE,               /* where native function a keeps its address; the nursery's number for shape a; x 1: where it keeps what goes with that */
+    IE_HOST,                        /* where host function a keeps something, see im_host: x says what and for which entry, b which types that has */
 };
 /* size: of a shape, the fields its objects have room for; 0: any. */
 typedef struct JSImEnt { uint8_t op, x; uint16_t size; uint32_t a, b; } JSImEnt;
@@ -460,6 +461,9 @@ static uint64_t im_lay(const JJLayout *l, uint32_t k)
     case 6: return (uint64_t)(uintptr_t)l->p_zct_nobj;
     case 7: return (uint64_t)(uintptr_t)l->p_zct_limit;
     case 8: return (uint64_t)(uintptr_t)l->p_global_obj;
+#if QJS_EMBED
+    case 9: return (uint64_t)(uintptr_t)l->host_state;
+#endif
     }
     if (k >= 16 && k < 16 + JJ_STEP_REGS)
         return (uint64_t)(uintptr_t)((const uint64_t *)l->step_out + (k - 16));
@@ -524,6 +528,9 @@ static void im_layout(JSContext *ctx, JSJitJob *job)
     job->lay.ctx = ctx;
     take_nursery(ctx, &job->lay);
     job->lay.p_global_obj = &ctx->global_obj;
+#if QJS_EMBED
+    job->lay.host_state = ctx->rt->embed.hs;
+#endif
     job->lay.no_text = ctx->rt->atom_array[JS_ATOM_empty_string];
     qs = find_own_property(&q, JS_VALUE_GET_OBJ(ctx->function_proto), JS_ATOM_apply);
     job->lay.fn_apply = qs != NULL && !(qs->flags & JS_PROP_TMASK) && js_args_apply_is_builtin(q->u.value) != NULL ? JS_VALUE_GET_OBJ(q->u.value) : NULL;
@@ -548,11 +555,35 @@ static uint64_t im_build(void)
 /* A builtin, as far as the compiler makes a difference: the code it has for it, and the engine's JS version. */
 static uint32_t im_native(JSContext *ctx, const JSObject *p)
 {
+#if QJS_EMBED
+    if (p->class_id == JS_CLASS_HOST_FUNCTION)
+        return ~1u;
+#endif
     if (p->class_id != JS_CLASS_C_FUNCTION)
         return ~0u;
     return (uint32_t)intrin_of(p) | (uint32_t)(self_of(p) + 1) << 8 | (uint32_t)(p->u.cfunc.realm == ctx) << 12 | (uint32_t)p->u.cfunc.cproto << 16 |
            (uint32_t)(p->u.cfunc.cproto == JS_CFUNC_field ? p->u.cfunc.magic : p->u.cfunc.length) << 24;
 }
+
+#if QJS_EMBED
+/* The types of entry `i` of a host function, and what else code has in it as a number. */
+static uint32_t im_host_types(const QJSHostFn *fn, uint32_t i)
+{
+    const QJSFastFn *q = &fn->fast[i];
+    uint32_t what[2] = { (uint32_t)q->result | (uint32_t)q->n_args << 8 | (uint32_t)q->int64_as_bigint << 16, fn->receiver != NULL ? fn->receiver->depth + 1 : 0 };
+    uint64_t h = im_hash(im_hash(IE_HOST, what, sizeof(what)), q->args, q->n_args);
+
+    return (uint32_t)(h ^ h >> 32);
+}
+
+/* Where host function `p` keeps the address of an entry, its own data, and the template it wants: x is 0, 1 or 2, and 4 for each entry before this. */
+static const void *im_host(const JSObject *p, uint32_t x)
+{
+    const QJSHostFn *fn = p->u.host_fn.fn;
+
+    return (x & 3) == 0 ? (const void *)&fn->fast[x >> 2].address : (x & 3) == 1 ? (const void *)&fn->data : (const void *)&fn->receiver;
+}
+#endif
 
 /* Of a getter that reads a field: which. The number of its class depends on the order in which the embedder made its classes. */
 static uint32_t im_field(const JSObject *p)

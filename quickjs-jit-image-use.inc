@@ -259,6 +259,8 @@ static JSShape *im_sized_shape(JSContext *ctx, JSShape *sh, JSAtom atom, int fla
     return s;
 }
 
+static uint64_t im_nowhere[16];     /* zeros, for code that finds nothing where it looks */
+
 static uint64_t im_find_ent(JSJitImage *M, uint32_t no)
 {
     const JSImEnt *e = &M->ent[no];
@@ -397,6 +399,15 @@ static uint64_t im_find_ent(JSJitImage *M, uint32_t no)
     case IE_CFN:
         p = im_obj(M, e->a);
         return p != NULL && p->class_id == JS_CLASS_C_FUNCTION ? (uint64_t)(uintptr_t)&p->u.cfunc.c_function : IM_NONE;
+#if QJS_EMBED
+    case IE_HOST:
+        /* where the function has no such entry the code finds no address, and makes the ordinary call */
+        p = im_obj(M, e->a);
+        if (p == NULL || p->class_id != JS_CLASS_HOST_FUNCTION)
+            return IM_NONE;
+        return p->u.host_fn.realm == ctx && p->u.host_fn.fn != NULL && e->x >> 2 < p->u.host_fn.fn->n_fast && im_host_types(p->u.host_fn.fn, e->x >> 2) == e->b ?
+               (uint64_t)(uintptr_t)im_host(p, e->x) : (uint64_t)(uintptr_t)im_nowhere;
+#endif
     case IE_YSITE:
         if (e->a >= no || !im_is_shape(M, e->a) || (v = im_get(M, e->a)) == IM_NONE)
             return IM_NONE;
@@ -420,7 +431,7 @@ static int im_is_late(const JSJitImage *M, uint32_t no)
             return 0;
         return M->fn[M->ent[e->a].a] == NULL || M->fn[M->ent[e->a].a]->jit_clos == 0;
     case IE_SHOF: up = M->seen[e->b] == M->stamp && M->late[e->b]; break;
-    case IE_CELL: case IE_CELLV: case IE_PROP: case IE_GETTER: case IE_SETTER: case IE_ELEM: case IE_PROTO: case IE_HOME: case IE_POOL: case IE_SH0: case IE_SHADD: case IE_CFN: case IE_YSITE:
+    case IE_CELL: case IE_CELLV: case IE_PROP: case IE_GETTER: case IE_SETTER: case IE_ELEM: case IE_PROTO: case IE_HOME: case IE_POOL: case IE_SH0: case IE_SHADD: case IE_CFN: case IE_YSITE: case IE_HOST:
         break;
     default: return 0;
     }
@@ -430,7 +441,6 @@ static int im_is_late(const JSJitImage *M, uint32_t no)
 /* What stands in for one that is late: 0 when there is nothing. */
 static uint64_t im_nobody(JSJitImage *M, uint32_t e, int raw)
 {
-    static uint64_t nowhere[16];
     JSContext *ctx = M->ctx;
 
     M->anylate = 1;
@@ -440,8 +450,8 @@ static uint64_t im_nobody(JSJitImage *M, uint32_t e, int raw)
         return (uint64_t)(uintptr_t)M->noshape;
     }
     switch (M->ent[e].op) {
-    case IE_FN: case IE_CELL: case IE_CFN: return (uint64_t)(uintptr_t)nowhere;
-    case IE_YSITE: return M->ent[e].x ? (uint64_t)(uintptr_t)nowhere : 0;
+    case IE_FN: case IE_CELL: case IE_CFN: case IE_HOST: return (uint64_t)(uintptr_t)im_nowhere;
+    case IE_YSITE: return M->ent[e].x ? (uint64_t)(uintptr_t)im_nowhere : 0;
     }
     if (M->nobody == NULL) {
         /* a function, for most of those that are late are: what does not change of a constant is read ahead of the check that finds out

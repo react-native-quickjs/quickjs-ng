@@ -637,6 +637,68 @@ static void fast_wide(void)
     JS_FreeRuntime(rt);
 }
 
+// Code compiled ahead: the functions are other ones then, and so may be their entries.
+static double fast_sum_other(JSValue *self, double a, int32_t b) { nfast++; return a + b; }
+
+static void fast_saved(void)
+{
+#if defined(QJS_JIT) && QJS_JIT
+    static const char path[] = "embed-mem.code", links[] = "embed-mem.code.links";
+    static const char src[] = "globalThis.f = function (n) { let r = 0; for (let i = 0; i < n; i++) r += sum(i, 0.5); return r; };"
+        "globalThis.g = function (n) { let r = 0; for (let i = 0; i < n; i++) r += ptr(at(i & 3)) + (big(1n << 50n) === 1n << 50n ? 1 : 0); return r; };"
+        "globalThis.h = function (n) { let r = 0; for (let i = 0; i < n; i++) r += o1.m(i); return r; }; o1.m = m; for (let i = 0; i < 60; i++) f(1000), g(1000), h(1000); 0";
+    const QJSFastFn sum_e[] = { ENTRY(fast_sum2, FLOAT64, QJS_FAST_FLOAT64, QJS_FAST_FLOAT64) }, sum_o[] = { ENTRY(fast_sum_other, FLOAT64, QJS_FAST_FLOAT64, QJS_FAST_INT32) },
+        big_e[] = { BIG_ENTRY(fast_big, INT64, QJS_FAST_INT64) }, at_e[] = { ENTRY(fast_at, POINTER, QJS_FAST_INT32) }, ptr_e[] = { ENTRY(fast_ptr, UINT32, QJS_FAST_POINTER) },
+        m_e[] = { ENTRY(fast_inc, INT32, QJS_FAST_INT32) };
+    int pass;
+
+    // 0: learn; 1: the same functions, in another place; 2: `sum` has another entry; 3: it has none, and `m` wants no template
+    for (pass = 0; pass < 4; pass++) {
+        QJSHostFn fns[] = { { slow_sum, 0, pass == 2 ? sum_o : sum_e, pass != 3 }, { slow_big, 0, big_e, 1 }, { slow_at, 0, at_e, 1 }, { slow_deref, 0, ptr_e, 1 }, { slow_inc, 0, m_e, 1, pass == 3 ? NULL : &base_t } };
+        static const char *const names[] = { "sum", "big", "at", "ptr", "m" };
+        JSRuntime *rt = JS_NewRuntime();
+        JSContext *ctx;
+        JSValue v;
+        size_t i;
+
+        if (pass == 0 ? JS_StartJITTraining(rt, NULL) != 0 : JS_LoadJITCode(rt, path) != 0) {
+            CHECK(pass == 0 && !JS_JITIsRunning(rt, NULL));
+            JS_FreeRuntime(rt);
+            break;
+        }
+        state.top = state.base = slots + 2;
+        JS_SetHostState(rt, &state);
+        cur = ctx = JS_NewContext(rt);
+        state.ctx = ctx;
+        state.ctx_slot = JS_GetContextHostSlot(ctx);
+        for (i = 0; i < sizeof(fns) / sizeof(fns[0]); i++)
+            def(ctx, names[i], &fns[i]);
+        the_data = &fns[0].data;
+        global(ctx, "o1", v = JS_NewHostObject(ctx, &base_t, JS_NULL));
+        JS_FreeValue(ctx, v);
+        JS_FreeValue(ctx, run(ctx, src));
+        nslow = nfast = 0;
+        CHECK(num(ctx, "f(1000)") == 500000);
+        printf("saved %d: sum %u slow, %u fast", pass, nslow, nfast);
+        CHECK(pass < 2 ? nslow == 0 && nfast == 1000 : nslow == 1000 && nfast == 0);
+        nslow = nfast = 0;
+        CHECK(num(ctx, "g(1000)") == 7500);
+        printf("; pointers and BigInts %u slow, %u fast", nslow, nfast);
+        CHECK(nslow == 0 && nfast == 3000);
+        nslow = nfast = 0;
+        CHECK(num(ctx, "h(1000)") == 500500);
+        printf("; a method %u slow, %u fast\n", nslow, nfast);
+        CHECK(pass < 3 ? nslow == 0 && nfast == 1000 : nslow == 1000 && nfast == 0);
+        if (pass == 0)
+            CHECK(JS_WriteJITCode(rt, path) == 0);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+    remove(path);
+    remove(links);
+#endif
+}
+
 // ---- WebAssembly
 
 static int allow = 1, nasked;
@@ -777,6 +839,7 @@ int main(void)
     no_memory();
     fast();
     fast_wide();
+    fast_saved();
     wasm();
     puts(failed ? "embed-mem: FAILED" : "embed-mem: ok");
     return failed;

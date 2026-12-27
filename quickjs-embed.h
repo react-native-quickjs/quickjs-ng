@@ -282,7 +282,8 @@ typedef struct QJSFastOptions {
    object of JS_NewHostData without a prototype, or null when it is NULL; `null` as
    an argument goes to the callback. With int64_as_bigint the 64-bit integers are
    BigInts, both ways; one that does not fit goes to the callback, too. Code
-   compiled ahead of time makes the ordinary call. Compiled code does not use an
+   compiled ahead of time uses the entry that the function has when it runs, if
+   that has the types of the one it was compiled for. Compiled code does not use an
    entry with a value or string as the result. */
 
 typedef struct QJSFastFn {
