@@ -1378,6 +1378,8 @@ typedef struct JSDebugFrame {
     uint32_t pos, vals;
     JSValue *copies;                /* made by js_debug_open_frame: arguments and variables, counted */
     int ncopies;
+    JSValue *args, *vars;           /* those of the interpreter's frame that compiled code runs on */
+    int nvars;
 } JSDebugFrame;
 typedef struct JSDebugWalk {
     JSRegDebugIter it;
@@ -8000,21 +8002,41 @@ static int regvm_light_var_bound(JSFunctionBytecode *b)
 
 #if JS_ENABLE_DEBUGGER
 
+#if QJS_JIT
+static void js_jit_debugger(JSContext *ctx);
+static bool js_jit_debug_write(JSContext *ctx, const JSDebugFrame *f, const JSFunctionBytecode *b, int is_arg, uint32_t i, JSValue *var, JSValueConst value);
+#endif
+
 void JS_SetDebugTraceHandler(JSContext *ctx, JSDebugTraceFunc *cb, void *opaque)
 {
+#if QJS_JIT
+    bool first = cb != NULL && ctx->debug_trace == NULL;
+#endif
+
     ctx->debug_trace = cb;
     ctx->debug_trace_opaque = opaque;
     /* Installing a handler arms it; clearing it disarms, so the flag is
        never armed with nothing to call. */
     js_atomic_store_relaxed(&ctx->debug_trace_armed, cb != NULL);
+#if QJS_JIT
+    if (first)
+        js_jit_debugger(ctx);
+#endif
 }
 
 void JS_SetDebugExceptionHandler(JSContext *ctx, JSDebugExceptionFunc *cb, void *opaque)
 {
     JSRuntime *rt = ctx->rt;
+#if QJS_JIT
+    bool first = cb != NULL && ctx->debug_exception == NULL && ctx->debug_trace == NULL;
+#endif
 
     ctx->debug_exception = cb;
     ctx->debug_exception_opaque = opaque;
+#if QJS_JIT
+    if (first)
+        js_jit_debugger(ctx);
+#endif
     if (cb == NULL) {
         JSValue v = rt->debug_thrown;
 
@@ -8234,10 +8256,9 @@ int JS_SetVariableAtLevel(JSContext *ctx, int level,
     }
     p = JS_VALUE_GET_OBJ(sf->cur_func);
     /* A promoted slot has no storage in a light frame, so it is not
-       addressable; do not search past the bound. What compiled code runs on
-       cannot be written: only what the function captured can. */
-    int arg_bound = fr.copies ? 0 : b->arg_count;
-    int var_bound = fr.copies ? 0 : fr.at.light ? regvm_light_var_bound(b) : b->var_count;
+       addressable; do not search past the bound. */
+    int arg_bound = b->arg_count;
+    int var_bound = fr.copies || !fr.at.light ? b->var_count : regvm_light_var_bound(b);
 
     JSAtom target_atom = JS_NewAtom(ctx, name);
     if (target_atom == JS_ATOM_NULL) {
@@ -8251,6 +8272,12 @@ int JS_SetVariableAtLevel(JSContext *ctx, int level,
     /* Search arguments. */
     for (int i = 0; i < arg_bound; i++) {
         if (b->vardefs[i].var_name == target_atom) {
+#if QJS_JIT
+            if (fr.copies) {
+                rc = js_jit_debug_write(ctx, &fr, b, 1, i, fr.args ? &fr.args[i] : NULL, value) ? 0 : -1;
+                goto done;
+            }
+#endif
             JSValue old = sf->arg_buf[i];
             sf->arg_buf[i] = js_dup(value);
             JS_FreeValue(ctx, old);
@@ -8267,6 +8294,12 @@ int JS_SetVariableAtLevel(JSContext *ctx, int level,
                 rc = -2;
                 goto done;
             }
+#if QJS_JIT
+            if (fr.copies) {
+                rc = js_jit_debug_write(ctx, &fr, b, 0, i, i < fr.nvars ? &fr.vars[i] : NULL, value) ? 0 : -1;
+                goto done;
+            }
+#endif
             JSValue old = sf->var_buf[i];
             sf->var_buf[i] = js_dup(value);
             JS_FreeValue(ctx, old);
@@ -34647,8 +34680,10 @@ static inline void js_debug_throw(JSContext *ctx) { (void)ctx; }
 #endif
 #if JS_ENABLE_DEBUGGER
 #define JS_DEBUG_THROWS(ctx) ((ctx)->debug_exception != NULL)
+#define JS_DEBUG_STOPS(ctx) ((ctx)->debug_trace != NULL)
 #else
 #define JS_DEBUG_THROWS(ctx) false
+#define JS_DEBUG_STOPS(ctx) 0
 #endif
 
 static bool needs_backtrace(JSValue exc)
@@ -139810,6 +139845,9 @@ static JSStackFrame *js_debug_open_frame(JSContext *ctx, int level, JSStackFrame
             nvars = out->at.light != NULL ? regvm_light_var_bound(b) : b->var_count;
             if (sf != scratch)
                 *scratch = *sf;
+            out->args = scratch->arg_buf;
+            out->vars = scratch->var_buf;
+            out->nvars = nvars;
         }
         out->copies = js_malloc_rt(rt, sizeof(JSValue) * (n + 1));
         if (out->copies == NULL)

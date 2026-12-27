@@ -1636,7 +1636,8 @@ void jb_call_state(JB *jb, uint32_t id)
         sn = jb_snap_at(jb, jb->pc);
         jb->g->reason[id] = JX_CATCH;
     } else {
-        sn = jb_snap_pos(jb);
+        /* a debugger wants to see the variables as well */
+        sn = jb->g->in->debug ? jb_snap_at(jb, jb->pc) : jb_snap_pos(jb);
     }
     jj_at(jb->g, id)->snap = sn;
     jj_at(jb->g, id)->flags |= NF_THROWS;
@@ -2015,7 +2016,7 @@ static JVObj *vobj_new(JB *jb, uint32_t shape, uint32_t n, int type)
     JVObj *v;
     uint32_t i, id = jb->nvid, live = 0, seq = 0;
 
-    if (n > JJ_MAX_VFIELDS || id >= JJ_MAX_VIDS || jb->g->failed)
+    if (n > JJ_MAX_VFIELDS || id >= JJ_MAX_VIDS || jb->g->failed || jb->g->in->debug)       /* a debugger looks at objects */
         return NULL;
     for (i = 0; i < jb->nvs; i++)
         if (jb->vs[i] != NULL) {

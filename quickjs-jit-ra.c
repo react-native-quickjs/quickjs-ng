@@ -301,7 +301,8 @@ static int allocate(JGraph *g, JAlloc *al)
         for (ra.named = 1; ns-- > 0;) {
             JNode *n = jj_at(g, act[ns]);
 
-            ra.keep = g->reason[act[ns]] == JX_CATCH;
+            /* for a debugger, all calls keep the variables in memory */
+            ra.keep = g->reason[act[ns]] == JX_CATCH || (g->in != NULL && g->in->debug && (jj_ops[n->op].flags & (OF_SITE | OF_JCALL)));
             if (jj_undoable(g, n) && !ra.keep) {
                 ra.back[0] = n->in[0];
                 ra.back[1] = n->in[1];
