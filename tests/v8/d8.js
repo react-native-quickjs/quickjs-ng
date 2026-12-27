@@ -87,8 +87,9 @@
   global.arguments = [];
   global.console ??= { log: sh.print, error() {}, warn() {}, info() {}, debug() {}, assert() {}, time() {}, timeEnd() {}, trace() {}, table() {} };
   global.performance = {};
-  let now = 0;
-  Object.defineProperties(global.performance, { now: { value: () => ++now, writable: true, configurable: true }, mark: { value: () => ({}), configurable: true },
+  // the time is a count, so that two runs print the same; but a program with workers waits for them by it
+  let now = 0, real = false;
+  Object.defineProperties(global.performance, { now: { value: () => (now = real ? Math.max(now, Date.now()) : now + 1), writable: true, configurable: true }, mark: { value: () => ({}), configurable: true },
     measure: { value: () => ({}), configurable: true } });
   global.d8 = { file: { execute: (n) => { sh.run(n); }, read: global.read, exists: (n) => { try { sh.read(n); return true; } catch { return false; } } },
     log: { getAndStop: () => "" }, terminate: () => sh.quit(0), terminateNow: () => sh.quit(0),
@@ -151,6 +152,7 @@
       if (typeof what != "function" && typeof what != "string") throw new Error("1st argument must be a string or a function");
       if (!["classic", "string", "function"].includes(type)) throw new Error("unsupported worker type");
       if ((type == "function") != (typeof what == "function")) throw new Error("Invalid argument");
+      real = true;
       const id = sh.workerNew(type == "function" ? `(${what})(${args.map((a) => JSON.stringify(a)).join()})` : type == "string" ? what : sh.read(what));
       Object.defineProperty(this, "$id", { value: id });
       workers.add(this);
