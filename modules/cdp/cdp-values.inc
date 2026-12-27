@@ -1506,6 +1506,8 @@ static Json *wrap_nested(
     }
   } else if (opt->mode == WRAP_JSON) {
     ValueBudget b = FULL_BUDGET;
+    /* V8 asks for the description, which this answer does not have, too: where nothing may change that can be what ends it */
+    if (agent->no_effect && strcmp(type, "function") != 0) json_free(describe_object(agent, ctx, v, &subtype));
     Json *j = value_as_json(ctx, v, MAX_DEPTH, &b);
     if (b.error) {
       json_free(j);

@@ -612,6 +612,14 @@ static void run_jobs(QJSCDPAgent *agent) {
   agent->running_jobs = false;
 }
 
+/* The error for a change that was tried where nothing may change. */
+static void throw_effect(QJSCDPAgent *agent, JSContext *ctx) {
+  JS_ThrowSideEffect(ctx);
+  JSValue e = JS_GetException(ctx);
+  agent->effect_error = JS_IsObject(e) ? JS_VALUE_GET_PTR(e) : NULL;
+  JS_Throw(ctx, e);
+}
+
 static bool was_terminated(QJSCDPAgent *agent, JSContext *ctx) {
   if (agent->cut_short) {
     agent->cut_short = false;
@@ -627,29 +635,56 @@ static bool was_terminated(QJSCDPAgent *agent, JSContext *ctx) {
   return true;
 }
 
-/* What Runtime.evaluate and its like answer, `v` or the pending exception.
-   Takes v. */
+static void begin_quiet(QJSCDPAgent *agent);
+static bool stop_quiet(QJSCDPAgent *agent, JSContext *ctx);
+
+/* What Runtime.evaluate and its like answer, `v` or the pending exception. Where the evaluation could change nothing
+   (agent->answer_quietly) its description cannot either. Takes v. */
 static void send_evaluation(
     Session *s, int id, JSContext *ctx, JSValue v, const char *group,
     const WrapOptions *opt) {
   QJSCDPAgent *agent = s->agent;
-  Json *r;
-  const char *error;
+  bool quiet = agent->answer_quietly;
+  Json *r, *o = NULL;
+  const char *error = NULL;
 
+  agent->answer_quietly = false;
+  if (!JS_IsException(v)) {
+    if (quiet) begin_quiet(agent);
+    o = wrap_with(s, ctx, v, group, opt, &error);
+    if (quiet && stop_quiet(agent, ctx)) {
+      json_free(o);
+      o = NULL;
+      JS_FreeValue(ctx, v);
+      throw_effect(agent, ctx);
+      v = JS_EXCEPTION;
+      quiet = false;
+    }
+  }
   if (JS_IsException(v)) {
     if (was_terminated(agent, ctx)) {
       send_error(s, id, ENDED);
       return;
     }
     JSValue exc = JS_GetException(ctx);
-    r = json_object();
-    json_set(
-        r, "result",
-        wrap(s, ctx, exc, group, JS_IsError(exc) ? WRAP_ID : WRAP_PREVIEW));
-    json_set(
-        r, "exceptionDetails",
-        exception_details(s, ctx, exc, group, "Uncaught", false, true));
+    for (;;) {
+      if (quiet) begin_quiet(agent);
+      r = json_object();
+      json_set(
+          r, "result",
+          wrap(s, ctx, exc, group, JS_IsError(exc) ? WRAP_ID : WRAP_PREVIEW));
+      json_set(
+          r, "exceptionDetails",
+          exception_details(s, ctx, exc, group, "Uncaught", false, true));
+      if (!quiet || !stop_quiet(agent, ctx)) break;
+      json_free(r);
+      JS_FreeValue(ctx, exc);
+      throw_effect(agent, ctx);
+      exc = JS_GetException(ctx);
+      quiet = false;
+    }
     JS_FreeValue(ctx, exc);
+    agent->effect_error = NULL;
     if (was_terminated(agent, ctx)) {
       json_free(r);
       send_error(s, id, ENDED);
@@ -658,7 +693,6 @@ static void send_evaluation(
     }
     return;
   }
-  Json *o = wrap_with(s, ctx, v, group, opt, &error);
   /* the program can have been asked for the description, and have been stopped there */
   if (was_terminated(agent, ctx)) {
     json_free(o);
@@ -1774,14 +1808,23 @@ static bool command_is_quiet(JSContext *ctx, JSValueConst func, void *native,
 static void begin_quiet(QJSCDPAgent *agent) {
   JS_SetDebugQuietFilter(agent->rt, command_is_quiet, agent);
   JS_SetDebugSideEffects(agent->rt, false);
+  agent->no_effect = true;
+}
+
+/* True: a change was tried. Its exception is dropped. */
+static bool stop_quiet(QJSCDPAgent *agent, JSContext *ctx) {
+  agent->no_effect = false;
+  if (!JS_SetDebugSideEffects(agent->rt, true)) return false;
+  if (JS_HasException(ctx)) drop_exception(ctx);
+  return true;
 }
 
 /* Returns `v`, or the error of a change that was tried. */
 static JSValue end_quiet(QJSCDPAgent *agent, JSContext *ctx, JSValue v) {
-  if (!JS_SetDebugSideEffects(agent->rt, true)) return v;
-  if (JS_HasException(ctx)) drop_exception(ctx);
+  if (!stop_quiet(agent, ctx)) return v;
   JS_FreeValue(ctx, v);
-  return JS_ThrowSideEffect(ctx);
+  throw_effect(agent, ctx);
+  return JS_EXCEPTION;
 }
 
 /* Puts the functions on the global object, where the program has nothing of
@@ -1992,9 +2035,10 @@ static void runtime_evaluate(Session *s, int id, const Json *params) {
         }
       } else {
         JS_FreeValue(ctx, v);
-        JS_ThrowSideEffect(ctx);
+        throw_effect(agent, ctx);
         v = JS_EXCEPTION;
       }
+      agent->answer_quietly = true;
       send_evaluation(s, id, ctx, v, group, &opt);
     } else {
       wait_for(s, id, ctx, v, group, &opt, repl);
@@ -2005,6 +2049,7 @@ static void runtime_evaluate(Session *s, int id, const Json *params) {
     was_terminated(agent, ctx);
     send_error_code(s, id, -32603, "Internal error", NULL);
   } else {
+    agent->answer_quietly = no_effect;
     send_evaluation(s, id, ctx, v, group, &opt);
   }
   JS_FreeContext(ctx);
@@ -2085,7 +2130,7 @@ static void runtime_call_function_on(Session *s, int id, const Json *params) {
     goto done;
   }
   if (!JS_IsFunction(ctx, fn)) {
-    if (no_effect) JS_SetDebugSideEffects(agent->rt, true);
+    if (no_effect) stop_quiet(agent, ctx);
     send_error(s, id, "Given expression does not evaluate to a function");
     goto done;
   }
@@ -2104,15 +2149,17 @@ static void runtime_call_function_on(Session *s, int id, const Json *params) {
         v = r;
       } else {
         JS_FreeValue(ctx, v);
-        JS_ThrowSideEffect(ctx);
+        throw_effect(agent, ctx);
         v = JS_EXCEPTION;
       }
+      agent->answer_quietly = true;
       send_evaluation(s, id, ctx, v, group, &opt);
     } else {
       wait_for(s, id, ctx, v, group, &opt, false);
       run_jobs(agent);
     }
   } else {
+    agent->answer_quietly = no_effect;
     send_evaluation(s, id, ctx, v, group, &opt);
   }
 done:

@@ -2297,6 +2297,7 @@ static void debugger_evaluate(Session *s, int id, const Json *params) {
   remove_commands(ctx, commands);
   const WrapOptions opt = {json_is_true(params, "returnByValue") ? WRAP_JSON
                            : json_is_true(params, "generatePreview") ? WRAP_PREVIEW : WRAP_ID, 0, NULL};
+  agent->answer_quietly = no_effect;
   send_evaluation(s, id, ctx, v, group, &opt);
   JS_FreeContext(ctx);
 }
