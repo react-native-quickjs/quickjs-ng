@@ -65944,7 +65944,7 @@ static bool is_regexp_allowed(int tok)
 
 #define SKIP_HAS_SEMI       (1 << 0)
 #define SKIP_HAS_ELLIPSIS   (1 << 1)
-#define SKIP_HAS_ASSIGNMENT (1 << 2)
+#define SKIP_HAS_EXPRESSION (1 << 2) /* an assignment or a computed key */
 #define PAREN_NOT_PATTERN   (1 << 7) /* JSParenMemo: the scan ended inside, at what a pattern cannot have */
 
 /* XXX: no longer works if regexps are present. Could use previous
@@ -66138,7 +66138,7 @@ static int js_parse_scan_parens(JSParseState *s, int *pbits, bool no_line_termin
     const uint8_t *lptr[256];
     uint8_t lbits[256];
     uint32_t lcnt[256];
-    uint32_t assign_count = 0;
+    uint32_t expr_count = 0;
     const uint8_t *pend_ptr = NULL;
     int pend_bits = 0;
     size_t level = 0, literals = 1; /* literals: the level of the innermost literal that is part of a pattern */
@@ -66200,11 +66200,16 @@ static int js_parse_scan_parens(JSParseState *s, int *pbits, bool no_line_termin
                         level == lead && last_tok == '(')) {
                 lead = level + 1;
             }
+            /* a computed key is an expression among the parameters, as a default is */
+            if (s->token.val == '[' && state[level - 1] == '{' && (last_tok == '{' || last_tok == ',')) {
+                bits |= SKIP_HAS_EXPRESSION;
+                expr_count++;
+            }
             /* a '{' after ')' begins a body and a '[' after an operand an index: nobody asks for these */
             lptr[level] = s->token.val == '(' || (s->token.val == '{' ? last_tok != ')' : last_tok != TOK_IDENT && last_tok != ')' && last_tok != ']') ?
                 s->token.ptr : NULL;
             lbits[level] = 0;
-            lcnt[level] = assign_count;
+            lcnt[level] = expr_count;
             state[level++] = s->token.val;
             break;
         case ')':
@@ -66217,7 +66222,7 @@ static int js_parse_scan_parens(JSParseState *s, int *pbits, bool no_line_termin
         closed:
             if (lptr[level]) {
                 pend_ptr = lptr[level];
-                pend_bits = lbits[level] | (lcnt[level] != assign_count ? SKIP_HAS_ASSIGNMENT : 0);
+                pend_bits = lbits[level] | (lcnt[level] != expr_count ? SKIP_HAS_EXPRESSION : 0);
             }
             break;
         case '}':
@@ -66246,7 +66251,7 @@ static int js_parse_scan_parens(JSParseState *s, int *pbits, bool no_line_termin
                     goto done;
                 lptr[level] = NULL;
                 lbits[level] = 0;
-                lcnt[level] = assign_count;
+                lcnt[level] = expr_count;
                 state[level++] = '`';
             }
             break;
@@ -66265,8 +66270,8 @@ static int js_parse_scan_parens(JSParseState *s, int *pbits, bool no_line_termin
             lbits[level - 1] |= SKIP_HAS_ELLIPSIS;
             break;
         case '=':
-            bits |= SKIP_HAS_ASSIGNMENT;
-            assign_count++;
+            bits |= SKIP_HAS_EXPRESSION;
+            expr_count++;
             break;
 
         case TOK_DIV_ASSIGN:
@@ -99775,10 +99780,10 @@ static __exception int js_parse_function_params(JSParseState *s, JSFunctionDef *
     } else if (func_type != JS_PARSE_FUNC_CLASS_STATIC_INIT) {
         if (s->token.val == '(') {
             int skip_bits;
-            /* if there is an '=' inside the parameter list, we
-               consider there is a parameter expression inside */
+            /* if there is an '=' or a computed key inside the parameter list,
+               we consider there is a parameter expression inside */
             js_parse_skip_parens_token(s, &skip_bits, false);
-            if (skip_bits & SKIP_HAS_ASSIGNMENT)
+            if (skip_bits & SKIP_HAS_EXPRESSION)
                 fd->has_parameter_expressions = true;
             if (next_token(s))
                 return -1;
