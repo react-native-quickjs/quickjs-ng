@@ -81182,6 +81182,8 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
                 jp->size = 4;
                 jp->pos = bc_out.size + 5;
                 jp->label = label;
+            add_pc2line_info(s, bc_out.size, line_num, col_num); /* its own place, not that of what is dropped */
+            dbuf_put(&bc_out, bc_buf + pos, len);
                 dbuf_putc(&bc_out, op);
                 dbuf_put_u32(&bc_out, atom);
                 dbuf_put_u32(&bc_out, ls->addr - bc_out.size);
