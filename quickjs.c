@@ -61104,6 +61104,7 @@ typedef struct JSFunctionDef {
     int this_var_idx; /* variable containg the 'this' value, -1 if none */
     int new_target_var_idx; /* variable containg the 'new.target' value, -1 if none */
     int this_active_func_var_idx; /* variable containg the 'this.active_func' value, -1 if none */
+    int param_var_count; /* the variables made before the body: the names in patterns among the parameters are some of them */
     int home_object_var_idx;
     LabelSlot *label_slots;
     int label_size; /* allocated size for label_slots[] */
@@ -100158,6 +100159,7 @@ static __exception int js_parse_function_body(JSParseState *s, JSFunctionDef *fd
     BlockEnv using_be;
     int has_using_be = 0;
 
+    fd->param_var_count = fd->var_count;
     while (s->token.val != '}') {
         if (js_parse_source_element(s))
             return -1;
@@ -100299,7 +100301,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         if (!fd->is_strict_mode
         && func_kind == JS_FUNC_NORMAL
         &&  (find_lexical_decl(ctx, fd, func_name, fd->scope_first, false) < 0 || has_block_func(fd, func_name))
-        &&  !((func_idx = find_var(ctx, fd, func_name)) >= 0 && (func_idx & ARGUMENT_VAR_OFFSET))
+        &&  !((func_idx = find_var(ctx, fd, func_name)) >= 0 && ((func_idx & ARGUMENT_VAR_OFFSET) || func_idx < fd->param_var_count))
         &&  !(fd->has_parameter_expressions && find_var_in_scope(ctx, fd, func_name, ARG_SCOPE_INDEX) >= 0)
         &&  !(func_name == JS_ATOM_arguments && fd->has_arguments_binding)
         &&  !js_eval_scope_has_lexical(fd, func_name)) {
