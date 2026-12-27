@@ -198,6 +198,15 @@ static JSObject *js_awaiting(JSObject *promise, JSAsyncFunctionData **waiter, in
 }
 
 /* The frames, innermost first. With `skip` the first one is left out; with `filter` all up to that function are. NULL: no memory */
+static bool js_is_text(JSContext *ctx, JSValueConst v, const char *text)
+{
+    const char *s = JS_IsString(v) ? JS_ToCString(ctx, v) : NULL;
+    const bool is = s != NULL && !strcmp(s, text);
+
+    JS_FreeCString(ctx, s);
+    return is;
+}
+
 static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueConst filter, bool skip, bool async)
 {
     JSRuntime *rt = ctx->rt;
@@ -258,6 +267,11 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
             s->name = JS_NULL;
         }
         if (b) {
+            /* what `new Function` made: its text is that of an evaluation */
+            if (b->script && b->script_pos <= 1 && js_script_of(b->script)->is_eval && js_is_text(ctx, s->name, "anonymous")) {
+                JS_FreeValue(ctx, s->name);
+                s->name = JS_AtomToString(ctx, JS_ATOM_eval);
+            }
             if (b->func_name == JS_ATOM__eval_) {
                 JS_FreeValue(ctx, s->name);
                 s->name = b->script && js_script_of(b->script)->is_eval ? JS_AtomToString(ctx, JS_ATOM_eval) : JS_NULL;
@@ -570,7 +584,7 @@ static JSValue js_site_method_name(JSContext *ctx, const JSSite *s)
     }
     for (p = JS_VALUE_GET_OBJ(s->receiver); p != NULL && p->class_id != JS_CLASS_PROXY; p = p->shape->proto) {
         for (i = 0, prs = get_shape_prop(p->shape); i < p->shape->prop_count; i++, prs++) {
-            if (prs->atom == JS_ATOM_NULL || !js_property_is(prs, &p->prop[i], f))
+            if (prs->atom == JS_ATOM_NULL || JS_AtomGetKind(ctx, prs->atom) != JS_ATOM_KIND_STRING || !js_property_is(prs, &p->prop[i], f))
                 continue;
             if (found != JS_ATOM_NULL && found != prs->atom)
                 return JS_NULL;
@@ -579,6 +593,8 @@ static JSValue js_site_method_name(JSContext *ctx, const JSSite *s)
     }
     return found != JS_ATOM_NULL ? JS_AtomToString(ctx, found) : JS_NULL;
 }
+
+static bool js_is_name_byte(uint8_t c);
 
 /* "Type.name [as other]" */
 static void js_put_method(JSContext *ctx, DynBuf *d, const JSSite *s)
@@ -590,8 +606,12 @@ static void js_put_method(JSContext *ctx, DynBuf *d, const JSSite *s)
 
     if (nl != 0) {
         const bool access = !strncmp(n, "get ", 4) || !strncmp(n, "set ", 4);
+        size_t i;
 
-        if (tl != 0 && strncmp(n, t, tl) && !access && n[0] != '#')
+        /* no type for a name that is no identifier */
+        for (i = 0; i < nl && (js_is_name_byte(n[i]) && !(i == 0 && n[0] >= '0' && n[0] <= '9')); i++)
+            ;
+        if (tl != 0 && strncmp(n, t, tl) && i == nl && n[0] != '#')
             dbuf_putstr(d, t), dbuf_putc(d, '.');
         dbuf_putstr(d, n);
         if (ml != 0 && !access && !(nl >= ml && !strcmp(n + nl - ml, m) && (nl == ml || n[nl - ml - 1] == '.' || n[nl - ml - 1] == ' ')))
