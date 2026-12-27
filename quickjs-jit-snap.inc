@@ -2245,7 +2245,7 @@ static void js_jit_run_job(JSJitJob *job)
     uint64_t t0 = jit_now();
 
     job->out.ok = 0;
-    if (!job->in.cancelled)
+    if (!jit_cancelled(&job->in))
         job->out.ok = jj_compile(&job->in, &job->out);
     job->ns = jit_now() - t0;
 }
@@ -2277,13 +2277,13 @@ static void *js_jit_thread(void *arg)
     return NULL;
 }
 
-static void js_jit_cancel(JSJitJob *job) { job->in.cancelled = 1; }
+static void js_jit_cancel(JSJitJob *job) { jit_cancel(&job->in); }
 
 /* The function is being freed, and its code with it: the job goes on without an owner and its result is dropped. */
 static void js_jit_drop_job(JSJit *J, JSJitJob *job)
 {
     (void)J;
-    job->in.cancelled = 1;
+    jit_cancel(&job->in);
     job->co->job = NULL;
     job->co = NULL;
 }

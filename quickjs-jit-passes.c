@@ -4257,7 +4257,7 @@ again:
         g->lay = in->lay;
         if (jj_build(g, in))
             break;
-        if (in->cancelled)
+        if (jit_cancelled(in))
             break;
         if (in->widen->again)
             continue;

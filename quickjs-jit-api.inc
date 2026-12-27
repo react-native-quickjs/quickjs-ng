@@ -284,7 +284,7 @@ static void js_jit_stop(JSRuntime *rt)
         return;
     J->mode = JS_JIT_OFF;
     for (i = 0; i < JIT_JOBS; i++)
-        J->jobs[i].in.cancelled = 1;
+        jit_cancel(&J->jobs[i].in);
     if (J->threaded) {
         pthread_mutex_lock(&J->lock);
         J->quit = 1;

@@ -489,12 +489,16 @@ typedef struct JJInput {
     double few;                     /* and in what runs less often than this, long sequences are calls of routines that all code of the file shares */
     double seen, within;            /* how many of the instructions that ran are of this code; what an earlier compile of it found, or 0 */
     int inline_floor;               /* how far small functions, which are inlined without one, may go below it */
-    volatile uint32_t cancelled;
+    uint32_t cancelled;             /* set by the engine's thread while the compile thread looks at it: see jit_cancel */
     int link;                       /* the code is for another process: addresses and atoms are read from a table the loader fills */
     int novec;                      /* the vectors did not fit into the registers */
     int verify, dump, exit_every;   /* debug builds */
     void *log;                      /* the FILE the graph is printed to; NULL: stderr */
 } JJInput;
+
+/* The compile gives up at its next look. Nothing else is passed along with it, so no order is needed. */
+static inline void jit_cancel(JJInput *in) { __atomic_store_n(&in->cancelled, 1, __ATOMIC_RELAXED); }
+static inline bool jit_cancelled(const JJInput *in) { return __atomic_load_n(&in->cancelled, __ATOMIC_RELAXED) != 0; }
 #define JJ_NO_OSR 0xffffffffu
 
 /* ---- graph ---- */
