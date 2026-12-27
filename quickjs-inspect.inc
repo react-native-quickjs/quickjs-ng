@@ -2129,7 +2129,22 @@ static JSAsyncFunctionState *insp_generator(JSObject *p)
 {
     if (p->class_id == JS_CLASS_GENERATOR && p->u.generator_data != NULL && p->u.generator_data->state != JS_GENERATOR_STATE_COMPLETED)
         return &p->u.generator_data->func_state;
+    if (p->class_id == JS_CLASS_ASYNC_GENERATOR && p->u.async_generator_data != NULL &&
+        p->u.async_generator_data->state != JS_ASYNC_GENERATOR_STATE_COMPLETED && p->u.async_generator_data->state != JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN)
+        return &p->u.async_generator_data->func_state;
     return NULL;
+}
+
+static bool insp_generator_started(const JSObject *p)
+{
+    return p->class_id == JS_CLASS_GENERATOR ? p->u.generator_data->state != JS_GENERATOR_STATE_SUSPENDED_START :
+        p->u.async_generator_data->state != JS_ASYNC_GENERATOR_STATE_SUSPENDED_START;
+}
+
+static bool insp_generator_runs(const JSObject *p)
+{
+    return p->class_id == JS_CLASS_GENERATOR ? p->u.generator_data->state == JS_GENERATOR_STATE_EXECUTING :
+        p->u.async_generator_data->state == JS_ASYNC_GENERATOR_STATE_EXECUTING;
 }
 
 bool JS_GetDebugLocation(JSContext *ctx, JSValueConst v, uint32_t *pscript, int *pline, int *pcol)
@@ -2150,7 +2165,7 @@ bool JS_GetDebugLocation(JSContext *ctx, JSValueConst v, uint32_t *pscript, int 
         *pline = b->line_num;
         *pcol = b->col_num;
         js_debug_func_start(ctx->rt, b, pline, pcol);
-        if (p->u.generator_data->state != JS_GENERATOR_STATE_SUSPENDED_START && s->frame.cur_pc != NULL)
+        if (insp_generator_started(p) && s->frame.cur_pc != NULL)
 #if QJS_REGVM
             *pline = find_line_num(ctx, b, (uint32_t)(s->frame.cur_pc - b->regvm_code), pcol);
 #else
@@ -2251,13 +2266,13 @@ JSValue JS_GetDebugInternals(JSContext *ctx, JSValueConst v)
         r |= insp_add2(ctx, list, &n, "[[IteratorKind]]", JS_NewString(ctx, p->class_id == JS_CLASS_SET_ITERATOR && it->kind == JS_ITERATOR_KIND_KEY ? "values" : kinds[it->kind]));
         break;
     }
-    case JS_CLASS_GENERATOR: {
-        JSGeneratorData *g = p->u.generator_data;
+    case JS_CLASS_GENERATOR:
+    case JS_CLASS_ASYNC_GENERATOR: {
         JSAsyncFunctionState *s = insp_generator(p);
 
-        if (g == NULL)
+        if (p->class_id == JS_CLASS_GENERATOR ? p->u.generator_data == NULL : p->u.async_generator_data == NULL)
             break;
-        r |= insp_add2(ctx, list, &n, "[[GeneratorState]]", JS_NewString(ctx, s == NULL ? "closed" : g->state == JS_GENERATOR_STATE_EXECUTING ? "running" : "suspended"));
+        r |= insp_add2(ctx, list, &n, "[[GeneratorState]]", JS_NewString(ctx, s == NULL ? "closed" : insp_generator_runs(p) ? "running" : "suspended"));
         if (s != NULL) {
             r |= insp_add2(ctx, list, &n, "[[GeneratorFunction]]", js_dup(s->frame.cur_func));
             r |= insp_add2(ctx, list, &n, "[[GeneratorReceiver]]", js_dup(s->this_val));
