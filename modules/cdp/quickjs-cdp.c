@@ -34,6 +34,9 @@
 typedef struct Json Json;
 typedef struct QJSCDPSession Session;
 
+/* The scripts that only the embedder tells of have ids from here on. */
+#define FIRST_TOLD_SCRIPT 0x40000000
+
 /* Something the engine compiled. Lines and columns from 0. */
 typedef struct {
   uint32_t id;
@@ -1420,7 +1423,7 @@ void qjs_cdp_script_loaded_in(
     if (k->len == len && memcmp(k->source, text, len) == 0) return;
   }
   JSDebugScript info = {0};
-  static uint32_t number = 0x40000000;
+  static uint32_t number = FIRST_TOLD_SCRIPT;
   info.id = ++number;
   info.ctx = ctx;
   info.source = text;

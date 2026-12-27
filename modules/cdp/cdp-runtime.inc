@@ -472,7 +472,7 @@ static bool place_in_stack(
     for (int i = agent->nscripts - 1; i >= 0 && *url; i--)
       if (strcmp(agent->scripts[i]->name, (*url)->text) == 0) {
         *script = (int)agent->scripts[i]->id;
-        break;
+        if (*script < FIRST_TOLD_SCRIPT) break; /* else the engine may know it too */
       }
   }
   return ok;

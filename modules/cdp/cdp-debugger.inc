@@ -600,9 +600,12 @@ static void on_script(const JSDebugScript *info, void *opaque) {
     free_script(k);
     return;
   }
-  agent->scripts[agent->nscripts++] = k;
+  /* by their ids: those that the embedder tells of have large ones, at any time */
+  int at = agent->nscripts++;
+  for (; at > 0 && agent->scripts[at - 1]->id > k->id; at--) agent->scripts[at] = agent->scripts[at - 1];
+  agent->scripts[at] = k;
   enter(agent);
-  k->fresh = true;
+  k->fresh = k->id < FIRST_TOLD_SCRIPT;
   EACH_SESSION(s, agent, c->group) {
     if (!s->debugger_enabled) continue;
     announce_script(s, k, info->ctx);
