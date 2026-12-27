@@ -278,6 +278,7 @@ struct QJSCDPAgent {
   const void *effect_error; /* the error for a change that was tried. Only compared */
   int last_console;
   bool restarting; /* a frame is left to be run again */
+  uint32_t ntold; /* the scripts that the embedder told of */
   bool running_jobs, terminating, timed_out,
       ended,     /* something that ran was ended, and `terminating` is for what it leaves behind */
       cut_short, /* the script was ended before it began, while this message is handled */
@@ -696,7 +697,7 @@ static void handle_message(
 /* ---- agents ---- */
 
 QJSCDPAgent *qjs_cdp_new_agent(JSRuntime *rt, const QJSCDPClient *client) {
-  static long long last_isolate;
+  static _Atomic long long last_isolate; /* agents of other threads count too */
   QJSCDPAgent *agent = calloc(1, sizeof(*agent));
   if (!agent) return NULL;
   agent->rt = rt;
@@ -739,7 +740,7 @@ static void sweep_contexts(QJSCDPAgent *agent) {
 
 int qjs_cdp_context_created(
     QJSCDPAgent *agent, JSContext *ctx, const QJSCDPContextInfo *info) {
-  static long long last_unique;
+  static _Atomic long long last_unique;
   if (agent->dead || JS_GetRuntime(ctx) != agent->rt) return 0;
   Context *c = calloc(1, sizeof(*c));
   if (!c || !grow(&agent->contexts, agent->ncontexts, sizeof(Context *))) {
@@ -1463,8 +1464,7 @@ uint32_t qjs_cdp_script_loaded_in(
     if (k->len == len && memcmp(k->source, text, len) == 0) return k->id;
   }
   JSDebugScript info = {0};
-  static uint32_t number = FIRST_TOLD_SCRIPT;
-  info.id = ++number;
+  info.id = FIRST_TOLD_SCRIPT + ++agent->ntold;
   info.ctx = ctx;
   info.source = text;
   info.source_len = len;
