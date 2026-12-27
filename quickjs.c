@@ -70337,7 +70337,8 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
 #if JS_POSITIONS
             at_line = s->token.line_num;
             at_col = s->token.col_num;
-            at_name = true;
+            /* V8 has a call of a member that is named like a keyword, such as catch(), at the parenthesis */
+            at_name = s->token.val < TOK_NULL || s->token.val > TOK_IMPORT;
 #endif
             if (s->token.val == TOK_PRIVATE_NAME) {
                 /* private class field */

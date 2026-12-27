@@ -519,6 +519,14 @@ TEST_F(CDPWaitTest, AStatementThatStartsWithABracketHasItsColumn) {
       std::string::npos);
 }
 
+// As V8 has it: at the parenthesis if the name is a keyword, else at the name.
+TEST_F(CDPWaitTest, ThePlaceOfACallOfAMember) {
+  run("var o = { catch() { debugger; }, name() { debugger; } };\n"
+      "o.catch(); o.name(); 1", "calls.js");
+  EXPECT_NE(find(R"J("lineNumber":1,"columnNumber":7})J"), "");
+  EXPECT_NE(find(R"J("lineNumber":1,"columnNumber":13})J"), "");
+}
+
 TEST_F(CDPWaitTest, AStaticBlockIsOneFrame) {
   run("new class { static a = 1; static { debugger; } }; 7", "block.js");
   const std::string paused = find("Debugger.paused");
