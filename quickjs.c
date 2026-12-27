@@ -702,6 +702,7 @@ typedef struct JSArenaState {
     /* The memory that a reader may look at (quickjs-gcthread.inc): the regions, the lowest bit set for those of arenas, and the blocks too large for one. */
     bool listed;                  /* a reader is wanted: smaller blocks of the backing allocator are written down too, and objects in large blocks */
     bool reg_lost;                /* there was no memory to write one down */
+    bool walking;                 /* a walk is on: what is new now has JS_SINCE set, for the reader does not know it */
     uintptr_t *reg; uint32_t reg_n, reg_cap;
     struct GCWHuge *huge; uint32_t huge_n, huge_cap;    /* the lowest bit of the address: an arena */
     uintptr_t *large; uint32_t large_n, large_cap;      /* the GC objects in large blocks, by a hash of the address */
@@ -4783,6 +4784,8 @@ static inline void js_heap_note(const void *p, size_t size)
 
 #if JS_GC_READER
 typedef struct GCWHuge { uintptr_t p; size_t size; } GCWHuge;
+#define JS_SINCE ((uintptr_t)2)   /* in an entry of `reg` or `huge`: the reader never looks there, so it need not be kept */
+#define JS_PLACE(e) ((e) & ~(uintptr_t)3)
 static bool gcw_keep(JSRuntime *rt, void *p, size_t size);
 static bool gcw_reads(JSRuntime *rt);
 static no_inline void js_reg_add(JSArenaState *s, void *base, int arenas)
@@ -4798,20 +4801,22 @@ static no_inline void js_reg_add(JSArenaState *s, void *base, int arenas)
         s->reg = t;
         s->reg_cap = cap;
     }
-    s->reg[s->reg_n++] = (uintptr_t)base | (uintptr_t)arenas;
+    s->reg[s->reg_n++] = (uintptr_t)base | (uintptr_t)arenas | (s->walking ? JS_SINCE : 0);
 }
 /* A region goes back to the system, or is kept until the reader has done. */
 static no_inline void js_reg_drop(JSRuntime *rt, void *base)
 {
     JSArenaState *s = &rt->arena_state;
+    bool since = false;
     uint32_t i;
 
     for (i = 0; i < s->reg_n; i++)
-        if ((s->reg[i] & ~(uintptr_t)1) == (uintptr_t)base) {
+        if (JS_PLACE(s->reg[i]) == (uintptr_t)base) {
+            since = (s->reg[i] & JS_SINCE) != 0;
             s->reg[i] = s->reg[--s->reg_n];
             break;
         }
-    if (!gcw_keep(rt, base, JS_REGION_SIZE))
+    if (since || !gcw_keep(rt, base, JS_REGION_SIZE))
         free(base);
 }
 static no_inline void js_huge_add(JSArenaState *s, void *p, size_t size)
@@ -4825,7 +4830,7 @@ static no_inline void js_huge_add(JSArenaState *s, void *p, size_t size)
         s->huge = t;
         s->huge_cap = cap;
     }
-    s->huge[s->huge_n].p = (uintptr_t)p;
+    s->huge[s->huge_n].p = (uintptr_t)p | (s->walking ? JS_SINCE : 0);
     s->huge[s->huge_n++].size = size;
 }
 /* The block `p` of the backing allocator is no more in use. True: it is kept for now, and not to be freed. */
@@ -4835,11 +4840,12 @@ static bool js_huge_drop(JSRuntime *rt, void *p)
     uint32_t i;
 
     for (i = 0; i < s->huge_n; i++)
-        if ((s->huge[i].p & ~(uintptr_t)1) == (uintptr_t)p) {
+        if (JS_PLACE(s->huge[i].p) == (uintptr_t)p) {
             size_t size = s->huge[i].size;
+            bool since = (s->huge[i].p & JS_SINCE) != 0;
 
             s->huge[i] = s->huge[--s->huge_n];
-            return gcw_keep(rt, p, size);
+            return !since && gcw_keep(rt, p, size);
         }
     return false;
 }

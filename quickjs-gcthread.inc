@@ -84,6 +84,8 @@ struct JSGCReader {
     int32_t *rc, *out; uint32_t *of; size_t m_cap; uint32_t check_g;
     int grow, floor;                            /* a walk begins when the heap has grown by so many percent and MB */
     uint64_t t_done, t_seen, took[6];           /* when a part ended and the next began, and what each part of all walks took: see gcw_stats */
+    uint64_t work[3];                           /* cycles of this thread: copying, checking, freeing */
+    uint32_t by_class[256];                     /* so many were copied, by class; the last: no objects */
     uint32_t last_n;                            /* so many members were suggested last */
     uint64_t t0, walks, looked, suggested, found, refused, refused_n, copied, given_up;
 };
@@ -1214,6 +1216,7 @@ static void gcw_copy_object(JSRuntime *rt, JSGCReader *w, const GCWSpec *s)
     JSObject *p = (JSObject *)(s->p & ~(uintptr_t)7);
     size_t at = w->held_n;
 
+    w->by_class[JS_GC_TYPE(&p->header) != JS_GC_OBJ_TYPE_JS_OBJECT || p->class_id > 254 ? 255 : p->class_id]++;
     gcw_copy_one(rt, NULL);
     if (JS_GC_TYPE(&p->header) == JS_GC_OBJ_TYPE_JS_OBJECT) {
         JSShapeProperty *pr = get_shape_prop(p->shape);
@@ -1358,6 +1361,10 @@ static no_inline void gcw_begin(JSRuntime *rt, JSGCReader *w)
         (s->huge_n > w->huge_cap && !gcw_grow(&w->huge, &w->huge_cap, s->huge_n, sizeof(*w->huge))) ||
         (s->large_n > w->large_cap && !gcw_grow(&w->large, &w->large_cap, s->large_n, sizeof(*w->large))))
         return;
+    for (i = 0; i < s->reg_n; i++)
+        s->reg[i] &= ~JS_SINCE;
+    for (i = 0; i < s->huge_n; i++)
+        s->huge[i].p &= ~JS_SINCE;
     if (s->reg_n != 0)
         memcpy(w->reg, s->reg, s->reg_n * sizeof(*w->reg));
     w->reg_n = s->reg_n;
@@ -1393,6 +1400,7 @@ static no_inline void gcw_begin(JSRuntime *rt, JSGCReader *w)
     w->t0 = js_cycles();
     w->size0 = rt->malloc_state.malloc_size;
     w->walks++;
+    s->walking = true;
     __atomic_store_n(&w->cancel, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&w->state, GCW_WALK, __ATOMIC_RELEASE);
     sem_post(&w->wake);
@@ -1401,6 +1409,7 @@ static no_inline void gcw_begin(JSRuntime *rt, JSGCReader *w)
 /* The suggestions are done with: the reader gives the memory back. */
 static void gcw_end(JSRuntime *rt, JSGCReader *w)
 {
+    rt->arena_state.walking = false;
     w->kept_now = 0;
     w->looked += w->walk_all;
     w->base = rt->gc_full_after = rt->malloc_state.malloc_size;
@@ -1451,20 +1460,25 @@ static void gcw_copy_some(JSRuntime *rt)
 {
     JSGCReader *w = rt->gcw;
 
+    uint64_t t = js_cycles();
+
     if (w->spec_at == 0) {
         w->t_seen = js_cycles();
         w->took[0] += w->t_done - w->t0;
         w->took[1] += w->t_seen - w->t_done;
     }
     for (; w->spec_at < w->spec_n; w->spec_at++) {
-        if ((w->spec_at & 15) == 15 && gcp_over(rt))
+        if ((w->spec_at & 15) == 15 && gcp_over(rt)) {
+            w->work[0] += js_cycles() - t;
             return;
+        }
         if (w->spec_at + 8 < w->spec_n)
             __builtin_prefetch((uint8_t *)w->spec[w->spec_at + 8].p - 8);
         if (gcw_is_object(rt, w->spec[w->spec_at].p))
             gcw_copy_object(rt, w, &w->spec[w->spec_at]);
     }
     w->copied += w->spec_n;
+    w->work[0] += js_cycles() - t;
     w->spec_at = 0;                             /* it may ask a second time */
     w->took[2] += js_cycles() - w->t_seen;
     w->t_seen = js_cycles();
@@ -1505,6 +1519,7 @@ static void gcw_in_reconcile(JSRuntime *rt)
         break;
     case GCW_READY: {
         struct list_head garbage, parked;
+        uint64_t t = js_cycles(), t1;
         uint32_t a, b;
 
         if (w->t0 != 0) {                       /* the first time after the walk */
@@ -1526,6 +1541,8 @@ static void gcw_in_reconcile(JSRuntime *rt)
             for (b = a + 1; b < w->groups && w->start[b + 1] - w->start[a] <= GCW_BATCH; b++);
             init_list_head(&garbage);
             gcw_check(rt, a, b, &garbage);
+            t1 = js_cycles();
+            w->work[1] += t1 - t;
             init_list_head(&rt->tmp_obj_list);
             init_list_head(&rt->tmp_pure_list);
             init_list_head(&rt->gc_shape_list);
@@ -1533,6 +1550,8 @@ static void gcw_in_reconcile(JSRuntime *rt)
             rt->gcw_frees = true;
             gc_free_cycles(rt);
             rt->gcw_frees = false;
+            t = js_cycles();
+            w->work[2] += t - t1;
             w->group_at = b;
             if (gcp_over(rt))
                 break;
@@ -1573,6 +1592,11 @@ static void gcw_stats(JSRuntime *rt)
     if (w->walks != 0)
         fprintf(stderr, "gc thread ms a walk: walk %.1f unseen %.1f copy %.1f rest %.1f unseen %.1f free %.1f\n", w->took[0] / 3e6 / w->walks, w->took[1] / 3e6 / w->walks,
                 w->took[2] / 3e6 / w->walks, w->took[3] / 3e6 / w->walks, w->took[4] / 3e6 / w->walks, w->took[5] / 3e6 / w->walks);
+    fprintf(stderr, "gc thread JS Mcycles: copy %.0f check %.0f free %.0f; copied by class", w->work[0] / 1e6, w->work[1] / 1e6, w->work[2] / 1e6);
+    for (int i = 0; i < 256; i++)
+        if (w->by_class[i] * 50ull > w->copied)
+            fprintf(stderr, " %d:%u", i, w->by_class[i]);
+    fprintf(stderr, "\n");
 }
 
 /* To be called before there are objects that it should know: those in large blocks and in memory of the backing allocator are listed from here on. */
