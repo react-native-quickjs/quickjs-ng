@@ -2637,6 +2637,7 @@ typedef struct JSDebugFnInfo {
     int start_line, start_col;      /* of the parameters */
     uint8_t kind;                   /* INSP_FN_* */
     bool dynamic;                   /* of the Function constructor */
+    bool static_block;
     int body_scope;
     int split;                      /* the first variable that is of the body and not of the parameters, or -1: they are not told apart */
     int nscopes, nvars;
@@ -3102,6 +3103,13 @@ void JS_FreeDebugCoverage(JSContext *ctx, JSDebugCoverage *functions, int count)
     js_free(ctx, functions);
 }
 
+static bool js_debug_is_static_block(JSRuntime *rt, const JSFunctionBytecode *b)
+{
+    const JSDebugFnInfo *f = b != NULL ? insp_info(rt, b) : NULL;
+
+    return f != NULL && f->static_block;
+}
+
 static void js_debug_keep_scopes(JSContext *ctx, const JSFunctionDef *fd, JSFunctionBytecode *b)
 {
     JSDebugFnInfo *f = insp_calloc(1, sizeof(*f));
@@ -3150,6 +3158,7 @@ static void js_debug_keep_scopes(JSContext *ctx, const JSFunctionDef *fd, JSFunc
     }
     f->nargs = b->arg_count;
     f->dynamic = fd->is_dynamic;
+    f->static_block = fd->func_type == JS_PARSE_FUNC_CLASS_STATIC_INIT;
     if (fd->closure_var_count > 0 && (f->closures = insp_calloc(fd->closure_var_count, sizeof(*f->closures))) != NULL)
         for (i = 0; i < fd->closure_var_count; i++) {
             const JSClosureVar *cv = &fd->closure_var[i];

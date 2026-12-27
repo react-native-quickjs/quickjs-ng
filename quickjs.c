@@ -1428,6 +1428,7 @@ typedef struct JSDebugFrame {
 } JSDebugFrame;
 typedef struct JSDebugWalk {
     JSRegDebugIter it;
+    bool in_static_block;           /* the last frame was that of a static block */
 #if QJS_JIT
     struct JSJitAct *act, *inner;   /* the entry into compiled code to look at next, and the one made after it */
     void **fp;
@@ -1441,6 +1442,7 @@ static void js_debug_walk_init(JSRuntime *rt, JSDebugWalk *w);
 static bool js_debug_walk_next(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out);
 static bool js_debug_find_frame(JSRuntime *rt, int level, JSDebugFrame *out);
 static struct JSFunctionBytecode *js_debug_frame_fn(const JSDebugFrame *f);
+static bool js_debug_is_static_block(JSRuntime *rt, const struct JSFunctionBytecode *b);
 static JSStackFrame *js_debug_open_frame(JSContext *ctx, int level, JSStackFrame *scratch, JSDebugFrame *out);
 static void js_debug_close_frame(JSContext *ctx, JSDebugFrame *f);
 static int js_debug_frame_line(JSContext *ctx, const JSDebugFrame *f, int *pcol);
@@ -141936,8 +141938,7 @@ static void js_debug_walk_init(JSRuntime *rt, JSDebugWalk *w)
 #endif
 }
 
-/* The next frame, innermost first. */
-static bool js_debug_walk_next(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out)
+static bool js_debug_walk_any(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out)
 {
     for (;;) {
 #if QJS_JIT
@@ -141963,6 +141964,19 @@ static bool js_debug_walk_next(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out)
 #endif
         return true;
     }
+}
+
+/* The next frame, innermost first. A static block and the function that initializes the static fields, which calls it, are one. */
+static bool js_debug_walk_next(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out)
+{
+    while (js_debug_walk_any(rt, w, out)) {
+        const bool shown = !w->in_static_block;
+
+        w->in_static_block = js_debug_is_static_block(rt, js_debug_frame_fn(out));
+        if (shown)
+            return true;
+    }
+    return false;
 }
 
 static bool js_debug_find_frame(JSRuntime *rt, int level, JSDebugFrame *out)
