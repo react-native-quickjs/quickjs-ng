@@ -808,6 +808,26 @@ TEST_F(CDPWaitTest, AProfileHasTheFunctionsOfInterpretedWebAssembly) {
   expect_wasm_profile(find(R"J("id":43)J"));
 }
 
+// What WebAssembly makes when it is first asked for, the buffer of a memory and the object of a function, is as old as the memory and the instance.
+TEST_F(CDPTest, AnEvaluationWithoutSideEffectsDoesNotWriteToWebAssembly) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  // a table "t" with one function that is not exported
+  run("var memory = new WebAssembly.Memory({initial: 1});\n"
+      "var table = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0,"
+      " 4,4,1,112,0,1, 7,5,1,1,116,1,0, 9,7,1,0,65,0,11,1,0, 10,4,1,2,0,11]))).exports.t; 1", "module.js");
+  const auto quiet = [&](const std::string &text) {
+    sent_.clear();
+    send(R"J({"id":50,"method":"Runtime.evaluate","params":{"throwOnSideEffect":true,"expression":")J" + text + R"J("}})J");
+    return find(R"J("id":50)J").find("side-effect") == std::string::npos;
+  };
+  EXPECT_FALSE(quiet("new Uint8Array(memory.buffer)[0] = 66"));
+  EXPECT_EQ(run("new Uint8Array(memory.buffer)[0]", "look.js"), 0);
+  EXPECT_FALSE(quiet("table.get(0).mark = 5"));
+  EXPECT_EQ(run("table.get(0).mark === undefined ? 1 : 0", "look.js"), 1);
+  EXPECT_TRUE(quiet("new Uint8Array(new WebAssembly.Memory({initial: 1}).buffer)[0] = 66"));
+  EXPECT_TRUE(quiet("memory.buffer.byteLength"));
+}
+
 TEST_F(CDPWaitTest, AStaticBlockIsOneFrame) {
   run("new class { static a = 1; static { debugger; } }; 7", "block.js");
   const std::string paused = find("Debugger.paused");
