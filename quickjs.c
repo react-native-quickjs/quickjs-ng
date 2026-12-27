@@ -130302,9 +130302,7 @@ static JSValue js_promise_all_resolve_element(JSContext *ctx,
         } else {
             ret = JS_Call(ctx, resolve, JS_UNDEFINED, 1, &values);
         }
-        if (JS_IsException(ret))
-            return ret;
-        JS_FreeValue(ctx, ret);
+        return ret;
     }
     return JS_UNDEFINED;
  fail:
