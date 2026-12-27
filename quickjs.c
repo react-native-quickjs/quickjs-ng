@@ -29945,6 +29945,9 @@ static double js_math_pow(double a, double b)
     if (unlikely(!isfinite(b)) && fabs(a) == 1) {
         /* not compatible with IEEE 754 */
         d = NAN;
+    } else if (b == 2) {
+        /* pow() may round a square to the double beside the nearest one */
+        d = a * a;
     } else {
         JS_X87_FPCW_SAVE_AND_ADJUST(fpcw);
         d = pow(a, b);
