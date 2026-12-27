@@ -1159,6 +1159,7 @@ static JSValue jh_splice(JSContext *ctx, JSValue callee, JSValue this_obj, JSVal
     r = regvm_array_from_regs(ctx, v + a, (int)d);
     if (JS_IsException(r))
         return jit_out(ctx, r);
+    gcp_reorder(ctx->rt, p);
     for (k = a; k < a + d; k++)
         JS_FreeValue(ctx, v[k]);
     memmove(v + a, v + a + d, (n - a - d) * sizeof(*v));

@@ -948,7 +948,8 @@ struct JSRuntime {
         bool turn;                  /* whose the last piece was, when both searches have work */
     } gcp;
     struct JSGCReader *gcw;         /* quickjs-gcthread.inc */
-    bool gcw_frees;                 /* groups that it suggested are being freed */
+    bool gcw_set;                   /* it has members: their counts are taken out (gcw_arm) */
+    bool gcw_carry;                 /* what it proved dead is being freed at a poll */
     struct {                        /* quickjs-gclocal.inc */
         bool on, freeing;
         uintptr_t *sus;             /* the suspects, each with the way it was noticed; JSObject.gc_young is set in each */
@@ -3674,6 +3675,13 @@ static bool gcp_gone(JSRuntime *rt, const void *p);
 static void gcp_poll(JSRuntime *rt);
 static void gcp_finish(JSRuntime *rt);
 static void gcp_give_up(JSRuntime *rt);
+/* For tests: with the bit `k` in QJS_GC_NOHOOK one kind of these calls does nothing for the reader's members, and a test has to fail. */
+#ifdef QJS_GC_TRACE
+static int gc_nohook;
+#define GC_NOHOOK(k) (rt->gcw_set && unlikely(gc_nohook >> (k) & 1))
+#else
+#define GC_NOHOOK(k) false
+#endif
 /* `v` left an object with the reference that object had to it. */
 /* How a suspect was noticed: a store or native code gave a reference up, or what held it was freed. What only a register gave up is not noticed: that is hardly ever garbage. */
 enum { GCL_BY_DROP, GCL_BY_FREE, GCL_WAYS };
@@ -3681,9 +3689,9 @@ static inline void gcl_note(JSRuntime *rt, JSValueConst v, int way);
 static inline void gcl_drop(JSRuntime *rt, JSValueConst v);
 static inline void gcp_moved(JSRuntime *rt, JSValueConst v)
 {
-    if (likely(!(rt->gcp.more | rt->gcl.notes)))
+    if (likely(!(rt->gcp.more | rt->gcl.notes | rt->gcw_set)))
         return;
-    if (rt->gcp.more && JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_GC_ENROLLED(JS_VALUE_GET_PTR(v)))
+    if ((rt->gcp.more | rt->gcw_set) && !GC_NOHOOK(6) && JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_GC_ENROLLED(JS_VALUE_GET_PTR(v)))
         gcp_touch(rt, JS_VALUE_GET_PTR(v));
     gcl_drop(rt, v);
 }
@@ -3693,11 +3701,20 @@ static inline void gcp_reorder(JSRuntime *rt, void *p)
 {
     if (unlikely(rt->gcp.big_i != 0))
         gcp_big_leave(rt, p);
+    if (unlikely(rt->gcw_set) && !GC_NOHOOK(0))
+        gcp_leave(rt, p);
+}
+/* What holds the values of `p`, its properties or its elements, is replaced (1), the kind of a slot changes or its shape does where it stands (2), or a record
+   goes, whose place another one can take (3): the reader of another thread may be among them. */
+static inline void gcp_changes(JSRuntime *rt, void *p, int hook)
+{
+    if (unlikely(rt->gcw_set) && !GC_NOHOOK(hook))
+        gcp_leave(rt, p);
 }
 /* The generator or async function `p` is about to run: until it stops again nobody can see what its frame holds, so a search looks at that now. */
 static inline void gcp_runs(JSRuntime *rt, void *p)
 {
-    if (unlikely(rt->gcp.more) && p != NULL)
+    if (unlikely(rt->gcp.more | rt->gcw_set) && p != NULL && !GC_NOHOOK(5))
         gcp_leave(rt, p);
 }
 #if QJS_JIT
@@ -3720,11 +3737,16 @@ static void gcr_round(JSRuntime *rt);
 struct JSGCReader;
 static void gcw_in_reconcile(JSRuntime *rt);
 static bool gcw_open(JSRuntime *rt);
-static bool gcw_copies(JSRuntime *rt);
+static bool gcw_polls(JSRuntime *rt);
+static void gcw_step(JSRuntime *rt);
+static void gcw_copy_some(JSRuntime *rt);
+static bool gcw_frees(JSRuntime *rt);
+static void gcw_touch(JSRuntime *rt, JSGCObjectHeader *p);
+static bool gcw_gone(JSRuntime *rt, const void *p);
+static void gcw_later(JSRuntime *rt, JSGCObjectHeader *p);
 static bool gcw_late(JSRuntime *rt);
 static bool gcw_hurry(JSRuntime *rt);
 static inline bool gcw_wants(JSRuntime *rt);
-static void gcw_copy_some(JSRuntime *rt);
 static void gcw_stop(JSRuntime *rt);
 static void gcw_unref(struct JSGCReader *w);
 static void gcw_stats(JSRuntime *rt);
@@ -3734,6 +3756,10 @@ static void gcw_tell(JSRuntime *rt, bool after);
 #endif
 #else
 #define gcw_open(rt) false
+#define gcw_frees(rt) false
+#define gcw_touch(rt, p) ((void)(p))
+#define gcw_gone(rt, p) ((void)(p), false)
+#define gcw_later(rt, p) ((void)(p))
 #define gcw_hurry(rt) false
 #define gcw_wants(rt) false
 #define gcw_stop(rt) ((void)0)
@@ -7826,6 +7852,7 @@ static void js_texts_free(JSRuntime *rt);
 void JS_FreeRuntime(JSRuntime *rt)
 {
     rt->malloc_state.malloc_limit = 0;          /* no collection begins because of it any more */
+    js_gc_let_go(rt);
     js_eval_forget(rt);
     js_free_rt(rt, rt->evals);
     rt->evals = NULL;
@@ -14044,6 +14071,7 @@ static JSProperty *js_prop_grow(JSContext *ctx, JSObject *p, size_t nbytes)
 
         if (nbytes <= p->prop_inline_cap * sizeof(JSProperty))
             return p->prop;
+        gcp_changes(ctx->rt, p, 1);
         np = js_malloc(ctx, nbytes);
         if (np) {
             memcpy(np, p->prop, p->prop_inline_cap * sizeof(JSProperty));
@@ -14051,6 +14079,7 @@ static JSProperty *js_prop_grow(JSContext *ctx, JSObject *p, size_t nbytes)
         }
         return np;
     }
+    gcp_changes(ctx->rt, p, 1);
     return js_realloc(ctx, p->prop, nbytes);
 }
 
@@ -15580,6 +15609,10 @@ static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref)
         }
         assert(JS_REF_COUNT(var_ref) > 0);
         if (--JS_REF_COUNT(var_ref) == 0) {
+            if (unlikely(rt->gcw_carry) && !JS_GC_MARK(var_ref)) {
+                gcw_later(rt, &var_ref->header);        /* a closure in the nursery may have it */
+                return;
+            }
             if (var_ref->is_detached) {
                 JS_FreeValueRT(rt, var_ref->value);
                 remove_gc_object(&var_ref->header);
@@ -17433,6 +17466,11 @@ static void js_free_value_rt_slow(JSRuntime *rt, JSValue v)
         js_drc_zero(rt, v);
         return;
     }
+    if (unlikely(rt->gcw_carry)) {              /* garbage is freed on its own; a register or the nursery may name anything else */
+        if ((tag != JS_TAG_OBJECT && tag != JS_TAG_FUNCTION_BYTECODE) || !JS_GC_MARK(JS_VALUE_GET_PTR(v)))
+            js_drc_zero(rt, v);
+        return;
+    }
     if (rt->drc_in_reconcile && JS_GC_IN_ZCT(JS_VALUE_GET_PTR(v)))
         return;                 /* parked: the reconcile has not come to it yet */
 #endif
@@ -17477,9 +17515,9 @@ static void js_free_value_rt_slow(JSRuntime *rt, JSValue v)
 #endif
             /* A full collection has all garbage on its list, so what loses its last reference meanwhile is on it as well. A group that the reader suggested
                may hold the last reference to something that the reader took to be in use. */
-            if (rt->gc_phase != JS_GC_PHASE_REMOVE_CYCLES || unlikely(rt->gcw_frees && !JS_GC_MARK(p))) {
+            if (rt->gc_phase != JS_GC_PHASE_REMOVE_CYCLES) {
                 list_del(&p->link);
-                if (rt->gcp.on && (rt->drc_in_reconcile || rt->gcw_frees)) {
+                if (rt->gcp.on && rt->drc_in_reconcile) {
                     /* it may wait for a later piece: no weak reference may find it then */
                     list_add(&p->link, &rt->gcp.dying);
                     if (tag == JS_TAG_OBJECT)
@@ -18309,6 +18347,7 @@ static void gc_free_cycles(JSRuntime *rt)
 #include "quickjs-gcthread.inc"
 #else
 int JS_SetGCReader(JSRuntime *rt, int grow) { return -1; }
+void js_gc_let_go(JSRuntime *rt) { }
 #endif
 
 /* ---- young collection ------------------------------------------------------
@@ -18695,6 +18734,7 @@ static void js_run_gc1(JSRuntime *rt, bool young)
     uint64_t t0 = 0;
     size_t sz0 = rt->malloc_state.malloc_size;
 
+    js_gc_let_go(rt);
     if (!young) {
         js_eval_forget(rt);
         if (rt->gcp.on && js_env("QJS_GC_STATS"))
@@ -19162,6 +19202,7 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
     int i;
     JSMemoryUsage_helper mem = { 0 }, *hp = &mem;
 
+    js_gc_let_go(rt);                           /* it looks at counts */
     js_blk_cache_flush(rt);
     memset(s, 0, sizeof(*s));
     s->malloc_count = rt->malloc_state.malloc_count;
@@ -23138,6 +23179,7 @@ static int expand_fast_array(JSContext *ctx, JSObject *p, uint32_t new_len)
         if (len > new_size)
             new_size = min_uint32(len, max_uint32(new_size, new_len <= INT32_MAX / 4 ? new_len * 4 : new_len));
     }
+    gcp_changes(ctx->rt, p, 1);
     if (p->values_inline) {
         new_array_prop = js_malloc(ctx, sizeof(JSValue) * new_size);
         if (!new_array_prop)
@@ -25636,6 +25678,7 @@ static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
 
     if (unlikely(Y_IS(p)))
         y_promote_now(p);
+    gcp_changes(ctx->rt, p, 2);
     /* Every in-place shape-property mutation passes through here. */
     if (unlikely(p->gv_watched)) {
         js_gv_obj_changes(ctx->rt, p, pprs != NULL && *pprs != NULL ? (*pprs)->atom : JS_ATOM_NULL);
@@ -112628,6 +112671,7 @@ static JSValue js_array_pop(JSContext *ctx, JSValueConst this_val,
             js_get_fast_array(ctx, unsafe_unconst(this_val), &arrp, &count32)) {
             count32--;
             if (shift) {
+                gcp_reorder(ctx->rt, p);
                 res = arrp[0];
                 memmove(arrp, arrp + 1, count32 * sizeof(*arrp));
             } else {
@@ -112662,6 +112706,7 @@ static JSValue js_array_pop(JSContext *ctx, JSValueConst this_val,
         if (js_get_fast_array(ctx, obj, &arrp, &count32) && count32 == len) {
             JSObject *p = JS_VALUE_GET_OBJ(obj);
             if (shift) {
+                gcp_reorder(ctx->rt, p);
                 res = arrp[0];
                 memmove(arrp, arrp + 1, (count32 - 1) * sizeof(*arrp));
                 p->u.array.count--;
@@ -112851,6 +112896,7 @@ static JSValue js_array_reverse(JSContext *ctx, JSValueConst this_val,
         uint32_t ll, hh;
 
         if (count32 > 1) {
+            gcp_reorder(ctx->rt, JS_VALUE_GET_PTR(obj));
             for (ll = 0, hh = count32 - 1; ll < hh; ll++, hh--) {
                 lval = arrp[ll];
                 arrp[ll] = arrp[hh];
@@ -113166,6 +113212,7 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
              expand_fast_array(ctx, JS_VALUE_GET_OBJ(obj), (uint32_t)new_len) == 0)) {
             JSObject *sp = JS_VALUE_GET_OBJ(obj);
 
+            gcp_reorder(ctx->rt, sp);
             sp_vals = JS_ARR_VALS(sp);
             for (k = start; k < start + del_count; k++)
                 JS_FreeValue(ctx, sp_vals[k]);
@@ -128431,6 +128478,7 @@ static JSValue js_map_delete(JSContext *ctx, JSValueConst this_val,
     mr = map_find_record(ctx, s, key);
     if (!mr)
         return JS_FALSE;
+    gcp_changes(ctx->rt, JS_VALUE_GET_OBJ(this_val), 3);
     map_delete_record(ctx->rt, s, mr);
     return JS_TRUE;
 }
@@ -128444,6 +128492,7 @@ static JSValue js_map_clear(JSContext *ctx, JSValueConst this_val,
 
     if (!s)
         return JS_EXCEPTION;
+    gcp_changes(ctx->rt, JS_VALUE_GET_OBJ(this_val), 3);
     list_for_each_safe(el, el1, &s->records) {
         mr = list_entry(el, JSMapRecord, link);
         map_delete_record(ctx->rt, s, mr);

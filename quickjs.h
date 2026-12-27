@@ -895,6 +895,8 @@ JS_EXTERN int JS_SetGCLocal(JSRuntime *rt, bool on);
 /* With JS_SetGCPieces: a second thread, which only reads, looks for garbage in cycles whenever the heap has grown by `grow` percent. For as long as the
    runtime lives. Returns -1 where that is not possible: then garbage is looked for on this thread. */
 JS_EXTERN int JS_SetGCReader(JSRuntime *rt, int grow);
+/* Inside the engine: every object has its count again. Whoever looks at counts calls it first. */
+void js_gc_let_go(JSRuntime *rt);
 /* A collection of cycles stops the program, the longer the more objects there
    are. An embedder that knows when its program is idle (between two frames,
    after a request, while it waits for events) can have collections run then:

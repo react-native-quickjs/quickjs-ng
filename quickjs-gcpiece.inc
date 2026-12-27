@@ -42,9 +42,15 @@ static inline uint32_t gcp_index(const JSGCObjectHeader *p) { return (uint32_t)(
    the table, marked, and is on no list. */
 static no_inline void gcp_touch(JSRuntime *rt, JSGCObjectHeader *p)
 {
-    uint32_t i = gcp_index(p);
-    GCMember *m = gcp_member(rt, i);
+    uint32_t i;
+    GCMember *m;
 
+    if (rt->gcw_set) {                          /* it is a member of the reader's */
+        gcw_touch(rt, p);
+        return;
+    }
+    i = gcp_index(p);
+    m = gcp_member(rt, i);
     assert(m->p == p && rt->gcp.phase != GCP_IDLE && rt->gcp.phase < GCP_RESTORE);
     JS_REF_COUNT(p) += m->rc + 1;
     JS_GC_ENROLLED(p) = 0;
@@ -57,6 +63,8 @@ static no_inline void gcp_touch(JSRuntime *rt, JSGCObjectHeader *p)
 /* `p`, which nothing may refer to any more, is about to be found by its hash or through a weak reference: true if it is too late for that. */
 static bool gcp_gone(JSRuntime *rt, const void *p)
 {
+    if (unlikely(rt->gcw_set) && !GC_NOHOOK(4))
+        return gcw_gone(rt, p);
     if (rt->gcp.phase == GCP_SCAN && JS_GC_ENROLLED(p))
         gcp_touch(rt, (JSGCObjectHeader *)p);       /* the scan may have passed it already */
     return rt->gcp.phase >= GCP_RESTORE && (JS_GC_ENROLLED(p) || JS_GC_MARK(p));
@@ -249,6 +257,11 @@ static no_inline void gcp_leave(JSRuntime *rt, void *obj)
 {
     JSGCObjectHeader *p = obj;
 
+    if (rt->gcw_set) {
+        if (JS_GC_ENROLLED(p) && !GC_NOHOOK(7))
+            gcw_touch(rt, p);
+        return;
+    }
     if (rt->gcp.phase == GCP_IDLE || rt->gcp.phase >= GCP_RESTORE)
         return;
     if (JS_GC_ENROLLED(p))
@@ -830,7 +843,7 @@ static void gcp_in_reconcile(JSRuntime *rt)
 #endif
     t = js_cycles();
     /* by turns: neither search waits for the other to end */
-    if (rt->gcp.phase >= GCP_FREE && (rt->gcl.st_n & 1))
+    if (rt->gcp.phase >= GCP_FREE && !gcw_frees(rt) && (rt->gcl.st_n & 1))
         gcp_step(rt);
     while (gcl_work(rt) && gcp_able(rt) && !gcp_over(rt))
         gcl_search(rt);
@@ -838,7 +851,7 @@ static void gcp_in_reconcile(JSRuntime *rt)
         rt->gcl.base = rt->malloc_state.malloc_size;
     js_gc_limit_alive(rt, rt->gcl.base);
     gcl_rest(rt);
-    while (rt->gcp.phase >= GCP_FREE && !gcp_over(rt))
+    while (rt->gcp.phase >= GCP_FREE && !gcw_frees(rt) && !gcp_over(rt))
         gcp_step(rt);
     rt->gcp.spent += js_cycles() - t;
     /* the heap grows although little was found: it is tried again, for the garbage may have come since */
@@ -864,8 +877,8 @@ static no_inline void gcp_piece(JSRuntime *rt, uint64_t cycles)
 
     rt->gcp.deadline = js_cycles() + cycles;
 #if JS_GC_READER
-    if (gcw_copies(rt)) {
-        gcw_copy_some(rt);
+    if (gcw_polls(rt)) {                        /* no reconcile for any of that */
+        gcw_step(rt);
         gcp_note(rt);
         rt->gcp.last = js_cycles();
         return;

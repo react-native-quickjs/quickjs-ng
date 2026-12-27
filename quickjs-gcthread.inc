@@ -1,30 +1,42 @@
-/* A second thread finds the garbage in cycles, and the JS thread checks and frees it (JS_SetGCReader).
+/* A second thread finds the garbage in cycles and proves that it is garbage, and the JS thread frees it (JS_SetGCReader).
 
-   The reader only reads the heap, while the program goes on and changes it. What it reads can be out of date, half written or no object any more, so
-   nothing it finds is believed: it suggests groups of objects, and the JS thread frees a group only if the references that its members have to each other
-   are all the references there are, counted anew in a reconcile, with the registers pinned (gcw_check). Garbage that was there when a walk began is not
-   changed by anyone, so all of it is read right and suggested.
+   The reader only reads the heap, while the program goes on and changes it. What it reads can be out of date, half written or no object any more.
 
-   So the reader needs no exact roots either. It follows the references from the roots that it knows: the registers, the contexts, and what the last walks
-   found held from outside ("learned": a handle of the host, a timer). Only for the objects that it does not come to, the suspects, it counts references:
-   those that have more than the other suspects explain are held, with all that they reach, and are learned. The rest is suggested. A learned root whose
-   references have all been met is held by nobody outside any more, and is forgotten.
+   1. The walk. It follows the references from the roots that it knows: the registers, the contexts, and what the last walks found held from outside
+      ("learned": a handle of the host, a timer). Only for the objects that it does not come to, the suspects, it counts references: those that have more than
+      the other suspects explain are held, with all that they reach, and are learned. A learned root whose references have all been met is forgotten. What is left
+      is most likely garbage. These are the members, numbered by address. Nothing depends on this being right.
+   2. The proof. The JS thread arms the members: it takes the count out of each and keeps it, so that whoever uses one shows. One less goes to a slow function
+      (gcp_touch), one more stays to be seen. Then
+        T0    in a reconcile, the registers pinned, nothing parked, the nursery empty: what a register names is touched
+        note  the reader notes how many slots each member has
+        T0'   a poll of the JS thread: every store of a slot below that number is over
+        read  the reader reads exactly these slots, once, and writes a log: which members each member names
+        T2    a poll of the JS thread: it tells which members were touched so far
+      Refused is what was touched, has a count, has changed its slots, or has not as many references from members as its count was. A refused member's
+      references are taken away from the others, by the log, until nothing changes. The rest is garbage.
+   3. The commit, in one stop. What was touched since T2 is left out with all that the log says it reaches. The rest is dead, and nobody can come to it any more.
+   4. The dead are freed, the others get their counts back, a piece at a time, at polls. That needs no reconcile: what loses its last reference outside is parked.
 
-   The JS thread never waits for the reader. It wakes it, and looks at `state` at its polls:
+   So whoever changes what a member holds without changing a count has to touch the member: elements that change places, storage that is replaced, a property
+   that changes its kind, a deleted record of a Map, whose place a new one can take. And who takes a reference by a pointer that counts nothing asks gcp_gone.
 
-     GCW_IDLE    nothing runs                                               the JS thread begins a walk when the heap has grown
-     GCW_WALK    the reader works
-     GCW_COPY    the reader works, and the JS thread copies, a few at a time, what those objects hold of whose class only a mark function knows
-     GCW_REST    they are copied, the reader works
-     GCW_READY   the JS thread checks the groups and frees them, a few at a time
-     GCW_DROP    the reader gives back the memory of the walk
+   The JS thread never waits for the reader. It wakes it, and looks at `state` at its polls. Whose turn it is:
+
+     GCW_IDLE    nobody's; the JS thread begins a walk when the heap has grown
+     GCW_WALK    reader     GCW_COPY   both: the JS thread copies what those objects hold of whose class only a mark function knows
+     GCW_REST    reader     GCW_ARM    JS     GCW_ARMED  JS, in a reconcile (T0)
+     GCW_NOTE    reader     GCW_NOTED  JS: T0', and it copies the same for members     GCW_READ   reader
+     GCW_ASK     JS: T2     GCW_PROVE  reader GCW_PROVEN JS: the commit                GCW_CARRY  JS: frees
+     GCW_READY   JS: there is nothing to do, the walk ends
+     GCW_DROP    reader: it gives back the memory of the walk
 
    Where the reader may look. Everything it follows is first looked up: it has to lie in a region of the allocator, in a block of the backing allocator that
    is listed, or in the nursery's range. During a walk such memory is used again but not given back to the system (gcw_keep). A block that is no object has
    the type JS_GC_OBJ_NONE, which is written when it is freed. */
 
 #define GCW_RING 32                             /* objects under way, so that their lines are in the cache when they are looked at; a power of two */
-#define GCW_BATCH 1000                          /* so many members are checked and freed at a time */
+#define GCW_LEAVE 2000                          /* so many entries of the log does the JS thread follow in a commit; three times, then all */
 #define GCW_HELD (1 << 30)                      /* a count that no references explain */
 #define GCW_SHAPES 4096
 #define GCW_TOP (1u << 17)                      /* addresses of 48 bits, by 2 GB */
@@ -32,7 +44,7 @@
 #define GCW_RECS (JS_REGION_SIZE >> 10)
 #define GCW_PLACE(a) (((uint64_t)(a) & (((uint64_t)1 << 56) - 1)) >> 21)     /* the allocator of Android has a tag in the upper byte */
 
-enum { GCW_IDLE, GCW_WALK, GCW_COPY, GCW_REST, GCW_READY, GCW_DROP };
+enum { GCW_IDLE, GCW_WALK, GCW_COPY, GCW_REST, GCW_READY, GCW_DROP, GCW_ARM, GCW_ARMED, GCW_NOTE, GCW_NOTED, GCW_READ, GCW_ASK, GCW_PROVE, GCW_PROVEN, GCW_CARRY };
 /* in the low bits of an address that is handed to the JS thread: how it finds out whether that is an object */
 enum { GCW_IN_REGION, GCW_IN_PLAIN, GCW_LARGE, GCW_TAGS };
 
@@ -43,6 +55,8 @@ typedef struct GCWRec { uint64_t obj, mark, spec, susp, half; uint32_t nspec, ns
 typedef struct GCWWin { GCWRec *rec; bool whole, part; } GCWWin;
 typedef struct GCWShape { uintptr_t sh; uint32_t n; bool plain, odd; } GCWShape;
 typedef struct GCWRoot { uintptr_t p; int32_t met; bool used; } GCWRoot;
+/* What a member held after T0: its shape, where its properties and its elements are, how many properties, and how many elements or records */
+typedef struct GCWNote { uintptr_t sh, prop, vals; uint32_t n, m; } GCWNote;
 typedef struct GCWSpec { uintptr_t p; uint32_t i; } GCWSpec;
 
 struct JSGCReader {
@@ -67,7 +81,7 @@ struct JSGCReader {
     GCWShape *shapes;
     uintptr_t *stk; size_t sp, stk_cap;
     uintptr_t *wait; size_t wait_n, wait_cap;   /* reached, but what they hold is not copied yet */
-    int32_t *rest; uint32_t *up; uint32_t cur;
+    int32_t *rest; uint32_t cur;
     GCWRoot *lt; size_t lt_cap; size_t seen;
     bool explained;                             /* the references of all suspects are counted */
     bool failed;                                /* no memory */
@@ -78,25 +92,37 @@ struct JSGCReader {
     int stall;                                  /* for tests: so many ms pass before a walk begins */
     /* for the JS thread: whose references to copy; and what it copied: how much one holds, and that. `at`: where, plus 1, by the number of the object */
     GCWSpec *spec; size_t spec_n, spec_cap;
-    uint32_t *at;
+    uint32_t *at, at_n;
     void **held; size_t held_n, held_cap;
-    /* the suggestion */
-    uintptr_t *res; uint32_t *start; uint32_t groups;
+    /* The members, by number: their addresses, tagged; the counts they had; what the proof says; how often members name them. */
+    uintptr_t *mem; uint32_t mem_n;
+    int32_t *rc, *sum;
+    uint8_t *dead;
+    GCWNote *note;
+    uint32_t *lg_at, *lg; size_t lg_n, lg_cap;  /* the log: where the members begin that each member names */
+    uint32_t *todo; size_t todo_n, todo_cap;    /* refused, but their references are not taken away yet */
+    uint32_t *hit; uint32_t hit_n, hit_t2;     /* the touched ones, and how many of them were told */
+    uint8_t *off;                               /* of the JS thread: it has its count again */
     uint64_t walk_most, walk_all;
     struct { uint64_t table_most, learned_new, forgotten, learned, suspects; } told, tell;    /* for gcw_stats: `tell` is the reader's, `told` what it was after the last walk */
     /* of the JS thread alone */
     void *kept; size_t kept_n, kept_now, kept_most;     /* memory that goes when the walk has ended, linked through its first word */
-    size_t base, size0, spec_at; uint32_t group_at;     /* what is taken to be alive after the last walk, and what was in use when this one began */
+    size_t base, size0, spec_at; uint32_t arm_at;       /* what is taken to be alive after the last walk, and what was in use when this one began */
     size_t freed;                               /* bytes, of the garbage of this walk */
     uint32_t beat_seen, given_row;              /* the reader's count when it was looked at; how many walks in a row were given up */
     uint64_t beat_t, beat_look;                 /* when that count was last seen to change, and when it was last looked at */
-    int32_t *rc, *out; uint32_t *of; size_t m_cap; uint32_t check_g;
+    bool armed, committed;                      /* the members have no counts; the dead ones are known */
+    bool has_shapes, has_observed;              /* there are shapes among the members, and such as compiled code looked at */
+    uint8_t asks;                               /* so often the reader was asked again */
+    uint8_t read_all; bool check;               /* for tests: everything is a member; each commit is counted anew */
+    size_t arm_size; uint64_t arm_t;            /* when the arming ended */
+    size_t carry_size;                          /* the heap at the end of the last piece of the freeing */
+    JSGCObjectHeader **hold; size_t hold_n, hold_cap;   /* each has one count more until the next reconcile */
     int grow, floor;                            /* a walk begins when the heap has grown by so many percent and MB */
     uint64_t t_done, t_seen, took[6];           /* when a part ended and the next began, and what each part of all walks took: see gcw_stats */
     uint64_t work[3];                           /* cycles of this thread: copying, checking, freeing */
     uint32_t by_class[256];                     /* so many were copied, by class; the last: no objects */
-    uint32_t last_n;                            /* so many members were suggested last */
-    uint64_t t0, walks, looked, suggested, found, refused, refused_n, copied, given_up;
+    uint64_t t0, walks, looked, suggested, found, refused_n, copied, given_up, commits, asked, let_go, checked, commit_most;
 };
 typedef struct JSGCReader JSGCReader;
 
@@ -105,7 +131,7 @@ static bool gcw_reads(JSRuntime *rt)
 {
     int s = rt->gcw != NULL ? __atomic_load_n(&rt->gcw->state, __ATOMIC_ACQUIRE) : GCW_IDLE;
 
-    return s != GCW_IDLE && s != GCW_DROP;
+    return s != GCW_IDLE && s != GCW_DROP && s != GCW_CARRY;
 }
 
 static bool gcw_keep(JSRuntime *rt, void *p, size_t size)
@@ -749,6 +775,7 @@ static bool gcw_reach(JSGCReader *w)
         n += __builtin_popcountll(r->spec);
     }
     w->at = __builtin_calloc(n + 1, sizeof(*w->at));
+    w->at_n = (uint32_t)n + 1;
     if (w->at == NULL)
         return false;
     /* what bytecode holds is read here, but for its caches, which only matter if it is a suspect */
@@ -803,21 +830,6 @@ static bool gcw_reach(JSGCReader *w)
     return !gcw_cancelled(w);
 }
 
-static uint32_t gcw_first(JSGCReader *w, uint32_t i)
-{
-    while (w->up[i] != i)
-        i = w->up[i] = w->up[w->up[i]];
-    return i;
-}
-static inline void gcw_join(JSGCReader *w, uint32_t a, uint32_t b)
-{
-    a = gcw_first(w, a);
-    b = gcw_first(w, b);
-    if (a < b)
-        w->up[b] = a;
-    else
-        w->up[a] = b;
-}
 static inline uint32_t gcw_index(const GCWRec *r, uint64_t b) { return r->nsusp + __builtin_popcountll(r->susp & (b - 1)); }
 
 /* A reference of the suspect `cur`. */
@@ -830,27 +842,13 @@ static inline __attribute__((always_inline)) void gcw_explain(JSGCReader *w, voi
     if (unlikely(p & 7) || (r = gcw_rec(w, p)) == NULL)
         return;
     if (r->susp & b) {
-        uint32_t i = gcw_index(r, b);
-
-        w->rest[i]--;
-        gcw_join(w, w->cur, i);
+        w->rest[gcw_index(r, b)]--;
     } else if (unlikely((r->mark & b) && !(r->obj & b))) {
         gcw_met(w, p, 1);
     }
 }
-/* The same among those that turned out to be garbage. */
-static inline __attribute__((always_inline)) void gcw_bind(JSGCReader *w, void *gp)
-{
-    uintptr_t p = (uintptr_t)gp;
-    uint64_t b = GCW_BIT(p);
-    GCWRec *r;
-
-    if (!(p & 7) && (r = gcw_rec(w, p)) != NULL && (r->susp & b) && !(r->mark & b))
-        gcw_join(w, w->cur, gcw_index(r, b));
-}
-
-/* All suspects, or those that nothing was found to hold: their references, with `f`. The objects come in time into the cache. */
-static inline __attribute__((always_inline)) bool gcw_each(JSGCReader *w, bool dead, GCWRef *f)
+/* The references of all suspects, with `f`. The objects come in time into the cache. */
+static inline __attribute__((always_inline)) bool gcw_each(JSGCReader *w, GCWRef *f)
 {
     struct { uintptr_t p; GCWRec *r; uint32_t i; } ring[GCW_RING];
     uint32_t in = 0, out = 0, i = 0;
@@ -867,7 +865,7 @@ static inline __attribute__((always_inline)) bool gcw_each(JSGCReader *w, bool d
             }
             if (m == 0)
                 break;
-            if (!dead || !(r->mark & (m & -m))) {
+            {
                 uintptr_t p = GCW_ADDR(w, r, k - 1, ctz64(m));
 
                 ring[in % GCW_RING].p = p;
@@ -906,7 +904,7 @@ static inline __attribute__((always_inline)) bool gcw_each(JSGCReader *w, bool d
 /* Then the others: their counts are compared with the references that they have to each other. */
 static bool gcw_suspects(JSGCReader *w)
 {
-    uint32_t n = 0, i, g;
+    uint32_t n = 0, i;
     bool some = false;
     size_t old, old0, before, tried = 0;
     uintptr_t p;
@@ -934,8 +932,7 @@ static bool gcw_suspects(JSGCReader *w)
         return false;
 
     w->rest = __builtin_malloc(((size_t)n + 1) * 4);
-    w->up = __builtin_malloc((size_t)n * 4);
-    if (w->rest == NULL || w->up == NULL)
+    if (w->rest == NULL)
         return false;
     i = 0;
     GCW_FOR_BITS(w, susp, p, r, k, m) {
@@ -943,10 +940,9 @@ static bool gcw_suspects(JSGCReader *w)
 
         /* what is parked or in the table of a search has no count of its own: it counts as held */
         w->rest[i] = h.h.gc_obj_type == JS_GC_OBJ_NONE || h.h.ref_count <= 0 || h.h.ref_count >= GCW_HELD / 2 || h.h.in_zct || h.h.enrolled || h.h.mark ? GCW_HELD : h.h.ref_count;
-        w->up[i] = i;
         i++;
     }
-    if (!gcw_each(w, false, gcw_explain))
+    if (!gcw_each(w, gcw_explain))
         return false;
     w->explained = true;
     old = old0 = w->learned_n;
@@ -977,43 +973,6 @@ static bool gcw_suspects(JSGCReader *w)
         w->tell.learned_new += w->learned_n - old0;
         if (gcw_cancelled(w))
             return false;
-        /* the groups again, without what is held */
-        for (i = 0; i < n; i++)
-            w->up[i] = i;
-        if (!gcw_each(w, true, gcw_bind))
-            return false;
-    }
-    /* `rest` is now how many are in the group that begins with i, then the number of that group */
-    memset(w->rest, 0, (size_t)n * 4);
-    i = g = 0;
-    GCW_FOR_BITS(w, susp, p, r, k, m) {
-        if (!(r->mark & GCW_BIT(p))) {
-            w->up[i] = gcw_first(w, i);
-            g += w->up[i] == i;
-            w->rest[w->up[i]]++;
-        }
-        i++;
-    }
-    if (g == 0)
-        return true;
-    w->start = __builtin_malloc(((size_t)g + 2) * 4);
-    if (w->start == NULL)
-        return false;
-    w->groups = g;
-    w->start[0] = w->start[1] = 0;
-    for (i = g = 0; i < n; i++)
-        if (w->rest[i] != 0) {
-            w->start[g + 2] = w->start[g + 1] + (uint32_t)w->rest[i];
-            w->rest[i] = (int32_t)g++;
-        }
-    w->res = __builtin_malloc((size_t)w->start[w->groups + 1] * sizeof(*w->res));
-    if (w->res == NULL)
-        return false;
-    i = 0;
-    GCW_FOR_BITS(w, susp, p, r, k, m) {
-        if (!(r->mark & GCW_BIT(p)))
-            w->res[w->start[w->rest[w->up[i]] + 1]++] = gcw_tagged(w, p);
-        i++;
     }
     return true;
 }
@@ -1055,31 +1014,358 @@ static void gcw_learn(JSGCReader *w)
     w->was_again = w->again;
 }
 
+/* What nothing was found to hold are the members: `susp` and `nsusp` are theirs from here on. */
+static bool gcw_members(JSGCReader *w)
+{
+    uint32_t n = 0, i = 0;
+    uintptr_t p;
+    uint64_t m;
+    GCWRec *r;
+    size_t k;
+
+    for (k = 0; k < (size_t)w->rec_n * GCW_RECS; k++) {
+        r = &w->recs[k / GCW_RECS][k % GCW_RECS];
+        r->susp = r->obj & ~r->mark;
+        if (unlikely(w->read_all == 1 || (w->read_all == 2 && (k & 4))))
+            r->susp = r->obj;
+        r->nsusp = n;
+        n += __builtin_popcountll(r->susp);
+    }
+    w->mem_n = n;
+    if (n == 0)
+        return true;
+    w->mem = __builtin_malloc((size_t)n * sizeof(*w->mem));
+    w->rc = __builtin_calloc(n, 4);
+    w->sum = __builtin_calloc(n, 4);
+    w->dead = __builtin_calloc(n, 1);
+    w->note = __builtin_malloc((size_t)n * sizeof(*w->note));
+    w->lg_at = __builtin_malloc(((size_t)n + 1) * 4);
+    w->hit = __builtin_malloc((size_t)n * 4);
+    w->off = __builtin_calloc(n, 1);
+    if (!w->off || !w->mem || !w->rc || !w->sum || !w->dead || !w->note || !w->lg_at || !w->hit)
+        return false;
+    GCW_FOR_BITS(w, susp, p, r, k, m)
+        w->mem[i++] = gcw_tagged(w, p);
+    return true;
+}
+
+#define GCW_FENCE() __atomic_thread_fence(__ATOMIC_ACQUIRE)
+
+/* The words of an object, those of its class only if it has them: the block of a plain object can be smaller. */
+typedef union GCWObject { JSObject o; uint64_t w[sizeof(JSObject) / 8]; } GCWObject;
+static inline void gcw_object(GCWObject *o, const void *p)
+{
+    gcw_words(o, p, offsetof(JSObject, u));
+    if (o->o.class_id != JS_CLASS_OBJECT)
+        gcw_words(&o->w[offsetof(JSObject, u) / 8], (const uint8_t *)p + offsetof(JSObject, u), sizeof(*o) - offsetof(JSObject, u));
+}
+static inline bool gcw_has_map(const GCWObject *o) { return o->o.class_id == JS_CLASS_MAP || o->o.class_id == JS_CLASS_SET; }
+
+/* After T0: how many slots the object has. The address of a shape can come back with another shape in it: so address, number, and the address again. */
+static bool gcw_note_one(JSGCReader *w, uintptr_t p, GCWNote *t)
+{
+    const JSObject *q = (const JSObject *)p;
+    GCWObject o;
+    int k;
+
+    memset(t, 0, sizeof(*t));
+    if (gcw_head(q).h.gc_obj_type != JS_GC_OBJ_TYPE_JS_OBJECT)
+        return true;
+    for (k = 0; ; k++) {
+        t->sh = gcw_u64(&q->shape);
+        if (k == 8 || !gcw_ok(w, t->sh, sizeof(JSShape)))
+            return false;
+        GCW_FENCE();
+        t->n = gcw_u32(&((JSShape *)t->sh)->prop_count);
+        GCW_FENCE();
+        if (gcw_u64(&q->shape) == t->sh)
+            break;
+    }
+    gcw_object(&o, q);
+    t->prop = (uintptr_t)o.o.prop;
+    if (o.o.class_id == JS_CLASS_ARRAY && JS_ARR_GENERIC(&o.o)) {
+        t->vals = (uintptr_t)o.o.u.array.u.values;
+        t->m = js_array_held(&o.o);
+    } else if (gcw_has_map(&o)) {
+        t->vals = (uintptr_t)o.o.u.map_state;
+        if (!gcw_ok(w, t->vals, sizeof(JSMapState)))
+            return false;
+        t->m = gcw_u32(&o.o.u.map_state->record_count);
+    }
+    return true;
+}
+
+/* A reference for the log. */
+static inline __attribute__((always_inline)) void gcw_log(JSGCReader *w, void *gp)
+{
+    uintptr_t p = (uintptr_t)gp;
+    uint64_t b = GCW_BIT(p);
+    GCWRec *r;
+
+    if ((p & 7) || (r = gcw_rec(w, p)) == NULL || !(r->susp & b))
+        return;
+    if (unlikely(w->lg_n == w->lg_cap) && !gcw_grow(&w->lg, &w->lg_cap, w->lg_n + 1, sizeof(*w->lg))) {
+        w->failed = true;
+        return;
+    }
+    w->lg[w->lg_n++] = gcw_index(r, b);
+}
+
+/* What the member holds, from exactly the slots that were noted. False if it has others by now: then it lives. That is asked after the slots were read, for a
+   shape that is another one can be at the same address, with an accessor where there was a value. */
+static bool gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
+{
+    const JSObject *q = (const JSObject *)p;
+    const GCWShape *e;
+    GCWObject o;
+    uint32_t i;
+
+    if (gcw_head(q).h.gc_obj_type != JS_GC_OBJ_TYPE_JS_OBJECT) {
+        gcw_edges(w, (void *)p, gcw_log);
+        return true;
+    }
+    gcw_object(&o, q);
+    if ((uintptr_t)o.o.shape != t->sh || (uintptr_t)o.o.prop != t->prop)
+        return false;
+    gcw_log(w, o.o.shape);
+    if (t->n != 0) {
+        uint32_t *pr;
+
+        e = gcw_shape(w, t->sh);
+        if (e->n != t->n || !gcw_ok(w, t->prop, (size_t)t->n * sizeof(JSProperty)))
+            return false;
+        if (likely(e->plain)) {
+            for (i = 0; i < t->n; i++)
+                gcw_value_edge(w, &o.o.prop[i].u.value, gcw_log);
+        } else {
+            pr = (uint32_t *)o.o.shape->hash_table + (size_t)gcw_u32(&o.o.shape->prop_hash_mask) + 1;
+            if (!gcw_ok(w, (uintptr_t)pr & ~(uintptr_t)7, (size_t)t->n * sizeof(JSShapeProperty) + 8))
+                return false;
+            for (i = 0; i < t->n; i++, pr += 2) {
+                union { uint32_t w; struct { uint32_t next : 26, flags : 6; } b; } u;
+
+                u.w = gcw_u32(pr);
+                if (gcw_u32(pr + 1) == JS_ATOM_NULL)
+                    continue;
+                if (!(u.b.flags & JS_PROP_TMASK))
+                    gcw_value_edge(w, &o.o.prop[i].u.value, gcw_log);
+                else if ((u.b.flags & JS_PROP_TMASK) == JS_PROP_VARREF)
+                    gcw_log(w, (void *)(uintptr_t)gcw_u64(&o.o.prop[i].u.var_ref));
+            }
+        }
+    }
+    if (o.o.class_id == JS_CLASS_BYTECODE_FUNCTION) {
+        JSFunctionBytecode *b = o.o.u.func.function_bytecode;
+        uint32_t n;
+
+        gcw_log(w, b);
+        gcw_log(w, o.o.u.func.home_object);
+        if (o.o.u.func.var_refs != NULL) {
+            if (!gcw_ok(w, (uintptr_t)b, sizeof(*b)))
+                return false;
+            n = gcw_u16(&b->closure_var_count);
+            if (!gcw_ok(w, (uintptr_t)o.o.u.func.var_refs, (size_t)n * sizeof(void *)))
+                return false;
+            for (i = 0; i < n; i++)
+                gcw_log(w, (void *)(uintptr_t)gcw_u64(&o.o.u.func.var_refs[i]));
+        }
+    } else if (o.o.class_id == JS_CLASS_ARRAY && JS_ARR_GENERIC(&o.o)) {
+        const JSValue *v = (const JSValue *)t->vals;
+
+        if ((uintptr_t)o.o.u.array.u.values != t->vals || js_array_held(&o.o) != t->m || (t->m != 0 && !gcw_ok(w, t->vals, (size_t)t->m * sizeof(*v))))
+            return false;
+        for (i = 0; i < t->m; i++)
+            gcw_value_edge(w, &v[i], gcw_log);
+    } else if (gcw_has_map(&o)) {
+        const JSMapState *ms = (const JSMapState *)t->vals;
+        const struct list_head *head = &ms->records, *el;
+
+        if ((uintptr_t)o.o.u.map_state != t->vals || !gcw_ok(w, t->vals, sizeof(*ms)) || gcw_u32(&ms->record_count) != t->m)
+            return false;
+        el = (const struct list_head *)(uintptr_t)gcw_u64(&head->next);
+        for (i = 0; i < t->m; ) {               /* new ones come at the end */
+            const JSMapRecord *mr = list_entry(el, JSMapRecord, link);
+
+            if (el == head || !gcw_ok(w, (uintptr_t)mr, sizeof(*mr)))
+                return false;
+            if (!gcw_u8((const uint8_t *)&mr->empty)) {     /* deleted ones stay while an iterator stands on them */
+                gcw_value_edge(w, &mr->key, gcw_log);
+                gcw_value_edge(w, &mr->value, gcw_log);
+                i++;
+            }
+            el = (const struct list_head *)(uintptr_t)gcw_u64(&el->next);
+        }
+    } else if (o.o.class_id == JS_CLASS_C_FUNCTION) {
+        gcw_log(w, o.o.u.cfunc.realm);
+    }
+    GCW_FENCE();
+    return gcw_u64(&q->shape) == t->sh && gcw_u32(&((JSShape *)t->sh)->prop_count) == t->n;
+}
+
+/* Every address of a shape is read anew. */
+static bool gcw_shapes_forget(JSGCReader *w)
+{
+    memset(w->shapes, 0, GCW_SHAPES * sizeof(*w->shapes));
+    return !gcw_cancelled(w);
+}
+
+static void gcw_note_all(JSGCReader *w)
+{
+    uint32_t i;
+
+    if (!gcw_shapes_forget(w))
+        return;
+    w->spec_n = 0;
+    for (i = 0; i < w->mem_n; i++) {
+        uintptr_t p = w->mem[i] & ~(uintptr_t)7;
+        GCWRec *r;
+
+        if (i + 8 < w->mem_n)
+            __builtin_prefetch((void *)((w->mem[i + 8] & ~(uintptr_t)7) - 8));
+        if ((i & 1023) == 0 && gcw_cancelled(w))
+            return;
+        w->dead[i] = p != 0 && gcw_note_one(w, p, &w->note[i]);
+        if (p != 0 && (r = gcw_rec(w, p))->spec & GCW_BIT(p))
+            if (!gcw_ask(w, p, r))
+                return;
+    }
+    memset(w->at, 0, (size_t)w->at_n * sizeof(*w->at));     /* what was copied for the walk */
+}
+
+static void gcw_read_all(JSGCReader *w)
+{
+    uint32_t i;
+
+    if (!gcw_shapes_forget(w))
+        return;
+    w->lg_n = 0;
+    for (i = 0; i < w->mem_n; i++) {
+        uintptr_t p = w->mem[i] & ~(uintptr_t)7;
+        GCWRec *r;
+
+        w->lg_at[i] = (uint32_t)w->lg_n;
+        if (i + 12 < w->mem_n) {
+            __builtin_prefetch((void *)((w->mem[i + 12] & ~(uintptr_t)7) - 8));
+            __builtin_prefetch((void *)w->note[i + 6].prop);
+            __builtin_prefetch((void *)w->note[i + 6].vals);
+        }
+        if ((i & 1023) == 0 && gcw_cancelled(w))
+            return;
+        if (!w->dead[i])
+            continue;
+        r = gcw_rec(w, p);
+        if (gcw_head((void *)p).h.gc_obj_type != JS_GC_OBJ_TYPE_FUNCTION_BYTECODE)      /* all that bytecode holds was copied */
+            w->dead[i] = gcw_read_one(w, p, &w->note[i]);
+        if (r->spec & GCW_BIT(p))
+            gcw_copied(w, r, GCW_BIT(p), gcw_log);
+        if (unlikely(w->lg_n > UINT32_MAX / 2))
+            w->failed = true;
+        if (!w->dead[i])
+            w->lg_n = w->lg_at[i];
+    }
+    w->lg_at[i] = (uint32_t)w->lg_n;
+    __builtin_free(w->note);
+    w->note = NULL;
+}
+
+static inline void gcw_push32(JSGCReader *w, uint32_t i)
+{
+    if (unlikely(w->todo_n == w->todo_cap) && !gcw_grow(&w->todo, &w->todo_cap, w->todo_n + 1, sizeof(*w->todo)))
+        w->failed = true;
+    else
+        w->todo[w->todo_n++] = i;
+}
+
+/* What those in `todo` reach among the dead is dead no more. False if there is more to do than `budget`. */
+static bool gcw_leave_out(JSGCReader *w, size_t budget)
+{
+    while (w->todo_n != 0 && !w->failed) {
+        uint32_t i = w->todo[--w->todo_n], k;
+
+        for (k = w->lg_at[i]; k < w->lg_at[i + 1]; k++) {
+            uint32_t x = w->lg[k];
+
+            if (budget-- == 0) {
+                gcw_push32(w, i);
+                return false;
+            }
+            if (w->dead[x]) {
+                w->dead[x] = 0;
+                gcw_push32(w, x);
+            }
+        }
+    }
+    return true;
+}
+
+static inline void gcw_refuse(JSGCReader *w, uint32_t i)
+{
+    if (w->dead[i]) {
+        w->dead[i] = 0;
+        gcw_push32(w, i);
+    }
+}
+
+/* After T2; or the JS thread had too much to leave out. */
+static void gcw_prove(JSGCReader *w)
+{
+    uint32_t i, k;
+
+    if (w->asks != 0) {
+        gcw_leave_out(w, SIZE_MAX);
+        return;
+    }
+    {
+        for (k = 0; k < w->lg_n; k++) {
+            if (k + 16 < w->lg_n)
+                __builtin_prefetch(&w->sum[w->lg[k + 16]], 1);
+            w->sum[w->lg[k]]++;
+        }
+        for (i = 0; i < w->mem_n; i++) {
+            uintptr_t p = w->mem[i] & ~(uintptr_t)7;
+
+            if (i + 16 < w->mem_n)
+                __builtin_prefetch((void *)((w->mem[i + 16] & ~(uintptr_t)7) - 8));
+            if ((i & 1023) == 0 && gcw_cancelled(w))
+                return;
+            if (w->dead[i] && (w->sum[i] != w->rc[i] || gcw_head((void *)p).h.ref_count != 0))
+                gcw_refuse(w, i);
+        }
+    }
+    for (i = 0; i < w->hit_t2; i++)
+        gcw_refuse(w, w->hit[i]);
+    while (w->todo_n != 0 && !w->failed) {
+        i = w->todo[--w->todo_n];
+        for (k = w->lg_at[i]; k < w->lg_at[i + 1]; k++) {
+            uint32_t x = w->lg[k];
+
+            w->sum[x]--;
+            if (w->dead[x] && w->sum[x] != w->rc[x])
+                gcw_refuse(w, x);
+        }
+    }
+}
+
 static void gcw_walk(JSGCReader *w)
 {
     bool ok;
 
     w->failed = false;
     w->spec_n = w->sp = w->wait_n = w->seen = 0;
-    w->groups = 0;
+    w->mem_n = 0;
     w->again = false;
     w->explained = false;
     ok = gcw_begin_walk(w) && gcw_reach(w) && gcw_suspects(w);
     if (ok)
         gcw_learn(w);
-    else
-        w->groups = 0;
-    if (w->map_at > w->tell.table_most)
-        w->tell.table_most = w->map_at;
-    if (w->map != NULL)
-        munmap(w->map, w->map_size);
-    w->map = NULL;
     __builtin_free(w->rest);
-    __builtin_free(w->up);
     __builtin_free(w->lt);
     w->rest = NULL;
-    w->up = NULL;
     w->lt = NULL;
+    if (!ok || !gcw_members(w))
+        w->mem_n = 0;
+    if (w->map_at > w->tell.table_most)
+        w->tell.table_most = w->map_at;
 }
 
 static void js_mem_free_kept(void *p)
@@ -1096,16 +1382,29 @@ static void js_mem_free_kept(void *p)
 static void gcw_drop(JSGCReader *w)
 {
     js_mem_free_kept(w->kept);
-    __builtin_free(w->res);
-    __builtin_free(w->start);
+    if (w->map != NULL)
+        munmap(w->map, w->map_size);
+    w->map = NULL;
+    {
+        void *t[] = { w->mem, w->rc, w->sum, w->dead, w->note, w->lg_at, w->lg, w->todo, w->hit, w->off };
+        size_t i;
+
+        for (i = 0; i < countof(t); i++)
+            __builtin_free(t[i]);
+    }
+    w->mem = NULL;
+    w->rc = w->sum = NULL;
+    w->dead = w->off = NULL;
+    w->note = NULL;
+    w->lg_at = w->lg = w->todo = w->hit = NULL;
+    w->lg_n = w->lg_cap = w->todo_n = w->todo_cap = 0;
     __builtin_free(w->at);
     __builtin_free(w->held);
     __builtin_free(w->spec);
     __builtin_free(w->stk);
     __builtin_free(w->wait);
     w->kept = NULL;
-    w->res = NULL;
-    w->start = w->at = NULL;
+    w->at = NULL;
     w->held = NULL;
     w->spec = NULL;
     w->stk = w->wait = NULL;
@@ -1122,7 +1421,7 @@ static void gcw_unref(JSGCReader *w)
     gcw_drop(w);
     sem_destroy(&w->wake);
     {
-        void *t[] = { w->reg, w->huge, w->large, w->special, w->root, w->learned, w->loose, w->rc, w->out, w->of };
+        void *t[] = { w->reg, w->huge, w->large, w->special, w->root, w->learned, w->loose, w->hold };
 
         for (i = 0; i < countof(t); i++)
             __builtin_free(t[i]);
@@ -1142,15 +1441,29 @@ static void gcw_thread(void *opaque)
         if (__atomic_load_n(&w->quit, __ATOMIC_ACQUIRE))
             break;
         s = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
-        if (s != GCW_WALK && s != GCW_DROP)
+        if (s != GCW_WALK && s != GCW_DROP && s != GCW_NOTE && s != GCW_READ && s != GCW_PROVE)
             continue;
         t = gcr_clock();
-        if (s == GCW_WALK) {
-            if (unlikely(w->stall != 0))
-                usleep((useconds_t)w->stall * 1000);
+        if (unlikely(w->stall != 0) && s != GCW_DROP)
+            usleep((useconds_t)w->stall * 1000);
+        switch (s) {
+        case GCW_WALK:
             gcw_walk(w);
-            s = GCW_READY;
-        } else {
+            s = w->mem_n != 0 ? GCW_ARM : GCW_READY;
+            break;
+        case GCW_NOTE:
+            gcw_note_all(w);
+            s = GCW_NOTED;
+            break;
+        case GCW_READ:
+            gcw_read_all(w);
+            s = GCW_ASK;
+            break;
+        case GCW_PROVE:
+            gcw_prove(w);
+            s = GCW_PROVEN;
+            break;
+        default:
             gcw_drop(w);
             s = GCW_IDLE;
         }
@@ -1254,93 +1567,360 @@ static void gcw_copy_object(JSRuntime *rt, JSGCReader *w, const GCWSpec *s)
     }
 }
 
-static void gcw_check_edge(JSRuntime *rt, JSGCObjectHeader *c)
+/* A member is used, or what it holds changes without being counted: it has its count again. */
+static inline uint32_t gcw_number(JSGCReader *w, const void *p)
 {
-    JSGCReader *w = rt->gcw;
-    uint32_t k;
+    GCWRec *r = gcw_rec(w, (uintptr_t)p);
+    uint32_t i;
 
-    if (JS_REF_COUNT(c) < GCL_MEMBER)
-        return;
-    k = (uint32_t)JS_REF_COUNT(c) - GCL_MEMBER;
-    if (w->of[k] == w->check_g)
-        w->out[k]--;
+    assert(r != NULL && (r->susp & GCW_BIT(p)));
+    i = gcw_index(r, GCW_BIT(p));
+    assert((w->mem[i] & ~(uintptr_t)7) == (uintptr_t)p);
+    return i;
 }
 
-/* The groups from `a` to before `b`. Those whose members have no references but each other's go to `garbage`, with their counts as they are. */
-static void gcw_check(JSRuntime *rt, uint32_t a, uint32_t b, struct list_head *garbage)
+/* `p` may be named by something in the nursery that counts nothing: it keeps a count until the next reconcile. */
+static void gcw_later(JSRuntime *rt, JSGCObjectHeader *p)
 {
     JSGCReader *w = rt->gcw;
-    JSGCObjectHeader **m = (JSGCObjectHeader **)w->res + w->start[a];
-    uint32_t n = w->start[b] - w->start[a], i, g;
-    uintptr_t t;
 
-    if (n > w->m_cap) {
-        size_t cap = n < GCW_BATCH * 2 ? GCW_BATCH * 2 : n;
-        int32_t *rc = __builtin_malloc(cap * 4), *out = __builtin_malloc(cap * 4);
-        uint32_t *of = __builtin_malloc(cap * 4);
+    JS_REF_COUNT(p)++;
+    if (unlikely(w->hold_n == w->hold_cap) && !gcw_grow(&w->hold, &w->hold_cap, w->hold_n + 1, sizeof(*w->hold)))
+        return;                                 /* no memory: it stays */
+    w->hold[w->hold_n++] = p;
+}
+/* In a reconcile, the nursery empty and the registers pinned. */
+static void gcw_late_free(JSRuntime *rt)
+{
+    JSGCReader *w = rt->gcw;
 
-        if (!rc || !out || !of) {
-            __builtin_free(rc);
-            __builtin_free(out);
-            __builtin_free(of);
+    while (w->hold_n != 0)
+        gcp_unhold(rt, w->hold[--w->hold_n]);
+}
+
+static void gcw_count_back(JSRuntime *rt, JSGCReader *w, uint32_t i)
+{
+    JSGCObjectHeader *p = (JSGCObjectHeader *)(w->mem[i] & ~(uintptr_t)7);
+
+    JS_GC_ENROLLED(p) = 0;
+    JS_REF_COUNT(p) += w->rc[i];
+    if (unlikely(JS_REF_COUNT(p) <= 0))         /* that was the last reference */
+        gcw_later(rt, p);
+}
+static no_inline void gcw_touch(JSRuntime *rt, JSGCObjectHeader *p)
+{
+    JSGCReader *w = rt->gcw;
+    uint32_t i = gcw_number(w, p);
+
+    assert(!(w->committed && w->dead[i]));
+    w->hit[w->hit_n++] = i;
+    w->off[i] = 1;
+    gcw_count_back(rt, w, i);
+}
+
+/* See gcp_gone. */
+static no_inline bool gcw_gone(JSRuntime *rt, const void *p)
+{
+    JSGCReader *w = rt->gcw;
+
+    if (!JS_GC_ENROLLED(p))
+        return w->committed && JS_GC_MARK(p);
+    if (w->committed && w->dead[gcw_number(w, p)])
+        return true;
+    gcw_touch(rt, (JSGCObjectHeader *)p);
+    return false;
+}
+
+static inline void gcw_say(JSGCReader *w, int state)
+{
+    __atomic_store_n(&w->state, state, __ATOMIC_RELEASE);
+    sem_post(&w->wake);
+}
+
+static void gcw_end(JSRuntime *rt, JSGCReader *w);
+
+/* The caches that name shapes by address, and count nothing, forget them. In T0: after it, who takes a member shape from a cache would not be noticed.
+   At the commit: before the memory of one is used again. */
+static void gcw_caches_forget(JSRuntime *rt, const JSGCReader *w)
+{
+    rt->shape_free_epoch += w->has_shapes;
+    rt->shape_obs_epoch += w->has_observed;
+}
+
+/* The counts are taken out, a few at a time. */
+static void gcw_arm(JSRuntime *rt, JSGCReader *w)
+{
+    w->armed = rt->gcw_set = true;
+    for (; w->arm_at < w->mem_n; w->arm_at++) {
+        uintptr_t t = w->mem[w->arm_at];
+        JSGCObjectHeader *p = (JSGCObjectHeader *)(t & ~(uintptr_t)7);
+
+        if ((w->arm_at & 31) == 31 && gcp_over(rt))
             return;
-        }
-        __builtin_free(w->rc);
-        __builtin_free(w->out);
-        __builtin_free(w->of);
-        w->rc = rc;
-        w->out = out;
-        w->of = of;
-        w->m_cap = cap;
-    }
-    for (i = 0, g = a; i < n; i++) {
-        while (i + w->start[a] >= w->start[g + 1])
-            g++;
-        w->of[i] = g;
-        if (i + 12 < n)
-            __builtin_prefetch((uint8_t *)m[i + 12] - 8, 1);
-        t = (uintptr_t)m[i];
-        m[i] = (JSGCObjectHeader *)(t & ~(uintptr_t)7);
-        if (unlikely(!gcw_is_object(rt, t))) {              /* the group is dropped */
-            w->rc[i] = -1;
-            w->out[i] = GCL_MEMBER;
+        if (w->arm_at + 12 < w->mem_n)
+            __builtin_prefetch((void *)((w->mem[w->arm_at + 12] & ~(uintptr_t)7) - 8), 1);
+        if (!gcw_is_object(rt, t) || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_CONTEXT || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_WASM) {      /* those give counts back their own way */
+            w->mem[w->arm_at] = 0;
+            w->off[w->arm_at] = 1;
             continue;
         }
-        w->rc[i] = w->out[i] = JS_REF_COUNT(m[i]);
-        JS_REF_COUNT(m[i]) = GCL_MEMBER + (int32_t)i;
+        if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_SHAPE) {
+            w->has_shapes = true;
+            w->has_observed |= ((JSShape *)p)->aot_observed;
+        }
+        w->rc[w->arm_at] = JS_REF_COUNT(p);
+        JS_REF_COUNT(p) = 0;
+        JS_GC_ENROLLED(p) = 1;
     }
-    for (i = 0; i < n; i++) {
-        if (i + 6 < n)
-            __builtin_prefetch((uint8_t *)m[i + 6] + 56);
-        if (unlikely(w->rc[i] < 0))
-            continue;
-        w->check_g = w->of[i];
-        if (!mark_children_fast(rt, m[i], gcw_check_edge))
-            mark_children(rt, m[i], gcw_check_edge);
-    }
-    for (i = 0; i < n; i++)
-        if (likely(w->rc[i] >= 0))
-            JS_REF_COUNT(m[i]) = w->rc[i];
-    for (i = 0; i < n; ) {
-        uint32_t end = w->start[w->of[i] + 1] - w->start[a], k;
-        bool all = true;
+    w->arm_size = rt->malloc_state.malloc_size;
+    w->arm_t = js_cycles();
+    __atomic_store_n(&w->state, GCW_ARMED, __ATOMIC_RELEASE);
+}
 
-        for (k = i; k < end; k++)
-            all &= w->out[k] == 0;
-        if (!all) {
-            w->refused++;
-            w->refused_n += end - i;
-            i = end;
-            continue;
+/* Whether a class has a mark function of the host. It may move a reference from one of its objects to another without telling anybody: all are copied in one stop. */
+static inline bool gcw_of_host(JSRuntime *rt, const GCWSpec *s)
+{
+    const JSObject *p = (const JSObject *)(s->p & ~(uintptr_t)7);
+
+    return JS_GC_TYPE(&p->header) == JS_GC_OBJ_TYPE_JS_OBJECT && p->class_id >= JS_CLASS_INIT_COUNT && rt->class_array[p->class_id].gc_mark != NULL;
+}
+/* T0', and what only this thread can read of the members. Those that were touched are refused in any case. */
+static void gcw_copy_members(JSRuntime *rt, JSGCReader *w)
+{
+    size_t i;
+
+    if (w->spec_at == 0) {
+        w->held_n = 0;
+        for (i = 0; i < w->spec_n; i++)
+            if (JS_GC_ENROLLED((void *)(w->spec[i].p & ~(uintptr_t)7)) && gcw_of_host(rt, &w->spec[i])) {
+                gcw_copy_object(rt, w, &w->spec[i]);
+                w->spec[i].p = 0;
+            }
+    }
+    for (; w->spec_at < w->spec_n; w->spec_at++) {
+        void *p = (void *)(w->spec[w->spec_at].p & ~(uintptr_t)7);
+
+        if ((w->spec_at & 15) == 15 && gcp_over(rt))
+            return;
+        if (p != NULL && JS_GC_ENROLLED(p))
+            gcw_copy_object(rt, w, &w->spec[w->spec_at]);
+    }
+    w->copied += w->spec_n;
+    w->spec_at = 0;
+    gcw_say(w, GCW_READ);
+}
+
+/* For tests: the references that the dead have to each other are counted anew. */
+static int32_t *gcw_left_over;
+static void gcw_check_edge(JSRuntime *rt, JSGCObjectHeader *c)
+{
+    if (JS_GC_ENROLLED(c)) {
+        uint32_t i = gcw_number(rt->gcw, c);
+
+        if (rt->gcw->dead[i])
+            gcw_left_over[i]--;
+    }
+}
+static no_inline void gcw_check(JSRuntime *rt, JSGCReader *w)
+{
+    uint32_t i, bad = 0;
+
+    gcw_left_over = __builtin_malloc((size_t)w->mem_n * 4);
+    memcpy(gcw_left_over, w->rc, (size_t)w->mem_n * 4);
+    for (i = 0; i < w->mem_n; i++)
+        if (w->dead[i])
+            mark_children(rt, (JSGCObjectHeader *)(w->mem[i] & ~(uintptr_t)7), gcw_check_edge);
+    for (i = 0; i < w->mem_n; i++) {
+        JSGCObjectHeader *p = (JSGCObjectHeader *)(w->mem[i] & ~(uintptr_t)7);
+
+        if (w->dead[i] && (gcw_left_over[i] != 0 || JS_REF_COUNT(p) != 0) && bad++ < 10)
+            fprintf(stderr, "gc thread: %p (type %d class %d) was proven dead, had %d counts, %d are not explained, %d are new\n", (void *)p, (int)JS_GC_TYPE(p),
+                    JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT ? ((JSObject *)p)->class_id : -1, w->rc[i], gcw_left_over[i], JS_REF_COUNT(p));
+    }
+    if (bad != 0)
+        abort();
+    __builtin_free(gcw_left_over);
+}
+
+/* The dead are known, if what was touched since the reader was told is left out, with all that it reaches among them: what stays is named by the dead alone. If
+   that is much, the reader does it and is asked again. */
+static void gcw_commit(JSRuntime *rt, JSGCReader *w)
+{
+    uint64_t t = js_cycles();
+    uint32_t i, n = 0;
+
+    for (; w->hit_t2 < w->hit_n; w->hit_t2++)
+        if (w->dead[w->hit[w->hit_t2]]) {
+            w->dead[w->hit[w->hit_t2]] = 0;
+            gcw_push32(w, w->hit[w->hit_t2]);
         }
-        w->found += end - i;
-        for (; i < end; i++) {
-            JS_GC_MARK(m[i]) = 1;
-            if (JS_GC_TYPE(m[i]) == JS_GC_OBJ_TYPE_JS_OBJECT)
-                ((JSObject *)m[i])->gc_cut = 0;
-            list_del(&m[i]->link);
-            list_add_tail(&m[i]->link, garbage);
+    if (!gcw_leave_out(w, w->asks < 3 ? GCW_LEAVE : SIZE_MAX)) {
+        w->asks++;
+        w->asked++;
+        gcw_say(w, GCW_PROVE);
+        return;
+    }
+    if (w->failed)
+        return;                                 /* no memory: the next step lets the members go */
+    if (unlikely(w->check)) {
+        gcw_check(rt, w);
+        for (i = 0; i < w->mem_n; i++)
+            n += w->dead[i];
+        w->checked += n;
+    }
+    gcw_caches_forget(rt, w);
+    w->committed = true;
+    w->arm_at = 0;
+    w->carry_size = rt->malloc_state.malloc_size;
+    w->commits++;
+    __atomic_store_n(&w->state, GCW_CARRY, __ATOMIC_RELEASE);
+    if (js_cycles() - t > w->commit_most)
+        w->commit_most = js_cycles() - t;
+}
+
+/* The dead go to the list of the garbage and the others get their counts back; then the garbage is freed. No register is pinned and the nursery is not empty: what
+   loses its last reference and is no garbage waits for the next reconcile (js_free_value_rt_slow, free_var_ref, js_shape_wait). */
+static void gcw_carry(JSRuntime *rt, JSGCReader *w)
+{
+    uint64_t t = js_cycles();
+    size_t had = rt->malloc_state.malloc_size;
+
+    if (w->committed) {
+        for (; w->arm_at < w->mem_n; w->arm_at++) {
+            uint32_t i = w->arm_at;
+            JSGCObjectHeader *p = (JSGCObjectHeader *)(w->mem[i] & ~(uintptr_t)7);
+
+            if ((i & 31) == 31 && gcp_over(rt)) {
+                w->work[2] += js_cycles() - t;
+                return;
+            }
+            if (i + 12 < w->mem_n && !w->off[i + 12])
+                __builtin_prefetch((void *)((w->mem[i + 12] & ~(uintptr_t)7) - 8), 1);
+            if (w->off[i])
+                continue;                       /* it was used, and may be freed by now */
+            if (!w->dead[i]) {
+                w->off[i] = 1;
+                gcw_count_back(rt, w, i);
+                w->refused_n++;
+                continue;
+            }
+            assert(JS_REF_COUNT(p) == 0);
+            JS_REF_COUNT(p) = w->rc[i];
+            JS_GC_ENROLLED(p) = 0;
+            JS_GC_MARK(p) = 1;
+            if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT)
+                ((JSObject *)p)->gc_cut = 0;
+            list_del(&p->link);
+            list_add_tail(&p->link, &rt->gcp.garbage);
+            w->found++;
         }
+        w->armed = w->committed = rt->gcw_set = false;
+        rt->gcp.phase = GCP_FREE;
+    }
+    rt->gcp.more = true;                        /* js_free_shape0 asks */
+    rt->gcw_carry = true;
+    gcp_free(rt);
+    rt->gcw_carry = false;
+    if (had > rt->malloc_state.malloc_size)
+        w->freed += had - rt->malloc_state.malloc_size;
+    w->work[2] += js_cycles() - t;
+    if (rt->gcp.phase == GCP_IDLE) {
+        js_arena_trim(rt);
+        gcw_end(rt, w);
+    }
+}
+
+/* The members have their counts again and the walk ends; or, when the dead are known already, they are all freed now. For whoever reads counts or collects by
+   itself: a full collection, the end of the runtime, a snapshot of the heap. */
+void js_gc_let_go(JSRuntime *rt)
+{
+    JSGCReader *w = rt->gcw;
+    uint32_t i;
+    int s;
+
+    if (w == NULL)
+        return;
+    s = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
+    if (s == GCW_CARRY) {
+        uint64_t end = rt->gcp.deadline;
+
+        if (rt->gcw_carry)
+            return;                             /* it is asked for by what is being freed */
+        rt->gcp.deadline = UINT64_MAX;
+        while (__atomic_load_n(&w->state, __ATOMIC_ACQUIRE) == GCW_CARRY)
+            gcw_carry(rt, w);
+        rt->gcp.deadline = end;
+        return;
+    }
+    if (!w->armed)
+        return;
+    for (i = 0; i < w->arm_at; i++)
+        if (!w->off[i]) {
+            w->off[i] = 1;
+            gcw_count_back(rt, w, i);
+        }
+    w->armed = rt->gcw_set = false;
+    w->let_go++;
+    __atomic_store_n(&w->cancel, 1, __ATOMIC_RELEASE);
+    if (s != GCW_NOTE && s != GCW_READ && s != GCW_PROVE)
+        gcw_end(rt, w);
+}
+
+/* What the JS thread has to do for the reader at a poll. */
+static void gcw_step(JSRuntime *rt)
+{
+    JSGCReader *w = rt->gcw;
+    int s = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
+    uint64_t t = js_cycles();
+
+    if (s == GCW_CARRY) {
+        /* While what is dead waits, the heap does not grow: a piece gives back twice what came since the last one, but ends after four times its time. */
+        size_t size = rt->malloc_state.malloc_size, grown = size > w->carry_size ? size - w->carry_size : 0;
+        uint32_t k;
+
+        gcw_carry(rt, w);
+        for (k = 0; k < 3 && gcw_frees(rt) && size < rt->malloc_state.malloc_size + 2 * grown; k++) {
+            rt->gcp.deadline = js_cycles() + rt->gcp.slice;
+            gcw_carry(rt, w);
+        }
+        w->carry_size = rt->malloc_state.malloc_size;
+        return;
+    }
+    if (s == GCW_COPY) {
+        gcw_copy_some(rt);
+        return;
+    }
+    if (s != GCW_READY && s != GCW_ARM && s != GCW_NOTED && s != GCW_ASK && s != GCW_PROVEN)
+        return;
+    if (s == GCW_READY || w->failed || __atomic_load_n(&w->cancel, __ATOMIC_RELAXED)) {
+        if (w->armed)
+            js_gc_let_go(rt);
+        else
+            gcw_end(rt, w);
+        return;
+    }
+    switch (s) {
+    case GCW_ARM:
+        if (!w->armed) {
+            w->suggested += w->mem_n;
+            if (t - w->t0 > w->walk_most)
+                w->walk_most = t - w->t0;
+        }
+        gcw_arm(rt, w);
+        w->work[1] += js_cycles() - t;
+        break;
+    case GCW_NOTED:
+        gcw_copy_members(rt, w);
+        w->work[0] += js_cycles() - t;
+        break;
+    case GCW_ASK:
+        w->hit_t2 = w->hit_n;
+        gcw_say(w, GCW_PROVE);
+        break;
+    default:
+        gcw_commit(rt, w);
+        w->work[1] += js_cycles() - t;
+        break;
     }
 }
 
@@ -1411,7 +1991,9 @@ static no_inline void gcw_begin(JSRuntime *rt, JSGCReader *w)
     w->nursery = rt->nursery;
     w->chunks = rt->nursery != NULL ? JS_RELAXED_LOAD(y_region_next) : 0;
     w->held_n = w->spec_at = w->freed = 0;
-    w->group_at = 0;
+    w->arm_at = w->hit_n = w->hit_t2 = 0;
+    w->asks = 0;
+    w->armed = w->committed = w->has_shapes = w->has_observed = false;
     w->t0 = w->beat_t = w->beat_look = js_cycles();
     w->beat_seen = __atomic_load_n(&w->beat, __ATOMIC_RELAXED);
     w->size0 = rt->malloc_state.malloc_size;
@@ -1436,17 +2018,31 @@ static void gcw_end(JSRuntime *rt, JSGCReader *w)
        all of it in a program that only grows. */
     w->base = now > live && w->size0 != 0 ? live + (size_t)((double)(now - live) * (double)live / (double)w->size0) : now;
     js_gc_limit_alive(rt, w->base);
-    __atomic_store_n(&w->state, GCW_DROP, __ATOMIC_RELEASE);
-    sem_post(&w->wake);
+    gcw_say(w, GCW_DROP);
 }
 
-/* Whether the JS thread has something to do for it. */
+/* Whether the JS thread has something to do for it at a poll. */
+static bool gcw_polls(JSRuntime *rt)
+{
+    JSGCReader *w = rt->gcw;
+
+    switch (w != NULL ? __atomic_load_n(&w->state, __ATOMIC_ACQUIRE) : GCW_IDLE) {
+    case GCW_COPY:
+        return !__atomic_load_n(&w->cancel, __ATOMIC_RELAXED);
+    case GCW_READY: case GCW_ARM: case GCW_NOTED: case GCW_ASK: case GCW_PROVEN: case GCW_CARRY:
+        return true;
+    default:
+        return false;
+    }
+}
+/* The same, or the members are armed and wait for a reconcile. One comes by itself when the nursery is full. It is not waited for longer than 10 ms, or than the
+   heap has grown by a sixteenth: each one empties the nursery, and what is in it and dies a little later is garbage that only a walk finds. */
 static bool gcw_open(JSRuntime *rt)
 {
     JSGCReader *w = rt->gcw;
-    int s = w != NULL ? __atomic_load_n(&w->state, __ATOMIC_ACQUIRE) : GCW_IDLE;
 
-    return s == GCW_READY || (s == GCW_COPY && !__atomic_load_n(&w->cancel, __ATOMIC_RELAXED));
+    return gcw_polls(rt) || (w != NULL && __atomic_load_n(&w->state, __ATOMIC_RELAXED) == GCW_ARMED &&
+                             (js_cycles() - w->arm_t > 30000000 || rt->malloc_state.malloc_size > w->arm_size + (w->arm_size >> 4)));
 }
 
 /* The size of the heap at which the next walk begins. */
@@ -1527,10 +2123,7 @@ static void gcw_copy_some(JSRuntime *rt)
     sem_post(&w->wake);
 }
 
-static bool gcw_copies(JSRuntime *rt)
-{
-    return rt->gcw != NULL && __atomic_load_n(&rt->gcw->state, __ATOMIC_ACQUIRE) == GCW_COPY && !__atomic_load_n(&rt->gcw->cancel, __ATOMIC_RELAXED);
-}
+static bool gcw_frees(JSRuntime *rt) { return rt->gcw != NULL && __atomic_load_n(&rt->gcw->state, __ATOMIC_RELAXED) == GCW_CARRY; }
 /* The whole heap was collected in one stop: so much is alive. */
 static void gcw_collected(JSRuntime *rt)
 {
@@ -1555,6 +2148,7 @@ static void gcw_in_reconcile(JSRuntime *rt)
     int state;
     size_t size = rt->malloc_state.malloc_size;
 
+    gcw_late_free(rt);
     if (w->kept_now > w->kept_most)
         w->kept_most = w->kept_now;
     state = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);       /* once: it changes at any time */
@@ -1572,66 +2166,23 @@ static void gcw_in_reconcile(JSRuntime *rt)
         if (gcp_able(rt) && !rt->gc_deferred && !w->late && (size > gcw_next(w) || gcp_check_on > 0))
             gcw_begin(rt, w);
         break;
-    case GCW_READY: {
-        struct list_head garbage, parked;
-        uint64_t t = js_cycles(), t1;
-        size_t had;
-        uint32_t a, b;
-
-        if (w->t0 != 0) {                       /* the first time after the walk */
-            w->last_n = w->groups != 0 ? w->start[w->groups] : 0;
-            w->suggested += w->last_n;
-            if (js_cycles() - w->t0 > w->walk_most)
-                w->walk_most = js_cycles() - w->t0;
-            if (w->t_seen < w->t0)              /* nothing was copied */
-                w->took[0] += w->t_done - w->t0;
-            else
-                w->took[3] += w->t_done - w->t_seen;
-            w->t_seen = js_cycles();
-            w->took[4] += w->t_seen - w->t_done;
-            w->t0 = 0;
-        }
-        init_list_head(&parked);
-        list_splice_tail_init(&rt->gc_zero_ref_count_list, &parked);
-        for (a = w->group_at; a < w->groups; a = b) {   /* one batch at least */
-            for (b = a + 1; b < w->groups && w->start[b + 1] - w->start[a] <= GCW_BATCH; b++);
-            init_list_head(&garbage);
-            gcw_check(rt, a, b, &garbage);
-            t1 = js_cycles();
-            w->work[1] += t1 - t;
-            init_list_head(&rt->tmp_obj_list);
-            init_list_head(&rt->tmp_pure_list);
-            init_list_head(&rt->gc_shape_list);
-            list_splice_tail_init(&garbage, &rt->tmp_obj_list);
-            had = rt->malloc_state.malloc_size;
-            rt->gcw_frees = true;
-            gc_free_cycles(rt);
-            rt->gcw_frees = false;
-            if (had > rt->malloc_state.malloc_size)
-                w->freed += had - rt->malloc_state.malloc_size;
-            t = js_cycles();
-            w->work[2] += t - t1;
-            w->group_at = b;
-            if (gcp_over(rt))
-                break;
-        }
-        list_splice_tail_init(&parked, &rt->gc_zero_ref_count_list);
-        if (w->group_at >= w->groups) {
-            js_arena_trim(rt);
-            w->took[5] += js_cycles() - w->t_seen;
-            gcw_end(rt, w);
+    case GCW_ARMED:                             /* T0 */
+        if (w->failed || __atomic_load_n(&w->cancel, __ATOMIC_RELAXED))
+            js_gc_let_go(rt);
+        else {
+            gcw_caches_forget(rt, w);
+            gcw_say(w, GCW_NOTE);
         }
         break;
-    }
+    case GCW_READY: case GCW_ARM: case GCW_NOTED: case GCW_ASK: case GCW_PROVEN: case GCW_CARRY:
     case GCW_DROP:
         break;
     default:
 #ifdef QJS_GC_READ_RACE
         usleep(300);
 #endif
-        if (state == GCW_COPY && !__atomic_load_n(&w->cancel, __ATOMIC_RELAXED)) {
-            gcw_copy_some(rt);
-        } else if (gcw_overdue(rt, w)) {
+        if (gcw_overdue(rt, w)) {
+            js_gc_let_go(rt);
             w->late = true;
             w->given_up++;
             w->given_row++;
@@ -1646,12 +2197,11 @@ static void gcw_stats(JSRuntime *rt)
 {
     JSGCReader *w = rt->gcw;
 
-    fprintf(stderr, "gc thread: walks %" PRIu64 " looked %" PRIu64 " garbage %" PRIu64 " suggested %" PRIu64 " refused %" PRIu64 "/%" PRIu64 " copied %" PRIu64
+    fprintf(stderr, "gc thread: walks %" PRIu64 " looked %" PRIu64 " garbage %" PRIu64 " suggested %" PRIu64 " given back %" PRIu64 " touched last %u copied %" PRIu64
             " longest walk %.1f ms kept %zu KB, reader Mcycles %.0f, learned %zu (+%" PRIu64 " -%" PRIu64 ") given up %" PRIu64 " tables %zu KB, suspects %" PRIu64 "\n",
-            w->walks, w->looked, w->found, w->suggested, w->refused, w->refused_n, w->copied, (double)w->walk_most / 3e6, w->kept_most >> 10, (double)__atomic_load_n(&w->cycles, __ATOMIC_RELAXED) / 1e6, (size_t)w->told.learned, w->told.learned_new, w->told.forgotten, w->given_up, (size_t)w->told.table_most >> 10, w->told.suspects);
-    if (w->walks != 0)
-        fprintf(stderr, "gc thread ms a walk: walk %.1f unseen %.1f copy %.1f rest %.1f unseen %.1f free %.1f\n", w->took[0] / 3e6 / w->walks, w->took[1] / 3e6 / w->walks,
-                w->took[2] / 3e6 / w->walks, w->took[3] / 3e6 / w->walks, w->took[4] / 3e6 / w->walks, w->took[5] / 3e6 / w->walks);
+            w->walks, w->looked, w->found, w->suggested, w->refused_n, w->hit_n, w->copied, (double)w->walk_most / 3e6, w->kept_most >> 10, (double)__atomic_load_n(&w->cycles, __ATOMIC_RELAXED) / 1e6, (size_t)w->told.learned, w->told.learned_new, w->told.forgotten, w->given_up, (size_t)w->told.table_most >> 10, w->told.suspects);
+    fprintf(stderr, "gc thread: commits %" PRIu64 " (longest %.3f ms), asked again %" PRIu64 ", let go %" PRIu64 ", checked %" PRIu64 " dead\n", w->commits, (double)w->commit_most / 3e6,
+            w->asked, w->let_go, w->checked);
     fprintf(stderr, "gc thread JS Mcycles: copy %.0f check %.0f free %.0f; copied by class", w->work[0] / 1e6, w->work[1] / 1e6, w->work[2] / 1e6);
     for (int i = 0; i < 256; i++)
         if (w->by_class[i] * 50ull > w->copied)
@@ -1684,12 +2234,16 @@ int JS_SetGCReader(JSRuntime *rt, int grow)
     w->grow = grow;
     w->floor = js_env("QJS_GC_READ_MB") ? atoi(js_env("QJS_GC_READ_MB")) : 8;
     w->stall = js_env("QJS_GC_READ_STALL") ? atoi(js_env("QJS_GC_READ_STALL")) : 0;
+    w->read_all = js_env("QJS_GC_READ_ALL") ? (uint8_t)atoi(js_env("QJS_GC_READ_ALL")) : 0;
+    w->check = js_env("QJS_GC_READ_CHECK") != NULL;
     w->refs = 1;
     if (sem_init(&w->wake, 0, 0) != 0) {
         __builtin_free(w);
         return -1;
     }
 #ifdef QJS_GC_TRACE
+    if (js_env("QJS_GC_NOHOOK"))
+        gc_nohook = atoi(js_env("QJS_GC_NOHOOK"));
     if (js_env("QJS_GC_STATS")) {
         gc_stat_init();
         gcw_last = rt;
@@ -1768,7 +2322,7 @@ static void gcw_settle(JSRuntime *rt)
             js_drc_reconcile_locked(rt);
             js_drc_unpin(rt);
         }
-        fprintf(stderr, "gc settle: walk %d looked at %zu, reached %zu, learned %zu, suggested %u, freed %d\n", i, (size_t)w->walk_all, w->seen, w->learned_n, w->last_n, (int)(w->found - found));
+        fprintf(stderr, "gc settle: walk %d looked at %zu, reached %zu, learned %zu, suggested in all %u, freed %d\n", i, (size_t)w->walk_all, w->seen, w->learned_n, (uint32_t)w->suggested, (int)(w->found - found));
         none = w->found == found ? none + 1 : 0;
     }
     if (none < 3)
