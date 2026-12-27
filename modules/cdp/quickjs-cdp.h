@@ -124,11 +124,14 @@ void qjs_cdp_console_message_in(
 
 /* Tells the agent a script was loaded, so it can answer Debugger.scriptParsed
    and resolve breakpoints set against `url`. Call after evaluating each script.
-   JS thread only. */
-void qjs_cdp_script_loaded(
+   The answer is the script's number: of a script with this name and text that
+   the engine has announced in this context the frontends are not told again, and
+   the number is the one they know. 0: the agent does not know the context. JS
+   thread only. */
+uint32_t qjs_cdp_script_loaded(
     QJSCDPAgent *agent, const char *url, const char *source);
 /* The same for a script of `ctx`. */
-void qjs_cdp_script_loaded_in(
+uint32_t qjs_cdp_script_loaded_in(
     QJSCDPAgent *agent, JSContext *ctx, const char *url, const char *source);
 
 /* Everything a replacement agent needs to carry on where this one left off:

@@ -958,10 +958,14 @@ static JSValue on_settled(
       json_free(r);
       send_error(s, id, error);
     } else {
+      /* a console keeps the place where it was thrown, if a debugger was there to see it */
+      const Context *c = context_of(agent, ctx);
+      bool seen = false;
+      if (repl && !silent && c) EACH_SESSION(d, agent, c->group) seen |= d->debugger_enabled;
       json_set(r, "result", o);
       json_set(
           r, "exceptionDetails",
-          exception_details(s, ctx, v, group, text ? text : "", !repl || silent, true));
+          exception_details(s, ctx, v, group, text ? text : "", !seen, true));
       send_result(s, id, r);
     }
     free(text);
@@ -1291,7 +1295,7 @@ static void put_value_text(
     int64_t n = 0;
     JS_GetLength(ctx, v, &n);
     if (n > 10000 || depth > 32) return;
-    for (int64_t i = 0; i < n; i++) {
+    for (int64_t i = 0; i < n && !is_ending(agent); i++) {
       JSValue e = JS_GetPropertyInt64(ctx, v, i);
       if (i) dbuf_putc(b, ',');
       if (JS_IsException(e)) drop_exception(ctx);

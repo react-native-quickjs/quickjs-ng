@@ -2128,6 +2128,19 @@ JSValue JS_GetDebugFunctionText(JSContext *ctx, JSValueConst f)
 
 JSValue JS_ConvertDebugFormat(JSContext *ctx, JSValueConst v, char specifier)
 {
+    if (JS_IsObject(v)) {
+        /* it can run code of the program, whose stacks show the function that converts */
+        JSValue f = specifier == 's' ? JS_NewCFunction2(ctx, js_string_constructor, "String", 1, JS_CFUNC_constructor_or_func, 0) :
+            specifier == 'f' ? JS_NewCFunction(ctx, js_parseFloat, "parseFloat", 1) : JS_NewCFunction(ctx, js_parseInt, "parseInt", 2);
+        JSValueConst args[2] = { v, js_int32(10) };
+        JSValue r;
+
+        if (JS_IsException(f))
+            return f;
+        r = JS_Call(ctx, f, JS_UNDEFINED, specifier == 's' || specifier == 'f' ? 1 : 2, args);
+        JS_FreeValue(ctx, f);
+        return r;
+    }
     if (specifier == 's')
         return js_string_constructor(ctx, JS_UNDEFINED, 1, &v);
     if (JS_IsSymbol(v))
@@ -4202,4 +4215,21 @@ static JSValue JS_PRINTF_FORMAT_ATTR(2, 3) insp_throw_eval_error(JSContext *ctx,
     return v;
 }
 
-JSValue JS_ThrowSideEffect(JSContext *ctx) { return insp_throw_eval_error(ctx, "Possible side-effect in debug-evaluate"); }
+#if QJS_EMBED
+static void js_plain_error_stack(JSContext *ctx, JSValueConst error);
+#endif
+
+JSValue JS_ThrowSideEffect(JSContext *ctx)
+{
+    insp_throw_eval_error(ctx, "Possible side-effect in debug-evaluate");
+#if QJS_EMBED
+    {
+        JSValue e = JS_GetException(ctx);
+
+        js_plain_error_stack(ctx, e);
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_Throw(ctx, e);
+    }
+#endif
+    return JS_EXCEPTION;
+}

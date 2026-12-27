@@ -197,7 +197,6 @@ static JSObject *js_awaiting(JSObject *promise, JSAsyncFunctionData **waiter, in
     return js_promise_of(e->argv[JR_RESOLVE]);
 }
 
-/* The frames, innermost first. With `skip` the first one is left out; with `filter` all up to that function are. NULL: no memory */
 static bool js_is_text(JSContext *ctx, JSValueConst v, const char *text)
 {
     const char *s = JS_IsString(v) ? JS_ToCString(ctx, v) : NULL;
@@ -207,6 +206,7 @@ static bool js_is_text(JSContext *ctx, JSValueConst v, const char *text)
     return is;
 }
 
+/* The frames, innermost first. With `skip` the first one is left out; with `filter` all up to that function are. NULL: no memory */
 static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueConst filter, bool skip, bool async)
 {
     JSRuntime *rt = ctx->rt;
@@ -463,7 +463,7 @@ static JSValue js_tag_or_constructor(JSContext *ctx, JSObject *p)
 /* A builtin does not note its receiver: the class or object that has this function stands for it. */
 static JSValue js_builtin_type_name(JSContext *ctx, JSValueConst func)
 {
-    static const char *const spaces[] = { "JSON", "Math", "Reflect", "Atomics", "Intl", "WebAssembly" };
+    static const char *const spaces[] = { "JSON", "Math", "Reflect", "Atomics", "Intl", "WebAssembly", "console" };
     JSObject *f = JS_VALUE_GET_OBJ(func), *p;
     JSContext *realm = f->class_id == JS_CLASS_C_FUNCTION ? f->u.cfunc.realm : NULL;
     JSValue name = JS_UNDEFINED;
@@ -787,6 +787,19 @@ static JSValue js_embed_error_stack(JSContext *ctx, JSValueConst error)
     }
     return js_dup(esd->text);
 }
+
+#if JS_ENABLE_DEBUGGER
+/* Makes the text of an error that the program has not made: Error.prepareStackTrace is not asked. */
+static void js_plain_error_stack(JSContext *ctx, JSValueConst error)
+{
+    JSRuntime *rt = ctx->rt;
+    const bool building = rt->in_build_stack_trace;
+
+    rt->in_build_stack_trace = true;
+    JS_FreeValue(ctx, js_embed_error_stack(ctx, error));
+    rt->in_build_stack_trace = building;
+}
+#endif
 
 /* ---- the name of what was called ---- */
 

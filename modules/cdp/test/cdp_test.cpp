@@ -266,6 +266,53 @@ TEST_F(CDPTest, ScriptParsedIsAnnouncedAndTheSourceComesBack) {
   EXPECT_NE(find(R"J("id":2)J").find("var x = 1"), std::string::npos);
 }
 
+TEST_F(CDPTest, AScriptThatTheEngineAnnouncedIsNotAnnouncedAgain) {
+  send(R"J({"id":1,"method":"Debugger.enable"})J");
+  const char source[] = "var once = 1;";
+  JS_FreeValue(ctx_, JS_Eval(ctx_, source, strlen(source), "once.js", JS_EVAL_TYPE_GLOBAL));
+  const std::string script = scriptId(find("Debugger.scriptParsed"));
+  ASSERT_FALSE(script.empty());
+  sent_.clear();
+  EXPECT_EQ(std::to_string(qjs_cdp_script_loaded(agent_, "once.js", source)), script);
+  EXPECT_TRUE(find("Debugger.scriptParsed").empty());
+
+  // another text under that name is another script, and that one is known from then on
+  const uint32_t other = qjs_cdp_script_loaded(agent_, "once.js", "var once = 2;");
+  EXPECT_EQ(std::to_string(other), scriptId(find("Debugger.scriptParsed")));
+  EXPECT_NE(std::to_string(other), script);
+  sent_.clear();
+  EXPECT_EQ(qjs_cdp_script_loaded(agent_, "once.js", "var once = 2;"), other);
+  EXPECT_TRUE(find("Debugger.scriptParsed").empty());
+}
+
+// The engine notes where a script with a sourceURL starts, and forgets that with the script.
+TEST_F(CDPTest, AFunctionKeepsItsPlaceWhenManyScriptsCameAndWent) {
+  auto run = [this](const std::string &source) {
+    JSEvalOptions options = {};
+    options.version = JS_EVAL_OPTIONS_VERSION;
+    options.eval_flags = JS_EVAL_TYPE_GLOBAL;
+    options.filename = "many.js";
+    options.line_num = 10;
+    return JS_Eval2(ctx_, source.c_str(), source.size(), &options);
+  };
+  const JSValue f = run("(function f() { return new Error().stack })\n//# sourceURL=kept.js");
+  ASSERT_TRUE(JS_IsFunction(ctx_, f));
+  auto stack = [&] {
+    JSValue v = JS_Call(ctx_, f, JS_UNDEFINED, 0, nullptr);
+    const char *text = JS_ToCString(ctx_, v);
+    std::string out = text ? text : "";
+    JS_FreeCString(ctx_, text);
+    JS_FreeValue(ctx_, v);
+    return out;
+  };
+  const std::string before = stack();
+  EXPECT_NE(before.find("kept.js:"), std::string::npos);
+  for (int i = 0; i < 5000; i++)
+    JS_FreeValue(ctx_, run("(() => " + std::to_string(i) + ")\n//# sourceURL=gone.js"));
+  EXPECT_EQ(stack(), before);
+  JS_FreeValue(ctx_, f);
+}
+
 TEST_F(CDPTest, ABreakpointSetBeforeItsScriptResolvesWhenTheScriptArrives) {
   send(R"J({"id":1,"method":"Debugger.enable"})J");
   send(
