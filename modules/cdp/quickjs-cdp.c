@@ -94,8 +94,11 @@ typedef struct Context {
   struct Context *next_gone;
   int id, group;
   char *name, *origin, *unique, *aux;
-  JSValue last; /* what the console of `last_session` showed last */
-  int last_session;
+  struct Shown {
+    int session;
+    JSValue value;
+  } *last; /* what the console of each session showed last */
+  int nlast;
   Json *counters; /* of console.count() and console.time() */
 } Context;
 
@@ -691,7 +694,8 @@ QJSCDPAgent *qjs_cdp_new_agent(JSRuntime *rt, const QJSCDPClient *client) {
 }
 
 static void free_context(QJSCDPAgent *agent, Context *c) {
-  JS_FreeValueRT(agent->rt, c->last);
+  for (int i = 0; i < c->nlast; i++) JS_FreeValueRT(agent->rt, c->last[i].value);
+  free(c->last);
   json_free(c->counters);
   free(c->name);
   free(c->origin);
@@ -726,7 +730,6 @@ int qjs_cdp_context_created(
   c->origin = copy_string(info->origin ? info->origin : "");
   c->aux = info->aux_data ? copy_string(info->aux_data) : NULL;
   c->unique = text_format("%lld.%lld", agent->isolate_id, ++last_unique);
-  c->last = JS_UNDEFINED;
   c->counters = json_object();
   if (JS_IsUndefined(agent->kind_key)) {
     agent->kind_key = JS_NewPrivateSymbol(ctx, "kind");
@@ -1009,6 +1012,7 @@ static void close_session(Session *s) {
     if (w->session == s) waiting_done(w);
   }
   while (s->nobjs) forget_object(s, s->nobjs - 1);
+  forget_shown(s);
   forget_inspected(s);
   for (int i = 0; i < s->ncompiled; i++) {
     JS_FreeValueRT(agent->rt, s->compiled[i].func);

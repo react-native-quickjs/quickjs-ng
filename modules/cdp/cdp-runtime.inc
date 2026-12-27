@@ -174,15 +174,34 @@ static void forget_object(Session *s, int i) {
   JS_FreeContext(o.ctx);
 }
 
+/* Keeps `v`, or nothing if that is JS_UNDEFINED, as the $_ of the session. */
+static void set_shown(Session *s, Context *c, JSValueConst v) {
+  int i = 0;
+  while (i < c->nlast && c->last[i].session != s->number) i++;
+  if (i == c->nlast) {
+    if (JS_IsUndefined(v) || !grow(&c->last, c->nlast, sizeof(*c->last))) return;
+    c->last[c->nlast++] = (struct Shown){s->number, JS_UNDEFINED};
+  }
+  JSValue old = c->last[i].value;
+  c->last[i].value = JS_DupValue(c->ctx, v);
+  if (JS_IsUndefined(v)) c->last[i] = c->last[--c->nlast];
+  JS_FreeValue(c->ctx, old);
+}
+
+static JSValue shown_last(const Session *s, const Context *c) {
+  for (int i = 0; i < c->nlast; i++)
+    if (c->last[i].session == s->number) return JS_DupValue(c->ctx, c->last[i].value);
+  return JS_UNDEFINED;
+}
+
+static void forget_shown(Session *s) {
+  for (int i = 0; i < s->agent->ncontexts; i++) set_shown(s, s->agent->contexts[i], JS_UNDEFINED);
+}
+
+static void release_promise(Waiting *w);
+
 static void release_group(Session *s, const char *group) {
-  if (strcmp(group, "console") == 0)
-    for (int i = 0; i < s->agent->ncontexts; i++) {
-      Context *c = s->agent->contexts[i];
-      JSValue v = c->last;
-      if (c->last_session != s->number) continue;
-      c->last = JS_UNDEFINED;
-      JS_FreeValue(c->ctx, v);
-    }
+  if (strcmp(group, "console") == 0) forget_shown(s);
   if (!*group) return;
   for (int i = s->nobjs - 1; i >= 0; i--)
     if (i < s->nobjs && s->objs[i].group &&
@@ -626,12 +645,7 @@ static void send_evaluation(
       send_error(s, id, error);
   } else {
     Context *c = context_of(agent, ctx);
-    if (c && group && strcmp(group, "console") == 0) {
-      JSValue old = c->last;
-      c->last = JS_DupValue(ctx, v);
-      c->last_session = s->number;
-      JS_FreeValue(ctx, old);
-    }
+    if (c && group && strcmp(group, "console") == 0) set_shown(s, c, v);
     r = json_object();
     json_set(r, "result", o);
     send_result(s, id, r);
@@ -1644,8 +1658,7 @@ static JSValue run_command(
     }
     case CMD_LAST:
       if (argc > 0) return JS_UNDEFINED;
-      return c->last_session == s->number ? JS_DupValue(ctx, c->last)
-                                          : JS_UNDEFINED;
+      return shown_last(s, c);
     default: {
       const int k = which - CMD_NODE0;
       if (k < s->ninspected && s->inspected_ctx[k] == ctx)
