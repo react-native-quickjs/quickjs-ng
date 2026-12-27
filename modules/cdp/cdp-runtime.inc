@@ -2315,7 +2315,9 @@ static void runtime_call_function_on(Session *s, int id, const Json *params) {
   for (const Json *a = list ? list->first : NULL; a && argc < 256;
        a = a->next, argc++)
     if (!call_argument(s, id, ctx, a, &args[argc])) goto done;
-  source = text_format("(%s\n)", text); /* it can end in a comment */
+  /* the text is that of V8, but for one that can end in a comment */
+  const char *last = strrchr(text, '\n');
+  source = text_format(strstr(last ? last : text, "//") ? "(%s\n)" : "(%s)", text);
   if (no_effect) begin_quiet(agent);
   fn = JS_Eval(ctx, source, strlen(source), "", JS_EVAL_TYPE_GLOBAL);
   if (JS_IsException(fn)) {
