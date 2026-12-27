@@ -4183,6 +4183,8 @@ static int jh_poll(JSContext *ctx)
         }
     }
     js_drc_safepoint(ctx->rt);
+    if (unlikely(ctx->rt->gcp.more))
+        gcp_poll(ctx->rt);
     ctx->jit_fp = fp;
     return co->dead;
 }
@@ -4347,6 +4349,7 @@ static inline __attribute__((always_inline)) JSValue jit_add_quick(JSContext *ct
     h = container_of((void *)q, JSMallocBlockHeader, user_data);
     h->gc_notrace = 0;
     h->in_zct = 0;
+    h->enrolled = 0;
     ms->malloc_count++;
     ms->malloc_size += arena_block_sizes[bsi] - sizeof(JSMallocBlockHeader) + MALLOC_OVERHEAD;
     js_drc_malloc_pressure(rt);

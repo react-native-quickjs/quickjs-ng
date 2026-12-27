@@ -585,7 +585,7 @@ static void js_jit_cells_hold(JSRuntime *rt)
     for (i = J->nseen; i < J->ncells; i++) {
         JSVarRef *c = J->cells[i];
 
-        if (JS_REF_COUNT(c) == 1 && c->is_detached && JS_VALUE_GET_TAG(c->value) == JS_TAG_OBJECT && Y_IS(JS_VALUE_GET_OBJ(c->value))) {
+        if (JS_REF_COUNT(c) == 1 && !JS_GC_ENROLLED(c) && c->is_detached && JS_VALUE_GET_TAG(c->value) == JS_TAG_OBJECT && Y_IS(JS_VALUE_GET_OBJ(c->value))) {
             JS_REF_COUNT(JS_VALUE_GET_OBJ(c->value))--;
             c->is_lexical = Y_CELL_HELD;
         }
@@ -2183,6 +2183,7 @@ static void jit_attach_cell(JSRuntime *rt, JSRegRun *f, int idx, int arg, JSVarR
         js_jit_cell_kept(rt, c);
     }
     /* It stays on the list of cells, which holds it for the nursery's function objects: whether one has it is not known until a collection. */
+    gcp_leave(rt, c);
     *home = c->value;
     remove_gc_object(&c->header);
     c->is_detached = false;

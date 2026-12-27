@@ -1,0 +1,676 @@
+/* Memory work in pieces (JS_SetGCPieces), so that the program never stops for long.
+
+   Counted garbage: a reconcile that has used its time leaves the rest of what it proved dead on a list, and pieces at polls free it (gcp_dead_free).
+
+   Garbage in cycles is looked for by the trial deletion of gc_decref, cut into pieces while the program runs:
+   1. ENROL: object by object the heap is entered in a table, with the object's count, and the count in the object becomes 0. The object's list links are
+      free then and say where in the table it is.
+   2. EDGES: for each member of the table, what it holds is taken out of the table's counts of the members it names.
+   3. T0, a reconcile, with the registers pinned.
+   4. SCAN: a member whose table count is not used up is held from outside, one whose own count is not 0 was used: it is live, and what it reaches.
+   5. RESTORE and FREE: what is left is garbage and gets freed.
+   A count that changes shows. One less is a count of 0 or -1, which goes to a slow function everywhere; that finds the member's mark (JS_GC_ENROLLED) and
+   takes the object out of the table, as live (gcp_touch). One more stays to be seen in step 4, and taking it back is one less. An edge between members
+   changes only with a count of its old or its new target, so members nobody touched have at T0 the edges they were read with: the pieces prove as much as one
+   stop at T0 would. What was garbage at T0 stays garbage, and the rest may take its time.
+   Whoever moves a reference out of an object without counting has to take the object out of the table first (gcp_leave).
+   A shape can be found again by its hash and an object through a weak reference: gcp_gone says that it is too late for that. */
+
+/* All of `from` goes to the end of `to`. */
+static inline void list_splice_tail_init(struct list_head *from, struct list_head *to)
+{
+    if (list_empty(from))
+        return;
+    from->next->prev = to->prev;
+    to->prev->next = from->next;
+    from->prev->next = to;
+    to->prev = from->prev;
+    init_list_head(from);
+}
+
+typedef struct GCMember { JSGCObjectHeader *p; int32_t rc, ext; } GCMember;
+#define GCP_SEG_BITS 14
+
+static inline GCMember *gcp_member(JSRuntime *rt, uint32_t i) { return &rt->gcp.seg[i >> GCP_SEG_BITS][i & ((1u << GCP_SEG_BITS) - 1)]; }
+static inline uint32_t gcp_index(const JSGCObjectHeader *p) { return (uint32_t)(uintptr_t)p->link.next; }
+
+static bool gcp_gone(JSRuntime *rt, const void *p)
+{
+    return rt->gcp.phase >= GCP_RESTORE && (JS_GC_ENROLLED(p) || JS_GC_MARK(p));
+}
+
+/* The member is live: it has its count again, and one more until what it holds has been looked at (gcp_reach_one). Until then it waits in a chain through
+   the table, marked, and is on no list. */
+static no_inline void gcp_touch(JSRuntime *rt, JSGCObjectHeader *p)
+{
+    uint32_t i = gcp_index(p);
+    GCMember *m = gcp_member(rt, i);
+
+    assert(m->p == p && rt->gcp.phase != GCP_IDLE && rt->gcp.phase < GCP_RESTORE);
+    JS_REF_COUNT(p) += m->rc + 1;
+    JS_GC_ENROLLED(p) = 0;
+    JS_GC_MARK(p) = 1;
+    m->rc = (int32_t)rt->gcp.pending;
+    rt->gcp.pending = i + 1;
+}
+
+static void gcp_reach(JSRuntime *rt, JSGCObjectHeader *c)
+{
+    if (JS_GC_ENROLLED(c))
+        gcp_touch(rt, c);
+}
+
+/* Give a count of `p` back, whatever `p` is. */
+static void gcp_unhold(JSRuntime *rt, JSGCObjectHeader *p)
+{
+    if (JS_REF_COUNT(p) > 1) {
+        JS_REF_COUNT(p)--;
+        return;
+    }
+    switch (JS_GC_TYPE(p)) {
+    case JS_GC_OBJ_TYPE_JS_OBJECT:
+        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, p));
+        break;
+    case JS_GC_OBJ_TYPE_FUNCTION_BYTECODE:
+        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, p));
+        break;
+    case JS_GC_OBJ_TYPE_SHAPE:
+        js_free_shape(rt, (JSShape *)p);
+        break;
+    case JS_GC_OBJ_TYPE_VAR_REF:
+        free_var_ref(rt, (JSVarRef *)p);
+        break;
+    case JS_GC_OBJ_TYPE_ASYNC_FUNCTION:
+        js_async_function_free(rt, (JSAsyncFunctionData *)p);
+        break;
+    default:
+        abort();
+    }
+}
+
+/* `p`, which waited, is on the list of objects again. */
+static void gcp_back(JSRuntime *rt, JSGCObjectHeader *p)
+{
+    gcp_member(rt, gcp_index(p))->p = NULL;
+    JS_GC_MARK(p) = 0;
+    if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT)
+        ((JSObject *)p)->gc_old = 1;
+    /* at the head: the tail is where gc_young looks for new objects */
+    list_add(&p->link, &rt->gc_obj_list);
+    gcp_unhold(rt, p);
+}
+
+static void gcp_reach_all(JSRuntime *rt, JSGCObjectHeader *p)
+{
+    if (!mark_children_fast(rt, p, gcp_reach))
+        mark_children(rt, p, gcp_reach);
+}
+
+static void gcp_reach_one(JSRuntime *rt)
+{
+    GCMember *m = gcp_member(rt, rt->gcp.pending - 1);
+    JSGCObjectHeader *p = m->p;
+
+    rt->gcp.pending = (uint32_t)m->rc;
+    if (p == NULL)
+        return;
+    gcp_reach_all(rt, p);
+    gcp_back(rt, p);
+}
+
+/* `p` is on the list of objects again if it was in the table, live, with its count: for code that takes it off that list, moves it, or moves what it holds. */
+static no_inline void gcp_leave(JSRuntime *rt, void *obj)
+{
+    JSGCObjectHeader *p = obj;
+
+    if (rt->gcp.phase == GCP_IDLE || rt->gcp.phase >= GCP_RESTORE)
+        return;
+    if (JS_GC_ENROLLED(p))
+        gcp_touch(rt, p);
+    else if (!JS_GC_MARK(p))
+        return;
+    gcp_reach_all(rt, p);
+    gcp_back(rt, p);
+}
+
+static void gcp_edge_out(JSRuntime *rt, JSGCObjectHeader *c)
+{
+    if (JS_GC_ENROLLED(c))
+        gcp_member(rt, gcp_index(c))->ext--;
+}
+
+/* Whether the search for garbage in cycles can run in pieces here: not where the host or WebAssembly take part in a collection. */
+static bool gcp_able(JSRuntime *rt)
+{
+#if QJS_EMBED
+    if (rt->embed.has_gc_hooks)
+        return false;
+#endif
+#if JS_WASM_OBJS
+    if (rt->wasm != NULL)
+        return false;
+#endif
+    return rt->gcp.on;
+}
+
+static void gcp_start(JSRuntime *rt)
+{
+    if (rt->gcp.phase != GCP_IDLE)
+        return;
+    js_look_release(rt);
+    list_splice_tail_init(&rt->gc_obj_list, &rt->gcp.todo);
+    rt->gcp.n = rt->gcp.at = 0;
+    rt->gcp.heap0 = rt->malloc_state.malloc_size;
+    rt->gcp.phase = GCP_ENROL;
+    rt->gcp.more = true;
+}
+
+/* The table goes, and everything in it is live. */
+static void gcp_cancel(JSRuntime *rt)
+{
+    uint32_t i;
+
+    for (i = 0; i < rt->gcp.n; i++) {
+        GCMember *m = gcp_member(rt, i);
+
+        if (m->p == NULL)
+            continue;
+        if (JS_GC_ENROLLED(m->p)) {
+            JS_REF_COUNT(m->p) += m->rc;
+            JS_GC_ENROLLED(m->p) = 0;
+            list_add(&m->p->link, &rt->gc_obj_list);
+        } else {
+            gcp_back(rt, m->p);
+        }
+    }
+    rt->gcp.pending = 0;
+    list_splice_tail_init(&rt->gcp.todo, &rt->gc_obj_list);
+    rt->gcp.n = 0;
+    rt->gcp.phase = GCP_IDLE;
+}
+
+/* Whoever is about to walk the list of objects finds them all there. */
+static void gcp_give_up(JSRuntime *rt)
+{
+    if (rt->gcp.phase != GCP_IDLE && rt->gcp.phase < GCP_RESTORE) {
+        gcp_cancel(rt);
+        gcp_note(rt);
+    }
+}
+
+/* Another object for the table. */
+static bool gcp_enrol(JSRuntime *rt, JSGCObjectHeader *p)
+{
+    uint32_t i = rt->gcp.n, s = i >> GCP_SEG_BITS;
+    GCMember *m;
+
+    if (s == rt->gcp.nseg) {
+        GCMember **seg = s == rt->gcp.cseg ? __builtin_realloc(rt->gcp.seg, (s * 2 + 16) * sizeof(*seg)) : rt->gcp.seg;
+
+        if (seg == NULL)
+            return false;
+        if (s == rt->gcp.cseg)
+            rt->gcp.cseg = s * 2 + 16;
+        rt->gcp.seg = seg;
+        if ((seg[s] = __builtin_malloc(sizeof(GCMember) << GCP_SEG_BITS)) == NULL)
+            return false;
+        rt->gcp.nseg++;
+    }
+    m = gcp_member(rt, i);
+    m->p = p;
+    m->rc = m->ext = JS_REF_COUNT(p);
+    list_del(&p->link);
+    p->link.next = (struct list_head *)(uintptr_t)i;
+    JS_REF_COUNT(p) = 0;
+    JS_GC_ENROLLED(p) = 1;
+    rt->gcp.n = i + 1;
+    return true;
+}
+
+/* A check for tests (QJS_GC_PIECES_CHECK): nothing outside the garbage names any of it, and its counts are its own edges. */
+static uint64_t gcp_bad;
+static JSGCObjectHeader *gcp_from;
+static void gcp_check_edge(JSRuntime *rt, JSGCObjectHeader *c)
+{
+    if (JS_GC_ENROLLED(c) && gcp_bad++ < 10)
+        fprintf(stderr, "gc pieces: garbage %p (type %d class %d) is held by %p (type %d class %d)\n", (void *)c, JS_GC_TYPE(c),
+                JS_GC_TYPE(c) == JS_GC_OBJ_TYPE_JS_OBJECT ? ((JSObject *)c)->class_id : -1, (void *)gcp_from, JS_GC_TYPE(gcp_from),
+                JS_GC_TYPE(gcp_from) == JS_GC_OBJ_TYPE_JS_OBJECT ? ((JSObject *)gcp_from)->class_id : -1);
+}
+static void gcp_check(JSRuntime *rt)
+{
+    struct list_head *lists[] = { &rt->gc_obj_list, &rt->gc_notrace_list, &rt->gc_zero_ref_count_list, &rt->gcp.dying }, *el;
+    uint32_t i;
+
+    for (i = 0; i < countof(lists); i++) {
+        list_for_each(el, lists[i]) {
+            gcp_from = list_entry(el, JSGCObjectHeader, link);
+            if (JS_REF_COUNT(gcp_from) == 0)
+                continue;                   /* dead, and may be freed in part */
+            mark_children(rt, gcp_from, gcp_check_edge);
+        }
+    }
+    for (i = 0; i < rt->gcp.n; i++)
+        if (gcp_member(rt, i)->p != NULL)
+            gcp_member(rt, i)->ext = gcp_member(rt, i)->rc;
+    for (i = 0; i < rt->gcp.n; i++)
+        if (gcp_member(rt, i)->p != NULL)
+            mark_children(rt, gcp_member(rt, i)->p, gcp_edge_out);
+    for (i = 0; i < rt->gcp.n; i++) {
+        GCMember *m = gcp_member(rt, i);
+
+        if (m->p != NULL && (m->ext != 0 || JS_REF_COUNT(m->p) != 0) && gcp_bad++ < 10)
+            fprintf(stderr, "gc pieces: garbage %p (type %d class %d) has %d counts and %d of them from outside\n", (void *)m->p, JS_GC_TYPE(m->p),
+                    JS_GC_TYPE(m->p) == JS_GC_OBJ_TYPE_JS_OBJECT ? ((JSObject *)m->p)->class_id : -1, m->rc, m->ext + JS_REF_COUNT(m->p));
+    }
+    if (gcp_bad)
+        abort();
+}
+
+/* The garbage is freed as gc_free_cycles does it, with the lists of that set up for a piece and put away after it. The registers are pinned. */
+static void gcp_free(JSRuntime *rt)
+{
+    struct list_head parked, *el, *el1;
+    uint32_t n = 0;
+
+    init_list_head(&parked);
+    init_list_head(&rt->tmp_obj_list);
+    list_splice_tail_init(&rt->gc_zero_ref_count_list, &parked);
+    list_splice_tail_init(&rt->gcp.garbage, &rt->tmp_obj_list);
+    rt->gc_phase = JS_GC_PHASE_REMOVE_CYCLES;
+    while (!list_empty(&rt->tmp_obj_list)) {
+        JSGCObjectHeader *p = list_entry(rt->tmp_obj_list.next, JSGCObjectHeader, link);
+
+        __builtin_prefetch(p->link.next);
+        if ((++n & 15) == 0 && gcp_over(rt))
+            break;
+        switch (JS_GC_TYPE(p)) {
+        case JS_GC_OBJ_TYPE_JS_OBJECT:
+        case JS_GC_OBJ_TYPE_FUNCTION_BYTECODE:
+            free_gc_object(rt, p);
+            break;
+        case JS_GC_OBJ_TYPE_SHAPE:
+            list_del(&p->link);
+            list_add_tail(&p->link, &rt->gcp.shapes);
+            break;
+        default:
+            list_del(&p->link);
+            list_add_tail(&p->link, &rt->gcp.shells);
+            break;
+        }
+    }
+    if (list_empty(&rt->tmp_obj_list) && rt->gcp.phase == GCP_FREE)
+        rt->gcp.phase = GCP_SHAPES;
+    list_splice_tail_init(&rt->tmp_obj_list, &rt->gcp.garbage);
+    if (rt->gcp.phase == GCP_SHAPES) {
+        while (!list_empty(&rt->gcp.shapes)) {
+            JSGCObjectHeader *p = list_entry(rt->gcp.shapes.next, JSGCObjectHeader, link);
+
+            if ((++n & 15) == 0 && gcp_over(rt))
+                break;
+            if (JS_REF_COUNT(p) != 0) {
+                list_del(&p->link);
+                list_add_tail(&p->link, &rt->gcp.shapes);
+                continue;
+            }
+            js_free_shape0(rt, (JSShape *)p);
+        }
+        if (list_empty(&rt->gcp.shapes))
+            rt->gcp.phase = GCP_SHELLS;
+    }
+    rt->gc_phase = JS_GC_PHASE_NONE;
+    list_for_each_safe(el, el1, &rt->gc_zero_ref_count_list) {
+        JSGCObjectHeader *p = list_entry(el, JSGCObjectHeader, link);
+
+        list_del(el);
+        list_add_tail(el, JS_GC_IN_ZCT(p) ? &parked : &rt->gcp.shells);
+    }
+    list_splice_tail_init(&parked, &rt->gc_zero_ref_count_list);
+    while (rt->gcp.phase == GCP_SHELLS && !((++n & 15) == 0 && gcp_over(rt))) {
+        JSGCObjectHeader *p;
+
+        if (list_empty(&rt->gcp.shells)) {
+            rt->gcp.phase = GCP_IDLE;
+            break;
+        }
+        p = list_entry(rt->gcp.shells.next, JSGCObjectHeader, link);
+        assert(JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
+        list_del(&p->link);
+        js_free_rt(rt, p);
+    }
+}
+
+static void gcp_table_free(JSRuntime *rt)
+{
+    while (rt->gcp.nseg != 0)
+        __builtin_free(rt->gcp.seg[--rt->gcp.nseg]);
+    __builtin_free(rt->gcp.seg);
+    rt->gcp.seg = NULL;
+    rt->gcp.cseg = 0;
+}
+
+/* The search and the freeing go on until the time is over. */
+static void gcp_step(JSRuntime *rt)
+{
+    uint32_t k = 0;
+
+    if (unlikely(!gcp_able(rt)))
+        gcp_give_up(rt);
+    while (rt->gcp.phase != GCP_IDLE && rt->gcp.phase != GCP_T0) {
+        if (rt->gcp.phase == GCP_FREE && k != 0)
+            return;                         /* that is done by gcp_in_reconcile */
+        if ((++k & 31) == 0 && gcp_over(rt))
+            return;
+        GC_TRACE_LOOKED(1);
+        if (rt->gcp.pending != 0) {
+            gcp_reach_one(rt);
+            continue;
+        }
+        switch (rt->gcp.phase) {
+        case GCP_ENROL: {
+            struct list_head *el = rt->gcp.todo.next;
+            JSGCObjectHeader *p = list_entry(el, JSGCObjectHeader, link);
+
+            if (el == &rt->gcp.todo) {
+                rt->gcp.phase = GCP_EDGES;
+                rt->gcp.at = 0;
+                break;
+            }
+            __builtin_prefetch(el->next, 1);
+            __builtin_prefetch((char *)el->next - 16, 1);
+            if (JS_GC_IN_ZCT(p) || JS_REF_COUNT(p) <= 0 || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_CONTEXT || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_WASM) {
+                list_del(el);
+                list_add(el, &rt->gc_obj_list);
+            } else if (!gcp_enrol(rt, p)) {
+                gcp_cancel(rt);             /* no memory for the table */
+            }
+            break;
+        }
+        case GCP_EDGES: {
+            GCMember *m;
+
+            if (rt->gcp.at == rt->gcp.n) {
+                rt->gcp.phase = GCP_T0;
+                break;
+            }
+            if (rt->gcp.at + 6 < rt->gcp.n && (m = gcp_member(rt, rt->gcp.at + 6))->p != NULL)
+                __builtin_prefetch(m->p, 0);
+            m = gcp_member(rt, rt->gcp.at++);
+            if (m->p == NULL || !JS_GC_ENROLLED(m->p))
+                break;
+            if (JS_REF_COUNT(m->p) != 0)
+                gcp_touch(rt, m->p);
+            else if (!mark_children_fast(rt, m->p, gcp_edge_out))
+                mark_children(rt, m->p, gcp_edge_out);
+            break;
+        }
+        case GCP_SCAN: {
+            GCMember *m;
+
+            if (rt->gcp.at == rt->gcp.n) {
+                if (unlikely(gcp_check_on > 0))
+                    gcp_check(rt);
+                rt->gcp.phase = GCP_RESTORE;
+                rt->gcp.at = 0;
+                break;
+            }
+            if (rt->gcp.at + 8 < rt->gcp.n && (m = gcp_member(rt, rt->gcp.at + 8))->p != NULL)
+                __builtin_prefetch(js_rc(m->p), 1);
+            m = gcp_member(rt, rt->gcp.at++);
+            if (m->p != NULL && JS_GC_ENROLLED(m->p) && (m->ext > 0 || JS_REF_COUNT(m->p) != 0))
+                gcp_touch(rt, m->p);
+            break;
+        }
+        case GCP_RESTORE: {
+            GCMember *m;
+
+            if (rt->gcp.at == rt->gcp.n) {
+                rt->gcp.phase = GCP_FREE;
+                gcp_table_free(rt);
+                rt->gcp.n = 0;
+                break;
+            }
+            m = gcp_member(rt, rt->gcp.at++);
+            if (m->p == NULL)
+                break;
+            JS_REF_COUNT(m->p) = m->rc;
+            JS_GC_ENROLLED(m->p) = 0;
+            JS_GC_MARK(m->p) = 1;
+            if (JS_GC_TYPE(m->p) == JS_GC_OBJ_TYPE_JS_OBJECT)
+                ((JSObject *)m->p)->gc_cut = 0;
+            list_add_tail(&m->p->link, &rt->gcp.garbage);
+            break;
+        }
+        default:
+            gcp_free(rt);
+            if (rt->gcp.phase == GCP_IDLE) {
+                size_t freed;
+
+                js_arena_trim(rt);
+                freed = rt->gcp.heap0 > rt->malloc_state.malloc_size ? rt->gcp.heap0 - rt->malloc_state.malloc_size : 0;
+                rt->gc_yield_ok = freed >= (rt->gcp.heap0 >> 4);
+                if (freed >= (rt->gcp.heap0 >> 1))
+                    rt->gc_young_off = true;
+                else if (freed < (rt->gcp.heap0 >> 2))
+                    rt->gc_young_off = false;
+                rt->gc_full_after = rt->gc_after_last = rt->malloc_state.malloc_size;
+                rt->gc_young_streak = 0;
+                rt->gc_need_full = false;
+                rt->gc_pending = false;
+                js_gc_rearm_pace(rt, rt->gcp.heap0, rt->malloc_state.malloc_size);
+            }
+            return;
+        }
+    }
+}
+
+static bool gcp_due(JSRuntime *rt);
+
+/* ---- counted garbage in pieces ---- */
+
+/* `v` has no reference left, and no register names it: it is freed when its turn comes. Nothing may find it any more. */
+static bool gcp_dead_add(JSRuntime *rt, JSValue v)
+{
+    if (rt->gcp.dead_n == rt->gcp.dead_cap) {
+        uint32_t cap = rt->gcp.dead_cap ? rt->gcp.dead_cap * 2 : 1024;
+        JSValue *t = __builtin_realloc(rt->gcp.dead, cap * sizeof(*t));
+
+        if (t == NULL)
+            return false;
+        rt->gcp.dead = t;
+        rt->gcp.dead_cap = cap;
+    }
+    rt->gcp.dead[rt->gcp.dead_n++] = v;
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && unlikely(JS_VALUE_GET_OBJ(v)->has_weak_ref))
+        reset_weak_ref(rt, weak_take(rt, JS_VALUE_GET_OBJ(v)));
+    return true;
+}
+
+/* The walk through a dead tree stops for now: the objects on its stack and `p` wait. A `k` other than 0: the properties of that array and its
+   first k elements are done. */
+static bool gcp_tree_wait(JSRuntime *rt, const JSFreeNode *stk, int n, JSObject *p, uint32_t k)
+{
+    int i;
+
+    if (rt->gcp.part_n + (uint32_t)n + 1 > rt->gcp.part_cap) {
+        uint32_t cap = rt->gcp.part_cap * 2 + (uint32_t)n + 64;
+        JSFreeNode *t = __builtin_realloc(rt->gcp.part, cap * sizeof(*t));
+
+        if (t == NULL)
+            return false;
+        rt->gcp.part = t;
+        rt->gcp.part_cap = cap;
+    }
+    for (i = 0; i < n; i++)
+        rt->gcp.part[rt->gcp.part_n++] = stk[i];
+    rt->gcp.part[rt->gcp.part_n].p = p;
+    rt->gcp.part[rt->gcp.part_n++].k = k;
+    return true;
+}
+
+static void gcp_free_dead_object(JSRuntime *rt, JSGCObjectHeader *p, JSFreeAcc *acc)
+{
+    if (likely(JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && js_in_tree((JSObject *)p)))
+        free_tree(rt, (JSObject *)p, acc);
+    else if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && ((JSObject *)p)->class_id == JS_CLASS_BYTECODE_FUNCTION && !((JSObject *)p)->has_weak_ref)
+        free_function_object(rt, (JSObject *)p, acc);
+    else
+        free_gc_object(rt, p);
+}
+
+/* Frees what is on the two lists of the dead until the time is over. In a reconcile's state: registers pinned, drc_in_reconcile set. */
+static void gcp_dead_free(JSRuntime *rt)
+{
+    JSFreeAcc acc = { 0 };
+    uint32_t n = 0;
+
+    rt->gc_phase = JS_GC_PHASE_DECREF;
+    while (!((++n & 15) == 0 && gcp_over(rt))) {
+        if (rt->gcp.part_n != 0) {
+            JSFreeNode t = rt->gcp.part[--rt->gcp.part_n];
+
+            free_tree_at(rt, t.p, t.k, &acc);
+        } else if (!list_empty(&rt->gcp.dying)) {
+            gcp_free_dead_object(rt, list_entry(rt->gcp.dying.next, JSGCObjectHeader, link), &acc);
+        } else if (rt->gcp.dead_at < rt->gcp.dead_n) {
+            JSValue v = rt->gcp.dead[rt->gcp.dead_at++];
+
+            if (rt->gcp.dead_at + 8 < rt->gcp.dead_n)
+                __builtin_prefetch(js_rc(JS_VALUE_GET_PTR(rt->gcp.dead[rt->gcp.dead_at + 8])), 1, 3);
+            if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT)
+                gcp_free_dead_object(rt, JS_VALUE_GET_PTR(v), &acc);
+            else
+                js_free_value_rt(rt, v);
+        } else {
+            rt->gcp.dead_at = rt->gcp.dead_n = 0;
+            break;
+        }
+    }
+    rt->malloc_state.malloc_count -= acc.count;
+    rt->malloc_state.malloc_size -= acc.size;
+    rt->gc_phase = JS_GC_PHASE_NONE;
+}
+
+/* The part of a reconcile after what was parked: registers are pinned and the nursery is empty. Only then is a count of zero final, for an object in the
+   nursery counts nothing of what it holds: so nothing is freed in pieces anywhere else. */
+static void gcp_in_reconcile(JSRuntime *rt)
+{
+    if (gcp_busy(rt))
+        gcp_dead_free(rt);
+    if (rt->gcp.phase == GCP_T0) {
+        rt->gcp.phase = GCP_SCAN;
+        rt->gcp.at = 0;
+    }
+    rt->drc_in_reconcile = 0;
+    while (rt->gcp.phase >= GCP_FREE && !gcp_over(rt))
+        gcp_step(rt);
+    if (gcp_due(rt))
+        gcp_start(rt);
+    gcp_note(rt);
+}
+
+/* ---- when ---- */
+
+static bool gcp_quiet(JSRuntime *rt)
+{
+    return !rt->drc_in_reconcile && rt->gc_phase == JS_GC_PHASE_NONE && !rt->aot_gc_hold && !rt->in_free;
+}
+
+/* One piece of at most about `cycles`. */
+static no_inline void gcp_piece(JSRuntime *rt, uint64_t cycles)
+{
+    GC_TRACE(rt, GT_PIECE);
+    uint64_t t = js_cycles();
+
+    rt->gcp.deadline = js_cycles() + cycles;
+    if (gcp_busy(rt) || rt->gcp.phase == GCP_T0 || rt->gcp.phase >= GCP_FREE) {
+        js_drc_reconcile(rt);               /* and gcp_in_reconcile */
+    } else if (likely(js_drc_pin(rt))) {
+        gcp_step(rt);
+        js_drc_unpin(rt);
+    }
+    gcp_note(rt);
+    rt->gcp.last = js_cycles();
+    rt->gcp.spent += rt->gcp.last - t;
+}
+
+/* At a poll: a piece, when the program has had its share of the time since the last stop. A heap that grows on takes some of the share away. */
+static no_inline void gcp_poll(JSRuntime *rt)
+{
+    uint64_t t = js_cycles(), slice = rt->gcp.slice, gap = slice * 3;
+
+    if (rt->gcp.phase != GCP_IDLE && rt->malloc_state.malloc_size > rt->gcp.heap0 + (rt->gcp.heap0 >> 1))
+        gap = rt->malloc_state.malloc_size > rt->gcp.heap0 * 2 ? slice / 2 : slice;
+    else if (rt->gcp.dead_n - rt->gcp.dead_at > 200000)
+        gap = slice;
+    if (t - rt->gcp.last < gap || !gcp_quiet(rt))
+        return;
+    gcp_piece(rt, slice);
+}
+
+/* A full collection is due: the search begins, or goes on. The next request comes when the heap has grown by an eighth. */
+static void gcp_full(JSRuntime *rt)
+{
+    size_t size = rt->malloc_state.malloc_size, step = size >> 3;
+
+    if (rt->gcp.phase == GCP_IDLE)
+        gcp_start(rt);
+    rt->gc_pending = false;
+    rt->malloc_gc_threshold = size + (step < GC_MIN_STEP ? GC_MIN_STEP : step);
+}
+
+/* Is it time for the next search? When the heap has grown by half since the end of the last one, and the searches have had less than a sixteenth of the
+   time; or when it has doubled. */
+static bool gcp_due(JSRuntime *rt)
+{
+    size_t size = rt->malloc_state.malloc_size, after = rt->gc_full_after, floor = (size_t)8 << 20;
+
+    if (rt->gcp.phase != GCP_IDLE || size < after + (after >> 1) + floor || !gcp_able(rt) || rt->gc_deferred)
+        return false;
+    return size >= after * 2 + floor || rt->gcp.spent < (js_cycles() - rt->gc_t0) / 16;
+}
+
+/* All that is open is done now, or given up: before a collection in one stop, and before the runtime goes. */
+static void gcp_finish(JSRuntime *rt)
+{
+    size_t threshold = rt->malloc_gc_threshold;
+
+    if (!rt->gcp.more)
+        return;
+    gcp_give_up(rt);
+    rt->malloc_gc_threshold = SIZE_MAX;     /* nothing new begins meanwhile */
+    while (rt->gcp.more)
+        gcp_piece(rt, (uint64_t)1 << 62);
+    rt->malloc_gc_threshold = threshold;
+}
+
+int JS_SetGCPieces(JSRuntime *rt, int us)
+{
+    if (us < 0 || (us == 0 && !rt->gcp.on))
+        return us < 0 ? -1 : 0;
+#if QJS_DRC
+    if (us == 0)
+        gcp_finish(rt);
+    rt->gcp.on = us != 0;
+    rt->gcp.slice = (uint64_t)us * 3000;
+    if (us != 0 && rt->nursery != NULL && !y_nursery_fixed)
+        rt->nursery->max = min_uint32(rt->nursery->max, 16);
+    return 0;
+#else
+    return -1;
+#endif
+}
+
+bool JS_RunGCPieces(JSRuntime *rt, int us)
+{
+    uint64_t end = js_cycles() + (uint64_t)us * 3000;
+
+    while (rt->gcp.more && gcp_quiet(rt)) {
+        uint64_t t = js_cycles();
+
+        if (t >= end)
+            break;
+        gcp_piece(rt, min_int64(end - t, rt->gcp.slice));
+    }
+    return rt->gcp.more;
+}

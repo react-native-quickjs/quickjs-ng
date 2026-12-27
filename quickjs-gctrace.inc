@@ -1,11 +1,11 @@
 /* A record of every stop that memory causes, for measurements (QJS_GC_TRACE, off in every build that ships): when it began, how long it took, which part
    took how much of it, what was looked at and freed. The time of a part is without that of the parts in it. A stop is the outermost part; one shorter than
    GT_MIN_NS is only counted. The file named by the variable QJS_GC_TRACE gets one line for each, and is read by tests/gc/report.py. */
-enum { GT_PIN, GT_UNPIN, GT_RECONCILE, GT_ONE_TREE, GT_NURSERY, GT_YOUNG, GT_COUNT, GT_SCAN, GT_FREE, GT_FULL_REST, GT_ZERO, GT_FINAL, GT_TABLE, GT_COPY, GT_SYSTEM, GT_KINDS };
+enum { GT_PIN, GT_UNPIN, GT_RECONCILE, GT_ONE_TREE, GT_NURSERY, GT_YOUNG, GT_COUNT, GT_SCAN, GT_FREE, GT_FULL_REST, GT_ZERO, GT_FINAL, GT_TABLE, GT_COPY, GT_SYSTEM, GT_PIECE, GT_KINDS };
 #if QJS_GC_TRACE
 #define GT_MIN_NS 2000
 static const char *const gt_names[GT_KINDS] = { "pin", "unpin", "reconcile", "one-tree", "nursery", "young", "full-count", "full-scan", "full-free", "full-rest", "zero-list",
-                                                "finalizer", "table", "copy", "system" };
+                                                "finalizer", "table", "copy", "system", "piece" };
 typedef struct GTStop { uint64_t at, len, looked, freed, size0, size1; uint32_t part[GT_KINDS]; int mark; } GTStop;
 static _Thread_local struct {
     GTStop *v, cur;

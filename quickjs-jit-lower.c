@@ -1435,18 +1435,26 @@ static void native_result(L *l, uint32_t end)
 {
     JAsm *A = &l->A;
     int32_t rc = l->lay->off_rc;
+    uint32_t last = ja_label(A);
 
     if_free(l, JR_RET, end);
     untag(l, JR_S0, JR_RET, NULL);
 #if JJ_X64
     ja_stepm32(A, JR_S0, rc, 1);
+    ja_jcc(A, JCC_GT, end);
+    ja_jcc(A, JCC_EQ, last);
+    ja_cmpmi32(A, JR_S0, rc, -1);       /* -1: an object in the table of a collection in pieces; less: one in the nursery */
 #else
     ja_ld(A, JSZ_32, JR_S1, JR_S0, rc);
     ja_opi(A, JA_SUB, 0, JR_S1, JR_S1, 1);
     ja_st(A, JSZ_32, JR_S1, JR_S0, rc);
     ja_cmpi(A, 0, JR_S1, 0);
+    ja_jcc(A, JCC_GT, end);
+    ja_jcc(A, JCC_EQ, last);
+    ja_cmpi(A, 0, JR_S1, -1);
 #endif
     ja_jcc(A, JCC_NE, end);
+    ja_bind(A, last);
     ja_mov(A, arg_regs[1], JR_RET);
     ja_mov(A, arg_regs[0], JR_CTX);
 }

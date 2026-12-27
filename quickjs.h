@@ -882,6 +882,13 @@ JS_EXTERN int JS_SetNursery(JSRuntime *rt, bool on);
    It can be switched at any time, also from a function that JS called. A
    collection that is deferred (JS_SetGCDeferred) is not started by this. */
 JS_EXTERN void JS_SetGCBound(JSRuntime *rt, bool bounded);
+/* Memory work in pieces of about `us` microseconds between pieces of the
+   program, instead of long stops; 0, the default: off. Register VM only: -1
+   otherwise. The memory in use is a little larger. */
+JS_EXTERN int JS_SetGCPieces(JSRuntime *rt, int us);
+/* The host has time, `us` microseconds of it: do what is open now. Returns
+   whether something is left. */
+JS_EXTERN bool JS_RunGCPieces(JSRuntime *rt, int us);
 /* A collection of cycles stops the program, the longer the more objects there
    are. An embedder that knows when its program is idle (between two frames,
    after a request, while it waits for events) can have collections run then:
