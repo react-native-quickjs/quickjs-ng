@@ -2,11 +2,15 @@
 # build.sh DIR: DIR/reprl, the engine with its checks and with counted edges, for Fuzzilli. Needs clang 19, cmake and ninja.
 # Then: cp tests/fuzzilli/QjsProfile.swift FUZZILLI/Sources/Fuzzilli/Profiles/ and
 #   FuzzilliCli --profile=qjs --jobs=2 --storagePath=CORPUS DIR/reprl
-set -e
+set -eE -o pipefail
 src=$(cd "$(dirname "$0")/../.." && pwd); mkdir -p "$1"; dir=$(cd "$1" && pwd); cc=${CC:-clang-19}
 cd "$src"
+echo "engine: $(git describe --always --dirty 2>/dev/null || echo 'of no commit')"
+rm -f "$dir/reprl"          # a build that fails leaves none, so nobody goes on with the one before
+trap 'echo "FAILED: no $dir/reprl was made" >&2' ERR
 if [ -z "$TPL" ]; then      # the directory with quickjs-jit-tpl.h
-    cmake -S . -B "$dir/tpl" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$cc" -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON > "$dir/cmake.log"
+    cmake -S . -B "$dir/tpl" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$cc" -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON \
+        -DCMAKE_C_FLAGS=-DJS_ENABLE_DEBUGGER=0 > "$dir/cmake.log"
     ninja -C "$dir/tpl" -j"${JOBS:-3}" qjs_tpl_header > "$dir/tpl.log"
     TPL=$dir/tpl/jit-tpl
 fi
