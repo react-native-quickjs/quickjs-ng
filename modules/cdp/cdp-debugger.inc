@@ -236,7 +236,7 @@ static void need_stops(QJSCDPAgent *agent, Script *k) {
     opt.eval_flags = JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY;
     opt.filename = "";
     opt.line_num = k->line + 1;
-    agent->hidden_scripts++;
+    hide_scripts(agent);
     agent->quiet++;
     JS_SetNextScriptColumn(agent->rt, k->col + 1);
     again = JS_Eval2(ctx, k->source, k->len, &opt);
@@ -249,7 +249,7 @@ static void need_stops(QJSCDPAgent *agent, Script *k) {
       id = agent->last_hidden;
     }
     agent->quiet--;
-    agent->hidden_scripts--;
+    show_scripts(agent);
     if (had) JS_Throw(ctx, outer);
   }
   const int n = JS_GetDebugStops(ctx, id, &stops);
@@ -1021,9 +1021,7 @@ static Json *scope_chain(Session *s, JSContext *ctx, int level, int script) {
 
 static JSValue frame_this(QJSCDPAgent *agent, JSContext *ctx, int level) {
   agent->quiet++;
-  agent->hidden_scripts++;
   JSValue v = JS_GetDebugThis(ctx, level);
-  agent->hidden_scripts--;
   agent->quiet--;
   if (JS_IsException(v)) {
     drop_exception(ctx);

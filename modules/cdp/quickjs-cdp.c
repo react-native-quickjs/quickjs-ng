@@ -261,6 +261,7 @@ struct QJSCDPAgent {
   unsigned next_hidden;
   uint32_t last_hidden, last_script, failed_script;
   int hidden_scripts;
+  uint32_t next_hidden_id, shown_id; /* of the engine, for scripts that are hidden and for the others */
   Message **messages;
   int nmessages;
   bool keep_messages;

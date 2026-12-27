@@ -8693,6 +8693,14 @@ JSValue JS_EvalInStackFrame(JSContext *ctx, int level, const char *input, size_t
     return JS_EvalInDebugScope(ctx, level, 0, input, input_len, filename);
 }
 
+uint32_t JS_SetNextScriptId(JSRuntime *rt, uint32_t id)
+{
+    const uint32_t old = rt->next_script + 1;
+
+    rt->next_script = id - 1;
+    return old;
+}
+
 JSValue JS_GetDebugThis(JSContext *ctx, int level)
 {
     JSRuntime *rt = ctx->rt;
@@ -8928,6 +8936,7 @@ int JS_WriteHeapSnapshot(JSRuntime *rt, const JSHeapSnapshotOptions *opt, JSInsp
 void JS_HeapSnapshotHold(JSHeapSnapshotSink *sink, JSValueConst v, const char *name) { (void)sink; (void)v; (void)name; }
 uint64_t JS_GetHeapObjectId(JSValueConst v) { (void)v; return 0; }
 JSValue JS_GetHeapObjectById(JSContext *ctx, uint64_t id) { (void)ctx; (void)id; return JS_UNDEFINED; }
+uint32_t JS_SetNextScriptId(JSRuntime *rt, uint32_t id) { (void)rt; (void)id; return 0; }
 JSValue JS_GetDebugThis(JSContext *ctx, int level) { (void)level; return JS_ThrowInternalError(ctx, "debugger not compiled in"); }
 JSValue JS_QueryObjects(JSContext *ctx, JSValueConst proto) { (void)proto; return JS_ThrowInternalError(ctx, "debugger not compiled in"); }
 bool JS_SetDebugSideEffects(JSRuntime *rt, bool allowed) { (void)rt; (void)allowed; return false; }
