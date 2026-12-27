@@ -140407,16 +140407,18 @@ int JS_AddIntrinsicAToB(JSContext *ctx)
 
 /* structuredClone */
 
+#if QJS_EMBED
+static void js_put_shown(JSContext *ctx, DynBuf *d, JSValueConst v);
+#endif
+
+JS_RARE_BEGIN
+
 typedef struct JSCloneState {
     JSContext *ctx;
     JSValue seen;       /* a Map: from each object that was reached to its clone */
 } JSCloneState;
 
 static JSValue js_clone_value(JSCloneState *s, JSValueConst v);
-
-#if QJS_EMBED
-static void js_put_shown(JSContext *ctx, DynBuf *d, JSValueConst v);
-#endif
 
 static JSValue js_clone_refuse(JSContext *ctx, JSValueConst v)
 {
@@ -140994,6 +140996,8 @@ int JS_AddIntrinsicStructuredClone(JSContext *ctx)
     JS_SetPropertyFunctionList(ctx, ctx->global_obj, js_structured_clone_funcs, countof(js_structured_clone_funcs));
     return js_builtins_added(ctx, pending);
 }
+
+JS_RARE_END
 
 bool JS_DetectModule(const char *input, size_t input_len)
 {
