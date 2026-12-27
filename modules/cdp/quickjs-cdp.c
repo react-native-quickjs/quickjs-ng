@@ -800,7 +800,7 @@ void qjs_cdp_reset_group(QJSCDPAgent *agent, int group) {
     s->box_ranges = NULL;
     reset_boxes(s);
     s->nreported = 0;
-    release_group(s, NULL);
+    while (s->nobjs) forget_object(s, s->nobjs - 1);
     if (s->runtime_enabled) send_event(s, "Runtime.executionContextsCleared", NULL);
   }
   leave(agent);

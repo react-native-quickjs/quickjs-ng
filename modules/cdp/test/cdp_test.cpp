@@ -480,6 +480,15 @@ TEST_F(CDPWaitTest, AStepOutOfAnAsyncFunctionEndsInTheOneThatAwaitsIt) {
   EXPECT_NE(find(R"J("reason":"step")J").find(R"J("functionName":"outer")J"), std::string::npos);
 }
 
+TEST_F(CDPTest, AGroupThatIsResetForgetsItsObjects) {
+  QJSCDPSession *s = qjs_cdp_connect(agent_, 0, this, nullptr, true);
+  ASSERT_NE(s, nullptr);
+  const char text[] = R"J({"id":9,"method":"Runtime.evaluate","params":{"expression":"({a: 1})"}})J";
+  qjs_cdp_dispatch(s, text, sizeof(text) - 1);
+  EXPECT_NE(objectId(find(R"J("id":9)J")), "");
+  qjs_cdp_reset_group(agent_, 0);
+}
+
 // What the agent cannot do is refused, so that a frontend does not show it as done.
 TEST_F(CDPWaitTest, WhatIsNotSupportedIsRefused) {
   const char *const refused[] = {
