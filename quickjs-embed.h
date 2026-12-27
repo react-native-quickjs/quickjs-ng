@@ -656,6 +656,13 @@ JS_EXTERN void JS_EndTermination(JSRuntime *rt);
 /* The runtime may now be used from the calling thread only. */
 JS_EXTERN void JS_SetOwnerThread(JSRuntime *rt);
 
+/* Atomics.waitAsync, in quickjs.h since it needs no part of this interface:
+   JS_SetAsyncWaitWake: what any thread calls when it notified a promise of the
+   runtime; JS_SettleAsyncWaits: settles what is due, on the runtime's thread, also
+   while a termination is raised; JS_NextAsyncWait: when the next timeout is. A
+   promise keeps its context and its buffer until it is settled. JS_FreeRuntime
+   drops those that still wait. */
+
 /* ---- Weak cells ------------------------------------------------------------ */
 
 /* Starts with the value, so that it can take the place of a slot. */

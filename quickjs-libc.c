@@ -199,6 +199,10 @@ typedef struct JSThreadState {
 #else
     void *recv_pipe;
 #endif // USE_WORKER
+#ifdef USE_WORKER
+    JSWaker wait_waker; /* another thread notified a promise of Atomics.waitAsync */
+    bool has_wait_waker;
+#endif
     JSClassID std_file_class_id;
     JSClassID worker_class_id;
     JSInterruptHandler *prev_interrupt_handler;
@@ -2760,6 +2764,53 @@ static int handle_posted_message(JSRuntime *rt, JSContext *ctx,
 #define JS_OS_POLL_RUN_TIMERS  (1 << 0)
 #define JS_OS_POLL_WORKERS     (1 << 1)
 #define JS_OS_POLL_SIGNALS     (1 << 2)
+#define JS_OS_POLL_ENDLESS     (1 << 3) /* a promise of Atomics.waitAsync without a timeout is worth waiting for */
+
+#ifdef USE_WORKER
+static void js_os_wake_wait(JSRuntime *rt, void *opaque)
+{
+    JSThreadState *ts = opaque;
+
+    js_waker_signal(&ts->wait_waker);
+}
+#endif
+
+/* Settles what is due of Atomics.waitAsync; then *min_delay is 0. Otherwise it is at most the time until the next timeout. True: there is
+   something to wait for. A promise without a timeout does not keep the program alive, as in node. */
+static bool js_os_run_waits(JSRuntime *rt, JSThreadState *ts, int *min_delay, bool endless)
+{
+    int64_t left;
+    int ms = -1;
+
+    if (JS_SettleAsyncWaits(rt) != 0) {
+        *min_delay = 0;
+        return true;
+    }
+    left = JS_NextAsyncWait(rt);
+    if (left < 0)
+        return false;
+#ifdef USE_WORKER
+    if (!ts->has_wait_waker) {
+        if (js_waker_init(&ts->wait_waker) == 0) {
+            ts->has_wait_waker = true;
+            JS_SetAsyncWaitWake(rt, js_os_wake_wait, ts);
+            left = JS_NextAsyncWait(rt); /* it may have been notified in the meantime */
+        } else {
+            ms = 100; /* nobody can wake this thread: it looks now and then */
+        }
+    }
+#else
+    if (left == INT64_MAX)
+        return false; /* there is no other thread */
+#endif
+    if (left == INT64_MAX && !endless)
+        return false;
+    if (left != INT64_MAX && (ms < 0 || left < ms * (int64_t)1000000))
+        ms = left > (INT32_MAX - 1) * (int64_t)1000000 ? INT32_MAX - 1 : (left + 999999) / 1000000;
+    if (ms >= 0 && (*min_delay < 0 || ms < *min_delay))
+        *min_delay = ms;
+    return true;
+}
 
 #if defined(_WIN32)
 static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
@@ -2767,6 +2818,7 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
     JSRuntime *rt = JS_GetRuntime(ctx);
     JSThreadState *ts = js_get_thread_state(rt);
     int min_delay, count;
+    bool waits;
     JSOSRWHandler *rh;
     struct list_head *el;
     HANDLE handles[MAXIMUM_WAIT_OBJECTS]; // 64
@@ -2780,12 +2832,19 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
             return -1;
         if (min_delay == 0)
             return 0; // expired timer
-        if (min_delay < 0)
+        waits = js_os_run_waits(rt, ts, &min_delay, (flags & JS_OS_POLL_ENDLESS) != 0);
+        if (min_delay == 0)
+            return 0;
+        if (min_delay < 0 && !waits)
             if (list_empty(&ts->os_rw_handlers) && list_empty(&ts->port_list))
                 return -1; /* no more events */
     }
 
     count = 0;
+#ifdef USE_WORKER
+    if (ts->has_wait_waker)
+        handles[count++] = ts->wait_waker.handle;
+#endif
     list_for_each(el, &ts->os_rw_handlers) {
         rh = list_entry(el, JSOSRWHandler, link);
         if (rh->fd == 0 && !JS_IsNull(rh->rw_func[0]))
@@ -2810,6 +2869,11 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
         if (min_delay != -1)
             timeout = min_delay;
         ret = WaitForMultipleObjects(count, handles, FALSE, timeout);
+#ifdef USE_WORKER
+        if (ret == 0 && ts->has_wait_waker)
+            js_waker_clear(&ts->wait_waker); /* the next turn settles it */
+        else
+#endif
         if (ret < (DWORD)count) {
             list_for_each(el, &ts->os_rw_handlers) {
                 rh = list_entry(el, JSOSRWHandler, link);
@@ -2859,6 +2923,7 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
     JSRuntime *rt = JS_GetRuntime(ctx);
     JSThreadState *ts = js_get_thread_state(rt);
     int r, w, ret, nfds, min_delay, poll_nfds;
+    bool waits;
     JSOSRWHandler *rh;
     struct list_head *el;
     struct pollfd *pfd, *pfds, pfds_local[64];
@@ -2887,7 +2952,10 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
             return -1;
         if (min_delay == 0)
             return 0; // expired timer
-        if (min_delay < 0)
+        waits = js_os_run_waits(rt, ts, &min_delay, (flags & JS_OS_POLL_ENDLESS) != 0);
+        if (min_delay == 0)
+            return 0;
+        if (min_delay < 0 && !waits)
             if (list_empty(&ts->os_rw_handlers) && list_empty(&ts->port_list))
                 return -1; /* no more events */
     }
@@ -2905,6 +2973,7 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
             nfds += !JS_IsNull(port->on_message_func);
         }
     }
+    nfds += ts->has_wait_waker;
 #endif // USE_WORKER
 
     if (nfds == 0) {
@@ -2946,6 +3015,8 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
             }
         }
     }
+    if (ts->has_wait_waker)
+        *pfd++ = (struct pollfd){ts->wait_waker.read_fd, POLLIN, 0};
 #endif // USE_WORKER
 
     // FIXME(bnoordhuis) the loop below is quadratic in theory but
@@ -2960,6 +3031,13 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
         goto done;
     }
     for (pfd = pfds; poll_nfds-- > 0; pfd++) {
+#ifdef USE_WORKER
+        if (ts->has_wait_waker && pfd->fd == ts->wait_waker.read_fd) {
+            if (pfd->revents != 0)
+                js_waker_clear(&ts->wait_waker); /* the next turn settles it */
+            continue;
+        }
+#endif
         rh = find_rh(ts, pfd->fd);
         if (rh) {
             r = (POLLERR|POLLHUP|POLLNVAL|POLLIN) * !JS_IsNull(rh->rw_func[0]);
@@ -4754,6 +4832,11 @@ void js_std_free_handlers(JSRuntime *rt)
     }
 
 #ifdef USE_WORKER
+    if (ts->has_wait_waker) {
+        JS_SetAsyncWaitWake(rt, NULL, NULL);
+        ts->has_wait_waker = false;
+        js_waker_close(&ts->wait_waker);
+    }
     /* XXX: free port_list ? */
     js_free_message_pipe(ts->recv_pipe);
     js_free_message_pipe(ts->send_pipe);
@@ -4900,7 +4983,8 @@ int js_std_loop(JSContext *ctx)
 
         js_std_promise_rejection_check(ctx);
 
-        if (!ts->can_js_os_poll || js_os_poll(ctx))
+        /* a program without qjs:os can still wait in Atomics.waitAsync */
+        if ((!ts->can_js_os_poll && JS_NextAsyncWait(rt) < 0) || js_os_poll(ctx))
             break;
     }
 done:
@@ -4926,6 +5010,8 @@ int js_std_loop_once(JSContext *ctx)
     /* run at most one expired timer */
     if (js_os_run_timers(rt, ctx, ts, &min_delay) < 0)
         return -2; /* error in timer callback */
+
+    js_os_run_waits(rt, ts, &min_delay, false);
 
     /* check if more work is pending */
     if (JS_IsJobPending(rt))
@@ -4970,8 +5056,9 @@ JSValue js_std_await(JSContext *ctx, JSValue obj)
             if (err != 0)
                 continue;       /* waiting for a timer or for input comes after all jobs that are ready */
             js_std_promise_rejection_check(ctx);
-            if (ts->can_js_os_poll)
-                js_os_poll(ctx);
+            if (ts->can_js_os_poll || JS_NextAsyncWait(rt) >= 0)
+                js_os_poll_internal(ctx, -1,
+                    JS_OS_POLL_RUN_TIMERS | JS_OS_POLL_WORKERS | JS_OS_POLL_SIGNALS | JS_OS_POLL_ENDLESS);
         } else {
             /* not a promise */
             ret = obj;
