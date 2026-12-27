@@ -67926,10 +67926,12 @@ static __exception int js_define_var(JSParseState *s, JSAtom name, int tok)
         if (name == JS_ATOM_let)
             return js_parse_error(s, "invalid lexical variable name 'let'");
         // |undefined| is allowed as an identifier except at the global
-        // scope of a classic script; sloppy or strict doesn't matter
+        // scope of a classic script; sloppy or strict doesn't matter.
+        // An eval has a scope of its own for it.
         if (name == JS_ATOM_undefined
         && fd->scope_level == 1
         && fd->is_global_var
+        && fd->eval_type == JS_EVAL_TYPE_GLOBAL
         && !fd->module) {
             return js_parse_error(s, "'undefined' already declared");
         }
