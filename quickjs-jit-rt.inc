@@ -1588,6 +1588,7 @@ static inline __attribute__((always_inline)) int jit_co_run(JSContext *ctx, JSAs
     regs = sf->var_buf + b->var_count;
     hs = regs + n;
     s->throw_flag = false;
+    gcp_runs(rt, sf->cur_gc_obj);
     sf->cur_sp = NULL;
     sf->cur_pc = NULL;
     sf->prev_frame = rt->current_stack_frame;
@@ -1693,6 +1694,7 @@ static inline __attribute__((always_inline)) int jit_co_again(JSContext *ctx, JS
         return 0;
     ctx->interrupt_counter--;
     regs = f->fr;
+    gcp_runs(rt, sf->cur_gc_obj);
     sf->cur_sp = NULL;
     sf->cur_pc = NULL;
     sf->prev_frame = rt->current_stack_frame;
