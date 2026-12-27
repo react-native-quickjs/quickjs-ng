@@ -134347,6 +134347,8 @@ static JSValue js_array_buffer_get_maxByteLength(JSContext *ctx,
     JSArrayBuffer *abuf = JS_GetOpaque2(ctx, this_val, class_id);
     if (!abuf)
         return JS_EXCEPTION;
+    if (abuf->detached)
+        return js_uint32(0);
     if (array_buffer_is_resizable(abuf))
         return js_uint32(abuf->max_byte_length);
     return js_uint32(abuf->byte_length);
@@ -137029,10 +137031,15 @@ static JSValue js_typed_array_constructor(JSContext *ctx,
             abuf = p->u.array_buffer;
             if (JS_ToIndex(ctx, &offset, argv[1]))
                 return JS_EXCEPTION;
+            if ((offset & ((1 << size_log2) - 1)) != 0)
+                return JS_ThrowRangeError(ctx, "invalid offset");
+            /* the length is converted before the buffer is looked at */
+            len = 0;
+            if (!JS_IsUndefined(argv[2]) && JS_ToIndex(ctx, &len, argv[2]))
+                return JS_EXCEPTION;
             if (abuf->detached)
                 return JS_ThrowTypeErrorDetachedArrayBuffer(ctx);
-            if ((offset & ((1 << size_log2) - 1)) != 0 ||
-                offset > abuf->byte_length)
+            if (offset > abuf->byte_length)
                 return JS_ThrowRangeError(ctx, "invalid offset");
             if (JS_IsUndefined(argv[2])) {
                 track_rab = array_buffer_is_resizable(abuf);
@@ -137041,10 +137048,6 @@ static JSValue js_typed_array_constructor(JSContext *ctx,
                         goto invalid_length;
                 len = (abuf->byte_length - offset) >> size_log2;
             } else {
-                if (JS_ToIndex(ctx, &len, argv[2]))
-                    return JS_EXCEPTION;
-                if (abuf->detached)
-                    return JS_ThrowTypeErrorDetachedArrayBuffer(ctx);
                 if ((offset + (len << size_log2)) > abuf->byte_length) {
                 invalid_length:
                     return JS_ThrowRangeError(ctx, "invalid length");
