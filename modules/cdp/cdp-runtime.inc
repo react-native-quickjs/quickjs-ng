@@ -1674,18 +1674,24 @@ static JSValue memory_set(
   return JS_UNDEFINED;
 }
 
+/* As with every function that is not of the language, stacks do not show it. */
+static JSValue host_function(JSContext *ctx, JSCFunction *func, const char *name, int length) {
+  JSValue f = JS_NewCFunction(ctx, func, name, length);
+  JS_HideFromStacks(f);
+  return f;
+}
+
 /* console.createTask(name).run(f) */
 static JSValue task_run(
     JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
   QJSCDPAgent *agent = agent_of(ctx);
   if (argc < 1 || !JS_IsFunction(ctx, argv[0]))
-    return JS_ThrowTypeErrorMessage(ctx, "First argument must be a function.");
+    return JS_ThrowErrorMessage(ctx, "First argument must be a function.");
   JSValue number =
       JS_IsObject(this_val) && agent
           ? private_number(agent, ctx, this_val, agent->stack_key)
           : JS_UNDEFINED;
-  if (JS_IsUndefined(number))
-    return JS_ThrowTypeErrorMessage(ctx, "'run' called with illegal receiver.");
+  if (JS_IsUndefined(number)) return JS_ThrowTypeError(ctx, "Illegal invocation");
   uint32_t id = 0;
   JS_ToUint32(ctx, &id, number);
   if (agent->async_depth) begin_running(agent, id);
@@ -1701,7 +1707,7 @@ static JSValue create_task(
   Json *name = argc > 0 && JS_IsString(argv[0]) ? text_of(ctx, argv[0]) : NULL;
   if (!agent || !name || name->len == 0) {
     json_free(name);
-    return JS_ThrowTypeErrorMessage(
+    return JS_ThrowErrorMessage(
         ctx, "First argument must be a non-empty string.");
   }
   const uint32_t id =
@@ -1715,7 +1721,7 @@ static JSValue create_task(
   JS_DefinePropertyValue(ctx, o, key, JS_NewUint32(ctx, id), 0);
   JS_FreeAtom(ctx, key);
   JS_DefinePropertyValueStr(
-      ctx, o, "run", JS_NewCFunction(ctx, task_run, "run", 1), JS_PROP_C_W_E);
+      ctx, o, "run", host_function(ctx, task_run, "run", 1), JS_PROP_C_W_E);
   return o;
 }
 
@@ -1804,7 +1810,7 @@ bool qjs_cdp_add_console(QJSCDPAgent *agent, JSContext *ctx) {
   if (ok)
     ok = JS_DefinePropertyValueStr(
              ctx, console, "createTask",
-             JS_NewCFunction(ctx, create_task, "createTask", 1),
+             host_function(ctx, create_task, "createTask", 1),
              JS_PROP_C_W_E) >= 0;
   if (ok)
     ok = JS_DefinePropertyValueStr(
