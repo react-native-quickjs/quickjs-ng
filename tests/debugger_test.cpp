@@ -1200,6 +1200,47 @@ TEST_F(DebuggerTest, EvaluationsChangeTheVariablesOfTheFrame) {
       "57,2,55");
 }
 
+// The function made by an evaluation has the variable for itself when the
+// frame and the evaluation are gone.
+TEST_F(DebuggerTest, AFunctionMadeByAnEvaluationOutlivesIt) {
+  TraceState st;
+  JS_SetDebugTraceHandler(ctx_, traceCb, &st);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "within", JS_NewCFunction(ctx_, evalWithin, "within", 3));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(
+      evalToString(
+          "var keep;\n"
+          "function f(p) { let a = { n: p };\n"
+          "  within(1, 0, 'keep = () => { a = { n: a.n + 1 }; return a.n }');\n"
+          "  return a.n }\n"
+          "f(2)"),
+      "2");
+  JS_RunGC(rt_);
+  EXPECT_EQ(evalToString("f(5); keep(); keep() + ',' + keep()"), "7,8");
+}
+
+// Both an evaluation and one inside of it change the same variable: neither
+// change is lost.
+TEST_F(DebuggerTest, AnEvaluationInsideAnEvaluation) {
+  TraceState st;
+  JS_SetDebugTraceHandler(ctx_, traceCb, &st);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "within", JS_NewCFunction(ctx_, evalWithin, "within", 3));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(
+      evalToString(
+          "function f() { let a = 'a', b = { t: 'b' };\n"
+          "  within(1, 0, `a += 1; b = { t: b.t + 1 };\n"
+          "    within(3, 0, 'a += 2; b = { t: b.t + 2 }');\n"
+          "    a += 3; b = { t: b.t + 3 }`);\n"
+          "  return a + ',' + b.t }\n"
+          "f()"),
+      "a123,b123");
+}
+
 // A name found nowhere in the scopes that are looked at is not that of a
 // variable further in, and one of a variable that is gone is not that of
 // another one further out.

@@ -8548,11 +8548,23 @@ typedef struct JSDebugEval {
     JSAtom *inner;
     int ninner;
     bool outside;
+    const void *frame;              /* stands for the frame as long as it lasts */
+    const JSStackFrame *copy;       /* that is on the stack for the evaluated code */
+    const struct JSDebugEval *prev; /* the evaluation that this one is inside of */
 } JSDebugEval;
 
 enum { JS_DEBUG_NO_SCOPES = -2 };
 static int js_debug_frame_scope(JSContext *ctx, const JSFunctionBytecode *b, const JSDebugFrame *fr, int *pscope);
 static int js_debug_inner_names(JSContext *ctx, JSDebugEval *e, int level, int first, int scope);
+
+/* Is it the copy of a frame that evaluated code runs in? */
+static bool js_debug_is_copy(const JSRuntime *rt, const JSStackFrame *sf)
+{
+    for (const JSDebugEval *e = rt->debug_eval; e != NULL; e = e->prev)
+        if (e->copy == sf && sf != NULL)
+            return true;
+    return false;
+}
 
 /* How many scopes between the function and where the code is evaluated declare the name? */
 static int js_debug_inner_count(const JSRuntime *rt, JSAtom name)
@@ -8579,15 +8591,18 @@ static JSVarRef *js_debug_eval_copy(JSContext *ctx, JSVarRef *ref, int idx, bool
     return ref;
 }
 
+/* The copy that there is already, also that of an evaluation around this one in the same frame: it is written back when that one ends. */
 static JSVarRef *js_debug_eval_known(JSContext *ctx, int idx, bool is_arg)
 {
-    const JSDebugEval *e = ctx->rt->debug_eval;
+    const JSDebugEval *own = ctx->rt->debug_eval;
 
-    for (int i = 0; i < e->ncopies; i++)
-        if (e->copies[i].idx == idx && e->copies[i].is_arg == is_arg) {
-            JS_VAR_REF_DUP(e->copies[i].ref);
-            return e->copies[i].ref;
-        }
+    for (const JSDebugEval *e = own; e != NULL; e = e->prev) {
+        for (int i = 0; e->frame == own->frame && i < e->ncopies; i++)
+            if (e->copies[i].idx == idx && e->copies[i].is_arg == is_arg) {
+                JS_VAR_REF_DUP(e->copies[i].ref);
+                return e->copies[i].ref;
+            }
+    }
     return NULL;
 }
 
@@ -8673,6 +8688,8 @@ JSValue JS_EvalInDebugScope(JSContext *ctx, int level, int scope, const char *in
     const int nvars = fr.at.light && !fr.copies ? regvm_light_var_bound(b) : b->var_count;
 
     eval.outside = left > 0;
+    eval.prev = saved_debug_eval;
+    eval.frame = fr.cb ? (const void *)fr.fp : fr.at.light ? (const void *)fr.at.light : (const void *)fr.at.sf;
     real = fr.cb || fr.at.light || fr.copies ? NULL : sf;
     refs = js_mallocz(ctx, sizeof(refs[0]) * (nrefs + 1));
     if (!refs || (!fr.copies && js_debug_make_arguments(ctx, b, sf, nvars)))
@@ -8710,6 +8727,7 @@ JSValue JS_EvalInDebugScope(JSContext *ctx, int level, int scope, const char *in
 #endif
     rt->current_stack_frame = &frame;
     rt->debug_eval_frame = &frame;
+    eval.copy = &frame;
     rt->debug_eval = &eval;
 
 #if QJS_EMBED
@@ -141920,6 +141938,8 @@ static bool js_debug_walk_next(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out)
 #endif
         if (!regvm_debug_iter_next(&w->it, &out->at))
             return false;
+        if (unlikely(rt->debug_eval != NULL) && js_debug_is_copy(rt, out->at.sf))
+            continue;                   /* the frame itself comes further out */
 #if QJS_JIT
         w->after_js = out->at.light != NULL || jit_bc_of(out->at.sf->cur_func) != NULL;
         if (out->at.callee_ret != NULL && js_jit_is_return(out->at.callee_ret))
