@@ -61386,6 +61386,7 @@ typedef struct JSParseState {
     JSToken token;
     bool got_lf; /* true if got line feed before the current token */
     const uint8_t *last_ptr;
+    const uint8_t *assign_start; /* of the assignment expression that is parsed: only there can a pattern be, not in an operand */
 #if QJS_EMBED
     const uint8_t *await_end; /* behind the last `await` that was taken for a variable, as last_ptr gives it */
 #endif
@@ -69008,7 +69009,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             if (s->token.val == '[' && (n = js_parse_plain_elements(s, &made)) < 0)
                 return -1;
 #endif
-            if (n == 0 && js_parse_is_pattern(s, &skip_bits)) {
+            if (n == 0 && s->token.ptr == s->assign_start && js_parse_is_pattern(s, &skip_bits)) {
                 if (js_parse_destructuring_element(s, 0, false, false, skip_bits & SKIP_HAS_ELLIPSIS, true, false) < 0)
                     return -1;
             } else {
@@ -70189,6 +70190,7 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
         /* name0 is used to check for OP_set_name pattern, not duplicated */
         name0 = s->token.u.ident.atom;
     }
+    s->assign_start = s->token.ptr;
     if (js_parse_cond_expr(s, parse_flags))
         return -1;
 
