@@ -61063,6 +61063,7 @@ typedef struct JSFunctionDef {
     JSFunctionKindEnum func_kind : 8;
     JSParseFunctionEnum func_type : 7;
     uint8_t is_strict_mode : 1;
+    bool in_sloppy_class : 1; /* the code is strict only because it is in a class: the frame that runs it is sloppy */
     JSAtom func_name; /* JS_ATOM_NULL if no name */
     bool tdz_done, tdz_eval; /* js_tdz_prove_tree was here; the function or one in it has a direct eval */
     bool has_with_var; /* some variable is a `with` object holder */
@@ -66818,7 +66819,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
     JSFunctionDef *method_fd, *ctor_fd;
     int class_name_var_idx, prop_type, ctor_cpool_offset;
     int class_flags = 0, i, define_class_offset;
-    bool is_static, is_private, is_strict_mode;
+    bool is_static, is_private, is_strict_mode, in_sloppy_class;
     const uint8_t *class_start_ptr = s->token.ptr;
     int elem_line, elem_col;    /* the place of the element that is parsed */
     const uint8_t *start_ptr;
@@ -66826,6 +66827,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
 
     /* classes are parsed and executed in strict mode */
     is_strict_mode = fd->is_strict_mode;
+    in_sloppy_class = fd->in_sloppy_class;
+    fd->in_sloppy_class |= !is_strict_mode;
     fd->is_strict_mode = true;
     if (next_token(s))
         goto fail;
@@ -67340,6 +67343,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
     JS_FreeAtom(ctx, class_name);
     JS_FreeAtom(ctx, class_var_name);
     fd->is_strict_mode = is_strict_mode;
+    fd->in_sloppy_class = in_sloppy_class;
     return 0;
  fail:
     JS_FreeAtom(ctx, name);
@@ -67931,6 +67935,13 @@ static void put_lvalue(JSParseState *s, int opcode, int scope,
 
     switch(opcode) {
     case OP_scope_get_var:  /* val -- */
+        if (!is_let && s->cur_func->in_sloppy_class) {
+            /* a name that does not exist is an error here, which the store does not know: a read is one, too */
+            emit_op(s, OP_scope_get_var);
+            emit_atom(s, name);
+            emit_scope(s, scope);
+            emit_op(s, OP_drop);
+        }
         emit_op(s, is_let ? OP_scope_put_var_init : OP_scope_put_var);
         emit_own_atom(s, name);
         emit_scope(s, scope);
