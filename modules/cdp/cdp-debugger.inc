@@ -1028,6 +1028,10 @@ static JSValue frame_this(QJSCDPAgent *agent, JSContext *ctx, int level) {
     drop_exception(ctx);
     v = JS_UNDEFINED;
   }
+  /* a function that does not use its `this` has not kept it: one that is not strict has an object there */
+  JSDebugFrameInfo info;
+  if (JS_IsUndefined(v) && JS_GetFrameInfoAtLevel(ctx, level, &info) == 0 && !info.is_strict)
+    v = JS_GetGlobalObject(ctx);
   return v;
 }
 
