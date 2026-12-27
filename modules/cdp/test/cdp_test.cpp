@@ -808,6 +808,20 @@ TEST_F(CDPWaitTest, AProfileHasTheFunctionsOfInterpretedWebAssembly) {
   expect_wasm_profile(find(R"J("id":43)J"));
 }
 
+// A variable that the frame has no place for: the error comes from the code that declares it, a frame of its own.
+TEST_F(CDPWaitTest, ARefusedVariableIsAnErrorOfTheEvaluation) {
+  send(R"J({"id":70,"method":"Debugger.enable"})J");
+  answers_ = {R"J({"id":71,"method":"Debugger.evaluateOnCallFrame","params":{"callFrameId":"0","expression":"var fresh = 1"}})J",
+              R"J({"id":72,"method":"Debugger.evaluateOnCallFrame","params":{"callFrameId":"0","expression":"typeof fresh"}})J"};
+  run("function outer(arg) { return function inner() { arg; debugger; } } outer(1)(); 1", "refused.js");
+  const std::string r = find(R"J("id":71)J");
+  EXPECT_NE(r.find("EvalError: Identifier 'fresh' cannot be declared"), std::string::npos) << r;
+  const size_t own = r.find("    at eval"), caller = r.find("    at inner");
+  EXPECT_NE(own, std::string::npos) << r;
+  EXPECT_TRUE(caller != std::string::npos && own < caller) << r;
+  EXPECT_NE(find(R"J("id":72)J").find("undefined"), std::string::npos) << find(R"J("id":72)J");
+}
+
 // The variables that a function does not use are gone when its maker has returned, and a scope without any is none.
 TEST_F(CDPWaitTest, AFunctionListsOnlyTheVariablesItHolds) {
   run("function make() { let held = 1, lost = 2; { let gone = 3; return function f() { return held; }; } }\n"

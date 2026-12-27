@@ -38812,6 +38812,21 @@ static __exception int regvm_cmp_take(JSContext *ctx, int sub, JSValue a,
 #define JS_THROW_ERROR_DELETE_SUPER   3
 #define JS_THROW_ERROR_ITERATOR_THROW 4
 #define JS_THROW_VAR_HIDDEN           5 /* a debugger evaluates a name whose variable cannot be reached */
+#define JS_THROW_VAR_REFUSED          6 /* ... or declares one that the frame has no place for */
+
+#if JS_ENABLE_DEBUGGER
+static JS_PRINTF_FORMAT_ATTR(3, 4) int js_debug_refuse(JSContext *ctx, JSErrorEnum kind, const char *fmt, ...);
+#endif
+
+static void js_throw_refused(JSContext *ctx, JSAtom name)
+{
+#if JS_ENABLE_DEBUGGER
+    char buf[ATOM_GET_STR_BUF_SIZE];
+
+    js_debug_refuse(ctx, JS_EVAL_ERROR, "Identifier '%s' cannot be declared with 'var' in current evaluation scope, consider trying 'let' instead",
+                    JS_AtomGetStr(ctx, buf, sizeof(buf), name));
+#endif
+}
 
 #if QJS_REGVM
 /*
@@ -50780,6 +50795,8 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                     JS_ThrowTypeError(ctx, "iterator does not have a throw method");
                 else if (type == JS_THROW_VAR_HIDDEN)
                     JS_ThrowReferenceErrorNotDefined(ctx, atom);
+                else if (type == JS_THROW_VAR_REFUSED)
+                    js_throw_refused(ctx, atom);
                 else
                     JS_ThrowInternalError(ctx, "invalid throw var type %d", type);
                 goto exception;
@@ -53874,6 +53891,8 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                         JS_ThrowTypeError(ctx, "iterator does not have a throw method");
                     else if (type == JS_THROW_VAR_HIDDEN)
                         JS_ThrowReferenceErrorNotDefined(ctx, atom);
+                    else if (type == JS_THROW_VAR_REFUSED)
+                        js_throw_refused(ctx, atom);
                     else
                         JS_ThrowInternalError(ctx, "invalid throw var type %d", type);
                     goto exception;
@@ -56435,6 +56454,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     JS_ThrowTypeError(ctx, "iterator does not have a throw method");
                 else if (type == JS_THROW_VAR_HIDDEN)
                     JS_ThrowReferenceErrorNotDefined(ctx, atom);
+                else if (type == JS_THROW_VAR_REFUSED)
+                    js_throw_refused(ctx, atom);
                 else
                     JS_ThrowInternalError(ctx, "invalid throw var type %d", type);
             }
@@ -61973,6 +61994,7 @@ typedef struct JSFunctionDef {
     int scope_first;    /* index into vd->vars of first lexically scoped variable */
 
     int global_var_count;
+    JSAtom refused_var; /* of global_vars: running the code is an error, JS_THROW_VAR_REFUSED */
     int global_var_size;
     JSGlobalVar *global_vars;
 
@@ -79423,6 +79445,14 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
                 LabelSlot *ls;
 
                 label = get_u32(bc_buf + pos + 1);
+    if (unlikely(s->refused_var != JS_ATOM_NULL)) {
+        dbuf_putc(&bc_out, OP_source_loc);
+        dbuf_put_u32(&bc_out, 1);
+        dbuf_put_u32(&bc_out, 1);
+        dbuf_putc(&bc_out, OP_throw_error);
+        dbuf_put_atom(ctx, &bc_out, JS_DupAtom(ctx, s->refused_var));
+        dbuf_putc(&bc_out, JS_THROW_VAR_REFUSED);
+    }
                 assert(label >= 0 && label < s->label_count);
                 ls = &s->label_slots[label];
                 if (code_match(&cc, ls->pos, OP_ret, -1)) {
@@ -103072,7 +103102,7 @@ static JS_PRINTF_FORMAT_ATTR(3, 4) int js_debug_refuse(JSContext *ctx, JSErrorEn
     return -1;
 }
 
-static __exception int js_debug_may_declare(JSContext *ctx, const JSFunctionDef *fd, const JSStackFrame *sf, const JSFunctionBytecode *b)
+static __exception int js_debug_may_declare(JSContext *ctx, JSFunctionDef *fd, const JSStackFrame *sf, const JSFunctionBytecode *b)
 {
     const JSStackFrame *in = ctx->rt->debug_eval_frame;
 
@@ -103090,8 +103120,8 @@ static __exception int js_debug_may_declare(JSContext *ctx, const JSFunctionDef 
         case JS_DEBUG_NAME_TAKEN:
             return js_debug_refuse(ctx, JS_SYNTAX_ERROR, "Identifier '%s' has already been declared", buf);
         case JS_DEBUG_NAME_REFUSED:
-            return js_debug_refuse(ctx, JS_EVAL_ERROR, "Identifier '%s' cannot be declared with 'var' in current evaluation scope, "
-                                  "consider trying 'let' instead", buf);
+            fd->refused_var = name;
+            return 0;
         }
     }
     return 0;
