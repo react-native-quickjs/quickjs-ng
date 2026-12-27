@@ -2714,7 +2714,7 @@ typedef struct JSDebugFnInfo {
     int body_scope;
     int split;                      /* the first variable that is of the body and not of the parameters, or -1: they are not told apart */
     int nscopes, nvars;
-    struct InspScope { int parent, line, col, end_line, end_col; } *scopes;
+    struct InspScope { int parent, line, col, end_line, end_col; bool is_class; } *scopes;
     struct InspClosure { JSAtom name; int idx; uint8_t type; bool is_const; } *closures; /* as JSClosureVar */
     int nclosures, nargs;
     struct InspVar { JSAtom name; int scope; uint8_t var_kind; bool captured, unmade, is_const, lexical; } *vars; /* the arguments, then the variables */
@@ -3214,13 +3214,13 @@ static void js_debug_keep_scopes(JSContext *ctx, const JSFunctionDef *fd, JSFunc
     f->nscopes = fd->scope_count;
     for (i = 0; i < fd->scope_count; i++)
         f->scopes[i] = (struct InspScope){ fd->scopes[i].parent, fd->scopes[i].line, fd->scopes[i].col, fd->scopes[i].end_line,
-                                           fd->scopes[i].end_col };
+                                           fd->scopes[i].end_col, fd->scopes[i].is_class };
     f->scopes[0].line = 0; /* everything is in it */
     for (i = 0; i < b->arg_count + b->var_count; i++) {
         const JSVarDef *vd = &b->vardefs[i];
 
         f->vars[f->nvars++] = (struct InspVar){ JS_DupAtom(ctx, vd->var_name), i < b->arg_count ? 0 : vd->scope_level, vd->var_kind,
-                                                vd->is_captured, vd->is_unmade, vd->is_const, vd->is_lexical };
+                                                vd->is_captured, vd->is_unmade || (vd->scope_level > 0 && !vd->is_captured && fd->scopes[vd->scope_level].is_class), vd->is_const, vd->is_lexical };
     }
     f->nargs = b->arg_count;
     f->dynamic = fd->is_dynamic;
@@ -3579,8 +3579,8 @@ static void insp_put_place(InspScopes *k, const JSDebugFnInfo *f, int shown)
     JSDebugScope *s = &k->list[k->n - 1];
 
     if (shown == 0) {
-        s->line = f->line;
-        s->col = f->col;
+        s->line = f->start_line;
+        s->col = f->start_col;
         s->end_line = f->end_line;
         s->end_col = f->end_line ? f->end_col + 1 : 0;
     } else {
@@ -3634,6 +3634,12 @@ static bool insp_has_vars(const JSValue *slot)
 
 static int insp_module_vars(InspScopes *k, const JSDebugFnInfo *f, JSVarRef **refs, const int *up, const int *var, int n, int level);
 
+/* The scope of a class with a name is there also if nothing uses the name. */
+static bool insp_is_class_scope(const JSDebugFnInfo *f, int scope)
+{
+    return scope > 0 && scope < f->nscopes && f->scopes[scope].is_class;
+}
+
 /* The scopes of the frame itself, from `scope` out. */
 static int insp_frame_scopes(InspScopes *k, const JSDebugFnInfo *f, const JSFunctionBytecode *b, JSValue *args, int nargs, JSValue *vars, int nvars,
                              int scope, JSVarRef **refs)
@@ -3642,7 +3648,7 @@ static int insp_frame_scopes(InspScopes *k, const JSDebugFnInfo *f, const JSFunc
 
     for (scope = insp_shown_scope(f, scope); scope >= 0; scope = insp_outer_scope(f, scope)) {
         const char *kind = insp_scope_kind(f, scope);
-        bool made = false;
+        bool made = insp_is_class_scope(f, scope);
 
         if (scope == 0 && f->kind <= INSP_FN_ARROW)
             kind = "local";
@@ -3674,12 +3680,13 @@ static int insp_frame_scopes(InspScopes *k, const JSDebugFnInfo *f, const JSFunc
                     return -1;
                 insp_put_place(k, f, scope);
             }
-            for (int i = 0; i < f->nvars; i++) {
+            for (int j = 0; j < 2 * f->nvars; j++) {
+                const int i = j % f->nvars;     /* those that code of eval made come last */
                 const bool arg = i < b->arg_count;
                 const int at = arg ? i : i - b->arg_count;
                 JSValue *slot = arg ? (at < nargs ? &args[at] : NULL) : at < nvars ? &vars[at] : NULL;
 
-                if (insp_var_scope(f, i) != scope)
+                if (insp_var_scope(f, i) != scope || insp_is_var_object(f->vars[i].name) != (j >= f->nvars))
                     continue;
                 if (kind[0] == 'w') {
                     if (f->vars[i].name != JS_ATOM__with_ || slot == NULL || !JS_IsObject(*slot))
@@ -3772,8 +3779,8 @@ static int insp_closure_scopes(InspScopes *k, const JSDebugFnInfo *f, const JSFu
             if (f->vars[i].captured && insp_var_scope(f, i) == 0)
                 name = f->name;
         for (scope = insp_shown_scope(f, scope); scope >= 0; scope = insp_outer_scope(f, scope)) {
-            const char *kind = insp_scope_kind(f, scope);
-            bool made = scope == 0 && f->kind != INSP_FN_SCRIPT && f->kind != INSP_FN_EVAL;
+            const char *kind = scope == 0 && f->kind == INSP_FN_EVAL ? "closure" : insp_scope_kind(f, scope);
+            bool made = scope == 0 ? f->kind != INSP_FN_SCRIPT && f->kind != INSP_FN_EVAL : insp_is_class_scope(f, scope);
 
             for (int pass = 0; pass < 2; pass++) {
                 if (pass == 1) {
@@ -3785,11 +3792,12 @@ static int insp_closure_scopes(InspScopes *k, const JSDebugFnInfo *f, const JSFu
                         k->list[k->n - 1].variables = JS_DEBUG_SCOPE_UNAVAILABLE;
                     insp_put_place(k, f, scope);
                 }
-                for (int i = 0; i < f->nvars; i++) {
+                for (int at = 0; at < 2 * f->nvars; at++) {
+                    const int i = at % f->nvars;
                     JSValue *slot = &none;
                     const JSAtom v = f->vars[i].name;
 
-                    if (insp_var_scope(f, i) != scope || f->vars[i].unmade)
+                    if (insp_var_scope(f, i) != scope || f->vars[i].unmade || insp_is_var_object(v) != (at >= f->nvars))
                         continue;
                     for (int j = 0; j < n && f->vars[i].captured; j++)
                         if (up[j] == level && var[j] == i && refs[j] != NULL) {
@@ -3967,12 +3975,14 @@ int JS_SetDebugScopeVariable(JSContext *ctx, int level, JSValueConst func, int s
     return r < 0 ? -3 : k.result;
 }
 
-/* The variable that a direct eval at the frame starts to look from, with scope number `skip` as the innermost: an index, -1 for none, or
-   JS_DEBUG_NO_SCOPES. */
-static int js_debug_frame_scope(JSContext *ctx, const JSFunctionBytecode *b, const JSDebugFrame *fr, int skip)
+/* The variable that a direct eval at the frame starts to look from, with scope number `*pskip` as the innermost: an index, -1 for none, or
+   JS_DEBUG_NO_SCOPES. Not 0 in `*pskip` afterwards: the scope is one around the function. */
+static int js_debug_frame_scope(JSContext *ctx, const JSFunctionBytecode *b, const JSDebugFrame *fr, int *pskip)
 {
     const JSDebugFnInfo *f = insp_info(ctx->rt, b);
-    int line, col, scope;
+    int line, col, scope, skip = *pskip;
+
+    *pskip = 0;
 
     if (f == NULL)
         return JS_DEBUG_NO_SCOPES;
@@ -3983,10 +3993,86 @@ static int js_debug_frame_scope(JSContext *ctx, const JSFunctionBytecode *b, con
         for (int i = b->arg_count; i < f->nvars; i++)
             if (f->vars[i].scope == scope)
                 found = i - b->arg_count;
-        if (found >= 0 && scope != 0 && skip-- <= 0)
+        if (found < 0 || scope == 0)
+            continue;
+        if (skip <= 0)
             return found;
+        if (scope != f->body_scope || f->split >= 0) /* else it is one with the arguments */
+            skip--;
     }
+    *pskip = skip > 0 && f->split < 0 ? skip : 0;
     return -1;
+}
+
+/* The names that the scopes of a frame from number `first` to before number `scope` declare */
+static int js_debug_inner_names(JSContext *ctx, JSDebugEval *e, int level, int first, int scope)
+{
+    JSDebugScope *scopes;
+    int size = 0, r = 0;
+    const int n = JS_GetDebugScopes(ctx, level, JS_UNDEFINED, &scopes);
+
+    if (n < 0)
+        return -1;
+    for (int i = max_int(first, 0); i < n && i < scope && r == 0; i++) {
+        JSPropertyEnum *names;
+        uint32_t count;
+
+        if (scopes[i].kind[0] == 'w')
+            continue;
+        if (JS_GetOwnPropertyNames(ctx, &names, &count, scopes[i].object, JS_GPN_STRING_MASK) < 0) {
+            r = -1;
+            break;
+        }
+        if (js_resize_array(ctx, (void **)&e->inner, sizeof(e->inner[0]), &size, e->ninner + count) == 0)
+            for (uint32_t j = 0; j < count; j++)
+                e->inner[e->ninner++] = JS_DupAtom(ctx, names[j].atom);
+        else
+            r = -1;
+        JS_FreePropertyEnum(ctx, names, count);
+    }
+    JS_FreeDebugScopes(ctx, scopes, n);
+    return r;
+}
+
+/* Which variable around the function a name stands for is known of the source: the first one, or that after the `*pskip` that are inside of where
+   the code is evaluated. Is that one gone, as no closure captured it? It is not a variable of the same name further out then. In `*pskip`
+   afterwards: how many of those inside are not gone. */
+static bool js_debug_name_gone(JSRuntime *rt, const JSFunctionBytecode *b, JSAtom name, int *pskip)
+{
+    const JSDebugFnInfo *f = insp_info(rt, b);
+    int skip = *pskip;
+
+    *pskip = 0;
+    if (f == NULL)
+        return false;
+    for (int scope = f->parent_scope; (f = f->parent) != NULL; scope = f->parent_scope)
+        for (scope = insp_shown_scope(f, scope); scope >= 0; scope = insp_outer_scope(f, scope))
+            for (int i = 0; i < f->nvars; i++)
+                if (f->vars[i].name == name && !f->vars[i].unmade && insp_var_scope(f, i) == scope) {
+                    if (skip-- <= 0)
+                        return !f->vars[i].captured;
+                    *pskip += f->vars[i].captured;
+                    break;
+                }
+    return false;
+}
+
+/* The same for a name that evaluated code uses and that none of the variables it can reach has. */
+static bool js_debug_name_hidden(JSContext *ctx, const JSFunctionDef *fd, JSAtom name)
+{
+    int skip = js_debug_inner_count(ctx->rt, name);
+
+    return fd->debug_caller != NULL && js_debug_name_gone(ctx->rt, fd->debug_caller, name, &skip);
+}
+
+/* Is the `this` of evaluated code, which has none to reach, that of a script around arrow functions? */
+static bool js_debug_this_is_global(JSContext *ctx, const JSFunctionDef *fd)
+{
+    const JSDebugFnInfo *f = fd->debug_caller != NULL ? insp_info(ctx->rt, fd->debug_caller) : NULL;
+
+    while (f != NULL && (f->kind == INSP_FN_ARROW || f->kind == INSP_FN_EVAL))
+        f = f->parent;
+    return f != NULL && f->kind == INSP_FN_SCRIPT;
 }
 
 JSValue JS_GetGlobalLexicalNames(JSContext *ctx)

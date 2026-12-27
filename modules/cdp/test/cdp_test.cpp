@@ -474,6 +474,38 @@ TEST_F(CDPWaitTest, SkippingAllPausesSkipsThem) {
   EXPECT_EQ(pauses(), 10);
 }
 
+TEST_F(CDPWaitTest, TheStatementDebuggerIsABreakpointToo) {
+  send(R"J({"id":3,"method":"Debugger.setBreakpointsActive","params":{"active":false}})J");
+  EXPECT_EQ(run("debugger; 7", "stop.js"), 7);
+  EXPECT_EQ(pauses(), 0);
+  send(R"J({"id":4,"method":"Debugger.setBreakpointsActive","params":{"active":true}})J");
+  EXPECT_EQ(run("debugger; 7", "stop.js"), 7);
+  EXPECT_EQ(pauses(), 1);
+}
+
+// The step out of an async function ends where the one that awaits it goes on.
+TEST_F(CDPWaitTest, AStepOutOfAnAsyncFunctionEndsInTheOneThatAwaitsIt) {
+  answers_ = {R"J({"id":5,"method":"Debugger.stepOut"})J"};
+  run("async function inner() { await 1;\n"
+      "  debugger; }\n"
+      "async function outer() { await inner();\n"
+      "  return 2; }\n"
+      "Promise.resolve().then(() => 1);\n"
+      "outer(); 0", "steps.js");
+  drain();
+  EXPECT_EQ(pauses(), 2);
+  EXPECT_NE(find(R"J("reason":"step")J").find(R"J("functionName":"outer")J"), std::string::npos);
+}
+
+TEST_F(CDPTest, AGroupThatIsResetForgetsItsObjects) {
+  QJSCDPSession *s = qjs_cdp_connect(agent_, 0, this, nullptr, true);
+  ASSERT_NE(s, nullptr);
+  const char text[] = R"J({"id":9,"method":"Runtime.evaluate","params":{"expression":"({a: 1})"}})J";
+  qjs_cdp_dispatch(s, text, sizeof(text) - 1);
+  EXPECT_NE(objectId(find(R"J("id":9)J")), "");
+  qjs_cdp_reset_group(agent_, 0);
+}
+
 // What the agent cannot do is refused, so that a frontend does not show it as done.
 TEST_F(CDPWaitTest, WhatIsNotSupportedIsRefused) {
   const char *const refused[] = {

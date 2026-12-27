@@ -223,6 +223,7 @@ struct QJSCDPSession {
 
   bool debugger_enabled, stopping, breakpoints_active;
   bool skip_pauses, skip_by_host;
+  bool stays; /* has not let the pause before a script go yet */
   int instrumentation, async_depth;
   Breakpoint **bps;
   int nbps;
@@ -303,6 +304,7 @@ struct QJSCDPAgent {
   bool paused, resumed, instrumentation_pause, returning, end_program;
   bool pause_after; /* another pause was asked for during that one */
   int paused_group, stop_flags;
+  int target_group; /* a pause or a step is to end in this one, and nothing stops the others until then. 0: in any */
   JSContext *paused_ctx;
   Place *places;
   int nplaces;
@@ -825,7 +827,7 @@ void qjs_cdp_reset_group(QJSCDPAgent *agent, int group) {
     s->box_ranges = NULL;
     reset_boxes(s);
     s->nreported = 0;
-    release_group(s, NULL);
+    while (s->nobjs) forget_object(s, s->nobjs - 1);
     if (s->runtime_enabled) send_event(s, "Runtime.executionContextsCleared", NULL);
   }
   leave(agent);
@@ -1092,7 +1094,7 @@ static Json *parse_details(const char *text) {
 
 void qjs_cdp_schedule_pause(QJSCDPSession *s, const char *reason, const char *details) {
   if (s->dead || !s->debugger_enabled || !can_pause(s) || s->agent->paused || !s->breakpoints_active) return;
-  if (!s->reasons || !s->reasons->first) ask_next_call(s->agent);
+  if (!s->reasons || !s->reasons->first) ask_next_call(s->agent, s->group);
   if (!s->reasons) s->reasons = json_array();
   add_reason(s->reasons, reason, parse_details(details));
 }
@@ -1111,6 +1113,7 @@ void qjs_cdp_cancel_pause(QJSCDPSession *s) {
     json_free(s->reasons);
     s->reasons = NULL;
     s->agent->pause_next = false;
+    s->agent->target_group = 0;
     update_armed(s->agent);
   }
 }
@@ -1122,10 +1125,21 @@ void qjs_cdp_break_program(QJSCDPSession *s, JSContext *ctx, const char *reason,
   if (s->dead || !c || !s->debugger_enabled || !can_pause(s) || !may_pause(agent, c->group)) return;
   if (JS_GetFrameInfoAtLevel(ctx, 0, &f) < 0 || stack_in_box(agent, ctx, c->group, true)) return;
   enter(agent);
-  if (!s->reasons) s->reasons = json_array();
+  /* what was asked for before is for a pause of its own, later */
+  Json *others = s->reasons;
+  s->reasons = json_array();
   add_reason(s->reasons, reason, parse_details(details));
   forget_step(agent);
-  if (pause_here(agent, ctx, c->group, 0, JS_UNDEFINED, false, false)) {
+  const bool end = pause_here(agent, ctx, c->group, 0, JS_UNDEFINED, false, false);
+  json_free(s->reasons);
+  s->reasons = NULL;
+  if (s->dead || !s->debugger_enabled) {
+    json_free(others);
+  } else if (others) {
+    s->reasons = others;
+    if (others->first) ask_next_call(agent, s->group);
+  }
+  if (end) {
     agent->terminating = true;
     JS_RequestDebugInterrupt(agent->rt);
   }
@@ -1214,6 +1228,7 @@ QJSCDPStackId qjs_cdp_store_stack(QJSCDPAgent *agent, JSContext *ctx, const char
   if (agent->pause_async) {
     agent->pause_async = false;
     agent->step = STEP_NONE;
+    agent->target_group = 0;
     update_armed(agent);
     id.should_pause = true;
   }
@@ -1230,7 +1245,7 @@ void qjs_cdp_external_task_started(QJSCDPAgent *agent, const QJSCDPStackId *id) 
     e->running = agent->nrunning;
   }
   if (id->should_pause) {
-    agent->pause_task = id;
+    agent->pause_task = agent;
     agent->task_runs = true;
     agent->pause_depth = agent->ncontexts ? JS_GetStackDepth(agent->contexts[0]->ctx) : 0;
     update_armed(agent);
@@ -1243,7 +1258,7 @@ void qjs_cdp_external_task_finished(QJSCDPAgent *agent, const QJSCDPStackId *id)
     agent->nexternal--;
     end_running(agent);
   }
-  if (id->should_pause) end_task(agent, id);
+  if (id->should_pause) end_task(agent, agent);
 }
 
 /* ---- the older interface: one session that all frontends share ---- */

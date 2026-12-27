@@ -17,6 +17,7 @@ import collections
 import concurrent.futures
 import os
 import re
+import shlex
 import subprocess
 import sys
 
@@ -45,8 +46,9 @@ def find_tests(base):
 
 
 def flags_of(text):
-    return re.findall(r"--[\w-]+(?:=\S*)?",
-                      " ".join(re.findall(r"^// Flags:(.*)$", text, re.M)))
+    words = shlex.split(" ".join(re.findall(r"^// Flags:(.*)$", text, re.M)))
+    return [w for i, w in enumerate(words)
+            if w.startswith("--") or i and words[i - 1] == "--embed"]
 
 
 def run(args, name):

@@ -468,7 +468,7 @@ TEST_F(DebuggerTest, VariablesOfCompiledFunctionsCanBeSet) {
   JS_SetPropertyStr(
       ctx_, global, "probe", JS_NewCFunction(ctx_, probeCall, "probe", 0));
   JS_FreeValue(ctx_, global);
-  auto onThrow = [](JSContext *, JSValueConst, bool, void *) {};
+  auto onThrow = [](JSContext *, JSValueConst, int, void *) {};
   for (const Case &c : cases) {
     Probe p;
     p.name = c.name;
@@ -561,13 +561,16 @@ TEST_F(DebuggerTest, StackDepthGrowsWithNesting) {
   JSValue shallow = eval("lvl3()");
   JS_FreeValue(ctx_, shallow);
   ASSERT_FALSE(st.records.empty());
-  int shallowDepth = st.records.back().depth;
+  int shallowDepth = 0;
+  for (const auto &rec : st.records)
+    shallowDepth = std::max(shallowDepth, rec.depth);
 
   st.records.clear();
   JSValue deep = eval("lvl1()");
   JS_FreeValue(ctx_, deep);
   ASSERT_FALSE(st.records.empty());
-  int deepDepth = st.records.back().depth;
+  int deepDepth = 0;
+  for (const auto &rec : st.records) deepDepth = std::max(deepDepth, rec.depth);
 
   EXPECT_GT(deepDepth, shallowDepth);
 }
@@ -831,7 +834,8 @@ std::string valueToString(JSContext *ctx, JSValueConst v) {
 }
 
 void onException(
-    JSContext *ctx, JSValueConst exc, bool uncaught, void *opaque) {
+    JSContext *ctx, JSValueConst exc, int how, void *opaque) {
+  const bool uncaught = (how & JS_DEBUG_UNCAUGHT) != 0;
   auto *t = static_cast<Thrown *>(opaque);
   t->count++;
   t->uncaught += uncaught;
@@ -883,11 +887,11 @@ const ThrowCase kThrows[] = {
     {"function* g() { yield 1; throw 9 }"
      " try { for (var x of g()) ; } catch (e) {}",
      "9 caught"},
-    // into a promise, and out of it into another function: once
+    // into a promise, and out of it into another function that catches: once
     {"(async function () { throw 10 })()", "10 uncaught"},
     {"async function f() { await 0; throw 11 }"
      " (async function () { try { await f() } catch (e) {} })()",
-     "11 uncaught"},
+     "11 caught"},
     {"(async function () { await 0; try { throw 12 } catch (e) {} })()",
      "12 caught"},
     {"1 + 1", ""}};
@@ -910,6 +914,20 @@ TEST_F(DebuggerTest, EachExceptionIsReportedOnce) {
       EXPECT_EQ(t.seen, std::string(c.expected)) << c.source;
     }
   }
+}
+
+TEST_F(DebuggerTest, NothingCatchesWhatAModuleThrowsAfterAnAwait) {
+  Thrown t;
+  JS_SetDebugExceptionHandler(ctx_, onException, &t);
+  const std::string source = "await 1; throw 'late'";
+  JSValue v = JS_Eval(
+      ctx_, source.c_str(), source.size(), "late.js", JS_EVAL_TYPE_MODULE);
+  JSContext *job;
+  while (JS_ExecutePendingJob(rt_, &job) > 0) {
+  }
+  JS_SetDebugExceptionHandler(ctx_, nullptr, nullptr);
+  JS_FreeValue(ctx_, v);
+  EXPECT_EQ(t.seen.rfind("late uncaught", 0), 0u) << t.seen;
 }
 
 // The functions become hot, so that the JIT, if there is one, compiles both
@@ -1042,8 +1060,9 @@ TEST_F(DebuggerTest, HotCodeKeepsItsStops) {
   TraceState st;
   JS_SetDebugTraceHandler(
       ctx_,
-      [](JSContext *, JSAtom, JSAtom, int line, int, int, void *opaque) {
-        if (line == 3) static_cast<TraceState *>(opaque)->calls++;
+      [](JSContext *, JSAtom, JSAtom, int line, int, int flags, void *opaque) {
+        if (line == 3 && !(flags & JS_DEBUG_TRACE_RETURN))
+          static_cast<TraceState *>(opaque)->calls++;
         return 0;
       },
       &st);
@@ -1150,6 +1169,82 @@ TEST_F(DebuggerTest, EvaluatingInAnOuterFrame) {
       "4498500");
 }
 
+// within(level, scope, text): evaluates the text in a frame, from one of its
+// scopes on.
+JSValue evalWithin(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+  int32_t level = 0, scope = 0;
+  if (argc < 3 || JS_ToInt32(ctx, &level, argv[0]) ||
+      JS_ToInt32(ctx, &scope, argv[1])) {
+    return JS_UNDEFINED;
+  }
+  const std::string text = valueToString(ctx, argv[2]);
+  return JS_EvalInDebugScope(
+      ctx, level, scope, text.c_str(), text.size(), "<within>");
+}
+
+// What an evaluation assigns to a variable of the frame that no closure has
+// captured is its value afterwards.
+TEST_F(DebuggerTest, EvaluationsChangeTheVariablesOfTheFrame) {
+  TraceState st;
+  JS_SetDebugTraceHandler(ctx_, traceCb, &st);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "within", JS_NewCFunction(ctx_, evalWithin, "within", 3));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(
+      evalToString(
+          "function f(p) { let a = 2; { let b = 1;\n"
+          "  within(1, 0, 'a = 55; b++; p = { v: a }; a += b');\n"
+          "  return [a, b, p.v].join() } }\n"
+          "f(3)"),
+      "57,2,55");
+}
+
+// A name found nowhere in the scopes that are looked at is not that of a
+// variable further in, and one of a variable that is gone is not that of
+// another one further out.
+TEST_F(DebuggerTest, EvaluatingFromAScopeOn) {
+  TraceState st;
+  JS_SetDebugTraceHandler(ctx_, traceCb, &st);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "within", JS_NewCFunction(ctx_, evalWithin, "within", 3));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(
+      evalToString(
+          "function g() { let x = 'outer', seen = [];\n"
+          "  { let x = 'inner';\n"
+          "    for (let i = 0; i < 3; i++) seen.push(within(1, i, 'x')) }\n"
+          "  return seen.join() }\n"
+          "g()"),
+      "inner,inner,outer"); // the loop, the block, the function
+  EXPECT_EQ(
+      evalToString(
+          "var gone = 'global';\n"
+          "function h() { var gone = 'local';\n"
+          "  return (function () { try { return within(1, 0, 'gone') }\n"
+          "    catch (e) { return String(e) } })() }\n"
+          "h()"),
+      "ReferenceError: gone is not defined");
+}
+
+// A variable before its declaration is seen as one without a value.
+TEST_F(DebuggerTest, AVariableBeforeItsDeclaration) {
+  TraceState st;
+  JS_SetDebugTraceHandler(ctx_, traceCb, &st);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "within", JS_NewCFunction(ctx_, evalWithin, "within", 3));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(
+      evalToString(
+          "function f() { let r;\n"
+          "  try { r = within(1, 0, 'later') } catch (e) { r = e.name }\n"
+          "  let later = 1; return r + later }\n"
+          "f()"),
+      "ReferenceError1");
+}
+
 // Nothing but the frame holds the object of a constructor that never reads
 // `this`: it is there after the collections of what is evaluated in a pause.
 TEST_F(DebuggerTest, AConstructorPausedKeepsItsObject) {
@@ -1196,6 +1291,34 @@ TEST_F(DebuggerTest, AConstructorPausedKeepsItsObject) {
           "  out.push(a.name, b.name, c.name, d.v, a.x + b.x + c.x) }\n"
           "out.join()"),
       "plain,base,base,7,0,plain,base,base,7,3,plain,base,base,7,6");
+}
+
+// Without side effects: what the evaluation made itself may be changed, also
+// while only a register holds it; what was there before may not.
+TEST_F(DebuggerTest, WithoutSideEffectsNewObjectsCanChange) {
+  evalToString("var old = new Set([1]), it = old.values()");
+  const auto quiet = [&](const std::string &text) -> std::string {
+    if (!JS_SetDebugSideEffects(rt_, false)) return "no";
+    JSValue v = JS_Eval(ctx_, text.c_str(), text.size(), "", JS_EVAL_TYPE_GLOBAL);
+    const bool stopped = JS_SetDebugSideEffects(rt_, true);
+    std::string r = stopped ? "stopped" : JS_IsException(v) ? "exception" : valueToString(ctx_, v);
+    if (JS_IsException(v)) JS_FreeValue(ctx_, JS_GetException(ctx_));
+    JS_FreeValue(ctx_, v);
+    return r;
+  };
+  EXPECT_EQ(quiet("new Set().add(1).size"), "1");
+  EXPECT_EQ(quiet("new Date(5).setTime(6)"), "6");
+  EXPECT_EQ(quiet("/a/.test('a')"), "true");
+  EXPECT_EQ(quiet("[...[1, 2].values()].length"), "2");
+  EXPECT_EQ(quiet("[...old.values()].length"), "1");
+  EXPECT_EQ(quiet("old.add(2)"), "stopped");
+  EXPECT_EQ(quiet("[...it]"), "stopped");
+  EXPECT_EQ(quiet("(async function () { await 1 })()"), "stopped");
+  EXPECT_EQ(quiet("(function () { let s = 0; for (const x of [1, 2]) s += x; return s })()"), "3");
+  evalToString("/(o)/.exec('o')");
+  EXPECT_EQ(quiet("/(n)/.exec('n')[1]"), "n");
+  EXPECT_EQ(evalToString("RegExp.$1"), "o");
+  EXPECT_EQ(evalToString("[...it].length + old.size"), "2");
 }
 
 #endif  // JS_ENABLE_DEBUGGER
