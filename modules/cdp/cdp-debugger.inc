@@ -855,6 +855,7 @@ static void on_promise(
   }
   JSDebugFrameInfo info;
   const char *what = "await";
+  bool own = false;
   if (JS_GetFrameInfoAtLevel(ctx, 0, &info) == 0 && info.is_native) {
     if (JS_IsUndefined(parent)) return;
     what = "Promise.then";
@@ -862,10 +863,12 @@ static void on_promise(
                         info.is_native; level++) {
       if (info.func_name == JS_ATOM_NULL) continue;
       const char *f = JS_AtomToCString(ctx, info.func_name);
+      own = own || (f && strcmp(f, "then") != 0 && strcmp(f, "catch") != 0 && strcmp(f, "finally") != 0);
       if (f && strcmp(f, "catch") == 0) what = "Promise.catch";
       if (f && strcmp(f, "finally") == 0) what = "Promise.finally";
       JS_FreeCString(ctx, f);
     }
+    if (own) return; /* a function such as Promise.all() calls then() for itself */
   }
   const uint32_t id = record_stack(agent, ctx, what, NULL, 0);
   JSAtom key = JS_ValueToAtom(ctx, agent->stack_key);
