@@ -1499,6 +1499,7 @@ static void js_wasm_free(JSRuntime *rt);
 static void js_wasm_set_limit(JSRuntime *rt);
 static void js_wasm_set_trap(JSValueConst err);
 static void *jw_buffer_release(JSRuntime *rt, void *opaque, void *ptr, size_t size);
+static JSValue js_wasm_clone_module(JSContext *ctx, JSValueConst v);
 #endif
 struct JSJitRx;
 static void js_jit_regexp(JSContext *ctx, struct JSReReq *e, const JSString *str, int start);
@@ -7949,6 +7950,7 @@ JSContext *JS_NewContext(JSRuntime *rt)
         JS_AddIntrinsicPromise(ctx) ||
         JS_AddIntrinsicWeakRef(ctx) ||
         JS_AddIntrinsicAToB(ctx) ||
+        JS_AddIntrinsicStructuredClone(ctx) ||
 #if QJS_WASM && !QJS_JIT_TPL
         JS_AddIntrinsicWebAssembly(ctx) ||
 #endif
@@ -140400,6 +140402,596 @@ int JS_AddIntrinsicAToB(JSContext *ctx)
     }
     JS_SetPropertyFunctionList(ctx, ctx->global_obj,
                                js_base64_funcs, countof(js_base64_funcs));
+    return js_builtins_added(ctx, pending);
+}
+
+/* structuredClone */
+
+typedef struct JSCloneState {
+    JSContext *ctx;
+    JSValue seen;       /* a Map: from each object that was reached to its clone */
+} JSCloneState;
+
+static JSValue js_clone_value(JSCloneState *s, JSValueConst v);
+
+#if QJS_EMBED
+static void js_put_shown(JSContext *ctx, DynBuf *d, JSValueConst v);
+#endif
+
+static JSValue js_clone_refuse(JSContext *ctx, JSValueConst v)
+{
+#if QJS_EMBED
+    DynBuf d;
+
+    js_dbuf_init(ctx, &d);
+    js_put_shown(ctx, &d, v);
+    dbuf_putstr(&d, " could not be cloned.");
+    if (!dbuf_error(&d)) {
+        JSValue msg = JS_NewStringLen(ctx, (const char *)d.buf, d.size), name, obj = JS_EXCEPTION;
+
+        dbuf_free(&d);
+        if (JS_IsException(msg))
+            return msg;
+        name = JS_NewString(ctx, "DataCloneError");
+        if (!JS_IsException(name)) {
+            JSValueConst args[2] = { msg, name };
+
+            obj = js_domexception_constructor0(ctx, JS_UNDEFINED, 2, args, 0);
+        }
+        JS_FreeValue(ctx, msg);
+        JS_FreeValue(ctx, name);
+        return JS_IsException(obj) ? obj : JS_Throw(ctx, obj);
+    }
+    dbuf_free(&d);
+#endif
+    if (JS_IsObject(v) && !JS_IsFunction(ctx, v)) {
+        char buf[ATOM_GET_STR_BUF_SIZE];
+        JSAtom name = ctx->rt->class_array[JS_VALUE_GET_OBJ(v)->class_id].class_name;
+
+        return JS_ThrowDOMException(ctx, "DataCloneError", "#<%s> could not be cloned.", JS_AtomGetStr(ctx, buf, sizeof(buf), name));
+    }
+    return JS_ThrowDOMException(ctx, "DataCloneError", "a %s could not be cloned.", JS_IsSymbol(v) ? "symbol" : "function");
+}
+
+/* `to`, which may be an exception, is the clone of `from` for every other reference to it. */
+static JSValue js_clone_seen(JSCloneState *s, JSValueConst from, JSValue to)
+{
+    if (!JS_IsException(to)) {
+        JSValueConst args[2] = { from, to };
+        JSValue r = js_map_set(s->ctx, s->seen, 2, args, 0);
+
+        if (JS_IsException(r)) {
+            JS_FreeValue(s->ctx, to);
+            return r;
+        }
+        JS_FreeValue(s->ctx, r);
+    }
+    return to;
+}
+
+/* Clones the property into `to`, if `from` still has it. */
+static int js_clone_property(JSCloneState *s, JSValueConst from, JSValueConst to, JSAtom atom)
+{
+    JSContext *ctx = s->ctx;
+    JSPropertyDescriptor desc;
+    JSValue v, c;
+    int ret;
+
+    ret = JS_GetOwnProperty(ctx, &desc, from, atom);
+    if (ret <= 0)
+        return ret;
+    v = desc.value;
+    if (desc.flags & JS_PROP_GETSET) {
+        v = JS_IsUndefined(desc.getter) ? JS_UNDEFINED : JS_Call(ctx, desc.getter, from, 0, NULL);
+        JS_FreeValue(ctx, desc.getter);
+        JS_FreeValue(ctx, desc.setter);
+        if (JS_IsException(v))
+            return -1;
+    }
+    c = js_clone_value(s, v);
+    JS_FreeValue(ctx, v);
+    if (JS_IsException(c))
+        return -1;
+    return JS_DefinePropertyValue(ctx, to, atom, c, JS_PROP_C_W_E | JS_PROP_THROW) < 0 ? -1 : 0;
+}
+
+/* The enumerable own properties with a string for a key, as they are named now. */
+static int js_clone_properties(JSCloneState *s, JSValueConst from, JSValueConst to)
+{
+    JSPropertyEnum *tab;
+    uint32_t n, i;
+    int ret = 0;
+
+    if (JS_GetOwnPropertyNames(s->ctx, &tab, &n, from, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY))
+        return -1;
+    for (i = 0; i < n && ret == 0; i++)
+        ret = js_clone_property(s, from, to, tab[i].atom);
+    JS_FreePropertyEnum(s->ctx, tab, n);
+    return ret;
+}
+
+static int js_clone_array(JSCloneState *s, JSValueConst from, JSValueConst to)
+{
+    JSContext *ctx = s->ctx;
+    JSObject *p = JS_VALUE_GET_OBJ(from);
+    int64_t len, made;
+    uint32_t i, n;
+    JSValue v, c;
+    JSAtom atom;
+    int ret;
+
+    if (js_get_length64(ctx, &len, from))
+        return -1;
+    if (p->fast_array && p->shape->prop_count == 1) {
+        /* nothing else than elements and the length */
+        n = min_int64(p->u.array.count, len);
+        for (i = 0; i < n; i++) {
+            if (likely(p->fast_array && js_get_fast_array_element(ctx, p, i, &v))) {
+                c = js_clone_value(s, v);
+                JS_FreeValue(ctx, v);
+                if (JS_IsException(c) || JS_DefinePropertyValueUint32(ctx, to, i, c, JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+                    return -1;
+            } else {
+                atom = JS_NewAtomUInt32(ctx, i);
+                if (atom == JS_ATOM_NULL)
+                    return -1;
+                ret = js_clone_property(s, from, to, atom);
+                JS_FreeAtom(ctx, atom);
+                if (ret < 0)
+                    return -1;
+            }
+        }
+    } else if (js_clone_properties(s, from, to)) {
+        return -1;
+    }
+    if (js_get_length64(ctx, &made, to))
+        return -1;
+    if (made != len && JS_SetProperty(ctx, to, JS_ATOM_length, js_int64(len)) < 0)
+        return -1;
+    return 0;
+}
+
+/* The entries of a Map or a Set, as they are now: the clones go into `to`. */
+static int js_clone_entries(JSCloneState *s, JSValueConst from, JSValueConst to, int magic)
+{
+    JSContext *ctx = s->ctx;
+    JSMapState *map = JS_VALUE_GET_OBJ(from)->u.map_state;
+    struct list_head *el;
+    JSMapRecord *mr;
+    JSValue *tab, r;
+    uint32_t n = 0, i;
+    int ret = 0;
+
+    if (map->record_count == 0)
+        return 0;
+    tab = js_malloc(ctx, sizeof(*tab) * 2 * map->record_count);
+    if (!tab)
+        return -1;
+    list_for_each(el, &map->records) {
+        mr = list_entry(el, JSMapRecord, link);
+        if (!mr->empty) {
+            tab[n++] = js_dup(mr->key);
+            tab[n++] = js_dup(mr->value);
+        }
+    }
+    for (i = 0; i < n; i++) {
+        if (ret == 0) {
+            r = js_clone_value(s, tab[i]);
+            if (JS_IsException(r))
+                ret = -1;
+            JS_FreeValue(ctx, tab[i]);
+            tab[i] = r;
+        }
+    }
+    for (i = 0; i < n; i += 2) {
+        if (ret == 0) {
+            r = js_map_set(ctx, to, 2, vc(&tab[i]), magic);
+            if (JS_IsException(r))
+                ret = -1;
+            JS_FreeValue(ctx, r);
+        }
+        JS_FreeValue(ctx, tab[i]);
+        JS_FreeValue(ctx, tab[i + 1]);
+    }
+    js_free(ctx, tab);
+    return ret;
+}
+
+/* The value of a property of its own that no getter makes, or undefined. */
+static JSValue js_clone_own_value(JSContext *ctx, JSValueConst obj, JSAtom atom, bool *found)
+{
+    JSPropertyDescriptor desc;
+    int ret = JS_GetOwnProperty(ctx, &desc, obj, atom);
+
+    *found = ret > 0 && !(desc.flags & JS_PROP_GETSET);
+    if (ret < 0)
+        return JS_EXCEPTION;
+    if (ret > 0 && (desc.flags & JS_PROP_GETSET)) {
+        JS_FreeValue(ctx, desc.getter);
+        JS_FreeValue(ctx, desc.setter);
+        return JS_UNDEFINED;
+    }
+    return ret > 0 ? desc.value : JS_UNDEFINED;
+}
+
+/* The kind is the one that `name` tells. The message, the cause and the text of the stack go with it. */
+static JSValue js_clone_error(JSCloneState *s, JSValueConst from)
+{
+    static const uint8_t kinds[] = { JS_EVAL_ERROR, JS_RANGE_ERROR, JS_REFERENCE_ERROR, JS_SYNTAX_ERROR, JS_TYPE_ERROR, JS_URI_ERROR };
+    JSContext *ctx = s->ctx;
+    JSValueConst proto = ctx->class_proto[JS_CLASS_ERROR];
+    JSValue to, v, c;
+    const char *name;
+    bool found;
+    int i;
+
+    v = JS_GetProperty(ctx, from, JS_ATOM_name);
+    if (JS_IsException(v))
+        return v;
+    if (!JS_IsUndefined(v)) {
+        name = JS_ToCString(ctx, v);
+        JS_FreeValue(ctx, v);
+        if (!name)
+            return JS_EXCEPTION;
+        for (i = 0; i < countof(kinds); i++) {
+            if (!strcmp(name, native_error_name[kinds[i]]))
+                proto = ctx->native_error_proto[kinds[i]];
+        }
+        JS_FreeCString(ctx, name);
+    }
+    to = js_clone_seen(s, from, JS_NewObjectProtoClass(ctx, proto, JS_CLASS_ERROR));
+    if (JS_IsException(to))
+        return to;
+    v = js_clone_own_value(ctx, from, JS_ATOM_message, &found);
+    if (found)
+        v = JS_ToStringFree(ctx, v);
+    if (JS_IsException(v))
+        goto fail;
+    if (found && JS_DefinePropertyValue(ctx, to, JS_ATOM_message, v, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0)
+        goto fail;
+    v = js_clone_own_value(ctx, from, JS_ATOM_cause, &found);
+    if (JS_IsException(v))
+        goto fail;
+    if (found) {
+        c = js_clone_value(s, v);
+        JS_FreeValue(ctx, v);
+        if (JS_IsException(c) || JS_DefinePropertyValue(ctx, to, JS_ATOM_cause, c, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0)
+            goto fail;
+    }
+    v = JS_GetProperty(ctx, from, JS_ATOM_stack);
+    if (JS_IsException(v))
+        goto fail;
+    if (!JS_IsString(v))
+        JS_FreeValue(ctx, v);
+    else if (JS_DefinePropertyValue(ctx, to, JS_ATOM_stack, v, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0)
+        goto fail;
+    return to;
+fail:
+    JS_FreeValue(ctx, to);
+    return JS_EXCEPTION;
+}
+
+static JSValue js_clone_buffer(JSCloneState *s, JSValueConst from)
+{
+    JSContext *ctx = s->ctx;
+    JSArrayBuffer *abuf = JS_VALUE_GET_OBJ(from)->u.array_buffer;
+    uint64_t max_len = abuf->max_byte_length;
+    JSValue to;
+
+    if (abuf->detached)
+        return JS_ThrowDOMException(ctx, "DataCloneError", "An ArrayBuffer is detached and could not be cloned.");
+    if (abuf->shared) {
+        /* the memory is that of both */
+#if QJS_EMBED
+        QJSStore *store = JS_GetArrayBufferStore(ctx, from);
+
+        if (!store)
+            return JS_EXCEPTION;
+        to = JS_NewArrayBufferFromStore(ctx, store);
+        JS_StoreUnref(store);
+        return to;
+#else
+        if (!ctx->rt->sab_funcs.sab_dup)
+            return js_clone_refuse(ctx, from);
+        return js_array_buffer_constructor3(ctx, JS_UNDEFINED, abuf->byte_length, array_buffer_is_resizable(abuf) ? &max_len : NULL,
+                                            JS_CLASS_SHARED_ARRAY_BUFFER, abuf->data, NULL, NULL, false);
+#endif
+    }
+    to = js_array_buffer_constructor2(ctx, JS_UNDEFINED, abuf->byte_length, array_buffer_is_resizable(abuf) ? &max_len : NULL,
+                                      JS_CLASS_ARRAY_BUFFER);
+    if (JS_IsException(to))
+        return to;
+    if (abuf->byte_length != 0)
+        memcpy(JS_VALUE_GET_OBJ(to)->u.array_buffer->data, abuf->data, abuf->byte_length);
+    if (abuf->immutable) {
+        JS_VALUE_GET_OBJ(to)->u.array_buffer->immutable = true;
+#if QJS_JIT
+        js_jit_no_ta_stores(ctx->rt);
+#endif
+    }
+    return to;
+}
+
+/* The buffer `to` stands for `from`, whose memory it gets when the whole clone is made. Until then it has the address and the length for the
+   views that are made of it, and nobody reads through them. */
+static void js_clone_lend(JSArrayBuffer *from, JSArrayBuffer *to)
+{
+    to->data = from->data;
+    to->byte_length = from->byte_length;
+    js_array_buffer_update_typed_arrays(to);
+}
+
+static JSValue js_clone_view(JSCloneState *s, JSValueConst from)
+{
+    JSContext *ctx = s->ctx;
+    JSObject *p = JS_VALUE_GET_OBJ(from);
+    JSTypedArray *ta = p->u.typed_array;
+    JSArrayBuffer *old = ta->buffer->u.array_buffer, *abuf;
+    const bool is_data_view = p->class_id == JS_CLASS_DATAVIEW;
+    JSValue buffer, to;
+    JSValueConst args[3];
+
+    if (old->detached)
+        return JS_ThrowDOMException(ctx, "DataCloneError", "An ArrayBuffer is detached and could not be cloned.");
+    if (is_data_view ? dataview_is_oob(p) : typed_array_is_oob(p))
+        return js_clone_refuse(ctx, from);
+    buffer = js_clone_value(s, JS_MKPTR(JS_TAG_OBJECT, ta->buffer));
+    if (JS_IsException(buffer))
+        return buffer;
+    abuf = JS_VALUE_GET_OBJ(buffer)->u.array_buffer;
+    if (abuf->opaque == old)
+        js_clone_lend(old, abuf);
+    args[0] = buffer;
+    args[1] = js_uint32(ta->offset);
+    args[2] = ta->track_rab ? JS_UNDEFINED : js_uint32(is_data_view ? ta->length : ta->length >> typed_array_size_log2(p->class_id));
+    to = is_data_view ? js_dataview_constructor(ctx, JS_UNDEFINED, 3, args) : js_typed_array_constructor(ctx, JS_UNDEFINED, 3, args, p->class_id);
+    JS_FreeValue(ctx, buffer);
+    return to;
+}
+
+static JSValue js_clone_value(JSCloneState *s, JSValueConst v)
+{
+    JSContext *ctx = s->ctx;
+    JSObject *p;
+    JSMapRecord *mr;
+    JSValue to;
+    int ret = 0;
+
+    if (likely(JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT))
+        return JS_IsSymbol(v) ? js_clone_refuse(ctx, v) : js_dup(v);
+    if (js_check_stack_overflow(ctx->rt, 0))
+        return JS_ThrowStackOverflow(ctx);
+    mr = map_find_record(ctx, JS_VALUE_GET_OBJ(s->seen)->u.map_state, v);
+    if (mr)
+        return js_dup(mr->value);
+    p = JS_VALUE_GET_OBJ(v);
+    switch (p->class_id) {
+    case JS_CLASS_OBJECT:
+        to = js_clone_seen(s, v, JS_NewObject(ctx));
+        if (!JS_IsException(to))
+            ret = js_clone_properties(s, v, to);
+        break;
+    case JS_CLASS_ARRAY:
+        to = js_clone_seen(s, v, JS_NewArray(ctx));
+        if (!JS_IsException(to))
+            ret = js_clone_array(s, v, to);
+        break;
+    case JS_CLASS_MAP:
+    case JS_CLASS_SET:
+        to = js_clone_seen(s, v, js_map_constructor(ctx, JS_UNDEFINED, 0, NULL, p->class_id - JS_CLASS_MAP));
+        if (!JS_IsException(to))
+            ret = js_clone_entries(s, v, to, p->class_id - JS_CLASS_MAP);
+        break;
+    case JS_CLASS_NUMBER:
+    case JS_CLASS_STRING:
+    case JS_CLASS_BOOLEAN:
+    case JS_CLASS_BIG_INT:
+        return js_clone_seen(s, v, JS_ToObject(ctx, p->u.object_data));
+    case JS_CLASS_DATE:
+        to = JS_NewObjectClass(ctx, JS_CLASS_DATE);
+        if (!JS_IsException(to))
+            JS_SetObjectData(ctx, to, js_dup(p->u.object_data));
+        return js_clone_seen(s, v, to);
+    case JS_CLASS_REGEXP:
+        return js_clone_seen(s, v, js_regexp_constructor_internal(ctx, JS_UNDEFINED, js_dup(JS_MKPTR(JS_TAG_STRING, p->u.regexp.pattern)),
+                                                                 js_dup(JS_MKPTR(JS_TAG_STRING, p->u.regexp.bytecode))));
+    case JS_CLASS_ERROR:
+        return js_clone_error(s, v);
+    case JS_CLASS_DOM_EXCEPTION:
+        {
+            JSDOMExceptionData *e = JS_GetOpaque(v, JS_CLASS_DOM_EXCEPTION);
+            JSValueConst args[2] = { e->message, e->name };
+
+            return js_clone_seen(s, v, js_domexception_constructor0(ctx, JS_UNDEFINED, 2, args, 0));
+        }
+    case JS_CLASS_ARRAY_BUFFER:
+    case JS_CLASS_SHARED_ARRAY_BUFFER:
+        return js_clone_seen(s, v, js_clone_buffer(s, v));
+    default:
+        if (is_typed_array(p->class_id) || p->class_id == JS_CLASS_DATAVIEW)
+            return js_clone_seen(s, v, js_clone_view(s, v));
+#if QJS_WASM && !QJS_JIT_TPL
+        to = js_wasm_clone_module(ctx, v);
+        if (!JS_IsUndefined(to))
+            return js_clone_seen(s, v, to);
+#endif
+        return js_clone_refuse(ctx, v);
+    }
+    if (ret < 0) {
+        JS_FreeValue(ctx, to);
+        return JS_EXCEPTION;
+    }
+    return to;
+}
+
+/* Makes the buffer that stands for each one of the list, which is an array: `made` of them, also when there is an error. */
+static int js_clone_lend_all(JSCloneState *s, JSValueConst list, uint32_t n, uint32_t *made)
+{
+    JSContext *ctx = s->ctx;
+    JSArrayBuffer *abuf, *to_buf;
+    uint64_t max_len;
+    JSValue v, to;
+    bool refused;
+
+    for (*made = 0; *made < n; ++*made) {
+        v = JS_GetPropertyUint32(ctx, list, *made);
+        if (JS_IsException(v))
+            return -1;
+        if (!JS_IsObject(v)) {
+            JS_FreeValue(ctx, v);
+            JS_ThrowTypeError(ctx, "Failed to execute 'structuredClone': transfer in Options[%u] is not an object.", *made);
+            return -1;
+        }
+        JS_FreeValue(ctx, v);   /* the list has it */
+        abuf = JS_GetOpaque(v, JS_CLASS_ARRAY_BUFFER);
+        if (!abuf) {
+            JS_ThrowDOMException(ctx, "DataCloneError", "Found invalid value in transferList.");
+            return -1;
+        }
+        if (map_find_record(ctx, JS_VALUE_GET_OBJ(s->seen)->u.map_state, v)) {
+            JS_ThrowDOMException(ctx, "DataCloneError", "Transfer list contains duplicate ArrayBuffer");
+            return -1;
+        }
+        refused = abuf->detached || abuf->immutable;
+#if QJS_WASM && !QJS_JIT_TPL
+        refused |= abuf->realloc_func == jw_buffer_release;
+#endif
+#if QJS_EMBED
+        refused |= !JS_IsUndefined(abuf->detach_key);
+#endif
+        if (refused) {
+            JS_ThrowDOMException(ctx, "DataCloneError", "Cannot transfer object of unsupported type.");
+            return -1;
+        }
+        max_len = abuf->max_byte_length;
+        to = js_array_buffer_constructor3(ctx, JS_UNDEFINED, abuf->byte_length, array_buffer_is_resizable(abuf) ? &max_len : NULL,
+                                          JS_CLASS_ARRAY_BUFFER, abuf->data ? abuf->data : (uint8_t *)"", abuf->realloc_func, NULL, false);
+        if (JS_IsException(to))
+            return -1;
+        to_buf = JS_VALUE_GET_OBJ(to)->u.array_buffer;
+        to_buf->realloc_func = NULL;    /* the memory is not its own yet */
+        to_buf->opaque = abuf;
+        to = js_clone_seen(s, v, to);
+        if (JS_IsException(to))
+            return -1;
+        JS_FreeValue(ctx, to);
+    }
+    return 0;
+}
+
+/* Ends the loan of the first `n` buffers of the list: with `keep` their memory moves, unless one of them has none any more. */
+static int js_clone_settle(JSCloneState *s, JSValueConst list, uint32_t n, bool keep)
+{
+    JSContext *ctx = s->ctx;
+    JSArrayBuffer *from, *to;
+    JSValue v;
+    uint32_t i;
+    int pass, ret = 0;
+
+    for (pass = 0; pass < 2; pass++) {
+        for (i = 0; i < n; i++) {
+            if (!js_get_fast_array_element(ctx, JS_VALUE_GET_OBJ(list), i, &v))
+                continue;
+            from = JS_VALUE_GET_OBJ(v)->u.array_buffer;
+            to = JS_VALUE_GET_OBJ(map_find_record(ctx, JS_VALUE_GET_OBJ(s->seen)->u.map_state, v)->value)->u.array_buffer;
+            JS_FreeValue(ctx, v);
+            if (pass == 0) {
+                if (keep && from->detached) {
+                    JS_ThrowDOMException(ctx, "DataCloneError", "An ArrayBuffer is detached and could not be cloned.");
+                    keep = false;
+                    ret = -1;
+                }
+                continue;
+            }
+            to->opaque = NULL;
+            if (!keep) {
+                to->data = NULL;
+                to->byte_length = 0;
+                to->detached = true;
+                js_array_buffer_update_typed_arrays(to);
+                continue;
+            }
+            js_clone_lend(from, to);
+            to->realloc_func = from->realloc_func;
+            to->opaque = from->opaque;
+#if QJS_EMBED
+            to->counted = from->counted;
+            from->counted = false;
+#endif
+            from->data = NULL;
+            from->byte_length = 0;
+            from->detached = true;
+            from->realloc_func = NULL;
+            from->opaque = NULL;
+            js_array_buffer_update_typed_arrays(from);
+        }
+    }
+    return ret;
+}
+
+static JSValue js_structured_clone(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSCloneState state, *s = &state;
+    JSValue list = JS_UNDEFINED, ret = JS_EXCEPTION, v;
+    uint32_t n = 0, lent = 0;
+    int64_t len;
+
+    if (argc < 1)
+        return JS_ThrowTypeError(ctx, "The \"value\" argument must be specified");
+    if (argc > 1 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1])) {
+        if (!JS_IsObject(argv[1]))
+            return JS_ThrowTypeError(ctx, "Failed to execute 'structuredClone': Options cannot be converted to a dictionary");
+        v = JS_GetPropertyStr(ctx, argv[1], "transfer");
+        if (JS_IsException(v))
+            return v;
+        if (!JS_IsUndefined(v)) {
+            if (!JS_IsObject(v)) {
+                JS_FreeValue(ctx, v);
+                return JS_ThrowTypeError(ctx, "Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.");
+            }
+            list = iterator_to_array(ctx, v);
+            JS_FreeValue(ctx, v);
+            if (JS_IsException(list))
+                return list;
+            if (js_get_length64(ctx, &len, list)) {
+                JS_FreeValue(ctx, list);
+                return JS_EXCEPTION;
+            }
+            n = len;
+        }
+    }
+    if (n == 0 && !JS_IsObject(argv[0])) {
+        JS_FreeValue(ctx, list);
+        return JS_IsSymbol(argv[0]) ? js_clone_refuse(ctx, argv[0]) : js_dup(argv[0]);
+    }
+    s->ctx = ctx;
+    s->seen = js_map_constructor(ctx, JS_UNDEFINED, 0, NULL, 0);
+    if (!JS_IsException(s->seen)) {
+        if (js_clone_lend_all(s, list, n, &lent) == 0)
+            ret = js_clone_value(s, argv[0]);
+        if (js_clone_settle(s, list, lent, !JS_IsException(ret))) {
+            JS_FreeValue(ctx, ret);
+            ret = JS_EXCEPTION;
+        }
+        JS_FreeValue(ctx, s->seen);
+    }
+    JS_FreeValue(ctx, list);
+    return ret;
+}
+
+static const JSCFunctionListEntry js_structured_clone_funcs[] = {
+    JS_CFUNC_DEF("structuredClone", 1, js_structured_clone),
+};
+
+int JS_AddIntrinsicStructuredClone(JSContext *ctx)
+{
+    bool pending = JS_HasException(ctx);
+
+    if (!JS_IsRegisteredClass(ctx->rt, JS_CLASS_DOM_EXCEPTION) && JS_AddIntrinsicDOMException(ctx))
+        return -1;
+    if (!JS_IsRegisteredClass(ctx->rt, JS_CLASS_MAP) && JS_AddIntrinsicMapSet(ctx))
+        return -1;
+    JS_SetPropertyFunctionList(ctx, ctx->global_obj, js_structured_clone_funcs, countof(js_structured_clone_funcs));
     return js_builtins_added(ctx, pending);
 }
 
