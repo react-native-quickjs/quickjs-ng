@@ -3110,6 +3110,22 @@ static bool js_debug_is_static_block(JSRuntime *rt, const JSFunctionBytecode *b)
     return f != NULL && f->static_block;
 }
 
+/* The name of the class that `fd` is the constructor of: the only variable in the scope of the class. */
+static JSAtom insp_ctor_class_name(JSRuntime *rt, const JSFunctionDef *fd)
+{
+    const JSFunctionDef *p = fd->parent;
+    int scope = fd->parent_scope_level;
+
+    if (p == NULL || (fd->func_type != JS_PARSE_FUNC_CLASS_CONSTRUCTOR && fd->func_type != JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR))
+        return JS_ATOM_NULL;
+    while (scope > 0 && scope < p->scope_count && !p->scopes[scope].is_class)
+        scope = p->scopes[scope].parent;
+    for (int i = 0; scope > 0 && scope < p->scope_count && i < p->var_count; i++)
+        if (p->vars[i].scope_level == scope && !insp_hidden(rt, p->vars[i].var_name))
+            return p->vars[i].var_name;
+    return JS_ATOM_NULL;
+}
+
 static void js_debug_keep_scopes(JSContext *ctx, const JSFunctionDef *fd, JSFunctionBytecode *b)
 {
     JSDebugFnInfo *f = insp_calloc(1, sizeof(*f));
@@ -3144,7 +3160,7 @@ static void js_debug_keep_scopes(JSContext *ctx, const JSFunctionDef *fd, JSFunc
         memcpy(f->caught_calls, fd->caught_calls, fd->caught_count * sizeof(*f->caught_calls));
         f->caught_count = fd->caught_count;
     }
-    f->name = JS_DupAtom(ctx, b->func_name);
+    f->name = JS_DupAtom(ctx, b->func_name != JS_ATOM_NULL ? b->func_name : insp_ctor_class_name(ctx->rt, fd));
     f->nscopes = fd->scope_count;
     for (i = 0; i < fd->scope_count; i++)
         f->scopes[i] = (struct InspScope){ fd->scopes[i].parent, fd->scopes[i].line, fd->scopes[i].col, fd->scopes[i].end_line,

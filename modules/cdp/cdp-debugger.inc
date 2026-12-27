@@ -1001,7 +1001,7 @@ static Json *scope_chain(Session *s, JSContext *ctx, int level, int script) {
     json_set_string(e, "type", k->kind);
     json_set(e, "object", wrap(s, ctx, k->object, "backtrace", WRAP_ID));
     const char *name = k->name != JS_ATOM_NULL ? JS_AtomToCString(ctx, k->name) : NULL;
-    if (name && *name && *name != '<' && strcmp(k->kind, "global") != 0)
+    if (name && *name && (*name != '<' || strstr(name, "_initializer>")) && strcmp(k->kind, "global") != 0)
       json_set_string(e, "name", name);
     JS_FreeCString(ctx, name);
     if (k->line > 0 && k->end_line > 0) {

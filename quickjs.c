@@ -67580,7 +67580,7 @@ static void emit_class_init_end(JSParseState *s, ClassFieldsDef *cf)
     if (cf->end_line > 0)
         emit_stop(s, JS_DEBUG_TRACE_RETURN, cf->end_line, cf->end_col);
     s->cur_func->end_line = cf->end_line;
-    s->cur_func->end_col = cf->end_col;
+    s->cur_func->end_col = cf->end_col - 1; /* the last character, as that of other functions is */
 #endif
     emit_op(s, OP_return_undef);
     s->cur_func = s->cur_func->parent;
@@ -67652,6 +67652,12 @@ static __exception int js_parse_class_default_ctor(JSParseState *s,
     fd->func_type = func_type;
     emit_return(s, false);
 #if JS_ENABLE_DEBUGGER
+    if (s->ctx->debug_trace != NULL) {
+        /* it has no text: it is where the class starts */
+        fd->start_line = fd->end_line = class_line;
+        fd->start_col = class_col;
+        fd->end_col = class_col - 1;
+    }
     move_stop(s, s->return_stop, class_line, class_col);
 #endif
 
