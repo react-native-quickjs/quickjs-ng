@@ -67,7 +67,6 @@ uint32_t const lre_id_continue_table_ascii[4] = {
 
 #define CAPTURE_COUNT_MAX 255
 #define REGISTER_COUNT_MAX 255
-#define GROUP_NAME_SCOPE_MAX 255
 /* Use GCC/Clang computed-goto (label-as-value) threaded dispatch in the
    backtracking matcher where available; fall back to a plain switch. */
 #if defined(EMSCRIPTEN) || defined(_MSC_VER)
@@ -91,7 +90,6 @@ typedef struct {
     bool ignore_case;
     bool multi_line;
     bool dotall;
-    uint8_t group_name_scope;
     int capture_count;
     int total_capture_count; /* -1 = not computed yet */
     int has_named_captures; /* -1 = don't know, 0 = no, 1 = yes */
@@ -2920,12 +2918,12 @@ static int find_group_name(REParseState *s, const char *name, bool emit_group_in
     return n;
 }
 
-static bool is_duplicate_group_name(REParseState *s, const char *name, int scope)
+/* Whether the name is there already, other than in another alternative of a disjunction that is not at its end (group_names_other). */
+static bool is_duplicate_group_name(REParseState *s, const char *name)
 {
     const char *p, *buf_end;
     size_t len, name_len;
-    int scope1;
-    
+
     p = (char *)s->group_names.buf;
     if (!p)
         return 0;
@@ -2933,14 +2931,20 @@ static bool is_duplicate_group_name(REParseState *s, const char *name, int scope
     name_len = strlen(name);
     while (p < buf_end) {
         len = strlen(p);
-        if (len == name_len && memcmp(name, p, name_len) == 0) {
-            scope1 = (uint8_t)p[len + 1];
-            if (scope == scope1)
-                return true;
-        }
+        if (len == name_len && memcmp(name, p, name_len) == 0 && !p[len + 1])
+            return true;
         p += len + LRE_GROUP_NAME_TRAILER_LEN;
     }
     return false;
+}
+
+/* Marks the groups from `pos` on in s->group_names: with 1 they are in another alternative than what is parsed now, so that their names can come again. */
+static void group_names_other(REParseState *s, size_t pos, uint8_t other)
+{
+    while (pos < s->group_names.size) {
+        pos += strlen((char *)s->group_names.buf + pos) + LRE_GROUP_NAME_TRAILER_LEN;
+        s->group_names.buf[pos - 1] = other;
+    }
 }
 
 static int re_parse_disjunction(REParseState *s, bool is_backward_dir);
@@ -3128,16 +3132,13 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                                         &p)) {
                     return re_parse_error(s, "invalid group name");
                 }
-                /* poor's man method to test duplicate group
-                   names. */
-                /* XXX: this method does not catch all the errors*/
-                if (is_duplicate_group_name(s, s->u.tmp_buf, s->group_name_scope)) {
+                if (is_duplicate_group_name(s, s->u.tmp_buf)) {
                     return re_parse_error(s, "duplicate group name");
                 }
                 /* group name with a trailing zero */
                 dbuf_put(&s->group_names, (uint8_t *)s->u.tmp_buf,
                          strlen(s->u.tmp_buf) + 1);
-                dbuf_putc(&s->group_names, s->group_name_scope);
+                dbuf_putc(&s->group_names, 0);
                 s->has_named_captures = 1;
                 goto parse_capture;
             } else {
@@ -3544,6 +3545,8 @@ static int re_parse_alternative(REParseState *s, bool is_backward_dir)
 static int re_parse_disjunction(REParseState *s, bool is_backward_dir)
 {
     int start, len, pos;
+    size_t names = s->group_names.size;
+    bool alternatives = false;
 
     if (lre_check_stack_overflow(s->opaque, 0))
         return re_parse_error(s, "stack overflow");
@@ -3565,10 +3568,8 @@ static int re_parse_disjunction(REParseState *s, bool is_backward_dir)
 
         pos = re_emit_op_u32(s, REOP_goto, 0);
 
-        if (re_has_named_captures(s) && s->group_name_scope == GROUP_NAME_SCOPE_MAX)
-            return re_parse_error(s, "too many named groups");
-
-        s->group_name_scope++;
+        group_names_other(s, names, 1);
+        alternatives = true;
 
         if (re_parse_alternative(s, is_backward_dir))
             return -1;
@@ -3580,6 +3581,8 @@ static int re_parse_disjunction(REParseState *s, bool is_backward_dir)
         len = s->byte_code.size - (pos + 4);
         put_u32(s->byte_code.buf + pos, len);
     }
+    if (alternatives)
+        group_names_other(s, names, 0);
     return 0;
 }
 
