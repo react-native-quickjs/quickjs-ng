@@ -111623,7 +111623,13 @@ static JSValue js_function_toString(JSContext *ctx, JSValueConst this_val,
         if (source_stripped)
             suff = "() {\n    [stripped source]\n}";
         else
+#if QJS_EMBED
+            suff = "() { [native code] }";
+        if (p->class_id == JS_CLASS_BOUND_FUNCTION)
+            return JS_NewString(ctx, "function () { [native code] }");
+#else
             suff = "() {\n    [native code]\n}";
+#endif
         name = JS_GetProperty(ctx, this_val, JS_ATOM_name);
         if (JS_IsUndefined(name))
             name = js_empty_string(ctx->rt);
