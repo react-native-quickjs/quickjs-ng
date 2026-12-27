@@ -38133,7 +38133,6 @@ static __exception int regvm_cmp_take(JSContext *ctx, int sub, JSValue a,
 #define JS_THROW_VAR_UNINITIALIZED  2
 #define JS_THROW_ERROR_DELETE_SUPER   3
 #define JS_THROW_ERROR_ITERATOR_THROW 4
-#define JS_THROW_ERROR_CALL_TARGET  5
 
 #if QJS_REGVM
 /*
@@ -50026,8 +50025,6 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                     JS_ThrowReferenceError(ctx, "unsupported reference to 'super'");
                 else if (type == JS_THROW_ERROR_ITERATOR_THROW)
                     JS_ThrowTypeError(ctx, "iterator does not have a throw method");
-                else if (type == JS_THROW_ERROR_CALL_TARGET)
-                    JS_ThrowReferenceError(ctx, "invalid assignment left-hand side");
                 else
                     JS_ThrowInternalError(ctx, "invalid throw var type %d", type);
                 goto exception;
@@ -53115,8 +53112,6 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                         JS_ThrowReferenceError(ctx, "unsupported reference to 'super'");
                     else if (type == JS_THROW_ERROR_ITERATOR_THROW)
                         JS_ThrowTypeError(ctx, "iterator does not have a throw method");
-                    else if (type == JS_THROW_ERROR_CALL_TARGET)
-                        JS_ThrowReferenceError(ctx, "invalid assignment left-hand side");
                     else
                         JS_ThrowInternalError(ctx, "invalid throw var type %d", type);
                     goto exception;
@@ -55660,8 +55655,6 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 else
                 if (type == JS_THROW_ERROR_ITERATOR_THROW)
                     JS_ThrowTypeError(ctx, "iterator does not have a throw method");
-                else if (type == JS_THROW_ERROR_CALL_TARGET)
-                    JS_ThrowReferenceError(ctx, "invalid assignment left-hand side");
                 else
                     JS_ThrowInternalError(ctx, "invalid throw var type %d", type);
             }
@@ -67733,23 +67726,6 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
     case OP_get_super_value:
         depth = 3;
         break;
-    case OP_call:
-    case OP_call_method:
-    case OP_scope_eval:
-    case OP_scope_apply_eval:
-    case OP_apply:
-        /* Runtime Errors for Function Call Assignment Targets: in sloppy code the call is made and then throws. What follows is never reached, and
-           compiled as if a field of the result were assigned to. */
-        if (fd->is_strict_mode || tok == '[' || tok == '{' || (tok >= TOK_LAND_ASSIGN && tok <= TOK_DOUBLE_QUESTION_MARK_ASSIGN) ||
-            (opcode == OP_apply && get_u16(fd->byte_code.buf + fd->last_opcode_pos + 1) != 0))
-            goto invalid_lvalue;
-        emit_op(s, OP_throw_error);
-        emit_atom(s, JS_ATOM_NULL);
-        emit_u8(s, JS_THROW_ERROR_CALL_TARGET);
-        opcode = OP_get_field;
-        name = JS_ATOM_empty_string;
-        depth = 1;
-        goto have_lvalue;
     default:
     invalid_lvalue:
         /* the last opcode may be missing */
@@ -67767,7 +67743,6 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
     }
     /* remove the last opcode */
     truncate_code(fd, fd->last_opcode_pos);
- have_lvalue:
     fd->last_opcode_pos = -1;
 
     if (keep) {
@@ -69322,8 +69297,6 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             /* as the operand of another 'new', arguments that follow are that one's */
             if (call_type == FUNC_CALL_NEW)
                 accept_lparen = (parse_flags & PF_POSTFIX_CALL) != 0;
-            if (call_type == FUNC_CALL_TEMPLATE)
-                fd->last_opcode_pos = -1;       /* not the target of an assignment, as another call can be */
             call_type = FUNC_CALL_NORMAL;
         } else if (s->token.val == '.') {
             if (next_token(s))
@@ -69415,9 +69388,6 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
         } else if (opcode == OP_scope_get_private_field) {
             /* not an lvalue, and js_parse_delete refuses it */
             fd->last_opcode_pos = LAST_OPCODE_PRIVATE_CHAIN;
-        } else if (opcode == OP_call || opcode == OP_call_method || opcode == OP_apply) {
-            /* not an lvalue */
-            fd->last_opcode_pos = -1;
         } else {
             fd->last_opcode_pos = -1;
         }
