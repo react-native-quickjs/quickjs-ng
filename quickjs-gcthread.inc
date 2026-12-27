@@ -1125,7 +1125,8 @@ static bool gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
         return true;
     }
     gcw_object(&o, q);
-    if ((uintptr_t)o.o.shape != t->sh || (uintptr_t)o.o.prop != t->prop)
+    /* no shape was noted: the block was no object then, and is a new one now, which may have none yet */
+    if (t->sh == 0 || (uintptr_t)o.o.shape != t->sh || (uintptr_t)o.o.prop != t->prop)
         return false;
     gcw_log(w, o.o.shape);
     if (t->n != 0) {
@@ -1612,7 +1613,13 @@ static no_inline void gcw_touch(JSRuntime *rt, JSGCObjectHeader *p)
     JSGCReader *w = rt->gcw;
     uint32_t i = gcw_number(w, p);
 
-    assert(!(w->committed && w->dead[i]));
+#ifdef QJS_GC_TRACE
+    if (w->off[i] || (w->committed && w->dead[i])) {
+        fprintf(stderr, "gc thread: %p (type %d class %d) is used, and was %s\n", (void *)p, (int)JS_GC_TYPE(p),
+                JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT ? ((JSObject *)p)->class_id : -1, w->off[i] ? "let go before" : "proven dead");
+        abort();
+    }
+#endif
     w->hit[w->hit_n++] = i;
     w->off[i] = 1;
     gcw_count_back(rt, w, i);
@@ -2026,6 +2033,8 @@ static bool gcw_polls(JSRuntime *rt)
 {
     JSGCReader *w = rt->gcw;
 
+    if (rt->gcp.ending)                         /* a full collection is about to begin: no counts are taken out now */
+        return false;
     switch (w != NULL ? __atomic_load_n(&w->state, __ATOMIC_ACQUIRE) : GCW_IDLE) {
     case GCW_COPY:
         return !__atomic_load_n(&w->cancel, __ATOMIC_RELAXED);
@@ -2148,7 +2157,6 @@ static void gcw_in_reconcile(JSRuntime *rt)
     int state;
     size_t size = rt->malloc_state.malloc_size;
 
-    gcw_late_free(rt);
     if (w->kept_now > w->kept_most)
         w->kept_most = w->kept_now;
     state = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);       /* once: it changes at any time */
@@ -2163,7 +2171,7 @@ static void gcw_in_reconcile(JSRuntime *rt)
         w->late = !w->started && w->late;       /* the search on this thread has ended */
         if (size < w->base)
             w->base = size;
-        if (gcp_able(rt) && !rt->gc_deferred && !w->late && (size > gcw_next(w) || gcp_check_on > 0))
+        if (gcp_able(rt) && !rt->gcp.ending && !rt->gc_deferred && !w->late && (size > gcw_next(w) || gcp_check_on > 0))
             gcw_begin(rt, w);
         break;
     case GCW_ARMED:                             /* T0 */
@@ -2222,6 +2230,9 @@ static void gcw_at_exit(void)
 /* To be called before there are objects that it should know: those in large blocks and in memory of the backing allocator are listed from here on. */
 int JS_SetGCReader(JSRuntime *rt, int grow)
 {
+#if QJS_PACKED_ARRAYS
+    return -1;                                  /* elements that are packed or unpacked are replaced without telling the reader */
+#endif
     JSGCReader *w;
     struct list_head *el;
     int i;

@@ -3744,6 +3744,7 @@ static bool gcw_frees(JSRuntime *rt);
 static void gcw_touch(JSRuntime *rt, JSGCObjectHeader *p);
 static bool gcw_gone(JSRuntime *rt, const void *p);
 static void gcw_later(JSRuntime *rt, JSGCObjectHeader *p);
+static void gcw_late_free(JSRuntime *rt);
 static bool gcw_late(JSRuntime *rt);
 static bool gcw_hurry(JSRuntime *rt);
 static inline bool gcw_wants(JSRuntime *rt);
@@ -6848,6 +6849,12 @@ static void js_drc_zero_slow(JSRuntime *rt, JSValue v);
 static inline void js_drc_zero(JSRuntime *rt, JSValue v) { if (Y_NEGCHK(v)) return; js_drc_zero_slow(rt, v); }
 #endif
 
+/* Whether a count of zero is not final now: a register or an object in the nursery may still name the value, for they count nothing. */
+static inline bool js_drc_waits(const JSRuntime *rt)
+{
+    return !rt->drc_in_reconcile && (rt->gc_phase == JS_GC_PHASE_NONE || unlikely(rt->gcw_carry));
+}
+
 /* same as JS_FreeValueRT() but faster */
 static inline void js_free_string(JSRuntime *rt, JSString *str)
 {
@@ -6855,7 +6862,7 @@ static inline void js_free_string(JSRuntime *rt, JSString *str)
 #if QJS_DRC
         /* A register can hold this string without owning it; park it so
            js_drc_reconcile() can check the register windows. */
-        if (!rt->drc_in_reconcile && rt->gc_phase == JS_GC_PHASE_NONE) {
+        if (js_drc_waits(rt)) {
             js_drc_zero(rt, JS_MKPTR(JS_TAG_STRING, str));
             return;
         }
@@ -10221,7 +10228,7 @@ static void __JS_FreeAtom(JSRuntime *rt, uint32_t i)
     /* The atom's string may still be in a register that does not own it. Park
        it; the atom stays in the hash table until reconcile frees it, and a
        lookup in between revives it. */
-    if (!rt->drc_in_reconcile && rt->gc_phase == JS_GC_PHASE_NONE) {
+    if (js_drc_waits(rt)) {
         js_drc_zero(rt, JS_MKPTR(p->atom_type == JS_ATOM_TYPE_STRING ?
                                  JS_TAG_STRING : JS_TAG_SYMBOL, p));
         return;
@@ -17164,12 +17171,17 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
     if (rt->retired_programs)
         js_free_retired_programs(rt);
 #endif
-#if QJS_JIT
-    /* The nursery's function objects that live count their cells now. What the others held may be parked already: a count of zero is not final yet. */
+    /* What waited for the nursery to be empty, and the cells of compiled code: its function objects that live count theirs now. What is given back here may be
+       parked already: a count of zero is not final yet. */
     rt->drc_in_reconcile = 0;
-    js_jit_cells_sweep(rt);
-    rt->drc_in_reconcile = 1;
+#if JS_GC_READER
+    if (rt->gcw != NULL)
+        gcw_late_free(rt);
 #endif
+#if QJS_JIT
+    js_jit_cells_sweep(rt);
+#endif
+    rt->drc_in_reconcile = 1;
 
     /* Each parked value is unmarked when its turn comes, and freed then if nothing refers to it. One that loses its last reference before its
        turn, while something else is freed, is left alone there because it is still marked (js_free_value_rt_slow, free_tree_child); after its
@@ -36433,6 +36445,8 @@ js_closcyc_frame(JSRuntime *rt, JSStackFrame *sf, bool guarded)
                 rt->zct_limit = 0;
                 continue;
             }
+            if (unlikely(gcp_gone(rt, vr)))
+                continue;               /* the frame of a coroutine does not count its cells: a search found this one to be garbage */
             JS_REF_COUNT(vr)++;
             rt->closcyc_cand[rt->closcyc_n++] = vr;
         }
@@ -109182,6 +109196,7 @@ static int js_array_freeze_elements(JSContext *ctx, JSObject *p)
         return -1;
     if (!p->values_inline && p->u.array.u1.size - n >= 8) {
         /* it grows no more; without memory for a smaller block it keeps this one */
+        gcp_changes(ctx->rt, p, 1);
         tab = js_realloc_rt(ctx->rt, JS_ARR_VALS(p), n * sizeof(*tab));
         if (tab != NULL)
             JS_ARR_VALS(p) = tab;
@@ -128328,10 +128343,12 @@ static void map_unlink_record(JSMapRecord *mr)
     list_del(&mr->link);
 }
 
-static void map_delete_record(JSRuntime *rt, JSMapState *s, JSMapRecord *mr)
+/* `p` is the map or the set of `s`. */
+static void map_delete_record(JSRuntime *rt, JSObject *p, JSMapState *s, JSMapRecord *mr)
 {
     if (mr->empty)
         return;
+    gcp_changes(rt, p, 3);
     map_table_remove(s, mr);
     if (s->is_weak) {
         delete_map_weak_ref(rt, mr);
@@ -128351,9 +128368,10 @@ static void map_delete_record(JSRuntime *rt, JSMapState *s, JSMapRecord *mr)
     s->record_count--;
 }
 
-static void map_decref_record(JSRuntime *rt, JSMapRecord *mr)
+static void map_decref_record(JSRuntime *rt, JSObject *p, JSMapRecord *mr)
 {
     if (--mr->ref_count == 0) {
+        gcp_changes(rt, p, 3);
         /* the record can be safely removed */
         assert(mr->empty);
         map_unlink_record(mr);
@@ -128437,7 +128455,7 @@ static JSValue js_map_getOrInsert(JSContext *ctx, JSValueConst this_val,
                 return JS_EXCEPTION;
             mr = map_find_record(ctx, s, key);
             if (mr)
-                map_delete_record(ctx->rt, s, mr);
+                map_delete_record(ctx->rt, JS_VALUE_GET_OBJ(this_val), s, mr);
         } else {
             value = js_dup(argv[1]);
         }
@@ -128478,8 +128496,7 @@ static JSValue js_map_delete(JSContext *ctx, JSValueConst this_val,
     mr = map_find_record(ctx, s, key);
     if (!mr)
         return JS_FALSE;
-    gcp_changes(ctx->rt, JS_VALUE_GET_OBJ(this_val), 3);
-    map_delete_record(ctx->rt, s, mr);
+    map_delete_record(ctx->rt, JS_VALUE_GET_OBJ(this_val), s, mr);
     return JS_TRUE;
 }
 
@@ -128492,10 +128509,9 @@ static JSValue js_map_clear(JSContext *ctx, JSValueConst this_val,
 
     if (!s)
         return JS_EXCEPTION;
-    gcp_changes(ctx->rt, JS_VALUE_GET_OBJ(this_val), 3);
     list_for_each_safe(el, el1, &s->records) {
         mr = list_entry(el, JSMapRecord, link);
-        map_delete_record(ctx->rt, s, mr);
+        map_delete_record(ctx->rt, JS_VALUE_GET_OBJ(this_val), s, mr);
     }
     return JS_UNDEFINED;
 }
@@ -128545,7 +128561,7 @@ static JSValue js_map_forEach(JSContext *ctx, JSValueConst this_val,
             if (!magic)
                 JS_FreeValue(ctx, args[1]);
             el = el->next;
-            map_decref_record(ctx->rt, mr);
+            map_decref_record(ctx->rt, JS_VALUE_GET_OBJ(this_val), mr);
             if (JS_IsException(ret))
                 return ret;
             JS_FreeValue(ctx, ret);
@@ -128873,7 +128889,7 @@ static void js_map_iterator_finalizer(JSRuntime *rt, JSValueConst val)
         /* During the GC sweep phase the Map finalizer may be
            called before the Map iterator finalizer */
         if (JS_IsLiveObject(rt, it->obj) && it->cur_record) {
-            map_decref_record(rt, it->cur_record);
+            map_decref_record(rt, JS_VALUE_GET_OBJ(it->obj), it->cur_record);
         }
         JS_FreeValueRT(rt, it->obj);
         /* it lives in the object's own block (js_create_map_iterator) */
@@ -128944,7 +128960,7 @@ static JSMapRecord *js_map_iterator_move(JSContext *ctx, JSMapIteratorData *it, 
     } else {
         mr = it->cur_record;
         el = mr->link.next;
-        map_decref_record(ctx->rt, mr); /* the record can be freed here */
+        map_decref_record(ctx->rt, JS_VALUE_GET_OBJ(it->obj), mr); /* the record can be freed here */
     }
     for(;;) {
         if (el == &s->records) {
@@ -129061,7 +129077,7 @@ static int js_append_map_iterator(JSContext *ctx, JSObject *dst, uint32_t *ppos,
             if (it->cur_record != mr) {
                 mr->ref_count++;
                 if (it->cur_record)
-                    map_decref_record(ctx->rt, it->cur_record);
+                    map_decref_record(ctx->rt, JS_VALUE_GET_OBJ(it->obj), it->cur_record);
                 it->cur_record = mr;
             }
             dst->u.array.count = n;
@@ -129552,7 +129568,7 @@ static JSValue js_set_difference(JSContext *ctx, JSValueConst this_val,
             item = map_normalize_key(ctx, item);
             mr = map_find_record(ctx, t, item);
             if (mr)
-                map_delete_record(ctx->rt, t, mr);
+                map_delete_record(ctx->rt, JS_VALUE_GET_OBJ(newset), t, mr);
             JS_FreeValue(ctx, item);
         }
     } else {
@@ -129570,7 +129586,7 @@ static JSValue js_set_difference(JSContext *ctx, JSValueConst this_val,
             if (ok > 0) {
                 mr = map_find_record(ctx, t, item);
                 if (mr)
-                    map_delete_record(ctx->rt, t, mr);
+                    map_delete_record(ctx->rt, JS_VALUE_GET_OBJ(newset), t, mr);
             }
             JS_FreeValue(ctx, item);
             if (ok < 0)
@@ -129641,7 +129657,7 @@ static JSValue js_set_symmetricDifference(JSContext *ctx, JSValueConst this_val,
         mr = map_find_record(ctx, t, item);
         if (present) {
             if (mr)
-                map_delete_record(ctx->rt, t, mr);
+                map_delete_record(ctx->rt, JS_VALUE_GET_OBJ(newset), t, mr);
             JS_FreeValue(ctx, item);
         } else if (mr) {
             JS_FreeValue(ctx, item);
