@@ -90,6 +90,7 @@ static js_mutex_t done_lock; /* for tasks that somebody waits for */
 static js_cond_t done_cond;
 static const char *root = "";
 static bool expose_gc, natives;
+static int stack_kb;
 static Runner *runner_of(JSContext *ctx) { return JS_GetRuntimeOpaque(JS_GetRuntime(ctx)); }
 
 static void fail(const char *text) {
@@ -1267,6 +1268,7 @@ static void run_thread(void *opaque) {
   Runner *r = opaque;
   r->rt = need(JS_NewRuntime());
   JS_SetMemoryLimit(r->rt, (size_t)400 << 20);
+  if (r->backend && stack_kb > 0) JS_SetMaxStackSize(r->rt, (size_t)stack_kb << 10);
   JS_SetRuntimeOpaque(r->rt, r);
   r->id_key = r->hidden_key = r->data_key = JS_UNDEFINED;
   JS_SetModuleLoaderFunc(r->rt, module_name, no_module, NULL);
@@ -1317,6 +1319,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--embed") && i + 1 < argc) printf("Embedding script '%s'\n", embedded = argv[++i]);
     else if (!strcmp(argv[i], "--expose-gc") || !strcmp(argv[i], "--expose_gc")) expose_gc = true;
     else if (!strcmp(argv[i], "--allow-natives-syntax")) natives = true;
+    else if (!strncmp(argv[i], "--stack-size=", 13)) stack_kb = atoi(argv[i] + 13);
   }
   start(&frontend);
   start(&backend);
