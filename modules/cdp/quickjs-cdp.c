@@ -282,6 +282,7 @@ struct QJSCDPAgent {
   const void *effect_error; /* the error for a change that was tried. Only compared */
   int last_console;
   bool restarting; /* a frame is left to be run again */
+  uint32_t ntold; /* the scripts that the embedder told of */
   bool running_jobs, terminating, timed_out,
       ended,     /* something that ran was ended, and `terminating` is for what it leaves behind */
       cut_short, /* the script was ended before it began, while this message is handled */
@@ -347,6 +348,18 @@ static void sweep_sessions(QJSCDPAgent *agent);
    when the last call has returned. */
 static void enter(QJSCDPAgent *agent) { agent->busy++; }
 
+/* Nothing is ended any more. */
+static void forget_end(QJSCDPAgent *agent) {
+  agent->terminating = agent->ended = false;
+  JS_SetDebugRunEndHandler(agent->rt, NULL, NULL);
+}
+
+/* Is what was ended off the stack? */
+static bool run_is_over(const QJSCDPAgent *agent) {
+  return agent->ended && !agent->paused && agent->ncontexts > 0 &&
+         JS_GetStackDepth(agent->contexts[0]->ctx) == 0;
+}
+
 /* False when the agent is gone with this call. */
 static bool leave(QJSCDPAgent *agent) {
   if (--agent->busy != 0) return true;
@@ -354,6 +367,7 @@ static bool leave(QJSCDPAgent *agent) {
     destroy_agent(agent);
     return false;
   }
+  if (run_is_over(agent)) forget_end(agent);
   sweep_sessions(agent);
   return true;
 }
@@ -630,8 +644,7 @@ static bool check_params(Session *s, int id, const char *spec, const Json *param
 
 static void dispatch(Session *s, const char *text, size_t len) {
   QJSCDPAgent *agent = s->agent;
-  if (agent->ended && !agent->paused && agent->ncontexts > 0 && JS_GetStackDepth(agent->contexts[0]->ctx) == 0)
-    agent->terminating = agent->ended = false;
+  if (run_is_over(agent)) forget_end(agent);
   Json *m = json_parse(text, len);
   if (!m || m->kind != J_OBJECT) {
     /* nobody can be told which request this was */
@@ -690,7 +703,7 @@ static void handle_message(
 /* ---- agents ---- */
 
 QJSCDPAgent *qjs_cdp_new_agent(JSRuntime *rt, const QJSCDPClient *client) {
-  static long long last_isolate;
+  static _Atomic long long last_isolate; /* agents of other threads count too */
   QJSCDPAgent *agent = calloc(1, sizeof(*agent));
   if (!agent) return NULL;
   agent->rt = rt;
@@ -733,7 +746,7 @@ static void sweep_contexts(QJSCDPAgent *agent) {
 
 int qjs_cdp_context_created(
     QJSCDPAgent *agent, JSContext *ctx, const QJSCDPContextInfo *info) {
-  static long long last_unique;
+  static _Atomic long long last_unique;
   if (agent->dead || JS_GetRuntime(ctx) != agent->rt) return 0;
   Context *c = calloc(1, sizeof(*c));
   if (!c || !grow(&agent->contexts, agent->ncontexts, sizeof(Context *))) {
@@ -1316,6 +1329,7 @@ void qjs_cdp_free(QJSCDPAgent *agent) {
   enter(agent);
   for (int i = 0; i < agent->ncontexts; i++) unhook(agent->contexts[i]->ctx);
   JS_SetDebugScriptHandler(agent->rt, NULL, NULL);
+  JS_SetDebugRunEndHandler(agent->rt, NULL, NULL);
   JS_SetDebugInterruptHandler(agent->rt, NULL, NULL);
   JS_SetDebugMemoryHandler(agent->rt, NULL, NULL);
   JS_RestoreMemoryLimit(agent->rt);
@@ -1456,8 +1470,7 @@ uint32_t qjs_cdp_script_loaded_in(
     if (k->len == len && memcmp(k->source, text, len) == 0) return k->id;
   }
   JSDebugScript info = {0};
-  static uint32_t number = FIRST_TOLD_SCRIPT;
-  info.id = ++number;
+  info.id = FIRST_TOLD_SCRIPT + ++agent->ntold;
   info.ctx = ctx;
   info.source = text;
   info.source_len = len;

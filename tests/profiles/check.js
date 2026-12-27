@@ -41,6 +41,14 @@ if (what === "cpu") {
     assert(long.url.endsWith("busy.js") && long.lineNumber === 8 && +long.scriptId > 0, "place: " + JSON.stringify(long));
     const lines = data.nodes.filter(n => n.callFrame.functionName === "spin").flatMap(n => n.positionTicks ?? []).map(t => t.line);
     assert(lines.length > 0 && lines.every(l => l >= 1 && l <= 6), "lines: " + lines);
+    // a loop without calls: nothing in it tells where the frame is but the loop itself
+    const ticks = new Map();
+    for (const n of data.nodes)
+        if (n.callFrame.functionName === "callFree")
+            for (const { line, ticks: count } of n.positionTicks ?? [])
+                ticks.set(line, (ticks.get(line) ?? 0) + count);
+    const inLoop = (ticks.get(30) ?? 0) + (ticks.get(31) ?? 0), all = [...ticks.values()].reduce((a, b) => a + b, 0);
+    assert(all > 10 && inLoop >= all * 0.9, "a loop without calls: " + JSON.stringify([...ticks]));
 } else if (what === "alloc") {
     const sizes = new Map(), ids = new Set();
     (function walk(n) {

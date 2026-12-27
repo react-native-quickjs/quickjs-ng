@@ -655,7 +655,7 @@ static bool was_terminated(QJSCDPAgent *agent, JSContext *ctx) {
   if (JS_HasException(ctx)) drop_exception(ctx);
   if (agent->ncontexts == 0 ||
       JS_GetStackDepth(agent->contexts[0]->ctx) == 0 || agent->timed_out)
-    agent->terminating = agent->ended = false;
+    forget_end(agent);
   agent->timed_out = false;
   return true;
 }

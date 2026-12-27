@@ -949,6 +949,62 @@ TEST_F(CDPWaitTest, EndingTheProgramDropsTheJobsThatWait) {
   EXPECT_TRUE(has(ask(R"J("method":"Runtime.evaluate","params":{"expression":"ran"})J"), R"J("value":0)J"));
 }
 
+// Ending what runs is over with it: what the program runs next is not ended.
+#define END_AND_GO_ON \
+  {R"J({"id":70,"method":"Runtime.terminateExecution"})J", R"J({"id":71,"method":"Debugger.resume"})J"}
+
+TEST_F(CDPWaitTest, EndingAScriptSparesTheNextOnes) {
+  answers_ = END_AND_GO_ON;
+  EXPECT_EQ(run("debugger; for (;;) {}", "first.js"), -1);
+  EXPECT_EQ(run("1 + 2", "second.js"), 3);
+  EXPECT_EQ(run("1 + 3", "third.js"), 4);
+}
+
+TEST_F(CDPWaitTest, EndingACallSparesTheNextOnes) {
+  run("function f() { debugger; for (;;) {} } function g(k) { let n = 0; for (let i = 0; i < k; i++) n += 1; return n }", "defs.js");
+  JSValue global = JS_GetGlobalObject(ctx_);
+  auto callIt = [&](const char *name, int k) {
+    JSValue f = JS_GetPropertyStr(ctx_, global, name), a = JS_NewInt32(ctx_, k);
+    JSValue v = JS_Call(ctx_, f, JS_UNDEFINED, 1, &a);
+    int32_t n = -1;
+    if (JS_IsException(v)) JS_FreeValue(ctx_, JS_GetException(ctx_));
+    else JS_ToInt32(ctx_, &n, v);
+    JS_FreeValue(ctx_, v);
+    JS_FreeValue(ctx_, f);
+    return n;
+  };
+  answers_ = END_AND_GO_ON;
+  EXPECT_EQ(callIt("f", 0), -1);
+  EXPECT_EQ(callIt("g", 3), 3);
+  EXPECT_EQ(callIt("g", 200000), 200000);
+  EXPECT_EQ(callIt("g", 5), 5);
+  EXPECT_EQ(callIt("g", 200000), 200000);
+  JS_FreeValue(ctx_, global);
+}
+
+TEST_F(CDPWaitTest, JobsOfTheNextRunAreKept) {
+  answers_ = END_AND_GO_ON;
+  EXPECT_EQ(run("var ran = 0; Promise.resolve().then(() => { ran = 1 }); debugger; for (;;) {}", "first.js"), -1);
+  EXPECT_EQ(run("Promise.resolve().then(() => { ran += 10 }); 5", "second.js"), 5);
+  drain();
+  EXPECT_EQ(run("ran", "third.js"), 10);
+}
+
+// A native function that takes the exception does not keep the script around it alive.
+TEST_F(CDPWaitTest, EndingReachesTheOutermostScript) {
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(ctx_, global, "swallow", JS_NewCFunction(ctx_, [](JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    JSValue v = JS_Call(ctx, argv[0], JS_UNDEFINED, 0, nullptr);
+    if (JS_IsException(v)) JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, v);
+    return JS_UNDEFINED;
+  }, "swallow", 1));
+  JS_FreeValue(ctx_, global);
+  answers_ = END_AND_GO_ON;
+  EXPECT_EQ(run("swallow(() => { debugger; for (;;) {} }); for (;;) {}", "first.js"), -1);
+  EXPECT_EQ(run("let n = 0; for (let i = 0; i < 200000; i++) n += 1; n", "second.js"), 200000);
+}
+
 // The agent goes while a request waits, and the promise is settled afterwards.
 TEST_F(CDPTest, FreeingTheAgentWhileARequestWaits) {
   ask(R"J("method":"Runtime.evaluate","params":{"expression":"new Promise((a) => { yes = a })","awaitPromise":true})J");

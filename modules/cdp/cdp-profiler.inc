@@ -31,7 +31,7 @@ static Json *stop_recording(Session *s, uint32_t recording) {
 }
 
 static Json *next_profile_id(void) {
-  static int last;
+  static _Atomic int last;
   char text[16];
   snprintf(text, sizeof(text), "%d", ++last);
   return json_string(text);

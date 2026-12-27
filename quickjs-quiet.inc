@@ -522,7 +522,7 @@ static bool js_quiet_begin(JSRuntime *rt)
 
             q->cells[i].bump = k->bump;
             q->cells[i].end = k->end;
-            k->end = k->bump - 1;     /* a class that was never used has cells of size 0 */
+            k->end = (uint8_t *)((uintptr_t)k->bump - 1);     /* a class that was never used has cells of size 0, and `bump` is no address */
         }
 #endif
     rt->aot_gc_hold++;
@@ -547,7 +547,7 @@ static bool js_quiet_end(JSRuntime *rt)
         for (i = 0; i < Y_NCLS; i++) {
             YCls *k = &rt->nursery->cls[i];
 
-            if (k->bump == q->cells[i].bump && k->end == k->bump - 1)
+            if (k->bump == q->cells[i].bump && k->end == (uint8_t *)((uintptr_t)k->bump - 1))
                 k->end = q->cells[i].end;
         }
 #endif

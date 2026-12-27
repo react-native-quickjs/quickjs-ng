@@ -23,3 +23,12 @@ long();
 native();
 globalThis.kept = allocates();
 deep(40);
+function callFree(times) {
+    let n = 1;
+    n = Math.max(n, 2);
+
+    for (let i = 0; i < times; i++)
+        n = (n * 3 + i) | 0;
+    return n;
+}
+callFree(6e7);
