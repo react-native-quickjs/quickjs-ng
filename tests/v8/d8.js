@@ -28,7 +28,8 @@
     ArrayBufferMaxByteLength: () => 2 ** 32, IsSameHeapObject: (a, b) => Object.is(a, b), AbortJS(s) { throw new Error("abort: " + s); },
     NewRegExpWithBacktrackLimit: (s, f) => new RegExp(s, f), CreateAsyncFromSyncIterator(it) { throw new Error("no AsyncFromSyncIterator"); },
     IterableForEach: (it, f) => { for (const x of it) f(x); }, DoubleToStringWithRadix: (x, r) => x.toString(r), GetHoleNaN: () => NaN,
-    IsWasmPartialOOBWriteNoop: () => false,
+    IsWasmPartialOOBWriteNoop: () => false, SetAllowAtomicsWait(b) { sh.canBlock(b); },
+    AtomicsNumWaitersForTesting: (a, i) => sh.waiters(a, i),
   };
   const nothing = new Set(`DebugPrint HeapObjectVerify NeverOptimizeFunction DeoptimizeFunction DeoptimizeNow ClearFunctionFeedback OptimizeOsr BaselineOsr
     TurbofanStaticAssert AssertEscapeAnalysisElided AssertPeeled AssertNotPeeled DisableEagerInlining DisableOptimizationFinalization FinalizeOptimization
@@ -97,7 +98,7 @@
   global.setTimeout = (f, ms = 0, ...a) => { timers.push({ id: ++ids, at: time + Math.max(+ms || 0, 0), f, a }); return ids; };
   global.clearTimeout = (id) => { const i = timers.findIndex((t) => t.id === id); if (i >= 0) timers.splice(i, 1); };
   sh.timer = function () {
-    if (!timers.length) return false;
+    if (!timers.length) return heard();
     let k = 0;
     for (let i = 1; i < timers.length; i++) if (timers[i].at < timers[k].at) k = i;
     const [t] = timers.splice(k, 1);
@@ -126,5 +127,51 @@
       W[k] = new Proxy(W[k], { apply(t, me, a) { if (!(a[0] instanceof W.Module)) note(a[0]); return Reflect.apply(t, me, a); } });
   }
   global.testRunner = undefined;
-  global.Worker = undefined;
+
+  // Workers. The one who starts them asks for messages with getMessage, which waits, or gets them by onmessage.
+  const workers = new Set();
+  const heard = () => {
+    let live = false;
+    for (const w of workers) {
+      if (typeof w.onmessage != "function") continue;
+      const m = sh.workerGet(w.$id, false);
+      if (m === undefined) workers.delete(w);
+      else live = true;
+      if (m) w.onmessage({ data: m[0] });
+    }
+    return live;
+  };
+  const post = (id, v, transfer) => {
+    sh.workerPost(id, v);
+    for (const b of transfer ?? []) if (b instanceof ArrayBuffer) sh.detach(b);
+  };
+  global.Worker = class Worker {
+    onmessage = null;
+    constructor(what, { type = "classic", arguments: args = [] } = {}) {
+      if (typeof what != "function" && typeof what != "string") throw new Error("1st argument must be a string or a function");
+      if (!["classic", "string", "function"].includes(type)) throw new Error("unsupported worker type");
+      if ((type == "function") != (typeof what == "function")) throw new Error("Invalid argument");
+      const id = sh.workerNew(type == "function" ? `(${what})(${args.map((a) => JSON.stringify(a)).join()})` : type == "string" ? what : sh.read(what));
+      Object.defineProperty(this, "$id", { value: id });
+      workers.add(this);
+    }
+    postMessage(v, transfer) { post(this.$id, v, transfer); }
+    getMessage() { return sh.workerGet(this.$id, true)?.[0]; }
+    terminate() { workers.delete(this); sh.workerEnd(this.$id, false); }
+    terminateAndWait() { workers.delete(this); sh.workerEnd(this.$id, true); }
+  };
+  // in a Worker: its messages, as long as there is somebody to take them
+  sh.serve = function () {
+    if (timers.length) return sh.timer();
+    if (typeof global.onmessage != "function") return false;
+    const m = sh.workerGet(undefined, true);
+    if (!m) return false;
+    global.onmessage({ data: m[0] });
+    return true;
+  };
+  if (sh.isWorker) {
+    global.postMessage = (v, transfer) => post(undefined, v, transfer);
+    global.close = () => sh.workerEnd(undefined, false);
+    global.Worker = undefined;
+  }
 })(globalThis);

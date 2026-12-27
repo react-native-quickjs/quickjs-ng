@@ -9,6 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <stdint.h>
+#include <stdatomic.h>
+#include <pthread.h>
 #include "quickjs.h"
 
 #ifndef countof
@@ -17,10 +20,27 @@
 #define MAX_REALMS 256
 
 static const char *root, *prelude;
-static JSContext *realms[MAX_REALMS];
-static int nrealms;
-static JSValue rejected[256];
-static int nrejected, failed;
+/* of each thread: the main one, and one for each Worker */
+static _Thread_local JSContext *realms[MAX_REALMS];
+static _Thread_local int nrealms;
+static _Thread_local JSValue rejected[256];
+static _Thread_local int nrejected, failed;
+
+/* A message between threads: what JS_WriteObject2 made, with a reference to each shared memory in it. */
+typedef struct Msg { struct Msg *next; uint8_t *data; size_t len; JSSABTab sab; } Msg;
+typedef struct Queue { Msg *first, **last; } Queue;
+/* A Worker. It is never freed: the program may name it at any time. */
+typedef struct Thread {
+    pthread_mutex_t lock;
+    pthread_cond_t change;
+    Queue in, out;
+    atomic_int quit;
+    int over;
+    char *source;
+} Thread;
+static Thread *threads[1024];           /* of the main thread's Workers */
+static int nthreads;
+static _Thread_local Thread *self;      /* NULL in the main thread */
 
 static char *load(const char *name, size_t *plen)
 {
@@ -72,7 +92,7 @@ static void report(JSContext *ctx, JSValue e)
     const char *s = JS_ToCString(ctx, e), *t;
 
     failed = 1;
-    printf("Uncaught %s\n", s ? s : "(no text)");
+    printf("%s %s\n", self != NULL ? "In a Worker:" : "Uncaught", s ? s : "(no text)");
     if (s == NULL)
         JS_FreeValue(ctx, JS_GetException(ctx));
     JS_FreeCString(ctx, s);
@@ -251,6 +271,7 @@ static JSValue sh_realm_current(JSContext *ctx, JSValueConst this_val, int argc,
 /* the bytes of a module, for SHELL_MODULES */
 static JSValue sh_module(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     static int n;
     static size_t total;
     size_t size;
@@ -260,6 +281,7 @@ static JSValue sh_module(JSContext *ctx, JSValueConst this_val, int argc, JSValu
 
     if (p == NULL)
         return JS_EXCEPTION;
+    pthread_mutex_lock(&lock);
     if (n < 400 && total + size <= (size_t)64 << 20) {
         snprintf(name, sizeof(name), "%s/%d.wasm", getenv("SHELL_MODULES"), n);
         if ((f = fopen(name, "wb")) != NULL) {
@@ -269,6 +291,225 @@ static JSValue sh_module(JSContext *ctx, JSValueConst this_val, int argc, JSValu
             total += size;
         }
     }
+    pthread_mutex_unlock(&lock);
+    return JS_UNDEFINED;
+}
+
+/* waiters(typed array of 4 or 8 bytes each, index) */
+static JSValue sh_waiters(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    size_t off, len, each;
+    JSValue b = JS_GetTypedArrayBuffer(ctx, argv[0], &off, &len, &each);
+    uint32_t i;
+    uint8_t *p;
+
+    if (JS_IsException(b) || JS_ToUint32(ctx, &i, argv[1]))
+        return JS_EXCEPTION;
+    p = JS_GetArrayBuffer(ctx, &len, b);
+    JS_FreeValue(ctx, b);
+    return p == NULL ? JS_EXCEPTION : JS_NewInt32(ctx, JS_AtomicsTestWaiters(p + off + i * each));
+}
+
+static JSValue sh_can_block(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JS_SetCanBlock(JS_GetRuntime(ctx), JS_ToBool(ctx, argv[0]));
+    return JS_UNDEFINED;
+}
+
+/* Memory of buffers that are shared: the number of its holders is in front of it. */
+static void *shared_alloc(void *opaque, size_t size)
+{
+    atomic_size_t *p = calloc(1, size + 16);
+
+    if (p != NULL)
+        *p = 1;
+    return p != NULL ? (char *)p + 16 : NULL;
+}
+static void shared_free(void *opaque, void *ptr)
+{
+    atomic_size_t *p = (atomic_size_t *)(void *)((char *)ptr - 16);
+
+    if (!JS_FreeWasmMemory(ptr) && atomic_fetch_sub(p, 1) == 1)
+        free(p);
+}
+static void shared_dup(void *opaque, void *ptr)
+{
+    if (!JS_DupWasmMemory(ptr))
+        atomic_fetch_add((atomic_size_t *)(void *)((char *)ptr - 16), 1);
+}
+
+static Thread *thread_of(JSContext *ctx, JSValueConst v)
+{
+    int32_t i = -1;
+
+    if (JS_IsUndefined(v) && self != NULL)
+        return self;
+    if (JS_ToInt32(ctx, &i, v) || self != NULL || i < 0 || i >= nthreads) {
+        JS_ThrowTypeError(ctx, "no such Worker");
+        return NULL;
+    }
+    return threads[i];
+}
+
+static void msg_free(Msg *m)
+{
+    size_t i;
+
+    for (i = 0; i < m->sab.len; i++)
+        shared_free(NULL, m->sab.tab[i]);
+    free(m->sab.tab);
+    free(m->data);
+    free(m);
+}
+
+/* workerPost(worker, value): undefined is the one who started this Worker. */
+static JSValue sh_worker_post(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    Thread *t = thread_of(ctx, argv[0]);
+    Queue *q;
+    JSSABTab sab;
+    uint8_t *data;
+    size_t len, i;
+    Msg *m;
+
+    if (t == NULL)
+        return JS_EXCEPTION;
+    data = JS_WriteObject2(ctx, &len, argv[1], JS_WRITE_OBJ_SAB | JS_WRITE_OBJ_REFERENCE, &sab);
+    if (data == NULL)
+        return JS_EXCEPTION;
+    m = calloc(1, sizeof(*m));
+    m->data = malloc(len);
+    memcpy(m->data, data, len);
+    m->len = len;
+    m->sab.tab = malloc((sab.len + 1) * sizeof(*sab.tab));
+    for (i = 0; i < sab.len; i++)
+        shared_dup(NULL, m->sab.tab[i] = sab.tab[i]);
+    m->sab.len = sab.len;
+    js_free(ctx, sab.tab);
+    js_free(ctx, data);
+    q = t == self ? &t->out : &t->in;
+    pthread_mutex_lock(&t->lock);
+    *q->last = m;
+    q->last = &m->next;
+    pthread_cond_broadcast(&t->change);
+    pthread_mutex_unlock(&t->lock);
+    return JS_UNDEFINED;
+}
+
+/* workerGet(worker, wait): the next message as [value]; without one null, or undefined when the Worker is over. */
+static JSValue sh_worker_get(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    Thread *t = thread_of(ctx, argv[0]);
+    int wait = JS_ToBool(ctx, argv[1]), over;
+    Queue *q;
+    JSValue v, a;
+    Msg *m;
+
+    if (t == NULL)
+        return JS_EXCEPTION;
+    q = t == self ? &t->in : &t->out;
+    pthread_mutex_lock(&t->lock);
+    while ((m = q->first) == NULL && !(over = t->over || (t == self && t->quit)) && wait)
+        pthread_cond_wait(&t->change, &t->lock);
+    if (m != NULL && (q->first = m->next) == NULL)
+        q->last = &q->first;
+    pthread_mutex_unlock(&t->lock);
+    if (m == NULL)
+        return over ? JS_UNDEFINED : JS_NULL;
+    v = JS_ReadObject(ctx, m->data, m->len, JS_READ_OBJ_SAB | JS_READ_OBJ_REFERENCE);
+    msg_free(m);
+    if (JS_IsException(v))
+        return v;
+    a = JS_NewArray(ctx);
+    JS_SetPropertyUint32(ctx, a, 0, v);
+    return a;
+}
+
+static JSContext *new_realm(JSRuntime *rt);
+static JSRuntime *new_runtime(void);
+static void run_timers(JSContext *ctx, const char *name);
+static void turn(JSContext *ctx);
+
+static int stop_thread(JSContext *ctx, void *opaque) { return ((Thread *)opaque)->quit; }
+
+static void *thread_main(void *opaque)
+{
+    Thread *t = opaque;
+    JSRuntime *rt;
+    JSContext *ctx;
+    JSValue v;
+    int i;
+
+    self = t;
+    rt = new_runtime();
+    JS_SetInterruptHandler(rt, stop_thread, t);
+    ctx = new_realm(rt);
+    v = JS_Eval(ctx, t->source, strlen(t->source), "Worker", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(v)) {
+        v = JS_GetException(ctx);
+        if (!t->quit)
+            report(ctx, JS_DupValue(ctx, v));
+    }
+    JS_FreeValue(ctx, v);
+    turn(ctx);
+    run_timers(ctx, "serve");
+    while (nrejected > 0)
+        JS_FreeValue(ctx, rejected[--nrejected]);
+    for (i = 0; i < nrealms; i++)
+        JS_FreeContext(realms[i]);
+    JS_FreeRuntime(rt);
+    pthread_mutex_lock(&t->lock);
+    t->over = 1;
+    pthread_cond_broadcast(&t->change);
+    pthread_mutex_unlock(&t->lock);
+    return NULL;
+}
+
+/* workerNew(source): its number */
+static JSValue sh_worker_new(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    const char *s;
+    Thread *t;
+    pthread_attr_t attr;
+    pthread_t id;
+
+    if (self != NULL || nthreads == (int)countof(threads))
+        return JS_ThrowRangeError(ctx, "too many Workers, or one in another");
+    s = JS_ToCString(ctx, argv[0]);
+    if (s == NULL)
+        return JS_EXCEPTION;
+    t = calloc(1, sizeof(*t));
+    pthread_mutex_init(&t->lock, NULL);
+    pthread_cond_init(&t->change, NULL);
+    t->in.last = &t->in.first;
+    t->out.last = &t->out.first;
+    t->source = strdup(s);
+    JS_FreeCString(ctx, s);
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8 << 20);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&id, &attr, thread_main, t) != 0)
+        return JS_ThrowInternalError(ctx, "no thread");
+    threads[nthreads] = t;
+    return JS_NewInt32(ctx, nthreads++);
+}
+
+/* workerEnd(worker, wait). One that sleeps in Atomics.wait stays there. */
+static JSValue sh_worker_end(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    Thread *t = thread_of(ctx, argv[0]);
+    struct timespec until;
+
+    if (t == NULL)
+        return JS_EXCEPTION;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 5;
+    pthread_mutex_lock(&t->lock);
+    t->quit = 1;
+    pthread_cond_broadcast(&t->change);
+    while (t != self && JS_ToBool(ctx, argv[1]) && !t->over && pthread_cond_timedwait(&t->change, &t->lock, &until) == 0)
+        ;
+    pthread_mutex_unlock(&t->lock);
     return JS_UNDEFINED;
 }
 
@@ -285,6 +526,12 @@ static const JSCFunctionListEntry funcs[] = {
     JS_CFUNC_DEF("realmEval", 2, sh_realm_eval),
     JS_CFUNC_DEF("realmGlobal", 1, sh_realm_global),
     JS_CFUNC_DEF("realmCurrent", 0, sh_realm_current),
+    JS_CFUNC_DEF("canBlock", 1, sh_can_block),
+    JS_CFUNC_DEF("waiters", 2, sh_waiters),
+    JS_CFUNC_DEF("workerNew", 1, sh_worker_new),
+    JS_CFUNC_DEF("workerPost", 2, sh_worker_post),
+    JS_CFUNC_DEF("workerGet", 2, sh_worker_get),
+    JS_CFUNC_DEF("workerEnd", 2, sh_worker_end),
 };
 
 static JSContext *new_realm(JSRuntime *rt)
@@ -300,6 +547,7 @@ static JSContext *new_realm(JSRuntime *rt)
     JS_SetPropertyFunctionList(ctx, o, funcs, countof(funcs));
     if (getenv("SHELL_MODULES") != NULL)
         JS_SetPropertyStr(ctx, o, "module", JS_NewCFunction(ctx, sh_module, "module", 1));
+    JS_SetPropertyStr(ctx, o, "isWorker", JS_NewBool(ctx, self != NULL));
     JS_SetPropertyStr(ctx, g, "$sh", o);
     JS_FreeValue(ctx, g);
     v = run_file(ctx, prelude);
@@ -446,30 +694,48 @@ static void turn(JSContext *ctx)
     }
 }
 
-/* Memory of buffers that are shared: the number of its holders is in front of it. There is one thread. */
-static void *shared_alloc(void *opaque, size_t size)
+static JSRuntime *new_runtime(void)
 {
-    size_t *p = calloc(1, size + 16);
+    static const JSSharedArrayBufferFunctions shared = { .sab_alloc = shared_alloc, .sab_free = shared_free, .sab_dup = shared_dup };
+    JSRuntime *rt = JS_NewRuntime();
 
-    if (p != NULL)
-        *p = 1;
-    return p != NULL ? (char *)p + 16 : NULL;
+    JS_SetMemoryLimit(rt, (size_t)1200 << 20);
+    JS_SetMaxStackSize(rt, 6 << 20);
+    JS_SetCanBlock(rt, true);
+    JS_SetSharedArrayBufferFunctions(rt, &shared);
+    JS_SetModuleLoaderFunc2(rt, module_name, load_module, NULL, NULL);
+    JS_SetHostPromiseRejectionTracker(rt, on_reject, NULL);
+    return rt;
 }
-static void shared_free(void *opaque, void *ptr)
+
+/* Calls $sh[name] until it says that there is no more to do. */
+static void run_timers(JSContext *ctx, const char *name)
 {
-    size_t *p = (size_t *)((char *)ptr - 16);
+    JSValue g = JS_GetGlobalObject(ctx), sh = JS_GetPropertyStr(ctx, g, "$sh"), f, v;
+    int more;
 
-    if (--*p == 0)
-        free(p);
+    do {
+        f = JS_GetPropertyStr(ctx, sh, name);
+        v = JS_Call(ctx, f, JS_UNDEFINED, 0, NULL);
+        JS_FreeValue(ctx, f);
+        more = JS_IsException(v) ? !failed++ : JS_ToBool(ctx, v); /* a second error ends it */
+        if (JS_IsException(v)) {
+            v = JS_GetException(ctx);
+            if (self == NULL || !self->quit)
+                report(ctx, JS_DupValue(ctx, v));
+        }
+        JS_FreeValue(ctx, v);
+        turn(ctx);
+    } while (more && (self == NULL || !self->quit));
+    JS_FreeValue(ctx, sh);
+    JS_FreeValue(ctx, g);
 }
-static void shared_dup(void *opaque, void *ptr) { ++*(size_t *)((char *)ptr - 16); }
 
 int main(int argc, char **argv)
 {
-    JSRuntime *rt = JS_NewRuntime();
+    JSRuntime *rt;
     JSContext *ctx;
-    JSValue g, sh, v;
-    JSSharedArrayBufferFunctions shared = { .sab_alloc = shared_alloc, .sab_free = shared_free, .sab_dup = shared_dup };
+    JSValue v;
     int i;
 
     if (argc < 4)
@@ -477,12 +743,7 @@ int main(int argc, char **argv)
     root = argv[1];
     prelude = argv[2];
     setvbuf(stdout, NULL, _IOLBF, 1 << 16);
-    JS_SetMemoryLimit(rt, (size_t)1200 << 20);
-    JS_SetMaxStackSize(rt, 6 << 20);
-    JS_SetCanBlock(rt, true);
-    JS_SetSharedArrayBufferFunctions(rt, &shared);
-    JS_SetModuleLoaderFunc2(rt, module_name, load_module, NULL, NULL);
-    JS_SetHostPromiseRejectionTracker(rt, on_reject, NULL);
+    rt = new_runtime();
     ctx = new_realm(rt);
     for (i = 3; i < argc && !failed; i++) {
         v = run_file(ctx, argv[i]);
@@ -491,25 +752,8 @@ int main(int argc, char **argv)
         JS_FreeValue(ctx, v);
         turn(ctx);
     }
-    /* timers: one at a time, in the order of their times, without waiting */
-    g = JS_GetGlobalObject(ctx);
-    sh = JS_GetPropertyStr(ctx, g, "$sh");
-    for (;;) {
-        JSValue f = JS_GetPropertyStr(ctx, sh, "timer");
-        int more;
-
-        v = JS_Call(ctx, f, JS_UNDEFINED, 0, NULL);
-        JS_FreeValue(ctx, f);
-        more = JS_IsException(v) ? !failed++ : JS_ToBool(ctx, v); /* a second error ends it */
-        if (JS_IsException(v))
-            report(ctx, JS_GetException(ctx));
-        JS_FreeValue(ctx, v);
-        turn(ctx);
-        if (!more)
-            break;
-    }
-    JS_FreeValue(ctx, sh);
-    JS_FreeValue(ctx, g);
+    /* timers: one at a time, in the order of their times, without waiting; and messages of Workers that have an `onmessage` */
+    run_timers(ctx, "timer");
     JS_RunGC(rt);
     fflush(stdout);
 #if defined(QJS_WASM) && QJS_WASM

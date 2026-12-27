@@ -137468,6 +137468,20 @@ static void js_atomics_wake_thread(JSAtomicsWaiter *waiter)
 
 enum { JS_WAIT_OK, JS_WAIT_NOT_EQUAL, JS_WAIT_TIMED_OUT };
 
+#if QJS_JIT_DEBUG
+int JS_AtomicsTestWaiters(const void *ptr)
+{
+    struct list_head *el;
+    int n = 0;
+
+    js_mutex_lock(&js_atomics_mutex);
+    list_for_each(el, &js_atomics_waiter_list)
+        n += list_entry(el, JSAtomicsWaiter, link)->ptr == ptr;
+    js_mutex_unlock(&js_atomics_mutex);
+    return n;
+}
+#endif
+
 /* Sleeps until somebody notifies `ptr`, if the 4 or 8 bytes there are `value`. timeout_ns < 0: without end. -1 with an exception. */
 static int js_atomics_wait_at(JSContext *ctx, void *ptr, int size_log2, int64_t value, int64_t timeout_ns)
 {
