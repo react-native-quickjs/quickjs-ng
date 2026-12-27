@@ -693,6 +693,26 @@ static void enumerable_first(JSContext *ctx, JSPropertyEnum *names, uint32_t n) 
   free(rest);
 }
 
+/* The body of a request or of a response is gone once it was read. */
+static bool consumes_body(JSContext *ctx, JSValueConst v) {
+  static const char *const names[] = {"Request", "Response"};
+  JSValue global = JS_GetGlobalObject(ctx);
+  bool is = false;
+  for (size_t i = 0; i < countof(names) && !is; i++) {
+    JSValue c = JS_GetPropertyStr(ctx, global, names[i]);
+    if (JS_IsException(c)) {
+      drop_exception(ctx);
+    } else if (JS_IsObject(c)) {
+      const int r = JS_IsInstanceOf(ctx, v, c);
+      if (r < 0) drop_exception(ctx);
+      is = r > 0;
+    }
+    JS_FreeValue(ctx, c);
+  }
+  JS_FreeValue(ctx, global);
+  return is;
+}
+
 /* False: an exception is pending. */
 static bool walk_properties(
     QJSCDPAgent *agent, JSContext *ctx, JSValueConst object, bool own_only,
@@ -718,7 +738,22 @@ static bool walk_properties(
       ok = false;
       break;
     }
-    if (JS_IsError(at)) stack_first(ctx, names, n);
+    JSValue inherited = JS_UNDEFINED; /* the stack of an error that has none of its own: V8 gives it to each */
+    if (own && JS_IsError(at)) {
+      const JSAtom stack = JS_NewAtom(ctx, "stack");
+      if (JS_GetOwnProperty(ctx, NULL, at, stack) == 0) {
+        inherited = JS_GetProperty(ctx, at, stack);
+        if (JS_IsException(inherited)) drop_exception(ctx);
+        JSPropertyEnum *more =
+            JS_IsString(inherited) ? js_realloc(ctx, names, (n + 1) * sizeof(*names)) : NULL;
+        if (more) {
+          names = more;
+          names[n++] = (JSPropertyEnum){.is_enumerable = false, .atom = JS_DupAtom(ctx, stack)};
+        }
+      }
+      JS_FreeAtom(ctx, stack);
+      stack_first(ctx, names, n);
+    }
     enumerable_first(ctx, names, n);
     for (uint32_t i = 0; i < n && going; i++) {
       const JSAtom atom = names[i].atom;
@@ -741,7 +776,7 @@ static bool walk_properties(
         p.name = text_of(ctx, name);
       }
       JS_FreeValue(ctx, name);
-      if ((kind == KIND_SCOPE_LIST || kind == KIND_ENTRY_LIST || kind == KIND_PRIVATE_METHODS) && p.name &&
+      if ((kind == KIND_SCOPE_LIST || kind == KIND_PRIVATE_METHODS) && p.name &&
           strcmp(p.name->text, "length") == 0) {
         free_property(ctx, &p);
         continue;
@@ -750,6 +785,9 @@ static bool walk_properties(
       if (r < 0) {
         p.value = JS_GetException(ctx);
         p.thrown = true;
+      } else if (r == 0 && JS_IsString(inherited) && p.name && strcmp(p.name->text, "stack") == 0) {
+        p.writable = p.configurable = true;
+        p.value = JS_DupValue(ctx, inherited);
       } else if (r == 0) {
         free_property(ctx, &p);
         continue;
@@ -764,10 +802,15 @@ static bool walk_properties(
             JS_FreeValue(ctx, d.getter);
             JS_FreeValue(ctx, d.setter);
             d.getter = d.setter = JS_UNINITIALIZED;
-          } else if (!is_proto && JS_IsDebugBuiltin(d.getter)) {
-            JSValue v = JS_GetProperty(ctx, receiver, atom);
+          } else if (!is_proto && JS_IsDebugBuiltin(d.getter) &&
+                     !(p.name && strcmp(p.name->text, "body") == 0 && consumes_body(ctx, receiver))) {
+            JSValue v = is_ending(agent) ? JS_UNDEFINED : JS_GetProperty(ctx, receiver, atom);
             if (JS_IsException(v)) {
               drop_exception(ctx);
+            } else if (JS_IsPromise(v) && JS_PromiseState(ctx, v) == JS_PROMISE_REJECTED) {
+              /* the program is not to hear of it */
+              JS_PromiseMarkAsHandled(ctx, v);
+              JS_FreeValue(ctx, v);
             } else {
               p.value = v;
               p.synthetic = true;
@@ -792,6 +835,7 @@ static bool walk_properties(
       free_property(ctx, &p);
     }
     JS_FreePropertyEnum(ctx, names, n);
+    JS_FreeValue(ctx, inherited);
     if (own_only) break;
     JSValue up = JS_GetPrototype(ctx, at);
     JS_FreeValue(ctx, at);
@@ -900,6 +944,10 @@ static JSValue internal_properties(
   JS_FreeValue(ctx, entries);
   if ((JS_IsFunction(ctx, v) && !JS_IsProxy(v)) || generator) {
     JSValue scopes = scopes_of(agent, ctx, v);
+    if (JS_IsUndefined(scopes) && JS_IsDebugBuiltin(v)) {
+      scopes = bare_array(ctx);
+      if (!JS_IsException(scopes)) mark_kind(agent, ctx, scopes, KIND_SCOPE_LIST);
+    }
     if (!JS_IsUndefined(scopes)) ADD("[[Scopes]]", scopes);
   }
   JSValue methods = JS_UNDEFINED, members = JS_GetDebugPrivates(ctx, v);
