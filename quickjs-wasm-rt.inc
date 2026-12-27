@@ -1894,6 +1894,19 @@ static int jw_may_compile(JSContext *ctx, const char *what)
 #endif
 }
 
+#if JS_ENABLE_DEBUGGER
+/* Tells the debugger of a new module. */
+static void jw_tell_module(JSContext *ctx, JWModule *m)
+{
+    JSRuntime *rt = ctx->rt;
+    uint32_t known = 0;
+    const JSDebugScript info = { .id = ++rt->next_script, .ctx = ctx, .filename = "", .line = 1, .col = 1, .wasm = m->bytes, .wasm_len = m->len, .known_as = &known };
+
+    rt->debug_script(&info, rt->debug_script_opaque);
+    m->script = known != 0 ? known : info.id;
+}
+#endif
+
 /* The bytes become the module's. NULL with an exception, or a module that can run. `what` names the function of the interface for the message. */
 static JWModule *jw_module_new(JSContext *ctx, uint8_t *bytes, uint32_t len, const char *what)
 {
@@ -1908,6 +1921,10 @@ static JWModule *jw_module_new(JSContext *ctx, uint8_t *bytes, uint32_t len, con
         jw_module_put(ctx->rt, m);
         return NULL;
     }
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(ctx->rt->debug_script != NULL))
+        jw_tell_module(ctx, m);
+#endif
     return m;
 }
 

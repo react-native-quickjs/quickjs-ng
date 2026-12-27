@@ -57,6 +57,7 @@ static void free_script(Script *k) {
   free(k->url);
   free(k->name);
   free(k->source);
+  free(k->wasm);
   free(k->map_url);
   free(k->build_id);
   free(k->stops);
@@ -227,6 +228,7 @@ static void need_stops(QJSCDPAgent *agent, Script *k) {
     if (agent->contexts[i]->id == k->context) ctx = agent->contexts[i]->ctx;
   if (!ctx) return;
   k->have_stops = true;
+  if (k->wasm) return;
   if (!k->fresh && !k->module && k->source) {
     /* an exception of the program's can be on its way */
     const bool had = JS_HasException(ctx);
@@ -508,7 +510,8 @@ static void announce_script(Session *s, Script *k, JSContext *ctx) {
   json_set_bool(p, "isModule", k->module);
   json_set_int(p, "length", k->units);
   json_set(p, "stackTrace", trace);
-  json_set_string(p, "scriptLanguage", "JavaScript");
+  json_set_string(p, "scriptLanguage", k->wasm ? "WebAssembly" : "JavaScript");
+  if (k->wasm) announce_wasm(k, p);
   /* a name of its own that the source has is not the embedder's */
   json_set_string(p, "embedderName", k->named ? k->name : k->url);
   if (k->failed) {
@@ -539,37 +542,8 @@ static void announce_script(Session *s, Script *k, JSContext *ctx) {
 static bool script_in_box(Session *s, const Script *k, int line, int col,
                           int end_line, int end_col);
 
-/* The engine compiled something. */
-static void on_script(const JSDebugScript *info, void *opaque) {
-  QJSCDPAgent *agent = opaque;
-  Context *c = agent->dead ? NULL : context_of(agent, info->ctx);
-  if (agent->hidden_scripts || !c) {
-    Script *h = &agent->hidden[agent->next_hidden++ % countof(agent->hidden)];
-    h->id = info->id;
-    h->internal = true;
-    agent->last_hidden = info->id;
-    return;
-  }
-  if (info->failed) agent->failed_script = info->id;
-  else agent->last_script = info->id;
-  Script *k = calloc(1, sizeof(*k));
-  if (!k) return;
-  if (info->is_eval && !info->named_by_source) {
-    /* a program that evaluates text all the time must not fill the memory */
-    int first = -1, n = 0;
-    for (int i = 0; i < agent->nscripts; i++)
-      if (agent->scripts[i]->temporary && ++n == 1) first = i;
-    if (n >= 1000) {
-      Script *old = agent->scripts[first];
-      memmove(agent->scripts + first, agent->scripts + first + 1,
-              sizeof(Script *) * (size_t)(--agent->nscripts - first));
-      free_script(old);
-    }
-    k->temporary = true;
-  }
-  k->id = info->id;
-  k->context = c->id;
-  k->group = c->group;
+/* Fills in what the frontend is told of a text. */
+static void describe_text(QJSCDPAgent *agent, Script *k, const JSDebugScript *info) {
   k->len = info->source ? info->source_len : 0;
   k->source = malloc(k->len + 1);
   if (k->source) {
@@ -605,7 +579,60 @@ static void on_script(const JSDebugScript *info, void *opaque) {
   k->name = *name && agent->client.script_url ? agent->client.script_url(agent->client.opaque, name) : NULL;
   if (!k->name) k->name = copy_string(name);
   measure_script(k);
-  if (!k->url || !k->name || !k->map_url || !k->build_id ||
+}
+
+/* A module has the bytes of one that the frontend knows: V8 tells of that one again. */
+static bool on_known_wasm(QJSCDPAgent *agent, const Context *c, const JSDebugScript *info) {
+  for (int i = 0; i < agent->nscripts; i++) {
+    Script *k = agent->scripts[i];
+    if (!k->wasm || k->group != c->group || k->wasm_len != info->wasm_len ||
+        memcmp(k->wasm, info->wasm, k->wasm_len) != 0)
+      continue;
+    *info->known_as = k->id;
+    enter(agent);
+    EACH_SESSION(s, agent, c->group)
+      if (s->debugger_enabled) announce_script(s, k, info->ctx);
+    leave(agent);
+    return true;
+  }
+  return false;
+}
+
+/* The engine compiled something. */
+static void on_script(const JSDebugScript *info, void *opaque) {
+  QJSCDPAgent *agent = opaque;
+  Context *c = agent->dead ? NULL : context_of(agent, info->ctx);
+  if (agent->hidden_scripts || !c) {
+    Script *h = &agent->hidden[agent->next_hidden++ % countof(agent->hidden)];
+    h->id = info->id;
+    h->internal = true;
+    agent->last_hidden = info->id;
+    return;
+  }
+  if (info->wasm && on_known_wasm(agent, c, info)) return;
+  if (info->failed) agent->failed_script = info->id;
+  else if (!info->wasm) agent->last_script = info->id;
+  Script *k = calloc(1, sizeof(*k));
+  if (!k) return;
+  if (info->is_eval && !info->named_by_source) {
+    /* a program that evaluates text all the time must not fill the memory */
+    int first = -1, n = 0;
+    for (int i = 0; i < agent->nscripts; i++)
+      if (agent->scripts[i]->temporary && ++n == 1) first = i;
+    if (n >= 1000) {
+      Script *old = agent->scripts[first];
+      memmove(agent->scripts + first, agent->scripts + first + 1,
+              sizeof(Script *) * (size_t)(--agent->nscripts - first));
+      free_script(old);
+    }
+    k->temporary = true;
+  }
+  k->id = info->id;
+  k->context = c->id;
+  k->group = c->group;
+  if (info->wasm) describe_wasm(k, info);
+  else describe_text(agent, k, info);
+  if (!k->url || !k->name || !k->map_url || !k->build_id || (info->wasm && !k->wasm) ||
       !grow(&agent->scripts, agent->nscripts, sizeof(Script *))) {
     free_script(k);
     return;
@@ -2579,6 +2606,7 @@ static void debugger_source(Session *s, int id, const Json *params) {
   }
   Json *r = json_object();
   json_set(r, "scriptSource", json_text(J_STRING, k->source ? k->source : "", k->len));
+  if (k->wasm) set_wasm_bytes(k, r);
   send_result(s, id, r);
 }
 
@@ -2645,11 +2673,28 @@ static void debugger_stack_trace(Session *s, int id, const Json *params) {
   send_result(s, id, r);
 }
 
+static void debugger_wasm_bytes(Session *s, int id, const Json *params) {
+  const char *name = json_get_string(params, "scriptId");
+  if (!needs_enabled(s, id)) return;
+  const Script *k = known_script(s, name);
+  if (!k || !k->wasm) {
+    char *text = text_format(k ? "Script with id %s is not WebAssembly" : "No script for id: %s",
+                             name ? name : "");
+    send_error(s, id, text ? text : "");
+    free(text);
+    return;
+  }
+  Json *r = json_object();
+  set_wasm_bytes(k, r);
+  send_result(s, id, r);
+}
+
 static void debugger_wasm(Session *s, int id, const Json *params) {
   const char *name = json_get_string(params, "scriptId");
-  char *text = text_format(
-      known_script(s, name) ? "Script with id %s is not WebAssembly" : "No script for id: %s",
-      name ? name : "");
+  const Script *k = known_script(s, name);
+  char *text = text_format(k && k->wasm ? "Script %s cannot be disassembled"
+                           : k ? "Script with id %s is not WebAssembly" : "No script for id: %s",
+                           name ? name : "");
   if (needs_enabled(s, id)) send_error(s, id, text ? text : "");
   free(text);
 }

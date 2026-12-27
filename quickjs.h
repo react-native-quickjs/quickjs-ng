@@ -1093,6 +1093,9 @@ typedef struct JSDebugScript {
     int line, col;          /* where the text starts in its file, 1-based */
     bool is_module, is_eval, failed;
     const char *given_name; /* `filename` as it was before a sourceURL */
+    const uint8_t *wasm;    /* the bytes of a WebAssembly module, which has no source and no name; else NULL */
+    size_t wasm_len;
+    uint32_t *known_as;     /* of a module: where the handler can put the id of an earlier one with the same bytes */
 } JSDebugScript;
 typedef void JSDebugScriptFunc(const JSDebugScript *script, void *opaque);
 JS_EXTERN void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque);

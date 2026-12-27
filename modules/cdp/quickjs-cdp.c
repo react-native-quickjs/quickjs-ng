@@ -45,6 +45,8 @@ typedef struct {
   char *name; /* what the embedder called it */
   char *source;
   size_t len;
+  uint8_t *wasm; /* the bytes of a WebAssembly module, whose `source` is empty */
+  size_t wasm_len;
   char *map_url, *build_id;
   char hash[65];
   int line, col, end_line, end_col, units;
@@ -411,6 +413,7 @@ static long long id_prefix(const Session *s);
 #include "cdp-json.inc"
 #include "cdp-values.inc"
 #include "cdp-runtime.inc"
+#include "cdp-wasm.inc"
 #include "cdp-debugger.inc"
 #include "cdp-profiler.inc"
 
@@ -496,7 +499,7 @@ static const struct Method {
     {"Debugger.getScriptSource", debugger_source, "scriptId:s!"},
     {"Debugger.disassembleWasmModule", debugger_wasm, "scriptId:s!"},
     {"Debugger.nextWasmDisassemblyChunk", debugger_wasm, "streamId:s!"},
-    {"Debugger.getWasmBytecode", debugger_wasm, "scriptId:s!"},
+    {"Debugger.getWasmBytecode", debugger_wasm_bytes, "scriptId:s!"},
     {"Debugger.getStackTrace", debugger_stack_trace, "stackTraceId:o!"},
     {"Debugger.pause", debugger_pause, ""},
     {"Debugger.pauseOnAsyncCall", answer_empty, "parentStackTraceId:o!"},
