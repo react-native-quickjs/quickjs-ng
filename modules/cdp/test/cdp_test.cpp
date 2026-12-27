@@ -1323,3 +1323,18 @@ TEST_F(CDPHostTest, TheTextOfAnExceptionDoesNotRepeatIt) {
   EXPECT_NE(sent_[0].find(R"J("text":"Uncaught (in promise)",)J"), std::string::npos) << sent_[0];
   EXPECT_NE(sent_[1].find(R"J("text":"Uncaught",)J"), std::string::npos) << sent_[1];
 }
+
+/* DevTools forgets the pieces that come before the end of the progress. */
+TEST_F(CDPHostTest, ASnapshotIsReadyBeforeItsFirstPiece) {
+  run("var many = []; for (let i = 0; i < 40000; i++) many.push({ i, name: 'n' + i })");
+  ask(R"J({"id":1,"method":"HeapProfiler.enable"})J");
+  ask(R"J({"id":2,"method":"HeapProfiler.takeHeapSnapshot","params":{"reportProgress":true}})J");
+  size_t ready = 0, first = 0, pieces = 0;
+  for (size_t i = 0; i < sent_.size(); i++) {
+    if (sent_[i].find("\"finished\":true") != std::string::npos) ready = i;
+    if (sent_[i].find("addHeapSnapshotChunk") != std::string::npos && pieces++ == 0) first = i;
+  }
+  EXPECT_GT(pieces, 1u);
+  EXPECT_GT(ready, 0u);
+  EXPECT_LT(ready, first);
+}

@@ -267,9 +267,21 @@ enum { HEAP_CHUNK = 1 << 20 };
 typedef struct {
   Session *s;
   DynBuf b;
+  bool progress; /* is to be told that the snapshot is ready */
 } HeapWriter;
 
+static void report_progress(Session *s, int done, int total, bool finished) {
+  Json *p = json_object();
+  json_set_int(p, "done", done);
+  json_set_int(p, "total", total);
+  if (finished) json_set_bool(p, "finished", true);
+  send_event(s, "HeapProfiler.reportHeapSnapshotProgress", p);
+}
+
 static bool send_chunk(HeapWriter *w) {
+  /* a frontend begins to read when it hears of the end, and forgets the pieces before that */
+  if (w->progress) report_progress(w->s, 100, 100, true);
+  w->progress = false;
   Json *p = json_object();
   json_set(p, "chunk", json_text(J_STRING, w->b.buf ? (char *)w->b.buf : "", w->b.size));
   w->b.size = 0;
@@ -311,17 +323,9 @@ static const char *heap_context_name(void *opaque, JSContext *ctx) {
   return c && c->origin && *c->origin ? c->origin : NULL;
 }
 
-static void report_progress(Session *s, int done, int total, bool finished) {
-  Json *p = json_object();
-  json_set_int(p, "done", done);
-  json_set_int(p, "total", total);
-  if (finished) json_set_bool(p, "finished", true);
-  send_event(s, "HeapProfiler.reportHeapSnapshotProgress", p);
-}
-
 static bool send_snapshot(Session *s, const Json *params) {
   QJSCDPAgent *agent = s->agent;
-  HeapWriter w = {s, {0}};
+  HeapWriter w = {s, {0}, false};
   JSHeapSnapshotOptions opt = {0};
   const bool progress = json_is_true(params, "reportProgress");
   opt.opaque = agent;
@@ -330,8 +334,8 @@ static bool send_snapshot(Session *s, const Json *params) {
   opt.holds = heap_holds;
   dbuf_init(&w.b);
   if (progress) report_progress(s, 0, 100, false);
+  w.progress = progress;
   const bool ok = JS_WriteHeapSnapshot(agent->rt, &opt, write_chunk, &w) == 0;
-  if (ok && progress) report_progress(s, 100, 100, true);
   if (ok && w.b.size && !s->dead) send_chunk(&w);
   dbuf_free(&w.b);
   return ok;
