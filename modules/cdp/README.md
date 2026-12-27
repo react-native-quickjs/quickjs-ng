@@ -208,6 +208,8 @@ It fails when something differs that is not in this list:
 | editing a script | node 24 has an older V8, which could do it |
 | coverage | a class counts from its beginning, not from its constructor |
 | times of functions that are called in a loop | V8 counts code that it has inlined for the caller |
+| `columnNumber`, `fileName` and `lineNumber` of a function | the engine has these accessors on `Function.prototype` |
+| `immutable` of an `ArrayBuffer`, the name in `wasm://wasm/NAME` | V8 is newer than the one in node 24 |
 | small functions of WebAssembly | are compiled into their caller and counted for it; without a name they are `wasm-function[N]`, as in V8 |
 
 ## Using it

@@ -57,3 +57,19 @@ function leak(count) { for (let i = 0; i < count; i++) kept.push(new Leaked(i));
 Object.assign(globalThis, { Point, outer, throwing, catching, waiting, busyLoop, busyCalls, leak, kept });
 setInterval(function tick() {}, 1000);
 console.log("ready");
+
+// text that another tool has made, with a map to what it was made from
+(0, eval)("globalThis.mapped=function mapped(a){const b=a*2;return b+1};" + "\n//# sourceURL=small.js\n//# source" + "MappingURL=data:application/json;base64,eyJ2ZXJzaW9uIjozLCJzb3VyY2VzIjpbImJlZm9yZS5qcyJdLCJzb3VyY2VzQ29udGVudCI6WyIvLyB0aGUgdGV4dCBiZWZvcmUgaXQgd2FzIG1hZGUgc21hbGxcbmdsb2JhbFRoaXMubWFwcGVkID0gZnVuY3Rpb24gbWFwcGVkKHZhbHVlKSB7XG4gICAgY29uc3QgZG91YmxlZCA9IHZhbHVlICogMjtcbiAgICByZXR1cm4gZG91YmxlZCArIDE7XG59O1xuIl0sIm5hbWVzIjpbInZhbHVlIiwiZG91YmxlZCJdLCJtYXBwaW5ncyI6IkFBQ0Esa0JBQW9CLGdCQUFnQkEsR0FDaEMsTUFBTUMsRUFBVUQsSUFDaEIsT0FBT0MsR0FDWCJ9");
+class Rich {
+    #hidden = 1; static made = 2;
+    get late() { return "asked for"; }
+    get bad() { throw new Error("no value"); }
+    set only(v) {}
+    constructor() { this.self = this; this.fn = later; this[Symbol("s")] = 3; this.list = Array.from({ length: 250 }, (_, i) => i); this.buffer = new Uint8Array([1, 2, 3]).buffer; }
+    async method() {}
+}
+// $twice(n) calls imported(n) and then $spin(n), which counts down
+const bytes = Uint8Array.from(atob("AGFzbQEAAAABBgFgAX8BfwIHAQFxAWYAAAMDAgAABwkBBXR3aWNlAAIKiAECfQEBfwEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEDQCABIABqIQEgAEEBayIADQALIAELCAAgABAAEAELABUEbmFtZQEOAgEEc3BpbgIFdHdpY2U="), c => c.charCodeAt(0));
+const loadWasm = () => { globalThis.twice = new WebAssembly.Instance(new WebAssembly.Module(bytes), { q: { f: function imported(n) { return n; } } }).exports.twice; return "loaded"; };
+function wasmCalls(times) { for (let i = 0; i < times; i++) twice(3e6); return "called"; }
+Object.assign(globalThis, { Rich, loadWasm, wasmCalls });

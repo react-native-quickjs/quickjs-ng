@@ -42,11 +42,14 @@ class Connection {
             const d = JSON.parse(m.data);
             if (d.id) { c.waits.get(d.id)?.(d); c.waits.delete(d.id); } else c.on(d);
         };
+        // whoever still waits when the other side is gone would wait for ever
+        c.socket.onclose = () => { for (const w of c.waits.values()) w({ error: { message: "the connection is closed" } }); c.waits.clear(); };
         await new Promise((yes, no) => { c.socket.onopen = yes; c.socket.onerror = () => no(Error("no connection to " + url)); });
         return c;
     }
     ask(method, params = {}) {
         return new Promise((yes, no) => {
+            if (this.socket.readyState !== 1) return no(Error(method + ": the connection is closed"));
             this.waits.set(++this.id, d => d.error ? no(Error(method + ": " + d.error.message)) : yes(d.result));
             this.socket.send(JSON.stringify({ id: this.id, method, params }));
         });
