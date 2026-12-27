@@ -885,6 +885,8 @@ struct JSRuntime {
     bool prof_cpu, prof_alloc;      /* a CPU profile runs; allocations are sampled */
     bool prof_block;                /* the allocation that goes on is a sample */
     int prof_polls;                 /* since the embedder's handler was asked */
+    struct JSDebugStart { uint32_t id; int line, col; } *debug_starts; /* of the scripts that a sourceURL names and that do not start at 1:1 */
+    int debug_nstarts;
     int next_col;                   /* where the next text starts, 1-based; 0: at the start of a line */
     uint32_t next_script, cur_script;   /* the number of the last script, and of the one whose functions are made */
     JSDebugScriptFunc *debug_script;
@@ -7503,6 +7505,37 @@ static void js_free_names(JSRuntime *rt);
 #endif
 
 static void js_texts_free(JSRuntime *rt);
+#if JS_ENABLE_DEBUGGER
+static void js_debug_note_start(JSRuntime *rt, uint32_t id, int line, int col)
+{
+    struct JSDebugStart *t;
+
+    if (line <= 1 && col <= 1)
+        return;
+    t = js_realloc_rt(rt, rt->debug_starts, (rt->debug_nstarts + 1) * sizeof(*t));
+    if (t == NULL)
+        return;
+    rt->debug_starts = t;
+    t[rt->debug_nstarts++] = (struct JSDebugStart){ id, line, col };
+}
+
+void JS_GetDebugStackPlace(JSRuntime *rt, uint32_t script_id, int *line, int *col)
+{
+    int i;
+
+    for (i = rt->debug_nstarts - 1; i >= 0; i--) {
+        const struct JSDebugStart *t = &rt->debug_starts[i];
+
+        if (t->id == script_id) {
+            if (*line == t->line)
+                *col -= t->col - 1;
+            *line -= t->line - 1;
+            return;
+        }
+    }
+}
+#endif
+
 static void js_free_job_list(JSRuntime *rt, JSJobEntry *e)
 {
     JSJobEntry *next;
@@ -7612,6 +7645,9 @@ void JS_FreeRuntime(JSRuntime *rt)
 #if JS_ENABLE_DEBUGGER
     JS_FreeValueRT(rt, rt->debug_thrown);
     rt->debug_thrown = JS_UNINITIALIZED;
+    js_free_rt(rt, rt->debug_starts);
+    rt->debug_starts = NULL;
+    rt->debug_nstarts = 0;
 #endif
 
     while (rt->job_first != NULL)
@@ -8755,6 +8791,7 @@ int JS_GetStackDepth(JSContext *ctx)
 
 void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_SetNextScriptColumn(JSRuntime *rt, int col) { (void)rt; (void)col; }
+void JS_GetDebugStackPlace(JSRuntime *rt, uint32_t script_id, int *line, int *col) { (void)rt; (void)script_id; (void)line; (void)col; }
 void JS_FreeInspectText(char *text) { (void)text; }
 uint32_t JS_StartCPUProfile(JSContext *ctx, uint32_t interval_us) { (void)ctx; (void)interval_us; return 0; }
 char *JS_StopCPUProfile(JSContext *ctx, uint32_t id, size_t *plen) { (void)ctx; (void)id; (void)plen; return NULL; }
@@ -102439,6 +102476,11 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         if (own_name != NULL) {
             info.filename = filename = own_name;
             info.named_by_source = true;
+#if QJS_EMBED
+            js_debug_note_start(rt, info.id, line, start_col + column + 1);
+#else
+            js_debug_note_start(rt, info.id, line, start_col + 1);
+#endif
         }
     }
 #endif

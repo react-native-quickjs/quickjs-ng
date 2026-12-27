@@ -103,7 +103,7 @@ static void js_drop_exception(JSContext *ctx)
 /* ---- positions ---- */
 
 /* The position of `key` in the code, with the column in UTF-16 units */
-static void js_code_place(JSContext *ctx, JSFunctionBytecode *b, uint32_t key, int *line, int *col)
+static void js_code_place1(JSContext *ctx, JSFunctionBytecode *b, uint32_t key, int *line, int *col)
 {
     JSScript *s = b->script ? js_script_of(b->script) : NULL;
     const char *text;
@@ -124,6 +124,15 @@ static void js_code_place(JSContext *ctx, JSFunctionBytecode *b, uint32_t key, i
     i = *col - 1 > n ? *col - 1 - n : 0;
     if (pos + i <= len)
         *col = 1 + n + (int)js_utf16_units(text + pos, i);
+}
+
+static void js_code_place(JSContext *ctx, JSFunctionBytecode *b, uint32_t key, int *line, int *col)
+{
+    js_code_place1(ctx, b, key, line, col);
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(ctx->rt->debug_nstarts != 0))
+        JS_GetDebugStackPlace(ctx->rt, b->script_id, line, col);
+#endif
 }
 
 static void js_site_resolve(JSContext *ctx, JSSite *s)

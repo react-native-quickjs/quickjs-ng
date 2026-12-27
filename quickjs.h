@@ -1094,6 +1094,8 @@ typedef void JSDebugScriptFunc(const JSDebugScript *script, void *opaque);
 JS_EXTERN void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque);
 /* The column that the next text to be compiled starts at, 1-based. */
 JS_EXTERN void JS_SetNextScriptColumn(JSRuntime *rt, int col);
+/* A place in a script as stacks name it: where a sourceURL names the text, its lines count from its own start. */
+JS_EXTERN void JS_GetDebugStackPlace(JSRuntime *rt, uint32_t script_id, int *line, int *col);
 
 /* ---- profiles ----
    They work for all code: interpreted, compiled by the JIT, or compiled ahead of time. While none runs they cost nothing. Without
