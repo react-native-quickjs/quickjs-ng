@@ -911,11 +911,6 @@ struct JSRuntime {
     uint32_t zpark_len;
     uint32_t zpark_cap;
     struct JSRetiredProgram *retired_programs; /* js_retire_program */
-    /* The one object whose last counted reference compiled code has just handed to a register (q2_set_reg_p), kept alive with that
-       reference instead of being parked: the next such hand-over releases it. An object a loop stores into the next one it makes is
-       thus never parked and resurrected. js_drc_reconcile_locked releases it first. */
-    JSObject *drc_pend[4];
-    uint32_t drc_pend_i;
     void ***instof_ics;       /* the inline-instanceof caches that hold a shape reference (qjs_aot_instof_fill), released at teardown */
     uint32_t instof_n, instof_cap;
     /* malloc_size at which allocation pressure forces a reconcile, so a few
@@ -6290,8 +6285,6 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     rt->zpark_len = 0;
     rt->zpark_cap = 0;
     rt->retired_programs = NULL;
-    memset(rt->drc_pend, 0, sizeof(rt->drc_pend));
-    rt->drc_pend_i = 0;
 #ifdef QJS_DRC_STRESS
     rt->zct_limit = 0;
 #endif
@@ -8073,8 +8066,8 @@ void JS_FreeRuntime(JSRuntime *rt)
         list_for_each(el_, &rt->gc_obj_list) {
             JSGCObjectHeader *g_ = list_entry(el_, JSGCObjectHeader, link);
             if (n_++ < 5)
-                fprintf(stderr, "leak: kind %x ", Y_KIND(g_)); fprintf(stderr, "leak: gc type %d rc %d in_zct %d class %d pend0=%p pend1=%p zpark_len=%u\n", (int)JS_GC_TYPE(g_), (int)JS_REF_COUNT(g_), (int)JS_GC_IN_ZCT(g_),
-                        JS_GC_TYPE(g_) == JS_GC_OBJ_TYPE_JS_OBJECT ? ((JSObject *)g_)->class_id : -1, (void *)rt->drc_pend[0], (void *)rt->drc_pend[1], rt->zpark_len);
+                fprintf(stderr, "leak: kind %x ", Y_KIND(g_)); fprintf(stderr, "leak: gc type %d rc %d in_zct %d class %d zpark_len=%u\n", (int)JS_GC_TYPE(g_), (int)JS_REF_COUNT(g_), (int)JS_GC_IN_ZCT(g_),
+                        JS_GC_TYPE(g_) == JS_GC_OBJ_TYPE_JS_OBJECT ? ((JSObject *)g_)->class_id : -1, rt->zpark_len);
         }
         fprintf(stderr, "leak: %d objects left\n", n_);
     }
@@ -16752,7 +16745,6 @@ static __attribute__((noinline)) SS_NO_ASAN void ss_scan(JSRuntime *rt)
     }
     for (i = 0; i < rt->zct_len; i++) ss_rng_of(JS_VALUE_GET_PTR(rt->zct[i]), rt->zct[i]);
 }
-static void js_drc_pend_flush(JSRuntime *rt);
 /* The unit tells the engine its root form: 1 = roots are found by scanning the native stack, 2 = frame records are found by their magic word. */
 static int qjs_aot_form_v;
 static void js_drc_unpin(JSRuntime *rt);
@@ -16763,7 +16755,6 @@ static bool js_drc_pin(JSRuntime *rt)
     GC_TRACE(rt, GT_PIN);
     ss_failed = false;
     ss_take_tables(rt);
-    js_drc_pend_flush(rt);
     regvm_for_each_root_range(rt, js_drc_pin_range, NULL);
     { static int envss_g = -1; int envss = JS_RELAXED_LOAD(envss_g); if (envss < 0) JS_RELAXED_STORE(envss_g, envss = js_env("QJS_STACKSCAN") != NULL); ss_on = ((qjs_aot_form_v & 1) || envss) ? 1 : (JS_RELAXED_LOAD(y_interp_on) && rt->nursery != NULL) ? 2 : 0; }
     if (ss_on && !rt->ss_final) ss_scan(rt); else if (rt->nursery != NULL) ss_n = 0;
@@ -16799,44 +16790,6 @@ static void js_drc_unpin(JSRuntime *rt)
 
 /* Frees every parked value that no live register refers to. The caller must
    have pinned the register windows first. */
-/* The held objects' references go back: a count that reaches zero parks the object like any other. This runs BEFORE the stack scan builds its table of parked
-   objects (js_drc_pin), so an object only the ring held, and a compiled frame still names, is parked in time to be pinned. */
-static void js_drc_pend_flush(JSRuntime *rt)
-{
-    {
-        int pi;
-
-        for (pi = 0; pi < 4; pi++) {
-            JSObject *pp = rt->drc_pend[pi];
-
-            if (!pp)
-                continue;
-            rt->drc_pend[pi] = NULL;
-            if (--JS_REF_COUNT(pp) <= 0) {
-                if (unlikely(JS_GC_ENROLLED(pp))) {     /* also one in the range of the nursery, which is old then */
-                    gcp_touch(rt, &pp->header);
-                    continue;
-                }
-                if (Y_IS(pp))
-                    continue;
-                JS_REF_COUNT(pp) = 0;
-                if (!JS_GC_IN_ZCT(pp)) {
-                    if (pp->class_id != JS_CLASS_OBJECT || !js_drc_zarray ||
-                        (rt->zpark_len >= rt->zpark_cap && !js_drc_zpark_grow(rt))) {
-                        list_del(&pp->header.link);
-                        list_add(&pp->header.link, &rt->gc_zero_ref_count_list);
-                    } else {
-                        rt->zpark[rt->zpark_len++] = &pp->header;
-                    }
-                    JS_GC_IN_ZCT(pp) = 1;
-                    rt->zct_nobj++;
-                }
-            }
-        }
-    }
-
-}
-
 /* the dead old objects whose holds on young cells are dropped */
 /* the thread's list goes back with each runtime it frees (no collection is running then) */
 /* The young values an old plain object or generic array holds: their slots, for adjusting or clearing. */
@@ -17156,7 +17109,6 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
 #endif
     rt->drc_in_reconcile = 1;
 
-    js_drc_pend_flush(rt);
     if (rt->nursery != NULL && rt->nursery->nurs_n != 0) {
         JS_RELAXED_STORE(qjs_y_force, 0);
 #if QJS_JIT
@@ -83660,8 +83612,6 @@ void js_aot_gen_layout(JSAotGenLayout *out)
     out->off_rt_zpark_len = (uint32_t)offsetof(JSRuntime, zpark_len);
     out->off_rt_zpark_cap = (uint32_t)offsetof(JSRuntime, zpark_cap);
     out->off_rt_zct_nobj = (uint32_t)offsetof(JSRuntime, zct_nobj);
-    out->off_rt_drc_pend = (uint32_t)offsetof(JSRuntime, drc_pend);
-    out->off_rt_drc_pend_i = (uint32_t)offsetof(JSRuntime, drc_pend_i);
     out->off_rt_drc_in_reconcile = (uint32_t)offsetof(JSRuntime, drc_in_reconcile);
     {
         /* all zero: only the phase under test is set while it is searched for (per call, see above) */

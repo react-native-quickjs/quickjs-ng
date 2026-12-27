@@ -48,7 +48,7 @@ static inline JSValueV js_to_v(JSValue v) { return v; }
 #endif
 
 #ifndef QJS_AOT_ABI
-#define QJS_AOT_ABI (7u | ((uint32_t)QJS_DRC << 8) | ((uint32_t)QJS_NAN_BOXING64 << 9))
+#define QJS_AOT_ABI (8u | ((uint32_t)QJS_DRC << 8) | ((uint32_t)QJS_NAN_BOXING64 << 9))
 #endif
 
 /* The engine's object layouts the generated code reads at constant offsets.
@@ -214,7 +214,6 @@ typedef struct JSAotGenLayout {
        parked bit of the allocator header (a byte `off_zct_back` before the object, bit mask `zct_mask`). */
     uint32_t off_rt_zpark, off_rt_zpark_len, off_rt_zpark_cap, off_rt_zct_nobj, off_rt_drc_in_reconcile, off_rt_gc_phase;
     uint32_t off_zct_back, zct_mask, class_object;
-    uint32_t off_rt_drc_pend, off_rt_drc_pend_i;
     /* Allocating a plain object of an inline-capacity shape in compiled code (js_new_plain_object's cached-block path): the runtime's
        block cache, its accounting words and GC list head, the object literal template, and per inline capacity 0..4 the arena class,
        the accounting delta of a block, and the first 8 bytes of the object body from the flags (what js_new_plain_object stores). */
