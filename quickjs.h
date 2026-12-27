@@ -816,7 +816,9 @@ JS_EXTERN int JS_GetWasmUnitState(JSRuntime *rt);
    puts its handler in front of the others with every new memory and now and then between calls. JS_InstallWasmSignalHandler does that right away:
    call it after something else, like a crash reporter, has installed a handler. It does nothing before the first memory, and on other systems.
    JS_HandleWasmSignal is for a handler of the program's own, with the arguments of a SA_SIGINFO handler: 1 means that this was such an access and
-   the handler has to return at once, 0 that it was something else. */
+   the handler has to return at once, 0 that it was something else.
+   On Windows it is an access violation, and the engine's is a vectored exception handler. A program's own one gives the code of the exception, the
+   EXCEPTION_RECORD and the CONTEXT; after 1 it returns EXCEPTION_CONTINUE_EXECUTION. */
 JS_EXTERN void JS_InstallWasmSignalHandler(void);
 JS_EXTERN int JS_HandleWasmSignal(int sig, void *info, void *context);
 

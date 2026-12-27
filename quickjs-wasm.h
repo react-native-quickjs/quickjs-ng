@@ -24,7 +24,7 @@
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
-#if defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX)
+#if defined(__linux__) || defined(_WIN32) || (defined(__APPLE__) && TARGET_OS_OSX)
 #define QJS_WASM_GUARD 1
 #else
 #define QJS_WASM_GUARD 0
