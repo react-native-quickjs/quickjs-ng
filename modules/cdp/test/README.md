@@ -12,7 +12,7 @@ A NAME is a part of a test's path, such as `debugger/es6`.
 
 ## Expected outputs that we do not imitate
 
-These tests of `debugger/` fail on purpose. Each checks something that only V8
+These tests fail on purpose; a name without a folder is one of `debugger/`. Each checks something that only V8
 has, or an answer of V8 that is not better than ours. Tests that are not here
 and fail show a fault or something that is missing.
 
@@ -36,4 +36,5 @@ and fail show a fault or something that is missing.
 | `terminate-execution-on-pause` | V8 forgets that the program is to be ended when an evaluation follows in the same pause. We end it. |
 | `eval-without-codegen` | It needs an embedder that forbids `eval` for a context. |
 | `es6/debug-promises/reject-with-invalid-reject`, `reject-with-undefined-reject`, `reject-with-throw-in-reject` | V8 calls the constructor of the subclass once more than the specification says. Node 24 prints what we print. |
+| `regress/regress-576665616` | It waits for the third time that `console.table(err)` reads `err.name`. V8 reads it for the texts of its previews; the specification asks for one read in `Error.prototype.toString`, and we do no more. |
 | `break-on-exception-compiler-errors` | V8 reports syntax errors as caught that nothing catches. |
