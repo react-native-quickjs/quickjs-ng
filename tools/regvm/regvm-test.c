@@ -46,6 +46,7 @@
 #endif
 
 #if QJS_REGVM
+extern void js_regvm_stats_reset(void);
 extern long long js_regvm_stat_encoded_funcs(void);
 extern long long js_regvm_stat_unencodable(void);
 extern long long js_regvm_stat_encoded_bytes(void);
@@ -170,6 +171,10 @@ int main(int argc, char **argv) {
   int i;
   double call_args[8];
   int ncall = 0;
+
+#if QJS_REGVM
+  js_regvm_stats_reset(); /* nothing is counted before */
+#endif
 
   for (i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--runs") && i + 1 < argc) {

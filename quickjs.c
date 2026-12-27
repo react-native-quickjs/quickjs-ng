@@ -81162,6 +81162,8 @@ typedef struct JSRegScanStats {
 static JSRegScanStats js_regvm_stats;
 /* The numbers about ownership and pressure take walks of their own, which only a tool that resets the statistics first asks for. */
 static int js_regvm_stats_detail;
+/* Counted only then, too: several threads compile at once. */
+#define REGVM_STATS if (js_regvm_stats_detail) js_regvm_stats
 
 /* Caps for the compiler-side analysis, so a pathological function cannot
    allocate without bound. A function over them is refused. */
@@ -87089,9 +87091,9 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
     }
 #endif
 
-    js_regvm_stats.encoded_insns += ir->n_insns;
-    js_regvm_stats.encoded_bytes += code_len;
-    js_regvm_stats.decoded_insns += n_decoded;
+    REGVM_STATS.encoded_insns += ir->n_insns;
+    REGVM_STATS.encoded_bytes += code_len;
+    REGVM_STATS.decoded_insns += n_decoded;
     *out_code = code;
     *out_len = code_len;
     *out_regs = reg_count;
@@ -91713,13 +91715,13 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
             }
         }
     }
-    js_regvm_stats.encoded_funcs++;
+    REGVM_STATS.encoded_funcs++;
     rc = 0;
     goto done;
  refused:
     if (p_refused_why)
         *p_refused_why = unc_why;
-    js_regvm_stats.unencodable++;
+    REGVM_STATS.unencodable++;
     *p_refused = 1;
     rc = 0;
  done:
@@ -94175,7 +94177,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                         ireg[out[out_off[p] + i]] != ireg[ent[poff + i]] &&
                         succ[p * 2] >= 0 && succ[p * 2 + 1] >= 0 &&
                         succ[p * 2] != succ[p * 2 + 1])
-                        js_regvm_stats.split_edges++;
+                        REGVM_STATS.split_edges++;
                 }
             }
         }
@@ -94244,28 +94246,28 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         }
     }
 
-    js_regvm_stats.blocks += n_blocks;
-    js_regvm_stats.edges += n_edges;
-    js_regvm_stats.exc_edges += n_exc;
-    js_regvm_stats.values += n_values > 0 ? n_values : ((long long)pushes + phi_counter);
-    js_regvm_stats.phis += n_phis;
+    REGVM_STATS.blocks += n_blocks;
+    REGVM_STATS.edges += n_edges;
+    REGVM_STATS.exc_edges += n_exc;
+    REGVM_STATS.values += n_values > 0 ? n_values : ((long long)pushes + phi_counter);
+    REGVM_STATS.phis += n_phis;
     if (peak_live > js_regvm_stats.peak_live)
-        js_regvm_stats.peak_live = peak_live;
-    js_regvm_stats.owned += owned_n;
-    js_regvm_stats.borrowed += borrow_n;
-    js_regvm_stats.cleanup += cleanup_n;
-    js_regvm_stats.leaks += leaks;
-    js_regvm_stats.materialize += materialize;
-    js_regvm_stats.edge_releases += edge_n;
+        REGVM_STATS.peak_live = peak_live;
+    REGVM_STATS.owned += owned_n;
+    REGVM_STATS.borrowed += borrow_n;
+    REGVM_STATS.cleanup += cleanup_n;
+    REGVM_STATS.leaks += leaks;
+    REGVM_STATS.materialize += materialize;
+    REGVM_STATS.edge_releases += edge_n;
     if (max_regs > js_regvm_stats.max_regs)
-        js_regvm_stats.max_regs = max_regs;
+        REGVM_STATS.max_regs = max_regs;
     if (max_regs > 0) {
         int bk = max_regs <= 8 ? 0 : max_regs <= 16 ? 1 : max_regs <= 32 ? 2
                : max_regs <= 64 ? 3 : max_regs <= 128 ? 4 : max_regs <= 256 ? 5 : 6;
-        js_regvm_stats.reg_bucket[bk]++;
+        REGVM_STATS.reg_bucket[bk]++;
     }
-    js_regvm_stats.coalesced += coalesced_n;
-    js_regvm_stats.reused += reused_n;
+    REGVM_STATS.coalesced += coalesced_n;
+    REGVM_STATS.reused += reused_n;
     {
         /* the frame the register backend would build for this function */
         int n_captured = 0, fr;
@@ -94277,13 +94279,13 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                 n_captured++;
         fr = fd->arg_count + fd->var_count + max_regs;
         if (fr > js_regvm_stats.max_frame_regs)
-            js_regvm_stats.max_frame_regs = fr;
-        js_regvm_stats.captured_slots += n_captured;
+            REGVM_STATS.max_frame_regs = fr;
+        REGVM_STATS.captured_slots += n_captured;
     }
     if (cleanup_max > js_regvm_stats.max_cleanup)
-        js_regvm_stats.max_cleanup = cleanup_max;
+        REGVM_STATS.max_cleanup = cleanup_max;
     if (max_depth > js_regvm_stats.max_depth)
-        js_regvm_stats.max_depth = max_depth;
+        REGVM_STATS.max_depth = max_depth;
     (void)unreachable;
     *pdeferred = 0;
     rc = 0;
@@ -94484,7 +94486,7 @@ static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd, int *pst
     int pos, i, rc = -1;
 
     if (bc_len <= 0) {
-        js_regvm_stats.functions++;
+        REGVM_STATS.functions++;
         return compute_stack_size(ctx, fd, pstack_size);
     }
     is_boundary = lower_mallocz(ctx, bc_len + 7);
@@ -94520,10 +94522,10 @@ static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd, int *pst
         }
         is_boundary[pos] = 1;
         n_insns++;
-        js_regvm_stats.instructions++;
-        js_regvm_stats.by_kind[kind]++;
+        REGVM_STATS.instructions++;
+        REGVM_STATS.by_kind[kind]++;
         if (kind == REG_LOWER_ELIDED)
-            js_regvm_stats.elided++;
+            REGVM_STATS.elided++;
 
         /* Targets are relative to the byte after the opcode, as in
            compute_stack_size. */
@@ -94684,7 +94686,7 @@ static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd, int *pst
     if (plain)
         *pstack_size = fd->regvm_baseline_depth;
     fd->regvm_compiled = 1;
-    js_regvm_stats.functions++;
+    REGVM_STATS.functions++;
     rc = 0;
  done:
     lower_free(ctx, is_boundary);
@@ -95624,7 +95626,7 @@ static int regvm_baseline_walk(JSContext *ctx, JSFunctionDef *fd, const JSRegBas
                                 &fd->regvm_reg_count, NULL, &fd->regvm_rcc, QJS_REGVM_PC2LINE ? NULL : &fd->regvm_src_pc, pwhy))
         goto done;
     fd->regvm_reg_count = L.total;
-    js_regvm_stats.encoded_funcs++;
+    REGVM_STATS.encoded_funcs++;
     rc = 0;
  done:
     lower_free(ctx, ctl_ops);
@@ -95710,7 +95712,7 @@ static __exception int js_regvm_build_baseline(JSContext *ctx, JSFunctionDef *fd
             }
             goto done;
         }
-        js_regvm_stats.baseline_funcs++;
+        REGVM_STATS.baseline_funcs++;
         goto done;
     }
     if (regvm_baseline_push_base(ctx, fd, &B) || (!fd->loop_marks && regvm_baseline_preds(ctx, &B)) || regvm_baseline_ident(ctx, &B))
@@ -95787,7 +95789,7 @@ static __exception int js_regvm_build_baseline(JSContext *ctx, JSFunctionDef *fd
             goto done;
         }
     }
-    js_regvm_stats.baseline_funcs++;
+    REGVM_STATS.baseline_funcs++;
     if (regvm_report_deferred_on())
         fprintf(stderr, "regvm: BASELINE lowered\n");
     rc = 0;
