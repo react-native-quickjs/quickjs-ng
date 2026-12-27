@@ -208,6 +208,8 @@ static void release_promise(Waiting *w);
 static void release_group(Session *s, const char *group) {
   if (strcmp(group, "console") == 0) forget_shown(s);
   if (!*group) return;
+  for (Waiting *w = s->agent->waiting; w; w = w->next)
+    if (w->session == s && w->group && strcmp(w->group, group) == 0) release_promise(w);
   for (int i = s->nobjs - 1; i >= 0; i--)
     if (i < s->nobjs && s->objs[i].group &&
         strcmp(s->objs[i].group, group) == 0)
@@ -763,6 +765,13 @@ static bool call_argument(
 
 /* ---- requests that wait for a promise ---- */
 
+/* From now on only the program keeps the promise. */
+static void release_promise(Waiting *w) {
+  JSValue promise = w->promise;
+  w->promise = JS_UNDEFINED;
+  JS_FreeValueRT(w->agent->rt, promise);
+}
+
 static void waiting_unlink(Waiting *w) {
   if (!w->agent) return;
   for (Waiting **p = &w->agent->waiting; *p; p = &(*p)->next)
@@ -770,7 +779,11 @@ static void waiting_unlink(Waiting *w) {
       *p = w->next;
       break;
     }
+  JSRuntime *rt = w->agent->rt;
+  JSValue promise = w->promise;
+  w->promise = JS_UNDEFINED;
   w->agent = NULL;
+  JS_FreeValueRT(rt, promise); /* it can take `w` along */
 }
 
 /* The promise's functions are gone, and with them the last who can settle it.
@@ -793,12 +806,21 @@ static void waiting_done(Waiting *w) {
 }
 
 static void answer_lost(QJSCDPAgent *agent, const JSContext *ctx, bool all) {
+  if (all && agent->dispatching) {
+    /* a message is at work: its own answer goes first */
+    for (Waiting *w = agent->waiting; w; w = w->next)
+      if (!ctx || w->ctx == ctx) {
+        w->gone = true;
+        w->ctx = NULL;
+      }
+    return;
+  }
   for (Waiting *w = agent->waiting, *next; w; w = next) {
     next = w->next;
-    if (!w->lost && !(all && (!ctx || w->ctx == ctx))) continue;
+    if (!w->lost && !w->gone && !(all && (!ctx || w->ctx == ctx))) continue;
     Session *s = w->session;
     const int id = w->id;
-    const bool collected = w->lost && !all;
+    const bool collected = w->lost && !w->gone && !all;
     void *asker = w->asker;
     waiting_done(w);
     if (s->dead) continue;
@@ -818,7 +840,7 @@ static JSValue on_settled(
   uint8_t *held = JS_GetArrayBuffer(ctx, &size, data[0]);
   Waiting *w = held ? *(Waiting **)held : NULL;
   (void)this_val;
-  if (!w || !w->agent) return JS_UNDEFINED;
+  if (!w || !w->agent || w->gone) return JS_UNDEFINED;
   QJSCDPAgent *agent = w->agent;
   Session *s = w->session;
   JSValueConst v = argc > 0 ? argv[0] : JS_UNDEFINED;
@@ -894,6 +916,7 @@ static void wait_for(
     w->mode = opt->mode;
     w->max_depth = opt->max_depth;
     w->repl = repl;
+    w->promise = JS_UNDEFINED;
     w->group = copy_string(group ? group : "");
     w->next = agent->waiting;
     *place = w;
@@ -922,7 +945,8 @@ static void wait_for(
       then = JS_PromiseThen(ctx, promise, fn[0], fn[1]);
       ok = !JS_IsException(then);
     }
-    if (!ok) waiting_unlink(w);
+    if (ok) w->promise = JS_DupValue(ctx, promise);
+    else waiting_unlink(w);
   } else {
     free(place);
     free(w);

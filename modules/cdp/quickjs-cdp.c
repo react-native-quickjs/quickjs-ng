@@ -138,12 +138,14 @@ typedef struct Waiting {
   QJSCDPAgent *agent; /* NULL: answered, or nobody is left to answer */
   Session *session;
   JSContext *ctx; /* not counted: the functions keep it */
+  JSValue promise; /* kept until it is settled or its group is released */
   void *asker;
   int id;
   int mode, max_depth;
   bool repl;
   char *group;
   bool lost; /* the promise is gone and never settled */
+  bool gone; /* its context is, and the answer waits for the message at work */
 } Waiting;
 
 typedef enum { MESSAGE_CONSOLE, MESSAGE_EXCEPTION, MESSAGE_REVOKED } MessageKind;
@@ -281,6 +283,7 @@ struct QJSCDPAgent {
   bool no_memory;  /* the limit was reached and the program has not stopped yet */
   double deadline;
   Waiting *waiting;
+  int dispatching; /* messages of the sessions at work, one in another */
 
   /* Messages arrive on another thread and are handled on the JS thread. The
      condition variable is what lets the pause loop sleep rather than spin. */
@@ -1074,7 +1077,9 @@ void qjs_cdp_dispatch(QJSCDPSession *s, const char *json, size_t len) {
   enter(agent);
   answer_lost(agent, NULL, false);
   agent->cut_short = false;
+  agent->dispatching++;
   dispatch(s, json, len);
+  if (--agent->dispatching == 0 && !agent->dead) answer_lost(agent, NULL, false);
   leave(agent);
 }
 
