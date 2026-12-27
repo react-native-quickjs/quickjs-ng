@@ -944,10 +944,14 @@ static JSValue on_settled(
       json_free(r);
       send_error(s, id, error);
     } else {
+      /* a console keeps the place where it was thrown, if a debugger was there to see it */
+      const Context *c = context_of(agent, ctx);
+      bool seen = false;
+      if (repl && !silent && c) EACH_SESSION(d, agent, c->group) seen |= d->debugger_enabled;
       json_set(r, "result", o);
       json_set(
           r, "exceptionDetails",
-          exception_details(s, ctx, v, group, text ? text : "", !repl || silent, true));
+          exception_details(s, ctx, v, group, text ? text : "", !seen, true));
       send_result(s, id, r);
     }
     free(text);
