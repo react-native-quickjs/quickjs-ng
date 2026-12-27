@@ -69041,6 +69041,22 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
 
             if (call_type == FUNC_CALL_NORMAL) {
             parse_func_call2:
+                if (fd->last_opcode_pos == LAST_OPCODE_PRIVATE_CHAIN) {
+                    /* `(a?.#b)()`: the code ends with the instruction that reads it and the label where the chain ends. The object is kept on
+                       the stack, and undefined takes its place where there is none. */
+                    int next_label, chain_label = get_u32(fd->byte_code.buf + fd->byte_code.size - 4);
+
+                    truncate_code(fd, fd->byte_code.size - 5);
+                    fd->byte_code.buf[fd->byte_code.size - opcode_info[OP_scope_get_private_field].size] = OP_scope_get_private_field2;
+                    next_label = emit_goto(s, OP_goto, -1);
+                    emit_label(s, chain_label);
+                    emit_op(s, OP_undefined);
+                    emit_label(s, next_label);
+                    emit_source_loc(s);
+                    drop_count = 2;
+                    opcode = OP_scope_get_private_field;
+                    goto have_func;
+                }
                 emit_source_loc(s);
                 switch(opcode = get_prev_opcode(fd)) {
                 case OP_get_field:
@@ -69146,6 +69162,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     drop_count = 1;
                     break;
                 }
+            have_func:
                 if (has_optional_chain) {
                     optional_chain_test(s, &optional_chaining_label,
                                         drop_count);
