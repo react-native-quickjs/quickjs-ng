@@ -599,8 +599,61 @@ typedef struct {
 static JSValue add_helpers1(JSContext *ctx);
 static void add_helpers(JSContext *ctx);
 
+/* For the promises of Atomics.waitAsync: another thread wakes the one that has the runtime. */
+typedef struct {
+    js_mutex_t mutex;
+    js_cond_t cond;
+    bool woken;
+} AsyncWaits;
+
+static void async_waits_wake(JSRuntime *rt, void *opaque)
+{
+    AsyncWaits *w = opaque;
+
+    js_mutex_lock(&w->mutex);
+    w->woken = true;
+    js_cond_signal(&w->cond);
+    js_mutex_unlock(&w->mutex);
+}
+
+static void async_waits_init(AsyncWaits *w, JSRuntime *rt)
+{
+    js_mutex_init(&w->mutex);
+    js_cond_init(&w->cond);
+    w->woken = false;
+    JS_SetAsyncWaitWake(rt, async_waits_wake, w);
+}
+
+static void async_waits_end(AsyncWaits *w, JSRuntime *rt)
+{
+    JS_SetAsyncWaitWake(rt, NULL, NULL);
+    js_cond_destroy(&w->cond);
+    js_mutex_destroy(&w->mutex);
+}
+
+/* There is no job. False: there will be none, or nobody notifies a promise that has no timeout for 10 s. */
+static bool async_waits_sleep(AsyncWaits *w, JSRuntime *rt)
+{
+    int64_t left = JS_NextAsyncWait(rt);
+    bool ret = true;
+
+    if (left < 0)
+        return false;
+    js_mutex_lock(&w->mutex);
+    if (!w->woken && left > 0) {
+        if (left == INT64_MAX)
+            ret = js_cond_timedwait(&w->cond, &w->mutex, 10 * (uint64_t)1000000000) == 0;
+        else
+            js_cond_timedwait(&w->cond, &w->mutex, left);
+    }
+    w->woken = false;
+    js_mutex_unlock(&w->mutex);
+    return ret;
+}
+
 static void agent_start(void *arg)
 {
+    AsyncWaits waits;
     ThreadLocalStorage *tls;
     Test262Agent *agent;
     JSRuntime *rt;
@@ -625,6 +678,7 @@ static void agent_start(void *arg)
     JS_SetContextOpaque(ctx, agent);
     JS_SetRuntimeInfo(rt, "agent");
     JS_SetCanBlock(rt, true);
+    async_waits_init(&waits, rt);
 
     add_helpers(ctx);
     ret_val = JS_Eval(ctx, agent->script, strlen(agent->script),
@@ -637,13 +691,15 @@ static void agent_start(void *arg)
 
     for(;;) {
         JSContext *ctx1;
+        JS_SettleAsyncWaits(rt);
         ret = JS_ExecutePendingJob(JS_GetRuntime(ctx), &ctx1);
         if (ret < 0) {
             js_std_dump_error(ctx);
             break;
         } else if (ret == 0) {
             if (JS_IsUndefined(agent->broadcast_func)) {
-                break;
+                if (!async_waits_sleep(&waits, rt))
+                    break;
             } else {
                 JSValue args[2];
 
@@ -675,6 +731,7 @@ static void agent_start(void *arg)
     }
     JS_FreeValue(ctx, agent->broadcast_func);
 
+    async_waits_end(&waits, rt);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
 }
@@ -1343,6 +1400,7 @@ static int eval_buf(JSContext *ctx, const char *buf, size_t buf_len,
     bool is_error, has_error_line, ret_promise;
     const char *error_name;
     int start, duration;
+    AsyncWaits waits;
 
     pos = skip_comments(buf, 1, &pos_line);
     error_line = pos_line;
@@ -1354,6 +1412,7 @@ static int eval_buf(JSContext *ctx, const char *buf, size_t buf_len,
     ret_promise = ((eval_flags & JS_EVAL_TYPE_MODULE) != 0);
     tls->async_done = 0; /* counter of "Test262:AsyncTestComplete" messages */
 
+    async_waits_init(&waits, JS_GetRuntime(ctx));
     start = get_clock_ms();
     res_val = JS_Eval(ctx, buf, buf_len, filename, eval_flags);
 
@@ -1366,11 +1425,14 @@ static int eval_buf(JSContext *ctx, const char *buf, size_t buf_len,
         }
         for(;;) {
             JSContext *ctx1;
+            JS_SettleAsyncWaits(JS_GetRuntime(ctx));
             ret = JS_ExecutePendingJob(JS_GetRuntime(ctx), &ctx1);
             if (ret < 0) {
                 res_val = JS_EXCEPTION;
                 break;
             } else if (ret == 0) {
+                if (async_waits_sleep(&waits, JS_GetRuntime(ctx)))
+                    continue;
                 if (is_async) {
                     /* test if the test called $DONE() once */
                     if (tls->async_done != 1) {
@@ -1393,6 +1455,7 @@ static int eval_buf(JSContext *ctx, const char *buf, size_t buf_len,
         }
         JS_FreeValue(ctx, promise);
     }
+    async_waits_end(&waits, JS_GetRuntime(ctx));
 
     duration = get_clock_ms() - start;
     *msec += duration;

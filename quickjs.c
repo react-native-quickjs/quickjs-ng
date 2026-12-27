@@ -1004,6 +1004,15 @@ struct JSRuntime {
     JSHostPromiseRejectionTracker *host_promise_rejection_tracker;
     void *host_promise_rejection_tracker_opaque;
 
+    /* The promises of Atomics.waitAsync that are not settled (JSAsyncWaiter): those with a timeout, the first to end first, and those without. Only the
+       runtime's thread uses these two. */
+    struct list_head async_timed, async_endless;
+    /* The ones that were notified, and what is called then; under the lock of Atomics. async_told: it was called and nothing was settled since. */
+    struct list_head async_notified;
+    JSAsyncWaitWakeFunc *async_wake;
+    void *async_wake_opaque;
+    bool async_told;
+
     struct JSJobEntry *job_first, *job_last;
     /* The same jobs in a ring, so that one far behind the first is found without reading those between: job_tab[(job_head + k) & (job_cap - 1)] is the k'th
        of the job_tail - job_head there are. Without memory for it job_lost is set until the list is empty, and nothing is fetched ahead. */
@@ -3856,6 +3865,8 @@ static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref);
 static void js_async_function_free(JSRuntime *rt, JSAsyncFunctionData *s);
 static void js_promise_settle(JSContext *ctx, JSValueConst promise, JSValueConst resolution, bool is_reject);
 static JSValue js_promise_new1(JSContext *ctx, JSValueConst new_target, JSValue *resolving_funcs, bool make_funcs);
+static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise, JSValueConst value, bool is_reject);
+static void js_drop_async_waits(JSRuntime *rt);
 static void js_release_coro(JSRuntime *rt, JSGCObjectHeader *coro);
 static JSValue js_new_promise_capability(JSContext *ctx,
                                          JSValue *resolving_funcs,
@@ -5827,6 +5838,9 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     rt->gc_cyc_empty_streak = 0;
 
     init_list_head(&rt->context_list);
+    init_list_head(&rt->async_timed);
+    init_list_head(&rt->async_endless);
+    init_list_head(&rt->async_notified);
     init_list_head(&rt->gc_obj_list);
 #if QJS_AOT
 #endif
@@ -7460,6 +7474,7 @@ void JS_FreeRuntime(JSRuntime *rt)
     rt->debug_thrown = JS_UNINITIALIZED;
 #endif
 
+    js_drop_async_waits(rt);
     while (rt->job_first != NULL) {
         JSJobEntry *e = rt->job_first;
 
@@ -137562,6 +137577,11 @@ static js_mutex_t js_atomics_mutex;
 static struct list_head js_atomics_waiter_list =
     LIST_HEAD_INIT(js_atomics_waiter_list);
 
+static void js__atomics_init(void)
+{
+    js_mutex_init(&js_atomics_mutex);
+}
+
 // no-op: Atomics.pause() is not allowed to block or yield to another
 // thread, only to hint the CPU that it should back off for a bit;
 // the amount of work we do here is a good enough substitute
@@ -137725,10 +137745,215 @@ static uint32_t js_atomics_notify_at(void *ptr, uint32_t count)
     return n;
 }
 
+/* A promise of Atomics.waitAsync. Until it is settled it is in a list of its runtime, which takes it out of the list of those that wait. */
+typedef struct JSAsyncWaiter {
+    JSAtomicsWaiter w; /* its link is in rt->async_notified when it was notified */
+    struct list_head own; /* rt->async_timed or rt->async_endless */
+    int64_t end; /* js__hrtime_ns() */
+    JSContext *ctx;
+    JSValue promise;
+    JSValue buffer; /* while somebody waits there, the memory is not used for anything else */
+} JSAsyncWaiter;
+
+/* Any thread, with the lock held. */
+static void js_atomics_wake_async(JSAtomicsWaiter *waiter)
+{
+    JSRuntime *rt = container_of(waiter, JSAsyncWaiter, w)->ctx->rt;
+
+    list_add_tail(&waiter->link, &rt->async_notified);
+    if (!rt->async_told && rt->async_wake != NULL) {
+        rt->async_told = true;
+        rt->async_wake(rt, rt->async_wake_opaque);
+    }
+}
+
+static void js_free_async_waiter(JSRuntime *rt, JSAsyncWaiter *a)
+{
+    JSContext *ctx = a->ctx;
+
+    list_del(&a->own);
+    JS_FreeValueRT(rt, a->promise);
+    JS_FreeValueRT(rt, a->buffer);
+    js_free_rt(rt, a);
+    JS_FreeContext(ctx);
+}
+
+static inline bool js_no_async_waits(JSRuntime *rt)
+{
+    return list_empty(&rt->async_timed) && list_empty(&rt->async_endless);
+}
+
+/* The runtime ends. */
+static void js_drop_async_waits(JSRuntime *rt)
+{
+    struct list_head *lists[2] = { &rt->async_timed, &rt->async_endless }, *el, *el1;
+    int i;
+
+    JS_SetAsyncWaitWake(rt, NULL, NULL);
+    if (js_no_async_waits(rt))
+        return;
+    js_mutex_lock(&js_atomics_mutex);
+    for (i = 0; i < 2; i++)
+        list_for_each(el, lists[i])
+            js_atomics_waiter_remove(&list_entry(el, JSAsyncWaiter, own)->w);
+    init_list_head(&rt->async_notified);
+    js_mutex_unlock(&js_atomics_mutex);
+    for (i = 0; i < 2; i++)
+        list_for_each_safe(el, el1, lists[i])
+            js_free_async_waiter(rt, list_entry(el, JSAsyncWaiter, own));
+}
+
+void JS_SetAsyncWaitWake(JSRuntime *rt, JSAsyncWaitWakeFunc *func, void *opaque)
+{
+    js_once(&js_atomics_once, js__atomics_init);
+    js_mutex_lock(&js_atomics_mutex);
+    rt->async_wake = func;
+    rt->async_wake_opaque = opaque;
+    rt->async_told = false;
+    js_mutex_unlock(&js_atomics_mutex);
+}
+
+int JS_SettleAsyncWaits(JSRuntime *rt)
+{
+    int n = 0;
+
+    while (!js_no_async_waits(rt)) {
+        JSAsyncWaiter *a = NULL;
+        JSAtom how = JS_ATOM_ok;
+        JSValue res;
+
+        js_mutex_lock(&js_atomics_mutex);
+        rt->async_told = false;
+        if (!list_empty(&rt->async_notified)) {
+            a = container_of(list_entry(rt->async_notified.next, JSAtomicsWaiter, link), JSAsyncWaiter, w);
+            list_del(&a->w.link);
+        } else if (!list_empty(&rt->async_timed)) {
+            a = list_entry(rt->async_timed.next, JSAsyncWaiter, own);
+            how = JS_ATOM_timed_out;
+            if (a->end <= (int64_t)js__hrtime_ns())
+                js_atomics_waiter_remove(&a->w);
+            else
+                a = NULL;
+        }
+        js_mutex_unlock(&js_atomics_mutex);
+        if (a == NULL)
+            break;
+        res = JS_AtomToString(a->ctx, how);
+        fulfill_or_reject_promise(a->ctx, a->promise, res, false);
+        JS_FreeValueRT(rt, res);
+        js_free_async_waiter(rt, a);
+        n++;
+    }
+    return n;
+}
+
+int64_t JS_NextAsyncWait(JSRuntime *rt)
+{
+    bool now;
+    int64_t left;
+
+    if (js_no_async_waits(rt))
+        return -1;
+    js_mutex_lock(&js_atomics_mutex);
+    now = !list_empty(&rt->async_notified);
+    js_mutex_unlock(&js_atomics_mutex);
+    if (now)
+        return 0;
+    if (list_empty(&rt->async_timed))
+        return INT64_MAX;
+    left = list_entry(rt->async_timed.next, JSAsyncWaiter, own)->end - (int64_t)js__hrtime_ns();
+    return max_int64(left, 0);
+}
+
+/* What Atomics.waitAsync returns: `value` is freed. */
+static JSValue js_atomics_async_result(JSContext *ctx, bool async, JSValue value)
+{
+    JSValue obj = JS_NewObject(ctx);
+
+    if (JS_IsException(obj) || JS_IsException(value)) {
+        JS_FreeValue(ctx, value);
+        goto fail;
+    }
+    if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_async, js_bool(async), JS_PROP_C_W_E) < 0) {
+        JS_FreeValue(ctx, value);
+        goto fail;
+    }
+    if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_value, value, JS_PROP_C_W_E) < 0)
+        goto fail;
+    return obj;
+ fail:
+    JS_FreeValue(ctx, obj);
+    return JS_EXCEPTION;
+}
+
+/* js_atomics_wait_at, with a promise of the result if there is something to wait for. */
+static JSValue js_atomics_wait_async(JSContext *ctx, JSValueConst buffer, void *ptr, int size_log2, int64_t value, int64_t timeout_ns)
+{
+    JSRuntime *rt = ctx->rt;
+    JSAsyncWaiter *a;
+    JSValue ret;
+    struct list_head *el;
+    int64_t now;
+    bool differs;
+
+    js_mutex_lock(&js_atomics_mutex);
+    differs = js_atomics_differs(ptr, size_log2, value);
+    js_mutex_unlock(&js_atomics_mutex);
+    if (differs)
+        return js_atomics_async_result(ctx, false, JS_AtomToString(ctx, JS_ATOM_not_equal));
+    if (timeout_ns == 0)
+        return js_atomics_async_result(ctx, false, JS_AtomToString(ctx, JS_ATOM_timed_out));
+
+    if (unlikely(!JS_IsRegisteredClass(rt, JS_CLASS_PROMISE)))
+        return JS_ThrowTypeError(ctx, "Promise is not available");
+    /* all that can fail comes before it waits */
+    a = js_mallocz(ctx, sizeof(*a));
+    if (!a)
+        return JS_EXCEPTION;
+    a->promise = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
+    if (JS_IsException(a->promise)) {
+        js_free(ctx, a);
+        return JS_EXCEPTION;
+    }
+    ret = js_atomics_async_result(ctx, true, js_dup(a->promise));
+    if (JS_IsException(ret)) {
+        JS_FreeValue(ctx, a->promise);
+        js_free(ctx, a);
+        return ret;
+    }
+    a->w.wake = js_atomics_wake_async;
+    a->ctx = JS_DupContext(ctx);
+    a->buffer = js_dup(buffer);
+    now = (int64_t)js__hrtime_ns();
+    a->end = timeout_ns >= 0 && timeout_ns < INT64_MAX - now ? now + timeout_ns : INT64_MAX;
+    if (a->end == INT64_MAX) {
+        list_add_tail(&a->own, &rt->async_endless);
+    } else {
+        for (el = rt->async_timed.prev; el != &rt->async_timed && list_entry(el, JSAsyncWaiter, own)->end > a->end; el = el->prev)
+            ;
+        list_add(&a->own, el);
+    }
+    js_mutex_lock(&js_atomics_mutex);
+    /* another thread can have changed it since the look above; the waiter is there before the value is read */
+    js_atomics_waiter_add(&a->w, ptr);
+    differs = js_atomics_differs(ptr, size_log2, value);
+    if (differs)
+        js_atomics_waiter_remove(&a->w);
+    js_mutex_unlock(&js_atomics_mutex);
+    if (unlikely(differs)) {
+        js_free_async_waiter(rt, a);
+        JS_FreeValue(ctx, ret);
+        return js_atomics_async_result(ctx, false, JS_AtomToString(ctx, JS_ATOM_not_equal));
+    }
+    return ret;
+}
+
+/* Atomics.wait and, with is_async, Atomics.waitAsync */
 static JSValue js_atomics_wait(JSContext *ctx,
                                JSValueConst this_obj,
-                               int argc, JSValueConst *argv)
+                               int argc, JSValueConst *argv, int is_async)
 {
+    void *ptr;
     int64_t v;
     int32_t v32;
     int64_t timeout;
@@ -137757,14 +137982,17 @@ static JSValue js_atomics_wait(JSContext *ctx,
         timeout = 0;
     else
         timeout = (int64_t)(d * 1e6); /* ns */
-    if (!ctx->rt->can_block)
+    if (!is_async && !ctx->rt->can_block)
         return JS_ThrowTypeError(ctx, "cannot block in this thread");
 
     /* check if an evil .valueOf has resized or detached the array */
     if (idx >= p->u.array.count)
         return JS_ThrowRangeError(ctx, "out-of-bound access");
 
-    switch (js_atomics_wait_at(ctx, p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2), size_log2, v, timeout)) {
+    ptr = p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2);
+    if (is_async)
+        return js_atomics_wait_async(ctx, JS_MKPTR(JS_TAG_OBJECT, p->u.typed_array->buffer), ptr, size_log2, v, timeout);
+    switch (js_atomics_wait_at(ctx, ptr, size_log2, v, timeout)) {
     case JS_WAIT_OK:
         return JS_AtomToString(ctx, JS_ATOM_ok);
     case JS_WAIT_NOT_EQUAL:
@@ -137820,7 +138048,8 @@ static const JSCFunctionListEntry js_atomics_funcs[] = {
     JS_CFUNC_DEF("store", 3, js_atomics_store ),
     JS_CFUNC_DEF("isLockFree", 1, js_atomics_isLockFree ),
     JS_CFUNC_DEF("pause", 0, js_atomics_pause ),
-    JS_CFUNC_DEF("wait", 4, js_atomics_wait ),
+    JS_CFUNC_MAGIC_DEF("wait", 4, js_atomics_wait, 0 ),
+    JS_CFUNC_MAGIC_DEF("waitAsync", 4, js_atomics_wait, 1 ),
     JS_CFUNC_DEF("notify", 3, js_atomics_notify ),
     JS_PROP_STRING_DEF("[Symbol.toStringTag]", "Atomics", JS_PROP_CONFIGURABLE ),
 };
@@ -137828,10 +138057,6 @@ static const JSCFunctionListEntry js_atomics_funcs[] = {
 static const JSCFunctionListEntry js_atomics_obj[] = {
     JS_OBJECT_DEF("Atomics", js_atomics_funcs, countof(js_atomics_funcs), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE ),
 };
-
-static void js__atomics_init(void) {
-    js_mutex_init(&js_atomics_mutex);
-}
 
 /* TODO(saghul) make this public and not dependent on typed arrays? */
 static int JS_AddIntrinsicAtomics(JSContext *ctx)
@@ -137841,6 +138066,13 @@ static int JS_AddIntrinsicAtomics(JSContext *ctx)
     /* add Atomics as autoinit object */
     return JS_SetPropertyFunctionList(ctx, ctx->global_obj, js_atomics_obj, countof(js_atomics_obj));
 }
+
+#else
+
+static void js_drop_async_waits(JSRuntime *rt) { }
+void JS_SetAsyncWaitWake(JSRuntime *rt, JSAsyncWaitWakeFunc *func, void *opaque) { }
+int JS_SettleAsyncWaits(JSRuntime *rt) { return 0; }
+int64_t JS_NextAsyncWait(JSRuntime *rt) { return -1; }
 
 #endif /* CONFIG_ATOMICS */
 
