@@ -28056,6 +28056,9 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
         p++;
     }
     if (!(flags & ATOD_INT_ONLY) && radix == 10) {
+        /* only the integer part of a number that starts with 0 and a digit has no separators */
+        if (flags & ATOD_ACCEPT_UNDERSCORES)
+            sep = '_';
         if (*p == '.' && (p > p_start || js_to_digit((uint8_t)p[1]) < radix)) {
             is_float = true;
             p++;
