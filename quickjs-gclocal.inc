@@ -94,6 +94,7 @@ static no_inline bool gcl_shell(JSRuntime *rt, JSObject *p)
         return true;
     }
     p->shape = NULL;
+    JS_GC_MARK(p) = 0;                      /* no list has it any more: gcl_next frees the block */
     rt->gcl.st_shells++;
     return false;
 }
@@ -108,7 +109,8 @@ static JSObject *gcl_next(JSRuntime *rt)
     p->gc_young = 0;
     if (p->shape != NULL)
         return p;
-    js_free_rt(rt, p);
+    if (!JS_GC_MARK(p))                     /* else it is garbage of a collection that has yet to free the block */
+        js_free_rt(rt, p);
     return NULL;
 }
 
