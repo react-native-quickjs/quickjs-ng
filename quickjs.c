@@ -73788,6 +73788,29 @@ static JSValue js_dynamic_import_job(JSContext *ctx,
 static JSValue js_embed_import(JSContext *ctx, JSValueConst specifier, JSValueConst attributes);
 #endif
 
+/* The name of the script or module that import() is relative to. Code from eval or a Function constructor has none of its own: it is that of the nearest
+   caller that has one. */
+static JSAtom js_import_referrer(JSContext *ctx)
+{
+    JSStackFrame *sf;
+    JSAtom input = JS_NewAtom(ctx, "<input>"), name = JS_ATOM_NULL;
+
+    for (sf = ctx->rt->current_stack_frame; sf != NULL; sf = sf->prev_frame) {
+        JSObject *p;
+
+        if (JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT)
+            continue;
+        p = JS_VALUE_GET_OBJ(sf->cur_func);
+        if (!js_class_has_bytecode(p->class_id))
+            continue;
+        name = p->u.func.function_bytecode->filename;
+        if (name != input)
+            break;
+    }
+    JS_FreeAtom(ctx, input);
+    return JS_DupAtom(ctx, name);
+}
+
 static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
                                  JSValueConst options)
 {
@@ -73797,7 +73820,7 @@ static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
     JSValue attributes_obj = JS_UNDEFINED;
     JSValue args[5];
 
-    basename = JS_GetScriptOrModuleName(ctx, 0);
+    basename = js_import_referrer(ctx);
     if (basename == JS_ATOM_NULL)
         basename_val = JS_NULL;
     else
