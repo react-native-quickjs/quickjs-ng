@@ -1028,6 +1028,7 @@ typedef struct {
     uint32_t hash_size;
     int hash_bits;
     REString **hash_table;
+    bool may_have_strings; /* what the text says (MayContainStrings), when the operations left none */
 } REStringList;
 
 static uint32_t re_string_hash(int len, const uint32_t *buf)
@@ -1047,6 +1048,7 @@ static void re_string_list_init(REParseState *s1, REStringList *s)
     s->hash_size = 0;
     s->hash_bits = 0;
     s->hash_table = NULL;
+    s->may_have_strings = false;
 }
 
 static void re_string_list_free(REStringList *s)
@@ -1196,6 +1198,11 @@ static int re_string_list_op(REStringList *a, REStringList *b, int op)
 
     if (cr_op1(&a->cr, b->cr.points, b->cr.len, op))
         return -1;
+    a->may_have_strings |= a->n_strings != 0;
+    if (op == CR_OP_UNION)
+        a->may_have_strings |= b->may_have_strings || b->n_strings != 0;
+    else if (op == CR_OP_INTER)
+        a->may_have_strings &= b->may_have_strings || b->n_strings != 0;
 
     switch(op) {
     case CR_OP_UNION:
@@ -2621,11 +2628,8 @@ static int re_parse_nested_class(REParseState *s, REStringList *cr, const uint8_
     p++;    /* skip ']' */
     *pp = p;
     if (invert) {
-        /* XXX: add may_contain_string syntax check to be fully
-           compliant. The test here accepts more input than the
-           spec. */
-        if (cr->n_strings != 0) {
-            re_parse_error(s, "negated character class with strings in regular expression debugger eval code");
+        if (cr->may_have_strings || cr->n_strings != 0) {
+            re_parse_error(s, "negated character class with strings in regular expression");
             goto fail;
         }
         if (cr_invert(&cr->cr))
