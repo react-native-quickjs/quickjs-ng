@@ -7502,6 +7502,34 @@ static void js_free_names(JSRuntime *rt);
 #endif
 
 static void js_texts_free(JSRuntime *rt);
+static void js_free_job_list(JSRuntime *rt, JSJobEntry *e)
+{
+    JSJobEntry *next;
+    int i;
+
+    for (; e != NULL; e = next) {
+        next = e->next;
+        if (e->kind == JS_JOB_AWAIT) {
+            js_async_function_free(rt, js_job_waiter(e));
+            JS_FreeValueRT(rt, e->argv[1]);
+        }
+        for (i = 0; i < e->argc; i++)
+            JS_FreeValueRT(rt, e->argv[i]);
+        JS_JOB_DATA_FREE(rt, e);
+        js_free_rt(rt, e);
+    }
+}
+
+void JS_DropPendingJobs(JSRuntime *rt)
+{
+    JSJobEntry *e = rt->job_first;
+
+    rt->job_first = NULL;
+    rt->job_head = rt->job_tail = 0;
+    rt->job_lost = false;
+    js_free_job_list(rt, e);
+}
+
 void JS_FreeRuntime(JSRuntime *rt)
 {
 #if JS_ENABLE_DEBUGGER
@@ -7585,19 +7613,8 @@ void JS_FreeRuntime(JSRuntime *rt)
     rt->debug_thrown = JS_UNINITIALIZED;
 #endif
 
-    while (rt->job_first != NULL) {
-        JSJobEntry *e = rt->job_first;
-
-        rt->job_first = e->next;
-        if (e->kind == JS_JOB_AWAIT) {
-            js_async_function_free(rt, js_job_waiter(e));
-            JS_FreeValueRT(rt, e->argv[1]);
-        }
-        for (i = 0; i < e->argc; i++)
-            JS_FreeValueRT(rt, e->argv[i]);
-        JS_JOB_DATA_FREE(rt, e);
-        js_free_rt(rt, e);
-    }
+    while (rt->job_first != NULL)
+        JS_DropPendingJobs(rt);
     js_free_rt(rt, rt->job_tab);
     rt->job_tab = NULL;
     rt->job_cap = 0;
