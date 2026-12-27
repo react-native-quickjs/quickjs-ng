@@ -25080,6 +25080,10 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
             assert(prs != NULL);
         }
         /* property already exists */
+        if (unlikely(p->class_id == JS_CLASS_MODULE_NS) && (prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF && JS_IsUninitialized(*pr->u.var_ref->pvalue)) {
+            JS_ThrowReferenceErrorUninitialized(ctx, prs->atom);
+            return -1;
+        }
         if (!check_define_prop_flags(prs->flags, flags)) {
         not_configurable:
             return JS_ThrowTypeErrorOrFalse(ctx, flags, "property is not configurable");
@@ -25217,6 +25221,8 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
                        reference (for mapped arguments) */
                     if ((flags & (JS_PROP_HAS_WRITABLE | JS_PROP_WRITABLE)) == JS_PROP_HAS_WRITABLE) {
                         JSValue val1;
+                        if (p->class_id == JS_CLASS_MODULE_NS)
+                            goto not_configurable;
                         if (js_shape_prepare_update(ctx, p, &prs))
                             return -1;
                         val1 = js_dup(*pr->u.var_ref->pvalue);
@@ -34018,6 +34024,9 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
             gpn_flags &= ~JS_GPN_ENUM_ONLY;
         }
     }
+    /* an export that has no value yet throws, after those before it were copied */
+    if (p->class_id == JS_CLASS_MODULE_NS)
+        gpn_flags &= ~JS_GPN_ENUM_ONLY;
     if (JS_GetOwnPropertyNamesInternal(ctx, &tab_atom, &tab_atom_count, p,
                                        gpn_flags))
         return -1;
@@ -108620,11 +108629,6 @@ static JSValue js_object_seal(JSContext *ctx, JSValueConst this_val,
         return js_dup(obj);
 
     p = JS_VALUE_GET_OBJ(obj);
-    if (p->class_id == JS_CLASS_MODULE_NS) {
-        return JS_ThrowTypeError(ctx, "cannot %s module namespace",
-                                 freeze_flag ? "freeze" : "seal");
-    }
-
     if (js_array_is_frozen(p) && !(get_shape_prop(p->shape)[0].flags & JS_PROP_WRITABLE))
         return js_dup(obj);             /* sealed, too */
     res = JS_PreventExtensions(ctx, obj);
