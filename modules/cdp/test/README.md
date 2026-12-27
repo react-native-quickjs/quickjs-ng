@@ -19,7 +19,6 @@ and fail show a fault or something that is missing.
 | Test | Reason |
 | --- | --- |
 | `breakpoint-after-side-effect-check-optimized`, `debug-compile-optimized`, `debug-evaluate-repl-mode-optimized`, `debug-optimize`, `loop-interrupt-check` | They print whether V8's optimizing compiler has compiled a function. |
-| `restart-frame/restart-osr-frame` | The runner writes `$OptimizeOsr` for `%OptimizeOsr`, and the test prints its own source. |
 | `debug-breakpoints`, `debug-break-class-fields` | They ask V8 for its own list of break places (`%GetBreakLocations`). |
 | `function-source` | It compares with `%FunctionGetScriptSource`. |
 | `debug-evaluate-store-over-leaked-tdz-hole` | It makes a value of V8's heap visible to the program (`%LeakHole`). |
@@ -33,8 +32,8 @@ and fail show a fault or something that is missing.
 | `scope-chain-outer-scopes` | V8 keeps every variable of evaluated code. We keep those that a function in it uses; the others are unavailable once a function in it is all that is left. |
 | `scope-context-sync` | V8 calls the `then` of a returned object, and disposes of `using` variables, while the function is on the stack. It also has left the scope of a class when its static blocks run. |
 | `set-breakpoint-on-function-call` | A breakpoint on a function of the engine, such as `Array.prototype.push`. |
-| `deserialize-script-id`, `debug-evaluate-store-over-leaked-tdz-hole` | They call functions that only V8 has: `%DebugGetLoadedScriptIds`, `%LeakHole`. |
 | `evaluate-on-call-frame-in-module` | V8 no longer has the values of some variables. We show them. |
+| `terminate-execution-on-pause` | V8 forgets that the program is to be ended when an evaluation follows in the same pause. We end it. |
 | `eval-without-codegen` | It needs an embedder that forbids `eval` for a context. |
 | `es6/debug-promises/reject-with-invalid-reject`, `reject-with-undefined-reject`, `reject-with-throw-in-reject` | V8 calls the constructor of the subclass once more than the specification says. Node 24 prints what we print. |
 | `break-on-exception-compiler-errors` | V8 reports syntax errors as caught that nothing catches. |
