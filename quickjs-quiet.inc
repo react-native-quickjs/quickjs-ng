@@ -21,8 +21,8 @@ typedef struct JSQuiet {
     JSClassCall **calls;            /* the functions of the table of classes as they were */
     int ncalls;
     bool stopped;
-    void **zct;                     /* the objects that were not on the list because nothing counted them */
-    uint32_t nzct;
+    void **zct;                     /* the objects that were not on the list because nothing counted them, and those made late for an old object */
+    uint32_t nzct, zct_size;
     void **made;                    /* new objects that were found before: a hash table by address, which stays right when they are freed */
     uint32_t made_size, made_count;
 #if QJS_REGVM
@@ -70,7 +70,7 @@ static const char js_quiet_text[] =
     "add(String,'fromCharCode fromCodePoint');add(P('String'),Object.getOwnPropertyNames(P('String')).filter(n=>n!='constructor').join(' ')+' @iterator');"
     "add(Symbol,'keyFor');add(P('Symbol'),'toString valueOf @toPrimitive description');add(JSON,'parse stringify');"
     "add(P('Function'),'toString bind call apply arguments caller @hasInstance');"
-    "add(P('Error'),'stack');"
+    "add(P('Error'),'stack');add(Error,'prepareStackTrace');"
     "add(Reflect,'apply construct getOwnPropertyDescriptor getPrototypeOf has ownKeys');"
     "add(P('RegExp'),'!test !exec !@split !flags !global !hasIndices !ignoreCase !@match !@matchAll !multiline !dotAll !unicode !unicodeSets !sticky !@replace !@search');"
     "add(it([].values()),'!next');add(it(new Map().keys()),'!next');add(it(new Set().keys()),'!next');add(it(''[Symbol.iterator]()),'!next');"
@@ -157,6 +157,24 @@ static void js_quiet_put(void **tab, uint32_t size, void *p)
     tab[i] = p;
 }
 
+static bool js_quiet_old(JSQuiet *q, void *h)
+{
+    if (q->nzct == q->zct_size) {
+        const uint32_t size = q->zct_size * 2 + 64;
+        void **tab = insp_calloc(size, sizeof(*tab));
+
+        if (tab == NULL)
+            return false;
+        if (q->nzct != 0)
+            memcpy(tab, q->zct, q->nzct * sizeof(*tab));
+        insp_free(q->zct);
+        q->zct = tab;
+        q->zct_size = size;
+    }
+    q->zct[q->nzct++] = h;
+    return true;
+}
+
 static bool js_quiet_made(JSRuntime *rt, JSGCObjectHeader *h)
 {
     JSQuiet *q = rt->debug_quiet;
@@ -169,14 +187,18 @@ static bool js_quiet_made(JSRuntime *rt, JSGCObjectHeader *h)
 #endif
     if (js_quiet_has(q->made, q->made_size, h))
         return true;
-    for (el = rt->gc_obj_list.prev; el != &rt->gc_obj_list; el = el->prev)
-        if (el == &h->link)
-            goto found;
-    /* only now: a new object may have the memory of a dead one that was not on the list */
+    /* nothing is freed before the end, so no new object has the memory of one of these */
     for (i = 0; i < q->nzct; i++)
         if (q->zct[i] == h)
             return false;
+    for (el = rt->gc_obj_list.prev; el != &rt->gc_obj_list; el = el->prev)
+        if (el == &h->link)
+            goto found;
 #if QJS_DRC
+    /* one that nothing counts at the moment waits on this list */
+    for (el = rt->gc_zero_ref_count_list.next; el != &rt->gc_zero_ref_count_list; el = el->next)
+        if (el == &h->link)
+            goto found;
     /* nothing may count it yet */
     for (i = 0; i < rt->zct_len; i++)
         if (JS_VALUE_GET_PTR(rt->zct[i]) == (void *)h)
@@ -200,6 +222,13 @@ static bool js_quiet_made(JSRuntime *rt, JSGCObjectHeader *h)
     js_quiet_put(q->made, q->made_size, h);
     q->made_count++;
     return true;
+}
+
+/* What an object gets when it is first asked for, as a function its `prototype`, was there before if the object was. */
+static void js_quiet_late(JSRuntime *rt, JSObject *of, JSValueConst v)
+{
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && !js_quiet_made(rt, &of->header))
+        js_quiet_old(rt->debug_quiet, JS_VALUE_GET_PTR(v));
 }
 
 /* May `v` be changed? */
@@ -305,6 +334,8 @@ static bool js_quiet_op(JSContext *ctx, JSRegRun *f, const uint8_t *ip, const JS
 #define QUIET_REG(at) (regs[regvm_ld_u16(ip + (at)) / (int)sizeof(JSValue)])
     if (ctx->rt->debug_quiet->stopped)
         return js_quiet_stop(ctx);
+    if (unlikely(js_atomic_load_relaxed(&ctx->rt->debug_interrupt)) && js_debug_interrupted(ctx))
+        return false;
     switch (*ip) {
     case ROP_put_global:
     case ROP_check_define:
@@ -428,9 +459,15 @@ static bool js_quiet_begin(JSRuntime *rt)
         return false;
     }
 #if QJS_DRC
-    if (rt->zct_len != 0 && (q->zct = insp_malloc(rt->zct_len * sizeof(*q->zct))) != NULL)
-        for (q->nzct = 0; q->nzct < rt->zct_len; q->nzct++)
-            q->zct[q->nzct] = JS_VALUE_GET_PTR(rt->zct[q->nzct]);
+    for (i = 0; i < (int)rt->zct_len; i++)
+        if (JS_VALUE_GET_TAG(rt->zct[i]) == JS_TAG_OBJECT)
+            js_quiet_old(q, JS_VALUE_GET_PTR(rt->zct[i]));
+    {
+        struct list_head *el;
+
+        list_for_each(el, &rt->gc_zero_ref_count_list)
+            js_quiet_old(q, list_entry(el, JSGCObjectHeader, link));
+    }
 #endif
     q->ncalls = rt->class_count;
     for (i = 0; i < q->ncalls; i++)

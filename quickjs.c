@@ -20944,6 +20944,10 @@ static JSAutoInitFunc *const js_autoinit_func_table[] = {
     js_bytecode_autoinit, /* JS_AUTOINIT_ID_BYTECODE */
 };
 
+#if JS_ENABLE_DEBUGGER
+static void js_quiet_late(JSRuntime *rt, JSObject *of, JSValueConst v);
+#endif
+
 /* warning: 'prs' is reallocated after it */
 static int js_autoinit_one(JSContext *ctx, JSObject *p, JSProperty *pr, JSShapeProperty *prs)
 {
@@ -20973,6 +20977,10 @@ static int js_autoinit_one(JSContext *ctx, JSObject *p, JSProperty *pr, JSShapeP
     pr->u.value = JS_UNDEFINED;
     js_aot_content_store(ctx->rt, p, (uint32_t)(pr - p->prop), val);
     pr->u.value = val;
+#if JS_ENABLE_DEBUGGER
+    if (JS_QUIET(ctx->rt))
+        js_quiet_late(ctx->rt, p, val);
+#endif
     return 0;
 }
 
