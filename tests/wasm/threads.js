@@ -49,6 +49,11 @@ function program(how) {
   m.func([I64, I64], [I32], [], [a(40), get(0), get(1), atomic(2)], 'wait64');
   m.func([I32], [I32], [], [a(32), get(0), atomic(0)], 'notify32');
   m.func([I32], [I32], [], [a(40), get(0), atomic(0)], 'notify64');
+  // n turns with another thread: wait until the flag has the own number, then give it the other's and wake once. The result: waits that nobody ended
+  m.func([I32, I32, I32], [I32], [I32], [times(
+    block(undefined, loop(undefined, a(48), atomic(0x10), get(1), O.i32_eq, brIf(1),
+      a(48), get(2), i64(5000000000), atomic(1), i32(2), O.i32_eq, get(3), O.i32_add, set(3), br(0))),
+    a(48), get(2), atomic(0x17), a(48), i32(1), atomic(0), O.drop), get(3)], 'pass');
   // waits in compiled code until the memory is that large, without anything but the size and loads
   m.func([I32], [A], [], [a(200), i32(1), atomic(0x1e), O.drop, loop(undefined, sizeOf(0), a(0), A === I64 ? O.i64_add : O.i32_add, get(0), A === I64 ? O.i64_extend_i32_u : O.nop, A === I64 ? O.i64_lt_u : O.i32_lt_u, brIf(0)),
     get(0), i32(PAGE), O.i32_mul, i32(4), O.i32_sub, A === I64 ? O.i64_extend_i32_u : O.nop, O.i32_load(), O.drop, sizeOf(0)], 'until');
@@ -95,6 +100,9 @@ for (const how of [SHARED, SHARED | WIDE]) {
     eq(await result(b), 0, 'the data are there before the flag');
   }
 
+  // who notifies sees whoever waits already, or that one sees the value
+  Atomics.store(i32s, 12, 1);
+  for (const p of [start(workers[0], 'pass', 20000, 1, 2), start(workers[1], 'pass', 20000, 2, 1)]) eq(await result(p), 0, 'wakes that were lost');
   // waiting: another value, no time, and woken by the program's instruction or by Atomics, on either side
   i32s[8] = 0;
   eq(await result(start(workers[0], 'wait32', 1, -1n)), 1);
