@@ -532,6 +532,12 @@ add_executable(embed-test
 target_compile_definitions(embed-test PRIVATE ${qjs_defines})
 target_link_libraries(embed-test PRIVATE qjs)
 
+if(NOT WIN32 AND NOT EMSCRIPTEN AND NOT QJS_BUILD_LIBC)
+    add_executable(gc-run EXCLUDE_FROM_ALL tests/gc/run.c)
+    target_compile_definitions(gc-run PRIVATE ${qjs_defines})
+    target_link_libraries(gc-run PRIVATE qjs-libc qjs)
+endif()
+
 if(QJS_EMBED)
     foreach(name embed-host embed-mem)
         add_executable(${name}-test tests/${name}.c)

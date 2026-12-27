@@ -1,0 +1,166 @@
+// Runs the frame programs of this folder: a small host with a tree of nodes of its own, as a browser has. usage: gc-run programs.js PROGRAM MB [FRAMES] [fast]
+// A node holds its children and its listeners, and marks them. What a document holds by hold() is a plain count that no mark function mentions.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../../quickjs-libc.h"
+
+typedef struct Node { JSValue *v; uint32_t n, cap; } Node; // children and listeners
+
+static JSClassID node_class;
+
+static void node_finalizer(JSRuntime *rt, JSValueConst val)
+{
+    Node *d = JS_GetOpaque(val, node_class);
+    uint32_t i;
+
+    for (i = 0; i < d->n; i++)
+        JS_FreeValueRT(rt, d->v[i]);
+    free(d->v);
+    free(d);
+}
+
+static void node_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark)
+{
+    Node *d = JS_GetOpaque(val, node_class);
+    uint32_t i;
+
+    for (i = 0; i < d->n; i++)
+        JS_MarkValue(rt, d->v[i], mark);
+}
+
+static JSClassDef node_def = { "Node", .finalizer = node_finalizer, .gc_mark = node_mark };
+
+static JSValue dom_create(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSValue o = JS_NewObjectClass(ctx, node_class);
+
+    if (!JS_IsException(o))
+        JS_SetOpaque(o, calloc(1, sizeof(Node)));
+    return o;
+}
+
+static JSValue dom_add(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    Node *d = JS_GetOpaque2(ctx, argv[0], node_class);
+
+    if (d == NULL)
+        return JS_EXCEPTION;
+    if (d->n == d->cap)
+        d->v = realloc(d->v, (d->cap = d->cap ? d->cap * 2 : 4) * sizeof(*d->v));
+    d->v[d->n++] = JS_DupValue(ctx, argv[1]);
+    return JS_UNDEFINED;
+}
+
+// The i-th child or listener is replaced.
+static JSValue dom_set(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    Node *d = JS_GetOpaque2(ctx, argv[0], node_class);
+    uint32_t i;
+    JSValue old;
+
+    if (d == NULL || JS_ToUint32(ctx, &i, argv[1]) || i >= d->n)
+        return JS_EXCEPTION;
+    old = d->v[i];
+    d->v[i] = JS_DupValue(ctx, argv[2]);
+    JS_FreeValue(ctx, old);
+    return JS_UNDEFINED;
+}
+
+static JSValue dom_at(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    Node *d = JS_GetOpaque2(ctx, argv[0], node_class);
+    uint32_t i;
+
+    if (d == NULL || JS_ToUint32(ctx, &i, argv[1]))
+        return JS_EXCEPTION;
+    return i < d->n ? JS_DupValue(ctx, d->v[i]) : JS_UNDEFINED;
+}
+
+static JSValue held = JS_UNDEFINED;
+
+static JSValue dom_hold(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JS_FreeValue(ctx, held);
+    held = JS_DupValue(ctx, argv[0]);
+    return JS_UNDEFINED;
+}
+
+static JSValue peak_kb(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    char line[256];
+    long kb = 0;
+    FILE *f = fopen("/proc/self/status", "r");
+
+    while (f != NULL && fgets(line, sizeof(line), f))
+        sscanf(line, "VmHWM: %ld", &kb);
+    if (f != NULL)
+        fclose(f);
+    return JS_NewInt64(ctx, kb);
+}
+
+static JSValue heap_bytes(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    return JS_NewInt64(ctx, JS_GetMallocSize(JS_GetRuntime(ctx)));
+}
+
+static const JSCFunctionListEntry dom_funcs[] = {
+    JS_CFUNC_DEF("create", 0, dom_create), JS_CFUNC_DEF("add", 2, dom_add), JS_CFUNC_DEF("set", 3, dom_set), JS_CFUNC_DEF("at", 2, dom_at),
+    JS_CFUNC_DEF("hold", 1, dom_hold), JS_CFUNC_DEF("peakKB", 0, peak_kb), JS_CFUNC_DEF("heap", 0, heap_bytes),
+};
+
+static JSContext *new_context(JSRuntime *rt)
+{
+    JSContext *ctx = JS_NewContext(rt);
+
+    js_init_module_std(ctx, "qjs:std");
+    js_init_module_os(ctx, "qjs:os");
+    return ctx;
+}
+
+static int eval(JSContext *ctx, const char *src, size_t len, const char *name, int flags)
+{
+    JSValue v = JS_Eval(ctx, src, len, name, flags);
+    int bad = JS_IsException(v);
+
+    if (bad)
+        js_std_dump_error(ctx);
+    JS_FreeValue(ctx, v);
+    return bad;
+}
+
+int main(int argc, char **argv)
+{
+    static const char imports[] = "import * as std from 'qjs:std'; import * as os from 'qjs:os'; globalThis.std = std; globalThis.os = os;";
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx;
+    JSValue dom, global;
+    size_t len;
+    uint8_t *src;
+    int r;
+
+    if (argc < 4)
+        return 2;
+    js_std_set_worker_new_context_func(new_context);
+    js_std_init_handlers(rt);
+    ctx = new_context(rt);
+    js_std_add_helpers(ctx, argc - 1, argv + 1);
+    JS_NewClassID(rt, &node_class);
+    JS_NewClass(rt, node_class, &node_def);
+    JS_SetClassProto(ctx, node_class, JS_NewObject(ctx));
+    global = JS_GetGlobalObject(ctx);
+    dom = JS_NewObject(ctx);
+    JS_SetPropertyFunctionList(ctx, dom, dom_funcs, sizeof(dom_funcs) / sizeof(dom_funcs[0]));
+    JS_SetPropertyStr(ctx, global, "dom", dom);
+    JS_FreeValue(ctx, global);
+    src = js_load_file(ctx, &len, argv[1]);
+    if (src == NULL)
+        return 2;
+    r = eval(ctx, imports, sizeof(imports) - 1, "<imports>", JS_EVAL_TYPE_MODULE) || eval(ctx, (char *)src, len, argv[1], JS_EVAL_TYPE_GLOBAL);
+    js_free(ctx, src);
+    if (!r)
+        r = js_std_loop(ctx);
+    // the process ends: taking the heap apart is no stop that anybody waits for
+    fflush(stdout);
+    exit(r != 0);
+}
