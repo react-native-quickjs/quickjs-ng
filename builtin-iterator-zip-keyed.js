@@ -117,23 +117,28 @@
                         results[key] = pads[i]
                         continue
                     }
-                    let result
+                    let done, value
                     try {
-                        result = call(iter, nexts[i])
+                        let result = call(iter, nexts[i])
+                        // order of .done and .value property
+                        // access is observable and matters
+                        done = result.done
+                        if (!done && !(mode === "strict" && dones > 0))
+                            value = result.value
                     } catch (e) {
                         alive = 0
                         iters[i] = undefined
                         closeall(iters, count)
+                        state = 3 // complete
                         throw e
                     }
-                    // order of .done and .value property
-                    // access is observable and matters
-                    if (!result.done) {
+                    if (!done) {
                         if (mode === "strict" && dones > 0) {
                             closeall(iters, count)
+                            state = 3 // complete
                             throw new TypeError("mismatched inputs")
                         }
-                        results[key] = result.value
+                        results[key] = value
                         values++
                         continue
                     }
@@ -143,8 +148,8 @@
                     switch (mode) {
                     case "shortest":
                         let ex = closeall(iters, count)
-                        if (ex) throw ex
                         state = 3 // complete
+                        if (ex) throw ex
                         return {value:undefined, done:true}
                     case "longest":
                         if (alive < 1) {
@@ -156,6 +161,7 @@
                     case "strict":
                         if (values > 0) {
                             closeall(iters, count)
+                            state = 3 // complete
                             throw new TypeError("mismatched inputs")
                         }
                         break
@@ -185,8 +191,8 @@
                 }
                 // TODO skip when already closed because of earlier exception
                 let ex = closeall(iters, count)
-                if (ex) throw ex
                 state = 3 // complete
+                if (ex) throw ex
                 return {value:undefined, done:true}
             },
         }
