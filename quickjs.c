@@ -137351,6 +137351,8 @@ static JSValue js_atomics_pause(JSContext *ctx, JSValueConst this_obj,
 }
 
 #if QJS_EMBED
+static void js_atomics_waiter_remove(JSAtomicsWaiter *waiter);
+
 /* Sleeps like js_cond_timedwait, but calls what other threads ask for (JS_RequestInterrupt). -1: timed out. -2: there is an exception, and the
    waiter and the lock are gone. */
 static int js_embed_wait(JSContext *ctx, JSAtomicsWaiter *waiter, int64_t timeout_ns)
