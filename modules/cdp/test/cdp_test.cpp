@@ -1338,3 +1338,33 @@ TEST_F(CDPHostTest, ASnapshotIsReadyBeforeItsFirstPiece) {
   EXPECT_GT(ready, 0u);
   EXPECT_LT(ready, first);
 }
+
+/* DevTools has a group "Function" for the functions; an object of that name would replace it. */
+TEST_F(CDPHostTest, NoObjectOfASnapshotIsCalledFunction) {
+  run("var it = Object.create(Function.prototype)");
+  ask(R"J({"id":1,"method":"HeapProfiler.enable"})J");
+  const std::string m = ask(R"J({"id":2,"method":"HeapProfiler.takeHeapSnapshot"})J");
+  std::string all;
+  for (const auto &one : sent_) {
+    const size_t at = one.find("\"chunk\":\"");
+    if (at == std::string::npos) continue;
+    all += one.substr(at + 9, one.size() - at - 9 - 3);
+  }
+  /* node_fields: type (3 is an object, 5 a function), name, ... */
+  size_t at = all.find("\\\"strings\\\":[");
+  ASSERT_NE(at, std::string::npos);
+  int index = 0;
+  for (at = all.find("\\\"", at + 13); at != std::string::npos; index++) {
+    const size_t end = all.find("\\\"", at + 2);
+    ASSERT_NE(end, std::string::npos);
+    if (all.substr(at + 2, end - at - 2) == "Function") break;
+    at = all.find("\\\"", end + 2);
+  }
+  EXPECT_NE(all.find(",5," + std::to_string(index) + ","), std::string::npos);
+  EXPECT_EQ(all.find("a,3," + std::to_string(index) + ","), std::string::npos) << index;
+}
+
+TEST_F(CDPHostTest, APrototypeIsNoInstanceOfItsClass) {
+  const std::string m = ask(R"J({"id":1,"method":"Runtime.evaluate","params":{"expression":"class A {}; class B extends A {}; [A.prototype, B.prototype, new B, Map.prototype]","generatePreview":true}})J");
+  EXPECT_NE(m.find(R"J("value":"Object"},{"name":"1","type":"object","value":"A"},{"name":"2","type":"object","value":"B"},{"name":"3","type":"object","value":"Map"})J"), std::string::npos) << m;
+}

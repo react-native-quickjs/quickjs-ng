@@ -168,6 +168,26 @@ static JSValue insp_own(JSRuntime *rt, JSObject *p, JSAtom atom)
     return pr->u.value;
 }
 
+/* The object's own Symbol.toStringTag, if it is a string. The ones of the engine are only made when a program reads them. */
+static size_t insp_tag(JSRuntime *rt, JSObject *p, char *buf, size_t max)
+{
+    JSProperty *pr;
+    JSShapeProperty *prs = find_own_property(&pr, p, JS_ATOM_Symbol_toStringTag);
+
+    if (prs != NULL && (prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT && js_autoinit_get_id(pr) == JS_AUTOINIT_ID_PROP) {
+        const JSCFunctionListEntry *e = js_autoinit_get_opaque(pr);
+        const size_t n = e->def_type == JS_DEF_PROP_STRING ? strlen(e->u.str) : 0;
+
+        if (n != 0 && n < max) {
+            memcpy(buf, e->u.str, n + 1);
+            return n;
+        }
+        return 0;
+    }
+    JSValue v = insp_own(rt, p, JS_ATOM_Symbol_toStringTag);
+    return JS_VALUE_GET_TAG(v) == JS_TAG_STRING ? insp_string(JS_VALUE_GET_STRING(v), buf, max) : 0;
+}
+
 /* The name of a function object, as far as it can be read without running code. */
 static size_t insp_fn_name(JSRuntime *rt, JSObject *p, char *buf, size_t max)
 {
@@ -217,15 +237,13 @@ static size_t insp_class_name(JSRuntime *rt, JSObject *p, char *buf, size_t max)
         }
     }
     for (i = 0, o = p; o != NULL && i < 1000; i++, o = o->shape->proto) {
-        JSValue tag = insp_own(rt, o, JS_ATOM_Symbol_toStringTag), c;
+        const size_t tag = insp_tag(rt, o, buf, max);
+        JSValue c;
 
-        if (JS_VALUE_GET_TAG(tag) == JS_TAG_STRING) {
-            size_t n = insp_string(JS_VALUE_GET_STRING(tag), buf, max);
-
-            if (n != 0)
-                return n;
-        }
-        c = insp_own(rt, o, JS_ATOM_constructor);
+        if (tag != 0)
+            return tag;
+        /* a prototype is no instance of the class that it is for */
+        c = o != p ? insp_own(rt, o, JS_ATOM_constructor) : JS_UNDEFINED;
         if (JS_VALUE_GET_TAG(c) == JS_TAG_OBJECT) {
             size_t n = insp_fn_name(rt, JS_VALUE_GET_OBJ(c), buf, max);
 
@@ -1326,6 +1344,9 @@ static uint32_t hs_gc_node(HeapSnap *h, JSGCObjectHeader *gp, uint32_t *slot)
             len = insp_string(p->u.regexp.pattern, tmp, sizeof(tmp));
         } else {
             len = insp_class_name(rt, p, tmp, sizeof(tmp));
+            /* a frontend puts all functions into a group of this name, which an object that only inherits from them would take the place of */
+            if (len == 8 && memcmp(tmp, "Function", 8) == 0)
+                len = snprintf(tmp, sizeof(tmp), "Object");
         }
         name = hs_str(h, tmp, len);
         break;
