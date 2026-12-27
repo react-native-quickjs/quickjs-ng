@@ -4318,6 +4318,21 @@ static bool js_debug_this_is_global(JSContext *ctx, const JSFunctionDef *fd)
     return f != NULL && f->kind == INSP_FN_SCRIPT;
 }
 
+/* Is `this` undefined only as the function, whose variables are not known, did not keep it? One that is not strict has an object there. */
+static bool js_debug_this_is_lost(JSRuntime *rt, const JSFunctionBytecode *b)
+{
+    return b != NULL && !b->is_strict_mode && insp_info(rt, b) == NULL;
+}
+
+static bool js_debug_in_module(JSRuntime *rt, const JSFunctionBytecode *b)
+{
+    const JSDebugFnInfo *f = insp_info(rt, b);
+
+    while (f != NULL && f->kind != INSP_FN_MODULE)
+        f = f->parent;
+    return f != NULL;
+}
+
 JSValue JS_GetGlobalLexicalNames(JSContext *ctx)
 {
     JSObject *p = JS_VALUE_GET_OBJ(ctx->global_var_obj);

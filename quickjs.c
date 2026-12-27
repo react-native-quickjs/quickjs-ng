@@ -8798,10 +8798,14 @@ static JSValue js_wasm_debug_eval(JSContext *ctx, const JSDebugFrame *f, int lev
 JSValue JS_GetDebugThis(JSContext *ctx, int level)
 {
     JSDebugFrame f;
+    JSValue v;
 
     if (js_debug_find_frame(ctx->rt, level, &f) && f.wasm != NULL)
         return JS_UNDEFINED;
-    return js_debug_hidden_eval(ctx, level, "this", 4);
+    v = js_debug_hidden_eval(ctx, level, "this", 4);
+    if (JS_IsUndefined(v) && js_debug_find_frame(ctx->rt, level, &f) && js_debug_this_is_lost(ctx->rt, js_debug_frame_fn(&f)))
+        return js_dup(ctx->global_obj);
+    return v;
 }
 
 #if QJS_EMBED
@@ -78241,24 +78245,26 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
     }
 
 #if JS_ENABLE_DEBUGGER
-    /* what a debugger evaluates in a function that does not have its `this` any more */
+    /* what a debugger evaluates in a function that does not have its `this` or `new.target` any more */
     if (is_pseudo_var && (op == OP_scope_get_var || op == OP_scope_get_var_undef)) {
-        dbuf_putc(bc, OP_undefined);
+        const bool evaluates = ctx->rt->debug_eval != NULL && fd->debug_caller != NULL;
+
+        if (evaluates && var_name == JS_ATOM_this && js_debug_this_is_global(ctx, fd)) {
+            dbuf_putc(bc, OP_get_var);
+            dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, JS_ATOM_globalThis));
+        } else if (evaluates && var_name == JS_ATOM_new_target) {
+            dbuf_putc(bc, OP_throw_error);
+            dbuf_put_atom(ctx, bc, JS_NewAtom(ctx, ".new.target"));
+            dbuf_putc(bc, JS_THROW_VAR_HIDDEN);
+        } else {
+            dbuf_putc(bc, OP_undefined);
+        }
         goto done;
     }
 #endif
     /* global variable access */
 
 #if JS_ENABLE_DEBUGGER
-    if (unlikely(ctx->rt->debug_eval != NULL) && fd->debug_caller != NULL && var_name == JS_ATOM_this && op != OP_scope_put_var_init) {
-        if (js_debug_this_is_global(ctx, fd)) {
-            dbuf_putc(bc, OP_get_var);
-            dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, JS_ATOM_globalThis));
-        } else {
-            dbuf_putc(bc, OP_undefined);
-        }
-        goto done;
-    }
     if (unlikely(ctx->rt->debug_eval != NULL) && !is_pseudo_var && op != OP_scope_put_var_init && op != OP_scope_delete_var &&
         js_debug_name_hidden(ctx, fd, var_name)) {
         /* what is further out has the same name but is another variable */

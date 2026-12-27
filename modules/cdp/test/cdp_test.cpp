@@ -858,6 +858,31 @@ static std::string evaluate_command(int id, const std::string &frame, const std:
          R"J(","returnByValue":true,)J" + more + R"J("expression":")J" + text + "\"}}";
 }
 
+// The `this` of a frame is what an evaluation finds there. An arrow function that does not use the one of the function around it has not kept it.
+TEST_F(CDPWaitTest, AnArrowFunctionHasTheThisAroundIt) {
+  answers_ = {evaluate_command(5, "0", "this === globalThis"), evaluate_command(6, "1", "this === globalThis")};
+  run("(() => { debugger; })(); 1", "top.js");
+  EXPECT_NE(find("Debugger.paused").find(R"J("this":{"type":"object","className":"global")J"), std::string::npos) << find("Debugger.paused");
+  EXPECT_NE(find(R"J("id":5)J").find(R"J("value":true)J"), std::string::npos) << find(R"J("id":5)J");
+  EXPECT_NE(find(R"J("id":6)J").find(R"J("value":true)J"), std::string::npos) << find(R"J("id":6)J");
+  sent_.clear();
+  answers_ = {evaluate_command(7, "0", "typeof this"), evaluate_command(8, "1", "this.x")};
+  run("(function f() { (() => { debugger; })(); }).call({x: 3}); 1", "inner.js");
+  EXPECT_NE(find("Debugger.paused").find(R"J("this":{"type":"undefined"})J"), std::string::npos) << find("Debugger.paused");
+  EXPECT_NE(find(R"J("id":7)J").find(R"J("value":"undefined")J"), std::string::npos) << find(R"J("id":7)J");
+  EXPECT_NE(find(R"J("id":8)J").find(R"J("value":3)J"), std::string::npos) << find(R"J("id":8)J");
+}
+
+TEST_F(CDPWaitTest, AnEvaluationDoesNotMakeUpNewTarget) {
+  answers_ = {evaluate_command(5, "0", "new.target"), evaluate_command(6, "0", "typeof new.target")};
+  run("new (function C() { debugger; }); 1", "none.js");
+  EXPECT_NE(find(R"J("id":5)J").find("new.target is not defined"), std::string::npos) << find(R"J("id":5)J");
+  sent_.clear();
+  answers_ = {evaluate_command(7, "0", "new.target.name")};
+  run("new (function C() { new.target; debugger; }); 1", "some.js");
+  EXPECT_NE(find(R"J("id":7)J").find(R"J("value":"C")J"), std::string::npos) << find(R"J("id":7)J");
+}
+
 // A function in code of eval reaches the variables of that code, those it declared around itself, and the object of a `with`.
 TEST_F(CDPWaitTest, AFunctionInCodeOfEvalReachesWhatIsAroundIt) {
   answers_ = {evaluate_command(5, "0", "[own, made, prop, kept, late].join()"), evaluate_command(6, "0", "kept", R"J("scopeNumber":1,)J")};
