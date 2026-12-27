@@ -67880,6 +67880,10 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                                             JS_PARSE_EXPORT_NONE, &init) < 0) {
                     goto fail;
                 }
+#if JS_ENABLE_DEBUGGER
+                if (QJS_EMBED || s->ctx->debug_trace != NULL)
+                    init->func_name = JS_DupAtom(s->ctx, cf->fields_init_fd->func_name); /* they are one function to V8 */
+#endif
                 // stack is now: fclosure
                 push_scope(s);
                 emit_op(s, OP_scope_get_var);
