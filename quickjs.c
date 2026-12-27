@@ -114944,7 +114944,7 @@ static JSValue js_async_iterator_proto_dispose(JSContext *ctx,
                                                JSValueConst this_val,
                                                int argc, JSValueConst *argv)
 {
-    JSValue method, ret, promise, undef_fn, then_args[1], result;
+    JSValue method, ret, promise, undef_fn, then_args[2], funcs[2], result;
     JSValue undef = JS_UNDEFINED;
 
     method = JS_GetProperty(ctx, this_val, JS_ATOM_return);
@@ -114965,7 +114965,7 @@ static JSValue js_async_iterator_proto_dispose(JSContext *ctx,
         JS_FreeValue(ctx, exc);
         return p;
     }
-    /* Wrap in Promise.resolve(ret).then(() => undefined) */
+    /* a promise that follows it with undefined. No `then` and no species of the program's is asked. */
     promise = js_promise_resolve(ctx, ctx->promise_ctor, 1, vc(&ret), 0);
     JS_FreeValue(ctx, ret);
     if (JS_IsException(promise))
@@ -114977,7 +114977,16 @@ static JSValue js_async_iterator_proto_dispose(JSContext *ctx,
         return JS_EXCEPTION;
     }
     then_args[0] = undef_fn;
-    result = JS_Invoke(ctx, promise, JS_ATOM_then, 1, vc(then_args));
+    then_args[1] = JS_UNDEFINED;
+    result = js_new_promise_capability(ctx, funcs, ctx->promise_ctor);
+    if (!JS_IsException(result)) {
+        if (perform_promise_then(ctx, promise, vc(then_args), vc(funcs))) {
+            JS_FreeValue(ctx, result);
+            result = JS_EXCEPTION;
+        }
+        JS_FreeValue(ctx, funcs[0]);
+        JS_FreeValue(ctx, funcs[1]);
+    }
     JS_FreeValue(ctx, undef_fn);
     JS_FreeValue(ctx, promise);
     return result;
