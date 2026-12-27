@@ -79940,8 +79940,8 @@ static void eliminate_tdz_checks(JSFunctionDef *s)
         }
     }
 
-    /* the locals whose uninitialized value something can still see */
-    if (s->has_eval_call)
+    /* the locals whose uninitialized value something can still see: a debugger sees all */
+    if (s->has_eval_call || s->has_stops)
         goto done;
     for (i = 0; i < n; i++)
         if (s->vars[i].is_captured)

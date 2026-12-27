@@ -1209,6 +1209,23 @@ TEST_F(DebuggerTest, EvaluatingFromAScopeOn) {
       "ReferenceError: gone is not defined");
 }
 
+// A variable before its declaration is seen as one without a value.
+TEST_F(DebuggerTest, AVariableBeforeItsDeclaration) {
+  TraceState st;
+  JS_SetDebugTraceHandler(ctx_, traceCb, &st);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "within", JS_NewCFunction(ctx_, evalWithin, "within", 3));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(
+      evalToString(
+          "function f() { let r;\n"
+          "  try { r = within(1, 0, 'later') } catch (e) { r = e.name }\n"
+          "  let later = 1; return r + later }\n"
+          "f()"),
+      "ReferenceError1");
+}
+
 // Nothing but the frame holds the object of a constructor that never reads
 // `this`: it is there after the collections of what is evaluated in a pause.
 TEST_F(DebuggerTest, AConstructorPausedKeepsItsObject) {
