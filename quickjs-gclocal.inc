@@ -276,6 +276,13 @@ static void gcl_judge(JSRuntime *rt)
     }
 }
 
+static void gcl_wake(JSRuntime *rt)
+{
+    memset(rt->gcl.way, 0, sizeof(rt->gcl.way));
+    rt->gcl.seen = rt->gcl.found = 0;
+    rt->gcl.notes = true;
+}
+
 /* A search of the whole heap is over, and found much garbage or not. If much, some of it can be found sooner and for less, near suspects. */
 static void gcl_consider(JSRuntime *rt, bool much)
 {
@@ -285,9 +292,7 @@ static void gcl_consider(JSRuntime *rt, bool much)
         rt->gcl.rest--;
         return;
     }
-    memset(rt->gcl.way, 0, sizeof(rt->gcl.way));
-    rt->gcl.seen = rt->gcl.found = 0;
-    rt->gcl.notes = true;
+    gcl_wake(rt);
 }
 
 /* Of what was looked at near suspects less than an eighth was garbage: that costs more than it brings. */
@@ -297,6 +302,7 @@ static void gcl_rest(JSRuntime *rt)
         return;
     if (rt->gcl.found < rt->gcl.seen / 8) {
         rt->gcl.notes = false;
+        rt->gcl.slept = rt->malloc_state.malloc_size;
         rt->gcl.rest = rt->gcl.nap;
         rt->gcl.nap = rt->gcl.nap < 8 ? rt->gcl.nap * 2 + 1 : 15;
         gcl_forget(rt);

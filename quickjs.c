@@ -936,6 +936,7 @@ struct JSRuntime {
         bool notes;                 /* suspects are noticed and searched: only while that finds enough. Else the search of the whole heap is alone */
         bool fixed;                 /* ... and that is not to change */
         uint32_t seen, found;       /* since that began or was last judged: objects looked at, and how many of them were garbage */
+        size_t slept;               /* in use when that ended */
         uint32_t rest, nap;         /* so many searches of the whole heap pass before suspects are noticed again; and the next time */
         uint32_t *seed_at;          /* where the members near each begin */
         uintptr_t *seed;            /* the suspects of this search */

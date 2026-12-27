@@ -498,6 +498,7 @@ static void gcp_table_free(JSRuntime *rt)
 
 /* The search and the freeing go on until the time is over. */
 static void gcl_consider(JSRuntime *rt, bool much);
+static void gcl_wake(JSRuntime *rt);
 static void gcp_step1(JSRuntime *rt)
 {
     uint32_t k = 0;
@@ -768,6 +769,9 @@ static void gcp_in_reconcile(JSRuntime *rt)
     gcl_rest(rt);
     while (rt->gcp.phase >= GCP_FREE && !gcp_over(rt))
         gcp_step(rt);
+    /* the heap grows although little was found: it is tried again, for the garbage may have come since */
+    if (rt->gcl.on && !rt->gcl.notes && !rt->gcl.fixed && rt->malloc_state.malloc_size > rt->gcl.slept + (rt->gcl.slept >> 2) + ((size_t)4 << 20))
+        gcl_wake(rt);
     if (gcp_due(rt))
         gcp_start(rt);
     gcp_note(rt);
