@@ -1026,6 +1026,28 @@ void qjs_cdp_async_task_finished(QJSCDPAgent *agent, const void *task) {
 
 /* ---- scopes and frames ---- */
 
+/* A function holds on to the variables it can still reach: takes the others off, and says if any are left. */
+static bool has_variables(JSContext *ctx, JSValueConst scope) {
+  JSPropertyEnum *names;
+  uint32_t n;
+  bool any = false;
+  if (JS_GetOwnPropertyNames(ctx, &names, &n, scope, JS_GPN_STRING_MASK) < 0) {
+    drop_exception(ctx);
+    return true;
+  }
+  for (uint32_t i = 0; i < n; i++) {
+    JSPropertyDescriptor d;
+    if (JS_GetOwnProperty(ctx, &d, scope, names[i].atom) <= 0) continue;
+    if (JS_IsDebugUnavailable(d.getter)) JS_DeleteProperty(ctx, scope, names[i].atom, 0);
+    else any = true;
+    JS_FreeValue(ctx, d.getter);
+    JS_FreeValue(ctx, d.setter);
+    JS_FreeValue(ctx, d.value);
+  }
+  JS_FreePropertyEnum(ctx, names, n);
+  return any;
+}
+
 /* The scopes of a function or a generator, as an internal property shows them. */
 static JSValue scopes_of(QJSCDPAgent *agent, JSContext *ctx, JSValueConst v) {
   JSDebugScope *scopes;
@@ -1035,6 +1057,10 @@ static JSValue scopes_of(QJSCDPAgent *agent, JSContext *ctx, JSValueConst v) {
   JSValue list = bare_array(ctx);
   uint32_t k = 0;
   for (int i = 0; i < n; i++) {
+    /* the frame of a generator is always there; the objects of the others are the program's own */
+    if (strcmp(scopes[i].kind, "local") != 0 && strcmp(scopes[i].kind, "global") != 0 &&
+        strcmp(scopes[i].kind, "with") != 0 && !has_variables(ctx, scopes[i].object))
+      continue;
     static const struct { const char *kind, *shown; } names[] = {
         {"global", "Global"}, {"local", "Local"}, {"with", "With Block"},
         {"closure", "Closure"}, {"catch", "Catch"}, {"block", "Block"},

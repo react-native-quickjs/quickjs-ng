@@ -47,6 +47,13 @@ export const compared = {
     memory: t => lines(t, l => /^(Leaked|\[\d+\]inArray|keptinglobal)/.test(l), l => l.replace(/(@\d+| \/).*/, "").replace(/^(Leaked×\d+) .*/, "$1").replace(/ \| [\d.]+ kB.*/, "")),
     allocations: t => lines(t, l => /leak/i.test(l), l => l.replace(/^.* kB?[\d.]* ?%? \| (?=[lL]eak)/, "").replace(/^.*% \| (?=[lL]eak)/, "").replace(/^(Leaked×[\d,]+) .*/, "$1")),
     edit: () => "",
+    // the names of node's own objects among the completions, and its frames above the program's
+    frames: t => without(t, /^(set)?Timeout$/, /^    at (Timeout\._onTimeout \()?<anonymous>:1:18\)?$/, /^(ReadableStream|Performance)/).replace(/,\["listOnTimeout.*(?=\])/, "")
+        .replace(" listOnTimeout processTimers", "").replace(/(?<=## completion in outer\nmoved\n)[^]*?(?=\n## )/, ""),
+    objects: t => without(t, /^immutable: false$/, /^(columnNumber|fileName|lineNumber): /, /^\d+: (Module|Global) \{/, /^\[\[ArrayBufferData\]\]: /),
+    maps: t => without(t, /^(set)?Timeout$/),
+    // the name of a module is made in another way by the V8 of node 24
+    wasm: t => without(t, /^(set)?Timeout$/, /^[\d.,]+ ms.* (\(|wasmCalls|twice|wasm-to-js|js-to-wasm)/).replace(/\b[0-9a-f]{7,8}(?=:|$)/gm, "MODULE").replace(/^[\d.,]+ ms.* \| spin/m, "spin"),
     coverage: t => lines(t, l => /program/i.test(l)),
 };
 
@@ -263,5 +270,132 @@ export default {
             say(kind, (await d.see(`T.all("tr.data-grid-data-grid-node").filter(T.shown).map(T.text).map(t => t.replace(/\\n/g, " | ")).join("\\n")`)).split("\n").slice(0, 25).join("\n"));
             await d.shoot(kind.replaceAll(" ", "-"));
         }
+    },
+    // what can be done with a stopped program besides the steps
+    async frames(d, say) {
+        await openProgram(d, 1);
+        await sleep(1000);
+        const place = title => d.see(`T.all(".paused-message, .call-frame-item, .async-header").filter(T.shown).map(T.text).join("\\n")`).then(t => say(title, t));
+        const paused = () => d.until(`T.all(".call-frame-item").filter(T.shown).length > 0`).then(() => sleep(700));
+        const running = () => d.until(`T.all(".call-frame-item").filter(T.shown).length === 0`);
+        const go = async () => { await d.act("debugger.toggle-pause"); await running(); };
+        const model = body => d.see(`(async () => { const { DebuggerModel, TargetManager } = await T.module("core/sdk/sdk.js");
+            const model = TargetManager.TargetManager.instance().rootTarget().model(DebuggerModel.DebuggerModel), frames = model.debuggerPausedDetails()?.callFrames; ${body} })()`);
+        const stop = line => d.see(`T.module("models/breakpoints/breakpoints.js").then(async ({ BreakpointManager }) => { globalThis.point = await BreakpointManager.BreakpointManager.instance().setBreakpoint(code, ${line - 1}, 0, "", true, false, "USER_ACTION"); })`);
+        const clear = () => d.see("point.remove(false)");
+        const select = name => d.click(`T.all(".call-frame-item").filter(T.shown).find(e => T.text(e).startsWith(${JSON.stringify(name)}))`);
+
+        await stop(17);
+        await d.inProgram("setTimeout(() => outer(4), 0)");
+        await paused();
+        for (const name of ["inner", "outer"]) {
+            await d.view("sources"); await select(name); await sleep(300);
+            await d.view("console");
+            for (const text of name === "inner" ? ["n + label", "sum = 50", "this", "arguments.length", "text"] : ["point.length", "n + 1", "inner(2, 'again ')", "moved", "text", "sum"])
+                say(name + " > " + text, await run(d, text));
+            await d.type(name === "inner" ? "lab" : "mov");
+            await d.until(`T.all(".cm-tooltip-autocomplete").length > 0`, 3000).catch(() => {});
+            say("completion in " + name, await d.see(`T.all(".cm-tooltip-autocomplete li").slice(0, 4).map(T.text).join("\\n")`));
+            await closeList(d); await d.key("a", 2); await d.key("Backspace");
+        }
+        await d.view("sources");
+        say("restart is possible", await model(`return JSON.stringify(frames.map(f => [f.functionName, f.canBeRestarted]))`));
+        await model(`await frames[1].restart()`); await sleep(500); await paused(); await place("restarted");
+        await d.act("debugger.toggle-pause"); await sleep(700); await paused(); await place("again at the breakpoint");
+        await clear();
+        await model(`await model.scripts().find(s => s.sourceURL.endsWith("devtools-program.mjs")).rawLocation(17, 4).continueToLocation()`); await sleep(700); await paused(); await place("run to a line");
+        await go();
+
+        // the ignore list: a step does not stop in the function, and its frame is hidden
+        await stop(24);
+        await d.inProgram("setTimeout(() => outer(4), 0)"); await paused();
+        await model(`const s = model.scripts().find(s => s.sourceURL.endsWith("devtools-program.mjs"));
+            await model.agent.invoke_setBlackboxedRanges({ scriptId: s.scriptId, positions: [{ lineNumber: 11, columnNumber: 0 }, { lineNumber: 18, columnNumber: 1 }] })`);
+        await d.act("debugger.step-into"); await sleep(400); await paused(); await place("a step into what is ignored");
+        await model(`const s = model.scripts().find(s => s.sourceURL.endsWith("devtools-program.mjs")); await model.agent.invoke_setBlackboxedRanges({ scriptId: s.scriptId, positions: [] })`);
+        await go(); await clear();
+
+        await d.inProgram("setTimeout(() => { globalThis.end = false; while (!globalThis.end) busyLoop(1000); }, 0)");
+        await sleep(300);
+        await d.act("debugger.toggle-pause"); await paused();
+        say("paused in a loop", await model(`return frames.map(f => f.functionName || "(anonymous)").filter(n => n !== "busyLoop").join(" ")`));
+        await d.view("console"); await run(d, "globalThis.end = true"); await d.view("sources"); await go();
+
+        await stop(17);
+        await d.act("debugger.toggle-breakpoints-active");
+        await d.inProgram("setTimeout(() => { outer(4); console.log('went by'); }, 0)"); await sleep(700);
+        await place("without breakpoints");
+        await d.view("console"); say("without breakpoints", await messages(d).then(t => String(t.includes("went by"))));
+    },
+    // objects that are opened in the console, with what they are asked for only then
+    async objects(d, say) {
+        await d.view("console");
+        const open = async name => {
+            const row = `T.all(".object-properties-section li").filter(T.shown).find(e => T.text(e).replace(/\\n/g, " ").replace(" : ", ": ").startsWith(${JSON.stringify(name)}))`;
+            if (!await d.see(`!!(${row})`)) return false;
+            // the value of an accessor is asked for by a click at its place, everything else opens by its arrow
+            if (name.endsWith("(...)")) await d.click(`T.all(".object-value-calculate-value-button", ${row})[0]`);
+            else await d.click(row, { dx: 10, dy: 6 });
+            await sleep(400);
+            return true;
+        };
+        const show = title => d.see(`T.all(".console-message-wrapper").slice(1).map(T.text).join("\\n").replace(/\\n: ?\\n?/g, ": ")`).then(t => say(title, t));
+        for (const [text, ...inside] of [["new Rich()", "[[Prototype]]: Object", "late: (...)", "list: ", "fn: "], ["new Map([[{ k: 1 }, new Set([5])]])", "0: "],
+            ["({ f: outer, p: Point })", "f: ", "[[Scopes]]", "p: "], ["[Point]", "0: ", "[[Scopes]]"], ["Promise.resolve({ a: 1 })", "[[PromiseResult]]"], ["(function* gen() { yield 1; })()", "[[Prototype]]"],
+            ["new Proxy({ a: 1 }, { get: () => 5 })", "[[Target]]"], ["new Rich().buffer", "[[Uint8Array]]"], ["Object.create({ up: 1 }, { hid: { value: 2 }, acc: { get() { return 3; }, enumerable: true } })", "acc: (...)"],
+            ["new WeakRef(Point)", "[[WeakRefTarget]]"], ["/a(b)/dg"], ["new Date(NaN)"], ["[(() => 1).bind(null, 2)]", "0: ", "[[BoundArgs]]"], ["new String('ab')"]]) {
+            await run(d, text);
+            const root = `T.all(".object-properties-section-root-element").filter(T.shown).at(-1)`;
+            if (await d.see(`!!(${root})`)) await d.click(root, { dx: 10, dy: 6 });
+            await sleep(500);
+            await show(text);
+            for (const name of inside) await open(name) ? await show(text + ", " + name) : say(text, "\nFAILED: no " + name);
+        }
+    },
+    async maps(d, say) {
+        await openProgram(d, 1);
+        await sleep(1000);
+        const find = name => `(await T.module("models/workspace/workspace.js")).Workspace.WorkspaceImpl.instance().uiSourceCodes().find(u => u.url().endsWith(${JSON.stringify(name)}))`;
+        say("sources", await d.see(`(async () => (await T.module("models/workspace/workspace.js")).Workspace.WorkspaceImpl.instance().uiSourceCodes().map(u => u.url().replace(/.*\\//, "")).filter(u => /small|before/.test(u)).sort().join("\\n"))()`));
+        await d.see(`(async () => { const code = ${find("before.js")}; const { BreakpointManager } = await T.module("models/breakpoints/breakpoints.js");
+            globalThis.point = await BreakpointManager.BreakpointManager.instance().setBreakpoint(code, 3, 0, "", true, false, "USER_ACTION"); })()`);
+        await d.inProgram("setTimeout(() => mapped(4), 0)");
+        await d.until(`T.all(".call-frame-item").filter(T.shown).length > 0`); await sleep(1000);
+        say("stopped in what it was made from", await d.see(`[".call-frame-item", ".cm-executionLine", ".scope-chain-sidebar-pane .name-and-value"].map(s => T.all(s).filter(T.shown).map(T.text).join("\\n")).join("\\n-\\n")`));
+        await d.view("console");
+        for (const text of ["doubled", "value + 1"]) say(text, await run(d, text));
+        await d.act("debugger.toggle-pause");
+        for (const [text, regexp] of [["doubled", false], ["class \\w+ \\{", true]])
+            say("search " + text, await d.see(`(async () => { const { DebuggerModel, TargetManager } = await T.module("core/sdk/sdk.js"), r = [];
+                for (const s of TargetManager.TargetManager.instance().rootTarget().model(DebuggerModel.DebuggerModel).scripts()) if (/small|devtools-program/.test(s.sourceURL))
+                    for (const m of await s.searchInContent(${JSON.stringify(text)}, true, ${regexp})) r.push(s.sourceURL.replace(/.*\\//, "") + ":" + m.lineNumber + " " + m.lineContent.slice(0, 60));
+                return r.join("\\n"); })()`));
+    },
+    async wasm(d, say) {
+        await openProgram(d, 1);
+        await sleep(1000);
+        await d.inProgram("loadWasm()"); await sleep(1500);
+        say("sources", await d.see(`(async () => (await T.module("models/workspace/workspace.js")).Workspace.WorkspaceImpl.instance().uiSourceCodes().map(u => u.url()).filter(u => /wasm/.test(u)).join("\\n"))()`));
+        say("text", await d.see(`(async () => { const { Workspace } = await T.module("models/workspace/workspace.js"), { Revealer } = await T.module("core/common/common.js");
+            globalThis.code = Workspace.WorkspaceImpl.instance().uiSourceCodes().find(u => /wasm/.test(u.url()));
+            await Revealer.reveal(code.uiLocation(0, 173)); await new Promise(r => setTimeout(r, 1500)); return T.all(".cm-line").filter(T.shown).map(T.text).filter(l => /func|import|export|call/.test(l)).join("\\n"); })()`));
+        await d.see(`T.module("models/breakpoints/breakpoints.js").then(async ({ BreakpointManager }) => { globalThis.point = await BreakpointManager.BreakpointManager.instance().setBreakpoint(code, 0, 173, "", true, false, "USER_ACTION"); })`);
+        await d.inProgram("setTimeout(() => twice(5), 0)");
+        await d.until(`T.all(".call-frame-item").filter(T.shown).length > 0`).then(() => sleep(1000), e => say("no stop", e.message));
+        say("stopped", await d.see(`[".call-frame-item", ".cm-executionLine", ".scope-chain-sidebar-pane-section-header, .scope-chain-sidebar-pane .name-and-value"].map(s => T.all(s).filter(T.shown).map(T.text).join("\\n")).join("\\n-\\n")`));
+        await d.shoot("wasm-stopped");
+        for (const action of ["debugger.step-over", "debugger.step-into", "debugger.step-out"]) {
+            await d.act(action); await sleep(700);
+            say(action, await d.see(`[".call-frame-item", ".cm-executionLine"].map(s => T.all(s).filter(T.shown).map(T.text).join("\\n")).join("\\n-\\n")`));
+        }
+        await d.see(`point.remove(false)`); await d.act("debugger.toggle-pause"); await sleep(300);
+        await d.view("timeline"); await sleep(1000);
+        await d.act("timeline.toggle-recording"); await sleep(1500);
+        await d.inProgram("wasmCalls(100)"); await sleep(3000);
+        await d.act("timeline.toggle-recording"); await sleep(4000);
+        await d.click(byText(".tabbed-pane-header-tab", "Bottom-up"));
+        await d.click(byText(".tabbed-pane-header-tab", "Bottom-up")); await sleep(500);
+        say("profile", await d.see(`T.all(".timeline-tree-view tr.data-grid-data-grid-node").filter(T.shown).map(e => T.text(e).replace(/\\n/g, " | ")).join("\\n")`));
+        await d.shoot("wasm-profile");
     },
 };
