@@ -15,7 +15,11 @@
  *   snapshots, compiling, installing   quickjs-jit-snap.inc
  *   machine code without optimization  quickjs-jit-base.inc
  */
+#if defined(_WIN32)
+#include "quickjs-jit-win.h"
+#else
 #include <pthread.h>
+#endif
 /* Messages for the developer: a program that ships has none. */
 #define JIT_SAY(...) do { if (QJS_ENV_VARS) fprintf(stderr, __VA_ARGS__); } while (0)
 #include "quickjs-jit-ir.h"
@@ -263,7 +267,7 @@ typedef struct JSJit {
     int mode;
     JSJitMem *mem;
     size_t mem_limit;
-    JSValue (*thunk)(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *argv, uint64_t count, const void *entry);
+    JSValue (JJ_CC *thunk)(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *argv, uint64_t count, const void *entry);
     const void *call_stub, *ctor_stub;
     JSJitHelper helper[JH_COUNT];
     JSString *own;                  /* a string that only a variable has, which a running loop may make longer: jh_own_var; not counted, compared only */
@@ -335,6 +339,7 @@ typedef struct JSJit {
     int rx_busy;
     uint8_t rx_arena_ok;
     uint64_t st_rx, st_opt, st_base, st_fail, st_exit, st_inval, st_bytes, st_ns;
+    int shown;                      /* debug builds: code is made as if a debugger listened */
     int stats, verify, dump, exit_every, in_nat;
     int tick, where;
     FILE *perf;
@@ -347,7 +352,22 @@ typedef struct JSJit {
     pthread_t owner;                /* the thread that runs it */
     struct JSJit *next_all;
     JSJitPair pair[JIT_PAIRS];      /* names made of two others, by a hash of the two */
+#if JS_ENABLE_DEBUGGER
+    struct JSJitWrite *writes;
+#endif
 } JSJit;
+
+#if JS_ENABLE_DEBUGGER
+/* A variable that a debugger wrote while compiled code ran its function. That code is thrown away, so the function goes on in the interpreter when
+   the call it is at returns, and gets the value then. `level`: how deep in the frame the function is, 0 the one that has the frame. */
+typedef struct JSJitWrite {
+    struct JSJitWrite *next;
+    void **fp;
+    uint32_t level, i;
+    int is_arg;
+    JSValue v;
+} JSJitWrite;
+#endif
 
 static void js_jit_set_tab(JSRuntime *rt, JSFunctionBytecode *b);
 static const void *js_jit_plain_tab(const JSFunctionBytecode *b);
@@ -502,6 +522,10 @@ static void js_jit_roots(JSRuntime *rt, JSRegRootFn fn, void *opaque)
     for (x = rt->jit ? rt->jit->vals : NULL; x != NULL; x = x->prev)
         if (x->n)
             fn(opaque, x->v, x->n);
+#if JS_ENABLE_DEBUGGER
+    for (JSJitWrite *d = rt->jit ? rt->jit->writes : NULL; d != NULL; d = d->next)
+        fn(opaque, &d->v, 1);
+#endif
 }
 
 static void jit_cell_seen(void *opaque, JSValue *v, uint32_t n)
@@ -1240,6 +1264,17 @@ static JSValue js_jit_debug_callee(const JSDebugFrame *f)
     return jit_bc_of(v) == f->cb ? v : JS_UNDEFINED;
 }
 
+static void js_jit_invalidate(JSRuntime *rt, void *code);
+
+static uint32_t jit_debug_level(const JSJitCode *co, uint32_t sn)
+{
+    uint32_t n = 0;
+
+    while ((sn = co->snaps[sn].parent) != JN_NONE)
+        n++;
+    return n;
+}
+
 /* Does the function assign to its argument `i`? */
 static bool jit_debug_sets_arg(JSRuntime *rt, const JSFunctionBytecode *b, uint32_t i)
 {
@@ -1298,6 +1333,64 @@ static void js_jit_debug_values(JSRuntime *rt, const JSDebugFrame *f, const JSFu
             out[d] = v;
         }
     }
+    for (const JSJitWrite *d = rt->jit->writes; d != NULL; d = d->next)
+        if (d->fp == f->fp && d->level == jit_debug_level(co, f->pos))
+            out[d->is_arg ? d->i : na + d->i] = d->v;
+}
+
+/* A debugger writes argument or variable `i` of a function that runs in compiled code. `var`: its place in the interpreter's frame under that, or NULL.
+   False: the code keeps no such variable any more. */
+static bool js_jit_debug_write(JSContext *ctx, const JSDebugFrame *f, const JSFunctionBytecode *b, int is_arg, uint32_t i, JSValue *var, JSValueConst value)
+{
+    JSRuntime *rt = ctx->rt;
+    JSJitCode *co = (JSJitCode *)f->co;
+    uint32_t k, level = jit_debug_level(co, f->pos);
+    bool outer = co->snaps[f->pos].parent == JN_NONE, known = false;
+    JSJitWrite *d;
+
+    if (f->vals != JN_NONE) {
+        const uint32_t *w = &co->words[co->snaps[f->vals].first];
+
+        for (k = 0; k < co->snaps[f->vals].n; k++, w += 2) {
+            if (JD_KIND(w[0]) == JD_MORE) {
+                if (JD_IDX2(w[0]) == i && JD_KIND2(w[0]) == (is_arg ? JD_CELLA : JD_CELLV) && JLOC_KIND(w[1]) != JL_GPR && JLOC_KIND(w[1]) != JL_VOBJ) {
+                    set_value(ctx, ((JSVarRef *)JS_VALUE_GET_PTR(jit_loc(co, w[1], f->fp, NULL, NULL, NULL, 0)))->pvalue, js_dup(value));
+                    return true;
+                }
+            } else if (JD_KIND(w[0]) == (is_arg ? JD_ARG : JD_VAR) && JD_IDX(w[0]) == i) {
+                known = true;
+            }
+        }
+    }
+    if (outer && f->cb == NULL && var != NULL) {
+        set_value(ctx, var, js_dup(value));
+        known = true;
+    } else if (outer && f->cb != NULL && is_arg) {
+        known = true;
+    }
+    if (b->vardefs[is_arg ? i : b->arg_count + i].is_captured)
+        return known;
+    if (!known)
+        return false;
+    for (d = rt->jit->writes; d != NULL && !(d->fp == f->fp && d->level == level && d->is_arg == is_arg && d->i == i); d = d->next)
+        ;
+    if (d == NULL) {
+        d = js_malloc_rt(rt, sizeof(*d));
+        if (d == NULL)
+            return false;
+        d->fp = f->fp;
+        d->level = level;
+        d->i = i;
+        d->is_arg = is_arg;
+        d->v = JS_UNDEFINED;
+        d->next = rt->jit->writes;
+        rt->jit->writes = d;
+    }
+    if (outer && f->cb != NULL && is_arg)
+        JIT_ARGS(f->fp)[i] = value;     /* the write keeps it alive as long as the frame is there */
+    set_frame_value(ctx, &d->v, js_dup(value));
+    js_jit_invalidate(rt, co);
+    return true;
 }
 
 static bool js_debug_cleans_up(JSRuntime *rt, const JSFunctionBytecode *b, int pc);
@@ -2129,6 +2222,48 @@ static void jit_state_ctl(JSRegRun *f, uint32_t d, JSValue v)
     }
 }
 
+/* `v`, or what a debugger wrote to the variable in place of it. */
+static inline JSValue jit_written(JSContext *ctx, const JitState *x, const JSJitSnap *s, int is_arg, uint32_t i, JSValue v)
+{
+#if JS_ENABLE_DEBUGGER
+    const JSJitWrite *d = ctx->rt->jit->writes;
+
+    if (unlikely(d != NULL)) {
+        uint32_t level = 0;
+
+        while (&x->co->snaps[x->lv[x->n - 1 - (int)level]] != s)
+            level++;
+        for (; d != NULL; d = d->next)
+            if (d->fp == x->fp && d->level == level && d->is_arg == is_arg && d->i == i)
+                return d->v;
+    }
+#else
+    (void)ctx, (void)x, (void)s, (void)is_arg, (void)i;
+#endif
+    return v;
+}
+
+/* The function whose frame is `fp` has left it. */
+static inline void jit_written_done(JSRuntime *rt, void **fp)
+{
+#if JS_ENABLE_DEBUGGER
+    JSJitWrite **p = &rt->jit->writes, *d;
+
+    while (unlikely((d = *p) != NULL)) {
+        if (d->fp != fp) {
+            p = &d->next;
+            continue;
+        }
+        *p = d->next;
+        JS_FreeValueRT(rt, d->v);
+        js_free_rt(rt, d);
+        p = &rt->jit->writes;
+    }
+#else
+    (void)rt, (void)fp;
+#endif
+}
+
 /* Write what a level's registers, variables and arguments hold into an interpreter frame. `args`: where the arguments of a frame are that
    does not own them; NULL: the frame knows. */
 static void jit_state_regs(JSContext *ctx, const JitState *x, const JSJitSnap *s, JSRegRun *f, uint32_t nvars, JSValue *args)
@@ -2154,9 +2289,10 @@ static void jit_state_regs(JSContext *ctx, const JitState *x, const JSJitSnap *s
         case JD_REG: f->fr[d] = v; break;
         case JD_VAR:
             if (d < nvars)
-                set_value(ctx, &f->var_buf[d], js_dup(v));
+                set_value(ctx, &f->var_buf[d], js_dup(jit_written(ctx, x, s, 0, d, v)));
             break;
         default:
+            v = jit_written(ctx, x, s, 1, d, v);
             if (args == JIT_ARGS_DONE)
                 ;
             else if (args)
@@ -2382,7 +2518,7 @@ static JSValue jit_run_record(JSContext *ctx, JitState *x, int n, JSValue *args,
         args += na;
         for (i = 0; i < (int)s->n; i++, w += 2)
             if (JD_KIND(w[0]) == JD_ARG)
-                av[JD_IDX(w[0])] = ST_VAL(x, w[1]);
+                av[JD_IDX(w[0])] = jit_written(ctx, x, s, 1, JD_IDX(w[0]), ST_VAL(x, w[1]));
     }
     slots = regvm_args_borrowable(b, na) ? 0 : na;
     if ((b->regvm_pic == NULL && b->regvm_pic_count != 0 && regvm_pic_ensure(rt, b) == NULL) ||
@@ -2572,11 +2708,12 @@ static uint32_t jit_exit_no(const JSJitCode *co, void **fp, const uint8_t *from,
 }
 
 /* Compiled code cannot go on. `regs` is what the registers held. */
-static JSValue js_jit_exit(JSContext *ctx, JSJitRegs *regs, void **fp, const uint8_t *from, void **sp)
+static JSValue JJ_CC js_jit_exit(JSContext *ctx, JSJitRegs *regs, void **fp, const uint8_t *from, void **sp)
 {
     JSJitCode *co = (JSJitCode *)fp[-1];
     JSJitExit *q = &co->exits[jit_exit_no(co, fp, from, sp)];
     JitState x;
+    JSValue ret;
     uint32_t nargs;
 
     x.co = co;
@@ -2584,7 +2721,9 @@ static JSValue js_jit_exit(JSContext *ctx, JSJitRegs *regs, void **fp, const uin
     x.regs = regs;
     nargs = jit_state_levels(&x, q->snap);
     ctx->rt->jit->st_exit++;
-    return jit_state_run(ctx, &x, nargs, q);
+    ret = jit_state_run(ctx, &x, nargs, q);
+    jit_written_done(ctx->rt, fp);
+    return ret;
 }
 
 /* Has the level anything open that an exception does not simply pass? */
@@ -2601,12 +2740,13 @@ static int jit_level_catches(const JSJitCode *co, const JSJitSnap *s)
 
 /* A helper returned an exception. Where a handler or an open iterator may be concerned, the state was saved at the call: the function that
    has it gets its frame, and the interpreter's unwinding does the rest. */
-static JSValue js_jit_throw(JSContext *ctx, void **fp)
+static JSValue JJ_CC js_jit_throw(JSContext *ctx, void **fp)
 {
     JSRuntime *rt = ctx->rt;
     JSJitCode *co = (JSJitCode *)fp[-1];
     const JSJitSite *t = &co->sites[(uint32_t)(uintptr_t)fp[-2]];
     JitState x;
+    JSValue ret;
     uint32_t nargs = 0;
     int k;
 
@@ -2614,7 +2754,8 @@ static JSValue js_jit_throw(JSContext *ctx, void **fp)
     if (JS_THROW_SEEN(rt))
         build_backtrace(ctx, rt->current_exception, JS_UNDEFINED, NULL, 0, 0, 0);
     js_debug_throw(ctx);
-    if (t->snap == JN_NONE) {
+    if (t->snap == JN_NONE || (co->snaps[t->snap].flags & JSF_SHOWN)) {
+        jit_written_done(rt, fp);
         if (co->framed) {
             uint32_t sn = t->bt;
 
@@ -2631,12 +2772,16 @@ static JSValue js_jit_throw(JSContext *ctx, void **fp)
     nargs = jit_state_levels(&x, t->snap);
     for (k = 0; k < x.n - 1 && !jit_level_catches(co, &co->snaps[x.lv[k]]); k++)
         ;
-    if (!co->framed && !jit_level_catches(co, &co->snaps[x.lv[k]]))
+    if (!co->framed && !jit_level_catches(co, &co->snaps[x.lv[k]])) {
+        jit_written_done(rt, fp);
         return JS_EXCEPTION;
+    }
     x.n -= k;
     memmove(x.lv, x.lv + k, (size_t)x.n * sizeof(x.lv[0]));
     x.thrown = 1;
-    return jit_state_run(ctx, &x, nargs, NULL);
+    ret = jit_state_run(ctx, &x, nargs, NULL);
+    jit_written_done(rt, fp);
+    return ret;
 }
 
 /* ---- optimized code on an interpreter's frame ---- */
@@ -3328,6 +3473,26 @@ static void js_jit_invalidate_kind(JSRuntime *rt, int uses)
     }
     rt->jit->log_why = NULL;
 }
+
+#if JS_ENABLE_DEBUGGER
+/* The first debugger of the context comes. Code made before does not stop at `debugger`, and its calls do not say where the variables are. */
+static void js_jit_debugger(JSContext *ctx)
+{
+    JSRuntime *rt = ctx->rt;
+    struct list_head *el, *el1;
+
+    if (rt->jit == NULL)
+        return;
+    rt->jit->log_why = "debugger";
+    list_for_each_safe(el, el1, &rt->jit->codes) {
+        JSJitCode *co = list_entry(el, JSJitCode, link);
+
+        if (co->b->realm == ctx)        /* what is built into it is of the same context */
+            js_jit_invalidate(rt, co);
+    }
+    rt->jit->log_why = NULL;
+}
+#endif
 
 /* See js_gv_obj_changes. p: NULL for all global objects. */
 static void js_jit_global_changed(JSRuntime *rt, JSObject *p, JSAtom atom)

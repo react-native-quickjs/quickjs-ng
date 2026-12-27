@@ -1,6 +1,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <stddef.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -4411,20 +4412,115 @@ static void optimized_loops(void)
     }
 }
 
+/* The memory of a host that has 45 MB for shared buffers. */
+static size_t shared_used;
+
+static void *shared_alloc(void *opaque, size_t size)
+{
+    size_t *p;
+
+    if (shared_used + size > 45 << 20 || !(p = malloc(size + 16)))
+        return NULL;
+    shared_used += *p = size;
+    return (char *)p + 16;
+}
+
+static void shared_free(void *opaque, void *ptr)
+{
+    size_t *p = (size_t *)((char *)ptr - 16);
+
+    shared_used -= *p;
+    free(p);
+}
+
 /* A buffer gets the memory of those that only garbage in cycles refers to before the program is told that there is none. */
 static void buffers_after_garbage(void)
 {
-    static const char src[] = "let n = 0; for (let i = 0; i < 40; i++) { const o = { b: new ArrayBuffer(3 << 20) }; o.o = o; n += o.b.byteLength >> 20; } n";
+    static const char *const make[] = {
+        "new ArrayBuffer(17 << 20)",
+        "new ArrayBuffer(1).transfer(17 << 20)",
+        "(b => (b.resize(17 << 20), b))(new ArrayBuffer(1, { maxByteLength: 17 << 20 }))",
+        "new SharedArrayBuffer(17 << 20)",
+    };
+    JSSharedArrayBufferFunctions sf = { .sab_alloc = shared_alloc, .sab_free = shared_free };
+    size_t i;
+
+    for (i = 0; i < sizeof(make) / sizeof(make[0]); i++) {
+        JSRuntime *rt = JS_NewRuntime();
+        JSContext *ctx = JS_NewContext(rt);
+        char src[300];
+        int32_t n;
+        JSValue v;
+
+        JS_SetSharedArrayBufferFunctions(rt, &sf);
+        JS_SetMemoryLimit(rt, 45 << 20);    /* two fit: that of the last turn can still be in a register */
+        JS_SetGCThreshold(rt, 256 << 20);
+        snprintf(src, sizeof(src), "let n = 0; for (let i = 0; i < 10; i++) { const o = { b: %s }; o.o = o; n += o.b.byteLength >> 20; } n", make[i]);
+        v = JS_Eval(ctx, src, strlen(src), "<buffers>", 0);
+        if (JS_IsException(v))
+            fprintf(stderr, "no memory for %s\n", make[i]);
+        assert(!JS_IsException(v));
+        assert(!JS_ToInt32(ctx, &n, v) && n == 170);
+        JS_FreeValue(ctx, v);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        assert(shared_used == 0);
+    }
+}
+
+static size_t counted(JSRuntime *rt)
+{
+    JSMemoryUsage u;
+
+    JS_ComputeMemoryUsage(rt, &u);
+    return u.malloc_size;
+}
+
+/* A block of several MB counts for what was taken for it, the same when it is made, gets another size and is freed. */
+static void large_blocks_counted(void)
+{
+    static const uint32_t kb[] = { 3 << 10, 3500, 5 << 10, 7 << 10, 9 << 10, 5 << 10, 4500, 3 << 10, 1 << 10, 3 << 10, 64, 4 << 10, 10 << 10, 20 << 10, 15 << 10, 11 << 10,
+                                   17 << 10, 2047, 2048, 2049, 16 << 10, 16385, 1, 6 << 10 };
     JSRuntime *rt = JS_NewRuntime();
-    JSContext *ctx = JS_NewContext(rt);
-    int32_t n;
+    JSContext *ctx;
+    uint8_t *many[8], *p;
+    size_t start, before, size, had, i, k;
     JSValue v;
 
-    JS_SetMemoryLimit(rt, 8 << 20);
-    JS_SetGCThreshold(rt, 64 << 20);
-    v = JS_Eval(ctx, src, strlen(src), "<buffers>", 0);
+    start = counted(rt);
+    for (i = 0; i < 8; i++)                     /* enough for the runtime to use huge pages */
+        assert((many[i] = js_malloc_rt(rt, 100 << 10)));
+    before = counted(rt);
+    for (k = 0; k < 2; k++) {
+        size = 3 << 20;
+        p = k ? js_mallocz_rt(rt, size) : js_malloc_rt(rt, size);
+        assert(p);
+        for (i = 0; i < sizeof(kb) / sizeof(kb[0]); i++) {
+            size_t usable = js_malloc_usable_size_rt(rt, p);
+
+            assert(usable >= size && usable < size + (2 << 20) + 4096);
+            assert(counted(rt) - before >= usable && counted(rt) - before <= usable + 64);
+            memset(p, (int)i + 1, usable);      /* all of it is there */
+            had = size;
+            size = (size_t)kb[i] << 10;
+            assert((p = js_realloc_rt(rt, p, size)));
+            if (had > size)
+                had = size;
+            assert(p[0] == i + 1 && p[had / 2] == i + 1 && p[had - 1] == i + 1);
+        }
+        js_free_rt(rt, p);
+        assert(counted(rt) == before);
+    }
+    for (i = 0; i < 8; i++)
+        js_free_rt(rt, many[i]);
+    assert(counted(rt) == start);
+
+    ctx = JS_NewContext(rt);
+    JS_FreeValue(ctx, JS_Eval(ctx, "globalThis.a = []; for (let i = 0; i < 8; i++) a.push(new ArrayBuffer(100 << 10)); a = 0", 88, "<large>", 0));
+    JS_RunGC(rt);
+    JS_SetMemoryLimit(rt, counted(rt) + (9 << 19));     /* 4.5 MB more: a string of 3 MB fits, and what comes after it */
+    v = JS_Eval(ctx, "let s = 'x'.repeat(3 << 20); let o = []; for (let i = 0; i < 100; i++) o.push({ i }); s.length + o.length", 105, "<large>", 0);
     assert(!JS_IsException(v));
-    assert(!JS_ToInt32(ctx, &n, v) && n == 120);
     JS_FreeValue(ctx, v);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
@@ -4435,6 +4531,7 @@ int main(void)
     native_fields();
     optimized_loops();
     buffers_after_garbage();
+    large_blocks_counted();
     cfunctions();
     sync_call();
 #if JS_ENABLE_DEBUGGER

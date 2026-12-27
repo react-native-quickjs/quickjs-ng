@@ -18,10 +18,20 @@
  * to one build of the engine: helpers and offsets are numbers in it. Whoever can write it can run code in the process: it has to be as safe as
  * the program.
  */
+#if defined(_WIN32)
+#include "quickjs-jit-win.h"
+#define open(...)   jwin_open(__VA_ARGS__, 0)
+#define pread       jwin_pread
+#define pwrite      jwin_pwrite
+#define ftruncate   _chsize_s
+#define IM_RENAME   jwin_rename
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#define IM_RENAME   rename
+#endif
 #include "quickjs-jit-rx.h"
 
 #define IM_MAGIC "QJSAOTI2"           /* jit/unit.mjs asks for the same */
@@ -79,7 +89,8 @@ typedef struct JSImPiece {
     int32_t save_at;     /* raw_len: of the record when it is unpacked */
 } JSImPiece;
 #define IM_PUT_EPOCH 1              /* flags: the code relies on what stores do to shapes, */
-#define IM_ITER 2                   /* on the engine's array iterator */
+#define IM_ITER 2                   /* on the engine's array iterator, */
+#define IM_TA_PUT 4                 /* on there being no buffer that cannot be written */
 
 /* A regexp's matcher, for subjects of one kind. Its record, packed: what each entry of its table is, a helper or IM_RX_DATA; where each label is in the
    code; its data behind the addresses of the labels, with the program it was made from. */

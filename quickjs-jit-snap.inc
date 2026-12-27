@@ -1589,7 +1589,8 @@ static void take_fast(JSContext *ctx, JSJitJob *job, const JSObject *p, JJCallee
     if (in->fasts == NULL && (in->fasts = jj_alloc(&in->arena, JJ_MAX_FAST * sizeof(JJFast))) == NULL)
         return;
     c->fast = (uint16_t)in->nfasts;
-    for (i = 0; i < fn->n_fast && in->nfasts < JJ_MAX_FAST; i++) {
+    /* on Windows C counts integers and doubles together to say where they go: the ordinary call is made */
+    for (i = 0; i < fn->n_fast && in->nfasts < JJ_MAX_FAST && !JJ_HOST_STUB; i++) {
         const QJSFastFn *q = &fn->fast[i];
         JJFast *f = &in->fasts[in->nfasts];
         uint32_t ng = 0, nf = 0, ns = 0;
@@ -2149,6 +2150,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     job->globals = 0;
     in->lay = &job->lay;
     in->ctx = ctx;
+    in->debug = J->shown || JS_DEBUG_THROWS(ctx) || JS_DEBUG_STOPS(ctx);
     in->osr_pc = framed ? pc : JJ_NO_OSR;
     in->global_obj = JS_VALUE_GET_OBJ(ctx->global_obj);
     in->array_shape = take_shape(ctx, job, ctx->array_shape);
@@ -2229,10 +2231,14 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
 
 static uint64_t jit_now(void)
 {
+#if defined(_WIN32)
+    return jwin_now();
+#else
     struct timespec t;
 
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+#endif
 }
 
 static void js_jit_run_job(JSJitJob *job)
@@ -2524,7 +2530,7 @@ static void jit_failed(JSRuntime *rt, JSJitCode *co, const char *why)
 
     J->st_fail++;
 #if QJS_JIT_DEBUG
-    if (J->verify && why != NULL && !strcmp(why, "code size or memory"))
+    if (J->verify && why != NULL && !strcmp(why, "code size"))
         abort();                        /* nothing in the program is a reason for that: it would only be slow, and nobody would know */
 #endif
     if (J->stats > 1) {

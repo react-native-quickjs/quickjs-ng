@@ -1140,7 +1140,7 @@ static int im_make(JSImSave *K, JSFunctionBytecode *b, uint32_t pc, int framed, 
             m->h.node = b->jit_no - 1;
             m->h.pc = pc;
             m->h.framed = (uint32_t)framed;
-            m->h.flags = (o->uses_put_epoch ? IM_PUT_EPOCH : 0) | (o->uses_iter ? IM_ITER : 0);
+            m->h.flags = (o->uses_put_epoch ? IM_PUT_EPOCH : 0) | (o->uses_iter ? IM_ITER : 0) | (o->uses_ta_put ? IM_TA_PUT : 0);
             m->h.code_len = o->code_len;
             m->h.frame_size = o->frame_size;
             m->h.exits_at = o->at_exits;
@@ -1499,7 +1499,7 @@ static int im_write(JSImSave *K)
         ok = fd >= 0 && pwrite(fd, w.p, w.n, 0) == (ssize_t)w.n && pwrite(fd, code, h.ncode, (off_t)h.code_off) == (ssize_t)h.ncode &&
              ftruncate(fd, (off_t)(h.code_off + h.ncode)) == 0;
         if (fd >= 0)
-            ok = close(fd) == 0 && ok && rename(tmp, K->out) == 0;
+            ok = close(fd) == 0 && ok && IM_RENAME(tmp, K->out) == 0;
         if (!ok && fd >= 0)
             unlink(tmp);
         if (ok && (K->links || js_env("QJS_JIT_UNIT") != NULL))
