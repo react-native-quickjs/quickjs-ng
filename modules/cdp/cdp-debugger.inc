@@ -606,7 +606,8 @@ static void describe_text(QJSCDPAgent *agent, Script *k, const JSDebugScript *in
   measure_script(k);
 }
 
-/* A module has the bytes of one that the frontend knows: V8 tells of that one again. */
+/* A new script stops before its first statement for a session that has asked for this, for all scripts or for those with a source map, unless
+   all of it is in a black box. */
 static void instrument(Session *s, Script *k) {
   if (k->failed || k->instrumented || !s->instrumentation ||
       !(s->instrumentation & 1 || *k->map_url) ||
@@ -617,6 +618,7 @@ static void instrument(Session *s, Script *k) {
   update_armed(s->agent);
 }
 
+/* A module has the bytes of one that the frontend knows: V8 tells of that one again. */
 static bool on_known_wasm(QJSCDPAgent *agent, const Context *c, const JSDebugScript *info) {
   for (int i = 0; i < agent->nscripts; i++) {
     Script *k = agent->scripts[i];
