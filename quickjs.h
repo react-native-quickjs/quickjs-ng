@@ -1199,7 +1199,9 @@ JS_EXTERN void JS_FreeDebugScopes(JSContext *ctx, JSDebugScope *scopes, int coun
 JS_EXTERN int JS_SetDebugScopeVariable(JSContext *ctx, int level, JSValueConst func, int scope, const char *name, JSValue value);
 /* JS_EvalInStackFrame() with only the scopes from number `scope` on. */
 JS_EXTERN JSValue JS_EvalInDebugScope(JSContext *ctx, int level, int scope, const char *input, size_t input_len, const char *filename);
-/* The number of the script that is compiled next. Returns the one that it would have had. For a debugger that compiles something of its own. */
+/* The number of the script that is compiled next. Returns the one that it would have had. For a debugger that compiles something of its own: such
+   scripts have numbers from JS_DEBUG_OWN_SCRIPTS on, and JS_GetDebugStackPlace() knows nothing of them. */
+#define JS_DEBUG_OWN_SCRIPTS 0x80000000u
 JS_EXTERN uint32_t JS_SetNextScriptId(JSRuntime *rt, uint32_t id);
 /* `this` of the frame; no script gets a number for it. */
 JS_EXTERN JSValue JS_GetDebugThis(JSContext *ctx, int level);

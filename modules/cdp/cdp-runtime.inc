@@ -269,11 +269,10 @@ static const char *script_url(QJSCDPAgent *agent, const Script *script) {
 }
 
 /* What the agent compiles for itself is hidden from the sessions, and has numbers far from those of the program's scripts. */
-#define FIRST_HIDDEN_SCRIPT 0x80000000u
 static void hide_scripts(QJSCDPAgent *agent) {
   if (agent->hidden_scripts++) return;
-  if (agent->next_hidden_id < FIRST_HIDDEN_SCRIPT || agent->next_hidden_id > 0xf0000000u)
-    agent->next_hidden_id = FIRST_HIDDEN_SCRIPT;
+  if (agent->next_hidden_id < JS_DEBUG_OWN_SCRIPTS || agent->next_hidden_id > 0xf0000000u)
+    agent->next_hidden_id = JS_DEBUG_OWN_SCRIPTS;
   agent->shown_id = JS_SetNextScriptId(agent->rt, agent->next_hidden_id);
 }
 

@@ -540,6 +540,31 @@ TEST_F(CDPWaitTest, ABreakpointInTheScriptAfterAPause) {
   EXPECT_EQ(pauses(), 2);
 }
 
+// The agent compiles an older script again to find the places for a breakpoint:
+// scripts that come later still count their lines from the start of their text.
+TEST_F(CDPWaitTest, ABreakpointInAnOldScriptLeavesThePlacesOfLaterOnes) {
+  const auto at10 = [&](const std::string &text) {
+    JSEvalOptions o = {};
+    o.version = JS_EVAL_OPTIONS_VERSION;
+    o.eval_flags = JS_EVAL_TYPE_GLOBAL;
+    o.filename = "page.html";
+    o.line_num = 10;
+    JS_FreeValue(ctx_, JS_Eval2(ctx_, text.c_str(), text.size(), &o));
+  };
+  at10("var old = 1;\n//# sourceURL=old.js");
+  send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"old.js","lineNumber":9}})J");
+  ASSERT_NE(find(R"J("id":2)J").find("scriptId"), std::string::npos);
+  for (int i = 0; i < 4; i++) {
+    sent_.clear();
+    at10("debugger;\n//# sourceURL=later" + std::to_string(i) + ".js");
+    const std::string paused = find("Debugger.paused");
+    const size_t at = paused.find(R"J("location":{)J");
+    ASSERT_NE(at, std::string::npos);
+    EXPECT_NE(paused.find(R"J("lineNumber":0,)J", at), std::string::npos)
+        << paused.substr(at, 80);
+  }
+}
+
 // A compiled script stops once where a breakpoint is on the statement.
 TEST_F(CDPWaitTest, ABreakpointOnTheStatementDebuggerOfACompiledScript) {
   QJSCDPSession *s = qjs_cdp_connect(agent_, 0, this, nullptr, true);

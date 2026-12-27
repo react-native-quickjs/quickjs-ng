@@ -7554,7 +7554,8 @@ static void js_debug_drop_starts(JSRuntime *rt)
 
 static void js_debug_note_start(JSRuntime *rt, uint32_t id, int line, int col)
 {
-    if (line <= 1 && col <= 1)
+    /* the numbers of a debugger's own scripts are not in the order in which scripts are made, and nobody asks for their places */
+    if ((line <= 1 && col <= 1) || id >= JS_DEBUG_OWN_SCRIPTS)
         return;
     if (rt->debug_nstarts == rt->debug_starts_size) {
         /* during an evaluation without side effects the lists do not have everything */
