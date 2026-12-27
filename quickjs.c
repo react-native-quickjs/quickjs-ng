@@ -71825,6 +71825,7 @@ static int emit_for_await_step(JSParseState *s, int label_throw)
     emit_op(s, OP_call_method);
     emit_u16(s, 0);
     /* get the result of the promise */
+    JS_STOP_SUSPEND(s, s->expr_line, s->expr_col);
     emit_op(s, OP_await);
     /* unwrap the value and done values */
     emit_op(s, OP_iterator_get_value_done);
@@ -72207,6 +72208,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
         emit_op(s, OP_drop);
         emit_op(s, OP_undefined);
         emit_label(s, label_step);
+        JS_EXPR_AT(s, target_line, target_col); /* where it waits: at the variable of the loop */
         label_exhausted = emit_for_await_step(s, label_throw);
         emit_goto(s, OP_goto, label_next);
 
