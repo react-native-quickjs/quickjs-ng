@@ -128882,9 +128882,16 @@ static JSValue js_sync_dispose_wrapper(JSContext *ctx, JSValueConst this_val,
                                        int magic, JSValueConst *func_data)
 {
     JSValueConst method = func_data[0];
-    JSValue ret = JS_Call(ctx, method, this_val, 0, NULL);
-    if (JS_IsException(ret))
-        return JS_EXCEPTION;
+    JSValue ret = JS_Call(ctx, method, this_val, 0, NULL), error;
+    if (JS_IsException(ret)) {
+        /* it is awaited as the promise that an asynchronous method would give */
+        if (JS_IsUncatchableError(ctx->rt->current_exception))
+            return JS_EXCEPTION;
+        error = JS_GetException(ctx);
+        ret = js_promise_resolve(ctx, ctx->promise_ctor, 1, vc(&error), /*is_reject*/1);
+        JS_FreeValue(ctx, error);
+        return ret;
+    }
     JS_FreeValue(ctx, ret);
     return JS_UNDEFINED;
 }
@@ -129078,8 +129085,7 @@ static JSValue js_disposable_stack_defer(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
-/* Simple .then handler that discards its argument and returns undefined;
-   used to normalize the chain's resolved value after all disposals. */
+/* A handler for then() that drops what it gets. */
 static JSValue js_async_dispose_to_undef(JSContext *ctx, JSValueConst this_val,
                                          int argc, JSValueConst *argv,
                                          int magic, JSValueConst *func_data)
@@ -129087,91 +129093,111 @@ static JSValue js_async_dispose_to_undef(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
-static JSValue js_async_dispose_rethrow(JSContext *ctx, JSValueConst this_val,
-                                        int argc, JSValueConst *argv,
-                                        int magic, JSValueConst *func_data)
+enum {
+    JS_DISPOSE_FAILED = 1,  /* `error` is what was thrown */
+    JS_DISPOSE_EMPTY = 2,   /* there was a resource that is null or undefined */
+    JS_DISPOSE_AWAITED = 4,
+    JS_DISPOSE_REJECTED = 8, /* of the function that goes on: what was awaited is rejected */
+};
+
+static JSValue js_async_dispose_go_on(JSContext *ctx, JSValueConst this_val,
+                                      int argc, JSValueConst *argv,
+                                      int magic, JSValueConst *func_data);
+
+/* DisposeResources for the resources that `stack` still has, up to the next Await or to the end, where the promise of disposeAsync is settled
+   with its functions. `error` is freed. */
+static int js_async_dispose_run(JSContext *ctx, JSValueConst stack, JSValueConst *resolving_funcs, JSValue error, int state)
 {
-    JSValue prev_err = js_dup(func_data[0]);
-    if (magic == 0) {
-        return JS_Throw(ctx, prev_err);
-    } else {
-        JSValue se = js_new_suppressed_error(ctx, argv[0], prev_err);
-        JS_FreeValue(ctx, prev_err);
-        if (JS_IsException(se))
-            return JS_EXCEPTION;
-        return JS_Throw(ctx, se);
+    JSDisposableStack *s = JS_GetOpaque(stack, JS_CLASS_ASYNC_DISPOSABLE_STACK);
+    JSValueConst data[4], none[2] = { JS_UNDEFINED, JS_UNDEFINED };
+    JSValue ret, promise, funcs[2], e;
+    int res;
+
+    for (;;) {
+        ret = JS_UNDEFINED;
+        if (s->resource_count > 0) {
+            JSDisposableResource r = s->resources[--s->resource_count];
+
+            if (JS_IsUndefined(r.method)) {
+                state |= JS_DISPOSE_EMPTY;
+                continue;
+            }
+            if (r.hint == JS_DISPOSE_HINT_ADOPT)
+                ret = JS_Call(ctx, r.method, JS_UNDEFINED, 1, vc(&r.value));
+            else
+                ret = JS_Call(ctx, r.method, r.hint == JS_DISPOSE_HINT_DEFER ? JS_UNDEFINED : r.value, 0, NULL);
+            JS_FreeValue(ctx, r.value);
+            JS_FreeValue(ctx, r.method);
+        } else if ((state & (JS_DISPOSE_EMPTY | JS_DISPOSE_AWAITED)) != JS_DISPOSE_EMPTY) {
+            break;
+        }
+        if (!JS_IsException(ret)) {
+            state |= JS_DISPOSE_AWAITED;
+            promise = js_promise_resolve(ctx, ctx->promise_ctor, 1, vc(&ret), /*is_reject*/0);
+            JS_FreeValue(ctx, ret);
+            if (!JS_IsException(promise)) {
+                data[0] = stack;
+                data[1] = resolving_funcs[0];
+                data[2] = resolving_funcs[1];
+                data[3] = error;
+                funcs[0] = JS_NewCFunctionData(ctx, js_async_dispose_go_on, 1, state, 4, data);
+                funcs[1] = JS_NewCFunctionData(ctx, js_async_dispose_go_on, 1, state | JS_DISPOSE_REJECTED, 4, data);
+                res = -1;
+                if (!JS_IsException(funcs[0]) && !JS_IsException(funcs[1]))
+                    res = perform_promise_then(ctx, promise, vc(funcs), none);
+                JS_FreeValue(ctx, funcs[0]);
+                JS_FreeValue(ctx, funcs[1]);
+                JS_FreeValue(ctx, promise);
+                if (res == 0) {
+                    JS_FreeValue(ctx, error);
+                    return 0;
+                }
+            }
+        }
+        if (JS_IsUncatchableError(ctx->rt->current_exception)) {
+            JS_FreeValue(ctx, error);
+            return -1;
+        }
+        e = JS_GetException(ctx);
+        if (state & JS_DISPOSE_FAILED) {
+            ret = js_new_suppressed_error(ctx, e, error);
+            JS_FreeValue(ctx, e);
+            JS_FreeValue(ctx, error);
+            e = JS_IsException(ret) ? JS_GetException(ctx) : ret;
+        }
+        error = e;
+        state |= JS_DISPOSE_FAILED;
     }
+    ret = JS_Call(ctx, resolving_funcs[state & JS_DISPOSE_FAILED ? 1 : 0], JS_UNDEFINED, 1, vc(&error));
+    JS_FreeValue(ctx, error);
+    if (JS_IsException(ret))
+        return -1;
+    JS_FreeValue(ctx, ret);
+    return 0;
 }
 
-static JSValue js_async_dispose_step(JSContext *ctx, JSValueConst this_val,
-                                     int argc, JSValueConst *argv,
-                                     int magic, JSValueConst *func_data)
+/* What was awaited is settled. */
+static JSValue js_async_dispose_go_on(JSContext *ctx, JSValueConst this_val,
+                                      int argc, JSValueConst *argv,
+                                      int magic, JSValueConst *func_data)
 {
-    JSValueConst value = func_data[0];
-    JSValueConst method = func_data[1];
-    int hint = JS_VALUE_GET_INT(func_data[2]);
-    bool has_prev_err = (magic == 1);
-    JSValue ret;
+    JSValue error = js_dup(func_data[3]);
+    int state = magic & ~JS_DISPOSE_REJECTED;
 
-    if (JS_IsUndefined(method)) {
-        /* null/undefined resource on async stack: Await(undefined) */
-        if (has_prev_err)
-            return JS_Throw(ctx, js_dup(argv[0]));
-        return JS_UNDEFINED;
-    }
+    if (magic & JS_DISPOSE_REJECTED) {
+        if (state & JS_DISPOSE_FAILED) {
+            JSValue e = js_new_suppressed_error(ctx, argv[0], error);
 
-    switch (hint) {
-    case JS_DISPOSE_HINT_ADOPT:
-        ret = JS_Call(ctx, method, JS_UNDEFINED, 1, &value);
-        break;
-    case JS_DISPOSE_HINT_DEFER:
-        ret = JS_Call(ctx, method, JS_UNDEFINED, 0, NULL);
-        break;
-    default:
-        ret = JS_Call(ctx, method, value, 0, NULL);
-        break;
-    }
-
-    if (JS_IsException(ret)) {
-        JSValue new_err = JS_GetException(ctx);
-        if (has_prev_err) {
-            JSValue se = js_new_suppressed_error(ctx, new_err, argv[0]);
-            JS_FreeValue(ctx, new_err);
-            if (JS_IsException(se))
-                return JS_EXCEPTION;
-            return JS_Throw(ctx, se);
+            JS_FreeValue(ctx, error);
+            error = JS_IsException(e) ? JS_GetException(ctx) : e;
+        } else {
+            error = js_dup(argv[0]);
         }
-        return JS_Throw(ctx, new_err);
+        state |= JS_DISPOSE_FAILED;
     }
-
-    if (!has_prev_err) {
-        /* Propagate method result; next .then awaits it */
-        return ret;
-    }
-
-    /* Await ret, then rethrow the stored error (possibly wrapped) */
-    {
-        JSValueConst prev_err = argv[0];
-        JSValue ret_promise, resolve_fn, reject_fn, then_args[2], result;
-        ret_promise = js_promise_resolve(ctx, ctx->promise_ctor, 1, vc(&ret), 0);
-        JS_FreeValue(ctx, ret);
-        if (JS_IsException(ret_promise))
-            return JS_EXCEPTION;
-        resolve_fn = JS_NewCFunctionData(ctx, js_async_dispose_rethrow, 0, 0,
-                                         1, &prev_err);
-        reject_fn = JS_NewCFunctionData(ctx, js_async_dispose_rethrow, 1, 1,
-                                        1, &prev_err);
-        then_args[0] = resolve_fn;
-        then_args[1] = reject_fn;
-        if (JS_IsException(resolve_fn) || JS_IsException(reject_fn))
-            result = JS_EXCEPTION;
-        else
-            result = JS_Invoke(ctx, ret_promise, JS_ATOM_then, 2, vc(then_args));
-        JS_FreeValue(ctx, resolve_fn);
-        JS_FreeValue(ctx, reject_fn);
-        JS_FreeValue(ctx, ret_promise);
-        return result;
-    }
+    if (js_async_dispose_run(ctx, func_data[0], &func_data[1], error, state))
+        return JS_EXCEPTION;
+    return JS_UNDEFINED;
 }
 
 static JSValue js_disposable_stack_dispose(JSContext *ctx,
@@ -129202,131 +129228,21 @@ static JSValue js_disposable_stack_dispose(JSContext *ctx,
         return JS_UNDEFINED;
     }
     if (class_id == JS_CLASS_ASYNC_DISPOSABLE_STACK) {
-        /* Per spec DisposeResources: iterate resources in LIFO order and
-           for each do Call + Await. The first Call happens synchronously
-           inside disposeAsync(); subsequent Calls fire in microtasks via a
-           Promise.then() chain so that each call sees the previous
-           dispose's promise already settled. */
-        int i, count = s->resource_count;
-        JSValue chain, undef, ret;
+        JSValue promise, resolving_funcs[2];
+        int res;
 
+        promise = JS_NewPromiseCapability(ctx, resolving_funcs);
+        if (JS_IsException(promise))
+            return JS_EXCEPTION;
         s->disposed = true;
-
-        /* First (top-of-stack) resource: synchronous Call. */
-        undef = JS_UNDEFINED;
-        i = count - 1;
-        if (i < 0) {
-            chain = js_promise_resolve(ctx, ctx->promise_ctor, 1, vc(&undef),
-                                       /*is_reject*/0);
-            if (JS_IsException(chain))
-                goto async_dispose_fail;
-        } else {
-            JSDisposableResource *res = &s->resources[i];
-            if (JS_IsUndefined(res->method)) {
-                /* null/undefined resource: Await(undefined) */
-                chain = js_promise_resolve(ctx, ctx->promise_ctor, 1,
-                                           vc(&undef), /*is_reject*/0);
-            } else {
-                switch (res->hint) {
-                case JS_DISPOSE_HINT_ADOPT:
-                    ret = JS_Call(ctx, res->method, JS_UNDEFINED, 1,
-                                  vc(&res->value));
-                    break;
-                case JS_DISPOSE_HINT_DEFER:
-                    ret = JS_Call(ctx, res->method, JS_UNDEFINED, 0, NULL);
-                    break;
-                default:
-                    ret = JS_Call(ctx, res->method, res->value, 0, NULL);
-                    break;
-                }
-                if (JS_IsException(ret)) {
-                    JSValue err = JS_GetException(ctx);
-                    chain = js_promise_resolve(ctx, ctx->promise_ctor, 1,
-                                               vc(&err), /*is_reject*/1);
-                    JS_FreeValue(ctx, err);
-                } else {
-                    chain = js_promise_resolve(ctx, ctx->promise_ctor, 1,
-                                               vc(&ret), /*is_reject*/0);
-                    JS_FreeValue(ctx, ret);
-                }
-            }
-            JS_FreeValue(ctx, res->value);
-            JS_FreeValue(ctx, res->method);
-            res->value = JS_UNDEFINED;
-            res->method = JS_UNDEFINED;
-            if (JS_IsException(chain)) {
-                i--;
-                goto async_dispose_fail;
-            }
-            i--;
+        res = js_async_dispose_run(ctx, this_val, vc(resolving_funcs), JS_UNDEFINED, 0);
+        JS_FreeValue(ctx, resolving_funcs[0]);
+        JS_FreeValue(ctx, resolving_funcs[1]);
+        if (res) {
+            JS_FreeValue(ctx, promise);
+            return JS_EXCEPTION;
         }
-
-        /* Remaining resources: chain lazy steps. */
-        for (; i >= 0; i--) {
-            JSDisposableResource *res = &s->resources[i];
-            JSValueConst data[3];
-            JSValue hint_val, resolve_fn, reject_fn, then_args[2], new_chain;
-
-            hint_val = JS_NewInt32(ctx, res->hint);
-            data[0] = res->value;
-            data[1] = res->method;
-            data[2] = hint_val;
-            resolve_fn = JS_NewCFunctionData(ctx, js_async_dispose_step, 0, 0,
-                                             3, data);
-            reject_fn = JS_NewCFunctionData(ctx, js_async_dispose_step, 1, 1,
-                                            3, data);
-            JS_FreeValue(ctx, hint_val);
-            JS_FreeValue(ctx, res->value);
-            JS_FreeValue(ctx, res->method);
-            res->value = JS_UNDEFINED;
-            res->method = JS_UNDEFINED;
-            if (JS_IsException(resolve_fn) || JS_IsException(reject_fn)) {
-                JS_FreeValue(ctx, resolve_fn);
-                JS_FreeValue(ctx, reject_fn);
-                JS_FreeValue(ctx, chain);
-                chain = JS_EXCEPTION;
-                goto async_dispose_fail;
-            }
-            then_args[0] = resolve_fn;
-            then_args[1] = reject_fn;
-            new_chain = JS_Invoke(ctx, chain, JS_ATOM_then, 2, vc(then_args));
-            JS_FreeValue(ctx, resolve_fn);
-            JS_FreeValue(ctx, reject_fn);
-            JS_FreeValue(ctx, chain);
-            if (JS_IsException(new_chain)) {
-                chain = JS_EXCEPTION;
-                goto async_dispose_fail;
-            }
-            chain = new_chain;
-        }
-        s->resource_count = 0;
-
-        if (count > 0) {
-            JSValue undef_fn, then_args[1], new_chain;
-            undef_fn = JS_NewCFunctionData(ctx, js_async_dispose_to_undef,
-                                           0, 0, 0, NULL);
-            if (JS_IsException(undef_fn)) {
-                JS_FreeValue(ctx, chain);
-                return JS_EXCEPTION;
-            }
-            then_args[0] = undef_fn;
-            new_chain = JS_Invoke(ctx, chain, JS_ATOM_then, 1, vc(then_args));
-            JS_FreeValue(ctx, undef_fn);
-            JS_FreeValue(ctx, chain);
-            return new_chain;
-        }
-        return chain;
-
-    async_dispose_fail:
-        for (; i >= 0; i--) {
-            JSDisposableResource *res = &s->resources[i];
-            JS_FreeValue(ctx, res->value);
-            JS_FreeValue(ctx, res->method);
-            res->value = JS_UNDEFINED;
-            res->method = JS_UNDEFINED;
-        }
-        s->resource_count = 0;
-        return JS_EXCEPTION;
+        return promise;
     }
     if (js_dispose_resources(ctx, s, JS_UNDEFINED) < 0)
         return JS_EXCEPTION;
