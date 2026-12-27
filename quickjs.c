@@ -23473,6 +23473,8 @@ retry:
     prototype_lookup:
         if (!p1)
             break;
+        if (unlikely(p1->class_id == JS_CLASS_MODULE_NS))
+            goto read_only_prop;        /* it refuses every store, whatever the name */
 #if QJS_EMBED
         if (JS_HOOKED(ctx->rt, p1)) {
             /* it is not the object that is written to: what counts is whether the property is there and can be written */
