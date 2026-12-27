@@ -192,6 +192,11 @@ drives DevTools with it and with node, and compares what the panels show:
 node modules/cdp/test/devtools-test.mjs --chrome CHROME --server BUILD/devtools-server --out DIR
 ```
 
+DevTools also calls `Network.setBlockedURLs`, `setAttachDebugStack`,
+`overrideNetworkState`, `emulateNetworkConditionsByRule` and
+`configureDurableMessages` when it connects. They set up a network panel, which
+the engine has nothing for; node refuses the same five, and DevTools goes on.
+
 It fails when something differs that is not in this list:
 
 | | |
@@ -203,6 +208,7 @@ It fails when something differs that is not in this list:
 | editing a script | node 24 has an older V8, which could do it |
 | coverage | a class counts from its beginning, not from its constructor |
 | times of functions that are called in a loop | V8 counts code that it has inlined for the caller |
+| small functions of WebAssembly | are compiled into their caller and counted for it; without a name they are `wasm-function[N]`, as in V8 |
 
 ## Using it
 
