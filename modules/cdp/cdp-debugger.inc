@@ -1120,7 +1120,7 @@ static bool pause_here(
   agent->paused_ctx = ctx;
   agent->resumed = false;
   agent->instrumentation_pause = why == WHY_INSTRUMENTATION;
-  EACH_SESSION(s, agent, group) s->stays = agent->instrumentation_pause && can_pause(s);
+  EACH_SESSION(s, agent, group) s->stays = agent->instrumentation_pause && s->instrumentation && can_pause(s);
   agent->returning = returning && !JS_IsUninitialized(returned);
   js_mutex_lock(&agent->lock);
   agent->pause_pending = false;
@@ -1163,10 +1163,13 @@ static bool pause_here(
       if (b->type == BP_DEBUG) add_reason(reasons, "debugCommand", NULL);
       else other = true;
     }
-    for (Json *e = s->reasons ? s->reasons->first : NULL; e; e = e->next)
-      json_push(reasons, json_copy(e));
-    json_free(s->reasons);
-    s->reasons = NULL;
+    /* what was asked for is for the pause after the one before a script */
+    if (why != WHY_INSTRUMENTATION) {
+      for (Json *e = s->reasons ? s->reasons->first : NULL; e; e = e->next)
+        json_push(reasons, json_copy(e));
+      json_free(s->reasons);
+      s->reasons = NULL;
+    }
     for (const Json *e = reasons->first; e; e = e->next)
       if (strcmp(json_text_of(json_get(e, "reason")), "other") == 0 && !json_get(e, "auxData"))
         other = false;
@@ -1239,8 +1242,10 @@ static bool pause_here(
   if (!agent->dead)
     EACH_SESSION(s, agent, group) {
       if (!s->debugger_enabled) continue;
-      json_free(s->reasons);
-      s->reasons = NULL;
+      if (why != WHY_INSTRUMENTATION) {
+        json_free(s->reasons);
+        s->reasons = NULL;
+      }
       /* the ids of the frames and what they showed end with the pause */
       release_group(s, "backtrace");
       send_event(s, "Debugger.resumed", NULL);
