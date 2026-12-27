@@ -1429,14 +1429,15 @@ void qjs_cdp_console_message(
 
 /* The engine has told of everything it compiled. What came as bytecode has no
    source yet, and what was built without a debugger's marks nobody told of. */
-void qjs_cdp_script_loaded_in(
+uint32_t qjs_cdp_script_loaded_in(
     QJSCDPAgent *agent, JSContext *ctx, const char *url, const char *source) {
-  if (agent->dead || !context_of(agent, ctx)) return;
+  const Context *c = agent->dead ? NULL : context_of(agent, ctx);
+  if (!c) return 0;
   const char *name = url ? url : "", *text = source ? source : "";
   const size_t len = strlen(text);
   for (int i = agent->nscripts - 1; i >= 0; i--) {
     Script *k = agent->scripts[i];
-    if (strcmp(k->name, name) != 0 && strcmp(k->url, name) != 0) continue;
+    if (k->context != c->id || (strcmp(k->name, name) != 0 && strcmp(k->url, name) != 0)) continue;
     if (k->bytecode && len) {
       free(k->source);
       k->source = copy_string(text);
@@ -1444,9 +1445,9 @@ void qjs_cdp_script_loaded_in(
       k->bytecode = false;
       *k->hash = 0;
       measure_script(k);
-      return;
+      return k->id;
     }
-    if (k->len == len && memcmp(k->source, text, len) == 0) return;
+    if (k->len == len && memcmp(k->source, text, len) == 0) return k->id;
   }
   JSDebugScript info = {0};
   static uint32_t number = FIRST_TOLD_SCRIPT;
@@ -1457,12 +1458,12 @@ void qjs_cdp_script_loaded_in(
   info.filename = name;
   info.line = info.col = 1;
   on_script(&info, agent);
+  return info.id;
 }
 
-void qjs_cdp_script_loaded(
+uint32_t qjs_cdp_script_loaded(
     QJSCDPAgent *agent, const char *url, const char *source) {
-  if (agent->ncontexts != 0)
-    qjs_cdp_script_loaded_in(agent, agent->contexts[0]->ctx, url, source);
+  return agent->ncontexts != 0 ? qjs_cdp_script_loaded_in(agent, agent->contexts[0]->ctx, url, source) : 0;
 }
 
 char *qjs_cdp_export_state(QJSCDPAgent *agent) {
