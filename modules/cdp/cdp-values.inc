@@ -194,7 +194,7 @@ static JSValue plain_property(
 }
 
 /* The same for one that may be inherited. */
-static JSValue error_property(
+static JSValue builtin_property(
     JSContext *ctx, JSValueConst obj, const char *name) {
   JSValue at = JS_DupValue(ctx, obj);
   JSAtom atom = JS_NewAtom(ctx, name);
@@ -231,12 +231,34 @@ static JSValue error_property(
   return v;
 }
 
+/* A property of an error. Its own ones as above, inherited ones as the program would read them. */
+static JSValue error_property(
+    QJSCDPAgent *agent, JSContext *ctx, JSValueConst obj, const char *name) {
+  if (is_ending(agent)) return JS_UNDEFINED;
+  JSAtom atom = JS_NewAtom(ctx, name);
+  const int has = JS_IsProxy(obj) ? 1 : JS_GetOwnProperty(ctx, NULL, obj, atom);
+  JSValue v = JS_UNDEFINED;
+  if (has < 0) {
+    drop_exception(ctx);
+  } else if (has > 0) {
+    if (!JS_IsProxy(obj)) v = plain_property(ctx, obj, name, !agent->no_effect);
+  } else {
+    v = JS_GetProperty(ctx, obj, atom);
+    if (JS_IsException(v)) {
+      drop_exception(ctx);
+      v = JS_UNDEFINED;
+    }
+  }
+  JS_FreeAtom(ctx, atom);
+  return v;
+}
+
 /* "Name: message" and the lines of the stack. */
-static Json *error_text(JSContext *ctx, JSValueConst v) {
+static Json *error_text(QJSCDPAgent *agent, JSContext *ctx, JSValueConst v) {
   DynBuf b;
   Json *name = NULL, *part, *out;
 
-  JSValue p = error_property(ctx, v, "name");
+  JSValue p = error_property(agent, ctx, v, "name");
   if (JS_IsString(p)) {
     name = text_of(ctx, p);
     if (name && (name->len == 0 || strcmp(name->text, "Error") == 0)) {
@@ -249,7 +271,7 @@ static Json *error_text(JSContext *ctx, JSValueConst v) {
   dbuf_init(&b);
   if (name) dbuf_put(&b, name->text, name->len);
   json_free(name);
-  p = error_property(ctx, v, "message");
+  p = error_property(agent, ctx, v, "message");
   if (JS_IsString(p) && (part = text_of(ctx, p))) {
     if (part->len) {
       dbuf_putstr(&b, ": ");
@@ -258,7 +280,7 @@ static Json *error_text(JSContext *ctx, JSValueConst v) {
     json_free(part);
   }
   JS_FreeValue(ctx, p);
-  p = error_property(ctx, v, "stack");
+  p = error_property(agent, ctx, v, "stack");
   if (JS_IsString(p) && (part = text_of(ctx, p))) {
     const char *at = strncmp(part->text, "    at ", 7) == 0
                          ? part->text
@@ -289,7 +311,7 @@ static Json *counted_text(JSContext *ctx, JSValueConst v, int64_t n) {
 static int64_t number_property(
     JSContext *ctx, JSValueConst v, const char *name) {
   int64_t n = 0;
-  JSValue p = error_property(ctx, v, name);
+  JSValue p = builtin_property(ctx, v, name);
   if (JS_IsNumber(p)) JS_ToInt64(ctx, &n, p);
   JS_FreeValue(ctx, p);
   return n;
@@ -324,7 +346,7 @@ static Json *describe_object(
     if (own) {
       *subtype = own;
       if (text) return json_string(text);
-      if (strcmp(own, "error") == 0) return error_text(ctx, v);
+      if (strcmp(own, "error") == 0) return error_text(agent, ctx, v);
       if (strcmp(own, "array") == 0)
         return counted_text(ctx, v, number_property(ctx, v, "length"));
       *subtype = NULL;
@@ -396,7 +418,7 @@ static Json *describe_object(
   }
   if (JS_IsError(v)) {
     *subtype = "error";
-    return error_text(ctx, v);
+    return error_text(agent, ctx, v);
   }
   if (JS_IsMap(v) || JS_IsSet(v)) {
     bool pairs;
@@ -438,7 +460,7 @@ static Json *describe_object(
   }
   Json *name = class_name(ctx, v);
   if (name && strcmp(name->text, "Memory") == 0) {
-    JSValue tag = error_property(ctx, v, "buffer");
+    JSValue tag = builtin_property(ctx, v, "buffer");
     if (JS_GetDebugKind(tag) == JS_DEBUG_KIND_ARRAY_BUFFER) {
       *subtype = "webassemblymemory";
       n = number_property(ctx, tag, "byteLength") / 65536;

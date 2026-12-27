@@ -1153,25 +1153,11 @@ int qjs_cdp_exception_thrown(
   m->args = malloc(sizeof(JSValue));
   if (m->args) m->args[m->nargs++] = JS_DupValue(ctx, exception);
   const int id = m->exception_id = ++agent->exception_id;
-  if (JS_IsError(exception)) {
-    text = error_text(ctx, exception);
-    char *stop = text ? strstr(text->text, "\n    at ") : NULL;
-    if (stop) *stop = 0;
-  } else if (JS_IsObject(exception)) {
-    DynBuf b;
-    dbuf_init(&b);
-    put_value_text(ctx, &b, exception, 0, false);
-    text = json_text(J_STRING, b.buf ? (char *)b.buf : "", b.size);
-    dbuf_free(&b);
-    if (text && strncmp(text->text, "[object Object]", 15) == 0) {
-      char *shown = text_format("#<%s>", "Object");
-      json_free(text);
-      text = json_string(shown);
-      free(shown);
-    }
-  } else {
-    text = primitive_text(ctx, exception);
-  }
+  /* a promise is rejected where the program is now, if nothing was thrown for that */
+  if (!JS_IsError(exception) &&
+      (JS_IsUninitialized(agent->thrown.value) || !JS_IsSameValue(ctx, agent->thrown.value, exception)))
+    remember_throw(agent, ctx, exception, true);
+  text = exception_text(agent, ctx, exception);
   char *all = text_format(in_promise ? "Uncaught (in promise) %s" : "Uncaught %s", json_text_of(text));
   m->text = json_string(all);
   free(all);
@@ -1180,7 +1166,7 @@ int qjs_cdp_exception_thrown(
     const Json *frames = json_get(m->trace, "callFrames");
     if (frames && frames->first) {
       m->url = json_copy(json_get(frames->first, "url"));
-      m->script_id = 0; /* the stack says it */
+      if (json_get_int(frames->first, "scriptId", 0) == m->script_id) m->script_id = 0; /* the stack says it */
     } else {
       const Script *k = script_by_id(agent, (uint32_t)m->script_id);
       if (k) m->url = json_string(k->url);

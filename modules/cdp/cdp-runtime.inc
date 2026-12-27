@@ -469,7 +469,7 @@ static void remember_throw(
 static bool place_in_stack(
     QJSCDPAgent *agent, JSContext *ctx, JSValueConst exception, int *script,
     int *line, int *col, Json **url) {
-  JSValue v = JS_IsError(exception) ? error_property(ctx, exception, "stack")
+  JSValue v = JS_IsError(exception) ? builtin_property(ctx, exception, "stack")
                                     : JS_UNDEFINED;
   Json *text = JS_IsString(v) ? text_of(ctx, v) : NULL;
   bool ok = false;
@@ -866,7 +866,7 @@ static JSValue on_settled(
     Json *o = wrap_with(s, ctx, v, group, &opt, JS_UNDEFINED, 20, &error);
     if (JS_IsError(v)) {
       /* "Name: message", without the stack */
-      Json *full = error_text(ctx, v);
+      Json *full = error_text(agent, ctx, v);
       char *stop = full ? strstr(full->text, "\n    at ") : NULL;
       if (stop) *stop = 0;
       char *t = text_format(" %s", json_text_of(full));
@@ -1178,8 +1178,10 @@ static void forget_message_context(QJSCDPAgent *agent, Message *m) {
 
 /* A value as console.log would print it, for the domain Console. */
 static void put_value_text(
-    JSContext *ctx, DynBuf *b, JSValueConst v, int depth, bool nested) {
+    QJSCDPAgent *agent, JSContext *ctx, DynBuf *b, JSValueConst v, int depth,
+    bool nested) {
   Json *j = NULL;
+  if (is_ending(agent)) return;
   if (nested && (JS_IsNull(v) || JS_IsUndefined(v))) return;
   if (JS_IsSymbol(v)) {
     j = symbol_text(ctx, v);
@@ -1195,7 +1197,7 @@ static void put_value_text(
       JSValue e = JS_GetPropertyInt64(ctx, v, i);
       if (i) dbuf_putc(b, ',');
       if (JS_IsException(e)) drop_exception(ctx);
-      else put_value_text(ctx, b, e, depth + 1, true);
+      else put_value_text(agent, ctx, b, e, depth + 1, true);
       JS_FreeValue(ctx, e);
     }
     return;
@@ -1204,8 +1206,6 @@ static void put_value_text(
       !JS_IsRegExp(v) && !JS_IsError(v) &&
       JS_GetDebugKind(v) != JS_DEBUG_KIND_WRAPPER &&
       JS_GetDebugKind(v) != JS_DEBUG_KIND_STRING_OBJECT) {
-    JSValue tag = error_property(ctx, v, "Symbol.toStringTag");
-    JS_FreeValue(ctx, tag);
     j = json_string("[object Object]");
   } else {
     j = text_of(ctx, v);
@@ -1214,7 +1214,29 @@ static void put_value_text(
   json_free(j);
 }
 
-/* `trace` is taken. */
+/* What was thrown, as in "Uncaught X". */
+static Json *exception_text(
+    QJSCDPAgent *agent, JSContext *ctx, JSValueConst exception) {
+  Json *text;
+  if (JS_IsError(exception)) {
+    text = error_text(agent, ctx, exception);
+    char *stop = text ? strstr(text->text, "\n    at ") : NULL;
+    if (stop) {
+      *stop = 0;
+      text->len = (size_t)(stop - text->text);
+    }
+    return text;
+  }
+  if (!JS_IsObject(exception)) return primitive_text(ctx, exception);
+  DynBuf b;
+  dbuf_init(&b);
+  put_value_text(agent, ctx, &b, exception, 0, false);
+  text = json_text(J_STRING, b.buf ? (char *)b.buf : "", b.size);
+  dbuf_free(&b);
+  return text;
+}
+
+/* `trace` is taken. `console`: the name of the console it was, or NULL. */
 static void console_message(
     QJSCDPAgent *agent, JSContext *ctx, const char *type, int argc,
     JSValueConst *argv, Json *trace) {
@@ -1248,7 +1270,7 @@ static void console_message(
     m->args[m->nargs++] = JS_DupValue(ctx, argv[i]);
     if (!wanted) continue;
     if (i) dbuf_putc(&b, ' ');
-    put_value_text(ctx, &b, argv[i], 0, false);
+    put_value_text(agent, ctx, &b, argv[i], 0, false);
   }
   m->text = json_text(J_STRING, b.buf ? (char *)b.buf : "", b.size);
   dbuf_free(&b);
@@ -2549,10 +2571,11 @@ static void runtime_exception_details(Session *s, int id, const Json *params) {
     send_error(s, id, "errorObjectId is not a JS error object");
     return;
   }
+  QJSCDPAgent *agent = s->agent;
   JSContext *ctx = JS_DupContext(o->ctx);
   JSValue v = JS_DupValue(ctx, o->value);
   char *group = copy_string(o->group ? o->group : "");
-  Json *text = error_text(ctx, v), *r = json_object();
+  Json *text = error_text(agent, ctx, v), *r = json_object();
   char *stop = text ? strstr(text->text, "\n    at ") : NULL;
   if (stop) *stop = 0;
   /* where the error was made, not where it was thrown last */
