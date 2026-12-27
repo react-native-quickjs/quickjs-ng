@@ -1999,6 +1999,10 @@ copy:
 
 /* ---- shared ones ---- */
 
+#if QJS_EMBED
+static JWShared *js_store_wasm(const QJSStore *s);
+#endif
+
 static pthread_mutex_t jw_shared_lock = PTHREAD_MUTEX_INITIALIZER;
 static JWShared *jw_shared_all;     /* read without the lock only to see that there is none */
 
@@ -4145,6 +4149,10 @@ static JSValue jw_shared_buffer(JSContext *ctx, JWShared *s, size_t size)
 /* The shared memory that a SharedArrayBuffer is over, or NULL. */
 static JWShared *jw_shared_of(const JSArrayBuffer *b)
 {
+#if QJS_EMBED
+    if (js_buffer_store(b) != NULL)
+        return js_store_wasm(b->opaque);
+#endif
     return b->realloc_func == jw_shared_release ? b->opaque : NULL;
 }
 

@@ -405,13 +405,15 @@ static void *ask(void *opaque) { usleep(20000); JS_RequestInterrupt(rt, on_inter
 
 static void threads(void)
 {
-    static const char *const loops[] = { "for (;;) ;", "for (;;) try { for (;;) ; } catch (e) {} finally { continue }", "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)", "[1, 2].map(function f() { for (;;) f.x = 1 })" };
+    static const char *const loops[] = { "for (;;) ;", "for (;;) try { for (;;) ; } catch (e) {} finally { continue }", "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)", "[1, 2].map(function f() { for (;;) f.x = 1 })",
+        /* (module (memory 1 1 shared) (func (export "w") (result i32) (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const -1)))) */
+        "if (typeof WebAssembly === 'object') new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,5,4,1,3,1,1,7,5,1,1,119,0,0,10,14,1,12,0,65,0,65,0,66,127,254,1,2,0,11]))).exports.w(); for (;;) ;" };
     pthread_t t;
     JSValue v;
     int i;
 
     JS_SetCanBlock(rt, true);
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < (int)(sizeof(loops) / sizeof(loops[0])); i++) {
         interrupts = 0;
         pthread_create(&t, NULL, ask, NULL);
         v = run(ctx, loops[i]);

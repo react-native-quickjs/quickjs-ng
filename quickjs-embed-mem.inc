@@ -21,6 +21,9 @@ struct QJSStore {
     JSRuntime *rt;
     JSReallocArrayBufferDataFunc *realloc_func;
     void (*sab_free)(void *opaque, void *ptr);
+#if JS_MEM_WASM
+    JWShared *wasm; /* the shared WebAssembly.Memory that made it, which it has a reference to */
+#endif
 };
 #define JS_STORE_HEAD ((sizeof(QJSStore) + 63) & ~(size_t)63)
 
@@ -200,6 +203,16 @@ JSValue JS_NewArrayBufferFromStore(JSContext *ctx, QJSStore *s)
 }
 
 #if JS_MEM_WASM
+static JWShared *js_store_wasm(const QJSStore *s) { return s->wasm; }
+
+/* free_func of the store of a shared memory; the bytes stay as long as anybody has the memory. */
+static void js_wasm_shared_free(void *data, size_t len, void *opaque)
+{
+    (void)data;
+    (void)len;
+    jw_shared_put(opaque);
+}
+
 /* free_func of the store that has the addresses of a WebAssembly memory. */
 static void js_wasm_unmap(void *data, size_t len, void *opaque)
 {
@@ -246,6 +259,17 @@ QJSStore *JS_GetArrayBufferStore(JSContext *ctx, JSValueConst buffer)
         if (s == NULL)
             JS_ThrowOutOfMemory(ctx);
         return s;
+    }
+    if (abuf->realloc_func == jw_shared_release) {
+        s = JS_NewStore(abuf->data, abuf->byte_length, 0, true, js_wasm_shared_free, abuf->opaque);
+        if (s == NULL) {
+            JS_ThrowOutOfMemory(ctx);
+            return NULL;
+        }
+        s->wasm = abuf->opaque;     /* the buffer's reference is the store's now */
+        abuf->realloc_func = js_store_realloc;
+        abuf->opaque = s;
+        return js_store_ref(s);
     }
 #endif
     /* the program's memory: from now on the store lets go of it */
@@ -518,13 +542,31 @@ JSValue JS_NewWasmModuleObject(JSContext *ctx, QJSWasmModule *s)
 #endif
 }
 
-/* Only a shared WebAssembly.Memory makes a store that may become one again, and the engine has none. Guard pages are behind the memory of the
-   engine only: with another store compiled code could leave it. */
+/* Only a shared WebAssembly.Memory makes a store that may become one again. Guard pages are behind the memory of the engine only: with another store
+   compiled code could leave it. Nothing of what the caller says is used but to compare it. */
 JSValue JS_NewWasmMemoryObject(JSContext *ctx, QJSStore *s, int64_t maximum_pages, bool memory64)
 {
+#if JS_MEM_WASM
+    JWShared *sh = s != NULL ? s->wasm : NULL;
+    JWMemory *m;
+    JSValue v;
+
+    if (sh != NULL && ctx->rt->wasm != NULL) {
+        if (maximum_pages != (int64_t)sh->max || memory64 != (sh->wide != 0))
+            return JS_ThrowTypeError(ctx, "the shared WebAssembly.Memory was made with another maximum or address type");
+        m = jw_memory_over(ctx, jw_shared_find(sh->base));
+        if (m == NULL)
+            return JS_EXCEPTION;
+        v = jw_object(ctx, JS_UNDEFINED, JO_MEMORY, m);
+        if (JS_IsException(v))
+            jw_memory_put(ctx->rt, m);
+        return v;
+    }
+#else
     (void)s;
     (void)maximum_pages;
     (void)memory64;
+#endif
     return JS_ThrowTypeError(ctx, "the store is not that of a shared WebAssembly.Memory");
 }
 

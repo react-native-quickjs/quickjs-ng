@@ -543,6 +543,53 @@ static void wasm(void)
         CHECK(num(ctx, "mem.grow(1); old.detached && mem.buffer.byteLength === 131072 ? new Uint8Array(mem.buffer)[9] : 0") == 9);
         JS_FreeValue(ctx, v);
 
+        // a shared one: its store makes the memory again, here and in another runtime, but only with what it was made with
+        {
+            static uint8_t bytes[65536];
+            QJSStore *sh, *sh2, *fake;
+            struct { int64_t max; bool wide; } wrong[] = { { -1, false }, { 0, false }, { 2, false }, { 4, false }, { 65536, false }, { INT64_MAX, false },
+                                                           { INT64_MIN, false }, { 3 + (1LL << 32), false }, { 3, true } };
+
+            v = run(ctx, "globalThis.shm = new WebAssembly.Memory({ initial: 1, maximum: 3, shared: true }); new Int32Array(shm.buffer)[5] = 55; shm");
+            CHECK(JS_GetWasmMemoryInfo(v, &max, &wide) && max == 3 && !wide);
+            JS_FreeValue(ctx, v);
+            v = run(ctx, "shm.buffer");
+            sh = JS_GetArrayBufferStore(ctx, v);
+            sh2 = JS_GetArrayBufferStore(ctx, v);
+            JS_GetBufferInfo(v, &bi);
+            CHECK(sh != NULL && sh == sh2 && JS_StoreIsShared(sh) && JS_StoreLength(sh) == 65536 && bi.shared && !bi.detachable && bi.data == JS_StoreData(sh));
+            JS_StoreUnref(sh2);
+            JS_FreeValue(ctx, v);
+            for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {
+                w = JS_NewWasmMemoryObject(ctx2, sh, wrong[i].max, wrong[i].wide);
+                CHECK(JS_IsException(w) && threw(ctx2, "TypeError"));
+            }
+            // no other store will do, also not one that says it has the same bytes
+            fake = JS_NewStore(JS_StoreData(sh), 65536, 0, true, NULL, NULL);
+            CHECK(JS_IsException(JS_NewWasmMemoryObject(ctx2, fake, 3, false)) && threw(ctx2, "TypeError"));
+            JS_StoreUnref(fake);
+            fake = JS_NewStore(bytes, sizeof(bytes), 0, true, NULL, NULL);
+            CHECK(JS_IsException(JS_NewWasmMemoryObject(ctx2, fake, 3, false)) && threw(ctx2, "TypeError"));
+            JS_StoreUnref(fake);
+            CHECK(JS_IsException(JS_NewWasmMemoryObject(ctx2, NULL, 3, false)) && threw(ctx2, "TypeError"));
+            CHECK(JS_IsException(JS_NewWasmMemoryObject(ctx, s, -1, false)) && threw(ctx, "TypeError"));
+
+            global(ctx2, "shm", w = JS_NewWasmMemoryObject(ctx2, sh, 3, false));
+            CHECK(JS_GetWasmMemoryInfo(w, &max, &wide) && max == 3 && !wide);
+            JS_FreeValue(ctx2, w);
+            CHECK(num(ctx2, "shm instanceof WebAssembly.Memory && shm.buffer instanceof SharedArrayBuffer && Object.isFrozen(shm.buffer) ? new Int32Array(shm.buffer)[5]++ : 0") == 55);
+            CHECK(num(ctx, "new Int32Array(shm.buffer)[5]") == 56);
+            // it grows for both, and the store of the shorter buffer makes one of the present size
+            CHECK(num(ctx2, "shm.grow(1)") == 1 && num(ctx, "shm.buffer.byteLength") == 131072);
+            CHECK(num(ctx, "try { shm.grow(2); 0 } catch (e) { e instanceof RangeError ? 1 : 0 }") == 1);
+            w = JS_NewWasmMemoryObject(ctx2, sh, 3, false);
+            CHECK(!JS_IsException(w));
+            global(ctx2, "again", w);
+            JS_FreeValue(ctx2, w);
+            JS_StoreUnref(sh);
+            CHECK(num(ctx2, "again.buffer.byteLength") == 131072 && num(ctx2, "new Int32Array(again.buffer)[5]") == 56);
+        }
+
         JS_FreeContext(ctx);
         JS_FreeRuntime(rt);
         // the memory and the module live on

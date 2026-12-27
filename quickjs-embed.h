@@ -802,8 +802,8 @@ JS_EXTERN int JS_DetachGlobalObject(JSContext *ctx);
 /* A WebAssembly.Memory over a shared store. maximum_pages -1: none. The arguments
    may come from hostile serialized data, and compiled code may rely on guard
    pages. So this throws a TypeError unless a shared WebAssembly.Memory made the
-   store, and the maximum and memory64 are the ones it was made with. The engine
-   has no shared memories yet, so it always throws. */
+   store, and the maximum and memory64 are the ones it was made with. The size is
+   that of the memory now, also when the store is of an earlier, smaller one. */
 JS_EXTERN JSValue JS_NewWasmMemoryObject(JSContext *ctx, QJSStore *s,
                                          int64_t maximum_pages, bool memory64);
 /* For a WebAssembly.Memory; false for anything else. Not a safepoint. */
