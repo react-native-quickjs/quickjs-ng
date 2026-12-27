@@ -372,6 +372,10 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang" AND NOT MSVC AND NOT QJS_SMALL AND NOT QJ
         target_compile_options(qjs PRIVATE "$<$<CONFIG:Release>:SHELL:-mllvm -inline-threshold=150>")
     endif()
 endif()
+if(CMAKE_C_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
+    # the functions of `std` and `os` wait for the system, not for the processor
+    set_property(SOURCE quickjs-libc.c APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
+endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/profile.cmake")
 if(QJS_PROFILE_RECORD)
     qjs_record_profile(qjs)
