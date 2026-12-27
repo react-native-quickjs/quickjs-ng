@@ -1195,6 +1195,8 @@ JS_EXTERN void JS_FreeDebugScopes(JSContext *ctx, JSDebugScope *scopes, int coun
 JS_EXTERN int JS_SetDebugScopeVariable(JSContext *ctx, int level, JSValueConst func, int scope, const char *name, JSValue value);
 /* JS_EvalInStackFrame() with only the scopes from number `scope` on. */
 JS_EXTERN JSValue JS_EvalInDebugScope(JSContext *ctx, int level, int scope, const char *input, size_t input_len, const char *filename);
+/* `this` of the frame; no script gets a number for it. */
+JS_EXTERN JSValue JS_GetDebugThis(JSContext *ctx, int level);
 /* The names that `let`, `const` and `class` declared at the top level: an array. */
 JS_EXTERN JSValue JS_GetGlobalLexicalNames(JSContext *ctx);
 

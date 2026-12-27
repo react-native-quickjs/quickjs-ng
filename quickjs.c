@@ -8637,6 +8637,21 @@ JSValue JS_EvalInStackFrame(JSContext *ctx, int level, const char *input, size_t
     return JS_EvalInDebugScope(ctx, level, 0, input, input_len, filename);
 }
 
+JSValue JS_GetDebugThis(JSContext *ctx, int level)
+{
+    JSRuntime *rt = ctx->rt;
+    JSDebugScriptFunc *const cb = rt->debug_script;
+    const uint32_t last = rt->next_script;
+    JSValue v;
+
+    rt->debug_script = NULL;
+    rt->next_script = UINT32_MAX - 1; /* not a number that a script gets later: this code can outlive the call, and has stops */
+    v = JS_EvalInDebugScope(ctx, level, 0, "this", 4, "");
+    rt->debug_script = cb;
+    rt->next_script = last;
+    return v;
+}
+
 #if QJS_EMBED
 static JSValue js_embed_debug_eval(JSContext *ctx, const char *input, size_t len, const char *filename, int scope_idx, const JSDebugFrame *f);
 #endif
@@ -8855,6 +8870,7 @@ int JS_WriteHeapSnapshot(JSRuntime *rt, const JSHeapSnapshotOptions *opt, JSInsp
 void JS_HeapSnapshotHold(JSHeapSnapshotSink *sink, JSValueConst v, const char *name) { (void)sink; (void)v; (void)name; }
 uint64_t JS_GetHeapObjectId(JSValueConst v) { (void)v; return 0; }
 JSValue JS_GetHeapObjectById(JSContext *ctx, uint64_t id) { (void)ctx; (void)id; return JS_UNDEFINED; }
+JSValue JS_GetDebugThis(JSContext *ctx, int level) { (void)level; return JS_ThrowInternalError(ctx, "debugger not compiled in"); }
 JSValue JS_QueryObjects(JSContext *ctx, JSValueConst proto) { (void)proto; return JS_ThrowInternalError(ctx, "debugger not compiled in"); }
 bool JS_SetDebugSideEffects(JSRuntime *rt, bool allowed) { (void)rt; (void)allowed; return false; }
 void JS_SetDebugQuietFilter(JSRuntime *rt, JSDebugQuietFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }

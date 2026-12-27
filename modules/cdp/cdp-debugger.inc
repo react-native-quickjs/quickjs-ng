@@ -1018,7 +1018,7 @@ static Json *scope_chain(Session *s, JSContext *ctx, int level, int script) {
 static JSValue frame_this(QJSCDPAgent *agent, JSContext *ctx, int level) {
   agent->quiet++;
   agent->hidden_scripts++;
-  JSValue v = JS_EvalInDebugScope(ctx, level, 0, "this", 4, "");
+  JSValue v = JS_GetDebugThis(ctx, level);
   agent->hidden_scripts--;
   agent->quiet--;
   if (JS_IsException(v)) {
