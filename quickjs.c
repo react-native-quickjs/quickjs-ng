@@ -98023,7 +98023,8 @@ static int js_tdz_candidates(JSTDZState *st, JSFunctionDef *fd)
 
     for (i = 0; i < fd->var_count; i++) {
         JSVarDef *vd = &fd->vars[i];
-        bool candidate = vd->is_lexical && vd->scope_level > 0 && vd->var_kind == JS_VAR_NORMAL && vd->func_pool_idx < 0 &&
+        /* a debugger sees a variable at any place */
+        bool candidate = !fd->has_stops && vd->is_lexical && vd->scope_level > 0 && vd->var_kind == JS_VAR_NORMAL && vd->func_pool_idx < 0 &&
             vd->var_name != JS_ATOM_this && vd->var_name != JS_ATOM_arguments && !fd->scopes[vd->scope_level].has_using;
 
         st->bit[i] = candidate ? nbits++ : -1;
