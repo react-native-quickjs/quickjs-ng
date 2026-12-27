@@ -120166,6 +120166,11 @@ js_regexp_match_raw(JSContext *ctx, uint8_t **capture, const JSRegExpExecData *d
     const LreAotEntry *e_aot = NULL;
     JSReReq *e_req = NULL;
 
+    /* a match of characters that starts within a surrogate pair starts at the pair, which the searches below have to know */
+    if (start_index > 0 && str->is_wide_char && start_index < str->len &&
+        (d->re_flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) &&
+        is_lo_surrogate(str16(str)[start_index]) && is_hi_surrogate(str16(str)[start_index - 1]))
+        start_index--;
     switch (d->strategy) {
     case JS_REGEXP_MATCH_ATOM:
         return js_regexp_match_atom(ctx, capture, str, d->metadata, re->pattern,
