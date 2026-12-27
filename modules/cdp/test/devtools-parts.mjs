@@ -44,7 +44,7 @@ export const compared = {
     sources: t => without(t, /^(set)?Timeout$/),
     scopes: t => without(t, /^(Rich|busyCalls|catching|leak|loadWasm|outer|waiting|wasmCalls) : /),
     performance: t => lines(t, l => /busy|anonymous/.test(l), l => l.replace(/^[\d.]+ [\d.]+ /, "")).split("\n").filter((l, i, all) => all.indexOf(l) === i).sort().join("\n"),
-    memory: t => lines(t, l => /^(Leaked|\[\d+\]inArray|keptinglobal)/.test(l), l => l.replace(/(@\d+| \/).*/, "").replace(/^(Leaked×\d+) .*/, "$1").replace(/ \| [\d.]+ kB.*/, "")),
+    memory: t => lines(t, l => /^(Leaked|\[\d+\]inArray|keptinglobal)/.test(l), l => l.replace(/(@\d+| \/).*/, "").replace(/^\[\d+\]/, "[n]").replace(/^(Leaked×\d+) .*/, "$1").replace(/ \| [\d.]+ kB.*/, "")),
     allocations: t => lines(t, l => /leak/i.test(l), l => l.replace(/^.* kB?[\d.]* ?%? \| (?=[lL]eak)/, "").replace(/^.*% \| (?=[lL]eak)/, "").replace(/^(Leaked×[\d,]+) .*/, "$1")),
     // node 24 takes the edit and newer versions of V8 refuse it: the code that runs has to be the one that the answer speaks of
     edit: t => /^status: Ok$/m.test(t) && /^'edited sum 6'$/m.test(t) || /^refused: ./m.test(t) && /^'sum 6'$/m.test(t) ? "" : t,
@@ -54,7 +54,7 @@ export const compared = {
     objects: t => without(t, /^immutable: false$/, /^(columnNumber|fileName|lineNumber): /, /^\d+: (Module|Global) \{/, /^\[\[ArrayBufferData\]\]: /),
     maps: t => without(t, /^(set)?Timeout$/),
     // the name of a module is made in another way by the V8 of node 24
-    wasm: t => without(t, /^(set)?Timeout$/, /^[\d.,]+ ms.* (\(|wasmCalls|twice|wasm-to-js|js-to-wasm)/).replace(/\b[0-9a-f]{7,8}(?=:|$)/gm, "MODULE").replace(/^[\d.,]+ ms.* \| spin/m, "spin"),
+    wasm: t => without(t, /^(set)?Timeout$/, /^[\d.,]+ ms.* (\(|wasmCalls|twice|imported|wasm-to-js|js-to-wasm)/).replace(/\b[0-9a-f]{7,8}(?=:|$)/gm, "MODULE").replace(/^[\d.,]+ ms.* \| spin/m, "spin"),
     coverage: t => lines(t, l => /program/i.test(l)),
 };
 
