@@ -3744,7 +3744,7 @@ static int insp_frame_scopes(InspScopes *k, const JSDebugFnInfo *f, const JSFunc
                         return -1;
                     continue;
                 }
-                if (insp_hidden(ctx->rt, f->vars[i].name) || b->vardefs[i].is_unmade)
+                if (insp_hidden(ctx->rt, f->vars[i].name) || f->vars[i].unmade)
                     continue;
                 made = true;
                 if (pass == 1 && insp_scope_var(k, f->vars[i].name, slot, b->vardefs[i].is_const) < 0)
