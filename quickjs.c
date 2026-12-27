@@ -130649,7 +130649,7 @@ static JSValue js_promise_all_resolve_element(JSContext *ctx,
 {
     int resolve_type = magic & 3;
     int is_reject = magic & 4;
-    bool alreadyCalled = JS_ToBool(ctx, func_data[0]);
+    bool alreadyCalled;
     JSValueConst values = func_data[2];
     JSValueConst resolve = func_data[3];
     JSValueConst resolve_element_env = func_data[4];
@@ -130660,6 +130660,10 @@ static JSValue js_promise_all_resolve_element(JSContext *ctx,
 
     if (JS_ToInt32(ctx, &index, func_data[1]))
         return JS_EXCEPTION;
+    /* The function that rejects an element of allSettled holds the one that resolves it: they are called once together, and the mark is there. */
+    if (JS_VALUE_GET_TAG(func_data[0]) == JS_TAG_OBJECT)
+        func_data = vc(((JSCFunctionDataRecord *)JS_VALUE_GET_OBJ(func_data[0])->u.opaque)->data);
+    alreadyCalled = JS_ToBool(ctx, func_data[0]);
     if (alreadyCalled)
         return JS_UNDEFINED;
     func_data[0] = JS_TRUE;
@@ -130870,6 +130874,7 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
             }
 
             if (magic == PROMISE_MAGIC_allSettled) {
+                resolve_element_data[0] = resolve_element;
                 reject_element =
                     JS_NewCFunctionData(ctx, js_promise_all_resolve_element, 1,
                                         magic | 4, 6, resolve_element_data);
