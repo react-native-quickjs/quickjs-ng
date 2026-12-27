@@ -16768,12 +16768,12 @@ static void js_drc_pend_flush(JSRuntime *rt)
                 continue;
             rt->drc_pend[pi] = NULL;
             if (--JS_REF_COUNT(pp) <= 0) {
-                if (Y_IS(pp))
-                    continue;
-                if (unlikely(JS_GC_ENROLLED(pp))) {
+                if (unlikely(JS_GC_ENROLLED(pp))) {     /* also one in the range of the nursery, which is old then */
                     gcp_touch(rt, &pp->header);
                     continue;
                 }
+                if (Y_IS(pp))
+                    continue;
                 JS_REF_COUNT(pp) = 0;
                 if (!JS_GC_IN_ZCT(pp)) {
                     if (pp->class_id != JS_CLASS_OBJECT || !js_drc_zarray ||
