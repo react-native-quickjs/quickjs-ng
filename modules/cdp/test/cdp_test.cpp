@@ -853,6 +853,30 @@ TEST_F(CDPWaitTest, AFunctionListsOnlyTheVariablesItHolds) {
   EXPECT_EQ(of_class.find("Block"), std::string::npos) << of_class;
 }
 
+static std::string evaluate_command(int id, const std::string &frame, const std::string &text, const std::string &more = "") {
+  return R"J({"id":)J" + std::to_string(id) + R"J(,"method":"Debugger.evaluateOnCallFrame","params":{"callFrameId":")J" + frame +
+         R"J(","returnByValue":true,)J" + more + R"J("expression":")J" + text + "\"}}";
+}
+
+// A function in code of eval reaches the variables of that code, those it declared around itself, and the object of a `with`.
+TEST_F(CDPWaitTest, AFunctionInCodeOfEvalReachesWhatIsAroundIt) {
+  answers_ = {evaluate_command(5, "0", "[own, made, prop, kept, late].join()"), evaluate_command(6, "0", "kept", R"J("scopeNumber":1,)J")};
+  run("function f(kept) { with ({prop: 3, kept: 4}) { eval('let own = 1; var made = 2, late = 5; (function g() { debugger; })()'); } }\n"
+      "f(9); 1", "eval.js");
+  EXPECT_NE(find(R"J("id":5)J").find(R"J("value":"1,2,3,4,5")J"), std::string::npos) << find(R"J("id":5)J");
+  EXPECT_NE(find(R"J("id":6)J").find(R"J("value":4)J"), std::string::npos) << find(R"J("id":6)J");
+}
+
+// Code of eval that declares nothing has no scope of its own in the list: number 1 is the function around the block.
+TEST_F(CDPWaitTest, AScopeNumberCountsTheScopesThatAreShown) {
+  answers_ = {evaluate_command(5, "0", "inner", R"J("scopeNumber":0,)J"), evaluate_command(6, "0", "inner", R"J("scopeNumber":1,)J"),
+              evaluate_command(7, "0", "outer", R"J("scopeNumber":1,)J")};
+  run("function f() { let outer = 1; { let inner = 2; eval('debugger;'); } }\nf(); 1", "number.js");
+  EXPECT_NE(find(R"J("id":5)J").find(R"J("value":2)J"), std::string::npos) << find(R"J("id":5)J");
+  EXPECT_NE(find(R"J("id":6)J").find("inner is not defined"), std::string::npos) << find(R"J("id":6)J");
+  EXPECT_NE(find(R"J("id":7)J").find(R"J("value":1)J"), std::string::npos) << find(R"J("id":7)J");
+}
+
 TEST_F(CDPWaitTest, AStaticBlockIsOneFrame) {
   run("new class { static a = 1; static { debugger; } }; 7", "block.js");
   const std::string paused = find("Debugger.paused");

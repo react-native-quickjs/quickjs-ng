@@ -3674,6 +3674,8 @@ typedef struct InspScopes {
     JSAtom name;
     JSValueConst value;
     int result;
+    int at, shown, around;          /* scope number `at` is scope `shown` of the function that is `around` functions out */
+    int own;                        /* how many are of the frame's function */
 } InspScopes;
 
 static JSDebugScope *insp_new_scope(InspScopes *k, const char *kind, JSAtom name, JSValue object)
@@ -3848,6 +3850,8 @@ static int insp_frame_scopes(InspScopes *k, const JSDebugFnInfo *f, const JSFunc
         const char *kind = insp_scope_kind(f, scope);
         bool made = insp_is_class_scope(f, scope);
 
+        if (k->n <= k->at)
+            k->shown = scope, k->around = 0;
         if (scope == 0 && f->kind <= INSP_FN_ARROW)
             kind = "local";
         if (scope == 0 && f->kind == INSP_FN_MODULE) {
@@ -3978,6 +3982,9 @@ static int insp_closure_scopes(InspScopes *k, const JSDebugFnInfo *f, const JSFu
                 name = f->name;
         for (scope = insp_shown_scope(f, scope); scope >= 0; scope = insp_outer_scope(f, scope)) {
             const char *kind = scope == 0 && f->kind == INSP_FN_EVAL ? "closure" : insp_scope_kind(f, scope);
+
+            if (k->n <= k->at)
+                k->shown = scope, k->around = level;
             bool made = scope == 0 ? f->kind != INSP_FN_SCRIPT && f->kind != INSP_FN_EVAL : insp_is_class_scope(f, scope);
 
             for (int pass = 0; pass < 2; pass++) {
@@ -4105,6 +4112,7 @@ static int js_debug_scopes(InspScopes *k, int level, JSValueConst func)
             r = insp_frame_scopes(k, f, b, sf->arg_buf, max_int(sf->arg_count, b->arg_count), sf->var_buf, fr.copies || !fr.at.light ?
                                   b->var_count : regvm_light_var_bound(b), insp_scope_at(f, line, col),
                                   JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(sf->cur_func)->u.func.var_refs : NULL);
+            k->own = k->n;
             if (r == 0 && JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT)
                 r = insp_closure_scopes(k, f, b, JS_VALUE_GET_OBJ(sf->cur_func)->u.func.var_refs);
         } else if (b != NULL && k->want < 0) {
@@ -4128,12 +4136,14 @@ static int js_debug_scopes(InspScopes *k, int level, JSValueConst func)
         }
         js_debug_close_frame(ctx, &fr);
     }
+    if (k->n <= k->at)
+        k->around = INT_MAX;
     return r == 0 ? insp_global_scopes(k) : r;
 }
 
 int JS_GetDebugScopes(JSContext *ctx, int level, JSValueConst func, JSDebugScope **pscopes)
 {
-    InspScopes k = { ctx, NULL, 0, 0, -1, JS_ATOM_NULL, JS_UNDEFINED, -1 };
+    InspScopes k = { ctx, NULL, 0, 0, -1, JS_ATOM_NULL, JS_UNDEFINED, -1, -1, -1, 0, 0 };
 
     *pscopes = NULL;
 #if QJS_WASM && !QJS_JIT_TPL
@@ -4161,7 +4171,7 @@ void JS_FreeDebugScopes(JSContext *ctx, JSDebugScope *scopes, int count)
 
 int JS_SetDebugScopeVariable(JSContext *ctx, int level, JSValueConst func, int scope, const char *name, JSValue value)
 {
-    InspScopes k = { ctx, NULL, 0, 0, scope, JS_NewAtom(ctx, name), value, -1 };
+    InspScopes k = { ctx, NULL, 0, 0, scope, JS_NewAtom(ctx, name), value, -1, -1, -1, 0, 0 };
     int r;
 
     if (k.name == JS_ATOM_NULL) {
@@ -4179,33 +4189,62 @@ int JS_SetDebugScopeVariable(JSContext *ctx, int level, JSValueConst func, int s
     return r < 0 ? -3 : k.result;
 }
 
-/* The variable that a direct eval at the frame starts to look from, with scope number `*pskip` as the innermost: an index, -1 for none, or
-   JS_DEBUG_NO_SCOPES. Not 0 in `*pskip` afterwards: the scope is one around the function. */
-static int js_debug_frame_scope(JSContext *ctx, const JSFunctionBytecode *b, const JSDebugFrame *fr, int *pskip)
+/* The variable that a direct eval at the frame starts to look from, with scope `number` as the innermost: an index, -1 for none, or
+   JS_DEBUG_NO_SCOPES. In `*pown`: the scopes with a smaller number are of the function itself, and the others are around it. */
+static int js_debug_frame_scope(JSContext *ctx, const JSFunctionBytecode *b, const JSDebugFrame *fr, int level, int number, int *pown, JSDebugEval *e)
 {
     const JSDebugFnInfo *f = insp_info(ctx->rt, b);
-    int line, col, scope, skip = *pskip;
+    int line, col, scope, shown = -1;
 
-    *pskip = 0;
-
+    *pown = INT_MAX;
     if (f == NULL)
         return JS_DEBUG_NO_SCOPES;
+    if (number > 0) {
+        InspScopes k = { ctx, NULL, 0, 0, -1, JS_ATOM_NULL, JS_UNDEFINED, -1, number, -1, 0, 0 };
+        const int r = js_debug_scopes(&k, level, JS_UNDEFINED);
+
+        JS_FreeDebugScopes(ctx, k.list, k.n);
+        if (r == 0) {
+            *pown = k.own;
+            shown = e->shown = k.shown;
+            e->around = k.around;
+            if (number >= k.own)
+                return -1;
+        }
+    }
     line = js_debug_frame_line(ctx, fr, &col);
-    for (scope = insp_scope_at(f, line, col); scope >= 0; scope = f->scopes[scope].parent) {
+    for (scope = insp_scope_at(f, line, col); scope > 0; scope = f->scopes[scope].parent) {
         int found = -1;
 
+        if (shown >= 0 && insp_shown_scope(f, scope) != shown)
+            continue;
+        shown = -1;
         for (int i = b->arg_count; i < f->nvars; i++)
             if (f->vars[i].scope == scope)
                 found = i - b->arg_count;
-        if (found < 0 || scope == 0)
-            continue;
-        if (skip <= 0)
+        if (found >= 0)
             return found;
-        if (scope != f->body_scope || f->split >= 0) /* else it is one with the arguments */
-            skip--;
     }
-    *pskip = skip > 0 && f->split < 0 ? skip : 0;
     return -1;
+}
+
+/* Is variable `i` of those that the function has from outside one that can be used in the scope around it that `e` names? */
+static bool js_debug_is_reached(JSRuntime *rt, const JSFunctionBytecode *b, int i, const JSDebugEval *e)
+{
+    const JSDebugFnInfo *f = insp_info(rt, b);
+    int up, var, scope;
+
+    if (!insp_outer_var(f, i, &up, &var))
+        return true;
+    if (up != e->around)
+        return up > e->around;
+    while (up-- > 0)
+        f = f->parent;
+    if (var < 0)
+        return true;
+    for (scope = e->shown; scope >= 0 && scope != insp_var_scope(f, var); )
+        scope = insp_outer_scope(f, scope);
+    return scope >= 0;
 }
 
 /* The names that the scopes of a frame from number `first` to before number `scope` declare */
