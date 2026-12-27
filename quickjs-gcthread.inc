@@ -77,7 +77,9 @@ struct JSGCReader {
     void **held; size_t held_n, held_cap;
     /* the suggestion */
     uintptr_t *res; uint32_t *start; uint32_t groups;
-    uint64_t cycles, walk_most, walk_all, table_most, learned_new, forgotten;
+    uint64_t cycles;                            /* of the reader; atomic */
+    uint64_t walk_most, walk_all;
+    struct { uint64_t table_most, learned_new, forgotten, learned; } told, tell;    /* for gcw_stats: `tell` is the reader's, `told` what it was after the last walk */
     /* of the JS thread alone */
     void *kept; size_t kept_n, kept_now, kept_most;     /* memory that goes when the walk has ended, linked through its first word */
     size_t base, size0, spec_at; uint32_t group_at;     /* in use after the last walk, and when this one began */
@@ -346,7 +348,10 @@ static inline __attribute__((always_inline)) void gcw_edges(JSGCReader *w, void 
     default:
         return;
     }
-    gcw_words(&o, gp, sizeof(o));
+    /* the block of a plain object can be smaller than the structure: what the other classes have in `u` is in it only for them */
+    gcw_words(&o, gp, offsetof(JSObject, u));
+    if (o.o.class_id != JS_CLASS_OBJECT)
+        gcw_words(&o.w[offsetof(JSObject, u) / 8], (uint8_t *)gp + offsetof(JSObject, u), sizeof(o) - offsetof(JSObject, u));
     f(w, o.o.shape);
     e = gcw_shape(w, (uintptr_t)o.o.shape);
     n = e->n;
@@ -960,7 +965,7 @@ static bool gcw_suspects(JSGCReader *w)
         gcw_wait_done(w);
         if (tried > 64 && w->seen - before < 64 * 50)
             w->learned_n = old;
-        w->learned_new += w->learned_n - old0;
+        w->tell.learned_new += w->learned_n - old0;
         if (gcw_cancelled(w))
             return false;
         /* the groups again, without what is held */
@@ -1026,7 +1031,7 @@ static void gcw_learn(JSGCReader *w)
             continue;
         if (t != NULL && h.h.ref_count > 0 && h.h.ref_count <= t->met) {
             much |= t->used;
-            w->forgotten++;
+            w->tell.forgotten++;
             if (h.h.gc_obj_type == JS_GC_OBJ_TYPE_JS_CONTEXT)
                 gcw_push(w, (void ***)&w->loose, &w->loose_n, &w->loose_cap, (void *)p);
             continue;
@@ -1055,8 +1060,8 @@ static void gcw_walk(JSGCReader *w)
         gcw_learn(w);
     else
         w->groups = 0;
-    if (w->map_at > w->table_most)
-        w->table_most = w->map_at;
+    if (w->map_at > w->tell.table_most)
+        w->tell.table_most = w->map_at;
     if (w->map != NULL)
         munmap(w->map, w->map_size);
     w->map = NULL;
@@ -1140,7 +1145,8 @@ static void gcw_thread(void *opaque)
             gcw_drop(w);
             s = GCW_IDLE;
         }
-        w->cycles += gcr_clock() - t;
+        __atomic_fetch_add(&w->cycles, gcr_clock() - t, __ATOMIC_RELAXED);
+        w->tell.learned = w->learned_n;
         w->t_done = js_cycles();
         __atomic_store_n(&w->state, s, __ATOMIC_RELEASE);
     }
@@ -1412,6 +1418,7 @@ static void gcw_end(JSRuntime *rt, JSGCReader *w)
     rt->arena_state.walking = false;
     w->kept_now = 0;
     w->looked += w->walk_all;
+    w->told = w->tell;
     w->base = rt->gc_full_after = rt->malloc_state.malloc_size;
     __atomic_store_n(&w->state, GCW_DROP, __ATOMIC_RELEASE);
     sem_post(&w->wake);
@@ -1588,7 +1595,7 @@ static void gcw_stats(JSRuntime *rt)
 
     fprintf(stderr, "gc thread: walks %" PRIu64 " looked %" PRIu64 " garbage %" PRIu64 " suggested %" PRIu64 " refused %" PRIu64 "/%" PRIu64 " copied %" PRIu64
             " longest walk %.1f ms kept %zu KB, reader Mcycles %.0f, learned %zu (+%" PRIu64 " -%" PRIu64 ") given up %" PRIu64 " tables %zu KB\n",
-            w->walks, w->looked, w->found, w->suggested, w->refused, w->refused_n, w->copied, (double)w->walk_most / 3e6, w->kept_most >> 10, (double)w->cycles / 1e6, w->learned_n, w->learned_new, w->forgotten, w->given_up, (size_t)w->table_most >> 10);
+            w->walks, w->looked, w->found, w->suggested, w->refused, w->refused_n, w->copied, (double)w->walk_most / 3e6, w->kept_most >> 10, (double)__atomic_load_n(&w->cycles, __ATOMIC_RELAXED) / 1e6, (size_t)w->told.learned, w->told.learned_new, w->told.forgotten, w->given_up, (size_t)w->told.table_most >> 10);
     if (w->walks != 0)
         fprintf(stderr, "gc thread ms a walk: walk %.1f unseen %.1f copy %.1f rest %.1f unseen %.1f free %.1f\n", w->took[0] / 3e6 / w->walks, w->took[1] / 3e6 / w->walks,
                 w->took[2] / 3e6 / w->walks, w->took[3] / 3e6 / w->walks, w->took[4] / 3e6 / w->walks, w->took[5] / 3e6 / w->walks);
@@ -1598,6 +1605,16 @@ static void gcw_stats(JSRuntime *rt)
             fprintf(stderr, " %d:%u", i, w->by_class[i]);
     fprintf(stderr, "\n");
 }
+
+#ifdef QJS_GC_TRACE
+/* A program that ends without freeing its runtime tells its numbers as well. */
+static JSRuntime *gcw_last;
+static void gcw_at_exit(void)
+{
+    if (gcw_last != NULL)
+        gcw_stats(gcw_last);
+}
+#endif
 
 /* To be called before there are objects that it should know: those in large blocks and in memory of the backing allocator are listed from here on. */
 int JS_SetGCReader(JSRuntime *rt, int grow)
@@ -1619,6 +1636,12 @@ int JS_SetGCReader(JSRuntime *rt, int grow)
         __builtin_free(w);
         return -1;
     }
+#ifdef QJS_GC_TRACE
+    if (js_env("QJS_GC_STATS")) {
+        gcw_last = rt;
+        atexit(gcw_at_exit);
+    }
+#endif
     rt->gcw = w;
     rt->arena_state.listed = true;
     for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++)
@@ -1644,6 +1667,10 @@ static void gcw_stop(JSRuntime *rt)
     if (w == NULL)
         return;
     __atomic_store_n(&w->cancel, 1, __ATOMIC_RELEASE);
+#ifdef QJS_GC_TRACE
+    if (gcw_last == rt)
+        gcw_last = NULL;
+#endif
     __atomic_store_n(&w->quit, 1, __ATOMIC_RELEASE);
     sem_post(&w->wake);
 }

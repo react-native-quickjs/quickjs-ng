@@ -563,7 +563,9 @@ typedef struct JSMallocState {
 /* Upper bound on empty arenas kept for reuse, runtime-wide, so small
    allocations can reuse a block instead of asking the system allocator. */
 
-#if defined(__SANITIZE_ADDRESS__) || defined(FORCE_GC_AT_MALLOC)
+/* QJS_SANITIZED_ARENAS: a build with a sanitizer keeps the arenas and their regions, for the reader thread needs them (quickjs-gcthread.inc). It sees less:
+   not a block that is used after it was freed. */
+#if (defined(__SANITIZE_ADDRESS__) && !defined(QJS_SANITIZED_ARENAS)) || defined(FORCE_GC_AT_MALLOC)
 /* Route every allocation through the backing malloc so each block is seen
    individually: ASan can then poison a freed block, and a GC-stress build
    (FORCE_GC_AT_MALLOC) exposes prematurely-freed objects instead of the pool
@@ -643,7 +645,7 @@ typedef struct JSMallocBlockHeader {
 /* Arenas past the first JS_REGION_AFTER of a runtime are cut from 2 MB regions the kernel is asked to back with one huge page, so that a
    large heap is reached through few address translations. A small heap stays in blocks of the backing allocator. Only with the default
    allocator: another one's embedder expects to see the memory. */
-#if defined(__linux__) && !JS_ARENA_LARGE_BLOCKS_ONLY && !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_MEMORY__)
+#if defined(__linux__) && !JS_ARENA_LARGE_BLOCKS_ONLY && ((!defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_MEMORY__)) || defined(QJS_SANITIZED_ARENAS))
 #define JS_ARENA_REGIONS 1
 #else
 #define JS_ARENA_REGIONS 0
