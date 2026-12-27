@@ -1936,6 +1936,8 @@ static int parse_class_string_disjunction(REParseState *s, REStringList *cr,
 /* return -1 if error otherwise the character or a class range
    (CLASS_RANGE_BASE) if cr != NULL. In case of class range, 'cr' is
    initialized. Otherwise, it is ignored. */
+static bool re_has_named_captures(REParseState *s);
+
 static int get_class_atom(REParseState *s, REStringList *cr,
                           const uint8_t **pp, bool inclass)
 {
@@ -2039,6 +2041,11 @@ static int get_class_atom(REParseState *s, REStringList *cr,
                 c = CLASS_RANGE_BASE;
                 break;
             }
+            goto default_escape;
+        case 'k':
+            /* with a named group in the pattern it only refers to one */
+            if (inclass && !s->is_unicode && re_has_named_captures(s))
+                return re_parse_error(s, "invalid escape sequence in regular expression");
             goto default_escape;
         case 'q':
             if (s->unicode_sets && cr && inclass) {
