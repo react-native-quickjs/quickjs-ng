@@ -1499,7 +1499,7 @@ static int im_write(JSImSave *K)
         ok = fd >= 0 && pwrite(fd, w.p, w.n, 0) == (ssize_t)w.n && pwrite(fd, code, h.ncode, (off_t)h.code_off) == (ssize_t)h.ncode &&
              ftruncate(fd, (off_t)(h.code_off + h.ncode)) == 0;
         if (fd >= 0)
-            ok = close(fd) == 0 && ok && rename(tmp, K->out) == 0;
+            ok = close(fd) == 0 && ok && IM_RENAME(tmp, K->out) == 0;
         if (!ok && fd >= 0)
             unlink(tmp);
         if (ok && (K->links || js_env("QJS_JIT_UNIT") != NULL))
