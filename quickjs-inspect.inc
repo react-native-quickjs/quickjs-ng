@@ -176,38 +176,48 @@ static size_t insp_fn_name(JSRuntime *rt, JSObject *p, char *buf, size_t max)
     JSValue v = prs != NULL && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL ? pr->u.value : JS_UNDEFINED;
 
     buf[0] = '\0';
+    /* the one in the source, whatever a static `name` of the class is */
+    if (js_class_has_bytecode(p->class_id) && p->u.func.function_bytecode != NULL && p->u.func.function_bytecode->func_name != JS_ATOM_NULL &&
+        p->u.func.function_bytecode->func_name != JS_ATOM_empty_string)
+        return insp_atom(rt, buf, max, p->u.func.function_bytecode->func_name);
     if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING) {
         JSString *s = JS_VALUE_GET_STRING(v);
 
         return insp_string(s, buf, max);
     }
-    if (js_class_has_bytecode(p->class_id) && p->u.func.function_bytecode != NULL)
-        return insp_atom(rt, buf, max, p->u.func.function_bytecode->func_name);
     return 0;
 }
+
+static JSAsyncFunctionState *insp_generator(JSObject *p);
 
 /* What an object is an instance of, as far as it can be told without running code. */
 static size_t insp_class_name(JSRuntime *rt, JSObject *p, char *buf, size_t max)
 {
-    JSObject *o = p;
+    JSObject *o = p->shape->proto;
     int i;
 
-    for (i = 0; o != NULL && i < 1000; i++, o = o->shape->proto) {
+    /* the object of a generator is one of its function */
+    if (p->class_id == JS_CLASS_GENERATOR || p->class_id == JS_CLASS_ASYNC_GENERATOR) {
+        const JSAsyncFunctionState *s = insp_generator(p);
+        const size_t n = s != NULL ? insp_fn_name(rt, JS_VALUE_GET_OBJ(s->frame.cur_func), buf, max) : 0;
+
+        if (n != 0)
+            return n;
+    }
+    /* what `new F` of a function or of a class without a parent made is an F, whatever its prototype calls itself */
+    if (o != NULL) {
         JSValue c = insp_own(rt, o, JS_ATOM_constructor);
 
-        if (JS_VALUE_GET_TAG(c) == JS_TAG_OBJECT) {
+        if (JS_VALUE_GET_TAG(c) == JS_TAG_OBJECT && js_class_has_bytecode(JS_VALUE_GET_OBJ(c)->class_id) &&
+            !JS_VALUE_GET_OBJ(c)->u.func.function_bytecode->is_derived_class_constructor) {
             size_t n = insp_fn_name(rt, JS_VALUE_GET_OBJ(c), buf, max);
 
             if (n != 0 && !(n == 6 && memcmp(buf, "Object", 6) == 0))
                 return n;
-            if (n != 0)
-                break;
         }
     }
-    if (p->class_id == JS_CLASS_ARGUMENTS || p->class_id == JS_CLASS_MAPPED_ARGUMENTS)
-        return snprintf(buf, max, "Arguments");
     for (i = 0, o = p; o != NULL && i < 1000; i++, o = o->shape->proto) {
-        JSValue tag = insp_own(rt, o, JS_ATOM_Symbol_toStringTag);
+        JSValue tag = insp_own(rt, o, JS_ATOM_Symbol_toStringTag), c;
 
         if (JS_VALUE_GET_TAG(tag) == JS_TAG_STRING) {
             size_t n = insp_string(JS_VALUE_GET_STRING(tag), buf, max);
@@ -215,7 +225,16 @@ static size_t insp_class_name(JSRuntime *rt, JSObject *p, char *buf, size_t max)
             if (n != 0)
                 return n;
         }
+        c = insp_own(rt, o, JS_ATOM_constructor);
+        if (JS_VALUE_GET_TAG(c) == JS_TAG_OBJECT) {
+            size_t n = insp_fn_name(rt, JS_VALUE_GET_OBJ(c), buf, max);
+
+            if (n != 0 && !(n == 6 && memcmp(buf, "Object", 6) == 0))
+                return n;
+        }
     }
+    if (p->class_id == JS_CLASS_ARGUMENTS || p->class_id == JS_CLASS_MAPPED_ARGUMENTS)
+        return snprintf(buf, max, "Arguments");
     if (p->class_id != JS_CLASS_OBJECT && p->class_id < rt->class_count)
         return insp_atom(rt, buf, max, rt->class_array[p->class_id].class_name);
     snprintf(buf, max, "Object");
@@ -2259,8 +2278,12 @@ JSValue JS_GetDebugInternals(JSContext *ctx, JSValueConst v)
             break;
         r |= insp_add2(ctx, list, &n, "[[GeneratorState]]", JS_NewString(ctx, s == NULL ? "closed" : g->state == JS_GENERATOR_STATE_EXECUTING ? "running" : "suspended"));
         if (s != NULL) {
+            /* the function takes the global object for a missing receiver when it asks for it */
+            const JSFunctionBytecode *b = insp_code_of(JS_VALUE_GET_OBJ(s->frame.cur_func));
+            const bool sloppy = b != NULL && !b->is_strict_mode && b->realm != NULL;
+
             r |= insp_add2(ctx, list, &n, "[[GeneratorFunction]]", js_dup(s->frame.cur_func));
-            r |= insp_add2(ctx, list, &n, "[[GeneratorReceiver]]", js_dup(s->this_val));
+            r |= insp_add2(ctx, list, &n, "[[GeneratorReceiver]]", js_dup(sloppy && (JS_IsUndefined(s->this_val) || JS_IsNull(s->this_val)) ? b->realm->global_obj : s->this_val));
         }
         break;
     }
