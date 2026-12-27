@@ -831,6 +831,27 @@ TEST_F(CDPWaitTest, AResourceHasThePlaceOfItsValue) {
   EXPECT_NE(find(R"J("id":82)J").find(":2:15)"), std::string::npos) << find(R"J("id":82)J");
 }
 
+// The error of a variable that a statement reads before it does anything else is at the statement, in an arrow function at its expression.
+TEST_F(CDPWaitTest, AFirstReadHasThePlaceOfItsStatement) {
+  send(R"J({"id":90,"method":"Debugger.enable"})J");
+  int id = 91;
+  auto column = [&](const std::string &code) {
+    sent_.clear();
+    send(R"J({"id":)J" + std::to_string(id) + R"J(,"method":"Runtime.evaluate","params":{"expression":"(function () {\\n)J" + code + R"J(\\n})()"}})J");
+    const std::string r = find("\"id\":" + std::to_string(id++));
+    const size_t at = r.find(":2:");
+    return at == std::string::npos ? -1 : std::atoi(r.c_str() + at + 3);
+  };
+  EXPECT_EQ(column("return   none.x;"), 1);
+  EXPECT_EQ(column("return   1 + none;"), 14);
+  EXPECT_EQ(column("  if (!none) ;"), 3);
+  EXPECT_EQ(column("while (none.x) ;"), 13);
+  EXPECT_EQ(column("(() => none.x + 1)()"), 15);
+  EXPECT_EQ(column("(() => none ? 1 : 2)()"), 8);
+  EXPECT_EQ(column("(() => none && 1)()"), 13);
+  EXPECT_EQ(column("var f = () => ({}); f().a.b"), 26);
+}
+
 // The variables that a function does not use are gone when its maker has returned, and a scope without any is none.
 TEST_F(CDPWaitTest, AFunctionListsOnlyTheVariablesItHolds) {
   run("function make() { let held = 1, lost = 2; { let gone = 3; return function f() { return held; }; } }\n"

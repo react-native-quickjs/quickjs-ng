@@ -62007,6 +62007,10 @@ typedef struct JSFunctionDef {
     int last_opcode_pos; /* negative if no last opcode: -1, or LAST_OPCODE_PRIVATE_CHAIN */
 #define LAST_OPCODE_PRIVATE_CHAIN (-2) /* after an optional chain that ends in a private name */
     int source_loc_pos; /* the OP_source_loc whose position the next instruction has, or -1 if it is not known (emit_source_loc_at) */
+#if QJS_EMBED || JS_ENABLE_DEBUGGER
+    int first_at, first_line, first_col; /* where the code of a statement starts, and its position (js_first_load) */
+    int first_load;                      /* the OP_source_loc of the variable that it reads first, or -1 */
+#endif
     int ic_count; /* number of IC sites assigned in resolve_labels */
 
     BlockEnv *top_break; /* break/continue label stack */
@@ -64814,8 +64818,70 @@ static inline void emit_at(JSParseState *s, int line, int col)
 #endif
 }
 #define JS_EMIT_AT(s, line, col) emit_at(s, line, col)
+
+/* A statement starts here, or an expression that takes the place of one: a condition of a loop, the body of an arrow function. */
+static void js_first_load_from(JSParseState *s, int line, int col)
+{
+    JSFunctionDef *fd = s->cur_func;
+
+    fd->first_at = fd->byte_code.size;
+#if !QJS_EMBED
+    if (likely(s->ctx->debug_trace == NULL))
+        fd->first_at = -1;
+#endif
+    fd->first_line = line;
+    fd->first_col = col;
+    fd->first_load = -1;
+}
+
+/* The place of a read of a variable at `line`, `col`. V8 has the place of the statement for one that is the first thing the statement does. */
+static void js_emit_load_at(JSParseState *s, int line, int col)
+{
+    JSFunctionDef *fd = s->cur_func;
+    const DynBuf *bc = &fd->byte_code;
+    size_t at = fd->first_at;
+
+    if (fd->first_at < 0 || dbuf_error(bc) || at > bc->size)
+        goto own;
+    while (at < bc->size) {
+        if (bc->buf[at] != OP_source_loc && bc->buf[at] != OP_debug_stmt)
+            goto own;
+        at += opcode_info[bc->buf[at]].size;
+    }
+    fd->source_loc_pos = -1;
+    fd->first_load = bc->size;
+    emit_source_loc_at(s, fd->first_line, fd->first_col);
+    fd->source_loc_pos = -1; /* its position can still change */
+    return;
+ own:
+    emit_source_loc_at(s, line, col);
+}
+
+/* The expression ends that js_first_load_from was called for: its place is that of its last operation. */
+static void js_first_load_at_expr(JSParseState *s)
+{
+#if JS_ENABLE_DEBUGGER
+    JSFunctionDef *fd = s->cur_func;
+    DynBuf *bc = &fd->byte_code;
+
+    if (fd->first_load >= 0 && !dbuf_error(bc) && (size_t)fd->first_load + 9 <= bc->size && bc->buf[fd->first_load] == OP_source_loc && !s->expr_comma) {
+        put_u32(bc->buf + fd->first_load + 1, s->expr_line);
+        put_u32(bc->buf + fd->first_load + 5, s->expr_col);
+    }
+    fd->first_at = fd->first_load = -1;
+#endif
+}
+#define JS_STATEMENT_AT(s, line, col) js_first_load_from(s, line, col)
+#define JS_STATEMENT_HERE(s) js_first_load_from(s, (s)->token.line_num, (s)->token.col_num)
+#define JS_STATEMENT_AT_EXPR(s) js_first_load_at_expr(s)
+#define JS_NO_FIRST_LOAD(s) ((void)((s)->cur_func->first_at = -1)) /* V8 does something before the operands */
 #else
 #define JS_EMIT_AT(s, line, col) ((void)0)
+#define js_emit_load_at(s, line, col) emit_source_loc_at(s, line, col)
+#define JS_STATEMENT_AT(s, line, col) ((void)0)
+#define JS_STATEMENT_HERE(s) ((void)0)
+#define JS_STATEMENT_AT_EXPR(s) ((void)0)
+#define JS_NO_FIRST_LOAD(s) ((void)0)
 #endif
 
 /* Is it a text that a debugger evaluates, where private names mean those of any object? (JS_SetDebugPrivateNames) */
@@ -68768,6 +68834,7 @@ static __exception int js_parse_array_literal(JSParseState *s, uint32_t idx, boo
 {
     bool need_length;
 
+    JS_NO_FIRST_LOAD(s);
     if (idx == 0 && next_token(s))
         return -1;
     if (made)
@@ -70105,7 +70172,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
 #endif
             do_get_var:
                 if (name != JS_ATOM_undefined || !JS_DEBUG_TEXT(s))
-                    emit_source_loc_at(s, identifier_line_num, identifier_col_num);
+                    js_emit_load_at(s, identifier_line_num, identifier_col_num);
                 emit_op(s, OP_scope_get_var);
                 emit_own_atom(s, name);
                 emit_scope(s, s->cur_func->scope_level);
@@ -70216,6 +70283,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 return -1;
             if (!accept_lparen)
                 return js_parse_error(s, "invalid use of 'import()'");
+            JS_NO_FIRST_LOAD(s);
             if (js_parse_assign_expr(s))
                 return -1;
             if (s->token.val == ',') {
@@ -70247,6 +70315,9 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
     }
 
     optional_chaining_label = -1;
+#if JS_POSITIONS
+    bool after_call = false; /* a member of what a call returned: V8 has its read at the dot */
+#endif
     for(;;) {
         JSFunctionDef *fd = s->cur_func;
         bool has_optional_chain = false;
@@ -70289,6 +70360,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 at_col = s->token.col_num;
             }
             at_name = false;
+            after_call |= call_type == FUNC_CALL_NORMAL;
 #endif
             if (next_token(s))
                 return -1;
@@ -70612,7 +70684,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     if (has_optional_chain) {
                         optional_chain_test(s, &optional_chaining_label, 1);
                     }
-                    JS_EMIT_AT(s, at_line, at_col);
+                    JS_EMIT_AT(s, after_call && !has_optional_chain ? s->last_line_num : at_line, after_call && !has_optional_chain ? s->last_col_num : at_col);
                     emit_op(s, OP_get_field);
                     emit_atom(s, s->token.u.ident.atom);
 #if JS_ENABLE_DEBUGGER
@@ -70778,6 +70850,9 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
 static __exception int js_parse_unary(JSParseState *s, int parse_flags)
 {
     int op;
+#if JS_POSITIONS
+    const int first_line = s->token.line_num, first_col = s->token.col_num;
+#endif
 
     switch(s->token.val) {
     case '+':
@@ -70792,15 +70867,18 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
             return -1;
         switch(op) {
         case '-':
+            JS_EMIT_AT(s, first_line, first_col);
             emit_op(s, OP_neg);
             break;
         case '+':
+            JS_EMIT_AT(s, first_line, first_col);
             emit_op(s, OP_plus);
             break;
         case '!':
             emit_op(s, OP_lnot);
             break;
         case '~':
+            JS_EMIT_AT(s, first_line, first_col);
             emit_op(s, OP_not);
             break;
         case TOK_VOID:
@@ -70810,6 +70888,7 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
         default:
             abort();
         }
+        JS_EXPR_AT(s, first_line, first_col);
         parse_flags = 0;
         break;
     case TOK_DEC:
@@ -70847,12 +70926,14 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
                 fd->byte_code.buf[fd->last_opcode_pos] = OP_scope_get_var_undef;
             }
             emit_op(s, OP_typeof);
+            JS_EXPR_AT(s, first_line, first_col);
             parse_flags = 0;
         }
         break;
     case TOK_DELETE:
         if (js_parse_delete(s))
             return -1;
+        JS_EXPR_AT(s, first_line, first_col);
         parse_flags = 0;
         break;
     case TOK_AWAIT:
@@ -70948,6 +71029,9 @@ static __exception int js_parse_expr_binary(JSParseState *s, int level,
                                             int parse_flags)
 {
     int opcode, prec, min_prec;
+#if JS_ENABLE_DEBUGGER
+    int first_line = 0, first_col = 0, last = 0; /* the first operand of the same operator */
+#endif
 
     if (s->token.val == TOK_PRIVATE_NAME &&
         (parse_flags & PF_IN_ACCEPTED) && level >= 4 &&
@@ -70985,6 +71069,15 @@ static __exception int js_parse_expr_binary(JSParseState *s, int level,
 #if JS_POSITIONS
         const int at_line = s->token.line_num, at_col = s->token.col_num;
 #endif
+#if JS_ENABLE_DEBUGGER
+        const int tok = s->token.val;
+        const bool longer = tok == last;
+        if (!longer) {
+            first_line = s->expr_line;
+            first_col = s->expr_col;
+        }
+        last = tok;
+#endif
         if (next_token(s))
             return -1;
         emit_source_loc(s);
@@ -70992,6 +71085,10 @@ static __exception int js_parse_expr_binary(JSParseState *s, int level,
             return -1;
         JS_EMIT_AT(s, at_line, at_col);
         emit_op(s, opcode);
+#if JS_ENABLE_DEBUGGER
+        if (longer)
+            JS_EXPR_AT(s, first_line, first_col); /* V8 has one expression for them all */
+#endif
     }
 }
 
@@ -71001,6 +71098,10 @@ static __exception int js_parse_logical_rest(JSParseState *s, int op,
                                              int parse_flags)
 {
     int label1;
+#if JS_ENABLE_DEBUGGER
+    int line = s->expr_line, col = s->expr_col, n = 0; /* of the first operand, which V8 has for more than one operator */
+    const int at_line = s->token.line_num, at_col = s->token.col_num;
+#endif
 
     label1 = new_label(s);
 
@@ -71026,9 +71127,13 @@ static __exception int js_parse_logical_rest(JSParseState *s, int op,
                 return js_parse_error(s, "cannot mix ?? with && or ||");
             break;
         }
+#if JS_ENABLE_DEBUGGER
+        n++;
+#endif
     }
 
     emit_label(s, label1);
+    JS_EXPR_AT(s, n ? line : at_line, n ? col : at_col);
     return 0;
 }
 
@@ -71047,12 +71152,20 @@ static __exception int js_parse_coalesce_expr(JSParseState *s, int parse_flags)
             return -1;
     }
     if (s->token.val == TOK_DOUBLE_QUESTION_MARK) {
+#if JS_ENABLE_DEBUGGER
+        int line = s->expr_line, col = s->expr_col, at_line = 0, at_col = 0, n = 0;
+#endif
         label1 = new_label(s);
         for(;;) {
             const int part = COVER_NEW(s);
 
             if (next_token(s))
                 return -1;
+#if JS_ENABLE_DEBUGGER
+            at_line = s->token.line_num;
+            at_col = s->token.col_num;
+            n++;
+#endif
 
             emit_op(s, OP_dup);
             emit_op(s, OP_is_undefined_or_null);
@@ -71067,6 +71180,7 @@ static __exception int js_parse_coalesce_expr(JSParseState *s, int parse_flags)
                 break;
         }
         emit_label(s, label1);
+        JS_EXPR_AT(s, n > 1 ? line : at_line, n > 1 ? col : at_col);
     }
     return 0;
 }
@@ -71075,6 +71189,9 @@ static __exception int js_parse_coalesce_expr(JSParseState *s, int parse_flags)
 static __exception int js_parse_cond_expr(JSParseState *s, int parse_flags)
 {
     int label1, label2;
+#if JS_ENABLE_DEBUGGER
+    const int first_line = s->token.line_num, first_col = s->token.col_num;
+#endif
 
     if (js_parse_coalesce_expr(s, parse_flags))
         return -1;
@@ -71103,6 +71220,7 @@ static __exception int js_parse_cond_expr(JSParseState *s, int parse_flags)
         COVER_END(s, no);
 
         emit_label(s, label2);
+        JS_EXPR_AT(s, first_line, first_col);
     }
     return 0;
 }
@@ -71931,12 +72049,17 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                             fd->scopes[fd->scope_level].is_await_using = 1;
                     }
 
+#if JS_POSITIONS
+                    const int init_line = s->token.line_num, init_col = s->token.col_num;
+#endif
                     JS_STOP_HERE(s);
                     if (js_parse_assign_expr2(s, parse_flags))
                         goto var_error;
                     set_object_name(s, name);
 
                     if (tok == TOK_USING) {
+                        /* the check of the value, and what the end of the block calls if nothing with a place comes in between */
+                        JS_EMIT_AT(s, init_line, init_col);
                         emit_op(s, OP_using_check);
                         emit_u8(s, (parse_flags & PF_AWAIT_USING) != 0);
                         /* Stack: value, method. Store the method first.
@@ -72049,17 +72172,12 @@ static int is_let(JSParseState *s, int decl_mask)
         if (js_parse_seek_token(s, &pos)) {
             res = -1;
         }
-#if JS_POSITIONS
-                    const int init_line = s->token.line_num, init_col = s->token.col_num;
-#endif
     }
     return res;
 }
 
 /* Return 1 if the current token is `using` introducing a UsingDeclaration,
    0 if it is a plain identifier usage, or -1 on error.
-                        /* the check of the value, and what the end of the block calls if nothing with a place comes in between */
-                        JS_EMIT_AT(s, init_line, init_col);
    If `is_for_of` is true, `using of` is specifically treated as identifier
    per the for-of lookahead restriction. */
 static int is_using(JSParseState *s, bool is_for_of)
@@ -72624,6 +72742,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
         break;
     case TOK_RETURN:
         emit_source_loc_debug(s);
+        JS_STATEMENT_HERE(s);
         if (s->cur_func->is_eval) {
             js_parse_error(s, "return not in a function");
             goto fail;
@@ -72660,6 +72779,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
         emit_stop(s, 0, at_line, at_col);
 #endif
         emit_source_loc(s);
+        JS_STATEMENT_AT(s, at_line, at_col);
         if (js_parse_expr(s))
             goto fail;
         JS_EMIT_AT(s, at_line, at_col);
@@ -72725,12 +72845,16 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
     case TOK_IF:
         {
             int label1, label2, mask;
+#if JS_POSITIONS
+            const int at_line = s->token.line_num, at_col = s->token.col_num;
+#endif
             stop = JS_STOP_HERE(s);
             if (next_token(s))
                 goto fail;
             /* create a new scope for `let f;if(1) function f(){}` */
             push_scope(s);
             set_eval_ret_undefined(s);
+            JS_STATEMENT_AT(s, at_line, at_col);
             const size_t cond = s->cur_func->byte_code.size;
             if (js_parse_expr_paren(s))
                 goto fail;
@@ -72786,8 +72910,10 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             emit_label(s, label_cont);
             stop = JS_STOP_HERE(s);
             const size_t cond = s->cur_func->byte_code.size;
+            JS_STATEMENT_HERE(s);
             if (js_parse_expr_paren(s))
                 goto fail;
+            JS_STATEMENT_AT_EXPR(s);
             JS_DROP_STOP(s, stop, cond);
             emit_goto(s, OP_if_false, label_break);
             part = COVER_NEW(s);
@@ -72836,8 +72962,10 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 goto fail;
             stop = JS_STOP_HERE(s);
             const size_t cond = s->cur_func->byte_code.size;
+            JS_STATEMENT_HERE(s);
             if (js_parse_expr_paren(s))
                 goto fail;
+            JS_STATEMENT_AT_EXPR(s);
             JS_STOP_AT_EXPR(s, stop);
             JS_DROP_STOP(s, stop, cond);
             /* Insert semicolon if missing */
@@ -72989,8 +73117,10 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             } else {
                 emit_label(s, label_test);
                 stop = JS_STOP_HERE(s);
+                JS_STATEMENT_HERE(s);
                 if (js_parse_expr(s))
                     goto fail;
+                JS_STATEMENT_AT_EXPR(s);
                 JS_STOP_AT_EXPR(s, stop);
                 emit_goto(s, OP_if_false, label_break);
             }
@@ -73009,8 +73139,10 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 s->cur_func->source_loc_pos = -1; /* this part is moved */
                 emit_label(s, label_cont);
                 stop = JS_STOP_HERE(s);
+                JS_STATEMENT_HERE(s);
                 if (js_parse_expr(s))
                     goto fail;
+                JS_STATEMENT_AT_EXPR(s);
                 JS_STOP_AT_EXPR(s, stop);
                 emit_op(s, OP_drop);
                 if (label_test != label_body)
@@ -73114,11 +73246,15 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             int default_label_pos;
             BlockEnv break_entry;
 
+#if JS_POSITIONS
+            const int at_line = s->token.line_num, at_col = s->token.col_num;
+#endif
             emit_source_loc_debug(s);
             if (next_token(s))
                 goto fail;
 
             set_eval_ret_undefined(s);
+            JS_STATEMENT_AT(s, at_line, at_col);
             if (js_parse_expr_paren(s))
                 goto fail;
 
@@ -73436,7 +73572,11 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
         } else {
             int with_idx;
 
+#if JS_POSITIONS
+            const int at_line = s->token.line_num, at_col = s->token.col_num;
+#endif
             JS_STOP_HERE(s);
+            JS_STATEMENT_HERE(s);
             if (next_token(s))
                 goto fail;
 
@@ -73448,6 +73588,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                                   JS_VAR_DEF_WITH);
             if (with_idx < 0)
                 goto fail;
+            JS_EMIT_AT(s, at_line, at_col);
             emit_op(s, OP_to_object);
             emit_op(s, OP_put_loc);
             emit_u16(s, with_idx);
@@ -73572,6 +73713,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
     hasexpr:
         emit_source_loc(s);
         emit_debug(s);
+        JS_STATEMENT_HERE(s);
         if (js_parse_expr(s))
             goto fail;
         if (s->cur_func->eval_ret_idx >= 0) {
@@ -76535,6 +76677,10 @@ static void js_init_function_def_rest(JSContext *ctx, JSFunctionDef *fd)
     js_dbuf_init(ctx, &fd->byte_code);
     fd->last_opcode_pos = -1;
     fd->source_loc_pos = -1;
+#if QJS_EMBED || JS_ENABLE_DEBUGGER
+    fd->first_at = -1;
+    fd->first_load = -1;
+#endif
     js_dbuf_init(ctx, &fd->pc2line);
 }
 
@@ -79299,6 +79445,14 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
     js_dbuf_init(ctx, &bc_out);
     d3_ev = d3_build_events(ctx, s, &d3_n);
 
+    if (unlikely(s->refused_var != JS_ATOM_NULL)) {
+        dbuf_putc(&bc_out, OP_source_loc);
+        dbuf_put_u32(&bc_out, 1);
+        dbuf_put_u32(&bc_out, 1);
+        dbuf_putc(&bc_out, OP_throw_error);
+        dbuf_put_atom(ctx, &bc_out, JS_DupAtom(ctx, s->refused_var));
+        dbuf_putc(&bc_out, JS_THROW_VAR_REFUSED);
+    }
     /* first pass for runtime checks (must be done before the
        variables are created) */
     for(i = 0; i < s->global_var_count; i++) {
@@ -79450,14 +79604,6 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
                 LabelSlot *ls;
 
                 label = get_u32(bc_buf + pos + 1);
-    if (unlikely(s->refused_var != JS_ATOM_NULL)) {
-        dbuf_putc(&bc_out, OP_source_loc);
-        dbuf_put_u32(&bc_out, 1);
-        dbuf_put_u32(&bc_out, 1);
-        dbuf_putc(&bc_out, OP_throw_error);
-        dbuf_put_atom(ctx, &bc_out, JS_DupAtom(ctx, s->refused_var));
-        dbuf_putc(&bc_out, JS_THROW_VAR_REFUSED);
-    }
                 assert(label >= 0 && label < s->label_count);
                 ls = &s->label_slots[label];
                 if (code_match(&cc, ls->pos, OP_ret, -1)) {
@@ -81036,9 +81182,11 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
         case OP_return_async:
         case OP_throw:
         case OP_throw_error:
+            add_pc2line_info(s, bc_out.size, line_num, col_num); /* its own place, not that of what is dropped */
+            dbuf_put(&bc_out, bc_buf + pos, len);
             pos_next = skip_dead_code(s, bc_buf, bc_len, pos_next,
                                       &line_num, &col_num);
-            goto no_change;
+            break;
 
         case OP_goto:
             label = get_u32(bc_buf + pos + 1);
@@ -81187,8 +81335,6 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
                 jp->size = 4;
                 jp->pos = bc_out.size + 5;
                 jp->label = label;
-            add_pc2line_info(s, bc_out.size, line_num, col_num); /* its own place, not that of what is dropped */
-            dbuf_put(&bc_out, bc_buf + pos, len);
                 dbuf_putc(&bc_out, op);
                 dbuf_put_u32(&bc_out, atom);
                 dbuf_put_u32(&bc_out, ls->addr - bc_out.size);
@@ -102343,8 +102489,10 @@ static __exception int js_parse_function_decl2(JSParseState *s,
 
             COVER_FUNCTION(s);
             const int stop = JS_STOP_HERE(s);
+            JS_STATEMENT_HERE(s);
             if (js_parse_assign_expr(s))
                 goto fail;
+            JS_STATEMENT_AT_EXPR(s);
             JS_STOP_AT_EXPR(s, stop);
             emit_return_stop(s);
             JS_RETURN_AT_END(s);
