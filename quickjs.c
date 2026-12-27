@@ -20018,9 +20018,25 @@ fini:
 #define JS_THROW_PRIVATE_METHOD       5
 #define JS_THROW_PRIVATE_NO_SETTER    6
 #define JS_THROW_PRIVATE_NO_GETTER    7
+/* these are about a call where a variable or property is needed */
+#define JS_THROW_CALL_ASSIGNED        8
+#define JS_THROW_CALL_POSTFIX         9
+#define JS_THROW_CALL_PREFIX          10
+#define JS_THROW_CALL_FOR             11
 
 static void js_throw_constant(JSContext *ctx, JSAtom atom, int type)
 {
+    static const char *const calls[] = {
+        JS_TEXT_V8("invalid assignment left-hand side", "Invalid left-hand side in assignment"),
+        JS_TEXT_V8("invalid increment/decrement operand", "Invalid left-hand side expression in postfix operation"),
+        JS_TEXT_V8("invalid increment/decrement operand", "Invalid left-hand side expression in prefix operation"),
+        JS_TEXT_V8("invalid for in/of left hand-side", "Invalid left-hand side in for-loop"),
+    };
+
+    if (type >= JS_THROW_CALL_ASSIGNED && type <= JS_THROW_CALL_FOR) {
+        JS_ThrowReferenceError(ctx, "%s", calls[type - JS_THROW_CALL_ASSIGNED]);
+        return;
+    }
 #if QJS_EMBED
     if (type >= JS_THROW_PRIVATE_METHOD) {
         js_throw_v8_prop(ctx, "", type == JS_THROW_PRIVATE_METHOD ? "Private method '{b}' is not writable" :
@@ -61220,6 +61236,7 @@ typedef struct JSFunctionDef {
 
     DynBuf byte_code;
     int last_opcode_pos; /* negative if no last opcode: -1, or LAST_OPCODE_PRIVATE_CHAIN */
+    int template_call_pos; /* the last call of a template's tag, or 0 */
 #define LAST_OPCODE_PRIVATE_CHAIN (-2) /* after an optional chain that ends in a private name */
     int source_loc_pos; /* the OP_source_loc whose position the next instruction has, or -1 if it is not known (emit_source_loc_at) */
     int ic_count; /* number of IC sites assigned in resolve_labels */
@@ -67867,6 +67884,29 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
     case OP_get_super_value:
         depth = 3;
         break;
+    case OP_call:
+    case OP_call_method:
+    case OP_apply:
+    case OP_scope_eval:
+    case OP_scope_apply_eval:
+        /* Sloppy code may have a call there, which is an error only when it has returned (web compatibility of ECMA-262); a template with a
+           tag, a pattern and a logical assignment may not. */
+        if (fd->is_strict_mode || fd->last_opcode_pos == fd->template_call_pos || tok == '[' || tok == '{' ||
+            (tok >= TOK_LAND_ASSIGN && tok <= TOK_DOUBLE_QUESTION_MARK_ASSIGN))
+            goto invalid_lvalue;
+        if (opcode == OP_apply && get_u16(fd->byte_code.buf + fd->last_opcode_pos + 1) != 0)
+            goto invalid_lvalue; /* new f(...x) */
+        emit_op(s, OP_throw_error);
+        emit_atom(s, JS_ATOM_empty_string);
+        emit_u8(s, tok == TOK_FOR ? JS_THROW_CALL_FOR : tok == '+' ? JS_THROW_CALL_PREFIX :
+                tok == TOK_INC || tok == TOK_DEC ? JS_THROW_CALL_POSTFIX : JS_THROW_CALL_ASSIGNED);
+        /* what follows is never run: a property of the call's value */
+        emit_op(s, OP_get_field);
+        emit_atom(s, JS_ATOM_empty_string);
+        opcode = OP_get_field;
+        name = JS_ATOM_empty_string;
+        depth = 1;
+        break;
     default:
     invalid_lvalue:
         /* the last opcode may be missing */
@@ -67876,10 +67916,8 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
             return js_parse_error(s, "invalid for in/of left hand-side");
         } else if (tok == TOK_INC || tok == TOK_DEC) {
             return js_parse_error(s, "invalid increment/decrement operand");
-#if QJS_EMBED
         } else if (tok == '+') {
-            return js_parse_error(s, "Invalid left-hand side expression in prefix operation");
-#endif
+            return js_parse_error(s, JS_TEXT_V8("invalid increment/decrement operand", "Invalid left-hand side expression in prefix operation"));
         } else if (tok == '[' || tok == '{') {
             return js_parse_error(s, "invalid destructuring target");
         } else {
@@ -69463,6 +69501,8 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     }
                     break;
                 }
+                if (call_type == FUNC_CALL_TEMPLATE)
+                    fd->template_call_pos = fd->last_opcode_pos;
             }
             /* as the operand of another 'new', arguments that follow are that one's */
             if (call_type == FUNC_CALL_NEW)
@@ -69710,7 +69750,7 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
                 return -1;
             if (js_parse_unary(s, 0))
                 return -1;
-            if (get_lvalue(s, &opcode, &scope, &name, &label, NULL, true, JS_TEXT_V8(op, '+')))
+            if (get_lvalue(s, &opcode, &scope, &name, &label, NULL, true, '+'))
                 return -1;
             emit_op(s, OP_dec + op - TOK_DEC);
             put_lvalue(s, opcode, scope, name, label, PUT_LVALUE_KEEP_TOP,
