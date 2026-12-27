@@ -1274,6 +1274,34 @@ TEST_F(DebuggerTest, AConstructorPausedKeepsItsObject) {
       "plain,base,base,7,0,plain,base,base,7,3,plain,base,base,7,6");
 }
 
+// Without side effects: what the evaluation made itself may be changed, also
+// while only a register holds it; what was there before may not.
+TEST_F(DebuggerTest, WithoutSideEffectsNewObjectsCanChange) {
+  evalToString("var old = new Set([1]), it = old.values()");
+  const auto quiet = [&](const std::string &text) -> std::string {
+    if (!JS_SetDebugSideEffects(rt_, false)) return "no";
+    JSValue v = JS_Eval(ctx_, text.c_str(), text.size(), "", JS_EVAL_TYPE_GLOBAL);
+    const bool stopped = JS_SetDebugSideEffects(rt_, true);
+    std::string r = stopped ? "stopped" : JS_IsException(v) ? "exception" : valueToString(ctx_, v);
+    if (JS_IsException(v)) JS_FreeValue(ctx_, JS_GetException(ctx_));
+    JS_FreeValue(ctx_, v);
+    return r;
+  };
+  EXPECT_EQ(quiet("new Set().add(1).size"), "1");
+  EXPECT_EQ(quiet("new Date(5).setTime(6)"), "6");
+  EXPECT_EQ(quiet("/a/.test('a')"), "true");
+  EXPECT_EQ(quiet("[...[1, 2].values()].length"), "2");
+  EXPECT_EQ(quiet("[...old.values()].length"), "1");
+  EXPECT_EQ(quiet("old.add(2)"), "stopped");
+  EXPECT_EQ(quiet("[...it]"), "stopped");
+  EXPECT_EQ(quiet("(async function () { await 1 })()"), "stopped");
+  EXPECT_EQ(quiet("(function () { let s = 0; for (const x of [1, 2]) s += x; return s })()"), "3");
+  evalToString("/(o)/.exec('o')");
+  EXPECT_EQ(quiet("/(n)/.exec('n')[1]"), "n");
+  EXPECT_EQ(evalToString("RegExp.$1"), "o");
+  EXPECT_EQ(evalToString("[...it].length + old.size"), "2");
+}
+
 #endif  // JS_ENABLE_DEBUGGER
 
 }  // namespace

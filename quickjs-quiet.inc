@@ -6,8 +6,8 @@
  * `catch` takes. The lists are those of V8.
  *
  * Nothing of this costs the ordinary program time:
- *  - An object is new if the collector's list has it: the list is put aside at the start. There is no collection until the end, and no object of the
- *    nursery is new, because it gives no cells meanwhile.
+ *  - An object is new if the collector's list has it, or the list of those that only registers refer to: both are put aside at the start. There is no
+ *    collection until the end, and no object of the nursery is new, because it gives no cells meanwhile.
  *  - The register VM runs one instruction after the other with regvm_step() and looks at each before. The stack VM looks at a function when it is
  *    called, and refuses those that write to any object.
  *  - The functions that call native code are exchanged in the runtime's table of classes.
@@ -21,8 +21,11 @@ typedef struct JSQuiet {
     JSClassCall **calls;            /* the functions of the table of classes as they were */
     int ncalls;
     bool stopped;
-    void **zct;                     /* the objects that were not on the list because nothing counted them */
-    uint32_t nzct;
+    struct list_head old_zero;      /* and that of the objects that nothing counts */
+    uint32_t nzero;
+    /* what RegExp.$1 and the like come from, of each realm: a match is no change */
+    struct JSQuietMatch { JSContext *ctx; bool valid; int n; JSValue input, subject; const uint8_t *cap[20], *last[2]; } *matches;
+    int nmatches;
     void **made;                    /* new objects that were found before: a hash table by address, which stays right when they are freed */
     uint32_t made_size, made_count;
 #if QJS_REGVM
@@ -160,7 +163,7 @@ static void js_quiet_put(void **tab, uint32_t size, void *p)
 static bool js_quiet_made(JSRuntime *rt, JSGCObjectHeader *h)
 {
     JSQuiet *q = rt->debug_quiet;
-    struct list_head *el;
+    struct list_head *const lists[] = { &rt->gc_obj_list, &rt->gc_zero_ref_count_list }, *el;
     uint32_t i;
 
 #if QJS_REGVM
@@ -169,19 +172,10 @@ static bool js_quiet_made(JSRuntime *rt, JSGCObjectHeader *h)
 #endif
     if (js_quiet_has(q->made, q->made_size, h))
         return true;
-    for (el = rt->gc_obj_list.prev; el != &rt->gc_obj_list; el = el->prev)
-        if (el == &h->link)
-            goto found;
-    /* only now: a new object may have the memory of a dead one that was not on the list */
-    for (i = 0; i < q->nzct; i++)
-        if (q->zct[i] == h)
-            return false;
-#if QJS_DRC
-    /* nothing may count it yet */
-    for (i = 0; i < rt->zct_len; i++)
-        if (JS_VALUE_GET_PTR(rt->zct[i]) == (void *)h)
-            goto found;
-#endif
+    for (i = 0; i < countof(lists); i++)
+        for (el = lists[i]->prev; el != lists[i]; el = el->prev)
+            if (el == &h->link)
+                goto found;
     return false;
  found:
     if (q->made_count * 2 >= q->made_size) {
@@ -293,10 +287,12 @@ static bool js_quiet_may_set(JSContext *ctx, JSVarRef *v, const JSRegRun *f)
     return js_quiet_stop(ctx);
 }
 
-/* The instructions that ask an iterator for the next value do that of the built-in ones themselves. */
+/* The instructions that ask an iterator for the next value do that of the built-in ones themselves. An array stands for itself there, and the place
+   in it is the program's own. */
 static bool js_quiet_may_advance(JSContext *ctx, JSValueConst it)
 {
-    return JS_VALUE_GET_TAG(it) != JS_TAG_OBJECT || JS_VALUE_GET_OBJ(it)->class_id == JS_CLASS_OBJECT || js_quiet_may_write(ctx, it);
+    return JS_VALUE_GET_TAG(it) != JS_TAG_OBJECT || JS_VALUE_GET_OBJ(it)->class_id == JS_CLASS_OBJECT ||
+        JS_VALUE_GET_OBJ(it)->class_id == JS_CLASS_ARRAY || js_quiet_may_write(ctx, it);
 }
 
 /* May the instruction run? */
@@ -410,6 +406,50 @@ static void js_quiet_move(struct list_head *to, struct list_head *from)
     }
 }
 
+static bool js_quiet_keep_matches(JSRuntime *rt, JSQuiet *q)
+{
+    struct list_head *el;
+    int n = 0;
+
+    list_for_each(el, &rt->context_list)
+        n++;
+    q->matches = insp_calloc(n + 1, sizeof(*q->matches));
+    if (q->matches == NULL)
+        return false;
+    list_for_each(el, &rt->context_list) {
+        JSContext *ctx = list_entry(el, JSContext, link);
+        struct JSQuietMatch *m = &q->matches[q->nmatches++];
+
+        m->ctx = JS_DupContext(ctx);
+        m->valid = ctx->re_legacy_valid;
+        m->n = ctx->re_legacy_n;
+        m->input = js_dup(ctx->re_input);
+        m->subject = js_dup(ctx->re_subject);
+        memcpy(m->cap, ctx->re_legacy_cap, sizeof(m->cap));
+        memcpy(m->last, ctx->re_legacy_last, sizeof(m->last));
+    }
+    return true;
+}
+
+static void js_quiet_put_matches(JSQuiet *q)
+{
+    for (int i = 0; i < q->nmatches; i++) {
+        struct JSQuietMatch *m = &q->matches[i];
+        JSContext *ctx = m->ctx;
+
+        JS_FreeValue(ctx, ctx->re_input);
+        JS_FreeValue(ctx, ctx->re_subject);
+        ctx->re_legacy_valid = m->valid;
+        ctx->re_legacy_n = m->n;
+        ctx->re_input = m->input;
+        ctx->re_subject = m->subject;
+        memcpy(ctx->re_legacy_cap, m->cap, sizeof(m->cap));
+        memcpy(ctx->re_legacy_last, m->last, sizeof(m->last));
+        JS_FreeContext(ctx);
+    }
+    insp_free(q->matches);
+}
+
 static bool js_quiet_begin(JSRuntime *rt)
 {
     JSQuiet *q;
@@ -423,21 +463,23 @@ static bool js_quiet_begin(JSRuntime *rt)
     if (q == NULL)
         return false;
     q->calls = insp_calloc(rt->class_count, sizeof(*q->calls));
-    if (q->calls == NULL) {
+    if (q->calls == NULL || !js_quiet_keep_matches(rt, q)) {
+        insp_free(q->calls);
         insp_free(q);
         return false;
     }
-#if QJS_DRC
-    if (rt->zct_len != 0 && (q->zct = insp_malloc(rt->zct_len * sizeof(*q->zct))) != NULL)
-        for (q->nzct = 0; q->nzct < rt->zct_len; q->nzct++)
-            q->zct[q->nzct] = JS_VALUE_GET_PTR(rt->zct[q->nzct]);
-#endif
     q->ncalls = rt->class_count;
     for (i = 0; i < q->ncalls; i++)
         if ((q->calls[i] = rt->class_array[i].call) != NULL)
             rt->class_array[i].call = js_quiet_call;
     init_list_head(&q->old);
     js_quiet_move(&q->old, &rt->gc_obj_list);
+    init_list_head(&q->old_zero);
+    js_quiet_move(&q->old_zero, &rt->gc_zero_ref_count_list);
+#if QJS_DRC
+    q->nzero = rt->zct_nobj;
+    rt->zct_nobj = 0;
+#endif
 #if QJS_REGVM
     if (rt->nursery != NULL)
         for (i = 0; i < Y_NCLS; i++) {
@@ -477,11 +519,16 @@ static bool js_quiet_end(JSRuntime *rt)
     /* the new objects come after the old ones, as they would */
     js_quiet_move(&q->old, &rt->gc_obj_list);
     js_quiet_move(&rt->gc_obj_list, &q->old);
+    js_quiet_move(&q->old_zero, &rt->gc_zero_ref_count_list);
+    js_quiet_move(&rt->gc_zero_ref_count_list, &q->old_zero);
+#if QJS_DRC
+    rt->zct_nobj += q->nzero;
+#endif
     for (i = 0; i < q->ncalls; i++)
         if (q->calls[i] != NULL)
             rt->class_array[i].call = q->calls[i];
+    js_quiet_put_matches(q);
     insp_free(q->calls);
-    insp_free(q->zct);
     insp_free(q->made);
     insp_free(q);
     return stopped;

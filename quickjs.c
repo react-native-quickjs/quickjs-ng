@@ -33911,6 +33911,11 @@ static JSValue regvm_map_iterator(JSContext *ctx, JSValue v);
 static JSValue regvm_iterator_next(JSContext *ctx, JSValue it);
 #endif
 
+#if JS_ENABLE_DEBUGGER
+static bool js_quiet_may_write(JSContext *ctx, JSValueConst v);
+static bool js_quiet_stop(JSContext *ctx);
+#endif
+
 static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
 {
     JSValue iterator, enumobj, method, value;
@@ -33918,6 +33923,13 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
     JSValue *arrp;
     uint32_t i, count32, pos;
 
+#if JS_ENABLE_DEBUGGER
+    /* those of the engine are moved on without a call */
+    if (JS_QUIET(ctx->rt) && JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_OBJECT &&
+        (JS_VALUE_GET_OBJ(sp[-1])->class_id == JS_CLASS_MAP_ITERATOR || JS_VALUE_GET_OBJ(sp[-1])->class_id == JS_CLASS_SET_ITERATOR) &&
+        !js_quiet_may_write(ctx, sp[-1]))
+        return -1;
+#endif
 #if QJS_JIT
     /* compiled code may have counted in doubles */
     if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(sp[-2])) && JS_VALUE_GET_FLOAT64(sp[-2]) >= 0 && JS_VALUE_GET_FLOAT64(sp[-2]) <= INT32_MAX)
@@ -35335,7 +35347,6 @@ static bool needs_backtrace(JSValue exc)
 }
 
 #if JS_ENABLE_DEBUGGER
-static bool js_quiet_may_write(JSContext *ctx, JSValueConst v);
 #if QJS_REGVM
 static bool js_quiet_op(JSContext *ctx, JSRegRun *f, const uint8_t *ip, const JSValue *regs);
 #else
@@ -60201,7 +60212,7 @@ static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val,
     case JS_GENERATOR_STATE_SUSPENDED_START:
         if (magic == GEN_MAGIC_NEXT) {
 #if QJS_JIT
-            if (ctx->rt->jit != NULL) {
+            if (ctx->rt->jit != NULL && !JS_QUIET(ctx->rt)) {
                 int k = js_jit_gen_step(ctx, s, JS_UNDEFINED, &ret);
 
                 if (k != 0) {
@@ -60227,7 +60238,7 @@ static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val,
         /* fall thru */
     case JS_GENERATOR_STATE_SUSPENDED_YIELD:
 #if QJS_JIT
-        if (magic == GEN_MAGIC_NEXT && s->state == JS_GENERATOR_STATE_SUSPENDED_YIELD && ctx->rt->jit != NULL) {
+        if (magic == GEN_MAGIC_NEXT && s->state == JS_GENERATOR_STATE_SUSPENDED_YIELD && ctx->rt->jit != NULL && !JS_QUIET(ctx->rt)) {
             int k = js_jit_gen_step(ctx, s, argv[0], &ret);
 
             if (k != 0) {
@@ -60662,7 +60673,7 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
 
  again:
 #if QJS_JIT
-    if (ctx->rt->jit != NULL && !s->func_state.throw_flag) {
+    if (ctx->rt->jit != NULL && !s->func_state.throw_flag && !JS_QUIET(ctx->rt)) {
         int k = js_jit_async_step(ctx, &s->func_state, &func_ret);
 
         if (k == 1) {
@@ -60700,6 +60711,14 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
             JSJobEntry *e;
 
             /* await */
+#if JS_ENABLE_DEBUGGER
+            if (JS_QUIET(ctx->rt)) {
+                /* it would go on when the evaluation is over */
+                JS_FreeValue(ctx, value);
+                js_quiet_stop(ctx);
+                goto fail;
+            }
+#endif
             JS_FreeValue(ctx, func_ret); /* not used */
             if (!JS_IsObject(value) && !JS_PROMISES_WATCHED(ctx->rt)) {
                 /* nobody sees the settled promise this would make: the function goes on in a job as if there were one */
@@ -60774,7 +60793,7 @@ static __attribute__((noinline)) JSValue js_async_function_call_plain(JSContext 
     int code = 0;
 
 #if QJS_JIT
-    code = b->gen_yields == 3 && rt->jit != NULL ? js_jit_gen_ready(ctx, b) : 0;
+    code = b->gen_yields == 3 && rt->jit != NULL && !JS_QUIET(rt) ? js_jit_gen_ready(ctx, b) : 0;
     if (code < 0)
         return JS_EXCEPTION;
     if (code)
@@ -60789,7 +60808,7 @@ static __attribute__((noinline)) JSValue js_async_function_call_plain(JSContext 
         if (async_func_init(ctx, &fs, func_obj, this_obj, argc, argv, async_func_size(b, argc) <= sizeof(room) ? room : NULL))
             return JS_EXCEPTION;
 #if QJS_JIT
-        if (rt->jit != NULL)
+        if (rt->jit != NULL && !JS_QUIET(rt))
             k = js_jit_async_step(ctx, &fs, &ret);
 #endif
         if (k == 0)
