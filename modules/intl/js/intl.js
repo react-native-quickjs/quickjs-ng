@@ -915,7 +915,13 @@
     return s;
   }
 
-  function initializeDateTimeFormat(dtf, locales, options) {
+  /*
+   * CreateDateTimeFormat. `required` ('date', 'time' or 'any') says which fields
+   * make the defaults unnecessary, `defaults` ('date', 'time' or 'all') which
+   * ones are added otherwise. An era or the name of a time zone alone is no
+   * choice of fields: both stand beside the defaults.
+   */
+  function createDateTimeFormat(locales, options, required, defaults) {
     var requestedLocales = canonicalizeLocaleList(locales);
     options = coerceOptionsToObject(options);
 
@@ -982,16 +988,31 @@
     var dateStyle = getOption(options, 'dateStyle', DATE_STYLES, undefined);
     var timeStyle = getOption(options, 'timeStyle', DATE_STYLES, undefined);
 
-    if ((dateStyle !== undefined || timeStyle !== undefined) && anyComponent) {
-      throw new TypeError(
-        'Cannot use dateStyle or timeStyle with individual date-time components');
-    }
-
-    /* Defaults: with nothing requested at all, year/month/day numeric. */
-    if (dateStyle === undefined && timeStyle === undefined && !anyShown) {
-      components.year = 'numeric';
-      components.month = 'numeric';
-      components.day = 'numeric';
+    if (dateStyle !== undefined || timeStyle !== undefined) {
+      if (anyComponent) {
+        throw new TypeError(
+          'Cannot use dateStyle or timeStyle with individual date-time components');
+      }
+      if (required === 'date' && timeStyle !== undefined) {
+        throw new TypeError('Invalid option : timeStyle');
+      }
+      if (required === 'time' && dateStyle !== undefined) {
+        throw new TypeError('Invalid option : dateStyle');
+      }
+    } else {
+      var c = components;
+      var chosen =
+        (required !== 'time' && (c.weekday !== undefined || c.year !== undefined ||
+          c.month !== undefined || c.day !== undefined)) ||
+        (required !== 'date' && (c.dayPeriod !== undefined || c.hour !== undefined ||
+          c.minute !== undefined || c.second !== undefined ||
+          c.fractionalSecondDigits !== undefined));
+      if (!chosen && defaults !== 'time') {
+        c.year = c.month = c.day = 'numeric';
+      }
+      if (!chosen && defaults !== 'date') {
+        c.hour = c.minute = c.second = 'numeric';
+      }
     }
 
     var skeleton = (dateStyle === undefined && timeStyle === undefined)
@@ -1023,8 +1044,7 @@
     if (!components.hour && dateStyle === undefined && timeStyle === undefined) {
       state.hourCycle = undefined;
     }
-    dtfState.set(dtf, state);
-    return dtf;
+    return state;
   }
 
   function getBooleanOptionOrUndefined(options, prop) {
@@ -1049,7 +1069,7 @@
       /* Legacy: calling without new yields a new instance. */
       return new DateTimeFormat(locales, options);
     }
-    initializeDateTimeFormat(this, locales, options);
+    dtfState.set(this, createDateTimeFormat(locales, options, 'any', 'date'));
   }
 
   ObjectDefineProperty(DateTimeFormat, 'prototype', {
@@ -1546,21 +1566,9 @@
         return memoFormatter(memo, DateTimeFormat, locales, required).format(t);
       }
       memoStats.bypasses++;
-      var o = coerceOptionsToObject(options);
-      var merged = Object.create(o);
-      var anySet = o.dateStyle !== undefined || o.timeStyle !== undefined;
-      if ((kind === 'date' && o.timeStyle !== undefined) ||
-          (kind === 'time' && o.dateStyle !== undefined)) {
-        throw new TypeError('Invalid option : ' +
-          (kind === 'date' ? 'timeStyle' : 'dateStyle'));
-      }
-      for (var i = 0; !anySet && i < relevant.length; i++) {
-        anySet = o[relevant[i]] !== undefined;
-      }
-      if (!anySet) {
-        for (var k in required) merged[k] = required[k];
-      }
-      return new DateTimeFormat(locales, merged).format(t);
+      var state = createDateTimeFormat(locales, options, kind,
+                                       kind === 'any' ? 'all' : kind);
+      return native.dtfFormat(state.handle, toDateTimeValue(t));
     } }).m;
   }
 

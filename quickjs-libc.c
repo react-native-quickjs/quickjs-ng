@@ -2767,8 +2767,10 @@ static int handle_posted_message(JSRuntime *rt, JSContext *ctx,
 #define JS_OS_POLL_ENDLESS     (1 << 3) /* a promise of Atomics.waitAsync without a timeout is worth waiting for */
 
 #ifdef USE_WORKER
-static void js_os_wake_wait(JSRuntime *rt, void *opaque)
+static void js_os_wake_wait(JSRuntime *rt, int64_t delay_ns, void *opaque)
 {
+    if (delay_ns > 0)
+        return; /* the loop asks JS_NextAsyncWait itself */
     JSThreadState *ts = opaque;
 
     js_waker_signal(&ts->wait_waker);

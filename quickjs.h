@@ -1112,6 +1112,8 @@ JS_EXTERN int JS_AddIntrinsicWeakRef(JSContext *ctx);
 JS_EXTERN int JS_AddPerformance(JSContext *ctx);
 JS_EXTERN int JS_AddIntrinsicDOMException(JSContext *ctx);
 JS_EXTERN int JS_AddIntrinsicAToB(JSContext *ctx);
+/* The function structuredClone. JS_NewContext adds it. */
+JS_EXTERN int JS_AddIntrinsicStructuredClone(JSContext *ctx);
 #if defined(QJS_WASM) && QJS_WASM
 /* The object WebAssembly. JS_NewContext adds it. */
 JS_EXTERN int JS_AddIntrinsicWebAssembly(JSContext *ctx);
@@ -1777,7 +1779,9 @@ JS_EXTERN void JS_SetCanBlock(JSRuntime *rt, bool can_block);
    not call the engine or wait for a thread that does. It is not called after
    JS_SetAsyncWaitWake with another function, or JS_FreeRuntime, has returned. What
    was notified before it was set is only told by JS_NextAsyncWait. */
-typedef void JSAsyncWaitWakeFunc(JSRuntime *rt, void *opaque);
+/* `delay_ns` is 0 then. It is above 0 when a wait with a timeout has begun, on the
+   runtime's thread and without the lock: the time until it ends. */
+typedef void JSAsyncWaitWakeFunc(JSRuntime *rt, int64_t delay_ns, void *opaque);
 JS_EXTERN void JS_SetAsyncWaitWake(JSRuntime *rt, JSAsyncWaitWakeFunc *func, void *opaque);
 /* Settles the promises that were notified, in that order, and then those whose
    timeout is over. Runs no JS, but there can be jobs afterwards. Returns how many. */

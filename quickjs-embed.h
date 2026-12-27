@@ -541,6 +541,17 @@ typedef struct QJSJobQueue QJSJobQueue;
 JS_EXTERN QJSJobQueue *JS_NewJobQueue(JSRuntime *rt);
 JS_EXTERN void JS_FreeJobQueue(JSRuntime *rt, QJSJobQueue *q);
 JS_EXTERN void JS_SetContextJobQueue(JSContext *ctx, QJSJobQueue *q);
+/* The callbacks of FinalizationRegistry go to `q`, for JS_RunJobs(). `wake` is
+   called in a collection, when the first one enters an empty queue: it may only
+   arrange for that call. */
+JS_EXTERN void JS_SetFinalizerQueue(JSRuntime *rt, QJSJobQueue *q,
+                                    void (*wake)(JSRuntime *rt, void *opaque),
+                                    void *opaque);
+/* Runs a full collection, then gives the objects for which `wanted` is true:
+   their number, and *out, which free() releases after each value. -1: threw. */
+JS_EXTERN int JS_QueryObjects(JSContext *ctx,
+                              bool (*wanted)(void *opaque, JSValueConst obj),
+                              void *opaque, JSValue **out);
 /* Calls func with no arguments, in its own context. */
 JS_EXTERN int JS_EnqueueFunction(JSContext *ctx, QJSJobQueue *q,
                                  JSValueConst func);
@@ -617,6 +628,10 @@ typedef struct QJSPlace {
     JSValue source_line;       /* owned, string or undefined */
 } QJSPlace;
 JS_EXTERN bool JS_GetThrowPlace(JSContext *ctx, JSValueConst error,
+                                QJSPlace *out);
+/* The place of the first frame that the error has, or that
+   Error.captureStackTrace() gave the object. */
+JS_EXTERN bool JS_GetErrorPlace(JSContext *ctx, JSValueConst error,
                                 QJSPlace *out);
 
 /* ---- Contexts -------------------------------------------------------------- */

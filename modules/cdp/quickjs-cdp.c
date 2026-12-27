@@ -2784,6 +2784,29 @@ static void set_variable_value(QJSCDPAgent *agent, int id, const Json *params) {
 
 /* Does the source only read? It is looked at word by word, and what is not known
    to be harmless is refused: every call, assignment and statement. */
+/* From behind `function` to behind its body, whatever that does; NULL if this
+   does not see where it ends. */
+static const char *skip_function(const char *p) {
+  int depth = 0;
+  bool body = false;
+  for (; *p; p++) {
+    if (*p == '\'' || *p == '"') {
+      const char quote = *p++;
+      while (*p && *p != quote) p += *p == '\\' && p[1] ? 2 : 1;
+      if (!*p) return NULL;
+    } else if (*p == '/' || *p == '`') {
+      return NULL; /* a comment, a pattern or a template */
+    } else if (*p == '(' || *p == '[' || *p == '{') {
+      body |= depth == 0 && *p == '{';
+      depth++;
+    } else if (*p == ')' || *p == ']' || *p == '}') {
+      if (--depth == 0 && body) return p + 1;
+      if (depth < 0) return NULL;
+    }
+  }
+  return NULL;
+}
+
 static bool only_reads(const char *p) {
   static const char *const refused[] = {
       "delete", "new",   "await", "yield",  "import", "function", "class",
@@ -2792,6 +2815,8 @@ static bool only_reads(const char *p) {
       "super",  "break", "continue"};
   bool operand = false; /* what stands before could be called or divided */
   bool dot = false;
+  bool literal = false; /* what stands before is one, and calling it throws */
+  bool first = true;    /* `function` declares one here */
   while (*p) {
     const unsigned char c = (unsigned char)*p;
     if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
@@ -2800,7 +2825,8 @@ static bool only_reads(const char *p) {
       const char quote = *p++;
       while (*p && *p != quote) p += *p == '\\' && p[1] ? 2 : 1;
       if (!*p++) return true; /* the parser says what is wrong */
-      operand = true;
+      operand = literal = true;
+      first = false;
     } else if (isalnum(c) || c == '_' || c == '$' || c >= 0x80) {
       const char *start = p;
       while (isalnum((unsigned char)*p) || *p == '_' || *p == '$' ||
@@ -2809,7 +2835,16 @@ static bool only_reads(const char *p) {
       const size_t n = (size_t)(p - start);
       const bool member = dot;
       dot = false;
+      if (!member && !operand && !first && n == 8 &&
+          memcmp(start, "function", 8) == 0) {
+        if (!(p = skip_function(p))) return false;
+        operand = true;
+        literal = false;
+        continue;
+      }
       operand = true;
+      literal = !member && isdigit(c);
+      first = false;
       if (!member)
         for (size_t i = 0; i < countof(refused); i++)
           if (strlen(refused[i]) == n && memcmp(refused[i], start, n) == 0)
@@ -2821,11 +2856,12 @@ static bool only_reads(const char *p) {
           if (strlen(operators[i]) == n && memcmp(operators[i], start, n) == 0)
             operand = false;
     } else if (c == '(' || c == '[' || c == '{') {
-      if (operand && c != '[') return false;
-      operand = false;
+      if (operand && c != '[' && !(c == '(' && literal)) return false;
+      operand = literal = first = false;
       p++;
     } else if (c == ')' || c == ']' || c == '}') {
       operand = true;
+      literal = false;
       p++;
     } else if (c == '=') {
       if (p[1] != '=') return false; /* also an arrow function */

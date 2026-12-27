@@ -70,6 +70,12 @@ typedef struct JSEmbedRT {
     struct JSObject *cur_script;  /* what functions that are made now belong to */
     struct JSObject *next_script; /* what those of the next evaluation belong to */
     int column;                   /* before the first character of that */
+    JSAtom kept_sites;            /* private: what Error.captureStackTrace saw, of an object that is no error */
+    QJSJobQueue *finalizers;      /* the host's queue for the callbacks of FinalizationRegistry, or NULL */
+    void (*wake_finalizers)(JSRuntime *rt, void *opaque);
+    void *wake_finalizers_opaque;
+    JSAtom kept_name;             /* private: js_keep_constructor_name */
+    int hashbang;                 /* where in the text that is compiled a #! line may be besides its start; 0: nowhere */
     struct JSSourceText *text;    /* what is compiled or read, when a script has it */
     bool writes_code, reads_code; /* functions have their place in the script instead of a text */
     struct JSModuleDef *module_starts; /* its body is called next */

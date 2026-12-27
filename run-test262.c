@@ -606,8 +606,10 @@ typedef struct {
     bool woken;
 } AsyncWaits;
 
-static void async_waits_wake(JSRuntime *rt, void *opaque)
+static void async_waits_wake(JSRuntime *rt, int64_t delay_ns, void *opaque)
 {
+    if (delay_ns > 0)
+        return; /* the loop asks JS_NextAsyncWait itself */
     AsyncWaits *w = opaque;
 
     js_mutex_lock(&w->mutex);

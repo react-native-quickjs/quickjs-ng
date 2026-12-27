@@ -1,5 +1,6 @@
 # Tests of the engine's own error texts, stacks and columns. A build with QJS_EMBED has V8's, which tests/embed-host.c tests.
 bug1498.js
+bug1591.js
 bug1735.js
 bug904.js
 call-has-no-frame.js

@@ -178,11 +178,37 @@ int JS_GetIdentityHash(JSContext *ctx, JSValueConst v)
     return h ? (int)h : 1;
 }
 
+/* The object is about to lose its prototype, the only way to the name of the class that made it. V8 still knows that name, and hosts show it:
+   it goes under a private symbol. */
+static void js_keep_constructor_name(JSContext *ctx, JSObject *p)
+{
+    JSEmbedRT *e = &ctx->rt->embed;
+    JSValue name;
+
+    if (!p->extensible || p->is_exotic || p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT]))
+        return;
+    name = get_func_name_value(ctx, js_known_constructor(p));
+    if (!JS_IsString(name) || js_string_length(name) == 0) {
+        JS_FreeValue(ctx, name);
+        return;
+    }
+    if (!js_own_key(ctx, &e->kept_name))
+        JS_FreeValue(ctx, name);
+    else if (JS_DefinePropertyValue(ctx, JS_MKPTR(JS_TAG_OBJECT, p), e->kept_name, name, JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE) < 0) {
+        js_drop_exception(ctx);
+    }
+}
+
 JSValue JS_GetConstructorName(JSContext *ctx, JSValueConst obj)
 {
     JSValue name = JS_NULL;
 
     if (JS_IsObject(obj)) {
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        JSProperty *pr;
+
+        if (!p->shape->proto && ctx->rt->embed.kept_name != JS_ATOM_NULL && find_own_property(&pr, p, ctx->rt->embed.kept_name))
+            return js_dup(pr->u.value);
         name = get_func_name_value(ctx, js_known_constructor(JS_VALUE_GET_OBJ(obj)));
         if (JS_IsString(name) && js_string_length(name) != 0)
             return name;

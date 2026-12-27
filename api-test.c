@@ -4467,8 +4467,10 @@ static void buffers_after_garbage(void)
     }
 }
 
-static void waits_woken(JSRuntime *rt, void *opaque)
+static void waits_woken(JSRuntime *rt, int64_t delay_ns, void *opaque)
 {
+    if (delay_ns > 0)
+        return; /* the loop asks JS_NextAsyncWait itself */
     ++*(int *)opaque;
 }
 

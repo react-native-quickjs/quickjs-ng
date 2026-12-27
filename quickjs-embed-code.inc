@@ -696,12 +696,14 @@ static JSValue js_embed_compile(JSContext *ctx, JSObject *obj, QJSCode *code, in
             return JS_EXCEPTION;
         e->next_script = obj;
         e->column = column;
+        e->hashbang = kind == JS_CODE_FUNCTION && !strncmp(s->text->buf + s->skip, "#!", 2) ? s->skip : 0;
         e->text = s->text;
         v = JS_EvalInternal(ctx, ctx->global_obj, s->text->buf, s->text->len, filename, line,
                             (flags & ~JS_EVAL_TYPE_MASK) | (kind == JS_CODE_MODULE ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL) | JS_EVAL_FLAG_COMPILE_ONLY, -1);
         e->text = text;
         e->next_script = NULL;
         e->column = 0;
+        e->hashbang = 0;
         JS_FreeCString(ctx, filename);
         if (JS_IsException(v)) {
             js_place_in_script(ctx, obj);
@@ -870,7 +872,7 @@ JSValue JS_CompileFunctionWithParams(JSContext *ctx, const QJSSource *src, QJSCo
     }
     if (!js_is_one_function(v)) {
         JS_FreeValue(ctx, v);
-        v = JS_ThrowSyntaxError(ctx, "unexpected token '}'");
+        v = JS_ThrowSyntaxError(ctx, "Unexpected token '}'");
         goto done;
     }
     if (n_scopes == 0) {

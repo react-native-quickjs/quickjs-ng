@@ -453,6 +453,9 @@ static JSValue js_host_call(JSContext *ctx, JSContext *realm, const QJSHostFn *f
         info.host_state = hs;
         info.data = (JSValue *)&fn->data;
         fn->cb(&info);
+        /* a callback that stops the program (process.exit() in a worker) is the last thing that runs */
+        if (unlikely(JS_RELAXED_LOAD(rt->embed.attention) & JS_ATT_TERMINATE) && !JS_HasException(realm))
+            js_embed_attention(realm);
         if (unlikely(js_host_failed(realm))) {
             ret = JS_EXCEPTION;
             goto done;
@@ -625,9 +628,13 @@ static void js_embed_release(JSRuntime *rt)
         list_del(&q->link);
         js_free_rt(rt, q);
     }
+    e->finalizers = NULL;
     JS_FreeValueRT(rt, e->continuation);
     e->continuation = JS_UNDEFINED;
     JS_FreeValueRT(rt, e->thrown);
+    JS_FreeAtomRT(rt, e->kept_name);
+    JS_FreeAtomRT(rt, e->kept_sites);
+    e->kept_name = e->kept_sites = JS_ATOM_NULL;
     e->thrown = JS_UNINITIALIZED;
     js_place_free(rt, &e->thrown_place);
     js_mutex_lock(&js_embed_mutex);
@@ -943,6 +950,8 @@ void JS_FreeJobQueue(JSRuntime *rt, QJSJobQueue *q)
                 JS_SetContextJobQueue(ctx, NULL);
         }
     }
+    if (rt->embed.finalizers == q)
+        rt->embed.finalizers = NULL;
     e = q->first;
     q->first = q->last = NULL;
     js_free_job_list(rt, e);
@@ -950,6 +959,13 @@ void JS_FreeJobQueue(JSRuntime *rt, QJSJobQueue *q)
         q->freed = true;
     else
         js_job_queue_delete(rt, q);
+}
+
+void JS_SetFinalizerQueue(JSRuntime *rt, QJSJobQueue *q, void (*wake)(JSRuntime *rt, void *opaque), void *opaque)
+{
+    rt->embed.finalizers = q;
+    rt->embed.wake_finalizers = wake;
+    rt->embed.wake_finalizers_opaque = opaque;
 }
 
 void JS_SetContextJobQueue(JSContext *ctx, QJSJobQueue *q)
@@ -1165,7 +1181,7 @@ int JS_SettlePromise(JSContext *ctx, JSValueConst promise, JSValueConst value, b
     JSObject *p = js_promise_of(promise);
 
     if (p == NULL) {
-        JS_ThrowTypeErrorInvalidClass(ctx, JS_CLASS_PROMISE);
+        JS_ThrowTypeErrorInvalidClass(ctx, promise, JS_CLASS_PROMISE);
         return -1;
     }
     if (p->u.promise.state != JS_PROMISE_PENDING || p->u.promise.is_following)
@@ -1352,6 +1368,23 @@ static int js_hook_define(JSContext *ctx, JSObject *p, JSAtom prop, JSValueConst
     return js_hook_done(ctx, p, &s, h->define(ctx, JS_MKPTR(JS_TAG_OBJECT, p), prop, val, getter, setter, flags));
 }
 
+/* The host left a definition or an assignment to the engine: 1 if the property that it says is there forbids it. */
+static int js_hook_forbids(JSContext *ctx, JSObject *p, JSAtom prop, JSValueConst val, int flags)
+{
+    JSPropertyDescriptor d;
+    int r;
+
+    if (!JS_HOOK_ATOM(ctx, prop) || find_own_property1(p, prop) != NULL)
+        return 0;
+    r = JS_GetOwnPropertyInternal(ctx, &d, p, prop);
+    if (r <= 0)
+        return r;
+    r = !(d.flags & JS_PROP_CONFIGURABLE) && (!check_define_prop_flags(d.flags, flags) ||
+        ((flags & JS_PROP_HAS_VALUE) && !(d.flags & (JS_PROP_WRITABLE | JS_PROP_GETSET)) && !js_same_value(ctx, d.value, val)));
+    js_free_desc(ctx, &d);
+    return r;
+}
+
 static int js_hook_delete(JSContext *ctx, JSObject *p, JSAtom prop)
 {
     const QJSInterceptors *h = js_hooks_of(p);
@@ -1417,11 +1450,11 @@ static int js_embed_set_global(JSContext *ctx, JSAtom prop, JSValue val, int str
 {
     JSObject *p = JS_VALUE_GET_OBJ(ctx->global_obj);
     JSRuntime *rt = ctx->rt;
-    int r = js_hook_set(ctx, p, prop, val, ctx->global_obj, strict);
+    int r = js_hook_set(ctx, p, prop, val, JS_UNDEFINED, strict); /* a name has no receiver, by which the host tells it from this.name */
 
     if (r != 0) {
         JS_FreeValue(ctx, val);
-        return r == 2 ? JS_ThrowTypeErrorReadOnly(ctx, strict ? JS_PROP_THROW : 0, ctx->global_obj, prop) : r < 0 ? -1 : 0;
+        return r == 2 ? JS_ThrowTypeErrorReadOnly(ctx, strict ? JS_PROP_THROW : 0, JS_UNINITIALIZED, prop) : r < 0 ? -1 : 0;
     }
     if (strict) {
         r = JS_HasProperty(ctx, ctx->global_obj, prop);
