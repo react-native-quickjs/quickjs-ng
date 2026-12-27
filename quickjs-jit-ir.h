@@ -537,6 +537,7 @@ enum {
     X(WFM, R_F64, E_ANY, 0, 0) /* in[0] op the number at in[1] + in[2] or none + aux; type: JWB_* */ \
     X(WIM, R_PTR, E_ANY, 0, 0) /* the same for integers; type: JA_*, 16 for 64 bits */ \
     X(WRM, R_NONE, E_ANY, E_ANY | E_KEEP, 0) /* number at in[0] + in[2] or none + aux: op in[1]; type: JA_*, 16 for 64 bits */ \
+    X(WAT, R_I32, E_ANY, E_ANY | E_KEEP, 0) /* atomic: address or none, operand, what to put there instead of it; type: JWAT_*, log2 of the size << 4 */ \
     X(WFC, R_F64, 0, 0, OF_PURE) /* a constant in a register; aux: its number */ \
     X(WLEA, R_I32, 0, 0, OF_PURE) /* (in[0] << type) + in[1] or none + aux; type 16: 64 bits */ \
     X(WBOUND, R_NONE, 0, E_KEEP, 0) /* address or none: with aux added it is not above the size of the memory */ \
@@ -834,6 +835,7 @@ int jj_grow(JJArena *a, void *vec, size_t elem, uint32_t need);
     ((vec)->n < (vec)->cap || jj_grow(a, vec, sizeof((vec)->v[0]), (vec)->n + 1) ? ((vec)->v[(vec)->n++] = (__VA_ARGS__), 1) : 0)
 
 #if QJS_WASM
+enum { JWAT_LOAD, JWAT_STORE, JWAT_ADD, JWAT_SUB, JWAT_AND, JWAT_OR, JWAT_XOR, JWAT_XCHG, JWAT_CMPXCHG, JWAT_FENCE };      /* atomic operations: the groups of JWA_*, and JWA_FENCE */
 /* Kinds in memory: how wide, and how the rest of the register is filled: with the sign up to 32 bits (S), or to all 64 (L). */
 enum { JWM_8U, JWM_8S, JWM_8L, JWM_16U, JWM_16S, JWM_16L, JWM_32, JWM_32L, JWM_64, JWM_F32, JWM_F64, JWM_V128, JWM_FIXED = 0x100 /* nobody changes it */, JWM_TRAPS = 0x200 /* it may be outside the memory */, JWM_CROSS = 0x1000 /* a store of
        arm64 that may cross its end */ };

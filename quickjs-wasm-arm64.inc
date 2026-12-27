@@ -44,6 +44,45 @@ void ja_wmem(JAsm *A, int st, int kind, int r, int base, int idx, int32_t off)
     ldst(A, enc[kind].size, opc, enc[kind].log, enc[kind].v, r, base, off);
 }
 
+/* Pairs of an exclusive load with acquire and an exclusive store with release, which every arm64 processor has. */
+void ja_wat(JAsm *A, int op, int log, int d, int v, int v2)
+{
+    static const uint32_t code[] = { [JWAT_ADD] = 0x8b000000u, [JWAT_SUB] = 0xcb000000u, [JWAT_AND] = 0x8a000000u, [JWAT_OR] = 0xaa000000u, [JWAT_XOR] = 0xca000000u };
+    uint32_t size = (uint32_t)log << 30, at = (uint32_t)JR_S0 << 5, now = JR_S3;
+
+    switch (op) {
+    case JWAT_FENCE: w4(A, 0xd5033bbfu); return;                    /* dmb ish */
+    case JWAT_LOAD: w4(A, 0x08dffc00u | size | at | (uint32_t)d); return;       /* ldar */
+    case JWAT_STORE: w4(A, 0x089ffc00u | size | at | (uint32_t)v); return;      /* stlr */
+    }
+    /* what is expected or combined is in S1, the number from memory comes into S2, the new one is in S3, and whether it was stored in x19 */
+    if (op == JWAT_CMPXCHG) {
+        ja_mov(A, JR_S3, v2);
+        if (log == 3)
+            ja_mov(A, JR_S1, v);
+        else if (log == 2)
+            ja_mov32(A, JR_S1, v);
+        else
+            w4(A, (log == 0 ? 0x53001c00u : 0x53003c00u) | (uint32_t)v << 5 | JR_S1);       /* uxtb, uxth */
+    } else if (op == JWAT_XCHG) {
+        ja_mov(A, JR_S3, v);
+    } else {
+        ja_mov(A, JR_S1, v);
+    }
+    w4(A, 0xf81f0ff3u);                                             /* str x19, [sp, #-16]! */
+    w4(A, 0x085ffc00u | size | at | JR_S2);                         /* ldaxr */
+    if (op == JWAT_CMPXCHG) {
+        w4(A, 0xeb00001fu | (uint32_t)JR_S1 << 16 | (uint32_t)JR_S2 << 5);      /* cmp */
+        w4(A, 0x54000001u | 3u << 5);                               /* b.ne behind the loop */
+    } else if (op != JWAT_XCHG) {
+        w4(A, code[op] | (uint32_t)JR_S1 << 16 | (uint32_t)JR_S2 << 5 | JR_S3);
+    }
+    w4(A, 0x0800fc00u | size | 19u << 16 | at | now);               /* stlxr */
+    w4(A, 0x35000000u | (uint32_t)(-(op == JWAT_CMPXCHG ? 4 : op == JWAT_XCHG ? 2 : 3) & 0x7ffff) << 5 | 19u);      /* cbnz: once more */
+    w4(A, 0xf84107f3u);                                             /* ldr x19, [sp], #16 */
+    ja_mov(A, d, JR_S2);
+}
+
 void ja_wbits(JAsm *A, int op, int w, int d, int a)
 {
     uint32_t sf = w ? 0x80000000u : 0, rd = (uint32_t)d, rn = (uint32_t)a << 5;

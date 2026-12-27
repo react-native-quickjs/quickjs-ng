@@ -226,6 +226,12 @@ void ja_wlea(JAsm *A, int w, int d, int base, int idx, int scale, int32_t off); 
 #if JJ_X64
 void ja_wrm(JAsm *A, int op, int w, int base, int idx, int32_t off, int r, int32_t v);     /* number in memory op r, or v when r is -1 */
 #endif
+/* Atomic: `op` is JWAT_*, the address is in S0, `v` is the operand and `v2` what to put there instead of it; `v2`, and without one `v`, may be S1.
+   The number from memory gets a clear upper half. On x86-64, for JWAT_CMPXCHG, `v` is register 0, which is lost. */
+void ja_wat(JAsm *A, int op, int log, int d, int v, int v2);
+#if JJ_X64
+void ja_wkeep(JAsm *A, int r, int back);                    /* put a register on the stack, or take it back */
+#endif
 void ja_wtest(JAsm *A, int w, int a, int b, int32_t v);     /* flags of a & b, or of a & v when b is -1 */
 int ja_wsti_fits(int64_t v);
 void ja_wsti(JAsm *A, int kind, int32_t v, int base, int idx, int32_t off);         /* store a constant; idx may be -1 */
