@@ -736,6 +736,31 @@ TEST_F(CDPWaitTest, AProfileHasTheFunctionsOfInterpretedWebAssembly) {
   expect_wasm_profile(find(R"J("id":43)J"));
 }
 
+// The variables that a function does not use are gone when its maker has returned, and a scope without any is none.
+TEST_F(CDPWaitTest, AFunctionListsOnlyTheVariablesItHolds) {
+  run("function make() { let held = 1, lost = 2; { let gone = 3; return function f() { return held; }; } }\n"
+      "class Secret { #p = 1; m() { return this.#p; } } var f = make(); 1", "scopes.js");
+  auto scopes = [&](const std::string &expression) {
+    sent_.clear();
+    send(R"J({"id":50,"method":"Runtime.evaluate","params":{"expression":")J" + expression + "\"}}");
+    send(R"J({"id":51,"method":"Runtime.getProperties","params":{"objectId":")J" + objectId(find(R"J("id":50)J")) + "\"}}");
+    const std::string all = find(R"J("id":51)J");
+    const size_t at = all.find("[[Scopes]]");
+    sent_.clear();
+    if (at == std::string::npos) return std::string();
+    send(R"J({"id":52,"method":"Runtime.getProperties","params":{"ownProperties":true,"generatePreview":true,"objectId":")J" +
+         objectId(all.substr(at)) + "\"}}");
+    return find(R"J("id":52)J");
+  };
+  const std::string of_f = scopes("f"), of_class = scopes("Secret");
+  EXPECT_NE(of_f.find("Closure (make)"), std::string::npos) << of_f;
+  EXPECT_NE(of_f.find("\"held\""), std::string::npos) << of_f;
+  EXPECT_EQ(of_f.find("\"lost\""), std::string::npos) << of_f;
+  EXPECT_EQ(of_f.find("Block"), std::string::npos) << of_f;
+  EXPECT_NE(of_class.find("Global"), std::string::npos) << of_class;
+  EXPECT_EQ(of_class.find("Block"), std::string::npos) << of_class;
+}
+
 TEST_F(CDPWaitTest, AStaticBlockIsOneFrame) {
   run("new class { static a = 1; static { debugger; } }; 7", "block.js");
   const std::string paused = find("Debugger.paused");
