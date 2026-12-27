@@ -278,7 +278,7 @@ static __attribute__((noinline)) const JWCell *jw_catch(JWInstance *in, JWSlot *
 static const JWCell jw_thrown[1];
 
 /* Instructions that are done by a function, by the numbers the ones behind the prefix 0xfc have, and some more. */
-enum { JWOT_TABGET = 32, JWOT_TABSET, JWOT_REFFUNC, JWOT_GLOBSET, JWOT_MEMGROW, JWOT_NONNULL };
+enum { JWOT_TABGET = 32, JWOT_TABSET, JWOT_REFFUNC, JWOT_GLOBSET, JWOT_MEMGROW, JWOT_NONNULL, JWOT_ATOMIC, JWOT_WAIT };
 static __attribute__((noinline)) void jw_other(JWInstance *in, JWSlot *a, uint32_t op, uint32_t i, uint32_t j)
 {
     switch (op) {
@@ -306,6 +306,9 @@ static __attribute__((noinline)) void jw_other(JWInstance *in, JWSlot *a, uint32
         if (a[0].u == 0 || a[0].u == (uint64_t)JS_NULL)
             jw_trap(in, JWTR_NULL);
         break;
+    /* `i`: as `what` of the helpers; `j`: the offset */
+    case JWOT_ATOMIC: a[0].u = jwh_ATOMIC(in, i, (uint64_t)a[0].w + j, a[1].u, a[2].u); break;
+    case JWOT_WAIT: a[0].u = jwh_WAIT(in, i, (uint64_t)a[0].w + j, a[1].u, a[2].u); break;
     case JWOT_GLOBSET: jwh_GLOBAL_SET(in, i, a[0].u); break;
     default: a[0].u = jwh_MEM_GROW(in, a[0].w, i); break;
     }

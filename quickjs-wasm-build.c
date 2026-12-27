@@ -1022,7 +1022,8 @@ static uint32_t address(W *w, uint32_t a, uint32_t *off, uint32_t size)
     return a;
 }
 
-static uint32_t memarg(W *w, uint32_t max_align)
+/* `exact`: it has to be aligned like that */
+static uint32_t memarg(W *w, uint32_t max_align, int exact)
 {
     uint32_t al = jw_u32(&w->r), off;
 
@@ -1039,6 +1040,8 @@ static uint32_t memarg(W *w, uint32_t max_align)
         bad(w, "malformed memop flags");
     else if (al > max_align)
         bad(w, "alignment must not be larger than natural");
+    else if (exact && al != max_align)
+        bad(w, "atomic alignment must be natural");
     return off;
 }
 
@@ -1055,7 +1058,7 @@ static uint32_t load_at(W *w, uint32_t a, uint32_t off, int rep, int kind, int l
 }
 static void load(W *w, int t, int kind, int log)
 {
-    uint32_t off = memarg(w, (uint32_t)log), a;
+    uint32_t off = memarg(w, (uint32_t)log, 0), a;
 
     if (stopped(w))
         return;
@@ -1077,7 +1080,7 @@ static void store_at(W *w, uint32_t a, uint32_t off, uint32_t v, int kind, int l
 }
 static void store(W *w, int t, int kind, int log)
 {
-    uint32_t off = memarg(w, (uint32_t)log), v, a;
+    uint32_t off = memarg(w, (uint32_t)log, 0), v, a;
 
     if (stopped(w))
         return;
@@ -2453,6 +2456,51 @@ static void copy_args(W *w, const JWLimits *to, const JWLimits *from, int trap, 
     *a = pop_index(w, to, trap);
 }
 
+/* What is behind the prefix 0xfe. */
+static void atomic(W *w)
+{
+    uint32_t op = jw_u32(&w->r), log, off, a, v = JN_NONE, v2 = JN_NONE, what, r;
+    int t;
+
+    if (stopped(w))
+        return;
+    if (op == JWA_FENCE) {
+        if (jw_u8(&w->r) != 0)
+            bad(w, "zero byte expected");
+        else
+            helper(w, JWH_ATOMIC, R_NONE, 1, c32(w, op), 0, 0, 0);
+        return;
+    }
+    if (op >= JWA_END || (op > JWA_FENCE && op < JWA_LOAD)) {
+        bad(w, "unknown atomic operation");
+        return;
+    }
+    log = (uint32_t)jw_atomic_log(op);
+    t = jw_atomic_wide(op) ? JWT_I64 : JWT_I32;
+    off = memarg(w, log, 1);
+    if (stopped(w))
+        return;
+    if (op == JWA_WAIT32 || op == JWA_WAIT64)
+        v2 = pop(w, JWT_I64);
+    else if (op >= JWA_CMPXCHG)
+        v2 = pop(w, t);
+    if (op < JWA_LOAD || op >= JWA_STORE)
+        v = pop(w, t);
+    a = pop_index(w, &w->m->mems[w->mem], JWTR_MEMORY);
+    if (stopped(w))
+        return;
+    what = c32(w, op | w->mem << 8);
+    if (LIVE(w) && a != JN_NONE) {
+        uint32_t c;
+
+        a = bin64(w, JA_ADD, is32(w, a, &c) ? c64(w, c) : a, c64(w, off));
+    }
+    r = helper(w, op == JWA_WAIT32 || op == JWA_WAIT64 ? JWH_WAIT : JWH_ATOMIC, op >= JWA_STORE && op < JWA_ADD ? R_NONE : t == JWT_I64 && op >= JWA_LOAD ? R_PTR : R_I32,
+               op == JWA_WAIT32 || op == JWA_WAIT64 || op >= JWA_CMPXCHG ? 4 : op >= JWA_LOAD && op < JWA_STORE ? 2 : 3, what, a, v, v2);
+    if (op < JWA_STORE || op >= JWA_ADD)
+        put(w, op < JWA_LOAD ? JWT_I32 : t, r);
+}
+
 static void prefixed(W *w)
 {
     uint32_t op = jw_u32(&w->r), a, b, c, i, j;
@@ -2899,6 +2947,8 @@ static void body(W *w)
         case 0x3f:
             if (!memory_arg(w))
                 return;
+            if (w->m->mems[w->mem].threads)     /* another thread may have made it larger since it was read last, also in a loop without calls */
+                helper(w, JWH_ATOMIC, R_NONE, 1, c32(w, JWA_FENCE), 0, 0, 0);
             put_size(w, &w->m->mems[w->mem], bin64(w, JA_SHR, field(w, jw_off_mem(w->m, w->mem) + offsetof(JWMemRef, size), JWM_64, R_PTR), c64(w, 16)), 0);
             break;
         case 0x40:
@@ -2952,6 +3002,7 @@ static void body(W *w)
                                                   pure(w, J_WADDR, R_PTR, JN_NONE, JN_NONE, JN_NONE, jw_off_func(i), 0));
             break;
         case 0xfc: prefixed(w); break;
+        case 0xfe: atomic(w); break;
 #if QJS_WASM_GC
         case 0xfb: gc_op(w); break;
         case 0xd3:                              /* ref.eq */
@@ -2965,7 +3016,7 @@ static void body(W *w)
         default:
             w->r.p = p;
             bad(w, op == 0xfd ? "SIMD is not supported" :
-                   op == 0xfe ? "threads are not supported" : op == 0xfb || op == 0xd3 ?
+                   op == 0xfb || op == 0xd3 ?
                    "GC types are not supported" : "unknown opcode");
             return;
         }

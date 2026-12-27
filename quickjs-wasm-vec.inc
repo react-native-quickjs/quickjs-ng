@@ -248,7 +248,7 @@ static void simd_mem(W *w, int op)
     static const uint8_t get[4] = { 22, 25, 27, 29 }, set[4] = { 23, 26, 28, 30 };
     static const uint8_t wider[6] = { 135, 137, 167, 169, 199, 201 };
     int log = op == 0 || op == 11 ? 4 : op <= 6 ? 3 : op <= 10 ? op - 7 : op >= 92 ? op - 90 : (op - 84) & 3, lane = 0;
-    uint32_t off = memarg(w, (uint32_t)log), a, v = JN_NONE;
+    uint32_t off = memarg(w, (uint32_t)log, 0), a, v = JN_NONE;
 
     if (op >= 84 && op <= 91) {
         lane = (int)jw_u8(&w->r);

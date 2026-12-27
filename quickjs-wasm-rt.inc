@@ -492,6 +492,9 @@ static void jw_trap(JWInstance *in, uint32_t kind)
         [JWTR_NULL] = "dereferencing a null pointer",
         [JWTR_ARRAY] = "array element access out of bounds",
         [JWTR_CAST] = "illegal cast",
+        [JWTR_UNALIGNED] = "unaligned atomic: the address is no multiple of the operation's size",
+        [JWTR_UNSHARED] = "expected shared memory: nobody could end an atomic wait here",
+        [JWTR_WAIT] = "Atomics.wait cannot be called in this context",
     };
     JSContext *ctx = in->own->ctx;
 
@@ -2439,6 +2442,79 @@ static void jwh_MEM_INIT(JWInstance *in, uint64_t what, uint32_t d, uint32_t s, 
     if ((uint64_t)d + n > to->size || (uint64_t)s + n > len)
         jw_trap(in, JWTR_MEMORY);
     memcpy(to->base + d, m->bytes + m->datas[seg].off + s, n);
+}
+
+/* The `size` bytes at `ea` of memory `mem`, for an atomic operation. */
+static void *jw_atomic_at(JWInstance *in, uint32_t mem, uint64_t ea, uint32_t size)
+{
+    const JWMemRef *to = jw_memref(in, mem);
+    uint64_t have = __atomic_load_n(&to->size, __ATOMIC_ACQUIRE);
+
+    if (ea > have || size > have - ea)
+        jw_trap(in, JWTR_MEMORY);
+    if ((ea & (size - 1)) != 0)
+        jw_trap(in, JWTR_UNALIGNED);
+    return to->base + ea;
+}
+
+/* An atomic operation that does not wait. `what`: its number behind the prefix 0xfe, and the memory << 8. */
+static uint64_t jwh_ATOMIC(JWInstance *in, uint32_t what, uint64_t ea, uint64_t a, uint64_t b)
+{
+    uint32_t op = what & 0xff, mem = what >> 8, group;
+    int log;
+    void *p;
+
+    if (op == JWA_FENCE) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        return 0;
+    }
+    log = jw_atomic_log(op);
+    p = jw_atomic_at(in, mem, ea, 1u << log);
+    if (op == JWA_NOTIFY)
+        return in->own->memu[mem].m->sh != NULL ? js_atomics_notify_at(p, (uint32_t)a) : 0;
+    group = (op - JWA_LOAD) / 7;
+#define JW_ATOMIC(T) \
+    do { \
+        T *q = p, x = (T)a; \
+        switch (group) { \
+        case 0: return __atomic_load_n(q, __ATOMIC_SEQ_CST); \
+        case 1: __atomic_store_n(q, x, __ATOMIC_SEQ_CST); return 0; \
+        case 2: return __atomic_fetch_add(q, x, __ATOMIC_SEQ_CST); \
+        case 3: return __atomic_fetch_sub(q, x, __ATOMIC_SEQ_CST); \
+        case 4: return __atomic_fetch_and(q, x, __ATOMIC_SEQ_CST); \
+        case 5: return __atomic_fetch_or(q, x, __ATOMIC_SEQ_CST); \
+        case 6: return __atomic_fetch_xor(q, x, __ATOMIC_SEQ_CST); \
+        case 7: return __atomic_exchange_n(q, x, __ATOMIC_SEQ_CST); \
+        default: \
+            __atomic_compare_exchange_n(q, &x, (T)b, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); \
+            return x; \
+        } \
+    } while (0)
+    switch (log) {
+    case 0: JW_ATOMIC(uint8_t);
+    case 1: JW_ATOMIC(uint16_t);
+    case 2: JW_ATOMIC(uint32_t);
+    default: JW_ATOMIC(uint64_t);
+    }
+#undef JW_ATOMIC
+}
+
+/* memory.atomic.wait32 and wait64: 0 woken, 1 another value is there, 2 the time is over. The memory stays: the instance that runs has it. */
+static uint32_t jwh_WAIT(JWInstance *in, uint32_t what, uint64_t ea, uint64_t value, uint64_t timeout)
+{
+    JSContext *ctx = in->own->ctx;
+    uint32_t mem = what >> 8;
+    int log = jw_atomic_log(what & 0xff), r;
+    void *p = jw_atomic_at(in, mem, ea, 1u << log);
+
+    if (in->own->memu[mem].m->sh == NULL)
+        jw_trap(in, JWTR_UNSHARED);
+    if (!ctx->rt->can_block)
+        jw_trap(in, JWTR_WAIT);
+    r = js_atomics_wait_at(ctx, p, log, (int64_t)value, (int64_t)timeout < 0 ? -1 : (int64_t)timeout);
+    if (r < 0)
+        jw_unwind(ctx->rt);
+    return (uint32_t)r;
 }
 
 static void jwh_DATA_DROP(JWInstance *in, uint32_t seg) { in->own->dropped[in->own->m->nelems + seg] = 1; }

@@ -1999,12 +1999,36 @@ static void jt_skip(JT *w)
                 w->p++;
             }
             break;
+        case 0xfe:
+            if (jt_leb(w) == JWA_FENCE)
+                w->p++;
+            else
+                jt_memarg(w);
+            break;
         default:
             if (op >= 0x28 && op <= 0x3e)
                 jt_memarg(w);
             break;
         }
     }
+}
+
+/* What is behind the prefix 0xfe. */
+static void jt_atomic(JT *w)
+{
+    uint32_t op = jt_leb(w), mem, off, n;
+    int wait = op == JWA_WAIT32 || op == JWA_WAIT64, store = op >= JWA_STORE && op < JWA_ADD;
+
+    if (op == JWA_FENCE) {
+        w->p++;
+        jt_other(w, JWOT_ATOMIC, 0, op, 0, 0);
+        return;
+    }
+    n = wait || op >= JWA_CMPXCHG ? 3 : op >= JWA_LOAD && op < JWA_STORE ? 1 : 2;
+    mem = jt_memory(w, w->p);
+    off = jt_memarg(w);
+    jt_index(w, &w->m->mems[mem], n - 1, JWTR_MEMORY);
+    jt_other(w, wait ? JWOT_WAIT : JWOT_ATOMIC, n, op | mem << 8, off, store ? 0 : op >= JWA_LOAD && jw_atomic_wide(op) ? JWT_I64 : JWT_I32);
 }
 
 static void jt_body(JT *w)
@@ -2103,6 +2127,8 @@ static void jt_body(JT *w)
         case 0x26: i = jt_leb(w); jt_index(w, &w->m->tables[i].lim, 1, JWTR_TABLE); jt_other(w, JWOT_TABSET, 2, i, 0, 0); break;
         case 0x3f:
             i = jt_leb(w);
+            if (w->m->mems[i].threads)      /* the size is read again behind it: another thread may have changed it */
+                jt_other(w, JWOT_ATOMIC, 0, JWA_FENCE, 0, 0);
             if (i != 0)
                 jt_use_memory(w, i);
             at = jt_op(w, JI_MEMSIZE, 2);
@@ -2134,6 +2160,7 @@ static void jt_body(JT *w)
         case 0xd1: jt_unary(w, JI_ISNULL_S, JWT_I32); break;
         case 0xd2: jt_other(w, JWOT_REFFUNC, 0, jt_leb(w), 0, JWT_FUNCREF); break;
         case 0xfc: jt_prefixed(w); break;
+        case 0xfe: jt_atomic(w); break;
 #if QJS_WASM_GC
         case 0xfb: jt_gc(w); break;
         case 0xd3: jt_numeric(w, 0x51); break;

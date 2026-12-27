@@ -218,7 +218,7 @@ static inline JWVal jw_field_type(JWVal t) { return jw_kind(t) == JWT_I8 || jw_k
 #define JW_HELPERS(X) \
     X(MEM_GROW) X(MEM_FILL) X(MEM_COPY) X(MEM_INIT) X(DATA_DROP) \
     X(TAB_SET) X(TAB_GROW) X(TAB_FILL) X(TAB_COPY) X(TAB_INIT) X(ELEM_DROP) \
-    X(REF_FUNC) X(GLOBAL_SET) X(THROW) X(THROW_REF) X(CAUGHT) X(RAISE) X(CHECK_SIG) \
+    X(REF_FUNC) X(GLOBAL_SET) X(THROW) X(THROW_REF) X(CAUGHT) X(RAISE) X(CHECK_SIG) X(ATOMIC) X(WAIT) \
     JW_GC_HELPERS(X)
 enum {
 #define X(n) JWH_##n,
@@ -229,7 +229,7 @@ enum {
 
 /* Behind it: JWFunc[nfuncs], uint32_t[ntypes], uint64_t[nglobals][2], JWTabRef[ntables], JWMemRef[nmems - 1]. Prepared code has all offsets in it: raise
    JW_LAYOUT_VERSION with every change to this or to what is behind it, to the helpers, or to the way calls are made. */
-#define JW_LAYOUT_VERSION 16
+#define JW_LAYOUT_VERSION 17
 typedef struct JWInstance {
     uint64_t mem_size;              /* bytes */
     uint8_t *mem_base;
@@ -256,7 +256,7 @@ _Static_assert(offsetof(JWInstance, mem_near) == 16, "the assembler code in quic
 #define JW_TICKS_COST   8           /* then takes this off the instance's poll counter; */
 #define JW_TICKS_NONE   4096        /* one that is known to be over after so many is not counted, as whatever is around it is */
 
-enum { JWTR_UNREACHABLE, JWTR_MEMORY, JWTR_DIV_ZERO, JWTR_DIV_OVER, JWTR_FLOAT, JWTR_TABLE, JWTR_CALL, JWTR_STACK, JWTR_TABLE_ACCESS, JWTR_REM_ZERO, JWTR_NULL, JWTR_ARRAY, JWTR_CAST, JWTR_COUNT };
+enum { JWTR_UNREACHABLE, JWTR_MEMORY, JWTR_DIV_ZERO, JWTR_DIV_OVER, JWTR_FLOAT, JWTR_TABLE, JWTR_CALL, JWTR_STACK, JWTR_TABLE_ACCESS, JWTR_REM_ZERO, JWTR_NULL, JWTR_ARRAY, JWTR_CAST, JWTR_UNALIGNED, JWTR_UNSHARED, JWTR_WAIT, JWTR_COUNT };
 
 /* ---- code compiled beforehand (jit/wasmc.c writes it) ---- */
 #define JW_UNIT_MAGIC 0x314d5341574a5351ull     /* "QSJWASM1" */
@@ -286,6 +286,13 @@ static inline uint32_t jw_off_sig(const JWModule *m, uint32_t i) { return m->off
 static inline uint32_t jw_off_global(const JWModule *m, uint32_t i) { return m->off_globals + 16 * i; }
 static inline uint32_t jw_off_mem(const JWModule *m, uint32_t i) { return i == 0 ? 0 : m->off_mems + 16 * (i - 1); }
 static inline uint32_t jw_off_tab(const JWModule *m, uint32_t i) { return m->off_tabs + 16 * i; }
+
+/* What is behind the prefix 0xfe: waiting and waking, then groups of seven, one for each kind of value: a load, a store, and what reads and writes at
+   once. */
+enum { JWA_NOTIFY = 0, JWA_WAIT32 = 1, JWA_WAIT64 = 2, JWA_FENCE = 3, JWA_LOAD = 0x10, JWA_STORE = 0x17, JWA_ADD = 0x1e, JWA_SUB = 0x25, JWA_AND = 0x2c, JWA_OR = 0x33, JWA_XOR = 0x3a,
+       JWA_XCHG = 0x41, JWA_CMPXCHG = 0x48, JWA_END = 0x4f };
+static inline int jw_atomic_log(uint32_t op) { return op < JWA_LOAD ? op == JWA_WAIT64 ? 3 : 2 : "\2\3\0\1\0\1\2"[(op - JWA_LOAD) % 7]; }
+static inline int jw_atomic_wide(uint32_t op) { return op < JWA_LOAD ? op == JWA_WAIT64 : 0x72 >> (op - JWA_LOAD) % 7 & 1; }      /* the value is an i64 */
 
 /* Walks over bytes; the first error stays, and after it everything reads as 0. */
 typedef struct JWRd {
