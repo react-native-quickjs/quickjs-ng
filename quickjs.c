@@ -3516,6 +3516,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b);
 static JSLazySource *js_lazy_source_dup(JSLazySource *src);
 static void js_lazy_source_free(JSRuntime *rt, JSLazySource *src, bool unread);
 static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b);
+#define JS_LOOP_STACK 4 /* values on the operand stack that a call can take from one program to the other */
 #if QJS_REGVM
 static bool js_late_waits(const JSFunctionBytecode *b);
 static JSFunctionBytecode *js_late_program(JSRuntime *rt);
@@ -3530,7 +3531,6 @@ static bool js_late_counted(const JSFunctionBytecode *b);
    program they do nothing. */
 #define JS_LOOP_HEAD_KIND 2
 #define JS_LOOP_STAYS_CODE 65536 /* a function with more code than this may have loops that no call leaves */
-#define JS_LOOP_STACK 4 /* values on the operand stack that a call can take from one program to the other */
 struct JSRegRun;
 #if JS_LATE_LOOPS
 static bool js_loop_head(JSContext *ctx, struct JSRegRun *f, const JSValue *regs, int loop);
@@ -34872,6 +34872,7 @@ typedef enum {
     OP_SPECIAL_OBJECT_ARG_COUNT,
     OP_SPECIAL_OBJECT_LOOP_ENTRY, /* whether the call goes on in a loop: see js_loop_entry */
     OP_SPECIAL_OBJECT_LOOP_VALUE, /* this and the next JS_LOOP_STACK - 1: what such a call has on the operand stack at the head of the loop */
+    OP_SPECIAL_OBJECT_EVAL = OP_SPECIAL_OBJECT_LOOP_VALUE + JS_LOOP_STACK, /* the realm's own eval */
 } OPSpecialObjectEnum;
 
 #define FUNC_RET_AWAIT      0
@@ -43787,6 +43788,9 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_special_object_slow(R
     case OP_SPECIAL_OBJECT_NULL_PROTO:
         val = JS_NewObjectProtoClass(ctx, JS_NULL, JS_CLASS_OBJECT);
         break;
+    case OP_SPECIAL_OBJECT_EVAL:
+        val = js_dup(ctx->eval_obj);
+        break;
     case OP_SPECIAL_OBJECT_ARG_COUNT:
         val = js_int32(f->argc);
         break;
@@ -51770,6 +51774,9 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 case OP_SPECIAL_OBJECT_NULL_PROTO:
                     val = JS_NewObjectProtoClass(ctx, JS_NULL, JS_CLASS_OBJECT);
                     break;
+                case OP_SPECIAL_OBJECT_EVAL:
+                    val = js_dup(ctx->eval_obj);
+                    break;
                 case OP_SPECIAL_OBJECT_ARG_COUNT:
                     val = js_int32(argc);
                     break;
@@ -54365,6 +54372,9 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                     case OP_SPECIAL_OBJECT_NULL_PROTO:
                         val = JS_NewObjectProtoClass(ctx, JS_NULL, JS_CLASS_OBJECT);
                         break;
+                    case OP_SPECIAL_OBJECT_EVAL:
+                        val = js_dup(ctx->eval_obj);
+                        break;
                     case OP_SPECIAL_OBJECT_ARG_COUNT:
                         val = js_int32(f->argc);
                         break;
@@ -55250,6 +55260,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     *sp++ = JS_NewObjectProtoClass(ctx, JS_NULL, JS_CLASS_OBJECT);
                     if (unlikely(JS_IsException(sp[-1])))
                         goto exception;
+                    break;
+                case OP_SPECIAL_OBJECT_EVAL:
+                    *sp++ = js_dup(ctx->eval_obj);
                     break;
                 case OP_SPECIAL_OBJECT_ARG_COUNT:
                     *sp++ = js_int32(argc);
@@ -68942,6 +68955,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             goto parse_func_call2;
         } else if (s->token.val == '(' && accept_lparen) {
             int opcode, arg_count, drop_count;
+            bool with_eval = false;     /* eval, which an object of a `with` statement may have */
 
             /* function call */
         parse_func_call:
@@ -69021,6 +69035,10 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                         if (name == JS_ATOM_eval && call_type == FUNC_CALL_NORMAL && !has_optional_chain) {
                             /* direct 'eval' */
                             opcode = OP_eval;
+                            if (has_with_scope(fd, scope)) {
+                                with_eval = true;
+                                fd->byte_code.buf[fd->last_opcode_pos] = OP_scope_get_ref;
+                            }
                         } else {
                             /* verify if function name resolves to a simple
                                get_loc/get_arg: a function call inside a `with`
@@ -69102,7 +69120,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 if (js_parse_expect(s, ','))
                     return -1;
             }
-            if (s->token.val == TOK_ELLIPSIS) {
+            if (s->token.val == TOK_ELLIPSIS || with_eval) {
                 emit_op(s, OP_array_from);
                 emit_u16(s, arg_count);
                 emit_op(s, OP_push_i32);
@@ -69148,8 +69166,31 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     emit_u16(s, call_type == FUNC_CALL_NEW);
                     break;
                 case OP_eval:
-                    emit_op(s, OP_scope_apply_eval);
-                    emit_scope(s, fd->scope_level);
+                    if (with_eval) {
+                        int label_call, label_done;
+
+                        /* obj func array: a direct eval only if func is the realm's, else a call with the object */
+                        emit_op(s, OP_dup3);
+                        emit_op(s, OP_drop);
+                        emit_op(s, OP_nip);
+                        emit_op(s, OP_special_object);
+                        emit_u8(s, OP_SPECIAL_OBJECT_EVAL);
+                        emit_op(s, OP_strict_eq);
+                        label_call = emit_goto(s, OP_if_false, -1);
+                        emit_op(s, OP_rot3l);
+                        emit_op(s, OP_drop);
+                        emit_op(s, OP_scope_apply_eval);
+                        emit_scope(s, fd->scope_level);
+                        label_done = emit_goto(s, OP_goto, -1);
+                        emit_label(s, label_call);
+                        emit_op(s, OP_perm3);
+                        emit_op(s, OP_apply);
+                        emit_u16(s, 0);
+                        emit_label(s, label_done);
+                    } else {
+                        emit_op(s, OP_scope_apply_eval);
+                        emit_scope(s, fd->scope_level);
+                    }
                     fd->has_eval_call = true;
                     s->seen_eval = true;
                     s->home_uses++;

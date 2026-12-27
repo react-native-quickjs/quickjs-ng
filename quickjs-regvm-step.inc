@@ -5554,6 +5554,9 @@ static uint8_t *REGVM_CC regvm_s_ROP_special_object(uint8_t *ip, JSValue *fr, JS
                 case OP_SPECIAL_OBJECT_NULL_PROTO:
                     val = JS_NewObjectProtoClass(ctx, JS_NULL, JS_CLASS_OBJECT);
                     break;
+                case OP_SPECIAL_OBJECT_EVAL:
+                    val = js_dup(ctx->eval_obj);
+                    break;
                 case OP_SPECIAL_OBJECT_ARG_COUNT:
                     val = js_int32(rf->argc);
                     break;
