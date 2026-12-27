@@ -1005,8 +1005,8 @@ static Json *scope_chain(Session *s, JSContext *ctx, int level, int script) {
       json_set_string(e, "name", name);
     JS_FreeCString(ctx, name);
     if (k->line > 0 && k->end_line > 0) {
-      json_set(e, "startLocation", location(script, k->line, k->col));
-      json_set(e, "endLocation", location(script, k->end_line, k->end_col));
+      json_set(e, "startLocation", location(k->script ? (int)k->script : script, k->line, k->col));
+      json_set(e, "endLocation", location(k->script ? (int)k->script : script, k->end_line, k->end_col));
     }
     if (!s->shared && k->variables != JS_DEBUG_SCOPE_AVAILABLE)
       json_set_string(e, "emptyReason", k->variables == JS_DEBUG_SCOPE_EMPTY ? "no-variables" : "all-unavailable");

@@ -1178,6 +1178,7 @@ typedef struct JSDebugScope {
     JSAtom name;             /* of the function that the scope is part of */
     JSValue object;
     int line, col, end_line, end_col; /* of its text; 0 if not known */
+    uint32_t script;         /* that the text is part of: evaluated code is in the scopes of another one */
     enum { JS_DEBUG_SCOPE_EMPTY, JS_DEBUG_SCOPE_UNAVAILABLE, JS_DEBUG_SCOPE_AVAILABLE } variables; /* can any of its variables be read now? */
 } JSDebugScope;
 /* The `name` of the function at `level` if it has one that is a string, else what it was called in its text: a string, or undefined. */

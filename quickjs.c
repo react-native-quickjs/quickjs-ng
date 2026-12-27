@@ -102886,6 +102886,12 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fd->body_scope = fd->scope_level;
 
     err = js_parse_program(s);
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(ctx->debug_trace != NULL) && !err && m == NULL && eval_type != JS_EVAL_TYPE_GLOBAL) {
+        fd->end_line = s->token.line_num;
+        fd->end_col = s->token.col_num - 1;
+    }
+#endif
     js_free(ctx, s->paren_memo);
     s->paren_memo = NULL;
     ctx->rt->in_build_stack_trace = in_build_stack_trace;

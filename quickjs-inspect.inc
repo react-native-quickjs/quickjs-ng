@@ -3430,7 +3430,7 @@ static JSDebugScope *insp_new_scope(InspScopes *k, const char *kind, JSAtom name
         k->cap += 8;
     }
     s = &k->list[k->n++];
-    *s = (JSDebugScope){ kind, JS_DupAtom(k->ctx, name), object, 0, 0, 0, 0,
+    *s = (JSDebugScope){ kind, JS_DupAtom(k->ctx, name), object, 0, 0, 0, 0, 0,
                          kind[0] == 'w' || kind[0] == 'g' ? JS_DEBUG_SCOPE_AVAILABLE : JS_DEBUG_SCOPE_EMPTY };
     return s;
 }
@@ -3513,6 +3513,7 @@ static void insp_put_place(InspScopes *k, const JSDebugFnInfo *f, int shown)
 {
     JSDebugScope *s = &k->list[k->n - 1];
 
+    s->script = f->script_id;
     if (shown == 0) {
         s->line = f->start_line;
         s->col = f->start_col;
