@@ -280,6 +280,10 @@ static bool js_quiet_may_call(JSContext *ctx, JSValueConst func, JSValueConst se
         magic = p->u.cfunc.magic;
         if (native == (void *)js_debug_private_method || (native == (void *)js_debug_private && magic != 1))
             return true;
+#if QJS_WASM && !QJS_JIT_TPL
+        if (native == (void *)js_wasm_debug_body)
+            return true;
+#endif
         if (p->u.cfunc.cproto == JS_CFUNC_field)
             return true;
         while (lo <= hi) {

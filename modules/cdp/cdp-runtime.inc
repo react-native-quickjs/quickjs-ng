@@ -293,15 +293,13 @@ static int read_frame(
   f->script_id = (int)info.script_id;
   f->script = script_by_id(agent, info.script_id);
   if (f->script && f->script->internal) return 0;
-  char *own = f->script && f->script->wasm ? wasm_function_name(f->script, info.func_col - 1) : NULL;
   JSValue name = JS_GetDebugFrameName(ctx, level);
   const char *func = JS_IsString(name) ? JS_ToCString(ctx, name) : NULL;
   JS_FreeValue(ctx, name);
   f->func = json_string(
-      own ? own : func && strcmp(func, "<eval>") != 0 && strcmp(func, "<anonymous>") != 0
+      func && strcmp(func, "<eval>") != 0 && strcmp(func, "<anonymous>") != 0
           ? func
           : "");
-  free(own);
   if (func) JS_FreeCString(ctx, func);
   if (f->script) {
     f->url = json_string(script_url(agent, f->script));

@@ -225,7 +225,15 @@ static uint32_t jw_words(const JWFunc *f, int results)
     return k;
 }
 
-static JWIFn *jw_translate(const JWModule *m, uint32_t i);
+/* What a function has in its slots in front of the instruction at byte `at` of the module: its locals and then the operands, the lowest first. */
+typedef struct JWProbeVal { uint32_t slot; uint8_t type; } JWProbeVal;
+typedef struct JWProbe {
+    uint32_t at, nlocals, nstack;
+    uint8_t found;
+    JWProbeVal *v;                  /* from malloc */
+} JWProbe;
+
+static JWIFn *jw_translate(const JWModule *m, uint32_t i, JWProbe *probe);
 
 /* The code to interpret function `i`, without the imported ones. */
 static const JWIFn *jw_ifn(JWInstance *in, uint32_t i)
@@ -236,7 +244,7 @@ static const JWIFn *jw_ifn(JWInstance *in, uint32_t i)
     if (c->ifn == NULL)
         c->ifn = calloc(m->nfuncs - m->nimpf + 1, sizeof(*c->ifn));
     if (c->ifn != NULL && c->ifn[i] == NULL)
-        if ((c->ifn[i] = jw_translate(m, i)) != NULL) {
+        if ((c->ifn[i] = jw_translate(m, i, NULL)) != NULL) {
             c->ifn[i]->next = c->ifns;
             c->ifns = c->ifn[i];
         }

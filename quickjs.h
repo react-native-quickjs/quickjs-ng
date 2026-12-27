@@ -1250,6 +1250,9 @@ typedef enum JSDebugKind {
 JS_EXTERN JSDebugKind JS_GetDebugKind(JSValueConst v);
 /* The name of the function that made the object, as far as its prototypes say. */
 JS_EXTERN JSValue JS_GetDebugClassName(JSContext *ctx, JSValueConst v);
+/* The scopes and evaluations at a frame of WebAssembly have objects with the properties `type` and `value` for its values. The type of such a
+   value, a string; undefined for all others. */
+JS_EXTERN JSValue JS_GetDebugWasmType(JSContext *ctx, JSValueConst v);
 JS_EXTERN JSValue JS_GetDebugFunctionText(JSContext *ctx, JSValueConst f);
 JS_EXTERN JSValue JS_GetDebugDateText(JSContext *ctx, JSValueConst date);
 JS_EXTERN JSValue JS_GetDebugDateISO(JSContext *ctx, JSValueConst date);

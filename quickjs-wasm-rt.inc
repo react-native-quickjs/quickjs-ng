@@ -70,6 +70,8 @@ typedef struct JWStore {
     union JWSlot *cfp;
 #if JS_ENABLE_DEBUGGER
     JWRun *run;                     /* the innermost one */
+    JSClassID value_cls, view_cls, names_cls;   /* of what a debugger shows; 0 before it has shown something */
+    struct JWEval *eval;            /* the evaluation that is about to start */
 #endif
     struct JWTag *jstag;            /* of values JavaScript throws */
     uint8_t *top;                   /* where the outermost one is on the stack */
@@ -159,6 +161,9 @@ typedef struct JWOwner {
     uint8_t *dropped;               /* per segment: elements, then data */
     uint64_t *made;                 /* the values of JWModule.made, and */
     JSValue *madeh;                 /* what they need */
+#if JS_ENABLE_DEBUGGER
+    struct JWDebugNames *names;     /* of its parts, once a debugger has asked */
+#endif
 } JWOwner;
 
 typedef struct JWFuncObj { JWFunc *f; JWOwner *own; JSValue inst; } JWFuncObj;
@@ -2624,6 +2629,9 @@ static const void *const jw_helpers[JWH_COUNT] = {
 };
 
 #include "quickjs-wasm-interp.inc"
+#if JS_ENABLE_DEBUGGER
+static void js_wasm_debug_names_free(JSRuntime *rt, JWOwner *own);
+#endif
 
 /* ---- instances ---- */
 
@@ -2792,6 +2800,9 @@ static void js_wasm_instance_finalizer(JSRuntime *rt, JSValueConst val)
         jw_tag_put(rt, own->tags[i]);
     js_free_rt(rt, own->tags);
     js_free_rt(rt, own->dropped);
+#if JS_ENABLE_DEBUGGER
+    js_wasm_debug_names_free(rt, own);
+#endif
     jw_module_put(rt, m);
     js_release_context(own->ctx);
     own->obj = NULL;
@@ -4779,3 +4790,5 @@ fail:
     JS_FreeValue(ctx, ns);
     return -1;
 }
+
+#include "quickjs-wasm-debug.inc"

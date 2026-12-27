@@ -448,6 +448,13 @@ static Json *describe_object(
     *subtype = "typedarray";
     return counted_text(ctx, v, number_property(ctx, v, "length"));
   }
+  JSValue wasm = JS_GetDebugWasmType(ctx, v);
+  if (JS_IsString(wasm)) {
+    Json *text = text_of(ctx, wasm);
+    JS_FreeValue(ctx, wasm);
+    *subtype = "wasmvalue";
+    return text;
+  }
   switch (JS_GetDebugKind(v)) {
     case JS_DEBUG_KIND_COLLECTION_ITERATOR:
       *subtype = "iterator";

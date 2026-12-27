@@ -716,6 +716,40 @@ TEST_F(CDPWaitTest, ABreakpointInWebAssemblyStopsWithItsFrames) {
   EXPECT_LT(second.find("\"$func1\""), second.find("\"$main\""));
 }
 
+// The values of a frame of WebAssembly are in its scopes, and expressions and conditions know their names.
+TEST_F(CDPWaitTest, AFrameOfWebAssemblyHasScopesAndEvaluations) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  // global 7; "f" (i32 $x, i32) -> i32: local.get 0, i32.const 5, i32.add at 47; the names $x and, for the other one, none
+  run("var f = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,7,1,96,2,127,127,1,127,"
+      " 3,2,1,0, 6,6,1,127,0,65,7,11, 7,7,1,3,102,117,110,0,0, 10,9,1,7,0,32,0,65,5,106,11,"
+      " 0,13,4,110,97,109,101,2,6,1,0,1,0,1,120]))).exports.fun; 1", "module.js");
+  const std::string parsed = find("\"WebAssembly\"");
+  ASSERT_NE(parsed, "");
+  const size_t at = parsed.find(R"J("scriptId":")J") + 12;
+  const std::string id = parsed.substr(at, parsed.find('"', at) - at);
+  send(R"J({"id":3,"method":"Debugger.setBreakpoint","params":{"location":{"scriptId":")J" + id +
+       R"J(","lineNumber":0,"columnNumber":47},"condition":"$x.value == 3 && stack[1].value == 5"}})J");
+  ASSERT_NE(find(R"J("id":3)J").find(R"J("columnNumber":47)J"), std::string::npos) << find(R"J("id":3)J");
+  answers_ = {
+      R"J({"id":5,"method":"Debugger.evaluateOnCallFrame","params":{"callFrameId":"0","returnByValue":true,"expression":"[$x.value, locals[1].value, stack[0].type, $global0.value, Object.keys(locals), Object.keys(functions), typeof $fun, typeof JSON].join()"}})J",
+      R"J({"id":6,"method":"Debugger.evaluateOnCallFrame","params":{"callFrameId":"0","expression":"$x"}})J",
+      R"J({"id":7,"method":"Debugger.evaluateOnCallFrame","params":{"callFrameId":"0","throwOnSideEffect":true,"expression":"$x.value + 1"}})J",
+      R"J({"id":8,"method":"Debugger.evaluateOnCallFrame","params":{"callFrameId":"0","throwOnSideEffect":true,"expression":"globalThis.seen = 1"}})J",
+      R"J({"id":9,"method":"Debugger.evaluateOnCallFrame","params":{"callFrameId":"0","expression":"$y"}})J",
+      R"J({"id":10,"method":"Debugger.setVariableValue","params":{"callFrameId":"0","scopeNumber":1,"variableName":"$x","newValue":{"value":4}}})J"};
+  EXPECT_EQ(run("f(2, 0) + f(3, 9)", "call.js"), 15);
+  const std::string paused = find("Debugger.paused");
+  EXPECT_NE(paused.find(R"J("type":"wasm-expression-stack")J"), std::string::npos) << paused;
+  EXPECT_NE(paused.find(R"J("className":"Locals")J"), std::string::npos) << paused;
+  EXPECT_NE(find(R"J("id":5)J").find("3,9,i32,7,$x,$var1,$fun,function,object"), std::string::npos) << find(R"J("id":5)J");
+  EXPECT_NE(find(R"J("id":6)J").find(R"J("subtype":"wasmvalue")J"), std::string::npos) << find(R"J("id":6)J");
+  EXPECT_NE(find(R"J("id":6)J").find(R"J("description":"i32")J"), std::string::npos);
+  EXPECT_NE(find(R"J("id":7)J").find(R"J("value":4)J"), std::string::npos) << find(R"J("id":7)J");
+  EXPECT_NE(find(R"J("id":8)J").find("side-effect"), std::string::npos) << find(R"J("id":8)J");
+  EXPECT_NE(find(R"J("id":9)J").find("$y is not defined"), std::string::npos) << find(R"J("id":9)J");
+  EXPECT_NE(find(R"J("id":10)J").find("error"), std::string::npos) << find(R"J("id":10)J");
+}
+
 TEST_F(CDPWaitTest, AStaticBlockIsOneFrame) {
   run("new class { static a = 1; static { debugger; } }; 7", "block.js");
   const std::string paused = find("Debugger.paused");
