@@ -82,7 +82,8 @@ struct JSGCReader {
     struct { uint64_t table_most, learned_new, forgotten, learned, suspects; } told, tell;    /* for gcw_stats: `tell` is the reader's, `told` what it was after the last walk */
     /* of the JS thread alone */
     void *kept; size_t kept_n, kept_now, kept_most;     /* memory that goes when the walk has ended, linked through its first word */
-    size_t base, size0, spec_at; uint32_t group_at;     /* in use after the last walk, and when this one began */
+    size_t base, size0, spec_at; uint32_t group_at;     /* what is taken to be alive after the last walk, and what was in use when this one began */
+    size_t freed;                               /* bytes, of the garbage of this walk */
     int32_t *rc, *out; uint32_t *of; size_t m_cap; uint32_t check_g;
     int grow, floor;                            /* a walk begins when the heap has grown by so many percent and MB */
     uint64_t t_done, t_seen, took[6];           /* when a part ended and the next began, and what each part of all walks took: see gcw_stats */
@@ -1402,7 +1403,7 @@ static no_inline void gcw_begin(JSRuntime *rt, JSGCReader *w)
         return;
     w->nursery = rt->nursery;
     w->chunks = rt->nursery != NULL ? JS_RELAXED_LOAD(y_region_next) : 0;
-    w->held_n = w->spec_at = 0;
+    w->held_n = w->spec_at = w->freed = 0;
     w->group_at = 0;
     w->t0 = js_cycles();
     w->size0 = rt->malloc_state.malloc_size;
@@ -1420,7 +1421,12 @@ static void gcw_end(JSRuntime *rt, JSGCReader *w)
     w->kept_now = 0;
     w->looked += w->walk_all;
     w->told = w->tell;
-    w->base = rt->gc_full_after = rt->malloc_state.malloc_size;
+    size_t now = rt->malloc_state.malloc_size, live = w->size0 > w->freed ? w->size0 - w->freed : 0;
+
+    rt->gc_full_after = now;
+    /* What is in use now has all that was thrown away since the walk began. Of what is new since then as large a part counts as turned out to live of the rest:
+       all of it in a program that only grows. */
+    w->base = now > live && w->size0 != 0 ? live + (size_t)((double)(now - live) * (double)live / (double)w->size0) : now;
     __atomic_store_n(&w->state, GCW_DROP, __ATOMIC_RELEASE);
     sem_post(&w->wake);
 }
@@ -1528,6 +1534,7 @@ static void gcw_in_reconcile(JSRuntime *rt)
     case GCW_READY: {
         struct list_head garbage, parked;
         uint64_t t = js_cycles(), t1;
+        size_t had;
         uint32_t a, b;
 
         if (w->t0 != 0) {                       /* the first time after the walk */
@@ -1555,9 +1562,12 @@ static void gcw_in_reconcile(JSRuntime *rt)
             init_list_head(&rt->tmp_pure_list);
             init_list_head(&rt->gc_shape_list);
             list_splice_tail_init(&garbage, &rt->tmp_obj_list);
+            had = rt->malloc_state.malloc_size;
             rt->gcw_frees = true;
             gc_free_cycles(rt);
             rt->gcw_frees = false;
+            if (had > rt->malloc_state.malloc_size)
+                w->freed += had - rt->malloc_state.malloc_size;
             t = js_cycles();
             w->work[2] += t - t1;
             w->group_at = b;
