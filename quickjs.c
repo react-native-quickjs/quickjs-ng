@@ -61052,6 +61052,9 @@ typedef struct JSONShapeCache {
     JSShape **shapes;   /* shapes[k] = shape after k keys; shapes[n] is valid */
 } JSONShapeCache;
 
+/* Internal flag of JS_EvalObject: the text is what the Function constructor made of its arguments, scope_idx the place of the body's '{'. */
+#define JS_EVAL_FUNCTION_TEXT (1 << 16)
+
 typedef struct JSParseState {
     JSContext *ctx;
     int last_line_num;  /* line number of last token */
@@ -61098,6 +61101,7 @@ typedef struct JSParseState {
     uint32_t paren_memo_from; /* where the last scan began: the parse is there, and asks for nothing before it, or for little */
     bool scan_all;     /* js_parse_scan_parens reads each literal to its end */
     bool scan_guessed; /* it did not: a failure of this parse is not reported, the source is parsed again with scan_all */
+    const uint8_t *function_body; /* the '{' of the function that is the whole program, or NULL */
     const uint8_t *fn_start, *fn_end; /* the text from the first function to the end of the last one, NULL without a function */
     size_t fn_total; /* the lengths of the functions together: of one inside another both */
     struct JSTDZState *tdz; /* or NULL: js_tdz_prove is for the whole tree, after the parse */
@@ -100006,6 +100010,12 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         }
     }
 
+    /* the parameters given to the Function constructor end where they were given */
+    if (unlikely(s->function_body) && !fd->parent->parent && s->token.ptr != s->function_body) {
+        js_parse_error(s, "invalid parameters of a function");
+        goto fail;
+    }
+
     // js_parse_class() already consumed the '{'
     if (func_type != JS_PARSE_FUNC_CLASS_STATIC_INIT)
         if (js_parse_expect(s, '{'))
@@ -100037,6 +100047,11 @@ static __exception int js_parse_function_decl2(JSParseState *s,
     if (js_parse_function_body(s, fd, ptr, NULL))
         goto fail;
 done:
+    /* and so does the body, before the last ')' */
+    if (unlikely(s->function_body) && !fd->parent->parent && (const uint8_t *)fd->source + fd->source_len != s->buf_end - 1) {
+        js_parse_error(s, "invalid body of a function");
+        goto fail;
+    }
     s->cur_func = lift_q;
 #if QJS_REGVM
     if (whole) {
@@ -100748,6 +100763,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         parse_again = false;
     }
     s->scan_all = scan_all;
+    s->function_body = flags & JS_EVAL_FUNCTION_TEXT ? s->buf_start + scope_idx : NULL;
     fd = js_new_function_def(ctx, NULL, true, false, filename, line, 1);
     if (!fd)
         goto fail1;
@@ -101013,6 +101029,7 @@ typedef struct JSEvalKept {
     uint32_t hash, len;             /* of the text last seen here */
     uint32_t wide;
     uint8_t fast;                   /* how the runtime compiled then */
+    bool is_function;               /* the text of the Function constructor, and found valid as such */
     JSContext *ctx;                 /* where `fn` was compiled; not counted, since `fn` counts it */
     JSValue text;                   /* or undefined */
     JSValue fn;                     /* the program, or undefined */
@@ -101124,15 +101141,17 @@ static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
 
         if (r <= 0)
             return r < 0 ? JS_EXCEPTION : js_dup(val);
-        if (!JS_IsUndefined(replaced))
+        if (!JS_IsUndefined(replaced)) {
             val = replaced;
+            flags &= ~JS_EVAL_FUNCTION_TEXT;
+        }
     }
 #endif
     if (!JS_IsString(val))
         return js_dup(val);
-    if (flags == JS_EVAL_TYPE_INDIRECT && ctx->eval_internal && !js_eval_debugged(ctx)) {
+    if ((flags & ~JS_EVAL_FUNCTION_TEXT) == JS_EVAL_TYPE_INDIRECT && ctx->eval_internal && !js_eval_debugged(ctx)) {
         e = js_eval_look(ctx, val, &hit);
-        if (hit) {
+        if (hit && (e->is_function || !(flags & JS_EVAL_FUNCTION_TEXT))) {
 #if QJS_EMBED
             JS_FreeValue(ctx, replaced);
 #endif
@@ -101154,6 +101173,7 @@ static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
             e->fn = JS_UNDEFINED;
             e->ctx = ctx;
             e->fast = ctx->rt->compile_mode;
+            e->is_function = (flags & JS_EVAL_FUNCTION_TEXT) != 0;
             ctx->rt->eval_keep = e;
             JS_FreeValue(ctx, text);
             JS_FreeValue(ctx, fn);
@@ -108645,7 +108665,7 @@ static JSValue js_function_constructor(JSContext *ctx, JSValueConst new_target,
                                        int argc, JSValueConst *argv, int magic)
 {
     JSFunctionKindEnum func_kind = magic;
-    int i, n, ret;
+    int i, n, ret, body;
     JSValue s, proto, obj = JS_UNDEFINED;
     StringBuffer b_s, *b = &b_s;
 
@@ -108671,6 +108691,18 @@ static JSValue js_function_constructor(JSContext *ctx, JSValueConst new_target,
             goto fail;
     }
     string_buffer_puts8(b, "\n) {\n");
+    /* the place of the '{' in UTF-8 */
+    body = b->len - 2;
+    for (i = 0; !b->error_status && i < b->len; i++) {
+        int c = b->is_wide_char ? str16(b->str)[i] : str8(b->str)[i];
+
+        if (c >= 0x80)
+            body += c < 0x800 || is_surrogate(c) ? 1 : 2;
+        /* a surrogate without its other half has three bytes, a pair four */
+        if (is_surrogate(c) && !(is_lo_surrogate(c) && i > 0 && is_hi_surrogate(str16(b->str)[i - 1])) &&
+            !(is_hi_surrogate(c) && i + 1 < b->len && is_lo_surrogate(str16(b->str)[i + 1])))
+            body++;
+    }
     if (n >= 0) {
         if (string_buffer_concat_value(b, argv[n]))
             goto fail;
@@ -108680,7 +108712,7 @@ static JSValue js_function_constructor(JSContext *ctx, JSValueConst new_target,
     if (JS_IsException(s))
         goto fail1;
 
-    obj = JS_EvalObject(ctx, ctx->global_obj, s, JS_EVAL_TYPE_INDIRECT, -1);
+    obj = JS_EvalObject(ctx, ctx->global_obj, s, JS_EVAL_TYPE_INDIRECT | JS_EVAL_FUNCTION_TEXT, body);
     JS_FreeValue(ctx, s);
     if (JS_IsException(obj))
         goto fail1;
