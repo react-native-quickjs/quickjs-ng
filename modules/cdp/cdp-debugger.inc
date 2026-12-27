@@ -1054,6 +1054,14 @@ static Json *call_frames(Session *s, JSContext *ctx, JSValueConst returned) {
     else
       snprintf(id, sizeof(id), "%lld.%d.%d", (long long)agent->isolate_id, c ? c->id : 0, ordinal);
     json_set_string(frame, "callFrameId", id);
+    const char *own = info.func_name != JS_ATOM_NULL ? JS_AtomToCString(ctx, info.func_name) : NULL;
+    const bool evaluated = own && strcmp(own, "<eval>") == 0;
+    JS_FreeCString(ctx, own);
+    if (evaluated) {
+      /* a trace has a name for it, a pause has none */
+      json_free(f.func);
+      f.func = json_string("");
+    }
     if (s->shared && f.func->len == 0 && level > 0 && info.func_line <= 1 && info.func_col <= 1)
       json_set_string(frame, "functionName", "global");
     else
