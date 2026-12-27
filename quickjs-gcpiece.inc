@@ -776,6 +776,10 @@ static void gcp_in_reconcile(JSRuntime *rt)
         rt->gcl.st_peak = rt->malloc_state.malloc_size;
     if (unlikely(gcr_grow != 0))
         gcr_round(rt);
+#if JS_GC_READER
+    if (rt->gcw != NULL)
+        gcw_in_reconcile(rt);
+#endif
     t = js_cycles();
     /* by turns: neither search waits for the other to end */
     if (rt->gcp.phase >= GCP_FREE && (rt->gcl.st_n & 1))
@@ -810,6 +814,14 @@ static no_inline void gcp_piece(JSRuntime *rt, uint64_t cycles)
     uint64_t t;
 
     rt->gcp.deadline = js_cycles() + cycles;
+#if JS_GC_READER
+    if (gcw_copies(rt)) {
+        gcw_copy_some(rt);
+        gcp_note(rt);
+        rt->gcp.last = js_cycles();
+        return;
+    }
+#endif
     rt->gcp.turn = !rt->gcp.turn;
     if (gcp_busy(rt) || rt->gcp.phase == GCP_T0 || rt->gcp.phase >= GCP_FREE || rt->gcp.phase == GCP_IDLE || (rt->gcp.turn && gcl_want(rt))) {
         js_drc_reconcile(rt);               /* and gcp_in_reconcile */
@@ -828,7 +840,9 @@ static no_inline void gcp_poll(JSRuntime *rt)
 {
     uint64_t t = js_cycles(), slice = rt->gcp.slice, gap = slice * 3;
 
-    if (rt->gcl.on && rt->gcp.phase != GCP_IDLE && rt->malloc_state.malloc_size > rt->gcp.heap0 + (rt->gcp.heap0 >> (2 + gcp_rush)))
+    if (gcw_open(rt))
+        gap = gcw_hurry(rt) ? slice / 2 : slice;
+    else if (rt->gcl.on && rt->gcp.phase != GCP_IDLE && rt->malloc_state.malloc_size > rt->gcp.heap0 + (rt->gcp.heap0 >> (2 + gcp_rush)))
         gap = rt->malloc_state.malloc_size > rt->gcp.heap0 + (rt->gcp.heap0 >> gcp_rush) ? slice / 4 : slice;
     else if (rt->gcp.phase != GCP_IDLE && rt->malloc_state.malloc_size > rt->gcp.heap0 + (rt->gcp.heap0 >> 1))
         gap = rt->malloc_state.malloc_size > rt->gcp.heap0 * 2 ? slice / 2 : slice;
@@ -874,7 +888,7 @@ static bool gcp_due(JSRuntime *rt)
 {
     size_t size = rt->malloc_state.malloc_size, after = rt->gc_full_after, floor = (size_t)8 << 20;
 
-    if (rt->gcp.phase != GCP_IDLE || rt->gcp.ending || !gcp_able(rt) || rt->gc_deferred)
+    if (rt->gcp.phase != GCP_IDLE || rt->gcp.ending || !gcp_able(rt) || rt->gc_deferred || rt->gcw != NULL)
         return false;
     if (unlikely(gcp_check_on > 0))
         return true;            /* a test wants one open at all times */
@@ -913,6 +927,8 @@ int JS_SetGCPieces(JSRuntime *rt, int us)
         return us < 0 ? -1 : 0;
 #if QJS_DRC
     if (us == 0) {
+        if (rt->gcw != NULL)
+            return -1;                      /* the thread needs them */
         JS_SetGCLocal(rt, false);           /* else suspects would be noticed that nobody looks at */
         gcp_finish(rt);
     }
