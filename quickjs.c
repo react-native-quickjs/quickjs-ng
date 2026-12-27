@@ -103801,8 +103801,8 @@ static JSValue js_embed_debug_eval(JSContext *ctx, const char *input, size_t len
     JSValue name = JS_NULL;
     JSObject *script;
 
-    if (b->func_name != JS_ATOM_NULL && b->func_name != JS_ATOM__eval_)
-        name = JS_AtomToString(ctx, b->func_name);
+    if (insp_code_name(ctx->rt, b) != JS_ATOM_NULL && b->func_name != JS_ATOM__eval_)
+        name = JS_AtomToString(ctx, insp_code_name(ctx->rt, b));
     if (at >= 0) {
         place.bc = b;
         js_dup(JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
