@@ -118211,7 +118211,14 @@ static double js_math_expm1(double d) { return expm1(d); }
 static double js_math_log1p(double d) { return log1p(d); }
 static double js_math_log2(double d) { return log2(d); }
 static double js_math_log10(double d) { return log10(d); }
-static double js_math_cbrt(double d) { return cbrt(d); }
+
+static double js_math_cbrt(double d)
+{
+    double r = cbrt(d), k = rint(r);
+
+    /* the C library may be off by the last bit for the cube of a whole number too */
+    return k * k * k == d ? k : r;
+}
 
 static const JSCFunctionListEntry js_math_funcs[] = {
     JS_CFUNC_MAGIC_DEF("min", 2, js_math_min_max, 0 ),
