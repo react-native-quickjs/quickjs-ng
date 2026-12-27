@@ -14778,6 +14778,7 @@ typedef struct JSLazyHost {
 static JSLazyHost *js_lazy_host(JSProperty *pr);
 static int js_make_lazy_host(JSContext *ctx, JSObject *p, JSAtom prop, JSLazyHost *l);
 static int js_native_data_flags(JSObject *getter);
+static int js_native_data_define(JSContext *ctx, JSObject *p, JSAtom prop, JSValueConst val, int *pflags);
 #endif
 #if QJS_EMBED
 #define JS_TEXT_THIS_TWICE "Super constructor may only be called once"
@@ -25070,6 +25071,16 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
             assert(prs != NULL);
         }
         /* property already exists */
+#if QJS_EMBED
+        if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && js_native_data_flags(JS_PR_GS(pr).getter) >= 0) {
+            res = js_native_data_define(ctx, p, prop, val, &flags);
+            if (res == 0)
+                goto not_configurable;
+            if (res != 2)
+                return res;
+            prs = find_own_property(&pr, p, prop);
+        } else
+#endif
         if (!check_define_prop_flags(prs->flags, flags)) {
         not_configurable:
             return JS_ThrowTypeErrorOrFalse(ctx, flags, "property is not configurable");
@@ -108474,6 +108485,10 @@ static int js_object_seal_shape(JSContext *ctx, JSObject *p, int freeze_flag)
         if (((pr[i].flags & JS_PROP_TMASK) != JS_PROP_NORMAL && (pr[i].flags & JS_PROP_TMASK) != JS_PROP_GETSET) ||
             JS_AtomGetKind(ctx, pr[i].atom) == JS_ATOM_KIND_PRIVATE)
             return 0;
+#if QJS_EMBED
+        if (freeze_flag && (pr[i].flags & JS_PROP_TMASK) == JS_PROP_GETSET && js_native_data_flags(JS_PR_GS(&p->prop[i]).getter) >= 0)
+            return 0;                   /* the host's data: its function says whether it can be written */
+#endif
         change |= pr[i].flags ^ SEAL_FLAGS(pr[i].flags);
         h = shape_hash(h, pr[i].atom, SEAL_FLAGS(pr[i].flags));
     }
@@ -108608,10 +108623,19 @@ static JSValue js_object_isSealed(JSContext *ctx, JSValueConst this_val,
     if (p->class_id == JS_CLASS_OBJECT) {
         const JSShapeProperty *pr = get_shape_prop(p->shape);
 
-        for (i = 0; i < p->shape->prop_count; i++, pr++)
+        for (i = 0; i < p->shape->prop_count; i++, pr++) {
             if (pr->atom != JS_ATOM_NULL && JS_AtomGetKind(ctx, pr->atom) != JS_ATOM_KIND_PRIVATE &&
                 ((pr->flags & JS_PROP_CONFIGURABLE) || (is_frozen && (pr->flags & JS_PROP_WRITABLE) && (pr->flags & JS_PROP_TMASK) != JS_PROP_GETSET)))
                 return JS_FALSE;
+#if QJS_EMBED
+            if (is_frozen && pr->atom != JS_ATOM_NULL && (pr->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
+                const int native = js_native_data_flags(JS_PR_GS(&p->prop[i]).getter);
+
+                if (native >= 0 && (native & JS_PROP_WRITABLE))
+                    return JS_FALSE;
+            }
+#endif
+        }
         return JS_TRUE;
     }
     flags = JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK;
