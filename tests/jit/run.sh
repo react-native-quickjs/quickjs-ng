@@ -31,6 +31,11 @@ dir=${2:-$(dirname "$qjs")/jit-test}
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$dir" || exit 1
 bad=0
+# without QJS_JIT_DEBUG the variables below do nothing, and every program would be compared with itself
+if QJS_JIT_MODE=off QJS_JIT_STATS=1 "$qjs" "$here/hot.js" 2>&1 >/dev/null | grep -q "jit: .* [1-9][0-9]* optimized"; then
+    echo "FAIL: this build cannot switch the JIT off (QJS_JIT_DEBUG)"
+    exit 1
+fi
 printf '%s\n' "$here"/*.js "$here"/programs/*.js | xargs -P "${JOBS:-4}" -I{} sh "$0" --one "$qjs" "$dir" {} || bad=1
 # a run in which nothing was compiled proves nothing
 QJS_JIT_SYNC=1 QJS_JIT_STATS=1 "$qjs" "$here/hot.js" 2>&1 >/dev/null | grep -q "jit: .* [1-9][0-9]* optimized" || { echo "FAIL: no optimized code was made"; bad=1; }
