@@ -2420,7 +2420,7 @@ static void jwh_MEM_FILL(JWInstance *in, uint32_t d, uint32_t v, uint32_t n, uin
 {
     const JWMemRef *to = jw_memref(in, mem);
 
-    if ((uint64_t)d + n > to->size)
+    if ((uint64_t)d + n > JW_SIZE(to->size))
         jw_trap(in, JWTR_MEMORY);
     memset(to->base + d, (int)(v & 0xff), n);
 }
@@ -2430,7 +2430,7 @@ static void jwh_MEM_COPY(JWInstance *in, uint32_t d, uint32_t s, uint32_t n, uin
 {
     const JWMemRef *to = jw_memref(in, mems >> 16), *from = jw_memref(in, mems & 0xffff);
 
-    if ((uint64_t)d + n > to->size || (uint64_t)s + n > from->size)
+    if ((uint64_t)d + n > JW_SIZE(to->size) || (uint64_t)s + n > JW_SIZE(from->size))
         jw_trap(in, JWTR_MEMORY);
     memmove(to->base + d, from->base + s, n);
 }
@@ -2443,7 +2443,7 @@ static void jwh_MEM_INIT(JWInstance *in, uint64_t what, uint32_t d, uint32_t s, 
     uint32_t seg = (uint32_t)what;
     uint32_t len = in->own->dropped[m->nelems + seg] ? 0 : m->datas[seg].len;
 
-    if ((uint64_t)d + n > to->size || (uint64_t)s + n > len)
+    if ((uint64_t)d + n > JW_SIZE(to->size) || (uint64_t)s + n > len)
         jw_trap(in, JWTR_MEMORY);
     memcpy(to->base + d, m->bytes + m->datas[seg].off + s, n);
 }
@@ -3680,7 +3680,7 @@ static int jw_start(JSContext *ctx, JWInstance *in)
         if (d->mode == JWS_ACTIVE) {
             at = jw_offset(in, d->at, m->mems[d->mem].wide);
             to = jw_memref(in, d->mem);
-            if ((uint64_t)at + d->len > to->size) {
+            if ((uint64_t)at + d->len > JW_SIZE(to->size)) {
                 jw_throw(ctx, JO_RUNTIME_ERROR, "WebAssembly.Instance(): data segment %u is out of bounds", i);
                 return -1;
             }

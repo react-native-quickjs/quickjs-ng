@@ -309,7 +309,7 @@ OP(MEMSIZE, r = size / JW_PAGE; PUT_u(b); GO(2))
 /* a 64-bit address, index or size that needs more than 32 bits traps, or becomes the largest number of 32 bits */
 OP(INDEX, if (unlikely(SL(u, a) >> 32 != 0)) { if (pc[1].k != 0) TRAP(pc[1].k); SL(u, a) = UINT32_MAX; } GO(2))
 /* the next instruction is for the memory whose JWMemRef is at this place in the instance; behind it stands one for the first memory, which is at 0 */
-OP(MEMORY, const JWMemRef *mr = (const JWMemRef *)(const void *)((const uint8_t *)in + pc[1].k); mem = mr->base; size = mr->size; GO(2))
+OP(MEMORY, const JWMemRef *mr = (const JWMemRef *)(const void *)((const uint8_t *)in + pc[1].k); mem = mr->base; size = JW_SIZE(mr->size); GO(2))
 
 /* ---- jumps ---- */
 OP(JMP, JUMP(pc[1].k))
@@ -375,7 +375,7 @@ COLD(CALLANY,
         r = (uintptr_t)&jw_back[1];
         in = jw_origin(g)->inst;
         mem = in->mem_base;
-        size = in->mem_size;
+        size = JW_SIZE(in->mem_size);
     }
     fp = a;
     pc = to;
@@ -459,7 +459,7 @@ COLD(TCALLANY,
     }
     in = jw_origin(g)->inst;
     mem = in->mem_base;
-    size = in->mem_size;
+    size = JW_SIZE(in->mem_size);
     pc = to;
     GO(0))
 /* a function of another instance has returned: see jw_abroad */

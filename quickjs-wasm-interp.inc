@@ -441,7 +441,7 @@ enum {
 static const JWCell jw_back[2], jw_exit[2];
 
 /* what the memory registers have is old, and the results are worth nothing */
-#define FRESH()         do { mem = in->mem_base; size = in->mem_size; CLEAR(); } while (0)
+#define FRESH()         do { mem = in->mem_base; size = JW_SIZE(in->mem_size); CLEAR(); } while (0)
 #if QJS_WASM_SIMD
 #define CLEAR()         do { r = 0; f = 0; d = 0; v = (JWX){ 0 }; } while (0)
 #else
@@ -728,9 +728,9 @@ static uint64_t jw_interp(JWFunc *f, JWRegs *r, const uint64_t *stk)
         k++;
     }
 #if QJS_WASM_SIMD
-    jw_machine(in, st->flim, in->mem_base, in->mem_size, fn->code, a, (uintptr_t)&jw_exit[1], JW_POLL_EVERY, 0, 0, (JWX){ 0 });
+    jw_machine(in, st->flim, in->mem_base, JW_SIZE(in->mem_size), fn->code, a, (uintptr_t)&jw_exit[1], JW_POLL_EVERY, 0, 0, (JWX){ 0 });
 #else
-    jw_machine(in, st->flim, in->mem_base, in->mem_size, fn->code, a, (uintptr_t)&jw_exit[1], JW_POLL_EVERY, 0, 0);
+    jw_machine(in, st->flim, in->mem_base, JW_SIZE(in->mem_size), fn->code, a, (uintptr_t)&jw_exit[1], JW_POLL_EVERY, 0, 0);
 #endif
     st->ftop = a;
     for (i = 0; i < t->nr; i++) {

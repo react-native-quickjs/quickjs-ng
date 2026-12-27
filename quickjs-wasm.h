@@ -287,6 +287,9 @@ static inline uint32_t jw_off_global(const JWModule *m, uint32_t i) { return m->
 static inline uint32_t jw_off_mem(const JWModule *m, uint32_t i) { return i == 0 ? 0 : m->off_mems + 16 * (i - 1); }
 static inline uint32_t jw_off_tab(const JWModule *m, uint32_t i) { return m->off_tabs + 16 * i; }
 
+/* The size of a memory, which another thread may write when the memory is shared. */
+#define JW_SIZE(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
+
 /* What is behind the prefix 0xfe: waiting and waking, then groups of seven, one for each kind of value: a load, a store, and what reads and writes at
    once. */
 enum { JWA_NOTIFY = 0, JWA_WAIT32 = 1, JWA_WAIT64 = 2, JWA_FENCE = 3, JWA_LOAD = 0x10, JWA_STORE = 0x17, JWA_ADD = 0x1e, JWA_SUB = 0x25, JWA_AND = 0x2c, JWA_OR = 0x33, JWA_XOR = 0x3a,
