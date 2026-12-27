@@ -1281,7 +1281,7 @@ static void put_value_text(
     int64_t n = 0;
     JS_GetLength(ctx, v, &n);
     if (n > 10000 || depth > 32) return;
-    for (int64_t i = 0; i < n; i++) {
+    for (int64_t i = 0; i < n && !is_ending(agent); i++) {
       JSValue e = JS_GetPropertyInt64(ctx, v, i);
       if (i) dbuf_putc(b, ',');
       if (JS_IsException(e)) drop_exception(ctx);
