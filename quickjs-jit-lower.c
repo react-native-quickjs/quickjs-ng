@@ -2273,6 +2273,7 @@ static void save_regs(L *l, uint32_t g, uint32_t f, int restore)
 }
 
 static void place_of(L *l, const JNode *x, int *base, int *idx, int32_t *off);
+static int elem_at(L *l, uint32_t n, int32_t *off);
 static void tag_of(L *l, int d, int v);
 
 static void whole_int(L *l, int d, int a, uint32_t ex);
@@ -3372,6 +3373,15 @@ static int is_i32c(L *l, uint32_t n, int32_t *v)
     return 1;
 }
 
+/* Is the index `n` a constant with a place among the elements that an instruction can say? Far ones go through a register. */
+static int elem_at(L *l, uint32_t n, int32_t *off)
+{
+    if (!is_i32c(l, n, off) || *off < 0 || *off > INT32_MAX / 8)
+        return 0;
+    *off *= 8;
+    return 1;
+}
+
 /* The value of `n` is in memory: where. */
 static int in_slot(L *l, uint32_t n, int32_t *off)
 {
@@ -4007,8 +4017,8 @@ static void place_of(L *l, const JNode *x, int *base, int *idx, int32_t *off)
     *base = gp(l, x->in[0], JR_S0);
     if (x->op != J_TLOAD_ELEM)
         *off = (int32_t)x->aux;
-    else if (is_i32c(l, x->in[1], &cv))
-        *off = 8 * cv;
+    else if (elem_at(l, x->in[1], &cv))
+        *off = cv;
     else
         *idx = gp(l, x->in[1], JR_S1);
 }
@@ -5227,8 +5237,8 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
     case J_LOAD_ELEM:
         a = gp(l, x->in[0], JR_S0);
         d = gdst(l, n, JR_S1);
-        if (is_i32c(l, x->in[1], &cv)) {
-            ja_ld(A, JSZ_64, d, a, 8 * cv);
+        if (elem_at(l, x->in[1], &cv)) {
+            ja_ld(A, JSZ_64, d, a, cv);
         } else {
             b = gp(l, x->in[1], JR_S1);
             ja_ldx(A, JSZ_64, d, a, b);
