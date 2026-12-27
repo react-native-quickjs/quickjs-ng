@@ -35243,7 +35243,7 @@ static bool needs_backtrace(JSValue exc)
 #if JS_ENABLE_DEBUGGER
 static bool js_quiet_may_write(JSContext *ctx, JSValueConst v);
 #if QJS_REGVM
-static bool js_quiet_op(JSContext *ctx, JSRegRun *f, const uint8_t *ip, const JSValue *regs);
+static bool js_quiet_op(JSContext *ctx, struct JSRegRun *f, const uint8_t *ip, const JSValue *regs);
 #else
 static bool js_quiet_code(JSContext *ctx, const JSFunctionBytecode *b);
 #endif
@@ -64585,6 +64585,7 @@ static void drop_stop(JSParseState *s, int at, size_t from)
 /* before the expression that starts with the present token */
 #define JS_STOP_HERE(s) emit_stop(s, 0, (s)->token.line_num, (s)->token.col_num)
 #define JS_STOP_AT_EXPR(s, at) move_stop(s, at, (s)->expr_line, (s)->expr_col)
+#define JS_EMIT_AT_EXPR(s) JS_EMIT_AT(s, (s)->expr_line, (s)->expr_col)
 /* the expression that ends here has its place at its start, whatever was parsed inside */
 #define JS_EXPR_AT(s, line, col) ((void)((s)->expr_line = (line), (s)->expr_col = (col), (s)->expr_comma = false))
 #define JS_STOP_AT_END(s, at) move_stop(s, at, (s)->last_end_line, (s)->last_end_col)
@@ -64594,6 +64595,7 @@ static void drop_stop(JSParseState *s, int at, size_t from)
 #else
 #define JS_STOP_HERE(s) (-1)
 #define JS_STOP_AT_EXPR(s, at) ((void)(at))
+#define JS_EMIT_AT_EXPR(s) ((void)0)
 #define JS_STOP_AT_END(s, at) ((void)(at))
 #define JS_EXPR_AT(s, line, col) ((void)0)
 #define JS_DROP_STOP(s, at, from) ((void)(at), (void)(from))
@@ -68315,7 +68317,7 @@ more:
                 return -1;
             if (js_parse_assign_expr(s))
                 return -1;
-            JS_EMIT_AT(s, s->expr_line, s->expr_col);
+            JS_EMIT_AT_EXPR(s);
             emit_op(s, OP_append);
         } else {
             need_length = true;
@@ -70397,6 +70399,7 @@ static __exception int js_parse_expr_binary(JSParseState *s, int level,
             JS_FreeAtom(s->ctx, atom);
             return -1;
         }
+        JS_EMIT_AT_EXPR(s);
         emit_op(s, OP_scope_in_private_field);
         emit_atom(s, atom);
         emit_scope(s, s->cur_func->scope_level);
