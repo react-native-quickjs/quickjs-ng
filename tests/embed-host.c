@@ -663,8 +663,13 @@ static void modules(void)
 
 /* ---- errors ---- */
 
+/* The host looks at the stack in the middle of a loop, at the next place where the program can be interrupted. */
+static void on_look(JSContext *c, void *opaque) { JS_FreeValue(c, run(c, "look()")); }
+static void cb_look(const QJSHostCall *info) { JS_RequestInterrupt(rt, on_look, NULL); info->implicit[0] = JS_UNDEFINED; }
+
 static void errors(void)
 {
+    static QJSHostFn looks = { .cb = cb_look };
     QJSSource s = source("function Foo() { this.bar() }\nFoo.prototype.bar = function bar() { null.x }\nvar e; try { new Foo() } catch (x) { e = x }\ne.stack");
     JSValue name = JS_NewString(ctx, "file.js"), f;
 
@@ -679,6 +684,14 @@ static void errors(void)
     RUN("try { missing } catch (e) { e.name + ': ' + e.message }", "ReferenceError: missing is not defined");
     RUN("Error.prepareStackTrace = (e, sites) => sites.map((c) => c.getFunctionName() + ':' + c.getLineNumber()).join(); (function here() { return new Error().stack })()", "here:1,null:1");
     RUN("delete Error.prepareStackTrace; Error.stackTraceLimit = 1; const kept = (function a() { return new Error('x').stack.split('\\n').length })(); Error.stackTraceLimit = 10; kept", "2");
+    /* compiled code makes neither object; the stack names the class of the one whose method runs */
+    global("interrupt", make_fn(&looks, "interrupt", 0));
+    RUN("class Other { constructor(x) { this.y = x } }"
+        "class Sum { constructor(x) { this.n = x } add(x, k) { const o = new Other(x); for (let i = 0; i < k; i++) this.n += o.y & i; return this.n } }"
+        "const seen = new Set();"
+        "function look() { const l = new Error().stack.split('\\n').find((l) => l.includes('add')); if (l) seen.add(l.trim().split(' ')[1]) }"
+        "for (let i = 0; i < 20000; i++) { if ((i & 7) === 0) interrupt(); new Sum(i).add(i, 300) }"
+        "[...seen].join()", "Sum.add");
     JS_FreeValue(ctx, name);
 }
 
