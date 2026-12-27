@@ -166,12 +166,49 @@ this layer reports.
 | | |
 |---|---|
 | asynchronous stacks | promises are followed by the agent. Timers and other tasks show up when the embedder calls `qjs_cdp_async_task_scheduled` and the three functions beside it. The last 8,192 stacks are kept |
-| `this` of a call frame | always `undefined` |
-| exceptions that native code swallows | reported as uncaught, for example one thrown in the function given to `new Promise` |
-| `Debugger.setBreakpoint`, `continueToLocation`, `getPossibleBreakpoints` | not implemented. Breakpoints are set by URL only |
-| `Runtime.compileScript`, `globalLexicalScopeNames`, `terminateExecution` | not implemented |
-| `Profiler`, `HeapProfiler` | not implemented |
-| `Debugger.setScriptSource`, `restartFrame`, `setReturnValue` | not possible: the engine cannot rewrite or unwind a live frame |
+| `Debugger.setScriptSource` | refused, as in V8 itself, which has dropped it |
+| `Network`, `Page`, `NodeWorker`, ... | belong to the embedder, see below |
+
+## Methods of the embedder
+
+The agent knows the domains `Runtime`, `Debugger`, `Console`, `Profiler`,
+`HeapProfiler` and `Schema`. It hands every other method to `other_method` of
+`QJSCDPClient`, which returns the result as JSON, or `NULL` for "wasn't found".
+DevTools, for example, asks for the network when it connects:
+
+```c
+static char *other_method(void *opaque, void *session, const char *method, const char *params) {
+  return strcmp(method, "Network.enable") == 0 ? strdup("{}") : NULL;
+}
+```
+
+## DevTools
+
+`test/devtools-server.c` runs a program and lets DevTools connect, as
+`node --inspect` does; it listens on 127.0.0.1 only. `test/devtools-test.mjs`
+drives DevTools with it and with node, and compares what the panels show:
+
+```sh
+node modules/cdp/test/devtools-test.mjs --chrome CHROME --server BUILD/devtools-server --out DIR
+```
+
+DevTools also calls `Network.setBlockedURLs`, `setAttachDebugStack`,
+`overrideNetworkState`, `emulateNetworkConditionsByRule` and
+`configureDurableMessages` when it connects. They set up a network panel, which
+the engine has nothing for; node refuses the same five, and DevTools goes on.
+
+It fails when something differs that is not in this list:
+
+| | |
+|---|---|
+| node's console prints too | node reports a second message for some calls of `console` |
+| `setTimeout` above the asynchronous part of a stack | node calls its timers `Timeout`; the embedder chooses the name |
+| completion and values while typing | V8 refuses to construct a class with private fields without side effects, this agent does it |
+| scope `Module` | has all variables of the module; V8 keeps only those that a function uses |
+| editing a script | node 24 has an older V8, which could do it |
+| coverage | a class counts from its beginning, not from its constructor |
+| times of functions that are called in a loop | V8 counts code that it has inlined for the caller |
+| small functions of WebAssembly | are compiled into their caller and counted for it; without a name they are `wasm-function[N]`, as in V8 |
 
 ## Using it
 

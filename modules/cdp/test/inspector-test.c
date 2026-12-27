@@ -1281,6 +1281,7 @@ static void run_thread(void *opaque) {
     c.inspectable = client_inspectable;
     c.exception_data = client_exception_data;
     c.run_jobs = true;
+    c.message_in_text = true;
     c.now_ms = client_now;
     c.memory_info = client_memory;
     c.console_message = client_console;

@@ -445,6 +445,7 @@ void help(int exit_status)
            "    --memory-limit n       limit the memory usage to 'n' Kbytes\n"
            "    --stack-size n         limit the stack size to 'n' Kbytes\n"
            "    --cpu-prof FILE        write where the time went, for DevTools (.cpuprofile)\n"
+           "    --cpu-prof-interval N  microseconds between its samples (1000)\n"
            "    --heap-prof FILE       write where memory was allocated (.heapprofile)\n"
            "    --heap-snapshot FILE   write what is in memory at the end (.heapsnapshot)\n"
            "-q  --quit         just instantiate the interpreter and quit\n");
@@ -453,7 +454,7 @@ void help(int exit_status)
 
 /* The files of --cpu-prof, --heap-prof and --heap-snapshot. */
 static const char *cpu_prof, *heap_prof, *heap_snapshot;
-static uint32_t cpu_prof_id;
+static uint32_t cpu_prof_id, cpu_prof_interval;
 
 static bool write_text(void *opaque, const char *text, size_t len) { return fwrite(text, 1, len, opaque) == len; }
 
@@ -662,6 +663,17 @@ int main(int argc, char **argv)
                 *(longopt[0] == 'c' ? &cpu_prof : longopt[5] == 'p' ? &heap_prof : &heap_snapshot) = optarg;
                 break;
             }
+            if (!strcmp(longopt, "cpu-prof-interval")) {
+                if (!optarg) {
+                    if (optind >= argc) {
+                        fprintf(stderr, "expecting a number\n");
+                        exit(1);
+                    }
+                    optarg = argv[optind++];
+                }
+                cpu_prof_interval = (uint32_t)strtoul(optarg, NULL, 10);
+                break;
+            }
             if (!strcmp(longopt, "seed")) {
                 if (!optarg) {
                     if (optind >= argc) {
@@ -775,7 +787,7 @@ start:
     JS_SetHostPromiseRejectionTracker(rt, js_std_promise_rejection_tracker, NULL);
 
     if (cpu_prof != NULL)
-        cpu_prof_id = JS_StartCPUProfile(ctx, 0);
+        cpu_prof_id = JS_StartCPUProfile(ctx, cpu_prof_interval);
     if (heap_prof != NULL)
         JS_StartAllocationProfile(ctx, 0, 0, 0);
 

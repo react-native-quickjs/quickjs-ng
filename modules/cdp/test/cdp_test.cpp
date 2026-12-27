@@ -750,6 +750,64 @@ TEST_F(CDPWaitTest, AFrameOfWebAssemblyHasScopesAndEvaluations) {
   EXPECT_NE(find(R"J("id":10)J").find("error"), std::string::npos) << find(R"J("id":10)J");
 }
 
+static int hits(const std::string &profile, const std::string &name) {
+  const size_t at = profile.find("\"functionName\":\"" + name + "\"");
+  const size_t hit = profile.find("\"hitCount\":", at);
+  return at == std::string::npos ? -1 : atoi(profile.c_str() + hit + 11);
+}
+
+// A CPU profile has the functions of WebAssembly with their time, compiled ones and those the debugger can stop in, and what they call.
+// The one with the loop is too long to be compiled into its caller.
+static const char wasm_program[] =
+    "var bytes = new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,2,7,1,1,113,1,102,0,0,3,3,2,0,0,7,14,2,3,114,117,110,0,2,4,115,112,105,110,0,1,10,253,4,2,241,4,1,1,127,...Array(600).fill(1),3,64,32,1,32,0,106,33,1,32,0,65,1,107,34,0,13,0,11,32,1,11,8,0,32,0,16,0,16,1,11,0,14,4,110,97,109,101,1,7,1,1,4,115,112,105,110]);\n"
+    "function busy(n) { let x = 0; for (let i = 0; i < 200000; i++) x += i ^ n; return x & 0; }\n"
+    "var made = new WebAssembly.Instance(new WebAssembly.Module(bytes), {q: {f: function inJS(n) { return n + busy(n); }}}); 1";
+
+static void expect_wasm_profile(const std::string &p) {
+  const size_t at = p.find("\"functionName\":\"spin\"");
+  ASSERT_NE(at, std::string::npos) << p;
+  EXPECT_EQ(p.find("\"url\":\"wasm://wasm/", at), p.find("\"url\":", at)) << p;
+  EXPECT_EQ(p.find("\"lineNumber\":0,\"columnNumber\":52", at), p.find("\"lineNumber\":", at)) << p;
+  EXPECT_GT(hits(p, "spin"), 10) << p;
+  EXPECT_LT(hits(p, "caller"), hits(p, "spin") / 4 + 5) << p;
+  EXPECT_GE(hits(p, "wasm-function[2]"), 0) << p;
+  EXPECT_GE(hits(p, "js-to-wasm"), 0) << p;
+  EXPECT_GE(hits(p, "wasm-to-js"), 0) << p;
+  EXPECT_GE(hits(p, "inJS"), 0) << p;
+  EXPECT_GT(hits(p, "busy"), 0) << p;
+}
+
+TEST_F(CDPTest, AProfileHasTheFunctionsOfWebAssembly) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  run(wasm_program, "module.js");
+  send(R"J({"id":40,"method":"Profiler.enable"})J");
+  send(R"J({"id":41,"method":"Profiler.setSamplingInterval","params":{"interval":200}})J");
+  send(R"J({"id":42,"method":"Profiler.start"})J");
+  run("(function caller() { for (let i = 0; i < 20; i++) made.exports.run(5000000); return 1; })()", "call.js");
+  send(R"J({"id":43,"method":"Profiler.stop"})J");
+  expect_wasm_profile(find(R"J("id":43)J"));
+
+  // each call is much shorter than the interval, and most of the time is still that of the functions
+  sent_.clear();
+  send(R"J({"id":44,"method":"Profiler.start"})J");
+  run("(function caller() { for (let i = 0; i < 4000; i++) made.exports.spin(20000); return 1; })()", "call.js");
+  send(R"J({"id":45,"method":"Profiler.stop"})J");
+  const std::string p = find(R"J("id":45)J");
+  EXPECT_GT(hits(p, "spin"), 10) << p;
+  EXPECT_LT(hits(p, "caller"), hits(p, "spin") / 4 + 5) << p;
+}
+
+TEST_F(CDPWaitTest, AProfileHasTheFunctionsOfInterpretedWebAssembly) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  run(wasm_program, "module.js");
+  send(R"J({"id":40,"method":"Profiler.enable"})J");
+  send(R"J({"id":41,"method":"Profiler.setSamplingInterval","params":{"interval":200}})J");
+  send(R"J({"id":42,"method":"Profiler.start"})J");
+  run("(function caller() { for (let i = 0; i < 20; i++) made.exports.run(200000); return 1; })()", "call.js");
+  send(R"J({"id":43,"method":"Profiler.stop"})J");
+  expect_wasm_profile(find(R"J("id":43)J"));
+}
+
 TEST_F(CDPWaitTest, AStaticBlockIsOneFrame) {
   run("new class { static a = 1; static { debugger; } }; 7", "block.js");
   const std::string paused = find("Debugger.paused");
@@ -1411,3 +1469,134 @@ TEST_F(CDPContextsTest, AContextOfAnotherRuntimeIsRefused) {
 }
 
 }  // namespace
+
+// --- the embedder's side ----------------------------------------------------
+
+class CDPHostTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    rt_ = JS_NewRuntime();
+    ctx_ = JS_NewContext(rt_);
+    QJSCDPClient client = {};
+    client.opaque = this;
+    client.send = [](void *opaque, void *, const char *json, size_t len) {
+      static_cast<CDPHostTest *>(opaque)->sent_.emplace_back(json, len);
+    };
+    client.other_method = [](void *opaque, void *session, const char *method, const char *params) -> char * {
+      EXPECT_EQ(session, opaque);
+      static_cast<CDPHostTest *>(opaque)->asked_ += std::string(method) + " " + (params ? params : "-") + "\n";
+      return strcmp(method, "Network.enable") == 0 ? strdup("{\"mine\":true}") : nullptr;
+    };
+    agent_ = qjs_cdp_new_agent(rt_, &client);
+    QJSCDPContextInfo info = {};
+    info.group = 1;
+    info.name = "test";
+    ASSERT_NE(qjs_cdp_context_created(agent_, ctx_, &info), 0);
+    session_ = qjs_cdp_connect(agent_, 1, this, nullptr, true);
+  }
+  void TearDown() override {
+    qjs_cdp_disconnect(session_);
+    qjs_cdp_remove_context(agent_, ctx_);
+    qjs_cdp_free(agent_);
+    JS_FreeContext(ctx_);
+    JS_FreeRuntime(rt_);
+  }
+  /// What a request makes the agent send.
+  std::string ask(const std::string &json) {
+    sent_.clear();
+    qjs_cdp_dispatch(session_, json.c_str(), json.size());
+    std::string all;
+    for (const auto &m : sent_) all += m + "\n";
+    return all;
+  }
+  void run(const std::string &source) {
+    JSValue v = JS_Eval(ctx_, source.c_str(), source.size(), "a.js", JS_EVAL_TYPE_GLOBAL);
+    ASSERT_FALSE(JS_IsException(v));
+    JS_FreeValue(ctx_, v);
+  }
+  JSRuntime *rt_ = nullptr;
+  JSContext *ctx_ = nullptr;
+  QJSCDPAgent *agent_ = nullptr;
+  QJSCDPSession *session_ = nullptr;
+  std::vector<std::string> sent_;
+  std::string asked_;
+};
+
+TEST_F(CDPHostTest, AnswersTheMethodsThatTheAgentDoesNotHave) {
+  EXPECT_EQ(ask(R"J({"id":1,"method":"Network.enable","params":{"a":[1]}})J"), "{\"id\":1,\"result\":{\"mine\":true}}\n");
+  EXPECT_NE(ask(R"J({"id":2,"method":"Network.other"})J").find("'Network.other' wasn't found"), std::string::npos);
+  EXPECT_NE(ask(R"J({"id":3,"method":"Runtime.enable"})J").find("\"id\":3,\"result\""), std::string::npos);
+  EXPECT_EQ(asked_, "Network.enable {\"a\":[1]}\nNetwork.other -\n");
+}
+
+TEST_F(CDPHostTest, TheTextOfAnExceptionDoesNotRepeatIt) {
+  ask(R"J({"id":1,"method":"Runtime.enable"})J");
+  JSValue e = JS_NewError(ctx_);
+  JS_SetPropertyStr(ctx_, e, "message", JS_NewString(ctx_, "mine"));
+  sent_.clear();
+  qjs_cdp_exception_thrown(agent_, ctx_, e, true);
+  qjs_cdp_exception_thrown(agent_, ctx_, e, false);
+  JS_FreeValue(ctx_, e);
+  ASSERT_EQ(sent_.size(), 2u);
+  EXPECT_NE(sent_[0].find(R"J("text":"Uncaught (in promise)",)J"), std::string::npos) << sent_[0];
+  EXPECT_NE(sent_[1].find(R"J("text":"Uncaught",)J"), std::string::npos) << sent_[1];
+}
+
+/* DevTools forgets the pieces that come before the end of the progress. */
+TEST_F(CDPHostTest, ASnapshotIsReadyBeforeItsFirstPiece) {
+  run("var many = []; for (let i = 0; i < 40000; i++) many.push({ i, name: 'n' + i })");
+  ask(R"J({"id":1,"method":"HeapProfiler.enable"})J");
+  ask(R"J({"id":2,"method":"HeapProfiler.takeHeapSnapshot","params":{"reportProgress":true}})J");
+  size_t ready = 0, first = 0, pieces = 0;
+  for (size_t i = 0; i < sent_.size(); i++) {
+    if (sent_[i].find("\"finished\":true") != std::string::npos) ready = i;
+    if (sent_[i].find("addHeapSnapshotChunk") != std::string::npos && pieces++ == 0) first = i;
+  }
+  EXPECT_GT(pieces, 1u);
+  EXPECT_GT(ready, 0u);
+  EXPECT_LT(ready, first);
+}
+
+/* DevTools has a group "Function" for the functions; an object of that name would replace it. */
+TEST_F(CDPHostTest, NoObjectOfASnapshotIsCalledFunction) {
+  run("var it = Object.create(Function.prototype)");
+  ask(R"J({"id":1,"method":"HeapProfiler.enable"})J");
+  const std::string m = ask(R"J({"id":2,"method":"HeapProfiler.takeHeapSnapshot"})J");
+  std::string all;
+  for (const auto &one : sent_) {
+    const size_t at = one.find("\"chunk\":\"");
+    if (at == std::string::npos) continue;
+    all += one.substr(at + 9, one.size() - at - 9 - 3);
+  }
+  /* node_fields: type (3 is an object, 5 a function), name, ... */
+  size_t at = all.find("\\\"strings\\\":[");
+  ASSERT_NE(at, std::string::npos);
+  int index = 0;
+  for (at = all.find("\\\"", at + 13); at != std::string::npos; index++) {
+    const size_t end = all.find("\\\"", at + 2);
+    ASSERT_NE(end, std::string::npos);
+    if (all.substr(at + 2, end - at - 2) == "Function") break;
+    at = all.find("\\\"", end + 2);
+  }
+  EXPECT_NE(all.find(",5," + std::to_string(index) + ","), std::string::npos);
+  EXPECT_EQ(all.find("a,3," + std::to_string(index) + ","), std::string::npos) << index;
+}
+
+TEST_F(CDPHostTest, APrototypeIsNoInstanceOfItsClass) {
+  const std::string m = ask(R"J({"id":1,"method":"Runtime.evaluate","params":{"expression":"class A {}; class B extends A {}; [A.prototype, B.prototype, new B, Map.prototype]","generatePreview":true}})J");
+  EXPECT_NE(m.find(R"J("value":"Object"},{"name":"1","type":"object","value":"A"},{"name":"2","type":"object","value":"B"},{"name":"3","type":"object","value":"Map"})J"), std::string::npos) << m;
+}
+
+TEST_F(CDPHostTest, FunctionsWithoutANameInTheirCodeHaveOneInReports) {
+  ask(R"J({"id":1,"method":"Debugger.enable"})J");
+  ask(R"J({"id":2,"method":"Profiler.enable"})J");
+  ask(R"J({"id":3,"method":"Profiler.startPreciseCoverage","params":{"callCount":true}})J");
+  run("class K { method() {} get acc() { return 1 } set acc(v) {} static st() {} #priv() {} call() { this.#priv() } arrow = () => 1 }\n"
+      "const o = { lit() {}, prop: function () {}, arr: () => 1, get g() { return 1 } };\n"
+      "o.later = function () {}; o.deep = {}; o . deep.er = () => 1; function Foo() { this.x = function () {} } Foo.prototype.bar = function () {};\n"
+      "const k = new K; k.method(); k.acc; k.acc = 1; K.st(); k.call(); k.arrow(); o.lit(); o.prop(); o.arr(); o.g; o.later(); o.deep.er();\n"
+      "const f = new Foo; f.x(); f.bar(); [1].map(() => 2);");
+  const std::string m = ask(R"J({"id":4,"method":"Profiler.takePreciseCoverage"})J");
+  for (const char *name : {"method", "get acc", "set acc", "st", "#priv", "call", "arrow", "lit", "prop", "arr", "get g", "o.later", "o.deep.er", "Foo.x", "Foo.bar", ""})
+    EXPECT_NE(m.find(std::string("\"functionName\":\"") + name + "\""), std::string::npos) << name << "\n" << m;
+}

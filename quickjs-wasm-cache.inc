@@ -160,6 +160,7 @@ static int jw_cache_load(JWStore *st, JWModule *m, const uint8_t key[32])
     c->maplen = len;
     c->offs = (const uint32_t *)(const void *)(p + sizeof(JWCacheHead));
     c->base = p + jw_cache_code_at(n);
+    c->size = (uint32_t)((const JWCacheHead *)(const void *)p)->size;
 #if JJ_ARM64
     __builtin___clear_cache((char *)p, (char *)p + len);
 #endif

@@ -20,12 +20,45 @@ static uint32_t start_recording(Session *s) {
   return ctx ? JS_StartCPUProfile(ctx, (uint32_t)s->sampling_interval) : 0;
 }
 
+/* The engine does not know what modules of WebAssembly are called here: it leaves their `url` empty. */
+static char *with_wasm_urls(const Session *s, const char *text, size_t *len) {
+  static const char mark[] = "\"scriptId\":\"", empty[] = "\",\"url\":\"";
+  DynBuf b;
+  dbuf_init(&b);
+  /* no name looks like the mark, as its quotes have a backslash */
+  for (const char *p = text, *at;; p = at) {
+    at = strstr(p, mark);
+    if (!at) {
+      dbuf_put(&b, p, strlen(p) + 1);
+      break;
+    }
+    char *end;
+    const uint32_t id = (uint32_t)strtoul(at + sizeof(mark) - 1, &end, 10);
+    const Script *k = id && strncmp(end, empty, sizeof(empty) - 1) == 0 ? script_by_id(s->agent, id) : NULL;
+    at = end;
+    if (k && k->wasm && k->url) at += sizeof(empty) - 2;
+    dbuf_put(&b, p, (size_t)(at - p));
+    if (at != end) {
+      json_write_string(&b, k->url, strlen(k->url));
+      at += 2;
+    }
+  }
+  if (dbuf_error(&b)) {
+    dbuf_free(&b);
+    return NULL;
+  }
+  *len = b.size - 1;
+  return (char *)b.buf;
+}
+
 /* Ends it. The text is JSON of the type Profile already. */
 static Json *stop_recording(Session *s, uint32_t recording) {
   size_t len = 0;
   JSContext *ctx = any_context(s);
   char *text = ctx && recording ? JS_StopCPUProfile(ctx, recording, &len) : NULL;
-  Json *j = text ? json_text(J_RAW, text, len) : NULL;
+  char *named = text ? with_wasm_urls(s, text, &len) : NULL;
+  Json *j = named ? json_text(J_RAW, named, len) : NULL;
+  free(named);
   JS_FreeInspectText(text);
   return j;
 }
@@ -267,9 +300,21 @@ enum { HEAP_CHUNK = 1 << 20 };
 typedef struct {
   Session *s;
   DynBuf b;
+  bool progress; /* is to be told that the snapshot is ready */
 } HeapWriter;
 
+static void report_progress(Session *s, int done, int total, bool finished) {
+  Json *p = json_object();
+  json_set_int(p, "done", done);
+  json_set_int(p, "total", total);
+  if (finished) json_set_bool(p, "finished", true);
+  send_event(s, "HeapProfiler.reportHeapSnapshotProgress", p);
+}
+
 static bool send_chunk(HeapWriter *w) {
+  /* a frontend begins to read when it hears of the end, and forgets the pieces before that */
+  if (w->progress) report_progress(w->s, 100, 100, true);
+  w->progress = false;
   Json *p = json_object();
   json_set(p, "chunk", json_text(J_STRING, w->b.buf ? (char *)w->b.buf : "", w->b.size));
   w->b.size = 0;
@@ -311,17 +356,9 @@ static const char *heap_context_name(void *opaque, JSContext *ctx) {
   return c && c->origin && *c->origin ? c->origin : NULL;
 }
 
-static void report_progress(Session *s, int done, int total, bool finished) {
-  Json *p = json_object();
-  json_set_int(p, "done", done);
-  json_set_int(p, "total", total);
-  if (finished) json_set_bool(p, "finished", true);
-  send_event(s, "HeapProfiler.reportHeapSnapshotProgress", p);
-}
-
 static bool send_snapshot(Session *s, const Json *params) {
   QJSCDPAgent *agent = s->agent;
-  HeapWriter w = {s, {0}};
+  HeapWriter w = {s, {0}, false};
   JSHeapSnapshotOptions opt = {0};
   const bool progress = json_is_true(params, "reportProgress");
   opt.opaque = agent;
@@ -330,8 +367,8 @@ static bool send_snapshot(Session *s, const Json *params) {
   opt.holds = heap_holds;
   dbuf_init(&w.b);
   if (progress) report_progress(s, 0, 100, false);
+  w.progress = progress;
   const bool ok = JS_WriteHeapSnapshot(agent->rt, &opt, write_chunk, &w) == 0;
-  if (ok && progress) report_progress(s, 100, 100, true);
   if (ok && w.b.size && !s->dead) send_chunk(&w);
   dbuf_free(&w.b);
   return ok;

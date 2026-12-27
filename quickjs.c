@@ -1434,6 +1434,8 @@ typedef struct JSDebugFrame {
     const void *wasm;               /* the instance, if it is a function of WebAssembly; its frame, and a cell behind where it is */
     void *wasm_fp;
     const void *wasm_pc;
+    const struct JWModule *wasm_m;  /* only in a walk for a profile: the function, by its module and number, or NULL: what calls JavaScript */
+    uint32_t wasm_i;
 } JSDebugFrame;
 typedef struct JSDebugWalk {
     JSRegDebugIter it;
@@ -1448,6 +1450,8 @@ typedef struct JSDebugWalk {
     bool in_run;
     const void *wasm, *wasm_pc;
     void *wasm_fp;
+    bool prof;                      /* for a CPU profile: the functions of all modules, by */
+    const struct JWOut *out;
 #endif
 } JSDebugWalk;
 #if JS_ENABLE_DEBUGGER
@@ -61944,6 +61948,7 @@ typedef struct JSFunctionDef {
     int param_var_count; /* the variables that the parameters made come before the others */
     const JSFunctionBytecode *debug_caller; /* of a direct eval: the function that it is in, and the scope there */
     int debug_caller_scope;
+    JSAtom debug_name; /* of a function without a name in its code: what the closure is called, or where it is put */
 #endif
     int scope_size;     /* allocated size of fd->scopes array */
     int scope_count;    /* number of entries used in the fd->scopes array */
@@ -67376,6 +67381,85 @@ static bool js_parse_is_pattern(JSParseState *s, int *pbits)
     return js_parse_scan_parens(s, pbits, false, !s->scan_all) == '=';
 }
 
+#if JS_ENABLE_DEBUGGER
+/* The function that was parsed last is called `name`, after "get " or "set " for an accessor. Coverage and profiles have only its code to ask. */
+static void js_debug_name(JSParseState *s, int func_type, JSAtom name)
+{
+    JSFunctionDef *f;
+    const char *text;
+    char buf[256];
+
+    if (likely(s->ctx->debug_trace == NULL) || list_empty(&s->cur_func->child_list))
+        return;
+    f = list_entry(s->cur_func->child_list.prev, JSFunctionDef, link);
+    if (f->func_name != JS_ATOM_NULL || f->debug_name != JS_ATOM_NULL)
+        return;
+    if (func_type != JS_PARSE_FUNC_GETTER && func_type != JS_PARSE_FUNC_SETTER) {
+        f->debug_name = JS_DupAtom(s->ctx, name);
+        return;
+    }
+    text = JS_AtomToCString(s->ctx, name);
+    if (text == NULL) {
+        JS_FreeValue(s->ctx, JS_GetException(s->ctx));
+        return;
+    }
+    snprintf(buf, sizeof(buf), "%s %s", func_type == JS_PARSE_FUNC_GETTER ? "get" : "set", text);
+    JS_FreeCString(s->ctx, text);
+    f->debug_name = JS_NewAtom(s->ctx, buf);
+}
+
+/* A function without a name is assigned to what the source says from `p` to `end`, such as a.b.c: the debugger calls it that, as V8 does. */
+static void js_debug_infer_name(JSParseState *s, const uint8_t *p, const uint8_t *end)
+{
+    const JSFunctionDef *fd = s->cur_func;
+    char buf[256];
+    size_t n = 0;
+    JSAtom name;
+
+    if (likely(s->ctx->debug_trace == NULL) || get_prev_opcode(s->cur_func) != OP_set_name)
+        return;
+    /* a function that looks like a constructor is a part of the names in it */
+    if (fd->func_name != JS_ATOM_NULL) {
+        const char *of = JS_AtomToCString(s->ctx, fd->func_name);
+
+        if (of == NULL)
+            JS_FreeValue(s->ctx, JS_GetException(s->ctx));
+        else if (*of >= 'A' && *of <= 'Z' && strlen(of) < sizeof(buf) / 2)
+            n = snprintf(buf, sizeof(buf), "%s", of);
+        JS_FreeCString(s->ctx, of);
+    }
+    while (p < end) {
+        const uint8_t *from = p;
+        size_t len;
+
+        while (p < end && (lre_js_is_ident_next(*p) || *p >= 0x80))
+            p++;
+        len = p - from;
+        if (len == 0 || n + len + 2 > sizeof(buf))
+            return;
+        if (!(len == 4 && memcmp(from, "this", 4) == 0) && !(len == 9 && memcmp(from, "prototype", 9) == 0)) {
+            if (n != 0)
+                buf[n++] = '.';
+            memcpy(buf + n, from, len);
+            n += len;
+        }
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'))
+            p++;
+        if (p < end && *p++ != '.')
+            return;
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'))
+            p++;
+    }
+    if (n == 0)
+        return;
+    name = JS_NewAtomLen(s->ctx, buf, n);
+    js_debug_name(s, JS_PARSE_FUNC_EXPR, name);
+    JS_FreeAtom(s->ctx, name);
+}
+#else
+#define js_debug_name(s, func_type, name) ((void)0)
+#endif
+
 static void set_object_name(JSParseState *s, JSAtom name)
 {
     JSFunctionDef *fd = s->cur_func;
@@ -67383,6 +67467,7 @@ static void set_object_name(JSParseState *s, JSAtom name)
 
     opcode = get_prev_opcode(fd);
     if (opcode == OP_set_name) {
+        js_debug_name(s, JS_PARSE_FUNC_EXPR, name);
         /* XXX: should free atom after OP_set_name? */
         truncate_code(fd, fd->last_opcode_pos);
         fd->last_opcode_pos = -1;
@@ -67615,6 +67700,7 @@ static __exception int js_parse_object_literal(JSParseState *s)
             if (name == JS_ATOM_NULL) {
                 emit_op(s, OP_define_method_computed);
             } else {
+                js_debug_name(s, func_type, name);
                 emit_op(s, OP_define_method);
                 emit_atom(s, name);
             }
@@ -68116,6 +68202,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                                         s->token.col_num,
                                         JS_PARSE_EXPORT_NONE, &method_fd))
                 goto fail;
+            if (name != JS_ATOM_NULL)
+                js_debug_name(s, JS_PARSE_FUNC_GETTER + is_set, name);
             if (is_private) {
                 method_fd->need_home_object = true; /* needed for brand check */
                 emit_op(s, OP_set_home_object);
@@ -68298,6 +68386,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                 if (add_private_class_field(s, fd, name,
                                             JS_VAR_PRIVATE_METHOD, is_static) < 0)
                     goto fail;
+                js_debug_name(s, JS_PARSE_FUNC_METHOD, name);
                 emit_op(s, OP_set_home_object);
                 if (emit_debug_private(s, name, 0))
                     goto fail;
@@ -68310,6 +68399,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                 if (name == JS_ATOM_NULL) {
                     emit_op(s, OP_define_method_computed);
                 } else {
+                    js_debug_name(s, JS_PARSE_FUNC_METHOD, name);
                     emit_op(s, OP_define_method);
                     emit_atom(s, name);
                 }
@@ -71022,6 +71112,9 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
     int opcode, op, scope;
     JSAtom name0 = JS_ATOM_NULL;
     JSAtom name;
+#if JS_ENABLE_DEBUGGER
+    const uint8_t *debug_from = s->token.ptr;
+#endif
 
     if (s->token.val == TOK_YIELD) {
         bool is_star = false, is_async;
@@ -71241,6 +71334,9 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
 #if JS_POSITIONS
     const int at_line = s->token.line_num, at_col = s->token.col_num;
 #endif
+#if JS_ENABLE_DEBUGGER
+    const uint8_t *debug_to = s->token.ptr;
+#endif
     if (op == '=' || (op >= TOK_MUL_ASSIGN && op <= TOK_POW_ASSIGN)) {
         int label;
         if (next_token(s))
@@ -71257,6 +71353,11 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
             if ((opcode == OP_get_ref_value || opcode == OP_scope_get_var) && name == name0) {
                 set_object_name(s, name);
             }
+#if JS_ENABLE_DEBUGGER
+            else if (opcode == OP_get_field) {
+                js_debug_infer_name(s, debug_from, debug_to);
+            }
+#endif
         } else {
             JS_EMIT_AT(s, at_line, at_col);
             emit_op(s, op - TOK_MUL_ASSIGN + OP_mul);
@@ -76622,6 +76723,7 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
 #if JS_ENABLE_DEBUGGER
     js_free(ctx, fd->cover);
     js_free(ctx, fd->caught_calls);
+    JS_FreeAtom(ctx, fd->debug_name);
 #endif
 #if QJS_REGVM
     if (fd->late_code)
@@ -100665,6 +100767,7 @@ static bool insp_hidden(JSRuntime *rt, JSAtom name);
 static JSValue insp_own(JSRuntime *rt, JSObject *p, JSAtom name);
 static bool insp_is_eval(JSRuntime *rt, const JSFunctionBytecode *b);
 static bool insp_is_dynamic(JSRuntime *rt, const JSFunctionBytecode *b);
+static JSAtom insp_code_name(JSRuntime *rt, const JSFunctionBytecode *b);
 
 /* What js_create_function() does with the names of a function and of those in it, for all of them before the first one is made: then it is known
    of every variable whether a function captures it. */
@@ -102002,9 +102105,16 @@ static __exception int js_parse_function_decl2(JSParseState *s,
                 return -1;
             func_kind = JS_FUNC_ASYNC;
         }
+#if QJS_EMBED
+        int before_line = s->token.line_num, before_col = s->token.col_num;
+#endif
         if (next_token(s))
             return -1;
         if (s->token.val == '*') {
+#if QJS_EMBED
+            before_line = s->token.line_num;
+            before_col = s->token.col_num;
+#endif
             if (next_token(s))
                 return -1;
             func_kind |= JS_FUNC_GENERATOR;
@@ -102034,6 +102144,11 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         } else {
             if (func_type != JS_PARSE_FUNC_EXPR &&
                 export_flag != JS_PARSE_EXPORT_DEFAULT) {
+#if QJS_EMBED
+                /* V8 is still at what the name should follow */
+                s->token.line_num = before_line;
+                s->token.col_num = before_col;
+#endif
                 return js_parse_error(s, "function name expected");
             }
         }
@@ -142246,6 +142361,9 @@ static JSValue js_wasm_debug_name(JSContext *ctx, const JSDebugFrame *f);
 static JSValue js_wasm_debug_text(JSContext *ctx, JSValueConst v);
 static int js_wasm_debug_internals(JSContext *ctx, JSValue list, uint32_t *pn, JSValueConst v);
 static JSValue js_wasm_debug_body(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+static const struct JWOut *js_wasm_prof_outs(JSRuntime *rt);
+static bool js_wasm_prof_info(const JSDebugFrame *f, char *name, size_t size, uint32_t *script, int *col);
+static bool js_wasm_is_func(JSRuntime *rt, const JSObject *p);
 #endif
 static bool js_jit_debug_builtin(const JSFunctionBytecode *b);
 static void js_jit_debug_values(JSRuntime *rt, const JSDebugFrame *f, const JSFunctionBytecode *b, const JSValue *args, const JSValue *vars, int nvars, JSValue *out);
@@ -143065,6 +143183,11 @@ JSValue JS_GetDebugFrameName(JSContext *ctx, int level)
     }
     if (JS_IsUndefined(name) && b != NULL && b->func_name != JS_ATOM_NULL)
         name = JS_AtomToString(ctx, b->func_name);
+    if (b != NULL && (JS_IsUndefined(name) || (JS_VALUE_GET_TAG(name) == JS_TAG_STRING && JS_VALUE_GET_STRING(name)->len == 0)) &&
+        !insp_is_dynamic(ctx->rt, b) && insp_code_name(ctx->rt, b) != JS_ATOM_NULL) {
+        JS_FreeValue(ctx, name);
+        name = JS_AtomToString(ctx, insp_code_name(ctx->rt, b));
+    }
     js_debug_close_frame(ctx, &fr);
     return name;
 }

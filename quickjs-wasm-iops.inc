@@ -360,7 +360,7 @@ COLD(CALLR, r = SL(u, a); if (r == 0) TRAP(JWTR_NULL); pc += 3; TAIL(CALLANY))
 COLD(CALLANY,
     JWFunc *g = (JWFunc *)(uintptr_t)r;
     JWSlot *a = fp + pc[-1].x;
-    const JWCell *to = jw_reach(g, a, pc - 3);
+    const JWCell *to = jw_reach(in, g, a, pc - 3);
     if (to == NULL) {
         FRESH();
         LOAD_ACCS(a);
@@ -406,7 +406,7 @@ OP(ENTER,
     if (unlikely(--poll == 0))
         TAIL(POLLENTER);
     GO(3))
-COLD(POLLENTER, jw_poll_at(in, fp + pc[2].x); poll = JW_POLL_EVERY; FRESH(); GO(3))
+COLD(POLLENTER, jw_poll_at(in, fp + pc[2].x, fp, pc); poll = JW_POLL_EVERY; FRESH(); GO(3))
 /* Return: the place to go on at is in slot x, where a result may go to. One result is in its register too when the caller goes on. */
 #define RETURNS(N, ...) OP(N, const JWCell *to = fp[pc[1].x].p; __VA_ARGS__; pc = to; fp -= pc[-1].x; GO(0))
 RETURNS(RET, )
@@ -435,7 +435,7 @@ COLD(TCALLANY,
     JWSlot *a = fp + pc[2].x;
     const JWCell *ret = fp[pc[3].x].p;
     JW_LEFT(in, fp, ret);
-    const JWCell *to = jw_reach(g, a, pc);
+    const JWCell *to = jw_reach(in, g, a, pc);
     if (to == NULL) {
         memmove(fp, a, jw_words(g, 1) * sizeof(JWSlot));
         FRESH();
