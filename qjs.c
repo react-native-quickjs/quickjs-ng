@@ -444,8 +444,52 @@ void help(int exit_status)
     printf("    --seed n               the engine's random bytes are the same in every run with 'n'\n"
            "    --memory-limit n       limit the memory usage to 'n' Kbytes\n"
            "    --stack-size n         limit the stack size to 'n' Kbytes\n"
+           "    --cpu-prof FILE        write where the time went, for DevTools (.cpuprofile)\n"
+           "    --heap-prof FILE       write where memory was allocated (.heapprofile)\n"
+           "    --heap-snapshot FILE   write what is in memory at the end (.heapsnapshot)\n"
            "-q  --quit         just instantiate the interpreter and quit\n");
     exit(exit_status);
+}
+
+/* The files of --cpu-prof, --heap-prof and --heap-snapshot. */
+static const char *cpu_prof, *heap_prof, *heap_snapshot;
+static uint32_t cpu_prof_id;
+
+static bool write_text(void *opaque, const char *text, size_t len) { return fwrite(text, 1, len, opaque) == len; }
+
+static void write_file(const char *name, char *text, size_t len)
+{
+    FILE *f = text != NULL ? fopen(name, "wb") : NULL;
+
+    if (f == NULL || !write_text(f, text, len))
+        fprintf(stderr, "qjs: %s was not written\n", name);
+    if (f != NULL)
+        fclose(f);
+    JS_FreeInspectText(text);
+}
+
+static void write_profiles(JSContext *ctx)
+{
+    size_t len = 0;
+    char *text;
+
+    if (cpu_prof != NULL) {
+        text = JS_StopCPUProfile(ctx, cpu_prof_id, &len);
+        write_file(cpu_prof, text, len);
+    }
+    if (heap_prof != NULL) {
+        text = JS_GetAllocationProfile(ctx, &len);
+        JS_StopAllocationProfile(ctx);
+        write_file(heap_prof, text, len);
+    }
+    if (heap_snapshot != NULL) {
+        FILE *f = fopen(heap_snapshot, "wb");
+
+        if (f == NULL || JS_WriteHeapSnapshot(JS_GetRuntime(ctx), NULL, write_text, f) < 0)
+            fprintf(stderr, "qjs: %s was not written\n", heap_snapshot);
+        if (f != NULL)
+            fclose(f);
+    }
 }
 
 /* splitmix64 */
@@ -607,6 +651,17 @@ int main(int argc, char **argv)
                 memory_limit = parse_limit(optarg);
                 break;
             }
+            if (!strcmp(longopt, "cpu-prof") || !strcmp(longopt, "heap-prof") || !strcmp(longopt, "heap-snapshot")) {
+                if (!optarg) {
+                    if (optind >= argc) {
+                        fprintf(stderr, "expecting a file\n");
+                        exit(1);
+                    }
+                    optarg = argv[optind++];
+                }
+                *(longopt[0] == 'c' ? &cpu_prof : longopt[5] == 'p' ? &heap_prof : &heap_snapshot) = optarg;
+                break;
+            }
             if (!strcmp(longopt, "seed")) {
                 if (!optarg) {
                     if (optind >= argc) {
@@ -719,6 +774,11 @@ start:
     /* exit on unhandled promise rejections */
     JS_SetHostPromiseRejectionTracker(rt, js_std_promise_rejection_tracker, NULL);
 
+    if (cpu_prof != NULL)
+        cpu_prof_id = JS_StartCPUProfile(ctx, 0);
+    if (heap_prof != NULL)
+        JS_StartAllocationProfile(ctx, 0, 0, 0);
+
     if (!empty_run) {
         js_std_add_helpers(ctx, argc - optind, argv + optind);
 
@@ -799,6 +859,7 @@ start:
         }
     }
 
+    write_profiles(ctx);
     if (dump_memory) {
         JSMemoryUsage stats;
         JS_ComputeMemoryUsage(rt, &stats);
@@ -834,6 +895,7 @@ start:
     }
     return 0;
  fail:
+    write_profiles(ctx);
     js_std_free_handlers(rt);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);

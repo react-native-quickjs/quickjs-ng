@@ -17,6 +17,8 @@ extern "C" {
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <mutex>
@@ -49,6 +51,7 @@ class CDPTest : public ::testing::Test {
       void *opaque, void *session, const char *json, size_t len) {
     (void)session;
     auto *self = static_cast<CDPTest *>(opaque);
+    if (getenv("CDP_TEST_LOG")) printf("  <- %.*s\n", (int)len, json);
     std::lock_guard<std::mutex> guard(self->lock_);
     self->sent_.emplace_back(json, len);
   }

@@ -215,6 +215,11 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
     for (i = start; i < nb && count < limit; i++) {
         JSSite *s = &esd->sites[count];
 
+#if JS_ENABLE_DEBUGGER
+        /* the copy of a frame that is further out too */
+        if (bt[i].sf != NULL && bt[i].sf == rt->debug_eval_frame)
+            continue;
+#endif
         /* V8's constructor of arrays has no frame */
         if (JS_IsObject(bt[i].func) && JS_VALUE_GET_OBJ(bt[i].func)->class_id == JS_CLASS_C_FUNCTION &&
             JS_VALUE_GET_OBJ(bt[i].func)->u.cfunc.c_function.generic == js_array_constructor)
@@ -234,7 +239,9 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
         s->constructor = bt[i].is_constructor;
         s->promise_index = -1;
         b = js_frame_code(&bt[i], &pc);
-        s->name = bt[i].bc ? (b->func_name != JS_ATOM_NULL ? JS_AtomToString(ctx, b->func_name) : JS_NULL) : get_func_name_value(ctx, bt[i].func);
+        s->name = get_func_name_value(ctx, bt[i].func);
+        if (JS_IsNull(s->name) && b && b->func_name != JS_ATOM_NULL)
+            s->name = JS_AtomToString(ctx, b->func_name);
         if (JS_IsException(s->name)) {
             js_drop_exception(ctx);
             s->name = JS_NULL;
@@ -351,6 +358,11 @@ static void js_put_eval_origin(JSContext *ctx, DynBuf *d, const JSScript *s)
         } else {
             js_put_value(ctx, d, js_shown_name(from));
         }
+    } else if (s->eval_place.bc->filename != JS_ATOM_NULL) {
+        JSValue file = JS_AtomToString(ctx, s->eval_place.bc->filename);
+
+        js_put_value(ctx, d, file);
+        JS_FreeValue(ctx, file);
     }
     dbuf_printf(d, ":%d:%d)", line, col);
 }
@@ -371,7 +383,10 @@ static void js_put_location(JSContext *ctx, DynBuf *d, JSSite *s)
     if (!script) {
         JSValue v = JS_AtomToString(ctx, s->bc->filename);
 
-        js_put_value(ctx, d, v);
+        if (JS_IsString(v) && js_string_length(v) == 0)
+            dbuf_putstr(d, "<anonymous>");
+        else
+            js_put_value(ctx, d, v);
         JS_FreeValue(ctx, v);
     } else {
         JSValueConst name = js_shown_name(script);
@@ -1138,6 +1153,10 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val, JSValueConst
             js_drop_exception(ctx);
         rt->current_exception = pending;
         e->place_waits = waits;
+#if JS_ENABLE_DEBUGGER
+        if (unlikely(ctx->debug_error != NULL) && kept && !(backtrace_flags & JS_BACKTRACE_FLAG_FILTER_FUNC))
+            js_debug_error(ctx, error_val, filename ? max_int(line_num, 1) : 0, filename ? max_int(col_num, 1) : 0);
+#endif
     }
     e->unnamed = NULL;
     if (waits && !filename && JS_VALUE_GET_TAG(error_val) == JS_VALUE_GET_TAG(rt->current_exception) && js_same_value(ctx, error_val, rt->current_exception))
