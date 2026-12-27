@@ -63,15 +63,15 @@ static void free_script(Script *k) {
   free(k);
 }
 
-/* What comes after `name=` in the last such comment of the text. */
-static char *magic_comment(const char *text, size_t len, const char *name) {
+/* What comes after `name=` in the last such comment of the text: `//# name=`, or with `@`, as it was written once. */
+static char *magic_comment(const char *text, size_t len, const char *name, bool old_form) {
   const size_t n = strlen(name);
   for (size_t at = len; at-- > 0;) {
     if (text[at] != name[0] || at < 4 || len - at <= n ||
         memcmp(text + at, name, n) != 0 || text[at + n] != '=')
       continue;
     const char *p = text + at - 4;
-    if (p[0] != '/' || p[1] != '/' || (p[2] != '#' && p[2] != '@') ||
+    if (p[0] != '/' || p[1] != '/' || (p[2] != '#' && !(old_form && p[2] == '@')) ||
         (p[3] != ' ' && p[3] != '\t'))
       continue;
     const char *from = text + at + n + 1, *end = text + len, *to = from;
@@ -584,11 +584,11 @@ static void on_script(const JSDebugScript *info, void *opaque) {
   k->failed = info->failed;
   k->named = info->named_by_source;
   k->bytecode = info->source == NULL;
-  k->map_url = magic_comment(k->source ? k->source : "", k->len, "sourceMappingURL");
-  k->build_id = magic_comment(k->source ? k->source : "", k->len, "debugId");
+  k->map_url = magic_comment(k->source ? k->source : "", k->len, "sourceMappingURL", true);
+  k->build_id = magic_comment(k->source ? k->source : "", k->len, "debugId", false);
   const char *name = info->filename ? info->filename : "";
   char *own = NULL;
-  if (!k->named && (own = magic_comment(k->source ? k->source : "", k->len, "sourceURL")) && *own) {
+  if (!k->named && (own = magic_comment(k->source ? k->source : "", k->len, "sourceURL", true)) && *own) {
     k->named = true;
     k->url = own;
     own = NULL;
@@ -600,7 +600,10 @@ static void on_script(const JSDebugScript *info, void *opaque) {
     if (!k->url) k->url = copy_string(name);
   }
   free(own);
-  k->name = copy_string(k->named && info->given_name ? info->given_name : name);
+  name = k->named && info->given_name ? info->given_name : name;
+  if (info->is_eval && strcmp(name, "<input>") == 0) name = "";
+  k->name = *name && agent->client.script_url ? agent->client.script_url(agent->client.opaque, name) : NULL;
+  if (!k->name) k->name = copy_string(name);
   measure_script(k);
   if (!k->url || !k->name || !k->map_url || !k->build_id ||
       !grow(&agent->scripts, agent->nscripts, sizeof(Script *))) {
@@ -2469,7 +2472,7 @@ static void debugger_box_patterns(Session *s, int id, const Json *params) {
     }
   }
   if (error) {
-    char *text = text_format("Pattern parser error: %s", error);
+    char *text = text_format("Pattern parser error: Uncaught SyntaxError: Invalid regular expression: /%s/: %s", all, error);
     s->box_anonymous = before;
     send_error(s, id, text ? text : "Pattern parser error");
     free(text);
