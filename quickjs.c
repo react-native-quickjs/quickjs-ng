@@ -99523,6 +99523,25 @@ static __exception int js_parse_function_params(JSParseState *s, JSFunctionDef *
     return 0;
 }
 
+/* Is a lexical variable `name` between the code of a direct eval and where its `var`s go? Then a function in a block of the code gets no
+   variable there (B.3.2.3). The parameter of a catch does not count. */
+static bool js_eval_scope_has_lexical(const JSFunctionDef *fd, JSAtom name)
+{
+    int i;
+
+    if (!fd->is_eval || fd->eval_type != JS_EVAL_TYPE_DIRECT)
+        return false;
+    for (i = 0; i < fd->closure_var_count; i++) {
+        const JSClosureVar *cv = &fd->closure_var[i];
+
+        if (cv->var_name == name && cv->var_kind != JS_VAR_CATCH)
+            return cv->is_lexical;
+        if (cv->var_name == JS_ATOM__var_ || cv->var_name == JS_ATOM__arg_var_)
+            return false;
+    }
+    return false;
+}
+
 /* func_name must be JS_ATOM_NULL for JS_PARSE_FUNC_STATEMENT and
    JS_PARSE_FUNC_EXPR, JS_PARSE_FUNC_ARROW and JS_PARSE_FUNC_VAR */
 #if QJS_REGVM && !defined(QJS_DISABLE_PARSER)
@@ -99834,7 +99853,8 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         &&  (find_lexical_decl(ctx, fd, func_name, fd->scope_first, false) < 0 || has_block_func(fd, func_name))
         &&  !((func_idx = find_var(ctx, fd, func_name)) >= 0 && (func_idx & ARGUMENT_VAR_OFFSET))
         &&  !(fd->has_parameter_expressions && find_var_in_scope(ctx, fd, func_name, ARG_SCOPE_INDEX) >= 0)
-        &&  !(func_name == JS_ATOM_arguments && fd->has_arguments_binding)) {
+        &&  !(func_name == JS_ATOM_arguments && fd->has_arguments_binding)
+        &&  !js_eval_scope_has_lexical(fd, func_name)) {
             create_func_var = true;
         }
         /* Create the lexical name here so that the function closure
