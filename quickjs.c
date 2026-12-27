@@ -122437,7 +122437,10 @@ static int js_regexp_split_fast(JSContext *ctx, JSValueConst A, JSRegExp *re,
         return -1;
 
     while (q < size) {
-        rc = js_regexp_match(ctx, capture, &exec_data, re, strp, (int)q);
+        if (unlikely(re_st_on))
+            rc = js_regexp_match_counted(ctx, capture, &exec_data, re, strp, (int)q);
+        else
+            rc = js_regexp_match_raw(ctx, capture, &exec_data, re, strp, (int)q);
         if (rc != 1) {
             if (rc == 0)
                 break;
@@ -122463,6 +122466,7 @@ static int js_regexp_split_fast(JSContext *ctx, JSValueConst A, JSRegExp *re,
            the very end of the string is not reachable from it */
         if (ms >= size)
             break;
+        js_regexp_legacy_update(ctx, capture, &exec_data, re, strp);
         if (me > size)
             me = size;
         q = ms;
