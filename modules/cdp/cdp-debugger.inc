@@ -1114,9 +1114,18 @@ enum {
   WHY_MEMORY = 128
 };
 
+/* The host has the exception that ended the run. */
+static void on_run_end(JSContext *ctx, void *opaque) {
+  QJSCDPAgent *agent = opaque;
+  (void)ctx;
+  /* what the agent itself runs still asks how that ended */
+  if (!agent->dead && agent->busy == 0) forget_end(agent);
+}
+
 /* What runs is ended from outside: what waits for its turn never gets it. */
 static void end_run(QJSCDPAgent *agent) {
   agent->ended = true;
+  JS_SetDebugRunEndHandler(agent->rt, on_run_end, agent);
   JS_DropPendingJobs(agent->rt);
 }
 
@@ -1622,9 +1631,11 @@ static bool on_memory(JSRuntime *rt, void *opaque) {
 static bool on_interrupt(JSContext *ctx, void *opaque) {
   QJSCDPAgent *agent = opaque;
   if (agent->dead) return false;
+  /* what was ended is over, and this is something new */
+  if (agent->busy == 0 && run_is_over(agent)) forget_end(agent);
   if (agent->terminating && !agent->paused) {
     if (JS_GetStackDepth(ctx) == 0) {
-      agent->terminating = agent->ended = false;
+      forget_end(agent);
       agent->cut_short = true;
       return true;
     }

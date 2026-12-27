@@ -999,6 +999,9 @@ JS_EXTERN void JS_SetDebugExceptionHandler(JSContext *ctx,
    else 0. One handler for each context; NULL removes it. */
 typedef void JSDebugErrorFunc(JSContext *ctx, JSValueConst error, int line, int col, void *opaque);
 JS_EXTERN void JS_SetDebugErrorHandler(JSContext *ctx, JSDebugErrorFunc *cb, void *opaque);
+/* Called when an exception is taken (JS_GetException) and nothing runs any more: what threw it is over as a whole. NULL removes the handler. */
+typedef void JSDebugRunEndFunc(JSContext *ctx, void *opaque);
+JS_EXTERN void JS_SetDebugRunEndHandler(JSRuntime *rt, JSDebugRunEndFunc *cb, void *opaque);
 
 /* Debug API: Get local variables in stack frames */
 typedef struct JSDebugLocalVar {

@@ -892,6 +892,8 @@ struct JSRuntime {
     JSDebugScriptFunc *debug_script;
     JSDebugInterruptFunc *debug_interrupt_func;
     void *debug_interrupt_opaque;
+    JSDebugRunEndFunc *debug_run_end;
+    void *debug_run_end_opaque;
     _Atomic bool debug_interrupt;   /* any thread sets it */
     JSValue *debug_return;          /* what the function returns that the trace handler is called for, and what it returns instead */
     JSValue debug_new_return;
@@ -8348,6 +8350,12 @@ void JS_SetDebugInterruptHandler(JSRuntime *rt, JSDebugInterruptFunc *cb, void *
     rt->debug_interrupt_opaque = opaque;
 }
 
+void JS_SetDebugRunEndHandler(JSRuntime *rt, JSDebugRunEndFunc *cb, void *opaque)
+{
+    rt->debug_run_end = cb;
+    rt->debug_run_end_opaque = opaque;
+}
+
 void JS_RequestDebugInterrupt(JSRuntime *rt) { js_atomic_store_relaxed(&rt->debug_interrupt, true); }
 
 int JS_GetStackDepth(JSContext *ctx)
@@ -8923,6 +8931,7 @@ int JS_GetStackDepth(JSContext *ctx)
 const void *JS_GetDebugAwaiter(JSContext *ctx, int level) { (void)ctx; (void)level; return NULL; }
 void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_SetNextScriptColumn(JSRuntime *rt, int col) { (void)rt; (void)col; }
+void JS_SetDebugRunEndHandler(JSRuntime *rt, JSDebugRunEndFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_GetDebugStackPlace(JSRuntime *rt, uint32_t script_id, int *line, int *col) { (void)rt; (void)script_id; (void)line; (void)col; }
 void JS_FreeInspectText(char *text) { (void)text; }
 uint32_t JS_StartCPUProfile(JSContext *ctx, uint32_t interval_us) { (void)ctx; (void)interval_us; return 0; }
@@ -19419,6 +19428,10 @@ JSValue JS_GetException(JSContext *ctx)
     JSRuntime *rt = ctx->rt;
     val = rt->current_exception;
     rt->current_exception = JS_UNINITIALIZED;
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(rt->debug_run_end != NULL) && JS_GetStackDepth(ctx) == 0)
+        rt->debug_run_end(ctx, rt->debug_run_end_opaque);
+#endif
     return val;
 }
 
