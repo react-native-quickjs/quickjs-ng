@@ -854,21 +854,6 @@ static inline bool jit_writes_argv(JSValue callee)
 }
 
 /* What `constructor(...args) { super(...args) }` does, the constructor of a class that has none written. */
-/* What the running function was called with is passed on. That is its caller's own array, which a program that assigns to its parameters
-   would write into: Reflect.apply() then gives back values that it never had. Such a callee gets a copy. */
-static inline bool jit_writes_argv(JSValue callee)
-{
-    const JSObject *co;
-
-    if (JS_VALUE_GET_TAG(callee) != JS_TAG_OBJECT)
-        return false;
-    co = JS_VALUE_GET_OBJ(callee);
-    if (co->class_id == JS_CLASS_BYTECODE_FUNCTION)
-        return !JS_ARGV_SAFE(co->u.func.function_bytecode);
-    /* Function.prototype.call hands the rest of them on; 0: not known yet */
-    return co->class_id != JS_CLASS_C_FUNCTION || co->u.cfunc.lean_i == 0 || co->u.cfunc.lean_i == JS_LEAN_FCALL;
-}
-
 static JSValue jh_construct_passed(JSContext *ctx, JSValue callee, JSValue nt)
 {
     const JSJitAct *a = ctx->rt->jit_act;

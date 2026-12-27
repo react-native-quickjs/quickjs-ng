@@ -111665,7 +111665,7 @@ static JSValue js_function_toString(JSContext *ctx, JSValueConst this_val,
                                     int argc, JSValueConst *argv)
 {
     JSObject *p;
-    bool source_stripped;
+    bool source_stripped, is_class = false;
     JSFunctionKindEnum func_kind = JS_FUNC_NORMAL;
 
     if (JS_CHECK_FUNCTION_V8(ctx, this_val, "Function.prototype.toString requires that 'this' be a Function"))
@@ -111687,6 +111687,11 @@ static JSValue js_function_toString(JSContext *ctx, JSValueConst this_val,
          * of pretending this is a native C function. A function of the
          * engine itself is a native one to the program. */
         source_stripped = !b->is_builtin;
+#if QJS_REGVM
+        is_class = source_stripped && js_aot_is_class_ctor(ctx->rt, b);
+#endif
+        if (source_stripped)
+            func_kind = b->func_kind;
     }
     {
         JSValue name;
@@ -111707,7 +111712,10 @@ static JSValue js_function_toString(JSContext *ctx, JSValueConst this_val,
             pref = "async function *";
             break;
         }
-        if (source_stripped)
+        if (is_class) {
+            pref = "class ";
+            suff = " {\n    [stripped source]\n}";
+        } else if (source_stripped)
             suff = "() {\n    [stripped source]\n}";
         else
             suff = QJS_EMBED ? "() { [native code] }" : "() {\n    [native code]\n}";

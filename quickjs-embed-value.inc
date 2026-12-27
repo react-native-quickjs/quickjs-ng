@@ -454,7 +454,7 @@ static JSValue js_native_data_set(JSContext *ctx, JSValueConst this_val, int arg
         if (obj)
             r = JS_GetOwnPropertyFlagsInternal(ctx, &own, JS_VALUE_GET_OBJ(this_val), name);
         if (r > 0 && ((own & JS_PROP_GETSET) || !(own & JS_PROP_WRITABLE)))
-            r = JS_ThrowTypeErrorReadOnly(ctx, JS_PROP_THROW, name);
+            r = JS_ThrowTypeErrorReadOnly(ctx, JS_PROP_THROW, this_val, name);
         else if (r >= 0)
             r = JS_DefineProperty(ctx, this_val, name, argv[0], JS_UNDEFINED, JS_UNDEFINED, JS_PROP_HAS_VALUE | JS_PROP_THROW |
                                   (r ? 0 : JS_PROP_C_W_E | JS_PROP_HAS_CONFIGURABLE | JS_PROP_HAS_WRITABLE | JS_PROP_HAS_ENUMERABLE));
