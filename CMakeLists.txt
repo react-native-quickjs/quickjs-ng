@@ -244,6 +244,10 @@ add_link_options(
     -fno-sanitize-recover=all
     -fno-omit-frame-pointer
 )
+if(QJS_JIT AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+    # before a call through a pointer, this check reads 8 bytes in front of the function: code that the JIT made has nothing there, not even memory
+    add_compile_options(-fno-sanitize=function)
+endif()
 endif()
 
 if(QJS_ENABLE_GC_STRESS)
