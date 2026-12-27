@@ -4155,4 +4155,21 @@ static JSValue JS_PRINTF_FORMAT_ATTR(2, 3) insp_throw_eval_error(JSContext *ctx,
     return v;
 }
 
-JSValue JS_ThrowSideEffect(JSContext *ctx) { return insp_throw_eval_error(ctx, "Possible side-effect in debug-evaluate"); }
+#if QJS_EMBED
+static void js_plain_error_stack(JSContext *ctx, JSValueConst error);
+#endif
+
+JSValue JS_ThrowSideEffect(JSContext *ctx)
+{
+    insp_throw_eval_error(ctx, "Possible side-effect in debug-evaluate");
+#if QJS_EMBED
+    {
+        JSValue e = JS_GetException(ctx);
+
+        js_plain_error_stack(ctx, e);
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_Throw(ctx, e);
+    }
+#endif
+    return JS_EXCEPTION;
+}

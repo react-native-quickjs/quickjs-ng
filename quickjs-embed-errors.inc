@@ -788,6 +788,19 @@ static JSValue js_embed_error_stack(JSContext *ctx, JSValueConst error)
     return js_dup(esd->text);
 }
 
+#if JS_ENABLE_DEBUGGER
+/* Makes the text of an error that the program has not made: Error.prepareStackTrace is not asked. */
+static void js_plain_error_stack(JSContext *ctx, JSValueConst error)
+{
+    JSRuntime *rt = ctx->rt;
+    const bool building = rt->in_build_stack_trace;
+
+    rt->in_build_stack_trace = true;
+    JS_FreeValue(ctx, js_embed_error_stack(ctx, error));
+    rt->in_build_stack_trace = building;
+}
+#endif
+
 /* ---- the name of what was called ---- */
 
 static bool js_is_name_byte(uint8_t c)
