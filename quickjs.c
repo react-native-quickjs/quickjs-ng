@@ -63708,6 +63708,10 @@ static __exception int next_token(JSParseState *s)
     s->token.col_num = max_int(1, s->token.ptr - s->token.line_start + 1); /* a mark is not made for punctuators */
 #else
     s->token.col_num = max_int(1, s->mark - s->eol);
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(s->ctx->debug_trace != NULL))
+        s->token.col_num = max_int(1, s->token.ptr - s->token.line_start + 1); /* a mark is not made for punctuators and the end */
+#endif
 #endif
     s->buf_ptr = p;
 
