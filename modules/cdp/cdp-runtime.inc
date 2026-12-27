@@ -264,7 +264,8 @@ typedef struct {
 
 static const char *script_url(QJSCDPAgent *agent, const Script *script) {
   (void)agent;
-  return script ? script->url : "";
+  /* the whole source of a data: URL is of no use to anybody */
+  return script && strncmp(script->url, "data:", 5) != 0 ? script->url : "";
 }
 
 /* 0: a frame that is not shown. -1: there are no more. */
@@ -298,6 +299,7 @@ static int read_frame(
   }
   f->line = info.line > 0 ? info.line : 1;
   f->col = info.col > 0 ? info.col : 1;
+  JS_GetDebugStackPlace(agent->rt, info.script_id, &f->line, &f->col);
   return 1;
 }
 
@@ -376,6 +378,14 @@ static Json *stored_trace(QJSCDPAgent *agent, uint32_t id, int depth) {
     last = trace;
     /* an older one may have made room, and its place may be taken */
     s = s->parent && s->parent != s->id ? async_stack(agent, s->parent) : NULL;
+  }
+  if (s && last) {
+    /* the frontend can ask for the rest */
+    Json *more = json_object();
+    char name[16];
+    snprintf(name, sizeof(name), "%u", (unsigned)s->id);
+    json_set_string(more, "id", name);
+    json_set(last, "parentId", more);
   }
   return first;
 }
@@ -1097,7 +1107,15 @@ static void report_message(Session *s, Message *m, bool preview) {
     json_set_double(p, "timestamp", m->time);
     if (m->trace) {
       Json *t = json_copy(m->trace);
-      if (!keeps_async(m->type)) json_remove(t, "parent");
+      if (!keeps_async(m->type) && json_get(t, "parent")) {
+        /* only where to ask for what was before */
+        Json *before = json_object();
+        char name[16];
+        snprintf(name, sizeof(name), "%u", (unsigned)m->behind);
+        json_set_string(before, "id", name);
+        json_remove(t, "parent");
+        json_set(t, "parentId", before);
+      }
       json_set(p, "stackTrace", t);
     }
     json_set(p, "context", json_copy(m->console));
@@ -1324,6 +1342,7 @@ static void console_message(
   m->ctx = JS_DupContext(ctx);
   if (console) m->console = json_string(console);
   m->trace = trace;
+  m->behind = running_stack(agent);
   const Json *frames = json_get(trace, "callFrames");
   if (frames && frames->first) {
     m->url = json_copy(json_get(frames->first, "url"));
@@ -1402,13 +1421,15 @@ static const struct {
     [CON_TIME_STAMP] = {"timeStamp", NULL, NULL},
 };
 
-static Json *console_trace(QJSCDPAgent *agent, JSContext *ctx, bool full) {
+static Json *console_trace(QJSCDPAgent *agent, JSContext *ctx, bool all) {
   int max = 1;
+  bool full = false;
   Context *c = context_of(agent, ctx);
   if (!c) return NULL; /* a conversion of a label ended it */
   EACH_SESSION(s, agent, c->group)
     if (s->runtime_enabled) full = true;
   if (full) max = trace_limit(agent);
+  if (all) max = 200; /* console.trace() was asked for it */
   return stack_trace(agent, ctx, 0, max, true);
 }
 

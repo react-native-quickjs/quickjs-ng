@@ -1170,13 +1170,13 @@ int qjs_cdp_exception_thrown(
       if (json_get_int(frames->first, "scriptId", 0) == m->script_id) m->script_id = 0; /* the stack says it */
     } else {
       const Script *k = script_by_id(agent, (uint32_t)m->script_id);
-      if (k) m->url = json_string(k->url);
+      if (k) m->url = json_string(script_url(agent, k));
     }
   } else if (agent->failed_script) {
     const Script *k = script_by_id(agent, agent->failed_script);
     m->script_id = (int)agent->failed_script;
     m->line = m->col = 1;
-    if (k) m->url = json_string(k->url);
+    if (k) m->url = json_string(script_url(agent, k));
   }
   if (agent->client.exception_data) {
     char *data = agent->client.exception_data(agent->client.opaque, ctx, exception);

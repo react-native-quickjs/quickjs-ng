@@ -753,7 +753,7 @@ static void keep_stacks(QJSCDPAgent *agent, int n) {
 static uint32_t record_stack(
     QJSCDPAgent *agent, JSContext *ctx, const char *what, char *own, int skip) {
   const char *name = own ? own : what;
-  Json *frames = agent->stacks ? capture_frames(agent, ctx, skip, 200) : NULL;
+  Json *frames = agent->stacks ? capture_frames(agent, ctx, skip, trace_limit(agent)) : NULL;
   const AsyncStack *up = async_stack(agent, running_stack(agent));
   if (!frames || (!frames->first && !up)) {
     json_free(frames);
