@@ -1093,6 +1093,42 @@ FUNCTION(wait_for_debugger) {
   return JS_UNDEFINED;
 }
 
+/* What tests ask V8 itself about the scopes of a generator that waits. */
+FUNCTION(generator_scopes) {
+  UNUSED;
+  JSDebugScope *scopes;
+  const int n = JS_GetDebugScopes(ctx, -1, ARG(0), &scopes);
+  if (n < 0) return JS_EXCEPTION;
+  JS_FreeDebugScopes(ctx, scopes, n);
+  return JS_NewInt32(ctx, n);
+}
+
+FUNCTION(generator_scope) {
+  UNUSED;
+  static const char *const kinds[] = {"global", "local", "with", "closure", "catch", "block", "script", "eval", "module"};
+  JSDebugScope *scopes;
+  const int n = JS_GetDebugScopes(ctx, -1, ARG(0), &scopes), i = int_arg(ctx, ARG(1));
+  if (n < 0) return JS_EXCEPTION;
+  JSValue v = JS_UNDEFINED;
+  if (i >= 0 && i < n) {
+    int kind = 0;
+    while (kind < (int)countof(kinds) && strcmp(kinds[kind], scopes[i].kind) != 0) kind++;
+    v = JS_NewArray(ctx);
+    JS_SetPropertyUint32(ctx, v, 0, JS_NewInt32(ctx, kind));
+    JS_SetPropertyUint32(ctx, v, 1, JS_DupValue(ctx, scopes[i].object));
+  }
+  JS_FreeDebugScopes(ctx, scopes, n);
+  return v;
+}
+
+FUNCTION(set_generator_variable) {
+  UNUSED;
+  char *name = text_arg(ctx, ARG(2));
+  const int r = JS_SetDebugScopeVariable(ctx, -1, ARG(0), int_arg(ctx, ARG(1)), name, JS_DupValue(ctx, ARG(3)));
+  free(name);
+  return JS_NewBool(ctx, r == 0);
+}
+
 /* ---- setting up ---- */
 
 typedef struct {
@@ -1131,6 +1167,8 @@ static void add_object(JSContext *ctx, JSValueConst global, const char *name, co
   JS_SetPropertyStr(ctx, global, name, o);
 }
 
+static const char *embedded; /* a program that every realm has before any other */
+
 static JSContext *new_realm(Runner *r, int group, const char *name) {
   JSContext *ctx = need(JS_NewContext(r->rt));
   static const char tagged[] = "Object.defineProperty(globalThis, Symbol.toStringTag, {value: 'global', writable: true, configurable: true})";
@@ -1156,7 +1194,15 @@ static JSContext *new_realm(Runner *r, int group, const char *name) {
     JS_SetPropertyStr(ctx, global, "$CollectGarbage", JS_NewCFunction(ctx, global_gc, "", 0));
     JS_SetPropertyStr(ctx, global, "$PerformMicrotaskCheckpoint", JS_NewCFunction(ctx, checkpoint, "", 0));
     JS_SetPropertyStr(ctx, global, "$EnqueueMicrotask", JS_NewCFunction(ctx, enqueue, "", 1));
+    JS_SetPropertyStr(ctx, global, "$GetGeneratorScopeCount", JS_NewCFunction(ctx, generator_scopes, "", 1));
+    JS_SetPropertyStr(ctx, global, "$GetGeneratorScopeDetails", JS_NewCFunction(ctx, generator_scope, "", 2));
+    JS_SetPropertyStr(ctx, global, "$SetGeneratorScopeVariableValue", JS_NewCFunction(ctx, set_generator_variable, "", 4));
     JS_SetPropertyStr(ctx, global, "$ScheduleBreak", JS_NewCFunction(ctx, schedule_break, "", 0));
+  }
+  if (embedded) {
+    JSValue v = JS_Eval(ctx, embedded, strlen(embedded), "", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(v)) fail("the embedded script does not run");
+    JS_FreeValue(ctx, v);
   }
   if (r->backend) {
     if (JS_IsUndefined(r->id_key)) {
@@ -1226,6 +1272,7 @@ int main(int argc, char **argv) {
   js_cond_init(&done_cond);
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+    else if (!strcmp(argv[i], "--embed") && i + 1 < argc) printf("Embedding script '%s'\n", embedded = argv[++i]);
     else if (!strcmp(argv[i], "--expose-gc") || !strcmp(argv[i], "--expose_gc")) expose_gc = true;
     else if (!strcmp(argv[i], "--allow-natives-syntax")) natives = true;
   }
@@ -1235,8 +1282,11 @@ int main(int argc, char **argv) {
   t->group = 1;
   append(&frontend, t);
   for (int i = 1; i < argc; i++) {
-    if (!strcmp(argv[i], "--root")) i++;
-    if (argv[i][0] == '-' || !strcmp(argv[i - 1], "--root")) continue;
+    if (!strcmp(argv[i], "--root") || !strcmp(argv[i], "--embed")) {
+      i++;
+      continue;
+    }
+    if (argv[i][0] == '-') continue;
     t = new_task(run_text, false);
     t->group = 1;
     t->text = read_file(argv[i]);
