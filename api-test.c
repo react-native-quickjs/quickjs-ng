@@ -4411,23 +4411,60 @@ static void optimized_loops(void)
     }
 }
 
+/* The memory of a host that has 45 MB for shared buffers. */
+static size_t shared_used;
+
+static void *shared_alloc(void *opaque, size_t size)
+{
+    size_t *p;
+
+    if (shared_used + size > 45 << 20 || !(p = malloc(size + 16)))
+        return NULL;
+    shared_used += *p = size;
+    return (char *)p + 16;
+}
+
+static void shared_free(void *opaque, void *ptr)
+{
+    size_t *p = (size_t *)((char *)ptr - 16);
+
+    shared_used -= *p;
+    free(p);
+}
+
 /* A buffer gets the memory of those that only garbage in cycles refers to before the program is told that there is none. */
 static void buffers_after_garbage(void)
 {
-    static const char src[] = "let n = 0; for (let i = 0; i < 40; i++) { const o = { b: new ArrayBuffer(3 << 20) }; o.o = o; n += o.b.byteLength >> 20; } n";
-    JSRuntime *rt = JS_NewRuntime();
-    JSContext *ctx = JS_NewContext(rt);
-    int32_t n;
-    JSValue v;
+    static const char *const make[] = {
+        "new ArrayBuffer(17 << 20)",
+        "new ArrayBuffer(1).transfer(17 << 20)",
+        "(b => (b.resize(17 << 20), b))(new ArrayBuffer(1, { maxByteLength: 17 << 20 }))",
+        "new SharedArrayBuffer(17 << 20)",
+    };
+    JSSharedArrayBufferFunctions sf = { .sab_alloc = shared_alloc, .sab_free = shared_free };
+    size_t i;
 
-    JS_SetMemoryLimit(rt, 8 << 20);
-    JS_SetGCThreshold(rt, 64 << 20);
-    v = JS_Eval(ctx, src, strlen(src), "<buffers>", 0);
-    assert(!JS_IsException(v));
-    assert(!JS_ToInt32(ctx, &n, v) && n == 120);
-    JS_FreeValue(ctx, v);
-    JS_FreeContext(ctx);
-    JS_FreeRuntime(rt);
+    for (i = 0; i < sizeof(make) / sizeof(make[0]); i++) {
+        JSRuntime *rt = JS_NewRuntime();
+        JSContext *ctx = JS_NewContext(rt);
+        char src[300];
+        int32_t n;
+        JSValue v;
+
+        JS_SetSharedArrayBufferFunctions(rt, &sf);
+        JS_SetMemoryLimit(rt, 45 << 20);    /* two fit: that of the last turn can still be in a register */
+        JS_SetGCThreshold(rt, 256 << 20);
+        snprintf(src, sizeof(src), "let n = 0; for (let i = 0; i < 10; i++) { const o = { b: %s }; o.o = o; n += o.b.byteLength >> 20; } n", make[i]);
+        v = JS_Eval(ctx, src, strlen(src), "<buffers>", 0);
+        if (JS_IsException(v))
+            fprintf(stderr, "no memory for %s\n", make[i]);
+        assert(!JS_IsException(v));
+        assert(!JS_ToInt32(ctx, &n, v) && n == 170);
+        JS_FreeValue(ctx, v);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        assert(shared_used == 0);
+    }
 }
 
 int main(void)

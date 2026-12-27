@@ -133628,6 +133628,28 @@ static JSValue js_throw_no_buffer_memory(JSContext *ctx)
     return JS_ThrowRangeError(ctx, "Array buffer allocation failed");
 }
 
+/* There is no memory for a buffer. True, once: buffers that nothing refers to any more may have had it, so try again. */
+static bool js_buffer_collect(JSRuntime *rt, bool *collected)
+{
+    if (*collected)
+        return false;
+    *collected = true;
+    JS_RunGC(rt);
+    return true;
+}
+
+/* Gives a buffer's memory another size, which is not 0. NULL: it is as it was. */
+static uint8_t *js_buffer_realloc(JSRuntime *rt, JSReallocArrayBufferDataFunc *realloc_func, void *opaque, uint8_t *data, size_t size)
+{
+    bool collected = false;
+    uint8_t *p;
+
+    do {
+        p = realloc_func(rt, opaque, data, size);
+    } while (unlikely(!p) && js_buffer_collect(rt, &collected));
+    return p;
+}
+
 #if QJS_EMBED
 /* The memory of a buffer is a store (quickjs-embed-mem.inc), except where the program gave it with functions of its own. */
 static QJSStore *js_store_alloc(JSRuntime *rt, size_t len, const uint64_t *max_len, bool shared);
@@ -133690,6 +133712,9 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
     abuf->byte_length = len;
     abuf->max_byte_length = max_len ? *max_len : -1;
     if (alloc_flag) {
+        bool collected = false;
+
+    again:
         if (class_id == JS_CLASS_SHARED_ARRAY_BUFFER &&
             rt->sab_funcs.sab_alloc) {
             // TOOD(bnoordhuis) resizing backing memory for SABs atomically
@@ -133697,14 +133722,10 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
             sab_alloc_len = max_len ? *max_len : len;
             abuf->data = rt->sab_funcs.sab_alloc(rt->sab_funcs.sab_opaque,
                                                  max_int(sab_alloc_len, 1));
-            if (!abuf->data)
-                goto no_memory;
-            memset(abuf->data, 0, sab_alloc_len);
+            if (abuf->data)
+                memset(abuf->data, 0, sab_alloc_len);
         } else {
             /* the allocation must be done after the object creation */
-            bool collected = false;
-
-        again:
 #if QJS_EMBED
             QJSStore *s = js_store_alloc(rt, len, max_len, class_id == JS_CLASS_SHARED_ARRAY_BUFFER);
 
@@ -133714,14 +133735,11 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
 #else
             abuf->data = js_mallocz_rt(rt, max_int(len, 1));
 #endif
-            if (unlikely(!abuf->data)) {
-                /* buffers that nothing refers to any more can still have their memory */
-                if (collected)
-                    goto no_memory;
-                collected = true;
-                JS_RunGC(rt);
+        }
+        if (unlikely(!abuf->data)) {
+            if (js_buffer_collect(rt, &collected))
                 goto again;
-            }
+            goto no_memory;
         }
     } else {
         if (class_id == JS_CLASS_SHARED_ARRAY_BUFFER &&
@@ -134220,7 +134238,7 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
            new_len does not necessarily fit in a size_t */
         if (new_len > INT32_MAX)
             return JS_ThrowRangeError(ctx, "invalid array buffer length");
-        new_bs = realloc_func(ctx->rt, opaque, bs, new_len);
+        new_bs = js_buffer_realloc(ctx->rt, realloc_func, opaque, bs, new_len);
         if (!new_bs)
             return js_throw_no_buffer_memory(ctx);
         bs = new_bs;
@@ -134310,8 +134328,7 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
         // the ArrayBuffer cannot be resizable without a way to resize it,
         // js_array_buffer_constructor3 rejects that combination
         assert(abuf->realloc_func);
-        data = abuf->realloc_func(ctx->rt, abuf->opaque, abuf->data,
-                                  max_int(len, 1));
+        data = js_buffer_realloc(ctx->rt, abuf->realloc_func, abuf->opaque, abuf->data, max_int(len, 1));
         if (!data)
             return js_throw_no_buffer_memory(ctx);
         if (len > abuf->byte_length)
