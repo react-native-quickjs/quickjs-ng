@@ -995,6 +995,8 @@ struct JSRuntime {
 
     JSPromiseHook *promise_hook;
     void *promise_hook_opaque;
+    JSPromiseHook *debug_promise_hook;      /* JS_SetDebugPromiseHook */
+    void *debug_promise_opaque;
     // for smuggling the parent promise from js_promise_then
     // to js_promise_constructor
     JSValueLink *parent_promise;
@@ -3030,16 +3032,23 @@ typedef struct JSJobEntry {
 #if QJS_EMBED
 #define JS_JOB_KEEPS_DATA(rt, e) ((e)->continuation = js_dup((rt)->embed.continuation))
 #define JS_JOB_DATA_FREE(rt, e) JS_FreeValueRT(rt, (e)->continuation)
-#define JS_PROMISES_WATCHED(rt) ((rt)->promise_hook != NULL || (rt)->embed.context_hooks != 0)
-#define JS_CONTEXT_PROMISE_EVENT(ctx, event, promise, parent) \
-    do { if (unlikely((ctx)->has_promise_hooks)) js_context_promise_event(ctx, event, promise, parent); } while (0)
+#define JS_CONTEXT_HOOKS(ctx) ((ctx)->has_promise_hooks)
+#define JS_PROMISES_WATCHED(rt) ((rt)->promise_hook != NULL || (rt)->debug_promise_hook != NULL || (rt)->embed.context_hooks != 0)
 static __attribute__((noinline)) void js_context_promise_event(JSContext *ctx, int event, JSValueConst promise, JSValueConst parent);
 #else
 #define JS_JOB_KEEPS_DATA(rt, e) ((void)0)
 #define JS_JOB_DATA_FREE(rt, e) ((void)0)
-#define JS_PROMISES_WATCHED(rt) ((rt)->promise_hook != NULL)
-#define JS_CONTEXT_PROMISE_EVENT(ctx, event, promise, parent) ((void)0)
+#define JS_CONTEXT_HOOKS(ctx) 0
+#define js_context_promise_event(...) ((void)0)
+#define JS_PROMISES_WATCHED(rt) ((rt)->promise_hook != NULL || (rt)->debug_promise_hook != NULL)
 #endif
+/* What the hooks of a context and that of a debugger hear of: more than JS_SetPromiseHook's, which knows of no reaction that runs. */
+#define JS_CONTEXT_PROMISE_EVENT(ctx, event, promise, parent) do {                                                          \
+        if (unlikely(JS_CONTEXT_HOOKS(ctx)))                                                                                \
+            js_context_promise_event(ctx, event, promise, parent);                                                          \
+        if (unlikely((ctx)->rt->debug_promise_hook != NULL))                                                                \
+            (ctx)->rt->debug_promise_hook(ctx, event, promise, parent, (ctx)->rt->debug_promise_opaque);                    \
+    } while (0)
 
 static inline JSAsyncFunctionData *js_job_waiter(const JSJobEntry *e)
 {
@@ -6221,22 +6230,18 @@ static int js_run_job(JSRuntime *rt, JSJobEntry *e, JSContext **pctx)
     if (e->kind == JS_JOB_REACTION) {
         res = js_promise_reaction_run(ctx, e);
     } else if (e->kind == JS_JOB_AWAIT) {
-#if QJS_EMBED
         JSValue promise = JS_UNDEFINED;
 
-        if (unlikely(ctx->has_promise_hooks)) {
+        if (unlikely(JS_CONTEXT_HOOKS(ctx) || rt->debug_promise_hook != NULL)) {
             promise = js_dup(js_job_waiter(e)->resolving_funcs[0]);
             JS_CONTEXT_PROMISE_EVENT(ctx, JS_PROMISE_HOOK_BEFORE, promise, JS_UNDEFINED);
         }
-#endif
         res = js_async_function_continue(ctx, e) ? JS_UNDEFINED : JS_EXCEPTION;
         kept = true;
-#if QJS_EMBED
         if (unlikely(!JS_IsUndefined(promise))) {
             JS_CONTEXT_PROMISE_EVENT(ctx, JS_PROMISE_HOOK_AFTER, promise, JS_UNDEFINED);
             JS_FreeValue(ctx, promise);
         }
-#endif
     } else if (e->kind == JS_JOB_FOLLOW) {
         res = js_promise_follow(ctx, e, &kept);
 #if QJS_EMBED
@@ -129567,8 +129572,11 @@ static JSValue js_promise_reaction_run(JSContext *ctx, JSJobEntry *e)
     }
     is_reject = JS_IsException(res);
     if (is_reject) {
-        if (unlikely(JS_IsUncatchableError(ctx->rt->current_exception)))
+        if (unlikely(JS_IsUncatchableError(ctx->rt->current_exception))) {
+            if (!JS_IsUndefined(handler) && js_promise_of(e->argv[JR_RESOLVE]) != NULL)
+                JS_CONTEXT_PROMISE_EVENT(ctx, JS_PROMISE_HOOK_AFTER, e->argv[JR_RESOLVE], JS_UNDEFINED);
             return JS_EXCEPTION;
+        }
         res = JS_GetException(ctx);
     }
     p = js_promise_of(e->argv[JR_RESOLVE]);
@@ -129599,6 +129607,12 @@ void JS_SetPromiseHook(JSRuntime *rt, JSPromiseHook promise_hook, void *opaque)
 {
     rt->promise_hook = promise_hook;
     rt->promise_hook_opaque = opaque;
+}
+
+void JS_SetDebugPromiseHook(JSRuntime *rt, JSPromiseHook promise_hook, void *opaque)
+{
+    rt->debug_promise_hook = promise_hook;
+    rt->debug_promise_opaque = opaque;
 }
 
 void JS_SetHostPromiseRejectionTracker(JSRuntime *rt,
@@ -130403,7 +130417,7 @@ static bool js_promise_then_is_plain(JSContext *ctx, JSValueConst v)
 {
     JSObject *p, *proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_PROMISE]);
 
-    if (ctx->rt->promise_hook || JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
+    if (ctx->rt->promise_hook || ctx->rt->debug_promise_hook || JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return false;
     p = JS_VALUE_GET_OBJ(v);
     if (p->class_id != JS_CLASS_PROMISE || p->shape->prop_count != 0 || p->shape->proto != proto)

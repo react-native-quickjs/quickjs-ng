@@ -1711,6 +1711,11 @@ typedef void JSPromiseHook(JSContext *ctx, JSPromiseHookType type,
                            void *opaque);
 JS_EXTERN void JS_SetPromiseHook(JSRuntime *rt, JSPromiseHook promise_hook,
                                  void *opaque);
+/* One for a debugger, beside that of the host. It hears of rejected promises too,
+   and of every reaction that runs (JS_PROMISE_HOOK_BEFORE, _AFTER): with the
+   promise that then() gave, or that of the async function which goes on. */
+JS_EXTERN void JS_SetDebugPromiseHook(JSRuntime *rt, JSPromiseHook promise_hook,
+                                      void *opaque);
 
 /* is_handled = true means that the rejection is handled */
 typedef void JSHostPromiseRejectionTracker(JSContext *ctx, JSValueConst promise,
