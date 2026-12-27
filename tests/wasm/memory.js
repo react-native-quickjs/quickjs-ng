@@ -197,4 +197,21 @@ const offs = [0, 1, 7, 100, 4096, 65530, 65535];
   e.narrow(64);
   eq(v.getBigInt64(68, true), 64n);
 }
+
+// a constant in the address and an offset that together are the greatest int: the last byte is behind it
+{
+  const m = new Mod();
+  m.memory(1, 1, 'mem');
+  const at = c => [get(0), i32(255), O.i32_and, i32(c), O.i32_add];
+  m.func([I32], [], [], [...at(7), i32(-1), O.i32_store(0x7ffffff8)], 'store');
+  m.func([I32, I64], [], [], [...at(7), get(1), O.i64_store(0x7ffffff0)], 'store8');
+  m.func([I32], [I32], [], [...at(7), O.i32_load(0x7ffffff8)], 'load');
+  const e = m.make(), b = new Uint8Array(e.mem.buffer);
+  for (const x of [0, 1, 2, 255]) {
+    traps(() => e.store(x), OUT);
+    traps(() => e.store8(x, -1n), OUT);
+    traps(() => e.load(x), OUT);
+  }
+  eq(b.every(x => x === 0), true, 'nothing was written');
+}
 done('memory');

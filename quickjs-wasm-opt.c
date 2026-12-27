@@ -674,7 +674,8 @@ static void ease_check(const JWComp *comp, Ranges *r, JNode *n)
 #endif
 }
 
-/* An address that is a value plus a constant, and stays below 2^32: the constant goes into the instruction. */
+/* An address that is a value plus a constant, and stays below 2^32: the constant goes into the instruction. The place of the access's
+   last byte is a signed number of 32 bits, too. */
 static int offsets_into_accesses(const JWComp *comp, JGraph *g)
 {
     Ranges r;
@@ -702,7 +703,7 @@ static int offsets_into_accesses(const JWComp *comp, JGraph *g)
                 if (x->op != J_IADDW)
                     break;
                 y = jj_at(g, x->in[1]);
-                if (y->op != J_CONST_I32 || (uint64_t)n->aux + y->aux > INT32_MAX || most_of(&r, x->in[0], 0) + y->aux > 0xffffffffu)
+                if (y->op != J_CONST_I32 || (uint64_t)n->aux + y->aux > INT32_MAX - 15 || most_of(&r, x->in[0], 0) + y->aux > 0xffffffffu)
                     break;
                 n->aux += y->aux;
                 n->in[k] = x->in[0];
