@@ -110,6 +110,71 @@ static void gcp_reach_all(JSRuntime *rt, JSGCObjectHeader *p)
         mark_children(rt, p, gcp_reach);
 }
 
+#define GCP_PART 4000           /* elements of a large array that are looked at in one step */
+
+static bool gcp_is_big(const JSGCObjectHeader *gp)
+{
+    const JSObject *p = (const JSObject *)gp;
+
+    return JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT && p->class_id == JS_CLASS_ARRAY && p->fast_array && JS_ARR_GENERIC(p) && !p->has_weak_ref &&
+           js_array_held(p) > GCP_PART;
+}
+
+/* The array at `i` in the table is looked at in portions: its shape and its properties now, its elements in the next steps. The program may use it
+   meanwhile. What it stores or drops is counted, and so is live; before elements change places uncounted, gcp_reorder ends this. */
+static void gcp_big_begin(JSRuntime *rt, uint32_t i, JSObject *p, bool edges, JS_MarkFunc *f)
+{
+    JSShape *sh = p->shape;
+    JSShapeProperty *pr = get_shape_prop(sh);
+    int k;
+
+    f(rt, &sh->header);
+    for (k = 0; k < sh->prop_count; k++, pr++) {
+        if (pr->atom == JS_ATOM_NULL)
+            continue;
+        if (pr->flags & JS_PROP_TMASK)
+            mark_prop_special(rt, &p->prop[k], pr, f);
+        else
+            JS_MarkValue(rt, p->prop[k].u.value, f);
+    }
+    rt->gcp.big_i = i + 1;
+    rt->gcp.big_k = 0;
+    rt->gcp.big_edges = edges;
+}
+
+static void gcp_edge_out(JSRuntime *rt, JSGCObjectHeader *c);
+
+static void gcp_big_next(JSRuntime *rt)
+{
+    JSObject *p = (JSObject *)gcp_member(rt, rt->gcp.big_i - 1)->p;
+    JS_MarkFunc *f = rt->gcp.big_edges ? gcp_edge_out : gcp_reach;
+    uint32_t n, k = rt->gcp.big_k, end;
+    JSValue *e;
+
+    if (p == NULL || (rt->gcp.big_edges && !JS_GC_ENROLLED(p))) {       /* it was used: it is live, and all it holds is looked at for that */
+        rt->gcp.big_i = 0;
+        return;
+    }
+    if (!p->fast_array || !JS_ARR_GENERIC(p)) {     /* frozen meanwhile, or of another kind: it is live, and looked at in one go */
+        rt->gcp.big_i = 0;
+        gcp_leave(rt, p);
+        return;
+    }
+    n = js_array_held(p);
+    end = n > k && n - k > GCP_PART ? k + GCP_PART : n;
+    for (e = JS_ARR_VALS(p); k < end; k++) {
+        if (k + 8 < end && JS_VALUE_HAS_REF_COUNT(e[k + 8]))
+            __builtin_prefetch(js_rc(JS_VALUE_GET_PTR(e[k + 8])), 1);
+        JS_MarkValue(rt, e[k], f);
+    }
+    rt->gcp.big_k = k;
+    if (k < n)
+        return;
+    rt->gcp.big_i = 0;
+    if (!rt->gcp.big_edges)
+        gcp_back(rt, &p->header);
+}
+
 static void gcp_reach_one(JSRuntime *rt)
 {
     GCMember *m = gcp_member(rt, rt->gcp.pending - 1);
@@ -118,6 +183,10 @@ static void gcp_reach_one(JSRuntime *rt)
     rt->gcp.pending = (uint32_t)m->rc;
     if (p == NULL)
         return;
+    if (unlikely(gcp_is_big(p))) {
+        gcp_big_begin(rt, gcp_index(p), (JSObject *)p, false, gcp_reach);
+        return;
+    }
     gcp_reach_all(rt, p);
     gcp_back(rt, p);
 }
@@ -135,6 +204,12 @@ static no_inline void gcp_leave(JSRuntime *rt, void *obj)
         return;
     gcp_reach_all(rt, p);
     gcp_back(rt, p);
+}
+
+static no_inline void gcp_big_leave(JSRuntime *rt, void *p)
+{
+    if (gcp_member(rt, rt->gcp.big_i - 1)->p == p)
+        gcp_leave(rt, p);
 }
 
 static void gcp_edge_out(JSRuntime *rt, JSGCObjectHeader *c)
@@ -189,7 +264,7 @@ static void gcp_cancel(JSRuntime *rt)
             gcp_back(rt, m->p);
         }
     }
-    rt->gcp.pending = 0;
+    rt->gcp.pending = rt->gcp.big_i = 0;
     list_splice_tail_init(&rt->gcp.todo, &rt->gc_obj_list);
     rt->gcp.n = 0;
     rt->gcl.later_n = 0;
@@ -382,6 +457,12 @@ static void gcp_step(JSRuntime *rt)
         if ((++k & 31) == 0 && gcp_over(rt))
             return;
         GC_TRACE_LOOKED(1);
+        if (rt->gcp.big_i != 0) {
+            gcp_big_next(rt);
+            if (gcp_over(rt))
+                return;
+            continue;
+        }
         if (rt->gcp.pending != 0) {
             gcp_reach_one(rt);
             continue;
@@ -422,6 +503,8 @@ static void gcp_step(JSRuntime *rt)
                 break;
             if (JS_REF_COUNT(m->p) != 0)
                 gcp_touch(rt, m->p);
+            else if (unlikely(gcp_is_big(m->p)))
+                gcp_big_begin(rt, gcp_index(m->p), (JSObject *)m->p, true, gcp_edge_out);
             else if (!mark_children_fast(rt, m->p, gcp_edge_out))
                 mark_children(rt, m->p, gcp_edge_out);
             break;

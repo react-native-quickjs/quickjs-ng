@@ -918,6 +918,8 @@ struct JSRuntime {
         uint32_t dead_n, dead_at, dead_cap;
         struct JSFreeNode *part;        /* arrays whose first elements are freed already */
         uint32_t part_n, part_cap;
+        uint32_t big_i, big_k;          /* an array too large for one step: 1 + its place in the table, and how many of its elements were looked at */
+        bool big_edges;                 /* ... for EDGES; else because it is live */
         size_t heap0;                   /* in use when the search began */
         size_t freed;               /* by this search, of the garbage it found */
         bool ending;                /* gcp_finish: no search begins */
@@ -3647,6 +3649,13 @@ static inline void gcp_moved(JSRuntime *rt, JSValueConst v)
         gcp_touch(rt, JS_VALUE_GET_PTR(v));
     if (unlikely(rt->gcl.on))
         gcl_drop(rt, v);
+}
+static no_inline void gcp_big_leave(JSRuntime *rt, void *p);
+/* The elements of the array `p` are about to change places without being counted: a search that is among them looks at the rest now. */
+static inline void gcp_reorder(JSRuntime *rt, void *p)
+{
+    if (unlikely(rt->gcp.big_i != 0))
+        gcp_big_leave(rt, p);
 }
 static bool gcp_dead_add(JSRuntime *rt, JSValue v);
 struct JSFreeNode;
@@ -22428,6 +22437,7 @@ static no_inline __exception int convert_fast_array_to_array(JSContext *ctx,
     JSShape *sh;
     uint32_t i, len, new_count;
 
+    gcp_reorder(ctx->rt, p);
     if (Y_IS(p))
         y_promote_now(p);
     if (js_array_ensure_generic(ctx, p) < 0)
@@ -33670,8 +33680,7 @@ static bool js_is_fast_array(JSContext *ctx, JSValue obj)
     return false;
 }
 
-static bool js_get_fast_array(JSContext *ctx, JSValue obj,
-                              JSValue **arrpp, uint32_t *countp)
+static bool js_get_fast_array1(JSContext *ctx, JSValue obj, JSValue **arrpp, uint32_t *countp)
 {
     /* Try and handle fast arrays explicitly */
     if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT) {
@@ -33689,6 +33698,15 @@ static bool js_get_fast_array(JSContext *ctx, JSValue obj,
     return false;
 }
 
+/* The caller may move the elements to other places. */
+static bool js_get_fast_array(JSContext *ctx, JSValue obj, JSValue **arrpp, uint32_t *countp)
+{
+    if (!js_get_fast_array1(ctx, obj, arrpp, countp))
+        return false;
+    gcp_reorder(ctx->rt, JS_VALUE_GET_PTR(obj));
+    return true;
+}
+
 /* js_get_fast_array for a caller that only reads: a frozen array is given, too. */
 static bool js_get_fast_array_ro(JSContext *ctx, JSValue obj, JSValue **arrpp, uint32_t *countp)
 {
@@ -33697,7 +33715,7 @@ static bool js_get_fast_array_ro(JSContext *ctx, JSValue obj, JSValue **arrpp, u
         *arrpp = JS_ARR_VALS(JS_VALUE_GET_OBJ(obj));
         return true;
     }
-    return js_get_fast_array(ctx, obj, arrpp, countp);
+    return js_get_fast_array1(ctx, obj, arrpp, countp);
 }
 
 /* True when iterating 'arr' (a fast Array whose only own property is length)

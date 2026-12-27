@@ -24,6 +24,26 @@ const kinds = [
     () => { const o = {}; return { obj: o, get: () => o.x, set: v => { delete o.x; o['p' + rnd(50)] = 1; o.x = v; } }; },
     () => { let b = null; const t = {}; return { obj: t, get: () => b?.(), set: v => { b = (function () { 'use strict'; return this; }).bind(v); } }; },
     () => { const p = new Proxy({ v: null }, {}); return { obj: p, get: () => p.v, set: v => { p.v = v; } }; },
+    // the reference is somewhere in an array that is looked at in portions, and changes its place without being counted
+    () => {
+        if (rnd(12)) { const o = [null]; return { obj: o, get: () => o[0], set: v => { o[0] = v; } }; }
+        const o = new Array(9000 + rnd(9000)).fill(null);
+        let at = rnd(o.length);
+        return {
+            obj: o,
+            get: () => {
+                switch (rnd(8)) {
+                case 0: o.reverse(); at = o.length - 1 - at; break;
+                case 1: { const n = rnd(3000); if (n <= at) { o.splice(0, n); at -= n; while (n && o.length < 9000) o.push(null); } break; }
+                case 2: { const v = o.pop(); o.unshift(v); at = (at + 1) % o.length; break; }
+                case 3: if (at > 0) { o.push(o.shift()); at--; } break;
+                case 4: { const v = o[at]; o[at] = null; at = rnd(o.length); o[at] = v; break; }
+                }
+                return o[at];
+            },
+            set: v => { o[at] = v; },
+        };
+    },
 ];
 
 function node() {

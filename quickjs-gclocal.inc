@@ -16,7 +16,7 @@ static int gcl_near_max = 24;   /* how far a search goes from one suspect, in ob
 static int gcl_hub = 8;         /* what has more references than this is hardly part of a small piece of garbage, and leads everywhere (QJS_GC_HUB) */
 #define GCL_WHERE_BITS 15
 
-#define GCL_BIG 2000            /* a container that holds more is never a member: looking through it would take too long */
+#define GCL_BIG 200             /* a container that holds more is never a member: looking through it would take too long */
 
 static bool gcl_fits(const JSGCObjectHeader *gp)
 {
@@ -31,6 +31,7 @@ static bool gcl_fits(const JSGCObjectHeader *gp)
             return false;
         switch (p->class_id) {
         case JS_CLASS_C_FUNCTION:
+        case JS_CLASS_FINALIZATION_REGISTRY:        /* may have any number of entries */
             return false;
         case JS_CLASS_ARRAY:
             return !JS_ARR_GENERIC(p) || js_array_held(p) <= GCL_BIG;
@@ -371,8 +372,8 @@ static void gcl_search(JSRuntime *rt)
     rt->gcl.st_dead += dead;
     t = js_cycles() - t;
     /* half a piece is for the next search */
-    if (rt->gcl.n >= limit) {
-        uint64_t k = (uint64_t)limit * (rt->gcp.slice / 2) / (t + 1);
+    if (rt->gcl.n >= limit || t > rt->gcp.slice) {
+        uint64_t k = (uint64_t)(rt->gcl.n < 500 ? 500 : rt->gcl.n) * (rt->gcp.slice / 2) / (t + 1);
 
         rt->gcl.limit = k < limit / 2 ? limit / 2 : k > limit * 2 ? limit * 2 : (uint32_t)k;
         if (rt->gcl.limit < 1000)
