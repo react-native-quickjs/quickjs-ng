@@ -3064,6 +3064,10 @@ static JSValue jw_func_object(JSContext *ctx, JWFunc *f)
     o->inst = js_dup(JS_MKPTR(JS_TAG_OBJECT, o->own->obj));
     JS_SetOpaque(v, o);
     f->link = JS_VALUE_GET_PTR(v);
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(rt->debug_quiet != NULL))
+        js_quiet_late(rt, o->own->obj, v);
+#endif
     snprintf(buf, sizeof(buf), "%u", f->idx & JWF_IDX);
     name = JS_NewAtom(ctx, buf);
     if (name == JS_ATOM_NULL || js_function_set_properties(ctx, v, name, (int)jw_type_of(f)->np)) {
@@ -4053,6 +4057,10 @@ static JSValue js_wasm_memory_buffer(JSContext *ctx, JSValueConst this_val)
             return b;
         m->refs++;
         m->buffer = b;
+#if JS_ENABLE_DEBUGGER
+        if (unlikely(ctx->rt->debug_quiet != NULL))
+            js_quiet_late(ctx->rt, JS_VALUE_GET_OBJ(this_val), b);
+#endif
     }
     return js_dup(m->buffer);
 }
