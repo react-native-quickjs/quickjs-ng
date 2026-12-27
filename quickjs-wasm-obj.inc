@@ -349,7 +349,7 @@ static JSValue jw_from_any(JSContext *ctx, uint64_t v)
 
 /* ---- what code calls ---- */
 
-static uint64_t jwh_OBJ_NEW(JWInstance *in, uint32_t type, uint32_t n)
+static uint64_t JJ_CC jwh_OBJ_NEW(JWInstance *in, uint32_t type, uint32_t n)
 {
     JWObj *o = jw_obj_new(in->own->ctx, in->own->m->sigs[type], n);
 
@@ -359,7 +359,7 @@ static uint64_t jwh_OBJ_NEW(JWInstance *in, uint32_t type, uint32_t n)
 }
 
 /* `at`: where the field is in the object; `top`: jw_top of its type */
-static void jwh_REF_SET(JWInstance *in, uint64_t obj, uint64_t at, uint64_t v, uint32_t top)
+static void JJ_CC jwh_REF_SET(JWInstance *in, uint64_t obj, uint64_t at, uint64_t v, uint32_t top)
 {
     jw_put_ref(in->own->ctx->rt, top, (uint64_t *)(void *)((uint8_t *)(uintptr_t)obj + at), v);
 }
@@ -373,7 +373,7 @@ static uint8_t *jw_elems(JWInstance *in, const JWObj *o, uint32_t i, uint32_t n)
 }
 
 /* A number with a fraction or a vector is in in->results. */
-static void jwh_ARR_FILL(JWInstance *in, uint64_t obj, uint32_t i, uint64_t v, uint32_t n)
+static void JJ_CC jwh_ARR_FILL(JWInstance *in, uint64_t obj, uint32_t i, uint64_t v, uint32_t n)
 {
     JWObj *o = (JWObj *)(uintptr_t)obj;
     uint8_t *p = jw_elems(in, o, i, n);
@@ -388,7 +388,7 @@ static void jwh_ARR_FILL(JWInstance *in, uint64_t obj, uint32_t i, uint64_t v, u
 }
 
 /* `at`: the first element written, above it the first one read */
-static void jwh_ARR_COPY(JWInstance *in, uint64_t to, uint64_t from, uint64_t at, uint32_t n)
+static void JJ_CC jwh_ARR_COPY(JWInstance *in, uint64_t to, uint64_t from, uint64_t at, uint32_t n)
 {
     JWObj *a = (JWObj *)(uintptr_t)to, *b = (JWObj *)(uintptr_t)from;
     uint8_t *d = jw_elems(in, a, (uint32_t)at, n), *s = jw_elems(in, b, (uint32_t)(at >> 32), n);
@@ -406,7 +406,7 @@ static void jwh_ARR_COPY(JWInstance *in, uint64_t to, uint64_t from, uint64_t at
 }
 
 /* `at`: the first element, above it the first byte or item of the segment */
-static void jwh_ARR_DATA(JWInstance *in, uint64_t obj, uint32_t seg, uint64_t at, uint32_t n)
+static void JJ_CC jwh_ARR_DATA(JWInstance *in, uint64_t obj, uint32_t seg, uint64_t at, uint32_t n)
 {
     const JWModule *m = in->own->m;
     JWObj *o = (JWObj *)(uintptr_t)obj;
@@ -417,7 +417,7 @@ static void jwh_ARR_DATA(JWInstance *in, uint64_t obj, uint32_t seg, uint64_t at
         jw_trap(in, JWTR_MEMORY);
     memcpy(p, m->bytes + m->datas[seg].off + (at >> 32), size);
 }
-static void jwh_ARR_ELEM(JWInstance *in, uint64_t obj, uint32_t seg, uint64_t at, uint32_t n)
+static void JJ_CC jwh_ARR_ELEM(JWInstance *in, uint64_t obj, uint32_t seg, uint64_t at, uint32_t n)
 {
     const JWElem *e = &in->own->m->elems[seg];
     JWObj *o = (JWObj *)(uintptr_t)obj;
@@ -430,9 +430,9 @@ static void jwh_ARR_ELEM(JWInstance *in, uint64_t obj, uint32_t seg, uint64_t at
         jw_put_ref(in->own->ctx->rt, o->type->v[0], &p[k], jw_item(in, e, (uint32_t)(at >> 32) + k));
 }
 
-static uint32_t jwh_REF_TEST(JWInstance *in, uint64_t v, uint32_t type) { return (uint32_t)jw_is_of(in->own->ctx->rt->wasm, jw_rtype(in->own->m, type), v); }
-static uint64_t jwh_TO_ANY(JWInstance *in, uint64_t v) { return jw_to_any(in->own->ctx->rt, (JSValue)v); }
-static uint64_t jwh_TO_EXTERN(JWInstance *in, uint64_t v)
+static uint32_t JJ_CC jwh_REF_TEST(JWInstance *in, uint64_t v, uint32_t type) { return (uint32_t)jw_is_of(in->own->ctx->rt->wasm, jw_rtype(in->own->m, type), v); }
+static uint64_t JJ_CC jwh_TO_ANY(JWInstance *in, uint64_t v) { return jw_to_any(in->own->ctx->rt, (JSValue)v); }
+static uint64_t JJ_CC jwh_TO_EXTERN(JWInstance *in, uint64_t v)
 {
     JSRuntime *rt = in->own->ctx->rt;
     JSValue r = jw_from_any(in->own->ctx, v);

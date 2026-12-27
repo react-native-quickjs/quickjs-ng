@@ -6,6 +6,12 @@
 #include <string.h>
 #include "../quickjs-embed.h"
 
+#if defined(_WIN32) || (defined(QJS_JIT_TEST_HOST) && QJS_JIT_TEST_HOST && defined(__x86_64__))
+#define FAST_CALLS_OFF 1
+#else
+#define FAST_CALLS_OFF 0
+#endif
+
 static int failed;
 #define CHECK(x) do { if (!(x)) { failed = 1; fprintf(stderr, "embed-mem.c:%d: %s\n", __LINE__, #x); } } while (0)
 
@@ -437,7 +443,8 @@ static void hot(JSContext *ctx, const char *body, double want, bool compiled)
             return;
         }
     }
-    if (compiled && nfast == 0) {
+    /* where C functions are called through a routine that changes the calling convention, there are only ordinary calls */
+    if (compiled && nfast == 0 && !FAST_CALLS_OFF) {
         fprintf(stderr, "%s: the fast entry was never taken\n", body);
         failed = 1;
     }

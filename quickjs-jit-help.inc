@@ -186,7 +186,7 @@ general:
     return JS_CallInternal(ctx, callee, this_obj, JS_UNDEFINED, argc, vc(argv), 0);
 }
 
-static JSValue jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JSValue *w, uint64_t n);
+static JSValue JJ_CC jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JSValue *w, uint64_t n);
 
 #define JIT_APPLY_FEW 32
 #define JIT_APPLY_MANY 512
@@ -236,13 +236,13 @@ static JSValue jit_apply(JSContext *ctx, JSValue f, JSValue this_obj, JSValue ar
 }
 
 /* Does an array binding pattern, or `...`, over an array nobody touched run nothing but the engine's own iterator? */
-static JSValue jh_iter_plain(JSContext *ctx, JSValue none)
+static JSValue JJ_CC jh_iter_plain(JSContext *ctx, JSValue none)
 {
     (void)none;
     return js_bool(js_array_iter_protos_pristine(ctx) && !js_array_iter_return_possible(ctx));
 }
 
-static JSValue jh_apply(JSContext *ctx, JSValue f, JSValue this_obj, JSValue arr, uint64_t magic)
+static JSValue JJ_CC jh_apply(JSContext *ctx, JSValue f, JSValue this_obj, JSValue arr, uint64_t magic)
 {
     JSValue r;
 
@@ -262,7 +262,7 @@ static JSValue jh_apply(JSContext *ctx, JSValue f, JSValue this_obj, JSValue arr
 }
 
 /* `...it` in a list: `arr` has `pos` elements so far. The new number of them. */
-static JSValue jh_append(JSContext *ctx, JSValue arr, JSValue pos, JSValue it)
+static JSValue JJ_CC jh_append(JSContext *ctx, JSValue arr, JSValue pos, JSValue it)
 {
     JSValue sp[3] = { arr, pos, it };
     int r;
@@ -293,7 +293,7 @@ static JSValue jh_append(JSContext *ctx, JSValue arr, JSValue pos, JSValue it)
 }
 
 /* One more element at the end of a list in brackets. */
-static JSValue jh_list_add(JSContext *ctx, JSValue arr, JSValue pos, JSValue v)
+static JSValue JJ_CC jh_list_add(JSContext *ctx, JSValue arr, JSValue pos, JSValue v)
 {
     int r;
 #if !QJS_PACKED_ARRAYS
@@ -321,7 +321,7 @@ static JSValue jh_list_add(JSContext *ctx, JSValue arr, JSValue pos, JSValue v)
 
 #define JIT_SPREAD_MAP 32            /* the most elements of a map or set that an array is made of at once */
 /* `[...it`: the array the list starts with. `more`: how many single elements the list goes on with. */
-static JSValue jh_spread(JSContext *ctx, JSValue it, uint64_t more)
+static JSValue JJ_CC jh_spread(JSContext *ctx, JSValue it, uint64_t more)
 {
     JSObject *p;
     JSValue sp[3];
@@ -369,7 +369,7 @@ static JSValue jh_spread(JSContext *ctx, JSValue it, uint64_t more)
     return jit_out(ctx, sp[0]);
 }
 
-static JSValue jh_call(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n)
+static JSValue JJ_CC jh_call(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n)
 {
     JSValue r;
     JIT_ENTER_W(ctx, w, n, 2, callee, this_obj);
@@ -380,7 +380,7 @@ static JSValue jh_call(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue
 }
 
 /* The elements of a plain array in one of their own, for a sort with a comparator; null when the engine has to do it. */
-static JSValue jh_sort_take(JSContext *ctx, JSValue arr)
+static JSValue JJ_CC jh_sort_take(JSContext *ctx, JSValue arr)
 {
     uint32_t n, i;
     JSValue *v = js_array_sort_elements(ctx, arr, &n), buf[JS_SORT_SMALL], r;
@@ -408,7 +408,7 @@ static JSValue jh_sort_take(JSContext *ctx, JSValue arr)
 /* The operand of a `yield*` whose first `next` is at the place in w[0]; the arguments follow it. When the call makes a generator without a yield,
    its body runs here and the result object of that `next` is given back, or for ~w[0] the value in it, else JS_UNINITIALIZED, and nothing
    was done. Only for a function whose parameters run no code: that would run in the call, at another place than the body. */
-static JSValue jh_delegate(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n)
+static JSValue JJ_CC jh_delegate(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n)
 {
 #ifdef REGVM_DELEGATE_CALL
     JSRegRun *f = ctx->rt->jit_act->f;
@@ -432,16 +432,16 @@ static JSValue jh_delegate(JSContext *ctx, JSValue callee, JSValue this_obj, JSV
 #endif
 }
 
-static JSValue jh_call_native(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n);
-static JSValue jh_re_match(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n);
-static JSValue jh_re_run(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n);
+static JSValue JJ_CC jh_call_native(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n);
+static JSValue JJ_CC jh_re_match(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n);
+static JSValue JJ_CC jh_re_run(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n);
 
 static JSValue jit_re_direct(JSContext *ctx, JSValue callee, JSValue rv, JSValue text, int test);
 
 /* `match`, `test`, `exec` or `replace` with the object of a literal nobody else has: w[0] is its pattern, w[1] its bytecode, w[2] the text or the
    replacement; without a `this_obj` the regexp is the receiver. While RegExp.prototype is as it was made and the other operands are strings, no
    code of the program can get hold of the object, and one serves every time. */
-static JSValue jh_re_lit(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n)
+static JSValue JJ_CC jh_re_lit(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n)
 {
     JSJit *J = ctx->rt->jit;
     const void *fn = (const void *)JS_VALUE_GET_OBJ(callee)->u.cfunc.c_function.generic;
@@ -490,7 +490,7 @@ static JSValue jh_re_lit(JSContext *ctx, JSValue callee, JSValue this_obj, JSVal
 }
 
 /* The flat string of a rope, which holds it from now on; 0: there is none. */
-static uint64_t jh_flat(JSContext *ctx, JSValue v, uint64_t cheap)
+static uint64_t JJ_CC jh_flat(JSContext *ctx, JSValue v, uint64_t cheap)
 {
     JSStringRope *r = JS_VALUE_GET_STRING_ROPE(v);
     JSValue s;
@@ -540,15 +540,15 @@ static struct JitNat *jit_nat_of(JSContext *ctx, JSObject *p)
 #endif
 
 /* The result of a C function called from compiled code, whose count reached zero. */
-static JSValue jh_adopt(JSContext *ctx, JSValue v)
+static JSValue JJ_CC jh_adopt(JSContext *ctx, JSValue v)
 {
     js_drc_zero(ctx->rt, v);
     return v;
 }
 
-static JSValue jh_same_value(JSContext *ctx, JSValue a, JSValue b) { return js_bool(js_same_value(ctx, a, b)); }
+static JSValue JJ_CC jh_same_value(JSContext *ctx, JSValue a, JSValue b) { return js_bool(js_same_value(ctx, a, b)); }
 
-static JSValue jh_call_native(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n)
+static JSValue JJ_CC jh_call_native(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n)
 {
     JSObject *p = JS_VALUE_GET_OBJ(callee);
 #if QJS_JIT_DEBUG && defined(__x86_64__)
@@ -612,7 +612,7 @@ static int jit_re_miss(JSContext *ctx, JSValue re, JSValue text)
 static JSValue jit_re_direct(JSContext *ctx, JSValue callee, JSValue rv, JSValue text, int test);
 
 /* Without the flag g it is `exec` with the operands the other way round. */
-static JSValue jh_re_match(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n)
+static JSValue JJ_CC jh_re_match(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n)
 {
     if (JS_VALUE_GET_TAG(w[0]) == JS_TAG_OBJECT && ctx->re_snap_n && js_regexp_fast(ctx, w[0]) &&
         !(lre_get_flags(str8(JS_VALUE_GET_OBJ(w[0])->u.regexp.bytecode)) & LRE_FLAG_GLOBAL)) {
@@ -775,7 +775,7 @@ static __attribute__((noinline)) JSValue jit_re_run(JSContext *ctx, JSValue call
 
 /* A tokenizer tries its patterns in turn at one position, and most of the calls end at the first character, which cannot start a match. That is
    found out here with nothing saved on the stack; every other call goes on in jit_re_run. */
-static JSValue jh_re_run(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n)
+static JSValue JJ_CC jh_re_run(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n)
 {
     JSValue *li;
 
@@ -810,7 +810,7 @@ static JSValue jit_arguments(JSContext *ctx, int argc, JSValue *argv, JSValue ca
     return JS_VALUE_GET_PTR(callee) == NULL ? js_build_arguments(ctx, argc, vc(argv)) : js_build_own_arguments(ctx, argc, vc(argv), callee);
 }
 
-static JSValue jh_args_from(JSContext *ctx, JSValue callee, uint64_t u1, JSValue *w, uint64_t n)
+static JSValue JJ_CC jh_args_from(JSContext *ctx, JSValue callee, uint64_t u1, JSValue *w, uint64_t n)
 {
     JSValue r;
     JSJitVals h = { ctx->rt->jit->vals, w, (uint32_t)n };
@@ -823,7 +823,7 @@ static JSValue jh_args_from(JSContext *ctx, JSValue callee, uint64_t u1, JSValue
 }
 
 /* The array of a rest parameter; a `first` past all arguments: the `arguments` object. */
-static JSValue jh_rest_param(JSContext *ctx, uint64_t first, JSValue callee)
+static JSValue JJ_CC jh_rest_param(JSContext *ctx, uint64_t first, JSValue callee)
 {
     const JSJitAct *a = ctx->rt->jit_act;
     int n = a->argc - (int)first;
@@ -840,14 +840,14 @@ static JSValue jh_rest_param(JSContext *ctx, uint64_t first, JSValue callee)
 
 /* `callee` called with what the function compiled was passed. */
 /* What `constructor(...args) { super(...args) }` does, the constructor of a class that has none written. */
-static JSValue jh_construct_passed(JSContext *ctx, JSValue callee, JSValue nt)
+static JSValue JJ_CC jh_construct_passed(JSContext *ctx, JSValue callee, JSValue nt)
 {
     const JSJitAct *a = ctx->rt->jit_act;
 
     return jh_construct(ctx, callee, nt, a->argv, (uint64_t)a->argc);
 }
 
-static JSValue jh_call_passed(JSContext *ctx, JSValue callee, JSValue this_obj)
+static JSValue JJ_CC jh_call_passed(JSContext *ctx, JSValue callee, JSValue this_obj)
 {
     const JSJitAct *a = ctx->rt->jit_act;
 
@@ -855,13 +855,13 @@ static JSValue jh_call_passed(JSContext *ctx, JSValue callee, JSValue this_obj)
 }
 
 /* The entry every function has that is called directly and has no code: exactly the declared arguments. */
-static JSValue jh_call_stub(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *argv)
+static JSValue JJ_CC jh_call_stub(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *argv)
 {
     return jh_call(ctx, callee, this_obj, argv, JS_VALUE_GET_OBJ(callee)->u.func.function_bytecode->arg_count);
 }
 
 /* The same of a class constructor, which only `new` gets to: `this_obj` is the instance. */
-static JSValue jh_ctor_stub(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *argv)
+static JSValue JJ_CC jh_ctor_stub(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *argv)
 {
     JSObject *co = JS_VALUE_GET_OBJ(callee);
     JSFunctionBytecode *b = co->u.func.function_bytecode;
@@ -888,7 +888,7 @@ static JSValue jh_ctor_stub(JSContext *ctx, JSValue callee, JSValue this_obj, JS
     return jit_out(ctx, r);
 }
 
-static int32_t jh_f64_wrap(double d);
+static int32_t JJ_CC jh_f64_wrap(double d);
 
 /* An index argument of `slice`, of an array of `n` elements. 0: it is no small number. */
 static int jit_rel_index(JSValue v, uint32_t n, uint32_t *k)
@@ -912,7 +912,7 @@ static int jit_rel_index(JSValue v, uint32_t n, uint32_t *k)
     return 1;
 }
 
-static JSValue jh_slice(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
+static JSValue JJ_CC jh_slice(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
 {
     JSObject *p = jit_plain_array(ctx, this_obj);
     uint32_t n, a = 0, e;
@@ -928,7 +928,7 @@ static JSValue jh_slice(JSContext *ctx, JSValue callee, JSValue this_obj, JSValu
 }
 
 /* indexOf(x) and includes(x) of an array: nearly all strings of another length or another first character are not looked at further. */
-static JSValue jh_index_of(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
+static JSValue JJ_CC jh_index_of(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
 {
     JSObject *p = JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(this_obj) : NULL;
     const JSValue *v;
@@ -1008,7 +1008,7 @@ static int jit_cut(JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc, 
     return 1;
 }
 
-static JSValue jh_substr(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
+static JSValue JJ_CC jh_substr(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
 {
     int a, b;
 
@@ -1019,7 +1019,7 @@ static JSValue jh_substr(JSContext *ctx, JSValue callee, JSValue this_obj, JSVal
 
 /* The same for a result that is only appended to a string, by the very next thing that runs (short_cuts): no string is made. The slice that stands for
    it belongs to the runtime and does not count the string it lies in. */
-static JSValue jh_substr_here(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
+static JSValue JJ_CC jh_substr_here(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
 {
     JSJit *J = ctx->rt->jit;
     JSString *p, *q = J->cut;
@@ -1055,7 +1055,7 @@ static JSValue jh_substr_here(JSContext *ctx, JSValue callee, JSValue this_obj, 
 }
 
 /* includes, startsWith, endsWith and the two searches for a place: one string in another, both of one block */
-static JSValue jh_str_has(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
+static JSValue JJ_CC jh_str_has(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
 {
     const JSObject *c = JS_VALUE_GET_OBJ(callee);
     JSString *p, *q;
@@ -1106,13 +1106,13 @@ static JSValue jh_str_has(JSContext *ctx, JSValue callee, JSValue this_obj, JSVa
 }
 
 /* May a for-of over this string count through it? */
-static JSValue jh_str_cursor(JSContext *ctx, JSValue none)
+static JSValue JJ_CC jh_str_cursor(JSContext *ctx, JSValue none)
 {
     (void)none;
     return js_bool(js_string_iteration_pristine(ctx));
 }
 
-static JSValue jh_shift(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
+static JSValue JJ_CC jh_shift(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
 {
     JSObject *p = JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(this_obj) : NULL;
 
@@ -1125,7 +1125,7 @@ static JSValue jh_shift(JSContext *ctx, JSValue callee, JSValue this_obj, JSValu
 }
 
 /* parseInt(x): the text of a double between 1e-6 and 1e21 has no exponent, so what is parsed is its whole part, with the sign. */
-static JSValue jh_parse_int(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
+static JSValue JJ_CC jh_parse_int(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
 {
     if (JS_VALUE_GET_TAG(w[0]) == JS_TAG_INT)
         return w[0];
@@ -1141,7 +1141,7 @@ static JSValue jh_parse_int(JSContext *ctx, JSValue callee, JSValue this_obj, JS
 }
 
 /* splice(start, count): the elements taken out, as an array. */
-static JSValue jh_splice(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
+static JSValue JJ_CC jh_splice(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
 {
     JSObject *p = jit_plain_array(ctx, this_obj);
     uint32_t n, a, d, k;
@@ -1167,7 +1167,7 @@ static JSValue jh_splice(JSContext *ctx, JSValue callee, JSValue this_obj, JSVal
     return jit_out(ctx, r);
 }
 
-static JSValue jh_concat(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
+static JSValue JJ_CC jh_concat(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
 {
     JSObject *p = jit_plain_array(ctx, this_obj);
     uint64_t n, k, m;
@@ -1258,7 +1258,7 @@ static JSValue jit_typed_from(JSContext *ctx, JSValue callee, JSValue arg)
     return r;
 }
 
-static JSValue jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JSValue *w, uint64_t n)
+static JSValue JJ_CC jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JSValue *w, uint64_t n)
 {
     JSRuntime *rt = ctx->rt;
     JSValue r = JS_UNINITIALIZED;
@@ -1314,7 +1314,7 @@ static JSValue jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JSValue 
 }
 
 /* `callee`, the engine's Array of this realm, called with one value that may be a length. */
-static JSValue jh_new_array(JSContext *ctx, JSValue callee, JSValue v)
+static JSValue JJ_CC jh_new_array(JSContext *ctx, JSValue callee, JSValue v)
 {
     JSValueConst a = v;
     JSValue r;
@@ -1352,7 +1352,7 @@ static inline __attribute__((always_inline)) JSMapRecord *jit_map_find(JSContext
     return map_find_record(ctx, s, map_normalize_key_const(ctx, key));
 }
 
-static JSValue jh_map_get(JSContext *ctx, JSValue m, JSValue key, JSValue callee)
+static JSValue JJ_CC jh_map_get(JSContext *ctx, JSValue m, JSValue key, JSValue callee)
 {
     int magic = JS_VALUE_GET_OBJ(callee)->u.cfunc.magic;
     JSValueConst a = key;
@@ -1383,7 +1383,7 @@ static bool jit_is_has_own(JSValue f)
 }
 
 /* o.hasOwnProperty(key), which is `f` as far as anybody has seen */
-static JSValue jh_has_own(JSContext *ctx, JSValue o, JSValue key, JSValue f)
+static JSValue JJ_CC jh_has_own(JSContext *ctx, JSValue o, JSValue key, JSValue f)
 {
     JSValue r;
 
@@ -1407,7 +1407,7 @@ static JSValue jh_has_own(JSContext *ctx, JSValue o, JSValue key, JSValue f)
 }
 
 /* Object.hasOwn(o, key), which is `f` */
-static JSValue jh_has_own_of(JSContext *ctx, JSValue o, JSValue key, JSValue f)
+static JSValue JJ_CC jh_has_own_of(JSContext *ctx, JSValue o, JSValue key, JSValue f)
 {
     int k = js_has_own_atom_key(ctx, o, key);
     JSValue r, a[2] = { o, key };
@@ -1421,7 +1421,7 @@ static JSValue jh_has_own_of(JSContext *ctx, JSValue o, JSValue key, JSValue f)
     return jit_out(ctx, r);
 }
 
-static JSValue jh_map_has(JSContext *ctx, JSValue m, JSValue key, JSValue callee)
+static JSValue JJ_CC jh_map_has(JSContext *ctx, JSValue m, JSValue key, JSValue callee)
 {
     int magic = JS_VALUE_GET_OBJ(callee)->u.cfunc.magic;
     JSValueConst a = key;
@@ -1446,7 +1446,7 @@ static JSValue jh_map_has(JSContext *ctx, JSValue m, JSValue key, JSValue callee
 
 /* The character at `i`, which is inside `s`, together with the other half of a pair. */
 /* Number.isInteger and the like of a value that is no int: `what` is the builtin's JI_ number. Runs nothing. */
-static JSValue jh_num_is(JSContext *ctx, JSValue v, JSValue which)
+static JSValue JJ_CC jh_num_is(JSContext *ctx, JSValue v, JSValue which)
 {
     int what = JS_VALUE_GET_INT(which);
     double d;
@@ -1465,7 +1465,7 @@ static JSValue jh_num_is(JSContext *ctx, JSValue v, JSValue which)
     }
 }
 
-static JSValue jh_code_point(JSContext *ctx, JSValue s, JSValue i)
+static JSValue JJ_CC jh_code_point(JSContext *ctx, JSValue s, JSValue i)
 {
     JSString *p = JS_VALUE_GET_STRING(s);
     int k = JS_VALUE_GET_INT(i), c = string_get(p, k), d;
@@ -1477,7 +1477,7 @@ static JSValue jh_code_point(JSContext *ctx, JSValue s, JSValue i)
 }
 
 /* The next character of a for-of over a string, which can be two units: its length is how far the index goes. */
-static JSValue jh_str_step(JSContext *ctx, JSValue s, JSValue i)
+static JSValue JJ_CC jh_str_step(JSContext *ctx, JSValue s, JSValue i)
 {
     JSString *p = JS_VALUE_GET_STRING(s);
     int k = JS_VALUE_GET_INT(i), at = k;
@@ -1487,7 +1487,7 @@ static JSValue jh_str_step(JSContext *ctx, JSValue s, JSValue i)
 }
 
 /* BigInt.asUintN or, from bit 8 of `how`, asIntN, with `how & 255` bits, of a value that may be anything. */
-static JSValue jh_big_as(JSContext *ctx, JSValue v, uint64_t how)
+static JSValue JJ_CC jh_big_as(JSContext *ctx, JSValue v, uint64_t how)
 {
     JSValue r, a[2] = { js_int32((int32_t)(how & 255)), v };
 
@@ -1504,15 +1504,15 @@ static JSValue jh_big_as(JSContext *ctx, JSValue v, uint64_t how)
 
 #if QJS_EMBED
 /* What an entry with C types returned, as a value: a pointer, or a 64-bit integer that is a BigInt. */
-static JSValue jh_fast_box(JSContext *ctx, uint64_t v, uint64_t type)
+static JSValue JJ_CC jh_fast_box(JSContext *ctx, uint64_t v, uint64_t type)
 {
     return jit_out(ctx, type == JFT_PTR ? JS_NewHostData(ctx, (void *)(uintptr_t)v, JS_NULL) : type == JFT_I64 ? JS_NewBigInt64(ctx, (int64_t)v) : JS_NewBigUint64(ctx, v));
 }
 #endif
 
-static JSValue jh_empty_str(JSContext *ctx, JSValue s) { (void)s; return jit_out(ctx, js_empty_string(ctx->rt)); }
+static JSValue JJ_CC jh_empty_str(JSContext *ctx, JSValue s) { (void)s; return jit_out(ctx, js_empty_string(ctx->rt)); }
 
-static JSValue jh_create_this(JSContext *ctx, JSValue ctor)
+static JSValue JJ_CC jh_create_this(JSContext *ctx, JSValue ctor)
 {
     JSValue r;
     JIT_ENTER(ctx, 1, ctor);
@@ -1523,7 +1523,7 @@ static JSValue jh_create_this(JSContext *ctx, JSValue ctor)
     return jit_out(ctx, r);
 }
 
-static JSValue jh_ctor_done(JSContext *ctx, JSValue obj, JSValue ret)
+static JSValue JJ_CC jh_ctor_done(JSContext *ctx, JSValue obj, JSValue ret)
 {
     (void)ctx;
     return JS_VALUE_GET_TAG(ret) == JS_TAG_OBJECT ? ret : obj;
@@ -1753,7 +1753,7 @@ static JSValue jit_pair_note(JSRuntime *rt, JSJitPair *e, JSString *a, JSString 
     return r;
 }
 
-static JSValue jh_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
+static JSValue JJ_CC jh_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
 {
     JSValue r;
     double x, y;
@@ -1807,7 +1807,7 @@ static JSValue jh_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
 static inline JSAtom jit_key_atom(JSContext *ctx, JSValue k);
 static inline bool jit_is_proxy(JSValue o);
 static JSValue jit_proxy_has(JSContext *ctx, JSValue o, JSAtom atom);
-static JSValue jh_in(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
+static JSValue JJ_CC jh_in(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
 {
     int e;
 
@@ -1839,7 +1839,7 @@ static JSValue jh_in(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
  * a + b in a loop where nothing else can name the string `a` (grow_strings). The string made in the last turn is made longer when there is room behind
  * its characters and no object holds it: a short one has them in itself, a longer one is a slice that ends where its buffer does. `sub` is REG_BIN_ADD.
  */
-static JSValue jh_str_add(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
+static JSValue JJ_CC jh_str_add(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
 {
     JSString *cut = ctx->rt->jit->cut;
     JSValue r;
@@ -1939,7 +1939,7 @@ static JSValue jh_str_add(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
 }
 
 /* The value such a loop begins with: something else may name it, so it stays as it is. */
-static JSValue jh_str_keep(JSContext *ctx, JSValue v)
+static JSValue JJ_CC jh_str_keep(JSContext *ctx, JSValue v)
 {
     (void)ctx;
     if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING) {
@@ -2046,22 +2046,22 @@ one_by_one:
         return r;
     }
 }
-static JSValue jh_join3(JSContext *ctx, JSValue a, JSValue b, JSValue c) { JSValue v[] = { a, b, c }; return jit_join(ctx, v, 3); }
-static JSValue jh_join4(JSContext *ctx, JSValue a, JSValue b, JSValue c, JSValue d) { JSValue v[] = { a, b, c, d }; return jit_join(ctx, v, 4); }
-static JSValue jh_joinn(JSContext *ctx, uint64_t u0, uint64_t u1, JSValue *w, uint64_t n)
+static JSValue JJ_CC jh_join3(JSContext *ctx, JSValue a, JSValue b, JSValue c) { JSValue v[] = { a, b, c }; return jit_join(ctx, v, 3); }
+static JSValue JJ_CC jh_join4(JSContext *ctx, JSValue a, JSValue b, JSValue c, JSValue d) { JSValue v[] = { a, b, c, d }; return jit_join(ctx, v, 4); }
+static JSValue JJ_CC jh_joinn(JSContext *ctx, uint64_t u0, uint64_t u1, JSValue *w, uint64_t n)
 {
     (void)u0;
     (void)u1;
     return jit_join(ctx, w, (int)n);
 }
-static JSValue jh_join5(JSContext *ctx, JSValue a, JSValue b, JSValue c, JSValue d, JSValue e)
+static JSValue JJ_CC jh_join5(JSContext *ctx, JSValue a, JSValue b, JSValue c, JSValue d, JSValue e)
 {
     JSValue v[] = { a, b, c, d, e };
 
     return jit_join(ctx, v, 5);
 }
 
-static JSValue jh_unary(JSContext *ctx, JSValue a, uint64_t sub)
+static JSValue JJ_CC jh_unary(JSContext *ctx, JSValue a, uint64_t sub)
 {
     JSValue r;
     int e;
@@ -2088,9 +2088,9 @@ static int jit_str_order(JSString *a, JSString *b)
     }
 }
 
-static int jh_leq(JSContext *ctx, JSValue a, JSValue b, uint64_t inv);
+static int JJ_CC jh_leq(JSContext *ctx, JSValue a, JSValue b, uint64_t inv);
 
-static JSValue jh_compare(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
+static JSValue JJ_CC jh_compare(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
 {
     int r, op = (int)(sub & ~(uint64_t)REG_CMP_INVERT);
 
@@ -2126,8 +2126,8 @@ static JSValue jh_compare(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
     return unlikely(r < 0) ? JS_EXCEPTION : js_bool(r);
 }
 
-static int jh_truthy(JSContext *ctx, JSValue v) { return JS_ToBool(ctx, v); }
-static int jh_seq(JSContext *ctx, JSValue a, JSValue b, uint64_t inv)
+static int JJ_CC jh_truthy(JSContext *ctx, JSValue v) { return JS_ToBool(ctx, v); }
+static int JJ_CC jh_seq(JSContext *ctx, JSValue a, JSValue b, uint64_t inv)
 {
     if (JS_VALUE_GET_TAG(a) == JS_TAG_STRING && JS_VALUE_GET_TAG(b) == JS_TAG_STRING)
         return js_string_eq(JS_VALUE_GET_STRING(a), JS_VALUE_GET_STRING(b)) != (inv != 0);
@@ -2137,7 +2137,7 @@ static int jh_seq(JSContext *ctx, JSValue a, JSValue b, uint64_t inv)
 static inline int jit_is_text(JSValue v) { return JS_VALUE_GET_TAG(v) == JS_TAG_STRING || JS_VALUE_GET_TAG(v) == JS_TAG_STRING_ROPE; }
 
 /* a == b for the pairs whose comparison neither runs code nor converts anything; 2 for the others. */
-static int jh_leq(JSContext *ctx, JSValue a, JSValue b, uint64_t inv)
+static int JJ_CC jh_leq(JSContext *ctx, JSValue a, JSValue b, uint64_t inv)
 {
     int e, t = JS_VALUE_GET_TAG(a);
 
@@ -2152,14 +2152,14 @@ static int jh_leq(JSContext *ctx, JSValue a, JSValue b, uint64_t inv)
     return e != (inv != 0);
 }
 
-static int jh_typeof_is(JSContext *ctx, JSValue v, uint64_t kind)
+static int JJ_CC jh_typeof_is(JSContext *ctx, JSValue v, uint64_t kind)
 {
     static const JSAtom at[TO_COUNT] = { JS_ATOM_number, JS_ATOM_string, JS_ATOM_undefined, JS_ATOM_object, JS_ATOM_function,
                                          JS_ATOM_boolean, JS_ATOM_symbol, JS_ATOM_bigint };
     return (js_operator_typeof(ctx, v) == (int)at[kind & 0xff]) != (int)(kind >> 8);
 }
 
-static JSValue jh_typeof(JSContext *ctx, JSValue v) { return jit_out(ctx, JS_AtomToString(ctx, js_operator_typeof(ctx, v))); }
+static JSValue JJ_CC jh_typeof(JSContext *ctx, JSValue v) { return jit_out(ctx, JS_AtomToString(ctx, js_operator_typeof(ctx, v))); }
 
 /* ---- properties ---- */
 
@@ -2299,7 +2299,7 @@ static JSValue jit_proxy_has(JSContext *ctx, JSValue o, JSAtom atom)
     return unlikely(k < 0) ? JS_EXCEPTION : js_bool(k);
 }
 
-static JSValue jh_get_field(JSContext *ctx, JSValue o, uint64_t atom, JSFunctionBytecode *b, uint64_t site)
+static JSValue JJ_CC jh_get_field(JSContext *ctx, JSValue o, uint64_t atom, JSFunctionBytecode *b, uint64_t site)
 {
     JSRegPIC *pic = b->regvm_pic;
     JSValue r;
@@ -2471,7 +2471,7 @@ static inline __attribute__((always_inline)) int jit_put_name(JSContext *ctx, JS
     return 0;
 }
 
-static JSValue jh_put_field(JSContext *ctx, JSValue o, JSValue v, uint64_t atom, JSFunctionBytecode *b, uint64_t site)
+static JSValue JJ_CC jh_put_field(JSContext *ctx, JSValue o, JSValue v, uint64_t atom, JSFunctionBytecode *b, uint64_t site)
 {
     JSRegPIC *pic = b != NULL ? b->regvm_pic : NULL;
     JSRuntime *rt = ctx->rt;
@@ -2537,7 +2537,7 @@ static JSValue jh_put_field(JSContext *ctx, JSValue o, JSValue v, uint64_t atom,
 }
 
 /* The receiver has the shape before the addition: give it the next shape and the new property's value. */
-static JSValue jh_add_slot(JSContext *ctx, JSValue o, JSValue v, JSShape *nsh, uint64_t off)
+static JSValue JJ_CC jh_add_slot(JSContext *ctx, JSValue o, JSValue v, JSShape *nsh, uint64_t off)
 {
     JSObject *p = JS_VALUE_GET_OBJ(o);
     int r;
@@ -2561,7 +2561,7 @@ static JSValue jh_add_slot(JSContext *ctx, JSValue o, JSValue v, JSShape *nsh, u
 }
 
 /* The same for `n` fields at once: `nsh` is the shape after the last. */
-static JSValue jh_add_run(JSContext *ctx, JSValue o, JSShape *nsh, JSValue *w, uint64_t n)
+static JSValue JJ_CC jh_add_run(JSContext *ctx, JSValue o, JSShape *nsh, JSValue *w, uint64_t n)
 {
     JSObject *p = JS_VALUE_GET_OBJ(o);
     JSShape *osh = p->shape;
@@ -2664,7 +2664,7 @@ static int jit_plain_chain(const JSObject *p)
     return p == NULL;
 }
 
-static JSValue jh_get_elem(JSContext *ctx, JSValue o, JSValue k)
+static JSValue JJ_CC jh_get_elem(JSContext *ctx, JSValue o, JSValue k)
 {
     JSValue r;
 
@@ -2749,7 +2749,7 @@ static inline int jit_array_end(JSContext *ctx, JSObject *p)
            (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) >= p->u.array.count && p->u.array.count < INT32_MAX;
 }
 
-static JSValue jh_put_elem(JSContext *ctx, JSValue o, JSValue k, JSValue v)
+static JSValue JJ_CC jh_put_elem(JSContext *ctx, JSValue o, JSValue k, JSValue v)
 {
     int r;
 
@@ -2802,7 +2802,7 @@ static JSValue jh_put_elem(JSContext *ctx, JSValue o, JSValue k, JSValue v)
 }
 
 /* `o[k]` where `k` was a name before. */
-static JSValue jh_get_named(JSContext *ctx, JSValue o, JSValue k)
+static JSValue JJ_CC jh_get_named(JSContext *ctx, JSValue o, JSValue k)
 {
     JSRuntime *rt = ctx->rt;
 
@@ -2824,7 +2824,7 @@ static JSValue jh_get_named(JSContext *ctx, JSValue o, JSValue k)
     return jh_get_elem(ctx, o, k);
 }
 
-static JSValue jh_put_named(JSContext *ctx, JSValue o, JSValue k, JSValue v)
+static JSValue JJ_CC jh_put_named(JSContext *ctx, JSValue o, JSValue k, JSValue v)
 {
     if (likely(JS_VALUE_GET_TAG(k) == JS_TAG_STRING && JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT)) {
         JSString *ks = JS_VALUE_GET_STRING(k);
@@ -2842,7 +2842,7 @@ static JSValue jh_put_named(JSContext *ctx, JSValue o, JSValue k, JSValue v)
     return jh_put_elem(ctx, o, k, v);
 }
 
-static JSValue jh_get_length(JSContext *ctx, JSValue o)
+static JSValue JJ_CC jh_get_length(JSContext *ctx, JSValue o)
 {
     JSValue r;
 
@@ -2867,7 +2867,7 @@ static JSValue jh_get_length(JSContext *ctx, JSValue o)
     return jit_out(ctx, r);
 }
 
-static JSValue jh_get_global(JSContext *ctx, uint64_t atom, uint64_t throwing)
+static JSValue JJ_CC jh_get_global(JSContext *ctx, uint64_t atom, uint64_t throwing)
 {
     JSValue r;
 
@@ -2876,7 +2876,7 @@ static JSValue jh_get_global(JSContext *ctx, uint64_t atom, uint64_t throwing)
     return jit_out(ctx, r);
 }
 
-static JSValue jh_put_global(JSContext *ctx, JSValue v, uint64_t a, uint64_t init, JSFunctionBytecode *b)
+static JSValue JJ_CC jh_put_global(JSContext *ctx, JSValue v, uint64_t a, uint64_t init, JSFunctionBytecode *b)
 {
     JSAtom atom = (JSAtom)a;
     int r;
@@ -2916,7 +2916,7 @@ static JSValue jh_put_global(JSContext *ctx, JSValue v, uint64_t a, uint64_t ini
     return unlikely(r < 0) ? JS_EXCEPTION : JS_UNDEFINED;
 }
 
-static JSValue jh_define_field(JSContext *ctx, JSValue o, JSValue v, uint64_t atom)
+static JSValue JJ_CC jh_define_field(JSContext *ctx, JSValue o, JSValue v, uint64_t atom)
 {
     int r;
     JIT_ENTER(ctx, 2, o, v);
@@ -2926,7 +2926,7 @@ static JSValue jh_define_field(JSContext *ctx, JSValue o, JSValue v, uint64_t at
     return unlikely(r < 0) ? JS_EXCEPTION : JS_UNDEFINED;
 }
 
-static JSValue jh_define_private(JSContext *ctx, JSValue o, JSValue v, JSValue k)
+static JSValue JJ_CC jh_define_private(JSContext *ctx, JSValue o, JSValue v, JSValue k)
 {
     int r;
     JIT_ENTER(ctx, 3, o, v, k);
@@ -2937,7 +2937,7 @@ static JSValue jh_define_private(JSContext *ctx, JSValue o, JSValue v, JSValue k
 }
 
 /* The class fields of a new instance: at once when its initializer only defines constants and the shape was met before. */
-static JSValue jh_init_fields(JSContext *ctx, JSValue func, JSValue o)
+static JSValue JJ_CC jh_init_fields(JSContext *ctx, JSValue func, JSValue o)
 {
     JSFunctionBytecode *b = jit_bc_of(func);
     JSObject *p = JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(o) : NULL;
@@ -2960,7 +2960,7 @@ static JSValue jh_init_fields(JSContext *ctx, JSValue func, JSValue o)
     return unlikely(k < 0) ? JS_EXCEPTION : JS_UNDEFINED;
 }
 
-static JSValue jh_delete(JSContext *ctx, JSValue o, JSValue k)
+static JSValue JJ_CC jh_delete(JSContext *ctx, JSValue o, JSValue k)
 {
     int r = -1;
     JSAtom atom;
@@ -2975,12 +2975,12 @@ static JSValue jh_delete(JSContext *ctx, JSValue o, JSValue k)
     return unlikely(r < 0) ? JS_EXCEPTION : js_bool(r);
 }
 
-static JSValue jh_to_object(JSContext *ctx, JSValue v)
+static JSValue JJ_CC jh_to_object(JSContext *ctx, JSValue v)
 {
     return JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT ? v : jit_out(ctx, JS_ToObject(ctx, v));
 }
 
-static JSValue jh_to_propkey(JSContext *ctx, JSValue v)
+static JSValue JJ_CC jh_to_propkey(JSContext *ctx, JSValue v)
 {
     int tag = JS_VALUE_GET_TAG(v);
     JSValue r;
@@ -2997,7 +2997,7 @@ static JSValue jh_to_propkey(JSContext *ctx, JSValue v)
 }
 
 /* `this` of a function that is not strict. */
-static JSValue jh_this(JSContext *ctx, JSValue v)
+static JSValue JJ_CC jh_this(JSContext *ctx, JSValue v)
 {
     int tag = JS_VALUE_GET_TAG(v);
 
@@ -3006,11 +3006,11 @@ static JSValue jh_this(JSContext *ctx, JSValue v)
     return jh_to_object(ctx, v);
 }
 
-static JSValue jh_throw(JSContext *ctx, JSValue v) { return JS_Throw(ctx, js_dup(v)); }
+static JSValue JJ_CC jh_throw(JSContext *ctx, JSValue v) { return JS_Throw(ctx, js_dup(v)); }
 
 /* ---- private names ---- */
 
-static JSValue jh_get_private(JSContext *ctx, JSValue o, JSValue k)
+static JSValue JJ_CC jh_get_private(JSContext *ctx, JSValue o, JSValue k)
 {
     if (likely(JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(k) == JS_TAG_SYMBOL)) {
         JSProperty *pr = js_priv_probe(ctx->rt, JS_VALUE_GET_OBJ(o), js_symbol_to_atom(ctx, k));
@@ -3021,12 +3021,12 @@ static JSValue jh_get_private(JSContext *ctx, JSValue o, JSValue k)
     return jit_out(ctx, JS_GetPrivateField(ctx, o, k));
 }
 
-static JSValue jh_put_private(JSContext *ctx, JSValue o, JSValue v, JSValue k)
+static JSValue JJ_CC jh_put_private(JSContext *ctx, JSValue o, JSValue v, JSValue k)
 {
     return unlikely(JS_SetPrivateField(ctx, o, k, js_dup(v)) < 0) ? JS_EXCEPTION : JS_UNDEFINED;
 }
 
-static JSValue jh_check_brand(JSContext *ctx, JSValue o, JSValue func)
+static JSValue JJ_CC jh_check_brand(JSContext *ctx, JSValue o, JSValue func)
 {
     int r = JS_CheckBrand(ctx, o, func);
 
@@ -3041,7 +3041,7 @@ static JSValue jh_check_brand(JSContext *ctx, JSValue o, JSValue func)
 /* ---- making things ---- */
 
 /* An empty object. Each place that makes one has a nursery record of its own, which also says how much room those before it needed. */
-static JSValue jh_new_object(JSContext *ctx, uint64_t place)
+static JSValue JJ_CC jh_new_object(JSContext *ctx, uint64_t place)
 {
     uint16_t *slot = &ctx->rt->jit->objsite[place % countof(ctx->rt->jit->objsite)];
     YNursery *yn = ctx->rt->nursery;
@@ -3077,7 +3077,7 @@ static inline void jit_undef(JSValue *v, uint32_t n)
 /* An object of a known shape from the values of its fields. */
 /* `cap`: the fields to make room for in the object itself */
 static_assert(sizeof(JSProperty) == sizeof(JSValue), "the fields of an object are copied as an array of values");
-static JSValue jh_new_filled(JSContext *ctx, JSShape *sh, uint64_t cap, JSValue *w, uint64_t n)
+static JSValue JJ_CC jh_new_filled(JSContext *ctx, JSShape *sh, uint64_t cap, JSValue *w, uint64_t n)
 {
     JSRuntime *rt = ctx->rt;
     JSValue r;
@@ -3124,7 +3124,7 @@ static JSValue jh_new_filled(JSContext *ctx, JSShape *sh, uint64_t cap, JSValue 
 }
 
 /* An array of the values at `w`, with room for `more`. */
-static JSValue jh_array_from(JSContext *ctx, uint64_t u0, uint64_t more, JSValue *w, uint64_t n)
+static JSValue JJ_CC jh_array_from(JSContext *ctx, uint64_t u0, uint64_t more, JSValue *w, uint64_t n)
 {
     JSValue r = JS_UNINITIALIZED;
     JSJitVals h = { ctx->rt->jit->vals, w, (uint32_t)n };
@@ -3142,7 +3142,7 @@ static JSValue jh_array_from(JSContext *ctx, uint64_t u0, uint64_t more, JSValue
     return jit_out(ctx, r);
 }
 
-static JSValue jh_template(JSContext *ctx, JSFunctionBytecode *b, uint64_t index)
+static JSValue JJ_CC jh_template(JSContext *ctx, JSFunctionBytecode *b, uint64_t index)
 {
     JSValue r;
 
@@ -3151,7 +3151,7 @@ static JSValue jh_template(JSContext *ctx, JSFunctionBytecode *b, uint64_t index
     return jit_out(ctx, r);
 }
 
-static JSValue jh_object_fill(JSContext *ctx, JSValue o, uint64_t raw, JSValue *w, uint64_t n)
+static JSValue JJ_CC jh_object_fill(JSContext *ctx, JSValue o, uint64_t raw, JSValue *w, uint64_t n)
 {
     JSFunctionBytecode *b = (JSFunctionBytecode *)(uintptr_t)(raw & 0xffffffffffff);
     int r;
@@ -3163,7 +3163,7 @@ static JSValue jh_object_fill(JSContext *ctx, JSValue o, uint64_t raw, JSValue *
 }
 
 /* A constant that is an atom: its string. */
-static JSValue jh_atom_const(JSContext *ctx, uint64_t atom, JSFunctionBytecode *b)
+static JSValue JJ_CC jh_atom_const(JSContext *ctx, uint64_t atom, JSFunctionBytecode *b)
 {
     (void)b;
     if (likely(!__JS_AtomIsTaggedInt((JSAtom)atom))) {
@@ -3175,16 +3175,16 @@ static JSValue jh_atom_const(JSContext *ctx, uint64_t atom, JSFunctionBytecode *
     return jit_out(ctx, JS_AtomToValue(ctx, (JSAtom)atom));
 }
 
-static JSValue jh_const_array(JSContext *ctx, JSValue v) { return jit_out(ctx, regvm_array_from_const(ctx, v)); }
+static JSValue JJ_CC jh_const_array(JSContext *ctx, JSValue v) { return jit_out(ctx, regvm_array_from_const(ctx, v)); }
 
-static JSValue jh_regexp(JSContext *ctx, JSValue pattern, JSValue bc)
+static JSValue JJ_CC jh_regexp(JSContext *ctx, JSValue pattern, JSValue bc)
 {
     return jit_out(ctx, js_regexp_constructor_internal(ctx, JS_UNDEFINED, js_dup(pattern), js_dup(bc)));
 }
 
 /* ---- arrays and strings ---- */
 
-static JSValue jh_push(JSContext *ctx, JSValue arr, JSValue v)
+static JSValue JJ_CC jh_push(JSContext *ctx, JSValue arr, JSValue v)
 {
     JSValueConst a = v;
     JSValue r;
@@ -3200,7 +3200,7 @@ static JSValue jh_push(JSContext *ctx, JSValue arr, JSValue v)
     return jit_out(ctx, r);
 }
 
-static JSValue jh_pop(JSContext *ctx, JSValue arr)
+static JSValue JJ_CC jh_pop(JSContext *ctx, JSValue arr)
 {
     JSValue r;
 
@@ -3213,16 +3213,16 @@ static JSValue jh_pop(JSContext *ctx, JSValue arr)
     return jit_out(ctx, r);
 }
 
-static JSValue jh_char_at(JSContext *ctx, JSValue s, JSValue i)
+static JSValue JJ_CC jh_char_at(JSContext *ctx, JSValue s, JSValue i)
 {
     return jit_out(ctx, js_new_string_char(ctx, (uint16_t)string_get(JS_VALUE_GET_STRING(s), JS_VALUE_GET_INT(i))));
 }
 
 /* Compiled code looks in rt->onechar itself (emit_char). */
-static JSValue jh_from_char(JSContext *ctx, JSValue c) { return jit_out(ctx, js_new_string_char(ctx, (uint16_t)JS_VALUE_GET_INT(c))); }
+static JSValue JJ_CC jh_from_char(JSContext *ctx, JSValue c) { return jit_out(ctx, js_new_string_char(ctx, (uint16_t)JS_VALUE_GET_INT(c))); }
 
 /* The array a copying method of `arr` fills when nobody can tell it from the one the method would make itself; else null. */
-static JSValue jh_arr_pristine(JSContext *ctx, JSValue arr)
+static JSValue JJ_CC jh_arr_pristine(JSContext *ctx, JSValue arr)
 {
     JSObject *p;
     JSValue r;
@@ -3290,7 +3290,7 @@ static inline void jit_co_wrote(JSContext *ctx, JSRegRun *f)
         ((JSJitCo *)f)->held = ((uint64_t)1 << regvm_frame_regs(f->b)) - 1;
 }
 
-static JSValue jh_step(JSContext *ctx, JSRegRun *f, uint64_t pc)
+static JSValue JJ_CC jh_step(JSContext *ctx, JSRegRun *f, uint64_t pc)
 {
     const uint8_t *ip = f->b->regvm_code + pc;
 
@@ -3379,7 +3379,7 @@ static int jit_gen_stars(JSRuntime *rt, JSFunctionBytecode *b)
 }
 
 /* The same for the iterators of Map (`set` 0) and Set (1). */
-static JSValue jh_mapit_next(JSContext *ctx, JSValue it, uint64_t set)
+static JSValue JJ_CC jh_mapit_next(JSContext *ctx, JSValue it, uint64_t set)
 {
     JSJit *J = ctx->rt->jit;
     JSValue v;
@@ -3462,7 +3462,7 @@ end:
 
 /* The next key and value of a for-of over a Map's or Set's pairs, whose array is not made. The value is the second result, and the third says
    that something was done. The key is uninitialized at the end. Nothing of the program runs. */
-static JSValue jh_map_pair(JSContext *ctx, JSValue it, JSValue next)
+static JSValue JJ_CC jh_map_pair(JSContext *ctx, JSValue it, JSValue next)
 {
     JSJit *J = ctx->rt->jit;
     JSObject *t, *f;
@@ -3500,7 +3500,7 @@ static JSValue jh_map_pair(JSContext *ctx, JSValue it, JSValue next)
 
 /* `next` of a generator. The result is the value; whether that was the end is the second result. That one is uninitialized when nothing was done,
    for what comes could be more than a value. */
-static JSValue jh_gen_next(JSContext *ctx, JSValue it, JSValue sent)
+static JSValue JJ_CC jh_gen_next(JSContext *ctx, JSValue it, JSValue sent)
 {
     JSJit *J = ctx->rt->jit;
     JSGeneratorData *s;
@@ -3529,7 +3529,7 @@ static JSValue jh_gen_next(JSContext *ctx, JSValue it, JSValue sent)
     return v;
 }
 
-static JSValue jh_iter_next(JSContext *ctx, JSRegRun *f, uint64_t w)
+static JSValue JJ_CC jh_iter_next(JSContext *ctx, JSRegRun *f, uint64_t w)
 {
     JSValue *r = &f->fr[w], v;
     int k;
@@ -3572,7 +3572,7 @@ static JSValue jh_iter_next(JSContext *ctx, JSRegRun *f, uint64_t w)
 /* ---- functions without a frame ---- */
 
 /* A home for a variable that a closure captures. Compiled code handles it like a value. */
-static JSValue jh_new_cell(JSContext *ctx, JSValue v)
+static JSValue JJ_CC jh_new_cell(JSContext *ctx, JSValue v)
 {
     JSVarRef *c;
     JIT_ENTER(ctx, 1, v);
@@ -3592,7 +3592,7 @@ static __attribute__((noinline)) JSValue jit_closure_slow(JSContext *ctx, JSValu
     return jit_out(ctx, r);
 }
 
-static JSValue jh_closure(JSContext *ctx, JSValue maker, JSFunctionBytecode *c, JSValue *w, uint64_t n)
+static JSValue JJ_CC jh_closure(JSContext *ctx, JSValue maker, JSFunctionBytecode *c, JSValue *w, uint64_t n)
 {
     JSObject *p = jit_quick_closure(ctx, JS_VALUE_GET_OBJ(maker), c, w, (uint32_t)n);
 
@@ -3710,7 +3710,7 @@ static int jit_for_in_next(JSContext *ctx, JSValue ev, JSValue *name, JSValue *d
     return 1;
 }
 
-static JSValue jh_loose(JSContext *ctx, JSFunctionBytecode *b, uint64_t pc, JSValue *w, uint64_t n);
+static JSValue JJ_CC jh_loose(JSContext *ctx, JSFunctionBytecode *b, uint64_t pc, JSValue *w, uint64_t n);
 
 /* The iterator of an earlier loop again, for an object whose names are those of its shape: what build_for_in_iterator finds out has been found
    out before, for the shape and for each prototype. */
@@ -3770,7 +3770,7 @@ static bool jit_for_in_again(JSContext *ctx, JSValue o, JSValue s)
 }
 
 /* The variable `atom` of an object that holds what direct evals declared, or JS_UNINITIALIZED. It has no prototype. */
-static JSValue jh_eval_name(JSContext *ctx, JSValue o, uint64_t atom)
+static JSValue JJ_CC jh_eval_name(JSContext *ctx, JSValue o, uint64_t atom)
 {
     JSObject *p = JS_VALUE_GET_OBJ(o);
     JSProperty *pr;
@@ -3786,7 +3786,7 @@ static JSValue jh_eval_name(JSContext *ctx, JSValue o, uint64_t atom)
     return jit_out(ctx, JS_GetProperty(ctx, o, (JSAtom)atom));
 }
 
-static JSValue jh_for_in_start(JSContext *ctx, JSValue o)
+static JSValue JJ_CC jh_for_in_start(JSContext *ctx, JSValue o)
 {
     JSValue *spare = ctx->rt->jit->forin_spare, r;
     int i;
@@ -3808,7 +3808,7 @@ static JSValue jh_for_in_start(JSContext *ctx, JSValue o)
 }
 
 /* The next name; whether there was none is the second result. */
-static JSValue jh_for_in_next(JSContext *ctx, JSValue ev, JSFunctionBytecode *b, uint64_t pc)
+static JSValue JJ_CC jh_for_in_next(JSContext *ctx, JSValue ev, JSFunctionBytecode *b, uint64_t pc)
 {
     JSJit *J = ctx->rt->jit;
     JSValue name;
@@ -3824,7 +3824,7 @@ static JSValue jh_for_in_next(JSContext *ctx, JSValue ev, JSFunctionBytecode *b,
 }
 
 /* The object whose methods `super` names, or the parent class. */
-static JSValue jh_get_super(JSContext *ctx, JSValue o)
+static JSValue JJ_CC jh_get_super(JSContext *ctx, JSValue o)
 {
     JSValue r;
 
@@ -3840,7 +3840,7 @@ static JSValue jh_get_super(JSContext *ctx, JSValue o)
 }
 
 /* A property of `o`, the parent's prototype, read for `this_obj`. */
-static JSValue jh_super_get(JSContext *ctx, JSValue o, JSValue k, JSValue this_obj)
+static JSValue JJ_CC jh_super_get(JSContext *ctx, JSValue o, JSValue k, JSValue this_obj)
 {
     JSAtom atom;
     JSValue r;
@@ -3878,7 +3878,7 @@ static __attribute__((noinline)) uint8_t *jit_step(uint8_t *ip, JSValue *fr, JSR
  * Run one instruction that only works on registers, with the values of those it reads in `w`. The value of the first register it writes is
  * the result, those of the others go to step_out.
  */
-static JSValue jh_loose(JSContext *ctx, JSFunctionBytecode *b, uint64_t pc, JSValue *w, uint64_t n)
+static JSValue JJ_CC jh_loose(JSContext *ctx, JSFunctionBytecode *b, uint64_t pc, JSValue *w, uint64_t n)
 {
     JSJit *J = ctx->rt->jit;
     int nr, no, k, nregs;
@@ -3947,7 +3947,7 @@ static JSValue jh_loose(JSContext *ctx, JSFunctionBytecode *b, uint64_t pc, JSVa
 }
 
 /* The interpreter goes on at `pc` of the frame the code runs on. */
-static JSValue jh_leave(JSContext *ctx, uint64_t pc)
+static JSValue JJ_CC jh_leave(JSContext *ctx, uint64_t pc)
 {
     JSJitAct *a = ctx->rt->jit_act;
 
@@ -3958,7 +3958,7 @@ static JSValue jh_leave(JSContext *ctx, uint64_t pc)
 }
 
 /* The same at a `yield` or an `await`. When the caller resumes coroutines itself the frame is parked here: it keeps the registers in `live` and nothing else. */
-static JSValue jh_park(JSContext *ctx, uint64_t pc, uint64_t live)
+static JSValue JJ_CC jh_park(JSContext *ctx, uint64_t pc, uint64_t live)
 {
     JSRuntime *rt = ctx->rt;
     JSJitAct *a = rt->jit_act;
@@ -4012,7 +4012,7 @@ static JSValue jh_park(JSContext *ctx, uint64_t pc, uint64_t live)
     return JS_UNDEFINED;
 }
 
-static JSValue jh_leave_arg(JSContext *ctx, JSValue v, uint64_t i)
+static JSValue JJ_CC jh_leave_arg(JSContext *ctx, JSValue v, uint64_t i)
 {
     JSRegRun *f = ctx->rt->jit_act->f;
 
@@ -4020,10 +4020,10 @@ static JSValue jh_leave_arg(JSContext *ctx, JSValue v, uint64_t i)
     return JS_UNDEFINED;
 }
 
-static JSValue jh_iter_cursor(JSContext *ctx, JSValue v) { return js_bool(jit_iter_cursor(ctx, v)); }
+static JSValue JJ_CC jh_iter_cursor(JSContext *ctx, JSValue v) { return js_bool(jit_iter_cursor(ctx, v)); }
 
 /* The iterator of a for-of; its `next` goes to step_out. */
-static JSValue jh_iter_open(JSContext *ctx, JSValue v)
+static JSValue JJ_CC jh_iter_open(JSContext *ctx, JSValue v)
 {
     JSJit *J = ctx->rt->jit;
     JSValue r[4] = { v, JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED };
@@ -4076,7 +4076,7 @@ static int jit_js_step(JSContext *ctx, JSValue it, JSValue next, int want, JSVal
     return done < 0 ? -1 : done + 1;
 }
 
-static JSValue jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue index, JSValue place)
+static JSValue JJ_CC jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue index, JSValue place)
 {
     JSJit *J = ctx->rt->jit;
     JSValue r[4] = { it, next, place, JS_UNDEFINED };
@@ -4155,7 +4155,7 @@ static JSValue jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue in
     return done ? JS_UNINITIALIZED : r[2];
 }
 
-static JSValue jh_iter_close(JSContext *ctx, JSValue it, JSValue next, JSValue index)
+static JSValue JJ_CC jh_iter_close(JSContext *ctx, JSValue it, JSValue next, JSValue index)
 {
     int e = 0;
     JIT_ENTER(ctx, 2, it, next);
@@ -4169,7 +4169,7 @@ static JSValue jh_iter_close(JSContext *ctx, JSValue it, JSValue next, JSValue i
 /* ---- cold halves of short sequences ---- */
 
 /* Every so often in a loop. 0: go on; 1: this code was thrown away; 2: an exception. */
-static int jh_poll(JSContext *ctx)
+static int JJ_CC jh_poll(JSContext *ctx)
 {
     void **fp = ctx->jit_fp;
     JSJitCode *co = (JSJitCode *)fp[-1];
@@ -4196,7 +4196,7 @@ static int jh_poll(JSContext *ctx)
 }
 
 /* A plain store into an own property: of a nursery object, of one others watch, or over a value with a count. Nothing is collected. */
-static void jh_store_slot(JSContext *ctx, JSValue o, JSValue v, uint64_t off)
+static void JJ_CC jh_store_slot(JSContext *ctx, JSValue o, JSValue v, uint64_t off)
 {
     JSObject *p = JS_VALUE_GET_OBJ(o);
 
@@ -4205,7 +4205,7 @@ static void jh_store_slot(JSContext *ctx, JSValue o, JSValue v, uint64_t off)
     qjs_aot_own_slot_store(ctx, p, (JSProperty *)((uint8_t *)p->prop + off), v);
 }
 
-static void jh_store_elem(JSContext *ctx, JSValue o, uint64_t idx, JSValue v)
+static void JJ_CC jh_store_elem(JSContext *ctx, JSValue o, uint64_t idx, JSValue v)
 {
     JSObject *p = JS_VALUE_GET_OBJ(o);
     uint32_t i = (uint32_t)idx;
@@ -4228,7 +4228,7 @@ static void jh_store_elem(JSContext *ctx, JSValue o, uint64_t idx, JSValue v)
 }
 
 /* The element of an array, undefined when neither it nor its prototypes have one, UNINIT when that has to be looked up. */
-static JSValue jh_elem_or(JSContext *ctx, JSValue o, uint64_t idx)
+static JSValue JJ_CC jh_elem_or(JSContext *ctx, JSValue o, uint64_t idx)
 {
     JSObject *p = JS_VALUE_GET_OBJ(o);
     uint32_t i = (uint32_t)idx;
@@ -4241,7 +4241,7 @@ static JSValue jh_elem_or(JSContext *ctx, JSValue o, uint64_t idx)
 }
 
 /* `idx in o` of a plain array. */
-static JSValue jh_has_elem(JSContext *ctx, JSValue o, uint64_t idx)
+static JSValue JJ_CC jh_has_elem(JSContext *ctx, JSValue o, uint64_t idx)
 {
     JSObject *p = JS_VALUE_GET_OBJ(o);
     uint32_t i = (uint32_t)idx;
@@ -4252,7 +4252,7 @@ static JSValue jh_has_elem(JSContext *ctx, JSValue o, uint64_t idx)
 }
 
 /* A property of an object of any shape, borrowed. Unset when reading it would run code or is not simple in another way. */
-static JSValue jh_slot_or(JSContext *ctx, JSValue o, uint64_t atom)
+static JSValue JJ_CC jh_slot_or(JSContext *ctx, JSValue o, uint64_t atom)
 {
     JSObject *p = JS_VALUE_GET_OBJ(o);
     JSLookEntry *e;
@@ -4268,7 +4268,7 @@ static JSValue jh_slot_or(JSContext *ctx, JSValue o, uint64_t atom)
 }
 
 /* Make room for an element behind the last one. 0 when more than that would have to happen. `last`: it has to be at the array's length, too. */
-static uint64_t jh_grow(JSContext *ctx, JSValue o, uint64_t idx, uint64_t how)
+static uint64_t JJ_CC jh_grow(JSContext *ctx, JSValue o, uint64_t idx, uint64_t how)
 {
     JSObject *p = JS_VALUE_GET_OBJ(o);
     int r;
@@ -4303,7 +4303,7 @@ static uint64_t jh_grow(JSContext *ctx, JSValue o, uint64_t idx, uint64_t how)
     return r > 0;
 }
 
-static void jh_set_var(JSContext *ctx, JSValue *var_buf, JSValue v, uint64_t off)
+static void JJ_CC jh_set_var(JSContext *ctx, JSValue *var_buf, JSValue v, uint64_t off)
 {
 #if QJS_DRC && !defined(Y_OFF)
     /* a new object is what is stored most often, and y_dup_young keeps every register */
@@ -4388,7 +4388,7 @@ static inline __attribute__((always_inline)) JSValue jit_add_quick(JSContext *ct
 
 static __attribute__((noinline)) JSValue jit_add_var_slow(JSContext *ctx, JSValue a, JSValue b, JSValue *slot);
 /* `v += b`, where `a` is what the variable at `slot` held when it was read. */
-static JSValue jh_add_var(JSContext *ctx, JSValue a, JSValue b, JSValue *slot)
+static JSValue JJ_CC jh_add_var(JSContext *ctx, JSValue a, JSValue b, JSValue *slot)
 {
 #if !defined(ENABLE_DUMPS)
     if (likely(JS_VALUE_GET_TAG(a) == JS_TAG_STRING)) {
@@ -4418,13 +4418,13 @@ static JSValue jit_add_var_slow(JSContext *ctx, JSValue a, JSValue b, JSValue *s
         jh_set_var(ctx, slot, r, 0);
     return r;
 }
-static JSValue jh_add_cell(JSContext *ctx, JSValue a, JSValue b, JSVarRef *cell) { return jh_add_var(ctx, a, b, &cell->value); }
+static JSValue JJ_CC jh_add_cell(JSContext *ctx, JSValue a, JSValue b, JSVarRef *cell) { return jh_add_var(ctx, a, b, &cell->value); }
 
 /*
  * `v += b` in a loop where nothing but the next turn reads `v` (own_strings): when `a` is the string this made in the turn before, only the
  * variable has it, and it is made longer where it is. jh_own_none is called before the loop, which knows nothing of the string there is then.
  */
-static JSValue jh_own_var(JSContext *ctx, JSValue a, JSValue b, JSValue *slot)
+static JSValue JJ_CC jh_own_var(JSContext *ctx, JSValue a, JSValue b, JSValue *slot)
 {
     JSJit *j = ctx->rt->jit;
     JSString *q, *buf;
@@ -4460,14 +4460,14 @@ static JSValue jh_own_var(JSContext *ctx, JSValue a, JSValue b, JSValue *slot)
     }
     return r;
 }
-static JSValue jh_own_cell(JSContext *ctx, JSValue a, JSValue b, JSVarRef *cell) { return jh_own_var(ctx, a, b, &cell->value); }
-static JSValue jh_own_none(JSContext *ctx) { ctx->rt->jit->own = NULL; return JS_UNDEFINED; }
+static JSValue JJ_CC jh_own_cell(JSContext *ctx, JSValue a, JSValue b, JSVarRef *cell) { return jh_own_var(ctx, a, b, &cell->value); }
+static JSValue JJ_CC jh_own_none(JSContext *ctx) { ctx->rt->jit->own = NULL; return JS_UNDEFINED; }
 
-static JSValue jh_box_f64(double d) { return js_number(d); }
-static double jh_unbox_f64(JSValue v) { return JS_VALUE_GET_TAG(v) == JS_TAG_INT ? JS_VALUE_GET_INT(v) : JS_VALUE_GET_FLOAT64(v); }
+static JSValue JJ_CC jh_box_f64(double d) { return js_number(d); }
+static double JJ_CC jh_unbox_f64(JSValue v) { return JS_VALUE_GET_TAG(v) == JS_TAG_INT ? JS_VALUE_GET_INT(v) : JS_VALUE_GET_FLOAT64(v); }
 
 /* The low 32 bits of a double's integer part. */
-static int32_t jh_f64_wrap(double d)
+static int32_t JJ_CC jh_f64_wrap(double d)
 {
     uint64_t u, m;
     int e;
@@ -4483,17 +4483,17 @@ static int32_t jh_f64_wrap(double d)
     return (int32_t)(uint32_t)(u >> 63 ? 0 - m : m);
 }
 
-static double jh_fmod(double a, double b) { return js_fmod(a, b); }
-static double jh_pow(double a, double b) { return js_math_pow(a, b); }
-static double jh_floor(double a) { return floor(a); }
-static double jh_ceil(double a) { return ceil(a); }
-static double jh_trunc(double a) { return trunc(a); }
-static double jh_rint(double a) { return rint(a); }
-static double jh_round(double a) { return js_math_round(a); }
-static double jh_fmin(double a, double b) { return isnan(a) ? a : isnan(b) ? b : js_fmin(a, b); }
-static double jh_fmax(double a, double b) { return isnan(a) ? a : isnan(b) ? b : js_fmax(a, b); }
+static double JJ_CC jh_fmod(double a, double b) { return js_fmod(a, b); }
+static double JJ_CC jh_pow(double a, double b) { return js_math_pow(a, b); }
+static double JJ_CC jh_floor(double a) { return floor(a); }
+static double JJ_CC jh_ceil(double a) { return ceil(a); }
+static double JJ_CC jh_trunc(double a) { return trunc(a); }
+static double JJ_CC jh_rint(double a) { return rint(a); }
+static double JJ_CC jh_round(double a) { return js_math_round(a); }
+static double JJ_CC jh_fmin(double a, double b) { return isnan(a) ? a : isnan(b) ? b : js_fmin(a, b); }
+static double JJ_CC jh_fmax(double a, double b) { return isnan(a) ? a : isnan(b) ? b : js_fmax(a, b); }
 /* Code was entered and has no room for its frame `fp`; nothing of it ran. What this returns, the function returns. */
-static JSValue jh_stack_overflow(JSContext *ctx, JSValue callee, JSValue this_obj, void **fp)
+static JSValue JJ_CC jh_stack_overflow(JSContext *ctx, JSValue callee, JSValue this_obj, void **fp)
 {
     const JSJitCode *co = (const JSJitCode *)fp[-1];
     JSFunctionBytecode *b = co->b;
@@ -4585,7 +4585,7 @@ static uint64_t jk_arg(const uint64_t *p, uint32_t w, uint64_t s1, int i)
 }
 #define JK(i)       jk_arg(p, w, s1, i)
 #define JK_NUM      (w >> 12 & JK_AUX_MAX)
-#define JK_HELPER(n) static __attribute__((noinline)) uint64_t n(JSContext *ctx, const uint64_t *p, uint32_t w, uint64_t s1, void **fp)
+#define JK_HELPER(n) static __attribute__((noinline)) uint64_t JJ_CC n(JSContext *ctx, const uint64_t *p, uint32_t w, uint64_t s1, void **fp)
 
 JK_HELPER(jk_poll)
 {
@@ -4738,7 +4738,12 @@ static __attribute__((noinline, preserve_all)) void jit_note(void *p)
 }
 static __attribute__((naked, noinline)) void jit_k_note(void)
 {
-#if defined(__x86_64__)
+#if JJ_WIN
+    /* such a function gets its argument where the system's C functions do */
+    __asm__ volatile(
+        "pushq %%rcx\n\tmovq %%r11, %%rcx\n\tsubq $32, %%rsp\n\tcallq %P0\n\taddq $32, %%rsp\n\tmovq %%rcx, %%r11\n\tpopq %%rcx\n\t"
+        "cmpl $0, %c1(%%rip)\n\tretq" :: "i"(jit_note), "i"(&y_formless));
+#elif defined(__x86_64__)
     __asm__ volatile(
         "pushq %%rdi\n\tmovq %%r11, %%rdi\n\tcallq %P0\n\tmovq %%rdi, %%r11\n\tpopq %%rdi\n\tcmpl $0, %c1(%%rip)\n\tretq" :: "i"(jit_note), "i"(&y_formless));
 #else
@@ -4793,9 +4798,37 @@ static __attribute__((naked, noinline)) void jit_k_wide(void)
 #endif
 }
 
+#if JJ_HOST_STUB
+#if JJ_WIN
+#define JIT_HOST_CALL "callq *%r10\n\t"
+#else
+/* The way back, for tests. What the caller may not count on is spoiled. */
+static __attribute__((naked, noinline, used)) void jit_host_back(void)
+{
+    __asm__ volatile(
+        "pushq %rbp\n\tmovq %rsp, %rbp\n\tpushq %rdi\n\tpushq %rsi\n\t"
+        "movq $-1, 16(%rbp)\n\tmovq $-1, 24(%rbp)\n\tmovq $-1, 32(%rbp)\n\tmovq $-1, 40(%rbp)\n\t"
+        "movq %rcx, %rdi\n\tmovq %rdx, %rsi\n\tmovq %r8, %rdx\n\tmovq %r9, %rcx\n\tmovq 48(%rbp), %r8\n\tmovq 56(%rbp), %r9\n\t"
+        "callq *%r10\n\tmovq $-1, %rcx\n\tmovq %rcx, %rdx\n\tmovq %rcx, %r8\n\tmovq %rcx, %r9\n\tmovq %rcx, %r10\n\tmovq %rcx, %r11\n\t"
+        "movq -8(%rbp), %rdi\n\tmovq -16(%rbp), %rsi\n\tleave\n\tretq");
+}
+#define JIT_HOST_CALL "callq jit_host_back\n\t"
+#endif
+/* A C function that is not marked with JJ_CC, whose address is in the second scratch register, is called with up to six arguments, or two doubles.
+   Room for the first four belongs to it, the others are behind that. */
+static __attribute__((naked, noinline)) void jit_host_stub(void)
+{
+    __asm__ volatile(
+        "pushq %rbp\n\tmovq %rsp, %rbp\n\tsubq $48, %rsp\n\tmovq %r8, 32(%rsp)\n\tmovq %r9, 40(%rsp)\n\t"
+        "movq %rcx, %r9\n\tmovq %rdx, %r8\n\tmovq %rsi, %rdx\n\tmovq %rdi, %rcx\n\t" JIT_HOST_CALL "leave\n\tretq");
+}
+#endif
+
 static void js_jit_fill_helpers(JSJitHelper *h)
 {
-#define H(n, f) h[JH_##n] = (const void *)(f)
+/* S: a routine with rules of its own for the registers */
+#define H(n, f) h[JH_##n] = JJ_CALLED(f)
+#define S(n, f) h[JH_##n] = (const void *)(f)
     H(JOIN3, jh_join3); H(JOIN4, jh_join4); H(JOIN5, jh_join5); H(JOINN, jh_joinn); H(BINARY, jh_binary); H(STR_ADD, jh_str_add); H(STR_KEEP, jh_str_keep); H(ADD_VAR, jh_add_var); H(ADD_CELL, jh_add_cell); H(OWN_VAR, jh_own_var); H(OWN_CELL, jh_own_cell); H(OWN_NONE, jh_own_none); H(UNARY, jh_unary); H(COMPARE, jh_compare); H(TRUTHY, jh_truthy);
     H(GET_FIELD, jh_get_field); H(PUT_FIELD, jh_put_field); H(GET_ELEM, jh_get_elem); H(PUT_ELEM, jh_put_elem); H(GET_NAMED, jh_get_named); H(PUT_NAMED, jh_put_named);
     H(GET_GLOBAL, jh_get_global); H(PUT_GLOBAL, jh_put_global); H(GET_LENGTH, jh_get_length);
@@ -4807,11 +4840,11 @@ static void js_jit_fill_helpers(JSJitHelper *h)
     H(ARRAY_CONST, jh_atom_const); H(CONST_ARRAY, jh_const_array); H(REGEXP, jh_regexp);
     H(POLL, jh_poll); H(STORE_SLOT, jh_store_slot); H(STORE_ELEM, jh_store_elem); H(SET_VAR, jh_set_var); H(SEQ, jh_seq);
     H(BOX_F64, jh_box_f64); H(UNBOX_F64, jh_unbox_f64); H(F64_WRAP, jh_f64_wrap);
-    H(EXIT, jit_exit_stub); H(THROW_STUB, jit_throw_stub); H(STACK_OVERFLOW, jit_overflow_stub);
+    S(EXIT, jit_exit_stub); S(THROW_STUB, jit_throw_stub); S(STACK_OVERFLOW, jit_overflow_stub);
     H(STEP, jh_step); H(ITER_NEXT, jh_iter_next);
-    H(K_POLL, jit_k_poll); H(K_STORE_SLOT, jit_k_store_slot); H(K_STORE_ELEM, jit_k_store_elem); H(K_SET_VAR, jit_k_set_var); H(K_SEQ, jit_k_seq); H(K_LEQ, jit_k_leq);
-    H(K_TRUTHY, jit_k_truthy); H(K_TYPEOF, jit_k_typeof); H(K_TYPEOF_IS, jit_k_typeof_is); H(K_FLAT, jit_k_flat); H(K_GROW, jit_k_grow); H(K_ELEM_OR, jit_k_elem_or);
-    H(K_SLOT_OR, jit_k_slot_or); H(K_NOTE, jit_k_note); H(K_WHOLE, jit_k_whole); H(K_WIDE, jit_k_wide);
+    S(K_POLL, jit_k_poll); S(K_STORE_SLOT, jit_k_store_slot); S(K_STORE_ELEM, jit_k_store_elem); S(K_SET_VAR, jit_k_set_var); S(K_SEQ, jit_k_seq); S(K_LEQ, jit_k_leq);
+    S(K_TRUTHY, jit_k_truthy); S(K_TYPEOF, jit_k_typeof); S(K_TYPEOF_IS, jit_k_typeof_is); S(K_FLAT, jit_k_flat); S(K_GROW, jit_k_grow); S(K_ELEM_OR, jit_k_elem_or);
+    S(K_SLOT_OR, jit_k_slot_or); S(K_NOTE, jit_k_note); S(K_WHOLE, jit_k_whole); S(K_WIDE, jit_k_wide);
     H(NEW_CELL, jh_new_cell); H(CLOSURE, jh_closure); H(LOOSE, jh_loose);
     H(ITER_CURSOR, jh_iter_cursor); H(LEAVE, jh_leave); H(PARK, jh_park); H(LEAVE_ARG, jh_leave_arg); H(GROW, jh_grow); H(ELEM_OR, jh_elem_or); H(HAS_ELEM, jh_has_elem); H(SLOT_OR, jh_slot_or); H(TYPEOF_IS, jh_typeof_is); H(APPLY, jh_apply); H(APPEND, jh_append); H(SPREAD, jh_spread); H(LIST_ADD, jh_list_add); H(ITER_PLAIN, jh_iter_plain); H(RE_MATCH, jh_re_match); H(RE_LIT, jh_re_lit); H(FLAT, jh_flat); H(SLICE, jh_slice); H(SPLICE, jh_splice); H(CONCAT, jh_concat); H(INDEX_OF, jh_index_of); H(SHIFT, jh_shift); H(SUBSTR, jh_substr); H(SUBSTR_HERE, jh_substr_here); H(EVAL_NAME, jh_eval_name); H(STR_HAS, jh_str_has); H(STR_CURSOR, jh_str_cursor); H(PARSE_INT, jh_parse_int); H(REST_PARAM, jh_rest_param); H(ARGS_FROM, jh_args_from); H(DELEGATE, jh_delegate); H(SORT_TAKE, jh_sort_take); H(RE_RUN, jh_re_run); H(ITER_OPEN, jh_iter_open); H(ITER_STEP, jh_iter_step); H(ITER_CLOSE, jh_iter_close); H(CALL_PASSED, jh_call_passed); H(CONSTRUCT_PASSED, jh_construct_passed); H(STR_STEP, jh_str_step); H(BIG_AS, jh_big_as);
 #if QJS_EMBED
@@ -4823,5 +4856,9 @@ static void js_jit_fill_helpers(JSJitHelper *h)
     H(PUSH, jh_push); H(POP, jh_pop); H(CHAR_AT, jh_char_at); H(FROM_CHAR, jh_from_char); H(EMPTY_STR, jh_empty_str); H(ARR_PRISTINE, jh_arr_pristine);
     H(FMOD, jh_fmod); H(POW, jh_pow); H(FLOOR, jh_floor); H(CEIL, jh_ceil); H(TRUNC, jh_trunc); H(RINT, jh_rint);
     H(JSROUND, jh_round); H(FMIN, jh_fmin); H(FMAX, jh_fmax);
+#if JJ_HOST_STUB
+    S(HOST, jit_host_stub);
+#endif
 #undef H
+#undef S
 }

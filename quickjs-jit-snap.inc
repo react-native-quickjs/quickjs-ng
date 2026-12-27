@@ -1592,7 +1592,8 @@ static void take_fast(JSContext *ctx, JSJitJob *job, const JSObject *p, JJCallee
     if (in->fasts == NULL && (in->fasts = jj_alloc(&in->arena, JJ_MAX_FAST * sizeof(JJFast))) == NULL)
         return;
     c->fast = (uint16_t)in->nfasts;
-    for (i = 0; i < fn->n_fast && i < JJ_FAST_EACH && in->nfasts < JJ_MAX_FAST; i++) {
+    /* on Windows C counts integers and doubles together to say where they go (jj_fast_places does not): the ordinary call is made */
+    for (i = 0; i < fn->n_fast && i < JJ_FAST_EACH && in->nfasts < JJ_MAX_FAST && !JJ_HOST_STUB; i++) {
         const QJSFastFn *q = &fn->fast[i];
         JJFast *f = &in->fasts[in->nfasts];
         uint32_t ns = 0;
@@ -2234,10 +2235,14 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
 
 static uint64_t jit_now(void)
 {
+#if defined(_WIN32)
+    return jwin_now();
+#else
     struct timespec t;
 
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+#endif
 }
 
 static void js_jit_run_job(JSJitJob *job)
@@ -2529,7 +2534,7 @@ static void jit_failed(JSRuntime *rt, JSJitCode *co, const char *why)
 
     J->st_fail++;
 #if QJS_JIT_DEBUG
-    if (J->verify && why != NULL && !strcmp(why, "code size or memory"))
+    if (J->verify && why != NULL && !strcmp(why, "code size"))
         abort();                        /* nothing in the program is a reason for that: it would only be slow, and nobody would know */
 #endif
     if (J->stats > 1) {
