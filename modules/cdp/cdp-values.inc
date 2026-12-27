@@ -384,21 +384,7 @@ static Json *describe_object(
   }
   if (JS_IsRegExp(v)) {
     *subtype = "regexp";
-    Json *source = text_of_free(ctx, error_property(ctx, v, "source"));
-    Json *flags = text_of_free(ctx, error_property(ctx, v, "flags"));
-    static const char order[] = "dgilmsuvy";
-    char own[16];
-    int k = 0;
-    if (flags && strcmp(flags->text, "undefined") == 0) flags->text[0] = 0;
-    for (const char *p = order; *p; p++)
-      if (flags && strchr(flags->text, *p)) own[k++] = *p;
-    own[k] = 0;
-    char *text = text_format("/%s/%s", json_text_of(source), own);
-    Json *out = json_string(text);
-    free(text);
-    json_free(source);
-    json_free(flags);
-    return out;
+    return text_of_free(ctx, JS_GetDebugRegExpText(ctx, v));
   }
   if (JS_IsDate(v)) {
     *subtype = "date";
@@ -566,6 +552,10 @@ static Json *value_as_json(
   if (JS_IsArray(v) && !JS_IsProxy(v)) {
     int64_t n = 0;
     JS_GetLength(ctx, v, &n);
+    if (n > MAX_DEEP_ARRAY) {
+      budget->error = "Array length exceeds maximum limit";
+      return NULL;
+    }
     if (!take(&budget->values, n, &budget->error)) return NULL;
     Json *list = json_array();
     for (int64_t i = 0; i < n; i++) {
@@ -1219,13 +1209,53 @@ static Json *object_preview(
 typedef struct {
   JSValueConst *seen;
   Json **where;
-  int n, next_id;
+  int n, next_id, level;
   ValueBudget budget;
 } DeepState;
 
 static Json *deep_value(
     QJSCDPAgent *agent, JSContext *ctx, JSValueConst v, int depth,
     DeepState *s);
+
+/* The value has been described already: `out` names that place. */
+static bool deep_seen(DeepState *s, JSContext *ctx, JSValueConst v, Json *out) {
+  for (int i = 0; i < s->n; i++) {
+    if (!JS_IsStrictEqual(ctx, s->seen[i], v)) continue;
+    Json *first = s->where[i];
+    int id = json_get_int(first, "weakLocalObjectReference", 0);
+    if (id == 0) {
+      id = ++s->next_id;
+      json_set_int(first, "weakLocalObjectReference", id);
+    }
+    json_set(out, "type", json_copy(json_get(first, "type")));
+    json_set_int(out, "weakLocalObjectReference", id);
+    return true;
+  }
+  if (s->n % 64 == 0) {
+    void *a = realloc(s->seen, sizeof(*s->seen) * (size_t)(s->n + 64));
+    if (a) s->seen = a;
+    void *b = realloc(s->where, sizeof(*s->where) * (size_t)(s->n + 64));
+    if (b) s->where = b;
+    if (!a || !b) return true;
+  }
+  s->seen[s->n] = v;
+  s->where[s->n++] = out;
+  return false;
+}
+
+/* The same for what is inside of a value. */
+static Json *deep_inner(
+    QJSCDPAgent *agent, JSContext *ctx, JSValueConst v, int depth,
+    DeepState *s) {
+  if (s->level >= MAX_DEPTH || is_ending(agent)) {
+    s->budget.error = DEEP_THROW;
+    return json_object();
+  }
+  s->level++;
+  Json *j = deep_value(agent, ctx, v, depth, s);
+  s->level--;
+  return j;
+}
 
 static Json *deep_value(
     QJSCDPAgent *agent, JSContext *ctx, JSValueConst v, int depth,
@@ -1238,6 +1268,7 @@ static Json *deep_value(
   if (JS_IsNull(v)) {
     json_set_string(out, "type", "null");
   } else if (!JS_IsObject(v)) {
+    if (JS_IsSymbol(v) && deep_seen(s, ctx, v, out)) return out;
     json_set_string(out, "type", type_name(ctx, v));
     if (JS_IsNumber(v)) {
       Json *n = number_text(ctx, v, &special);
@@ -1254,27 +1285,7 @@ static Json *deep_value(
     const char *type = "object";
     int64_t n = 0;
 
-    for (int i = 0; i < s->n; i++) {
-      if (!JS_IsStrictEqual(ctx, s->seen[i], v)) continue;
-      Json *first = s->where[i];
-      int id = json_get_int(first, "weakLocalObjectReference", 0);
-      if (id == 0) {
-        id = ++s->next_id;
-        json_set_int(first, "weakLocalObjectReference", id);
-      }
-      json_set(out, "type", json_copy(json_get(first, "type")));
-      json_set_int(out, "weakLocalObjectReference", id);
-      return out;
-    }
-    if (s->n % 64 == 0) {
-      void *a = realloc(s->seen, sizeof(*s->seen) * (size_t)(s->n + 64));
-      if (a) s->seen = a;
-      void *b = realloc(s->where, sizeof(*s->where) * (size_t)(s->n + 64));
-      if (b) s->where = b;
-      if (!a || !b) return out;
-    }
-    s->seen[s->n] = v;
-    s->where[s->n++] = out;
+    if (deep_seen(s, ctx, v, out)) return out;
     json_free(describe_object(agent, ctx, v, &subtype));
     if (JS_IsFunction(ctx, v) && !JS_IsProxy(v))
       type = "function";
@@ -1299,25 +1310,23 @@ static Json *deep_value(
             *error = DEEP_THROW;
             break;
           }
-          json_push(list, deep_value(agent, ctx, e, depth - 1, s));
+          json_push(list, deep_inner(agent, ctx, e, depth - 1, s));
           JS_FreeValue(ctx, e);
         }
         json_set(out, "value", list);
       }
     } else if (strcmp(type, "date") == 0) {
-      JSValue f = JS_GetPropertyStr(ctx, v, "toISOString");
-      JSValue t = JS_Call(ctx, f, v, 0, NULL);
-      JS_FreeValue(ctx, f);
-      json_set(out, "value", text_of_free(ctx, t));
+      json_set(out, "value", text_of_free(ctx, JS_GetDebugDateISO(ctx, v)));
     } else if (strcmp(type, "regexp") == 0) {
-      Json *r = json_object();
-      Json *flags = text_of_free(ctx, error_property(ctx, v, "flags"));
-      json_set(
-          r, "pattern", text_of_free(ctx, error_property(ctx, v, "source")));
-      if (flags && flags->len)
-        json_set(r, "flags", flags);
-      else
-        json_free(flags);
+      Json *r = json_object(), *all = text_of_free(ctx, JS_GetDebugRegExpText(ctx, v));
+      const char *end = all ? strrchr(all->text, '/') : NULL;
+      if (end) {
+        const size_t len = (size_t)(end - all->text) - 1;
+        if (take(&s->budget.characters, (int64_t)units_of(all->text + 1, len), error))
+          json_set(r, "pattern", json_text(J_STRING, all->text + 1, len));
+        if (end[1]) json_set_string(r, "flags", end + 1);
+      }
+      json_free(all);
       json_set(out, "value", r);
     } else if (strcmp(type, "map") == 0 || strcmp(type, "set") == 0) {
       bool pairs;
@@ -1333,13 +1342,13 @@ static Json *deep_value(
             Json *pair = json_array();
             json_push(
                 pair, JS_IsString(key)
-                          ? text_of(ctx, key)
-                          : deep_value(agent, ctx, key, depth - 1, s));
-            json_push(pair, deep_value(agent, ctx, e, depth - 1, s));
+                          ? (take(&s->budget.characters, string_length(ctx, key), error) ? text_of(ctx, key) : NULL)
+                          : deep_inner(agent, ctx, key, depth - 1, s));
+            json_push(pair, deep_inner(agent, ctx, e, depth - 1, s));
             json_push(list, pair);
             JS_FreeValue(ctx, e);
           } else {
-            json_push(list, deep_value(agent, ctx, key, depth - 1, s));
+            json_push(list, deep_inner(agent, ctx, key, depth - 1, s));
           }
           JS_FreeValue(ctx, key);
         }
@@ -1371,7 +1380,7 @@ static Json *deep_value(
           if (!*error) {
             Json *pair = json_array();
             json_push(pair, text_of(ctx, name));
-            json_push(pair, deep_value(agent, ctx, e, depth - 1, s));
+            json_push(pair, deep_inner(agent, ctx, e, depth - 1, s));
             json_push(list, pair);
             JS_FreeValue(ctx, e);
           }
@@ -1496,7 +1505,7 @@ static Json *wrap_with(
       (opt->mode == WRAP_PREVIEW || !JS_IsUndefined(config)))
     custom_preview(s, ctx, o, v, group, config, custom_depth);
   if (opt->mode == WRAP_DEEP) {
-    DeepState d = {NULL, NULL, 0, 0, FULL_BUDGET};
+    DeepState d = {NULL, NULL, 0, 0, 0, FULL_BUDGET};
     json_set(
         o, "deepSerializedValue",
         deep_value(agent, ctx, v, opt->max_depth, &d));
