@@ -65151,6 +65151,41 @@ static __exception int emit_debug_private(JSParseState *s, JSAtom name, int kind
     return 0;
 }
 
+#if JS_ENABLE_DEBUGGER
+static bool js_debug_in_module(JSRuntime *rt, const JSFunctionBytecode *b);
+static JSModuleDef *js_find_loaded_module_by_name(JSContext *ctx, JSAtom name);
+
+/* The `import.meta` of code that a debugger evaluates in a function of a module: it is that of the module. 0: there is none. */
+static int js_debug_push_meta(JSParseState *s)
+{
+    JSContext *ctx = s->ctx;
+    const JSStackFrame *sf = ctx->rt->debug_eval_frame;
+    const JSFunctionBytecode *b;
+    JSModuleDef *m;
+    JSValue meta;
+    int r;
+
+    if (sf == NULL || sf != ctx->rt->current_stack_frame)
+        return 0;
+    b = JS_VALUE_GET_OBJ(sf->cur_func)->u.func.function_bytecode;
+    if (!js_debug_in_module(ctx->rt, b))
+        return 0;
+#if QJS_EMBED
+    m = b->script != NULL ? js_script_of(b->script)->module : NULL;
+    if (m == NULL)
+#endif
+    m = js_find_loaded_module_by_name(ctx, b->filename);
+    if (m == NULL)
+        return 0;
+    meta = JS_GetImportMeta(ctx, m);
+    if (JS_IsException(meta))
+        return -1;
+    r = emit_push_const(s, meta, false);
+    JS_FreeValue(ctx, meta);
+    return r ? -1 : 1;
+}
+#endif
+
 static __exception int emit_push_const(JSParseState *s, JSValue val,
                                        bool as_atom)
 {
@@ -70188,6 +70223,17 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 return -1;
             if (!token_is_pseudo_keyword(s, JS_ATOM_meta))
                 return js_parse_error(s, "meta expected");
+#if JS_ENABLE_DEBUGGER
+            if (!s->is_module && unlikely(s->ctx->rt->debug_eval_frame != NULL)) {
+                const int r = js_debug_push_meta(s);
+
+                if (r != 0) {
+                    if (r < 0 || next_token(s))
+                        return -1;
+                    break;
+                }
+            }
+#endif
             if (!s->is_module)
                 return js_parse_error(s, "import.meta only valid in module code");
             if (next_token(s))

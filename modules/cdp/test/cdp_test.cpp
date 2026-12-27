@@ -902,6 +902,20 @@ TEST_F(CDPWaitTest, AScopeNumberCountsTheScopesThatAreShown) {
   EXPECT_NE(find(R"J("id":7)J").find(R"J("value":1)J"), std::string::npos) << find(R"J("id":7)J");
 }
 
+TEST_F(CDPWaitTest, AnEvaluationInAModuleHasItsImportMeta) {
+  answers_ = {evaluate_command(5, "0", "let f = () => import.meta; f() === import.meta && import.meta === globalThis.meta"),
+              evaluate_command(6, "0", "eval('import.meta')")};
+  JSValue v = JS_Eval(ctx_, "globalThis.meta = import.meta; debugger;", 40, "meta.mjs", JS_EVAL_TYPE_MODULE);
+  EXPECT_FALSE(JS_IsException(v));
+  JS_FreeValue(ctx_, v);
+  EXPECT_NE(find(R"J("id":5)J").find(R"J("value":true)J"), std::string::npos) << find(R"J("id":5)J");
+  EXPECT_NE(find(R"J("id":6)J").find("SyntaxError"), std::string::npos) << find(R"J("id":6)J");
+  sent_.clear();
+  answers_ = {evaluate_command(7, "0", "import.meta")};
+  run("debugger; 1", "script.js");
+  EXPECT_NE(find(R"J("id":7)J").find("SyntaxError"), std::string::npos) << find(R"J("id":7)J");
+}
+
 TEST_F(CDPWaitTest, AStaticBlockIsOneFrame) {
   run("new class { static a = 1; static { debugger; } }; 7", "block.js");
   const std::string paused = find("Debugger.paused");
