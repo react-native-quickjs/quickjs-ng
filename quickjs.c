@@ -8756,6 +8756,7 @@ int JS_GetFrameInfoAtLevel(JSContext *ctx, int level, JSDebugFrameInfo *info)
     info->realm = b->realm;
     info->activation = fr.at.sf;
     info->script_id = b->script_id;
+    info->is_strict = b->is_strict_mode;
     info->func_line = b->line_num;
     info->func_col = b->col_num;
     js_debug_func_start(ctx->rt, b, &info->func_line, &info->func_col);

@@ -1061,6 +1061,7 @@ typedef struct JSDebugFrameInfo {
     int line;          /* 1-based, or -1 */
     int col;           /* 1-based, or -1 */
     bool is_native;    /* true for a C function frame */
+    bool is_strict;    /* the function is in strict mode */
     JSContext *realm;  /* borrowed: the context of the function, which is the
                           one to evaluate in this frame with; NULL if native */
     uint32_t script_id; /* the script the function is part of (JSDebugScript), or 0 */
