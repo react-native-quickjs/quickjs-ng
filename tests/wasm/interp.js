@@ -69,4 +69,18 @@ import { eq, same, traps, done } from './lib.js';
     traps(e.over, 'divide by zero');
   }
 }
+
+// Code that outgrows the room it first gets, at each instruction of a pattern once: the copies of locals keep their operands.
+{
+  const m = new Mod(), P = Array(13).fill(I32);
+  const empty = m.func([], [], [], []);
+  for (let lead = 0; lead < 16; lead++) {
+    const body = [Array.from({ length: lead }, () => call(empty))];
+    for (let i = 0; i < 400; i++) body.push(call(empty), call(empty), call(empty), call(empty), get(i % 13), set((i * 5 + 1) % 13));
+    m.func(P, P, [], [body, P.map((_, i) => get(i))], `f${lead}`);
+  }
+  const e = m.make(), want = P.map((_, i) => i + 1), start = want.slice();
+  for (let i = 0; i < 400; i++) want[(i * 5 + 1) % 13] = want[i % 13];
+  for (let lead = 0; lead < 16; lead++) same(e[`f${lead}`](...start), want, `long code, ${lead} calls in front`);
+}
 done('interp');
