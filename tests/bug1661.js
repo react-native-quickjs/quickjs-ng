@@ -4,6 +4,7 @@ import { assert, assertThrows } from "./assert.js";
 
 // disposeAsync with resources that need an await
 
+const then = Promise.prototype.then;
 let saved;
 Promise.prototype.then = function (f, r) {if (typeof r === "function") saved = r;return Promise.resolve();};
 let s = new AsyncDisposableStack();
@@ -34,7 +35,7 @@ Promise.prototype.then = function (onFulfilled, onRejected) {
 const stack = new AsyncDisposableStack();
 stack.defer(() => undefined);
 stack.defer(() => { throw { first: 1 }; });
-stack.disposeAsync();
+Reflect.apply(then, stack.disposeAsync(), [undefined, () => {}]);
 
 try { saved2(); } catch {}
 
