@@ -99471,6 +99471,10 @@ static __exception int js_parse_function_params(JSParseState *s, JSFunctionDef *
     if (fd->has_parameter_expressions) {
         int idx;
 
+        /* a parameter of that name is there in place of the arguments object */
+        if (find_var_in_scope(ctx, fd, JS_ATOM_arguments, ARG_SCOPE_INDEX) >= 0)
+            fd->has_arguments_binding = false;
+
         /* Copy the variables in the argument scope to the variable
            scope (see FunctionDeclarationInstantiation() in spec). The
            copy is dropped for a variable that the body shares
