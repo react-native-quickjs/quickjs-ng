@@ -1638,7 +1638,7 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
             take_fn(ctx, job, t->extra, 0);
         c->direct = (uint8_t)jit_direct(J, t->bc, ctx);
         c->tpl = take_tpl(ctx, job, t->bc);
-        if (t->bc->jit_self != NULL && jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(t->bc->jit_self)))
+        if (js_jit_only(ctx->rt, t->bc) != NULL && jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(t->bc->jit_self)))
             c->only = t->bc->jit_self;
         if (!jit_ref(ctx->rt, &job->co->refs, JIT_BCVAL(t->bc)))
             return 0;
@@ -2187,7 +2187,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     for (i = 0; i < in->nfns; i++)
         take_rest(ctx, job, i);
     take_trans(ctx, job);
-    if (b->jit_self != NULL && jit_ref(rt, &co->refs, JIT_OBJVAL(b->jit_self)))
+    if (js_jit_only(rt, b) != NULL && jit_ref(rt, &co->refs, JIT_OBJVAL(b->jit_self)))
         in->self_obj = b->jit_self;
     memset(&in->self_new, 0, sizeof(in->self_new));
     in->self_new.fn = in->self_new.selffn = in->self_new.ishape = -1;

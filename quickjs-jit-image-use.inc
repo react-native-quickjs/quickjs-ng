@@ -301,7 +301,7 @@ static uint64_t im_find_ent(JSJitImage *M, uint32_t no)
             char name[64];
             JIT_SAY("jit: only: %s has %d function objects, known %d\n", JS_AtomGetStrRT(rt, name, 64, b->func_name), b->jit_clos, b->jit_self != NULL);
         }
-        return b->jit_clos == 1 && b->jit_self != NULL ? im_hold(M, JIT_OBJVAL(b->jit_self), JS_TAG_OBJECT) : IM_NONE;
+        return b->jit_clos == 1 && js_jit_only(rt, b) != NULL ? im_hold(M, JIT_OBJVAL(b->jit_self), JS_TAG_OBJECT) : IM_NONE;
     }
     case IE_GOBJ: return im_hold(M, ctx->global_obj, JS_TAG_OBJECT);
     case IE_GVOBJ: return im_hold(M, ctx->global_var_obj, JS_TAG_OBJECT);

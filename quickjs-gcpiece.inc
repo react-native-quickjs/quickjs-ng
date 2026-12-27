@@ -676,6 +676,17 @@ static bool gcp_due(JSRuntime *rt);
 
 /* ---- counted garbage in pieces ---- */
 
+/* `p` is dead but waits to be freed: no pointer that counts nothing may lead to it any more. */
+static inline void js_hide_dead(JSRuntime *rt, JSObject *p)
+{
+    if (unlikely(p->has_weak_ref))
+        reset_weak_ref(rt, weak_take(rt, p));
+#if QJS_JIT
+    if (p->class_id == JS_CLASS_BYTECODE_FUNCTION && p->u.func.function_bytecode != NULL && p->u.func.function_bytecode->jit_self == p)
+        p->u.func.function_bytecode->jit_self = NULL;
+#endif
+}
+
 /* `v` has no reference left, and no register names it: it is freed when its turn comes. Nothing may find it any more. */
 static bool gcp_dead_add(JSRuntime *rt, JSValue v)
 {
@@ -689,8 +700,8 @@ static bool gcp_dead_add(JSRuntime *rt, JSValue v)
         rt->gcp.dead_cap = cap;
     }
     rt->gcp.dead[rt->gcp.dead_n++] = v;
-    if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && unlikely(JS_VALUE_GET_OBJ(v)->has_weak_ref))
-        reset_weak_ref(rt, weak_take(rt, JS_VALUE_GET_OBJ(v)));
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT)
+        js_hide_dead(rt, JS_VALUE_GET_OBJ(v));
     return true;
 }
 

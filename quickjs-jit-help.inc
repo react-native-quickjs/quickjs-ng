@@ -3403,7 +3403,7 @@ static JSValue js_jit_map_iterator(JSContext *ctx, int set)
         return JS_UNDEFINED;
     spare = &ctx->rt->jit->mapit_spare[set];
     r = *spare;
-    if (JS_VALUE_GET_TAG(r) != JS_TAG_OBJECT || JS_REF_COUNT(JS_VALUE_GET_OBJ(r)) != 1 ||
+    if (JS_VALUE_GET_TAG(r) != JS_TAG_OBJECT || JS_REF_COUNT(JS_VALUE_GET_OBJ(r)) != 1 || JS_GC_ENROLLED(JS_VALUE_GET_OBJ(r)) ||
         JS_VALUE_GET_OBJ(r)->shape->proto != JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_MAP_ITERATOR + set]) || JS_VALUE_GET_OBJ(r)->shape->prop_count != 0)
         return JS_UNDEFINED;
     *spare = JS_UNDEFINED;
@@ -3715,7 +3715,8 @@ static bool jit_for_in_again(JSContext *ctx, JSValue o, JSValue s)
     JSValue old;
     int slot;
 
-    if (JS_VALUE_GET_TAG(s) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT || JS_REF_COUNT(JS_VALUE_GET_OBJ(s)) != 1)
+    if (JS_VALUE_GET_TAG(s) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT || JS_REF_COUNT(JS_VALUE_GET_OBJ(s)) != 1 ||
+        JS_GC_ENROLLED(JS_VALUE_GET_OBJ(s)))       /* the count is in the table of a search */
         return false;
     p = JS_VALUE_GET_OBJ(o);
     sh = p->shape;

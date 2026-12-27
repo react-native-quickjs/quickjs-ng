@@ -3698,7 +3698,15 @@ static inline void gcp_runs(JSRuntime *rt, void *p)
     if (unlikely(rt->gcp.more) && p != NULL)
         gcp_leave(rt, p);
 }
+#if QJS_JIT
+/* The only function object of `b`, or NULL. The bytecode does not count it: whoever takes a reference asks here. */
+static inline JSObject *js_jit_only(JSRuntime *rt, const JSFunctionBytecode *b)
+{
+    return b->jit_self != NULL && !gcp_gone(rt, b->jit_self) ? b->jit_self : NULL;
+}
+#endif
 static bool gcp_dead_add(JSRuntime *rt, JSValue v);
+static inline void js_hide_dead(JSRuntime *rt, JSObject *p);
 struct JSFreeNode;
 static bool gcp_tree_wait(JSRuntime *rt, const struct JSFreeNode *stk, int n, JSObject *p, uint32_t k);
 static int gcp_check_on;
@@ -17462,8 +17470,8 @@ static void js_free_value_rt_slow(JSRuntime *rt, JSValue v)
                 if (rt->gcp.on && (rt->drc_in_reconcile || rt->gcw_frees)) {
                     /* it may wait for a later piece: no weak reference may find it then */
                     list_add(&p->link, &rt->gcp.dying);
-                    if (tag == JS_TAG_OBJECT && unlikely(((JSObject *)p)->has_weak_ref))
-                        reset_weak_ref(rt, weak_take(rt, (JSObject *)p));
+                    if (tag == JS_TAG_OBJECT)
+                        js_hide_dead(rt, (JSObject *)p);
                     break;
                 }
                 list_add(&p->link, &rt->gc_zero_ref_count_list);
@@ -34733,7 +34741,7 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
 {
     JSObject *p;
     JSFunctionBytecode *b;
-    JSVarRef *var_ref;
+    JSVarRef *var_ref, *gone;
     JSValue *pvalue;
     int var_ref_idx;
     JSVarDef *vd;
@@ -34754,7 +34762,8 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
     if (vd->is_captured) {
         var_ref_idx = vd->var_ref_idx;
         var_ref = sf->var_refs[var_ref_idx];
-        if (var_ref) {
+        /* The frame does not count it. In a coroutine a search in pieces may have found it to be garbage, with the closures that did. */
+        if (var_ref && likely(!var_ref->is_coro || !gcp_gone(ctx->rt, var_ref))) {
             /* reference to the already created local variable */
             JS_VAR_REF_DUP(var_ref);
             return var_ref;
@@ -34770,6 +34779,7 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
         var_ref->is_const = false;
         var_ref->var_ref_idx = var_ref_idx;
         var_ref->stack_frame = sf;
+        gone = sf->var_refs[var_ref_idx];
         sf->var_refs[var_ref_idx] = var_ref;
         var_ref->pvalue = pvalue;
         /* If this local belongs to a coroutine (async function, generator or
@@ -34785,6 +34795,8 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
             JS_REF_COUNT(sf->cur_gc_obj)++;
             add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
         }
+        if (unlikely(gone != NULL))
+            close_var_ref(ctx->rt, gone);       /* it may outlast the frame, which does not know it any more */
         return var_ref;
     } else {
         /* Variable is not captured (e.g., from eval closures on uncaptured vars).
@@ -34869,7 +34881,7 @@ static JSValue js_closure2(JSContext *ctx, JSValue func_obj,
                     const JSFunctionBytecode *fb = JS_VALUE_GET_OBJ(sf->cur_func)->u.func.function_bytecode;
                     const JSVarDef *vd = &fb->vardefs[fb->arg_count + cv->var_idx];
 
-                    if (vd->is_captured && (var_ref = sf->var_refs[vd->var_ref_idx]) != NULL)
+                    if (vd->is_captured && (var_ref = sf->var_refs[vd->var_ref_idx]) != NULL && !var_ref->is_coro)
                         JS_VAR_REF_DUP(var_ref);
                     else
                         var_ref = get_var_ref(ctx, sf, cv->var_idx, false);
