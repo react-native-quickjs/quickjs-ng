@@ -879,7 +879,8 @@ static void on_promise(
   if (id && JS_DefinePropertyValue(ctx, promise, key, JS_NewUint32(ctx, id), 0) < 0)
     drop_exception(ctx);
   JS_FreeAtom(ctx, key);
-  if (*what == 'P' && !stack_in_box(agent, ctx, 0, false))
+  const Context *c = context_of(agent, ctx);
+  if (*what == 'P' && c && !stack_in_box(agent, ctx, c->group, false))
     step_into_task(agent, task);
 }
 
