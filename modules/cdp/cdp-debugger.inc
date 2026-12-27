@@ -1513,9 +1513,10 @@ static void on_exception(
   if (!c || agent->terminating || agent->timed_out) return;
   enter(agent);
   if (!rejection && (!agent->paused || agent->quiet == 0)) remember_throw(agent, ctx, exception, uncaught);
-  const bool has = JS_GetFrameInfoAtLevel(ctx, 0, &f) == 0;
+  bool has = JS_GetFrameInfoAtLevel(ctx, 0, &f) == 0;
   int level = 0;
-  while (has && f.is_native && JS_GetFrameInfoAtLevel(ctx, ++level, &f) == 0) {}
+  /* the engine rejects promises by itself too, with nothing of the program there to show */
+  while (has && f.is_native) has = JS_GetFrameInfoAtLevel(ctx, ++level, &f) == 0;
   /* what a step was to end in is left */
   if (!rejection && uncaught && (agent->step == STEP_OVER || agent->step == STEP_OUT)) {
     agent->step = STEP_NONE;
@@ -1527,7 +1528,7 @@ static void on_exception(
         agent->muted_func == f.func_line) &&
       !stack_in_box(agent, ctx, c->group, uncaught)) {
     forget_step(agent);
-    if (pause_here(agent, ctx, c->group, rejection ? WHY_REJECTION : WHY_EXCEPTION, exception, uncaught, false) && !agent->restarting) {
+    if (pause_here(agent, ctx, c->group, rejection || (how & JS_DEBUG_TO_PROMISE) ? WHY_REJECTION : WHY_EXCEPTION, exception, uncaught, false) && !agent->restarting) {
       agent->terminating = true;
       JS_RequestDebugInterrupt(agent->rt);
     }

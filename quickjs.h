@@ -991,6 +991,7 @@ typedef void JSDebugExceptionFunc(JSContext *ctx, JSValueConst exception,
                                   int how, void *opaque);
 #define JS_DEBUG_UNCAUGHT  1
 #define JS_DEBUG_REJECTION 2
+#define JS_DEBUG_TO_PROMISE 4 /* what is thrown rejects a promise: no `catch` of the callers takes it before */
 JS_EXTERN void JS_SetDebugExceptionHandler(JSContext *ctx,
                                            JSDebugExceptionFunc *cb,
                                            void *opaque);

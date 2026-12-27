@@ -142105,20 +142105,20 @@ static bool js_debug_same(JSValueConst a, JSValueConst b)
 /* ---- who catches ---- */
 
 /* Is there a `catch` around the `await` that the function waits at? */
-static bool js_debug_waiter_catches(JSContext *ctx, JSAsyncFunctionData *s)
+static bool js_debug_waiter_catches(JSContext *ctx, JSAsyncFunctionState *s)
 {
-    JSStackFrame *sf = &s->func_state.frame;
+    JSStackFrame *sf = &s->frame;
     JSFunctionBytecode *b;
 
-    if (!s->is_active || JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT)
+    if (JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT)
         return false;
     b = JS_VALUE_GET_OBJ(sf->cur_func)->u.func.function_bytecode;
 #if QJS_REGVM
-    if (s->func_state.regvm_depth_slot != NULL) {
+    if (s->regvm_depth_slot != NULL) {
         const JSRegCtl *ctl = (const JSRegCtl *)(sf->var_refs + sf->var_ref_count);
-        const int n = JS_VALUE_GET_INT(*s->func_state.regvm_depth_slot);
+        const int n = JS_VALUE_GET_INT(*s->regvm_depth_slot);
 
-        for (int i = 0; i < n && i < s->func_state.regvm_ctl_cap; i++)
+        for (int i = 0; i < n && i < s->regvm_ctl_cap; i++)
             if (ctl[i].kind == REG_CTL_CATCH && !js_debug_cleans_up(ctx->rt, b, (int)ctl[i].pc))
                 return true;
     }
@@ -142139,6 +142139,61 @@ static JSObject *js_debug_settles(JSValueConst func)
     return js_promise_of(p->u.promise_function_data->promise);
 }
 
+/* The promise that the caller of an async generator waits for now, or NULL */
+static JSObject *js_debug_generator_promise(const JSAsyncGeneratorData *s)
+{
+    return list_empty(&s->queue) ? NULL : js_promise_of(list_entry(s->queue.next, JSAsyncGeneratorRequest, link)->promise);
+}
+
+/* The promise that is to take on the outcome of this one as soon as the job for it runs, or NULL */
+static JSObject *js_debug_follower(const JSRuntime *rt, const JSObject *p)
+{
+    for (const JSJobEntry *e = rt->job_first; e != NULL; e = e->next)
+        if (e->kind == JS_JOB_FOLLOW && JS_VALUE_GET_TAG(e->argv[1]) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(e->argv[1]) == p)
+            return js_promise_of(e->argv[0]);
+    return NULL;
+}
+
+/* A reject handler that is a function of the engine catches nothing itself. Gives the promise that the rejection goes on to instead of the one that
+   the handler's own outcome is for, and whether an async generator that waits has a `catch` for it. */
+static bool js_debug_passes_on(JSContext *ctx, const JSObject *h, JSObject **pnext, bool *pcaught)
+{
+    const JSCFunctionDataRecord *d;
+
+    if (h->class_id != JS_CLASS_C_FUNCTION_DATA)
+        return false;
+    d = h->u.c_function_data_record;
+    if (d->func == js_promise_all_resolve_element) {
+        if ((d->magic & 3) == PROMISE_MAGIC_allSettled)
+            return false;
+        *pnext = js_debug_settles(d->data[3]);
+        return true;
+    }
+    if (d->func == js_async_generator_resolve_function) {
+        JSAsyncGeneratorData *s = JS_GetOpaque(d->data[0], JS_CLASS_ASYNC_GENERATOR);
+
+        if (s == NULL)
+            return false;
+        *pcaught = d->magic < 2 && js_debug_waiter_catches(ctx, &s->func_state);
+        *pnext = js_debug_generator_promise(s);
+        return true;
+    }
+    if (d->func == js_async_module_execution_rejected) {
+        /* the error goes to the modules that wait for this one, up to the one that was asked for */
+        const JSModuleDef *m = JS_VALUE_GET_PTR(d->data[0]);
+
+        for (int n = 0; n < 1000 && JS_IsUndefined(m->promise) && m->async_parent_modules_count > 0; n++)
+            m = m->async_parent_modules[0];
+        *pnext = js_promise_of(m->promise);
+        return true;
+    }
+    if (d->func == js_load_module_rejected) {
+        *pnext = js_debug_settles(d->data[1]);
+        return true;
+    }
+    return d->func == js_promise_then_finally_func || d->func == js_async_from_sync_iterator_close;
+}
+
 /* Is a rejection of the pending promise handled by the program? What is attached to it is followed to its end. */
 static bool js_debug_promise_caught(JSContext *ctx, JSObject *p, int depth)
 {
@@ -142148,15 +142203,19 @@ static bool js_debug_promise_caught(JSContext *ctx, JSObject *p, int depth)
     if (p->u.promise.state != JS_PROMISE_PENDING)
         return true;
     last = e = p->u.promise.u.reactions;
-    if (last == NULL || depth > 100)
+    if (depth > 100)
         return false;
+    if (last == NULL) {
+        p = js_debug_follower(ctx->rt, p);
+        return p != NULL && js_debug_promise_caught(ctx, p, depth + 1);
+    }
     do {
         JSObject *next;
         bool caught = false;
 
         e = e->next;
         if (e->kind == JS_JOB_AWAIT) {
-            caught = js_debug_waiter_catches(ctx, js_job_waiter(e));
+            caught = js_job_waiter(e)->is_active && js_debug_waiter_catches(ctx, &js_job_waiter(e)->func_state);
             next = js_promise_of(js_job_waiter(e)->resolving_funcs[0]);
         } else {
             JSValueConst handler = e->argv[JR_VALUE];   /* for a rejection, as long as the promise is pending */
@@ -142164,11 +142223,8 @@ static bool js_debug_promise_caught(JSContext *ctx, JSObject *p, int depth)
             next = js_debug_settles(handler);
             if (next == NULL) {
                 next = js_debug_settles(e->argv[JR_RESOLVE]);
-                if (JS_IsObject(handler)) {
-                    const JSObject *h = JS_VALUE_GET_OBJ(handler);
-
-                    caught = h->class_id != JS_CLASS_C_FUNCTION_DATA || h->u.c_function_data_record->func != js_promise_then_finally_func;
-                }
+                if (JS_IsObject(handler) && !js_debug_passes_on(ctx, JS_VALUE_GET_OBJ(handler), &next, &caught))
+                    caught = true;
             }
         }
         if (!caught && next == NULL)
@@ -142182,8 +142238,8 @@ static bool js_debug_promise_caught(JSContext *ctx, JSObject *p, int depth)
 
 static bool js_debug_call_is_caught(JSContext *ctx, const JSDebugFrame *f, const JSFunctionBytecode *b);
 
-/* Is what is thrown now, or the rejection of `promise`, taken by a `catch` or a reject handler of the program? */
-static bool js_debug_caught(JSContext *ctx, JSObject *promise)
+/* Is what is thrown now, or the rejection of `promise`, taken by a `catch` or a reject handler of the program? `*prejects`: it rejects a promise first */
+static bool js_debug_caught(JSContext *ctx, JSObject *promise, bool *prejects)
 {
     JSRuntime *rt = ctx->rt;
     bool rejection = promise != NULL;
@@ -142192,7 +142248,9 @@ static bool js_debug_caught(JSContext *ctx, JSObject *promise)
     JSDebugFrame f;
 
     /* one that nothing is attached to yet is taken for what the callers get */
-    if (promise != NULL && (promise->u.promise.state != JS_PROMISE_PENDING || promise->u.promise.u.reactions == NULL))
+    *prejects = true;
+    if (promise != NULL && (promise->u.promise.state != JS_PROMISE_PENDING ||
+                            (promise->u.promise.u.reactions == NULL && js_debug_follower(rt, promise) == NULL)))
         promise = NULL;
     if (promise != NULL)
         return js_debug_promise_caught(ctx, promise, 0);
@@ -142203,7 +142261,8 @@ static bool js_debug_caught(JSContext *ctx, JSObject *promise)
 
         if (b == NULL) {
             /* what its function throws rejects the new promise */
-            if (f.at.sf != NULL && JS_IsCFunction(ctx, f.at.sf->cur_func, js_promise_constructor, 0))
+            if (f.at.sf != NULL && (JS_IsCFunction(ctx, f.at.sf->cur_func, js_promise_constructor, 0) ||
+                                    JS_IsCFunction(ctx, f.at.sf->cur_func, js_promise_try, 0)))
                 rejection = true;
             continue;
         }
@@ -142213,8 +142272,10 @@ static bool js_debug_caught(JSContext *ctx, JSObject *promise)
 #else
         if (js_debug_catches(ctx, b, f.at.sf->cur_pc)) {
 #endif
-            if (!rejection || async || js_debug_call_is_caught(ctx, &f, b))
+            if (!rejection || async || js_debug_call_is_caught(ctx, &f, b)) {
+                *prejects = rejection;
                 return true;
+            }
         } else if (rejection && js_debug_call_is_caught(ctx, &f, b)) {
             return true;
         }
@@ -142229,13 +142290,17 @@ static bool js_debug_caught(JSContext *ctx, JSObject *promise)
         if (b->func_kind == JS_FUNC_ASYNC && f.at.sf != NULL && f.at.sf->cur_gc_obj != NULL &&
             JS_GC_TYPE(f.at.sf->cur_gc_obj) == JS_GC_OBJ_TYPE_ASYNC_FUNCTION)
             task = js_promise_of(((JSAsyncFunctionData *)f.at.sf->cur_gc_obj)->resolving_funcs[0]);
+        else if (b->func_kind == JS_FUNC_ASYNC_GENERATOR && f.at.sf != NULL && f.at.sf->cur_gc_obj != NULL &&
+                 JS_GC_TYPE(f.at.sf->cur_gc_obj) == JS_GC_OBJ_TYPE_JS_OBJECT) {
+            const JSAsyncGeneratorData *s = JS_GetOpaque(JS_MKPTR(JS_TAG_OBJECT, f.at.sf->cur_gc_obj), JS_CLASS_ASYNC_GENERATOR);
+
+            task = s != NULL ? js_debug_generator_promise(s) : NULL;
+        }
     }
-    if (rt->debug_job != NULL)
-    {
-        task = js_debug_settles(rt->debug_job->argv[JR_RESOLVE]);
-        if (task == NULL && JS_IsObject(rt->debug_job->argv[JR_RESOLVE]))
-            return true;                /* a promise of the program's own takes it */
-    }
+    *prejects = rejection || rt->debug_job != NULL;
+    if (task != NULL && js_debug_promise_caught(ctx, task, 0))
+        return true;
+    task = rt->debug_job != NULL ? js_debug_settles(rt->debug_job->argv[JR_RESOLVE]) : NULL;
     return task != NULL && js_debug_promise_caught(ctx, task, 0);
 }
 
@@ -142248,9 +142313,11 @@ static no_inline void js_debug_rejection(JSContext *ctx, JSValueConst promise, J
 
     if (rt->debug_asking || p == NULL || js_memory_failed(ctx))
         return;
+    bool rejects;
+
     pending = JS_GetException(ctx);
     rt->debug_asking = true;
-    ctx->debug_exception(ctx, reason, JS_DEBUG_REJECTION | (js_debug_caught(ctx, p) ? 0 : JS_DEBUG_UNCAUGHT), ctx->debug_exception_opaque);
+    ctx->debug_exception(ctx, reason, JS_DEBUG_REJECTION | (js_debug_caught(ctx, p, &rejects) ? 0 : JS_DEBUG_UNCAUGHT), ctx->debug_exception_opaque);
     rt->debug_asking = false;
     JS_FreeValueRT(rt, rt->current_exception);
     rt->current_exception = pending;
@@ -142264,7 +142331,8 @@ static no_inline void js_debug_exception(JSContext *ctx)
     JSValue exc = rt->current_exception, trace, old;
     JSDebugWalk w;
     JSDebugFrame f;
-    bool same;
+    bool same, waited, rejects;
+    int how;
 
     if (rt->debug_seen || rt->debug_asking || JS_IsUninitialized(exc) || js_memory_failed(ctx))
         return;
@@ -142281,20 +142349,31 @@ static no_inline void js_debug_exception(JSContext *ctx)
         if (b == NULL)
             continue;
 #if QJS_REGVM
-        if (js_debug_at_await(rt, &f, b) || (same && !js_debug_at_throw(ctx, &f, b)))
+        waited = js_debug_at_await(rt, &f, b);
+        if (!waited && same && !js_debug_at_throw(ctx, &f, b))
             goto done;
 #else
-        if (js_debug_at_await(b, f.at.sf->cur_pc) || (same && !js_debug_at_throw(ctx, b, f.at.sf->cur_pc)))
+        waited = js_debug_at_await(b, f.at.sf->cur_pc);
+        if (!waited && same && !js_debug_at_throw(ctx, b, f.at.sf->cur_pc))
             goto done;
 #endif
-        break;
+        if (!waited)
+            break;
+        /* the rejection was told: a `finally` that it passes now tells it no more than one that was thrown */
+        if (!same) {
+            old = rt->debug_thrown;
+            rt->debug_thrown = js_dup(exc);
+            JS_FreeValueRT(rt, old);
+        }
+        goto done;
     }
 
     old = rt->debug_thrown;
     rt->debug_thrown = js_dup(exc);
     JS_FreeValueRT(rt, old);
     rt->debug_asking = true;
-    ctx->debug_exception(ctx, exc, js_debug_caught(ctx, NULL) ? 0 : JS_DEBUG_UNCAUGHT, ctx->debug_exception_opaque);
+    how = js_debug_caught(ctx, NULL, &rejects) ? 0 : JS_DEBUG_UNCAUGHT;
+    ctx->debug_exception(ctx, exc, how | (rejects ? JS_DEBUG_TO_PROMISE : 0), ctx->debug_exception_opaque);
     rt->debug_asking = false;
     if (rt->debug_restart != NULL) {
         /* it is not thrown on: the frames up to that one are left */

@@ -912,6 +912,20 @@ TEST_F(DebuggerTest, EachExceptionIsReportedOnce) {
   }
 }
 
+TEST_F(DebuggerTest, NothingCatchesWhatAModuleThrowsAfterAnAwait) {
+  Thrown t;
+  JS_SetDebugExceptionHandler(ctx_, onException, &t);
+  const std::string source = "await 1; throw 'late'";
+  JSValue v = JS_Eval(
+      ctx_, source.c_str(), source.size(), "late.js", JS_EVAL_TYPE_MODULE);
+  JSContext *job;
+  while (JS_ExecutePendingJob(rt_, &job) > 0) {
+  }
+  JS_SetDebugExceptionHandler(ctx_, nullptr, nullptr);
+  JS_FreeValue(ctx_, v);
+  EXPECT_EQ(t.seen.rfind("late uncaught", 0), 0u) << t.seen;
+}
+
 // The functions become hot, so that the JIT, if there is one, compiles both
 // the one that throws and the one that catches.
 TEST_F(DebuggerTest, ExceptionsOfHotCode) {
