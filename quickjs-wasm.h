@@ -110,7 +110,7 @@ typedef struct JWExpr { uint32_t off, end; } JWExpr;        /* a constant expres
 typedef struct JWName { uint32_t off, len; } JWName;
 typedef struct JWImport { JWName mod, name; uint8_t kind; uint32_t idx; } JWImport;     /* idx: among the things of its kind */
 typedef struct JWExport { JWName name; uint8_t kind; uint32_t idx; } JWExport;
-typedef struct JWLimits { uint32_t min, max; uint8_t has_max, wide /* addresses and sizes are i64 */; } JWLimits;
+typedef struct JWLimits { uint32_t min, max; uint8_t has_max, wide /* addresses and sizes are i64 */, threads /* a memory that is shared with other threads */; } JWLimits;
 /* shared: imported or exported; changed: code writes to it, which is known once all functions have been checked */
 typedef struct JWTableT { JWVal type; uint8_t shared, changed, filled; JWLimits lim; JWExpr init /* if filled */; } JWTableT;
 /* shared: mutable, and imported or exported: its value is in a cell others can reach */

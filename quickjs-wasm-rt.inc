@@ -85,6 +85,20 @@ static int js_embed_wasm_codegen(JSContext *ctx);
 static void js_wasm_module_gone(JWModule *m);
 #endif
 
+/* The bytes of a shared memory, which JWMemorys of several runtimes have. They never move, and their number only grows. Whoever makes it grow writes
+   the new size into every instance of every thread: code finds it where that of any memory is, and one that reads the old size a last time sees
+   fewer bytes than there are, as it would have a moment before. */
+typedef struct JWShared {
+    uint32_t refs;                  /* under jw_shared_lock, as is the list of all */
+    struct JWShared *next;
+    pthread_mutex_t lock;           /* for the size and the users */
+    uint8_t *base;
+    size_t reserved, size /* atomic */;
+    uint32_t max;                   /* pages */
+    uint8_t wide;
+    struct list_head users;         /* JWMemUser.threads */
+} JWShared;
+
 typedef struct JWMemory {
     uint32_t refs;                  /* the object, the ArrayBuffer over it, the instances */
     uint8_t *base;
@@ -93,6 +107,7 @@ typedef struct JWMemory {
     uint8_t has_max, wide;
     struct list_head users;         /* JWMemUser */
     JSValue buffer;                 /* of the object */
+    JWShared *sh;                   /* who has the addresses and the size of a shared one, or NULL */
 #if QJS_EMBED
     QJSStore *map, *view;           /* NULL until the host asks for the buffer's store: who has the addresses then, and that store */
 #endif
@@ -126,7 +141,7 @@ typedef struct JWExn { JWTag *tag; uint64_t v[]; } JWExn;
 static inline JSValue *jw_exn_holds(JWExn *x) { return (JSValue *)(void *)&x->v[x->tag->words]; }
 
 typedef struct JWTabUser { struct list_head link; JWTable *t; JWTabRef *ref; } JWTabUser;
-typedef struct JWMemUser { struct list_head link; JWMemory *m; JWInstance *in; JWMemRef *ref; } JWMemUser;
+typedef struct JWMemUser { struct list_head link, threads /* in JWShared.users */; JWMemory *m; JWInstance *in; JWMemRef *ref; } JWMemUser;
 
 /* What an instance needs outside of compiled code. */
 typedef struct JWOwner {
@@ -1979,11 +1994,89 @@ copy:
 #define JW_FRONT 0
 #endif
 
+/* ---- shared ones ---- */
+
+static pthread_mutex_t jw_shared_lock = PTHREAD_MUTEX_INITIALIZER;
+static JWShared *jw_shared_all;     /* read without the lock only to see that there is none */
+
+/* The shared memory that starts at `base`, with one more reference, or NULL. An address from anywhere will do. */
+static JWShared *jw_shared_find(const void *base)
+{
+    JWShared *s;
+
+    if (__atomic_load_n(&jw_shared_all, __ATOMIC_ACQUIRE) == NULL)
+        return NULL;
+    pthread_mutex_lock(&jw_shared_lock);
+    for (s = jw_shared_all; s != NULL && s->base != base; s = s->next)
+        ;
+    if (s != NULL)
+        s->refs++;
+    pthread_mutex_unlock(&jw_shared_lock);
+    return s;
+}
+
+static void jw_shared_put(JWShared *s)
+{
+    JWShared **p;
+    int last;
+
+    pthread_mutex_lock(&jw_shared_lock);
+    last = --s->refs == 0;
+    for (p = &jw_shared_all; last && *p != s; p = &(*p)->next)
+        ;
+    if (last)
+        __atomic_store_n(p, s->next, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&jw_shared_lock);
+    if (!last)
+        return;
+    munmap(s->base - JW_FRONT, s->reserved + JW_FRONT);
+    pthread_mutex_destroy(&s->lock);
+    free(s);
+}
+
+static inline size_t jw_memory_size(const JWMemory *m) { return m->sh != NULL ? __atomic_load_n(&m->sh->size, __ATOMIC_ACQUIRE) : m->size; }
+
+/* The size is read by the code of other threads at the same time. */
+static void jw_user_size(JWMemUser *u, size_t size)
+{
+    __atomic_store_n(&u->ref->size, size, __ATOMIC_RELEASE);
+    if (u->ref == (void *)u->in)
+        __atomic_store_n(&u->in->mem_near, jw_near_end(size), __ATOMIC_RELEASE);
+}
+
+static void jw_user_add(JWMemUser *u, JWMemory *m)
+{
+    list_add_tail(&u->link, &m->users);
+    if (m->sh != NULL) {
+        pthread_mutex_lock(&m->sh->lock);
+        list_add_tail(&u->threads, &m->sh->users);
+        jw_user_size(u, m->sh->size);
+        pthread_mutex_unlock(&m->sh->lock);
+    } else {
+        jw_user_size(u, m->size);
+    }
+}
+
+static void jw_user_remove(JWMemUser *u)
+{
+    list_del(&u->link);
+    if (u->m->sh != NULL) {
+        pthread_mutex_lock(&u->m->sh->lock);
+        list_del(&u->threads);
+        pthread_mutex_unlock(&u->m->sh->lock);
+    }
+}
+
 static void jw_memory_put(JSRuntime *rt, JWMemory *m)
 {
     if (--m->refs != 0)
         return;
     rt->wasm->nmems--;
+    if (m->sh != NULL) {
+        jw_shared_put(m->sh);
+        js_free_rt(rt, m);
+        return;
+    }
 #if QJS_EMBED
     JS_StoreUnref(m->view);
     if (m->map != NULL)
@@ -2001,6 +2094,41 @@ static void *jw_buffer_release(JSRuntime *rt, void *opaque, void *ptr, size_t si
     if (size == 0)
         jw_memory_put(rt, opaque);
     return NULL;
+}
+
+/* The same for a SharedArrayBuffer over a shared memory; `opaque` is the JWShared. */
+static void *jw_shared_release(JSRuntime *rt, void *opaque, void *ptr, size_t size)
+{
+    (void)rt;
+    (void)ptr;
+    if (size == 0)
+        jw_shared_put(opaque);
+    return NULL;
+}
+
+/* A runtime's own part of a shared memory, whose reference it takes. NULL with an exception. */
+static JWMemory *jw_memory_over(JSContext *ctx, JWShared *s)
+{
+    JWMemory *m = js_mallocz(ctx, sizeof(*m));
+
+    if (m == NULL) {
+        jw_shared_put(s);
+        return NULL;
+    }
+#if QJS_WASM_GUARD
+    jw_guard();
+#endif
+    m->refs = 1;
+    m->sh = s;
+    m->base = s->base;
+    m->reserved = s->reserved;
+    m->max = s->max;
+    m->has_max = 1;
+    m->wide = s->wide;
+    m->buffer = JS_UNDEFINED;
+    init_list_head(&m->users);
+    ctx->rt->wasm->nmems++;
+    return m;
 }
 
 /* The addresses it can ever have are taken now, so that it never moves. NULL with an exception. */
@@ -2067,6 +2195,61 @@ static JWMemory *jw_memory_new(JSContext *ctx, uint32_t min, uint32_t max, int h
     return m;
 }
 
+/* A new memory as `l` says. NULL with an exception. */
+static JWMemory *jw_memory_make(JSContext *ctx, const JWLimits *l)
+{
+    JWMemory *m = jw_memory_new(ctx, l->min, l->max, l->has_max);
+    JWShared *s;
+
+    if (m == NULL)
+        return NULL;
+    m->wide = l->wide;
+    if (!l->threads)
+        return m;
+    s = calloc(1, sizeof(*s));
+    if (s == NULL || pthread_mutex_init(&s->lock, NULL) != 0) {
+        free(s);
+        jw_memory_put(ctx->rt, m);
+        JS_ThrowOutOfMemory(ctx);
+        return NULL;
+    }
+    s->refs = 1;
+    s->base = m->base;
+    s->reserved = m->reserved;
+    s->size = m->size;
+    s->max = m->max;
+    s->wide = m->wide;
+    init_list_head(&s->users);
+    pthread_mutex_lock(&jw_shared_lock);
+    s->next = jw_shared_all;
+    __atomic_store_n(&jw_shared_all, s, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&jw_shared_lock);
+    m->sh = s;
+    m->size = 0;                    /* that of `s` counts */
+    return m;
+}
+
+static int64_t jw_shared_grow(JSContext *ctx, JWMemory *m, uint32_t pages)
+{
+    JWShared *s = m->sh;
+    uint32_t old, most = s->max < JW_MAX_PAGES ? s->max : JW_MAX_PAGES;
+    size_t more = (size_t)pages * JW_PAGE;
+    struct list_head *el;
+
+    (void)ctx;
+    pthread_mutex_lock(&s->lock);
+    old = (uint32_t)(s->size / JW_PAGE);
+    if (pages > most - old || more > s->reserved - s->size || (more != 0 && mprotect(s->base + s->size, more, PROT_READ | PROT_WRITE) != 0)) {
+        pthread_mutex_unlock(&s->lock);
+        return -1;
+    }
+    __atomic_store_n(&s->size, s->size + more, __ATOMIC_RELEASE);
+    list_for_each(el, &s->users)
+        jw_user_size(list_entry(el, JWMemUser, threads), s->size);
+    pthread_mutex_unlock(&s->lock);
+    return old;                     /* the buffer keeps its length, and the next who asks for it gets another one */
+}
+
 /* The ArrayBuffer over the memory's old size has no memory from now on. */
 static void jw_memory_detach(JSContext *ctx, JWMemory *m)
 {
@@ -2090,19 +2273,16 @@ static int64_t jw_memory_grow(JSContext *ctx, JWMemory *m, uint32_t pages)
     size_t more = (size_t)pages * JW_PAGE;
     struct list_head *el;
 
+    if (m->sh != NULL)
+        return jw_shared_grow(ctx, m, pages);
     if (pages > most - old || more > m->reserved - m->size)
         return -1;
     if (more != 0 && mprotect(m->base + m->size, more, PROT_READ | PROT_WRITE) != 0)
         return -1;
     jw_memory_detach(ctx, m);
     m->size += more;
-    list_for_each(el, &m->users) {
-        JWMemUser *u = list_entry(el, JWMemUser, link);
-
-        u->ref->size = m->size;
-        if (u->ref == (void *)u->in)
-            u->in->mem_near = jw_near_end(m->size);
-    }
+    list_for_each(el, &m->users)
+        jw_user_size(list_entry(el, JWMemUser, link), m->size);
     return old;
 }
 
@@ -2688,7 +2868,7 @@ static void js_wasm_instance_finalizer(JSRuntime *rt, JSValueConst val)
     list_del(&own->link);
     for (i = 0; own->memu != NULL && i < m->nmems; i++)
         if (own->memu[i].m != NULL) {
-            list_del(&own->memu[i].link);
+            jw_user_remove(&own->memu[i]);
             jw_memory_put(rt, own->memu[i].m);
         }
     for (i = 0; own->tabu != NULL && i < m->ntables; i++)
@@ -3111,7 +3291,9 @@ static int jw_check_import(JSContext *ctx, const JWModule *m, uint32_t i, JSValu
             bad = "memory import must be a WebAssembly.Memory object";
         else if (t->wide != w->wide)
             bad = "memory import has another type of address";
-        else if (t->size / JW_PAGE < w->min)
+        else if ((t->sh != NULL) != w->threads)
+            bad = w->threads ? "memory import must be shared" : "memory import must not be shared";
+        else if (jw_memory_size(t) / JW_PAGE < w->min)
             bad = "memory import has fewer pages than the initial size";
         else if (w->has_max && (!t->has_max || t->max > w->max))
             bad = "memory import has no maximum or a larger one than declared";
@@ -3245,10 +3427,9 @@ static int jw_make_parts(JSContext *ctx, JWInstance *in)
         JWMemory *mem;
 
         if (i >= m->nimpmem) {
-            mem = jw_memory_new(ctx, m->mems[i].min, m->mems[i].max, m->mems[i].has_max);
+            mem = jw_memory_make(ctx, &m->mems[i]);
             if (mem == NULL)
                 return -1;
-            mem->wide = m->mems[i].wide;
             own->mems[i] = jw_object(ctx, JS_UNDEFINED, JO_MEMORY, mem);
             if (JS_IsException(own->mems[i])) {
                 own->mems[i] = JS_UNDEFINED;
@@ -3262,10 +3443,7 @@ static int jw_make_parts(JSContext *ctx, JWInstance *in)
         u->in = in;
         u->ref = jw_memref(in, i);
         u->ref->base = mem->base;
-        u->ref->size = mem->size;
-        if (i == 0)
-            in->mem_near = jw_near_end(mem->size);
-        list_add_tail(&u->link, &mem->users);
+        jw_user_add(u, mem);
     }
     for (i = 0; i < m->ntables; i++) {
         JWTable *t;
@@ -3835,7 +4013,6 @@ static JSValue js_wasm_memory_ctor(JSContext *ctx, JSValueConst new_target, int 
     JWMemory *m;
     JWLimits l;
     JSValue v;
-    int shared;
 
     (void)argc;
     if (!JS_IsObject(argv[0]))
@@ -3845,14 +4022,13 @@ static JSValue js_wasm_memory_ctor(JSContext *ctx, JSValueConst new_target, int 
     v = JS_GetPropertyStr(ctx, argv[0], "shared");
     if (JS_IsException(v))
         return v;
-    shared = JS_ToBool(ctx, v);
+    l.threads = JS_ToBool(ctx, v) != 0;
     JS_FreeValue(ctx, v);
-    if (shared)
-        return JS_ThrowTypeError(ctx, "WebAssembly.Memory(): shared memories are not supported");
-    m = jw_memory_new(ctx, l.min, l.max, l.has_max);
+    if (l.threads && !l.has_max)
+        return JS_ThrowTypeError(ctx, "WebAssembly.Memory(): If shared is true, maximum property should be specified.");
+    m = jw_memory_make(ctx, &l);
     if (m == NULL)
         return JS_EXCEPTION;
-    m->wide = l.wide;
     v = jw_object(ctx, new_target, JO_MEMORY, m);
     if (JS_IsException(v))
         jw_memory_put(ctx->rt, m);
@@ -3876,12 +4052,40 @@ static JSValue js_wasm_memory_grow(JSContext *ctx, JSValueConst this_val, int ar
     return jw_size(ctx, m->wide, (uint32_t)r);
 }
 
+/* A frozen SharedArrayBuffer over the first `size` bytes. */
+static JSValue jw_shared_buffer(JSContext *ctx, JWShared *s, size_t size)
+{
+    JSValue b;
+
+    jw_shared_find(s->base);        /* one more reference, for the buffer */
+    b = JS_NewArrayBuffer(ctx, s->base, size, 0, jw_shared_release, s, true);
+    if (JS_IsException(b))
+        jw_shared_put(s);
+    else
+        JS_PreventExtensions(ctx, b);
+    return b;
+}
+
 static JSValue js_wasm_memory_buffer(JSContext *ctx, JSValueConst this_val)
 {
     JWMemory *m = JS_GetOpaque(this_val, ctx->rt->wasm->cls[JO_MEMORY]);
 
     if (m == NULL)
         return jw_not_a(ctx, "Memory");
+    if (m->sh != NULL) {
+        size_t size = jw_memory_size(m);
+        JSValue b = m->buffer;
+
+        if (!JS_IsUndefined(b) && (size_t)JS_VALUE_GET_OBJ(b)->u.array_buffer->byte_length == size)
+            return js_dup(b);
+        m->buffer = JS_UNDEFINED;   /* another thread made the memory larger */
+        JS_FreeValue(ctx, b);
+        b = jw_shared_buffer(ctx, m->sh, size);
+        if (JS_IsException(b))
+            return b;
+        m->buffer = b;
+        return js_dup(b);
+    }
     if (JS_IsUndefined(m->buffer)) {
         JSValue b = JS_NewArrayBuffer(ctx, m->base, m->size, 0, jw_buffer_release, m, false);
 

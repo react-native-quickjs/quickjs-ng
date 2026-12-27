@@ -3814,6 +3814,18 @@ static int typed_array_init(JSContext *ctx, JSValue obj, JSValue buffer,
                             uint64_t offset, uint64_t len, bool track_rab);
 static JSValue JS_ThrowTypeErrorDetachedArrayBuffer(JSContext *ctx);
 static JSValue JS_ThrowTypeErrorImmutableArrayBuffer(JSContext *ctx);
+#if QJS_WASM && !QJS_JIT_TPL
+static void *jw_shared_release(JSRuntime *rt, void *opaque, void *ptr, size_t size);
+#endif
+/* A SharedArrayBuffer over a WebAssembly memory: the program's functions for such buffers did not make its bytes. */
+static bool js_is_wasm_shared(JSReallocArrayBufferDataFunc *func)
+{
+#if QJS_WASM && !QJS_JIT_TPL
+    return func == jw_shared_release;
+#else
+    return false;
+#endif
+}
 static JSValue JS_ThrowTypeErrorArrayBufferOOB(JSContext *ctx);
 static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
                              bool is_arg);
@@ -133541,6 +133553,7 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
 #if QJS_EMBED
             realloc_func != js_store_realloc &&
 #endif
+            !js_is_wasm_shared(realloc_func) &&
             rt->sab_funcs.sab_dup) {
             rt->sab_funcs.sab_dup(rt->sab_funcs.sab_opaque, buf);
         }
@@ -133716,7 +133729,7 @@ static void js_array_buffer_finalizer(JSRuntime *rt, JSValueConst val)
             JS_StoreUnref(abuf->opaque);
         } else
 #endif
-        if (abuf->shared && rt->sab_funcs.sab_free) {
+        if (abuf->shared && rt->sab_funcs.sab_free && !js_is_wasm_shared(abuf->realloc_func)) {
             rt->sab_funcs.sab_free(rt->sab_funcs.sab_opaque, abuf->data);
         } else {
             if (abuf->realloc_func)
