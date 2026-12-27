@@ -3983,6 +3983,8 @@ static void js_sab_free(void *opaque, void *ptr)
 {
     JSSABHeader *sab;
     int ref_count;
+    if (JS_FreeWasmMemory(ptr))
+        return;
     sab = (JSSABHeader *)((uint8_t *)ptr - sizeof(JSSABHeader));
     ref_count = atomic_add_int(&sab->ref_count, -1);
     assert(ref_count >= 0);
@@ -3994,6 +3996,8 @@ static void js_sab_free(void *opaque, void *ptr)
 static void js_sab_dup(void *opaque, void *ptr)
 {
     JSSABHeader *sab;
+    if (JS_DupWasmMemory(ptr))
+        return;
     sab = (JSSABHeader *)((uint8_t *)ptr - sizeof(JSSABHeader));
     atomic_add_int(&sab->ref_count, 1);
 }

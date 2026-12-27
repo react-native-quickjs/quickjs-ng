@@ -4142,6 +4142,115 @@ static JSValue jw_shared_buffer(JSContext *ctx, JWShared *s, size_t size)
     return b;
 }
 
+/* The shared memory that a SharedArrayBuffer is over, or NULL. */
+static JWShared *jw_shared_of(const JSArrayBuffer *b)
+{
+    return b->realloc_func == jw_shared_release ? b->opaque : NULL;
+}
+
+/* For another thread of the process: 1 when `p` is no shared memory, no buffer over one and no module. */
+static int jw_write_shared(BCWriterState *s, JSObject *p)
+{
+    JSRuntime *rt = s->ctx->rt;
+    JWShared *sh = NULL;
+    JWMemory *m;
+    JWModule *mod;
+
+    if (rt->wasm != NULL && (mod = JS_GetOpaque(JS_MKPTR(JS_TAG_OBJECT, p), rt->wasm->cls[JO_MODULE])) != NULL) {
+        bc_put_u8(s, BC_TAG_WASM_MODULE);
+        bc_put_leb128(s, mod->len);
+        dbuf_put(&s->dbuf, mod->bytes, mod->len);
+        return 0;
+    }
+    if (p->class_id == JS_CLASS_SHARED_ARRAY_BUFFER)
+        sh = jw_shared_of(p->u.array_buffer);
+    else if (rt->wasm != NULL && (m = JS_GetOpaque(JS_MKPTR(JS_TAG_OBJECT, p), rt->wasm->cls[JO_MEMORY])) != NULL)
+        sh = m->sh;
+    if (sh == NULL)
+        return 1;
+    if (js_resize_array(s->ctx, (void **)&s->sab_tab, sizeof(s->sab_tab[0]), &s->sab_tab_size, s->sab_tab_len + 1))
+        return -1;
+    s->sab_tab[s->sab_tab_len++] = sh->base;
+    bc_put_u8(s, p->class_id == JS_CLASS_SHARED_ARRAY_BUFFER ? BC_TAG_WASM_BUFFER : BC_TAG_WASM_MEMORY);
+    bc_put_u64(s, (uintptr_t)sh->base);
+    if (p->class_id == JS_CLASS_SHARED_ARRAY_BUFFER)
+        bc_put_leb128(s, p->u.array_buffer->byte_length);
+    return 0;
+}
+
+static JSValue jw_read_module(BCReaderState *s)
+{
+    JSContext *ctx = s->ctx;
+    uint32_t len;
+    JWModule *m;
+    uint8_t *p;
+    JSValue v;
+
+    if (bc_get_leb128(s, &len))
+        return JS_EXCEPTION;
+    if (ctx->rt->wasm == NULL || len > (size_t)(s->buf_end - s->ptr))
+        return JS_ThrowTypeError(ctx, "invalid WebAssembly.Module");
+    p = malloc(len != 0 ? len : 1);
+    if (p == NULL)
+        return JS_ThrowOutOfMemory(ctx);
+    memcpy(p, s->ptr, len);
+    s->ptr += len;
+    m = jw_module_new(ctx, p, len, "WebAssembly.Module()");     /* `p` is its own now, also when this fails */
+    if (m == NULL)
+        return JS_EXCEPTION;
+    v = jw_object(ctx, JS_UNDEFINED, JO_MODULE, m);
+    if (JS_IsException(v)) {
+        jw_module_put(ctx->rt, m);
+        return v;
+    }
+    if (BC_add_object_ref(s, v)) {
+        JS_FreeValue(ctx, v);
+        return JS_EXCEPTION;
+    }
+    return v;
+}
+
+/* The address is that of a shared memory which is still there, or this throws. */
+static JSValue jw_read_shared(BCReaderState *s, uint8_t tag)
+{
+    JSContext *ctx = s->ctx;
+    uint32_t len = 0;
+    JWShared *sh;
+    JWMemory *m;
+    JSValue v;
+    uint64_t at;
+
+    if (tag == BC_TAG_WASM_MODULE)
+        return jw_read_module(s);
+    if (bc_get_u64(s, &at) || (tag == BC_TAG_WASM_BUFFER && bc_get_leb128(s, &len)))
+        return JS_EXCEPTION;
+    if (js_resize_array(ctx, (void **)&s->sab_tab, sizeof(s->sab_tab[0]), &s->sab_tab_size, s->sab_tab_len + 1))
+        return JS_EXCEPTION;
+    sh = ctx->rt->wasm != NULL ? jw_shared_find((void *)(uintptr_t)at) : NULL;
+    if (sh == NULL)
+        return JS_ThrowTypeError(ctx, "no shared WebAssembly.Memory is there");
+    if (tag == BC_TAG_WASM_BUFFER) {
+        v = len % JW_PAGE != 0 || len > __atomic_load_n(&sh->size, __ATOMIC_ACQUIRE) ? JS_ThrowTypeError(ctx, "invalid array buffer") :
+            jw_shared_buffer(ctx, sh, len);
+        jw_shared_put(sh);
+    } else {
+        m = jw_memory_over(ctx, sh);
+        if (m == NULL)
+            return JS_EXCEPTION;
+        v = jw_object(ctx, JS_UNDEFINED, JO_MEMORY, m);
+        if (JS_IsException(v))
+            jw_memory_put(ctx->rt, m);
+    }
+    if (JS_IsException(v))
+        return v;
+    s->sab_tab[s->sab_tab_len++] = (void *)(uintptr_t)at;
+    if (BC_add_object_ref(s, v)) {
+        JS_FreeValue(ctx, v);
+        return JS_EXCEPTION;
+    }
+    return v;
+}
+
 static JSValue js_wasm_memory_buffer(JSContext *ctx, JSValueConst this_val)
 {
     JWMemory *m = JS_GetOpaque(this_val, ctx->rt->wasm->cls[JO_MEMORY]);

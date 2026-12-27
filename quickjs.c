@@ -101499,6 +101499,11 @@ typedef enum BCTagEnum {
     BC_TAG_REGVM_FUNCTION_BYTECODE,
     /* the outermost of functions in packed form (quickjs-regvm-pack.inc) */
     BC_TAG_REGVM_PACKED,
+    /* a shared WebAssembly.Memory, and a SharedArrayBuffer over one: only with JS_WRITE_OBJ_SAB */
+    BC_TAG_WASM_MEMORY,
+    BC_TAG_WASM_BUFFER,
+    /* a WebAssembly.Module, as its bytes, under the same condition */
+    BC_TAG_WASM_MODULE,
 } BCTagEnum;
 
 /* in the place of the number of atoms: the file is in packed form (quickjs-regvm-pack.inc) */
@@ -101582,6 +101587,10 @@ static const char * const bc_tag_str[] = {
     "Set",
     "Symbol",
     "regvm-function",
+    "regvm-packed",
+    "WebAssembly.Memory",
+    "WebAssembly.Memory buffer",
+    "WebAssembly.Module",
 };
 
 static const char *bc_tag_name(uint8_t tag)
@@ -102879,6 +102888,9 @@ static int JS_WriteRegExp(BCWriterState *s, JSRegExp regexp)
     return 0;
 }
 
+#if QJS_WASM && !QJS_JIT_TPL
+static int jw_write_shared(BCWriterState *s, JSObject *p);
+#endif
 static int JS_WriteMap(BCWriterState *s, struct JSMapState *map_state);
 static int JS_WriteSet(BCWriterState *s, struct JSMapState *map_state);
 
@@ -102981,6 +102993,11 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj)
             case JS_CLASS_SHARED_ARRAY_BUFFER:
                 if (!s->allow_sab)
                     goto invalid_tag;
+#if QJS_WASM && !QJS_JIT_TPL
+                ret = jw_write_shared(s, p);
+                if (ret <= 0)
+                    break;
+#endif
                 ret = JS_WriteSharedArrayBuffer(s, obj);
                 break;
             case JS_CLASS_REGEXP:
@@ -103009,6 +103026,9 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj)
             default:
                 if (is_typed_array(p->class_id)) {
                     ret = JS_WriteTypedArray(s, obj);
+#if QJS_WASM && !QJS_JIT_TPL
+                } else if (s->allow_sab && (ret = jw_write_shared(s, p)) <= 0) {
+#endif
                 } else {
                     JS_ThrowTypeError(s->ctx, "unsupported object class");
                     ret = -1;
@@ -105664,6 +105684,10 @@ static JSValue JS_ReadArrayBuffer(BCReaderState *s)
     return JS_EXCEPTION;
 }
 
+#if QJS_WASM && !QJS_JIT_TPL
+static JSValue jw_read_shared(BCReaderState *s, uint8_t tag);
+#endif
+
 static JSValue JS_ReadSharedArrayBuffer(BCReaderState *s)
 {
     JSContext *ctx = s->ctx;
@@ -105895,6 +105919,15 @@ static JSValue JS_ReadObjectRec(BCReaderState *s)
             goto invalid_tag;
         obj = JS_ReadSharedArrayBuffer(s);
         break;
+#if QJS_WASM && !QJS_JIT_TPL
+    case BC_TAG_WASM_MEMORY:
+    case BC_TAG_WASM_BUFFER:
+    case BC_TAG_WASM_MODULE:
+        if (!s->allow_sab)
+            goto invalid_tag;
+        obj = jw_read_shared(s, tag);
+        break;
+#endif
     case BC_TAG_REGEXP:
         obj = JS_ReadRegExp(s);
         break;
@@ -140084,6 +140117,30 @@ static no_inline void js_debug_exception(JSContext *ctx)
 #if QJS_WASM && !QJS_JIT_TPL
 #include "quickjs-wasm-rt.inc"
 #endif
+
+bool JS_DupWasmMemory(void *ptr)
+{
+#if QJS_WASM && !QJS_JIT_TPL
+    return jw_shared_find(ptr) != NULL;
+#else
+    return false;
+#endif
+}
+
+bool JS_FreeWasmMemory(void *ptr)
+{
+#if QJS_WASM && !QJS_JIT_TPL
+    JWShared *s = jw_shared_find(ptr);
+
+    if (s != NULL) {
+        jw_shared_put(s);
+        jw_shared_put(s);
+        return true;
+    }
+#endif
+    return false;
+}
+
 #if QJS_EMBED
 #include "quickjs-embed.inc"
 #include "quickjs-embed-code.inc"

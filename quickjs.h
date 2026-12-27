@@ -1668,6 +1668,10 @@ typedef struct {
     void *sab_opaque;
 } JSSharedArrayBufferFunctions;
 JS_EXTERN void JS_SetSharedArrayBufferFunctions(JSRuntime *rt, const JSSharedArrayBufferFunctions *sf);
+/* What JSSABTab lists may also be the bytes of a shared WebAssembly.Memory, which sab_alloc did not make. These take and give back a reference to
+   such a memory; false: `ptr` is no such one, and nothing was done. Any thread may call them. */
+JS_EXTERN bool JS_DupWasmMemory(void *ptr);
+JS_EXTERN bool JS_FreeWasmMemory(void *ptr);
 
 typedef enum JSPromiseStateEnum {
     // argument to JS_PromiseState() was not in fact a promise
