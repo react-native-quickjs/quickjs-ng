@@ -799,6 +799,7 @@ static void gcp_in_reconcile(JSRuntime *rt)
         gcl_search(rt);
     if (rt->gcl.sus_n - rt->gcl.later_n < 500 || rt->malloc_state.malloc_size < rt->gcl.base)
         rt->gcl.base = rt->malloc_state.malloc_size;
+    js_gc_limit_alive(rt, rt->gcl.base);
     gcl_rest(rt);
     while (rt->gcp.phase >= GCP_FREE && !gcp_over(rt))
         gcp_step(rt);

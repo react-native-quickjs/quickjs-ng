@@ -535,6 +535,7 @@ int JS_SetGCLocal(JSRuntime *rt, bool on)
             gcl_hub = atoi(js_env("QJS_GC_HUB"));
     }
     rt->gcl.on = on;
+    js_gc_near_limit(rt, rt->malloc_state.malloc_size);
     rt->gcl.fixed = js_env("QJS_GC_NOTES") != NULL;
     rt->gcl.notes = on && (!rt->gcl.fixed || atoi(js_env("QJS_GC_NOTES")) != 0);
     if (js_env("QJS_GC_GROW"))

@@ -1435,6 +1435,7 @@ static void gcw_end(JSRuntime *rt, JSGCReader *w)
     /* What is in use now has all that was thrown away since the walk began. Of what is new since then as large a part counts as turned out to live of the rest:
        all of it in a program that only grows. */
     w->base = now > live && w->size0 != 0 ? live + (size_t)((double)(now - live) * (double)live / (double)w->size0) : now;
+    js_gc_limit_alive(rt, w->base);
     __atomic_store_n(&w->state, GCW_DROP, __ATOMIC_RELEASE);
     sem_post(&w->wake);
 }
@@ -1529,6 +1530,20 @@ static void gcw_copy_some(JSRuntime *rt)
 static bool gcw_copies(JSRuntime *rt)
 {
     return rt->gcw != NULL && __atomic_load_n(&rt->gcw->state, __ATOMIC_ACQUIRE) == GCW_COPY && !__atomic_load_n(&rt->gcw->cancel, __ATOMIC_RELAXED);
+}
+/* The whole heap was collected in one stop: so much is alive. */
+static void gcw_collected(JSRuntime *rt)
+{
+    JSGCReader *w = rt->gcw;
+
+    if (w != NULL) {
+        w->base = w->size0 = rt->malloc_state.malloc_size;
+        w->freed = 0;
+        if (rt->arena_state.walking) {          /* what was freed goes back when the walk has ended: that is to be soon */
+            __atomic_store_n(&w->cancel, 1, __ATOMIC_RELEASE);
+            sem_post(&w->wake);
+        }
+    }
 }
 /* Whether the reader waits and there is work for it: then this thread does its part sooner. */
 static bool gcw_hurry(JSRuntime *rt) { return gcw_open(rt) && rt->malloc_state.malloc_size > rt->gcw->size0 + (rt->gcw->size0 >> 2); }
@@ -1695,6 +1710,7 @@ int JS_SetGCReader(JSRuntime *rt, int grow)
     rt->gcl.on = true;                          /* whatever is due by the size of the heap is up to the reader */
     rt->gcl.fixed = true;
     rt->gcl.notes = false;
+    js_gc_near_limit(rt, rt->malloc_state.malloc_size);
     return 0;
 }
 

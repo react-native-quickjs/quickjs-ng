@@ -1272,6 +1272,8 @@ struct JSRuntime {
     /* Young collections (js_gc_young): the number run since the last full one, the heap size after the last full one, and a request for a full one. */
     uint8_t gc_young_streak;
     bool gc_need_full;
+    size_t gc_last_at;      /* js_gc_last_chance says no until so much is in use */
+    bool gc_last;           /* all is to be collected in one stop, as soon as the registers are free: js_gc_last_chance */
     /* Set while full collections free most of the heap they walk: a young collection then only finds part of what the next full one would. */
     bool gc_young_off;
     size_t gc_full_after;
@@ -3705,6 +3707,7 @@ static inline JSObject *js_jit_only(JSRuntime *rt, const JSFunctionBytecode *b)
     return b->jit_self != NULL && !gcp_gone(rt, b->jit_self) ? b->jit_self : NULL;
 }
 #endif
+static no_inline void js_gc_in_one(JSRuntime *rt);
 static bool gcp_dead_add(JSRuntime *rt, JSValue v);
 static inline void js_hide_dead(JSRuntime *rt, JSObject *p);
 struct JSFreeNode;
@@ -4558,6 +4561,35 @@ static int gc_stat_on = -1;
    separately, by the heap's growth over what the last full one left. */
 #define GC_YOUNG_STEP ((size_t)8 << 20)
 static void js_gc_rearm_pace0(JSRuntime *rt, size_t before, size_t after);
+/* Near the limit is the last quarter below it: what is free of that is for the nursery. */
+static inline size_t js_gc_limit_near(size_t limit) { return limit - (limit >> 2); }
+/* Half of what is left between `size` and the limit may be used before all is collected in one stop again. */
+static size_t js_gc_limit_half(size_t size, size_t limit) { return size + max_int64(size < limit ? (limit - size) >> 1 : 0, limit >> 6); }
+
+/* Garbage is looked for in pieces or by the reader thread, which takes its time: is there none left? */
+static bool js_gc_last_chance(JSRuntime *rt)
+{
+    size_t size = rt->malloc_state.malloc_size, limit = rt->malloc_state.malloc_limit;
+
+    return rt->gcl.on && limit != 0 && size > js_gc_limit_near(limit) && size > rt->gc_last_at;
+}
+
+/* A search has ended and `alive` is in use: when that is less than the last collection in one stop left, the next one is due earlier. */
+static void js_gc_limit_alive(JSRuntime *rt, size_t alive)
+{
+    if (unlikely(rt->gc_last_at != 0))
+        rt->gc_last_at = min_int64(rt->gc_last_at, js_gc_limit_half(alive, rt->malloc_state.malloc_limit));
+}
+
+/* A collector that takes its time is asked again where js_gc_last_chance begins to say yes, and above that whenever half of what is left has been used. */
+static void js_gc_near_limit(JSRuntime *rt, size_t size)
+{
+    size_t limit = rt->malloc_state.malloc_limit, last = js_gc_limit_near(limit);
+
+    if (rt->gcl.on && limit != 0 && rt->malloc_gc_threshold > last)
+        rt->malloc_gc_threshold = size < last ? last : js_gc_limit_half(size, limit);
+}
+
 static void js_gc_rearm_pace(JSRuntime *rt, size_t before, size_t after)
 {
     js_gc_rearm_pace0(rt, before, after);
@@ -4567,6 +4599,7 @@ static void js_gc_rearm_pace(JSRuntime *rt, size_t before, size_t after)
         if (rt->malloc_gc_threshold > after + cap)
             rt->malloc_gc_threshold = after + cap;
     }
+    js_gc_near_limit(rt, after);
 }
 static void js_gc_rearm_pace0(JSRuntime *rt, size_t before, size_t after)
 {
@@ -4613,9 +4646,10 @@ static __attribute__((noinline)) void js_trigger_gc_slow(JSRuntime *rt, size_t s
     force_gc = ((rt->malloc_state.malloc_size + size) >
                 rt->malloc_gc_threshold);
 #endif
-    if (force_gc && rt->gcp.on && gcp_busy(rt) && rt->malloc_state.malloc_size < rt->malloc_gc_threshold * 2) {
+    if (force_gc && rt->gcp.on && gcp_busy(rt) && rt->malloc_state.malloc_size < rt->malloc_gc_threshold * 2 && !js_gc_last_chance(rt)) {
         /* what waits to be freed is part of what is in use: the pieces have to go on first */
         rt->malloc_gc_threshold += rt->malloc_gc_threshold >> 4;
+        js_gc_near_limit(rt, rt->malloc_state.malloc_size);
         rt->gcp.more = true;
         return;
     }
@@ -6386,6 +6420,8 @@ JSRuntime *JS_NewRuntime(void)
 void JS_SetMemoryLimit(JSRuntime *rt, size_t limit)
 {
     rt->malloc_state.malloc_limit = limit;
+    rt->gc_last_at = 0;
+    js_gc_near_limit(rt, rt->malloc_state.malloc_size);
 }
 
 void JS_SetDumpFlags(JSRuntime *rt, uint64_t flags)
@@ -7341,6 +7377,14 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
         }
         break;
     }
+    /* The marks that start a collection move with the nursery (y_marks_move), so in the last eighth below a limit it is emptied before it is full, and
+       js_drc_reconcile looks whether that was enough. Not in all of the last quarter: a program that lives there would have a small nursery for good. */
+    if (unlikely(rt->malloc_state.malloc_limit != 0) && rt->gcl.on && yn->nurs_n >= 4 &&
+        rt->malloc_state.malloc_size + y_chunk_sz > rt->malloc_state.malloc_limit - (rt->malloc_state.malloc_limit >> 3)) {
+        k->cur = NULL;
+        qjs_y_trip(ctx);
+        return 0;
+    }
     /* a chunk counts as memory in use: where the limit leaves no room for it, objects come from malloc, which may still have some */
     if (rt->malloc_state.malloc_size + y_chunk_sz > rt->malloc_state.malloc_limit - 1) { k->cur = NULL; return 0; }
     /* without memory for the tables there is no chunk */
@@ -7783,6 +7827,7 @@ static void js_free_names(JSRuntime *rt);
 static void js_texts_free(JSRuntime *rt);
 void JS_FreeRuntime(JSRuntime *rt)
 {
+    rt->malloc_state.malloc_limit = 0;          /* no collection begins because of it any more */
     js_eval_forget(rt);
     js_free_rt(rt, rt->evals);
     rt->evals = NULL;
@@ -17296,6 +17341,8 @@ static void js_drc_reconcile(JSRuntime *rt)
     js_drc_rearm_malloc_mark(rt);
     if (rt->gcp.on)
         rt->gcp.last = js_cycles();
+    if (unlikely(rt->gc_last || js_gc_last_chance(rt)) && !rt->gcp.ending)
+        js_gc_in_one(rt);
 }
 
 /* Arm the allocation mark that forces the next safepoint to reconcile: a
@@ -18943,6 +18990,21 @@ static bool js_gc_pick_young(JSRuntime *rt)
     return js_gc_young_on && !rt->gc_young_off && !rt->gc_need_full && rt->gc_young_streak < 7 && rt->gc_full_after != 0;
 }
 
+/* Then all is collected in one stop. */
+static no_inline void js_gc_in_one(JSRuntime *rt)
+{
+    size_t before = rt->malloc_state.malloc_size;
+
+    rt->gc_last = false;
+    js_run_gc(rt, false);
+    js_gc_rearm_pace(rt, before, rt->malloc_state.malloc_size);
+    /* a program that needs so much is not collected all the time */
+    rt->gc_last_at = rt->malloc_state.malloc_limit != 0 ? js_gc_limit_half(rt->malloc_state.malloc_size, rt->malloc_state.malloc_limit) : 0;
+#if JS_GC_READER
+    gcw_collected(rt);
+#endif
+}
+
 /* The collection at a safepoint, with the registers pinned and the parked values drained by the caller (js_drc_reconcile). */
 static void js_gc_auto_pinned(JSRuntime *rt)
 {
@@ -18952,8 +19014,13 @@ static void js_gc_auto_pinned(JSRuntime *rt)
     if (rt->gcl.on && gcp_able(rt)) {       /* what is new is looked at in every reconcile, and gcp_due says when it is time for the whole heap */
         size_t size = rt->malloc_state.malloc_size;
 
+        if (js_gc_last_chance(rt)) {
+            rt->gc_last = true;             /* js_drc_reconcile does it when the registers are free again */
+            return;
+        }
         rt->gc_pending = false;
         rt->malloc_gc_threshold = size + max_int64(size >> 3, GC_MIN_STEP);
+        js_gc_near_limit(rt, size);
         return;
     }
     gc_stat_init();
@@ -18978,8 +19045,13 @@ static void js_gc_auto(JSRuntime *rt)
     if (rt->gcl.on && gcp_able(rt)) {       /* what is new is looked at in every reconcile, and gcp_due says when it is time for the whole heap */
         size_t size = rt->malloc_state.malloc_size;
 
+        if (js_gc_last_chance(rt)) {
+            js_gc_in_one(rt);
+            return;
+        }
         rt->gc_pending = false;
         rt->malloc_gc_threshold = size + max_int64(size >> 3, GC_MIN_STEP);
+        js_gc_near_limit(rt, size);
         return;
     }
     young = js_gc_pick_young(rt);
