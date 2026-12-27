@@ -794,7 +794,7 @@ static int64_t js_chain_start(const char *t, size_t pos)
     for (;;) {
         for (j = i; j > low && js_is_blank(t[j - 1]); j--)
             ;
-        if (i == pos && (t[pos] == '(' || t[pos] == '`') && j > low && (js_is_name_byte(t[j - 1]) || t[j - 1] == ')' || t[j - 1] == ']')) {
+        if (i == pos && (t[pos] == '(' || t[pos] == '`') && j > low && (js_is_name_byte(t[j - 1]) || t[j - 1] == ')' || t[j - 1] == ']' || t[j - 1] == '`')) {
             /* the brackets of the call: what is called is before them */
         } else if (j > low && t[j - 1] == '.' && !(j > low + 1 && t[j - 2] == '.')) {
             j--;
@@ -807,9 +807,16 @@ static int64_t js_chain_start(const char *t, size_t pos)
         }
         while (j > low && js_is_blank(t[j - 1]))
             j--;
-        while (j > low && (t[j - 1] == ')' || t[j - 1] == ']')) {
+        while (j > low && (t[j - 1] == ')' || t[j - 1] == ']' || t[j - 1] == '`')) {
             int depth = 0;
 
+            if (t[j - 1] == '`') { /* the template of a tag, if nothing is put into it */
+                for (j--; j > low && t[j - 1] != '`' && t[j - 1] != '}' && t[j - 1] != '\\'; j--)
+                    ;
+                if (j == low || t[--j] != '`')
+                    return -1;
+                continue;
+            }
             do {
                 j--;
                 if (t[j] == '"' || t[j] == '\'') {
@@ -897,6 +904,8 @@ static bool js_put_callee(DynBuf *d, const char *t, size_t len, size_t pos)
             j = js_skip_brackets(t, i, end);
             while (k < j - 1 && (js_is_name_byte(t[k]) || t[k] == '.'))
                 k++;
+            if (k == i + 1 && k + 1 >= j)
+                return false; /* (): there is no value in them */
             if (k == j - 1)
                 dbuf_put(d, (const uint8_t *)t + i + 1, j - i - 2);
             else
@@ -906,6 +915,11 @@ static bool js_put_callee(DynBuf *d, const char *t, size_t len, size_t pos)
         } else if (c == '(' && i < pos) {
             dbuf_putstr(d, "(...)");
             i = js_skip_brackets(t, i, end);
+        } else if (c == '`' && i < pos && any) {
+            dbuf_putstr(d, "(...)");
+            for (i++; i < pos && t[i] != '`'; i++)
+                ;
+            i++;
         } else {
             break;
         }
