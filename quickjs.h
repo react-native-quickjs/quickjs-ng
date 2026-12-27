@@ -1013,6 +1013,11 @@ typedef struct JSDebugLocalVar {
     int scope_level;
 } JSDebugLocalVar;
 
+/* Between a call with `on` and one without, reading the frames of a deep stack one after the other costs the same for each: the engine
+   goes on from the frame it gave last. The function that runs at the first call must not return before the last one; code that runs in
+   between, as for an evaluation, is no problem. Calls can be nested. */
+JS_EXTERN void JS_HoldDebugStack(JSContext *ctx, bool on);
+
 /* Get the call stack depth (0 when no frames are active). */
 JS_EXTERN int JS_GetStackDepth(JSContext *ctx);
 

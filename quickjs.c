@@ -915,6 +915,7 @@ struct JSRuntime {
     bool debug_no_reject;           /* the engine itself calls a reject function */
     struct JSStackFrame *debug_eval_frame; /* the copy of a frame that JS_EvalInDebugScope() evaluates in, or NULL */
     struct JSDebugEval *debug_eval; /* what goes with it */
+    struct JSDebugHeld *debug_held; /* the place in the stack that JS_HoldDebugStack() keeps, or NULL */
     bool debug_redefines;           /* a declaration at the top level can be one of a name that has one */
     struct { struct JSDebugFnInfo **tab; uint32_t count, size; } debug_infos; /* by the address of the function's bytecode */
     struct JSDebugFnInfo *debug_gone; /* functions that are gone, whose counts nobody has read yet */
@@ -8992,6 +8993,7 @@ int JS_GetStackDepth(JSContext *ctx)
     return 0;
 }
 
+void JS_HoldDebugStack(JSContext *ctx, bool on) { (void)ctx; (void)on; }
 const void *JS_GetDebugAwaiter(JSContext *ctx, int level) { (void)ctx; (void)level; return NULL; }
 void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_SetNextScriptColumn(JSRuntime *rt, int col) { (void)rt; (void)col; }
@@ -142277,15 +142279,103 @@ static bool js_debug_walk_next(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out)
     return false;
 }
 
-static bool js_debug_find_frame(JSRuntime *rt, int level, JSDebugFrame *out)
+/* The place that the last reader of a frame got to. The frames from `start` outwards stay as they are as long as it is kept. */
+typedef struct JSDebugHeld {
+    int count;                      /* of the calls that keep it */
+    const JSDebugEval *eval;        /* rt->debug_eval at that time: what it evaluates in is left out of the walk */
+    JSDebugWalk start, walk;
+    JSDebugFrame frame;             /* the one at `level`, which the walk gave last; -1: none yet */
+    int level;
+    bool normal;
+} JSDebugHeld;
+
+void JS_HoldDebugStack(JSContext *ctx, bool on)
+{
+    JSRuntime *rt = ctx->rt;
+    JSDebugHeld *h = rt->debug_held;
+
+    if (!on) {
+        if (h != NULL && --h->count == 0) {
+            rt->debug_held = NULL;
+            free(h);
+        }
+        return;
+    }
+    if (h != NULL) {
+        h->count++;
+        return;
+    }
+    h = malloc(sizeof(*h)); /* not the program's memory; without it each frame is looked for from the start */
+    if (h == NULL)
+        return;
+    js_debug_walk_init(rt, &h->start);
+    h->count = 1;
+    h->eval = rt->debug_eval;
+    h->level = -1;
+    rt->debug_held = h;
+}
+
+/* Is the stack that `h` was made for the one there is now? A frame that was entered since then would be the first of the walk. */
+static bool js_debug_is_held(JSRuntime *rt, const JSDebugHeld *h)
 {
     JSDebugWalk w;
 
     js_debug_walk_init(rt, &w);
-    while (js_debug_walk_next(rt, &w, out))
-        if (level-- == 0)
-            return true;
-    return false;
+    return h->eval == rt->debug_eval && h->start.it.sf == w.it.sf && h->start.it.light == w.it.light
+#if QJS_JIT
+        && h->start.act == w.act && h->start.run == w.run
+#endif
+        ;
+}
+
+static bool js_debug_is_normal(const JSDebugFrame *f)
+{
+    const JSFunctionBytecode *b = js_debug_frame_fn(f);
+
+    return b == NULL || b->func_kind == JS_FUNC_NORMAL;
+}
+
+/* `pnormal`: no function from the innermost to this one is async or a generator. */
+static bool js_debug_frame_at(JSRuntime *rt, int level, JSDebugFrame *out, bool *pnormal)
+{
+    JSDebugHeld *h = rt->debug_held;
+    JSDebugWalk w;
+
+    *pnormal = true;
+    if (level < 0)
+        return false;
+    if (h == NULL || !js_debug_is_held(rt, h)) {
+        js_debug_walk_init(rt, &w);
+        while (js_debug_walk_next(rt, &w, out)) {
+            *pnormal = *pnormal && js_debug_is_normal(out);
+            if (level-- == 0)
+                return true;
+        }
+        return false;
+    }
+    if (h->level < 0 || level < h->level) {
+        h->walk = h->start;
+        h->level = -1;
+        h->normal = true;
+    }
+    while (h->level < level) {
+        if (!js_debug_walk_next(rt, &h->walk, &h->frame)) {
+            h->level = -1;
+            return false;
+        }
+        h->normal = h->normal && js_debug_is_normal(&h->frame);
+        h->level++;
+    }
+    *out = h->frame;
+    *pnormal = h->normal;
+    return true;
+}
+
+static bool js_debug_find_frame(JSRuntime *rt, int level, JSDebugFrame *out)
+{
+    bool normal;
+
+    return js_debug_frame_at(rt, level, out, &normal);
 }
 
 /* The function of the frame with the program it runs, or NULL for a native one. */
@@ -142880,17 +142970,12 @@ static no_inline JSValue js_debug_call_again(JSContext *ctx)
 static void *js_debug_restartable(JSContext *ctx, int level)
 {
     JSRuntime *rt = ctx->rt;
-    JSDebugWalk w;
     JSDebugFrame f;
+    bool normal;
 
-    js_debug_walk_init(rt, &w);
-    for (int i = 0; js_debug_walk_next(rt, &w, &f); i++) {
+    if (js_debug_frame_at(rt, level, &f, &normal) && normal) {
         const JSFunctionBytecode *b = js_debug_frame_fn(&f);
 
-        if (b != NULL && b->func_kind != JS_FUNC_NORMAL)
-            return NULL;
-        if (i < level)
-            continue;
         if (b == NULL || !b->has_stops || f.cb != NULL || b->is_derived_class_constructor)
             return NULL;
 #if QJS_REGVM

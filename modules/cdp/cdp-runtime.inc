@@ -345,6 +345,7 @@ static Json *capture_frames(
   FrameInfo f;
   int r;
 
+  JS_HoldDebugStack(ctx, true);
   for (int level = 0, n = 0;
        n < max && (r = read_frame(agent, ctx, level, &f)) >= 0; level++) {
     if (r == 0) continue;
@@ -363,6 +364,7 @@ static Json *capture_frames(
     }
     release_frame(&f);
   }
+  JS_HoldDebugStack(ctx, false);
   return frames;
 }
 

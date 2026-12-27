@@ -754,11 +754,13 @@ static bool frame_in_box(QJSCDPAgent *agent, int group, const JSDebugFrameInfo *
 static bool stack_in_box(QJSCDPAgent *agent, JSContext *ctx, int group, bool all) {
   JSDebugFrameInfo f;
   bool boxed = false;
+  JS_HoldDebugStack(ctx, true);
   for (int level = 0; JS_GetFrameInfoAtLevel(ctx, level, &f) == 0; level++) {
     if (f.is_native) continue;
     boxed = frame_in_box(agent, group, &f);
     if (!all || !boxed) break;
   }
+  JS_HoldDebugStack(ctx, false);
   return boxed;
 }
 
@@ -1095,6 +1097,7 @@ static Json *call_frames(Session *s, JSContext *ctx, JSValueConst returned) {
   int r, ordinal = 0;
 
   agent->quiet++;
+  JS_HoldDebugStack(ctx, true);
   for (int level = 0; (r = read_frame(agent, ctx, level, &f)) >= 0; level++) {
     if (r == 0) continue;
     const Context *c = context_of(agent, f.ctx);
@@ -1141,6 +1144,7 @@ static Json *call_frames(Session *s, JSContext *ctx, JSValueConst returned) {
     ordinal++;
     release_frame(&f);
   }
+  JS_HoldDebugStack(ctx, false);
   agent->quiet--;
   return frames;
 }
@@ -2393,7 +2397,8 @@ static int wanted_frame(Session *s, int id, const Json *params, JSContext **pctx
     return -1;
   }
   FrameInfo k;
-  int r;
+  int r, found = -1;
+  if (ctx) JS_HoldDebugStack(ctx, true);
   for (int level = 0; ctx && (r = read_frame(s->agent, ctx, level, &k)) >= 0; level++) {
     if (r == 0) continue;
     JSContext *of = k.ctx;
@@ -2402,8 +2407,11 @@ static int wanted_frame(Session *s, int id, const Json *params, JSContext **pctx
     if (ordinal-- > 0) continue;
     if (!c || c->id != context) break;
     *pctx = of;
-    return level;
+    found = level;
+    break;
   }
+  if (ctx) JS_HoldDebugStack(ctx, false);
+  if (found >= 0) return found;
   send_error(s, id, missing);
   return -1;
 }

@@ -814,6 +814,67 @@ TEST_F(DebuggerTest, LightFramesAreVisibleToFrameInspection) {
   EXPECT_EQ(cap.levels[5].line, 5);
 }
 
+// A stack that is held reads the same as one that is not, also out of order and
+// while other code runs on top of it.
+TEST_F(DebuggerTest, AHeldStackHasTheSameFrames) {
+  static std::string plain, held, back, inside;
+  static int depth;
+  static bool nested;
+  static auto text = [](JSContext *ctx, int level) {
+    JSDebugFrameInfo f;
+    if (JS_GetFrameInfoAtLevel(ctx, level, &f) != 0) return std::string("none;");
+    const char *name =
+        f.func_name == JS_ATOM_NULL ? nullptr : JS_AtomToCString(ctx, f.func_name);
+    std::string out = (name ? name : "") + (":" + std::to_string(f.line)) + ":" +
+                      std::to_string(f.col) + (JS_CanRestartFrame(ctx, level) ? "r" : "") + ";";
+    JS_FreeCString(ctx, name);
+    return out;
+  };
+  static auto all = [](JSContext *ctx) {
+    std::string out;
+    for (int i = 0; i <= JS_GetStackDepth(ctx); i++) out += text(ctx, i);
+    return out;
+  };
+  plain = held = back = inside = "";
+  nested = false;
+  auto probe = [](JSContext *ctx, JSValueConst, int, JSValueConst *) -> JSValue {
+    if (nested) {
+      inside = all(ctx);
+      return JS_UNDEFINED;
+    }
+    depth = JS_GetStackDepth(ctx);
+    plain = all(ctx);
+    JS_HoldDebugStack(ctx, true);
+    held = all(ctx);
+    text(ctx, depth / 2);
+    nested = true;
+    const char code[] = "(function top() { probe() })()";
+    JS_FreeValue(ctx, JS_EvalInDebugScope(ctx, 1, 0, code, sizeof(code) - 1, "<in>"));
+    for (int i = depth; i >= 0; i--) back = text(ctx, i) + back;
+    JS_HoldDebugStack(ctx, false);
+    return JS_UNDEFINED;
+  };
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(ctx_, global, "probe", JS_NewCFunction(ctx_, probe, "probe", 0));
+  JS_FreeValue(ctx_, global);
+  // only code that was compiled for a debugger can be restarted
+  JS_SetDebugTraceHandler(
+      ctx_, [](JSContext *, JSAtom, JSAtom, int, int, int, void *) { return 0; }, nullptr);
+  JS_FreeValue(ctx_, eval("function down(n) {\n"
+                          "  if (n === 0) return probe(), 0;\n"
+                          "  if (n % 7 === 0) return [n].map(x => down(x - 1))[0] + 1;\n"
+                          "  if (n === 30) { gen().next(); return 1; }\n"
+                          "  return down(n - 1) + 1;\n"
+                          "}\n"
+                          "function* gen() { yield down(29); }\n"
+                          "down(60);\n"));
+  EXPECT_GT(depth, 60);
+  EXPECT_EQ(held, plain);
+  EXPECT_EQ(back, plain);
+  EXPECT_NE(inside.find("top:"), std::string::npos) << inside;
+  EXPECT_NE(plain.find("r;"), std::string::npos) << plain;
+}
+
 // --- the pause on exceptions ------------------------------------------------
 
 struct Thrown {
