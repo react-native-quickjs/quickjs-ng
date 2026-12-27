@@ -111469,7 +111469,12 @@ static JSValue js_error_constructor(JSContext *ctx, JSValueConst new_target,
     }
 
     /* skip the Error() function in the backtrace */
+#if QJS_EMBED
+    /* and what is called for `new` of a class that extends this one, up to its constructor */
+    build_backtrace(ctx, obj, new_target, NULL, 0, 0, JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL);
+#else
     build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL);
+#endif
     return obj;
  exception:
     JS_FreeValue(ctx, obj);
