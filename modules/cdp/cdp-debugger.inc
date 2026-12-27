@@ -26,7 +26,7 @@ static void update_armed(QJSCDPAgent *agent) {
     if (!s->dead && s->debugger_enabled) armed = true;
   armed = armed && (agent->nplaces || agent->step != STEP_NONE ||
                     agent->pause_next || agent->pause_task || agent->waits_for ||
-                    agent->ninstrumented || agent->pause_async || agent->to_place.script);
+                    agent->ninstrumented || agent->restarting || agent->pause_async || agent->to_place.script);
   for (int i = 0; i < agent->ncontexts; i++)
     JS_SetDebugTraceArmed(agent->contexts[i]->ctx, armed);
 }
@@ -1406,6 +1406,8 @@ static int on_statement(
   (void)filename, (void)funcname;
 
   if (agent->paused || agent->dead || agent->quiet) return 0;
+  /* the pause was in a function of the embedder, which could not end the frames itself */
+  if (agent->restarting) return throw_end(agent, ctx);
   if (JS_GetFrameInfoAtLevel(ctx, 0, &f) < 0) return 0;
   const Context *c = context_of(agent, ctx);
   const int group = c ? c->group : 0;

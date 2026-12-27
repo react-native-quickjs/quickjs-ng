@@ -1112,7 +1112,7 @@ void qjs_cdp_break_program(QJSCDPSession *s, JSContext *ctx, const char *reason,
     if (others->first) ask_next_call(agent, s->group);
   }
   if (end) {
-    agent->terminating = true;
+    if (!agent->restarting) agent->terminating = true;
     JS_RequestDebugInterrupt(agent->rt);
   }
   leave(agent);
