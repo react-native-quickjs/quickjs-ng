@@ -111733,6 +111733,9 @@ static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val,
         }
 #endif
         if (js_get_fast_array_ro(ctx, obj, &arrp, &count)) {
+            /* the conversion of the start can have made it longer */
+            if (count > len)
+                count = len;
             if (n < count) {
                 n = js_fast_values_find(ctx, arrp, n, count, argv[0], JS_EQ_SAME_VALUE_ZERO);
                 if (n < count)
@@ -111792,6 +111795,8 @@ static JSValue js_array_indexOf(JSContext *ctx, JSValueConst this_val,
         }
 #endif
         if (js_get_fast_array_ro(ctx, obj, &arrp, &count)) {
+            if (count > len)
+                count = len;
             if (n < count) {
                 n = js_fast_values_find(ctx, arrp, n, count, argv[0], JS_EQ_STRICT);
                 if (n < count)
