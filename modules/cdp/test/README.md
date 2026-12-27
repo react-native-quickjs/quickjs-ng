@@ -30,6 +30,10 @@ and fail show a fault or something that is missing.
 | `context-set-unassigned-optimized` | V8 lets `setVariableValue` change a `const`. We answer with an error. |
 | `stepping-with-skiplist` | V8 passes over `return x;` when its bytecode has no load for `x`, and stops only at the end. We stop at the statement each time. |
 | `es6/debug-scope-default-param-with-eval`, `for-let-hidden-scope-visibility` | They show scopes that V8 makes for itself: one around a parameter with `eval` in it, one for the home object of a method. |
+| `scope-chain-outer-scopes` | V8 keeps every variable of evaluated code. We keep those that a function in it uses; the others are unavailable once a function in it is all that is left. |
+| `scope-context-sync` | V8 calls the `then` of a returned object, and disposes of `using` variables, while the function is on the stack. It also has left the scope of a class when its static blocks run. |
+| `set-breakpoint-on-function-call` | A breakpoint on a function of the engine, such as `Array.prototype.push`. |
+| `deserialize-script-id`, `debug-evaluate-store-over-leaked-tdz-hole` | They call functions that only V8 has: `%DebugGetLoadedScriptIds`, `%LeakHole`. |
 | `evaluate-on-call-frame-in-module` | V8 no longer has the values of some variables. We show them. |
 | `eval-without-codegen` | It needs an embedder that forbids `eval` for a context. |
 | `es6/debug-promises/reject-with-invalid-reject`, `reject-with-undefined-reject`, `reject-with-throw-in-reject` | V8 calls the constructor of the subclass once more than the specification says. Node 24 prints what we print. |
