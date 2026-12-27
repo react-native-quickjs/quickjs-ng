@@ -942,9 +942,12 @@ static Json *entry_text(QJSCDPAgent *agent, JSContext *ctx, JSValueConst v) {
   Json *part[2] = {NULL, NULL};
   static const char *const names[2] = {"key", "value"};
 
-  /* the frontend can make an entry hold itself */
-  if (agent->describing > 8) return class_name(ctx, v);
-  agent->describing++;
+  /* the frontend can make an entry hold itself, or build long chains of them */
+  int n = 0;
+  for (const Described *d = agent->described; d; d = d->up, n++)
+    if (d->object == JS_VALUE_GET_PTR(v) || n >= 100) return class_name(ctx, v);
+  Described self = {agent->described, JS_VALUE_GET_PTR(v)};
+  agent->described = &self;
   for (int i = 0; i < 2; i++) {
     JSAtom atom = JS_NewAtom(ctx, names[i]);
     JSPropertyDescriptor d;
@@ -964,7 +967,7 @@ static Json *entry_text(QJSCDPAgent *agent, JSContext *ctx, JSValueConst v) {
     JS_FreeValue(ctx, d.getter);
     JS_FreeValue(ctx, d.setter);
   }
-  agent->describing--;
+  agent->described = self.up;
   Json *out;
   if (part[0] && part[0]->len) {
     char *s =

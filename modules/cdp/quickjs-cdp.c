@@ -179,6 +179,12 @@ typedef struct {
   uint32_t recording;
 } Profile;
 
+/* An entry of a collection whose text is being made, and the one it is in. */
+typedef struct Described {
+  struct Described *up;
+  const void *object;
+} Described;
+
 typedef enum { STEP_NONE, STEP_OVER, STEP_INTO, STEP_OUT } StepKind;
 
 /* On which exceptions the program stops. */
@@ -259,7 +265,11 @@ struct QJSCDPAgent {
   int quiet;  /* nothing stops the program */
   int muted;  /* messages are dropped */
   int silent; /* exceptions do not stop the program */
-  int describing;
+  Described *described; /* the entries whose text is being made */
+  bool no_effect;      /* what runs may change nothing */
+  bool answer_quietly; /* nor may the description of the next answer */
+  const void *effect_error; /* the error for a change that was tried. Only compared */
+  int last_console;
   bool restarting; /* a frame is left to be run again */
   bool running_jobs, terminating, timed_out,
       cut_short, /* the script was ended before it began, while this message is handled */
