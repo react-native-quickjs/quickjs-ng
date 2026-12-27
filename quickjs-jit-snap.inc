@@ -187,6 +187,9 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     l->off_hs_slot = offsetof(QJSHostState, ctx_slot);
     l->off_ctx_host = offsetof(JSContext, host_value);
     l->off_host_data = offsetof(JSObject, u.host_data);
+    l->off_big_len = offsetof(JSBigInt, len);
+    l->off_big_tab = offsetof(JSBigInt, tab);
+    _Static_assert(JS_LIMB_BITS == 64 && JS_SHORT_BIG_INT_BITS == 48, "fast_bigint reads them");
     l->off_tpl_depth = offsetof(QJSHostTemplate, depth);
     l->off_tpl_chain = offsetof(QJSHostTemplate, chain);
     l->cls_host = JS_CLASS_HOST;
@@ -1575,47 +1578,48 @@ static bool jit_looks_at_this(const JSFunctionBytecode *b)
 }
 
 #if QJS_EMBED
-/* What compiled code needs for the entries with C types that the host function `p` has: those whose arguments all go into registers. */
+/* What compiled code needs for the entries with C types that the host function `p` has. */
 static void take_fast(JSContext *ctx, JSJitJob *job, const JSObject *p, JJCallee *c)
 {
     const QJSHostFn *fn = p->u.host_fn.fn;
     JJInput *in = &job->in;
-    uint32_t i, k;
+    uint32_t i, k, room;
 
     _Static_assert((int)QJS_FAST_VOID == (int)JFT_VOID && (int)QJS_FAST_FLOAT32 == (int)JFT_F32 && (int)QJS_FAST_VALUE == (int)JFT_VALUE &&
                    (int)QJS_FAST_OPTIONS == (int)JFT_OPTIONS, "the types have the same numbers");
-    if (fn == NULL || fn->n_fast == 0 || p->u.host_fn.realm != ctx || in->link)
+    if (fn == NULL || fn->n_fast == 0 || p->u.host_fn.realm != ctx)
         return;
     if (in->fasts == NULL && (in->fasts = jj_alloc(&in->arena, JJ_MAX_FAST * sizeof(JJFast))) == NULL)
         return;
     c->fast = (uint16_t)in->nfasts;
-    for (i = 0; i < fn->n_fast && in->nfasts < JJ_MAX_FAST; i++) {
+    for (i = 0; i < fn->n_fast && i < JJ_FAST_EACH && in->nfasts < JJ_MAX_FAST; i++) {
         const QJSFastFn *q = &fn->fast[i];
         JJFast *f = &in->fasts[in->nfasts];
-        uint32_t ng = 0, nf = 0, ns = 0;
-        bool ok = q->address != NULL && q->n_args >= 1 && q->n_args <= countof(f->args) && q->args[0] == QJS_FAST_VALUE && q->result < QJS_FAST_POINTER &&
-            !(q->int64_as_bigint && (q->result == QJS_FAST_INT64 || q->result == QJS_FAST_UINT64));
+        uint32_t ns = 0;
+        bool ok = q->address != NULL && q->n_args >= 1 && q->n_args <= countof(f->args) && q->args[0] == QJS_FAST_VALUE && q->result <= QJS_FAST_POINTER;
 
         for (k = 0; ok && k < q->n_args; k++) {
             int t = q->args[k];
 
-            if (t == QJS_FAST_FLOAT32 || t == QJS_FAST_FLOAT64)
-                nf++;
-            else
-                ng++;
             ns += t == QJS_FAST_ONE_BYTE_STRING;
-            ok = t > QJS_FAST_VOID && t <= QJS_FAST_OPTIONS && (t != QJS_FAST_OPTIONS || k + 1u == q->n_args) &&
-                !(q->int64_as_bigint && (t == QJS_FAST_INT64 || t == QJS_FAST_UINT64));
+            ok = t > QJS_FAST_VOID && t <= QJS_FAST_OPTIONS && (t != QJS_FAST_OPTIONS || k + 1u == q->n_args);
             f->args[k] = (uint8_t)t;
         }
-        if (!ok || ng > (JJ_X64 ? 6 : 8) || nf > 8 || JJ_FAST_AREA + 16 * ns > sizeof(JSStackFrame))
+        if (!ok)
             continue;
         f->address = &q->address;
         f->data = &fn->data;
         f->receiver = fn->receiver;
+        f->receiver_at = &fn->receiver;
         f->depth = fn->receiver != NULL ? fn->receiver->depth : 0;
         f->result = q->result;
         f->n = q->n_args;
+        f->bigint = q->int64_as_bigint;
+        jj_fast_places(f);
+        room = JJ_FAST_AREA + 16 * ns;
+        if (room < sizeof(JSStackFrame))
+            room = sizeof(JSStackFrame);        /* the ordinary call of a C function has its frame there */
+        f->room = (uint16_t)((f->stack + room + 7) / 8);
         f->nvalues = (uint8_t)(q->n_args - 1 - (q->args[q->n_args - 1] == QJS_FAST_OPTIONS));
         in->nfasts++;
         c->nfast++;

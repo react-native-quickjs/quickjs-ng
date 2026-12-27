@@ -217,12 +217,21 @@ typedef struct JJFast {
     const void *address;            /* where its address is kept */
     const void *data;               /* the value the host gave the function */
     const void *receiver;           /* the template `this` has to come from, or NULL */
+    const void *receiver_at;        /* where the function keeps that */
     uint32_t depth;                 /* of that */
     uint8_t result, n, nvalues;     /* JFT_*; the C arguments; those of the call in JS, which come after `this` */
-    uint8_t args[14];
+    uint8_t bigint;                 /* its 64-bit integers are BigInts in JS */
+    uint16_t stack;                 /* bytes of arguments that C wants on the stack, a multiple of 16 */
+    uint16_t room;                  /* words it needs besides its arguments as values: those bytes, and what is kept behind the values */
+    uint8_t args[JJ_MAX_CALL_ARGS + 2];
+    int16_t at[JJ_MAX_CALL_ARGS + 2];       /* the number of the argument's register among those of its kind, or JJ_FAST_STACK + where on the stack it is */
 } JJFast;
+void jj_fast_places(JJFast *f);     /* fills in `at` and `stack` */
+#define JJ_FAST_STACK   256
 #define JJ_MAX_FAST     256
+#define JJ_FAST_EACH    64          /* entries of one function that are looked at */
 #define JJ_FAST_AREA    64          /* what such a call needs behind its arguments, without the strings */
+#define JJ_FAST_BOXED(f) ((f)->result == JFT_PTR || ((f)->bigint && ((f)->result == JFT_I64 || (f)->result == JFT_U64)))   /* the result may become an object */
 #endif
 
 typedef struct JJCallee {
@@ -415,7 +424,7 @@ typedef struct JJLayout {
     uint64_t canon_nan;
 #if QJS_EMBED
     const void *host_state;
-    int32_t off_hs_ctx, off_hs_slot, off_ctx_host, off_host_data, off_tpl_depth, off_tpl_chain;
+    int32_t off_hs_ctx, off_hs_slot, off_ctx_host, off_host_data, off_tpl_depth, off_tpl_chain, off_big_len, off_big_tab;
     uint16_t cls_host, cls_host_data, cls_host_fn;
 #endif
     uint8_t has_sse41;
@@ -1074,7 +1083,7 @@ enum {
     JH_CONST_ARRAY, JH_REGEXP, JH_DEFINE_PRIVATE, JH_INIT_FIELDS,
     /* the frame of a function that has none, because it is built into its caller */
     JH_NEW_CELL, JH_CLOSURE, JH_LOOSE, JH_LEAVE, JH_PARK, JH_LEAVE_ARG, JH_GROW, JH_ELEM_OR, JH_HAS_ELEM, JH_SLOT_OR, JH_TYPEOF_IS, JH_APPLY, JH_APPEND, JH_SPREAD, JH_LIST_ADD, JH_ITER_CURSOR, JH_ITER_OPEN, JH_ITER_STEP, JH_ITER_CLOSE,
-    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_HAS_OWN, JH_HAS_OWN_OF, JH_GEN_NEXT, JH_MAPIT_NEXT, JH_MAP_PAIR, JH_MAP_STEP, JH_CODE_POINT, JH_EMPTY_STR, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_ADD_VAR, JH_ADD_CELL, JH_OWN_VAR, JH_OWN_CELL, JH_OWN_NONE, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_SUBSTR_HERE, JH_EVAL_NAME, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED, JH_CONSTRUCT_PASSED, JH_STR_STEP, JH_BIG_AS,
+    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_HAS_OWN, JH_HAS_OWN_OF, JH_GEN_NEXT, JH_MAPIT_NEXT, JH_MAP_PAIR, JH_MAP_STEP, JH_CODE_POINT, JH_EMPTY_STR, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_ADD_VAR, JH_ADD_CELL, JH_OWN_VAR, JH_OWN_CELL, JH_OWN_NONE, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_SUBSTR_HERE, JH_EVAL_NAME, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED, JH_CONSTRUCT_PASSED, JH_STR_STEP, JH_BIG_AS, JH_FAST_BOX,
     /* double functions */
     JH_FMOD, JH_POW, JH_FLOOR, JH_CEIL, JH_TRUNC, JH_RINT, JH_JSROUND, JH_FMIN, JH_FMAX,
     /* regexp matchers */

@@ -294,6 +294,10 @@ static int allocate(JGraph *g, JAlloc *al)
             if (jj_windowed(n) || n->op == J_CALL_JIT || n->op == J_CALL_N || n->op == J_CALL_F) {
                 uint32_t w = n->in[1] - 2 + (n->op == J_CALL_N || n->op == J_CALL_F ? ((uint32_t)g->lay->frame_size + 7) / 8 : 0);
 
+#if QJS_EMBED
+                if ((n->op == J_CALL_N && (n->aux & 0xff) == NK_FAST) || n->op == J_CALL_F)
+                    w = n->in[1] - 2 + g->in->fasts[n->aux >> 16].room;
+#endif
                 if (w > out)
                     out = w;
             }

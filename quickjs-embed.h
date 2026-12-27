@@ -277,9 +277,13 @@ typedef struct QJSFastOptions {
    is the address of the value, as a handle is; the first argument is one, the
    receiver, and the entry does not write there. Of the QJSHostState, `ctx` and
    `ctx_slot` are as for the callback; `native_frame` does not know of the call,
-   and the entry leaves `top` as it found it. Compiled code does not use an entry
-   with more arguments than there are registers for, with int64_as_bigint and
-   64-bit integers, or with a pointer, value or string as the result. */
+   and the entry leaves `top` as it found it. Any number of arguments up to 34 is
+   good, with the receiver and the options. A pointer as the result becomes a new
+   object of JS_NewHostData without a prototype, or null when it is NULL; `null` as
+   an argument goes to the callback. With int64_as_bigint the 64-bit integers are
+   BigInts, both ways; one that does not fit goes to the callback, too. Code
+   compiled ahead of time makes the ordinary call. Compiled code does not use an
+   entry with a value or string as the result. */
 
 typedef struct QJSFastFn {
     const void *address;
