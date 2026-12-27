@@ -59,7 +59,7 @@ if(QJS_JIT)
     # The compilers are half a megabyte of code, most of which runs on a thread of its own and little of it often: they are compiled for size. What
     # runs with the program (-mem, -ins and -regexp) is not.
     set(jit_small quickjs-jit-build.c quickjs-jit-inline.c quickjs-jit-frame.c quickjs-jit-passes.c quickjs-jit-vec.c quickjs-jit-ra.c quickjs-jit-lower.c
-        quickjs-jit-x64.c quickjs-jit-arm64.c quickjs-jit-core.c quickjs-wasm-build.c quickjs-wasm-opt.c)
+        quickjs-jit-x64.c quickjs-jit-arm64.c quickjs-jit-core.c quickjs-wasm-parse.c quickjs-wasm-build.c quickjs-wasm-opt.c)
     set_property(SOURCE ${jit_small} APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
     if(WIN32)
         # the system may write below the stack pointer, and Clang keeps values there in functions with a calling convention of other systems

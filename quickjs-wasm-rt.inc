@@ -3247,6 +3247,7 @@ static void js_wasm_set_limit(JSRuntime *rt)
             list_entry(el, JWOwner, link)->in->stack_limit = jw_stack_limit(rt);
 }
 
+JS_RARE_BEGIN
 /* The head of an instance, its functions and the numbers of its types. */
 static int jw_fill(JSContext *ctx, JWInstance *in)
 {
@@ -3661,6 +3662,7 @@ done:
     jw_module_put(rt, m);
     return obj;
 }
+JS_RARE_END
 
 /* ---- the interface ---- */
 
@@ -4154,6 +4156,7 @@ static JSValue js_wasm_validate(JSContext *ctx, JSValueConst this_val, int argc,
 
 enum { JWJ_COMPILE, JWJ_INSTANTIATE };
 
+JS_RARE_BEGIN
 /* The result of a promise: a module, { module, instance }, or an instance of the module that was given. */
 static JSValue jw_job_result(JSContext *ctx, int kind, JSValueConst src, JSValueConst imports)
 {
@@ -4398,6 +4401,7 @@ static JSValue js_wasm_get_streaming(JSContext *ctx, JSValueConst this_val, int 
     }
     return v;
 }
+JS_RARE_END
 
 /* A list of values from an iterable argument, as an array nobody else has; `n` is its length. */
 static JSValue jw_list(JSContext *ctx, JSValueConst v, uint32_t *n)
@@ -4713,6 +4717,7 @@ int JS_SetWasmCacheDir(JSRuntime *rt, const char *dir) { (void)rt; (void)dir; re
 int JS_SetWasmCache(JSRuntime *rt, const JSWasmCache *cache) { (void)rt; (void)cache; return -1; }
 #endif
 
+JS_RARE_BEGIN
 int JS_AddIntrinsicWebAssembly(JSContext *ctx)
 {
     static const struct {
@@ -4772,3 +4777,4 @@ fail:
     JS_FreeValue(ctx, ns);
     return -1;
 }
+JS_RARE_END

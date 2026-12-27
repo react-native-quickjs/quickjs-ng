@@ -18379,6 +18379,7 @@ typedef struct JSMemoryUsage_helper {
 
 static void compute_value_size(JSValue val, JSMemoryUsage_helper *hp);
 
+JS_RARE_BEGIN
 static void compute_jsstring_size(JSString *str, JSMemoryUsage_helper *hp)
 {
     if (!str->atom_type) {  /* atoms are handled separately */
@@ -18929,6 +18930,7 @@ void JS_DumpMemoryUsage(FILE *fp, const JSMemoryUsage *s, JSRuntime *rt)
                 "binary objects", s->binary_object_count, s->binary_object_size);
     }
 }
+JS_RARE_END
 
 JSValue JS_GetGlobalObject(JSContext *ctx)
 {
@@ -72481,6 +72483,7 @@ static JSModuleDef *js_find_loaded_module_by_name(JSContext *ctx, JSAtom name)
     return NULL;
 }
 
+JS_RARE_BEGIN
 /* return NULL in case of exception (e.g. module could not be loaded) */
 /* `base_cname` and `cname1` may be pure ASCII or UTF-8 encoded */
 static JSModuleDef *js_host_resolve_imported_module(JSContext *ctx,
@@ -74349,6 +74352,7 @@ static JSValue js_evaluate_module(JSContext *ctx, JSModuleDef *m)
     }
     return js_dup(m->promise);
 }
+JS_RARE_END
 
 #ifndef QJS_DISABLE_PARSER
 
