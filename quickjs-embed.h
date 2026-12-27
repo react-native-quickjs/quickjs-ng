@@ -224,7 +224,8 @@ typedef struct QJSInterceptors {
 } QJSInterceptors;
 
 /* The same operations with every interceptor in the chain left out.
-   JS_GetRealProperty: 1 found, 0 not found, -1. *flags may be NULL. */
+   JS_GetRealProperty: 1 found, 0 not found, -1. `flags` may be NULL; they have
+   JS_PROP_GETSET for an accessor. `out` may be NULL: no getter is called. */
 JS_EXTERN int JS_GetRealProperty(JSContext *ctx, JSValueConst obj, JSAtom name,
                                  JSValue *out, int *flags);
 JS_EXTERN int JS_GetRealOwnProperty(JSContext *ctx, JSPropertyDescriptor *desc,
@@ -547,6 +548,9 @@ JS_EXTERN int JS_EnqueueCallback(JSContext *ctx, QJSJobQueue *q,
                                  void (*cb)(void *), void *opaque);
 /* An exception that a job threw (consumed); promise jobs throw none. */
 typedef void QJSJobErrorHook(JSContext *ctx, JSValue error, void *opaque);
+/* Gets what a function of JS_SetPromiseHooks threw; without it that is lost. */
+JS_EXTERN void JS_SetPromiseHookErrorHook(JSRuntime *rt, QJSJobErrorHook *hook,
+                                          void *opaque);
 /* Runs until the queue is empty. -1: execution was terminated and the queue
    cleared. Runs user code. */
 JS_EXTERN int JS_RunJobs(JSRuntime *rt, QJSJobQueue *q, QJSJobErrorHook *hook,
@@ -685,6 +689,14 @@ typedef struct QJSGCHooks {
 JS_EXTERN void JS_SetGCHooks(JSRuntime *rt, const QJSGCHooks *hooks);
 /* Returns the new total. Counts towards the next collection. */
 JS_EXTERN int64_t JS_AdjustExternalMemory(JSRuntime *rt, int64_t change);
+/* The bytes of the buffers that programs made, a part of JS_GetMallocSize. */
+JS_EXTERN size_t JS_GetBufferBytes(JSRuntime *rt);
+/* The name of the local time zone at `ms`, for Date's strings: writes UTF-8 to
+   `out` and returns its length, 0 for none. */
+typedef size_t QJSZoneNameHook(double ms, char *out, size_t size);
+JS_EXTERN void JS_SetZoneNameHook(JSRuntime *rt, QJSZoneNameHook *hook);
+/* The local time zone is another one now. */
+JS_EXTERN void JS_TimeZoneChanged(JSRuntime *rt);
 /* Gives spare nursery chunks and free pages back. Empty JS stack. */
 JS_EXTERN void JS_ReleaseSpareMemory(JSRuntime *rt);
 
@@ -779,6 +791,12 @@ JS_EXTERN bool JS_GetFunctionPlace(JSContext *ctx, JSValueConst func, int *line,
 JS_EXTERN bool JS_GetScriptInfoById(JSContext *ctx, int script_id,
                                     QJSScriptInfo *out);
 JS_EXTERN JSValue JS_GetScriptSource(JSContext *ctx, int script_id);
+/* The number of the first script after `script_id`; 0: there is none. */
+JS_EXTERN int JS_GetNextScriptId(JSRuntime *rt, int script_id);
+/* The names that let, const and class made in the scripts of a context, as
+   JS_GetOwnPropertyNames gives names. */
+JS_EXTERN int JS_GetGlobalLexicalNames(JSContext *ctx, JSPropertyEnum **ptab,
+                                       uint32_t *plen);
 /* 0-based, for an offset in the module's source. Not a safepoint. */
 JS_EXTERN bool JS_ModuleOffsetToPlace(JSModuleDef *m, int offset, int *line,
                                       int *column);

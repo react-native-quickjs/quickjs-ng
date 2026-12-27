@@ -789,6 +789,21 @@ int64_t JS_AdjustExternalMemory(JSRuntime *rt, int64_t change)
     return rt->embed.external;
 }
 
+void JS_SetZoneNameHook(JSRuntime *rt, QJSZoneNameHook *hook)
+{
+    rt->embed.zone_name = hook;
+}
+
+void JS_TimeZoneChanged(JSRuntime *rt)
+{
+    memset(&rt->tz_cache, 0, sizeof(rt->tz_cache));
+}
+
+size_t JS_GetBufferBytes(JSRuntime *rt)
+{
+    return rt->embed.buffer_bytes > 0 ? (size_t)rt->embed.buffer_bytes : 0;
+}
+
 void JS_ReleaseSpareMemory(JSRuntime *rt)
 {
     if (rt->current_stack_frame == NULL && regvm_light_head(rt->regvm_cur) == NULL)
@@ -1010,7 +1025,26 @@ static JSValue js_host_job(JSContext *ctx, JSJobEntry *e)
     return js_host_failed(ctx) ? JS_EXCEPTION : JS_UNDEFINED;
 }
 
+void JS_SetPromiseHookErrorHook(JSRuntime *rt, QJSJobErrorHook *hook, void *opaque)
+{
+    rt->embed.promise_hook_error = hook;
+    rt->embed.promise_hook_error_opaque = opaque;
+}
+
+static int js_run_jobs(JSRuntime *rt, QJSJobQueue *q, QJSJobErrorHook *hook, void *opaque);
+
 int JS_RunJobs(JSRuntime *rt, QJSJobQueue *q, QJSJobErrorHook *hook, void *opaque)
+{
+    JSStackFrame *outer = rt->embed.jobs_frame;
+    int ret;
+
+    rt->embed.jobs_frame = rt->current_stack_frame;
+    ret = js_run_jobs(rt, q, hook, opaque);
+    rt->embed.jobs_frame = outer;
+    return ret;
+}
+
+static int js_run_jobs(JSRuntime *rt, QJSJobQueue *q, QJSJobErrorHook *hook, void *opaque)
 {
     bool nested = q != NULL && q->running;
     int ret = 0, r;
@@ -1107,8 +1141,15 @@ static __attribute__((noinline)) void js_context_promise_event(JSContext *ctx, i
     pending = JS_GetException(ctx);
     ret = JS_Call(ctx, f, JS_UNDEFINED, i == 0 ? 2 : 1, args);
     JS_FreeValue(ctx, f);
-    if (JS_IsException(ret) && !JS_IsTerminating(ctx->rt))
-        JS_FreeValue(ctx, JS_GetException(ctx));
+    if (JS_IsException(ret) && !JS_IsTerminating(ctx->rt)) {
+        ret = JS_GetException(ctx);
+        /* nobody catches it: it is reported as that of a job is */
+        if (ctx->rt->embed.promise_hook_error)
+            ctx->rt->embed.promise_hook_error(ctx, ret, ctx->rt->embed.promise_hook_error_opaque);
+        else
+            JS_FreeValue(ctx, ret);
+        ret = JS_UNDEFINED;
+    }
     JS_FreeValue(ctx, ret);
     if (!JS_IsUninitialized(pending))
         JS_Throw(ctx, pending);
@@ -1380,7 +1421,7 @@ static int js_embed_set_global(JSContext *ctx, JSAtom prop, JSValue val, int str
 
     if (r != 0) {
         JS_FreeValue(ctx, val);
-        return r == 2 ? JS_ThrowTypeErrorReadOnly(ctx, strict ? JS_PROP_THROW : 0, prop) : r < 0 ? -1 : 0;
+        return r == 2 ? JS_ThrowTypeErrorReadOnly(ctx, strict ? JS_PROP_THROW : 0, ctx->global_obj, prop) : r < 0 ? -1 : 0;
     }
     if (strict) {
         r = JS_HasProperty(ctx, ctx->global_obj, prop);
@@ -1435,7 +1476,8 @@ int JS_GetRealProperty(JSContext *ctx, JSValueConst obj, JSAtom name, JSValue *o
     JSObject *p, *next;
     int r;
 
-    *out = JS_UNDEFINED;
+    if (out)
+        *out = JS_UNDEFINED;
     if (JS_IsObject(obj))
         p = JS_VALUE_GET_OBJ(obj);
     else if (JS_IsNull(obj) || JS_IsUndefined(obj))
@@ -1447,9 +1489,11 @@ int JS_GetRealProperty(JSContext *ctx, JSValueConst obj, JSAtom name, JSValue *o
             js_dup(JS_MKPTR(JS_TAG_OBJECT, p));
             r = JS_HasProperty(ctx, JS_MKPTR(JS_TAG_OBJECT, p), name);
             if (r > 0) {
-                *out = JS_GetPropertyInternal(ctx, JS_MKPTR(JS_TAG_OBJECT, p), name, obj, false);
-                if (JS_IsException(*out))
-                    r = -1;
+                if (out) {
+                    *out = JS_GetPropertyInternal(ctx, JS_MKPTR(JS_TAG_OBJECT, p), name, obj, false);
+                    if (JS_IsException(*out))
+                        r = -1;
+                }
                 if (flags)
                     *flags = JS_PROP_C_W_E;
             }
@@ -1461,7 +1505,11 @@ int JS_GetRealProperty(JSContext *ctx, JSValueConst obj, JSAtom name, JSValue *o
             return -1;
         if (r > 0) {
             if (flags)
-                *flags = d.flags & JS_PROP_C_W_E;
+                *flags = d.flags & (JS_PROP_C_W_E | JS_PROP_GETSET);
+            if (!out) {
+                js_free_desc(ctx, &d);
+                return 1;
+            }
             if (d.flags & JS_PROP_GETSET) {
                 JS_FreeValue(ctx, d.setter);
                 *out = JS_IsUndefined(d.getter) ? JS_UNDEFINED : JS_CallFree(ctx, d.getter, obj, 0, NULL);

@@ -16,20 +16,32 @@
 
 #include "cutils.h"
 
+#if QJS_EMBED
+#include "quickjs-embed.h"
+#endif
+
+#include <ctype.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 typedef struct Json Json;
 
 typedef struct {
   int id;
   int context_id;
-  char *url;
+  int engine_id; /* JSDebugFrameInfo.script_id, or 0 */
+  char *name;    /* as the engine has it */
+  char *url;     /* as the frontend sees it */
   char *source;
+  int line, col; /* where it begins, from zero */
+  bool is_module;
+  int *stops; /* pairs of line and column, sorted; NULL: not known */
+  int nstops;
   /* what a stepping program does not stop in: all of it, or from each odd
      position to the next */
   bool boxed;
@@ -39,13 +51,22 @@ typedef struct {
   int nranges;
 } Script;
 
+/* Where a breakpoint is in one script, as the engine counts. */
+typedef struct {
+  int script_id;
+  int line, col; /* column 0: any */
+} Place;
+
 typedef struct {
   int id;
-  char *url;
+  char *url; /* NULL: it is in the script `script_id` only */
+  bool regex; /* `url` is a regular expression */
+  int script_id;
   char *condition;
   int line;
-  int col;
-  bool resolved;
+  int col; /* where to look from */
+  Place *places;
+  int nplaces;
 } Breakpoint;
 
 typedef struct {
@@ -94,7 +115,7 @@ typedef struct Waiting {
   void *session;
   int id;
   char *group;
-  bool by_value;
+  bool by_value, preview;
   bool lost; /* the promise is gone and never settled */
 } Waiting;
 
@@ -133,6 +154,11 @@ struct QJSCDPAgent {
 
   Script *scripts;
   int nscripts;
+  bool follows; /* the engine tells of the scripts */
+  QJSCDPUrlFunc *url_of;
+  QJSCDPConsoleApiFunc *console_api;
+  void *console_opaque;
+  void *url_opaque;
   Breakpoint *bps;
   int nbps, next_bp_id;
   RemoteObject *objs;
@@ -164,9 +190,13 @@ struct QJSCDPAgent {
   bool resumed;
   bool skip_all_pauses;
   bool pause_pending; /* under `lock`: any thread may ask for a pause */
+  char *pause_reason; /* NULL: "other" */
 };
 
 static void destroy_agent(QJSCDPAgent *agent);
+
+/* the name of what the frontend evaluates, in the engine */
+#define EVALUATED "<anonymous>"
 
 static void enter(QJSCDPAgent *agent) { agent->busy++; }
 
@@ -243,6 +273,10 @@ static Json *json_text(JsonKind kind, const char *s, size_t len) {
 }
 
 static Json *json_object(void) { return json_new(J_OBJECT); }
+static bool is(const char *method, const char *name) {
+  return strcmp(method, name) == 0;
+}
+
 static Json *json_array(void) { return json_new(J_ARRAY); }
 static Json *json_string(const char *s) {
   return json_text(J_STRING, s ? s : "", s ? strlen(s) : 0);
@@ -746,25 +780,75 @@ static const char *subtype_name(JSValueConst v) {
   if (JS_IsDate(v)) return "date";
   if (JS_IsRegExp(v)) return "regexp";
   if (JS_IsMap(v)) return "map";
+  if (JS_IsSet(v)) return "set";
+  if (JS_IsWeakMap(v)) return "weakmap";
+  if (JS_IsWeakSet(v)) return "weakset";
   if (JS_IsPromise(v)) return "promise";
   if (JS_IsProxy(v)) return "proxy";
+  if (JS_IsDataView(v)) return "dataview";
+  if (JS_IsArrayBuffer(v)) return "arraybuffer";
+  if (JS_GetTypedArrayType(v) >= 0) return "typedarray";
   return NULL;
 }
 
 /* className comes from the constructor rather than from toString, which for a
    plain object is "[object Object]" and tells the frontend nothing. */
 static Json *class_name(JSContext *ctx, JSValueConst v) {
+#if QJS_EMBED
+  /* no code of the program's runs for this */
+  JSValue name = JS_GetConstructorName(ctx, v);
+#else
   JSValue ctor = JS_GetPropertyStr(ctx, v, "constructor");
   if (JS_IsException(ctor)) drop_exception(ctx);
   JSValue name =
       JS_IsObject(ctor) ? JS_GetPropertyStr(ctx, ctor, "name") : JS_UNDEFINED;
+  JS_FreeValue(ctx, ctor);
+#endif
   if (JS_IsException(name)) drop_exception(ctx);
   Json *j = JS_IsString(name) ? text_of(ctx, name) : NULL;
   JS_FreeValue(ctx, name);
-  JS_FreeValue(ctx, ctor);
   if (j && j->len != 0) return j;
   json_free(j);
   return json_string("Object");
+}
+
+/* What a frontend shows for an object it has not opened. */
+static Json *description_of(
+    JSContext *ctx, JSValueConst v, const char *sub, const Json *name) {
+  int64_t n = -1;
+  if (JS_IsFunction(ctx, v) && !JS_IsProxy(v)) return text_of(ctx, v);
+  if (sub && strcmp(sub, "error") == 0) {
+    /* the stack begins with the name and the message */
+    JSValue stack = JS_GetPropertyStr(ctx, v, "stack");
+    if (JS_IsException(stack)) drop_exception(ctx);
+    Json *j = JS_IsString(stack) ? text_of(ctx, stack) : NULL;
+    JS_FreeValue(ctx, stack);
+    if (j && j->len) return j;
+    json_free(j);
+    return text_of(ctx, v);
+  }
+  if (sub && (strcmp(sub, "date") == 0 || strcmp(sub, "regexp") == 0))
+    return text_of(ctx, v);
+  const char *cls = name && name->text ? name->text : "Object";
+  if (sub && strcmp(sub, "proxy") == 0) cls = "Proxy(Object)";
+  if (sub && (strcmp(sub, "array") == 0 || strcmp(sub, "typedarray") == 0)) {
+    if (JS_GetLength(ctx, v, &n) < 0) drop_exception(ctx);
+  } else if (
+      sub && (strcmp(sub, "map") == 0 || strcmp(sub, "set") == 0 ||
+              strcmp(sub, "arraybuffer") == 0 ||
+              strcmp(sub, "dataview") == 0)) {
+    JSValue size =
+        JS_GetPropertyStr(ctx, v, sub[0] == 'a' || sub[0] == 'd' ? "byteLength" : "size");
+    if (JS_IsException(size) || JS_ToInt64(ctx, &n, size) < 0) {
+      drop_exception(ctx);
+      n = -1;
+    }
+    JS_FreeValue(ctx, size);
+  }
+  if (n < 0) return json_string(cls);
+  char text[256];
+  snprintf(text, sizeof(text), "%.200s(%lld)", cls, (long long)n);
+  return json_string(text);
 }
 
 /* Takes a borrowed debuggee value. */
@@ -786,8 +870,7 @@ static Json *to_remote_object(
     JS_ToFloat64(ctx, &d, v);
     json_set_string(o, "type", "number");
     /* NaN, the infinities and -0 have no JSON spelling, so the protocol sends
-       them by name instead of as a value. Every other number is just a
-       number: adding a description to those would be noise. */
+       them by name instead of as a value. */
     const char *name = NULL;
     if (isnan(d))
       name = "NaN";
@@ -803,13 +886,23 @@ static Json *to_remote_object(
       Json *n = text_of(ctx, v);
       if (n) n->kind = J_RAW;
       json_set(o, "value", n);
+      json_set(o, "description", text_of(ctx, v));
     }
   } else if (JS_IsString(v)) {
     json_set_string(o, "type", "string");
     json_set(o, "value", text_of(ctx, v));
   } else if (JS_IsBigInt(v)) {
     json_set_string(o, "type", "bigint");
-    json_set(o, "description", text_of(ctx, v));
+    Json *digits = text_of(ctx, v);
+    char text[128];
+    if (digits && digits->len < sizeof(text) - 2) {
+      snprintf(text, sizeof(text), "%sn", digits->text);
+      json_set_string(o, "unserializableValue", text);
+      json_set_string(o, "description", text);
+      json_free(digits);
+    } else {
+      json_set(o, "description", digits);
+    }
   } else if (JS_IsSymbol(v)) {
     JSValue d = JS_GetPropertyStr(ctx, v, "description");
     json_set_string(o, "type", "symbol");
@@ -825,41 +918,345 @@ static Json *to_remote_object(
     const char *sub = subtype_name(v);
     json_set_string(o, "type", JS_IsFunction(ctx, v) ? "function" : "object");
     if (sub) json_set_string(o, "subtype", sub);
-    json_set(o, "className", class_name(ctx, v));
-    json_set(o, "description", text_of(ctx, v));
+    Json *name = class_name(ctx, v);
+    json_set(o, "description", description_of(ctx, v, sub, name));
+    json_set(o, "className", name);
     remember_object(agent, ctx, o, v, group);
   }
   return o;
 }
 
+/* A short look into an object, for a console or a list of results. Accessors
+   are named and not run. */
+enum { PREVIEW_PROPERTIES = 5, PREVIEW_INDEXES = 100, PREVIEW_TEXT = 100 };
+static Json *preview_text(const Json *full) {
+  if (!full || !full->text) return json_string("");
+  if (full->len <= PREVIEW_TEXT) return json_text(J_STRING, full->text, full->len);
+  /* not inside a character */
+  size_t head = 49, tail = full->len - 50;
+  while (head > 0 && (full->text[head] & 0xC0) == 0x80) head--;
+  while (tail < full->len && (full->text[tail] & 0xC0) == 0x80) tail++;
+  char text[PREVIEW_TEXT + 16];
+  memcpy(text, full->text, head);
+  memcpy(text + head, "\xE2\x80\xA6", 3);
+  memcpy(text + head + 3, full->text + tail, full->len - tail);
+  return json_text(J_STRING, text, head + 3 + full->len - tail);
+}
+
+#if QJS_EMBED
+static Json *to_preview(QJSCDPAgent *agent, JSContext *ctx, JSValueConst v);
+
+/* What a map or a set holds: an object as one level of its properties. */
+static Json *entry_preview(QJSCDPAgent *agent, JSContext *ctx, JSValueConst v) {
+  if (JS_IsObject(v)) return to_preview(agent, ctx, v);
+  Json *o = json_object();
+  json_set_string(
+      o, "type",
+      JS_IsUndefined(v) ? "undefined"
+      : JS_IsNull(v)    ? "object"
+      : JS_IsBool(v)    ? "boolean"
+      : JS_IsNumber(v)  ? "number"
+      : JS_IsString(v)  ? "string"
+      : JS_IsBigInt(v)  ? "bigint"
+                        : "symbol");
+  if (JS_IsNull(v)) json_set_string(o, "subtype", "null");
+  json_set(o, "description", JS_IsSymbol(v) ? json_string("Symbol()") : text_of(ctx, v));
+  json_set_bool(o, "overflow", false);
+  json_set(o, "properties", json_array());
+  return o;
+}
+
+static void preview_entries(
+    QJSCDPAgent *agent, JSContext *ctx, JSValueConst v, Json *o,
+    bool *overflow) {
+  bool pairs = false;
+  JSValue list = JS_PreviewEntries(ctx, v, &pairs);
+  int64_t n = 0;
+
+  if (JS_IsException(list)) drop_exception(ctx);
+  if (!JS_IsArray(list) || JS_GetLength(ctx, list, &n) < 0 || n == 0) {
+    JS_FreeValue(ctx, list);
+    return;
+  }
+  Json *entries = json_array();
+  const int step = pairs ? 2 : 1;
+  for (int64_t i = 0; i < n; i += step) {
+    if (i / step == PREVIEW_PROPERTIES) {
+      *overflow = true;
+      break;
+    }
+    Json *entry = json_object();
+    for (int k = 0; k < step; k++) {
+      JSValue x = JS_GetPropertyInt64(ctx, list, i + k);
+      json_set(
+          entry, pairs && k == 0 ? "key" : "value",
+          entry_preview(agent, ctx, x));
+      JS_FreeValue(ctx, x);
+    }
+    json_push(entries, entry);
+  }
+  json_set(o, "entries", entries);
+  JS_FreeValue(ctx, list);
+}
+#endif
+
+static Json *to_preview(QJSCDPAgent *agent, JSContext *ctx, JSValueConst v) {
+  const char *sub = subtype_name(v);
+  const bool indexed =
+      sub && (strcmp(sub, "array") == 0 || strcmp(sub, "typedarray") == 0);
+  Json *o = json_object(), *list = json_array(), *name = class_name(ctx, v);
+  JSPropertyEnum *props = NULL;
+  uint32_t count = 0;
+  int named = 0, indexes = 0;
+  bool overflow = false;
+
+  agent->quiet++;
+  json_set_string(o, "type", JS_IsFunction(ctx, v) ? "function" : "object");
+  if (sub) json_set_string(o, "subtype", sub);
+  json_set(o, "description", description_of(ctx, v, sub, name));
+  json_free(name);
+  if (JS_IsProxy(v)) {
+    count = 0;
+  } else if (
+      JS_GetOwnPropertyNames(
+          ctx, &props, &count, v,
+          sub && is(sub, "error") ? JS_GPN_STRING_MASK
+                                  : JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0) {
+    drop_exception(ctx);
+    count = 0;
+  }
+  for (uint32_t i = 0; i < count; i++) {
+    const char *key = JS_AtomToCString(ctx, props[i].atom);
+    const bool is_index = indexed && key && *key >= '0' && *key <= '9';
+    if (is_index ? indexes == PREVIEW_INDEXES : named == PREVIEW_PROPERTIES) {
+      overflow = true;
+      JS_FreeCString(ctx, key);
+      break;
+    }
+    JSPropertyDescriptor desc;
+    const int found = JS_GetOwnProperty(ctx, &desc, v, props[i].atom);
+    if (found < 0) drop_exception(ctx);
+    if (found > 0) {
+      Json *entry = json_object();
+      json_set_string(entry, "name", key);
+      if ((desc.flags & JS_PROP_GETSET) && sub && is(sub, "error") && key &&
+          is(key, "stack")) {
+        /* the engine's own: a value to everybody else */
+        JSValue stack = JS_GetProperty(ctx, v, props[i].atom);
+        if (JS_IsException(stack)) drop_exception(ctx);
+        Json *full = text_of(ctx, stack);
+        json_set_string(entry, "type", "string");
+        json_set(entry, "value", preview_text(full));
+        json_free(full);
+        JS_FreeValue(ctx, stack);
+      } else if (desc.flags & JS_PROP_GETSET) {
+        json_set_string(entry, "type", "accessor");
+      } else {
+        JSValueConst x = desc.value;
+        const char *xsub = JS_IsObject(x) ? subtype_name(x) : NULL;
+        json_set_string(
+            entry, "type",
+            JS_IsUndefined(x)            ? "undefined"
+            : JS_IsBool(x)               ? "boolean"
+            : JS_IsNumber(x)             ? "number"
+            : JS_IsString(x)             ? "string"
+            : JS_IsBigInt(x)             ? "bigint"
+            : JS_IsSymbol(x)             ? "symbol"
+            : JS_IsFunction(ctx, x)      ? "function"
+                                         : "object");
+        if (JS_IsNull(x)) xsub = "null";
+        if (xsub) json_set_string(entry, "subtype", xsub);
+        Json *full;
+        if (JS_IsSymbol(x)) {
+          full = json_string("Symbol()");
+        } else if (JS_IsObject(x)) {
+          Json *cls = class_name(ctx, x);
+          full = JS_IsFunction(ctx, x) ? json_string("")
+                                       : description_of(ctx, x, xsub, cls);
+          json_free(cls);
+        } else {
+          full = text_of(ctx, x);
+          if (JS_IsNumber(x)) {
+            double d = 0;
+            JS_ToFloat64(ctx, &d, x);
+            if (d == 0 && signbit(d)) {
+              json_free(full);
+              full = json_string("-0");
+            }
+          }
+        }
+        json_set(entry, "value", preview_text(full));
+        json_free(full);
+      }
+      json_push(list, entry);
+      if (is_index)
+        indexes++;
+      else
+        named++;
+      JS_FreeValue(ctx, desc.value);
+      JS_FreeValue(ctx, desc.getter);
+      JS_FreeValue(ctx, desc.setter);
+    }
+    JS_FreeCString(ctx, key);
+  }
+  if (props) JS_FreePropertyEnum(ctx, props, count);
+#if QJS_EMBED
+  if (sub && (is(sub, "map") || is(sub, "set"))) {
+    int64_t size = 0;
+    JSValue all = JS_PreviewEntries(ctx, v, &overflow);
+    const int step = overflow ? 2 : 1;
+    char text[24];
+    overflow = false;
+    if (JS_IsArray(all)) JS_GetLength(ctx, all, &size);
+    JS_FreeValue(ctx, all);
+    snprintf(text, sizeof(text), "%lld", (long long)(size / step));
+    Json *entry = json_object();
+    json_set_string(entry, "name", "size");
+    json_set_string(entry, "type", "number");
+    json_set_string(entry, "value", text);
+    json_push(list, entry);
+    preview_entries(agent, ctx, v, o, &overflow);
+  }
+#endif
+  json_set_bool(o, "overflow", overflow);
+  json_set(o, "properties", list);
+  agent->quiet--;
+  return o;
+}
+
+/* What the protocol says about a frame, for a pause as well as for a trace. */
+typedef struct {
+  JSContext *ctx;
+  const char *file, *func; /* to be released */
+  char *url;               /* too */
+  int script_id, line, col;
+  bool is_module;
+} FrameInfo;
+
+static Json *trace_of(QJSCDPAgent *agent, JSContext *ctx, int skip);
+static Json *trace_frame(const FrameInfo *f);
+static char *url_for(QJSCDPAgent *agent, const char *name);
+static const Script *find_script(
+    QJSCDPAgent *agent, int engine_id, const char *name, int context);
+
 static Json *to_exception_details(
     QJSCDPAgent *agent, JSContext *ctx, JSValueConst exc) {
   Json *d = json_object();
   json_set_int(d, "exceptionId", 1);
+#if QJS_EMBED
+  /* first: the place is forgotten with the next throw */
+  QJSPlace place;
+  const bool placed = JS_GetThrowPlace(ctx, exc, &place);
+  if (placed) JS_FreeValue(ctx, place.source_line);
+  json_set_int(d, "lineNumber", placed ? place.line - 1 : 0);
+  json_set_int(d, "columnNumber", placed ? place.start_column : 0);
+  if (placed) json_set_id(d, "scriptId", place.script.id);
+
+  QJSFrame *made = NULL;
+  const int count = JS_IsObject(exc) ? JS_GetErrorFrames(ctx, exc, &made) : 0;
+  if (count < 0) drop_exception(ctx);
+  if (count > 0) {
+    Json *frames = json_array(), *trace = json_object();
+    for (int i = 0; i < count; i++) {
+      if (made[i].is_native) continue;
+      const char *file = JS_ToCString(ctx, made[i].script_name);
+      const char *func = JS_IsString(made[i].function_name)
+                             ? JS_ToCString(ctx, made[i].function_name)
+                             : NULL;
+      const Script *script = find_script(
+          agent, made[i].script_id, file, context_id(agent, ctx));
+      char *url = script ? copy_string(script->url)
+                  : file ? url_for(agent, file)
+                         : NULL;
+      const FrameInfo f = {
+          ctx, file, func, url, made[i].script_id, made[i].line,
+          made[i].column};
+      json_push(frames, trace_frame(&f));
+      free(url);
+      JS_FreeCString(ctx, file);
+      JS_FreeCString(ctx, func);
+    }
+    json_set(trace, "callFrames", frames);
+    json_set(d, "stackTrace", trace);
+  }
+  if (made) JS_FreeFrames(ctx, made, count > 0 ? count : 0);
+#else
   json_set_int(d, "lineNumber", 0);
   json_set_int(d, "columnNumber", 0);
-
-  Json *text = text_of(ctx, exc);
-  json_set(d, "text", text ? text : json_string("Uncaught"));
+  json_set(d, "stackTrace", trace_of(agent, ctx, 0));
+#endif
+  json_set_string(d, "text", "Uncaught");
   json_set(d, "exception", to_remote_object(agent, ctx, exc, NULL));
   return d;
 }
 
 /* ------------------------------------------------------------- scripts --- */
 
-/* The script of a file. The same file can be loaded in several contexts: the
-   one of `context` is the best answer. */
-static const Script *find_script_by_url(
-    QJSCDPAgent *agent, const char *url, int context) {
+/* Where the engine's script is in the list, or would be: they are in the order
+   of its numbers. */
+static int script_place(const QJSCDPAgent *agent, int engine_id) {
+  int low = 0, high = agent->nscripts;
+  while (low < high) {
+    const int mid = (low + high) / 2;
+    if (agent->scripts[mid].engine_id < engine_id)
+      low = mid + 1;
+    else
+      high = mid;
+  }
+  return low;
+}
+
+static void learn_script(QJSCDPAgent *agent, int engine_id);
+
+/* The script a frame's code came from. By name the same file can be loaded in
+   several contexts: the one of `context` is the best answer. */
+static const Script *find_script(
+    QJSCDPAgent *agent, int engine_id, const char *name, int context) {
   const Script *found = NULL;
-  if (!url) return NULL;
+  if (engine_id != 0 && agent->follows) {
+    int i = script_place(agent, engine_id);
+    if (i < agent->nscripts && agent->scripts[i].engine_id == engine_id)
+      return &agent->scripts[i];
+    learn_script(agent, engine_id);
+    i = script_place(agent, engine_id);
+    return i < agent->nscripts && agent->scripts[i].engine_id == engine_id
+               ? &agent->scripts[i]
+               : NULL;
+  }
+  if (!name) return NULL;
   for (int i = 0; i < agent->nscripts; i++) {
     const Script *s = &agent->scripts[i];
-    if (strcmp(s->url, url) != 0) continue;
+    if (strcmp(s->name, name) != 0) continue;
     if (s->context_id == context) return s;
     if (!found) found = s;
   }
   return found;
+}
+
+/* The URL for a name, to be freed. */
+static char *url_for(QJSCDPAgent *agent, const char *name) {
+  char *url = agent->url_of ? agent->url_of(agent->url_opaque, name) : NULL;
+  return url ? url : copy_string(name);
+}
+
+/* What a source says of itself in a comment on its last lines. */
+/* What follows the last comment "//# key", or NULL. */
+static const char *magic_comment(const Script *s, const char *key) {
+  const char *found = NULL;
+  const size_t n = strlen(key);
+  for (const char *p = s->source; (p = strstr(p, key)); p += n)
+    if (p - s->source >= 4 && (p[-4] == '/' && p[-3] == '/') &&
+        (p[-2] == '#' || p[-2] == '@'))
+      found = p + n;
+  return found;
+}
+
+static Json *source_map_of(const Script *s) {
+  const char *found = magic_comment(s, "sourceMappingURL=");
+  if (!found) return json_string("");
+  size_t n = 0;
+  while (found[n] && !strchr(" \t\r\n'\"", found[n])) n++;
+  return json_text(J_STRING, found, n);
 }
 
 static const Script *find_script_by_id(
@@ -880,19 +1277,33 @@ static bool url_matches(const char *script_url, const char *wanted) {
 
 static void announce_script(
     QJSCDPAgent *agent, const Script *script, bool everyone) {
-  int lines = 0;
-  for (const char *p = script->source; *p; p++)
-    if (*p == '\n') lines++;
+  int lines = 0, col = script->col;
+  for (const char *p = script->source; *p; p++) {
+    if (*p == '\n') {
+      lines++;
+      col = 0;
+    } else if ((*p & 0xC0) != 0x80) {
+      col += (unsigned char)*p >= 0xF0 ? 2 : 1;
+    }
+  }
 
   Json *p = json_object();
   json_set_id(p, "scriptId", script->id);
   json_set_string(p, "url", script->url);
-  json_set_int(p, "startLine", 0);
-  json_set_int(p, "startColumn", 0);
-  json_set_int(p, "endLine", lines);
-  json_set_int(p, "endColumn", 0);
+  json_set_int(p, "startLine", script->line);
+  json_set_int(p, "startColumn", script->col);
+  json_set_int(p, "endLine", script->line + lines);
+  json_set_int(p, "endColumn", col);
   json_set_int(p, "executionContextId", script->context_id);
   json_set_id(p, "hash", script->id);
+  json_set_string(p, "buildId", "");
+  json_set_bool(p, "isLiveEdit", false);
+  json_set(p, "sourceMapURL", source_map_of(script));
+  json_set_bool(p, "hasSourceURL", magic_comment(script, "sourceURL=") != NULL);
+  json_set_bool(p, "isModule", script->is_module);
+  json_set_int(p, "length", (int64_t)strlen(script->source));
+  json_set_string(p, "scriptLanguage", "JavaScript");
+  json_set_string(p, "embedderName", script->name);
   send_event_to(agent, "Debugger.scriptParsed", p, everyone);
 }
 
@@ -908,21 +1319,52 @@ static Json *make_location(int script_id, int line, int col) {
 }
 
 static void announce_breakpoint(
-    QJSCDPAgent *agent, const Breakpoint *bp, const Script *script) {
+    QJSCDPAgent *agent, const Breakpoint *bp, const Place *at) {
   Json *p = json_object();
   json_set_id(p, "breakpointId", bp->id);
-  json_set(p, "location", make_location(script->id, bp->line, bp->col));
+  json_set(p, "location", make_location(at->script_id, at->line, at->col));
   send_event(agent, "Debugger.breakpointResolved", p);
 }
 
-/* Binds every breakpoint that named this script's URL but had no script to
-   attach to when it was set. */
+static int matches_regex(
+    QJSCDPAgent *agent, JSContext *ctx, const char *regex, const char *url);
+
+/* Gives the breakpoint a place in the script: the first stop from where it was
+   set. NULL: it is not for this script, or nothing is there to stop at. */
+static const Place *bind_breakpoint(
+    QJSCDPAgent *agent, Breakpoint *bp, const Script *script) {
+  Place at = {script->id, bp->line, 0};
+
+  if (!bp->url) {
+    if (bp->script_id != script->id) return NULL;
+  } else if (bp->regex) {
+    if (agent->ntargets == 0 ||
+        matches_regex(agent, agent->targets[0].ctx, bp->url, script->url) != 1)
+      return NULL;
+  } else if (!url_matches(script->url, bp->url)) {
+    return NULL;
+  }
+  if (script->stops) {
+    int i = 0;
+    while (i < script->nstops &&
+           (script->stops[2 * i] < bp->line ||
+            (script->stops[2 * i] == bp->line &&
+             script->stops[2 * i + 1] < bp->col)))
+      i++;
+    if (i == script->nstops) return NULL;
+    at.line = script->stops[2 * i];
+    at.col = script->stops[2 * i + 1];
+  }
+  if (!grow(&bp->places, bp->nplaces, sizeof(Place))) return NULL;
+  bp->places[bp->nplaces] = at;
+  return &bp->places[bp->nplaces++];
+}
+
+/* Binds every breakpoint that was set for this script before it was there. */
 static void resolve_breakpoints(QJSCDPAgent *agent, const Script *script) {
   for (int i = 0; i < agent->nbps; i++) {
-    Breakpoint *bp = &agent->bps[i];
-    if (bp->resolved || !url_matches(script->url, bp->url)) continue;
-    bp->resolved = true;
-    announce_breakpoint(agent, bp, script);
+    const Place *at = bind_breakpoint(agent, &agent->bps[i], script);
+    if (at) announce_breakpoint(agent, &agent->bps[i], at);
   }
 }
 
@@ -947,11 +1389,28 @@ static bool condition_holds(
 /* The id of the breakpoint that stops the program here, or 0. A condition runs
    the program's code, which can change the list. */
 static int breakpoint_at(
-    QJSCDPAgent *agent, JSContext *ctx, const char *file, int line) {
-  if (!agent->breakpoints_active || !file) return 0;
+    QJSCDPAgent *agent, JSContext *ctx, JSAtom file, int line, int col) {
+  const Script *script = NULL;
+
+  if (!agent->breakpoints_active) return 0;
   for (int i = 0; i < agent->nbps && !agent->dead; i++) {
     const Breakpoint *bp = &agent->bps[i];
-    if (bp->line != line || !url_matches(file, bp->url)) continue;
+    bool here = false;
+    for (int j = 0; j < bp->nplaces && !here; j++) {
+      const Place *at = &bp->places[j];
+      if (at->line != line || (at->col != 0 && at->col != col)) continue;
+      if (!script) {
+        JSDebugFrameInfo info;
+        if (JS_GetFrameInfoAtLevel(ctx, 0, &info) < 0) return 0;
+        const char *name = JS_AtomToCString(ctx, file);
+        script = find_script(
+            agent, info.script_id, name, context_id(agent, info.realm));
+        JS_FreeCString(ctx, name);
+        if (!script) return 0;
+      }
+      here = at->script_id == script->id;
+    }
+    if (!here) continue;
     const int id = bp->id;
     if (!bp->condition) return id;
     char *condition = copy_string(bp->condition);
@@ -959,6 +1418,7 @@ static int breakpoint_at(
     const bool holds = condition_holds(agent, ctx, condition);
     free(condition);
     if (holds) return id;
+    script = NULL; /* the condition can have loaded another one */
   }
   return 0;
 }
@@ -967,7 +1427,8 @@ static int breakpoint_at(
 
 /* The frame's arguments, locals and captured variables, as one debuggee object
    the frontend can expand. */
-static JSValue frame_scope_object(JSContext *ctx, int level) {
+static JSValue frame_scope_object(
+    JSContext *ctx, int level, bool closure, int *found) {
   JSDebugLocalVar *vars = NULL;
   int count = 0;
   JSValue scope = JS_NewObject(ctx);
@@ -977,21 +1438,39 @@ static JSValue frame_scope_object(JSContext *ctx, int level) {
     drop_exception(ctx);
     return JS_IsException(scope) ? JS_UNDEFINED : scope;
   }
-  for (int i = 0; i < count; i++)
+  for (int i = 0; i < count; i++) {
+    /* names in brackets are the engine's own */
+    if (vars[i].is_closure != closure || !vars[i].name || !*vars[i].name ||
+        *vars[i].name == '<' || is(vars[i].name, "this") ||
+        is(vars[i].name, "new.target"))
+      continue;
+    ++*found;
     if (JS_DefinePropertyValueStr(
             ctx, scope, vars[i].name, JS_DupValue(ctx, vars[i].value),
             JS_PROP_C_W_E) < 0)
       drop_exception(ctx);
+  }
   JS_FreeLocalVariables(ctx, vars, count);
   return scope;
 }
 
-/* What the protocol says about a frame, for a pause as well as for a trace. */
-typedef struct {
-  JSContext *ctx;
-  const char *file, *func; /* to be released */
-  int script_id, line, col;
-} FrameInfo;
+static const char *own_name(JSContext *ctx, int level) {
+  const JSValue func = JS_GetFrameFunctionAtLevel(ctx, level);
+  const JSAtom key = JS_NewAtom(ctx, "name");
+  const char *name = NULL;
+  JSPropertyDescriptor desc;
+
+  if (JS_IsObject(func) && JS_GetOwnProperty(ctx, &desc, func, key) > 0) {
+    if (!(desc.flags & JS_PROP_GETSET) && JS_IsString(desc.value))
+      name = JS_ToCString(ctx, desc.value);
+    JS_FreeValue(ctx, desc.value);
+    JS_FreeValue(ctx, desc.getter);
+    JS_FreeValue(ctx, desc.setter);
+  }
+  JS_FreeAtom(ctx, key);
+  JS_FreeValue(ctx, func);
+  return name;
+}
 
 /* 0: a native frame, which is not shown. -1: there are no more. */
 static int read_frame(
@@ -1006,9 +1485,18 @@ static int read_frame(
   f->func = info.func_name != JS_ATOM_NULL
                 ? JS_AtomToCString(ctx, info.func_name)
                 : NULL;
-  const Script *script =
-      find_script_by_url(agent, f->file, context_id(agent, info.realm));
+  if (!f->func || !*f->func) {
+    /* a method gets its name when it is defined */
+    JS_FreeCString(ctx, f->func);
+    f->func = own_name(ctx, level);
+  }
+  const Script *script = find_script(
+      agent, info.script_id, f->file, context_id(agent, info.realm));
   f->script_id = script ? script->id : 0;
+  f->is_module = script && script->is_module;
+  f->url = script   ? copy_string(script->url)
+           : f->file ? url_for(agent, f->file)
+                     : NULL;
   f->line = info.line;
   f->col = info.col;
   return 1;
@@ -1017,12 +1505,23 @@ static int read_frame(
 static void release_frame(JSContext *ctx, FrameInfo *f) {
   JS_FreeCString(ctx, f->file);
   JS_FreeCString(ctx, f->func);
+  free(f->url);
 }
 
-/* quickjs names the top-level frame "<eval>"; the protocol calls it "global". */
+/* quickjs names the top-level frame "<eval>"; the protocol gives it none. */
 static const char *frame_name(const char *func) {
   if (!func || !*func) return "";
-  return strcmp(func, "<eval>") == 0 ? "global" : func;
+  if (strcmp(func, "<eval>") == 0) return QJS_EMBED ? "" : "global";
+  return func;
+}
+
+static void push_scope(
+    QJSCDPAgent *agent, JSContext *ctx, Json *chain, const char *type,
+    JSValueConst object) {
+  Json *scope = json_object();
+  json_set_string(scope, "type", type);
+  json_set(scope, "object", to_remote_object(agent, ctx, object, "backtrace"));
+  json_push(chain, scope);
 }
 
 static Json *call_frames(QJSCDPAgent *agent, JSContext *ctx) {
@@ -1032,22 +1531,40 @@ static Json *call_frames(QJSCDPAgent *agent, JSContext *ctx) {
 
   for (int level = 0; (r = read_frame(agent, ctx, level, &f)) >= 0; level++) {
     if (r == 0) continue;
-    JSValue locals = frame_scope_object(f.ctx, level);
-    Json *scope = json_object();
-    json_set_string(scope, "type", "local");
-    json_set(
-        scope, "object", to_remote_object(agent, f.ctx, locals, "backtrace"));
-    JS_FreeValue(f.ctx, locals);
+    int found = 0;
     Json *scope_chain = json_array();
-    json_push(scope_chain, scope);
+    agent->quiet++;
+    JSValue vars = frame_scope_object(f.ctx, level, false, &found);
+    /* the variables of a module are around its code */
+    const bool module = found == 0 && f.is_module && f.func &&
+                        is(f.func, "<eval>");
+    if (!module) push_scope(agent, f.ctx, scope_chain, "local", vars);
+    JS_FreeValue(f.ctx, vars);
+    found = 0;
+    vars = frame_scope_object(f.ctx, level, true, &found);
+    if (found || module)
+      push_scope(
+          agent, f.ctx, scope_chain, module ? "module" : "closure", vars);
+    JS_FreeValue(f.ctx, vars);
+    vars = JS_GetGlobalObject(f.ctx);
+    push_scope(agent, f.ctx, scope_chain, "global", vars);
+    JS_FreeValue(f.ctx, vars);
+    JSValue self =
+        JS_EvalInStackFrame(f.ctx, level, "this", 4, "<evaluate>");
+    if (JS_IsException(self)) {
+      drop_exception(f.ctx); /* a constructor before super() */
+      self = JS_UNDEFINED;
+    }
+    agent->quiet--;
 
     Json *frame = json_object();
     json_set_id(frame, "callFrameId", level);
     json_set_string(frame, "functionName", frame_name(f.func));
     json_set(frame, "location", make_location(f.script_id, f.line, f.col));
-    json_set_string(frame, "url", f.file);
+    json_set_string(frame, "url", f.url);
     json_set(frame, "scopeChain", scope_chain);
-    json_set(frame, "this", to_remote_object(agent, f.ctx, JS_UNDEFINED, NULL));
+    json_set(frame, "this", to_remote_object(agent, f.ctx, self, "backtrace"));
+    JS_FreeValue(f.ctx, self);
     json_push(frames, frame);
     release_frame(ctx, &f);
   }
@@ -1058,8 +1575,29 @@ static Json *call_frames(QJSCDPAgent *agent, JSContext *ctx) {
 static Json *trace_frame(const FrameInfo *f) {
   Json *frame = make_location(f->script_id, f->line, f->col);
   json_set_string(frame, "functionName", frame_name(f->func));
-  json_set_string(frame, "url", f->file);
+  json_set_string(frame, "url", f->url);
   return frame;
+}
+
+static Json *async_trace(QJSCDPAgent *agent);
+
+/* The stack as it is, without the innermost `skip` frames. */
+static Json *trace_of(QJSCDPAgent *agent, JSContext *ctx, int skip) {
+  Json *frames = json_array();
+  FrameInfo f;
+  int r;
+
+  for (int level = skip; (r = read_frame(agent, ctx, level, &f)) >= 0;
+       level++) {
+    if (r == 0) continue;
+    json_push(frames, trace_frame(&f));
+    release_frame(ctx, &f);
+  }
+  Json *trace = json_object();
+  json_set(trace, "callFrames", frames);
+  Json *before = agent->async_depth ? async_trace(agent) : NULL;
+  if (before) json_set(trace, "parent", before);
+  return trace;
 }
 
 /* ------------------------------------------------ stacks across time --- */
@@ -1247,35 +1785,43 @@ void qjs_cdp_async_task_finished(QJSCDPAgent *agent, const void *task) {
 
 /* --------------------------------------------------------- black boxes --- */
 
+/* -1: it is no regular expression. */
+static int matches_regex(
+    QJSCDPAgent *agent, JSContext *ctx, const char *regex, const char *url) {
+  static const char test[] = "((p, s) => new RegExp(p).test(s))";
+  int found;
+
+  agent->quiet++;
+  JSValue fn =
+      JS_Eval(ctx, test, sizeof(test) - 1, "<pattern>", JS_EVAL_TYPE_GLOBAL);
+  JSValue args[2] = {JS_NewString(ctx, regex ? regex : ""),
+                     JS_NewString(ctx, url)};
+  JSValue r = JS_IsException(fn)
+                  ? JS_EXCEPTION
+                  : JS_Call(ctx, fn, JS_UNDEFINED, 2, (JSValueConst *)args);
+  if (JS_IsException(r)) {
+    drop_exception(ctx);
+    found = -1;
+  } else {
+    found = JS_ToBool(ctx, r) == 1;
+  }
+  JS_FreeValue(ctx, r);
+  JS_FreeValue(ctx, args[0]);
+  JS_FreeValue(ctx, args[1]);
+  JS_FreeValue(ctx, fn);
+  agent->quiet--;
+  return found;
+}
+
 /* Is the script's name one of those the frontend does not want to stop in?
    -1: a pattern is no regular expression. */
 static int matches_pattern(QJSCDPAgent *agent, JSContext *ctx, const char *url) {
   int found = 0;
 
   if (!*url) return agent->box_anonymous;
-  agent->quiet++;
   for (const Json *p = agent->patterns ? agent->patterns->first : NULL;
-       p && found == 0; p = p->next) {
-    static const char test[] = "((p, s) => new RegExp(p).test(s))";
-    JSValue fn = JS_Eval(
-        ctx, test, sizeof(test) - 1, "<pattern>", JS_EVAL_TYPE_GLOBAL);
-    JSValue args[2] = {
-        JS_NewString(ctx, p->text ? p->text : ""), JS_NewString(ctx, url)};
-    JSValue r = JS_IsException(fn)
-                    ? JS_EXCEPTION
-                    : JS_Call(ctx, fn, JS_UNDEFINED, 2, (JSValueConst *)args);
-    if (JS_IsException(r)) {
-      drop_exception(ctx);
-      found = -1;
-    } else {
-      found = JS_ToBool(ctx, r) == 1;
-    }
-    JS_FreeValue(ctx, r);
-    JS_FreeValue(ctx, args[0]);
-    JS_FreeValue(ctx, args[1]);
-    JS_FreeValue(ctx, fn);
-  }
-  agent->quiet--;
+       p && found == 0; p = p->next)
+    found = matches_regex(agent, ctx, p->text, url);
   return found;
 }
 
@@ -1438,6 +1984,8 @@ static void pause_until_resumed(
     Json *hit = json_array();
     json_push(hit, json_string(bid));
     json_set(params, "hitBreakpoints", hit);
+  } else {
+    json_set(params, "hitBreakpoints", json_array());
   }
   send_event(agent, "Debugger.paused", params);
 
@@ -1487,7 +2035,6 @@ static int on_statement(
     JSContext *ctx, JSAtom filename, JSAtom funcname, int line, int col,
     int flags, void *opaque) {
   (void)funcname;
-  (void)col;
   QJSCDPAgent *agent = opaque;
 
   if (!may_pause(agent)) return 0;
@@ -1499,11 +2046,13 @@ static int on_statement(
   js_mutex_lock(&agent->lock);
   const bool asked = agent->pause_pending;
   js_mutex_unlock(&agent->lock);
+  char *given = NULL;
+  bool other = flags & JS_DEBUG_TRACE_DEBUGGER_STMT;
 
   if (asked) {
-    reason = "other";
-  } else if (flags & JS_DEBUG_TRACE_DEBUGGER_STMT) {
-    reason = "debuggerStatement";
+    reason = given = agent->pause_reason;
+    agent->pause_reason = NULL;
+    if (!reason) reason = "other";
   } else if (agent->mode == MODE_PAUSE_NEXT) {
     reason = "other";
   } else if (agent->mode == MODE_STEP_INTO) {
@@ -1517,18 +2066,34 @@ static int on_statement(
       JS_GetStackDepth(ctx) < agent->step_depth) {
     reason = "step";
   }
+  if (!reason && other) reason = "other";
   /* a breakpoint in a black box is there because somebody wants it */
   if (reason && stack_in_box(agent, ctx, false)) reason = NULL;
 
-  if (!reason && filename != JS_ATOM_NULL && agent->nbps != 0) {
-    const char *file = JS_AtomToCString(ctx, filename);
-    breakpoint_id = breakpoint_at(agent, ctx, file, line);
-    if (breakpoint_id) reason = "other";
-    if (file) JS_FreeCString(ctx, file);
+  if (agent->nbps != 0 && (reason == NULL || filename != JS_ATOM_NULL)) {
+    breakpoint_id = breakpoint_at(agent, ctx, filename, line, col);
+    if (breakpoint_id) other = true;
+    if (breakpoint_id && !reason) reason = "other";
   }
 
-  if (reason && !agent->dead)
-    pause_until_resumed(agent, ctx, reason, breakpoint_id, NULL);
+  if (reason && !agent->dead) {
+    Json *data = NULL;
+    if (other && !is(reason, "other")) {
+      /* more than one, as V8 says it */
+      const char *const both[] = {reason, "other"};
+      Json *reasons = json_array();
+      for (int i = 0; i < 2; i++) {
+        Json *one = json_object();
+        json_set_string(one, "reason", both[i]);
+        json_push(reasons, one);
+      }
+      data = json_object();
+      json_set(data, "reasons", reasons);
+      reason = "ambiguous";
+    }
+    pause_until_resumed(agent, ctx, reason, breakpoint_id, data);
+  }
+  free(given);
   leave(agent);
   return 0;
 }
@@ -1632,9 +2197,16 @@ static JSValue call_argument(
    that evaluates. */
 static void send_evaluation(
     QJSCDPAgent *agent, JSContext *ctx, int id, JSValue value,
-    const char *group, bool by_value) {
+    const char *group, bool by_value, bool preview) {
   Json *result = json_object();
 
+#if QJS_EMBED
+  if (JS_IsException(value) && JS_IsTerminating(agent->rt)) {
+    json_free(result);
+    send_error(agent, id, "Execution was terminated");
+    return;
+  }
+#endif
   /* what describes the result runs code of the program */
   agent->quiet++;
   if (JS_IsException(value)) {
@@ -1662,7 +2234,10 @@ static void send_evaluation(
     }
     JS_FreeValue(ctx, text);
   } else {
-    json_set(result, "result", to_remote_object(agent, ctx, value, group));
+    Json *o = to_remote_object(agent, ctx, value, group);
+    if (preview && JS_IsObject(value))
+      json_set(o, "preview", to_preview(agent, ctx, value));
+    json_set(result, "result", o);
   }
   JS_FreeValue(ctx, value);
   agent->quiet--;
@@ -1740,7 +2315,7 @@ static JSValue on_settled(
   waiting_unlink(w);
   send_evaluation(
       agent, ctx, w->id, rejected ? JS_Throw(ctx, v) : v, w->group,
-      w->by_value);
+      w->by_value, w->preview);
   agent->session = outer;
   JS_FreeContext(ctx);
   leave(agent);
@@ -1750,7 +2325,7 @@ static JSValue on_settled(
 /* Answers when the promise is settled. False: it cannot be waited for. */
 static bool wait_for(
     QJSCDPAgent *agent, JSContext *ctx, int id, JSValueConst promise,
-    const char *group, bool by_value) {
+    const char *group, bool by_value, bool preview) {
   Waiting *w = calloc(1, sizeof(*w));
   JSValue data = JS_UNDEFINED, then[2] = {JS_UNDEFINED, JS_UNDEFINED};
   bool ok = false;
@@ -1764,6 +2339,7 @@ static bool wait_for(
   w->session = agent->session;
   w->id = id;
   w->by_value = by_value;
+  w->preview = preview;
   data = JS_NewArrayBuffer(
       ctx, (uint8_t *)w, sizeof(*w), 0, waiting_buffer, NULL, false);
   if (JS_IsException(data)) {
@@ -1806,7 +2382,9 @@ static void answer_evaluation(
       JS_IsPromise(v)) {
     const JSPromiseStateEnum state = JS_PromiseState(ctx, v);
     if (state == JS_PROMISE_PENDING) {
-      if (!wait_for(agent, ctx, id, v, group, by_value))
+      if (!wait_for(
+              agent, ctx, id, v, group, by_value,
+              json_get_bool(params, "generatePreview", false)))
         send_error(agent, id, "The promise cannot be waited for");
       JS_FreeValue(ctx, v);
       return;
@@ -1815,7 +2393,9 @@ static void answer_evaluation(
     JS_FreeValue(ctx, v);
     v = state == JS_PROMISE_REJECTED ? JS_Throw(ctx, settled) : settled;
   }
-  send_evaluation(agent, ctx, id, v, group, by_value);
+  send_evaluation(
+      agent, ctx, id, v, group, by_value,
+      json_get_bool(params, "generatePreview", false));
 }
 
 static void call_function_on(QJSCDPAgent *agent, int id, const Json *params) {
@@ -1968,6 +2548,25 @@ static void send_properties(QJSCDPAgent *agent, int id, const Json *params) {
     json_push(list, entry);
     if (name) JS_FreeCString(ctx, name);
   }
+  Json *internal = json_array();
+#if QJS_EMBED
+  QJSScriptInfo script;
+  int line, col, position;
+  if (JS_IsFunction(ctx, target) && JS_GetScriptInfo(ctx, target, &script) &&
+      JS_GetFunctionPlace(ctx, target, &line, &col, &position)) {
+    Json *at = json_object(), *value = json_object(), *entry = json_object();
+    json_set_id(at, "scriptId", script.id);
+    json_set_int(at, "lineNumber", line);
+    json_set_int(at, "columnNumber", col);
+    json_set_string(value, "type", "object");
+    json_set_string(value, "subtype", "internal#location");
+    json_set(value, "value", at);
+    json_set_string(value, "description", "Object");
+    json_set_string(entry, "name", "[[FunctionLocation]]");
+    json_set(entry, "value", value);
+    json_push(internal, entry);
+  }
+#endif
   agent->quiet--;
   JS_FreePropertyEnum(ctx, props, count);
   JS_FreeValue(ctx, target);
@@ -1975,15 +2574,19 @@ static void send_properties(QJSCDPAgent *agent, int id, const Json *params) {
 
   Json *result = json_object();
   json_set(result, "result", list);
+  if (internal->first)
+    json_set(result, "internalProperties", internal);
+  else
+    json_free(internal);
   send_result(agent, id, result);
 }
 
 static Breakpoint *add_breakpoint(
     QJSCDPAgent *agent, const char *url, const char *condition) {
-  char *u = copy_string(url);
+  char *u = url ? copy_string(url) : NULL;
   char *c = condition && *condition ? copy_string(condition) : NULL;
 
-  if (!u || (condition && *condition && !c) ||
+  if ((url && !u) || (condition && *condition && !c) ||
       !grow(&agent->bps, agent->nbps, sizeof(Breakpoint))) {
     free(u);
     free(c);
@@ -1996,14 +2599,42 @@ static Breakpoint *add_breakpoint(
   return bp;
 }
 
+static bool same_breakpoint(
+    const QJSCDPAgent *agent, const char *url, bool regex, int script_id,
+    int line, int col) {
+  for (int i = 0; i < agent->nbps; i++) {
+    const Breakpoint *bp = &agent->bps[i];
+    if (bp->line == line && bp->col == col && bp->regex == regex &&
+        bp->script_id == script_id && !bp->url == !url &&
+        (!url || strcmp(bp->url, url) == 0))
+      return true;
+  }
+  return false;
+}
+
+static const char breakpoint_exists[] =
+    "Breakpoint at specified location already exists.";
+
 static void set_breakpoint_by_url(
     QJSCDPAgent *agent, int id, const Json *params) {
   const char *url = json_get_string(params, "url");
-  if (!url) {
-    send_error(agent, id, "Debugger.setBreakpointByUrl needs a url");
+  const char *regex = json_get_string(params, "urlRegex");
+  const int line = json_get_int(params, "lineNumber", 0) + 1;
+  const int col = json_get_int(params, "columnNumber", 0) + 1;
+
+  if (!url == !regex) {
+    send_error(agent, id, "Either url or urlRegex or scriptHash must be specified.");
     return;
   }
-
+  if (col < 1) {
+    send_error(agent, id, "Incorrect column number");
+    return;
+  }
+  if (!url) url = regex;
+  if (same_breakpoint(agent, url, regex != NULL, 0, line, col)) {
+    send_error(agent, id, breakpoint_exists);
+    return;
+  }
   Breakpoint *bp =
       add_breakpoint(agent, url, json_get_string(params, "condition"));
   if (!bp) {
@@ -2011,20 +2642,85 @@ static void set_breakpoint_by_url(
     return;
   }
   bp->id = ++agent->next_bp_id;
-  bp->line = json_get_int(params, "lineNumber", 0) + 1;
-  bp->col = json_get_int(params, "columnNumber", 0) + 1;
+  bp->regex = regex != NULL;
+  bp->line = line;
+  bp->col = col;
 
   Json *locations = json_array();
   for (int i = 0; i < agent->nscripts; i++) {
-    if (!url_matches(agent->scripts[i].url, url)) continue;
-    bp->resolved = true;
-    json_push(
-        locations, make_location(agent->scripts[i].id, bp->line, bp->col));
+    const Place *at = bind_breakpoint(agent, bp, &agent->scripts[i]);
+    if (at)
+      json_push(locations, make_location(at->script_id, at->line, at->col));
   }
 
   Json *result = json_object();
   json_set_id(result, "breakpointId", bp->id);
   json_set(result, "locations", locations);
+  send_result(agent, id, result);
+}
+
+/* Debugger.setBreakpoint: in one script that is loaded. */
+static void set_breakpoint(QJSCDPAgent *agent, int id, const Json *params) {
+  const Json *where = json_get(params, "location");
+  const Script *script =
+      find_script_by_id(agent, json_get_string(where, "scriptId"));
+  const int line = json_get_int(where, "lineNumber", 0) + 1;
+  const int col = json_get_int(where, "columnNumber", 0) + 1;
+
+  if (!script) {
+    send_error(agent, id, "Could not resolve breakpoint");
+    return;
+  }
+  if (same_breakpoint(agent, NULL, false, script->id, line, col)) {
+    send_error(agent, id, breakpoint_exists);
+    return;
+  }
+  Breakpoint *bp =
+      add_breakpoint(agent, NULL, json_get_string(params, "condition"));
+  if (!bp) {
+    send_error(agent, id, "Out of memory");
+    return;
+  }
+  bp->script_id = script->id;
+  bp->line = line;
+  bp->col = col;
+  const Place *at = bind_breakpoint(agent, bp, script);
+  if (!at) {
+    free(bp->condition);
+    agent->nbps--;
+    send_error(agent, id, "Could not resolve breakpoint");
+    return;
+  }
+  bp->id = ++agent->next_bp_id;
+  Json *result = json_object();
+  json_set_id(result, "breakpointId", bp->id);
+  json_set(result, "actualLocation",
+           make_location(at->script_id, at->line, at->col));
+  send_result(agent, id, result);
+}
+
+static void send_possible_breakpoints(
+    QJSCDPAgent *agent, int id, const Json *params) {
+  const Json *start = json_get(params, "start"), *end = json_get(params, "end");
+  const Script *script =
+      find_script_by_id(agent, json_get_string(start, "scriptId"));
+  if (!script) {
+    send_error(agent, id, "Script not found");
+    return;
+  }
+  const int line = json_get_int(start, "lineNumber", 0) + 1;
+  const int col = json_get_int(start, "columnNumber", 0) + 1;
+  const int last = end ? json_get_int(end, "lineNumber", 0) + 1 : 0x7fffffff;
+  const int last_col = end ? json_get_int(end, "columnNumber", 0) + 1 : 1;
+  Json *list = json_array();
+  for (int i = 0; i < script->nstops; i++) {
+    const int l = script->stops[2 * i], c = script->stops[2 * i + 1];
+    if (l < line || (l == line && c < col)) continue;
+    if (l > last || (l == last && c >= last_col)) break;
+    json_push(list, make_location(script->id, l, c));
+  }
+  Json *result = json_object();
+  json_set(result, "locations", list);
   send_result(agent, id, result);
 }
 
@@ -2036,6 +2732,7 @@ static void remove_breakpoint(QJSCDPAgent *agent, const Json *params) {
     if (agent->bps[i].id != wanted) continue;
     free(agent->bps[i].url);
     free(agent->bps[i].condition);
+    free(agent->bps[i].places);
     agent->bps[i] = agent->bps[--agent->nbps];
     break;
   }
@@ -2085,6 +2782,105 @@ static void set_variable_value(QJSCDPAgent *agent, int id, const Json *params) {
     send_empty_result(agent, id);
 }
 
+/* Does the source only read? It is looked at word by word, and what is not known
+   to be harmless is refused: every call, assignment and statement. */
+static bool only_reads(const char *p) {
+  static const char *const refused[] = {
+      "delete", "new",   "await", "yield",  "import", "function", "class",
+      "async",  "let",   "const", "var",    "if",     "for",      "while",
+      "do",     "throw", "try",   "switch", "with",   "return",   "debugger",
+      "super",  "break", "continue"};
+  bool operand = false; /* what stands before could be called or divided */
+  bool dot = false;
+  while (*p) {
+    const unsigned char c = (unsigned char)*p;
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+      p++;
+    } else if (c == '\'' || c == '"') {
+      const char quote = *p++;
+      while (*p && *p != quote) p += *p == '\\' && p[1] ? 2 : 1;
+      if (!*p++) return true; /* the parser says what is wrong */
+      operand = true;
+    } else if (isalnum(c) || c == '_' || c == '$' || c >= 0x80) {
+      const char *start = p;
+      while (isalnum((unsigned char)*p) || *p == '_' || *p == '$' ||
+             (unsigned char)*p >= 0x80 || (*p == '.' && isdigit(c)))
+        p++;
+      const size_t n = (size_t)(p - start);
+      const bool member = dot;
+      dot = false;
+      operand = true;
+      if (!member)
+        for (size_t i = 0; i < countof(refused); i++)
+          if (strlen(refused[i]) == n && memcmp(refused[i], start, n) == 0)
+            return false;
+      static const char *const operators[] = {
+          "typeof", "void", "in", "instanceof"};
+      if (!member)
+        for (size_t i = 0; i < countof(operators); i++)
+          if (strlen(operators[i]) == n && memcmp(operators[i], start, n) == 0)
+            operand = false;
+    } else if (c == '(' || c == '[' || c == '{') {
+      if (operand && c != '[') return false;
+      operand = false;
+      p++;
+    } else if (c == ')' || c == ']' || c == '}') {
+      operand = true;
+      p++;
+    } else if (c == '=') {
+      if (p[1] != '=') return false; /* also an arrow function */
+      p += p[2] == '=' ? 3 : 2;
+      operand = false;
+    } else if (c == '!' || c == '<' || c == '>') {
+      const char *start = p;
+      while (*p == (char)c) p++;
+      if (*p == '=') {
+        if (p - start > 1) return false; /* <<= */
+        p++;
+        if (c == '!' && *p == '=') p++;
+      }
+      operand = false;
+    } else if (strchr("+-*/%&|^?", c)) {
+      if (c == '/' && (!operand || p[1] == '*')) return false;
+      const char *start = p;
+      while (*p == (char)c) p++;
+      if (*p == '=' || ((c == '+' || c == '-' || c == '/') && p - start > 1))
+        return false;
+      if (c == '?' && p - start == 1 && *p == '.' && !isdigit((unsigned char)p[1])) {
+        p++;
+        dot = true;
+      }
+      operand = false;
+    } else if (strchr(".,:~;", c)) {
+      operand = false;
+      dot = c == '.' && p[1] != '.';
+      p++;
+    } else {
+      return false; /* templates, decorators, escapes */
+    }
+  }
+  return true;
+}
+
+static JSValue throw_side_effect(JSContext *ctx) {
+  static const char text[] =
+      "new EvalError('Possible side-effect in debug-evaluate')";
+  JSValue error =
+      JS_Eval(ctx, text, sizeof(text) - 1, EVALUATED, JS_EVAL_TYPE_GLOBAL);
+  return JS_IsException(error) ? error : JS_Throw(ctx, error);
+}
+
+/* Without running anything that could change something. */
+static JSValue evaluate_quietly(JSContext *ctx, const char *source) {
+  JSValue code = JS_Eval(
+      ctx, source, strlen(source), EVALUATED,
+      JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+  if (JS_IsException(code)) return code;
+  if (only_reads(source)) return JS_EvalFunctionWithoutCalls(ctx, code);
+  JS_FreeValue(ctx, code);
+  return throw_side_effect(ctx);
+}
+
 static void evaluate(QJSCDPAgent *agent, int id, const Json *params) {
   const char *expr = json_get_string(params, "expression");
   /* A contextId naming some other execution context is an invalid request, not
@@ -2098,10 +2894,15 @@ static void evaluate(QJSCDPAgent *agent, int id, const Json *params) {
   JS_DupContext(ctx);
   const bool silent = json_get_bool(params, "silent", false);
   if (silent) agent->quiet++;
-  JSValue v = expr ? JS_Eval(
-                         ctx, expr, strlen(expr), "<evaluate>",
-                         JS_EVAL_TYPE_GLOBAL)
-                   : JS_UNDEFINED;
+  JSValue v = JS_UNDEFINED;
+  const bool with_api =
+      agent->console_api && json_get_bool(params, "includeCommandLineAPI", false);
+  if (with_api) agent->console_api(agent->console_opaque, ctx, true);
+  if (expr && json_get_bool(params, "throwOnSideEffect", false))
+    v = evaluate_quietly(ctx, expr);
+  else if (expr)
+    v = JS_Eval(ctx, expr, strlen(expr), EVALUATED, JS_EVAL_TYPE_GLOBAL);
+  if (with_api) agent->console_api(agent->console_opaque, ctx, false);
   if (silent) agent->quiet--;
   answer_evaluation(
       agent, ctx, id, v, params, json_get_string(params, "objectGroup"));
@@ -2117,20 +2918,25 @@ static void evaluate_on_call_frame(
     send_error(agent, id, "Can only evaluate on a call frame while paused");
     return;
   }
-  JSValue v = expr ? JS_EvalInStackFrame(
-                         ctx, level, expr, strlen(expr), "<evaluate>")
-                   : JS_UNDEFINED;
+  JSValue v = JS_UNDEFINED;
+  const bool with_api =
+      agent->console_api && json_get_bool(params, "includeCommandLineAPI", false);
+  if (with_api) agent->console_api(agent->console_opaque, ctx, true);
+  if (expr && json_get_bool(params, "throwOnSideEffect", false) &&
+      !only_reads(expr))
+    v = throw_side_effect(ctx);
+  else if (expr)
+    v = JS_EvalInStackFrame(ctx, level, expr, strlen(expr), EVALUATED);
+  if (with_api) agent->console_api(agent->console_opaque, ctx, false);
   send_evaluation(
       agent, ctx, id, v, json_get_string(params, "objectGroup"),
-      json_get_bool(params, "returnByValue", false));
+      json_get_bool(params, "returnByValue", false),
+      json_get_bool(params, "generatePreview", false));
   JS_FreeContext(ctx);
 }
 
 /* ------------------------------------------------------------ dispatch --- */
 
-static bool is(const char *method, const char *name) {
-  return strcmp(method, name) == 0;
-}
 
 /* Every method dispatch() answers. Kept beside it rather than derived from it
    because the frontend needs the answer before the message is queued, on
@@ -2143,10 +2949,15 @@ static const char *const kMethods[] = {
     "Runtime.releaseObject",
     "Runtime.releaseObjectGroup",
     "Runtime.getHeapUsage",
+#if QJS_EMBED
+    "Runtime.globalLexicalScopeNames",
+#endif
     "Runtime.discardConsoleEntries",
     "Debugger.enable",
     "Debugger.disable",
     "Debugger.setBreakpointByUrl",
+    "Debugger.setBreakpoint",
+    "Debugger.getPossibleBreakpoints",
     "Debugger.removeBreakpoint",
     "Debugger.setBreakpointsActive",
     "Debugger.resume",
@@ -2203,6 +3014,31 @@ static void dispatch(
     json_set_int(result, "totalSize", usage.malloc_size);
     send_result(agent, id, result);
 
+#if QJS_EMBED
+  } else if (is(method, "Runtime.globalLexicalScopeNames")) {
+    JSContext *ctx = wanted_context(agent, params, "executionContextId");
+    JSPropertyEnum *props = NULL;
+    uint32_t count = 0;
+    if (!ctx) {
+      send_error(agent, id, "Cannot find context with specified id");
+      return;
+    }
+    if (JS_GetGlobalLexicalNames(ctx, &props, &count) < 0) {
+      drop_exception(ctx);
+      count = 0;
+    }
+    Json *names = json_array();
+    for (uint32_t i = 0; i < count; i++) {
+      const char *name = JS_AtomToCString(ctx, props[i].atom);
+      if (name) json_push(names, json_string(name));
+      JS_FreeCString(ctx, name);
+    }
+    JS_FreePropertyEnum(ctx, props, count);
+    Json *result = json_object();
+    json_set(result, "names", names);
+    send_result(agent, id, result);
+
+#endif
   } else if (is(method, "Runtime.discardConsoleEntries")) {
     /* the agent keeps no console entries */
     send_empty_result(agent, id);
@@ -2212,16 +3048,29 @@ static void dispatch(
     /* Enabling is safe to act on directly -- one more frontend watching cannot
        hurt another. DISABLING is not, which is why it is the embedder that
        turns this back off, once it knows no session wants it any more. */
+#if QJS_EMBED
+    if (agent->follows)
+      for (int next = 0; (next = JS_GetNextScriptId(agent->rt, next));)
+        find_script(agent, next, NULL, 0);
+#endif
     qjs_cdp_set_debugger_enabled(agent, true);
     for (int i = 0; i < agent->nscripts; i++)
       announce_script(agent, &agent->scripts[i], false);
-    send_empty_result(agent, id);
+    Json *result = json_object();
+    json_set_string(result, "debuggerId", "0");
+    send_result(agent, id, result);
 
   } else if (is(method, "Debugger.disable")) {
     send_empty_result(agent, id);
 
   } else if (is(method, "Debugger.setBreakpointByUrl")) {
     set_breakpoint_by_url(agent, id, params);
+
+  } else if (is(method, "Debugger.setBreakpoint")) {
+    set_breakpoint(agent, id, params);
+
+  } else if (is(method, "Debugger.getPossibleBreakpoints")) {
+    send_possible_breakpoints(agent, id, params);
 
   } else if (is(method, "Debugger.removeBreakpoint")) {
     remove_breakpoint(agent, params);
@@ -2280,7 +3129,12 @@ static void dispatch(
     send_error(agent, id, "Unknown pause on exceptions mode");
 
   } else if (is(method, "Debugger.setAsyncCallStackDepth")) {
-    const int depth = json_get_int(params, "maxDepth", 0);
+    const Json *given = json_get(params, "maxDepth");
+    const int depth = json_get_int(params, "maxDepth", -1);
+    if (!given || given->kind != J_RAW || depth < 0) {
+      send_error_code(agent, id, -32602, "Invalid parameters");
+      return;
+    }
     set_async_depth(agent, depth);
     if (depth > 0 && agent->async_depth == 0)
       send_error(agent, id, "Out of memory");
@@ -2330,6 +3184,8 @@ QJSCDPAgent *qjs_cdp_new(
   return agent;
 }
 
+static void on_parsed(JSContext *ctx, const JSDebugScript *s, void *opaque);
+
 bool qjs_cdp_add_context(QJSCDPAgent *agent, JSContext *ctx, int id) {
   if (agent->dead || JS_GetRuntime(ctx) != agent->rt) return false;
   Target *t = find_target(agent, ctx);
@@ -2339,6 +3195,7 @@ bool qjs_cdp_add_context(QJSCDPAgent *agent, JSContext *ctx, int id) {
     t->ctx = ctx;
     JS_SetDebugTraceHandler(ctx, on_statement, agent);
     JS_SetDebugTraceArmed(ctx, agent->debugger_enabled);
+    if (agent->follows) JS_SetDebugParseHandler(ctx, on_parsed, agent);
     watch_exceptions(agent);
   }
   t->id = id;
@@ -2348,6 +3205,7 @@ bool qjs_cdp_add_context(QJSCDPAgent *agent, JSContext *ctx, int id) {
 static void unhook(JSContext *ctx) {
   JS_SetDebugTraceHandler(ctx, NULL, NULL);
   JS_SetDebugExceptionHandler(ctx, NULL, NULL);
+  JS_SetDebugParseHandler(ctx, NULL, NULL);
 }
 
 void qjs_cdp_remove_context(QJSCDPAgent *agent, JSContext *ctx) {
@@ -2389,19 +3247,23 @@ void qjs_cdp_free(QJSCDPAgent *agent) {
 
 static void destroy_agent(QJSCDPAgent *agent) {
   for (int i = 0; i < agent->nscripts; i++) {
+    free(agent->scripts[i].name);
     free(agent->scripts[i].url);
     free(agent->scripts[i].source);
+    free(agent->scripts[i].stops);
     free(agent->scripts[i].ranges);
   }
   for (int i = 0; i < agent->nbps; i++) {
     free(agent->bps[i].url);
     free(agent->bps[i].condition);
+    free(agent->bps[i].places);
   }
   for (int i = 0; i < agent->queue_len; i++) free(agent->queue[i]);
 
   for (int i = 0; agent->stacks && i < MAX_ASYNC_STACKS; i++)
     drop_stack(&agent->stacks[i]);
   json_free(agent->patterns);
+  free(agent->pause_reason);
 
   free(agent->stacks);
   free(agent->running);
@@ -2466,26 +3328,53 @@ void qjs_cdp_poll(QJSCDPAgent *agent) {
   leave(agent);
 }
 
-void qjs_cdp_console_message_in(
+static void console_message(
     QJSCDPAgent *agent, JSContext *ctx, const char *type, const JSValue *args,
-    int count) {
+    int count, void *session, double when) {
   if (agent->dead || !find_target(agent, ctx)) return;
   enter(agent);
   JS_DupContext(ctx);
   agent->quiet++;
   Json *list = json_array();
   for (int i = 0; i < count; i++)
-    json_push(list, to_remote_object(agent, ctx, args[i], NULL));
+    {
+      Json *o = to_remote_object(agent, ctx, args[i], "console");
+      if (JS_IsObject(args[i]))
+        json_set(o, "preview", to_preview(agent, ctx, args[i]));
+      json_push(list, o);
+    }
   agent->quiet--;
 
   Json *params = json_object();
   json_set_string(params, "type", type ? type : "log");
   json_set(params, "args", list);
   json_set_int(params, "executionContextId", context_id(agent, ctx));
-  json_set_int(params, "timestamp", 0);
-  send_event(agent, "Runtime.consoleAPICalled", params);
+  char ms[40];
+  snprintf(ms, sizeof(ms), "%.3f", when);
+  json_set(params, "timestamp", json_text(J_RAW, ms, strlen(ms)));
+  if (!session) json_set(params, "stackTrace", trace_of(agent, ctx, 0));
+  void *const asked = agent->session;
+  agent->session = session;
+  send_event_to(agent, "Runtime.consoleAPICalled", params, session == NULL);
+  agent->session = asked;
   JS_FreeContext(ctx);
   leave(agent);
+}
+
+void qjs_cdp_console_message_in(
+    QJSCDPAgent *agent, JSContext *ctx, const char *type, const JSValue *args,
+    int count) {
+  struct timespec now;
+  timespec_get(&now, TIME_UTC);
+  console_message(
+      agent, ctx, type, args, count, NULL,
+      (double)now.tv_sec * 1000 + (double)now.tv_nsec / 1e6);
+}
+
+void qjs_cdp_console_message_again(
+    QJSCDPAgent *agent, void *session, JSContext *ctx, const char *type,
+    const JSValue *args, int count, double when) {
+  console_message(agent, ctx, type, args, count, session, when);
 }
 
 void qjs_cdp_console_message(
@@ -2494,29 +3383,121 @@ void qjs_cdp_console_message(
     qjs_cdp_console_message_in(agent, agent->targets[0].ctx, type, args, count);
 }
 
-void qjs_cdp_script_loaded_in(
-    QJSCDPAgent *agent, JSContext *ctx, const char *url, const char *source) {
-  if (agent->dead || !find_target(agent, ctx)) return;
-  char *u = copy_string(url ? url : "");
-  char *t = copy_string(source ? source : "");
-
-  if (!u || !t || !grow(&agent->scripts, agent->nscripts, sizeof(Script))) {
-    free(u); /* no memory: the frontend never hears of this script */
-    free(t);
+/* Takes the texts and the stops of `script` over. */
+static void add_script(QJSCDPAgent *agent, JSContext *ctx, Script script) {
+  if (!script.name || !script.url || !script.source ||
+      !grow(&agent->scripts, agent->nscripts, sizeof(Script))) {
+    free(script.name); /* no memory: the frontend never hears of this script */
+    free(script.url);
+    free(script.source);
+    free(script.stops);
     return;
   }
   enter(agent);
-  Script script = {agent->nscripts + 1, context_id(agent, ctx), u, t};
+  script.id = script.engine_id ? script.engine_id : agent->nscripts + 1;
+  script.context_id = context_id(agent, ctx);
+  int at = agent->nscripts;
+  if (script.engine_id) at = script_place(agent, script.engine_id);
   if (agent->patterns || agent->box_anonymous)
-    script.boxed = matches_pattern(agent, ctx, u) == 1;
+    script.boxed = matches_pattern(agent, ctx, script.url) == 1;
   if (script.boxed) agent->boxing = true;
-  agent->scripts[agent->nscripts++] = script;
+  memmove(
+      &agent->scripts[at + 1], &agent->scripts[at],
+      sizeof(Script) * (size_t)(agent->nscripts - at));
+  agent->scripts[at] = script;
+  agent->nscripts++;
 
   if (agent->debugger_enabled) {
     announce_script(agent, &script, true);
     if (!agent->dead) resolve_breakpoints(agent, &script);
   }
   leave(agent);
+}
+
+void qjs_cdp_script_loaded_in(
+    QJSCDPAgent *agent, JSContext *ctx, const char *url, const char *source) {
+  if (agent->dead || !find_target(agent, ctx)) return;
+  Script script = {0};
+  script.name = copy_string(url ? url : "");
+  script.url = url_for(agent, url ? url : "");
+  script.source = copy_string(source ? source : "");
+  add_script(agent, ctx, script);
+}
+
+/* One that was compiled before the agent was there, or came from saved code. It
+   has no stops. */
+static void learn_script(QJSCDPAgent *agent, int engine_id) {
+#if QJS_EMBED
+  JSContext *ctx = agent->ntargets ? agent->targets[0].ctx : NULL;
+  QJSScriptInfo info;
+  if (!ctx || !JS_GetScriptInfoById(ctx, engine_id, &info)) return;
+  Script script = {0};
+  JSValue text = JS_GetScriptSource(ctx, engine_id);
+  const char *name = JS_IsString(info.name) ? JS_ToCString(ctx, info.name) : NULL;
+  const char *source = JS_IsString(text) ? JS_ToCString(ctx, text) : NULL;
+  script.engine_id = engine_id;
+  script.name = copy_string(name ? name : "");
+  script.url = script.name ? url_for(agent, script.name) : NULL;
+  script.source = copy_string(source ? source : "");
+  script.line = info.line_offset;
+  script.col = info.column_offset;
+  script.is_module = info.is_module;
+  script.stops = malloc(1);
+  JS_FreeCString(ctx, name);
+  JS_FreeCString(ctx, source);
+  JS_FreeValue(ctx, text);
+  add_script(agent, ctx, script);
+#endif
+}
+
+static int compare_stops(const void *a, const void *b) {
+  const int *x = a, *y = b;
+  return x[0] != y[0] ? (x[0] < y[0] ? -1 : 1) : x[1] < y[1] ? -1 : x[1] > y[1];
+}
+
+static void on_parsed(JSContext *ctx, const JSDebugScript *s, void *opaque) {
+  QJSCDPAgent *agent = opaque;
+  if (!s) {
+    /* the context goes; nothing in it can be used any more */
+    Target *t = find_target(agent, ctx);
+    if (!t) return;
+    agent->ntargets--;
+    memmove(
+        t, t + 1,
+        sizeof(*t) * (size_t)(agent->ntargets - (int)(t - agent->targets)));
+    return;
+  }
+  /* the agent's own have names in brackets, and no record */
+  if (agent->dead || s->script_id == 0) return;
+  Script script = {0};
+  script.engine_id = s->script_id;
+  script.name = copy_string(s->filename ? s->filename : "");
+  script.url = script.name ? url_for(agent, script.name) : NULL;
+  script.source = malloc(s->len + 1);
+  if (script.source) {
+    memcpy(script.source, s->text, s->len);
+    script.source[s->len] = 0;
+  }
+  script.line = s->line - 1;
+  script.col = s->col - 1;
+  script.is_module = s->is_module;
+  const size_t size = sizeof(int) * 2 * (size_t)s->stop_count;
+  script.stops = malloc(size + 1);
+  if (script.stops && s->stop_count) {
+    memcpy(script.stops, s->stops, size);
+    qsort(script.stops, (size_t)s->stop_count, sizeof(int) * 2, compare_stops);
+  }
+  script.nstops = script.stops ? s->stop_count : 0;
+  add_script(agent, ctx, script);
+}
+
+void qjs_cdp_follow_scripts(
+    QJSCDPAgent *agent, QJSCDPUrlFunc *url, void *opaque) {
+  agent->follows = true;
+  agent->url_of = url;
+  agent->url_opaque = opaque;
+  for (int i = 0; i < agent->ntargets; i++)
+    JS_SetDebugParseHandler(agent->targets[i].ctx, on_parsed, agent);
 }
 
 void qjs_cdp_script_loaded(
@@ -2529,11 +3510,13 @@ char *qjs_cdp_export_state(QJSCDPAgent *agent) {
   Json *list = json_array();
   for (int i = 0; i < agent->nbps; i++) {
     const Breakpoint *bp = &agent->bps[i];
+    if (!bp->url) continue; /* its script does not come back */
     Json *e = json_object();
     json_set_int(e, "id", bp->id);
     json_set_string(e, "url", bp->url);
     json_set_int(e, "line", bp->line);
     json_set_int(e, "col", bp->col);
+    json_set_bool(e, "regex", bp->regex);
     if (bp->condition) json_set_string(e, "condition", bp->condition);
     json_push(list, e);
   }
@@ -2579,6 +3562,7 @@ void qjs_cdp_import_state(QJSCDPAgent *agent, const char *json) {
       bp->id = json_get_int(e, "id", 0);
       bp->line = json_get_int(e, "line", 1);
       bp->col = json_get_int(e, "col", 1);
+      bp->regex = json_get_bool(e, "regex", false);
     }
   }
   json_free(state);
@@ -2600,26 +3584,43 @@ void qjs_cdp_set_debugger_enabled(QJSCDPAgent *agent, bool enabled) {
 
 char *qjs_cdp_capture_stack_trace(QJSCDPAgent *agent, int frames_to_skip) {
   if (agent->ntargets == 0) return NULL;
-  JSContext *ctx = agent->targets[0].ctx;
-  Json *frames = json_array();
-  FrameInfo f;
-  int r;
-
-  for (int level = frames_to_skip;
-       (r = read_frame(agent, ctx, level, &f)) >= 0; level++) {
-    if (r == 0) continue;
-    json_push(frames, trace_frame(&f));
-    release_frame(ctx, &f);
-  }
-
-  Json *trace = json_object();
-  json_set(trace, "callFrames", frames);
-  Json *before = agent->async_depth ? async_trace(agent) : NULL;
-  if (before) json_set(trace, "parent", before);
+  Json *trace = trace_of(agent, agent->targets[0].ctx, frames_to_skip);
   char *out = json_print(trace, NULL);
   json_free(trace);
   return out;
 }
+
+void qjs_cdp_pause_for(QJSCDPAgent *agent, const char *reason) {
+  free(agent->pause_reason);
+  agent->pause_reason = reason && *reason ? copy_string(reason) : NULL;
+  qjs_cdp_pause(agent);
+}
+
+void qjs_cdp_cancel_pause(QJSCDPAgent *agent) {
+  js_mutex_lock(&agent->lock);
+  agent->pause_pending = false;
+  js_mutex_unlock(&agent->lock);
+}
+
+void qjs_cdp_break(QJSCDPAgent *agent, JSContext *ctx, const char *reason) {
+  if (!may_pause(agent) || !find_target(agent, ctx)) return;
+  enter(agent);
+  pause_until_resumed(
+      agent, ctx, reason && *reason ? reason : "other", 0, NULL);
+  leave(agent);
+}
+
+void qjs_cdp_set_async_depth(QJSCDPAgent *agent, int depth) {
+  set_async_depth(agent, depth);
+}
+
+void qjs_cdp_set_console_api(
+    QJSCDPAgent *agent, QJSCDPConsoleApiFunc *fn, void *opaque) {
+  agent->console_api = fn;
+  agent->console_opaque = opaque;
+}
+
+int qjs_cdp_async_depth(QJSCDPAgent *agent) { return agent->async_depth; }
 
 void qjs_cdp_set_execution_context(QJSCDPAgent *agent, int id) {
   if (agent->ntargets != 0) agent->targets[0].id = id;

@@ -988,6 +988,35 @@ JS_EXTERN void JS_SetDebugExceptionHandler(JSContext *ctx,
                                            JSDebugExceptionFunc *cb,
                                            void *opaque);
 
+/* A source that was just parsed, before anything of it runs. Everything in it
+   is borrowed for the call. */
+typedef struct JSDebugScript {
+    int script_id;        /* as in JSDebugFrameInfo */
+    const char *filename;
+    const char *text;
+    size_t len;
+    int line, col;        /* 1-based: where the text begins */
+    bool is_module;
+    const int *stops;     /* pairs of line and column: every place where the
+                             trace handler is called, in the order they were
+                             parsed, which is not always that of the text */
+    int stop_count;
+} JSDebugScript;
+
+/* Called for each source that is parsed while a trace handler is installed,
+   also for those of eval() and new Function(). NULL for `script`: the context
+   is about to be freed, and must not be used any more. */
+typedef void JSDebugParseFunc(JSContext *ctx, const JSDebugScript *script,
+                              void *opaque);
+JS_EXTERN void JS_SetDebugParseHandler(JSContext *ctx, JSDebugParseFunc *cb,
+                                       void *opaque);
+
+/* Runs compiled code (JS_EVAL_FLAG_COMPILE_ONLY) that may not call any
+   function: also not a getter, a proxy or a conversion. A call throws an
+   EvalError in its place. What the code does by itself is not looked at.
+   Frees `code`. */
+JS_EXTERN JSValue JS_EvalFunctionWithoutCalls(JSContext *ctx, JSValue code);
+
 /* Debug API: Get local variables in stack frames */
 typedef struct JSDebugLocalVar {
     const char *name;
@@ -1052,6 +1081,8 @@ typedef struct JSDebugFrameInfo {
     bool is_native;    /* true for a C function frame */
     JSContext *realm;  /* borrowed: the context of the function, which is the
                           one to evaluate in this frame with; NULL if native */
+    int script_id;     /* the script record's number in an embedding build; 0 if
+                          the code has none */
 } JSDebugFrameInfo;
 
 /* Fill *info for the frame at `level` (0 = the innermost frame, 1 = its
@@ -1059,6 +1090,9 @@ typedef struct JSDebugFrameInfo {
    case *info is zero-filled.  Never throws. */
 JS_EXTERN int JS_GetFrameInfoAtLevel(JSContext *ctx, int level,
                                      JSDebugFrameInfo *info);
+
+/* The function that runs in the frame, or JS_UNDEFINED. */
+JS_EXTERN JSValue JS_GetFrameFunctionAtLevel(JSContext *ctx, int level);
 
 /* the following functions are used to select the intrinsic object to
    save memory */
@@ -1539,6 +1573,8 @@ JS_EXTERN int JS_FreezeObject(JSContext *ctx, JSValueConst obj);
 #define JS_GPN_ENUM_ONLY    (1 << 4)
 /* set theJSPropertyEnum.is_enumerable field */
 #define JS_GPN_SET_ENUM     (1 << 5)
+/* leave array indices out, without looking at the elements of an array, typed array or String object */
+#define JS_GPN_SKIP_INDEX   (1 << 6)
 
 JS_EXTERN int JS_GetOwnPropertyNames(JSContext *ctx, JSPropertyEnum **ptab,
                                      uint32_t *plen, JSValueConst obj,

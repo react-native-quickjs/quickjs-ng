@@ -958,16 +958,20 @@
     }
 
     var components = {};
-    var anyComponent = false;
+    /* An era or the name of a zone alone still gets the default fields. */
+    var anyComponent = false, anyShown = false;
     for (var i = 0; i < DATE_FIELDS.length; i++) {
       var f = DATE_FIELDS[i];
       var v = getOption(options, f[0], f[1], undefined);
       components[f[0]] = v;
-      if (v !== undefined) anyComponent = true;
+      if (v !== undefined) {
+        anyComponent = true;
+        if (f[0] !== 'era') anyShown = true;
+      }
     }
     var fsd = getNumberOption(options, 'fractionalSecondDigits', 1, 3, undefined);
     components.fractionalSecondDigits = fsd;
-    if (fsd !== undefined) anyComponent = true;
+    if (fsd !== undefined) anyComponent = anyShown = true;
     var tzName = getOption(options, 'timeZoneName',
       ['short', 'long', 'shortOffset', 'longOffset', 'shortGeneric', 'longGeneric'],
       undefined);
@@ -984,7 +988,7 @@
     }
 
     /* Defaults: with nothing requested at all, year/month/day numeric. */
-    if (dateStyle === undefined && timeStyle === undefined && !anyComponent) {
+    if (dateStyle === undefined && timeStyle === undefined && !anyShown) {
       components.year = 'numeric';
       components.month = 'numeric';
       components.day = 'numeric';
@@ -1523,6 +1527,10 @@
   function dateToLocale(kind) {
     var memo = newMemo();
     var required = DATE_REQUIRED[kind];
+    /* the options without which the required fields are added */
+    var relevant = (kind === 'time' ? [] : ['weekday', 'year', 'month', 'day'])
+      .concat(kind === 'date' ? []
+        : ['dayPeriod', 'hour', 'minute', 'second', 'fractionalSecondDigits']);
     /* Method shorthand: these are installed on Date.prototype as built-ins and
        must not carry a `prototype` own property. */
     return ({ m(locales, options) {
@@ -1539,16 +1547,15 @@
       }
       memoStats.bypasses++;
       var o = coerceOptionsToObject(options);
-      var merged = {};
-      var anySet = false;
-      var keys = Object.keys(o);
-      for (var i = 0; i < keys.length; i++) {
-        merged[keys[i]] = o[keys[i]];
-        if (keys[i] !== 'localeMatcher' && keys[i] !== 'timeZone' &&
-            keys[i] !== 'calendar' && keys[i] !== 'numberingSystem' &&
-            keys[i] !== 'hour12' && keys[i] !== 'hourCycle') {
-          anySet = true;
-        }
+      var merged = Object.create(o);
+      var anySet = o.dateStyle !== undefined || o.timeStyle !== undefined;
+      if ((kind === 'date' && o.timeStyle !== undefined) ||
+          (kind === 'time' && o.dateStyle !== undefined)) {
+        throw new TypeError('Invalid option : ' +
+          (kind === 'date' ? 'timeStyle' : 'dateStyle'));
+      }
+      for (var i = 0; !anySet && i < relevant.length; i++) {
+        anySet = o[relevant[i]] !== undefined;
       }
       if (!anySet) {
         for (var k in required) merged[k] = required[k];

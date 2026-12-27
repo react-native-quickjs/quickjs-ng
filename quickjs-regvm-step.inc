@@ -394,7 +394,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_apply_eval(uint8_t *ip, JSValue *fr, JSRegR
                 int scope = RD_U16() - 1;
                 uint32_t len = 0;
                 /* build_arg_list duplicates, so the array value stays usable */
-                JSValue *tab = build_arg_list(ctx, &len, regs[arr]);
+                JSValue *tab = build_arg_list(ctx, &len, regs[arr], JS_MAX_LOCAL_VARS);
                 if (!tab)
                     goto exception;
                 if (js_same_value(ctx, regs[f], ctx->eval_obj)) {
@@ -5965,7 +5965,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_to_object(uint8_t *ip, JSValue *fr, JSRegRu
                 int s = RD_REG();
                 /* JS_ToObject does not consume its argument, so no duplicate.
                    */
-                JSValue val = JS_ToObject(ctx, regs[s]);
+                JSValue val = js_pattern_object(ctx, regs[s]);
                 if (JS_IsException(val))
                     goto exception;
                 SET_REG_P(d, val);

@@ -213,7 +213,7 @@ static JSValue __attribute__((format(printf, 3, 4))) jw_throw(JSContext *ctx, in
     msg = JS_NewString(ctx, buf);
     if (JS_IsException(msg))
         return msg;
-    obj = JS_NewObjectProtoClass(ctx, ctx->class_proto[ctx->rt->wasm->cls[cls]], JS_CLASS_ERROR);
+    obj = js_new_error_object(ctx, ctx->class_proto[ctx->rt->wasm->cls[cls]]);
     if (JS_IsException(obj)) {
         JS_FreeValue(ctx, msg);
         return obj;

@@ -99,6 +99,14 @@ void qjs_cdp_set_wait_hook(
    once, and refusing on behalf of all of them is not ours to do. */
 bool qjs_cdp_handles(const char *method);
 
+/* The agent learns of the scripts from the engine, as they are parsed, in place
+   of qjs_cdp_script_loaded(). Those of qjs_cdp_new()'s context and of all that
+   are added count. `url` may be NULL. It gives the URL that the frontend sees
+   for the name of a script, from malloc(), or NULL where that is the name. */
+typedef char *QJSCDPUrlFunc(void *opaque, const char *name);
+void qjs_cdp_follow_scripts(
+    QJSCDPAgent *agent, QJSCDPUrlFunc *url, void *opaque);
+
 /* Tells the agent which execution context it is speaking for. The embedder
    assigns the id, and a Runtime.evaluate naming an unknown context is refused
    rather than run in this one. This is the id of the first context;
@@ -121,6 +129,16 @@ void qjs_cdp_console_message(
 void qjs_cdp_console_message_in(
     QJSCDPAgent *agent, JSContext *ctx, const char *type, const JSValue *args,
     int count);
+/* The same for one `session` that came later. `when`: ms since 1970. */
+void qjs_cdp_console_message_again(
+    QJSCDPAgent *agent, void *session, JSContext *ctx, const char *type,
+    const JSValue *args, int count, double when);
+
+/* Called before and after an evaluation that asks for the command line API. */
+typedef void QJSCDPConsoleApiFunc(void *opaque, JSContext *ctx, bool begin);
+void qjs_cdp_set_console_api(
+    QJSCDPAgent *agent, QJSCDPConsoleApiFunc *fn, void *opaque);
+void qjs_cdp_set_async_depth(QJSCDPAgent *agent, int depth);
 
 /* Tells the agent a script was loaded, so it can answer Debugger.scriptParsed
    and resolve breakpoints set against `url`. Call after evaluating each script.
@@ -172,6 +190,18 @@ void qjs_cdp_async_task_finished(QJSCDPAgent *agent, const void *task);
 
 /* Asks the running program to stop at the next statement. Any thread. */
 void qjs_cdp_pause(QJSCDPAgent *agent);
+/* The same with what Debugger.paused gives as its reason. JS thread only. */
+void qjs_cdp_pause_for(QJSCDPAgent *agent, const char *reason);
+/* Takes back a pause that was asked for and has not come. Any thread. */
+void qjs_cdp_cancel_pause(QJSCDPAgent *agent);
+/* Stops the running program here and now, inside a function of the embedder's
+   that JavaScript called. Nothing happens if the debugger is off. JS thread
+   only. */
+void qjs_cdp_break(QJSCDPAgent *agent, JSContext *ctx, const char *reason);
+
+/* How many stacks up the frontend wants to see (Debugger.setAsyncCallStackDepth).
+   0: none is recorded. */
+int qjs_cdp_async_depth(QJSCDPAgent *agent);
 
 #ifdef __cplusplus
 }

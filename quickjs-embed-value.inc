@@ -403,6 +403,45 @@ static int js_native_data_flags(JSObject *getter)
     return r->func == js_native_data_get ? JS_VALUE_GET_INT(r->data[JS_ND_FLAGS]) : -1;
 }
 
+/* The property loses its setter. The functions are made anew, because objects made from one another can share them. */
+static int js_native_data_read_only(JSContext *ctx, JSObject *p, JSAtom prop)
+{
+    JSValue vals[JS_ND_COUNT], getter;
+    JSCFunctionDataRecord *r;
+    JSProperty *pr;
+    JSGetSet *gs;
+
+    if (find_own_property(&pr, p, prop) == NULL)
+        return 0;
+    r = JS_PR_GS(pr).getter->u.c_function_data_record;
+    if (!(JS_VALUE_GET_INT(r->data[JS_ND_FLAGS]) & JS_PROP_WRITABLE))
+        return 0;
+    memcpy(vals, r->data, sizeof(vals));
+    vals[JS_ND_FLAGS] = js_int32(JS_VALUE_GET_INT(vals[JS_ND_FLAGS]) & ~JS_PROP_WRITABLE);
+    getter = JS_NewCFunctionData(ctx, js_native_data_get, 0, 0, JS_ND_COUNT, vc(vals));
+    if (JS_IsException(getter))
+        return -1;
+    gs = js_getset_new(ctx);
+    if (gs == NULL) {
+        JS_FreeValue(ctx, getter);
+        return -1;
+    }
+    gs->getter = JS_VALUE_GET_OBJ(getter);
+    gs->setter = NULL;
+    if (p->gv_watched) {
+        js_gv_obj_changes(ctx->rt, p, prop);
+        js_aot_obj_event(ctx->rt, p, JS_AOT_EV_EDIT, prop, JS_UNDEFINED);
+    }
+    find_own_property(&pr, p, prop);
+    js_prop_free_getset(ctx->rt, pr);
+    pr->u.getset = gs;
+    if (p->is_prototype) {
+        ic_watchpoint_bump(ctx->rt);
+        js_aot_proto_changed(ctx->rt, p, prop, false);
+    }
+    return 0;
+}
+
 int JS_DefineNativeDataProperty(JSContext *ctx, JSValueConst obj, JSAtom name, QJSLazyFunc *get, QJSDataSetter *set, JSValue data, void *opaque,
                                 int flags)
 {

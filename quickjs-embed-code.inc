@@ -294,6 +294,24 @@ bool JS_GetScriptInfoById(JSContext *ctx, int script_id, QJSScriptInfo *out)
     return true;
 }
 
+int JS_GetGlobalLexicalNames(JSContext *ctx, JSPropertyEnum **ptab, uint32_t *plen)
+{
+    return JS_GetOwnPropertyNames(ctx, ptab, plen, ctx->global_var_obj, JS_GPN_STRING_MASK);
+}
+
+int JS_GetNextScriptId(JSRuntime *rt, int script_id)
+{
+    struct list_head *el;
+
+    list_for_each(el, &rt->embed.scripts) {
+        JSScript *s = list_entry(el, JSScript, link);
+
+        if (s->id > script_id)
+            return s->id;
+    }
+    return 0;
+}
+
 JSValue JS_GetScriptSource(JSContext *ctx, int script_id)
 {
     JSScript *s = js_script_by_id(ctx, script_id);

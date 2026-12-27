@@ -13,6 +13,7 @@ typedef struct JSThrowPlace {
     uint32_t key;
     struct JSObject *script; /* counted; not needed with `bc` */
     int line, col;           /* from 1; 0: there is no place, unless there is `bc` */
+    bool in_source;          /* of a mistake in the source, not of a throw */
 } JSThrowPlace;
 
 /* A script or module that was compiled for the host. It belongs to an object of the class JS_CLASS_SCRIPT, which each of its functions holds a
@@ -82,6 +83,9 @@ typedef struct JSEmbedRT {
 
     struct list_head queues;
     JSValue continuation;
+    struct JSStackFrame *jobs_frame; /* the frame in which the jobs were started that run now */
+    QJSJobErrorHook *promise_hook_error;
+    void *promise_hook_error_opaque;
     QJSRejectHook *reject_hook;
     void *reject_opaque;
     uint32_t context_hooks; /* contexts that have promise hooks */
@@ -101,7 +105,9 @@ typedef struct JSEmbedRT {
 
     QJSGCHooks gc;
     bool has_gc_hooks, in_gc_hook, in_limit_hook;
+    QJSZoneNameHook *zone_name;
     int64_t external;
+    int64_t buffer_bytes; /* in the stores that the engine made; malloc_size has them too */
     uint32_t hash_seed;
     const void *owner; /* the thread that may use the runtime: the address of its js_thread_mark */
 } JSEmbedRT;

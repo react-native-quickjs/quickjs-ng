@@ -94,6 +94,7 @@ static bool js_store_set_length(QJSStore *s, size_t len)
 static void js_buffer_count(JSRuntime *rt, int64_t change)
 {
     rt->malloc_state.malloc_size += (size_t)change;
+    rt->embed.buffer_bytes += change;
     if (change > 0)
         js_drc_malloc_pressure(rt);
 }

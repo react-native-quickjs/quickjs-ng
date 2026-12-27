@@ -49,6 +49,9 @@
 
 #include "IntlPlatform.h"
 
+#include <atomic>
+#include <mutex>
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -1284,6 +1287,7 @@ class StubPlatform final : public PlatformDefaults {
 
 StubPlatform g_stub;
 Platform *g_platform = nullptr;
+std::atomic<void (*)()> g_installer{nullptr};
 
 }  // namespace
 
@@ -1291,7 +1295,18 @@ void setPlatform(Platform *p) {
   g_platform = p;
 }
 
+void setPlatformInstaller(void (*installer)()) {
+  g_installer = installer;
+}
+
 Platform *platform() {
+  if (g_installer.load(std::memory_order_acquire) != nullptr) {
+    static std::once_flag once;
+    std::call_once(once, [] {
+      g_installer.load()();
+      g_installer = nullptr;
+    });
+  }
   // Never null; see the contract note in IntlPlatform.h. A host build with no
   // platform layer linked gets root-locale formatting rather than an Intl whose
   // every constructor throws.
