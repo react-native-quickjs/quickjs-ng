@@ -810,6 +810,7 @@ static void step_into_task(QJSCDPAgent *agent, const void *task) {
   if (!agent->pause_async) return;
   agent->pause_async = false;
   agent->step = STEP_NONE;
+  agent->target_group = 0;
   agent->pause_task = task;
   update_armed(agent);
 }
@@ -1113,6 +1114,7 @@ static bool pause_here(
   agent->paused_ctx = ctx;
   agent->resumed = false;
   agent->instrumentation_pause = why == WHY_INSTRUMENTATION;
+  EACH_SESSION(s, agent, group) s->stays = agent->instrumentation_pause && can_pause(s);
   agent->returning = returning && !JS_IsUninitialized(returned);
   js_mutex_lock(&agent->lock);
   agent->pause_pending = false;
@@ -1125,7 +1127,9 @@ static bool pause_here(
     json_free(s->skip_ranges);
     json_free(s->enter_ranges);
     s->skip_ranges = s->enter_ranges = NULL;
-    if (why == WHY_INSTRUMENTATION) {
+    if (why == WHY_INSTRUMENTATION && !s->instrumentation) {
+      other = true;
+    } else if (why == WHY_INSTRUMENTATION) {
       JSDebugFrameInfo f;
       Json *data = json_object();
       Script *k = JS_GetFrameInfoAtLevel(ctx, 0, &f) == 0 ? script_by_id(agent, f.script_id) : NULL;
@@ -1243,6 +1247,7 @@ static bool pause_here(
 
 static bool may_pause(QJSCDPAgent *agent, int group) {
   if (agent->paused || agent->dead || agent->quiet) return false;
+  if (agent->target_group && agent->target_group != group) return false;
   for (const Session *s = agent->sessions; s; s = s->next)
     if (!s->dead && can_pause(s) && (s->shared || s->group == group)) return true;
   return false;
@@ -1253,6 +1258,7 @@ static void forget_step(QJSCDPAgent *agent) {
   agent->pause_next = agent->pause_async = agent->task_runs = false;
   agent->pause_task = NULL;
   agent->waits_for = NULL;
+  agent->target_group = 0;
   agent->to_place.session = NULL;
   agent->to_place.script = 0;
 }
@@ -1292,6 +1298,7 @@ static void prepare_step(QJSCDPAgent *agent, JSContext *ctx, StepKind kind, int 
   int level = 0;
   while (JS_GetFrameInfoAtLevel(ctx, level, &f) == 0 && f.is_native) level++;
   agent->step = kind;
+  agent->target_group = group;
   agent->step_depth = agent->last_depth = depth - level;
   agent->last_line = f.line;
   agent->last_col = f.col;
@@ -1762,11 +1769,32 @@ static void debugger_enable(Session *s, int id, const Json *params) {
   else send_debugger_id(s, id);
 }
 
+/* A pause before a script runs is over when no session holds it any more. */
+static bool still_held(QJSCDPAgent *agent) {
+  if (!agent->instrumentation_pause) return false;
+  for (const Session *s = agent->sessions; s; s = s->next)
+    if (!s->dead && s->stays) return true;
+  return false;
+}
+
 static void end_pause(QJSCDPAgent *agent) {
   js_mutex_lock(&agent->lock);
   agent->resumed = true;
   js_cond_broadcast(&agent->cond);
   js_mutex_unlock(&agent->lock);
+}
+
+/* What waits to stop before it runs goes on if no session wants that now. */
+static void forget_instrumented(QJSCDPAgent *agent) {
+  for (int i = 0; i < agent->nscripts; i++) {
+    Script *k = agent->scripts[i];
+    bool wanted = false;
+    if (!k->instrumented) continue;
+    EACH_SESSION(s, agent, k->group) wanted |= s->instrumentation != 0;
+    if (wanted) continue;
+    k->instrumented = false;
+    agent->ninstrumented--;
+  }
 }
 
 /* The session wants nothing of the debugger any more. */
@@ -1789,16 +1817,20 @@ static void stop_debugger(Session *s) {
   s->instrumentation = 0;
   reset_boxes(s);
   set_async_depth(s, 0);
-  s->debugger_enabled = false;
+  s->debugger_enabled = s->stays = false;
+  forget_instrumented(agent);
   for (const Session *e = agent->sessions; e; e = e->next) {
     any |= !e->dead && e->debugger_enabled;
     wants |= !e->dead && can_pause(e) && (e->shared || e->group == agent->paused_group);
   }
-  if (!any) {
-    forget_step(agent);
-    agent->exceptions = 0;
+  bool stepped = any;
+  if (any && agent->target_group == s->group) {
+    stepped = false;
+    EACH_SESSION(e, agent, s->group) stepped |= e->debugger_enabled;
   }
-  if (agent->paused && !wants) end_pause(agent);
+  if (!stepped) forget_step(agent);
+  if (!any) agent->exceptions = 0;
+  if (agent->paused && (!wants || (agent->instrumentation_pause && !still_held(agent)))) end_pause(agent);
   update_armed(agent);
   watch_exceptions(agent);
 }
@@ -1976,6 +2008,7 @@ static void debugger_remove_breakpoint(Session *s, int id, const Json *params) {
       memmove(s->bps + at, s->bps + at + 1, sizeof(Breakpoint *) * (size_t)(--s->nbps - at));
     } else if (atoi(name) == BP_INSTRUMENTATION) {
       s->instrumentation &= strstr(name, "WithSourceMap") ? ~2 : ~1;
+      forget_instrumented(s->agent);
     }
     remove_places(s, name);
   }
@@ -2078,9 +2111,10 @@ static void debugger_skip_pauses(Session *s, int id, const Json *params) {
 
 /* Asks for a pause as soon as a function is called; or right now, if the
    program runs. */
-static void ask_next_call(QJSCDPAgent *agent) {
+static void ask_next_call(QJSCDPAgent *agent, int group) {
   if (agent->paused) return;
   agent->pause_next = true;
+  agent->target_group = group;
   agent->pause_depth = agent->ncontexts ? JS_GetStackDepth(agent->contexts[0]->ctx) : 0;
   update_armed(agent);
 }
@@ -2097,7 +2131,7 @@ static void debugger_pause(Session *s, int id, const Json *params) {
   } else {
     if (!s->reasons) s->reasons = json_array();
     add_reason(s->reasons, "other", NULL);
-    ask_next_call(agent);
+    ask_next_call(agent, s->group);
   }
   send_result(s, id, NULL);
 }
@@ -2108,7 +2142,8 @@ static void go_on(Session *s, int id, StepKind kind) {
   if (kind != STEP_NONE && agent->paused_ctx && !agent->instrumentation_pause)
     prepare_step(agent, agent->paused_ctx, kind, agent->stop_flags);
   send_result(s, id, NULL);
-  if (!agent->dead) end_pause(agent);
+  s->stays = false;
+  if (!agent->dead && !still_held(agent)) end_pause(agent);
 }
 
 static bool read_ranges(Session *s, int id, const Json *list, Json **out) {
@@ -2232,7 +2267,7 @@ static void debugger_exceptions(Session *s, int id, const Json *params) {
 }
 
 /* The engine's number of the frame. -1: the request is answered. */
-static int wanted_frame(Session *s, int id, const Json *params, JSContext **pctx) {
+static int wanted_frame(Session *s, int id, const Json *params, JSContext **pctx, const char *missing) {
   const char *name = json_get_string(params, "callFrameId");
   long long isolate = 0;
   int context = 0, ordinal = 0;
@@ -2260,12 +2295,14 @@ static int wanted_frame(Session *s, int id, const Json *params, JSContext **pctx
   for (int level = 0; ctx && (r = read_frame(s->agent, ctx, level, &k)) >= 0; level++) {
     if (r == 0) continue;
     JSContext *of = k.ctx;
+    const Context *c = context_of(s->agent, of);
     release_frame(&k);
     if (ordinal-- > 0) continue;
+    if (!c || c->id != context) break;
     *pctx = of;
     return level;
   }
-  send_error(s, id, "Could not find call frame with given id");
+  send_error(s, id, missing);
   return -1;
 }
 
@@ -2275,7 +2312,7 @@ static void debugger_evaluate(Session *s, int id, const Json *params) {
   const char *group = json_get_string(params, "objectGroup");
   JSContext *ctx;
   if (!needs_paused(s, id)) return;
-  const int level = wanted_frame(s, id, params, &ctx);
+  const int level = wanted_frame(s, id, params, &ctx, "Could not find call frame with given id");
   if (level < 0) return;
   const bool silent = json_is_true(params, "silent");
   const bool no_effect = json_is_true(params, "throwOnSideEffect");
@@ -2317,7 +2354,7 @@ static void debugger_scope_chain(Session *s, int id, const Json *params) {
   JSContext *ctx;
   JSDebugFrameInfo f;
   if (!needs_enabled(s, id) || !needs_paused(s, id)) return;
-  const int level = wanted_frame(s, id, params, &ctx);
+  const int level = wanted_frame(s, id, params, &ctx, "Could not find call frame with given id");
   if (level < 0) return;
   JS_GetFrameInfoAtLevel(ctx, level, &f);
   Json *r = json_object();
@@ -2330,7 +2367,7 @@ static void debugger_set_variable(Session *s, int id, const Json *params) {
   JSDebugScope *scopes;
   JSValue v;
   if (!needs_enabled(s, id) || !needs_paused(s, id)) return;
-  const int level = wanted_frame(s, id, params, &ctx);
+  const int level = wanted_frame(s, id, params, &ctx, "Could not find call frame with given id");
   if (level < 0) return;
   if (!call_argument(s, id, ctx, json_get(params, "newValue"), &v)) return;
   const int scope = json_get_int(params, "scopeNumber", 0);
@@ -2376,7 +2413,7 @@ static void debugger_restart_frame(Session *s, int id, const Json *params) {
     send_invalid(s, id, "'StepInto' is the only valid mode");
     return;
   }
-  const int level = wanted_frame(s, id, params, &ctx);
+  const int level = wanted_frame(s, id, params, &ctx, "Restarting frame failed");
   if (level < 0) return;
   QJSCDPAgent *agent = s->agent;
   if (JS_RestartFrame(ctx, level) < 0) {

@@ -208,6 +208,7 @@ struct QJSCDPSession {
 
   bool debugger_enabled, stopping, breakpoints_active;
   bool skip_pauses, skip_by_host;
+  bool stays; /* has not let the pause before a script go yet */
   int instrumentation, async_depth;
   Breakpoint **bps;
   int nbps;
@@ -282,6 +283,7 @@ struct QJSCDPAgent {
   bool paused, resumed, instrumentation_pause, returning, end_program;
   bool pause_after; /* another pause was asked for during that one */
   int paused_group, stop_flags;
+  int target_group; /* a pause or a step is to end in this one, and nothing stops the others until then. 0: in any */
   JSContext *paused_ctx;
   Place *places;
   int nplaces;
@@ -1064,7 +1066,7 @@ static Json *parse_details(const char *text) {
 
 void qjs_cdp_schedule_pause(QJSCDPSession *s, const char *reason, const char *details) {
   if (s->dead || !s->debugger_enabled || !can_pause(s) || s->agent->paused || !s->breakpoints_active) return;
-  if (!s->reasons || !s->reasons->first) ask_next_call(s->agent);
+  if (!s->reasons || !s->reasons->first) ask_next_call(s->agent, s->group);
   if (!s->reasons) s->reasons = json_array();
   add_reason(s->reasons, reason, parse_details(details));
 }
@@ -1083,6 +1085,7 @@ void qjs_cdp_cancel_pause(QJSCDPSession *s) {
     json_free(s->reasons);
     s->reasons = NULL;
     s->agent->pause_next = false;
+    s->agent->target_group = 0;
     update_armed(s->agent);
   }
 }
@@ -1200,6 +1203,7 @@ QJSCDPStackId qjs_cdp_store_stack(QJSCDPAgent *agent, JSContext *ctx, const char
   if (agent->pause_async) {
     agent->pause_async = false;
     agent->step = STEP_NONE;
+    agent->target_group = 0;
     update_armed(agent);
     id.should_pause = true;
   }
