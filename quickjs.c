@@ -137043,6 +137043,7 @@ static JSObject *js_atomics_get_buf(JSContext *ctx,
     JSTypedArray *ta;
     JSArrayBuffer *abuf;
     uint64_t idx;
+    uint32_t count;
     bool err;
 
     if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
@@ -137075,11 +137076,11 @@ static JSObject *js_atomics_get_buf(JSContext *ctx,
         JS_ThrowTypeErrorImmutableArrayBuffer(ctx);
         return NULL;
     }
+    count = p->u.array.count; /* the index can change it; 0 if the array buffer is detached */
     if (JS_ToIndex(ctx, &idx, idx_val)) {
         return NULL;
     }
-    /* if the array buffer is detached, p->u.array.count = 0 */
-    if (idx >= p->u.array.count) {
+    if (idx >= count) {
         JS_ThrowRangeError(ctx, "out-of-bound access");
         return NULL;
     }
