@@ -2076,7 +2076,7 @@ JSDebugKind JS_GetDebugKind(JSValueConst v)
 
 JSValue JS_GetDebugClassName(JSContext *ctx, JSValueConst v)
 {
-    char tmp[1024];
+    char tmp[4096];
     size_t n;
 
     if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
@@ -2104,9 +2104,13 @@ static JSValue js_sub_native_text(JSContext *ctx, const char *s, size_t len)
 JSValue JS_GetDebugFunctionText(JSContext *ctx, JSValueConst f)
 {
     static const char tail[] = "{\n    [native code]\n}";
-    JSValue v = js_function_toString(ctx, f, 0, NULL), out;
+    JSValue v, out;
     const char *s;
     size_t len;
+
+    if (JS_IsObject(f) && JS_VALUE_GET_OBJ(f)->class_id == JS_CLASS_BOUND_FUNCTION)
+        return JS_NewString(ctx, "function () { [native code] }");
+    v = js_function_toString(ctx, f, 0, NULL);
 
     if (!JS_IsString(v) || !JS_IsDebugBuiltin(f))
         return v;
