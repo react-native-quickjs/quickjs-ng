@@ -1310,3 +1310,16 @@ TEST_F(CDPHostTest, AnswersTheMethodsThatTheAgentDoesNotHave) {
   EXPECT_NE(ask(R"J({"id":3,"method":"Runtime.enable"})J").find("\"id\":3,\"result\""), std::string::npos);
   EXPECT_EQ(asked_, "Network.enable {\"a\":[1]}\nNetwork.other -\n");
 }
+
+TEST_F(CDPHostTest, TheTextOfAnExceptionDoesNotRepeatIt) {
+  ask(R"J({"id":1,"method":"Runtime.enable"})J");
+  JSValue e = JS_NewError(ctx_);
+  JS_SetPropertyStr(ctx_, e, "message", JS_NewString(ctx_, "mine"));
+  sent_.clear();
+  qjs_cdp_exception_thrown(agent_, ctx_, e, true);
+  qjs_cdp_exception_thrown(agent_, ctx_, e, false);
+  JS_FreeValue(ctx_, e);
+  ASSERT_EQ(sent_.size(), 2u);
+  EXPECT_NE(sent_[0].find(R"J("text":"Uncaught (in promise)",)J"), std::string::npos) << sent_[0];
+  EXPECT_NE(sent_[1].find(R"J("text":"Uncaught",)J"), std::string::npos) << sent_[1];
+}

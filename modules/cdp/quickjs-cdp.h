@@ -230,6 +230,10 @@ typedef struct QJSCDPClient {
      a JSON object, or NULL. Returns the result, a JSON object from malloc(), or
      NULL: the method is refused as unknown. */
   char *(*other_method)(void *opaque, void *session, const char *method, const char *params);
+  /* The text of an exception that nothing caught has its message too, as V8's
+     own shell sends it. Browsers and node send "Uncaught" and the exception
+     beside it, and frontends put the two together. */
+  bool message_in_text;
 } QJSCDPClient;
 
 /* To be called before anything is compiled, as qjs_cdp_new(). One agent for a

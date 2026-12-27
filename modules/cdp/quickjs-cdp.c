@@ -1203,11 +1203,16 @@ int qjs_cdp_exception_thrown(
   if (!JS_IsError(exception) &&
       (JS_IsUninitialized(agent->thrown.value) || !JS_IsSameValue(ctx, agent->thrown.value, exception)))
     remember_throw(agent, ctx, exception, true);
-  text = exception_text(agent, ctx, exception);
-  char *all = text_format(in_promise ? "Uncaught (in promise) %s" : "Uncaught %s", json_text_of(text));
-  m->text = json_string(all);
-  free(all);
-  json_free(text);
+  const char *const uncaught = in_promise ? "Uncaught (in promise)" : "Uncaught";
+  if (agent->client.message_in_text) {
+    text = exception_text(agent, ctx, exception);
+    char *all = text_format("%s %s", uncaught, json_text_of(text));
+    m->text = json_string(all);
+    free(all);
+    json_free(text);
+  } else {
+    m->text = json_string(uncaught);
+  }
   if (exception_place(agent, ctx, exception, true, &m->script_id, &m->line, &m->col, &m->trace)) {
     const Json *frames = json_get(m->trace, "callFrames");
     if (frames && frames->first) {
