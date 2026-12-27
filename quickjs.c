@@ -885,8 +885,8 @@ struct JSRuntime {
     bool prof_cpu, prof_alloc;      /* a CPU profile runs; allocations are sampled */
     bool prof_block;                /* the allocation that goes on is a sample */
     int prof_polls;                 /* since the embedder's handler was asked */
-    struct JSDebugStart { uint32_t id; int line, col; } *debug_starts; /* of the scripts that a sourceURL names and that do not start at 1:1 */
-    int debug_nstarts;
+    struct JSDebugStart { uint32_t id; int line, col; bool used; } *debug_starts; /* of the scripts that a sourceURL names and that do not start at 1:1 */
+    int debug_nstarts, debug_starts_size;
     int next_col;                   /* where the next text starts, 1-based; 0: at the start of a line */
     uint32_t next_script, cur_script;   /* the number of the last script, and of the one whose functions are made */
     JSDebugScriptFunc *debug_script;
@@ -7508,33 +7508,78 @@ static void js_free_names(JSRuntime *rt);
 
 static void js_texts_free(JSRuntime *rt);
 #if JS_ENABLE_DEBUGGER
+/* The entry of the script; the table is in the order of the numbers. */
+static struct JSDebugStart *js_debug_find_start(JSRuntime *rt, uint32_t id)
+{
+    int lo = 0, hi = rt->debug_nstarts;
+
+    while (lo < hi) {
+        const int mid = lo + (hi - lo) / 2;
+
+        if (rt->debug_starts[mid].id < id)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < rt->debug_nstarts && rt->debug_starts[lo].id == id ? &rt->debug_starts[lo] : NULL;
+}
+
+/* Drops the entries of the scripts that no function is left of. The newest ones stay: their functions may not be made yet. */
+static void js_debug_drop_starts(JSRuntime *rt)
+{
+    struct list_head *const lists[] = { &rt->gc_obj_list, &rt->gc_notrace_list };
+    struct list_head *el;
+    struct JSDebugStart *t;
+    int i, n = 0;
+
+    for (i = 0; i < (int)countof(lists); i++) {
+        list_for_each(el, lists[i]) {
+            JSGCObjectHeader *p = list_entry(el, JSGCObjectHeader, link);
+
+            if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE && (t = js_debug_find_start(rt, ((JSFunctionBytecode *)p)->script_id)) != NULL)
+                t->used = true;
+        }
+    }
+    for (i = 0; i < rt->debug_nstarts; i++) {
+        t = &rt->debug_starts[i];
+        if (t->used || i >= rt->debug_nstarts - 64) {
+            t->used = false;
+            rt->debug_starts[n++] = *t;
+        }
+    }
+    rt->debug_nstarts = n;
+}
+
 static void js_debug_note_start(JSRuntime *rt, uint32_t id, int line, int col)
 {
-    struct JSDebugStart *t;
-
     if (line <= 1 && col <= 1)
         return;
-    t = js_realloc_rt(rt, rt->debug_starts, (rt->debug_nstarts + 1) * sizeof(*t));
-    if (t == NULL)
-        return;
-    rt->debug_starts = t;
-    t[rt->debug_nstarts++] = (struct JSDebugStart){ id, line, col };
+    if (rt->debug_nstarts == rt->debug_starts_size) {
+        /* during an evaluation without side effects the lists do not have everything */
+        if (rt->debug_starts_size >= 1024 && rt->debug_quiet == NULL)
+            js_debug_drop_starts(rt);
+        if (rt->debug_nstarts >= rt->debug_starts_size / 2) {
+            const int size = max_int(16, rt->debug_starts_size * 2);
+            struct JSDebugStart *t = js_realloc_rt(rt, rt->debug_starts, size * sizeof(*t));
+
+            if (t == NULL)
+                return;
+            rt->debug_starts = t;
+            rt->debug_starts_size = size;
+        }
+    }
+    rt->debug_starts[rt->debug_nstarts++] = (struct JSDebugStart){ id, line, col, false };
 }
 
 void JS_GetDebugStackPlace(JSRuntime *rt, uint32_t script_id, int *line, int *col)
 {
-    int i;
+    const struct JSDebugStart *t = js_debug_find_start(rt, script_id);
 
-    for (i = rt->debug_nstarts - 1; i >= 0; i--) {
-        const struct JSDebugStart *t = &rt->debug_starts[i];
-
-        if (t->id == script_id) {
-            if (*line == t->line)
-                *col -= t->col - 1;
-            *line -= t->line - 1;
-            return;
-        }
-    }
+    if (t == NULL)
+        return;
+    if (*line == t->line)
+        *col -= t->col - 1;
+    *line -= t->line - 1;
 }
 #endif
 
@@ -7649,7 +7694,7 @@ void JS_FreeRuntime(JSRuntime *rt)
     rt->debug_thrown = JS_UNINITIALIZED;
     js_free_rt(rt, rt->debug_starts);
     rt->debug_starts = NULL;
-    rt->debug_nstarts = 0;
+    rt->debug_nstarts = rt->debug_starts_size = 0;
 #endif
 
     while (rt->job_first != NULL)
