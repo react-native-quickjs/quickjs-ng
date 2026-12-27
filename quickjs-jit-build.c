@@ -5038,6 +5038,8 @@ static void put_element(JB *jb, uint32_t o, uint32_t k, uint32_t v)
         jb_call(jb, J_CALL_H, (fb & JF_NONNUM) && may_be(jb, k, JT_STR) && may_be(jb, o, JT_OBJ) ? JH_PUT_NAMED : JH_PUT_ELEM, R_NONE, 0, 3, args);
         return;
     }
+    if (cls != 0)
+        jb->g->ta_put_used = 1;
     o = jb_obj(jb, o);
     if (!jb->dead)
         k = elem_index(jb, k, fb);

@@ -881,7 +881,7 @@ typedef struct JGraph {
     uint32_t *blame;                /* fn << 16 | pc per node: where a failed check leaves feedback */
     uint32_t *uses;                 /* per node, counted by the passes */
     uint32_t nvec;                  /* loops that got one with vectors in front */
-    uint32_t put_epoch_used, iter_used;
+    uint32_t put_epoch_used, iter_used, ta_put_used;
     uint32_t feats;                 /* GF_*: what the graph contains, so that a pass with nothing to do is not run */
     int cabi;                       /* an ordinary C function: no JS frame, no exits */
 #if QJS_WASM
@@ -1036,7 +1036,7 @@ typedef struct JJOutput {
     JReloc *relocs;     uint32_t nrelocs;
     JReloc *marks;      uint32_t nmarks;        /* debug builds: where each node's code starts */
     uint32_t self_pos;              /* offset of the 8-byte JSJitCode address; JN_NONE: it is in the table */
-    uint8_t uses_put_epoch, uses_iter;
+    uint8_t uses_put_epoch, uses_iter, uses_ta_put;
     JLink *links;       uint32_t nlinks;
     JReloc *lrelocs;    uint32_t nlrelocs;      /* loads from that table: position, entry */
     JReloc *shared;     uint32_t nshared;       /* calls of shared routines: position, key */
