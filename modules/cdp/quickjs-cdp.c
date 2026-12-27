@@ -1220,7 +1220,7 @@ void qjs_cdp_external_task_started(QJSCDPAgent *agent, const QJSCDPStackId *id) 
     e->running = agent->nrunning;
   }
   if (id->should_pause) {
-    agent->pause_task = id;
+    agent->pause_task = agent;
     agent->task_runs = true;
     agent->pause_depth = agent->ncontexts ? JS_GetStackDepth(agent->contexts[0]->ctx) : 0;
     update_armed(agent);
@@ -1233,7 +1233,7 @@ void qjs_cdp_external_task_finished(QJSCDPAgent *agent, const QJSCDPStackId *id)
     agent->nexternal--;
     end_running(agent);
   }
-  if (id->should_pause) end_task(agent, id);
+  if (id->should_pause) end_task(agent, agent);
 }
 
 /* ---- the older interface: one session that all frontends share ---- */

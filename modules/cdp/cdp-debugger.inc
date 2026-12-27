@@ -1479,9 +1479,9 @@ static int on_statement(
 
   const bool boxed = frame_in_box(agent, group, &f);
   const bool stepping = agent->step != STEP_NONE;
-  if ((agent->pause_next || agent->task_runs) && !boxed) {
+  if (agent->pause_next || agent->task_runs) {
     if (depth < agent->pause_depth) agent->pause_depth = depth;
-    if (depth > agent->pause_depth) {
+    if (depth > agent->pause_depth && !boxed) {
       if (agent->pause_next) why |= WHY_ASKED;
       if (agent->task_runs) why |= WHY_STEP;
     }
