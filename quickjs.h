@@ -1075,6 +1075,8 @@ typedef struct JSDebugFrameInfo {
    case *info is zero-filled.  Never throws. */
 JS_EXTERN int JS_GetFrameInfoAtLevel(JSContext *ctx, int level,
                                      JSDebugFrameInfo *info);
+/* The async function that awaits what the one at `level` returns, as the `activation` of its frames; NULL: none does. */
+JS_EXTERN const void *JS_GetDebugAwaiter(JSContext *ctx, int level);
 
 /* Everything that is compiled has a number: a script, a module, the text given to eval() or to `new Function`, and a file of bytecode, from 1
    and never used again in the runtime. The handler hears of each, after it was compiled and before it runs, or that it cannot be compiled: the

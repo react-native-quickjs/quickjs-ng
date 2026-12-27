@@ -1289,6 +1289,14 @@ static void prepare_step(QJSCDPAgent *agent, JSContext *ctx, StepKind kind, int 
   agent->last_line = f.line;
   agent->last_col = f.col;
   agent->ignore_line = 0;
+  if (kind == STEP_OUT || flags & JS_DEBUG_TRACE_RETURN) {
+    /* out of an async function is into the one that awaits it */
+    agent->waits_for = JS_GetDebugAwaiter(ctx, level);
+    if (agent->waits_for) {
+      agent->step = STEP_NONE;
+      return;
+    }
+  }
   if (flags & JS_DEBUG_TRACE_RETURN) {
     /* any step at a return leads out of the function, and then it does not
        matter whether that is into its caller or into something new */

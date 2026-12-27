@@ -8819,6 +8819,7 @@ int JS_GetStackDepth(JSContext *ctx)
     return 0;
 }
 
+const void *JS_GetDebugAwaiter(JSContext *ctx, int level) { (void)ctx; (void)level; return NULL; }
 void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_SetNextScriptColumn(JSRuntime *rt, int col) { (void)rt; (void)col; }
 void JS_FreeInspectText(char *text) { (void)text; }
@@ -142192,6 +142193,36 @@ static bool js_debug_passes_on(JSContext *ctx, const JSObject *h, JSObject **pne
         return true;
     }
     return d->func == js_promise_then_finally_func || d->func == js_async_from_sync_iterator_close;
+}
+
+/* The async function that awaits the promise of the one at `level`: its JSDebugFrameInfo.activation, or NULL. */
+const void *JS_GetDebugAwaiter(JSContext *ctx, int level)
+{
+    JSDebugFrameInfo f;
+    struct list_head *el;
+
+    if (JS_GetFrameInfoAtLevel(ctx, level, &f) < 0 || f.activation == NULL)
+        return NULL;
+    list_for_each(el, &ctx->rt->gc_obj_list) {
+        const JSGCObjectHeader *h = list_entry(el, JSGCObjectHeader, link);
+        const JSAsyncFunctionData *d = (const JSAsyncFunctionData *)h;
+        const JSObject *p;
+        const JSJobEntry *e, *last;
+
+        if (JS_GC_TYPE(h) != JS_GC_OBJ_TYPE_ASYNC_FUNCTION || (const void *)&d->func_state.frame != f.activation)
+            continue;
+        p = js_debug_settles(d->resolving_funcs[0]);
+        if (p == NULL || p->u.promise.state != JS_PROMISE_PENDING || (last = p->u.promise.u.reactions) == NULL)
+            return NULL;
+        e = last;
+        do {
+            e = e->next;
+            if (e->kind == JS_JOB_AWAIT && js_job_waiter(e)->is_active)
+                return &js_job_waiter(e)->func_state.frame;
+        } while (e != last);
+        return NULL;
+    }
+    return NULL;
 }
 
 /* Is a rejection of the pending promise handled by the program? What is attached to it is followed to its end. */

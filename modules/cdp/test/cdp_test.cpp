@@ -466,6 +466,20 @@ TEST_F(CDPWaitTest, SkippingAllPausesSkipsThem) {
   EXPECT_EQ(pauses(), 10);
 }
 
+// The step out of an async function ends where the one that awaits it goes on.
+TEST_F(CDPWaitTest, AStepOutOfAnAsyncFunctionEndsInTheOneThatAwaitsIt) {
+  answers_ = {R"J({"id":5,"method":"Debugger.stepOut"})J"};
+  run("async function inner() { await 1;\n"
+      "  debugger; }\n"
+      "async function outer() { await inner();\n"
+      "  return 2; }\n"
+      "Promise.resolve().then(() => 1);\n"
+      "outer(); 0", "steps.js");
+  drain();
+  EXPECT_EQ(pauses(), 2);
+  EXPECT_NE(find(R"J("reason":"step")J").find(R"J("functionName":"outer")J"), std::string::npos);
+}
+
 // What the agent cannot do is refused, so that a frontend does not show it as done.
 TEST_F(CDPWaitTest, WhatIsNotSupportedIsRefused) {
   const char *const refused[] = {
