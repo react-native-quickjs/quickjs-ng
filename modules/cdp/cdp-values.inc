@@ -159,8 +159,17 @@ static Json *number_text(JSContext *ctx, JSValueConst v, bool *special) {
   return text_of(ctx, v);
 }
 
+/* At most 1000 characters. */
 static Json *class_name(JSContext *ctx, JSValueConst v) {
-  return text_of_free(ctx, JS_GetDebugClassName(ctx, v));
+  Json *j = text_of_free(ctx, JS_GetDebugClassName(ctx, v));
+  if (j && units_of(j->text, j->len) > 1000) {
+    const size_t at = unit_offset(j->text, j->len, 1000);
+    char *text = text_format("%.*s\xe2\x80\xa6", (int)at, j->text);
+    json_free(j);
+    j = json_string(text);
+    free(text);
+  }
+  return j;
 }
 
 /* A property the object has itself, read without running the program: undefined
