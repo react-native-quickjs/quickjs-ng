@@ -1,0 +1,73 @@
+// Random changes to a graph of many kinds of objects while collections in pieces are open. Every node knows what it holds in a second way, as
+// numbers, and is compared with that. Arguments: SEED STEPS. Run it with QJS_GC_PIECES=20 and QJS_GC_PIECES_CHECK=1.
+const [seed0, steps] = (globalThis.scriptArgs ?? process.argv.slice(1)).slice(1).map(Number);
+let seed = seed0 || 1;
+const rnd = n => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n; };
+const N = 400;
+let next = 1, made = 0;
+
+function* gen(o) { let k = o; for (;;) { const cell = k; const f = () => cell; k = yield f; } }
+class Base { #hidden; constructor(o) { this.#hidden = o; } get held() { return this.#hidden; } set held(o) { this.#hidden = o; } }
+class Derived extends Base { }
+
+// a holder of one reference: how to make it, read it and change it
+const kinds = [
+    () => { const o = { a: null }; return { obj: o, get: () => o.a, set: v => { o.a = v; } }; },
+    () => { const o = []; return { obj: o, get: () => o[0], set: v => { o.length ? o[0] = v : o.push(v); } }; },
+    () => { let c = null; const f = () => c; return { obj: f, get: f, set: v => { c = v; } }; },
+    () => { const m = new Map(); return { obj: m, get: () => m.get(1), set: v => { m.set(1, v); } }; },
+    () => { const s = new Set(); return { obj: s, get: () => { for (const v of s) return v; }, set: v => { s.clear(); s.add(v); } }; },
+    () => { const o = new Derived(null); return { obj: o, get: () => o.held, set: v => { o.held = v; } }; },
+    () => { let g = gen(null), f = g.next().value; return { obj: g, get: () => f(), set: v => { f = g.next(v).value; } }; },
+    () => { const key = {}, w = new WeakMap(); return { obj: [key, w], get: () => w.get(key), set: v => { w.set(key, v); } }; },
+    () => { const o = { q: [] }; return { obj: o, get: () => o.q[0], set: v => { o.q.unshift(v); if (o.q.length > 1) o.q.pop(); } }; },
+    () => { const o = {}; return { obj: o, get: () => o.x, set: v => { delete o.x; o['p' + rnd(50)] = 1; o.x = v; } }; },
+    () => { let b = null; const t = {}; return { obj: t, get: () => b?.(), set: v => { b = (function () { 'use strict'; return this; }).bind(v); } }; },
+    () => { const p = new Proxy({ v: null }, {}); return { obj: p, get: () => p.v, set: v => { p.v = v; } }; },
+];
+
+function node() {
+    const id = next++, h = kinds[rnd(kinds.length)]();
+    made++;
+    return { id, h, pad: rnd(3) ? null : new Array(rnd(20)).fill({ id }), child: 0, self: null };
+}
+const table = Array.from({ length: N }, node);
+const weak = [];
+
+function link(a, b) {
+    a.h.set(b); a.child = b === null ? 0 : b.id;
+    if (rnd(4) === 0) a.self = a;               // a cycle that only the collector can free
+}
+function check(a) {
+    let n = 0;
+    while (a && n++ < 30) {
+        const c = a.h.get();
+        if ((c ? c.id : 0) !== a.child) throw Error(`node ${a.id} holds ${c && c.id} and not ${a.child}`);
+        if (a.pad) for (const p of a.pad) if (p.id !== a.id) throw Error(`node ${a.id}: its array holds ${p.id}`);
+        a = c;
+    }
+}
+async function later(a) { const id = a.id; await null; const b = a.h.get(); await null; if (a.id !== id || b !== a.h.get() && a.child === (b ? b.id : 0)) throw Error('after await'); }
+
+function step() {
+    const i = rnd(N), j = rnd(N);
+    switch (rnd(12)) {
+    case 0: case 1: case 2: { const old = table[i]; table[i] = node(); if (rnd(2)) { link(table[i], old); link(old, null); } else link(old, old); break; }
+    case 3: case 4: case 5: link(table[i], table[j]); break;
+    case 6: { const c = table[i].h.get(); if (c) { table[j] = c; link(table[i], null); } break; }      // the only reference moves
+    case 7: weak.push({ ref: new WeakRef(table[i]), id: table[i].id }); if (weak.length > 200) weak.shift(); break;
+    case 8: { const w = weak[rnd(weak.length || 1)], o = w?.ref.deref(); if (o) { if (o.id !== w.id) throw Error('deref'); check(o); table[j] = o; } break; }
+    case 9: later(table[i]); break;
+    case 10: { const t = table.splice(i, 5); t.sort((a, b) => (check(a), a.id - b.id)); table.push(...t); break; }
+    case 11: { const q = [table[i], table[j]]; table[j] = q.pop(); table[i] = q.shift(); break; }
+    }
+    check(table[i % table.length]);
+}
+let done = 0;
+function round() {
+    for (let k = 0; k < 2000 && done < steps; k++, done++) step();
+    for (const a of table) check(a);
+    if (done < steps) Promise.resolve().then(() => Promise.resolve()).then(round); else print(`ok ${made} nodes`);
+}
+globalThis.print ??= console.log;
+round();
