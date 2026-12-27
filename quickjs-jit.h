@@ -60,6 +60,26 @@
 #endif
 #endif
 
+/* Compiled code for x86-64 calls and is called as on Linux on every system, so that there is one kind of it. On Windows the C functions between which
+   and compiled code calls go are marked with JJ_CC. */
+#if defined(_WIN32) && JJ_X64
+#define JJ_WIN 1
+#define JJ_CC __attribute__((sysv_abi))
+/* the address of a function that compiled code calls: one without the mark does not compile */
+#define JJ_CALLED(f) _Generic((f), __typeof__(f) JJ_CC *: (const void *)(f))
+#else
+#define JJ_WIN 0
+#define JJ_CC
+#define JJ_CALLED(f) ((const void *)(f))
+#endif
+
+/* On Windows, C functions that everybody calls are called through jit_host_stub, which changes to the system's convention. QJS_JIT_TEST_HOST does the
+   same elsewhere, and changes back again in front of the function: for tests. */
+#ifndef QJS_JIT_TEST_HOST
+#define QJS_JIT_TEST_HOST 0
+#endif
+#define JJ_HOST_STUB (JJ_WIN || (QJS_JIT_TEST_HOST && JJ_X64))
+
 #if QJS_JIT
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -70,8 +90,8 @@
 #if !defined(__x86_64__) && !defined(__aarch64__)
 #error "QJS_JIT needs x86-64 or arm64"
 #endif
-#if defined(_WIN32)
-#error "QJS_JIT needs mmap and mprotect"
+#if defined(_WIN32) && !defined(__x86_64__)
+#error "QJS_JIT: on Windows only for x86-64"
 #endif
 #if !defined(QJS_REGVM) || !QJS_REGVM || !defined(QJS_NAN_BOXING64) || !QJS_NAN_BOXING64
 #error "QJS_JIT needs the register VM (QJS_REGVM) with one-word values (QJS_NAN_BOXING64)"

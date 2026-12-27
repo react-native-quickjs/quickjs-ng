@@ -128,7 +128,7 @@ static int rx_atom_has(const uint8_t *p, int uni, uint32_t c)
     }
 }
 
-static int64_t rx_h_grow(REExecContext *s, RxRegs *r, uint32_t n)
+static int64_t JJ_CC rx_h_grow(REExecContext *s, RxRegs *r, uint32_t n)
 {
     size_t sp = (size_t)(r->sp - s->stack_buf), bp = (size_t)(r->bp - s->stack_buf);
 
@@ -139,16 +139,16 @@ static int64_t rx_h_grow(REExecContext *s, RxRegs *r, uint32_t n)
     return 0;
 }
 
-static int64_t rx_h_poll(REExecContext *s)
+static int64_t JJ_CC rx_h_poll(REExecContext *s)
 {
     s->interrupt_counter = INTERRUPT_COUNTER_INIT;
     return js_jit_rx_poll(s->opaque);
 }
 
-static uint64_t rx_h_atom(const uint8_t *p, uint64_t uni, uint32_t c) { return (uint64_t)rx_atom_has(p, (int)uni, c); }
+static uint64_t JJ_CC rx_h_atom(const uint8_t *p, uint64_t uni, uint32_t c) { return (uint64_t)rx_atom_has(p, (int)uni, c); }
 
 /* The end of a lookahead: drop the resume points inside it. What they noted for undoing stays when an older one can still fail. */
-static void rx_h_look(REExecContext *s, RxRegs *r)
+static void JJ_CC rx_h_look(REExecContext *s, RxRegs *r)
 {
     static const uint8_t run_mark = 0;
     StackElem *sp = r->sp, *bp = r->bp, *top = sp, *sp1, *next;
@@ -185,7 +185,7 @@ static void rx_h_look(REExecContext *s, RxRegs *r)
 }
 
 /* What a negative lookahead looked for is there: undo everything back to its start. */
-static void rx_h_neg(REExecContext *s, RxRegs *r, uint8_t **capture)
+static void JJ_CC rx_h_neg(REExecContext *s, RxRegs *r, uint8_t **capture)
 {
     StackElem *sp = r->sp, *bp = r->bp;
     unsigned type;
@@ -204,7 +204,7 @@ static void rx_h_neg(REExecContext *s, RxRegs *r, uint8_t **capture)
 }
 
 /* The position after the text of the first group of the list that took part, or NULL when it is not here. */
-static const uint8_t *rx_h_backref(REExecContext *s, uint8_t **capture, const uint8_t *cptr, const uint8_t *p)
+static const uint8_t *JJ_CC rx_h_backref(REExecContext *s, uint8_t **capture, const uint8_t *cptr, const uint8_t *p)
 {
     const int cbuf_type = s->cbuf_type;
     int op = p[0], n = p[1], i;
@@ -248,12 +248,12 @@ static const uint8_t *rx_h_backref(REExecContext *s, uint8_t **capture, const ui
 
 void jj_rx_helpers(const void **h)
 {
-    h[JH_RX_GROW] = (const void *)rx_h_grow;
-    h[JH_RX_POLL] = (const void *)rx_h_poll;
-    h[JH_RX_ATOM] = (const void *)rx_h_atom;
-    h[JH_RX_LOOK] = (const void *)rx_h_look;
-    h[JH_RX_NEG] = (const void *)rx_h_neg;
-    h[JH_RX_BACKREF] = (const void *)rx_h_backref;
+    h[JH_RX_GROW] = JJ_CALLED(rx_h_grow);
+    h[JH_RX_POLL] = JJ_CALLED(rx_h_poll);
+    h[JH_RX_ATOM] = JJ_CALLED(rx_h_atom);
+    h[JH_RX_LOOK] = JJ_CALLED(rx_h_look);
+    h[JH_RX_NEG] = JJ_CALLED(rx_h_neg);
+    h[JH_RX_BACKREF] = JJ_CALLED(rx_h_backref);
 }
 
 #if !QJS_JIT_AHEAD
