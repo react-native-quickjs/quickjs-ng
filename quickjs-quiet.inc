@@ -141,6 +141,12 @@ static bool js_quiet_stop(JSContext *ctx)
     return false;
 }
 
+/* The same where no exception can be thrown: the evaluation ends at its next instruction. */
+static void js_quiet_refuse(JSRuntime *rt)
+{
+    rt->debug_quiet->stopped = true;
+}
+
 static bool js_quiet_has(void *const *tab, uint32_t size, const void *p)
 {
     uint32_t i;

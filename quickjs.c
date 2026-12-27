@@ -33987,6 +33987,7 @@ static JSValue regvm_iterator_next(JSContext *ctx, JSValue it);
 #if JS_ENABLE_DEBUGGER
 static bool js_quiet_may_write(JSContext *ctx, JSValueConst v);
 static bool js_quiet_stop(JSContext *ctx);
+static void js_quiet_refuse(JSRuntime *rt);
 #endif
 
 static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
@@ -131718,6 +131719,13 @@ static void call_promise_rejection_tracker(JSContext *ctx, JSValueConst promise,
 {
     JSObject *p = js_promise_of(promise);
     JSRuntime *rt = ctx->rt;
+#if JS_ENABLE_DEBUGGER
+    if (JS_QUIET(rt) && !is_handled) {
+        /* the host would hear of it */
+        js_quiet_refuse(rt);
+        return;
+    }
+#endif
     if (p && p->u.promise.state == JS_PROMISE_REJECTED && !p->u.promise.is_handled &&
         rt->host_promise_rejection_tracker) {
         rt->host_promise_rejection_tracker(ctx, promise, p->u.promise.u.result,
