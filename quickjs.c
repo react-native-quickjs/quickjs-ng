@@ -67733,6 +67733,10 @@ static __exception int js_parse_class_default_ctor(JSParseState *s,
         func_type = JS_PARSE_FUNC_CLASS_CONSTRUCTOR;
         /* error if not invoked as a constructor */
         emit_op(s, OP_check_ctor);
+#if JS_ENABLE_DEBUGGER
+        if (s->ctx->debug_trace != NULL)
+            emit_source_loc_at(s, class_line, class_col);
+#endif
         emit_class_field_init(s);
     }
 
