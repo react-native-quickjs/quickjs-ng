@@ -3,6 +3,7 @@
        shell ROOT D8.JS FILE...
    SHELL_MODULES names a folder that gets the bytes of the WebAssembly modules of the program (tests/v8/wasm.py compiles them ahead of time); the
    program chooses neither the folder nor the names, 0.wasm and so on.
+   SHELL_REJECTIONS: a promise that is rejected and that nobody handles is no error.
    FILEs are run in order in one realm; a path in a program that is not there as it is written is looked for in ROOT, too. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -308,21 +309,103 @@ static JSContext *new_realm(JSRuntime *rt)
     return ctx;
 }
 
+/* Every name is a path from the folder of the importing file, as in d8, except those of data. */
+static char *module_name(JSContext *ctx, const char *base, const char *name, void *opaque)
+{
+    char path[4096], *s = path, *t = path;
+    const char *slash = strrchr(base, '/');
+
+    if (name[0] == '/' || strncmp(name, "data:", 5) == 0)
+        return js_strdup(ctx, name);
+    if (slash != NULL)
+        snprintf(path, sizeof(path), "%.*s/%s", (int)(slash - base), base, name);
+    else
+        snprintf(path, sizeof(path), "%s/%s", root, name);
+    while (*s) {        /* without . and .. */
+        if (strncmp(s, "/./", 3) == 0) {
+            s += 2;
+        } else if (strncmp(s, "/../", 4) == 0 && t > path) {
+            s += 3;
+            while (t > path && *--t != '/')
+                ;
+        } else {
+            *t++ = *s++;
+        }
+    }
+    *t = 0;
+    return js_strdup(ctx, path);
+}
+
+static int value_module_init(JSContext *ctx, JSModuleDef *m)
+{
+    return JS_SetModuleExport(ctx, m, "default", JS_GetModulePrivateValue(ctx, m));
+}
+
+/* The module whose default export is the value of a JSON file, or a text. */
+static JSModuleDef *value_module(JSContext *ctx, const char *name, JSValue v)
+{
+    JSModuleDef *m;
+
+    if (JS_IsException(v))
+        return NULL;
+    m = JS_NewCModule(ctx, name, value_module_init);
+    if (m == NULL) {
+        JS_FreeValue(ctx, v);
+        return NULL;
+    }
+    JS_AddModuleExport(ctx, m, "default");
+    JS_SetModulePrivateValue(ctx, m, v);
+    return m;
+}
+
+/* the text of data:text/javascript,TEXT */
+static char *data_text(const char *name, size_t *plen)
+{
+    const char *s = strchr(name, ',');
+    char *r, *t;
+    unsigned c;
+
+    if (s == NULL || strncmp(name, "data:text/javascript", 20) != 0)
+        return NULL;
+    r = t = malloc(strlen(s));
+    for (s++; *s; s++) {
+        if (*s == '%' && sscanf(s + 1, "%2x", &c) == 1 && s[2])
+            *t++ = c, s += 2;
+        else
+            *t++ = *s;
+    }
+    *t = 0;
+    *plen = t - r;
+    return r;
+}
+
 static JSModuleDef *load_module(JSContext *ctx, const char *name, void *opaque, JSValueConst attributes)
 {
-    size_t n, k = strlen(name);
-    char *s = load(name, &n);
+    size_t n;
+    char *s = strncmp(name, "data:", 5) == 0 ? data_text(name, &n) : load(name, &n);
     JSModuleDef *m;
     JSValue v;
+    const char *type = NULL;
 
     if (s == NULL) {
         JS_ThrowReferenceError(ctx, "could not load module '%s'", name);
         return NULL;
     }
-    if (k > 5 && !strcmp(name + k - 5, ".json")) {
+    if (JS_IsObject(attributes)) {
+        v = JS_GetPropertyStr(ctx, attributes, "type");
+        if (!JS_IsUndefined(v))
+            type = JS_ToCString(ctx, v);
+        JS_FreeValue(ctx, v);
+    }
+    if (type != NULL) {
+        int json = strcmp(type, "json") == 0, text = strcmp(type, "text") == 0;
+
+        JS_FreeCString(ctx, type);
+        m = json ? value_module(ctx, name, JS_ParseJSON(ctx, s, n, name)) : text ? value_module(ctx, name, JS_NewStringLen(ctx, s, n)) : NULL;
         free(s);
-        JS_ThrowTypeError(ctx, "no JSON modules here");
-        return NULL;
+        if (!json && !text)
+            JS_ThrowTypeError(ctx, "invalid module type");
+        return m;
     }
     natives(s, n);
     v = JS_Eval(ctx, s, n, name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
@@ -357,7 +440,8 @@ static void turn(JSContext *ctx)
     while (nrejected > 0) {
         JSValue p = rejected[--nrejected];
 
-        report(ctx, JS_PromiseResult(ctx, p));
+        if (getenv("SHELL_REJECTIONS") == NULL)
+            report(ctx, JS_PromiseResult(ctx, p));
         JS_FreeValue(ctx, p);
     }
 }
@@ -397,7 +481,7 @@ int main(int argc, char **argv)
     JS_SetMaxStackSize(rt, 6 << 20);
     JS_SetCanBlock(rt, true);
     JS_SetSharedArrayBufferFunctions(rt, &shared);
-    JS_SetModuleLoaderFunc2(rt, NULL, load_module, NULL, NULL);
+    JS_SetModuleLoaderFunc2(rt, module_name, load_module, NULL, NULL);
     JS_SetHostPromiseRejectionTracker(rt, on_reject, NULL);
     ctx = new_realm(rt);
     for (i = 3; i < argc && !failed; i++) {

@@ -6,7 +6,8 @@
 
 SHELL is shell.c linked with an engine built with QJS_JIT_DEBUG, V8 a checkout of github.com/v8/v8 that has test/SUITE (its programs are data here:
 nothing is run from inside it). DIR gets results.json and the outputs of what differs. known.txt names tests that differ for a reason that is no fault,
-skip.txt those that cannot say anything about this engine. Ends with 1 if a test differs that known.txt does not name.
+skip.txt those that cannot say anything about this engine, reasons.txt those that fail without the JIT, too, for a reason somebody has read;
+unread.txt in DIR lists the failures that it does not name. Ends with 1 if a test differs that known.txt does not name.
 In known.txt and skip.txt a test of another suite than mjsunit has the suite's name in front.
 webkit: DIR also gets expected.txt, the tests whose output without the JIT is not the one V8 expects, by reason.
 mozilla: --data is the directory with the tests, which V8's repository does not hold; expected.txt names the tests that say FAILED."""
@@ -31,6 +32,9 @@ def names(file):
         if line:
             out.append(line)
     return out
+
+def full(a, t):
+    return t if a.suite == "mjsunit" else f"{a.suite}/{t}"
 
 def matches(name, patterns):
     return any(fnmatch.fnmatchcase(name, p) for p in patterns)
@@ -85,6 +89,15 @@ def command(a, name):
         files = [os.path.join(a.root, "mjsunit.js"), os.path.join(HERE, "after.js"), *more, path]
     return [a.shell, a.v8, os.path.join(HERE, "d8.js"), *files]
 
+def wishes(a, name):
+    """What the test asks of the shell: the environment, and whether it has to fail."""
+    text = open(os.path.join(a.root, name), encoding="latin1").read()
+    flags = " ".join(re.findall(r"^// Flags: (.*)$", text, re.M)).split()
+    env = dict(w.split("=", 1) for l in re.findall(r"^// Environment Variables: (.*)$", text, re.M) for w in l.split() if re.fullmatch(r"(TZ|LC_ALL)=[\w/.+-]*", w))
+    if "--ignore-unhandled-promises" in flags:
+        env["SHELL_REJECTIONS"] = "1"
+    return env, "--throws" in flags
+
 def lines(b):
     return [l.rstrip() for l in b.decode("utf-8", "replace").split("\n") if l.strip()]
 
@@ -115,8 +128,12 @@ def unexpected(a, name, off):
 
 def one(a, name):
     cmd = command(a, name)
-    off = run(cmd, NO_JIT, a.limit)
-    res = {"off": "ok" if off[0] == 0 else cause(off), "bad": {}}
+    env, throws = wishes(a, name)
+    off = run(cmd, {**env, **NO_JIT}, a.limit)
+    good = off[0] == 1 and b"Uncaught" in off[1] if throws else off[0] == 0
+    res = {"off": "ok" if good else "no error" if off[0] == 0 else cause(off), "bad": {}}
+    if not good and matches(full(a, name), a.reasons):
+        res["reason"] = True
     if off[0] != "time" and not too_big(off) and not crashed(off):
         why = unexpected(a, name, off)
         if why:
@@ -129,9 +146,9 @@ def one(a, name):
         res["err"] = off[2][-3000:].decode("latin1")
         return name, res
     for mode in a.modes:
-        got = run(cmd, MODES[mode], a.limit * 4)
+        got = run(cmd, {**env, **MODES[mode]}, a.limit * 4)
         if crashed(got) or got[:2] != off[:2]:
-            if not crashed(got) and run(cmd, NO_JIT, a.limit)[:2] != off[:2]:
+            if not crashed(got) and run(cmd, {**env, **NO_JIT}, a.limit)[:2] != off[:2]:
                 res["off"] = "differs by itself"
                 break
             res["bad"][mode] = cause(got) if got[0] != off[0] or crashed(got) else "other output"
@@ -153,7 +170,6 @@ def main():
     if a.suite == "mozilla" and not a.data:
         p.error("mozilla needs --data")
     root = a.root = os.path.abspath(a.data) if a.suite == "mozilla" else os.path.join(a.v8, "test", a.suite)
-    full = lambda t: t if a.suite == "mjsunit" else f"{a.suite}/{t}"
     if a.list:
         tests = [l.split()[0] for l in open(a.list) if l.strip()]
     else:
@@ -163,20 +179,23 @@ def main():
     elif a.suite == "mozilla":
         tests = [t for t in tests if t.split("/")[0] in MOZILLA_DIRS and os.path.basename(t) not in MOZILLA_FRAME]
     skip, known = names("skip.txt"), names("known.txt")
-    left_out = [t for t in tests if matches(full(t), skip)]
-    tests = [t for t in tests if a.only in t and not matches(full(t), skip)]
+    a.reasons = [l.split()[0] for l in names("reasons.txt")]
+    left_out = [t for t in tests if matches(full(a, t), skip)]
+    tests = [t for t in tests if a.only in t and not matches(full(a, t), skip)]
     i, n = map(int, a.part.split("/"))
     tests = tests[i::n]
     t0 = time.time(); results = {}
     with ThreadPoolExecutor(a.jobs) as ex:
         for name, res in ex.map(lambda t: one(a, t), tests):
             results[name] = res
-            if res["bad"] and not matches(full(name), known):
+            if res["bad"] and not matches(full(a, name), known):
                 print(f"DIFFERS {name}  off: {res['off']}  {res['bad']}", flush=True)
     json.dump(results, open(os.path.join(a.dir, "results.json"), "w"), indent=1)
-    new = [n for n, r in results.items() if r["bad"] and not matches(full(n), known)]
+    new = [n for n, r in results.items() if r["bad"] and not matches(full(a, n), known)]
+    unread = [n for n, r in results.items() if r["off"] != "ok" and "reason" not in r]
     count = collections.Counter(r["off"] for r in results.values())
-    print(f"{len(results)} run in {time.time() - t0:.0f} s, {len(left_out)} left out, {len(new)} differ, {count['ok']} pass without the JIT")
+    print(f"{len(results)} run in {time.time() - t0:.0f} s, {len(left_out)} left out, {len(new)} differ, {count['ok']} pass without the JIT, {len(unread)} of the others are not in reasons.txt")
+    open(os.path.join(a.dir, "unread.txt"), "w").write("".join(f"{n}  {results[n]['off']}\n" for n in unread))
     open(os.path.join(a.dir, "fails.txt"), "w").write("".join(f"{n:6} {c}\n" for c, n in count.most_common() if c != "ok"))
     if a.suite != "mjsunit":
         other = collections.defaultdict(list)
