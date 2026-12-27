@@ -18,10 +18,20 @@
  * to one build of the engine: helpers and offsets are numbers in it. Whoever can write it can run code in the process: it has to be as safe as
  * the program.
  */
+#if defined(_WIN32)
+#include "quickjs-jit-win.h"
+#define open(...)   jwin_open(__VA_ARGS__, 0)
+#define pread       jwin_pread
+#define pwrite      jwin_pwrite
+#define ftruncate   _chsize_s
+#define IM_RENAME   jwin_rename
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#define IM_RENAME   rename
+#endif
 #include "quickjs-jit-rx.h"
 
 #define IM_MAGIC "QJSAOTI2"           /* jit/unit.mjs asks for the same */

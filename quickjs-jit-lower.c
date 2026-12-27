@@ -1364,6 +1364,18 @@ static int emit_alloc(L *l, uint32_t n)
  * `base`: how far the arguments are above the stack pointer; `room`: how many there are; `cls`: for NK_CLASS, where its function is in the table, or
  * -1: that is in the second scratch register.
  */
+/* Call the C function whose address is at the first scratch register + `off`: a builtin, or one of a host. */
+static void call_host(L *l, int32_t off)
+{
+#if JJ_HOST_STUB
+    ja_ld(&l->A, JSZ_64, JR_S1, JR_S0, off);
+    ja_ld(&l->A, JSZ_64, JR_S0, JR_CTX, l->lay->off_ctx_keep + 8 * JSK_HELPERS);
+    ja_call_mem(&l->A, JR_S0, 8 * JH_HOST);
+#else
+    ja_call_mem(&l->A, JR_S0, off);
+#endif
+}
+
 static void native_body(L *l, int kind, int argc, uint32_t room, int32_t cls, int32_t base)
 {
     const JJLayout *lay = l->lay;
@@ -1382,7 +1394,7 @@ static void native_body(L *l, int kind, int argc, uint32_t room, int32_t cls, in
             ja_opi(A, JA_ADD, 1, arg_regs[4], arg_regs[4], base);
         ja_movi(A, arg_regs[5], 0);
         ja_mov(A, arg_regs[0], JR_CTX);
-        ja_call_mem(A, JR_S0, cls < 0 ? 0 : cls);
+        call_host(l, cls < 0 ? 0 : cls);
     } else {
         int magic = 4;
 
@@ -1420,7 +1432,7 @@ static void native_body(L *l, int kind, int argc, uint32_t room, int32_t cls, in
         if (kind == NK_GENERIC_MAGIC || kind == NK_FUNC_MAGIC || kind == NK_GETTER_MAGIC || kind == NK_SETTER_MAGIC || kind == NK_NEW_MAGIC)
             ja_ld(A, JSZ_16S, arg_regs[magic], JR_S0, lay->off_cfn_magic);
         ja_mov(A, arg_regs[0], JR_CTX);
-        ja_call_mem(A, JR_S0, lay->off_cfn);
+        call_host(l, lay->off_cfn);
         ja_ld(A, JSZ_64, JR_S0, JR_CTX, lay->off_ctx_rt);
         ja_ld(A, JSZ_64, JR_S1, JR_SP, f + lay->off_frame_prev);
         ja_st(A, JSZ_64, JR_S1, JR_S0, lay->off_rt_frame);
@@ -5119,7 +5131,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         parallel(l, m, cnt);
         if (x->op == J_FCALLP) {
             load_const(l, JR_S0, l->g->consts.v[x->aux], 0);
-            ja_call_mem(A, JR_S0, 0);
+            call_host(l, 0);
         } else {
             ja_call_helper(A, (int)x->aux);
         }

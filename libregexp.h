@@ -122,7 +122,13 @@ void lre_scratch_release(void);
    the interpreter's backtracking function returns, or LRE_RET_AOT_NOENTRY when it has no code for that entry (the caller then
    runs the interpreter). */
 struct REExecContext;
-typedef intptr_t (*LreAotFn)(struct REExecContext *s, uint8_t **capture, const uint8_t *cptr, uint32_t off);
+/* Compiled matchers are called as on Linux on every system. */
+#if defined(_WIN32) && defined(__x86_64__) && defined(__clang__)
+#define LRE_AOT_CC __attribute__((sysv_abi))
+#else
+#define LRE_AOT_CC
+#endif
+typedef intptr_t (LRE_AOT_CC *LreAotFn)(struct REExecContext *s, uint8_t **capture, const uint8_t *cptr, uint32_t off);
 #define LRE_RET_AOT_NOENTRY (-100)
 typedef struct LreAotEntry {
     const uint8_t *bc;  /* the exact bytecode the matcher was generated from */

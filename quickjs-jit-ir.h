@@ -15,6 +15,11 @@
 #include "quickjs-jit.h"
 #include "quickjs.h"
 #include "quickjs-regvm.h"
+#if defined(_WIN32)
+/* words of 16-bit compilers that <windows.h> defines as nothing */
+#undef near
+#undef far
+#endif
 
 #ifndef likely
 #define likely(x) __builtin_expect(!!(x), 1)
@@ -1097,6 +1102,9 @@ enum {
     /* from the seldom taken parts of the code: these keep every register but the two scratch ones, see jit_keep_stub */
     JH_K_POLL, JH_K_STORE_SLOT, JH_K_STORE_ELEM, JH_K_SET_VAR, JH_K_SEQ, JH_K_LEQ, JH_K_TRUTHY, JH_K_TYPEOF, JH_K_TYPEOF_IS, JH_K_FLAT, JH_K_GROW, JH_K_ELEM_OR, JH_K_SLOT_OR, JH_K_NOTE,
     JH_K_WHOLE, JH_K_WIDE,
+#if JJ_HOST_STUB
+    JH_HOST,        /* what everybody calls is called through this one: jit_host_stub */
+#endif
     JH_COUNT
 };
 /*

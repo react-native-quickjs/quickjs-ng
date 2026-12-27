@@ -6,6 +6,12 @@
 #include <string.h>
 #include "../quickjs-embed.h"
 
+#if defined(_WIN32) || (defined(QJS_JIT_TEST_HOST) && QJS_JIT_TEST_HOST && defined(__x86_64__))
+#define FAST_CALLS_OFF 1
+#else
+#define FAST_CALLS_OFF 0
+#endif
+
 static int failed;
 #define CHECK(x) do { if (!(x)) { failed = 1; fprintf(stderr, "embed-mem.c:%d: %s\n", __LINE__, #x); } } while (0)
 
@@ -247,6 +253,8 @@ static void no_memory(void)
 
 typedef struct Str { const char *data; uint32_t length; } Str;
 static uint32_t nslow, nfast;
+// Compiled code made `n` calls, all by the fast entry where there are fast calls.
+static bool only_fast(uint32_t n) { return FAST_CALLS_OFF ? nslow == n && nfast == 0 : nslow == 0 && nfast == n; }
 static QJSHostState state;
 static JSValue slots[4096];
 static JSContext *cur;
@@ -437,7 +445,8 @@ static void hot(JSContext *ctx, const char *body, double want, bool compiled)
             return;
         }
     }
-    if (compiled && nfast == 0) {
+    /* where C functions are called through a routine that changes the calling convention, there are only ordinary calls */
+    if (compiled && nfast == 0 && !FAST_CALLS_OFF) {
         fprintf(stderr, "%s: the fast entry was never taken\n", body);
         failed = 1;
     }
@@ -598,7 +607,7 @@ static void fast_wide(void)
     hot(ctx, "big(BigInt(i) * 3037000500n) === BigInt(i) * 3037000500n ? 1 : 0", 1, jit);
     JS_FreeValue(ctx, run(ctx, "globalThis.u = [0n, 1n << 47n, (1n << 63n) - 1n, 1n << 63n, (1n << 64n) - 1n]; 0"));
     hot(ctx, "ubig(u[i % 5]) === u[i % 5] ? 1 : 0", 1, jit);
-    CHECK(nslow == 0 || !jit || nfast != 0);
+    CHECK(nslow == 0 || !jit || nfast != 0 || FAST_CALLS_OFF);
     // what is no BigInt with 64 bits goes the ordinary way
     hot(ctx, "big(i === n - 1 ? (1n << 64n) + 5n : 5n) === 5n ? 1 : 0", 1, jit);
     hot(ctx, "big(i === n - 1 ? 1n << 63n : -(1n << 63n)) === -(1n << 63n) ? 1 : 0", 1, jit);
@@ -629,7 +638,7 @@ static void fast_wide(void)
         v = JS_Eval(ctx, fill, sizeof(fill) - 1, "<test>", 0);
         JS_SetMemoryLimit(rt, 0);
         CHECK(JS_IsException(v) && JS_HasException(ctx));
-        CHECK(!jit || (nfast > 1000 && nslow + nfast < 400000));
+        CHECK(!jit || ((nfast > 1000 || FAST_CALLS_OFF) && nslow + nfast < 400000));
         JS_FreeValue(ctx, JS_GetException(ctx));
         CHECK(num(ctx, "ptr(at(2))") == 7);
     }
@@ -662,7 +671,9 @@ static void fast_saved(void)
         size_t i;
 
         if (pass == 0 ? JS_StartJITTraining(rt, NULL) != 0 : JS_LoadJITCode(rt, path) != 0) {
+#ifndef _WIN32 // there code cannot be saved from inside a program
             CHECK(pass == 0 && !JS_JITIsRunning(rt, NULL));
+#endif
             JS_FreeRuntime(rt);
             break;
         }
@@ -680,15 +691,15 @@ static void fast_saved(void)
         nslow = nfast = 0;
         CHECK(num(ctx, "f(1000)") == 500000);
         printf("saved %d: sum %u slow, %u fast", pass, nslow, nfast);
-        CHECK(pass < 2 ? nslow == 0 && nfast == 1000 : nslow == 1000 && nfast == 0);
+        CHECK(pass < 2 ? only_fast(1000) : nslow == 1000 && nfast == 0);
         nslow = nfast = 0;
         CHECK(num(ctx, "g(1000)") == 7500);
         printf("; pointers and BigInts %u slow, %u fast", nslow, nfast);
-        CHECK(nslow == 0 && nfast == 3000);
+        CHECK(only_fast(3000));
         nslow = nfast = 0;
         CHECK(num(ctx, "h(1000)") == 500500);
         printf("; a method %u slow, %u fast\n", nslow, nfast);
-        CHECK(pass < 3 ? nslow == 0 && nfast == 1000 : nslow == 1000 && nfast == 0);
+        CHECK(pass < 3 ? only_fast(1000) : nslow == 1000 && nfast == 0);
         if (pass == 0)
             CHECK(JS_WriteJITCode(rt, path) == 0);
         JS_FreeContext(ctx);

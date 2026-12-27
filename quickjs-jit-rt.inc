@@ -15,7 +15,11 @@
  *   snapshots, compiling, installing   quickjs-jit-snap.inc
  *   machine code without optimization  quickjs-jit-base.inc
  */
+#if defined(_WIN32)
+#include "quickjs-jit-win.h"
+#else
 #include <pthread.h>
+#endif
 /* Messages for the developer: a program that ships has none. */
 #define JIT_SAY(...) do { if (QJS_ENV_VARS) fprintf(stderr, __VA_ARGS__); } while (0)
 #include "quickjs-jit-ir.h"
@@ -263,7 +267,7 @@ typedef struct JSJit {
     int mode;
     JSJitMem *mem;
     size_t mem_limit;
-    JSValue (*thunk)(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *argv, uint64_t count, const void *entry);
+    JSValue (JJ_CC *thunk)(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *argv, uint64_t count, const void *entry);
     const void *call_stub, *ctor_stub;
     JSJitHelper helper[JH_COUNT];
     JSString *own;                  /* a string that only a variable has, which a running loop may make longer: jh_own_var; not counted, compared only */
@@ -2704,7 +2708,7 @@ static uint32_t jit_exit_no(const JSJitCode *co, void **fp, const uint8_t *from,
 }
 
 /* Compiled code cannot go on. `regs` is what the registers held. */
-static JSValue js_jit_exit(JSContext *ctx, JSJitRegs *regs, void **fp, const uint8_t *from, void **sp)
+static JSValue JJ_CC js_jit_exit(JSContext *ctx, JSJitRegs *regs, void **fp, const uint8_t *from, void **sp)
 {
     JSJitCode *co = (JSJitCode *)fp[-1];
     JSJitExit *q = &co->exits[jit_exit_no(co, fp, from, sp)];
@@ -2736,7 +2740,7 @@ static int jit_level_catches(const JSJitCode *co, const JSJitSnap *s)
 
 /* A helper returned an exception. Where a handler or an open iterator may be concerned, the state was saved at the call: the function that
    has it gets its frame, and the interpreter's unwinding does the rest. */
-static JSValue js_jit_throw(JSContext *ctx, void **fp)
+static JSValue JJ_CC js_jit_throw(JSContext *ctx, void **fp)
 {
     JSRuntime *rt = ctx->rt;
     JSJitCode *co = (JSJitCode *)fp[-1];
