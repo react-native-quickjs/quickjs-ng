@@ -76428,7 +76428,7 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
     if (var_idx >= 0) {
         if ((op == OP_scope_put_var || op == OP_scope_make_ref) &&
             !(var_idx & ARGUMENT_VAR_OFFSET) &&
-            s->vars[var_idx].is_const) {
+            (s->vars[var_idx].is_const || (s->vars[var_idx].var_kind == JS_VAR_FUNCTION_NAME && s->is_strict_mode))) {
             /* only happens when assigning a function expression name
                in strict mode */
             emit_const_store(ctx, bc, var_name, s->vars[var_idx].is_lexical ? OP_get_loc_check : 0, var_idx);
@@ -76705,7 +76705,8 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
         if (idx >= 0) {
         has_idx:
             if ((op == OP_scope_put_var || op == OP_scope_make_ref) &&
-                s->closure_var[idx].is_const) {
+                (s->closure_var[idx].is_const || (s->closure_var[idx].var_kind == JS_VAR_FUNCTION_NAME && s->is_strict_mode))) {
+                /* it is the strictness of the code that stores that counts */
                 emit_const_store(ctx, bc, var_name, s->closure_var[idx].is_lexical && !is_import_closure_var(s, idx) ? OP_get_var_ref_check : 0, idx);
                 goto done;
             }
