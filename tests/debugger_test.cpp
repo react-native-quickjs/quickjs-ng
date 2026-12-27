@@ -468,7 +468,7 @@ TEST_F(DebuggerTest, VariablesOfCompiledFunctionsCanBeSet) {
   JS_SetPropertyStr(
       ctx_, global, "probe", JS_NewCFunction(ctx_, probeCall, "probe", 0));
   JS_FreeValue(ctx_, global);
-  auto onThrow = [](JSContext *, JSValueConst, bool, void *) {};
+  auto onThrow = [](JSContext *, JSValueConst, int, void *) {};
   for (const Case &c : cases) {
     Probe p;
     p.name = c.name;
@@ -561,13 +561,16 @@ TEST_F(DebuggerTest, StackDepthGrowsWithNesting) {
   JSValue shallow = eval("lvl3()");
   JS_FreeValue(ctx_, shallow);
   ASSERT_FALSE(st.records.empty());
-  int shallowDepth = st.records.back().depth;
+  int shallowDepth = 0;
+  for (const auto &rec : st.records)
+    shallowDepth = std::max(shallowDepth, rec.depth);
 
   st.records.clear();
   JSValue deep = eval("lvl1()");
   JS_FreeValue(ctx_, deep);
   ASSERT_FALSE(st.records.empty());
-  int deepDepth = st.records.back().depth;
+  int deepDepth = 0;
+  for (const auto &rec : st.records) deepDepth = std::max(deepDepth, rec.depth);
 
   EXPECT_GT(deepDepth, shallowDepth);
 }
@@ -831,7 +834,8 @@ std::string valueToString(JSContext *ctx, JSValueConst v) {
 }
 
 void onException(
-    JSContext *ctx, JSValueConst exc, bool uncaught, void *opaque) {
+    JSContext *ctx, JSValueConst exc, int how, void *opaque) {
+  const bool uncaught = (how & JS_DEBUG_UNCAUGHT) != 0;
   auto *t = static_cast<Thrown *>(opaque);
   t->count++;
   t->uncaught += uncaught;
@@ -883,11 +887,11 @@ const ThrowCase kThrows[] = {
     {"function* g() { yield 1; throw 9 }"
      " try { for (var x of g()) ; } catch (e) {}",
      "9 caught"},
-    // into a promise, and out of it into another function: once
+    // into a promise, and out of it into another function that catches: once
     {"(async function () { throw 10 })()", "10 uncaught"},
     {"async function f() { await 0; throw 11 }"
      " (async function () { try { await f() } catch (e) {} })()",
-     "11 uncaught"},
+     "11 caught"},
     {"(async function () { await 0; try { throw 12 } catch (e) {} })()",
      "12 caught"},
     {"1 + 1", ""}};
@@ -1056,8 +1060,9 @@ TEST_F(DebuggerTest, HotCodeKeepsItsStops) {
   TraceState st;
   JS_SetDebugTraceHandler(
       ctx_,
-      [](JSContext *, JSAtom, JSAtom, int line, int, int, void *opaque) {
-        if (line == 3) static_cast<TraceState *>(opaque)->calls++;
+      [](JSContext *, JSAtom, JSAtom, int line, int, int flags, void *opaque) {
+        if (line == 3 && !(flags & JS_DEBUG_TRACE_RETURN))
+          static_cast<TraceState *>(opaque)->calls++;
         return 0;
       },
       &st);
@@ -1209,10 +1214,10 @@ TEST_F(DebuggerTest, EvaluatingFromAScopeOn) {
       evalToString(
           "function g() { let x = 'outer', seen = [];\n"
           "  { let x = 'inner';\n"
-          "    for (let i = 0; i < 2; i++) seen.push(within(1, i, 'x')) }\n"
+          "    for (let i = 0; i < 3; i++) seen.push(within(1, i, 'x')) }\n"
           "  return seen.join() }\n"
           "g()"),
-      "inner,outer");
+      "inner,inner,outer"); // the loop, the block, the function
   EXPECT_EQ(
       evalToString(
           "var gone = 'global';\n"
