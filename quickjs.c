@@ -102445,10 +102445,10 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
 
     js_parse_init(ctx, s, input, input_len, filename, line);
 #if JS_ENABLE_DEBUGGER
-    s->eol -= start_col;
+    s->eol -= start_col, s->line_start -= start_col;
 #endif
 #if QJS_EMBED
-    s->eol -= column;
+    s->eol -= column, s->line_start -= column;
 #endif
     skip_shebang(&s->buf_ptr, s->buf_end);
     js_tdz_init(ctx, &tdz);
@@ -102492,10 +102492,10 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     if (parse_again) {
         js_parse_init(ctx, s, input, input_len, filename, line);
 #if JS_ENABLE_DEBUGGER
-    s->eol -= start_col;
+    s->eol -= start_col, s->line_start -= start_col;
 #endif
 #if QJS_EMBED
-        s->eol -= column;
+        s->eol -= column, s->line_start -= column;
 #endif
         skip_shebang(&s->buf_ptr, s->buf_end);
         parse_again = false;
