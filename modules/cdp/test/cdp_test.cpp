@@ -902,6 +902,15 @@ TEST_F(CDPWaitTest, AScopeNumberCountsTheScopesThatAreShown) {
   EXPECT_NE(find(R"J("id":7)J").find(R"J("value":1)J"), std::string::npos) << find(R"J("id":7)J");
 }
 
+// The object of a `with` is the program's own, no scope to set a variable in.
+TEST_F(CDPWaitTest, AVariableIsNotSetInTheObjectOfAWith) {
+  answers_ = {R"J({"id":5,"method":"Debugger.setVariableValue","params":{"callFrameId":"0","scopeNumber":0,"variableName":"a","newValue":{"value":4}}})J",
+              R"J({"id":6,"method":"Debugger.setVariableValue","params":{"callFrameId":"0","scopeNumber":1,"variableName":"b","newValue":{"value":5}}})J"};
+  EXPECT_EQ(run("(function (o) { var b = 2; with (o) { debugger; } return o.a * 10 + b; })({a: 1})", "with.js"), 15);
+  EXPECT_NE(find(R"J("id":5)J").find("error"), std::string::npos) << find(R"J("id":5)J");
+  EXPECT_EQ(find(R"J("id":6)J").find("error"), std::string::npos) << find(R"J("id":6)J");
+}
+
 TEST_F(CDPWaitTest, AnEvaluationInAModuleHasItsImportMeta) {
   answers_ = {evaluate_command(5, "0", "let f = () => import.meta; f() === import.meta && import.meta === globalThis.meta"),
               evaluate_command(6, "0", "eval('import.meta')")};

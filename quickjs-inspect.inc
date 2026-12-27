@@ -4179,10 +4179,6 @@ int JS_SetDebugScopeVariable(JSContext *ctx, int level, JSValueConst func, int s
         return -3;
     }
     r = js_debug_scopes(&k, level, func);
-    /* the program's own objects */
-    if (r == 0 && scope < k.n && (!strcmp(k.list[scope].kind, "with") || !strcmp(k.list[scope].kind, "global")))
-        k.result = JS_HasProperty(ctx, k.list[scope].object, k.name) > 0 &&
-            JS_SetProperty(ctx, k.list[scope].object, k.name, js_dup(value)) >= 0 ? 0 : -1;
     JS_FreeDebugScopes(ctx, k.list, k.n);
     JS_FreeAtom(ctx, k.name);
     JS_FreeValue(ctx, value);
