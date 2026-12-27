@@ -304,6 +304,8 @@ struct JSProfiler {
     uint64_t interval, last_poll, last_sample;  /* ns */
     uint64_t ran, ran_at;           /* the thread's own time, and when it was read */
     ProfFrame *frames;              /* PROF_DEPTH of them, innermost first */
+    JSObject *over;                 /* of js_prof_edge, while it takes a sample */
+    bool skip;
 
     /* where memory is allocated */
     bool alloc_on, alloc_busy;
@@ -389,6 +391,36 @@ static void prof_free_nodes(JSRuntime *rt, ProfNode *root)
 
 static uint32_t js_script_id(const JSFunctionBytecode *b) { return b->script_id; }
 
+static void prof_native(JSRuntime *rt, JSObject *p, ProfFrame *f)
+{
+#if QJS_JIT && QJS_WASM && !QJS_JIT_TPL
+    if (js_wasm_is_func(rt, p))
+        strcpy(f->name, "js-to-wasm");
+    else
+#endif
+        insp_fn_name(rt, p, f->name, sizeof(f->name));
+    f->file = JS_ATOM_NULL;
+    f->script = 0;
+    f->line = f->col = f->at = 0;
+}
+
+/* `p`: its closure, or NULL */
+static void prof_function(JSRuntime *rt, JSFunctionBytecode *b, JSObject *p, ProfFrame *f)
+{
+    /* a method, an accessor or a function in a variable is named by its closure */
+    JSAtom name = insp_code_name(rt, b);
+
+    if (name != JS_ATOM_NULL || p == NULL || insp_fn_name(rt, p, f->name, sizeof(f->name)) == 0)
+        insp_atom(rt, f->name, sizeof(f->name), name);
+    if (strcmp(f->name, "<eval>") == 0)
+        strcpy(f->name, "(anonymous)");
+    f->file = b->filename;
+    f->script = js_script_id(b);
+    f->line = b->line_num;
+    f->col = b->col_num;
+    insp_code_place(rt, b, &f->line, &f->col);
+}
+
 /* The stack, innermost first. Without `natives` only what is written in JavaScript. */
 static int prof_walk(JSContext *ctx, ProfFrame *out, int max, bool natives)
 {
@@ -398,43 +430,46 @@ static int prof_walk(JSContext *ctx, ProfFrame *out, int max, bool natives)
     int n = 0;
 
     js_debug_walk_init(rt, &w);
+#if QJS_JIT && QJS_WASM && !QJS_JIT_TPL
+    w.prof = natives;
+    w.out = js_wasm_prof_outs(rt);
+#endif
     while (n < max && js_debug_walk_next(rt, &w, &fr)) {
         JSFunctionBytecode *b = js_debug_frame_fn(&fr);
         ProfFrame *f = &out[n];
 
         if (b == NULL) {
-            JSObject *p;
-
             if (!natives)
                 continue;
+#if QJS_JIT && QJS_WASM && !QJS_JIT_TPL
+            if (fr.wasm != NULL) {
+                f->file = JS_ATOM_NULL;
+                f->script = 0;
+                f->line = f->col = 0;
+                if (js_wasm_prof_info(&fr, f->name, sizeof(f->name), &f->script, &f->col))
+                    f->line = 1;
+                else
+                    strcpy(f->name, "wasm-to-js");
+                f->at = f->line;
+                n++;
+                continue;
+            }
+#endif
             /* what the engine wrote in JavaScript has no object at hand; it is told by its record's name */
             if (fr.cb != NULL) {
                 insp_atom(rt, f->name, sizeof(f->name), fr.cb->func_name);
+                f->file = JS_ATOM_NULL;
+                f->script = 0;
+                f->line = f->col = f->at = 0;
             } else {
                 if (fr.at.sf == NULL || JS_VALUE_GET_TAG(fr.at.sf->cur_func) != JS_TAG_OBJECT)
                     continue;
-                p = JS_VALUE_GET_OBJ(fr.at.sf->cur_func);
-                insp_fn_name(rt, p, f->name, sizeof(f->name));
+                prof_native(rt, JS_VALUE_GET_OBJ(fr.at.sf->cur_func), f);
             }
-            f->file = JS_ATOM_NULL;
-            f->script = 0;
-            f->line = f->col = f->at = 0;
         } else {
             int col;
 
-            /* a method, an accessor or a function in a variable is named by its closure */
-            JSAtom name = insp_code_name(rt, b);
-
-            if (name != JS_ATOM_NULL || fr.at.sf == NULL || JS_VALUE_GET_TAG(fr.at.sf->cur_func) != JS_TAG_OBJECT ||
-                insp_fn_name(rt, JS_VALUE_GET_OBJ(fr.at.sf->cur_func), f->name, sizeof(f->name)) == 0)
-                insp_atom(rt, f->name, sizeof(f->name), name);
-            if (strcmp(f->name, "<eval>") == 0)
-                strcpy(f->name, "(anonymous)");
-            f->file = b->filename;
-            f->script = js_script_id(b);
-            f->line = b->line_num;
-            f->col = b->col_num;
-            insp_code_place(rt, b, &f->line, &f->col);
+            prof_function(rt, b, fr.at.sf != NULL && JS_VALUE_GET_TAG(fr.at.sf->cur_func) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(fr.at.sf->cur_func) : NULL, f);
             f->at = js_debug_frame_line(ctx, &fr, &col);
         }
         n++;
@@ -496,8 +531,21 @@ static void prof_add(CPUProfile *c, ProfNode *n, uint64_t at)
 static void prof_sample(JSContext *ctx, CPUProfile *only, uint64_t at)
 {
     struct JSProfiler *pr = ctx->rt->prof;
-    int n = prof_walk(ctx, pr->frames, PROF_DEPTH, true);
+    ProfFrame *f = pr->frames;
+    const int more = pr->over != NULL;
+    int n = prof_walk(ctx, f + more, PROF_DEPTH - more, true) + more;
     CPUProfile *c;
+
+    if (more && js_class_has_bytecode(pr->over->class_id)) {
+        prof_function(ctx->rt, pr->over->u.func.function_bytecode, pr->over, f);
+        f->at = f->line;
+    } else if (more) {
+        prof_native(ctx->rt, pr->over, f);
+    }
+    if (pr->skip && n > 1) {
+        f++;
+        n--;
+    }
 
     for (c = pr->cpu; c != NULL; c = c->next) {
         ProfNode *node;
@@ -507,9 +555,9 @@ static void prof_sample(JSContext *ctx, CPUProfile *only, uint64_t at)
         if (n == 0) {
             node = c->program;
         } else {
-            node = prof_path(ctx->rt, c->root, &c->nnodes, pr->frames, n);
+            node = prof_path(ctx->rt, c->root, &c->nnodes, f, n);
             if (node != NULL)
-                prof_tick(node, pr->frames[0].at);
+                prof_tick(node, f->at);
         }
         prof_add(c, node, at);
     }
@@ -552,6 +600,28 @@ static no_inline void js_prof_poll(JSContext *ctx, bool native)
         pr->last_sample = pr->ran_at = now;
         pr->ran = js__thread_time_ns();
     }
+}
+
+/* The program goes from JavaScript to WebAssembly or back. Neither would be seen when it is only short each time, as the polls are where the other
+   one runs for longer; a sample that is due is of what ran until now. `over`: the function that has just returned, whose frame is gone. `skip`: the
+   innermost frame has just been made. */
+static no_inline void js_prof_edge(JSContext *ctx, JSObject *over, bool skip)
+{
+    struct JSProfiler *pr = ctx->rt->prof;
+    const uint64_t now = js__hrtime_ns();
+
+    if (pr == NULL || pr->cpu == NULL)
+        return;
+    pr->last_poll = now;
+    if (now - pr->last_sample < pr->interval)
+        return;
+    pr->over = over;
+    pr->skip = skip;
+    prof_sample(ctx, NULL, now);
+    pr->over = NULL;
+    pr->skip = false;
+    pr->last_sample = pr->ran_at = now;
+    pr->ran = js__thread_time_ns();
 }
 
 /* A collection ran from `from` until now. */

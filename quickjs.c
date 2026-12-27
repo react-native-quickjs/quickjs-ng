@@ -1433,6 +1433,8 @@ typedef struct JSDebugFrame {
     const void *wasm;               /* the instance, if it is a function of WebAssembly; its frame, and a cell behind where it is */
     void *wasm_fp;
     const void *wasm_pc;
+    const struct JWModule *wasm_m;  /* only in a walk for a profile: the function, by its module and number, or NULL: what calls JavaScript */
+    uint32_t wasm_i;
 } JSDebugFrame;
 typedef struct JSDebugWalk {
     JSRegDebugIter it;
@@ -1447,6 +1449,8 @@ typedef struct JSDebugWalk {
     bool in_run;
     const void *wasm, *wasm_pc;
     void *wasm_fp;
+    bool prof;                      /* for a CPU profile: the functions of all modules, by */
+    const struct JWOut *out;
 #endif
 } JSDebugWalk;
 #if JS_ENABLE_DEBUGGER
@@ -142323,6 +142327,9 @@ static bool js_jit_debug_step(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out);
 static const struct JWRun *js_wasm_debug_runs(JSRuntime *rt);
 static bool js_wasm_debug_step(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out);
 static bool js_wasm_debug_place(JSContext *ctx, JSValueConst v, uint32_t *script, int *line, int *col);
+static const struct JWOut *js_wasm_prof_outs(JSRuntime *rt);
+static bool js_wasm_prof_info(const JSDebugFrame *f, char *name, size_t size, uint32_t *script, int *col);
+static bool js_wasm_is_func(JSRuntime *rt, const JSObject *p);
 #endif
 static bool js_jit_debug_builtin(const JSFunctionBytecode *b);
 static void js_jit_debug_values(JSRuntime *rt, const JSDebugFrame *f, const JSFunctionBytecode *b, const JSValue *args, const JSValue *vars, int nvars, JSValue *out);

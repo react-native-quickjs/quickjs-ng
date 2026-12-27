@@ -248,7 +248,9 @@ typedef struct JWInstance {
     struct JWOwner *own;            /* what only the run time needs */
 } JWInstance;
 #define JW_OFF_FUNCS ((uint32_t)((sizeof(JWInstance) + 15) & ~(size_t)15))
+#ifndef JW_POLL_EVERY
 #define JW_POLL_EVERY 10000
+#endif
 #define JW_NEAR     4096
 #define JW_NEAR_REG 28              /* arm64. No function saves it or holds a value in it */
 static inline uint64_t jw_near_end(uint64_t size) { return size < JW_NEAR ? 0 : size - JW_NEAR + 1; }
@@ -305,6 +307,7 @@ int32_t jw_s32(JWRd *r);
 int64_t jw_s33(JWRd *r);
 int64_t jw_s64(JWRd *r);
 const uint8_t *jw_take(JWRd *r, uint32_t n);
+int jw_utf8(const uint8_t *p, const uint8_t *end);  /* is it well-formed? */
 JWVal jw_valtype(const JWModule *m, JWRd *r);
 JWVal jw_heaptype(const JWModule *m, JWRd *r);      /* the type of references to it that may be null */
 static inline JWVal jw_ref_to(const JWModule *m, uint32_t type) { return m->types[type].kind | JWR_NONNULL | (m->types[type].canon + 1) << JWR_SHIFT; }

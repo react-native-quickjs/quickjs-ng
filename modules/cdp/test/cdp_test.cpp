@@ -678,6 +678,64 @@ TEST_F(CDPWaitTest, ABreakpointInWebAssemblyStopsWithItsFrames) {
   EXPECT_LT(second.find("\"$func1\""), second.find("\"$main\""));
 }
 
+static int hits(const std::string &profile, const std::string &name) {
+  const size_t at = profile.find("\"functionName\":\"" + name + "\"");
+  const size_t hit = profile.find("\"hitCount\":", at);
+  return at == std::string::npos ? -1 : atoi(profile.c_str() + hit + 11);
+}
+
+// A CPU profile has the functions of WebAssembly with their time, compiled ones and those the debugger can stop in, and what they call.
+// The one with the loop is too long to be compiled into its caller.
+static const char wasm_program[] =
+    "var bytes = new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,2,7,1,1,113,1,102,0,0,3,3,2,0,0,7,14,2,3,114,117,110,0,2,4,115,112,105,110,0,1,10,253,4,2,241,4,1,1,127,...Array(600).fill(1),3,64,32,1,32,0,106,33,1,32,0,65,1,107,34,0,13,0,11,32,1,11,8,0,32,0,16,0,16,1,11,0,14,4,110,97,109,101,1,7,1,1,4,115,112,105,110]);\n"
+    "function busy(n) { let x = 0; for (let i = 0; i < 200000; i++) x += i ^ n; return x & 0; }\n"
+    "var made = new WebAssembly.Instance(new WebAssembly.Module(bytes), {q: {f: function inJS(n) { return n + busy(n); }}}); 1";
+
+static void expect_wasm_profile(const std::string &p) {
+  const size_t at = p.find("\"functionName\":\"spin\"");
+  ASSERT_NE(at, std::string::npos) << p;
+  EXPECT_EQ(p.find("\"url\":\"wasm://wasm/", at), p.find("\"url\":", at)) << p;
+  EXPECT_EQ(p.find("\"lineNumber\":0,\"columnNumber\":52", at), p.find("\"lineNumber\":", at)) << p;
+  EXPECT_GT(hits(p, "spin"), 10) << p;
+  EXPECT_LT(hits(p, "caller"), hits(p, "spin") / 4 + 5) << p;
+  EXPECT_GE(hits(p, "wasm-function[2]"), 0) << p;
+  EXPECT_GE(hits(p, "js-to-wasm"), 0) << p;
+  EXPECT_GE(hits(p, "wasm-to-js"), 0) << p;
+  EXPECT_GE(hits(p, "inJS"), 0) << p;
+  EXPECT_GT(hits(p, "busy"), 0) << p;
+}
+
+TEST_F(CDPTest, AProfileHasTheFunctionsOfWebAssembly) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  run(wasm_program, "module.js");
+  send(R"J({"id":40,"method":"Profiler.enable"})J");
+  send(R"J({"id":41,"method":"Profiler.setSamplingInterval","params":{"interval":200}})J");
+  send(R"J({"id":42,"method":"Profiler.start"})J");
+  run("(function caller() { for (let i = 0; i < 20; i++) made.exports.run(5000000); return 1; })()", "call.js");
+  send(R"J({"id":43,"method":"Profiler.stop"})J");
+  expect_wasm_profile(find(R"J("id":43)J"));
+
+  // each call is much shorter than the interval, and most of the time is still that of the functions
+  sent_.clear();
+  send(R"J({"id":44,"method":"Profiler.start"})J");
+  run("(function caller() { for (let i = 0; i < 4000; i++) made.exports.spin(20000); return 1; })()", "call.js");
+  send(R"J({"id":45,"method":"Profiler.stop"})J");
+  const std::string p = find(R"J("id":45)J");
+  EXPECT_GT(hits(p, "spin"), 10) << p;
+  EXPECT_LT(hits(p, "caller"), hits(p, "spin") / 4 + 5) << p;
+}
+
+TEST_F(CDPWaitTest, AProfileHasTheFunctionsOfInterpretedWebAssembly) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  run(wasm_program, "module.js");
+  send(R"J({"id":40,"method":"Profiler.enable"})J");
+  send(R"J({"id":41,"method":"Profiler.setSamplingInterval","params":{"interval":200}})J");
+  send(R"J({"id":42,"method":"Profiler.start"})J");
+  run("(function caller() { for (let i = 0; i < 20; i++) made.exports.run(200000); return 1; })()", "call.js");
+  send(R"J({"id":43,"method":"Profiler.stop"})J");
+  expect_wasm_profile(find(R"J("id":43)J"));
+}
+
 TEST_F(CDPWaitTest, AStaticBlockIsOneFrame) {
   run("new class { static a = 1; static { debugger; } }; 7", "block.js");
   const std::string paused = find("Debugger.paused");

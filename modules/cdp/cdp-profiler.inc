@@ -20,12 +20,45 @@ static uint32_t start_recording(Session *s) {
   return ctx ? JS_StartCPUProfile(ctx, (uint32_t)s->sampling_interval) : 0;
 }
 
+/* The engine does not know what modules of WebAssembly are called here: it leaves their `url` empty. */
+static char *with_wasm_urls(const Session *s, const char *text, size_t *len) {
+  static const char mark[] = "\"scriptId\":\"", empty[] = "\",\"url\":\"";
+  DynBuf b;
+  dbuf_init(&b);
+  /* no name looks like the mark, as its quotes have a backslash */
+  for (const char *p = text, *at;; p = at) {
+    at = strstr(p, mark);
+    if (!at) {
+      dbuf_put(&b, p, strlen(p) + 1);
+      break;
+    }
+    char *end;
+    const uint32_t id = (uint32_t)strtoul(at + sizeof(mark) - 1, &end, 10);
+    const Script *k = id && strncmp(end, empty, sizeof(empty) - 1) == 0 ? script_by_id(s->agent, id) : NULL;
+    at = end;
+    if (k && k->wasm && k->url) at += sizeof(empty) - 2;
+    dbuf_put(&b, p, (size_t)(at - p));
+    if (at != end) {
+      json_write_string(&b, k->url, strlen(k->url));
+      at += 2;
+    }
+  }
+  if (dbuf_error(&b)) {
+    dbuf_free(&b);
+    return NULL;
+  }
+  *len = b.size - 1;
+  return (char *)b.buf;
+}
+
 /* Ends it. The text is JSON of the type Profile already. */
 static Json *stop_recording(Session *s, uint32_t recording) {
   size_t len = 0;
   JSContext *ctx = any_context(s);
   char *text = ctx && recording ? JS_StopCPUProfile(ctx, recording, &len) : NULL;
-  Json *j = text ? json_text(J_RAW, text, len) : NULL;
+  char *named = text ? with_wasm_urls(s, text, &len) : NULL;
+  Json *j = named ? json_text(J_RAW, named, len) : NULL;
+  free(named);
   JS_FreeInspectText(text);
   return j;
 }
