@@ -2508,6 +2508,333 @@ static void js_throw_v8_regexp(JSContext *ctx, JSValueConst pattern, JSValueCons
     }
 }
 
+/* ---- JSON ---- */
+
+typedef struct JSJsonScan {
+    const JSString *p;
+    int i; /* where the error is */
+    const char *what; /* NULL: the character or the token there is the error */
+} JSJsonScan;
+
+static int js_json_unit(const JSJsonScan *s)
+{
+    return s->i < s->p->len ? string_get(s->p, s->i) : -1;
+}
+
+static int js_json_skip(JSJsonScan *s)
+{
+    int c;
+
+    while ((c = js_json_unit(s)) == ' ' || c == '\t' || c == '\n' || c == '\r')
+        s->i++;
+    return c;
+}
+
+static bool js_json_error(JSJsonScan *s, const char *what)
+{
+    s->what = what;
+    return false;
+}
+
+/* Behind the opening quote */
+static bool js_json_string(JSJsonScan *s)
+{
+    int c, k;
+
+    for (;;) {
+        c = js_json_unit(s);
+        if (c < 0)
+            return js_json_error(s, "Unterminated string in JSON");
+        if (c < 0x20)
+            return js_json_error(s, "Bad control character in string literal in JSON");
+        s->i++;
+        if (c == '"')
+            return true;
+        if (c != '\\')
+            continue;
+        c = js_json_unit(s);
+        if (c < 0)
+            return js_json_error(s, "Unterminated string in JSON");
+        if (c == 'u') {
+            for (k = 0; k < 4; k++) {
+                s->i++;
+                c = js_json_unit(s);
+                if (c < 0)
+                    return js_json_error(s, "Bad Unicode escape in JSON");
+                if (from_hex(c) < 0)
+                    return js_json_error(s, "Bad Unicode escape in JSON");
+            }
+        } else if (c > 127 || !strchr("\"\\/bfnrt", c)) {
+            return js_json_error(s, "Bad escaped character in JSON");
+        }
+        s->i++;
+    }
+}
+
+static bool js_json_number(JSJsonScan *s)
+{
+    int c = js_json_unit(s);
+
+    if (c == '-') {
+        s->i++;
+        c = js_json_unit(s);
+        if (!js_json_is_digit(c))
+            return js_json_error(s, "No number after minus sign in JSON");
+    }
+    s->i++;
+    if (c == '0') {
+        if (js_json_is_digit(js_json_unit(s)))
+            return js_json_error(s, "Unexpected number in JSON");
+    } else {
+        while (js_json_is_digit(js_json_unit(s)))
+            s->i++;
+    }
+    if (js_json_unit(s) == '.') {
+        s->i++;
+        if (!js_json_is_digit(js_json_unit(s)))
+            return js_json_error(s, "Unterminated fractional number in JSON");
+        while (js_json_is_digit(js_json_unit(s)))
+            s->i++;
+    }
+    c = js_json_unit(s);
+    if (c == 'e' || c == 'E') {
+        s->i++;
+        c = js_json_unit(s);
+        if (c == '+' || c == '-')
+            s->i++;
+        if (!js_json_is_digit(js_json_unit(s)))
+            return js_json_error(s, "Exponent part is missing a number in JSON");
+        while (js_json_is_digit(js_json_unit(s)))
+            s->i++;
+    }
+    return true;
+}
+
+static bool js_json_key(JSJsonScan *s, const char *what)
+{
+    if (js_json_skip(s) != '"')
+        return js_json_error(s, what);
+    s->i++;
+    if (!js_json_string(s))
+        return false;
+    if (js_json_skip(s) != ':')
+        return js_json_error(s, "Expected ':' after property name in JSON");
+    s->i++;
+    return true;
+}
+
+/* The first error in the text. `nest` has a byte for each character: the brackets that are open. True: there is none. */
+static bool js_json_scan(JSJsonScan *s, char *nest)
+{
+    int n = 0, c;
+    const char *word;
+
+    for (;;) {
+        /* a value */
+        s->what = NULL;
+        c = js_json_skip(s);
+        if (c == '"') {
+            s->i++;
+            if (!js_json_string(s))
+                return false;
+        } else if (c == '-' || js_json_is_digit(c)) {
+            if (!js_json_number(s))
+                return false;
+        } else if (c == '{' || c == '[') {
+            s->i++;
+            if (js_json_skip(s) == c + 2) {
+                s->i++;
+            } else {
+                nest[n++] = c;
+                if (c == '{' && !js_json_key(s, "Expected property name or '}' in JSON"))
+                    return false;
+                continue;
+            }
+        } else if (c == 't' || c == 'f' || c == 'n') {
+            for (word = c == 't' ? "true" : c == 'f' ? "false" : "null"; *word; word++, s->i++)
+                if (js_json_unit(s) != *word)
+                    return false;
+        } else {
+            return false;
+        }
+        /* what follows it */
+        for (;;) {
+            c = js_json_skip(s);
+            if (n == 0)
+                return c < 0 || js_json_error(s, "Unexpected non-whitespace character after JSON");
+            if (c == ',') {
+                s->i++;
+                if (nest[n - 1] == '{' && !js_json_key(s, "Expected double-quoted property name in JSON"))
+                    return false;
+                break;
+            }
+            if (c != nest[n - 1] + 2)
+                return js_json_error(s, nest[n - 1] == '{' ? "Expected ',' or '}' after property value in JSON" : "Expected ',' or ']' after array element in JSON");
+            s->i++;
+            n--;
+        }
+    }
+}
+
+/* Gives the SyntaxError that the parser of JSON threw V8's text, if the text of `source` can be scanned for it. */
+static void js_name_json_error(JSContext *ctx, JSValueConst source)
+{
+    static const char *const special[] = { "NaN", "Infinity", "undefined", "[object Object]" };
+    JSValueConst err = ctx->rt->current_exception;
+    JSJsonScan s = { NULL, 0, NULL };
+    JSValue str, part, one, pending;
+    char *nest;
+    DynBuf d;
+    int i, from, to, line = 1, start = 0, len;
+    JSObject *p;
+
+    if (!JS_IsObject(err) || (p = JS_VALUE_GET_OBJ(err))->class_id != JS_CLASS_ERROR || p->shape->proto == NULL ||
+        !JS_IsObject(ctx->native_error_proto[JS_SYNTAX_ERROR]) || p->shape->proto != JS_VALUE_GET_OBJ(ctx->native_error_proto[JS_SYNTAX_ERROR]))
+        return;
+    pending = JS_GetException(ctx);
+    str = JS_ToString(ctx, source); /* a string already */
+    if (JS_VALUE_GET_TAG(str) != JS_TAG_STRING)
+        goto done;
+    s.p = JS_VALUE_GET_STRING(str);
+    len = s.p->len;
+    nest = js_malloc(ctx, len + 1);
+    if (!nest)
+        goto done;
+    if (js_json_scan(&s, nest)) {
+        js_free(ctx, nest);
+        goto done;
+    }
+    js_free(ctx, nest);
+    js_dbuf_init(ctx, &d);
+    if (s.what || js_json_unit(&s) == '"' || js_json_is_digit(js_json_unit(&s)) || js_json_unit(&s) == '-') {
+        for (i = 0; i < s.i; i++) {
+            const int c = string_get(s.p, i);
+
+            if (c == '\n' || c == '\r') {
+                if (c == '\r' && i + 1 < s.i && string_get(s.p, i + 1) == '\n')
+                    i++;
+                line++;
+                start = i + 1;
+            }
+        }
+        dbuf_printf(&d, "%s at position %d (line %d column %d)", s.what ? s.what : js_json_unit(&s) == '"' ? "Unexpected string in JSON" : "Unexpected number in JSON",
+                    s.i, line, s.i - start + 1);
+    } else if (s.i >= len) {
+        dbuf_putstr(&d, "Unexpected end of JSON input");
+    } else {
+        for (i = 0; i < (int)countof(special); i++)
+            if (len == (int)strlen(special[i]) && !s.p->is_wide_char && !memcmp(str8(s.p), special[i], len))
+                break;
+        from = len > 20 && s.i >= 10 ? s.i - 10 : 0;
+        to = len > 20 && s.i < len - 10 ? s.i + 10 : len;
+        part = js_sub_string(ctx, (JSString *)s.p, from, to);
+        if (i == (int)countof(special)) {
+            one = js_sub_string(ctx, (JSString *)s.p, s.i, s.i + 1);
+            dbuf_putstr(&d, "Unexpected token '");
+            js_put_value(ctx, &d, one);
+            dbuf_putstr(&d, "', ");
+            JS_FreeValue(ctx, one);
+        }
+        dbuf_putstr(&d, from > 0 ? "...\"" : "\"");
+        js_put_value(ctx, &d, part);
+        dbuf_putstr(&d, to < len ? "\"... is not valid JSON" : "\" is not valid JSON");
+        JS_FreeValue(ctx, part);
+    }
+    part = js_dbuf_string(ctx, &d);
+    if (!JS_IsException(part))
+        JS_DefinePropertyValue(ctx, pending, JS_ATOM_message, part, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+ done:
+    JS_FreeValue(ctx, str);
+    if (JS_HasException(ctx))
+        js_drop_exception(ctx);
+    ctx->rt->current_exception = pending;
+}
+
+/* Prints how `p` leads to `q`: the own property that holds it. False: it is not found, since a getter or toJSON gave it. */
+static bool js_put_link(JSContext *ctx, DynBuf *d, JSObject *p, const JSObject *q)
+{
+    uint32_t i;
+    JSShapeProperty *prs;
+    char buf[ATOM_GET_STR_BUF_SIZE];
+
+    if (p->class_id == JS_CLASS_ARRAY) {
+        uint32_t len;
+
+        if (!js_get_length32(ctx, &len, JS_MKPTR(JS_TAG_OBJECT, p))) {
+            for (i = 0; i < len; i++) {
+                JSValue v = p->fast_array ? JS_GetPropertyUint32(ctx, JS_MKPTR(JS_TAG_OBJECT, p), i) : JS_UNDEFINED;
+                const bool found = JS_IsObject(v) && JS_VALUE_GET_OBJ(v) == q;
+
+                JS_FreeValue(ctx, v);
+                if (found) {
+                    dbuf_printf(d, "index %u", i);
+                    return true;
+                }
+            }
+        }
+    }
+    if (p->class_id == JS_CLASS_PROXY)
+        return false;
+    for (i = 0, prs = get_shape_prop(p->shape); i < p->shape->prop_count; i++, prs++) {
+        if (prs->atom == JS_ATOM_NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
+            continue;
+        if (JS_IsObject(p->prop[i].u.value) && JS_VALUE_GET_OBJ(p->prop[i].u.value) == q) {
+            const char *name = JS_AtomGetStr(ctx, buf, sizeof(buf), prs->atom);
+
+            dbuf_printf(d, __JS_AtomIsTaggedInt(prs->atom) ? "index %s" : "property '%s'", name);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void js_put_maker(JSContext *ctx, DynBuf *d, JSObject *p)
+{
+    JSValue name = JS_GetConstructorName(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
+
+    dbuf_putstr(d, "object with constructor '");
+    if (JS_IsString(name) && js_string_length(name) != 0)
+        js_put_value(ctx, d, name);
+    else
+        dbuf_putstr(d, "Object");
+    dbuf_putc(d, '\'');
+    JS_FreeValue(ctx, name);
+}
+
+/* JSON.stringify met `p` again, which is on the stack of the objects that are open. */
+static void js_throw_v8_circular(JSContext *ctx, JSObject **stack, int len, JSObject *p)
+{
+    DynBuf d;
+    int from, i;
+
+    for (from = 0; from < len && stack[from] != p; from++)
+        ;
+    js_dbuf_init(ctx, &d);
+    dbuf_putstr(&d, "Converting circular structure to JSON\n    --> starting at ");
+    js_put_maker(ctx, &d, p);
+    for (i = from + 1; i < len; i++) {
+        if (i - from > 2 && i < len - 1) {
+            if (i - from == 3)
+                dbuf_putstr(&d, "\n    |     ...");
+            continue;
+        }
+        dbuf_putstr(&d, "\n    |     ");
+        if (!js_put_link(ctx, &d, stack[i - 1], stack[i]))
+            dbuf_putstr(&d, "property 'toJSON'");
+        dbuf_putstr(&d, " -> ");
+        js_put_maker(ctx, &d, stack[i]);
+    }
+    dbuf_putstr(&d, "\n    --- ");
+    if (!js_put_link(ctx, &d, stack[len - 1], p))
+        dbuf_putstr(&d, "property 'toJSON'");
+    dbuf_putstr(&d, " closes the circle");
+    dbuf_putc(&d, 0);
+    if (JS_HasException(ctx))
+        js_drop_exception(ctx);
+    JS_ThrowTypeError(ctx, "%s", dbuf_error(&d) ? "Converting circular structure to JSON" : (const char *)d.buf);
+    dbuf_free(&d);
+}
+
 /* The text that V8 has in the place of this one; *unexpected: the parser names the token. */
 static const char *js_v8_text(const char *fmt, bool *unexpected)
 {

@@ -124610,6 +124610,25 @@ static bool js_json_is_ascii(const uint8_t *p, uint32_t n)
     return acc < 0x80;
 }
 
+#if QJS_EMBED
+static JSValue js_json_parse_text(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+
+static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSValue str = JS_ToString(ctx, argv[0]), ret;
+    JSValueConst args[2] = { str, argc > 1 ? argv[1] : JS_UNDEFINED };
+
+    if (JS_IsException(str))
+        return JS_EXCEPTION;
+    ret = js_json_parse_text(ctx, this_val, 2, args);
+    if (JS_IsException(ret))
+        js_name_json_error(ctx, str);
+    JS_FreeValue(ctx, str);
+    return ret;
+}
+
+#define js_json_parse js_json_parse_text
+#endif
 static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv)
 {
@@ -124690,6 +124709,7 @@ static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
     JS_FreeCString(ctx, str);
     return JS_EXCEPTION;
 }
+#undef js_json_parse
 
 static JSValue js_json_isRawJSON(JSContext *ctx, JSValueConst this_val,
                                  int argc, JSValueConst *argv)
@@ -125030,7 +125050,11 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
             goto concat_value;
         }
         if (json_stack_contains(jsc, JS_VALUE_GET_OBJ(val))) {
+#if QJS_EMBED
+            js_throw_v8_circular(ctx, jsc->stack, jsc->stack_len, JS_VALUE_GET_OBJ(val));
+#else
             JS_ThrowTypeError(ctx, "circular reference");
+#endif
             goto exception;
         }
         has_gap = !JS_IsEmptyString(jsc->gap);
