@@ -151,6 +151,8 @@ typedef struct JWModule {
     uint8_t seen;                                       /* all functions have been checked */
     uint32_t *sigs;                                     /* the run time's: the number of each type there, or NULL */
     void *code;                                         /* the run time's: the code there is for its functions */
+    uint8_t js_string;                                  /* the engine gives the functions of wasm:js-string */
+    char *consts;           size_t nconsts;             /* imports from the module of this name are strings: their own names; or NULL */
     void *shared;                                       /* the embedding interface's: who has the bytes instead, or NULL */
 } JWModule;
 

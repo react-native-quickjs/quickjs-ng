@@ -14,6 +14,7 @@ typedef struct JSThrowPlace {
     struct JSObject *script; /* counted; not needed with `bc` */
     int line, col;           /* from 1; 0: there is no place, unless there is `bc` */
     bool in_source;          /* of a mistake in the source, not of a throw */
+    int len;                 /* then: the bytes that are marked, on that line; -1: a word, if there is one */
 } JSThrowPlace;
 
 /* A script or module that was compiled for the host. It belongs to an object of the class JS_CLASS_SCRIPT, which each of its functions holds a
@@ -29,12 +30,16 @@ typedef struct JSScript {
     bool ascii;           /* the text has no other characters */
     JSValue eval_name;    /* of an `eval`: the function that called it, a string or null, and where */
     JSThrowPlace eval_place;
+    JSValue import_name;  /* and the name of the script around all of them, from where it imports */
     JSAtom filename; /* the name as the functions have it */
     struct JSSourceText *text; /* counted. NULL: not known, as for the code of an `eval` */
     int skip, skip_end; /* what was put before and after the host's text */
     struct JSModuleDef *module; /* not counted; NULL once it is gone */
     uint8_t *code; /* saved, from which other contexts than the one it was compiled in get functions of their own */
     size_t code_len;
+    struct JSInferredName *names; /* js_infer_script: sorted by place */
+    int name_count;
+    bool names_known;
 } JSScript;
 
 typedef struct JSInterruptRequest {
@@ -57,6 +62,8 @@ struct QJSJobQueue {
 #define JS_ATT_TERMINATING 4 /* it was raised, and has not ended */
 
 typedef struct JSEmbedRT {
+    JSScript *magic; /* the lexer looks for such comments of it */
+    int mistake_len;        /* JSThrowPlace.len of what the parser reported last */
     QJSHostState *hs; /* never NULL: `own` when the host has given none */
     QJSHostState own;
     const QJSHostHooks *hooks;
@@ -74,7 +81,11 @@ typedef struct JSEmbedRT {
     QJSJobQueue *finalizers;      /* the host's queue for the callbacks of FinalizationRegistry, or NULL */
     void (*wake_finalizers)(JSRuntime *rt, void *opaque);
     void *wake_finalizers_opaque;
+    struct JSJobEntry *reaction;  /* the reaction of a promise that runs */
+    bool keep_frames;             /* also the frames of a throw of a value that is no error */
+    struct JSErrorStackData *thrown_sites; /* of `thrown`, with keep_frames */
     JSAtom kept_name;             /* private: js_keep_constructor_name */
+    JSAtom maker_name;            /* private: js_note_maker */
     int hashbang;                 /* where in the text that is compiled a #! line may be besides its start; 0: nowhere */
     struct JSSourceText *text;    /* what is compiled or read, when a script has it */
     bool writes_code, reads_code; /* functions have their place in the script instead of a text */
@@ -113,6 +124,7 @@ typedef struct JSEmbedRT {
     bool has_gc_hooks, in_gc_hook, in_limit_hook;
     QJSZoneNameHook *zone_name;
     int64_t external;
+    size_t external_taken; /* by how much external memory has brought the next collection forward */
     int64_t buffer_bytes; /* in the stores that the engine made; malloc_size has them too */
     uint32_t hash_seed;
     const void *owner; /* the thread that may use the runtime: the address of its js_thread_mark */

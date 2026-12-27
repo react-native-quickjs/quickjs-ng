@@ -6005,7 +6005,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_to_propkey(uint8_t *ip, JSValue *fr, JSRegR
                     JSValue v = regs[src];
                     int tag = JS_VALUE_GET_TAG(v);
                     if (tag == JS_TAG_INT || tag == JS_TAG_STRING ||
-                        tag == JS_TAG_SYMBOL) {
+                        tag == JS_TAG_STRING_ROPE || tag == JS_TAG_SYMBOL) {
                         /* already a key: a self-copy is a no-op */
                         if (d != src)
                             SET_REG_B(d, v);

@@ -840,10 +840,33 @@ static JSValue jh_rest_param(JSContext *ctx, uint64_t first, JSValue callee)
 
 /* `callee` called with what the function compiled was passed. */
 /* What `constructor(...args) { super(...args) }` does, the constructor of a class that has none written. */
+/* What the running function was called with is passed on. That is its caller's own array, which a program that assigns to its parameters
+   would write into: Reflect.apply() then gives back values that it never had. Such a callee gets a copy. */
+static inline bool jit_writes_argv(JSValue callee)
+{
+    const JSObject *co;
+
+    if (JS_VALUE_GET_TAG(callee) != JS_TAG_OBJECT)
+        return false;
+    co = JS_VALUE_GET_OBJ(callee);
+    if (co->class_id == JS_CLASS_BYTECODE_FUNCTION)
+        return !JS_ARGV_SAFE(co->u.func.function_bytecode);
+    /* Function.prototype.call hands the rest of them on; 0: not known yet */
+    return co->class_id != JS_CLASS_C_FUNCTION || co->u.cfunc.lean_i == 0 || co->u.cfunc.lean_i == JS_LEAN_FCALL;
+}
+
 static JSValue jh_construct_passed(JSContext *ctx, JSValue callee, JSValue nt)
 {
     const JSJitAct *a = ctx->rt->jit_act;
 
+    if (unlikely(jit_writes_argv(callee))) {
+        JSValue r;
+        JIT_ENTER_W(ctx, a->argv, a->argc, 2, callee, nt);
+
+        r = JS_CallConstructorInternal(ctx, callee, nt, a->argc, vc(a->argv), JS_CALL_FLAG_COPY_ARGV);
+        JIT_LEAVE(ctx);
+        return jit_out(ctx, r);
+    }
     return jh_construct(ctx, callee, nt, a->argv, (uint64_t)a->argc);
 }
 
@@ -851,6 +874,14 @@ static JSValue jh_call_passed(JSContext *ctx, JSValue callee, JSValue this_obj)
 {
     const JSJitAct *a = ctx->rt->jit_act;
 
+    if (unlikely(jit_writes_argv(callee))) {
+        JSValue r;
+        JIT_ENTER_W(ctx, a->argv, a->argc, 2, callee, this_obj);
+
+        r = JS_CallInternal(ctx, callee, this_obj, JS_UNDEFINED, a->argc, vc(a->argv), JS_CALL_FLAG_COPY_ARGV);
+        JIT_LEAVE(ctx);
+        return jit_out(ctx, r);
+    }
     return jh_call(ctx, callee, this_obj, a->argv, (uint64_t)a->argc);
 }
 
@@ -2977,7 +3008,7 @@ static JSValue jh_to_propkey(JSContext *ctx, JSValue v)
     int tag = JS_VALUE_GET_TAG(v);
     JSValue r;
 
-    if (tag == JS_TAG_INT || tag == JS_TAG_STRING || tag == JS_TAG_SYMBOL)
+    if (tag == JS_TAG_INT || tag == JS_TAG_STRING || tag == JS_TAG_STRING_ROPE || tag == JS_TAG_SYMBOL)
         return v;
     {
         JIT_ENTER(ctx, 1, v);

@@ -10,7 +10,8 @@ typedef struct JSSite {
     JSFunctionBytecode *bc; /* counted; NULL: a function that is not made of JS */
     uint32_t key;
     int line, col;          /* from 1; 0: unknown; LINE_UNRESOLVED */
-    int promise_index;      /* of Promise.all, else -1 */
+    int promise_index;      /* of Promise.all and the like, else -1 */
+    const char *promise_method;
     bool constructor, async;
 } JSSite;
 #define LINE_UNRESOLVED (-2)
@@ -21,6 +22,7 @@ typedef struct JSErrorStackData {
     JSThrowPlace place;
     uint32_t count;
     bool in_builtin; /* made in a builtin that has no frame here */
+    bool is_trap;    /* WebAssembly's code cannot catch it: js_wasm_set_trap */
     JSSite sites[];
 } JSErrorStackData;
 
@@ -94,6 +96,25 @@ static JSErrorStackData *js_stack_data_of(JSValueConst v)
     if (!p || p->class_id != JS_CLASS_ERROR || JS_VALUE_GET_TAG(p->u.object_data) != JS_TAG_OBJECT)
         return NULL;
     return JS_GetOpaque(p->u.object_data, JS_CLASS_ERROR_STACK);
+}
+
+/* A trap's mark is `true` where the stack goes, until there is one. */
+static bool js_error_is_trap(JSValueConst error)
+{
+    JSErrorStackData *esd = js_stack_data_of(error);
+
+    return esd ? esd->is_trap : JS_IsObject(error) && JS_VALUE_GET_OBJ(error)->class_id == JS_CLASS_ERROR &&
+                                JS_IsBool(JS_VALUE_GET_OBJ(error)->u.object_data);
+}
+
+static void js_error_set_trap(JSValueConst error)
+{
+    JSErrorStackData *esd = js_stack_data_of(error);
+
+    if (esd)
+        esd->is_trap = true;
+    else
+        JS_VALUE_GET_OBJ(error)->u.object_data = JS_TRUE;
 }
 
 static void js_drop_exception(JSContext *ctx)
@@ -174,6 +195,15 @@ static void js_site_code(JSContext *ctx, JSSite *s, JSFunctionBytecode *b, int p
         s->line = LINE_UNRESOLVED;
 }
 
+static void js_drop_thrown_sites(JSRuntime *rt)
+{
+    JSErrorStackData *esd = rt->embed.thrown_sites;
+
+    rt->embed.thrown_sites = NULL;
+    if (esd)
+        js_free_stack_data(rt, esd);
+}
+
 /* ---- the walk ---- */
 
 /* The bytecode that the frame runs, and where in it */
@@ -189,32 +219,77 @@ static JSFunctionBytecode *js_frame_code(const JSRegBtFrame *f, int *pc)
     return b;
 }
 
-/* The promise that is settled with the outcome of `promise`, if only one is; NULL if there is none. *waiter: the function that awaits it. */
-static JSObject *js_awaiting(JSObject *promise, JSAsyncFunctionData **waiter, int *index)
+/* The promise that `func` settles, if it is one of a promise's own two functions */
+static JSObject *js_settled_by(JSValueConst func)
 {
+    JSObject *p = JS_IsObject(func) ? JS_VALUE_GET_OBJ(func) : NULL;
+
+    if (!p || (p->class_id != JS_CLASS_PROMISE_RESOLVE_FUNCTION && p->class_id != JS_CLASS_PROMISE_REJECT_FUNCTION))
+        return NULL;
+    return js_promise_of(p->u.promise_function_data->promise);
+}
+
+/* The promise of the call that an async generator works on */
+static JSObject *js_generator_promise(const JSAsyncGeneratorData *g)
+{
+    return list_empty(&g->queue) ? NULL : js_promise_of(list_entry(g->queue.next, JSAsyncGeneratorRequest, link)->promise);
+}
+
+/* What waits for a promise */
+typedef struct JSWaiter {
+    const JSAsyncFunctionState *state; /* a function that awaits it */
+    int index;                         /* it is that element of Promise.all and the like, else -1 */
+    const char *method;
+} JSWaiter;
+
+/* The promise that is settled with the outcome of `promise`, if only one is; NULL if there is none. */
+static JSObject *js_awaiting(JSObject *promise, JSWaiter *w)
+{
+    static const char *const methods[] = { "all", "allSettled", "any" };
     JSJobEntry *e;
     JSObject *p;
+    int i;
 
-    *waiter = NULL;
-    *index = -1;
+    w->state = NULL;
+    w->index = -1;
     if (promise->u.promise.state != JS_PROMISE_PENDING || !(e = promise->u.promise.u.reactions) || e->next != e)
         return NULL;
     if (e->kind == JS_JOB_AWAIT) {
-        *waiter = js_job_waiter(e);
-        return js_promise_of((*waiter)->resolving_funcs[0]);
+        w->state = &js_job_waiter(e)->func_state;
+        return js_promise_of(js_job_waiter(e)->resolving_funcs[0]);
     }
     if (e->kind != JS_JOB_REACTION)
         return NULL;
-    if (JS_IsObject(e->argv[JR_HANDLER]) && (p = JS_VALUE_GET_OBJ(e->argv[JR_HANDLER]))->class_id == JS_CLASS_C_FUNCTION_DATA) {
-        JSCFunctionDataRecord *r = p->u.c_function_data_record;
+    /* the function for a fulfilment, and that for a rejection, where JR_VALUE is until then */
+    for (i = 0; i < 2; i++) {
+        JSValueConst f = e->argv[i ? JR_VALUE : JR_HANDLER];
+        JSCFunctionDataRecord *r;
 
-        if (r->func != js_promise_all_resolve_element || (r->magic & 3) != 0 || !JS_IsObject(r->data[3]) || JS_VALUE_GET_TAG(r->data[1]) != JS_TAG_INT)
-            return NULL;
-        *index = JS_VALUE_GET_INT(r->data[1]);
-        p = JS_VALUE_GET_OBJ(r->data[3]);
-        return p->class_id == JS_CLASS_PROMISE_RESOLVE_FUNCTION ? js_promise_of(p->u.promise_function_data->promise) : NULL;
+        if (!JS_IsObject(f) || (p = JS_VALUE_GET_OBJ(f))->class_id != JS_CLASS_C_FUNCTION_DATA)
+            continue;
+        r = p->u.c_function_data_record;
+        if (r->func == js_promise_all_resolve_element && JS_VALUE_GET_TAG(r->data[1]) == JS_TAG_INT) {
+            w->index = JS_VALUE_GET_INT(r->data[1]);
+            w->method = methods[r->magic & 3];
+            return js_settled_by(r->data[3]);
+        }
+        if (r->func == js_async_generator_resolve_function && (r->magic & 2) == 0) {
+            const JSAsyncGeneratorData *g = JS_GetOpaque(r->data[0], JS_CLASS_ASYNC_GENERATOR);
+
+            if (!g)
+                return NULL;
+            w->state = &g->func_state;
+            return js_generator_promise(g);
+        }
     }
-    return js_promise_of(e->argv[JR_RESOLVE]);
+    p = js_settled_by(e->argv[JR_HANDLER]);
+    return p ? p : js_promise_of(e->argv[JR_RESOLVE]);
+}
+
+static bool js_resumes_generator(JSValueConst func)
+{
+    return JS_IsObject(func) && JS_VALUE_GET_OBJ(func)->class_id == JS_CLASS_C_FUNCTION_DATA &&
+           JS_VALUE_GET_OBJ(func)->u.c_function_data_record->func == js_async_generator_resolve_function;
 }
 
 /* The functions that V8 leaves out: those of the host, and the builtins that become the call they make */
@@ -226,7 +301,7 @@ static bool js_has_no_site(JSValueConst func)
     if (!JS_IsObject(func))
         return false;
     p = JS_VALUE_GET_OBJ(func);
-    if (p->class_id == JS_CLASS_HOST_FUNCTION)
+    if (p->class_id == JS_CLASS_HOST_FUNCTION || js_resumes_generator(func))
         return true;
     if (p->class_id != JS_CLASS_C_FUNCTION)
         return false;
@@ -276,7 +351,7 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
     } else if (skip && nb > 0) {
         start = 1;
     }
-    esd = js_mallocz_rt(rt, sizeof(*esd) + (min_int(limit, nb - start) + (async ? min_int(limit, 16) : 0)) * sizeof(JSSite));
+    esd = js_mallocz_rt(rt, sizeof(*esd) + (min_int(limit, nb - start) + (async ? min_int(limit, 64) : 0)) * sizeof(JSSite));
     if (!esd)
         return NULL;
     esd->text = JS_UNINITIALIZED;
@@ -308,8 +383,9 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
             s->name = JS_NULL;
         }
         if (b) {
-            if (b->script && js_script_of(b->script)->is_eval && js_is_word(ctx, s->name, "anonymous")) {
-                /* new Function() */
+            if (b->script && js_script_of(b->script)->is_eval &&
+                (!JS_IsString(s->name) || js_string_length(s->name) == 0 || js_is_word(ctx, s->name, "anonymous"))) {
+                /* new Function(), and what has no name in the code of an eval */
                 JS_FreeValue(ctx, s->name);
                 s->name = JS_AtomToString(ctx, JS_ATOM_eval);
             }
@@ -332,35 +408,47 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
             ;
         nb = i;
     }
+    /* the function that goes on with an async generator is the engine's */
+    if (async && nb > 1 && nb < (int)countof(bt) && js_resumes_generator(bt[nb - 1].func))
+        nb--;
     /* only the frame of an async function names its object; that of a builtin leaves the field as it was */
     b = async && nb > 0 && nb < (int)countof(bt) && bt[nb - 1].sf ? js_frame_code(&bt[nb - 1], &pc) : NULL;
 #if QJS_REGVM_RECORD
     if (b)
         regvm_sf_materialize(rt, bt[nb - 1].sf);        /* a frame in the arena has the field only when asked for it */
 #endif
+    /* a handler given to then(): what waits for the promise that then() made */
+    if (async && rt->embed.reaction && !(b && (b->func_kind == JS_FUNC_ASYNC || b->func_kind == JS_FUNC_ASYNC_GENERATOR)))
+        promise = js_promise_of(rt->embed.reaction->argv[JR_RESOLVE]);
     if (b && b->func_kind == JS_FUNC_ASYNC && bt[nb - 1].sf->cur_gc_obj &&
         JS_GC_TYPE(bt[nb - 1].sf->cur_gc_obj) == JS_GC_OBJ_TYPE_ASYNC_FUNCTION)
         promise = js_promise_of(((JSAsyncFunctionData *)bt[nb - 1].sf->cur_gc_obj)->resolving_funcs[0]);
-    for (i = 0; promise != NULL && count < limit && i < 16; i++) {
-        JSAsyncFunctionData *w;
-        int index;
+    if (b && b->func_kind == JS_FUNC_ASYNC_GENERATOR && bt[nb - 1].sf->cur_gc_obj && JS_GC_TYPE(bt[nb - 1].sf->cur_gc_obj) == JS_GC_OBJ_TYPE_JS_OBJECT) {
+        const JSObject *g = container_of(bt[nb - 1].sf->cur_gc_obj, JSObject, header);
+
+        promise = g->class_id == JS_CLASS_ASYNC_GENERATOR && g->u.async_generator_data ? js_generator_promise(g->u.async_generator_data) : NULL;
+    }
+    for (i = 0; promise != NULL && count < limit && i < 64; i++) {
+        JSWaiter w;
         JSSite *s;
 
-        promise = js_awaiting(promise, &w, &index);
-        if (!w && index < 0)
+        promise = js_awaiting(promise, &w);
+        if (!w.state && w.index < 0)
             continue;
         s = &esd->sites[count++];
         s->func = JS_UNDEFINED;
         s->receiver = JS_UNINITIALIZED;
         s->name = JS_NULL;
         s->async = true;
-        s->promise_index = index;
-        if (w) {
-            JSStackFrame *sf = &w->func_state.frame;
+        s->promise_index = w.index;
+        s->promise_method = w.method;
+        if (w.state) {
+            const JSStackFrame *sf = &w.state->frame;
 
             b = js_code_of(sf->cur_func);
             pc = b && sf->cur_pc && sf->cur_pc >= b->regvm_code && sf->cur_pc < b->regvm_code + b->regvm_len ? (int)(sf->cur_pc - b->regvm_code) : -1;
             s->func = js_dup(sf->cur_func);
+            s->receiver = js_dup(w.state->this_val);
             s->name = get_func_name_value(ctx, sf->cur_func);
             if (b)
                 js_site_code(ctx, s, b, pc);
@@ -393,6 +481,21 @@ static uint32_t js_string_length(JSValueConst v)
 static bool js_site_has_name(const JSSite *s)
 {
     return JS_IsString(s->name) && js_string_length(s->name) != 0;
+}
+
+/* A function without a name gets the one that V8 infers. */
+static void js_site_infer(JSContext *ctx, JSSite *s)
+{
+    JSAtom name;
+
+    if (js_site_has_name(s) || !s->bc || (name = js_inferred_name(ctx, s->bc)) == JS_ATOM_NULL)
+        return;
+    JS_FreeValue(ctx, s->name);
+    s->name = JS_AtomToString(ctx, name);
+    if (JS_IsException(s->name)) {
+        js_drop_exception(ctx);
+        s->name = JS_NULL;
+    }
 }
 
 static JSScript *js_site_script(const JSSite *s)
@@ -460,6 +563,8 @@ static void js_put_location(JSContext *ctx, DynBuf *d, JSSite *s)
                 js_put_eval_origin(ctx, d, script);
                 dbuf_putstr(d, ", ");
             }
+            dbuf_putstr(d, "<anonymous>");
+        } else if (JS_IsString(name) && js_string_length(name) == 0) {
             dbuf_putstr(d, "<anonymous>");
         } else {
             js_put_value(ctx, d, name);
@@ -678,13 +783,14 @@ static void js_put_method(JSContext *ctx, DynBuf *d, const JSSite *s)
 
 static void js_put_site(JSContext *ctx, DynBuf *d, JSSite *s)
 {
+    js_site_infer(ctx, s);
     if (s->async)
         dbuf_putstr(d, "async ");
     else if (s->constructor)
         dbuf_putstr(d, "new ");
     if (s->promise_index >= 0)
-        dbuf_putstr(d, "Promise.all (");
-    else if (!s->async && !s->constructor && !js_site_is_toplevel(ctx, s))
+        dbuf_printf(d, "Promise.%s (", s->promise_method);
+    else if (!s->constructor && !js_site_is_toplevel(ctx, s))
         js_put_method(ctx, d, s), dbuf_putstr(d, " (");
     else if (js_site_has_name(s))
         js_put_value(ctx, d, s->name), dbuf_putstr(d, " (");
@@ -843,7 +949,9 @@ static int js_embed_set_error_stack(JSContext *ctx, JSValueConst error, JSValueC
 
     if (!esd) {
         /* a slot that holds something else is not an error's stack */
-        if (!JS_IsUndefined(p->u.object_data))
+        const bool is_trap = js_error_is_trap(error);
+
+        if (!JS_IsUndefined(p->u.object_data) && !is_trap)
             return 0;
         esd = js_mallocz(ctx, sizeof(*esd));
         if (!esd)
@@ -854,6 +962,7 @@ static int js_embed_set_error_stack(JSContext *ctx, JSValueConst error, JSValueC
             js_free_stack_data(ctx->rt, esd);
             return -1;
         }
+        esd->is_trap = is_trap;
         JS_SetOpaqueInternal(old, esd);
         p->u.object_data = old;
     }
@@ -965,6 +1074,43 @@ static int64_t js_chain_start(const char *t, size_t pos)
     return i;
 }
 
+/* "text"(): the value of the literal between double quotes. `pos` is the bracket or the start. */
+static bool js_put_called_string(DynBuf *d, const char *t, size_t end, size_t pos)
+{
+    static const char codes[] = "n\nt\tr\rb\bf\fv\v";
+    size_t i = pos, j = pos;
+    const char *c;
+
+    if (t[pos] == '(') {
+        while (j > 0 && js_is_blank(t[j - 1]))
+            j--;
+        if (j < 2 || (t[j - 1] != '"' && t[j - 1] != '\''))
+            return false;
+        for (i = j - 2; i > 0 && (t[i] != t[j - 1] || t[i - 1] == '\\'); i--)
+            ;
+        if (t[i] != t[j - 1])
+            return false;
+    } else if (t[pos] != '"' && t[pos] != '\'') {
+        return false;
+    } else {
+        for (j = i + 1; j < end && t[j] != t[i]; j++)
+            j += t[j] == '\\';
+        for (j++; j < end && js_is_blank(t[j]); j++)
+            ;
+        if (j >= end || t[j] != '(')
+            return false;
+    }
+    dbuf_putc(d, '"');
+    for (j = i + 1; j < end && t[j] != t[i]; j++) {
+        if (t[j] == '\\' && ++j < end && (c = strchr(codes, t[j])) != NULL && t[j] >= 'a')
+            dbuf_putc(d, c[1]);
+        else
+            dbuf_putc(d, t[j]);
+    }
+    dbuf_putc(d, '"');
+    return true;
+}
+
 /* Prints the expression whose value was called at `pos`: V8 names it in this way. False: it is not one of the simple kinds. */
 static bool js_put_callee(DynBuf *d, const char *t, size_t len, size_t pos)
 {
@@ -974,6 +1120,8 @@ static bool js_put_callee(DynBuf *d, const char *t, size_t len, size_t pos)
 
     if (pos >= len)
         return false;
+    if (js_put_called_string(d, t, end, pos))
+        return true;
     start = js_chain_start(t, pos);
     if (start < 0)
         return false;
@@ -1198,6 +1346,34 @@ static int js_put_chain(DynBuf *d, const char *t, size_t i, size_t end, bool cal
 }
 
 /* Prints the expression that begins at `i`, as V8 does. */
+static int js_put_expression(DynBuf *d, const char *t, size_t i, size_t end, bool callee);
+
+/* [a, 1]: its bracket is at `i`, and `end` is behind the other one */
+static void js_put_array(DynBuf *d, const char *t, size_t i, size_t end)
+{
+    size_t from, k;
+    bool first = true;
+
+    dbuf_putc(d, '[');
+    for (i = js_blanks_after(t, i + 1, end); i < end - 1; i = js_blanks_after(t, k + 1, end)) {
+        for (from = k = i; k < end - 1 && t[k] != ','; k++) {
+            if (t[k] == '(' || t[k] == '[' || t[k] == '{')
+                k = js_skip_brackets(t, k, end - 1) - 1;
+            else if (t[k] == '"' || t[k] == '\'' || t[k] == '`') {
+                const char quote = t[k];
+
+                for (k++; k < end - 1 && t[k] != quote; k++)
+                    k += t[k] == '\\';
+            }
+        }
+        if (!first)
+            dbuf_putc(d, ',');
+        first = false;
+        js_put_expression(d, t, from, js_blanks_before(t, min_int64(k, end - 1)), false);
+    }
+    dbuf_putc(d, ']');
+}
+
 static int js_put_expression(DynBuf *d, const char *t, size_t i, size_t end, bool callee)
 {
     static const char *const joins[] = { "||", "&&", "??" };
@@ -1229,6 +1405,13 @@ static int js_put_expression(DynBuf *d, const char *t, size_t i, size_t end, boo
         if (!js_ends_expression(t, js_blanks_after(t, j, end), end))
             goto other;
         dbuf_putstr(d, js_blanks_after(t, i + 1, end) == j - 1 ? "{}" : "{(intermediate value)}");
+        return JS_SHOWN_NAME;
+    }
+    if (i < end && t[i] == '[') {
+        j = js_skip_brackets(t, i, end);
+        if (!js_ends_expression(t, js_blanks_after(t, j, end), end))
+            goto other;
+        js_put_array(d, t, i, j);
         return JS_SHOWN_NAME;
     }
     kind = js_put_chain(d, t, i, end, callee, &j);
@@ -1484,6 +1667,20 @@ static void js_name_callee(JSContext *ctx, JSObject *error, const JSSite *s, int
 
 /* ---- where a value was thrown ---- */
 
+#if JS_ENABLE_DEBUGGER
+static bool js_is_throw_at(JSRuntime *rt, const JSFunctionBytecode *b, int at);
+#endif
+
+/* The same as the text says, for code that has none: not the end of a `finally` */
+static bool js_place_of_throw(JSRuntime *rt, const JSFunctionBytecode *b, int pc)
+{
+#if JS_ENABLE_DEBUGGER
+    return b->regvm_code != NULL && pc < b->regvm_len && js_is_throw_at(rt, b, pc);
+#else
+    return false;
+#endif
+}
+
 /* The value that was thrown leaves the innermost frame, or meets a handler there. */
 static void js_note_throw(JSContext *ctx)
 {
@@ -1521,8 +1718,15 @@ static void js_note_throw(JSContext *ctx)
         }
     }
     /* a value that is on its way out keeps its place, unless a `throw` took it up again */
-    if (again && !((text = js_code_text(ctx, b, pc, &len, &pos)) != NULL && len - pos > 5 && !memcmp(text + pos, "throw", 5) && !js_is_name_byte(text[pos + 5])))
+    if (again && !((text = js_code_text(ctx, b, pc, &len, &pos)) != NULL ? len - pos > 5 && !memcmp(text + pos, "throw", 5) && !js_is_name_byte(text[pos + 5])
+                                                                        : js_place_of_throw(rt, b, pc)))
         return;
+    if (!esd && e->keep_frames && !again) {
+        js_drop_thrown_sites(rt);
+        e->keep_frames = false; /* nothing in there comes back here */
+        e->thrown_sites = js_capture_sites(ctx, js_stack_limit(ctx), JS_UNDEFINED, false, true);
+        e->keep_frames = true;
+    }
     js_place_free(rt, place);
     if (js_has_baseline(b)) {
         js_code_place(ctx, b, pc, &place->line, &place->col);
@@ -1543,11 +1747,39 @@ static void js_place_in_script(JSContext *ctx, JSObject *script)
     if (esd && esd->place.line > 0 && !esd->place.script && !esd->place.bc) {
         esd->place.script = script;
         esd->place.in_source = true;
+        esd->place.len = ctx->rt->embed.mistake_len;
         js_dup(JS_MKPTR(JS_TAG_OBJECT, script));
     }
 }
 
+/* So does that of a name which another module does not have. Without a place of its own (line 0) it is that of the request. */
+static void js_place_of_request(JSContext *ctx, JSModuleDef *m, int idx, int line, int col, int len)
+{
+    JSErrorStackData *esd = js_stack_data_of(ctx->rt->current_exception);
+
+    if (!esd || !m->script)
+        return;
+    if (line == 0) {
+        line = m->req_module_entries[idx].line;
+        col = m->req_module_entries[idx].column;
+        len = 1;
+    }
+    js_place_free(ctx->rt, &esd->place);
+    memset(&esd->place, 0, sizeof(esd->place));
+    esd->place.line = line;
+    esd->place.col = col;
+    esd->place.len = len;
+    esd->place.in_source = true;
+    esd->place.script = m->script;
+    js_dup(JS_MKPTR(JS_TAG_OBJECT, m->script));
+}
+
 static bool js_give_place(JSContext *ctx, const JSThrowPlace *place, QJSPlace *out);
+
+void JS_SetKeepThrownFrames(JSRuntime *rt, bool on)
+{
+    rt->embed.keep_frames = on;
+}
 
 bool JS_GetThrowPlace(JSContext *ctx, JSValueConst error, QJSPlace *out)
 {
@@ -1559,16 +1791,34 @@ bool JS_GetThrowPlace(JSContext *ctx, JSValueConst error, QJSPlace *out)
     return js_give_place(ctx, esd ? &esd->place : &e->thrown_place, out);
 }
 
+static bool js_first_place(JSContext *ctx, JSErrorStackData *esd, QJSPlace *out);
+
 bool JS_GetErrorPlace(JSContext *ctx, JSValueConst error, QJSPlace *out)
 {
     JSErrorStackData *esd = js_sites_of(ctx, error);
-    JSThrowPlace place = { 0 };
-    uint32_t i;
 
     if (!esd)
         return false;
     if (esd->place.in_source)
         return js_give_place(ctx, &esd->place, out);
+    return js_first_place(ctx, esd, out);
+}
+
+bool JS_GetCurrentPlace(JSContext *ctx, QJSPlace *out)
+{
+    JSErrorStackData *esd = js_capture_sites(ctx, 10, JS_UNDEFINED, false, false);
+    bool ok = esd && js_first_place(ctx, esd, out);
+
+    if (esd)
+        js_free_stack_data(ctx->rt, esd);
+    return ok;
+}
+
+static bool js_first_place(JSContext *ctx, JSErrorStackData *esd, QJSPlace *out)
+{
+    JSThrowPlace place = { 0 };
+    uint32_t i;
+
     for (i = 0; i < esd->count; i++) {
         JSSite *s = &esd->sites[i];
 
@@ -1611,9 +1861,11 @@ static bool js_give_place(JSContext *ctx, const JSThrowPlace *place, QJSPlace *o
     out->source_line = JS_UNDEFINED;
     if ((text = js_script_text(s, &len)) != NULL) {
         for (start = 0, n = s->line_offset + 1; n < line && start < len; start++)
-            n += text[start] == '\n';
-        for (end = start; end < len && text[end] != '\n' && text[end] != '\r'; end++)
+            n += js_line_ends_at((const uint8_t *)text, (const uint8_t *)text + start);
+        for (end = start; end < len && text[end] != '\r' && !js_line_ends_at((const uint8_t *)text, (const uint8_t *)text + end); end++)
             ;
+        if (end < len && ((uint8_t)text[end] & 0xfe) == 0xa8)
+            end -= 2;                   /* U+2028 and U+2029 */
         if (n == line) {
             out->source_line = JS_NewStringLen(ctx, text + start, end - start);
             if (JS_IsException(out->source_line)) {
@@ -1621,10 +1873,44 @@ static bool js_give_place(JSContext *ctx, const JSThrowPlace *place, QJSPlace *o
                 out->source_line = JS_UNDEFINED;
             }
             /* a word that is a mistake is marked as a whole */
-            i = start + js_utf16_offset(text + start, end - start, max_int(0, out->start_column - (n == s->line_offset + 1 ? s->column_offset : 0)));
+            const int before = n == s->line_offset + 1 ? s->column_offset : 0;  /* what stands before the text in its first line */
+
+            i = max_int(0, out->start_column - before);
+            if (place->in_source) {     /* the parser counts bytes */
+                i = min_int(i, (int)(end - start));
+                out->start_column = before + (int)js_utf16_units(text + start, i);
+                out->end_column = out->start_column + 1;
+            } else {
+                i = js_utf16_offset(text + start, end - start, i);
+            }
+            i += start;
             for (n = 0; place->in_source && i + n < end && js_is_name_byte(text[i + n]); n++)
                 ;
-            if (n > 1)
+            if (place->in_source && place->len >= 0 && (text[i] != '/' || text[i + 1] == '*'))      /* the end of the source has nothing to mark */
+                n = min_int(place->len, (int)(end - i));
+            if (place->in_source && n == 0 && i < end && text[i] == '/') {     /* and so is a regular expression */
+                bool in_class = false;
+
+                for (n = 1; i + n < end && (in_class || text[i + n] != '/'); n++) {
+                    if (text[i + n] == '\\' && i + n + 1 < end)
+                        n++;
+                    else if (text[i + n] == '[' || text[i + n] == ']')
+                        in_class = text[i + n] == '[';
+                }
+                if (i + n < end) {      /* if it has an end; one with wrong flags is no such word either */
+                    const char *flags = text + i + ++n;
+                    int k, m = 0;
+
+                    while (i + n < end && js_is_name_byte(text[i + n]))
+                        n++, m++;
+                    for (k = 0; k < m; k++)
+                        if (!strchr("dgimsuvy", flags[k]) || memchr(flags, flags[k], k))
+                            n = 1;
+                } else {
+                    n = 1;
+                }
+            }
+            if (n > 1 || (place->in_source && place->len == 0))
                 out->end_column = out->start_column + (int)js_utf16_units(text + i, n);
         }
     }
@@ -1661,12 +1947,15 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val, JSValueConst
     JSEmbedRT *e = &rt->embed;
     JSErrorStackData *esd;
     JSValue pending, obj;
-    const bool kept = can_store_error_stack(error_val), waits = e->place_waits;
+    const bool waits = e->place_waits;
+    /* an error whose frames are taken once more keeps the new ones in the same way */
+    const bool again = (backtrace_flags & JS_BACKTRACE_FLAG_FILTER_FUNC) && JS_IsObject(error_val) && JS_VALUE_GET_OBJ(error_val)->class_id == JS_CLASS_ERROR && js_has_error_stack(JS_VALUE_GET_OBJ(error_val));
+    const bool kept = again || can_store_error_stack(error_val);
 
     if (kept || (backtrace_flags & JS_BACKTRACE_FLAG_FILTER_FUNC) || can_add_backtrace(error_val)) {
         pending = JS_GetException(ctx); /* an error of the allocations here must not take its place */
         esd = js_capture_sites(ctx, js_stack_limit(ctx), filter_func, (backtrace_flags & JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL) != 0, true);
-        if (esd && kept && !(backtrace_flags & JS_BACKTRACE_FLAG_FILTER_FUNC)) {
+        if (esd && kept && (again || !(backtrace_flags & JS_BACKTRACE_FLAG_FILTER_FUNC))) {
             if (e->unnamed == JS_VALUE_GET_OBJ(error_val) && esd->count > 0 && !esd->in_builtin)
                 js_name_callee(ctx, e->unnamed, &esd->sites[0], e->unnamed_kind);
             if (e->unnamed == JS_VALUE_GET_OBJ(error_val) && e->unnamed_kind == 3 && esd->count > 1) {
@@ -1682,8 +1971,13 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val, JSValueConst
             if (JS_IsException(obj)) {
                 js_free_stack_data(rt, esd);
             } else {
+                JSValue old = JS_VALUE_GET_OBJ(error_val)->u.object_data;
+
+                esd->is_trap = js_error_is_trap(error_val);
+
                 JS_SetOpaqueInternal(obj, esd);
                 JS_VALUE_GET_OBJ(error_val)->u.object_data = obj;
+                JS_FreeValue(ctx, old);
             }
         } else if (esd) {
             obj = js_make_stack(ctx, esd, error_val);
@@ -1739,6 +2033,7 @@ static int js_give_frames(JSContext *ctx, JSErrorStackData *esd, QJSFrame **out)
         JSScript *script = js_site_script(s);
 
         js_site_resolve(ctx, s);
+        js_site_infer(ctx, s);
         f[i].function_name = js_site_has_name(s) ? js_dup(s->name) : JS_UNDEFINED;
         f[i].script_name = script ? js_dup(script->name) : s->bc ? JS_AtomToString(ctx, s->bc->filename) : JS_UNDEFINED;
         f[i].source_url = script ? js_dup(script->source_url) : JS_UNDEFINED;
@@ -1773,6 +2068,10 @@ int JS_CaptureFrames(JSContext *ctx, int max, QJSFrame **out)
 int JS_GetErrorFrames(JSContext *ctx, JSValueConst error, QJSFrame **out)
 {
     JSErrorStackData *esd = js_sites_of(ctx, error);
+    JSEmbedRT *e = &ctx->rt->embed;
+
+    if (!esd && e->thrown_sites && js_same_value(ctx, e->thrown, error))
+        esd = e->thrown_sites;
 
     *out = NULL;
     return esd ? js_give_frames(ctx, esd, out) : 0;
@@ -1792,12 +2091,15 @@ void JS_FreeFrames(JSContext *ctx, QJSFrame *frames, int n)
 
 int JS_CaptureStackTrace(JSContext *ctx, JSValueConst obj)
 {
+    const bool pending = JS_HasException(ctx);
+
     if (!JS_IsObject(obj)) {
         JS_ThrowTypeErrorNotAnObject(ctx);
         return -1;
     }
-    build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, JS_BACKTRACE_FLAG_FILTER_FUNC);
-    return JS_HasException(ctx) ? -1 : 0;
+    /* an error keeps its frames, and its text is made when somebody reads it */
+    build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, can_store_error_stack(obj) ? 0 : JS_BACKTRACE_FLAG_FILTER_FUNC);
+    return JS_HasException(ctx) && !pending ? -1 : 0;
 }
 
 void JS_SetStackTraceLimit(JSContext *ctx, int limit)
@@ -1868,6 +2170,7 @@ static JSValue js_callsite_get(JSContext *ctx, JSValueConst this_val, int argc, 
     case JS_SITE_FUNCTION:
         return s->bc && !s->bc->is_strict_mode ? js_dup(s->func) : JS_UNDEFINED;
     case JS_SITE_NAME:
+        js_site_infer(ctx, s);
         return js_site_has_name(s) ? js_dup(s->name) : JS_NULL;
     case JS_SITE_POSITION:
         if (!s->bc || (int)s->key < 0 || !(text = js_code_text(ctx, s->bc, s->key, &len, &pos)))
@@ -1878,6 +2181,8 @@ static JSValue js_callsite_get(JSContext *ctx, JSValueConst this_val, int argc, 
     case JS_SITE_ORIGIN:
         if (!script || !script->is_eval)
             return JS_UNDEFINED;
+        if (JS_IsString(script->source_url) && js_string_length(script->source_url) != 0)
+            return js_dup(script->source_url);
         js_dbuf_init(ctx, &d);
         js_put_eval_origin(ctx, &d, script);
         return js_dbuf_string(ctx, &d);

@@ -338,6 +338,8 @@ typedef enum QJSKind {
 } QJSKind;
 /* Not a safepoint. */
 JS_EXTERN QJSKind JS_GetKind(JSValueConst v);
+/* False for a plain object and for one of the host's; also for no object. */
+JS_EXTERN bool JS_HasOwnClass(JSValueConst v);
 
 /* The context whose function made the object. Not a safepoint. */
 JS_EXTERN JSContext *JS_GetObjectContext(JSValueConst obj);
@@ -468,6 +470,10 @@ typedef struct QJSScriptInfo {     /* borrowed, valid while the script lives */
     uint32_t host_hash;
     bool is_module;
 } QJSScriptInfo;
+/* As JS_ReadObject for the bytecode of a script that comes without its text. Its
+   functions belong to a script of their own, called `name`. */
+JS_EXTERN JSValue JS_ReadScript(JSContext *ctx, const uint8_t *data, size_t len,
+                                int flags, const char *name);
 /* Of a script, module, or function. False if it has none. Not a safepoint. */
 JS_EXTERN bool JS_GetScriptInfo(JSContext *ctx, JSValueConst v,
                                 QJSScriptInfo *out);
@@ -502,6 +508,11 @@ typedef struct QJSModuleRequest {  /* borrowed from the module */
 } QJSModuleRequest;
 JS_EXTERN int JS_ModuleRequestCount(JSModuleDef *m);
 JS_EXTERN void JS_GetModuleRequest(JSModuleDef *m, int i, QJSModuleRequest *out);
+
+/* What a request with the phase 0 gives. The resolve hook calls this and returns
+   the module that asks. */
+JS_EXTERN void JS_SetModuleRequestSource(JSContext *ctx, JSModuleDef *m, int i,
+                                         JSValueConst source);
 
 /* Returns the module for a request, or NULL with an exception. */
 typedef JSModuleDef *QJSResolveHook(JSContext *ctx, JSModuleDef *referrer,
@@ -552,6 +563,17 @@ JS_EXTERN void JS_SetFinalizerQueue(JSRuntime *rt, QJSJobQueue *q,
 JS_EXTERN int JS_QueryObjects(JSContext *ctx,
                               bool (*wanted)(void *opaque, JSValueConst obj),
                               void *opaque, JSValue **out);
+/* For a debugger that comes later than the code: compiles a script again, with a
+   call of the trace handler at each statement, and gives the new code to those
+   of its functions in `ctx` that do not run now. False: it has none, or
+   no text. Else the places as JSDebugScript has them, in lists that free()
+   releases. Runs a full collection. */
+typedef struct QJSScriptStops {
+    int *stops, *functions;
+    int stop_count, function_count;
+} QJSScriptStops;
+JS_EXTERN bool JS_AddScriptStops(JSContext *ctx, int script_id,
+                                 QJSScriptStops *out);
 /* Calls func with no arguments, in its own context. */
 JS_EXTERN int JS_EnqueueFunction(JSContext *ctx, QJSJobQueue *q,
                                  JSValueConst func);
@@ -629,6 +651,11 @@ typedef struct QJSPlace {
 } QJSPlace;
 JS_EXTERN bool JS_GetThrowPlace(JSContext *ctx, JSValueConst error,
                                 QJSPlace *out);
+/* From now on keep the frames of a throw of any value, for JS_GetErrorFrames():
+   an error has its own. It costs time at every such throw. */
+JS_EXTERN void JS_SetKeepThrownFrames(JSRuntime *rt, bool on);
+/* The place where the code that runs now is. */
+JS_EXTERN bool JS_GetCurrentPlace(JSContext *ctx, QJSPlace *out);
 /* The place of the first frame that the error has, or that
    Error.captureStackTrace() gave the object. */
 JS_EXTERN bool JS_GetErrorPlace(JSContext *ctx, JSValueConst error,
@@ -657,6 +684,12 @@ JS_EXTERN void JS_RequestInterrupt(JSRuntime *rt,
    next check, on entry to JS too, as an exception that JS cannot catch; with no
    JS running the request waits. It wakes Atomics.wait. */
 JS_EXTERN void JS_TerminateExecution(JSRuntime *rt);
+/* Runtimes made from now on list their compiled code in `dir`/perf-PID.map, which
+   the program `perf` reads. `dir` is kept. NULL: no more. */
+JS_EXTERN void JS_SetJITPerfMap(const char *dir);
+/* Whether the parser takes V8's `%Name(...)`. Only what programs for V8 use as hints or
+   to look at a value is there; for all runtimes, for what is compiled from now on. */
+JS_EXTERN void JS_SetNativesSyntax(bool on);
 /* True while a termination is raised, not for a request. It stays raised when
    JS_GetException takes the exception: every return from the host into JS throws
    it again, and no JS starts, until one of the two calls below. */
@@ -846,6 +879,11 @@ JS_EXTERN int JS_DetachGlobalObject(JSContext *ctx);
    has no shared memories yet, so it always throws. */
 JS_EXTERN JSValue JS_NewWasmMemoryObject(JSContext *ctx, QJSStore *s,
                                          int64_t maximum_pages, bool memory64);
+/* What WebAssembly.compileStreaming and .instantiateStreaming do once they have
+   all bytes: a promise. */
+JS_EXTERN JSValue JS_WasmFromStream(JSContext *ctx, bool instantiate,
+                                    JSValueConst bytes, JSValueConst imports,
+                                    JSValueConst options);
 /* For a WebAssembly.Memory; false for anything else. Not a safepoint. */
 JS_EXTERN bool JS_GetWasmMemoryInfo(JSValueConst memory, int64_t *maximum_pages,
                                     bool *memory64);

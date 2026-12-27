@@ -1001,6 +1001,9 @@ typedef struct JSDebugScript {
                              trace handler is called, in the order they were
                              parsed, which is not always that of the text */
     int stop_count;
+    const int *functions; /* line and column of the beginning and of the '}' of
+                             each function that has one */
+    int function_count;
 } JSDebugScript;
 
 /* Called for each source that is parsed while a trace handler is installed,
@@ -1016,6 +1019,12 @@ JS_EXTERN void JS_SetDebugParseHandler(JSContext *ctx, JSDebugParseFunc *cb,
    EvalError in its place. What the code does by itself is not looked at.
    Frees `code`. */
 JS_EXTERN JSValue JS_EvalFunctionWithoutCalls(JSContext *ctx, JSValue code);
+#if defined(QJS_EMBED) && QJS_EMBED
+/* An expression without mistakes in it, evaluated for a debugger that must not change anything (throwOnSideEffect): calls of builtins that only
+   read, or that change what the expression itself made. Everything else throws an EvalError. `only_reads` says of a piece of source that it has no
+   call, store or statement. */
+JS_EXTERN JSValue JS_EvalQuietly(JSContext *ctx, const char *text, bool (*only_reads)(const char *text));
+#endif
 
 /* Debug API: Get local variables in stack frames */
 typedef struct JSDebugLocalVar {

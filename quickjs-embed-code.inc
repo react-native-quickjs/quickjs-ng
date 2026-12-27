@@ -119,6 +119,26 @@ static void js_magic_comments(JSContext *ctx, const char *text, size_t len, JSVa
         *map_url = JS_UNDEFINED;
 }
 
+/* The lexer is at the comment `p`. */
+static void js_note_magic(JSContext *ctx, const char *p, const char *end)
+{
+    JSScript *s = ctx->rt->embed.magic;
+    JSValue url, map;
+    const char *q;
+
+    for (q = p; q < end && *q != '\n' && *q != '\r'; q++)
+        ;
+    js_magic_comments(ctx, p, q - p, &url, &map);
+    if (!JS_IsUndefined(url)) {
+        JS_FreeValue(ctx, s->source_url);
+        s->source_url = url;
+    }
+    if (!JS_IsUndefined(map)) {
+        JS_FreeValue(ctx, s->source_map_url);
+        s->source_map_url = map;
+    }
+}
+
 /* Makes the text that a script and its functions share. `before` and `after` are put around the host's: then it is a copy. */
 static JSSourceText *js_embed_text(JSContext *ctx, const QJSSource *src, const char *before, const char *after)
 {
@@ -182,7 +202,7 @@ static JSObject *js_new_script(JSContext *ctx, JSSourceText *text, JSValueConst 
     s->obj = p;
     s->id = ++rt->embed.last_script_id;
     s->name = js_dup(name);
-    s->source_url = s->source_map_url = s->host_data = s->eval_name = JS_UNDEFINED;
+    s->source_url = s->source_map_url = s->host_data = s->eval_name = s->import_name = JS_UNDEFINED;
     s->text = text;
     s->ascii = !text || !js_has_high_byte(text->buf, text->len);
     if (JS_IsString(name) || JS_IsNumber(name))
@@ -373,6 +393,7 @@ static JSObject *js_embed_eval_script(JSContext *ctx, const char *text, size_t l
     s->eval_name = name;
     s->eval_place = place;
     s->is_eval = true;
+    s->import_name = js_dup(js_script_of(from)->is_eval ? js_script_of(from)->import_name : js_script_of(from)->name);
     s->module = js_script_of(from)->module;
     s->host_data = js_dup(js_script_of(from)->host_data);
     js_magic_comments(ctx, text, len, &s->source_url, &s->source_map_url);
@@ -495,7 +516,7 @@ static uint8_t *js_write_code(JSContext *ctx, size_t *plen, JSValueConst v)
         for (i = 0; i < m->req_module_entries_count; i++) {
             JSReqModuleEntry *rme = &m->req_module_entries[i];
 
-            dbuf_put_u32(&d, rme->position);
+            dbuf_put_u32(&d, rme->position | (uint32_t)rme->source_phase << 31);
             dbuf_put_u32(&d, rme->line);
             dbuf_put_u32(&d, rme->column);
             dbuf_put_u32(&d, rme->attribute_count);
@@ -552,7 +573,8 @@ static int js_read_requests(JSContext *ctx, JSModuleDef *m, const uint8_t *p, co
 
         if (end - p < 16)
             return -1;
-        rme->position = get_u32(p);
+        rme->position = get_u32(p) & INT32_MAX;
+        rme->source_phase = get_u32(p) >> 31;
         rme->line = get_u32(p + 4);
         rme->column = get_u32(p + 8);
         n = get_u32(p + 12);
@@ -629,6 +651,25 @@ static JSValue js_read_code(JSContext *ctx, JSObject *obj, const uint8_t *data, 
 
 /* ---- compiling ---- */
 
+JSValue JS_ReadScript(JSContext *ctx, const uint8_t *data, size_t len, int flags, const char *name)
+{
+    JSEmbedRT *e = &ctx->rt->embed;
+    JSObject *cur = e->cur_script, *p;
+    JSValue v = JS_NewString(ctx, name);
+
+    if (JS_IsException(v))
+        return v;
+    p = js_new_script(ctx, NULL, v);
+    JS_FreeValue(ctx, v);
+    if (!p)
+        return JS_EXCEPTION;
+    e->cur_script = p;
+    v = JS_ReadObject(ctx, data, len, flags);
+    e->cur_script = cur;
+    JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
+    return v;
+}
+
 /* What a module asks for, as the host sees it. The positions so far are in bytes. */
 static int js_make_requests(JSContext *ctx, JSModuleDef *m, bool compiled)
 {
@@ -682,7 +723,7 @@ static JSValue js_embed_compile(JSContext *ctx, JSObject *obj, QJSCode *code, in
     JSValue v = JS_UNINITIALIZED;
     const char *filename;
 
-    if (js_embed_may_run(ctx))
+    if (js_embed_may_compile(ctx))
         return JS_EXCEPTION;
     if (code) {
         v = js_read_code(ctx, obj, code->data, code->len, kind);
@@ -698,9 +739,28 @@ static JSValue js_embed_compile(JSContext *ctx, JSObject *obj, QJSCode *code, in
         e->column = column;
         e->hashbang = kind == JS_CODE_FUNCTION && !strncmp(s->text->buf + s->skip, "#!", 2) ? s->skip : 0;
         e->text = s->text;
+        /* what was found so far can be in a string */
+        if (JS_IsString(s->source_url) || JS_IsString(s->source_map_url)) {
+            JSValue url, map;
+
+            js_magic_comments(ctx, s->text->buf, s->text->len, &url, &map);
+            if (JS_IsString(url)) {
+                JS_FreeValue(ctx, s->source_url);
+                s->source_url = JS_UNDEFINED;
+                e->magic = s;
+            }
+            if (JS_IsString(map)) {
+                JS_FreeValue(ctx, s->source_map_url);
+                s->source_map_url = JS_UNDEFINED;
+                e->magic = s;
+            }
+            JS_FreeValue(ctx, url);
+            JS_FreeValue(ctx, map);
+        }
         v = JS_EvalInternal(ctx, ctx->global_obj, s->text->buf, s->text->len, filename, line,
                             (flags & ~JS_EVAL_TYPE_MASK) | (kind == JS_CODE_MODULE ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL) | JS_EVAL_FLAG_COMPILE_ONLY, -1);
         e->text = text;
+        e->magic = NULL;
         e->next_script = NULL;
         e->column = 0;
         e->hashbang = 0;
@@ -936,7 +996,7 @@ void JS_SetImportHooks(JSRuntime *rt, QJSImportHook *import, QJSImportMetaHook *
     rt->embed.import_opaque = opaque;
 }
 
-static JSValue js_embed_import(JSContext *ctx, JSValueConst specifier, JSValueConst attributes)
+static JSValue js_embed_import(JSContext *ctx, JSValueConst specifier, int phase, JSValueConst attributes)
 {
     JSEmbedRT *e = &ctx->rt->embed;
     JSObject *p = js_running_script(ctx);
@@ -948,10 +1008,12 @@ static JSValue js_embed_import(JSContext *ctx, JSValueConst specifier, JSValueCo
     info.name = info.source_url = info.source_map_url = info.host_data = JS_UNDEFINED;
     if (p) {
         js_script_info(js_script_of(p), &info);
+        if (js_script_of(p)->is_eval)
+            info.name = js_script_of(p)->import_name;
         js_dup(JS_MKPTR(JS_TAG_OBJECT, p));
     }
     js_host_enter(ctx, &saved);
-    ret = e->import_hook(ctx, &info, specifier, 1, attributes, e->import_opaque);
+    ret = e->import_hook(ctx, &info, specifier, phase, attributes, e->import_opaque);
     js_host_leave(ctx, &saved);
     if (JS_IsException(ret))
         js_host_failed(ctx);
@@ -1041,12 +1103,20 @@ void JS_GetModuleRequest(JSModuleDef *m, int i, QJSModuleRequest *out)
     JSReqModuleEntry *rme = &m->req_module_entries[i];
 
     out->specifier = rme->specifier;
-    out->phase = 1;
+    out->phase = !rme->source_phase;
     out->n_attributes = rme->attribute_count / 2;
     out->attributes = rme->attribute_list;
     out->position = rme->position;
     out->line = rme->line;
     out->column = rme->column;
+}
+
+void JS_SetModuleRequestSource(JSContext *ctx, JSModuleDef *m, int i, JSValueConst source)
+{
+    JSReqModuleEntry *rme = &m->req_module_entries[i];
+
+    JS_FreeValue(ctx, rme->source);
+    rme->source = js_dup(source);
 }
 
 static int js_embed_resolve(JSContext *ctx, JSModuleDef *m, QJSResolveHook *resolve, void *opaque)
@@ -1071,6 +1141,8 @@ static int js_embed_resolve(JSContext *ctx, JSModuleDef *m, QJSResolveHook *reso
                 JS_ThrowReferenceError(ctx, "a module was not found");
             goto fail;
         }
+        if (m->req_module_entries[i].source_phase)
+            continue;
         m->req_module_entries[i].module = m1;
         if (js_embed_resolve(ctx, m1, resolve, opaque))
             goto fail;
@@ -1083,7 +1155,7 @@ fail:
 
 int JS_LinkModule(JSContext *ctx, JSModuleDef *m, QJSResolveHook *resolve, void *opaque)
 {
-    if (js_embed_may_run(ctx))
+    if (js_embed_may_compile(ctx))
         return -1;
     if (m->status != JS_MODULE_STATUS_UNLINKED)
         return 0;

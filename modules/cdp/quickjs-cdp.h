@@ -107,6 +107,10 @@ typedef char *QJSCDPUrlFunc(void *opaque, const char *name);
 void qjs_cdp_follow_scripts(
     QJSCDPAgent *agent, QJSCDPUrlFunc *url, void *opaque);
 
+/* With qjs_cdp_follow_scripts(): scripts may have come from saved code, which is
+   not parsed. The frontend hears of them now, if it wants to. */
+void qjs_cdp_scripts_read(QJSCDPAgent *agent);
+
 /* Tells the agent which execution context it is speaking for. The embedder
    assigns the id, and a Runtime.evaluate naming an unknown context is refused
    rather than run in this one. This is the id of the first context;

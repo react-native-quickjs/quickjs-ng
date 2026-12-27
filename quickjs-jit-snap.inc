@@ -2288,12 +2288,16 @@ static void js_jit_drop_job(JSJit *J, JSJitJob *job)
 
 static void js_jit_perf_note(JSJit *J, const void *code, uint32_t len, const char *kind, JSFunctionBytecode *b, uint32_t pc)
 {
-    char name[64];
+    char name[64], file[1024];
 
     if (J->perf == NULL)
         return;
-    fprintf(J->perf, "%lx %x %s:%s:%d@%u\n", (unsigned long)(uintptr_t)code, len, kind,
-            JS_AtomGetStrRT(J->rt, name, sizeof(name), b->func_name), b->line_num, pc);
+    /* as V8 writes them, which is what the tools around perf look for: ^ baseline, * optimized, ~ interpreted */
+    fprintf(J->perf, "%lx %x JS:%s%s %s:%d:%d\n", (unsigned long)(uintptr_t)code, len,
+            !strcmp(kind, "base") ? "^" : !strcmp(kind, "bytecode") ? "~" : "*'",
+            JS_AtomGetStrRT(J->rt, name, sizeof(name), b->func_name),
+            JS_AtomGetStrRT(J->rt, file, sizeof(file), b->filename), b->line_num, b->col_num);
+    (void)pc;
     fflush(J->perf);
 }
 
