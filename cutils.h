@@ -73,8 +73,6 @@ extern "C" {
 #include <errno.h>
 #include <sys/auxv.h>
 #include <sys/syscall.h>
-#elif defined(__APPLE__)
-#include <sys/random.h>
 #endif
 
 #if defined(__sun)
@@ -1895,7 +1893,10 @@ static inline void js__random_bytes(void *buf, size_t len)
         else if (k == 0 || errno != EINTR)
             break;
     }
-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__wasi__) || defined(EMSCRIPTEN)
+#elif defined(__APPLE__)            /* iOS has no header for getentropy */
+    arc4random_buf(p, len);
+    n = len;
+#elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__wasi__) || defined(EMSCRIPTEN)
     while (n < len) {
         size_t k = len - n < 256 ? len - n : 256;       /* it gives no more at once */
 
