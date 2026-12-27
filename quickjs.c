@@ -3638,8 +3638,8 @@ static int check_function(JSContext *ctx, JSValueConst obj);
 #if defined(Y_OFF) || defined(Y_NOFREE)
 #define Y_NEGCHK(v) 0
 #else
-/* -1 is an old object in the table of a collection in pieces */
-#define Y_NEGCHK(v) (__builtin_expect(JS_VALUE_HAS_REF_COUNT(v) && (int)JS_REF_COUNT(JS_VALUE_GET_PTR(v)) < -1, 0))
+/* Nothing is to be done for a count below zero, except for an object in the table of a collection in pieces, which has -1 when it lost its last reference */
+#define Y_NEGCHK(v) (__builtin_expect(JS_VALUE_HAS_REF_COUNT(v) && (int)JS_REF_COUNT(JS_VALUE_GET_PTR(v)) < 0 && !JS_GC_ENROLLED(JS_VALUE_GET_PTR(v)), 0))
 #endif
 static void js_free_value_rt_slow(JSRuntime *rt, JSValue v);
 /* quickjs-gcpiece.inc: what the collection in pieces is at */
@@ -15721,12 +15721,13 @@ static inline __attribute__((always_inline)) int free_tree_child(JSRuntime *rt, 
 static void free_tree_at(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc)
 {
     JSFreeNode stk[JS_TREE_STACK];
-    int sp = 0, left = rt->gcp.on && rt->drc_in_reconcile ? 64 : INT_MAX;
+    const bool pieces = rt->gcp.on && rt->drc_in_reconcile;     /* else it is all freed now: nobody would come back for the rest */
+    int sp = 0, left = 64;
 
     for (;;) {
         if (unlikely(--left == 0)) {
             left = 64;
-            if (rt->gcp.on && gcp_over(rt) && gcp_tree_wait(rt, stk, sp, p, k))
+            if (pieces && gcp_over(rt) && gcp_tree_wait(rt, stk, sp, p, k))
                 return;                     /* the rest in a later piece */
         }
         JSShape *sh = p->shape;
@@ -15770,7 +15771,7 @@ static void free_tree_at(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc)
 #endif
                     if (unlikely(sp >= JS_TREE_PAUSE) && k != from)
                         break;              /* each visit gets on by one at least: all that wait may be such arrays */
-                    if (unlikely((k & 1023) == 0) && k != from && left != INT_MAX && gcp_over(rt) && gcp_tree_wait(rt, stk, sp, p, k))
+                    if (unlikely((k & 1023) == 0) && k != from && pieces && gcp_over(rt) && gcp_tree_wait(rt, stk, sp, p, k))
                         return;
                     if (k + 6 < m && JS_VALUE_HAS_REF_COUNT(e[k + 6]))
                         __builtin_prefetch(js_rc(JS_VALUE_GET_PTR(e[k + 6])), 1, 3);
