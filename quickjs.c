@@ -7186,10 +7186,12 @@ static void y_nursery_free(JSRuntime *rt)
         gone = (YChunk *)c->scan;
         if (c->live)
             memset(Y_OCC_OF(c), 0, sizeof(YOcc));
+        /* Nothing of the cells may be left: the next runtime counts its epochs from the start too, and would take an old cell for one of its own.
+           Linux gets the memory back and gives a zeroed page when the chunk is used again; another system may give the page with what was in it. */
 #if JS_HAVE_MMAP && defined(__linux__)
-        /* The system gets the memory back, and gives a zeroed page when the chunk is used again. Another system may keep what was in it: the
-           fields that count are cleared below in any case. */
         madvise(c, y_chunk_sz, MADV_DONTNEED);
+#else
+        memset((uint8_t *)c + 64, 0, y_chunk_sz - 64);
 #endif
         c->live = 0; c->ymode = 0; c->rec = 0;
         c->nur = NULL;
@@ -14955,7 +14957,7 @@ typedef struct JSLazyHost {
 static JSLazyHost *js_lazy_host(JSProperty *pr);
 static int js_make_lazy_host(JSContext *ctx, JSObject *p, JSAtom prop, JSLazyHost *l);
 static int js_native_data_flags(JSObject *getter);
-static int js_native_data_read_only(JSContext *ctx, JSObject *p, JSAtom prop);
+static int js_native_data_define(JSContext *ctx, JSObject *p, JSAtom prop, JSValueConst val, int *pflags);
 #endif
 #if QJS_EMBED
 #define JS_TEXT_THIS_TWICE "Super constructor may only be called once"
@@ -25609,6 +25611,16 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
             assert(prs != NULL);
         }
         /* property already exists */
+#if QJS_EMBED
+        if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && js_native_data_flags(JS_PR_GS(pr).getter) >= 0) {
+            res = js_native_data_define(ctx, p, prop, val, &flags);
+            if (res == 0)
+                goto not_configurable;
+            if (res != 2)
+                return res;
+            prs = find_own_property(&pr, p, prop);
+        } else
+#endif
         if (!check_define_prop_flags(prs->flags, flags)) {
         not_configurable:
             return js_refuse(ctx, flags, "property is not configurable", "Cannot redefine property: {b}", JS_UNDEFINED, prop);
@@ -25620,18 +25632,6 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
                 return -1;
             goto redo_prop_update;
         }
-
-#if QJS_EMBED
-        /* the host's data property that only becomes read-only, as when its object is frozen, keeps its function */
-        if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && (flags & JS_PROP_HAS_WRITABLE) &&
-            !(flags & (JS_PROP_WRITABLE | JS_PROP_HAS_VALUE | JS_PROP_HAS_GET | JS_PROP_HAS_SET)) &&
-            js_native_data_flags(JS_PR_GS(pr).getter) >= 0) {
-            if (js_native_data_read_only(ctx, p, prop))
-                return -1;
-            flags &= ~JS_PROP_HAS_WRITABLE;
-            goto redo_prop_update;
-        }
-#endif
 
         if (flags & (JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE |
                      JS_PROP_HAS_GET | JS_PROP_HAS_SET)) {
@@ -36823,10 +36823,13 @@ typedef struct JSLookEntry {
 #define JS_LOOK_BITS 11
 #define JS_LOOK_MAX_DEPTH 32
 
-/* Both are products, whose upper bits depend on all of what went in; the lower ones are the same for many shapes. */
+#define JS_LOOK_NAME 2654435761u
+
+/* Both are products, whose upper bits depend on all of what went in; the lower ones are the same for many shapes. Compiled code finds the entry
+   without a call and has to come to the same one (slot_looked). */
 static inline uint32_t js_look_slot(JSShape *sh, JSAtom atom)
 {
-    return (sh->hash ^ (uint32_t)atom * 2654435761u) >> (32 - JS_LOOK_BITS);
+    return (sh->hash ^ (uint32_t)atom * JS_LOOK_NAME) >> (32 - JS_LOOK_BITS);
 }
 
 /* Can the name be that of an element of a typed array, which answers for all numbers in their usual form? Never false for one that is. */
@@ -60738,7 +60741,7 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
             /* function returned */
             js_promise_settle(ctx, s->resolving_funcs[0], value, false);
             JS_FreeValue(ctx, value);
-            /* a closure that is still used holds the frame as long as its variables are in there, and with it every other local */
+            /* a closure that is still used holds the frame while its variables are in there, and with it every other local */
             js_async_function_terminate(ctx->rt, s);
         } else {
             JSValue promise;
@@ -110518,8 +110521,8 @@ static int js_object_seal_shape(JSContext *ctx, JSObject *p, int freeze_flag)
             JS_AtomGetKind(ctx, pr[i].atom) == JS_ATOM_KIND_PRIVATE)
             return 0;
 #if QJS_EMBED
-        if ((pr[i].flags & JS_PROP_TMASK) == JS_PROP_GETSET && js_native_data_flags(JS_PR_GS(&p->prop[i]).getter) >= 0)
-            return 0; /* its flags are not in the shape */
+        if (freeze_flag && (pr[i].flags & JS_PROP_TMASK) == JS_PROP_GETSET && js_native_data_flags(JS_PR_GS(&p->prop[i]).getter) >= 0)
+            return 0;                   /* the host's data: its function says whether it can be written */
 #endif
         change |= pr[i].flags ^ SEAL_FLAGS(pr[i].flags);
         h = shape_hash(h, pr[i].atom, SEAL_FLAGS(pr[i].flags));
@@ -110655,10 +110658,19 @@ static JSValue js_object_isSealed(JSContext *ctx, JSValueConst this_val,
     if (p->class_id == JS_CLASS_OBJECT) {
         const JSShapeProperty *pr = get_shape_prop(p->shape);
 
-        for (i = 0; i < p->shape->prop_count; i++, pr++)
+        for (i = 0; i < p->shape->prop_count; i++, pr++) {
             if (pr->atom != JS_ATOM_NULL && JS_AtomGetKind(ctx, pr->atom) != JS_ATOM_KIND_PRIVATE &&
                 ((pr->flags & JS_PROP_CONFIGURABLE) || (is_frozen && (pr->flags & JS_PROP_WRITABLE) && (pr->flags & JS_PROP_TMASK) != JS_PROP_GETSET)))
                 return JS_FALSE;
+#if QJS_EMBED
+            if (is_frozen && pr->atom != JS_ATOM_NULL && (pr->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
+                const int native = js_native_data_flags(JS_PR_GS(&p->prop[i]).getter);
+
+                if (native >= 0 && (native & JS_PROP_WRITABLE))
+                    return JS_FALSE;
+            }
+#endif
+        }
         return JS_TRUE;
     }
     flags = JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK;

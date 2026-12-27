@@ -4,6 +4,7 @@ project(quickjs LANGUAGES C)
 
 include(CheckCCompilerFlag)
 include(GNUInstallDirs)
+include("${CMAKE_CURRENT_SOURCE_DIR}/ccache.cmake")
 
 set(CMAKE_C_VISIBILITY_PRESET hidden)
 set(CMAKE_C_STANDARD_REQUIRED ON)

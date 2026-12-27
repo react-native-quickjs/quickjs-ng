@@ -173,7 +173,8 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     l->off_shape_hash = offsetof(JSShape, hash);
     _Static_assert(offsetof(JSLookEntry, shape) == 0 && offsetof(JSLookEntry, holder) == 8 && offsetof(JSLookEntry, atom) == 16 &&
                    offsetof(JSLookEntry, epoch) == 20 && offsetof(JSLookEntry, idx) == 24 && offsetof(JSLookEntry, kind) == 28 &&
-                   sizeof(JSLookEntry) == 32 && JS_LOOK_BITS == JJ_LOOK_BITS && JS_LOOK_DATA == 0 && sizeof(JSProperty) == 8, "looked");
+                   sizeof(JSLookEntry) == 32 && JS_LOOK_BITS == JJ_LOOK_BITS && JS_LOOK_NAME == JJ_LOOK_NAME && JS_LOOK_DATA == 0 && JS_LOOK_GETTER == JJ_LOOK_GETTER &&
+                   JS_LOOK_ABSENT == JJ_LOOK_GETTER + 1 && sizeof(JSProperty) == 8, "looked");
     l->off_rt_onechar = offsetof(JSRuntime, onechar);
     l->off_rope_left = offsetof(JSStringRope, left);
     l->off_rope_depth = offsetof(JSStringRope, depth);

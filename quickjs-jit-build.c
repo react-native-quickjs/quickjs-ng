@@ -1902,6 +1902,19 @@ uint32_t jb_snap_pos(JB *jb)
     s.callee = jb_res(jb, in->callee);
     s.thisv = jb_res(jb, in->thisv);
     s.dst = in->dst < 0 ? JJ_DST_NONE : (uint16_t)(in->dst * 8);
+#if QJS_EMBED
+    if (jj_at(g, s.thisv)->op == J_VOBJ) {      /* a backtrace names the class of a receiver that was not made: its shape is enough for that */
+        const JVObj *v = jb_virt(jb, s.thisv);
+        JSnapV sv = { s.thisv, v != NULL ? v->shape : 0, g->pool.n, 0 };
+
+        s.vfirst = g->vsnaps.n;
+        s.nv = v != NULL;
+        if (v != NULL && !jj_push(g->a, &g->vsnaps, sv)) {
+            jb_fail(jb, "memory");
+            return 0;
+        }
+    }
+#endif
     if (!jj_push(g->a, &g->snaps, s)) {
         jb_fail(jb, "memory");
         return 0;

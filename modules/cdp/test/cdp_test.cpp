@@ -351,6 +351,7 @@ TEST_F(CDPPauseTest, EvaluateOnCallFrameSeesTheFramesArguments) {
 
   post(R"J({"id":4,"method":"Debugger.resume"})J");
   thread_.join();
+  JS_UpdateStackTop(rt_); // the runtime is freed on this thread
 }
 
 // If the write does not reach the live frame, `result` comes back 5.
@@ -371,6 +372,7 @@ TEST_F(CDPPauseTest, DestroyingTheAgentWhilePausedDoesNotHang) {
   breakOnLineTwoAndRun();
   post(R"J({"id":3,"method":"Debugger.resume"})J");
   thread_.join();
+  JS_UpdateStackTop(rt_); // the runtime is freed on this thread
   SUCCEED();
 }
 

@@ -4604,7 +4604,10 @@ static void large_blocks_counted(void)
         for (i = 0; i < sizeof(kb) / sizeof(kb[0]); i++) {
             size_t usable = js_malloc_usable_size_rt(rt, p);
 
-            assert(usable >= size && usable < size + (2 << 20) + 4096);
+            assert(usable >= size);
+#ifndef __APPLE__ /* its realloc() leaves a block that gets smaller as it is */
+            assert(usable < size + (2 << 20) + 4096);
+#endif
             assert(counted(rt) - before >= usable && counted(rt) - before <= usable + 64);
             memset(p, (int)i + 1, usable);      /* all of it is there */
             had = size;

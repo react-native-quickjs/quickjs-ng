@@ -1139,9 +1139,17 @@ static int js_jit_bt_frames(JSRuntime *rt, JSJitAct *act, JSRegBtFrame *bt, uint
                 bt[nb].bc = b;              /* a closure that is not in memory has no value here */
             bt[nb].is_constructor = (s->flags & JSF_CTOR) != 0;
 #if QJS_EMBED
-            /* an object that has not been made: one of the same class stands for it */
-            if (JLOC_KIND(s->thisv) == JL_VOBJ && s->nv != 0 && JV_PLAIN(co->vobjs[s->vfirst].shape))
-                bt[nb].receiver_shape = co->refs.sh[co->vobjs[s->vfirst].shape];
+            /* an object that has not been made: one of the same class stands for it. Of a poll all such objects are listed, in any order */
+            if (JLOC_KIND(s->thisv) == JL_VOBJ) {
+                uint32_t i;
+
+                for (i = 0; i < s->nv; i++) {
+                    const JSJitVObj *o = &co->vobjs[s->vfirst + i];
+
+                    if (o->id == JLOC_IDX(s->thisv) && JV_PLAIN(o->shape))
+                        bt[nb].receiver_shape = co->refs.sh[o->shape];
+                }
+            }
             bt[nb].receiver = JLOC_KIND(s->thisv) == JL_VOBJ ? JS_UNINITIALIZED : jit_loc(co, s->thisv, fp, NULL, NULL, NULL, 0);
 #endif
             bt[nb].rpc = b->jit != NULL && b->jit->state == JIT_REFUSED && b->jit->sup == 4 ? -1 : (int)s->cur_pc;
