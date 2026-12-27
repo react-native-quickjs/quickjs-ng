@@ -1150,6 +1150,65 @@ TEST_F(DebuggerTest, EvaluatingInAnOuterFrame) {
       "4498500");
 }
 
+// within(level, scope, text): evaluates the text in a frame, from one of its
+// scopes on.
+JSValue evalWithin(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+  int32_t level = 0, scope = 0;
+  if (argc < 3 || JS_ToInt32(ctx, &level, argv[0]) ||
+      JS_ToInt32(ctx, &scope, argv[1])) {
+    return JS_UNDEFINED;
+  }
+  const std::string text = valueToString(ctx, argv[2]);
+  return JS_EvalInDebugScope(
+      ctx, level, scope, text.c_str(), text.size(), "<within>");
+}
+
+// What an evaluation assigns to a variable of the frame that no closure has
+// captured is its value afterwards.
+TEST_F(DebuggerTest, EvaluationsChangeTheVariablesOfTheFrame) {
+  TraceState st;
+  JS_SetDebugTraceHandler(ctx_, traceCb, &st);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "within", JS_NewCFunction(ctx_, evalWithin, "within", 3));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(
+      evalToString(
+          "function f(p) { let a = 2; { let b = 1;\n"
+          "  within(1, 0, 'a = 55; b++; p = { v: a }; a += b');\n"
+          "  return [a, b, p.v].join() } }\n"
+          "f(3)"),
+      "57,2,55");
+}
+
+// A name found nowhere in the scopes that are looked at is not that of a
+// variable further in, and one of a variable that is gone is not that of
+// another one further out.
+TEST_F(DebuggerTest, EvaluatingFromAScopeOn) {
+  TraceState st;
+  JS_SetDebugTraceHandler(ctx_, traceCb, &st);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "within", JS_NewCFunction(ctx_, evalWithin, "within", 3));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(
+      evalToString(
+          "function g() { let x = 'outer', seen = [];\n"
+          "  { let x = 'inner';\n"
+          "    for (let i = 0; i < 2; i++) seen.push(within(1, i, 'x')) }\n"
+          "  return seen.join() }\n"
+          "g()"),
+      "inner,outer");
+  EXPECT_EQ(
+      evalToString(
+          "var gone = 'global';\n"
+          "function h() { var gone = 'local';\n"
+          "  return (function () { try { return within(1, 0, 'gone') }\n"
+          "    catch (e) { return String(e) } })() }\n"
+          "h()"),
+      "ReferenceError: gone is not defined");
+}
+
 // Nothing but the frame holds the object of a constructor that never reads
 // `this`: it is there after the collections of what is evaluated in a pause.
 TEST_F(DebuggerTest, AConstructorPausedKeepsItsObject) {

@@ -909,6 +909,7 @@ struct JSRuntime {
     struct JSJobEntry *debug_job;   /* the reaction that runs now, or NULL */
     bool debug_no_reject;           /* the engine itself calls a reject function */
     struct JSStackFrame *debug_eval_frame; /* the copy of a frame that JS_EvalInDebugScope() evaluates in, or NULL */
+    struct JSDebugEval *debug_eval; /* what goes with it */
     bool debug_redefines;           /* a declaration at the top level can be one of a name that has one */
     struct { struct JSDebugFnInfo **tab; uint32_t count, size; } debug_infos; /* by the address of the function's bytecode */
     struct JSDebugFnInfo *debug_gone; /* functions that are gone, whose counts nobody has read yet */
@@ -8537,8 +8538,83 @@ done:
     return rc;
 }
 
+/* What an evaluation in a frame needs beside the frame. */
+typedef struct JSDebugEval {
+    /* A variable that no closure of its function captures stays where it is: the evaluated code has a copy, and what it changes is written back. */
+    struct JSDebugCopy { JSVarRef *ref; JSValue old; int idx; bool is_arg; } *copies;
+    int ncopies, size;
+    /* evaluated further out: the names that the scopes inside declare, and whether all of the frame's own are among them */
+    JSAtom *inner;
+    int ninner;
+    bool outside;
+} JSDebugEval;
+
 enum { JS_DEBUG_NO_SCOPES = -2 };
-static int js_debug_frame_scope(JSContext *ctx, const JSFunctionBytecode *b, const JSDebugFrame *fr, int scope);
+static int js_debug_frame_scope(JSContext *ctx, const JSFunctionBytecode *b, const JSDebugFrame *fr, int *pscope);
+static int js_debug_inner_names(JSContext *ctx, JSDebugEval *e, int level, int scope);
+
+/* Is a name that evaluated code uses one of a scope inside of where it is evaluated? */
+static bool js_debug_is_inner(const JSRuntime *rt, JSAtom name)
+{
+    const JSDebugEval *e = rt->debug_eval;
+
+    for (int i = 0; i < e->ninner; i++)
+        if (e->inner[i] == name)
+            return true;
+    return false;
+}
+
+/* Takes the new reference over, also when it fails. */
+static JSVarRef *js_debug_eval_copy(JSContext *ctx, JSVarRef *ref, int idx, bool is_arg)
+{
+    JSDebugEval *e = ctx->rt->debug_eval;
+
+    if (js_resize_array(ctx, (void **)&e->copies, sizeof(e->copies[0]), &e->size, e->ncopies + 1)) {
+        free_var_ref(ctx->rt, ref);
+        return NULL;
+    }
+    JS_VAR_REF_DUP(ref);
+    e->copies[e->ncopies++] = (struct JSDebugCopy){ ref, js_dup(ref->value), idx, is_arg };
+    return ref;
+}
+
+static JSVarRef *js_debug_eval_known(JSContext *ctx, int idx, bool is_arg)
+{
+    const JSDebugEval *e = ctx->rt->debug_eval;
+
+    for (int i = 0; i < e->ncopies; i++)
+        if (e->copies[i].idx == idx && e->copies[i].is_arg == is_arg) {
+            JS_VAR_REF_DUP(e->copies[i].ref);
+            return e->copies[i].ref;
+        }
+    return NULL;
+}
+
+/* `nvars`: how many variables the frame has a place for. */
+static void js_debug_eval_done(JSContext *ctx, JSDebugEval *e, JSStackFrame *sf, JSDebugFrame *fr, const JSFunctionBytecode *b, int nvars)
+{
+    for (int i = 0; i < e->ncopies; i++) {
+        struct JSDebugCopy *c = &e->copies[i];
+        const JSValue v = c->ref->value;
+
+        if (memcmp(&v, &c->old, sizeof(v)) != 0 && !JS_IsUninitialized(v)) {
+#if QJS_JIT
+            if (fr->copies)
+                js_jit_debug_write(ctx, fr, b, c->is_arg, c->idx, c->is_arg ? (fr->args ? &fr->args[c->idx] : NULL) :
+                                   c->idx < fr->nvars ? &fr->vars[c->idx] : NULL, v);
+            else
+#endif
+            if (c->is_arg || c->idx < nvars)
+                set_value(ctx, c->is_arg ? &sf->arg_buf[c->idx] : &sf->var_buf[c->idx], js_dup(v));
+        }
+        JS_FreeValue(ctx, c->old);
+        free_var_ref(ctx->rt, c->ref);
+    }
+    js_free(ctx, e->copies);
+    for (int i = 0; i < e->ninner; i++)
+        JS_FreeAtom(ctx, e->inner[i]);
+    js_free(ctx, e->inner);
+}
 
 JSValue JS_EvalInStackFrame(JSContext *ctx, int level, const char *input, size_t input_len, const char *filename)
 {
@@ -8573,7 +8649,8 @@ JSValue JS_EvalInDebugScope(JSContext *ctx, int level, int scope, const char *in
     /* Pick the deepest lexical scope index so add_closure_variables() walks
        through every enclosing block scope, exposing let/const bindings as
        well as args, var-declared locals and closure refs. */
-    int scope_idx = js_debug_frame_scope(ctx, b, &fr, scope);
+    JSDebugEval eval = { 0 }, *saved_debug_eval = rt->debug_eval;
+    int left = scope, scope_idx = js_debug_frame_scope(ctx, b, &fr, &left);
     int max_level = 0;
     for (int i = 0; scope_idx == JS_DEBUG_NO_SCOPES && i < b->var_count; i++) {
         JSVarDef *vd = &b->vardefs[b->arg_count + i];
@@ -8592,10 +8669,14 @@ JSValue JS_EvalInDebugScope(JSContext *ctx, int level, int scope, const char *in
     JSValue *eval_vars = NULL, ret = JS_EXCEPTION;
     JSVarRef **refs, **src = fr.cb ? NULL : sf->var_refs;
     int i, nrefs = fr.cb || fr.at.light ? b->var_ref_count : sf->var_ref_count;
+    const int nvars = fr.at.light && !fr.copies ? regvm_light_var_bound(b) : b->var_count;
 
+    eval.outside = left > 0;
     real = fr.cb || fr.at.light || fr.copies ? NULL : sf;
     refs = js_mallocz(ctx, sizeof(refs[0]) * (nrefs + 1));
-    if (!refs || (!fr.copies && js_debug_make_arguments(ctx, b, sf, fr.at.light ? regvm_light_var_bound(b) : b->var_count)))
+    if (!refs || (!fr.copies && js_debug_make_arguments(ctx, b, sf, nvars)))
+        goto done;
+    if (eval.outside && js_debug_inner_names(ctx, &eval, level, scope) < 0)
         goto done;
     frame = *sf;
 #if QJS_REGVM
@@ -8628,6 +8709,7 @@ JSValue JS_EvalInDebugScope(JSContext *ctx, int level, int scope, const char *in
 #endif
     rt->current_stack_frame = &frame;
     rt->debug_eval_frame = &frame;
+    rt->debug_eval = &eval;
 
 #if QJS_EMBED
     ret = js_embed_debug_eval(ctx, input, input_len, filename ? filename : "<debugger-eval>", scope_idx, &fr);
@@ -8638,6 +8720,7 @@ JSValue JS_EvalInDebugScope(JSContext *ctx, int level, int scope, const char *in
 #endif
 
     rt->debug_eval_frame = saved_eval;
+    rt->debug_eval = saved_debug_eval;
     rt->current_stack_frame = saved;
 #if QJS_REGVM
     rt->regvm_cur = saved_light;
@@ -8658,6 +8741,7 @@ JSValue JS_EvalInDebugScope(JSContext *ctx, int level, int scope, const char *in
         }
     }
  done:
+    js_debug_eval_done(ctx, &eval, sf, &fr, b, nvars);
     js_free(ctx, refs);
     js_free(ctx, eval_vars);
     js_debug_close_frame(ctx, &fr);
@@ -34474,6 +34558,12 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
     } else {
         /* Variable is not captured (e.g., from eval closures on uncaptured vars).
            Create a detached var_ref that holds a copy of the value. */
+#if JS_ENABLE_DEBUGGER
+        const bool evaluates = unlikely(sf == ctx->rt->debug_eval_frame);
+
+        if (evaluates && (var_ref = js_debug_eval_known(ctx, var_idx, is_arg)) != NULL)
+            return var_ref;
+#endif
         var_ref = js_malloc(ctx, sizeof(JSVarRef));
         if (!var_ref)
             return NULL;
@@ -34485,6 +34575,10 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
         var_ref->value = js_dup(*pvalue);
         var_ref->pvalue = &var_ref->value;
         add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
+#if JS_ENABLE_DEBUGGER
+        if (evaluates)
+            return js_debug_eval_copy(ctx, var_ref, var_idx, is_arg);
+#endif
         return var_ref;
     }
 }
@@ -38461,6 +38555,7 @@ static __exception int regvm_cmp_take(JSContext *ctx, int sub, JSValue a,
 #define JS_THROW_VAR_UNINITIALIZED  2
 #define JS_THROW_ERROR_DELETE_SUPER   3
 #define JS_THROW_ERROR_ITERATOR_THROW 4
+#define JS_THROW_VAR_HIDDEN           5 /* a debugger evaluates a name whose variable cannot be reached */
 
 #if QJS_REGVM
 /*
@@ -50427,6 +50522,8 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                     JS_ThrowReferenceError(ctx, "unsupported reference to 'super'");
                 else if (type == JS_THROW_ERROR_ITERATOR_THROW)
                     JS_ThrowTypeError(ctx, "iterator does not have a throw method");
+                else if (type == JS_THROW_VAR_HIDDEN)
+                    JS_ThrowReferenceErrorNotDefined(ctx, atom);
                 else
                     JS_ThrowInternalError(ctx, "invalid throw var type %d", type);
                 goto exception;
@@ -53519,6 +53616,8 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                         JS_ThrowReferenceError(ctx, "unsupported reference to 'super'");
                     else if (type == JS_THROW_ERROR_ITERATOR_THROW)
                         JS_ThrowTypeError(ctx, "iterator does not have a throw method");
+                    else if (type == JS_THROW_VAR_HIDDEN)
+                        JS_ThrowReferenceErrorNotDefined(ctx, atom);
                     else
                         JS_ThrowInternalError(ctx, "invalid throw var type %d", type);
                     goto exception;
@@ -56078,6 +56177,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 else
                 if (type == JS_THROW_ERROR_ITERATOR_THROW)
                     JS_ThrowTypeError(ctx, "iterator does not have a throw method");
+                else if (type == JS_THROW_VAR_HIDDEN)
+                    JS_ThrowReferenceErrorNotDefined(ctx, atom);
                 else
                     JS_ThrowInternalError(ctx, "invalid throw var type %d", type);
             }
@@ -77181,6 +77282,10 @@ static bool is_import_closure_var(JSFunctionDef *fd, int idx)
     return fd->closure_var[idx].closure_type == JS_CLOSURE_MODULE_IMPORT;
 }
 
+#if JS_ENABLE_DEBUGGER
+static bool js_debug_name_hidden(JSContext *ctx, const JSFunctionDef *fd, JSAtom name);
+#endif
+
 static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                              JSAtom var_name, int scope_level, int op,
                              DynBuf *bc, uint8_t *bc_buf,
@@ -77633,6 +77738,20 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
 
     /* global variable access */
 
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(ctx->rt->debug_eval != NULL) && !is_pseudo_var && op != OP_scope_put_var_init && op != OP_scope_delete_var &&
+        js_debug_name_hidden(ctx, fd, var_name)) {
+        /* what is further out has the same name but is another variable */
+        if (op == OP_scope_get_var_undef) {
+            dbuf_putc(bc, OP_undefined);
+        } else {
+            dbuf_putc(bc, OP_throw_error);
+            dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, var_name));
+            dbuf_putc(bc, JS_THROW_VAR_HIDDEN);
+        }
+        goto done;
+    }
+#endif
     switch (op) {
     case OP_scope_make_ref:
         if (label_done == -1 && can_opt_put_global_ref_value(bc_buf, ls->pos)) {
@@ -78097,6 +78216,15 @@ static void set_closure_from_var(JSContext *ctx, JSClosureVar *cv,
     cv->var_name = JS_DupAtom(ctx, vd->var_name);
 }
 
+#if JS_ENABLE_DEBUGGER
+static const JSFunctionBytecode *js_debug_eval_code(JSRuntime *rt)
+{
+    const JSStackFrame *sf = rt->debug_eval_frame;
+
+    return sf != NULL && sf == rt->current_stack_frame ? JS_VALUE_GET_OBJ(sf->cur_func)->u.func.function_bytecode : NULL;
+}
+#endif
+
 /* for direct eval compilation: add references to the variables of the
    calling function */
 static __exception int add_closure_variables(JSContext *ctx, JSFunctionDef *s,
@@ -78105,6 +78233,11 @@ static __exception int add_closure_variables(JSContext *ctx, JSFunctionDef *s,
     int i, count;
     JSVarDef *vd;
     bool is_arg_scope;
+#if JS_ENABLE_DEBUGGER
+    const bool outside = unlikely(ctx->rt->debug_eval != NULL) && ctx->rt->debug_eval->outside && b == js_debug_eval_code(ctx->rt);
+#else
+    const bool outside = false;
+#endif
 
     count = b->arg_count + b->var_count + b->closure_var_count;
     s->closure_var = NULL;
@@ -78124,7 +78257,7 @@ static __exception int add_closure_variables(JSContext *ctx, JSFunctionDef *s,
         }
         i = vd->scope_next;
     }
-    is_arg_scope = (i == ARG_SCOPE_END);
+    is_arg_scope = (i == ARG_SCOPE_END) || outside;
     if (!is_arg_scope) {
         /* Add argument variables */
         for(i = 0; i < b->arg_count; i++) {
@@ -78157,6 +78290,10 @@ static __exception int add_closure_variables(JSContext *ctx, JSFunctionDef *s,
     }
     for(i = 0; i < b->closure_var_count; i++) {
         JSClosureVar *cv0 = &b->closure_var[i];
+#if JS_ENABLE_DEBUGGER
+        if (outside && js_debug_is_inner(ctx->rt, cv0->var_name))
+            continue;
+#endif
         JSClosureVar *cv = &s->closure_var[s->closure_var_count++];
         cv->closure_type = JS_CLOSURE_REF;
         cv->is_const = cv0->is_const;

@@ -3698,7 +3698,7 @@ static int insp_closure_scopes(InspScopes *k, const JSDebugFnInfo *f, const JSFu
             if (f->vars[i].captured && insp_var_scope(f, i) == 0)
                 name = f->name;
         for (scope = insp_shown_scope(f, scope); scope >= 0; scope = insp_outer_scope(f, scope)) {
-            const char *kind = insp_scope_kind(f, scope);
+            const char *kind = scope == 0 && f->kind == INSP_FN_EVAL ? "closure" : insp_scope_kind(f, scope);
             bool made = scope == 0 && f->kind != INSP_FN_SCRIPT && f->kind != INSP_FN_EVAL;
 
             for (int pass = 0; pass < 2; pass++) {
@@ -3893,12 +3893,14 @@ int JS_SetDebugScopeVariable(JSContext *ctx, int level, JSValueConst func, int s
     return r < 0 ? -3 : k.result;
 }
 
-/* The variable that a direct eval at the frame starts to look from, with scope number `skip` as the innermost: an index, -1 for none, or
-   JS_DEBUG_NO_SCOPES. */
-static int js_debug_frame_scope(JSContext *ctx, const JSFunctionBytecode *b, const JSDebugFrame *fr, int skip)
+/* The variable that a direct eval at the frame starts to look from, with scope number `*pskip` as the innermost: an index, -1 for none, or
+   JS_DEBUG_NO_SCOPES. Not 0 in `*pskip` afterwards: the scope is one around the function. */
+static int js_debug_frame_scope(JSContext *ctx, const JSFunctionBytecode *b, const JSDebugFrame *fr, int *pskip)
 {
     const JSDebugFnInfo *f = insp_info(ctx->rt, b);
-    int line, col, scope;
+    int line, col, scope, skip = *pskip;
+
+    *pskip = 0;
 
     if (f == NULL)
         return JS_DEBUG_NO_SCOPES;
@@ -3909,10 +3911,61 @@ static int js_debug_frame_scope(JSContext *ctx, const JSFunctionBytecode *b, con
         for (int i = b->arg_count; i < f->nvars; i++)
             if (f->vars[i].scope == scope)
                 found = i - b->arg_count;
-        if (found >= 0 && scope != 0 && skip-- <= 0)
+        if (found < 0 || scope == 0)
+            continue;
+        if (skip <= 0)
             return found;
+        if (scope != f->body_scope || f->split >= 0) /* else it is one with the arguments */
+            skip--;
     }
+    *pskip = skip > 0 && f->split < 0 ? skip : 0;
     return -1;
+}
+
+/* The names that the first `scope` scopes of a frame declare */
+static int js_debug_inner_names(JSContext *ctx, JSDebugEval *e, int level, int scope)
+{
+    JSDebugScope *scopes;
+    int size = 0, r = 0;
+    const int n = JS_GetDebugScopes(ctx, level, JS_UNDEFINED, &scopes);
+
+    if (n < 0)
+        return -1;
+    for (int i = 0; i < n && i < scope && r == 0; i++) {
+        JSPropertyEnum *names;
+        uint32_t count;
+
+        if (scopes[i].kind[0] == 'w')
+            continue;
+        if (JS_GetOwnPropertyNames(ctx, &names, &count, scopes[i].object, JS_GPN_STRING_MASK) < 0) {
+            r = -1;
+            break;
+        }
+        if (js_resize_array(ctx, (void **)&e->inner, sizeof(e->inner[0]), &size, e->ninner + count) == 0)
+            for (uint32_t j = 0; j < count; j++)
+                e->inner[e->ninner++] = JS_DupAtom(ctx, names[j].atom);
+        else
+            r = -1;
+        JS_FreePropertyEnum(ctx, names, count);
+    }
+    JS_FreeDebugScopes(ctx, scopes, n);
+    return r;
+}
+
+/* A name that evaluated code uses and that none of the variables it can reach has: does a function around the frame declare it all the same? No
+   closure captured it, so its value is gone. */
+static bool js_debug_name_hidden(JSContext *ctx, const JSFunctionDef *fd, JSAtom name)
+{
+    const JSDebugFnInfo *f = fd->debug_caller != NULL ? insp_info(ctx->rt, fd->debug_caller) : NULL;
+
+    if (f == NULL || js_debug_is_inner(ctx->rt, name))
+        return false;
+    for (int scope = f->parent_scope; (f = f->parent) != NULL; scope = f->parent_scope)
+        for (scope = insp_shown_scope(f, scope); scope >= 0; scope = insp_outer_scope(f, scope))
+            for (int i = 0; i < f->nvars; i++)
+                if (f->vars[i].name == name && !f->vars[i].unmade && insp_var_scope(f, i) == scope)
+                    return true;
+    return false;
 }
 
 JSValue JS_GetGlobalLexicalNames(JSContext *ctx)
