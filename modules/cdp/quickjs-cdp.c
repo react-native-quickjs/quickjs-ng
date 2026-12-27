@@ -397,6 +397,7 @@ static void *waiting_place_free(
 static void add_inspected(Session *s, JSContext *ctx, JSValueConst v);
 static bool atom_is_index(JSContext *ctx, uint32_t *index, JSAtom atom);
 static void forget_message_context(QJSCDPAgent *agent, Message *m);
+static long long id_prefix(const Session *s);
 
 #include "cdp-json.inc"
 #include "cdp-values.inc"

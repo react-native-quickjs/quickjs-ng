@@ -163,6 +163,11 @@ static void report_context(Session *s, const Context *c) {
 
 /* ---- the objects the frontend holds ---- */
 
+/* The first part of the ids of a session's objects. Only a trusted one is told the number of the isolate. */
+static long long id_prefix(const Session *s) {
+  return s->trusted ? s->agent->isolate_id : -(long long)s->number;
+}
+
 /* Freeing a value can run the program's finalizers, so the table is in order
    before. */
 static void forget_object(Session *s, int i) {
@@ -233,7 +238,7 @@ static Object *find_object(Session *s, int id, const char *object_id) {
           3) {
     error = "Invalid remote object id";
   } else if (
-      isolate != s->agent->isolate_id || !context_by_id(s, context)) {
+      isolate != id_prefix(s) || !context_by_id(s, context)) {
     error = "Cannot find context with specified id";
   } else {
     for (int i = 0; i < s->nobjs; i++)
@@ -719,7 +724,7 @@ static bool call_argument(
     int context;
     if (!s->shared && c &&
         sscanf(object_id, "%lld.%d.", &isolate, &context) == 2 &&
-        context == c->id && isolate == s->agent->isolate_id)
+        context == c->id && isolate == id_prefix(s))
       send_error(s, id, "Could not find object with given id");
     else if (!s->shared && sscanf(object_id, "%lld.%d.", &isolate, &context) != 2)
       send_error(s, id, "Invalid remote object id");

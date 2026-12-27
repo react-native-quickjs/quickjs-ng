@@ -1386,8 +1386,8 @@ static void bind_object(
   if (s->shared)
     snprintf(id, sizeof(id), "%d", o->id);
   else
-    snprintf(id, sizeof(id), "%lld.%d.%d", (long long)s->agent->isolate_id,
-             c->id, o->id);
+    snprintf(id, sizeof(id), "%lld.%d.%d", id_prefix(s), c->id,
+             o->id);
   json_set_string(out, "objectId", id);
 }
 
