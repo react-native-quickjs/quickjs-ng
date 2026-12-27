@@ -247,8 +247,20 @@ static __attribute__((used, noinline, noreturn)) void jw_trap(JWInstance *in, ui
 static __attribute__((used, noinline)) void jw_poll(JWInstance *in);
 #if JW_TEST_ENV && JS_ENABLE_DEBUGGER
 static void jw_test_walk(JSRuntime *rt, const union JWSlot *fp);
-static int jw_test_mode(void);
 #endif
+/* What a test asks for: 1: compile each function when it is called, 2: interpret everything, 3: like 1, but every other function is interpreted,
+   4: interpret everything by the code for a debugger, 5: and collect garbage at each instruction, 6: by turns
+   a module with that code, one that is compiled and one that is interpreted. */
+static int jw_test_mode(void)
+{
+#if JW_TEST_ENV
+    const char *e = js_env("QJS_WASM_LAZY");
+
+    if (e != NULL && *e >= '1' && *e <= '6')
+        return *e - '0';
+#endif
+    return 0;
+}
 static __attribute__((used, noinline)) uint64_t jw_host(JWFunc *f, JWRegs *r, const uint64_t *stk);
 static __attribute__((used, noinline)) const void *jw_lazy(JWFunc *f);
 static __attribute__((used, noinline)) uint64_t jw_interp(JWFunc *f, JWRegs *r, const uint64_t *stk);
@@ -1604,19 +1616,6 @@ static void *jw_thread(void *arg)
     }
     jw_comp_free(k);
     return NULL;
-}
-
-/* What a test asks for: 1: compile each function when it is called, 2: interpret everything, 3: like 1, but every other function is interpreted,
-   4: interpret everything by the code for a debugger, 5: and collect garbage at each instruction. */
-static int jw_test_mode(void)
-{
-#if JW_TEST_ENV
-    const char *e = js_env("QJS_WASM_LAZY");
-
-    if (e != NULL && *e >= '1' && *e <= '5')
-        return *e - '0';
-#endif
-    return 0;
 }
 
 /* Function `i` of a module that is compiled one by one; NULL: it is interpreted, with `*later` only for this call. */
