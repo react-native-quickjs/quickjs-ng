@@ -102053,9 +102053,16 @@ static __exception int js_parse_function_decl2(JSParseState *s,
                 return -1;
             func_kind = JS_FUNC_ASYNC;
         }
+#if QJS_EMBED
+        int before_line = s->token.line_num, before_col = s->token.col_num;
+#endif
         if (next_token(s))
             return -1;
         if (s->token.val == '*') {
+#if QJS_EMBED
+            before_line = s->token.line_num;
+            before_col = s->token.col_num;
+#endif
             if (next_token(s))
                 return -1;
             func_kind |= JS_FUNC_GENERATOR;
@@ -102085,6 +102092,11 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         } else {
             if (func_type != JS_PARSE_FUNC_EXPR &&
                 export_flag != JS_PARSE_EXPORT_DEFAULT) {
+#if QJS_EMBED
+                /* V8 is still at what the name should follow */
+                s->token.line_num = before_line;
+                s->token.col_num = before_col;
+#endif
                 return js_parse_error(s, "function name expected");
             }
         }
