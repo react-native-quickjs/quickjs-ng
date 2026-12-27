@@ -61890,6 +61890,7 @@ typedef struct JSParseState {
     bool seen_eval; /* a direct eval or a `with` */
     uint32_t home_uses; /* `super` and direct eval calls read so far: a method whose text adds none needs no home object */
     bool is_module; /* parsing a module */
+    bool for_console; /* JS_EVAL_FLAG_REPL */
     bool allow_html_comments;
     bool compile_only; /* what is made can be written to a file */
     struct JSParenMemo *paren_memo; /* js_parse_skip_parens_token results, by the position of the '(', '[' or '{' */
@@ -72151,7 +72152,10 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 s->cur_func->has_await = true;
                 if (next_token(s)) /* skip 'using' */
                     goto fail;
-                if (js_parse_var(s, PF_IN_ACCEPTED | PF_AWAIT_USING, TOK_USING, /*export_flag*/false))
+                if (s->for_console && s->cur_func->is_eval && s->cur_func->scope_level == s->cur_func->body_scope) {
+                    if (js_parse_var(s, PF_IN_ACCEPTED, TOK_CONST, /*export_flag*/false))
+                        goto fail;
+                } else if (js_parse_var(s, PF_IN_ACCEPTED | PF_AWAIT_USING, TOK_USING, /*export_flag*/false))
                     goto fail;
                 if (js_parse_expect_semi(s))
                     goto fail;
@@ -72948,7 +72952,9 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                     js_parse_error(s, "lexical declarations can't appear in single-statement context");
                     goto fail;
                 }
-                if (fd->is_eval &&
+                /* a console has no end at which it could be disposed of */
+                const bool stays = s->for_console && fd->is_eval && fd->scope_level == fd->body_scope;
+                if (!stays && fd->is_eval &&
                     (fd->eval_type == JS_EVAL_TYPE_GLOBAL ||
                      fd->eval_type == JS_EVAL_TYPE_DIRECT ||
                      fd->eval_type == JS_EVAL_TYPE_INDIRECT) &&
@@ -72959,7 +72965,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 emit_source_loc_debug(s);
                 if (next_token(s))
                     goto fail;
-                if (js_parse_var(s, PF_IN_ACCEPTED, TOK_USING, /*export_flag*/false))
+                if (js_parse_var(s, PF_IN_ACCEPTED, stays ? TOK_CONST : TOK_USING, /*export_flag*/false))
                     goto fail;
                 if (js_parse_expect_semi(s))
                     goto fail;
@@ -101909,6 +101915,23 @@ static __exception int js_parse_function_decl(JSParseState *s,
                                    JS_PARSE_EXPORT_NONE, NULL);
 }
 
+/* { value } of an asynchronous evaluation. That of the console has no prototype, whose `then` a promise would ask for. */
+static void emit_eval_result(JSParseState *s)
+{
+    emit_op(s, OP_object);
+#if JS_ENABLE_DEBUGGER
+    if (s->for_console) {
+        emit_op(s, OP_null);
+        emit_op(s, OP_set_proto);
+    }
+#endif
+    emit_op(s, OP_dup);
+    emit_op(s, OP_get_loc);
+    emit_u16(s, s->cur_func->eval_ret_idx);
+    emit_op(s, OP_put_field);
+    emit_atom(s, JS_ATOM_value);
+}
+
 static __exception int js_parse_program(JSParseState *s)
 {
     JSFunctionDef *fd = s->cur_func;
@@ -101964,12 +101987,7 @@ static __exception int js_parse_program(JSParseState *s)
 
         if (!s->is_module) {
             if (fd->func_kind == JS_FUNC_ASYNC) {
-                emit_op(s, OP_object);
-                emit_op(s, OP_dup);
-                emit_op(s, OP_get_loc);
-                emit_u16(s, fd->eval_ret_idx);
-                emit_op(s, OP_put_field);
-                emit_atom(s, JS_ATOM_value);
+                emit_eval_result(s);
             } else {
                 emit_op(s, OP_get_loc);
                 emit_u16(s, fd->eval_ret_idx);
@@ -101989,12 +102007,7 @@ static __exception int js_parse_program(JSParseState *s)
     } else {
         if (!s->is_module) {
             if (fd->func_kind == JS_FUNC_ASYNC) {
-                emit_op(s, OP_object);
-                emit_op(s, OP_dup);
-                emit_op(s, OP_get_loc);
-                emit_u16(s, fd->eval_ret_idx);
-                emit_op(s, OP_put_field);
-                emit_atom(s, JS_ATOM_value);
+                emit_eval_result(s);
             } else {
                 emit_op(s, OP_get_loc);
                 emit_u16(s, fd->eval_ret_idx);
@@ -102613,6 +102626,9 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         fd->func_kind = JS_FUNC_ASYNC;
     }
     s->is_module = (m != NULL);
+#if JS_ENABLE_DEBUGGER
+    s->for_console = (flags & JS_EVAL_FLAG_REPL) != 0;
+#endif
     s->allow_html_comments = !s->is_module;
 
     push_scope(s); /* body scope */
