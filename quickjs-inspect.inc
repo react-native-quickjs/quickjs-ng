@@ -2245,6 +2245,10 @@ bool JS_GetDebugLocation(JSContext *ctx, JSValueConst v, uint32_t *pscript, int 
         return false;
     p = JS_VALUE_GET_OBJ(v);
     b = insp_code_of(p);
+#if QJS_WASM && !QJS_JIT_TPL
+    if (b == NULL && js_wasm_debug_place(ctx, v, pscript, pline, pcol))
+        return true;
+#endif
     if (b == NULL) {
         JSAsyncFunctionState *s = insp_generator(p);
 

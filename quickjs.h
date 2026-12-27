@@ -1095,10 +1095,14 @@ typedef struct JSDebugScript {
     const char *given_name; /* `filename` as it was before a sourceURL */
     const uint8_t *wasm;    /* the bytes of a WebAssembly module, which has no source and no name; else NULL */
     size_t wasm_len;
+    bool wasm_stops;        /* the program can stop in it: see JS_SetDebugWasm */
     uint32_t *known_as;     /* of a module: where the handler can put the id of an earlier one with the same bytes */
 } JSDebugScript;
 typedef void JSDebugScriptFunc(const JSDebugScript *script, void *opaque);
 JS_EXTERN void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque);
+/* WebAssembly modules that are made while this is on call the trace handler in front of each instruction, and their functions are among the frames:
+   line 1, and the offset of the instruction in the module plus one as the column. They are interpreted, as long as they are used. */
+JS_EXTERN void JS_SetDebugWasm(JSRuntime *rt, bool on);
 /* The column that the next text to be compiled starts at, 1-based. */
 JS_EXTERN void JS_SetNextScriptColumn(JSRuntime *rt, int col);
 /* A place in a script as stacks name it: where a sourceURL names the text, its lines count from its own start. */

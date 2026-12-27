@@ -434,6 +434,7 @@ COLD(TCALLANY,
     JWFunc *g = (JWFunc *)(uintptr_t)r;
     JWSlot *a = fp + pc[2].x;
     const JWCell *ret = fp[pc[3].x].p;
+    JW_LEFT(in, fp, ret);
     const JWCell *to = jw_reach(g, a, pc);
     if (to == NULL) {
         memmove(fp, a, jw_words(g, 1) * sizeof(JWSlot));
@@ -465,6 +466,7 @@ COLD(TCALLANY,
 /* a function of another instance has returned: see jw_abroad */
 COLD(BACK,
     JWSlot *a = fp - 3;
+    JW_LEFT(in, fp, &jw_back[1]);
     in = a[0].in;
     pc = a[1].p;
     memmove(a, fp, a[2].u * sizeof(JWSlot));
@@ -488,11 +490,6 @@ COLD(RAISED,
 /* the call from C is over */
 OP(EXIT, return)
 COLD(TRAPPED, jw_trap(in, (uint32_t)r))
-#if JS_ENABLE_DEBUGGER
-/* in front of the instruction at byte x of the module; the operands end at slot y */
-OP(STOP, if (unlikely(js_atomic_load_relaxed(&in->own->ctx->debug_trace_armed) || JW_TEST_ENV)) TAIL(STOPPED); GO(2))
-COLD(STOPPED, jw_stop(in, fp, pc); FRESH(); GO(2))
-#endif
 
 #if QJS_WASM_SIMD
 /* ---- vectors ---- */
@@ -589,6 +586,26 @@ VLANE(4, w)
 VLANE(8, q)
 #endif
 
+#if JS_ENABLE_DEBUGGER
+/* These are the last ones, so that the others have the same numbers without them. */
+/* in front of the instruction at byte x of the module; the operands end at slot y */
+OP(STOP,
+    JSContext *ctx = in->own->ctx;
+    JWRun *q = ctx->rt->wasm->run;
+    q->in = in;
+    q->fp = fp;
+    q->pc = pc + 1;
+    if (unlikely(js_atomic_load_relaxed(&ctx->debug_trace_armed) || JW_TEST_ENV))
+        TAIL(STOPPED);
+    GO(2))
+COLD(STOPPED,
+    if (jw_stop(in, fp, pc)) {
+        pc += 2;
+        TAIL(RAISED);
+    }
+    FRESH();
+    GO(2))
+#endif
 #undef T_w
 #undef T_u
 #undef T_f

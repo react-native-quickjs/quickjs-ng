@@ -50,6 +50,10 @@ typedef struct JTCond { uint32_t op, a, b; uint8_t form, cls; uint64_t v; } JTCo
 
 typedef struct JT {
     const JWModule *m;
+#if JS_ENABLE_DEBUGGER
+    JWMark *marks;
+    uint32_t nmarks, capmarks;
+#endif
     const uint8_t *p, *start;
     JWCell *c;
     uint32_t n, cap, last;          /* last: the instruction before this place, if control comes from there only */
@@ -2028,7 +2032,10 @@ static void jt_stop(JT *w)
     for (i = w->sp; i > 0; i--)
         jt_settle_entry(w, i - 1);
     w->clean = w->sp;
+    if (!jt_room(w, &w->marks, &w->capmarks, w->nmarks + 1, sizeof(*w->marks)))
+        return;
     at = jt_op(w, JI_STOP, 2);
+    w->marks[w->nmarks++] = (JWMark){ at, (uint32_t)(w->p - w->m->bytes) };
     w->c[at + 1].x = (uint32_t)(w->p - w->m->bytes);
     w->c[at + 1].y = w->top;
     jt_forget(w);
@@ -2195,6 +2202,28 @@ static void jt_body(JT *w)
     }
 }
 
+#if JW_TEST_ENV
+/* A line for the code of a function, which is the same in every build that makes the same code: an instruction counts as its number. */
+static void jw_test_code(const JWModule *m, uint32_t i, const JWCell *c, uint32_t n)
+{
+    static JWCell ops[JI_COUNT];
+    uint64_t h = 14695981039346656037u;
+    uint32_t k, op;
+
+    if (js_env("QJS_WASM_CODE") == NULL)
+        return;
+    if (ops[0].u == 0)
+        for (op = 0; op < JI_COUNT; op++)
+            ops[op] = JW_OPC(op);
+    for (k = 0; k < n; k++) {
+        for (op = 0; op < JI_COUNT && ops[op].u != c[k].u; op++)
+            ;
+        h = (h ^ (op < JI_COUNT ? ((uint64_t)1 << 63 | op) : c[k].u)) * 1099511628211u;
+    }
+    fprintf(stderr, "%u bytes, function %u: %u cells %016" PRIx64 "\n", m->len, i, n, h);
+}
+#endif
+
 /* Function `i` of a module without the imported ones: a block from malloc, or NULL. */
 static JWIFn *jw_translate(const JWModule *m, uint32_t i)
 {
@@ -2273,6 +2302,16 @@ static JWIFn *jw_translate(const JWModule *m, uint32_t i)
             size_t code = sizeof(*f) + w->n * sizeof(*w->c), tries = w->ntries * sizeof(*w->tries);
 
             f = malloc(code + tries + w->nclauses * sizeof(*w->clauses));
+#if JW_TEST_ENV
+            jw_test_code(m, i, w->c, w->n);
+#endif
+#if JS_ENABLE_DEBUGGER
+            if (f != NULL) {
+                f->marks = w->marks;
+                f->nmarks = w->nmarks;
+                w->marks = NULL;
+            }
+#endif
             if (f != NULL) {
                 f->next = NULL;
                 f->len = w->n;
@@ -2297,6 +2336,9 @@ done:
         free(w->ctl);
         free(w->tries);
         free(w->clauses);
+#if JS_ENABLE_DEBUGGER
+        free(w->marks);
+#endif
         if (!w->again)
             break;
     }

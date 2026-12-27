@@ -3,7 +3,7 @@
 #
 # QJS is an engine built with -DQJS_JIT=ON -DQJS_WASM=ON. With QJS_JIT_DEBUG as well, the environment says how functions run: QJS_WASM_LAZY=1
 # compiles each at its first call, =2 interprets all of them, =4 does that with the code for a debugger, =5 also
-# collects garbage at each instruction; and QJS_WASM_CACHE names the folder for code that is kept. The directory has the
+# collects garbage at each instruction, =6 has modules of all three kinds by turns; and QJS_WASM_CACHE names the folder for code that is kept. The directory has the
 # official suite as wast2json converts it.
 qjs=${1:?usage: run.sh QJS [spec test directory]}
 dir=$(dirname "$0")
@@ -41,6 +41,12 @@ for t in fuzz exn type; do cmp "$work/${t}0" "$work/${t}4" || fail "$t: compiled
 debugged 2 few2 exn-fuzz 1 20
 debugged 5 few5 exn-fuzz 1 20
 cmp "$work/few2" "$work/few5" || fail "exn-fuzz: a collection at each instruction"
+# calls between modules; with 6 some have frames for a debugger and some have none
+QJS_WASM_LAZY=2 "$qjs" "$dir/chain-fuzz.js" 1 300 >"$work/chain2" || fail "chain-fuzz (QJS_WASM_LAZY=2)"
+for how in 0 1 4 6; do
+    QJS_WASM_LAZY=$how "$qjs" "$dir/chain-fuzz.js" 1 300 >"$work/chain$how" || fail "chain-fuzz (QJS_WASM_LAZY=$how)"
+    cmp "$work/chain2" "$work/chain$how" || fail "chain-fuzz: QJS_WASM_LAZY=2 and $how"
+done
 # structs and arrays, if the engine has them
 if [ "$("$qjs" -e 'console.log(WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 3, 1, 0x5f, 0])))')" = true ]; then
     for how in 0 1 2 4; do
