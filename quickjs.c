@@ -31418,9 +31418,15 @@ static __exception int js_operator_private_in(JSContext *ctx, JSValue *sp)
         JS_ThrowTypeError(ctx, "invalid 'in' operand");
         return -1;
     }
-    if (JS_IsObject(op2)) {
-        /* method: use the brand */
-        ret = JS_CheckBrand(ctx, op1, op2);
+    if (JS_IsUninitialized(op2)) {
+        /* the class has not got as far as this method: no object has it */
+        ret = false;
+    } else if (JS_IsObject(op2)) {
+        JSObject *home = js_class_has_bytecode(JS_VALUE_GET_OBJ(op2)->class_id) ? JS_VALUE_GET_OBJ(op2)->u.func.home_object : NULL;
+        JSProperty *pr;
+
+        /* method: use the brand, which is made when the class is finished */
+        ret = home && !find_own_property(&pr, home, JS_ATOM_Private_brand) ? false : JS_CheckBrand(ctx, op1, op2);
         if (ret < 0)
             return -1;
     } else {
@@ -69320,7 +69326,7 @@ static __exception int js_parse_expr_binary(JSParseState *s, int level,
         emit_atom(s, atom);
         emit_scope(s, s->cur_func->scope_level);
         JS_FreeAtom(s->ctx, atom);
-        min_prec = 5; /* `#x in a < b` is not an expression */
+        min_prec = 4; /* it is an operand of the relational operators that follow, not of others that bind more */
     } else {
         if (js_parse_unary(s, PF_POW_ALLOWED))
             return -1;

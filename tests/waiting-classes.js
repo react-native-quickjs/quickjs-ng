@@ -29,7 +29,6 @@ early("class A { m() { this.#y } }");
 early("class A { #x; m() { delete this.#x } }");
 early("class A { #x; m() { delete this?.#x } }");
 early("class A { #x; m(o) { return 1 + #x in o } }");
-early("class A { #x; m(o) { return #x in o in o } }");
 early("class A { #x; m(o) { return #x } }");
 early("class A extends B { #x; m() { super.#x } }");
 early("class A { constructor() { super() } }");
@@ -72,6 +71,7 @@ early("new import('x')");
 early("import.meta");
 early("import('x', 1, 2)");
 
+fine("class A { #x; m(o) { return #x in o in o } }");
 fine("class A { static async *[a]() {} static async = 1; get; set; static; static static; async\n x() {} 'a' = 1; 1 = 2; }");
 fine("class A { get #x() {} set #x(v) {} static #y() {} m(o) { return #x in o && #y in o } }");
 fine("({ a = 1, b: { c = 2 }, ...a.d } = a); [a.b, [a[0]] = [1], ...a.c] = a; for (const { b = 1 } of []) ;");
