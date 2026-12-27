@@ -1766,6 +1766,25 @@ typedef int JSInterruptHandler(JSContext *ctx, void *opaque);
 JS_EXTERN void JS_SetInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb, void *opaque);
 /* if can_block is true, Atomics.wait() can be used */
 JS_EXTERN void JS_SetCanBlock(JSRuntime *rt, bool can_block);
+
+/* Atomics.waitAsync. The engine has no event loop: a promise of it is settled only
+   by JS_SettleAsyncWaits, which the host calls on the runtime's thread when it was
+   woken and when the time of JS_NextAsyncWait has come. */
+
+/* Called when something of the runtime is to be settled, by the thread that
+   notified, which may be any one, also the runtime's own. Once, until the next
+   JS_SettleAsyncWaits. A lock of the engine is held: it may only wake the loop, and
+   not call the engine or wait for a thread that does. It is not called after
+   JS_SetAsyncWaitWake with another function, or JS_FreeRuntime, has returned. What
+   was notified before it was set is only told by JS_NextAsyncWait. */
+typedef void JSAsyncWaitWakeFunc(JSRuntime *rt, void *opaque);
+JS_EXTERN void JS_SetAsyncWaitWake(JSRuntime *rt, JSAsyncWaitWakeFunc *func, void *opaque);
+/* Settles the promises that were notified, in that order, and then those whose
+   timeout is over. Runs no JS, but there can be jobs afterwards. Returns how many. */
+JS_EXTERN int JS_SettleAsyncWaits(JSRuntime *rt);
+/* The nanoseconds until JS_SettleAsyncWaits has something to do: 0: now;
+   INT64_MAX: when one is notified, they have no timeout; -1: nothing waits. */
+JS_EXTERN int64_t JS_NextAsyncWait(JSRuntime *rt);
 /* set the [IsHTMLDDA] internal slot */
 JS_EXTERN void JS_SetIsHTMLDDA(JSContext *ctx, JSValueConst obj);
 
