@@ -2229,6 +2229,7 @@ typedef struct JSVarScope {
     int first;   /* index into fd->vars of the last variable in this scope */
     uint8_t has_using : 1; /* scope has using declarations */
     uint8_t is_await_using : 1; /* scope has await using declarations */
+    uint8_t is_class : 1; /* the one of a class with its name */
     uint8_t tail_state; /* 0 unknown, 1 the chain ends at ARG_SCOPE_END, 2 it ends at -1: set while resolving names */
     int using_label_catch; /* label for catch handler (-1 if none) */
     int using_label_end;   /* label for end of disposal block (-1 if none) */
@@ -8543,7 +8544,7 @@ typedef struct JSDebugEval {
     /* A variable that no closure of its function captures stays where it is: the evaluated code has a copy, and what it changes is written back. */
     struct JSDebugCopy { JSVarRef *ref; JSValue old; int idx; bool is_arg; } *copies;
     int ncopies, size;
-    /* evaluated further out: the names that the scopes inside declare, and whether all of the frame's own are among them */
+    /* evaluated in a scope around the function: the names that those between declare */
     JSAtom *inner;
     int ninner;
     bool outside;
@@ -8551,17 +8552,17 @@ typedef struct JSDebugEval {
 
 enum { JS_DEBUG_NO_SCOPES = -2 };
 static int js_debug_frame_scope(JSContext *ctx, const JSFunctionBytecode *b, const JSDebugFrame *fr, int *pscope);
-static int js_debug_inner_names(JSContext *ctx, JSDebugEval *e, int level, int scope);
+static int js_debug_inner_names(JSContext *ctx, JSDebugEval *e, int level, int first, int scope);
 
-/* Is a name that evaluated code uses one of a scope inside of where it is evaluated? */
-static bool js_debug_is_inner(const JSRuntime *rt, JSAtom name)
+/* How many scopes between the function and where the code is evaluated declare the name? */
+static int js_debug_inner_count(const JSRuntime *rt, JSAtom name)
 {
     const JSDebugEval *e = rt->debug_eval;
+    int n = 0;
 
     for (int i = 0; i < e->ninner; i++)
-        if (e->inner[i] == name)
-            return true;
-    return false;
+        n += e->inner[i] == name;
+    return n;
 }
 
 /* Takes the new reference over, also when it fails. */
@@ -8676,7 +8677,7 @@ JSValue JS_EvalInDebugScope(JSContext *ctx, int level, int scope, const char *in
     refs = js_mallocz(ctx, sizeof(refs[0]) * (nrefs + 1));
     if (!refs || (!fr.copies && js_debug_make_arguments(ctx, b, sf, nvars)))
         goto done;
-    if (eval.outside && js_debug_inner_names(ctx, &eval, level, scope) < 0)
+    if (eval.outside && js_debug_inner_names(ctx, &eval, level, scope - left + 1, scope) < 0)
         goto done;
     frame = *sf;
 #if QJS_REGVM
@@ -64712,7 +64713,15 @@ static void drop_stop(JSParseState *s, int at, size_t from)
 #define JS_DROP_STOP(s, at, from) drop_stop(s, at, from)
 #define JS_STOP_CALL(s, line, col) emit_stop(s, JS_DEBUG_TRACE_CALL, line, col)
 #define JS_STOP_SUSPEND(s, line, col) emit_stop(s, JS_MARK_SUSPEND, line, col)
+/* the scope that was made last starts before the present token */
+#define JS_SCOPE_AT(s, l, c) ((void)((s)->cur_func->scopes[(s)->cur_func->scope_level].line = (l), \
+                                     (s)->cur_func->scopes[(s)->cur_func->scope_level].col = (c)))
+/* the present token, a bracket, is the last of the scope */
+#define JS_SCOPE_ENDS(s, scope) ((void)((s)->cur_func->scopes[scope].end_line = (s)->token.line_num, \
+                                        (s)->cur_func->scopes[scope].end_col = (s)->token.col_num + 1))
 #else
+#define JS_SCOPE_AT(s, l, c) ((void)0)
+#define JS_SCOPE_ENDS(s, scope) ((void)0)
 #define JS_STOP_HERE(s) (-1)
 #define JS_STOP_AT_EXPR(s, at) ((void)(at))
 #define JS_STOP_AT_END(s, at) ((void)(at))
@@ -65177,6 +65186,7 @@ static int push_scope(JSParseState *s) {
         fd->scopes[scope].line = s->token.line_num;
         fd->scopes[scope].col = s->token.col_num;
         fd->scopes[scope].end_line = fd->scopes[scope].end_col = 0;
+        fd->scopes[scope].is_class = false;
 #endif
         emit_op(s, OP_enter_scope);
         emit_scope(s, scope);
@@ -67661,6 +67671,10 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
     }
 
     push_scope(s);
+    JS_SCOPE_AT(s, class_line, class_col);
+#if JS_ENABLE_DEBUGGER
+    fd->scopes[fd->scope_level].is_class = class_name != JS_ATOM_NULL;
+#endif
 
     if (s->token.val == TOK_EXTENDS) {
         class_flags = JS_DEFINE_CLASS_HAS_HERITAGE;
@@ -67684,6 +67698,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
 
     /* this scope contains the private fields */
     push_scope(s);
+    JS_SCOPE_AT(s, class_line, class_col);
 
     emit_op(s, OP_push_const);
     ctor_cpool_offset = fd->byte_code.size;
@@ -71354,6 +71369,9 @@ static __exception int js_parse_block(JSParseState *s)
     JSFunctionDef *fd = s->cur_func;
 
     COVER_LAST(s, -1);
+#if JS_ENABLE_DEBUGGER
+    const int line = s->token.line_num, col = s->token.col_num;
+#endif
     if (js_parse_expect(s, '{'))
         return -1;
     if (s->token.val != '}') {
@@ -71362,6 +71380,7 @@ static __exception int js_parse_block(JSParseState *s)
         int scope_level;
 
         push_scope(s);
+        JS_SCOPE_AT(s, line, col);
         scope_level = fd->scope_level;
         for(;;) {
             if (js_parse_statement_or_decl(s, DECL_MASK_ALL))
@@ -71401,6 +71420,7 @@ static __exception int js_parse_block(JSParseState *s)
             emit_label(s, label_end);
         }
         pop_scope(s);
+        JS_SCOPE_ENDS(s, scope_level);
     }
     if (next_token(s))
         return -1;
@@ -77365,6 +77385,8 @@ static bool is_import_closure_var(JSFunctionDef *fd, int idx)
 
 #if JS_ENABLE_DEBUGGER
 static bool js_debug_name_hidden(JSContext *ctx, const JSFunctionDef *fd, JSAtom name);
+static bool js_debug_name_gone(JSRuntime *rt, const JSFunctionBytecode *b, JSAtom name, int *pskip);
+static bool js_debug_this_is_global(JSContext *ctx, const JSFunctionDef *fd);
 #endif
 
 static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
@@ -77820,6 +77842,15 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
     /* global variable access */
 
 #if JS_ENABLE_DEBUGGER
+    if (unlikely(ctx->rt->debug_eval != NULL) && fd->debug_caller != NULL && var_name == JS_ATOM_this && op != OP_scope_put_var_init) {
+        if (js_debug_this_is_global(ctx, fd)) {
+            dbuf_putc(bc, OP_get_var);
+            dbuf_put_atom(ctx, bc, JS_DupAtom(ctx, JS_ATOM_globalThis));
+        } else {
+            dbuf_putc(bc, OP_undefined);
+        }
+        goto done;
+    }
     if (unlikely(ctx->rt->debug_eval != NULL) && !is_pseudo_var && op != OP_scope_put_var_init && op != OP_scope_delete_var &&
         js_debug_name_hidden(ctx, fd, var_name)) {
         /* what is further out has the same name but is another variable */
@@ -78315,7 +78346,8 @@ static __exception int add_closure_variables(JSContext *ctx, JSFunctionDef *s,
     JSVarDef *vd;
     bool is_arg_scope;
 #if JS_ENABLE_DEBUGGER
-    const bool outside = unlikely(ctx->rt->debug_eval != NULL) && ctx->rt->debug_eval->outside && b == js_debug_eval_code(ctx->rt);
+    const bool evaluates = unlikely(ctx->rt->debug_eval != NULL) && b == js_debug_eval_code(ctx->rt);
+    const bool outside = evaluates && ctx->rt->debug_eval->outside;
 #else
     const bool outside = false;
 #endif
@@ -78372,8 +78404,16 @@ static __exception int add_closure_variables(JSContext *ctx, JSFunctionDef *s,
     for(i = 0; i < b->closure_var_count; i++) {
         JSClosureVar *cv0 = &b->closure_var[i];
 #if JS_ENABLE_DEBUGGER
-        if (outside && js_debug_is_inner(ctx->rt, cv0->var_name))
-            continue;
+        if (evaluates) {
+            /* of variables with the same name the inner ones come first */
+            int skip = js_debug_inner_count(ctx->rt, cv0->var_name);
+            bool gone = js_debug_name_gone(ctx->rt, b, cv0->var_name, &skip);
+
+            for (int j = 0; j < i && !gone && skip > 0; j++)
+                skip -= b->closure_var[j].var_name == cv0->var_name;
+            if (gone || skip > 0)
+                continue;
+        }
 #endif
         JSClosureVar *cv = &s->closure_var[s->closure_var_count++];
         cv->closure_type = JS_CLOSURE_REF;
@@ -100327,6 +100367,21 @@ static int js_debug_resolve_names(JSContext *ctx, JSFunctionDef *fd)
     struct list_head *el, *el1;
 
     js_link_scopes(fd);
+    /* the object of a `with` and what a `catch` has got are there for all functions inside */
+    for (int i = 0; i < fd->var_count; i++) {
+        JSVarDef *vd = &fd->vars[i];
+
+        if (vd->scope_level <= 0 || (vd->var_name != JS_ATOM__with_ && vd->var_kind != JS_VAR_CATCH))
+            continue;
+        list_for_each(el, &fd->child_list) {
+            int s = list_entry(el, JSFunctionDef, link)->parent_scope_level;
+
+            while (s > 0 && s != vd->scope_level)
+                s = fd->scopes[s].parent;
+            if (s == vd->scope_level)
+                capture_var(fd, vd);
+        }
+    }
 #ifndef QJS_DISABLE_PARSER
     if (fd->has_eval_call) {
         add_eval_variables(ctx, fd);
@@ -100376,7 +100431,7 @@ static int js_debug_add_outer(JSContext *ctx, JSFunctionDef *fd)
                 const JSVarDef *vd = &p->vars[i];
                 int s = scope;
 
-                if (!vd->is_captured || insp_hidden(ctx->rt, vd->var_name))
+                if (!vd->is_captured || (vd->var_name != JS_ATOM__with_ && insp_hidden(ctx->rt, vd->var_name)))
                     continue;
                 while (s > 0 && s != vd->scope_level)
                     s = p->scopes[s].parent;
@@ -100384,10 +100439,11 @@ static int js_debug_add_outer(JSContext *ctx, JSFunctionDef *fd)
                     get_closure_var(ctx, fd1, p, JS_CLOSURE_LOCAL, i, vd->var_name, vd->is_const, vd->is_lexical, vd->var_kind) < 0)
                     return -1;
             }
-            for (int i = 0; p->module != NULL && i < p->closure_var_count && fd1->closure_var_count < most; i++) {
+            /* those of a module, and those around code of eval */
+            for (int i = 0; (p->module != NULL || p->debug_caller != NULL) && i < p->closure_var_count && fd1->closure_var_count < most; i++) {
                 const JSClosureVar cv = p->closure_var[i];
 
-                if ((cv.closure_type == JS_CLOSURE_MODULE_DECL || cv.closure_type == JS_CLOSURE_MODULE_IMPORT) && !insp_hidden(ctx->rt, cv.var_name) &&
+                if ((cv.closure_type == JS_CLOSURE_MODULE_DECL || cv.closure_type == JS_CLOSURE_MODULE_IMPORT || p->module == NULL) && !insp_hidden(ctx->rt, cv.var_name) &&
                     get_closure_var(ctx, fd1, p, JS_CLOSURE_REF, i, cv.var_name, cv.is_const, cv.is_lexical, cv.var_kind) < 0)
                     return -1;
             }
