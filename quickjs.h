@@ -889,6 +889,9 @@ JS_EXTERN int JS_SetGCPieces(JSRuntime *rt, int us);
 /* The host has time, `us` microseconds of it: do what is open now. Returns
    whether something is left. */
 JS_EXTERN bool JS_RunGCPieces(JSRuntime *rt, int us);
+/* With JS_SetGCPieces: garbage in cycles is looked for near the objects that lost a reference, and in the whole heap only when it grows all the same.
+   Returns -1 without JS_SetGCPieces. */
+JS_EXTERN int JS_SetGCLocal(JSRuntime *rt, bool on);
 /* A collection of cycles stops the program, the longer the more objects there
    are. An embedder that knows when its program is idle (between two frames,
    after a request, while it waits for events) can have collections run then:

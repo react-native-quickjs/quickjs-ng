@@ -49,9 +49,27 @@ function check(a) {
 }
 async function later(a) { const id = a.id; await null; const b = a.h.get(); await null; if (a.id !== id || b !== a.h.get() && a.child === (b ? b.id : 0)) throw Error('after await'); }
 
+// Functions that wait for promises only a gate can settle: nothing but the promise holds them until then.
+const gates = [];
+let opened = 0, woken = 0;
+async function wait(p, a) {
+    const id = a.id, mine = { id, a };
+    const v = await p;
+    if (mine.id !== id || mine.a !== a || a.id !== id || v !== -id) throw Error('the waiting function lost what it held');
+    woken++;
+}
+function gate(a) {
+    const g = { id: a.id, open: null };
+    const p = new Promise(r => { g.open = r; });
+    wait(p, a);
+    p.then(v => { if (v !== -g.id) throw Error('the wrong value'); });
+    gates.push(g);
+}
+function openGate(i) { const [g] = gates.splice(i, 1); g.open(-g.id); opened++; }
+
 function step() {
     const i = rnd(N), j = rnd(N);
-    switch (rnd(12)) {
+    switch (rnd(14)) {
     case 0: case 1: case 2: { const old = table[i]; table[i] = node(); if (rnd(2)) { link(table[i], old); link(old, null); } else link(old, old); break; }
     case 3: case 4: case 5: link(table[i], table[j]); break;
     case 6: { const c = table[i].h.get(); if (c) { table[j] = c; link(table[i], null); } break; }      // the only reference moves
@@ -60,6 +78,8 @@ function step() {
     case 9: later(table[i]); break;
     case 10: { const t = table.splice(i, 5); t.sort((a, b) => (check(a), a.id - b.id)); table.push(...t); break; }
     case 11: { const q = [table[i], table[j]]; table[j] = q.pop(); table[i] = q.shift(); break; }
+    case 12: gate(table[i]); if (gates.length > 3000) openGate(0); break;
+    case 13: if (gates.length) openGate(rnd(gates.length)); break;
     }
     check(table[i % table.length]);
 }
@@ -67,7 +87,14 @@ let done = 0;
 function round() {
     for (let k = 0; k < 2000 && done < steps; k++, done++) step();
     for (const a of table) check(a);
-    if (done < steps) Promise.resolve().then(() => Promise.resolve()).then(round); else print(`ok ${made} nodes`);
+    if (done < steps) Promise.resolve().then(() => Promise.resolve()).then(round); else finish();
+}
+function finish() {
+    while (gates.length) openGate(0);
+    Promise.resolve().then(() => Promise.resolve()).then(() => {
+        if (woken !== opened) throw Error(`${opened} gates were opened and ${woken} functions went on`);
+        print(`ok ${made} nodes`);
+    });
 }
 globalThis.print ??= console.log;
 round();

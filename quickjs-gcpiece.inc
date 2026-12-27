@@ -34,10 +34,6 @@ typedef struct GCMember { JSGCObjectHeader *p; int32_t rc, ext; } GCMember;
 static inline GCMember *gcp_member(JSRuntime *rt, uint32_t i) { return &rt->gcp.seg[i >> GCP_SEG_BITS][i & ((1u << GCP_SEG_BITS) - 1)]; }
 static inline uint32_t gcp_index(const JSGCObjectHeader *p) { return (uint32_t)(uintptr_t)p->link.next; }
 
-static bool gcp_gone(JSRuntime *rt, const void *p)
-{
-    return rt->gcp.phase >= GCP_RESTORE && (JS_GC_ENROLLED(p) || JS_GC_MARK(p));
-}
 
 /* The member is live: it has its count again, and one more until what it holds has been looked at (gcp_reach_one). Until then it waits in a chain through
    the table, marked, and is on no list. */
@@ -52,6 +48,14 @@ static no_inline void gcp_touch(JSRuntime *rt, JSGCObjectHeader *p)
     JS_GC_MARK(p) = 1;
     m->rc = (int32_t)rt->gcp.pending;
     rt->gcp.pending = i + 1;
+}
+
+/* `p`, which nothing may refer to any more, is about to be found by its hash or through a weak reference: true if it is too late for that. */
+static bool gcp_gone(JSRuntime *rt, const void *p)
+{
+    if (rt->gcp.phase == GCP_SCAN && JS_GC_ENROLLED(p))
+        gcp_touch(rt, (JSGCObjectHeader *)p);       /* the scan may have passed it already */
+    return rt->gcp.phase >= GCP_RESTORE && (JS_GC_ENROLLED(p) || JS_GC_MARK(p));
 }
 
 static void gcp_reach(JSRuntime *rt, JSGCObjectHeader *c)
@@ -158,6 +162,7 @@ static void gcp_start(JSRuntime *rt)
     if (rt->gcp.phase != GCP_IDLE)
         return;
     js_look_release(rt);
+    rt->gcl.st_full++;
     list_splice_tail_init(&rt->gc_obj_list, &rt->gcp.todo);
     rt->gcp.n = rt->gcp.at = 0;
     rt->gcp.heap0 = rt->malloc_state.malloc_size;
@@ -186,6 +191,7 @@ static void gcp_cancel(JSRuntime *rt)
     rt->gcp.pending = 0;
     list_splice_tail_init(&rt->gcp.todo, &rt->gc_obj_list);
     rt->gcp.n = 0;
+    rt->gcl.later_n = 0;
     rt->gcp.phase = GCP_IDLE;
 }
 
@@ -336,7 +342,8 @@ static void gcp_free(JSRuntime *rt)
         p = list_entry(rt->gcp.shells.next, JSGCObjectHeader, link);
         assert(JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
         list_del(&p->link);
-        js_free_rt(rt, p);
+        if (JS_GC_TYPE(p) != JS_GC_OBJ_TYPE_JS_OBJECT || !((JSObject *)p)->gc_young || gcl_shell(rt, (JSObject *)p))
+            js_free_rt(rt, p);
     }
 }
 
@@ -445,6 +452,8 @@ static void gcp_step(JSRuntime *rt)
             gcp_free(rt);
             if (rt->gcp.phase == GCP_IDLE) {
                 size_t freed;
+
+                rt->gcl.later_n = 0;
 
                 js_arena_trim(rt);
                 freed = rt->gcp.heap0 > rt->malloc_state.malloc_size ? rt->gcp.heap0 - rt->malloc_state.malloc_size : 0;
@@ -562,6 +571,13 @@ static void gcp_in_reconcile(JSRuntime *rt)
         rt->gcp.at = 0;
     }
     rt->drc_in_reconcile = 0;
+    if (rt->malloc_state.malloc_size > rt->gcl.st_peak)
+        rt->gcl.st_peak = rt->malloc_state.malloc_size;
+    /* by turns: neither search waits for the other to end */
+    if (rt->gcp.phase >= GCP_FREE && (rt->gcl.st_n & 1))
+        gcp_step(rt);
+    while (gcl_work(rt) && gcp_able(rt) && !gcp_over(rt))
+        gcl_search(rt);
     while (rt->gcp.phase >= GCP_FREE && !gcp_over(rt))
         gcp_step(rt);
     if (gcp_due(rt))
@@ -583,7 +599,8 @@ static no_inline void gcp_piece(JSRuntime *rt, uint64_t cycles)
     uint64_t t = js_cycles();
 
     rt->gcp.deadline = js_cycles() + cycles;
-    if (gcp_busy(rt) || rt->gcp.phase == GCP_T0 || rt->gcp.phase >= GCP_FREE) {
+    rt->gcp.turn = !rt->gcp.turn;
+    if (gcp_busy(rt) || rt->gcp.phase == GCP_T0 || rt->gcp.phase >= GCP_FREE || rt->gcp.phase == GCP_IDLE || (rt->gcp.turn && gcl_work(rt))) {
         js_drc_reconcile(rt);               /* and gcp_in_reconcile */
     } else if (likely(js_drc_pin(rt))) {
         gcp_step(rt);
@@ -601,8 +618,8 @@ static no_inline void gcp_poll(JSRuntime *rt)
 
     if (rt->gcp.phase != GCP_IDLE && rt->malloc_state.malloc_size > rt->gcp.heap0 + (rt->gcp.heap0 >> 1))
         gap = rt->malloc_state.malloc_size > rt->gcp.heap0 * 2 ? slice / 2 : slice;
-    else if (rt->gcp.dead_n - rt->gcp.dead_at > 200000)
-        gap = slice;
+    else if (rt->gcp.dead_n - rt->gcp.dead_at > 200000 || rt->gcl.sus_n - rt->gcl.later_n > 20000)
+        gap = rt->gcl.sus_n - rt->gcl.later_n > 100000 ? slice / 4 : slice;
     if (t - rt->gcp.last < gap || !gcp_quiet(rt))
         return;
     gcp_piece(rt, slice);
@@ -625,7 +642,16 @@ static bool gcp_due(JSRuntime *rt)
 {
     size_t size = rt->malloc_state.malloc_size, after = rt->gc_full_after, floor = (size_t)8 << 20;
 
-    if (rt->gcp.phase != GCP_IDLE || size < after + (after >> 1) + floor || !gcp_able(rt) || rt->gc_deferred)
+    if (rt->gcp.phase != GCP_IDLE || rt->gcp.ending || !gcp_able(rt) || rt->gc_deferred)
+        return false;
+    if (unlikely(gcp_check_on > 0))
+        return true;            /* a test wants one open at all times */
+    if (rt->gcl.on) {           /* the small garbage is found without it, so what grows is alive or a large piece of garbage */
+        if (size < after + (after >> 2) + floor)
+            return false;
+        return size >= after + (after >> 1) + floor || rt->gcp.spent < (js_cycles() - rt->gc_t0) / 16;
+    }
+    if (size < after + (after >> 1) + floor)
         return false;
     return size >= after * 2 + floor || rt->gcp.spent < (js_cycles() - rt->gc_t0) / 16;
 }
@@ -639,8 +665,10 @@ static void gcp_finish(JSRuntime *rt)
         return;
     gcp_give_up(rt);
     rt->malloc_gc_threshold = SIZE_MAX;     /* nothing new begins meanwhile */
+    rt->gcp.ending = true;
     while (rt->gcp.more)
         gcp_piece(rt, (uint64_t)1 << 62);
+    rt->gcp.ending = false;
     rt->malloc_gc_threshold = threshold;
 }
 

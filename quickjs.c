@@ -919,7 +919,23 @@ struct JSRuntime {
         struct JSFreeNode *part;        /* arrays whose first elements are freed already */
         uint32_t part_n, part_cap;
         size_t heap0;                   /* in use when the search began */
+        bool ending;                /* gcp_finish: no search begins */
+        bool turn;                  /* whose the last piece was, when both searches have work */
     } gcp;
+    struct {                        /* quickjs-gclocal.inc */
+        bool on, freeing;
+        uintptr_t *sus;             /* the suspects, each with the way it was noticed; JSObject.gc_young is set in each */
+        struct { uint32_t seeds, dead, tick; bool rare; } way[4];   /* few of those noticed so were garbage: one in 16 is looked at */
+        uintptr_t *seed;            /* the suspects of this search */
+        uint32_t seed_n;
+        uint32_t sus_n, sus_cap;
+        uint32_t later_n;           /* the first of them wait for the end of the search of the whole heap */
+        JSGCObjectHeader **set, **stk;
+        uint32_t n, sp, cap, limit;
+        uint64_t st_sus, st_n, st_seeds, st_members, st_dead, st_full, st_cut, st_shells, st_way[4][2];
+        uint32_t *where;            /* by a hash of its address: the place of a suspect on the list, if no later one took the entry */
+        size_t st_peak;
+    } gcl;
     /* Upper bound on the slot hints kept for property reads on string
        primitives; see regvm_string_proto_get. Guesses only, re-proved on every
        use. */
@@ -3231,7 +3247,7 @@ struct JSObject {
     uint8_t values_inline : 1; /* ... of a function: u.func.var_refs is in the object's own block */
     uint8_t has_weak_ref : 1; /* the runtime's weak table holds this object's weak references */
     uint8_t gc_old : 1; /* survived a collection: the young cycle collector does not look at it */
-    uint8_t gc_young : 1; /* a member of the set a young collection is processing */
+    uint8_t gc_young : 1; /* a member of the set a young collection is processing; with JS_SetGCLocal: on the list of suspects */
     uint8_t gc_live : 1;  /* ... found reachable from outside the set */
     /* A full collection's trial deletion found this plain object or fast Array to hold no reference it follows but its shape and objects
        (no accessor, variable-reference, autoinit or bytecode property); set for every such object it visits, read only after. */
@@ -3619,20 +3635,57 @@ static void gcp_poll(JSRuntime *rt);
 static void gcp_finish(JSRuntime *rt);
 static void gcp_give_up(JSRuntime *rt);
 /* `v` left an object with the reference that object had to it. */
+/* How a suspect was noticed: a store or native code gave a reference up, what held it was freed, a register names it, it was parked and is used again. */
+enum { GCL_BY_DROP, GCL_BY_FREE, GCL_BY_REG, GCL_BY_PARK, GCL_WAYS };
+static inline void gcl_note(JSRuntime *rt, JSValueConst v, int way);
+static inline void gcl_drop(JSRuntime *rt, JSValueConst v);
 static inline void gcp_moved(JSRuntime *rt, JSValueConst v)
 {
     if (unlikely(rt->gcp.more) && JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_GC_ENROLLED(JS_VALUE_GET_PTR(v)))
         gcp_touch(rt, JS_VALUE_GET_PTR(v));
+    if (unlikely(rt->gcl.on))
+        gcl_drop(rt, v);
 }
 static bool gcp_dead_add(JSRuntime *rt, JSValue v);
 struct JSFreeNode;
 static bool gcp_tree_wait(JSRuntime *rt, const struct JSFreeNode *stk, int n, JSObject *p, uint32_t k);
 static int gcp_check_on;
+static void gcl_suspect(JSRuntime *rt, JSObject *p, int way);
+static void gcl_drop_var(JSRuntime *rt, struct JSVarRef *vr);
+static bool gcl_shell(JSRuntime *rt, JSObject *p);
+static void gcl_forget(JSRuntime *rt);
+static void gcl_stats(JSRuntime *rt);
+static void gcl_search(JSRuntime *rt);
+static inline void gcl_note(JSRuntime *rt, JSValueConst v, int way)
+{
+    JSObject *p;
+
+    if (likely(!rt->gcl.on) || JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
+        return;
+    p = JS_VALUE_GET_PTR(v);
+    if (JS_REF_COUNT(p) > 0 && JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && !p->gc_young && !JS_GC_MARK(p) && p->class_id != JS_CLASS_C_FUNCTION) {
+        if (rt->gcl.way[way].rare && (++rt->gcl.way[way].tick & 15) != 0)
+            return;
+        gcl_suspect(rt, p, way);
+    }
+}
+/* `v` lost a reference that the heap or native code held and has others: what it is part of may be garbage now. */
+static inline void gcl_drop(JSRuntime *rt, JSValueConst v) { gcl_note(rt, v, GCL_BY_DROP); }
+/* Take a reference of the heap away. True: it was the last. */
+static inline __attribute__((always_inline)) bool js_drop(JSRuntime *rt, JSValueConst v)
+{
+    if (--JS_REF_COUNT(JS_VALUE_GET_PTR(v)) <= 0)
+        return true;
+    if (unlikely(rt->gcl.on))
+        gcl_drop(rt, v);
+    return false;
+}
+static inline bool gcl_work(JSRuntime *rt) { return rt->gcl.on && rt->gcl.sus_n - rt->gcl.later_n >= 500; }
 static void gcp_in_reconcile(JSRuntime *rt);
 static void gcp_table_free(JSRuntime *rt);
 static inline bool gcp_over(JSRuntime *rt) { return js_cycles() >= rt->gcp.deadline; }
 static inline bool gcp_busy(JSRuntime *rt) { return rt->gcp.dead_at < rt->gcp.dead_n || rt->gcp.part_n != 0 || !list_empty(&rt->gcp.dying); }
-static inline void gcp_note(JSRuntime *rt) { rt->gcp.more = rt->gcp.phase != GCP_IDLE || gcp_busy(rt); }
+static inline void gcp_note(JSRuntime *rt) { rt->gcp.more = rt->gcp.phase != GCP_IDLE || gcp_busy(rt) || gcl_work(rt); }
 static inline void js_free_value_rt(JSRuntime *rt, JSValue v) { if (Y_NEGCHK(v)) return; js_free_value_rt_slow(rt, v); }
 static void js_array_finalizer(JSRuntime *rt, JSValueConst val);
 static void js_array_mark(JSRuntime *rt, JSValueConst val,
@@ -5899,6 +5952,8 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     rt->gcp.young_max = 1000;
     if (js_env("QJS_GC_PIECES"))
         JS_SetGCPieces(rt, atoi(js_env("QJS_GC_PIECES")));
+    if (js_env("QJS_GC_LOCAL"))
+        JS_SetGCLocal(rt, atoi(js_env("QJS_GC_LOCAL")) != 0);
     if (js_env("QJS_GC_PIECES_CHECK"))
         gcp_check_on = 1;
 #if QJS_AOT
@@ -7603,8 +7658,17 @@ void JS_FreeRuntime(JSRuntime *rt)
 
     /* Nothing is live on the machine stack any more: a stale word in a frame slot must not pin an object (and its cycle) through the collection below. */
     rt->ss_final = true;
+    if (js_env("QJS_GC_STATS") && rt->gcl.on)
+        gcl_stats(rt);
+    rt->gcl.on = false;
     gcp_finish(rt);
+    gcl_forget(rt);         /* after it: an object it had yet to free may be a suspect */
     rt->gcp.on = false;
+    __builtin_free(rt->gcl.sus);
+    __builtin_free(rt->gcl.where);
+    __builtin_free(rt->gcl.seed);
+    __builtin_free(rt->gcl.set);
+    __builtin_free(rt->gcl.stk);
     JS_RunGC(rt);
 
 #if QJS_DRC
@@ -15203,6 +15267,8 @@ static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref)
                 }
             }
             js_free_rt(rt, var_ref);
+        } else if (unlikely(rt->gcl.on)) {
+            gcl_drop_var(rt, var_ref);
         }
     }
 }
@@ -15227,7 +15293,7 @@ static void js_array_finalizer(JSRuntime *rt, JSValueConst val)
     for(; i < n; i++) {
         JSValue v = JS_ARR_VALS(p)[i];
         if (JS_VALUE_HAS_REF_COUNT(v) &&
-            --JS_REF_COUNT(JS_VALUE_GET_PTR(v)) <= 0)
+            js_drop(rt, v))
             js_free_value_rt(rt, v);
     }
     if (!p->values_inline)
@@ -15420,7 +15486,7 @@ static void free_object(JSRuntime *rt, JSObject *p)
         if (likely(!(pr->flags & JS_PROP_TMASK))) {
             JSValue v = p->prop[i].u.value;
             if (JS_VALUE_HAS_REF_COUNT(v) && (SPL_K(7), 1) &&
-                --JS_REF_COUNT(JS_VALUE_GET_PTR(v)) <= 0)
+                js_drop(rt, v))
                 js_free_value_rt(rt, v);
         } else {
             free_property(rt, &p->prop[i], pr->flags);
@@ -15455,7 +15521,7 @@ static void free_object(JSRuntime *rt, JSObject *p)
     remove_gc_object(&p->header);
     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(p) != 0) {
         list_add_tail(&p->header.link, &rt->gc_zero_ref_count_list);
-    } else {
+    } else if (likely(!p->gc_young) || gcl_shell(rt, p)) {
         js_free_rt(rt, p);
     }
 }
@@ -15576,8 +15642,13 @@ static inline __attribute__((always_inline)) int free_tree_child(JSRuntime *rt, 
     uint32_t tag;
     int rc;
 
-    if (!JS_VALUE_HAS_REF_COUNT(v) || (rc = --JS_REF_COUNT(JS_VALUE_GET_PTR(v))) > 0)
+    if (!JS_VALUE_HAS_REF_COUNT(v))
         return sp;
+    if ((rc = --JS_REF_COUNT(JS_VALUE_GET_PTR(v))) > 0) {
+        if (unlikely(rt->gcl.on))
+            gcl_note(rt, v, GCL_BY_FREE);
+        return sp;
+    }
     tag = JS_VALUE_GET_TAG(v);
     if (tag == JS_TAG_OBJECT) {
         JSObject *c = JS_VALUE_GET_OBJ(v);
@@ -15695,7 +15766,8 @@ static void free_tree_at(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc)
 #ifndef QJS_EXP_NOLIST
         remove_gc_object(&p->header);
 #endif
-        js_free_block_acc(rt, p, acc);
+        if (likely(!p->gc_young) || gcl_shell(rt, p))
+            js_free_block_acc(rt, p, acc);
         if (sp == 0)
             return;
         p = stk[--sp].p;
@@ -15722,7 +15794,7 @@ static void free_function_object(JSRuntime *rt, JSObject *p, JSFreeAcc *acc)
     for(i = 0; i < sh->prop_count; i++, pr++) {
         if (likely(!(pr->flags & JS_PROP_TMASK))) {
             JSValue v = p->prop[i].u.value;
-            if (JS_VALUE_HAS_REF_COUNT(v) && --JS_REF_COUNT(JS_VALUE_GET_PTR(v)) <= 0)
+            if (JS_VALUE_HAS_REF_COUNT(v) && js_drop(rt, v))
                 js_free_value_rt(rt, v);
         } else {
             free_property(rt, &p->prop[i], pr->flags);
@@ -15733,6 +15805,8 @@ static void free_function_object(JSRuntime *rt, JSObject *p, JSFreeAcc *acc)
     js_free_shape(rt, sh);
     js_bytecode_function_finalizer(rt, JS_MKPTR(JS_TAG_OBJECT, p));
     remove_gc_object(&p->header);
+    if (unlikely(p->gc_young) && !gcl_shell(rt, p))
+        return;
     if (acc)
         js_free_block_acc(rt, p, acc);
     else
@@ -16366,6 +16440,8 @@ static void js_drc_unpin_range(void *opaque, JSValue *regs, uint32_t nregs)
             void *ptr = JS_VALUE_GET_PTR(v);
             if (--JS_REF_COUNT(ptr) <= 0)
                 js_drc_zero(rt, v);
+            else if (rt->gcl.on)
+                gcl_note(rt, v, GCL_BY_REG);        /* it lived because of this register, whose end no count tells */
         }
     }
 }
@@ -16798,6 +16874,7 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
             p = rt->zpark[i];
             JS_GC_IN_ZCT(p) = 0;
             if (JS_REF_COUNT(p) > 0 || unlikely(js_neverfree)) {
+                gcl_note(rt, JS_MKPTR(JS_TAG_OBJECT, p), GCL_BY_PARK);
                 DRC_ST(drc_st_resurrect);
 #ifdef QJS_DRC_STATS
                 drc_fate[drc_fate_slot(drc_zra[i])].res++;
@@ -16834,6 +16911,8 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
             DRC_ST(drc_st_resurrect);
             list_del(&p->link);
             JS_GC_IN_ZCT(p) = 0;   /* resurrected: no longer parked */
+            if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT)
+                gcl_note(rt, JS_MKPTR(JS_TAG_OBJECT, p), GCL_BY_PARK);
             if (JS_GC_NOTRACE(p))
                 list_add_tail(&p->link, &rt->gc_notrace_list);
             else
@@ -17105,7 +17184,7 @@ static void js_free_value_rt_slow(JSRuntime *rt, JSValue v)
                 JS_GC_NOTRACE(p) = 0;
                 list_add_tail(&p->link, &rt->tmp_obj_list);
 #if QJS_DRC
-            } else if (rt->gcp.phase != 0 && !JS_GC_MARK(p)) {
+            } else if ((rt->gcp.phase != 0 || rt->gcl.freeing) && !JS_GC_MARK(p)) {
                 js_drc_zero_slow(rt, v);        /* no garbage of the collection, which had its last reference */
 #endif
             }
@@ -17145,6 +17224,8 @@ no_inline void JS_FreeValueRT(JSRuntime *rt, JSValue v)
         SPL_K(6);
         if (--JS_REF_COUNT(p) <= 0) {
             js_free_value_rt(rt, v);
+        } else if (unlikely(rt->gcl.on)) {
+            gcl_drop(rt, v);
         }
     }
 }
@@ -17625,7 +17706,7 @@ static void gc_free_cycle_plain(JSRuntime *rt, JSObject *p, bool pure)
             if (!JS_VALUE_HAS_REF_COUNT(v) ||
                 (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && pr->atom != JS_ATOM_NULL))
                 continue;
-            if (--JS_REF_COUNT(JS_VALUE_GET_PTR(v)) <= 0)
+            if (js_drop(rt, v))
                 js_free_value_rt(rt, v);
         } else {
             free_property(rt, &p->prop[i], pr->flags);
@@ -17894,6 +17975,7 @@ static void gc_free_cycles(JSRuntime *rt)
 }
 
 #include "quickjs-gcpiece.inc"
+#include "quickjs-gclocal.inc"
 
 /* ---- young collection ------------------------------------------------------
    A trial deletion over the objects created since the previous collection instead of the whole heap: the algorithm of gc_decref / gc_scan / gc_free_cycles run on a
@@ -18280,6 +18362,8 @@ static void js_run_gc1(JSRuntime *rt, bool young)
 
     if (!young) {
         js_eval_forget(rt);
+        if (rt->gcl.on && js_env("QJS_GC_STATS"))
+            gcl_stats(rt);
         gcp_finish(rt);
     }
     gc_stat_init();
@@ -18334,6 +18418,8 @@ static void js_gc_passes(JSRuntime *rt, bool young, uint64_t t0, size_t sz0)
     if (!young)
         js_wasm_gc_pin(rt);
 #endif
+    if (!young)
+        gcl_forget(rt);
     if (young) {
         gc_young(rt);
         if (rt->gcp.on && rt->young.n >= 1000) {        /* as many as fit into a piece */
@@ -18514,6 +18600,13 @@ static void js_gc_auto_pinned(JSRuntime *rt)
     bool young = js_gc_pick_young(rt);
     size_t sz0 = rt->malloc_state.malloc_size;
 
+    if (rt->gcl.on && gcp_able(rt)) {       /* what is new is looked at in every reconcile, and gcp_due says when it is time for the whole heap */
+        size_t size = rt->malloc_state.malloc_size;
+
+        rt->gc_pending = false;
+        rt->malloc_gc_threshold = size + max_int64(size >> 3, GC_MIN_STEP);
+        return;
+    }
     gc_stat_init();
     if (!young && gcp_able(rt)) {
         gcp_full(rt);
@@ -18533,6 +18626,13 @@ static void js_gc_auto(JSRuntime *rt)
 {
     bool young;
 
+    if (rt->gcl.on && gcp_able(rt)) {       /* what is new is looked at in every reconcile, and gcp_due says when it is time for the whole heap */
+        size_t size = rt->malloc_state.malloc_size;
+
+        rt->gc_pending = false;
+        rt->malloc_gc_threshold = size + max_int64(size >> 3, GC_MIN_STEP);
+        return;
+    }
     young = js_gc_pick_young(rt);
     if (!young && gcp_able(rt)) {
         gcp_full(rt);
@@ -39881,7 +39981,7 @@ extern uint8_t *REGVM_CC J_TARGET(REGVM_ARGS) __attribute__((visibility("hidden"
         JSValue _v = js_dup(v), _o = FR(d); \
         FR(d) = _v; \
         if (unlikely(REGVM_HAS_COUNT(_o)) && \
-            unlikely(--JS_REF_COUNT(JS_VALUE_GET_PTR(_o)) <= 0)) { \
+            unlikely(js_drop(ctx->rt, _o))) { \
             f->set_v = _o; \
             __attribute__((musttail)) \
                 return regvm_t_free_slow(REGVM_TO(ip + (off), fr, f, ctx)); \
@@ -39893,7 +39993,7 @@ extern uint8_t *REGVM_CC J_TARGET(REGVM_ARGS) __attribute__((visibility("hidden"
         JSValue _v = (v), _o = FR(d); \
         FR(d) = _v; \
         if (unlikely(REGVM_HAS_COUNT(_o)) && \
-            unlikely(--JS_REF_COUNT(JS_VALUE_GET_PTR(_o)) <= 0)) { \
+            unlikely(js_drop(ctx->rt, _o))) { \
             f->set_v = _o; \
             __attribute__((musttail)) \
                 return regvm_t_free_slow(REGVM_TO(ip + (off), fr, f, ctx)); \
@@ -39910,7 +40010,7 @@ extern uint8_t *REGVM_CC J_TARGET(REGVM_ARGS) __attribute__((visibility("hidden"
             _o = _ot; \
         FR(d) = __JS_NewFloat64Arith(r); \
         if (unlikely(REGVM_HAS_COUNT(_ot)) && \
-            unlikely(--JS_REF_COUNT(JS_VALUE_GET_PTR(_o)) <= 0)) { \
+            unlikely(js_drop(ctx->rt, _o))) { \
             f->set_v = _o; \
             __attribute__((musttail)) \
                 return regvm_t_free_slow(REGVM_TO(ip + (off), fr, f, ctx)); \
@@ -40966,7 +41066,7 @@ static uint8_t *REGVM_CC regvm_t_put_field_cn(REGVM_ARGS)
                 js_aot_content_store(ctx->rt, p, e->slot_off / sizeof(JSProperty), cv);
                 *slot = cv;
                 if (unlikely(JS_VALUE_HAS_REF_COUNT(old)) &&
-                    unlikely(--JS_REF_COUNT(JS_VALUE_GET_PTR(old)) <= 0)) {
+                    unlikely(js_drop(ctx->rt, old))) {
                     f->set_v = old;
                     __attribute__((musttail))
                         return regvm_t_free_slow(REGVM_TO(ip + T_SZ_RASB, fr, f, ctx));
@@ -41352,7 +41452,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_return_nested(REGVM_A
     f = c;
 #if !QJS_DRC
     if (unlikely(REGVM_HAS_COUNT(old)) &&
-        unlikely(--JS_REF_COUNT(JS_VALUE_GET_PTR(old)) <= 0)) {
+        unlikely(js_drop(ctx->rt, old))) {
         f->set_v = old;
         __attribute__((musttail)) return regvm_t_free_slow(REGVM_TO(rip, f->fr, f, f->b->realm));
     }
@@ -44243,7 +44343,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_element_typed(REG
                 _old = regvm_load_value(_slot); \
                 *_slot = _v; \
                 if (unlikely(JS_VALUE_HAS_REF_COUNT(_old)) && \
-                    unlikely(--JS_REF_COUNT(JS_VALUE_GET_PTR(_old)) <= 0)) { \
+                    unlikely(js_drop(ctx->rt, _old))) { \
                     f->set_v = _old; \
                     __attribute__((musttail)) return regvm_t_free_slow(REGVM_TO(ip + T_SZ_RRR, fr, f, ctx)); \
                 } \
@@ -45144,7 +45244,7 @@ static uint8_t *REGVM_CC regvm_t_move_xfer(REGVM_ARGS)
         FR(d) = v;
         FR(s) = JS_UNDEFINED;
         if (unlikely(REGVM_HAS_COUNT(old)) &&
-            unlikely(--JS_REF_COUNT(JS_VALUE_GET_PTR(old)) <= 0)) {
+            unlikely(js_drop(ctx->rt, old))) {
             f->set_v = old;
             __attribute__((musttail))
                 return regvm_t_free_slow(REGVM_TO(ip + T_SZ_RR, fr, f, ctx));
@@ -45772,7 +45872,7 @@ static uint8_t *REGVM_CC regvm_t_get_field_chain(REGVM_ARGS)
     JSValue old1 = FR(d1);
     FR(d1) = v1;
     if (unlikely(REGVM_HAS_COUNT(old1)) &&
-        unlikely(--JS_REF_COUNT(JS_VALUE_GET_PTR(old1)) <= 0)) {
+        unlikely(js_drop(ctx->rt, old1))) {
         f->set_v = old1;
         __attribute__((musttail)) return regvm_t_get_field_chain_free1(REGVM_PASS);
     }
@@ -45816,7 +45916,7 @@ static uint8_t *REGVM_CC regvm_t_get_field_chain_own(REGVM_ARGS)
     JSValue old1 = FR(d1);
     FR(d1) = v1;
     if (unlikely(REGVM_HAS_COUNT(old1)) &&
-        unlikely(--JS_REF_COUNT(JS_VALUE_GET_PTR(old1)) <= 0)) {
+        unlikely(js_drop(ctx->rt, old1))) {
         f->set_v = old1;
         __attribute__((musttail)) return regvm_t_get_field_chain_free1(REGVM_PASS);
     }
@@ -45857,7 +45957,7 @@ static inline void regvm_store_intermediate(JSRuntime *rt, JSValue *slot, JSValu
 
     *slot = v;
     if (unlikely(REGVM_HAS_COUNT(old)) &&
-        unlikely(--JS_REF_COUNT(JS_VALUE_GET_PTR(old)) <= 0))
+        unlikely(js_drop(ctx->rt, old)))
         js_free_value_rt(rt, old);
 #endif
 }
@@ -45883,7 +45983,7 @@ static inline void regvm_store_intermediate_f64(JSRuntime *rt, JSValue *slot, do
 
     *slot = __JS_NewFloat64Arith(r);
     if (unlikely(REGVM_HAS_COUNT(old)) &&
-        unlikely(--JS_REF_COUNT(JS_VALUE_GET_PTR(old)) <= 0))
+        unlikely(js_drop(ctx->rt, old)))
         js_free_value_rt(rt, old);
 #endif
 }
@@ -46074,7 +46174,7 @@ static uint8_t *REGVM_CC regvm_t_put_field(REGVM_ARGS)
                 old = regvm_load_value(slot);
                 *slot = v;
                 if (unlikely(JS_VALUE_HAS_REF_COUNT(old)) &&
-                    unlikely(--JS_REF_COUNT(JS_VALUE_GET_PTR(old)) <= 0)) {
+                    unlikely(js_drop(ctx->rt, old))) {
                     f->set_v = old;
                     __attribute__((musttail))
                         return regvm_t_free_slow(REGVM_TO(ip + T_SZ_RASR, fr, f, ctx));
@@ -46134,7 +46234,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_field_rest(REGVM_
                 js_aot_content_store(ctx->rt, p, e->slot_off / sizeof(JSProperty), FR(v));
                 *slot = js_dup(FR(v));
                 if (unlikely(JS_VALUE_HAS_REF_COUNT(old)) &&
-                    unlikely(--JS_REF_COUNT(JS_VALUE_GET_PTR(old)) <= 0)) {
+                    unlikely(js_drop(ctx->rt, old))) {
                     f->set_v = old;
                     __attribute__((musttail))
                         return regvm_t_free_slow(REGVM_TO(ip + T_SZ_RASR, fr, f, ctx));
@@ -130114,6 +130214,7 @@ static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
     if (!p || p->u.promise.state != JS_PROMISE_PENDING)
         return; /* should never happen */
     JS_CONTEXT_PROMISE_EVENT(ctx, JS_PROMISE_HOOK_RESOLVE, promise, JS_UNDEFINED);
+    gcp_leave(ctx->rt, p);      /* what waits moves to the queue of jobs with the references it holds */
     last = p->u.promise.u.reactions;
     p->u.promise.u.result = JS_UNDEFINED;
     p->u.promise.state = JS_PROMISE_FULFILLED + is_reject;
