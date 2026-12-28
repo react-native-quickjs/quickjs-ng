@@ -1317,6 +1317,9 @@ struct JSRuntime {
        on its way out. */
     JSValue debug_thrown;
     bool debug_seen, debug_asking;
+    /* what the exception passes that the debugger is told of now, up to who takes it: so many frames, and the functions that wait for it, borrowed */
+    int debug_path_levels, debug_path_count, debug_path_size;
+    struct JSFunctionBytecode **debug_path;
 #endif
 #if QJS_EMBED
     JSEmbedRT embed;
@@ -2940,6 +2943,9 @@ typedef struct JSAsyncFunctionState {
     int argc; /* number of function arguments */
     bool throw_flag; /* used to throw an exception in JS_CallInternal() */
     bool one_block; /* the values of the frame are in the block of what holds this, and go with it */
+#if JS_ENABLE_DEBUGGER
+    bool debug_awaited; /* a debugger waits until it goes on: another one at the same address later does not have this */
+#endif
 #if QJS_REGVM
     /*
      * What freeing or marking a suspended register frame needs, recorded when
@@ -8955,6 +8961,28 @@ static JSValue js_debug_private(JSContext *ctx, JSValueConst this_val, int argc,
 static void js_wasm_debug_info(const JSDebugFrame *f, JSDebugFrameInfo *info);
 #endif
 
+/* What keeps the frame while its function waits, or NULL. */
+static JSAsyncFunctionState *js_debug_state_of(const JSDebugFrame *f, const JSFunctionBytecode *b)
+{
+    if (b == NULL || b->func_kind == JS_FUNC_NORMAL || f->at.sf == NULL || f->at.sf->cur_gc_obj == NULL)
+        return NULL;
+    return container_of(f->at.sf, JSAsyncFunctionState, frame);
+}
+
+/* What does not depend on where the function is. */
+static void js_debug_func_info(JSRuntime *rt, const JSFunctionBytecode *b, JSDebugFrameInfo *info)
+{
+    info->filename = b->filename;
+    info->func_name = b->func_name;
+    info->realm = b->realm;
+    info->script_id = b->script_id;
+    info->is_strict = b->is_strict_mode;
+    info->func_line = b->line_num;
+    info->func_col = b->col_num;
+    js_debug_func_start(rt, b, &info->func_line, &info->func_col);
+    js_debug_func_end(rt, b, &info->func_end_line, &info->func_end_col);
+}
+
 int JS_GetFrameInfoAtLevel(JSContext *ctx, int level, JSDebugFrameInfo *info)
 {
     JSDebugFrame fr;
@@ -8987,17 +9015,37 @@ int JS_GetFrameInfoAtLevel(JSContext *ctx, int level, JSDebugFrameInfo *info)
             info->func_name = js_debug_native_name(ctx->rt, JS_VALUE_GET_OBJ(fr.at.sf->cur_func));
         return 0;
     }
-    info->filename = b->filename;
-    info->func_name = b->func_name;
-    info->realm = b->realm;
+    js_debug_func_info(ctx->rt, b, info);
     info->activation = fr.at.sf;
-    info->script_id = b->script_id;
-    info->is_strict = b->is_strict_mode;
-    info->func_line = b->line_num;
-    info->func_col = b->col_num;
-    js_debug_func_start(ctx->rt, b, &info->func_line, &info->func_col);
-    js_debug_func_end(ctx->rt, b, &info->func_end_line, &info->func_end_col);
+    if (js_debug_state_of(&fr, b) != NULL)
+        info->is_awaited = js_debug_state_of(&fr, b)->debug_awaited;
     info->line = js_debug_frame_line(ctx, &fr, &info->col);
+    return 0;
+}
+
+const void *JS_AwaitDebugActivation(JSContext *ctx, int level)
+{
+    JSDebugFrame fr;
+    JSAsyncFunctionState *s;
+
+    if (!js_debug_find_frame(ctx->rt, level, &fr) || (s = js_debug_state_of(&fr, js_debug_frame_fn(&fr))) == NULL)
+        return NULL;
+    s->debug_awaited = true;
+    return &s->frame;
+}
+
+int JS_GetDebugCatchPath(JSContext *ctx, int i, JSDebugFrameInfo *info)
+{
+    const JSRuntime *rt = ctx->rt;
+
+    if (i < rt->debug_path_levels)
+        return JS_GetFrameInfoAtLevel(ctx, i, info);
+    memset(info, 0, sizeof(*info));
+    info->line = info->col = -1;
+    i -= rt->debug_path_levels;
+    if (i >= rt->debug_path_count)
+        return -1;
+    js_debug_func_info(ctx->rt, rt->debug_path[i], info);
     return 0;
 }
 
@@ -9028,6 +9076,8 @@ int JS_GetStackDepth(JSContext *ctx)
 
 void JS_HoldDebugStack(JSContext *ctx, bool on) { (void)ctx; (void)on; }
 const void *JS_GetDebugAwaiter(JSContext *ctx, int level) { (void)ctx; (void)level; return NULL; }
+const void *JS_AwaitDebugActivation(JSContext *ctx, int level) { (void)ctx; (void)level; return NULL; }
+int JS_GetDebugCatchPath(JSContext *ctx, int i, JSDebugFrameInfo *info) { (void)ctx; (void)i; (void)info; return -1; }
 void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_SetNextScriptColumn(JSRuntime *rt, int col) { (void)rt; (void)col; }
 void JS_SetDebugWasm(JSRuntime *rt, bool on) { (void)rt; (void)on; }
@@ -35627,6 +35677,7 @@ static int js_debug_return_reg(JSRuntime *rt, const JSFunctionBytecode *b, const
 #endif
 
 /* An exception leaves the instruction the innermost frame is at. Its position is known, and nothing was unwound. */
+static bool js_debug_same(JSValueConst a, JSValueConst b);
 static no_inline void js_debug_exception(JSContext *ctx);
 static no_inline void js_debug_take_call(JSContext *ctx, JSValueConst func, JSValueConst this_val, int argc, JSValueConst *argv);
 static no_inline JSValue js_debug_call_again(JSContext *ctx);
@@ -59885,6 +59936,9 @@ static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
     sf->cur_pc = b->byte_code_buf;
     arg_buf_len = max_int(b->arg_count, argc);
     s->one_block = room != NULL;
+#if JS_ENABLE_DEBUGGER
+    s->debug_awaited = false;
+#endif
     sf->arg_buf = room;
     if (room == NULL && (sf->arg_buf = js_malloc(ctx, async_func_size(b, argc))) == NULL)
         return -1;
@@ -112708,6 +112762,13 @@ static JSValue js_aggregate_error_constructor(JSContext *ctx,
                                  JS_CLASS_ERROR);
     if (JS_IsException(obj))
         return obj;
+#if QJS_EMBED
+    if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_message, js_new_string8(ctx, "All promises were rejected"),
+                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
+#endif
     if (JS_DefinePropertyValueConst(ctx, obj, JS_ATOM_errors, errors,
                                     JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0) {
         JS_FreeValue(ctx, obj);
@@ -131886,6 +131947,14 @@ static JSValue js_new_suppressed_error(JSContext *ctx, JSValueConst error,
     }
     build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0,
                     JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL);
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(ctx->debug_exception != NULL) && js_debug_same(error, ctx->rt->debug_thrown)) {
+        /* it goes on in the place of the error that the debugger was told of */
+        JSValue old = ctx->rt->debug_thrown;
+        ctx->rt->debug_thrown = js_dup(obj);
+        JS_FreeValue(ctx, old);
+    }
+#endif
     return obj;
 }
 
@@ -133258,7 +133327,15 @@ static JSValue js_promise_try(JSContext *ctx, JSValueConst this_val,
         is_reject = 1;
         ret = JS_GetException(ctx);
     }
+#if JS_ENABLE_DEBUGGER
+    const bool no_reject = ctx->rt->debug_no_reject;
+    if (is_reject)
+        ctx->rt->debug_no_reject = true; /* the throw was told */
+#endif
     ret2 = JS_Call(ctx, resolving_funcs[is_reject], JS_UNDEFINED, 1, vc(&ret));
+#if JS_ENABLE_DEBUGGER
+    ctx->rt->debug_no_reject = no_reject;
+#endif
     JS_FreeValue(ctx, resolving_funcs[0]);
     JS_FreeValue(ctx, resolving_funcs[1]);
     JS_FreeValue(ctx, ret);
@@ -143151,6 +143228,31 @@ static bool js_debug_same(JSValueConst a, JSValueConst b)
 
 /* ---- who catches ---- */
 
+/* The exception that the debugger is told of passes the function that waits, or is taken by it. Without memory it is left out. */
+static void js_debug_path_add(JSRuntime *rt, JSValueConst func)
+{
+    if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT || !js_class_has_bytecode(JS_VALUE_GET_OBJ(func)->class_id))
+        return;
+    if (rt->debug_path_count >= rt->debug_path_size) {
+        const int size = rt->debug_path_size * 2 + 16;
+        struct JSFunctionBytecode **p = js_realloc_rt(rt, rt->debug_path, size * sizeof(*p));
+
+        if (p == NULL)
+            return;
+        rt->debug_path = p;
+        rt->debug_path_size = size;
+    }
+    rt->debug_path[rt->debug_path_count++] = JS_VALUE_GET_OBJ(func)->u.func.function_bytecode;
+}
+
+/* The debugger was told. */
+static void js_debug_path_done(JSRuntime *rt)
+{
+    js_free_rt(rt, rt->debug_path);
+    rt->debug_path = NULL;
+    rt->debug_path_levels = rt->debug_path_count = rt->debug_path_size = 0;
+}
+
 /* Is there a `catch` around the `await` that the function waits at? */
 static bool js_debug_waiter_catches(JSContext *ctx, JSAsyncFunctionState *s)
 {
@@ -143238,7 +143340,11 @@ static bool js_debug_passes_on(JSContext *ctx, const JSObject *h, JSObject **pne
         *pnext = js_debug_settles(d->data[1]);
         return true;
     }
-    return d->func == js_promise_then_finally_func || d->func == js_async_from_sync_iterator_close;
+    if (d->func == js_promise_then_finally_func) {
+        js_debug_path_add(ctx->rt, d->data[1]);
+        return true;
+    }
+    return d->func == js_async_from_sync_iterator_close;
 }
 
 /* The async function that awaits the promise of the one at `level`: its JSDebugFrameInfo.activation, or NULL. */
@@ -143263,8 +143369,10 @@ const void *JS_GetDebugAwaiter(JSContext *ctx, int level)
         e = last;
         do {
             e = e->next;
-            if (e->kind == JS_JOB_AWAIT && js_job_waiter(e)->is_active)
+            if (e->kind == JS_JOB_AWAIT && js_job_waiter(e)->is_active) {
+                js_job_waiter(e)->func_state.debug_awaited = true;
                 return &js_job_waiter(e)->func_state.frame;
+            }
         } while (e != last);
         return NULL;
     }
@@ -143292,6 +143400,8 @@ static bool js_debug_promise_caught(JSContext *ctx, JSObject *p, int depth)
 
         e = e->next;
         if (e->kind == JS_JOB_AWAIT) {
+            if (js_job_waiter(e)->is_active)
+                js_debug_path_add(ctx->rt, js_job_waiter(e)->func_state.frame.cur_func);
             caught = js_job_waiter(e)->is_active && js_debug_waiter_catches(ctx, &js_job_waiter(e)->func_state);
             next = js_promise_of(js_job_waiter(e)->resolving_funcs[0]);
         } else {
@@ -143300,8 +143410,10 @@ static bool js_debug_promise_caught(JSContext *ctx, JSObject *p, int depth)
             next = js_debug_settles(handler);
             if (next == NULL) {
                 next = js_debug_settles(e->argv[JR_RESOLVE]);
-                if (JS_IsObject(handler) && !js_debug_passes_on(ctx, JS_VALUE_GET_OBJ(handler), &next, &caught))
+                if (JS_IsObject(handler) && !js_debug_passes_on(ctx, JS_VALUE_GET_OBJ(handler), &next, &caught)) {
+                    js_debug_path_add(ctx->rt, handler);
                     caught = true;
+                }
             }
         }
         if (!caught && next == NULL)
@@ -143329,13 +143441,18 @@ static bool js_debug_caught(JSContext *ctx, JSObject *promise, bool *prejects)
     if (promise != NULL && (promise->u.promise.state != JS_PROMISE_PENDING ||
                             (promise->u.promise.u.reactions == NULL && js_debug_follower(rt, promise) == NULL)))
         promise = NULL;
-    if (promise != NULL)
-        return js_debug_promise_caught(ctx, promise, 0);
     js_debug_walk_init(rt, &w);
     while (js_debug_walk_next(rt, &w, &f)) {
         JSFunctionBytecode *b = js_debug_frame_fn(&f);
         bool async;
 
+        rt->debug_path_levels++;
+        if (promise != NULL) {
+            /* who rejects it, and then what is attached to it */
+            if (b == NULL && f.wasm == NULL)
+                continue;
+            return js_debug_promise_caught(ctx, promise, 0);
+        }
 #if QJS_WASM && QJS_JIT && !QJS_JIT_TPL
         if (f.wasm != NULL && !rejection && js_wasm_debug_catches(rt, &f, rt->debug_thrown)) {
             *prejects = false;
@@ -143380,6 +143497,8 @@ static bool js_debug_caught(JSContext *ctx, JSObject *promise, bool *prejects)
             task = s != NULL ? js_debug_generator_promise(s) : NULL;
         }
     }
+    if (promise != NULL)
+        return js_debug_promise_caught(ctx, promise, 0);
     *prejects = rejection || rt->debug_job != NULL;
     if (task != NULL && js_debug_promise_caught(ctx, task, 0))
         return true;
@@ -143402,6 +143521,7 @@ static no_inline void js_debug_rejection(JSContext *ctx, JSValueConst promise, J
     rt->debug_asking = true;
     ctx->debug_exception(ctx, reason, JS_DEBUG_REJECTION | (js_debug_caught(ctx, p, &rejects) ? 0 : JS_DEBUG_UNCAUGHT), ctx->debug_exception_opaque);
     rt->debug_asking = false;
+    js_debug_path_done(rt);
     JS_FreeValueRT(rt, rt->current_exception);
     rt->current_exception = pending;
 }
@@ -143458,6 +143578,7 @@ static no_inline void js_debug_exception(JSContext *ctx)
     how = js_debug_caught(ctx, NULL, &rejects) ? 0 : JS_DEBUG_UNCAUGHT;
     ctx->debug_exception(ctx, exc, how | (rejects ? JS_DEBUG_TO_PROMISE : 0), ctx->debug_exception_opaque);
     rt->debug_asking = false;
+    js_debug_path_done(rt);
     if (rt->debug_restart != NULL) {
         /* it is not thrown on: the frames up to that one are left */
         JS_FreeValue(ctx, exc);

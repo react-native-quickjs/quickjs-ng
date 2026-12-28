@@ -59,3 +59,10 @@ debugger/es6/debug-stepin-generators # V8 passes the first entry into a generato
 debugger/step-out-of-try-finally # V8 does not mark a return inside `try` as one
 debugger/debug-stepout-scope-part2 # V8 counts more pauses, at statements of an eval that have no code
 debugger/debug-stepout-scope-part6 # V8 counts more pauses, at statements of an eval that have no code
+
+# Is an exception caught
+debugger/break-on-exception-compiler-errors # V8 takes a syntax error of eval() for caught when nobody catches it
+debugger/break-on-exception-promise-catch-prediction # V8 does not stop at a rejection by a foreign `then`, and is wrong about a promise with two followers
+debugger/es6/debug-promises/reject-with-invalid-reject # expects the constructor of a promise to be called without Symbol.species, which node and the language do not
+debugger/es6/debug-promises/reject-with-throw-in-reject # the same
+debugger/es6/debug-promises/reject-with-undefined-reject # the same
