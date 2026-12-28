@@ -32,7 +32,7 @@ jobs:
           - { name: Linux x64 compilers, runner: ubuntu-24.04, cc: clang-19, only: jit jit-asan jit-checks }
           - { name: Linux x64 modules, runner: ubuntu-24.04, cc: clang-19, only: modules modules-asan }
           - { name: Linux arm64, runner: ubuntu-24.04-arm, cc: clang-19 }
-          - { name: macOS and iOS, runner: macos-15, cc: clang }
+          - { name: macOS and iOS, runner: macos-26, cc: clang }
           - { name: Windows x64, runner: windows-latest, cc: clang }
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
