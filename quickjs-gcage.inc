@@ -34,7 +34,6 @@ static uint32_t gco_max_max = 200000;
 #define GCO_MAX_MAX gco_max_max
 
 static int gco_dbg;
-struct GCOCohort { struct list_head objs; GCOCohort *next; uint32_t n; uint64_t stamp, born; };
 
 /* Everything is on gc_obj_list again, for code that walks it. What it does not find there later is old. */
 static void gco_whole(JSRuntime *rt)

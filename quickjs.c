@@ -3835,6 +3835,7 @@ static void gcp_poll(JSRuntime *rt);
 static void gcp_finish(JSRuntime *rt);
 static void gcp_give_up(JSRuntime *rt);
 typedef struct GCOCohort GCOCohort;
+struct GCOCohort { struct list_head objs; GCOCohort *next; uint32_t n; uint64_t stamp, born; };
 static void gco_whole(JSRuntime *rt);
 static void gco_begin(JSRuntime *rt);
 static void gco_end(JSRuntime *rt);
@@ -13612,6 +13613,40 @@ static int y_shape_cmp(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
+/* The shapes on this list go to all[n ...], unless it is NULL; returns how many there are with them. */
+static size_t y_list_shapes(struct list_head *head, uintptr_t *all, size_t n)
+{
+    struct list_head *el;
+
+    list_for_each(el, head) {
+        JSGCObjectHeader *g = list_entry(el, JSGCObjectHeader, link);
+
+        if (JS_GC_TYPE(g) != JS_GC_OBJ_TYPE_SHAPE)
+            continue;
+        if (all != NULL)
+            all[n] = (uintptr_t)g;
+        n++;
+    }
+    return n;
+}
+/* A search in pieces and one by age have lists of their own for what lives. */
+static size_t y_all_shapes(JSRuntime *rt, uintptr_t *all)
+{
+    size_t n = y_list_shapes(&rt->gc_obj_list, all, 0);
+    GCOCohort *c;
+    int i;
+
+    if (rt->gcp.on)
+        n = y_list_shapes(&rt->gcp.todo, all, n);
+    if (rt->gco.on) {
+        n = y_list_shapes(&rt->gco.old, all, n);
+        for (i = 0; i < GCO_AGES; i++)
+            for (c = rt->gco.age[i].first; c != NULL; c = c->next)
+                n = y_list_shapes(&c->objs, all, n);
+    }
+    return n;
+}
+
 /* QJS_Y_CHECK: the shape of each cell of the nursery is one that exists and has no more properties than the cell has room for; or, when `edit` is about
    to be changed where it stands, or to be freed, no cell but `p` has it. */
 static no_inline void y_check_shapes(JSRuntime *rt, const JSShape *edit, const JSObject *p)
@@ -13624,20 +13659,11 @@ static no_inline void y_check_shapes(JSRuntime *rt, const JSShape *edit, const J
     if (yn == NULL || yn->nurs_n == 0)
         return;
     if (edit == NULL) {
-        struct list_head *el;
-
-        list_for_each(el, &rt->gc_obj_list)
-            n += JS_GC_TYPE(list_entry(el, JSGCObjectHeader, link)) == JS_GC_OBJ_TYPE_SHAPE;
+        n = y_all_shapes(rt, NULL);
         all = __builtin_malloc((n + 1) * sizeof(*all));
         if (all == NULL)
             return;
-        n = 0;
-        list_for_each(el, &rt->gc_obj_list) {
-            JSGCObjectHeader *g = list_entry(el, JSGCObjectHeader, link);
-
-            if (JS_GC_TYPE(g) == JS_GC_OBJ_TYPE_SHAPE)
-                all[n++] = (uintptr_t)g;
-        }
+        y_all_shapes(rt, all);
         qsort(all, n, sizeof(*all), y_shape_cmp);
     }
     for (i = 0; i < yn->nurs_n; i++) {
