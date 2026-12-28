@@ -1302,6 +1302,25 @@ TEST_F(CDPWaitTest, ABreakpointIsOnlyInAScriptThatHasItsPlace) {
   EXPECT_EQ(answer.find("scriptId", at + 1), std::string::npos) << answer;
 }
 
+#if QJS_EMBED
+TEST_F(CDPTest, AMistakeInJSONHasItsPlaceInTheText) {
+  QJSCDPSession *s = qjs_cdp_connect(agent_, 0, this, nullptr, true);
+  ASSERT_NE(s, nullptr);
+  auto place_of = [&](const std::string &text) {
+    sent_.clear();
+    const std::string message = R"J({"id":5,"method":"Runtime.evaluate","params":{"expression":")J" + text + "\"}}";
+    qjs_cdp_dispatch(s, message.c_str(), message.size());
+    const std::string answer = find(R"J("id":5)J");
+    const size_t at = answer.find("\"lineNumber\"", answer.find("exceptionDetails"));
+    return at == std::string::npos ? answer : answer.substr(at, answer.find(",\"scriptId\"", at) - at);
+  };
+  EXPECT_EQ(place_of("JSON.parse('//')"), R"J("lineNumber":0,"columnNumber":0)J");
+  EXPECT_EQ(place_of("JSON.parse('{\\\\n \\\"a\\\": y}')"), R"J("lineNumber":1,"columnNumber":6)J");
+  EXPECT_EQ(place_of("JSON.parse('[1,')"), R"J("lineNumber":0,"columnNumber":3)J");
+  qjs_cdp_disconnect(s);
+}
+#endif
+
 TEST_F(CDPWaitTest, AStaticBlockIsOneFrame) {
   run("new class { static a = 1; static { debugger; } }; 7", "block.js");
   const std::string paused = find("Debugger.paused");

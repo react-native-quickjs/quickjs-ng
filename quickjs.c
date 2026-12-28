@@ -64225,8 +64225,8 @@ static __exception int next_token(JSParseState *s)
 #define JSON_TEXT(ours, theirs) ours
 #endif
 
-/* The place is counted as the program does: in units of the string. */
-static int json_parse_error(JSParseState *s, const uint8_t *curp, const char *msg)
+/* The place is counted as the program does: in units of the string. Line and column from 1. */
+static int json_place(JSParseState *s, const uint8_t *curp, int *pline, int *pcol)
 {
     const uint8_t *p;
     int position = 0, line = 1, line_start = 0;
@@ -64240,8 +64240,25 @@ static int json_parse_error(JSParseState *s, const uint8_t *curp, const char *ms
             line_start = position;
         }
     }
-    return js_parse_error(s, "%s%s at position %d (line %d column %d)",
-                          msg, strstr(msg, "after JSON") ? "" : " in JSON", position, line, position - line_start + 1);
+    *pline = line;
+    *pcol = position - line_start + 1;
+    return position;
+}
+
+#if QJS_EMBED
+/* An error that is thrown now is at `curp`. */
+static void json_error_at(JSParseState *s, const uint8_t *curp) { json_place(s, curp, &s->token.line_num, &s->token.col_num); }
+#endif
+
+static int json_parse_error(JSParseState *s, const uint8_t *curp, const char *msg)
+{
+    int line, col;
+    const int position = json_place(s, curp, &line, &col);
+
+#if QJS_EMBED
+    json_error_at(s, curp);
+#endif
+    return js_parse_error(s, "%s%s at position %d (line %d column %d)", msg, strstr(msg, "after JSON") ? "" : " in JSON", position, line, col);
 }
 
 /* What stands at `p` cannot start a value, or is no word of JSON. */
@@ -64255,6 +64272,7 @@ static int json_parse_unexpected(JSParseState *s, const uint8_t *p, int depth)
     char ch[8], part[2 * AROUND * 4 + 1], *o = part;
     int i, before = 0, after = 0, total = 0;
 
+    json_error_at(s, p);
     for (i = 0; i < countof(special); i++)
         if (len == strlen(special[i]) && memcmp(s->buf_start, special[i], len) == 0)
             return js_parse_error(s, "\"%s\" is not valid JSON", special[i]);
@@ -127123,6 +127141,9 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr, int depth)
     default:
     def_token:
         if (s->token.val == TOK_EOF) {
+#if QJS_EMBED
+            json_error_at(s, s->buf_end);
+#endif
             js_parse_error(s, "Unexpected end of JSON input");
         } else {
             json_parse_unexpected(s, s->token.ptr, depth);
