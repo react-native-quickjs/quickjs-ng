@@ -35799,7 +35799,7 @@ static JSValue js_call_bound_function(JSContext *ctx, JSValueConst func_obj,
         if (js_check_stack_overflow(ctx->rt, 0))
             return JS_ThrowStackOverflow(ctx);
         if (JS_VALUE_GET_TAG(func) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(func)->class_id == JS_CLASS_C_FUNCTION)
-            return js_call_c_function(ctx, func, self, argc, argv, 0);
+            return ctx->rt->class_array[JS_CLASS_C_FUNCTION].call(ctx, func, self, argc, argv, 0);    /* an evaluation without side effects has its own there */
         return JS_Call(ctx, func, self, argc, argv);
     }
     if (unlikely(arg_count > JS_MAX_LOCAL_VARS))
