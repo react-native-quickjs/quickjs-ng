@@ -5,17 +5,17 @@
    counterpart is not certain, keep the code they have, and no breakpoint stops them. */
 
 #if JS_ENABLE_DEBUGGER
-typedef struct JSStopSwap {
+typedef struct JSOwnStopSwap {
     JSFunctionBytecode *from, *to; /* `to`: NULL if the function keeps its code */
-} JSStopSwap;
+} JSOwnStopSwap;
 
-typedef struct JSStopList {
+typedef struct JSOwnStopList {
     JSFunctionBytecode **b;
     int count, size;
     bool failed;
-} JSStopList;
+} JSOwnStopList;
 
-static void js_stops_push(JSStopList *l, JSFunctionBytecode *b)
+static void js_own_stops_push(JSOwnStopList *l, JSFunctionBytecode *b)
 {
     if (l->count == l->size) {
         int size = l->size ? l->size * 2 : 64;
@@ -32,22 +32,22 @@ static void js_stops_push(JSStopList *l, JSFunctionBytecode *b)
 }
 
 /* `b` and all functions in it */
-static void js_stops_tree(JSContext *ctx, JSStopList *l, JSFunctionBytecode *b)
+static void js_own_stops_tree(JSContext *ctx, JSOwnStopList *l, JSFunctionBytecode *b)
 {
     int i, first = l->count;
 
-    js_stops_push(l, b);
+    js_own_stops_push(l, b);
     for (; first < l->count && !l->failed; first++) {
         b = l->b[first];
         if (b->is_lazy && !js_is_late(b) && js_ready_function(ctx, b))
             continue;
         for (i = 0; b->cpool && i < b->cpool_count; i++)
             if (JS_VALUE_GET_TAG(b->cpool[i]) == JS_TAG_FUNCTION_BYTECODE)
-                js_stops_push(l, JS_VALUE_GET_PTR(b->cpool[i]));
+                js_own_stops_push(l, JS_VALUE_GET_PTR(b->cpool[i]));
     }
 }
 
-static int js_stops_order(const JSFunctionBytecode *a, const JSFunctionBytecode *b)
+static int js_own_stops_order(const JSFunctionBytecode *a, const JSFunctionBytecode *b)
 {
     if (a->line_num != b->line_num)
         return a->line_num < b->line_num ? -1 : 1;
@@ -58,13 +58,13 @@ static int js_stops_order(const JSFunctionBytecode *a, const JSFunctionBytecode 
     return 0;
 }
 
-static int js_stops_compare(const void *a, const void *b)
+static int js_own_stops_compare(const void *a, const void *b)
 {
-    return js_stops_order(*(JSFunctionBytecode *const *)a, *(JSFunctionBytecode *const *)b);
+    return js_own_stops_order(*(JSFunctionBytecode *const *)a, *(JSFunctionBytecode *const *)b);
 }
 
 /* Whether they capture the same variables in the same order, from the same places of the function around them */
-static bool js_stops_same_captures(const JSFunctionBytecode *a, const JSFunctionBytecode *b)
+static bool js_own_stops_same_captures(const JSFunctionBytecode *a, const JSFunctionBytecode *b)
 {
     int i;
 
@@ -81,7 +81,7 @@ static bool js_stops_same_captures(const JSFunctionBytecode *a, const JSFunction
 
 /* Which captured variable of `from` each one of `to` is; false if that is not certain. A function whose body was read late lists them in
    the order of the text, and perhaps some it does not use; one that was parsed at once in the order in which they were looked up. */
-static bool js_stops_map(const JSFunctionBytecode *from, const JSFunctionBytecode *to, int *map)
+static bool js_own_stops_map(const JSFunctionBytecode *from, const JSFunctionBytecode *to, int *map)
 {
     int i, j;
 
@@ -114,7 +114,7 @@ static bool js_stops_map(const JSFunctionBytecode *from, const JSFunctionBytecod
 }
 
 /* The function object gets the code. Its references are put in the order of that. */
-static bool js_stops_give(JSRuntime *rt, JSObject *p, JSFunctionBytecode *from, JSFunctionBytecode *to)
+static bool js_own_stops_give(JSRuntime *rt, JSObject *p, JSFunctionBytecode *from, JSFunctionBytecode *to)
 {
     JSVarRef **refs = p->u.func.var_refs, **old;
     const int count = from->closure_var_count, used = to->closure_var_count;
@@ -127,7 +127,7 @@ static bool js_stops_give(JSRuntime *rt, JSObject *p, JSFunctionBytecode *from, 
         if (!old)
             return false;
         map = (int *)(old + count);
-        if (!js_stops_map(from, to, map)) {
+        if (!js_own_stops_map(from, to, map)) {
             (free)(old);
             return false;
         }
@@ -154,59 +154,59 @@ static bool js_stops_give(JSRuntime *rt, JSObject *p, JSFunctionBytecode *from, 
 }
 
 /* The function of the sorted list that is at the place of `b`; NULL: none, or it is not certain which */
-static JSFunctionBytecode *js_stops_find(const JSStopList *l, JSFunctionBytecode *b)
+static JSFunctionBytecode *js_own_stops_find(const JSOwnStopList *l, JSFunctionBytecode *b)
 {
     JSFunctionBytecode **p, *to;
     int i;
 
-    p = l->count ? bsearch(&b, l->b, l->count, sizeof(*l->b), js_stops_compare) : NULL;
+    p = l->count ? bsearch(&b, l->b, l->count, sizeof(*l->b), js_own_stops_compare) : NULL;
     if (!p)
         return NULL;
     i = p - l->b;
     to = *p;
-    if ((i > 0 && !js_stops_order(l->b[i - 1], to)) || (i + 1 < l->count && !js_stops_order(l->b[i + 1], to)))
+    if ((i > 0 && !js_own_stops_order(l->b[i - 1], to)) || (i + 1 < l->count && !js_own_stops_order(l->b[i + 1], to)))
         return NULL;
     if (to->func_kind != b->func_kind || to->is_strict_mode != b->is_strict_mode || to->arg_count != b->arg_count ||
         to->defined_arg_count != b->defined_arg_count || to->has_prototype != b->has_prototype ||
-        to->is_derived_class_constructor != b->is_derived_class_constructor || !js_stops_map(b, to, NULL))
+        to->is_derived_class_constructor != b->is_derived_class_constructor || !js_own_stops_map(b, to, NULL))
         return NULL;
     return to;
 }
 
-static int js_stops_compare_swaps(const void *a, const void *b)
+static int js_own_stops_compare_swaps(const void *a, const void *b)
 {
-    uintptr_t x = (uintptr_t)((const JSStopSwap *)a)->from, y = (uintptr_t)((const JSStopSwap *)b)->from;
+    uintptr_t x = (uintptr_t)((const JSOwnStopSwap *)a)->from, y = (uintptr_t)((const JSOwnStopSwap *)b)->from;
 
     return x < y ? -1 : x > y;
 }
 
-static JSStopSwap *js_stops_swap_of(JSStopSwap *swaps, int count, JSFunctionBytecode *b)
+static JSOwnStopSwap *js_own_stops_swap_of(JSOwnStopSwap *swaps, int count, JSFunctionBytecode *b)
 {
-    JSStopSwap key = { b, NULL };
+    JSOwnStopSwap key = { b, NULL };
 
-    return count ? bsearch(&key, swaps, count, sizeof(*swaps), js_stops_compare_swaps) : NULL;
+    return count ? bsearch(&key, swaps, count, sizeof(*swaps), js_own_stops_compare_swaps) : NULL;
 }
 
 /* A frame has the code: it goes on where it is. */
-static void js_stops_keep(JSStopSwap *swaps, int count, JSFunctionBytecode *b)
+static void js_own_stops_keep(JSOwnStopSwap *swaps, int count, JSFunctionBytecode *b)
 {
-    JSStopSwap *w = b ? js_stops_swap_of(swaps, count, b) : NULL;
+    JSOwnStopSwap *w = b ? js_own_stops_swap_of(swaps, count, b) : NULL;
 
     if (w)
         w->to = NULL;
 }
 
-static void js_stops_keep_state(JSStopSwap *swaps, int count, const JSAsyncFunctionState *state)
+static void js_own_stops_keep_state(JSOwnStopSwap *swaps, int count, const JSAsyncFunctionState *state)
 {
-    js_stops_keep(swaps, count, js_code_of(state->frame.cur_func));
+    js_own_stops_keep(swaps, count, js_code_of(state->frame.cur_func));
 }
 
 int JS_AddScriptStops(JSContext *ctx, int script_id, JSDebugStop **stops)
 {
     JSRuntime *rt = ctx->rt;
     JSScript *s = js_script_by_id(ctx, script_id);
-    JSStopList made = { 0 }, old = { 0 };
-    JSStopSwap *swaps = NULL;
+    JSOwnStopList made = { 0 }, old = { 0 };
+    JSOwnStopSwap *swaps = NULL;
     struct list_head *el;
     JSObject *script;
     JSFunctionBytecode *top;
@@ -230,10 +230,10 @@ int JS_AddScriptStops(JSContext *ctx, int script_id, JSDebugStop **stops)
     if (!top)
         goto done;
     count = JS_GetDebugStops(ctx, (uint32_t)script_id, stops);
-    js_stops_tree(ctx, &made, top);
+    js_own_stops_tree(ctx, &made, top);
     if (made.failed)
         goto done;
-    qsort(made.b, made.count, sizeof(*made.b), js_stops_compare);
+    qsort(made.b, made.count, sizeof(*made.b), js_own_stops_compare);
 
     /* every object is on a list then: code that refers to nothing has one of its own */
     JS_RunGC(rt);
@@ -242,7 +242,7 @@ int JS_AddScriptStops(JSContext *ctx, int script_id, JSDebugStop **stops)
             JSFunctionBytecode *b = (JSFunctionBytecode *)list_entry(el, JSGCObjectHeader, link);
 
             if (JS_GC_TYPE(&b->header) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE && b->script == script && b->realm == ctx && !b->has_stops)
-                js_stops_push(&old, b);
+                js_own_stops_push(&old, b);
         }
     }
     if (old.failed || !old.count)
@@ -258,27 +258,27 @@ int JS_AddScriptStops(JSContext *ctx, int script_id, JSDebugStop **stops)
         const bool ready = !old.b[i]->is_lazy || js_is_late(old.b[i]) || !js_ready_function(ctx, old.b[i]);
 
         swaps[i].from = old.b[i];
-        swaps[i].to = ready ? js_stops_find(&made, old.b[i]) : NULL;
+        swaps[i].to = ready ? js_own_stops_find(&made, old.b[i]) : NULL;
     }
-    qsort(swaps, old.count, sizeof(*swaps), js_stops_compare_swaps);
+    qsort(swaps, old.count, sizeof(*swaps), js_own_stops_compare_swaps);
 
     js_debug_walk_init(rt, &walk);
     while (js_debug_walk_next(rt, &walk, &frame))
-        js_stops_keep(swaps, old.count, js_debug_frame_fn(&frame));
+        js_own_stops_keep(swaps, old.count, js_debug_frame_fn(&frame));
     list_for_each(el, &rt->gc_obj_list) {
         JSGCObjectHeader *g = list_entry(el, JSGCObjectHeader, link);
 
         if (JS_GC_TYPE(g) == JS_GC_OBJ_TYPE_ASYNC_FUNCTION) {
             if (((JSAsyncFunctionData *)g)->is_active)
-                js_stops_keep_state(swaps, old.count, &((JSAsyncFunctionData *)g)->func_state);
+                js_own_stops_keep_state(swaps, old.count, &((JSAsyncFunctionData *)g)->func_state);
         } else if (JS_GC_TYPE(g) == JS_GC_OBJ_TYPE_JS_OBJECT) {
             JSObject *p = (JSObject *)g;
 
             if (p->class_id == JS_CLASS_GENERATOR && p->u.generator_data && p->u.generator_data->state != JS_GENERATOR_STATE_COMPLETED)
-                js_stops_keep_state(swaps, old.count, &p->u.generator_data->func_state);
+                js_own_stops_keep_state(swaps, old.count, &p->u.generator_data->func_state);
             else if (p->class_id == JS_CLASS_ASYNC_GENERATOR && p->u.async_generator_data &&
                      p->u.async_generator_data->state != JS_ASYNC_GENERATOR_STATE_COMPLETED)
-                js_stops_keep_state(swaps, old.count, &p->u.async_generator_data->func_state);
+                js_own_stops_keep_state(swaps, old.count, &p->u.async_generator_data->func_state);
         }
     }
 
@@ -289,12 +289,12 @@ int JS_AddScriptStops(JSContext *ctx, int script_id, JSDebugStop **stops)
 #endif
     list_for_each(el, &rt->gc_obj_list) {
         JSObject *p = (JSObject *)list_entry(el, JSGCObjectHeader, link);
-        JSStopSwap *w;
+        JSOwnStopSwap *w;
 
         if (JS_GC_TYPE(&p->header) != JS_GC_OBJ_TYPE_JS_OBJECT || !js_class_has_bytecode(p->class_id) || !p->u.func.function_bytecode)
             continue;
-        w = js_stops_swap_of(swaps, old.count, p->u.func.function_bytecode);
-        if (!w || !w->to || !js_stops_give(rt, p, w->from, w->to))
+        w = js_own_stops_swap_of(swaps, old.count, p->u.func.function_bytecode);
+        if (!w || !w->to || !js_own_stops_give(rt, p, w->from, w->to))
             continue;
 #if QJS_JIT
         if (w->from->jit_self == p)
@@ -308,12 +308,12 @@ int JS_AddScriptStops(JSContext *ctx, int script_id, JSDebugStop **stops)
         JSFunctionBytecode *b = old.b[i];
 
         for (j = 0; !b->is_lazy && b->cpool && j < b->cpool_count; j++) {
-            JSStopSwap *w;
+            JSOwnStopSwap *w;
 
             if (JS_VALUE_GET_TAG(b->cpool[j]) != JS_TAG_FUNCTION_BYTECODE)
                 continue;
-            w = js_stops_swap_of(swaps, old.count, JS_VALUE_GET_PTR(b->cpool[j]));
-            if (w && w->to && js_stops_same_captures(w->from, w->to)) {
+            w = js_own_stops_swap_of(swaps, old.count, JS_VALUE_GET_PTR(b->cpool[j]));
+            if (w && w->to && js_own_stops_same_captures(w->from, w->to)) {
                 b->cpool[j] = js_dup(JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, w->to));
                 JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, w->from));
             }

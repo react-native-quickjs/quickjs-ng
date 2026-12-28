@@ -124207,7 +124207,6 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
         JS_ThrowSyntaxError(ctx, "%s", error_msg);
 #endif
         return JS_EXCEPTION;
-#endif
     }
 
     ret = js_new_string8_len(ctx, (void *)&re_bytecode_buf,
