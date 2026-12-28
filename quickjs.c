@@ -133666,7 +133666,13 @@ static void js_promise_settle(JSContext *ctx, JSValueConst promise, JSValueConst
         args[0] = promise;
         args[1] = resolution;
         args[2] = then;
-        e = js_job_new(ctx, JS_JOB_FOLLOW, JR_COUNT, 3, args);
+        /* the job is one of the realm of `then` */
+        JSContext *where = JS_GetFunctionRealm(ctx, then);
+        if (where == NULL) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            where = ctx;
+        }
+        e = js_job_new(where, JS_JOB_FOLLOW, JR_COUNT, 3, args);
         if (e == NULL) {
             JS_ThrowOutOfMemory(ctx);
             JS_FreeValue(ctx, then);

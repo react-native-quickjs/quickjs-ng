@@ -22,4 +22,20 @@ if (typeof $262 !== "undefined") {
     assert([1].map(other.eval("(async (x) => x)"))[0] instanceof other.Promise, true);
     // what goes wrong before the body is one of the function's realm as well
     await other.eval("(async function ({ a }) {})")(null).then(() => assert(false), (e) => assert(e instanceof other.TypeError, true));
+
+    // a `then` of the other realm: what it is given are functions of that realm
+    let args;
+    other.keep = (...a) => { args = a; };
+    const thenable = other.eval("({ then(a, b) { keep(a, b); a(5); } })");
+    assert(await new Promise((ok) => ok(thenable)), 5);
+    assert(args.length, 2);
+    for (const f of args)
+        assert(Object.getPrototypeOf(f) === other.Function.prototype, true);
+    // and one of this realm that the other settles with
+    args = null;
+    const back = { then(...a) { args = a; a[0](6); } };
+    other.back = back;
+    assert(await other.eval("new Promise((ok) => ok(back))"), 6);
+    for (const f of args)
+        assert(Object.getPrototypeOf(f) === Function.prototype, true);
 }
