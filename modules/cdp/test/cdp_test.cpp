@@ -1271,6 +1271,16 @@ TEST_F(CDPWaitTest, AnEvaluationInAModuleHasItsImportMeta) {
   EXPECT_NE(find(R"J("id":7)J").find("SyntaxError"), std::string::npos) << find(R"J("id":7)J");
 }
 
+TEST_F(CDPWaitTest, TheScopeOfAModuleIsAllOfIt) {
+  static const char source[] = "export let m = 1;\ndebugger;\nm;";
+  JSValue v = JS_Eval(ctx_, source, sizeof(source) - 1, "whole.mjs", JS_EVAL_TYPE_MODULE);
+  EXPECT_FALSE(JS_IsException(v));
+  JS_FreeValue(ctx_, v);
+  const std::string paused = find("Debugger.paused");
+  EXPECT_NE(paused.find(R"J("type":"module")J"), std::string::npos) << paused;
+  EXPECT_NE(paused.find(R"J("lineNumber":2,"columnNumber":2})J"), std::string::npos) << paused;
+}
+
 // Two scripts of one file in the same line: a breakpoint is only in the one that has the place.
 TEST_F(CDPWaitTest, ABreakpointIsOnlyInAScriptThatHasItsPlace) {
   run("var first = 1; 0", "two.html");

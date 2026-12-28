@@ -1266,10 +1266,12 @@ static Json *scope_chain(Session *s, JSContext *ctx, int level, int script) {
     if (name && *name && (*name != '<' || strstr(name, "_initializer>")) && strcmp(k->kind, "global") != 0)
       json_set_string(e, "name", name);
     JS_FreeCString(ctx, name);
-    if (k->line > 0 && k->end_line > 0) {
-      const int of = k->script ? (int)k->script : script;
-      const Script *text = script_by_id(s->agent, of);
-      int line = k->line, col = k->col, end_line = k->end_line, end_col = k->end_col;
+    const int of = k->script ? (int)k->script : script;
+    const Script *text = script_by_id(s->agent, of);
+    const bool whole = text && k->end_line <= 0 && strcmp(k->kind, "module") == 0; /* a module is all of its script */
+    if (whole || (k->line > 0 && k->end_line > 0)) {
+      int line = whole ? text->line + 1 : k->line, col = whole ? text->col + 1 : k->col,
+          end_line = whole ? text->end_line + 1 : k->end_line, end_col = whole ? text->end_col + 1 : k->end_col;
       shown_place(text, &line, &col);
       shown_place(text, &end_line, &end_col);
       json_set(e, "startLocation", location(of, line, col));
