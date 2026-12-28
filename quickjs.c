@@ -62562,9 +62562,16 @@ static int js_parse_unexpected(JSParseState *s)
         return js_parse_error(s, "Unexpected identifier 'yield'");
     if (s->token.val == TOK_PRIVATE_NAME)
         return js_parse_error(s, "Unexpected identifier '%s'", JS_AtomGetStr(s->ctx, buf, sizeof(buf), s->token.u.ident.atom));
-    if (s->token.val == '\\' && s->buf_end - s->token.ptr >= 6 && s->token.ptr[1] == 'u' && s->token.ptr[2] != '{') {
-        js_mistake_at(s, s->token.ptr, s->token.ptr + 6);
-        return js_parse_error(s, "Invalid Unicode escape sequence");
+    if (s->token.val == '\\' && s->buf_end - s->token.ptr >= 2 && s->token.ptr[1] == 'u' && (s->buf_end - s->token.ptr == 2 || s->token.ptr[2] != '{')) {
+        const uint8_t *q = s->token.ptr + 2;
+
+        while (q < s->buf_end && q < s->token.ptr + 6 && from_hex(*q) >= 0)
+            q++;
+        /* one that is well formed stands for a character that no name has */
+        if (q < s->token.ptr + 6) {
+            js_mistake_at(s, s->token.ptr, s->buf_end - s->token.ptr < 6 ? s->buf_end : s->token.ptr + 6);
+            return js_parse_error(s, "Invalid Unicode escape sequence");
+        }
     }
     if (s->token.val == '\\' || s->token.val == '@')
         return js_parse_error(s, "Invalid or unexpected token");
@@ -72033,7 +72040,9 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                         goto var_error;
                     }
 #endif
+#if QJS_EMBED
                     js_mistake_before(s);
+#endif
                     js_parse_error(s, "missing initializer for variable");
                     goto var_error;
                 }
