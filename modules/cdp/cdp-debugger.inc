@@ -1556,9 +1556,11 @@ static int on_statement(
   if (flags != JS_DEBUG_TRACE_CALL) agent->muted_line = 0;
 
   /* breakpoints: of the stops at one place the first */
-  const bool again = flags == JS_DEBUG_TRACE_CALL && agent->seen_line == line &&
-                     agent->seen_col == col && agent->seen_script == f.script_id &&
-                     agent->seen_depth == depth;
+  /* where an `await` or a `yield` begins to wait is no place of its own: the statement had its stop */
+  const bool again = flags == JS_DEBUG_TRACE_SUSPEND ||
+                     (flags == JS_DEBUG_TRACE_CALL && agent->seen_line == line &&
+                      agent->seen_col == col && agent->seen_script == f.script_id &&
+                      agent->seen_depth == depth);
   if (!again) {
     for (int i = 0; i < agent->nplaces && !agent->dead; i++) {
       Place *p = &agent->places[i];

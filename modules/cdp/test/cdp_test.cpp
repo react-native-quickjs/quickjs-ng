@@ -948,6 +948,27 @@ TEST_F(CDPWaitTest, AStepOutOfAnAsyncFunctionEndsInTheOneThatAwaitsIt) {
   EXPECT_NE(find(R"J("reason":"step")J").find(R"J("functionName":"outer")J"), std::string::npos);
 }
 
+// The place where an `await` or a `yield` begins to wait is that of the statement again: one pause for each time that the statement starts.
+TEST_F(CDPWaitTest, ABreakpointAtAnAwaitStopsOnce) {
+  send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"await.js","lineNumber":1}})J");
+  run("async function f() {\n  return await 1 + await 2;\n}\nf(); 0", "await.js");
+  drain();
+  EXPECT_EQ(pauses(), 1);
+}
+
+TEST_F(CDPWaitTest, ABreakpointAtAYieldStopsOnce) {
+  send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"yield.js","lineNumber":1}})J");
+  run("function* f() {\n  yield 1;\n}\nfor (const x of f()); 0", "yield.js");
+  EXPECT_EQ(pauses(), 1);
+}
+
+TEST_F(CDPWaitTest, ABreakpointInAForAwaitStopsOnceForEachValue) {
+  send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"loop.js","lineNumber":1,"columnNumber":13}})J");
+  run("async function f() {\n  for await (const x of [1, 2, 3]);\n}\nf(); 0", "loop.js");
+  drain();
+  EXPECT_EQ(pauses(), 3);
+}
+
 // The generator has never written the slot of `arguments`.
 TEST_F(CDPWaitTest, AnEvaluationReadsTheArgumentsOfAResumedGenerator) {
   answers_ = {evaluate_command(5, "0", "arguments[0]")};
