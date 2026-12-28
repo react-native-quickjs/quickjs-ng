@@ -2208,7 +2208,8 @@ static int calls_several(const JJFn *fn)
     uint32_t i;
 
     for (i = 0; i < fn->ncalls; i++)
-        if (fn->calls[i].n > 1 || (fn->calls[i].n == 1 && fn->calls[i].t[0].given != NULL && fn->calls[i].t[0].given->n > 1))
+        if (fn->calls[i].n > 1 || (fn->calls[i].n == 1 && ((fn->calls[i].t[0].given != NULL && fn->calls[i].t[0].given->n > 1) ||
+                                                           (fn->fb != NULL && (fn->fb[fn->calls[i].pc] & JF_SHAPE)))))
             return 1;
     return 0;
 }
