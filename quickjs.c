@@ -4030,6 +4030,7 @@ static inline size_t js_old_size(JSRuntime *rt)
     return rt->malloc_state.malloc_size > rt->gcp.fresh ? rt->malloc_state.malloc_size - rt->gcp.fresh : 0;
 }
 /* When all that outlives the nursery is counted. The end is there because one large block that the program made and keeps is no reason for a long stop. */
+#define GCP_DEAD_FEW 20000      /* trees that wait to be freed */
 static void gcp_set_goal(JSRuntime *rt)
 {
     size_t now = rt->malloc_state.malloc_size, old = js_old_size(rt), more = old > rt->gcp.size_last ? old - rt->gcp.size_last : 0;
@@ -4037,6 +4038,9 @@ static void gcp_set_goal(JSRuntime *rt)
     rt->gco.made += more;
     rt->gco.fresh = more;
     rt->gcp.goal = now > 2 * more ? now - 2 * more : 0;
+    /* While little waits, the polls until the next reconcile free it in stops of their own. */
+    if (rt->gco.on && rt->gcp.dead_n - rt->gcp.dead_at + rt->gcp.part_n < GCP_DEAD_FEW)
+        rt->gcp.goal = now;
     rt->gcp.free_end = rt->gcp.deadline + 6000000;
 }
 static inline bool gcp_busy(JSRuntime *rt) { return rt->gcp.dead_at < rt->gcp.dead_n || rt->gcp.part_n != 0 || !list_empty(&rt->gcp.dying); }

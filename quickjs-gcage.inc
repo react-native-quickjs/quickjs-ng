@@ -24,8 +24,8 @@
 #define GCO_ALL     (1 << 28)
 #define GCO_COUNT   (GCO_ALL - 1)
 #define GCO_BIG     4000            /* a container that holds more is no member: it would take too long. It holds what it holds from outside */
-#define GCO_UNIT    ((size_t)(gcp_small ? 1 : 256) << 10)     /* a cohort is closed when it is so large */
-#define GCO_AGE_MIN ((size_t)(gcp_small ? 4 : 1024) << 10)       /* so much has to be made old after it before it is looked at: this, */
+#define GCO_UNIT    ((size_t)(gcp_small ? 0 : 256) << 10)     /* a cohort is closed when it is so large */
+#define GCO_AGE_MIN ((size_t)(gcp_small ? 0 : 1024) << 10)       /* so much has to be made old after it before it is looked at: this, */
 #define GCO_AGE_MAX ((size_t)64 << 20)      /* at most this, and never more than half of what lives */
 #define GCO_OLDER   4               /* and so many times that for the second time */
 #define GCO_MUCH    ((size_t)16 << 20)      /* so much may wait to be looked at while there is no time, or a quarter of what is in use */
@@ -643,6 +643,7 @@ static bool gco_wants(JSRuntime *rt)
 static void gco_in_reconcile(JSRuntime *rt)
 {
     size_t looked = 0, much = max_int64(GCO_MUCH, js_old_size(rt) / 4), behind;
+    uint64_t end = js_cycles() + rt->gcp.slice * 3;
     uint64_t seen;
     int age;
 
@@ -660,7 +661,7 @@ static void gco_in_reconcile(JSRuntime *rt)
                 rt->gco.waited = true;
                 return;
             }
-            if (looked != 0 && (behind < much || !rt->gco.die || looked > rt->gco.fresh * 2))
+            if (looked != 0 && (behind < much || !rt->gco.die || looked > rt->gco.fresh * 2 || (js_cycles() > end && behind < much * 2)))
                 break;
         }
         seen = rt->gco.st_seen[age];
@@ -685,7 +686,7 @@ static void gco_begin(JSRuntime *rt)
         rt->gco.age[i].first = rt->gco.age[i].last = NULL;
     gco_dbg = js_env("GCO_DBG") != NULL;
 
-    rt->gco.wait = (size_t)(js_env("GCO_W") ? atoi(js_env("GCO_W")) : 4) << (gcp_small ? 11 : 20);
+    rt->gco.wait = (size_t)(js_env("GCO_W") ? atoi(js_env("GCO_W")) : gcp_small ? 0 : 4) << 20;
     rt->gco.fixed = js_env("GCO_W") != NULL;
     rt->gco.max = 8000;
     if (js_env("GCO_MAXN")) gco_max_max = atoi(js_env("GCO_MAXN"));
