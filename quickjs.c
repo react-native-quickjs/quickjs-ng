@@ -59885,6 +59885,15 @@ static __attribute__((noinline)) JSValue js_create_from_ctor_cap_slow(JSContext 
                     proto = js_dup(pv);
                     goto proto_ready;
                 }
+            } else if (cp->class_id == JS_CLASS_C_FUNCTION) {
+                JSShapeProperty *prs = find_own_property(&ppr, cp, JS_ATOM_prototype);
+
+                if (prs != NULL && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL) {
+                    proto = js_dup(ppr->u.value);
+                    ppr = NULL;             /* nothing is remembered for them */
+                    goto proto_ready;
+                }
+                ppr = NULL;
             }
         }
         proto = JS_GetProperty(ctx, ctor, JS_ATOM_prototype);
