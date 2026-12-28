@@ -523,7 +523,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
     JSJitAcc *a;
     JSObject *p;
     uint32_t i, off = 0;
-    int elsewhere = 0, first = 0, private = jit_is_private(key), view;
+    int elsewhere = 0, first = 0, private = jit_is_private(key), view, symbol;
 
     if (JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT || !JS_VALUE_GET_OBJ(o)->shape->is_hashed)
         return 0;
@@ -532,6 +532,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
     /* a typed array answers for names that can be numbers, and has any other like an ordinary object */
     view = kind == ACC_GET && is_typed_array(p->class_id) && JS_VALUE_GET_TAG(key) == JS_TAG_STRING &&
            JS_VALUE_GET_STRING(key)->atom_type == JS_ATOM_TYPE_STRING && !js_atom_like_number(rt, js_get_atom_index(rt, JS_VALUE_GET_STRING(key)));
+    symbol = JS_VALUE_GET_TAG(key) == JS_TAG_SYMBOL && jit_symbols_plain(p);
     if (kind == ACC_BRAND) {
         if (JS_VALUE_GET_TAG(key) != JS_TAG_OBJECT)
             return 0;
@@ -543,9 +544,9 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
             return 0;
         atom = js_symbol_to_atom(ctx, q->u.value);
     } else if (kind != ACC_DEFINE || !JS_IsUndefined(key)) {
-        /* an exotic object may answer for a symbol itself, never for a private name */
+        /* some exotic objects answer for a symbol themselves, none for a private name */
         if (JS_VALUE_GET_TAG(key) == JS_TAG_SYMBOL &&
-            ((kind != ACC_GET && kind != ACC_PUT) || !p->is_exotic || private))
+            ((kind != ACC_GET && kind != ACC_PUT) || symbol || private))
             atom = js_symbol_to_atom(ctx, key);
         else if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING && (kind == ACC_DEFINE || !p->is_exotic || view) && JS_VALUE_GET_STRING(key)->atom_type == JS_ATOM_TYPE_STRING)
             atom = js_get_atom_index(rt, JS_VALUE_GET_STRING(key));

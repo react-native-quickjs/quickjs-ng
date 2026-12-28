@@ -2453,6 +2453,45 @@ static inline void jit_outgrown(JSObject *p, JSShape *nsh)
 
 /* A store by name that needs nothing but tables: a plain field the object has, or one that another object of its shape gained before. 1: done,
    -1: an exception, 0: not such a case. */
+/* An array or a typed array answers itself for numbers alone: a property that a symbol names is found like that of an ordinary object. */
+static inline int jit_symbols_plain(const JSObject *p) { return !p->is_exotic || p->class_id == JS_CLASS_ARRAY || is_typed_array(p->class_id); }
+
+/* Stores into a property that `p`, which is `o`, has itself. 0: it has none of that name that takes a value. */
+static inline __attribute__((always_inline)) int jit_put_own(JSContext *ctx, JSValue o, JSObject *p, JSValue v, JSAtom atom)
+{
+    JSRuntime *rt = ctx->rt;
+
+#if QJS_DRC
+    if (Y_YOUNG(p)) {
+        JSProperty *pr;
+        JSShapeProperty *prs = find_own_property(&pr, p, (JSAtom)atom);
+
+        if (prs != NULL && (prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) == JS_PROP_WRITABLE) {
+            pr->u.value = v;
+            return 1;
+        }
+    } else
+#endif
+    {
+        JSProperty *pr;
+        JSShapeProperty *prs = find_own_property(&pr, p, (JSAtom)atom);
+
+        if (prs != NULL && (prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) == JS_PROP_WRITABLE) {
+            if (JS_VALUE_HAS_REF_COUNT(pr->u.value)) {
+                JIT_ENTER(ctx, 2, o, v);
+                js_aot_content_store(rt, p, (uint32_t)(pr - p->prop), v);
+                set_value(ctx, &pr->u.value, js_dup(v));
+                JIT_LEAVE(ctx);
+            } else {
+                js_aot_content_store(rt, p, (uint32_t)(pr - p->prop), v);
+                pr->u.value = js_dup(v);
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static inline __attribute__((always_inline)) int jit_put_name(JSContext *ctx, JSValue o, JSValue v, JSAtom atom)
 {
     JSRuntime *rt = ctx->rt;
@@ -2485,34 +2524,7 @@ static inline __attribute__((always_inline)) int jit_put_name(JSContext *ctx, JS
                 }
                 return unlikely(r < 0) ? -1 : 1;
             }
-#if QJS_DRC
-            if (Y_YOUNG(p)) {
-                JSProperty *pr;
-                JSShapeProperty *prs = find_own_property(&pr, p, (JSAtom)atom);
-
-                if (prs != NULL && (prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) == JS_PROP_WRITABLE) {
-                    pr->u.value = v;
-                    return 1;
-                }
-            } else
-#endif
-            {
-                JSProperty *pr;
-                JSShapeProperty *prs = find_own_property(&pr, p, (JSAtom)atom);
-
-                if (prs != NULL && (prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) == JS_PROP_WRITABLE) {
-                    if (JS_VALUE_HAS_REF_COUNT(pr->u.value)) {
-                        JIT_ENTER(ctx, 2, o, v);
-                        js_aot_content_store(rt, p, (uint32_t)(pr - p->prop), v);
-                        set_value(ctx, &pr->u.value, js_dup(v));
-                        JIT_LEAVE(ctx);
-                    } else {
-                        js_aot_content_store(rt, p, (uint32_t)(pr - p->prop), v);
-                        pr->u.value = js_dup(v);
-                    }
-                    return 1;
-                }
-            }
+            return jit_put_own(ctx, o, p, v, atom);
         }
     }
     return 0;
@@ -2752,7 +2764,7 @@ static JSValue jh_get_elem(JSContext *ctx, JSValue o, JSValue k)
                     goto general;
                 }
                 prs = find_own_property(&pr, p, atom);
-                if (prs != NULL && !(prs->flags & JS_PROP_TMASK) && !p->is_exotic)
+                if (prs != NULL && !(prs->flags & JS_PROP_TMASK) && (!p->is_exotic || (tk == JS_TAG_SYMBOL && jit_symbols_plain(p))))
                     return pr->u.value;
                 e = js_look(ctx->rt, p, atom);
                 if (e != NULL && e->kind == JS_LOOK_DATA)
@@ -2832,6 +2844,12 @@ static JSValue jh_put_elem(JSContext *ctx, JSValue o, JSValue k, JSValue v)
             }
             return JS_UNDEFINED;
         }
+    }
+    if (JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(k) == JS_TAG_SYMBOL) {
+        JSObject *p = JS_VALUE_GET_OBJ(o);
+
+        if (jit_symbols_plain(p) && !p->is_prototype && !p->gv_watched && jit_put_own(ctx, o, p, v, js_symbol_to_atom(ctx, k)))
+            return JS_UNDEFINED;
     }
     if (jit_is_proxy(o)) {
         JSAtom atom = jit_key_atom(ctx, k);
