@@ -4220,6 +4220,107 @@ static void number_stores(JGraph *g)
 }
 
 /*
+ * On every way to a store the field was read as a number, or one was stored there: bit 0 of the store's `aux`. A store of a number to the same offset of
+ * another object leaves it a number, whichever objects they are. What comes over the way back to a loop's start is not known here.
+ */
+enum { SF_MANY = 16 };
+typedef struct SlotFacts { uint32_t n, o[SF_MANY], off[SF_MANY]; uint8_t next, done; } SlotFacts;
+
+static int sf_find(const SlotFacts *f, uint32_t o, uint32_t off)
+{
+    uint32_t k;
+
+    for (k = 0; k < f->n; k++)
+        if (f->o[k] == o && f->off[k] == off)
+            return (int)k;
+    return -1;
+}
+
+static void sf_add(SlotFacts *f, uint32_t o, uint32_t off)
+{
+    uint32_t k;
+
+    if (sf_find(f, o, off) >= 0)
+        return;
+    k = f->n < SF_MANY ? f->n++ : f->next++ % SF_MANY;
+    f->o[k] = o;
+    f->off[k] = off;
+}
+
+static void slot_facts(JGraph *g)
+{
+    SlotFacts *out, f;
+    uint32_t i, c, k, j;
+
+    for (i = 0, k = 0; i < g->order.n; i++)
+        for (c = g->b.v[g->order.v[i]].first; c != JN_NONE; c = jj_at(g, c)->next)
+            k += jj_at(g, c)->op == J_STORE_SLOT;
+    if (k == 0 || g->b.n > 4096 || (out = jj_alloc(g->a, g->b.n * sizeof(*out))) == NULL)
+        return;
+    for (i = 0; i < g->order.n; i++) {
+        uint32_t b = g->order.v[i];
+        const JBlock *bl = &g->b.v[b];
+
+        memset(&f, 0, sizeof(f));
+        for (k = 0; k < bl->npreds; k++) {
+            const SlotFacts *p = &out[g->pool.v[bl->preds + k]];
+
+            if (!p->done) {
+                f.n = 0;
+                break;
+            }
+            if (k == 0) {
+                f = *p;
+                continue;
+            }
+            for (j = 0; j < f.n;)
+                if (sf_find(p, f.o[j], f.off[j]) >= 0) {
+                    j++;
+                } else {
+                    f.n--;
+                    f.o[j] = f.o[f.n];
+                    f.off[j] = f.off[f.n];
+                }
+        }
+        for (c = bl->first; c != JN_NONE; c = jj_at(g, c)->next) {
+            JNode *x = jj_at(g, c);
+            const JNode *ld = x->op == J_TLOAD_SLOT ? x : (x->op == J_UNBOX_I32 || x->op == J_UNBOX_F64) ? jj_at(g, x->in[0]) : NULL;
+
+            if (ld != NULL && ld->op == J_TLOAD_SLOT && (x->rep == R_I32 || x->rep == R_F64) && ld == x) {
+                sf_add(&f, ld->in[1], ld->aux >> 3);
+                continue;
+            }
+            /* a value that is taken for a number some time after it was read: only when it was read in this block and nothing was written since */
+            if (ld != NULL && ld != x && ld->op == J_LOAD_SLOT && jj_at(g, x->in[0])->next == c) {
+                sf_add(&f, ld->in[1], ld->aux >> 3);
+                continue;
+            }
+            if (x->op == J_STORE_SLOT) {
+                int num = is_number(jj_at(g, x->in[1]));
+
+                if (num && sf_find(&f, x->in[0], x->aux >> 3) >= 0)
+                    x->aux |= 1;
+                for (j = 0; !num && j < f.n;)
+                    if (f.off[j] != x->aux >> 3) {
+                        j++;
+                    } else {
+                        f.n--;
+                        f.o[j] = f.o[f.n];
+                        f.off[j] = f.off[f.n];
+                    }
+                if (num)
+                    sf_add(&f, x->in[0], x->aux >> 3);
+                continue;
+            }
+            if (jj_ops[x->op].wr & E_SLOT)
+                f.n = 0;
+        }
+        f.done = 1;
+        out[b] = f;
+    }
+}
+
+/*
  * The same for fields: bit 0 of the store's `aux`. The field was read as a number, and since then only numbers were stored at its offset, whatever the object:
  * between the two in one block, or anywhere in the innermost loop that has both. The way from the last read to the store cannot leave that loop, or it would
  * come by the read again.
@@ -4632,6 +4733,7 @@ again:
     if (!a->oom) {
         typed_loads(g);
         number_stores(g);
+        slot_facts(g);
         number_fields(g);
         quiet_polls(g);
         if (!g->failed && !g->a->oom)

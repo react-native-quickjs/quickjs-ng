@@ -2093,6 +2093,23 @@ static void map_step(L *l, uint32_t slow, uint32_t done, int pair)
     ja_jmp(A, done);
 }
 
+/* The function that the constant `n` is, when the compiler has read it: it belongs to this realm, and its code is there as long as this one is. */
+static const JJFn *const_fn(L *l, uint32_t n)
+{
+    const JNode *x = jj_at(l->g, n);
+    const JJInput *input = l->g->in;
+    uint32_t k, i;
+
+    if (x->op != J_CONST || x->rep != R_OBJ || input->link)
+        return NULL;
+    for (k = 0; k < input->nfobjs; k++)
+        if ((uint64_t)(uintptr_t)input->fobjs[k].obj == l->g->consts.v[x->aux])
+            for (i = 0; i < input->nfns; i++)
+                if (input->fns[i].b == input->fobjs[k].bc)
+                    return &input->fns[i];
+    return NULL;
+}
+
 static void emit_call(L *l, uint32_t n)
 {
     JNode *x = jj_at(l->g, n);
@@ -2207,7 +2224,20 @@ static void emit_call(L *l, uint32_t n)
         const JJLayout *lay = l->lay;
         uint32_t slow = ja_label(A), given = cnt - 2, pad = given < JJ_PAD_ARGS ? ja_label(A) : slow, full = ja_label(A);
 
+        const JJFn *kf = const_fn(l, in[0]);
+
         done = ja_label(A);
+        if (kf != NULL && kf->nargs <= (given > JJ_PAD_ARGS ? given : JJ_PAD_ARGS)) {
+            if (kf->nargs > given)
+                ja_movi(A, JR_S1, JJ_UNDEFINED);
+            for (k = given; k < kf->nargs; k++)
+                ja_st(A, JSZ_64, JR_S1, JR_SP, 8 * (int32_t)k);
+            load_addr(l, JR_S0, kf->b);
+            ja_ld(A, JSZ_64, JR_S1, JR_S0, lay->off_bc_jitany);
+            ja_cmpi(A, 1, JR_S1, 0);
+            ja_jcc(A, JCC_EQ, slow);
+            goto enter;
+        }
         if (jj_at(l->g, in[0])->type & ~JT_OBJ) {
             ja_mov(A, JR_S0, arg_regs[1]);
             ja_opi(A, JA_SHR, 1, JR_S0, JR_S0, 48);
@@ -2228,11 +2258,12 @@ static void emit_call(L *l, uint32_t n)
         ja_ld(A, JSZ_64, JR_S1, JR_S0, lay->off_bc_realm);
         ja_cmp(A, 1, JR_S1, JR_CTX);
         ja_jcc(A, JCC_NE, slow);
+    enter:
         ja_mov(A, arg_regs[0], arg_regs[1]);
         ja_mov(A, arg_regs[1], arg_regs[2]);
         ja_call_mem(A, JR_S0, lay->off_bc_jitany);
         ja_jmp(A, done);
-        if (given < JJ_PAD_ARGS) {
+        if (given < JJ_PAD_ARGS && kf == NULL) {
             /* the area for arguments always has room for them */
             ja_bind(A, pad);
             ja_cmpi(A, 0, JR_S1, JJ_PAD_ARGS);

@@ -2278,9 +2278,10 @@ static int jit_cell_fixed(JSRuntime *rt, const JSFunctionBytecode *b, uint32_t k
 
     if (!cv->is_const || vr->is_live || rt->jit->save != NULL ||
         !(cv->closure_type == JS_CLOSURE_LOCAL || cv->closure_type == JS_CLOSURE_ARG || cv->closure_type == JS_CLOSURE_REF ||
-          cv->closure_type == JS_CLOSURE_MODULE_DECL || cv->closure_type == JS_CLOSURE_MODULE_IMPORT))
+          cv->closure_type == JS_CLOSURE_MODULE_DECL || cv->closure_type == JS_CLOSURE_MODULE_IMPORT ||
+          cv->closure_type == JS_CLOSURE_GLOBAL_DECL || cv->closure_type == JS_CLOSURE_GLOBAL_REF))
         return 0;
-    return tag == JS_TAG_OBJECT || tag == JS_TAG_INT || tag == JS_TAG_BOOL || tag == JS_TAG_STRING || tag == JS_TAG_UNDEFINED || tag == JS_TAG_NULL ||
+    return tag == JS_TAG_OBJECT || tag == JS_TAG_INT || tag == JS_TAG_BOOL || tag == JS_TAG_STRING || tag == JS_TAG_SYMBOL || tag == JS_TAG_UNDEFINED || tag == JS_TAG_NULL ||
            JS_TAG_IS_FLOAT64(tag);
 }
 

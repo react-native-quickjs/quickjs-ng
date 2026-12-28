@@ -672,6 +672,10 @@ void ja_opi(JAsm *A, int op, int w, int d, int a, int32_t v)
         modrm(A, 3, alu_ext[op], d);
         b4(A, (uint32_t)v);
     }
+    if (op == JA_AND && v >= 0) {
+        A->zat = A->len;                /* the flags are those of the result */
+        A->zr = (uint32_t)d;
+    }
 }
 
 void ja_neg(JAsm *A, int d, int a)
