@@ -3992,6 +3992,15 @@ static void gcp_set_goal(JSRuntime *rt)
     rt->gcp.free_end = rt->gcp.deadline + 6000000;
 }
 static inline bool gcp_busy(JSRuntime *rt) { return rt->gcp.dead_at < rt->gcp.dead_n || rt->gcp.part_n != 0 || !list_empty(&rt->gcp.dying); }
+/* Whether an object or a function's code with a count of zero waits for the next reconcile. While the registers are pinned: else one that only they hold does. */
+static inline bool js_drc_parked(JSRuntime *rt)
+{
+#if QJS_DRC
+    return rt->zpark_len != 0 || !list_empty(&rt->gc_zero_ref_count_list);
+#else
+    return false;
+#endif
+}
 static inline void gcp_note(JSRuntime *rt) { rt->gcp.more = rt->gcp.phase != GCP_IDLE || gcp_busy(rt) || gcl_want(rt) || gcw_open(rt); }
 static inline void js_free_value_rt(JSRuntime *rt, JSValue v) { if (Y_NEGCHK(v)) return; js_free_value_rt_slow(rt, v); }
 static void js_array_finalizer(JSRuntime *rt, JSValueConst val);
@@ -19188,12 +19197,14 @@ static void js_gc_settle(JSRuntime *rt)
     gcp_finish(rt);
 #if QJS_DRC
     for (;;) {
+        uint64_t dead = rt->gcl.st_dead;
+
         rt->gcp.ending = true;                  /* no search begins */
         js_drc_reconcile(rt);
         rt->gcp.ending = false;
-        if (!rt->gcp.more)
+        if (!rt->gcp.more && rt->gcl.st_dead == dead)
             break;
-        gcp_finish(rt);                         /* what the search near the suspects has just found */
+        gcp_finish(rt);                         /* what the search near the suspects has just found; what that alone held goes in the next turn */
     }
 #endif
 }
@@ -19626,11 +19637,17 @@ static void js_run_gc1(JSRuntime *rt, bool young)
         rt->gcp.deadline = UINT64_MAX;
     }
     js_drc_reconcile_locked(rt);
-    rt->gcp.ending = false;
 #endif
     if (!young)
         js_gc_drop_look(rt);
-    if (!young || !gcp_busy(rt))
+#if QJS_DRC
+    /* The search near the suspects comes last in a reconcile, and what its garbage alone held is parked. The collection takes everything on the list of the
+       dead for blocks that are empty already, and frees what waits in the array itself: so nothing may be left there. */
+    while (!young && js_drc_parked(rt))
+        js_drc_reconcile_locked(rt);
+    rt->gcp.ending = false;
+#endif
+    if (!young || !(gcp_busy(rt) || js_drc_parked(rt)))
         js_gc_passes(rt, young, t0, sz0);
 #if JS_GC_READER && defined(QJS_GC_TRACE)
     if (!young && rt->gcw != NULL && js_env("QJS_GC_READ_SETTLE"))
