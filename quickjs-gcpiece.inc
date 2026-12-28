@@ -423,6 +423,21 @@ static void gcp_stats(JSRuntime *rt)
     fprintf(stderr, "gc pieces: scans that ended in one stop %" PRIu64 ", the longest %.2f ms\n", rt->gcp.whole_n, (double)rt->gcp.whole_most / 3e6);
 }
 
+/* A part of the table has its own pages, so that its memory goes back to the system at once: malloc would keep it from there. Not when a sanitizer is to see who
+   writes behind it. */
+#if JS_HAVE_MMAP && !defined(__SANITIZE_ADDRESS__) && !(defined(__has_feature) && __has_feature(address_sanitizer))
+static GCMember *gcp_seg_new(void)
+{
+    void *p = mmap(NULL, sizeof(GCMember) << GCP_SEG_BITS, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    return p == MAP_FAILED ? NULL : p;
+}
+static void gcp_seg_free(GCMember *seg) { munmap(seg, sizeof(GCMember) << GCP_SEG_BITS); }
+#else
+static GCMember *gcp_seg_new(void) { return __builtin_malloc(sizeof(GCMember) << GCP_SEG_BITS); }
+static void gcp_seg_free(GCMember *seg) { __builtin_free(seg); }
+#endif
+
 /* Another object for the table. */
 static bool gcp_enrol(JSRuntime *rt, JSGCObjectHeader *p)
 {
@@ -437,7 +452,7 @@ static bool gcp_enrol(JSRuntime *rt, JSGCObjectHeader *p)
         if (s == rt->gcp.cseg)
             rt->gcp.cseg = s * 2 + 16;
         rt->gcp.seg = seg;
-        if ((seg[s] = __builtin_malloc(sizeof(GCMember) << GCP_SEG_BITS)) == NULL)
+        if ((seg[s] = gcp_seg_new()) == NULL)
             return false;
         rt->gcp.nseg++;
     }
@@ -585,7 +600,7 @@ static void gcp_free(JSRuntime *rt)
 static void gcp_table_free(JSRuntime *rt)
 {
     while (rt->gcp.nseg != 0)
-        __builtin_free(rt->gcp.seg[--rt->gcp.nseg]);
+        gcp_seg_free(rt->gcp.seg[--rt->gcp.nseg]);
     __builtin_free(rt->gcp.seg);
     rt->gcp.seg = NULL;
     rt->gcp.cseg = 0;
@@ -1196,6 +1211,39 @@ static int gcp_when(JSRuntime *rt)
     return rt->gcp.still_spent > 30000000000 ? 1000 : at <= t ? 1 : (int)((at - t) / 3000000) + 1;
 }
 
+/* The lists that have become long and are empty now. */
+static void gcp_lists_rest(JSRuntime *rt)
+{
+    if (rt->gcp.hold_n == 0) {
+        __builtin_free(rt->gcp.hold);
+        rt->gcp.hold = NULL;
+        rt->gcp.hold_cap = 0;
+    }
+    if (rt->gcp.dead_n == 0) {
+        __builtin_free(rt->gcp.dead);
+        rt->gcp.dead = NULL;
+        rt->gcp.dead_cap = 0;
+    }
+    if (rt->gcp.part_n == 0) {
+        __builtin_free(rt->gcp.part);
+        rt->gcp.part = NULL;
+        rt->gcp.part_cap = 0;
+    }
+    if (rt->gcl.sus_n == 0) {
+        __builtin_free(rt->gcl.sus);
+        rt->gcl.sus = NULL;
+        rt->gcl.sus_cap = 0;
+    }
+    if (rt->zct_len == 0 && rt->zct_cap > 4096) {
+        JSValue *t = rt->mf.js_realloc(rt->malloc_state.opaque, rt->zct, 256 * sizeof(*t));
+
+        if (t != NULL) {
+            rt->zct = t;
+            rt->zct_cap = 256;
+        }
+    }
+}
+
 int JS_RunGCPieces(JSRuntime *rt, int us)
 {
     uint64_t t0 = js_cycles(), end = t0 + (uint64_t)us * 3000, t;
@@ -1223,6 +1271,7 @@ int JS_RunGCPieces(JSRuntime *rt, int us)
     }
     if (rt->gcp.rests && !rt->gcp.rested && !over && !rt->gcp.more && !gcw_works(rt)) {
         rt->gcp.rested = true;
+        gcp_lists_rest(rt);
         js_arena_rest(rt);
         y_pool_rest(rt);
     }
