@@ -609,6 +609,7 @@ static void gcp_table_free(JSRuntime *rt)
 /* The search and the freeing go on until the time is over. */
 static void gcl_consider(JSRuntime *rt, bool much);
 static void gcl_wake(JSRuntime *rt);
+static void gcl_sleep(JSRuntime *rt);
 static void gcp_step1(JSRuntime *rt)
 {
     uint32_t k = 0;
@@ -954,6 +955,8 @@ static void gcp_in_reconcile(JSRuntime *rt)
         gcw_in_reconcile(rt);
 #endif
     t = js_cycles();
+    if (unlikely(rt->gcl.notes) && !gcp_able(rt))
+        gcl_sleep(rt);                          /* nobody would look at the suspects */
     /* by turns: neither search waits for the other to end */
     if (rt->gcp.phase >= GCP_FREE && !gcw_frees(rt) && (rt->gcl.st_n & 1))
         gcp_step(rt);
@@ -967,7 +970,8 @@ static void gcp_in_reconcile(JSRuntime *rt)
         gcp_step(rt);
     rt->gcp.spent += js_cycles() - t;
     /* the heap grows although little was found: it is tried again, for the garbage may have come since */
-    if (rt->gcl.on && !rt->gcl.notes && !rt->gcl.fixed && rt->malloc_state.malloc_size > rt->gcl.slept + rt->gcl.slept / 100 * (size_t)gcl_wake_pct + ((size_t)gcl_wake_mb << 20))
+    if (rt->gcl.on && !rt->gcl.notes && !rt->gcl.fixed &&
+        rt->malloc_state.malloc_size > rt->gcl.slept + rt->gcl.slept / 100 * (size_t)gcl_wake_pct + ((size_t)gcl_wake_mb << 20) && gcp_able(rt))
         gcl_wake(rt);
     if (gcp_due(rt))
         gcp_start(rt);

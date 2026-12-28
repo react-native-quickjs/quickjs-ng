@@ -2224,6 +2224,13 @@ void js_gc_let_go(JSRuntime *rt)
         gcw_end(rt, w);
 }
 
+/* A walk that began while the search could run beside the program is given up when it cannot any more (gcp_able). */
+static inline void gcw_look_able(JSRuntime *rt, JSGCReader *w)
+{
+    if (unlikely(!gcp_able(rt)) && !w->carrying)
+        __atomic_store_n(&w->cancel, 1, __ATOMIC_RELEASE);
+}
+
 /* What the JS thread has to do for the reader at a poll. */
 static void gcw_step(JSRuntime *rt)
 {
@@ -2231,6 +2238,7 @@ static void gcw_step(JSRuntime *rt)
     int s = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
     uint64_t t = js_cycles();
 
+    gcw_look_able(rt, w);
     /* by turns: a walk that waits for this thread gets on while the dead are freed. No counts are taken out before that has ended. */
     if (w->carrying && (s != GCW_COPY || (w->turn = !w->turn))) {
         /* While what is dead waits, the heap does not grow: a piece gives back twice what came since the last one, but ends after four times its time. */
@@ -2533,6 +2541,7 @@ static void gcw_in_reconcile(JSRuntime *rt)
 
     if (w->kept_now > w->kept_most)
         w->kept_most = w->kept_now;
+    gcw_look_able(rt, w);
     state = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);       /* once: it changes at any time */
     switch (state) {
     case GCW_IDLE:
