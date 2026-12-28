@@ -63982,21 +63982,105 @@ static __exception int next_token(JSParseState *s)
 
 #endif // QJS_DISABLE_PARSER
 
+/* The form for programs that expect V8 has its texts and places. */
+#if QJS_EMBED
+#define JSON_TEXT(ours, theirs) theirs
+#else
+#define JSON_TEXT(ours, theirs) ours
+#endif
+
+/* The place is counted as the program does: in units of the string. */
 static int json_parse_error(JSParseState *s, const uint8_t *curp, const char *msg)
 {
-    const uint8_t *p, *line_start;
-    int position = curp - s->buf_start;
-    int line = 1;
-    for (line_start = p = s->buf_start; p < curp; p++) {
-        /* column count does not account for TABs nor wide characters */
-        if (*p == '\r' || *p == '\n') {
-            p += 1 + (p[0] == '\r' && p[1] == '\n');
+    const uint8_t *p;
+    int position = 0, line = 1, line_start = 0;
+
+    for (p = s->buf_start; p < curp; p++) {
+        if (!s->json_latin1 && *p >= 0x80 && *p < 0xc0)
+            continue;               /* not the first byte of a character */
+        position += !s->json_latin1 && *p >= 0xf0 ? 2 : 1;
+        if (*p == '\n' || (*p == '\r' && !(p + 1 < curp && p[1] == '\n'))) {
             line++;
-            line_start = p;
+            line_start = position;
         }
     }
-    return js_parse_error(s, "%s in JSON at position %d (line %d column %d)",
-                          msg, position, line, (int)(p - line_start) + 1);
+    return js_parse_error(s, "%s%s at position %d (line %d column %d)",
+                          msg, strstr(msg, "after JSON") ? "" : " in JSON", position, line, position - line_start + 1);
+}
+
+/* What stands at `p` cannot start a value, or is no word of JSON. */
+static int json_parse_unexpected(JSParseState *s, const uint8_t *p, int depth)
+{
+#if QJS_EMBED
+    static const char *const words[] = { "true", "false", "null" }, *const special[] = { "undefined", "NaN", "Infinity", "[object Object]" };
+    enum { AROUND = 10 };           /* so many characters before the place, and from it on, are shown of a long text */
+    const uint8_t *start, *end, *q, *from = s->buf_start, *to = s->buf_end;
+    const size_t len = s->buf_end - s->buf_start;
+    char ch[8], part[2 * AROUND * 4 + 1], *o = part;
+    int i, before = 0, after = 0, total = 0;
+
+    for (i = 0; i < countof(special); i++)
+        if (len == strlen(special[i]) && memcmp(s->buf_start, special[i], len) == 0)
+            return js_parse_error(s, "\"%s\" is not valid JSON", special[i]);
+    for (i = 0; i < countof(words); i++) {
+        if (p < s->buf_end && *p == (uint8_t)words[i][0]) {
+            const char *w = words[i];
+
+            while (*w != '\0' && p < s->buf_end && *p == (uint8_t)*w)
+                w++, p++;
+            if (*w == '\0' && p < s->buf_end && depth == 0)
+                return json_parse_error(s, p, "Unexpected non-whitespace character after JSON");
+            break;
+        }
+    }
+    if (p >= s->buf_end)
+        return js_parse_error(s, "Unexpected end of JSON input");
+#define JSON_FIRST(c) (s->json_latin1 || (c) < 0x80 || (c) >= 0xc0)
+    for (q = s->buf_start; q < s->buf_end && total <= 2 * AROUND; q++)
+        total += JSON_FIRST(*q);
+    start = end = p;
+    while (start > from && before < AROUND) {
+        start--;
+        before += JSON_FIRST(*start);
+    }
+    while (end < to && (after < AROUND || !JSON_FIRST(*end))) {
+        after += JSON_FIRST(*end);
+        end++;
+    }
+    if (total <= 2 * AROUND)
+        start = from, end = to;
+    for (i = 0, q = start; q < end; q++) {
+        char one[2];
+        int n = 1;
+
+        if (s->json_latin1 && *q >= 0x80) {
+            one[0] = 0xc0 | *q >> 6;
+            one[1] = 0x80 | (*q & 0x3f);
+            n = 2;
+        } else {
+            one[0] = *q;
+        }
+        if (o + n < part + sizeof(part)) {
+            memcpy(o, one, n);
+            o += n;
+        }
+        if (q >= p && i + n < (int)sizeof(ch) && (q == p || !JSON_FIRST(*q)) && (q == p || i > 0)) {
+            memcpy(ch + i, one, n);
+            i += n;
+        } else if (q > p && i > 0) {
+            ch[i] = '\0';
+            i = -(int)sizeof(ch);    /* it is complete */
+        }
+    }
+    if (i > 0)
+        ch[i] = '\0';
+    *o = '\0';
+#undef JSON_FIRST
+    return js_parse_error(s, "Unexpected token '%s', %s\"%s\"%s is not valid JSON", ch, start > from ? "..." : "", part, end < to ? "..." : "");
+#else
+    (void)depth;
+    return js_parse_error(s, "unexpected token: '%.*s'", (int)(s->buf_ptr - p), p);
+#endif
 }
 
 /* The first byte in [q, end) that ends a run a JSON string copies as it is: a quote, a backslash, a control character, or (unless
@@ -64121,7 +64205,11 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
     return 0;
 
  end_of_input:
+#if QJS_EMBED
+    json_parse_error(s, s->buf_end, "Unterminated string");
+#else
     js_parse_error(s, "Unexpected end of JSON input");
+#endif
  fail:
     string_buffer_free(b);
     return -1;
@@ -64275,7 +64363,7 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
         return js_parse_error(s, "Unexpected token '%c'", *p_start);
 
     if (p[0] == '0' && is_digit(p[1]))
-        return json_parse_error(s, p, "Unexpected number");
+        return json_parse_error(s, p + JSON_TEXT(0, 1), "Unexpected number");
 
     while (is_digit(*p)) {
         if (w != 0 || *p != '0') {
@@ -64595,13 +64683,13 @@ static __exception int json_next_token(JSParseState *s)
         break;
     case '-':
         if (!is_digit(p[1])) {
-            json_parse_error(s, p, "No number after minus sign");
+            json_parse_error(s, p + JSON_TEXT(0, 1), "No number after minus sign");
             goto fail;
         }
         goto parse_number;
     case '0':
         if (is_digit(p[1])) {
-            json_parse_error(s, p, "Unexpected number");
+            json_parse_error(s, p + JSON_TEXT(0, 1), "Unexpected number");
             goto fail;
         }
         goto parse_number;
@@ -64616,6 +64704,10 @@ static __exception int json_next_token(JSParseState *s)
     default:
         if (c >= 0x80) {
             c = utf8_decode(p, &p_next);
+#if QJS_EMBED
+            json_parse_unexpected(s, p, 1);
+            goto fail;
+#endif
             if (p_next == p + 1) {
                 js_parse_error(s, "Unexpected token '\\x%02x' in JSON", *p);
             } else {
@@ -126508,7 +126600,7 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr, int depth)
                         if (prop_name == JS_ATOM_NULL)
                             goto fail;
                     } else {
-                        json_parse_error(s, s->token.ptr, "Expected property name or '}'");
+                        json_parse_error(s, s->token.ptr, JSON_TEXT("Expected property name or '}'", k > 0 ? "Expected double-quoted property name" : "Expected property name or '}'"));
                         goto fail;
                     }
                     if (json_next_token(s))
@@ -126695,8 +126787,7 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr, int depth)
         if (s->token.val == TOK_EOF) {
             js_parse_error(s, "Unexpected end of JSON input");
         } else {
-            js_parse_error(s, "unexpected token: '%.*s'",
-                           (int)(s->buf_ptr - s->token.ptr), s->token.ptr);
+            json_parse_unexpected(s, s->token.ptr, depth);
         }
         goto fail;
     }
@@ -127032,7 +127123,11 @@ static JSValue JS_ParseJSON_internal2(JSContext *ctx, const char *buf, size_t bu
     if (JS_IsException(val))
         goto fail;
     if (s->token.val != TOK_EOF) {
+#if QJS_EMBED
+        if (json_parse_error(s, s->token.ptr, "Unexpected non-whitespace character after JSON")) {
+#else
         if (js_parse_error(s, "unexpected data at the end")) {
+#endif
             json_free_parse_record(ctx, pr);
             goto fail;
         }
