@@ -56,6 +56,8 @@ export const compared = {
     // the name of a module is made in another way by the V8 of node 24
     wasm: t => without(t, /^(set)?Timeout$/, /^[\d.,]+ ms.* (\(|wasmCalls|twice|imported|wasm-to-js|js-to-wasm)/).replace(/\b[0-9a-f]{7,8}(?=:|$)/gm, "MODULE").replace(/^[\d.,]+ ms.* \| spin/m, "spin"),
     coverage: t => lines(t, l => /program/i.test(l)),
+    // node's own frames are ignored too, which DevTools says
+    ignored: t => without(t, /^(set)?Timeout$/, /^Show ignore-listed frames$/),
 };
 
 export default {
@@ -399,5 +401,101 @@ export default {
         await d.click(byText(".tabbed-pane-header-tab", "Bottom-up")); await sleep(500);
         say("profile", await d.see(`T.all(".timeline-tree-view tr.data-grid-data-grid-node").filter(T.shown).map(e => T.text(e).replace(/\\n/g, " | ")).join("\\n")`));
         await d.shoot("wasm-profile");
+    },
+    // expressions that the console keeps up to date
+    async pins(d, say) {
+        await d.view("console");
+        await d.act("console.create-pin"); await sleep(500);
+        await d.type("[1, 2].map(x => x * globalThis.factor)"); await d.key("Enter"); await sleep(800);
+        say("before", await d.text(".console-pin"));
+        await d.inProgram("globalThis.factor = 21"); await sleep(1200);
+        say("after", await d.text(".console-pin"));
+    },
+    async snippets(d, say) {
+        await d.view("console");
+        const text = "const five = 5; class Made { v = five }\\nconsole.log('in the snippet', new Made());\\nnew Error('here').stack + outer(1).length";
+        const evaluate = () => d.see(`T.module("panels/snippets/snippets.js").then(async ({ ScriptSnippetFileSystem: S }) => { const p = S.findSnippetsProject();
+            const [snippet = await p.createFile("", null, "${text}")] = p.uiSourceCodes(); await S.evaluateScriptSnippet(snippet); })`);
+        await evaluate(); await sleep(800);
+        say("once", await messages(d));
+        await evaluate(); await sleep(800); // its constants are declared again
+        say("twice", await messages(d));
+    },
+    async search(d, say) {
+        await openProgram(d, 1);
+        for (const [query, exact, pattern] of [["doubled", true, false], ["RETURN T", false, false], ["let \\w+ = 0", true, true], ["[", false, true]])
+            say(query, await d.see(`T.module("core/sdk/sdk.js").then(async ({ DebuggerModel, TargetManager }) => {
+                const script = TargetManager.TargetManager.instance().rootTarget().model(DebuggerModel.DebuggerModel).scripts().find(s => s.sourceURL.endsWith("devtools-program.mjs"));
+                return JSON.stringify((await script.searchInContent(${JSON.stringify(query)}, ${exact}, ${pattern})).map(m => [m.lineNumber, m.columnNumber, m.matchLength]));
+            })`));
+        await d.act("sources.search"); await sleep(600);
+        await d.type("doubled"); await d.key("Enter"); await sleep(1500);
+        say("in all files", await d.text(".search-result, .search-match, .search-view .search-message"));
+    },
+    // the bytes of a memory
+    async bytes(d, say) {
+        await d.view("console");
+        for (const [title, text] of [["memory", "globalThis.memory = new WebAssembly.Memory({ initial: 1 })"], ["view", "new DataView(new ArrayBuffer(64), 16, 32)"],
+            ["array", "globalThis.numbers = new Uint8Array(4096).map((_, i) => i * 7)"], ["buffer of a memory", "memory.buffer"], ["buffer", "numbers.buffer"]]) {
+            say(title, await d.see(`(async () => {
+                const { RuntimeModel, TargetManager } = await T.module("core/sdk/sdk.js"), { LinearMemoryInspectorController: L } = await T.module("panels/linear_memory_inspector/linear_memory_inspector.js");
+                const context = TargetManager.TargetManager.instance().rootTarget().model(RuntimeModel.RuntimeModel).executionContexts()[0];
+                const { object } = await context.evaluate({ expression: ${JSON.stringify(text)} }, false, false);
+                await L.LinearMemoryInspectorController.instance().reveal({ object }, false);
+                await new Promise(r => setTimeout(r, 1200));
+                const shown = kind => T.all("*").filter(T.shown).filter(e => kind.test(e.className));
+                return object.description + "\\n" + shown(/tabbed-pane-header-tab-title/).map(T.text).join(", ") + "\\n" + shown(/byte-cell/).slice(0, 48).map(T.text).join(" ");
+            })()`));
+        }
+    },
+    async ignored(d, say) {
+        await openProgram(d, 1);
+        const paused = () => d.until(`T.all(".call-frame-item").length > 0`).then(() => sleep(700));
+        const running = () => d.until(`T.all(".call-frame-item").filter(T.shown).length === 0`);
+        const frames = async title => say(title, await d.text(".paused-message, .call-frame-item, .call-stack-sidebar-pane"));
+        await d.see(`T.module("models/breakpoints/breakpoints.js").then(({ BreakpointManager: B }) => B.BreakpointManager.instance().setBreakpoint(code, 16, 0, "", true, false, "USER_ACTION"))`);
+        await d.inProgram("setTimeout(() => outer(4), 0)"); await paused();
+        for (const name of ["label", "n"]) {
+            // the first one in the lines of the function that stopped
+            const [x, y] = await d.see(`(() => { for (const line of T.all(".cm-line").filter(T.shown).filter(l => /function inner|const text = label/.test(l.textContent))) {
+                const w = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+                for (let n; n = w.nextNode(); ) { const i = n.data.search(/\\b${name}\\b/); if (i < 0) continue;
+                    const r = document.createRange(); r.setStart(n, i); r.setEnd(n, i + 1); const b = r.getBoundingClientRect(); return [b.x + 3, b.y + 6]; } } })()`);
+            for (const [dx, dy] of [[-40, 60], [0, 0], [1, 0]]) { await d.page.ask("Input.dispatchMouseEvent", { type: "mouseMoved", x: x + dx, y: y + dy }); await sleep(150); }
+            await sleep(1100);
+            say("mouse over " + name, await d.see(`(() => { let e = document, inner; while ((inner = (e.shadowRoot ?? e).elementFromPoint?.(${x + 2}, ${y - 26})) && inner !== e) e = inner; return T.text(e); })()`));
+        }
+        await d.act("debugger.toggle-pause"); await running();
+
+        await d.act("debugger.toggle-breakpoints-active");
+        await d.inProgram("setTimeout(() => console.log('went to', outer(4).at(-1)), 0)"); await sleep(800);
+        await frames("breakpoints switched off");
+        await d.act("debugger.toggle-breakpoints-active");
+        await d.inProgram("setTimeout(() => outer(4), 0)"); await paused();
+        await frames("and on");
+        await d.act("debugger.toggle-pause"); await running();
+
+        say("on the list", await d.see(`T.module("models/workspace/workspace.js").then(async ({ IgnoreListManager, Workspace }) => {
+            const list = IgnoreListManager.IgnoreListManager.instance(), code = Workspace.WorkspaceImpl.instance().uiSourceCodes().find(u => u.url().endsWith("devtools-program.mjs") && u.project().type() === "network");
+            list.ignoreListUISourceCode(code); await new Promise(r => setTimeout(r, 500)); return list.isUserOrSourceMapIgnoreListedUISourceCode(code); })`));
+        await d.inProgram("setTimeout(function mine() { debugger; outer(2); return 1; }, 0)"); await paused();
+        await frames("stopped");
+        // a step into from an ignored function goes on in node's own code
+        for (const how of ["into", "into", "over"]) { await d.act("debugger.step-" + how); await sleep(300); await paused(); await frames("step " + how); }
+        await d.act("debugger.toggle-pause"); await sleep(500);
+        await d.view("console"); say("console", await messages(d));
+    },
+    async variable(d, say) {
+        await d.view("console");
+        await d.see(`(async () => {
+            const { ConsoleModel, RuntimeModel, TargetManager } = await T.module("core/sdk/sdk.js"), target = TargetManager.TargetManager.instance().rootTarget();
+            const context = target.model(RuntimeModel.RuntimeModel).executionContexts()[0];
+            const { object } = await context.evaluate({ expression: "({ a: [1, { b: 2 }], m: new Map([[1, 2]]) })" }, false, false);
+            await target.model(ConsoleModel.ConsoleModel).saveToTempVariable(context, object);
+        })()`);
+        await sleep(500);
+        say("stored", await messages(d));
+        for (const text of ["JSON.stringify(temp1) + temp1.m.size", "queryObjects(Point)", "new Point(1, 2) && queryObjects(Point)"]) say(text, await run(d, text));
+        await d.act("components.collect-garbage");
     },
 };
