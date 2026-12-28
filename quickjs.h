@@ -1260,6 +1260,8 @@ JS_EXTERN JSValue JS_GetDebugDateISO(JSContext *ctx, JSValueConst date);
 JS_EXTERN JSValue JS_ConvertDebugFormat(JSContext *ctx, JSValueConst v, char specifier);
 JS_EXTERN JSValue JS_GetDebugRegExpText(JSContext *ctx, JSValueConst re); /* "/source/flags" */
 JS_EXTERN bool JS_IsDebugBuiltin(JSValueConst f);
+/* What a bound function calls in the end; any other value itself. It is held by `f`. */
+JS_EXTERN JSValueConst JS_GetDebugTarget(JSValueConst f);
 /* Where a function is written, or where a generator waits. 1-based. False: it is not from a script. */
 JS_EXTERN bool JS_GetDebugLocation(JSContext *ctx, JSValueConst v, uint32_t *script, int *line, int *col);
 /* Arrays: name, value, name, value ... The first: internal slots, such as "[[PromiseState]]". The second has four of each private member: name, kind (0:

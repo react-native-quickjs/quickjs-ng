@@ -1849,6 +1849,7 @@ static void command_breakpoint(
   uint32_t script;
   int line, col;
   char id[64];
+  f = JS_GetDebugTarget(f);
   if (!s->debugger_enabled || !JS_IsFunction(ctx, f) ||
       !JS_GetDebugLocation(ctx, f, &script, &line, &col))
     return;

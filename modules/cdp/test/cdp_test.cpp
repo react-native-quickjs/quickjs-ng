@@ -990,6 +990,11 @@ TEST_F(CDPWaitTest, AStepInAnAsyncFunctionOutlivesAnotherPause) {
   EXPECT_EQ(pauses(), 4);  // debugger, the await, the other debugger, the return
 }
 
+TEST_F(CDPWaitTest, DebugOfABoundFunctionStopsInItsTarget) {
+  send(R"J({"id":2,"method":"Runtime.evaluate","params":{"expression":"function f() { return 1; } var g = f.bind(null).bind(null); debug(g); f()","includeCommandLineAPI":true}})J");
+  EXPECT_EQ(pauses(), 1);
+}
+
 TEST_F(CDPTest, AGroupThatIsResetForgetsItsObjects) {
   QJSCDPSession *s = qjs_cdp_connect(agent_, 0, this, nullptr, true);
   ASSERT_NE(s, nullptr);
