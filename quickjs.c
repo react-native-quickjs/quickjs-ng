@@ -62277,6 +62277,7 @@ typedef struct JSParseState {
     const uint8_t *last_ptr;
 #if QJS_EMBED
     const uint8_t *await_end; /* behind the last `await` that was taken for a variable, as last_ptr gives it */
+    int await_line, await_col;      /* and its place */
 #endif
     const uint8_t *buf_start;
     const uint8_t *buf_ptr;
@@ -62809,6 +62810,13 @@ static int js_parse_unexpected(JSParseState *s)
     char buf[ATOM_GET_STR_BUF_SIZE];
 
 #if QJS_EMBED
+#if JS_ENABLE_DEBUGGER
+    if (s->await_end != NULL && s->await_end == s->last_ptr && s->ctx->rt->debug_eval_frame != NULL) {
+        s->token.line_num = s->await_line;
+        s->token.col_num = s->await_col;
+        return js_parse_error(s, "await can not be used when evaluating code while paused in the debugger");
+    }
+#endif
     if (s->await_end != NULL && s->await_end == s->last_ptr)
         return js_parse_error(s, "await is only valid in async functions and the top level bodies of modules");
     if (s->token.val == TOK_ENUM || (s->token.val == TOK_IDENT && s->token.u.ident.is_reserved && s->token.u.ident.atom == JS_ATOM_enum))
@@ -70448,8 +70456,11 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     return -1;
                 }
 #if QJS_EMBED
-                if (name == JS_ATOM_await)
+                if (name == JS_ATOM_await) {
                     s->await_end = s->last_ptr;
+                    s->await_line = s->last_line_num;
+                    s->await_col = s->last_col_num;
+                }
 #endif
             do_get_var:
                 if (name != JS_ATOM_undefined || !JS_DEBUG_TEXT(s))
@@ -73964,7 +73975,13 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                      fd->eval_type == JS_EVAL_TYPE_DIRECT ||
                      fd->eval_type == JS_EVAL_TYPE_INDIRECT) &&
                     fd->scope_level == fd->body_scope) {
+#if QJS_EMBED
+                    /* `using` is a name there */
+                    if (next_token(s) == 0)
+                        js_parse_unexpected(s);
+#else
                     js_parse_error(s, "using declaration is not allowed at the top level of a script");
+#endif
                     goto fail;
                 }
                 emit_source_loc(s);
