@@ -489,7 +489,7 @@ static no_inline GCWRoot *gcw_met(JSGCReader *w, uintptr_t p, int32_t n)
             return NULL;
         i = (i + 1) & (w->lt_cap - 1);
     }
-    w->lt[i].met += n;
+    w->lt[i].met = n < 0 ? n : w->lt[i].met + n;    /* more than one register may hold it */
     return &w->lt[i];
 }
 
