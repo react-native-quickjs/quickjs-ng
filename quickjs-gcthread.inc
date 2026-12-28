@@ -2060,7 +2060,7 @@ static void gcw_step(JSRuntime *rt)
 
         gcw_carry(rt, w);
         for (k = 0; k < 3 && gcw_frees(rt) && size < js_old_size(rt) + 2 * grown; k++) {
-            rt->gcp.deadline = js_cycles() + rt->gcp.slice;
+            gcp_begin(rt, rt->gcp.slice);
             gcw_carry(rt, w);
         }
         w->carry_size = js_old_size(rt);

@@ -953,7 +953,7 @@ static no_inline void gcp_piece(JSRuntime *rt, uint64_t cycles)
     GC_TRACE(rt, GT_PIECE);
     uint64_t t;
 
-    rt->gcp.deadline = js_cycles() + cycles;
+    gcp_begin(rt, cycles);
     if (gcp_has_rest(rt) && (!gcw_polls(rt) || (rt->gcp.turn = !rt->gcp.turn))) {
         gcp_rest(rt);
         gcp_note(rt);

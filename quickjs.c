@@ -107,6 +107,19 @@ static inline uint64_t js_cycles(void)
     return (uint64_t)ts.tv_sec * 3000000000u + (uint64_t)ts.tv_nsec * 3u;
 #endif
 }
+/* In nanoseconds: the clock, and how long this thread has run. Both 0 where that cannot be asked. */
+static inline void js_thread_times(uint64_t *clock, uint64_t *ran)
+{
+    *clock = *ran = 0;
+#if defined(CLOCK_THREAD_CPUTIME_ID) && !defined(_WIN32) && !defined(__wasi__)
+    struct timespec a, b;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &a) == 0 && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &b) == 0) {
+        *clock = (uint64_t)a.tv_sec * 1000000000u + (uint64_t)a.tv_nsec;
+        *ran = (uint64_t)b.tv_sec * 1000000000u + (uint64_t)b.tv_nsec;
+    }
+#endif
+}
 
 #include "quickjs-jit.h"
 #if QJS_JIT_TPL
@@ -935,6 +948,7 @@ struct JSRuntime {
         size_t fresh;                   /* bytes in the chunks that the nursery has taken since it was last empty (js_old_size) */
         size_t size_last, goal;         /* in use at the end of the last reconcile; what this one has to come down to before it leaves the rest (gcp_freed) */
         uint64_t free_end;              /* but it ends at this time */
+        uint64_t t0, clock0, ran0;      /* when it began: in js_cycles, and of js_thread_times (gcp_was_away) */
         uint32_t young_max;             /* so many objects does a young collection look at */
         struct list_head todo, garbage, shapes, shells, dying;
         JSValue *dead;                  /* and dying: nothing refers to them, they wait to be freed */
@@ -3816,14 +3830,39 @@ static inline bool gcl_work(JSRuntime *rt) { return rt->gcl.notes && rt->gcl.sus
 static inline bool gcl_want(JSRuntime *rt) { return rt->gcl.notes && rt->gcl.sus_n - rt->gcl.later_n >= 500 && gcl_grown(rt) && gcl_allowed(rt); }
 static void gcp_in_reconcile(JSRuntime *rt);
 static void gcp_table_free(JSRuntime *rt);
-static inline bool gcp_over(JSRuntime *rt) { return js_cycles() >= rt->gcp.deadline; }
+/* A piece begins, or a stop in which that much of what is dead is freed. */
+static void gcp_begin(JSRuntime *rt, uint64_t cycles)
+{
+    js_thread_times(&rt->gcp.clock0, &rt->gcp.ran0);
+    rt->gcp.t0 = js_cycles();
+    rt->gcp.deadline = rt->gcp.t0 + cycles;
+}
+/* The time is over by the clock. What of it the thread did not run is added: the program makes no garbage then either. Otherwise less would be freed in each
+   piece than comes, where many threads share the cores: with twice as many programs as cores the memory in use was three times as much. */
+static no_inline bool gcp_was_away(JSRuntime *rt)
+{
+    uint64_t clock, ran, t = js_cycles(), away;
+
+    js_thread_times(&clock, &ran);
+    clock -= rt->gcp.clock0;
+    ran -= rt->gcp.ran0;
+    if (clock == 0 || ran + ran / 8 + 50000 >= clock)
+        return false;
+    away = (uint64_t)((double)(t - rt->gcp.t0) * (double)(clock - ran) / (double)clock);
+    rt->gcp.t0 += away;
+    rt->gcp.clock0 += clock - ran;
+    rt->gcp.deadline += away;
+    rt->gcp.free_end += away;
+    return true;
+}
+static inline bool gcp_over(JSRuntime *rt) { return js_cycles() >= rt->gcp.deadline && !gcp_was_away(rt); }
 /* Whether a reconcile may leave the rest of what is dead for later ones: its time is over, and it has given back twice what the heap has grown by since the last one.
    So the heap does not grow while anything waits, however fast the program makes garbage. `pending`: bytes that are freed and not counted yet. */
 static inline bool gcp_freed(JSRuntime *rt, size_t pending)
 {
     uint64_t t = js_cycles();
 
-    return t >= rt->gcp.deadline && (rt->malloc_state.malloc_size - pending <= rt->gcp.goal || t >= rt->gcp.free_end);
+    return t >= rt->gcp.deadline && (rt->malloc_state.malloc_size - pending <= rt->gcp.goal || t >= rt->gcp.free_end) && !gcp_was_away(rt);
 }
 /* What is in use without the chunks that the nursery took since it was last empty: it fills and empties all the time, and that is no growth of the heap. */
 static inline size_t js_old_size(JSRuntime *rt)
@@ -17369,7 +17408,7 @@ static void js_drc_reconcile_for(JSRuntime *rt, uint64_t cycles)
     GC_TRACE(rt, GT_RECONCILE);
     uint64_t q0 = y_tsc(), q1, q2, q3;
     if (rt->gcp.on)
-        rt->gcp.deadline = js_cycles() + cycles;
+        gcp_begin(rt, cycles);
     if (unlikely(!js_drc_pin(rt))) {
         js_drc_put_off(rt);
         return;
