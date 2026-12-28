@@ -964,12 +964,15 @@ struct JSRuntime {
         size_t heap0;                   /* in use when the search began */
         size_t freed;               /* by this search, of the garbage it found */
         uint32_t lived, gone;       /* so many members were found to be live; the suspects' search freed so many of them since */
+        size_t left;                /* in use when the last search ended */
         size_t alive;               /* about so many bytes of heap0 were theirs */
         struct JSGCObjectHeader *ahead[32];     /* the last references found, whose targets are on their way into the cache: gcp_edge_out, gcp_reach */
         uint32_t ahead_n;
         bool edges;                 /* they are of EDGES, else of what is live */
         uint8_t idle;               /* how many searches in a row found less than a sixteenth of the heap, up to 2 */
         bool ending;                /* gcp_finish: no search begins */
+        uint8_t behind;             /* so many rounds in a row ended with more in use than they began with (gcp_keeps_up) */
+        uint32_t in_one;            /* so often that ended with a collection in one stop */
         bool turn;                  /* whose the last piece was, when both searches have work */
     } gcp;
     struct JSGCReader *gcw;         /* quickjs-gcthread.inc */

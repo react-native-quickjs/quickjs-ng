@@ -329,6 +329,22 @@ static bool gcp_able(JSRuntime *rt)
     return rt->gcp.on;
 }
 
+/* A round is over: a search or a walk, and the freeing of what it found; `now` is in use, of which `alive` lives, and `before` was when it began. A program
+   that makes garbage in cycles faster than it is found and freed would use more and more memory. When three rounds in a row left more than there was before, and
+   that is far more than what lives, all is collected in one stop, at the end of the next reconcile. */
+static void gcp_keeps_up(JSRuntime *rt, size_t before, size_t now, size_t alive)
+{
+    if (now <= before || now < (size_t)64 << 20 || now / 4 < alive) {
+        rt->gcp.behind = 0;
+        return;
+    }
+    if (++rt->gcp.behind < 3)
+        return;
+    rt->gcp.behind = 0;
+    rt->gcp.in_one++;
+    rt->gc_last = true;
+}
+
 static void gcp_start(JSRuntime *rt)
 {
     if (rt->gcp.phase != GCP_IDLE)
@@ -403,7 +419,7 @@ static void gcp_tell(JSRuntime *rt, const char *what)
 
 static void gcp_stats(JSRuntime *rt)
 {
-    fprintf(stderr, "gc pieces: scans that ended in one stop %" PRIu64 ", the longest %.2f ms\n", rt->gcp.whole_n, (double)rt->gcp.whole_most / 3e6);
+    fprintf(stderr, "gc pieces: scans that ended in one stop %" PRIu64 ", the longest %.2f ms, in one stop %u\n", rt->gcp.whole_n, (double)rt->gcp.whole_most / 3e6, rt->gcp.in_one);
 }
 
 /* Another object for the table. */
@@ -746,6 +762,9 @@ static void gcp_step1(JSRuntime *rt)
                 rt->gc_pending = false;
                 js_gc_rearm_pace(rt, rt->gcp.heap0, rt->malloc_state.malloc_size);
                 /* what was made meanwhile may be garbage already: the next search is due by what this one left of the heap it began with */
+                if (!rt->gcp.ending)        /* it begins late, so what was in use then says little: the last one's end is what counts */
+                    gcp_keeps_up(rt, rt->gcp.left, rt->malloc_state.malloc_size, rt->gcp.alive);
+                rt->gcp.left = rt->malloc_state.malloc_size;
                 rt->gcp.idle = rt->gcp.freed >= rt->gcp.heap0 >> 4 ? 0 : rt->gcp.idle < gcp_idle_max ? rt->gcp.idle + 1 : gcp_idle_max;
                 gcl_consider(rt, rt->gcp.freed >= rt->gcp.heap0 >> 3);
                 if (rt->gcl.on)

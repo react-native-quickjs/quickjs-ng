@@ -120,6 +120,8 @@ struct JSGCReader {
     struct JSGCReader *cr;
     bool carrying, turn;
     int old_tables;                             /* atomic: those of `cr` are done with, and the reader gives them back when it does so the next time */
+    size_t before;                              /* in use when the walk began whose dead are being freed, or that is on (`began`) */
+    size_t began;
     size_t dead_size;                           /* about so many bytes the dead of the last walk had when it ended */
     uint32_t beat_seen, given_row;              /* the reader's count when it was looked at; how many walks in a row were given up */
     uint64_t beat_t, beat_look;                 /* when that count was last seen to change, and when it was last looked at */
@@ -1185,6 +1187,8 @@ int64_t js_gc_reader_pause(JSRuntime *rt, int op, JSValueConst obj, int at)
         return w == NULL ? -1 : w->carrying ? GCW_CARRY : __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
     case 7:
         return rt->gcp.phase;
+    case 8:
+        return rt->gcp.in_one;
     default:
         return w != NULL ? (int64_t)w->walks - (__atomic_load_n(&w->state, __ATOMIC_ACQUIRE) != GCW_IDLE) - w->carrying : -1;
     }
@@ -1873,6 +1877,7 @@ static void gcw_hand_over(JSRuntime *rt, JSGCReader *w)
     c->mem = w->mem; c->mem_n = w->mem_n; c->rc = w->rc; c->dead = w->dead; c->off = w->off;
     c->hit = w->hit; c->hit_n = w->hit_n;
     w->map = NULL; w->mem = NULL; w->rc = NULL; w->dead = w->off = NULL; w->hit = NULL;
+    w->before = w->began;
     c->arm_at = c->plain_at = 0;
     c->freed = 0;
     c->armed = c->committed = true;
@@ -2080,6 +2085,7 @@ static void gcw_carry(JSRuntime *rt, JSGCReader *w)
         w->size0 = w->size0 + w->dead_size > c->freed ? w->size0 + w->dead_size - c->freed : 0;
         rt->gc_full_after = js_old_size(rt);
         js_gc_limit_alive(rt, w->base);
+        gcp_keeps_up(rt, w->before, js_old_size(rt), w->base);
         __atomic_store_n(&w->old_tables, 1, __ATOMIC_RELEASE);
         if (__atomic_load_n(&w->state, __ATOMIC_ACQUIRE) == GCW_IDLE)
             gcw_say(w, GCW_DROP);
@@ -2102,10 +2108,14 @@ void js_gc_let_go(JSRuntime *rt)
 
         if (rt->gcp.at_poll)
             return;                             /* it is asked for by what is being freed */
+        bool last = rt->gc_last;
+
         rt->gcp.deadline = UINT64_MAX;
         while (w->carrying)
             gcw_carry(rt, w);
         rt->gcp.deadline = end;
+        rt->gc_last = last;                     /* this round did not end by itself: it says nothing about whether the reader keeps up */
+        rt->gcp.behind = 0;
         return;
     }
     if (!w->armed)
@@ -2254,6 +2264,7 @@ static no_inline void gcw_begin(JSRuntime *rt, JSGCReader *w)
     w->t0 = w->beat_t = w->beat_look = js_cycles();
     w->beat_seen = __atomic_load_n(&w->beat, __ATOMIC_RELAXED);
     w->size0 = gcw_size(rt);
+    w->began = js_old_size(rt);
     w->walks++;
     s->walking = true;
     __atomic_store_n(&w->cancel, 0, __ATOMIC_RELAXED);
@@ -2464,8 +2475,8 @@ static void gcw_stats(JSRuntime *rt)
     fprintf(stderr, "gc thread: walks %" PRIu64 " looked %" PRIu64 " garbage %" PRIu64 " suggested %" PRIu64 " given back %" PRIu64 " touched last %u copied %" PRIu64
             " longest walk %.1f ms kept %zu KB, reader Mcycles %.0f, learned %zu (+%" PRIu64 " -%" PRIu64 ") given up %" PRIu64 " tables %zu KB, suspects %" PRIu64 "\n",
             w->walks, w->looked, w->found, w->suggested, w->refused_n, w->hit_n, w->copied, (double)w->walk_most / 3e6, w->kept_most >> 10, (double)__atomic_load_n(&w->cycles, __ATOMIC_RELAXED) / 1e6, (size_t)w->told.learned, w->told.learned_new, w->told.forgotten, w->given_up, (size_t)w->told.table_most >> 10, w->told.suspects);
-    fprintf(stderr, "gc thread: commits %" PRIu64 " (longest %.3f ms), asked again %" PRIu64 ", let go %" PRIu64 ", checked %" PRIu64 " dead\n", w->commits, (double)w->commit_most / 3e6,
-            w->asked, w->let_go, w->checked);
+    fprintf(stderr, "gc thread: commits %" PRIu64 " (longest %.3f ms), asked again %" PRIu64 ", let go %" PRIu64 ", checked %" PRIu64 " dead, in one stop %u\n", w->commits, (double)w->commit_most / 3e6,
+            w->asked, w->let_go, w->checked, rt->gcp.in_one);
     fprintf(stderr, "gc thread JS Mcycles: copy %.0f check %.0f free %.0f; copied by class", w->work[0] / 1e6, w->work[1] / 1e6, w->work[2] / 1e6);
     for (int i = 0; i < 256; i++)
         if (w->by_class[i] * 50ull > w->copied)
