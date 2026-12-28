@@ -889,6 +889,12 @@ struct JSRuntime {
     int debug_nstarts, debug_starts_size;
     int next_col;                   /* where the next text starts, 1-based; 0: at the start of a line */
     uint32_t next_script, cur_script;   /* the number of the last script, and of the one whose functions are made */
+    uint32_t again_script;          /* the next text is that of this script, which is there already (JS_AddDebugStops); 0: a new one */
+    struct JSSourceText *again_text;
+    struct JSKeptScripts *kept_scripts; /* quickjs-stops.inc; NULL: scripts are not remembered */
+    struct JSStopsLater *stops_later;   /* functions that get other code when they do not run any more; NULL: none */
+    bool stops_busy;
+    uint32_t stops_tries;
     JSDebugScriptFunc *debug_script;
     bool debug_wasm;                /* JS_SetDebugWasm */
     JSDebugInterruptFunc *debug_interrupt_func;
@@ -2694,7 +2700,7 @@ typedef struct JSFunctionBytecode {
 typedef struct JSSourceText {
     int ref_count;
     bool sparse; /* copies would take less: js_unshare_source_texts makes them */
-#if QJS_EMBED
+#if QJS_EMBED || JS_ENABLE_DEBUGGER
     bool kept; /* a script has it, whatever its functions need */
 #endif
     size_t len;
@@ -7640,6 +7646,7 @@ void JS_FreeRuntime(JSRuntime *rt)
     js_prof_free(rt);
     js_debug_forget_counts(rt);
     js_quiet_free(rt);
+    JS_KeepScripts(rt, false);
 #endif
     js_eval_forget(rt);
     js_free_rt(rt, rt->evals);
@@ -8373,7 +8380,7 @@ void JS_SetDebugWasm(JSRuntime *rt, bool on)
 
     rt->debug_wasm = on;
 #if QJS_WASM && !QJS_JIT_TPL
-    if (on && !was)
+    if (on != was)
         js_wasm_give_stops(rt);
 #else
     (void)was;
@@ -9096,6 +9103,11 @@ const void *JS_AwaitDebugActivation(JSContext *ctx, int level) { (void)ctx; (voi
 int JS_GetDebugCatchPath(JSContext *ctx, int i, JSDebugFrameInfo *info) { (void)ctx; (void)i; (void)info; return -1; }
 void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_SetNextScriptColumn(JSRuntime *rt, int col) { (void)rt; (void)col; }
+void JS_KeepScripts(JSRuntime *rt, bool on) { (void)rt; (void)on; }
+void JS_ListKeptScripts(JSContext *ctx, JSDebugScriptFunc *cb, void *opaque) { (void)ctx; (void)cb; (void)opaque; }
+bool JS_KeepsScripts(JSRuntime *rt) { (void)rt; return false; }
+int JS_AddDebugStops(JSContext *ctx, uint32_t script, JSDebugStop **pstops) { (void)ctx; (void)script; *pstops = NULL; return -1; }
+void JS_DropDebugStops(JSContext *ctx) { (void)ctx; }
 void JS_SetDebugWasm(JSRuntime *rt, bool on) { (void)rt; (void)on; }
 void JS_SetDebugRunEndHandler(JSRuntime *rt, JSDebugRunEndFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_GetDebugStackPlace(JSRuntime *rt, uint32_t script_id, int *line, int *col) { (void)rt; (void)script_id; (void)line; (void)col; }
@@ -9321,6 +9333,9 @@ static void js_context_mark(JSRuntime *rt, JSContext *ctx,
 }
 
 static void js_gv_cell_invalidate(JSRuntime *rt);
+#if JS_ENABLE_DEBUGGER
+static void js_forget_scripts_of(JSContext *ctx);
+#endif
 static void js_release_context(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
@@ -9371,6 +9386,9 @@ static void js_release_context(JSContext *ctx)
     }
 #endif
 
+#if JS_ENABLE_DEBUGGER
+    js_forget_scripts_of(ctx);
+#endif
     js_free_modules(ctx, JS_FREE_MODULE_ALL);
 #if QJS_EMBED
     js_embed_context_gone(ctx);
@@ -20805,6 +20823,10 @@ static no_inline __exception int js_debug_interrupted(JSContext *ctx)
     return -1;
 }
 #endif
+#if JS_ENABLE_DEBUGGER
+static void js_stops_retry(JSRuntime *rt);
+#endif
+
 static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
@@ -20826,6 +20848,11 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 #if JS_ENABLE_DEBUGGER
     if (unlikely(js_atomic_load_relaxed(&rt->debug_interrupt)) && js_debug_interrupted(ctx))
         return -1;
+    if (unlikely(rt->stops_later != NULL)) {
+        js_stops_retry(rt);
+        /* a loop whose turns have as many polls as go evenly into the usual number would always be found at the same place */
+        ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT - rt->stops_tries++ % 61;
+    }
     if (unlikely(rt->prof_cpu)) {
         js_prof_poll(ctx, false);
         ctx->interrupt_counter = JS_PROF_POLL;
@@ -101254,12 +101281,20 @@ static __exception int js_new_source_text(JSContext *ctx, JSParseState *s, JSFun
 {
     JSRuntime *rt = ctx->rt;
     const bool owned = rt->owned_source && (const uint8_t *)rt->owned_source == s->buf_start;
+    const char *start = (const char *)s->fn_start;
     size_t len = s->fn_end - s->fn_start;
-    JSSourceText *t;
+    JSSourceText *t = NULL;
+    bool whole = false; /* a debugger can ask for all of it */
 
 #if QJS_EMBED
     fd->script_start = (const char *)s->buf_start;
     t = rt->embed.text;
+#endif
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(rt->again_text != NULL))
+        t = rt->again_text;
+    whole = rt->kept_scripts != NULL;
+#endif
     if (t && (const uint8_t *)t->buf == s->buf_start) {
         if (s->fn_total != 0) {
             t->ref_count++;
@@ -101268,9 +101303,12 @@ static __exception int js_new_source_text(JSContext *ctx, JSParseState *s, JSFun
         }
         return 0;
     }
-#endif
-    if (owned ? s->fn_total == 0 : s->fn_total <= len)
+    if (unlikely(whole)) {
+        start = (const char *)s->buf_start;
+        len = s->buf_end - s->buf_start;
+    } else if (owned ? s->fn_total == 0 : s->fn_total <= len) {
         return 0;
+    }
     t = js_malloc(ctx, sizeof(*t) + (owned ? 0 : len + 1));
     if (!t)
         return -1;
@@ -101287,9 +101325,9 @@ static __exception int js_new_source_text(JSContext *ctx, JSParseState *s, JSFun
         return 0;
     }
     t->len = len;
-    t->buf = memcpy(t + 1, s->fn_start, len);
+    t->buf = memcpy(t + 1, start, len);
     ((char *)(t + 1))[len] = '\0';
-    fd->source_start = (const char *)s->fn_start;
+    fd->source_start = start;
     return 0;
 }
 
@@ -101642,7 +101680,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 
 #if JS_ENABLE_DEBUGGER
     if (unlikely(JS_DEBUG_STOPS(ctx)) && !fd->names_resolved &&
-        (js_debug_resolve_names(ctx, fd) || js_debug_add_outer(ctx, fd)))
+        (js_debug_resolve_names(ctx, fd) || (ctx->rt->again_text == NULL && js_debug_add_outer(ctx, fd))))
         goto fail;
     if (likely(!fd->names_resolved)) {
 #endif
@@ -102070,7 +102108,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
 
         t->used -= b->source_len;
         if (t->used < t->len / 2
-#if QJS_EMBED
+#if QJS_EMBED || JS_ENABLE_DEBUGGER
             && !t->kept
 #endif
             )
@@ -103837,6 +103875,10 @@ static __exception int js_debug_may_declare(JSContext *ctx, JSFunctionDef *fd, c
 }
 #endif
 
+#if JS_ENABLE_DEBUGGER
+static void js_keep_script(JSRuntime *rt, uint32_t id, JSContext *ctx, JSSourceText *text, const char *name, int line, int col, int flags, int body);
+#endif
+
 static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
                                  const char *input, size_t input_len,
                                  const char *filename, int line, int flags, int scope_idx)
@@ -103874,16 +103916,21 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     JSRuntime *const rt = ctx->rt;
     const uint32_t cur = rt->cur_script;
     const int start_col = rt->next_col > 0 ? rt->next_col - 1 : 0;
-    JSDebugScript info = { ++rt->next_script, ctx, input, input_len, filename, false, line, start_col + 1,
+    const uint32_t again = rt->again_script;
+    JSDebugScript info = { again != 0 ? again : ++rt->next_script, ctx, input, input_len, filename, false, line, start_col + 1,
                            (flags & JS_EVAL_TYPE_MASK) == JS_EVAL_TYPE_MODULE, (flags & JS_EVAL_TYPE_MASK) >= JS_EVAL_TYPE_DIRECT, false, filename };
     char *own_name = NULL;
 
+    info.older = ctx->debug_trace == NULL;
+
     rt->next_col = 0;
+    rt->again_script = 0;
     if (unlikely(rt->debug_script != NULL)) {
         own_name = js_debug_source_name(input, input_len);
         if (own_name != NULL) {
             info.filename = filename = own_name;
             info.named_by_source = true;
+            if (again == 0)
 #if QJS_EMBED
             js_debug_note_start(rt, info.id, line, start_col + column + 1);
 #else
@@ -104112,6 +104159,8 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     }
     source_text = fd->source_text;
 #if JS_ENABLE_DEBUGGER
+    if (unlikely(rt->kept_scripts != NULL) && source_text != NULL)
+        source_text->ref_count++; /* until the script is remembered */
     rt->cur_script = info.id;
     if (unlikely(ctx->debug_trace != NULL))
         js_debug_begin_text(rt, input, input_len);
@@ -104130,6 +104179,18 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     js_free_source_text(ctx->rt, source_text); /* the functions have it */
 #if JS_ENABLE_DEBUGGER
     rt->cur_script = cur;
+    if (unlikely(rt->kept_scripts != NULL)) {
+        JSSourceText *text = source_text;
+
+#if QJS_EMBED
+        if (text == NULL && rt->embed.text != NULL && rt->embed.text->buf == input)
+            text = rt->embed.text; /* it has no functions */
+#endif
+        if (again == 0 && text != NULL && !JS_IsException(fun_obj) && info.id < JS_DEBUG_OWN_SCRIPTS)
+            js_keep_script(rt, info.id, ctx, text, info.given_name, line, info.col, flags | (is_strict_mode && m == NULL ? JS_EVAL_FLAG_STRICT : 0),
+                           scope_idx);
+        js_free_source_text(rt, source_text);
+    }
 #endif
 #if QJS_REGVM
     js_skim_free(ctx, skim);
@@ -104152,12 +104213,15 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
             m->resolve_tried = true;
         } else
 #endif
+#if JS_ENABLE_DEBUGGER
+        if (likely(again == 0))
+#endif
         if (js_resolve_module(ctx, m) < 0)
             goto fail1;
         fun_obj = JS_NewModuleValue(ctx, m);
     }
 #if JS_ENABLE_DEBUGGER
-    if (unlikely(rt->debug_script != NULL))
+    if (unlikely(rt->debug_script != NULL) && again == 0)
         rt->debug_script(&info, rt->debug_script_opaque);
     insp_free(own_name);
     own_name = NULL;
@@ -104181,7 +104245,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
  fail1:
 #if JS_ENABLE_DEBUGGER
     rt->cur_script = cur;
-    if (unlikely(rt->debug_script != NULL)) {
+    if (unlikely(rt->debug_script != NULL) && again == 0) {
         JSValue exc = JS_GetException(ctx);
 
         info.failed = true;
@@ -109762,19 +109826,24 @@ static JSValue js_read_object1(JSContext *ctx, const uint8_t *buf, size_t buf_le
     return obj;
 }
 
+#if JS_ENABLE_DEBUGGER
+static void js_keep_read_script(JSContext *ctx, uint32_t id, JSValueConst v);
+#endif
+
 static JSValue js_read_object(JSContext *ctx, const uint8_t *buf, size_t buf_len, int flags, JSSABTab *psab_tab,
                               JSFreeBytecodeFunc *free_buf, void *free_buf_opaque)
 {
 #if JS_ENABLE_DEBUGGER
     /* the functions of a file have a number of their own, like those of a script */
     JSRuntime *rt = ctx->rt;
-    const uint32_t cur = rt->cur_script;
+    const uint32_t cur = rt->cur_script, id = flags & JS_READ_OBJ_BYTECODE ? ++rt->next_script : cur;
     JSValue v;
 
-    if (flags & JS_READ_OBJ_BYTECODE)
-        rt->cur_script = ++rt->next_script;
+    rt->cur_script = id;
     v = js_read_object1(ctx, buf, buf_len, flags, psab_tab, free_buf, free_buf_opaque);
     rt->cur_script = cur;
+    if (unlikely(rt->kept_scripts != NULL) && (flags & JS_READ_OBJ_BYTECODE) && !JS_IsException(v))
+        js_keep_read_script(ctx, id, v);
     return v;
 #else
     return js_read_object1(ctx, buf, buf_len, flags, psab_tab, free_buf, free_buf_opaque);
@@ -144058,6 +144127,7 @@ int JS_RestartFrame(JSContext *ctx, int level)
 
 #include "quickjs-inspect.inc"
 #include "quickjs-quiet.inc"
+#include "quickjs-stops.inc"
 #endif /* JS_ENABLE_DEBUGGER */
 
 #if QJS_WASM && !QJS_JIT_TPL

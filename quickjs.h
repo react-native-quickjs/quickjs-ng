@@ -1112,9 +1112,18 @@ typedef struct JSDebugScript {
     size_t wasm_len;
     bool wasm_stops;        /* the program can stop in it: see JS_SetDebugWasm */
     uint32_t *known_as;     /* of a module: where the handler can put the id of an earlier one with the same bytes */
+    bool older;             /* than the trace handler: the program cannot stop in it before JS_AddDebugStops() */
 } JSDebugScript;
 typedef void JSDebugScriptFunc(const JSDebugScript *script, void *opaque);
 JS_EXTERN void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque);
+/* For a debugger that can come at any time: from then on the runtime remembers its scripts, each with its whole text, which it shares with
+   Function.prototype.toString. To be set before the first script; off by default. Scripts that no function is left of are forgotten when there are
+   many, or when they are large. */
+JS_EXTERN void JS_KeepScripts(JSRuntime *rt, bool on);
+JS_EXTERN bool JS_KeepsScripts(JSRuntime *rt);
+/* Tells of the scripts of the context that are remembered, in their order, and of its WebAssembly modules that no handler was told of. What was read
+   from bytecode has no source. The handler must not compile anything. */
+JS_EXTERN void JS_ListKeptScripts(JSContext *ctx, JSDebugScriptFunc *cb, void *opaque);
 /* WebAssembly modules call the trace handler in front of each instruction from then on, and their functions are among the frames: line 1, and the
    offset of the instruction in the module plus one as the column. They are interpreted, as long as they are used. Those that are there already, if
    a JSDebugScriptFunc was told of them, change as soon as no function of any module runs. */
@@ -1177,6 +1186,13 @@ typedef struct JSDebugStop {
     int func_end_line, func_end_col; /* the last `}` of the function; 0 if not known, as of a script */
 } JSDebugStop;
 JS_EXTERN int JS_GetDebugStops(JSContext *ctx, uint32_t script, JSDebugStop **stops);
+/* The functions of a script that is remembered (JS_KeepScripts), and that was compiled without a trace handler, get code with stops: it is
+   compiled once more. One that runs gets it after its last frame is gone, one that waits goes on with the old code: both stop when they are called
+   again. Gives what JS_GetDebugStops() gives, or -1 if there is no such script or it cannot be compiled. Nothing is thrown. With a trace handler
+   set, and between two instructions of the program only. */
+JS_EXTERN int JS_AddDebugStops(JSContext *ctx, uint32_t script, JSDebugStop **stops);
+/* The other way: the functions of all remembered scripts of the context get code without stops, which the JIT can compile. Without a trace handler. */
+JS_EXTERN void JS_DropDebugStops(JSContext *ctx);
 /* Calls `cb` with the script of each function that is there, a script's own code included: often more than once with the same one. */
 JS_EXTERN void JS_GetDebugLiveScripts(JSRuntime *rt, void (*cb)(uint32_t script, void *opaque), void *opaque);
 

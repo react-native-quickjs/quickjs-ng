@@ -2136,10 +2136,29 @@ static void jw_tell_module(JSContext *ctx, JWModule *m)
 {
     JSRuntime *rt = ctx->rt;
     uint32_t known = 0;
-    const JSDebugScript info = { .id = ++rt->next_script, .ctx = ctx, .filename = "", .line = 1, .col = 1, .wasm = m->bytes, .wasm_len = m->len, .wasm_stops = true, .known_as = &known };
+    /* a debugger that comes later can be told once more */
+    const JSDebugScript info = { .id = m->script != 0 ? m->script : ++rt->next_script, .ctx = ctx, .filename = "", .line = 1, .col = 1, .wasm = m->bytes, .wasm_len = m->len, .wasm_stops = true, .known_as = &known };
 
     rt->debug_script(&info, rt->debug_script_opaque);
     m->script = known != 0 ? known : info.id;
+}
+#endif
+
+#if JS_ENABLE_DEBUGGER
+/* Tells of the modules with an instance. */
+static void js_wasm_list_older(JSContext *ctx, JSDebugScriptFunc *cb, void *opaque)
+{
+    JWStore *st = ctx->rt->wasm;
+    struct list_head *el;
+
+    if (st == NULL || ctx->rt->debug_script != cb || ctx->rt->debug_script_opaque != opaque)
+        return;
+    list_for_each(el, &st->owners) {
+        const JWOwner *own = list_entry(el, JWOwner, link);
+
+        if (own->ctx == ctx)
+            jw_tell_module(ctx, own->m);
+    }
 }
 #endif
 
@@ -3454,12 +3473,25 @@ static void js_wasm_set_limit(JSRuntime *rt)
             list_entry(el, JWOwner, link)->in->stack_limit = jw_stack_limit(rt);
 }
 
+/* The compiled code of the module's own function `i`, or NULL if there is none yet */
+static const void *jw_there(const JWModule *m, uint32_t i)
+{
+    const JWCodes *c = m->code;
+
+    if (c->base != NULL && c->offs[i] != JW_NO_CODE)
+        return c->base + c->offs[i];
+#if JW_COMPILER
+    if (c->fn != NULL)
+        return c->fn[i];
+#endif
+    return NULL;
+}
+
 /* The head of an instance, its functions and the numbers of its types. */
 static int jw_fill(JSContext *ctx, JWInstance *in)
 {
     JSRuntime *rt = ctx->rt;
     JWModule *m = in->own->m;
-    const JWCodes *c = m->code;
     uint32_t i;
 
     in->stack_limit = jw_stack_limit(rt);
@@ -3477,15 +3509,9 @@ static int jw_fill(JSContext *ctx, JWInstance *in)
         f->sig = m->sigs[m->ftype[i]];
         f->inst = in;
         if (i >= m->nimpf) {
-            const uint8_t *p = NULL;
+            const void *p = jw_there(m, i - m->nimpf);
 
-            if (c->base != NULL && c->offs[i - m->nimpf] != JW_NO_CODE)
-                p = c->base + c->offs[i - m->nimpf];
-#if JW_COMPILER
-            else if (c->fn != NULL)
-                p = c->fn[i - m->nimpf];
-#endif
-            f->code = p != NULL ? (const void *)p : (const void *)js_wasm_lazy;
+            f->code = p != NULL ? p : (const void *)js_wasm_lazy;
         } else if ((o = jw_exported(ctx, in->own->imps[i])) != NULL) {
             f->code = o->code;
             f->inst = o->inst;
@@ -3501,17 +3527,28 @@ static int jw_fill(JSContext *ctx, JWInstance *in)
 }
 
 #if JS_ENABLE_DEBUGGER
-/* The module gets code that can stop. None of its functions runs. */
+/* The module gets code that can stop as long as a debugger is there (rt->debug_wasm), else the other kind. None of its functions runs. */
 static void jw_stops_for(JSRuntime *rt, JWModule *m)
 {
+    const bool had = m->stops;
     JWCodes *old = m->code;
 
-    if (m->stops || old == NULL || m->script == 0)
+    if (had == rt->debug_wasm || old == NULL || m->script == 0)
         return;
 #if JW_COMPILER
     jw_thread_end(old);
 #endif
-    if (jw_prepare(rt, m, 1)) {
+    if (old->older != NULL) {
+        /* it had such code before */
+        JWCodes *c = old->older;
+
+        old->older = NULL;
+        c->older = old;
+        m->code = c;
+        m->stops = !had;
+        return;
+    }
+    if (jw_prepare(rt, m, 0)) {
         ((JWCodes *)m->code)->older = old;
         return;
     }
@@ -3519,12 +3556,12 @@ static void jw_stops_for(JSRuntime *rt, JWModule *m)
     if (m->code != NULL)
         jw_codes_free(rt, m, m->code);
     m->code = old;
-    m->stops = 0;
+    m->stops = had;
     m->err[0] = 0;
 }
 
 /* A debugger is there from now on: the modules that were made before it can stop too, but not while something runs in one of them, as that would
-   come back to code that says nothing of its frames. */
+   come back to code that says nothing of its frames. Or it has gone: they are compiled again. */
 static void js_wasm_give_stops(JSRuntime *rt)
 {
     JWStore *st = rt->wasm;
@@ -3534,7 +3571,7 @@ static void js_wasm_give_stops(JSRuntime *rt)
     if (st == NULL)
         return;
     st->stops_wait = st->depth != 0;
-    if (st->stops_wait || !rt->debug_wasm)
+    if (st->stops_wait)
         return;
     list_for_each(el, &st->owners)
         jw_stops_for(rt, list_entry(el, JWOwner, link)->m);
@@ -3544,8 +3581,13 @@ static void js_wasm_give_stops(JSRuntime *rt)
         for (i = 0; i < own->m->nfuncs; i++) {
             JWFunc *f = jw_func(own->in, i);
 
-            if (f->inst != NULL && !(f->idx & JWF_HOST) && jw_home(jw_origin(f))->own->m->stops)
-                f->code = (const void *)js_wasm_lazy;
+            if (f->inst != NULL && !(f->idx & JWF_HOST) && jw_home(jw_origin(f))->own->m->script != 0) {
+                const JWFunc *o = jw_origin(f);
+                const JWModule *of = jw_home(o)->own->m;
+                const void *p = jw_there(of, (o->idx & JWF_IDX) - of->nimpf);
+
+                f->code = p != NULL ? p : (const void *)js_wasm_lazy;
+            }
         }
     }
     /* now that each function has its new address */
@@ -3829,8 +3871,11 @@ static JSValue jw_instantiate(JSContext *ctx, JWModule *m, JSValueConst imports,
         return JS_ThrowOutOfMemory(ctx);
     m->refs++;                      /* the getters below may let go of everything else that has it */
 #if JS_ENABLE_DEBUGGER
-    /* a module that had no instance when the others got stops */
-    if (unlikely(rt->debug_wasm) && !m->stops) {
+    /* one that is older than the debugger */
+    if (unlikely(rt->debug_script != NULL) && (m->script == 0 || rt->kept_scripts != NULL))
+        jw_tell_module(ctx, m);
+    /* a module that had no instance when the others got other code */
+    if (unlikely(m->stops != rt->debug_wasm) && m->script != 0) {
         struct list_head *el;
         bool has = false;
 
