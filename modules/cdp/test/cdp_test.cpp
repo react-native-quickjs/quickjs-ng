@@ -1110,6 +1110,13 @@ TEST_F(CDPWaitTest, ASuppressedErrorIsNoSecondException) {
   EXPECT_EQ(pauses(), 2);
 }
 
+TEST_F(CDPWaitTest, AThrowInPromiseTryIsToldOnce) {
+  send(R"J({"id":3,"method":"Debugger.setPauseOnExceptions","params":{"state":"all"}})J");
+  run("Promise.try(() => { throw new Error('x'); }).catch(() => {}); 0", "try.js");
+  drain();
+  EXPECT_EQ(pauses(), 1);
+}
+
 TEST_F(CDPWaitTest, ALoopWithoutAStatementHasAPlaceToStop) {
   send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"empty.js","lineNumber":1}})J");
   run("function f() {\n  while (true) {}\n}\n0", "empty.js");

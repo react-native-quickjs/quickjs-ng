@@ -133227,7 +133227,15 @@ static JSValue js_promise_try(JSContext *ctx, JSValueConst this_val,
         is_reject = 1;
         ret = JS_GetException(ctx);
     }
+#if JS_ENABLE_DEBUGGER
+    const bool no_reject = ctx->rt->debug_no_reject;
+    if (is_reject)
+        ctx->rt->debug_no_reject = true; /* the throw was told */
+#endif
     ret2 = JS_Call(ctx, resolving_funcs[is_reject], JS_UNDEFINED, 1, vc(&ret));
+#if JS_ENABLE_DEBUGGER
+    ctx->rt->debug_no_reject = no_reject;
+#endif
     JS_FreeValue(ctx, resolving_funcs[0]);
     JS_FreeValue(ctx, resolving_funcs[1]);
     JS_FreeValue(ctx, ret);
