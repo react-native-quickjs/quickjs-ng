@@ -1184,6 +1184,7 @@ typedef struct JSDebugStop {
     int func_line, func_col; /* of the function it is in, as in JSDebugFrameInfo */
     bool first;              /* the first of those at this place to be reached */
     int func_end_line, func_end_col; /* the last `}` of the function; 0 if not known, as of a script */
+    bool turn;               /* at the variable of a for-of or for-in loop: reached in each turn */
 } JSDebugStop;
 JS_EXTERN int JS_GetDebugStops(JSContext *ctx, uint32_t script, JSDebugStop **stops);
 /* The functions of a script that is remembered (JS_KeepScripts), and that was compiled without a trace handler, get code with stops: it is

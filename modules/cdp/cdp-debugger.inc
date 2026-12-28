@@ -332,6 +332,8 @@ static bool resolve_place(QJSCDPAgent *agent, Script *k, int *line, int *col) {
   if (!in && k->wasm) return false;
   for (int i = 0; i < k->nstops; i++) {
     const JSDebugStop *t = &k->stops[i];
+    /* for the line of a loop it is what is looped over, not its variable, where the program would stop in each turn */
+    if (t->turn && (t->line - 1 != *line || t->col - 1 != *col)) continue;
     if (!is_before(t->line - 1, t->col - 1, *line, *col)) {
       if (!in || !in->func_end_line || is_before(t->line - 1, t->col - 1, in->func_end_line - 1, in->func_end_col)) found = t;
       break;

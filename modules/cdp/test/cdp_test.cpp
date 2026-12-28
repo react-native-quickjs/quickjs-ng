@@ -473,9 +473,10 @@ class CDPWaitTest : public CDPTest {
     int n = 0;
     std::lock_guard<std::mutex> guard(lock_);
     for (const auto &m : sent_)
-      if (m.find("Debugger.paused") != std::string::npos) n++;
+      if (m.find(text) != std::string::npos) n++;
     return n;
   }
+  int pauses() { return count("Debugger.paused"); }
 
   void breakpoint(const char *condition) {
     qjs_cdp_script_loaded(agent_, "loop.js", kLoop);
@@ -1504,7 +1505,7 @@ TEST_F(CDPWaitTest, ABreakpointAtAYieldStopsOnce) {
 }
 
 TEST_F(CDPWaitTest, ABreakpointInAForAwaitStopsOnceForEachValue) {
-  send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"loop.js","lineNumber":1,"columnNumber":13}})J");
+  send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"loop.js","lineNumber":1,"columnNumber":19}})J");
   run("async function f() {\n  for await (const x of [1, 2, 3]);\n}\nf(); 0", "loop.js");
   drain();
   EXPECT_EQ(pauses(), 3);

@@ -3609,6 +3609,7 @@ typedef enum OPCodeEnum {
 /* What the marks of a function with stops (has_stops) mean beside the JS_DEBUG_TRACE_* flags, whose larger values are not in the code. From
    JS_LOOP_HEAD_KIND on they count what is run (js_debug_mark): such a function has no baseline program. */
 #define JS_MARK_SUSPEND 3    /* JS_DEBUG_TRACE_SUSPEND */
+#define JS_MARK_TURN 5       /* a stop at the variable of a for-of or for-in loop */
 #define JS_MARK_FAR 6        /* the number of the counter that follows is larger by JS_MARK_COUNTERS */
 #define JS_MARK_COUNTERS (256 - JS_LOOP_HEAD_KIND)
 #define JS_MARK_MAX_COUNTERS (JS_MARK_COUNTERS * 32)
@@ -65513,6 +65514,8 @@ static void drop_loop_stop(JSParseState *s, int at)
 
 /* before the expression that starts with the present token */
 #define JS_STOP_HERE(s) emit_stop(s, 0, (s)->token.line_num, (s)->token.col_num)
+/* the same at the variable of a loop, which is reached in each turn */
+#define JS_STOP_TURN(s) emit_stop(s, JS_MARK_TURN, (s)->token.line_num, (s)->token.col_num)
 #define JS_STOP_AT_EXPR(s, at) move_stop(s, at, (s)->expr_line, (s)->expr_col)
 #define JS_EMIT_AT_EXPR(s) JS_EMIT_AT(s, (s)->expr_line, (s)->expr_col)
 /* the expression that ends here has its place at its start, whatever was parsed inside */
@@ -65534,6 +65537,7 @@ static void drop_loop_stop(JSParseState *s, int at)
 #define JS_SCOPE_AT(s, l, c) ((void)0)
 #define JS_SCOPE_ENDS(s, scope) ((void)0)
 #define JS_STOP_HERE(s) (-1)
+#define JS_STOP_TURN(s) (-1)
 #define JS_STOP_AT_EXPR(s, at) ((void)(at))
 #define JS_EMIT_AT_EXPR(s) ((void)0)
 #define JS_STOP_AT_END(s, at) ((void)(at))
@@ -72950,7 +72954,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
 
         if (!(s->token.val == TOK_IDENT && !s->token.u.ident.is_reserved)) {
             if (s->token.val == '[' || s->token.val == '{') {
-                JS_STOP_HERE(s);
+                JS_STOP_TURN(s);
                 if (js_parse_destructuring_element(s, tok, false, true, -1, false, false) < 0)
                     return -1;
                 has_destructuring = true;
@@ -72966,7 +72970,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
                 JS_FreeAtom(s->ctx, var_name);
                 return js_parse_error(s, "'let' is not a valid lexical identifier");
             }
-            JS_STOP_HERE(s);
+            JS_STOP_TURN(s);
             if (next_token(s)) {
                 JS_FreeAtom(s->ctx, var_name);
                 return -1;
@@ -73008,7 +73012,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
     } else {
         int skip_bits;
 
-        const int stop = JS_STOP_HERE(s);
+        const int stop = JS_STOP_TURN(s);
         (void)stop;
         if ((s->token.val == '[' || s->token.val == '{')
         &&  ((tok1 = js_parse_skip_parens_token(s, &skip_bits, false)) == TOK_IN || tok1 == TOK_OF)) {
