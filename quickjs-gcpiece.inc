@@ -318,7 +318,7 @@ static void gcp_edge_out(JSRuntime *rt, JSGCObjectHeader *c)
 static bool gcp_able(JSRuntime *rt)
 {
 #if QJS_EMBED
-    if (rt->embed.has_gc_hooks)
+    if (rt->embed.has_gc_hooks || rt->embed.has_cells)      /* the host reads the value of a weak cell itself: it must not be garbage that waits */
         return false;
 #endif
 #if JS_WASM_OBJS

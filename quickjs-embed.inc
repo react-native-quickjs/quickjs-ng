@@ -697,6 +697,7 @@ int JS_WeakCellInit(JSContext *ctx, QJSWeakCell *cell, JSValueConst obj)
     wr->kind = JS_WEAK_REF_KIND_CELL;
     wr->u.cell = cell;
     insert_weakref_record(ctx->rt, obj, wr);
+    ctx->rt->embed.has_cells = true;
     cell->value = unsafe_unconst(obj);
     cell->engine[0] = wr;
     return 0;
