@@ -835,8 +835,10 @@ _Static_assert(JS_CLASS_ERROR_STACK < JS_CLASS_SCRIPT && JS_CLASS_HOST == QJS_CL
 #if JS_ENABLE_DEBUGGER
 /* An evaluation without side effects goes on: no compiled code runs, and nothing calls a native function past the table of classes. */
 #define JS_QUIET(rt) unlikely((rt)->debug_quiet != NULL)
+#define JS_CODEGEN_ANYWAY(rt) ((rt)->debug_codegen != 0)
 #else
 #define JS_QUIET(rt) false
+#define JS_CODEGEN_ANYWAY(rt) false
 #endif
 
 struct JSRuntime {
@@ -908,6 +910,9 @@ struct JSRuntime {
     struct JSStackFrame *debug_quiet_frame; /* the frame it was started in */
     struct JSQuietFn *debug_quiet_fns; /* the native functions that it may call */
     int debug_quiet_nfns;           /* 0: nobody has asked yet, -1: there are none */
+    int debug_codegen;              /* JS_SetDebugCodegen */
+    struct JSQuietFn *debug_quiet_own; /* those of the host's modules: JS_SetQuietFunction */
+    int debug_quiet_nown;
     JSDebugQuietFunc *debug_quiet_ask;
     void *debug_quiet_opaque;
     JSDebugMemoryFunc *debug_memory;
@@ -2485,6 +2490,9 @@ typedef struct JSFunctionBytecode {
     uint8_t args_captured : 1;
     uint8_t has_stops : 1; /* parsed for a debugger: compiled code would run over its stops, so it has none */
     uint8_t is_builtin : 1; /* a function of the engine that is written in JavaScript: its text is that of a native one */
+#if JS_ENABLE_DEBUGGER
+    uint8_t quiet : 2;      /* 0, or JS_QUIET_CODE, _CALL or _RECEIVER */
+#endif
     /* Slack tracking: when this function is used as new.target, the inline
        capacity to reserve for its instances, learned at constructor return (see
        js_learn_instance_cap). 0 = not learned yet. In the padding before
@@ -3615,6 +3623,10 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b);
 static JSLazySource *js_lazy_source_dup(JSLazySource *src);
 static void js_lazy_source_free(JSRuntime *rt, JSLazySource *src, bool unread);
 static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b);
+#if JS_ENABLE_DEBUGGER
+/* Says of the functions in `b` what JS_SetQuietFunction said of its code. They can be made as late as at its first call. */
+static void js_quiet_mark_inner(JSFunctionBytecode *b);
+#endif
 #if QJS_REGVM
 static bool js_late_waits(const JSFunctionBytecode *b);
 static JSFunctionBytecode *js_late_program(JSRuntime *rt);
@@ -9129,6 +9141,8 @@ uint32_t JS_SetNextScriptId(JSRuntime *rt, uint32_t id) { (void)rt; (void)id; re
 JSValue JS_GetDebugThis(JSContext *ctx, int level) { (void)level; return JS_ThrowInternalError(ctx, "debugger not compiled in"); }
 JSValue JS_QueryObjects(JSContext *ctx, JSValueConst proto) { (void)proto; return JS_ThrowInternalError(ctx, "debugger not compiled in"); }
 bool JS_SetDebugSideEffects(JSRuntime *rt, bool allowed) { (void)rt; (void)allowed; return false; }
+void JS_SetQuietFunction(JSContext *ctx, JSValueConst func, JSQuietKind kind) { (void)ctx; (void)func; (void)kind; }
+void JS_SetDebugCodegen(JSRuntime *rt, bool on) { (void)rt; (void)on; }
 void JS_SetDebugQuietFilter(JSRuntime *rt, JSDebugQuietFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 JSValue JS_ThrowSideEffect(JSContext *ctx) { return JS_ThrowInternalError(ctx, "debugger not compiled in"); }
 int JS_GetDebugStops(JSContext *ctx, uint32_t script, JSDebugStop **stops) { (void)ctx; (void)script; *stops = NULL; return 0; }
@@ -35833,7 +35847,7 @@ static bool needs_backtrace(JSValue exc)
 #if QJS_REGVM
 static bool js_quiet_op(JSContext *ctx, struct JSRegRun *f, const uint8_t *ip, const JSValue *regs);
 #else
-static bool js_quiet_code(JSContext *ctx, const JSFunctionBytecode *b);
+static bool js_quiet_code(JSContext *ctx, const JSFunctionBytecode *b, JSValueConst self, bool construct);
 #endif
 #endif
 
@@ -55951,7 +55965,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     }
 
 #if JS_ENABLE_DEBUGGER && !QJS_REGVM
-    if (JS_QUIET(rt) && !js_quiet_code(caller_ctx, b))
+    if (JS_QUIET(rt) && !js_quiet_code(caller_ctx, b, this_obj, (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0))
         return JS_EXCEPTION;
 #endif
     /* Under DRC the caller's argv may be borrowed registers. A var_ref onto a
@@ -103758,6 +103772,10 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
         memcpy(block, fd->cpool, vardefs);
     b->cpool = (JSValue *)block;
     b->cpool_count = fd->cpool_count;
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(b->quiet))
+        js_quiet_mark_inner(b);
+#endif
     b->vardefs = (JSVarDef *)(block + vardefs);
     if (fd->arg_count)
         memcpy(b->vardefs, fd->args, fd->arg_count * sizeof(b->vardefs[0]));
@@ -104446,7 +104464,7 @@ static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
 #if QJS_EMBED
     JSValue replaced = JS_UNDEFINED;
 
-    if (ctx->rt->embed.codegen_hook) {
+    if (ctx->rt->embed.codegen_hook && !JS_CODEGEN_ANYWAY(ctx->rt)) {
         int r = js_embed_codegen(ctx, val, &replaced);
 
         if (r <= 0)
@@ -109667,6 +109685,8 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
     rt->cur_script = b->script_id;
     ret = js_materialize_function_body1(ctx, b);
     rt->cur_script = cur;
+    if (unlikely(b->quiet) && ret == 0)
+        js_quiet_mark_inner(b);
     return ret;
 #else
     return js_materialize_function_body1(ctx, b);

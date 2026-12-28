@@ -2221,11 +2221,17 @@ static void runtime_evaluate(Session *s, int id, const Json *params) {
   const bool no_effect = json_is_true(params, "throwOnSideEffect");
   const bool quiet = no_effect || json_is_true(params, "disableBreaks");
   const bool repl = json_is_true(params, "replMode");
+  const Json *csp = json_get(params, "allowUnsafeEvalBlockedByCSP");
+  const bool codegen = !csp || json_is_true(params, "allowUnsafeEvalBlockedByCSP");
   const double timeout = json_get_double(params, "timeout", -1);
   JSValue commands = JS_UNDEFINED, v;
 
-  if (json_is_true(params, "includeCommandLineAPI") && s->trusted)
+  if (json_is_true(params, "includeCommandLineAPI") && s->trusted) {
+    /* the client may run code of its own for that: a pause that was asked for is for the expression */
+    agent->quiet++;
     commands = install_commands(s, ctx, no_effect);
+    agent->quiet--;
+  }
   if (JS_IsException(commands)) {
     JS_FreeContext(ctx);
     send_error(s, id, NO_COMMANDS);
@@ -2239,7 +2245,9 @@ static void runtime_evaluate(Session *s, int id, const Json *params) {
   if (repl) flags |= JS_EVAL_FLAG_ASYNC | JS_EVAL_FLAG_REPL;
   if (no_effect) begin_quiet(agent);
   if (repl) JS_SetDebugPrivateNames(agent->rt, true);
+  if (codegen) JS_SetDebugCodegen(agent->rt, true);
   v = JS_Eval(ctx, text, strlen(text), "", flags);
+  if (codegen) JS_SetDebugCodegen(agent->rt, false);
   JS_SetDebugPrivateNames(agent->rt, false);
   if (no_effect) v = end_quiet(agent, ctx, v);
   if (!no_effect && !JS_IsException(v)) run_jobs(agent);
@@ -2367,7 +2375,9 @@ static void runtime_call_function_on(Session *s, int id, const Json *params) {
     send_error(s, id, "Given expression does not evaluate to a function");
     goto done;
   }
+  JS_SetDebugCodegen(agent->rt, true);
   v = JS_Call(ctx, fn, recv, argc, vc(args));
+  JS_SetDebugCodegen(agent->rt, false);
   if (no_effect) v = end_quiet(agent, ctx, v);
   if (!no_effect && !JS_IsException(v)) run_jobs(agent);
   if (s->dead || !context_of(agent, ctx)) {

@@ -13,6 +13,12 @@
 
 extern "C" {
 #include "quickjs-cdp.h"
+#if QJS_EMBED
+#include "quickjs-embed.h"
+#endif
+#ifdef QJS_HAVE_INTL
+#include "../../intl/cpp/IntlModuleC.h"
+#endif
 }
 
 #include <atomic>
@@ -1022,6 +1028,115 @@ TEST_F(CDPTest, AnEvaluationWithoutSideEffectsDoesNotWriteToAPrototypeMadeInIt) 
   send(R"J({"id":50,"method":"Runtime.evaluate","params":{"throwOnSideEffect":true,"expression":"(() => { for (let i = 0; i < 5000; i++) { const o = {}; o.a = i; }for (const f of old) try { f.prototype.mark = 1; } catch {} })()"}})J");
   EXPECT_EQ(run("old.filter(f => f.prototype.mark).length", "look.js"), 0);
 }
+
+#ifdef QJS_HAVE_INTL
+// Intl is written in JavaScript, with caches of its own. Its functions may be called, but what they are given may change nothing, and neither may what
+// has taken the place of one of them.
+TEST_F(CDPTest, AnEvaluationWithoutSideEffectsMayUseIntl) {
+  qjs_intl_install_desktop_platform();
+  qjs_intl_install(ctx_);
+  const auto quiet = [&](const std::string &text) {
+    sent_.clear();
+    send(R"J({"id":50,"method":"Runtime.evaluate","params":{"throwOnSideEffect":true,"expression":")J" + text + R"J("}})J");
+    const std::string all = find(R"J("id":50)J");
+    return all.find("side-effect") != std::string::npos ? "effect" : all.find("exceptionDetails") != std::string::npos ? "error " + all : "ok";
+  };
+  // before the program has used Intl, and what is made for it stays
+  EXPECT_EQ(quiet("(5).toLocaleString('en')"), "ok");
+  EXPECT_EQ(quiet("typeof Intl"), "ok");
+  EXPECT_EQ(quiet("Intl.mark = 1"), "effect");
+  EXPECT_EQ(quiet("Intl.NumberFormat.mark = 1"), "effect");
+  EXPECT_EQ(run("Intl.mark === undefined && Intl.NumberFormat.mark === undefined ? 1 : 0", "look.js"), 1);
+  run("var nf = new Intl.NumberFormat('en'), col = new Intl.Collator('en'), dtf = new Intl.DateTimeFormat('en'), list = [], seen = new Set([1, 2]),\n"
+      "seg = new Intl.Segmenter('en').segment('a b')[Symbol.iterator](), lf = new Intl.ListFormat('en'), words = new Set(['a', 'b']).values(); 1", "make.js");
+  for (const char *text :
+       {"nf.format(1234.5)", "nf.formatToParts(1)", "nf.resolvedOptions()", "col.compare('a', 'b')", "dtf.format(new Date(5))", "dtf.format(5)",
+        "new Intl.PluralRules('en').select(2)", "new Intl.Locale('en-US').maximize().toString()", "new Intl.Locale('en-US').region",
+        "Intl.getCanonicalLocales('EN-us')[0]", "Intl.DateTimeFormat.supportedLocalesOf(['en'])", "lf.format(['a', 'b'])", "'a'.localeCompare('b')",
+        "'a'.toLocaleUpperCase('tr')", "[1, 2].toLocaleString('de')", "new Date(5).toLocaleDateString('en')", "[...new Intl.Segmenter('en').segment('a b')].length",
+        "new Intl.NumberFormat('en', {get style() { return 'percent' }}).format(1)"})
+    EXPECT_EQ(quiet(text), "ok") << text;
+#if QJS_REGVM
+  // the stack VM refuses every write to an object
+  EXPECT_EQ(quiet("new Intl.NumberFormat('en').format.x = 1"), "ok");
+#endif
+  for (const char *text :
+       {"nf.format.x = 1", "col.compare.x = 1", "dtf.format.x = 1", "seg.next()", "Intl.getCanonicalLocales = null",
+        "new Intl.NumberFormat('en', {get style() { list.push(1); return 'percent' }})", "nf.format({valueOf() { list.push(1); return 1 }})",
+        "new Intl.NumberFormat({toString: list.push.bind(list), length: 1, 0: 'en'}, {style: {toString: list.push.bind(list)}})",
+        "[{__proto__: list, toLocaleString: list.push.bind(list)}].toLocaleString()", "lf.format(words)",
+        "[Object.assign([], {toLocaleString: seen.clear.bind(seen)})].toLocaleString()"})
+    EXPECT_EQ(quiet(text), "effect") << text;
+  EXPECT_EQ(run("list.length", "look.js"), 0);
+  EXPECT_EQ(run("[...words].length + seen.size", "look.js"), 4);
+  EXPECT_EQ(run("seg.next().value.index", "look.js"), 0);
+  // an element with a native method of its own that changes the element
+  run("var held = [7]; held.toLocaleString = Array.prototype.pop; 1", "make.js");
+  EXPECT_EQ(quiet("[held].toLocaleString()"), "effect");
+  EXPECT_EQ(run("held.length", "look.js"), 1);
+  // a method that was replaced is the program's own function, also with the text or the name of the one before
+  run("var count = 0; const format = Intl.NumberFormat.prototype.formatToParts;\n"
+      "Intl.NumberFormat.prototype.formatToParts = function formatToParts(x) { count++; return format.call(this, x); }; 1", "replace.js");
+  EXPECT_EQ(quiet("nf.formatToParts(1)"), "effect");
+  EXPECT_EQ(run("count", "look.js"), 0);
+  run("Intl.Collator.prototype.resolvedOptions = Array.prototype.push.bind(list); 1", "replace.js");
+  EXPECT_EQ(quiet("col.resolvedOptions(1)"), "effect");
+  EXPECT_EQ(run("list.length", "look.js"), 0);
+  // the parts of the layer that are not for the program
+  EXPECT_EQ(quiet("Intl.__qjsPerf.reset()"), "effect");
+  EXPECT_EQ(quiet("[1].forEach(Intl.__qjsPerf.reset, Intl.__qjsPerf)"), "effect");
+}
+#endif
+
+// A client may run a script for the commands of the console. A pause that was asked for before is for the expression.
+TEST_F(CDPTest, APauseIsNotSpentOnTheCommandsOfTheConsole) {
+  qjs_cdp_free(agent_);
+  static QJSCDPSession *session;
+  const auto dispatch = [](const std::string &m) { qjs_cdp_dispatch(session, m.c_str(), m.size()); };
+  QJSCDPClient client = {};
+  client.opaque = this;
+  client.send = &CDPTest::collect;
+  client.command_line_api = [](void *, JSContext *ctx, JSValueConst) {
+    const char code[] = "globalThis.commands = 1;";
+    JS_FreeValue(ctx, JS_Eval(ctx, code, sizeof(code) - 1, "commands.js", JS_EVAL_TYPE_GLOBAL));
+  };
+  agent_ = qjs_cdp_new_agent(rt_, &client);
+  QJSCDPContextInfo info = {};
+  info.group = 1;
+  qjs_cdp_context_created(agent_, ctx_, &info);
+  qjs_cdp_set_wait_hook(agent_, [](void *, bool paused) {
+    const char go[] = R"J({"id":99,"method":"Debugger.resume"})J";
+    if (paused) qjs_cdp_dispatch(session, go, sizeof(go) - 1);
+  }, nullptr);
+  session = qjs_cdp_connect(agent_, 1, this, nullptr, true);
+  dispatch(R"J({"id":48,"method":"Debugger.enable"})J");
+  dispatch(R"J({"id":49,"method":"Debugger.pause"})J");
+  dispatch(R"J({"id":50,"method":"Runtime.evaluate","params":{"includeCommandLineAPI":true,"expression":"commands + 1\n//# sourceURL=typed.js"}})J");
+  int pauses = 0;
+  for (const auto &m : sent_) pauses += m.find("Debugger.paused") != std::string::npos;
+  EXPECT_EQ(pauses, 1);
+  // the commands are script 1
+  EXPECT_NE(find("typed.js").find(R"J("scriptId":"2")J"), std::string::npos) << find("typed.js");
+  EXPECT_NE(find("Debugger.paused").find(R"J("location":{"scriptId":"2")J"), std::string::npos) << find("Debugger.paused");
+  EXPECT_NE(find(R"J("id":50)J").find("\"value\":2"), std::string::npos) << find(R"J("id":50)J");
+  qjs_cdp_disconnect(session);
+}
+
+#if QJS_EMBED
+// A page may forbid eval(); who types into the console is not the page, unless the frontend says so.
+TEST_F(CDPTest, AnEvaluationMayUseEvalWhereTheHostRefusesIt) {
+  JS_SetCodegenHook(rt_, [](JSContext *, JSValueConst, bool, JSValue *, void *) { return 0; }, nullptr);
+  const auto evaluate = [&](const std::string &more) {
+    sent_.clear();
+    send(R"J({"id":50,"method":"Runtime.evaluate","params":{)J" + more + R"J("expression":"eval('20 + 1') * new Function('return 2')()"}})J");
+    return find(R"J("id":50)J");
+  };
+  EXPECT_NE(evaluate("").find("\"value\":42"), std::string::npos);
+  EXPECT_NE(evaluate(R"J("allowUnsafeEvalBlockedByCSP":true,)J").find("\"value\":42"), std::string::npos);
+  EXPECT_NE(evaluate(R"J("allowUnsafeEvalBlockedByCSP":false,)J").find("EvalError"), std::string::npos);
+  EXPECT_EQ(run("try { eval('1') } catch (e) { e instanceof EvalError ? 7 : 8 }", "page.js"), 7);
+}
+#endif
 
 // The variables that a function does not use are gone when its maker has returned, and a scope without any is none.
 TEST_F(CDPWaitTest, AFunctionListsOnlyTheVariablesItHolds) {

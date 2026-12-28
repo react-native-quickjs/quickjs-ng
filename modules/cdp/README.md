@@ -115,7 +115,7 @@ them again.
 | methods, accessors, private methods, field initializers, functions made later | stop like all others |
 | an async function or a generator that waits | goes on with the old code, and stops in the next call |
 | a function that is running, also in a loop | goes on with the old code, and stops in a call made after its last frame is gone; not at the next turn of the loop |
-| a loop at the top level of a script | does not stop itself; the functions that it calls do |
+| a loop that runs when the first stop is asked for, also one at the top level of a script | known limit: it does not stop itself, however long it goes on; the functions that it calls do. V8 stops in it. Its frame would have to go on in the new code, which has other registers and other places |
 | the variables around a function that was there already | only those that the function names itself, or that its old code had |
 | two functions at one place, as in a class field with a class in it | keep their code if it is not certain which is which |
 | functions made by a direct `eval` | stop if they use none of the variables around the `eval` |
@@ -249,6 +249,12 @@ It fails when something differs that is not in this list:
 | `columnNumber`, `fileName` and `lineNumber` of a function | the engine has these accessors on `Function.prototype` |
 | `immutable` of an `ArrayBuffer`, the name in `wasm://wasm/NAME` | V8 is newer than the one in node 24 |
 | small functions of WebAssembly | are compiled into their caller and counted for it; without a name they are `wasm-function[N]`, as in V8 |
+
+`error.stack` names the functions of WebAssembly as V8 does. In compiled code it does not know as much about some places:
+
+- A trap has the byte it happened at (`:0x35`) if it is an `unreachable` or an access to a memory. Of any other, such as a division by zero, only the
+  function is named, and if that was compiled into its caller, only the caller.
+- When the stack is full, the calls have no byte.
 
 ## Using it
 
