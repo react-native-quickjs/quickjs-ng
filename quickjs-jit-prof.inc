@@ -1038,6 +1038,70 @@ static void jit_target_free(JSRuntime *rt, JSJitTarget *t)
     memset(t, 0, sizeof(*t));
 }
 
+/* A bound function seen through to the end; see JJBound. */
+typedef struct JSJitBound { JSObject *to; JSValue thisv, v[JJ_BOUND_ARGS]; int first, drop, n, spread; } JSJitBound;
+
+/* Whether a call of an object of this class can be noted: the engine's functions, and those a host makes, of its own classes or with data of their own. */
+static int jit_calls_class(JSRuntime *rt, const JSObject *p, int ctor)
+{
+    return p->class_id == JS_CLASS_BYTECODE_FUNCTION || p->class_id == JS_CLASS_C_FUNCTION ||
+#if QJS_EMBED
+           (p->class_id == JS_CLASS_HOST_FUNCTION && !ctor) ||
+#endif
+           (rt->class_array[p->class_id].call != NULL && !ctor &&
+            (p->class_id == JS_CLASS_C_FUNCTION_DATA || p->class_id == JS_CLASS_C_CLOSURE || p->class_id >= JS_CLASS_INIT_COUNT));
+}
+
+/* What a call of the bound function `p` comes to. 0: nothing that could be made code of. Nothing in a bound function ever changes. */
+static int jit_bound_of(JSRuntime *rt, JSObject *p, JSJitBound *r)
+{
+    int depth, i;
+
+    memset(r, 0, sizeof(*r));
+    r->thisv = JS_UNDEFINED;
+    for (depth = 0; depth < 8; depth++) {
+        if (p->class_id == JS_CLASS_BOUND_FUNCTION) {
+            const JSBoundFunction *bf = p->u.bound_function;
+
+            if (r->n + bf->argc > JJ_BOUND_ARGS || JS_VALUE_GET_TAG(bf->func_obj) != JS_TAG_OBJECT)
+                return 0;
+            for (i = r->n; i-- > 0;)
+                r->v[i + bf->argc] = r->v[i];
+            for (i = 0; i < bf->argc; i++)
+                r->v[i] = bf->argv[i];
+            r->n += bf->argc;
+            r->thisv = bf->this_val;
+            r->first = 0;
+            p = JS_VALUE_GET_OBJ(bf->func_obj);
+        } else if (p->class_id == JS_CLASS_C_FUNCTION && r->first == 0 && !r->spread && JS_VALUE_GET_TAG(r->thisv) == JS_TAG_OBJECT &&
+                   (jit_calls_class(rt, JS_VALUE_GET_OBJ(r->thisv), 0) || JS_VALUE_GET_OBJ(r->thisv)->class_id == JS_CLASS_BOUND_FUNCTION)) {
+            /* `call` or `apply` of a function that is known */
+            JSObject *f = JS_VALUE_GET_OBJ(r->thisv);
+
+            if (p->u.cfunc.c_function.generic == js_function_call) {
+                if (r->n != 0) {
+                    r->thisv = r->v[0];
+                    r->n--;
+                    for (i = 0; i < r->n; i++)
+                        r->v[i] = r->v[i + 1];
+                } else {
+                    r->first = ++r->drop;
+                }
+            } else if (p->u.cfunc.cproto == JS_CFUNC_generic_magic && p->u.cfunc.c_function.generic_magic == js_function_apply && p->u.cfunc.magic == 0 && r->n == 0) {
+                r->first = ++r->drop;
+                r->spread = ++r->drop;
+            } else {
+                break;
+            }
+            p = f;
+        } else {
+            break;
+        }
+    }
+    r->to = p;
+    return jit_calls_class(rt, p, 0);
+}
+
 /* A call is about to be made. */
 static int prof_call(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee, JSValue this_obj, const JSValue *argv, int argc, int ctor)
 {
@@ -1045,7 +1109,8 @@ static int prof_call(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee, J
     JSJitCall *c = jit_find_call(jf, pc);
     JSFunctionBytecode *bc = jit_bc_of(callee), *extra = NULL;
     JSObject *p = JS_VALUE_GET_TAG(callee) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(callee) : NULL;
-    int k, news = 0, own = 0;
+    int k, news = 0, own = 0, bound = p != NULL && !ctor && p->class_id == JS_CLASS_BOUND_FUNCTION;
+    JSJitBound to;
 
     if (c == NULL) {
         if (!jit_room(rt, &jf->calls, sizeof(jf->calls[0]), &jf->ccalls, jf->ncalls + 1))
@@ -1056,16 +1121,22 @@ static int prof_call(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee, J
     }
     if (c->n == JC_MANY)
         return 0;
-    /* besides the functions of the engine those a host makes: of its own classes, or with data of their own */
-    if (p == NULL || (bc == NULL && p->class_id != JS_CLASS_C_FUNCTION &&
-#if QJS_EMBED
-                      (p->class_id != JS_CLASS_HOST_FUNCTION || ctor) &&
-#endif
-                      (rt->class_array[p->class_id].call == NULL || ctor ||
-                       (p->class_id != JS_CLASS_C_FUNCTION_DATA && p->class_id != JS_CLASS_C_CLOSURE && p->class_id < JS_CLASS_INIT_COUNT))))
+    if (p == NULL || (bound ? !jit_bound_of(rt, p, &to) : bc == NULL && !jit_calls_class(rt, p, ctor)))
         goto many;
-    if (bc == NULL && p->class_id == JS_CLASS_C_FUNCTION) {
-        if (p->u.cfunc.c_function.generic == js_function_call) {
+    if (bound) {
+        extra = jit_bc_of(JIT_OBJVAL(to.to));
+        if (extra == NULL && to.to->class_id == JS_CLASS_C_FUNCTION) {
+            JSCFunctionType f = to.to->u.cfunc.c_function;
+
+            if (f.generic == js_function_call || f.generic_magic == js_function_apply)
+                extra = to.first == 0 ? jit_bc_of(to.thisv) : to.first <= argc ? jit_bc_of(argv[to.first - 1]) : NULL;
+            else if (to.n != 0)
+                extra = jit_bc_of(to.v[0]);
+            else if (!to.spread && to.drop < argc)
+                extra = jit_bc_of(argv[to.drop]);
+        }
+    } else if (bc == NULL && p->class_id == JS_CLASS_C_FUNCTION) {
+        if (p->u.cfunc.c_function.generic == js_function_call || p->u.cfunc.c_function.generic_magic == js_function_apply) {
             extra = jit_bc_of(this_obj);
             own = jit_is_has_own(this_obj);
         } else if (argc > 0)
