@@ -2253,7 +2253,7 @@ static no_inline void gcw_begin(JSRuntime *rt, JSGCReader *w)
     w->armed = w->committed = w->has_shapes = w->has_observed = false;
     w->t0 = w->beat_t = w->beat_look = js_cycles();
     w->beat_seen = __atomic_load_n(&w->beat, __ATOMIC_RELAXED);
-    w->size0 = rt->malloc_state.malloc_size;
+    w->size0 = gcw_size(rt);
     w->walks++;
     s->walking = true;
     __atomic_store_n(&w->cancel, 0, __ATOMIC_RELAXED);
@@ -2399,7 +2399,7 @@ static void gcw_collected(JSRuntime *rt)
         }
     }
 }
-/* Whether the reader waits and there is work for it: then this thread does its part sooner. */
+/* Whether the reader waits and there is work for it: then this thread does its part sooner. What is dead and waits counts here: it is to go soon. */
 static bool gcw_hurry(JSRuntime *rt) { return gcw_open(rt) && js_old_size(rt) > rt->gcw->size0 + (rt->gcw->size0 >> 2); }
 
 /* In a reconcile, the registers pinned and nothing parked. */
