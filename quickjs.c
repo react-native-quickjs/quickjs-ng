@@ -1082,6 +1082,7 @@ struct JSRuntime {
        away before its job ends (js_keep_target, js_end_job). */
     JSValue *kept_targets;
     int kept_count, kept_size;
+    bool host_ends_jobs; /* JS_SetHostEndsJobs: only JS_EndJob lets the targets go */
     int job_depth; /* the jobs and evaluations that run: a call that returns to the embedder is a job of its own when there is none */
 
     bool module_normalize_has_attr;
@@ -6410,7 +6411,7 @@ static __attribute__((noinline)) void js_release_targets(JSRuntime *rt)
 /* Where control goes back to the embedder. */
 static inline void js_end_job(JSRuntime *rt)
 {
-    if (unlikely(rt->kept_count != 0) && rt->job_depth == 0 && rt->current_stack_frame == NULL && !regvm_light_head(rt->regvm_cur))
+    if (unlikely(rt->kept_count != 0) && rt->job_depth == 0 && !rt->host_ends_jobs && rt->current_stack_frame == NULL && !regvm_light_head(rt->regvm_cur))
         js_release_targets(rt);
 }
 

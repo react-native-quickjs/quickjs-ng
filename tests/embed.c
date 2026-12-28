@@ -4,6 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../quickjs.h"
+#ifdef QJS_EMBED
+#include "../quickjs-embed.h"
+#endif
 
 static int asked;
 
@@ -147,6 +150,92 @@ static void held(JSRuntime *rt)
     JS_FreeContext(ctx);
 }
 
+#ifdef QJS_EMBED
+static JSValue end_job(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JS_EndJob(JS_GetRuntime(ctx));
+    return JS_UNDEFINED;
+}
+
+static JSValue collect(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JS_RunGC(JS_GetRuntime(ctx));
+    return JS_UNDEFINED;
+}
+
+static void gone(JSContext *ctx, const char *name, int want)
+{
+    char src[96];
+    JSValue v;
+    int is;
+
+    JS_RunGC(JS_GetRuntime(ctx));
+    snprintf(src, sizeof(src), "%s.deref() === undefined ? 1 : 0", name);
+    v = eval(ctx, src);
+    assert(JS_ToInt32(ctx, &is, v) == 0);
+    if (is != want) {
+        fprintf(stderr, "%s: %s\n", name, is ? "gone too early" : "still there");
+        abort();
+    }
+}
+
+// the host says where a job ends: several calls, compiled code and the engine's own jobs among them; the target of a WeakRef stays until then
+static void jobs(JSRuntime *rt)
+{
+    static const char make[] =
+        "globalThis.make = () => { const o = {}; o.self = o; return new WeakRef(o); };"     // only the collector frees such an object
+        "globalThis.hot = () => { let n = 0; for (let i = 0; i < 20000; i++) n = (n + i) | 0; return n; };"
+        "globalThis.steps = function* () { yield 1; hot(); yield 2; }(); 0";
+
+    for (int i = 0; i < 40; i++) {
+        JSContext *ctx = JS_NewContext(rt), *job;
+        JSValue global = JS_GetGlobalObject(ctx), v;
+
+        JS_SetPropertyStr(ctx, global, "endJob", JS_NewCFunction(ctx, end_job, "endJob", 0));
+        JS_SetPropertyStr(ctx, global, "gc", JS_NewCFunction(ctx, collect, "gc", 0));
+        JS_FreeValue(ctx, global);
+        JS_SetHostEndsJobs(rt, true);
+        eval(ctx, make);
+
+        // made in one call, asked for in later ones, with calls, a generator, an async function and promise jobs in between
+        eval(ctx, "globalThis.ref = make(); 0");
+        gone(ctx, "ref", 0);
+        JS_FreeValue(ctx, eval(ctx, "hot()"));
+        gone(ctx, "ref", 0);
+        eval(ctx, "steps.next(); 0");
+        eval(ctx, "steps.next(); 0");
+        gone(ctx, "ref", 0);
+        eval(ctx, "globalThis.done = 0; (async () => { await null; hot(); await null; done = 1; })(); 0");
+        while (JS_ExecutePendingJob(rt, &job) > 0)
+            continue;
+        v = eval(ctx, "done");
+        assert(JS_VALUE_GET_INT(v) == 1);
+        gone(ctx, "ref", 0);
+        JS_EndJob(rt);
+        gone(ctx, "ref", 1);
+
+        // the end of a job with JS on the stack: what that code holds stays, what only the list held goes
+        v = eval(ctx, "(() => { const a = make(), b = make(), o = b.deref(); endJob(); gc(); return (a.deref() === undefined) + 2 * (o.self === o && b.deref() === o); })()");
+        assert(JS_VALUE_GET_INT(v) == 3);
+        JS_EndJob(rt);
+        JS_EndJob(rt);
+
+        // switched off: what was kept until then goes with the next call that returns; and on again: it stays
+        eval(ctx, "globalThis.ref = make(); 0");
+        JS_SetHostEndsJobs(rt, false);
+        eval(ctx, "0");
+        gone(ctx, "ref", 1);
+        JS_SetHostEndsJobs(rt, true);
+        eval(ctx, "globalThis.ref = make(); 0");
+        gone(ctx, "ref", 0);
+        JS_EndJob(rt);
+        gone(ctx, "ref", 1);
+        JS_SetHostEndsJobs(rt, false);
+        JS_FreeContext(ctx);
+    }
+}
+#endif
+
 int main(void)
 {
     int byte = 7;
@@ -176,6 +265,9 @@ int main(void)
     assert(asked == KEYS + 4 && a != b);
     maps(rt);
     held(rt);
+#ifdef QJS_EMBED
+    jobs(rt);
+#endif
 
 #if defined(QJS_JIT) && QJS_JIT
 #if QJS_JIT_AHEAD

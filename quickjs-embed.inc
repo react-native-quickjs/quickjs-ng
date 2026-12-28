@@ -823,6 +823,17 @@ size_t JS_GetBufferBytes(JSRuntime *rt)
     return rt->embed.buffer_bytes > 0 ? (size_t)rt->embed.buffer_bytes : 0;
 }
 
+void JS_SetHostEndsJobs(JSRuntime *rt, bool host_ends)
+{
+    rt->host_ends_jobs = host_ends;
+}
+
+void JS_EndJob(JSRuntime *rt)
+{
+    if (rt->kept_count != 0)
+        js_release_targets(rt);
+}
+
 void JS_ReleaseSpareMemory(JSRuntime *rt)
 {
     if (rt->current_stack_frame == NULL && regvm_light_head(rt->regvm_cur) == NULL)
