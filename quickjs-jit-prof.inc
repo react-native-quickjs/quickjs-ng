@@ -517,7 +517,9 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
             return 0;
         atom = js_symbol_to_atom(ctx, q->u.value);
     } else if (kind != ACC_DEFINE || !JS_IsUndefined(key)) {
-        if (JS_VALUE_GET_TAG(key) == JS_TAG_SYMBOL)
+        /* an exotic object may answer for a symbol itself, never for a private name */
+        if (JS_VALUE_GET_TAG(key) == JS_TAG_SYMBOL &&
+            ((kind != ACC_GET && kind != ACC_PUT) || !p->is_exotic || JS_VALUE_GET_STRING(key)->atom_type == JS_ATOM_TYPE_PRIVATE))
             atom = js_symbol_to_atom(ctx, key);
         else if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING && (kind == ACC_DEFINE || !p->is_exotic) && JS_VALUE_GET_STRING(key)->atom_type == JS_ATOM_TYPE_STRING)
             atom = js_get_atom_index(rt, JS_VALUE_GET_STRING(key));
@@ -567,14 +569,20 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
         JSProperty *q;
         JSShapeProperty *prs = find_own_property(&q, p, atom);
 
-        if (prs == NULL && kind == ACC_PUT && JS_VALUE_GET_TAG(key) == JS_TAG_STRING && p->extensible) {
+        if (prs == NULL && kind == ACC_PUT && p->extensible &&
+            (JS_VALUE_GET_TAG(key) == JS_TAG_STRING || JS_VALUE_GET_STRING(key)->atom_type != JS_ATOM_TYPE_PRIVATE)) {
             /* a new property: where the shape led last time, when nothing it inherits from was in the way */
             JSPutAddEntry *e = js_putadd_probe(rt, sh, atom);
 
-            if (e == NULL)
-                return 0;
-            to = e->to_shape;
-            off = e->off;
+            if (e != NULL) {
+                to = e->to_shape;
+                off = e->off;
+            } else {
+                if (p->is_exotic || rt->ic_put_epoch >= JS_IC_EPOCH_MAX || !ic_store_is_plain_add(sh, atom) ||
+                    (to = find_hashed_shape_prop(rt, sh, atom, JS_PROP_C_W_E)) == NULL)
+                    return 0;
+                off = (uint32_t)sh->prop_count;
+            }
         } else {
             if (prs == NULL || (prs->flags & JS_PROP_TMASK) || (kind == ACC_PUT && !(prs->flags & JS_PROP_WRITABLE)))
                 return 0;
@@ -1237,14 +1245,14 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
         PUT(); break;
     case ROP_get_element:
         ELEM(PREG(v[1]), PREG(v[2]), NULL);
-        if (JS_VALUE_GET_TAG(PREG(v[2])) == JS_TAG_STRING)
+        if (JS_VALUE_GET_TAG(PREG(v[2])) == JS_TAG_STRING || JS_VALUE_GET_TAG(PREG(v[2])) == JS_TAG_SYMBOL)
             news += prof_acc(ctx, jf, pc, ACC_GET, PREG(v[1]), PREG(v[2]), JS_ATOM_NULL);
         break;
     case ROP_put_element: case ROP_put_element_xfer: {
         JSValue val = PREG(v[2]);
 
         ELEM(PREG(v[0]), PREG(v[1]), &val);
-        if (JS_VALUE_GET_TAG(PREG(v[1])) == JS_TAG_STRING)
+        if (JS_VALUE_GET_TAG(PREG(v[1])) == JS_TAG_STRING || JS_VALUE_GET_TAG(PREG(v[1])) == JS_TAG_SYMBOL)
             news += prof_acc(ctx, jf, pc, ACC_PUT, PREG(v[0]), PREG(v[1]), JS_ATOM_NULL);
         break;
     }
@@ -1357,7 +1365,8 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
         int t = JS_VALUE_GET_TAG(PREG(v[1]));
 
         FB_OR(pc, JF_RAN | (JS_VALUE_GET_TAG(PREG(v[2])) != JS_TAG_OBJECT ? JF_TYPE : 0) |
-                  (t == JS_TAG_INT ? 0 : JS_TAG_IS_FLOAT64(t) ? JF_FLOAT : t == JS_TAG_STRING || t == JS_TAG_STRING_ROPE ? JF_NONNUM : JF_TYPE));
+                  (t == JS_TAG_INT ? 0 : JS_TAG_IS_FLOAT64(t) ? JF_FLOAT : t == JS_TAG_STRING || t == JS_TAG_STRING_ROPE ? JF_NONNUM :
+                   t == JS_TAG_SYMBOL ? JF_SHAPE : JF_TYPE));
         break;
     }
     case ROP_check_object: FB_OR(pc, JF_RAN | (JS_VALUE_GET_TAG(PREG(v[0])) != JS_TAG_OBJECT ? JF_TYPE : 0)); break;

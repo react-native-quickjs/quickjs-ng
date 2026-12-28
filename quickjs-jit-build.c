@@ -2539,10 +2539,10 @@ static void check_shape(JB *jb, uint32_t obj, int shape)
     if (ks == shape)
         return;
     if (ks >= 0) {
-        jb_exit(jb, JX_SHAPE);
+        jb_exit(jb, jb->aelem ? JX_TYPE : JX_SHAPE);
         return;
     }
-    jb_check(jb, J_CHECK_SHAPE, R_NONE, 0, obj, JN_NONE, (uint32_t)shape, JX_SHAPE);
+    jb_check(jb, J_CHECK_SHAPE, R_NONE, 0, obj, JN_NONE, (uint32_t)shape, jb->aelem ? JX_TYPE : JX_SHAPE);
     jb_know_shape(jb, obj, (uint32_t)shape);
 }
 
@@ -4122,7 +4122,7 @@ static uint32_t helper_get(JB *jb, uint32_t o, uint32_t atom, int site)
     if (jb->acc != NULL) {
         uint32_t a[2] = { o, jb->akey };
 
-        return jb_call(jb, J_CALL_H, jj_at(jb->g, jb->akey)->type == JT_STR ? JH_GET_NAMED : JH_GET_PRIVATE, R_TAG, JT_ANY, 2, a);
+        return jb_call(jb, J_CALL_H, !jb->aelem ? JH_GET_PRIVATE : jj_at(jb->g, jb->akey)->type == JT_STR ? JH_GET_NAMED : JH_GET_ELEM, R_TAG, JT_ANY, 2, a);
     }
     {
     uint32_t args[4] = { o, jb_atom(jb, atom), jb_ptr(jb, jb->inst->fn->b), jb_site(jb, (uint32_t)site) };
@@ -4238,6 +4238,8 @@ uint32_t jb_get_field(JB *jb, uint32_t o, uint32_t atom, int site)
     const JJPicWay *w;
     JJPicWay tw;
 
+    if (jb->aelem)
+        fb &= JF_TYPE;
     if (string_length(jb, &o, atom))
         return o;
     if (jb->acc == NULL && (site == REG_IC_NONE || (uint32_t)site >= fn->nsites))
@@ -4447,10 +4449,10 @@ static void helper_put(JB *jb, uint32_t o, uint32_t atom, int site, uint32_t v)
 
         if (jb->akey == JN_NONE) {
             a[2] = jb_atom(jb, atom);
-        } else if (site != SITE_DEFINE && jj_at(jb->g, jb->akey)->type == JT_STR) {
+        } else if (jb->aelem) {
             a[1] = jb->akey;
             a[2] = v;
-            jb_call(jb, J_CALL_H, JH_PUT_NAMED, R_NONE, 0, 3, a);
+            jb_call(jb, J_CALL_H, jj_at(jb->g, jb->akey)->type == JT_STR ? JH_PUT_NAMED : JH_PUT_ELEM, R_NONE, 0, 3, a);
             return;
         }
         jb_call(jb, J_CALL_H, jb->akey == JN_NONE ? JH_DEFINE_FIELD : site == SITE_DEFINE ? JH_DEFINE_PRIVATE : JH_PUT_PRIVATE, R_NONE, 0, 3, a);
@@ -4488,7 +4490,7 @@ static uint32_t shape_list(JB *jb, const JJSite *s)
 
 static void check_shapes(JB *jb, uint32_t o, const JJSite *s)
 {
-    jb_check(jb, J_CHECK_SHAPES, R_NONE, 0, o, JN_NONE, shape_list(jb, s), JX_SHAPE);
+    jb_check(jb, J_CHECK_SHAPES, R_NONE, 0, o, JN_NONE, shape_list(jb, s), jb->aelem ? JX_TYPE : JX_SHAPE);
 }
 
 /* A block for each shape seen whose value is known without another check, and one that asks the engine about any other. */
@@ -4560,7 +4562,7 @@ static uint32_t ways_or(JB *jb, const JJSite *s, uint32_t o, uint32_t atom, int 
             use[k] = 1;
         any |= use[k];
     }
-    if (jb->acc != NULL || s->mega || !any || !may_be(jb, o, JT_OBJ)) {
+    if ((jb->acc != NULL && !jb->aelem) || s->mega || !any || !may_be(jb, o, JT_OBJ)) {
         if (!put)
             return helper_get(jb, o, atom, site);
         helper_put(jb, o, atom, site, v);
@@ -4741,6 +4743,8 @@ void jb_put_field(JB *jb, uint32_t o, uint32_t atom, int site, uint32_t v)
     const JJPicWay *w;
     JJPicWay tw;
 
+    if (jb->aelem)
+        fb &= JF_TYPE;
     if (jb->acc == NULL && (site == REG_IC_NONE || (uint32_t)site >= fn->nsites)) {
         helper_put(jb, o, atom, site, v);
         return;
@@ -4935,25 +4939,37 @@ static uint32_t elem_both(JB *jb, uint32_t o, uint32_t k, uint32_t v, int cls, i
     return r;
 }
 
-/* The class of the receiver at an element site: 0 an array, 255 several kinds, else a typed array's number. */
-/* `o[key]` where the key is a string known here and was that when it was seen: the site for the access to the field of that name. */
+/* `o[key]` where the key was always the same string or symbol: that the key is this one is known or checked here, and what is left is the access to the
+   field of that name. 0: it is any other access; the code may end here in an exit. */
 static int named_element(JB *jb, uint32_t key)
 {
     const JJFn *fn = jb->inst->fn;
     const JNode *x = jj_at(jb->g, key);
     uint32_t i;
 
-    if (x->op != J_CONST || x->type != JT_STR)
-        return 0;
     for (i = 0; i < fn->naccs && fn->accs[i].pc != jb->pc; i++)
         ;
-    if (i == fn->naccs || fn->accs[i].s.n == 0 || jb_const_index(jb, fn->accs[i].key) != x->aux)
+    if (i == fn->naccs || fn->accs[i].s.n == 0)
         return 0;
+    if (x->op == J_CONST) {
+        if (jb_const_index(jb, fn->accs[i].key) != x->aux)
+            return 0;
+    } else {
+        if (jb->effect || (fn->fb[jb->pc] & JF_TYPE) || x->rep != R_TAG || !(x->type & val_type(fn->accs[i].key)))
+            return 0;
+        jb_check(jb, J_CHECK_VAL, R_NONE, 0, key, JN_NONE, jb_const_index(jb, fn->accs[i].key), JX_TYPE);
+        if (jb->dead || jb->g->failed)
+            return 0;
+        key = jb_const(jb, fn->accs[i].key);
+    }
     JJ_USE(&fn->accs[i], JU_ANY);
     jb->akey = key;
+    jb->aelem = 1;
     jb->acc = &fn->accs[i].s;
     return 1;
 }
+
+/* The class of the receiver at an element site: 0 an array, 255 several kinds, else a typed array's number. */
 
 uint32_t jb_get_element(JB *jb, uint32_t o, uint32_t k)
 {
@@ -4981,8 +4997,11 @@ uint32_t jb_get_element(JB *jb, uint32_t o, uint32_t k)
         uint32_t r = jb_get_field(jb, o, 0, REG_IC_NONE);
 
         jb->acc = NULL;
+        jb->aelem = 0;
         return r;
     }
+    if (jb->dead || jb->g->failed)
+        return o;
     if (both)
         cls -= JJ_FB_BOTH;
     /* the class number of a typed array does not fit a byte: the recorder stores its distance from the first one, plus one */
@@ -5039,8 +5058,11 @@ static void put_element(JB *jb, uint32_t o, uint32_t k, uint32_t v)
     if (named_element(jb, k)) {
         jb_put_field(jb, o, 0, REG_IC_NONE, v);
         jb->acc = NULL;
+        jb->aelem = 0;
         return;
     }
+    if (jb->dead || jb->g->failed)
+        return;
     if (both)
         cls -= JJ_FB_BOTH;
     kind = cls != 0 && cls != 255 ? ta_kind(jb, jb->g->lay->cls_ta_first + cls - 1) : TA_NONE;

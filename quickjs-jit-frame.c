@@ -917,7 +917,14 @@ static int prop_key(JB *jb, Inst *in, const JIns *s)
     if (jj_at(jb->g, k)->type & JT_OBJ) {
         if (jb->effect || (fb & JF_TYPE) || jj_at(jb->g, k)->type == JT_OBJ)
             return 0;
-        k = fb & JF_NONNUM ? jb_check(jb, J_CHECK_STR, R_TAG, JT_STR, k, JN_NONE, 0, JX_TYPE) : fb & JF_FLOAT ? jb_dbl(jb, k) : jb_int(jb, k);
+        if (fb & JF_SHAPE) {
+            /* a symbol so far, which is a key already */
+            if ((fb & (JF_NONNUM | JF_FLOAT)) || !(jj_at(jb->g, k)->type & JT_OTHER))
+                return 0;
+            jb_check(jb, J_CHECK_VAL, R_NONE, 0, jb_tag(jb, jb_node(jb, J_TAGCMP, R_BOOL, JT_BOOL, jb_tag(jb, k), JN_NONE, JN_NONE, JJ_TAG_SYMBOL)), JN_NONE,
+                     jb_const_index(jb, JJ_TRUE), JX_TYPE);
+        } else
+            k = fb & JF_NONNUM ? jb_check(jb, J_CHECK_STR, R_TAG, JT_STR, k, JN_NONE, 0, JX_TYPE) : fb & JF_FLOAT ? jb_dbl(jb, k) : jb_int(jb, k);
         if (jb->dead)
             return 1;
     }
