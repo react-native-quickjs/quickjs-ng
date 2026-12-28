@@ -4008,7 +4008,10 @@ static inline bool js_drc_parked(JSRuntime *rt)
     return false;
 #endif
 }
-static inline void gcp_note(JSRuntime *rt) { rt->gcp.more = rt->gcp.phase != GCP_IDLE || gcp_busy(rt) || gcl_want(rt) || gcw_open(rt); }
+/* Whether something is under way that the next pieces go on with. */
+static inline bool gcp_open(JSRuntime *rt) { return rt->gcp.phase != GCP_IDLE || gcp_busy(rt) || gcl_want(rt) || gcw_open(rt); }
+/* And whether a poll is asked for: also to switch the pieces off (gcp_leave_now) when nothing is. */
+static inline void gcp_note(JSRuntime *rt) { rt->gcp.more = rt->gcp.leaving || gcp_open(rt); }
 static inline void js_free_value_rt(JSRuntime *rt, JSValue v) { if (Y_NEGCHK(v)) return; js_free_value_rt_slow(rt, v); }
 static void js_array_finalizer(JSRuntime *rt, JSValueConst val);
 static void js_array_mark(JSRuntime *rt, JSValueConst val,
@@ -6552,13 +6555,13 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     init_list_head(&rt->gcp.shells);
     init_list_head(&rt->gcp.dying);
     rt->gcp.young_max = 1000;
-    if (js_env("QJS_GC_PIECES_CHECK"))
+    if (!gcp_check_on && js_env("QJS_GC_PIECES_CHECK"))
         gcp_check_on = 1;
 #ifdef QJS_GC_TRACE
     if (js_env("QJS_GC_NOHOOK"))
         gc_nohook = atoi(js_env("QJS_GC_NOHOOK"));
 #endif
-    if (js_env("QJS_GC_SMALL"))
+    if (!gcp_small && js_env("QJS_GC_SMALL"))   /* once: the thread of another runtime may read it */
         gcp_small = true;
     if (js_env("QJS_GC_PIECES"))
         JS_SetGCPieces(rt, atoi(js_env("QJS_GC_PIECES")));

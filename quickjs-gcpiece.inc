@@ -682,7 +682,7 @@ static void gcp_table_free(JSRuntime *rt)
 static void gcl_consider(JSRuntime *rt, bool much);
 static void gcl_wake(JSRuntime *rt);
 static void gcl_sleep(JSRuntime *rt);
-static void gcl_sleep(JSRuntime *rt);
+static bool gcp_leave_now(JSRuntime *rt);
 static void gcp_step1(JSRuntime *rt)
 {
     uint32_t k = 0;
@@ -1063,7 +1063,6 @@ static bool gcp_quiet(JSRuntime *rt)
 }
 
 /* Whether something is known to be dead and waits only to be freed. */
-static bool gcp_leave_now(JSRuntime *rt);
 static inline bool gcp_has_rest(JSRuntime *rt) { return gcp_busy(rt) || (rt->gcp.phase >= GCP_FREE && !gcw_frees(rt)); }
 
 /* What a reconcile or a search has proven dead is freed at a poll. A reconcile only for that would empty the nursery early, and what had no time to die there would
@@ -1125,11 +1124,13 @@ static no_inline void gcp_poll(JSRuntime *rt)
         gap = size > rt->gcp.heap0 + (rt->gcp.heap0 >> GCP_RUSH) ? slice / 4 : slice;
     else if (rt->gcp.dead_n - rt->gcp.dead_at > 200000 || rt->gcl.sus_n - rt->gcl.later_n > 20000)
         gap = rt->gcl.sus_n - rt->gcl.later_n > 100000 ? slice / 4 : slice;
-    if (t - rt->gcp.last < gap || !gcp_quiet(rt))
+    if (!gcp_quiet(rt))
         return;
+    /* asked before the gap: each reconcile begins that anew, and where nothing is made in a nursery they can come closer together than it is long */
     gcw_leave(rt);
-    if (likely(!gcp_leave_now(rt)))
-        gcp_piece(rt, slice);
+    if (unlikely(gcp_leave_now(rt)) || t - rt->gcp.last < gap)
+        return;
+    gcp_piece(rt, slice);
 }
 
 /* Whether the searches have had less than their share of the time. */
@@ -1197,12 +1198,12 @@ static void gcp_finish(JSRuntime *rt)
 {
     size_t threshold = rt->malloc_gc_threshold;
 
-    if (!rt->gcp.more)
+    if (!gcp_open(rt))
         return;
     gcp_give_up(rt);
     rt->malloc_gc_threshold = SIZE_MAX;     /* nothing new begins meanwhile */
     rt->gcp.ending = true;
-    while (rt->gcp.more)
+    while (gcp_open(rt))
         gcp_piece(rt, (uint64_t)1 << 62);
     rt->gcp.ending = false;
     rt->malloc_gc_threshold = threshold;
@@ -1220,6 +1221,11 @@ int JS_SetGCPieces(JSRuntime *rt, int us)
             rt->gcp.leaving = true;             /* what is open is ended by the next pieces */
             gcl_sleep(rt);
             gcw_follow(rt);
+            if (gcp_quiet(rt)) {
+                gcw_leave(rt);
+                gcp_leave_now(rt);
+            }
+            rt->gcp.more = rt->gcp.on;          /* the next poll goes on with it, whether or not there is a reason for one otherwise */
         }
         return 0;
     }
@@ -1248,7 +1254,14 @@ static bool gcp_leave_now(JSRuntime *rt)
     if (likely(!rt->gcp.leaving) || rt->gcp.phase != GCP_IDLE || gcp_busy(rt) || rt->gcp.hold_n != 0 || rt->gcp.fell)
         return false;
     rt->gcp.on = rt->gcp.leaving = rt->gcp.more = false;
-    js_gc_near_limit(rt, rt->malloc_state.malloc_size);
+    /* The pace was that of the searches in pieces. The next collection looks at everything, for what they had not come to is not among the new objects any more,
+       and it is due when the heap has grown by an eighth. */
+    size_t size = rt->malloc_state.malloc_size;
+
+    rt->gc_need_full = true;
+    rt->gc_cyc_empty_streak = 0;
+    if (rt->malloc_gc_threshold != SIZE_MAX)        /* else the host wants none */
+        rt->malloc_gc_threshold = size + max_int64(size >> 3, GC_MIN_STEP);
     return true;
 }
 
