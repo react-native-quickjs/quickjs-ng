@@ -315,7 +315,8 @@ static void gcp_edge_out(JSRuntime *rt, JSGCObjectHeader *c)
         gcp_edge_now(rt, c);
 }
 
-/* Whether the search for garbage in cycles can run in pieces here: not where the host or WebAssembly take part in a collection. */
+/* Whether the search for garbage in cycles can run in pieces here: not where the host takes part in a collection, nor once WebAssembly has made a struct or an
+   array. Its code may name an object that it read from one of those without counting it, and only a collection in one stop looks for that (js_wasm_gc_pin). */
 static bool gcp_able(JSRuntime *rt)
 {
 #if QJS_EMBED
@@ -323,7 +324,7 @@ static bool gcp_able(JSRuntime *rt)
         return false;
 #endif
 #if JS_WASM_OBJS
-    if (rt->wasm != NULL)
+    if (js_wasm_has_objs(rt))
         return false;
 #endif
     return rt->gcp.on;
@@ -646,6 +647,7 @@ static void gcp_table_free(JSRuntime *rt)
 /* The search and the freeing go on until the time is over. */
 static void gcl_consider(JSRuntime *rt, bool much);
 static void gcl_wake(JSRuntime *rt);
+static void gcl_sleep(JSRuntime *rt);
 static void gcp_step1(JSRuntime *rt)
 {
     uint32_t k = 0;
@@ -856,7 +858,8 @@ static inline void js_hide_dead(JSRuntime *rt, JSObject *p)
 #endif
 }
 
-/* `v` has no reference left, and no register names it: it is freed when its turn comes. Nothing may find it any more. */
+/* `v` has no reference left, and no register names it: it is freed when its turn comes. Nothing may find it any more, but for a name: the table of atoms finds
+   it by its characters. So a string on this list is marked (enrolled), and one that has got a reference again stays (gcp_free_dead_value). */
 static bool gcp_dead_add(JSRuntime *rt, JSValue v)
 {
     if (rt->gcp.dead_n == rt->gcp.dead_cap) {
@@ -871,6 +874,8 @@ static bool gcp_dead_add(JSRuntime *rt, JSValue v)
     rt->gcp.dead[rt->gcp.dead_n++] = v;
     if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT)
         js_hide_dead(rt, JS_VALUE_GET_OBJ(v));
+    else if (js_is_name(v))
+        JS_GC_ENROLLED(JS_VALUE_GET_PTR(v)) = 1;
     return true;
 }
 
@@ -911,9 +916,15 @@ static void gcp_free_dead_value(JSRuntime *rt, JSValue v)
 {
     switch (JS_VALUE_GET_TAG(v)) {
     case JS_TAG_STRING:
-    case JS_TAG_SYMBOL:
-        js_free_string0(rt, JS_VALUE_GET_PTR(v));
+    case JS_TAG_SYMBOL: {
+        JSString *s = JS_VALUE_GET_PTR(v);
+
+        JS_GC_ENROLLED(s) = 0;
+        if (JS_REF_COUNT(s) != 0 || JS_GC_IN_ZCT(s))
+            break;                      /* a name that was found again: it is in use, or parked for the next reconcile */
+        js_free_string0(rt, s);
         break;
+    }
     case JS_TAG_STRING_ROPE: {
         JSStringRope *p = JS_VALUE_GET_STRING_ROPE(v);
 
@@ -988,6 +999,8 @@ static void gcp_in_reconcile(JSRuntime *rt)
         gcw_in_reconcile(rt);
 #endif
     t = js_cycles();
+    if (unlikely(rt->gcl.notes) && !gcp_able(rt))
+        gcl_sleep(rt);                          /* nobody would look at the suspects */
     /* by turns: neither search waits for the other to end */
     if (rt->gcp.phase >= GCP_FREE && !gcw_frees(rt) && (rt->gcl.st_n & 1))
         gcp_step(rt);
@@ -1001,7 +1014,8 @@ static void gcp_in_reconcile(JSRuntime *rt)
         gcp_step(rt);
     rt->gcp.spent += js_cycles() - t;
     /* the heap grows although little was found: it is tried again, for the garbage may have come since */
-    if (rt->gcl.on && !rt->gcl.notes && !rt->gcl.fixed && rt->malloc_state.malloc_size > rt->gcl.slept + rt->gcl.slept / 100 * (size_t)gcl_wake_pct + ((size_t)gcl_wake_mb << 20))
+    if (rt->gcl.on && !rt->gcl.notes && !rt->gcl.fixed &&
+        rt->malloc_state.malloc_size > rt->gcl.slept + rt->gcl.slept / 100 * (size_t)gcl_wake_pct + ((size_t)gcl_wake_mb << 20) && gcp_able(rt))
         gcl_wake(rt);
     if (gcp_due(rt))
         gcp_start(rt);

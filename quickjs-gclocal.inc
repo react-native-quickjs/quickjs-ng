@@ -322,6 +322,13 @@ static void gcl_judge(JSRuntime *rt)
     }
 }
 
+static void gcl_sleep(JSRuntime *rt)
+{
+    rt->gcl.notes = false;
+    rt->gcl.slept = rt->malloc_state.malloc_size;
+    gcl_forget(rt);
+}
+
 static void gcl_wake(JSRuntime *rt)
 {
     memset(rt->gcl.way, 0, sizeof(rt->gcl.way));
@@ -347,11 +354,9 @@ static void gcl_rest(JSRuntime *rt)
     if (!rt->gcl.notes || rt->gcl.fixed || rt->gcl.seen < 30000)
         return;
     if (rt->gcl.found < rt->gcl.seen / 8) {
-        rt->gcl.notes = false;
-        rt->gcl.slept = rt->malloc_state.malloc_size;
+        gcl_sleep(rt);
         rt->gcl.rest = rt->gcl.nap;
         rt->gcl.nap = rt->gcl.nap < 8 ? rt->gcl.nap * 2 + 1 : 15;
-        gcl_forget(rt);
         return;
     }
     if (rt->gcl.seen >= 300000) {
