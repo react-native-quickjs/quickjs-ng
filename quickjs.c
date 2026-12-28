@@ -40315,6 +40315,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_free_slow(REGVM_ARGS)
    safepoint inside it) and re-enter at the branch target. A tail call. */
 static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_interrupt_slow(REGVM_ARGS)
 {
+    REGVM_CAPTURE_IP(); /* a handler of a debugger shows the place */
     if (__js_poll_interrupts(ctx) < 0)
         T_FAIL();
 #if QJS_JIT
@@ -72957,12 +72958,14 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             push_break_entry(s->cur_func, &break_entry,
                              label_name, label_break, label_cont, 0);
 
+            const int loop_line = s->token.line_num, loop_col = s->token.col_num;
             if (next_token(s))
                 goto fail;
 
             set_eval_ret_undefined(s);
 
             emit_label(s, label_cont);
+            emit_source_loc_at(s, loop_line, loop_col); /* what interrupts the loop finds it here and not at the last call before it */
             stop = JS_STOP_HERE(s);
             const size_t cond = s->cur_func->byte_code.size;
             JS_STATEMENT_HERE(s);
@@ -72998,10 +73001,12 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             push_break_entry(s->cur_func, &break_entry,
                              label_name, label_break, label_cont, 0);
 
+            const int loop_line = s->token.line_num, loop_col = s->token.col_num;
             if (next_token(s))
                 goto fail;
 
             emit_label(s, label1);
+            emit_source_loc_at(s, loop_line, loop_col);
 
             set_eval_ret_undefined(s);
 
@@ -73171,6 +73176,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 label_test = label_body;
             } else {
                 emit_label(s, label_test);
+                emit_source_loc_at(s, source_line_num, source_col_num);
                 stop = JS_STOP_HERE(s);
                 JS_STATEMENT_HERE(s);
                 if (js_parse_expr(s))
@@ -73209,6 +73215,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             pos_body = s->cur_func->byte_code.size;
             s->cur_func->source_loc_pos = -1;
             emit_label(s, label_body);
+            if (label_test == label_body)
+                emit_source_loc_at(s, source_line_num, source_col_num);
             part = COVER_NEW(s);
             COVER_COUNT(s, part);
             if (js_parse_statement(s))
@@ -88256,9 +88264,12 @@ static bool regvm_rop_unobserved(int op)
 }
 
 #if QJS_REGVM_PC2LINE
+#define REGVM_AT_LOOP 0x80 /* in the size of an instruction: one behind it jumps to it */
+
 /* Writes the table of positions of the register program: an entry at each instruction whose position can be asked for and is not that of the
-   entry before, and at each store in ROP_put_field2/3. A failed allocation just omits the positions. */
-static void regvm_write_pc2line(JSContext *ctx, JSFunctionDef *fd, const JSRegIR *ir, const int *insn_pc)
+   entry before, and at each store in ROP_put_field2/3. The first instruction of a loop is one of these, whatever it does: the frame is there
+   while an interrupt is handled. A failed allocation just omits the positions. */
+static void regvm_write_pc2line(JSContext *ctx, JSFunctionDef *fd, const JSRegIR *ir, const int *insn_pc, const uint8_t *insn_size)
 {
     SourceLocSlot *slots = fd->source_loc_slots;
     int i, j, n = 0, at = 0, prev = 0, last_line = fd->line_num, last_col = fd->col_num, last_pc = 0;
@@ -88285,7 +88296,7 @@ static void regvm_write_pc2line(JSContext *ctx, JSFunctionDef *fd, const JSRegIR
         const JSRegInsn *in = &ir->insns[i];
         int n_pos = in->rop == ROP_put_field2 ? 2 : in->rop == ROP_put_field3 ? 3 : 1;
 
-        if (ir->ri[in->rop].flags & REGVM_INFO_UNOBSERVED)
+        if ((ir->ri[in->rop].flags & REGVM_INFO_UNOBSERVED) && !(insn_size[i] & REGVM_AT_LOOP))
             continue;
         for (j = 0; j < n_pos; j++) {
             int spc = in->src_pc + (j == 0 ? 0 : j == 1 ? in->src_diff1 : in->src_diff2);
@@ -88615,6 +88626,8 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
                     rc = REGVM_REFUSED;
                     goto done;
                 }
+                if (ti <= i)
+                    insn_size[ti] |= REGVM_AT_LOOP;
                 off = insn_pc[ti] - (insn_pc[i] + 1 + ir->ri[in->rop].size[wide != 0]);
                 if (nar)
                     code[p++] = (uint8_t)(int8_t)off;
@@ -88846,7 +88859,7 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
     n_decoded = ir->n_insns;
 #endif
 #if QJS_REGVM_PC2LINE
-    regvm_write_pc2line(ctx, fd, ir, insn_pc);
+    regvm_write_pc2line(ctx, fd, ir, insn_pc, insn_size);
 #endif
 #if QJS_REGVM
     /* Register source positions: one stack pc per register-bytecode offset,
