@@ -3939,8 +3939,8 @@ static bool js_typed_array_convert(JSContext *ctx, JSObject *p, uint8_t *d, JSOb
 static bool typed_array_is_immutable(JSObject *p);
 static bool typed_array_is_oob(JSObject *p);
 static uint32_t typed_array_length(JSObject *p);
-static int typed_array_init(JSContext *ctx, JSValue obj, JSValue buffer,
-                            uint64_t offset, uint64_t len, bool track_rab);
+static void typed_array_init(JSContext *ctx, JSValue obj, JSValue buffer,
+                             uint64_t offset, uint64_t len, bool track_rab);
 static JSValue JS_ThrowTypeErrorDetachedArrayBuffer(JSContext *ctx);
 static JSValue JS_ThrowTypeErrorImmutableArrayBuffer(JSContext *ctx);
 static JSValue JS_ThrowTypeErrorArrayBufferOOB(JSContext *ctx);
@@ -14222,6 +14222,22 @@ static inline size_t js_object_body_size(JSClassID class_id)
     return class_id == JS_CLASS_OBJECT ? offsetof(JSObject, u)
                                        : sizeof(JSObject);
 }
+
+/* An object of these classes has its JSArrayBuffer, JSTypedArray or JSMapState behind it in the same block: it lives as long as the object.
+   (JS_CLASS_BIG_INT is among them by its number and has no use for it.) */
+#define JS_RECORD_VALUES \
+    ((uint32_t)((sizeof(union { JSArrayBuffer b; JSTypedArray t; JSMapState m; }) + sizeof(JSValue) - 1) / sizeof(JSValue)))
+
+static inline bool js_class_has_record(JSClassID class_id)
+{
+    return class_id - JS_CLASS_ARRAY_BUFFER <= JS_CLASS_WEAKSET - JS_CLASS_ARRAY_BUFFER;
+}
+
+static inline void *js_object_record(JSObject *p)
+{
+    return (uint8_t *)p + js_object_body_size(p->class_id) + p->prop_inline_cap * sizeof(JSProperty);
+}
+
 #define JS_ARRAY_INLINE_MAX 16
 /* Constructions observed before a constructor's instance capacity is locked in. */
 #define JS_OBJ_LEARN_SAMPLES 8
@@ -14430,6 +14446,8 @@ static JSValue JS_NewObjectFromShapeCapExtra(JSContext *ctx, JSShape *sh,
     JSObject *p;
     int i;
 
+    if (js_class_has_record(class_id))
+        extra_values = JS_RECORD_VALUES;
     js_trigger_gc(ctx->rt, sizeof(JSObject) + sizeof(JSProperty) * sh->prop_size);
     {
         uint32_t inline_cap = sh->prop_size <= JS_OBJ_INLINE_PROPS ? sh->prop_size : 0;
@@ -19415,7 +19433,6 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
             {
                 JSArrayBuffer *abuf = p->u.array_buffer;
                 if (abuf) {
-                    s->memory_used_count += 1;
                     s->memory_used_size += sizeof(*abuf);
                     if (abuf->data) {
                         s->memory_used_count += 1;
@@ -35255,27 +35272,50 @@ static void js_aot_layout_fn_hook(JSContext *ctx, JSValueConst fn);
 
 static_assert(offsetof(JSObject, class_id) + 6 == offsetof(JSObject, shape),
               "js_new_function_object writes the flags, the class and what is between them and the shape at once");
-/* The object JS_NewObjectFromShapeCapExtra makes for JS_CLASS_BYTECODE_FUNCTION with a shape whose properties are inside the object, with only the
-   work that class needs: the properties and u.func are the caller's to fill in. NULL without memory, and nothing is thrown or released then. */
-static inline __attribute__((always_inline)) JSObject *js_new_function_object(JSContext *ctx, JSShape *sh, uint32_t extra_values)
+/* The object JS_NewObjectFromShapeCapExtra makes for a class with a shape whose properties are inside the object, with only the work that every
+   class needs: the properties and `u` are the caller's to fill in. NULL without memory, and nothing is thrown or released then. */
+static inline __attribute__((always_inline)) JSObject *js_new_object_of(JSContext *ctx, JSShape *sh, JSClassID class_id, uint32_t extra_values)
 {
     JSRuntime *rt = ctx->rt;
     JSObject *p;
 
+    js_dup_shape(sh);           /* it may be that of an object which the collection frees */
     js_trigger_gc(rt, sizeof(JSObject) + sizeof(JSProperty) * sh->prop_size);
     p = js_malloc_rt(rt, sizeof(JSObject) + sh->prop_size * sizeof(JSProperty) + extra_values * sizeof(JSValue));
-    if (unlikely(!p))
+    if (unlikely(!p)) {
+        js_free_shape(rt, sh);
         return NULL;
+    }
     memset((uint8_t *)p + offsetof(JSObject, class_id) - 2, 0, 8);
     p->extensible = true;
     p->prop_inline_cap = sh->prop_size;
-    p->class_id = JS_CLASS_BYTECODE_FUNCTION;
+    p->class_id = class_id;
     p->arr_kind = JS_ARR_KIND_GENERIC;
-    p->shape = js_dup_shape(sh);
+    p->shape = sh;
     p->prop = (JSProperty *)(p + 1);
     JS_REF_COUNT(p) = 1;
     add_gc_object(rt, &p->header, JS_GC_OBJ_TYPE_JS_OBJECT);
     return p;
+}
+
+static inline __attribute__((always_inline)) JSObject *js_new_function_object(JSContext *ctx, JSShape *sh, uint32_t extra_values)
+{
+    return js_new_object_of(ctx, sh, JS_CLASS_BYTECODE_FUNCTION, extra_values);
+}
+
+/* JS_NewObjectProtoClass for a buffer or a view of one, whose record is the caller's to fill in. */
+static JSValue js_new_buffer_object(JSContext *ctx, JSValueConst proto, JSClassID class_id)
+{
+    JSShape *sh = find_hashed_shape_first(ctx->rt, object_or_null(proto), ctx->rt->class_array[class_id].exotic != NULL);
+    JSObject *p;
+
+    if (unlikely(sh == NULL || sh->prop_size > JS_OBJ_INLINE_PROPS || (p = js_new_object_of(ctx, sh, class_id, JS_RECORD_VALUES)) == NULL))
+        return JS_NewObjectProtoClass(ctx, proto, class_id);
+    p->is_exotic = p->fast_array = is_typed_array(class_id);
+    p->u.opaque = NULL;
+    p->u.array.u.ptr = NULL;
+    p->u.array.count = 0;
+    return JS_MKPTR(JS_TAG_OBJECT, p);
 }
 
 static JSValue js_closure_impl(JSContext *ctx, JSValue bfunc,
@@ -59835,11 +59875,11 @@ static __attribute__((noinline)) JSValue js_create_from_ctor_cap_slow(JSContext 
     JSProperty *ppr = NULL;
     JSFunctionBytecode *fb = NULL;
 
+    if (JS_IsUndefined(ctor))
+        return JS_NewObjectProtoClassCap(ctx, ctx->class_proto[class_id], class_id, req_cap);
     if (unlikely(ctx->rt->aot_facts != NULL) && ctx->rt->aot_facts->fresh_pending != 0 && JS_VALUE_GET_TAG(ctor) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(ctor)->gv_watched)
         js_aot_obj_event(ctx->rt, JS_VALUE_GET_OBJ(ctor), JS_AOT_EV_CONSTRUCT, JS_ATOM_NULL, JS_UNDEFINED);
-    if (JS_IsUndefined(ctor)) {
-        proto = js_dup(ctx->class_proto[class_id]);
-    } else {
+    {
         /* A bytecode constructor's `prototype`, once instantiated, is an own
            normal data property, so its value is what JS_GetProperty would
            return. Anything else (not found, the AUTOINIT stub, GETSET, VARREF,
@@ -130440,6 +130480,8 @@ static __attribute__((noinline)) int map_table_grow(JSContext *ctx, JSMapState *
 }
 
 static JSValue js_map_set(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
+static int map_put(JSContext *ctx, JSMapState *s, JSValueConst key, JSValueConst value);
+static JSValueConst map_normalize_key_const(JSContext *ctx, JSValueConst key);
 
 /* Fill the new collection `obj` from an array when nothing of the program can run on the way: `adder` is the engine's own, the array iterates as
    arrays do, and each entry of a Map is an array that has both elements. 0: not such a case, and nothing was added; -1: exception. */
@@ -130447,8 +130489,8 @@ static int js_map_fill(JSContext *ctx, JSValueConst obj, JSValueConst adder, JSV
 {
     JSObject *f, *a, *q;
     JSValueConst *v, *w;
-    JSValue r;
-    uint32_t i, n;
+    JSMapState *s;
+    uint32_t i, n, groups;
 
     if (JS_VALUE_GET_TAG(arr) != JS_TAG_OBJECT)
         return 0;
@@ -130472,12 +130514,18 @@ static int js_map_fill(JSContext *ctx, JSValueConst obj, JSValueConst adder, JSV
             return 0;
         }
     }
+    s = JS_VALUE_GET_OBJ(obj)->u.map_state;
+    if (n > MAP_GROUP_USE && s->table_mem == NULL) {
+        /* room for them at once, but not much, because many may be the same */
+        for (groups = 2; groups < 64 && groups * MAP_GROUP_USE < n; groups *= 2)
+            ;
+        if (map_table_new(ctx, s, groups))
+            return -1;
+    }
     for (i = 0; i < n; i++) {
         w = magic & MAGIC_SET ? &v[i] : vc(JS_ARR_VALS(JS_VALUE_GET_OBJ(v[i])));
-        r = js_map_set(ctx, obj, magic & MAGIC_SET ? 1 : 2, w, magic);
-        if (JS_IsException(r))
+        if (map_put(ctx, s, map_normalize_key_const(ctx, w[0]), magic & MAGIC_SET ? JS_UNDEFINED : w[1]))
             return -1;
-        JS_FreeValue(ctx, r);
     }
     return 1;
 }
@@ -130495,9 +130543,8 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
     obj = js_create_from_ctor(ctx, new_target, JS_CLASS_MAP + magic);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
-    s = js_mallocz(ctx, sizeof(*s));
-    if (!s)
-        goto fail;
+    s = js_object_record(JS_VALUE_GET_OBJ(obj));
+    memset(s, 0, sizeof(*s));
     init_list_head(&s->records);
     s->is_weak = is_weak;
     JS_SetOpaqueInternal(obj, s);
@@ -131027,11 +131074,28 @@ static void map_decref_record(JSRuntime *rt, JSMapRecord *mr)
     }
 }
 
+/* `key` is normalized, and one that a weak map can have. */
+static int map_put(JSContext *ctx, JSMapState *s, JSValueConst key, JSValueConst value)
+{
+    JSMapRecord *mr = s->record_count == 0 ? NULL : map_find_record(ctx, s, key);
+    JSValue old = JS_UNDEFINED;
+
+    if (mr) {
+        old = mr->value;
+    } else {
+        mr = map_add_record(ctx, s, key);
+        if (!mr)
+            return -1;
+    }
+    mr->value = js_dup(value);
+    JS_FreeValue(ctx, old);
+    return 0;
+}
+
 static JSValue js_map_set(JSContext *ctx, JSValueConst this_val,
                           int argc, JSValueConst *argv, int magic)
 {
     JSMapState *s = JS_GetOpaque2(ctx, this_val, JS_CLASS_MAP + magic);
-    JSMapRecord *mr;
     JSValueConst key, value;
     int is_set;
 
@@ -131045,15 +131109,8 @@ static JSValue js_map_set(JSContext *ctx, JSValueConst this_val,
         value = JS_UNDEFINED;
     else
         value = argv[1];
-    mr = map_find_record(ctx, s, key);
-    if (mr) {
-        JS_FreeValue(ctx, mr->value);
-    } else {
-        mr = map_add_record(ctx, s, key);
-        if (!mr)
-            return JS_EXCEPTION;
-    }
-    mr->value = js_dup(value);
+    if (map_put(ctx, s, key, value))
+        return JS_EXCEPTION;
     return js_dup(this_val);
 }
 
@@ -131338,7 +131395,6 @@ static void js_map_finalizer(JSRuntime *rt, JSValueConst val)
             js_free_rt(rt, mr);
         }
         js_free_rt(rt, s->table_mem);
-        js_free_rt(rt, s);
     }
 }
 
@@ -137192,7 +137248,7 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
                                      "resizable ArrayBuffers require a "
                                      "realloc function");
     }
-    obj = js_create_from_ctor(ctx, new_target, class_id);
+    obj = JS_IsUndefined(new_target) ? js_new_buffer_object(ctx, ctx->class_proto[class_id], class_id) : js_create_from_ctor(ctx, new_target, class_id);
     if (JS_IsException(obj))
         return obj;
     /* XXX: we are currently limited to 2 GB */
@@ -137211,9 +137267,7 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
                           "SAB allocator hooks");
         goto fail;
     }
-    abuf = js_malloc(ctx, sizeof(*abuf));
-    if (!abuf)
-        goto fail;
+    abuf = js_object_record(JS_VALUE_GET_OBJ(obj));
     abuf->byte_length = len;
     abuf->max_byte_length = max_len ? *max_len : -1;
     if (alloc_flag) {
@@ -137283,7 +137337,6 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
     js_throw_no_buffer_memory(ctx);
  fail:
     JS_FreeValue(ctx, obj);
-    js_free(ctx, abuf);
     return JS_EXCEPTION;
 }
 
@@ -137432,7 +137485,6 @@ static void js_array_buffer_finalizer(JSRuntime *rt, JSValueConst val)
             if (abuf->realloc_func)
                 abuf->realloc_func(rt, abuf->opaque, abuf->data, 0);
         }
-        js_free_rt(rt, abuf);
     }
 }
 
@@ -138506,11 +138558,7 @@ static JSValue js_typed_array_with(JSContext *ctx, JSValueConst this_val,
         return JS_ThrowTypeErrorArrayBufferOOB(ctx);
     }
     abuf = JS_GetOpaque(buffer, JS_CLASS_ARRAY_BUFFER);
-    if (typed_array_init(ctx, arr, buffer, 0, len, /*track_rab*/false)) {
-        JS_FreeValue(ctx, val);
-        JS_FreeValue(ctx, arr);
-        return JS_EXCEPTION;
-    }
+    typed_array_init(ctx, arr, buffer, 0, len, /*track_rab*/false);
 
     /* copy min(len, newlen) elements from source; rest stays zero */
     if (copy_len > 0) {
@@ -139970,8 +140018,8 @@ static JSValue js_typed_array_base_constructor(JSContext *ctx,
 }
 
 /* 'obj' must be an allocated typed array object */
-static int typed_array_init(JSContext *ctx, JSValue obj, JSValue buffer,
-                            uint64_t offset, uint64_t len, bool track_rab)
+static void typed_array_init(JSContext *ctx, JSValue obj, JSValue buffer,
+                             uint64_t offset, uint64_t len, bool track_rab)
 {
     JSTypedArray *ta;
     JSObject *p, *pbuffer;
@@ -139980,11 +140028,7 @@ static int typed_array_init(JSContext *ctx, JSValue obj, JSValue buffer,
 
     p = JS_VALUE_GET_OBJ(obj);
     size_log2 = typed_array_size_log2(p->class_id);
-    ta = js_malloc(ctx, sizeof(*ta));
-    if (!ta) {
-        JS_FreeValue(ctx, buffer);
-        return -1;
-    }
+    ta = js_object_record(p);
     pbuffer = JS_VALUE_GET_OBJ(buffer);
     abuf = pbuffer->u.array_buffer;
     ta->obj = p;
@@ -139996,7 +140040,6 @@ static int typed_array_init(JSContext *ctx, JSValue obj, JSValue buffer,
     p->u.typed_array = ta;
     p->u.array.count = len;
     p->u.array.u.ptr = abuf->data + offset;
-    return 0;
 }
 
 static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
@@ -140080,8 +140123,7 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
                                           NULL);
     if (JS_IsException(buffer))
         goto fail;
-    if (typed_array_init(ctx, ret, buffer, 0, len, /*track_rab*/false))
-        goto fail;
+    typed_array_init(ctx, ret, buffer, 0, len, /*track_rab*/false);
 
     if (js_typed_array_set_numbers(ctx, JS_VALUE_GET_OBJ(ret), 0, arr, len))
         goto stored;
@@ -140149,8 +140191,7 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
         goto fail;
     }
     abuf = JS_GetOpaque(buffer, JS_CLASS_ARRAY_BUFFER);
-    if (typed_array_init(ctx, obj, buffer, 0, len, /*track_rab*/false))
-        goto fail;
+    typed_array_init(ctx, obj, buffer, 0, len, /*track_rab*/false);
     if (p->class_id == classid) {
         /* same type: copy the content */
         memcpy(abuf->data, src_abuf->data + ta->offset, abuf->byte_length);
@@ -140191,41 +140232,67 @@ static bool js_typed_view_fits(JSValueConst *argv, int classid)
 /* The typed array of the class `classid` and the prototype `proto` over what js_typed_view_fits accepted. */
 static JSValue js_typed_view(JSContext *ctx, JSValueConst proto, JSValueConst *argv, int classid)
 {
-    JSValue obj = JS_NewObjectProtoClass(ctx, proto, classid);
+    JSValue obj = js_new_buffer_object(ctx, proto, classid);
 
     if (JS_IsException(obj))
         return obj;
-    if (typed_array_init(ctx, obj, js_dup(argv[0]), (uint64_t)JS_VALUE_GET_INT(argv[1]), (uint64_t)JS_VALUE_GET_INT(argv[2]), false)) {
-        JS_FreeValue(ctx, obj);
-        return JS_EXCEPTION;
-    }
+    typed_array_init(ctx, obj, js_dup(argv[0]), (uint64_t)JS_VALUE_GET_INT(argv[1]), (uint64_t)JS_VALUE_GET_INT(argv[2]), false);
     return obj;
 }
 
-/* `new X(buffer, offset, length)` where X is the constructor of typed arrays of the class `classid` or a class that has a plain object as its
-   `prototype`; JS_UNINITIALIZED: any other, and nothing was done. */
-static JSValue js_typed_view_new(JSContext *ctx, JSValueConst new_target, JSValueConst *argv, int classid)
+/* The typed array of the class `classid` and the prototype `proto` with `len` zeros. */
+static JSValue js_typed_zeros(JSContext *ctx, JSValueConst proto, uint32_t len, int classid)
+{
+    JSValue buffer = js_array_buffer_constructor1(ctx, JS_UNDEFINED, (uint64_t)len << typed_array_size_log2(classid), NULL), obj;
+
+    if (JS_IsException(buffer))
+        return buffer;
+    obj = js_new_buffer_object(ctx, proto, classid);
+    if (JS_IsException(obj)) {
+        JS_FreeValue(ctx, buffer);
+        return obj;
+    }
+    typed_array_init(ctx, obj, buffer, 0, len, false);
+    return obj;
+}
+
+/* The object that `new X` gives its instances as their prototype, where X is `new_target`, the constructor of typed arrays of the class
+   `classid` or a class with a plain object as its `prototype`; JS_UNINITIALIZED: any other. Nothing of the program runs for it. */
+static JSValueConst js_typed_proto_of(JSContext *ctx, JSValueConst new_target, int classid)
 {
     JSObject *f;
     JSShapeProperty *prs;
     JSProperty *pr;
 
-    if (JS_VALUE_GET_TAG(new_target) != JS_TAG_OBJECT || !js_typed_view_fits(argv, classid) ||
-        (ctx->rt->aot_facts != NULL && ctx->rt->aot_facts->fresh_pending != 0))
+    if (JS_VALUE_GET_TAG(new_target) != JS_TAG_OBJECT || (ctx->rt->aot_facts != NULL && ctx->rt->aot_facts->fresh_pending != 0))
         return JS_UNINITIALIZED;
     f = JS_VALUE_GET_OBJ(new_target);
     if (f->class_id == JS_CLASS_C_FUNCTION) {
         /* its `prototype` can neither be written nor defined anew */
         if (f->u.cfunc.c_function.constructor_magic != js_typed_array_constructor || f->u.cfunc.magic != classid || f->u.cfunc.realm != ctx)
             return JS_UNINITIALIZED;
-        return js_typed_view(ctx, ctx->class_proto[classid], argv, classid);
+        return ctx->class_proto[classid];
     }
     if (f->class_id != JS_CLASS_BYTECODE_FUNCTION || JS_AOT_LAYOUT_CTOR(f->u.func.function_bytecode))
         return JS_UNINITIALIZED;
     prs = find_own_property(&pr, f, JS_ATOM_prototype);
     if (prs == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL || JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT)
         return JS_UNINITIALIZED;
-    return js_typed_view(ctx, pr->u.value, argv, classid);
+    return pr->u.value;
+}
+
+/* `new X(buffer, offset, length)` or `new X(length)` for such an X; JS_UNINITIALIZED: any other, and nothing was done. */
+static JSValue js_typed_view_new(JSContext *ctx, JSValueConst new_target, JSValueConst *argv, int classid)
+{
+    bool zeros = JS_VALUE_GET_TAG(argv[0]) == JS_TAG_INT && JS_VALUE_GET_INT(argv[0]) >= 0;
+    JSValueConst proto;
+
+    if (!zeros && !js_typed_view_fits(argv, classid))
+        return JS_UNINITIALIZED;
+    proto = js_typed_proto_of(ctx, new_target, classid);
+    if (JS_IsUninitialized(proto))
+        return JS_UNINITIALIZED;
+    return zeros ? js_typed_zeros(ctx, proto, JS_VALUE_GET_INT(argv[0]), classid) : js_typed_view(ctx, proto, argv, classid);
 }
 
 /* Whether what TypedArraySpeciesCreate makes for `p` is a typed array of the same class by the engine's own constructor, and nothing that
@@ -140345,10 +140412,7 @@ static JSValue js_typed_array_constructor(JSContext *ctx,
         JS_FreeValue(ctx, obj);
         return JS_ThrowRangeError(ctx, "invalid length");
     }
-    if (typed_array_init(ctx, obj, buffer, offset, len, track_rab)) {
-        JS_FreeValue(ctx, obj);
-        return JS_EXCEPTION;
-    }
+    typed_array_init(ctx, obj, buffer, offset, len, track_rab);
     return obj;
 }
 
@@ -140363,7 +140427,6 @@ static void js_typed_array_finalizer(JSRuntime *rt, JSValueConst val)
             list_del(&ta->link);
         }
         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, ta->buffer));
-        js_free_rt(rt, ta);
     }
 }
 
@@ -140433,15 +140496,12 @@ static JSValue js_dataview_constructor(JSContext *ctx,
     } else if (offset + len > abuf->byte_length) {
     out_of_bound:
         JS_ThrowRangeError(ctx, "invalid byteOffset or byteLength");
-        goto fail;
-    }
-    ta = js_malloc(ctx, sizeof(*ta));
-    if (!ta) {
     fail:
         JS_FreeValue(ctx, obj);
         return JS_EXCEPTION;
     }
     p = JS_VALUE_GET_OBJ(obj);
+    ta = js_object_record(p);
     ta->obj = p;
     ta->buffer = JS_VALUE_GET_OBJ(js_dup(buffer));
     ta->offset = offset;
@@ -140783,11 +140843,7 @@ static JSValue js_new_uint8array(JSContext *ctx, JSValue buffer)
     }
     JSArrayBuffer *abuf = js_get_array_buffer(ctx, buffer);
     assert(abuf != NULL);
-    if (typed_array_init(ctx, obj, buffer, 0, abuf->byte_length, /*track_rab*/false)) {
-        // 'buffer' is freed on error above.
-        JS_FreeValue(ctx, obj);
-        return JS_EXCEPTION;
-    }
+    typed_array_init(ctx, obj, buffer, 0, abuf->byte_length, /*track_rab*/false);
     return obj;
 }
 
