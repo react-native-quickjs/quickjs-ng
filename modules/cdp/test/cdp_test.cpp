@@ -1034,6 +1034,37 @@ TEST_F(CDPWaitTest, AStepInAnAsyncFunctionOutlivesAnotherPause) {
   EXPECT_EQ(pauses(), 4);  // debugger, the await, the other debugger, the return
 }
 
+TEST_F(CDPWaitTest, AStepOverALoopOfOneCallLeavesIt) {
+  answers_ = {R"J({"id":5,"method":"Debugger.stepOver"})J", R"J({"id":6,"method":"Debugger.stepOver"})J"};
+  run("var i = 0; function h() { return i++ < 3; }\n"
+      "debugger;\n"
+      "while (h());\n"
+      "i = 9;", "turns.js");
+  EXPECT_EQ(pauses(), 3);
+  EXPECT_EQ(find(R"J("id":6)J").empty(), false);
+  EXPECT_EQ(find(R"J("lineNumber":3,"columnNumber":0},"url)J").empty(), false);
+}
+
+TEST_F(CDPWaitTest, AStepOutOfAWaitingAsyncFunctionEndsInItsCaller) {
+  answers_ = {R"J({"id":5,"method":"Debugger.stepOut"})J"};
+  run("async function f() { debugger; await 1; await 2; }\n"
+      "f();\n"
+      "var after = 1;", "out.js");
+  drain();
+  EXPECT_EQ(pauses(), 2);
+  EXPECT_NE(find(R"J("reason":"step")J").find(R"J("lineNumber":2)J"), std::string::npos) << find(R"J("reason":"step")J");
+}
+
+// The condition is false, and so says the frontend that nothing is to stop there.
+TEST_F(CDPWaitTest, AFalseConditionMutesAnAssert) {
+  send(R"J({"id":2,"method":"Debugger.setPauseOnExceptions","params":{"state":"all"}})J");
+  run("console.assert(false);", "assert.js");
+  EXPECT_EQ(pauses(), 1);
+  send(R"J({"id":3,"method":"Debugger.setBreakpointByUrl","params":{"url":"muted.js","lineNumber":0,"condition":"false"}})J");
+  run("console.assert(false);", "muted.js");
+  EXPECT_EQ(pauses(), 1);
+}
+
 TEST_F(CDPWaitTest, ALoopWithoutAStatementHasAPlaceToStop) {
   send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"empty.js","lineNumber":1}})J");
   run("function f() {\n  while (true) {}\n}\n0", "empty.js");
