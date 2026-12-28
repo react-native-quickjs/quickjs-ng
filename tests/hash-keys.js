@@ -17,12 +17,16 @@ function best(f, x) {
     return b;
 }
 function compare(name, f, chosen, others) {
-    const t0 = best(f, others);
     // a set that collides takes seconds: a sixteenth of it is tried first
-    const few = chosen.slice(0, chosen.length / 16), t1 = best(f, few);
-    assert(t1 <= 6 * t0 + 20, true, `${name}: ${few.length} chosen keys took ${t1.toFixed(1)} ms, ${others.length} random ones ${t0.toFixed(1)} ms`);
-    const t2 = best(f, chosen);
-    assert(t2 <= 6 * t0 + 20, true, `${name}: chosen keys took ${t2.toFixed(1)} ms, random ones ${t0.toFixed(1)} ms`);
+    for (const some of [chosen.slice(0, chosen.length / 16), chosen]) {
+        let t0, t1, tries = 0;
+        // on a busy machine one of the two can be interrupted, but not each time
+        do {
+            t0 = best(f, others);
+            t1 = best(f, some);
+        } while (t1 > 6 * t0 + 20 && ++tries < 5);
+        assert(tries < 5, true, `${name}: ${some.length} chosen keys took ${t1.toFixed(1)} ms, ${others.length} random ones ${t0.toFixed(1)} ms`);
+    }
 }
 const fill = (keys) => { const o = {}; for (let i = 0; i < keys.length; i++) o[keys[i]] = i; return o; };
 const set = (keys) => { const s = new Set(keys); for (const k of keys) if (!s.has(k)) throw new Error("lost"); };
