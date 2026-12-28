@@ -1271,6 +1271,17 @@ TEST_F(CDPWaitTest, AnEvaluationInAModuleHasItsImportMeta) {
   EXPECT_NE(find(R"J("id":7)J").find("SyntaxError"), std::string::npos) << find(R"J("id":7)J");
 }
 
+// Two scripts of one file in the same line: a breakpoint is only in the one that has the place.
+TEST_F(CDPWaitTest, ABreakpointIsOnlyInAScriptThatHasItsPlace) {
+  run("var first = 1; 0", "two.html");
+  run("var second = 'a text that makes this one longer', third = 3; 0", "two.html");
+  send(R"J({"id":5,"method":"Debugger.setBreakpointByUrl","params":{"url":"two.html","lineNumber":0,"columnNumber":45}})J");
+  const std::string answer = find(R"J("id":5)J");
+  const size_t at = answer.find("scriptId");
+  EXPECT_NE(at, std::string::npos) << answer;
+  EXPECT_EQ(answer.find("scriptId", at + 1), std::string::npos) << answer;
+}
+
 TEST_F(CDPWaitTest, AStaticBlockIsOneFrame) {
   run("new class { static a = 1; static { debugger; } }; 7", "block.js");
   const std::string paused = find("Debugger.paused");

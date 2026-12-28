@@ -448,6 +448,8 @@ static bool has_places(const Session *s, const char *bp) {
 static Json *place_breakpoint(
     Session *s, const char *bp, int type, Script *k, int line, int col,
     const char *condition) {
+  /* another script of the same file may have it, as a page with several of them in one line */
+  if (!k->wasm && (is_before(line, col, k->line, k->col) || is_before(k->end_line, k->end_col, line, col))) return NULL;
   if (!resolve_place(s->agent, k, &line, &col)) return NULL;
   add_place(s, bp, type, k, line, col, condition);
   line++, col++;
