@@ -1573,6 +1573,88 @@ static void own_strings(JGraph *g)
     }
 }
 
+/* How often the state `s` with those around it holds `n`, as count_snaps counts it. */
+static uint32_t snap_holds(JGraph *g, uint32_t s, uint32_t n)
+{
+    uint32_t i, k, m = 0;
+
+    for (; s != JN_NONE; s = g->snaps.v[s].parent) {
+        const JSnap *q = &g->snaps.v[s];
+
+        m += (q->callee == n) + (q->thisv == n);
+        for (i = 0; i < q->n; i++)
+            m += g->ents.v[q->first + i].node == n;
+        for (i = 0; i < q->nv; i++) {
+            const JSnapV *v = &g->vsnaps.v[q->vfirst + i];
+
+            for (k = 0; k < v->n; k++)
+                m += g->pool.v[v->first + k] == n;
+        }
+    }
+    return m;
+}
+
+/*
+ * a[i] + b[j] + c[k]: the checks of a later piece leave the code with the string joined so far, and only for them is it made. They take the state from
+ * before the first join instead, and the interpreter joins again: nothing was changed in between. Returns whether a check got another state; the uses
+ * are to be counted again then.
+ */
+static int join_later(JGraph *g)
+{
+    enum { MANY = 24, CHECKS = 64 };
+    struct { uint32_t node, snap, from; } js[MANY];
+    uint32_t check[CHECKS], i, c, k, q;
+    int made = 0;
+
+    for (i = 0; i < g->order.n; i++) {
+        uint32_t last = JN_NONE, njs = 0, nchecks = 0;
+
+        for (c = g->b.v[g->order.v[i]].first; c != JN_NONE; c = jj_at(g, c)->next) {
+            JNode *n = jj_at(g, c);
+            const JJOpInfo *oi = &jj_ops[n->op];
+            uint32_t snap = last;
+
+            if (joined(g, c) == 0) {
+                if (oi->wr != 0 || (n->op == J_CALL_P && n->aux == JH_STR_ADD)) {
+                    last = JN_NONE;
+                    njs = nchecks = 0;
+                } else if ((oi->flags & OF_CHECK) && !(n->flags & NF_KNOWN) && n->snap != JN_NONE) {
+                    last = n->snap;
+                    if (njs != 0 && nchecks < CHECKS)
+                        check[nchecks++] = c;
+                }
+                continue;
+            }
+            for (k = 0; k < 2 && n->aux == JH_BINARY; k++) {
+                uint32_t part = jj_inputs(g, n)[k], held = 0;
+
+                for (q = 0; q < njs && js[q].node != part; q++)
+                    ;
+                if (q == njs || js[q].snap == JN_NONE)
+                    continue;
+                for (uint32_t t = js[q].from; t < nchecks; t++)
+                    held += snap_holds(g, jj_at(g, check[t])->snap, part);
+                if (held + 1 != g->uses[part])
+                    continue;
+                for (uint32_t t = js[q].from; t < nchecks && held != 0; t++)
+                    if (snap_holds(g, jj_at(g, check[t])->snap, part)) {
+                        jj_at(g, check[t])->snap = js[q].snap;
+                        made = 1;
+                    }
+                snap = js[q].snap;
+                if (nchecks != 0)
+                    last = jj_at(g, check[nchecks - 1])->snap;
+            }
+            if (njs < MANY) {
+                js[njs].node = c;
+                js[njs].snap = snap;
+                js[njs++].from = nchecks;
+            }
+        }
+    }
+    return made;
+}
+
 /* a + b + c with strings: the string in the middle is not made when nothing else needs it. */
 static void join_strings(JGraph *g)
 {
@@ -3750,6 +3832,11 @@ void jj_passes(JGraph *g)
         add_to_vars(g);
         if (g->loops.n != 0 && !g->cabi)
             own_strings(g);
+        if (join_later(g)) {
+            mark_all(g);
+            if (g->a->oom)
+                return;
+        }
         join_strings(g);
         mark_all(g);
         if (g->a->oom)
