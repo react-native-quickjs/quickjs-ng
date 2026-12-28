@@ -137,3 +137,10 @@ regress/regress-crbug-10132 # needs a flag of V8 that prints the place of each p
 runtime/command-line-api # a breakpoint on a builtin function would cost each call of one
 debugger/stepping-with-natives-and-frameworks # after a step out V8 does not stop in another call of the same function, we do
 debugger/get-properties-paused # [[ArrayBufferData]] only says which buffers share their memory: V8 counts them, we have another number
+
+# Still open, so not in the list; v8-tests.py --known reports them:
+#   debugger/wasm-inlined-wasm-frames: WebAssembly that was compiled without stops has no frames when the debugger comes while it runs
+#   debugger/wasm-gc-breakpoints: needs stringref
+#   debugger/wasm-jspi-async-stack, debugger/wasm-jspi-set-variable-value: need JSPI
+#   debugger/pause-on-exception-in-deferred-module, runtime/import-defer-*, regress/regress-578383284: need import defer
+#   regress/regress-534275413: needs toResizableBuffer
