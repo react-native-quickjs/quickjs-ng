@@ -10181,10 +10181,11 @@ static JSAtom __JS_NewAtom(JSRuntime *rt, JSString *str, int atom_type)
     }
 
     if (str) {
-        if (str->atom_type == 0) {
+        if (str->atom_type == 0 && atom_type != JS_ATOM_TYPE_SYMBOL) {
             p = str;
             p->atom_type = atom_type;
         } else {
+            /* A symbol has a copy of its description: whoever uses that string, such as the strings kept for numbers, would keep the symbol. */
             p = js_malloc_rt(rt, sizeof(JSString) +
                              (str->len << str->is_wide_char) +
                              1 - str->is_wide_char);
