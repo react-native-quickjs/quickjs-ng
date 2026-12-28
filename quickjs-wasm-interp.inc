@@ -100,7 +100,7 @@ typedef struct JWClause { uint32_t tag, to, vals, exn, next; } JWClause;
 #define JW_ANY_TAG  0xffffffffu
 #define JW_NO_SLOT  0xffffffffu
 
-/* Of code for a debugger: a STOP, and the byte in the module it stands in front of. */
+/* Of code for a debugger: a STOP, and the byte in the module it stands in front of. Of other code: where an instruction starts. */
 typedef struct JWMark { uint32_t cell, at; } JWMark;
 
 struct JWIFn {
@@ -110,19 +110,15 @@ struct JWIFn {
     uint32_t hdr, ntries;           /* the slot with the place to return to */
     const JWTry *tries;
     const JWClause *clauses;
-#if JS_ENABLE_DEBUGGER
-    JWMark *marks;                  /* by the cell; from malloc */
+    JWMark *marks;                  /* by the cell; from malloc. NULL: not asked for yet, or the code has none */
     uint32_t nmarks, index;         /* and its number, without the imported ones */
-#endif
     JWCell code[];                  /* and then the tries and clauses */
 };
 
 static void jw_ifn_free(JWIFn *f)
 {
-#if JS_ENABLE_DEBUGGER
     if (f != NULL)
         free(f->marks);
-#endif
     free(f);
 }
 
@@ -229,7 +225,7 @@ static uint32_t jw_words(const JWFunc *f, int results)
 typedef struct JWProbeVal { uint32_t slot; uint8_t type; } JWProbeVal;
 typedef struct JWProbe {
     uint32_t at, nlocals, nstack;
-    uint8_t found;
+    uint8_t found, notes;           /* notes: only JWIFn.marks are wanted */
     JWProbeVal *v;                  /* from malloc */
 } JWProbe;
 
@@ -247,9 +243,7 @@ static const JWIFn *jw_ifn(JWInstance *in, uint32_t i)
         if ((c->ifn[i] = jw_translate(m, i, NULL)) != NULL) {
             c->ifn[i]->next = c->ifns;
             c->ifns = c->ifn[i];
-#if JS_ENABLE_DEBUGGER
             c->ifn[i]->index = i;
-#endif
         }
     if (c->ifn == NULL || c->ifn[i] == NULL) {
         JS_ThrowOutOfMemory(in->own->ctx);
@@ -273,6 +267,18 @@ static __attribute__((noinline)) JWSlot *jw_abroad(JWInstance *in, JWFunc *f, co
     to[1].p = ret;
     to[2].u = jw_words(f, 1);
     return to + 3;
+}
+
+/* In front of a function that does an instruction and may trap: jw_trap_at asks for this when it was not compiled code that called it. */
+#define JW_HERE(in, fp, pc) ((in)->own->slots = (fp), (in)->own->pc = (pc) + 1)
+
+/* Of the instruction at `pc`, in the frame `fp`. */
+static __attribute__((noinline, noreturn)) void jw_trap_in(JWInstance *in, uint32_t kind, JWSlot *fp, const JWCell *pc)
+{
+    JWOut o = { .in = in, .slots = fp, .pc = pc + 1 };
+
+    jw_out(in->own->ctx->rt, &o, __builtin_frame_address(0));
+    jw_trap_now(in, kind);
 }
 
 /* The frames end at `top` when something else runs that may come back here, or that looks for references. The function's own starts at `fp`, and
@@ -315,9 +321,10 @@ static __attribute__((noinline)) void jw_poll_loop(JWInstance *in, JWSlot *fp, c
     jw_poll_at(in, fp + jw_ifn_at(in, pc)->frame, fp, pc);
 }
 
-#if JS_ENABLE_DEBUGGER
 static const JWCell jw_back[2], jw_exit[2];
+#if JS_ENABLE_DEBUGGER
 static void js_wasm_debug_info(const JSDebugFrame *f, JSDebugFrameInfo *info);
+#endif
 
 /* From a frame, which returns to `*pc`, to the one that called it, in the same run of the machine. False: there is none. */
 static bool jw_outer(JWInstance **in, JWSlot **fp, const JWCell **pc)
@@ -334,6 +341,19 @@ static bool jw_outer(JWInstance **in, JWSlot **fp, const JWCell **pc)
     return true;
 }
 
+/* There is no room for the frame at `fp`, which has nothing in it yet: the place is the call. */
+static __attribute__((noinline, noreturn)) void jw_full(JWInstance *in, JWSlot *fp, const JWCell *pc)
+{
+    JWInstance *at = in;
+    JWOut o = { 0 };
+
+    if (jw_outer(&at, &fp, &pc))
+        o = (JWOut){ .in = at, .slots = fp, .pc = pc };
+    jw_out(in->own->ctx->rt, &o, __builtin_frame_address(0));
+    jw_trap_now(in, JWTR_STACK);
+}
+
+#if JS_ENABLE_DEBUGGER
 /* A frame ends that returns to `pc`, and what runs next may not say where it is: the run's place becomes that of the next frame which does. */
 static __attribute__((noinline)) void jw_left(JWInstance *in, JWSlot *fp, const JWCell *pc)
 {
@@ -515,8 +535,12 @@ static const JWCell jw_thrown[1];
 
 /* Instructions that are done by a function, by the numbers the ones behind the prefix 0xfc have, and some more. */
 enum { JWOT_TABGET = 32, JWOT_TABSET, JWOT_REFFUNC, JWOT_GLOBSET, JWOT_MEMGROW, JWOT_NONNULL };
-static __attribute__((noinline)) void jw_other(JWInstance *in, JWSlot *a, uint32_t op, uint32_t i, uint32_t j)
+static __attribute__((noinline)) void jw_other(JWInstance *in, JWSlot *fp, const JWCell *pc)
 {
+    JWSlot *a = &fp[pc[1].x];
+    const uint32_t op = pc[1].y, i = pc[2].x, j = pc[2].y;
+
+    JW_HERE(in, fp, pc);
     switch (op) {
     case 8: jwh_MEM_INIT(in, (uint64_t)j << 32 | i, a[0].w, a[1].w, a[2].w); break;
     case 9: jwh_DATA_DROP(in, i); break;
@@ -577,6 +601,7 @@ static __attribute__((noinline)) void jw_gc_op(JWInstance *in, JWSlot *fp, const
     JWVal f = op >= 6 && op < 20 && op != 15 ? t->v[0] : 0;
     JWObj *o = (JWObj *)(uintptr_t)a[0].u;
 
+    JW_HERE(in, fp, pc);
     rt->wasm->ftop = fp + jw_ifn_at(in, pc)->frame;     /* the operands are in use */
     wide = jw_kind(f) == JWT_V128;
     if ((op >= 2 && op <= 5) || (op >= 11 && op <= 19) || op == 29 || op == 30)
@@ -881,7 +906,6 @@ static const JWCell *jw_catch(JWInstance *in, JWSlot *fp, const JWCell *pc)
 #define JW_STOPS(f) 0
 #endif
 #if JS_ENABLE_DEBUGGER
-static uint64_t jw_prof_host(JWFunc *f, JWRegs *r, const uint64_t *stk, JWOut *o);
 #endif
 static const JWCell *jw_reach(JWInstance *in, JWFunc *f, JWSlot *a, const JWCell *at)
 {
@@ -918,19 +942,20 @@ static const JWCell *jw_reach(JWInstance *in, JWFunc *f, JWSlot *a, const JWCell
     st = rt->wasm;
     st->ftop = a + (n > k ? n : k);
     {
-        uint64_t stk[n + 1];
+        /* it has the frame of a stub in front of it, for jw_host_call: that of none */
+        uint64_t room[n + 3], *stk = room + 2;
 
+        room[0] = room[1] = 0;
         memset(&r, 0, sizeof(r));
         n = jw_deal(t, &a->u, &r, stk);
-#if JS_ENABLE_DEBUGGER
         /* the frame of the caller is as far in front of the arguments as the instruction says */
         JWOut o = { .in = in, .slots = a - at[2].x, .pc = at + 3 };
-        const bool prof = unlikely(rt->prof_cpu);
-#endif
+
+        jw_out(rt, &o, __builtin_frame_address(0));
         /* a trap goes past this function, to the call the runtime knows */
         if (code == (const void *)js_wasm_host) {
 #if JS_ENABLE_DEBUGGER
-            if (prof)
+            if (unlikely(rt->prof_cpu))
                 ok = jw_prof_host(f, &r, stk, &o) != JW_FAILED;
             else
 #endif
@@ -939,19 +964,16 @@ static const JWCell *jw_reach(JWInstance *in, JWFunc *f, JWSlot *a, const JWCell
             void *prev = st->csp, **from = st->from;
 #if JS_ENABLE_DEBUGGER
             JWRun *run = st->run;
-            JWOut *out = st->out;
-
-            if (prof)
-                jw_out(rt, &o, __builtin_frame_address(0));
 #endif
+
             ok = js_wasm_enter(f, &r, stk, n, &st->csp);
 #if JS_ENABLE_DEBUGGER
             st->run = run;
-            st->out = out;
 #endif
             st->csp = prev;
             st->from = from;
         }
+        st->out = o.prev;
     }
     if (!ok)
         return jw_thrown;
@@ -984,11 +1006,13 @@ static uint64_t jw_interp(JWFunc *f, JWRegs *r, const uint64_t *stk)
     JWSlot *a;
 #if JS_ENABLE_DEBUGGER
     JWRun run;
-    JWOut *out = st->out, o;
 #endif
+    void **from = (void **)(uintptr_t)stk - 2;
+    JWOut o = { .fp = from[0], .ret = from[1] };
 
+    jw_out(rt, &o, __builtin_frame_address(0));
     if ((uint64_t)(uintptr_t)__builtin_frame_address(0) < in->stack_limit + 512)
-        jw_trap(in, JWTR_STACK);
+        jw_trap_now(in, JWTR_STACK);
     if (st->frames == NULL) {
         size_t size = rt->stack_size;
 
@@ -1002,19 +1026,15 @@ static uint64_t jw_interp(JWFunc *f, JWRegs *r, const uint64_t *stk)
         st->flim = st->frames + size / sizeof(JWSlot);
     }
     fn = jw_ifn(in, (f->idx & JWF_IDX) - in->own->m->nimpf);
-    st->from = (void **)(uintptr_t)stk - 2;
+    st->from = from;
     a = st->ftop;
     if (st->flim - a < (ptrdiff_t)2 * (t->np + t->nr) + 8)
-        jw_trap(in, JWTR_STACK);
+        jw_trap_now(in, JWTR_STACK);
 #if JS_ENABLE_DEBUGGER
     run.prev = st->run;
     run.sf = rt->current_stack_frame;
     run.in = NULL;
     st->run = &run;
-    if (unlikely(rt->prof_cpu)) {
-        o = (JWOut){ .fp = st->from[0], .ret = st->from[1] };
-        jw_out(rt, &o, __builtin_frame_address(0));
-    }
 #endif
     for (i = 0; i < t->np; i++) {
         if (t->v[i] == JWT_V128) {
@@ -1037,9 +1057,9 @@ static uint64_t jw_interp(JWFunc *f, JWRegs *r, const uint64_t *stk)
     jw_machine(in, st->flim, in->mem_base, in->mem_size, fn->code, a, (uintptr_t)&jw_exit[1], JW_POLL_EVERY, 0, 0);
 #endif
     st->ftop = a;
+    st->out = o.prev;
 #if JS_ENABLE_DEBUGGER
     st->run = run.prev;
-    st->out = out;
 #endif
     for (i = 0; i < t->nr; i++) {
         uint64_t *to = i != 0 ? &st->results[2 * i] : jw_is_fp(rt_[0]) ? r->f[0] : r->g;

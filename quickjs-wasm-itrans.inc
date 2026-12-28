@@ -50,10 +50,8 @@ typedef struct JTCond { uint32_t op, a, b; uint8_t form, cls; uint64_t v; } JTCo
 
 typedef struct JT {
     const JWModule *m;
-#if JS_ENABLE_DEBUGGER
     JWMark *marks;
     uint32_t nmarks, capmarks;
-#endif
     const uint8_t *p, *start;
     JWCell *c;
     uint32_t n, cap, last;          /* last: the instruction before this place, if control comes from there only */
@@ -76,9 +74,9 @@ typedef struct JT {
     uint32_t ntries, captries, nclauses, capclauses, try;       /* try: the innermost one here, plus one */
     uint32_t hdr, far;              /* the slot with the place to return to; behind it, in a large frame, slots every instruction can name */
     uint8_t wide, again, oom, dead, loops;
+    JWProbe *probe;                 /* what somebody wants to know, or NULL */
 #if JS_ENABLE_DEBUGGER
     uint32_t nlocals;
-    JWProbe *probe;                 /* what a debugger wants to know, or NULL */
 #endif
 } JT;
 
@@ -116,6 +114,17 @@ static uint32_t jt_op(JT *w, uint32_t op, uint32_t len)
     w->last = w->n;
     w->n += len;
     return w->last;
+}
+
+/* What was written from `n` on is taken back, and what comes next takes its place: also for the instructions that began behind `n`. */
+static void jt_back(JT *w, uint32_t n)
+{
+    uint32_t i;
+
+    w->n = n;
+    if (unlikely(w->probe != NULL))
+        for (i = w->nmarks; i > 0 && w->marks[i - 1].cell > n; i--)
+            w->marks[i - 1].cell = n;
 }
 
 /* Another way leads here, or away from here: what was written stays as it is. */
@@ -221,7 +230,7 @@ static void jt_const(JT *w, uint64_t v, uint32_t to)
     if (k == 0 && to < 65535 && w->last != NOWHERE && w->c[w->last].u == JW_OPC(JI_CONST32).u) {
         JWCell one = w->c[w->last + 1];
 
-        w->n = w->last;
+        jt_back(w, w->last);
         at = jt_op(w, JI_CONST2, 3);
         w->c[at + 1].a = one.b;
         w->c[at + 1].b = (uint16_t)to;
@@ -421,7 +430,7 @@ static int jt_fresh(const JT *w, const JTVal *e)
 }
 static void jt_undo(JT *w, const JTVal *e)
 {
-    w->n = w->undo;
+    jt_back(w, w->undo);
     w->reg[jt_class(e->type)] = w->undoreg;
     w->last = w->undolast;
     w->undo = w->cmpat = NOWHERE;
@@ -659,7 +668,7 @@ static uint32_t jt_jump(JT *w, JTCond *q, int sense)
         /* the register has the sum the last instruction made */
         JWCell c = w->c[w->last + 1];
 
-        w->n = w->last;
+        jt_back(w, w->last);
         at = jt_op(w, JI_W_EQ_STEP + 2 * op + (q->form == 4), 3);
         jt_put(w, at, 0, c.a);
         jt_put(w, at, 1, c.b);
@@ -770,7 +779,7 @@ static uint32_t jt_jmp(JT *w)
     if (w->last != NOWHERE && jt_is(w, JI_W_ADD_SID)) {
         JWCell c = w->c[w->last + 1];
 
-        w->n = w->last;
+        jt_back(w, w->last);
         at = jt_op(w, JI_ADDJMP, 3);
         jt_put(w, at, 0, c.a);
         jt_put(w, at, 1, c.b);
@@ -1362,7 +1371,7 @@ static void jt_global(JT *w, uint32_t i, int set)
                 w->c[k + 1].k == jw_off_global(w->m, i) && c.b == w->lslot[e.loc] && (jt_is(w, JI_W_SUB_RID) || jt_is(w, JI_W_ADD_RID))) {
                 uint32_t v = jt_is(w, JI_W_SUB_RID) ? 0 - c.k : c.k;
 
-                w->n = k;
+                jt_back(w, k);
                 at = jt_op(w, JI_GL_STEP, 3);
                 w->c[at + 1].b = c.b;
                 w->c[at + 1].k = jw_off_global(w->m, i);
@@ -2061,6 +2070,13 @@ static void jt_stop(JT *w)
 }
 #endif
 
+/* Only the place is noted, for a backtrace: the code is the same as without this. */
+static __attribute__((noinline)) void jt_note(JT *w)
+{
+    if (jt_room(w, &w->marks, &w->capmarks, w->nmarks + 1, sizeof(*w->marks)))
+        w->marks[w->nmarks++] = (JWMark){ w->n, (uint32_t)(w->p - w->m->bytes) };
+}
+
 static void jt_body(JT *w)
 {
     static const struct { uint16_t op; uint8_t type; } load[] = {
@@ -2078,7 +2094,10 @@ static void jt_body(JT *w)
 #if JS_ENABLE_DEBUGGER
         if (unlikely(w->m->stops) && !w->dead)
             jt_stop(w);
+        else
 #endif
+        if (unlikely(w->probe != NULL) && w->probe->notes && !w->dead)
+            jt_note(w);
         op = *w->p++;
         if (op >= 0x45 && op <= 0xc4) {
             jt_numeric(w, op);
@@ -2242,7 +2261,7 @@ static void jw_test_code(const JWModule *m, uint32_t i, const JWCell *c, uint32_
 }
 #endif
 
-/* Function `i` of a module without the imported ones: a block from malloc, or NULL. `probe`: a debugger's, or NULL. */
+/* Function `i` of a module without the imported ones: a block from malloc, or NULL. `probe`: what is asked beside it, or NULL. */
 static JWIFn *jw_translate(const JWModule *m, uint32_t i, JWProbe *probe)
 {
     const JWBody *b = &m->body[i];
@@ -2273,16 +2292,14 @@ static JWIFn *jw_translate(const JWModule *m, uint32_t i, JWProbe *probe)
             goto done;
         w->lref = w->lslot + n;
         w->ltype = (uint8_t *)(w->lref + n);
+        w->probe = probe;
 #if JS_ENABLE_DEBUGGER
         w->nlocals = n;
-        w->probe = probe;
         if (probe != NULL && probe->found) {    /* the frame is that of the wide code */
             free(probe->v);
             probe->v = NULL;
             probe->found = 0;
         }
-#else
-        (void)probe;
 #endif
         memset(w->lref, 0, n * sizeof(uint32_t));
         for (k = s = 0; k < t->np; k++) {
@@ -2335,13 +2352,11 @@ static JWIFn *jw_translate(const JWModule *m, uint32_t i, JWProbe *probe)
             if (probe == NULL)
                 jw_test_code(m, i, w->c, w->n);
 #endif
-#if JS_ENABLE_DEBUGGER
             if (f != NULL) {
                 f->marks = w->marks;
                 f->nmarks = w->nmarks;
                 w->marks = NULL;
             }
-#endif
             if (f != NULL) {
                 f->next = NULL;
                 f->len = w->n;
@@ -2366,9 +2381,7 @@ done:
         free(w->ctl);
         free(w->tries);
         free(w->clauses);
-#if JS_ENABLE_DEBUGGER
         free(w->marks);
-#endif
         if (!w->again)
             break;
     }

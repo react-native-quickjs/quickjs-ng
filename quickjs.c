@@ -19745,7 +19745,7 @@ typedef struct JSErrorStackFrame {
     JSAtom filename;     /* JS_ATOM_NULL => "<null>" */
     int line_num;        /* -1 => omit ":line:col"; LINE_UNRESOLVED => from `bc` and `key` when read */
     int col_num;
-    uint8_t kind;        /* 0 = located, 1 = "(missing)", 2 = "(native)" */
+    uint8_t kind;        /* 0 = located, 1 = "(missing)", 2 = "(native)", 3 = of WebAssembly: `filename` is the whole place */
     JSFunctionBytecode *bc; /* counted; the code whose line table resolves `key` */
     uint32_t key;
 } JSErrorStackFrame;
@@ -19834,6 +19834,16 @@ static JSValue js_error_stack_format(JSContext *ctx, JSErrorStackData *esd)
 
         if (JS_IsString(f->func_name))
             name_str = JS_ToCString(ctx, f->func_name);
+        if (f->kind == 3) {
+            const char *place = f->filename != JS_ATOM_NULL ? JS_AtomToCString(ctx, f->filename) : NULL;
+
+            dbuf_printf(&dbuf, name_str ? "    at %s (" : "    at ", name_str);
+            dbuf_putstr(&dbuf, place ? place : "wasm://wasm");
+            dbuf_putstr(&dbuf, name_str ? ")\n" : "\n");
+            JS_FreeCString(ctx, place);
+            JS_FreeCString(ctx, name_str);
+            continue;
+        }
         if (!name_str || name_str[0] == '\0')
             str1 = "<anonymous>";
         else
@@ -19927,15 +19937,19 @@ typedef struct JSRegBtFrame {
     JSFunctionBytecode *program; /* what `rpc` is an offset in, if it is not NULL: the frame's program, which can be older than the function's */
     JSStackFrame *sf;
     bool is_constructor; /* the frame was made by `new` */
+#if QJS_WASM
+    const struct JWModule *wasm; /* a function of WebAssembly, or NULL: it has nothing of the above. Its number in the module, without the */
+    uint32_t wasm_i, wasm_at;    /* imported ones, and the byte its instruction is at, or 0 when that is not known */
+#endif
 #if QJS_EMBED
     JSValueConst receiver; /* `this`, or uninitialized when it is not known */
     JSShape *receiver_shape; /* not NULL: `this` is an object with this shape that compiled code has not made; `receiver` is uninitialized */
 #endif
 } JSRegBtFrame;
 
-/* Fill `bt` innermost-first, returning the count. Defined after JSRegRun. */
+/* Fill `bt` innermost-first, returning the count. Defined after JSRegRun. `wasm`: also with functions of WebAssembly. */
 static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt,
-                                       int max);
+                                       int max, bool wasm);
 
 /* Whether `func` is Function.prototype.call. A call through it enters the function it forwards to with or without a frame of its own,
    depending on what that function allows, so a backtrace never lists it. */
@@ -19954,11 +19968,12 @@ static bool js_is_forwarding_call(JSValueConst func)
    light chain saved below it in `rv_light`. Only the innermost frame uses its
    captured `cap_ip`; every outer frame is located by its callee's `ret_ip`,
    its call site. */
-static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
+static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max, bool wasm)
 {
     int nb = 0;
     JSStackFrame *sf;
 
+    (void)wasm; /* there is none without the register VM */
     for (sf = rt->current_stack_frame; sf != NULL && nb < max;
          sf = sf->prev_frame) {
         JSFunctionBytecode *fb = NULL;
@@ -19969,6 +19984,9 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
         if (js_class_has_bytecode(fp->class_id))
             fb = fp->u.func.function_bytecode;
         bt[nb].program = NULL;
+#if QJS_WASM
+        bt[nb].wasm = NULL;
+#endif
         bt[nb].bc = NULL;
         bt[nb].func = sf->cur_func;
         bt[nb].cur_pc = sf->cur_pc;
@@ -19980,6 +19998,21 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
     return nb;
 }
 #endif
+
+#if QJS_WASM && !QJS_JIT_TPL
+static bool js_wasm_bt_names(JSContext *ctx, const JSRegBtFrame *f, JSValue *name, JSValue *url);
+static uint32_t js_wasm_bt_number(const JSRegBtFrame *f);
+#endif
+/* Where a function of WebAssembly is, as V8 writes it. `at`: 0: not known */
+static void js_put_wasm_place(JSContext *ctx, DynBuf *d, JSValueConst url, uint32_t number, uint32_t at)
+{
+    const char *str = JS_IsString(url) ? JS_ToCString(ctx, url) : NULL;
+
+    dbuf_printf(d, "%s:wasm-function[%u]", str ? str : "wasm://wasm", number);
+    if (at != 0)
+        dbuf_printf(d, ":0x%x", at);
+    JS_FreeCString(ctx, str);
+}
 
 #if QJS_EMBED
 static void build_backtrace(JSContext *ctx, JSValueConst error_val, JSValueConst filter_func, const char *filename, int line_num, int col_num,
@@ -20092,7 +20125,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
             max_bt = countof(bt);
         else if (backtrace_flags & JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL)
             max_bt++;
-        nb = regvm_fill_backtrace_frames(rt, bt, min_int(max_bt, countof(bt)));
+        nb = regvm_fill_backtrace_frames(rt, bt, min_int(max_bt, countof(bt)), true);
 
         /* Find the frame we want to start from. Note that when a filter is used
            the filter function will be the first, but we also specify we want to
@@ -20112,6 +20145,51 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                 continue;
             }
 
+#if QJS_WASM && !QJS_JIT_TPL
+            if (bt[bi].wasm) {
+                const uint32_t number = js_wasm_bt_number(&bt[bi]), at = bt[bi].wasm_at;
+                JSValue name, url;
+
+                js_wasm_bt_names(ctx, &bt[bi], &name, &url);
+                if (has_prepare) {
+                    csd[i].filename = url;
+                    csd[i].func = js_int32((int)number);
+                    csd[i].func_name = name;
+                    csd[i].native = false;
+                    csd[i].constructor = false;
+                    csd[i].line_num = at != 0 ? 1 : -1;
+                    csd[i].col_num = at != 0 ? (int)at + 1 : -1;
+                } else {
+                    DynBuf text;
+
+                    js_dbuf_init(ctx, &text);
+                    js_put_wasm_place(ctx, &text, url, number, at);
+                    dbuf_putc(&text, 0);
+                    if (lazy) {
+                        JSErrorStackFrame *lzf = &lazy_frames[i];
+
+                        lzf->func_name = js_dup(name);
+                        lzf->filename = dbuf_error(&text) ? JS_ATOM_NULL : JS_NewAtom(ctx, (char *)text.buf);
+                        lzf->kind = 3;
+                        lzf->line_num = lzf->col_num = -1;
+                        lzf->bc = NULL;
+                        lzf->key = 0;
+                    } else if (!dbuf_error(&text)) {
+                        const char *str = JS_IsString(name) ? JS_ToCString(ctx, name) : NULL;
+
+                        dbuf_printf(&dbuf, str ? "    at %s (" : "    at ", str);
+                        dbuf_putstr(&dbuf, (char *)text.buf);
+                        dbuf_putstr(&dbuf, str ? ")\n" : "\n");
+                        JS_FreeCString(ctx, str);
+                    }
+                    dbuf_free(&text);
+                    JS_FreeValue(ctx, name);
+                    JS_FreeValue(ctx, url);
+                }
+                i++;
+                continue;
+            }
+#endif
             b = NULL;
             backtrace_barrier = false;
             if (bt[bi].bc) {
@@ -39780,6 +39858,9 @@ static int regvm_merge_fl_records(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *an
             if (r->ifunc != NULL) {
                 tmp[n].bc = NULL;
                 tmp[n].program = NULL;
+#if QJS_WASM
+                tmp[n].wasm = NULL;
+#endif
                 tmp[n].is_constructor = false;
                 tmp[n].func = JS_MKPTR(JS_TAG_OBJECT, r->ifunc);
                 tmp[n].cur_pc = NULL;
@@ -39795,6 +39876,9 @@ static int regvm_merge_fl_records(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *an
             }
             tmp[n].bc = NULL;
             tmp[n].program = NULL;
+#if QJS_WASM
+            tmp[n].wasm = NULL;
+#endif
             tmp[n].is_constructor = false;
             tmp[n].func = JS_MKPTR(JS_TAG_OBJECT, r->func);
             tmp[n].cur_pc = NULL;
@@ -39828,7 +39912,12 @@ static bool js_jit_is_return(const uint8_t *ip);
 static int js_jit_bt_frames(JSRuntime *rt, struct JSJitAct *act, JSRegBtFrame *bt, uintptr_t *anc, int nb, int max);
 static void js_jit_bt_builtins(JSRuntime *rt, JSRegBtFrame *bt, int nb);
 #endif
-static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
+#if QJS_WASM && !QJS_JIT_TPL
+static const struct JWOut *js_wasm_bt_outs(JSRuntime *rt);
+static int js_wasm_bt_frames(JSRuntime *rt, const struct JWOut **po, const JSStackFrame *sf, JSRegBtFrame *bt, int nb, int max);
+static bool js_wasm_is_func(JSRuntime *rt, const JSObject *p);
+#endif
+static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max, bool wasm)
 {
     JSRegDebugIter it;
     JSRegDebugFrame fr;
@@ -39839,6 +39928,11 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
 
 #if QJS_JIT
     struct JSJitAct *act = rt->jit_act;
+#endif
+#if QJS_WASM && !QJS_JIT_TPL
+    const struct JWOut *out = wasm ? js_wasm_bt_outs(rt) : NULL;
+#else
+    (void)wasm;
 #endif
 
     regvm_debug_iter_init(rt, &it);
@@ -39852,11 +39946,30 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
         if (nb >= max)
             break;
 #endif
+#if QJS_WASM && !QJS_JIT_TPL
+        if (wasm && fr.light == NULL) {
+            const int from = nb;
+
+            nb = js_wasm_bt_frames(rt, &out, fr.sf, bt, nb, min_int(max, countof(anc)));
+            for (int i = from; i < nb; i++) {
+                anc[i] = 0;
+                run[i] = NULL;
+            }
+            if (nb >= max)
+                break;
+            /* the function object has no frame beside that of the function */
+            if (js_wasm_is_func(rt, JS_VALUE_GET_OBJ(fr.sf->cur_func)))
+                continue;
+        }
+#endif
 #if QJS_JIT
         if (fr.callee_ret != NULL && js_jit_is_return(fr.callee_ret))
             continue;                   /* `return f()`: its frame is only there because compiled code made the call */
 #endif
         bt[nb].program = NULL;
+#if QJS_WASM
+        bt[nb].wasm = NULL;
+#endif
         if (fr.light != NULL) {
             JSRegRun *lf = fr.light;
 
