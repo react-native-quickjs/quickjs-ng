@@ -57,7 +57,7 @@ static const char js_quiet_text[] =
     "add(P('Array'),'values indexOf includes at concat entries find findIndex findLast findLastIndex flat flatMap join keys lastIndexOf slice toLocaleString"
     " toReversed toSorted toSpliced toString with forEach every some filter map reduce reduceRight !fill !pop !push !reverse !shift !unshift !sort !splice');"
     "const T=it(Uint8Array);add(it(Uint8Array.prototype),'at buffer byteLength byteOffset length entries keys values find findIndex findLast findLastIndex includes join"
-    " indexOf lastIndexOf slice subarray every some toLocaleString filter map reduce reduceRight forEach toReversed toSorted with toString @toStringTag');"
+    " indexOf lastIndexOf slice subarray every some toLocaleString filter map reduce reduceRight forEach toReversed toSorted with toString @toStringTag !set !fill !reverse !sort !copyWithin');"
     "add(T,'@species');add(ArrayBuffer,'isView @species');add(P('ArrayBuffer'),'byteLength slice');"
     "add(P('DataView'),'buffer byteLength byteOffset getInt8 getUint8 getInt16 getUint16 getInt32 getUint32 getFloat16 getFloat32 getFloat64 getBigInt64 getBigUint64');"
     "add(P('Boolean'),'toString valueOf');add(Date,'now parse UTC');"
@@ -75,8 +75,8 @@ static const char js_quiet_text[] =
     "add(Symbol,'keyFor');add(P('Symbol'),'toString valueOf @toPrimitive description');add(JSON,'parse stringify');"
     "add(P('Function'),'toString bind call apply arguments caller @hasInstance');"
     "add(P('Error'),'stack');add(Error,'prepareStackTrace');"
-    "add(Reflect,'apply construct getOwnPropertyDescriptor getPrototypeOf has ownKeys');"
-    "add(P('RegExp'),'!test !exec !@split !flags !global !hasIndices !ignoreCase !@match !@matchAll !multiline !dotAll !unicode !unicodeSets !sticky !@replace !@search');"
+    "add(Reflect,'apply construct getOwnPropertyDescriptor getPrototypeOf has isExtensible ownKeys');"
+    "add(P('RegExp'),'toString source !test !exec !@split !flags !global !hasIndices !ignoreCase !@match !@matchAll !multiline !dotAll !unicode !unicodeSets !sticky !@replace !@search');"
     "add(it([].values()),'!next');add(it(new Map().keys()),'!next');add(it(new Set().keys()),'!next');add(it(''[Symbol.iterator]()),'!next');"
     "add(it(it([].values())),'@iterator');"
     "const I=G.Intl;if(I){add(I,'getCanonicalLocales');for(const n of Object.getOwnPropertyNames(I)){const c=I[n];if(typeof c!='function'||!c.prototype)continue;"
@@ -259,6 +259,9 @@ static bool js_quiet_may_call(JSContext *ctx, JSValueConst func, JSValueConst se
     case JS_CLASS_PROXY:
     case JS_CLASS_ASYNC_FUNCTION:
         return true;
+    case JS_CLASS_PROMISE_RESOLVE_FUNCTION:
+        /* what waits for the promise would become a job, which is refused where it is made */
+        return js_quiet_may_write(ctx, p->u.promise_function_data->promise);
     case JS_CLASS_C_FUNCTION_DATA:
         native = (void *)p->u.c_function_data_record->func;
         magic = p->u.c_function_data_record->magic;

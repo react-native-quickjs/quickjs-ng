@@ -119694,7 +119694,7 @@ static JSValue js_string_match_body(JSContext *ctx, JSValueConst this_val,
         return JS_ThrowTypeError(ctx, "cannot convert to object");
 
     if (JS_IsObject(regexp)) {
-        if (atom == JS_ATOM_Symbol_match && JS_IsString(O) && js_regexp_fast(ctx, regexp)) {
+        if (atom == JS_ATOM_Symbol_match && JS_IsString(O) && js_regexp_fast(ctx, regexp) && !JS_QUIET(ctx->rt)) {
             /* the regexp's Symbol.match is the builtin one and nothing it reads can run user code */
             S = JS_ToString(ctx, O);
             if (JS_IsException(S))
@@ -119905,7 +119905,7 @@ static JSValue js_string_replace_body(JSContext *ctx, JSValueConst this_val,
                 return JS_EXCEPTION;
         }
         if (JS_VALUE_GET_TAG(O) == JS_TAG_STRING && JS_VALUE_GET_TAG(replaceValue) == JS_TAG_STRING && !re_st_on &&
-            js_regexp_fast(ctx, searchValue)) {
+            js_regexp_fast(ctx, searchValue) && !JS_QUIET(ctx->rt)) {
             /* the builtin it would find, with nothing left to convert */
             str = js_regexp_replace_fast(ctx, JS_VALUE_GET_OBJ(searchValue), O, replaceValue, false);
             if (!JS_IsUninitialized(str))

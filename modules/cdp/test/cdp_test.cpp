@@ -950,6 +950,26 @@ TEST_F(CDPTest, AnEvaluationWithoutSideEffectsDoesNotWriteToWebAssembly) {
   EXPECT_TRUE(quiet("memory.buffer.byteLength"));
 }
 
+// Of what the native functions do, only what the program could see is refused.
+TEST_F(CDPTest, AnEvaluationWithoutSideEffectsRunsWhatChangesNothing) {
+  run("var bytes = new Uint8Array(3), all = /[0-9]/g; 0", "old.js");
+  const auto quiet = [&](const std::string &text) {
+    sent_.clear();
+    send(R"J({"id":50,"method":"Runtime.evaluate","params":{"throwOnSideEffect":true,"expression":")J" + text + R"J("}})J");
+    return find(R"J("id":50)J").find("side-effect") == std::string::npos;
+  };
+  EXPECT_TRUE(quiet("Reflect.isExtensible(bytes)"));
+  EXPECT_TRUE(quiet("bytes.filter(() => true)"));
+  EXPECT_FALSE(quiet("bytes.set([1])"));
+  EXPECT_TRUE(quiet("new AsyncDisposableStack().disposeAsync(); 1"));
+  for (const char *text : {"'1234'.match(all)", "'1234'.replace(all, 'e')", "'1234'.replaceAll(all, 'e')"}) {
+    run("all.lastIndex = 2; 0", "set.js");
+    EXPECT_FALSE(quiet(text)) << text;
+    EXPECT_EQ(run("all.lastIndex", "look.js"), 2) << text;
+  }
+  EXPECT_TRUE(quiet("'1234'.match(/[0-9]/g)"));
+}
+
 // The `prototype` of a function is made when it is first asked for, here where objects of the evaluation were before: it is not one of them.
 TEST_F(CDPTest, AnEvaluationWithoutSideEffectsDoesNotWriteToAPrototypeMadeInIt) {
   run("var old = []; for (let i = 0; i < 500; i++) old.push((0, eval)('(function () {})')); 1", "old.js");
