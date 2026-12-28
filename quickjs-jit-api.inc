@@ -178,6 +178,7 @@ static void js_jit_new(JSRuntime *rt)
     J->lay.step_out = J->step_out;
     J->jobs = jobs;
     init_list_head(&J->want);
+    prof_ops_init(J);
     J->njobs = JIT_JOBS_ALONE;
     for (i = 0; i < JIT_JOBS_ALONE; i++) {
         jobs[i].next = J->free;

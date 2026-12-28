@@ -1601,6 +1601,34 @@ static int prof_waits(const JSJitFn *jf)
     return 0;
 }
 
+/* What there is to watch in each instruction: most only move values, and of those it is only noted that they ran. */
+enum { PROF_SILENT = 1, PROF_BRANCH = 2 };
+
+static void prof_ops_init(JSJit *J)
+{
+    static const uint8_t silent[] = {
+        ROP_array_const, ROP_array_from, ROP_branch, ROP_branch_s, ROP_branch_if, ROP_branch_if_not, ROP_branch_null, ROP_branch_not_null,
+        ROP_branch_nullish, ROP_branch_not_nullish, ROP_catch_enter, ROP_close_local, ROP_get_arg, ROP_get_arg2, ROP_get_local, ROP_get_local_check,
+        ROP_get_local_s0, ROP_get_local_s1, ROP_get_local_s2, ROP_get_local_s3, ROP_get_var_ref, ROP_get_var_ref_check, ROP_load_const,
+        ROP_load_false, ROP_load_i32, ROP_load_i8, ROP_load_i8_s, ROP_load_null, ROP_load_true, ROP_load_undefined, ROP_local_check,
+        ROP_local_check_init, ROP_local_uninit, ROP_make_closure, ROP_move, ROP_move2, ROP_move_s, ROP_move_xfer, ROP_new_object, ROP_put_arg,
+        ROP_put_arg_xfer, ROP_put_local, ROP_put_local_check, ROP_put_local_s0, ROP_put_local_s1, ROP_put_local_s2, ROP_put_local_s3,
+        ROP_put_local_xfer, ROP_put_local_xfer_s0, ROP_put_local_xfer_s1, ROP_put_local_xfer_s2, ROP_put_local_xfer_s3, ROP_put_var_ref,
+        ROP_put_var_ref_check, ROP_return, ROP_return_undefined, ROP_slot_get, ROP_slot_put, ROP_typeof, ROP_var_ref_check,
+        ROP_var_ref_check_init,
+    };
+    JIns s;
+    uint32_t i;
+
+    memset(&s, 0, sizeof(s));
+    for (i = 0; i < ROP_COUNT && i < 256; i++) {
+        s.op = (uint8_t)i;
+        J->prof_op[i] = J->lay.opsize[i] != 0 && jj_cond_branch(&s) ? PROF_BRANCH : 0;
+    }
+    for (i = 0; i < countof(silent); i++)
+        J->prof_op[silent[i]] |= PROF_SILENT;
+}
+
 /* Watch one instruction. Returns the table the frame goes on with. */
 static __attribute__((noinline)) const void *js_jit_profile(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_t *ip)
 {
@@ -1608,8 +1636,7 @@ static __attribute__((noinline)) const void *js_jit_profile(JSContext *ctx, JSRe
     JSFunctionBytecode *b = f->b;
     JSJitFn *jf = b->jit;
     uint32_t pc = (uint32_t)(ip - b->regvm_code);
-    int news = 0, teach;
-    JIns s;
+    int news = 0, teach, op;
 
     teach = jf != NULL && !JIT_IS_PROF(jf->state) && jf->fb != NULL && J->teach_left > 0 && --J->teach_left > 0;
     if (unlikely(jf == NULL || (!JIT_IS_PROF(jf->state) && !teach)))
@@ -1626,13 +1653,17 @@ static __attribute__((noinline)) const void *js_jit_profile(JSContext *ctx, JSRe
         J->br_f = NULL;
     }
     jf->fb[(uint32_t)b->regvm_len + 2 + pc] |= 8;
-    s.op = ROP_COUNT;
-    news += js_jit_prof_op(ctx, f, fr, ip, &s);
-    if (s.op != ROP_COUNT && jj_cond_branch(&s)) {
+    op = J->prof_op[*ip];
+    if (!(op & PROF_SILENT)) {
+        JIns s;
+
+        news += js_jit_prof_op(ctx, f, fr, ip, &s);
+    }
+    if (op & PROF_BRANCH) {
         J->br_f = f;
         J->br_fn = jf;
         J->br_pc = pc;
-        J->br_next = s.next;
+        J->br_next = pc + J->lay.opsize[*ip];
     }
     if (teach)
         return regvm_prof_table;

@@ -306,6 +306,7 @@ typedef struct JSJit {
     /* the compiler's thread */
     struct JSJitJob *jobs, *todo, *done, *free;
     uint32_t jobs_out;              /* given to the thread and not installed */
+    uint8_t prof_op[256];           /* PROF_*, by instruction */
     uint32_t njobs;                 /* how many of `jobs` are in use */
     struct list_head want;          /* functions of a profile that found no free job */
     struct JSJitSpeed *speed;       /* what an earlier run learned (quickjs-jit-speed.inc) */
