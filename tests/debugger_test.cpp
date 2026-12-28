@@ -1248,6 +1248,43 @@ JSValue evalWithin(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
       ctx, level, scope, text.c_str(), text.size(), "<within>");
 }
 
+// Code that a debugger evaluates belongs to the frame it ran in: neither it nor
+// a function that it made can be saved.
+TEST_F(DebuggerTest, AnEvaluationIsNeverSaved) {
+  TraceState st;
+  JS_SetDebugTraceHandler(ctx_, traceCb, &st);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "within", JS_NewCFunction(ctx_, evalWithin, "within", 3));
+  const char *made[] = {
+      "within(1, 0, 'var fresh = 1')",
+      "within(1, 0, '(function () { return arg; })')",
+      "within(1, 0, '(function () { return hidden; })')",
+  };
+  for (const char *text : made) {
+    const std::string code =
+        std::string("(function outer(arg, hidden) { return function inner() { arg; "
+                    "try { return ") +
+        text + "; } catch (e) { return e.name; } } })(1, 2)()";
+    JSValue v = JS_Eval(ctx_, code.c_str(), code.size(), "<saved>", 0);
+    if (text == made[0]) {
+      EXPECT_EQ(valueToString(ctx_, v), std::string("EvalError"));
+    } else {
+      size_t size = 0;
+      EXPECT_TRUE(JS_IsFunction(ctx_, v));
+      uint8_t *saved = JS_WriteObject(ctx_, &size, v, JS_WRITE_OBJ_BYTECODE);
+      EXPECT_TRUE(saved == nullptr);
+      js_free(ctx_, saved);
+      JSValue error = JS_GetException(ctx_);
+      EXPECT_EQ(valueToString(ctx_, error),
+                std::string("TypeError: unsupported object class"));
+      JS_FreeValue(ctx_, error);
+    }
+    JS_FreeValue(ctx_, v);
+  }
+  JS_FreeValue(ctx_, global);
+}
+
 // What an evaluation assigns to a variable of the frame that no closure has
 // captured is its value afterwards.
 TEST_F(DebuggerTest, EvaluationsChangeTheVariablesOfTheFrame) {
