@@ -172,6 +172,7 @@ static bool gcw_keep(JSRuntime *rt, void *p, size_t size)
 
     if (!gcw_reads(rt))
         return false;
+    assert(size >= 2 * sizeof(void *));         /* an arena, a region, or a block too large for an arena */
     ((void **)p)[1] = w->kept;                  /* the first word of a large block is its header: it goes on saying that this is no object (gcw_tagged) */
     w->kept = p;
     w->kept_now += size;
@@ -401,6 +402,23 @@ static inline union GCWHead { JSMallocBlockHeader h; uint64_t w; } gcw_head(cons
     return h;
 }
 
+/* What an object is can change between two reads of it: its block may belong to something smaller by now, and the structure that was expected would go past the end of
+   the arena. So whoever reads one asks for its whole size first. */
+typedef union GCWObject { JSObject o; uint64_t w[sizeof(JSObject) / 8]; } GCWObject;
+/* The words of an object, those of its class only if it has them: the block of a plain object can be smaller. False: it is no object any more. */
+static inline __attribute__((always_inline)) bool gcw_object(const JSGCReader *w, GCWObject *o, const void *p)
+{
+    if (unlikely(!gcw_ok(w, (uintptr_t)p, offsetof(JSObject, u))))
+        return false;
+    gcw_words(o, p, offsetof(JSObject, u));
+    if (o->o.class_id == JS_CLASS_OBJECT)
+        return true;
+    if (unlikely(!gcw_ok(w, (uintptr_t)p, sizeof(*o))))
+        return false;
+    gcw_words(&o->w[offsetof(JSObject, u) / 8], (const uint8_t *)p + offsetof(JSObject, u), sizeof(*o) - offsetof(JSObject, u));
+    return true;
+}
+
 /* What a walk remembers of a shape: how many properties, whether all are plain values, and whether there are some that only the JS thread can read. */
 static no_inline void gcw_shape_read(JSGCReader *w, GCWShape *e, uintptr_t p)
 {
@@ -454,7 +472,7 @@ static inline __attribute__((always_inline)) void gcw_value_edge(JSGCReader *w, 
 /* What `gp` holds, as far as it can be read. */
 static inline __attribute__((always_inline)) void gcw_edges(JSGCReader *w, void *gp, GCWRef *f)
 {
-    union { JSObject o; uint64_t w[sizeof(JSObject) / 8]; } o;
+    GCWObject o;
     const GCWShape *e;
     uint32_t i, n;
     void *t;
@@ -463,10 +481,12 @@ static inline __attribute__((always_inline)) void gcw_edges(JSGCReader *w, void 
     case JS_GC_OBJ_TYPE_JS_OBJECT:
         break;
     case JS_GC_OBJ_TYPE_VAR_REF:
-        if (gcw_u8(&((JSVarRef *)gp)->is_detached))
+        if (gcw_ok(w, (uintptr_t)gp, sizeof(JSVarRef)) && gcw_u8(&((JSVarRef *)gp)->is_detached))
             gcw_value_edge(w, &((JSVarRef *)gp)->value, f);
         return;
     case JS_GC_OBJ_TYPE_SHAPE:
+        if (!gcw_ok(w, (uintptr_t)gp, sizeof(JSShape)))
+            return;
         if ((t = (void *)(uintptr_t)gcw_u64(&((JSShape *)gp)->proto)) != NULL)
             f(w, t);
         if ((t = (void *)(uintptr_t)gcw_u64(&((JSShape *)gp)->parent)) != NULL)
@@ -474,8 +494,11 @@ static inline __attribute__((always_inline)) void gcw_edges(JSGCReader *w, void 
         return;
     case JS_GC_OBJ_TYPE_FUNCTION_BYTECODE: {    /* its caches hold shapes as well: see gcw_suspects */
         JSFunctionBytecode *b = gp;
-        JSValue *c = (JSValue *)(uintptr_t)gcw_u64(&b->cpool);
+        JSValue *c;
 
+        if (!gcw_ok(w, (uintptr_t)b, sizeof(*b)))
+            return;
+        c = (JSValue *)(uintptr_t)gcw_u64(&b->cpool);
         if ((t = (void *)(uintptr_t)gcw_u64(&b->realm)) != NULL)
             f(w, t);
         n = gcw_u32(&b->cpool_count);
@@ -487,10 +510,8 @@ static inline __attribute__((always_inline)) void gcw_edges(JSGCReader *w, void 
     default:
         return;
     }
-    /* the block of a plain object can be smaller than the structure: what the other classes have in `u` is in it only for them */
-    gcw_words(&o, gp, offsetof(JSObject, u));
-    if (o.o.class_id != JS_CLASS_OBJECT)
-        gcw_words(&o.w[offsetof(JSObject, u) / 8], (uint8_t *)gp + offsetof(JSObject, u), sizeof(o) - offsetof(JSObject, u));
+    if (!gcw_object(w, &o, gp))
+        return;
     f(w, o.o.shape);
     e = gcw_shape(w, (uintptr_t)o.o.shape);
     n = e->n;
@@ -540,7 +561,7 @@ static inline __attribute__((always_inline)) void gcw_edges(JSGCReader *w, void 
 
         /* deleted records are in the list for as long as an iterator stands on one */
         for (i = 0, n = gcw_u32(&o.o.u.map_state->record_count); el != head && i / 2 < n + 1000; i++) {
-            const JSMapRecord *mr = list_entry(el, JSMapRecord, link);
+            const JSMapRecord *mr = (const JSMapRecord *)((uintptr_t)el - offsetof(JSMapRecord, link));     /* any number, until gcw_ok has seen it */
 
             if (!gcw_ok(w, (uintptr_t)mr, sizeof(*mr)))
                 break;
@@ -558,11 +579,14 @@ static inline void gcw_ahead(JSGCReader *w, uintptr_t p)
 {
     if (gcw_head((void *)p).h.gc_obj_type == JS_GC_OBJ_TYPE_JS_OBJECT) {
         const JSObject *o = (const JSObject *)p;
-        uintptr_t prop = gcw_u64(&o->prop);
+        uintptr_t prop;
 
+        if (!gcw_ok(w, p, offsetof(JSObject, u)))
+            return;
+        prop = gcw_u64(&o->prop);
         if (prop - p >= 128)
             __builtin_prefetch((void *)prop);
-        if (gcw_u16(&o->class_id) != JS_CLASS_OBJECT)
+        if (gcw_u16(&o->class_id) != JS_CLASS_OBJECT && gcw_ok(w, p, sizeof(JSObject)))
             __builtin_prefetch((void *)(uintptr_t)gcw_u64(&o->u.array.u.values));   /* and a function's variables */
     }
 }
@@ -651,11 +675,15 @@ static inline void gcw_enter(JSGCReader *w, JSMallocBlockHeader h, void *p)
     case JS_GC_OBJ_TYPE_JS_OBJECT: {
         union { JSObject o; uint64_t w[sizeof(JSObject) / 8]; } o;
 
+        if (!gcw_ok(w, (uintptr_t)p, offsetof(JSObject, u)))
+            return;
         gcw_words(&o, p, offsetof(JSObject, shape) + 8);
         spec = o.o.has_weak_ref || o.o.class_id >= w->special_n || w->special[o.o.class_id] || gcw_shape(w, (uintptr_t)o.o.shape)->odd;
         break;
     }
     case JS_GC_OBJ_TYPE_VAR_REF:
+        if (!gcw_ok(w, (uintptr_t)p, sizeof(JSVarRef)))
+            return;
         if (!gcw_u8(&((JSVarRef *)p)->is_detached)) {
             if (!gcw_u8(&((JSVarRef *)p)->is_coro))
                 return;                         /* no object: its frame has it */
@@ -1155,14 +1183,6 @@ static bool gcw_members(JSGCReader *w)
 
 #define GCW_FENCE() __atomic_thread_fence(__ATOMIC_ACQUIRE)
 
-/* The words of an object, those of its class only if it has them: the block of a plain object can be smaller. */
-typedef union GCWObject { JSObject o; uint64_t w[sizeof(JSObject) / 8]; } GCWObject;
-static inline void gcw_object(GCWObject *o, const void *p)
-{
-    gcw_words(o, p, offsetof(JSObject, u));
-    if (o->o.class_id != JS_CLASS_OBJECT)
-        gcw_words(&o->w[offsetof(JSObject, u) / 8], (const uint8_t *)p + offsetof(JSObject, u), sizeof(*o) - offsetof(JSObject, u));
-}
 static inline bool gcw_has_map(const GCWObject *o) { return o->o.class_id == JS_CLASS_MAP || o->o.class_id == JS_CLASS_SET; }
 
 /* Two notes that differ in one part have two words, and others the same once in 2^64. 0: nothing was noted. */
@@ -1188,6 +1208,8 @@ static bool gcw_note_one(JSGCReader *w, uintptr_t p, GCWNote *t, GCWObject *obj)
     int k;
 
     t->vals = t->m = 0;
+    if (!gcw_ok(w, p, offsetof(JSObject, u)))
+        return false;
     for (k = 0; ; k++) {
         t->sh = gcw_u64(&q->shape);
         if (k == 8 || !gcw_ok(w, t->sh, sizeof(JSShape)))
@@ -1198,7 +1220,8 @@ static bool gcw_note_one(JSGCReader *w, uintptr_t p, GCWNote *t, GCWObject *obj)
         if (gcw_u64(&q->shape) == t->sh)
             break;
     }
-    gcw_object(&o, q);
+    if (!gcw_object(w, &o, q))
+        return false;
     *obj = o;
     t->prop = (uintptr_t)o.o.prop;
     if (o.o.class_id == JS_CLASS_ARRAY && JS_ARR_GENERIC(&o.o)) {
@@ -1303,7 +1326,7 @@ static uint8_t gcw_read_one(JSGCReader *w, uintptr_t p, uint64_t note)
 
     if (gcw_head(q).h.gc_obj_type != JS_GC_OBJ_TYPE_JS_OBJECT) {
         gcw_edges(w, (void *)p, gcw_log);
-        return gcw_head(q).h.gc_obj_type == JS_GC_OBJ_TYPE_VAR_REF && gcw_u8(&((JSVarRef *)p)->is_detached) ? GCW_PLAIN : GCW_DEAD;
+        return gcw_head(q).h.gc_obj_type == JS_GC_OBJ_TYPE_VAR_REF && gcw_ok(w, p, sizeof(JSVarRef)) && gcw_u8(&((JSVarRef *)p)->is_detached) ? GCW_PLAIN : GCW_DEAD;
     }
     /* nothing was noted: the block was no object then, and is a new one now */
     if (note == 0 || !gcw_note_one(w, p, t, &o) || gcw_note_word(t) != note)
@@ -1368,7 +1391,7 @@ static uint8_t gcw_read_one(JSGCReader *w, uintptr_t p, uint64_t note)
 
         el = (const struct list_head *)(uintptr_t)gcw_u64(&head->next);
         for (i = 0; i < t->m; ) {               /* new ones come at the end */
-            const JSMapRecord *mr = list_entry(el, JSMapRecord, link);
+            const JSMapRecord *mr = (const JSMapRecord *)((uintptr_t)el - offsetof(JSMapRecord, link));     /* any number, until gcw_ok has seen it */
 
             GCW_PAUSE(w, p, i);
             if (el == head || !gcw_ok(w, (uintptr_t)mr, sizeof(*mr)))
