@@ -930,6 +930,8 @@ struct JSRuntime {
         bool whole;                     /* this one is done in one stop */
         uint64_t whole_t, whole_end;    /* when that stop began, and `deadline` before it */
         uint64_t whole_n, whole_most;   /* for gcp_stats: how many there were, and the longest */
+        size_t clean;                   /* in use when nothing dead was left to be freed (gcp_worth) */
+        uint64_t rec_t, young_t;        /* the end of the last reconcile, and how long the nursery took in it */
         size_t fresh;                   /* bytes in the chunks that the nursery has taken since it was last empty (js_old_size) */
         size_t size_last, goal;         /* in use at the end of the last reconcile; what this one has to come down to before it leaves the rest (gcp_freed) */
         uint64_t free_end;              /* but it ends at this time */
@@ -16998,7 +17000,7 @@ static void y_collect(JSRuntime *rt)
     uint32_t mk_n = 0, nroots;
     YSlotQueue q;
     uint32_t i, j, sp = 0, ns = 0, cells = 0, kb;
-    uint64_t t0 = y_tsc(), t1, t2, used = yn->budget, room = (uint64_t)yn->max * (y_chunk_sz - 64);
+    uint64_t t0 = y_tsc(), t1, t2, used = yn->budget, room = (uint64_t)yn->max * (y_chunk_sz - 64), t = rt->gcp.on ? js_cycles() : 0;
     yn->cnt[0]++;
     for (kb = 0; kb < Y_NCLS; kb++) { YCls *k = &yn->cls[kb]; if (k->cur) { k->cur->bump = k->bump; yn->abytes += (uint64_t)(k->bump - k->run0) / k->stride; } }
     /* The dead old objects (parked at zero, named by no register or stack word: the reconcile frees them next) drop their counted
@@ -17160,6 +17162,8 @@ static void y_collect(JSRuntime *rt)
     rt->gcp.fresh = 0;
     /* It was full and an eighth of it was still in use: the program's objects live longer than it takes to fill, and with more room more of them
        die before they are made old, counted and freed one by one. */
+    if (rt->gcp.on)
+        rt->gcp.young_t = js_cycles() - t;
     if (rt->gcp.on && !y_nursery_fixed)
         y_room_look(rt, used * 2 >= room && ns >= cells / 8);
     else if (used >= room && (ns >= cells / 8 || yn->max < y_nursery_max_init) && yn->max < Y_NURSERY_LIMIT && !y_nursery_fixed)
@@ -17348,12 +17352,13 @@ static void js_drc_put_off(JSRuntime *rt)
     js_drc_rearm_malloc_mark(rt);
 }
 
-static void js_drc_reconcile(JSRuntime *rt)
+/* When the collector works in pieces, what is dead is freed for `cycles` or until enough has been given back (gcp_freed). */
+static void js_drc_reconcile_for(JSRuntime *rt, uint64_t cycles)
 {
     GC_TRACE(rt, GT_RECONCILE);
     uint64_t q0 = y_tsc(), q1, q2, q3;
     if (rt->gcp.on)
-        rt->gcp.deadline = js_cycles() + rt->gcp.slice;
+        rt->gcp.deadline = js_cycles() + cycles;
     if (unlikely(!js_drc_pin(rt))) {
         js_drc_put_off(rt);
         return;
@@ -17387,12 +17392,16 @@ static void js_drc_reconcile(JSRuntime *rt)
 #endif
     js_drc_rearm_malloc_mark(rt);
     if (rt->gcp.on) {
-        rt->gcp.last = js_cycles();
+        rt->gcp.last = rt->gcp.rec_t = js_cycles();
         rt->gcp.size_last = js_old_size(rt);
+        if (!gcp_busy(rt) || rt->gcp.clean == 0 || rt->gcp.size_last < rt->gcp.clean)
+            rt->gcp.clean = rt->gcp.size_last;
     }
     if (unlikely(rt->gc_last || js_gc_last_chance(rt)) && !rt->gcp.ending)
         js_gc_in_one(rt);
 }
+/* One that is due anyway: it does as much as three pieces, for it is a stop in any case and what it empties the nursery for is paid already. */
+static void js_drc_reconcile(JSRuntime *rt) { js_drc_reconcile_for(rt, rt->gcp.slice * 3); }
 
 /* Arm the allocation mark that forces the next safepoint to reconcile: a
    fresh baseline plus at least 4 MB (or 25%) of slack. Called after every

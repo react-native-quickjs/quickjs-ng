@@ -901,7 +901,7 @@ static no_inline void gcp_piece(JSRuntime *rt, uint64_t cycles)
 #endif
     rt->gcp.turn = !rt->gcp.turn;
     if (gcp_busy(rt) || rt->gcp.phase == GCP_T0 || rt->gcp.phase >= GCP_FREE || rt->gcp.phase == GCP_IDLE || (rt->gcp.turn && gcl_want(rt))) {
-        js_drc_reconcile(rt);               /* and gcp_in_reconcile */
+        js_drc_reconcile_for(rt, cycles);       /* and gcp_in_reconcile */
     } else if (likely(js_drc_pin(rt))) {
         t = js_cycles();
         gcp_step(rt);
@@ -1022,16 +1022,38 @@ int JS_SetGCPieces(JSRuntime *rt, int us)
 #endif
 }
 
+/* What only a reconcile can do is worth one now. It empties the nursery, and what had no time to die there is made old: so not in the middle of its time,
+   unless nothing has happened for a tenth of a second or the heap has grown by an eighth since nothing was left to be freed. */
+static bool gcp_worth(JSRuntime *rt)
+{
+    YNursery *yn = rt->nursery;
+
+    return yn == NULL || yn->budget <= (uint64_t)yn->max * (y_chunk_sz - 64) / 16 || js_cycles() - rt->gcp.rec_t > 300000000 ||
+        js_old_size(rt) > rt->gcp.clean + max_int64(rt->gcp.clean / 8, 2 << 20);
+}
+/* The nursery is nearly full and there is time to empty it: later that would be done in the middle of something, with more in use. */
+static bool gcp_ripe(JSRuntime *rt, uint64_t left)
+{
+    YNursery *yn = rt->nursery;
+
+    return yn != NULL && yn->budget >= (uint64_t)yn->max * (y_chunk_sz - 64) / 4 * 3 && left > rt->gcp.young_t;
+}
+
 bool JS_RunGCPieces(JSRuntime *rt, int us)
 {
     uint64_t end = js_cycles() + (uint64_t)us * 3000;
 
-    while ((rt->gcp.more || gcw_wants(rt)) && gcp_quiet(rt)) {
+    while (rt->gcp.on && gcp_quiet(rt)) {
         uint64_t t = js_cycles();
 
         if (t >= end)
             break;
-        gcp_piece(rt, min_int64(end - t, rt->gcp.slice));
+        if (gcp_ripe(rt, end - t))
+            js_drc_reconcile_for(rt, min_int64(end - t, rt->gcp.slice));
+        else if ((rt->gcp.more || gcw_wants(rt)) && (rt->gcp.phase != GCP_IDLE || gcw_open(rt) || gcp_worth(rt)))
+            gcp_piece(rt, min_int64(end - t, rt->gcp.slice));
+        else
+            return false;
     }
     return rt->gcp.more;
 }
