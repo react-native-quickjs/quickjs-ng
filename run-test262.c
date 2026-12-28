@@ -577,6 +577,7 @@ static void init_thread_local_storage(ThreadLocalStorage *p)
     js_mutex_init(&p->report_mutex);
     init_list_head(&p->report_list);
     p->async_done = 0;
+    p->rejections = NULL;
 }
 
 typedef struct {
