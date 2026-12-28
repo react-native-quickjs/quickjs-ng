@@ -1787,6 +1787,22 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
     return 1;
 }
 
+/* What was seen at one call. */
+static void take_targets(JSContext *ctx, JSJitJob *job, const JSJitCall *c, JJCall *o, int ctor)
+{
+    int k;
+
+    o->n = c->n;
+    o->list = c->list;
+    /* several are only told apart by their bytecode */
+    for (k = 0; k < o->n && o->n > 1 && o->n != JC_MANY; k++)
+        if (c->t[k].bc == NULL)
+            o->n = JC_MANY;
+    for (k = 0; k < o->n && o->n != JC_MANY; k++)
+        if (!take_callee(ctx, job, &c->t[k], ctor, &o->t[k]))
+            o->n = JC_MANY;
+}
+
 static void take_calls(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf)
 {
     const JJLayout *lay = &job->lay;
@@ -1805,7 +1821,6 @@ static void take_calls(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *j
             int op = fn->code[pc];
             const JSJitCall *c;
             JJCall *o;
-            int k;
 
             if (op != ROP_call && op != ROP_call_method && op != ROP_construct && op != ROP_tail_call && op != ROP_tail_call_method &&
                 op != ROP_apply_arguments && op != ROP_init_fields && op != ROP_apply && op != ROP_init_ctor)
@@ -1821,14 +1836,16 @@ static void take_calls(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *j
             o->pc = pc;
             if (c == NULL)
                 continue;
-            o->n = c->n;
-            /* several are only told apart by their bytecode */
-            for (k = 0; k < o->n && o->n > 1 && o->n != JC_MANY; k++)
-                if (c->t[k].bc == NULL)
-                    o->n = JC_MANY;
-            for (k = 0; k < o->n && o->n != JC_MANY; k++)
-                if (!take_callee(ctx, job, &c->t[k], op == ROP_construct || op == ROP_init_ctor || (op == ROP_apply && (fn->code[pc + lay->opsize[ROP_apply] - 2] | fn->code[pc + lay->opsize[ROP_apply] - 1]) != 0), &o->t[k]))
-                    o->n = JC_MANY;
+            take_targets(ctx, job, c, o, op == ROP_construct || op == ROP_init_ctor || (op == ROP_apply && (fn->code[pc + lay->opsize[ROP_apply] - 2] | fn->code[pc + lay->opsize[ROP_apply] - 1]) != 0));
+            if (o->n == 1 && o->t[0].kind == JC_NATIVE && !(fn->flags & JFN_AOT) && (c = jit_find_call(jf, JIT_GIVEN_AT(pc))) != NULL) {
+                JJCall *g = jj_alloc(&job->in.arena, sizeof(*g));
+
+                if (g == NULL)
+                    return;
+                g->pc = pc;
+                take_targets(ctx, job, c, g, 0);
+                o->t[0].given = g;
+            }
         }
     }
 }

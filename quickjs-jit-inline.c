@@ -1169,6 +1169,8 @@ static uint32_t self_hosted(JB *jb, const JJCallee *t, uint32_t thisv, uint32_t 
     return inline_call(jb, t->selffn, jb_obj(jb, jb_const(jb, (uint64_t)(uintptr_t)t->selfobj)), thisv, a, argc, dst, 0, JN_NONE, NULL);
 }
 
+static uint32_t call_seen(JB *jb, const JJCall *cf, uint32_t callee, uint32_t thisv, uint32_t *args, int argc, int dst, int ctor);
+
 /* f(...) with `th` as `this`, where f itself is an argument of a call: JN_NONE when nothing is known about it. extra: the bytecode of what it was
    so far, or NULL. */
 static uint32_t given_function(JB *jb, const void *extra, uint32_t f, uint32_t th, uint32_t *args, int argc, int dst)
@@ -1200,6 +1202,8 @@ static uint32_t function_call(JB *jb, const JJCallee *t, uint32_t callee, uint32
         args++;
         argc--;
     }
+    if (t->given != NULL && !(t->own && argc == 1))
+        return call_seen(jb, t->given, f, th, args, argc, dst, 0);
     if ((r = given_function(jb, t->extra, f, th, args, argc, dst)) != JN_NONE)
         return r;
     if (t->own && argc == 1) {
@@ -1224,7 +1228,32 @@ static int listed_args(JB *jb, uint32_t list, uint32_t *a, int room)
     return (int)v->n;
 }
 
-/* Reflect.apply(f, th, list) or f.apply(th, list): the call of f, if the list only exists for it; else JN_NONE. */
+/* The same for a list that is in memory, a plain array that always had so many elements: they are read before anything runs. */
+static int kept_args(JB *jb, const JJCall *seen, uint32_t list, uint32_t *a)
+{
+    uint32_t c, el;
+    int i, n = seen->list - 1;
+
+    list = jb_res(jb, list);
+    if (seen->list == 0 || seen->list == 255 || n > JJ_MAX_CALL_ARGS || jb->effect || (jb->inst->fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE | JF_BOUNDS)) ||
+        jb_virt(jb, list) != NULL || !(jj_at(jb->g, list)->type & JT_OBJ))
+        return -1;
+    list = jb_obj(jb, jb_tag(jb, list));
+    if (jb->dead || jb->g->failed)
+        return 0;
+    jb_check(jb, J_CHECK_ARR, R_NONE, 0, list, JN_NONE, 0, JX_BOUNDS);
+    jb_check(jb, J_CHECK_END, R_NONE, 0, list, JN_NONE, 0, JX_BOUNDS);
+    c = jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, list, JN_NONE, JN_NONE, 0);
+    jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, c, jb_i32(jb, n + 1), 0, JX_BOUNDS);
+    if (n != 0)
+        jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, jb_i32(jb, n - 1), c, 0, JX_BOUNDS);
+    el = jb_node(jb, J_LOAD_ELEMS, R_PTR, 0, list, JN_NONE, JN_NONE, 0);
+    for (i = 0; i < n && !jb->dead; i++)
+        a[i] = jb_check3(jb, J_LOAD_ELEM, R_TAG, JT_ANY, el, jb_i32(jb, i), list, 0, JX_BOUNDS);
+    return n;
+}
+
+/* Reflect.apply(f, th, list) or f.apply(th, list): the call of f, if the elements of the list are known here; else JN_NONE. */
 static uint32_t function_apply(JB *jb, const JJCallee *t, uint32_t thisv, const uint32_t *args, int argc, int dst)
 {
     uint32_t a[JJ_MAX_CALL_ARGS], f = thisv, th, r;
@@ -1239,9 +1268,13 @@ static uint32_t function_apply(JB *jb, const JJCallee *t, uint32_t thisv, const 
     }
     if (!(jj_at(jb->g, f)->type & JT_OBJ) || (jb_virt(jb, f) != NULL && jb_vfunc_of(jb, f) == NULL))
         return JN_NONE;
-    if (argc > 1 && (n = listed_args(jb, args[1], a, JJ_MAX_CALL_ARGS)) < 0)
+    if (argc > 1 && (n = listed_args(jb, args[1], a, JJ_MAX_CALL_ARGS)) < 0 && (t->given == NULL || (n = kept_args(jb, t->given, args[1], a)) < 0))
         return JN_NONE;
+    if (jb->dead || jb->g->failed)
+        return f;
     th = argc > 0 ? args[0] : jb_undef(jb);
+    if (t->given != NULL)
+        return call_seen(jb, t->given, f, th, a, n, dst, 0);
     if ((r = given_function(jb, t->extra, f, th, a, n, dst)) != JN_NONE)
         return r;
     return window_call(jb, JH_CALL, f, th, a, n);
@@ -1358,16 +1391,23 @@ static uint32_t super_call(JB *jb, uint32_t callee, uint32_t nt, uint32_t *args,
 
 uint32_t jb_do_call(JB *jb, uint32_t callee, uint32_t thisv, uint32_t *args, int argc, int dst, int ctor)
 {
+    /* `new C()` names C twice; anything else (super, Reflect) is not a plain construct */
+    if (ctor && callee != thisv)
+        return super_call(jb, callee, thisv, args, argc, dst);
+    return call_seen(jb, call_feedback(jb->inst->fn, jb->pc), callee, thisv, args, argc, dst, ctor);
+}
+
+/* The call of `callee`, where those of `cf` were called so far; NULL: nothing is known. */
+static uint32_t call_seen(JB *jb, const JJCall *cf, uint32_t callee, uint32_t thisv, uint32_t *args, int argc, int dst, int ctor)
+{
     JGraph *g = jb->g;
     JJFn *fn = jb->inst->fn;
-    const JJCall *cf = call_feedback(fn, jb->pc);
     const JJCallee *t;
     int fb = fn->fb[jb->pc], generic = ctor ? JH_CONSTRUCT : JH_CALL, i, nt;
     const void *kbc;
 
-    /* `new C()` names C twice; anything else (super, Reflect) is not a plain construct */
-    if (ctor && callee != thisv)
-        return super_call(jb, callee, thisv, args, argc, dst);
+    if (cf != NULL)
+        *(uint8_t *)(uintptr_t)&cf->used = JU_ANY;
     /* a function made here, or handed in by the code around an inlined one */
     kbc = known_bc(jb, callee);
     nt = cf != NULL && cf->n != JC_MANY ? cf->n : 0;

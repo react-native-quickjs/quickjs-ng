@@ -777,6 +777,18 @@ static int im_prune_callee(JSImSave *K, JJCallee *t)
     return 1;
 }
 
+/* The targets of a call: all of them can be made sure of, or none is told apart. */
+static void im_prune_call(JSImSave *K, JJCall *c)
+{
+    int j;
+
+    for (j = 0; j < c->n && c->n != JC_MANY; j++)
+        if (!c->used || !im_prune_callee(K, &c->t[j])) {
+            K->ndrop += c->used;
+            c->n = JC_MANY;
+        }
+}
+
 /* Take out of the job's input what the code would rely on and the file cannot say. 0: there is nothing to be made of this function. */
 static int im_prune(JSImSave *K)
 {
@@ -858,13 +870,9 @@ static int im_prune(JSImSave *K)
         }
         f->naccs = n;
         for (k = 0; k < f->ncalls; k++) {
-            JJCall *c = &f->calls[k];
-
-            for (j = 0; j < c->n && c->n != JC_MANY; j++)
-                if (!c->used || !im_prune_callee(K, &c->t[j])) {
-                    K->ndrop += c->used;
-                    c->n = JC_MANY;
-                }
+            im_prune_call(K, &f->calls[k]);
+            if (f->calls[k].n == 1 && f->calls[k].t[0].given != NULL)
+                im_prune_call(K, (JJCall *)(uintptr_t)f->calls[k].t[0].given);
         }
         for (k = 0; k < f->ntmpl; k++)
             if (f->tmused == NULL || !f->tmused[k] || im_shape_no(K, f->tmpl[k]) == 0)
@@ -953,20 +961,27 @@ static int im_put_value(JSImSave *K, uint64_t v, uint32_t kind)
     return im_u(&K->rec, IM_WIDE << 2 | IV_NUM) && im_put(&K->rec, &v, 8);
 }
 
+static void im_name_targets(JSImSave *K, const JJCall *c)
+{
+    uint32_t j, no;
+
+    for (j = 0; j < c->n && c->n != JC_MANY; j++)
+        if (c->t[j].kind == JC_NATIVE && (no = im_find(K, (uint64_t)(uintptr_t)c->t[j].obj)) != 0)
+            im_name(K, c->t[j].cfn, IE_CFN, 0, no, 0, 1);
+}
+
 /* The names of what the code may mention without having been asked about it in im_prune. */
 static void im_more_names(JSImSave *K)
 {
     const JJInput *in = &K->job->in;
-    uint32_t i, k, j, no;
+    uint32_t i, k;
 
     for (i = 0; i < in->nfns; i++)
-        for (k = 0; k < in->fns[i].ncalls; k++)
-            for (j = 0; j < in->fns[i].calls[k].n && in->fns[i].calls[k].n != JC_MANY; j++) {
-                const JJCallee *t = &in->fns[i].calls[k].t[j];
-
-                if (t->kind == JC_NATIVE && (no = im_find(K, (uint64_t)(uintptr_t)t->obj)) != 0)
-                    im_name(K, t->cfn, IE_CFN, 0, no, 0, 1);
-            }
+        for (k = 0; k < in->fns[i].ncalls; k++) {
+            im_name_targets(K, &in->fns[i].calls[k]);
+            if (in->fns[i].calls[k].n == 1 && in->fns[i].calls[k].t[0].given != NULL)
+                im_name_targets(K, in->fns[i].calls[k].t[0].given);
+        }
 }
 
 #if QJS_JIT_DEBUG
