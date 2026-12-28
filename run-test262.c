@@ -69,6 +69,7 @@ typedef struct {
     /* list of AgentReport.link */
     struct list_head report_list;
     int async_done;
+    struct Rejection *rejections;       /* see track_rejection */
 } ThreadLocalStorage;
 
 typedef struct namelist_t {
@@ -1332,6 +1333,64 @@ int longest_match(const char *str, const char *find, int pos, int *ppos, int lin
     return maxlen;
 }
 
+/* The promises of an own test that are rejected with nobody to handle it. One that is left when the test is over makes it fail: that is how a failure in
+   an async function shows. */
+typedef struct Rejection {
+    struct Rejection *next;
+    JSValue promise, reason;
+} Rejection;
+
+static void track_rejection(JSContext *ctx, JSValueConst promise, JSValueConst reason, bool is_handled, void *opaque)
+{
+    ThreadLocalStorage *tls = opaque;
+    Rejection **pr = &tls->rejections, *r;
+
+    for (; (r = *pr) != NULL; pr = &r->next)
+        if (JS_IsStrictEqual(ctx, r->promise, promise))
+            break;
+    if (is_handled) {
+        if (r != NULL) {
+            *pr = r->next;
+            JS_FreeValue(ctx, r->promise);
+            JS_FreeValue(ctx, r->reason);
+            free(r);
+        }
+    } else if (r == NULL && (r = malloc(sizeof(*r))) != NULL) {
+        r->promise = JS_DupValue(ctx, promise);
+        r->reason = JS_DupValue(ctx, reason);
+        r->next = NULL;
+        *pr = r;
+    }
+}
+
+/* Whether there were any; tells the first one if `filename` is not NULL. */
+static bool free_rejections(JSContext *ctx, const char *filename)
+{
+    ThreadLocalStorage *tls = JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
+    Rejection *r = tls->rejections, *next;
+    bool any = r != NULL;
+
+    JS_SetHostPromiseRejectionTracker(JS_GetRuntime(ctx), NULL, NULL);
+    tls->rejections = NULL;
+    if (any && filename != NULL) {
+        JSValue stack = JS_IsError(r->reason) ? JS_GetPropertyStr(ctx, r->reason, "stack") : JS_UNDEFINED;
+        const char *msg = JS_ToCString(ctx, r->reason), *at = JS_IsString(stack) ? JS_ToCString(ctx, stack) : NULL;
+
+        fprintf(error_out, "%s: unhandled rejection: %s\n%s", filename, msg ? msg : "?", at ? at : "");
+        atomic_inc(&new_errors);
+        JS_FreeCString(ctx, msg);
+        JS_FreeCString(ctx, at);
+        JS_FreeValue(ctx, stack);
+    }
+    for (; r != NULL; r = next) {
+        next = r->next;
+        JS_FreeValue(ctx, r->promise);
+        JS_FreeValue(ctx, r->reason);
+        free(r);
+    }
+    return any;
+}
+
 static int eval_buf(JSContext *ctx, const char *buf, size_t buf_len,
                     const char *filename, int is_test, int is_negative,
                     const char *error_type, int eval_flags, int is_async,
@@ -1538,9 +1597,13 @@ static int eval_buf(JSContext *ctx, const char *buf, size_t buf_len,
     }
 
     if (local) {
+        const bool failed = ret != 0;
+
         ret = js_std_loop(ctx);
         if (ret)
             js_std_dump_error(ctx);
+        else if (is_test && free_rejections(ctx, is_negative || failed ? NULL : filename) && !is_negative)
+            ret = -1;
     }
 
     JS_FreeCString(ctx, error_name);
@@ -1779,6 +1842,8 @@ int run_test_buf(ThreadLocalStorage *tls, const char *filename, char *harness,
 
     if (track_promise_rejections)
         JS_SetHostPromiseRejectionTracker(rt, js_std_promise_rejection_tracker, NULL);
+    else if (local)
+        JS_SetHostPromiseRejectionTracker(rt, track_rejection, tls);
 
     add_helpers(ctx);
 
@@ -1811,6 +1876,8 @@ int run_test_buf(ThreadLocalStorage *tls, const char *filename, char *harness,
         update_stats(rt, filename);
     }
     js_agent_free(ctx);
+    if (tls->rejections != NULL)
+        free_rejections(ctx, NULL);
     JS_FreeContext(ctx);
     js_std_free_handlers(rt);
     JS_FreeRuntime(rt);
