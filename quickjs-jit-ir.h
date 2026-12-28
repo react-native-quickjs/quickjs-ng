@@ -1162,6 +1162,9 @@ int jj_decode(const JJLayout *lay, const uint8_t *code, uint32_t len, uint32_t p
 #define JJ_JOIN_MAX 16              /* pieces of a string made at once */
 
 /* Does the call pass its operands behind the first two in memory: helper(ctx, in0, in1, window, count)? */
+/* A call from compiled code of a function that is given fewer arguments than it declares fills them up itself to this many. */
+#define JJ_PAD_ARGS 4
+
 static inline int jj_windowed(const JNode *n)
 {
     return n->op == J_CALL_W || n->op == J_CALL_D || (n->op == J_CALL_A && (n->aux == JH_NEW_FILLED || n->aux == JH_ARRAY_FROM || n->aux == JH_ARGS_FROM || n->aux == JH_CLOSURE)) ||

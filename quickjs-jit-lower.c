@@ -2203,9 +2203,9 @@ static void emit_call(L *l, uint32_t n)
         ja_bind(A, slow);
     }
     if (x->op == J_CALL_D && !l->small && !own) {
-        /* any function with code that is not given too few arguments is entered from here */
+        /* any function with code that does not count its arguments is entered from here */
         const JJLayout *lay = l->lay;
-        uint32_t slow = ja_label(A);
+        uint32_t slow = ja_label(A), given = cnt - 2, pad = given < JJ_PAD_ARGS ? ja_label(A) : slow, full = ja_label(A);
 
         done = ja_label(A);
         if (jj_at(l->g, in[0])->type & ~JT_OBJ) {
@@ -2222,8 +2222,9 @@ static void emit_call(L *l, uint32_t n)
         ja_cmpi(A, 1, JR_S1, 0);
         ja_jcc(A, JCC_EQ, slow);
         ja_ld(A, JSZ_16, JR_S1, JR_S0, lay->off_bc_nargs);
-        ja_cmpi(A, 0, JR_S1, (int32_t)(cnt - 2));
-        ja_jcc(A, JCC_A, slow);
+        ja_cmpi(A, 0, JR_S1, (int32_t)given);
+        ja_jcc(A, JCC_A, pad);
+        ja_bind(A, full);
         ja_ld(A, JSZ_64, JR_S1, JR_S0, lay->off_bc_realm);
         ja_cmp(A, 1, JR_S1, JR_CTX);
         ja_jcc(A, JCC_NE, slow);
@@ -2231,6 +2232,16 @@ static void emit_call(L *l, uint32_t n)
         ja_mov(A, arg_regs[1], arg_regs[2]);
         ja_call_mem(A, JR_S0, lay->off_bc_jitany);
         ja_jmp(A, done);
+        if (given < JJ_PAD_ARGS) {
+            /* the area for arguments always has room for them */
+            ja_bind(A, pad);
+            ja_cmpi(A, 0, JR_S1, JJ_PAD_ARGS);
+            ja_jcc(A, JCC_A, slow);
+            ja_movi(A, JR_S1, JJ_UNDEFINED);
+            for (k = given; k < JJ_PAD_ARGS; k++)
+                ja_st(A, JSZ_64, JR_S1, JR_SP, 8 * (int32_t)k);
+            ja_jmp(A, full);
+        }
         ja_bind(A, slow);
     }
     if (x->op == J_CALL_JIT) {

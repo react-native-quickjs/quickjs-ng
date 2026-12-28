@@ -294,6 +294,8 @@ static int allocate(JGraph *g, JAlloc *al)
             if (jj_windowed(n) || n->op == J_CALL_JIT || n->op == J_CALL_N || n->op == J_CALL_F) {
                 uint32_t w = n->in[1] - 2 + (n->op == J_CALL_N || n->op == J_CALL_F ? ((uint32_t)g->lay->frame_size + 7) / 8 : 0);
 
+                if (n->op == J_CALL_D && w < JJ_PAD_ARGS)
+                    w = JJ_PAD_ARGS;
                 if (w > out)
                     out = w;
             }
