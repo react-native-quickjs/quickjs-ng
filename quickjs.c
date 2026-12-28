@@ -5284,7 +5284,8 @@ static size_t js_arena_usable_size(JSRuntime *rt, const void *ptr)
     }
 }
 
-static void *js_arena_realloc(JSRuntime *rt, void *ptr, size_t size)
+/* Inlined where every block that grows passes, although the allocation profile calls it as well. */
+static inline __attribute__((always_inline)) void *js_arena_realloc(JSRuntime *rt, void *ptr, size_t size)
 {
     JSMallocBlockHeader *b;
 
