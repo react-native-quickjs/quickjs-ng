@@ -4,6 +4,7 @@ project(quickjs LANGUAGES C)
 
 include(CheckCCompilerFlag)
 include(GNUInstallDirs)
+include("${CMAKE_CURRENT_SOURCE_DIR}/ccache.cmake")
 
 set(CMAKE_C_VISIBILITY_PRESET hidden)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -320,6 +321,15 @@ if(QJS_EMBED)
     target_compile_definitions(qjs PUBLIC QJS_EMBED=1 QJS_REGVM=1 QJS_NAN_BOXING64=1)
 endif()
 target_compile_definitions(qjs PRIVATE ${qjs_defines})
+# The stack interpreter jumps from each instruction straight to the next one. Clang 19, and what Apple made of it, let all instructions share one jump unless they
+# are told that so many copies are meant: that is about 5 % slower. Later versions know such a jump. The register VM has a function for each instruction.
+if(NOT QJS_EMBED AND NOT QJS_SMALL AND NOT "${CMAKE_C_FLAGS}" MATCHES "QJS_REGVM=1" AND
+   (CMAKE_C_COMPILER_ID STREQUAL "AppleClang" OR (CMAKE_C_COMPILER_ID STREQUAL "Clang" AND CMAKE_C_COMPILER_VERSION MATCHES "^19[.]")))
+    check_c_compiler_flag("-mllvm -tail-dup-pred-size=5000" QJS_HAVE_TAIL_DUP_SIZE)
+    if(QJS_HAVE_TAIL_DUP_SIZE)
+        target_compile_options(qjs PRIVATE "SHELL:-mllvm -tail-dup-pred-size=5000" "SHELL:-mllvm -tail-dup-succ-size=5000")
+    endif()
+endif()
 if(QJS_SMALL)
     if(MSVC)
         target_compile_options(qjs PRIVATE $<$<NOT:$<CONFIG:Debug>>:/O1>)

@@ -663,8 +663,13 @@ static void modules(void)
 
 /* ---- errors ---- */
 
+/* The host looks at the stack in the middle of a loop, at the next place where the program can be interrupted. */
+static void on_look(JSContext *c, void *opaque) { JS_FreeValue(c, run(c, "look()")); }
+static void cb_look(const QJSHostCall *info) { JS_RequestInterrupt(rt, on_look, NULL); info->implicit[0] = JS_UNDEFINED; }
+
 static void errors(void)
 {
+    static QJSHostFn looks = { .cb = cb_look };
     QJSSource s = source("function Foo() { this.bar() }\nFoo.prototype.bar = function bar() { null.x }\nvar e; try { new Foo() } catch (x) { e = x }\ne.stack");
     JSValue name = JS_NewString(ctx, "file.js"), f;
 
@@ -679,6 +684,14 @@ static void errors(void)
     RUN("try { missing } catch (e) { e.name + ': ' + e.message }", "ReferenceError: missing is not defined");
     RUN("Error.prepareStackTrace = (e, sites) => sites.map((c) => c.getFunctionName() + ':' + c.getLineNumber()).join(); (function here() { return new Error().stack })()", "here:1,null:1");
     RUN("delete Error.prepareStackTrace; Error.stackTraceLimit = 1; const kept = (function a() { return new Error('x').stack.split('\\n').length })(); Error.stackTraceLimit = 10; kept", "2");
+    /* compiled code makes neither object; the stack names the class of the one whose method runs */
+    global("interrupt", make_fn(&looks, "interrupt", 0));
+    RUN("class Other { constructor(x) { this.y = x } }"
+        "class Sum { constructor(x) { this.n = x } add(x, k) { const o = new Other(x); for (let i = 0; i < k; i++) this.n += o.y & i; return this.n } }"
+        "const seen = new Set();"
+        "function look() { const l = new Error().stack.split('\\n').find((l) => l.includes('add')); if (l) seen.add(l.trim().split(' ')[1]) }"
+        "for (let i = 0; i < 20000; i++) { if ((i & 7) === 0) interrupt(); new Sum(i).add(i, 300) }"
+        "[...seen].join()", "Sum.add");
     JS_FreeValue(ctx, name);
 }
 
@@ -688,6 +701,89 @@ static int lazies;
 static JSValue make_lazy(JSContext *c, JSValueConst obj, JSAtom name, JSValueConst data, void *opaque) { lazies++; return JS_DupValue(c, data); }
 static JSValue native_get(JSContext *c, JSValueConst obj, JSAtom name, JSValueConst data, void *opaque) { return JS_NewInt32(c, *(int *)opaque); }
 static int native_set(JSContext *c, JSValueConst obj, JSAtom name, JSValueConst value, JSValueConst data, void *opaque) { JS_ToInt32(c, opaque, value); return 1; }
+
+/* To a program, a property that reads and writes through functions of the host is data: what a definition leaves out stays as it is. */
+static void host_data(void)
+{
+    static const int all = JS_PROP_C_W_E;
+    JSAtom y = JS_NewAtom(ctx, "y"), z = JS_NewAtom(ctx, "z"), w = JS_NewAtom(ctx, "w"), n = JS_NewAtom(ctx, "n");
+    int ny = 1, nz = 2, nw = 3, nn = 4;
+    JSValue o = JS_NewObject(ctx);
+
+    JS_FreeValue(ctx, run(ctx, "'use strict'; var D = k => { const d = Object.getOwnPropertyDescriptor(data, k); return d.get ? 'accessor' : String(d.value) + (d.writable ? 'w' : '-') +"
+                               "(d.enumerable ? 'e' : '-') + (d.configurable ? 'c' : '-'); };"
+                               "var def = (k, d) => Reflect.defineProperty(data, k, d);"
+                               "var put = (o, k, v) => { 'use strict'; try { o[k] = v; return 'set'; } catch (e) { return e.name; } };"));
+    global("data", JS_DupValue(ctx, o));
+#define HOST_DATA(name, set, room, flags) CHECK(JS_DefineNativeDataProperty(ctx, o, name, native_get, set, JS_UNDEFINED, &room, flags) >= 0)
+    HOST_DATA(y, native_set, ny, all);
+
+    /* only the attributes change: the host's functions stay */
+    RUN("[def('y', { writable: false }), D('y'), put(data, 'y', 5), D('y')].join()", "true,1-ec,TypeError,1-ec");
+    ny = 11;
+    RUN("[data.y, def('y', { writable: true }), D('y'), put(data, 'y', 12), D('y')].join()", "11,true,11wec,set,12wec");
+    CHECK(ny == 12);
+    RUN("[def('y', { enumerable: false }), D('y'), def('y', { writable: true }), D('y')].join()", "true,12w-c,true,12w-c");
+
+    /* a value goes to the host, also when a program cannot assign to it */
+    RUN("[def('y', { value: 13 }), D('y')].join()", "true,13w-c");
+    CHECK(ny == 13);
+    RUN("[def('y', { value: 14, writable: false, enumerable: true }), D('y'), def('y', { value: 15 }), D('y')].join()", "true,14-ec,true,15-ec");
+    CHECK(ny == 15);
+
+    /* one that is not configurable can still become read-only, and nothing else then */
+    RUN("[def('y', { writable: true, configurable: false }), def('y', { value: 16 }), D('y'), def('y', { enumerable: false }), def('y', { get() {} })].join()", "true,true,16we-,false,false");
+    CHECK(ny == 16);
+    RUN("[def('y', { writable: false }), D('y'), def('y', { writable: true }), def('y', { value: 17 }), def('y', { value: 16 }), def('y', {}), D('y')].join()",
+        "true,16-e-,false,false,true,true,16-e-");
+    CHECK(ny == 16);
+
+    /* without a function for the value it becomes ordinary data, as it was */
+    HOST_DATA(z, NULL, nz, all);
+    RUN("[def('z', { value: 21 }), D('z')].join()", "true,21wec");
+    nz = 22;
+    RUN("data.z", "21");
+    HOST_DATA(w, NULL, nw, JS_PROP_WRITABLE);
+    RUN("[D('w'), put(data, 'w', 31), D('w'), put(data, 'w', 32), D('w')].join()", "3w--,set,31w--,set,32w--");
+    CHECK(nw == 3);
+
+    /* an object that inherits it gets a property of its own */
+    HOST_DATA(z, native_set, nz, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    RUN("var heir = Object.create(data); [put(heir, 'z', 'mine'), JSON.stringify(Object.getOwnPropertyDescriptor(heir, 'z')), D('z')].join()",
+        "set,{\"value\":\"mine\",\"writable\":true,\"enumerable\":true,\"configurable\":true},22w-c");
+    RUN("var own = { __proto__: data, put(v) { 'use strict'; try { super.z = v; return 'set'; } catch (e) { return e.name; } } };"
+        "[own.put(5), own.z, Object.defineProperty(own, 'z', { writable: false }).put(6), own.z, Object.defineProperty(own, 'z', { get() { return 7; } }).put(8), own.z, D('z')].join()",
+        "set,5,TypeError,5,TypeError,7,22w-c");
+    RUN("[def('z', { writable: false }), put(Object.create(data), 'z', 1), D('z')].join()", "true,TypeError,22--c");
+    CHECK(nz == 22);
+
+    /* an accessor of the program has nothing of it */
+    RUN("[def('z', { get() { return 'got'; } }), D('z'), typeof Object.getOwnPropertyDescriptor(data, 'z').set, data.z].join()", "true,accessor,undefined,got");
+
+    /* a frozen object: the host goes on giving the values */
+    HOST_DATA(n, native_set, nn, JS_PROP_WRITABLE | JS_PROP_ENUMERABLE);
+    HOST_DATA(z, native_set, nz, all);
+    CHECK(JS_FreezeObject(ctx, o) == true);
+    nn = 41;
+    nz = 23;
+    RUN("[D('n'), D('z'), D('y'), Object.isFrozen(data), put(data, 'n', 1), put(data, 'z', 1), data.n, data.z].join()", "41-e-,23-e-,16-e-,true,TypeError,TypeError,41,23");
+    CHECK(nn == 41 && nz == 23);
+    JS_FreeValue(ctx, o);
+
+    /* the same for an object of which nothing else is special: it is frozen by its shape */
+    o = JS_NewObject(ctx);
+    global("data", JS_DupValue(ctx, o));
+    HOST_DATA(y, native_set, ny, all);
+    RUN("[Object.isSealed(Object.seal(data)), Object.isFrozen(data), D('y'), put(data, 'y', 18)].join()", "true,false,16we-,set");
+    RUN("[Object.isFrozen(Object.freeze(data)), D('y'), put(data, 'y', 19)].join()", "true,18-e-,TypeError");
+    CHECK(ny == 18);
+#undef HOST_DATA
+    JS_FreeValue(ctx, o);
+    JS_FreeAtom(ctx, y);
+    JS_FreeAtom(ctx, z);
+    JS_FreeAtom(ctx, w);
+    JS_FreeAtom(ctx, n);
+}
 
 static void values(void)
 {
@@ -869,7 +965,7 @@ int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } parts[] = {
         { "objects", objects }, { "functions", functions }, { "interceptors", interceptors }, { "jobs", jobs }, { "contexts", contexts },
-        { "threads", threads }, { "memory", memory }, { "scripts", scripts }, { "modules", modules }, { "errors", errors }, { "values", values },
+        { "threads", threads }, { "memory", memory }, { "scripts", scripts }, { "modules", modules }, { "errors", errors }, { "values", values }, { "host-data", host_data },
     };
     const char *only = getenv("QJS_EMBED_TEST");
     int i;
