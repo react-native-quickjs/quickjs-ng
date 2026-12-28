@@ -1343,6 +1343,30 @@ TEST_F(CDPTest, AMistakeInJSONHasItsPlaceInTheText) {
 }
 #endif
 
+// The text about an exception has only what its properties hold, and nothing that a getter of the program returns.
+TEST_F(CDPTest, TheTextOfAnExceptionHasNothingFromAGetter) {
+  QJSCDPSession *s = qjs_cdp_connect(agent_, 0, this, nullptr, true);
+  ASSERT_NE(s, nullptr);
+  auto ask = [&](const std::string &message) {
+    sent_.clear();
+    qjs_cdp_dispatch(s, message.c_str(), message.size());
+    return find(R"J("id":5)J");
+  };
+  auto text_of = [&](const std::string &body) {
+    const std::string made = ask(R"J({"id":5,"method":"Runtime.evaluate","params":{"expression":"(() => { const e = new Error('b'); )J" + body + R"J( return e; })()"}})J");
+    const std::string answer = ask(R"J({"id":5,"method":"Runtime.getExceptionDetails","params":{"errorObjectId":")J" + objectId(made) + "\"}}");
+    const size_t at = answer.find("\"text\":\"");
+    return at == std::string::npos ? answer : answer.substr(at + 8, answer.find('"', at + 8) - at - 8);
+  };
+  EXPECT_EQ(text_of(""), "Error: b");
+  EXPECT_EQ(text_of("e.name = 'N';"), "N: b");
+  EXPECT_EQ(text_of("e.message = '';"), "Error");
+  EXPECT_EQ(text_of("e.name = 7;"), "b");
+  EXPECT_EQ(text_of("Object.defineProperty(e, 'message', {get() { return 'g'; }});"), "Error");
+  EXPECT_EQ(text_of("Object.setPrototypeOf(e, {get name() { return 'G'; }});"), "b");
+  qjs_cdp_disconnect(s);
+}
+
 TEST_F(CDPWaitTest, AStaticBlockIsOneFrame) {
   run("new class { static a = 1; static { debugger; } }; 7", "block.js");
   const std::string paused = find("Debugger.paused");
