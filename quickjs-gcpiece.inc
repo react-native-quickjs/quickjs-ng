@@ -1093,6 +1093,7 @@ static void gcp_full(JSRuntime *rt)
         gcp_start(rt);
     rt->gc_pending = false;
     rt->malloc_gc_threshold = size + (step < GC_MIN_STEP ? GC_MIN_STEP : step);
+    js_gc_near_limit(rt, size);
 }
 
 /* Is it time for the next search? When the heap has grown by half since the end of the last one, and the searches have had less than a sixteenth of the
@@ -1190,6 +1191,7 @@ int JS_SetGCPieces(JSRuntime *rt, int us)
     }
     rt->gcp.on = us != 0;
     rt->gcp.slice = (uint64_t)us * 3000;
+    js_gc_near_limit(rt, rt->malloc_state.malloc_size);
     return 0;
 #else
     return -1;

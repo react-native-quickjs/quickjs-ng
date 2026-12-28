@@ -2652,8 +2652,6 @@ int JS_SetGCReader(JSRuntime *rt, int grow)
         return -1;
     }
 #ifdef QJS_GC_TRACE
-    if (js_env("QJS_GC_NOHOOK"))
-        gc_nohook = atoi(js_env("QJS_GC_NOHOOK"));
     if (js_env("QJS_GC_STATS")) {
         gc_stat_init();
         gcw_last = rt;

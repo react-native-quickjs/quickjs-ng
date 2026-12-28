@@ -44,5 +44,6 @@ const AT = { restore: RESTORE, free: FREE, end: SHAPES }[when];
         await null;
     }
     for (let i = 0; i < 50; i++) await null;
-    print(bad ? `FAIL: ${bad} jobs got something else` : hits ? `ok, in time ${hits} times, jobs ${called}` : 'FAIL: never in time');
-})().catch(e => print('FAIL', e));
+    if (bad) throw Error(bad + ' jobs got something else');
+    print(hits ? `ok, in time ${hits} times, jobs ${called}` : 'never in time');
+})();

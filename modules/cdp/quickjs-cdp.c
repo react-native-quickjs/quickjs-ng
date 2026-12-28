@@ -10,64 +10,106 @@
  * of C structs, so that handling one neither allocates in nor throws into the
  * heap the debugger exists to observe. Only values of the program itself are
  * made with the engine.
+ *
+ * The parts are one translation unit: cdp-json.inc, cdp-values.inc,
+ * cdp-runtime.inc, cdp-debugger.inc and cdp-profiler.inc.
  */
 
 #include "quickjs-cdp.h"
 
 #include "cutils.h"
 
+#include <ctype.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/time.h>
+#endif
 
 typedef struct Json Json;
+typedef struct QJSCDPSession Session;
 
+/* The scripts that only the embedder tells of have ids from here on. */
+#define FIRST_TOLD_SCRIPT 0x40000000
+
+/* Something the engine compiled. Lines and columns from 0. */
 typedef struct {
-  int id;
-  int context_id;
-  char *url;
+  uint32_t id;
+  int context, group;
+  char *url;  /* what the frontend calls it */
+  char *name; /* what the embedder called it */
   char *source;
-  /* what a stepping program does not stop in: all of it, or from each odd
-     position to the next */
-  bool boxed;
-  struct Position {
-    int line, col;
-  } *ranges;
-  int nranges;
+  size_t len;
+  uint8_t *wasm; /* the bytes of a WebAssembly module, whose `source` is empty */
+  size_t wasm_len;
+  bool wasm_stops; /* the program can stop in one that was made of them */
+  char *map_url, *build_id;
+  char hash[65];
+  int line, col, end_line, end_col, units;
+  bool module, failed, named, bytecode;
+  bool internal;     /* the agent's own: nobody is told */
+  bool fresh;        /* it has not run yet */
+  bool temporary;    /* a text given to eval(), forgotten when there are many */
+  bool instrumented; /* the program stops before it runs */
+  bool have_stops;
+  JSDebugStop *stops;
+  int nstops;
 } Script;
 
 typedef struct {
-  int id;
-  char *url;
+  char *id;
+  int type;
+  char *selector;
   char *condition;
-  int line;
-  int col;
-  bool resolved;
+  int line, col; /* from 0, as asked for */
+  char *hint;    /* the text at the place it got */
+  int prefix;    /* how far the text is from the place asked for, or -1 */
+  uint32_t prefix_hash;
 } Breakpoint;
+
+/* Where a breakpoint is in a script. Lines and columns from 1. */
+typedef struct {
+  Session *session;
+  char *bp;
+  int type;
+  uint32_t script;
+  int line, col;
+  char *condition;
+  bool hit;
+} Place;
 
 typedef struct {
   int id;
+  int context;
   JSContext *ctx; /* counted: what is asked of the object later runs there */
   JSValue value;
   char *group;
-} RemoteObject;
+} Object;
 
 /* A context the agent speaks for. The embedder owns it. */
-typedef struct {
+typedef struct Context {
   JSContext *ctx;
-  int id;
-} Target;
+  struct Context *next_gone;
+  int id, group;
+  char *name, *origin, *unique, *aux;
+  struct Shown {
+    int session;
+    JSValue value;
+  } *last; /* what the console of each session showed last */
+  int nlast;
+  Json *counters; /* of console.count() and console.time() */
+} Context;
 
-typedef enum {
-  MODE_RUN,
-  MODE_PAUSE_NEXT,
-  MODE_STEP_OVER,
-  MODE_STEP_INTO,
-  MODE_STEP_OUT
-} PauseMode;
+typedef struct {
+  int id;
+  JSValue func;
+  JSContext *ctx;
+} Compiled;
 
 /* Where something was started that goes on later: a then(), an await, or a task
    of the embedder's. The next one up is named by its id and may be gone. */
@@ -77,7 +119,7 @@ typedef struct {
   char *own;
   Json *frames;
 } AsyncStack;
-enum { MAX_ASYNC_STACKS = 8192, MAX_ASYNC_FRAMES = 32 };
+enum { MAX_ASYNC_STACKS = 8192 };
 
 typedef struct {
   const void *task;
@@ -85,2334 +127,1278 @@ typedef struct {
   bool recurring;
 } AsyncTask;
 
+/* A task that another program's debugger knows the origin of. */
+typedef struct {
+  uint32_t id;
+  char debugger[48];
+  int running;
+} ExternalStack;
+
 /* A request that waits for a promise. Held by the two functions the promise
    was given, and in the agent's list while that is there. */
 typedef struct Waiting {
   struct Waiting *next;
   QJSCDPAgent *agent; /* NULL: answered, or nobody is left to answer */
-  JSContext *ctx;     /* not counted: the functions keep it */
-  void *session;
+  Session *session;
+  JSContext *ctx; /* not counted: the functions keep it */
+  JSValue promise; /* kept until it is settled or its group is released */
+  void *asker;
   int id;
+  int mode, max_depth;
+  bool repl, silent;
   char *group;
-  bool by_value;
   bool lost; /* the promise is gone and never settled */
+  bool gone; /* its context is, and the answer waits for the message at work */
 } Waiting;
+
+typedef enum { MESSAGE_CONSOLE, MESSAGE_EXCEPTION, MESSAGE_REVOKED } MessageKind;
+
+typedef struct {
+  MessageKind kind;
+  const char *type;
+  int refs, group, context;
+  JSContext *ctx;
+  double time;
+  JSValue *args;
+  int nargs;
+  Json *trace, *text, *url, *details, *console;
+  uint32_t behind; /* the stack that led to the one in `trace` */
+  int line, col, script_id, exception_id;
+} Message;
+
+/* Where the last exception was thrown. */
+typedef struct {
+  JSValue value;
+  Json *trace;
+  int script_id, line, col;
+} Throw;
+
+/* Where an Error was made. `error` is only compared. A line without a stack is
+   that of a mistake in a source. */
+typedef struct {
+  const void *error;
+  Json *trace;
+  int line, col;
+} Made;
+
+#define MAX_MADE 128 /* errors whose stacks are kept */
+
+typedef struct {
+  Json *id, *title;
+  uint32_t recording;
+} Profile;
+
+/* An entry of a collection whose text is being made, and the one it is in. */
+typedef struct Described {
+  struct Described *up;
+  const void *object;
+} Described;
+
+typedef enum { STEP_NONE, STEP_OVER, STEP_INTO, STEP_OUT } StepKind;
 
 /* On which exceptions the program stops. */
 enum { EXC_CAUGHT = 1, EXC_UNCAUGHT = 2 };
 
+/* What one frontend wants and holds. The session of the older interface is
+   shared by all its frontends, of which each request names its own. */
+struct QJSCDPSession {
+  QJSCDPAgent *agent;
+  Session *next;
+  int number, group;
+  void *handle;
+  bool shared, trusted, dead;
+  void *asker;     /* shared: who asked what is being answered */
+  bool only_asker; /* shared: events go to who asked, too */
+
+  bool runtime_enabled, console_enabled, custom_formatters;
+  bool holds; /* the program waits for it, see qjs_cdp_wait_for() */
+  int stack_size;
+  Object *objs;
+  int nobjs, next_obj;
+  int *reported;
+  int nreported;
+  Json *bindings, *active, *placed;
+  Compiled *compiled;
+  int ncompiled;
+  JSValue inspected[5];
+  JSContext *inspected_ctx[5];
+  int ninspected;
+
+  bool debugger_enabled, stopping, breakpoints_active;
+  bool skip_pauses, skip_by_host;
+  bool stays; /* has not let the pause before a script go yet */
+  int instrumentation, async_depth;
+  Breakpoint **bps;
+  int nbps;
+  Json *reasons; /* why it asked for a pause */
+  Json *skip_ranges, *enter_ranges;
+  char *box_pattern;
+  bool box_anonymous;
+  Json *box_cache, *box_contexts, *box_ranges;
+
+  bool profiler_enabled, coverage, coverage_counts, coverage_blocks;
+  int sampling_interval;
+  uint32_t own_recording;
+  Profile *profiles;
+  int nprofiles;
+  bool heap_enabled, tracking, allocations;
+  double tracked_at;
+};
+
 struct QJSCDPAgent {
   JSRuntime *rt;
-  Target *targets; /* the first is the one meant when a request names none */
-  int ntargets;
+  QJSCDPClient client;
+  QJSCDPSendFunc *old_send;
+  void *old_opaque;
+  QJSCDPAgent *next_agent;
+  Session *sessions;
+  Session *shared;
+  int last_session, last_context;
+  long long isolate_id;
+  Context **contexts;
+  int ncontexts;
+  Context *gone; /* taken out, but a call may still hold them */
+  Script **scripts;
+  int nscripts;
+  Script hidden[64]; /* the numbers of the agent's own latest scripts */
+  unsigned next_hidden;
+  uint32_t last_hidden, last_script, failed_script;
+  int hidden_scripts;
+  uint32_t next_hidden_id, shown_id; /* of the engine, for scripts that are hidden and for the others */
+  Message **messages;
+  int nmessages;
+  bool keep_messages;
+  JSValue kind_key, stack_key;
+  int exception_id;
+  Throw thrown;
+  Made made[MAX_MADE];
+  unsigned next_made;
+  int quiet;  /* nothing stops the program */
+  int muted;  /* messages are dropped */
+  int silent; /* exceptions do not stop the program */
+  Described *described; /* the entries whose text is being made */
+  bool no_effect;      /* what runs may change nothing */
+  bool answer_quietly; /* nor may the description of the next answer */
+  const void *effect_error; /* the error for a change that was tried. Only compared */
+  int last_console;
+  bool restarting; /* a frame is left to be run again */
+  uint32_t ntold; /* the scripts that the embedder told of */
+  bool running_jobs, terminating, timed_out,
+      ended,     /* something that ran was ended, and `terminating` is for what it leaves behind */
+      cut_short, /* the script was ended before it began, while this message is handled */
+      in_interrupt, break_now;
+  bool no_memory;  /* the limit was reached and the program has not stopped yet */
+  double deadline;
+  Waiting *waiting;
+  int dispatching; /* messages of the sessions at work, one in another */
 
-  QJSCDPSendFunc *send;
-  void *send_opaque;
-
-  /* Messages arrive on the inspector thread and are handled on the JS thread.
-     The condition variable is what lets the pause loop sleep rather than spin. */
+  /* Messages arrive on another thread and are handled on the JS thread. The
+     condition variable is what lets the pause loop sleep rather than spin. */
   js_mutex_t lock;
   js_cond_t cond;
   char **queue;
   void **queue_session;
   int queue_len, queue_cap;
-
-  /* What waits for the next message in place of the agent, while paused. */
+  bool pause_pending;
   QJSCDPWaitFunc *wait;
   void *wait_opaque;
-
-  /* How many calls into the agent are running. qjs_cdp_free() may come from
-     inside one of them, through code the frontend evaluates: the agent is
-     `dead` from then on, and its memory goes with the last of them. */
+  void *session; /* shared: the token of the request at work */
   int busy;
   bool dead;
 
-  /* The session whose request is being handled right now. Replies go to it;
-     events go to everyone. */
-  void *session;
+  bool paused, resumed, instrumentation_pause, returning, end_program;
+  bool pause_after; /* another pause was asked for during that one */
+  int paused_group, stop_flags;
+  int target_group; /* a pause or a step is to end in this one, and nothing stops the others until then. 0: in any */
+  JSContext *paused_ctx;
+  Place *places;
+  int nplaces;
+  Place to_place;
+  int to_depth;
+  int ninstrumented, exceptions;
+  StepKind step;
+  int step_depth, last_depth, last_line, last_col;
+  uint32_t ignore_script;
+  int ignore_line, ignore_col;
+  bool step_called; /* since the step began the function has called something */
+  bool pause_next, pause_async, task_runs;
+  const void *pause_task, *waits_for;
+  const void *to_run; /* the run of a function that to_place is for, or NULL */
+  int pause_depth;
+  uint32_t muted_script, seen_script;
+  int muted_line, muted_col, muted_func, seen_line, seen_col, seen_depth;
 
-  Script *scripts;
-  int nscripts;
-  Breakpoint *bps;
-  int nbps, next_bp_id;
-  RemoteObject *objs;
-  int nobjs, next_obj_id;
-
-  bool debugger_enabled;
-  bool breakpoints_active;
-
-  PauseMode mode;
-  int step_depth;
-  int exceptions; /* EXC_* */
-  bool paused;
-  int quiet; /* > 0: code runs that the frontend does not want to stop in */
-
-  Waiting *waiting;
-
-  int async_depth; /* how many stacks up are shown; 0: none is recorded */
-  AsyncStack *stacks; /* MAX_ASYNC_STACKS of them; `id` says which one it is */
+  AsyncStack *stacks;
+  int max_stacks, nstacks;
   uint32_t next_stack;
-  uint32_t *running; /* the stacks of the jobs and tasks that run */
+  uint32_t *running;
   int nrunning;
   AsyncTask *tasks;
   int ntasks;
-  JSValue stack_key; /* the private symbol that a promise's stack is under */
-
-  Json *patterns; /* Debugger.setBlackboxPatterns */
-  bool box_anonymous;
-  bool boxing; /* is anything in a black box? */
-  bool resumed;
-  bool skip_all_pauses;
-  bool pause_pending; /* under `lock`: any thread may ask for a pause */
+  ExternalStack *external;
+  int nexternal;
+  int async_depth;
 };
 
-static void destroy_agent(QJSCDPAgent *agent);
+static QJSCDPAgent *agents;
 
+static void destroy_agent(QJSCDPAgent *agent);
+static void sweep_sessions(QJSCDPAgent *agent);
+
+/* The agent can be freed by what it calls, and a session end: their memory goes
+   when the last call has returned. */
 static void enter(QJSCDPAgent *agent) { agent->busy++; }
+
+/* Nothing is ended any more. */
+static void forget_end(QJSCDPAgent *agent) {
+  agent->terminating = agent->ended = false;
+  JS_SetDebugRunEndHandler(agent->rt, NULL, NULL);
+}
+
+/* Is what was ended off the stack? */
+static bool run_is_over(const QJSCDPAgent *agent) {
+  return agent->ended && !agent->paused && agent->ncontexts > 0 &&
+         JS_GetStackDepth(agent->contexts[0]->ctx) == 0;
+}
 
 /* False when the agent is gone with this call. */
 static bool leave(QJSCDPAgent *agent) {
-  if (--agent->busy == 0 && agent->dead) {
+  if (--agent->busy != 0) return true;
+  if (agent->dead) {
     destroy_agent(agent);
     return false;
   }
+  if (run_is_over(agent)) forget_end(agent);
+  sweep_sessions(agent);
   return true;
 }
 
-/* Room for one more element behind `n`. False: there is no memory, and nothing
-   has changed. */
-static bool grow(void *list, int n, size_t size) {
-  void **p = list, *q;
-
-  /* n is a power of two (or 0) each time the list is full */
-  if (n != 0 && (n & (n - 1)) != 0) return true;
-  if ((size_t)n > SIZE_MAX / 2 / size) return false;
-  q = realloc(*p, size * (n ? (size_t)n * 2 : 1));
-  if (!q) return false;
-  *p = q;
-  return true;
-}
-
-static char *copy_string(const char *s) {
-  const size_t n = strlen(s) + 1;
-  char *p = malloc(n);
-  if (p) memcpy(p, s, n);
-  return p;
-}
-
-/* ---------------------------------------------------------------- JSON --- */
-
-typedef enum {
-  J_NULL,
-  J_FALSE,
-  J_TRUE,
-  J_RAW, /* a number, or any other text that is JSON already */
-  J_STRING,
-  J_ARRAY,
-  J_OBJECT
-} JsonKind;
-
-/* One value. Without memory there is none (NULL), which every function below
-   takes: the property is missing from the message then. */
-typedef struct Json {
-  JsonKind kind;
-  char *key;  /* its name in the object it is in */
-  char *text; /* J_RAW and J_STRING: UTF-8, a lone surrogate in three bytes */
-  size_t len;
-  struct Json *first, *last, *next;
-} Json;
-
-static Json *json_new(JsonKind kind) {
-  Json *j = calloc(1, sizeof(*j));
-  if (j) j->kind = kind;
-  return j;
-}
-
-static Json *json_text(JsonKind kind, const char *s, size_t len) {
-  Json *j = json_new(kind);
-  if (!j) return NULL;
-  j->text = malloc(len + 1);
-  if (!j->text) {
-    free(j);
-    return NULL;
-  }
-  memcpy(j->text, s, len);
-  j->text[len] = '\0';
-  j->len = len;
-  return j;
-}
-
-static Json *json_object(void) { return json_new(J_OBJECT); }
-static Json *json_array(void) { return json_new(J_ARRAY); }
-static Json *json_string(const char *s) {
-  return json_text(J_STRING, s ? s : "", s ? strlen(s) : 0);
-}
-
-static void json_free(Json *j) {
-  while (j) {
-    Json *next = j->next;
-    json_free(j->first);
-    free(j->key);
-    free(j->text);
-    free(j);
-    j = next;
-  }
-}
-
-/* Takes ownership of v. */
-static void json_push(Json *list, Json *v) {
-  if (!v) return;
-  if (!list) {
-    json_free(v);
-    return;
-  }
-  if (list->last)
-    list->last->next = v;
-  else
-    list->first = v;
-  list->last = v;
-}
-
-/* Takes ownership of v. A name is set once. */
-static void json_set(Json *o, const char *k, Json *v) {
-  if (!v) return;
-  v->key = copy_string(k);
-  if (!v->key) {
-    json_free(v);
-    return;
-  }
-  json_push(o, v);
-}
-
-static void json_set_string(Json *o, const char *k, const char *v) {
-  json_set(o, k, json_string(v));
-}
-
-static void json_set_int(Json *o, const char *k, int64_t v) {
-  char buf[24];
-  snprintf(buf, sizeof(buf), "%lld", (long long)v);
-  json_set(o, k, json_text(J_RAW, buf, strlen(buf)));
-}
-
-static void json_set_bool(Json *o, const char *k, bool v) {
-  json_set(o, k, json_new(v ? J_TRUE : J_FALSE));
-}
-
-/* An id is a string in the protocol. */
-static void json_set_id(Json *o, const char *k, int id) {
-  char buf[16];
-  snprintf(buf, sizeof(buf), "%d", id);
-  json_set_string(o, k, buf);
-}
-
-/* Borrowed. NULL when there is no such property. */
-static const Json *json_get(const Json *o, const char *k) {
-  if (!o || o->kind != J_OBJECT) return NULL;
-  for (const Json *j = o->first; j; j = j->next)
-    if (strcmp(j->key, k) == 0) return j;
-  return NULL;
-}
-
-/* Borrowed. NULL when the property is absent or no string. */
-static const char *json_get_string(const Json *o, const char *k) {
-  const Json *j = json_get(o, k);
-  return j && j->kind == J_STRING ? j->text : NULL;
-}
-
-static int json_get_int(const Json *o, const char *k, int fallback) {
-  const Json *j = json_get(o, k);
-  if (!j || j->kind != J_RAW) return fallback;
-  const double d = strtod(j->text, NULL);
-  return d >= INT32_MIN && d <= INT32_MAX ? (int)d : fallback;
-}
-
-static bool json_get_bool(const Json *o, const char *k, bool fallback) {
-  const Json *j = json_get(o, k);
-  if (!j || (j->kind != J_TRUE && j->kind != J_FALSE)) return fallback;
-  return j->kind == J_TRUE;
-}
-
-static void json_write_string(DynBuf *b, const char *s, size_t len) {
-  const uint8_t *p = (const uint8_t *)s, *end = p + len;
-
-  dbuf_putc(b, '"');
-  while (p < end) {
-    const uint8_t c = *p;
-    if (c == '"' || c == '\\') {
-      dbuf_putc(b, '\\');
-      dbuf_putc(b, c);
-    } else if (c < 0x20) {
-      dbuf_printf(b, "\\u%04x", c);
-    } else if (c == 0xed && end - p >= 3 && p[1] >= 0xa0) {
-      /* half of a surrogate pair, which UTF-8 has no form of */
-      dbuf_printf(
-          b, "\\u%04x", 0xd000 | (unsigned)(p[1] & 0x3f) << 6 | (p[2] & 0x3f));
-      p += 2;
-    } else {
-      dbuf_putc(b, c);
-    }
-    p++;
-  }
-  dbuf_putc(b, '"');
-}
-
-static void json_write(DynBuf *b, const Json *j) {
-  switch (j->kind) {
-    case J_NULL: dbuf_putstr(b, "null"); break;
-    case J_FALSE: dbuf_putstr(b, "false"); break;
-    case J_TRUE: dbuf_putstr(b, "true"); break;
-    case J_RAW: dbuf_put(b, j->text, j->len); break;
-    case J_STRING: json_write_string(b, j->text, j->len); break;
-    case J_ARRAY:
-    case J_OBJECT:
-      dbuf_putc(b, j->kind == J_ARRAY ? '[' : '{');
-      for (const Json *c = j->first; c; c = c->next) {
-        if (c != j->first) dbuf_putc(b, ',');
-        if (j->kind == J_OBJECT) {
-          json_write_string(b, c->key, strlen(c->key));
-          dbuf_putc(b, ':');
-        }
-        json_write(b, c);
-      }
-      dbuf_putc(b, j->kind == J_ARRAY ? ']' : '}');
-      break;
-  }
-}
-
-/* The text of a value, to be freed with free(). NULL without memory. */
-static char *json_print(const Json *j, size_t *plen) {
-  DynBuf b;
-
-  if (!j) return NULL;
-  dbuf_init(&b);
-  json_write(&b, j);
-  dbuf_putc(&b, '\0');
-  if (dbuf_error(&b)) {
-    dbuf_free(&b);
-    return NULL;
-  }
-  if (plen) *plen = b.size - 1;
-  return (char *)b.buf;
-}
-
-typedef struct {
-  const char *p, *end;
-  int depth;
-} JsonReader;
-
-static void json_space(JsonReader *r) {
-  while (r->p < r->end &&
-         (*r->p == ' ' || *r->p == '\t' || *r->p == '\n' || *r->p == '\r'))
-    r->p++;
-}
-
-/* The four digits behind a \u, or -1. */
-static int json_hex4(JsonReader *r) {
-  int v = 0;
-  if (r->end - r->p < 4) return -1;
-  for (int i = 0; i < 4; i++) {
-    const char c = *r->p++;
-    if (c >= '0' && c <= '9')
-      v = v * 16 + c - '0';
-    else if ((c | 32) >= 'a' && (c | 32) <= 'f')
-      v = v * 16 + (c | 32) - 'a' + 10;
-    else
-      return -1;
-  }
-  return v;
-}
-
-static void put_utf8(DynBuf *b, unsigned c) {
-  if (c < 0x80) {
-    dbuf_putc(b, (uint8_t)c);
-  } else if (c < 0x800) {
-    dbuf_putc(b, (uint8_t)(0xc0 | c >> 6));
-    dbuf_putc(b, (uint8_t)(0x80 | (c & 0x3f)));
-  } else if (c < 0x10000) {
-    dbuf_putc(b, (uint8_t)(0xe0 | c >> 12));
-    dbuf_putc(b, (uint8_t)(0x80 | (c >> 6 & 0x3f)));
-    dbuf_putc(b, (uint8_t)(0x80 | (c & 0x3f)));
-  } else {
-    dbuf_putc(b, (uint8_t)(0xf0 | c >> 18));
-    dbuf_putc(b, (uint8_t)(0x80 | (c >> 12 & 0x3f)));
-    dbuf_putc(b, (uint8_t)(0x80 | (c >> 6 & 0x3f)));
-    dbuf_putc(b, (uint8_t)(0x80 | (c & 0x3f)));
-  }
-}
-
-/* At the opening quote. */
-static Json *json_read_string(JsonReader *r) {
-  DynBuf b;
-  Json *j = NULL;
-
-  dbuf_init(&b);
-  r->p++;
-  while (r->p < r->end && *r->p != '"') {
-    char c = *r->p++;
-    if ((uint8_t)c < 0x20) goto done;
-    if (c != '\\') {
-      dbuf_putc(&b, (uint8_t)c);
-      continue;
-    }
-    if (r->p == r->end) goto done;
-    switch (c = *r->p++) {
-      case 'b': dbuf_putc(&b, '\b'); break;
-      case 'f': dbuf_putc(&b, '\f'); break;
-      case 'n': dbuf_putc(&b, '\n'); break;
-      case 'r': dbuf_putc(&b, '\r'); break;
-      case 't': dbuf_putc(&b, '\t'); break;
-      case '"':
-      case '\\':
-      case '/': dbuf_putc(&b, (uint8_t)c); break;
-      case 'u': {
-        int v = json_hex4(r);
-        if (v < 0) goto done;
-        if (v >= 0xd800 && v < 0xdc00 && r->end - r->p >= 6 &&
-            r->p[0] == '\\' && r->p[1] == 'u') {
-          const char *back = r->p;
-          r->p += 2;
-          const int low = json_hex4(r);
-          if (low >= 0xdc00 && low < 0xe000)
-            v = 0x10000 + ((v & 0x3ff) << 10) + (low & 0x3ff);
-          else
-            r->p = back; /* no pair: it is read again by itself */
-        }
-        put_utf8(&b, (unsigned)v);
-        break;
-      }
-      default: goto done;
-    }
-  }
-  if (r->p < r->end && !dbuf_error(&b)) {
-    r->p++;
-    j = json_text(J_STRING, b.buf ? (char *)b.buf : "", b.size);
-  }
-done:
-  dbuf_free(&b);
-  return j;
-}
-
-/* NULL: this is not JSON, or there is no memory. */
-static Json *json_read(JsonReader *r) {
-  json_space(r);
-  if (r->p == r->end) return NULL;
-
-  const char c = *r->p;
-  if (c == '"') return json_read_string(r);
-  if (c == '{' || c == '[') {
-    const char close = c == '{' ? '}' : ']';
-    Json *j = r->depth < 256 ? json_new(c == '{' ? J_OBJECT : J_ARRAY) : NULL;
-    if (!j) return NULL;
-    r->depth++;
-    r->p++;
-    json_space(r);
-    if (r->p < r->end && *r->p == close) {
-      r->p++;
-      r->depth--;
-      return j;
-    }
-    for (;;) {
-      Json *key = NULL, *v;
-      if (c == '{') {
-        json_space(r);
-        if (r->p == r->end || *r->p != '"' || !(key = json_read_string(r)))
-          break;
-        json_space(r);
-        if (r->p == r->end || *r->p != ':') {
-          json_free(key);
-          break;
-        }
-        r->p++;
-      }
-      v = json_read(r);
-      if (v && key) {
-        v->key = key->text;
-        key->text = NULL;
-      }
-      json_free(key);
-      if (!v) break;
-      json_push(j, v);
-      json_space(r);
-      if (r->p == r->end) break;
-      const char sep = *r->p++;
-      if (sep == close) {
-        r->depth--;
-        return j;
-      }
-      if (sep != ',') break;
-    }
-    json_free(j);
-    return NULL;
-  }
-  if (c == '-' || (c >= '0' && c <= '9')) {
-    const char *start = r->p;
-    while (r->p < r->end && strchr("+-.eE0123456789", *r->p) && *r->p) r->p++;
-    return json_text(J_RAW, start, (size_t)(r->p - start));
-  }
-  static const struct {
-    const char *name;
-    JsonKind kind;
-  } words[] = {{"null", J_NULL}, {"true", J_TRUE}, {"false", J_FALSE}};
-  for (size_t i = 0; i < countof(words); i++) {
-    const size_t n = strlen(words[i].name);
-    if ((size_t)(r->end - r->p) >= n && memcmp(r->p, words[i].name, n) == 0) {
-      r->p += n;
-      return json_new(words[i].kind);
-    }
-  }
-  return NULL;
-}
-
-static Json *json_parse(const char *text, size_t len) {
-  JsonReader r = {text, text + len, 0};
-  Json *j = json_read(&r);
-  json_space(&r);
-  if (j && r.p != r.end) {
-    json_free(j);
-    j = NULL;
-  }
-  return j;
-}
-
-static Json *json_copy(const Json *j) {
-  size_t len = 0;
-  char *text = json_print(j, &len);
-  Json *copy = text ? json_parse(text, len) : NULL;
-  free(text);
-  return copy;
-}
-
-/* ------------------------------------------------------------- sending --- */
-
-/* Takes ownership of msg. */
-static void send_message(QJSCDPAgent *agent, Json *msg) {
-  size_t len = 0;
-  char *text = agent->dead ? NULL : json_print(msg, &len);
-  if (text) agent->send(agent->send_opaque, agent->session, text, len);
-  free(text);
-  json_free(msg);
-}
-
-/* Takes ownership of result. */
-static void send_result(QJSCDPAgent *agent, int id, Json *result) {
-  Json *m = json_object();
-  json_set_int(m, "id", id);
-  json_set(m, "result", result);
-  send_message(agent, m);
-}
-
-static void send_empty_result(QJSCDPAgent *agent, int id) {
-  send_result(agent, id, json_object());
-}
-
-static void send_error_code(
-    QJSCDPAgent *agent, int id, int code, const char *message) {
-  Json *e = json_object();
-  json_set_int(e, "code", code);
-  json_set_string(e, "message", message);
-  Json *m = json_object();
-  json_set_int(m, "id", id);
-  json_set(m, "error", e);
-  send_message(agent, m);
-}
-
-/* -32000 is "server error", which is what the protocol uses for anything the
-   engine simply could not do. */
-static void send_error(QJSCDPAgent *agent, int id, const char *message) {
-  send_error_code(agent, id, -32000, message);
-}
-
-/* Takes ownership of params. `everyone` distinguishes something that happened
-   in the program, which every attached frontend wants, from a reply-shaped
-   event such as the scripts replayed when one frontend enables the debugger --
-   which the others have already been told about. */
-static void send_event_to(
-    QJSCDPAgent *agent, const char *method, Json *params, bool everyone) {
-  void *asked = agent->session;
-  if (everyone) agent->session = NULL;
-  Json *m = json_object();
-  json_set_string(m, "method", method);
-  json_set(m, "params", params);
-  send_message(agent, m);
-  agent->session = asked;
-}
-
-static void send_event(QJSCDPAgent *agent, const char *method, Json *params) {
-  send_event_to(agent, method, params, true);
-}
-
-/* ------------------------------------------------------------ contexts --- */
-
-static Target *find_target(QJSCDPAgent *agent, const JSContext *ctx) {
-  for (int i = 0; i < agent->ntargets; i++)
-    if (agent->targets[i].ctx == ctx) return &agent->targets[i];
-  return NULL;
-}
-
-/* The context a request names under `key`, or the first one. NULL: there is no
-   such context. */
-static JSContext *wanted_context(
-    QJSCDPAgent *agent, const Json *params, const char *key) {
-  if (agent->ntargets == 0) return NULL;
-  if (!json_get(params, key)) return agent->targets[0].ctx;
-  const int id = json_get_int(params, key, 0);
-  for (int i = 0; i < agent->ntargets; i++)
-    if (agent->targets[i].id == id) return agent->targets[i].ctx;
-  return NULL;
-}
-
-static int context_id(QJSCDPAgent *agent, const JSContext *ctx) {
-  const Target *t = find_target(agent, ctx);
-  return t ? t->id : 0;
-}
-
-/* ------------------------------------------------------- remote objects --- */
-
-/* Sets the objectId of `out`. Without memory it has none: the frontend shows
-   the object and cannot open it. */
-static void remember_object(
-    QJSCDPAgent *agent, JSContext *ctx, Json *out, JSValueConst v,
-    const char *group) {
-  char *copy = group ? copy_string(group) : NULL;
-
-  if (agent->dead || (group && !copy) ||
-      !grow(&agent->objs, agent->nobjs, sizeof(RemoteObject))) {
-    free(copy);
-    return;
-  }
-  RemoteObject *r = &agent->objs[agent->nobjs++];
-  r->id = ++agent->next_obj_id;
-  r->ctx = JS_DupContext(ctx);
-  r->value = JS_DupValue(ctx, v);
-  r->group = copy;
-  json_set_id(out, "objectId", r->id);
-}
-
-static RemoteObject *find_object(QJSCDPAgent *agent, const char *object_id) {
-  if (!object_id) return NULL;
-  int id = atoi(object_id);
-  for (int i = 0; i < agent->nobjs; i++)
-    if (agent->objs[i].id == id) return &agent->objs[i];
-  return NULL;
-}
-
-/* Freeing the value can run the program's finalizers, so the table is in order
-   before. */
-static void forget_object(QJSCDPAgent *agent, int i) {
-  RemoteObject r = agent->objs[i];
-  agent->objs[i] = agent->objs[--agent->nobjs];
-  free(r.group);
-  JS_FreeValue(r.ctx, r.value);
-  JS_FreeContext(r.ctx);
-}
-
-static bool release_object(QJSCDPAgent *agent, const char *object_id) {
-  RemoteObject *r = find_object(agent, object_id);
-  if (!r) return false;
-  forget_object(agent, (int)(r - agent->objs));
-  return true;
-}
-
-static void release_object_group(QJSCDPAgent *agent, const char *group) {
-  if (!group) return;
-  for (int i = agent->nobjs - 1; i >= 0; i--)
-    if (i < agent->nobjs && agent->objs[i].group &&
-        strcmp(agent->objs[i].group, group) == 0)
-      forget_object(agent, i);
-}
-
-static void drop_exception(JSContext *ctx) {
-  JS_FreeValue(ctx, JS_GetException(ctx));
-}
-
-/* Debuggee -> a JSON string, swallowing any exception a toString() raises. The
-   frontend asked for a description, not for the program's error state. */
-static Json *text_of(JSContext *ctx, JSValueConst v) {
-  size_t len = 0;
-  const char *s = JS_ToCStringLen(ctx, &len, v);
-  Json *j = NULL;
-  if (s) {
-    j = json_text(J_STRING, s, len);
-    JS_FreeCString(ctx, s);
-  } else {
-    drop_exception(ctx);
-  }
-  return j;
-}
-
-static const char *subtype_name(JSValueConst v) {
-  if (JS_IsArray(v)) return "array";
-  if (JS_IsError(v)) return "error";
-  if (JS_IsDate(v)) return "date";
-  if (JS_IsRegExp(v)) return "regexp";
-  if (JS_IsMap(v)) return "map";
-  if (JS_IsPromise(v)) return "promise";
-  if (JS_IsProxy(v)) return "proxy";
-  return NULL;
-}
-
-/* className comes from the constructor rather than from toString, which for a
-   plain object is "[object Object]" and tells the frontend nothing. */
-static Json *class_name(JSContext *ctx, JSValueConst v) {
-  JSValue ctor = JS_GetPropertyStr(ctx, v, "constructor");
-  if (JS_IsException(ctor)) drop_exception(ctx);
-  JSValue name =
-      JS_IsObject(ctor) ? JS_GetPropertyStr(ctx, ctor, "name") : JS_UNDEFINED;
-  if (JS_IsException(name)) drop_exception(ctx);
-  Json *j = JS_IsString(name) ? text_of(ctx, name) : NULL;
-  JS_FreeValue(ctx, name);
-  JS_FreeValue(ctx, ctor);
-  if (j && j->len != 0) return j;
-  json_free(j);
-  return json_string("Object");
-}
-
-/* Takes a borrowed debuggee value. */
-static Json *to_remote_object(
-    QJSCDPAgent *agent, JSContext *ctx, JSValueConst v, const char *group) {
-  Json *o = json_object();
-
-  if (JS_IsUndefined(v)) {
-    json_set_string(o, "type", "undefined");
-  } else if (JS_IsNull(v)) {
-    json_set_string(o, "type", "object");
-    json_set_string(o, "subtype", "null");
-    json_set(o, "value", json_new(J_NULL));
-  } else if (JS_IsBool(v)) {
-    json_set_string(o, "type", "boolean");
-    json_set_bool(o, "value", JS_ToBool(ctx, v));
-  } else if (JS_IsNumber(v)) {
-    double d = 0;
-    JS_ToFloat64(ctx, &d, v);
-    json_set_string(o, "type", "number");
-    /* NaN, the infinities and -0 have no JSON spelling, so the protocol sends
-       them by name instead of as a value. Every other number is just a
-       number: adding a description to those would be noise. */
-    const char *name = NULL;
-    if (isnan(d))
-      name = "NaN";
-    else if (isinf(d))
-      name = d > 0 ? "Infinity" : "-Infinity";
-    else if (d == 0 && signbit(d))
-      name = "-0";
-    if (name) {
-      json_set_string(o, "unserializableValue", name);
-      json_set_string(o, "description", name);
-    } else {
-      /* what a program prints for a finite number is JSON */
-      Json *n = text_of(ctx, v);
-      if (n) n->kind = J_RAW;
-      json_set(o, "value", n);
-    }
-  } else if (JS_IsString(v)) {
-    json_set_string(o, "type", "string");
-    json_set(o, "value", text_of(ctx, v));
-  } else if (JS_IsBigInt(v)) {
-    json_set_string(o, "type", "bigint");
-    json_set(o, "description", text_of(ctx, v));
-  } else if (JS_IsSymbol(v)) {
-    JSValue d = JS_GetPropertyStr(ctx, v, "description");
-    json_set_string(o, "type", "symbol");
-    if (JS_IsException(d)) drop_exception(ctx);
-    Json *name = JS_IsString(d) ? text_of(ctx, d) : NULL;
-    char text[128];
-    snprintf(text, sizeof(text), "Symbol(%.100s)", name ? name->text : "");
-    json_set_string(o, "description", text);
-    json_free(name);
-    JS_FreeValue(ctx, d);
-    remember_object(agent, ctx, o, v, group);
-  } else {
-    const char *sub = subtype_name(v);
-    json_set_string(o, "type", JS_IsFunction(ctx, v) ? "function" : "object");
-    if (sub) json_set_string(o, "subtype", sub);
-    json_set(o, "className", class_name(ctx, v));
-    json_set(o, "description", text_of(ctx, v));
-    remember_object(agent, ctx, o, v, group);
-  }
-  return o;
-}
-
-static Json *to_exception_details(
-    QJSCDPAgent *agent, JSContext *ctx, JSValueConst exc) {
-  Json *d = json_object();
-  json_set_int(d, "exceptionId", 1);
-  json_set_int(d, "lineNumber", 0);
-  json_set_int(d, "columnNumber", 0);
-
-  Json *text = text_of(ctx, exc);
-  json_set(d, "text", text ? text : json_string("Uncaught"));
-  json_set(d, "exception", to_remote_object(agent, ctx, exc, NULL));
-  return d;
-}
-
-/* ------------------------------------------------------------- scripts --- */
-
-/* The script of a file. The same file can be loaded in several contexts: the
-   one of `context` is the best answer. */
-static const Script *find_script_by_url(
-    QJSCDPAgent *agent, const char *url, int context) {
-  const Script *found = NULL;
-  if (!url) return NULL;
-  for (int i = 0; i < agent->nscripts; i++) {
-    const Script *s = &agent->scripts[i];
-    if (strcmp(s->url, url) != 0) continue;
-    if (s->context_id == context) return s;
-    if (!found) found = s;
-  }
-  return found;
-}
-
-static const Script *find_script_by_id(
-    QJSCDPAgent *agent, const char *script_id) {
-  if (!script_id) return NULL;
-  int id = atoi(script_id);
-  for (int i = 0; i < agent->nscripts; i++)
-    if (agent->scripts[i].id == id) return &agent->scripts[i];
-  return NULL;
-}
-
-/* A breakpoint URL matches a script whose URL ends with it, so that a frontend
-   that only knows "app.js" still binds against "http://localhost/app.js". */
-static bool url_matches(const char *script_url, const char *wanted) {
-  size_t n = strlen(script_url), m = strlen(wanted);
-  return m <= n && strcmp(script_url + n - m, wanted) == 0;
-}
-
-static void announce_script(
-    QJSCDPAgent *agent, const Script *script, bool everyone) {
-  int lines = 0;
-  for (const char *p = script->source; *p; p++)
-    if (*p == '\n') lines++;
-
-  Json *p = json_object();
-  json_set_id(p, "scriptId", script->id);
-  json_set_string(p, "url", script->url);
-  json_set_int(p, "startLine", 0);
-  json_set_int(p, "startColumn", 0);
-  json_set_int(p, "endLine", lines);
-  json_set_int(p, "endColumn", 0);
-  json_set_int(p, "executionContextId", script->context_id);
-  json_set_id(p, "hash", script->id);
-  send_event_to(agent, "Debugger.scriptParsed", p, everyone);
-}
-
-/* --------------------------------------------------------- breakpoints --- */
-
-/* CDP counts lines and columns from zero; the engine counts from one. */
-static Json *make_location(int script_id, int line, int col) {
-  Json *loc = json_object();
-  json_set_id(loc, "scriptId", script_id);
-  json_set_int(loc, "lineNumber", line > 0 ? line - 1 : 0);
-  json_set_int(loc, "columnNumber", col > 0 ? col - 1 : 0);
-  return loc;
-}
-
-static void announce_breakpoint(
-    QJSCDPAgent *agent, const Breakpoint *bp, const Script *script) {
-  Json *p = json_object();
-  json_set_id(p, "breakpointId", bp->id);
-  json_set(p, "location", make_location(script->id, bp->line, bp->col));
-  send_event(agent, "Debugger.breakpointResolved", p);
-}
-
-/* Binds every breakpoint that named this script's URL but had no script to
-   attach to when it was set. */
-static void resolve_breakpoints(QJSCDPAgent *agent, const Script *script) {
-  for (int i = 0; i < agent->nbps; i++) {
-    Breakpoint *bp = &agent->bps[i];
-    if (bp->resolved || !url_matches(script->url, bp->url)) continue;
-    bp->resolved = true;
-    announce_breakpoint(agent, bp, script);
-  }
-}
-
-/* Does the condition hold in the innermost frame? One that throws does not. */
-static bool condition_holds(
-    QJSCDPAgent *agent, JSContext *ctx, const char *condition) {
-  bool holds = false;
-
-  agent->quiet++;
-  JSValue v =
-      JS_EvalInStackFrame(ctx, 0, condition, strlen(condition), "<condition>");
-  if (JS_IsException(v)) {
-    drop_exception(ctx);
-  } else {
-    holds = JS_ToBool(ctx, v) == 1;
-    JS_FreeValue(ctx, v);
-  }
-  agent->quiet--;
-  return holds;
-}
-
-/* The id of the breakpoint that stops the program here, or 0. A condition runs
-   the program's code, which can change the list. */
-static int breakpoint_at(
-    QJSCDPAgent *agent, JSContext *ctx, const char *file, int line) {
-  if (!agent->breakpoints_active || !file) return 0;
-  for (int i = 0; i < agent->nbps && !agent->dead; i++) {
-    const Breakpoint *bp = &agent->bps[i];
-    if (bp->line != line || !url_matches(file, bp->url)) continue;
-    const int id = bp->id;
-    if (!bp->condition) return id;
-    char *condition = copy_string(bp->condition);
-    if (!condition) return id;
-    const bool holds = condition_holds(agent, ctx, condition);
-    free(condition);
-    if (holds) return id;
-  }
-  return 0;
-}
-
-/* --------------------------------------------------------- call frames --- */
-
-/* The frame's arguments, locals and captured variables, as one debuggee object
-   the frontend can expand. */
-static JSValue frame_scope_object(JSContext *ctx, int level) {
-  JSDebugLocalVar *vars = NULL;
-  int count = 0;
-  JSValue scope = JS_NewObject(ctx);
-
-  if (JS_IsException(scope) ||
-      JS_GetLocalVariablesAtLevel(ctx, level, &vars, &count) < 0) {
-    drop_exception(ctx);
-    return JS_IsException(scope) ? JS_UNDEFINED : scope;
-  }
-  for (int i = 0; i < count; i++)
-    if (JS_DefinePropertyValueStr(
-            ctx, scope, vars[i].name, JS_DupValue(ctx, vars[i].value),
-            JS_PROP_C_W_E) < 0)
-      drop_exception(ctx);
-  JS_FreeLocalVariables(ctx, vars, count);
-  return scope;
-}
-
-/* What the protocol says about a frame, for a pause as well as for a trace. */
-typedef struct {
-  JSContext *ctx;
-  const char *file, *func; /* to be released */
-  int script_id, line, col;
-} FrameInfo;
-
-/* 0: a native frame, which is not shown. -1: there are no more. */
-static int read_frame(
-    QJSCDPAgent *agent, JSContext *ctx, int level, FrameInfo *f) {
-  JSDebugFrameInfo info;
-
-  if (JS_GetFrameInfoAtLevel(ctx, level, &info) < 0) return -1;
-  if (info.is_native) return 0;
-  f->ctx = info.realm;
-  f->file = info.filename != JS_ATOM_NULL ? JS_AtomToCString(ctx, info.filename)
-                                          : NULL;
-  f->func = info.func_name != JS_ATOM_NULL
-                ? JS_AtomToCString(ctx, info.func_name)
-                : NULL;
-  const Script *script =
-      find_script_by_url(agent, f->file, context_id(agent, info.realm));
-  f->script_id = script ? script->id : 0;
-  f->line = info.line;
-  f->col = info.col;
-  return 1;
-}
-
-static void release_frame(JSContext *ctx, FrameInfo *f) {
-  JS_FreeCString(ctx, f->file);
-  JS_FreeCString(ctx, f->func);
-}
-
-/* quickjs names the top-level frame "<eval>"; the protocol calls it "global". */
-static const char *frame_name(const char *func) {
-  if (!func || !*func) return "";
-  return strcmp(func, "<eval>") == 0 ? "global" : func;
-}
-
-static Json *call_frames(QJSCDPAgent *agent, JSContext *ctx) {
-  Json *frames = json_array();
-  FrameInfo f;
-  int r;
-
-  for (int level = 0; (r = read_frame(agent, ctx, level, &f)) >= 0; level++) {
-    if (r == 0) continue;
-    JSValue locals = frame_scope_object(f.ctx, level);
-    Json *scope = json_object();
-    json_set_string(scope, "type", "local");
-    json_set(
-        scope, "object", to_remote_object(agent, f.ctx, locals, "backtrace"));
-    JS_FreeValue(f.ctx, locals);
-    Json *scope_chain = json_array();
-    json_push(scope_chain, scope);
-
-    Json *frame = json_object();
-    json_set_id(frame, "callFrameId", level);
-    json_set_string(frame, "functionName", frame_name(f.func));
-    json_set(frame, "location", make_location(f.script_id, f.line, f.col));
-    json_set_string(frame, "url", f.file);
-    json_set(frame, "scopeChain", scope_chain);
-    json_set(frame, "this", to_remote_object(agent, f.ctx, JS_UNDEFINED, NULL));
-    json_push(frames, frame);
-    release_frame(ctx, &f);
-  }
-  return frames;
-}
-
-/* A frame as a trace has it. */
-static Json *trace_frame(const FrameInfo *f) {
-  Json *frame = make_location(f->script_id, f->line, f->col);
-  json_set_string(frame, "functionName", frame_name(f->func));
-  json_set_string(frame, "url", f->file);
-  return frame;
-}
-
-/* ------------------------------------------------ stacks across time --- */
-
-static AsyncStack *async_stack(QJSCDPAgent *agent, uint32_t id) {
-  if (id == 0 || !agent->stacks) return NULL;
-  AsyncStack *s = &agent->stacks[id % MAX_ASYNC_STACKS];
-  return s->id == id ? s : NULL;
-}
-
-static void drop_stack(AsyncStack *s) {
-  json_free(s->frames);
-  free(s->own);
-  memset(s, 0, sizeof(*s));
-}
-
-static uint32_t running_stack(const QJSCDPAgent *agent) {
-  return agent->nrunning ? agent->running[agent->nrunning - 1] : 0;
-}
-
-/* Remembers the stack as it is. The oldest one makes room. `own` is taken over.
-   Returns its id; without a frame that of the stack that led here. */
+static JSValueConst *vc(JSValue *v) { return (JSValueConst *)v; }
+
+#define JS_ThrowErrorMessage(ctx, text) JS_ThrowInternalErrorAsError(ctx, text)
+#define JS_ThrowTypeErrorMessage(ctx, text) JS_ThrowTypeError(ctx, "%s", text)
+
+static JSValue JS_ThrowInternalErrorAsError(JSContext *ctx, const char *text) {
+  JSValue e = JS_NewError(ctx);
+  JS_DefinePropertyValueStr(
+      ctx, e, "message", JS_NewString(ctx, text),
+      JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+  return JS_Throw(ctx, e);
+}
+
+static double now_ms_real(void) {
+  return (double)js__hrtime_ns() / 1e6;
+}
+
+/* ---- what the parts need of each other ---- */
+
+static Script *script_by_id(QJSCDPAgent *agent, uint32_t id);
+static Context *context_of(QJSCDPAgent *agent, const JSContext *ctx);
+static Session *session_by_number(
+    JSContext *ctx, int number, QJSCDPAgent **pagent);
+static JSValue scopes_of(QJSCDPAgent *agent, JSContext *ctx, JSValueConst v);
+static void send_event(Session *s, const char *method, struct Json *params);
+static JSValue run_internal(
+    QJSCDPAgent *agent, JSContext *ctx, const char *text, size_t len);
+static void start_timeout(QJSCDPAgent *agent, double ms);
+static void stop_timeout(QJSCDPAgent *agent);
+static void watch_exceptions(QJSCDPAgent *agent);
+static void let_go(Session *s);
+static void set_async_depth(Session *s, int depth);
 static uint32_t record_stack(
-    QJSCDPAgent *agent, JSContext *ctx, const char *what, char *own) {
-  Json *frames = json_array();
-  FrameInfo f;
-  int r, n = 0;
+    QJSCDPAgent *agent, JSContext *ctx, const char *what, char *own, int skip);
+static void begin_running(QJSCDPAgent *agent, uint32_t stack);
+static void end_running(QJSCDPAgent *agent);
+static JSValue private_number(
+    QJSCDPAgent *agent, JSContext *ctx, JSValueConst obj, JSValueConst key);
+static bool need_stack_key(QJSCDPAgent *agent, JSContext *ctx);
+static void command_breakpoint(
+    Session *s, JSContext *ctx, JSValueConst f, bool set, bool monitor,
+    JSValueConst condition);
+static void console_profile(
+    QJSCDPAgent *agent, JSContext *ctx, bool start, const char *title);
+static void assert_failed(QJSCDPAgent *agent, JSContext *ctx);
+static void waiting_free(JSRuntime *rt, void *opaque, void *ptr);
+static void *waiting_place_free(
+    JSRuntime *rt, void *opaque, void *ptr, size_t size);
+static void add_inspected(Session *s, JSContext *ctx, JSValueConst v);
+static bool atom_is_index(JSContext *ctx, uint32_t *index, JSAtom atom);
+static void forget_message_context(QJSCDPAgent *agent, Message *m);
+static long long id_prefix(const Session *s);
 
-  for (int level = 0;
-       n < MAX_ASYNC_FRAMES && (r = read_frame(agent, ctx, level, &f)) >= 0;
-       level++) {
-    if (r == 0) continue;
-    json_push(frames, trace_frame(&f));
-    release_frame(ctx, &f);
-    n++;
-  }
-  if (n == 0 || !frames) {
-    json_free(frames);
-    free(own);
-    return running_stack(agent);
-  }
-  if (++agent->next_stack == 0) agent->next_stack = 1;
-  AsyncStack *s = &agent->stacks[agent->next_stack % MAX_ASYNC_STACKS];
-  drop_stack(s);
-  s->id = agent->next_stack;
-  s->parent = running_stack(agent);
-  s->what = own ? own : what;
-  s->own = own;
-  s->frames = frames;
-  return s->id;
-}
+#include "cdp-json.inc"
+#include "cdp-values.inc"
+#include "cdp-wasm.inc"
+#include "cdp-runtime.inc"
+#include "cdp-debugger.inc"
+#include "cdp-profiler.inc"
 
-static void begin_running(QJSCDPAgent *agent, uint32_t stack) {
-  if (grow(&agent->running, agent->nrunning, sizeof(uint32_t)))
-    agent->running[agent->nrunning++] = stack;
-}
-
-static void end_running(QJSCDPAgent *agent) {
-  if (agent->nrunning) agent->nrunning--;
-}
-
-/* What led to the job or task that runs, or NULL. */
-static Json *async_trace(QJSCDPAgent *agent) {
-  Json *first = NULL, *last = NULL;
-  const AsyncStack *s = async_stack(agent, running_stack(agent));
-
-  for (int n = 0; s && n < agent->async_depth; n++) {
-    Json *trace = json_object();
-    if (!trace) break;
-    json_set_string(trace, "description", s->what);
-    json_set(trace, "callFrames", json_copy(s->frames));
-    if (last)
-      json_set(last, "parent", trace);
-    else
-      first = trace;
-    last = trace;
-    /* an older one may have made room, and its place may be taken */
-    s = s->parent && s->parent != s->id ? async_stack(agent, s->parent) : NULL;
-  }
-  return first;
-}
-
-/* A promise carries the number of the stack it was made on: that is where the
-   program called then(), or waited. */
-static void on_promise(
-    JSContext *ctx, JSPromiseHookType type, JSValueConst promise,
-    JSValueConst parent, void *opaque) {
-  QJSCDPAgent *agent = opaque;
-
-  if (agent->dead || type == JS_PROMISE_HOOK_RESOLVE) return;
-  if (type == JS_PROMISE_HOOK_AFTER) {
-    end_running(agent);
-    return;
-  }
-  const JSAtom key = JS_ValueToAtom(ctx, agent->stack_key);
-  if (type == JS_PROMISE_HOOK_BEFORE) {
-    JSValue v = JS_GetProperty(ctx, promise, key);
-    uint32_t id = 0;
-    if (JS_IsException(v))
-      drop_exception(ctx);
-    else if (JS_IsNumber(v))
-      JS_ToUint32(ctx, &id, v);
-    JS_FreeValue(ctx, v);
-    begin_running(agent, id);
-  } else {
-    JSDebugFrameInfo info;
-    const bool native =
-        JS_GetFrameInfoAtLevel(ctx, 0, &info) == 0 && info.is_native;
-    const uint32_t id = record_stack(
-        agent, ctx,
-        !native ? "await" : JS_IsUndefined(parent) ? "Promise" : "Promise.then",
-        NULL);
-    /* an exception of the program's may be on its way */
-    if (id && JS_DefinePropertyValue(
-                  ctx, promise, key, JS_NewUint32(ctx, id), 0) < 0)
-      drop_exception(ctx);
-  }
-  JS_FreeAtom(ctx, key);
-}
-
-static void set_async_depth(QJSCDPAgent *agent, int depth) {
-  if (depth < 0) depth = 0;
-  if (depth > 0 && agent->async_depth == 0) {
-    if (agent->ntargets == 0) return;
-    if (!agent->stacks)
-      agent->stacks = calloc(MAX_ASYNC_STACKS, sizeof(AsyncStack));
-    if (!agent->stacks) return;
-    if (JS_IsUndefined(agent->stack_key)) {
-      JSContext *ctx = agent->targets[0].ctx;
-      agent->stack_key = JS_NewPrivateSymbol(ctx, "stack");
-      if (JS_IsException(agent->stack_key)) {
-        drop_exception(ctx);
-        agent->stack_key = JS_UNDEFINED;
-        return;
-      }
-    }
-    JS_SetDebugPromiseHook(agent->rt, on_promise, agent);
-  } else if (depth == 0 && agent->async_depth != 0) {
-    JS_SetDebugPromiseHook(agent->rt, NULL, NULL);
-    for (int i = 0; i < MAX_ASYNC_STACKS; i++) drop_stack(&agent->stacks[i]);
-    agent->nrunning = agent->ntasks = 0;
-  }
-  agent->async_depth = depth;
-}
-
-static AsyncTask *find_task(QJSCDPAgent *agent, const void *task) {
-  for (int i = 0; i < agent->ntasks; i++)
-    if (agent->tasks[i].task == task) return &agent->tasks[i];
-  return NULL;
-}
-
-void qjs_cdp_async_task_scheduled(
-    QJSCDPAgent *agent, JSContext *ctx, const char *name, const void *task,
-    bool recurring) {
-  if (agent->dead || agent->async_depth == 0) return;
-  char *own = copy_string(name ? name : "");
-  AsyncTask *t = find_task(agent, task);
-  if (!own || (!t && !grow(&agent->tasks, agent->ntasks, sizeof(AsyncTask)))) {
-    free(own);
-    return;
-  }
-  if (!t) t = &agent->tasks[agent->ntasks++];
-  t->task = task;
-  t->recurring = recurring;
-  t->stack = record_stack(agent, ctx, NULL, own);
-}
-
-void qjs_cdp_async_task_canceled(QJSCDPAgent *agent, const void *task) {
-  AsyncTask *t = agent->dead ? NULL : find_task(agent, task);
-  if (t) *t = agent->tasks[--agent->ntasks];
-}
-
-void qjs_cdp_async_task_started(QJSCDPAgent *agent, const void *task) {
-  if (agent->dead || agent->async_depth == 0) return;
-  const AsyncTask *t = find_task(agent, task);
-  begin_running(agent, t ? t->stack : 0);
-}
-
-void qjs_cdp_async_task_finished(QJSCDPAgent *agent, const void *task) {
-  if (agent->dead || agent->async_depth == 0) return;
-  const AsyncTask *t = find_task(agent, task);
-  end_running(agent);
-  if (t && !t->recurring) qjs_cdp_async_task_canceled(agent, task);
-}
-
-/* --------------------------------------------------------- black boxes --- */
-
-/* Is the script's name one of those the frontend does not want to stop in?
-   -1: a pattern is no regular expression. */
-static int matches_pattern(QJSCDPAgent *agent, JSContext *ctx, const char *url) {
-  int found = 0;
-
-  if (!*url) return agent->box_anonymous;
-  agent->quiet++;
-  for (const Json *p = agent->patterns ? agent->patterns->first : NULL;
-       p && found == 0; p = p->next) {
-    static const char test[] = "((p, s) => new RegExp(p).test(s))";
-    JSValue fn = JS_Eval(
-        ctx, test, sizeof(test) - 1, "<pattern>", JS_EVAL_TYPE_GLOBAL);
-    JSValue args[2] = {
-        JS_NewString(ctx, p->text ? p->text : ""), JS_NewString(ctx, url)};
-    JSValue r = JS_IsException(fn)
-                    ? JS_EXCEPTION
-                    : JS_Call(ctx, fn, JS_UNDEFINED, 2, (JSValueConst *)args);
-    if (JS_IsException(r)) {
-      drop_exception(ctx);
-      found = -1;
-    } else {
-      found = JS_ToBool(ctx, r) == 1;
-    }
-    JS_FreeValue(ctx, r);
-    JS_FreeValue(ctx, args[0]);
-    JS_FreeValue(ctx, args[1]);
-    JS_FreeValue(ctx, fn);
-  }
-  agent->quiet--;
-  return found;
-}
-
-static void update_boxes(QJSCDPAgent *agent) {
-  agent->boxing = false;
-  for (int i = 0; i < agent->nscripts && agent->ntargets; i++) {
-    Script *s = &agent->scripts[i];
-    s->boxed = matches_pattern(agent, agent->targets[0].ctx, s->url) == 1;
-    if (s->boxed || s->nranges) agent->boxing = true;
-  }
-}
-
-static void set_box_patterns(QJSCDPAgent *agent, int id, const Json *params) {
-  const Json *list = json_get(params, "patterns");
-  Json *before = agent->patterns;
-  const bool anonymous = agent->box_anonymous;
-
-  if (!list || list->kind != J_ARRAY) {
-    send_error(agent, id, "patterns are missing");
-    return;
-  }
-  agent->patterns = json_copy(list);
-  agent->box_anonymous = json_get_bool(params, "skipAnonymous", false);
-  if (agent->ntargets &&
-      matches_pattern(agent, agent->targets[0].ctx, "x") < 0) {
-    json_free(agent->patterns);
-    agent->patterns = before;
-    agent->box_anonymous = anonymous;
-    send_error(agent, id, "Pattern parser error");
-    return;
-  }
-  json_free(before);
-  update_boxes(agent);
-  send_empty_result(agent, id);
-}
-
-static void set_box_ranges(QJSCDPAgent *agent, int id, const Json *params) {
-  Script *s =
-      (Script *)find_script_by_id(agent, json_get_string(params, "scriptId"));
-  const Json *list = json_get(params, "positions");
-  struct Position *ranges = NULL;
-  const char *error = NULL;
-  int n = 0, count = 0;
-
-  if (!s || !list || list->kind != J_ARRAY) {
-    send_error(agent, id, s ? "positions are missing"
-                            : "No script with passed id.");
-    return;
-  }
-  for (const Json *p = list->first; p; p = p->next) count++;
-  if (count && !(ranges = calloc((size_t)count, sizeof(*ranges))))
-    error = "Out of memory";
-  for (const Json *p = list->first; p && !error; p = p->next, n++) {
-    ranges[n].line = json_get_int(p, "lineNumber", -1);
-    ranges[n].col = json_get_int(p, "columnNumber", -1);
-    if (ranges[n].line < 0)
-      error = "Position missing 'line' or 'line' < 0.";
-    else if (ranges[n].col < 0)
-      error = "Position missing 'column' or 'column' < 0.";
-    else if (
-        n && (ranges[n].line < ranges[n - 1].line ||
-              (ranges[n].line == ranges[n - 1].line &&
-               ranges[n].col <= ranges[n - 1].col)))
-      error = "Input positions array is not sorted or contains duplicate "
-              "values.";
-  }
-  if (error) {
-    free(ranges);
-    send_error(agent, id, error);
-    return;
-  }
-  free(s->ranges);
-  s->ranges = ranges;
-  s->nranges = count;
-  update_boxes(agent);
-  send_empty_result(agent, id);
-}
-
-/* Is the place, as the engine counts, in a black box? */
-static bool in_box(const Script *s, int line, int col) {
-  int i = 0;
-  if (!s) return false;
-  if (s->boxed) return true;
-  while (i < s->nranges &&
-         (s->ranges[i].line < line - 1 ||
-          (s->ranges[i].line == line - 1 && s->ranges[i].col <= col - 1)))
-    i++;
-  return i & 1;
-}
-
-static bool frame_in_box(const QJSCDPAgent *agent, const FrameInfo *f) {
-  for (int i = 0; i < agent->nscripts; i++)
-    if (agent->scripts[i].id == f->script_id)
-      return in_box(&agent->scripts[i], f->line, f->col);
-  return false;
-}
-
-/* Is the innermost function in one, or, with `all`, every function that runs? */
-static bool stack_in_box(QJSCDPAgent *agent, JSContext *ctx, bool all) {
-  FrameInfo f;
-  int r;
-  bool boxed = false;
-
-  if (!agent->boxing) return false;
-  for (int level = 0; (r = read_frame(agent, ctx, level, &f)) >= 0; level++) {
-    if (r == 0) continue;
-    boxed = frame_in_box(agent, &f);
-    release_frame(ctx, &f);
-    if (!all || !boxed) break;
-  }
-  return boxed;
-}
-
-/* ------------------------------------------------------------- pausing --- */
-
-static void handle_message(QJSCDPAgent *agent, const char *json, size_t len);
-
-/* Caller holds the lock. */
-static char *take_message(QJSCDPAgent *agent, void **session) {
-  if (agent->queue_len == 0) return NULL;
-  char *msg = agent->queue[0];
-  *session = agent->queue_session[0];
-  agent->queue_len--;
-  memmove(
-      agent->queue, agent->queue + 1,
-      sizeof(char *) * (size_t)agent->queue_len);
-  memmove(
-      agent->queue_session, agent->queue_session + 1,
-      sizeof(void *) * (size_t)agent->queue_len);
-  return msg;
-}
-
-/* Stops the JS thread here and answers the frontend from inside the engine
-   until it is told to continue. This is the only reason the message queue
-   exists: while this loop is running the JS thread cannot return to whatever
-   would otherwise be pumping it. Takes ownership of data. */
-static void pause_until_resumed(
-    QJSCDPAgent *agent, JSContext *ctx, const char *reason, int breakpoint_id,
-    Json *data) {
-  void *outer = agent->session;
-
-  agent->paused = true;
-  agent->resumed = false;
-  js_mutex_lock(&agent->lock);
-  agent->pause_pending = false;
-  js_mutex_unlock(&agent->lock);
-  agent->mode = MODE_RUN;
-
-  Json *params = json_object();
-  json_set(params, "callFrames", call_frames(agent, ctx));
-  json_set_string(params, "reason", reason);
-  json_set(params, "data", data);
-  if (agent->async_depth) {
-    Json *before = async_trace(agent);
-    if (before) json_set(params, "asyncStackTrace", before);
-  }
-  if (breakpoint_id > 0) {
-    char bid[16];
-    snprintf(bid, sizeof(bid), "%d", breakpoint_id);
-    Json *hit = json_array();
-    json_push(hit, json_string(bid));
-    json_set(params, "hitBreakpoints", hit);
-  }
-  send_event(agent, "Debugger.paused", params);
-
-  bool waited = false;
-  js_mutex_lock(&agent->lock);
-  for (;;) {
-    void *session = NULL;
-    if (agent->dead) break;
-    char *msg = take_message(agent, &session);
-    if (msg) {
-      js_mutex_unlock(&agent->lock);
-      agent->session = session;
-      handle_message(agent, msg, strlen(msg));
-      agent->session = outer;
-      free(msg);
-      js_mutex_lock(&agent->lock);
-      continue;
-    }
-    if (agent->resumed) break;
-    if (agent->wait) {
-      js_mutex_unlock(&agent->lock);
-      waited = true;
-      agent->wait(agent->wait_opaque, true);
-      js_mutex_lock(&agent->lock);
-    } else {
-      js_cond_wait(&agent->cond, &agent->lock);
-    }
-  }
-  js_mutex_unlock(&agent->lock);
-  if (waited && !agent->dead && agent->wait)
-    agent->wait(agent->wait_opaque, false);
-
-  agent->paused = false;
-  /* the ids of the frames and what they showed end with the pause */
-  if (!agent->dead) release_object_group(agent, "backtrace");
-  send_event(agent, "Debugger.resumed", json_object());
-}
-
-/* Re-entrant: an evaluate issued from the pause loop runs instrumented code of
-   its own, and stopping inside it would deadlock the frontend. */
-static bool may_pause(const QJSCDPAgent *agent) {
-  return !agent->paused && !agent->dead && agent->quiet == 0 &&
-         agent->debugger_enabled && !agent->skip_all_pauses;
-}
-
-static int on_statement(
-    JSContext *ctx, JSAtom filename, JSAtom funcname, int line, int col,
-    int flags, void *opaque) {
-  (void)funcname;
-  (void)col;
-  QJSCDPAgent *agent = opaque;
-
-  if (!may_pause(agent)) return 0;
-  enter(agent);
-
-  const char *reason = NULL;
-  int breakpoint_id = 0;
-
-  js_mutex_lock(&agent->lock);
-  const bool asked = agent->pause_pending;
-  js_mutex_unlock(&agent->lock);
-
-  if (asked) {
-    reason = "other";
-  } else if (flags & JS_DEBUG_TRACE_DEBUGGER_STMT) {
-    reason = "debuggerStatement";
-  } else if (agent->mode == MODE_PAUSE_NEXT) {
-    reason = "other";
-  } else if (agent->mode == MODE_STEP_INTO) {
-    reason = "step";
-  } else if (
-      agent->mode == MODE_STEP_OVER &&
-      JS_GetStackDepth(ctx) <= agent->step_depth) {
-    reason = "step";
-  } else if (
-      agent->mode == MODE_STEP_OUT &&
-      JS_GetStackDepth(ctx) < agent->step_depth) {
-    reason = "step";
-  }
-  /* a breakpoint in a black box is there because somebody wants it */
-  if (reason && stack_in_box(agent, ctx, false)) reason = NULL;
-
-  if (!reason && filename != JS_ATOM_NULL && agent->nbps != 0) {
-    const char *file = JS_AtomToCString(ctx, filename);
-    breakpoint_id = breakpoint_at(agent, ctx, file, line);
-    if (breakpoint_id) reason = "other";
-    if (file) JS_FreeCString(ctx, file);
-  }
-
-  if (reason && !agent->dead)
-    pause_until_resumed(agent, ctx, reason, breakpoint_id, NULL);
-  leave(agent);
-  return 0;
-}
-
-static void on_exception(
-    JSContext *ctx, JSValueConst exception, bool uncaught, void *opaque) {
-  QJSCDPAgent *agent = opaque;
-
-  if (!may_pause(agent) ||
-      !(agent->exceptions & (uncaught ? EXC_UNCAUGHT : EXC_CAUGHT)) ||
-      stack_in_box(agent, ctx, uncaught))
-    return;
-  enter(agent);
-  /* describing it can run its toString(), which must not stop */
-  agent->quiet++;
-  Json *data = to_remote_object(agent, ctx, exception, "backtrace");
-  agent->quiet--;
-  json_set_bool(data, "uncaught", uncaught);
-  if (agent->dead)
-    json_free(data);
-  else
-    pause_until_resumed(agent, ctx, "exception", 0, data);
-  leave(agent);
-}
-
-/* The engine asks at each throw only while somebody wants to know. */
-static void watch_exceptions(QJSCDPAgent *agent) {
-  const bool on = agent->debugger_enabled && agent->exceptions != 0;
-  for (int i = 0; i < agent->ntargets; i++)
-    JS_SetDebugExceptionHandler(
-        agent->targets[i].ctx, on ? on_exception : NULL, on ? agent : NULL);
-}
-
-static void resume_with(QJSCDPAgent *agent, PauseMode mode) {
-  agent->mode = mode;
-  agent->step_depth =
-      agent->ntargets ? JS_GetStackDepth(agent->targets[0].ctx) : 0;
-  js_mutex_lock(&agent->lock);
-  agent->resumed = true;
-  js_cond_broadcast(&agent->cond);
-  js_mutex_unlock(&agent->lock);
-}
-
-/* ------------------------------------------------------------- methods --- */
-
-/* A Runtime.CallArgument as a value of the program. On failure `*error` says
-   why, and the result is undefined. */
-static JSValue call_argument(
-    QJSCDPAgent *agent, JSContext *ctx, const Json *arg, const char **error) {
-  const char *object_id = json_get_string(arg, "objectId");
-  const char *name = json_get_string(arg, "unserializableValue");
-  const Json *value = json_get(arg, "value");
-
-  if (object_id) {
-    const RemoteObject *r = find_object(agent, object_id);
-    if (r) return JS_DupValue(ctx, r->value);
-    *error = "No object found for the given objectId";
-    return JS_UNDEFINED;
-  }
-  if (name) {
-    static const struct {
-      const char *name;
-      double value;
-    } numbers[] = {
-        {"NaN", NAN},
-        {"Infinity", INFINITY},
-        {"-Infinity", -INFINITY},
-        {"-0", -0.0}};
-    for (size_t i = 0; i < countof(numbers); i++)
-      if (strcmp(name, numbers[i].name) == 0)
-        return JS_NewFloat64(ctx, numbers[i].value);
-    /* a bigint: digits and an `n` */
-    const char *digits = name + (*name == '-');
-    const size_t n = strspn(digits, "0123456789");
-    if (n != 0 && strcmp(digits + n, "n") == 0) {
-      agent->quiet++;
-      JSValue v =
-          JS_Eval(ctx, name, strlen(name), "<argument>", JS_EVAL_TYPE_GLOBAL);
-      agent->quiet--;
-      if (!JS_IsException(v)) return v;
-      drop_exception(ctx);
-    }
-    *error = "Invalid unserializableValue";
-    return JS_UNDEFINED;
-  }
-  if (value) {
-    size_t len = 0;
-    char *text = json_print(value, &len);
-    if (text) {
-      JSValue v = JS_ParseJSON(ctx, text, len, "<argument>");
-      free(text);
-      if (!JS_IsException(v)) return v;
-      drop_exception(ctx);
-    }
-    *error = "Invalid value";
-  }
-  return JS_UNDEFINED;
-}
-
-/* Takes ownership of value. Answers with the CDP shape shared by everything
-   that evaluates. */
-static void send_evaluation(
-    QJSCDPAgent *agent, JSContext *ctx, int id, JSValue value,
-    const char *group, bool by_value) {
-  Json *result = json_object();
-
-  /* what describes the result runs code of the program */
-  agent->quiet++;
-  if (JS_IsException(value)) {
-    JSValue exc = JS_GetException(ctx);
-    json_set(result, "result", to_remote_object(agent, ctx, exc, group));
-    json_set(
-        result, "exceptionDetails", to_exception_details(agent, ctx, exc));
-    JS_FreeValue(ctx, exc);
-  } else if (by_value && JS_IsObject(value)) {
-    JSValue text = JS_JSONStringify(ctx, value, JS_UNDEFINED, JS_UNDEFINED);
-    if (JS_IsException(text)) {
-      drop_exception(ctx);
-      json_free(result);
-      result = NULL;
-    } else {
-      Json *o = json_object();
-      json_set_string(
-          o, "type", JS_IsFunction(ctx, value) ? "function" : "object");
-      if (JS_IsString(text)) {
-        Json *v = text_of(ctx, text);
-        if (v) v->kind = J_RAW;
-        json_set(o, "value", v);
-      }
-      json_set(result, "result", o);
-    }
-    JS_FreeValue(ctx, text);
-  } else {
-    json_set(result, "result", to_remote_object(agent, ctx, value, group));
-  }
-  JS_FreeValue(ctx, value);
-  agent->quiet--;
-  if (result)
-    send_result(agent, id, result);
-  else
-    send_error(agent, id, "Object couldn't be returned by value");
-}
-
-/* ---- waiting for promises ---- */
-
-static void waiting_unlink(Waiting *w) {
-  if (!w->agent) return;
-  for (Waiting **p = &w->agent->waiting; *p; p = &(*p)->next)
-    if (*p == w) {
-      *p = w->next;
-      break;
-    }
-  w->agent = NULL;
-}
-
-/* The collector freed the functions of a promise. No message is sent from
-   here: it could run code of the embedder's in the middle of a collection. */
-static void waiting_free(Waiting *w) {
-  if (w->agent) {
-    w->lost = true;
-    return;
-  }
-  free(w->group);
-  free(w);
-}
-
-static void *waiting_buffer(
+/* The array buffer that holds the pointer goes, and what it points to. */
+static void *waiting_place_free(
     JSRuntime *rt, void *opaque, void *ptr, size_t size) {
-  (void)rt;
-  (void)opaque;
-  if (size == 0) waiting_free(ptr);
+  if (size == 0) {
+    free(ptr);
+    waiting_free(rt, opaque, NULL);
+  }
   return NULL;
 }
 
-/* Answers those whose promise nobody can settle any more; with `ctx`, all of
-   that context. */
-static void answer_lost(QJSCDPAgent *agent, const JSContext *ctx) {
-  for (Waiting *w = agent->waiting, *next; w; w = next) {
-    next = w->next;
-    if (!w->lost && w->ctx != ctx) continue;
-    void *outer = agent->session;
-    const bool lost = w->lost;
-    const int id = w->id;
-    agent->session = w->session;
-    waiting_unlink(w);
-    if (lost) waiting_free(w);
-    send_error(
-        agent, id,
-        lost ? "Promise was collected" : "Execution context was destroyed.");
-    agent->session = outer;
-    next = agent->waiting; /* sending can change the list */
-  }
-}
-
-static JSValue on_settled(
-    JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv, int rejected,
-    JSValueConst *data) {
-  size_t size = 0;
-  Waiting *w = (Waiting *)JS_GetArrayBuffer(ctx, &size, data[0]);
-  (void)self;
-  if (!w || !w->agent) return JS_UNDEFINED;
-  QJSCDPAgent *agent = w->agent;
-  void *outer = agent->session;
-  JSValue v = JS_DupValue(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
-
-  enter(agent);
-  JS_DupContext(ctx);
-  agent->session = w->session;
-  waiting_unlink(w);
-  send_evaluation(
-      agent, ctx, w->id, rejected ? JS_Throw(ctx, v) : v, w->group,
-      w->by_value);
-  agent->session = outer;
-  JS_FreeContext(ctx);
-  leave(agent);
-  return JS_UNDEFINED;
-}
-
-/* Answers when the promise is settled. False: it cannot be waited for. */
-static bool wait_for(
-    QJSCDPAgent *agent, JSContext *ctx, int id, JSValueConst promise,
-    const char *group, bool by_value) {
-  Waiting *w = calloc(1, sizeof(*w));
-  JSValue data = JS_UNDEFINED, then[2] = {JS_UNDEFINED, JS_UNDEFINED};
-  bool ok = false;
-
-  if (!w) return false;
-  if (group && !(w->group = copy_string(group))) {
-    free(w);
+/* An index of an array: a number below 2^32 - 1 in its plain form. */
+static bool atom_is_index(JSContext *ctx, uint32_t *index, JSAtom atom) {
+  const char *s = JS_AtomToCString(ctx, atom), *p = s;
+  uint64_t v = 0;
+  if (!s) {
+    drop_exception(ctx);
     return false;
   }
-  w->ctx = ctx;
-  w->session = agent->session;
-  w->id = id;
-  w->by_value = by_value;
-  data = JS_NewArrayBuffer(
-      ctx, (uint8_t *)w, sizeof(*w), 0, waiting_buffer, NULL, false);
-  if (JS_IsException(data)) {
-    drop_exception(ctx);
-    waiting_free(w);
-    return false;
-  }
-  w->agent = agent;
-  w->next = agent->waiting;
-  agent->waiting = w;
-  for (int i = 0; i < 2; i++)
-    then[i] = JS_NewCFunctionData(ctx, on_settled, 1, i, 1, &data);
-  if (!JS_IsException(then[0]) && !JS_IsException(then[1])) {
-    const JSAtom name = JS_NewAtom(ctx, "then");
-    agent->quiet++;
-    JSValue r = JS_Invoke(ctx, promise, name, 2, (JSValueConst *)then);
-    agent->quiet--;
-    JS_FreeAtom(ctx, name);
-    ok = !JS_IsException(r);
-    JS_FreeValue(ctx, r);
-  }
-  if (!ok) {
-    drop_exception(ctx);
-    waiting_unlink(w);
-  }
-  JS_FreeValue(ctx, then[0]);
-  JS_FreeValue(ctx, then[1]);
-  JS_FreeValue(ctx, data);
-  return ok;
+  while (*p >= '0' && *p <= '9' && v < UINT32_MAX) v = v * 10 + (uint64_t)(*p++ - '0');
+  const bool is = p != s && !*p && v < UINT32_MAX && (*s != '0' || p == s + 1);
+  JS_FreeCString(ctx, s);
+  *index = (uint32_t)v;
+  return is;
 }
 
-/* Takes ownership of value. Answers a request that ran something, now or, with
-   `awaitPromise`, when the promise it gave is settled. */
-static void answer_evaluation(
-    QJSCDPAgent *agent, JSContext *ctx, int id, JSValue v, const Json *params,
-    const char *group) {
-  const bool by_value = json_get_bool(params, "returnByValue", false);
-
-  if (!agent->dead && json_get_bool(params, "awaitPromise", false) &&
-      JS_IsPromise(v)) {
-    const JSPromiseStateEnum state = JS_PromiseState(ctx, v);
-    if (state == JS_PROMISE_PENDING) {
-      if (!wait_for(agent, ctx, id, v, group, by_value))
-        send_error(agent, id, "The promise cannot be waited for");
-      JS_FreeValue(ctx, v);
-      return;
-    }
-    JSValue settled = JS_PromiseResult(ctx, v);
-    JS_FreeValue(ctx, v);
-    v = state == JS_PROMISE_REJECTED ? JS_Throw(ctx, settled) : settled;
-  }
-  send_evaluation(agent, ctx, id, v, group, by_value);
+static void report_condition_error(
+    QJSCDPAgent *agent, JSContext *ctx, JSValueConst e) {
+  qjs_cdp_exception_thrown(agent, ctx, e, false);
 }
 
-static void call_function_on(QJSCDPAgent *agent, int id, const Json *params) {
-  const char *decl = json_get_string(params, "functionDeclaration");
-  const char *object_id = json_get_string(params, "objectId");
-  const char *group = json_get_string(params, "objectGroup");
-  const Json *list = json_get(params, "arguments");
-  const bool silent = json_get_bool(params, "silent", false);
-  const char *error = NULL;
-  JSContext *ctx;
-  JSValue self = JS_UNDEFINED, fn = JS_UNDEFINED, *args = NULL;
-  char *source = NULL, *own_group = NULL;
-  int n = 0, count = 0;
+/* ---- the methods ---- */
 
-  if (!decl) {
-    send_error(agent, id, "Runtime.callFunctionOn needs a functionDeclaration");
-    return;
-  }
-  if (object_id) {
-    const RemoteObject *r = find_object(agent, object_id);
-    if (!r) {
-      send_error(agent, id, "No object found for the given objectId");
-      return;
-    }
-    ctx = JS_DupContext(r->ctx);
-    self = JS_DupValue(ctx, r->value);
-    /* the result belongs to the group of the object it was asked of */
-    if (!group && r->group) group = own_group = copy_string(r->group);
-  } else {
-    if (!json_get(params, "executionContextId")) {
-      send_error(
-          agent, id, "Either objectId or executionContextId must be specified");
-      return;
-    }
-    ctx = wanted_context(agent, params, "executionContextId");
-    if (!ctx) {
-      send_error_code(agent, id, -32600, "Unknown execution context id");
-      return;
-    }
-    JS_DupContext(ctx);
-  }
-
-  if (list && list->kind == J_ARRAY)
-    for (const Json *a = list->first; a; a = a->next) count++;
-  args = malloc(sizeof(*args) * (size_t)(count + 1));
-  const size_t len = strlen(decl);
-  source = malloc(len + 4);
-  if (!args || !source) {
-    send_error(agent, id, "Out of memory");
-    goto done;
-  }
-  if (count)
-    for (const Json *a = list->first; a; a = a->next) {
-      args[n++] = call_argument(agent, ctx, a, &error);
-      if (error) {
-        send_error(agent, id, error);
-        goto done;
-      }
-    }
-
-  /* a comment may end the declaration */
-  source[0] = '(';
-  memcpy(source + 1, decl, len);
-  memcpy(source + 1 + len, "\n)", 3);
-  if (silent) agent->quiet++;
-  fn = JS_Eval(ctx, source, len + 3, "<call>", JS_EVAL_TYPE_GLOBAL);
-  if (!JS_IsException(fn) && !JS_IsFunction(ctx, fn)) {
-    if (silent) agent->quiet--;
-    send_error(
-        agent, id, "Given expression does not evaluate to a function");
-    goto done;
-  }
-  JSValue v = JS_IsException(fn)
-                  ? JS_EXCEPTION
-                  : JS_Call(ctx, fn, self, n, (JSValueConst *)args);
-  if (silent) agent->quiet--;
-
-  answer_evaluation(agent, ctx, id, v, params, group);
-
-done:
-  for (int i = 0; i < n; i++) JS_FreeValue(ctx, args[i]);
-  JS_FreeValue(ctx, fn);
-  JS_FreeValue(ctx, self);
-  JS_FreeContext(ctx);
-  free(args);
-  free(source);
-  free(own_group);
-}
-
-static void send_properties(QJSCDPAgent *agent, int id, const Json *params) {
-  const RemoteObject *remote =
-      find_object(agent, json_get_string(params, "objectId"));
-  if (!remote) {
-    send_error(agent, id, "No object found for the given objectId");
-    return;
-  }
-
-  /* describing a property remembers it, which can move the table that `remote`
-     points into, and runs code that can let go of the object */
-  JSContext *ctx = JS_DupContext(remote->ctx);
-  const JSValue target = JS_DupValue(ctx, remote->value);
-
-  /* Not JS_GPN_ENUM_ONLY: the frontend asked for own properties and expects the
-     non-enumerable ones too, which is how an empty array still has a `length`
-     to show. */
-  JSPropertyEnum *props = NULL;
-  uint32_t count = 0;
-  agent->quiet++;
-  if (JS_GetOwnPropertyNames(
-          ctx, &props, &count, target, JS_GPN_STRING_MASK) < 0) {
-    agent->quiet--;
-    drop_exception(ctx);
-    JS_FreeValue(ctx, target);
-    JS_FreeContext(ctx);
-    send_error(agent, id, "Could not read the object's properties");
-    return;
-  }
-
-  Json *list = json_array();
-  for (uint32_t i = 0; i < count; i++) {
-    const char *name = JS_AtomToCString(ctx, props[i].atom);
-
-    JSPropertyDescriptor desc;
-    int described = JS_GetOwnProperty(ctx, &desc, target, props[i].atom);
-    if (described < 0) drop_exception(ctx);
-    const int flags = described > 0 ? desc.flags : 0;
-
-    Json *entry = json_object();
-    json_set_string(entry, "name", name);
-    json_set_bool(entry, "isOwn", true);
-    json_set_bool(entry, "writable", (flags & JS_PROP_WRITABLE) != 0);
-    json_set_bool(entry, "configurable", (flags & JS_PROP_CONFIGURABLE) != 0);
-    json_set_bool(entry, "enumerable", (flags & JS_PROP_ENUMERABLE) != 0);
-
-    if (flags & JS_PROP_GETSET) {
-      /* An accessor is described, not invoked. Reading it to fill in a value
-         would run the program's own code to answer a question about it. */
-      if (!JS_IsUndefined(desc.getter))
-        json_set(entry, "get", to_remote_object(agent, ctx, desc.getter, NULL));
-      if (!JS_IsUndefined(desc.setter))
-        json_set(entry, "set", to_remote_object(agent, ctx, desc.setter, NULL));
-    } else if (described > 0) {
-      json_set(entry, "value", to_remote_object(agent, ctx, desc.value, NULL));
-    }
-    if (described > 0) {
-      JS_FreeValue(ctx, desc.value);
-      JS_FreeValue(ctx, desc.getter);
-      JS_FreeValue(ctx, desc.setter);
-    }
-    json_push(list, entry);
-    if (name) JS_FreeCString(ctx, name);
-  }
-  agent->quiet--;
-  JS_FreePropertyEnum(ctx, props, count);
-  JS_FreeValue(ctx, target);
-  JS_FreeContext(ctx);
-
-  Json *result = json_object();
-  json_set(result, "result", list);
-  send_result(agent, id, result);
-}
-
-static Breakpoint *add_breakpoint(
-    QJSCDPAgent *agent, const char *url, const char *condition) {
-  char *u = copy_string(url);
-  char *c = condition && *condition ? copy_string(condition) : NULL;
-
-  if (!u || (condition && *condition && !c) ||
-      !grow(&agent->bps, agent->nbps, sizeof(Breakpoint))) {
-    free(u);
-    free(c);
-    return NULL;
-  }
-  Breakpoint *bp = &agent->bps[agent->nbps++];
-  memset(bp, 0, sizeof(*bp));
-  bp->url = u;
-  bp->condition = c;
-  return bp;
-}
-
-static void set_breakpoint_by_url(
-    QJSCDPAgent *agent, int id, const Json *params) {
-  const char *url = json_get_string(params, "url");
-  if (!url) {
-    send_error(agent, id, "Debugger.setBreakpointByUrl needs a url");
-    return;
-  }
-
-  Breakpoint *bp =
-      add_breakpoint(agent, url, json_get_string(params, "condition"));
-  if (!bp) {
-    send_error(agent, id, "Out of memory");
-    return;
-  }
-  bp->id = ++agent->next_bp_id;
-  bp->line = json_get_int(params, "lineNumber", 0) + 1;
-  bp->col = json_get_int(params, "columnNumber", 0) + 1;
-
-  Json *locations = json_array();
-  for (int i = 0; i < agent->nscripts; i++) {
-    if (!url_matches(agent->scripts[i].url, url)) continue;
-    bp->resolved = true;
-    json_push(
-        locations, make_location(agent->scripts[i].id, bp->line, bp->col));
-  }
-
-  Json *result = json_object();
-  json_set_id(result, "breakpointId", bp->id);
-  json_set(result, "locations", locations);
-  send_result(agent, id, result);
-}
-
-static void remove_breakpoint(QJSCDPAgent *agent, const Json *params) {
-  const char *bid = json_get_string(params, "breakpointId");
-  if (!bid) return;
-  int wanted = atoi(bid);
-  for (int i = 0; i < agent->nbps; i++) {
-    if (agent->bps[i].id != wanted) continue;
-    free(agent->bps[i].url);
-    free(agent->bps[i].condition);
-    agent->bps[i] = agent->bps[--agent->nbps];
-    break;
-  }
-}
-
-/* The context of the function in a frame of the paused program, counted, and
-   the frame's level. NULL: there is no such frame. */
-static JSContext *paused_frame(
-    QJSCDPAgent *agent, const Json *params, int *level) {
-  const char *frame_id = json_get_string(params, "callFrameId");
-  JSDebugFrameInfo info;
-
-  if (!frame_id || !agent->paused || agent->ntargets == 0) return NULL;
-  *level = atoi(frame_id);
-  if (JS_GetFrameInfoAtLevel(agent->targets[0].ctx, *level, &info) < 0 ||
-      !info.realm)
-    return NULL;
-  return JS_DupContext(info.realm);
-}
-
-/* Writes a local in a frame that is stopped, so that the frontend's "edit
-   value" reaches the live frame rather than a copy of it. */
-static void set_variable_value(QJSCDPAgent *agent, int id, const Json *params) {
-  const char *name = json_get_string(params, "variableName");
-  const char *error = NULL;
-  int level = 0;
-  JSContext *ctx = name ? paused_frame(agent, params, &level) : NULL;
-
-  if (!ctx) {
-    send_error(
-        agent, id, "Debugger.setVariableValue needs a call frame and a name");
-    return;
-  }
-  JSValue value =
-      call_argument(agent, ctx, json_get(params, "newValue"), &error);
-  if (!error) {
-    const int rc = JS_SetVariableAtLevel(ctx, level, name, value);
-    if (rc == -2)
-      error = "That binding is a constant";
-    else if (rc != 0)
-      error = "No such variable in that call frame";
-  }
-  JS_FreeContext(ctx);
-  if (error)
-    send_error(agent, id, error);
-  else
-    send_empty_result(agent, id);
-}
-
-static void evaluate(QJSCDPAgent *agent, int id, const Json *params) {
-  const char *expr = json_get_string(params, "expression");
-  /* A contextId naming some other execution context is an invalid request, not
-     an evaluation: answering it would run the expression in the wrong place and
-     the frontend would never know. */
-  JSContext *ctx = wanted_context(agent, params, "contextId");
-  if (!ctx) {
-    send_error_code(agent, id, -32600, "Unknown execution context id");
-    return;
-  }
-  JS_DupContext(ctx);
-  const bool silent = json_get_bool(params, "silent", false);
-  if (silent) agent->quiet++;
-  JSValue v = expr ? JS_Eval(
-                         ctx, expr, strlen(expr), "<evaluate>",
-                         JS_EVAL_TYPE_GLOBAL)
-                   : JS_UNDEFINED;
-  if (silent) agent->quiet--;
-  answer_evaluation(
-      agent, ctx, id, v, params, json_get_string(params, "objectGroup"));
-  JS_FreeContext(ctx);
-}
-
-static void evaluate_on_call_frame(
-    QJSCDPAgent *agent, int id, const Json *params) {
-  const char *expr = json_get_string(params, "expression");
-  int level = 0;
-  JSContext *ctx = paused_frame(agent, params, &level);
-  if (!ctx) {
-    send_error(agent, id, "Can only evaluate on a call frame while paused");
-    return;
-  }
-  JSValue v = expr ? JS_EvalInStackFrame(
-                         ctx, level, expr, strlen(expr), "<evaluate>")
-                   : JS_UNDEFINED;
-  send_evaluation(
-      agent, ctx, id, v, json_get_string(params, "objectGroup"),
-      json_get_bool(params, "returnByValue", false));
-  JS_FreeContext(ctx);
-}
-
-/* ------------------------------------------------------------ dispatch --- */
-
-static bool is(const char *method, const char *name) {
-  return strcmp(method, name) == 0;
-}
-
-/* Every method dispatch() answers. Kept beside it rather than derived from it
-   because the frontend needs the answer before the message is queued, on
-   another thread; CDPTest.EveryAdvertisedMethodIsImplemented keeps the two
-   honest. */
-static const char *const kMethods[] = {
-    "Runtime.evaluate",
-    "Runtime.callFunctionOn",
-    "Runtime.getProperties",
-    "Runtime.releaseObject",
-    "Runtime.releaseObjectGroup",
-    "Runtime.getHeapUsage",
-    "Runtime.discardConsoleEntries",
-    "Debugger.enable",
-    "Debugger.disable",
-    "Debugger.setBreakpointByUrl",
-    "Debugger.removeBreakpoint",
-    "Debugger.setBreakpointsActive",
-    "Debugger.resume",
-    "Debugger.stepOver",
-    "Debugger.stepInto",
-    "Debugger.stepOut",
-    "Debugger.pause",
-    "Debugger.evaluateOnCallFrame",
-    "Debugger.setVariableValue",
-    "Debugger.getScriptSource",
-    "Debugger.setPauseOnExceptions",
-    "Debugger.setAsyncCallStackDepth",
-    "Debugger.setBlackboxPatterns",
-    "Debugger.setBlackboxedRanges",
-    "Debugger.setSkipAllPauses",
+/* `params`: the name of each and a letter for its type, `!` if it has to be
+   there. s string, i integer, n number, b boolean, a array, o object, l a
+   location, c a CallArgument. `open`: also for a frontend that is not trusted.
+   `mine`: the older interface answers it itself. */
+static const struct Method {
+  const char *name;
+  void (*run)(Session *s, int id, const Json *params);
+  const char *params;
+  bool closed, theirs;
+} kMethods[] = {
+    {"Runtime.awaitPromise", runtime_await_promise, "promiseObjectId:s! returnByValue:b generatePreview:b"},
+    {"Runtime.callFunctionOn", runtime_call_function_on,
+     "functionDeclaration:s! objectId:s arguments:a silent:b returnByValue:b generatePreview:b userGesture:b awaitPromise:b executionContextId:i objectGroup:s throwOnSideEffect:b uniqueContextId:s serializationOptions:o"},
+    {"Runtime.compileScript", runtime_compile_script, "expression:s! sourceURL:s! persistScript:b! executionContextId:i"},
+    {"Runtime.disable", runtime_disable, "", false, true},
+    {"Runtime.discardConsoleEntries", runtime_discard, ""},
+    {"Runtime.enable", runtime_enable, "", false, true},
+    {"Runtime.evaluate", runtime_evaluate,
+     "expression:s! objectGroup:s includeCommandLineAPI:b silent:b contextId:i returnByValue:b generatePreview:b userGesture:b awaitPromise:b throwOnSideEffect:b timeout:n disableBreaks:b replMode:b allowUnsafeEvalBlockedByCSP:b uniqueContextId:s serializationOptions:o"},
+    {"Runtime.getIsolateId", runtime_isolate_id, "", false, true},
+    {"Runtime.getHeapUsage", runtime_heap_usage, ""},
+    {"Runtime.getProperties", runtime_get_properties,
+     "objectId:s! ownProperties:b accessorPropertiesOnly:b generatePreview:b nonIndexedPropertiesOnly:b"},
+    {"Runtime.globalLexicalScopeNames", runtime_lexical_names, "executionContextId:i"},
+    {"Runtime.queryObjects", runtime_query_objects, "prototypeObjectId:s! objectGroup:s"},
+    {"Runtime.releaseObject", runtime_release_object, "objectId:s!"},
+    {"Runtime.releaseObjectGroup", runtime_release_group, "objectGroup:s!"},
+    {"Runtime.runIfWaitingForDebugger", runtime_run_if_waiting, "", false, true},
+    {"Runtime.runScript", runtime_run_script,
+     "scriptId:s! executionContextId:i objectGroup:s silent:b includeCommandLineAPI:b returnByValue:b generatePreview:b awaitPromise:b"},
+    {"Runtime.setAsyncCallStackDepth", debugger_async_depth, "maxDepth:i!"},
+    {"Runtime.setCustomObjectFormatterEnabled", runtime_custom_formatters, "enabled:b!", false, true},
+    {"Runtime.setMaxCallStackSizeToCapture", runtime_max_stack, "size:i!", false, true},
+    {"Runtime.terminateExecution", runtime_terminate, ""},
+    {"Runtime.addBinding", runtime_add_binding, "name:s! executionContextId:i executionContextName:s", false, true},
+    {"Runtime.removeBinding", runtime_remove_binding, "name:s!", false, true},
+    {"Runtime.getExceptionDetails", runtime_exception_details, "errorObjectId:s!"},
+    {"Console.enable", console_enable, "", false, true},
+    {"Console.disable", console_disable, "", false, true},
+    {"Console.clearMessages", answer_empty, "", false, true},
+    {"Debugger.continueToLocation", debugger_continue_to, "location:l! targetCallFrames:s"},
+    {"Debugger.disable", debugger_disable, ""},
+    {"Debugger.enable", debugger_enable, "maxScriptsCacheSize:n"},
+    {"Debugger.evaluateOnCallFrame", debugger_evaluate,
+     "callFrameId:s! expression:s! objectGroup:s includeCommandLineAPI:b silent:b returnByValue:b generatePreview:b throwOnSideEffect:b timeout:n scopeNumber:i"},
+    {"Debugger.getPossibleBreakpoints", debugger_possible_breakpoints, "start:l! end:l restrictToFunction:b"},
+    {"Debugger.getScopeChain", debugger_scope_chain, "callFrameId:s!"},
+    {"Debugger.getScriptSource", debugger_source, "scriptId:s!"},
+    {"Debugger.disassembleWasmModule", debugger_wasm, "scriptId:s!"},
+    {"Debugger.nextWasmDisassemblyChunk", debugger_wasm, "streamId:s!"},
+    {"Debugger.getWasmBytecode", debugger_wasm_bytes, "scriptId:s!"},
+    {"Debugger.getStackTrace", debugger_stack_trace, "stackTraceId:o!"},
+    {"Debugger.pause", debugger_pause, ""},
+    {"Debugger.pauseOnAsyncCall", answer_empty, "parentStackTraceId:o!"},
+    {"Debugger.removeBreakpoint", debugger_remove_breakpoint, "breakpointId:s!"},
+    {"Debugger.restartFrame", debugger_restart_frame, "callFrameId:s! mode:s"},
+    {"Debugger.resume", debugger_resume, "terminateOnResume:b"},
+    {"Debugger.searchInContent", debugger_search, "scriptId:s! query:s! caseSensitive:b isRegex:b"},
+    {"Debugger.setAsyncCallStackDepth", debugger_async_depth, "maxDepth:i!"},
+    {"Debugger.setBlackboxExecutionContexts", debugger_box_contexts, "uniqueIds:a!"},
+    {"Debugger.setBlackboxPatterns", debugger_box_patterns, "patterns:a! skipAnonymous:b"},
+    {"Debugger.setBlackboxedRanges", debugger_box_ranges, "scriptId:s! positions:a!"},
+    {"Debugger.setBreakpoint", debugger_set_breakpoint, "location:l! condition:s"},
+    {"Debugger.setInstrumentationBreakpoint", debugger_instrumentation, "instrumentation:s!"},
+    {"Debugger.setBreakpointByUrl", debugger_set_breakpoint_by_url,
+     "lineNumber:i! url:s urlRegex:s scriptHash:s columnNumber:i condition:s"},
+    {"Debugger.setBreakpointOnFunctionCall", debugger_breakpoint_on_call, "objectId:s! condition:s"},
+    {"Debugger.setBreakpointsActive", debugger_breakpoints_active, "active:b!"},
+    {"Debugger.setPauseOnExceptions", debugger_exceptions, "state:s!"},
+    {"Debugger.setReturnValue", debugger_set_return, "newValue:c!"},
+    {"Debugger.setScriptSource", debugger_set_source, "scriptId:s! scriptSource:s! dryRun:b allowTopFrameEditing:b"},
+    {"Debugger.setSkipAllPauses", debugger_skip_pauses, "skip:b!"},
+    {"Debugger.setVariableValue", debugger_set_variable, "scopeNumber:i! variableName:s! newValue:c! callFrameId:s!"},
+    {"Debugger.stepInto", debugger_step_into, "breakOnAsyncCall:b skipList:a"},
+    {"Debugger.stepOut", debugger_step_out, ""},
+    {"Debugger.stepOver", debugger_step_over, "skipList:a enterRanges:a"},
+    {"Profiler.disable", profiler_disable, "", true},
+    {"Profiler.enable", profiler_enable, "", true},
+    {"Profiler.getBestEffortCoverage", profiler_best_effort, "", true},
+    {"Profiler.setSamplingInterval", profiler_interval, "interval:i!", true},
+    {"Profiler.start", profiler_start, "", true},
+    {"Profiler.startPreciseCoverage", profiler_start_coverage, "callCount:b detailed:b allowTriggeredUpdates:b", true},
+    {"Profiler.stop", profiler_stop, "", true},
+    {"Profiler.stopPreciseCoverage", profiler_stop_coverage, "", true},
+    {"Profiler.takePreciseCoverage", profiler_take_coverage, "", true},
+    {"HeapProfiler.addInspectedHeapObject", heap_inspected, "heapObjectId:s!", true},
+    {"HeapProfiler.collectGarbage", heap_collect, "", true},
+    {"HeapProfiler.disable", heap_disable, "", true},
+    {"HeapProfiler.enable", heap_enable, "", true},
+    {"HeapProfiler.getHeapObjectId", heap_id_of_object, "objectId:s!", true},
+    {"HeapProfiler.getObjectByHeapObjectId", heap_object_by_id, "objectId:s! objectGroup:s", true},
+    {"HeapProfiler.getSamplingProfile", heap_get_sampling, "", true},
+    {"HeapProfiler.startSampling", heap_start_sampling,
+     "samplingInterval:n stackDepth:n includeObjectsCollectedByMajorGC:b includeObjectsCollectedByMinorGC:b", true},
+    {"HeapProfiler.startTrackingHeapObjects", heap_start_tracking, "trackAllocations:b", true},
+    {"HeapProfiler.stopSampling", heap_stop_sampling, "", true},
+    {"HeapProfiler.stopTrackingHeapObjects", heap_stop_tracking,
+     "reportProgress:b treatGlobalObjectsAsRoots:b captureNumericValue:b exposeInternals:b", true},
+    {"HeapProfiler.takeHeapSnapshot", heap_snapshot,
+     "reportProgress:b treatGlobalObjectsAsRoots:b captureNumericValue:b exposeInternals:b", true},
+    {"Schema.getDomains", schema_domains, "", true, true},
 };
 
 bool qjs_cdp_handles(const char *method) {
-  if (!method) return false;
-  for (size_t i = 0; i < countof(kMethods); i++)
-    if (is(method, kMethods[i])) return true;
+  for (size_t i = 0; method && i < countof(kMethods); i++)
+    if (strcmp(method, kMethods[i].name) == 0) return !kMethods[i].theirs;
   return false;
 }
 
-static void dispatch(
-    QJSCDPAgent *agent, int id, const char *method, const Json *params) {
-  /* --- Runtime --- */
-  if (is(method, "Runtime.evaluate")) {
-    evaluate(agent, id, params);
-
-  } else if (is(method, "Runtime.callFunctionOn")) {
-    call_function_on(agent, id, params);
-
-  } else if (is(method, "Runtime.getProperties")) {
-    send_properties(agent, id, params);
-
-  } else if (is(method, "Runtime.releaseObject")) {
-    /* Releasing something already released is an error, not a no-op: the
-       frontend is telling us about a reference it believes it holds. */
-    if (release_object(agent, json_get_string(params, "objectId")))
-      send_empty_result(agent, id);
-    else
-      send_error(agent, id, "No object found for the given objectId");
-
-  } else if (is(method, "Runtime.releaseObjectGroup")) {
-    release_object_group(agent, json_get_string(params, "objectGroup"));
-    send_empty_result(agent, id);
-
-  } else if (is(method, "Runtime.getHeapUsage")) {
-    JSMemoryUsage usage;
-    JS_ComputeMemoryUsage(agent->rt, &usage);
-    Json *result = json_object();
-    json_set_int(result, "usedSize", usage.memory_used_size);
-    json_set_int(result, "totalSize", usage.malloc_size);
-    send_result(agent, id, result);
-
-  } else if (is(method, "Runtime.discardConsoleEntries")) {
-    /* the agent keeps no console entries */
-    send_empty_result(agent, id);
-
-    /* --- Debugger --- */
-  } else if (is(method, "Debugger.enable")) {
-    /* Enabling is safe to act on directly -- one more frontend watching cannot
-       hurt another. DISABLING is not, which is why it is the embedder that
-       turns this back off, once it knows no session wants it any more. */
-    qjs_cdp_set_debugger_enabled(agent, true);
-    for (int i = 0; i < agent->nscripts; i++)
-      announce_script(agent, &agent->scripts[i], false);
-    send_empty_result(agent, id);
-
-  } else if (is(method, "Debugger.disable")) {
-    send_empty_result(agent, id);
-
-  } else if (is(method, "Debugger.setBreakpointByUrl")) {
-    set_breakpoint_by_url(agent, id, params);
-
-  } else if (is(method, "Debugger.removeBreakpoint")) {
-    remove_breakpoint(agent, params);
-    send_empty_result(agent, id);
-
-  } else if (is(method, "Debugger.setBreakpointsActive")) {
-    agent->breakpoints_active = json_get_bool(params, "active", true);
-    send_empty_result(agent, id);
-
-  } else if (
-      is(method, "Debugger.resume") || is(method, "Debugger.stepOver") ||
-      is(method, "Debugger.stepInto") || is(method, "Debugger.stepOut")) {
-    send_empty_result(agent, id);
-    if (!agent->dead)
-      resume_with(
-          agent, is(method, "Debugger.resume")     ? MODE_RUN
-                 : is(method, "Debugger.stepOver") ? MODE_STEP_OVER
-                 : is(method, "Debugger.stepInto") ? MODE_STEP_INTO
-                                                   : MODE_STEP_OUT);
-
-  } else if (is(method, "Debugger.pause")) {
-    qjs_cdp_pause(agent);
-    send_empty_result(agent, id);
-
-  } else if (is(method, "Debugger.evaluateOnCallFrame")) {
-    evaluate_on_call_frame(agent, id, params);
-
-  } else if (is(method, "Debugger.setVariableValue")) {
-    set_variable_value(agent, id, params);
-
-  } else if (is(method, "Debugger.getScriptSource")) {
-    const Script *script =
-        find_script_by_id(agent, json_get_string(params, "scriptId"));
-    if (!script) {
-      send_error(agent, id, "No script with that scriptId");
-    } else {
-      Json *result = json_object();
-      json_set_string(result, "scriptSource", script->source);
-      send_result(agent, id, result);
-    }
-
-  } else if (is(method, "Debugger.setSkipAllPauses")) {
-    agent->skip_all_pauses = json_get_bool(params, "skip", false);
-    send_empty_result(agent, id);
-
-  } else if (is(method, "Debugger.setPauseOnExceptions")) {
-    static const char *const states[] = {"none", "caught", "uncaught", "all"};
-    const char *state = json_get_string(params, "state");
-    for (int i = 0; state && i < (int)countof(states); i++)
-      if (strcmp(state, states[i]) == 0) {
-        agent->exceptions = i; /* a state's place is its EXC_* bits */
-        watch_exceptions(agent);
-        send_empty_result(agent, id);
-        return;
+/* What is wrong with a value of that type, or NULL. */
+static const char *type_error(char type, const Json *v) {
+  switch (type) {
+    case 's': return v->kind == J_STRING ? NULL : "string value expected";
+    case 'i':
+      if (v->kind == J_RAW) {
+        const double d = strtod(v->text, NULL);
+        if (d == (double)(int32_t)d) return NULL;
       }
-    send_error(agent, id, "Unknown pause on exceptions mode");
-
-  } else if (is(method, "Debugger.setAsyncCallStackDepth")) {
-    const int depth = json_get_int(params, "maxDepth", 0);
-    set_async_depth(agent, depth);
-    if (depth > 0 && agent->async_depth == 0)
-      send_error(agent, id, "Out of memory");
-    else
-      send_empty_result(agent, id);
-
-  } else if (is(method, "Debugger.setBlackboxPatterns")) {
-    set_box_patterns(agent, id, params);
-
-  } else if (is(method, "Debugger.setBlackboxedRanges")) {
-    set_box_ranges(agent, id, params);
+      return "int32 value expected";
+    case 'n': return v->kind == J_RAW ? NULL : "double value expected";
+    case 'b':
+      return v->kind == J_TRUE || v->kind == J_FALSE ? NULL : "bool value expected";
+    case 'a': return v->kind == J_ARRAY ? NULL : "array expected";
+    default: return v->kind == J_OBJECT ? NULL : "dictionary expected";
   }
 }
 
-static void handle_message(QJSCDPAgent *agent, const char *json, size_t len) {
-  Json *msg = json_parse(json, len);
-  if (!msg) return;
-
-  const int id = json_get_int(msg, "id", 0);
-  const char *method = json_get_string(msg, "method");
-  if (method)
-    dispatch(agent, id, method, json_get(msg, "params"));
-  else
-    send_error(agent, id, "Message had no method");
-  json_free(msg);
+/* True: the request is answered. */
+static bool check_params(Session *s, int id, const char *spec, const Json *params) {
+  char missing[64] = "", field[80];
+  const char *problem = NULL;
+  while (*spec && !problem) {
+    const char *colon = strchr(spec, ':');
+    const int n = (int)(colon - spec);
+    const char type = colon[1];
+    const bool must = colon[2] == '!';
+    char name[64];
+    snprintf(name, sizeof(name), "%.*s", n, spec);
+    spec = colon + 2 + must;
+    while (*spec == ' ') spec++;
+    const Json *v = json_get(params, name);
+    if (!v) {
+      if (must && !*missing) snprintf(missing, sizeof(missing), "%s", name);
+      continue;
+    }
+    problem = type_error(type, v);
+    snprintf(field, sizeof(field), "%s", name);
+    if (problem) break;
+    if (type == 'l') {
+      const Json *f = json_get(v, "scriptId");
+      if (!f || (problem = type_error('s', f))) {
+        problem = problem ? problem : "mandatory field missing";
+        snprintf(field, sizeof(field), "%.40s.scriptId", name);
+      } else if (!(f = json_get(v, "lineNumber")) || (problem = type_error('i', f))) {
+        problem = problem ? problem : "mandatory field missing";
+        snprintf(field, sizeof(field), "%.40s.lineNumber", name);
+      }
+    } else if (type == 'c') {
+      static const char *const names[] = {"objectId", "unserializableValue"};
+      for (int i = 0; i < 2 && !problem; i++) {
+        const Json *f = json_get(v, names[i]);
+        if (f && (problem = type_error('s', f)))
+          snprintf(field, sizeof(field), "%.40s.%s", name, names[i]);
+      }
+    }
+  }
+  if (!problem && *missing) {
+    problem = "mandatory field missing";
+    snprintf(field, sizeof(field), "%s", missing);
+  }
+  if (!problem) return false;
+  char *data = text_format(
+      "Failed to deserialize params.%s - BINDINGS: %s at position 0", field, problem);
+  send_error_code(s, id, -32602, "Invalid parameters", data);
+  free(data);
+  return true;
 }
 
-/* -------------------------------------------------------- the C API ------ */
+static void dispatch(Session *s, const char *text, size_t len) {
+  QJSCDPAgent *agent = s->agent;
+  if (run_is_over(agent)) forget_end(agent);
+  Json *m = json_parse(text, len);
+  if (!m || m->kind != J_OBJECT) {
+    /* nobody can be told which request this was */
+    Json *e = json_object(), *a = json_object();
+    json_set_int(e, "code", -32700);
+    json_set_string(e, "message", m ? "Message must be an object" : "Message must be a valid JSON");
+    json_set(a, "error", e);
+    if (!s->shared) send_message(s, a, true);
+    else json_free(a);
+    json_free(m);
+    return;
+  }
+  const Json *number = json_get(m, "id"), *params = json_get(m, "params");
+  const char *name = json_get_string(m, "method");
+  const int id = json_get_int(m, "id", 0);
+  if (!number || number->kind != J_RAW) {
+    send_error_code(s, 0, -32600, "Message must have integer 'id' property", NULL);
+  } else if (!name) {
+    send_error_code(s, id, -32600, "Message must have string 'method' property", NULL);
+  } else {
+    const struct Method *found = NULL;
+    char *theirs = NULL;
+    for (size_t i = 0; i < countof(kMethods); i++)
+      if (strcmp(name, kMethods[i].name) == 0) found = &kMethods[i];
+    if (!found && s->agent->client.other_method) {
+      char *in = params ? json_print(params, NULL) : NULL;
+      QJSCDPAgent *agent = s->agent;
+      theirs = agent->client.other_method(agent->client.opaque, agent->shared ? agent->session : s->handle, name, in);
+      free(in);
+    }
+    if (found && ((found->closed && !s->trusted) || (found->theirs && s->shared))) found = NULL;
+    if (theirs) {
+      Json *r = json_parse(theirs, strlen(theirs));
+      free(theirs);
+      if (r && r->kind == J_OBJECT) {
+        send_result(s, id, r);
+      } else {
+        json_free(r);
+        send_error_code(s, id, -32603, "Internal error", NULL);
+      }
+    } else if (!found) {
+      char *what = text_format("'%s' wasn't found", name);
+      /* another agent of the shared frontends may know it */
+      if (!s->shared || strchr(name, '.') == NULL)
+        send_error_code(s, id, -32601, what ? what : "", NULL);
+      free(what);
+    } else if (!check_params(s, id, found->params, params)) {
+      found->run(s, id, params);
+    }
+  }
+  json_free(m);
+}
 
-QJSCDPAgent *qjs_cdp_new(
-    JSContext *ctx, int execution_context_id, QJSCDPSendFunc *send,
-    void *send_opaque) {
+static void handle_message(
+    QJSCDPAgent *agent, void *from, const char *json, size_t len) {
+  Session *s = agent->shared;
+  if (!s) {
+    for (s = agent->sessions; s; s = s->next)
+      if (s == from && !s->dead) break;
+    if (!s) return;
+    dispatch(s, json, len);
+    return;
+  }
+  void *outer = agent->session, *asker = s->asker;
+  agent->session = s->asker = from;
+  dispatch(s, json, len);
+  if (agent->dead) return;
+  s->asker = asker;
+  agent->session = outer;
+}
+
+/* ---- agents ---- */
+
+QJSCDPAgent *qjs_cdp_new_agent(JSRuntime *rt, const QJSCDPClient *client) {
+  static _Atomic long long last_isolate; /* agents of other threads count too */
   QJSCDPAgent *agent = calloc(1, sizeof(*agent));
   if (!agent) return NULL;
-  agent->rt = JS_GetRuntime(ctx);
-  agent->send = send;
-  agent->send_opaque = send_opaque;
-  agent->breakpoints_active = true;
-  agent->mode = MODE_RUN;
-  agent->stack_key = JS_UNDEFINED;
-  if (!qjs_cdp_add_context(agent, ctx, execution_context_id)) {
-    free(agent);
-    return NULL;
-  }
+  agent->rt = rt;
+  agent->client = *client;
+  agent->isolate_id = client->isolate_id ? client->isolate_id : ++last_isolate;
+  agent->kind_key = agent->stack_key = JS_UNDEFINED;
+  agent->thrown.value = JS_UNINITIALIZED;
+  agent->keep_messages = true;
+  agent->max_stacks = MAX_ASYNC_STACKS;
   js_mutex_init(&agent->lock);
   js_cond_init(&agent->cond);
+  agent->next_agent = agents;
+  agents = agent;
+  JS_SetDebugScriptHandler(rt, on_script, agent);
+  JS_SetDebugInterruptHandler(rt, on_interrupt, agent);
+  JS_SetDebugMemoryHandler(rt, on_memory, agent);
   return agent;
 }
 
-bool qjs_cdp_add_context(QJSCDPAgent *agent, JSContext *ctx, int id) {
-  if (agent->dead || JS_GetRuntime(ctx) != agent->rt) return false;
-  Target *t = find_target(agent, ctx);
-  if (!t) {
-    if (!grow(&agent->targets, agent->ntargets, sizeof(Target))) return false;
-    t = &agent->targets[agent->ntargets++];
-    t->ctx = ctx;
-    JS_SetDebugTraceHandler(ctx, on_statement, agent);
-    JS_SetDebugTraceArmed(ctx, agent->debugger_enabled);
-    watch_exceptions(agent);
+static void free_context(QJSCDPAgent *agent, Context *c) {
+  for (int i = 0; i < c->nlast; i++) JS_FreeValueRT(agent->rt, c->last[i].value);
+  free(c->last);
+  json_free(c->counters);
+  free(c->name);
+  free(c->origin);
+  free(c->unique);
+  free(c->aux);
+  free(c);
+}
+
+static void sweep_contexts(QJSCDPAgent *agent) {
+  Context *c;
+  while ((c = agent->gone) != NULL) {
+    JSContext *ctx = c->ctx;
+    agent->gone = c->next_gone;
+    free_context(agent, c);
+    JS_FreeContext(ctx);
   }
-  t->id = id;
-  return true;
+}
+
+int qjs_cdp_context_created(
+    QJSCDPAgent *agent, JSContext *ctx, const QJSCDPContextInfo *info) {
+  static _Atomic long long last_unique;
+  if (agent->dead || JS_GetRuntime(ctx) != agent->rt) return 0;
+  Context *c = calloc(1, sizeof(*c));
+  if (!c || !grow(&agent->contexts, agent->ncontexts, sizeof(Context *))) {
+    free(c);
+    return 0;
+  }
+  c->ctx = ctx;
+  c->id = info->id ? info->id : ++agent->last_context;
+  c->group = info->group;
+  c->name = copy_string(info->name ? info->name : "");
+  c->origin = copy_string(info->origin ? info->origin : "");
+  c->aux = info->aux_data ? copy_string(info->aux_data) : NULL;
+  c->unique = text_format("%lld.%lld", agent->isolate_id, ++last_unique);
+  c->counters = json_object();
+  if (JS_IsUndefined(agent->kind_key)) {
+    agent->kind_key = JS_NewPrivateSymbol(ctx, "kind");
+    if (JS_IsException(agent->kind_key)) {
+      drop_exception(ctx);
+      agent->kind_key = JS_UNDEFINED;
+    }
+  }
+  if (!c->name || !c->origin || !c->unique || JS_IsUndefined(agent->kind_key)) {
+    free_context(agent, c);
+    return 0;
+  }
+  agent->contexts[agent->ncontexts++] = c;
+  JS_SetDebugTraceHandler(ctx, on_statement, agent);
+  update_armed(agent);
+  watch_exceptions(agent);
+  enter(agent);
+  const int id = c->id;
+  EACH_SESSION(s, agent, c->group) {
+    if (s->shared) continue;
+    add_bindings_to(s, c);
+    report_context(s, c);
+  }
+  leave(agent);
+  return id;
 }
 
 static void unhook(JSContext *ctx) {
   JS_SetDebugTraceHandler(ctx, NULL, NULL);
   JS_SetDebugExceptionHandler(ctx, NULL, NULL);
+  JS_SetDebugErrorHandler(ctx, NULL, NULL);
+}
+
+/* Takes the context out. With `tell` its frontends hear of it. */
+static void drop_context(QJSCDPAgent *agent, Context *c, bool tell) {
+  JSContext *ctx = JS_DupContext(c->ctx);
+  enter(agent);
+  unhook(ctx);
+  for (int i = 0; i < agent->ncontexts; i++)
+    if (agent->contexts[i] == c) {
+      memmove(agent->contexts + i, agent->contexts + i + 1,
+              sizeof(Context *) * (size_t)(--agent->ncontexts - i));
+      break;
+    }
+  for (int i = 0; i < agent->nmessages; i++)
+    if (agent->messages[i]->ctx == ctx) forget_message_context(agent, agent->messages[i]);
+  EACH_SESSION(s, agent, c->group) {
+    release_context_objects(s, c->id);
+    if (tell && !s->shared && s->runtime_enabled && reported(s, c->id)) {
+      Json *p = json_object();
+      json_set_int(p, "executionContextId", c->id);
+      json_set_string(p, "executionContextUniqueId", c->unique);
+      send_event(s, "Runtime.executionContextDestroyed", p);
+    }
+  }
+  answer_lost(agent, ctx, true);
+  c->next_gone = agent->gone;
+  agent->gone = c;
+  leave(agent);
 }
 
 void qjs_cdp_remove_context(QJSCDPAgent *agent, JSContext *ctx) {
-  Target *t = agent->dead ? NULL : find_target(agent, ctx);
-  if (!t) return;
+  Context *c = agent->dead ? NULL : context_of(agent, ctx);
+  if (c) drop_context(agent, c, true);
+}
+
+void qjs_cdp_reset_group(QJSCDPAgent *agent, int group) {
+  if (agent->dead) return;
   enter(agent);
-  JS_DupContext(ctx);
-  unhook(ctx);
-  agent->ntargets--;
-  memmove(
-      t, t + 1,
-      sizeof(*t) * (size_t)(agent->ntargets - (int)(t - agent->targets)));
-  for (int i = agent->nobjs - 1; i >= 0; i--)
-    if (i < agent->nobjs && agent->objs[i].ctx == ctx) forget_object(agent, i);
-  answer_lost(agent, ctx);
-  JS_FreeContext(ctx);
+  for (int i = agent->nmessages - 1; i >= 0; i--)
+    if (agent->messages[i]->group == group) drop_first_message(agent, i);
+  for (int i = agent->ncontexts - 1; i >= 0; i--)
+    if (i < agent->ncontexts && agent->contexts[i]->group == group)
+      drop_context(agent, agent->contexts[i], false);
+  for (int i = agent->nscripts - 1; i >= 0; i--)
+    if (agent->scripts[i]->group == group) {
+      free_script(agent->scripts[i]);
+      memmove(agent->scripts + i, agent->scripts + i + 1,
+              sizeof(Script *) * (size_t)(--agent->nscripts - i));
+    }
+  EACH_SESSION(s, agent, group) {
+    remove_places(s, NULL);
+    json_free(s->box_ranges);
+    s->box_ranges = NULL;
+    reset_boxes(s);
+    s->nreported = 0;
+    while (s->nobjs) forget_object(s, s->nobjs - 1);
+    if (s->runtime_enabled) send_event(s, "Runtime.executionContextsCleared", NULL);
+  }
   leave(agent);
+}
+
+/* ---- sessions ---- */
+
+static Session *new_session(QJSCDPAgent *agent, int group, void *handle, bool trusted) {
+  Session *s = calloc(1, sizeof(*s)), **end = &agent->sessions;
+  if (!s) return NULL;
+  s->agent = agent;
+  s->group = group;
+  s->handle = handle;
+  s->trusted = trusted;
+  s->number = ++agent->last_session;
+  s->stack_size = -1;
+  s->breakpoints_active = true;
+  s->sampling_interval = 1000;
+  s->bindings = json_array();
+  while (*end) end = &(*end)->next;
+  *end = s;
+  return s;
+}
+
+static void restore_session(Session *s, const Json *state) {
+  const Json *list = json_get(state, "bindings");
+  if (list) {
+    json_free(s->bindings);
+    s->bindings = json_copy(list);
+  }
+  if (json_is_true(state, "runtime")) {
+    send_event(s, "Runtime.executionContextsCleared", NULL);
+    runtime_enable(s, -1, NULL);
+    s->custom_formatters = json_is_true(state, "formatters");
+    s->stack_size = json_get_int(state, "stackSize", 200);
+    for (int i = 0; i < s->agent->ncontexts; i++)
+      if (s->agent->contexts[i]->group == s->group) add_bindings_to(s, s->agent->contexts[i]);
+  }
+  list = json_get(state, "breakpoints");
+  for (const Json *e = list ? list->first : NULL; e; e = e->next) {
+    Breakpoint *b = calloc(1, sizeof(*b));
+    const char *id = json_get_string(e, "id"), *hint = json_get_string(e, "hint"),
+               *condition = json_get_string(e, "condition");
+    if (!b || !id || find_breakpoint(s, id, NULL) ||
+        !grow(&s->bps, s->nbps, sizeof(Breakpoint *))) {
+      free(b);
+      continue;
+    }
+    b->id = copy_string(id);
+    b->type = json_get_int(e, "type", BP_URL);
+    b->selector = copy_string(json_text_of(json_get(e, "selector")));
+    b->condition = condition && *condition ? copy_string(condition) : NULL;
+    b->line = json_get_int(e, "line", 0);
+    b->col = json_get_int(e, "col", 0);
+    b->hint = hint ? copy_string(hint) : NULL;
+    b->prefix = json_get_int(e, "prefix", -1);
+    b->prefix_hash = (uint32_t)json_get_double(e, "prefixHash", 0);
+    s->bps[s->nbps++] = b;
+  }
+  if (json_is_true(state, "debugger")) {
+    const char *pattern = json_get_string(state, "boxPattern");
+    s->box_pattern = pattern ? copy_string(pattern) : NULL;
+    s->box_anonymous = json_is_true(state, "boxAnonymous");
+    s->agent->exceptions = json_get_int(state, "exceptions", 0) & 3;
+    s->skip_pauses = json_is_true(state, "skipPauses");
+    s->breakpoints_active = json_get_bool(state, "active", true);
+    start_debugger(s);
+    set_async_depth(s, json_get_int(state, "asyncDepth", 0));
+  }
+  if (json_is_true(state, "heap")) send_event(s, "HeapProfiler.resetProfiles", NULL);
+  if (json_is_true(state, "profiler")) {
+    s->profiler_enabled = true;
+    if (json_is_true(state, "recording")) s->own_recording = start_recording(s);
+  }
+  if (json_is_true(state, "console")) s->console_enabled = true;
+}
+
+QJSCDPSession *qjs_cdp_connect(
+    QJSCDPAgent *agent, int group, void *handle, const char *state,
+    bool trusted) {
+  if (agent->dead) return NULL;
+  Session *s = new_session(agent, group, handle, trusted);
+  Json *saved = s && state && *state ? json_parse(state, strlen(state)) : NULL;
+  if (saved) {
+    enter(agent);
+    restore_session(s, saved);
+    leave(agent);
+  }
+  json_free(saved);
+  if (s) watch_exceptions(agent);
+  return s;
+}
+
+static Json *breakpoint_state(const Session *s) {
+  Json *list = json_array();
+  for (int i = 0; i < s->nbps; i++) {
+    const Breakpoint *b = s->bps[i];
+    Json *e = json_object();
+    json_set_string(e, "id", b->id);
+    json_set_int(e, "type", b->type);
+    json_set_string(e, "selector", b->selector);
+    json_set_int(e, "line", b->line);
+    json_set_int(e, "col", b->col);
+    if (b->condition) json_set_string(e, "condition", b->condition);
+    if (b->hint) {
+      json_set_string(e, "hint", b->hint);
+      json_set_int(e, "prefix", b->prefix);
+      json_set_int(e, "prefixHash", b->prefix_hash);
+    }
+    json_push(list, e);
+  }
+  return list;
+}
+
+char *qjs_cdp_session_state(QJSCDPSession *s) {
+  Json *j = json_object();
+  json_set_bool(j, "runtime", s->runtime_enabled);
+  json_set_bool(j, "formatters", s->custom_formatters);
+  json_set_int(j, "stackSize", s->stack_size);
+  json_set(j, "bindings", json_copy(s->bindings));
+  json_set_bool(j, "console", s->console_enabled);
+  json_set_bool(j, "debugger", s->debugger_enabled);
+  json_set(j, "breakpoints", breakpoint_state(s));
+  json_set_int(j, "exceptions", s->agent->exceptions);
+  json_set_bool(j, "skipPauses", s->skip_pauses);
+  json_set_bool(j, "active", s->breakpoints_active);
+  json_set_int(j, "asyncDepth", s->async_depth);
+  if (s->box_pattern) json_set_string(j, "boxPattern", s->box_pattern);
+  json_set_bool(j, "boxAnonymous", s->box_anonymous);
+  json_set_bool(j, "profiler", s->profiler_enabled);
+  json_set_bool(j, "recording", s->own_recording != 0);
+  json_set_bool(j, "heap", s->heap_enabled);
+  char *text = json_print(j, NULL);
+  json_free(j);
+  return text;
+}
+
+static void forget_inspected(Session *s) {
+  while (s->ninspected) {
+    s->ninspected--;
+    JS_FreeValueRT(s->agent->rt, s->inspected[s->ninspected]);
+    JS_FreeContext(s->inspected_ctx[s->ninspected]);
+  }
+}
+
+/* What the console calls $0 to $4. */
+static void add_inspected(Session *s, JSContext *ctx, JSValueConst v) {
+  if (s->ninspected == (int)countof(s->inspected)) {
+    s->ninspected--;
+    JSValue old = s->inspected[s->ninspected];
+    JSContext *of = s->inspected_ctx[s->ninspected];
+    JS_FreeValue(of, old);
+    JS_FreeContext(of);
+  }
+  memmove(s->inspected + 1, s->inspected, sizeof(JSValue) * (size_t)s->ninspected);
+  memmove(s->inspected_ctx + 1, s->inspected_ctx, sizeof(JSContext *) * (size_t)s->ninspected);
+  s->inspected[0] = JS_DupValue(ctx, v);
+  s->inspected_ctx[0] = JS_DupContext(ctx);
+  s->ninspected++;
+}
+
+void qjs_cdp_add_inspected(QJSCDPSession *s, JSContext *ctx, JSValueConst v) {
+  if (!s->dead) add_inspected(s, ctx, v);
+}
+
+/* Everything it holds of the program goes; the struct stays for those who are
+   working with it. */
+void qjs_cdp_wait_for(QJSCDPSession *s) { s->holds = true; }
+
+/* The program goes on when the last session that it waits for lets it. */
+static void let_go(Session *s) {
+  QJSCDPAgent *agent = s->agent;
+  s->holds = false;
+  for (const Session *e = agent->sessions; e; e = e->next)
+    if (!e->dead && e->holds && e->group == s->group) return;
+  if (agent->client.run_if_waiting)
+    agent->client.run_if_waiting(agent->client.opaque, s->group);
+}
+
+static void close_session(Session *s) {
+  QJSCDPAgent *agent = s->agent;
+  if (s->dead) return;
+  if (s->holds) let_go(s);
+  if (s->coverage) stop_coverage(s);
+  stop_heap_profiler(s);
+  stop_profiler(s);
+  stop_debugger(s);
+  runtime_disable(s, -1, NULL);
+  set_async_depth(s, 0);
+  s->dead = true;
+  for (Waiting *w = agent->waiting, *next; w; w = next) {
+    next = w->next;
+    if (w->session == s) waiting_done(w);
+  }
+  while (s->nobjs) forget_object(s, s->nobjs - 1);
+  forget_shown(s);
+  forget_inspected(s);
+  for (int i = 0; i < s->ncompiled; i++) {
+    JS_FreeValueRT(agent->rt, s->compiled[i].func);
+    JS_FreeContext(s->compiled[i].ctx);
+  }
+  s->ncompiled = 0;
+  watch_exceptions(agent);
+}
+
+static void free_session(Session *s) {
+  json_free(s->bindings);
+  json_free(s->active);
+  json_free(s->placed);
+  json_free(s->box_cache);
+  free(s->objs);
+  free(s->reported);
+  free(s->compiled);
+  free(s->bps);
+  free(s->profiles);
+  free(s);
+}
+
+static void sweep_sessions(QJSCDPAgent *agent) {
+  sweep_contexts(agent);
+  for (Session **p = &agent->sessions; *p;) {
+    Session *s = *p;
+    if (!s->dead) {
+      p = &s->next;
+      continue;
+    }
+    *p = s->next;
+    free_session(s);
+  }
+}
+
+void qjs_cdp_disconnect(QJSCDPSession *s) {
+  QJSCDPAgent *agent = s->agent;
+  enter(agent);
+  close_session(s);
+  leave(agent);
+}
+
+void qjs_cdp_stop(QJSCDPSession *s) {
+  QJSCDPAgent *agent = s->agent;
+  enter(agent);
+  stop_debugger(s);
+  s->stopping = true;
+  leave(agent);
+}
+
+void qjs_cdp_dispatch(QJSCDPSession *s, const char *json, size_t len) {
+  QJSCDPAgent *agent = s->agent;
+  if (agent->dead || s->dead) return;
+  enter(agent);
+  answer_lost(agent, NULL, false);
+  agent->cut_short = false;
+  agent->dispatching++;
+  dispatch(s, json, len);
+  if (--agent->dispatching == 0 && !agent->dead) answer_lost(agent, NULL, false);
+  leave(agent);
+}
+
+/* ---- pauses the host asks for ---- */
+
+static Json *parse_details(const char *text) {
+  return text && *text ? json_parse(text, strlen(text)) : NULL;
+}
+
+void qjs_cdp_schedule_pause(QJSCDPSession *s, const char *reason, const char *details) {
+  if (s->dead || !s->debugger_enabled || !can_pause(s) || s->agent->paused || !s->breakpoints_active) return;
+  if (!s->reasons || !s->reasons->first) ask_next_call(s->agent, s->group);
+  if (!s->reasons) s->reasons = json_array();
+  add_reason(s->reasons, reason, parse_details(details));
+}
+
+void qjs_cdp_cancel_pause(QJSCDPSession *s) {
+  if (s->dead || s->agent->paused || !s->reasons) return;
+  Json *last = s->reasons->last, *before = NULL;
+  for (Json *e = s->reasons->first; e && e != last; e = e->next) before = e;
+  if (last) {
+    if (before) before->next = NULL;
+    else s->reasons->first = NULL;
+    s->reasons->last = before;
+    json_free(last);
+  }
+  if (!s->reasons->first) {
+    json_free(s->reasons);
+    s->reasons = NULL;
+    s->agent->pause_next = false;
+    s->agent->target_group = 0;
+    update_armed(s->agent);
+  }
+}
+
+void qjs_cdp_break_program(QJSCDPSession *s, JSContext *ctx, const char *reason, const char *details) {
+  QJSCDPAgent *agent = s->agent;
+  const Context *c = context_of(agent, ctx);
+  JSDebugFrameInfo f;
+  if (s->dead || !c || !s->debugger_enabled || !can_pause(s) || !may_pause(agent, c->group)) return;
+  if (!program_frame(ctx, &f) || is_muted(agent, &f) || stack_in_box(agent, ctx, c->group, true)) return;
+  enter(agent);
+  /* what was asked for before is for a pause of its own, later */
+  Json *others = s->reasons;
+  s->reasons = json_array();
+  add_reason(s->reasons, reason, parse_details(details));
+  const int why = agent->step != STEP_NONE ? WHY_STEP : 0;
+  forget_step(agent);
+  const bool end = pause_here(agent, ctx, c->group, why, JS_UNDEFINED, false, false);
+  json_free(s->reasons);
+  s->reasons = NULL;
+  if (s->dead || !s->debugger_enabled) {
+    json_free(others);
+  } else if (others) {
+    s->reasons = others;
+    if (others->first) ask_next_call(agent, s->group);
+  }
+  if (end) {
+    if (!agent->restarting) agent->terminating = true;
+    JS_RequestDebugInterrupt(agent->rt);
+  }
+  leave(agent);
+}
+
+bool qjs_cdp_is_paused(QJSCDPAgent *agent) { return agent->paused; }
+
+void qjs_cdp_set_skip_pauses(QJSCDPSession *s, bool skip) { s->skip_by_host = skip; }
+
+/* ---- exceptions nobody caught ---- */
+
+int qjs_cdp_exception_thrown(
+    QJSCDPAgent *agent, JSContext *ctx, JSValueConst exception, bool in_promise) {
+  Context *c = agent->dead ? NULL : context_of(agent, ctx);
+  Message *m = c && !agent->muted ? calloc(1, sizeof(*m)) : NULL;
+  Json *text;
+  if (!m) return 0;
+  enter(agent);
+  m->kind = MESSAGE_EXCEPTION;
+  m->type = "error";
+  m->time = now_ms(agent);
+  m->group = c->group;
+  m->context = c->id;
+  m->ctx = JS_DupContext(ctx);
+  m->args = malloc(sizeof(JSValue));
+  if (m->args) m->args[m->nargs++] = JS_DupValue(ctx, exception);
+  const int id = m->exception_id = ++agent->exception_id;
+  /* a promise is rejected where the program is now, if nothing was thrown for that */
+  if (!JS_IsError(exception) &&
+      (JS_IsUninitialized(agent->thrown.value) || !JS_IsSameValue(ctx, agent->thrown.value, exception)))
+    remember_throw(agent, ctx, exception, true);
+  const char *const uncaught = in_promise ? "Uncaught (in promise)" : "Uncaught";
+  if (agent->client.message_in_text) {
+    text = exception_text(agent, ctx, exception);
+    char *all = text_format("%s %s", uncaught, json_text_of(text));
+    m->text = json_string(all);
+    free(all);
+    json_free(text);
+  } else {
+    m->text = json_string(uncaught);
+  }
+  if (exception_place(agent, ctx, exception, true, &m->script_id, &m->line, &m->col, &m->trace)) {
+    const Json *frames = json_get(m->trace, "callFrames");
+    if (frames && frames->first) {
+      m->url = json_copy(json_get(frames->first, "url"));
+      if (json_get_int(frames->first, "scriptId", 0) == m->script_id) m->script_id = 0; /* the stack says it */
+    } else {
+      const Script *k = script_by_id(agent, (uint32_t)m->script_id);
+      if (k) m->url = json_string(script_url(agent, k));
+    }
+  } else if (agent->failed_script) {
+    const Script *k = script_by_id(agent, agent->failed_script);
+    m->script_id = (int)agent->failed_script;
+    m->line = m->col = 1;
+    if (k) m->url = json_string(script_url(agent, k));
+  }
+  if (agent->client.exception_data) {
+    char *data = agent->client.exception_data(agent->client.opaque, ctx, exception);
+    if (data) m->details = json_parse(data, strlen(data));
+    free(data);
+  }
+  agent->failed_script = 0;
+  add_message(agent, m);
+  leave(agent);
+  return id;
+}
+
+void qjs_cdp_exception_revoked(
+    QJSCDPAgent *agent, JSContext *ctx, int id, const char *reason) {
+  const Context *c = agent->dead ? NULL : context_of(agent, ctx);
+  Message *m = c ? calloc(1, sizeof(*m)) : NULL;
+  if (!m) return;
+  m->kind = MESSAGE_REVOKED;
+  m->type = "error";
+  m->time = now_ms(agent);
+  m->group = c->group;
+  m->exception_id = id;
+  m->text = json_string(reason);
+  add_message(agent, m);
+}
+
+/* ---- stacks of other programs ---- */
+
+QJSCDPStackId qjs_cdp_store_stack(QJSCDPAgent *agent, JSContext *ctx, const char *what) {
+  QJSCDPStackId id = {0, "", false};
+  const Context *c = agent->dead ? NULL : context_of(agent, ctx);
+  if (!c || !agent->async_depth) return id;
+  id.id = record_stack(agent, ctx, NULL, copy_string(what ? what : ""), 0);
+  snprintf(id.debugger, sizeof(id.debugger), "%lld.%d", agent->isolate_id, c->group);
+  if (agent->pause_async) {
+    agent->pause_async = false;
+    agent->step = STEP_NONE;
+    agent->target_group = 0;
+    update_armed(agent);
+    id.should_pause = true;
+  }
+  return id;
+}
+
+void qjs_cdp_external_task_started(QJSCDPAgent *agent, const QJSCDPStackId *id) {
+  if (agent->dead || !id->id) return;
+  if (grow(&agent->external, agent->nexternal, sizeof(ExternalStack))) {
+    ExternalStack *e = &agent->external[agent->nexternal++];
+    e->id = id->id;
+    snprintf(e->debugger, sizeof(e->debugger), "%s", id->debugger);
+    begin_running(agent, 0);
+    e->running = agent->nrunning;
+  }
+  if (id->should_pause) {
+    agent->pause_task = agent;
+    agent->task_runs = true;
+    agent->pause_depth = agent->ncontexts ? JS_GetStackDepth(agent->contexts[0]->ctx) : 0;
+    update_armed(agent);
+  }
+}
+
+void qjs_cdp_external_task_finished(QJSCDPAgent *agent, const QJSCDPStackId *id) {
+  if (agent->dead || !id->id) return;
+  if (agent->nexternal) {
+    agent->nexternal--;
+    end_running(agent);
+  }
+  if (id->should_pause) end_task(agent, agent);
+}
+
+/* ---- the older interface: one session that all frontends share ---- */
+
+static void send_old(void *opaque, void *handle, const char *json, size_t len) {
+  QJSCDPAgent *agent = opaque;
+  agent->old_send(agent->old_opaque, handle, json, len);
+}
+
+QJSCDPAgent *qjs_cdp_new(
+    JSContext *ctx, int execution_context_id, QJSCDPSendFunc *send,
+    void *send_opaque) {
+  QJSCDPClient client = {0};
+  client.send = send_old;
+  QJSCDPAgent *agent = qjs_cdp_new_agent(JS_GetRuntime(ctx), &client);
+  if (!agent) return NULL;
+  agent->client.opaque = agent;
+  agent->old_send = send;
+  agent->old_opaque = send_opaque;
+  agent->keep_messages = false;
+  agent->shared = new_session(agent, 0, NULL, true);
+  if (agent->shared) agent->shared->shared = true;
+  if (!agent->shared || !qjs_cdp_add_context(agent, ctx, execution_context_id)) {
+    qjs_cdp_free(agent);
+    return NULL;
+  }
+  return agent;
+}
+
+bool qjs_cdp_add_context(QJSCDPAgent *agent, JSContext *ctx, int id) {
+  if (agent->dead) return false;
+  Context *c = context_of(agent, ctx);
+  if (c) {
+    c->id = id;
+    return true;
+  }
+  QJSCDPContextInfo info = {0};
+  info.id = id;
+  const int last = agent->last_context;
+  qjs_cdp_context_created(agent, ctx, &info);
+  agent->last_context = last;
+  c = context_of(agent, ctx);
+  if (c) c->id = id;
+  return c != NULL;
 }
 
 void qjs_cdp_free(QJSCDPAgent *agent) {
   if (!agent || agent->dead) return;
-  for (int i = 0; i < agent->ntargets; i++) unhook(agent->targets[i].ctx);
-  if (agent->async_depth) JS_SetDebugPromiseHook(agent->rt, NULL, NULL);
-  JS_FreeValueRT(agent->rt, agent->stack_key);
-  agent->stack_key = JS_UNDEFINED;
-  while (agent->waiting) {
-    Waiting *w = agent->waiting;
-    waiting_unlink(w);
-    if (w->lost) waiting_free(w);
-  }
-  /* the calls that are running hold a count of the context they work in */
-  agent->ntargets = 0;
-  agent->dead = true;
-  agent->debugger_enabled = false;
   enter(agent);
-  while (agent->nobjs) forget_object(agent, agent->nobjs - 1);
+  for (int i = 0; i < agent->ncontexts; i++) unhook(agent->contexts[i]->ctx);
+  JS_SetDebugScriptHandler(agent->rt, NULL, NULL);
+  JS_SetDebugRunEndHandler(agent->rt, NULL, NULL);
+  JS_SetDebugInterruptHandler(agent->rt, NULL, NULL);
+  JS_SetDebugMemoryHandler(agent->rt, NULL, NULL);
+  JS_RestoreMemoryLimit(agent->rt);
+  JS_SetDebugPromiseHook(agent->rt, NULL, NULL);
+  for (Session *s = agent->sessions; s; s = s->next) close_session(s);
+  agent->dead = true;
+  while (agent->waiting) waiting_done(agent->waiting);
+  while (agent->nmessages) drop_first_message(agent, agent->nmessages - 1);
+  forget_throw(agent);
+  for (int i = 0; i < MAX_MADE; i++) json_free(agent->made[i].trace);
+  sweep_contexts(agent);
+  while (agent->ncontexts) free_context(agent, agent->contexts[--agent->ncontexts]);
+  JS_FreeValueRT(agent->rt, agent->stack_key);
+  JS_FreeValueRT(agent->rt, agent->kind_key);
+  agent->stack_key = agent->kind_key = JS_UNDEFINED;
+  for (QJSCDPAgent **p = &agents; *p; p = &(*p)->next_agent)
+    if (*p == agent) {
+      *p = agent->next_agent;
+      break;
+    }
+  js_mutex_lock(&agent->lock);
+  agent->resumed = true;
+  js_cond_broadcast(&agent->cond);
+  js_mutex_unlock(&agent->lock);
   leave(agent);
 }
 
 static void destroy_agent(QJSCDPAgent *agent) {
-  for (int i = 0; i < agent->nscripts; i++) {
-    free(agent->scripts[i].url);
-    free(agent->scripts[i].source);
-    free(agent->scripts[i].ranges);
-  }
-  for (int i = 0; i < agent->nbps; i++) {
-    free(agent->bps[i].url);
-    free(agent->bps[i].condition);
+  sweep_sessions(agent);
+  for (int i = 0; i < agent->nscripts; i++) free_script(agent->scripts[i]);
+  for (int i = 0; i < agent->nplaces; i++) {
+    free(agent->places[i].bp);
+    free(agent->places[i].condition);
   }
   for (int i = 0; i < agent->queue_len; i++) free(agent->queue[i]);
-
-  for (int i = 0; agent->stacks && i < MAX_ASYNC_STACKS; i++)
-    drop_stack(&agent->stacks[i]);
-  json_free(agent->patterns);
-
+  for (int i = 0; agent->stacks && i < MAX_ASYNC_STACKS; i++) drop_stack(&agent->stacks[i]);
   free(agent->stacks);
   free(agent->running);
   free(agent->tasks);
-  free(agent->targets);
-  free(agent->objs);
+  free(agent->external);
+  free(agent->contexts);
+  free(agent->messages);
   free(agent->scripts);
-  free(agent->bps);
+  free(agent->places);
   free(agent->queue);
   free(agent->queue_session);
-
   js_cond_destroy(&agent->cond);
   js_mutex_destroy(&agent->lock);
   free(agent);
@@ -2425,7 +1411,6 @@ void qjs_cdp_send_message(
     memcpy(copy, json, len);
     copy[len] = '\0';
   }
-
   js_mutex_lock(&agent->lock);
   if (copy && agent->queue_len == agent->queue_cap) {
     const size_t cap = agent->queue_cap ? (size_t)agent->queue_cap * 2 : 8;
@@ -2451,16 +1436,14 @@ void qjs_cdp_send_message(
 void qjs_cdp_poll(QJSCDPAgent *agent) {
   if (agent->dead) return;
   enter(agent);
-  answer_lost(agent, NULL);
+  answer_lost(agent, NULL, false);
   while (!agent->dead) {
-    void *session = NULL, *outer = agent->session;
+    void *session = NULL;
     js_mutex_lock(&agent->lock);
     char *msg = take_message(agent, &session);
     js_mutex_unlock(&agent->lock);
     if (!msg) break;
-    agent->session = session;
-    handle_message(agent, msg, strlen(msg));
-    agent->session = outer;
+    handle_message(agent, session, msg, strlen(msg));
     free(msg);
   }
   leave(agent);
@@ -2469,160 +1452,103 @@ void qjs_cdp_poll(QJSCDPAgent *agent) {
 void qjs_cdp_console_message_in(
     QJSCDPAgent *agent, JSContext *ctx, const char *type, const JSValue *args,
     int count) {
-  if (agent->dead || !find_target(agent, ctx)) return;
+  if (agent->dead || !context_of(agent, ctx)) return;
   enter(agent);
-  JS_DupContext(ctx);
-  agent->quiet++;
-  Json *list = json_array();
-  for (int i = 0; i < count; i++)
-    json_push(list, to_remote_object(agent, ctx, args[i], NULL));
-  agent->quiet--;
-
-  Json *params = json_object();
-  json_set_string(params, "type", type ? type : "log");
-  json_set(params, "args", list);
-  json_set_int(params, "executionContextId", context_id(agent, ctx));
-  json_set_int(params, "timestamp", 0);
-  send_event(agent, "Runtime.consoleAPICalled", params);
-  JS_FreeContext(ctx);
+  Session *s = agent->shared;
+  const bool on = s && s->runtime_enabled;
+  if (s) s->runtime_enabled = true;
+  console_message(
+      agent, ctx, type ? type : "log", count, (JSValueConst *)args,
+      s ? NULL : stack_trace(agent, ctx, 0, trace_limit(agent), true), NULL);
+  if (s) s->runtime_enabled = on;
   leave(agent);
 }
 
 void qjs_cdp_console_message(
     QJSCDPAgent *agent, const char *type, const JSValue *args, int count) {
-  if (agent->ntargets != 0)
-    qjs_cdp_console_message_in(agent, agent->targets[0].ctx, type, args, count);
+  if (agent->ncontexts != 0)
+    qjs_cdp_console_message_in(agent, agent->contexts[0]->ctx, type, args, count);
 }
 
-void qjs_cdp_script_loaded_in(
+/* The engine has told of everything it compiled. What came as bytecode has no
+   source yet, and what was built without a debugger's marks nobody told of. */
+uint32_t qjs_cdp_script_loaded_in(
     QJSCDPAgent *agent, JSContext *ctx, const char *url, const char *source) {
-  if (agent->dead || !find_target(agent, ctx)) return;
-  char *u = copy_string(url ? url : "");
-  char *t = copy_string(source ? source : "");
-
-  if (!u || !t || !grow(&agent->scripts, agent->nscripts, sizeof(Script))) {
-    free(u); /* no memory: the frontend never hears of this script */
-    free(t);
-    return;
+  const Context *c = agent->dead ? NULL : context_of(agent, ctx);
+  if (!c) return 0;
+  const char *name = url ? url : "", *text = source ? source : "";
+  const size_t len = strlen(text);
+  for (int i = agent->nscripts - 1; i >= 0; i--) {
+    Script *k = agent->scripts[i];
+    if (k->context != c->id || (strcmp(k->name, name) != 0 && strcmp(k->url, name) != 0)) continue;
+    if (k->bytecode && len) {
+      free(k->source);
+      k->source = copy_string(text);
+      k->len = k->source ? len : 0;
+      k->bytecode = false;
+      *k->hash = 0;
+      measure_script(k);
+      return k->id;
+    }
+    if (k->len == len && memcmp(k->source, text, len) == 0) return k->id;
   }
-  enter(agent);
-  Script script = {agent->nscripts + 1, context_id(agent, ctx), u, t};
-  if (agent->patterns || agent->box_anonymous)
-    script.boxed = matches_pattern(agent, ctx, u) == 1;
-  if (script.boxed) agent->boxing = true;
-  agent->scripts[agent->nscripts++] = script;
-
-  if (agent->debugger_enabled) {
-    announce_script(agent, &script, true);
-    if (!agent->dead) resolve_breakpoints(agent, &script);
-  }
-  leave(agent);
+  JSDebugScript info = {0};
+  info.id = FIRST_TOLD_SCRIPT + ++agent->ntold;
+  info.ctx = ctx;
+  info.source = text;
+  info.source_len = len;
+  info.filename = name;
+  info.line = info.col = 1;
+  on_script(&info, agent);
+  return info.id;
 }
 
-void qjs_cdp_script_loaded(
+uint32_t qjs_cdp_script_loaded(
     QJSCDPAgent *agent, const char *url, const char *source) {
-  if (agent->ntargets != 0)
-    qjs_cdp_script_loaded_in(agent, agent->targets[0].ctx, url, source);
+  return agent->ncontexts != 0 ? qjs_cdp_script_loaded_in(agent, agent->contexts[0]->ctx, url, source) : 0;
 }
 
 char *qjs_cdp_export_state(QJSCDPAgent *agent) {
-  Json *list = json_array();
-  for (int i = 0; i < agent->nbps; i++) {
-    const Breakpoint *bp = &agent->bps[i];
-    Json *e = json_object();
-    json_set_int(e, "id", bp->id);
-    json_set_string(e, "url", bp->url);
-    json_set_int(e, "line", bp->line);
-    json_set_int(e, "col", bp->col);
-    if (bp->condition) json_set_string(e, "condition", bp->condition);
-    json_push(list, e);
-  }
-
-  Json *state = json_object();
-  json_set_bool(state, "enabled", agent->debugger_enabled);
-  json_set_int(state, "pauseOnExceptions", agent->exceptions);
-  json_set_int(state, "nextBreakpointId", agent->next_bp_id);
-  json_set(state, "breakpoints", list);
-  json_set_int(state, "asyncDepth", agent->async_depth);
-  json_set_bool(state, "boxAnonymous", agent->box_anonymous);
-  if (agent->patterns)
-    json_set(state, "boxPatterns", json_copy(agent->patterns));
-  char *out = json_print(state, NULL);
-  json_free(state);
-  return out;
+  return agent->shared ? qjs_cdp_session_state(agent->shared) : NULL;
 }
 
 void qjs_cdp_import_state(QJSCDPAgent *agent, const char *json) {
   Json *state = json && !agent->dead ? json_parse(json, strlen(json)) : NULL;
-  if (!state) return;
-
-  agent->exceptions = json_get_int(state, "pauseOnExceptions", 0) & 3;
-  agent->next_bp_id = json_get_int(state, "nextBreakpointId", 0);
-  qjs_cdp_set_debugger_enabled(agent, json_get_bool(state, "enabled", false));
-
-  set_async_depth(agent, json_get_int(state, "asyncDepth", 0));
-  agent->box_anonymous = json_get_bool(state, "boxAnonymous", false);
-  json_free(agent->patterns);
-  const Json *boxes = json_get(state, "boxPatterns");
-  agent->patterns = boxes ? json_copy(boxes) : NULL;
-  update_boxes(agent);
-
-  const Json *list = json_get(state, "breakpoints");
-  for (const Json *e = list ? list->first : NULL; e; e = e->next) {
-    const char *url = json_get_string(e, "url");
-    /* Unresolved again on purpose: the scripts are gone with the old runtime,
-       and each one that comes back re-announces the breakpoints it binds. */
-    Breakpoint *bp =
-        url ? add_breakpoint(agent, url, json_get_string(e, "condition"))
-            : NULL;
-    if (bp) {
-      bp->id = json_get_int(e, "id", 0);
-      bp->line = json_get_int(e, "line", 1);
-      bp->col = json_get_int(e, "col", 1);
-    }
+  if (state && agent->shared) {
+    enter(agent);
+    restore_session(agent->shared, state);
+    leave(agent);
   }
   json_free(state);
 }
 
 bool qjs_cdp_debugger_enabled(QJSCDPAgent *agent) {
-  return agent->debugger_enabled;
+  return agent->shared && agent->shared->debugger_enabled;
 }
 
 void qjs_cdp_set_debugger_enabled(QJSCDPAgent *agent, bool enabled) {
-  if (agent->dead) return;
-  agent->debugger_enabled = enabled;
-  /* Disarmed rather than uninstalled: uninstalling the handler would
-     permanently un-instrument everything parsed afterwards. */
-  for (int i = 0; i < agent->ntargets; i++)
-    JS_SetDebugTraceArmed(agent->targets[i].ctx, enabled);
+  Session *s = agent->dead ? NULL : agent->shared;
+  if (!s) return;
+  /* the breakpoints stay: the frontend that set them is not told */
+  s->debugger_enabled = enabled;
+  update_armed(agent);
   watch_exceptions(agent);
 }
 
 char *qjs_cdp_capture_stack_trace(QJSCDPAgent *agent, int frames_to_skip) {
-  if (agent->ntargets == 0) return NULL;
-  JSContext *ctx = agent->targets[0].ctx;
-  Json *frames = json_array();
-  FrameInfo f;
-  int r;
-
-  for (int level = frames_to_skip;
-       (r = read_frame(agent, ctx, level, &f)) >= 0; level++) {
-    if (r == 0) continue;
-    json_push(frames, trace_frame(&f));
-    release_frame(ctx, &f);
-  }
-
-  Json *trace = json_object();
-  json_set(trace, "callFrames", frames);
-  Json *before = agent->async_depth ? async_trace(agent) : NULL;
-  if (before) json_set(trace, "parent", before);
-  char *out = json_print(trace, NULL);
-  json_free(trace);
+  if (agent->ncontexts == 0) return NULL;
+  JSContext *ctx = agent->contexts[0]->ctx;
+  Json *t = json_object();
+  json_set(t, "callFrames", capture_frames(agent, ctx, frames_to_skip, 200));
+  if (agent->async_depth)
+    json_set(t, "parent", stored_trace(agent, running_stack(agent), agent->async_depth));
+  char *out = json_print(t, NULL);
+  json_free(t);
   return out;
 }
 
 void qjs_cdp_set_execution_context(QJSCDPAgent *agent, int id) {
-  if (agent->ntargets != 0) agent->targets[0].id = id;
+  if (agent->ncontexts != 0) agent->contexts[0]->id = id;
 }
 
 void qjs_cdp_pause(QJSCDPAgent *agent) {

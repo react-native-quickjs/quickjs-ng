@@ -170,8 +170,51 @@ static JSValue gc_reader(JSContext *ctx, JSValueConst this_val, int argc, JSValu
     return JS_NewInt64(ctx, js_gc_reader_pause(JS_GetRuntime(ctx), op, argv[1], at));
 }
 
+typedef struct Text { char *s; size_t n, cap; } Text;
+
+static bool text_add(void *opaque, const char *s, size_t len)
+{
+    Text *t = opaque;
+
+    if (t->n + len > t->cap)
+        t->s = realloc(t->s, t->cap = (t->n + len) * 2);
+    memcpy(t->s + t->n, s, len);
+    t->n += len;
+    return true;
+}
+
+// look(kind, v): as a debugger looks at the heap. 0: the text of a snapshot, without a collection before it; 1: the objects with `v` among their prototypes;
+// 2: the object with the number that `v` has; 3: `v` is called and stopped at the first side effect. Whether it was stopped
+static JSValue heap_look(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    JSHeapSnapshotOptions opt = { .no_gc = true };
+    Text t = { 0 };
+    JSValue v;
+    int32_t kind;
+
+    if (JS_ToInt32(ctx, &kind, argv[0]))
+        return JS_EXCEPTION;
+    switch (kind) {
+    case 0:
+        v = JS_WriteHeapSnapshot(rt, &opt, text_add, &t) ? JS_UNDEFINED : JS_NewStringLen(ctx, t.s, t.n);
+        free(t.s);
+        return v;
+    case 1:
+        return JS_QueryObjects(ctx, argv[1]);
+    case 2:
+        return JS_GetHeapObjectById(ctx, JS_GetHeapObjectId(argv[1]));
+    default:
+        JS_SetDebugSideEffects(rt, false);
+        v = JS_Call(ctx, argv[1], JS_UNDEFINED, 0, NULL);
+        kind = JS_SetDebugSideEffects(rt, true);
+        JS_FreeValue(ctx, JS_IsException(v) ? JS_GetException(ctx) : v);
+        return JS_NewBool(ctx, kind);
+    }
+}
+
 static const JSCFunctionListEntry dom_funcs[] = {
-    JS_CFUNC_DEF("reader", 3, gc_reader),
+    JS_CFUNC_DEF("reader", 3, gc_reader), JS_CFUNC_DEF("look", 2, heap_look),
     JS_CFUNC_DEF("create", 0, dom_create), JS_CFUNC_DEF("add", 2, dom_add), JS_CFUNC_DEF("set", 3, dom_set), JS_CFUNC_DEF("at", 2, dom_at),
     JS_CFUNC_DEF("hold", 1, dom_hold), JS_CFUNC_DEF("peakKB", 0, peak_kb), JS_CFUNC_DEF("heap", 0, heap_bytes),
     JS_CFUNC_DEF("split", 0, heap_split),
@@ -213,6 +256,7 @@ int main(int argc, char **argv)
         return 2;
     js_std_set_worker_new_context_func(new_context);
     js_std_init_handlers(rt);
+    JS_SetHostPromiseRejectionTracker(rt, js_std_promise_rejection_tracker, NULL);     // a test that is an async function fails, too
     ctx = new_context(rt);
     js_std_add_helpers(ctx, argc - 1, argv + 1);
     JS_NewClassID(rt, &node_class);
