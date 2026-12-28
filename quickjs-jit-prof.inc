@@ -200,6 +200,20 @@ static int prof_class(JSJitFn *jf, uint32_t pc, int cls)
     return 1;
 }
 
+/* The same where `length` is read of a typed array or an object of the program: those have one kind in common. */
+static int prof_length_kind(JSJitFn *jf, uint32_t pc, int kind)
+{
+    uint8_t *q = &jf->fb[pc];
+
+    if ((q[0] & JF_RAN) && q[1] != kind && q[1] >= JJ_LEN_TA && q[1] != 255) {
+        if (q[1] == JJ_LEN_NAME)
+            return 0;
+        q[1] = JJ_LEN_NAME;
+        return 1;
+    }
+    return prof_class(jf, pc, kind);
+}
+
 /* The receiver's kind at an element access. One place for plain arrays and one kind of typed array is common: a buffer from either. */
 static int prof_kind(JSJitFn *jf, uint32_t pc, int cls)
 {
@@ -309,7 +323,7 @@ static int prof_get2(JSContext *ctx, JSJitFn *jf, JSValue recv, JSAtom atom, int
     JSObject *p, *q, *getter = NULL;
     JSJitGet *g;
     uint32_t i, k = 0, first = 0;
-    int value = 0;
+    int value = 0, full;
 
     if (site == (int)REG_IC_NONE)
         return 0;
@@ -381,7 +395,9 @@ static int prof_get2(JSContext *ctx, JSJitFn *jf, JSValue recv, JSAtom atom, int
         prof_trivial(ctx, getter, recv);
         return 1;
     }
-    if (b->regvm_pic != NULL)
+    /* the interpreter keeps nothing for a key */
+    full = (uint32_t)site >= JIT_KEY_AT(0) || regvm_pic_site_full(b, b->regvm_pic, site);
+    if (b->regvm_pic != NULL && (uint32_t)site < JIT_KEY_AT(0))
         for (i = 0; i < REGVM_PIC_WAYS; i++) {
             const JSRegPIC *e = &b->regvm_pic[i * (uint32_t)b->regvm_pic_count + (uint32_t)site];
 
@@ -411,11 +427,11 @@ static int prof_get2(JSContext *ctx, JSJitFn *jf, JSValue recv, JSAtom atom, int
         prs = find_own_property(&pr, q, atom);
         if (prs != NULL) {
             /* the cache of the interpreter has room for few shapes; when that is used up the others are kept here */
-            if (!(prs->flags & JS_PROP_TMASK) && i == 0 && (own || regvm_pic_site_full(b, b->regvm_pic, site))) {
+            if (!(prs->flags & JS_PROP_TMASK) && i == 0 && (own || full)) {
                 value = 2;
                 break;
             }
-            if (!(prs->flags & JS_PROP_TMASK) && (i > 2 || (i > 0 && regvm_pic_site_full(b, b->regvm_pic, site))) && JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT &&
+            if (!(prs->flags & JS_PROP_TMASK) && (i > 2 || (i > 0 && full)) && JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT &&
                 (JS_VALUE_GET_OBJ(pr->u.value)->class_id == JS_CLASS_BYTECODE_FUNCTION || JS_VALUE_GET_OBJ(pr->u.value)->class_id == JS_CLASS_C_FUNCTION)) {
                 getter = JS_VALUE_GET_OBJ(pr->u.value);
                 value = 1;
@@ -490,6 +506,12 @@ static int prof_super(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue o, JSVal
 
 static int prof_get(JSContext *ctx, JSJitFn *jf, JSValue recv, JSAtom atom, int site) { return prof_get2(ctx, jf, recv, atom, site, 0); }
 
+/* A private name: a symbol that is told from the others by its hash. An object without it is not asked for anything else, a read or a store throws. */
+static int jit_is_private(JSValue key)
+{
+    return JS_VALUE_GET_TAG(key) == JS_TAG_SYMBOL && JS_VALUE_GET_STRING(key)->hash == JS_ATOM_HASH_PRIVATE;
+}
+
 /*
  * An access that has no inline cache. The shape has to be a shared one, which never changes. A definition is learned the second time a shape
  * meets it, when the interpreter has noted where it leads.
@@ -501,11 +523,15 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
     JSJitAcc *a;
     JSObject *p;
     uint32_t i, off = 0;
+    int elsewhere = 0, first = 0, private = jit_is_private(key), view;
 
     if (JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT || !JS_VALUE_GET_OBJ(o)->shape->is_hashed)
         return 0;
     p = JS_VALUE_GET_OBJ(o);
     sh = p->shape;
+    /* a typed array answers for names that can be numbers, and has any other like an ordinary object */
+    view = kind == ACC_GET && is_typed_array(p->class_id) && JS_VALUE_GET_TAG(key) == JS_TAG_STRING &&
+           JS_VALUE_GET_STRING(key)->atom_type == JS_ATOM_TYPE_STRING && !js_atom_like_number(rt, js_get_atom_index(rt, JS_VALUE_GET_STRING(key)));
     if (kind == ACC_BRAND) {
         if (JS_VALUE_GET_TAG(key) != JS_TAG_OBJECT)
             return 0;
@@ -517,9 +543,11 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
             return 0;
         atom = js_symbol_to_atom(ctx, q->u.value);
     } else if (kind != ACC_DEFINE || !JS_IsUndefined(key)) {
-        if (JS_VALUE_GET_TAG(key) == JS_TAG_SYMBOL)
+        /* an exotic object may answer for a symbol itself, never for a private name */
+        if (JS_VALUE_GET_TAG(key) == JS_TAG_SYMBOL &&
+            ((kind != ACC_GET && kind != ACC_PUT) || !p->is_exotic || private))
             atom = js_symbol_to_atom(ctx, key);
-        else if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING && (kind == ACC_DEFINE || !p->is_exotic) && JS_VALUE_GET_STRING(key)->atom_type == JS_ATOM_TYPE_STRING)
+        else if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING && (kind == ACC_DEFINE || !p->is_exotic || view) && JS_VALUE_GET_STRING(key)->atom_type == JS_ATOM_TYPE_STRING)
             atom = js_get_atom_index(rt, JS_VALUE_GET_STRING(key));
         else
             return 0;
@@ -567,18 +595,25 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
         JSProperty *q;
         JSShapeProperty *prs = find_own_property(&q, p, atom);
 
-        if (prs == NULL && kind == ACC_PUT && JS_VALUE_GET_TAG(key) == JS_TAG_STRING && p->extensible) {
+        if (prs == NULL && kind == ACC_PUT && p->extensible &&
+            !private) {
             /* a new property: where the shape led last time, when nothing it inherits from was in the way */
             JSPutAddEntry *e = js_putadd_probe(rt, sh, atom);
 
-            if (e == NULL)
-                return 0;
-            to = e->to_shape;
-            off = e->off;
+            if (e != NULL) {
+                to = e->to_shape;
+                off = e->off;
+            } else {
+                if (p->is_exotic || rt->ic_put_epoch >= JS_IC_EPOCH_MAX || !ic_store_is_plain_add(sh, atom) ||
+                    (to = find_hashed_shape_prop(rt, sh, atom, JS_PROP_C_W_E)) == NULL)
+                    return 0;
+                off = (uint32_t)sh->prop_count;
+            }
         } else {
-            if (prs == NULL || (prs->flags & JS_PROP_TMASK) || (kind == ACC_PUT && !(prs->flags & JS_PROP_WRITABLE)))
+            elsewhere = kind == ACC_GET && prs == NULL && (!p->is_exotic || view) && !private;
+            if (!elsewhere && (prs == NULL || (prs->flags & JS_PROP_TMASK) || (kind == ACC_PUT && !(prs->flags & JS_PROP_WRITABLE))))
                 return 0;
-            off = (uint32_t)(q - p->prop);
+            off = elsewhere ? 0 : (uint32_t)(q - p->prop);
         }
     }
     js_fnbc_gc_force_trace(rt, jf->b);
@@ -590,6 +625,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
         a->pc = pc;
         a->kind = (uint8_t)kind;
         a->key = JS_IsUndefined(key) ? key : jit_keep(rt, key);
+        first = 1;
     } else if (a->n == countof(a->w) || !js_same_value_bits(a->key, key)) {
         for (i = 0; i < a->n; i++) {
             js_free_shape(rt, a->w[i].sh);
@@ -599,6 +635,8 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
         a->many = 1;
         return 1;
     }
+    if (elsewhere)
+        return prof_get2(ctx, jf, o, atom, (int)JIT_KEY_AT(pc), 0) | first;
     a->w[a->n].sh = js_dup_shape(sh);
     a->w[a->n].to = to != NULL ? js_dup_shape(to) : NULL;
     a->w[a->n].epoch = (uint16_t)rt->ic_put_epoch;
@@ -1023,14 +1061,79 @@ static void jit_target_free(JSRuntime *rt, JSJitTarget *t)
     memset(t, 0, sizeof(*t));
 }
 
+/* A bound function seen through to the end; see JJBound. */
+typedef struct JSJitBound { JSObject *to; JSValue thisv, v[JJ_BOUND_ARGS]; int first, drop, n, spread; } JSJitBound;
+
+/* Whether a call of an object of this class can be noted: the engine's functions, and those a host makes, of its own classes or with data of their own. */
+static int jit_calls_class(JSRuntime *rt, const JSObject *p, int ctor)
+{
+    return p->class_id == JS_CLASS_BYTECODE_FUNCTION || p->class_id == JS_CLASS_C_FUNCTION ||
+#if QJS_EMBED
+           (p->class_id == JS_CLASS_HOST_FUNCTION && !ctor) ||
+#endif
+           (rt->class_array[p->class_id].call != NULL && !ctor &&
+            (p->class_id == JS_CLASS_C_FUNCTION_DATA || p->class_id == JS_CLASS_C_CLOSURE || p->class_id >= JS_CLASS_INIT_COUNT));
+}
+
+/* What a call of the bound function `p` comes to. 0: nothing that could be made code of. Nothing in a bound function ever changes. */
+static int jit_bound_of(JSRuntime *rt, JSObject *p, JSJitBound *r)
+{
+    int depth, i;
+
+    memset(r, 0, sizeof(*r));
+    r->thisv = JS_UNDEFINED;
+    for (depth = 0; depth < 8; depth++) {
+        if (p->class_id == JS_CLASS_BOUND_FUNCTION) {
+            const JSBoundFunction *bf = p->u.bound_function;
+
+            if (r->n + bf->argc > JJ_BOUND_ARGS || JS_VALUE_GET_TAG(bf->func_obj) != JS_TAG_OBJECT)
+                return 0;
+            for (i = r->n; i-- > 0;)
+                r->v[i + bf->argc] = r->v[i];
+            for (i = 0; i < bf->argc; i++)
+                r->v[i] = bf->argv[i];
+            r->n += bf->argc;
+            r->thisv = bf->this_val;
+            r->first = 0;
+            p = JS_VALUE_GET_OBJ(bf->func_obj);
+        } else if (p->class_id == JS_CLASS_C_FUNCTION && r->first == 0 && !r->spread && JS_VALUE_GET_TAG(r->thisv) == JS_TAG_OBJECT &&
+                   (jit_calls_class(rt, JS_VALUE_GET_OBJ(r->thisv), 0) || JS_VALUE_GET_OBJ(r->thisv)->class_id == JS_CLASS_BOUND_FUNCTION)) {
+            /* `call` or `apply` of a function that is known */
+            JSObject *f = JS_VALUE_GET_OBJ(r->thisv);
+
+            if (p->u.cfunc.c_function.generic == js_function_call) {
+                if (r->n != 0) {
+                    r->thisv = r->v[0];
+                    r->n--;
+                    for (i = 0; i < r->n; i++)
+                        r->v[i] = r->v[i + 1];
+                } else {
+                    r->first = ++r->drop;
+                }
+            } else if (p->u.cfunc.cproto == JS_CFUNC_generic_magic && p->u.cfunc.c_function.generic_magic == js_function_apply && p->u.cfunc.magic == 0 && r->n == 0) {
+                r->first = ++r->drop;
+                r->spread = ++r->drop;
+            } else {
+                break;
+            }
+            p = f;
+        } else {
+            break;
+        }
+    }
+    r->to = p;
+    return jit_calls_class(rt, p, 0);
+}
+
 /* A call is about to be made. */
-static int prof_call(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee, JSValue this_obj, const JSValue *argv, int argc, int ctor)
+static int prof_target(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee, JSValue this_obj, const JSValue *argv, int argc, int ctor)
 {
     JSRuntime *rt = ctx->rt;
     JSJitCall *c = jit_find_call(jf, pc);
     JSFunctionBytecode *bc = jit_bc_of(callee), *extra = NULL;
     JSObject *p = JS_VALUE_GET_TAG(callee) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(callee) : NULL;
-    int k, news = 0, own = 0;
+    int k, news = 0, own = 0, bound = p != NULL && !ctor && p->class_id == JS_CLASS_BOUND_FUNCTION;
+    JSJitBound to;
 
     if (c == NULL) {
         if (!jit_room(rt, &jf->calls, sizeof(jf->calls[0]), &jf->ccalls, jf->ncalls + 1))
@@ -1041,16 +1144,22 @@ static int prof_call(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee, J
     }
     if (c->n == JC_MANY)
         return 0;
-    /* besides the functions of the engine those a host makes: of its own classes, or with data of their own */
-    if (p == NULL || (bc == NULL && p->class_id != JS_CLASS_C_FUNCTION &&
-#if QJS_EMBED
-                      (p->class_id != JS_CLASS_HOST_FUNCTION || ctor) &&
-#endif
-                      (rt->class_array[p->class_id].call == NULL || ctor ||
-                       (p->class_id != JS_CLASS_C_FUNCTION_DATA && p->class_id != JS_CLASS_C_CLOSURE && p->class_id < JS_CLASS_INIT_COUNT))))
+    if (p == NULL || (bound ? !jit_bound_of(rt, p, &to) : bc == NULL && !jit_calls_class(rt, p, ctor)))
         goto many;
-    if (bc == NULL && p->class_id == JS_CLASS_C_FUNCTION) {
-        if (p->u.cfunc.c_function.generic == js_function_call) {
+    if (bound) {
+        extra = jit_bc_of(JIT_OBJVAL(to.to));
+        if (extra == NULL && to.to->class_id == JS_CLASS_C_FUNCTION) {
+            JSCFunctionType f = to.to->u.cfunc.c_function;
+
+            if (f.generic == js_function_call || f.generic_magic == js_function_apply)
+                extra = to.first == 0 ? jit_bc_of(to.thisv) : to.first <= argc ? jit_bc_of(argv[to.first - 1]) : NULL;
+            else if (to.n != 0)
+                extra = jit_bc_of(to.v[0]);
+            else if (!to.spread && to.drop < argc)
+                extra = jit_bc_of(argv[to.drop]);
+        }
+    } else if (bc == NULL && p->class_id == JS_CLASS_C_FUNCTION) {
+        if (p->u.cfunc.c_function.generic == js_function_call || p->u.cfunc.c_function.generic_magic == js_function_apply) {
             extra = jit_bc_of(this_obj);
             own = jit_is_has_own(this_obj);
         } else if (argc > 0)
@@ -1095,6 +1204,45 @@ many:
         jit_target_free(rt, &c->t[k]);
     c->n = JC_MANY;
     return 1;
+}
+
+/* The same, and what is called through `call`, `apply` or Reflect.apply. */
+static int prof_call(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee, JSValue this_obj, const JSValue *argv, int argc, int ctor)
+{
+    JSObject *p = JS_VALUE_GET_TAG(callee) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(callee) : NULL, *q;
+    JSValue f = this_obj;
+    const JSValue *all = argv;
+    int news = 0, n = 0, listed, nall = argc;
+    JSJitCall *c;
+
+    if (p != NULL && p->class_id == JS_CLASS_C_FUNCTION && !ctor) {
+        listed = p->u.cfunc.c_function.generic_magic == js_function_apply && p->u.cfunc.magic == 0;
+        if (p->u.cfunc.c_function.generic == js_reflect_apply && argc > 0) {
+            f = *argv++;
+            argc--;
+            listed = 1;
+        }
+        if ((listed || p->u.cfunc.c_function.generic == js_function_call) && JS_VALUE_GET_TAG(f) == JS_TAG_OBJECT) {
+            const JSValue *v = argc > 1 ? argv + 1 : NULL;
+
+            n = v != NULL ? argc - 1 : 0;
+            q = listed && n > 0 ? jit_plain_array(ctx, v[0]) : NULL;
+            if (listed) {
+                n = q != NULL ? (int)min_uint32(q->u.array.count, 253) : 0;
+                v = q != NULL ? JS_ARR_VALS_RD(q) : NULL;
+            }
+            news = prof_target(ctx, jf, JIT_GIVEN_AT(pc), f, argc > 0 ? argv[0] : JS_UNDEFINED, v, n, 0);
+            if (listed && (c = jit_find_call(jf, JIT_GIVEN_AT(pc))) != NULL) {
+                int list = argc > 1 && q == NULL ? 255 : argc > 1 ? n + 1 : 0;
+
+                if (list != 0 && c->list != list && c->list != 255) {
+                    c->list = (uint8_t)(c->list == 0 ? list : 255);
+                    news = 1;
+                }
+            }
+        }
+    }
+    return prof_target(ctx, jf, pc, callee, this_obj, all, nall, ctor) | news;
 }
 
 /* Record what the instruction at `ip` is about to do. Returns whether it taught anything. */
@@ -1158,6 +1306,8 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
         FB_OR(pc, k);
         if (!(k & JF_SHAPE))
             news += prof_kind(jf, pc, cls);
+        if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING || JS_VALUE_GET_TAG(key) == JS_TAG_SYMBOL)
+            news += prof_acc(ctx, jf, pc, ACC_GET, o, key, JS_ATOM_NULL);       /* what a read would find says whether there is something */
         break;
     }
     case ROP_add_imm_s: FB_OR(pc, prof_step(REG_BIN_ADD, PREG(v[1]), v[2])); break;
@@ -1237,14 +1387,14 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
         PUT(); break;
     case ROP_get_element:
         ELEM(PREG(v[1]), PREG(v[2]), NULL);
-        if (JS_VALUE_GET_TAG(PREG(v[2])) == JS_TAG_STRING)
+        if (JS_VALUE_GET_TAG(PREG(v[2])) == JS_TAG_STRING || JS_VALUE_GET_TAG(PREG(v[2])) == JS_TAG_SYMBOL)
             news += prof_acc(ctx, jf, pc, ACC_GET, PREG(v[1]), PREG(v[2]), JS_ATOM_NULL);
         break;
     case ROP_put_element: case ROP_put_element_xfer: {
         JSValue val = PREG(v[2]);
 
         ELEM(PREG(v[0]), PREG(v[1]), &val);
-        if (JS_VALUE_GET_TAG(PREG(v[1])) == JS_TAG_STRING)
+        if (JS_VALUE_GET_TAG(PREG(v[1])) == JS_TAG_STRING || JS_VALUE_GET_TAG(PREG(v[1])) == JS_TAG_SYMBOL)
             news += prof_acc(ctx, jf, pc, ACC_PUT, PREG(v[0]), PREG(v[1]), JS_ATOM_NULL);
         break;
     }
@@ -1257,9 +1407,13 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
             news += prof_class(jf, pc, 0);
         else if (JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT && jit_ta_plain(ctx, JS_VALUE_GET_OBJ(o))) {
             jf->ta_len |= (uint16_t)(1 << (JS_VALUE_GET_OBJ(o)->class_id - JS_CLASS_UINT8C_ARRAY));
-            news += prof_class(jf, pc, JJ_LEN_TA + (JS_VALUE_GET_OBJ(o)->class_id - JS_CLASS_UINT8C_ARRAY));
-        } else
+            news += prof_length_kind(jf, pc, JJ_LEN_TA + (JS_VALUE_GET_OBJ(o)->class_id - JS_CLASS_UINT8C_ARRAY));
+        } else if (JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT)
+            news += prof_length_kind(jf, pc, JJ_LEN_NAME);
+        else
             FB_OR(pc, JF_RAN | JF_SHAPE);
+        if (jf->fb[pc + 1] == JJ_LEN_NAME && JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT)
+            news += prof_acc(ctx, jf, pc, ACC_GET, o, JS_MKPTR(JS_TAG_STRING, ctx->rt->atom_array[JS_ATOM_length]), JS_ATOM_NULL);
         if (jf->fb[pc + 1] == 255)
             FB_OR(pc, JF_SHAPE);
         break;
@@ -1357,7 +1511,8 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
         int t = JS_VALUE_GET_TAG(PREG(v[1]));
 
         FB_OR(pc, JF_RAN | (JS_VALUE_GET_TAG(PREG(v[2])) != JS_TAG_OBJECT ? JF_TYPE : 0) |
-                  (t == JS_TAG_INT ? 0 : JS_TAG_IS_FLOAT64(t) ? JF_FLOAT : t == JS_TAG_STRING || t == JS_TAG_STRING_ROPE ? JF_NONNUM : JF_TYPE));
+                  (t == JS_TAG_INT ? 0 : JS_TAG_IS_FLOAT64(t) ? JF_FLOAT : t == JS_TAG_STRING || t == JS_TAG_STRING_ROPE ? JF_NONNUM :
+                   t == JS_TAG_SYMBOL ? JF_SHAPE : JF_TYPE));
         break;
     }
     case ROP_check_object: FB_OR(pc, JF_RAN | (JS_VALUE_GET_TAG(PREG(v[0])) != JS_TAG_OBJECT ? JF_TYPE : 0)); break;

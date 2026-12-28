@@ -822,7 +822,7 @@ static uint32_t native_call(JB *jb, uint32_t nat, uint32_t callee, uint32_t this
 
     if (n < argc)
         n = argc;
-    if (kind == NK_NONE || kind == NK_FIELD || kind == NK_VIEWLEN || n > JJ_MAX_CALL_ARGS)
+    if (kind == NK_NONE || kind == NK_FIELD || kind == NK_VIEWLEN || kind == NK_TALEN || n > JJ_MAX_CALL_ARGS)
         return JN_NONE;
     a[0] = callee;
     a[1] = kind == NK_FUNC || kind == NK_FUNC_MAGIC ? jb_undef(jb) : kind == NK_NEW || kind == NK_NEW_MAGIC ? callee : thisv;     /* one that may be called with `new` is not given `this` */
@@ -1030,8 +1030,25 @@ static uint32_t field_load(JB *jb, const JJPicWay *w, uint32_t o)
     return kind == TA_U32 ? jb_node(jb, J_U32_TO_F64, R_F64, JT_NUM, r, JN_NONE, JN_NONE, 0) : r;
 }
 
+static uint32_t getter_value(JB *jb, const JJPicWay *w, uint32_t o);
+
 /* Read a property whose getter, that of `w`, was found on the watched prototype chain of `o`. */
 uint32_t jb_getter(JB *jb, const JJPicWay *w, uint32_t o)
+{
+    const JJSite *acc = jb->acc;
+    uint8_t aelem = jb->aelem;
+    uint32_t r;
+
+    /* what is built here has accesses of its own */
+    jb->acc = NULL;
+    jb->aelem = 0;
+    r = getter_value(jb, w, o);
+    jb->acc = acc;
+    jb->aelem = aelem;
+    return r;
+}
+
+static uint32_t getter_value(JB *jb, const JJPicWay *w, uint32_t o)
 {
     JJCallee t;
     const void *bc = w->valbc;
@@ -1050,11 +1067,17 @@ uint32_t jb_getter(JB *jb, const JJPicWay *w, uint32_t o)
         return jb->dead ? o : r;
     }
 
+    if ((w->nat & 0xff) == NK_TALEN && !jb->effect && !(jb->inst->fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE))) {
+        /* one that has lost its buffer has the length 0 */
+        jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o, JN_NONE, (uint32_t)jb->g->lay->cls_ta_first + (w->nat >> 8 & 0xff), JX_SHAPE);
+        return jb->dead ? o : jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0);
+    }
+
     /* an instruction that does more than this read cannot be gone on with behind the getter's own exits */
     if (bc != NULL && callee_of(jb, bc, &t) && jb->nextra == 0 &&
         (op == ROP_get_field || op == ROP_get_field_own || op == ROP_get_field2 || op == ROP_get_field2_own || op == ROP_get_local_field ||
          op == ROP_get_local_field_0 || op == ROP_get_local_field_1 || op == ROP_get_local_field_2 || op == ROP_get_local_field_3 ||
-         op == ROP_super_get || op == ROP_get_arg_field || op == ROP_get_this_field || op == ROP_get_this_field2))
+         op == ROP_super_get || op == ROP_get_element || op == ROP_get_length || op == ROP_get_arg_field || op == ROP_get_this_field || op == ROP_get_this_field2))
         return call_target(jb, &t, jb_obj(jb, f), o, NULL, 0, jb->ins->v[0], 0);
     if ((r = native_call(jb, w->nat, f, o, NULL, 0)) != JN_NONE)
         return r;
@@ -1146,29 +1169,43 @@ static uint32_t self_hosted(JB *jb, const JJCallee *t, uint32_t thisv, uint32_t 
     return inline_call(jb, t->selffn, jb_obj(jb, jb_const(jb, (uint64_t)(uintptr_t)t->selfobj)), thisv, a, argc, dst, 0, JN_NONE, NULL);
 }
 
+static uint32_t call_seen(JB *jb, const JJCall *cf, uint32_t callee, uint32_t thisv, uint32_t *args, int argc, int dst, int ctor);
+
+/* f(...) with `th` as `this`, where f itself is an argument of a call: JN_NONE when nothing is known about it. extra: the bytecode of what it was
+   so far, or NULL. */
+static uint32_t given_function(JB *jb, const void *extra, uint32_t f, uint32_t th, uint32_t *args, int argc, int dst)
+{
+    const JVObj *v = jb_vfunc_of(jb, f);
+    const void *bc = v != NULL ? v->clos->b : known_bc(jb, f);
+    JJCallee k;
+
+    if (bc != NULL && callee_of(jb, bc, &k))
+        return call_target(jb, &k, f, th, args, argc, dst, 0);
+    if (extra != NULL && bc == NULL && !(jb->inst->fn->fb[jb->pc] & JF_SHAPE) && callee_of(jb, extra, &k)) {
+        f = jb_obj(jb, f);
+        if (jb->dead)
+            return f;
+        jb_check(jb, J_CHECK_BC, R_NONE, 0, f, JN_NONE, jb_const_index(jb, (uint64_t)(uintptr_t)extra), JX_TARGET);
+        return call_target(jb, &k, f, th, args, argc, dst, 0);
+    }
+    return JN_NONE;
+}
+
 /* f.call(t, ...): the call of f itself. */
 static uint32_t function_call(JB *jb, const JJCallee *t, uint32_t callee, uint32_t f, uint32_t *args, int argc, int dst)
 {
-    JJCallee k;
-    uint32_t th = argc > 0 ? args[0] : jb_undef(jb);
+    uint32_t th = argc > 0 ? args[0] : jb_undef(jb), r;
 
-    const JVObj *v = jb_vfunc_of(jb, f);
-
-    if (!(jj_at(jb->g, f)->type & JT_OBJ) || (jb_virt(jb, f) != NULL && v == NULL))
+    if (!(jj_at(jb->g, f)->type & JT_OBJ) || (jb_virt(jb, f) != NULL && jb_vfunc_of(jb, f) == NULL))
         return window_call(jb, JH_CALL_NATIVE, callee, f, args, argc);
     if (argc > 0) {
         args++;
         argc--;
     }
-    if (v != NULL && callee_of(jb, v->clos->b, &k))
-        return call_target(jb, &k, f, th, args, argc, dst, 0);
-    if (t->extra != NULL && !(jb->inst->fn->fb[jb->pc] & JF_SHAPE) && callee_of(jb, t->extra, &k)) {
-        f = jb_obj(jb, f);
-        if (jb->dead)
-            return f;
-        jb_check(jb, J_CHECK_BC, R_NONE, 0, f, JN_NONE, jb_const_index(jb, (uint64_t)(uintptr_t)t->extra), JX_TARGET);
-        return call_target(jb, &k, f, th, args, argc, dst, 0);
-    }
+    if (t->given != NULL && !(t->own && argc == 1))
+        return call_seen(jb, t->given, f, th, args, argc, dst, 0);
+    if ((r = given_function(jb, t->extra, f, th, args, argc, dst)) != JN_NONE)
+        return r;
     if (t->own && argc == 1) {
         /* f was that function so far: the helper looks, and calls any other */
         uint32_t c[3] = { th, args[0], f };
@@ -1176,6 +1213,118 @@ static uint32_t function_call(JB *jb, const JJCallee *t, uint32_t callee, uint32
         return jb_call(jb, J_CALL_H, JH_HAS_OWN, R_TAG, JT_ANY, 3, c);
     }
     return window_call(jb, JH_CALL, f, th, args, argc);
+}
+
+/* The arguments that `list` stands for in a call by `apply`: those of an array that was never made; -1 when it is anything else. */
+static int listed_args(JB *jb, uint32_t list, uint32_t *a, int room)
+{
+    const JVObj *v;
+
+    list = jb_res(jb, list);
+    v = jb_virt(jb, list);
+    if (v == NULL || v->shape != JV_ARRAY || (int)v->n > room)
+        return -1;
+    memcpy(a, v->f, v->n * sizeof(a[0]));
+    return (int)v->n;
+}
+
+/* The same for a list that is in memory, a plain array that always had so many elements: they are read before anything runs. */
+static int kept_args(JB *jb, const JJCall *seen, uint32_t list, uint32_t *a)
+{
+    uint32_t c, el;
+    int i, n = seen->list - 1;
+
+    list = jb_res(jb, list);
+    if (seen->list == 0 || seen->list == 255 || n > JJ_MAX_CALL_ARGS || jb->effect || (jb->inst->fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE | JF_BOUNDS)) ||
+        jb_virt(jb, list) != NULL || !(jj_at(jb->g, list)->type & JT_OBJ))
+        return -1;
+    list = jb_obj(jb, jb_tag(jb, list));
+    if (jb->dead || jb->g->failed)
+        return 0;
+    jb_check(jb, J_CHECK_ARR, R_NONE, 0, list, JN_NONE, 0, JX_BOUNDS);
+    jb_check(jb, J_CHECK_END, R_NONE, 0, list, JN_NONE, 0, JX_BOUNDS);
+    c = jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, list, JN_NONE, JN_NONE, 0);
+    jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, c, jb_i32(jb, n + 1), 0, JX_BOUNDS);
+    if (n != 0)
+        jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, jb_i32(jb, n - 1), c, 0, JX_BOUNDS);
+    el = jb_node(jb, J_LOAD_ELEMS, R_PTR, 0, list, JN_NONE, JN_NONE, 0);
+    for (i = 0; i < n && !jb->dead; i++)
+        a[i] = jb_check3(jb, J_LOAD_ELEM, R_TAG, JT_ANY, el, jb_i32(jb, i), list, 0, JX_BOUNDS);
+    return n;
+}
+
+/* Reflect.apply(f, th, list) or f.apply(th, list): the call of f, if the elements of the list are known here; else JN_NONE. */
+static uint32_t function_apply(JB *jb, const JJCallee *t, uint32_t thisv, const uint32_t *args, int argc, int dst)
+{
+    uint32_t a[JJ_MAX_CALL_ARGS], f = thisv, th, r;
+    int n = 0;
+
+    if (t->intrin == JI_REFLAPPLY) {
+        if (argc < 3)
+            return JN_NONE;
+        f = args[0];
+        args++;
+        argc--;
+    }
+    if (!(jj_at(jb->g, f)->type & JT_OBJ) || (jb_virt(jb, f) != NULL && jb_vfunc_of(jb, f) == NULL))
+        return JN_NONE;
+    if (argc > 1 && (n = listed_args(jb, args[1], a, JJ_MAX_CALL_ARGS)) < 0 && (t->given == NULL || (n = kept_args(jb, t->given, args[1], a)) < 0))
+        return JN_NONE;
+    if (jb->dead || jb->g->failed)
+        return f;
+    th = argc > 0 ? args[0] : jb_undef(jb);
+    if (t->given != NULL)
+        return call_seen(jb, t->given, f, th, a, n, dst, 0);
+    if ((r = given_function(jb, t->extra, f, th, a, n, dst)) != JN_NONE)
+        return r;
+    return window_call(jb, JH_CALL, f, th, a, n);
+}
+
+/* The call of a function that is no JS function, `t`, whose identity is established. */
+static uint32_t native_target(JB *jb, const JJCallee *t, uint32_t callee, uint32_t thisv, uint32_t *args, int argc, int dst, int ctor)
+{
+    uint32_t r;
+
+    if (!ctor && t->intrin == JI_FNCALL)
+        return function_call(jb, t, callee, thisv, args, argc, dst);
+    if (!ctor && (t->intrin == JI_FNAPPLY || t->intrin == JI_REFLAPPLY)) {
+        r = function_apply(jb, t, thisv, args, argc, dst);
+        return r != JN_NONE ? r : call_target(jb, t, callee, thisv, args, argc, dst, 0);
+    }
+    r = t->intrin == JI_ARRAY && argc <= JJ_MAX_CALL_ARGS ? new_array(jb, callee, args, argc) : ctor ? JN_NONE : self_hosted(jb, t, thisv, args, argc, dst);
+    if (r == JN_NONE && !ctor && t->intrin != JI_NONE && !jb->dead)
+        r = intrinsic(jb, t->intrin, t->cfn, callee, thisv, args, argc);
+    if (r != JN_NONE || jb->g->failed || jb->dead)
+        return r != JN_NONE ? r : jb_undef(jb);
+    return call_target(jb, t, callee, thisv, args, argc, dst, ctor);
+}
+
+/* The call of the bound function `b`: that of the function it leads to. JN_NONE when it has to be called itself. */
+static uint32_t bound_call(JB *jb, const JJBound *b, const uint32_t *args, int argc, int dst)
+{
+    uint32_t a[JJ_MAX_CALL_ARGS], f, th;
+    int n = b->n, k;
+
+    if (b->spread != 0) {
+        k = b->spread > argc ? 0 : listed_args(jb, args[b->spread - 1], a + n, JJ_MAX_CALL_ARGS - n);
+        if (k < 0)
+            return JN_NONE;
+        n += k;
+    } else {
+        if (n + argc - b->drop > JJ_MAX_CALL_ARGS)
+            return JN_NONE;
+        for (k = b->drop; k < argc; k++)
+            a[n++] = args[k];
+    }
+    for (k = 0; k < b->n; k++)
+        a[k] = jb_const(jb, b->v[k]);
+    th = b->first == 0 ? jb_const(jb, b->thisv) : b->first <= argc ? args[b->first - 1] : jb_undef(jb);
+    f = jb_const(jb, (uint64_t)(uintptr_t)b->fn);
+    if (b->to.kind == JC_JS) {
+        jb_know_fn(jb, f, b->to.obj);
+        return call_target(jb, &b->to, f, th, a, n, dst, 0);
+    }
+    return native_target(jb, &b->to, f, th, a, n, dst, 0);
 }
 
 /* super(...): the constructor of the parent class, for a new object of the class `nt`. */
@@ -1242,16 +1391,23 @@ static uint32_t super_call(JB *jb, uint32_t callee, uint32_t nt, uint32_t *args,
 
 uint32_t jb_do_call(JB *jb, uint32_t callee, uint32_t thisv, uint32_t *args, int argc, int dst, int ctor)
 {
+    /* `new C()` names C twice; anything else (super, Reflect) is not a plain construct */
+    if (ctor && callee != thisv)
+        return super_call(jb, callee, thisv, args, argc, dst);
+    return call_seen(jb, call_feedback(jb->inst->fn, jb->pc), callee, thisv, args, argc, dst, ctor);
+}
+
+/* The call of `callee`, where those of `cf` were called so far; NULL: nothing is known. */
+static uint32_t call_seen(JB *jb, const JJCall *cf, uint32_t callee, uint32_t thisv, uint32_t *args, int argc, int dst, int ctor)
+{
     JGraph *g = jb->g;
     JJFn *fn = jb->inst->fn;
-    const JJCall *cf = call_feedback(fn, jb->pc);
     const JJCallee *t;
     int fb = fn->fb[jb->pc], generic = ctor ? JH_CONSTRUCT : JH_CALL, i, nt;
     const void *kbc;
 
-    /* `new C()` names C twice; anything else (super, Reflect) is not a plain construct */
-    if (ctor && callee != thisv)
-        return super_call(jb, callee, thisv, args, argc, dst);
+    if (cf != NULL)
+        *(uint8_t *)(uintptr_t)&cf->used = JU_ANY;
     /* a function made here, or handed in by the code around an inlined one */
     kbc = known_bc(jb, callee);
     nt = cf != NULL && cf->n != JC_MANY ? cf->n : 0;
@@ -1292,16 +1448,15 @@ uint32_t jb_do_call(JB *jb, uint32_t callee, uint32_t thisv, uint32_t *args, int
         } else if (t->kind == JC_JS) {
             jb_check(jb, J_CHECK_BC, R_NONE, 0, callee, JN_NONE, jb_const_index(jb, (uint64_t)(uintptr_t)t->obj), JX_TARGET);
         } else {
-            uint32_t r;
-
             jb_check(jb, J_CHECK_IS, R_NONE, 0, callee, JN_NONE, jb_const_index(jb, (uint64_t)(uintptr_t)t->obj), JX_TARGET);
-            if (!ctor && t->intrin == JI_FNCALL)
-                return function_call(jb, t, callee, thisv, args, argc, dst);
-            r = t->intrin == JI_ARRAY && argc <= JJ_MAX_CALL_ARGS ? new_array(jb, callee, args, argc) : ctor ? JN_NONE : self_hosted(jb, t, thisv, args, argc, dst);
-            if (r == JN_NONE && !ctor && t->intrin != JI_NONE && !jb->dead)
-                r = intrinsic(jb, t->intrin, t->cfn, callee, thisv, args, argc);
-            if (r != JN_NONE || g->failed || jb->dead)
-                return r != JN_NONE ? r : jb_undef(jb);
+            if (jb->dead)
+                return callee;
+            if (t->bound != NULL) {
+                uint32_t r = bound_call(jb, t->bound, args, argc, dst);
+
+                return r != JN_NONE ? r : window_call(jb, generic, callee, thisv, args, argc);
+            }
+            return native_target(jb, t, callee, thisv, args, argc, dst, ctor);
         }
         return call_target(jb, t, callee, thisv, args, argc, dst, ctor);
     }

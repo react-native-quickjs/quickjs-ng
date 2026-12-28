@@ -160,7 +160,8 @@ static JSValue jit_call(JSContext *ctx, JSValue callee, JSValue this_obj, JSValu
         if (k != JS_LEAN_NONE && k != JS_LEAN_FCALL && js_lean_call(ctx, p, k, this_obj, argc, vc(argv), &rv))
             return rv;
         if (k == JS_LEAN_FCALL && JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT &&
-            JS_VALUE_GET_OBJ(this_obj)->class_id == JS_CLASS_BYTECODE_FUNCTION && !js_check_stack_overflow(ctx->rt, 1024))
+            (JS_VALUE_GET_OBJ(this_obj)->class_id == JS_CLASS_BYTECODE_FUNCTION ||
+             JS_VALUE_GET_OBJ(this_obj)->class_id == JS_CLASS_C_FUNCTION) && !js_check_stack_overflow(ctx->rt, 1024))
             return jit_call(ctx, this_obj, argc > 0 ? argv[0] : JS_UNDEFINED, argv + (argc > 0), argc - (argc > 0));
         if (regvm_call_native(ctx, callee, this_obj, argc, vc(argv), &rv) ||
             js_call_c_function_fast(ctx, callee, this_obj, argc, vc(argv), 0, &rv))
@@ -168,6 +169,16 @@ static JSValue jit_call(JSContext *ctx, JSValue callee, JSValue this_obj, JSValu
     } else if (p->class_id == JS_CLASS_BOUND_FUNCTION) {
         const JSBoundFunction *bf = p->u.bound_function;
 
+        if (bf->argc == 0 && !js_check_stack_overflow(ctx->rt, 1024)) {
+            /* the arguments stay where they are; the bound function holds all that it leads to */
+            JSValue func = bf->func_obj, self = bf->this_val;
+            JIT_ENTER(ctx, 1, callee);
+
+            js_bound_target(ctx, &func, &self, &argc, (JSValueConst **)&argv);
+            rv = jit_call(ctx, func, self, argv, argc);
+            JIT_LEAVE(ctx);
+            return rv;
+        }
         if (bf->argc + argc <= JJ_MAX_CALL_ARGS && !js_check_stack_overflow(ctx->rt, 1024)) {
             JSValue buf[JJ_MAX_CALL_ARGS + 1];
             int i, n = bf->argc + argc;
@@ -1338,6 +1349,9 @@ static JSValue jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JSValue 
     }
     else if (n == 1 && callee == nt && JS_VALUE_GET_TAG(callee) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(w[0]) == JS_TAG_OBJECT)
         r = jit_typed_from(ctx, callee, w[0]);
+    else if (n == 3 && JS_VALUE_GET_TAG(callee) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(callee)->class_id == JS_CLASS_C_FUNCTION &&
+             JS_VALUE_GET_OBJ(callee)->u.cfunc.c_function.constructor_magic == js_typed_array_constructor && JS_VALUE_GET_OBJ(callee)->u.cfunc.realm == ctx)
+        r = js_typed_view_new(ctx, nt, vc(w), JS_VALUE_GET_OBJ(callee)->u.cfunc.magic);
     if (JS_IsUninitialized(r))
         r = JS_CallConstructorInternal(ctx, callee, nt, (int)n, vc(w), 0);
     JIT_LEAVE(ctx);

@@ -2567,7 +2567,7 @@ static int keep_cold(L *l, LCold *c, const JNode *x, int here)
             keep_call(l, JH_K_STORE_SLOT, x->in, 2, x->aux >> 3 | JK_LAST, f);
             break;
         }
-        if ((x->aux & 7) != 0 || x->aux >> 3 >= JK_LAST || !keep_call(l, JH_K_STORE_SLOT, x->in, 2, x->aux >> 3, f))
+        if ((x->aux & 6) != 0 || x->aux >> 3 >= JK_LAST || !keep_call(l, JH_K_STORE_SLOT, x->in, 2, x->aux >> 3, f))
             return 0;
         break;
     case J_STORE_ELEM:
@@ -2995,7 +2995,7 @@ static void emit_cold(L *l, LCold *c)
         }
         parallel(l, m, nargs);
         if (x->op == J_STORE_SLOT)
-            ja_movi(A, arg_regs[3], x->aux);
+            ja_movi(A, arg_regs[3], x->aux & ~1u);
         ja_mov(A, arg_regs[0], JR_CTX);
         ja_call_helper(A, x->op == J_STORE_SLOT ? JH_STORE_SLOT : JH_STORE_ELEM);
         break;
@@ -3461,7 +3461,7 @@ static void spare_store(L *l, uint32_t n, uint32_t valn, int over, uint32_t slow
     JAsm *A = &l->A;
     const JJLayout *lay = l->lay;
     int elem = x->op == J_STORE_ELEM, a;
-    int32_t off = elem ? 0 : (int32_t)x->aux, v;
+    int32_t off = elem ? 0 : (int32_t)(x->aux & ~1u), v;
 
     if (!jj_is_const(jj_at(l->g, valn)) && (jj_at(l->g, valn)->type & JT_COUNTED)) {
         tag_of(l, JR_S0, gp(l, valn, JR_S0));
@@ -3505,7 +3505,7 @@ static void emit_store(L *l, uint32_t n)
     LCold *c;
 
     uint32_t kw, kaway;
-    int over = elem && x->aux != 0 && (!(jj_at(l->g, valn)->type & JT_COUNTED) || jj_at(l->g, valn)->op == J_CONST_I32);
+    int over = (x->aux & 1) != 0 && (!(jj_at(l->g, valn)->type & JT_COUNTED) || jj_at(l->g, valn)->op == J_CONST_I32);
 
     if ((l->small || l->few) && keep_here(l, n, -1, JN_NONE, JN_NONE, elem ? exit_label(l, n) : JN_NONE))
         return;
@@ -3523,15 +3523,23 @@ static void emit_store(L *l, uint32_t n)
     if (elem)
         PLACE(x->in[1], k);
 #undef PLACE
-    if (over && o >= 0 && v >= 0 && k >= 0) {
+    if (over && o >= 0 && v >= 0 && (!elem || k >= 0)) {
         /* a number over a number: nothing to count, and no hole */
         gp(l, x->in[0], o);
         gp(l, valn, v);
-        gp(l, x->in[1], k);
-        ja_testi(A, JSZ_16, o, lay->off_flags, lay->flags_event);
-        ja_jcc(A, JCC_NE, in);
-        ja_ld(A, JSZ_64, JR_S1, o, lay->off_arr_values);
-        ja_stx(A, JSZ_64, v, JR_S1, k);
+        if (elem)
+            gp(l, x->in[1], k);
+        if (elem || l->plain_obj != x->in[0]) {
+            ja_testi(A, JSZ_16, o, lay->off_flags, lay->flags_event);
+            ja_jcc(A, JCC_NE, in);
+            if (!elem)
+                l->plain_obj = x->in[0];
+        }
+        ja_ld(A, JSZ_64, JR_S1, o, elem ? lay->off_arr_values : lay->off_prop);
+        if (elem)
+            ja_stx(A, JSZ_64, v, JR_S1, k);
+        else
+            ja_st(A, JSZ_64, v, JR_S1, (int32_t)(x->aux & ~1u));
         ja_bind(A, back);
         return;
     }
@@ -3567,7 +3575,7 @@ static void emit_store(L *l, uint32_t n)
     if (elem)
         gp(l, x->in[1], k);
 #if JJ_X64
-    if ((elem || ((x->aux & 7) == 0 && x->aux >> 3 < JK_LAST)) && keep_word(l, x->in, elem ? 3 : 2, 0, &kw, &kaway))
+    if ((elem || ((x->aux & 6) == 0 && x->aux >> 3 < JK_LAST)) && keep_word(l, x->in, elem ? 3 : 2, 0, &kw, &kaway))
         l->colds.v[l->colds.n - 1].last = ja_label(A);
 #else
     (void)kw;
@@ -3581,7 +3589,7 @@ static void emit_store(L *l, uint32_t n)
         l->plain_obj = x->in[0];
     }
     ja_ld(A, JSZ_64, JR_S1, o, elem ? lay->off_arr_values : lay->off_prop);
-    counted_store(l, n, o, v, old, k, elem ? 0 : (int32_t)x->aux, in, valn, hole, c);
+    counted_store(l, n, o, v, old, k, elem ? 0 : (int32_t)(x->aux & ~1u), in, valn, hole, c);
     ja_bind(A, back);
 }
 

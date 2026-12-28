@@ -551,7 +551,7 @@ static uint32_t im_native(JSContext *ctx, const JSObject *p)
 {
     if (p->class_id != JS_CLASS_C_FUNCTION)
         return ~0u;
-    return (uint32_t)intrin_of(p) | (uint32_t)(self_of(p) + 1) << 8 | (uint32_t)(p->u.cfunc.realm == ctx) << 12 | (uint32_t)p->u.cfunc.cproto << 16 |
+    return (uint32_t)intrin_of(p) | (uint32_t)(self_of(p) + 1) << 8 | (uint32_t)(p->u.cfunc.realm == ctx) << 12 | (uint32_t)jit_native_getter(p) << 13 | (uint32_t)p->u.cfunc.cproto << 16 |
            (uint32_t)(p->u.cfunc.cproto == JS_CFUNC_field ? p->u.cfunc.magic : p->u.cfunc.length) << 24;
 }
 

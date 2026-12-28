@@ -119,7 +119,10 @@ typedef struct JSJitCode {
 
 /* What a call, or the read of a property that is not a plain value, was seen to do. */
 typedef struct JSJitTarget { JSFunctionBytecode *bc, *extra; JSObject *fobj; uint8_t many, own; } JSJitTarget;
-typedef struct JSJitCall { uint32_t pc; uint8_t n; JSJitTarget t[JC_WAYS]; } JSJitCall;     /* n: JC_MANY when there were more */
+typedef struct JSJitCall { uint32_t pc; uint8_t n, list; JSJitTarget t[JC_WAYS]; } JSJitCall;     /* n: JC_MANY when there were more */
+/* The pc of the function that `call`, `apply` or Reflect.apply was given at `pc`: noted like the target of a call of its own. JSJitCall.list: one more than
+   the elements of the array its arguments came in; 0: none was seen, 255: not always so many. */
+#define JIT_GIVEN_AT(pc) ((uint32_t)(pc) | 0x80000000u)
 /* A read the inline cache cannot hold; a site has one for each shape. No holder: absent; no shape: of a string; `value` 1: `getter` is what is
    found, a method so far up the prototype chain that the cache does not reach it, or of a shape more than it holds; 2: such a shape has the
    property itself. */
@@ -142,6 +145,7 @@ typedef struct JSJitAcc {
 enum { ACC_GET, ACC_PUT, ACC_DEFINE, ACC_BRAND, ACC_MARK, ACC_STORE, ACC_INSTOF, ACC_COPY, ACC_ASSIGN };
 #define JIT_STORE_AT(site) ((uint32_t)(site) | 0x80000000u)
 #define JIT_SUPER_AT(pc) ((uint32_t)(pc) | 0x80000000u)     /* in JSJitGet.site: `super.name`, which has no cache */
+#define JIT_KEY_AT(pc) ((uint32_t)(pc) | 0xc0000000u)       /* the same: `o[key]` with the key of the JSJitAcc at `pc`, for what `o` inherits or has no value for */
 
 enum { JIT_COLD, JIT_PROF, JIT_READY, JIT_REFUSED };
 #define JIT_IS_PROF(state) (!QJS_JIT_AHEAD && (state) == JIT_PROF)    /* nothing is watched when nothing will be compiled */

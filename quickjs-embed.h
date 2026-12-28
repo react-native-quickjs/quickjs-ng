@@ -337,6 +337,11 @@ typedef enum QJSKind {
 } QJSKind;
 /* Not a safepoint. */
 JS_EXTERN QJSKind JS_GetKind(JSValueConst v);
+/* True for an Array that has a plain value for each index below its length: no
+   holes, no getters. False also when that would take long to find out, and for
+   a proxy of an array. Says nothing about properties with other names. Runs no
+   user code and allocates nothing. Not a safepoint. */
+JS_EXTERN bool JS_IsDenseArray(JSValueConst v);
 
 /* The context whose function made the object. Not a safepoint. */
 JS_EXTERN JSContext *JS_GetObjectContext(JSValueConst obj);
@@ -687,8 +692,15 @@ typedef struct QJSGCHooks {
 JS_EXTERN void JS_SetGCHooks(JSRuntime *rt, const QJSGCHooks *hooks);
 /* Returns the new total. Counts towards the next collection. */
 JS_EXTERN int64_t JS_AdjustExternalMemory(JSRuntime *rt, int64_t change);
-/* Gives spare nursery chunks and free pages back. Empty JS stack. */
+/* Gives spare nursery chunks and free pages back. Empty JS stack. The program pays for each page again when it uses it the next time: call this when the
+   process has grown by much or comes to rest, not after every collection. */
 JS_EXTERN void JS_ReleaseSpareMemory(JSRuntime *rt);
+/* What a WeakRef was made for or asked for stays alive until the job ends. By default that is where the outermost call returns to the host. A host whose jobs are
+   longer, several calls and then the microtasks, sets `host_ends`: then only JS_EndJob ends a job. Such a host has to call it again and again, or every target
+   that was ever asked for stays: memory without a bound. JS_EndJob may be called with JS code on the stack, for a checkpoint that a function called by JS makes:
+   what that code holds itself stays alive. When `host_ends` is taken back, the job ends with the next outermost call. */
+JS_EXTERN void JS_SetHostEndsJobs(JSRuntime *rt, bool host_ends);
+JS_EXTERN void JS_EndJob(JSRuntime *rt);
 
 /* ---- Buffers --------------------------------------------------------------- */
 

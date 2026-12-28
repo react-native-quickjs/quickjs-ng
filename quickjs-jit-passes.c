@@ -136,6 +136,52 @@ static uint32_t sure_blocks(JGraph *g, uint32_t loop, uint32_t *sure)
 
 static void replace_all(JGraph *g, const uint32_t *to, uint32_t n);
 
+/* The offsets of the fields that a loop writes. n = SLOT_ANY: any field, for something else than a store to a known one is among what writes them. */
+#define MAX_SLOTS 12
+#define SLOT_ANY (MAX_SLOTS + 1)
+typedef struct SlotWrites { uint32_t off[MAX_SLOTS], n; } SlotWrites;
+
+static int is_number(const JNode *x) { return x->type != 0 && !(x->type & ~JT_NUM); }
+
+/* `numbers`: without those that only store numbers. */
+static void slot_writes(JGraph *g, uint32_t loop, SlotWrites *w, int numbers)
+{
+    uint32_t i, c, k;
+
+    w->n = 0;
+    for (i = 0; i < g->order.n && (g->loops.v[loop].writes & E_SLOT); i++) {
+        if (!in_loop(g, g->order.v[i], loop))
+            continue;
+        for (c = g->b.v[g->order.v[i]].first; c != JN_NONE; c = jj_at(g, c)->next) {
+            const JNode *x = jj_at(g, c);
+
+            if (!(jj_ops[x->op].wr & E_SLOT) || (numbers && x->op == J_STORE_SLOT && is_number(jj_at(g, x->in[1]))))
+                continue;
+            for (k = 0; x->op == J_STORE_SLOT && k < w->n && w->off[k] != x->aux >> 3; k++)
+                ;
+            if (x->op != J_STORE_SLOT || k == MAX_SLOTS) {
+                w->n = SLOT_ANY;
+                return;
+            }
+            if (k == w->n)
+                w->off[w->n++] = x->aux >> 3;
+        }
+    }
+}
+
+/* Can the loop change what `n` reads? A store to a field changes that field only, of whatever object: two that begin at different offsets have nothing in common. */
+static int reads_written(const JGraph *g, const JNode *n, uint32_t loop, const SlotWrites *w)
+{
+    uint32_t both = jj_ops[n->op].rd & g->loops.v[loop].writes, k;
+
+    if (both != E_SLOT || n->op != J_LOAD_SLOT || w->n == SLOT_ANY)
+        return both != 0;
+    for (k = 0; k < w->n; k++)
+        if (w->off[k] == n->aux >> 3)
+            return 1;
+    return 0;
+}
+
 #define MAX_MOVED 64
 
 static void hoist(JGraph *g, uint32_t loop)
@@ -144,7 +190,9 @@ static void hoist(JGraph *g, uint32_t loop)
     uint32_t moved[MAX_MOVED], nmoved = 0, *to = NULL, nto = g->n.n;
     uint32_t guard[MAX_GUARDS], ng = 0, i, k, blame, sure[MAX_SURE], nsure = sure_blocks(g, loop, sure), chars[4][2], nchars = 0;
     int started = 0, must;
+    SlotWrites sw;
 
+    slot_writes(g, loop, &sw, 0);
     blame = g->snaps.v[L->snap].fn << 16 | g->snaps.v[L->snap].pc;
     for (i = 0; i < g->order.n; i++) {
         uint32_t b = g->order.v[i], p, c, next;
@@ -180,7 +228,7 @@ static void hoist(JGraph *g, uint32_t loop)
             }
             load = oi->rd != 0 || n->op == J_STR_LEN;
             /* the same was moved already: it is known here, whichever branch this is behind */
-            if (nmoved != 0 && nin > 0 && (oi->flags & OF_PURE) && !jj_is_const(n) && !(oi->flags & OF_POOL) && !(oi->rd & L->writes) &&
+            if (nmoved != 0 && nin > 0 && (oi->flags & OF_PURE) && !jj_is_const(n) && !(oi->flags & OF_POOL) && !reads_written(g, n, loop, &sw) &&
                 !(n->op == J_CHECK_OBJ && n->aux == 1)) {
                 for (k = 0; k < nmoved; k++) {
                     const JNode *m = jj_at(g, moved[k]);
@@ -210,7 +258,7 @@ static void hoist(JGraph *g, uint32_t loop)
             if (n->op == J_CHECK_ARR && n->aux == 1)
                 check = 2;
             /* an element may be read before the loop only where the first turn reads it, behind the test of its index */
-            ok = (oi->flags & OF_PURE) && !jj_is_const(n) && !g->b.v[b].cold && !(oi->rd & L->writes) && !(check && L->nohoist && !must) &&
+            ok = (oi->flags & OF_PURE) && !jj_is_const(n) && !g->b.v[b].cold && !reads_written(g, n, loop, &sw) && !(check && L->nohoist && !must) &&
                  check != 2 && ((n->op != J_LOAD_TA && n->op != J_LOAD_ELEM) || must) && n->op != J_CHARCODE &&
                  (n->op != J_STR_DATA || jj_at(g, in[0])->op == J_CHECK_FLAT);
             for (k = 0; ok && k < (uint32_t)nin; k++)
@@ -2443,13 +2491,15 @@ static int unsw_gain(Unsw *u)
 {
     JGraph *g = u->g;
     uint32_t i, c, k, n = 0;
+    SlotWrites sw;
 
+    slot_writes(g, u->loop, &sw, 0);
     for (i = 1; i < u->nblk; i++)
         for (c = g->b.v[u->blk[i]].first; c != JN_NONE && !g->b.v[u->blk[i]].cold; c = jj_at(g, c)->next) {
             JNode *x = jj_at(g, c);
             uint32_t *in = jj_inputs(g, x);
             int nin = jj_ninputs(x), ok = nin > 0 && x->op != J_PHI && ((jj_ops[x->op].flags & OF_CHECK) || jj_ops[x->op].rd != 0) &&
-                                          !(jj_ops[x->op].rd & g->loops.v[u->loop].writes);
+                                          !reads_written(g, x, u->loop, &sw);
 
             for (k = 0; ok && k < (uint32_t)nin; k++)
                 ok = invariant(g, in[k], u->loop);
@@ -3624,6 +3674,61 @@ static void decided(JGraph *g)
     }
 }
 
+/* A PHI that joins one value with itself is that value: what would change it was never reached, so the way there leaves the code. A check that a constant is a
+   string goes with it. */
+static void plain_phis(JGraph *g)
+{
+    uint32_t i, c, k, p, n = g->n.n, *to = NULL;
+    int again;
+
+#define TO(x) do { while (to != NULL && (x) < n && to[x] != 0) (x) = to[x] - 1; } while (0)
+    do {
+        again = 0;
+        for (i = 0; i < g->order.n; i++) {
+            JBlock *b = &g->b.v[g->order.v[i]];
+
+            for (p = JN_NONE, c = b->first; c != JN_NONE; c = jj_at(g, c)->next) {
+                JNode *x = jj_at(g, c);
+                uint32_t *in, one = JN_NONE;
+
+                if (x->op == J_CHECK_TEXT || x->op == J_CHECK_PRIM) {
+                    one = x->in[0];
+                    TO(one);
+                    if (jj_at(g, one)->op != J_CONST || jj_at(g, one)->rep != R_TAG || g->consts.v[jj_at(g, one)->aux] >> 48 != JJ_TAG_STRING)
+                        one = JN_NONE;
+                } else if (x->op == J_PHI) {
+                    in = jj_inputs(g, x);
+                    for (k = 0; k < b->npreds; k++) {
+                        uint32_t y = in[k];
+
+                        TO(y);
+                        if (y == c || y == one)
+                            continue;
+                        if (one != JN_NONE || jj_at(g, y)->rep != x->rep)
+                            break;
+                        one = y;
+                    }
+                    if (k < b->npreds)
+                        one = JN_NONE;
+                }
+                if (one == JN_NONE || (to == NULL && (to = jj_alloc(g->a, n * sizeof(uint32_t) + 4)) == NULL)) {
+                    p = c;
+                    continue;
+                }
+                to[c] = one + 1;
+                if (p == JN_NONE)
+                    b->first = x->next;
+                else
+                    jj_at(g, p)->next = x->next;
+                again |= x->op == J_PHI;
+            }
+        }
+    } while (again);
+#undef TO
+    if (to != NULL)
+        replace_all(g, to, n);
+}
+
 void jj_passes(JGraph *g)
 {
     uint32_t k, checks = 0;
@@ -3631,8 +3736,10 @@ void jj_passes(JGraph *g)
 
     if ((g->feats & GF_SEQ) && !g->cabi && !g->in->link)
         compare_names(g);
-    if (!g->cabi)
+    if (!g->cabi) {
         decided(g);
+        plain_phis(g);
+    }
     mark_all(g);
     if (g->a->oom)
         return;
@@ -3921,6 +4028,57 @@ static void number_stores(JGraph *g)
             if (n < MANY)
                 n++;
             at[n - 1].k = k, at[n - 1].o = o, at[n - 1].e = e, at[n - 1].ints = ints;           /* the last one makes room */
+        }
+    }
+}
+
+/*
+ * The same for fields: bit 0 of the store's `aux`. The field was read as a number, and since then only numbers were stored at its offset, whatever the object:
+ * between the two in one block, or anywhere in the innermost loop that has both. The way from the last read to the store cannot leave that loop, or it would
+ * come by the read again.
+ */
+static void number_fields(JGraph *g)
+{
+    enum { MANY = 32 };
+    struct { uint32_t o, off, b, loop; int other; } at[MANY];
+    uint32_t i, c, j, k, n = 0, next = 0, known = 0;
+    SlotWrites sw;
+
+    for (i = 0; i < g->order.n; i++) {
+        uint32_t b = g->order.v[i], loop = g->b.v[b].loop;
+
+        for (c = g->b.v[b].first; c != JN_NONE; c = jj_at(g, c)->next) {
+            JNode *x = jj_at(g, c);
+            const JNode *ld = x->op == J_TLOAD_SLOT ? x : (x->op == J_UNBOX_I32 || x->op == J_UNBOX_F64) ? jj_at(g, x->in[0]) : NULL;
+
+            if (ld != NULL && (ld->op == J_LOAD_SLOT || (ld->op == J_TLOAD_SLOT && (x->rep == R_I32 || x->rep == R_F64)))) {
+                /* a value read before the loop says nothing about the field in it; one read in another block, nothing about this block alone */
+                j = n < MANY ? n++ : next++ % MANY;
+                at[j].o = ld->in[1], at[j].off = ld->aux >> 3, at[j].b = b, at[j].loop = g->b.v[ld->block].loop, at[j].other = ld->block != b;
+                continue;
+            }
+            if (!(jj_ops[x->op].wr & E_SLOT))
+                continue;
+            if (x->op == J_STORE_SLOT && is_number(jj_at(g, x->in[1]))) {
+                for (j = 0; j < n && !(x->aux & 1); j++) {
+                    if (at[j].o != x->in[0] || at[j].off != x->aux >> 3 || !jj_dominates(g, at[j].b, b))
+                        continue;
+                    if (at[j].b == b && !at[j].other) {
+                        x->aux |= 1;
+                    } else if (loop != 0 && at[j].loop == loop) {
+                        if (known != loop)
+                            slot_writes(g, loop - 1, &sw, 1);
+                        known = loop;
+                        for (k = 0; k < sw.n && sw.n != SLOT_ANY && sw.off[k] != at[j].off; k++)
+                            ;
+                        if (k == sw.n)
+                            x->aux |= 1;
+                    }
+                }
+                continue;
+            }
+            for (j = 0; j < n; j++)
+                at[j].other |= x->op != J_STORE_SLOT || at[j].off == x->aux >> 3;
         }
     }
 }
@@ -4287,6 +4445,7 @@ again:
     if (!a->oom) {
         typed_loads(g);
         number_stores(g);
+        number_fields(g);
         quiet_polls(g);
         if (!g->failed && !g->a->oom)
             jj_join_selects(g);

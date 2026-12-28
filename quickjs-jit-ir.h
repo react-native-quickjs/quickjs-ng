@@ -100,6 +100,7 @@ enum {
     JF_TYPE = 128,      /* a value had another type than expected */
 };
 /* At a conditional branch the byte at its address (JF_RAN) and the next one say which way it went. */
+#define JJ_LEN_NAME 254             /* ... the property `length` of any other object, as noted in the JJAcc there; typed arrays of several classes too */
 #define JJ_LEN_TA 2                  /* the kinds of get_length: 0 an array, 1 a string, from 2 on the typed array classes */
 #define JF_BR_TAKEN(fb, pc)  ((fb)[pc] & JF_RAN)       /* a compare keeps the kinds of its operands in the other bits */
 #define JF_BR_NEXT(fb, pc)   ((fb)[(pc) + 1])
@@ -198,6 +199,7 @@ enum {
     JI_CODEPOINTAT, JI_CHARAT, JI_STRAT, JI_AT, JI_FROMCHARCODE, JI_CLZ32, JI_OBJIS, JI_ASSIGN, JI_PARSEINT, JI_PUSH, JI_POP, JI_FNCALL, JI_ARRAY, JI_MAPGET, JI_MAPHAS, JI_HASOWN, JI_HASOWNOF, JI_GENNEXT, JI_MAPNEXT, JI_SETNEXT, JI_REMATCH, JI_RERUN, JI_REPLACE, JI_SLICE, JI_SPLICE, JI_CONCAT, JI_INDEXOF, JI_SHIFT, JI_SUBSTR, JI_STRHAS, JI_ISINT, JI_ISSAFE, JI_ISNAN, JI_ISFINITE, JI_GISNAN, JI_GISFINITE, JI_BIGUINT, JI_BIGINT,
     JI_DVGET, JI_DVGET_END = JI_DVGET + TA_F64 - TA_I8, JI_DVSET, JI_DVSET_END = JI_DVSET + TA_F64 - TA_I8,     /* of a DataView, by the kind of number */
     JI_F1, JI_F2,                   /* any other builtin on one or two doubles, called through its function object */
+    JI_FNAPPLY, JI_REFLAPPLY,       /* Function.prototype.apply and Reflect.apply */
 };
 
 /* How a C function is called with no helper in between: the kind, from bit 8 how many arguments it is sure to be able to read, and from bit
@@ -206,6 +208,7 @@ enum {
 enum { NK_NONE, NK_GENERIC, NK_GENERIC_MAGIC, NK_FUNC, NK_FUNC_MAGIC, NK_GETTER, NK_GETTER_MAGIC, NK_CLASS,
        NK_SETTER, NK_SETTER_MAGIC, NK_NEW, NK_NEW_MAGIC,          /* the last two: called by `new`, with the function as new.target */
        NK_VIEWLEN, /* of a getter: the bytes of a DataView that has some */
+       NK_TALEN,   /* of a getter: the length of a typed array; from bit 8 its class, counted from cls_ta_first */
        NK_FAST,    /* a host function, through an entry with C types if the values have them; from bit 16 its number in JJInput.fasts */
        NK_FIELD };                   /* not called: it reads a field, JJPicWay.field. Bits 8 to 15: what the field holds, TA_*, or TA_NONE for a byte that
                                         is a boolean */
@@ -248,6 +251,8 @@ typedef struct JJCallee {
     uint8_t selfplain;              /* the function it was given does not look at `this`: a second argument of an iterating method says nothing */
     uint8_t selfargs, selfchk;      /* arguments the JS version is for, 2 and 3: reduce and reduceRight; it fills an array made before it starts (JH_ARR_PRISTINE) */
     const void *cfn;
+    const struct JJBound *bound;    /* of a bound function: what a call of it comes to; or NULL */
+    const struct JJCall *given;     /* `call`, `apply` and Reflect.apply: the functions they were given; or NULL */
     const JJTpl *tpl;               /* a field initializer that only defines constants; or NULL */
 #if QJS_EMBED
     uint16_t fast, nfast;           /* a host function's entries with C types, in JJInput.fasts */
@@ -255,12 +260,24 @@ typedef struct JJCallee {
     uint8_t used;
 } JJCallee;
 
+/* A call of a bound function, seen through to the end: `call` and `apply` that are bound to a function are left out, too. `to` is called with
+   `thisv`, or with argument number `first` (from 1) as `this`; its arguments are `v`, then those of the call from number `drop` on, or, if `spread`
+   is not 0, the elements of the array that is argument number `spread`. */
+#define JJ_BOUND_ARGS       8
+typedef struct JJBound {
+    JJCallee to;
+    const void *fn;                 /* the function object of `to` */
+    uint64_t thisv, v[JJ_BOUND_ARGS];
+    uint8_t first, drop, n, spread;
+} JJBound;
+
 #define JC_WAYS 4                   /* functions told apart at a call */
 #define JC_MANY (JC_WAYS + 1)
 typedef struct JJCall {
     uint32_t pc;
     uint8_t n;                      /* targets seen, or JC_MANY */
     uint8_t used;
+    uint8_t list;                   /* of JJCallee.given: one more than the elements of the array that held the arguments; 0 or 255: unknown */
     JJCallee t[JC_WAYS];
 } JJCall;
 
