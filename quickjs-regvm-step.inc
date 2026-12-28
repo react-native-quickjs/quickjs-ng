@@ -5918,7 +5918,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_throw_error(uint8_t *ip, JSValue *fr, JSReg
  {
                 JSAtom atom = RD_U32();
                 int type = RD_U8();
-                if (type == JS_THROW_VAR_RO || type >= JS_THROW_PRIVATE_METHOD)
+                if (type == JS_THROW_VAR_RO || (type >= JS_THROW_PRIVATE_METHOD && type <= JS_THROW_CALL_FOR))
                     js_throw_constant(ctx, atom, type);
                 else if (type == JS_THROW_VAR_REDECL)
                     JS_ThrowSyntaxErrorVarRedeclaration(ctx, atom);

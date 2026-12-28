@@ -150,11 +150,10 @@ static void console_profile(
   EACH_SESSION(s, agent, c->group) {
     if (!s->profiler_enabled) continue;
     int at = -1;
-    for (int i = 0; i < s->nprofiles; i++)
-      if (start ? strcmp(json_text_of(s->profiles[i].title), title) == 0
-                : !*title || strcmp(json_text_of(s->profiles[i].title), title) == 0)
-        at = i;
-    if (start == (at >= 0)) continue;
+    /* a title can be used more than once, and the empty one ends what started last */
+    for (int i = 0; !start && i < s->nprofiles && (at < 0 || !*title); i++)
+      if (!*title || strcmp(json_text_of(s->profiles[i].title), title) == 0) at = i;
+    if (!start && at < 0) continue;
     Json *p = json_object(), *profile = NULL, *name = NULL;
     if (start) {
       if (!grow(&s->profiles, s->nprofiles, sizeof(Profile))) {
@@ -166,7 +165,7 @@ static void console_profile(
       n->title = json_string(title);
       n->recording = start_recording(s);
       json_set(p, "id", json_copy(n->id));
-      if (*title) name = json_copy(n->title);
+      name = json_copy(n->title);
     } else {
       Profile old = s->profiles[at];
       memmove(s->profiles + at, s->profiles + at + 1,
@@ -178,10 +177,9 @@ static void console_profile(
         continue;
       }
       json_set(p, "id", old.id);
-      if (json_text_of(old.title)[0]) name = old.title;
-      else json_free(old.title);
+      name = old.title;
     }
-    json_set(p, "location", placed ? location((int)f.script_id, f.line, f.col) : location(0, 1, 1));
+    json_set(p, "location", placed ? location((int)f.script_id, f.line + 1, f.col + 1) : location(0, 1, 1)); /* V8 counts from 1 here */
     json_set(p, "profile", profile);
     json_set(p, "title", name);
     send_event(s, start ? "Profiler.consoleProfileStarted" : "Profiler.consoleProfileFinished", p);
@@ -217,7 +215,7 @@ static Json *coverage(Session *s, bool detailed, bool counts, bool reset) {
       const JSDebugCoverage *c = &all[i];
       Json *f = json_object(), *ranges = json_array();
       const char *name = c->name != JS_ATOM_NULL ? JS_AtomToCString(ctx, c->name) : NULL;
-      json_set_string(f, "functionName", name && *name != '<' ? name : "");
+      json_set_string(f, "functionName", name && (*name != '<' || strstr(name, "_initializer>")) ? name : "");
       JS_FreeCString(ctx, name);
       const bool blocks = detailed && c->nranges > 0;
       for (int j = 0; j < (blocks ? c->nranges : 1); j++) {

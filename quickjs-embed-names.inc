@@ -18,6 +18,7 @@ typedef struct JSNameInfer {
     const uint8_t *call_start, *call_end; /* the last expression that is a call */
     const uint8_t *hint_ptr; /* a function that begins there gets the name `hint` */
     JSAtom hint;
+    bool computed; /* the method that comes next has a computed key: it is named like a function without a name */
     bool failed; /* no memory */
 } JSNameInfer;
 

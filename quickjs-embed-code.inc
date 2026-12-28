@@ -806,6 +806,8 @@ static JSValue js_embed_compile(JSContext *ctx, JSObject *obj, QJSCode *code, in
         e->next_script = obj;
         e->column = column;
         e->hashbang = kind == JS_CODE_FUNCTION && !strncmp(s->text->buf + s->skip, "#!", 2) ? s->skip : 0;
+        e->wrapped_start = kind == JS_CODE_FUNCTION ? s->skip : 0;
+        e->wrapped_end = kind == JS_CODE_FUNCTION ? (int)s->text->len - s->skip_end : 0;
         e->text = s->text;
         /* what was found so far can be in a string */
         if (JS_IsString(s->source_url) || JS_IsString(s->source_map_url)) {
@@ -832,6 +834,7 @@ static JSValue js_embed_compile(JSContext *ctx, JSObject *obj, QJSCode *code, in
         e->next_script = NULL;
         e->column = 0;
         e->hashbang = 0;
+        e->wrapped_start = e->wrapped_end = 0;
         JS_FreeCString(ctx, filename);
         if (JS_IsException(v)) {
             js_place_in_script(ctx, obj);

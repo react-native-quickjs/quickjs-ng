@@ -1563,7 +1563,7 @@ static JSValue run_console(
     if (here)
       console_profile(
           agent, ctx, which == CON_PROFILE,
-          argc > 0 && !JS_IsUndefined(argv[0]) ? json_text_of(label) : "");
+          argc > 0 && !JS_IsUndefined(argv[0]) ? json_text_of(label) : "default");
     json_free(here);
     goto done;
   }

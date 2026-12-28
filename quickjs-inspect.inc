@@ -2978,6 +2978,7 @@ typedef struct JSDebugFnInfo {
     /* what a coverage report needs */
     struct JSDebugFnInfo *next_gone;
     int start, end;                 /* in the script's text; both 0 for code that has none */
+    int pos;                        /* JSFunctionBytecode.script_pos */
     uint32_t calls;
     bool ran, told;                 /* since the counting started; `told`: a report of 0 and 1 had it */
     struct InspPlace *caught_calls; /* see JSFunctionDef */
@@ -3377,6 +3378,10 @@ static int insp_cmp_infos(const void *a, const void *b)
     return x->calls != y->calls ? (x->calls > y->calls ? -1 : 1) : 0;
 }
 
+#if QJS_EMBED
+static JSAtom js_inferred_name_in(JSContext *ctx, uint32_t script_id, int pos);
+#endif
+
 int JS_GetDebugCoverage(JSContext *ctx, JSDebugCoverage **pfunctions, int flags)
 {
     JSRuntime *rt = ctx->rt;
@@ -3428,6 +3433,10 @@ int JS_GetDebugCoverage(JSContext *ctx, JSDebugCoverage **pfunctions, int flags)
             continue;
         }
         c->name = JS_DupAtom(ctx, f->name);
+#if QJS_EMBED
+        if ((c->name == JS_ATOM_NULL || c->name == JS_ATOM_empty_string) && f->kind < INSP_FN_SCRIPT && f->pos >= 0)
+            c->name = JS_DupAtom(ctx, js_inferred_name_in(ctx, f->script_id, f->pos));
+#endif
         up[depth++] = m++;
     }
     if (flags & JS_DEBUG_COVERAGE_RESET) {
@@ -3530,6 +3539,9 @@ static void js_debug_keep_scopes(JSContext *ctx, const JSFunctionDef *fd, JSFunc
     }
     f->nargs = b->arg_count;
     f->dynamic = fd->is_dynamic;
+#if QJS_EMBED
+    f->pos = fd->source && fd->script_start ? (int)(fd->source - fd->script_start) : -1;
+#endif
     f->static_block = fd->func_type == JS_PARSE_FUNC_CLASS_STATIC_INIT;
     if (fd->closure_var_count > 0 && (f->closures = insp_calloc(fd->closure_var_count, sizeof(*f->closures))) != NULL)
         for (i = 0; i < fd->closure_var_count; i++) {

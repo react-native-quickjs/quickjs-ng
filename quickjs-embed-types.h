@@ -86,6 +86,7 @@ typedef struct JSEmbedRT {
     struct JSErrorStackData *thrown_sites; /* of `thrown`, with keep_frames */
     JSAtom kept_name;             /* private: js_keep_constructor_name */
     JSAtom maker_name;            /* private: js_note_maker */
+    int wrapped_start, wrapped_end; /* the text of the host in that of a wrapped function which is compiled; both 0: it is none */
     int hashbang;                 /* where in the text that is compiled a #! line may be besides its start; 0: nowhere */
     struct JSSourceText *text;    /* what is compiled or read, when a script has it */
     bool writes_code, reads_code; /* functions have their place in the script instead of a text */

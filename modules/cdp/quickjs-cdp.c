@@ -277,6 +277,7 @@ struct QJSCDPAgent {
   Message **messages;
   int nmessages;
   bool keep_messages;
+  int paused_depth; /* of the stack when it paused: a session of the program itself has its own functions on top of it */
   JSValue kind_key, stack_key;
   int exception_id;
   Throw thrown;
