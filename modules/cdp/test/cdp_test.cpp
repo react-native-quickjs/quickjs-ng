@@ -1131,7 +1131,9 @@ TEST_F(CDPTest, AnEvaluationWithoutSideEffectsDoesNotWriteToAPrototypeMadeInIt) 
 // Intl is written in JavaScript, with caches of its own. Its functions may be called, but what they are given may change nothing, and neither may what
 // has taken the place of one of them.
 TEST_F(CDPTest, AnEvaluationWithoutSideEffectsMayUseIntl) {
+#ifdef QJS_INTL_DESKTOP_PLATFORM
   qjs_intl_install_desktop_platform();
+#endif
   qjs_intl_install(ctx_);
   const auto quiet = [&](const std::string &text) {
     sent_.clear();

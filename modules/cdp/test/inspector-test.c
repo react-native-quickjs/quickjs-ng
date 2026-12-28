@@ -1346,7 +1346,7 @@ static void start(Runner *r) {
 static void first_realm(Runner *r, Task *t) { new_realm(r, t->group, ""); }
 
 int main(int argc, char **argv) {
-#ifdef QJS_HAVE_INTL
+#ifdef QJS_INTL_DESKTOP_PLATFORM
   qjs_intl_install_desktop_platform();
 #endif
   js_mutex_init(&done_lock);
