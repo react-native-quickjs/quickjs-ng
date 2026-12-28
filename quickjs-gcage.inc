@@ -22,7 +22,8 @@
 #define GCO_IN      (1 << 30)
 #define GCO_LIVE    (1 << 29)
 #define GCO_ALL     (1 << 28)
-#define GCO_COUNT   (GCO_ALL - 1)
+#define GCO_HOST    (1 << 27)       /* with GCO_ALL: an object of a class of the host; of what its class marks only the members are out */
+#define GCO_COUNT   (GCO_HOST - 1)
 #define GCO_BIG     4000            /* a container that holds more is no member: it would take too long. It holds what it holds from outside */
 #define GCO_UNIT    ((size_t)(gcp_small ? 0 : 256) << 10)     /* a cohort is closed when it is so large */
 #define GCO_AGE_MIN ((size_t)(gcp_small ? 0 : 1024) << 10)       /* so much has to be made old after it before it is looked at: this, */
@@ -241,7 +242,18 @@ static inline bool gco_plain_init(JSProperty *pr)
 #endif
 }
 
-/* All that `gp` holds but its shape and its bytecode. False, with GCO_OUT: it is not of a kind that this knows, or holds something that gco_edge refuses; then nothing
+/* An object of a class that the host has made: what the engine itself holds for it are its properties, and its class marks the rest. */
+static inline bool gco_hosts(JSObject *p) { return p->class_id >= JS_CLASS_INIT_COUNT; }
+
+static inline void gco_marks(JSRuntime *rt, JSGCObjectHeader *gp, JS_MarkFunc *f)
+{
+    JSClassGCMark *mark = rt->class_array[((JSObject *)gp)->class_id].gc_mark;
+
+    if (mark != NULL)
+        mark(rt, JS_MKPTR(JS_TAG_OBJECT, gp), f);
+}
+
+/* All that `gp` holds but its shape and its bytecode, and what the class of a host marks. False, with GCO_OUT: it is not of a kind that this knows, or holds something that gco_edge refuses; then nothing
    has changed. `end`, with GCO_UNDO: only so many references. */
 static inline __attribute__((always_inline)) bool gco_edges(JSRuntime *rt, JSGCObjectHeader *gp, const int op, uint32_t end)
 {
@@ -264,7 +276,7 @@ static inline __attribute__((always_inline)) bool gco_edges(JSRuntime *rt, JSGCO
             GCO_EDGE(((JSVarRef *)gp)->value);
         return true;
     }
-    if (p->has_weak_ref || (p->class_id != JS_CLASS_OBJECT && p->class_id != JS_CLASS_ARRAY && p->class_id != JS_CLASS_BYTECODE_FUNCTION))
+    if (p->has_weak_ref || (p->class_id != JS_CLASS_OBJECT && p->class_id != JS_CLASS_ARRAY && p->class_id != JS_CLASS_BYTECODE_FUNCTION && !gco_hosts(p)))
         return false;
     pr = get_shape_prop(p->shape);
     n = p->shape->prop_count;
@@ -332,9 +344,13 @@ static no_inline void gco_other(JSRuntime *rt, JSGCObjectHeader *p, JS_MarkFunc 
 }
 static inline void gco_back(JSRuntime *rt, JSGCObjectHeader *p)
 {
-    if (likely(JS_REF_COUNT(p) & GCO_ALL))
+    int r = JS_REF_COUNT(p);
+
+    if (likely(r & GCO_ALL)) {
         gco_edges(rt, p, GCO_LIVES, 0);
-    else
+        if (unlikely(r & GCO_HOST))
+            gco_marks(rt, p, gco_in);
+    } else
         gco_other(rt, p, gco_in);
 }
 
@@ -396,9 +412,37 @@ static inline void gco_pass(JSGCObjectHeader *p, struct list_head *next, int age
     list_add_tail(&p->link, next);
 }
 
+/* The finalizers of the dead objects of the host. Each lets go of what its class marks, which is counted again for that, and all members are still in place and have
+   their marks: no count of one falls to zero. */
+static no_inline void gco_finalize(JSRuntime *rt, uint32_t n)
+{
+    JSGCObjectHeader **m = rt->gco.m;
+    uint32_t i;
+
+    for (i = 0; i < n; i++)
+        if ((JS_REF_COUNT(m[i]) & (GCO_HOST | GCO_LIVE)) == GCO_HOST) {
+            JS_GC_MARK(m[i]) = 1;
+            gco_marks(rt, m[i], gco_again);
+        }
+    rt->gc_phase = JS_GC_PHASE_REMOVE_CYCLES;       /* JS_IsLiveObject, and what is no member and loses its last reference is parked */
+    rt->gcl.freeing = true;
+    for (i = 0; i < n; i++)
+        if ((JS_REF_COUNT(m[i]) & (GCO_HOST | GCO_LIVE)) == GCO_HOST) {
+            JSObject *p = (JSObject *)m[i];
+            JSClassFinalizer *f = rt->class_array[p->class_id].finalizer;
+
+            p->free_mark = 1;
+            if (f != NULL)
+                f(rt, JS_MKPTR(JS_TAG_OBJECT, p));
+            p->u.opaque = NULL;
+        }
+    rt->gc_phase = JS_GC_PHASE_NONE;
+    rt->gcl.freeing = false;
+}
+
 /* The members gco.m[0 .. n), whose counts are without the references of members, are looked at. What lives goes to `next`, and what is garbage is freed. Returns how
    many that were. */
-static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, struct list_head *next, int age, uint32_t other)
+static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, struct list_head *next, int age, uint32_t other, uint32_t hosts)
 {
     JSGCObjectHeader **m = rt->gco.m;
     uint32_t i, k, dead = 0, slow = 0;
@@ -427,6 +471,8 @@ static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, struct list_head 
     for (i = 0; other != 0 && i < n; i++)
         if (!(JS_REF_COUNT(m[i]) & (GCO_ALL | GCO_LIVE)))
             gco_other(rt, m[i], gco_again);
+    if (hosts != 0)
+        gco_finalize(rt, n);
     for (i = k = 0; other != 0 && i < n; i++) {
         JSGCObjectHeader *p = m[i];
         int r = JS_REF_COUNT(p);
@@ -450,8 +496,9 @@ static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, struct list_head 
         list_del(&p->link);
         list_add_tail(&p->link, &rt->tmp_obj_list);
     }
-    if (slow != 0) {
+    if (slow != 0)
         n = k;
+    if (slow != 0 || !list_empty(&rt->tmp_obj_list)) {
         gcl_free(rt);                   /* what else loses its last reference by that is parked until the next reconcile */
     }
     GCO_PART(2);
@@ -512,7 +559,7 @@ static void gco_look(JSRuntime *rt, int age)
     struct list_head next, *el, *el1;
     GCOCohort *c;
     JSGCObjectHeader *c0;
-    uint32_t i = 0, n, dead, live, other = 0, max = rt->gco.max;
+    uint32_t i = 0, n, dead, live, other = 0, hosts = 0, max = rt->gco.max;
     uint64_t t = js_cycles();
 
     init_list_head(&next);
@@ -543,6 +590,11 @@ static void gco_look(JSRuntime *rt, int age)
                 c0 = rt->gco.m[i];
                 if (likely(gco_edges(rt, c0, GCO_OUT, 0))) {
                     JS_REF_COUNT(c0) |= GCO_ALL;
+                    if (JS_GC_TYPE(c0) == JS_GC_OBJ_TYPE_JS_OBJECT && unlikely(gco_hosts((JSObject *)c0))) {
+                        JS_REF_COUNT(c0) |= GCO_HOST;
+                        hosts++;
+                        gco_marks(rt, c0, gco_out);
+                    }
                 } else {
                     other++;
                     gco_other(rt, c0, gco_out);
@@ -563,7 +615,7 @@ static void gco_look(JSRuntime *rt, int age)
     if ((n = rt->gco.n) == 0)
         return;
     rt->gco.st_part[0] += js_cycles() - t;
-    dead = gco_trial(rt, n, &next, age + 1, other);
+    dead = gco_trial(rt, n, &next, age + 1, other, hosts);
     live = n - dead;
     rt->gco.st_n[age]++;
     rt->gco.st_seen[age] += n;

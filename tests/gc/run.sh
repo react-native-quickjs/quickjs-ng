@@ -20,7 +20,7 @@ jobs_of() { # MODE
     echo "$m|names-again|$QJS --std -m names-again.js"
     case $m in *PIECES_CHECK=1*) echo "$m|last-holder|$QJS --std -m last-holder.js";; esac
     echo "$m|wasm-objects|$QJS --std -m wasm-objects.js"
-    for s in $seeds; do echo "$m|pieces $s|$QJS --std -m pieces.js $s $steps"; echo "$m|holders $s|$QJS -C --std holders.js $s $steps"; done
+    for s in $seeds; do echo "$m|pieces $s|$QJS --std -m pieces.js $s $steps"; echo "$m|holders $s|$QJS -C --std holders.js $s $steps"; echo "$m|host-nodes $s|$RUN host-nodes.js $s $((FEW ? 100 : 300))"; done
     for t in let-go looks; do echo "$m|$t|$RUN $t.js x 0"; done
     for t in ui list dom pages editor weak churn; do echo "$m|program $t|$RUN programs.js $t 5 ${FEW:+1}5 fast"; done
     # the collection in one stop does not promise these: with compiled code it needs more than 64 MB

@@ -8,14 +8,18 @@
 typedef struct Node { JSValue *v; uint32_t n, cap; } Node; // children and listeners
 
 static JSClassID node_class;
+static int n_nodes, n_live;     // nodes that were made and not finalized; children that a finalizer found alive
 
 static void node_finalizer(JSRuntime *rt, JSValueConst val)
 {
     Node *d = JS_GetOpaque(val, node_class);
     uint32_t i;
 
-    for (i = 0; i < d->n; i++)
+    for (i = 0; i < d->n; i++) {
+        n_live += JS_IsLiveObject(rt, d->v[i]);     // a host may ask that: they are still in place
         JS_FreeValueRT(rt, d->v[i]);
+    }
+    n_nodes--;
     free(d->v);
     free(d);
 }
@@ -36,7 +40,7 @@ static JSValue dom_create(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     JSValue o = JS_NewObjectClass(ctx, node_class);
 
     if (!JS_IsException(o))
-        JS_SetOpaque(o, calloc(1, sizeof(Node)));
+        JS_SetOpaque(o, calloc(1, sizeof(Node))), n_nodes++;
     return o;
 }
 
@@ -75,6 +79,11 @@ static JSValue dom_at(JSContext *ctx, JSValueConst this_val, int argc, JSValueCo
     if (d == NULL || JS_ToUint32(ctx, &i, argv[1]))
         return JS_EXCEPTION;
     return i < d->n ? JS_DupValue(ctx, d->v[i]) : JS_UNDEFINED;
+}
+
+static JSValue dom_nodes(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    return JS_NewInt32(ctx, n_nodes);
 }
 
 static JSValue held = JS_UNDEFINED;
@@ -236,7 +245,7 @@ static JSValue heap_look(JSContext *ctx, JSValueConst this_val, int argc, JSValu
 static const JSCFunctionListEntry dom_funcs[] = {
     JS_CFUNC_DEF("reader", 3, gc_reader), JS_CFUNC_DEF("look", 2, heap_look),
     JS_CFUNC_DEF("create", 0, dom_create), JS_CFUNC_DEF("add", 2, dom_add), JS_CFUNC_DEF("set", 3, dom_set), JS_CFUNC_DEF("at", 2, dom_at),
-    JS_CFUNC_DEF("hold", 1, dom_hold), JS_CFUNC_DEF("peakKB", 0, peak_kb), JS_CFUNC_DEF("heap", 0, heap_bytes), JS_CFUNC_DEF("limit", 1, memory_limit), JS_CFUNC_DEF("bound", 1, gc_bound),
+    JS_CFUNC_DEF("nodes", 0, dom_nodes), JS_CFUNC_DEF("hold", 1, dom_hold), JS_CFUNC_DEF("peakKB", 0, peak_kb), JS_CFUNC_DEF("heap", 0, heap_bytes), JS_CFUNC_DEF("limit", 1, memory_limit), JS_CFUNC_DEF("bound", 1, gc_bound),
     JS_CFUNC_DEF("split", 0, heap_split),
     JS_CFUNC_DEF("mode", 2, gc_mode),
     JS_CFUNC_DEF("idle", 1, gc_idle),
