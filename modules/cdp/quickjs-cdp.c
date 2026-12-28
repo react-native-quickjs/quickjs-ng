@@ -320,6 +320,7 @@ struct QJSCDPAgent {
   int step_depth, last_depth, last_line, last_col;
   uint32_t ignore_script;
   int ignore_line, ignore_col;
+  bool step_called; /* since the step began the function has called something */
   bool pause_next, pause_async, task_runs;
   const void *pause_task, *waits_for;
   const void *to_run; /* the run of a function that to_place is for, or NULL */
@@ -1158,14 +1159,15 @@ void qjs_cdp_break_program(QJSCDPSession *s, JSContext *ctx, const char *reason,
   const Context *c = context_of(agent, ctx);
   JSDebugFrameInfo f;
   if (s->dead || !c || !s->debugger_enabled || !can_pause(s) || !may_pause(agent, c->group)) return;
-  if (JS_GetFrameInfoAtLevel(ctx, 0, &f) < 0 || stack_in_box(agent, ctx, c->group, true)) return;
+  if (!program_frame(ctx, &f) || is_muted(agent, &f) || stack_in_box(agent, ctx, c->group, true)) return;
   enter(agent);
   /* what was asked for before is for a pause of its own, later */
   Json *others = s->reasons;
   s->reasons = json_array();
   add_reason(s->reasons, reason, parse_details(details));
+  const int why = agent->step != STEP_NONE ? WHY_STEP : 0;
   forget_step(agent);
-  const bool end = pause_here(agent, ctx, c->group, 0, JS_UNDEFINED, false, false);
+  const bool end = pause_here(agent, ctx, c->group, why, JS_UNDEFINED, false, false);
   json_free(s->reasons);
   s->reasons = NULL;
   if (s->dead || !s->debugger_enabled) {

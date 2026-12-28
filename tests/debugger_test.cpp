@@ -1115,6 +1115,32 @@ TEST_F(DebuggerTest, TheStackLooksTheSameInCompiledCode) {
       std::string("native;inner:1;outer:4;loop:6;<eval>:7;"));
 }
 
+// A loop that is interrupted is where the program is, not the last call before it.
+TEST_F(DebuggerTest, AnInterruptedLoopIsThePlace) {
+  std::vector<int> lines;
+  JS_SetInterruptHandler(
+      rt_,
+      [](JSContext *ctx, void *opaque) {
+        JSDebugFrameInfo f;
+        if (JS_GetFrameInfoAtLevel(ctx, 0, &f) == 0)
+          static_cast<std::vector<int> *>(opaque)->push_back(f.line);
+        return 0;
+      },
+      &lines);
+  EXPECT_EQ(
+      evalToString(
+          "function g() { return 0; }\n"
+          "function f() { var i = g();\n"
+          "  while (i < 1000000)\n"
+          "    i++;\n"
+          "  return i; }\n"
+          "f()"),
+      "1000000");
+  JS_SetInterruptHandler(rt_, nullptr, nullptr);
+  EXPECT_FALSE(lines.empty());
+  for (int line : lines) EXPECT_TRUE(line == 3 || line == 4) << line;
+}
+
 // Code parsed with a handler keeps its stops however hot it is; other code
 // that is as hot does not get in the way.
 TEST_F(DebuggerTest, HotCodeKeepsItsStops) {
@@ -1127,7 +1153,7 @@ TEST_F(DebuggerTest, HotCodeKeepsItsStops) {
   JS_SetDebugTraceHandler(
       ctx_,
       [](JSContext *, JSAtom, JSAtom, int line, int, int flags, void *opaque) {
-        if (line == 3 && !(flags & JS_DEBUG_TRACE_RETURN))
+        if (line == 2 && !(flags & JS_DEBUG_TRACE_RETURN))
           static_cast<TraceState *>(opaque)->calls++;
         return 0;
       },

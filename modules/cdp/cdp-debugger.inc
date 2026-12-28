@@ -190,6 +190,20 @@ static void measure_script(Script *k) {
   k->units = total;
 }
 
+/* A frontend counts the places in a script that a sourceURL names from the start of the script, the engine from that of the file around it.
+   From 1. */
+static void shown_place(const Script *k, int *line, int *col) {
+  if (!k || !k->named || k->wasm) return;
+  *line -= k->line;
+  if (*line == 1) *col -= k->col;
+}
+
+static void engine_place(const Script *k, int *line, int *col) {
+  if (!k || !k->named || k->wasm) return;
+  if (*line == 1) *col += k->col;
+  *line += k->line;
+}
+
 /* The place in the text, or -1. Lines and columns from 0. A column behind the
    end of its line is that end. */
 static int64_t script_offset(const Script *k, int line, int col) {
@@ -285,7 +299,7 @@ static void need_stops(QJSCDPAgent *agent, Script *k) {
 /* The first place at or behind it where the program can stop, in the innermost
    function around it; behind the last one there it is that one. From 0. */
 static bool resolve_place(QJSCDPAgent *agent, Script *k, int *line, int *col) {
-  if (k->failed || *line > k->end_line) return false;
+  if (k->failed || *line < k->line || *line > k->end_line) return false;
   need_stops(agent, k);
   const JSDebugStop *in = NULL, *found = NULL;
   for (int i = 0; i < k->nstops; i++) {
@@ -411,13 +425,15 @@ static bool has_places(const Session *s, const char *bp) {
   return false;
 }
 
-/* The place it has got, or NULL. */
+/* The place it has got, or NULL. `line`, `col`: the engine's, from 0. */
 static Json *place_breakpoint(
     Session *s, const char *bp, int type, Script *k, int line, int col,
     const char *condition) {
   if (!resolve_place(s->agent, k, &line, &col)) return NULL;
   add_place(s, bp, type, k, line, col, condition);
-  return location((int)k->id, line + 1, col + 1);
+  line++, col++;
+  shown_place(k, &line, &col);
+  return location((int)k->id, line, col);
 }
 
 static void free_breakpoint(Breakpoint *b) {
@@ -462,8 +478,12 @@ static uint32_t text_hash(const char *p, size_t n) {
 /* The text at the place the breakpoint has got, so that it finds the place
    again in the script's next version. */
 static void make_hint(Breakpoint *b, const Script *k, int line, int col) {
-  const int64_t actual = script_offset(k, line, col),
-                asked = script_offset(k, b->line, b->col);
+  int from_line = b->line + 1, from_col = b->col + 1;
+  line++, col++;
+  engine_place(k, &line, &col);
+  engine_place(k, &from_line, &from_col);
+  const int64_t actual = script_offset(k, line - 1, col - 1),
+                asked = script_offset(k, from_line - 1, from_col - 1);
   if (actual < 0 || asked < 0) return;
   const char *from = k->source + actual, *end = k->source + k->len;
   if (end - from > HINT_LENGTH) end = from + HINT_LENGTH;
@@ -545,8 +565,10 @@ static void announce_script(Session *s, Script *k, JSContext *ctx) {
   }
   for (int i = 0; i < s->nbps; i++) {
     Breakpoint *b = s->bps[i];
-    int line = b->line, col = b->col;
+    int line = b->line + 1, col = b->col + 1;
     if (!breakpoint_matches(s, b, k)) continue;
+    engine_place(k, &line, &col);
+    line--, col--;
     use_hint(b, k, &line, &col);
     Json *at = place_breakpoint(s, b->id, b->type, k, line, col, b->condition);
     if (!at) continue;
@@ -738,7 +760,10 @@ static bool script_in_box(Session *s, const Script *k, int line, int col,
     char key[16];
     snprintf(key, sizeof(key), "%u", (unsigned)k->id);
     const Json *r = json_get(s->box_ranges, key);
-    if (r) return within_one_range(r, line, col, end_line, end_col);
+    line++, col++, end_line++, end_col++;
+    shown_place(k, &line, &col);
+    shown_place(k, &end_line, &end_col);
+    if (r) return within_one_range(r, line - 1, col - 1, end_line - 1, end_col - 1);
   }
   return false;
 }
@@ -1100,8 +1125,13 @@ static Json *scope_chain(Session *s, JSContext *ctx, int level, int script) {
       json_set_string(e, "name", name);
     JS_FreeCString(ctx, name);
     if (k->line > 0 && k->end_line > 0) {
-      json_set(e, "startLocation", location(k->script ? (int)k->script : script, k->line, k->col));
-      json_set(e, "endLocation", location(k->script ? (int)k->script : script, k->end_line, k->end_col));
+      const int of = k->script ? (int)k->script : script;
+      const Script *text = script_by_id(s->agent, of);
+      int line = k->line, col = k->col, end_line = k->end_line, end_col = k->end_col;
+      shown_place(text, &line, &col);
+      shown_place(text, &end_line, &end_col);
+      json_set(e, "startLocation", location(of, line, col));
+      json_set(e, "endLocation", location(of, end_line, end_col));
     }
     if (!s->shared && k->variables != JS_DEBUG_SCOPE_AVAILABLE)
       json_set_string(e, "emptyReason", k->variables == JS_DEBUG_SCOPE_EMPTY ? "no-variables" : "all-unavailable");
@@ -1155,7 +1185,9 @@ static Json *call_frames(Session *s, JSContext *ctx, JSValueConst returned) {
       json_set_string(frame, "functionName", "global");
     else
       json_set(frame, "functionName", json_copy(f.func));
-    json_set(frame, "functionLocation", location(f.script_id, info.func_line, info.func_col));
+    int func_line = info.func_line, func_col = info.func_col;
+    shown_place(script_by_id(agent, f.script_id), &func_line, &func_col);
+    json_set(frame, "functionLocation", location(f.script_id, func_line, func_col));
     json_set(frame, "location", location(f.script_id, f.line, f.col));
     if (s->shared) json_set(frame, "url", json_copy(f.url));
     else json_set_string(frame, "url", "");
@@ -1384,11 +1416,11 @@ static bool may_pause(QJSCDPAgent *agent, int group) {
   return false;
 }
 
+/* What an asynchronous function is waited for stays: another pause before it goes on does not end that step. */
 static void forget_step(QJSCDPAgent *agent) {
   agent->step = STEP_NONE;
   agent->pause_next = agent->pause_async = agent->task_runs = false;
   agent->pause_task = NULL;
-  agent->waits_for = NULL;
   agent->target_group = 0;
   agent->to_place.session = NULL;
   agent->to_place.script = 0;
@@ -1434,6 +1466,8 @@ static void prepare_step(QJSCDPAgent *agent, JSContext *ctx, StepKind kind, int 
   agent->last_line = f.line;
   agent->last_col = f.col;
   agent->ignore_line = 0;
+  agent->step_called = false;
+  agent->waits_for = NULL;
   if (kind == STEP_OUT || flags & JS_DEBUG_TRACE_RETURN) {
     /* out of an async function is into the one that awaits it */
     agent->waits_for = JS_GetDebugAwaiter(ctx, level);
@@ -1468,8 +1502,12 @@ static bool step_stops(QJSCDPAgent *agent, JSContext *ctx, int group, int flags,
         char key[16];
         snprintf(key, sizeof(key), "%u", (unsigned)f->script_id);
         const Json *r = json_get(s->enter_ranges, key);
-        enters |= r && within_one_range(r, f->func_line - 1, f->func_col - 1,
-                                        f->func_end_line - 1, f->func_end_col);
+        if (!r) continue;
+        const Script *k = script_by_id(agent, f->script_id);
+        int from = f->func_line, from_col = f->func_col, to = f->func_end_line, to_col = f->func_end_col + 1;
+        shown_place(k, &from, &from_col);
+        shown_place(k, &to, &to_col);
+        enters |= within_one_range(r, from - 1, from_col - 1, to - 1, to_col - 1);
       }
     }
     if (!enters) return false;
@@ -1477,10 +1515,10 @@ static bool step_stops(QJSCDPAgent *agent, JSContext *ctx, int group, int flags,
   if (frame_in_box(agent, group, f)) return false;
   if (agent->step == STEP_OUT) {
     if (depth == agent->step_depth) {
-      if (flags & JS_DEBUG_TRACE_RETURN) prepare_step(agent, ctx, STEP_OUT, flags);
+      if (flags & (JS_DEBUG_TRACE_RETURN | JS_DEBUG_TRACE_SUSPEND)) prepare_step(agent, ctx, STEP_OUT, flags);
       return false;
     }
-    return true;
+    if (!(flags & JS_DEBUG_TRACE_SUSPEND)) return true;
   }
   if (agent->ignore_line && depth >= agent->step_depth &&
       agent->ignore_script == f->script_id && agent->ignore_line == f->func_line &&
@@ -1492,19 +1530,27 @@ static bool step_stops(QJSCDPAgent *agent, JSContext *ctx, int group, int flags,
     agent->waits_for = f->activation;
     return false;
   }
-  if ((flags & JS_DEBUG_TRACE_CALL) && depth == agent->last_depth) return false;
+  if (depth == agent->last_depth) {
+    if (flags & JS_DEBUG_TRACE_CALL) {
+      agent->step_called = true;
+      return false;
+    }
+    /* `while (f());` is one statement that calls, however often */
+    if (!flags && agent->step_called && f->line == agent->last_line && f->col == agent->last_col) return false;
+  }
   bool skipped = true, any = false;
   EACH_SESSION(s, agent, group) {
     if (!s->debugger_enabled) continue;
     char key[16];
     snprintf(key, sizeof(key), "%u", (unsigned)f->script_id);
-    int before = 0;
+    int before = 0, line = f->line, col = f->col;
     bool same = false;
     const Json *r = json_get(s->skip_ranges, key);
+    if (r) shown_place(script_by_id(agent, f->script_id), &line, &col);
     for (const Json *e = r ? r->first : NULL; e; e = e->next) {
       const int l = json_get_int(e, "lineNumber", 0), c = json_get_int(e, "columnNumber", 0);
-      if (l < f->line - 1 || (l == f->line - 1 && c < f->col - 1)) before++;
-      if (l == f->line - 1 && c == f->col - 1) same = true;
+      if (l < line - 1 || (l == line - 1 && c < col - 1)) before++;
+      if (l == line - 1 && c == col - 1) same = true;
     }
     any = true;
     skipped &= same != (bool)(before & 1);
@@ -1557,9 +1603,11 @@ static int on_statement(
   if (flags != JS_DEBUG_TRACE_CALL) agent->muted_line = 0;
 
   /* breakpoints: of the stops at one place the first */
-  const bool again = flags == JS_DEBUG_TRACE_CALL && agent->seen_line == line &&
-                     agent->seen_col == col && agent->seen_script == f.script_id &&
-                     agent->seen_depth == depth;
+  /* where an `await` or a `yield` begins to wait is no place of its own: the statement had its stop */
+  const bool again = flags == JS_DEBUG_TRACE_SUSPEND ||
+                     (flags == JS_DEBUG_TRACE_CALL && agent->seen_line == line &&
+                      agent->seen_col == col && agent->seen_script == f.script_id &&
+                      agent->seen_depth == depth);
   if (!again) {
     for (int i = 0; i < agent->nplaces && !agent->dead; i++) {
       Place *p = &agent->places[i];
@@ -1619,7 +1667,10 @@ static int on_statement(
       if (agent->task_runs) why |= WHY_STEP;
     }
   }
-  if (agent->waits_for && agent->waits_for == f.activation && !boxed) why |= WHY_STEP;
+  if (agent->waits_for && agent->waits_for == f.activation && !boxed) {
+    agent->waits_for = NULL;
+    why |= WHY_STEP;
+  }
   if ((flags & JS_DEBUG_TRACE_DEBUGGER_STMT) && !boxed && !(places && !hits) && breakpoints_count(agent, group))
     why |= WHY_STATEMENT;
   if (step_stops(agent, ctx, group, flags, depth, &f) ||
@@ -1660,6 +1711,12 @@ static void remember_throw(
     QJSCDPAgent *agent, JSContext *ctx, JSValueConst exception, bool uncaught);
 static void on_error(JSContext *ctx, JSValueConst error, int line, int col, void *opaque);
 
+/* The conditions of the breakpoints there do not hold, or the program has stopped there for a `debugger`: nothing else stops it then. */
+static bool is_muted(const QJSCDPAgent *agent, const JSDebugFrameInfo *f) {
+  return agent->muted_line == f->line && agent->muted_script == f->script_id && agent->muted_func == f->func_line &&
+         (!agent->muted_col || agent->muted_col == f->col);
+}
+
 /* The engine asks at each throw only while somebody wants to know. */
 static void on_exception(
     JSContext *ctx, JSValueConst exception, int how, void *opaque) {
@@ -1682,8 +1739,7 @@ static void on_exception(
   }
   if (has && !agent->silent && may_pause(agent, c->group) &&
       (agent->exceptions & (uncaught ? EXC_UNCAUGHT : EXC_CAUGHT)) &&
-      !(agent->muted_line == f.line && agent->muted_script == f.script_id &&
-        agent->muted_func == f.func_line && (!agent->muted_col || agent->muted_col == f.col)) &&
+      !is_muted(agent, &f) &&
       !stack_in_box(agent, ctx, c->group, uncaught)) {
     forget_step(agent);
     if (pause_here(agent, ctx, c->group, rejection || (how & JS_DEBUG_TO_PROMISE) ? WHY_REJECTION : WHY_EXCEPTION, exception, uncaught, false) && !agent->restarting) {
@@ -1707,13 +1763,22 @@ static void watch_exceptions(QJSCDPAgent *agent) {
   }
 }
 
+/* The innermost frame that is not the engine's or the host's. */
+static bool program_frame(JSContext *ctx, JSDebugFrameInfo *f) {
+  for (int level = 0; JS_GetFrameInfoAtLevel(ctx, level, f) == 0; level++)
+    if (!f->is_native) return true;
+  return false;
+}
+
 static void assert_failed(QJSCDPAgent *agent, JSContext *ctx) {
   const Context *c = context_of(agent, ctx);
-  if (!c || !agent->exceptions || !may_pause(agent, c->group) ||
-      JS_GetStackDepth(ctx) == 0 || stack_in_box(agent, ctx, c->group, true))
+  JSDebugFrameInfo f;
+  if (!c || !agent->exceptions || !may_pause(agent, c->group) || !program_frame(ctx, &f) || is_muted(agent, &f) ||
+      stack_in_box(agent, ctx, c->group, true))
     return;
+  const int why = agent->step != STEP_NONE ? WHY_ASSERT | WHY_STEP : WHY_ASSERT;
   forget_step(agent);
-  if (pause_here(agent, ctx, c->group, WHY_ASSERT, JS_UNDEFINED, false, false)) {
+  if (pause_here(agent, ctx, c->group, why, JS_UNDEFINED, false, false)) {
     if (!agent->restarting) agent->terminating = true;
     JS_RequestDebugInterrupt(agent->rt);
   }
@@ -1822,6 +1887,7 @@ static void command_breakpoint(
   uint32_t script;
   int line, col;
   char id[64];
+  f = JS_GetDebugTarget(f);
   if (!s->debugger_enabled || !JS_IsFunction(ctx, f) ||
       !JS_GetDebugLocation(ctx, f, &script, &line, &col))
     return;
@@ -1967,7 +2033,10 @@ static void stop_debugger(Session *s) {
     stepped = false;
     EACH_SESSION(e, agent, s->group) stepped |= e->debugger_enabled;
   }
-  if (!stepped) forget_step(agent);
+  if (!stepped) {
+    forget_step(agent);
+    agent->waits_for = NULL;
+  }
   if (!any) agent->exceptions = 0;
   if (agent->paused && (!wants || (agent->instrumentation_pause && !still_held(agent)))) end_pause(agent);
   update_armed(agent);
@@ -2051,8 +2120,10 @@ static void debugger_set_breakpoint_by_url(Session *s, int id, const Json *param
   json_set_string(r, "breakpointId", name);
   for (int i = 0; i < s->agent->nscripts; i++) {
     Script *k = s->agent->scripts[i];
-    int l = line, c = col;
+    int l = line + 1, c = col + 1;
     if ((!s->shared && k->group != s->group) || k->failed || !breakpoint_matches(s, b, k)) continue;
+    engine_place(k, &l, &c);
+    l--, c--;
     use_hint(b, k, &l, &c);
     Json *at = place_breakpoint(s, name, type, k, l, c, condition);
     if (!at) continue;
@@ -2068,10 +2139,13 @@ static void debugger_set_breakpoint_by_url(Session *s, int id, const Json *param
 static void debugger_set_breakpoint(Session *s, int id, const Json *params) {
   const Json *at = json_get(params, "location");
   const char *script = json_get_string(at, "scriptId");
-  const int line = json_get_int(at, "lineNumber", 0), col = json_get_int(at, "columnNumber", 0);
+  int line = json_get_int(at, "lineNumber", 0), col = json_get_int(at, "columnNumber", 0);
   if (!needs_enabled(s, id)) return;
   char *name = text_format("%d:%d:%d:%s", BP_SCRIPT, line, col, script ? script : "");
   Script *k = known_script(s, script);
+  line++, col++;
+  engine_place(k, &line, &col);
+  line--, col--;
   if (name && has_places(s, name)) {
     send_error(s, id, "Breakpoint at specified location already exists.");
   } else {
@@ -2157,8 +2231,7 @@ static void debugger_remove_breakpoint(Session *s, int id, const Json *params) {
 static void debugger_possible_breakpoints(Session *s, int id, const Json *params) {
   const Json *start = json_get(params, "start"), *end = json_get(params, "end");
   const char *script = json_get_string(start, "scriptId");
-  const int line = json_get_int(start, "lineNumber", 0), col = json_get_int(start, "columnNumber", 0);
-  int end_line = INT32_MAX, end_col = 0;
+  int line = json_get_int(start, "lineNumber", 0), col = json_get_int(start, "columnNumber", 0), end_line = 0, end_col = 0;
   if (line < 0 || col < 0) {
     send_error(s, id, "start.lineNumber and start.columnNumber should be >= 0");
     return;
@@ -2186,6 +2259,17 @@ static void debugger_possible_breakpoints(Session *s, int id, const Json *params
   if (!alive) {
     send_error(s, id, "Cannot retrive script context");
     return;
+  }
+  line++, col++, end_line++, end_col++;
+  engine_place(k, &line, &col);
+  engine_place(k, &end_line, &end_col);
+  line--, col--, end_line--, end_col--;
+  if (!end) {
+    end_line = INT32_MAX;
+  } else if (!k->wasm && is_before(k->end_line, k->end_col, end_line, end_col)) {
+    /* the end of the script itself is no more within */
+    end_line = k->end_line;
+    end_col = k->end_col;
   }
   need_stops(s->agent, k);
   const JSDebugStop *only = NULL;
@@ -2219,7 +2303,9 @@ static void debugger_possible_breakpoints(Session *s, int id, const Json *params
     for (int j = i + 1; t->kind == 0 && j < k->nstops && k->stops[j].line == t->line && k->stops[j].col == t->col && !told; j++)
       told = k->stops[j].kind != 0;
     if (told) continue;
-    Json *e = location((int)k->id, t->line, t->col);
+    int at_line = t->line, at_col = t->col;
+    shown_place(k, &at_line, &at_col);
+    Json *e = location((int)k->id, at_line, at_col);
     if (t->kind == JS_DEBUG_TRACE_CALL) json_set_string(e, "type", "call");
     if (t->kind == JS_DEBUG_TRACE_RETURN) json_set_string(e, "type", "return");
     if (t->kind == JS_DEBUG_TRACE_DEBUGGER_STMT) json_set_string(e, "type", "debuggerStatement");
@@ -2377,6 +2463,9 @@ static void debugger_continue_to(Session *s, int id, const Json *params) {
   int line = json_get_int(at, "lineNumber", 0), col = json_get_int(at, "columnNumber", 0);
   if (!needs_enabled(s, id) || !needs_paused(s, id)) return;
   Script *k = known_script(s, json_get_string(at, "scriptId"));
+  line++, col++;
+  engine_place(k, &line, &col);
+  line--, col--;
   if (!k || !resolve_place(agent, k, &line, &col)) {
     send_error(s, id, "Cannot continue to specified location");
     return;

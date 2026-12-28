@@ -2348,6 +2348,13 @@ static bool insp_generator_runs(const JSRuntime *rt, const JSObject *p)
     return false;
 }
 
+JSValueConst JS_GetDebugTarget(JSValueConst f)
+{
+    while (JS_VALUE_GET_TAG(f) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(f)->class_id == JS_CLASS_BOUND_FUNCTION)
+        f = JS_VALUE_GET_OBJ(f)->u.bound_function->func_obj;
+    return f;
+}
+
 bool JS_GetDebugLocation(JSContext *ctx, JSValueConst v, uint32_t *pscript, int *pline, int *pcol)
 {
     JSFunctionBytecode *b = NULL;
