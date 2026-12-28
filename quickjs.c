@@ -43910,7 +43910,8 @@ js_lean_call(JSContext *ctx, JSObject *p, uint8_t k, JSValueConst this_obj, int 
         if (JS_VALUE_GET_TAG(this_obj) != JS_TAG_OBJECT)
             return 0;
         o = JS_VALUE_GET_OBJ(this_obj);
-        if (!js_array_end_in_place(ctx, o) || o->holey || o->u.array.count == 0)
+        if (!js_array_end_in_place(ctx, o) || o->u.array.count == 0 ||
+            (o->holey && js_array_slot_is_hole(JS_ARR_VALS(o)[o->u.array.count - 1])))
             return 0;
         *pret = JS_ARR_VALS(o)[--o->u.array.count];
         o->prop[0].u.value = js_int32(o->u.array.count);
@@ -115436,6 +115437,18 @@ static JSValue js_array_pop(JSContext *ctx, JSValueConst this_val,
             } else {
                 res = arrp[count32];
             }
+            p->u.array.count = count32;
+            p->prop[0].u.value = js_int32(count32);
+            return res;
+        }
+        /* holes elsewhere are no hindrance: they stay in place, or move along with the others */
+        if (p->class_id == JS_CLASS_ARRAY && p->holey && js_array_end_in_place(ctx, p) && p->u.array.count > 0 &&
+            !js_array_slot_is_hole(JS_ARR_VALS(p)[shift ? 0 : p->u.array.count - 1])) {
+            count32 = p->u.array.count - 1;
+            arrp = JS_ARR_VALS(p);
+            res = arrp[shift ? 0 : count32];
+            if (shift)
+                memmove(arrp, arrp + 1, count32 * sizeof(*arrp));
             p->u.array.count = count32;
             p->prop[0].u.value = js_int32(count32);
             return res;
