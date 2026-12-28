@@ -1382,8 +1382,11 @@ static Json *deep_value(
       json_set(out, "value", n);
     } else if (JS_IsBool(v)) {
       json_set_bool(out, "value", JS_ToBool(ctx, v));
-    } else if (JS_IsBigInt(v) ||
-               (JS_IsString(v) && take(&s->budget.characters, string_length(ctx, v), error))) {
+    } else if (JS_IsBigInt(v)) {
+      Json *digits = text_of(ctx, v);
+      if (digits && take(&s->budget.characters, (int64_t)digits->len, error)) json_set(out, "value", digits);
+      else json_free(digits);
+    } else if (JS_IsString(v) && take(&s->budget.characters, string_length(ctx, v), error)) {
       json_set(out, "value", text_of(ctx, v));
     }
   } else {
