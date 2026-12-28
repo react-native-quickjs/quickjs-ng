@@ -552,7 +552,7 @@ TEST_F(CDPWaitTest, ABreakpointInAnOldScriptLeavesThePlacesOfLaterOnes) {
     JS_FreeValue(ctx_, JS_Eval2(ctx_, text.c_str(), text.size(), &o));
   };
   at10("var old = 1;\n//# sourceURL=old.js");
-  send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"old.js","lineNumber":9}})J");
+  send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"old.js","lineNumber":0}})J");
   ASSERT_NE(find(R"J("id":2)J").find("scriptId"), std::string::npos);
   for (int i = 0; i < 4; i++) {
     sent_.clear();
@@ -988,6 +988,24 @@ TEST_F(CDPWaitTest, AStepInAnAsyncFunctionOutlivesAnotherPause) {
       "debugger; 0", "steps.js");
   drain();
   EXPECT_EQ(pauses(), 4);  // debugger, the await, the other debugger, the return
+}
+
+TEST_F(CDPWaitTest, AScriptBehindTheLineOfABreakpointDoesNotGetIt) {
+  send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"far.js","lineNumber":2}})J");
+  JSEvalOptions opt = {JS_EVAL_OPTIONS_VERSION, JS_EVAL_TYPE_GLOBAL, "far.js", 16};
+  JS_FreeValue(ctx_, JS_Eval2(ctx_, "var a = 1;", 10, &opt));
+  EXPECT_EQ(pauses(), 0);
+}
+
+// The host shows such a script on its own, though it is a part of a page.
+TEST_F(CDPWaitTest, PlacesInAScriptThatNamesItselfCountFromItsStart) {
+  send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"own.js","lineNumber":1}})J");
+  const char text[] = "var a = 1;\nvar b = 2;\n//# sourceURL=own.js";
+  JSEvalOptions opt = {JS_EVAL_OPTIONS_VERSION, JS_EVAL_TYPE_GLOBAL, "page.html", 43};
+  JS_FreeValue(ctx_, JS_Eval2(ctx_, text, sizeof(text) - 1, &opt));
+  EXPECT_EQ(pauses(), 1);
+  EXPECT_NE(find("Debugger.paused").find(R"J("lineNumber":1,"columnNumber":8)J"), std::string::npos)
+      << find("Debugger.paused");
 }
 
 TEST_F(CDPWaitTest, DebugOfABoundFunctionStopsInItsTarget) {
