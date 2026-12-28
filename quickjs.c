@@ -142647,6 +142647,7 @@ static const char *js_wasm_debug_class(JSRuntime *rt, const JSObject *p);
 static JSValue js_wasm_debug_name(JSContext *ctx, const JSDebugFrame *f);
 static JSValue js_wasm_debug_text(JSContext *ctx, JSValueConst v);
 static int js_wasm_debug_internals(JSContext *ctx, JSValue list, uint32_t *pn, JSValueConst v);
+static JSValue js_wasm_debug_memory_of(const JSArrayBuffer *ab);
 static JSValue js_wasm_debug_body(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 static const struct JWOut *js_wasm_prof_outs(JSRuntime *rt);
 static bool js_wasm_prof_info(const JSDebugFrame *f, char *name, size_t size, uint32_t *script, int *col);

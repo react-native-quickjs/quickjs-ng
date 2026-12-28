@@ -769,6 +769,14 @@ static int jd_put_instance(JSContext *ctx, JSValueConst o, JWOwner *own, int all
 }
 
 /* What is inside of an instance, a module or a table, for JS_GetDebugInternals(). -1 with an exception. */
+/* The memory whose bytes the ArrayBuffer has, or undefined */
+static JSValue js_wasm_debug_memory_of(const JSArrayBuffer *ab)
+{
+    const JWMemory *m = ab->realloc_func == jw_buffer_release ? ab->opaque : NULL;
+
+    return m != NULL && m->object != NULL ? js_dup(JS_MKPTR(JS_TAG_OBJECT, m->object)) : JS_UNDEFINED;
+}
+
 static int js_wasm_debug_internals(JSContext *ctx, JSValue list, uint32_t *pn, JSValueConst v)
 {
     JWStore *st = ctx->rt->wasm;

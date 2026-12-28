@@ -126,6 +126,9 @@ typedef struct JWMemory {
     uint8_t has_max, wide;
     struct list_head users;         /* JWMemUser */
     JSValue buffer;                 /* of the object */
+#if JS_ENABLE_DEBUGGER
+    JSObject *object;               /* that has made the buffer, until its finalizer: a debugger shows it with the buffer */
+#endif
 #if QJS_EMBED
     QJSStore *map, *view;           /* NULL until the host asks for the buffer's store: who has the addresses then, and that store */
 #endif
@@ -2948,6 +2951,9 @@ static void js_wasm_memory_finalizer(JSRuntime *rt, JSValueConst val)
         return;
     b = m->buffer;
     m->buffer = JS_UNDEFINED;
+#if JS_ENABLE_DEBUGGER
+    m->object = NULL;
+#endif
     JS_FreeValueRT(rt, b);
     jw_memory_put(rt, m);
 }
@@ -4061,6 +4067,7 @@ static JSValue js_wasm_memory_buffer(JSContext *ctx, JSValueConst this_val)
         m->refs++;
         m->buffer = b;
 #if JS_ENABLE_DEBUGGER
+        m->object = JS_VALUE_GET_OBJ(this_val);
         if (unlikely(ctx->rt->debug_quiet != NULL))
             js_quiet_late(ctx->rt, JS_VALUE_GET_OBJ(this_val), b);
 #endif
