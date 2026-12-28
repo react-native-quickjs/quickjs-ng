@@ -1492,7 +1492,8 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
         if (a->kind == ACC_STORE || a->n == 0 || (!JS_IsUndefined(a->key) && !jit_ref(ctx->rt, &job->co->refs, a->key)))
             continue;
         o->pc = a->pc;
-        o->s.open = JS_VALUE_GET_TAG(a->key) == JS_TAG_STRING && (a->kind == ACC_GET || a->kind == ACC_PUT);
+        /* AOT code does not learn from an exit */
+        o->s.open = (fn->flags & JFN_AOT) && JS_VALUE_GET_TAG(a->key) == JS_TAG_STRING && (a->kind == ACC_GET || a->kind == ACC_PUT);
         memcpy(&o->key, &a->key, 8);
         for (k = 0; k < a->n; k++) {
             JJPicWay *w = &o->s.w[o->s.n];

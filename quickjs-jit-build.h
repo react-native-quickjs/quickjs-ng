@@ -179,6 +179,8 @@ typedef struct JB {
     struct { uint32_t fn, slot, val, ver, block; } cellfact;    /* the last store to a closure's variable; fn JN_NONE: none */
     const JJSite *acc;              /* stands for the inline cache in the current access, which has none; or NULL */
     uint32_t akey;                  /* the private name it uses, or JN_NONE */
+    uint8_t aelem;                  /* it is `o[key]`: akey is a string or a symbol. JF_SHAPE says nothing there, as every plain object has it: a check
+                                       that fails leaves JF_TYPE */
     int budget;
     int ncalls;                     /* calls of functions left in the code */
     int again;
