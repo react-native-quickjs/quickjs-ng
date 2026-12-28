@@ -3230,6 +3230,9 @@ struct JSShape {
     uint8_t stub_named;
     /* An array index was once added to its names. When not, it need not be searched for one. */
     uint8_t has_index;
+    /* Of objects whose class answers for names itself, as a proxy does. They share shapes only among themselves: that an ordinary object with a shape
+       does not have a name would not be true of them. */
+    uint8_t apart;
     /* The contracted layout this shape ends, 1..N, or 0 for a shape no layout
        owns. A shape with an id is also held by the AOT unit, so its reference
        count stays above one and every in-place mutation path clones instead of
@@ -12659,6 +12662,7 @@ static inline JSShape *js_new_shape_nohash(JSContext *ctx, JSObject *proto,
     sh->aot_observed = 0;
     sh->aot_held = 0;
     sh->has_index = 0;
+    sh->apart = 0;
     sh->stub_named = 0;
     sh->y_let_go = 0;
     sh->y_next = NULL;
@@ -14096,7 +14100,7 @@ static int add_shape_property(JSContext *ctx, JSShape **psh,
 
 /* find a hashed empty shape matching the prototype. Return NULL if
    not found */
-static JSShape *find_hashed_shape_proto(JSRuntime *rt, JSObject *proto)
+static inline JSShape *find_hashed_shape_first(JSRuntime *rt, JSObject *proto, int apart)
 {
     JSShape *sh1;
     uint32_t h, h1;
@@ -14106,11 +14110,17 @@ static JSShape *find_hashed_shape_proto(JSRuntime *rt, JSObject *proto)
     for(sh1 = rt->shape_hash[h1]; sh1 != NULL; sh1 = sh1->shape_hash_next) {
         if (sh1->hash == h &&
             sh1->proto == proto &&
-            sh1->prop_count == 0) {
+            sh1->prop_count == 0 &&
+            sh1->apart == apart) {
             return sh1;
         }
     }
     return NULL;
+}
+
+static JSShape *find_hashed_shape_proto(JSRuntime *rt, JSObject *proto)
+{
+    return find_hashed_shape_first(rt, proto, 0);
 }
 
 /* find a hashed shape matching sh + (prop, prop_flags). Return NULL if
@@ -14129,6 +14139,7 @@ static JSShape *find_hashed_shape_prop(JSRuntime *rt, JSShape *sh,
            shapes really match */
         if (sh1->hash == h &&
             sh1->proto == sh->proto &&
+            sh1->apart == sh->apart &&
             sh1->prop_count == ((n = sh->prop_count) + 1)) {
             for(i = 0; i < n; i++) {
                 if (unlikely(get_shape_prop(sh1)[i].atom != get_shape_prop(sh)[i].atom) ||
@@ -14629,15 +14640,17 @@ static JSValue JS_NewObjectProtoClassCap(JSContext *ctx, JSValueConst proto_val,
 {
     JSShape *sh;
     JSObject *proto;
+    int apart = ctx->rt->class_array[class_id].exotic != NULL;
 
     proto = object_or_null(proto_val);
-    sh = find_hashed_shape_proto(ctx->rt, proto);
+    sh = find_hashed_shape_first(ctx->rt, proto, apart);
     if (likely(sh)) {
         sh = js_dup_shape(sh);
     } else {
         sh = js_new_shape(ctx, proto);
         if (!sh)
             return JS_EXCEPTION;
+        sh->apart = apart;
     }
     return JS_NewObjectFromShapeCap(ctx, sh, class_id, NULL, req_cap);
 }
@@ -14668,6 +14681,7 @@ static JSValue JS_NewObjectProtoClassAlloc(JSContext *ctx, JSValueConst proto_va
     sh = js_new_shape_nohash(ctx, proto, hash_size, n_alloc_props);
     if (!sh)
         return JS_EXCEPTION;
+    sh->apart = ctx->rt->class_array[class_id].exotic != NULL;
     return JS_NewObjectFromShape(ctx, sh, class_id, NULL);
 }
 
@@ -20916,7 +20930,7 @@ static void js_shape_share(JSRuntime *rt, JSObject *p)
     for (i = 0; i < n; i++)
         h = shape_hash(h, a[i].atom, a[i].flags);
     for (sh1 = rt->shape_hash[get_shape_hash(h, rt->shape_hash_bits)]; sh1 != NULL; sh1 = sh1->shape_hash_next) {
-        if (sh1->hash != h || sh1->proto != sh->proto || sh1->prop_count != n || sh1->prop_size != sh->prop_size || sh1->deleted_prop_count != 0)
+        if (sh1->hash != h || sh1->proto != sh->proto || sh1->apart != sh->apart || sh1->prop_count != n || sh1->prop_size != sh->prop_size || sh1->deleted_prop_count != 0)
             continue;
         b = get_shape_prop(sh1);
         for (i = 0; i < n && a[i].atom == b[i].atom && a[i].flags == b[i].flags; i++)
@@ -111677,7 +111691,7 @@ static int js_object_seal_shape(JSContext *ctx, JSObject *p, int freeze_flag)
     if (Y_IS(p))
         y_promote_now(p);
     for (nsh = rt->shape_hash[get_shape_hash(h, rt->shape_hash_bits)]; nsh != NULL; nsh = nsh->shape_hash_next) {
-        if (nsh->hash != h || nsh->proto != sh->proto || nsh->prop_count != n || nsh->prop_size != sh->prop_size || nsh->layout_id != 0)
+        if (nsh->hash != h || nsh->proto != sh->proto || nsh->apart != sh->apart || nsh->prop_count != n || nsh->prop_size != sh->prop_size || nsh->layout_id != 0)
             continue;
         pn = get_shape_prop(nsh);
         for (i = 0; i < n && pn[i].atom == pr[i].atom && pn[i].flags == SEAL_FLAGS(pr[i].flags); i++)
