@@ -376,6 +376,7 @@ static const void *jit_watch_tab(JSJit *J, const JSFunctionBytecode *b);
 static uint32_t sp_ways(const JSJitFn *jf);
 static void js_jit_request(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc, int framed, JSRegRun *f);
 static void js_jit_job_poll(JSJit *J);
+static void js_jit_install(JSJit *J);
 static void js_jit_speed_fn(JSFunctionBytecode *b);
 static void js_jit_speed_seed(JSJit *J, JSJitFn *jf);
 static void js_jit_speed_open(JSRuntime *rt);

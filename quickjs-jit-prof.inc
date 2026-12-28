@@ -1653,6 +1653,9 @@ static __attribute__((noinline)) const void *js_jit_profile(JSContext *ctx, JSRe
         J->br_f = NULL;
     }
     jf->fb[(uint32_t)b->regvm_len + 2 + pc] |= 8;
+    /* a poll may be far away, and while functions are watched more of them wait for their code */
+    if (unlikely(J->ndone != 0))
+        js_jit_install(J);
     op = J->prof_op[*ip];
     if (!(op & PROF_SILENT)) {
         JIns s;
