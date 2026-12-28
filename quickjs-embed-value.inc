@@ -374,19 +374,30 @@ static JSValue js_native_data_set(JSContext *ctx, JSValueConst this_val, int arg
 {
     QJSDataSetter *set = (QJSDataSetter *)js_nd_pointer(data[JS_ND_SET]);
     JSAtom name = JS_ValueToAtom(ctx, data[JS_ND_NAME]);
+    const bool obj = JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT;
+    JSShapeProperty *prs;
     JSHostSaved saved;
-    int r;
+    JSProperty *pr;
+    int r = 0, own;
 
     if (name == JS_ATOM_NULL)
         return JS_EXCEPTION;
-    if (set) {
+    prs = obj && set ? find_own_property(&pr, JS_VALUE_GET_OBJ(this_val), name) : NULL;
+    if (prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && js_native_data_flags(JS_PR_GS(pr).getter) >= 0) {
         js_host_enter(ctx, &saved);
         r = set(ctx, this_val, name, argv[0], data[JS_ND_DATA], js_nd_pointer(data[JS_ND_OPAQUE]));
         js_host_leave(ctx, &saved);
         if (r < 0)
             js_host_failed(ctx);
     } else {
-        r = JS_DefinePropertyValue(ctx, this_val, name, js_dup(argv[0]), JS_VALUE_GET_INT(data[JS_ND_FLAGS]) | JS_PROP_CONFIGURABLE | JS_PROP_THROW);
+        /* as for any data: an object that only inherits the property gets one of its own, and one without a function for its value takes the value */
+        if (obj)
+            r = JS_GetOwnPropertyFlagsInternal(ctx, &own, JS_VALUE_GET_OBJ(this_val), name);
+        if (r > 0 && ((own & JS_PROP_GETSET) || !(own & JS_PROP_WRITABLE)))
+            r = JS_ThrowTypeErrorReadOnly(ctx, JS_PROP_THROW, name);
+        else if (r >= 0)
+            r = JS_DefineProperty(ctx, this_val, name, argv[0], JS_UNDEFINED, JS_UNDEFINED, JS_PROP_HAS_VALUE | JS_PROP_THROW |
+                                  (r ? 0 : JS_PROP_C_W_E | JS_PROP_HAS_CONFIGURABLE | JS_PROP_HAS_WRITABLE | JS_PROP_HAS_ENUMERABLE));
     }
     JS_FreeAtom(ctx, name);
     return r < 0 ? JS_EXCEPTION : JS_UNDEFINED;
@@ -401,6 +412,103 @@ static int js_native_data_flags(JSObject *getter)
         return -1;
     r = getter->u.c_function_data_record;
     return r->func == js_native_data_get ? JS_VALUE_GET_INT(r->data[JS_ND_FLAGS]) : -1;
+}
+
+/* The property gets the function for its value back, or loses it. Both functions are made anew, because objects made from one another can share them. */
+static int js_native_data_writable(JSContext *ctx, JSObject *p, JSAtom prop, int writable)
+{
+    JSValue vals[JS_ND_COUNT], getter, setter = JS_UNDEFINED;
+    JSGetSet *gs = NULL;
+    JSProperty *pr;
+
+    find_own_property(&pr, p, prop);
+    memcpy(vals, JS_PR_GS(pr).getter->u.c_function_data_record->data, sizeof(vals));
+    vals[JS_ND_FLAGS] = js_int32((JS_VALUE_GET_INT(vals[JS_ND_FLAGS]) & ~JS_PROP_WRITABLE) | writable);
+    getter = JS_NewCFunctionData(ctx, js_native_data_get, 0, 0, JS_ND_COUNT, vc(vals));
+    if (!JS_IsException(getter) && writable)
+        setter = JS_NewCFunctionData(ctx, js_native_data_set, 1, 0, JS_ND_COUNT, vc(vals));
+    if (!JS_IsException(getter) && !JS_IsException(setter))
+        gs = js_getset_new(ctx);
+    if (gs) {
+        gs->getter = JS_VALUE_GET_OBJ(js_dup(getter));
+        gs->setter = writable ? JS_VALUE_GET_OBJ(js_dup(setter)) : NULL;
+        /* the shape stays as it is, so whoever recorded one of the functions is told here */
+        if (p->gv_watched) {
+            js_gv_obj_changes(ctx->rt, p, prop);
+            js_aot_obj_event(ctx->rt, p, JS_AOT_EV_EDIT, prop, JS_UNDEFINED);
+        }
+        find_own_property(&pr, p, prop);
+        js_prop_free_getset(ctx->rt, pr);
+        pr->u.getset = gs;
+        if (p->is_prototype) {
+            ic_watchpoint_bump(ctx->rt);
+            js_aot_proto_changed(ctx->rt, p, prop, false);
+        }
+    }
+    JS_FreeValue(ctx, getter);
+    JS_FreeValue(ctx, setter);
+    return gs ? 0 : -1;
+}
+
+/* A definition of `prop`, which JS_DefineNativeDataProperty made. To a program it is data whose value the host keeps: what the definition leaves out
+   stays as it is, a value goes to the host's function, and a property that only becomes read-only, as when its object is frozen, is read from the host
+   as before. Returns -1 for an exception, 0 when the definition is refused, 1 when it is done, and 2 when the rest of it, which is in `*pflags` then, is
+   as for any other property. */
+static int js_native_data_define(JSContext *ctx, JSObject *p, JSAtom prop, JSValueConst val, int *pflags)
+{
+    JSValueConst obj = JS_MKPTR(JS_TAG_OBJECT, p);
+    int flags = *pflags, had, want, mask = 0, r;
+    JSShapeProperty *prs;
+    JSValue getter, v;
+    JSProperty *pr;
+    bool has_set;
+
+    prs = find_own_property(&pr, p, prop);
+    had = js_native_data_flags(JS_PR_GS(pr).getter) & JS_PROP_WRITABLE;
+    has_set = js_nd_pointer(JS_PR_GS(pr).getter->u.c_function_data_record->data[JS_ND_SET]) != NULL;
+    if (!check_define_prop_flags((prs->flags & (JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE)) | had, flags))
+        return 0;
+    if (flags & (JS_PROP_HAS_GET | JS_PROP_HAS_SET)) {
+        *pflags = flags | JS_PROP_HAS_GET | JS_PROP_HAS_SET;    /* nothing of it stays */
+        return 2;
+    }
+    if (!(flags & (JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE)))
+        return 2;
+    if (!had && !(prs->flags & JS_PROP_CONFIGURABLE)) {         /* nothing can change: only the value that it has is not refused */
+        if (!(flags & JS_PROP_HAS_VALUE))
+            return 1;
+        getter = js_dup(JS_MKPTR(JS_TAG_OBJECT, JS_PR_GS(pr).getter));
+        v = JS_Call(ctx, getter, obj, 0, NULL);
+        JS_FreeValue(ctx, getter);
+        if (JS_IsException(v))
+            return -1;
+        r = js_same_value(ctx, v, val);
+        JS_FreeValue(ctx, v);
+        return r;
+    }
+    want = flags & JS_PROP_HAS_WRITABLE ? flags & JS_PROP_WRITABLE : had;
+    if ((flags & JS_PROP_HAS_VALUE) && !has_set) {              /* it becomes ordinary data */
+        *pflags = (flags & ~JS_PROP_WRITABLE) | JS_PROP_HAS_WRITABLE | want;
+        return 2;
+    }
+    if (want != had && js_native_data_writable(ctx, p, prop, want))
+        return -1;
+    if (!(flags & JS_PROP_HAS_VALUE)) {
+        *pflags = flags & ~(JS_PROP_HAS_WRITABLE | JS_PROP_WRITABLE);
+        return 2;
+    }
+    /* the host's function can change the property, so it comes last */
+    if (flags & JS_PROP_HAS_CONFIGURABLE)
+        mask |= JS_PROP_CONFIGURABLE;
+    if (flags & JS_PROP_HAS_ENUMERABLE)
+        mask |= JS_PROP_ENUMERABLE;
+    prs = find_own_property(&pr, p, prop);
+    if (js_update_property_flags(ctx, p, &prs, (prs->flags & ~mask) | (flags & mask)))
+        return -1;
+    getter = js_dup(JS_MKPTR(JS_TAG_OBJECT, JS_PR_GS(pr).getter));
+    v = js_native_data_set(ctx, obj, 1, &val, 0, vc(JS_VALUE_GET_OBJ(getter)->u.c_function_data_record->data));
+    JS_FreeValue(ctx, getter);
+    return JS_IsException(v) ? -1 : 1;
 }
 
 int JS_DefineNativeDataProperty(JSContext *ctx, JSValueConst obj, JSAtom name, QJSLazyFunc *get, QJSDataSetter *set, JSValue data, void *opaque,

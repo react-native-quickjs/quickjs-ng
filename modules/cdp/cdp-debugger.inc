@@ -798,6 +798,20 @@ static bool stack_in_box(QJSCDPAgent *agent, JSContext *ctx, int group, bool all
   return boxed;
 }
 
+/* Is each function on the ignore list that the exception passes, up to who takes it? */
+static bool path_in_box(QJSCDPAgent *agent, JSContext *ctx, int group) {
+  JSDebugFrameInfo f;
+  bool boxed = false;
+  JS_HoldDebugStack(ctx, true);
+  for (int i = 0; JS_GetDebugCatchPath(ctx, i, &f) == 0; i++) {
+    if (f.is_native) continue;
+    boxed = frame_in_box(agent, group, &f);
+    if (!boxed) break;
+  }
+  JS_HoldDebugStack(ctx, false);
+  return boxed;
+}
+
 /* ---- stacks across time ---- */
 
 static void drop_stack(AsyncStack *s) {
@@ -1527,7 +1541,10 @@ static bool step_stops(QJSCDPAgent *agent, JSContext *ctx, int group, int flags,
   if (flags & JS_DEBUG_TRACE_SUSPEND) {
     /* it goes on when the function does */
     agent->step = STEP_NONE;
-    agent->waits_for = f->activation;
+    int level = 0;
+    JSDebugFrameInfo at;
+    while (JS_GetFrameInfoAtLevel(ctx, level, &at) == 0 && at.is_native) level++;
+    agent->waits_for = JS_AwaitDebugActivation(ctx, level);
     return false;
   }
   if (depth == agent->last_depth) {
@@ -1667,7 +1684,7 @@ static int on_statement(
       if (agent->task_runs) why |= WHY_STEP;
     }
   }
-  if (agent->waits_for && agent->waits_for == f.activation && !boxed) {
+  if (agent->waits_for && agent->waits_for == f.activation && f.is_awaited && !boxed) {
     agent->waits_for = NULL;
     why |= WHY_STEP;
   }
@@ -1740,7 +1757,7 @@ static void on_exception(
   if (has && !agent->silent && may_pause(agent, c->group) &&
       (agent->exceptions & (uncaught ? EXC_UNCAUGHT : EXC_CAUGHT)) &&
       !is_muted(agent, &f) &&
-      !stack_in_box(agent, ctx, c->group, uncaught)) {
+      !path_in_box(agent, ctx, c->group)) {
     forget_step(agent);
     if (pause_here(agent, ctx, c->group, rejection || (how & JS_DEBUG_TO_PROMISE) ? WHY_REJECTION : WHY_EXCEPTION, exception, uncaught, false) && !agent->restarting) {
       agent->terminating = true;

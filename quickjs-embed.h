@@ -359,7 +359,9 @@ JS_EXTERN int JS_DefineLazyProperty(JSContext *ctx, JSValueConst obj,
                                     JSValue data, void *opaque, int flags);
 /* Looks like a data property to JS; reads and writes call the functions. With
    set == NULL a write replaces it by an ordinary data property. The setter
-   returns 1, or -1 with an exception. */
+   returns 1, or -1 with an exception. Freezing the object or defining the
+   property again changes only what the definition names: the value still comes
+   from `get`, and one that the definition gives goes to `set`. */
 typedef int QJSDataSetter(JSContext *ctx, JSValueConst obj, JSAtom name,
                           JSValueConst value, JSValueConst data, void *opaque);
 JS_EXTERN int JS_DefineNativeDataProperty(JSContext *ctx, JSValueConst obj,
