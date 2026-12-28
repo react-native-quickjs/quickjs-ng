@@ -562,20 +562,15 @@ JS_EXTERN void JS_SetFinalizerQueue(JSRuntime *rt, QJSJobQueue *q,
                                     void *opaque);
 /* Runs a full collection, then gives the objects for which `wanted` is true:
    their number, and *out, which free() releases after each value. -1: threw. */
-JS_EXTERN int JS_QueryObjects(JSContext *ctx,
-                              bool (*wanted)(void *opaque, JSValueConst obj),
-                              void *opaque, JSValue **out);
+JS_EXTERN int JS_FindObjects(JSContext *ctx,
+                             bool (*wanted)(void *opaque, JSValueConst obj),
+                             void *opaque, JSValue **out);
 /* For a debugger that comes later than the code: compiles a script again, with a
    call of the trace handler at each statement, and gives the new code to those
-   of its functions in `ctx` that do not run now. False: it has none, or
-   no text. Else the places as JSDebugScript has them, in lists that free()
-   releases. Runs a full collection. */
-typedef struct QJSScriptStops {
-    int *stops, *functions;
-    int stop_count, function_count;
-} QJSScriptStops;
-JS_EXTERN bool JS_AddScriptStops(JSContext *ctx, int script_id,
-                                 QJSScriptStops *out);
+   of its functions in `ctx` that do not run now. The JSDebugScriptFunc hears of
+   it as of a new script. False: it has none, or no text. Runs a full
+   collection. */
+JS_EXTERN bool JS_AddScriptStops(JSContext *ctx, int script_id);
 /* Calls func with no arguments, in its own context. */
 JS_EXTERN int JS_EnqueueFunction(JSContext *ctx, QJSJobQueue *q,
                                  JSValueConst func);
@@ -855,10 +850,6 @@ JS_EXTERN bool JS_GetScriptInfoById(JSContext *ctx, int script_id,
 JS_EXTERN JSValue JS_GetScriptSource(JSContext *ctx, int script_id);
 /* The number of the first script after `script_id`; 0: there is none. */
 JS_EXTERN int JS_GetNextScriptId(JSRuntime *rt, int script_id);
-/* The names that let, const and class made in the scripts of a context, as
-   JS_GetOwnPropertyNames gives names. */
-JS_EXTERN int JS_GetGlobalLexicalNames(JSContext *ctx, JSPropertyEnum **ptab,
-                                       uint32_t *plen);
 /* 0-based, for an offset in the module's source. Not a safepoint. */
 JS_EXTERN bool JS_ModuleOffsetToPlace(JSModuleDef *m, int offset, int *line,
                                       int *column);

@@ -468,7 +468,7 @@ TEST_F(DebuggerTest, VariablesOfCompiledFunctionsCanBeSet) {
   JS_SetPropertyStr(
       ctx_, global, "probe", JS_NewCFunction(ctx_, probeCall, "probe", 0));
   JS_FreeValue(ctx_, global);
-  auto onThrow = [](JSContext *, JSValueConst, bool, void *) {};
+  auto onThrow = [](JSContext *, JSValueConst, int, void *) {};
   for (const Case &c : cases) {
     Probe p;
     p.name = c.name;
@@ -561,13 +561,16 @@ TEST_F(DebuggerTest, StackDepthGrowsWithNesting) {
   JSValue shallow = eval("lvl3()");
   JS_FreeValue(ctx_, shallow);
   ASSERT_FALSE(st.records.empty());
-  int shallowDepth = st.records.back().depth;
+  int shallowDepth = 0;
+  for (const auto &rec : st.records)
+    shallowDepth = std::max(shallowDepth, rec.depth);
 
   st.records.clear();
   JSValue deep = eval("lvl1()");
   JS_FreeValue(ctx_, deep);
   ASSERT_FALSE(st.records.empty());
-  int deepDepth = st.records.back().depth;
+  int deepDepth = 0;
+  for (const auto &rec : st.records) deepDepth = std::max(deepDepth, rec.depth);
 
   EXPECT_GT(deepDepth, shallowDepth);
 }
@@ -811,6 +814,67 @@ TEST_F(DebuggerTest, LightFramesAreVisibleToFrameInspection) {
   EXPECT_EQ(cap.levels[5].line, 5);
 }
 
+// A stack that is held reads the same as one that is not, also out of order and
+// while other code runs on top of it.
+TEST_F(DebuggerTest, AHeldStackHasTheSameFrames) {
+  static std::string plain, held, back, inside;
+  static int depth;
+  static bool nested;
+  static auto text = [](JSContext *ctx, int level) {
+    JSDebugFrameInfo f;
+    if (JS_GetFrameInfoAtLevel(ctx, level, &f) != 0) return std::string("none;");
+    const char *name =
+        f.func_name == JS_ATOM_NULL ? nullptr : JS_AtomToCString(ctx, f.func_name);
+    std::string out = (name ? name : "") + (":" + std::to_string(f.line)) + ":" +
+                      std::to_string(f.col) + (JS_CanRestartFrame(ctx, level) ? "r" : "") + ";";
+    JS_FreeCString(ctx, name);
+    return out;
+  };
+  static auto all = [](JSContext *ctx) {
+    std::string out;
+    for (int i = 0; i <= JS_GetStackDepth(ctx); i++) out += text(ctx, i);
+    return out;
+  };
+  plain = held = back = inside = "";
+  nested = false;
+  auto probe = [](JSContext *ctx, JSValueConst, int, JSValueConst *) -> JSValue {
+    if (nested) {
+      inside = all(ctx);
+      return JS_UNDEFINED;
+    }
+    depth = JS_GetStackDepth(ctx);
+    plain = all(ctx);
+    JS_HoldDebugStack(ctx, true);
+    held = all(ctx);
+    text(ctx, depth / 2);
+    nested = true;
+    const char code[] = "(function top() { probe() })()";
+    JS_FreeValue(ctx, JS_EvalInDebugScope(ctx, 1, 0, code, sizeof(code) - 1, "<in>"));
+    for (int i = depth; i >= 0; i--) back = text(ctx, i) + back;
+    JS_HoldDebugStack(ctx, false);
+    return JS_UNDEFINED;
+  };
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(ctx_, global, "probe", JS_NewCFunction(ctx_, probe, "probe", 0));
+  JS_FreeValue(ctx_, global);
+  // only code that was compiled for a debugger can be restarted
+  JS_SetDebugTraceHandler(
+      ctx_, [](JSContext *, JSAtom, JSAtom, int, int, int, void *) { return 0; }, nullptr);
+  JS_FreeValue(ctx_, eval("function down(n) {\n"
+                          "  if (n === 0) return probe(), 0;\n"
+                          "  if (n % 7 === 0) return [n].map(x => down(x - 1))[0] + 1;\n"
+                          "  if (n === 30) { gen().next(); return 1; }\n"
+                          "  return down(n - 1) + 1;\n"
+                          "}\n"
+                          "function* gen() { yield down(29); }\n"
+                          "down(60);\n"));
+  EXPECT_GT(depth, 60);
+  EXPECT_EQ(held, plain);
+  EXPECT_EQ(back, plain);
+  EXPECT_NE(inside.find("top:"), std::string::npos) << inside;
+  EXPECT_NE(plain.find("r;"), std::string::npos) << plain;
+}
+
 // --- the pause on exceptions ------------------------------------------------
 
 struct Thrown {
@@ -831,7 +895,8 @@ std::string valueToString(JSContext *ctx, JSValueConst v) {
 }
 
 void onException(
-    JSContext *ctx, JSValueConst exc, bool uncaught, void *opaque) {
+    JSContext *ctx, JSValueConst exc, int how, void *opaque) {
+  const bool uncaught = (how & JS_DEBUG_UNCAUGHT) != 0;
   auto *t = static_cast<Thrown *>(opaque);
   t->count++;
   t->uncaught += uncaught;
@@ -860,7 +925,12 @@ struct ThrowCase {
 const ThrowCase kThrows[] = {
     {"throw 1", "1 uncaught"},
     {"try { throw 1 } catch (e) {}", "1 caught"},
+#if QJS_EMBED
+    {"null.x",
+     "TypeError: Cannot read properties of null (reading 'x') uncaught"},
+#else
     {"null.x", "TypeError: cannot read property 'x' of null uncaught"},
+#endif
     {"try { try { throw 2 } finally { 1 } } catch (e) {}", "2 caught"},
     {"try { try { throw 2 } finally { } } catch { }", "2 caught"},
     {"try { throw 'x' } finally { 1 }", "x uncaught"},
@@ -883,11 +953,11 @@ const ThrowCase kThrows[] = {
     {"function* g() { yield 1; throw 9 }"
      " try { for (var x of g()) ; } catch (e) {}",
      "9 caught"},
-    // into a promise, and out of it into another function: once
+    // into a promise, and out of it into another function that catches: once
     {"(async function () { throw 10 })()", "10 uncaught"},
     {"async function f() { await 0; throw 11 }"
      " (async function () { try { await f() } catch (e) {} })()",
-     "11 uncaught"},
+     "11 caught"},
     {"(async function () { await 0; try { throw 12 } catch (e) {} })()",
      "12 caught"},
     {"1 + 1", ""}};
@@ -910,6 +980,20 @@ TEST_F(DebuggerTest, EachExceptionIsReportedOnce) {
       EXPECT_EQ(t.seen, std::string(c.expected)) << c.source;
     }
   }
+}
+
+TEST_F(DebuggerTest, NothingCatchesWhatAModuleThrowsAfterAnAwait) {
+  Thrown t;
+  JS_SetDebugExceptionHandler(ctx_, onException, &t);
+  const std::string source = "await 1; throw 'late'";
+  JSValue v = JS_Eval(
+      ctx_, source.c_str(), source.size(), "late.js", JS_EVAL_TYPE_MODULE);
+  JSContext *job;
+  while (JS_ExecutePendingJob(rt_, &job) > 0) {
+  }
+  JS_SetDebugExceptionHandler(ctx_, nullptr, nullptr);
+  JS_FreeValue(ctx_, v);
+  EXPECT_EQ(t.seen.rfind("late uncaught", 0), 0u) << t.seen;
 }
 
 // The functions become hot, so that the JIT, if there is one, compiles both
@@ -1031,6 +1115,32 @@ TEST_F(DebuggerTest, TheStackLooksTheSameInCompiledCode) {
       std::string("native;inner:1;outer:4;loop:6;<eval>:7;"));
 }
 
+// A loop that is interrupted is where the program is, not the last call before it.
+TEST_F(DebuggerTest, AnInterruptedLoopIsThePlace) {
+  std::vector<int> lines;
+  JS_SetInterruptHandler(
+      rt_,
+      [](JSContext *ctx, void *opaque) {
+        JSDebugFrameInfo f;
+        if (JS_GetFrameInfoAtLevel(ctx, 0, &f) == 0)
+          static_cast<std::vector<int> *>(opaque)->push_back(f.line);
+        return 0;
+      },
+      &lines);
+  EXPECT_EQ(
+      evalToString(
+          "function g() { return 0; }\n"
+          "function f() { var i = g();\n"
+          "  while (i < 1000000)\n"
+          "    i++;\n"
+          "  return i; }\n"
+          "f()"),
+      "1000000");
+  JS_SetInterruptHandler(rt_, nullptr, nullptr);
+  EXPECT_FALSE(lines.empty());
+  for (int line : lines) EXPECT_TRUE(line == 3 || line == 4) << line;
+}
+
 // Code parsed with a handler keeps its stops however hot it is; other code
 // that is as hot does not get in the way.
 TEST_F(DebuggerTest, HotCodeKeepsItsStops) {
@@ -1042,8 +1152,9 @@ TEST_F(DebuggerTest, HotCodeKeepsItsStops) {
   TraceState st;
   JS_SetDebugTraceHandler(
       ctx_,
-      [](JSContext *, JSAtom, JSAtom, int line, int, int, void *opaque) {
-        if (line == 3) static_cast<TraceState *>(opaque)->calls++;
+      [](JSContext *, JSAtom, JSAtom, int line, int, int flags, void *opaque) {
+        if (line == 2 && !(flags & JS_DEBUG_TRACE_RETURN))
+          static_cast<TraceState *>(opaque)->calls++;
         return 0;
       },
       &st);
@@ -1150,6 +1261,264 @@ TEST_F(DebuggerTest, EvaluatingInAnOuterFrame) {
       "4498500");
 }
 
+// within(level, scope, text): evaluates the text in a frame, from one of its
+// scopes on.
+JSValue evalWithin(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+  int32_t level = 0, scope = 0;
+  if (argc < 3 || JS_ToInt32(ctx, &level, argv[0]) ||
+      JS_ToInt32(ctx, &scope, argv[1])) {
+    return JS_UNDEFINED;
+  }
+  const std::string text = valueToString(ctx, argv[2]);
+  return JS_EvalInDebugScope(
+      ctx, level, scope, text.c_str(), text.size(), "<within>");
+}
+
+// A loop that is interrupted is the place, whatever its first instruction is
+// and also when none of them could be asked for otherwise; not the call before
+// it, nor what comes behind it. So it is for code that was written and read,
+// and every form of it can be written.
+TEST_F(DebuggerTest, AnInterruptedLoopIsThePlaceInWrittenCode) {
+  struct Seen {
+    int total, wrong;
+  } seen;
+  const char *loops[] = {
+      "while (true);",
+      "for (;;) x;",
+      "do x; while (true);",
+      "for (;;) { x = null; }",
+      "do { x = null; i = i + 1 | 0; if (i & 1) x = i; g.x = x; } while (true);",
+      "while (true) i = i + 1 | 0;",
+      "for (var k = 0; k >= 0; k = k + 1 & 1023) i = i + k | 0;",
+  };
+  const int forms[] = {-1, 0, JS_WRITE_OBJ_STRIP_SOURCE,
+                       JS_WRITE_OBJ_STRIP_SOURCE | JS_WRITE_OBJ_PACK};
+  JS_SetInterruptHandler(
+      rt_,
+      [](JSContext *ctx, void *opaque) {
+        Seen *s = static_cast<Seen *>(opaque);
+        JSDebugFrameInfo f;
+        if (JS_GetFrameInfoAtLevel(ctx, 0, &f) == 0) s->wrong += f.line != 3;
+        return ++s->total >= 100 ? 1 : 0;
+      },
+      &seen);
+  for (const char *loop : loops) {
+    const std::string code =
+        std::string("function g() { return 0; }\nfunction f() { var i = g(), x = 1;\n") +
+        loop + "\n  g(); return x; }\nf()";
+    for (int form : forms) {
+      seen = {0, 0};
+      JSValue v = JS_Eval(ctx_, code.c_str(), code.size(), "<loop>",
+                          JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+      ASSERT_FALSE(JS_IsException(v)) << loop;
+      if (form >= 0) {
+        size_t size = 0;
+        uint8_t *written =
+            JS_WriteObject(ctx_, &size, v, JS_WRITE_OBJ_BYTECODE | form);
+        JS_FreeValue(ctx_, v);
+        ASSERT_TRUE(written != nullptr) << loop << " " << form;
+        v = JS_ReadObject(ctx_, written, size, JS_READ_OBJ_BYTECODE);
+        js_free(ctx_, written);
+        ASSERT_FALSE(JS_IsException(v)) << loop << " " << form;
+      }
+      v = JS_EvalFunction(ctx_, v);
+      EXPECT_TRUE(JS_IsException(v)) << loop;
+      JS_FreeValue(ctx_, JS_GetException(ctx_));
+      EXPECT_EQ(seen.total, 100) << loop << " " << form;
+      EXPECT_EQ(seen.wrong, 0) << loop << " " << form;
+    }
+  }
+  JS_SetInterruptHandler(rt_, nullptr, nullptr);
+}
+
+// Code that a debugger evaluates belongs to the frame it ran in: neither it nor
+// a function that it made can be saved.
+TEST_F(DebuggerTest, AnEvaluationIsNeverSaved) {
+  TraceState st;
+  JS_SetDebugTraceHandler(ctx_, traceCb, &st);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "within", JS_NewCFunction(ctx_, evalWithin, "within", 3));
+  const char *made[] = {
+      "within(1, 0, 'var fresh = 1')",
+      "within(1, 0, '(function () { return arg; })')",
+      "within(1, 0, '(function () { return hidden; })')",
+  };
+  for (const char *text : made) {
+    const std::string code =
+        std::string("(function outer(arg, hidden) { return function inner() { arg; "
+                    "try { return ") +
+        text + "; } catch (e) { return e.name; } } })(1, 2)()";
+    JSValue v = JS_Eval(ctx_, code.c_str(), code.size(), "<saved>", 0);
+    if (text == made[0]) {
+      EXPECT_EQ(valueToString(ctx_, v), std::string("EvalError"));
+    } else {
+      size_t size = 0;
+      EXPECT_TRUE(JS_IsFunction(ctx_, v));
+      uint8_t *saved = JS_WriteObject(ctx_, &size, v, JS_WRITE_OBJ_BYTECODE);
+      EXPECT_TRUE(saved == nullptr);
+      js_free(ctx_, saved);
+      JSValue error = JS_GetException(ctx_);
+      EXPECT_EQ(valueToString(ctx_, error),
+                std::string("TypeError: unsupported object class"));
+      JS_FreeValue(ctx_, error);
+    }
+    JS_FreeValue(ctx_, v);
+  }
+  JS_FreeValue(ctx_, global);
+}
+
+// What an evaluation assigns to a variable of the frame that no closure has
+// captured is its value afterwards.
+TEST_F(DebuggerTest, EvaluationsChangeTheVariablesOfTheFrame) {
+  TraceState st;
+  JS_SetDebugTraceHandler(ctx_, traceCb, &st);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "within", JS_NewCFunction(ctx_, evalWithin, "within", 3));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(
+      evalToString(
+          "function f(p) { let a = 2; { let b = 1;\n"
+          "  within(1, 0, 'a = 55; b++; p = { v: a }; a += b');\n"
+          "  return [a, b, p.v].join() } }\n"
+          "f(3)"),
+      "57,2,55");
+}
+
+// The function made by an evaluation has the variable for itself when the
+// frame and the evaluation are gone.
+TEST_F(DebuggerTest, AFunctionMadeByAnEvaluationOutlivesIt) {
+  TraceState st;
+  JS_SetDebugTraceHandler(ctx_, traceCb, &st);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "within", JS_NewCFunction(ctx_, evalWithin, "within", 3));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(
+      evalToString(
+          "var keep;\n"
+          "function f(p) { let a = { n: p };\n"
+          "  within(1, 0, 'keep = () => { a = { n: a.n + 1 }; return a.n }');\n"
+          "  return a.n }\n"
+          "f(2)"),
+      "2");
+  JS_RunGC(rt_);
+  EXPECT_EQ(evalToString("f(5); keep(); keep() + ',' + keep()"), "7,8");
+}
+
+// The scopes around code of eval say which text they are in.
+TEST_F(DebuggerTest, TheScopesOfEvaluatedCodeNameTheirScripts) {
+  TraceState st;
+  JS_SetDebugTraceHandler(ctx_, traceCb, &st);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_,
+      global,
+      "scripts",
+      JS_NewCFunction(
+          ctx_,
+          [](JSContext *ctx, JSValueConst, int, JSValueConst *) {
+            JSDebugScope *scopes;
+            std::string out;
+            uint32_t last = 0;
+            const int n = JS_GetDebugScopes(ctx, 1, JS_UNDEFINED, &scopes);
+            for (int i = 0; i < n; i++) {
+              if (!scopes[i].end_line) continue;
+              out += scopes[i].script == last ? "same " : "other ";
+              last = scopes[i].script;
+            }
+            JS_FreeDebugScopes(ctx, scopes, n);
+            return JS_NewString(ctx, out.c_str());
+          },
+          "scripts",
+          0));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(
+      evalToString(
+          "function f(a) { return eval('let e = a; (function g() { return "
+          "scripts() + e })()') }\n"
+          "f(1)"),
+      "other same other 1");
+}
+
+TEST_F(DebuggerTest, AnAsyncGeneratorShowsItsState) {
+  JSValue g = eval("(async function* () { yield 1 })()");
+  JSValue slots = JS_GetDebugInternals(ctx_, g);
+  JSValue text = JS_JSONStringify(ctx_, slots, JS_UNDEFINED, JS_UNDEFINED);
+  const char *s = JS_ToCString(ctx_, text);
+  EXPECT_NE(std::string(s ? s : "").find("suspended"), std::string::npos);
+  JS_FreeCString(ctx_, s);
+  JS_FreeValue(ctx_, text);
+  JS_FreeValue(ctx_, slots);
+  JS_FreeValue(ctx_, g);
+}
+
+// Both an evaluation and one inside of it change the same variable: neither
+// change is lost.
+TEST_F(DebuggerTest, AnEvaluationInsideAnEvaluation) {
+  TraceState st;
+  JS_SetDebugTraceHandler(ctx_, traceCb, &st);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "within", JS_NewCFunction(ctx_, evalWithin, "within", 3));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(
+      evalToString(
+          "function f() { let a = 'a', b = { t: 'b' };\n"
+          "  within(1, 0, `a += 1; b = { t: b.t + 1 };\n"
+          "    within(3, 0, 'a += 2; b = { t: b.t + 2 }');\n"
+          "    a += 3; b = { t: b.t + 3 }`);\n"
+          "  return a + ',' + b.t }\n"
+          "f()"),
+      "a123,b123");
+}
+
+// A name found nowhere in the scopes that are looked at is not that of a
+// variable further in, and one of a variable that is gone is not that of
+// another one further out.
+TEST_F(DebuggerTest, EvaluatingFromAScopeOn) {
+  TraceState st;
+  JS_SetDebugTraceHandler(ctx_, traceCb, &st);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "within", JS_NewCFunction(ctx_, evalWithin, "within", 3));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(
+      evalToString(
+          "function g() { let x = 'outer', seen = [];\n"
+          "  { let x = 'inner';\n"
+          "    for (let i = 0; i < 3; i++) seen.push(within(1, i, 'x')) }\n"
+          "  return seen.join() }\n"
+          "g()"),
+      "inner,inner,outer"); // the loop, the block, the function
+  EXPECT_EQ(
+      evalToString(
+          "var gone = 'global';\n"
+          "function h() { var gone = 'local';\n"
+          "  return (function () { try { return within(1, 0, 'gone') }\n"
+          "    catch (e) { return String(e) } })() }\n"
+          "h()"),
+      "ReferenceError: gone is not defined");
+}
+
+// A variable before its declaration is seen as one without a value.
+TEST_F(DebuggerTest, AVariableBeforeItsDeclaration) {
+  TraceState st;
+  JS_SetDebugTraceHandler(ctx_, traceCb, &st);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(
+      ctx_, global, "within", JS_NewCFunction(ctx_, evalWithin, "within", 3));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(
+      evalToString(
+          "function f() { let r;\n"
+          "  try { r = within(1, 0, 'later') } catch (e) { r = e.name }\n"
+          "  let later = 1; return r + later }\n"
+          "f()"),
+      "ReferenceError1");
+}
+
 // Nothing but the frame holds the object of a constructor that never reads
 // `this`: it is there after the collections of what is evaluated in a pause.
 TEST_F(DebuggerTest, AConstructorPausedKeepsItsObject) {
@@ -1196,6 +1565,34 @@ TEST_F(DebuggerTest, AConstructorPausedKeepsItsObject) {
           "  out.push(a.name, b.name, c.name, d.v, a.x + b.x + c.x) }\n"
           "out.join()"),
       "plain,base,base,7,0,plain,base,base,7,3,plain,base,base,7,6");
+}
+
+// Without side effects: what the evaluation made itself may be changed, also
+// while only a register holds it; what was there before may not.
+TEST_F(DebuggerTest, WithoutSideEffectsNewObjectsCanChange) {
+  evalToString("var old = new Set([1]), it = old.values()");
+  const auto quiet = [&](const std::string &text) -> std::string {
+    if (!JS_SetDebugSideEffects(rt_, false)) return "no";
+    JSValue v = JS_Eval(ctx_, text.c_str(), text.size(), "", JS_EVAL_TYPE_GLOBAL);
+    const bool stopped = JS_SetDebugSideEffects(rt_, true);
+    std::string r = stopped ? "stopped" : JS_IsException(v) ? "exception" : valueToString(ctx_, v);
+    if (JS_IsException(v)) JS_FreeValue(ctx_, JS_GetException(ctx_));
+    JS_FreeValue(ctx_, v);
+    return r;
+  };
+  EXPECT_EQ(quiet("new Set().add(1).size"), "1");
+  EXPECT_EQ(quiet("new Date(5).setTime(6)"), "6");
+  EXPECT_EQ(quiet("/a/.test('a')"), "true");
+  EXPECT_EQ(quiet("[...[1, 2].values()].length"), "2");
+  EXPECT_EQ(quiet("[...old.values()].length"), "1");
+  EXPECT_EQ(quiet("old.add(2)"), "stopped");
+  EXPECT_EQ(quiet("[...it]"), "stopped");
+  EXPECT_EQ(quiet("(async function () { await 1 })()"), "stopped");
+  EXPECT_EQ(quiet("(function () { let s = 0; for (const x of [1, 2]) s += x; return s })()"), "3");
+  evalToString("/(o)/.exec('o')");
+  EXPECT_EQ(quiet("/(n)/.exec('n')[1]"), "n");
+  EXPECT_EQ(evalToString("RegExp.$1"), "o");
+  EXPECT_EQ(evalToString("[...it].length + old.size"), "2");
 }
 
 #endif  // JS_ENABLE_DEBUGGER

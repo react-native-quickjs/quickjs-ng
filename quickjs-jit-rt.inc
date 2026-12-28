@@ -1124,7 +1124,7 @@ static int js_jit_bt_frames(JSRuntime *rt, JSJitAct *act, JSRegBtFrame *bt, uint
             JSFunctionBytecode *b = co->fns[s->fn];
 
             if (s->parent == JN_NONE && co->framed) {
-                act->f->cap_ip = b->regvm_code + s->cur_pc;     /* the interpreter's frame is the entry for this one */
+                act->f->cap_ip = b->regvm_code + regvm_loop_place(b, s->cur_pc);     /* the interpreter's frame is the entry for this one */
                 break;
             }
             if (nb >= max)
@@ -1152,7 +1152,7 @@ static int js_jit_bt_frames(JSRuntime *rt, JSJitAct *act, JSRegBtFrame *bt, uint
             }
             bt[nb].receiver = JLOC_KIND(s->thisv) == JL_VOBJ ? JS_UNINITIALIZED : jit_loc(co, s->thisv, fp, NULL, NULL, NULL, 0);
 #endif
-            bt[nb].rpc = b->jit != NULL && b->jit->state == JIT_REFUSED && b->jit->sup == 4 ? -1 : (int)s->cur_pc;
+            bt[nb].rpc = b->jit != NULL && b->jit->state == JIT_REFUSED && b->jit->sup == 4 ? -1 : regvm_loop_place(b, s->cur_pc);
             anc[nb++] = (uintptr_t)fp;
         }
     }
@@ -1238,7 +1238,7 @@ static bool js_jit_debug_step(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out)
         out->pos = pos;
         out->vals = vals;
         if (s->parent == JN_NONE && co->framed) {
-            w->act->f->cap_ip = co->fns[s->fn]->regvm_code + s->cur_pc;     /* the interpreter's frame is the entry for this one */
+            w->act->f->cap_ip = co->fns[s->fn]->regvm_code + regvm_loop_place(co->fns[s->fn], s->cur_pc);     /* the interpreter's frame is the entry for this one */
             w->under = *out;
             continue;
         }
@@ -1258,7 +1258,7 @@ static bool js_jit_debug_builtin(const JSFunctionBytecode *b)
     return b->jit != NULL && b->jit->state == JIT_REFUSED && b->jit->sup == 4;
 }
 
-static int js_jit_debug_pc(const JSDebugFrame *f) { return (int)((const JSJitCode *)f->co)->snaps[f->pos].cur_pc; }
+static int js_jit_debug_pc(const JSDebugFrame *f) { return regvm_loop_place(f->cb, ((const JSJitCode *)f->co)->snaps[f->pos].cur_pc); }
 
 static JSValue js_jit_debug_callee(const JSDebugFrame *f)
 {

@@ -15,27 +15,6 @@ typedef struct JSStopList {
     bool failed;
 } JSStopList;
 
-static int *js_stops_copy(const int *list, size_t size)
-{
-    int *p = (malloc)(size + 1);
-
-    if (p && size)
-        memcpy(p, list, size);
-    return p;
-}
-
-static void js_stops_note(JSContext *ctx, const JSDebugScript *s, void *opaque)
-{
-    QJSScriptStops *out = opaque;
-
-    if (!s || out->stops || s->stop_count <= 0)
-        return;
-    out->stops = js_stops_copy(s->stops, sizeof(int) * 2 * s->stop_count);
-    out->functions = js_stops_copy(s->functions, sizeof(int) * 4 * s->function_count);
-    out->stop_count = out->stops ? s->stop_count : 0;
-    out->function_count = out->functions ? s->function_count : 0;
-}
-
 static void js_stops_push(JSStopList *l, JSFunctionBytecode *b)
 {
     if (l->count == l->size) {
@@ -221,12 +200,10 @@ static void js_stops_keep_state(JSStopSwap *swaps, int count, const JSAsyncFunct
     js_stops_keep(swaps, count, js_code_of(state->frame.cur_func));
 }
 
-bool JS_AddScriptStops(JSContext *ctx, int script_id, QJSScriptStops *out)
+bool JS_AddScriptStops(JSContext *ctx, int script_id)
 {
     JSRuntime *rt = ctx->rt;
     JSScript *s = js_script_by_id(ctx, script_id);
-    __typeof__(ctx->debug_parse) parse = ctx->debug_parse;
-    void *opaque = ctx->debug_parse_opaque;
     JSStopList made = { 0 }, old = { 0 };
     JSStopSwap *swaps = NULL;
     struct list_head *el;
@@ -236,20 +213,17 @@ bool JS_AddScriptStops(JSContext *ctx, int script_id, QJSScriptStops *out)
     JSDebugWalk walk;
     JSDebugFrame frame;
     int i, j, kind;
+    bool ok;
 
-    memset(out, 0, sizeof(*out));
     if (!s || !s->text || s->is_eval || !ctx->debug_trace)
         return false;
     script = s->obj;
     js_dup(JS_MKPTR(JS_TAG_OBJECT, script));
     pending = JS_GetException(ctx);
     kind = s->is_module ? JS_CODE_MODULE : s->skip ? JS_CODE_FUNCTION : JS_CODE_SCRIPT;
-    ctx->debug_parse = js_stops_note;
-    ctx->debug_parse_opaque = out;
     v = js_embed_compile(ctx, script, NULL, kind, s->line_offset + (kind != JS_CODE_FUNCTION), kind == JS_CODE_FUNCTION ? 0 : s->column_offset, 0);
-    ctx->debug_parse = parse;
-    ctx->debug_parse_opaque = opaque;
     top = JS_IsException(v) ? NULL : js_code_of(v);
+    ok = top != NULL;
     if (!top)
         goto done;
     js_stops_tree(ctx, &made, top);
@@ -343,11 +317,6 @@ release:
     for (i = 0; i < old.count; i++)
         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, old.b[i]));
 done:
-    if (!top) {
-        (free)(out->stops);
-        (free)(out->functions);
-        memset(out, 0, sizeof(*out));
-    }
     if (JS_VALUE_GET_TAG(v) == JS_TAG_MODULE)
         js_free_module_def(ctx, JS_VALUE_GET_PTR(v));
     else
@@ -359,12 +328,11 @@ done:
     if (!JS_IsUninitialized(pending))
         JS_Throw(ctx, pending);
     JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, script));
-    return out->stops != NULL;
+    return ok;
 }
 #else
-bool JS_AddScriptStops(JSContext *ctx, int script_id, QJSScriptStops *out)
+bool JS_AddScriptStops(JSContext *ctx, int script_id)
 {
-    memset(out, 0, sizeof(*out));
     return false;
 }
 #endif

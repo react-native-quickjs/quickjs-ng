@@ -1835,6 +1835,26 @@ static inline uint64_t js__hrtime_ns(void) {
 }
 #endif
 
+/* How long the calling thread ran; 0 where that is not known. */
+static inline uint64_t js__thread_time_ns(void)
+{
+#if defined(_WIN32)
+    FILETIME made, ended, kernel, user;
+
+    if (!GetThreadTimes(GetCurrentThread(), &made, &ended, &kernel, &user))
+        return 0;
+    return 100 * ((((uint64_t)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime) + (((uint64_t)user.dwHighDateTime << 32) | user.dwLowDateTime));
+#elif defined(CLOCK_THREAD_CPUTIME_ID) && !defined(__wasi__) && !defined(__DJGPP)
+    struct timespec t;
+
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t))
+        return 0;
+    return t.tv_sec * (uint64_t)NANOSEC + t.tv_nsec;
+#else
+    return 0;
+#endif
+}
+
 /* The variables of the environment that change what the engine does (QJS_...): knobs for tests and measurements, one of which names a file with
    machine code. Only builds that ask for them have them, by default those with the JIT's checks and the ones that force collections. Such a build
    does not listen either when the program has more rights than the one who started it. */

@@ -360,7 +360,7 @@ COLD(CALLR, r = SL(u, a); if (r == 0) TRAP(JWTR_NULL); pc += 3; TAIL(CALLANY))
 COLD(CALLANY,
     JWFunc *g = (JWFunc *)(uintptr_t)r;
     JWSlot *a = fp + pc[-1].x;
-    const JWCell *to = jw_reach(g, a, pc - 3);
+    const JWCell *to = jw_reach(in, g, a, pc - 3);
     if (to == NULL) {
         FRESH();
         LOAD_ACCS(a);
@@ -406,7 +406,7 @@ OP(ENTER,
     if (unlikely(--poll == 0))
         TAIL(POLLENTER);
     GO(3))
-COLD(POLLENTER, jw_poll_at(in, fp + pc[2].x); poll = JW_POLL_EVERY; FRESH(); GO(3))
+COLD(POLLENTER, jw_poll_at(in, fp + pc[2].x, fp, pc); poll = JW_POLL_EVERY; FRESH(); GO(3))
 /* Return: the place to go on at is in slot x, where a result may go to. One result is in its register too when the caller goes on. */
 #define RETURNS(N, ...) OP(N, const JWCell *to = fp[pc[1].x].p; __VA_ARGS__; pc = to; fp -= pc[-1].x; GO(0))
 RETURNS(RET, )
@@ -434,7 +434,8 @@ COLD(TCALLANY,
     JWFunc *g = (JWFunc *)(uintptr_t)r;
     JWSlot *a = fp + pc[2].x;
     const JWCell *ret = fp[pc[3].x].p;
-    const JWCell *to = jw_reach(g, a, pc);
+    JW_LEFT(in, fp, ret);
+    const JWCell *to = jw_reach(in, g, a, pc);
     if (to == NULL) {
         memmove(fp, a, jw_words(g, 1) * sizeof(JWSlot));
         FRESH();
@@ -465,6 +466,7 @@ COLD(TCALLANY,
 /* a function of another instance has returned: see jw_abroad */
 COLD(BACK,
     JWSlot *a = fp - 3;
+    JW_LEFT(in, fp, &jw_back[1]);
     in = a[0].in;
     pc = a[1].p;
     memmove(a, fp, a[2].u * sizeof(JWSlot));
@@ -475,7 +477,7 @@ COLD(BACK,
 /* ---- exceptions ---- */
 /* a new one with tag y and the values from slot x on; the one in slot x */
 COLD(THROW, jw_throw_new(in, pc[1].y, &fp[pc[1].x].u, 1); pc += 2; TAIL(RAISED))
-COLD(THROWREF, r = JWTR_NULL; if (fp[pc[1].x].u == 0) TAIL(TRAPPED); jw_throw_exn(in->own->ctx, fp[pc[1].x].u); pc += 2; TAIL(RAISED))
+COLD(THROWREF, r = JWTR_RETHROW; if (fp[pc[1].x].u == 0) TAIL(TRAPPED); jw_throw_exn(in->own->ctx, fp[pc[1].x].u); pc += 2; TAIL(RAISED))
 /* one was thrown by the instruction in front of pc */
 COLD(RAISED,
     const JWCell *to = jw_catch(in, fp, pc);
@@ -584,6 +586,26 @@ VLANE(4, w)
 VLANE(8, q)
 #endif
 
+#if JS_ENABLE_DEBUGGER
+/* These are the last ones, so that the others have the same numbers without them. */
+/* in front of the instruction at byte x of the module; the operands end at slot y */
+OP(STOP,
+    JSContext *ctx = in->own->ctx;
+    JWRun *q = ctx->rt->wasm->run;
+    q->in = in;
+    q->fp = fp;
+    q->pc = pc + 1;
+    if (unlikely(js_atomic_load_relaxed(&ctx->debug_trace_armed) || JW_TEST_ENV))
+        TAIL(STOPPED);
+    GO(2))
+COLD(STOPPED,
+    if (jw_stop(in, fp, pc)) {
+        pc += 2;
+        TAIL(RAISED);
+    }
+    FRESH();
+    GO(2))
+#endif
 #undef T_w
 #undef T_u
 #undef T_f

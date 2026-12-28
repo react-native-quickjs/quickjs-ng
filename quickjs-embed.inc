@@ -610,24 +610,6 @@ static int js_embed_classes(JSRuntime *rt)
     return 0;
 }
 
-static void js_free_job_list(JSRuntime *rt, JSJobEntry *e)
-{
-    JSJobEntry *next;
-    int i;
-
-    for (; e != NULL; e = next) {
-        next = e->next;
-        if (e->kind == JS_JOB_AWAIT) {
-            js_async_function_free(rt, js_job_waiter(e));
-            JS_FreeValueRT(rt, e->argv[1]);
-        }
-        for (i = 0; i < e->argc; i++)
-            JS_FreeValueRT(rt, e->argv[i]);
-        JS_FreeValueRT(rt, e->continuation);
-        js_free_rt(rt, e);
-    }
-}
-
 /* The runtime ends: everything here that holds a value lets go of it, before the last collection. */
 static void js_embed_release(JSRuntime *rt)
 {
@@ -1118,13 +1100,10 @@ static int js_run_jobs(JSRuntime *rt, QJSJobQueue *q, QJSJobErrorHook *hook, voi
             if (q != NULL) {
                 e = q->first;
                 q->first = q->last = NULL;
+                js_free_job_list(rt, e);
             } else {
-                e = rt->job_first;
-                rt->job_first = NULL;
-                rt->job_head = rt->job_tail = 0;
-                rt->job_lost = false;
+                JS_DropPendingJobs(rt);
             }
-            js_free_job_list(rt, e);
             ret = -1;
             break;
         }
@@ -1284,8 +1263,7 @@ static inline int js_hook_done(JSContext *ctx, JSObject *p, const JSHostSaved *s
     return r;
 }
 
-/* A hook that reads is no call of the program: it may run where calls are forbidden (JS_EvalFunctionWithoutCalls). */
-#define JS_HOOK_TOO_DEEP(rt) (js_check_stack_overflow(rt, 0) && !(rt)->forbids_calls)
+#define JS_HOOK_TOO_DEEP(rt) js_check_stack_overflow(rt, 0)
 
 /* A prototype can lose its last reference while its hook runs: js_hook_done gives this one back. */
 #define JS_HOOK_ENTER(ctx, p, s) (js_dup(JS_MKPTR(JS_TAG_OBJECT, p)), js_host_enter(ctx, s))
@@ -1416,10 +1394,6 @@ static int js_hook_define(JSContext *ctx, JSObject *p, JSAtom prop, JSValueConst
 
     if (!h->define || !JS_HOOK_ATOM(ctx, prop))
         return 0;
-    if (unlikely(ctx->rt->forbids_calls)) {
-        JS_ThrowStackOverflow(ctx);
-        return -1;
-    }
     JS_HOOK_ENTER(ctx, p, &s);
     return js_hook_done(ctx, p, &s, h->define(ctx, JS_MKPTR(JS_TAG_OBJECT, p), prop, val, getter, setter, flags));
 }
@@ -1448,10 +1422,6 @@ static int js_hook_delete(JSContext *ctx, JSObject *p, JSAtom prop)
 
     if (!h->remove || !JS_HOOK_ATOM(ctx, prop))
         return 0;
-    if (unlikely(ctx->rt->forbids_calls)) {
-        JS_ThrowStackOverflow(ctx);
-        return -1;
-    }
     JS_HOOK_ENTER(ctx, p, &s);
     return js_hook_done(ctx, p, &s, h->remove(ctx, JS_MKPTR(JS_TAG_OBJECT, p), prop, is_strict_mode(ctx)));
 }

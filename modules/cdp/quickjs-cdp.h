@@ -99,18 +99,6 @@ void qjs_cdp_set_wait_hook(
    once, and refusing on behalf of all of them is not ours to do. */
 bool qjs_cdp_handles(const char *method);
 
-/* The agent learns of the scripts from the engine, as they are parsed, in place
-   of qjs_cdp_script_loaded(). Those of qjs_cdp_new()'s context and of all that
-   are added count. `url` may be NULL. It gives the URL that the frontend sees
-   for the name of a script, from malloc(), or NULL where that is the name. */
-typedef char *QJSCDPUrlFunc(void *opaque, const char *name);
-void qjs_cdp_follow_scripts(
-    QJSCDPAgent *agent, QJSCDPUrlFunc *url, void *opaque);
-
-/* With qjs_cdp_follow_scripts(): scripts may have come from saved code, which is
-   not parsed. The frontend hears of them now, if it wants to. */
-void qjs_cdp_scripts_read(QJSCDPAgent *agent);
-
 /* Tells the agent which execution context it is speaking for. The embedder
    assigns the id, and a Runtime.evaluate naming an unknown context is refused
    rather than run in this one. This is the id of the first context;
@@ -133,24 +121,17 @@ void qjs_cdp_console_message(
 void qjs_cdp_console_message_in(
     QJSCDPAgent *agent, JSContext *ctx, const char *type, const JSValue *args,
     int count);
-/* The same for one `session` that came later. `when`: ms since 1970. */
-void qjs_cdp_console_message_again(
-    QJSCDPAgent *agent, void *session, JSContext *ctx, const char *type,
-    const JSValue *args, int count, double when);
-
-/* Called before and after an evaluation that asks for the command line API. */
-typedef void QJSCDPConsoleApiFunc(void *opaque, JSContext *ctx, bool begin);
-void qjs_cdp_set_console_api(
-    QJSCDPAgent *agent, QJSCDPConsoleApiFunc *fn, void *opaque);
-void qjs_cdp_set_async_depth(QJSCDPAgent *agent, int depth);
 
 /* Tells the agent a script was loaded, so it can answer Debugger.scriptParsed
    and resolve breakpoints set against `url`. Call after evaluating each script.
-   JS thread only. */
-void qjs_cdp_script_loaded(
+   The answer is the script's number: of a script with this name and text that
+   the engine has announced in this context the frontends are not told again, and
+   the number is the one they know. 0: the agent does not know the context. JS
+   thread only. */
+uint32_t qjs_cdp_script_loaded(
     QJSCDPAgent *agent, const char *url, const char *source);
 /* The same for a script of `ctx`. */
-void qjs_cdp_script_loaded_in(
+uint32_t qjs_cdp_script_loaded_in(
     QJSCDPAgent *agent, JSContext *ctx, const char *url, const char *source);
 
 /* Everything a replacement agent needs to carry on where this one left off:
@@ -194,18 +175,140 @@ void qjs_cdp_async_task_finished(QJSCDPAgent *agent, const void *task);
 
 /* Asks the running program to stop at the next statement. Any thread. */
 void qjs_cdp_pause(QJSCDPAgent *agent);
-/* The same with what Debugger.paused gives as its reason. JS thread only. */
-void qjs_cdp_pause_for(QJSCDPAgent *agent, const char *reason);
-/* Takes back a pause that was asked for and has not come. Any thread. */
-void qjs_cdp_cancel_pause(QJSCDPAgent *agent);
-/* Stops the running program here and now, inside a function of the embedder's
-   that JavaScript called. Nothing happens if the debugger is off. JS thread
-   only. */
-void qjs_cdp_break(QJSCDPAgent *agent, JSContext *ctx, const char *reason);
 
-/* How many stacks up the frontend wants to see (Debugger.setAsyncCallStackDepth).
-   0: none is recorded. */
-int qjs_cdp_async_depth(QJSCDPAgent *agent);
+/* ---- sessions ----
+ *
+ * The interface above is one session that all frontends share. The one below
+ * gives each frontend a session of its own, with its breakpoints, its objects
+ * and its settings, as DevTools expects of a page, a worker or a program such
+ * as Node. Contexts belong to groups (a page and its frames are one), and a
+ * session speaks for one group. The agent answers every method of the domains
+ * Runtime, Console, Debugger, Profiler, HeapProfiler and Schema.
+ *
+ * All of it is for the JS thread, except qjs_cdp_send_message(), which takes a
+ * session as its second argument here.
+ */
+typedef struct QJSCDPSession QJSCDPSession;
+
+/* What the embedder does for the agent. Everything but `send` may be NULL.
+   Texts that come back are taken with free(). */
+typedef struct QJSCDPClient {
+  void *opaque;
+  /* `session` is the handle given to qjs_cdp_connect(). */
+  QJSCDPSendFunc *send;
+  /* Not 0: the number the agent gives itself, else it counts. */
+  long long isolate_id;
+  /* The context for requests that name none. NULL: the group's first. */
+  JSContext *(*default_context)(void *opaque, int group);
+  /* A subtype the embedder has for an object of its own, such as "node", or
+     NULL. It may set a description. */
+  const char *(*subtype)(void *opaque, JSContext *ctx, JSValueConst v, char **description);
+  /* May Runtime.queryObjects show the object? */
+  bool (*inspectable)(void *opaque, JSContext *ctx, JSValueConst v);
+  /* What is known of an exception beside it, as a JSON object. */
+  char *(*exception_data)(void *opaque, JSContext *ctx, JSValueConst exception);
+  /* Jobs that wait are run after the code of a request, by the agent. */
+  bool run_jobs;
+  /* The time of messages, in milliseconds since 1970. */
+  double (*now_ms)(void *opaque);
+  /* console.memory */
+  JSValue (*memory_info)(void *opaque, JSContext *ctx);
+  /* Each console call, also without a frontend. */
+  void (*console_message)(void *opaque, JSContext *ctx, const char *type, const char *text,
+                          const char *url, int line, int column);
+  /* Adds functions of its own to those of the console's command line. */
+  void (*command_line_api)(void *opaque, JSContext *ctx, JSValueConst object);
+  /* Runtime.runIfWaitingForDebugger */
+  void (*run_if_waiting)(void *opaque, int group);
+  /* The URL a script gets for the name it was given, or NULL. */
+  char *(*script_url)(void *opaque, const char *name);
+  void (*async_depth_changed)(void *opaque, int depth);
+  /* Runs soon after JS_RequestDebugInterrupt(), inside of the running program.
+     It may dispatch messages. */
+  void (*on_interrupt)(void *opaque);
+  /* A method that the agent does not have, such as Network.enable. `params` is
+     a JSON object, or NULL. Returns the result, a JSON object from malloc(), or
+     NULL: the method is refused as unknown. */
+  char *(*other_method)(void *opaque, void *session, const char *method, const char *params);
+  /* The text of an exception that nothing caught has its message too, as V8's
+     own shell sends it. Browsers and node send "Uncaught" and the exception
+     beside it, and frontends put the two together. */
+  bool message_in_text;
+} QJSCDPClient;
+
+/* To be called before anything is compiled, as qjs_cdp_new(). One agent for a
+   runtime. */
+QJSCDPAgent *qjs_cdp_new_agent(JSRuntime *rt, const QJSCDPClient *client);
+
+typedef struct QJSCDPContextInfo {
+  int id; /* 0: the agent numbers it */
+  int group;
+  const char *name, *origin;
+  const char *aux_data; /* a JSON object, or NULL */
+} QJSCDPContextInfo;
+/* Returns the context's id, or 0. The end is qjs_cdp_remove_context(). */
+int qjs_cdp_context_created(QJSCDPAgent *agent, JSContext *ctx, const QJSCDPContextInfo *info);
+/* The page goes: all contexts and scripts of the group are forgotten. */
+void qjs_cdp_reset_group(QJSCDPAgent *agent, int group);
+
+/* `state` is what qjs_cdp_session_state() returned for a session before it, or
+   NULL. A frontend that is not `trusted` gets what a page may see of itself:
+   no profiles, and nothing of other isolates. */
+QJSCDPSession *qjs_cdp_connect(
+    QJSCDPAgent *agent, int group, void *handle, const char *state, bool trusted);
+/* The program waits for this session too: run_if_waiting is called once all such sessions of the group have sent
+   Runtime.runIfWaitingForDebugger, or are gone. */
+void qjs_cdp_wait_for(QJSCDPSession *session);
+char *qjs_cdp_session_state(QJSCDPSession *session);
+void qjs_cdp_disconnect(QJSCDPSession *session);
+/* Ends its debugging; it cannot be enabled again. */
+void qjs_cdp_stop(QJSCDPSession *session);
+/* Handles one message at once. */
+void qjs_cdp_dispatch(QJSCDPSession *session, const char *json, size_t len);
+
+/* Defines `console` in the context, for programs whose embedder has none. */
+bool qjs_cdp_add_console(QJSCDPAgent *agent, JSContext *ctx);
+/* The value becomes $0 of the console. */
+void qjs_cdp_add_inspected(QJSCDPSession *session, JSContext *ctx, JSValueConst v);
+
+/* Reports an exception that nothing caught, or that a promise was rejected with
+   and nobody handled. Returns its number, for qjs_cdp_exception_revoked() when
+   somebody handles it later. */
+int qjs_cdp_exception_thrown(
+    QJSCDPAgent *agent, JSContext *ctx, JSValueConst exception, bool in_promise);
+void qjs_cdp_exception_revoked(
+    QJSCDPAgent *agent, JSContext *ctx, int id, const char *reason);
+
+/* The program stops at the next statement, or now, for a reason of the
+   embedder's. `details` is a JSON object, or NULL. */
+void qjs_cdp_schedule_pause(QJSCDPSession *session, const char *reason, const char *details);
+void qjs_cdp_cancel_pause(QJSCDPSession *session);
+void qjs_cdp_break_program(
+    QJSCDPSession *session, JSContext *ctx, const char *reason, const char *details);
+bool qjs_cdp_is_paused(QJSCDPAgent *agent);
+void qjs_cdp_set_skip_pauses(QJSCDPSession *session, bool skip);
+
+/* A stack that a task in another runtime goes back to, such as the one of a
+   postMessage(). `id` 0: nobody asked for such stacks. */
+typedef struct QJSCDPStackId {
+  uint32_t id;
+  char debugger[48];
+  bool should_pause; /* somebody stepped into it */
+} QJSCDPStackId;
+QJSCDPStackId qjs_cdp_store_stack(QJSCDPAgent *agent, JSContext *ctx, const char *what);
+void qjs_cdp_external_task_started(QJSCDPAgent *agent, const QJSCDPStackId *id);
+void qjs_cdp_external_task_finished(QJSCDPAgent *agent, const QJSCDPStackId *id);
+
+/* A breakpoint that the session has from its start, for scripts to come. `type`:
+   1 the script's URL, 2 a pattern for it, 3 the hash of its text. */
+void qjs_cdp_add_url_breakpoint(
+    QJSCDPSession *session, const char *id, int type, const char *selector,
+    int line, int column, const char *condition);
+
+/* The stacks of asynchronous starts that are kept, at most 8192. If there are
+   more, the older half goes. For tests, as is the count. */
+void qjs_cdp_set_max_async_stacks(QJSCDPAgent *agent, int max);
+void qjs_cdp_count_async_stacks(const QJSCDPAgent *agent, int *stacks, int *tasks, int *recurring);
 
 #ifdef __cplusplus
 }

@@ -103,7 +103,7 @@ if(QJS_JIT)
             foreach(f quickjs-wasm.h quickjs-wasm-int.h quickjs-wasm-parse.c quickjs-wasm-build.c quickjs-wasm-opt.c quickjs-wasm-code.c
                     quickjs-wasm-vec.inc quickjs-wasm-loop.inc quickjs-wasm-ra.inc quickjs-wasm-lower.inc quickjs-wasm-x64.inc quickjs-wasm-arm64.inc quickjs-jit.h quickjs-jit-ir.h quickjs-jit-asm.h
                     quickjs-jit-ra.c quickjs-jit-lower.c quickjs-jit-x64.c quickjs-jit-arm64.c quickjs-wasm-rt.inc
-                    quickjs-wasm-interp.inc quickjs-wasm-iops.inc quickjs-wasm-itrans.inc quickjs-wasm-ivec.inc)
+                    quickjs-wasm-interp.inc quickjs-wasm-iops.inc quickjs-wasm-itrans.inc quickjs-wasm-ivec.inc quickjs-wasm-prof.inc)
                 file(SHA256 ${CMAKE_CURRENT_SOURCE_DIR}/${f} wasm_sum)
                 string(APPEND wasm_id ${wasm_sum})
                 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${f})

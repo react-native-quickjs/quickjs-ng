@@ -690,6 +690,8 @@ static inline bool JS_VALUE_IS_NAN(JSValue v)
    source can then be compiled as a script. A module that parses but cannot be linked, as one that it imports is missing or has an error, still
    throws. For a file that can be either, in place of JS_DetectModule, which compiles the source only to find out. */
 #define JS_EVAL_FLAG_TRY_MODULE (1 << 11)
+/* For a console: `let`, `const` and `class` at the top level can declare a name again that an earlier script declared. */
+#define JS_EVAL_FLAG_REPL (1 << 12)
 
 typedef JSValue JSCFunction(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 typedef JSValue JSCFunctionMagic(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
@@ -948,6 +950,9 @@ JS_EXTERN JSValue JS_GetFunctionProto(JSContext *ctx);
    against a known set of breakpoint locations. */
 /* Flags passed to JSDebugTraceFunc.  Use bitwise-AND to test specific bits. */
 #define JS_DEBUG_TRACE_DEBUGGER_STMT (1 << 0) /* triggered by `debugger;` statement */
+#define JS_DEBUG_TRACE_SUSPEND (1 << 4) /* an `await` or `yield` comes next, whose value is there */
+#define JS_DEBUG_TRACE_RETURN (1 << 2) /* the function is about to return */
+#define JS_DEBUG_TRACE_CALL (1 << 3) /* a call comes next, whose arguments are evaluated */
 
 typedef int JSDebugTraceFunc(JSContext *ctx,
                              JSAtom filename,
@@ -983,48 +988,21 @@ JS_EXTERN void JS_SetDebugTraceHandler(JSContext *ctx,
    Errors that no `catch` can take (interrupts, lack of memory) are not reported. It works for all code, whenever that was parsed or compiled, and
    costs nothing but where an exception is thrown. One handler for each context; NULL removes it. */
 typedef void JSDebugExceptionFunc(JSContext *ctx, JSValueConst exception,
-                                  bool uncaught, void *opaque);
+                                  int how, void *opaque);
+#define JS_DEBUG_UNCAUGHT  1
+#define JS_DEBUG_REJECTION 2
+#define JS_DEBUG_TO_PROMISE 4 /* what is thrown rejects a promise: no `catch` of the callers takes it before */
 JS_EXTERN void JS_SetDebugExceptionHandler(JSContext *ctx,
                                            JSDebugExceptionFunc *cb,
                                            void *opaque);
-
-/* A source that was just parsed, before anything of it runs. Everything in it
-   is borrowed for the call. */
-typedef struct JSDebugScript {
-    int script_id;        /* as in JSDebugFrameInfo */
-    const char *filename;
-    const char *text;
-    size_t len;
-    int line, col;        /* 1-based: where the text begins */
-    bool is_module;
-    const int *stops;     /* pairs of line and column: every place where the
-                             trace handler is called, in the order they were
-                             parsed, which is not always that of the text */
-    int stop_count;
-    const int *functions; /* line and column of the beginning and of the '}' of
-                             each function that has one */
-    int function_count;
-} JSDebugScript;
-
-/* Called for each source that is parsed while a trace handler is installed,
-   also for those of eval() and new Function(). NULL for `script`: the context
-   is about to be freed, and must not be used any more. */
-typedef void JSDebugParseFunc(JSContext *ctx, const JSDebugScript *script,
-                              void *opaque);
-JS_EXTERN void JS_SetDebugParseHandler(JSContext *ctx, JSDebugParseFunc *cb,
-                                       void *opaque);
-
-/* Runs compiled code (JS_EVAL_FLAG_COMPILE_ONLY) that may not call any
-   function: also not a getter, a proxy or a conversion. A call throws an
-   EvalError in its place. What the code does by itself is not looked at.
-   Frees `code`. */
-JS_EXTERN JSValue JS_EvalFunctionWithoutCalls(JSContext *ctx, JSValue code);
-#if defined(QJS_EMBED) && QJS_EMBED
-/* An expression without mistakes in it, evaluated for a debugger that must not change anything (throwOnSideEffect): calls of builtins that only
-   read, or that change what the expression itself made. Everything else throws an EvalError. `only_reads` says of a piece of source that it has no
-   call, store or statement. */
-JS_EXTERN JSValue JS_EvalQuietly(JSContext *ctx, const char *text, bool (*only_reads)(const char *text));
-#endif
+/* Called when an Error gets its stack, while the frames are still there. `line` and `col` are those of a mistake in a source that was not compiled,
+   else 0. One handler for each context; NULL removes it. */
+typedef void JSDebugErrorFunc(JSContext *ctx, JSValueConst error, int line, int col, void *opaque);
+JS_EXTERN void JS_SetDebugErrorHandler(JSContext *ctx, JSDebugErrorFunc *cb, void *opaque);
+/* Called when an exception is taken (JS_GetException) and nothing runs any more: what threw it is over as a whole. NULL removes the handler.
+   A host that never takes the exception of a call that was ended keeps the ending alive: the next function that it calls itself ends too. */
+typedef void JSDebugRunEndFunc(JSContext *ctx, void *opaque);
+JS_EXTERN void JS_SetDebugRunEndHandler(JSRuntime *rt, JSDebugRunEndFunc *cb, void *opaque);
 
 /* Debug API: Get local variables in stack frames */
 typedef struct JSDebugLocalVar {
@@ -1034,6 +1012,11 @@ typedef struct JSDebugLocalVar {
     bool is_closure;       /* true if captured from an enclosing scope */
     int scope_level;
 } JSDebugLocalVar;
+
+/* Between a call with `on` and one without, reading the frames of a deep stack one after the other costs the same for each: the engine
+   goes on from the frame it gave last. The function that runs at the first call must not return before the last one; code that runs in
+   between, as for an evaluation, is no problem. Calls can be nested. */
+JS_EXTERN void JS_HoldDebugStack(JSContext *ctx, bool on);
 
 /* Get the call stack depth (0 when no frames are active). */
 JS_EXTERN int JS_GetStackDepth(JSContext *ctx);
@@ -1088,10 +1071,14 @@ typedef struct JSDebugFrameInfo {
     int line;          /* 1-based, or -1 */
     int col;           /* 1-based, or -1 */
     bool is_native;    /* true for a C function frame */
+    bool is_strict;    /* the function is in strict mode */
     JSContext *realm;  /* borrowed: the context of the function, which is the
                           one to evaluate in this frame with; NULL if native */
-    int script_id;     /* the script record's number in an embedding build; 0 if
-                          the code has none */
+    uint32_t script_id; /* the script the function is part of (JSDebugScript), or 0 */
+    int func_line, func_col; /* where the function starts, 1-based */
+    int func_end_line, func_end_col; /* and its last `}`; 0 if not known */
+    const void *activation; /* stands for this run of the function as long as it lasts, also while an async function or a generator waits; or NULL */
+    bool is_awaited;   /* it was asked for with one of the two functions below: a later one at the same address was not */
 } JSDebugFrameInfo;
 
 /* Fill *info for the frame at `level` (0 = the innermost frame, 1 = its
@@ -1099,6 +1086,204 @@ typedef struct JSDebugFrameInfo {
    case *info is zero-filled.  Never throws. */
 JS_EXTERN int JS_GetFrameInfoAtLevel(JSContext *ctx, int level,
                                      JSDebugFrameInfo *info);
+/* The async function or generator at `level`, to be known when it goes on: its `activation`, or NULL if it is neither. */
+JS_EXTERN const void *JS_AwaitDebugActivation(JSContext *ctx, int level);
+/* The async function that awaits what the one at `level` returns, as the `activation` of its frames; NULL: none does. */
+JS_EXTERN const void *JS_GetDebugAwaiter(JSContext *ctx, int level);
+/* Only while a JSDebugExceptionFunc runs, and before it runs code: the functions that the exception passes up to the one that takes it, that one
+   too, or all. First those that run, from the innermost on, then those that wait for a promise that is rejected by it, without a line. -1 ends. */
+JS_EXTERN int JS_GetDebugCatchPath(JSContext *ctx, int i, JSDebugFrameInfo *info);
+
+/* Everything that is compiled has a number: a script, a module, the text given to eval() or to `new Function`, and a file of bytecode, from 1
+   and never used again in the runtime. The handler hears of each, after it was compiled and before it runs, or that it cannot be compiled: the
+   error is not thrown yet then. The pointers are borrowed. A line `//# sourceURL=NAME` in the text gives a script its name while a handler is
+   set. One handler for the runtime; NULL removes it. */
+typedef struct JSDebugScript {
+    uint32_t id;
+    JSContext *ctx;
+    const char *source;     /* as it was given, in UTF-8; NULL for bytecode */
+    size_t source_len;
+    const char *filename;   /* the name errors show */
+    bool named_by_source;   /* by a sourceURL */
+    int line, col;          /* where the text starts in its file, 1-based */
+    bool is_module, is_eval, failed;
+    const char *given_name; /* `filename` as it was before a sourceURL */
+    const uint8_t *wasm;    /* the bytes of a WebAssembly module, which has no source and no name; else NULL */
+    size_t wasm_len;
+    bool wasm_stops;        /* the program can stop in it: see JS_SetDebugWasm */
+    uint32_t *known_as;     /* of a module: where the handler can put the id of an earlier one with the same bytes */
+} JSDebugScript;
+typedef void JSDebugScriptFunc(const JSDebugScript *script, void *opaque);
+JS_EXTERN void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque);
+/* WebAssembly modules that are made while this is on call the trace handler in front of each instruction, and their functions are among the frames:
+   line 1, and the offset of the instruction in the module plus one as the column. They are interpreted, as long as they are used. */
+JS_EXTERN void JS_SetDebugWasm(JSRuntime *rt, bool on);
+/* The column that the next text to be compiled starts at, 1-based. */
+JS_EXTERN void JS_SetNextScriptColumn(JSRuntime *rt, int col);
+/* A place in a script as stacks name it: where a sourceURL names the text, its lines count from its own start. */
+JS_EXTERN void JS_GetDebugStackPlace(JSRuntime *rt, uint32_t script_id, int *line, int *col);
+
+/* ---- profiles ----
+   They work for all code: interpreted, compiled by the JIT, or compiled ahead of time. While none runs they cost nothing. Without
+   JS_ENABLE_DEBUGGER they are not there, and the functions fail. Texts they return go with JS_FreeInspectText(). */
+JS_EXTERN void JS_FreeInspectText(char *text);
+
+/* Records where the program spends its time, with a sample of the stack about every `interval_us` microseconds (0: 1000). Returns the
+   profile's number, or 0. More than one can run. */
+JS_EXTERN uint32_t JS_StartCPUProfile(JSContext *ctx, uint32_t interval_us);
+/* Ends it. The text is the JSON of a `.cpuprofile` file, the type Profile of the DevTools protocol; NULL: no such profile, or no memory. */
+JS_EXTERN char *JS_StopCPUProfile(JSContext *ctx, uint32_t id, size_t *plen);
+
+/* Records where the program allocates memory: a sample every `interval` bytes (0: 32768) with at most `depth` frames (0: 128). What is
+   freed meanwhile is left out, unless the flags ask for it. The text is a SamplingHeapProfile of the DevTools protocol. */
+#define JS_ALLOC_PROFILE_FREED     (1 << 0) /* also what was freed when nothing referred to it any more */
+#define JS_ALLOC_PROFILE_COLLECTED (1 << 1) /* also what the collection of cycles freed */
+JS_EXTERN bool JS_StartAllocationProfile(JSContext *ctx, size_t interval, int depth, int flags);
+JS_EXTERN char *JS_GetAllocationProfile(JSContext *ctx, size_t *plen);
+JS_EXTERN void JS_StopAllocationProfile(JSContext *ctx);
+
+/* Writes everything the runtime keeps alive, and what keeps it, as the text of a `.heapsnapshot` file. It comes in pieces; `write` returns
+   false to end it. Returns -1 if it was ended, without memory, or inside of another snapshot. */
+typedef bool JSInspectWriteFunc(void *opaque, const char *text, size_t len);
+typedef struct JSHeapSnapshotSink JSHeapSnapshotSink;
+typedef struct JSHeapSnapshotOptions {
+    void *opaque;
+    bool numbers;           /* show the values of numbers */
+    bool no_gc;             /* do not collect first */
+    const char *(*context_name)(void *opaque, JSContext *ctx);  /* or NULL */
+    void (*holds)(void *opaque, JSHeapSnapshotSink *sink);      /* or NULL: calls JS_HeapSnapshotHold() for what the embedder holds */
+} JSHeapSnapshotOptions;
+JS_EXTERN int JS_WriteHeapSnapshot(JSRuntime *rt, const JSHeapSnapshotOptions *opt, JSInspectWriteFunc *write, void *opaque);
+JS_EXTERN void JS_HeapSnapshotHold(JSHeapSnapshotSink *sink, JSValueConst v, const char *name);
+/* The number an object has in snapshots (0: it has none), and the object with a number: undefined if there is none. */
+JS_EXTERN uint64_t JS_GetHeapObjectId(JSValueConst v);
+JS_EXTERN JSValue JS_GetHeapObjectById(JSContext *ctx, uint64_t id);
+/* An array of all objects with `proto` among their prototypes. */
+JS_EXTERN JSValue JS_QueryObjects(JSContext *ctx, JSValueConst proto);
+
+/* While the trace handler is called with JS_DEBUG_TRACE_RETURN: what the function returns, or JS_UNINITIALIZED if that is not known; and another
+   value for it. The second is false where it cannot be changed; it takes the value. */
+JS_EXTERN JSValue JS_GetDebugReturnValue(JSContext *ctx);
+JS_EXTERN bool JS_SetDebugReturnValue(JSContext *ctx, JSValue value);
+
+/* The places in a script where the program can stop, in the order of the text. There are some only in what was compiled while a trace handler was
+   installed. Free the array with js_free(). Returns how many, or -1 for an exception. */
+typedef struct JSDebugStop {
+    int line, col;           /* from 1 */
+    int kind;                /* JS_DEBUG_TRACE_*, 0 for a statement */
+    int func_line, func_col; /* of the function it is in, as in JSDebugFrameInfo */
+    bool first;              /* the first of those at this place to be reached */
+    int func_end_line, func_end_col; /* the last `}` of the function; 0 if not known, as of a script */
+} JSDebugStop;
+JS_EXTERN int JS_GetDebugStops(JSContext *ctx, uint32_t script, JSDebugStop **stops);
+
+/* What was run, of the functions compiled while a trace handler was there. Calls of functions are always counted. In mode 1 all counts start at
+   zero, and those of functions that are freed are kept; in mode 2 the functions compiled from now on count their parts too: branches, loop
+   bodies, and the code behind something that can leave. Mode 0 ends it. */
+JS_EXTERN void JS_SetDebugCoverage(JSContext *ctx, int mode);
+typedef struct JSDebugCoverage {
+    uint32_t script;        /* JSDebugScript.id */
+    JSAtom name;
+    int start, end;         /* in UTF-16 units from the start of the script */
+    uint32_t count;
+    int nranges;            /* 0: the parts were not counted. The first is the function itself; those in it differ from what is around them */
+    struct JSDebugCoverageRange { int start, end; uint32_t count; } *ranges;
+} JSDebugCoverage;
+#define JS_DEBUG_COVERAGE_RESET  (1 << 0) /* counts start again at zero */
+#define JS_DEBUG_COVERAGE_BINARY (1 << 1) /* only 0 and 1 */
+#define JS_DEBUG_COVERAGE_PARTS  (1 << 2) /* with the ranges */
+/* The functions that ran and those directly in them, by script and position. Returns how many, or -1 without memory. */
+JS_EXTERN int JS_GetDebugCoverage(JSContext *ctx, JSDebugCoverage **functions, int flags);
+JS_EXTERN void JS_FreeDebugCoverage(JSContext *ctx, JSDebugCoverage *functions, int count);
+
+/* What a name can mean at a frame, or in a function (level -1), from the inside out. `kind` is the protocol's word for it: "local", "closure",
+   "block", "catch", "with", "eval", "module", "script" or "global". `object` has the variables as properties; that of "with" and "global" is
+   the program's own object, the others are made for the answer. A closure has only the variables that it uses. */
+typedef struct JSDebugScope {
+    const char *kind;
+    JSAtom name;             /* of the function that the scope is part of */
+    JSValue object;
+    int line, col, end_line, end_col; /* of its text; 0 if not known */
+    uint32_t script;         /* that the text is part of: evaluated code is in the scopes of another one */
+    enum { JS_DEBUG_SCOPE_EMPTY, JS_DEBUG_SCOPE_UNAVAILABLE, JS_DEBUG_SCOPE_AVAILABLE } variables; /* can any of its variables be read now? */
+} JSDebugScope;
+/* The `name` of the function at `level` if it has one that is a string, else what it was called in its text: a string, or undefined. */
+JS_EXTERN JSValue JS_GetDebugFrameName(JSContext *ctx, int level);
+/* Leaves the frame at `level` and those it called, and calls its function again with the arguments as they are now. For a debugger that has
+   stopped the program: nothing happens before the handler returns, which has to throw something uncatchable. -1 if that is not possible: for a
+   constructor, or if a generator or an async function is left. */
+JS_EXTERN bool JS_CanRestartFrame(JSContext *ctx, int level);
+JS_EXTERN int JS_RestartFrame(JSContext *ctx, int level);
+/* A variable that has no value yet is an accessor of the scope's object, with a getter that this knows. */
+JS_EXTERN bool JS_IsDebugUnavailable(JSValueConst getter);
+JS_EXTERN int JS_GetDebugScopes(JSContext *ctx, int level, JSValueConst func, JSDebugScope **scopes);
+JS_EXTERN void JS_FreeDebugScopes(JSContext *ctx, JSDebugScope *scopes, int count);
+/* Sets the variable in scope number `scope` of them. 0, or as JS_SetVariableAtLevel(). */
+JS_EXTERN int JS_SetDebugScopeVariable(JSContext *ctx, int level, JSValueConst func, int scope, const char *name, JSValue value);
+/* JS_EvalInStackFrame() with only the scopes from number `scope` on. */
+JS_EXTERN JSValue JS_EvalInDebugScope(JSContext *ctx, int level, int scope, const char *input, size_t input_len, const char *filename);
+/* The number of the script that is compiled next. Returns the one that it would have had. For a debugger that compiles something of its own: such
+   scripts have numbers from JS_DEBUG_OWN_SCRIPTS on, and JS_GetDebugStackPlace() knows nothing of them. */
+#define JS_DEBUG_OWN_SCRIPTS 0x80000000u
+JS_EXTERN uint32_t JS_SetNextScriptId(JSRuntime *rt, uint32_t id);
+/* `this` of the frame; no script gets a number for it. */
+JS_EXTERN JSValue JS_GetDebugThis(JSContext *ctx, int level);
+/* The names that `let`, `const` and `class` declared at the top level: an array. */
+JS_EXTERN JSValue JS_GetGlobalLexicalNames(JSContext *ctx);
+
+/* The running program calls the handler soon after JS_RequestDebugInterrupt(), which any thread may call. If the handler returns true, the
+   program ends with an error that it cannot catch. A program that does not run calls it when it runs next. */
+typedef bool JSDebugInterruptFunc(JSContext *ctx, void *opaque);
+JS_EXTERN void JS_SetDebugInterruptHandler(JSRuntime *rt, JSDebugInterruptFunc *cb, void *opaque);
+JS_EXTERN void JS_RequestDebugInterrupt(JSRuntime *rt);
+
+/* ---- what an inspector shows of a value ----
+   These read the engine's state and run no code of the program: no getter, no trap of a proxy. */
+/* While `allowed` is false, code may change only the objects that it made itself, and call only the built-in functions that are known to change
+   nothing. At anything else it ends with an error that it cannot catch. The call that allows it again returns true if that happened, the one that
+   forbids it returns false if it could not begin. JS_ThrowSideEffect() throws the error that a debugger shows for it. The filter says which other
+   native functions may be called: `native` is the address of the C function, if `func` was made from one, and `magic` its number. */
+typedef bool JSDebugQuietFunc(JSContext *ctx, JSValueConst func, void *native, int magic, void *opaque);
+JS_EXTERN bool JS_SetDebugSideEffects(JSRuntime *rt, bool allowed);
+JS_EXTERN void JS_SetDebugQuietFilter(JSRuntime *rt, JSDebugQuietFunc *cb, void *opaque);
+JS_EXTERN JSValue JS_ThrowSideEffect(JSContext *ctx);
+
+typedef enum JSDebugKind {
+    JS_DEBUG_KIND_NONE,     /* none of these, or something that has a function to ask for it: JS_IsMap() ... */
+    JS_DEBUG_KIND_ARGUMENTS, JS_DEBUG_KIND_WRAPPER, JS_DEBUG_KIND_STRING_OBJECT, JS_DEBUG_KIND_COLLECTION_ITERATOR, JS_DEBUG_KIND_GENERATOR,
+    JS_DEBUG_KIND_GENERATOR_FUNCTION, JS_DEBUG_KIND_NAMESPACE, JS_DEBUG_KIND_DATAVIEW, JS_DEBUG_KIND_ARRAY_BUFFER
+} JSDebugKind;
+JS_EXTERN JSDebugKind JS_GetDebugKind(JSValueConst v);
+/* The name of the function that made the object, as far as its prototypes say. */
+JS_EXTERN JSValue JS_GetDebugClassName(JSContext *ctx, JSValueConst v);
+/* The scopes and evaluations at a frame of WebAssembly have objects with the properties `type` and `value` for its values. The type of such a
+   value, a string; undefined for all others. */
+JS_EXTERN JSValue JS_GetDebugWasmType(JSContext *ctx, JSValueConst v);
+JS_EXTERN JSValue JS_GetDebugFunctionText(JSContext *ctx, JSValueConst f);
+JS_EXTERN JSValue JS_GetDebugDateText(JSContext *ctx, JSValueConst date);
+JS_EXTERN JSValue JS_GetDebugDateISO(JSContext *ctx, JSValueConst date);
+/* What the format specifier %d, %i, %f or %s of the console makes of a value. */
+JS_EXTERN JSValue JS_ConvertDebugFormat(JSContext *ctx, JSValueConst v, char specifier);
+JS_EXTERN JSValue JS_GetDebugRegExpText(JSContext *ctx, JSValueConst re); /* "/source/flags" */
+JS_EXTERN bool JS_IsDebugBuiltin(JSValueConst f);
+/* What a bound function calls in the end; any other value itself. It is held by `f`. */
+JS_EXTERN JSValueConst JS_GetDebugTarget(JSValueConst f);
+/* Where a function is written, or where a generator waits. 1-based. False: it is not from a script. */
+JS_EXTERN bool JS_GetDebugLocation(JSContext *ctx, JSValueConst v, uint32_t *script, int *line, int *col);
+/* Arrays: name, value, name, value ... The first: internal slots, such as "[[PromiseState]]". The second has four of each private member: name, kind (0:
+   a field, 1: a method, 2: an accessor), the value or the getter, the setter. The third: the entries of
+   a collection or of what is left for its iterator; with `pairs` each is a key and a value. undefined: it is no collection. */
+JS_EXTERN JSValue JS_GetDebugInternals(JSContext *ctx, JSValueConst v);
+JS_EXTERN JSValue JS_GetDebugPrivates(JSContext *ctx, JSValueConst v);
+/* The callback is asked when the memory limit is reached. true: the limit is twice as high from now on, until JS_RestoreMemoryLimit(), so that the
+   program can be stopped and looked at. It is called from inside an allocation and may do nothing with the engine but
+   JS_RequestDebugInterrupt(). */
+typedef bool JSDebugMemoryFunc(JSRuntime *rt, void *opaque);
+JS_EXTERN void JS_SetDebugMemoryHandler(JSRuntime *rt, JSDebugMemoryFunc *cb, void *opaque);
+JS_EXTERN void JS_RestoreMemoryLimit(JSRuntime *rt);
+/* Until it is taken back, code that is compiled may use a private name that no class around it declares: `object.#name` then asks the object. */
+JS_EXTERN void JS_SetDebugPrivateNames(JSRuntime *rt, bool allowed);
+JS_EXTERN JSValue JS_GetDebugEntries(JSContext *ctx, JSValueConst v, bool *pairs);
 
 /* The function that runs in the frame, or JS_UNDEFINED. */
 JS_EXTERN JSValue JS_GetFrameFunctionAtLevel(JSContext *ctx, int level);
@@ -1897,6 +2082,8 @@ JS_EXTERN int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
 JS_EXTERN bool JS_IsJobPending(JSRuntime *rt);
 JS_EXTERN JSContext *JS_GetPendingJobContext(JSRuntime *rt);
 JS_EXTERN int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx);
+/* The jobs that wait never run, as when the program is ended from outside. */
+JS_EXTERN void JS_DropPendingJobs(JSRuntime *rt);
 
 /* Structure to retrieve (de)serialized SharedArrayBuffer objects. */
 typedef struct JSSABTab {
@@ -2002,6 +2189,8 @@ JS_EXTERN JSValue JS_NewCFunction3(JSContext *ctx, JSCFunction *func,
                                    const char *name,
                                    int length, JSCFunctionEnum cproto, int magic,
                                    JSValueConst proto_val, int n_fields);
+/* Where stacks are written as V8 does they leave this native function out, as V8 does with a function of its API. */
+JS_EXTERN void JS_HideFromStacks(JSValueConst func);
 JS_EXTERN JSValue JS_NewCFunctionData(JSContext *ctx, JSCFunctionData *func,
                                       int length, int magic, int data_len,
                                       JSValueConst *data);

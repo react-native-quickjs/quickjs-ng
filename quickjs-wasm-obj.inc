@@ -414,7 +414,7 @@ static void jwh_ARR_DATA(JWInstance *in, uint64_t obj, uint32_t seg, uint64_t at
     uint64_t len = in->own->dropped[m->nelems + seg] ? 0 : m->datas[seg].len, size = (uint64_t)n * jw_size_of(o->type->v[0]);
 
     if ((at >> 32) + size > len)
-        jw_trap(in, JWTR_MEMORY);
+        jw_trap(in, JWTR_DATA_SEG);
     memcpy(p, m->bytes + m->datas[seg].off + (at >> 32), size);
 }
 static void jwh_ARR_ELEM(JWInstance *in, uint64_t obj, uint32_t seg, uint64_t at, uint32_t n)
@@ -425,7 +425,7 @@ static void jwh_ARR_ELEM(JWInstance *in, uint64_t obj, uint32_t seg, uint64_t at
     uint32_t k;
 
     if ((at >> 32) + n > (in->own->dropped[seg] ? 0 : e->n))
-        jw_trap(in, JWTR_TABLE_ACCESS);
+        jw_trap(in, JWTR_ELEM_SEG);
     for (k = 0; k < n; k++)
         jw_put_ref(in->own->ctx->rt, o->type->v[0], &p[k], jw_item(in, e, (uint32_t)(at >> 32) + k));
 }

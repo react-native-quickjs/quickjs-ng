@@ -10,6 +10,9 @@
  * local, or when a comparison becomes part of a jump.
  *
  * Code that is not reached is skipped.
+ *
+ * For a debugger there is a second kind of code: a STOP in front of each instruction, where every value is in its own slot and no register is known,
+ * so that a value can be read and changed there. Nothing is joined across it. Without `stops` in the module the code is as if that did not exist.
  */
 
 enum { VS_HOME, VS_LOCAL, VS_CONST };
@@ -47,6 +50,10 @@ typedef struct JTCond { uint32_t op, a, b; uint8_t form, cls; uint64_t v; } JTCo
 
 typedef struct JT {
     const JWModule *m;
+#if JS_ENABLE_DEBUGGER
+    JWMark *marks;
+    uint32_t nmarks, capmarks;
+#endif
     const uint8_t *p, *start;
     JWCell *c;
     uint32_t n, cap, last;          /* last: the instruction before this place, if control comes from there only */
@@ -69,6 +76,10 @@ typedef struct JT {
     uint32_t ntries, captries, nclauses, capclauses, try;       /* try: the innermost one here, plus one */
     uint32_t hdr, far;              /* the slot with the place to return to; behind it, in a large frame, slots every instruction can name */
     uint8_t wide, again, oom, dead, loops;
+#if JS_ENABLE_DEBUGGER
+    uint32_t nlocals;
+    JWProbe *probe;                 /* what a debugger wants to know, or NULL */
+#endif
 } JT;
 
 static int jt_room(JT *w, void *pp, uint32_t *cap, uint32_t need, size_t each)
@@ -2013,6 +2024,43 @@ static void jt_skip(JT *w)
     }
 }
 
+#if JS_ENABLE_DEBUGGER
+/* The program can stop here, unless the instruction only opens or divides a block. */
+static void jt_stop(JT *w)
+{
+    uint32_t i, at;
+
+    switch (*w->p) {
+    case 0x02: case 0x05: case 0x06: case 0x07: case 0x18: case 0x19: case 0x1f: return;
+    }
+    for (i = w->sp; i > 0; i--)
+        jt_settle_entry(w, i - 1);
+    w->clean = w->sp;
+    if (!jt_room(w, &w->marks, &w->capmarks, w->nmarks + 1, sizeof(*w->marks)))
+        return;
+    if (w->probe != NULL && !w->probe->found && w->probe->at == (uint32_t)(w->p - w->m->bytes)) {
+        JWProbe *k = w->probe;
+
+        k->v = malloc((w->nlocals + w->sp + 1) * sizeof(*k->v));
+        if (k->v != NULL) {
+            k->found = 1;
+            k->nlocals = w->nlocals;
+            k->nstack = w->sp;
+            for (i = 0; i < w->nlocals; i++)
+                k->v[i] = (JWProbeVal){ w->lslot[i], w->ltype[i] };
+            for (i = 0; i < w->sp; i++)
+                k->v[w->nlocals + i] = (JWProbeVal){ w->st[i].home, w->st[i].type };
+        }
+    }
+    at = jt_op(w, JI_STOP, 2);
+    w->marks[w->nmarks++] = (JWMark){ at, (uint32_t)(w->p - w->m->bytes) };
+    w->c[at + 1].x = (uint32_t)(w->p - w->m->bytes);
+    w->c[at + 1].y = w->top;
+    jt_forget(w);
+    w->undo = w->cmpat = NOWHERE;
+}
+#endif
+
 static void jt_body(JT *w)
 {
     static const struct { uint16_t op; uint8_t type; } load[] = {
@@ -2027,6 +2075,10 @@ static void jt_body(JT *w)
     while (!w->oom && !w->again) {
         if (w->dead)
             jt_skip(w);
+#if JS_ENABLE_DEBUGGER
+        if (unlikely(w->m->stops) && !w->dead)
+            jt_stop(w);
+#endif
         op = *w->p++;
         if (op >= 0x45 && op <= 0xc4) {
             jt_numeric(w, op);
@@ -2168,8 +2220,30 @@ static void jt_body(JT *w)
     }
 }
 
-/* Function `i` of a module without the imported ones: a block from malloc, or NULL. */
-static JWIFn *jw_translate(const JWModule *m, uint32_t i)
+#if JW_TEST_ENV
+/* A line for the code of a function, which is the same in every build that makes the same code: an instruction counts as its number. */
+static void jw_test_code(const JWModule *m, uint32_t i, const JWCell *c, uint32_t n)
+{
+    static JWCell ops[JI_COUNT];
+    uint64_t h = 14695981039346656037u;
+    uint32_t k, op;
+
+    if (js_env("QJS_WASM_CODE") == NULL)
+        return;
+    if (ops[0].u == 0)
+        for (op = 0; op < JI_COUNT; op++)
+            ops[op] = JW_OPC(op);
+    for (k = 0; k < n; k++) {
+        for (op = 0; op < JI_COUNT && ops[op].u != c[k].u; op++)
+            ;
+        h = (h ^ (op < JI_COUNT ? ((uint64_t)1 << 63 | op) : c[k].u)) * 1099511628211u;
+    }
+    fprintf(stderr, "%u bytes, function %u: %u cells %016" PRIx64 "\n", m->len, i, n, h);
+}
+#endif
+
+/* Function `i` of a module without the imported ones: a block from malloc, or NULL. `probe`: a debugger's, or NULL. */
+static JWIFn *jw_translate(const JWModule *m, uint32_t i, JWProbe *probe)
 {
     const JWBody *b = &m->body[i];
     const JWType *t = &m->types[m->ftype[m->nimpf + i]];
@@ -2199,6 +2273,17 @@ static JWIFn *jw_translate(const JWModule *m, uint32_t i)
             goto done;
         w->lref = w->lslot + n;
         w->ltype = (uint8_t *)(w->lref + n);
+#if JS_ENABLE_DEBUGGER
+        w->nlocals = n;
+        w->probe = probe;
+        if (probe != NULL && probe->found) {    /* the frame is that of the wide code */
+            free(probe->v);
+            probe->v = NULL;
+            probe->found = 0;
+        }
+#else
+        (void)probe;
+#endif
         memset(w->lref, 0, n * sizeof(uint32_t));
         for (k = s = 0; k < t->np; k++) {
             w->lslot[k] = s;
@@ -2246,6 +2331,17 @@ static JWIFn *jw_translate(const JWModule *m, uint32_t i)
             size_t code = sizeof(*f) + w->n * sizeof(*w->c), tries = w->ntries * sizeof(*w->tries);
 
             f = malloc(code + tries + w->nclauses * sizeof(*w->clauses));
+#if JW_TEST_ENV
+            if (probe == NULL)
+                jw_test_code(m, i, w->c, w->n);
+#endif
+#if JS_ENABLE_DEBUGGER
+            if (f != NULL) {
+                f->marks = w->marks;
+                f->nmarks = w->nmarks;
+                w->marks = NULL;
+            }
+#endif
             if (f != NULL) {
                 f->next = NULL;
                 f->len = w->n;
@@ -2270,6 +2366,9 @@ done:
         free(w->ctl);
         free(w->tries);
         free(w->clauses);
+#if JS_ENABLE_DEBUGGER
+        free(w->marks);
+#endif
         if (!w->again)
             break;
     }

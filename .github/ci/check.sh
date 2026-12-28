@@ -94,7 +94,9 @@ for name in "$@"; do
     echo "  $(cat "$b/built")"
     case $name in
         android|android-32|ios|modules-android) ;;
-        modules*|intl-*) run "modules" modules;;
+        modules*|intl-*)
+            run "modules" modules
+            run "profiles" env TMPDIR="$b" sh tests/profiles.sh "$b/qjs$exe";;
         jit-asan)
             run "API" "$b/api-test$exe"
             run "JIT, in every mode" env ASAN_OPTIONS=detect_leaks=0 FEW=1 JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes";;
