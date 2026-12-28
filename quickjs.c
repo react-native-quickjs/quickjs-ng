@@ -2315,6 +2315,7 @@ typedef struct JSVarDef {
     uint8_t is_block_func_var : 1; /* only used during compilation: a `var` that only functions declared in blocks made */
     uint8_t is_unmade : 1; /* `arguments` that the program does not have as an object: a debugger that asks for it gets one */
     uint8_t has_body_var : 1; /* only used during compilation: a parameter in the argument scope whose name the body declares with `var` */
+    uint8_t is_assigned : 1; /* only used during compilation: something assigns to this declared function (js_tdz_list) */
     /* if is_captured = true, provides the index of the corresponding
        JSVarRef on stack */
     uint16_t var_ref_idx;
@@ -45031,6 +45032,11 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_special_object_slow(R
 
 static uint8_t *REGVM_CC regvm_t_special_object(REGVM_ARGS)
 {
+    if (T_U8(3) == OP_SPECIAL_OBJECT_THIS_FUNC) {
+        int d = T_REG(1);
+
+        T_SET_NEXT_P(d, js_dup(f->sf ? f->sf->cur_func : JS_MKPTR(JS_TAG_OBJECT, f->func)), T_SZ_RB);
+    }
     __attribute__((musttail)) return regvm_t_special_object_slow(REGVM_PASS);
 }
 
@@ -62389,7 +62395,7 @@ typedef struct JSFunctionDef {
     bool is_eval : 1; /* true if eval code */
     bool is_global_var : 1; /* true if variables are not defined locally:
                            eval global, eval module or non strict eval */
-    bool is_func_expr : 1; /* true if function expression */
+    bool is_func_expr : 1; /* has its own name inside it: a function expression, or a declaration that js_name_functions chose */
     bool is_dynamic : 1; /* made by the Function constructor */
     bool has_home_object : 1; /* true if the home object is available */
     bool has_prototype : 1; /* true if a prototype field is necessary */
@@ -62420,6 +62426,7 @@ typedef struct JSFunctionDef {
     uint8_t is_strict_mode : 1;
     JSAtom func_name; /* JS_ATOM_NULL if no name */
     bool tdz_done, tdz_eval; /* js_tdz_prove_tree was here; the function or one in it has a direct eval */
+    bool tdz_with; /* or a `with` */
     bool has_with_var; /* some variable is a `with` object holder */
     bool is_kept; /* there is nothing behind the kept part (js_keep_function_def) */
 #if QJS_REGVM
@@ -78905,6 +78912,18 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                 dbuf_putc(bc, OP_get_loc);
                 dbuf_put_u16(bc, s->arg_var_object_idx);
                 var_object_test(ctx, s, var_name, op, bc, &label_done, 0);
+            }
+            if (s->func_var_idx < 0 && !s->has_stops && op != OP_scope_put_var && op != OP_scope_make_ref) {
+                /* nothing inside the function takes the name: it needs no variable, which each call would set and free */
+                if (op == OP_scope_delete_var) {
+                    dbuf_putc(bc, OP_push_false);
+                } else {
+                    if (op == OP_scope_get_ref)
+                        dbuf_putc(bc, OP_undefined);
+                    dbuf_putc(bc, OP_special_object);
+                    dbuf_putc(bc, OP_SPECIAL_OBJECT_THIS_FUNC);
+                }
+                goto done;
             }
             /* add a new variable with the function name */
             var_idx = add_func_var(ctx, s, var_name);
@@ -98938,8 +98957,9 @@ static void js_link_scopes(JSFunctionDef *fd)
  */
 typedef struct JSTDZName {
     JSAtom name;
-    uint32_t scope : 31; /* where the function itself uses it; for a name that only functions inside it take, no number */
+    uint32_t scope : 30; /* where the function itself uses it; for a name that only functions inside it take, no number */
     uint32_t put : 1;    /* and assigns it there */
+    uint32_t assigned : 1; /* the function or one inside it assigns it somewhere */
 } JSTDZName;
 
 typedef struct JSTDZEntry {
@@ -98949,6 +98969,8 @@ typedef struct JSTDZEntry {
     int top;       /* the first one that is not in a block, or -1 */
     bool found;   /* a variable of the whole function or an argument: js_tdz_find finds the name in every scope */
     bool matters; /* one of the variables is what the proof is about, or a function */
+    bool is_function; /* one of them is a declared function */
+    int at; /* of a name that is listed: where */
 } JSTDZEntry;
 
 typedef struct JSTDZState {
@@ -98973,6 +98995,7 @@ typedef struct JSTDZState {
     DynBuf spare; /* the buffer of a program that was packed, for the next function */
     bool pack; /* the functions of this source may wait for their first call */
     bool names_only; /* there is no proof */
+    bool any_function; /* the function being worked on declares one that is a variable of its own */
     JSTDZEntry first_entries[32];
 } JSTDZState;
 
@@ -99034,6 +99057,7 @@ static int js_tdz_index(JSTDZState *st, JSFunctionDef *fd)
     int i;
 
     st->own = ++st->mark;
+    st->any_function = false;
     if (fd->var_count > st->next_size) {
         int size = max_int(fd->var_count, st->next_size * 3 / 2);
 
@@ -99064,7 +99088,7 @@ static int js_tdz_index(JSTDZState *st, JSFunctionDef *fd)
         e->seen = st->own;
         e->head = e->top = -1;
         e->found = !fd->has_parameter_expressions;   /* the argument scope sees none of these */
-        e->matters = false;
+        e->matters = e->is_function = false;
     }
     for (i = 0; i < fd->var_count; i++) {
         JSTDZEntry *e = js_tdz_entry(st, fd->vars[i].var_name);
@@ -99075,8 +99099,10 @@ static int js_tdz_index(JSTDZState *st, JSFunctionDef *fd)
             st->next[i] = e->head;
         } else {
             st->next[i] = e->top = -1;
-            e->found = e->matters = false;
+            e->found = e->matters = e->is_function = false;
         }
+        if (fd->vars[i].func_pool_idx >= 0)
+            st->any_function = e->is_function = true;
         if (fd->vars[i].scope_level == 0 && e->top < 0)
             e->top = i;
         e->seen = st->own;
@@ -99181,12 +99207,13 @@ static void js_tdz_runnable(JSTDZFunc *f, int cpool_idx)
             js_tdz_use(f, js_tdz_find_matters(f->st, f->fd, c->tdz_names[i].name, c->parent_scope_level));
 }
 
-static int js_tdz_add_name(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope, bool put)
+static int js_tdz_add_name(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope, bool put, bool assigned)
 {
     if (js_resize_array(ctx, (void **)&fd->tdz_names, sizeof(fd->tdz_names[0]), &fd->tdz_name_size, fd->tdz_name_count + 1))
         return -1;
     fd->tdz_names[fd->tdz_name_count].name = name;
     fd->tdz_names[fd->tdz_name_count].scope = scope;
+    fd->tdz_names[fd->tdz_name_count].assigned = assigned;
     fd->tdz_names[fd->tdz_name_count++].put = put;
     return 0;
 }
@@ -99214,19 +99241,42 @@ static __exception int js_tdz_room(JSContext *ctx, void *pbuf, size_t *psize, si
     return 0;
 }
 
-/* Lists the name, which is used in the scope, if it is taken from around the function. `own` marks the names of its variables, `added` those listed.
-   A variable of the body is not what the name means among the parameters: such a use is listed each time. */
-static inline int js_tdz_list(JSTDZState *st, JSFunctionDef *fd, uint32_t own, uint32_t added, JSAtom name, int scope, bool put)
+/* js_tdz_list for a name that a look at its entry does not settle. */
+static no_inline int js_tdz_list_new(JSTDZState *st, JSFunctionDef *fd, uint32_t own, uint32_t added, JSAtom name, int scope, bool put, bool assigned)
 {
     JSTDZEntry *e = js_tdz_entry(st, name);
 
     if (!e)
         return -1;
-    if (e->seen == added || (e->seen == own && (e->found || js_tdz_find(st, fd, name, scope) != TDZ_NOT_FOUND)))
+    if (e->seen == added) {
+        fd->tdz_names[e->at].assigned |= assigned;
         return 0;
-    if (e->seen != own)
+    }
+    if (e->seen == own) {
+        int idx = e->found && !(assigned && e->is_function) ? TDZ_ARGUMENT : js_tdz_find(st, fd, name, scope);
+
+        if (idx != TDZ_NOT_FOUND) {
+            if (assigned && idx >= 0)
+                fd->vars[idx].is_assigned = 1;
+            return 0;
+        }
+    } else {
         e->seen = added;
-    return js_tdz_add_name(st->ctx, fd, name, scope, put);
+        e->at = fd->tdz_name_count;
+    }
+    return js_tdz_add_name(st->ctx, fd, name, scope, put, assigned);
+}
+
+/* Lists the name, which is used in the scope, if it is taken from around the function. `own` marks the names of its variables, `added` those listed.
+   A variable of the body is not what the name means among the parameters: such a use is listed each time. Every assignment is noted (`assigned`:
+   this is one, or stands for some in a function inside), at the variable or in the list. */
+static inline __attribute__((always_inline)) int js_tdz_list(JSTDZState *st, JSFunctionDef *fd, uint32_t own, uint32_t added, JSAtom name, int scope, bool put, bool assigned)
+{
+    const JSTDZEntry *e = js_tdz_lookup(st, name);
+
+    if (likely((e->seen == added || (e->seen == own && e->found)) && !assigned))
+        return 0;
+    return js_tdz_list_new(st, fd, own, added, name, scope, put, assigned);
 }
 
 /* How js_tdz_walk goes over an instruction: its size, and above it what there is to do. */
@@ -99307,7 +99357,7 @@ static inline __attribute__((always_inline)) int js_tdz_walk(JSTDZState *st, JSF
                 p = js_late_put(p + 4, scope);
             }
 #endif
-            if (js_tdz_list(st, fd, own, added, name, scope, op == OP_scope_put_var))
+            if (js_tdz_list(st, fd, own, added, name, scope, op == OP_scope_put_var, op == OP_scope_put_var || op == OP_scope_put_var_init))
                 return -1;
             listed &= !dead;
             break;
@@ -99359,7 +99409,7 @@ static inline __attribute__((always_inline)) int js_tdz_walk(JSTDZState *st, JSF
         default:
             switch (op) {
             case OP_scope_make_ref:
-                if (js_tdz_list(st, fd, own, added, get_u32(buf + pos + 1), get_u32(buf + pos + 9), true))
+                if (js_tdz_list(st, fd, own, added, get_u32(buf + pos + 1), get_u32(buf + pos + 9), true, true))
                     return -1;
                 listed &= !dead;
                 break;
@@ -99387,7 +99437,8 @@ static inline __attribute__((always_inline)) int js_tdz_walk(JSTDZState *st, JSF
         JSFunctionDef *c = list_entry(el, JSFunctionDef, link);
 
         for (i = 0; i < c->tdz_name_count; i++)
-            if (!js_tdz_is_own_name(c, c->tdz_names[i].name) && js_tdz_list(st, fd, own, added, c->tdz_names[i].name, c->parent_scope_level, false))
+            if (!js_tdz_is_own_name(c, c->tdz_names[i].name) &&
+                js_tdz_list(st, fd, own, added, c->tdz_names[i].name, c->parent_scope_level, false, c->tdz_names[i].assigned))
                 return -1;
     }
     return n_events;
@@ -99621,6 +99672,50 @@ static int js_late_unpack_code(JSContext *ctx, JSFunctionDef *fd)
 }
 #endif
 
+/* A function `f` that is declared in this one and uses its own name would hold the variable that holds it: a cycle, which only a collection frees.
+   If nothing ever assigns to the variable it holds the running function each time that the body of `f` looks, so `f` gets its name inside it as a
+   function expression does. The walk has seen every place that can name the variable: `fd` is parsed, and those in it are parsed or skimmed. An
+   argument is left out: `arguments` can assign it. So are the names of the global object and of a module, which are no variables here. */
+static void js_name_functions(JSTDZState *st, JSFunctionDef *fd)
+{
+    struct list_head *el;
+
+    if (!st->any_function || fd->tdz_with)
+        return;
+#if JS_ENABLE_DEBUGGER
+    /* A debugger shows the variable and can set it. What it has compiled again takes the same variables as before. */
+    if (JS_DEBUG_STOPS(st->ctx) && st->ctx->rt->again_text == NULL)
+        return;
+#endif
+    list_for_each(el, &fd->child_list) {
+        JSFunctionDef *c = list_entry(el, JSFunctionDef, link);
+        const JSTDZEntry *e;
+        int i, idx;
+
+        if (c->is_func_expr || c->func_name == JS_ATOM_NULL || c->parent_cpool_idx < 0)
+            continue;
+        e = js_tdz_lookup(st, c->func_name);
+        if (e->seen != st->own || !e->is_function)
+            continue;
+        for (i = 0; i < c->tdz_name_count && c->tdz_names[i].name != c->func_name; i++)
+            ;
+        if (i == c->tdz_name_count)
+            continue;
+        idx = js_tdz_find(st, fd, c->func_name, c->parent_scope_level);
+        if (idx < 0 || fd->vars[idx].func_pool_idx != c->parent_cpool_idx || !js_tdz_is_function(&fd->vars[idx]) || fd->vars[idx].is_assigned)
+            continue;
+        c->is_func_expr = true;
+#if QJS_REGVM
+        if (c->skim) {
+            /* it takes the name from nowhere now */
+            c->skim->has_own_name = 1;
+            memmove(&c->tdz_names[i], &c->tdz_names[i + 1], (c->tdz_name_count - i - 1) * sizeof(c->tdz_names[0]));
+            c->tdz_own_count = --c->tdz_name_count;
+        }
+#endif
+    }
+}
+
 /* The walk and the proof for one function; those in it are done. */
 static int js_tdz_function(JSTDZState *st, JSFunctionDef *fd)
 {
@@ -99651,6 +99746,7 @@ static int js_tdz_function(JSTDZState *st, JSFunctionDef *fd)
     }
     if (n_events < 0 || (nbits > 0 && js_tdz_prove_one(st, fd, nbits, n_events)))
         return -1;
+    js_name_functions(st, fd);
 #if QJS_REGVM
     if (st->packed_end && fd->tdz_own_count >= 0)
         return js_tdz_keep_packed(st, fd);
@@ -99669,11 +99765,14 @@ static int js_tdz_prove_tree(JSTDZState *st, JSFunctionDef *fd)
         return fd->tdz_eval;
     if (js_check_stack_overflow(st->ctx->rt, 0))
         return JS_ThrowStackOverflow(st->ctx), -1;
+    fd->tdz_with = fd->has_with_var;
     list_for_each(el, &fd->child_list) {
-        int r = js_tdz_prove_tree(st, list_entry(el, JSFunctionDef, link));
+        JSFunctionDef *c = list_entry(el, JSFunctionDef, link);
+        int r = js_tdz_prove_tree(st, c);
         if (r < 0)
             return -1;
         ret |= r;
+        fd->tdz_with |= c->tdz_with;
     }
     if (dbuf_error(&fd->byte_code)) {
         js_throw_code_failed(st->ctx);
@@ -99698,14 +99797,14 @@ static int js_tdz_prove_tree(JSTDZState *st, JSFunctionDef *fd)
     return 0;
 }
 
-/* Whether a function of the tree has a variable that the proof can be about. */
+/* Whether a function of the tree has a variable that the proof can be about, or that js_name_functions looks at. */
 static bool js_tdz_any(const JSFunctionDef *fd)
 {
     struct list_head *el;
     int i;
 
     for (i = 0; i < fd->var_count; i++) {
-        if (fd->vars[i].is_lexical && fd->vars[i].scope_level > 0)
+        if ((fd->vars[i].is_lexical && fd->vars[i].scope_level > 0) || fd->vars[i].func_pool_idx >= 0)
             return true;
     }
     list_for_each(el, &fd->child_list) {
@@ -100033,6 +100132,7 @@ typedef struct JSLateNames {
     uint16_t has_arguments_binding : 1;
     uint16_t has_this_binding : 1;
     uint16_t has_parameter_expressions : 1;
+    uint16_t has_own_name : 1; /* JSFunctionDef.is_func_expr, with a name */
     struct {
         uint16_t parent, first; /* JSVarScope's, plus JS_LATE_SCOPE_BIAS */
     } scopes[];
@@ -100231,6 +100331,8 @@ static bool js_late_baseline_first(const JSFunctionDef *fd, bool *phas_loop)
     for (pos = 0; pos < fd->byte_code.size; pos += opcode_info[code[pos]].size) {
         int label;
 
+        if (code[pos] == OP_special_object && code[pos + 1] == OP_SPECIAL_OBJECT_THIS_FUNC)
+            return false;
         switch (opcode_info[code[pos]].fmt) {
         case OP_FMT_label:
             label = get_u32(code + pos + 1);
@@ -100345,6 +100447,7 @@ static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, 
         nm->has_arguments_binding = fd->has_arguments_binding;
         nm->has_this_binding = fd->has_this_binding;
         nm->has_parameter_expressions = fd->has_parameter_expressions;
+        nm->has_own_name = fd->is_func_expr && fd->func_name != JS_ATOM_NULL;
         for (i = 0; i < fd->scope_count; i++) {
             nm->scopes[i].parent = fd->scopes[i].parent + JS_LATE_SCOPE_BIAS;
             nm->scopes[i].first = fd->scopes[i].first + JS_LATE_SCOPE_BIAS;
@@ -100365,6 +100468,8 @@ static __exception int js_save_late_function(JSContext *ctx, JSFunctionDef *fd, 
     return 0;
 }
 
+#define JS_SKIM_ASSIGNED (1u << 31) /* with a name: it is assigned. No name of a variable is an index, whose atom has this bit. */
+
 static JSAtom *js_skim_inner_names(const JSSkimInner *in)
 {
     return (JSAtom *)&in->rec[in->count];
@@ -100377,7 +100482,7 @@ static void js_free_skim_inner(JSRuntime *rt, JSSkimInner *in)
     if (!in)
         return;
     for (i = 0; i < in->name_count; i++)
-        JS_FreeAtomRT(rt, js_skim_inner_names(in)[i]);
+        JS_FreeAtomRT(rt, js_skim_inner_names(in)[i] & ~JS_SKIM_ASSIGNED);
     js_free_rt(rt, in);
 }
 
@@ -100485,6 +100590,10 @@ static __exception int js_resolve_outer_names(JSContext *ctx, JSFunctionDef *fd)
                 ret = -1;
             continue;
         }
+        if (n->assigned && js_tdz_is_own_name(fd, n->name)) {
+            ret = 0; /* only an assignment needs a variable for it */
+            break;
+        }
         code.size = 0;
         resolve_scope_var(ctx, fd, n->name, n->scope, n->put ? OP_scope_put_var : OP_scope_get_var, &code, NULL, NULL, 0);
         if (dbuf_error(&code) || JS_HasException(ctx)) {
@@ -100498,6 +100607,7 @@ static __exception int js_resolve_outer_names(JSContext *ctx, JSFunctionDef *fd)
             break;
         case OP_get_loc: case OP_put_loc: case OP_put_loc_check: case OP_get_arg: case OP_put_arg:
         case OP_get_var_ref: case OP_put_var_ref: case OP_put_var_ref_check:
+        case OP_special_object: /* its own name */
             break;
         case OP_get_loc_check: case OP_get_var_ref_check:
             if (!n->put)
@@ -101051,8 +101161,8 @@ static __exception int js_late_resolve(JSContext *ctx, JSFunctionBytecode *b)
     fd->regvm_fast = l->regvm_fast;
     for (i = k = 0; i < 9; i++)
         *js_late_special(fd, i) = (l->special >> i) & 1 ? specials[k++] : -1;
-    /* if the function uses its own name the variable is there; else func_name can be one that the place gave it later */
-    fd->is_func_expr = fd->func_var_idx >= 0;
+    /* else func_name can be one that the place gave it later */
+    fd->is_func_expr = nm->has_own_name;
 
     if (resolve_variables(ctx, fd))
         goto done;

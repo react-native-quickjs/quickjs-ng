@@ -16,6 +16,7 @@
 typedef struct JSSkimName {
     JSAtom atom;  /* counted: the names of a parse stay */
     uint32_t seen; /* the last pass that saw it */
+    int at;       /* and where it is in JSSkim.ref since */
     int lex;      /* the innermost binding of a block, in JSSkim.lex, or -1 */
     int var;      /* the innermost variable or parameter of a function, in JSSkim.var, or -1 */
 } JSSkimName;
@@ -55,7 +56,7 @@ typedef struct JSSkim {
     int *hash;     /* numbers of names, plus one */
     int name_count, name_size;
     uint32_t hash_mask, pass;
-    int *ref;      /* the names used, in the order of the text */
+    int *ref;      /* the names used, in the order of the text: SKIM_REF of their numbers */
     int ref_count, ref_size;
     JSSkimDecl *lex, *var;
     int lex_count, lex_size, var_count, var_size;
@@ -100,6 +101,11 @@ typedef struct JSSkim {
 
 /* what a private name is: a pair of accessors can share one */
 enum { SKIM_GETTER = 1, SKIM_SETTER = 2, SKIM_MEMBER = 4, SKIM_STATIC = 8 };
+
+/* An entry of JSSkim.ref and JSSkim.rec_name: the number of a name, and whether something assigns to it. */
+#define SKIM_REF(n) ((n) << 1)
+#define SKIM_REF_NAME(r) ((r) >> 1)
+#define SKIM_REF_ASSIGNED 1
 
 /* what an expression can be used as */
 enum { SKIM_VALUE, SKIM_NAME, SKIM_PLACE };
@@ -146,7 +152,7 @@ static int skim_name(JSParseState *s, JSSkim *k, JSAtom atom)
         for (i = (atom * 0x9E3779B1u) >> 12; h[i & (size - 1)]; i++)
             ;
     }
-    k->name[k->name_count] = (JSSkimName){ JS_DupAtom(s->ctx, atom), 0, -1, -1 };
+    k->name[k->name_count] = (JSSkimName){ JS_DupAtom(s->ctx, atom), 0, 0, -1, -1 };
     k->hash[i & k->hash_mask] = ++k->name_count;
     return k->name_count - 1;
 }
@@ -157,8 +163,15 @@ static int skim_ref(JSParseState *s, JSSkim *k, JSAtom atom)
 
     if (n < 0 || js_resize_array(s->ctx, (void **)&k->ref, sizeof(k->ref[0]), &k->ref_size, k->ref_count + 1))
         return -1;
-    k->ref[k->ref_count++] = n;
+    k->ref[k->ref_count++] = SKIM_REF(n);
     return 0;
+}
+
+/* The expression that was just read, of that kind, gets a value: if it is a name, that is the last one used. */
+static inline void skim_assigned(JSSkim *k, int kind)
+{
+    if (kind == SKIM_NAME)
+        k->ref[k->ref_count - 1] |= SKIM_REF_ASSIGNED;
 }
 
 static int skim_add_decl(JSParseState *s, JSSkimDecl **pd, int *pcount, int *psize, int name, int prev, uint32_t last, bool sloppy)
@@ -250,7 +263,7 @@ static void skim_close(JSSkim *k, JSSkimScope *sc)
 
     if (k->lex_count > sc->lex) {
         for (i = n = sc->ref; i < k->ref_count; i++) {
-            if (k->name[k->ref[i]].lex < sc->lex)
+            if (k->name[SKIM_REF_NAME(k->ref[i])].lex < sc->lex)
                 k->ref[n++] = k->ref[i];
         }
         k->ref_count = n;
@@ -281,7 +294,7 @@ static void skim_drop_vars(JSSkim *k, const JSSkimFunc *f, int from)
     int i, n;
 
     for (i = n = from; i < k->ref_count; i++) {
-        if (k->name[k->ref[i]].var < f->var)
+        if (k->name[SKIM_REF_NAME(k->ref[i])].var < f->var)
             k->ref[n++] = k->ref[i];
     }
     k->ref_count = n;
@@ -296,9 +309,13 @@ static bool skim_close_function(JSSkim *k, JSSkimFunc *f, JSAtom self)
     skim_drop_vars(k, f, f->body_ref);
     k->pass++;
     for (i = n = f->ref; i < k->ref_count; i++) {
-        JSSkimName *e = &k->name[k->ref[i]];
+        JSSkimName *e = &k->name[SKIM_REF_NAME(k->ref[i])];
 
-        if (e->seen == k->pass || e->atom == self)
+        if (e->seen == k->pass) {
+            k->ref[e->at] |= k->ref[i] & SKIM_REF_ASSIGNED;
+            continue;
+        }
+        if (e->atom == self)
             continue;
         if (!f->arrow && (e->atom == JS_ATOM_this || e->atom == JS_ATOM_arguments || e->atom == JS_ATOM_new_target || e->atom == JS_ATOM_home_object ||
                           e->atom == JS_ATOM_this_active_func)) {
@@ -306,6 +323,7 @@ static bool skim_close_function(JSSkim *k, JSSkimFunc *f, JSAtom self)
             continue;
         }
         e->seen = k->pass;
+        e->at = n;
         k->ref[n++] = k->ref[i];
     }
     k->ref_count = n;
@@ -333,8 +351,12 @@ static int skim_element(JSParseState *s, JSSkim *k, int tok)
         if (next == '=' || next == ',' || next == '}' || next == ']')
             return skim_pattern(s, k, tok);
     }
-    if (tok == SKIM_TARGET)
-        return skim_postfix(s, k, true) <= SKIM_VALUE ? -1 : 0;
+    if (tok == SKIM_TARGET) {
+        const int kind = skim_postfix(s, k, true);
+
+        skim_assigned(k, kind);
+        return kind <= SKIM_VALUE ? -1 : 0;
+    }
     SKIM_TRY(skim_declare(s, k, tok));
     SKIM_NEXT();
     return 0;
@@ -363,6 +385,8 @@ static int skim_pattern(JSParseState *s, JSSkim *k, int tok)
                     SKIM_TRY(skim_declare(s, k, tok));
                 else if (!skim_can_bind(s) || skim_ref(s, k, s->token.u.ident.atom))
                     return -1;
+                else
+                    skim_assigned(k, SKIM_NAME);
                 SKIM_NEXT();
                 named = true;
             } else if (s->token.val == '[') {
@@ -877,6 +901,7 @@ static int skim_unary(JSParseState *s, JSSkim *k)
         kind = skim_unary(s, k);
         if (kind <= SKIM_VALUE)
             return -1;
+        skim_assigned(k, kind);
         kind = SKIM_VALUE;
         break;
     default:
@@ -885,6 +910,7 @@ static int skim_unary(JSParseState *s, JSSkim *k)
         if (!s->got_lf && (s->token.val == TOK_INC || s->token.val == TOK_DEC)) {
             if (kind == SKIM_VALUE)
                 return -1;
+            skim_assigned(k, kind);
             SKIM_NEXT();
             kind = SKIM_VALUE;
         }
@@ -1038,6 +1064,7 @@ static int skim_assign(JSParseState *s, JSSkim *k, int flags)
             if (s->token.val != '=')
                 return -1;
         }
+        skim_assigned(k, kind);
         SKIM_NEXT();
         SKIM_TRY(skim_assign(s, k, flags));
         kind = SKIM_VALUE;
@@ -1151,8 +1178,11 @@ static int skim_for(JSParseState *s, JSSkim *k)
                 SKIM_NEXT();
             }
         } else {
-            if (tok == '{' || tok == '[' || skim_postfix(s, k, true) <= SKIM_VALUE)
+            int kind;
+
+            if (tok == '{' || tok == '[' || (kind = skim_postfix(s, k, true)) <= SKIM_VALUE)
                 return -1;
+            skim_assigned(k, kind);
         }
         if (token_is_pseudo_keyword(s, JS_ATOM_of)) {
             SKIM_NEXT();
@@ -1883,7 +1913,7 @@ static __exception int skim_take_inner(JSParseState *s, JSFunctionDef *fd, const
     uint32_t i;
 
     for (i = r->name; i < r->name_end; i++) {
-        if (js_tdz_add_name(s->ctx, fd, names[i], fd->scope_level, false))
+        if (js_tdz_add_name(s->ctx, fd, names[i] & ~JS_SKIM_ASSIGNED, fd->scope_level, false, (names[i] & JS_SKIM_ASSIGNED) != 0))
             return -1;
     }
     if (r->home)
@@ -1898,6 +1928,11 @@ static __exception int skim_take_inner(JSParseState *s, JSFunctionDef *fd, const
     pos.line_start = pos.ptr - r->line_start;
     pos.got_lf = r->got_lf;
     return js_parse_seek_token(s, &pos);
+}
+
+static JSAtom skim_marked_name(const JSSkim *k, int ref)
+{
+    return k->name[SKIM_REF_NAME(ref)].atom | (ref & SKIM_REF_ASSIGNED ? JS_SKIM_ASSIGNED : 0);
 }
 
 /* A copy of records, with the numbers in them counted from the first one. `from`: what their names are in, or NULL for those of the skim. */
@@ -1927,8 +1962,10 @@ static JSSkimInner *js_skim_copy_records(JSParseState *s, const JSSkimInner *fro
         d->name_end -= name_first;
     }
     names = js_skim_inner_names(in);
-    for (i = 0; i < name_count; i++)
-        names[i] = JS_DupAtom(s->ctx, from ? js_skim_inner_names(from)[name_first + i] : k->name[k->rec_name[i]].atom);
+    for (i = 0; i < name_count; i++) {
+        names[i] = from ? js_skim_inner_names(from)[name_first + i] : skim_marked_name(k, k->rec_name[i]);
+        JS_DupAtom(s->ctx, names[i] & ~JS_SKIM_ASSIGNED);
+    }
     return in;
 }
 
@@ -1964,7 +2001,7 @@ static void skim_check_inner(const JSParseState *s, const JSFunctionDef *fd, con
                    s->token.ptr - s->mark == r->mark && s->token.ptr - s->line_start == r->line_start && k->ref_count == (int)(r->name_end - r->name) &&
                    fd->need_home_object >= r->home);
     for (i = r->name; i < r->name_end; i++)
-        JS_LATE_ASSERT(k->name[k->ref[i - r->name]].atom == names[i]);
+        JS_LATE_ASSERT(skim_marked_name(k, k->ref[i - r->name]) == names[i]);
 }
 #endif
 
@@ -2035,7 +2072,7 @@ static int js_skim_body(JSParseState *s, JSFunctionDef *fd, const JSParsePos *pa
         if (skim_close_function(k, &f, fd->is_func_expr ? fd->func_name : JS_ATOM_NULL))
             fd->need_home_object = true;
         for (i = 0; i < k->ref_count; i++)
-            if (js_tdz_add_name(ctx, fd, k->name[k->ref[i]].atom, fd->scope_level, false))
+            if (js_tdz_add_name(ctx, fd, k->name[SKIM_REF_NAME(k->ref[i])].atom, fd->scope_level, false, (k->ref[i] & SKIM_REF_ASSIGNED) != 0))
                 return -1;
 #ifdef QJS_LATE_CHECK
         if (k->found)
