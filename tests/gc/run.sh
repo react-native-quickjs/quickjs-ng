@@ -46,6 +46,7 @@ often() {
     [ -z "${modes[4]}" ] || for a in arrays strings buffers; do echo "QJS_GC_PIECES=300 QJS_GC_THREAD=1 QJS_GC_SMALL=1 QJS_GC_READ_ALL=1|+kept-memory $a|$RUN kept-memory.js $a 0"; done
     [ -z "${modes[4]}" ] || echo "QJS_GC_PIECES=300 QJS_GC_THREAD=1 QJS_GC_SMALL=1 QJS_GC_READ_ALL=1|+resized-buffers|$RUN resized-buffers.js x 0"
     for m in "QJS_GC_PIECES=1000" ${modes[4]:+"QJS_GC_PIECES=1000 QJS_GC_THREAD=1" "QJS_GC_PIECES=1000 QJS_GC_THREAD=1 QJS_GC_SMALL=1"}; do for a in free limit; do [ "$m $a" = "QJS_GC_PIECES=1000 free" ] || echo "$m|replaced-all-the-time $a|$RUN replaced-all-the-time.js $a $((FEW ? 8 : 1))"; done; done
+    for m in "QJS_GC_PIECES=1000 QJS_GC_SMALL=1" ${modes[4]:+"QJS_GC_PIECES=1000 QJS_GC_THREAD=1 QJS_GC_SMALL=1"}; do echo "$m|open-cells|$QJS --std open-cells.js"; done
     # with few processors the program gets further between two reads of the thread
     if [ -n "${modes[4]}" ] && command -v taskset > /dev/null; then
         for a in 1 2 3 4 5 6 7 8; do echo "QJS_GC_PIECES=1000 QJS_GC_THREAD=1|big-map on two processors $a|taskset -c 0,1 $QJS --std -m big-map.js"; done

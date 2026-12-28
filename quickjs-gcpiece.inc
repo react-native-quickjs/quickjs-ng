@@ -148,6 +148,9 @@ static void gcp_unhold(JSRuntime *rt, JSGCObjectHeader *p)
     case JS_GC_OBJ_TYPE_SHAPE:
         js_free_shape(rt, (JSShape *)p);
         break;
+    case JS_GC_OBJ_NONE:                        /* the variable of a function that still runs: on no list, and so without a type, until the function returns */
+        assert(!((JSVarRef *)p)->is_detached);
+        /* fall through */
     case JS_GC_OBJ_TYPE_VAR_REF:
         free_var_ref(rt, (JSVarRef *)p);
         break;
