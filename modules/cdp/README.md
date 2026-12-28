@@ -212,6 +212,12 @@ It fails when something differs that is not in this list:
 | `immutable` of an `ArrayBuffer`, the name in `wasm://wasm/NAME` | V8 is newer than the one in node 24 |
 | small functions of WebAssembly | are compiled into their caller and counted for it; without a name they are `wasm-function[N]`, as in V8 |
 
+`error.stack` names the functions of WebAssembly as V8 does. In compiled code it does not know as much about some places:
+
+- A trap has the byte it happened at (`:0x35`) if it is an `unreachable` or an access to a memory. Of any other, such as a division by zero, only the
+  function is named, and if that was compiled into its caller, only the caller.
+- When the stack is full, the calls have no byte.
+
 ## Using it
 
 
