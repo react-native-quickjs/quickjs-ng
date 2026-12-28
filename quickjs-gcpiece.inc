@@ -471,6 +471,11 @@ static void gcp_give_up(JSRuntime *rt)
 #define GCP_BOUND 100           /* in percent: then it is searched whatever time that takes */
 #define GCP_SHARE 16            /* else the searches have one part in so many of the time */
 #define GCP_IDLE_MAX 2          /* GCP_GROW is doubled up to so many times while searches find little */
+/* A search or a walk has ended that began with `size` in use and found about `dead` bytes of garbage. */
+static void gcp_found(JSRuntime *rt, size_t dead, size_t size)
+{
+    rt->gcp.idle = dead >= size >> 4 ? 0 : rt->gcp.idle < GCP_IDLE_MAX ? rt->gcp.idle + 1 : GCP_IDLE_MAX;
+}
 #define GCP_RUSH 2              /* a search has three quarters of the time or more once the heap has grown by 1/2^this since it began */
 /* When suspects are looked at without waiting for the next reconcile, for one of their own costs the nursery its time: the heap is larger by so much than
    after they were last looked at. */
@@ -859,7 +864,7 @@ static void gcp_step1(JSRuntime *rt)
                     gcp_keeps_up(rt, rt->gcp.left, rt->malloc_state.malloc_size, rt->gcp.alive);
                 rt->gcp.left = rt->malloc_state.malloc_size;
                 /* what was made meanwhile may be garbage already: the next search is due by what this one left of the heap it began with */
-                rt->gcp.idle = rt->gcp.freed >= rt->gcp.heap0 >> 4 ? 0 : rt->gcp.idle < GCP_IDLE_MAX ? rt->gcp.idle + 1 : GCP_IDLE_MAX;
+                gcp_found(rt, rt->gcp.freed, rt->gcp.heap0);
                 gcl_consider(rt, rt->gcp.freed >= rt->gcp.heap0 >> 3);
                 rt->gc_full_after = rt->gcp.alive;
             }
@@ -1121,7 +1126,11 @@ static no_inline void gcp_poll(JSRuntime *rt)
     uint64_t t = js_cycles(), slice = rt->gcp.slice, gap = slice * 3;
     size_t size = js_old_size(rt);
 
-    if (gcw_open(rt))
+    if (gcp_past_bound(rt)) {
+        gap = 0;
+        if (size > js_gc_bound(rt) && slice < 3000000)
+            slice = 3000000;                    /* shorter ones may not keep up with the program */
+    } else if (gcw_open(rt))
         gap = gcw_hurry(rt) ? slice / 2 : slice;
     else if (rt->gcp.phase != GCP_IDLE && size > rt->gcp.heap0 + (rt->gcp.heap0 >> (2 + GCP_RUSH)))
         gap = size > rt->gcp.heap0 + (rt->gcp.heap0 >> GCP_RUSH) ? slice / 4 : slice;
@@ -1139,12 +1148,13 @@ static no_inline void gcp_poll(JSRuntime *rt)
 /* Whether the searches have had less than their share of the time. */
 static inline bool gcp_has_time(JSRuntime *rt) { return rt->gcp.spent < (js_cycles() - rt->gc_t0) / GCP_SHARE; }
 
-/* Whether there is time to look at suspects: the searches have not had their share, or the heap is far above what was in use after the last search of it. */
+/* Whether there is time to look at suspects: the searches have not had their share, or the heap is far above what was in use after the last search of it,
+   or on its way to the bound: the search of the whole heap takes all of the share then, and suspects that are dead keep their memory until they are looked at. */
 static no_inline bool gcl_allowed(JSRuntime *rt)
 {
     size_t after = rt->gc_full_after;
 
-    return gcp_check_on > 0 || rt->gcp.ending || gcp_has_time(rt) ||
+    return gcp_check_on > 0 || rt->gcp.ending || gcp_has_time(rt) || gcp_past_bound(rt) ||
         rt->malloc_state.malloc_size >= after + after / 100 * GCP_BOUND + GCP_FLOOR;
 }
 
@@ -1181,12 +1191,16 @@ static bool gcp_due(JSRuntime *rt)
     if (rt->gcp.phase != GCP_IDLE || rt->gcp.ending || rt->gcp.leaving || !gcp_able(rt))
         return false;
 #if JS_GC_READER
-    if (rt->gcw != NULL && !gcw_late(rt))
-        return false;
+    if (rt->gcw != NULL) {
+        if (!gcw_late(rt))
+            return false;
+        if (gcw_own_due(rt))
+            return true;
+    }
 #endif
     if (unlikely(gcp_check_on > 0))
         return true;            /* a test wants one open at all times */
-    if (gcp_rest_due(rt, after))
+    if (gcp_rest_due(rt, after) || gcp_past_bound(rt))
         return true;
     /* the small garbage is found without it, so what grows is alive or a large piece of garbage */
     grow = after / 100 * GCP_GROW << rt->gcp.idle;

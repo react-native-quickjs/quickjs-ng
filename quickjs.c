@@ -3865,7 +3865,7 @@ static inline void js_hide_dead(JSRuntime *rt, JSObject *p);
 struct JSFreeNode;
 static bool gcp_tree_wait(JSRuntime *rt, const struct JSFreeNode *stk, int n, JSObject *p, uint32_t k);
 static int gcp_check_on;
-static bool gcp_small;           /* QJS_GC_SMALL, for tests: heaps of a few MB are searched as well, and often */
+static uint8_t gcp_small;        /* QJS_GC_SMALL, for tests: heaps of a few MB are searched as well, and often; 2: and walks are given up early (GCW_COSTLY) */
 static void js_async_function_terminate(JSRuntime *rt, JSAsyncFunctionData *s);
 #if JS_GC_READER
 struct JSGCReader;
@@ -3881,11 +3881,13 @@ static bool gcw_free_plain(JSRuntime *rt);
 static bool gcw_waits(JSRuntime *rt, const void *p);
 static inline bool gcw_reaped(JSRuntime *rt, const void *p);
 static bool gcw_late(JSRuntime *rt);
+static bool gcw_own_due(JSRuntime *rt);
 static bool gcw_hurry(JSRuntime *rt);
 static inline bool gcw_wants(JSRuntime *rt);
 static bool gcw_works(JSRuntime *rt);
 static uint64_t gcw_when(JSRuntime *rt, uint64_t t);
 static size_t gcw_base(JSRuntime *rt);
+static size_t gcw_alive(JSRuntime *rt);
 static void gcw_stop(JSRuntime *rt);
 static void gcw_unref(struct JSGCReader *w);
 static void gcw_stats(JSRuntime *rt);
@@ -3904,6 +3906,7 @@ static bool gcw_leave(JSRuntime *rt);
 #define gcw_works(rt) false
 #define gcw_when(rt, t) ((uint64_t)INT64_MAX)
 #define gcw_base(rt) ((rt)->gc_full_after)
+#define gcw_alive(rt) ((rt)->gc_full_after)
 #define gcw_stop(rt) ((void)0)
 #define gcw_leave(rt) false
 #endif
@@ -4011,6 +4014,14 @@ static inline bool js_drc_parked(JSRuntime *rt)
 /* Whether something is under way that the next pieces go on with. */
 static inline bool gcp_open(JSRuntime *rt) { return rt->gcp.phase != GCP_IDLE || gcp_busy(rt) || gcl_want(rt) || gcw_open(rt); }
 /* And whether a poll is asked for: also to switch the pieces off (gcp_leave_now) when nothing is. */
+static size_t js_gc_bound(JSRuntime *rt);
+/* Whether a runtime with a bound (JS_SetGCBound) has come half of the way from what was alive to the bound; or to the bound, when the last search found little and
+   the program just grows. From there on the program's thread searches, and the pieces follow each other without a pause: the program makes more garbage until the
+   search has ended. */
+static inline bool gcp_past_bound(JSRuntime *rt)
+{
+    return unlikely(rt->gc_bounded) && rt->malloc_state.malloc_size > gcw_alive(rt) + ((js_gc_bound(rt) - gcw_alive(rt)) >> (rt->gcp.idle == 0));
+}
 static inline void gcp_note(JSRuntime *rt) { rt->gcp.more = rt->gcp.leaving || gcp_open(rt); }
 static inline void js_free_value_rt(JSRuntime *rt, JSValue v) { if (Y_NEGCHK(v)) return; js_free_value_rt_slow(rt, v); }
 static void js_array_finalizer(JSRuntime *rt, JSValueConst val);
@@ -5906,7 +5917,8 @@ static inline __attribute__((always_inline)) void *js_arena_realloc(JSRuntime *r
             nb->mark = b->mark;
             if (JS_IS_LEAF(b))
                 js_leaf(rt, new_ptr, size);
-            nb->gc_notrace = b->gc_notrace;
+            if (b->gc_obj_type != JS_GC_OBJ_NONE)       /* else it says that the block is not listed, which js_leaf decides */
+                nb->gc_notrace = b->gc_notrace;
             nb->in_zct = b->in_zct;
             nb->ref_count = b->ref_count;
             memcpy(new_ptr, ptr, size < big_usable(b) ? size : big_usable(b));
@@ -5989,7 +6001,8 @@ static inline __attribute__((always_inline)) void *js_arena_realloc(JSRuntime *r
             JSMallocBlockHeader *nb = container_of(new_ptr, JSMallocBlockHeader, user_data);
             nb->gc_obj_type = b->gc_obj_type;
             nb->mark = b->mark;
-            nb->gc_notrace = b->gc_notrace;
+            if (b->gc_obj_type != JS_GC_OBJ_NONE)       /* else it says that the block is not listed, which js_leaf decides */
+                nb->gc_notrace = b->gc_notrace;
             nb->in_zct = b->in_zct;
             nb->ref_count = b->ref_count;
         }
@@ -6603,7 +6616,7 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
         gc_nohook = atoi(js_env("QJS_GC_NOHOOK"));
 #endif
     if (!gcp_small && js_env("QJS_GC_SMALL"))   /* once: the thread of another runtime may read it */
-        gcp_small = true;
+        gcp_small = atoi(js_env("QJS_GC_SMALL")) > 1 ? 2 : 1;
     if (js_env("QJS_GC_PIECES"))
         JS_SetGCPieces(rt, atoi(js_env("QJS_GC_PIECES")));
     if (js_env("QJS_GC_THREAD"))
@@ -19868,7 +19881,7 @@ static bool js_gc_pick_young(JSRuntime *rt);
 /* The memory in use that a runtime with a bound does not pass without a full collection. */
 static size_t js_gc_bound(JSRuntime *rt)
 {
-    return rt->gc_full_after * 2 + ((size_t)16 << 20);
+    return gcw_alive(rt) * 2 + ((size_t)16 << 20);
 }
 
 static bool js_gc_admit(JSRuntime *rt)

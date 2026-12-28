@@ -12,16 +12,23 @@ export QJS_JIT_MODE=off QJS_GC_PIECES=300 QJS_GC_THREAD=1 QJS_GC_SMALL=1 QJS_GC_
 bad=0
 # With WebAssembly in the build `record` passes without its call, also with all others switched off: the block of the record is not used again by the other map there.
 # Why is not known. So it is only asked to pass.
-kind=$("$1" web-assembly.js x 0 2>/dev/null)
+kind=$("$1" build-has.js x 0 2>/dev/null)
 for c in reorder:1 storage:2 record:8 weak:16 reorder:128 storage:128 record:128; do
     n=0
     while [ $n -lt "${2:-1}" ]; do
         n=$((n + 1))
         said=$("$1" hooks.js "${c%:*}" 0 2>&1) || { echo "${c%:*} fails: $said" | head -3; bad=1; }
-        case $c$kind in record:*yes) continue;; esac
+        case $c$kind in record:*wasm*) continue;; esac
         said=$(QJS_GC_NOHOOK=${c#*:} "$1" hooks.js "${c%:*}" 0 2>&1) && { echo "${c%:*} passes without the call ${c#*:}"; bad=1; }
         case $said in *"was proven dead"*) ;; *) echo "${c%:*} without ${c#*:}: $said" | head -3; bad=1;; esac
     done
 done
+# the call that only compiled code makes, with the JIT on: the interpreter counts what splice moves
+unset QJS_JIT_MODE
+case $("$1" build-has.js x 0 2>/dev/null) in *jit*)
+    said=$("$1" hooks.js splice 0 2>&1) || { echo "splice fails: $said" | head -3; bad=1; }
+    said=$(QJS_GC_NOHOOK=1 "$1" hooks.js splice 0 2>&1) && { echo "splice passes without the call 1"; bad=1; }
+    case $said in *"was proven dead"*) ;; *) echo "splice without 1: $said" | head -3; bad=1;; esac;;
+esac
 [ $bad = 0 ] && echo ok
 exit $bad

@@ -115,6 +115,13 @@ static JSValue memory_limit(JSContext *ctx, JSValueConst this_val, int argc, JSV
     return JS_UNDEFINED;
 }
 
+// bound(on): JS_SetGCBound
+static JSValue gc_bound(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JS_SetGCBound(JS_GetRuntime(ctx), JS_ToBool(ctx, argv[0]));
+    return JS_UNDEFINED;
+}
+
 // mode(us, thread): collections in pieces of so many microseconds, 0 for none, as they are if negative; and the thread that reads the heap, as it is without `thread`
 static JSValue gc_mode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
@@ -229,7 +236,7 @@ static JSValue heap_look(JSContext *ctx, JSValueConst this_val, int argc, JSValu
 static const JSCFunctionListEntry dom_funcs[] = {
     JS_CFUNC_DEF("reader", 3, gc_reader), JS_CFUNC_DEF("look", 2, heap_look),
     JS_CFUNC_DEF("create", 0, dom_create), JS_CFUNC_DEF("add", 2, dom_add), JS_CFUNC_DEF("set", 3, dom_set), JS_CFUNC_DEF("at", 2, dom_at),
-    JS_CFUNC_DEF("hold", 1, dom_hold), JS_CFUNC_DEF("peakKB", 0, peak_kb), JS_CFUNC_DEF("heap", 0, heap_bytes), JS_CFUNC_DEF("limit", 1, memory_limit),
+    JS_CFUNC_DEF("hold", 1, dom_hold), JS_CFUNC_DEF("peakKB", 0, peak_kb), JS_CFUNC_DEF("heap", 0, heap_bytes), JS_CFUNC_DEF("limit", 1, memory_limit), JS_CFUNC_DEF("bound", 1, gc_bound),
     JS_CFUNC_DEF("split", 0, heap_split),
     JS_CFUNC_DEF("mode", 2, gc_mode),
     JS_CFUNC_DEF("idle", 1, gc_idle),
@@ -283,6 +290,9 @@ int main(int argc, char **argv)
     global = JS_GetGlobalObject(ctx);
     dom = JS_NewObject(ctx);
     JS_SetPropertyFunctionList(ctx, dom, dom_funcs, sizeof(dom_funcs) / sizeof(dom_funcs[0]));
+#if defined(QJS_JIT) && QJS_JIT
+    JS_SetPropertyStr(ctx, dom, "jit", JS_NewBool(ctx, JS_GetJITMode(rt) == JS_JIT_FULL));
+#endif
     JS_SetPropertyStr(ctx, global, "dom", dom);
     JS_FreeValue(ctx, global);
     src = js_load_file(ctx, &len, argv[1]);

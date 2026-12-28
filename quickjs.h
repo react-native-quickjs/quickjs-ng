@@ -881,6 +881,11 @@ JS_EXTERN int JS_SetNursery(JSRuntime *rt, bool on);
      306 -> 265 MB, 4% more time
    - programs that make few cycles: 0 to 3% more time
 
+   With JS_SetGCPieces the bound is what the collector steers to: the program
+   goes on while garbage is looked for, and can pass the bound for a while when
+   it makes garbage faster than that is found. Measured with a program that does
+   nothing else, live / bound / most in use: 2 / 20 / 32 MB, 8 / 32 / 55 MB,
+   31 / 79 / 124 MB.
    It can be switched at any time, also from a function that JS called. A
    collection that is deferred (JS_SetGCDeferred) is not started by this. */
 JS_EXTERN void JS_SetGCBound(JSRuntime *rt, bool bounded);
@@ -889,6 +894,10 @@ JS_EXTERN void JS_SetGCBound(JSRuntime *rt, bool bounded);
    then looked for near the objects that lost a reference, and in the whole heap
    when it grows all the same. The memory in use is a little larger. Register VM
    only: -1 otherwise.
+   In a runtime with a bound (JS_SetGCBound) the pieces follow each other
+   without a pause when the memory in use comes near it, and PAST IT EACH TAKES
+   AT LEAST A MILLISECOND, also if `us` is less: a host that has only so much
+   time for a frame has to count with that.
    This and JS_SetGCThread can be called at any time and in any order, and
    return at once: what is under way is ended by the next pieces. */
 JS_EXTERN int JS_SetGCPieces(JSRuntime *rt, int us);

@@ -52,7 +52,8 @@
 enum { GCW_DEAD = 1, GCW_PLAIN = 2 };
 enum { GCW_IDLE, GCW_WALK, GCW_COPY, GCW_REST, GCW_READY, GCW_DROP, GCW_ARM, GCW_ARMED, GCW_NOTE, GCW_NOTED, GCW_READ, GCW_ASK, GCW_PROVE, GCW_PROVEN, GCW_CARRY };
 /* in the low bits of an address that is handed to the JS thread: how it finds out whether that is an object */
-enum { GCW_IN_REGION, GCW_IN_PLAIN, GCW_LARGE, GCW_TAGS };
+enum { GCW_TAG_REGION, GCW_TAG_PLAIN, GCW_TAG_LARGE };
+_Static_assert(GCW_TAG_REGION == 0 && GCW_TAG_PLAIN == 1 && GCW_TAG_LARGE == 2, "the tag fits below an address of 8 bytes, and no macro has its name");
 
 /* For 2 KB of heap, a bit for each 32 bytes: an object begins there; it is reached; only the JS thread knows all it holds; it is a suspect; and in which of the
    four places of 8 bytes it begins (what the collector knows is a block of 32 bytes or more, so there is one object at most). A learned root is in `mark` and not
@@ -120,7 +121,10 @@ struct JSGCReader {
     uint64_t kept_out;                          /* walks that were given up for that */
     bool kept_gone;                             /* this one was */
     uint8_t kept_row;                           /* how many times the allowance was doubled: once for each such walk, and back when so much is not needed */
-    bool own; uint64_t own_at;                  /* the thread of the program searches once instead: how many searches it had made before that */
+    bool own; uint64_t own_at;                  /* the thread of the program searches instead, to the end: how many searches it had made before that */
+    uint8_t turns;                              /* and so many times before the next walk: the first is due at once, the others when the heap has grown */
+    uint8_t kept_turns;                         /* so many the last time that was for memory that was kept; 0: a walk has ended since then */
+    size_t alive;                               /* what was alive after the last walk or search that says so: `base` is a guess after one that was given up */
     size_t base, size0, spec_at; uint32_t arm_at;       /* what is taken to be alive after the last walk, and what was in use when this one began */
     uint32_t plain_at;                          /* so far are the plain members freed that are dead */
     size_t freed;                               /* bytes, of the garbage of this walk */
@@ -170,13 +174,16 @@ static inline size_t gcw_size(JSRuntime *rt)
     return size > dead ? size - dead : 0;
 }
 
+/* What a walk may cost in memory before the program's thread searches instead: less is not worth its time. */
+#define GCW_COSTLY ((size_t)(gcp_small > 1 ? 2 : 64) << 20)
 /* Whether the reader is somewhere in the heap now. Else it waits for the JS thread. */
 static inline bool gcw_runs(int s) { return s == GCW_WALK || s == GCW_COPY || s == GCW_REST || s == GCW_NOTE || s == GCW_READ || s == GCW_PROVE; }
 static void js_mem_free_kept(void *p);
-/* A block of memory that the reader may look into is not used any more. True: it is kept until the walk is over. The walk is given up when that becomes too much: an
-   eighth of what was in use when it began, or what would exceed the limit of the runtime. A program that replaces a large part of its memory all the time would have
-   every walk given up: so each time the next one may keep twice as much, up to all that was in use, and where the limit forbids that the program's thread searches. A walk that is given up does not look at the heap again once it has seen
-   that, which it does very soon, also when the program is in the middle of a long call: then nothing more is kept, and what was is freed here. */
+/* A block of memory that the reader may look into is not used any more. True: it is kept until the walk is over. The walk is given up when that becomes too much:
+   an eighth of what was in use when it began, or what would exceed the limit of the runtime. A program that replaces a large part of its memory all the time
+   would have every walk given up: so each time the next one may keep twice as much, up to all that was in use, but from 64 MB on the program's thread searches instead: twice, and
+   after the next such walk four times, then eight, until one ends. The reader sees very soon that a walk was given up, also when the program is in the middle of a long call, and does not look at the heap
+   again. From then on nothing more is kept, and what was is freed here. */
 static bool gcw_keep(JSRuntime *rt, void *p, size_t size)
 {
     JSGCReader *w = rt->gcw;
@@ -864,8 +871,8 @@ static bool gcw_begin_walk(JSGCReader *w)
 static inline uintptr_t gcw_tagged(JSGCReader *w, uintptr_t p)
 {
     if (gcw_head((void *)p).h.block_size_idx >= JS_ARENA_BLOCK_SIZE_COUNT)
-        return p | GCW_LARGE;
-    return p | (gcw_win(w, p)->whole ? GCW_IN_REGION : GCW_IN_PLAIN);
+        return p | GCW_TAG_LARGE;
+    return p | (gcw_win(w, p)->whole ? GCW_TAG_REGION : GCW_TAG_PLAIN);
 }
 
 #define GCW_FOR_BITS(w, word, p, r, k, m) \
@@ -1761,6 +1768,23 @@ static void gcw_thread(void *opaque)
 
 /* ---- the JS thread ---- */
 
+#ifdef QJS_GC_TRACE
+/* For tests: the region `r` that the reader named is one, or was when the walk began and is kept. */
+static void gcw_check_region(JSRuntime *rt, uintptr_t r)
+{
+    void *k;
+    uint32_t i;
+
+    for (i = 0; i < rt->arena_state.reg_n; i++)
+        if (JS_PLACE(rt->arena_state.reg[i]) == r)
+            return;
+    for (k = rt->gcw->kept; k != NULL; k = ((void **)k)[1])
+        if ((uintptr_t)k == r)
+            return;
+    fprintf(stderr, "gc thread: %p is no region\n", (void *)r);
+    abort();
+}
+#endif
 /* `t`, which the reader named: is it an object now? Exact: its memory is kept, so the arena that it was in is one still, or its memory is that of a region,
    which may be cut in another way by now. */
 static bool gcw_is_object(JSRuntime *rt, uintptr_t t)
@@ -1777,14 +1801,17 @@ static bool gcw_is_object(JSRuntime *rt, uintptr_t t)
         i = (uint32_t)((a & (y_chunk_sz - 1)) - 64) / c->stride;
         if ((uintptr_t)c + 64 + (size_t)i * c->stride != a || !(Y_OCC_OF(c)[i / 64] >> (i % 64) & 1))
             return false;
-    } else if ((t & 7) == GCW_LARGE) {
+    } else if ((t & 7) == GCW_TAG_LARGE) {
         if (!js_large_has(&rt->arena_state, (uintptr_t)h))
             return false;
-    } else if ((t & 7) == GCW_IN_REGION) {
+    } else if ((t & 7) == GCW_TAG_REGION) {
         uintptr_t r = a & ~(uintptr_t)(JS_REGION_SIZE - 1);
         JSArena *ar = (JSArena *)(r + 64 + (a - r - 64) / JS_REGION_STRIDE * JS_REGION_STRIDE);
         uint32_t i, size;
 
+#ifdef QJS_GC_TRACE
+        gcw_check_region(rt, r);
+#endif
         if (a < (uintptr_t)ar->blocks || ar->block_size_idx >= JS_ARENA_BLOCK_SIZE_COUNT)
             return false;
         size = arena_block_sizes[ar->block_size_idx];
@@ -2470,13 +2497,14 @@ static no_inline void gcw_begin(JSRuntime *rt, JSGCReader *w)
 static void gcw_end(JSRuntime *rt, JSGCReader *w)
 {
     rt->arena_state.walking = false;
-    if (!w->kept_gone)
+    if (!w->kept_gone) {
         w->kept_row -= w->kept_row != 0 && w->kept_now < w->size0 / 32 << w->kept_row;   /* less than half of what one step less allows */
-    else if (w->kept_row < 3)
+    } else if (w->kept_row < 3 && w->size0 / 8 << w->kept_row <= GCW_COSTLY) {
         w->kept_row++;
-    if (w->kept_gone && w->kept_row == 3 && js_memory_limit(rt) != 0 && js_old_size(rt) > js_memory_limit(rt) / 2) {
+    } else if (!w->own) {
         w->late = w->own = true;
         w->own_at = rt->gcl.st_full;
+        w->turns = w->kept_turns = w->kept_turns == 0 ? 2 : w->kept_turns < 8 ? w->kept_turns * 2 : 8;
     }
     w->kept_gone = false;
     w->kept_now = w->given_row = 0;
@@ -2485,10 +2513,21 @@ static void gcw_end(JSRuntime *rt, JSGCReader *w)
     size_t now = gcw_size(rt), live = w->size0 > w->freed ? w->size0 - w->freed : 0;
 
     gcp_ended(rt);
+    if (__atomic_load_n(&w->cancel, __ATOMIC_RELAXED)) {
+        /* It was given up and says nothing about what is alive. All that is dead still waits: what comes next is due as soon as this walk was. */
+        gcw_say(w, GCW_DROP);
+        return;
+    }
+    w->kept_turns = 0;
     rt->gc_full_after = now;
     /* What is in use now has all that was thrown away since the walk began. Of what is new since then as large a part counts as turned out to live of the rest:
        all of it in a program that only grows. */
     w->base = now > live && w->size0 != 0 ? live + (size_t)((double)(now - live) * (double)live / (double)w->size0) : now;
+    /* A walk that forgot a root on which much hung has taken garbage for alive: the next one finds it. */
+    if (!w->failed && !w->again) {
+        w->alive = w->base;
+        gcp_found(rt, w->freed, w->size0);
+    }
     js_gc_limit_alive(rt, w->base);
     gcw_say(w, GCW_DROP);
 }
@@ -2549,16 +2588,29 @@ static inline size_t gcw_next(const JSGCReader *w)
 }
 
 /* The heap has doubled and the reader is not done. If it has done nothing for a tenth of a second it gets no time of a processor: it is told to stop, which
-   nobody waits for, and this thread looks for garbage by itself, a piece at a time. That is slower than a reader that works, so one that does is never
-   given up. When nobody looked for a while, the whole process may have stood still: the time counts from now on. */
+   nobody waits for, and this thread looks for garbage by itself, a piece at a time. That is slower than a reader that works, so one that does is given up only
+   when the heap is large (gcw_outgrown): what the program makes until the walk ends would be more than the pieces alone ever leave. When nobody looked for a while, the whole process may have stood still: the time counts from now on. */
 static bool gcw_late(JSRuntime *rt) { return rt->gcw->late; }
+static size_t gcw_alive(JSRuntime *rt) { return rt->gcw != NULL && rt->gcw->alive != 0 ? rt->gcw->alive : rt->gc_full_after; }
+/* The search on this thread that a walk was given up for has not begun: it is due at once, whatever the size is by now. */
+static bool gcw_own_due(JSRuntime *rt) { return rt->gcw->own && rt->gcl.st_full == rt->gcw->own_at; }
+static bool gcw_outgrown(JSRuntime *rt, const JSGCReader *w)
+{
+    size_t size = gcw_size(rt);
+
+    return size > w->size0 * 2 && size - w->size0 > GCW_COSTLY;
+}
 static bool gcw_overdue(JSRuntime *rt, JSGCReader *w)
 {
     size_t size = gcw_size(rt);
     uint32_t beat;
     uint64_t t;
 
-    if (w->late || w->carrying || size <= w->size0 * 2 + 2 * GCW_FLOOR)
+    if (w->late || w->carrying)
+        return false;
+    if (gcp_past_bound(rt) || gcw_outgrown(rt, w))
+        return true;                            /* it began long before that */
+    if (size <= w->size0 * 2 + 2 * GCW_FLOOR)
         return false;
     beat = __atomic_load_n(&w->beat, __ATOMIC_RELAXED);
     t = js_cycles();
@@ -2658,15 +2710,26 @@ static void gcw_in_reconcile(JSRuntime *rt)
         }
         /* A reader that was given up and has answered has a processor again: the search on this thread is left. Not when that happens again and again, or
            nothing would ever be found. */
-        if (w->late && w->started && w->given_row == 1 && !w->carrying)
+        if (w->late && w->started && w->given_row == 1 && !w->carrying && !w->own)
             gcp_give_up(rt);
         if ((rt->gcp.phase != GCP_IDLE && !w->carrying) || !gcw_free_enough(w))
             break;
         if (w->ending)
             break;
-        if (w->own && w->late && rt->gcl.st_full == w->own_at)
-            break;                              /* the search on this thread has not begun yet */
+        if (w->own && w->late && rt->gcl.st_full - w->own_at < w->turns) {
+            if (w->turns > 1 && !w->carrying)
+                rt->gcl.fixed = false;          /* near suspects as well, as without a reader; but not beside members without counts */
+            break;                              /* gcp_due begins it, the first in this reconcile or the next unless no walk could begin either */
+        }
+        if (w->own)
+            w->base = w->alive = rt->gc_full_after;
         w->own = false;
+        if (!rt->gcl.fixed) {
+            if (gcp_busy(rt))
+                break;                          /* a search near suspects has members: it ends first */
+            gcl_sleep(rt);
+            rt->gcl.fixed = true;
+        }
         w->late = !w->started && w->late;       /* the search on this thread has ended */
         if (size < w->base)
             w->base = size;
@@ -2690,6 +2753,9 @@ static void gcw_in_reconcile(JSRuntime *rt)
 #endif
         if (gcw_overdue(rt, w)) {
             js_gc_let_go(rt);
+            w->own = gcp_past_bound(rt) || gcw_outgrown(rt, w);        /* that search goes to its end */
+            w->own_at = rt->gcl.st_full;
+            w->turns = 1;
             w->late = true;
             w->given_up++;
             w->given_row++;

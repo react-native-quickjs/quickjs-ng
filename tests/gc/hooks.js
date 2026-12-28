@@ -22,6 +22,14 @@ const cases = {
         change(h) { h.x.list.shift(); },
         good: h => h.x.id === 1 && h.x.list[7] === h.x,
     },
+    // bit 0 as well, but the call is one that only compiled code makes: with the JIT on, and after the function has run often enough to be compiled
+    splice: {
+        warm: 30000,
+        make(h) { const m = fill(9); m[8] = pair(h, m, 1); },
+        at: h => reader(0, h.x.list, 1),
+        change(h) { h.x.list.splice(0, 1); },
+        good: h => h.x.id === 1 && h.x.list[7] === h.x,
+    },
     // bit 1: the elements move to a larger block, and the holder, an array that is full, grows into the old one
     storage: {
         far: () => [],
@@ -63,7 +71,7 @@ if (name === 'weak') {
     }, 1);
 } else {
     const c = cases[name], holder = c.far || (() => ({ x: null })), far = holder(), h2 = holder(), o2 = new Map();
-    for (let i = 0; i < 60; i++) { c.make(h2, o2); c.change(h2, o2); if (!c.good(h2)) throw Error('the case is wrong'); }
+    for (let i = 0; i < (c.warm || 60); i++) { c.make(h2, o2); c.change(h2, o2); if (!c.good(h2)) throw Error('the case is wrong'); }
     c.make(far, other); std.gc();
     reader(5, far, 0); reader(5, other, 0);
     c.at(far);

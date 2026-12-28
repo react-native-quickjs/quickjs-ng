@@ -4152,6 +4152,18 @@ static JSValue forget_peak(JSContext *ctx, JSValueConst this_val, int argc, JSVa
     return JS_UNDEFINED;
 }
 
+/* With JS_SetGCPieces the program goes on while garbage is looked for: with a sanitizer that takes longer. */
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define BOUND_TIMES 4
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define BOUND_TIMES 4
+#endif
+#endif
+#ifndef BOUND_TIMES
+#define BOUND_TIMES 1
+#endif
+
 /* With a bound, what waits for a collection stays in proportion to what lives, from the start or from when it is switched on. The program does the
    same with either setting. Without a bound the memory in use depends on the time that passes, so nothing is asserted about it. */
 static void collection_bound(void)
@@ -4186,7 +4198,7 @@ static void collection_bound(void)
         /* all of the garbage is more than 90 MB; the nursery is part of the memory in use */
         if (i > 0) {
             assert(gc_peak > live);
-            assert(gc_peak < live * 3 + ((size_t)40 << 20));
+            assert(gc_peak < (live * 3 + ((size_t)40 << 20)) * BOUND_TIMES);
         }
         ret = eval(ctx, check);
         assert(!JS_ToInt32(ctx, &last, ret));

@@ -9,7 +9,7 @@ std.gc();
 const base = dom.heap();
 if (scriptArgs[1] === "limit") dom.limit(base * 3);
 let most = 0;
-for (let k = 0; k < 2500; k++) {
+for (let k = 0; k < (+scriptArgs[2] > 1 ? 500 : 2500); k++) {
     big[k % 8] = make();
     if (k % 10 === 0) {                         // one ring, too large to be found near the object that lost its reference
         const first = { next: null }; let last = first;
