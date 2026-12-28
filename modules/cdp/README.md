@@ -85,16 +85,54 @@ recorded when the loop exited:
 | `MODE_STEP_OVER` | depth is no deeper than where we resumed |
 | `MODE_STEP_OUT` | depth is shallower than where we resumed |
 
-## Instrumentation is decided before anything runs
+## Compiled code until somebody attaches
 
 The engine emits those statement traps at **parse time**, and only into code
-compiled while a trace handler was installed. `qjs_cdp_new` installs one, so it
-has to be called before any script is evaluated. A runtime that started without
-one cannot be attached to later — there are no traps in its bytecode to attach
-to.
+compiled while a trace handler was installed. By default `qjs_cdp_new` installs
+one for good: an agent made before the first script finds traps everywhere, and
+the JIT compiles nothing.
 
-`Debugger.disable` therefore *disarms* the handler rather than removing it.
-Removing it would permanently un-instrument everything parsed afterwards.
+A program can also run as fast as it does without a debugger until somebody
+attaches one. That takes an option of the runtime, set before the first script:
+
+```c
+JS_KeepScripts(rt, true);
+```
+
+The runtime then remembers each script with its place and its text, which it
+shares with `Function.prototype.toString`. The agent can be made at the start or
+at any later time. It installs the handler while a session has the debugger
+enabled or takes coverage, and tells its frontends of the older scripts as if it
+had seen them. When the first breakpoint is set in one, or a pause or a step is
+asked for, the script is compiled once more, and its functions get the new code.
+What they captured stays. When the last such session goes, or turns the debugger
+off, the functions get code without traps the same way, and the JIT compiles
+them again.
+
+| of a script that is older than the session | |
+|---|---|
+| `scriptParsed`, sources, breakpoints, stepping, `Debugger.pause` | work |
+| methods, accessors, private methods, field initializers, functions made later | stop like all others |
+| an async function or a generator that waits | goes on with the old code, and stops in the next call |
+| a function that is running, also in a loop | goes on with the old code, and stops in a call made after its last frame is gone; not at the next turn of the loop |
+| a loop that runs when the first stop is asked for, also one at the top level of a script | known limit: it does not stop itself, however long it goes on; the functions that it calls do. V8 stops in it. Its frame would have to go on in the new code, which has other registers and other places |
+| the variables around a function that was there already | only those that the function names itself, or that its old code had |
+| two functions at one place, as in a class field with a class in it | keep their code if it is not certain which is which |
+| functions made by a direct `eval` | stop if they use none of the variables around the `eval` |
+| scripts read from bytecode | are listed without a source; nothing stops in them |
+| block coverage | counts nothing in functions that have no traps yet |
+| after the last session has gone | code without traps comes back; a function that runs gets it when its last frame is gone |
+
+Exceptions and `debugger` statements stop in all code, with traps or without.
+
+WebAssembly is different: a module gets its traps when the debugger is enabled,
+also one that is older, as soon as no function of any module runs, and is
+interpreted while they are there. It gets its compiled code back under the same
+condition.
+
+Without `JS_KeepScripts` a session's `Debugger.disable` only *disarms* the
+handler. Removing it would leave everything parsed afterwards without traps, for
+good.
 
 The JIT compiles no code that has traps, and such code is not taken from an
 image made ahead of time either. All other code is compiled as always. In a frame
@@ -211,6 +249,12 @@ It fails when something differs that is not in this list:
 | `columnNumber`, `fileName` and `lineNumber` of a function | the engine has these accessors on `Function.prototype` |
 | `immutable` of an `ArrayBuffer`, the name in `wasm://wasm/NAME` | V8 is newer than the one in node 24 |
 | small functions of WebAssembly | are compiled into their caller and counted for it; without a name they are `wasm-function[N]`, as in V8 |
+
+`error.stack` names the functions of WebAssembly as V8 does. In compiled code it does not know as much about some places:
+
+- A trap has the byte it happened at (`:0x35`) if it is an `unreachable` or an access to a memory. Of any other, such as a division by zero, only the
+  function is named, and if that was compiled into its caller, only the caller.
+- When the stack is full, the calls have no byte.
 
 ## Using it
 

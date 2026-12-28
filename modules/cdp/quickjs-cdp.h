@@ -20,11 +20,13 @@
  *
  * PARSE-TIME INSTRUMENTATION
  *   The engine emits statement traps only into code parsed while a trace
- *   handler is installed, so qjs_cdp_new() must be called before any script is
- *   evaluated. A runtime that started without one cannot be attached to later.
- *   The same goes for qjs_cdp_add_context() and the scripts of that context.
- *   The JIT leaves such code to the interpreter. Exceptions are different: the
- *   program stops at them whatever code throws.
+ *   handler is installed, and the JIT leaves such code to the interpreter. By
+ *   default qjs_cdp_new() installs one for good, so it must be called before any
+ *   script is evaluated, and qjs_cdp_add_context() before those of its context.
+ *   With JS_KeepScripts(rt, true) before the first script the agent can be made
+ *   at any time, and the program runs compiled code while no session has the
+ *   debugger enabled: README.md, "Compiled code until somebody attaches".
+ *   Exceptions are different: the program stops at them whatever code throws.
  *
  * CONTEXTS
  *   One agent speaks for all contexts of a runtime that it was given. While it
@@ -167,7 +169,7 @@ char *qjs_cdp_capture_stack_trace(QJSCDPAgent *agent, int frames_to_skip);
    timer, so that a pause in it shows where that was (asynchronous stacks). The
    agent follows promises by itself. `task` is any address that stands for the
    task; `name` is what the frontend shows, such as "setTimeout". A task that is
-   `recurring` stays known until it is canceled. Calls cost nothing while no
+   `recurring` stays known until it is canceled. `ctx` is NULL if no program asked for it. Calls cost nothing while no
    frontend asked for such stacks. JS thread only. */
 void qjs_cdp_async_task_scheduled(
     QJSCDPAgent *agent, JSContext *ctx, const char *name, const void *task,
@@ -242,8 +244,8 @@ typedef struct QJSCDPClient {
   bool stops_on_demand;
 } QJSCDPClient;
 
-/* To be called before anything is compiled, as qjs_cdp_new(). One agent for a
-   runtime. */
+/* To be called before anything is compiled, as qjs_cdp_new(), if the runtime
+   does not keep its scripts (JS_KeepScripts). One agent for a runtime. */
 QJSCDPAgent *qjs_cdp_new_agent(JSRuntime *rt, const QJSCDPClient *client);
 
 typedef struct QJSCDPContextInfo {

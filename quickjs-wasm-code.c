@@ -124,6 +124,7 @@ int jw_compile(JWComp *c, uint32_t i, int direct, JWCode *out, char *err, size_t
         o = jj_alloc(&c->a, sizeof(*o));
         if (g == NULL || al == NULL || o == NULL)
             break;
+        g->notes = c->notes;
         b = jw_build(c, i, plain, direct, g, &r);
         if (b == JWB_INVALID) {
             snprintf(err, nerr, "in function #%u: %s at byte %u", c->m->nimpf + i, r.err, r.at);
@@ -155,6 +156,8 @@ int jw_compile(JWComp *c, uint32_t i, int direct, JWCode *out, char *err, size_t
             c->calls[k].at = o->relocs[k].pos;
             c->calls[k].func = o->relocs[k].helper - JRL_SYMBOL;
         }
+        c->g = g;
+        c->o = o;
         out->code = o->code;
         out->len = o->code_len;
         out->calls = c->calls;
@@ -163,6 +166,37 @@ int jw_compile(JWComp *c, uint32_t i, int direct, JWCode *out, char *err, size_t
     }
     snprintf(err, nerr, "function #%u is too large to be compiled", c->m->nimpf + i);
     return 0;
+}
+
+JWPlaces *jw_places_of(JWComp *c, uint32_t i, int direct, uint32_t len)
+{
+    JWPlaces *p = NULL;
+    JWCode o;
+    char err[160];
+    uint32_t k, n;
+
+    c->notes = 1;
+    if (jw_compile(c, i, direct, &o, err, sizeof(err)) && (o.len == len || ((o.len + 15) & ~15u) == len)) {
+        const JGraph *g = c->g;
+
+        n = c->o->nmarks;
+        p = malloc(sizeof(*p) + n * sizeof(*p->v) + g->places.n * sizeof(*p->places));
+        if (p != NULL) {
+            p->bare = c->o->bare;
+            p->n = n;
+            p->places = (JWPlace *)(void *)&p->v[n];
+            for (k = 0; k < n; k++) {
+                const uint32_t node = c->o->marks[k].helper;
+
+                p->v[k].pos = c->o->marks[k].pos;
+                p->v[k].place = node < g->placeof.n ? g->placeof.v[node] : 0;
+            }
+            if (g->places.n != 0)
+                memcpy(p->places, g->places.v, g->places.n * sizeof(*p->places));
+        }
+    }
+    c->notes = 0;
+    return p;
 }
 
 /* Write the distance to its target into a call. */

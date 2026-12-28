@@ -8,6 +8,8 @@ typedef struct JSSite {
     JSValue name;           /* a string, or null */
     JSValue receiver;       /* `this`; uninitialized: not known */
     JSFunctionBytecode *bc; /* counted; NULL: a function that is not made of JS */
+    JSValue wasm;           /* of a function of WebAssembly: the address of its module, a string; else undefined */
+    uint32_t number;        /* its number in there. `key` is the byte its instruction is at, or 0 */
     uint32_t key;
     int line, col;          /* from 1; 0: unknown; LINE_UNRESOLVED */
     int promise_index;      /* of Promise.all and the like, else -1 */
@@ -42,6 +44,7 @@ static void js_site_free(JSRuntime *rt, JSSite *s)
     JS_FreeValueRT(rt, s->func);
     JS_FreeValueRT(rt, s->name);
     JS_FreeValueRT(rt, s->receiver);
+    JS_FreeValueRT(rt, s->wasm);
     if (s->bc)
         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, s->bc));
 }
@@ -358,7 +361,7 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
     JSFunctionBytecode *b;
 
     limit = max_int(0, min_int(limit, JS_MAX_SITES));
-    nb = limit == 0 ? 0 : regvm_fill_backtrace_frames(rt, bt, countof(bt));
+    nb = limit == 0 ? 0 : regvm_fill_backtrace_frames(rt, bt, countof(bt), true);
     if (filtered) {
         while (start < nb && !js_frame_runs(ctx, &bt[start], filter))
             start++;
@@ -386,6 +389,22 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
             continue;
         }
         count++;
+        s->wasm = JS_UNDEFINED;
+#if QJS_WASM && !QJS_JIT_TPL
+        if (bt[i].wasm) {
+            s->func = JS_UNDEFINED;
+            s->receiver = JS_UNINITIALIZED;
+            s->promise_index = -1;
+            js_wasm_bt_names(ctx, &bt[i], &s->name, &s->wasm);
+            if (JS_IsUndefined(s->wasm))
+                s->wasm = js_empty_string(rt);
+            s->number = js_wasm_bt_number(&bt[i]);
+            s->key = bt[i].wasm_at;
+            s->line = s->key != 0 ? 1 : 0;
+            s->col = s->key != 0 ? (int)s->key + 1 : 0;
+            continue;
+        }
+#endif
         s->func = js_dup(bt[i].func);
         s->receiver = js_dup(bt[i].receiver);
         if (bt[i].receiver_shape) {
@@ -461,6 +480,7 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
         if (!w.state && w.index < 0)
             continue;
         s = &esd->sites[count++];
+        s->wasm = JS_UNDEFINED;
         s->func = JS_UNDEFINED;
         s->receiver = JS_UNINITIALIZED;
         s->name = JS_NULL;
@@ -819,6 +839,16 @@ static void js_put_method(JSContext *ctx, DynBuf *d, const JSSite *s)
 
 static void js_put_site(JSContext *ctx, DynBuf *d, JSSite *s)
 {
+    if (JS_IsString(s->wasm)) {
+        const bool named = js_site_has_name(s);
+
+        if (named)
+            js_put_value(ctx, d, s->name), dbuf_putstr(d, " (");
+        js_put_wasm_place(ctx, d, s->wasm, s->number, s->key);
+        if (named)
+            dbuf_putc(d, ')');
+        return;
+    }
     js_site_infer(ctx, s);
     if (s->async)
         dbuf_putstr(d, "async ");
@@ -864,6 +894,7 @@ static JSValue js_new_site(JSContext *ctx, const JSSite *s)
     js_dup(s1->func);
     js_dup(s1->name);
     js_dup(s1->receiver);
+    js_dup(s1->wasm);
     if (s1->bc)
         js_dup(JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, s1->bc));
     JS_SetOpaqueInternal(obj, s1);
@@ -1748,7 +1779,7 @@ static void js_note_throw(JSContext *ctx)
     e->place_waits = false;
     if (JS_IsUninitialized(exc) || JS_IsUncatchableError(exc))
         return;
-    n = regvm_fill_backtrace_frames(rt, bt, countof(bt));
+    n = regvm_fill_backtrace_frames(rt, bt, countof(bt), false);
     for (i = 0; i < n; i++) {
         b = js_frame_code(&bt[i], &pc);
         if (b && b->script && pc >= 0)
@@ -2088,7 +2119,7 @@ static int js_give_frames(JSContext *ctx, JSErrorStackData *esd, QJSFrame **out)
         js_site_resolve(ctx, s);
         js_site_infer(ctx, s);
         f[i].function_name = js_site_has_name(s) ? js_dup(s->name) : JS_UNDEFINED;
-        f[i].script_name = script ? js_dup(script->name) : s->bc ? JS_AtomToString(ctx, s->bc->filename) : JS_UNDEFINED;
+        f[i].script_name = script ? js_dup(script->name) : s->bc ? JS_AtomToString(ctx, s->bc->filename) : js_dup(s->wasm);
         f[i].source_url = script ? js_dup(script->source_url) : JS_UNDEFINED;
         f[i].script_id = script ? script->id : 0;
         f[i].line = max_int(s->line, 0);
@@ -2096,7 +2127,7 @@ static int js_give_frames(JSContext *ctx, JSErrorStackData *esd, QJSFrame **out)
         f[i].is_eval = script && script->is_eval;
         f[i].is_constructor = s->constructor;
         f[i].is_user_code = script != NULL;
-        f[i].is_native = s->bc == NULL;
+        f[i].is_native = s->bc == NULL && !JS_IsString(s->wasm);
         f[i].is_async = s->async;
     }
     *out = f;
@@ -2214,18 +2245,22 @@ static JSValue js_callsite_get(JSContext *ctx, JSValueConst this_val, int argc, 
         if (script)
             return js_dup(script->name);
         if (!s->bc)
-            return JS_NULL;
+            return JS_IsString(s->wasm) ? js_dup(s->wasm) : JS_NULL;
         return JS_AtomToString(ctx, s->bc->filename);
     case JS_SITE_URL:
         if (script)
             return js_dup(js_shown_name(script));
-        return s->bc ? JS_AtomToString(ctx, s->bc->filename) : JS_NULL;
+        return s->bc ? JS_AtomToString(ctx, s->bc->filename) : JS_IsString(s->wasm) ? js_dup(s->wasm) : JS_NULL;
     case JS_SITE_FUNCTION:
+        if (JS_IsString(s->wasm))
+            return js_int32((int)s->number);
         return s->bc && !s->bc->is_strict_mode ? js_dup(s->func) : JS_UNDEFINED;
     case JS_SITE_NAME:
         js_site_infer(ctx, s);
         return js_site_has_name(s) ? js_dup(s->name) : JS_NULL;
     case JS_SITE_POSITION:
+        if (JS_IsString(s->wasm))
+            return s->key != 0 ? js_int32((int)s->key) : JS_NULL;
         if (!s->bc || (int)s->key < 0 || !(text = js_code_text(ctx, s->bc, s->key, &len, &pos)))
             return js_int32(0);
         return js_int32((int)js_utf16_units(text, pos));
@@ -2247,7 +2282,7 @@ static JSValue js_callsite_get(JSContext *ctx, JSValueConst this_val, int argc, 
     case JS_SITE_METHOD:
         if (s->constructor)
             return JS_NULL;
-        if (!s->bc && js_site_has_name(s))
+        if (!s->bc && !JS_IsString(s->wasm) && js_site_has_name(s))
             return js_dup(s->name);
         return js_site_method_name(ctx, s);
     case JS_SITE_THIS:
@@ -2294,6 +2329,7 @@ static const JSTextPair js_v8_texts[] = {
     { "invalid 'instanceof' right operand", "Right-hand side of 'instanceof' is not callable" },
     { "cannot convert symbol to string", "Cannot convert a Symbol value to a string" },
     { "cannot convert symbol to number", "Cannot convert a Symbol value to a number" },
+    { "cannot block in this thread", "Atomics.wait cannot be called in this context" },
     { "circular reference", "Converting circular structure to JSON" },
     { "empty array", "Reduce of empty array with no initial value" },
     { "invalid repeat count", "Invalid count value" },
@@ -3482,4 +3518,57 @@ static const char *js_typed_value(JSContext *ctx, JSValueConst v, char *buf, siz
     else
         snprintf(buf, size, "%s", type);
     return buf;
+}
+
+/* A method that takes one kind of object was called on another value. */
+static JSValue js_wrong_receiver(JSContext *ctx, const char *method, JSValueConst v)
+{
+    char buf[128];
+    const char *str = JS_IsString(v) ? JS_ToCString(ctx, v) : NULL;
+
+    while (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_PROXY && JS_VALUE_GET_OBJ(v)->u.proxy_data != NULL)
+        v = JS_VALUE_GET_OBJ(v)->u.proxy_data->target;
+    JS_ThrowTypeError(ctx, "Method %s called on incompatible receiver %s", method, str ? str : js_brief_value(ctx, v, buf, sizeof(buf)));
+    JS_FreeCString(ctx, str);
+    return JS_EXCEPTION;
+}
+
+/* As JS_ThrowError, with a text of any length */
+static void js_throw_text(JSContext *ctx, JSErrorEnum error_num, const char *text)
+{
+    const JSStackFrame *sf = ctx->rt->current_stack_frame;
+    JSValue obj = JS_MakeError2(ctx, error_num, !sf || JS_GetFunctionBytecode(sf->cur_func) == NULL, text);
+
+    if (!JS_IsException(obj))
+        JS_Throw(ctx, obj);
+}
+
+/* The pattern is not valid: the text shows it, however long it is. */
+static JSValue js_regexp_error(JSContext *ctx, JSValueConst pattern, int re_flags, const char *reason)
+{
+    static const struct { char name; int flag; } flags[] = { { 'd', LRE_FLAG_INDICES }, { 'g', LRE_FLAG_GLOBAL }, { 'i', LRE_FLAG_IGNORECASE },
+        { 'm', LRE_FLAG_MULTILINE }, { 's', LRE_FLAG_DOTALL }, { 'u', LRE_FLAG_UNICODE }, { 'v', LRE_FLAG_UNICODE_SETS }, { 'y', LRE_FLAG_STICKY } };
+    const char *str = JS_ToCString(ctx, pattern);
+    DynBuf d;
+    size_t i;
+
+    if (!str)
+        return JS_EXCEPTION;
+    js_dbuf_init(ctx, &d);
+    dbuf_printf(&d, "Invalid regular expression: /");
+    dbuf_putstr(&d, str);
+    dbuf_putc(&d, '/');
+    for (i = 0; i < countof(flags); i++)
+        if (re_flags & flags[i].flag)
+            dbuf_putc(&d, flags[i].name);
+    dbuf_putstr(&d, ": ");
+    dbuf_putstr(&d, reason);
+    dbuf_putc(&d, '\0');
+    JS_FreeCString(ctx, str);
+    if (dbuf_error(&d))
+        JS_ThrowOutOfMemory(ctx);
+    else
+        js_throw_text(ctx, JS_SYNTAX_ERROR, (const char *)d.buf);
+    dbuf_free(&d);
+    return JS_EXCEPTION;
 }

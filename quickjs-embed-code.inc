@@ -346,7 +346,7 @@ JSValue JS_GetScriptSource(JSContext *ctx, int script_id)
 static JSObject *js_running_frame(JSContext *ctx, JSValue *name, JSThrowPlace *place)
 {
     JSRegBtFrame bt[16];
-    int i, n = regvm_fill_backtrace_frames(ctx->rt, bt, countof(bt));
+    int i, n = regvm_fill_backtrace_frames(ctx->rt, bt, countof(bt), false);
 
     for (i = 0; i < n; i++) {
         JSFunctionBytecode *b = bt[i].bc ? bt[i].bc : js_code_of(bt[i].func);

@@ -147,7 +147,7 @@ typedef struct L {
     JJ_VEC(JSJitVObj) vobjs;
     JJ_VEC(uint64_t) consts;
     JJ_VEC(JSJitPatch) patches;
-    JJ_VEC(JReloc) marks;           /* debug builds */
+    JJ_VEC(JReloc) marks;           /* debug builds, and WebAssembly's notes */
     uint32_t pos;                   /* of the current node */
     uint32_t nchecks;               /* so far, for the stress mode */
     uint32_t *act, nact, actnext, actpos;   /* the values alive around the current node, and maybe some that no longer are */
@@ -2587,7 +2587,7 @@ static int keep_cold(L *l, LCold *c, const JNode *x, int here)
             keep_call(l, JH_K_STORE_SLOT, x->in, 2, x->aux >> 3 | JK_LAST, f);
             break;
         }
-        if ((x->aux & 7) != 0 || x->aux >> 3 >= JK_LAST || !keep_call(l, JH_K_STORE_SLOT, x->in, 2, x->aux >> 3, f))
+        if ((x->aux & 6) != 0 || x->aux >> 3 >= JK_LAST || !keep_call(l, JH_K_STORE_SLOT, x->in, 2, x->aux >> 3, f))
             return 0;
         break;
     case J_STORE_ELEM:
@@ -3015,7 +3015,7 @@ static void emit_cold(L *l, LCold *c)
         }
         parallel(l, m, nargs);
         if (x->op == J_STORE_SLOT)
-            ja_movi(A, arg_regs[3], x->aux);
+            ja_movi(A, arg_regs[3], x->aux & ~1u);
         ja_mov(A, arg_regs[0], JR_CTX);
         ja_call_helper(A, x->op == J_STORE_SLOT ? JH_STORE_SLOT : JH_STORE_ELEM);
         break;
@@ -3481,7 +3481,7 @@ static void spare_store(L *l, uint32_t n, uint32_t valn, int over, uint32_t slow
     JAsm *A = &l->A;
     const JJLayout *lay = l->lay;
     int elem = x->op == J_STORE_ELEM, a;
-    int32_t off = elem ? 0 : (int32_t)x->aux, v;
+    int32_t off = elem ? 0 : (int32_t)(x->aux & ~1u), v;
 
     if (!jj_is_const(jj_at(l->g, valn)) && (jj_at(l->g, valn)->type & JT_COUNTED)) {
         tag_of(l, JR_S0, gp(l, valn, JR_S0));
@@ -3525,7 +3525,7 @@ static void emit_store(L *l, uint32_t n)
     LCold *c;
 
     uint32_t kw, kaway;
-    int over = elem && x->aux != 0 && (!(jj_at(l->g, valn)->type & JT_COUNTED) || jj_at(l->g, valn)->op == J_CONST_I32);
+    int over = (x->aux & 1) != 0 && (!(jj_at(l->g, valn)->type & JT_COUNTED) || jj_at(l->g, valn)->op == J_CONST_I32);
 
     if ((l->small || l->few) && keep_here(l, n, -1, JN_NONE, JN_NONE, elem ? exit_label(l, n) : JN_NONE))
         return;
@@ -3543,15 +3543,23 @@ static void emit_store(L *l, uint32_t n)
     if (elem)
         PLACE(x->in[1], k);
 #undef PLACE
-    if (over && o >= 0 && v >= 0 && k >= 0) {
+    if (over && o >= 0 && v >= 0 && (!elem || k >= 0)) {
         /* a number over a number: nothing to count, and no hole */
         gp(l, x->in[0], o);
         gp(l, valn, v);
-        gp(l, x->in[1], k);
-        ja_testi(A, JSZ_16, o, lay->off_flags, lay->flags_event);
-        ja_jcc(A, JCC_NE, in);
-        ja_ld(A, JSZ_64, JR_S1, o, lay->off_arr_values);
-        ja_stx(A, JSZ_64, v, JR_S1, k);
+        if (elem)
+            gp(l, x->in[1], k);
+        if (elem || l->plain_obj != x->in[0]) {
+            ja_testi(A, JSZ_16, o, lay->off_flags, lay->flags_event);
+            ja_jcc(A, JCC_NE, in);
+            if (!elem)
+                l->plain_obj = x->in[0];
+        }
+        ja_ld(A, JSZ_64, JR_S1, o, elem ? lay->off_arr_values : lay->off_prop);
+        if (elem)
+            ja_stx(A, JSZ_64, v, JR_S1, k);
+        else
+            ja_st(A, JSZ_64, v, JR_S1, (int32_t)(x->aux & ~1u));
         ja_bind(A, back);
         return;
     }
@@ -3587,7 +3595,7 @@ static void emit_store(L *l, uint32_t n)
     if (elem)
         gp(l, x->in[1], k);
 #if JJ_X64
-    if ((elem || ((x->aux & 7) == 0 && x->aux >> 3 < JK_LAST)) && keep_word(l, x->in, elem ? 3 : 2, 0, &kw, &kaway))
+    if ((elem || ((x->aux & 6) == 0 && x->aux >> 3 < JK_LAST)) && keep_word(l, x->in, elem ? 3 : 2, 0, &kw, &kaway))
         l->colds.v[l->colds.n - 1].last = ja_label(A);
 #else
     (void)kw;
@@ -3601,7 +3609,7 @@ static void emit_store(L *l, uint32_t n)
         l->plain_obj = x->in[0];
     }
     ja_ld(A, JSZ_64, JR_S1, o, elem ? lay->off_arr_values : lay->off_prop);
-    counted_store(l, n, o, v, old, k, elem ? 0 : (int32_t)x->aux, in, valn, hole, c);
+    counted_store(l, n, o, v, old, k, elem ? 0 : (int32_t)(x->aux & ~1u), in, valn, hole, c);
     ja_bind(A, back);
 }
 
@@ -6250,6 +6258,26 @@ static uint32_t place_blocks(L *l, uint32_t *emit, uint32_t ne)
     return ne;
 }
 
+/* The code of a node starts here; JN_NONE: that of none. */
+static inline void mark_code(L *l, JJOutput *out, uint32_t node)
+{
+#if QJS_JIT_DEBUG || QJS_WASM
+    JReloc at = { l->A.len, node };
+    int on = 0;
+
+#if QJS_JIT_DEBUG
+    on = l->g->in->log != NULL;
+#endif
+#if QJS_WASM
+    on |= l->g->notes;
+#endif
+    if (unlikely(on) && jj_push(l->A.a, &l->marks, at))
+        out->marks = l->marks.v, out->nmarks = l->marks.n;
+#else
+    (void)l, (void)out, (void)node;
+#endif
+}
+
 int jj_lower(JGraph *g, JAlloc *al, JJOutput *out)
 {
     L *l = jj_alloc(g->a, sizeof(*l));
@@ -6402,12 +6430,7 @@ body:
         }
         ja_bind(A, l->blabel[emit[i]]);
         for (c = g->b.v[emit[i]].first; c != JN_NONE && !A->failed; c = jj_at(g, c)->next) {
-#if QJS_JIT_DEBUG
-            JReloc at = { A->len, c };
-
-            if (g->in->log != NULL && jj_push(A->a, &l->marks, at))
-                out->marks = l->marks.v, out->nmarks = l->marks.n;
-#endif
+            mark_code(l, out, c);
             if (l->skipto != JN_NONE) {
                 if (c == l->skipto)
                     l->skipto = JN_NONE;
@@ -6434,18 +6457,16 @@ body:
     for (i = 0; i < l->colds.n && !A->failed; i++) {
         if (l->colds.v[i].exit < k && exit_of[l->colds.v[i].exit] != 0)
             l->colds.v[i].exit = exit_for(l, l->exits.v[exit_of[l->colds.v[i].exit] - 1]);
-#if QJS_JIT_DEBUG
-        JReloc at = { A->len, l->colds.v[i].node };
-
-        if (g->in->log != NULL && jj_push(A->a, &l->marks, at))
-            out->marks = l->marks.v, out->nmarks = l->marks.n;
-#endif
+        mark_code(l, out, l->colds.v[i].node);
         emit_cold(l, &l->colds.v[i]);
         exits_here(l, 0);
     }
 #if QJS_WASM
-    if (g->wasm)
+    if (g->wasm) {
+        mark_code(l, out, JN_NONE);
         wasm_stubs(l);
+        out->bare = (uint8_t)l->bare;
+    }
 #endif
 
     pad(A);                             /* before the first stub, which the others follow at once */
@@ -6494,7 +6515,7 @@ fix:
     out->at_exits = ja_moved(A, out->at_exits);
     if (out->self_pos != JN_NONE)
         out->self_pos = ja_moved(A, out->self_pos);
-#if QJS_JIT_DEBUG
+#if QJS_JIT_DEBUG || QJS_WASM
     for (i = 0; i < l->marks.n; i++)
         l->marks.v[i].pos = ja_moved(A, l->marks.v[i].pos);
 #endif

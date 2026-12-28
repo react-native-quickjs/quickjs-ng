@@ -61,6 +61,8 @@ struct QJSJobQueue {
 #define JS_ATT_TERMINATE   2 /* a termination was asked for */
 #define JS_ATT_TERMINATING 4 /* it was raised, and has not ended */
 
+#define JS_STORE_KEPT_SIZES 16
+
 typedef struct JSEmbedRT {
     JSScript *magic; /* the lexer looks for such comments of it */
     int mistake_len;        /* JSThrowPlace.len of what the parser reported last */
@@ -129,5 +131,8 @@ typedef struct JSEmbedRT {
     size_t external_taken; /* by how much external memory has brought the next collection forward */
     int64_t buffer_bytes; /* in the stores that the engine made; malloc_size has them too */
     uint32_t hash_seed;
+    /* blocks of small stores that wait for the next buffer, by size: js_store_drop */
+    struct QJSStore *stores[JS_STORE_KEPT_SIZES];
+    uint16_t nstores[JS_STORE_KEPT_SIZES];
     const void *owner; /* the thread that may use the runtime: the address of its js_thread_mark */
 } JSEmbedRT;

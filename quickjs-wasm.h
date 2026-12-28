@@ -263,7 +263,9 @@ _Static_assert(offsetof(JWInstance, mem_near) == 16, "the assembler code in quic
 #define JW_TICKS_NONE   4096        /* one that is known to be over after so many is not counted, as whatever is around it is */
 
 enum { JWTR_UNREACHABLE, JWTR_MEMORY, JWTR_DIV_ZERO, JWTR_DIV_OVER, JWTR_FLOAT, JWTR_TABLE, JWTR_CALL, JWTR_STACK, JWTR_TABLE_ACCESS, JWTR_REM_ZERO, JWTR_NULL, JWTR_ARRAY, JWTR_CAST,
-    /* of what the engine does for the code */ JWTR_DATA_SEG, JWTR_ELEM_SEG, JWTR_RETHROW, JWTR_COUNT };
+    /* of what the engine does for the code */ JWTR_DATA_SEG, JWTR_ELEM_SEG, JWTR_RETHROW, JWTR_COUNT,
+    /* and with it: */ JWTR_BARE = 0x100,      /* the function has no frame */
+    JWTR_FAULT = 0x200 };                   /* the processor found it: nobody knows whether it has one */
 
 /* ---- code compiled beforehand (jit/wasmc.c writes it) ---- */
 #define JW_UNIT_MAGIC 0x314d5341574a5351ull     /* "QSJWASM1" */
@@ -364,6 +366,15 @@ typedef struct JWCode { const uint8_t *code; uint32_t len; const JWCall *calls; 
 /* Compile it. `direct`: calls inside the module are made straight to the function, and `calls` names them; else through its JWFunc. The result
    is valid until the next call. */
 int jw_compile(JWComp *c, uint32_t i, int direct, JWCode *out, char *err, size_t nerr);
+/* Which instruction each piece of a function's code is for: it is compiled once more, as nobody needs that before there is a backtrace. `len`: the
+   length its code has, or the room it takes; NULL if other code comes out, or without memory. From malloc. */
+typedef struct JWPlaces {
+    uint32_t n;
+    uint8_t bare;                               /* it has no frame */
+    struct JWPlace *places;
+    struct { uint32_t pos, place; } v[];        /* by the position in the code; the place in `places`, plus one, or 0 */
+} JWPlaces;
+JWPlaces *jw_places_of(JWComp *c, uint32_t i, int direct, uint32_t len);
 /* Compile all functions of the module into one block from malloc, each at offs[i]. */
 uint8_t *jw_compile_all(JWComp *c, uint32_t *offs, uint32_t *size, char *err, size_t nerr);
 

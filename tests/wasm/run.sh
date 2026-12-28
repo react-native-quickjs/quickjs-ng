@@ -12,7 +12,7 @@ bad=0
 fail() { echo "FAILED: $*"; bad=1; }
 
 for how in 0 1 2; do
-    for t in int float convert control interp simd tail exceptions memory memories memory64 bulk table globals calls refs frame places api invalid large typed; do
+    for t in int float convert control interp simd tail exceptions memory memories memory64 bulk table globals calls refs frame stack places api invalid large typed; do
         QJS_WASM_LAZY=$how "$qjs" "$dir/$t.js" || fail "$t (QJS_WASM_LAZY=$how)"
     done
     QJS_WASM_LAZY=$how "$qjs" "$dir/fuzz.js" 1 500 >"$work/fuzz$how" || fail "fuzz (QJS_WASM_LAZY=$how)"
@@ -29,7 +29,7 @@ cmp "$work/exn0" "$work/exn2" || fail "exn-fuzz: compiled and interpreted"
 cmp "$work/type0" "$work/type1" || fail "type-fuzz: compiled as a whole, and one by one"
 cmp "$work/type0" "$work/type2" || fail "type-fuzz: compiled and interpreted"
 # the code for a debugger, which keeps every value in its slot, gives them too
-for t in int float convert control interp simd tail exceptions memory memories memory64 bulk table globals calls refs frame places api invalid typed; do
+for t in int float convert control interp simd tail exceptions memory memories memory64 bulk table globals calls refs frame stack places api invalid typed; do
     QJS_WASM_LAZY=4 "$qjs" "$dir/$t.js" || fail "$t (QJS_WASM_LAZY=4)"
 done
 debugged() { how=$1 as=$2 t=$3; shift 3; QJS_WASM_LAZY=$how "$qjs" "$dir/$t.js" "$@" >>"$work/$as" || fail "$t $* (QJS_WASM_LAZY=$how)"; }

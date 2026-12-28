@@ -85,7 +85,7 @@ let long = plain(function (a) { return a; });
 for (let i = 0; i < LINKS; i++) long = plain(long.bind(null));
 either(() => long(1), 1);
 either(() => [1, 2].map(long).join(), "1,2");
-either(() => loop(() => long(1)), 1);
+either(() => loop(() => long(1), 150), 1);        // each goes over all links
 long = plain(function () { return 5; });
 for (let i = 0; i < LINKS; i++) long = plain(Function.prototype.call.bind(long));
 either(() => long(1), 5);

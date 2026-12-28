@@ -55,21 +55,22 @@ typedef struct JWRun {
     union JWSlot *fp;
     const union JWCell *pc;
 } JWRun;
+#endif
 
-/* While a CPU profile is taken: where a run of WebAssembly left its code for C. On the C stack, the innermost one first. */
+/* Where a run of WebAssembly left its code for C: for backtraces and CPU profiles. On the C stack, the innermost one first. */
 typedef struct JWOut {
     struct JWOut *prev;
-    const void *at;                 /* the frame of the C function it is in */
+    const void *at;                 /* the frame of the C function it is in; with JW_BRIEF see jw_out_of */
     JSStackFrame *sf;               /* the engine's frame that is next further out */
     void **fp;                      /* of compiled code: the frame of the function, */
-    const void *ret;                /* and an address in its code */
+    const void *ret;                /* and an address in its code, behind where it is; */
+    const void *bare;               /* the same of a function further in that has no frame, or NULL */
     struct JWInstance *in;          /* of the interpreter: as in JWRun, for all code; else NULL */
     union JWSlot *slots;
     const union JWCell *pc;
     JWFunc *over;                   /* a function that has just returned to JavaScript */
     bool host;                      /* it calls JavaScript */
 } JWOut;
-#endif
 
 /* Of a runtime. */
 #define JW_GUARD_EVERY 1024         /* calls from C, a power of 2 */
@@ -84,11 +85,12 @@ typedef struct JWStore {
     union JWSlot *cfp;
 #if JS_ENABLE_DEBUGGER
     JWRun *run;                     /* the innermost one */
+    bool stops_wait;                /* modules get code with stops as soon as nothing runs */
     JSClassID value_cls, view_cls, names_cls;   /* of what a debugger shows; 0 before it has shown something */
     struct JWEval *eval;            /* the evaluation that is about to start */
-    JWOut *out;
-    struct JWFound *found;          /* where addresses are, for profiles; NULL: not made yet */
 #endif
+    JWOut *out;
+    struct JWFound *found;          /* where addresses are; NULL: not made yet */
     struct JWTag *jstag;            /* of values JavaScript throws */
     uint8_t *top;                   /* where the outermost one is on the stack */
     uint32_t enters;                /* calls so far */
@@ -178,6 +180,8 @@ typedef struct JWOwner {
     JWMemUser *memu;
     JWTag **tags;
     uint8_t *dropped;               /* per segment: elements, then data */
+    union JWSlot *slots;            /* the frame, and what is behind the start of the instruction: see JW_HERE */
+    const union JWCell *pc;
     uint64_t *made;                 /* the values of JWModule.made, and */
     JSValue *madeh;                 /* what they need */
 #if JS_ENABLE_DEBUGGER
@@ -198,10 +202,13 @@ typedef struct JWCodes {
     uint32_t *offs_own;
     JWComp *comp;                   /* the main thread's */
     JWIFn **ifn, *ifns;             /* of the functions that were interpreted; a list of them */
-#if JS_ENABLE_DEBUGGER
     uint32_t *names;                /* jw_names */
+    char *url;                      /* jw_url */
+#if JS_ENABLE_DEBUGGER
+    struct JWCodes *older;          /* what the module had before it got code with stops: something may still name an address in it */
 #endif
 #if JW_COMPILER
+    JWPlaces **places;              /* jw_places; &jw_no_places: there are none */
     void **fn;                      /* NULL: nothing here is compiled */
     uint32_t *fnlen;
     uint8_t *ncalls;                /* how often it was interpreted */
@@ -238,15 +245,22 @@ static inline const JWType *jw_type_of(const JWFunc *f)
 {
     return jw_home(f)->own->ctx->rt->wasm->sigs[f->sig];
 }
-#if JS_ENABLE_DEBUGGER
-static void jw_out(JSRuntime *rt, JWOut *o, const void *at)
+static inline void jw_out(JSRuntime *rt, JWOut *o, const void *at)
 {
     o->at = at;
     o->sf = rt->current_stack_frame;
     o->prev = rt->wasm->out;
     rt->wasm->out = o;
 }
-#endif
+/* Compiled code calls JavaScript: `at` is the frame of the stub, which has the two addresses, plus this, and what follows `sf` is not set. */
+#define JW_BRIEF 1
+/* A record with everything set. */
+static inline JWOut jw_out_of(const JWOut *o)
+{
+    void **stub = (void **)((uintptr_t)o->at & ~(uintptr_t)JW_BRIEF);
+
+    return (uintptr_t)o->at & JW_BRIEF ? (JWOut){ .prev = o->prev, .at = stub, .sf = o->sf, .fp = stub[0], .ret = stub[1], .host = true } : *o;
+}
 /* The function a reference names: never the copy an importing instance has. */
 static inline JWFunc *jw_origin(JWFunc *f) { return f->idx & JWF_COPY ? (JWFunc *)f->link : f; }
 
@@ -279,7 +293,9 @@ static JSValue __attribute__((format(printf, 3, 4))) jw_throw(JSContext *ctx, in
 
 /* ---- between C and compiled code ---- */
 
-static __attribute__((used, noinline, noreturn)) void jw_trap(JWInstance *in, uint32_t kind);
+static __attribute__((used, noinline, noreturn)) void jw_trap_at(JWInstance *in, uint32_t kind, const void *at, void **fp, const void *ret);
+/* In a function that compiled code has called. */
+#define jw_trap(in, kind) jw_trap_at(in, kind, __builtin_return_address(0), ((void **)__builtin_frame_address(0))[0], NULL)
 static __attribute__((used, noinline)) void jw_poll(JWInstance *in);
 #if JS_ENABLE_DEBUGGER
 static __attribute__((noinline)) void jw_prof_over(JSContext *ctx, JWFunc *f);
@@ -327,10 +343,12 @@ static __attribute__((naked, noinline, noreturn)) void js_wasm_unwind(void *sp)
         "movq %rdi, %rsp\n\txorl %eax, %eax\n\t"
         "popq %rcx\n\tpopq %r15\n\tpopq %r14\n\tpopq %r13\n\tpopq %r12\n\tpopq %rbx\n\tpopq %rbp\n\tretq");
 }
-/* Jumped to: the kind is in the first scratch register. */
+/* Jumped to: the kind is in the first scratch register, and what a call has left on the stack says where the trap was. Behind that is the way back
+   of a function without a frame. */
 static __attribute__((naked, noinline)) void js_wasm_trap(void)
 {
-    __asm__ volatile("movq %%r15, %%rdi\n\tmovl %%r11d, %%esi\n\tandq $-16, %%rsp\n\tcallq %P0\n\tud2" :: "i"(jw_trap));
+    __asm__ volatile("movq %%r15, %%rdi\n\tmovl %%r11d, %%esi\n\tmovq (%%rsp), %%rdx\n\tmovq %%rbp, %%rcx\n\tmovq 8(%%rsp), %%r8\n\t"
+        "andq $-16, %%rsp\n\tcallq %P0\n\tud2" :: "i"(jw_trap_at));
 }
 /* Changes only the scratch registers. */
 static __attribute__((naked, noinline)) void js_wasm_poll(void)
@@ -421,9 +439,10 @@ static __attribute__((naked, noinline, noreturn)) void js_wasm_unwind(void *sp)
         "ldp d8, d9, [sp, #96]\n\tldp d10, d11, [sp, #112]\n\tldp d12, d13, [sp, #128]\n\tldp d14, d15, [sp, #144]\n\t"
         "ldp x29, x30, [sp], #176\n\tret");
 }
+/* The link register says where the trap was; a function without a frame has its own way back in x9. */
 static __attribute__((naked, noinline)) void js_wasm_trap(void)
 {
-    __asm__ volatile("mov x0, x23\n\tmov w1, w16\n\tbl %0\n\tbrk #1" :: "S"(jw_trap));
+    __asm__ volatile("mov x0, x23\n\tmov w1, w16\n\tmov x2, x30\n\tmov x3, x29\n\tmov x4, x9\n\tbl %0\n\tbrk #1" :: "S"(jw_trap_at));
 }
 static __attribute__((naked, noinline)) void js_wasm_poll(void)
 {
@@ -536,10 +555,8 @@ static __attribute__((noreturn)) SS_NO_ASAN void jw_raise(JSRuntime *rt, void **
         js_wasm_unwind(st->sp);
     for (; (uintptr_t)f < (uintptr_t)end; f = f[0])
         if ((pad = jw_pad(f[1])) != NULL) {
-#if JS_ENABLE_DEBUGGER
-            while (unlikely(st->out != NULL) && (uintptr_t)st->out->at < (uintptr_t)f[0])
+            while (st->out != NULL && (uintptr_t)st->out->at < (uintptr_t)f[0])
                 st->out = st->out->prev;
-#endif
             js_wasm_land(f[0], pad);
         }
     js_wasm_unwind(end);
@@ -551,7 +568,7 @@ static void jw_tell_thrown(JSContext *ctx);
 #define jw_tell_thrown(ctx) ((void)0)
 #endif
 
-static void jw_trap(JWInstance *in, uint32_t kind)
+static __attribute__((noreturn)) void jw_trap_now(JWInstance *in, uint32_t kind)
 {
     static const char *const text[JWTR_COUNT] = {
         [JWTR_UNREACHABLE] = "unreachable",
@@ -579,6 +596,28 @@ static void jw_trap(JWInstance *in, uint32_t kind)
     js_wasm_set_trap(ctx->rt->current_exception);
     jw_tell_thrown(ctx);
     jw_unwind(ctx->rt);
+}
+
+static const JWModule *jw_code_at(JWStore *st, const void *at, uint32_t *i, uint32_t *off, uint32_t *len);
+static int jw_is_bare(JSRuntime *rt, const void *at);
+/* `at` is behind the place in the code, `fp` the frame of the function; of one that has none that of its caller, to which it returns at `ret`. */
+static void jw_trap_at(JWInstance *in, uint32_t kind, const void *at, void **fp, const void *ret)
+{
+    JSRuntime *rt = in->own->ctx->rt;
+    const int bare = kind & JWTR_FAULT ? jw_is_bare(rt, at) : (kind & JWTR_BARE) != 0;
+    JWOut o = { .fp = fp, .ret = at };
+    uint32_t i, off, len;
+
+    if (jw_code_at(rt->wasm, at, &i, &off, &len) == NULL)
+        o = (JWOut){ .in = in, .slots = in->own->slots, .pc = in->own->pc };
+    else if (bare != 0) {
+        o.bare = at;
+        o.ret = ret;
+        if (bare < 0)
+            o.fp = NULL;                    /* what called it is not known */
+    }
+    jw_out(rt, &o, __builtin_frame_address(0));
+    jw_trap_now(in, kind & 0xff);
 }
 
 /* ---- accesses outside a memory ---- */
@@ -650,18 +689,24 @@ static int jw_in_span(uintptr_t pc)
 #define JW_UC_PC(u)     ((u)->uc_mcontext->__ss.__rip)
 #define JW_UC_CTX(u)    ((u)->uc_mcontext->__ss.__r15)
 #define JW_UC_KIND(u)   ((u)->uc_mcontext->__ss.__r11)
+#define JW_UC_SP(u)     ((u)->uc_mcontext->__ss.__rsp)
 #elif defined(__APPLE__)
 #define JW_UC_PC(u)     ((u)->uc_mcontext->__ss.__pc)
 #define JW_UC_CTX(u)    ((u)->uc_mcontext->__ss.__x[23])
 #define JW_UC_KIND(u)   ((u)->uc_mcontext->__ss.__x[16])
+#define JW_UC_LR(u)     ((u)->uc_mcontext->__ss.__lr)
+#define JW_UC_X9(u)     ((u)->uc_mcontext->__ss.__x[9])
 #elif JJ_X64
 #define JW_UC_PC(u)     ((u)->uc_mcontext.gregs[REG_RIP])
 #define JW_UC_CTX(u)    ((u)->uc_mcontext.gregs[REG_R15])
 #define JW_UC_KIND(u)   ((u)->uc_mcontext.gregs[REG_R11])
+#define JW_UC_SP(u)     ((u)->uc_mcontext.gregs[REG_RSP])
 #else
 #define JW_UC_PC(u)     ((u)->uc_mcontext.pc)
 #define JW_UC_CTX(u)    ((u)->uc_mcontext.regs[23])
 #define JW_UC_KIND(u)   ((u)->uc_mcontext.regs[16])
+#define JW_UC_LR(u)     ((u)->uc_mcontext.regs[30])
+#define JW_UC_X9(u)     ((u)->uc_mcontext.regs[9])
 #endif
 
 /* A trap of WebAssembly: the thread goes on at the stub for traps when the handler returns. */
@@ -675,7 +720,15 @@ static int jw_fault_ours(siginfo_t *si, void *context)
     in = (const JWInstance *)(uintptr_t)JW_UC_CTX(u);
     if ((uintptr_t)si->si_addr + JW_GUARD_FRONT - (uintptr_t)in->mem_base >= JW_GUARD_SIZE + JW_GUARD_FRONT)
         return 0;
-    JW_UC_KIND(u) = JWTR_MEMORY;
+    JW_UC_KIND(u) = JWTR_MEMORY | JWTR_FAULT;
+    /* as if the instruction were a call */
+#if JJ_X64
+    JW_UC_SP(u) -= 8;
+    *(uint64_t *)(uintptr_t)JW_UC_SP(u) = (uint64_t)JW_UC_PC(u) + 1;
+#else
+    JW_UC_X9(u) = JW_UC_LR(u);
+    JW_UC_LR(u) = JW_UC_PC(u) + 1;
+#endif
     JW_UC_PC(u) = (uintptr_t)js_wasm_trap;
     return 1;
 }
@@ -1240,8 +1293,8 @@ static JSValue jw_call(JSContext *ctx, JWFunc *f, const uint64_t *a)
     union JWSlot *top = st->ftop;
 #if JS_ENABLE_DEBUGGER
     JWRun *run = st->run;
-    JWOut *out = st->out;
 #endif
+    JWOut *out = st->out;
     JSValue ret = JS_EXCEPTION, h;
     uint32_t i, n = 0;
     JWRegs r;
@@ -1249,6 +1302,10 @@ static JSValue jw_call(JSContext *ctx, JWFunc *f, const uint64_t *a)
 
     if (js_check_stack_overflow(rt, JW_STACK_MARGIN + 16 * t->np + 1024))
         return JS_ThrowStackOverflow(ctx);
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(st->stops_wait) && st->depth == 0)
+        js_wasm_give_stops(rt);
+#endif
     if (t->np > JW_ARGS) {
         stk = js_malloc(ctx, t->np * sizeof(*stk));
         if (stk == NULL)
@@ -1282,9 +1339,9 @@ static JSValue jw_call(JSContext *ctx, JWFunc *f, const uint64_t *a)
     st->csp = cprev;
     st->from = from;
     st->ftop = top != NULL ? top : st->frames;
+    st->out = out;
 #if JS_ENABLE_DEBUGGER
     st->run = run;
-    st->out = out;
     if (unlikely(rt->prof_cpu))
         jw_prof_over(ctx, f);
 #endif
@@ -1387,7 +1444,8 @@ static int jw_host_results(JSContext *ctx, const JWType *t, JSValueConst res, ui
     return 0;
 }
 
-/* Call a function of JavaScript. Returns the size of the arguments on the stack, or JW_FAILED with an exception. */
+/* Call a function of JavaScript. In front of `stk` is the frame of the stub. Returns the size of the arguments on the stack, or
+   JW_FAILED with an exception. */
 #define JW_FAILED UINT64_MAX
 static uint64_t jw_host_call(JWFunc *f, JWRegs *r, const uint64_t *stk)
 {
@@ -1402,7 +1460,9 @@ static uint64_t jw_host_call(JWFunc *f, JWRegs *r, const uint64_t *stk)
     uint64_t w_small[JW_ARGS], *w = w_small;
     uint32_t i, g = 0, d = 0, n = 0, room = t->np > t->nr ? t->np : t->nr, made = 0;
     int ok = 0;
+    JWOut o;
 
+    jw_out(rt, &o, (const char *)(stk - 2) + JW_BRIEF);
 #if JW_TEST_ENV && JS_ENABLE_DEBUGGER
     if (jw_test_mode() >= 4)
         jw_test_walk(rt, NULL);
@@ -1411,12 +1471,12 @@ static uint64_t jw_host_call(JWFunc *f, JWRegs *r, const uint64_t *stk)
         jw_sweep(rt);
     if (t->vec) {
         jw_no_vector(ctx);
-        return JW_FAILED;
+        goto done;
     }
     if (room > JW_ARGS) {
         a = js_malloc(ctx, room * (sizeof(*a) + sizeof(*w)));
         if (a == NULL)
-            return JW_FAILED;
+            goto done;
         w = (uint64_t *)(void *)(a + room);
     }
     for (; made < t->np; made++) {
@@ -1465,21 +1525,30 @@ done:
     JS_FreeValue(ctx, list);
     if (a != small)
         js_free(ctx, a);
+    st->out = o.prev;
     return ok ? 8 * (uint64_t)((n + 1) & ~1u) : JW_FAILED;
 }
 #if JS_ENABLE_DEBUGGER
-static __attribute__((noinline)) uint64_t jw_prof_host_out(JWFunc *f, JWRegs *r, const uint64_t *stk);
-#define JW_HOST_OUT(f, r, stk) (unlikely(jw_home(f)->own->ctx->rt->prof_cpu) ? jw_prof_host_out(f, r, stk) : jw_host_call(f, r, stk))
-#else
-#define JW_HOST_OUT(f, r, stk) jw_host_call(f, r, stk)
+static __attribute__((noinline)) uint64_t jw_prof_host(JWFunc *f, JWRegs *r, const uint64_t *stk, JWOut *o);
 #endif
 /* The same from compiled code. */
 static uint64_t jw_host(JWFunc *f, JWRegs *r, const uint64_t *stk)
 {
-    uint64_t n = JW_HOST_OUT(f, r, stk);
+    void **stub = (void **)(uintptr_t)stk - 2;
+    uint64_t n;
 
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(jw_home(f)->own->ctx->rt->prof_cpu)) {
+        JWOut o = { .fp = stub[0], .ret = stub[1] };
+
+        jw_out(jw_home(f)->own->ctx->rt, &o, stub);
+        n = jw_prof_host(f, r, stk, &o);
+        jw_home(f)->own->ctx->rt->wasm->out = o.prev;
+    } else
+#endif
+        n = jw_host_call(f, r, stk);
     if (n == JW_FAILED)
-        jw_raise(jw_home(f)->own->ctx->rt, (void **)(uintptr_t)stk - 2);
+        jw_raise(jw_home(f)->own->ctx->rt, stub);
     return n;
 }
 
@@ -1557,7 +1626,7 @@ static const JWSaved *jw_saved(const JWModule *m)
 static JSJitMem *jw_code_memory(JWStore *st)
 {
     if (st->code == NULL && !st->code_failed) {
-        st->code = js_jit_mem_new(JW_MEM_CODE, (const void *)(uintptr_t)jw_trap);
+        st->code = js_jit_mem_new(JW_MEM_CODE, (const void *)(uintptr_t)jw_trap_at);
         st->code_failed = st->code == NULL;
 #if QJS_WASM_GUARD
         if (st->code != NULL) {
@@ -1931,59 +2000,80 @@ oom:
 }
 
 static void jw_ifn_free(JWIFn *f);
+static JWPlaces jw_no_places;
+#if JW_COMPILER
+/* Nobody compiles for the module any more in the background. */
+static void jw_thread_end(JWCodes *c)
+{
+    if (!c->threaded)
+        return;
+    pthread_mutex_lock(&c->lock);
+    c->quit = 1;
+    pthread_mutex_unlock(&c->lock);
+    pthread_join(c->thread, NULL);
+    c->threaded = 0;
+}
+#endif
+
+static void jw_codes_free(JSRuntime *rt, const JWModule *m, JWCodes *c)
+{
+    uint32_t n = m->nfuncs - m->nimpf, i;
+#if JW_COMPILER
+    JWStore *st = rt->wasm;
+
+    jw_thread_end(c);
+    if (c->locks) {
+        pthread_mutex_destroy(&c->lock);
+        pthread_cond_destroy(&c->done);
+        jw_cache_job_end(&c->job);
+    }
+    if (c->map != NULL)
+        munmap(c->map, c->maplen);
+    if (c->block != NULL)
+        js_jit_mem_free(st->code, c->block, c->size);
+    for (i = 0; c->locks && i < n; i++) {
+        if (c->fn[i] != NULL)
+            js_jit_mem_free(st->code, c->fn[i], c->fnlen[i]);
+        free(c->wait[i]);
+    }
+    free(c->fn);
+    free(c->fnlen);
+    for (i = 0; c->places != NULL && i < n; i++)
+        if (c->places[i] != &jw_no_places)
+            free(c->places[i]);
+    free(c->places);
+    free(c->state);
+    free(c->ncalls);
+    free(c->wait);
+    free(c->waitlen);
+#else
+    (void)rt;
+#endif
+    free(c->names);
+    free(c->url);
+    for (i = 0; c->ifn != NULL && i < n; i++)
+        jw_ifn_free(c->ifn[i]);
+    free(c->ifn);
+    jw_comp_free(c->comp);
+    free(c->offs_own);
+    free(c);
+}
+
 static void jw_module_put(JSRuntime *rt, JWModule *m)
 {
-    JWCodes *c = m->code;
-
-    if (m->refs == 1 && c != NULL) {
-        uint32_t n = m->nfuncs - m->nimpf, i;
-#if JW_COMPILER
-        JWStore *st = rt->wasm;
-
-        if (c->threaded) {
-            pthread_mutex_lock(&c->lock);
-            c->quit = 1;
-            pthread_mutex_unlock(&c->lock);
-            pthread_join(c->thread, NULL);
-        }
-        if (c->locks) {
-            pthread_mutex_destroy(&c->lock);
-            pthread_cond_destroy(&c->done);
-        }
-        if (c->locks)
-            jw_cache_job_end(&c->job);
-        if (c->map != NULL)
-            munmap(c->map, c->maplen);
-        if (c->block != NULL)
-            js_jit_mem_free(st->code, c->block, c->size);
-        for (i = 0; c->locks && i < n; i++) {
-            if (c->fn[i] != NULL)
-                js_jit_mem_free(st->code, c->fn[i], c->fnlen[i]);
-            free(c->wait[i]);
-        }
-        free(c->fn);
-        free(c->fnlen);
-        free(c->state);
-        free(c->ncalls);
-        free(c->wait);
-        free(c->waitlen);
-#else
-        (void)rt;
-#endif
+    if (m->refs == 1 && m->code != NULL) {
 #if JS_ENABLE_DEBUGGER
-        free(c->names);
+        JWCodes *older = ((JWCodes *)m->code)->older;
+
+        if (older != NULL)
+            jw_codes_free(rt, m, older);
+#endif
         /* other code may come to where this was */
         if (rt->wasm != NULL && rt->wasm->found != NULL) {
             free(rt->wasm->found);
             rt->wasm->found = NULL;
         }
-#endif
-        for (i = 0; c->ifn != NULL && i < n; i++)
-            jw_ifn_free(c->ifn[i]);
-        free(c->ifn);
-        jw_comp_free(c->comp);
-        free(c->offs_own);
-        free(c);
+        jw_codes_free(rt, m, m->code);
         m->code = NULL;
     }
 #if QJS_EMBED
@@ -2054,10 +2144,29 @@ static void jw_tell_module(JSContext *ctx, JWModule *m)
 {
     JSRuntime *rt = ctx->rt;
     uint32_t known = 0;
-    const JSDebugScript info = { .id = ++rt->next_script, .ctx = ctx, .filename = "", .line = 1, .col = 1, .wasm = m->bytes, .wasm_len = m->len, .wasm_stops = m->stops, .known_as = &known };
+    /* a debugger that comes later can be told once more */
+    const JSDebugScript info = { .id = m->script != 0 ? m->script : ++rt->next_script, .ctx = ctx, .filename = "", .line = 1, .col = 1, .wasm = m->bytes, .wasm_len = m->len, .wasm_stops = true, .known_as = &known };
 
     rt->debug_script(&info, rt->debug_script_opaque);
     m->script = known != 0 ? known : info.id;
+}
+#endif
+
+#if JS_ENABLE_DEBUGGER
+/* Tells of the modules with an instance. */
+static void js_wasm_list_older(JSContext *ctx, JSDebugScriptFunc *cb, void *opaque)
+{
+    JWStore *st = ctx->rt->wasm;
+    struct list_head *el;
+
+    if (st == NULL || ctx->rt->debug_script != cb || ctx->rt->debug_script_opaque != opaque)
+        return;
+    list_for_each(el, &st->owners) {
+        const JWOwner *own = list_entry(el, JWOwner, link);
+
+        if (own->ctx == ctx)
+            jw_tell_module(ctx, own->m);
+    }
 }
 #endif
 
@@ -2725,6 +2834,7 @@ static const void *const jw_helpers[JWH_COUNT] = {
 };
 
 #include "quickjs-wasm-interp.inc"
+#include "quickjs-wasm-stack.inc"
 #if JS_ENABLE_DEBUGGER
 static void js_wasm_debug_names_free(JSRuntime *rt, JWOwner *own);
 #include "quickjs-wasm-prof.inc"
@@ -3371,12 +3481,25 @@ static void js_wasm_set_limit(JSRuntime *rt)
             list_entry(el, JWOwner, link)->in->stack_limit = jw_stack_limit(rt);
 }
 
+/* The compiled code of the module's own function `i`, or NULL if there is none yet */
+static const void *jw_there(const JWModule *m, uint32_t i)
+{
+    const JWCodes *c = m->code;
+
+    if (c->base != NULL && c->offs[i] != JW_NO_CODE)
+        return c->base + c->offs[i];
+#if JW_COMPILER
+    if (c->fn != NULL)
+        return c->fn[i];
+#endif
+    return NULL;
+}
+
 /* The head of an instance, its functions and the numbers of its types. */
 static int jw_fill(JSContext *ctx, JWInstance *in)
 {
     JSRuntime *rt = ctx->rt;
     JWModule *m = in->own->m;
-    const JWCodes *c = m->code;
     uint32_t i;
 
     in->stack_limit = jw_stack_limit(rt);
@@ -3394,15 +3517,9 @@ static int jw_fill(JSContext *ctx, JWInstance *in)
         f->sig = m->sigs[m->ftype[i]];
         f->inst = in;
         if (i >= m->nimpf) {
-            const uint8_t *p = NULL;
+            const void *p = jw_there(m, i - m->nimpf);
 
-            if (c->base != NULL && c->offs[i - m->nimpf] != JW_NO_CODE)
-                p = c->base + c->offs[i - m->nimpf];
-#if JW_COMPILER
-            else if (c->fn != NULL)
-                p = c->fn[i - m->nimpf];
-#endif
-            f->code = p != NULL ? (const void *)p : (const void *)js_wasm_lazy;
+            f->code = p != NULL ? p : (const void *)js_wasm_lazy;
         } else if ((o = jw_exported(ctx, in->own->imps[i])) != NULL) {
             f->code = o->code;
             f->inst = o->inst;
@@ -3416,6 +3533,84 @@ static int jw_fill(JSContext *ctx, JWInstance *in)
     }
     return 0;
 }
+
+#if JS_ENABLE_DEBUGGER
+/* The module gets code that can stop as long as a debugger is there (rt->debug_wasm), else the other kind. None of its functions runs. */
+static void jw_stops_for(JSRuntime *rt, JWModule *m)
+{
+    const bool had = m->stops;
+    JWCodes *old = m->code;
+
+    if (had == rt->debug_wasm || old == NULL || m->script == 0)
+        return;
+#if JW_COMPILER
+    jw_thread_end(old);
+#endif
+    if (old->older != NULL) {
+        /* it had such code before */
+        JWCodes *c = old->older;
+
+        old->older = NULL;
+        c->older = old;
+        m->code = c;
+        m->stops = !had;
+        return;
+    }
+    if (jw_prepare(rt, m, 0)) {
+        ((JWCodes *)m->code)->older = old;
+        return;
+    }
+    /* there is no memory: it goes on as it was */
+    if (m->code != NULL)
+        jw_codes_free(rt, m, m->code);
+    m->code = old;
+    m->stops = had;
+    m->err[0] = 0;
+}
+
+/* A debugger is there from now on: the modules that were made before it can stop too, but not while something runs in one of them, as that would
+   come back to code that says nothing of its frames. Or it has gone: they are compiled again. */
+static void js_wasm_give_stops(JSRuntime *rt)
+{
+    JWStore *st = rt->wasm;
+    struct list_head *el;
+    uint32_t i;
+
+    if (st == NULL)
+        return;
+    st->stops_wait = st->depth != 0;
+    if (st->stops_wait)
+        return;
+    list_for_each(el, &st->owners)
+        jw_stops_for(rt, list_entry(el, JWOwner, link)->m);
+    list_for_each(el, &st->owners) {
+        JWOwner *own = list_entry(el, JWOwner, link);
+
+        for (i = 0; i < own->m->nfuncs; i++) {
+            JWFunc *f = jw_func(own->in, i);
+
+            if (f->inst != NULL && !(f->idx & JWF_HOST) && jw_home(jw_origin(f))->own->m->script != 0) {
+                const JWFunc *o = jw_origin(f);
+                const JWModule *of = jw_home(o)->own->m;
+                const void *p = jw_there(of, (o->idx & JWF_IDX) - of->nimpf);
+
+                f->code = p != NULL ? p : (const void *)js_wasm_lazy;
+            }
+        }
+    }
+    /* now that each function has its new address */
+    list_for_each(el, &st->owners) {
+        JWOwner *own = list_entry(el, JWOwner, link);
+
+        for (i = own->m->nimpt; i < own->m->ntables; i++) {
+            JWTable *t = own->tabu[i].t;
+
+            for (uint32_t k = 0; t != NULL && k < t->pairs; k++)
+                jw_set_pair(t, k, (JWFunc *)(uintptr_t)t->v[k]);
+        }
+    }
+}
+#endif
 
 /* The memory, the tables and the globals; the imported ones are in place already. */
 static int jw_make_parts(JSContext *ctx, JWInstance *in)
@@ -3814,6 +4009,21 @@ static JSValue jw_instantiate(JSContext *ctx, JWModule *m, JSValueConst imports,
     if (jw_sigs(rt, m))
         return JS_ThrowOutOfMemory(ctx);
     m->refs++;                      /* the getters below may let go of everything else that has it */
+#if JS_ENABLE_DEBUGGER
+    /* one that is older than the debugger */
+    if (unlikely(rt->debug_script != NULL) && (m->script == 0 || rt->kept_scripts != NULL))
+        jw_tell_module(ctx, m);
+    /* a module that had no instance when the others got other code */
+    if (unlikely(m->stops != rt->debug_wasm) && m->script != 0) {
+        struct list_head *el;
+        bool has = false;
+
+        list_for_each(el, &rt->wasm->owners)
+            has |= list_entry(el, JWOwner, link)->m == m;
+        if (!has)
+            jw_stops_for(rt, m);
+    }
+#endif
     vals = jw_values(ctx, m->nimports);
     if (vals == NULL)
         goto done;

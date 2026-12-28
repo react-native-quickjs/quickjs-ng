@@ -29,7 +29,7 @@ static void update_armed(QJSCDPAgent *agent) {
                     agent->pause_next || agent->pause_task || agent->waits_for ||
                     agent->ninstrumented || agent->restarting || agent->pause_async || agent->to_place.script);
   for (int i = 0; i < agent->ncontexts; i++)
-    JS_SetDebugTraceArmed(agent->contexts[i]->ctx, armed);
+    JS_SetDebugTraceArmed(agent->contexts[i]->ctx, armed && agent->tracing);
 }
 
 /* ---- scripts ---- */
@@ -234,21 +234,21 @@ static void script_place(const Script *k, int64_t offset, int *line, int *col) {
   while (start < at) *col += next_char(&start, at) >= 0x10000 ? 2 : 1;
 }
 
-static void take_stops(Script *k, const JSDebugStop *stops, int n) {
-  if (n <= 0 || !(k->stops = malloc(sizeof(*stops) * (size_t)n))) return;
-  int m = 0;
-  for (int i = 0; i < n; i++) {
-    JSDebugStop *last = m ? &k->stops[m - 1] : NULL;
+static void keep_stops(Script *k, const JSDebugStop *stops, int n) {
+  free(k->stops);
+  k->nstops = 0;
+  k->stops = n > 0 ? malloc(sizeof(*stops) * (size_t)n) : NULL;
+  for (int i = 0; k->stops && i < n; i++) {
+    JSDebugStop *last = k->nstops ? &k->stops[k->nstops - 1] : NULL;
     if (last && last->line == stops[i].line && last->col == stops[i].col &&
         last->func_line == stops[i].func_line &&
         last->func_col == stops[i].func_col) {
       /* one place for the frontend: the call at the start of a statement */
       if (last->kind == 0) last->kind = stops[i].kind;
     } else {
-      k->stops[m++] = stops[i];
+      k->stops[k->nstops++] = stops[i];
     }
   }
-  k->nstops = m;
 }
 
 /* Where the program can stop in the script, in the order of its text. What the
@@ -277,12 +277,20 @@ static void need_stops(QJSCDPAgent *agent, Script *k) {
     agent->quiet--;
     if (had) JS_Throw(ctx, outer);
     if (added >= 0) {
-      take_stops(k, stops, added);
+      keep_stops(k, stops, added);
       js_free(ctx, stops);
       return;
     }
   }
 #endif
+  if (k->older && JS_KeepsScripts(agent->rt)) {
+    agent->quiet++;
+    const int n = JS_AddDebugStops(ctx, k->id, &stops);
+    agent->quiet--;
+    keep_stops(k, stops, n);
+    js_free(ctx, stops);
+    return;
+  }
   if (!k->fresh && !k->module && k->source) {
     /* an exception of the program's can be on its way */
     const bool had = JS_HasException(ctx);
@@ -309,9 +317,17 @@ static void need_stops(QJSCDPAgent *agent, Script *k) {
     if (had) JS_Throw(ctx, outer);
   }
   const int n = JS_GetDebugStops(ctx, id, &stops);
-  take_stops(k, stops, n);
+  if (n > 0) keep_stops(k, stops, n);
   js_free(ctx, stops);
   JS_FreeValue(ctx, again);
+}
+
+/* The program is to stop wherever it goes next. */
+static void need_all_stops(QJSCDPAgent *agent, int group) {
+  for (int i = 0; i < agent->nscripts; i++) {
+    Script *k = agent->scripts[i];
+    if (k->older && k->group == group) need_stops(agent, k);
+  }
 }
 
 /* The first place at or behind it where the program can stop, in the innermost
@@ -679,6 +695,40 @@ static bool on_known_wasm(QJSCDPAgent *agent, const Context *c, const JSDebugScr
   return false;
 }
 
+static void script_lives(uint32_t id, void *opaque) {
+  Script *k = script_by_id(opaque, id);
+  if (k) k->alive = true;
+}
+
+/* Looks which scripts have no function any more. The oldest of those go when their texts are more than what a frontend wants to keep. */
+static void forget_scripts(QJSCDPAgent *agent) {
+  double limit = -1, size = 0;
+  int n = 0;
+  agent->new_text = 0;
+  for (int i = 0; i < agent->nscripts; i++) agent->scripts[i]->alive = false;
+  JS_GetDebugLiveScripts(agent->rt, script_lives, agent);
+  for (int i = 0; i < agent->nscripts; i++) {
+    Script *k = agent->scripts[i];
+    /* of the others the engine does not know which are left */
+    k->collected = !k->alive && !k->wasm && !k->bytecode && !k->fresh && !k->older && k->id < FIRST_TOLD_SCRIPT;
+    if (k->collected) size += k->units * 2.0;
+  }
+  for (const Session *s = agent->sessions; s; s = s->next)
+    if (!s->dead && s->debugger_enabled && s->cache_size > limit) limit = s->cache_size;
+  if (limit < 0) return;
+  for (int i = 0; i < agent->nscripts; i++) {
+    Script *k = agent->scripts[i];
+    if (k->collected && size > limit) {
+      size -= k->units * 2.0;
+      if (k->instrumented) agent->ninstrumented--;
+      free_script(k);
+    } else {
+      agent->scripts[n++] = k;
+    }
+  }
+  agent->nscripts = n;
+}
+
 /* The engine compiled something. */
 static void on_script(const JSDebugScript *info, void *opaque) {
   QJSCDPAgent *agent = opaque;
@@ -695,6 +745,8 @@ static void on_script(const JSDebugScript *info, void *opaque) {
     agent->last_hidden = info->id;
     return;
   }
+  /* the runtime remembers it for when somebody is there */
+  if (!agent->knows || script_by_id(agent, info->id)) return;
   if (info->wasm && on_known_wasm(agent, c, info)) return;
   if (info->failed) agent->failed_script = info->id;
   else if (!info->wasm) agent->last_script = info->id;
@@ -716,8 +768,16 @@ static void on_script(const JSDebugScript *info, void *opaque) {
   k->id = info->id;
   k->context = c->id;
   k->group = c->group;
+  k->older = info->older && !info->wasm && k->id < FIRST_TOLD_SCRIPT;
   if (info->wasm) describe_wasm(k, info);
   else describe_text(agent, k, info);
+  /* before it is in the list: it has no function yet */
+  for (const Session *s = agent->sessions; s; s = s->next)
+    if (!s->dead && s->debugger_enabled && agent->new_text > 1e6 && agent->new_text > s->cache_size / 2) {
+      forget_scripts(agent);
+      break;
+    }
+  agent->new_text += k->units * 2.0;
   if (!k->url || !k->name || !k->map_url || !k->build_id || (info->wasm && !k->wasm) ||
       !grow(&agent->scripts, agent->nscripts, sizeof(Script *))) {
     free_script(k);
@@ -728,14 +788,71 @@ static void on_script(const JSDebugScript *info, void *opaque) {
   for (; at > 0 && agent->scripts[at - 1]->id > k->id; at--) agent->scripts[at] = agent->scripts[at - 1];
   agent->scripts[at] = k;
   enter(agent);
-  k->fresh = k->id < FIRST_TOLD_SCRIPT;
+  k->fresh = k->id < FIRST_TOLD_SCRIPT && !agent->listing;
   EACH_SESSION(s, agent, c->group) {
     if (!s->debugger_enabled) continue;
-    announce_script(s, k, info->ctx);
-    instrument(s, k);
+    announce_script(s, k, agent->listing ? NULL : info->ctx);
+    if (!agent->listing) instrument(s, k);
   }
   k->fresh = false;
   leave(agent);
+}
+
+/* ---- a frontend comes and goes ----
+
+   With JS_KeepScripts() the runtime remembers the scripts, and the program runs
+   as if there were no agent until a frontend asks for something. Then the agent
+   has the runtime tell of them. New code gets stops, and that of the program has
+   to be able to, while a session has the debugger on or counts what runs. */
+
+static void know_scripts(QJSCDPAgent *agent) {
+  if (agent->knows || agent->dead) return;
+  agent->knows = agent->listing = true;
+  for (int i = 0; i < agent->ncontexts; i++) JS_ListKeptScripts(agent->contexts[i]->ctx, on_script, agent);
+  agent->listing = false;
+}
+
+/* The last session has gone, and the texts can go. Those of the embedder nobody else has. */
+static void forget_known(QJSCDPAgent *agent) {
+  int n = 0;
+  if (!agent->knows || !JS_KeepsScripts(agent->rt)) return;
+  for (const Session *s = agent->sessions; s; s = s->next)
+    if (!s->dead) return;
+  for (int i = 0; i < agent->nscripts; i++) {
+    Script *k = agent->scripts[i];
+    if (k->told || k->id >= FIRST_TOLD_SCRIPT) agent->scripts[n++] = k;
+    else free_script(k);
+  }
+  agent->nscripts = n;
+  agent->ninstrumented = 0;
+  agent->knows = false;
+}
+
+static int on_statement(
+    JSContext *ctx, JSAtom filename, JSAtom funcname, int line, int col,
+    int flags, void *opaque);
+
+static void update_tracing(QJSCDPAgent *agent) {
+  /* without the texts, code that has stops keeps them */
+  bool on = !JS_KeepsScripts(agent->rt) && (agent->tracing || !agent->client.stops_on_demand);
+  for (const Session *s = agent->sessions; s; s = s->next) on |= !s->dead && (s->debugger_enabled || s->coverage);
+  if (on == agent->tracing) return;
+  agent->tracing = on;
+  agent->quiet++;
+  for (int i = 0; i < agent->ncontexts; i++) {
+    JSContext *ctx = agent->contexts[i]->ctx;
+    JS_SetDebugTraceHandler(ctx, on ? on_statement : NULL, on ? agent : NULL);
+    if (!on) JS_DropDebugStops(ctx);
+  }
+  agent->quiet--;
+  for (int i = 0; i < agent->nscripts && !on; i++) {
+    Script *k = agent->scripts[i];
+    if (k->wasm || k->id >= FIRST_TOLD_SCRIPT) continue;
+    k->older = true;
+    k->have_stops = false;
+    keep_stops(k, NULL, 0);
+  }
+  update_armed(agent);
 }
 
 /* ---- black boxes ---- */
@@ -840,6 +957,7 @@ static bool path_in_box(QJSCDPAgent *agent, JSContext *ctx, int group) {
 static void drop_stack(AsyncStack *s) {
   json_free(s->frames);
   free(s->own);
+  free(s->outer_debugger);
   memset(s, 0, sizeof(*s));
 }
 
@@ -891,7 +1009,8 @@ static uint32_t record_stack(
   const char *name = own ? own : what;
   Json *frames = agent->stacks ? capture_frames(agent, ctx, skip, trace_limit(agent)) : NULL;
   const AsyncStack *up = async_stack(agent, running_stack(agent));
-  if (!frames || (!frames->first && !up)) {
+  const ExternalStack *outer = outer_stack(agent);
+  if (!frames || (!frames->first && !up && !outer)) {
     json_free(frames);
     free(own);
     return 0;
@@ -911,6 +1030,10 @@ static uint32_t record_stack(
   s->what = name;
   s->own = own;
   s->frames = frames;
+  if (outer) {
+    s->outer = outer->id;
+    s->outer_debugger = copy_string(outer->debugger);
+  }
   if (++agent->nstacks > agent->max_stacks) keep_stacks(agent, (agent->max_stacks + 1) / 2);
   return s->id;
 }
@@ -1031,7 +1154,7 @@ static void set_async_depth(Session *s, int depth) {
     for (int i = 0; agent->stacks && i < MAX_ASYNC_STACKS; i++)
       drop_stack(&agent->stacks[i]);
     agent->nstacks = 0;
-    agent->nrunning = agent->ntasks = 0;
+    agent->nrunning = agent->ntasks = agent->nexternal = 0;
   }
   agent->async_depth = most;
   if (agent->client.async_depth_changed)
@@ -1051,7 +1174,8 @@ void qjs_cdp_async_task_scheduled(
   if (agent->async_depth) {
     AsyncTask *t = find_task(agent, task);
     char *own = copy_string(name ? name : "");
-    const uint32_t id = own ? record_stack(agent, ctx, NULL, own, 0) : 0;
+    const uint32_t id = own && ctx ? record_stack(agent, ctx, NULL, own, 0) : 0;
+    if (!ctx) free(own);
     if (id && (t || grow(&agent->tasks, agent->ntasks, sizeof(AsyncTask)))) {
       if (!t) t = &agent->tasks[agent->ntasks++];
       t->task = task;
@@ -1385,15 +1509,8 @@ static bool pause_here(
       Json *before = stored_trace(agent, running_stack(agent), agent->async_depth);
       if (before) json_set(p, "asyncStackTrace", before);
     }
-    const ExternalStack *up = agent->nexternal ? &agent->external[agent->nexternal - 1] : NULL;
-    if (up && up->running == agent->nrunning) {
-      Json *t = json_object();
-      char id[24];
-      snprintf(id, sizeof(id), "%u", (unsigned)up->id);
-      json_set_string(t, "id", id);
-      json_set_string(t, "debuggerId", up->debugger);
-      json_set(p, "asyncStackTraceId", t);
-    }
+    const ExternalStack *up = outer_stack(agent);
+    if (up) json_set(p, "asyncStackTraceId", stack_id(up->id, up->debugger));
     send_event(s, "Debugger.paused", p);
   }
   for (int i = 0; i < agent->nplaces; i++) agent->places[i].hit = false;
@@ -1992,20 +2109,23 @@ static void send_debugger_id(Session *s, int id) {
 static void start_debugger(Session *s) {
   QJSCDPAgent *agent = s->agent;
   s->debugger_enabled = true;
-  qjs_cdp_make_stops(agent);
+  know_scripts(agent);
+  update_tracing(agent);
   update_armed(agent);
   watch_exceptions(agent);
   s->only_asker = s->shared;
   for (int i = 0; i < agent->nscripts && !s->dead; i++) {
     Script *k = agent->scripts[i];
-    if (!k->failed && (s->shared || k->group == s->group)) announce_script(s, k, NULL);
+    bool there = s->shared;
+    for (int c = 0; c < agent->ncontexts && !there; c++) there = agent->contexts[c]->id == k->context;
+    if (!k->failed && !k->collected && there && (s->shared || k->group == s->group)) announce_script(s, k, NULL);
   }
   s->only_asker = false;
 }
 
 static void debugger_enable(Session *s, int id, const Json *params) {
   QJSCDPAgent *agent = s->agent;
-  (void)params;
+  s->cache_size = json_get_double(params, "maxScriptsCacheSize", INFINITY);
   if (s->stopping) {
     send_error(s, id, "Debugger is stopping");
     return;
@@ -2087,6 +2207,7 @@ static void stop_debugger(Session *s) {
   }
   if (!any) agent->exceptions = 0;
   if (agent->paused && (!wants || (agent->instrumentation_pause && !still_held(agent)))) end_pause(agent);
+  update_tracing(agent);
   update_armed(agent);
   watch_exceptions(agent);
 }
@@ -2386,6 +2507,7 @@ static void debugger_skip_pauses(Session *s, int id, const Json *params) {
    program runs. */
 static void ask_next_call(QJSCDPAgent *agent, int group) {
   if (agent->paused) return;
+  need_all_stops(agent, group);
   agent->pause_next = true;
   agent->target_group = group;
   agent->pause_depth = agent->ncontexts ? JS_GetStackDepth(agent->contexts[0]->ctx) : 0;
@@ -2412,6 +2534,7 @@ static void debugger_pause(Session *s, int id, const Json *params) {
 static void go_on(Session *s, int id, StepKind kind) {
   QJSCDPAgent *agent = s->agent;
   release_group(s, "backtrace");
+  if (kind != STEP_NONE) need_all_stops(agent, s->group);
   if (kind != STEP_NONE && agent->paused_ctx && !agent->instrumentation_pause)
     prepare_step(agent, agent->paused_ctx, kind, agent->stop_flags);
   send_result(s, id, NULL);
@@ -2755,7 +2878,10 @@ static void debugger_box_patterns(Session *s, int id, const Json *params) {
     }
   }
   if (error) {
-    char *text = text_format("Pattern parser error: Uncaught SyntaxError: Invalid regular expression: /%s/: %s", all, error);
+    /* the engine's form for programs that expect V8 names the pattern itself */
+    char *text = strncmp(error, "Invalid regular expression: ", 28) == 0
+                     ? text_format("Pattern parser error: Uncaught SyntaxError: %s", error)
+                     : text_format("Pattern parser error: Uncaught SyntaxError: Invalid regular expression: /%s/: %s", all, error);
     s->box_anonymous = before;
     send_error(s, id, text ? text : "Pattern parser error");
     free(text);

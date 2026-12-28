@@ -765,16 +765,13 @@ typedef size_t QJSZoneNameHook(double ms, char *out, size_t size);
 JS_EXTERN void JS_SetZoneNameHook(JSRuntime *rt, QJSZoneNameHook *hook);
 /* The local time zone is another one now. */
 JS_EXTERN void JS_TimeZoneChanged(JSRuntime *rt);
-/* Gives spare nursery chunks and free pages back. Empty JS stack. */
+/* Gives spare nursery chunks and free pages back. Empty JS stack. The program pays for each page again when it uses it the next time: call this when the
+   process has grown by much or comes to rest, not after every collection. */
 JS_EXTERN void JS_ReleaseSpareMemory(JSRuntime *rt);
-/* What a WeakRef was made for or asked for stays alive until the job ends. By
-   default that is where the outermost call returns to the host. A host whose
-   jobs are longer, several calls and then the microtasks, sets `host_ends`;
-   then nothing but JS_EndJob ends a job. Such a host must call it again and
-   again, or every target that was ever asked for stays: memory without a bound.
-   JS_EndJob may be called with JS code on the stack, as V8's checkpoint may run
-   from a function that JS called: what that code holds itself stays alive.
-   Switched off again, the job ends with the next outermost call. */
+/* What a WeakRef was made for or asked for stays alive until the job ends. By default that is where the outermost call returns to the host. A host whose jobs are
+   longer, several calls and then the microtasks, sets `host_ends`: then only JS_EndJob ends a job. Such a host has to call it again and again, or every target
+   that was ever asked for stays: memory without a bound. JS_EndJob may be called with JS code on the stack, for a checkpoint that a function called by JS makes:
+   what that code holds itself stays alive. When `host_ends` is taken back, the job ends with the next outermost call. */
 JS_EXTERN void JS_SetHostEndsJobs(JSRuntime *rt, bool host_ends);
 JS_EXTERN void JS_EndJob(JSRuntime *rt);
 
