@@ -22,7 +22,9 @@ jobs_of() { # MODE
     case $m in *PIECES=0*) ;; *) [ -n "$FEW" ] || echo "$m|scan-ends|$QJS --std -m scan-ends.js";; esac
     # with the check a search is always under way
     case $m in *PIECES=0*|*CHECK=1*) ;; *) echo "$m|rests|$RUN rests.js x 0";; esac
-    case $m in *THREAD*) ;; *) echo "$m|switch-modes|$RUN switch-modes.js x 0";; esac
+    echo "$m|switch-modes|$RUN switch-modes.js x 0"
+    # how much memory is used and how often the heap is searched, which says nothing about a slow build
+    case $m in *CHECK=1*) ;; *LOCAL=1*) for t in cycles grows leaps typed arrays strings; do [ -n "$FEW" ] || echo "$m|keeps up $t|$RUN keeps-up.js $t 0"; done;; esac
 }
 # what has to happen at the right moment, which is chance: tried until it did
 often() {
