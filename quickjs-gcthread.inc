@@ -45,7 +45,7 @@
 #define GCW_SHAPES 4096
 #define GCW_TOP (1u << 17)                      /* addresses of 48 bits, by 2 GB */
 #define GCW_LEAF 1024
-#define GCW_RECS (JS_REGION_SIZE >> 10)
+#define GCW_RECS (JS_REGION_SIZE >> 11)
 #define GCW_PLACE(a) (((uint64_t)(a) & (((uint64_t)1 << 56) - 1)) >> 21)     /* the allocator of Android has a tag in the upper byte */
 
 /* `dead` of a member: what goes the way of all garbage, or an ordinary object, an array, a function or a closed variable without a weak reference */
@@ -54,14 +54,17 @@ enum { GCW_IDLE, GCW_WALK, GCW_COPY, GCW_REST, GCW_READY, GCW_DROP, GCW_ARM, GCW
 /* in the low bits of an address that is handed to the JS thread: how it finds out whether that is an object */
 enum { GCW_IN_REGION, GCW_IN_PLAIN, GCW_LARGE, GCW_TAGS };
 
-/* For 1 KB of heap, a bit for each 16 bytes: an object begins there; it is reached; only the JS thread knows all it holds; it is a suspect; its address is no
-   multiple of 16, but of 8 (no object is smaller than 16 bytes, so there is one bit for it). A learned root is in `mark` and not in `obj`. And how many of the last two there are before. */
-typedef struct GCWRec { uint64_t obj, mark, spec, susp, half; uint32_t nspec, nsusp; } GCWRec;
+/* For 2 KB of heap, a bit for each 32 bytes: an object begins there; it is reached; only the JS thread knows all it holds; it is a suspect; and in which of the
+   four places of 8 bytes it begins (what the collector knows is a block of 32 bytes or more, so there is one object at most). A learned root is in `mark` and not
+   in `obj`. And how many of the special ones and of the suspects there are before. */
+typedef struct GCWRec { uint64_t obj, mark, spec, susp, at[2]; uint32_t nspec, nsusp; } GCWRec;
+_Static_assert(sizeof(JSVarRef) + offsetof(JSMallocBlockHeader, user_data) >= 32 && sizeof(JSGCObjectHeader) + sizeof(void *) + offsetof(JSMallocBlockHeader, user_data) >= 32,
+               "two objects in 32 bytes");
 /* 2 MB of addresses: all of them can be read, or what is listed in `huge` */
 typedef struct GCWWin { GCWRec *rec; bool whole, part; } GCWWin;
 typedef struct GCWShape { uintptr_t sh; uint32_t n; bool plain, odd; } GCWShape;
 typedef struct GCWRoot { uintptr_t p; int32_t met; bool used; } GCWRoot;
-/* What a member held after T0: its shape, where its properties and its elements are, how many properties, and how many elements or records */
+/* What an object holds: its shape, where its properties and its elements are, how many properties, and how many elements or records */
 typedef struct GCWNote { uintptr_t sh, prop, vals; uint32_t n, m; } GCWNote;
 typedef struct GCWSpec { uintptr_t p; uint32_t i; } GCWSpec;
 
@@ -104,11 +107,12 @@ struct JSGCReader {
     uintptr_t *mem; uint32_t mem_n;
     int32_t *rc, *sum;
     uint8_t *dead;
-    GCWNote *note;
+    uint64_t *note;                             /* what each held after T0, in one word (gcw_note_word) */
     uint32_t *lg_at, *lg; size_t lg_n, lg_cap;  /* the log: where the members begin that each member names */
     uint32_t *todo; size_t todo_n, todo_cap;    /* refused, but their references are not taken away yet */
     uint32_t *hit; uint32_t hit_n, hit_t2;     /* the touched ones, and how many of them were told */
     uint8_t *off;                               /* of the JS thread: it has its count again */
+    size_t tabs, tabs_most;                     /* atomic: bytes of all tables but `map`, touched or not, and the most there were */
     uint64_t walk_most, walk_all;
     struct { uint64_t table_most, learned_new, forgotten, learned, suspects; } told, tell;    /* for gcw_stats: `tell` is the reader's, `told` what it was after the last walk */
     /* of the JS thread alone */
@@ -173,14 +177,87 @@ static bool gcw_keep(JSRuntime *rt, void *p, size_t size)
     return true;
 }
 
-static bool gcw_grow(void *pt, size_t *cap, size_t need, size_t size)
+/* A table begins with zeros. One that is not small has pages of its own: it grows without a copy, what nobody has touched of it costs nothing, and all of it goes
+   back to the system at once, where malloc would keep it for the next time of the thread that gave it back. Its size stands in front of it. */
+#if defined(__SANITIZE_ADDRESS__) || (defined(__has_feature) && __has_feature(address_sanitizer))
+#define GCW_TAB_PAGES SIZE_MAX                  /* malloc shows who writes behind a table */
+#else
+#define GCW_TAB_PAGES ((size_t)64 << 10)
+#endif
+typedef struct GCWTab { size_t size; uint8_t pages; _Alignas(16) uint8_t at[]; } GCWTab;
+
+static void *gcw_pages(size_t size)
+{
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+
+    if (p == MAP_FAILED)
+        return NULL;
+#ifdef MADV_NOHUGEPAGE
+    madvise(p, size, MADV_NOHUGEPAGE);          /* a huge page is all there as soon as a byte of it is */
+#endif
+    return p;
+}
+static inline void gcw_tab_note(JSGCReader *w, size_t more, size_t less)
+{
+    size_t now = __atomic_add_fetch(&w->tabs, more - less, __ATOMIC_RELAXED);
+
+    if (now > __atomic_load_n(&w->tabs_most, __ATOMIC_RELAXED))
+        __atomic_store_n(&w->tabs_most, now, __ATOMIC_RELAXED);     /* for gcw_stats, so nearly right is enough */
+}
+/* `p`: the table as it was, or NULL. It has `size` bytes then, or stays as it is if there is no memory: NULL. */
+static no_inline void *gcw_tab(JSGCReader *w, void *p, size_t size)
+{
+    GCWTab *o = p != NULL ? container_of(p, GCWTab, at) : NULL, *t;
+    size_t had = o != NULL ? o->size : 0;
+
+    size += sizeof(GCWTab);
+    if (size < GCW_TAB_PAGES) {
+        t = __builtin_calloc(1, size);
+    } else {
+        size = (size + 0xffff) & ~(size_t)0xffff;
+        if (o != NULL && o->pages) {
+            t = mremap(o, had, size, MREMAP_MAYMOVE);
+            if (t == MAP_FAILED)
+                return NULL;
+            t->size = size;
+            gcw_tab_note(w, size, had);
+            return t->at;
+        }
+        t = gcw_pages(size);
+        if (t != NULL)
+            t->pages = 1;
+    }
+    if (t == NULL)
+        return NULL;
+    t->size = size;
+    if (o != NULL) {                            /* a small one, or it gets smaller, which nobody asks for */
+        memcpy(t->at, o->at, (had < size ? had : size) - sizeof(GCWTab));
+        __builtin_free(o);
+    }
+    gcw_tab_note(w, size, had);
+    return t->at;
+}
+static void gcw_tab_free(JSGCReader *w, void *p)
+{
+    GCWTab *t = p != NULL ? container_of(p, GCWTab, at) : NULL;
+
+    if (t == NULL)
+        return;
+    gcw_tab_note(w, 0, t->size);
+    if (t->pages)
+        munmap(t, t->size);
+    else
+        __builtin_free(t);
+}
+
+static bool gcw_grow(JSGCReader *w, void *pt, size_t *cap, size_t need, size_t size)
 {
     size_t n = need > *cap * 2 ? need : *cap * 2;
     void *t;
 
-    if (n < 1024)
-        n = 1024;
-    t = __builtin_realloc(*(void **)pt, n * size);
+    if (n < 256)
+        n = 256;
+    t = gcw_tab(w, *(void **)pt, n * size);
     if (t == NULL)
         return false;
     *(void **)pt = t;
@@ -225,7 +302,7 @@ static inline uint32_t gcw_hash(uintptr_t k) { return (uint32_t)(k * 0x9E3779B1u
 
 static inline bool gcw_push(JSGCReader *w, void ***t, size_t *n, size_t *cap, void *p)
 {
-    if (unlikely(*n == *cap) && !gcw_grow(t, cap, *n + 1, sizeof(void *))) {
+    if (unlikely(*n == *cap) && !gcw_grow(w, t, cap, *n + 1, sizeof(void *))) {
         w->failed = true;
         return false;
     }
@@ -301,11 +378,11 @@ static inline GCWRec *gcw_rec(const JSGCReader *w, uintptr_t p)
 {
     GCWWin *x = gcw_win(w, p);
 
-    return unlikely(x == NULL || x->rec == NULL) ? NULL : &x->rec[(p & (JS_REGION_SIZE - 1)) >> 10];
+    return unlikely(x == NULL || x->rec == NULL) ? NULL : &x->rec[(p & (JS_REGION_SIZE - 1)) >> 11];
 }
 /* the address of the object with the bit `i` of the record number `k` */
-#define GCW_ADDR(w, r, k, i) ((w)->rec_of[(k) / GCW_RECS] + ((k) % GCW_RECS) * 1024 + (uintptr_t)(i) * 16 + ((r)->half >> (i) & 1) * 8)
-#define GCW_BIT(p) ((uint64_t)1 << (((uintptr_t)(p) >> 4) & 63))
+#define GCW_ADDR(w, r, k, i) ((w)->rec_of[(k) / GCW_RECS] + ((k) % GCW_RECS) * 2048 + (uintptr_t)(i) * 32 + ((r)->at[0] >> (i) & 1) * 8 + ((r)->at[1] >> (i) & 1) * 16)
+#define GCW_BIT(p) ((uint64_t)1 << (((uintptr_t)(p) >> 5) & 63))
 
 static inline bool gcw_cancelled(JSGCReader *w)
 {
@@ -603,7 +680,9 @@ static inline void gcw_enter(JSGCReader *w, JSMallocBlockHeader h, void *p)
         return;
     r->obj |= GCW_BIT(p);
     if ((uintptr_t)p & 8)
-        r->half |= GCW_BIT(p);
+        r->at[0] |= GCW_BIT(p);
+    if ((uintptr_t)p & 16)
+        r->at[1] |= GCW_BIT(p);
     if (spec)
         r->spec |= GCW_BIT(p);
 }
@@ -615,7 +694,7 @@ static void gcw_enter_arena(JSGCReader *w, JSArena *ar)
     if (bsi >= JS_ARENA_BLOCK_SIZE_COUNT)
         return;
     size = arena_block_sizes[bsi];
-    m = (JS_ARENA_SIZE - sizeof(JSArena)) / size;
+    m = size < 32 ? 0 : (JS_ARENA_SIZE - sizeof(JSArena)) / size;
     for (k = 0; k < m; k++) {
         uint8_t *p = ar->blocks + (size_t)k * size + offsetof(JSMallocBlockHeader, user_data);
         union GCWHead h = gcw_head(p);
@@ -655,11 +734,9 @@ static bool gcw_begin_walk(JSGCReader *w)
     w->map_size = GCW_TOP * sizeof(GCWWin *) + GCW_SHAPES * sizeof(GCWShape) + n * (GCW_LEAF * sizeof(GCWWin) + GCW_RECS * sizeof(GCWRec) + 16);
     w->map_at = 0;
     w->rec_n = 0;
-    w->map = mmap(NULL, w->map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (w->map == MAP_FAILED) {
-        w->map = NULL;
+    w->map = gcw_pages(w->map_size);
+    if (w->map == NULL)
         return false;
-    }
     w->top = gcw_map_take(w, GCW_TOP * sizeof(GCWWin *));
     w->shapes = gcw_map_take(w, GCW_SHAPES * sizeof(GCWShape));
     w->recs = gcw_map_take(w, n * 8);
@@ -736,7 +813,7 @@ static inline uintptr_t gcw_tagged(JSGCReader *w, uintptr_t p)
 
 static bool gcw_ask(JSGCReader *w, uintptr_t p, GCWRec *r)
 {
-    if (w->spec_n == w->spec_cap && !gcw_grow(&w->spec, &w->spec_cap, w->spec_n + 1, sizeof(*w->spec))) {
+    if (w->spec_n == w->spec_cap && !gcw_grow(w, &w->spec, &w->spec_cap, w->spec_n + 1, sizeof(*w->spec))) {
         w->failed = true;
         return false;
     }
@@ -801,7 +878,7 @@ static bool gcw_reach(JSGCReader *w)
         r->nspec = (uint32_t)n;
         n += __builtin_popcountll(r->spec);
     }
-    w->at = __builtin_calloc(n + 1, sizeof(*w->at));
+    w->at = gcw_tab(w, NULL, (n + 1) * sizeof(*w->at));
     w->at_n = (uint32_t)n + 1;
     if (w->at == NULL)
         return false;
@@ -817,7 +894,7 @@ static bool gcw_reach(JSGCReader *w)
             (w->loose_n == 0 || bsearch(&w->large[i], w->loose, w->loose_n, sizeof(p), gcw_ptr_cmp) == NULL))
             gcw_push(w, (void ***)&w->learned, &w->learned_n, &w->learned_cap, (void *)w->large[i]);
     for (w->lt_cap = 64; w->lt_cap < w->learned_n * 2; w->lt_cap *= 2);
-    w->lt = __builtin_calloc(w->lt_cap, sizeof(*w->lt));
+    w->lt = gcw_tab(w, NULL, w->lt_cap * sizeof(*w->lt));
     if (w->lt == NULL || w->failed)
         return false;
     for (i = n = 0; i < w->learned_n; i++) {
@@ -958,7 +1035,7 @@ static bool gcw_suspects(JSGCReader *w)
     if (!gcw_ask_done(w))
         return false;
 
-    w->rest = __builtin_malloc(((size_t)n + 1) * 4);
+    w->rest = gcw_tab(w, NULL, ((size_t)n + 1) * 4);
     if (w->rest == NULL)
         return false;
     i = 0;
@@ -1061,15 +1138,14 @@ static bool gcw_members(JSGCReader *w)
     w->mem_n = n;
     if (n == 0)
         return true;
-    w->mem = __builtin_malloc((size_t)n * sizeof(*w->mem));
-    w->rc = __builtin_calloc(n, 4);
-    w->sum = __builtin_calloc(n, 4);
-    w->dead = __builtin_calloc(n, 1);
-    w->note = __builtin_malloc((size_t)n * sizeof(*w->note));
-    w->lg_at = __builtin_malloc(((size_t)n + 1) * 4);
-    w->hit = __builtin_malloc((size_t)n * 4);
-    w->off = __builtin_calloc(n, 1);
-    if (!w->off || !w->mem || !w->rc || !w->sum || !w->dead || !w->note || !w->lg_at || !w->hit)
+    w->mem = gcw_tab(w, NULL, (size_t)n * sizeof(*w->mem));
+    w->rc = gcw_tab(w, NULL, (size_t)n * 4);
+    w->dead = gcw_tab(w, NULL, n);
+    w->note = gcw_tab(w, NULL, (size_t)n * sizeof(*w->note));
+    w->lg_at = gcw_tab(w, NULL, ((size_t)n + 1) * 4);
+    w->hit = gcw_tab(w, NULL, (size_t)n * 4);
+    w->off = gcw_tab(w, NULL, n);
+    if (!w->off || !w->mem || !w->rc || !w->dead || !w->note || !w->lg_at || !w->hit)
         return false;
     GCW_FOR_BITS(w, susp, p, r, k, m)
         w->mem[i++] = gcw_tagged(w, p);
@@ -1088,16 +1164,29 @@ static inline void gcw_object(GCWObject *o, const void *p)
 }
 static inline bool gcw_has_map(const GCWObject *o) { return o->o.class_id == JS_CLASS_MAP || o->o.class_id == JS_CLASS_SET; }
 
-/* After T0: how many slots the object has. The address of a shape can come back with another shape in it: so address, number, and the address again. */
-static bool gcw_note_one(JSGCReader *w, uintptr_t p, GCWNote *t)
+/* Two notes that differ in one part have two words, and others the same once in 2^64. 0: nothing was noted. */
+static inline uint64_t gcw_note_word(const GCWNote *t)
+{
+    const uint64_t part[4] = { t->sh, t->prop, t->vals, (uint64_t)t->n << 32 | t->m };
+    uint64_t h = 0;
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        h = (h ^ part[i]) * 0x9E3779B97F4A7C15;
+        h ^= h >> 32;
+    }
+    return h;
+}
+
+/* How many slots the ordinary object at `p` has, and its words. The address of a shape can come back with another shape in it: so address, number, and the address
+   again. */
+static bool gcw_note_one(JSGCReader *w, uintptr_t p, GCWNote *t, GCWObject *obj)
 {
     const JSObject *q = (const JSObject *)p;
     GCWObject o;
     int k;
 
-    memset(t, 0, sizeof(*t));
-    if (gcw_head(q).h.gc_obj_type != JS_GC_OBJ_TYPE_JS_OBJECT)
-        return true;
+    t->vals = t->m = 0;
     for (k = 0; ; k++) {
         t->sh = gcw_u64(&q->shape);
         if (k == 8 || !gcw_ok(w, t->sh, sizeof(JSShape)))
@@ -1109,6 +1198,7 @@ static bool gcw_note_one(JSGCReader *w, uintptr_t p, GCWNote *t)
             break;
     }
     gcw_object(&o, q);
+    *obj = o;
     t->prop = (uintptr_t)o.o.prop;
     if (o.o.class_id == JS_CLASS_ARRAY && JS_ARR_GENERIC(&o.o)) {
         t->vals = (uintptr_t)o.o.u.array.u.values;
@@ -1131,7 +1221,7 @@ static inline __attribute__((always_inline)) void gcw_log(JSGCReader *w, void *g
 
     if ((p & 7) || (r = gcw_rec(w, p)) == NULL || !(r->susp & b))
         return;
-    if (unlikely(w->lg_n == w->lg_cap) && !gcw_grow(&w->lg, &w->lg_cap, w->lg_n + 1, sizeof(*w->lg))) {
+    if (unlikely(w->lg_n == w->lg_cap) && !gcw_grow(w, &w->lg, &w->lg_cap, w->lg_n + 1, sizeof(*w->lg))) {
         w->failed = true;
         return;
     }
@@ -1198,12 +1288,13 @@ int64_t js_gc_reader_pause(JSRuntime *rt, int op, JSValueConst obj, int at)
 #define gcw_apart(p) false
 #endif
 
-/* What the member holds, from exactly the slots that were noted. False if it has others by now: then it lives. That is asked after the slots were read, for a
+/* What the member holds, from exactly the slots that were noted. False if it has others by now: then it lives. That is asked again after the slots were read, for a
    shape that is another one can be at the same address, with an accessor where there was a value. */
-static uint8_t gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
+static uint8_t gcw_read_one(JSGCReader *w, uintptr_t p, uint64_t note)
 {
     const JSObject *q = (const JSObject *)p;
     const GCWShape *e;
+    GCWNote t[1];
     GCWObject o;
     uint32_t i;
 
@@ -1211,11 +1302,10 @@ static uint8_t gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
         gcw_edges(w, (void *)p, gcw_log);
         return gcw_head(q).h.gc_obj_type == JS_GC_OBJ_TYPE_VAR_REF && gcw_u8(&((JSVarRef *)p)->is_detached) ? GCW_PLAIN : GCW_DEAD;
     }
-    gcw_object(&o, q);
-    /* no shape was noted: the block was no object then, and is a new one now, which may have none yet */
-    if (t->sh == 0 || (uintptr_t)o.o.shape != t->sh || (uintptr_t)o.o.prop != t->prop)
+    /* nothing was noted: the block was no object then, and is a new one now */
+    if (note == 0 || !gcw_note_one(w, p, t, &o) || gcw_note_word(t) != note)
         return 0;
-    gcw_log(w, o.o.shape);
+    gcw_log(w, (void *)t->sh);
     if (t->n != 0) {
         uint32_t *pr;
 
@@ -1228,7 +1318,7 @@ static uint8_t gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
                 gcw_value_edge(w, &o.o.prop[i].u.value, gcw_log);
             }
         } else {
-            pr = (uint32_t *)o.o.shape->hash_table + (size_t)gcw_u32(&o.o.shape->prop_hash_mask) + 1;
+            pr = (uint32_t *)((JSShape *)t->sh)->hash_table + (size_t)gcw_u32(&((JSShape *)t->sh)->prop_hash_mask) + 1;
             if (!gcw_ok(w, (uintptr_t)pr & ~(uintptr_t)7, (size_t)t->n * sizeof(JSShapeProperty) + 8))
                 return 0;
             for (i = 0; i < t->n; i++, pr += 2) {
@@ -1263,7 +1353,7 @@ static uint8_t gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
     } else if (o.o.class_id == JS_CLASS_ARRAY && JS_ARR_GENERIC(&o.o)) {
         const JSValue *v = (const JSValue *)t->vals;
 
-        if ((uintptr_t)o.o.u.array.u.values != t->vals || js_array_held(&o.o) != t->m || (t->m != 0 && !gcw_ok(w, t->vals, (size_t)t->m * sizeof(*v))))
+        if (t->m != 0 && !gcw_ok(w, t->vals, (size_t)t->m * sizeof(*v)))
             return 0;
         for (i = 0; i < t->m; i++) {
             GCW_PAUSE(w, p, i);
@@ -1273,8 +1363,6 @@ static uint8_t gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
         const JSMapState *ms = (const JSMapState *)t->vals;
         const struct list_head *head = &ms->records, *el;
 
-        if ((uintptr_t)o.o.u.map_state != t->vals || !gcw_ok(w, t->vals, sizeof(*ms)) || gcw_u32(&ms->record_count) != t->m)
-            return 0;
         el = (const struct list_head *)(uintptr_t)gcw_u64(&head->next);
         for (i = 0; i < t->m; ) {               /* new ones come at the end */
             const JSMapRecord *mr = list_entry(el, JSMapRecord, link);
@@ -1314,13 +1402,20 @@ static void gcw_note_all(JSGCReader *w)
     w->spec_n = 0;
     for (i = 0; i < w->mem_n; i++) {
         uintptr_t p = w->mem[i] & ~(uintptr_t)7;
+        GCWObject o;
+        GCWNote t;
         GCWRec *r;
 
         if (i + 8 < w->mem_n)
             __builtin_prefetch((void *)((w->mem[i + 8] & ~(uintptr_t)7) - 8));
         if ((i & 1023) == 0 && gcw_cancelled(w))
             return;
-        w->dead[i] = p != 0 && gcw_note_one(w, p, &w->note[i]);
+        if (p != 0 && gcw_head((void *)p).h.gc_obj_type == JS_GC_OBJ_TYPE_JS_OBJECT) {
+            w->dead[i] = gcw_note_one(w, p, &t, &o);
+            w->note[i] = w->dead[i] ? gcw_note_word(&t) : 0;
+        } else {
+            w->dead[i] = p != 0;
+        }
         if (p != 0 && (r = gcw_rec(w, p))->spec & GCW_BIT(p))
             if (!gcw_ask(w, p, r))
                 return;
@@ -1342,8 +1437,8 @@ static void gcw_read_all(JSGCReader *w)
         w->lg_at[i] = (uint32_t)w->lg_n;
         if (i + 12 < w->mem_n) {
             __builtin_prefetch((void *)((w->mem[i + 12] & ~(uintptr_t)7) - 8));
-            __builtin_prefetch((void *)w->note[i + 6].prop);
-            __builtin_prefetch((void *)w->note[i + 6].vals);
+            if (w->dead[i + 6])
+                gcw_ahead(w, w->mem[i + 6] & ~(uintptr_t)7);
         }
         if ((i & 1023) == 0 && gcw_cancelled(w))
             return;
@@ -1351,7 +1446,7 @@ static void gcw_read_all(JSGCReader *w)
             continue;
         r = gcw_rec(w, p);
         if (gcw_head((void *)p).h.gc_obj_type != JS_GC_OBJ_TYPE_FUNCTION_BYTECODE)      /* all that bytecode holds was copied */
-            w->dead[i] = gcw_read_one(w, p, &w->note[i]);
+            w->dead[i] = gcw_read_one(w, p, w->note[i]);
         if (r->spec & GCW_BIT(p))
             gcw_copied(w, r, GCW_BIT(p), gcw_log);
         if (unlikely(w->lg_n > UINT32_MAX / 2))
@@ -1360,13 +1455,13 @@ static void gcw_read_all(JSGCReader *w)
             w->lg_n = w->lg_at[i];
     }
     w->lg_at[i] = (uint32_t)w->lg_n;
-    __builtin_free(w->note);
+    gcw_tab_free(w, w->note);
     w->note = NULL;
 }
 
 static inline void gcw_push32(JSGCReader *w, uint32_t i)
 {
-    if (unlikely(w->todo_n == w->todo_cap) && !gcw_grow(&w->todo, &w->todo_cap, w->todo_n + 1, sizeof(*w->todo)))
+    if (unlikely(w->todo_n == w->todo_cap) && !gcw_grow(w, &w->todo, &w->todo_cap, w->todo_n + 1, sizeof(*w->todo)))
         w->failed = true;
     else
         w->todo[w->todo_n++] = i;
@@ -1411,22 +1506,25 @@ static void gcw_prove(JSGCReader *w)
         gcw_leave_out(w, SIZE_MAX);
         return;
     }
-    {
-        for (k = 0; k < w->lg_n; k++) {
-            if (k + 16 < w->lg_n)
-                __builtin_prefetch(&w->sum[w->lg[k + 16]], 1);
-            w->sum[w->lg[k]]++;
-        }
-        for (i = 0; i < w->mem_n; i++) {
-            uintptr_t p = w->mem[i] & ~(uintptr_t)7;
+    w->sum = gcw_tab(w, NULL, (size_t)w->mem_n * 4);
+    if (w->sum == NULL) {
+        w->failed = true;
+        return;
+    }
+    for (k = 0; k < w->lg_n; k++) {
+        if (k + 16 < w->lg_n)
+            __builtin_prefetch(&w->sum[w->lg[k + 16]], 1);
+        w->sum[w->lg[k]]++;
+    }
+    for (i = 0; i < w->mem_n; i++) {
+        uintptr_t p = w->mem[i] & ~(uintptr_t)7;
 
-            if (i + 16 < w->mem_n)
-                __builtin_prefetch((void *)((w->mem[i + 16] & ~(uintptr_t)7) - 8));
-            if ((i & 1023) == 0 && gcw_cancelled(w))
-                return;
-            if (w->dead[i] && (w->sum[i] != w->rc[i] || gcw_head((void *)p).h.ref_count != 0))
-                gcw_refuse(w, i);
-        }
+        if (i + 16 < w->mem_n)
+            __builtin_prefetch((void *)((w->mem[i + 16] & ~(uintptr_t)7) - 8));
+        if ((i & 1023) == 0 && gcw_cancelled(w))
+            return;
+        if (w->dead[i] && (w->sum[i] != w->rc[i] || gcw_head((void *)p).h.ref_count != 0))
+            gcw_refuse(w, i);
     }
     for (i = 0; i < w->hit_t2; i++)
         gcw_refuse(w, w->hit[i]);
@@ -1440,6 +1538,8 @@ static void gcw_prove(JSGCReader *w)
                 gcw_refuse(w, x);
         }
     }
+    gcw_tab_free(w, w->sum);
+    w->sum = NULL;
 }
 
 static void gcw_walk(JSGCReader *w)
@@ -1454,10 +1554,14 @@ static void gcw_walk(JSGCReader *w)
     ok = gcw_begin_walk(w) && gcw_reach(w) && gcw_suspects(w);
     if (ok)
         gcw_learn(w);
-    __builtin_free(w->rest);
-    __builtin_free(w->lt);
+    gcw_tab_free(w, w->rest);
+    gcw_tab_free(w, w->lt);
+    gcw_tab_free(w, w->stk);
+    gcw_tab_free(w, w->wait);
     w->rest = NULL;
     w->lt = NULL;
+    w->stk = w->wait = NULL;
+    w->stk_cap = w->wait_cap = 0;
     if (!ok || !gcw_members(w))
         w->mem_n = 0;
     if (w->map_at > w->tell.table_most)
@@ -1489,7 +1593,7 @@ static void gcw_drop(JSGCReader *w)
         size_t i;
 
         for (i = 0; i < countof(t); i++)
-            __builtin_free(t[i]);
+            gcw_tab_free(w, t[i]);
     }
     w->mem = NULL;
     w->rc = w->sum = NULL;
@@ -1497,17 +1601,14 @@ static void gcw_drop(JSGCReader *w)
     w->note = NULL;
     w->lg_at = w->lg = w->todo = w->hit = NULL;
     w->lg_n = w->lg_cap = w->todo_n = w->todo_cap = 0;
-    __builtin_free(w->at);
-    __builtin_free(w->held);
-    __builtin_free(w->spec);
-    __builtin_free(w->stk);
-    __builtin_free(w->wait);
+    gcw_tab_free(w, w->at);
+    gcw_tab_free(w, w->held);
+    gcw_tab_free(w, w->spec);
     w->kept = NULL;
     w->at = NULL;
     w->held = NULL;
     w->spec = NULL;
-    w->stk = w->wait = NULL;
-    w->held_cap = w->spec_cap = w->stk_cap = w->wait_cap = 0;
+    w->held_cap = w->spec_cap = 0;
 }
 
 /* The last of the two threads takes it away. */
@@ -1522,11 +1623,12 @@ static void gcw_unref(JSGCReader *w)
     __builtin_free(w->cr);
     sem_destroy(&w->wake);
     {
-        void *t[] = { w->reg, w->huge, w->large, w->special, w->root, w->learned, w->loose };
+        void *t[] = { w->reg, w->huge, w->large, w->root, w->learned, w->loose };
 
         for (i = 0; i < countof(t); i++)
-            __builtin_free(t[i]);
+            gcw_tab_free(w, t[i]);
     }
+    __builtin_free(w->special);
     __builtin_free(w);
 }
 
@@ -1632,7 +1734,7 @@ static void gcw_copy_one(JSRuntime *rt, JSGCObjectHeader *p)
 {
     JSGCReader *w = rt->gcw;
 
-    if (unlikely(w->held_n == w->held_cap) && !gcw_grow(&w->held, &w->held_cap, w->held_n + 1, sizeof(void *))) {
+    if (unlikely(w->held_n == w->held_cap) && !gcw_grow(w, &w->held, &w->held_cap, w->held_n + 1, sizeof(void *))) {
         __atomic_store_n(&w->cancel, 1, __ATOMIC_RELEASE);
         return;
     }
@@ -1854,7 +1956,7 @@ static void gcw_old_tables(JSGCReader *w)
     if (c->map != NULL)
         munmap(c->map, c->map_size);
     for (i = 0; i < countof(t); i++)
-        __builtin_free(t[i]);
+        gcw_tab_free(w, t[i]);
     c->map = NULL;
     c->mem = NULL;
     c->rc = NULL;
@@ -2219,9 +2321,9 @@ static no_inline void gcw_begin(JSRuntime *rt, JSGCReader *w)
         }
         w->started = true;
     }
-    if ((s->reg_n > w->reg_cap && !gcw_grow(&w->reg, &w->reg_cap, s->reg_n, sizeof(*w->reg))) ||
-        (s->huge_n > w->huge_cap && !gcw_grow(&w->huge, &w->huge_cap, s->huge_n, sizeof(*w->huge))) ||
-        (s->large_n > w->large_cap && !gcw_grow(&w->large, &w->large_cap, s->large_n, sizeof(*w->large))))
+    if ((s->reg_n > w->reg_cap && !gcw_grow(w, &w->reg, &w->reg_cap, s->reg_n, sizeof(*w->reg))) ||
+        (s->huge_n > w->huge_cap && !gcw_grow(w, &w->huge, &w->huge_cap, s->huge_n, sizeof(*w->huge))) ||
+        (s->large_n > w->large_cap && !gcw_grow(w, &w->large, &w->large_cap, s->large_n, sizeof(*w->large))))
         return;
     for (i = 0; i < s->reg_n; i++)
         s->reg[i] &= ~JS_SINCE;
@@ -2261,6 +2363,7 @@ static no_inline void gcw_begin(JSRuntime *rt, JSGCReader *w)
     w->arm_at = w->hit_n = w->hit_t2 = 0;
     w->asks = 0;
     w->armed = w->committed = w->has_shapes = w->has_observed = false;
+    gcp_began(rt);
     w->t0 = w->beat_t = w->beat_look = js_cycles();
     w->beat_seen = __atomic_load_n(&w->beat, __ATOMIC_RELAXED);
     w->size0 = gcw_size(rt);
@@ -2281,6 +2384,7 @@ static void gcw_end(JSRuntime *rt, JSGCReader *w)
     w->told = w->tell;
     size_t now = gcw_size(rt), live = w->size0 > w->freed ? w->size0 - w->freed : 0;
 
+    gcp_ended(rt);
     rt->gc_full_after = now;
     /* What is in use now has all that was thrown away since the walk began. Of what is new since then as large a part counts as turned out to live of the rest:
        all of it in a program that only grows. */
@@ -2316,6 +2420,23 @@ static bool gcw_open(JSRuntime *rt)
     return gcw_polls(rt) || (w != NULL && __atomic_load_n(&w->state, __ATOMIC_RELAXED) == GCW_ARMED &&
                              (js_cycles() - w->arm_t > 30000000 || js_old_size(rt) > w->arm_size + (w->arm_size >> 4)));
 }
+
+/* Whether a walk is under way or its garbage is being freed, and when the next look at it is worth it (gcp_when). */
+static bool gcw_works(JSRuntime *rt)
+{
+    return rt->gcw != NULL && (rt->gcw->carrying || __atomic_load_n(&rt->gcw->state, __ATOMIC_RELAXED) != GCW_IDLE);
+}
+static uint64_t gcw_when(JSRuntime *rt, uint64_t t)
+{
+    if (!gcw_works(rt))
+        return INT64_MAX;
+    if (rt->gcw->carrying)
+        return t;
+    return __atomic_load_n(&rt->gcw->state, __ATOMIC_RELAXED) == GCW_ARMED ? rt->gcw->arm_t + 30000000 : t + 15000000;
+}
+
+/* What is in use when nothing has been made since the last search. */
+static size_t gcw_base(JSRuntime *rt) { return rt->gcw != NULL && !rt->gcw->late ? rt->gcw->base : rt->gc_full_after; }
 
 /* The size of the heap at which the next walk begins. */
 static inline size_t gcw_next(const JSGCReader *w)
@@ -2357,7 +2478,8 @@ static inline bool gcw_wants(JSRuntime *rt)
     s = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
     if (s != GCW_IDLE)
         return gcw_open(rt) || (s != GCW_DROP && gcw_overdue(rt, w));
-    return !w->late && gcw_size(rt) > gcw_next(w) && (rt->gcp.phase == GCP_IDLE || w->carrying) && gcw_free_enough(w) && gcp_able(rt) && !rt->gc_deferred && !rt->arena_state.reg_lost;
+    return !w->late && (gcw_size(rt) > gcw_next(w) || (!w->carrying && gcp_rest_due(rt, w->base))) && (rt->gcp.phase == GCP_IDLE || w->carrying) &&
+        gcw_free_enough(w) && gcp_able(rt) && !rt->gc_deferred && !rt->arena_state.reg_lost;
 }
 
 /* A part of what the reader asked for. Every reference that an object holds is counted, so this can be done at any point where nothing else is under way. */
@@ -2438,7 +2560,7 @@ static void gcw_in_reconcile(JSRuntime *rt)
         w->late = !w->started && w->late;       /* the search on this thread has ended */
         if (size < w->base)
             w->base = size;
-        if (gcp_able(rt) && !rt->gcp.ending && !rt->gc_deferred && !w->late && (size > gcw_next(w) || gcp_check_on > 0))
+        if (gcp_able(rt) && !rt->gcp.ending && !rt->gc_deferred && !w->late && (size > gcw_next(w) || (!w->carrying && gcp_rest_due(rt, w->base)) || gcp_check_on > 0))
             gcw_begin(rt, w);
         break;
     case GCW_ARMED:                             /* T0 */
@@ -2473,8 +2595,8 @@ static void gcw_stats(JSRuntime *rt)
     JSGCReader *w = rt->gcw;
 
     fprintf(stderr, "gc thread: walks %" PRIu64 " looked %" PRIu64 " garbage %" PRIu64 " suggested %" PRIu64 " given back %" PRIu64 " touched last %u copied %" PRIu64
-            " longest walk %.1f ms kept %zu KB, reader Mcycles %.0f, learned %zu (+%" PRIu64 " -%" PRIu64 ") given up %" PRIu64 " tables %zu KB, suspects %" PRIu64 "\n",
-            w->walks, w->looked, w->found, w->suggested, w->refused_n, w->hit_n, w->copied, (double)w->walk_most / 3e6, w->kept_most >> 10, (double)__atomic_load_n(&w->cycles, __ATOMIC_RELAXED) / 1e6, (size_t)w->told.learned, w->told.learned_new, w->told.forgotten, w->given_up, (size_t)w->told.table_most >> 10, w->told.suspects);
+            " longest walk %.1f ms kept %zu KB, reader Mcycles %.0f, learned %zu (+%" PRIu64 " -%" PRIu64 ") given up %" PRIu64 " tables %zu + %zu KB, suspects %" PRIu64 "\n",
+            w->walks, w->looked, w->found, w->suggested, w->refused_n, w->hit_n, w->copied, (double)w->walk_most / 3e6, w->kept_most >> 10, (double)__atomic_load_n(&w->cycles, __ATOMIC_RELAXED) / 1e6, (size_t)w->told.learned, w->told.learned_new, w->told.forgotten, w->given_up, (size_t)w->told.table_most >> 10, __atomic_load_n(&w->tabs_most, __ATOMIC_RELAXED) >> 10, w->told.suspects);
     fprintf(stderr, "gc thread: commits %" PRIu64 " (longest %.3f ms), asked again %" PRIu64 ", let go %" PRIu64 ", checked %" PRIu64 " dead, in one stop %u\n", w->commits, (double)w->commit_most / 3e6,
             w->asked, w->let_go, w->checked, rt->gcp.in_one);
     fprintf(stderr, "gc thread JS Mcycles: copy %.0f check %.0f free %.0f; copied by class", w->work[0] / 1e6, w->work[1] / 1e6, w->work[2] / 1e6);
@@ -2598,10 +2720,10 @@ static void gcw_settle(JSRuntime *rt)
         for (k = 0; k < 20000 && (w->walks == walks || w->carrying || __atomic_load_n(&w->state, __ATOMIC_ACQUIRE) != GCW_IDLE); k++) {
             if (w->walks == walks && __atomic_load_n(&w->state, __ATOMIC_ACQUIRE) == GCW_IDLE)
                 w->again = true;
-            if (!JS_RunGCPieces(rt, 1000))
+            if (JS_RunGCPieces(rt, 1000) != 0)
                 usleep(100);
         }
-        for (k = 0; k < 100000 && JS_RunGCPieces(rt, 1000); k++);
+        for (k = 0; k < 100000 && JS_RunGCPieces(rt, 1000) == 0; k++);
         if (js_drc_pin(rt)) {                   /* what only the registers and the parked list still have */
             js_drc_reconcile_locked(rt);
             js_drc_unpin(rt);
