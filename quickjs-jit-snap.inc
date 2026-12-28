@@ -2268,6 +2268,20 @@ static void take_wrapped(JSContext *ctx, JSJitJob *job)
     }
 }
 
+/* Whether the captured variable `k` of `b`, whose cell is `vr`, is a const that has its value: nothing writes it any more. */
+static int jit_cell_fixed(JSRuntime *rt, const JSFunctionBytecode *b, uint32_t k, const JSVarRef *vr)
+{
+    const JSClosureVar *cv = &b->closure_var[k];
+    int tag = JS_VALUE_GET_TAG(vr->value);
+
+    if (!cv->is_const || vr->is_live || rt->jit->save != NULL ||
+        !(cv->closure_type == JS_CLOSURE_LOCAL || cv->closure_type == JS_CLOSURE_ARG || cv->closure_type == JS_CLOSURE_REF ||
+          cv->closure_type == JS_CLOSURE_MODULE_DECL || cv->closure_type == JS_CLOSURE_MODULE_IMPORT))
+        return 0;
+    return tag == JS_TAG_OBJECT || tag == JS_TAG_INT || tag == JS_TAG_BOOL || tag == JS_TAG_STRING || tag == JS_TAG_UNDEFINED || tag == JS_TAG_NULL ||
+           JS_TAG_IS_FLOAT64(tag);
+}
+
 /* What the function objects among the constants captured, and those found there. A variable that holds a function nearly always keeps it: the
    code compares it with what it is now, instead of finding out each time what function it is. */
 static void take_fobjs(JSContext *ctx, JSJitJob *job)
@@ -2278,7 +2292,8 @@ static void take_fobjs(JSContext *ctx, JSJitJob *job)
     uint32_t i, k, cells = 0;
 
     in->fobjs = jj_alloc_raw(&in->arena, JJ_MAX_FOBJS * sizeof(JJFobj));
-    if (in->fobjs == NULL)
+    in->cobjs = jj_alloc_raw(&in->arena, JJ_MAX_COBJS * sizeof(JJCobj));
+    if (in->fobjs == NULL || in->cobjs == NULL)
         return;
     memset(seen, 0, sizeof(seen));
     for (i = 0; i < r->nv && in->nfobjs < JJ_MAX_FOBJS; i++) {
@@ -2305,28 +2320,40 @@ static void take_fobjs(JSContext *ctx, JSJitJob *job)
             ;
         if (k == in->nfns || cells + n > 4096)
             n = 0;                          /* its code is not looked at */
-        if (n != 0 && (c = jj_alloc(&in->arena, n * (2 * sizeof(uint64_t) + 1))) == NULL)
+        if (n != 0 && (c = jj_alloc(&in->arena, n * (2 * sizeof(uint64_t) + 2))) == NULL)
             return;
         cells += n;
         memmove(&in->fobjs[lo + 1], &in->fobjs[lo], (in->nfobjs - lo) * sizeof(JJFobj));
         in->nfobjs++;
-        in->fobjs[lo] = (JJFobj){ p, b, c, n, 0, c != NULL ? (uint8_t *)(c + 2 * n) : NULL };
+        in->fobjs[lo] = (JJFobj){ p, b, c, n, 0, c != NULL ? (uint8_t *)(c + 2 * n) : NULL, c != NULL ? (uint8_t *)(c + 2 * n) + n : NULL };
         for (k = 0; k < n; k++) {
             const JSVarRef *vr = p->u.func.var_refs[k];
             uint32_t h;
+            int fixed;
 
             if (vr == NULL || !vr->is_detached || vr->pvalue != &vr->value)
                 continue;
             if (Y_IS(vr))
                 y_promote_now((JSObject *)p->u.func.var_refs[k]);       /* its address is taken for one of an ordinary cell */
             c[2 * k] = (uint64_t)(uintptr_t)&vr->value;
-            if (!jit_is_function(vr->value))
+            fixed = jit_cell_fixed(ctx->rt, b, k, vr);
+            if (fixed && JS_VALUE_GET_TAG(vr->value) != JS_TAG_OBJECT) {
+                if (!jit_ref(ctx->rt, r, vr->value))
+                    return;
+                memcpy(&c[2 * k + 1], &vr->value, sizeof(uint64_t));
+                in->fobjs[lo].fixed[k] = 1;
+                continue;
+            }
+            if (!fixed && !jit_is_function(vr->value))
                 continue;
             h = (uint32_t)((uintptr_t)JS_VALUE_GET_OBJ(vr->value) >> 4) & 127;
             if (seen[h] != JS_VALUE_GET_OBJ(vr->value) && !jit_ref(ctx->rt, r, vr->value))
                 return;
             seen[h] = JS_VALUE_GET_OBJ(vr->value);
             memcpy(&c[2 * k + 1], &vr->value, sizeof(uint64_t));
+            in->fobjs[lo].fixed[k] = (uint8_t)fixed;
+            if (fixed && in->ncobjs < JJ_MAX_COBJS && !jit_is_function(vr->value))
+                in->cobjs[in->ncobjs++] = (JJCobj){ JS_VALUE_GET_OBJ(vr->value), JS_VALUE_GET_OBJ(vr->value)->class_id };
         }
     }
 }
@@ -2397,6 +2424,12 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     for (i = 0; i < in->nfns; i++)
         take_rest(ctx, job, i);
     take_wrapped(ctx, job);
+#if QJS_JIT_DEBUG
+    if (in->dump)
+        for (i = 0; i < in->nfns; i++)
+            fprintf(stderr, "taken along %u: line %d, %u bytes, flags %x, several %d\n", i, ((JSFunctionBytecode *)in->fns[i].b)->line_num, in->fns[i].len,
+                    in->fns[i].flags, calls_several(&in->fns[i]));
+#endif
     take_trans(ctx, job);
     memset(&in->self_new, 0, sizeof(in->self_new));
     in->self_new.fn = in->self_new.selffn = in->self_new.ishape = -1;

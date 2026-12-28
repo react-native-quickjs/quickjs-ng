@@ -454,8 +454,16 @@ typedef struct JJFobj {
     uint32_t ncells;
     uint8_t used;
     uint8_t *cused;                 /* per variable: 1 its place, 2 its value; NULL with no variables */
+    uint8_t *fixed;                 /* per variable: a const that has its value, which needs no check */
 } JJFobj;
+
+/* An object that a const holds, and its class, which an object keeps. */
+typedef struct JJCobj {
+    const void *obj;
+    uint32_t cls;
+} JJCobj;
 #define JJ_MAX_FOBJS 256
+#define JJ_MAX_COBJS 128
 
 typedef struct JJInput {
     JJArena arena;
@@ -477,6 +485,8 @@ typedef struct JJInput {
     JJCallee self_new;              /* the constructor of a derived class: what is known of its own instances. ishape -1: nothing */
     JJFobj *fobjs;                  /* by address */
     uint32_t nfobjs;
+    JJCobj *cobjs;
+    uint32_t ncobjs;
     int32_t array_shape;            /* a new array's; -1: unknown */
     int32_t regexp_shape;           /* a new regexp's; -1: unknown */
     int32_t ta_shape[16];           /* that of a typed array with nothing of its own, by class from cls_ta_first, whose length is what the engine
@@ -695,7 +705,7 @@ enum {
     X(SLOT_OR, R_TAG, E_SHAPE | E_SLOT | E_COUNT | E_GLOBAL, 0, OF_PURE | OF_CHECK | OF_COLD) /* object, name, offset: the property's value for the shapes in the list `aux` (as CHECK_SHAPES), for others what a lookup finds */ \
     X(LEQ, R_BOOL, 0, 0, OF_PURE | OF_CHECK | OF_COLD) /* == of two values, as long as it runs no code; aux: invert */ \
     X(ELEM_OR, R_TAG, E_SHAPE | E_COUNT | E_ELEMS, 0, OF_PURE | OF_CHECK | OF_COLD) /* array, index: the element, or undefined when there is none; aux 1: whether there is one */ \
-    X(CHECK_END, R_NONE, E_SHAPE | E_SLOT | E_COUNT, 0, OF_PURE | OF_CHECK) /* a plain array without holes that ends with its last element */ \
+    X(CHECK_END, R_NONE, E_SHAPE | E_SLOT | E_COUNT, 0, OF_PURE | OF_CHECK) /* a plain array that ends with its last element; without holes, unless aux */ \
     X(GROW, R_NONE, 0, E_SLOT | E_ELEMS | E_COUNT | E_KEEP, OF_COLD | OF_CHECK) /* array, index: there is an element, a new last one if need be */ \
     X(SHRINK, R_NONE, 0, E_SLOT | E_COUNT | E_KEEP, 0) /* array: without its last element, which holds nothing any more */ \
     X(CELL_PTR, R_PTR, E_COUNT, 0, OF_PURE) /* where the closure's variable `aux` lives; that only changes when its frame ends, in a call */ \

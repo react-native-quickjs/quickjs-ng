@@ -683,8 +683,8 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
             return o;
         x = jj_at(g, i);
         if (x->op == J_CONST_I32 && (int32_t)x->aux < 0) {
-            /* from the end, which is that of the elements */
-            jb_check(jb, J_CHECK_END, R_NONE, 0, o, JN_NONE, 0, JX_BOUNDS);
+            /* from the end, which is that of the elements; the load finds out whether there is a hole */
+            jb_check(jb, J_CHECK_END, R_NONE, 0, o, JN_NONE, 1, JX_BOUNDS);
             n = jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0);
             i = jb_node(jb, J_IADDW, R_I32, JT_INT, n, i, JN_NONE, 0);
         } else {
@@ -726,7 +726,7 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
                 jb->effect = 1;
                 return jb_node(jb, J_IADDW, R_I32, JT_INT, i, jb_i32(jb, 1), JN_NONE, 0);
             }
-            jb_check(jb, J_CHECK_END, R_NONE, 0, o, JN_NONE, 0, JX_BOUNDS);
+            jb_check(jb, J_CHECK_END, R_NONE, 0, o, JN_NONE, 1, JX_BOUNDS);     /* a hole elsewhere does no harm */
             i = jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0);
             jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, jb_i32(jb, 0), i, 0, JX_BOUNDS);
             i = jb_node(jb, J_ISUBW, R_I32, JT_INT, i, jb_i32(jb, 1), JN_NONE, 0);
@@ -1428,6 +1428,8 @@ static uint32_t call_seen(JB *jb, const JJCall *cf, uint32_t callee, uint32_t th
             return call_target(jb, &k1, callee, thisv, args, argc, dst, 0);
         return window_call(jb, generic, callee, thisv, args, argc);
     }
+    if (kbc != NULL && !ctor)
+        return call_target(jb, &cf->t[i], callee, thisv, args, argc, dst, 0);   /* no check that could have failed */
     if (cf == NULL || cf->n == 0) {
         if (fb == 0 && cf != NULL && !(fn->flags & JFN_AOT)) {
             jb_exit(jb, JX_COLD);

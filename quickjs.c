@@ -957,6 +957,7 @@ struct JSRuntime {
     uint32_t zct_cap;
     uint32_t zct_nobj;
     uint32_t zct_limit;
+    size_t zct_large; /* bytes that large values among them keep */
     /* Plain objects parked by js_drc_zero stay on gc_obj_list and are named here instead (in_zct set, count zero or
        resurrected); a reconcile scans this array rather than moving every parked object between lists. */
     JSGCObjectHeader **zpark;
@@ -1723,7 +1724,7 @@ typedef struct JSVarRef {
     JSGCObjectHeader header; /* {link}; must come first so &p->header == p */
     uint8_t is_detached;
     uint8_t is_lexical; /* only used with global variables */
-    uint8_t is_const; /* only used with global variables */
+    uint8_t is_live; /* a module imports it that calls it const, while the exporting module can write it */
     /* Set for an open var_ref that captures a local of a coroutine (async
        function / generator / async generator): such a var_ref holds a counted
        reference to that coroutine's GC object and is itself a GC object, so
@@ -4800,18 +4801,61 @@ static inline void *arena_get_block(JSArena *ar, unsigned int idx,
 
 /* The span of addresses the allocator has ever returned a block from, so the native-stack scan can skip a word that cannot point into a heap block
    (a return address, a stack address, a small integer). A block only ever lies inside it. */
-static uintptr_t js_heap_lo = ~(uintptr_t)0, js_heap_hi;
-/* Runtimes on other threads widen the span at the same time: an update lost there would leave a block outside it, and the scan would miss its
-   root. A block is new memory far less often than the span already holds it, so the test is a plain load and only a widening takes a CAS. */
-static inline void js_heap_note(const void *p, size_t size)
+typedef struct JSHeapSpan {
+    uintptr_t lo, hi;
+} JSHeapSpan;
+#define JS_HEAP_SPAN_NONE { ~(uintptr_t)0, 0 }
+static JSHeapSpan js_heap_all = JS_HEAP_SPAN_NONE;
+/* The same for each part of 4 GB that has blocks. An allocator that takes memory from below the libraries and from the program's own end has blocks
+   on both sides of the native stack, and then nothing on the stack lies outside the one span. */
+enum { JS_HEAP_PARTS = 6 };
+static uint32_t js_heap_part[JS_HEAP_PARTS];    /* js_heap_page of its addresses; 0: not in use */
+static JSHeapSpan js_heap_span[JS_HEAP_PARTS] = { JS_HEAP_SPAN_NONE, JS_HEAP_SPAN_NONE, JS_HEAP_SPAN_NONE, JS_HEAP_SPAN_NONE, JS_HEAP_SPAN_NONE,
+                                                  JS_HEAP_SPAN_NONE };
+static uint32_t js_heap_many;                   /* there are more parts than that: only the one span holds all */
+
+static inline uint32_t js_heap_page(uintptr_t a)
 {
-    uintptr_t a = (uintptr_t)p, e = a + size, o;
-    o = __atomic_load_n(&js_heap_lo, __ATOMIC_RELAXED);
-    while (a < o && !__atomic_compare_exchange_n(&js_heap_lo, &o, a, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+#if INTPTR_MAX > INT32_MAX
+    return (uint32_t)(a >> 32) + 1;
+#else
+    return 1;
+#endif
+}
+
+/* Runtimes on other threads widen a span at the same time: an update lost there would leave a block outside it, and the scan would miss its
+   root. A block is new memory far less often than the span already holds it, so the test is a plain load and only a widening takes a CAS. */
+static inline void js_heap_widen(JSHeapSpan *s, uintptr_t a, uintptr_t e)
+{
+    uintptr_t o = __atomic_load_n(&s->lo, __ATOMIC_RELAXED);
+
+    while (a < o && !__atomic_compare_exchange_n(&s->lo, &o, a, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
         ;
-    o = __atomic_load_n(&js_heap_hi, __ATOMIC_RELAXED);
-    while (e > o && !__atomic_compare_exchange_n(&js_heap_hi, &o, e, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+    o = __atomic_load_n(&s->hi, __ATOMIC_RELAXED);
+    while (e > o && !__atomic_compare_exchange_n(&s->hi, &o, e, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
         ;
+}
+
+static void js_heap_note(const void *p, size_t size)
+{
+    uintptr_t a = (uintptr_t)p, e = a + size;
+    uint32_t page, last = js_heap_page(e - 1);
+    int i;
+
+    js_heap_widen(&js_heap_all, a, e);
+    for (page = js_heap_page(a); page <= last; page++) {
+        for (i = 0; i < JS_HEAP_PARTS; i++) {
+            uint32_t k = __atomic_load_n(&js_heap_part[i], __ATOMIC_RELAXED);
+
+            if (k == page || (k == 0 && (__atomic_compare_exchange_n(&js_heap_part[i], &k, page, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) || k == page)))
+                break;
+        }
+        /* a block over the end of a part is in the spans of both */
+        if (i < JS_HEAP_PARTS)
+            js_heap_widen(&js_heap_span[i], a, e);
+        else
+            __atomic_store_n(&js_heap_many, 1, __ATOMIC_RELAXED);
+    }
 }
 
 #if JS_ARENA_REGIONS
@@ -16662,19 +16706,22 @@ static void js_drc_push(JSRuntime *rt, JSValue v)
 /* A parked value that retains at least this many bytes should force a
    reconcile soon, rather than waiting for the count-based safepoint trigger. */
 #define JS_DRC_LARGE_VALUE_MIN (64 * 1024)
+#define JS_DRC_LARGE_VALUES_MAX (512 * 1024)       /* what they may keep together until the next reconcile */
 
 /* True when parking 'v' would keep a large buffer alive: a long string or rope,
    a large BigInt, or an object owning a large array buffer / typed array. */
-static bool js_drc_value_is_large(JSValue v)
+static size_t js_drc_large_size(JSValue v)
 {
     switch (JS_VALUE_GET_TAG(v)) {
     case JS_TAG_STRING:
         {
             JSString *p = JS_VALUE_GET_STRING(v);
             if ((uint32_t)(p->len << p->is_wide_char) < JS_DRC_LARGE_VALUE_MIN)
-                return false;
+                return 0;
             /* a slice is a header and a reference to its parent: it retains the characters only when it alone owns the parent */
-            return p->kind != JS_STRING_KIND_SLICE || JS_REF_COUNT(((JSStringSlice *)&p[1])->parent) == 1;
+            if (p->kind == JS_STRING_KIND_SLICE && JS_REF_COUNT(((JSStringSlice *)&p[1])->parent) != 1)
+                return 0;
+            return (size_t)p->len << p->is_wide_char;
         }
     case JS_TAG_STRING_ROPE:
         {
@@ -16684,21 +16731,23 @@ static bool js_drc_value_is_large(JSValue v)
             JSStringRope *r = JS_VALUE_GET_STRING_ROPE(v);
             int i;
             if (r->len < JS_DRC_LARGE_VALUE_MIN)
-                return false;
+                return 0;
             for (i = 0; i < 2; i++) {
                 JSValue c = i ? r->right : r->left;
                 if (JS_VALUE_GET_TAG(c) == JS_TAG_STRING && JS_REF_COUNT(JS_VALUE_GET_PTR(c)) == 1) {
                     JSString *p = JS_VALUE_GET_STRING(c);
                     if ((uint32_t)(p->len << p->is_wide_char) >= JS_DRC_LARGE_VALUE_MIN)
-                        return true;
+                        return (size_t)p->len << p->is_wide_char;
                 }
             }
-            return false;
+            return 0;
         }
     case JS_TAG_BIG_INT:
         {
             JSBigInt *p = JS_VALUE_GET_PTR(v);
-            return (uint64_t)p->len * sizeof(js_limb_t) >= JS_DRC_LARGE_VALUE_MIN;
+            size_t size = p->len * sizeof(js_limb_t);
+
+            return size >= JS_DRC_LARGE_VALUE_MIN ? size : 0;
         }
     case JS_TAG_OBJECT:
         {
@@ -16707,8 +16756,7 @@ static bool js_drc_value_is_large(JSValue v)
             case JS_CLASS_ARRAY_BUFFER:
             case JS_CLASS_SHARED_ARRAY_BUFFER:
                 /* A failed allocation leaves the object with a NULL buffer. */
-                return p->u.array_buffer != NULL &&
-                       p->u.array_buffer->byte_length >= JS_DRC_LARGE_VALUE_MIN;
+                return p->u.array_buffer != NULL && p->u.array_buffer->byte_length >= JS_DRC_LARGE_VALUE_MIN ? p->u.array_buffer->byte_length : 0;
             case JS_CLASS_UINT8C_ARRAY:
             case JS_CLASS_INT8_ARRAY:
             case JS_CLASS_UINT8_ARRAY:
@@ -16724,14 +16772,14 @@ static bool js_drc_value_is_large(JSValue v)
             case JS_CLASS_DATAVIEW:
                 {
                     JSTypedArray *ta = p->u.array.u1.typed_array;
-                    return ta != NULL && ta->length >= JS_DRC_LARGE_VALUE_MIN;
+                    return ta != NULL && ta->length >= JS_DRC_LARGE_VALUE_MIN ? ta->length : 0;
                 }
             default:
-                return false;
+                return 0;
             }
         }
     default:
-        return false;
+        return 0;
     }
 }
 
@@ -16817,7 +16865,7 @@ static void js_drc_zero_slow(JSRuntime *rt, JSValue v)
             return;
         }
         if (likely(((JSObject *)p)->class_id == JS_CLASS_OBJECT)) {
-            /* A plain object is not a value js_drc_value_is_large() can call
+            /* A plain object is not a value js_drc_large_size() can call
                large, so parking it takes neither the tag switch below nor the
                large-value walk. */
 #ifdef QJS_DRC_STATS
@@ -16859,10 +16907,13 @@ static void js_drc_zero_slow(JSRuntime *rt, JSValue v)
             return;
         }
     }
-    if (js_drc_value_is_large(v)) {
-        /* One large value can dominate the parked memory before allocation
-           pressure is even felt; make the next safepoint reconcile. */
-        rt->zct_limit = 0;
+    {
+        size_t large = js_drc_large_size(v);
+
+        /* Large values can dominate the parked memory before allocation pressure is even felt: with so much of them the next safepoint reconciles.
+           Not for each one: a program that takes a buffer of 64 KB for each file would pay for a scan of the stack with every file. */
+        if (unlikely(large != 0) && (rt->zct_large += large) >= JS_DRC_LARGE_VALUES_MAX)
+            rt->zct_limit = 0;
     }
     switch (tag) {
     case JS_TAG_OBJECT:
@@ -17081,35 +17132,81 @@ static void ss_scan_coro_frames(JSRuntime *rt, uintptr_t lo, uintptr_t hi)
 #ifndef SS_NO_ASAN
 #define SS_NO_ASAN
 #endif
-/* Goes over words of the stack that point neither into the nursery nor between the lowest and the highest block of the heap: small numbers, tagged
-   values, return addresses. Four at a time, by the upper halves; one that is not told apart that way is left to the caller. */
-static inline SS_NO_ASAN __attribute__((always_inline)) uintptr_t *ss_skip(uintptr_t *w, uintptr_t *end)
+/* The upper halves of the addresses that the scan looks for: those of the nursery and of the parts of the heap. */
+typedef struct SSHalves {
+    uint32_t v[4][4];           /* each four times */
+    int none;                   /* there are more: every word is looked at */
+} SSHalves;
+
+static void ss_halves(SSHalves *q)
+{
+    int i, k, n = 0;
+
+    memset(q, 0, sizeof(*q));
+#if INTPTR_MAX > INT32_MAX
+    for (i = -1; i < JS_HEAP_PARTS; i++) {
+        uint32_t page = i < 0 ? js_heap_page((uintptr_t)Y_BASE) : __atomic_load_n(&js_heap_part[i], __ATOMIC_RELAXED);
+
+        if (page == 0 || (i >= 0 && page == js_heap_page((uintptr_t)Y_BASE)))
+            continue;
+        if (n == 4) {
+            q->none = 1;
+            return;
+        }
+        for (k = 0; k < 4; k++)
+            q->v[n][k] = page - 1;
+        n++;
+    }
+    for (; n < 4; n++)
+        memcpy(q->v[n], q->v[0], sizeof(q->v[0]));
+#endif
+    q->none = js_heap_many;
+}
+
+/* Whether a block of the heap can be at `v`. */
+static inline bool ss_in_heap(uintptr_t v)
+{
+    uint32_t page = js_heap_page(v);
+    int i;
+
+    if (unlikely(js_heap_many))
+        return v - js_heap_all.lo < js_heap_all.hi - js_heap_all.lo;
+    for (i = 0; i < JS_HEAP_PARTS && js_heap_part[i] != 0; i++)
+        if (js_heap_part[i] == page)
+            return v - js_heap_span[i].lo < js_heap_span[i].hi - js_heap_span[i].lo;
+    return false;
+}
+
+/* Goes over words of the stack that point neither into the nursery nor to a part of the heap: small numbers, tagged values, addresses on the stack
+   itself. Four at a time, by the upper halves; one that is not told apart that way is left to the caller. */
+static inline SS_NO_ASAN __attribute__((always_inline)) uintptr_t *ss_skip(uintptr_t *w, uintptr_t *end, const SSHalves *q)
 {
 #if defined(JS_SIMD) && INTPTR_MAX > INT32_MAX
-    uintptr_t a = js_heap_lo < Y_BASE ? js_heap_lo : (uintptr_t)Y_BASE, b = js_heap_hi > Y_BASE ? js_heap_hi : (uintptr_t)Y_BASE;
+    if (unlikely(q->none))
+        return w;
 #if defined(__SSE2__)
-    __m128i lo = _mm_set1_epi32((int)(a >> 32)), hi = _mm_set1_epi32((int)(b >> 32));       /* both below 2^31: user addresses have 47 bits */
-
     for (; end - w >= 4; w += 4) {
         __m128i x = _mm_loadu_si128((const __m128i *)w), y = _mm_loadu_si128((const __m128i *)(w + 2));
         __m128i h = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(x), _mm_castsi128_ps(y), _MM_SHUFFLE(3, 1, 3, 1)));
-        int m = _mm_movemask_ps(_mm_castsi128_ps(_mm_or_si128(_mm_cmplt_epi32(h, lo), _mm_cmpgt_epi32(h, hi)))) ^ 15;
+        __m128i a = _mm_or_si128(_mm_cmpeq_epi32(h, _mm_loadu_si128((const __m128i *)q->v[0])), _mm_cmpeq_epi32(h, _mm_loadu_si128((const __m128i *)q->v[1])));
+        __m128i b = _mm_or_si128(_mm_cmpeq_epi32(h, _mm_loadu_si128((const __m128i *)q->v[2])), _mm_cmpeq_epi32(h, _mm_loadu_si128((const __m128i *)q->v[3])));
+        int m = _mm_movemask_ps(_mm_castsi128_ps(_mm_or_si128(a, b)));
 
         if (m != 0)
             return w + ctz32((unsigned)m);
     }
 #else
-    uint32x4_t lo = vdupq_n_u32((uint32_t)(a >> 32)), hi = vdupq_n_u32((uint32_t)(b >> 32));
-
     for (; end - w >= 4; w += 4) {
         uint32x4_t h = vuzp2q_u32(vreinterpretq_u32_u64(vld1q_u64((const uint64_t *)w)), vreinterpretq_u32_u64(vld1q_u64((const uint64_t *)w + 2)));
 
-        if (vmaxvq_u32(vandq_u32(vcgeq_u32(h, lo), vcleq_u32(h, hi))) != 0)
+        if (vmaxvq_u32(vorrq_u32(vorrq_u32(vceqq_u32(h, vld1q_u32(q->v[0])), vceqq_u32(h, vld1q_u32(q->v[1]))),
+                                 vorrq_u32(vceqq_u32(h, vld1q_u32(q->v[2])), vceqq_u32(h, vld1q_u32(q->v[3]))))) != 0)
             break;
     }
 #endif
 #else
     (void)end;
+    (void)q;
 #endif
     return w;
 }
@@ -17119,6 +17216,7 @@ static __attribute__((noinline)) SS_NO_ASAN void ss_scan(JSRuntime *rt)
     uintptr_t lo, hi = rt->stack_top, *w;
     uint32_t i, k;
     struct list_head *el;
+    SSHalves q;
     if (unlikely(!ss_hash)) {
         ss_failed = true;
         return;
@@ -17139,18 +17237,19 @@ static __attribute__((noinline)) SS_NO_ASAN void ss_scan(JSRuntime *rt)
     ss_sw_sorted = 0;
     memset(ss_bl, 0, sizeof ss_bl);
     if (++ss_hep == 0) { memset(ss_hs, 0, sizeof ss_hs); ss_hep = 1; }
+    ss_halves(&q);
     w = (uintptr_t *)(lo & ~(uintptr_t)7);
     ss_stat[0] += (hi - (uintptr_t)w) / sizeof(*w);
     for (; (uintptr_t)w < hi; w++) {
         uintptr_t v;
 
-        w = ss_skip(w, (uintptr_t *)hi);
+        w = ss_skip(w, (uintptr_t *)hi, &q);
         if ((uintptr_t)w >= hi)
             break;
         v = *w;
         if (Y_REG((void *)v) && ss_young_word(rt->nursery, v))
             continue;
-        if (ss_on == 1 && (v - js_heap_lo < js_heap_hi - js_heap_lo || Y_REG((void *)v))) {
+        if (ss_on == 1 && (ss_in_heap(v) || Y_REG((void *)v))) {
             if (!y_table_room(&ss_sw, &ss_sw_cap, ss_sw_n + 1, 4096)) { ss_failed = true; return; }
             ss_sw[ss_sw_n++] = v; ss_stat[2]++;
             if (ss_sw_n <= (1u << (SS_HT_BITS - 1))) ss_hadd(v);
@@ -17718,6 +17817,7 @@ static void js_drc_rearm_malloc_mark(JSRuntime *rt)
 {
     size_t m = rt->malloc_state.malloc_size;
     size_t slack = m >> 2;
+    rt->zct_large = 0;
     if (slack < js_drc_slack_min)
         slack = js_drc_slack_min;
     rt->drc_malloc_mark = m + slack;
@@ -33813,14 +33913,13 @@ static __attribute__((noinline)) JSValue build_for_in_iterator(JSContext *ctx, J
     {
         /* A chain of non-proxy links is read in place: each link holds the next, nothing
            here runs JavaScript, and an ordinary chain is finite (no interrupt poll needed).
-           A proxy on the way, or a link whose keys need the general enumeration, takes the
-           walk below. */
+           A link whose keys need the general enumeration takes the walk below. */
         JSObject *q = JS_VALUE_GET_OBJ(obj);
         int r = 0;
 
         for (;;) {
             if (q->class_id == JS_CLASS_PROXY)
-                break;
+                goto slow_path;
             q = q->shape->proto;
             if (q == NULL)
                 goto chain_clear;
@@ -33830,6 +33929,10 @@ static __attribute__((noinline)) JSValue build_for_in_iterator(JSContext *ctx, J
             if (r < 0)
                 break;
         }
+        /* each proxy is asked for its keys once, so none may be in the walk that only looks whether there are any */
+        for (; q != NULL; q = q->shape->proto)
+            if (q->class_id == JS_CLASS_PROXY)
+                goto slow_path;
     }
     obj1 = js_dup(obj);
     for(;;) {
@@ -33907,15 +34010,18 @@ static __attribute__((noinline)) JSValue build_for_in_iterator(JSContext *ctx, J
        prototype chain */
     obj1 = js_dup(obj);
     for(;;) {
+        /* a proxy says of a key whether it is enumerable when the loop has come to it (js_for_in_has) */
+        const bool asks = JS_VALUE_GET_OBJ(obj1)->class_id == JS_CLASS_PROXY;
+
         if (JS_GetOwnPropertyNamesInternal(ctx, &tab_atom, &tab_atom_count,
                                            JS_VALUE_GET_OBJ(obj1),
-                                           JS_GPN_STRING_MASK | JS_GPN_SET_ENUM)) {
+                                           JS_GPN_STRING_MASK | (asks ? 0 : JS_GPN_SET_ENUM))) {
             JS_FreeValue(ctx, obj1);
             goto fail;
         }
         for(i = 0; i < tab_atom_count; i++) {
             if (JS_DefinePropertyValue(ctx, enum_obj, tab_atom[i].atom, JS_NULL,
-                                       (tab_atom[i].is_enumerable ?
+                                       (asks || tab_atom[i].is_enumerable ?
                                         JS_PROP_ENUMERABLE : 0)) < 0) {
                 js_free_prop_enum(ctx, tab_atom, tab_atom_count);
                 JS_FreeValue(ctx, obj1);
@@ -33959,32 +34065,63 @@ static JSValue js_index_to_string(JSContext *ctx, uint32_t idx)
     return JS_AtomToValue(ctx, __JS_AtomFromUInt32(idx));
 }
 
-/* Is the name of a for-in still there? A proxy in the prototype chain is asked for the property too: its `has` can deny one that it lists. */
+/* Is the name of a for-in still there? As JS_HasProperty, but a proxy on the way is asked for the property and not for `has`, and one that it
+   calls not enumerable is no name of the loop. */
 static int js_for_in_has(JSContext *ctx, JSValueConst obj, JSAtom prop)
 {
     JSObject *p;
     JSValue o;
-    int ret = JS_HasProperty(ctx, obj, prop);
+    int ret;
 
-    if (ret != 0 || JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
-        return ret;
-    for (p = JS_VALUE_GET_OBJ(obj); p != NULL && p->class_id != JS_CLASS_PROXY; p = p->shape->proto)
-        ;
-    if (p == NULL)
+    if (unlikely(JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT))
         return 0;
-    for (o = js_dup(JS_MKPTR(JS_TAG_OBJECT, p)); !JS_IsNull(o);) {
-        ret = JS_GetOwnPropertyInternal(ctx, NULL, JS_VALUE_GET_OBJ(o), prop);
-        if (ret == 0)
-            ret = js_poll_interrupts(ctx);
-        if (ret != 0) {
-            JS_FreeValue(ctx, o);
+    if (__JS_AtomIsTaggedInt(prop)) {
+        ret = js_index_present(ctx, JS_VALUE_GET_OBJ(obj), __JS_AtomToUInt32(prop));
+        if (ret >= 0)
             return ret;
+    }
+    /* `o` is held: a trap can take it out of the chain */
+    for (o = js_dup(obj); !JS_IsNull(o);) {
+        p = JS_VALUE_GET_OBJ(o);
+        if (p->class_id == JS_CLASS_PROXY) {
+            JSPropertyDescriptor desc;
+
+            ret = JS_GetOwnPropertyInternal(ctx, &desc, p, prop);
+            if (ret > 0) {
+                ret = (desc.flags & JS_PROP_ENUMERABLE) != 0;
+                js_free_desc(ctx, &desc);
+                goto done;
+            }
+            if (ret == 0)
+                ret = js_poll_interrupts(ctx);
+        } else {
+            if (p->is_exotic) {
+                const JSClassExoticMethods *em = ctx->rt->class_array[p->class_id].exotic;
+
+                if (em && em->has_property) {
+                    ret = em->has_property(ctx, o, prop);
+                    goto done;
+                }
+            }
+            ret = JS_GetOwnPropertyInternal(ctx, NULL, p, prop);
+            if (ret == 0 && is_typed_array(p->class_id)) {
+                ret = JS_AtomIsNumericIndex(ctx, prop);
+                if (ret > 0) {
+                    ret = 0;
+                    goto done;
+                }
+            }
         }
+        if (ret != 0)
+            goto done;
         o = JS_GetPrototypeFree(ctx, o);
         if (JS_IsException(o))
             return -1;
     }
     return 0;
+ done:
+    JS_FreeValue(ctx, o);
+    return ret;
 }
 
 /* enum_obj -> enum_obj value done */
@@ -34075,14 +34212,8 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
             if (prop == JS_ATOM_NULL || !(prs->flags & JS_PROP_ENUMERABLE))
                 continue;
         }
-        // check if the property was deleted unless we're dealing with a proxy
-        JSValue obj = it->obj;
-        if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT) {
-            JSObject *p = JS_VALUE_GET_OBJ(obj);
-            if (p->class_id == JS_CLASS_PROXY)
-                break;
-        }
-        ret = js_for_in_has(ctx, obj, prop);
+        /* it can have been deleted */
+        ret = js_for_in_has(ctx, it->obj, prop);
         if (ret < 0)
             return ret;
         if (ret)
@@ -35676,7 +35807,7 @@ static JSVarRef *js_create_var_ref(JSContext *ctx, bool is_gc_object)
     JS_REF_COUNT(var_ref) = 1;
     var_ref->is_detached = true;
     var_ref->is_lexical = false;
-    var_ref->is_const = false;
+    var_ref->is_live = false;
     var_ref->is_coro = false;
     var_ref->value = JS_UNDEFINED;
     var_ref->pvalue = &var_ref->value;
@@ -35724,7 +35855,7 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
         JS_REF_COUNT(var_ref) = 1;
         var_ref->is_detached = false;
         var_ref->is_lexical = false;
-        var_ref->is_const = false;
+        var_ref->is_live = false;
         var_ref->var_ref_idx = var_ref_idx;
         var_ref->stack_frame = sf;
         sf->var_refs[var_ref_idx] = var_ref;
@@ -35757,7 +35888,7 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
         JS_REF_COUNT(var_ref) = 1;
         var_ref->is_detached = true;
         var_ref->is_lexical = false;
-        var_ref->is_const = false;
+        var_ref->is_live = false;
         var_ref->is_coro = false;
         var_ref->value = js_dup(*pvalue);
         var_ref->pvalue = &var_ref->value;
@@ -76749,6 +76880,21 @@ static JSVarRef *js_get_local_export_var_ref1(JSContext *ctx, JSModuleDef *m,
 /* var_ref of a local export. For a re-exported import the slot is NULL until
    the source is linked, so follow the import alias; returns NULL if
    unresolvable (e.g. a re-export cycle with no concrete binding). */
+/* Whether the variable that `me` exports is a const of the module `m` itself: then an import has its value for good once there is one. */
+static bool js_export_is_const(const JSModuleDef *m, const JSExportEntry *me)
+{
+    const JSFunctionBytecode *b;
+    const JSClosureVar *cv;
+
+    if (m->init_func != NULL || JS_VALUE_GET_TAG(m->func_obj) != JS_TAG_OBJECT || !js_class_has_bytecode(JS_VALUE_GET_OBJ(m->func_obj)->class_id))
+        return false;
+    b = JS_VALUE_GET_OBJ(m->func_obj)->u.func.function_bytecode;
+    if ((uint32_t)me->u.local.var_idx >= (uint32_t)b->closure_var_count)
+        return false;
+    cv = &b->closure_var[me->u.local.var_idx];
+    return cv->closure_type == JS_CLOSURE_MODULE_DECL && cv->is_const;
+}
+
 static JSVarRef *js_get_local_export_var_ref(JSContext *ctx, JSModuleDef *m,
                                              JSExportEntry *me)
 {
@@ -77151,7 +77297,7 @@ static JSVarRef *js_create_module_var(JSContext *ctx, bool is_lexical)
     var_ref->pvalue = &var_ref->value;
     var_ref->is_detached = true;
     var_ref->is_lexical = false;
-    var_ref->is_const = false;
+    var_ref->is_live = false;
     var_ref->is_coro = false;
     add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
     return var_ref;
@@ -77448,6 +77594,8 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
                             JS_AtomGetStr(ctx, buf3, sizeof(buf3), res_m->module_name));
                         goto fail;
                     }
+                    if (!js_export_is_const(res_m, res_me))
+                        var_ref->is_live = true;
                     JS_VAR_REF_DUP(var_ref);
                     js_set_module_var(ctx, &var_refs[mi->var_idx], var_ref);
 
