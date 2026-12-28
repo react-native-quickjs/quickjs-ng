@@ -591,24 +591,6 @@ static int js_embed_classes(JSRuntime *rt)
     return 0;
 }
 
-static void js_free_job_list(JSRuntime *rt, JSJobEntry *e)
-{
-    JSJobEntry *next;
-    int i;
-
-    for (; e != NULL; e = next) {
-        next = e->next;
-        if (e->kind == JS_JOB_AWAIT) {
-            js_async_function_free(rt, js_job_waiter(e));
-            JS_FreeValueRT(rt, e->argv[1]);
-        }
-        for (i = 0; i < e->argc; i++)
-            JS_FreeValueRT(rt, e->argv[i]);
-        JS_FreeValueRT(rt, e->continuation);
-        js_free_rt(rt, e);
-    }
-}
-
 /* The runtime ends: everything here that holds a value lets go of it, before the last collection. */
 static void js_embed_release(JSRuntime *rt)
 {
@@ -1038,13 +1020,10 @@ int JS_RunJobs(JSRuntime *rt, QJSJobQueue *q, QJSJobErrorHook *hook, void *opaqu
             if (q != NULL) {
                 e = q->first;
                 q->first = q->last = NULL;
+                js_free_job_list(rt, e);
             } else {
-                e = rt->job_first;
-                rt->job_first = NULL;
-                rt->job_head = rt->job_tail = 0;
-                rt->job_lost = false;
+                JS_DropPendingJobs(rt);
             }
-            js_free_job_list(rt, e);
             ret = -1;
             break;
         }

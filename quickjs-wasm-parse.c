@@ -317,7 +317,7 @@ static uint32_t count(JWRd *r, uint32_t max)
     return n;
 }
 
-static int utf8(const uint8_t *p, const uint8_t *end)
+int jw_utf8(const uint8_t *p, const uint8_t *end)
 {
     while (p < end) {
         uint32_t c = *p++, min;
@@ -353,7 +353,7 @@ static JWName name(JWRd *r)
 
     if (p == NULL || r->err != NULL)
         return n;
-    if (!utf8(p, p + len)) {
+    if (!jw_utf8(p, p + len)) {
         r->p = p;
         jw_fail(r, "malformed UTF-8 encoding");
         return n;

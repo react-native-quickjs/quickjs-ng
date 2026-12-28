@@ -313,7 +313,7 @@ static JSObject *js_running_frame(JSContext *ctx, JSValue *name, JSThrowPlace *p
     for (i = 0; i < n; i++) {
         JSFunctionBytecode *b = bt[i].bc ? bt[i].bc : js_code_of(bt[i].func);
 
-        if (!b || !b->script)
+        if (!b || !(b->script || (place && js_eval_debugged(ctx))))
             continue;
         if (place && bt[i].rpc >= 0) {
             *name = b->func_name != JS_ATOM_NULL && b->func_name != JS_ATOM__eval_ ? JS_AtomToString(ctx, b->func_name) : JS_NULL;
@@ -331,18 +331,18 @@ static JSObject *js_running_script(JSContext *ctx)
     return js_running_frame(ctx, NULL, NULL);
 }
 
-static JSObject *js_embed_eval_script(JSContext *ctx, const char *text, size_t len)
+/* The script of evaluated text, which `from` evaluated at `place` in the function of that name. Takes `name` and `place`. */
+static JSObject *js_embed_script_of_eval(JSContext *ctx, const char *text, size_t len, JSObject *from, JSValue name, JSThrowPlace place)
 {
-    JSValue name = JS_NULL;
-    JSThrowPlace place = { 0 };
-    JSObject *from = ctx->rt->embed.last_script_id != 0 ? js_running_frame(ctx, &name, &place) : NULL, *p;
+    JSObject *p;
     JSScript *s;
-
     QJSSource src = { .text = text, .len = len };
     JSSourceText *t;
 
-    if (!from)
+    if (!from && !place.bc) {
+        JS_FreeValue(ctx, name);
         return NULL;
+    }
     t = js_embed_text(ctx, &src, "", "");
     p = t ? js_new_script(ctx, t, JS_UNDEFINED) : NULL;
     if (!p) {
@@ -355,10 +355,22 @@ static JSObject *js_embed_eval_script(JSContext *ctx, const char *text, size_t l
     s->eval_name = name;
     s->eval_place = place;
     s->is_eval = true;
-    s->module = js_script_of(from)->module;
-    s->host_data = js_dup(js_script_of(from)->host_data);
+    if (from) {
+        s->module = js_script_of(from)->module;
+        s->host_data = js_dup(js_script_of(from)->host_data);
+    }
     js_magic_comments(ctx, text, len, &s->source_url, &s->source_map_url);
     return p;
+}
+
+static JSObject *js_embed_eval_script(JSContext *ctx, const char *text, size_t len)
+{
+    JSValue name = JS_NULL;
+    JSThrowPlace place = { 0 };
+    /* a debugger tells of every code where it was evaluated, also in what is no script of the host */
+    JSObject *from = ctx->rt->embed.last_script_id != 0 || js_eval_debugged(ctx) ? js_running_frame(ctx, &name, &place) : NULL;
+
+    return js_embed_script_of_eval(ctx, text, len, from, name, place);
 }
 
 /* A function whose body is still in saved code gets it. No collection starts meanwhile. */

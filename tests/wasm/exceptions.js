@@ -342,4 +342,16 @@ for (const old of [false, true]) {
   throws(() => load(true, 0, own), WebAssembly.LinkError, 'tag');
   throws(() => new WebAssembly.Tag({ parameters: ['i32\0'] }), TypeError);
 }
+// the error of a trap and that of a full stack say where they come from
+{
+  const m = new Mod();
+  m.func([], [], [], [O.unreachable], 'f');
+  const { f } = m.make();
+  function calls() { f(); }
+  const e = traps(calls, 'unreachable');
+  ok(typeof e.stack === 'string' && e.stack.includes('calls'), 'stack of a trap');
+  function deep() { deep(); }
+  const full = throws(deep, RangeError);
+  ok(typeof full.stack === 'string' && full.stack.includes('deep'), 'stack of a full stack');
+}
 done('exceptions');
