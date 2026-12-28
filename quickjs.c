@@ -950,6 +950,7 @@ struct JSRuntime {
     uint32_t zct_cap;
     uint32_t zct_nobj;
     uint32_t zct_limit;
+    size_t zct_large; /* bytes that large values among them keep */
     /* Plain objects parked by js_drc_zero stay on gc_obj_list and are named here instead (in_zct set, count zero or
        resurrected); a reconcile scans this array rather than moving every parked object between lists. */
     JSGCObjectHeader **zpark;
@@ -16549,19 +16550,22 @@ static void js_drc_push(JSRuntime *rt, JSValue v)
 /* A parked value that retains at least this many bytes should force a
    reconcile soon, rather than waiting for the count-based safepoint trigger. */
 #define JS_DRC_LARGE_VALUE_MIN (64 * 1024)
+#define JS_DRC_LARGE_VALUES_MAX (512 * 1024)       /* what they may keep together until the next reconcile */
 
 /* True when parking 'v' would keep a large buffer alive: a long string or rope,
    a large BigInt, or an object owning a large array buffer / typed array. */
-static bool js_drc_value_is_large(JSValue v)
+static size_t js_drc_large_size(JSValue v)
 {
     switch (JS_VALUE_GET_TAG(v)) {
     case JS_TAG_STRING:
         {
             JSString *p = JS_VALUE_GET_STRING(v);
             if ((uint32_t)(p->len << p->is_wide_char) < JS_DRC_LARGE_VALUE_MIN)
-                return false;
+                return 0;
             /* a slice is a header and a reference to its parent: it retains the characters only when it alone owns the parent */
-            return p->kind != JS_STRING_KIND_SLICE || JS_REF_COUNT(((JSStringSlice *)&p[1])->parent) == 1;
+            if (p->kind == JS_STRING_KIND_SLICE && JS_REF_COUNT(((JSStringSlice *)&p[1])->parent) != 1)
+                return 0;
+            return (size_t)p->len << p->is_wide_char;
         }
     case JS_TAG_STRING_ROPE:
         {
@@ -16571,21 +16575,23 @@ static bool js_drc_value_is_large(JSValue v)
             JSStringRope *r = JS_VALUE_GET_STRING_ROPE(v);
             int i;
             if (r->len < JS_DRC_LARGE_VALUE_MIN)
-                return false;
+                return 0;
             for (i = 0; i < 2; i++) {
                 JSValue c = i ? r->right : r->left;
                 if (JS_VALUE_GET_TAG(c) == JS_TAG_STRING && JS_REF_COUNT(JS_VALUE_GET_PTR(c)) == 1) {
                     JSString *p = JS_VALUE_GET_STRING(c);
                     if ((uint32_t)(p->len << p->is_wide_char) >= JS_DRC_LARGE_VALUE_MIN)
-                        return true;
+                        return (size_t)p->len << p->is_wide_char;
                 }
             }
-            return false;
+            return 0;
         }
     case JS_TAG_BIG_INT:
         {
             JSBigInt *p = JS_VALUE_GET_PTR(v);
-            return (uint64_t)p->len * sizeof(js_limb_t) >= JS_DRC_LARGE_VALUE_MIN;
+            size_t size = p->len * sizeof(js_limb_t);
+
+            return size >= JS_DRC_LARGE_VALUE_MIN ? size : 0;
         }
     case JS_TAG_OBJECT:
         {
@@ -16594,8 +16600,7 @@ static bool js_drc_value_is_large(JSValue v)
             case JS_CLASS_ARRAY_BUFFER:
             case JS_CLASS_SHARED_ARRAY_BUFFER:
                 /* A failed allocation leaves the object with a NULL buffer. */
-                return p->u.array_buffer != NULL &&
-                       p->u.array_buffer->byte_length >= JS_DRC_LARGE_VALUE_MIN;
+                return p->u.array_buffer != NULL && p->u.array_buffer->byte_length >= JS_DRC_LARGE_VALUE_MIN ? p->u.array_buffer->byte_length : 0;
             case JS_CLASS_UINT8C_ARRAY:
             case JS_CLASS_INT8_ARRAY:
             case JS_CLASS_UINT8_ARRAY:
@@ -16611,14 +16616,14 @@ static bool js_drc_value_is_large(JSValue v)
             case JS_CLASS_DATAVIEW:
                 {
                     JSTypedArray *ta = p->u.array.u1.typed_array;
-                    return ta != NULL && ta->length >= JS_DRC_LARGE_VALUE_MIN;
+                    return ta != NULL && ta->length >= JS_DRC_LARGE_VALUE_MIN ? ta->length : 0;
                 }
             default:
-                return false;
+                return 0;
             }
         }
     default:
-        return false;
+        return 0;
     }
 }
 
@@ -16704,7 +16709,7 @@ static void js_drc_zero_slow(JSRuntime *rt, JSValue v)
             return;
         }
         if (likely(((JSObject *)p)->class_id == JS_CLASS_OBJECT)) {
-            /* A plain object is not a value js_drc_value_is_large() can call
+            /* A plain object is not a value js_drc_large_size() can call
                large, so parking it takes neither the tag switch below nor the
                large-value walk. */
 #ifdef QJS_DRC_STATS
@@ -16746,10 +16751,13 @@ static void js_drc_zero_slow(JSRuntime *rt, JSValue v)
             return;
         }
     }
-    if (js_drc_value_is_large(v)) {
-        /* One large value can dominate the parked memory before allocation
-           pressure is even felt; make the next safepoint reconcile. */
-        rt->zct_limit = 0;
+    {
+        size_t large = js_drc_large_size(v);
+
+        /* Large values can dominate the parked memory before allocation pressure is even felt: with so much of them the next safepoint reconciles.
+           Not for each one: a program that takes a buffer of 64 KB for each file would pay for a scan of the stack with every file. */
+        if (unlikely(large != 0) && (rt->zct_large += large) >= JS_DRC_LARGE_VALUES_MAX)
+            rt->zct_limit = 0;
     }
     switch (tag) {
     case JS_TAG_OBJECT:
@@ -17635,6 +17643,7 @@ static void js_drc_rearm_malloc_mark(JSRuntime *rt)
 {
     size_t m = rt->malloc_state.malloc_size;
     size_t slack = m >> 2;
+    rt->zct_large = 0;
     if (slack < js_drc_slack_min)
         slack = js_drc_slack_min;
     rt->drc_malloc_mark = m + slack;
