@@ -12343,56 +12343,110 @@ static const uint32_t rope_bucket_len[ROPE_N_BUCKETS] = {
   267914296,  433494437,  701408733, 1134903170, /* > JS_STRING_LEN_MAX */
 };
 
-static int js_rebalance_string_rope_rec(JSContext *ctx, JSValue *buckets,
-                                        JSValueConst val)
+/* Short pieces that stand side by side become one. Otherwise a string that grows at both ends, as nested templates make it, keeps two pieces for every
+   step, and all of them are walked each time that it is too deep. */
+typedef struct JSRopePieces {
+    JSValue buckets[ROPE_N_BUCKETS];
+    JSValueConst first; /* the only piece in `text` */
+    uint32_t count, len;
+    bool wide;
+    union { uint8_t c8[JS_STRING_ROPE_SHORT_LEN]; uint16_t c16[JS_STRING_ROPE_SHORT_LEN]; } text;
+} JSRopePieces;
+
+/* Puts a string into the buckets. */
+static int js_rope_add_piece(JSContext *ctx, JSValue *buckets, JSValueConst val)
+{
+    JSString *p = JS_VALUE_GET_STRING(val);
+    uint32_t len, i;
+    JSValue a, b;
+
+    len = p->len;
+    if (len == 0)
+        return 0; /* nothing to do */
+    /* find the bucket i so that rope_bucket_len[i] <= len <
+       rope_bucket_len[i + 1] and concatenate the ropes in the
+       buckets before */
+    a = JS_NULL;
+    i = 0;
+    while (len >= rope_bucket_len[i + 1]) {
+        b = buckets[i];
+        if (!JS_IsNull(b)) {
+            buckets[i] = JS_NULL;
+            if (JS_IsNull(a)) {
+                a = b;
+            } else {
+                a = js_new_string_rope(ctx, b, a);
+                if (JS_IsException(a))
+                    return -1;
+            }
+        }
+        i++;
+    }
+    if (!JS_IsNull(a)) {
+        a = js_new_string_rope(ctx, a, js_dup(val));
+        if (JS_IsException(a))
+            return -1;
+    } else {
+        a = js_dup(val);
+    }
+    while (!JS_IsNull(buckets[i])) {
+        a = js_new_string_rope(ctx, buckets[i], a);
+        buckets[i] = JS_NULL;
+        if (JS_IsException(a))
+            return -1;
+        i++;
+    }
+    buckets[i] = a;
+    return 0;
+}
+
+/* Puts what is in `text` into the buckets. */
+static int js_rope_flush(JSContext *ctx, JSRopePieces *s)
+{
+    JSValue v;
+    int ret;
+
+    if (s->count == 0)
+        return 0;
+    if (s->count == 1) {
+        ret = js_rope_add_piece(ctx, s->buckets, s->first);
+    } else {
+        v = s->wide ? js_new_string16_len(ctx, s->text.c16, s->len) : js_new_string8_len(ctx, (const char *)s->text.c8, s->len);
+        if (JS_IsException(v))
+            return -1;
+        ret = js_rope_add_piece(ctx, s->buckets, v);
+        JS_FreeValue(ctx, v);
+    }
+    s->count = s->len = 0;
+    return ret;
+}
+
+static int js_rebalance_string_rope_rec(JSContext *ctx, JSRopePieces *s, JSValueConst val)
 {
     if (JS_VALUE_GET_TAG(val) == JS_TAG_STRING) {
         JSString *p = JS_VALUE_GET_STRING(val);
-        uint32_t len, i;
-        JSValue a, b;
+        uint32_t len = p->len;
 
-        len = p->len;
         if (len == 0)
-            return 0; /* nothing to do */
-        /* find the bucket i so that rope_bucket_len[i] <= len <
-           rope_bucket_len[i + 1] and concatenate the ropes in the
-           buckets before */
-        a = JS_NULL;
-        i = 0;
-        while (len >= rope_bucket_len[i + 1]) {
-            b = buckets[i];
-            if (!JS_IsNull(b)) {
-                buckets[i] = JS_NULL;
-                if (JS_IsNull(a)) {
-                    a = b;
-                } else {
-                    a = js_new_string_rope(ctx, b, a);
-                    if (JS_IsException(a))
-                        return -1;
-                }
-            }
-            i++;
+            return 0;
+        if (s->count != 0 && (p->is_wide_char != s->wide || len > JS_STRING_ROPE_SHORT_LEN - s->len) && js_rope_flush(ctx, s))
+            return -1;
+        if (len > JS_STRING_ROPE_SHORT_LEN)
+            return js_rope_add_piece(ctx, s->buckets, val);
+        if (s->count++ == 0) {
+            s->first = val;
+            s->wide = p->is_wide_char;
         }
-        if (!JS_IsNull(a)) {
-            a = js_new_string_rope(ctx, a, js_dup(val));
-            if (JS_IsException(a))
-                return -1;
-        } else {
-            a = js_dup(val);
-        }
-        while (!JS_IsNull(buckets[i])) {
-            a = js_new_string_rope(ctx, buckets[i], a);
-            buckets[i] = JS_NULL;
-            if (JS_IsException(a))
-                return -1;
-            i++;
-        }
-        buckets[i] = a;
+        if (s->wide)
+            memcpy(s->text.c16 + s->len, str16(p), len * 2);
+        else
+            memcpy(s->text.c8 + s->len, str8(p), len);
+        s->len += len;
     } else {
         JSStringRope *r = JS_VALUE_GET_STRING_ROPE(val);
-        if (js_rebalance_string_rope_rec(ctx, buckets, r->left))
+        if (js_rebalance_string_rope_rec(ctx, s, r->left))
             return -1;
-        if (js_rebalance_string_rope_rec(ctx, buckets, r->right))
+        if (js_rebalance_string_rope_rec(ctx, s, r->right))
             return -1;
     }
     return 0;
@@ -12403,12 +12457,14 @@ static int js_rebalance_string_rope_rec(JSContext *ctx, JSValue *buckets,
    Plass. */
 static JSValue js_rebalance_string_rope(JSContext *ctx, JSValueConst rope)
 {
-    JSValue buckets[ROPE_N_BUCKETS], a, b;
+    JSRopePieces pieces;
+    JSValue *buckets = pieces.buckets, a, b;
     int i;
 
     for(i = 0; i < ROPE_N_BUCKETS; i++)
         buckets[i] = JS_NULL;
-    if (js_rebalance_string_rope_rec(ctx, buckets, rope))
+    pieces.count = pieces.len = 0;
+    if (js_rebalance_string_rope_rec(ctx, &pieces, rope) || js_rope_flush(ctx, &pieces))
         goto fail;
     a = JS_NULL;
     for(i = 0; i < ROPE_N_BUCKETS; i++) {
