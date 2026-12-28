@@ -156,7 +156,7 @@ static int predict_loops(JGraph *g, JJFn *fn)
                 case ROP_imm_imm: t = pair_kind(fn, s->pc, s->v[2]); break;
                 case ROP_reg_imm: t = pair_kind(fn, s->pc, s->v[3]); break;
                 case ROP_shift_bit: t = pair_kind(fn, s->pc, s->v[2]); break;
-                case ROP_get_length: t = fn->fb[s->pc] & (JF_SHAPE | JF_TYPE) ? LK_UNSURE : LK_INT; break;
+                case ROP_get_length: t = (fn->fb[s->pc] & (JF_SHAPE | JF_TYPE)) || fn->fb[s->pc + 1] == JJ_LEN_NAME ? LK_UNSURE : LK_INT; break;
                 default: break;
                 }
                 for (j = 0; j < u->nw; j++) {
@@ -5145,6 +5145,19 @@ static uint32_t get_length(JB *jb, uint32_t o, int site)
     (void)site;
     if (jb_virt(jb, o) != NULL && jb_virt(jb, o)->shape == JV_ARRAY)
         return jb_i32(jb, (int32_t)jb_virt(jb, o)->n);
+    if (kind == JJ_LEN_NAME) {
+        uint32_t i;
+
+        for (i = 0; i < fn->naccs && fn->accs[i].pc != jb->pc; i++)
+            ;
+        if (i != fn->naccs && named_element(jb, jb_const(jb, fn->accs[i].key))) {
+            uint32_t r = jb_get_field(jb, o, 0, REG_IC_NONE);
+
+            jb->acc = NULL;
+            jb->aelem = 0;
+            return r;
+        }
+    }
     if (!jb->effect && !(fb & (JF_SHAPE | JF_TYPE))) {
         if (t == JT_STR || (kind == 1 && (t & JT_STR))) {
             if (t != JT_STR)

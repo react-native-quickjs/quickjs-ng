@@ -1050,6 +1050,16 @@ static int take_way(JSContext *ctx, JSJitJob *job, JSFunctionBytecode *b, uint32
     return w->shape >= 0;
 }
 
+/* The getters that the compiler has code of its own for. */
+enum { JIT_NG_NONE, JIT_NG_VIEWLEN, JIT_NG_BUFLEN, JIT_NG_TALEN };
+static int jit_native_getter(const JSObject *f)
+{
+    const void *c = f->class_id == JS_CLASS_C_FUNCTION ? (const void *)f->u.cfunc.c_function.generic : NULL;
+
+    return c == NULL ? JIT_NG_NONE : c == (const void *)js_dataview_get_byteLength ? JIT_NG_VIEWLEN : c == (const void *)js_array_buffer_get_byteLength ? JIT_NG_BUFLEN :
+           c == (const void *)js_typed_array_get_length ? JIT_NG_TALEN : JIT_NG_NONE;
+}
+
 /* The function a read finds: a getter, or a method. */
 static void take_getter(JSContext *ctx, JSJitJob *job, JSObject *f, JJPicWay *w)
 {
@@ -1063,11 +1073,11 @@ static void take_getter(JSContext *ctx, JSJitJob *job, JSObject *f, JJPicWay *w)
     else if ((w->kind == JP_GETTER || w->kind == JP_SETTER) && f->class_id == JS_CLASS_C_FUNCTION)
         w->nat = native_of(ctx, f), w->field = f->u.cfunc.cproto == JS_CFUNC_field ? (uint32_t)(uintptr_t)f->u.cfunc.c_function.generic : 0;
     if (w->kind == JP_GETTER && fb == NULL && f->class_id == JS_CLASS_C_FUNCTION && f->u.cfunc.realm == ctx) {
-        const void *c = (const void *)f->u.cfunc.c_function.generic;
+        int c = jit_native_getter(f);
 
-        if (c == (const void *)js_dataview_get_byteLength)
+        if (c == JIT_NG_VIEWLEN)
             w->nat = NK_VIEWLEN;
-        else if (c == (const void *)js_array_buffer_get_byteLength && !(QJS_EMBED && f->u.cfunc.magic == JS_CLASS_SHARED_ARRAY_BUFFER))     /* a detached buffer has the length 0 */
+        else if (c == JIT_NG_BUFLEN && !(QJS_EMBED && f->u.cfunc.magic == JS_CLASS_SHARED_ARRAY_BUFFER))     /* a detached buffer has the length 0 */
             w->nat = NK_FIELD | TA_I32 << 8, w->field = (uint32_t)f->u.cfunc.magic << 16 | (uint32_t)offsetof(JSArrayBuffer, byte_length);
     }
 }
@@ -1211,6 +1221,15 @@ static int take_get(JSContext *ctx, JSJitJob *job, const JSJitGet *g, JJPicWay *
     w->holder = g->holder;
     w->watched = 1;
     take_getter(ctx, job, f, w);
+    if (w->kind == JP_GETTER && jit_native_getter(f) == JIT_NG_TALEN && f->u.cfunc.realm == ctx) {
+        /* the class of the typed arrays with this shape is that whose prototype comes first; the code makes sure of it */
+        for (q = g->shape->proto; q != NULL && w->nat != NK_TALEN; q = q->shape->proto)
+            for (n = 0; n <= JS_CLASS_FLOAT64_ARRAY - JS_CLASS_UINT8C_ARRAY; n++)
+                if (JS_VALUE_GET_TAG(ctx->class_proto[JS_CLASS_UINT8C_ARRAY + n]) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_UINT8C_ARRAY + n]) == q) {
+                    w->nat = NK_TALEN | (uint32_t)n << 8;
+                    return 1;
+                }
+    }
     return 1;
 }
 

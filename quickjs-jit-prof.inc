@@ -200,6 +200,20 @@ static int prof_class(JSJitFn *jf, uint32_t pc, int cls)
     return 1;
 }
 
+/* The same where `length` is read of a typed array or an object of the program: those have one kind in common. */
+static int prof_length_kind(JSJitFn *jf, uint32_t pc, int kind)
+{
+    uint8_t *q = &jf->fb[pc];
+
+    if ((q[0] & JF_RAN) && q[1] != kind && q[1] >= JJ_LEN_TA && q[1] != 255) {
+        if (q[1] == JJ_LEN_NAME)
+            return 0;
+        q[1] = JJ_LEN_NAME;
+        return 1;
+    }
+    return prof_class(jf, pc, kind);
+}
+
 /* The receiver's kind at an element access. One place for plain arrays and one kind of typed array is common: a buffer from either. */
 static int prof_kind(JSJitFn *jf, uint32_t pc, int cls)
 {
@@ -509,12 +523,15 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
     JSJitAcc *a;
     JSObject *p;
     uint32_t i, off = 0;
-    int elsewhere = 0, first = 0, private = jit_is_private(key);
+    int elsewhere = 0, first = 0, private = jit_is_private(key), view;
 
     if (JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT || !JS_VALUE_GET_OBJ(o)->shape->is_hashed)
         return 0;
     p = JS_VALUE_GET_OBJ(o);
     sh = p->shape;
+    /* a typed array answers for names that can be numbers, and has any other like an ordinary object */
+    view = kind == ACC_GET && is_typed_array(p->class_id) && JS_VALUE_GET_TAG(key) == JS_TAG_STRING &&
+           JS_VALUE_GET_STRING(key)->atom_type == JS_ATOM_TYPE_STRING && !js_atom_like_number(rt, js_get_atom_index(rt, JS_VALUE_GET_STRING(key)));
     if (kind == ACC_BRAND) {
         if (JS_VALUE_GET_TAG(key) != JS_TAG_OBJECT)
             return 0;
@@ -530,7 +547,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
         if (JS_VALUE_GET_TAG(key) == JS_TAG_SYMBOL &&
             ((kind != ACC_GET && kind != ACC_PUT) || !p->is_exotic || private))
             atom = js_symbol_to_atom(ctx, key);
-        else if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING && (kind == ACC_DEFINE || !p->is_exotic) && JS_VALUE_GET_STRING(key)->atom_type == JS_ATOM_TYPE_STRING)
+        else if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING && (kind == ACC_DEFINE || !p->is_exotic || view) && JS_VALUE_GET_STRING(key)->atom_type == JS_ATOM_TYPE_STRING)
             atom = js_get_atom_index(rt, JS_VALUE_GET_STRING(key));
         else
             return 0;
@@ -593,7 +610,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
                 off = (uint32_t)sh->prop_count;
             }
         } else {
-            elsewhere = kind == ACC_GET && prs == NULL && !p->is_exotic && !private;
+            elsewhere = kind == ACC_GET && prs == NULL && (!p->is_exotic || view) && !private;
             if (!elsewhere && (prs == NULL || (prs->flags & JS_PROP_TMASK) || (kind == ACC_PUT && !(prs->flags & JS_PROP_WRITABLE))))
                 return 0;
             off = elsewhere ? 0 : (uint32_t)(q - p->prop);
@@ -1349,9 +1366,13 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
             news += prof_class(jf, pc, 0);
         else if (JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT && jit_ta_plain(ctx, JS_VALUE_GET_OBJ(o))) {
             jf->ta_len |= (uint16_t)(1 << (JS_VALUE_GET_OBJ(o)->class_id - JS_CLASS_UINT8C_ARRAY));
-            news += prof_class(jf, pc, JJ_LEN_TA + (JS_VALUE_GET_OBJ(o)->class_id - JS_CLASS_UINT8C_ARRAY));
-        } else
+            news += prof_length_kind(jf, pc, JJ_LEN_TA + (JS_VALUE_GET_OBJ(o)->class_id - JS_CLASS_UINT8C_ARRAY));
+        } else if (JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT)
+            news += prof_length_kind(jf, pc, JJ_LEN_NAME);
+        else
             FB_OR(pc, JF_RAN | JF_SHAPE);
+        if (jf->fb[pc + 1] == JJ_LEN_NAME && JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT)
+            news += prof_acc(ctx, jf, pc, ACC_GET, o, JS_MKPTR(JS_TAG_STRING, ctx->rt->atom_array[JS_ATOM_length]), JS_ATOM_NULL);
         if (jf->fb[pc + 1] == 255)
             FB_OR(pc, JF_SHAPE);
         break;
