@@ -1218,6 +1218,11 @@ int qjs_cdp_exception_thrown(
   Message *m = c && !agent->muted ? calloc(1, sizeof(*m)) : NULL;
   Json *text;
   if (!m) return 0;
+  /* what a program that is being ended still rejects is not its own doing */
+  if (agent->terminating && JS_GetStackDepth(ctx) > 0 && !run_is_over(agent)) {
+    free(m);
+    return 0;
+  }
   enter(agent);
   m->kind = MESSAGE_EXCEPTION;
   m->type = "error";

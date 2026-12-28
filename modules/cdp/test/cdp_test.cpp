@@ -469,7 +469,7 @@ class CDPWaitTest : public CDPTest {
         self->agent_, self, message.c_str(), message.size());
   }
 
-  int pauses() {
+  int count(const char *text) {
     int n = 0;
     std::lock_guard<std::mutex> guard(lock_);
     for (const auto &m : sent_)
@@ -1365,9 +1365,10 @@ TEST_F(CDPWaitTest, AnEndInsideOfTheAgentEndsTheProgram) {
   qjs_cdp_dispatch(s, enable, sizeof(enable) - 1);
   answers_ = {R"J({"id":5,"method":"Runtime.terminateExecution"})J", R"J({"id":6,"method":"Debugger.resume"})J"};
   static const char source[] = "var after = 1, once = true; const e = new Error('b');\n"
-                               "Object.setPrototypeOf(e, {get name() { if (once) { once = false; debugger; for (;;) {} } return 'E'; }});\nPromise.reject(e);\nafter = 2;";
+                               "Object.setPrototypeOf(e, {get name() { if (once) { once = false; debugger; for (;;) {} } return 'E'; }});\n[e, e].map(Promise.reject, Promise);\nafter = 2;";
   JSValue v = JS_Eval(ctx_, source, sizeof(source) - 1, "end.js", JS_EVAL_TYPE_GLOBAL);
   EXPECT_EQ(pauses(), 1);
+  EXPECT_EQ(count("Runtime.exceptionThrown"), 1); /* the second one is rejected after the end */
   EXPECT_TRUE(JS_IsException(v));
   JS_FreeValue(ctx_, v);
   JS_FreeValue(ctx_, JS_GetException(ctx_));
