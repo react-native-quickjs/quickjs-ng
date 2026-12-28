@@ -1478,10 +1478,10 @@ static bool step_stops(QJSCDPAgent *agent, JSContext *ctx, int group, int flags,
   if (frame_in_box(agent, group, f)) return false;
   if (agent->step == STEP_OUT) {
     if (depth == agent->step_depth) {
-      if (flags & JS_DEBUG_TRACE_RETURN) prepare_step(agent, ctx, STEP_OUT, flags);
+      if (flags & (JS_DEBUG_TRACE_RETURN | JS_DEBUG_TRACE_SUSPEND)) prepare_step(agent, ctx, STEP_OUT, flags);
       return false;
     }
-    return true;
+    if (!(flags & JS_DEBUG_TRACE_SUSPEND)) return true;
   }
   if (agent->ignore_line && depth >= agent->step_depth &&
       agent->ignore_script == f->script_id && agent->ignore_line == f->func_line &&
