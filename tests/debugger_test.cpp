@@ -1595,6 +1595,52 @@ TEST_F(DebuggerTest, WithoutSideEffectsNewObjectsCanChange) {
   EXPECT_EQ(evalToString("[...it].length + old.size"), "2");
 }
 
+// A part of the language that a host has written in JavaScript: its functions may change what is theirs, but only those that were named may be
+// called, and what they are given is checked.
+TEST_F(DebuggerTest, WithoutSideEffectsTheCodeOfAHostMayBeCalled) {
+  const std::string layer =
+      "(function () { var kept = {}, calls = 0; function helper(x) { calls++; kept.last = x; return x }\n"
+      "return { open(x) { return helper(x) + 1 }, hidden() { return helper(1) }, bound() { if (!kept.f) { var f = function () { return 1 }; kept.f = f }"
+      " return kept.f }, count() { return calls }, step() { this.at = 1; return 1 },\n"
+      "each(l) { return l.map(function (x) { return helper(x) }).length }, direct(o) { return Reflect.apply(o.f, o, [1]) }, text(o) { return '' + o } } })";
+  JSValue make = JS_Eval(ctx_, layer.c_str(), layer.size(), "", JS_EVAL_TYPE_GLOBAL);
+  JS_SetQuietFunction(ctx_, make, JS_QUIET_CODE);
+  JSValue host = JS_Call(ctx_, make, JS_UNDEFINED, 0, nullptr), global = JS_GetGlobalObject(ctx_);
+  JS_FreeValue(ctx_, make);
+  for (const char *name : {"open", "bound", "each", "direct", "text", "step"}) {
+    JSValue f = JS_GetPropertyStr(ctx_, host, name);
+    JS_SetQuietFunction(ctx_, f, strcmp(name, "step") ? JS_QUIET_CALL : JS_QUIET_RECEIVER);
+    JS_FreeValue(ctx_, f);
+  }
+  JS_SetPropertyStr(ctx_, global, "host", host);
+  JS_FreeValue(ctx_, global);
+  evalToString("var list = [], count = 0, own = { toString() { count++; return '' } }");
+  const auto quiet = [&](const std::string &text) -> std::string {
+    if (!JS_SetDebugSideEffects(rt_, false)) return "no";
+    JSValue v = JS_Eval(ctx_, text.c_str(), text.size(), "", JS_EVAL_TYPE_GLOBAL);
+    const bool stopped = JS_SetDebugSideEffects(rt_, true);
+    std::string r = stopped ? "stopped" : JS_IsException(v) ? "exception" : valueToString(ctx_, v);
+    if (JS_IsException(v)) JS_FreeValue(ctx_, JS_GetException(ctx_));
+    JS_FreeValue(ctx_, v);
+    return r;
+  };
+  EXPECT_EQ(quiet("host.open(1)"), "2");
+  EXPECT_EQ(quiet("host.each([1, 2])"), "2");
+  EXPECT_EQ(quiet("host.bound()()"), "stopped");
+  EXPECT_EQ(quiet("host.bound().x = 1"), "stopped");
+  EXPECT_EQ(quiet("host.hidden()"), "stopped");
+  EXPECT_EQ(quiet("[1].map(host.hidden)"), "stopped");
+  EXPECT_EQ(quiet("host.step()"), "stopped");
+  EXPECT_EQ(quiet("({ __proto__: host }).step()"), "1");
+  EXPECT_EQ(quiet("host.direct({ f: list.push.bind(list) })"), "stopped");
+  EXPECT_EQ(quiet("host.text({ toString: list.push.bind(list) })"), "stopped");
+  EXPECT_EQ(quiet("host.text(own)"), "stopped");
+  EXPECT_EQ(quiet("host.text({ toString() { return 'a' } })"), "a");
+  EXPECT_EQ(evalToString("host.open = function open(x) { count++; return x }; list.length + count"), "0");
+  EXPECT_EQ(quiet("host.open(1)"), "stopped");
+  EXPECT_EQ(evalToString("count"), "0");
+}
+
 #endif  // JS_ENABLE_DEBUGGER
 
 }  // namespace

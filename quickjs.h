@@ -1247,6 +1247,15 @@ typedef bool JSDebugQuietFunc(JSContext *ctx, JSValueConst func, void *native, i
 JS_EXTERN bool JS_SetDebugSideEffects(JSRuntime *rt, bool allowed);
 JS_EXTERN void JS_SetDebugQuietFilter(JSRuntime *rt, JSDebugQuietFunc *cb, void *opaque);
 JS_EXTERN JSValue JS_ThrowSideEffect(JSContext *ctx);
+/* What a module of the host adds to the language may be called then, too:
+   - JS_QUIET_CODE: `func` is a program, or a function of it. All functions in there may change what they like, but only functions that belong to
+     such a program may call them, and what is called through a native function or a conversion is checked as ever: a program that has to call
+     what it was given does that with Reflect.apply.
+   - JS_QUIET_CALL: the program may call this one too, which is one of those or a native function that changes nothing.
+   - JS_QUIET_RECEIVER: the same, and it changes the object it is called on: that has to be a new one.
+   - JS_QUIET_MAKE: a native function that makes something late, which stays. */
+typedef enum JSQuietKind { JS_QUIET_CODE = 1, JS_QUIET_CALL, JS_QUIET_RECEIVER, JS_QUIET_MAKE } JSQuietKind;
+JS_EXTERN void JS_SetQuietFunction(JSContext *ctx, JSValueConst func, JSQuietKind kind);
 
 typedef enum JSDebugKind {
     JS_DEBUG_KIND_NONE,     /* none of these, or something that has a function to ask for it: JS_IsMap() ... */
