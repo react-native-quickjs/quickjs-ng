@@ -120197,6 +120197,49 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
 static JSRegExp *js_regexp_fast(JSContext *ctx, JSValueConst v);
 static JSValue js_regexp_replace_fast(JSContext *ctx, JSObject *rxo, JSValueConst S, JSValueConst rep, bool functional);
 
+/* `replace` and `replaceAll` of 8-bit text by an 8-bit text that has no `$`: the places are looked for first, and the result is made once, as long as it
+   gets. JS_UNINITIALIZED: it is another case, or there are too many places. */
+static JSValue js_string_replace_plain(JSContext *ctx, JSString *sp, JSString *what, JSString *by, bool all)
+{
+    int at[64], n = 0, i, pos, from = 0;
+    int64_t len;
+    JSString *q;
+    uint8_t *d;
+
+    if (sp->is_wide_char || by->is_wide_char || what->len == 0 || (by->len != 0 && memchr(str8(by), '$', by->len) != NULL))
+        return JS_UNINITIALIZED;
+    do {
+        pos = string_indexof(sp, what, from);
+        if (pos < 0)
+            break;
+        if (n == countof(at))
+            return JS_UNINITIALIZED;
+        at[n++] = pos;
+        from = pos + (int)what->len;
+    } while (all);
+    if (n == 0)
+        return js_dup(JS_MKPTR(JS_TAG_STRING, sp));
+    len = (int64_t)sp->len + n * ((int64_t)by->len - (int64_t)what->len);
+    if (len == 0)
+        return js_empty_string(ctx->rt);
+    if (len > JS_STRING_LEN_MAX)
+        return JS_UNINITIALIZED;
+    q = js_alloc_string(ctx, (int)len, 0);
+    if (q == NULL)
+        return JS_EXCEPTION;
+    d = str8(q);
+    for (i = 0, from = 0; i < n; i++) {
+        js_copy_short(d, str8(sp) + from, (size_t)(at[i] - from));
+        d += at[i] - from;
+        js_copy_short(d, str8(by), by->len);
+        d += by->len;
+        from = at[i] + (int)what->len;
+    }
+    js_copy_short(d, str8(sp) + from, (size_t)((int)sp->len - from));
+    str8(q)[len] = '\0';
+    return JS_MKPTR(JS_TAG_STRING, q);
+}
+
 static JSValue js_string_replace_body(JSContext *ctx, JSValueConst this_val,
                                  int argc, JSValueConst *argv,
                                  int is_replaceAll)
@@ -120239,7 +120282,8 @@ static JSValue js_string_replace_body(JSContext *ctx, JSValueConst this_val,
             return JS_CallFree(ctx, replacer, searchValue, 2, args);
         }
     }
-    string_buffer_init(ctx, b, 0);
+    b->ctx = ctx;
+    b->str = NULL;
 
     str = JS_ToString(ctx, O);
     if (JS_IsException(str))
@@ -120256,6 +120300,18 @@ static JSValue js_string_replace_body(JSContext *ctx, JSValueConst this_val,
 
     sp = JS_VALUE_GET_STRING(str);
     searchp = JS_VALUE_GET_STRING(search_str);
+    if (!functionalReplace) {
+        repl_str = js_string_replace_plain(ctx, sp, searchp, JS_VALUE_GET_STRING(replaceValue_str), is_replaceAll != 0);
+        if (JS_IsException(repl_str))
+            goto exception;
+        if (!JS_IsUninitialized(repl_str)) {
+            JS_FreeValue(ctx, search_str);
+            JS_FreeValue(ctx, replaceValue_str);
+            JS_FreeValue(ctx, str);
+            return repl_str;
+        }
+    }
+    string_buffer_init(ctx, b, 0);
     endOfLastMatch = 0;
     is_first = true;
     for(;;) {
@@ -123850,6 +123906,57 @@ js_regexp_match_raw(JSContext *ctx, uint8_t **capture, const JSRegExpExecData *d
     }
 }
 
+static int js_regexp_match_counted(JSContext *ctx, uint8_t **capture, const JSRegExpExecData *d, JSRegExp *re, JSString *str, int start_index);
+
+/* What is the same for all matches of one pattern in one text. `aot`: the pattern has machine code and starts with one of a set of characters, and nothing
+   else is known about it that would help to find a match; the text is 8 bit. */
+typedef struct {
+    const LreAotEntry *aot;
+    const uint8_t *bitmap;
+    uint32_t entry;
+} JSReEach;
+
+static void js_regexp_each(JSContext *ctx, JSReEach *a, const JSRegExpExecData *d, JSRegExp *re, JSString *str)
+{
+    JSReReq *e;
+
+    a->aot = NULL;
+    if (d->strategy != JS_REGEXP_MATCH_FIRST_SET || str->is_wide_char || unlikely(re_st_on))
+        return;
+    e = js_regexp_req(ctx, re, str, 0);
+    if (e == NULL || e->aot == NULL || e->aot->fn8 == NULL || e->r.anchored || e->r.len != 0)
+        return;
+    a->aot = e->aot;
+    a->bitmap = d->metadata + LRE_META_HEADER_LEN + 1;
+    a->entry = get_u32(d->metadata + LRE_META_ENTRY_OFFSET);
+}
+
+/* js_regexp_match_raw for the next match. The start is mostly near, so a few characters are looked at one by one; no other pattern may run meanwhile, for
+   it could take the place of this one's code. */
+static inline __attribute__((always_inline)) int
+js_regexp_match_next(JSContext *ctx, uint8_t **capture, const JSReEach *a, const JSRegExpExecData *d, JSRegExp *re, JSString *str, int start_index)
+{
+    if (likely(a->aot != NULL)) {
+        const uint8_t *s = str8(str);
+        int i = start_index, len = (int)str->len, end = min_int(len, i + 8), rc;
+
+        while (i < end && !(a->bitmap[s[i] >> 3] >> (s[i] & 7) & 1))
+            i++;
+        if (i >= len)
+            return 0;
+        if (i < end) {
+            rc = lre_exec_at_ex(a->aot, capture, d->bytecode, a->entry, s, i, len, 0, ctx);
+            if (rc != 0)
+                return rc;
+            i++;
+        }
+        start_index = i;
+    }
+    if (unlikely(re_st_on))
+        return js_regexp_match_counted(ctx, capture, d, re, str, start_index);
+    return js_regexp_match_raw(ctx, capture, d, re, str, start_index);
+}
+
 static int
 js_regexp_match_counted(JSContext *ctx, uint8_t **capture,
                         const JSRegExpExecData *d, JSRegExp *re,
@@ -124361,6 +124468,7 @@ static int js_regexp_match_loop(JSContext *ctx, JSRegExp *re, JSString *sp,
     uint8_t *capture_stack[JS_REGEXP_CAPTURE_STACK_SIZE];
     uint8_t **capture = capture_stack;
     JSRegExpExecData ed;
+    JSReEach each;
     int64_t last = 0;
     int rc, ret = -1;
 
@@ -124373,17 +124481,19 @@ static int js_regexp_match_loop(JSContext *ctx, JSRegExp *re, JSString *sp,
             goto done;
         }
     }
+    each.aot = NULL;                    /* many texts have no match: there is nothing to prepare for them */
     for (;;) {
         if (last > sp->len)
             break;
-        rc = unlikely(re_st_on) ? js_regexp_match_counted(ctx, capture, &ed, re, sp, (int)last)
-                                : js_regexp_match_raw(ctx, capture, &ed, re, sp, (int)last);
+        rc = js_regexp_match_next(ctx, capture, &each, &ed, re, sp, (int)last);
         if (rc == 0)
             break;
         if (rc < 0) {
             js_regexp_throw_rc(ctx, rc);
             goto done;
         }
+        if (global && out->n == 0)
+            js_regexp_each(ctx, &each, &ed, re, sp);
         if (js_re_matches_push(out, capture, str8(sp), sp->is_wide_char))
             goto done;
         if (!global)
@@ -124715,7 +124825,8 @@ static JSValue js_regexp_replace_fast(JSContext *ctx, JSObject *rxo,
         js_re_matches_free(&m);
         return JS_MKPTR(JS_TAG_STRING, out);
     }
-    string_buffer_init(ctx, b, 0);
+    /* the pieces that stay are most of the result as a rule */
+    string_buffer_init(ctx, b, functional ? (int)sp->len : 0);
     if (functional && ncap + 2 > (int)countof(args_stack)) {
         args = js_malloc(ctx, sizeof(args[0]) * (ncap + 2));
         if (!args) {
@@ -126065,7 +126176,7 @@ exception:
 #endif
 
 #if JS_RE_PREFILTER
-static int js_regexp_split_fast(JSContext *ctx, JSValueConst A, JSRegExp *re,
+static int js_regexp_split_fast(JSContext *ctx, JSValue *pA, JSRegExp *re,
                                 JSString *strp, uint32_t lim,
                                 int unicodeMatching)
 {
@@ -126078,18 +126189,33 @@ static int js_regexp_split_fast(JSContext *ctx, JSValueConst A, JSRegExp *re,
     int capture_count = lre_get_capture_count(re_bytecode);
     int shift = strp->is_wide_char;
     int rc, i, ret = -1;
-    int64_t lengthA = 0;
-    JSValue sub;
+    JSReEach each;
+    JSValue tab[32], *v = tab, sub;     /* the parts, each with a count */
+    uint32_t n = 0, cap = countof(tab);
+
+#define ADD(value) do { \
+        if (n == cap) { \
+            JSValue *more = js_malloc(ctx, 2 * (size_t)cap * sizeof(*v)); \
+            if (more == NULL) { \
+                JS_FreeValue(ctx, value); \
+                goto done; \
+            } \
+            memcpy(more, v, n * sizeof(*v)); \
+            if (v != tab) \
+                js_free(ctx, v); \
+            v = more; \
+            cap *= 2; \
+        } \
+        v[n++] = value; \
+    } while (0)
 
     if (!js_regexp_exec_prepare(ctx, re, capture_stack, &capture,
                                 &exec_data))
         return -1;
 
+    each.aot = NULL;
     while (q < size) {
-        if (unlikely(re_st_on))
-            rc = js_regexp_match_counted(ctx, capture, &exec_data, re, strp, (int)q);
-        else
-            rc = js_regexp_match_raw(ctx, capture, &exec_data, re, strp, (int)q);
+        rc = js_regexp_match_next(ctx, capture, &each, &exec_data, re, strp, (int)q);
         if (rc != 1) {
             if (rc == 0)
                 break;
@@ -126109,6 +126235,8 @@ static int js_regexp_split_fast(JSContext *ctx, JSValueConst A, JSRegExp *re,
             }
             goto done;
         }
+        if (n == 0)
+            js_regexp_each(ctx, &each, &exec_data, re, strp);
         ms = (uint32_t)((capture[0] - str_buf) >> shift);
         me = (uint32_t)((capture[1] - str_buf) >> shift);
         /* the spec loop only ever probes q < size, so a match that starts at
@@ -126126,13 +126254,9 @@ static int js_regexp_split_fast(JSContext *ctx, JSValueConst A, JSRegExp *re,
         sub = js_sub_string(ctx, strp, p, q);
         if (JS_IsException(sub))
             goto done;
-        if (JS_DefinePropertyValueInt64(ctx, A, lengthA++, sub,
-                                        JS_PROP_C_W_E | JS_PROP_THROW) < 0)
-            goto done;
-        if (lengthA == lim) {
-            ret = 0;
-            goto done;
-        }
+        ADD(sub);
+        if (n == lim)
+            goto all;
         p = me;
         for (i = 1; i < capture_count; i++) {
             uint8_t **match = &capture[2 * i];
@@ -126145,13 +126269,9 @@ static int js_regexp_split_fast(JSContext *ctx, JSValueConst A, JSRegExp *re,
             } else {
                 sub = JS_UNDEFINED;
             }
-            if (JS_DefinePropertyValueInt64(ctx, A, lengthA++, sub,
-                                            JS_PROP_C_W_E | JS_PROP_THROW) < 0)
-                goto done;
-            if (lengthA == lim) {
-                ret = 0;
-                goto done;
-            }
+            ADD(sub);
+            if (n == lim)
+                goto all;
         }
         q = p;
     }
@@ -126160,11 +126280,20 @@ static int js_regexp_split_fast(JSContext *ctx, JSValueConst A, JSRegExp *re,
     sub = js_sub_string(ctx, strp, p, size);
     if (JS_IsException(sub))
         goto done;
-    if (JS_DefinePropertyValueInt64(ctx, A, lengthA++, sub,
-                                    JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+    ADD(sub);
+#undef ADD
+all:
+    sub = js_create_array(ctx, (int)n, vc(v));
+    if (JS_IsException(sub))
         goto done;
+    JS_FreeValue(ctx, *pA);
+    *pA = sub;
     ret = 0;
 done:
+    while (n > 0)
+        JS_FreeValue(ctx, v[--n]);
+    if (v != tab)
+        js_free(ctx, v);
     if (capture != capture_stack)
         js_free(ctx, capture);
     return ret;
@@ -126174,18 +126303,21 @@ done:
 #if JS_RE_PREFILTER
 /* RegExp.prototype[Symbol.split] of a pristine non-sticky RegExp, whose
    species constructor is RegExp: the splitter object the specification
-   builds is unobservable, so the scan runs on the receiver itself. 'A' is the
-   result array. */
+   builds is unobservable, so the scan runs on the receiver itself. '*pA', undefined before,
+   becomes the result array. */
 static int js_regexp_split_pristine(JSContext *ctx, JSRegExp *re,
-                                    JSString *strp, uint32_t lim, JSValue A)
+                                    JSString *strp, uint32_t lim, JSValue *pA)
 {
     int flags = lre_get_flags(str8(re->bytecode));
     bool unicode_matching = (flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0;
     JSValue sub;
 
-    if (lim == 0)
-        return 0;
-    if (strp->len == 0) {
+    if (lim != 0 && strp->len != 0)
+        return js_regexp_split_fast(ctx, pA, re, strp, lim, unicode_matching);
+    *pA = JS_NewArray(ctx);
+    if (JS_IsException(*pA))
+        return -1;
+    if (lim != 0) {
         uint8_t *capture_stack[JS_REGEXP_CAPTURE_STACK_SIZE];
         uint8_t **capture = capture_stack;
         JSRegExpExecData ed;
@@ -126205,10 +126337,10 @@ static int js_regexp_split_pristine(JSContext *ctx, JSRegExp *re,
         sub = js_sub_string(ctx, strp, 0, 0);
         if (JS_IsException(sub))
             return -1;
-        return JS_DefinePropertyValueInt64(ctx, A, 0, sub,
+        return JS_DefinePropertyValueInt64(ctx, *pA, 0, sub,
                                            JS_PROP_C_W_E | JS_PROP_THROW) < 0 ? -1 : 0;
     }
-    return js_regexp_split_fast(ctx, A, re, strp, lim, unicode_matching);
+    return 0;
 }
 #endif /* JS_RE_PREFILTER */
 
@@ -126265,11 +126397,8 @@ static JSValue js_regexp_Symbol_split_body(JSContext *ctx, JSValueConst this_val
                 lim = 0xffffffff;
             else if (JS_ToUint32(ctx, &lim, argv[1]) < 0)
                 goto exception;
-            A = JS_NewArray(ctx);
-            if (JS_IsException(A))
-                goto exception;
             if (js_regexp_split_pristine(ctx, fre, JS_VALUE_GET_STRING(str),
-                                         lim, A) < 0)
+                                         lim, &A) < 0)
                 goto exception;
             goto done;
         }
@@ -126360,7 +126489,7 @@ static JSValue js_regexp_Symbol_split_body(JSContext *ctx, JSValueConst this_val
                 if (std < 0)
                     goto exception;
                 if (std) {
-                    if (js_regexp_split_fast(ctx, A, re_rx, strp, lim,
+                    if (js_regexp_split_fast(ctx, &A, re_rx, strp, lim,
                                              unicodeMatching) < 0)
                         goto exception;
                     goto done;
