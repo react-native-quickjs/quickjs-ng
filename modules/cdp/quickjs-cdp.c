@@ -454,7 +454,13 @@ static long long id_prefix(const Session *s);
 #include "cdp-json.inc"
 #include "cdp-values.inc"
 #include "cdp-wasm.inc"
+/* 0 leaves out the text of WebAssembly modules, 40 to 70 KB of code. DevTools then shows no source for them. */
+#ifndef QJS_CDP_WASM_TEXT
+#define QJS_CDP_WASM_TEXT 1
+#endif
+#if QJS_CDP_WASM_TEXT
 #include "cdp-wat.inc"
+#endif
 #include "cdp-runtime.inc"
 #include "cdp-debugger.inc"
 #include "cdp-profiler.inc"
@@ -539,8 +545,10 @@ static const struct Method {
     {"Debugger.getPossibleBreakpoints", debugger_possible_breakpoints, "start:l! end:l restrictToFunction:b"},
     {"Debugger.getScopeChain", debugger_scope_chain, "callFrameId:s!"},
     {"Debugger.getScriptSource", debugger_source, "scriptId:s!"},
+#if QJS_CDP_WASM_TEXT
     {"Debugger.disassembleWasmModule", debugger_wasm_text, "scriptId:s!"},
     {"Debugger.nextWasmDisassemblyChunk", debugger_wasm_more, "streamId:s!"},
+#endif
     {"Debugger.getWasmBytecode", debugger_wasm_bytes, "scriptId:s!"},
     {"Debugger.getStackTrace", debugger_stack_trace, "stackTraceId:o!"},
     {"Debugger.pause", debugger_pause, ""},
