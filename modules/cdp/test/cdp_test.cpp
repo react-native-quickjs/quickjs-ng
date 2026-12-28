@@ -1103,6 +1103,38 @@ TEST_F(CDPWaitTest, AnErrorOfAnEvaluationListsEachFrameOnce) {
   EXPECT_NE(find(R"J("id":6)J").find(R"J("value":"2 2")J"), std::string::npos) << find(R"J("id":6)J");
 }
 
+// The exception passes code of the program's own when that catches it, also after an `await`, and not when it stays among the ignored functions.
+TEST_F(CDPWaitTest, AnExceptionIsIgnoredOnlyIfItPassesNothingElse) {
+  send(R"J({"id":2,"method":"Debugger.setBlackboxPatterns","params":{"patterns":["frame\\.js"]}})J");
+  send(R"J({"id":3,"method":"Debugger.setPauseOnExceptions","params":{"state":"all"}})J");
+  run("function fail() { throw new Error('x'); }\n"
+      "function inside(f) { try { f(); } catch (e) {} }\n"
+      "async function later() { await 1; fail(); }\n"
+      "async function laterInside() { try { await later(); } catch (e) {} }", "frame.js");
+  run("function own() { try { fail(); } catch (e) {} }\n"
+      "async function ownLater() { try { await later(); } catch (e) {} }\n"
+      "function through() { inside(() => fail()); }", "own.js");
+  run("inside(fail)", "frame.js");
+  EXPECT_EQ(pauses(), 0);
+  run("own()", "own.js");
+  EXPECT_EQ(pauses(), 1);
+  run("through()", "own.js");
+  EXPECT_EQ(pauses(), 2);
+  run("laterInside(); 0", "frame.js");
+  drain();
+  EXPECT_EQ(pauses(), 2);
+  run("ownLater(); 0", "own.js");
+  drain();
+  EXPECT_EQ(pauses(), 3);
+  run("later().finally(() => {}).catch(inside); 0", "frame.js");
+  drain();
+  EXPECT_EQ(pauses(), 3);
+  run("const mine = () => {}; 0", "own.js");
+  run("later().finally(mine).catch(inside); 0", "frame.js");
+  drain();
+  EXPECT_EQ(pauses(), 4);
+}
+
 TEST_F(CDPWaitTest, ASuppressedErrorIsNoSecondException) {
   send(R"J({"id":3,"method":"Debugger.setPauseOnExceptions","params":{"state":"all"}})J");
   run("let got; try { using a = { [Symbol.dispose]() { throw new Error('two'); } }; throw new Error('one'); } catch (e) { got = e; }\n"

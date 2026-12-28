@@ -798,6 +798,20 @@ static bool stack_in_box(QJSCDPAgent *agent, JSContext *ctx, int group, bool all
   return boxed;
 }
 
+/* Is each function on the ignore list that the exception passes, up to who takes it? */
+static bool path_in_box(QJSCDPAgent *agent, JSContext *ctx, int group) {
+  JSDebugFrameInfo f;
+  bool boxed = false;
+  JS_HoldDebugStack(ctx, true);
+  for (int i = 0; JS_GetDebugCatchPath(ctx, i, &f) == 0; i++) {
+    if (f.is_native) continue;
+    boxed = frame_in_box(agent, group, &f);
+    if (!boxed) break;
+  }
+  JS_HoldDebugStack(ctx, false);
+  return boxed;
+}
+
 /* ---- stacks across time ---- */
 
 static void drop_stack(AsyncStack *s) {
@@ -1743,7 +1757,7 @@ static void on_exception(
   if (has && !agent->silent && may_pause(agent, c->group) &&
       (agent->exceptions & (uncaught ? EXC_UNCAUGHT : EXC_CAUGHT)) &&
       !is_muted(agent, &f) &&
-      !stack_in_box(agent, ctx, c->group, uncaught)) {
+      !path_in_box(agent, ctx, c->group)) {
     forget_step(agent);
     if (pause_here(agent, ctx, c->group, rejection || (how & JS_DEBUG_TO_PROMISE) ? WHY_REJECTION : WHY_EXCEPTION, exception, uncaught, false) && !agent->restarting) {
       agent->terminating = true;

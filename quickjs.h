@@ -1090,6 +1090,9 @@ JS_EXTERN int JS_GetFrameInfoAtLevel(JSContext *ctx, int level,
 JS_EXTERN const void *JS_AwaitDebugActivation(JSContext *ctx, int level);
 /* The async function that awaits what the one at `level` returns, as the `activation` of its frames; NULL: none does. */
 JS_EXTERN const void *JS_GetDebugAwaiter(JSContext *ctx, int level);
+/* Only while a JSDebugExceptionFunc runs, and before it runs code: the functions that the exception passes up to the one that takes it, that one
+   too, or all. First those that run, from the innermost on, then those that wait for a promise that is rejected by it, without a line. -1 ends. */
+JS_EXTERN int JS_GetDebugCatchPath(JSContext *ctx, int i, JSDebugFrameInfo *info);
 
 /* Everything that is compiled has a number: a script, a module, the text given to eval() or to `new Function`, and a file of bytecode, from 1
    and never used again in the runtime. The handler hears of each, after it was compiled and before it runs, or that it cannot be compiled: the
