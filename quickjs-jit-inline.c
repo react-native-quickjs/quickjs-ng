@@ -1427,6 +1427,9 @@ static uint32_t call_seen(JB *jb, const JJCall *cf, uint32_t callee, uint32_t th
         }
         return window_call(jb, generic, callee, ctor ? callee : thisv, args, argc);
     }
+    /* where f.apply or Reflect.apply was the only function ever called, and what it was given to call are several, those are what changed */
+    if (nt == 1 && !ctor && cf->t[0].kind == JC_NATIVE && cf->t[0].given != NULL && cf->t[0].given->n > 1)
+        fb &= ~JF_SHAPE;
     if (nt == 0 || (fb & JF_SHAPE) || !(jj_at(g, callee)->type & JT_OBJ) || (jb_virt(jb, callee) != NULL && kbc == NULL))
         return window_call(jb, generic, callee, ctor ? callee : thisv, args, argc);
 

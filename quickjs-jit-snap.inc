@@ -2168,6 +2168,71 @@ static int jit_is_function(JSValue v)
     return JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && (JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_BYTECODE_FUNCTION || JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_C_FUNCTION);
 }
 
+/* Does the function call from one place, itself or by way of `call`, `apply` or Reflect.apply, more than one function? */
+static int calls_several(const JJFn *fn)
+{
+    uint32_t i;
+
+    for (i = 0; i < fn->ncalls; i++)
+        if (fn->calls[i].n > 1 || (fn->calls[i].n == 1 && fn->calls[i].t[0].given != NULL && fn->calls[i].t[0].given->n > 1))
+            return 1;
+    return 0;
+}
+
+/*
+ * One wrapper around many functions: `(fn) => (...args) => Reflect.apply(fn, this, args)`. What is noted belongs to the code, which all the closures
+ * share, so it names several, or says "many"; but where one closure is called, its own variable holds one function, and that one is taken along. Before the
+ * constants are looked at in take_fobjs, which finds the same closures.
+ */
+static void take_wrapped(JSContext *ctx, JSJitJob *job)
+{
+    enum { MANY = 64, FEW = 8 };        /* closures looked at; variables of a wrapper */
+    JJInput *in = &job->in;
+    JSJitRefs *r = &job->co->refs;
+    JSObject *todo[MANY];
+    uint32_t n = 0, at, i, k, done = in->nfns, nv = r->nv;
+
+    for (i = 0; i < in->nfns && !calls_several(&in->fns[i]); i++)
+        ;
+    if (i == in->nfns)
+        return;
+    if (in->self_obj != NULL)
+        todo[n++] = (JSObject *)in->self_obj;
+    for (i = 0; i < nv && n < MANY; i++)
+        if (JS_VALUE_GET_TAG(r->v[i]) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(r->v[i])->class_id == JS_CLASS_BYTECODE_FUNCTION)
+            todo[n++] = JS_VALUE_GET_OBJ(r->v[i]);
+    for (at = 0; at < n; at++) {
+        JSFunctionBytecode *b = todo[at]->u.func.function_bytecode;
+        int many;
+
+        for (k = 0; k < in->nfns && in->fns[k].b != b; k++)
+            ;
+        if (k == in->nfns || b->is_lazy || todo[at]->u.func.var_refs == NULL)
+            continue;
+        many = b->closure_var_count <= FEW && calls_several(&in->fns[k]);
+        for (i = 0; i < (uint32_t)b->closure_var_count && n < MANY; i++) {
+            const JSVarRef *vr = todo[at]->u.func.var_refs[i];
+            JSObject *p;
+
+            if (vr == NULL || !vr->is_detached || vr->pvalue != &vr->value || JS_VALUE_GET_TAG(vr->value) != JS_TAG_OBJECT)
+                continue;
+            p = JS_VALUE_GET_OBJ(vr->value);
+            if (p->class_id != JS_CLASS_BYTECODE_FUNCTION)
+                continue;
+            for (k = 0; k < in->nfns && in->fns[k].b != p->u.func.function_bytecode; k++)
+                ;
+            if (k == in->nfns && (!many || take_fn(ctx, job, p->u.func.function_bytecode, 0) < 0))
+                continue;
+            for (k = 0; k < n && todo[k] != p; k++)
+                ;
+            if (k == n)
+                todo[n++] = p;
+        }
+        for (; done < in->nfns; done++)
+            take_rest(ctx, job, done);
+    }
+}
+
 /* What the function objects among the constants captured, and those found there. A variable that holds a function nearly always keeps it: the
    code compares it with what it is now, instead of finding out each time what function it is. */
 static void take_fobjs(JSContext *ctx, JSJitJob *job)
@@ -2288,15 +2353,16 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
         if (qs != NULL && !(qs->flags & JS_PROP_TMASK) && js_args_apply_is_builtin(q->u.value) != NULL && jit_ref(rt, &co->refs, q->u.value))
             job->lay.fn_apply = JS_VALUE_GET_OBJ(q->u.value);
     }
+    if (b->jit_self != NULL && jit_ref(rt, &co->refs, JIT_OBJVAL(b->jit_self)))
+        in->self_obj = b->jit_self;
     if (take_fn(ctx, job, b, 0) != 0)
         return 0;
     in->this_shape = b->func_kind == JS_FUNC_NORMAL && b->ctor != NULL && b->ctor->inst_shape[0] != NULL && b->ctor->inst_shape[1] == NULL && b->ctor->inst_shape[0]->prop_count == 0 ?
                      take_shape(ctx, job, b->ctor->inst_shape[0]) : -1;
     for (i = 0; i < in->nfns; i++)
         take_rest(ctx, job, i);
+    take_wrapped(ctx, job);
     take_trans(ctx, job);
-    if (b->jit_self != NULL && jit_ref(rt, &co->refs, JIT_OBJVAL(b->jit_self)))
-        in->self_obj = b->jit_self;
     memset(&in->self_new, 0, sizeof(in->self_new));
     in->self_new.fn = in->self_new.selffn = in->self_new.ishape = -1;
     if (in->self_obj != NULL && b->is_derived_class_constructor && !framed) {
