@@ -3032,12 +3032,63 @@ static void debugger_wasm_bytes(Session *s, int id, const Json *params) {
   send_result(s, id, r);
 }
 
-static void debugger_wasm(Session *s, int id, const Json *params) {
+/* The text of a module. What does not fit into the answer is asked for with the number of the stream. */
+static void debugger_wasm_text(Session *s, int id, const Json *params) {
   const char *name = json_get_string(params, "scriptId");
+  if (!needs_enabled(s, id)) return;
   const Script *k = known_script(s, name);
-  char *text = text_format(k && k->wasm ? "Script %s cannot be disassembled"
-                           : k ? "Script with id %s is not WebAssembly" : "No script for id: %s",
-                           name ? name : "");
-  if (needs_enabled(s, id)) send_error(s, id, text ? text : "");
-  free(text);
+  if (!k || !k->wasm) {
+    char *text = text_format(k ? "Script with id %s is not WebAssembly" : "No script for id: %s", name ? name : "");
+    send_error(s, id, text ? text : "");
+    free(text);
+    return;
+  }
+  Json *r = json_object();
+  int64_t next = -1;
+  Json *chunk = r && wat_overview(k, r) ? wat_chunk(k, 0, &next) : NULL;
+  if (chunk && next >= 0) {
+    if (grow(&s->texts, s->ntexts, sizeof(*s->texts))) {
+      s->texts[s->ntexts++] = (WasmText){s->next_text, k->id, next};
+      json_set_id(r, "streamId", (int)s->next_text++);
+    } else {
+      json_free(chunk);
+      chunk = NULL;
+    }
+  }
+  if (!chunk) {
+    json_free(r);
+    send_error(s, id, "Out of memory");
+    return;
+  }
+  json_set(r, "chunk", chunk);
+  send_result(s, id, r);
+}
+
+/* The next part, or one without lines, which ends the stream. */
+static void debugger_wasm_more(Session *s, int id, const Json *params) {
+  const char *name = json_get_string(params, "streamId");
+  if (!needs_enabled(s, id)) return;
+  for (int i = 0; name && i < s->ntexts; i++) {
+    WasmText *t = &s->texts[i];
+    if (t->id != (uint32_t)strtoul(name, NULL, 10)) continue;
+    const Script *k = script_by_id(s->agent, t->script);
+    Json *chunk = NULL;
+    if (t->next >= 0 && k && k->wasm) {
+      chunk = wat_chunk(k, (uint32_t)t->next, &t->next);
+      if (!chunk) {
+        send_error(s, id, "Out of memory");
+        return;
+      }
+    } else {
+      chunk = json_object();
+      json_set(chunk, "lines", json_array());
+      json_set(chunk, "bytecodeOffsets", json_array());
+      s->texts[i] = s->texts[--s->ntexts];
+    }
+    Json *r = json_object();
+    json_set(r, "chunk", chunk);
+    send_result(s, id, r);
+    return;
+  }
+  send_error(s, id, "No chunks available for stream");
 }

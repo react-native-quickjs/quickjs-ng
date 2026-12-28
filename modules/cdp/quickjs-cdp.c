@@ -200,6 +200,12 @@ typedef struct Described {
   const void *object;
 } Described;
 
+/* The text of a WebAssembly module that a frontend reads in parts. */
+typedef struct {
+  uint32_t id, script;
+  int64_t next; /* the function the next part starts with, or -1 */
+} WasmText;
+
 typedef enum { STEP_NONE, STEP_OVER, STEP_INTO, STEP_OUT } StepKind;
 
 /* On which exceptions the program stops. */
@@ -234,6 +240,9 @@ struct QJSCDPSession {
   bool skip_pauses, skip_by_host;
   bool stays; /* has not let the pause before a script go yet */
   int instrumentation, async_depth;
+  WasmText *texts; /* of WebAssembly modules, that the frontend has not read to the end */
+  int ntexts;
+  uint32_t next_text;
   double cache_size; /* how much text it keeps of scripts that are gone, in bytes */
   Breakpoint **bps;
   int nbps;
@@ -445,6 +454,7 @@ static long long id_prefix(const Session *s);
 #include "cdp-json.inc"
 #include "cdp-values.inc"
 #include "cdp-wasm.inc"
+#include "cdp-wat.inc"
 #include "cdp-runtime.inc"
 #include "cdp-debugger.inc"
 #include "cdp-profiler.inc"
@@ -529,8 +539,8 @@ static const struct Method {
     {"Debugger.getPossibleBreakpoints", debugger_possible_breakpoints, "start:l! end:l restrictToFunction:b"},
     {"Debugger.getScopeChain", debugger_scope_chain, "callFrameId:s!"},
     {"Debugger.getScriptSource", debugger_source, "scriptId:s!"},
-    {"Debugger.disassembleWasmModule", debugger_wasm, "scriptId:s!"},
-    {"Debugger.nextWasmDisassemblyChunk", debugger_wasm, "streamId:s!"},
+    {"Debugger.disassembleWasmModule", debugger_wasm_text, "scriptId:s!"},
+    {"Debugger.nextWasmDisassemblyChunk", debugger_wasm_more, "streamId:s!"},
     {"Debugger.getWasmBytecode", debugger_wasm_bytes, "scriptId:s!"},
     {"Debugger.getStackTrace", debugger_stack_trace, "stackTraceId:o!"},
     {"Debugger.pause", debugger_pause, ""},
@@ -1101,6 +1111,7 @@ static void free_session(Session *s) {
   free(s->reported);
   free(s->compiled);
   free(s->bps);
+  free(s->texts);
   free(s->profiles);
   free(s);
 }
