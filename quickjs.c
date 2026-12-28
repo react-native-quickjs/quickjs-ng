@@ -61529,6 +61529,7 @@ static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
     JSFunctionBytecode *b = JS_VALUE_GET_OBJ(func_obj)->u.func.function_bytecode;
     size_t room;
 
+    ctx = b->realm; /* the promise is one of the function's realm, not of the caller's */
     if (unlikely(b->is_lazy) && async_func_body(ctx, b))
         return JS_EXCEPTION;
 #ifdef REGVM_DELEGATE_CALL
