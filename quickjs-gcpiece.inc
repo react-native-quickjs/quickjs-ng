@@ -363,6 +363,23 @@ static void gcp_ended(JSRuntime *rt)
     rt->gcp.took = js_cycles() - rt->gcp.began_t;
 }
 
+/* What is in use outside of the nursery's chunks. */
+static size_t gcp_outside(JSRuntime *rt)
+{
+    size_t size = rt->malloc_state.malloc_size, chunks = rt->nursery != NULL ? (size_t)(rt->nursery->owned - rt->nursery->pool_n) * y_chunk_sz : 0;
+
+    return size > chunks ? size - chunks : 0;
+}
+/* How much of the chunks lives, when the table has been gone through. A chunk is given back only when all in it is dead, so what is freed there does not show in
+   what is in use: the share of the members that live says it. Outside of the chunks a few large blocks can have most of the memory, and there it is what was
+   freed that counts. Members that died by their count, and what the suspects' search frees before the table is full, are taken to live. */
+static size_t gcp_alive(JSRuntime *rt)
+{
+    uint32_t n = rt->gcp.n, lived = rt->gcp.lived - min_uint32(rt->gcp.lived, rt->gcp.gone);
+
+    return n != 0 ? (size_t)((double)(rt->gcp.heap0 - min_int64(rt->gcp.heap0, rt->gcp.out0)) * min_uint32(lived, n) / n) : 0;
+}
+
 static void gcp_start(JSRuntime *rt)
 {
     if (rt->gcp.phase != GCP_IDLE)
@@ -375,6 +392,8 @@ static void gcp_start(JSRuntime *rt)
     rt->gcp.heap0 = rt->malloc_state.malloc_size;
     rt->gcp.freed = 0;
     rt->gcp.lived = rt->gcp.gone = 0;
+    rt->gcp.out0 = gcp_outside(rt);
+    rt->gcp.out_freed = 0;
     rt->gcp.phase = GCP_ENROL;
     rt->gcp.more = true;
 }
@@ -753,9 +772,7 @@ static void gcp_step1(JSRuntime *rt)
             if (rt->gcp.at == rt->gcp.n) {
                 rt->gcp.phase = GCP_FREE;
                 gcp_tell(rt, "free");
-                /* what the suspects' search freed meanwhile was no part of what lives either */
-                rt->gcp.lived -= min_uint32(rt->gcp.lived, rt->gcp.gone);
-                rt->gcp.alive = rt->gcp.n != 0 ? (size_t)((double)rt->gcp.heap0 * (double)rt->gcp.lived / (double)rt->gcp.n) : rt->gcp.heap0;
+                rt->gcp.alive = gcp_alive(rt);
                 gcp_table_free(rt);
                 rt->gcp.n = 0;
                 break;
@@ -772,9 +789,10 @@ static void gcp_step1(JSRuntime *rt)
             break;
         }
         default: {
-            size_t had = rt->malloc_state.malloc_size;
+            size_t had = rt->malloc_state.malloc_size, out = gcp_outside(rt);
 
             gcp_free(rt);
+            rt->gcp.out_freed += out - min_int64(out, gcp_outside(rt));
             if (had > rt->malloc_state.malloc_size)
                 rt->gcp.freed += had - rt->malloc_state.malloc_size;
             if (rt->gcp.phase == GCP_IDLE) {
@@ -796,14 +814,15 @@ static void gcp_step1(JSRuntime *rt)
                 rt->gc_need_full = false;
                 rt->gc_pending = false;
                 js_gc_rearm_pace(rt, rt->gcp.heap0, rt->malloc_state.malloc_size);
-                /* what was made meanwhile may be garbage already: the next search is due by what this one left of the heap it began with */
+                rt->gcp.alive += rt->gcp.out0 - min_int64(rt->gcp.out0, rt->gcp.out_freed);
                 if (!rt->gcp.ending)        /* it begins late, so what was in use then says little: the last one's end is what counts */
                     gcp_keeps_up(rt, rt->gcp.left, rt->malloc_state.malloc_size, rt->gcp.alive);
                 rt->gcp.left = rt->malloc_state.malloc_size;
+                /* what was made meanwhile may be garbage already: the next search is due by what this one left of the heap it began with */
                 rt->gcp.idle = rt->gcp.freed >= rt->gcp.heap0 >> 4 ? 0 : rt->gcp.idle < gcp_idle_max ? rt->gcp.idle + 1 : gcp_idle_max;
                 gcl_consider(rt, rt->gcp.freed >= rt->gcp.heap0 >> 3);
                 if (rt->gcl.on)
-                    rt->gc_full_after = min_int64(rt->gcp.alive, rt->gcp.heap0 > rt->gcp.freed ? rt->gcp.heap0 - rt->gcp.freed : 0);
+                    rt->gc_full_after = rt->gcp.alive;
             }
             return;
         }

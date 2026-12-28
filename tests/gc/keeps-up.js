@@ -1,6 +1,6 @@
 // A program that makes garbage in cycles faster than it is found in pieces, or by the reader, does not use more and more memory; and one whose live part grows is
-// not stopped for a collection of everything.
-// gc-run tests/gc/keeps-up.js cycles|grows|leaps 0, with QJS_GC_PIECES=1000 and QJS_GC_LOCAL=1, or QJS_GC_THREAD=25 QJS_GC_READ_MB=1. Needs a build with QJS_GC_TRACE.
+// not stopped for a collection of everything; and a few large blocks that live beside small garbage do not make the whole heap be searched all the time.
+// gc-run tests/gc/keeps-up.js cycles|grows|leaps|typed|arrays|strings 0, with QJS_GC_PIECES=1000 and QJS_GC_LOCAL=1, or QJS_GC_THREAD=25 QJS_GC_READ_MB=1. Needs a build with QJS_GC_TRACE.
 const what = scriptArgs[1], stops = () => dom.reader(8, null, 0);
 function pair() { const a = { x: 1, y: null }, b = { x: 2, y: a }; a.y = b; return a; }
 if (what === "cycles") {
@@ -18,6 +18,14 @@ if (what === "cycles") {
     }
     print("live " + all.length + " pairs, peak " + Math.round(dom.peakKB() / 1024) + " MB, stops " + stops());
     if (stops() !== 0) throw Error("it was stopped although what lives has grown");
+} else if (what === "typed" || what === "arrays" || what === "strings") {
+    const live = [], ring = new Array(20000).fill(null);    // 50 to 100 MB in a hundred blocks
+    for (let i = 0; i < 100; i++) live.push(what === "typed" ? new Float64Array(131072).fill(i) : what === "arrays" ? new Array(65536).fill(i + 0.5) : "x".repeat(1 << 20) + i);
+    for (let k = 0; k < 3000000; k++) ring[k % 20000] = pair();
+    const searches = dom.reader(9, null, 0);
+    print(what + ": " + searches + " searches in pieces, stops " + stops());
+    if (searches > 4) throw Error("the heap is searched too often");
+    if (stops() !== 0) throw Error("it was stopped although little is garbage");
 } else {
     const all = [];
     for (let k = 0; k < 1500000; k++) { all.push(pair()); if (k % 4 === 0) pair(); }

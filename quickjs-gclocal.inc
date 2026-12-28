@@ -460,7 +460,7 @@ static no_inline void gcl_search(JSRuntime *rt)
 {
     GC_TRACE(rt, GT_YOUNG);
     uint64_t t = js_cycles();
-    uint32_t i, dead = 0, limit = rt->gcl.limit;
+    uint32_t i, dead = 0, old = 0, limit = rt->gcl.limit;
 
     if (!gcl_room(rt, limit + GCL_MORE))
         return;
@@ -486,14 +486,18 @@ static no_inline void gcl_search(JSRuntime *rt)
         JS_GC_MARK(p) = 1;
         if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT) {
             ((JSObject *)p)->gc_cut = 0;
-            /* gcp_back has counted it. While the table is being filled it may not have been in there yet: then rather too many are taken to live. */
-            rt->gcp.gone += rt->gcp.phase > GCP_ENROL && ((JSObject *)p)->gc_old;
+            old += rt->gcp.phase > GCP_ENROL && ((JSObject *)p)->gc_old;    /* it was there when the search of the whole heap began */
         }
         list_del(&p->link);
         list_add_tail(&p->link, &rt->tmp_obj_list);
     }
-    if (dead != 0)
+    if (dead != 0) {
+        size_t had = gcp_outside(rt);
+
         gcl_free(rt);
+        rt->gcp.gone += old;
+        rt->gcp.out_freed += (size_t)((double)(had - min_int64(had, gcp_outside(rt))) * old / dead);
+    }
     for (i = 0; i < rt->gcl.seed_n; i++) {
         rt->gcl.st_seeds++;
         rt->gcl.st_cut += rt->gcl.seed[i].near >= (uint32_t)gcl_near_max;

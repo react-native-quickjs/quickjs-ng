@@ -1279,6 +1279,8 @@ int64_t js_gc_reader_pause(JSRuntime *rt, int op, JSValueConst obj, int at)
         return rt->gcp.phase;
     case 8:
         return rt->gcp.in_one;
+    case 9:
+        return rt->gcl.st_full;
     default:
         return w != NULL ? (int64_t)w->walks - (__atomic_load_n(&w->state, __ATOMIC_ACQUIRE) != GCW_IDLE) - w->carrying : -1;
     }
@@ -2211,11 +2213,13 @@ void js_gc_let_go(JSRuntime *rt)
         if (rt->gcp.at_poll)
             return;                             /* it is asked for by what is being freed */
         bool last = rt->gc_last;
+        uint32_t in_one = rt->gcp.in_one;
 
         rt->gcp.deadline = UINT64_MAX;
         while (w->carrying)
             gcw_carry(rt, w);
         rt->gcp.deadline = end;
+        rt->gcp.in_one = in_one;
         rt->gc_last = last;                     /* this round did not end by itself: it says nothing about whether the reader keeps up */
         rt->gcp.behind = 0;
         return;
