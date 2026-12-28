@@ -19181,6 +19181,10 @@ static void gc_free_cycles(JSRuntime *rt)
 #else
 int JS_SetGCReader(JSRuntime *rt, int grow) { return -1; }
 void js_gc_let_go(JSRuntime *rt) { }
+#ifdef QJS_GC_TRACE
+/* For tests: without the thread only what the search in pieces does can be asked for. */
+int64_t js_gc_reader_pause(JSRuntime *rt, int op, JSValueConst obj, int at) { return op == 7 ? rt->gcp.phase : -1; }
+#endif
 #endif
 
 #if JS_ENABLE_DEBUGGER
