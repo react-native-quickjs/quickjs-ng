@@ -36130,6 +36130,44 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
 }
 
 static uint32_t js_max_args(JSValueConst func);
+/* Is `f` Function.prototype.call of this realm? Bound to a function it takes the object as its first argument:
+   Function.prototype.call.bind(String.prototype.slice)(s, 1). */
+static inline bool js_is_function_call(JSContext *ctx, JSValueConst f)
+{
+    JSObject *p;
+
+    if (JS_VALUE_GET_TAG(f) != JS_TAG_OBJECT)
+        return false;
+    p = JS_VALUE_GET_OBJ(f);
+    return p->class_id == JS_CLASS_C_FUNCTION && p->u.cfunc.cproto == JS_CFUNC_generic &&
+           p->u.cfunc.c_function.generic == js_function_call && p->u.cfunc.realm == ctx;
+}
+
+/* From the target and `this` of a bound function without bound arguments to the function that runs in the end, over further ones of that kind
+   and Function.prototype.call, which takes `this` from the arguments. A loop, as such a chain has any length. */
+static inline void js_bound_target(JSContext *ctx, JSValue *func, JSValue *self, int *argc, JSValueConst **argv)
+{
+    for (;;) {
+        JSValue f = *func;
+
+        if (js_is_function_call(ctx, f)) {
+            *func = *self;
+            *self = JS_UNDEFINED;
+            if (*argc > 0) {
+                *self = unsafe_unconst(**argv);
+                ++*argv;
+                --*argc;
+            }
+        } else if (JS_VALUE_GET_TAG(f) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(f)->class_id == JS_CLASS_BOUND_FUNCTION &&
+                   JS_VALUE_GET_OBJ(f)->u.bound_function->argc == 0) {
+            *func = JS_VALUE_GET_OBJ(f)->u.bound_function->func_obj;
+            *self = JS_VALUE_GET_OBJ(f)->u.bound_function->this_val;
+        } else {
+            return;
+        }
+    }
+}
+
 static JSValue js_call_bound_function(JSContext *ctx, JSValueConst func_obj,
                                       JSValueConst this_obj,
                                       int argc, JSValueConst *argv, int flags)
@@ -36141,9 +36179,24 @@ static JSValue js_call_bound_function(JSContext *ctx, JSValueConst func_obj,
 
     p = JS_VALUE_GET_OBJ(func_obj);
     bf = p->u.bound_function;
+    if (bf->argc == 0 && !(flags & JS_CALL_FLAG_CONSTRUCTOR)) {
+        /* the arguments are those of the target, where they are */
+        JSValue func = bf->func_obj, self = bf->this_val;
+
+        if (unlikely((uint32_t)argc > js_max_args(func)))
+            goto too_many;
+        js_bound_target(ctx, &func, &self, &argc, &argv);
+        if (js_check_stack_overflow(ctx->rt, 0))
+            return JS_ThrowStackOverflow(ctx);
+        if (JS_VALUE_GET_TAG(func) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(func)->class_id == JS_CLASS_C_FUNCTION)
+            return js_call_c_function(ctx, func, self, argc, argv, 0);
+        return JS_Call(ctx, func, self, argc, argv);
+    }
     arg_count = bf->argc + argc;
-    if (unlikely((uint32_t)arg_count > js_max_args(bf->func_obj)))
+    if (unlikely((uint32_t)arg_count > js_max_args(bf->func_obj))) {
+    too_many:
         return JS_ThrowRangeError(ctx, QJS_EMBED ? "Maximum call stack size exceeded" : "too many arguments in function call (only %d allowed)", JS_MAX_LOCAL_VARS);
+    }
     if (js_check_stack_overflow(ctx->rt, sizeof(JSValue) * arg_count))
         return JS_ThrowStackOverflow(ctx);
     arg_buf = alloca(sizeof(JSValue) * arg_count);
