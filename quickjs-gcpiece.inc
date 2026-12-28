@@ -328,10 +328,29 @@ static bool gcp_able(JSRuntime *rt)
     return rt->gcp.on;
 }
 
+/* The chunks that the nursery has taken in all: how much the program has made. */
+static inline uint64_t gcp_made(JSRuntime *rt) { return rt->nursery != NULL ? rt->nursery->cnt[13] : 0; }
+
+/* Whether the program has waited for the user for half a second, and still does as far as is known. */
+static inline bool gcp_resting(JSRuntime *rt) { return rt->gcp.rests && gcp_made(rt) == rt->gcp.made; }
+
+/* A search of the whole heap begins, and is over. What dies after it began is not found: only one that begins while the program rests can find all there is. */
+static void gcp_began(JSRuntime *rt)
+{
+    rt->gcp.made1 = gcp_resting(rt) ? gcp_made(rt) : rt->gcp.made0;
+    rt->gcp.began_t = js_cycles();
+}
+static void gcp_ended(JSRuntime *rt)
+{
+    rt->gcp.made0 = rt->gcp.made1;
+    rt->gcp.took = js_cycles() - rt->gcp.began_t;
+}
+
 static void gcp_start(JSRuntime *rt)
 {
     if (rt->gcp.phase != GCP_IDLE)
         return;
+    gcp_began(rt);
     js_look_release(rt);
     rt->gcl.st_full++;
     list_splice_tail_init(&rt->gc_obj_list, &rt->gcp.todo);
@@ -727,6 +746,7 @@ static void gcp_step1(JSRuntime *rt)
 
                 gcp_tell(rt, "end");
                 rt->gcl.later_n = 0;
+                gcp_ended(rt);
 
                 js_arena_trim(rt);
                 freed = rt->gcp.heap0 > rt->malloc_state.malloc_size ? rt->gcp.heap0 - rt->malloc_state.malloc_size : 0;
@@ -1037,6 +1057,25 @@ static no_inline bool gcl_grown(JSRuntime *rt)
         js_old_size(rt) > rt->gcl.base + rt->gcl.base / 100 * (size_t)gcl_lgrow + ((size_t)gcl_lfloor << 20);
 }
 
+/* When the program waits for the user, the whole heap is searched once more if it has made anything since that was last done: a search that began earlier has not
+   found what died since, and nothing makes the heap grow now. At once if a sixteenth of the heap and at least a megabyte was made; otherwise when the last search
+   is a hundredth of the time since then. Returns when, or INT64_MAX: once the program goes on, and for a heap so small that nothing is won. */
+static uint64_t gcp_rest_at(JSRuntime *rt, size_t after)
+{
+    size_t size = js_old_size(rt), new = (gcp_made(rt) - rt->gcp.made0) * y_chunk_sz;
+
+    if (!gcp_resting(rt) || size < 1 << 20)
+        return INT64_MAX;
+    if (max_int64(new, (int64_t)size - (int64_t)after) > max_int64(size >> 4, 1 << 20))
+        return 0;
+    return new != 0 ? rt->gcp.began_t + rt->gcp.took * 100 : INT64_MAX;
+}
+/* Not while something with a count of zero waits: it would be taken for alive, with all it holds, for a register may have it. */
+static bool gcp_rest_due(JSRuntime *rt, size_t after)
+{
+    return gcp_resting(rt) && !gcp_has_rest(rt) && !rt->gcp.fell && gcp_rest_at(rt, after) <= js_cycles();
+}
+
 static bool gcp_due(JSRuntime *rt)
 {
     size_t size = rt->malloc_state.malloc_size, after = rt->gc_full_after, floor = (size_t)8 << 20;
@@ -1049,6 +1088,8 @@ static bool gcp_due(JSRuntime *rt)
 #endif
     if (unlikely(gcp_check_on > 0))
         return true;            /* a test wants one open at all times */
+    if (gcp_rest_due(rt, after))
+        return true;
     if (rt->gcl.on) {           /* the small garbage is found without it, so what grows is alive or a large piece of garbage */
         size_t grow = after / 100 * (size_t)gcp_grow << rt->gcp.idle, bound = after / 100 * (size_t)gcp_bound;
 
@@ -1114,22 +1155,77 @@ static bool gcp_ripe(JSRuntime *rt, uint64_t left)
     return yn != NULL && yn->budget >= (uint64_t)yn->max * (y_chunk_sz - 64) / 4 * 3 && left > rt->gcp.young_t;
 }
 
-bool JS_RunGCPieces(JSRuntime *rt, int us)
+#define GCP_RESTS 1500000000    /* half a second without anything new: the program waits for the user */
+
+/* Whether the program still makes something. */
+static void gcp_look(JSRuntime *rt)
 {
-    uint64_t end = js_cycles() + (uint64_t)us * 3000;
+    uint64_t made = gcp_made(rt), t = js_cycles();
 
-    while (rt->gcp.on && gcp_quiet(rt)) {
-        uint64_t t = js_cycles();
-
-        if (t >= end)
-            break;
-        if (gcp_ripe(rt, end - t))
-            js_drc_reconcile_for(rt, min_int64(end - t, rt->gcp.slice));
-        else if ((rt->gcp.more || rt->gcp.fell || gcw_wants(rt)) &&
-                 (gcp_has_rest(rt) || gcw_open(rt) || (rt->gcp.phase != GCP_IDLE && rt->gcp.phase != GCP_T0) || gcp_worth(rt)))
-            gcp_piece(rt, min_int64(end - t, rt->gcp.slice));
-        else
-            return false;
+    if (made != rt->gcp.made || rt->gcp.still_t == 0) {
+        rt->gcp.made = made;
+        rt->gcp.still_t = t;
+        rt->gcp.still_spent = rt->gcp.still_kept = 0;
+        rt->gcp.rested = false;
     }
-    return rt->gcp.more;
+    rt->gcp.rests = t - rt->gcp.still_t > GCP_RESTS;
+}
+/* So much waits for a reconcile that one is worth it for that alone while the program rests. */
+static bool gcp_waste(JSRuntime *rt)
+{
+    YNursery *yn = rt->nursery;
+
+    return rt->zct_len + rt->zct_nobj > rt->gcp.still_kept + 1000 || (yn != NULL && yn->budget > (uint64_t)yn->max * (y_chunk_sz - 64) / 16);
+}
+/* In how many milliseconds there is more to do if the program makes nothing until then, or -1. A program that waits is no reason to work all the time: after
+   ten seconds of it, which is enough for the largest heap, once a second. */
+static int gcp_when(JSRuntime *rt)
+{
+    uint64_t t = js_cycles(), at = gcw_when(rt, t);
+
+    if (gcp_waste(rt))
+        at = min_int64(at, rt->gcp.still_t + GCP_RESTS);
+    if (rt->gcp.more || rt->gcp.fell)
+        at = min_int64(at, rt->gcp.rec_t + 300000000);
+    if (!rt->gcp.rested)
+        at = min_int64(at, rt->gcp.still_t + GCP_RESTS);
+    if (rt->gcp.phase == GCP_IDLE && !gcw_works(rt))
+        at = min_int64(at, gcp_rest_at(rt, gcw_base(rt)));
+    if (at == INT64_MAX)
+        return -1;
+    return rt->gcp.still_spent > 30000000000 ? 1000 : at <= t ? 1 : (int)((at - t) / 3000000) + 1;
+}
+
+int JS_RunGCPieces(JSRuntime *rt, int us)
+{
+    uint64_t t0 = js_cycles(), end = t0 + (uint64_t)us * 3000, t;
+    bool over = false;
+
+    if (!rt->gcp.on || !gcp_quiet(rt))
+        return rt->gcp.on ? 1 : -1;
+    gcp_look(rt);
+    gcp_note(rt);
+    for (;;) {
+        uint64_t left = (t = js_cycles()) < end ? end - t : 0;
+        bool empty = gcp_ripe(rt, left) || (gcp_resting(rt) && gcp_waste(rt));
+
+        if (!empty && !((rt->gcp.more || rt->gcp.fell || gcw_wants(rt) || gcp_due(rt)) &&
+                        (gcp_has_rest(rt) || gcw_open(rt) || (rt->gcp.phase != GCP_IDLE && rt->gcp.phase != GCP_T0) || gcp_worth(rt))))
+            break;
+        if ((over = left == 0))
+            break;
+        if (empty) {
+            js_drc_reconcile_for(rt, min_int64(left, rt->gcp.slice));
+            rt->gcp.still_kept = rt->zct_len + rt->zct_nobj;
+        } else {
+            gcp_piece(rt, min_int64(left, rt->gcp.slice));
+        }
+    }
+    if (rt->gcp.rests && !rt->gcp.rested && !over && !rt->gcp.more && !gcw_works(rt)) {
+        rt->gcp.rested = true;
+        js_arena_rest(rt);
+        y_pool_rest(rt);
+    }
+    rt->gcp.still_spent += t - t0;
+    return over && rt->gcp.still_spent <= 30000000000 ? 0 : gcp_when(rt);
 }

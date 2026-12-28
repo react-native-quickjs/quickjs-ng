@@ -794,7 +794,8 @@ void JS_ReleaseSpareMemory(JSRuntime *rt)
 {
     if (rt->current_stack_frame == NULL && regvm_light_head(rt->regvm_cur) == NULL)
         js_drc_reconcile(rt);
-    js_arena_trim(rt);
+    js_arena_rest(rt);
+    y_pool_rest(rt);
 #if defined(__GLIBC__)
     malloc_trim(0);
 #endif

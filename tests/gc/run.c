@@ -116,14 +116,14 @@ static JSValue gc_mode(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     return JS_NewInt32(ctx, JS_IsUndefined(argv[1]) ? 0 : JS_SetGCLocal(rt, JS_ToBool(ctx, argv[1])));
 }
 
-// idle(ms): the program has nothing to do for so long, and the collector may use it; as an embedder does between two frames
+// idle(ms): the program has nothing to do for so long, and the collector may use it; as an embedder does between two frames. In how many ms to call it again
 static JSValue gc_idle(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     double ms;
 
     if (JS_ToFloat64(ctx, &ms, argv[0]))
         return JS_EXCEPTION;
-    return JS_NewBool(ctx, ms > 0 && JS_RunGCPieces(JS_GetRuntime(ctx), (int)(ms * 1000)));
+    return JS_NewInt32(ctx, ms > 0 ? JS_RunGCPieces(JS_GetRuntime(ctx), (int)(ms * 1000)) : 0);
 }
 
 /* What the memory of the process holds now, in bytes: [in use, of it live, resident, then live by kind: objects, properties outside of

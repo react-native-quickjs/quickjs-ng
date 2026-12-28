@@ -2177,6 +2177,7 @@ static no_inline void gcw_begin(JSRuntime *rt, JSGCReader *w)
     w->arm_at = w->hit_n = w->hit_t2 = 0;
     w->asks = 0;
     w->armed = w->committed = w->has_shapes = w->has_observed = false;
+    gcp_began(rt);
     w->t0 = w->beat_t = w->beat_look = js_cycles();
     w->beat_seen = __atomic_load_n(&w->beat, __ATOMIC_RELAXED);
     w->size0 = rt->malloc_state.malloc_size;
@@ -2196,6 +2197,7 @@ static void gcw_end(JSRuntime *rt, JSGCReader *w)
     w->told = w->tell;
     size_t now = js_old_size(rt), live = w->size0 > w->freed ? w->size0 - w->freed : 0;
 
+    gcp_ended(rt);
     rt->gc_full_after = now;
     /* What is in use now has all that was thrown away since the walk began. Of what is new since then as large a part counts as turned out to live of the rest:
        all of it in a program that only grows. */
@@ -2229,6 +2231,18 @@ static bool gcw_open(JSRuntime *rt)
     return gcw_polls(rt) || (w != NULL && __atomic_load_n(&w->state, __ATOMIC_RELAXED) == GCW_ARMED &&
                              (js_cycles() - w->arm_t > 30000000 || js_old_size(rt) > w->arm_size + (w->arm_size >> 4)));
 }
+
+/* Whether a walk is under way, and when the next look at it is worth it (gcp_when). */
+static bool gcw_works(JSRuntime *rt) { return rt->gcw != NULL && __atomic_load_n(&rt->gcw->state, __ATOMIC_RELAXED) != GCW_IDLE; }
+static uint64_t gcw_when(JSRuntime *rt, uint64_t t)
+{
+    if (!gcw_works(rt))
+        return INT64_MAX;
+    return __atomic_load_n(&rt->gcw->state, __ATOMIC_RELAXED) == GCW_ARMED ? rt->gcw->arm_t + 30000000 : t + 15000000;
+}
+
+/* What is in use when nothing has been made since the last search. */
+static size_t gcw_base(JSRuntime *rt) { return rt->gcw != NULL && !rt->gcw->late ? rt->gcw->base : rt->gc_full_after; }
 
 /* The size of the heap at which the next walk begins. */
 static inline size_t gcw_next(const JSGCReader *w)
@@ -2270,7 +2284,7 @@ static inline bool gcw_wants(JSRuntime *rt)
     s = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
     if (s != GCW_IDLE)
         return gcw_open(rt) || (s != GCW_DROP && gcw_overdue(rt, w));
-    return !w->late && js_old_size(rt) > gcw_next(w) && rt->gcp.phase == GCP_IDLE && gcp_able(rt) && !rt->gc_deferred && !rt->arena_state.reg_lost;
+    return !w->late && (js_old_size(rt) > gcw_next(w) || gcp_rest_due(rt, w->base)) && rt->gcp.phase == GCP_IDLE && gcp_able(rt) && !rt->gc_deferred && !rt->arena_state.reg_lost;
 }
 
 /* A part of what the reader asked for. Every reference that an object holds is counted, so this can be done at any point where nothing else is under way. */
@@ -2347,7 +2361,7 @@ static void gcw_in_reconcile(JSRuntime *rt)
         w->late = !w->started && w->late;       /* the search on this thread has ended */
         if (size < w->base)
             w->base = size;
-        if (gcp_able(rt) && !rt->gcp.ending && !rt->gc_deferred && !w->late && (size > gcw_next(w) || gcp_check_on > 0))
+        if (gcp_able(rt) && !rt->gcp.ending && !rt->gc_deferred && !w->late && (size > gcw_next(w) || gcp_rest_due(rt, w->base) || gcp_check_on > 0))
             gcw_begin(rt, w);
         break;
     case GCW_ARMED:                             /* T0 */
@@ -2501,10 +2515,10 @@ static void gcw_settle(JSRuntime *rt)
         for (k = 0; k < 20000 && (w->walks == walks || __atomic_load_n(&w->state, __ATOMIC_ACQUIRE) != GCW_IDLE); k++) {
             if (w->walks == walks && __atomic_load_n(&w->state, __ATOMIC_ACQUIRE) == GCW_IDLE)
                 w->again = true;
-            if (!JS_RunGCPieces(rt, 1000))
+            if (JS_RunGCPieces(rt, 1000) != 0)
                 usleep(100);
         }
-        for (k = 0; k < 100000 && JS_RunGCPieces(rt, 1000); k++);
+        for (k = 0; k < 100000 && JS_RunGCPieces(rt, 1000) == 0; k++);
         if (js_drc_pin(rt)) {                   /* what only the registers and the parked list still have */
             js_drc_reconcile_locked(rt);
             js_drc_unpin(rt);

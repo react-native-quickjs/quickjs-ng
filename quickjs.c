@@ -945,6 +945,12 @@ struct JSRuntime {
         uint64_t whole_n, whole_most;   /* for gcp_stats: how many there were, and the longest */
         size_t clean;                   /* in use when nothing dead was left to be freed (gcp_worth) */
         uint64_t rec_t, young_t;        /* the end of the last reconcile, and how long the nursery took in it */
+        uint64_t made, still_t;         /* the chunks that the nursery had taken in all when the host last had time, and since when it has taken none (gcp_look) */
+        uint64_t made0, made1;          /* the same when the last search of the whole heap began that was made while the program rested; and when the one under way began */
+        uint64_t began_t, took;         /* when the last search began, by this thread or by the reader, and how long it took */
+        uint64_t still_spent;           /* what the host's time was used for since then */
+        uint32_t still_kept;            /* what a reconcile since then left on the list of objects with a count of zero: registers hold it */
+        bool rests, rested;             /* that is half a second: garbage is looked for sooner (gcp_rest_at); and its spare memory is given back */
         size_t fresh;                   /* bytes in the chunks that the nursery has taken since it was last empty (js_old_size) */
         size_t size_last, goal;         /* in use at the end of the last reconcile; what this one has to come down to before it leaves the rest (gcp_freed) */
         uint64_t free_end;              /* but it ends at this time */
@@ -3775,6 +3781,9 @@ static inline bool gcw_reaped(JSRuntime *rt, const void *p);
 static bool gcw_late(JSRuntime *rt);
 static bool gcw_hurry(JSRuntime *rt);
 static inline bool gcw_wants(JSRuntime *rt);
+static bool gcw_works(JSRuntime *rt);
+static uint64_t gcw_when(JSRuntime *rt, uint64_t t);
+static size_t gcw_base(JSRuntime *rt);
 static void gcw_stop(JSRuntime *rt);
 static void gcw_unref(struct JSGCReader *w);
 static void gcw_stats(JSRuntime *rt);
@@ -3792,6 +3801,9 @@ static void gcw_tell(JSRuntime *rt, bool after);
 #define gcw_reaped(rt, p) ((void)(p), false)
 #define gcw_hurry(rt) false
 #define gcw_wants(rt) false
+#define gcw_works(rt) false
+#define gcw_when(rt, t) ((uint64_t)INT64_MAX)
+#define gcw_base(rt) ((rt)->gc_full_after)
 #define gcw_stop(rt) ((void)0)
 #endif
 static void gcl_suspect(JSRuntime *rt, JSObject *p, int way);
@@ -3825,9 +3837,17 @@ static inline __attribute__((always_inline)) bool js_drop(JSRuntime *rt, JSValue
 }
 static no_inline bool gcl_allowed(JSRuntime *rt);
 static no_inline bool gcl_grown(JSRuntime *rt);
-/* Suspects are looked at in the reconciles that come anyway. They ask for one of their own only when memory has grown (gcl_want). */
-static inline bool gcl_work(JSRuntime *rt) { return rt->gcl.notes && rt->gcl.sus_n - rt->gcl.later_n >= 500 && gcl_allowed(rt); }
-static inline bool gcl_want(JSRuntime *rt) { return rt->gcl.notes && rt->gcl.sus_n - rt->gcl.later_n >= 500 && gcl_grown(rt) && gcl_allowed(rt); }
+static inline bool gcp_resting(JSRuntime *rt);
+/* Suspects are looked at in the reconciles that come anyway, when there are 500. They ask for one of their own only when memory has grown (gcl_want). While the
+   program rests all are looked at: one that is dead already keeps its memory until then. */
+static inline bool gcl_some(JSRuntime *rt)
+{
+    uint32_t n = rt->gcl.sus_n - rt->gcl.later_n;
+
+    return rt->gcl.notes && n != 0 && (n >= 500 || gcp_resting(rt));
+}
+static inline bool gcl_work(JSRuntime *rt) { return gcl_some(rt) && (gcp_resting(rt) || gcl_allowed(rt)); }
+static inline bool gcl_want(JSRuntime *rt) { return gcl_some(rt) && (gcp_resting(rt) || (gcl_grown(rt) && gcl_allowed(rt))); }
 static void gcp_in_reconcile(JSRuntime *rt);
 static void gcp_table_free(JSRuntime *rt);
 /* A piece begins, or a stop in which that much of what is dead is freed. */
@@ -5638,6 +5658,35 @@ static void js_arena_trim(JSRuntime *rt)
         cached += (size_t)s->cache_n[i] * arena_block_sizes[i];
     if (cached > GC_MIN_STEP / 2)
         js_blk_cache_flush(rt);
+}
+
+/* The program waits for the user: nothing is kept for allocations to come, neither blocks nor empty arenas nor the empty region of the large blocks. */
+static void js_arena_rest(JSRuntime *rt)
+{
+    JSArenaState *s = &rt->arena_state;
+    struct list_head *el, *el1;
+    int i;
+
+    js_blk_cache_flush(rt);
+    for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT && s->n_empty != 0; i++)
+        list_for_each_safe(el, el1, &s->free_arena_list[i]) {
+            JSArena *ar = list_entry(el, JSArena, free_link);
+
+            if (ar->n_used_blocks != 0)
+                continue;
+            list_del(&ar->link);
+            list_del(&ar->free_link);
+            js_arena_mem_free(rt, ar);
+            s->n_empty--;
+        }
+#if JS_ARENA_REGIONS
+    if (s->big_spare != NULL) {
+        big_take(s, (JSBigBlock *)s->big_spare->blocks);
+        list_del(&s->big_spare->link);
+        js_reg_drop(rt, s->big_spare);
+        s->big_spare = NULL;
+    }
+#endif
 }
 
 static size_t js_arena_usable_size(JSRuntime *rt, const void *ptr)
@@ -7550,6 +7599,18 @@ static void y_nursery_stats(YNursery *yn)
 
 /* A compiled store that counts the receiver's edges first turns a nursery receiver into an ordinary object. */
 void qjs_y_promote_v(JSContext *ctx, JSValue v) { JSObject *p = JS_VALUE_GET_OBJ(v); (void)ctx; if ((int)JS_REF_COUNT(p) < 0) y_promote_now(p); }
+/* The chunks that wait to be used again give their memory back to the system but for the page with the link. */
+static void y_pool_rest(JSRuntime *rt)
+{
+#if JS_HAVE_MMAP && defined(__linux__)
+    size_t page = sysconf(_SC_PAGESIZE);
+    YChunk *c;
+
+    if (rt->nursery != NULL && page < y_chunk_sz)
+        for (c = rt->nursery->pool; c != NULL; c = (YChunk *)c->scan)
+            madvise((uint8_t *)c + page, y_chunk_sz - page, MADV_DONTNEED);
+#endif
+}
 static void y_chunk_release(YChunk *c) {
     YNursery *yn = c->nur;
     if (c->rec == 1) return;

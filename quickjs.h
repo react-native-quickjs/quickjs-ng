@@ -886,9 +886,14 @@ JS_EXTERN void JS_SetGCBound(JSRuntime *rt, bool bounded);
    program, instead of long stops; 0, the default: off. Register VM only: -1
    otherwise. The memory in use is a little larger. */
 JS_EXTERN int JS_SetGCPieces(JSRuntime *rt, int us);
-/* The host has time, `us` microseconds of it: do what is open now. Returns
-   whether something is left. */
-JS_EXTERN bool JS_RunGCPieces(JSRuntime *rt, int us);
+/* The host has time, `us` microseconds of it: do what is open now, and what
+   would otherwise be a stop in the middle of what the program does next. To
+   be called whenever the program waits: after a frame, for one. Returns in how
+   many milliseconds there is more to do, if the program still waits then;
+   0: now; -1: nothing is left. A host whose program waits for the user calls it
+   again after that time. Then the garbage of a program that has stopped is gone
+   within a second, and its spare memory is given back. */
+JS_EXTERN int JS_RunGCPieces(JSRuntime *rt, int us);
 /* With JS_SetGCPieces: garbage in cycles is looked for near the objects that lost a reference, and in the whole heap only when it grows all the same.
    Returns -1 without JS_SetGCPieces. */
 JS_EXTERN int JS_SetGCLocal(JSRuntime *rt, bool on);
