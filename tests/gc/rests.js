@@ -35,4 +35,5 @@ for (let round = 0; round < 3; round++) {
     if (ms > 3000) bad.push("too slow");
     if (calls > 1500) bad.push("too many calls");
 }
-print(bad.length ? "FAIL: " + bad.join(", ") : "ok");
+if (bad.length) throw Error(bad.join(", "));
+print("ok");

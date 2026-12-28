@@ -256,6 +256,7 @@ int main(int argc, char **argv)
         return 2;
     js_std_set_worker_new_context_func(new_context);
     js_std_init_handlers(rt);
+    JS_SetHostPromiseRejectionTracker(rt, js_std_promise_rejection_tracker, NULL);     // a test that is an async function fails, too
     ctx = new_context(rt);
     js_std_add_helpers(ctx, argc - 1, argv + 1);
     JS_NewClassID(rt, &node_class);
