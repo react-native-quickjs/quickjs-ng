@@ -650,7 +650,7 @@ static int intrin_of(const JSObject *p)
                f == (const void *)js_string_substring || f == (const void *)js_string_slice || f == (const void *)js_string_substr ? JI_SUBSTR :
                f == (const void *)js_string_fromCharCode ? JI_FROMCHARCODE : f == (const void *)js_math_clz32 ? JI_CLZ32 :
                f == (const void *)js_array_isArray ? JI_ISARRAY : f == (const void *)js_object_is ? JI_OBJIS : f == (const void *)js_object_assign ? JI_ASSIGN : f == (const void *)js_parseInt ? JI_PARSEINT :
-               f == (const void *)js_function_call ? JI_FNCALL : f == (const void *)js_array_concat ? JI_CONCAT : f == (const void *)js_array_indexOf || f == (const void *)js_array_includes ? JI_INDEXOF :
+               f == (const void *)js_function_call ? JI_FNCALL : f == (const void *)js_reflect_apply ? JI_REFLAPPLY : f == (const void *)js_array_concat ? JI_CONCAT : f == (const void *)js_array_indexOf || f == (const void *)js_array_includes ? JI_INDEXOF :
                f == (const void *)js_number_isInteger ? JI_ISINT : f == (const void *)js_number_isSafeInteger ? JI_ISSAFE :
                f == (const void *)js_number_isNaN ? JI_ISNAN : f == (const void *)js_number_isFinite ? JI_ISFINITE :
                f == (const void *)js_global_isNaN ? JI_GISNAN : f == (const void *)js_global_isFinite ? JI_GISFINITE :
@@ -659,6 +659,8 @@ static int intrin_of(const JSObject *p)
     case JS_CFUNC_generic_magic:
         if (f == (const void *)js_math_min_max)
             return p->u.cfunc.magic ? JI_MAX : JI_MIN;
+        if (f == (const void *)js_function_apply && p->u.cfunc.magic == 0)
+            return JI_FNAPPLY;
         if (f == (const void *)js_bigint_asUintN)
             return p->u.cfunc.magic ? JI_BIGINT : JI_BIGUINT;
         if (f == (const void *)js_array_push && p->u.cfunc.magic == 0)
@@ -1655,6 +1657,42 @@ static void take_fast(JSContext *ctx, JSJitJob *job, const JSObject *p, JJCallee
 }
 #endif
 
+static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int ctor, JJCallee *c);
+
+/* The bound function of `t`: the one it leads to, and the values it holds. They are its own, so code for later runs cannot have them. */
+static const JJBound *take_bound(JSContext *ctx, JSJitJob *job, const JSJitTarget *t)
+{
+    JSJitRefs *refs = &job->co->refs;
+    JSJitTarget to;
+    JSJitBound r;
+    JJBound *b;
+    int k;
+
+    if (ctx->rt->jit->save != NULL || !jit_bound_of(ctx->rt, t->fobj, &r) || (b = jj_alloc(&job->in.arena, sizeof(*b))) == NULL)
+        return NULL;
+    memset(b, 0, sizeof(*b));
+    memset(&to, 0, sizeof(to));
+    to.bc = jit_bc_of(JIT_OBJVAL(r.to));
+    if (to.bc == NULL) {
+        to.fobj = r.to;
+        to.extra = t->extra;
+    }
+    if (!jit_ref(ctx->rt, refs, JIT_OBJVAL(r.to)) || !jit_ref(ctx->rt, refs, r.thisv) || !take_callee(ctx, job, &to, 0, &b->to))
+        return NULL;
+    b->fn = r.to;
+    memcpy(&b->thisv, &r.thisv, 8);
+    for (k = 0; k < r.n; k++) {
+        if (!jit_ref(ctx->rt, refs, r.v[k]))
+            return NULL;
+        memcpy(&b->v[k], &r.v[k], 8);
+    }
+    b->first = (uint8_t)r.first;
+    b->drop = (uint8_t)r.drop;
+    b->n = (uint8_t)r.n;
+    b->spread = (uint8_t)r.spread;
+    return b;
+}
+
 static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int ctor, JJCallee *c)
 {
     JSJit *J = ctx->rt->jit;
@@ -1688,6 +1726,8 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
         return 0;
     c->kind = JC_NATIVE;
     c->obj = t->fobj;
+    if (t->fobj->class_id == JS_CLASS_BOUND_FUNCTION)
+        return (c->bound = take_bound(ctx, job, t)) != NULL;
     c->nat = native_of(ctx, t->fobj);
     c->natnew = native_new_of(ctx, t->fobj);
 #if QJS_EMBED

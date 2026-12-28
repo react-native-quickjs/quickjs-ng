@@ -198,6 +198,7 @@ enum {
     JI_CODEPOINTAT, JI_CHARAT, JI_STRAT, JI_AT, JI_FROMCHARCODE, JI_CLZ32, JI_OBJIS, JI_ASSIGN, JI_PARSEINT, JI_PUSH, JI_POP, JI_FNCALL, JI_ARRAY, JI_MAPGET, JI_MAPHAS, JI_HASOWN, JI_HASOWNOF, JI_GENNEXT, JI_MAPNEXT, JI_SETNEXT, JI_REMATCH, JI_RERUN, JI_REPLACE, JI_SLICE, JI_SPLICE, JI_CONCAT, JI_INDEXOF, JI_SHIFT, JI_SUBSTR, JI_STRHAS, JI_ISINT, JI_ISSAFE, JI_ISNAN, JI_ISFINITE, JI_GISNAN, JI_GISFINITE, JI_BIGUINT, JI_BIGINT,
     JI_DVGET, JI_DVGET_END = JI_DVGET + TA_F64 - TA_I8, JI_DVSET, JI_DVSET_END = JI_DVSET + TA_F64 - TA_I8,     /* of a DataView, by the kind of number */
     JI_F1, JI_F2,                   /* any other builtin on one or two doubles, called through its function object */
+    JI_FNAPPLY, JI_REFLAPPLY,       /* Function.prototype.apply and Reflect.apply */
 };
 
 /* How a C function is called with no helper in between: the kind, from bit 8 how many arguments it is sure to be able to read, and from bit
@@ -248,12 +249,24 @@ typedef struct JJCallee {
     uint8_t selfplain;              /* the function it was given does not look at `this`: a second argument of an iterating method says nothing */
     uint8_t selfargs, selfchk;      /* arguments the JS version is for, 2 and 3: reduce and reduceRight; it fills an array made before it starts (JH_ARR_PRISTINE) */
     const void *cfn;
+    const struct JJBound *bound;    /* of a bound function: what a call of it comes to; or NULL */
     const JJTpl *tpl;               /* a field initializer that only defines constants; or NULL */
 #if QJS_EMBED
     uint16_t fast, nfast;           /* a host function's entries with C types, in JJInput.fasts */
 #endif
     uint8_t used;
 } JJCallee;
+
+/* A call of a bound function, seen through to the end: `call` and `apply` that are bound to a function are left out, too. `to` is called with
+   `thisv`, or with argument number `first` (from 1) as `this`; its arguments are `v`, then those of the call from number `drop` on, or, if `spread`
+   is not 0, the elements of the array that is argument number `spread`. */
+#define JJ_BOUND_ARGS       8
+typedef struct JJBound {
+    JJCallee to;
+    const void *fn;                 /* the function object of `to` */
+    uint64_t thisv, v[JJ_BOUND_ARGS];
+    uint8_t first, drop, n, spread;
+} JJBound;
 
 #define JC_WAYS 4                   /* functions told apart at a call */
 #define JC_MANY (JC_WAYS + 1)

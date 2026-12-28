@@ -1163,29 +1163,39 @@ static uint32_t self_hosted(JB *jb, const JJCallee *t, uint32_t thisv, uint32_t 
     return inline_call(jb, t->selffn, jb_obj(jb, jb_const(jb, (uint64_t)(uintptr_t)t->selfobj)), thisv, a, argc, dst, 0, JN_NONE, NULL);
 }
 
+/* f(...) with `th` as `this`, where f itself is an argument of a call: JN_NONE when nothing is known about it. extra: the bytecode of what it was
+   so far, or NULL. */
+static uint32_t given_function(JB *jb, const void *extra, uint32_t f, uint32_t th, uint32_t *args, int argc, int dst)
+{
+    const JVObj *v = jb_vfunc_of(jb, f);
+    const void *bc = v != NULL ? v->clos->b : known_bc(jb, f);
+    JJCallee k;
+
+    if (bc != NULL && callee_of(jb, bc, &k))
+        return call_target(jb, &k, f, th, args, argc, dst, 0);
+    if (extra != NULL && bc == NULL && !(jb->inst->fn->fb[jb->pc] & JF_SHAPE) && callee_of(jb, extra, &k)) {
+        f = jb_obj(jb, f);
+        if (jb->dead)
+            return f;
+        jb_check(jb, J_CHECK_BC, R_NONE, 0, f, JN_NONE, jb_const_index(jb, (uint64_t)(uintptr_t)extra), JX_TARGET);
+        return call_target(jb, &k, f, th, args, argc, dst, 0);
+    }
+    return JN_NONE;
+}
+
 /* f.call(t, ...): the call of f itself. */
 static uint32_t function_call(JB *jb, const JJCallee *t, uint32_t callee, uint32_t f, uint32_t *args, int argc, int dst)
 {
-    JJCallee k;
-    uint32_t th = argc > 0 ? args[0] : jb_undef(jb);
+    uint32_t th = argc > 0 ? args[0] : jb_undef(jb), r;
 
-    const JVObj *v = jb_vfunc_of(jb, f);
-
-    if (!(jj_at(jb->g, f)->type & JT_OBJ) || (jb_virt(jb, f) != NULL && v == NULL))
+    if (!(jj_at(jb->g, f)->type & JT_OBJ) || (jb_virt(jb, f) != NULL && jb_vfunc_of(jb, f) == NULL))
         return window_call(jb, JH_CALL_NATIVE, callee, f, args, argc);
     if (argc > 0) {
         args++;
         argc--;
     }
-    if (v != NULL && callee_of(jb, v->clos->b, &k))
-        return call_target(jb, &k, f, th, args, argc, dst, 0);
-    if (t->extra != NULL && !(jb->inst->fn->fb[jb->pc] & JF_SHAPE) && callee_of(jb, t->extra, &k)) {
-        f = jb_obj(jb, f);
-        if (jb->dead)
-            return f;
-        jb_check(jb, J_CHECK_BC, R_NONE, 0, f, JN_NONE, jb_const_index(jb, (uint64_t)(uintptr_t)t->extra), JX_TARGET);
-        return call_target(jb, &k, f, th, args, argc, dst, 0);
-    }
+    if ((r = given_function(jb, t->extra, f, th, args, argc, dst)) != JN_NONE)
+        return r;
     if (t->own && argc == 1) {
         /* f was that function so far: the helper looks, and calls any other */
         uint32_t c[3] = { th, args[0], f };
@@ -1193,6 +1203,89 @@ static uint32_t function_call(JB *jb, const JJCallee *t, uint32_t callee, uint32
         return jb_call(jb, J_CALL_H, JH_HAS_OWN, R_TAG, JT_ANY, 3, c);
     }
     return window_call(jb, JH_CALL, f, th, args, argc);
+}
+
+/* The arguments that `list` stands for in a call by `apply`: those of an array that was never made; -1 when it is anything else. */
+static int listed_args(JB *jb, uint32_t list, uint32_t *a, int room)
+{
+    const JVObj *v;
+
+    list = jb_res(jb, list);
+    v = jb_virt(jb, list);
+    if (v == NULL || v->shape != JV_ARRAY || (int)v->n > room)
+        return -1;
+    memcpy(a, v->f, v->n * sizeof(a[0]));
+    return (int)v->n;
+}
+
+/* Reflect.apply(f, th, list) or f.apply(th, list): the call of f, if the list only exists for it; else JN_NONE. */
+static uint32_t function_apply(JB *jb, const JJCallee *t, uint32_t thisv, const uint32_t *args, int argc, int dst)
+{
+    uint32_t a[JJ_MAX_CALL_ARGS], f = thisv, th, r;
+    int n = 0;
+
+    if (t->intrin == JI_REFLAPPLY) {
+        if (argc < 3)
+            return JN_NONE;
+        f = args[0];
+        args++;
+        argc--;
+    }
+    if (!(jj_at(jb->g, f)->type & JT_OBJ) || (jb_virt(jb, f) != NULL && jb_vfunc_of(jb, f) == NULL))
+        return JN_NONE;
+    if (argc > 1 && (n = listed_args(jb, args[1], a, JJ_MAX_CALL_ARGS)) < 0)
+        return JN_NONE;
+    th = argc > 0 ? args[0] : jb_undef(jb);
+    if ((r = given_function(jb, t->extra, f, th, a, n, dst)) != JN_NONE)
+        return r;
+    return window_call(jb, JH_CALL, f, th, a, n);
+}
+
+/* The call of a function that is no JS function, `t`, whose identity is established. */
+static uint32_t native_target(JB *jb, const JJCallee *t, uint32_t callee, uint32_t thisv, uint32_t *args, int argc, int dst, int ctor)
+{
+    uint32_t r;
+
+    if (!ctor && t->intrin == JI_FNCALL)
+        return function_call(jb, t, callee, thisv, args, argc, dst);
+    if (!ctor && (t->intrin == JI_FNAPPLY || t->intrin == JI_REFLAPPLY)) {
+        r = function_apply(jb, t, thisv, args, argc, dst);
+        return r != JN_NONE ? r : call_target(jb, t, callee, thisv, args, argc, dst, 0);
+    }
+    r = t->intrin == JI_ARRAY && argc <= JJ_MAX_CALL_ARGS ? new_array(jb, callee, args, argc) : ctor ? JN_NONE : self_hosted(jb, t, thisv, args, argc, dst);
+    if (r == JN_NONE && !ctor && t->intrin != JI_NONE && !jb->dead)
+        r = intrinsic(jb, t->intrin, t->cfn, callee, thisv, args, argc);
+    if (r != JN_NONE || jb->g->failed || jb->dead)
+        return r != JN_NONE ? r : jb_undef(jb);
+    return call_target(jb, t, callee, thisv, args, argc, dst, ctor);
+}
+
+/* The call of the bound function `b`: that of the function it leads to. JN_NONE when it has to be called itself. */
+static uint32_t bound_call(JB *jb, const JJBound *b, const uint32_t *args, int argc, int dst)
+{
+    uint32_t a[JJ_MAX_CALL_ARGS], f, th;
+    int n = b->n, k;
+
+    if (b->spread != 0) {
+        k = b->spread > argc ? 0 : listed_args(jb, args[b->spread - 1], a + n, JJ_MAX_CALL_ARGS - n);
+        if (k < 0)
+            return JN_NONE;
+        n += k;
+    } else {
+        if (n + argc - b->drop > JJ_MAX_CALL_ARGS)
+            return JN_NONE;
+        for (k = b->drop; k < argc; k++)
+            a[n++] = args[k];
+    }
+    for (k = 0; k < b->n; k++)
+        a[k] = jb_const(jb, b->v[k]);
+    th = b->first == 0 ? jb_const(jb, b->thisv) : b->first <= argc ? args[b->first - 1] : jb_undef(jb);
+    f = jb_const(jb, (uint64_t)(uintptr_t)b->fn);
+    if (b->to.kind == JC_JS) {
+        jb_know_fn(jb, f, b->to.obj);
+        return call_target(jb, &b->to, f, th, a, n, dst, 0);
+    }
+    return native_target(jb, &b->to, f, th, a, n, dst, 0);
 }
 
 /* super(...): the constructor of the parent class, for a new object of the class `nt`. */
@@ -1309,16 +1402,15 @@ uint32_t jb_do_call(JB *jb, uint32_t callee, uint32_t thisv, uint32_t *args, int
         } else if (t->kind == JC_JS) {
             jb_check(jb, J_CHECK_BC, R_NONE, 0, callee, JN_NONE, jb_const_index(jb, (uint64_t)(uintptr_t)t->obj), JX_TARGET);
         } else {
-            uint32_t r;
-
             jb_check(jb, J_CHECK_IS, R_NONE, 0, callee, JN_NONE, jb_const_index(jb, (uint64_t)(uintptr_t)t->obj), JX_TARGET);
-            if (!ctor && t->intrin == JI_FNCALL)
-                return function_call(jb, t, callee, thisv, args, argc, dst);
-            r = t->intrin == JI_ARRAY && argc <= JJ_MAX_CALL_ARGS ? new_array(jb, callee, args, argc) : ctor ? JN_NONE : self_hosted(jb, t, thisv, args, argc, dst);
-            if (r == JN_NONE && !ctor && t->intrin != JI_NONE && !jb->dead)
-                r = intrinsic(jb, t->intrin, t->cfn, callee, thisv, args, argc);
-            if (r != JN_NONE || g->failed || jb->dead)
-                return r != JN_NONE ? r : jb_undef(jb);
+            if (jb->dead)
+                return callee;
+            if (t->bound != NULL) {
+                uint32_t r = bound_call(jb, t->bound, args, argc, dst);
+
+                return r != JN_NONE ? r : window_call(jb, generic, callee, thisv, args, argc);
+            }
+            return native_target(jb, t, callee, thisv, args, argc, dst, ctor);
         }
         return call_target(jb, t, callee, thisv, args, argc, dst, ctor);
     }
