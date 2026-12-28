@@ -2716,35 +2716,40 @@ static void js_jit_finish(JSRuntime *rt, JSJitJob *job)
     }
 }
 
-/* At a poll: put finished code in place, free code nobody runs any more. */
+/* Put finished code in place, and ask for what waited for room. */
+static __attribute__((noinline)) void js_jit_install(JSJit *J)
+{
+    JSJitJob *l;
+
+    pthread_mutex_lock(&J->lock);
+    l = J->done;
+    J->done = NULL;
+    J->ndone = 0;
+    pthread_mutex_unlock(&J->lock);
+    while (l != NULL) {
+        JSJitJob *next = l->next;
+
+        js_jit_finish(J->rt, l);
+        J->jobs_out--;
+        l->next = J->free;
+        J->free = l;
+        l = next;
+    }
+    while (J->free != NULL && !list_empty(&J->want)) {
+        JSJitFn *jf = list_entry(J->want.next, JSJitFn, wlink);
+
+        list_del(&jf->wlink);
+        jf->waits = 0;
+        if (jf->state == JIT_READY && !jf->no_entry)
+            js_jit_request(jf->b->realm, jf->b, 0, !jit_unframed(jf->b), NULL);
+    }
+}
+
+/* At a poll: also free code nobody runs any more. */
 static void js_jit_job_poll(JSJit *J)
 {
-    if (J->ndone) {
-        JSJitJob *l;
-
-        pthread_mutex_lock(&J->lock);
-        l = J->done;
-        J->done = NULL;
-        J->ndone = 0;
-        pthread_mutex_unlock(&J->lock);
-        while (l != NULL) {
-            JSJitJob *next = l->next;
-
-            js_jit_finish(J->rt, l);
-            J->jobs_out--;
-            l->next = J->free;
-            J->free = l;
-            l = next;
-        }
-        while (J->free != NULL && !list_empty(&J->want)) {
-            JSJitFn *jf = list_entry(J->want.next, JSJitFn, wlink);
-
-            list_del(&jf->wlink);
-            jf->waits = 0;
-            if (jf->state == JIT_READY && !jf->no_entry)
-                js_jit_request(jf->b->realm, jf->b, 0, !jit_unframed(jf->b), NULL);
-        }
-    }
+    if (J->ndone)
+        js_jit_install(J);
     if (J->ndead)
         jit_sweep(J->rt);
 }

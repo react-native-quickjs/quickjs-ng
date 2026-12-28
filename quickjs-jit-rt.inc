@@ -306,6 +306,7 @@ typedef struct JSJit {
     /* the compiler's thread */
     struct JSJitJob *jobs, *todo, *done, *free;
     uint32_t jobs_out;              /* given to the thread and not installed */
+    uint8_t prof_op[256];           /* PROF_*, by instruction */
     uint32_t njobs;                 /* how many of `jobs` are in use */
     struct list_head want;          /* functions of a profile that found no free job */
     struct JSJitSpeed *speed;       /* what an earlier run learned (quickjs-jit-speed.inc) */
@@ -375,6 +376,7 @@ static const void *jit_watch_tab(JSJit *J, const JSFunctionBytecode *b);
 static uint32_t sp_ways(const JSJitFn *jf);
 static void js_jit_request(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc, int framed, JSRegRun *f);
 static void js_jit_job_poll(JSJit *J);
+static void js_jit_install(JSJit *J);
 static void js_jit_speed_fn(JSFunctionBytecode *b);
 static void js_jit_speed_seed(JSJit *J, JSJitFn *jf);
 static void js_jit_speed_open(JSRuntime *rt);

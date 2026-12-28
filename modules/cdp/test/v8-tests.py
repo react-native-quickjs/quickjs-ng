@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 """Runs V8's tests of its inspector with our agent and compares the output.
 
-  v8-tests.py --v8 CHECKOUT --test PROGRAM [-j N] [--out DIR] [--known FILE] [NAME...]
+  v8-tests.py --v8 CHECKOUT --test PROGRAM [-j N] [--out DIR] [--known FILE] [--memory MB] [NAME...]
 
 CHECKOUT is a clone of V8 with test/inspector. A NAME is a part of a test's
 path. The tests that are known to fail are in v8-known-failures.txt: with that
@@ -51,10 +51,20 @@ def flags_of(text):
             if w.startswith("--") or i and words[i - 1] == "--embed"]
 
 
+# These make a string as long as V8 allows, of 512 MB: they get the memory for it, and run one at a time.
+LARGE = "%StringMaxLength"
+
+
+def is_large(args, name):
+    with open(os.path.join(args.v8, "test", "inspector", name + ".js"), encoding="utf-8", errors="replace") as f:
+        return LARGE in f.read()
+
+
 def run(args, name):
     base = os.path.join(args.v8, "test", "inspector")
     with open(os.path.join(base, name + ".js"), encoding="utf-8", errors="replace") as f:
-        flags = flags_of(f.read())
+        text = f.read()
+    flags = flags_of(text) + (["--memory=%d" % args.memory] if LARGE in text else [])
     with open(os.path.join(base, name + "-expected.txt"), "rb") as f:
         expected = f.read()
     command = [args.test, "--root", args.v8, *flags,
@@ -91,6 +101,7 @@ def main():
     p.add_argument("--test", required=True)
     p.add_argument("-j", type=int, default=4)
     p.add_argument("--timeout", type=float, default=20)
+    p.add_argument("--memory", type=int, default=2400, help="MB for a test with a string of 512 MB")
     p.add_argument("--out")
     p.add_argument("--known")
     p.add_argument("names", nargs="*")
@@ -105,7 +116,8 @@ def main():
         with open(args.known, encoding="utf-8") as f:
             known = {line.split("#")[0].strip() for line in f} - {""}
     with concurrent.futures.ThreadPoolExecutor(args.j) as pool:
-        results = dict(pool.map(lambda t: run(args, t), tests))
+        results = dict(pool.map(lambda t: run(args, t), [t for t in tests if not is_large(args, t)]))
+    results.update(run(args, t) for t in tests if is_large(args, t))
     groups = collections.defaultdict(collections.Counter)
     for name, result in results.items():
         groups[name.split("/")[0] if "/" in name else "."][result] += 1

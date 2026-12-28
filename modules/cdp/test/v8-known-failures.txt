@@ -26,8 +26,12 @@ debugger/wasm-gc-anyref # V8's own numbers of types
 debugger/wasm-gc-multi-module # V8's own numbers of types
 debugger/wasm-inspect-inline-trap # V8's own numbers of types, and the operands of the instruction that failed are still shown
 debugger/wasm-stack-check # V8 stops at the check of the stack before the first instruction, we stop at that instruction
+debugger/wasm-inlined-frame-summary # asks whether V8 has optimized a function
+debugger/wasm-debug-step-into-wasm # V8 leaves out the stop at `return x` where its register has x already, as behind `x++`
+debugger/wasm-reset-context-group # V8's test program still has the context that its inspector has forgotten: another error text
 
 # We show a value or do the right thing where V8 cannot
+debugger/restart-frame/fails-with-embedder-frames # a frame below a function of the host can be restarted, too
 debugger/this-in-arrow-function # an arrow at the top level has the global object as `this`, V8 shows undefined
 debugger/debug-evaluate-dead-function-fails # a function that V8 has dropped is still there
 debugger/evaluate-on-call-frame-in-module # shows values that V8 no longer has
@@ -81,3 +85,55 @@ debugger/debug-evaluate-no-side-effect-builtins # another order in which the fun
 debugger/debug-evaluate-no-side-effect-builtins-2 # another order in which the functions of a prototype are listed
 debugger/class-private-methods # a private name of another class: we read it, for V8 it is a SyntaxError
 debugger/class-private-methods-static # a private name of another class: a TypeError, for V8 it is a SyntaxError
+
+# Limits of the engine
+debugger/pause-on-oom-all-frames-blackboxed # fills the memory with BigInts of 2^22 bits, ours have at most 2^20
+debugger/pause-on-oom-in-blackboxed # the same
+
+# Not in the engine
+regress/regress-529880019 # needs a shared memory of WebAssembly
+regress/regress-569886678 # needs WebAssembly's custom descriptors
+regress/regress-578381963 # functions have no `arguments` and `caller` of their own with values
+regress/regress-513048538 # needs V8's sandbox test functions
+regress/regress-580790013-1 # needs V8's sandbox test functions
+regress/regress-592783266 # needs V8's sandbox test functions
+regress/regress-api-function-with-user-script # needs V8's sandbox test functions
+
+# Where a pause that was asked for is taken
+regress/regress-577352626 # V8 puts it off to a function that WebAssembly calls, or to the caller; ours is at the next poll, and there is none
+regress/regress-589412816 # we stop at the call before the loop, V8 in the loop
+regress/regress-572403047 # a breakpoint on a builtin function would cost each call of one
+
+# What is shown differs, and ours is right too
+regress/regress-crbug-383029265 # V8 shows its scope for the names that a for-of loop declares while its list is evaluated: always empty
+regress/regress-crbug-605581 # V8 says "is not defined" of a variable that is declared further down if a function has captured it
+regress/regress-crbug-1510427 # the column of a direct eval whose text has a mistake: V8 has that of the argument
+regress/regress-575735741 # V8 asks a proxy for the name of an error and refuses; we describe it without asking
+runtime/custom-error-stack # the first line of `stack` has the message of a getter, as in node 24
+runtime/scopes-internal-property # V8 keeps all variables of a function with a `with`; ours lets go of those that nothing uses
+runtime/internal-properties # a generator that has ended has let go of its function and its receiver
+runtime/command-line-api-without-side-effects # expects `debug.toString()` without side effects; node and two other tests of V8 refuse it
+runtime/get-properties # we have immutable ArrayBuffers, and V8 shows a detached one after a test function of its own
+runtime/evaluate-private-class-member # V8 answers undefined to `++obj.#accessor`; it is 3
+runtime/evaluate-private-class-member-static # V8 answers undefined to `++obj.#accessor`; it is 3
+runtime/remote-object # a BigInt has at most a million bits here, and `performance` is an object of the test program
+regress/regress-crbug-1080638 # V8 writes nothing at all here; we answer
+regress/regress-571960156 # a value on the stack of WebAssembly has the type that it was declared with, not the narrower one
+regress/regress-576665616 # counts how often V8 asks a getter of the name for one console.table; we ask less often
+
+# Limits of V8 that we do not have
+regress/regress-590989971 # its messages have at most 300 levels
+regress/regress-inspector-deep-serialization-stack-overflow # has no stack for 1000 levels
+
+# More of V8's optimizer, flags and builtin functions
+regress/regress-531297707 # our stand-in for V8's %ScheduleBreak stops at the next call, and the function makes none
+regress/regress-586444654 # asks whether V8 has optimized a function
+regress/deopt-regression # V8 stops at the property that a `return` reads, we stop at the `return`
+cpu-profiler/coverage # asks whether V8 has optimized a function; V8 finds the script of a text again that was evaluated before
+cpu-profiler/coverage-block # asks whether V8 has optimized a function; V8 finds the script of a text again that was evaluated before
+regress/regress-572276045 # looks for V8's object for the null of WebAssembly in the snapshot
+regress/regress-576981470 # needs V8's coverage of WebAssembly
+regress/regress-crbug-10132 # needs a flag of V8 that prints the place of each pause
+runtime/command-line-api # a breakpoint on a builtin function would cost each call of one
+debugger/stepping-with-natives-and-frameworks # after a step out V8 does not stop in another call of the same function, we do
+debugger/get-properties-paused # [[ArrayBufferData]] only says which buffers share their memory: V8 counts them, we have another number

@@ -27,7 +27,7 @@ static void update_armed(QJSCDPAgent *agent) {
   JS_SetDebugWasm(agent->rt, armed);
   armed = armed && (agent->nplaces || agent->step != STEP_NONE ||
                     agent->pause_next || agent->pause_task || agent->waits_for ||
-                    agent->ninstrumented || agent->restarting || agent->pause_async || agent->to_place.script);
+                    agent->ninstrumented || agent->restarting || agent->terminating || agent->no_memory || agent->pause_async || agent->to_place.script);
   for (int i = 0; i < agent->ncontexts; i++)
     JS_SetDebugTraceArmed(agent->contexts[i]->ctx, armed && agent->tracing);
 }
@@ -347,6 +347,8 @@ static bool resolve_place(QJSCDPAgent *agent, Script *k, int *line, int *col) {
   if (!in && k->wasm) return false;
   for (int i = 0; i < k->nstops; i++) {
     const JSDebugStop *t = &k->stops[i];
+    /* for the line of a loop it is what is looped over, not its variable, where the program would stop in each turn */
+    if (t->turn && (t->line - 1 != *line || t->col - 1 != *col)) continue;
     if (!is_before(t->line - 1, t->col - 1, *line, *col)) {
       if (!in || !in->func_end_line || is_before(t->line - 1, t->col - 1, in->func_end_line - 1, in->func_end_col)) found = t;
       break;
@@ -463,6 +465,8 @@ static bool has_places(const Session *s, const char *bp) {
 static Json *place_breakpoint(
     Session *s, const char *bp, int type, Script *k, int line, int col,
     const char *condition) {
+  /* another script of the same file may have it, as a page with several of them in one line */
+  if (!k->wasm && (is_before(line, col, k->line, k->col) || is_before(k->end_line, k->end_col, line, col))) return NULL;
   if (!resolve_place(s->agent, k, &line, &col)) return NULL;
   add_place(s, bp, type, k, line, col, condition);
   line++, col++;
@@ -1285,10 +1289,12 @@ static Json *scope_chain(Session *s, JSContext *ctx, int level, int script) {
     if (name && *name && (*name != '<' || strstr(name, "_initializer>")) && strcmp(k->kind, "global") != 0)
       json_set_string(e, "name", name);
     JS_FreeCString(ctx, name);
-    if (k->line > 0 && k->end_line > 0) {
-      const int of = k->script ? (int)k->script : script;
-      const Script *text = script_by_id(s->agent, of);
-      int line = k->line, col = k->col, end_line = k->end_line, end_col = k->end_col;
+    const int of = k->script ? (int)k->script : script;
+    const Script *text = script_by_id(s->agent, of);
+    const bool whole = text && k->end_line <= 0 && strcmp(k->kind, "module") == 0; /* a module is all of its script */
+    if (whole || (k->line > 0 && k->end_line > 0)) {
+      int line = whole ? text->line + 1 : k->line, col = whole ? text->col + 1 : k->col,
+          end_line = whole ? text->end_line + 1 : k->end_line, end_col = whole ? text->end_col + 1 : k->end_col;
       shown_place(text, &line, &col);
       shown_place(text, &end_line, &end_col);
       json_set(e, "startLocation", location(of, line, col));
@@ -1415,6 +1421,7 @@ static void on_run_end(JSContext *ctx, void *opaque) {
 /* What runs is ended from outside: what waits for its turn never gets it. */
 static void end_run(QJSCDPAgent *agent) {
   agent->ended = true;
+  update_armed(agent);
   JS_SetDebugRunEndHandler(agent->rt, on_run_end, agent);
   JS_DropPendingJobs(agent->rt);
 }
@@ -1726,6 +1733,13 @@ static bool step_stops(QJSCDPAgent *agent, JSContext *ctx, int group, int flags,
   return true;
 }
 
+/* The pause for the reached limit is over: the limit is what it was. */
+static void memory_is_back(QJSCDPAgent *agent) {
+  agent->no_memory = false;
+  JS_RestoreMemoryLimit(agent->rt);
+  if (!agent->dead) update_armed(agent);
+}
+
 static int on_statement(
     JSContext *ctx, JSAtom filename, JSAtom funcname, int line, int col,
     int flags, void *opaque) {
@@ -1738,6 +1752,15 @@ static int on_statement(
   if (agent->paused || agent->dead || agent->quiet) return 0;
   /* the pause was in a function of the embedder, which could not end the frames itself */
   if (agent->restarting) return throw_end(agent, ctx);
+  if (agent->terminating) {
+    /* the end can have been asked for in what the agent ran for itself, and that is over */
+    if (agent->busy == 0 && run_is_over(agent)) {
+      forget_end(agent);
+    } else {
+      end_run(agent);
+      return throw_end(agent, ctx);
+    }
+  }
   if (JS_GetFrameInfoAtLevel(ctx, 0, &f) < 0) return 0;
   const Context *c = context_of(agent, ctx);
   const int group = c ? c->group : 0;
@@ -1848,6 +1871,8 @@ static int on_statement(
     agent->muted_func = f.func_line;
   }
   if (arrived) why |= WHY_ASKED;
+  /* wherever that is */
+  if (agent->no_memory) why |= WHY_MEMORY;
 
   if (why || hits) {
     const bool asked_only = (why & WHY_ASKED) != 0 && agent->pause_next;
@@ -1860,6 +1885,7 @@ static int on_statement(
     end = pause_here(agent, ctx, group, why, JS_UNDEFINED, false,
                      (flags & JS_DEBUG_TRACE_RETURN) != 0);
     agent->stop_flags = 0;
+    if (why & WHY_MEMORY) memory_is_back(agent);
     if (flags & JS_DEBUG_TRACE_DEBUGGER_STMT) {
       agent->muted_script = f.script_id;
       agent->muted_line = line;
@@ -1958,6 +1984,8 @@ static bool on_memory(JSRuntime *rt, void *opaque) {
     if (!s->dead && can_pause(s)) {
       agent->no_memory = true;
       JS_RequestDebugInterrupt(rt);
+      /* or at the next statement, if that comes first */
+      for (int i = 0; i < agent->ncontexts && agent->tracing; i++) JS_SetDebugTraceArmed(agent->contexts[i]->ctx, true);
       return true;
     }
   return false;
@@ -1996,24 +2024,25 @@ static bool on_interrupt(JSContext *ctx, void *opaque) {
     agent->client.on_interrupt(agent->client.opaque);
     agent->in_interrupt = false;
   }
+  if (agent->quiet) {
+    /* what the agent itself runs, as the pattern of a black box: it is the program that is to stop, after that */
+    if (agent->no_memory || agent->break_now) JS_RequestDebugInterrupt(agent->rt);
+    return false;
+  }
   if (agent->no_memory && !agent->paused) {
     /* it stops wherever it is, or never */
     const Context *c = context_of(agent, ctx);
     JSDebugFrameInfo f;
     bool end = false;
     if (JS_GetFrameInfoAtLevel(ctx, 0, &f) == 0) {
-      agent->no_memory = false;
+      enter(agent);
       if (c && may_pause(agent, c->group)) {
-        enter(agent);
         forget_step(agent);
         end = pause_here(agent, ctx, c->group, WHY_MEMORY, JS_UNDEFINED, false, false);
-        leave(agent);
       }
-      JS_RestoreMemoryLimit(agent->rt);
-      if (end) {
-        agent->restarting = false;
-        return true;
-      }
+      memory_is_back(agent);
+      if (end) agent->restarting = false;
+      if (!leave(agent) || end) return end;
     }
   }
   if (agent->break_now && !agent->paused) {
@@ -2522,7 +2551,7 @@ static void debugger_pause(Session *s, int id, const Json *params) {
     if (agent->instrumentation_pause) agent->pause_after = true;
   } else if (agent->ncontexts && JS_GetStackDepth(agent->contexts[0]->ctx) > 0) {
     agent->break_now = true;
-    JS_RequestDebugInterrupt(agent->rt);
+    JS_HurryDebugInterrupt(agent->rt);
   } else {
     if (!s->reasons) s->reasons = json_array();
     add_reason(s->reasons, "other", NULL);
@@ -3033,12 +3062,63 @@ static void debugger_wasm_bytes(Session *s, int id, const Json *params) {
   send_result(s, id, r);
 }
 
-static void debugger_wasm(Session *s, int id, const Json *params) {
+/* The text of a module. What does not fit into the answer is asked for with the number of the stream. */
+static void debugger_wasm_text(Session *s, int id, const Json *params) {
   const char *name = json_get_string(params, "scriptId");
+  if (!needs_enabled(s, id)) return;
   const Script *k = known_script(s, name);
-  char *text = text_format(k && k->wasm ? "Script %s cannot be disassembled"
-                           : k ? "Script with id %s is not WebAssembly" : "No script for id: %s",
-                           name ? name : "");
-  if (needs_enabled(s, id)) send_error(s, id, text ? text : "");
-  free(text);
+  if (!k || !k->wasm) {
+    char *text = text_format(k ? "Script with id %s is not WebAssembly" : "No script for id: %s", name ? name : "");
+    send_error(s, id, text ? text : "");
+    free(text);
+    return;
+  }
+  Json *r = json_object();
+  int64_t next = -1;
+  Json *chunk = r && wat_overview(k, r) ? wat_chunk(k, 0, &next) : NULL;
+  if (chunk && next >= 0) {
+    if (grow(&s->texts, s->ntexts, sizeof(*s->texts))) {
+      s->texts[s->ntexts++] = (WasmText){s->next_text, k->id, next};
+      json_set_id(r, "streamId", (int)s->next_text++);
+    } else {
+      json_free(chunk);
+      chunk = NULL;
+    }
+  }
+  if (!chunk) {
+    json_free(r);
+    send_error(s, id, "Out of memory");
+    return;
+  }
+  json_set(r, "chunk", chunk);
+  send_result(s, id, r);
+}
+
+/* The next part, or one without lines, which ends the stream. */
+static void debugger_wasm_more(Session *s, int id, const Json *params) {
+  const char *name = json_get_string(params, "streamId");
+  if (!needs_enabled(s, id)) return;
+  for (int i = 0; name && i < s->ntexts; i++) {
+    WasmText *t = &s->texts[i];
+    if (t->id != (uint32_t)strtoul(name, NULL, 10)) continue;
+    const Script *k = script_by_id(s->agent, t->script);
+    Json *chunk = NULL;
+    if (t->next >= 0 && k && k->wasm) {
+      chunk = wat_chunk(k, (uint32_t)t->next, &t->next);
+      if (!chunk) {
+        send_error(s, id, "Out of memory");
+        return;
+      }
+    } else {
+      chunk = json_object();
+      json_set(chunk, "lines", json_array());
+      json_set(chunk, "bytecodeOffsets", json_array());
+      s->texts[i] = s->texts[--s->ntexts];
+    }
+    Json *r = json_object();
+    json_set(r, "chunk", chunk);
+    send_result(s, id, r);
+    return;
+  }
+  send_error(s, id, "No chunks available for stream");
 }

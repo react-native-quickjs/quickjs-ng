@@ -207,6 +207,12 @@ typedef struct Described {
   const void *object;
 } Described;
 
+/* The text of a WebAssembly module that a frontend reads in parts. */
+typedef struct {
+  uint32_t id, script;
+  int64_t next; /* the function the next part starts with, or -1 */
+} WasmText;
+
 typedef enum { STEP_NONE, STEP_OVER, STEP_INTO, STEP_OUT } StepKind;
 
 /* On which exceptions the program stops. */
@@ -241,6 +247,9 @@ struct QJSCDPSession {
   bool skip_pauses, skip_by_host;
   bool stays; /* has not let the pause before a script go yet */
   int instrumentation, async_depth;
+  WasmText *texts; /* of WebAssembly modules, that the frontend has not read to the end */
+  int ntexts;
+  uint32_t next_text;
   double cache_size; /* how much text it keeps of scripts that are gone, in bytes */
   Breakpoint **bps;
   int nbps;
@@ -364,6 +373,7 @@ static QJSCDPAgent *agents;
 
 static void destroy_agent(QJSCDPAgent *agent);
 static void sweep_sessions(QJSCDPAgent *agent);
+static void update_armed(QJSCDPAgent *agent);
 
 /* The agent can be freed by what it calls, and a session end: their memory goes
    when the last call has returned. */
@@ -372,6 +382,7 @@ static void enter(QJSCDPAgent *agent) { agent->busy++; }
 /* Nothing is ended any more. */
 static void forget_end(QJSCDPAgent *agent) {
   agent->terminating = agent->ended = false;
+  update_armed(agent);
   JS_SetDebugRunEndHandler(agent->rt, NULL, NULL);
 }
 
@@ -452,6 +463,7 @@ static long long id_prefix(const Session *s);
 #include "cdp-json.inc"
 #include "cdp-values.inc"
 #include "cdp-wasm.inc"
+#include "cdp-wat.inc"
 #include "cdp-runtime.inc"
 #include "cdp-debugger.inc"
 #include "cdp-profiler.inc"
@@ -536,8 +548,8 @@ static const struct Method {
     {"Debugger.getPossibleBreakpoints", debugger_possible_breakpoints, "start:l! end:l restrictToFunction:b"},
     {"Debugger.getScopeChain", debugger_scope_chain, "callFrameId:s!"},
     {"Debugger.getScriptSource", debugger_source, "scriptId:s!"},
-    {"Debugger.disassembleWasmModule", debugger_wasm, "scriptId:s!"},
-    {"Debugger.nextWasmDisassemblyChunk", debugger_wasm, "streamId:s!"},
+    {"Debugger.disassembleWasmModule", debugger_wasm_text, "scriptId:s!"},
+    {"Debugger.nextWasmDisassemblyChunk", debugger_wasm_more, "streamId:s!"},
     {"Debugger.getWasmBytecode", debugger_wasm_bytes, "scriptId:s!"},
     {"Debugger.getStackTrace", debugger_stack_trace, "stackTraceId:o!"},
     {"Debugger.pause", debugger_pause, ""},
@@ -1157,6 +1169,7 @@ static void free_session(Session *s) {
   free(s->reported);
   free(s->compiled);
   free(s->bps);
+  free(s->texts);
   free(s->profiles);
   free(s);
 }
@@ -1262,6 +1275,11 @@ void qjs_cdp_break_program(QJSCDPSession *s, JSContext *ctx, const char *reason,
   leave(agent);
 }
 
+const char *qjs_cdp_script_url(QJSCDPAgent *agent, uint32_t id) {
+  const Script *k = script_by_id(agent, id);
+  return k ? script_url(agent, k) : NULL;
+}
+
 bool qjs_cdp_is_paused(QJSCDPAgent *agent) { return agent->paused; }
 
 void qjs_cdp_set_skip_pauses(QJSCDPSession *s, bool skip) { s->skip_by_host = skip; }
@@ -1274,6 +1292,11 @@ int qjs_cdp_exception_thrown(
   Message *m = c && !agent->muted ? calloc(1, sizeof(*m)) : NULL;
   Json *text;
   if (!m) return 0;
+  /* what a program that is being ended still rejects is not its own doing */
+  if (agent->terminating && JS_GetStackDepth(ctx) > 0 && !run_is_over(agent)) {
+    free(m);
+    return 0;
+  }
   enter(agent);
   m->kind = MESSAGE_EXCEPTION;
   m->type = "error";

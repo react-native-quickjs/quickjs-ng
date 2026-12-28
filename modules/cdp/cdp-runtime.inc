@@ -958,10 +958,7 @@ static JSValue on_settled(
     const char *error;
     Json *o = wrap_with(s, ctx, v, group, &opt, &error);
     if (JS_IsError(v)) {
-      /* "Name: message", without the stack */
-      Json *full = error_text(agent, ctx, v);
-      char *stop = full ? strstr(full->text, "\n    at ") : NULL;
-      if (stop) *stop = 0;
+      Json *full = error_message(ctx, v);
       char *t = text_format(" %s", json_text_of(full));
       message = json_string(t);
       free(t);
@@ -1333,15 +1330,7 @@ static void put_value_text(
 static Json *exception_text(
     QJSCDPAgent *agent, JSContext *ctx, JSValueConst exception) {
   Json *text;
-  if (JS_IsError(exception)) {
-    text = error_text(agent, ctx, exception);
-    char *stop = text ? strstr(text->text, "\n    at ") : NULL;
-    if (stop) {
-      *stop = 0;
-      text->len = (size_t)(stop - text->text);
-    }
-    return text;
-  }
+  if (JS_IsError(exception)) return error_message(ctx, exception);
   if (!JS_IsObject(exception)) return primitive_text(ctx, exception);
   DynBuf b;
   dbuf_init(&b);
@@ -2026,11 +2015,11 @@ static JSValue command_set(
   return r < 0 ? JS_EXCEPTION : JS_UNDEFINED;
 }
 
-/* The functions of the command line that only show something. */
+/* console.memory, and the functions of the command line that only show something. */
 static bool command_is_quiet(JSContext *ctx, JSValueConst func, void *native,
                              int magic, void *opaque) {
   (void)ctx, (void)func, (void)opaque;
-  return (native == (void *)command_get && magic) ||
+  return native == (void *)memory_get || (native == (void *)command_get && magic) ||
          (native == (void *)command_call &&
           (magic == CMD_KEYS || magic == CMD_VALUES || magic >= CMD_LAST));
 }
@@ -2890,9 +2879,7 @@ static void runtime_exception_details(Session *s, int id, const Json *params) {
   JSContext *ctx = JS_DupContext(o->ctx);
   JSValue v = JS_DupValue(ctx, o->value);
   char *group = copy_string(o->group ? o->group : "");
-  Json *text = error_text(agent, ctx, v), *r = json_object();
-  char *stop = text ? strstr(text->text, "\n    at ") : NULL;
-  if (stop) *stop = 0;
+  Json *text = error_message(ctx, v), *r = json_object();
   /* where the error was made, not where it was thrown last */
   forget_throw(agent);
   Json *d = exception_details(s, ctx, v, group, text ? text->text : "", text && strncmp(text->text, "Uncaught (in promise)", 21) == 0, true);

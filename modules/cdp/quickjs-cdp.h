@@ -216,7 +216,7 @@ typedef struct QJSCDPClient {
   bool run_jobs;
   /* The time of messages, in milliseconds since 1970. */
   double (*now_ms)(void *opaque);
-  /* console.memory */
+  /* console.memory. It only reports: an evaluation without side effects may ask too. */
   JSValue (*memory_info)(void *opaque, JSContext *ctx);
   /* Each console call, also without a frontend. */
   void (*console_message)(void *opaque, JSContext *ctx, const char *type, const char *text,
@@ -291,6 +291,10 @@ int qjs_cdp_exception_thrown(
     QJSCDPAgent *agent, JSContext *ctx, JSValueConst exception, bool in_promise);
 void qjs_cdp_exception_revoked(
     QJSCDPAgent *agent, JSContext *ctx, int id, const char *reason);
+
+/* The url that the frontends know the script by which has this number (JSDebugFrameInfo.script_id), or NULL. It lasts until the next call.
+   JS thread only. */
+const char *qjs_cdp_script_url(QJSCDPAgent *agent, uint32_t id);
 
 /* The program stops at the next statement, or now, for a reason of the
    embedder's. `details` is a JSON object, or NULL. */

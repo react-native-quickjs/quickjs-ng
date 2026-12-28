@@ -3495,6 +3495,20 @@ static const void *jw_there(const JWModule *m, uint32_t i)
     return NULL;
 }
 
+#if JS_ENABLE_DEBUGGER
+static void js_wasm_poll_soon(JSRuntime *rt)
+{
+    struct list_head *el;
+
+    if (rt->wasm != NULL)
+        list_for_each(el, &rt->wasm->owners) {
+            JWInstance *in = list_entry(el, JWOwner, link)->in;
+
+            in->poll = in->poll_loops = 1;
+        }
+}
+#endif
+
 /* The head of an instance, its functions and the numbers of its types. */
 static int jw_fill(JSContext *ctx, JWInstance *in)
 {

@@ -335,9 +335,9 @@ const char* JS_GetVersion(void) {
    other value. Each VM build has its own value, since the two builds write
    different function bodies; bump the value of the build whose format changes. */
 #if QJS_REGVM
-#define BC_VERSION (0x80 + 26) /* register bytecode */
+#define BC_VERSION (0x80 + 27) /* register bytecode */
 #else
-#define BC_VERSION 32 /* stack bytecode */
+#define BC_VERSION 33 /* stack bytecode */
 #endif
 
 static inline JSValueConst *vc(JSValue *vals)
@@ -908,6 +908,7 @@ struct JSRuntime {
     JSDebugRunEndFunc *debug_run_end;
     void *debug_run_end_opaque;
     _Atomic bool debug_interrupt;   /* any thread sets it */
+    bool debug_hurry;               /* the next poll looks at it, also if that is one of the compiler's */
     JSValue *debug_return;          /* what the function returns that the trace handler is called for, and what it returns instead */
     JSValue debug_new_return;
     struct JSQuiet *debug_quiet;    /* an evaluation without side effects goes on, see quickjs-quiet.inc */
@@ -922,6 +923,7 @@ struct JSRuntime {
     JSDebugMemoryFunc *debug_memory;
     void *debug_memory_opaque;
     size_t debug_memory_limit;      /* the limit that was reached and raised, or 0 */
+    bool debug_memory_over;         /* it is to come back as soon as the program has less */
     JSAtom debug_methods;           /* the private name under which a class keeps the list of its private methods for a debugger */
     bool debug_names;               /* see JS_SetDebugPrivateNames() */
     void *debug_restart;            /* the frame whose function runs again when what is thrown gets to it (JS_RestartFrame) */
@@ -3647,6 +3649,7 @@ typedef enum OPCodeEnum {
 /* What the marks of a function with stops (has_stops) mean beside the JS_DEBUG_TRACE_* flags, whose larger values are not in the code. From
    JS_LOOP_HEAD_KIND on they count what is run (js_debug_mark): such a function has no baseline program. */
 #define JS_MARK_SUSPEND 3    /* JS_DEBUG_TRACE_SUSPEND */
+#define JS_MARK_TURN 5       /* a stop at the variable of a for-of or for-in loop */
 #define JS_MARK_FAR 6        /* the number of the counter that follows is larger by JS_MARK_COUNTERS */
 #define JS_MARK_COUNTERS (256 - JS_LOOP_HEAD_KIND)
 #define JS_MARK_MAX_COUNTERS (JS_MARK_COUNTERS * 32)
@@ -6229,6 +6232,8 @@ JSRuntime *JS_NewRuntime(void)
 void JS_SetMemoryLimit(JSRuntime *rt, size_t limit)
 {
 #if JS_ENABLE_DEBUGGER
+    rt->debug_memory_limit = 0;     /* the one before does not come back */
+    rt->debug_memory_over = false;
     if (rt->prof_alloc) {
         js_prof_limit(rt, limit);
         return;
@@ -8510,6 +8515,7 @@ void JS_SetDebugContextHandler(JSRuntime *rt, JSDebugContextFunc *cb, void *opaq
 
 #if QJS_WASM && !QJS_JIT_TPL
 static void js_wasm_give_stops(JSRuntime *rt);
+static void js_wasm_poll_soon(JSRuntime *rt);
 #endif
 
 void JS_SetDebugWasm(JSRuntime *rt, bool on)
@@ -8539,7 +8545,14 @@ void JS_SetDebugRunEndHandler(JSRuntime *rt, JSDebugRunEndFunc *cb, void *opaque
     rt->debug_run_end_opaque = opaque;
 }
 
+static void js_debug_poll_soon(JSRuntime *rt);
 void JS_RequestDebugInterrupt(JSRuntime *rt) { js_atomic_store_relaxed(&rt->debug_interrupt, true); }
+
+void JS_HurryDebugInterrupt(JSRuntime *rt)
+{
+    JS_RequestDebugInterrupt(rt);
+    js_debug_poll_soon(rt);
+}
 
 int JS_GetStackDepth(JSContext *ctx)
 {
@@ -9329,6 +9342,7 @@ JSValue JS_GetDebugReturnValue(JSContext *ctx) { (void)ctx; return JS_UNINITIALI
 bool JS_SetDebugReturnValue(JSContext *ctx, JSValue value) { JS_FreeValue(ctx, value); return false; }
 void JS_SetDebugInterruptHandler(JSRuntime *rt, JSDebugInterruptFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_RequestDebugInterrupt(JSRuntime *rt) { (void)rt; }
+void JS_HurryDebugInterrupt(JSRuntime *rt) { (void)rt; }
 JSDebugKind JS_GetDebugKind(JSValueConst v) { (void)v; return JS_DEBUG_KIND_NONE; }
 JSValue JS_GetDebugClassName(JSContext *ctx, JSValueConst v) { (void)v; return JS_NewString(ctx, "Object"); }
 JSValue JS_GetDebugWasmType(JSContext *ctx, JSValueConst v) { (void)ctx; (void)v; return JS_UNDEFINED; }
@@ -10168,7 +10182,7 @@ static int JS_InitAtoms(JSRuntime *rt)
 
     p = js_atom_init;
     for(i = 1; i < JS_ATOM_END; i++) {
-        if (i == JS_ATOM_Private_brand)
+        if (i == JS_ATOM_Private_brand || i == JS_ATOM__star_)
             atom_type = JS_ATOM_TYPE_PRIVATE;
         else if (i >= JS_ATOM_Symbol_toPrimitive)
             atom_type = JS_ATOM_TYPE_SYMBOL;
@@ -10337,10 +10351,11 @@ static JSAtom __JS_NewAtom(JSRuntime *rt, JSString *str, int atom_type)
     }
 
     if (str) {
-        if (str->atom_type == 0) {
+        if (str->atom_type == 0 && atom_type != JS_ATOM_TYPE_SYMBOL) {
             p = str;
             p->atom_type = atom_type;
         } else {
+            /* A symbol has a copy of its description: whoever uses that string, such as the strings kept for numbers, would keep the symbol. */
             p = js_malloc_rt(rt, sizeof(JSString) +
                              (str->len << str->is_wide_char) +
                              1 - str->is_wide_char);
@@ -21472,6 +21487,7 @@ static no_inline __exception int js_debug_interrupted(JSContext *ctx)
     JSDebugInterruptFunc *cb = rt->debug_interrupt_func;
 
     js_atomic_store_relaxed(&rt->debug_interrupt, false);
+    rt->debug_hurry = false;
     if (cb == NULL || !cb(ctx, rt->debug_interrupt_opaque))
         return 0;
     JS_ThrowInterrupted(ctx);
@@ -21491,8 +21507,13 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
         return -1;
 #endif
 #if QJS_JIT
-    if (rt->jit != NULL && js_jit_on_poll(ctx))
-        return 0;               /* a poll of the compiler's, more often than the embedder's handler is asked */
+    /* a poll of the compiler's, more often than the embedder's handler is asked */
+    if (rt->jit != NULL && js_jit_on_poll(ctx)
+#if JS_ENABLE_DEBUGGER
+        && likely(!rt->debug_hurry)
+#endif
+        )
+        return 0;
 #endif
 #ifdef QJS_GC_STRESS
     if (js_gc_stress_poll)
@@ -21503,6 +21524,10 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 #if JS_ENABLE_DEBUGGER
     if (unlikely(js_atomic_load_relaxed(&rt->debug_interrupt)) && js_debug_interrupted(ctx))
         return -1;
+    if (unlikely(rt->debug_memory_over)) {
+        ctx->interrupt_counter = 100;
+        JS_RestoreMemoryLimit(rt);
+    }
     if (unlikely(rt->stops_later != NULL)) {
         js_stops_retry(rt);
         /* a loop whose turns have as many polls as go evenly into the usual number would always be found at the same place */
@@ -65234,8 +65259,8 @@ static __exception int next_token(JSParseState *s)
 #define JSON_TEXT(ours, theirs) ours
 #endif
 
-/* The place is counted as the program does: in units of the string. */
-static int json_parse_error(JSParseState *s, const uint8_t *curp, const char *msg)
+/* The place is counted as the program does: in units of the string. Line and column from 1. */
+static int json_place(JSParseState *s, const uint8_t *curp, int *pline, int *pcol)
 {
     const uint8_t *p;
     int position = 0, line = 1, line_start = 0;
@@ -65249,8 +65274,25 @@ static int json_parse_error(JSParseState *s, const uint8_t *curp, const char *ms
             line_start = position;
         }
     }
-    return js_parse_error(s, "%s%s at position %d (line %d column %d)",
-                          msg, strstr(msg, "after JSON") ? "" : " in JSON", position, line, position - line_start + 1);
+    *pline = line;
+    *pcol = position - line_start + 1;
+    return position;
+}
+
+#if QJS_EMBED
+/* An error that is thrown now is at `curp`. */
+static void json_error_at(JSParseState *s, const uint8_t *curp) { json_place(s, curp, &s->token.line_num, &s->token.col_num); }
+#endif
+
+static int json_parse_error(JSParseState *s, const uint8_t *curp, const char *msg)
+{
+    int line, col;
+    const int position = json_place(s, curp, &line, &col);
+
+#if QJS_EMBED
+    json_error_at(s, curp);
+#endif
+    return js_parse_error(s, "%s%s at position %d (line %d column %d)", msg, strstr(msg, "after JSON") ? "" : " in JSON", position, line, col);
 }
 
 /* What stands at `p` cannot start a value, or is no word of JSON. */
@@ -65264,6 +65306,7 @@ static int json_parse_unexpected(JSParseState *s, const uint8_t *p, int depth)
     char ch[8], part[2 * AROUND * 4 + 1], *o = part;
     int i, before = 0, after = 0, total = 0;
 
+    json_error_at(s, p);
     for (i = 0; i < countof(special); i++)
         if (len == strlen(special[i]) && memcmp(s->buf_start, special[i], len) == 0)
             return js_parse_error(s, "\"%s\" is not valid JSON", special[i]);
@@ -66546,6 +66589,8 @@ static void drop_loop_stop(JSParseState *s, int at)
 
 /* before the expression that starts with the present token */
 #define JS_STOP_HERE(s) emit_stop(s, 0, (s)->token.line_num, (s)->token.col_num)
+/* the same at the variable of a loop, which is reached in each turn */
+#define JS_STOP_TURN(s) emit_stop(s, JS_MARK_TURN, (s)->token.line_num, (s)->token.col_num)
 #define JS_STOP_AT_EXPR(s, at) move_stop(s, at, (s)->expr_line, (s)->expr_col)
 #define JS_EMIT_AT_EXPR(s) JS_EMIT_AT(s, (s)->expr_line, (s)->expr_col)
 /* the expression that ends here has its place at its start, whatever was parsed inside */
@@ -66567,6 +66612,7 @@ static void drop_loop_stop(JSParseState *s, int at)
 #define JS_SCOPE_AT(s, l, c) ((void)0)
 #define JS_SCOPE_ENDS(s, scope) ((void)0)
 #define JS_STOP_HERE(s) (-1)
+#define JS_STOP_TURN(s) (-1)
 #define JS_STOP_AT_EXPR(s, at) ((void)(at))
 #define JS_EMIT_AT_EXPR(s) ((void)0)
 #define JS_STOP_AT_END(s, at) ((void)(at))
@@ -74492,7 +74538,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
 
         if (!(s->token.val == TOK_IDENT && !s->token.u.ident.is_reserved)) {
             if (s->token.val == '[' || s->token.val == '{') {
-                JS_STOP_HERE(s);
+                JS_STOP_TURN(s);
                 if (js_parse_destructuring_element(s, tok, false, true, -1, false, false) < 0)
                     return -1;
                 has_destructuring = true;
@@ -74508,7 +74554,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
                 JS_FreeAtom(s->ctx, var_name);
                 return js_parse_error(s, "'let' is not a valid lexical identifier");
             }
-            JS_STOP_HERE(s);
+            JS_STOP_TURN(s);
             if (next_token(s)) {
                 JS_FreeAtom(s->ctx, var_name);
                 return -1;
@@ -74550,7 +74596,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
     } else {
         int skip_bits;
 
-        const int stop = JS_STOP_HERE(s);
+        const int stop = JS_STOP_TURN(s);
         (void)stop;
         if ((s->token.val == '[' || s->token.val == '{')
         &&  ((tok1 = js_parse_skip_parens_token(s, &skip_bits, false)) == TOK_IN || tok1 == TOK_OF)) {
@@ -93554,7 +93600,7 @@ static int regvm_sim_replay(const JSRegSimLog *log, const JSFunctionDef *fd,
     regvm_simlog_check(log, r, ev, pv, pdef);
 #endif
     *ev = r->ev;
-    ev->pop = &log->val[r->off];
+    ev->pop = log->val != NULL ? &log->val[r->off] : NULL;     /* a function without a value has no list */
     for (i = 0; i < r->ev.ns; i++) {
         pv[i] = log->val[r->off + r->ev.np + i];
         pdef[i] = log->def[r->off + r->ev.np + i];
@@ -93589,7 +93635,7 @@ static int regvm_sim_encode(const JSRegSimLog *log, const JSFunctionDef *fd,
     return 0;
 #endif
     *ev = r->ev;
-    ev->pop = &log->val[r->off];
+    ev->pop = log->val != NULL ? &log->val[r->off] : NULL;     /* a function without a value has no list */
     d = ev->depth;
     for (i = 0; i < ev->ns; i++) {
         pv[i] = log->val[r->off + ev->np + i];
@@ -129306,6 +129352,9 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr, int depth)
     default:
     def_token:
         if (s->token.val == TOK_EOF) {
+#if QJS_EMBED
+            json_error_at(s, s->buf_end);
+#endif
             js_parse_error(s, "Unexpected end of JSON input");
         } else {
             json_parse_unexpected(s, s->token.ptr, depth);
@@ -144252,7 +144301,7 @@ static JSValue js_finrec_register(JSContext *ctx, JSValueConst this_val,
     fre->ctx = JS_DupContext(frd->ctx);
     fre->target = target;
     fre->held_val = js_dup(held_val);
-    fre->own_token = JS_IsObject(token) && js_same_value(ctx, target, token);
+    fre->own_token = !JS_IsUndefined(token) && js_same_value(ctx, target, token);
     if (fre->own_token)
         fre->token = JS_UNDEFINED; /* the entry goes with the target */
     else
@@ -144303,19 +144352,23 @@ static JSValue js_finrec_unregister(JSContext *ctx, JSValueConst this_val, int a
     if (!is_valid_weakref_target(token))
         return JS_THROW_V8(ctx, TYPE, "invalid unregister token", "Invalid unregisterToken ('{a}')", token, JS_UNDEFINED);
 
-    struct list_head *el, *el1;
+    struct list_head *el, *el1, gone;
     bool removed = false;
     if (!frd->buckets)
         return JS_FALSE;
+    /* All are taken off before the first is freed: what one of them holds can be all that keeps the target of another. */
+    init_list_head(&gone);
     list_for_each_safe(el, el1, js_finrec_bucket(frd, JS_VALUE_GET_PTR(token))) {
         JSFinRecEntry *fre = list_entry(el, JSFinRecEntry, token_link);
         if (js_finrec_has_token(ctx, fre, token)) {
             js_finrec_unlink(fre);
             delete_finrec_weakref(ctx->rt, fre);
-            js_finrec_free(ctx->rt, fre);
+            list_add_tail(&fre->link, &gone);
             removed = true;
         }
     }
+    list_for_each_safe(el, el1, &gone)
+        js_finrec_free(ctx->rt, list_entry(el, JSFinRecEntry, link));
 
     return js_bool(removed);
 }

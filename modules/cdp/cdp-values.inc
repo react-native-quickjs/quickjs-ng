@@ -308,6 +308,26 @@ static Json *error_text(QJSCDPAgent *agent, JSContext *ctx, JSValueConst v) {
   return out;
 }
 
+/* The same in a message about an exception. It asks the program for nothing: only a property that holds a string counts. */
+static Json *error_message(JSContext *ctx, JSValueConst v) {
+  JSValue p = builtin_property(ctx, v, "name");
+  Json *name = JS_IsString(p) ? text_of(ctx, p) : NULL;
+  JS_FreeValue(ctx, p);
+  p = builtin_property(ctx, v, "message");
+  Json *message = JS_IsString(p) ? text_of(ctx, p) : NULL;
+  JS_FreeValue(ctx, p);
+  DynBuf b;
+  dbuf_init(&b);
+  if (name) dbuf_put(&b, name->text, name->len);
+  if (name && name->len && message && message->len) dbuf_putstr(&b, ": ");
+  if (message) dbuf_put(&b, message->text, message->len);
+  json_free(name);
+  json_free(message);
+  Json *out = json_text(J_STRING, b.buf ? (char *)b.buf : "", b.size);
+  dbuf_free(&b);
+  return out;
+}
+
 static Json *counted_text(JSContext *ctx, JSValueConst v, int64_t n) {
   Json *name = class_name(ctx, v);
   char *text = text_format("%s(%lld)", json_text_of(name), (long long)n);
@@ -1362,8 +1382,11 @@ static Json *deep_value(
       json_set(out, "value", n);
     } else if (JS_IsBool(v)) {
       json_set_bool(out, "value", JS_ToBool(ctx, v));
-    } else if (JS_IsBigInt(v) ||
-               (JS_IsString(v) && take(&s->budget.characters, string_length(ctx, v), error))) {
+    } else if (JS_IsBigInt(v)) {
+      Json *digits = text_of(ctx, v);
+      if (digits && take(&s->budget.characters, (int64_t)digits->len, error)) json_set(out, "value", digits);
+      else json_free(digits);
+    } else if (JS_IsString(v) && take(&s->budget.characters, string_length(ctx, v), error)) {
       json_set(out, "value", text_of(ctx, v));
     }
   } else {
