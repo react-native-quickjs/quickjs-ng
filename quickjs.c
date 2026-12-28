@@ -3687,6 +3687,8 @@ static int gc_nohook;
 enum { GCL_BY_DROP, GCL_BY_FREE, GCL_WAYS };
 static inline void gcl_note(JSRuntime *rt, JSValueConst v, int way);
 static inline void gcl_drop(JSRuntime *rt, JSValueConst v);
+/* `p` is garbage that the reader found and that still waits, without a mark, until its turn comes. */
+static inline bool gcw_condemned(JSRuntime *rt, const void *p) { return unlikely(rt->gcw_carry) && JS_GC_ENROLLED(p); }
 static inline void gcp_moved(JSRuntime *rt, JSValueConst v)
 {
     if (likely(!(rt->gcp.more | rt->gcl.notes | rt->gcw_set)))
@@ -3741,8 +3743,12 @@ static bool gcw_polls(JSRuntime *rt);
 static void gcw_step(JSRuntime *rt);
 static void gcw_copy_some(JSRuntime *rt);
 static bool gcw_frees(JSRuntime *rt);
+static void js_async_function_terminate(JSRuntime *rt, JSAsyncFunctionData *s);
 static void gcw_touch(JSRuntime *rt, JSGCObjectHeader *p);
 static bool gcw_gone(JSRuntime *rt, const void *p);
+static bool gcw_free_plain(JSRuntime *rt);
+static bool gcw_waits(JSRuntime *rt, const void *p);
+static inline bool gcw_reaped(JSRuntime *rt, const void *p);
 static void gcw_later(JSRuntime *rt, JSGCObjectHeader *p);
 static void gcw_late_free(JSRuntime *rt);
 static bool gcw_late(JSRuntime *rt);
@@ -3760,6 +3766,9 @@ static void gcw_tell(JSRuntime *rt, bool after);
 #define gcw_frees(rt) false
 #define gcw_touch(rt, p) ((void)(p))
 #define gcw_gone(rt, p) ((void)(p), false)
+#define gcw_free_plain(rt) true
+#define gcw_waits(rt, p) ((void)(p), false)
+#define gcw_reaped(rt, p) ((void)(p), false)
 #define gcw_later(rt, p) ((void)(p))
 #define gcw_hurry(rt) false
 #define gcw_wants(rt) false
@@ -12774,7 +12783,7 @@ static void js_free_shape0(JSRuntime *rt, JSShape *sh)
 #endif
     if (sh->is_hashed)
         js_shape_hash_unlink(rt, sh);
-    if (sh->proto != NULL) {
+    if (sh->proto != NULL && !(unlikely(rt->gcw_carry) && gcw_reaped(rt, sh->proto))) {
         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, sh->proto));
     }
     pr = get_shape_prop(sh);
@@ -15424,9 +15433,9 @@ static void js_prop_free_getset(JSRuntime *rt, JSProperty *pr)
     if (--pr->u.getset->ref_count == 0)
         js_free_rt(rt, pr->u.getset);
 #endif
-    if (g)
+    if (g && !(unlikely(rt->gcw_carry) && gcw_reaped(rt, g)))
         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, g));
-    if (s)
+    if (s && !(unlikely(rt->gcw_carry) && gcw_reaped(rt, s)))
         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, s));
 }
 
@@ -15638,7 +15647,8 @@ static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref)
                 return;
             }
             if (var_ref->is_detached) {
-                JS_FreeValueRT(rt, var_ref->value);
+                if (likely(!rt->gcw_carry) || JS_VALUE_GET_TAG(var_ref->value) != JS_TAG_OBJECT || !gcw_reaped(rt, JS_VALUE_GET_PTR(var_ref->value)))
+                    JS_FreeValueRT(rt, var_ref->value);
                 remove_gc_object(&var_ref->header);
             } else {
                 JSStackFrame *sf = var_ref->stack_frame;
@@ -17493,6 +17503,8 @@ static void js_free_value_rt_slow(JSRuntime *rt, JSValue v)
         gcp_touch(rt, JS_VALUE_GET_PTR(v));
         return;
     }
+    if (unlikely(rt->gcw_set) && (tag == JS_TAG_OBJECT || tag == JS_TAG_FUNCTION_BYTECODE) && gcw_waits(rt, JS_VALUE_GET_PTR(v)))
+        return;
 #if QJS_DRC
     if (!rt->drc_in_reconcile && rt->gc_phase == JS_GC_PHASE_NONE) {
         js_drc_zero(rt, v);
@@ -19109,7 +19121,7 @@ bool JS_IsLiveObject(JSRuntime *rt, JSValueConst obj)
     if (!JS_IsObject(obj))
         return false;
     p = JS_VALUE_GET_OBJ(obj);
-    return !p->free_mark;
+    return !p->free_mark && !gcw_condemned(rt, p);
 }
 
 /* Compute memory used by various object types */
@@ -139239,12 +139251,12 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord *first_weak_ref)
             bool enqueue = !rt->in_free;
             if (enqueue && JS_IsObject(fre->held_val)) {
                 JSObject *p = JS_VALUE_GET_OBJ(fre->held_val);
-                if (p->free_mark || JS_GC_MARK(p))
+                if (p->free_mark || JS_GC_MARK(p) || gcw_condemned(rt, p))
                     enqueue = false;
             }
             if (enqueue && JS_IsObject(fre->cb)) {
                 JSObject *p = JS_VALUE_GET_OBJ(fre->cb);
-                if (p->free_mark || JS_GC_MARK(p))
+                if (p->free_mark || JS_GC_MARK(p) || gcw_condemned(rt, p))
                     enqueue = false;
             }
             if (enqueue) {

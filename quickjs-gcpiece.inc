@@ -472,13 +472,28 @@ static void gcp_free(JSRuntime *rt)
             list_del(&p->link);
             list_add_tail(&p->link, &rt->gcp.shapes);
             break;
+        case JS_GC_OBJ_TYPE_ASYNC_FUNCTION:
+            if (rt->gcw_carry) {                /* what its frame names may be gone when the last variable of it goes */
+                JSAsyncFunctionData *s = (JSAsyncFunctionData *)p;
+
+                JS_REF_COUNT(s)++;
+                js_async_function_terminate(rt, s);
+                JS_FreeValueRT(rt, s->resolving_funcs[0]);
+                JS_FreeValueRT(rt, s->resolving_funcs[1]);
+                s->resolving_funcs[0] = s->resolving_funcs[1] = JS_UNDEFINED;
+                if (--JS_REF_COUNT(s) == 0) {
+                    js_async_function_free0(rt, s);
+                    break;
+                }
+            }
+            /* fall through */
         default:
             list_del(&p->link);
             list_add_tail(&p->link, &rt->gcp.shells);
             break;
         }
     }
-    if (list_empty(&rt->tmp_obj_list) && rt->gcp.phase == GCP_FREE)
+    if (list_empty(&rt->tmp_obj_list) && rt->gcp.phase == GCP_FREE && (!rt->gcw_carry || gcw_free_plain(rt)))
         rt->gcp.phase = GCP_SHAPES;
     list_splice_tail_init(&rt->tmp_obj_list, &rt->gcp.garbage);
     if (rt->gcp.phase == GCP_SHAPES) {

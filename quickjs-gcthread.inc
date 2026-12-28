@@ -17,6 +17,9 @@
       references are taken away from the others, by the log, until nothing changes. The rest is garbage.
    3. The commit, in one stop. What was touched since T2 is left out with all that the log says it reaches. The rest is dead, and nobody can come to it any more.
    4. The dead are freed, the others get their counts back, a piece at a time, at polls. That needs no reconcile: what loses its last reference outside is parked.
+      First those that a finalizer, a weak reference or a frame belongs to: they get their counts, too, and go the way of all garbage (gcp_free), while the memory of
+      the others stands: what they give up of those is not counted. Then the plain ones, each in one go (gcw_free_plain): what one holds of the other plain
+      ones may be gone, so the table is asked and not the object. Then the shapes, which were read for that, and the memory of the first.
 
    So whoever changes what a member holds without changing a count has to touch the member: elements that change places, storage that is replaced, a property
    that changes its kind, a deleted record of a Map, whose place a new one can take. And who takes a reference by a pointer that counts nothing asks gcp_gone.
@@ -44,6 +47,8 @@
 #define GCW_RECS (JS_REGION_SIZE >> 10)
 #define GCW_PLACE(a) (((uint64_t)(a) & (((uint64_t)1 << 56) - 1)) >> 21)     /* the allocator of Android has a tag in the upper byte */
 
+/* `dead` of a member: what goes the way of all garbage, or an ordinary object, an array, a function or a closed variable without a weak reference */
+enum { GCW_DEAD = 1, GCW_PLAIN = 2 };
 enum { GCW_IDLE, GCW_WALK, GCW_COPY, GCW_REST, GCW_READY, GCW_DROP, GCW_ARM, GCW_ARMED, GCW_NOTE, GCW_NOTED, GCW_READ, GCW_ASK, GCW_PROVE, GCW_PROVEN, GCW_CARRY };
 /* in the low bits of an address that is handed to the JS thread: how it finds out whether that is an object */
 enum { GCW_IN_REGION, GCW_IN_PLAIN, GCW_LARGE, GCW_TAGS };
@@ -108,6 +113,7 @@ struct JSGCReader {
     /* of the JS thread alone */
     void *kept; size_t kept_n, kept_now, kept_most;     /* memory that goes when the walk has ended, linked through its first word */
     size_t base, size0, spec_at; uint32_t arm_at;       /* what is taken to be alive after the last walk, and what was in use when this one began */
+    uint32_t plain_at;                          /* so far are the plain members freed that are dead */
     size_t freed;                               /* bytes, of the garbage of this walk */
     uint32_t beat_seen, given_row;              /* the reader's count when it was looked at; how many walks in a row were given up */
     uint64_t beat_t, beat_look;                 /* when that count was last seen to change, and when it was last looked at */
@@ -1168,7 +1174,7 @@ int64_t js_gc_reader_pause(JSRuntime *rt, int op, JSValueConst obj, int at)
 
 /* What the member holds, from exactly the slots that were noted. False if it has others by now: then it lives. That is asked after the slots were read, for a
    shape that is another one can be at the same address, with an accessor where there was a value. */
-static bool gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
+static uint8_t gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
 {
     const JSObject *q = (const JSObject *)p;
     const GCWShape *e;
@@ -1177,19 +1183,19 @@ static bool gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
 
     if (gcw_head(q).h.gc_obj_type != JS_GC_OBJ_TYPE_JS_OBJECT) {
         gcw_edges(w, (void *)p, gcw_log);
-        return true;
+        return gcw_head(q).h.gc_obj_type == JS_GC_OBJ_TYPE_VAR_REF && gcw_u8(&((JSVarRef *)p)->is_detached) ? GCW_PLAIN : GCW_DEAD;
     }
     gcw_object(&o, q);
     /* no shape was noted: the block was no object then, and is a new one now, which may have none yet */
     if (t->sh == 0 || (uintptr_t)o.o.shape != t->sh || (uintptr_t)o.o.prop != t->prop)
-        return false;
+        return 0;
     gcw_log(w, o.o.shape);
     if (t->n != 0) {
         uint32_t *pr;
 
         e = gcw_shape(w, t->sh);
         if (e->n != t->n || !gcw_ok(w, t->prop, (size_t)t->n * sizeof(JSProperty)))
-            return false;
+            return 0;
         if (likely(e->plain)) {
             for (i = 0; i < t->n; i++) {
                 GCW_PAUSE(w, p, -1 - (int)i);
@@ -1198,7 +1204,7 @@ static bool gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
         } else {
             pr = (uint32_t *)o.o.shape->hash_table + (size_t)gcw_u32(&o.o.shape->prop_hash_mask) + 1;
             if (!gcw_ok(w, (uintptr_t)pr & ~(uintptr_t)7, (size_t)t->n * sizeof(JSShapeProperty) + 8))
-                return false;
+                return 0;
             for (i = 0; i < t->n; i++, pr += 2) {
                 union { uint32_t w; struct { uint32_t next : 26, flags : 6; } b; } u;
 
@@ -1221,10 +1227,10 @@ static bool gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
         gcw_log(w, o.o.u.func.home_object);
         if (o.o.u.func.var_refs != NULL) {
             if (!gcw_ok(w, (uintptr_t)b, sizeof(*b)))
-                return false;
+                return 0;
             n = gcw_u16(&b->closure_var_count);
             if (!gcw_ok(w, (uintptr_t)o.o.u.func.var_refs, (size_t)n * sizeof(void *)))
-                return false;
+                return 0;
             for (i = 0; i < n; i++)
                 gcw_log(w, (void *)(uintptr_t)gcw_u64(&o.o.u.func.var_refs[i]));
         }
@@ -1232,7 +1238,7 @@ static bool gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
         const JSValue *v = (const JSValue *)t->vals;
 
         if ((uintptr_t)o.o.u.array.u.values != t->vals || js_array_held(&o.o) != t->m || (t->m != 0 && !gcw_ok(w, t->vals, (size_t)t->m * sizeof(*v))))
-            return false;
+            return 0;
         for (i = 0; i < t->m; i++) {
             GCW_PAUSE(w, p, i);
             gcw_value_edge(w, &v[i], gcw_log);
@@ -1242,14 +1248,14 @@ static bool gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
         const struct list_head *head = &ms->records, *el;
 
         if ((uintptr_t)o.o.u.map_state != t->vals || !gcw_ok(w, t->vals, sizeof(*ms)) || gcw_u32(&ms->record_count) != t->m)
-            return false;
+            return 0;
         el = (const struct list_head *)(uintptr_t)gcw_u64(&head->next);
         for (i = 0; i < t->m; ) {               /* new ones come at the end */
             const JSMapRecord *mr = list_entry(el, JSMapRecord, link);
 
             GCW_PAUSE(w, p, i);
             if (el == head || !gcw_ok(w, (uintptr_t)mr, sizeof(*mr)))
-                return false;
+                return 0;
             if (!gcw_u8((const uint8_t *)&mr->empty)) {     /* deleted ones stay while an iterator stands on them */
                 gcw_value_edge(w, &mr->key, gcw_log);
                 gcw_value_edge(w, &mr->value, gcw_log);
@@ -1261,7 +1267,9 @@ static bool gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
         gcw_log(w, o.o.u.cfunc.realm);
     }
     GCW_FENCE();
-    return gcw_u64(&q->shape) == t->sh && gcw_u32(&((JSShape *)t->sh)->prop_count) == t->n;
+    if (gcw_u64(&q->shape) != t->sh || gcw_u32(&((JSShape *)t->sh)->prop_count) != t->n)
+        return 0;
+    return !o.o.has_weak_ref && (o.o.class_id == JS_CLASS_OBJECT || o.o.class_id == JS_CLASS_ARRAY || o.o.class_id == JS_CLASS_BYTECODE_FUNCTION) ? GCW_PLAIN : GCW_DEAD;
 }
 
 /* Every address of a shape is read anew. */
@@ -1674,6 +1682,14 @@ static no_inline void gcw_touch(JSRuntime *rt, JSGCObjectHeader *p)
     JSGCReader *w = rt->gcw;
     uint32_t i = gcw_number(w, p);
 
+    if (w->committed && w->dead[i] && (JS_REF_COUNT(p) < 0 || rt->gcw_carry)) {
+        /* It is given up: by other garbage, or by a weak map that goes before the key does to which the value belongs. A plain one is freed without its count. No
+           count stays below zero: that is what a cell of the nursery has. */
+        if (w->dead[i] != GCW_PLAIN)
+            w->rc[i] += JS_REF_COUNT(p);
+        JS_REF_COUNT(p) = 0;
+        return;
+    }
 #ifdef QJS_GC_TRACE
     if (w->off[i] || (w->committed && w->dead[i])) {
         fprintf(stderr, "gc thread: %p (type %d class %d) is used, and was %s\n", (void *)p, (int)JS_GC_TYPE(p),
@@ -1839,7 +1855,7 @@ static void gcw_commit(JSRuntime *rt, JSGCReader *w)
     if (unlikely(w->check)) {
         gcw_check(rt, w);
         for (i = 0; i < w->mem_n; i++)
-            n += w->dead[i];
+            n += w->dead[i] != 0;
         w->checked += n;
     }
     gcw_caches_forget(rt, w);
@@ -1852,14 +1868,119 @@ static void gcw_commit(JSRuntime *rt, JSGCReader *w)
         w->commit_most = js_cycles() - t;
 }
 
-/* The dead go to the list of the garbage and the others get their counts back; then the garbage is freed. No register is pinned and the nursery is not empty: what
+/* Whether `p`, named by garbage that is being freed, is a plain member, whose memory may be gone. */
+static inline bool gcw_reaped(JSRuntime *rt, const void *p)
+{
+    JSGCReader *w = rt->gcw;
+    GCWRec *r = gcw_rec(w, (uintptr_t)p);
+
+    return r != NULL && (r->susp & GCW_BIT(p)) && w->dead[gcw_index(r, GCW_BIT(p))] == GCW_PLAIN;
+}
+
+/* Whether `p`, which has lost its last reference, is on the lists of the garbage already: it is freed from there. A weak map that goes meanwhile gives up a value whose
+   key is dead. */
+static no_inline bool gcw_waits(JSRuntime *rt, const void *p)
+{
+    JSGCReader *w = rt->gcw;
+    GCWRec *r;
+
+    return w->committed && JS_GC_MARK(p) && (r = gcw_rec(w, (uintptr_t)p)) != NULL && (r->susp & GCW_BIT(p)) && w->dead[gcw_index(r, GCW_BIT(p))] == GCW_DEAD;
+}
+
+/* A value that garbage held. */
+static inline void gcw_give_up(JSRuntime *rt, JSValue v)
+{
+    if (JS_VALUE_HAS_REF_COUNT(v)) {
+        if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && gcw_reaped(rt, JS_VALUE_GET_PTR(v)))
+            return;
+        JS_FreeValueRT(rt, v);
+    }
+}
+
+/* The plain members that are dead are freed. False if the time is over. */
+static bool gcw_free_plain(JSRuntime *rt)
+{
+    JSGCReader *w = rt->gcw;
+    uint32_t n = 0, k, m;
+
+    for (; w->plain_at < w->mem_n; w->plain_at++) {
+        uint32_t i = w->plain_at;
+        JSObject *p = (JSObject *)(w->mem[i] & ~(uintptr_t)7);
+        JSShapeProperty *pr;
+        JSShape *sh;
+
+        if (i + 8 < w->mem_n && w->dead[i + 8] == GCW_PLAIN) {
+            char *q = (char *)(w->mem[i + 8] & ~(uintptr_t)7);
+
+            __builtin_prefetch(q - 8, 1);
+            __builtin_prefetch(q + 56, 1);
+        }
+        if (w->dead[i] != GCW_PLAIN)
+            continue;
+        if ((++n & 15) == 0 && gcp_freed(rt, 0))
+            return false;
+        JS_GC_ENROLLED(p) = 0;
+        if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_VAR_REF) {
+            JSVarRef *vr = (JSVarRef *)p;
+
+            gcw_give_up(rt, vr->value);
+            remove_gc_object(&vr->header);
+            js_free_rt(rt, vr);
+            continue;
+        }
+        assert(JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && !p->has_weak_ref);
+        sh = p->shape;
+        pr = get_shape_prop(sh);
+        for (k = 0, m = sh->prop_count; k < m; k++, pr++) {
+            if (likely(!(pr->flags & JS_PROP_TMASK)))
+                gcw_give_up(rt, p->prop[k].u.value);
+            else if ((pr->flags & JS_PROP_TMASK) != JS_PROP_VARREF || !gcw_reaped(rt, p->prop[k].u.var_ref))
+                free_property(rt, &p->prop[k], pr->flags);
+        }
+        if (p->prop_inline_cap == 0)
+            js_free_rt(rt, p->prop);
+        js_free_shape(rt, sh);
+        if (p->class_id == JS_CLASS_ARRAY) {
+            if (JS_ARR_GENERIC(p))
+                for (k = 0, m = js_array_held(p); k < m; k++)
+                    gcw_give_up(rt, JS_ARR_VALS(p)[k]);
+            if (!p->values_inline)
+                js_free_rt(rt, JS_ARR_VALS(p));
+        } else if (p->class_id == JS_CLASS_BYTECODE_FUNCTION) {
+            JSFunctionBytecode *b = p->u.func.function_bytecode;
+
+            if (p->u.func.home_object != NULL)
+                gcw_give_up(rt, JS_MKPTR(JS_TAG_OBJECT, p->u.func.home_object));
+            if (b != NULL) {
+#if QJS_JIT
+                if (b->jit_self == p)
+                    b->jit_self = NULL;
+#endif
+                if (p->u.func.var_refs != NULL) {
+                    for (k = 0, m = b->closure_var_count; k < m; k++)
+                        if (p->u.func.var_refs[k] != NULL && !gcw_reaped(rt, p->u.func.var_refs[k]))
+                            free_var_ref(rt, p->u.func.var_refs[k]);
+                    if (!p->values_inline)
+                        js_free_rt(rt, p->u.func.var_refs);
+                }
+                JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
+            }
+        }
+        remove_gc_object(&p->header);
+        if (likely(!p->gc_young) || gcl_shell(rt, p))
+            js_free_block_flat(rt, p);
+    }
+    return true;
+}
+
+/* The dead that are not plain go to the list of the garbage and the others get their counts back; then the garbage is freed. No register is pinned and the nursery is not empty: what
    loses its last reference and is no garbage waits for the next reconcile (js_free_value_rt_slow, free_var_ref, js_shape_wait). */
 static void gcw_carry(JSRuntime *rt, JSGCReader *w)
 {
     uint64_t t = js_cycles();
     size_t had = rt->malloc_state.malloc_size;
 
-    if (w->committed) {
+    if (rt->gcp.phase == GCP_IDLE) {
         for (; w->arm_at < w->mem_n; w->arm_at++) {
             uint32_t i = w->arm_at;
             JSGCObjectHeader *p = (JSGCObjectHeader *)(w->mem[i] & ~(uintptr_t)7);
@@ -1868,10 +1989,14 @@ static void gcw_carry(JSRuntime *rt, JSGCReader *w)
                 w->work[2] += js_cycles() - t;
                 return;
             }
-            if (i + 12 < w->mem_n && !w->off[i + 12])
+            if (i + 12 < w->mem_n && !w->off[i + 12] && w->dead[i + 12] != GCW_PLAIN)
                 __builtin_prefetch((void *)((w->mem[i + 12] & ~(uintptr_t)7) - 8), 1);
             if (w->off[i])
                 continue;                       /* it was used, and may be freed by now */
+            if (w->dead[i] == GCW_PLAIN) {
+                w->found++;
+                continue;
+            }
             if (!w->dead[i]) {
                 w->off[i] = 1;
                 gcw_count_back(rt, w, i);
@@ -1888,8 +2013,8 @@ static void gcw_carry(JSRuntime *rt, JSGCReader *w)
             list_add_tail(&p->link, &rt->gcp.garbage);
             w->found++;
         }
-        w->armed = w->committed = rt->gcw_set = false;
         rt->gcp.phase = GCP_FREE;
+        w->plain_at = 0;
     }
     rt->gcp.more = true;                        /* js_free_shape0 asks */
     rt->gcw_carry = true;
@@ -1899,6 +2024,7 @@ static void gcw_carry(JSRuntime *rt, JSGCReader *w)
         w->freed += had - rt->malloc_state.malloc_size;
     w->work[2] += js_cycles() - t;
     if (rt->gcp.phase == GCP_IDLE) {
+        w->armed = w->committed = rt->gcw_set = false;
         js_arena_trim(rt);
         gcw_end(rt, w);
     }
