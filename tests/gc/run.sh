@@ -15,6 +15,7 @@ modes=("QJS_GC_PIECES=0" "QJS_GC_PIECES=1000 QJS_GC_LOCAL=1" "QJS_GC_PIECES=20 Q
 jobs_of() { # MODE
     local m=$1 t s
     for t in drop-then-collect large-dead-array running-generator large-blocks big-map keys-of-garbage held-then-collect hand-over open-variable; do echo "$m|$t|$QJS --std -m $t.js"; done
+    echo "$m|names-again|$QJS --std -m names-again.js"
     for s in $seeds; do echo "$m|pieces $s|$QJS --std -m pieces.js $s $steps"; echo "$m|holders $s|$QJS -C --std holders.js $s $steps"; done
     for t in let-go looks; do echo "$m|$t|$RUN $t.js x 0"; done
     for t in ui list dom pages editor weak churn; do echo "$m|program $t|$RUN programs.js $t 5 ${FEW:+1}5 fast"; done

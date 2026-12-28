@@ -3849,6 +3849,7 @@ static inline JSObject *js_jit_only(JSRuntime *rt, const JSFunctionBytecode *b)
 #endif
 static no_inline void js_gc_in_one(JSRuntime *rt);
 static bool gcp_dead_add(JSRuntime *rt, JSValue v);
+static inline bool js_is_name(JSValueConst v) { return JS_VALUE_GET_TAG(v) == JS_TAG_STRING || JS_VALUE_GET_TAG(v) == JS_TAG_SYMBOL; }
 static inline void js_hide_dead(JSRuntime *rt, JSObject *p);
 struct JSFreeNode;
 static bool gcp_tree_wait(JSRuntime *rt, const struct JSFreeNode *stk, int n, JSObject *p, uint32_t k);
@@ -10968,9 +10969,10 @@ static void JS_FreeAtomStruct(JSRuntime *rt, JSAtomStruct *p)
         reset_weak_ref(rt, wh);
     }
 #if QJS_DRC
-    if (JS_GC_IN_ZCT(p)) {
+    if (JS_GC_IN_ZCT(p) || JS_GC_ENROLLED(p)) {
         /* The atom is parked: a register may still refer to it, so
-           js_drc_reconcile does the free. Turn the struct back into a plain
+           js_drc_reconcile does the free; or it is on the list of the dead of
+           a collection in pieces (gcp_dead_add). Turn the struct back into a plain
            string so that free does not repeat the atom-table removal on a slot
            that may belong to another atom, and keep it on the string list so it
            is unlinked exactly once. */
@@ -17978,6 +17980,8 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
         JS_GC_IN_ZCT(s) = 0;
         if (JS_REF_COUNT(s) != 0)
             continue;
+        if (unlikely(JS_GC_ENROLLED(s)) && js_is_name(v))
+            continue;                   /* it was found again while it waited on the list of the dead, and is still there */
         if (rt->gcp.on && (i & 63) == 63 && !over)
             over = gcp_freed(rt, sacc.size);
         if (unlikely(over) && gcp_dead_add(rt, v))

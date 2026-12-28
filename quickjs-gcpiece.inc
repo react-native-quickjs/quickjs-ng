@@ -813,7 +813,8 @@ static inline void js_hide_dead(JSRuntime *rt, JSObject *p)
 #endif
 }
 
-/* `v` has no reference left, and no register names it: it is freed when its turn comes. Nothing may find it any more. */
+/* `v` has no reference left, and no register names it: it is freed when its turn comes. Nothing may find it any more, but for a name: the table of atoms finds
+   it by its characters. So a string on this list is marked (enrolled), and one that has got a reference again stays (gcp_free_dead_value). */
 static bool gcp_dead_add(JSRuntime *rt, JSValue v)
 {
     if (rt->gcp.dead_n == rt->gcp.dead_cap) {
@@ -828,6 +829,8 @@ static bool gcp_dead_add(JSRuntime *rt, JSValue v)
     rt->gcp.dead[rt->gcp.dead_n++] = v;
     if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT)
         js_hide_dead(rt, JS_VALUE_GET_OBJ(v));
+    else if (js_is_name(v))
+        JS_GC_ENROLLED(JS_VALUE_GET_PTR(v)) = 1;
     return true;
 }
 
@@ -868,9 +871,15 @@ static void gcp_free_dead_value(JSRuntime *rt, JSValue v)
 {
     switch (JS_VALUE_GET_TAG(v)) {
     case JS_TAG_STRING:
-    case JS_TAG_SYMBOL:
-        js_free_string0(rt, JS_VALUE_GET_PTR(v));
+    case JS_TAG_SYMBOL: {
+        JSString *s = JS_VALUE_GET_PTR(v);
+
+        JS_GC_ENROLLED(s) = 0;
+        if (JS_REF_COUNT(s) != 0 || JS_GC_IN_ZCT(s))
+            break;                      /* a name that was found again: it is in use, or parked for the next reconcile */
+        js_free_string0(rt, s);
         break;
+    }
     case JS_TAG_STRING_ROPE: {
         JSStringRope *p = JS_VALUE_GET_STRING_ROPE(v);
 
