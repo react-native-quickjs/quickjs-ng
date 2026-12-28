@@ -104,6 +104,17 @@ static JSValue heap_bytes(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     return JS_NewInt64(ctx, JS_GetMallocSize(JS_GetRuntime(ctx)));
 }
 
+// limit(bytes): how much the runtime may have in use
+static JSValue memory_limit(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    int64_t n;
+
+    if (JS_ToInt64(ctx, &n, argv[0]))
+        return JS_EXCEPTION;
+    JS_SetMemoryLimit(JS_GetRuntime(ctx), (size_t)n);
+    return JS_UNDEFINED;
+}
+
 // mode(us, thread): collections in pieces of so many microseconds, 0 for none, as they are if negative; and the thread that reads the heap, as it is without `thread`
 static JSValue gc_mode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
@@ -218,7 +229,7 @@ static JSValue heap_look(JSContext *ctx, JSValueConst this_val, int argc, JSValu
 static const JSCFunctionListEntry dom_funcs[] = {
     JS_CFUNC_DEF("reader", 3, gc_reader), JS_CFUNC_DEF("look", 2, heap_look),
     JS_CFUNC_DEF("create", 0, dom_create), JS_CFUNC_DEF("add", 2, dom_add), JS_CFUNC_DEF("set", 3, dom_set), JS_CFUNC_DEF("at", 2, dom_at),
-    JS_CFUNC_DEF("hold", 1, dom_hold), JS_CFUNC_DEF("peakKB", 0, peak_kb), JS_CFUNC_DEF("heap", 0, heap_bytes),
+    JS_CFUNC_DEF("hold", 1, dom_hold), JS_CFUNC_DEF("peakKB", 0, peak_kb), JS_CFUNC_DEF("heap", 0, heap_bytes), JS_CFUNC_DEF("limit", 1, memory_limit),
     JS_CFUNC_DEF("split", 0, heap_split),
     JS_CFUNC_DEF("mode", 2, gc_mode),
     JS_CFUNC_DEF("idle", 1, gc_idle),

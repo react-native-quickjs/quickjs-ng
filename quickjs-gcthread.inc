@@ -116,7 +116,11 @@ struct JSGCReader {
     uint64_t walk_most, walk_all;
     struct { uint64_t table_most, learned_new, forgotten, learned, suspects; } told, tell;    /* for gcw_stats: `tell` is the reader's, `told` what it was after the last walk */
     /* of the JS thread alone */
-    void *kept; size_t kept_n, kept_now, kept_most;     /* memory that goes when the walk has ended, linked through its first word */
+    void *kept; size_t kept_now, kept_most;     /* memory that goes when the walk has ended, linked through its second word */
+    uint64_t kept_out;                          /* walks that were given up for that */
+    bool kept_gone;                             /* this one was */
+    uint8_t kept_row;                           /* how many times the allowance was doubled: once for each such walk, and back when so much is not needed */
+    bool own; uint64_t own_at;                  /* the thread of the program searches once instead: how many searches it had made before that */
     size_t base, size0, spec_at; uint32_t arm_at;       /* what is taken to be alive after the last walk, and what was in use when this one began */
     uint32_t plain_at;                          /* so far are the plain members freed that are dead */
     size_t freed;                               /* bytes, of the garbage of this walk */
@@ -166,16 +170,44 @@ static inline size_t gcw_size(JSRuntime *rt)
     return size > dead ? size - dead : 0;
 }
 
+/* Whether the reader is somewhere in the heap now. Else it waits for the JS thread. */
+static inline bool gcw_runs(int s) { return s == GCW_WALK || s == GCW_COPY || s == GCW_REST || s == GCW_NOTE || s == GCW_READ || s == GCW_PROVE; }
+static void js_mem_free_kept(void *p);
+/* A block of memory that the reader may look into is not used any more. True: it is kept until the walk is over. The walk is given up when that becomes too much: an
+   eighth of what was in use when it began, or what would exceed the limit of the runtime. A program that replaces a large part of its memory all the time would have
+   every walk given up: so each time the next one may keep twice as much, up to all that was in use, and where the limit forbids that the program's thread searches. A walk that is given up does not look at the heap again once it has seen
+   that, which it does very soon, also when the program is in the middle of a long call: then nothing more is kept, and what was is freed here. */
 static bool gcw_keep(JSRuntime *rt, void *p, size_t size)
 {
     JSGCReader *w = rt->gcw;
+    size_t limit = js_memory_limit(rt), most;
 
     if (!gcw_reads(rt))
         return false;
+    if (likely(!__atomic_load_n(&w->cancel, __ATOMIC_RELAXED))) {
+        most = w->size0 / 8 << w->kept_row;
+        if (most < (size_t)4 << 20)
+            most = (size_t)4 << 20;
+        if (w->kept_now + size > most || (limit != 0 && rt->malloc_state.malloc_size + w->kept_now + size > limit - limit / 8)) {
+            w->kept_out++;
+            w->kept_gone = true;
+            __atomic_store_n(&w->cancel, 1, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&w->state, __ATOMIC_ACQUIRE) == GCW_COPY)
+                sem_post(&w->wake);             /* it may wait for a copy */
+        }
+    }
+    if (__atomic_load_n(&w->cancel, __ATOMIC_RELAXED) && !gcw_runs(__atomic_load_n(&w->state, __ATOMIC_ACQUIRE))) {
+        js_mem_free_kept(w->kept);
+        w->kept = NULL;
+        w->kept_now = 0;
+        return false;
+    }
     assert(size >= 2 * sizeof(void *));         /* an arena, a region, or a block too large for an arena */
     ((void **)p)[1] = w->kept;                  /* the first word of a large block is its header: it goes on saying that this is no object (gcw_tagged) */
     w->kept = p;
     w->kept_now += size;
+    if (w->kept_now > w->kept_most)
+        w->kept_most = w->kept_now;
     return true;
 }
 
@@ -1275,7 +1307,8 @@ static bool gcw_apart(uintptr_t p)
 #define GCW_PAUSE(w, p, k) do { if (unlikely(__atomic_load_n(&gcw_pause.obj, __ATOMIC_ACQUIRE) == (p)) && gcw_pause.at == (int)(k)) gcw_pause_here(w); } while (0)
 /* 0: stop at the slot `at` of `obj`; 1: does it stand there? 2: it goes on; 3: how many commits there were; 4: how many walks have ended;
    5: `obj` is never a member, like an object that the walk found alive, and got a reference to a suspect later; 6: whose turn it is (GCW_IDLE ...), -1 without a
-   reader; 7: what the search in pieces is at (GCP_IDLE ...) */
+   reader; 7: what the search in pieces is at (GCP_IDLE ...);
+   8: how many collections in one stop the last resort was, 9: searches of the whole heap in pieces, 10: the most memory that was kept for the reader */
 int64_t js_gc_reader_pause(JSRuntime *rt, int op, JSValueConst obj, int at)
 {
     JSGCReader *w = rt->gcw;
@@ -1305,6 +1338,8 @@ int64_t js_gc_reader_pause(JSRuntime *rt, int op, JSValueConst obj, int at)
         return rt->gcp.in_one;
     case 9:
         return rt->gcl.st_full;
+    case 10:
+        return w == NULL ? -1 : (int64_t)w->kept_most;
     default:
         return w != NULL ? (int64_t)w->walks - (__atomic_load_n(&w->state, __ATOMIC_ACQUIRE) != GCW_IDLE) - w->carrying : -1;
     }
@@ -2435,6 +2470,15 @@ static no_inline void gcw_begin(JSRuntime *rt, JSGCReader *w)
 static void gcw_end(JSRuntime *rt, JSGCReader *w)
 {
     rt->arena_state.walking = false;
+    if (!w->kept_gone)
+        w->kept_row -= w->kept_row != 0 && w->kept_now < w->size0 / 32 << w->kept_row;   /* less than half of what one step less allows */
+    else if (w->kept_row < 3)
+        w->kept_row++;
+    if (w->kept_gone && w->kept_row == 3 && js_memory_limit(rt) != 0 && js_old_size(rt) > js_memory_limit(rt) / 2) {
+        w->late = w->own = true;
+        w->own_at = rt->gcl.st_full;
+    }
+    w->kept_gone = false;
     w->kept_now = w->given_row = 0;
     w->looked += w->walk_all;
     w->told = w->tell;
@@ -2604,8 +2648,6 @@ static void gcw_in_reconcile(JSRuntime *rt)
     int state;
     size_t size = gcw_size(rt);
 
-    if (w->kept_now > w->kept_most)
-        w->kept_most = w->kept_now;
     gcw_look_able(rt, w);
     state = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);       /* once: it changes at any time */
     switch (state) {
@@ -2622,6 +2664,9 @@ static void gcw_in_reconcile(JSRuntime *rt)
             break;
         if (w->ending)
             break;
+        if (w->own && w->late && rt->gcl.st_full == w->own_at)
+            break;                              /* the search on this thread has not begun yet */
+        w->own = false;
         w->late = !w->started && w->late;       /* the search on this thread has ended */
         if (size < w->base)
             w->base = size;
@@ -2660,8 +2705,8 @@ static void gcw_stats(JSRuntime *rt)
     JSGCReader *w = rt->gcw;
 
     fprintf(stderr, "gc thread: walks %" PRIu64 " looked %" PRIu64 " garbage %" PRIu64 " suggested %" PRIu64 " given back %" PRIu64 " touched last %u copied %" PRIu64
-            " longest walk %.1f ms kept %zu KB, reader Mcycles %.0f, learned %zu (+%" PRIu64 " -%" PRIu64 ") given up %" PRIu64 " tables %zu + %zu KB, suspects %" PRIu64 "\n",
-            w->walks, w->looked, w->found, w->suggested, w->refused_n, w->hit_n, w->copied, (double)w->walk_most / 3e6, w->kept_most >> 10, (double)__atomic_load_n(&w->cycles, __ATOMIC_RELAXED) / 1e6, (size_t)w->told.learned, w->told.learned_new, w->told.forgotten, w->given_up, (size_t)w->told.table_most >> 10, __atomic_load_n(&w->tabs_most, __ATOMIC_RELAXED) >> 10, w->told.suspects);
+            " longest walk %.1f ms kept %zu KB (given up for that %" PRIu64 "), reader Mcycles %.0f, learned %zu (+%" PRIu64 " -%" PRIu64 ") given up %" PRIu64 " tables %zu + %zu KB, suspects %" PRIu64 "\n",
+            w->walks, w->looked, w->found, w->suggested, w->refused_n, w->hit_n, w->copied, (double)w->walk_most / 3e6, w->kept_most >> 10, w->kept_out, (double)__atomic_load_n(&w->cycles, __ATOMIC_RELAXED) / 1e6, (size_t)w->told.learned, w->told.learned_new, w->told.forgotten, w->given_up, (size_t)w->told.table_most >> 10, __atomic_load_n(&w->tabs_most, __ATOMIC_RELAXED) >> 10, w->told.suspects);
     fprintf(stderr, "gc thread: commits %" PRIu64 " (longest %.3f ms), asked again %" PRIu64 ", let go %" PRIu64 ", checked %" PRIu64 " dead, in one stop %u\n", w->commits, (double)w->commit_most / 3e6,
             w->asked, w->let_go, w->checked, rt->gcp.in_one);
     fprintf(stderr, "gc thread JS Mcycles: copy %.0f check %.0f free %.0f; copied by class", w->work[0] / 1e6, w->work[1] / 1e6, w->work[2] / 1e6);

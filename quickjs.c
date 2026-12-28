@@ -5150,6 +5150,33 @@ static bool js_huge_drop(JSRuntime *rt, void *p)
     return false;
 }
 #define JS_LISTED(s, size) ((s)->listed || (size) > ((size_t)1 << 20))
+#define JS_BIG_IDX   0xfe         /* JSMallocBlockHeader.block_size_idx of a block of a region */
+/* A large block of characters or numbers. The reader only looks into blocks that are listed, and has nothing to look for here: it is not listed, so it can be freed
+   and moved while a walk is on. */
+#define JS_IS_LEAF(b) ((b)->gc_obj_type == JS_GC_OBJ_NONE && (b)->gc_notrace)
+static no_inline void js_leaf_large(JSRuntime *rt, void *ptr)
+{
+    JSMallocBlockHeader *b = container_of(ptr, JSMallocBlockHeader, user_data);
+    JSArenaState *s = &rt->arena_state;
+    uint32_t i;
+
+    if (b->u.block_idx != JS_ARENA_FREE_NIL || b->block_size_idx == JS_BIG_IDX || JS_IS_LEAF(b))
+        return;                 /* those of an arena or a region are not listed */
+    for (i = s->huge_n; i-- > 0;)               /* a new one is the last */
+        if (JS_PLACE(s->huge[i].p) == (uintptr_t)b) {
+            if (!(s->huge[i].p & JS_SINCE) && gcw_reads(rt))
+                return;         /* it did not move when it was resized, and the reader may look into it: it stays an ordinary block */
+            s->huge[i] = s->huge[--s->huge_n];
+            break;
+        }
+    b->gc_notrace = 1;
+}
+/* To be called for a block of `size` bytes that was just made or resized, before anything else can run. */
+static inline void js_leaf(JSRuntime *rt, void *ptr, size_t size)
+{
+    if (unlikely(size > 640) && ptr != NULL)
+        js_leaf_large(rt, ptr);
+}
 static inline uint32_t js_large_hash(uintptr_t p) { return (uint32_t)((p >> 4) * 0x9E3779B1u) ^ (uint32_t)(p >> 21); }
 static bool js_large_has(const JSArenaState *s, uintptr_t p)
 {
@@ -5207,6 +5234,8 @@ static no_inline void js_large_remove(JSArenaState *s, uintptr_t p)
 #define js_large_gone(rt, b) do { if (unlikely((b)->gc_obj_type != JS_GC_OBJ_NONE) && (rt)->arena_state.listed) js_large_remove(&(rt)->arena_state, (uintptr_t)(b)->user_data); } while (0)
 #else
 #define JS_LISTED(s, size) false
+#define JS_IS_LEAF(b) false
+#define js_leaf(rt, ptr, size) ((void)0)
 #define js_large_gone(rt, b) ((void)0)
 #define js_reg_add(s, base, arenas) ((void)0)
 #define js_reg_drop(rt, base) free(base)
@@ -5345,7 +5374,9 @@ static no_inline JSArena *arena_new(JSRuntime *rt, int block_size_idx)
 #define JS_BIG_MAX   (JS_REGION_SIZE - 1024)
 #define JS_HUGE_MAX  ((size_t)16 << 20) /* a block up to this size that is too large for a region has whole huge pages of its own */
 #define JS_BIG_MIN   64           /* a smaller rest stays with its block */
+#ifndef JS_BIG_IDX
 #define JS_BIG_IDX   0xfe         /* JSMallocBlockHeader.block_size_idx of a block of a region */
+#endif
 #define JS_HUGE_IDX  0xe0         /* and of one of n huge pages: this and n, which are 1 to 9 */
 #define JS_BIG_USED  1u           /* in JSBigBlock.size, a multiple of 16 */
 
@@ -5724,10 +5755,12 @@ static void js_arena_free(JSRuntime *rt, void *ptr)
             big_free(rt, b);
 #endif
         } else {
+            bool leaf = JS_IS_LEAF(b);
+
             js_large_gone(rt, b);
             b->gc_obj_type = JS_GC_OBJ_NONE;
             GC_TRACE(rt, GT_SYSTEM);
-            if (!js_huge_drop(rt, b))
+            if (leaf || !js_huge_drop(rt, b))
                 rt->mf.js_free(rt->malloc_state.opaque, b);
         }
     } else {
@@ -5871,6 +5904,8 @@ static inline __attribute__((always_inline)) void *js_arena_realloc(JSRuntime *r
             nb = container_of(new_ptr, JSMallocBlockHeader, user_data);
             nb->gc_obj_type = b->gc_obj_type;
             nb->mark = b->mark;
+            if (JS_IS_LEAF(b))
+                js_leaf(rt, new_ptr, size);
             nb->gc_notrace = b->gc_notrace;
             nb->in_zct = b->in_zct;
             nb->ref_count = b->ref_count;
@@ -5881,6 +5916,8 @@ static inline __attribute__((always_inline)) void *js_arena_realloc(JSRuntime *r
         } else {
             JSMallocBlockHeader *nb;
             uint8_t idx = 0xff;
+            bool leaf = JS_IS_LEAF(b);
+
 #if JS_ARENA_REGIONS
             if (is_huge(rt, size)) {
                 size_t have = js_arena_usable_size(rt, ptr);
@@ -5895,8 +5932,9 @@ static inline __attribute__((always_inline)) void *js_arena_realloc(JSRuntime *r
                     memcpy(nb, b, sizeof(JSMallocBlockHeader) + have);
                     nb->block_size_idx = JS_HUGE_IDX + pages;
                     js_heap_note(nb, pages * JS_REGION_SIZE);
-                    js_huge_add(&rt->arena_state, nb, pages * JS_REGION_SIZE);
-                    if (!js_huge_drop(rt, b))
+                    if (!leaf)
+                        js_huge_add(&rt->arena_state, nb, pages * JS_REGION_SIZE);
+                    if (leaf || !js_huge_drop(rt, b))
                         rt->mf.js_free(rt->malloc_state.opaque, b);
                     return nb->user_data;
                 }
@@ -5907,9 +5945,11 @@ static inline __attribute__((always_inline)) void *js_arena_realloc(JSRuntime *r
             }
 #endif
 #if JS_GC_READER
-            if (gcw_reads(rt)) {        /* it is not to move away under the reader */
+            if (!leaf && gcw_reads(rt)) {       /* it is not to move away under the reader */
                 size_t have = js_arena_usable_size(rt, ptr);
 
+                if (size <= have && have - size < have / 8)
+                    return ptr;         /* little would be won by a copy */
                 nb = rt->mf.js_malloc(rt->malloc_state.opaque, sizeof(JSMallocBlockHeader) + size);
                 if (!nb)
                     return NULL;
@@ -5922,9 +5962,10 @@ static inline __attribute__((always_inline)) void *js_arena_realloc(JSRuntime *r
                 nb = rt->mf.js_realloc(rt->malloc_state.opaque, b, sizeof(JSMallocBlockHeader) + size);
                 if (!nb)
                     return NULL;
-                js_huge_drop(rt, b);    /* only its entry: no walk is on */
+                if (!leaf)
+                    js_huge_drop(rt, b);        /* only its entry: no walk is on */
             }
-            if (JS_LISTED(&rt->arena_state, size))
+            if (!leaf && JS_LISTED(&rt->arena_state, size))
                 js_huge_add(&rt->arena_state, nb, sizeof(JSMallocBlockHeader) + size);
             js_heap_note(nb, sizeof(JSMallocBlockHeader) + size);
             nb->u.block_idx = JS_ARENA_FREE_NIL;
@@ -7114,6 +7155,7 @@ static JSString *js_alloc_string_rt(JSRuntime *rt, int max_len, int is_wide_char
     str = js_malloc_rt(rt, sizeof(JSString) + (max_len << is_wide_char) + 1 - is_wide_char);
     if (unlikely(!str))
         return NULL;
+    js_leaf(rt, str, max_len);
     JS_REF_COUNT(str) = 1;
     str->is_wide_char = is_wide_char;
     str->len = max_len;
@@ -11881,6 +11923,7 @@ static no_inline int string_buffer_widen(StringBuffer *s, int size)
     str = js_realloc(s->ctx, s->str, sizeof(JSString) + (size << 1));
     if (!str)
         return string_buffer_set_error(s);
+    js_leaf(s->ctx->rt, str, size);
     for(i = s->len; i-- > 0;) {
         str16(str)[i] = str8(str)[i];
     }
@@ -11911,6 +11954,7 @@ static no_inline int string_buffer_realloc(StringBuffer *s, int new_len, int c)
     new_str = js_realloc(s->ctx, s->str, new_size_bytes);
     if (!new_str)
         return string_buffer_set_error(s);
+    js_leaf(s->ctx->rt, new_str, new_size_bytes);
     s->size = new_size;
     s->str = new_str;
     return 0;
@@ -137617,6 +137661,7 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
             opaque = s;
 #else
             abuf->data = js_mallocz_rt(rt, max_int(len, 1));
+            js_leaf(rt, abuf->data, len);
 #endif
         }
         if (unlikely(!abuf->data)) {
@@ -138214,6 +138259,10 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
         data = js_buffer_realloc(ctx->rt, abuf->realloc_func, abuf->opaque, abuf->data, max_int(len, 1));
         if (!data)
             return js_throw_no_buffer_memory(ctx);
+#if !QJS_EMBED
+        if (abuf->realloc_func == js_array_buffer_realloc)
+            js_leaf(ctx->rt, data, len);
+#endif
         if (len > abuf->byte_length)
             memset(&data[abuf->byte_length], 0, len - abuf->byte_length);
 #if QJS_EMBED
