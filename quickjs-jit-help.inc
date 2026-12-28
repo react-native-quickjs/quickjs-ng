@@ -22,6 +22,10 @@ static inline __attribute__((always_inline)) JSValue jit_out(JSContext *ctx, JSV
     return v;
 }
 
+/* The address is held as it is from here to where it is used next, and is not worked out again from a tagged value. So a collection during an
+   allocation in between finds it on the native stack (ss_scan) and leaves the block alone. */
+#define JIT_HOLD(p) __asm__ volatile ("" : "+r"(p))
+
 /* A text that was just made and that nothing names yet: it goes on the list of the values that only registers may name, without being counted up and
    down before. It is short, so nothing has to be done for its size. */
 static inline __attribute__((always_inline)) JSValue jit_out_text(JSContext *ctx, JSString *q)
@@ -1099,6 +1103,7 @@ static JSValue jh_substr(JSContext *ctx, JSValue callee, JSValue this_obj, JSVal
     p = JS_VALUE_GET_STRING(this_obj);
     n = b - a;
     if (likely(!p->is_wide_char && n > 2 && n != (int)p->len && n <= JS_STRING_SLICE_LEN_MAX)) {
+        JIT_HOLD(p);
         q = js_alloc_string(ctx, n, 0);
         if (unlikely(q == NULL))
             return JS_EXCEPTION;
@@ -1841,7 +1846,7 @@ static JSValue jit_pair_note(JSRuntime *rt, JSJitPair *e, JSString *a, JSString 
     return r;
 }
 
-static JSValue jh_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
+static __attribute__((noinline)) JSValue jit_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
 {
     JSValue r;
     double x, y;
@@ -1890,6 +1895,31 @@ static JSValue jh_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
     e = js_regvm_binary(ctx, (int)sub, a, b, &r);
     JIT_LEAVE(ctx);
     return unlikely(e) ? JS_EXCEPTION : jit_out(ctx, r);
+}
+
+/* Mostly it joins two short texts, which needs nothing of the above. Two names are left to it: their join may be known already. */
+static JSValue jh_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
+{
+    if (likely(sub == REG_BIN_ADD && JS_VALUE_GET_TAG(a) == JS_TAG_STRING && JS_VALUE_GET_TAG(b) == JS_TAG_STRING)) {
+        JSString *p = JS_VALUE_GET_STRING(a), *q = JS_VALUE_GET_STRING(b), *r;
+        uint32_t n = p->len, m = q->len;
+
+        if (likely(!p->is_wide_char && !q->is_wide_char && n - 1 < JIT_GROW_MIN - 1 && m - 1 < 255 &&
+                   (p->atom_type != JS_ATOM_TYPE_STRING || q->atom_type != JS_ATOM_TYPE_STRING))) {
+            const uint8_t *c = str8(p), *d = str8(q);
+
+            JIT_HOLD(c);
+            JIT_HOLD(d);
+            r = js_alloc_string(ctx, (int)(n + m), 0);
+            if (unlikely(r == NULL))
+                return JS_EXCEPTION;
+            js_copy_short(str8(r), c, n);
+            js_copy_short(str8(r) + n, d, m);
+            str8(r)[n + m] = '\0';
+            return jit_out_text(ctx, r);
+        }
+    }
+    return jit_binary(ctx, a, b, sub);
 }
 
 static inline JSAtom jit_key_atom(JSContext *ctx, JSValue k);
