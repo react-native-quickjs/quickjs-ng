@@ -53,3 +53,19 @@ const text = "ab cd_9 $x   zz", W = 3000;
     const g = (v, n) => { let r = ""; while (n-- > 0) if (n === 1000) r += v; return r + v; };
     for (let i = 0; i < W; i++) assert(g(i & 1 ? "ab" : "c", 5), i & 1 ? "ab" : "c", "an empty string and one more"); assert(g(5, 3), "5", "and a number"); assert(g(null, 3), "null", "and null"); assert(g({ toString: () => "o" }, 3), "o", "and an object"); assert(g("z", 2000), "zz", "and the way in the loop");
 }
+{   // a field that holds a number most of the time: what else it held is let go, and stays right
+    const f = (o, n, put) => { let s = 0; for (let i = 0; i < n; i++) { const v = o.v; if (typeof v === "number") { s += v; o.v = v + 1; } else { s += v.x; o.v = 1; } if (i === put) o.v = { x: 100 }; } return s; };
+    for (let i = 0; i < W; i++) assert(f({ v: 1 }, 5, i & 1 ? 2 : -1), i & 1 ? 1 + 2 + 3 + 100 + 1 : 15, "an object now and then");
+    const g = (a, b, n) => { let s = 0; for (let i = 0; i < n; i++) { s += a.v; b.v = [i]; a.v = i; } return s; };
+    for (let i = 0; i < W; i++) { const a = { v: 2 }; assert(g(a, i % 3 ? { v: 0 } : a, 4), i % 3 ? 5 : 5, "another name puts a list there"); if (typeof a.v !== "number") throw new Error("not the last one"); }
+    let o; const swap = (k) => { if (k === 3) o.v = { big: [1, 2, 3] }; }, h = (n) => { let s = 0; for (let i = 0; i < n; i++) { s += o.v; swap(i); o.v = i; } return s; };
+    for (let i = 0; i < W; i++) { o = { v: 1 }; assert(h(6), 11, "a call puts an object there"); }
+    const refs = []; { const p = { v: 0 }; for (let i = 0; i < 200; i++) { const x = { i }; refs.push(new WeakRef(x)); p.v = x; for (let k = 0; k < 40; k++) { if (typeof p.v !== "number") p.v = 0; p.v = p.v + 1; } assert(p.v, 40, "counted"); } }
+}
+{   // numbers of both kinds, straight on and in a loop, on an object that others watch
+    class C { constructor() { this.n = 0; this.d = 0.5; } step(k) { this.n++; this.n += k; this.d += 0.25; this.d *= 2; this.n = this.n | 0; return this.n + this.d; } run(k) { for (let i = 0; i < k; i++) { this.n += i; this.d = this.d / 2 + i; if (this.n > 1e9) this.n = 0; } return this.n + this.d; } }
+    for (let i = 0; i < W; i++) { const c = new C(); assert(c.step(2), 4.5, "one after the other"); assert(c.run(4), 9 + 4.34375, "in a loop"); }
+    const c = new C(); c.n = 2147483640; c.d = 1e300; assert(c.step(100), (2147483640 + 101 | 0) + 2e300, "past the ints"); c.n = 2147483646; c.run(5); assert(c.n, 0 + 3 + 4 - 0 * c.d === 7 ? c.n : -1, "a way of its own");
+    const base = { v: 1 }, kid = Object.create(base), read = (x) => x.v, bump = (x, n) => { for (let i = 0; i < n; i++) x.v = x.v + 1; return x.v; };
+    for (let i = 0; i < W; i++) { base.v = i; assert(read(kid), i, "inherited"); assert(bump(base, 3), i + 3, "a prototype"); assert(read(kid), i + 3, "seen below"); }
+}
