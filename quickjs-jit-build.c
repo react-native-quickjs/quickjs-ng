@@ -3681,6 +3681,19 @@ static uint32_t prim_num(JB *jb, uint32_t n, int loose)
     return jb_check(jb, J_TO_NUM, R_F64, JT_NUM, n, JN_NONE, (uint32_t)loose, JX_TYPE);
 }
 
+/* a ** b of two constants, when the result is a whole number that a double holds: `2 ** 32`. JN_NONE: any other. */
+static uint32_t whole_power(JB *jb, uint32_t a, uint32_t b)
+{
+    double x, y, r = 1;
+
+    if (!is_f64c(jb, a, &x) || !is_f64c(jb, b, &y) || !(y >= 0 && y <= 53) || y != (int)y || !(fabs(x) <= 4294967296.0) || x != (double)(int64_t)x)
+        return JN_NONE;
+    for (; y > 0; y--)
+        if (fabs(r *= x) > 9007199254740992.0)
+            return JN_NONE;
+    return r == (int32_t)r && !(r == 0 && signbit(r)) ? jb_i32(jb, (int32_t)r) : jb_f64(jb, r);
+}
+
 /* `first`: nothing of this instruction has run yet, so a check may leave the code. */
 static uint32_t arith(JB *jb, int sub, uint32_t a, uint32_t b)
 {
@@ -3750,8 +3763,14 @@ static uint32_t arith(JB *jb, int sub, uint32_t a, uint32_t b)
         if (ints)
             return jb_check(jb, J_IMOD, R_I32, JT_INT, jb_int(jb, a), jb_int(jb, b), 0, JX_OVERFLOW);
         return jb_fcall2(jb, JH_FMOD, jb_dbl(jb, a), jb_dbl(jb, b));
-    case REG_BIN_POW:
-        return jb_fcall2(jb, JH_POW, jb_dbl(jb, a), jb_dbl(jb, b));
+    case REG_BIN_POW: {
+        uint32_t r;
+
+        a = jb_dbl(jb, a);
+        b = jb_dbl(jb, b);
+        r = whole_power(jb, a, b);
+        return r != JN_NONE ? r : jb_fcall2(jb, JH_POW, a, b);
+    }
     case REG_BIN_AND: case REG_BIN_OR: case REG_BIN_XOR: case REG_BIN_SHL: case REG_BIN_SAR: case REG_BIN_SHR: {
         int op = sub == REG_BIN_AND ? J_IAND : sub == REG_BIN_OR ? J_IOR : sub == REG_BIN_XOR ? J_IXOR :
                  sub == REG_BIN_SHL ? J_ISHL : sub == REG_BIN_SAR ? J_ISAR : J_ISHR;
