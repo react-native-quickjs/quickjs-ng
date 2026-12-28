@@ -64969,6 +64969,29 @@ static void drop_stop(JSParseState *s, int at, size_t from)
         memset(bc->buf + at, OP_nop, 11);
 }
 
+static void drop_stop_at(JSParseState *s, int at)
+{
+    DynBuf *bc = &s->cur_func->byte_code;
+
+    if (at >= 0 && !dbuf_error(bc))
+        memset(bc->buf + at, OP_nop, 11);
+}
+
+/* `at`: the stop at the start of a loop that ends here. It is for a loop that would have no other, like `while (true) {}`. */
+static void drop_loop_stop(JSParseState *s, int at)
+{
+    const DynBuf *bc = &s->cur_func->byte_code;
+
+    if (at < 0 || dbuf_error(bc))
+        return;
+    for (size_t pos = at + 11; pos < bc->size; pos += opcode_info[bc->buf[pos]].size) {
+        if (bc->buf[pos] == OP_debug_stmt && bc->buf[pos + 1] < JS_LOOP_HEAD_KIND && bc->buf[pos + 1] != JS_MARK_FAR) {
+            drop_stop_at(s, at);
+            return;
+        }
+    }
+}
+
 /* before the expression that starts with the present token */
 #define JS_STOP_HERE(s) emit_stop(s, 0, (s)->token.line_num, (s)->token.col_num)
 #define JS_STOP_AT_EXPR(s, at) move_stop(s, at, (s)->expr_line, (s)->expr_col)
@@ -64977,6 +65000,9 @@ static void drop_stop(JSParseState *s, int at, size_t from)
 #define JS_EXPR_AT(s, line, col) ((void)((s)->expr_line = (line), (s)->expr_col = (col), (s)->expr_comma = false))
 #define JS_STOP_AT_END(s, at) move_stop(s, at, (s)->last_end_line, (s)->last_end_col)
 #define JS_DROP_STOP(s, at, from) drop_stop(s, at, from)
+#define JS_DROP_STOP_AT(s, at) drop_stop_at(s, at)
+#define JS_STOP_LOOP(s, line, col) emit_stop(s, 0, line, col)
+#define JS_DROP_LOOP(s, at) drop_loop_stop(s, at)
 #define JS_STOP_CALL(s, line, col) emit_stop(s, JS_DEBUG_TRACE_CALL, line, col)
 #define JS_STOP_SUSPEND(s, line, col) emit_stop(s, JS_MARK_SUSPEND, line, col)
 /* the scope that was made last starts before the present token */
@@ -64994,6 +65020,9 @@ static void drop_stop(JSParseState *s, int at, size_t from)
 #define JS_STOP_AT_END(s, at) ((void)(at))
 #define JS_EXPR_AT(s, line, col) ((void)0)
 #define JS_DROP_STOP(s, at, from) ((void)(at), (void)(from))
+#define JS_DROP_STOP_AT(s, at) ((void)(at))
+#define JS_STOP_LOOP(s, line, col) (-1)
+#define JS_DROP_LOOP(s, at) ((void)(at))
 #define JS_STOP_CALL(s, line, col) ((void)0)
 #define JS_STOP_SUSPEND(s, line, col) ((void)0)
 #define COVER_ON(s) false
@@ -72805,6 +72834,9 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
 
             push_break_entry(s->cur_func, &break_entry,
                              label_name, label_break, label_cont, 0);
+#if JS_ENABLE_DEBUGGER
+            const int at_line = s->token.line_num, at_col = s->token.col_num;
+#endif
 
             if (next_token(s))
                 goto fail;
@@ -72812,6 +72844,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             set_eval_ret_undefined(s);
 
             emit_label(s, label_cont);
+            const int loop = JS_STOP_LOOP(s, at_line, at_col);
             stop = JS_STOP_HERE(s);
             const size_t cond = s->cur_func->byte_code.size;
             if (js_parse_expr_paren(s))
@@ -72825,6 +72858,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 goto fail;
             COVER_END(s, part);
             emit_goto(s, OP_goto, label_cont);
+            JS_DROP_LOOP(s, loop);
 
             emit_label(s, label_break);
             rest = cover_rest(s, order);
@@ -72845,10 +72879,14 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             push_break_entry(s->cur_func, &break_entry,
                              label_name, label_break, label_cont, 0);
 
+#if JS_ENABLE_DEBUGGER
+            const int at_line = s->token.line_num, at_col = s->token.col_num;
+#endif
             if (next_token(s))
                 goto fail;
 
             emit_label(s, label1);
+            const int loop = JS_STOP_LOOP(s, at_line, at_col);
 
             set_eval_ret_undefined(s);
 
@@ -72874,6 +72912,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                     goto fail;
             }
             emit_goto(s, OP_if_true, label1);
+            JS_DROP_LOOP(s, loop);
 
             emit_label(s, label_break);
             COVER_COUNT(s, rest);
@@ -73050,11 +73089,17 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             pos_body = s->cur_func->byte_code.size;
             s->cur_func->source_loc_pos = -1;
             emit_label(s, label_body);
+            /* with a test there is a place already */
+            const int loop = label_test == label_body ? JS_STOP_LOOP(s, source_line_num, source_col_num) : -1;
             part = COVER_NEW(s);
             COVER_COUNT(s, part);
             if (js_parse_statement(s))
                 goto fail;
             COVER_END(s, part);
+            if (label_cont == label_test)
+                JS_DROP_LOOP(s, loop);
+            else if (loop >= 0)
+                JS_DROP_STOP_AT(s, loop); /* the expression that ends each turn has a place */
             rest = cover_rest(s, order);
 
             /* close the closures before the next iteration */

@@ -990,6 +990,13 @@ TEST_F(CDPWaitTest, AStepInAnAsyncFunctionOutlivesAnotherPause) {
   EXPECT_EQ(pauses(), 4);  // debugger, the await, the other debugger, the return
 }
 
+TEST_F(CDPWaitTest, ALoopWithoutAStatementHasAPlaceToStop) {
+  send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"empty.js","lineNumber":1}})J");
+  run("function f() {\n  while (true) {}\n}\n0", "empty.js");
+  const std::string r = find(R"J("resolvedBreakpoints")J");
+  EXPECT_NE(r.find(R"J("lineNumber":1,"columnNumber":2)J"), std::string::npos) << r;
+}
+
 TEST_F(CDPWaitTest, AScriptBehindTheLineOfABreakpointDoesNotGetIt) {
   send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"far.js","lineNumber":2}})J");
   JSEvalOptions opt = {JS_EVAL_OPTIONS_VERSION, JS_EVAL_TYPE_GLOBAL, "far.js", 16};
