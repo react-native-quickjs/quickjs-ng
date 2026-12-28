@@ -100,6 +100,7 @@ enum {
     JF_TYPE = 128,      /* a value had another type than expected */
 };
 /* At a conditional branch the byte at its address (JF_RAN) and the next one say which way it went. */
+#define JJ_LEN_NAME 254             /* ... the property `length` of any other object, as noted in the JJAcc there; typed arrays of several classes too */
 #define JJ_LEN_TA 2                  /* the kinds of get_length: 0 an array, 1 a string, from 2 on the typed array classes */
 #define JF_BR_TAKEN(fb, pc)  ((fb)[pc] & JF_RAN)       /* a compare keeps the kinds of its operands in the other bits */
 #define JF_BR_NEXT(fb, pc)   ((fb)[(pc) + 1])
@@ -207,6 +208,7 @@ enum {
 enum { NK_NONE, NK_GENERIC, NK_GENERIC_MAGIC, NK_FUNC, NK_FUNC_MAGIC, NK_GETTER, NK_GETTER_MAGIC, NK_CLASS,
        NK_SETTER, NK_SETTER_MAGIC, NK_NEW, NK_NEW_MAGIC,          /* the last two: called by `new`, with the function as new.target */
        NK_VIEWLEN, /* of a getter: the bytes of a DataView that has some */
+       NK_TALEN,   /* of a getter: the length of a typed array; from bit 8 its class, counted from cls_ta_first */
        NK_FAST,    /* a host function, through an entry with C types if the values have them; from bit 16 its number in JJInput.fasts */
        NK_FIELD };                   /* not called: it reads a field, JJPicWay.field. Bits 8 to 15: what the field holds, TA_*, or TA_NONE for a byte that
                                         is a boolean */

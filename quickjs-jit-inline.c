@@ -822,7 +822,7 @@ static uint32_t native_call(JB *jb, uint32_t nat, uint32_t callee, uint32_t this
 
     if (n < argc)
         n = argc;
-    if (kind == NK_NONE || kind == NK_FIELD || kind == NK_VIEWLEN || n > JJ_MAX_CALL_ARGS)
+    if (kind == NK_NONE || kind == NK_FIELD || kind == NK_VIEWLEN || kind == NK_TALEN || n > JJ_MAX_CALL_ARGS)
         return JN_NONE;
     a[0] = callee;
     a[1] = kind == NK_FUNC || kind == NK_FUNC_MAGIC ? jb_undef(jb) : kind == NK_NEW || kind == NK_NEW_MAGIC ? callee : thisv;     /* one that may be called with `new` is not given `this` */
@@ -1067,11 +1067,17 @@ static uint32_t getter_value(JB *jb, const JJPicWay *w, uint32_t o)
         return jb->dead ? o : r;
     }
 
+    if ((w->nat & 0xff) == NK_TALEN && !jb->effect && !(jb->inst->fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE))) {
+        /* one that has lost its buffer has the length 0 */
+        jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o, JN_NONE, (uint32_t)jb->g->lay->cls_ta_first + (w->nat >> 8 & 0xff), JX_SHAPE);
+        return jb->dead ? o : jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0);
+    }
+
     /* an instruction that does more than this read cannot be gone on with behind the getter's own exits */
     if (bc != NULL && callee_of(jb, bc, &t) && jb->nextra == 0 &&
         (op == ROP_get_field || op == ROP_get_field_own || op == ROP_get_field2 || op == ROP_get_field2_own || op == ROP_get_local_field ||
          op == ROP_get_local_field_0 || op == ROP_get_local_field_1 || op == ROP_get_local_field_2 || op == ROP_get_local_field_3 ||
-         op == ROP_super_get || op == ROP_get_element || op == ROP_get_arg_field || op == ROP_get_this_field || op == ROP_get_this_field2))
+         op == ROP_super_get || op == ROP_get_element || op == ROP_get_length || op == ROP_get_arg_field || op == ROP_get_this_field || op == ROP_get_this_field2))
         return call_target(jb, &t, jb_obj(jb, f), o, NULL, 0, jb->ins->v[0], 0);
     if ((r = native_call(jb, w->nat, f, o, NULL, 0)) != JN_NONE)
         return r;
