@@ -920,6 +920,10 @@ JS_EXTERN bool JS_HasPendingGC(JSRuntime *rt);
 /* Runs the collection that was noted, if there is one. Must be called with an
    empty JS stack: not from a function that JS called. */
 JS_EXTERN void JS_RunPendingGC(JSRuntime *rt);
+/* For a host that keeps an object without a reference until its finalizer has
+   run. In a finalizer: whether the other object still has its data. Anywhere
+   else: whether the object can be used; one that waits to be freed cannot
+   (JS_SetGCPieces), although its finalizer has not run yet. */
 JS_EXTERN bool JS_IsLiveObject(JSRuntime *rt, JSValueConst obj);
 
 JS_EXTERN JSContext *JS_NewContext(JSRuntime *rt);

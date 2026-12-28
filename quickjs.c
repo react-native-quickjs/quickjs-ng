@@ -19212,6 +19212,8 @@ bool JS_IsLiveObject(JSRuntime *rt, JSValueConst obj)
     if (!JS_IsObject(obj))
         return false;
     p = JS_VALUE_GET_OBJ(obj);
+    if (rt->gc_phase == JS_GC_PHASE_NONE)       /* the host is about to use it */
+        return !p->free_mark && !gcp_gone(rt, p);
     return !p->free_mark && !gcw_condemned(rt, p);
 }
 
@@ -139277,6 +139279,12 @@ int JS_AddIntrinsicWeakRef(JSContext *ctx)
     return 0;
 }
 
+/* Whether `p` is garbage that waits to be freed: the program must not get it any more. While it can still be saved from that, it is. */
+static bool js_weak_gone(JSRuntime *rt, const void *p)
+{
+    return (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_GC_MARK(p)) || gcp_gone(rt, p);
+}
+
 static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord *first_weak_ref)
 {
     JSWeakRefRecord *wr, *wr_next;
@@ -139333,22 +139341,17 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord *first_weak_ref)
             break;
         case JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY: {
             fre = wr->u.fin_rec_entry;
-            /**
-             * During the GC sweep phase the held object might be
-             * collected first (free_mark set). Also skip if the
-             * callback or held value are part of a cycle being
-             * collected (header.mark is set for objects on
-             * tmp_obj_list during gc_free_cycles).
-             */
-            bool enqueue = !rt->in_free;
+            /* The registry may be garbage although the target lived until now, or be freed already (free_mark): then there is no job, for what it names
+               goes, too. */
+            bool enqueue = !rt->in_free && !js_weak_gone(rt, &fre->ctx->header);
             if (enqueue && JS_IsObject(fre->held_val)) {
                 JSObject *p = JS_VALUE_GET_OBJ(fre->held_val);
-                if (p->free_mark || JS_GC_MARK(p) || gcw_condemned(rt, p))
+                if (p->free_mark || js_weak_gone(rt, p))
                     enqueue = false;
             }
             if (enqueue && JS_IsObject(fre->cb)) {
                 JSObject *p = JS_VALUE_GET_OBJ(fre->cb);
-                if (p->free_mark || JS_GC_MARK(p) || gcw_condemned(rt, p))
+                if (p->free_mark || js_weak_gone(rt, p))
                     enqueue = false;
             }
             if (enqueue) {
