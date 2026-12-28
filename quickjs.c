@@ -6963,6 +6963,7 @@ static inline JSShapeProperty *get_shape_prop(JSShape *sh);
    had no time to drop them: a count that lets the nursery fill up is tried, and kept when clearly fewer survive then. Waiting longer costs
    cache misses, so without that effect the count goes back. */
 #define JS_DRC_LIM_LONG 65536
+#define JS_DRC_LIM_PIECES 131072 /* while the collector works in pieces: looking at each of what is parked takes time in one stop */
 #define JS_DRC_LIM_LOOK 8       /* collections that are looked at together */
 static void drc_pace_look(JSRuntime *rt, uint32_t made, uint32_t surv)
 {
@@ -17398,10 +17399,22 @@ static void js_drc_rearm_malloc_mark(JSRuntime *rt)
     if (JS_RELAXED_LOAD(y_norec_g)) rt->drc_malloc_mark = (size_t)-1;
 }
 
+/* Whether a reconcile that only the count of what is parked asks for can wait until the nursery is full, when the work is done in pieces: it empties the
+   nursery, and what had no time to die there is made old, counted, and freed one by one. How much memory may wait is bounded by drc_malloc_mark. */
+static no_inline bool js_drc_early(JSRuntime *rt)
+{
+    uint32_t n = rt->zct_len + rt->zct_nobj;
+
+    if (!rt->gcp.on || rt->nursery == NULL || rt->zct_limit == 0 || n > JS_DRC_LIM_PIECES || rt->malloc_state.malloc_size >= rt->drc_malloc_mark)
+        return false;
+    rt->zct_limit = n + 1024;
+    return true;
+}
+
 static inline void js_drc_safepoint(JSRuntime *rt)
 {
     if (unlikely(!rt->drc_in_reconcile &&
-                 rt->zct_len + rt->zct_nobj > rt->zct_limit))
+                 rt->zct_len + rt->zct_nobj > rt->zct_limit) && !js_drc_early(rt))
         js_drc_reconcile(rt);
 }
 
@@ -40411,7 +40424,8 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_interrupt_slow(REGVM_
 #if QJS_DRC
 static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_safepoint_slow(REGVM_ARGS)
 {
-    js_drc_reconcile(ctx->rt);
+    if (!js_drc_early(ctx->rt))
+        js_drc_reconcile(ctx->rt);
     __attribute__((musttail)) return REGVM_GO(ip, fr, f, ctx, regvm_k);
 }
 #endif
