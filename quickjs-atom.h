@@ -164,7 +164,7 @@ DEF(from, "from")
 DEF(fromAsync, "fromAsync")
 DEF(meta, "meta")
 DEF(_default_, "*default*")
-DEF(_star_, "*")
+DEF(_star_, "*") /* a namespace, where the name of a variable is expected. A private name: a program can export and import under the name "*" */
 DEF(Module, "Module")
 DEF(then, "then")
 DEF(resolve, "resolve")
