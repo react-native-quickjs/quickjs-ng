@@ -1428,6 +1428,8 @@ static uint32_t call_seen(JB *jb, const JJCall *cf, uint32_t callee, uint32_t th
             return call_target(jb, &k1, callee, thisv, args, argc, dst, 0);
         return window_call(jb, generic, callee, thisv, args, argc);
     }
+    if (kbc != NULL && !ctor)
+        return call_target(jb, &cf->t[i], callee, thisv, args, argc, dst, 0);   /* no check that could have failed */
     if (cf == NULL || cf->n == 0) {
         if (fb == 0 && cf != NULL && !(fn->flags & JFN_AOT)) {
             jb_exit(jb, JX_COLD);
