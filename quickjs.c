@@ -60938,6 +60938,26 @@ static JSValue js_regvm_resume_coroutine(JSContext *ctx, JSAsyncFunctionState *s
 }
 #endif
 
+/* An async generator that stands at an `await` hands over at once what comes of it: a `yield` waits for its value first. Then it stands at that
+   `yield` with the value, without having run. */
+static inline bool js_await_then_yield(JSAsyncFunctionState *s)
+{
+#if QJS_REGVM
+    JSStackFrame *sf = &s->frame;
+    uint8_t *ip = sf->cur_pc;
+
+    if (ip != NULL && *ip == ROP_await && ip[5] == ROP_yield && regvm_ld_u16(ip + 3) == regvm_ld_u16(ip + 6)
+#if QJS_AOT
+        && JS_VALUE_GET_OBJ(sf->cur_func)->u.func.function_bytecode->aot_fn == NULL
+#endif
+        ) {
+        sf->cur_pc = ip + 5;
+        return true;
+    }
+#endif
+    return false;
+}
+
 static JSValue async_func_resume(JSContext *ctx, JSAsyncFunctionState *s)
 {
     JSValue func_obj;
@@ -61015,6 +61035,7 @@ static void js_generator_mark(JSRuntime *rt, JSValueConst val,
 #if QJS_JIT
 static int js_jit_gen_step(JSContext *ctx, JSGeneratorData *s, JSValueConst sent, JSValue *pv);
 static int js_jit_async_step(JSContext *ctx, JSAsyncFunctionState *s, JSValue *pv);
+static int js_jit_async_gen_step(JSContext *ctx, JSAsyncFunctionState *s, bool start, JSValue *pv);
 #endif
 
 /* The generator ran and gave `func_ret`: what it yielded or returned, and in `pdone` whether that was the end (2: a result object of `yield*`). */
@@ -62036,12 +62057,18 @@ static void js_async_generator_resume_next(JSContext *ctx,
     JSValue func_ret, value;
 
     for(;;) {
+        bool start = s->state == JS_ASYNC_GENERATOR_STATE_SUSPENDED_START;
+
         if (list_empty(&s->queue))
             break;
         next = list_entry(s->queue.next, JSAsyncGeneratorRequest, link);
         switch(s->state) {
         case JS_ASYNC_GENERATOR_STATE_EXECUTING:
             /* only happens when restarting execution after await() */
+            if (!s->func_state.throw_flag && js_await_then_yield(&s->func_state)) {
+                func_ret = js_int32(FUNC_RET_YIELD);
+                goto ran;
+            }
             goto resume_exec;
         case JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN:
             goto done;
@@ -62087,7 +62114,21 @@ static void js_async_generator_resume_next(JSContext *ctx,
             }
             s->state = JS_ASYNC_GENERATOR_STATE_EXECUTING;
         resume_exec:
+#if QJS_JIT
+            if (ctx->rt->jit != NULL && !s->func_state.throw_flag && !JS_QUIET(ctx->rt)) {
+                int k = js_jit_async_gen_step(ctx, &s->func_state, start, &func_ret);
+
+                if (k == 1) {
+                    s->func_state.frame.cur_sp[-1] = js_dup(func_ret);
+                    func_ret = js_int32(*s->func_state.frame.cur_pc == ROP_await ? FUNC_RET_AWAIT : FUNC_RET_YIELD);
+                }
+                if (k != 0)
+                    goto ran;
+            }
+#endif
             func_ret = async_func_resume(ctx, &s->func_state);
+        ran:
+            start = false;
             if (JS_IsException(func_ret)) {
                 value = JS_GetException(ctx);
                 js_async_generator_complete(ctx, s);

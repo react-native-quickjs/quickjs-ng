@@ -1799,6 +1799,30 @@ static int js_jit_async_step(JSContext *ctx, JSAsyncFunctionState *s, JSValue *p
     return jit_co_run(ctx, s, co, sent, pv, 0) ? 1 : 2;
 }
 
+/* The same for an async generator, which stands at a `yield` or an `await`, or with `start` where its body begins. */
+static int js_jit_async_gen_step(JSContext *ctx, JSAsyncFunctionState *s, bool start, JSValue *pv)
+{
+    JSStackFrame *sf = &s->frame;
+    const uint8_t *ip = sf->cur_pc;
+    const int yields = !start && ip != NULL && *ip == ROP_yield;
+    JSValue sent = JS_UNDEFINED;
+    JSJitCode *co;
+
+    if (ip == NULL || (!start && !yields && *ip != ROP_await) || (yields && JS_VALUE_GET_INT(sf->cur_sp[-1]) != GEN_MAGIC_NEXT))
+        return 0;
+    co = jit_co_code(ctx, sf, start);
+    if (co == NULL || co->pc == 0)
+        return 0;
+    if (!start) {
+        if (yields)
+            sf->cur_sp[-1] = JS_UNDEFINED;
+        sent = sf->cur_sp[-1 - yields];
+        sf->cur_sp[-1 - yields] = JS_UNDEFINED;
+        REG_ADOPT(ctx->rt, sent);
+    }
+    return jit_co_run(ctx, s, co, sent, pv, start) ? 1 : 2;
+}
+
 /* Call a function that has code of its own for any caller; `js`: a JS function makes the call. The result is borrowed. */
 static JSValue js_jit_call(JSContext *ctx, JSObject *fn, JSValue this_obj, JSValue *argv, int argc, int js)
 {
