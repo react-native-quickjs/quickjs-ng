@@ -416,9 +416,25 @@ static JSValue jh_spread(JSContext *ctx, JSValue it, uint64_t more)
 
 static JSValue jh_call(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n)
 {
+    JSRuntime *rt = ctx->rt;
+    JSFunctionBytecode *b;
     JSValue r;
     JIT_ENTER_W(ctx, w, n, 2, callee, this_obj);
 
+    /* a function with code that compiled code does not enter itself, as it counts its arguments (jit_any) */
+    if (JS_VALUE_GET_TAG(callee) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(callee)->class_id == JS_CLASS_BYTECODE_FUNCTION &&
+        (b = JS_VALUE_GET_OBJ(callee)->u.func.function_bytecode)->jit_opt != NULL && !b->jit->ctor && n >= b->arg_count &&
+        likely(ctx->interrupt_counter > 1) && !js_jit_deep(rt)) {
+        JSJitAct a;
+
+        ctx->interrupt_counter--;
+        a.argc = (int)n;
+        a.argv = w;
+        regvm_light_seal(rt, rt->regvm_cur);
+        r = jit_enter(b->realm, b->jit_opt, JS_VALUE_GET_OBJ(callee), this_obj, w, NULL, &a, 1);
+        JIT_LEAVE(ctx);
+        return r;
+    }
     r = jit_call(ctx, callee, this_obj, w, (int)n);
     JIT_LEAVE(ctx);
     return jit_out(ctx, r);
