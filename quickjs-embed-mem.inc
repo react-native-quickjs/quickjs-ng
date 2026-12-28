@@ -24,6 +24,9 @@ struct QJSStore {
 };
 #define JS_STORE_HEAD ((sizeof(QJSStore) + 63) & ~(size_t)63)
 
+/* The bytes that a runtime keeps of each size. */
+#define JS_STORES_KEPT_BYTES (JS_ARENA_LARGE_BLOCKS_ONLY ? 0 : 96 * 1024)
+
 static uint8_t js_no_bytes[16]; /* the memory of a buffer over a store without any: NULL would mean that the buffer is detached */
 
 static QJSStore *js_store_new(QJSStore *s, void *data, size_t len, size_t max_len, bool resizable, bool shared)
@@ -39,15 +42,61 @@ static QJSStore *js_store_new(QJSStore *s, void *data, size_t len, size_t max_le
     return s;
 }
 
+/* Which of the kept sizes, steps of 64 bytes, has room for `size` bytes. */
+static inline size_t js_store_size_of(size_t size)
+{
+    return size == 0 ? 0 : (size - 1) / 64;
+}
+
+/* A buffer lets go of its store. The block of a small one that nobody else has is kept for the next buffer of the runtime. */
+static void js_store_drop(JSRuntime *rt, QJSStore *s)
+{
+    size_t k = js_store_size_of(s->max_len);
+
+    if (k < JS_STORE_KEPT_SIZES && s->data == (uint8_t *)s + JS_STORE_HEAD && s->free_func == NULL && s->realloc_func == NULL && s->sab_free == NULL &&
+        (rt->embed.nstores[k] + 1u) * (JS_STORE_HEAD + (k + 1) * 64) <= JS_STORES_KEPT_BYTES && __atomic_load_n(&s->refs, __ATOMIC_ACQUIRE) == 1) {
+        s->opaque = rt->embed.stores[k];
+        rt->embed.stores[k] = s;
+        rt->embed.nstores[k]++;
+        return;
+    }
+    JS_StoreUnref(s);
+}
+
+static void js_stores_free(JSRuntime *rt)
+{
+    QJSStore *s;
+    int k;
+
+    for (k = 0; k < JS_STORE_KEPT_SIZES; k++) {
+        while ((s = rt->embed.stores[k]) != NULL) {
+            rt->embed.stores[k] = s->opaque;
+            free(s);
+        }
+        rt->embed.nstores[k] = 0;
+    }
+}
+
 /* Zeroed memory for a new buffer, all that it can ever have, so that it never moves. max_len NULL: it keeps its length. */
 static QJSStore *js_store_alloc(JSRuntime *rt, size_t len, const uint64_t *max_len, bool shared)
 {
-    size_t size = max_len != NULL ? *max_len : len;
+    size_t size = max_len != NULL ? *max_len : len, k = js_store_size_of(size);
     QJSStore *s;
 
     if (rt->malloc_state.malloc_size + len > rt->malloc_state.malloc_limit - 1 && !JS_LIMIT_MOVES(rt, len))
         return NULL;
-    s = calloc(1, JS_STORE_HEAD + max_int64(size, 1));
+    if (k < JS_STORE_KEPT_SIZES) {
+        s = rt->embed.stores[k];
+        if (s != NULL) {
+            rt->embed.stores[k] = s->opaque;
+            rt->embed.nstores[k]--;
+            memset(s, 0, JS_STORE_HEAD + (k + 1) * 64);
+        } else {
+            s = calloc(1, JS_STORE_HEAD + (k + 1) * 64);
+        }
+    } else {
+        s = calloc(1, JS_STORE_HEAD + size);
+    }
     return js_store_new(s, (uint8_t *)s + JS_STORE_HEAD, len, size, max_len != NULL, shared);
 }
 

@@ -5802,6 +5802,7 @@ static void js_embed_context_gone(JSContext *ctx);
 static int js_embed_attention(JSContext *ctx);
 static bool js_embed_gc_begin(JSRuntime *rt);
 static void js_embed_gc_end(JSRuntime *rt);
+static void js_stores_free(JSRuntime *rt);
 static void js_cell_dies(QJSWeakCell *cell);
 #endif
 
@@ -8110,6 +8111,9 @@ void JS_FreeRuntime(JSRuntime *rt)
 
     leak &= check_dump_flag(rt, JS_ABORT_ON_LEAKS);
 
+#if QJS_EMBED
+    js_stores_free(rt);
+#endif
     js_arena_free_all(rt);
     /* the regexp backtrack stack this thread keeps between matches: a runtime is freed on its thread, and a thread that ends keeps nothing */
     lre_scratch_release();
@@ -137142,6 +137146,7 @@ static uint8_t *js_buffer_realloc(JSRuntime *rt, JSReallocArrayBufferDataFunc *r
 static QJSStore *js_store_alloc(JSRuntime *rt, size_t len, const uint64_t *max_len, bool shared);
 static void *js_store_realloc(JSRuntime *rt, void *opaque, void *ptr, size_t size);
 static bool js_store_set_length(QJSStore *s, size_t len);
+static void js_store_drop(JSRuntime *rt, QJSStore *s);
 static void js_buffer_count(JSRuntime *rt, int64_t change);
 static void js_buffer_sync(JSRuntime *rt, JSArrayBuffer *abuf);
 
@@ -137405,7 +137410,7 @@ static void js_array_buffer_finalizer(JSRuntime *rt, JSValueConst val)
             js_buffer_count(rt, -(int64_t)abuf->byte_length);
         JS_FreeValueRT(rt, abuf->detach_key);
         if (js_buffer_store(abuf)) {
-            JS_StoreUnref(abuf->opaque);
+            js_store_drop(rt, abuf->opaque);
         } else
 #endif
         if (abuf->shared && rt->sab_funcs.sab_free) {
