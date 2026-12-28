@@ -55,6 +55,8 @@ static __attribute__((constructor)) void gt_start(void)
 
 static void gt_put(const GTStop *s)
 {
+    if (gt_path == NULL)
+        return;                     /* nobody asked for the file */
     if (gt.n == gt.cap) {
         size_t cap = gt.cap ? gt.cap * 2 : 4096;
         GTStop *v = realloc(gt.v, cap * sizeof(*v));

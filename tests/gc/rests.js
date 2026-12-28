@@ -2,7 +2,7 @@
 // garbage is gone within about a second, then there is nothing more to do, and the memory of the process has come down. Then the program goes on, and stops again.
 // gc-run tests/gc/rests.js x 0 with QJS_GC_PIECES=1000, with and without QJS_GC_THREAD=1
 const { idle, heap } = dom, now = () => os.now() / 1000;
-const rss = () => { const f = std.open("/proc/self/statm", "r"), v = f.readAsString().split(" ")[1] * 4096; f.close(); return v; };
+const rss = () => { const f = std.open("/proc/self/statm", "r"); if (!f) return 0; const v = f.readAsString().split(" ")[1] * 4096; f.close(); return v; };
 const MB = 1048576, bad = [];
 const live = [];
 for (let i = 0; i < 30000; i++) live.push({ i, name: "n" + i, list: [i, i + 1] });

@@ -19186,6 +19186,7 @@ static void gc_free_cycles(JSRuntime *rt)
 static int gcw_follow(JSRuntime *rt) { return rt->gcw_wanted ? -1 : 0; }
 void js_gc_let_go(JSRuntime *rt) { }
 #ifdef QJS_GC_TRACE
+/* For tests: without the thread only what the search in pieces does can be asked for. */
 int64_t js_gc_reader_pause(JSRuntime *rt, int op, JSValueConst obj, int at) { return op == 7 ? rt->gcp.phase : op == 8 ? rt->gcp.in_one : op == 9 ? rt->gcl.st_full : -1; }
 #endif
 #endif
@@ -60402,6 +60403,7 @@ JSValue JS_Call(JSContext *ctx, JSValueConst func_obj, JSValueConst this_obj,
 
         if (rt->current_stack_frame == NULL && regvm_light_head(rt->regvm_cur) == NULL && !JS_JIT_BUSY(rt))
             js_drc_safepoint(rt);
+        js_end_job(rt);
         return res;
     }
 #endif

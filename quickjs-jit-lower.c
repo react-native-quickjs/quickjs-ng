@@ -1014,7 +1014,7 @@ static int emit_new_array(L *l, uint32_t n, uint32_t slow)
     const JJLayout *lay = l->lay;
     JAsm *A = &l->A;
     uint32_t *in = jj_inputs(l->g, x), cnt = x->in[1], room = cnt == 2 ? JJ_ARRAY_EMPTY : cnt - 2, cls = 4 + room, k;
-    int64_t ep = (const char *)lay->y_epoch - ((const char *)lay->y_cls + cls * lay->y_cls_size);
+    int64_t ep = (int64_t)((uintptr_t)lay->y_epoch - (uintptr_t)lay->y_cls - cls * lay->y_cls_size);     /* of no use without a nursery */
     int32_t body = 8 + lay->off_arr_body;
     int t[2];
 
@@ -1058,7 +1058,7 @@ static int emit_new_cell(L *l, uint32_t n, uint32_t slow)
     const JJLayout *lay = l->lay;
     JAsm *A = &l->A;
     uint32_t *in = jj_inputs(l->g, x), cls = JJ_CLS_CELL;
-    int64_t ep = (const char *)lay->y_epoch - ((const char *)lay->y_cls + cls * lay->y_cls_size);
+    int64_t ep = (int64_t)((uintptr_t)lay->y_epoch - (uintptr_t)lay->y_cls - cls * lay->y_cls_size);     /* of no use without a nursery */
     int t[2];
 
     if (lay->y_cls == NULL || lay->y_stride[cls] == 0 || ep != (int32_t)ep || !young_regs(l, in, 0, x->in[1], t))
