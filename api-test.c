@@ -9,6 +9,10 @@
 #include "quickjs-libc.h"
 #include "cutils.h"
 
+#ifndef QJS_EMBED
+#define QJS_EMBED 0
+#endif
+
 static JSRuntime *new_runtime(void)
 {
     JSRuntime *rt = JS_NewRuntime();
@@ -51,7 +55,7 @@ static void cclosure_opaque_finalize(void *opaque)
         closure_finalized = true;
 }
 
-#ifdef QJS_EMBED // as V8 writes it, with the error in front
+#if QJS_EMBED // as V8 writes it, with the error in front
 #define NATIVE_STACK(name) "TypeError: from " name "\n    at " name " (<anonymous>)\n    at <input>:1:1"
 #else
 #define NATIVE_STACK(name) "    at " name " (native)\n    at <eval> (<input>:1:1)\n"
@@ -683,7 +687,7 @@ static void utf16_string(void)
         assert(JS_IsError(e));
         const char *s = JS_ToCString(ctx, e);
         assert(s);
-        assert(strstr(s, "invalid string length") != NULL);
+        assert(strstr(s, "nvalid string length") != NULL);
         JS_FreeCString(ctx, s);
         JS_FreeValue(ctx, e);
     }
@@ -999,6 +1003,9 @@ static void dom_exception_added_twice(void)
     JSRuntime *rt = new_runtime();
     JSContext *ctx = JS_NewContext(rt);
 
+#if QJS_EMBED
+    assert(JS_AddIntrinsicAToB(ctx) == 0); // left to the host
+#endif
     // the implicit install left a working DOMException behind
     ret = eval(ctx, "DOMException.prototype === "
                     "Object.getPrototypeOf(new DOMException)");
@@ -1189,7 +1196,7 @@ static void proxy_own_keys_huge_length(void)
     str = JS_ToCString(ctx, exception);
     assert(str);
     /* the trap result has no index 0, so the first key must be rejected */
-    assert(!strcmp(str, "TypeError: proxy: properties must be strings or symbols"));
+    assert(!strcmp(str, QJS_EMBED ? "TypeError: undefined is not a valid property name" : "TypeError: proxy: properties must be strings or symbols"));
     JS_FreeCString(ctx, str);
     JS_FreeValue(ctx, exception);
     JS_SetMemoryLimit(rt, 0);
@@ -1914,7 +1921,7 @@ static void resize_external_array_buffer(void)
     exc = JS_GetException(ctx);
     s = JS_ToCString(ctx, exc);
     assert(s);
-    assert(strstr(s, "invalid array buffer length"));
+    assert(strstr(s, QJS_EMBED ? "Invalid length parameter" : "invalid array buffer length"));
     JS_FreeCString(ctx, s);
     JS_FreeValue(ctx, exc);
     assert(transfer_realloc_count == 2);

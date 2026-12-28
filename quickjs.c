@@ -3999,10 +3999,12 @@ static __exception int js_set_length64(JSContext *ctx, JSValueConst obj,
 static void free_arg_list(JSContext *ctx, JSValue *tab, uint32_t len);
 static JSValue js_pattern_object(JSContext *ctx, JSValueConst val);
 
-/* What a typed array keeps of a number: its bytes can be read, and there V8 has one NaN, without a sign. The NaN of x86's arithmetic has one. */
+/* What a typed array or a DataView keeps of a number: its bytes can be read, and there the NaN of a program has no sign, as in V8. The one of
+   x86's arithmetic, which is the engine's, has one. Compiled code does the same (ja_fstored). Only in a build for hosts:
+   it costs a loop that does little more than store numbers up to half of its time again. */
 static inline double js_stored_nan(double d)
 {
-    return unlikely(d != d) ? (double)NAN : d;
+    return QJS_EMBED && unlikely(d != d) ? (double)NAN : d;
 }
 static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
                                JSValueConst array_arg, uint32_t max);
@@ -139454,7 +139456,7 @@ static JSValue js_dataview_setValue(JSContext *ctx,
             v = u.i;
         } else {
             JSFloat64Union u;
-            u.d = d;
+            u.d = js_stored_nan(d);
             v64 = u.u64;
         }
     }

@@ -1788,6 +1788,20 @@ static const JSCFunctionListEntry qjs_methods[] = {
 static const JSCFunctionListEntry qjs_object =
     JS_OBJECT_DEF("qjs", qjs_methods, countof(qjs_methods), JS_PROP_C_W_E);
 
+#if QJS_EMBED
+/* a build for hosts leaves these to the host */
+static JSValue js_microtask_job(JSContext *ctx, int argc, JSValueConst *argv)
+{
+    return JS_Call(ctx, argv[0], JS_UNDEFINED, 0, NULL);
+}
+static JSValue js_queue_microtask(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (!JS_IsFunction(ctx, argv[0]))
+        return JS_ThrowTypeError(ctx, "not a function");
+    return JS_EnqueueJob(ctx, js_microtask_job, 1, argv) ? JS_EXCEPTION : JS_UNDEFINED;
+}
+#endif
+
 JSContext *JS_NewCustomContext(JSRuntime *rt)
 {
     JSContext *ctx;
@@ -1800,7 +1814,14 @@ JSContext *JS_NewCustomContext(JSRuntime *rt)
         js_init_module_bjson(ctx, "qjs:bjson");
         obj = JS_GetGlobalObject(ctx);
         JS_SetPropertyFunctionList(ctx, obj, &qjs_object, 1);
+#if QJS_EMBED
+        JS_SetPropertyStr(ctx, obj, "queueMicrotask", JS_NewCFunction(ctx, js_queue_microtask, "queueMicrotask", 1));
+        if (JS_AddIntrinsicAToB(ctx) || JS_AddPerformance(ctx))
+            fatal(1, "no room for the globals of a host");
+#endif
         JS_FreeValue(ctx, obj);
+        if (JS_AddIntrinsicStructuredClone(ctx))
+            fatal(1, "no room for structuredClone");
     }
     return ctx;
 }

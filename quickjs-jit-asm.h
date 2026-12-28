@@ -166,6 +166,7 @@ void ja_jmp(JAsm *A, uint32_t label);
 void ja_addm32(JAsm *A, int base, int32_t off, int32_t v);   /* memory += v, flags as after a subtraction to zero for v < 0; may use S1 */
 void ja_fmov(JAsm *A, int d, int s);
 void ja_fld(JAsm *A, int d, int base, int32_t off);
+int ja_fstored(JAsm *A, int d, int s);                      /* the register that has `s` as a typed array keeps it, both lanes: a NaN has no sign. d is not s */
 void ja_fst(JAsm *A, int s, int base, int32_t off);
 void ja_fldx(JAsm *A, int single, int d, int base, int idx);     /* a single is widened */
 void ja_fstx(JAsm *A, int single, int s, int base, int idx);     /* may use JF_S0 */

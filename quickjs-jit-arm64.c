@@ -576,6 +576,8 @@ void ja_vred(JAsm *A, int op, int d, int a)
     w4(A, 0x1e260000u | (uint32_t)JF_S0 << 5 | (uint32_t)d);
 }
 void ja_fld(JAsm *A, int d, int base, int32_t off) { ldst(A, 3, 1, 3, 1, d, base, off); }
+/* the processor's own NaN has no sign */
+int ja_fstored(JAsm *A, int d, int s) { (void)A; (void)d; return s; }
 void ja_fst(JAsm *A, int s, int base, int32_t off) { ldst(A, 3, 0, 3, 1, s, base, off); }
 
 void ja_fldx(JAsm *A, int single, int d, int base, int idx)

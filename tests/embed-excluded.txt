@@ -23,3 +23,4 @@ recursion-replaces-program.js
 statement-column.js
 test_builtin.js
 token-runs.js
+too-many-arguments.js

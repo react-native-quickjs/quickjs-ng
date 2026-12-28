@@ -16,6 +16,9 @@
 
 #include "cutils.h"
 
+#ifndef QJS_EMBED
+#define QJS_EMBED 0
+#endif
 #if QJS_EMBED
 #include "quickjs-embed.h"
 #endif
@@ -826,9 +829,28 @@ static Json *description_of(
     if (JS_IsException(stack)) drop_exception(ctx);
     Json *j = JS_IsString(stack) ? text_of(ctx, stack) : NULL;
     JS_FreeValue(ctx, stack);
-    if (j && j->len) return j;
-    json_free(j);
-    return text_of(ctx, v);
+    Json *head = text_of(ctx, v);
+    if (!j || !j->len || !head) {
+      json_free(head ? j : NULL);
+      return head ? head : j;
+    }
+    /* where the stack is only the frames, they go behind */
+    if (j->len >= head->len && memcmp(j->text, head->text, head->len) == 0) {
+      json_free(head);
+      return j;
+    }
+    char *both = QJS_EMBED ? NULL : malloc(head->len + j->len + 2);
+    if (both) {
+      memcpy(both, head->text, head->len);
+      both[head->len] = '\n';
+      memcpy(both + head->len + 1, j->text, j->len);
+      Json *whole = json_text(J_STRING, both, head->len + 1 + j->len);
+      free(both);
+      json_free(j);
+      j = whole;
+    }
+    json_free(head);
+    return j;
   }
   if (sub && (strcmp(sub, "date") == 0 || strcmp(sub, "regexp") == 0))
     return text_of(ctx, v);
@@ -1475,6 +1497,13 @@ static int breakpoint_at(
         if (!script) return 0;
       }
       here = at->script_id == script->id;
+    }
+    /* nobody told of its script: the name of the file is all there is */
+    if (!here && bp->nplaces == 0 && !agent->follows && !bp->regex && bp->url &&
+        bp->line == line) {
+      const char *name = JS_AtomToCString(ctx, file);
+      here = name && url_matches(name, bp->url);
+      JS_FreeCString(ctx, name);
     }
     if (!here) continue;
     const int id = bp->id;

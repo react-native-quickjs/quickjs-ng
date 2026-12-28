@@ -23,6 +23,7 @@ basic() { # with arguments for the engine tests: for a build whose error texts a
     # every runtime's table of roots has cells of its own only, and none is missing
     run "API, roots of the nurseries" env QJS_Y_CHECK=1 QJS_Y_AFTER=0 "$b/api-test$exe"
     run "regular expressions" "$b/lre-test$exe"
+    run "waits of threads" "$b/qjs$exe" tests/atomics-wait-async.js
     [ $# != 0 ] || run "console" env TMPDIR="$b" sh tests/console.sh "$b/qjs$exe"
 }
 modules() { ctest --test-dir "$b" --output-on-failure -j "$jobs" --timeout 600; }
