@@ -823,6 +823,11 @@ void JS_SetQuietFunction(JSContext *ctx, JSValueConst func, JSQuietKind kind)
     rt->debug_quiet_nown = i + 1;
 }
 
+void JS_SetDebugCodegen(JSRuntime *rt, bool on)
+{
+    rt->debug_codegen += on ? 1 : -1;
+}
+
 void JS_SetDebugQuietFilter(JSRuntime *rt, JSDebugQuietFunc *cb, void *opaque)
 {
     rt->debug_quiet_ask = cb;

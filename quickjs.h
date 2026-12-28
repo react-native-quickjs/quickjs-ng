@@ -1256,6 +1256,9 @@ JS_EXTERN JSValue JS_ThrowSideEffect(JSContext *ctx);
    - JS_QUIET_MAKE: a native function that makes something late, which stays. */
 typedef enum JSQuietKind { JS_QUIET_CODE = 1, JS_QUIET_CALL, JS_QUIET_RECEIVER, JS_QUIET_MAKE } JSQuietKind;
 JS_EXTERN void JS_SetQuietFunction(JSContext *ctx, JSValueConst func, JSQuietKind kind);
+/* Up to the call with `false` a debugger evaluates something in which eval() and Function() work even if the host refuses them (JS_SetCodegenHook).
+   The calls can be nested. */
+JS_EXTERN void JS_SetDebugCodegen(JSRuntime *rt, bool on);
 
 typedef enum JSDebugKind {
     JS_DEBUG_KIND_NONE,     /* none of these, or something that has a function to ask for it: JS_IsMap() ... */

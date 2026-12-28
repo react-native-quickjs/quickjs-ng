@@ -13,6 +13,9 @@
 
 extern "C" {
 #include "quickjs-cdp.h"
+#if QJS_EMBED
+#include "quickjs-embed.h"
+#endif
 #ifdef QJS_HAVE_INTL
 #include "../../intl/cpp/IntlModuleC.h"
 #endif
@@ -953,6 +956,22 @@ TEST_F(CDPTest, AnEvaluationWithoutSideEffectsMayUseIntl) {
   // the parts of the layer that are not for the program
   EXPECT_EQ(quiet("Intl.__qjsPerf.reset()"), "effect");
   EXPECT_EQ(quiet("[1].forEach(Intl.__qjsPerf.reset, Intl.__qjsPerf)"), "effect");
+}
+#endif
+
+#if QJS_EMBED
+// A page may forbid eval(); who types into the console is not the page, unless the frontend says so.
+TEST_F(CDPTest, AnEvaluationMayUseEvalWhereTheHostRefusesIt) {
+  JS_SetCodegenHook(rt_, [](JSContext *, JSValueConst, bool, JSValue *, void *) { return 0; }, nullptr);
+  const auto evaluate = [&](const std::string &more) {
+    sent_.clear();
+    send(R"J({"id":50,"method":"Runtime.evaluate","params":{)J" + more + R"J("expression":"eval('20 + 1') * new Function('return 2')()"}})J");
+    return find(R"J("id":50)J");
+  };
+  EXPECT_NE(evaluate("").find("\"value\":42"), std::string::npos);
+  EXPECT_NE(evaluate(R"J("allowUnsafeEvalBlockedByCSP":true,)J").find("\"value\":42"), std::string::npos);
+  EXPECT_NE(evaluate(R"J("allowUnsafeEvalBlockedByCSP":false,)J").find("EvalError"), std::string::npos);
+  EXPECT_EQ(run("try { eval('1') } catch (e) { e instanceof EvalError ? 7 : 8 }", "page.js"), 7);
 }
 #endif
 

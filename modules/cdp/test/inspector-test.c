@@ -22,6 +22,9 @@
 #endif
 
 #include "cutils.h"
+#if QJS_EMBED
+#include "quickjs-embed.h"
+#endif
 
 #include <ctype.h>
 #include <locale.h>
@@ -54,6 +57,7 @@ typedef struct {
 typedef struct {
   int group;
   JSContext *ctx;
+  bool no_codegen;
 } Realm;
 
 /* The frontend's end of a session. */
@@ -392,6 +396,24 @@ static void client_console(
   }
   printf("\n");
 }
+
+/* Only an engine with the interface for hosts can refuse eval(). */
+static JSValue allow_codegen(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
+  Runner *r = runner_of(ctx);
+  (void)self;
+  for (int i = 0; i < r->nrealms; i++)
+    if (r->realms[i].ctx == ctx) r->realms[i].no_codegen = argc < 1 || !JS_ToBool(ctx, argv[0]);
+  return JS_UNDEFINED;
+}
+#if QJS_EMBED
+static int may_codegen(JSContext *ctx, JSValueConst source, bool code_like, JSValue *replacement, void *opaque) {
+  Runner *r = opaque;
+  (void)source, (void)code_like, (void)replacement;
+  for (int i = 0; i < r->nrealms; i++)
+    if (r->realms[i].ctx == ctx) return !r->realms[i].no_codegen;
+  return 1;
+}
+#endif
 
 static JSValue nothing(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
   (void)ctx, (void)self, (void)argc, (void)argv;
@@ -1175,7 +1197,7 @@ static const Named kInspector[] = {
     {"markObjectAsNotInspectable", hide_object}, {"createObjectWithNativeDataProperty", object_with_accessor},
     {"storeCurrentStackTrace", store_stack}, {"externalAsyncTaskStarted", external_started},
     {"externalAsyncTaskFinished", external_finished}, {"scheduleWithAsyncStack", schedule_with_stack},
-    {"setAllowCodeGenerationFromStrings", nothing}, {"setResourceNamePrefix", set_prefix},
+    {"setAllowCodeGenerationFromStrings", allow_codegen}, {"setResourceNamePrefix", set_prefix},
     {"newExceptionWithMetaData", exception_with_data}, {"callbackForTests", call_back},
     {"runNestedMessageLoop", nested_loop}, {"disconnectSession", disconnect_here},
 };
@@ -1273,6 +1295,9 @@ static JSContext *new_realm(Runner *r, int group, const char *name) {
 static void run_thread(void *opaque) {
   Runner *r = opaque;
   r->rt = need(JS_NewRuntime());
+#if QJS_EMBED
+  JS_SetCodegenHook(r->rt, may_codegen, r);
+#endif
   JS_SetMemoryLimit(r->rt, (size_t)400 << 20);
   if (r->backend && stack_kb > 0) JS_SetMaxStackSize(r->rt, (size_t)stack_kb << 10);
   JS_SetRuntimeOpaque(r->rt, r);
