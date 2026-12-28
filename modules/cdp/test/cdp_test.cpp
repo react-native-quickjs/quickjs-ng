@@ -1367,6 +1367,20 @@ TEST_F(CDPTest, TheTextOfAnExceptionHasNothingFromAGetter) {
   qjs_cdp_disconnect(s);
 }
 
+// What the program has let go of is not in use, also if it is not freed yet.
+TEST_F(CDPTest, AnAllocationProfileHasOnlyWhatIsInUse) {
+  EXPECT_TRUE(JS_StartAllocationProfile(ctx_, 1000, 0, 0));
+  run("(() => { var a = []; for (var i = 0; i < 3000; i++) a[i % 100] = {i, b: new Array(100).fill(42)}; return 1; })()", "trash.js");
+  size_t len = 0, size = 0;
+  char *text = JS_GetAllocationProfile(ctx_, &len);
+  ASSERT_NE(text, nullptr);
+  for (const char *p = text; (p = strstr(p, "\"selfSize\":")) != nullptr;) size += strtoul(p += 11, nullptr, 10);
+  JS_FreeInspectText(text);
+  JS_StopAllocationProfile(ctx_);
+  /* 3 MB went by; a value left on the stack can hold the last 100 KB */
+  EXPECT_TRUE(size < 200000) << size;
+}
+
 TEST_F(CDPWaitTest, AStaticBlockIsOneFrame) {
   run("new class { static a = 1; static { debugger; } }; 7", "block.js");
   const std::string paused = find("Debugger.paused");

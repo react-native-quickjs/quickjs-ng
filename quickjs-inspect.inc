@@ -1165,6 +1165,10 @@ char *JS_GetAllocationProfile(JSContext *ctx, size_t *plen)
         *plen = 0;
     if (pr == NULL || !pr->alloc_on)
         return NULL;
+#if QJS_DRC
+    /* what nothing refers to any more and only waits to be freed is not in use */
+    js_drc_reconcile(ctx->rt);
+#endif
     insp_puts(&o, "{\"head\":");
     alloc_write_node(ctx->rt, &o, pr->alloc_root);
     insp_puts(&o, ",\"samples\":[");
