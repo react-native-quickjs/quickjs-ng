@@ -93,6 +93,10 @@ has to be called before any script is evaluated. A runtime that started without
 one cannot be attached to later — there are no traps in its bytecode to attach
 to.
 
+WebAssembly is different: a module gets its traps when the debugger is enabled,
+also one that is older, as soon as no function of any module runs. From then on
+it is interpreted.
+
 `Debugger.disable` therefore *disarms* the handler rather than removing it.
 Removing it would permanently un-instrument everything parsed afterwards.
 

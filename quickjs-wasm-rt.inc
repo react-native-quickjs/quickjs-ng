@@ -84,6 +84,7 @@ typedef struct JWStore {
     union JWSlot *cfp;
 #if JS_ENABLE_DEBUGGER
     JWRun *run;                     /* the innermost one */
+    bool stops_wait;                /* modules get code with stops as soon as nothing runs */
     JSClassID value_cls, view_cls, names_cls;   /* of what a debugger shows; 0 before it has shown something */
     struct JWEval *eval;            /* the evaluation that is about to start */
     JWOut *out;
@@ -200,6 +201,7 @@ typedef struct JWCodes {
     JWIFn **ifn, *ifns;             /* of the functions that were interpreted; a list of them */
 #if JS_ENABLE_DEBUGGER
     uint32_t *names;                /* jw_names */
+    struct JWCodes *older;          /* what the module had before it got code with stops: something may still name an address in it */
 #endif
 #if JW_COMPILER
     void **fn;                      /* NULL: nothing here is compiled */
@@ -1241,6 +1243,10 @@ static JSValue jw_call(JSContext *ctx, JWFunc *f, const uint64_t *a)
 
     if (js_check_stack_overflow(rt, JW_STACK_MARGIN + 16 * t->np + 1024))
         return JS_ThrowStackOverflow(ctx);
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(st->stops_wait) && st->depth == 0)
+        js_wasm_give_stops(rt);
+#endif
     if (t->np > JW_ARGS) {
         stk = js_malloc(ctx, t->np * sizeof(*stk));
         if (stk == NULL)
@@ -1923,59 +1929,76 @@ oom:
 }
 
 static void jw_ifn_free(JWIFn *f);
-static void jw_module_put(JSRuntime *rt, JWModule *m)
-{
-    JWCodes *c = m->code;
-
-    if (m->refs == 1 && c != NULL) {
-        uint32_t n = m->nfuncs - m->nimpf, i;
 #if JW_COMPILER
-        JWStore *st = rt->wasm;
+/* Nobody compiles for the module any more in the background. */
+static void jw_thread_end(JWCodes *c)
+{
+    if (!c->threaded)
+        return;
+    pthread_mutex_lock(&c->lock);
+    c->quit = 1;
+    pthread_mutex_unlock(&c->lock);
+    pthread_join(c->thread, NULL);
+    c->threaded = 0;
+}
+#endif
 
-        if (c->threaded) {
-            pthread_mutex_lock(&c->lock);
-            c->quit = 1;
-            pthread_mutex_unlock(&c->lock);
-            pthread_join(c->thread, NULL);
-        }
-        if (c->locks) {
-            pthread_mutex_destroy(&c->lock);
-            pthread_cond_destroy(&c->done);
-        }
-        if (c->locks)
-            jw_cache_job_end(&c->job);
-        if (c->map != NULL)
-            munmap(c->map, c->maplen);
-        if (c->block != NULL)
-            js_jit_mem_free(st->code, c->block, c->size);
-        for (i = 0; c->locks && i < n; i++) {
-            if (c->fn[i] != NULL)
-                js_jit_mem_free(st->code, c->fn[i], c->fnlen[i]);
-            free(c->wait[i]);
-        }
-        free(c->fn);
-        free(c->fnlen);
-        free(c->state);
-        free(c->ncalls);
-        free(c->wait);
-        free(c->waitlen);
+static void jw_codes_free(JSRuntime *rt, const JWModule *m, JWCodes *c)
+{
+    uint32_t n = m->nfuncs - m->nimpf, i;
+#if JW_COMPILER
+    JWStore *st = rt->wasm;
+
+    jw_thread_end(c);
+    if (c->locks) {
+        pthread_mutex_destroy(&c->lock);
+        pthread_cond_destroy(&c->done);
+        jw_cache_job_end(&c->job);
+    }
+    if (c->map != NULL)
+        munmap(c->map, c->maplen);
+    if (c->block != NULL)
+        js_jit_mem_free(st->code, c->block, c->size);
+    for (i = 0; c->locks && i < n; i++) {
+        if (c->fn[i] != NULL)
+            js_jit_mem_free(st->code, c->fn[i], c->fnlen[i]);
+        free(c->wait[i]);
+    }
+    free(c->fn);
+    free(c->fnlen);
+    free(c->state);
+    free(c->ncalls);
+    free(c->wait);
+    free(c->waitlen);
 #else
-        (void)rt;
+    (void)rt;
 #endif
 #if JS_ENABLE_DEBUGGER
-        free(c->names);
+    free(c->names);
+#endif
+    for (i = 0; c->ifn != NULL && i < n; i++)
+        jw_ifn_free(c->ifn[i]);
+    free(c->ifn);
+    jw_comp_free(c->comp);
+    free(c->offs_own);
+    free(c);
+}
+
+static void jw_module_put(JSRuntime *rt, JWModule *m)
+{
+    if (m->refs == 1 && m->code != NULL) {
+#if JS_ENABLE_DEBUGGER
+        JWCodes *older = ((JWCodes *)m->code)->older;
+
+        if (older != NULL)
+            jw_codes_free(rt, m, older);
         /* other code may come to where this was */
         if (rt->wasm != NULL && rt->wasm->found != NULL) {
             free(rt->wasm->found);
             rt->wasm->found = NULL;
         }
 #endif
-        for (i = 0; c->ifn != NULL && i < n; i++)
-            jw_ifn_free(c->ifn[i]);
-        free(c->ifn);
-        jw_comp_free(c->comp);
-        free(c->offs_own);
-        free(c);
+        jw_codes_free(rt, m, m->code);
         m->code = NULL;
     }
 #if QJS_EMBED
@@ -2046,7 +2069,7 @@ static void jw_tell_module(JSContext *ctx, JWModule *m)
 {
     JSRuntime *rt = ctx->rt;
     uint32_t known = 0;
-    const JSDebugScript info = { .id = ++rt->next_script, .ctx = ctx, .filename = "", .line = 1, .col = 1, .wasm = m->bytes, .wasm_len = m->len, .wasm_stops = m->stops, .known_as = &known };
+    const JSDebugScript info = { .id = ++rt->next_script, .ctx = ctx, .filename = "", .line = 1, .col = 1, .wasm = m->bytes, .wasm_len = m->len, .wasm_stops = true, .known_as = &known };
 
     rt->debug_script(&info, rt->debug_script_opaque);
     m->script = known != 0 ? known : info.id;
@@ -3409,6 +3432,68 @@ static int jw_fill(JSContext *ctx, JWInstance *in)
     return 0;
 }
 
+#if JS_ENABLE_DEBUGGER
+/* The module gets code that can stop. None of its functions runs. */
+static void jw_stops_for(JSRuntime *rt, JWModule *m)
+{
+    JWCodes *old = m->code;
+
+    if (m->stops || old == NULL || m->script == 0)
+        return;
+#if JW_COMPILER
+    jw_thread_end(old);
+#endif
+    if (jw_prepare(rt, m, 1)) {
+        ((JWCodes *)m->code)->older = old;
+        return;
+    }
+    /* there is no memory: it goes on as it was */
+    if (m->code != NULL)
+        jw_codes_free(rt, m, m->code);
+    m->code = old;
+    m->stops = 0;
+    m->err[0] = 0;
+}
+
+/* A debugger is there from now on: the modules that were made before it can stop too, but not while something runs in one of them, as that would
+   come back to code that says nothing of its frames. */
+static void js_wasm_give_stops(JSRuntime *rt)
+{
+    JWStore *st = rt->wasm;
+    struct list_head *el;
+    uint32_t i;
+
+    if (st == NULL)
+        return;
+    st->stops_wait = st->depth != 0;
+    if (st->stops_wait || !rt->debug_wasm)
+        return;
+    list_for_each(el, &st->owners)
+        jw_stops_for(rt, list_entry(el, JWOwner, link)->m);
+    list_for_each(el, &st->owners) {
+        JWOwner *own = list_entry(el, JWOwner, link);
+
+        for (i = 0; i < own->m->nfuncs; i++) {
+            JWFunc *f = jw_func(own->in, i);
+
+            if (f->inst != NULL && !(f->idx & JWF_HOST) && jw_home(jw_origin(f))->own->m->stops)
+                f->code = (const void *)js_wasm_lazy;
+        }
+    }
+    /* now that each function has its new address */
+    list_for_each(el, &st->owners) {
+        JWOwner *own = list_entry(el, JWOwner, link);
+
+        for (i = own->m->nimpt; i < own->m->ntables; i++) {
+            JWTable *t = own->tabu[i].t;
+
+            for (uint32_t k = 0; t != NULL && k < t->pairs; k++)
+                jw_set_pair(t, k, (JWFunc *)(uintptr_t)t->v[k]);
+        }
+    }
+}
+#endif
+
 /* The memory, the tables and the globals; the imported ones are in place already. */
 static int jw_make_parts(JSContext *ctx, JWInstance *in)
 {
@@ -3675,6 +3760,18 @@ static JSValue jw_instantiate(JSContext *ctx, JWModule *m, JSValueConst imports,
     if (jw_sigs(rt, m))
         return JS_ThrowOutOfMemory(ctx);
     m->refs++;                      /* the getters below may let go of everything else that has it */
+#if JS_ENABLE_DEBUGGER
+    /* a module that had no instance when the others got stops */
+    if (unlikely(rt->debug_wasm) && !m->stops) {
+        struct list_head *el;
+        bool has = false;
+
+        list_for_each(el, &rt->wasm->owners)
+            has |= list_entry(el, JWOwner, link)->m == m;
+        if (!has)
+            jw_stops_for(rt, m);
+    }
+#endif
     vals = jw_values(ctx, m->nimports);
     if (vals == NULL)
         goto done;

@@ -1115,8 +1115,9 @@ typedef struct JSDebugScript {
 } JSDebugScript;
 typedef void JSDebugScriptFunc(const JSDebugScript *script, void *opaque);
 JS_EXTERN void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque);
-/* WebAssembly modules that are made while this is on call the trace handler in front of each instruction, and their functions are among the frames:
-   line 1, and the offset of the instruction in the module plus one as the column. They are interpreted, as long as they are used. */
+/* WebAssembly modules call the trace handler in front of each instruction from then on, and their functions are among the frames: line 1, and the
+   offset of the instruction in the module plus one as the column. They are interpreted, as long as they are used. Those that are there already, if
+   a JSDebugScriptFunc was told of them, change as soon as no function of any module runs. */
 JS_EXTERN void JS_SetDebugWasm(JSRuntime *rt, bool on);
 /* The column that the next text to be compiled starts at, 1-based. */
 JS_EXTERN void JS_SetNextScriptColumn(JSRuntime *rt, int col);

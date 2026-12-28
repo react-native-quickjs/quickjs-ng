@@ -647,20 +647,76 @@ TEST_F(CDPWaitTest, TheBufferOfAMemoryNamesIt) {
   EXPECT_EQ(plain.find("[[WebAssemblyMemory]]"), std::string::npos) << plain;
 }
 
-// A module made before the debugger was enabled runs code that cannot stop: a breakpoint in it is refused, not shown as set.
-TEST_F(CDPTest, AModuleFromBeforeTheDebuggerTakesNoBreakpoints) {
+// A module is compiled without places to stop as long as nobody debugs. It gets them later, with its instances and those that it calls.
+TEST_F(CDPWaitTest, AModuleFromBeforeTheDebuggerStops) {
   if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
-  run("var old = new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0,"
-      " 10,4,1,2,0,11])); 1", "module.js");
+  send(R"J({"id":30,"method":"Debugger.disable"})J");
   sent_.clear();
+  // the module, where $0 at 23 is exported as "a"; and one that is not used yet
+  run("var bytes = new Uint8Array([0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 7,5,1,1,97,0,0, 10,5,1,3,0,1,11]);\n"
+      "var old = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.a;\n"
+      "var unused = new WebAssembly.Module(bytes);\n"
+      "for (let i = 0; i < 100; i++) old(); 1", "module.js");
   send(R"J({"id":31,"method":"Debugger.enable"})J");
   const std::string parsed = find("\"WebAssembly\"");
   ASSERT_NE(parsed, "");
   const size_t at = parsed.find(R"J("scriptId":")J") + 12;
   const std::string id = parsed.substr(at, parsed.find('"', at) - at);
-  send(R"J({"id":32,"method":"Debugger.setBreakpoint","params":{"location":{"scriptId":")J" + id +
-       R"J(","lineNumber":0,"columnNumber":23}}})J");
-  EXPECT_NE(find(R"J("id":32)J").find("Could not resolve breakpoint"), std::string::npos);
+  send(R"J({"id":32,"method":"Debugger.setBreakpoint","params":{"location":{"scriptId":")J" + id + R"J(","lineNumber":0,"columnNumber":30}}})J");
+  EXPECT_NE(find(R"J("id":32)J").find("\"actualLocation\""), std::string::npos) << find(R"J("id":32)J");
+  const int before = pauses();
+  run("old(); 0", "call.js");
+  EXPECT_EQ(pauses(), before + 1);
+  run("new WebAssembly.Instance(unused).exports.a(); 0", "late.js");
+  EXPECT_EQ(pauses(), before + 2);
+}
+
+// The entries of a table know the code of their functions.
+TEST_F(CDPWaitTest, AModuleFromBeforeTheDebuggerStopsInACallThroughATable) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  send(R"J({"id":30,"method":"Debugger.disable"})J");
+  sent_.clear();
+  // $0 at 46 is the entry 0 of a table; $1, exported as "a", calls that
+  run("var a = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,3,2,0,0, 4,4,1,112,0,1,"
+      " 7,5,1,1,97,0,1, 9,7,1,0,65,0,11,1,0, 10,13,2,3,0,1,11,7,0,65,0,17,0,0,11]))).exports.a;\n"
+      "for (let i = 0; i < 100; i++) a(); 1", "module.js");
+  send(R"J({"id":31,"method":"Debugger.enable"})J");
+  const std::string parsed = find("\"WebAssembly\"");
+  ASSERT_NE(parsed, "");
+  const size_t at = parsed.find(R"J("scriptId":")J") + 12;
+  const std::string id = parsed.substr(at, parsed.find('"', at) - at);
+  send(R"J({"id":32,"method":"Debugger.setBreakpoint","params":{"location":{"scriptId":")J" + id + R"J(","lineNumber":0,"columnNumber":46}}})J");
+  const int before = pauses();
+  run("a(); 0", "call.js");
+  EXPECT_EQ(pauses(), before + 1);
+}
+
+// While a function of the module runs its code stays: it stops from the next call from outside on.
+TEST_F(CDPWaitTest, AModuleThatRunsStopsLater) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  send(R"J({"id":30,"method":"Debugger.disable"})J");
+  sent_.clear();
+  JSValue global = JS_GetGlobalObject(ctx_);
+  static QJSCDPAgent *agent;
+  agent = agent_;
+  JS_SetContextOpaque(ctx_, static_cast<CDPTest *>(this));
+  JS_SetPropertyStr(ctx_, global, "enable", JS_NewCFunction(ctx_, [](JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    const std::string m = R"J({"id":31,"method":"Debugger.enable"})J";
+    qjs_cdp_send_message(agent, JS_GetContextOpaque(ctx), m.c_str(), m.size());
+    return JS_UNDEFINED;
+  }, "enable", 0));
+  JS_FreeValue(ctx_, global);
+  // import m.f; export "a" of $1: call $0, nop
+  EXPECT_EQ(run("var on = true, a = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,4,1,96,0,0,"
+      " 2,7,1,1,109,1,102,0,0, 3,2,1,0, 7,5,1,1,97,0,1, 10,7,1,5,0,16,0,1,11])), {m: {f() { if (on) enable(); on = false; }}}).exports.a; a(); 5", "runs.js"), 5);
+  const std::string parsed = find("\"WebAssembly\"");
+  ASSERT_NE(parsed, "");
+  const size_t at = parsed.find(R"J("scriptId":")J") + 12;
+  const std::string id = parsed.substr(at, parsed.find('"', at) - at);
+  send(R"J({"id":32,"method":"Debugger.setBreakpoint","params":{"location":{"scriptId":")J" + id + R"J(","lineNumber":0,"columnNumber":41}}})J");
+  const int before = pauses();
+  run("a(); 0", "again.js");
+  EXPECT_EQ(pauses(), before + 1);
 }
 
 // A trap, and an exception that the module catches, stop where they are thrown; "never pause here" is for that place alone.

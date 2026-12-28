@@ -8364,7 +8364,22 @@ void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque
     rt->debug_script_opaque = opaque;
 }
 
-void JS_SetDebugWasm(JSRuntime *rt, bool on) { rt->debug_wasm = on; }
+#if QJS_WASM && !QJS_JIT_TPL
+static void js_wasm_give_stops(JSRuntime *rt);
+#endif
+
+void JS_SetDebugWasm(JSRuntime *rt, bool on)
+{
+    const bool was = rt->debug_wasm;
+
+    rt->debug_wasm = on;
+#if QJS_WASM && !QJS_JIT_TPL
+    if (on && !was)
+        js_wasm_give_stops(rt);
+#else
+    (void)was;
+#endif
+}
 
 void JS_SetNextScriptColumn(JSRuntime *rt, int col) { rt->next_col = col; }
 
