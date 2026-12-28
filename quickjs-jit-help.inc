@@ -3022,7 +3022,7 @@ static JSValue jh_to_propkey(JSContext *ctx, JSValue v)
     int tag = JS_VALUE_GET_TAG(v);
     JSValue r;
 
-    if (tag == JS_TAG_INT || tag == JS_TAG_STRING || tag == JS_TAG_SYMBOL)
+    if (tag == JS_TAG_INT || tag == JS_TAG_STRING || tag == JS_TAG_STRING_ROPE || tag == JS_TAG_SYMBOL)
         return v;
     {
         JIT_ENTER(ctx, 1, v);
