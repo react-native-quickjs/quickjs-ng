@@ -315,9 +315,12 @@ static void gcp_edge_out(JSRuntime *rt, JSGCObjectHeader *c)
 }
 
 /* Whether the search for garbage in cycles can run in pieces here: not where the host takes part in a collection, nor once WebAssembly has made a struct or an
-   array. Its code may name an object that it read from one of those without counting it, and only a collection in one stop looks for that (js_wasm_gc_pin). */
+   array. Its code may name an object that it read from one of those without counting it, and only a collection in one stop looks for that (js_wasm_gc_pin).
+   Nor while the host says when a collection may run (JS_SetGCDeferred): what it calls for is a whole one, and so is the one at its limit. */
 static bool gcp_able(JSRuntime *rt)
 {
+    if (rt->gc_deferred)
+        return false;
 #if QJS_EMBED
     if (rt->embed.has_gc_hooks || rt->embed.has_cells)      /* the host reads the value of a weak cell itself: it must not be garbage that waits */
         return false;
@@ -1110,7 +1113,7 @@ static bool gcp_due(JSRuntime *rt)
 {
     size_t size = rt->malloc_state.malloc_size, after = rt->gc_full_after, floor = (size_t)8 << 20;
 
-    if (rt->gcp.phase != GCP_IDLE || rt->gcp.ending || !gcp_able(rt) || rt->gc_deferred)
+    if (rt->gcp.phase != GCP_IDLE || rt->gcp.ending || !gcp_able(rt))
         return false;
 #if JS_GC_READER
     if (rt->gcw != NULL && !gcw_late(rt))

@@ -2477,7 +2477,7 @@ static inline bool gcw_wants(JSRuntime *rt)
     if (s != GCW_IDLE)
         return gcw_open(rt) || (s != GCW_DROP && gcw_overdue(rt, w));
     return !w->late && (gcw_size(rt) > gcw_next(w) || (!w->carrying && gcp_rest_due(rt, w->base))) && (rt->gcp.phase == GCP_IDLE || w->carrying) &&
-        gcw_free_enough(w) && gcp_able(rt) && !rt->gc_deferred && !rt->arena_state.reg_lost;
+        gcw_free_enough(w) && gcp_able(rt) && !rt->arena_state.reg_lost;
 }
 
 /* A part of what the reader asked for. Every reference that an object holds is counted, so this can be done at any point where nothing else is under way. */
@@ -2559,7 +2559,7 @@ static void gcw_in_reconcile(JSRuntime *rt)
         w->late = !w->started && w->late;       /* the search on this thread has ended */
         if (size < w->base)
             w->base = size;
-        if (gcp_able(rt) && !rt->gcp.ending && !rt->gc_deferred && !w->late && (size > gcw_next(w) || (!w->carrying && gcp_rest_due(rt, w->base)) || gcp_check_on > 0))
+        if (gcp_able(rt) && !rt->gcp.ending && !w->late && (size > gcw_next(w) || (!w->carrying && gcp_rest_due(rt, w->base)) || gcp_check_on > 0))
             gcw_begin(rt, w);
         break;
     case GCW_ARMED:                             /* T0 */
