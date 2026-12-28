@@ -4804,7 +4804,7 @@ static bool js_gc_last_chance(JSRuntime *rt)
 {
     size_t size = rt->malloc_state.malloc_size, limit = js_memory_limit(rt);
 
-    return rt->gcl.on && limit != 0 && size > js_gc_limit_near(limit) && size > rt->gc_last_at;
+    return rt->gcp.on && limit != 0 && size > js_gc_limit_near(limit) && size > rt->gc_last_at;
 }
 
 /* A search has ended and `alive` is in use: when that is less than the last collection in one stop left, the next one is due earlier. */
@@ -4819,7 +4819,7 @@ static void js_gc_near_limit(JSRuntime *rt, size_t size)
 {
     size_t limit = js_memory_limit(rt), last = js_gc_limit_near(limit);
 
-    if (rt->gcl.on && limit != 0 && rt->malloc_gc_threshold > last)
+    if (rt->gcp.on && limit != 0 && rt->malloc_gc_threshold > last)
         rt->malloc_gc_threshold = size < last ? last : js_gc_limit_half(size, limit);
 }
 
@@ -7685,7 +7685,7 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
     }
     /* The marks that start a collection move with the nursery (y_marks_move), so in the last eighth below a limit it is emptied before it is full, and
        js_drc_reconcile looks whether that was enough. Not in all of the last quarter: a program that lives there would have a small nursery for good. */
-    if (unlikely(rt->malloc_state.malloc_limit != 0) && rt->gcl.on && yn->nurs_n >= 4 && js_memory_limit(rt) != 0 &&
+    if (unlikely(rt->malloc_state.malloc_limit != 0) && rt->gcp.on && yn->nurs_n >= 4 && js_memory_limit(rt) != 0 &&
         rt->malloc_state.malloc_size + y_chunk_sz > js_memory_limit(rt) - (js_memory_limit(rt) >> 3)) {
         k->cur = NULL;
         qjs_y_trip(ctx);
@@ -19861,13 +19861,13 @@ static void js_gc_auto_pinned(JSRuntime *rt)
     bool young = js_gc_pick_young(rt);
     size_t sz0 = rt->malloc_state.malloc_size;
 
+    if (js_gc_last_chance(rt)) {
+        rt->gc_last = true;                 /* js_drc_reconcile does it when the registers are free again */
+        return;
+    }
     if (rt->gcl.on && gcp_able(rt)) {       /* what is new is looked at in every reconcile, and gcp_due says when it is time for the whole heap */
         size_t size = rt->malloc_state.malloc_size;
 
-        if (js_gc_last_chance(rt)) {
-            rt->gc_last = true;             /* js_drc_reconcile does it when the registers are free again */
-            return;
-        }
         rt->gc_pending = false;
         rt->malloc_gc_threshold = size + max_int64(size >> 3, GC_MIN_STEP);
         js_gc_near_limit(rt, size);
@@ -19892,13 +19892,13 @@ static void js_gc_auto(JSRuntime *rt)
 {
     bool young;
 
+    if (js_gc_last_chance(rt)) {
+        js_gc_in_one(rt);
+        return;
+    }
     if (rt->gcl.on && gcp_able(rt)) {       /* what is new is looked at in every reconcile, and gcp_due says when it is time for the whole heap */
         size_t size = rt->malloc_state.malloc_size;
 
-        if (js_gc_last_chance(rt)) {
-            js_gc_in_one(rt);
-            return;
-        }
         rt->gc_pending = false;
         rt->malloc_gc_threshold = size + max_int64(size >> 3, GC_MIN_STEP);
         js_gc_near_limit(rt, size);
