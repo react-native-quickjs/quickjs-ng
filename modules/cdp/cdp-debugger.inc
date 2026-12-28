@@ -1673,6 +1673,12 @@ static void remember_throw(
     QJSCDPAgent *agent, JSContext *ctx, JSValueConst exception, bool uncaught);
 static void on_error(JSContext *ctx, JSValueConst error, int line, int col, void *opaque);
 
+/* The conditions of the breakpoints there do not hold, or the program has stopped there for a `debugger`: nothing else stops it then. */
+static bool is_muted(const QJSCDPAgent *agent, const JSDebugFrameInfo *f) {
+  return agent->muted_line == f->line && agent->muted_script == f->script_id && agent->muted_func == f->func_line &&
+         (!agent->muted_col || agent->muted_col == f->col);
+}
+
 /* The engine asks at each throw only while somebody wants to know. */
 static void on_exception(
     JSContext *ctx, JSValueConst exception, int how, void *opaque) {
@@ -1695,8 +1701,7 @@ static void on_exception(
   }
   if (has && !agent->silent && may_pause(agent, c->group) &&
       (agent->exceptions & (uncaught ? EXC_UNCAUGHT : EXC_CAUGHT)) &&
-      !(agent->muted_line == f.line && agent->muted_script == f.script_id &&
-        agent->muted_func == f.func_line && (!agent->muted_col || agent->muted_col == f.col)) &&
+      !is_muted(agent, &f) &&
       !stack_in_box(agent, ctx, c->group, uncaught)) {
     forget_step(agent);
     if (pause_here(agent, ctx, c->group, rejection || (how & JS_DEBUG_TO_PROMISE) ? WHY_REJECTION : WHY_EXCEPTION, exception, uncaught, false) && !agent->restarting) {
@@ -1720,13 +1725,22 @@ static void watch_exceptions(QJSCDPAgent *agent) {
   }
 }
 
+/* The innermost frame that is not the engine's or the host's. */
+static bool program_frame(JSContext *ctx, JSDebugFrameInfo *f) {
+  for (int level = 0; JS_GetFrameInfoAtLevel(ctx, level, f) == 0; level++)
+    if (!f->is_native) return true;
+  return false;
+}
+
 static void assert_failed(QJSCDPAgent *agent, JSContext *ctx) {
   const Context *c = context_of(agent, ctx);
-  if (!c || !agent->exceptions || !may_pause(agent, c->group) ||
-      JS_GetStackDepth(ctx) == 0 || stack_in_box(agent, ctx, c->group, true))
+  JSDebugFrameInfo f;
+  if (!c || !agent->exceptions || !may_pause(agent, c->group) || !program_frame(ctx, &f) || is_muted(agent, &f) ||
+      stack_in_box(agent, ctx, c->group, true))
     return;
+  const int why = agent->step != STEP_NONE ? WHY_ASSERT | WHY_STEP : WHY_ASSERT;
   forget_step(agent);
-  if (pause_here(agent, ctx, c->group, WHY_ASSERT, JS_UNDEFINED, false, false)) {
+  if (pause_here(agent, ctx, c->group, why, JS_UNDEFINED, false, false)) {
     if (!agent->restarting) agent->terminating = true;
     JS_RequestDebugInterrupt(agent->rt);
   }
