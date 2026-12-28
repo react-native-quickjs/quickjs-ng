@@ -1,6 +1,10 @@
 #!/bin/sh
 # usage: tests/gc/hooks.sh path/to/gc-run [TIMES]. Each case of hooks.js passes, and fails when the call it needs is switched off. Needs a build with QJS_GC_TRACE.
 # The last bit is the way that the calls of the first three share. The bits 2, 5 and 6 have no case.
+# Something that lives is taken for dead only when the reader counts one reference twice: too few are refused, and a new one shows in the count. No case was found where
+# these three do that. 2: a shape that is a member is not changed where it stands, the object gets another one, which the reader sees at the end of the object; a
+# getter put in the place of a value is counted. 5: the JS thread copies what a frame holds, all at once, and what leaves the frame later is counted where it goes to.
+# 6: what leaves an object without a count goes to a register; it is counted when it is stored again. That is reasoning, not a proof.
 cd "$(dirname "$0")" || exit 2
 ulimit -c 0
 export QJS_GC_PIECES=300 QJS_GC_THREAD=1 QJS_GC_READ_MB=0 QJS_GC_READ_ALL=1 QJS_GC_READ_CHECK=1 QJS_GC_LOCAL=0
