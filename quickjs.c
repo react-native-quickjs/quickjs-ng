@@ -111414,8 +111414,8 @@ static JSValue js_object_preventExtensions(JSContext *ctx, JSValueConst this_val
 /* hasOwnProperty of an ordinary object and a key that is an atom's own string (no conversion, nothing that runs JavaScript): its
    own properties are its shape's, one lookup with no reference taken; the atom lives as long as the key does. 1 or 0, or -1 when
    the operands are not of this kind. */
-/* The atom of a property key that is a string or an index, without making one: JS_ATOM_NULL when no property anywhere has that name. False: it
-   is another kind of key. The atom is borrowed. */
+/* The atom of a property key that is a string, an index or a symbol, without making one: JS_ATOM_NULL when no property anywhere has that name.
+   False: it is another kind of key. The atom is borrowed. */
 static inline bool js_key_atom_known(JSRuntime *rt, JSValueConst key, JSAtom *patom)
 {
     JSString *str;
@@ -111424,6 +111424,10 @@ static inline bool js_key_atom_known(JSRuntime *rt, JSValueConst key, JSAtom *pa
 
     if (JS_VALUE_GET_TAG(key) == JS_TAG_INT && JS_VALUE_GET_INT(key) >= 0) {
         *patom = __JS_AtomFromUInt32((uint32_t)JS_VALUE_GET_INT(key));
+        return true;
+    }
+    if (JS_VALUE_GET_TAG(key) == JS_TAG_SYMBOL) {
+        *patom = js_get_atom_index(rt, JS_VALUE_GET_PTR(key));
         return true;
     }
     if (JS_VALUE_GET_TAG(key) != JS_TAG_STRING)
