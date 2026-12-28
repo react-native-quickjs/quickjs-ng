@@ -340,6 +340,11 @@ typedef enum QJSKind {
 JS_EXTERN QJSKind JS_GetKind(JSValueConst v);
 /* False for a plain object and for one of the host's; also for no object. */
 JS_EXTERN bool JS_HasOwnClass(JSValueConst v);
+/* True for an Array that has a plain value for each index below its length: no
+   holes, no getters. False also when that would take long to find out, and for
+   a proxy of an array. Says nothing about properties with other names. Runs no
+   user code and allocates nothing. Not a safepoint. */
+JS_EXTERN bool JS_IsDenseArray(JSValueConst v);
 
 /* The context whose function made the object. Not a safepoint. */
 JS_EXTERN JSContext *JS_GetObjectContext(JSValueConst obj);
