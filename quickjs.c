@@ -930,6 +930,7 @@ struct JSRuntime {
         bool whole;                     /* this one is done in one stop */
         uint64_t whole_t, whole_end;    /* when that stop began, and `deadline` before it */
         uint64_t whole_n, whole_most;   /* for gcp_stats: how many there were, and the longest */
+        size_t fresh;                   /* bytes in the chunks that the nursery has taken since it was last empty (js_old_size) */
         size_t size_last, goal;         /* in use at the end of the last reconcile; what this one has to come down to before it leaves the rest (gcp_freed) */
         uint64_t free_end;              /* but it ends at this time */
         uint32_t young_max;             /* so many objects does a young collection look at */
@@ -3819,10 +3820,15 @@ static inline bool gcp_freed(JSRuntime *rt, size_t pending)
 
     return t >= rt->gcp.deadline && (rt->malloc_state.malloc_size - pending <= rt->gcp.goal || t >= rt->gcp.free_end);
 }
+/* What is in use without the chunks that the nursery took since it was last empty: it fills and empties all the time, and that is no growth of the heap. */
+static inline size_t js_old_size(JSRuntime *rt)
+{
+    return rt->malloc_state.malloc_size > rt->gcp.fresh ? rt->malloc_state.malloc_size - rt->gcp.fresh : 0;
+}
 /* When all that outlives the nursery is counted. The end is there because one large block that the program made and keeps is no reason for a long stop. */
 static void gcp_set_goal(JSRuntime *rt)
 {
-    size_t now = rt->malloc_state.malloc_size, more = now > rt->gcp.size_last ? now - rt->gcp.size_last : 0;
+    size_t now = rt->malloc_state.malloc_size, old = js_old_size(rt), more = old > rt->gcp.size_last ? old - rt->gcp.size_last : 0;
 
     rt->gcp.goal = now > 2 * more ? now - 2 * more : 0;
     rt->gcp.free_end = rt->gcp.deadline + 6000000;
@@ -7468,6 +7474,7 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
     k->bump = k->run0 = (uint8_t *)c + 64; k->end = (uint8_t *)c + y_chunk_sz;
     yn->budget += (uint64_t)(k->end - k->bump);
     rt->malloc_state.malloc_count++; rt->malloc_state.malloc_size += y_chunk_sz;
+    rt->gcp.fresh += y_chunk_sz;
     y_marks_move(rt, y_chunk_sz);
     yn->cnt[13]++;
     { uint32_t inuse = yn->owned - yn->pool_n; if (inuse > yn->chpeak) yn->chpeak = inuse; }
@@ -17133,6 +17140,7 @@ static void y_collect(JSRuntime *rt)
         }
     }
     cells = (uint32_t)yn->abytes; yn->abytes = 0; yn->budget = 0;
+    rt->gcp.fresh = 0;
     /* It was full and an eighth of it was still in use: the program's objects live longer than it takes to fill, and with more room more of them
        die before they are made old, counted and freed one by one. */
     if (rt->gcp.on)
@@ -17371,7 +17379,7 @@ static void js_drc_reconcile(JSRuntime *rt)
     js_drc_rearm_malloc_mark(rt);
     if (rt->gcp.on) {
         rt->gcp.last = js_cycles();
-        rt->gcp.size_last = rt->malloc_state.malloc_size;
+        rt->gcp.size_last = js_old_size(rt);
     }
     if (unlikely(rt->gc_last || js_gc_last_chance(rt)) && !rt->gcp.ending)
         js_gc_in_one(rt);

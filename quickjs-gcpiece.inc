@@ -916,13 +916,14 @@ static no_inline void gcp_piece(JSRuntime *rt, uint64_t cycles)
 static no_inline void gcp_poll(JSRuntime *rt)
 {
     uint64_t t = js_cycles(), slice = rt->gcp.slice, gap = slice * 3;
+    size_t size = js_old_size(rt);
 
     if (gcw_open(rt))
         gap = gcw_hurry(rt) ? slice / 2 : slice;
-    else if (rt->gcl.on && rt->gcp.phase != GCP_IDLE && rt->malloc_state.malloc_size > rt->gcp.heap0 + (rt->gcp.heap0 >> (2 + gcp_rush)))
-        gap = rt->malloc_state.malloc_size > rt->gcp.heap0 + (rt->gcp.heap0 >> gcp_rush) ? slice / 4 : slice;
-    else if (rt->gcp.phase != GCP_IDLE && rt->malloc_state.malloc_size > rt->gcp.heap0 + (rt->gcp.heap0 >> 1))
-        gap = rt->malloc_state.malloc_size > rt->gcp.heap0 * 2 ? slice / 2 : slice;
+    else if (rt->gcl.on && rt->gcp.phase != GCP_IDLE && size > rt->gcp.heap0 + (rt->gcp.heap0 >> (2 + gcp_rush)))
+        gap = size > rt->gcp.heap0 + (rt->gcp.heap0 >> gcp_rush) ? slice / 4 : slice;
+    else if (rt->gcp.phase != GCP_IDLE && size > rt->gcp.heap0 + (rt->gcp.heap0 >> 1))
+        gap = size > rt->gcp.heap0 * 2 ? slice / 2 : slice;
     else if (rt->gcp.dead_n - rt->gcp.dead_at > 200000 || rt->gcl.sus_n - rt->gcl.later_n > 20000)
         gap = rt->gcl.sus_n - rt->gcl.later_n > 100000 ? slice / 4 : slice;
     if (t - rt->gcp.last < gap || !gcp_quiet(rt))
@@ -958,7 +959,7 @@ static no_inline bool gcl_allowed(JSRuntime *rt)
 static no_inline bool gcl_grown(JSRuntime *rt)
 {
     return gcp_check_on > 0 || rt->gcp.ending ||
-        rt->malloc_state.malloc_size > rt->gcl.base + rt->gcl.base / 100 * (size_t)gcl_lgrow + ((size_t)gcl_lfloor << 20);
+        js_old_size(rt) > rt->gcl.base + rt->gcl.base / 100 * (size_t)gcl_lgrow + ((size_t)gcl_lfloor << 20);
 }
 
 static bool gcp_due(JSRuntime *rt)

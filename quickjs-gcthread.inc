@@ -1756,7 +1756,7 @@ static void gcw_arm(JSRuntime *rt, JSGCReader *w)
         JS_REF_COUNT(p) = 0;
         JS_GC_ENROLLED(p) = 1;
     }
-    w->arm_size = rt->malloc_state.malloc_size;
+    w->arm_size = js_old_size(rt);
     w->arm_t = js_cycles();
     __atomic_store_n(&w->state, GCW_ARMED, __ATOMIC_RELEASE);
 }
@@ -1861,7 +1861,7 @@ static void gcw_commit(JSRuntime *rt, JSGCReader *w)
     gcw_caches_forget(rt, w);
     w->committed = true;
     w->arm_at = 0;
-    w->carry_size = rt->malloc_state.malloc_size;
+    w->carry_size = js_old_size(rt);
     w->commits++;
     __atomic_store_n(&w->state, GCW_CARRY, __ATOMIC_RELEASE);
     if (js_cycles() - t > w->commit_most)
@@ -2075,15 +2075,15 @@ static void gcw_step(JSRuntime *rt)
 
     if (s == GCW_CARRY) {
         /* While what is dead waits, the heap does not grow: a piece gives back twice what came since the last one, but ends after four times its time. */
-        size_t size = rt->malloc_state.malloc_size, grown = size > w->carry_size ? size - w->carry_size : 0;
+        size_t size = js_old_size(rt), grown = size > w->carry_size ? size - w->carry_size : 0;
         uint32_t k;
 
         gcw_carry(rt, w);
-        for (k = 0; k < 3 && gcw_frees(rt) && size < rt->malloc_state.malloc_size + 2 * grown; k++) {
+        for (k = 0; k < 3 && gcw_frees(rt) && size < js_old_size(rt) + 2 * grown; k++) {
             rt->gcp.deadline = js_cycles() + rt->gcp.slice;
             gcw_carry(rt, w);
         }
-        w->carry_size = rt->malloc_state.malloc_size;
+        w->carry_size = js_old_size(rt);
         return;
     }
     if (s == GCW_COPY) {
@@ -2211,7 +2211,7 @@ static void gcw_end(JSRuntime *rt, JSGCReader *w)
     w->kept_now = w->given_row = 0;
     w->looked += w->walk_all;
     w->told = w->tell;
-    size_t now = rt->malloc_state.malloc_size, live = w->size0 > w->freed ? w->size0 - w->freed : 0;
+    size_t now = js_old_size(rt), live = w->size0 > w->freed ? w->size0 - w->freed : 0;
 
     rt->gc_full_after = now;
     /* What is in use now has all that was thrown away since the walk began. Of what is new since then as large a part counts as turned out to live of the rest:
@@ -2244,7 +2244,7 @@ static bool gcw_open(JSRuntime *rt)
     JSGCReader *w = rt->gcw;
 
     return gcw_polls(rt) || (w != NULL && __atomic_load_n(&w->state, __ATOMIC_RELAXED) == GCW_ARMED &&
-                             (js_cycles() - w->arm_t > 30000000 || rt->malloc_state.malloc_size > w->arm_size + (w->arm_size >> 4)));
+                             (js_cycles() - w->arm_t > 30000000 || js_old_size(rt) > w->arm_size + (w->arm_size >> 4)));
 }
 
 /* The size of the heap at which the next walk begins. */
@@ -2259,7 +2259,7 @@ static inline size_t gcw_next(const JSGCReader *w)
 static bool gcw_late(JSRuntime *rt) { return rt->gcw->late; }
 static bool gcw_overdue(JSRuntime *rt, JSGCReader *w)
 {
-    size_t size = rt->malloc_state.malloc_size;
+    size_t size = js_old_size(rt);
     uint32_t beat;
     uint64_t t;
 
@@ -2287,7 +2287,7 @@ static inline bool gcw_wants(JSRuntime *rt)
     s = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
     if (s != GCW_IDLE)
         return gcw_open(rt) || (s != GCW_DROP && gcw_overdue(rt, w));
-    return !w->late && rt->malloc_state.malloc_size > gcw_next(w) && rt->gcp.phase == GCP_IDLE && gcp_able(rt) && !rt->gc_deferred && !rt->arena_state.reg_lost;
+    return !w->late && js_old_size(rt) > gcw_next(w) && rt->gcp.phase == GCP_IDLE && gcp_able(rt) && !rt->gc_deferred && !rt->arena_state.reg_lost;
 }
 
 /* A part of what the reader asked for. Every reference that an object holds is counted, so this can be done at any point where nothing else is under way. */
@@ -2332,7 +2332,7 @@ static void gcw_collected(JSRuntime *rt)
     JSGCReader *w = rt->gcw;
 
     if (w != NULL) {
-        w->base = w->size0 = rt->malloc_state.malloc_size;
+        w->base = w->size0 = js_old_size(rt);
         w->freed = 0;
         if (rt->arena_state.walking) {          /* what was freed goes back when the walk has ended: that is to be soon */
             __atomic_store_n(&w->cancel, 1, __ATOMIC_RELEASE);
@@ -2341,7 +2341,7 @@ static void gcw_collected(JSRuntime *rt)
     }
 }
 /* Whether the reader waits and there is work for it: then this thread does its part sooner. */
-static bool gcw_hurry(JSRuntime *rt) { return gcw_open(rt) && rt->malloc_state.malloc_size > rt->gcw->size0 + (rt->gcw->size0 >> 2); }
+static bool gcw_hurry(JSRuntime *rt) { return gcw_open(rt) && js_old_size(rt) > rt->gcw->size0 + (rt->gcw->size0 >> 2); }
 
 /* In a reconcile, the registers pinned and nothing parked. */
 static void gcw_in_reconcile(JSRuntime *rt)
