@@ -19,6 +19,9 @@ struct JWComp {
     uint32_t callcap;
     uint8_t *known;                 /* per type: what calls through the first table can rely on, plus one */
     int guard;                      /* accesses are not compared with the size of the memory */
+    int notes;                      /* the next function is compiled for jw_places_of */
+    JGraph *g;                      /* of it, */
+    JJOutput *o;
 };
 
 /* A function with a longer body keeps its locals in the frame, and gets no optimization that looks past a block. */

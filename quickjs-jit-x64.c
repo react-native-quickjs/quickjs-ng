@@ -1413,6 +1413,13 @@ void ja_jmp_reg(JAsm *A, int r)
     modrm(A, 3, 4, r);
 }
 
+void ja_call_reg(JAsm *A, int r)
+{
+    rex(A, 0, 0, 0, r, 0);
+    b1(A, 0xff);
+    modrm(A, 3, 2, r);
+}
+
 /* A constant of 64 bits, sign extended, into memory. The flags stay. */
 void ja_sti(JAsm *A, int base, int32_t off, int32_t v)
 {

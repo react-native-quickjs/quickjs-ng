@@ -307,9 +307,18 @@ static void wasm_stubs(L *l)
             ja_bind(A, l->wtrap[i] - 1);
             if (i == JWTR_STACK)
                 ja_mov(A, JR_SP, JR_FP);        /* the frame there is no room for */
-            ja_movi(A, JR_S0, i);
+#if !JJ_X64
+            if (l->bare && i != JWTR_UNREACHABLE)
+                ja_mov(A, 9, 30);               /* the way back to the caller is nowhere else */
+#endif
+            /* A backtrace needs an address: of an `unreachable` the one its call left, else one here, which says only what function it is. A call
+               for each place would make all code 1 to 5% longer. */
+            ja_movi(A, JR_S0, i | (l->bare ? JWTR_BARE : 0));
             ja_ld(A, JSZ_64, JR_S1, JR_CTX, offsetof(JWInstance, stub_trap));
-            ja_jmp_reg(A, JR_S1);
+            if (i == JWTR_UNREACHABLE)
+                ja_jmp_reg(A, JR_S1);
+            else
+                ja_call_reg(A, JR_S1);
         }
 }
 
@@ -986,7 +995,17 @@ static int emit_wasm(L *l, uint32_t n)
         ja_g2f(A, JF_S1, JR_S0);
         ja_fjcc(A, JCC_NLT, a, JF_S1, to);
         break;
-    case J_WTRAP: ja_jmp(A, trap_label(l, (int)x->aux)); break;
+    case J_WTRAP:
+        if (x->aux != JWTR_UNREACHABLE) {
+            ja_jmp(A, trap_label(l, (int)x->aux));
+            break;
+        }
+#if !JJ_X64
+        if (l->bare)
+            ja_mov(A, 9, 30);
+#endif
+        ja_call_label(A, trap_label(l, JWTR_UNREACHABLE));
+        break;
     case J_WDIV: wasm_div(l, n); break;
     case J_WUN: wasm_unary(l, n); break;
     case J_WBI: wasm_binary(l, n); break;

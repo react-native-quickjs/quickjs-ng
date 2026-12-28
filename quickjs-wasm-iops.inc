@@ -301,7 +301,7 @@ OP(GL_STEP, uint32_t y; memcpy(&y, GLOBAL_OWN, 4); r = y + pc[2].x; PUT_u(b); me
 OP(GL_SETA, uint64_t y = SL(w, a) + pc[2].x; memcpy(GLOBAL_OWN, &y, 8); GO(3))
 
 /* ---- what is done by a function: its operands from slot x on, the numbers in the instruction in the next cell. It may move the memory ---- */
-OP(OTHER, jw_other(in, &fp[pc[1].x], pc[1].y, pc[2].x, pc[2].y); FRESH(); GO(3))
+OP(OTHER, jw_other(in, fp, pc); FRESH(); GO(3))
 #if QJS_WASM_GC
 COLD(GCOP, jw_gc_op(in, fp, pc); FRESH(); GO(3))
 #endif
@@ -351,7 +351,7 @@ OP(CALLI, INDIRECT(CALLSUB,
     })
     r = (uintptr_t)g; pc += 3; TAIL(CALLANY))
 /* r: a function with another type, which may be a subtype */
-#define CHECK_SUB() jwh_CHECK_SIG(in, (JWFunc *)(uintptr_t)r, (pc[2].y - in->own->m->off_sigs) / 4)
+#define CHECK_SUB() JW_HERE(in, fp, pc); jwh_CHECK_SIG(in, (JWFunc *)(uintptr_t)r, (pc[2].y - in->own->m->off_sigs) / 4)
 COLD(CALLSUB, CHECK_SUB(); pc += 3; TAIL(CALLANY))
 COLD(TCALLSUB, CHECK_SUB(); TAIL(TCALLANY))
 /* the function in slot a */
@@ -383,7 +383,7 @@ COLD(CALLANY,
 /* The start of a function; r: the place to return to. The locals x to x + y are zero, the frame has pc[2].x slots, and r goes to pc[2].y. */
 OP(ENTER0,
     if (unlikely((size_t)(lim - fp) < pc[2].x))
-        TRAP(JWTR_STACK);
+        TAIL(FULL);
     fp[pc[2].y].u = r;
     if (unlikely(--poll == 0))
         TAIL(POLLENTER);
@@ -392,7 +392,7 @@ OP(ENTER,
     JWSlot *to = fp + pc[1].x;
     const JWSlot *end = to + pc[1].y;
     if (unlikely((size_t)(lim - fp) < pc[2].x))
-        TRAP(JWTR_STACK);
+        TAIL(FULL);
     fp[pc[2].y].u = r;
     /* four at a time, which most functions do once: a frame has room for three too many */
     do {
@@ -489,7 +489,9 @@ COLD(RAISED,
     GO(0))
 /* the call from C is over */
 OP(EXIT, return)
-COLD(TRAPPED, jw_trap(in, (uint32_t)r))
+/* no room for the frame of a function that returns to r */
+COLD(FULL, jw_full(in, fp, (const JWCell *)(uintptr_t)r))
+COLD(TRAPPED, jw_trap_in(in, (uint32_t)r, fp, pc))
 
 #if QJS_WASM_SIMD
 /* ---- vectors ---- */
