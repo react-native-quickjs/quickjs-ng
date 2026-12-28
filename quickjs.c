@@ -3837,6 +3837,9 @@ static void gcp_give_up(JSRuntime *rt);
 typedef struct GCOCohort GCOCohort;
 struct GCOCohort { struct list_head objs; GCOCohort *next; uint32_t n; uint64_t stamp, born; };
 static void gco_whole(JSRuntime *rt);
+#if QJS_ENV_VARS || defined(QJS_GC_STRESS)
+static size_t gcp_table_shapes(JSRuntime *rt, uintptr_t *all, size_t n);
+#endif
 static void gco_begin(JSRuntime *rt);
 static void gco_end(JSRuntime *rt);
 static void gco_stats(JSRuntime *rt);
@@ -13636,8 +13639,10 @@ static size_t y_all_shapes(JSRuntime *rt, uintptr_t *all)
     GCOCohort *c;
     int i;
 
-    if (rt->gcp.on)
+    if (rt->gcp.on) {
         n = y_list_shapes(&rt->gcp.todo, all, n);
+        n = gcp_table_shapes(rt, all, n);
+    }
     if (rt->gco.on) {
         n = y_list_shapes(&rt->gco.old, all, n);
         for (i = 0; i < GCO_AGES; i++)

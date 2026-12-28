@@ -138,9 +138,9 @@ static inline bool gco_fits(JSGCObjectHeader *gp)
         switch (p->class_id) {
         case JS_CLASS_OBJECT:
         case JS_CLASS_BYTECODE_FUNCTION:
-            return !p->free_mark;
+            return !p->free_mark && p->shape->prop_count <= GCO_BIG;
         case JS_CLASS_ARRAY:
-            return !p->free_mark && (!JS_ARR_GENERIC(p) || js_array_held(p) <= GCO_BIG);
+            return !p->free_mark && p->shape->prop_count <= GCO_BIG && (!JS_ARR_GENERIC(p) || js_array_held(p) <= GCO_BIG);
         default:
             return !p->free_mark && gcl_fits(gp) && gcl_is_small(gp);
         }
@@ -274,7 +274,8 @@ static inline __attribute__((always_inline)) bool gco_edges(JSRuntime *rt, JSGCO
 
             if (JS_VALUE_HAS_REF_COUNT(v))
                 GCO_EDGE(v);
-        } else if ((pr[i].flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT && gco_plain_init(&p->prop[i])) {
+        } else if ((pr[i].flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT && gco_plain_init(&p->prop[i]) &&
+                   (op != GCO_OUT || JS_REF_COUNT(js_autoinit_get_realm(&p->prop[i])) > 1)) {
             JS_REF_COUNT(js_autoinit_get_realm(&p->prop[i])) += op == GCO_OUT ? -1 : 1;         /* the realm of its prototype, which more than this holds */
         } else {
             goto refused;
@@ -406,6 +407,9 @@ static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, struct list_head 
 
     GC_TRACE_LOOKED(n);
     rt->gco.stk_n = 0;
+    /* for the variables that are noted below: without memory all members live, which is decided here */
+    while (other != 0 && !rt->gco.failed && rt->gco.zero_cap - rt->gco.zero_n < other)
+        gco_zero_grow(rt);
     for (i = 0; i < n; i++) {
         int r = JS_REF_COUNT(m[i]);
 
@@ -436,9 +440,7 @@ static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, struct list_head 
         if ((r & GCO_COUNT) == 0 && JS_GC_TYPE(p) != JS_GC_OBJ_TYPE_JS_OBJECT) {
             /* a variable that only those with GCO_ALL held: nobody lets go of it, so it goes with the rest of the list below */
             assert(JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_VAR_REF);
-            if (unlikely(rt->gco.zero_n == rt->gco.zero_cap))
-                gco_zero_grow(rt);
-            if (likely(!rt->gco.failed))
+            if (likely(rt->gco.zero_n < rt->gco.zero_cap))
                 rt->gco.zero[rt->gco.zero_n++] = JS_MKPTR(JS_TAG_OBJECT, p);
             continue;
         }
@@ -482,7 +484,9 @@ static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, struct list_head 
     for (i = 0; i < k; i++) {
         JSValue v = rt->gco.zero[i];
 
-        if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_GC_TYPE(JS_VALUE_GET_PTR(v)) == JS_GC_OBJ_TYPE_VAR_REF)
+        /* a variable of a frame that still runs is on no list and has no type of its own */
+        if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT &&
+            (JS_GC_TYPE(JS_VALUE_GET_PTR(v)) == JS_GC_OBJ_TYPE_VAR_REF || JS_GC_TYPE(JS_VALUE_GET_PTR(v)) == JS_GC_OBJ_NONE))
             free_var_ref(rt, JS_VALUE_GET_PTR(v));
         else
             JS_FreeValueRT(rt, v);
@@ -491,10 +495,10 @@ static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, struct list_head 
     rt->malloc_state.malloc_count -= acc.count;
     rt->malloc_state.malloc_size -= acc.size;
     rt->gc_phase = JS_GC_PHASE_NONE;
-    rt->drc_in_reconcile = 0;
     GCO_PART(5);
     if (gcp_busy(rt))
-        gcp_dead_free(rt);
+        gcp_dead_free(rt);          /* still as a part of the reconcile: in pieces, and what falls to zero is hidden until it is freed */
+    rt->drc_in_reconcile = 0;
     GCO_PART(6);
     return dead + slow;
 }

@@ -66,6 +66,27 @@ static no_inline void gcp_touch(JSRuntime *rt, JSGCObjectHeader *p)
     rt->gcp.found++;
 }
 
+#if QJS_ENV_VARS || defined(QJS_GC_STRESS)
+/* The shapes that are on no list while the search is under way (y_all_shapes). From GCP_RESTORE on, what is left in the table is garbage, and no cell may have it. */
+static size_t gcp_table_shapes(JSRuntime *rt, uintptr_t *all, size_t n)
+{
+    uint32_t i;
+
+    if (rt->gcp.phase == GCP_IDLE || rt->gcp.phase >= GCP_RESTORE)
+        return n;
+    for (i = 0; i < rt->gcp.n; i++) {
+        JSGCObjectHeader *p = gcp_member(rt, i)->p;
+
+        if (p == NULL || JS_GC_TYPE(p) != JS_GC_OBJ_TYPE_SHAPE)
+            continue;
+        if (all != NULL)
+            all[n] = (uintptr_t)p;
+        n++;
+    }
+    return n;
+}
+#endif
+
 /* `p`, which nothing may refer to any more, is about to be found by its hash or through a weak reference: true if it is too late for that. */
 static bool gcp_gone(JSRuntime *rt, const void *p)
 {
