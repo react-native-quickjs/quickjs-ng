@@ -2546,6 +2546,8 @@ static void check_shape(JB *jb, uint32_t obj, int shape)
     jb_know_shape(jb, obj, (uint32_t)shape);
 }
 
+static void slot_fact(JB *jb, uint32_t obj, uint32_t off, uint32_t val);
+
 static uint32_t load_slot(JB *jb, uint32_t obj, uint32_t off)
 {
     uint32_t i, n = jb->nslot < JB_KNOW ? jb->nslot : JB_KNOW, p;
@@ -2556,7 +2558,10 @@ static uint32_t load_slot(JB *jb, uint32_t obj, uint32_t off)
             return s->val;
     }
     p = jb_node(jb, J_LOAD_PROPS, R_PTR, 0, obj, JN_NONE, JN_NONE, 0);
-    return jb_node(jb, J_LOAD_SLOT, R_TAG, JT_ANY, p, obj, JN_NONE, off);
+    p = jb_node(jb, J_LOAD_SLOT, R_TAG, JT_ANY, p, obj, JN_NONE, off);
+    if (!jb->g->failed)
+        slot_fact(jb, obj, off, p);         /* a store to another field does not end it (store_slot) */
+    return p;
 }
 
 static void slot_fact(JB *jb, uint32_t obj, uint32_t off, uint32_t val)
