@@ -359,7 +359,7 @@ static JSAotFact *watch_find(JSRuntime *rt, JSObject *p, JSAtom atom, JSValue v,
     return NULL;
 }
 
-/* From now on `co` is thrown away when `atom` of `p` stops being the plain value it is. */
+/* From now on `co` is thrown away when `atom` of `p` stops being the plain value `v`; 0 also when it is not that value any more. */
 static int watch_value(JSContext *ctx, JSJitCode *co, JSObject *p, JSAtom atom, JSValue v)
 {
     JSAotFact *g;
@@ -372,7 +372,7 @@ static int watch_value(JSContext *ctx, JSJitCode *co, JSObject *p, JSAtom atom, 
         if (g == NULL)
             return 0;
         g->by_jit = 1;
-        if (qjs_aot_fact_validate(ctx, g) != QJS_AOT_FACT_VALID) {
+        if (qjs_aot_fact_validate(ctx, g) != QJS_AOT_FACT_VALID || !js_aot_fact_same(g->props[0].val, v)) {
             qjs_aot_fact_break(ctx, g);
             return 0;
         }
@@ -1109,10 +1109,28 @@ static int take_super(JSContext *ctx, JSJitJob *job, const JSJitGet *g, JJPicWay
     return 1;
 }
 
+/* The method, getter or setter that `g` found in its holder may have been replaced since: the one that is there now, or NULL when there is none, or
+   when methods there are replaced again and again. */
+static JSObject *noted_function(JSContext *ctx, const JSJitGet *g)
+{
+    JSProperty *pr;
+    JSShapeProperty *prs = find_own_property(&pr, g->holder, g->atom);
+    int class_id;
+
+    if (prs == NULL)
+        return NULL;
+    if (!g->value)
+        return (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET ? NULL : g->put ? JS_PR_GS(pr).setter : JS_PR_GS(pr).getter;
+    if ((prs->flags & JS_PROP_TMASK) || JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT || ctx->rt->jit->flips[JIT_FLIP(g->holder, g->atom)] >= JIT_FLIPS_MAX)
+        return NULL;
+    class_id = JS_VALUE_GET_OBJ(pr->u.value)->class_id;
+    return class_id == JS_CLASS_BYTECODE_FUNCTION || class_id == JS_CLASS_C_FUNCTION ? JS_VALUE_GET_OBJ(pr->u.value) : NULL;
+}
+
 /* A getter on the prototype chain, or a name that no object of the chain has. */
 static int take_get(JSContext *ctx, JSJitJob *job, const JSJitGet *g, JJPicWay *w)
 {
-    JSObject *q;
+    JSObject *q, *f;
     int n = 0;
 
     memset(w, 0, sizeof(*w));
@@ -1183,13 +1201,14 @@ static int take_get(JSContext *ctx, JSJitJob *job, const JSJitGet *g, JJPicWay *
         w->kind = JP_ABSENT;
         return 1;
     }
-    if (!jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(g->getter)) ||
-        !(g->value ? watch_value(ctx, job->co, g->holder, g->atom, JIT_OBJVAL(g->getter)) : watch_accessor(ctx, job->co, g->holder, g->atom, g->getter, g->put ? 2 : 1)))
+    f = noted_function(ctx, g);
+    if (f == NULL || !jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(f)) ||
+        !(g->value ? watch_value(ctx, job->co, g->holder, g->atom, JIT_OBJVAL(f)) : watch_accessor(ctx, job->co, g->holder, g->atom, f, g->put ? 2 : 1)))
         return 0;
     w->kind = g->put ? JP_SETTER : g->value ? JP_PROTO : JP_GETTER;
     w->holder = g->holder;
     w->watched = 1;
-    take_getter(ctx, job, g->getter, w);
+    take_getter(ctx, job, f, w);
     return 1;
 }
 
