@@ -27,7 +27,7 @@ static void update_armed(QJSCDPAgent *agent) {
   JS_SetDebugWasm(agent->rt, armed);
   armed = armed && (agent->nplaces || agent->step != STEP_NONE ||
                     agent->pause_next || agent->pause_task || agent->waits_for ||
-                    agent->ninstrumented || agent->restarting || agent->pause_async || agent->to_place.script);
+                    agent->ninstrumented || agent->restarting || agent->no_memory || agent->pause_async || agent->to_place.script);
   for (int i = 0; i < agent->ncontexts; i++)
     JS_SetDebugTraceArmed(agent->contexts[i]->ctx, armed && agent->tracing);
 }
@@ -1698,6 +1698,13 @@ static bool step_stops(QJSCDPAgent *agent, JSContext *ctx, int group, int flags,
   return true;
 }
 
+/* The pause for the reached limit is over: the limit is what it was. */
+static void memory_is_back(QJSCDPAgent *agent) {
+  agent->no_memory = false;
+  JS_RestoreMemoryLimit(agent->rt);
+  if (!agent->dead) update_armed(agent);
+}
+
 static int on_statement(
     JSContext *ctx, JSAtom filename, JSAtom funcname, int line, int col,
     int flags, void *opaque) {
@@ -1820,6 +1827,8 @@ static int on_statement(
     agent->muted_func = f.func_line;
   }
   if (arrived) why |= WHY_ASKED;
+  /* wherever that is */
+  if (agent->no_memory) why |= WHY_MEMORY;
 
   if (why || hits) {
     const bool asked_only = (why & WHY_ASKED) != 0 && agent->pause_next;
@@ -1832,6 +1841,7 @@ static int on_statement(
     end = pause_here(agent, ctx, group, why, JS_UNDEFINED, false,
                      (flags & JS_DEBUG_TRACE_RETURN) != 0);
     agent->stop_flags = 0;
+    if (why & WHY_MEMORY) memory_is_back(agent);
     if (flags & JS_DEBUG_TRACE_DEBUGGER_STMT) {
       agent->muted_script = f.script_id;
       agent->muted_line = line;
@@ -1930,6 +1940,8 @@ static bool on_memory(JSRuntime *rt, void *opaque) {
     if (!s->dead && can_pause(s)) {
       agent->no_memory = true;
       JS_RequestDebugInterrupt(rt);
+      /* or at the next statement, if that comes first */
+      for (int i = 0; i < agent->ncontexts && agent->tracing; i++) JS_SetDebugTraceArmed(agent->contexts[i]->ctx, true);
       return true;
     }
   return false;
@@ -1968,24 +1980,25 @@ static bool on_interrupt(JSContext *ctx, void *opaque) {
     agent->client.on_interrupt(agent->client.opaque);
     agent->in_interrupt = false;
   }
+  if (agent->quiet) {
+    /* what the agent itself runs, as the pattern of a black box: it is the program that is to stop, after that */
+    if (agent->no_memory || agent->break_now) JS_RequestDebugInterrupt(agent->rt);
+    return false;
+  }
   if (agent->no_memory && !agent->paused) {
     /* it stops wherever it is, or never */
     const Context *c = context_of(agent, ctx);
     JSDebugFrameInfo f;
     bool end = false;
     if (JS_GetFrameInfoAtLevel(ctx, 0, &f) == 0) {
-      agent->no_memory = false;
+      enter(agent);
       if (c && may_pause(agent, c->group)) {
-        enter(agent);
         forget_step(agent);
         end = pause_here(agent, ctx, c->group, WHY_MEMORY, JS_UNDEFINED, false, false);
-        leave(agent);
       }
-      JS_RestoreMemoryLimit(agent->rt);
-      if (end) {
-        agent->restarting = false;
-        return true;
-      }
+      memory_is_back(agent);
+      if (end) agent->restarting = false;
+      if (!leave(agent) || end) return end;
     }
   }
   if (agent->break_now && !agent->paused) {

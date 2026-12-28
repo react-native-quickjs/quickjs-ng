@@ -982,6 +982,42 @@ TEST_F(CDPWaitTest, AFirstReadHasThePlaceOfItsStatement) {
   EXPECT_EQ(column("var f = () => ({}); f().a.b"), 26);
 }
 
+// The program stops when its memory is used up, before it has used up what it gets for the pause: soon, also when its turns are large and few,
+// and when nothing but a native function runs for long.
+TEST_F(CDPWaitTest, TheProgramStopsWhenItsMemoryIsUsedUp) {
+  run("function big() {\n  const b = new Uint8Array(1 << 20).fill(1);\n  return b;\n}\nfunction f() { return 1 }\n0", "big.js");
+  const auto limit = [&] {
+    JSMemoryUsage use;
+    JS_RunGC(rt_);
+    JS_ComputeMemoryUsage(rt_, &use);
+    JS_SetMemoryLimit(rt_, (size_t)use.malloc_size + (30 << 20));
+  };
+  // it goes on with what the pause has given it, and then there is an exception as always
+  const auto fill = [&](const char *name) {
+    return run("var all = [], n = 0; try { for (; n < 1000; n++) all.push(big()); } catch { all = [] } n", name);
+  };
+  limit();
+  int turns = fill("loop.js");
+  EXPECT_GE(turns, 40);
+  EXPECT_LT(turns, 1000);
+  EXPECT_EQ(pauses(), 1);
+  EXPECT_NE(find("Debugger.paused").find("\"reason\":\"OOM\""), std::string::npos) << find("Debugger.paused");
+  // at the statement after the call that took the memory
+  EXPECT_NE(find("Debugger.paused").find("\"functionName\":\"big\""), std::string::npos) << find("Debugger.paused");
+  // it has freed that, and the limit is what it was
+  JS_RunGC(rt_);
+  run("for (let i = 0; i < 100000; i++) f(); 0", "free.js");
+  EXPECT_GE(fill("again.js"), 40);
+  EXPECT_EQ(pauses(), 2);
+  // code in a black box stops, too
+  send(R"J({"id":60,"method":"Debugger.setBlackboxPatterns","params":{"patterns":["boxed","big"]}})J");
+  limit();
+  sent_.clear();
+  EXPECT_GE(fill("boxed.js"), 40);
+  EXPECT_EQ(pauses(), 1);
+  JS_SetMemoryLimit(rt_, 0);
+}
+
 // What WebAssembly makes when it is first asked for, the buffer of a memory and the object of a function, is as old as the memory and the instance.
 TEST_F(CDPTest, AnEvaluationWithoutSideEffectsDoesNotWriteToWebAssembly) {
   if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;

@@ -918,6 +918,7 @@ struct JSRuntime {
     JSDebugMemoryFunc *debug_memory;
     void *debug_memory_opaque;
     size_t debug_memory_limit;      /* the limit that was reached and raised, or 0 */
+    bool debug_memory_over;         /* it is to come back as soon as the program has less */
     JSAtom debug_methods;           /* the private name under which a class keeps the list of its private methods for a debugger */
     bool debug_names;               /* see JS_SetDebugPrivateNames() */
     void *debug_restart;            /* the frame whose function runs again when what is thrown gets to it (JS_RestartFrame) */
@@ -6140,6 +6141,8 @@ JSRuntime *JS_NewRuntime(void)
 void JS_SetMemoryLimit(JSRuntime *rt, size_t limit)
 {
 #if JS_ENABLE_DEBUGGER
+    rt->debug_memory_limit = 0;     /* the one before does not come back */
+    rt->debug_memory_over = false;
     if (rt->prof_alloc) {
         js_prof_limit(rt, limit);
         return;
@@ -20862,6 +20865,10 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 #if JS_ENABLE_DEBUGGER
     if (unlikely(js_atomic_load_relaxed(&rt->debug_interrupt)) && js_debug_interrupted(ctx))
         return -1;
+    if (unlikely(rt->debug_memory_over)) {
+        ctx->interrupt_counter = 100;
+        JS_RestoreMemoryLimit(rt);
+    }
     if (unlikely(rt->stops_later != NULL)) {
         js_stops_retry(rt);
         /* a loop whose turns have as many polls as go evenly into the usual number would always be found at the same place */

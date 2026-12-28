@@ -697,13 +697,19 @@ static struct JSProfiler *js_profiler(JSRuntime *rt)
     return pr;
 }
 
-static void prof_set_poll(JSRuntime *rt)
+/* The program looks for what is asked of it at its next call or turn of a loop. On its thread only. */
+static void js_debug_poll_soon(JSRuntime *rt)
 {
     struct list_head *el;
 
-    rt->prof_cpu = rt->prof->cpu != NULL;
     list_for_each(el, &rt->context_list)
         list_entry(el, JSContext, link)->interrupt_counter = 1;
+}
+
+static void prof_set_poll(JSRuntime *rt)
+{
+    rt->prof_cpu = rt->prof->cpu != NULL;
+    js_debug_poll_soon(rt);
 }
 
 static void prof_free_cpu(JSRuntime *rt, CPUProfile *c)
@@ -1057,6 +1063,8 @@ static no_inline bool js_debug_memory(JSRuntime *rt, size_t size)
         return false;
     rt->debug_memory_limit = *limit;
     *limit *= 2;
+    /* some programs would use that up, too, before they look the next time */
+    js_debug_poll_soon(rt);
     return !rt->prof_alloc && rt->malloc_state.malloc_size + size <= *limit - 1;
 }
 
@@ -1068,8 +1076,13 @@ void JS_SetDebugMemoryHandler(JSRuntime *rt, JSDebugMemoryFunc *cb, void *opaque
 
 void JS_RestoreMemoryLimit(JSRuntime *rt)
 {
-    if (rt->debug_memory_limit != 0)
-        *(rt->prof_alloc ? &rt->prof->alloc_real_limit : &rt->malloc_state.malloc_limit) = rt->debug_memory_limit;
+    const size_t limit = rt->debug_memory_limit;
+
+    /* a program that goes on with what it has would reach the limit again at once */
+    rt->debug_memory_over = limit != 0 && rt->debug_memory != NULL && rt->malloc_state.malloc_size > limit - limit / 8;
+    if (limit == 0 || rt->debug_memory_over)
+        return;
+    *(rt->prof_alloc ? &rt->prof->alloc_real_limit : &rt->malloc_state.malloc_limit) = limit;
     rt->debug_memory_limit = 0;
 }
 
