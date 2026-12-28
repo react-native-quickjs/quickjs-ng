@@ -127,12 +127,12 @@ static void gco_close(JSRuntime *rt)
     gco_append(rt, 0, c);
 }
 
-/* Whether it can be a member. */
+/* Whether it can be a member. One that has a mark is in the table of the search of the whole heap and on no list (gcp_touch), or is garbage that this has found. */
 static inline bool gco_fits(JSGCObjectHeader *gp)
 {
     JSObject *p = (JSObject *)gp;
 
-    if (JS_REF_COUNT(gp) <= 0 || JS_GC_IN_ZCT(gp) || JS_GC_ENROLLED(gp) || JS_REF_COUNT(gp) >= GCO_ALL)
+    if (JS_REF_COUNT(gp) <= 0 || JS_GC_IN_ZCT(gp) || JS_GC_ENROLLED(gp) || JS_GC_MARK(gp) || JS_REF_COUNT(gp) >= GCO_ALL)
         return false;
     if (likely(JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT)) {
         switch (p->class_id) {
@@ -646,7 +646,8 @@ static bool gco_wants(JSRuntime *rt)
 static void gco_in_reconcile(JSRuntime *rt)
 {
     size_t looked = 0, much = max_int64(GCO_MUCH, js_old_size(rt) / 4), behind;
-    uint64_t end = js_cycles() + rt->gcp.slice * 3;
+    uint64_t end = js_cycles() + rt->gcp.slice * 3, own = js_cycles() + rt->gcp.slice / 2;
+    bool whole = rt->gcp.phase != GCP_IDLE;     /* a search of the whole heap takes the time of the pieces: this has some of its own then, or it would fall behind */
     uint64_t seen;
     int age;
 
@@ -658,9 +659,9 @@ static void gco_in_reconcile(JSRuntime *rt)
             age++;
             continue;
         }
-        if (gcp_over(rt)) {
+        if (whole ? js_cycles() >= own : gcp_over(rt)) {
             /* the reconcile itself has taken the time: once in a row it can wait */
-            if (looked == 0 && behind < much && !rt->gco.waited) {
+            if (looked == 0 && behind < much && !rt->gco.waited && !whole) {
                 rt->gco.waited = true;
                 return;
             }
@@ -692,6 +693,8 @@ static void gco_begin(JSRuntime *rt)
     rt->gco.wait = (size_t)(js_env("GCO_W") ? atoi(js_env("GCO_W")) : gcp_small ? 0 : 4) << 20;
     rt->gco.fixed = js_env("GCO_W") != NULL;
     rt->gco.max = 8000;
+    rt->gco.rare = GCO_RARE;
+    rt->gco.whole = rt->gco.made + rt->gco.taken;
     if (js_env("GCO_MAXN")) gco_max_max = atoi(js_env("GCO_MAXN"));
     rt->gco.on = rt->gco.mixed = true;
 }

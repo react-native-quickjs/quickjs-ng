@@ -433,6 +433,16 @@ static size_t gcp_alive(JSRuntime *rt)
     return n != 0 ? (size_t)((double)(rt->gcp.heap0 - min_int64(rt->gcp.heap0, rt->gcp.out0)) * min_uint32(lived, n) / n) : 0;
 }
 
+#define GCP_FLOOR ((size_t)(gcp_small ? 1 : 8) << 20)     /* the heap has to be so many bytes larger, at least, for a search */
+#define GCO_RARE  4         /* so many times the size of the heap is made between two searches of it at most, and up to 16 times that when they find little */
+
+/* A large structure that was old when the program let go of it is found by a search of the whole heap alone, and the heap need not grow for that: it is searched as
+   well when many times its size was made since the last time, wherever that died. */
+static bool gcp_seldom(JSRuntime *rt)
+{
+    return rt->gco.on && rt->gco.made + rt->gco.taken - rt->gco.whole >= (uint64_t)rt->gco.rare * (js_old_size(rt) + GCP_FLOOR);
+}
+
 static void gcp_start(JSRuntime *rt)
 {
     if (rt->gcp.phase != GCP_IDLE)
@@ -440,8 +450,19 @@ static void gcp_start(JSRuntime *rt)
     gcp_began(rt);
     js_look_release(rt);
     rt->gcl.st_full++;
-    gco_whole(rt);
-    list_splice_tail_init(&rt->gc_obj_list, &rt->gcp.todo);
+    rt->gco.seldom = gcp_seldom(rt);
+    rt->gco.whole = rt->gco.made + rt->gco.taken;
+    if (rt->gco.on) {
+        /* Only what is old: the cohorts go on being looked at meanwhile. What they hold is held from outside for this search. All of it when the program rests:
+           nothing is made old then that a cohort could wait for. */
+        if (gcp_resting(rt))
+            gco_whole(rt);
+        if (rt->gco.mixed)
+            gco_close(rt);
+        list_splice_tail_init(&rt->gco.old, &rt->gcp.todo);
+    } else {
+        list_splice_tail_init(&rt->gc_obj_list, &rt->gcp.todo);
+    }
     rt->gcp.n = rt->gcp.at = 0;
     rt->gcp.heap0 = rt->malloc_state.malloc_size;
     rt->gcp.freed = 0;
@@ -491,7 +512,6 @@ static void gcp_give_up(JSRuntime *rt)
    lives, and by some MB because a small heap grows by that all the time. Most garbage in cycles is found near suspects, for less. */
 #define GCP_GROW (gcp_small ? 5 : 25)   /* in percent: the heap is so much larger than what the last search left, and there is time */
 #define GCO_FLOOR ((size_t)(gcp_small ? 0 : 24) << 20)   /* so much more when garbage is looked for by age (quickjs-gcage.inc) */
-#define GCP_FLOOR ((size_t)(gcp_small ? 1 : 8) << 20)   /* ... and by so many bytes */
 #define GCP_BOUND 100           /* in percent: then it is searched whatever time that takes */
 #define GCP_SHARE 16            /* else the searches have one part in so many of the time */
 #define GCP_IDLE_MAX 2          /* GCP_GROW is doubled up to so many times while searches find little */
@@ -889,6 +909,10 @@ static void gcp_step1(JSRuntime *rt)
                 rt->gcp.left = rt->malloc_state.malloc_size;
                 /* what was made meanwhile may be garbage already: the next search is due by what this one left of the heap it began with */
                 gcp_found(rt, rt->gcp.freed, rt->gcp.heap0);
+                if (rt->gcp.freed >= rt->gcp.heap0 >> 3)
+                    rt->gco.rare = GCO_RARE;
+                else if (rt->gco.seldom)
+                    rt->gco.rare = min_int(rt->gco.rare * 2, GCO_RARE * 16);
                 gcl_consider(rt, rt->gcp.freed >= rt->gcp.heap0 >> 3);
                 rt->gc_full_after = rt->gcp.alive;
             }
@@ -1235,6 +1259,8 @@ static bool gcp_due(JSRuntime *rt)
         grow = bound + 2 * rt->gco.wait + GCO_FLOOR;
         bound = 2 * bound + 2 * rt->gco.wait + GCO_FLOOR;
         size = js_old_size(rt);
+        if (gcp_seldom(rt))
+            return true;
     }
     if (size < after + (grow < bound ? grow : bound) + GCP_FLOOR)
         return false;

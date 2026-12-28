@@ -1047,6 +1047,9 @@ struct JSRuntime {
         struct GCOCohort *spare;
         size_t fresh;               /* what the last reconcile made old */
         uint64_t made, closed;      /* bytes that were made old in all, and when the last cohort was closed */
+        uint64_t taken, whole;      /* bytes of the nursery that were used in all, and when the last search of the whole heap began */
+        uint32_t rare;              /* gcp_seldom */
+        bool seldom;                /* the search under way began for that alone */
         size_t wait;                /* a cohort is looked at when so many more were (gco_need) */
         uint32_t max;               /* objects for one stop */
         struct JSGCObjectHeader **m, **stk;
@@ -3837,6 +3840,7 @@ static void gcp_give_up(JSRuntime *rt);
 typedef struct GCOCohort GCOCohort;
 struct GCOCohort { struct list_head objs; GCOCohort *next; uint32_t n; uint64_t stamp, born; };
 static void gco_whole(JSRuntime *rt);
+static void gco_close(JSRuntime *rt);
 #if QJS_ENV_VARS || defined(QJS_GC_STRESS)
 static size_t gcp_table_shapes(JSRuntime *rt, uintptr_t *all, size_t n);
 #endif
@@ -7385,8 +7389,8 @@ typedef struct YSite { uint8_t pre, tick; uint16_t pad; uint32_t made, surv, am,
 /* What compiled code reads and writes to make a cell. It reaches all of it from the address of one class, and the distances are a part of the code, also of
    code that is saved and linked into another program: separate variables could be at other distances there. */
 static const uint32_t y_chunk_sz = 65536;
-static uint32_t y_nursery_limit = 512;
-#define Y_NURSERY_LIMIT y_nursery_limit     /* chunks: 32 MB */
+static uint32_t y_nursery_limit = 512;      /* 32 MB, when garbage is looked for by age (y_room_try) */
+#define Y_NURSERY_LIMIT 256     /* chunks: 16 MB */
 /* The nursery of one runtime. Only the thread that runs the runtime touches it. */
 typedef struct YNursery {
     /* the part compiled code knows, see above */
@@ -8082,21 +8086,24 @@ static void y_room_look(JSRuntime *rt, bool more)
    emptied half as often. If twice as many live, it was not that, and emptying it only takes longer: then it is made small again, and tried again later.
    If nearly all live, and live on, a small one is better: it stays in the processor's cache, and to empty it is a short stop. */
 #define Y_ROOM_TIME 4       /* emptying it may take so many pieces if a small one takes less */
-static void y_room_try(JSRuntime *rt, bool full, uint32_t cells, uint32_t ns)
+static void y_room_try(JSRuntime *rt, uint64_t used, uint64_t room, uint32_t cells, uint32_t ns)
 {
     YNursery *yn = rt->nursery;
     size_t h = js_old_size(rt) / y_chunk_sz * 2;
-    uint32_t lim = h < y_nursery_max_init ? y_nursery_max_init : h < Y_NURSERY_LIMIT ? (uint32_t)h : Y_NURSERY_LIMIT;
+    uint32_t lim = h < y_nursery_max_init ? y_nursery_max_init : h < y_nursery_limit ? (uint32_t)h : y_nursery_limit;
     bool longs = rt->gcp.young_t > rt->gcp.slice * Y_ROOM_TIME;
 
-    if (js_env("GCO_ROOM")) fprintf(stderr, "room %u lim %u full %d cells %u lived %u was %u rest %u die %d %.2f ms parked %u\n", yn->max, lim, full, cells, ns, yn->room_was, yn->room_rest, rt->gco.die, rt->gcp.young_t / 3e6, rt->zpark_len);
     if (yn->max > lim * 2) {
         yn->max /= 2;
         yn->room_was = 0;
         return;
     }
-    if (!full)
+    if (used * 2 < room) {
+        /* Something else asked for this. Nearly all lives: were it full once, that would be a long stop. */
+        if (ns > cells / 8 * 7 && yn->max > y_nursery_max_init && used != 0 && rt->gcp.young_t * room / used > rt->gcp.slice * Y_ROOM_TIME)
+            yn->max /= 2;
         return;
+    }
     if (yn->room_was != 0) {                /* it has twice the room since the last time */
         bool twice = ns > yn->room_was / 2 * 3;
 
@@ -18106,10 +18113,11 @@ static void y_collect(JSRuntime *rt)
     rt->gcp.fresh = 0;
     /* It was full and an eighth of it was still in use: the program's objects live longer than it takes to fill, and with more room more of them
        die before they are made old, counted and freed one by one. */
+    rt->gco.taken += used;
     if (rt->gcp.on)
         rt->gcp.young_t = js_cycles() - t, rt->gco.st_young_n = ns, rt->gco.st_young_c = cells;
     if (rt->gcp.on && !y_nursery_fixed)
-        rt->gco.on ? y_room_try(rt, used * 2 >= room, cells, ns) : y_room_look(rt, used * 2 >= room && ns >= cells / 8);
+        rt->gco.on ? y_room_try(rt, used, room, cells, ns) : y_room_look(rt, used * 2 >= room && ns >= cells / 8);
     else if (used >= room && (ns >= cells / 8 || yn->max < y_nursery_max_init) && yn->max < Y_NURSERY_LIMIT && !y_nursery_fixed)
         yn->max *= 2;
     if (yn->livecells > yn->livepeak) yn->livepeak = yn->livecells;
