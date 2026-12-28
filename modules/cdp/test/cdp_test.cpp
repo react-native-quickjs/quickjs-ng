@@ -948,6 +948,17 @@ TEST_F(CDPWaitTest, AStepOutOfAnAsyncFunctionEndsInTheOneThatAwaitsIt) {
   EXPECT_NE(find(R"J("reason":"step")J").find(R"J("functionName":"outer")J"), std::string::npos);
 }
 
+// The generator has never written the slot of `arguments`.
+TEST_F(CDPWaitTest, AnEvaluationReadsTheArgumentsOfAResumedGenerator) {
+  answers_ = {evaluate_command(5, "0", "arguments[0]")};
+  run("function* g(x) { const a = x + arguments[0];\n"
+      "  const b = yield a;\n"
+      "  yield a + b + arguments[0];\n"
+      "  debugger; }\n"
+      "const o = g(4); o.next(); o.next(1); o.next(); 0", "generator.js");
+  EXPECT_NE(find(R"J("id":5)J").find(R"J("value":4)J"), std::string::npos) << find(R"J("id":5)J");
+}
+
 TEST_F(CDPTest, AGroupThatIsResetForgetsItsObjects) {
   QJSCDPSession *s = qjs_cdp_connect(agent_, 0, this, nullptr, true);
   ASSERT_NE(s, nullptr);

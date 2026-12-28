@@ -8400,7 +8400,7 @@ static int js_debug_make_arguments(JSContext *ctx, JSFunctionBytecode *b, JSStac
     int i;
 
     for (i = 0; i < nvars; i++) {
-        if (b->vardefs[b->arg_count + i].is_unmade && JS_IsUndefined(sf->var_buf[i])) {
+        if (b->vardefs[b->arg_count + i].is_unmade && (JS_IsUndefined(sf->var_buf[i]) || JS_IsUninitialized(sf->var_buf[i]))) {
             JSValue arguments = b->is_strict_mode || !b->has_simple_parameter_list ? js_build_arguments(ctx, sf->arg_count, sf->arg_buf) :
                 js_build_mapped_arguments(ctx, sf->arg_count, sf->arg_buf, sf, min_int(sf->arg_count, b->arg_count));
 
