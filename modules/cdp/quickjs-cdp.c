@@ -320,6 +320,7 @@ struct QJSCDPAgent {
   int step_depth, last_depth, last_line, last_col;
   uint32_t ignore_script;
   int ignore_line, ignore_col;
+  bool step_called; /* since the step began the function has called something */
   bool pause_next, pause_async, task_runs;
   const void *pause_task, *waits_for;
   const void *to_run; /* the run of a function that to_place is for, or NULL */

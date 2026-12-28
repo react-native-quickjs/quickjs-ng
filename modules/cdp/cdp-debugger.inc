@@ -1433,6 +1433,8 @@ static void prepare_step(QJSCDPAgent *agent, JSContext *ctx, StepKind kind, int 
   agent->last_line = f.line;
   agent->last_col = f.col;
   agent->ignore_line = 0;
+  agent->step_called = false;
+  agent->waits_for = NULL;
   if (kind == STEP_OUT || flags & JS_DEBUG_TRACE_RETURN) {
     /* out of an async function is into the one that awaits it */
     agent->waits_for = JS_GetDebugAwaiter(ctx, level);
@@ -1491,7 +1493,14 @@ static bool step_stops(QJSCDPAgent *agent, JSContext *ctx, int group, int flags,
     agent->waits_for = f->activation;
     return false;
   }
-  if ((flags & JS_DEBUG_TRACE_CALL) && depth == agent->last_depth) return false;
+  if (depth == agent->last_depth) {
+    if (flags & JS_DEBUG_TRACE_CALL) {
+      agent->step_called = true;
+      return false;
+    }
+    /* `while (f());` is one statement that calls, however often */
+    if (!flags && agent->step_called && f->line == agent->last_line && f->col == agent->last_col) return false;
+  }
   bool skipped = true, any = false;
   EACH_SESSION(s, agent, group) {
     if (!s->debugger_enabled) continue;
