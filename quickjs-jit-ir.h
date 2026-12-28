@@ -252,6 +252,7 @@ typedef struct JJCallee {
     uint8_t selfargs, selfchk;      /* arguments the JS version is for, 2 and 3: reduce and reduceRight; it fills an array made before it starts (JH_ARR_PRISTINE) */
     const void *cfn;
     const struct JJBound *bound;    /* of a bound function: what a call of it comes to; or NULL */
+    const struct JJCall *given;     /* `call`, `apply` and Reflect.apply: the functions they were given; or NULL */
     const JJTpl *tpl;               /* a field initializer that only defines constants; or NULL */
 #if QJS_EMBED
     uint16_t fast, nfast;           /* a host function's entries with C types, in JJInput.fasts */
@@ -276,6 +277,7 @@ typedef struct JJCall {
     uint32_t pc;
     uint8_t n;                      /* targets seen, or JC_MANY */
     uint8_t used;
+    uint8_t list;                   /* of JJCallee.given: one more than the elements of the array that held the arguments; 0 or 255: unknown */
     JJCallee t[JC_WAYS];
 } JJCall;
 

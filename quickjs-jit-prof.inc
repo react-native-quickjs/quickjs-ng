@@ -1126,7 +1126,7 @@ static int jit_bound_of(JSRuntime *rt, JSObject *p, JSJitBound *r)
 }
 
 /* A call is about to be made. */
-static int prof_call(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee, JSValue this_obj, const JSValue *argv, int argc, int ctor)
+static int prof_target(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee, JSValue this_obj, const JSValue *argv, int argc, int ctor)
 {
     JSRuntime *rt = ctx->rt;
     JSJitCall *c = jit_find_call(jf, pc);
@@ -1204,6 +1204,45 @@ many:
         jit_target_free(rt, &c->t[k]);
     c->n = JC_MANY;
     return 1;
+}
+
+/* The same, and what is called through `call`, `apply` or Reflect.apply. */
+static int prof_call(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee, JSValue this_obj, const JSValue *argv, int argc, int ctor)
+{
+    JSObject *p = JS_VALUE_GET_TAG(callee) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(callee) : NULL, *q;
+    JSValue f = this_obj;
+    const JSValue *all = argv;
+    int news = 0, n = 0, listed, nall = argc;
+    JSJitCall *c;
+
+    if (p != NULL && p->class_id == JS_CLASS_C_FUNCTION && !ctor) {
+        listed = p->u.cfunc.c_function.generic_magic == js_function_apply && p->u.cfunc.magic == 0;
+        if (p->u.cfunc.c_function.generic == js_reflect_apply && argc > 0) {
+            f = *argv++;
+            argc--;
+            listed = 1;
+        }
+        if ((listed || p->u.cfunc.c_function.generic == js_function_call) && JS_VALUE_GET_TAG(f) == JS_TAG_OBJECT) {
+            const JSValue *v = argc > 1 ? argv + 1 : NULL;
+
+            n = v != NULL ? argc - 1 : 0;
+            q = listed && n > 0 ? jit_plain_array(ctx, v[0]) : NULL;
+            if (listed) {
+                n = q != NULL ? (int)min_uint32(q->u.array.count, 253) : 0;
+                v = q != NULL ? JS_ARR_VALS_RD(q) : NULL;
+            }
+            news = prof_target(ctx, jf, JIT_GIVEN_AT(pc), f, argc > 0 ? argv[0] : JS_UNDEFINED, v, n, 0);
+            if (listed && (c = jit_find_call(jf, JIT_GIVEN_AT(pc))) != NULL) {
+                int list = argc > 1 && q == NULL ? 255 : argc > 1 ? n + 1 : 0;
+
+                if (list != 0 && c->list != list && c->list != 255) {
+                    c->list = (uint8_t)(c->list == 0 ? list : 255);
+                    news = 1;
+                }
+            }
+        }
+    }
+    return prof_target(ctx, jf, pc, callee, this_obj, all, nall, ctor) | news;
 }
 
 /* Record what the instruction at `ip` is about to do. Returns whether it taught anything. */
