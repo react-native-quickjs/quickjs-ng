@@ -687,7 +687,8 @@ typedef struct QJSGCHooks {
 JS_EXTERN void JS_SetGCHooks(JSRuntime *rt, const QJSGCHooks *hooks);
 /* Returns the new total. Counts towards the next collection. */
 JS_EXTERN int64_t JS_AdjustExternalMemory(JSRuntime *rt, int64_t change);
-/* Gives spare nursery chunks and free pages back. Empty JS stack. */
+/* Gives spare nursery chunks and free pages back. Empty JS stack. The program pays for each page again when it uses it the next time: call this when the
+   process has grown by much or comes to rest, not after every collection. */
 JS_EXTERN void JS_ReleaseSpareMemory(JSRuntime *rt);
 
 /* ---- Buffers --------------------------------------------------------------- */
