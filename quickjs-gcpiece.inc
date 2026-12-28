@@ -331,11 +331,12 @@ static bool gcp_able(JSRuntime *rt)
 }
 
 /* A round is over: a search or a walk, and the freeing of what it found; `now` is in use, of which `alive` lives, and `before` was when it began. A program
-   that makes garbage in cycles faster than it is found and freed would use more and more memory. When three rounds in a row left more than there was before, and
-   that is far more than what lives, all is collected in one stop, at the end of the next reconcile. */
+   that makes garbage in cycles faster than it is found and freed uses more and more memory. That is let be for long, for the stop that ends it is long as well:
+   only when three rounds in a row left more than there was before, and that is eight times what lives, all is collected in one stop, at the end of the next
+   reconcile. Near a memory limit js_gc_last_chance does that at once. */
 static void gcp_keeps_up(JSRuntime *rt, size_t before, size_t now, size_t alive)
 {
-    if (now <= before || now < (size_t)64 << 20 || now / 4 < alive) {
+    if (now <= before || now < (size_t)64 << 20 || now / 8 < alive) {
         rt->gcp.behind = 0;
         return;
     }
