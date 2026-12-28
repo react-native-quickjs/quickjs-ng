@@ -1271,6 +1271,28 @@ TEST_F(CDPWaitTest, AnEvaluationInAModuleHasItsImportMeta) {
   EXPECT_NE(find(R"J("id":7)J").find("SyntaxError"), std::string::npos) << find(R"J("id":7)J");
 }
 
+// The preview while one types reads console.memory. What the command line does is refused, and so is a look at the function that does it.
+TEST_F(CDPWaitTest, AnEvaluationWithoutSideEffectsReadsOnlyWhatChangesNothing) {
+  ASSERT_TRUE(qjs_cdp_add_console(agent_, ctx_));
+  run("function f() {} 0", "f.js");
+  int id = 100;
+  auto refused = [&](const std::string &text) {
+    sent_.clear();
+    send(R"J({"id":)J" + std::to_string(++id) + R"J(,"method":"Runtime.evaluate","params":{"throwOnSideEffect":true,"includeCommandLineAPI":true,"expression":")J" +
+         text + "\"}}");
+    const std::string answer = find("\"id\":" + std::to_string(id));
+    EXPECT_NE(answer.find("\"result\""), std::string::npos) << answer;
+    return answer.find("Possible side-effect") != std::string::npos;
+  };
+  for (const char *text : {"typeof console.memory", "keys(f)", "typeof dir", "x => debug"}) EXPECT_FALSE(refused(text)) << text;
+  for (const char *text :
+       {"debug", "typeof copy", "debug.toString()", "debug(f)", "[f].forEach(debug)", "Reflect.apply(debug, null, [f])", "copy(1)",
+        "JSON.stringify({toJSON: copy})", "debug = 1", "console.memory = 1", "queryObjects(Array)", "monitor(f)", "undebug(f)"})
+    EXPECT_TRUE(refused(text)) << text;
+  EXPECT_EQ(run("f(); 1", "call.js"), 1);
+  EXPECT_EQ(pauses(), 0);
+}
+
 TEST_F(CDPWaitTest, TheScopeOfAModuleIsAllOfIt) {
   static const char source[] = "export let m = 1;\ndebugger;\nm;";
   JSValue v = JS_Eval(ctx_, source, sizeof(source) - 1, "whole.mjs", JS_EVAL_TYPE_MODULE);

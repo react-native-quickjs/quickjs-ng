@@ -2020,11 +2020,11 @@ static JSValue command_set(
   return r < 0 ? JS_EXCEPTION : JS_UNDEFINED;
 }
 
-/* The functions of the command line that only show something. */
+/* console.memory, and the functions of the command line that only show something. */
 static bool command_is_quiet(JSContext *ctx, JSValueConst func, void *native,
                              int magic, void *opaque) {
   (void)ctx, (void)func, (void)opaque;
-  return (native == (void *)command_get && magic) ||
+  return native == (void *)memory_get || (native == (void *)command_get && magic) ||
          (native == (void *)command_call &&
           (magic == CMD_KEYS || magic == CMD_VALUES || magic >= CMD_LAST));
 }
