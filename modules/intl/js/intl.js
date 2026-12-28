@@ -56,6 +56,8 @@
   var ObjectDefineProperty = Object.defineProperty;
   var ObjectCreate = Object.create;
   var ArrayIsArray = Array.isArray;
+  /* For the functions a program supplies, instead of a call: a debugger that evaluates without side effects lets this file's own calls through. */
+  var ReflectApply = Reflect.apply;
   var hasOwn = function (o, k) { return Object.prototype.hasOwnProperty.call(o, k); };
 
   /* ---------------------------------------------------------------------- */
@@ -1074,8 +1076,12 @@
    * object-literal *method shorthand*. Shorthand is used throughout below,
    * because `this` is load-bearing in the prototype methods and an arrow would
    * capture the wrong one.
+   *
+   * native.quiet: a debugger may call this very function when it evaluates without side effects, and a program that replaces the method gains
+   * nothing by it. With `true` it changes the object it is called on.
    */
   function defineMethod(obj, name, len, fn) {
+    native.quiet(fn);
     ObjectDefineProperty(fn, 'name', { value: name, configurable: true });
     ObjectDefineProperty(fn, 'length', { value: len, configurable: true });
     ObjectDefineProperty(obj, name, {
@@ -1100,6 +1106,7 @@
           }
         };
         var f = holder.bound;
+        native.quiet(f);
         ObjectDefineProperty(f, 'name', { value: '', configurable: true });
         ObjectDefineProperty(f, 'length', { value: 1, configurable: true });
         state.boundFormat = f;
@@ -1112,8 +1119,10 @@
    * as true and has to be overridden — a built-in accessor is non-enumerable.
    * Caught by the differential run against node.
    */
+  var formatGetter = Object.getOwnPropertyDescriptor(accessors, 'format').get;
+  native.quiet(formatGetter);
   ObjectDefineProperty(DateTimeFormat.prototype, 'format', {
-    get: Object.getOwnPropertyDescriptor(accessors, 'format').get,
+    get: formatGetter,
     enumerable: false,
     configurable: true
   });
@@ -1574,6 +1583,7 @@
 
   /** Installs a non-enumerable, configurable accessor with no `prototype`. */
   function defineGetter(obj, name, getter) {
+    native.quiet(getter);
     ObjectDefineProperty(getter, 'name', { value: 'get ' + name, configurable: true });
     ObjectDefineProperty(getter, 'length', { value: 0, configurable: true });
     ObjectDefineProperty(obj, name, {
@@ -1639,6 +1649,7 @@
   function boundOf(state, field, len, make) {
     if (state[field] === undefined) {
       var f = make();
+      native.quiet(f);
       ObjectDefineProperty(f, 'name', { value: '', configurable: true });
       ObjectDefineProperty(f, 'length', { value: len, configurable: true });
       state[field] = f;
@@ -3031,9 +3042,9 @@
     if (iterFn === undefined || iterFn === null) {
       throw new TypeError('The list is not iterable');
     }
-    var iter = iterFn.call(list);
+    var iter = ReflectApply(iterFn, list, []);
     for (;;) {
-      var step = iter.next();
+      var step = ReflectApply(iter.next, iter, []);
       if (step.done) break;
       var v = step.value;
       if (typeof v !== 'string') {
@@ -3332,6 +3343,7 @@
       return { value: v, done: false };
     }
   }).m);
+  native.quiet(SegmentIteratorPrototype.next, true);
   ObjectDefineProperty(SegmentIteratorPrototype, Symbol.toStringTag, {
     value: 'Segmenter String Iterator', writable: false, enumerable: false,
     configurable: true
@@ -3357,6 +3369,7 @@
     value: '[Symbol.iterator]', configurable: true
   });
   ObjectDefineProperty(segmentsIterator, 'length', { value: 0, configurable: true });
+  native.quiet(segmentsIterator);
   ObjectDefineProperty(SegmentsPrototype, Symbol.iterator, {
     value: segmentsIterator,
     writable: true, enumerable: false, configurable: true
@@ -3842,7 +3855,7 @@
           if (i > 0) out += ',';
           var element = array[i];
           if (element === undefined || element === null) continue;
-          out += String(element.toLocaleString(locales, options));
+          out += String(ReflectApply(element.toLocaleString, element, [locales, options]));
         }
         return out;
       }
@@ -4409,6 +4422,7 @@
   var Intl = {};
 
   function exposeService(name, ctor) {
+    native.quiet(ctor);
     ObjectDefineProperty(Intl, name, {
       value: ctor, writable: true, enumerable: false, configurable: true
     });

@@ -13,6 +13,12 @@
 
 extern "C" {
 #include "quickjs-cdp.h"
+#if QJS_EMBED
+#include "quickjs-embed.h"
+#endif
+#ifdef QJS_HAVE_INTL
+#include "../../intl/cpp/IntlModuleC.h"
+#endif
 }
 
 #include <atomic>
@@ -648,19 +654,121 @@ TEST_F(CDPWaitTest, TheBufferOfAMemoryNamesIt) {
 }
 
 // A module made before the debugger was enabled runs code that cannot stop: a breakpoint in it is refused, not shown as set.
-TEST_F(CDPTest, AModuleFromBeforeTheDebuggerTakesNoBreakpoints) {
-  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
-  run("var old = new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0,"
-      " 10,4,1,2,0,11])); 1", "module.js");
+// What another program started is not here: the frontend is told where to ask for it, also in what was started from there.
+TEST_F(CDPWaitTest, AStackNamesTheOneOfAnotherProgramThatLedToIt) {
+  static QJSCDPAgent *agent;
+  static QJSCDPStackId stored;
+  agent = agent_;
+  send(R"J({"id":40,"method":"Debugger.setAsyncCallStackDepth","params":{"maxDepth":4}})J");
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(ctx_, global, "outer", JS_NewCFunction(ctx_, [](JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    QJSCDPStackId id = {5, "7.1", false};
+    qjs_cdp_external_task_started(agent, &id);
+    stored = qjs_cdp_store_stack(agent, ctx, "inner");
+    qjs_cdp_external_task_finished(agent, &id);
+    return JS_UNDEFINED;
+  }, "outer", 0));
+  JS_FreeValue(ctx_, global);
+  run("function f() { outer(); } f(); 0", "stacks.js");
+  ASSERT_NE(stored.id, 0u);
+  send(R"J({"id":41,"method":"Debugger.getStackTrace","params":{"stackTraceId":{"id":")J" + std::to_string(stored.id) + "\"}}}");
+  EXPECT_NE(find(R"J("id":41)J").find(R"J("parentId":{"id":"5","debuggerId":"7.1"})J"), std::string::npos) << find(R"J("id":41)J");
+}
+
+// The texts of scripts that no function is left of are kept up to the size that the frontend asks for, and a new frontend is not told of them.
+TEST_F(CDPTest, AScriptWithoutFunctionsIsForgotten) {
+  send(R"J({"id":1,"method":"Debugger.enable","params":{"maxScriptsCacheSize":3000}})J");
+  std::vector<std::string> ids;
+  for (int i = 0; i < 4; i++) {
+    sent_.clear();
+    run((i == 0 ? "function stays() {} 0;" : "0;") + std::string(1000, ' '), ("gone" + std::to_string(i) + ".js").c_str());
+    const std::string parsed = find("Debugger.scriptParsed");
+    const size_t at = parsed.find(R"J("scriptId":")J") + 12;
+    ids.push_back(parsed.substr(at, parsed.find('"', at) - at));
+  }
+  send(R"J({"id":2,"method":"HeapProfiler.collectGarbage"})J");
+  for (int i = 0; i < 4; i++) {
+    send(R"J({"id":1)J" + std::to_string(i) + R"J(,"method":"Debugger.getScriptSource","params":{"scriptId":")J" + ids[i] + "\"}}");
+    const std::string answer = find(R"J("id":1)J" + std::to_string(i));
+    EXPECT_EQ(answer.find("scriptSource") != std::string::npos, i == 0 || i == 3) << answer;
+  }
+  send(R"J({"id":3,"method":"Debugger.disable"})J");
   sent_.clear();
+  send(R"J({"id":4,"method":"Debugger.enable"})J");
+  EXPECT_NE(find("gone0.js"), "");
+  EXPECT_EQ(find("gone3.js"), "");
+}
+
+// A module is compiled without places to stop as long as nobody debugs. It gets them later, with its instances and those that it calls.
+TEST_F(CDPWaitTest, AModuleFromBeforeTheDebuggerStops) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  send(R"J({"id":30,"method":"Debugger.disable"})J");
+  sent_.clear();
+  // the module, where $0 at 23 is exported as "a"; and one that is not used yet
+  run("var bytes = new Uint8Array([0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 7,5,1,1,97,0,0, 10,5,1,3,0,1,11]);\n"
+      "var old = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.a;\n"
+      "var unused = new WebAssembly.Module(bytes);\n"
+      "for (let i = 0; i < 100; i++) old(); 1", "module.js");
   send(R"J({"id":31,"method":"Debugger.enable"})J");
   const std::string parsed = find("\"WebAssembly\"");
   ASSERT_NE(parsed, "");
   const size_t at = parsed.find(R"J("scriptId":")J") + 12;
   const std::string id = parsed.substr(at, parsed.find('"', at) - at);
-  send(R"J({"id":32,"method":"Debugger.setBreakpoint","params":{"location":{"scriptId":")J" + id +
-       R"J(","lineNumber":0,"columnNumber":23}}})J");
-  EXPECT_NE(find(R"J("id":32)J").find("Could not resolve breakpoint"), std::string::npos);
+  send(R"J({"id":32,"method":"Debugger.setBreakpoint","params":{"location":{"scriptId":")J" + id + R"J(","lineNumber":0,"columnNumber":30}}})J");
+  EXPECT_NE(find(R"J("id":32)J").find("\"actualLocation\""), std::string::npos) << find(R"J("id":32)J");
+  const int before = pauses();
+  run("old(); 0", "call.js");
+  EXPECT_EQ(pauses(), before + 1);
+  run("new WebAssembly.Instance(unused).exports.a(); 0", "late.js");
+  EXPECT_EQ(pauses(), before + 2);
+}
+
+// The entries of a table know the code of their functions.
+TEST_F(CDPWaitTest, AModuleFromBeforeTheDebuggerStopsInACallThroughATable) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  send(R"J({"id":30,"method":"Debugger.disable"})J");
+  sent_.clear();
+  // $0 at 46 is the entry 0 of a table; $1, exported as "a", calls that
+  run("var a = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,3,2,0,0, 4,4,1,112,0,1,"
+      " 7,5,1,1,97,0,1, 9,7,1,0,65,0,11,1,0, 10,13,2,3,0,1,11,7,0,65,0,17,0,0,11]))).exports.a;\n"
+      "for (let i = 0; i < 100; i++) a(); 1", "module.js");
+  send(R"J({"id":31,"method":"Debugger.enable"})J");
+  const std::string parsed = find("\"WebAssembly\"");
+  ASSERT_NE(parsed, "");
+  const size_t at = parsed.find(R"J("scriptId":")J") + 12;
+  const std::string id = parsed.substr(at, parsed.find('"', at) - at);
+  send(R"J({"id":32,"method":"Debugger.setBreakpoint","params":{"location":{"scriptId":")J" + id + R"J(","lineNumber":0,"columnNumber":46}}})J");
+  const int before = pauses();
+  run("a(); 0", "call.js");
+  EXPECT_EQ(pauses(), before + 1);
+}
+
+// While a function of the module runs its code stays: it stops from the next call from outside on.
+TEST_F(CDPWaitTest, AModuleThatRunsStopsLater) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  send(R"J({"id":30,"method":"Debugger.disable"})J");
+  sent_.clear();
+  JSValue global = JS_GetGlobalObject(ctx_);
+  static QJSCDPAgent *agent;
+  agent = agent_;
+  JS_SetContextOpaque(ctx_, static_cast<CDPTest *>(this));
+  JS_SetPropertyStr(ctx_, global, "enable", JS_NewCFunction(ctx_, [](JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    const std::string m = R"J({"id":31,"method":"Debugger.enable"})J";
+    qjs_cdp_send_message(agent, JS_GetContextOpaque(ctx), m.c_str(), m.size());
+    return JS_UNDEFINED;
+  }, "enable", 0));
+  JS_FreeValue(ctx_, global);
+  // import m.f; export "a" of $1: call $0, nop
+  EXPECT_EQ(run("var on = true, a = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,4,1,96,0,0,"
+      " 2,7,1,1,109,1,102,0,0, 3,2,1,0, 7,5,1,1,97,0,1, 10,7,1,5,0,16,0,1,11])), {m: {f() { if (on) enable(); on = false; }}}).exports.a; a(); 5", "runs.js"), 5);
+  const std::string parsed = find("\"WebAssembly\"");
+  ASSERT_NE(parsed, "");
+  const size_t at = parsed.find(R"J("scriptId":")J") + 12;
+  const std::string id = parsed.substr(at, parsed.find('"', at) - at);
+  send(R"J({"id":32,"method":"Debugger.setBreakpoint","params":{"location":{"scriptId":")J" + id + R"J(","lineNumber":0,"columnNumber":41}}})J");
+  const int before = pauses();
+  run("a(); 0", "again.js");
+  EXPECT_EQ(pauses(), before + 1);
 }
 
 // A trap, and an exception that the module catches, stop where they are thrown; "never pause here" is for that place alone.
@@ -894,6 +1002,142 @@ TEST_F(CDPTest, AnEvaluationWithoutSideEffectsDoesNotWriteToWebAssembly) {
   EXPECT_TRUE(quiet("memory.buffer.byteLength"));
 }
 
+// Of what the native functions do, only what the program could see is refused.
+TEST_F(CDPTest, AnEvaluationWithoutSideEffectsRunsWhatChangesNothing) {
+  run("var bytes = new Uint8Array(3), all = /[0-9]/g; 0", "old.js");
+  const auto quiet = [&](const std::string &text) {
+    sent_.clear();
+    send(R"J({"id":50,"method":"Runtime.evaluate","params":{"throwOnSideEffect":true,"expression":")J" + text + R"J("}})J");
+    return find(R"J("id":50)J").find("side-effect") == std::string::npos;
+  };
+  EXPECT_TRUE(quiet("Reflect.isExtensible(bytes)"));
+  EXPECT_TRUE(quiet("bytes.filter(() => true)"));
+  EXPECT_FALSE(quiet("bytes.set([1])"));
+  EXPECT_TRUE(quiet("new AsyncDisposableStack().disposeAsync(); 1"));
+  for (const char *text : {"'1234'.match(all)", "'1234'.replace(all, 'e')", "'1234'.replaceAll(all, 'e')"}) {
+    run("all.lastIndex = 2; 0", "set.js");
+    EXPECT_FALSE(quiet(text)) << text;
+    EXPECT_EQ(run("all.lastIndex", "look.js"), 2) << text;
+  }
+  EXPECT_TRUE(quiet("'1234'.match(/[0-9]/g)"));
+}
+
+// The `prototype` of a function is made when it is first asked for, here where objects of the evaluation were before: it is not one of them.
+TEST_F(CDPTest, AnEvaluationWithoutSideEffectsDoesNotWriteToAPrototypeMadeInIt) {
+  run("var old = []; for (let i = 0; i < 500; i++) old.push((0, eval)('(function () {})')); 1", "old.js");
+  send(R"J({"id":50,"method":"Runtime.evaluate","params":{"throwOnSideEffect":true,"expression":"(() => { for (let i = 0; i < 5000; i++) { const o = {}; o.a = i; }for (const f of old) try { f.prototype.mark = 1; } catch {} })()"}})J");
+  EXPECT_EQ(run("old.filter(f => f.prototype.mark).length", "look.js"), 0);
+}
+
+#ifdef QJS_HAVE_INTL
+// Intl is written in JavaScript, with caches of its own. Its functions may be called, but what they are given may change nothing, and neither may what
+// has taken the place of one of them.
+TEST_F(CDPTest, AnEvaluationWithoutSideEffectsMayUseIntl) {
+  qjs_intl_install_desktop_platform();
+  qjs_intl_install(ctx_);
+  const auto quiet = [&](const std::string &text) {
+    sent_.clear();
+    send(R"J({"id":50,"method":"Runtime.evaluate","params":{"throwOnSideEffect":true,"expression":")J" + text + R"J("}})J");
+    const std::string all = find(R"J("id":50)J");
+    return all.find("side-effect") != std::string::npos ? "effect" : all.find("exceptionDetails") != std::string::npos ? "error " + all : "ok";
+  };
+  // before the program has used Intl, and what is made for it stays
+  EXPECT_EQ(quiet("(5).toLocaleString('en')"), "ok");
+  EXPECT_EQ(quiet("typeof Intl"), "ok");
+  EXPECT_EQ(quiet("Intl.mark = 1"), "effect");
+  EXPECT_EQ(quiet("Intl.NumberFormat.mark = 1"), "effect");
+  EXPECT_EQ(run("Intl.mark === undefined && Intl.NumberFormat.mark === undefined ? 1 : 0", "look.js"), 1);
+  run("var nf = new Intl.NumberFormat('en'), col = new Intl.Collator('en'), dtf = new Intl.DateTimeFormat('en'), list = [], seen = new Set([1, 2]),\n"
+      "seg = new Intl.Segmenter('en').segment('a b')[Symbol.iterator](), lf = new Intl.ListFormat('en'), words = new Set(['a', 'b']).values(); 1", "make.js");
+  for (const char *text :
+       {"nf.format(1234.5)", "nf.formatToParts(1)", "nf.resolvedOptions()", "col.compare('a', 'b')", "dtf.format(new Date(5))", "dtf.format(5)",
+        "new Intl.PluralRules('en').select(2)", "new Intl.Locale('en-US').maximize().toString()", "new Intl.Locale('en-US').region",
+        "Intl.getCanonicalLocales('EN-us')[0]", "Intl.DateTimeFormat.supportedLocalesOf(['en'])", "lf.format(['a', 'b'])", "'a'.localeCompare('b')",
+        "'a'.toLocaleUpperCase('tr')", "[1, 2].toLocaleString('de')", "new Date(5).toLocaleDateString('en')", "[...new Intl.Segmenter('en').segment('a b')].length",
+        "new Intl.NumberFormat('en', {get style() { return 'percent' }}).format(1)"})
+    EXPECT_EQ(quiet(text), "ok") << text;
+#if QJS_REGVM
+  // the stack VM refuses every write to an object
+  EXPECT_EQ(quiet("new Intl.NumberFormat('en').format.x = 1"), "ok");
+#endif
+  for (const char *text :
+       {"nf.format.x = 1", "col.compare.x = 1", "dtf.format.x = 1", "seg.next()", "Intl.getCanonicalLocales = null",
+        "new Intl.NumberFormat('en', {get style() { list.push(1); return 'percent' }})", "nf.format({valueOf() { list.push(1); return 1 }})",
+        "new Intl.NumberFormat({toString: list.push.bind(list), length: 1, 0: 'en'}, {style: {toString: list.push.bind(list)}})",
+        "[{__proto__: list, toLocaleString: list.push.bind(list)}].toLocaleString()", "lf.format(words)",
+        "[Object.assign([], {toLocaleString: seen.clear.bind(seen)})].toLocaleString()"})
+    EXPECT_EQ(quiet(text), "effect") << text;
+  EXPECT_EQ(run("list.length", "look.js"), 0);
+  EXPECT_EQ(run("[...words].length + seen.size", "look.js"), 4);
+  EXPECT_EQ(run("seg.next().value.index", "look.js"), 0);
+  // an element with a native method of its own that changes the element
+  run("var held = [7]; held.toLocaleString = Array.prototype.pop; 1", "make.js");
+  EXPECT_EQ(quiet("[held].toLocaleString()"), "effect");
+  EXPECT_EQ(run("held.length", "look.js"), 1);
+  // a method that was replaced is the program's own function, also with the text or the name of the one before
+  run("var count = 0; const format = Intl.NumberFormat.prototype.formatToParts;\n"
+      "Intl.NumberFormat.prototype.formatToParts = function formatToParts(x) { count++; return format.call(this, x); }; 1", "replace.js");
+  EXPECT_EQ(quiet("nf.formatToParts(1)"), "effect");
+  EXPECT_EQ(run("count", "look.js"), 0);
+  run("Intl.Collator.prototype.resolvedOptions = Array.prototype.push.bind(list); 1", "replace.js");
+  EXPECT_EQ(quiet("col.resolvedOptions(1)"), "effect");
+  EXPECT_EQ(run("list.length", "look.js"), 0);
+  // the parts of the layer that are not for the program
+  EXPECT_EQ(quiet("Intl.__qjsPerf.reset()"), "effect");
+  EXPECT_EQ(quiet("[1].forEach(Intl.__qjsPerf.reset, Intl.__qjsPerf)"), "effect");
+}
+#endif
+
+// A client may run a script for the commands of the console. A pause that was asked for before is for the expression.
+TEST_F(CDPTest, APauseIsNotSpentOnTheCommandsOfTheConsole) {
+  qjs_cdp_free(agent_);
+  static QJSCDPSession *session;
+  const auto dispatch = [](const std::string &m) { qjs_cdp_dispatch(session, m.c_str(), m.size()); };
+  QJSCDPClient client = {};
+  client.opaque = this;
+  client.send = &CDPTest::collect;
+  client.command_line_api = [](void *, JSContext *ctx, JSValueConst) {
+    const char code[] = "globalThis.commands = 1;";
+    JS_FreeValue(ctx, JS_Eval(ctx, code, sizeof(code) - 1, "commands.js", JS_EVAL_TYPE_GLOBAL));
+  };
+  agent_ = qjs_cdp_new_agent(rt_, &client);
+  QJSCDPContextInfo info = {};
+  info.group = 1;
+  qjs_cdp_context_created(agent_, ctx_, &info);
+  qjs_cdp_set_wait_hook(agent_, [](void *, bool paused) {
+    const char go[] = R"J({"id":99,"method":"Debugger.resume"})J";
+    if (paused) qjs_cdp_dispatch(session, go, sizeof(go) - 1);
+  }, nullptr);
+  session = qjs_cdp_connect(agent_, 1, this, nullptr, true);
+  dispatch(R"J({"id":48,"method":"Debugger.enable"})J");
+  dispatch(R"J({"id":49,"method":"Debugger.pause"})J");
+  dispatch(R"J({"id":50,"method":"Runtime.evaluate","params":{"includeCommandLineAPI":true,"expression":"commands + 1\n//# sourceURL=typed.js"}})J");
+  int pauses = 0;
+  for (const auto &m : sent_) pauses += m.find("Debugger.paused") != std::string::npos;
+  EXPECT_EQ(pauses, 1);
+  // the commands are script 1
+  EXPECT_NE(find("typed.js").find(R"J("scriptId":"2")J"), std::string::npos) << find("typed.js");
+  EXPECT_NE(find("Debugger.paused").find(R"J("location":{"scriptId":"2")J"), std::string::npos) << find("Debugger.paused");
+  EXPECT_NE(find(R"J("id":50)J").find("\"value\":2"), std::string::npos) << find(R"J("id":50)J");
+  qjs_cdp_disconnect(session);
+}
+
+#if QJS_EMBED
+// A page may forbid eval(); who types into the console is not the page, unless the frontend says so.
+TEST_F(CDPTest, AnEvaluationMayUseEvalWhereTheHostRefusesIt) {
+  JS_SetCodegenHook(rt_, [](JSContext *, JSValueConst, bool, JSValue *, void *) { return 0; }, nullptr);
+  const auto evaluate = [&](const std::string &more) {
+    sent_.clear();
+    send(R"J({"id":50,"method":"Runtime.evaluate","params":{)J" + more + R"J("expression":"eval('20 + 1') * new Function('return 2')()"}})J");
+    return find(R"J("id":50)J");
+  };
+  EXPECT_NE(evaluate("").find("\"value\":42"), std::string::npos);
+  EXPECT_NE(evaluate(R"J("allowUnsafeEvalBlockedByCSP":true,)J").find("\"value\":42"), std::string::npos);
+  EXPECT_NE(evaluate(R"J("allowUnsafeEvalBlockedByCSP":false,)J").find("EvalError"), std::string::npos);
+  EXPECT_EQ(run("try { eval('1') } catch (e) { e instanceof EvalError ? 7 : 8 }", "page.js"), 7);
+}
+#endif
+
 // The variables that a function does not use are gone when its maker has returned, and a scope without any is none.
 TEST_F(CDPWaitTest, AFunctionListsOnlyTheVariablesItHolds) {
   run("function make() { let held = 1, lost = 2; { let gone = 3; return function f() { return held; }; } }\n"
@@ -1044,6 +1288,25 @@ TEST_F(CDPWaitTest, AnEvaluationReadsTheArgumentsOfAResumedGenerator) {
       "  debugger; }\n"
       "const o = g(4); o.next(); o.next(1); o.next(); 0", "generator.js");
   EXPECT_NE(find(R"J("id":5)J").find(R"J("value":4)J"), std::string::npos) << find(R"J("id":5)J");
+}
+
+// Both classes have a method, a getter and a field of the same names: the evaluated code has those of the class it is in.
+TEST_F(CDPWaitTest, APrivateNameIsThatOfTheClassAroundIt) {
+  const std::string members = "[this.#m(), this.#g, this.#f, this.#f = this.#f + '!', this.#f, #m in this].join()";
+  run("class A { #f = 'af'; #m() { return 'am'; } get #g() { return 'ag'; } inA() { debugger; return [this.#m, this.#g, this.#f]; } }\n"
+      "class B extends A { #f = 'bf'; #m() { return 'bm'; } get #g() { return 'bg'; } inB() { debugger; } arrow() { [1].forEach(() => { this; debugger; }); } }\n"
+      "class C { static #f = 'cf'; static #m() { return 'cm'; } }\n"
+      "class D extends C { static #f = 'df'; static #m() { return 'dm'; } static inD() { debugger; } }\n"
+      "const b = new B; 0", "private.js");
+  int id = 5;
+  for (const char *call : {"b.inB()", "b.arrow()", "b.inA()", "D.inD()"}) {
+    answers_ = {evaluate_command(id, "0", id == 8 ? "this.#m() + this.#f" : members)};
+    run(std::string(call) + "; 0", ("call" + std::to_string(id++) + ".js").c_str());
+  }
+  EXPECT_NE(find(R"J("id":5)J").find("bm,bg,bf,bf!,bf!,true"), std::string::npos) << find(R"J("id":5)J");
+  EXPECT_NE(find(R"J("id":6)J").find("bm,bg,bf!,bf!!,bf!!,true"), std::string::npos) << find(R"J("id":6)J");
+  EXPECT_NE(find(R"J("id":7)J").find("am,ag,af,af!,af!,true"), std::string::npos) << find(R"J("id":7)J");
+  EXPECT_NE(find(R"J("id":8)J").find("dmdf"), std::string::npos) << find(R"J("id":8)J");
 }
 
 TEST_F(CDPWaitTest, AStepInAnAsyncFunctionOutlivesAnotherPause) {
@@ -1733,6 +1996,382 @@ TEST_F(CDPWaitTest, TheStateMovesToAnotherAgent) {
   EXPECT_EQ(pauses(), 2);
 }
 
+// --- an agent made after the program started ---------------------------------
+
+class CDPLateTest : public CDPWaitTest {
+ public:
+  void SetUp() override {
+    rt_ = JS_NewRuntime();
+    JS_KeepScripts(rt_, true);
+    ctx_ = JS_NewContext(rt_);
+  }
+
+  void attach() {
+    agent_ = qjs_cdp_new(ctx_, 1, &CDPTest::collect, static_cast<CDPTest *>(this));
+    qjs_cdp_set_wait_hook(agent_, &CDPWaitTest::wait, this);
+    send(R"J({"id":1,"method":"Debugger.enable"})J");
+  }
+
+  void module(const std::string &source, const char *name) {
+    JSValue v = JS_Eval(ctx_, source.c_str(), source.size(), name, JS_EVAL_TYPE_MODULE);
+    ASSERT_FALSE(JS_IsException(v));
+    JS_FreeValue(ctx_, v);
+    drain();
+  }
+
+  /// Sets a breakpoint in a script by its name; whether it has a place.
+  bool stopAt(const char *url, int line) {
+    return ask(std::string(R"J("method":"Debugger.setBreakpointByUrl","params":{"url":")J") + url + R"J(","lineNumber":)J" +
+               std::to_string(line) + "}").find("scriptId") != std::string::npos;
+  }
+
+  /// Where the program paused, as "line line ..." of the innermost frames.
+  std::string places() {
+    std::string all;
+    std::lock_guard<std::mutex> guard(lock_);
+    for (const auto &m : sent_) {
+      if (m.find("Debugger.paused") == std::string::npos) continue;
+      size_t at = m.find("\"location\":");
+      at = m.find("\"lineNumber\":", at) + 13;
+      all += (all.empty() ? "" : " ") + m.substr(at, m.find_first_of(",}", at) - at);
+    }
+    return all;
+  }
+
+  void warm(const char *call) {
+    run("for (let i = 0; i < 20000; i++) " + std::string(call) + "; 0", "warm.js");
+  }
+};
+
+TEST_F(CDPLateTest, AnAgentHearsOfTheScriptsThatRan) {
+  run("function one() { return 1; } 0;\n//# sourceMappingURL=one.map", "one.js");
+  run("  0;", "two.js");
+  module("export function three() {}\nglobalThis.three = three;", "three.mjs");
+  run("(0, eval)('function four() {}\\n//# sourceURL=four.js'); 0", "five.js");
+  attach();
+  std::string names;
+  for (const auto &m : sent_)
+    if (m.find("Debugger.scriptParsed") != std::string::npos) {
+      const size_t at = m.find("\"url\":\"") + 7;
+      names += m.substr(at, m.find('"', at) - at) + " ";
+    }
+  EXPECT_EQ(names, "one.js two.js three.mjs five.js four.js ");
+  EXPECT_NE(find("one.js").find(R"J("sourceMapURL":"one.map")J"), std::string::npos) << find("one.js");
+  EXPECT_NE(find("three.mjs").find(R"J("isModule":true)J"), std::string::npos) << find("three.mjs");
+  const std::string source = ask(R"J("method":"Debugger.getScriptSource","params":{"scriptId":")J" + scriptId(find("two.js")) + "\"}");
+  EXPECT_NE(source.find(R"J("scriptSource":"  0;")J"), std::string::npos) << source;
+}
+
+TEST_F(CDPLateTest, WithoutKeptScriptsThereAreNone) {
+  JS_KeepScripts(rt_, false);
+  run("function one() {} 0", "one.js");
+  attach();
+  EXPECT_EQ(find("one.js"), "");
+}
+
+// Scripts without functions go when there are many.
+TEST_F(CDPLateTest, KeptScriptsWithoutFunctionsAreForgotten) {
+  run("function stays() {} 0", "stays.js");
+  for (int i = 0; i < 2000; i++) {
+    run("0", "gone.js");
+    if (i % 100 == 0) JS_RunGC(rt_);
+  }
+  attach();
+  int n = 0;
+  for (const auto &m : sent_) n += m.find("gone.js") != std::string::npos;
+  EXPECT_NE(find("stays.js"), "");
+  EXPECT_LT(n, 600);
+}
+
+TEST_F(CDPLateTest, FunctionsOfAScriptThatRanStop) {
+  run("function outer(a) {\n"
+      "  const g = () => {\n"
+      "    return a + 1;\n"
+      "  };\n"
+      "  return g;\n"
+      "}\n"
+      "var made = outer(5);\n"
+      "class K {\n"
+      "  #x = 7;\n"
+      "  y = this.#x + 1;\n"
+      "  get x() {\n"
+      "    return this.#x;\n"
+      "  }\n"
+      "  #p() {\n"
+      "    return this.#x;\n"
+      "  }\n"
+      "  p() { return this.#p(); }\n"
+      "}\n"
+      "var k = new K(); made(); k.x; k.p(); 0", "old.js");
+  warm("{ made(); outer(1)(); k.p(); k.x; new K(); }");
+  attach();
+  EXPECT_TRUE(stopAt("old.js", 2));
+  EXPECT_EQ(run("made()", "a.js"), 6);
+  EXPECT_EQ(places(), "2");
+  EXPECT_EQ(run("outer(8)()", "b.js"), 9);
+  EXPECT_EQ(places(), "2 2");
+  EXPECT_TRUE(stopAt("old.js", 9));
+  EXPECT_TRUE(stopAt("old.js", 11));
+  EXPECT_TRUE(stopAt("old.js", 14));
+  sent_.clear();
+  EXPECT_EQ(run("k.x", "c.js"), 7);
+  EXPECT_EQ(run("k.p()", "d.js"), 7);
+  EXPECT_EQ(run("new K().y", "e.js"), 8);
+  EXPECT_EQ(places(), "11 14 9");
+  // and without the debugger it goes on
+  qjs_cdp_free(agent_);
+  agent_ = nullptr;
+  EXPECT_EQ(run("made() + outer(1)() + k.p() + k.x + new K().y", "f.js"), 6 + 2 + 7 + 7 + 8);
+}
+
+TEST_F(CDPLateTest, AModuleThatRanStops) {
+  module("let count = 0;\n"
+         "export function add(n) {\n"
+         "  count += n;\n"
+         "  return count;\n"
+         "}\n"
+         "globalThis.add = add;", "old.mjs");
+  attach();
+  EXPECT_TRUE(stopAt("old.mjs", 2));
+  EXPECT_EQ(run("add(2)", "a.js"), 2);
+  EXPECT_EQ(run("add(3)", "a.js"), 5);
+  EXPECT_EQ(places(), "2 2");
+}
+
+// What waits goes on with the code it has; the next call has the new one.
+TEST_F(CDPLateTest, AnAsyncFunctionThatWaitedStopsInTheNextCall) {
+  run("var go, sum = 0;\n"
+      "async function f(n) {\n"
+      "  sum += n;\n"
+      "  await new Promise(r => { go = r; });\n"
+      "  sum += n;\n"
+      "}\n"
+      "function* g(n) {\n"
+      "  yield n;\n"
+      "  yield n + 1;\n"
+      "}\n"
+      "f(1); var it = g(1); it.next(); 0", "old.js");
+  attach();
+  EXPECT_TRUE(stopAt("old.js", 4));
+  EXPECT_TRUE(stopAt("old.js", 8));
+  run("go(); 0", "a.js");
+  drain();
+  EXPECT_EQ(run("sum", "a.js"), 2);
+  EXPECT_EQ(run("it.next().value", "a.js"), 2);
+  EXPECT_EQ(places(), "");
+  run("f(10); go(); 0", "b.js");
+  drain();
+  EXPECT_EQ(run("sum", "b.js"), 22);
+  EXPECT_EQ(run("it = g(5); it.next(); it.next().value", "b.js"), 6);
+  EXPECT_EQ(places(), "4 8");
+}
+
+TEST_F(CDPLateTest, AStepGoesIntoAScriptThatRan) {
+  run("function inner() {\n  return 4;\n}\n0", "old.js");
+  attach();
+  answers_ = {R"J({"id":70,"method":"Debugger.stepInto"})J", R"J({"id":71,"method":"Debugger.stepInto"})J"};
+  EXPECT_EQ(run("debugger;\ninner();", "a.js"), 4);
+  EXPECT_EQ(places(), "0 1 1");
+}
+
+TEST_F(CDPLateTest, APauseStopsInAScriptThatRan) {
+  run("function f() {\n  return 4;\n}\n0", "old.js");
+  JSValue global = JS_GetGlobalObject(ctx_), f = JS_GetPropertyStr(ctx_, global, "f");
+  attach();
+  ask(R"J("method":"Debugger.pause")J");
+  JS_FreeValue(ctx_, JS_Call(ctx_, f, global, 0, nullptr));
+  EXPECT_EQ(places(), "1");
+  JS_FreeValue(ctx_, f);
+  JS_FreeValue(ctx_, global);
+}
+
+// A function that runs when the breakpoint comes goes on with its code, and stops in a later call: also when the program never ends.
+TEST_F(CDPLateTest, AFunctionThatRunsStopsInALaterCall) {
+  static CDPLateTest *self;
+  self = this;
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(ctx_, global, "attach", JS_NewCFunction(ctx_, [](JSContext *, JSValueConst, int, JSValueConst *) {
+    self->attach();
+    self->stopAt("old.js", 2);
+    return JS_UNDEFINED;
+  }, "attach", 0));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(run("var k = 7;\nfunction tick(on, n) { if (on) attach(); let s = 0;\n  for (let i = 0; i < n; i++) s += k;\n  return s; }\n"
+                "let sum = 0;\nfor (let i = 0; i < 200000 && !globalThis.done; i++) { sum += tick(i == 50000, 1); }\nsum / 7", "old.js"), 200000);
+  EXPECT_GE(pauses(), 1);
+  EXPECT_EQ(places().substr(0, 1), "2");
+}
+
+TEST_F(CDPLateTest, AFunctionThatRanStopsInTheNextTask) {
+  static CDPLateTest *self;
+  self = this;
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(ctx_, global, "attach", JS_NewCFunction(ctx_, [](JSContext *, JSValueConst, int, JSValueConst *) {
+    self->attach();
+    self->stopAt("old.js", 1);
+    return JS_UNDEFINED;
+  }, "attach", 0));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(run("function f(on) { if (on) attach();\n  return 5; }\nf(true)", "old.js"), 5);
+  EXPECT_EQ(places(), "");
+  drain();
+  EXPECT_EQ(run("f(false)", "a.js"), 5);
+  EXPECT_EQ(places(), "1");
+}
+
+// An agent from the start does nothing to the program before a frontend turns the debugger on, and the program has its code back afterwards.
+TEST_F(CDPLateTest, AnAgentThatNobodyUsesLeavesTheProgramAlone) {
+  agent_ = qjs_cdp_new(ctx_, 1, &CDPTest::collect, static_cast<CDPTest *>(this));
+  qjs_cdp_set_wait_hook(agent_, &CDPWaitTest::wait, this);
+  run("function f(n) {\n  let s = 0;\n  for (let i = 0; i < n; i++) s += i;\n  return s;\n}\n0", "f.js");
+  EXPECT_EQ(find("f.js"), "");
+#if defined(QJS_JIT_DEBUG) && QJS_JIT_DEBUG
+  JSValue global = JS_GetGlobalObject(ctx_), f = JS_GetPropertyStr(ctx_, global, "f");
+  auto compiled = [&] {
+    JS_JITTestFunction(ctx_, f, 1);
+    run("for (let i = 0; i < 50; i++) f(50); 0", "warm.js");
+    JS_JITTestFunction(ctx_, f, 2);
+    for (int i = 0; i < 500 && JS_JITTestFunction(ctx_, f, 0) != 2; i++) {
+      run("f(50); 0", "warm.js");
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return JS_JITTestFunction(ctx_, f, 0);
+  };
+  EXPECT_EQ(compiled(), 2);
+#endif
+  for (int i = 0; i < 3; i++) {
+    sent_.clear();
+    send(R"J({"id":1,"method":"Debugger.enable"})J");
+    EXPECT_NE(find("f.js"), "") << i;
+    EXPECT_TRUE(stopAt("f.js", 3));
+    EXPECT_EQ(run("f(3)", "a.js"), 3);
+    EXPECT_EQ(places(), "3") << i;
+#if defined(QJS_JIT_DEBUG) && QJS_JIT_DEBUG
+    EXPECT_NE(compiled(), 2);
+#endif
+    qjs_cdp_free(agent_);
+    EXPECT_EQ(run("f(4)", "b.js"), 6);
+#if defined(QJS_JIT_DEBUG) && QJS_JIT_DEBUG
+    EXPECT_EQ(compiled(), 2) << i;
+#endif
+    agent_ = qjs_cdp_new(ctx_, 1, &CDPTest::collect, static_cast<CDPTest *>(this));
+    qjs_cdp_set_wait_hook(agent_, &CDPWaitTest::wait, this);
+  }
+#if defined(QJS_JIT_DEBUG) && QJS_JIT_DEBUG
+  JS_FreeValue(ctx_, f);
+  JS_FreeValue(ctx_, global);
+#endif
+}
+
+// A session that turns the debugger off takes the stops away, also from what was compiled meanwhile.
+TEST_F(CDPLateTest, ASessionThatLeavesTakesTheStopsAway) {
+  QJSCDPClient client = {};
+  client.opaque = this;
+  client.send = [](void *opaque, void *, const char *json, size_t len) {
+    collect(static_cast<CDPTest *>(opaque), nullptr, json, len);
+  };
+  run("function a() {\n  return 1;\n}\n0", "a.js");
+  agent_ = qjs_cdp_new_agent(rt_, &client);
+  QJSCDPContextInfo info = {};
+  info.id = info.group = 1;
+  qjs_cdp_context_created(agent_, ctx_, &info);
+  qjs_cdp_set_wait_hook(agent_, &CDPWaitTest::wait, this);
+  auto tell = [](QJSCDPSession *s, const char *m) { qjs_cdp_dispatch(s, m, strlen(m)); };
+  for (int i = 0; i < 2; i++) {
+    sent_.clear();
+    QJSCDPSession *s = qjs_cdp_connect(agent_, 1, this, nullptr, true);
+    tell(s, R"J({"id":1,"method":"Debugger.enable"})J");
+    EXPECT_NE(find("a.js"), "") << i;
+    run("function b() {\n  return 2;\n}\n0", "b.js");
+    tell(s, R"J({"id":2,"method":"Debugger.disable"})J");
+    EXPECT_EQ(run("a() + b()", "c.js"), 3);
+    JS_RunGC(rt_);
+    JSDebugStop *stops = nullptr;
+    EXPECT_EQ(JS_GetDebugStops(ctx_, (uint32_t)atoi(scriptId(find("b.js")).c_str()), &stops), 0);
+    js_free(ctx_, stops);
+    qjs_cdp_disconnect(s);
+  }
+}
+
+TEST_F(CDPLateTest, AWebAssemblyModuleChangesToo) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  // $0 at 23 is exported as "a"
+  run("var a = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 7,5,1,1,97,0,0,"
+      " 10,5,1,3,0,1,11]))).exports.a; for (let i = 0; i < 100; i++) a(); 0", "module.js");
+  for (int i = 0; i < 3; i++) {
+    attach();
+    const std::string parsed = find("\"WebAssembly\"");
+    ASSERT_NE(parsed, "");
+    send(R"J({"id":32,"method":"Debugger.setBreakpoint","params":{"location":{"scriptId":")J" + scriptId(parsed) + R"J(","lineNumber":0,"columnNumber":30}}})J");
+    const int before = pauses();
+    run("a(); 0", "call.js");
+    EXPECT_EQ(pauses(), before + 1) << i;
+    qjs_cdp_free(agent_);
+    agent_ = nullptr;
+    run("for (let i = 0; i < 100; i++) a(); 0", "call.js");
+    sent_.clear();
+  }
+}
+
+// The functions of a text given to eval() stop too, but not those of a direct one that use what is around it.
+TEST_F(CDPLateTest, EvaluatedFunctionsStop) {
+  run("(0, eval)('function e() {\\n  return 3;\\n}\\n//# sourceURL=e.js');\n"
+      "var n = new Function('a', 'return a + 1;\\n//# sourceURL=n.js');\n"
+      "function around(v) { return eval('(function () {\\n  return v;\\n})\\n//# sourceURL=d.js'); }\n"
+      "var d = around(6), v = 1; d()", "old.js");
+  attach();
+  EXPECT_TRUE(stopAt("e.js", 1));
+  EXPECT_TRUE(stopAt("n.js", 2));
+  stopAt("d.js", 1);
+  EXPECT_EQ(run("e() + n(1)", "a.js"), 5);
+  EXPECT_EQ(places(), "1 2");
+  EXPECT_EQ(run("d()", "b.js"), 6);
+}
+
+// Two classes made by the same text share the code of their initializers, and each keeps its own variables.
+TEST_F(CDPLateTest, FunctionsKeepWhatTheyCaptured) {
+  run("function make(n) {\n"
+      "  let calls = 0, unused = n;\n"
+      "  return {\n"
+      "    add(m) {\n"
+      "      calls++;\n"
+      "      return n * 100 + m * 10 + calls;\n"
+      "    },\n"
+      "    n: () => n, calls: () => calls\n"
+      "  };\n"
+      "}\n"
+      "var a = make(1), b = make(2); a.add(0); a.add(0); b.add(0); 0", "old.js");
+  warm("{ a.n(); b.n(); }");
+  attach();
+  EXPECT_TRUE(stopAt("old.js", 5));
+  EXPECT_EQ(run("a.add(3)", "a.js"), 133);
+  EXPECT_EQ(run("b.add(4)", "a.js"), 242);
+  EXPECT_EQ(run("a.calls() * 10 + b.calls()", "a.js"), 32);
+  EXPECT_EQ(run("a.n() * 10 + b.n()", "a.js"), 12);
+  EXPECT_EQ(places(), "5 5");
+}
+
+// What was read from bytecode is listed, without a source, and has no place to stop.
+TEST_F(CDPLateTest, AScriptFromBytecodeIsListed) {
+  size_t size = 0;
+  const char *source = "function b() {\n  return 1;\n}\n0";
+  JSValue code = JS_Eval(ctx_, source, strlen(source), "code.js", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+  uint8_t *data = JS_WriteObject(ctx_, &size, code, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE);
+  JS_FreeValue(ctx_, code);
+  ASSERT_NE(data, nullptr);
+  JS_KeepScripts(rt_, false);
+  JS_KeepScripts(rt_, true);
+  code = JS_ReadObject(ctx_, data, size, JS_READ_OBJ_BYTECODE);
+  js_free(ctx_, data);
+  JS_FreeValue(ctx_, JS_EvalFunction(ctx_, code));
+  attach();
+  const std::string parsed = find("code.js");
+  EXPECT_NE(parsed.find("scriptParsed"), std::string::npos) << parsed;
+  EXPECT_NE(parsed.find(R"J("length":0)J"), std::string::npos) << parsed;
+  EXPECT_FALSE(stopAt("code.js", 1));
+  EXPECT_EQ(run("b()", "a.js"), 1);
+}
+
 // --- several contexts -------------------------------------------------------
 
 class CDPContextsTest : public CDPWaitTest {
@@ -1988,3 +2627,46 @@ TEST_F(CDPHostTest, FunctionsWithoutANameInTheirCodeHaveOneInReports) {
   for (const char *name : {"method", "get acc", "set acc", "st", "#priv", "call", "arrow", "lit", "prop", "arr", "get g", "o.later", "o.deep.er", "Foo.x", "Foo.bar", ""})
     EXPECT_NE(m.find(std::string("\"functionName\":\"") + name + "\""), std::string::npos) << name << "\n" << m;
 }
+
+// A value takes the name of what it is assigned to, whatever operator stands between; an argument and a function that is called at once do not.
+TEST_F(CDPHostTest, AFunctionInAValueIsCalledAsTheVariable) {
+  ask(R"J({"id":1,"method":"Debugger.enable"})J");
+  ask(R"J({"id":2,"method":"Profiler.enable"})J");
+  ask(R"J({"id":3,"method":"Profiler.startPreciseCoverage","params":{"callCount":true}})J");
+  run("var comma = (0, function () {}), or = null || function () {}, cond = 1 ? () => 1 : 0, list = [function () {}], o = {}; o.member = 0 || (() => 1);\n"
+      "const id = f => (f(), f), arg = id(function () { 'passed' }), made = new Promise(function () { 'made' }), now = (function () { 'now' })();\n"
+      "o.arg = id(id(() => 'inner')); class K { field = null || (() => 1) } comma(); or(); cond(); list[0](); o.member(); new K().field();");
+  const std::string m = ask(R"J({"id":4,"method":"Profiler.takePreciseCoverage"})J");
+  for (const char *name : {"comma", "or", "cond", "list", "o.member", "field"})
+    EXPECT_NE(m.find(std::string("\"functionName\":\"") + name + "\""), std::string::npos) << name << "\n" << m;
+  for (const char *name : {"arg", "made", "now", "o.arg"})
+    EXPECT_EQ(m.find(std::string("\"functionName\":\"") + name + "\""), std::string::npos) << name << "\n" << m;
+}
+
+#if QJS_EMBED
+// Programs that expect V8 look at these texts.
+TEST_F(CDPHostTest, ErrorsHaveTheTextsOfV8) {
+  const auto text = [&](const std::string &code) {
+    run("var text; try { " + code + "; text = 'none' } catch (e) { text = e.message }");
+    return ask(R"J({"id":1,"method":"Runtime.evaluate","params":{"expression":"text"}})J");
+  };
+  const std::pair<const char *, const char *> all[] = {
+      {"Promise.prototype.then.call(1)", "Method Promise.prototype.then called on incompatible receiver 1"},
+      {"Promise.prototype.finally.call(1)", "Promise.prototype.finally called on non-object"},
+      {"JSON.parse('ping')", R"(Unexpected token 'p', \"ping\" is not valid JSON)"},
+      {"JSON.parse('trx')", R"(Unexpected token 'x', \"trx\" is not valid JSON)"},
+      {"JSON.parse('tru')", "Unexpected end of JSON input"},
+      {"JSON.parse('x'.repeat(60))", R"(Unexpected token 'x', \"xxxxxxxxxx\"... is not valid JSON)"},
+      {"JSON.parse('[' + '1,'.repeat(9) + 'x,' + '1,'.repeat(9) + '1]')", R"(Unexpected token 'x', ...\"1,1,1,1,1,x,1,1,1,1,\"... is not valid JSON)"},
+      {"JSON.parse(undefined)", R"(\"undefined\" is not valid JSON)"},
+      {"JSON.parse('[1] 2')", "Unexpected non-whitespace character after JSON at position 4 (line 1 column 5)"},
+      {"JSON.parse('{\"a\":1,}')", "Expected double-quoted property name in JSON at position 7 (line 1 column 8)"},
+      {"JSON.parse('\"ab')", "Unterminated string in JSON at position 3 (line 1 column 4)"},
+      {"new RegExp('(', 'yg')", "Invalid regular expression: /(/gy: Unterminated group"},
+      {"new RegExp('[')", "Invalid regular expression: /[/: Unterminated character class"},
+      {"new RegExp('a', 'xx')", "Invalid flags supplied to RegExp constructor 'xx'"},
+      {"new RegExp('a'.repeat(400) + ')')", "a)/: Unmatched ')'"},
+  };
+  for (const auto &[code, expected] : all) EXPECT_NE(text(code).find(expected), std::string::npos) << code << "\n" << text(code);
+}
+#endif

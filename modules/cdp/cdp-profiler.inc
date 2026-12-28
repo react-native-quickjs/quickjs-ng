@@ -250,6 +250,8 @@ static void profiler_start_coverage(Session *s, int id, const Json *params) {
   s->coverage_counts = json_get_bool(params, "callCount", false);
   s->coverage_blocks = json_get_bool(params, "detailed", false);
   if (ctx) JS_SetDebugCoverage(ctx, s->coverage_blocks ? 2 : 1);
+  update_tracing(s->agent);
+  need_all_stops(s->agent, s->group);
   Json *r = json_object();
   set_seconds(r);
   send_result(s, id, r);
@@ -262,6 +264,7 @@ static void stop_coverage(Session *s) {
   for (const Session *e = s->agent->sessions; e; e = e->next)
     if (!e->dead && e->coverage && mode < 1 + e->coverage_blocks) mode = 1 + e->coverage_blocks;
   if (ctx) JS_SetDebugCoverage(ctx, mode);
+  update_tracing(s->agent);
 }
 
 static void profiler_stop_coverage(Session *s, int id, const Json *params) {
@@ -401,6 +404,7 @@ static void heap_collect(Session *s, int id, const Json *params) {
   (void)params;
   JS_RunGC(s->agent->rt);
   JS_RunGC(s->agent->rt);
+  forget_scripts(s->agent);
   send_result(s, id, NULL);
 }
 

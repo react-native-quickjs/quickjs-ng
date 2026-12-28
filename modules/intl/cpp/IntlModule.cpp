@@ -917,7 +917,16 @@ JSValue js_weekInfo(
   return arr;
 }
 
+JSValue js_quiet(
+    JSContext *ctx, JSValueConst /*thisVal*/, int argc, JSValueConst *argv) {
+  JS_SetQuietFunction(
+      ctx, argv[0],
+      argc > 1 && JS_ToBool(ctx, argv[1]) ? JS_QUIET_RECEIVER : JS_QUIET_CALL);
+  return JS_UNDEFINED;
+}
+
 const JSCFunctionListEntry kNativeFuncs[] = {
+    JS_CFUNC_DEF("quiet", 1, js_quiet),
     JS_CFUNC_DEF("backendName", 0, js_backendName),
     JS_CFUNC_DEF("availableLocales", 0, js_availableLocales),
     JS_CFUNC_DEF("defaultLocale", 0, js_defaultLocale),
@@ -1025,6 +1034,9 @@ JSValue buildIntl(JSContext *ctx) {
       ctx, native, kNativeFuncs,
       static_cast<int>(sizeof(kNativeFuncs) / sizeof(kNativeFuncs[0])));
 
+  /* What a debugger evaluates without side effects may use Intl, whose caches
+     are no concern of the program. */
+  JS_SetQuietFunction(ctx, factory, JS_QUIET_CODE);
   JSValue args[1] = {native};
   JSValue intl = JS_Call(ctx, factory, JS_UNDEFINED, 1, args);
   JS_FreeValue(ctx, native);
@@ -1273,6 +1285,7 @@ void installLocaleHooks(JSContext *ctx) {
         ctx, localeTrampoline, hook.methodName, hook.length, i, 1, data);
     JS_FreeValue(ctx, original);
     if (!JS_IsException(fn)) {
+      JS_SetQuietFunction(ctx, fn, JS_QUIET_CALL);
       /* The attributes ECMAScript gives these methods: writable, not
          enumerable, configurable. js/intl.js redefines them with exactly the
          same attributes, so the replacement is invisible to a descriptor check. */
@@ -1301,6 +1314,7 @@ void installInto(JSContext *ctx) {
   JSAtom atom = JS_NewAtom(ctx, "Intl");
   JSValue getter =
       JS_NewCFunction2(ctx, intlGetter, "get Intl", 0, JS_CFUNC_generic, 0);
+  JS_SetQuietFunction(ctx, getter, JS_QUIET_MAKE);
   JSValue setter =
       JS_NewCFunction2(ctx, intlSetter, "set Intl", 1, JS_CFUNC_generic, 0);
   /* JS_PROP_CONFIGURABLE is load-bearing: without it the accessor cannot be

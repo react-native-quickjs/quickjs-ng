@@ -365,7 +365,7 @@ static void jwh_REF_SET(JWInstance *in, uint64_t obj, uint64_t at, uint64_t v, u
 }
 
 /* Elements `i` up to `i` + `n` of an array. */
-static uint8_t *jw_elems(JWInstance *in, const JWObj *o, uint32_t i, uint32_t n)
+static inline __attribute__((always_inline)) uint8_t *jw_elems(JWInstance *in, const JWObj *o, uint32_t i, uint32_t n)
 {
     if ((uint64_t)i + n > o->n)
         jw_trap(in, JWTR_ARRAY);

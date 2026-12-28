@@ -699,6 +699,7 @@ void ja_call_mem(JAsm *A, int base, int32_t off)
     w4(A, 0xd63f0000u | (uint32_t)JR_S3 << 5);
 }
 
+void ja_call_reg(JAsm *A, int r) { w4(A, 0xd63f0000u | (uint32_t)r << 5); }
 void ja_jmp_reg(JAsm *A, int r) { w4(A, 0xd61f0000u | (uint32_t)r << 5); }
 
 #if QJS_WASM
