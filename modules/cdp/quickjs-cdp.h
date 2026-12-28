@@ -117,10 +117,13 @@ void qjs_cdp_poll(QJSCDPAgent *agent);
    for the duration of the call. JS thread only. */
 void qjs_cdp_console_message(
     QJSCDPAgent *agent, const char *type, const JSValue *args, int count);
-/* The same for a call in `ctx`. */
+/* The same for a call in `ctx`. The agent keeps `type` itself, not a copy: it is never freed. */
 void qjs_cdp_console_message_in(
     QJSCDPAgent *agent, JSContext *ctx, const char *type, const JSValue *args,
     int count);
+
+/* What the function `method` of a console does, for a host with a console of its own: also those that count, take times or profiles. */
+JSValue qjs_cdp_console_call(JSContext *ctx, const char *method, int argc, JSValueConst *argv);
 
 /* Tells the agent a script was loaded, so it can answer Debugger.scriptParsed
    and resolve breakpoints set against `url`. Call after evaluating each script.

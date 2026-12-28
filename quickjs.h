@@ -1135,6 +1135,8 @@ JS_EXTERN void JS_FreeInspectText(char *text);
    profile's number, or 0. More than one can run. */
 JS_EXTERN uint32_t JS_StartCPUProfile(JSContext *ctx, uint32_t interval_us);
 /* Ends it. The text is the JSON of a `.cpuprofile` file, the type Profile of the DevTools protocol; NULL: no such profile, or no memory. */
+/* The oldest context that is left, for a caller that has none of its own to pass; NULL: there is none. */
+JS_EXTERN JSContext *JS_GetFirstContext(JSRuntime *rt);
 JS_EXTERN char *JS_StopCPUProfile(JSContext *ctx, uint32_t id, size_t *plen);
 
 /* Records where the program allocates memory: a sample every `interval` bytes (0: 32768) with at most `depth` frames (0: 128). What is

@@ -802,6 +802,8 @@ static void prof_write_cpu(JSRuntime *rt, InspOut *o, CPUProfile *c, uint64_t en
     insp_puts(o, "]}");
 }
 
+JSContext *JS_GetFirstContext(JSRuntime *rt) { return list_empty(&rt->context_list) ? NULL : list_entry(rt->context_list.next, JSContext, link); }
+
 char *JS_StopCPUProfile(JSContext *ctx, uint32_t id, size_t *plen)
 {
     JSRuntime *rt = ctx->rt;
@@ -3114,6 +3116,11 @@ static void insp_keep_parts(JSRuntime *rt, const JSFunctionDef *fd, JSDebugFnInf
     if (fd->is_eval) {
         /* the function in a wrapper stands for the whole text, and the code around it for nothing */
         f->end = rt->debug_text.skip ? 0 : insp_text_unit(rt, rt->debug_text.len);
+    } else if (fd->no_text) {
+        f->end = 0; /* it is not reported */
+    } else if (fd->own_text != NULL) {
+        f->start = insp_text_unit(rt, fd->own_text - (rt->debug_text.text - rt->debug_text.skip));
+        f->end = insp_text_unit(rt, fd->own_end - (rt->debug_text.text - rt->debug_text.skip));
     } else if (fd->source != NULL) {
         f->start = insp_text_unit(rt, (const uint8_t *)fd->source - (rt->debug_text.text - rt->debug_text.skip));
         f->end = insp_text_unit(rt, (const uint8_t *)fd->source - (rt->debug_text.text - rt->debug_text.skip) + fd->source_len);
@@ -3128,7 +3135,7 @@ static void insp_keep_parts(JSRuntime *rt, const JSFunctionDef *fd, JSDebugFnInf
             const JSCoverSlot *c = &fd->cover[i];
 
             f->parts[i] = (struct InspPart){ insp_text_unit(rt, c->start), c->end < 0 ? -1 : insp_text_unit(rt, c->end), 0, c->dropped };
-            if (c->end < 0 && !c->dropped)
+            if (c->end < 0) /* also one that is dropped: what is in it goes on nowhere else */
                 rest[n++] = (InspRest){ c->start, c->order, i };
         }
         qsort(rest, n, sizeof(*rest), insp_cmp_rest);

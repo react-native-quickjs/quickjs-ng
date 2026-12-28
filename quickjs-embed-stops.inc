@@ -232,13 +232,15 @@ int JS_AddScriptStops(JSContext *ctx, int script_id, JSDebugStop **stops)
         goto done;
     qsort(made.b, made.count, sizeof(*made.b), js_stops_compare);
 
-    /* every object is on the list then */
+    /* every object is on a list then: code that refers to nothing has one of its own */
     JS_RunGC(rt);
-    list_for_each(el, &rt->gc_obj_list) {
-        JSFunctionBytecode *b = (JSFunctionBytecode *)list_entry(el, JSGCObjectHeader, link);
+    for (i = 0; i < 2; i++) {
+        list_for_each(el, i ? &rt->gc_notrace_list : &rt->gc_obj_list) {
+            JSFunctionBytecode *b = (JSFunctionBytecode *)list_entry(el, JSGCObjectHeader, link);
 
-        if (JS_GC_TYPE(&b->header) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE && b->script == script && b->realm == ctx && !b->has_stops)
-            js_stops_push(&old, b);
+            if (JS_GC_TYPE(&b->header) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE && b->script == script && b->realm == ctx && !b->has_stops)
+                js_stops_push(&old, b);
+        }
     }
     if (old.failed || !old.count)
         goto done;

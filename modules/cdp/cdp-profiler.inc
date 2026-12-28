@@ -11,7 +11,8 @@ static JSContext *any_context(const Session *s) {
   for (int i = 0; i < s->agent->ncontexts; i++)
     if (s->shared || s->agent->contexts[i]->group == s->group)
       return s->agent->contexts[i]->ctx;
-  return s->agent->ncontexts ? s->agent->contexts[0]->ctx : NULL;
+  /* a profile can be asked for when the program is over */
+  return s->agent->ncontexts ? s->agent->contexts[0]->ctx : JS_GetFirstContext(s->agent->rt);
 }
 
 /* The number of the engine's recording, 0 for none. */

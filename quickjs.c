@@ -9221,6 +9221,7 @@ void JS_GetDebugStackPlace(JSRuntime *rt, uint32_t script_id, int *line, int *co
 void JS_FreeInspectText(char *text) { (void)text; }
 uint32_t JS_StartCPUProfile(JSContext *ctx, uint32_t interval_us) { (void)ctx; (void)interval_us; return 0; }
 char *JS_StopCPUProfile(JSContext *ctx, uint32_t id, size_t *plen) { (void)ctx; (void)id; (void)plen; return NULL; }
+JSContext *JS_GetFirstContext(JSRuntime *rt) { (void)rt; return NULL; }
 bool JS_StartAllocationProfile(JSContext *ctx, size_t interval, int depth, int flags) { (void)ctx; (void)interval; (void)depth; (void)flags; return false; }
 char *JS_GetAllocationProfile(JSContext *ctx, size_t *plen) { (void)ctx; (void)plen; return NULL; }
 void JS_StopAllocationProfile(JSContext *ctx) { (void)ctx; }
@@ -62562,6 +62563,8 @@ typedef struct JSFunctionDef {
 #if JS_ENABLE_DEBUGGER
     int start_line, start_col; /* of the parameters: a debugger shows the function there */
     int end_line, end_col; /* of the '}' */
+    const uint8_t *own_text, *own_end; /* of a constructor, whose source is that of the class, and of what sets the fields; NULL: `source` */
+    bool no_text; /* a constructor that is not written */
 #endif
     int parent_scope_level; /* scope level in parent at point of definition */
     struct list_head child_list; /* list of JSFunctionDef.link */
@@ -66154,6 +66157,7 @@ static void drop_loop_stop(JSParseState *s, int at)
 #define COVER_LAST(s, slot) ((void)(slot))
 #define COVER_LAST_OF(s) (-1)
 #define cover_rest(s, order) ((void)(order), -1)
+#define cover_new(s, at, order) ((void)(at), -1)
 #define cover_after(s, order) ((void)(order), -1)
 #endif
 
@@ -69128,11 +69132,12 @@ typedef struct {
     int brand_push_pos;
     bool is_static;
     int end_line, end_col; /* of the last value, or 0 */
+    const uint8_t *end_ptr;
 } ClassFieldsDef;
 
 static __exception int emit_class_init_start(JSParseState *s,
                                              ClassFieldsDef *cf,
-                                             int line_num, int col_num)
+                                             int line_num, int col_num, const uint8_t *at)
 {
     int label_add_brand;
 
@@ -69148,7 +69153,10 @@ static __exception int emit_class_init_start(JSParseState *s,
         cf->fields_init_fd->start_line = line_num;
         cf->fields_init_fd->start_col = col_num;
     }
+    cf->fields_init_fd->own_text = at;
+    cf->fields_init_fd->no_text = true; /* until there is a value */
 #endif
+    COVER_FUNCTION(s);
 
     if (!cf->is_static) {
         /* add the brand to the newly created instance */
@@ -69184,6 +69192,10 @@ static void emit_class_init_end(JSParseState *s, ClassFieldsDef *cf)
         emit_stop(s, JS_DEBUG_TRACE_RETURN, cf->end_line, cf->end_col);
     s->cur_func->end_line = cf->end_line;
     s->cur_func->end_col = cf->end_col - 1; /* the last character, as that of other functions is */
+    if (cf->end_ptr != NULL && s->cur_func->own_text != NULL) {
+        s->cur_func->own_end = cf->end_ptr;
+        s->cur_func->no_text = false;
+    }
 #endif
     emit_op(s, OP_return_undef);
     s->cur_func = s->cur_func->parent;
@@ -69294,6 +69306,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
     const uint8_t *class_start_ptr = s->token.ptr;
     const int class_line = s->token.line_num, class_col = s->token.col_num;
     int elem_line, elem_col;    /* the place of the element that is parsed */
+    const uint8_t *elem_ptr;
     const uint8_t *start_ptr;
     ClassFieldsDef class_fields[2];
 
@@ -69403,7 +69416,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                 ClassFieldsDef *cf = &class_fields[is_static];
                 int init_line = s->token.line_num, init_col = s->token.col_num;
                 if (!cf->fields_init_fd)
-                    if (emit_class_init_start(s, cf, init_line, init_col))
+                    if (emit_class_init_start(s, cf, init_line, init_col, s->token.ptr))
                         goto fail;
                 s->cur_func = cf->fields_init_fd;
                 // stack is now: <empty>
@@ -69455,6 +69468,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
         if (is_static)
             emit_op(s, OP_swap);
         start_ptr = s->token.ptr;
+        elem_ptr = s->token.ptr;
         elem_line = s->token.line_num;
         elem_col = s->token.col_num;
         if (prop_type < 0) {
@@ -69587,7 +69601,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
             }
 
             if (!cf->fields_init_fd) {
-                if (emit_class_init_start(s, cf, elem_line, elem_col))
+                if (emit_class_init_start(s, cf, elem_line, elem_col, elem_ptr))
                     goto fail;
             }
             if (name == JS_ATOM_NULL ) {
@@ -69642,6 +69656,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
             }
 #if JS_ENABLE_DEBUGGER
             cf->end_line = s->last_end_line;
+            cf->end_ptr = s->last_ptr;
             cf->end_col = s->last_end_col;
 #endif
             if (is_private) {
@@ -69761,6 +69776,11 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
     if (ctor_fd->skim)
         ctor_fd->skim->base = (const uint8_t *)ctor_fd->source - class_start_ptr;
 #endif
+#if JS_ENABLE_DEBUGGER
+    ctor_fd->own_text = (const uint8_t *)ctor_fd->source;
+    ctor_fd->own_end = ctor_fd->own_text + ctor_fd->source_len;
+    ctor_fd->no_text = ctor_fd->source == NULL;
+#endif
     js_parse_set_source(s, ctor_fd, class_start_ptr, s->buf_ptr);
 
     /* consume the '}' */
@@ -69780,7 +69800,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
 
             /* define the brand field in 'this' of the initializer */
             if (!cf->fields_init_fd) {
-                if (emit_class_init_start(s, cf, s->token.line_num, s->token.col_num))
+                if (emit_class_init_start(s, cf, s->token.line_num, s->token.col_num, NULL))
                     goto fail;
             }
             if (js_check_code(ctx, &cf->fields_init_fd->byte_code))
@@ -74469,11 +74489,11 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
 
             if (s->token.val == TOK_ELSE) {
                 label2 = emit_goto(s, OP_goto, -1);
+                part = cover_new(s, s->last_ptr, 0); /* it goes on where the first part ended */
                 if (next_token(s))
                     goto fail;
 
                 emit_label(s, label1);
-                part = COVER_NEW(s);
                 COVER_COUNT(s, part);
                 if (js_parse_statement_or_decl(s, mask))
                     goto fail;

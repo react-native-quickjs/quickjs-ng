@@ -663,6 +663,9 @@ static JSValue js_read_code(JSContext *ctx, JSObject *obj, const uint8_t *data, 
 
 /* ---- compiling ---- */
 
+#if JS_ENABLE_DEBUGGER
+static void js_tell_of_script(JSContext *ctx, const JSScript *s, JSDebugScriptFunc *tell, void *opaque);
+#endif
 JSValue JS_ReadScript(JSContext *ctx, const uint8_t *data, size_t len, int flags, const char *name)
 {
     JSEmbedRT *e = &ctx->rt->embed;
@@ -678,6 +681,10 @@ JSValue JS_ReadScript(JSContext *ctx, const uint8_t *data, size_t len, int flags
     e->cur_script = p;
     v = JS_ReadObject(ctx, data, len, flags);
     e->cur_script = cur;
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(ctx->rt->debug_script != NULL) && !JS_IsException(v))
+        js_tell_of_script(ctx, js_script_of(p), ctx->rt->debug_script, ctx->rt->debug_script_opaque);
+#endif
     JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
     return v;
 }
@@ -757,10 +764,7 @@ void JS_TellOfScripts(JSContext *ctx, JSDebugScriptFunc *tell, void *opaque)
     int id = 0;
 
     while ((id = JS_GetNextScriptId(ctx->rt, id)) != 0) {
-        const JSScript *s = js_script_by_id(ctx, id);
-
-        if (s->text)
-            js_tell_of_script(ctx, s, tell, opaque);
+        js_tell_of_script(ctx, js_script_by_id(ctx, id), tell, opaque);
     }
 }
 #else
