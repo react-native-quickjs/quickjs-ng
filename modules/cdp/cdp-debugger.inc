@@ -1383,11 +1383,11 @@ static bool may_pause(QJSCDPAgent *agent, int group) {
   return false;
 }
 
+/* What an asynchronous function is waited for stays: another pause before it goes on does not end that step. */
 static void forget_step(QJSCDPAgent *agent) {
   agent->step = STEP_NONE;
   agent->pause_next = agent->pause_async = agent->task_runs = false;
   agent->pause_task = NULL;
-  agent->waits_for = NULL;
   agent->target_group = 0;
   agent->to_place.session = NULL;
   agent->to_place.script = 0;
@@ -1629,7 +1629,10 @@ static int on_statement(
       if (agent->task_runs) why |= WHY_STEP;
     }
   }
-  if (agent->waits_for && agent->waits_for == f.activation && !boxed) why |= WHY_STEP;
+  if (agent->waits_for && agent->waits_for == f.activation && !boxed) {
+    agent->waits_for = NULL;
+    why |= WHY_STEP;
+  }
   if ((flags & JS_DEBUG_TRACE_DEBUGGER_STMT) && !boxed && !(places && !hits) && breakpoints_count(agent, group))
     why |= WHY_STATEMENT;
   if (step_stops(agent, ctx, group, flags, depth, &f) ||
@@ -1977,7 +1980,10 @@ static void stop_debugger(Session *s) {
     stepped = false;
     EACH_SESSION(e, agent, s->group) stepped |= e->debugger_enabled;
   }
-  if (!stepped) forget_step(agent);
+  if (!stepped) {
+    forget_step(agent);
+    agent->waits_for = NULL;
+  }
   if (!any) agent->exceptions = 0;
   if (agent->paused && (!wants || (agent->instrumentation_pause && !still_held(agent)))) end_pause(agent);
   update_armed(agent);

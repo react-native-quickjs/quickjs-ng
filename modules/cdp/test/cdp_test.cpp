@@ -980,6 +980,16 @@ TEST_F(CDPWaitTest, AnEvaluationReadsTheArgumentsOfAResumedGenerator) {
   EXPECT_NE(find(R"J("id":5)J").find(R"J("value":4)J"), std::string::npos) << find(R"J("id":5)J");
 }
 
+TEST_F(CDPWaitTest, AStepInAnAsyncFunctionOutlivesAnotherPause) {
+  answers_ = {R"J({"id":5,"method":"Debugger.stepOver"})J", R"J({"id":6,"method":"Debugger.stepOver"})J"};
+  run("async function f() { debugger; await 1;\n"
+      "  return 2; }\n"
+      "f();\n"
+      "debugger; 0", "steps.js");
+  drain();
+  EXPECT_EQ(pauses(), 4);  // debugger, the await, the other debugger, the return
+}
+
 TEST_F(CDPTest, AGroupThatIsResetForgetsItsObjects) {
   QJSCDPSession *s = qjs_cdp_connect(agent_, 0, this, nullptr, true);
   ASSERT_NE(s, nullptr);
