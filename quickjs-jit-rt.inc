@@ -681,7 +681,7 @@ static JSVarRef *jit_cell_new(JSContext *ctx, JSValue v)
     c = js_create_var_ref(ctx, true);
     if (c == NULL)
         return NULL;
-    c->is_lexical = c->is_const = 0;        /* only variables of modules and of the global scope use these; the first is the sweep's mark */
+    c->is_lexical = c->is_live = 0;         /* the first is the sweep's mark */
     c->value = js_dup(v);
     J->cells[J->ncells++] = c;
     return c;

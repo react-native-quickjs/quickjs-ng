@@ -1701,7 +1701,7 @@ typedef struct JSVarRef {
     JSGCObjectHeader header; /* {link}; must come first so &p->header == p */
     uint8_t is_detached;
     uint8_t is_lexical; /* only used with global variables */
-    uint8_t is_const; /* only used with global variables */
+    uint8_t is_live; /* a module imports it that calls it const, while the exporting module can write it */
     /* Set for an open var_ref that captures a local of a coroutine (async
        function / generator / async generator): such a var_ref holds a counted
        reference to that coroutine's GC object and is itself a GC object, so
@@ -35100,7 +35100,7 @@ static JSVarRef *js_create_var_ref(JSContext *ctx, bool is_gc_object)
     JS_REF_COUNT(var_ref) = 1;
     var_ref->is_detached = true;
     var_ref->is_lexical = false;
-    var_ref->is_const = false;
+    var_ref->is_live = false;
     var_ref->is_coro = false;
     var_ref->value = JS_UNDEFINED;
     var_ref->pvalue = &var_ref->value;
@@ -35148,7 +35148,7 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
         JS_REF_COUNT(var_ref) = 1;
         var_ref->is_detached = false;
         var_ref->is_lexical = false;
-        var_ref->is_const = false;
+        var_ref->is_live = false;
         var_ref->var_ref_idx = var_ref_idx;
         var_ref->stack_frame = sf;
         sf->var_refs[var_ref_idx] = var_ref;
@@ -35181,7 +35181,7 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
         JS_REF_COUNT(var_ref) = 1;
         var_ref->is_detached = true;
         var_ref->is_lexical = false;
-        var_ref->is_const = false;
+        var_ref->is_live = false;
         var_ref->is_coro = false;
         var_ref->value = js_dup(*pvalue);
         var_ref->pvalue = &var_ref->value;
@@ -75379,6 +75379,21 @@ static JSVarRef *js_get_local_export_var_ref1(JSContext *ctx, JSModuleDef *m,
 /* var_ref of a local export. For a re-exported import the slot is NULL until
    the source is linked, so follow the import alias; returns NULL if
    unresolvable (e.g. a re-export cycle with no concrete binding). */
+/* Whether the variable that `me` exports is a const of the module `m` itself: then an import has its value for good once there is one. */
+static bool js_export_is_const(const JSModuleDef *m, const JSExportEntry *me)
+{
+    const JSFunctionBytecode *b;
+    const JSClosureVar *cv;
+
+    if (m->init_func != NULL || JS_VALUE_GET_TAG(m->func_obj) != JS_TAG_OBJECT || !js_class_has_bytecode(JS_VALUE_GET_OBJ(m->func_obj)->class_id))
+        return false;
+    b = JS_VALUE_GET_OBJ(m->func_obj)->u.func.function_bytecode;
+    if ((uint32_t)me->u.local.var_idx >= (uint32_t)b->closure_var_count)
+        return false;
+    cv = &b->closure_var[me->u.local.var_idx];
+    return cv->closure_type == JS_CLOSURE_MODULE_DECL && cv->is_const;
+}
+
 static JSVarRef *js_get_local_export_var_ref(JSContext *ctx, JSModuleDef *m,
                                              JSExportEntry *me)
 {
@@ -75770,7 +75785,7 @@ static JSVarRef *js_create_module_var(JSContext *ctx, bool is_lexical)
     var_ref->pvalue = &var_ref->value;
     var_ref->is_detached = true;
     var_ref->is_lexical = false;
-    var_ref->is_const = false;
+    var_ref->is_live = false;
     var_ref->is_coro = false;
     add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
     return var_ref;
@@ -76054,6 +76069,8 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
                             JS_AtomGetStr(ctx, buf3, sizeof(buf3), res_m->module_name));
                         goto fail;
                     }
+                    if (!js_export_is_const(res_m, res_me))
+                        var_ref->is_live = true;
                     JS_VAR_REF_DUP(var_ref);
                     js_set_module_var(ctx, &var_refs[mi->var_idx], var_ref);
 

@@ -1315,6 +1315,15 @@ uint32_t jb_check(JB *jb, int op, int rep, int type, uint32_t a, uint32_t b, uin
         if (o != NULL && (uint64_t)(uintptr_t)o->bc == jb->g->consts.v[aux])
             return a;
     }
+    if (op == J_CHECK_CLASS && jj_at(jb->g, a)->op == J_CONST) {
+        const JJInput *in = jb->g->in;
+        uint32_t i;
+
+        for (i = 0; i < in->ncobjs && (uint64_t)(uintptr_t)in->cobjs[i].obj != jb->g->consts.v[jj_at(jb->g, a)->aux]; i++)
+            ;
+        if (i < in->ncobjs && in->cobjs[i].cls == aux)
+            return a;
+    }
     id = jb_node(jb, op, rep, type, a, b, JN_NONE, aux);
     if (id >= n0 && !jb->g->failed)
         jb->g->reason[id] = (uint8_t)reason;
@@ -5357,12 +5366,14 @@ static uint32_t load_cell(JB *jb, uint32_t slot, int check)
         v = jf_cell_get(jb, own);
         return check ? not_uninit(jb, v) : v;
     }
+    o = jb_fobj_of(jb, fn);
+    if (o != NULL && slot < o->ncells && o->fixed[slot])
+        return jb_const(jb, o->cells[2 * slot + 1]);
     if (jb->cellfact.fn == fn && jb->cellfact.slot == slot && jb->cellfact.ver == jb->ver[5] &&
         dominates(jb, jb->cellfact.block, jb->cur))
         return jb->cellfact.val;            /* what was just stored; never the mark of a variable without a value */
     p = cell_ptr(jb, fn, slot);
     v = jb_node(jb, J_LOAD_VAR, R_TAG, JT_ANY | JT_UNINIT, p, JN_NONE, JN_NONE, 0);
-    o = jb_fobj_of(jb, fn);
     if (o != NULL && slot < o->ncells && o->cells[2 * slot + 1] != 0 && !jb->effect && !(jb->inst->fn->fb[jb->pc] & JF_SHAPE)) {
         o->cused[slot] |= 2;
         jb_check(jb, J_CHECK_IS, R_NONE, 0, v, JN_NONE, jb_const_index(jb, o->cells[2 * slot + 1]), JX_SHAPE);
