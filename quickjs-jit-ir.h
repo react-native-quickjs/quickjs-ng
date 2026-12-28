@@ -705,7 +705,7 @@ enum {
     X(SLOT_OR, R_TAG, E_SHAPE | E_SLOT | E_COUNT | E_GLOBAL, 0, OF_PURE | OF_CHECK | OF_COLD) /* object, name, offset: the property's value for the shapes in the list `aux` (as CHECK_SHAPES), for others what a lookup finds */ \
     X(LEQ, R_BOOL, 0, 0, OF_PURE | OF_CHECK | OF_COLD) /* == of two values, as long as it runs no code; aux: invert */ \
     X(ELEM_OR, R_TAG, E_SHAPE | E_COUNT | E_ELEMS, 0, OF_PURE | OF_CHECK | OF_COLD) /* array, index: the element, or undefined when there is none; aux 1: whether there is one */ \
-    X(CHECK_END, R_NONE, E_SHAPE | E_SLOT | E_COUNT, 0, OF_PURE | OF_CHECK) /* a plain array without holes that ends with its last element */ \
+    X(CHECK_END, R_NONE, E_SHAPE | E_SLOT | E_COUNT, 0, OF_PURE | OF_CHECK) /* a plain array that ends with its last element; without holes, unless aux */ \
     X(GROW, R_NONE, 0, E_SLOT | E_ELEMS | E_COUNT | E_KEEP, OF_COLD | OF_CHECK) /* array, index: there is an element, a new last one if need be */ \
     X(SHRINK, R_NONE, 0, E_SLOT | E_COUNT | E_KEEP, 0) /* array: without its last element, which holds nothing any more */ \
     X(CELL_PTR, R_PTR, E_COUNT, 0, OF_PURE) /* where the closure's variable `aux` lives; that only changes when its frame ends, in a call */ \

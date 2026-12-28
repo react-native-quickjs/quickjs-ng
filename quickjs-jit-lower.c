@@ -5778,7 +5778,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
     case J_CHECK_END:
         a = gp(l, x->in[0], JR_S1);
         ja_ld(A, JSZ_16, JR_S0, a, lay->off_flags);
-        ja_opi(A, JA_AND, 0, JR_S0, JR_S0, (int32_t)(lay->flags_plain | lay->fast_mask | lay->holey_mask));
+        ja_opi(A, JA_AND, 0, JR_S0, JR_S0, (int32_t)(lay->flags_plain | lay->fast_mask | (x->aux ? 0 : lay->holey_mask)));
         ja_cmpi(A, 0, JR_S0, (int32_t)(lay->flags_arr | lay->fast_mask));
         ja_jcc(A, JCC_NE, ex);
         ja_ld(A, JSZ_64, JR_S0, a, lay->off_shape);
