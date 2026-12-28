@@ -62284,6 +62284,7 @@ typedef struct JSParseState {
     int last_col_num;   /* column number of last token */
 #if JS_ENABLE_DEBUGGER
     int last_end_line, last_end_col; /* where it ends */
+    bool keep_ends;     /* somebody debugs: the two are kept */
     int expr_line, expr_col; /* what V8 calls the position of the expression that was parsed last */
     bool expr_comma; /* that one is a list with commas: each part is a place to stop, and the whole is none */
     bool pattern_stops; /* the pattern that is parsed next is a declaration of its own: its value is a place to stop */
@@ -63484,8 +63485,10 @@ static __exception int next_token(JSParseState *s)
     free_token(s, &s->token);
 
 #if JS_ENABLE_DEBUGGER
-    s->last_end_line = s->line_num;
-    s->last_end_col = (int)(s->buf_ptr - s->eol);
+    if (unlikely(s->keep_ends)) {
+        s->last_end_line = s->line_num;
+        s->last_end_col = (int)(s->buf_ptr - s->eol);
+    }
 #endif
     p = s->last_ptr = s->buf_ptr;
     s->got_lf = false;
@@ -103276,6 +103279,9 @@ static void js_parse_init(JSContext *ctx, JSParseState *s,
     s->buf_end = s->buf_ptr + input_len;
     s->line_start = s->buf_ptr;
     s->mark = s->buf_ptr + min_int(1, input_len);
+#if JS_ENABLE_DEBUGGER
+    s->keep_ends = ctx->debug_trace != NULL;
+#endif
 #if QJS_EMBED
     s->eol = s->buf_ptr - 1; /* columns count from 1 in the first line too */
 #elif JS_ENABLE_DEBUGGER
