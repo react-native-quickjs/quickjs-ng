@@ -1970,7 +1970,7 @@ static JSValue run_command(
       return shown_last(s, c);
     default: {
       const int k = which - CMD_NODE0;
-      if (k < s->ninspected && s->inspected_ctx[k] == ctx)
+      if (k < s->ninspected)
         return JS_DupValue(ctx, s->inspected[k]);
       return JS_UNDEFINED;
     }
