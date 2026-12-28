@@ -1527,7 +1527,10 @@ static bool step_stops(QJSCDPAgent *agent, JSContext *ctx, int group, int flags,
   if (flags & JS_DEBUG_TRACE_SUSPEND) {
     /* it goes on when the function does */
     agent->step = STEP_NONE;
-    agent->waits_for = f->activation;
+    int level = 0;
+    JSDebugFrameInfo at;
+    while (JS_GetFrameInfoAtLevel(ctx, level, &at) == 0 && at.is_native) level++;
+    agent->waits_for = JS_AwaitDebugActivation(ctx, level);
     return false;
   }
   if (depth == agent->last_depth) {
@@ -1667,7 +1670,7 @@ static int on_statement(
       if (agent->task_runs) why |= WHY_STEP;
     }
   }
-  if (agent->waits_for && agent->waits_for == f.activation && !boxed) {
+  if (agent->waits_for && agent->waits_for == f.activation && f.is_awaited && !boxed) {
     agent->waits_for = NULL;
     why |= WHY_STEP;
   }

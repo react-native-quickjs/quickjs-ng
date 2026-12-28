@@ -2942,6 +2942,9 @@ typedef struct JSAsyncFunctionState {
     int argc; /* number of function arguments */
     bool throw_flag; /* used to throw an exception in JS_CallInternal() */
     bool one_block; /* the values of the frame are in the block of what holds this, and go with it */
+#if JS_ENABLE_DEBUGGER
+    bool debug_awaited; /* a debugger waits until it goes on: another one at the same address later does not have this */
+#endif
 #if QJS_REGVM
     /*
      * What freeing or marking a suspended register frame needs, recorded when
@@ -8957,6 +8960,14 @@ static JSValue js_debug_private(JSContext *ctx, JSValueConst this_val, int argc,
 static void js_wasm_debug_info(const JSDebugFrame *f, JSDebugFrameInfo *info);
 #endif
 
+/* What keeps the frame while its function waits, or NULL. */
+static JSAsyncFunctionState *js_debug_state_of(const JSDebugFrame *f, const JSFunctionBytecode *b)
+{
+    if (b == NULL || b->func_kind == JS_FUNC_NORMAL || f->at.sf == NULL || f->at.sf->cur_gc_obj == NULL)
+        return NULL;
+    return container_of(f->at.sf, JSAsyncFunctionState, frame);
+}
+
 int JS_GetFrameInfoAtLevel(JSContext *ctx, int level, JSDebugFrameInfo *info)
 {
     JSDebugFrame fr;
@@ -8993,6 +9004,8 @@ int JS_GetFrameInfoAtLevel(JSContext *ctx, int level, JSDebugFrameInfo *info)
     info->func_name = b->func_name;
     info->realm = b->realm;
     info->activation = fr.at.sf;
+    if (js_debug_state_of(&fr, b) != NULL)
+        info->is_awaited = js_debug_state_of(&fr, b)->debug_awaited;
     info->script_id = b->script_id;
     info->is_strict = b->is_strict_mode;
     info->func_line = b->line_num;
@@ -9001,6 +9014,17 @@ int JS_GetFrameInfoAtLevel(JSContext *ctx, int level, JSDebugFrameInfo *info)
     js_debug_func_end(ctx->rt, b, &info->func_end_line, &info->func_end_col);
     info->line = js_debug_frame_line(ctx, &fr, &info->col);
     return 0;
+}
+
+const void *JS_AwaitDebugActivation(JSContext *ctx, int level)
+{
+    JSDebugFrame fr;
+    JSAsyncFunctionState *s;
+
+    if (!js_debug_find_frame(ctx->rt, level, &fr) || (s = js_debug_state_of(&fr, js_debug_frame_fn(&fr))) == NULL)
+        return NULL;
+    s->debug_awaited = true;
+    return &s->frame;
 }
 
 #else /* !JS_ENABLE_DEBUGGER */
@@ -9030,6 +9054,7 @@ int JS_GetStackDepth(JSContext *ctx)
 
 void JS_HoldDebugStack(JSContext *ctx, bool on) { (void)ctx; (void)on; }
 const void *JS_GetDebugAwaiter(JSContext *ctx, int level) { (void)ctx; (void)level; return NULL; }
+const void *JS_AwaitDebugActivation(JSContext *ctx, int level) { (void)ctx; (void)level; return NULL; }
 void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_SetNextScriptColumn(JSRuntime *rt, int col) { (void)rt; (void)col; }
 void JS_SetDebugWasm(JSRuntime *rt, bool on) { (void)rt; (void)on; }
@@ -59859,6 +59884,9 @@ static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
     sf->cur_pc = b->byte_code_buf;
     arg_buf_len = max_int(b->arg_count, argc);
     s->one_block = room != NULL;
+#if JS_ENABLE_DEBUGGER
+    s->debug_awaited = false;
+#endif
     sf->arg_buf = room;
     if (room == NULL && (sf->arg_buf = js_malloc(ctx, async_func_size(b, argc))) == NULL)
         return -1;
@@ -143247,8 +143275,10 @@ const void *JS_GetDebugAwaiter(JSContext *ctx, int level)
         e = last;
         do {
             e = e->next;
-            if (e->kind == JS_JOB_AWAIT && js_job_waiter(e)->is_active)
+            if (e->kind == JS_JOB_AWAIT && js_job_waiter(e)->is_active) {
+                js_job_waiter(e)->func_state.debug_awaited = true;
                 return &js_job_waiter(e)->func_state.frame;
+            }
         } while (e != last);
         return NULL;
     }

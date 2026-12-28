@@ -1078,6 +1078,7 @@ typedef struct JSDebugFrameInfo {
     int func_line, func_col; /* where the function starts, 1-based */
     int func_end_line, func_end_col; /* and its last `}`; 0 if not known */
     const void *activation; /* stands for this run of the function as long as it lasts, also while an async function or a generator waits; or NULL */
+    bool is_awaited;   /* it was asked for with one of the two functions below: a later one at the same address was not */
 } JSDebugFrameInfo;
 
 /* Fill *info for the frame at `level` (0 = the innermost frame, 1 = its
@@ -1085,6 +1086,8 @@ typedef struct JSDebugFrameInfo {
    case *info is zero-filled.  Never throws. */
 JS_EXTERN int JS_GetFrameInfoAtLevel(JSContext *ctx, int level,
                                      JSDebugFrameInfo *info);
+/* The async function or generator at `level`, to be known when it goes on: its `activation`, or NULL if it is neither. */
+JS_EXTERN const void *JS_AwaitDebugActivation(JSContext *ctx, int level);
 /* The async function that awaits what the one at `level` returns, as the `activation` of its frames; NULL: none does. */
 JS_EXTERN const void *JS_GetDebugAwaiter(JSContext *ctx, int level);
 

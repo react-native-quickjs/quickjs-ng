@@ -1117,6 +1117,23 @@ TEST_F(CDPWaitTest, AThrowInPromiseTryIsToldOnce) {
   EXPECT_EQ(pauses(), 1);
 }
 
+// The step ends with a function that never goes on. When it is freed, others get its memory, and none of them is what the step waits for.
+TEST_F(CDPWaitTest, AStepDoesNotTakeALaterFunctionForTheOneItWaitsFor) {
+  answers_ = {R"J({"id":5,"method":"Debugger.stepOver"})J", R"J({"id":6,"method":"Debugger.stepOver"})J"};
+  run("async function lost(stop) {\n"
+      "  if (stop) debugger;\n"
+      "  await new Promise(() => {});\n"
+      "  return stop;\n"
+      "}\n"
+      "lost(true); 0", "lost.js");
+  const int before = pauses();
+  JS_RunGC(rt_);
+  run("const all = []; for (let i = 0; i < 2000; i++) all.push(lost(false)); 0", "others.js");
+  drain();
+  EXPECT_EQ(before, 2);
+  EXPECT_EQ(pauses(), before);
+}
+
 TEST_F(CDPWaitTest, ALoopWithoutAStatementHasAPlaceToStop) {
   send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"empty.js","lineNumber":1}})J");
   run("function f() {\n  while (true) {}\n}\n0", "empty.js");
