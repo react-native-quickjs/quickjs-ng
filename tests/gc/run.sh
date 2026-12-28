@@ -31,7 +31,7 @@ jobs_of() { # MODE
     case $m in *PIECES=0*|*CHECK=1*) ;; *) echo "$m|rests|$RUN rests.js x 0";; esac
     echo "$m|switch-modes|$RUN switch-modes.js x 0"
     # how much memory is used and how often the heap is searched, which says nothing about a slow build
-    case $m in *CHECK=1*|*PIECES=0*) ;; *) for t in cycles grows leaps loads typed arrays strings; do [ -n "$FEW" ] || echo "$m|keeps up $t|$RUN keeps-up.js $t 0"; done;; esac
+    case $m in *CHECK=1*|*PIECES=0*) ;; *) for t in cycles queue grows leaps loads typed arrays strings; do [ -n "$FEW" ] || echo "$m|keeps up $t|$RUN keeps-up.js $t 0"; done;; esac
     # a runtime that goes takes its thread along; and what a full collection meets on its way, at whatever moment it comes
     case $m in *THREAD*) echo "$m|readers-end|$QJS --std -m readers-end.js"
         case $m in *READ_ALL*) for t in 1 2 3 4 5 6 7 8 9 10 11 12; do echo "$m|drop-then-collect $t|$QJS --std -m drop-then-collect.js"; done;; esac;; esac

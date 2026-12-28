@@ -1050,6 +1050,7 @@ struct JSRuntime {
         uint64_t taken, whole;      /* bytes of the nursery that were used in all, and when the last search of the whole heap began */
         uint32_t rare;              /* gcp_seldom */
         bool seldom;                /* the search under way began for that alone */
+        bool hidden;                /* the last search of the whole heap has found much garbage */
         size_t wait;                /* a cohort is looked at when so many more were (gco_need) */
         uint32_t max;               /* objects for one stop */
         struct JSGCObjectHeader **m, **stk;

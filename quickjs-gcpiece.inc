@@ -443,6 +443,9 @@ static bool gcp_seldom(JSRuntime *rt)
     return rt->gco.on && rt->gco.made + rt->gco.taken - rt->gco.whole >= (uint64_t)rt->gco.rare * (js_old_size(rt) + GCP_FLOOR);
 }
 
+/* Whether looking at the cohorts finds garbage. */
+static inline bool gco_trusted(JSRuntime *rt) { return rt->gco.die && !rt->gc_bounded; }
+
 static void gcp_start(JSRuntime *rt)
 {
     if (rt->gcp.phase != GCP_IDLE)
@@ -454,8 +457,9 @@ static void gcp_start(JSRuntime *rt)
     rt->gco.whole = rt->gco.made + rt->gco.taken;
     if (rt->gco.on) {
         /* Only what is old: the cohorts go on being looked at meanwhile. What they hold is held from outside for this search. All of it when the program rests:
-           nothing is made old then that a cohort could wait for. */
-        if (gcp_resting(rt))
+           nothing is made old then that a cohort could wait for; and when the cohorts have no garbage, or seem so: older garbage may hold it, as in a queue,
+           where each that was taken out names the next. */
+        if (gcp_resting(rt) || !gco_trusted(rt))
             gco_whole(rt);
         if (rt->gco.mixed)
             gco_close(rt);
@@ -909,7 +913,8 @@ static void gcp_step1(JSRuntime *rt)
                 rt->gcp.left = rt->malloc_state.malloc_size;
                 /* what was made meanwhile may be garbage already: the next search is due by what this one left of the heap it began with */
                 gcp_found(rt, rt->gcp.freed, rt->gcp.heap0);
-                if (rt->gcp.freed >= rt->gcp.heap0 >> 3)
+                rt->gco.hidden = rt->gcp.freed >= rt->gcp.heap0 >> 3;
+                if (rt->gco.hidden)
                     rt->gco.rare = GCO_RARE;
                 else if (rt->gco.seldom)
                     rt->gco.rare = min_int(rt->gco.rare * 2, GCO_RARE * 16);
@@ -1255,9 +1260,16 @@ static bool gcp_due(JSRuntime *rt)
     /* the small garbage is found without it, so what grows is alive or a large piece of garbage */
     grow = after / 100 * GCP_GROW << rt->gcp.idle;
     bound = after / 100 * GCP_BOUND;
-    if (rt->gco.on) {           /* garbage that does not get old is found without it */
-        grow = bound + 2 * rt->gco.wait + GCO_FLOOR;
-        bound = 2 * bound + 2 * rt->gco.wait + GCO_FLOOR;
+    if (rt->gco.on) {
+        if (gco_trusted(rt)) {  /* garbage that does not get old is found without it */
+            grow = bound + 2 * rt->gco.wait + GCO_FLOOR;
+            bound = 2 * bound + 2 * rt->gco.wait + GCO_FLOOR;
+        } else {
+            /* A heap in which they find no garbage may just as well be growing. How much of that is allowed depends on what the last search has found. */
+            if (!rt->gc_bounded)
+                bound += rt->gco.hidden ? GCO_FLOOR : (GCO_FLOOR * 2 + GCP_FLOOR) << rt->gcp.idle;
+            grow = bound;
+        }
         size = js_old_size(rt);
         if (gcp_seldom(rt))
             return true;
