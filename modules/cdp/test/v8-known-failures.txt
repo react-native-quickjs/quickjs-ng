@@ -85,3 +85,17 @@ debugger/class-private-methods-static # a private name of another class: a TypeE
 # Limits of the engine
 debugger/pause-on-oom-all-frames-blackboxed # fills the memory with BigInts of 2^22 bits, ours have at most 2^20
 debugger/pause-on-oom-in-blackboxed # the same
+
+# Not in the engine
+regress/regress-529880019 # needs a shared memory of WebAssembly
+regress/regress-569886678 # needs WebAssembly's custom descriptors
+regress/regress-578381963 # functions have no `arguments` and `caller` of their own with values
+regress/regress-513048538 # needs V8's sandbox test functions
+regress/regress-580790013-1 # needs V8's sandbox test functions
+regress/regress-592783266 # needs V8's sandbox test functions
+regress/regress-api-function-with-user-script # needs V8's sandbox test functions
+
+# Where a pause that was asked for is taken
+regress/regress-577352626 # V8 puts it off to a function that WebAssembly calls, or to the caller; ours is at the next poll, and there is none
+regress/regress-589412816 # we stop at the call before the loop, V8 in the loop
+regress/regress-572403047 # a breakpoint on a builtin function would cost each call of one
