@@ -185,6 +185,7 @@ static void gcp_late_free(JSRuntime *rt)
 static void gcp_back(JSRuntime *rt, JSGCObjectHeader *p)
 {
     gcp_member(rt, gcp_index(p))->p = NULL;
+    rt->gcp.lived++;
     JS_GC_MARK(p) = 0;
     if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT)
         ((JSObject *)p)->gc_old = 1;
@@ -338,6 +339,7 @@ static void gcp_start(JSRuntime *rt)
     rt->gcp.n = rt->gcp.at = 0;
     rt->gcp.heap0 = rt->malloc_state.malloc_size;
     rt->gcp.freed = 0;
+    rt->gcp.lived = rt->gcp.gone = 0;
     rt->gcp.phase = GCP_ENROL;
     rt->gcp.more = true;
 }
@@ -701,6 +703,9 @@ static void gcp_step1(JSRuntime *rt)
             if (rt->gcp.at == rt->gcp.n) {
                 rt->gcp.phase = GCP_FREE;
                 gcp_tell(rt, "free");
+                /* what the suspects' search freed meanwhile was no part of what lives either */
+                rt->gcp.lived -= min_uint32(rt->gcp.lived, rt->gcp.gone);
+                rt->gcp.alive = rt->gcp.n != 0 ? (size_t)((double)rt->gcp.heap0 * (double)rt->gcp.lived / (double)rt->gcp.n) : rt->gcp.heap0;
                 gcp_table_free(rt);
                 rt->gcp.n = 0;
                 break;
@@ -744,7 +749,7 @@ static void gcp_step1(JSRuntime *rt)
                 rt->gcp.idle = rt->gcp.freed >= rt->gcp.heap0 >> 4 ? 0 : rt->gcp.idle < gcp_idle_max ? rt->gcp.idle + 1 : gcp_idle_max;
                 gcl_consider(rt, rt->gcp.freed >= rt->gcp.heap0 >> 3);
                 if (rt->gcl.on)
-                    rt->gc_full_after = rt->gcp.heap0 > rt->gcp.freed ? rt->gcp.heap0 - rt->gcp.freed : 0;
+                    rt->gc_full_after = min_int64(rt->gcp.alive, rt->gcp.heap0 > rt->gcp.freed ? rt->gcp.heap0 - rt->gcp.freed : 0);
             }
             return;
         }

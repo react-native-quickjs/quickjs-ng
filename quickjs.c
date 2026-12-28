@@ -963,6 +963,8 @@ struct JSRuntime {
         bool big_edges;                 /* ... for EDGES; else because it is live */
         size_t heap0;                   /* in use when the search began */
         size_t freed;               /* by this search, of the garbage it found */
+        uint32_t lived, gone;       /* so many members were found to be live; the suspects' search freed so many of them since */
+        size_t alive;               /* about so many bytes of heap0 were theirs */
         struct JSGCObjectHeader *ahead[32];     /* the last references found, whose targets are on their way into the cache: gcp_edge_out, gcp_reach */
         uint32_t ahead_n;
         bool edges;                 /* they are of EDGES, else of what is live */

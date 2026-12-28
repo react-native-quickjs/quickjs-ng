@@ -484,8 +484,11 @@ static no_inline void gcl_search(JSRuntime *rt)
             continue;
         dead++;
         JS_GC_MARK(p) = 1;
-        if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT)
+        if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT) {
             ((JSObject *)p)->gc_cut = 0;
+            /* gcp_back has counted it. While the table is being filled it may not have been in there yet: then rather too many are taken to live. */
+            rt->gcp.gone += rt->gcp.phase > GCP_ENROL && ((JSObject *)p)->gc_old;
+        }
         list_del(&p->link);
         list_add_tail(&p->link, &rt->tmp_obj_list);
     }
