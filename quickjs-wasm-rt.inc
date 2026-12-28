@@ -485,16 +485,16 @@ static __attribute__((noreturn)) void jw_unwind(JSRuntime *rt)
     js_wasm_unwind(rt->wasm->sp);
 }
 
-/* The error of a trap, or of a stack that is full: no code of WebAssembly catches it, also when it comes back through JavaScript. An error object
-   has a value that nothing else uses. */
+/* The error of a trap, or of a stack that is full: no code of WebAssembly catches it, also when it comes back through JavaScript. It is marked
+   by a flag that only arrays have a use for. */
 static void js_wasm_set_trap(JSValueConst err)
 {
     if (JS_GetClassID(err) == JS_CLASS_ERROR)
-        JS_VALUE_GET_OBJ(err)->u.object_data = JS_TRUE;
+        JS_VALUE_GET_OBJ(err)->holey = 1;
 }
 static int jw_never_caught(JSValueConst err)
 {
-    return JS_GetClassID(err) == JS_CLASS_ERROR && (JS_IsUncatchableError(err) || JS_IsBool(JS_VALUE_GET_OBJ(err)->u.object_data));
+    return JS_GetClassID(err) == JS_CLASS_ERROR && (JS_IsUncatchableError(err) || JS_VALUE_GET_OBJ(err)->holey);
 }
 
 /* Where an exception goes that a call throws which returns to `ret`: the call has an instruction behind it that says so (ja_wpad), or NULL. */
@@ -555,6 +555,9 @@ static void jw_trap(JWInstance *in, uint32_t kind)
         [JWTR_NULL] = "dereferencing a null pointer",
         [JWTR_ARRAY] = "array element access out of bounds",
         [JWTR_CAST] = "illegal cast",
+        [JWTR_DATA_SEG] = "data segment out of bounds",
+        [JWTR_ELEM_SEG] = "element segment out of bounds",
+        [JWTR_RETHROW] = "rethrowing null value",
     };
     JSContext *ctx = in->own->ctx;
 
@@ -2692,7 +2695,7 @@ static void jwh_THROW(JWInstance *in, uint32_t i)
 static void jwh_THROW_REF(JWInstance *in, uint64_t v)
 {
     if (v == 0)
-        jw_trap(in, JWTR_NULL);
+        jw_trap(in, JWTR_RETHROW);
     jw_throw_exn(in->own->ctx, v);
     jw_raise(in->own->ctx->rt, __builtin_frame_address(0));
 }

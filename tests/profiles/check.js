@@ -42,13 +42,12 @@ if (what === "cpu") {
     const lines = data.nodes.filter(n => n.callFrame.functionName === "spin").flatMap(n => n.positionTicks ?? []).map(t => t.line);
     assert(lines.length > 0 && lines.every(l => l >= 1 && l <= 6), "lines: " + lines);
     // a loop without calls: nothing in it tells where the frame is but the loop itself
-    const ticks = new Map();
-    for (const n of data.nodes)
-        if (n.callFrame.functionName === "callFree")
-            for (const { line, ticks: count } of n.positionTicks ?? [])
-                ticks.set(line, (ticks.get(line) ?? 0) + count);
-    const inLoop = (ticks.get(30) ?? 0) + (ticks.get(31) ?? 0), all = [...ticks.values()].reduce((a, b) => a + b, 0);
-    assert(all > 10 && inLoop >= all * 0.9, "a loop without calls: " + JSON.stringify([...ticks]));
+    for (const [name, from, to] of [["callFree", 30, 31], ["whileLoop", 38, 39], ["doLoop", 45, 47], ["endless", 53, 56]]) {
+        const ticks = data.nodes.filter(n => n.callFrame.functionName === name).flatMap(n => n.positionTicks ?? []);
+        const count = of => of.reduce((sum, t) => sum + t.ticks, 0);
+        assert(count(ticks) > 5 && count(ticks.filter(t => t.line >= from && t.line <= to)) >= count(ticks) * 0.9,
+            name + ", a loop without calls: " + JSON.stringify(ticks));
+    }
 } else if (what === "alloc") {
     const sizes = new Map(), ids = new Set();
     (function walk(n) {

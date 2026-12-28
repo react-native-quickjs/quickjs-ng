@@ -260,7 +260,8 @@ _Static_assert(offsetof(JWInstance, mem_near) == 16, "the assembler code in quic
 #define JW_TICKS_COST   8           /* then takes this off the instance's poll counter; */
 #define JW_TICKS_NONE   4096        /* one that is known to be over after so many is not counted, as whatever is around it is */
 
-enum { JWTR_UNREACHABLE, JWTR_MEMORY, JWTR_DIV_ZERO, JWTR_DIV_OVER, JWTR_FLOAT, JWTR_TABLE, JWTR_CALL, JWTR_STACK, JWTR_TABLE_ACCESS, JWTR_REM_ZERO, JWTR_NULL, JWTR_ARRAY, JWTR_CAST, JWTR_COUNT };
+enum { JWTR_UNREACHABLE, JWTR_MEMORY, JWTR_DIV_ZERO, JWTR_DIV_OVER, JWTR_FLOAT, JWTR_TABLE, JWTR_CALL, JWTR_STACK, JWTR_TABLE_ACCESS, JWTR_REM_ZERO, JWTR_NULL, JWTR_ARRAY, JWTR_CAST,
+    /* of what the engine does for the code */ JWTR_DATA_SEG, JWTR_ELEM_SEG, JWTR_RETHROW, JWTR_COUNT };
 
 /* ---- code compiled beforehand (jit/wasmc.c writes it) ---- */
 #define JW_UNIT_MAGIC 0x314d5341574a5351ull     /* "QSJWASM1" */

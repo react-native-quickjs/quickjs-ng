@@ -5928,6 +5928,10 @@ static uint8_t *REGVM_CC regvm_s_ROP_throw_error(uint8_t *ip, JSValue *fr, JSReg
                     JS_ThrowReferenceError(ctx, "unsupported reference to 'super'");
                 else if (type == JS_THROW_ERROR_ITERATOR_THROW)
                     JS_ThrowTypeError(ctx, "iterator does not have a throw method");
+                else if (type == JS_THROW_VAR_HIDDEN)
+                    JS_ThrowReferenceErrorNotDefined(ctx, atom);
+                else if (type == JS_THROW_VAR_REFUSED)
+                    js_throw_refused(ctx, atom);
                 else
                     JS_ThrowInternalError(ctx, "invalid throw var type %d", type);
                 goto exception;

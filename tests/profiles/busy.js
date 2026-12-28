@@ -32,3 +32,29 @@ function callFree(times) {
     return n;
 }
 callFree(6e7);
+function whileLoop(n) {
+    let i = Math.max(0, 0), t = 0;
+
+    while (i < n)
+        t = (t * 3 + i++) | 0;
+    return t;
+}
+function doLoop(n) {
+    let i = Math.max(0, 0), t = 0;
+
+    do
+        t = (t * 3 + i++) | 0;
+    while (i < n);
+    return t;
+}
+function endless(n) {
+    let i = Math.max(0, 0), t = 0;
+
+    for (;;) {
+        t = (t * 3 + i++) | 0;
+        if (i > n) return t;
+    }
+}
+whileLoop(2e7);
+doLoop(2e7);
+endless(2e7);
