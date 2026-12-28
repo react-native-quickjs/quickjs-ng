@@ -26,8 +26,12 @@ debugger/wasm-gc-anyref # V8's own numbers of types
 debugger/wasm-gc-multi-module # V8's own numbers of types
 debugger/wasm-inspect-inline-trap # V8's own numbers of types, and the operands of the instruction that failed are still shown
 debugger/wasm-stack-check # V8 stops at the check of the stack before the first instruction, we stop at that instruction
+debugger/wasm-inlined-frame-summary # asks whether V8 has optimized a function
+debugger/wasm-debug-step-into-wasm # V8 leaves out the stop at `return x` where its register has x already, as behind `x++`
+debugger/wasm-reset-context-group # V8's test program still has the context that its inspector has forgotten: another error text
 
 # We show a value or do the right thing where V8 cannot
+debugger/restart-frame/fails-with-embedder-frames # a frame below a function of the host can be restarted, too
 debugger/this-in-arrow-function # an arrow at the top level has the global object as `this`, V8 shows undefined
 debugger/debug-evaluate-dead-function-fails # a function that V8 has dropped is still there
 debugger/evaluate-on-call-frame-in-module # shows values that V8 no longer has
@@ -131,3 +135,5 @@ regress/regress-572276045 # looks for V8's object for the null of WebAssembly in
 regress/regress-576981470 # needs V8's coverage of WebAssembly
 regress/regress-crbug-10132 # needs a flag of V8 that prints the place of each pause
 runtime/command-line-api # a breakpoint on a builtin function would cost each call of one
+debugger/stepping-with-natives-and-frameworks # after a step out V8 does not stop in another call of the same function, we do
+debugger/get-properties-paused # [[ArrayBufferData]] only says which buffers share their memory: V8 counts them, we have another number
