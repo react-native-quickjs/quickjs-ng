@@ -17591,8 +17591,9 @@ static void js_free_value_rt_slow(JSRuntime *rt, JSValue v)
         gcp_touch(rt, JS_VALUE_GET_PTR(v));
         return;
     }
-    if (unlikely(rt->gcw_set) && (tag == JS_TAG_OBJECT || tag == JS_TAG_FUNCTION_BYTECODE) && gcw_waits(rt, JS_VALUE_GET_PTR(v)))
-        return;
+    if (unlikely((rt->gcp.phase >= GCP_RESTORE) | rt->gcw_set) && (tag == JS_TAG_OBJECT || tag == JS_TAG_FUNCTION_BYTECODE) && JS_GC_MARK(JS_VALUE_GET_PTR(v)) &&
+        (!rt->gcw_set || gcw_waits(rt, JS_VALUE_GET_PTR(v))))
+        return;                 /* garbage that a search has found: it is freed from the list on which it is */
 #if QJS_DRC
     if (!rt->drc_in_reconcile && rt->gc_phase == JS_GC_PHASE_NONE) {
         js_drc_zero(rt, v);

@@ -1138,7 +1138,8 @@ static bool gcw_apart(uintptr_t p)
 }
 #define GCW_PAUSE(w, p, k) do { if (unlikely(__atomic_load_n(&gcw_pause.obj, __ATOMIC_ACQUIRE) == (p)) && gcw_pause.at == (int)(k)) gcw_pause_here(w); } while (0)
 /* 0: stop at the slot `at` of `obj`; 1: does it stand there? 2: it goes on; 3: how many commits there were; 4: how many walks have ended;
-   5: `obj` is never a member, like an object that the walk found alive, and got a reference to a suspect later; 6: whose turn it is (GCW_IDLE ...) */
+   5: `obj` is never a member, like an object that the walk found alive, and got a reference to a suspect later; 6: whose turn it is (GCW_IDLE ...), -1 without a
+   reader; 7: what the search in pieces is at (GCP_IDLE ...) */
 int64_t js_gc_reader_pause(JSRuntime *rt, int op, JSValueConst obj, int at)
 {
     JSGCReader *w = rt->gcw;
@@ -1162,6 +1163,8 @@ int64_t js_gc_reader_pause(JSRuntime *rt, int op, JSValueConst obj, int at)
         return gcw_pause.apart_n;
     case 6:
         return w != NULL ? __atomic_load_n(&w->state, __ATOMIC_ACQUIRE) : -1;
+    case 7:
+        return rt->gcp.phase;
     default:
         return w != NULL ? (int64_t)w->walks - (__atomic_load_n(&w->state, __ATOMIC_ACQUIRE) != GCW_IDLE) : -1;
     }

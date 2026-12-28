@@ -51,7 +51,13 @@ static no_inline void gcp_touch(JSRuntime *rt, JSGCObjectHeader *p)
     }
     i = gcp_index(p);
     m = gcp_member(rt, i);
-    assert(m->p == p && rt->gcp.phase != GCP_IDLE && rt->gcp.phase < GCP_RESTORE);
+    assert(m->p == p && rt->gcp.phase != GCP_IDLE);
+    if (unlikely(rt->gcp.phase >= GCP_RESTORE)) {
+        /* It is dead, and given up by a weak map that lives, and goes before the key does to which the value belongs. */
+        m->rc += JS_REF_COUNT(p);
+        JS_REF_COUNT(p) = 0;
+        return;
+    }
     JS_REF_COUNT(p) += m->rc + 1;
     JS_GC_ENROLLED(p) = 0;
     JS_GC_MARK(p) = 1;
