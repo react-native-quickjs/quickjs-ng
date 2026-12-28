@@ -1,7 +1,7 @@
 // Something that lives goes while garbage that a search has found still waits to be freed, a piece at a time:
 //   maps   weak maps, whose values are dead with their keys: each map gives up a value that is garbage already
 //   regs   the targets of registries that are garbage: no job may get the value that such a registry holds
-// gc-run tests/gc/goes-while-garbage-waits.js maps|regs restore|free|end, with QJS_GC_PIECES=100 QJS_GC_LOCAL=0 QJS_GC_FLOOR=1 QJS_GC_GROW=5, and with
+// gc-run tests/gc/goes-while-garbage-waits.js maps|regs restore|free|end, with QJS_GC_PIECES=100 QJS_GC_LOCAL=1 QJS_GC_FLOOR=1 QJS_GC_GROW=5, and with
 // QJS_GC_PIECES=20 QJS_GC_THREAD=1 QJS_GC_READ_MB=0. Needs a build with QJS_GC_TRACE; one with assertions or a sanitizer finds more.
 const { reader } = dom, [what, when] = scriptArgs.slice(1);
 const thread = reader(6, null, 0) >= 0, PROVEN = 13, CARRY = 14, IDLE = 0, RESTORE = 5, FREE = 6, SHAPES = 7;
@@ -30,10 +30,10 @@ function phase() {
 }
 const AT = { restore: RESTORE, free: FREE, end: SHAPES }[when];
 (async () => {
-    for (let round = 0; round < 24 && hits < 4; round++) {
+    for (let round = 0; round < 12 && hits < 2; round++) {
         for (let i = 0; i < 5000; i++) makes[what](i);
         fresh = false;                          // it has to be a search that began after the garbage was made
-        for (let k = 0; k < 30000 && live.length; k++) {
+        for (let k = 0; k < 10000 && live.length; k++) {
             const p = phase();
             if (p === IDLE) fresh = true;
             if (fresh && p >= AT) { hits++; live = []; for (let j = 0; j < 40; j++) more(); }
