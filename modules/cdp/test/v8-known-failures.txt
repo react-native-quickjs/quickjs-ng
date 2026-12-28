@@ -99,3 +99,12 @@ regress/regress-api-function-with-user-script # needs V8's sandbox test function
 regress/regress-577352626 # V8 puts it off to a function that WebAssembly calls, or to the caller; ours is at the next poll, and there is none
 regress/regress-589412816 # we stop at the call before the loop, V8 in the loop
 regress/regress-572403047 # a breakpoint on a builtin function would cost each call of one
+
+# What is shown differs, and ours is right too
+regress/regress-crbug-383029265 # V8 shows its scope for the names that a for-of loop declares while its list is evaluated: always empty
+regress/regress-crbug-605581 # V8 says "is not defined" of a variable that is declared further down if a function has captured it
+regress/regress-crbug-1510427 # the column of a direct eval whose text has a mistake: V8 has that of the argument
+regress/regress-575735741 # V8 asks a proxy for the name of an error and refuses; we describe it without asking
+runtime/custom-error-stack # the first line of `stack` has the message of a getter, as in node 24
+runtime/scopes-internal-property # V8 keeps all variables of a function with a `with`; ours lets go of those that nothing uses
+runtime/internal-properties # a generator that has ended has let go of its function and its receiver
